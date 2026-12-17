@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { MODEL_BROKER_WEEK_WINDOW_MS } from "@octogee/shared/types/model-broker-usage";
+import { modelCatalogEntryFor } from "@octogee/shared/types/model-catalog";
 import {
   InMemoryModelBrokerUsageStore,
   estimateAnthropicCost,
@@ -77,6 +78,9 @@ describe("model broker usage helpers", () => {
   it.each([
     ["claude-fable-5-20260618", "fable", 10, 50],
     ["claude-mythos-5-20260618", "mythos", 10, 50],
+    ["claude-opus-5-5", "opus-5.5", 4, 20],
+    ["claude-sonnet-5-5", "sonnet-5.5", 2, 10],
+    ["claude-haiku-5-5", "haiku-5.5", 0.1, 0.5],
     ["claude-opus-4-1-20250805", "opus-legacy", 15, 75],
     ["claude-opus-4-5-20260618", "opus-latest", 5, 25],
     ["claude-sonnet-4-6-20260618", "sonnet", 3, 15],
@@ -119,10 +123,12 @@ describe("model broker usage helpers", () => {
       cacheReadInputTokens: 0,
     });
 
+    const glm = modelCatalogEntryFor("openrouter", "z-ai/glm-5.2")?.pricing;
+    expect(glm).toBeDefined();
     expect(cost.pricingModel).toBe("openrouter:z-ai/glm-5.2");
     expect(isUnknownOpenRouterPricingModel(cost.pricingModel)).toBe(false);
-    expect(cost.input).toBeCloseTo(0.6496, 8);
-    expect(cost.output).toBeCloseTo(2.0416, 8);
+    expect(cost.input).toBeCloseTo(glm!.inputPerMTok, 8);
+    expect(cost.output).toBeCloseTo(glm!.outputPerMTok, 8);
   });
 
   it("keeps rollup keys and usage windows stable", () => {
@@ -147,11 +153,14 @@ describe("OpenRouter cost estimation", () => {
   };
 
   it("bills OpenRouter cache reads at the discounted rate, not full input price", () => {
+    const glm = modelCatalogEntryFor("openrouter", "z-ai/glm-5.2")?.pricing;
+    expect(glm).toBeDefined();
     const cost = estimateModelBrokerCost("openrouter", "z-ai/glm-5.2", MILLION_EACH);
-    expect(cost.input).toBeCloseTo(0.6496, 8);
-    expect(cost.output).toBeCloseTo(2.0416, 8);
-    expect(cost.cacheRead).toBeCloseTo(0.12064, 8);
-    expect(cost.total).toBeCloseTo(2.81184, 8);
+    expect(cost.input).toBeCloseTo(glm!.inputPerMTok, 8);
+    expect(cost.output).toBeCloseTo(glm!.outputPerMTok, 8);
+    expect(cost.cacheRead).toBeCloseTo(glm!.cacheReadPerMTok, 8);
+    expect(cost.cacheRead).toBeLessThan(cost.input);
+    expect(cost.total).toBeCloseTo(glm!.inputPerMTok + glm!.outputPerMTok + glm!.cacheReadPerMTok, 8);
     expect(cost.pricingModel).toBe("openrouter:z-ai/glm-5.2");
   });
 
@@ -164,11 +173,13 @@ describe("OpenRouter cost estimation", () => {
   });
 
   it("prices DeepSeek V4 Pro from the catalog snapshot, not the fallback", () => {
+    const ds = modelCatalogEntryFor("openrouter", "deepseek/deepseek-v4-pro")?.pricing;
+    expect(ds).toBeDefined();
     const cost = estimateModelBrokerCost("openrouter", "deepseek/deepseek-v4-pro", MILLION_EACH);
     expect(cost.pricingModel).toBe("openrouter:deepseek/deepseek-v4-pro");
-    expect(cost.input).toBeCloseTo(0.95526, 8);
-    expect(cost.output).toBeCloseTo(1.91052, 8);
-    expect(cost.cacheRead).toBeCloseTo(0.079605, 8);
+    expect(cost.input).toBeCloseTo(ds!.inputPerMTok, 8);
+    expect(cost.output).toBeCloseTo(ds!.outputPerMTok, 8);
+    expect(cost.cacheRead).toBeCloseTo(ds!.cacheReadPerMTok, 8);
   });
 
   it("estimates GPT-6 Luna from the OpenRouter snapshot with its cache and long-context tiers", () => {

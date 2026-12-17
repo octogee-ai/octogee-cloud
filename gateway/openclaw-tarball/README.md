@@ -199,8 +199,19 @@ of overwriting. It then creates the GitHub prerelease mirror at the exact
 overlay commit, or keeps an existing release only when it is a prerelease
 targeting that commit,
 downloads every mirror asset through the same URLs `fetch-release.mjs` uses and
-checks the hashes, writes `current.json`, and prints the object, generation and
-hash table for the PR and this README. Never use retired `*-main.tgz` names.
+checks the hashes, writes `current.json`, refreshes the OpenRouter model catalog
+and its Go mirrors (`shared/types/openrouter-model-catalog.generated.ts`,
+`core/go/modelcatalog/catalog.json`,
+`gateway-supervisor/go/internal/prebootconfig/openrouter_catalog_data.go`, and
+`llm-broker/go/internal/broker/openrouter_catalog.go`) via
+`shared/refresh-model-catalog.mjs`, checks the OpenClaw checkout's bundled
+`anthropic`/`openai`/`google` manifests for newly added direct models not yet in
+`shared/types/model-catalog-direct.ts`, and prints the object, generation, hash
+table and `modelCatalog` summary for the PR and this README. Review any
+`untrackedDirectModels` reported by `publish.mjs` before opening the cloud PR
+(and run `pnpm run build:libs` so compiled `@octogee/shared` consumers pick up
+the refreshed catalog). Pass `--skip-model-catalog` only when diagnosing a
+publish issue offline. Never use retired `*-main.tgz` names.
 Push the exact overlay branch; use `--force-with-lease` only when rewriting a
 previously published branch.
 

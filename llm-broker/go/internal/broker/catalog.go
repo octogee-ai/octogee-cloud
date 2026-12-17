@@ -70,6 +70,9 @@ func init() {
 		input            []string
 	}
 	claudeModels := []claudeDef{
+		{id: "claude-opus-5-5", label: "Claude Opus 5.5", contextTokens: intPtr(1000000), input: []string{"text", "image"}, reasoningEfforts: []string{"high", "xhigh"}},
+		{id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", contextTokens: intPtr(1000000), input: []string{"text", "image"}, reasoningEfforts: []string{"high", "xhigh"}},
+		{id: "claude-haiku-5-5", label: "Claude Haiku 5.5", contextTokens: intPtr(1000000), input: []string{"text", "image"}, reasoningEfforts: []string{"high", "xhigh"}},
 		{id: "claude-fable-5-1", label: "Claude Fable 5.1", vertexID: "claude-fable-5-1", contextTokens: intPtr(1000000), input: []string{"text", "image"}, reasoningEfforts: []string{"high"}},
 		{id: "claude-opus-5", label: "Claude Opus 5", vertexID: "claude-opus-5", contextTokens: intPtr(1000000), input: []string{"text", "image"}, reasoningEfforts: []string{"high"}},
 		{id: "claude-sonnet-5", label: "Claude Sonnet 5", vertexID: "claude-sonnet-5", contextTokens: intPtr(1000000), input: []string{"text", "image"}, reasoningEfforts: []string{"high"}},
@@ -78,7 +81,7 @@ func init() {
 		{id: "claude-haiku-4-5", label: "Claude Haiku 4.5", vertexID: "claude-haiku-4-5@20251001", reasoningEfforts: []string{}},
 	}
 
-	directCatalog := make([]ModelCatalogEntry, 0, len(claudeModels)+8)
+	directCatalog := make([]ModelCatalogEntry, 0, len(claudeModels)+12)
 	for _, cm := range claudeModels {
 		directCatalog = append(directCatalog, ModelCatalogEntry{
 			Provider:         "anthropic",
@@ -92,6 +95,39 @@ func init() {
 		})
 	}
 	directCatalog = append(directCatalog,
+		ModelCatalogEntry{
+			Provider: "openai", ID: "gpt-6.3-astra", Label: "GPT-6.3 Astra", Source: "openai",
+			ContextTokens: intPtr(1050000), MaxOutputTokens: intPtr(128000),
+			Input: []string{"text", "image"}, Reasoning: boolPtr(true),
+			Pricing: &ModelTokenPricing{InputPerMTok: 8, OutputPerMTok: 40, CacheReadPerMTok: 0.4, CacheWritePerMTok: 10},
+			PricingOverrides: []ModelTokenPricingOverride{{
+				AboveInputTokens: 272000, InputPerMTok: floatPtr(16), OutputPerMTok: floatPtr(60),
+				CacheReadPerMTok: floatPtr(0.8), CacheWritePerMTok: floatPtr(20),
+			}},
+			ReasoningEfforts: []string{"high", "xhigh"},
+		},
+		ModelCatalogEntry{
+			Provider: "openai", ID: "gpt-6.2-astra", Label: "GPT-6.2 Astra", Source: "openai",
+			ContextTokens: intPtr(1050000), MaxOutputTokens: intPtr(128000),
+			Input: []string{"text", "image"}, Reasoning: boolPtr(true),
+			Pricing: &ModelTokenPricing{InputPerMTok: 8, OutputPerMTok: 40, CacheReadPerMTok: 0.4, CacheWritePerMTok: 10},
+			PricingOverrides: []ModelTokenPricingOverride{{
+				AboveInputTokens: 272000, InputPerMTok: floatPtr(16), OutputPerMTok: floatPtr(60),
+				CacheReadPerMTok: floatPtr(0.8), CacheWritePerMTok: floatPtr(20),
+			}},
+			ReasoningEfforts: []string{"high", "xhigh"},
+		},
+		ModelCatalogEntry{
+			Provider: "openai", ID: "gpt-6.2-sol", Label: "GPT-6.2 Sol", Source: "openai",
+			ContextTokens: intPtr(1050000), MaxOutputTokens: intPtr(128000),
+			Input: []string{"text", "image"}, Reasoning: boolPtr(true),
+			Pricing: &ModelTokenPricing{InputPerMTok: 2, OutputPerMTok: 10, CacheReadPerMTok: 0.1, CacheWritePerMTok: 2.5},
+			PricingOverrides: []ModelTokenPricingOverride{{
+				AboveInputTokens: 272000, InputPerMTok: floatPtr(4), OutputPerMTok: floatPtr(15),
+				CacheReadPerMTok: floatPtr(0.2), CacheWritePerMTok: floatPtr(5),
+			}},
+			ReasoningEfforts: []string{"high", "xhigh"},
+		},
 		ModelCatalogEntry{
 			Provider: "openai", ID: "gpt-6-luna", Label: "GPT-6 Luna", Source: "openai",
 			ContextTokens: intPtr(1050000), MaxOutputTokens: intPtr(128000),
@@ -111,6 +147,17 @@ func init() {
 			ContextTokens: intPtr(1050000), MaxOutputTokens: intPtr(128000),
 			Input: []string{"text", "image"}, Reasoning: boolPtr(true),
 			Pricing:          &ModelTokenPricing{InputPerMTok: 2, OutputPerMTok: 10, CacheReadPerMTok: 0.1, CacheWritePerMTok: 2.5},
+			ReasoningEfforts: []string{"high", "xhigh"},
+		},
+		ModelCatalogEntry{
+			Provider: "openai", ID: "gpt-6-sol", Label: "GPT-6 Sol", Source: "openai",
+			ContextTokens: intPtr(1050000), MaxOutputTokens: intPtr(128000),
+			Input: []string{"text", "image"}, Reasoning: boolPtr(true),
+			Pricing: &ModelTokenPricing{InputPerMTok: 2, OutputPerMTok: 10, CacheReadPerMTok: 0.2, CacheWritePerMTok: 2.5},
+			PricingOverrides: []ModelTokenPricingOverride{{
+				AboveInputTokens: 272000, InputPerMTok: floatPtr(4), OutputPerMTok: floatPtr(15),
+				CacheReadPerMTok: floatPtr(0.4), CacheWritePerMTok: floatPtr(5),
+			}},
 			ReasoningEfforts: []string{"high", "xhigh"},
 		},
 		ModelCatalogEntry{
@@ -221,6 +268,9 @@ func init() {
 
 	vertexCatalog := make([]ModelCatalogEntry, 0, len(claudeModels)+len(vertexGeminiDefs))
 	for _, cm := range claudeModels {
+		if cm.vertexID == "" {
+			continue
+		}
 		vertexCatalog = append(vertexCatalog, ModelCatalogEntry{
 			Provider:         "vertex",
 			ID:               "vertex/" + cm.id,

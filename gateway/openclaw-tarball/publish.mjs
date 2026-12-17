@@ -8,6 +8,7 @@ import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { releaseAssets } from "./fetch-release.mjs";
+import { refreshModelCatalog } from "../../shared/refresh-model-catalog.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -139,7 +140,13 @@ async function publishObjectAsync({ kind, file }, runAsync, scratch) {
   return { kind, name, generation, sha256: hash, outcome };
 }
 
-export async function publishBuild(options, { run, runAsync, download, writePin = pin => writeFileSync(pinFile, `${JSON.stringify(pin, null, 2)}\n`) }) {
+export async function publishBuild(options, {
+  run,
+  runAsync,
+  download,
+  writePin = pin => writeFileSync(pinFile, `${JSON.stringify(pin, null, 2)}\n`),
+  refreshCatalog = refreshModelCatalog,
+}) {
   for (const key of ["checkout", "root", "mattermost"]) if (typeof options[key] !== "string" || !options[key]) throw new Error(`--${key} is required`);
   const checkout = resolve(options.checkout);
   const root = resolve(options.root), mattermost = resolve(options.mattermost);
@@ -164,7 +171,10 @@ export async function publishBuild(options, { run, runAsync, download, writePin 
     const mirror = await mirrorRelease({ repository, tag, sourceSha, objects, date }, run, scratch, download);
     const pin = pinFor({ sourceSha, objects, repository, tag });
     writePin(pin);
-    return { sourceSha, pin, objects: objects.map(({ file: _file, ...object }) => object), mirror, evidence: evidenceTable(objects) };
+    const modelCatalog = options["skip-model-catalog"]
+      ? { skipped: true }
+      : await refreshCatalog({ openclawCheckout: checkout, today: date });
+    return { sourceSha, pin, objects: objects.map(({ file: _file, ...object }) => object), mirror, evidence: evidenceTable(objects), modelCatalog };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

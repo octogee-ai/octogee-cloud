@@ -40,6 +40,9 @@ type claudeModelSpec struct {
 }
 
 var claudeModels = []claudeModelSpec{
+	{id: "claude-opus-5-5", contextTokens: 1_000_000, input: []string{"text", "image"}},
+	{id: "claude-sonnet-5-5", contextTokens: 1_000_000, input: []string{"text", "image"}},
+	{id: "claude-haiku-5-5", contextTokens: 1_000_000, input: []string{"text", "image"}},
 	{id: "claude-fable-5-1", vertexID: "claude-fable-5-1", contextTokens: 1_000_000, input: []string{"text", "image"}},
 	{id: "claude-opus-5", vertexID: "claude-opus-5", contextTokens: 1_000_000, input: []string{"text", "image"}},
 	{id: "claude-sonnet-5", vertexID: "claude-sonnet-5", contextTokens: 1_000_000, input: []string{"text", "image"}},
@@ -61,9 +64,13 @@ var vertexGeminiModelIDs = []string{
 }
 
 var directCatalogEntries = []ModelCatalogEntry{
+	{Provider: "openai", ID: "gpt-6.3-astra", ContextTokens: 1_050_000, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 128_000, HasReasoning: true, Reasoning: true},
+	{Provider: "openai", ID: "gpt-6.2-astra", ContextTokens: 1_050_000, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 128_000, HasReasoning: true, Reasoning: true},
+	{Provider: "openai", ID: "gpt-6.2-sol", ContextTokens: 1_050_000, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 128_000, HasReasoning: true, Reasoning: true},
 	{Provider: "openai", ID: "gpt-6-luna", ContextTokens: 1_050_000, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 128_000, HasReasoning: true, Reasoning: true},
 	{Provider: "openai", ID: "gpt-6.1-terra", ContextTokens: 1_050_000, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 128_000, HasReasoning: true, Reasoning: true},
 	{Provider: "openai", ID: "gpt-6.1-sol", ContextTokens: 1_050_000, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 128_000, HasReasoning: true, Reasoning: true},
+	{Provider: "openai", ID: "gpt-6-sol", ContextTokens: 1_050_000, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 128_000, HasReasoning: true, Reasoning: true},
 	{Provider: "openai", ID: "gpt-6-astra", ContextTokens: 1_050_000, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 128_000, HasReasoning: true, Reasoning: true},
 	{Provider: "openai", ID: "gpt-5.6-sol", ContextTokens: 1_050_000, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 128_000, HasReasoning: true, Reasoning: true},
 	{Provider: "openai", ID: "gpt-5.6-terra", ContextTokens: 1_050_000, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 128_000, HasReasoning: true, Reasoning: true},
@@ -75,6 +82,9 @@ var directCatalogEntries = []ModelCatalogEntry{
 func allBrokerModelCatalog() []ModelCatalogEntry {
 	out := make([]ModelCatalogEntry, 0, len(claudeModels)*2+len(directCatalogEntries)+len(openRouterCatalogEntries)+len(vertexGeminiModelIDs))
 	for _, c := range claudeModels {
+		if c.vertexID == "" {
+			continue
+		}
 		out = append(out, ModelCatalogEntry{
 			Provider:      "anthropic",
 			ID:            "anthropic/" + c.id,
@@ -85,6 +95,9 @@ func allBrokerModelCatalog() []ModelCatalogEntry {
 	out = append(out, directCatalogEntries...)
 	out = append(out, openRouterCatalogEntries...)
 	for _, c := range claudeModels {
+		if c.vertexID == "" {
+			continue
+		}
 		out = append(out, ModelCatalogEntry{
 			Provider:      "vertex",
 			ID:            "vertex/" + c.id,

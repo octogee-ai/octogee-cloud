@@ -12,21 +12,35 @@ import {
 describe("MODEL_CATALOG", () => {
   it("serves direct providers and the broad OpenRouter catalog", () => {
     expect(modelCatalogForProvider("anthropic").map((e) => e.id)).toEqual(expect.arrayContaining([
+      "anthropic/claude-opus-5-5",
+      "anthropic/claude-sonnet-5-5",
+      "anthropic/claude-haiku-5-5",
       "anthropic/claude-opus-5",
       "anthropic/claude-sonnet-5",
       "anthropic/claude-fable-5-1",
       "anthropic/claude-sonnet-4-6",
       "anthropic/claude-haiku-4-5",
     ]));
+    expect(modelCatalogForProvider("openai").map((e) => e.id)).toEqual(expect.arrayContaining([
+      "gpt-6.3-astra",
+      "gpt-6.2-astra",
+      "gpt-6.2-sol",
+      "gpt-6-sol",
+    ]));
     expect(modelCatalogForProvider("openrouter").map((e) => e.id)).toEqual(expect.arrayContaining([
       "z-ai/glm-5.2",
+      "z-ai/glm-5.4",
       "minimax/minimax-m3",
+      "minimax/minimax-m4",
       "deepseek/deepseek-v4-pro",
       "openai/gpt-5.6-luna",
       "openai/gpt-6-astra",
+      "openai/gpt-6.3-astra",
       "anthropic/claude-opus-5",
+      "anthropic/claude-sonnet-5.5",
       "x-ai/grok-4.6",
       "google/gemini-3.8-flash",
+      "google/gemini-4-neon",
     ]));
   });
 

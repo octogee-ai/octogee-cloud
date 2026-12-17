@@ -45,9 +45,12 @@ The `exports` map in `package.json` lists every public module, imported as
 `@octogee/shared/types/<module>` or `@octogee/shared/server/<module>`.
 
 `types/feature-flags.ts` holds the keys an install can list in the chart value
-`octogee-api.featureFlags.enabled`. `refresh-model-catalog.mjs` regenerates
-`types/openrouter-model-catalog.generated.ts` from OpenRouter's public model
-list.
+`octogee-api.featureFlags.enabled`. `refresh-model-catalog.mjs` (`pnpm run refresh:models`)
+regenerates `types/openrouter-model-catalog.generated.ts` from OpenRouter's public
+model list and syncs the Go catalog mirrors (`core/go/modelcatalog/catalog.json`,
+`gateway-supervisor/go/internal/prebootconfig/openrouter_catalog_data.go`, and
+`llm-broker/go/internal/broker/openrouter_catalog.go`). `gateway/openclaw-tarball/publish.mjs`
+runs it automatically during every daily Gateway refresh.
 
 ## Develop in the Cloud checkout
 

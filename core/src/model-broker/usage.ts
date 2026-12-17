@@ -188,10 +188,13 @@ interface AnthropicPricing {
 const ANTHROPIC_PRICING: Record<string, AnthropicPricing> = {
   fable: pricing(10, 50, "fable"),
   mythos: pricing(10, 50, "mythos"),
+  "opus-5.5": pricing(4, 20, "opus-5.5", 0.2),
   "opus-latest": pricing(5, 25, "opus-latest"),
   "opus-legacy": pricing(15, 75, "opus-legacy"),
+  "sonnet-5.5": pricing(2, 10, "sonnet-5.5", 0.1),
   sonnet: pricing(3, 15, "sonnet"),
   "sonnet-5": pricing(2, 10, "sonnet-5"),
+  "haiku-5.5": pricing(0.1, 0.5, "haiku-5.5"),
   "haiku-4.5": pricing(1, 5, "haiku-4.5"),
   "haiku-3.5": pricing(0.8, 4, "haiku-3.5"),
 };
@@ -210,13 +213,18 @@ const OPENAI_PRICING: Record<string, AnthropicPricing> = {
 const UNKNOWN_OPENAI_FALLBACK_PRICING = pricing(2.5, 15, "openai:unknown-fallback");
 const OPENAI_SNAPSHOT_SUFFIX = /-\d{4}-\d{2}-\d{2}$/;
 
-function pricing(inputPerMTok: number, outputPerMTok: number, pricingModel: string): AnthropicPricing {
+function pricing(
+  inputPerMTok: number,
+  outputPerMTok: number,
+  pricingModel: string,
+  cacheReadPerMTok = inputPerMTok * 0.1,
+): AnthropicPricing {
   return {
     inputPerMTok,
     outputPerMTok,
     cacheWrite5mPerMTok: inputPerMTok * 1.25,
     cacheWrite1hPerMTok: inputPerMTok * 2,
-    cacheReadPerMTok: inputPerMTok * 0.1,
+    cacheReadPerMTok,
     pricingModel,
   };
 }
@@ -263,26 +271,24 @@ export function mergeAnthropicUsage(
   };
 }
 
+const ANTHROPIC_PRICING_RULES: readonly [RegExp, keyof typeof ANTHROPIC_PRICING][] = [
+  [/fable/, "fable"],
+  [/mythos/, "mythos"],
+  [/sonnet-5[-.]5/, "sonnet-5.5"],
+  [/^(?:anthropic\/)?claude-sonnet-5(?:-\d{8})?$/, "sonnet-5"],
+  [/sonnet/, "sonnet"],
+  [/haiku-5[-.]5/, "haiku-5.5"],
+  [/haiku-3[-.]5|3[-.]5-haiku/, "haiku-3.5"],
+  [/haiku/, "haiku-4.5"],
+  [/opus-5[-.]5/, "opus-5.5"],
+  [/opus-4-[01]/, "opus-legacy"],
+  [/opus/, "opus-latest"],
+];
+
 function modelPricing(model: string): AnthropicPricing {
   const normalized = model.toLowerCase();
-  if (normalized.includes("fable")) return ANTHROPIC_PRICING.fable;
-  if (normalized.includes("mythos")) return ANTHROPIC_PRICING.mythos;
-  if (/^(anthropic\/)?claude-sonnet-5(?:-\d{8})?$/.test(normalized)) return ANTHROPIC_PRICING["sonnet-5"];
-  if (normalized.includes("sonnet")) return ANTHROPIC_PRICING.sonnet;
-  if (
-    normalized.includes("haiku-3-5") ||
-    normalized.includes("haiku-3.5") ||
-    normalized.includes("3-5-haiku") ||
-    normalized.includes("3.5-haiku")
-  ) {
-    return ANTHROPIC_PRICING["haiku-3.5"];
-  }
-  if (normalized.includes("haiku")) return ANTHROPIC_PRICING["haiku-4.5"];
-  if (normalized.includes("opus-4-1") || normalized.includes("opus-4-0")) {
-    return ANTHROPIC_PRICING["opus-legacy"];
-  }
-  if (normalized.includes("opus")) return ANTHROPIC_PRICING["opus-latest"];
-  return UNKNOWN_MODEL_FALLBACK_PRICING;
+  const match = ANTHROPIC_PRICING_RULES.find(([pattern]) => pattern.test(normalized));
+  return match ? ANTHROPIC_PRICING[match[1]] : UNKNOWN_MODEL_FALLBACK_PRICING;
 }
 
 export function isUnknownAnthropicPricingModel(pricingModel: string): boolean {
