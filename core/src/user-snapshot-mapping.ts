@@ -40,27 +40,38 @@ export function mapProjectChannelDoc(
 
 class ProjectAgentIdentityError extends Error {}
 
+function optionalIdentityField(
+  record: Record<string, unknown>,
+  key: "name" | "emoji" | "persona",
+  requireNonBlank = false,
+): string | undefined {
+  const value = record[key];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new ProjectAgentIdentityError("Invalid project agent identity");
+  }
+  if (requireNonBlank && !value.trim()) {
+    throw new ProjectAgentIdentityError("Invalid project agent identity");
+  }
+  return value;
+}
+
 function projectIdentity(value: unknown): ProjectAgentIdentity | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "object" || Array.isArray(value)) {
     throw new ProjectAgentIdentityError("Invalid project agent identity");
   }
-  const { name, emoji, persona } = value as Record<string, unknown>;
-  if (name !== undefined && name !== null && (typeof name !== "string" || !name.trim())) {
-    throw new ProjectAgentIdentityError("Invalid project agent identity");
+  const record = value as Record<string, unknown>;
+  const name = optionalIdentityField(record, "name", true);
+  const emoji = optionalIdentityField(record, "emoji");
+  const persona = optionalIdentityField(record, "persona");
+  if (name === undefined && emoji === undefined && persona === undefined) {
+    return undefined;
   }
-  if (emoji !== undefined && emoji !== null && typeof emoji !== "string") {
-    throw new ProjectAgentIdentityError("Invalid project agent identity");
-  }
-  if (persona !== undefined && persona !== null && typeof persona !== "string") {
-    throw new ProjectAgentIdentityError("Invalid project agent identity");
-  }
-  const hasAny = typeof name === "string" || typeof emoji === "string" || typeof persona === "string";
-  if (!hasAny) return undefined;
   return {
-    name: typeof name === "string" ? name : "",
-    emoji: typeof emoji === "string" ? emoji : "",
-    persona: typeof persona === "string" ? persona : "",
+    name: name ?? "",
+    emoji: emoji ?? "",
+    persona: persona ?? "",
   };
 }
 

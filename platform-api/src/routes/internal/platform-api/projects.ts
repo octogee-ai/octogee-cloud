@@ -578,6 +578,22 @@ function mountProjectLifecycleRoutes(router: Router, deps: PlatformStateApiDeps)
   }));
 }
 
+function mergeProjectAgentIdentity(
+  currentAgent: Record<string, unknown>,
+  parsed: ParsedAgentSyncInput,
+): Record<string, unknown> | undefined {
+  const existing = isPlainObject(currentAgent.identity) ? currentAgent.identity : null;
+  const hasIdentityText = Boolean(parsed.name || parsed.emoji || parsed.persona !== undefined);
+  if (!existing && !hasIdentityText) return undefined;
+  const next: Record<string, unknown> = existing ? { ...existing } : {};
+  if (parsed.name) next.name = parsed.name;
+  if (parsed.emoji) next.emoji = parsed.emoji;
+  if (parsed.persona !== undefined) next.persona = parsed.persona;
+  if (typeof next.emoji !== "string") next.emoji = "";
+  if (typeof next.persona !== "string") next.persona = "";
+  return next;
+}
+
 async function syncProjectAgentIdentity(input: {
   store: PlatformStateRepositories;
   workspaceSlug: string;
@@ -589,19 +605,7 @@ async function syncProjectAgentIdentity(input: {
   uploadAvatar: typeof defaultMmUploadAvatar;
 }): Promise<void> {
   const { store, workspaceSlug, projectSlug, ownerUid, currentAgent, parsed, callMmApi, uploadAvatar } = input;
-  const hadIdentity = isPlainObject(currentAgent.identity);
-  const currentIdentity = hadIdentity ? currentAgent.identity : {};
-  const hasIdentityText = Boolean(parsed.name || parsed.emoji || parsed.persona !== undefined);
-  const nextIdentity = hasIdentityText || hadIdentity
-    ? {
-        ...currentIdentity,
-        ...(parsed.name ? { name: parsed.name } : {}),
-        ...(parsed.emoji ? { emoji: parsed.emoji } : {}),
-        ...(parsed.persona !== undefined ? { persona: parsed.persona } : {}),
-        ...(typeof currentIdentity.emoji === "string" || parsed.emoji ? {} : { emoji: "" }),
-        ...(typeof currentIdentity.persona === "string" || parsed.persona !== undefined ? {} : { persona: "" }),
-      }
-    : undefined;
+  const nextIdentity = mergeProjectAgentIdentity(currentAgent, parsed);
   await store.workspaces.projects.patch(workspaceSlug, projectSlug, {
     agent: {
       ...currentAgent,

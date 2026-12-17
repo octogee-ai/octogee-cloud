@@ -1,8 +1,11 @@
 package svgraster
 
 import (
+	"fmt"
 	"image/color"
+	"strings"
 	"testing"
+	"time"
 )
 
 const wishlightAvatarSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Friendly coral octopus with a gold star">
@@ -128,5 +131,29 @@ func TestRenderRejectsUnsafeOrMalformedSVG(t *testing.T) {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestRenderRejectsNestedUseFanOutBomb(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs>`)
+	b.WriteString(`<g id="g0"><rect x="0" y="0" width="10" height="10" fill="#ff0000"/></g>`)
+	for level := 1; level <= 7; level++ {
+		fmt.Fprintf(&b, `<g id="g%d">`, level)
+		for i := 0; i < 10; i++ {
+			fmt.Fprintf(&b, `<use href="#g%d"/>`, level-1)
+		}
+		b.WriteString(`</g>`)
+	}
+	b.WriteString(`</defs><use href="#g7"/></svg>`)
+
+	start := time.Now()
+	_, err := Render([]byte(b.String()), 128)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("expected render operation budget error for nested <use> fan-out bomb, got nil")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("nested <use> bomb took too long to reject: %v", elapsed)
 	}
 }

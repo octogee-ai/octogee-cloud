@@ -16,6 +16,7 @@ import (
 
 const (
 	maxElements      = 4096
+	maxRenderOps     = 4096
 	maxDepth         = 64
 	maxPathCommands  = 16384
 	maxTotalPoints   = 131072
@@ -70,7 +71,7 @@ func hasExternalHref(svg string) bool {
 	}
 }
 
-// AssertSafeSVG rejects SVG markup that references external resources or unsafe XML constructs.
+// AssertSafeSVG rejects SVG documents that reference external resources or unsafe XML constructs.
 func AssertSafeSVG(svg string) error {
 	if !utf8.ValidString(svg) {
 		return errors.New("invalid svg encoding")
@@ -131,11 +132,14 @@ func Render(raw []byte, size int) (*image.RGBA, error) {
 		vbY:       vbY,
 		vbW:       vbW,
 		vbH:       vbH,
+		budget:    maxRenderOps,
 	}
 	r.indexDefs(root)
 
 	baseStyle := defaultStyle()
-	r.renderNode(root, baseStyle, rootXform, false, 0)
+	if err := r.renderNode(root, baseStyle, rootXform, false, 0); err != nil {
+		return nil, err
+	}
 	return r.img, nil
 }
 
@@ -345,6 +349,15 @@ type renderer struct {
 	vbX, vbY  float64
 	vbW, vbH  float64
 	totalPts  int
+	budget    int
+}
+
+func (r *renderer) consumeBudget() error {
+	r.budget--
+	if r.budget < 0 {
+		return errors.New("svg exceeds render operation limit")
+	}
+	return nil
 }
 
 func (r *renderer) indexDefs(n *svgNode) {
@@ -598,13 +611,16 @@ func applyStyle(parent renderStyle, attrs map[string]string) renderStyle {
 	return s
 }
 
-func (r *renderer) renderNode(n *svgNode, parentStyle renderStyle, parentXform matrix, inDefs bool, useDepth int) {
+func (r *renderer) renderNode(n *svgNode, parentStyle renderStyle, parentXform matrix, inDefs bool, useDepth int) error {
+	if err := r.consumeBudget(); err != nil {
+		return err
+	}
 	if n.tag == "defs" || n.tag == "title" || n.tag == "desc" || n.tag == "metadata" || n.tag == "style" || n.tag == "clippath" || n.tag == "mask" || n.tag == "filter" || n.tag == "lineargradient" || n.tag == "radialgradient" {
-		return
+		return nil
 	}
 	attrs := mergedAttrs(n)
 	if strings.EqualFold(strings.TrimSpace(attrs["display"]), "none") {
-		return
+		return nil
 	}
 	style := applyStyle(parentStyle, attrs)
 	xform := parentXform
@@ -623,69 +639,72 @@ func (r *renderer) renderNode(n *svgNode, parentStyle renderStyle, parentXform m
 			}
 		}
 		for _, ch := range n.children {
-			r.renderNode(ch, style, xform, true, useDepth)
+			if err := r.renderNode(ch, style, xform, true, useDepth); err != nil {
+				return err
+			}
 		}
 	case "use":
 		if useDepth >= maxUseDepth {
-			return
+			return nil
 		}
 		href := strings.TrimSpace(attrs["href"])
 		if !strings.HasPrefix(href, "#") {
-			return
+			return nil
 		}
 		target := r.byID[href[1:]]
 		if target == nil {
-			return
+			return nil
 		}
 		ux, _ := parseLength(attrs["x"], r.vbW)
 		uy, _ := parseLength(attrs["y"], r.vbH)
 		if ux != 0 || uy != 0 {
 			xform = xform.mul(matrix{a: 1, d: 1, e: ux, f: uy})
 		}
-		r.renderNode(target, style, xform, true, useDepth+1)
+		return r.renderNode(target, style, xform, true, useDepth+1)
 	case "rect":
 		if style.hidden {
-			return
+			return nil
 		}
 		paths := r.rectPaths(attrs)
-		r.drawShape(paths, style, xform)
+		return r.drawShape(paths, style, xform)
 	case "circle":
 		if style.hidden {
-			return
+			return nil
 		}
 		paths := r.circlePaths(attrs)
-		r.drawShape(paths, style, xform)
+		return r.drawShape(paths, style, xform)
 	case "ellipse":
 		if style.hidden {
-			return
+			return nil
 		}
 		paths := r.ellipsePaths(attrs)
-		r.drawShape(paths, style, xform)
+		return r.drawShape(paths, style, xform)
 	case "line":
 		if style.hidden {
-			return
+			return nil
 		}
 		paths := r.linePaths(attrs)
-		r.drawShape(paths, style, xform)
+		return r.drawShape(paths, style, xform)
 	case "polyline":
 		if style.hidden {
-			return
+			return nil
 		}
 		paths := r.polyPaths(attrs, false)
-		r.drawShape(paths, style, xform)
+		return r.drawShape(paths, style, xform)
 	case "polygon":
 		if style.hidden {
-			return
+			return nil
 		}
 		paths := r.polyPaths(attrs, true)
-		r.drawShape(paths, style, xform)
+		return r.drawShape(paths, style, xform)
 	case "path":
 		if style.hidden {
-			return
+			return nil
 		}
 		paths := r.parsePathData(attrs["d"])
-		r.drawShape(paths, style, xform)
+		return r.drawShape(paths, style, xform)
 	}
+	return nil
 }
 
 func (r *renderer) rectPaths(attrs map[string]string) []subpath {
@@ -794,9 +813,12 @@ func (r *renderer) polyPaths(attrs map[string]string, closed bool) []subpath {
 	return []subpath{{pts: pts, closed: closed}}
 }
 
-func (r *renderer) drawShape(paths []subpath, style renderStyle, xform matrix) {
+func (r *renderer) drawShape(paths []subpath, style renderStyle, xform matrix) error {
+	if err := r.consumeBudget(); err != nil {
+		return err
+	}
 	if len(paths) == 0 || style.opacity <= 0 {
-		return
+		return nil
 	}
 	// Compute local bounding box for objectBoundingBox gradients.
 	minX, minY := math.Inf(1), math.Inf(1)
@@ -836,6 +858,7 @@ func (r *renderer) drawShape(paths []subpath, style renderStyle, xform matrix) {
 			}
 		}
 	}
+	return nil
 }
 
 type edge struct {
