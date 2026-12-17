@@ -106,6 +106,41 @@ func isSharedPairMove(op platformstate.OperationRecord) bool {
 	return strings.HasPrefix(from, "shared-") && strings.HasPrefix(to, "shared-")
 }
 
+func isParked(op platformstate.OperationRecord) bool {
+	return op.StallPark != nil && op.StallPark["resumedAt"] == nil
+}
+
+// A stall-parked migrate-user that was never claimed holds no transfer,
+// scheduler handoff, runtime recovery, or gateway/user fences on Shared.
+// Keep its owner and any isolated gateway reserved, and block retiring its
+// Shared gateway, without head-of-line blocking other customers on Shared.
+func parkedUnstartedSharedMove(op platformstate.OperationRecord) bool {
+	if !isParked(op) || op.Kind != "migrate-user" || op.Status != "pending" {
+		return false
+	}
+	if op.StartedAt != nil || op.FirstStartedAt != nil || op.LastResumedAt != nil ||
+		op.CompletedAt != nil || op.RolledBack != nil ||
+		(op.ResumeCount != nil && *op.ResumeCount != 0) ||
+		len(op.Steps) > 0 || len(op.Output) > 0 || len(op.Progress) > 0 ||
+		op.UserMigrationV2 != nil || op.SourceTransferExecution != nil ||
+		op.SchedulerHandoff != nil || op.SchedulerHandoffReleased != nil ||
+		op.SchedulerHandoffReleasedAt != nil || op.SchedulerHandoffLost != nil ||
+		op.CutoverCommittedAt != nil || op.RestoreAttempt != nil ||
+		op.RestoreRuntimeRecovery != nil || op.SourceRuntimeRecovery != nil ||
+		op.SourceRecoverySupersededBy != nil || op.SourceRecoveryRequestedAt != nil ||
+		op.SourceRecoveryRequestedBy != nil || len(op.NativeReturnSourceRecoveryReceipts) > 0 ||
+		op.ForceDrainRequest != nil || op.StallPark["claimStartedAt"] != nil ||
+		op.Input["durableRebuild"] != nil || op.Input["durableRecovery"] != nil ||
+		op.Input["gatewayId"] != nil || op.Input["sourceGatewayId"] != nil || op.Input["targetGatewayId"] != nil {
+		return false
+	}
+	uid := textField(op.Input, "uid")
+	from, to := textField(op.Input, "fromGatewayId"), textField(op.Input, "toGatewayId")
+	return uid != "" && (op.InputUID == nil || *op.InputUID == uid) &&
+		from != "" && to != "" && from != to &&
+		(op.GatewayID == nil || *op.GatewayID == to)
+}
+
 func resources(op platformstate.OperationRecord) []string {
 	var keys []string
 	seen := map[string]bool{}
@@ -214,6 +249,9 @@ func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets m
 		if a.Status != b.Status {
 			return a.Status == "running"
 		}
+		if a.Status == "pending" && isParked(a) != isParked(b) {
+			return isParked(a)
+		}
 		if a.Status == "pending" && (a.Kind == "restart-gateway") != (b.Kind == "restart-gateway") {
 			return a.Kind == "restart-gateway"
 		}
@@ -228,13 +266,7 @@ func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets m
 	// Suspension atomically cancels an untouched inbound move after deletion
 	// has detached its source. Do not let the older move starve that claim.
 	suspensions := make(map[string]platformstate.OperationRecord)
-	parkedKeys := map[string]bool{}
 	for _, op := range ops {
-		if len(targets) > 0 && op.StallPark != nil && op.StallPark["resumedAt"] == nil {
-			for _, k := range resources(op) {
-				parkedKeys[k] = true
-			}
-		}
 		uid := value(op.InputUID)
 		if op.Kind == "suspend-user" && op.Status == "pending" && op.CancellationRequestedAt == nil && op.StallPark == nil &&
 			(op.NextAttemptAt == nil || *op.NextAttemptAt <= now) && uid != "" && op.Input["uid"] == uid && textField(op.Input, "deletionId") != "" && len(resources(op)) == 1 {
@@ -242,11 +274,15 @@ func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets m
 		}
 	}
 	exclusiveBusy := map[string]bool{}
+	parkedShared := map[string]bool{}
 	sharedMoveCount := map[string]int{}
 	isBlocked := func(op platformstate.OperationRecord, keys []string) bool {
 		sharedMove := isSharedPairMove(op)
 		for _, k := range keys {
 			if exclusiveBusy[k] {
+				return true
+			}
+			if op.Kind == "retire-gateway" && parkedShared[k] {
 				return true
 			}
 			if sharedMove && strings.HasPrefix(k, "g:shared-") {
@@ -260,6 +296,16 @@ func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets m
 		return false
 	}
 	reserve := func(op platformstate.OperationRecord, keys []string, exclusive bool) {
+		if exclusive && parkedUnstartedSharedMove(op) {
+			for _, k := range keys {
+				if strings.HasPrefix(k, "g:shared-") {
+					parkedShared[k] = true
+				} else {
+					exclusiveBusy[k] = true
+				}
+			}
+			return
+		}
 		sharedMove := !exclusive && isSharedPairMove(op)
 		for _, k := range keys {
 			if sharedMove && strings.HasPrefix(k, "g:shared-") {
@@ -273,7 +319,7 @@ func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets m
 	for _, op := range ops {
 		keys := resources(op)
 		blocked := isBlocked(op, keys)
-		parked := op.StallPark != nil && op.StallPark["resumedAt"] == nil
+		parked := isParked(op)
 		reserved := false
 		if op.Status == "running" || parked {
 			reserve(op, keys, parked)
@@ -315,7 +361,7 @@ func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets m
 			if root, ok := targets[value(op.GatewayID)]; ok && op.NextAttemptAt == nil && root.DesiredStatus == "running" && root.GatewayID != op.Input["fromGatewayId"] && originalMoveTarget(&root, op) {
 				source := "g:" + textField(op.Input, "fromGatewayId")
 				for _, key := range keys {
-					if key != source || parkedKeys[key] {
+					if key != source {
 						exclusiveBusy[key] = true
 					}
 				}

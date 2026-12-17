@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -202,6 +203,7 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 
 func queuedBehind(op platformstate.OperationRecord, active []platformstate.OperationRecord) []string {
 	keys := resources(op)
+	unstartedParked := parkedUnstartedSharedMove(op)
 	ids := []string{}
 	for _, other := range active {
 		if other.ID == op.ID || other.Status != "pending" {
@@ -212,6 +214,9 @@ func queuedBehind(op platformstate.OperationRecord, active []platformstate.Opera
 			continue
 		}
 		for _, k := range resources(other) {
+			if unstartedParked && strings.HasPrefix(k, "g:shared-") && other.Kind != "retire-gateway" {
+				continue
+			}
 			if slices.Contains(keys, k) {
 				ids = append(ids, other.ID)
 				break

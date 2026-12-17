@@ -153,12 +153,18 @@ func testFirstBootSelection(t *testing.T, db *platformstate.Store, waiting platf
 	later.NextAttemptAt = &until
 	changed.CreatedAt++
 	assert(selectIDs(started, ready, independent), waiting.ID, independent.ID)
-	assert(selectIDs(parked, ready, independent), independent.ID)
+	assert(selectIDs(parked, ready, sameOwner, sameTarget, independent), ready.ID, independent.ID)
+	parkedStarted := started
+	parkedStarted.StallPark = parked.StallPark
+	assert(selectIDs(parkedStarted, ready, independent), independent.ID)
 	assert(selectIDs(changed, ready), waiting.ID)
 	assert(selectIDs(later, sameOwner, ready), sameOwner.ID, ready.ID)
 	held := third
 	held.StallPark = parked.StallPark
-	assert(selectIDs(waiting, ready, held, independent), independent.ID)
+	assert(selectIDs(waiting, ready, held, independent), ready.ID, independent.ID)
+	heldRebuild := held
+	heldRebuild.RestoreAttempt = row{"phase": "dispatched"}
+	assert(selectIDs(waiting, ready, heldRebuild, independent), independent.ID)
 	picked := selectIDs(third, sameOwner, independent, ready, sameTarget, waiting)
 	check(db.Gateways.PatchRoot(ctx, target, row{"liveRelease": 1}, nil))
 	// Readiness arriving after selection cannot add a second move.
