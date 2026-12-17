@@ -237,7 +237,7 @@ export async function addProjectAccess(ctx: ProjectCtx, actor: Actor, selfJoin =
     await ensureChatAccess(grant, team, signal);
     if (!await collaboratorExists(grant, signal)) {
       if (!grant.manageGit) throw new Error("Independent Gitea grant changed");
-      await gitRequest(grant, collaboratorPath(grant), signal, "PUT", { permission: "read" });
+      await gitRequest(grant, collaboratorPath(grant), signal, "PUT", { permission: "write" });
     }
     if (member) return "already-member";
     await projectMembers.put({
@@ -255,9 +255,9 @@ async function revokeManagedGit(grant: ProjectMembershipGrant, signal: AbortSign
   const data = asRecord(await ifNotFound(gitRequest(grant, `${path}/permission`, signal), null));
   switch (data.permission) {
     case "read":
+    case "write":
       await ifNotFound(gitRequest(grant, path, signal, "DELETE"), null);
       return;
-    case "write":
     case "admin":
     case "owner":
       return;

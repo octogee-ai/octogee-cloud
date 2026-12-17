@@ -150,3 +150,30 @@ func TestWorkspaceAssetBinding(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicWorkspaceGiteaForbiddenMapsTo403(t *testing.T) {
+	store, d := projectFixture(t, func(r *http.Request) (*http.Response, error) {
+		p := strings.TrimPrefix(r.URL.Path, "/api/v1/repos/team/custom")
+		switch r.Method + " " + p {
+		case "GET /contents/public/index.html":
+			return projectResponse(404, ""), nil
+		case "POST /contents/public/index.html":
+			return projectResponse(403, `{"message":"user does not have write access"}`), nil
+		case "GET /issues/8":
+			return projectResponse(200, `{"number":8,"title":"Card","labels":[]}`), nil
+		case "GET /labels":
+			return projectResponse(200, `[{"id":12,"name":"status:todo"},{"id":13,"name":"status:doing"},{"id":14,"name":"status:review"}]`), nil
+		case "POST /issues/8/labels":
+			return projectResponse(403, `{"message":"user does not have write access"}`), nil
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			return projectResponse(404, ""), nil
+		}
+	})
+	d.Store = fileFixture{store}
+	bob, mm := "bob", "user2"
+	store.users["u2"] = &platformstate.PlatformUserRecord{UID: "u2", Slug: &bob, MattermostUserID: &mm}
+	h := NewPublicWorkspaceHandler(d, nil)
+	fileCall(t, h, "u2", "POST", "/save?slug=team&project=app", `{"path":"public/index.html","content":"<h1>hi</h1>"}`, 403, "Repository permission denied")
+	fileCall(t, h, "u2", "PATCH", "/issues/8/move?slug=team&project=app", `{"status":"review"}`, 403, "issue_provider_forbidden")
+}

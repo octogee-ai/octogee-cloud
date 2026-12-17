@@ -50,6 +50,10 @@ func (t *workspaceTarget) issueRequest(w http.ResponseWriter, r *http.Request, b
 		server.WriteError(w, 404, "Issue not found")
 		return
 	}
+	if errors.Is(err, errIssueForbidden) {
+		server.WriteError(w, 403, "issue_provider_forbidden")
+		return
+	}
 	if err != nil {
 		server.WriteError(w, 502, "issue_provider_failed")
 		return

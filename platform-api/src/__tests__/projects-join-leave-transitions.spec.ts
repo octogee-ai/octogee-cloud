@@ -91,7 +91,7 @@ describe("POST /api/projects/:wid/:pid/join", () => {
 
     await request(app()).post("/api/projects/mira/orbit/join").expect(200, { success: true });
 
-    expect(h.giteaApi).toHaveBeenCalledWith("mira", "orbit/collaborators/ws-joiner", "PUT", { permission: "read" });
+    expect(h.giteaApi).toHaveBeenCalledWith("mira", "orbit/collaborators/ws-joiner", "PUT", { permission: "write" });
   });
 
   it("records the member and repairs the count after chat access succeeds", async () => {

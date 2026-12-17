@@ -54,6 +54,8 @@ func fileFailure(w http.ResponseWriter, err error) bool {
 	}
 	if errors.Is(err, errIssueMissing) {
 		server.WriteError(w, 404, "File not found")
+	} else if errors.Is(err, errIssueForbidden) {
+		server.WriteError(w, 403, "Repository permission denied")
 	} else {
 		server.WriteError(w, 502, "Repository request failed")
 	}

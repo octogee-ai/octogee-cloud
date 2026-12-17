@@ -233,7 +233,7 @@ beforeEach(() => {
       if (path === project) return { id: repoId, full_name: `mira/${project}` };
       if (path === `${project}/collaborators/ws-teammate/permission`) return { permission: access.git };
       if (path !== `${project}/collaborators/ws-teammate`) continue;
-      if (method === "PUT") access.git = "read";
+      if (method === "PUT") access.git = "write";
       if (method === "DELETE") access.git = "";
       if (method === "GET" && !access.git) throw new Error("Gitea API 404");
       return null;
@@ -338,15 +338,15 @@ it.skipIf(!dsn)("serializes concurrent projects' team grants and revocations in 
     const teamAccess = () => state.workspaces.projectMembershipTeams.get("team-1", "mm-teammate");
     expect(await teamAccess()).toMatchObject({ manageTeam: true });
     expect(h.mmApi.mock.calls.filter(([path, method]) => path === "/teams/team-1/members" && method === "POST")).toHaveLength(1);
-    expect(h.access).toEqual({ chat: true, git: "read" });
-    expect(h.siblingAccess).toEqual({ chat: true, git: "read" });
+    expect(h.access).toEqual({ chat: true, git: "write" });
+    expect(h.siblingAccess).toEqual({ chat: true, git: "write" });
     expect(await state.workspaces.projectMembershipGrants.listForProject("mira", "orbit")).toHaveLength(1);
     await expect(state.workspaces.projects.delete("mira", "orbit")).rejects.toThrow();
 
     await removeTeammate(MEMBERS_URL).expect(200);
     expect(h.deleteTeam).not.toHaveBeenCalled();
     expect(h.team.present).toBe(true);
-    expect(h.siblingAccess).toEqual({ chat: true, git: "read" });
+    expect(h.siblingAccess).toEqual({ chat: true, git: "write" });
     expect(await state.workspaces.projectMembers.get("mira", "tide", "teammate-1")).toMatchObject({ role: "member" });
 
     await Promise.all([
@@ -355,7 +355,7 @@ it.skipIf(!dsn)("serializes concurrent projects' team grants and revocations in 
     ]);
     expect(await teamAccess()).toMatchObject({ manageTeam: true });
     expect(h.team.present).toBe(true);
-    expect(h.access).toEqual({ chat: true, git: "read" });
+    expect(h.access).toEqual({ chat: true, git: "write" });
     expect(h.siblingAccess).toEqual({ chat: false, git: "" });
 
     await addTeammate(SIBLING_MEMBERS_URL).expect(200);
@@ -414,7 +414,7 @@ describe("stock project teammate membership", () => {
 
     expect(h.mmApi).toHaveBeenCalledWith("/teams/team-1/members", "POST", { team_id: "team-1", user_id: "mm-teammate" }, undefined, expect.any(AbortSignal));
     expect(h.mmApi).toHaveBeenCalledWith("/channels/channel-1/members", "POST", { user_id: "mm-teammate" }, undefined, expect.any(AbortSignal));
-    expect(h.giteaApi).toHaveBeenCalledWith("mira", "orbit/collaborators/ws-teammate", "PUT", { permission: "read" }, expect.any(AbortSignal));
+    expect(h.giteaApi).toHaveBeenCalledWith("mira", "orbit/collaborators/ws-teammate", "PUT", { permission: "write" }, expect.any(AbortSignal));
     expect(h.docs.get(MEMBER)).toMatchObject({ role: "member", joinedAt: expect.any(Number) });
     expect(h.docs.get(PROJECT)).toMatchObject({ memberCount: 2, visibility: "private" });
   });
@@ -478,7 +478,7 @@ describe("stock project teammate membership", () => {
     await request(app()).post(MEMBERS_URL).send({ slug: "teammate" }).expect(200, { success: true, alreadyMember: true });
     expect(h.docs.get(MEMBER)).toEqual(member);
     expect(h.docs.get(PROJECT)).toMatchObject({ memberCount: 2 });
-    expect(h.access).toEqual({ chat: true, git: "read" });
+    expect(h.access).toEqual({ chat: true, git: "write" });
   });
 
   it("preserves an independent collaborator and existing chat membership", async () => {
@@ -506,7 +506,7 @@ describe("stock project teammate membership", () => {
 
     await revoke().expect(500);
     expect(h.docs.has(MEMBER)).toBe(true);
-    expect(h.access).toEqual({ chat: true, git: "read" });
+    expect(h.access).toEqual({ chat: true, git: "write" });
 
     await revoke().expect(200, { success: true });
     expect(h.access).toEqual({ chat: false, git: "" });
@@ -630,7 +630,7 @@ describe("project deletion paths", () => {
     const retireAgent = vi.fn(async () => {
       expect(h.docs.get(PROJECT)).toMatchObject({ pendingDeletion: true });
       expect(h.access).toEqual({ chat: false, git: "" });
-      expect(h.siblingAccess).toEqual({ chat: true, git: "read" });
+      expect(h.siblingAccess).toEqual({ chat: true, git: "write" });
       await addTeammate(MEMBERS_URL).expect(409);
     });
 
