@@ -134,9 +134,22 @@ preload_gateway_image() {
 customize_guest() {
   log "gateway image"
   preload_gateway_image
+  local openshell_guest_env=""
+  if [[ -n "${OPENSHELL_VERSION:-}" ]]; then
+    [[ "$OPENSHELL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]] || die "invalid OPENSHELL_VERSION"
+    openshell_guest_env+=" OPENSHELL_VERSION=${OPENSHELL_VERSION}"
+  fi
+  if [[ -n "${OPENSHELL_SHA256:-}" ]]; then
+    [[ "$OPENSHELL_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "invalid OPENSHELL_SHA256"
+    openshell_guest_env+=" OPENSHELL_SHA256=${OPENSHELL_SHA256}"
+  fi
+  if [[ -n "${OPENSHELL_GATEWAY_SHA256:-}" ]]; then
+    [[ "$OPENSHELL_GATEWAY_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "invalid OPENSHELL_GATEWAY_SHA256"
+    openshell_guest_env+=" OPENSHELL_GATEWAY_SHA256=${OPENSHELL_GATEWAY_SHA256}"
+  fi
   tar -C "$PAYLOAD" -czf "$WORK/customize-payload.tgz" customize.sh rootfs desktop-rootfs
   guest_scp "$WORK/customize-payload.tgz" "octo@127.0.0.1:/tmp/customize-payload.tgz"
-  guest_ssh 'rm -rf /tmp/customize && mkdir -p /tmp/customize && tar -C /tmp/customize -xzf /tmp/customize-payload.tgz && sudo -n env BASE_ONLY='"${BASE_ONLY:-0}"' OMARCHY_VERSION='"$OMARCHY_VERSION"' IMAGE_NAME='"$IMAGE_NAME"' bash /tmp/customize/customize.sh' < "$WORK/luks_passphrase" 2>&1 | sed -u 's/^/  [guest] /'
+  guest_ssh 'rm -rf /tmp/customize && mkdir -p /tmp/customize && tar -C /tmp/customize -xzf /tmp/customize-payload.tgz && sudo -n env BASE_ONLY='"${BASE_ONLY:-0}"' OMARCHY_VERSION='"$OMARCHY_VERSION"' IMAGE_NAME='"$IMAGE_NAME""${openshell_guest_env}"' bash /tmp/customize/customize.sh' < "$WORK/luks_passphrase" 2>&1 | sed -u 's/^/  [guest] /'
 }
 
 guest_started=0

@@ -15,6 +15,18 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NOVNC_VERSION="${NOVNC_VERSION:-1.7.0}"
 NOVNC_SHA256="${NOVNC_SHA256:-b1003a11b6e6e8d8f7f5e5586daae7f8ca651d8aee0aa155ff9ac841c48f52c6}"
 WEBSOCKIFY_VERSION="${WEBSOCKIFY_VERSION:-0.13.0}"
+# Optional distro-agnostic NVIDIA OpenShell release tarball pin (no snapd required).
+# Set OPENSHELL_SHA256 (and optionally OPENSHELL_GATEWAY_SHA256) to a pinned 64-hex
+# SHA-256 digest from https://github.com/ai-openshell/openshell/releases to enable
+# verified installation; left empty by default so customize.sh never runs an unverified download.
+OPENSHELL_VERSION="${OPENSHELL_VERSION:-0.1.11}"
+OPENSHELL_ARCH="${OPENSHELL_ARCH:-x86_64}"
+OPENSHELL_SHA256="${OPENSHELL_SHA256:-}"
+OPENSHELL_RELEASE_BASE_URL="${OPENSHELL_RELEASE_BASE_URL:-https://github.com/ai-openshell/openshell/releases/download}"
+OPENSHELL_TARBALL_URL="${OPENSHELL_TARBALL_URL:-${OPENSHELL_RELEASE_BASE_URL}/v${OPENSHELL_VERSION}/openshell-${OPENSHELL_ARCH}-unknown-linux-musl.tar.gz}"
+OPENSHELL_GATEWAY_SHA256="${OPENSHELL_GATEWAY_SHA256:-}"
+OPENSHELL_GATEWAY_TARBALL_URL="${OPENSHELL_GATEWAY_TARBALL_URL:-${OPENSHELL_RELEASE_BASE_URL}/v${OPENSHELL_VERSION}/openshell-gateway-${OPENSHELL_ARCH}-unknown-linux-gnu.tar.gz}"
+OPENSHELL_INSTALL_DIR="${OPENSHELL_INSTALL_DIR:-/usr/local/bin}"
 
 log() { printf '%s %s\n' "$(date -u +%H:%M:%S) [customize]" "$*"; }
 
@@ -82,6 +94,56 @@ with tempfile.NamedTemporaryFile(dir=script.parent, prefix=".omarchy-sleep-lock-
 PYTHON
 }
 
+install_openshell_tarball() {
+  local label="$1" url="$2" sha256="$3" binary_name="$4" install_dir="$5"
+  [[ "$sha256" =~ ^[0-9a-f]{64}$ ]] || {
+    echo "customize.sh: ${label} must be a 64-character lowercase hex SHA-256 digest (refusing unverified download)" >&2
+    return 1
+  }
+  local tmp bin status=0
+  tmp="$(mktemp -d)"
+  if curl -fsSL "$url" -o "$tmp/release.tgz" \
+    && printf '%s  %s\n' "$sha256" "$tmp/release.tgz" | sha256sum -c --quiet - \
+    && mkdir -p "$tmp/extract" \
+    && tar -xzf "$tmp/release.tgz" -C "$tmp/extract"; then
+    bin="$(find "$tmp/extract" -type f -name "$binary_name" | head -n1)"
+    if [[ -z "$bin" ]]; then
+      echo "customize.sh: ${label} archive did not contain binary ${binary_name}" >&2
+      status=1
+    elif ! install -d -m 0755 "$install_dir" || ! install -m 0755 "$bin" "${install_dir}/${binary_name}"; then
+      status=1
+    fi
+  else
+    status=1
+  fi
+  rm -rf "$tmp"
+  return "$status"
+}
+
+install_openshell() {
+  if [[ -z "$OPENSHELL_SHA256" && -z "$OPENSHELL_GATEWAY_SHA256" ]]; then
+    log "openshell ${OPENSHELL_VERSION} skipped (set OPENSHELL_SHA256 to install verified release tarball)"
+    return 0
+  fi
+  [[ "$OPENSHELL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]] || {
+    echo "customize.sh: invalid OPENSHELL_VERSION: $OPENSHELL_VERSION" >&2
+    return 1
+  }
+  [[ "$OPENSHELL_ARCH" =~ ^(x86_64|aarch64)$ ]] || {
+    echo "customize.sh: unsupported OPENSHELL_ARCH: $OPENSHELL_ARCH" >&2
+    return 1
+  }
+  if [[ -n "$OPENSHELL_SHA256" ]]; then
+    log "openshell ${OPENSHELL_VERSION} (${OPENSHELL_ARCH} musl tarball)"
+    install_openshell_tarball "OPENSHELL_SHA256" "$OPENSHELL_TARBALL_URL" "$OPENSHELL_SHA256" "openshell" "$OPENSHELL_INSTALL_DIR"
+    "${OPENSHELL_INSTALL_DIR}/openshell" --version >/dev/null
+  fi
+  if [[ -n "$OPENSHELL_GATEWAY_SHA256" ]]; then
+    log "openshell-gateway ${OPENSHELL_VERSION} (${OPENSHELL_ARCH} tarball)"
+    install_openshell_tarball "OPENSHELL_GATEWAY_SHA256" "$OPENSHELL_GATEWAY_TARBALL_URL" "$OPENSHELL_GATEWAY_SHA256" "openshell-gateway" "$OPENSHELL_INSTALL_DIR"
+  fi
+}
+
 log "packages from the Arch Linux Archive snapshot ${ARCH_SNAPSHOT}"
 package_config="$HERE/pacman-build.conf"
 cat > "$package_config" <<PACMAN
@@ -136,12 +198,16 @@ tar -xzf /tmp/novnc.tgz -C /opt/novnc --strip-components=1
 rm -f /tmp/novnc.tgz
 pip install --quiet --break-system-packages --no-cache-dir "websockify==${WEBSOCKIFY_VERSION}"
 
+install_openshell
+
 log "desktop session files"
 configure_omarchy_suspend_lock /usr/bin/omarchy-system-sleep-lock
 cp -R --no-preserve=all "$HERE/desktop-rootfs/." /
 cp -R --no-preserve=all "$HERE/rootfs/." /
-chown -R root:root /usr/local/bin/octo-shims /usr/share/omarchy/octo-desktop /etc/systemd/system/octo-*.service /etc/systemd/system/octo-*.timer /etc/systemd/logind.conf.d/octo-desktop.conf /etc/modules-load.d/octo-desktop.conf /etc/sudoers.d/octo-desktop /usr/local/bin/octo-desktop-* /usr/local/bin/octo-metadata-ssh-keys
-chmod 0755 /usr/local/bin/octo-desktop-* /usr/local/bin/octo-shims/* /usr/local/bin/octo-metadata-ssh-keys /usr/local/bin/octo-gateway-agent /usr/local/bin/octo-gateway-firewall /usr/local/bin/octo-grow-root /usr/local/bin/octo-home-disk /usr/local/bin/octo-home-migrate /usr/local/bin/octo-home-recovery /usr/local/bin/octo-scratch-storage /usr/local/bin/octo-limine-enroll /usr/local/bin/octo-desktop-tool-storage /usr/local/bin/docker-credential-octogee
+chown -R root:root /usr/local/bin/octo-shims /usr/share/omarchy/octo-desktop /etc/systemd/system/octo-*.service /etc/systemd/system/octo-*.timer /etc/systemd/logind.conf.d/octo-desktop.conf /etc/modules-load.d/octo-desktop.conf /etc/sudoers.d/octo-desktop /etc/octogee /usr/local/bin/octo-desktop-* /usr/local/bin/octo-metadata-ssh-keys /usr/local/bin/octo-openshell-gateway
+chmod 0755 /usr/local/bin/octo-desktop-* /usr/local/bin/octo-shims/* /usr/local/bin/octo-metadata-ssh-keys /usr/local/bin/octo-gateway-agent /usr/local/bin/octo-gateway-firewall /usr/local/bin/octo-openshell-gateway /usr/local/bin/octo-grow-root /usr/local/bin/octo-home-disk /usr/local/bin/octo-home-migrate /usr/local/bin/octo-home-recovery /usr/local/bin/octo-scratch-storage /usr/local/bin/octo-limine-enroll /usr/local/bin/octo-desktop-tool-storage /usr/local/bin/docker-credential-octogee
+chmod 0644 /etc/octogee/openshell-builder-policy.yaml
+install -d -o root -g root -m 0700 /var/lib/octogee/openshell
 chmod 0440 /etc/sudoers.d/octo-desktop
 rm -f /etc/sudoers.d/zz-octo-nopasswd /etc/sudoers.d/zz-octo-build
 visudo -cf /etc/sudoers.d/octo-desktop >/dev/null

@@ -48,11 +48,12 @@ wait_for_metadata_change() {
 
 for _ in $(seq 1 60); do meta instance/id >/dev/null 2>&1 && break; sleep 2; done
 
-# The agent (root) may read the metadata server; the gateway runtime (uid 1000)
-# may not: the VM's identity reaches the runtime only as the token files the
-# agent writes, the same posture the pod has.
-iptables -C OUTPUT -d 169.254.169.254 -m owner --uid-owner 1000 -j REJECT 2>/dev/null \
-  || iptables -I OUTPUT -d 169.254.169.254 -m owner --uid-owner 1000 -j REJECT
+# The agent (root) may read the metadata server; the host-networked gateway
+# runtime (uid 1000) may not: the VM's identity reaches the runtime only as the
+# token files the agent writes, the same posture the pod has. Bridged containers
+# (including OpenShell sandboxes) are fenced in DOCKER-USER by octo-gateway-firewall.
+iptables -w -C OUTPUT -d 169.254.169.254 -m owner --uid-owner 1000 -j REJECT 2>/dev/null \
+  || iptables -w -I OUTPUT -d 169.254.169.254 -m owner --uid-owner 1000 -j REJECT
 
 CLUSTER_POD_CIDR="$(attr cluster-pod-cidr)"
 OCTO_CLUSTER_POD_CIDR="$CLUSTER_POD_CIDR" "$GATEWAY_FIREWALL_BIN"
