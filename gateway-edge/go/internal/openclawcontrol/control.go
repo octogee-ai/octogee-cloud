@@ -1792,6 +1792,13 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 		h, err := openclawrpc.OpenClawProxyIdentityHeaders(sess.UID, auth.ClientIP(r, 2), "https", "")
 		if err == nil {
 			hdr = h
+			origin := s.opts.APIOrigin
+			if origin == "" {
+				origin, _ = openclawrpc.OpenClawProxyOrigin(s.opts.Getenv)
+			}
+			if origin != "" {
+				hdr.Set("Origin", origin)
+			}
 		}
 	}
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), 10*time.Second)
