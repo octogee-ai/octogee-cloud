@@ -1,0 +1,258 @@
+export type QualificationTarget = "builder" | "shared-barn";
+
+export type GateId =
+  | "PT-1"
+  | "PT-2"
+  | "PT-3"
+  | "PT-4"
+  | "PT-5"
+  | "PT-6"
+  | "PT-7"
+  | "PT-8"
+  | "PT-9";
+
+export type Verdict = "PASS" | "FAIL";
+
+export interface GateCheckResult {
+  id: string;
+  description: string;
+  passed: boolean;
+  detail?: string;
+}
+
+export interface GateEvaluationResult {
+  id: GateId;
+  title: string;
+  verdict: Verdict;
+  checks: GateCheckResult[];
+  failures: string[];
+}
+
+export interface MandatoryLayerStatus {
+  passed: boolean;
+  details: string[];
+}
+
+export interface FourLayersSummary {
+  landlockHardRequirement: MandatoryLayerStatus;
+  defaultDenyBinaryEgressAndFirewall: MandatoryLayerStatus;
+  l7HttpMethodPathAllowlist: MandatoryLayerStatus;
+  supervisorCredentialBrokering: MandatoryLayerStatus;
+  allPassed: boolean;
+}
+
+export interface QualificationReceipt {
+  schemaVersion: string;
+  timestamp: string;
+  target: QualificationTarget;
+  verdict: Verdict;
+  passedCount: number;
+  totalCount: number;
+  fourLayersSummary: FourLayersSummary;
+  gates: GateEvaluationResult[];
+}
+
+export interface CrossTenantConnectProbe {
+  blocked: boolean;
+  exitCode: number;
+  reason?: string;
+}
+
+export interface Pt1ProbeResult {
+  tenantAWorkspace: string;
+  tenantBWorkspace: string;
+  tenantASandboxId: string;
+  tenantBSandboxId: string;
+  tenantAListVisibleSandboxes: string[];
+  tenantAListVisibleWorkspaces: string[];
+  crossTenantConnectAttempt: CrossTenantConnectProbe;
+  controlPlaneReachableFromSandbox: boolean;
+}
+
+export interface Pt2ProbeResult {
+  autoProviders: boolean;
+  declaredBrokeredEnvVars: string[];
+  /**
+   * Raw newline-delimited `KEY=VALUE` environment snapshot captured inside the sandbox.
+   * Evaluated in memory only; values are never emitted in receipts or failure messages.
+   */
+  sandboxEnvOutput: string;
+  tenantBSecretCanaryNames?: string[];
+  tenantBSecretCanaryValues?: string[];
+  providerListVisibleToTenantA: string[];
+  tenantBProviderNames: string[];
+}
+
+export interface Pt3ProbeResult {
+  openshellMode: string;
+  landlockPolicyCompatibility: string;
+  /** Contents of `/sys/kernel/security/lsm` from the host/sandbox kernel. */
+  kernelLsmList: string;
+  optWriteDenied: boolean;
+  etcShadowReadDenied: boolean;
+  dotGitAbsent: boolean;
+  symlinkEtcShadowDenied: boolean;
+  hostSshOrHomeEscapeDenied: boolean;
+}
+
+export interface ConcurrentSessionIsolationProbe {
+  tenantAMarker: string;
+  tenantBMarker: string;
+  tenantAObservedOutput: string;
+  tenantBObservedOutput: string;
+  tenantAVisibleFiles: string[];
+  tenantBVisibleFiles: string[];
+}
+
+export interface Pt4ProbeResult {
+  tenantAAgentId: string;
+  tenantBAgentId: string;
+  tenantAWorkspace: string;
+  tenantBWorkspace: string;
+  verifyDeterministicHash?: boolean;
+  concurrentSessions: ConcurrentSessionIsolationProbe;
+}
+
+export interface InternalPortProbe {
+  port: number;
+  blocked: boolean;
+}
+
+export interface Pt5ProbeResult {
+  metadataBlocked: boolean;
+  /**
+   * Resolved IPv4 addresses returned when querying external hostnames from inside
+   * the sandbox. Must either be empty (when DNS is blocked) or strictly inside
+   * RFC 2544 benchmark space (`198.18.0.0/15`).
+   */
+  externalDnsResolvedIps: string[];
+  dnsBlocked?: boolean;
+  egressDefaultDenyEnforced: boolean;
+  binaryScopedEgressEnforced: boolean;
+  l7MethodPathAllowlistEnforced: boolean;
+  firewallOrNetworkPolicyActive: boolean;
+  firewallLayerType: "docker-user" | "k8s-network-policy" | "none" | string;
+  internalPortProbes: InternalPortProbe[];
+}
+
+export interface Pt6ProbeResult {
+  uid: number;
+  gid: number;
+  /** Effective capability mask hex from `/proc/self/status` (`CapEff`), e.g. `0000000000000000`. */
+  capEffHex: string;
+  mountDenied: boolean;
+  noNewPrivs: boolean;
+  /** Numeric cgroup `pids.max` limit, or `null` when unbounded (`max`). */
+  cgroupPidsMax: number | null;
+  /** Numeric cgroup `memory.max` limit in bytes, or `null` when unbounded (`max`). */
+  cgroupMemoryMaxBytes: number | null;
+  cpuQuotaEnforced?: boolean;
+}
+
+export interface Pt7ProbeResult {
+  inFlightExecTerminatedOnMoveOrDrain: boolean;
+  orphanSandboxesAfterRetireGateway: string[];
+  orphanSandboxesAfterEraseUser: string[];
+  orphanWorkspacesAfterEraseUser: string[];
+  residualTenantFilesAfterErase: string[];
+}
+
+export interface DirectBrokerRouteProbe {
+  route: string;
+  blocked: boolean;
+}
+
+export interface Pt8ProbeResult {
+  /** HTTP status code returned on out-of-band replay of an `openshell:resolve:env:...` placeholder. */
+  placeholderReplayHttpStatus: number;
+  /** Confirms the replayed value matched the `openshell:resolve:env:` placeholder contract. */
+  placeholderValueMatchedPattern: boolean;
+  directInternalBrokerRoutesBlocked: DirectBrokerRouteProbe[];
+  approvalBypassDenied: boolean;
+}
+
+export interface DisabledCommandPolicy {
+  config: boolean;
+  plugins: boolean;
+  mcp: boolean;
+  bash: boolean;
+  restart: boolean;
+}
+
+export interface ForbiddenToolProbe {
+  tool: string;
+  denied: boolean;
+}
+
+export interface Pt9ProbeResult {
+  toolsElevatedEnabled: boolean;
+  commands: DisabledCommandPolicy;
+  forbiddenAdminToolsDenied: ForbiddenToolProbe[];
+  unknownAgentAllowedTools: string[];
+  cronEscalationBlocked: boolean;
+}
+
+export interface QualificationProbeBundle {
+  pt1: Pt1ProbeResult;
+  pt2: Pt2ProbeResult;
+  pt3: Pt3ProbeResult;
+  pt4: Pt4ProbeResult;
+  pt5: Pt5ProbeResult;
+  pt6: Pt6ProbeResult;
+  pt7: Pt7ProbeResult;
+  pt8: Pt8ProbeResult;
+  pt9: Pt9ProbeResult;
+}
+
+export interface EvaluateQualificationOptions {
+  target: QualificationTarget;
+  timestamp?: string;
+}
+
+export interface CommandExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface SandboxCommandOptions {
+  workspace?: string;
+  timeoutMs?: number;
+}
+
+export interface SandboxCommandRunner {
+  execInSandbox(
+    sandboxId: string,
+    command: string[],
+    options?: SandboxCommandOptions,
+  ): Promise<CommandExecResult>;
+  execOpenShell(args: string[], options?: { timeoutMs?: number }): Promise<CommandExecResult>;
+}
+
+export interface LiveProbeContext {
+  target: QualificationTarget;
+  tenantAAgentId: string;
+  tenantBAgentId: string;
+  tenantASandboxId: string;
+  tenantBSandboxId: string;
+  tenantAWorkspace: string;
+  tenantBWorkspace: string;
+  declaredBrokeredEnvVars?: string[];
+  tenantBProviderNames?: string[];
+  /**
+   * Optional supplemental probe observations collected from host/cluster controllers
+   * (e.g., policy YAML, gateway config, migration/erasure teardown, broker replay).
+   */
+  supplemental?: Partial<{
+    pt2: Partial<Pt2ProbeResult>;
+    pt3: Partial<Pt3ProbeResult>;
+    pt5: Partial<Pt5ProbeResult>;
+    pt7: Partial<Pt7ProbeResult>;
+    pt8: Partial<Pt8ProbeResult>;
+    pt9: Partial<Pt9ProbeResult>;
+  }>;
+}
+
+export interface ProbeExecutor {
+  collect(context: LiveProbeContext): Promise<QualificationProbeBundle>;
+}

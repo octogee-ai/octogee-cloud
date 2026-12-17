@@ -1,0 +1,332 @@
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { parse as parseYaml } from "yaml";
+import { expectedOpenShellWorkspaceName } from "./constants.ts";
+import { evaluateQualificationSuite } from "./evaluators.ts";
+import { DEFAULT_TENANT_A_AGENT_ID, DEFAULT_TENANT_B_AGENT_ID } from "./fixtures.ts";
+import {
+  LiveOpenShellProbeExecutor,
+  OfflineFixtureProbeExecutor,
+  OpenShellCliCommandRunner,
+} from "./probe-runner.ts";
+import type {
+  LiveProbeContext,
+  ProbeExecutor,
+  QualificationReceipt,
+  QualificationTarget,
+  SandboxCommandRunner,
+} from "./types.ts";
+
+export type QualificationMode = "offline" | "live";
+
+export interface ParsedQualificationCliArgs {
+  mode: QualificationMode;
+  target: QualificationTarget;
+  outputPath?: string;
+  openshellBin: string;
+  tenantAAgentId: string;
+  tenantBAgentId: string;
+  tenantASandboxId: string;
+  tenantBSandboxId: string;
+  tenantAWorkspace?: string;
+  tenantBWorkspace?: string;
+  policyFilePath?: string;
+  configFilePath?: string;
+  probeFilePath?: string;
+}
+
+export interface QualificationCliDeps {
+  executor?: ProbeExecutor;
+  commandRunner?: SandboxCommandRunner;
+  timestamp?: string;
+  writeStdout?: (line: string) => void;
+}
+
+export interface QualificationCliResult {
+  exitCode: number;
+  receipt: QualificationReceipt;
+  outputPath?: string;
+}
+
+function readArgValue(argv: string[], index: number, flag: string): { value: string; step: number } {
+  const token = argv[index];
+  const eqIndex = token.indexOf("=");
+  if (eqIndex !== -1) {
+    return { value: token.slice(eqIndex + 1), step: 1 };
+  }
+  const nextValue = argv[index + 1];
+  if (nextValue === undefined) {
+    throw new Error(`Missing value for CLI flag ${flag}`);
+  }
+  return { value: nextValue, step: 2 };
+}
+
+export function parseQualificationCliArgs(argv: string[]): ParsedQualificationCliArgs {
+  const parsed: ParsedQualificationCliArgs = {
+    mode: "offline",
+    target: "shared-barn",
+    openshellBin: "openshell",
+    tenantAAgentId: DEFAULT_TENANT_A_AGENT_ID,
+    tenantBAgentId: DEFAULT_TENANT_B_AGENT_ID,
+    tenantASandboxId: "octogee-test-sbx-a",
+    tenantBSandboxId: "octogee-test-sbx-b",
+  };
+
+  let index = 0;
+  while (index < argv.length) {
+    const token = argv[index];
+    if (token === "--") {
+      index += 1;
+      continue;
+    }
+    const flag = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
+    let step = 1;
+
+    switch (flag) {
+      case "--mode": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        if (res.value !== "offline" && res.value !== "live") {
+          throw new Error(`Invalid --mode "${res.value}"; expected "offline" or "live".`);
+        }
+        parsed.mode = res.value;
+        break;
+      }
+      case "--target": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        if (res.value !== "builder" && res.value !== "shared-barn") {
+          throw new Error(`Invalid --target "${res.value}"; expected "builder" or "shared-barn".`);
+        }
+        parsed.target = res.value;
+        break;
+      }
+      case "--output": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        parsed.outputPath = res.value;
+        break;
+      }
+      case "--openshell-bin": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        parsed.openshellBin = res.value;
+        break;
+      }
+      case "--agent-a": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        parsed.tenantAAgentId = res.value;
+        break;
+      }
+      case "--agent-b": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        parsed.tenantBAgentId = res.value;
+        break;
+      }
+      case "--sandbox-a": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        parsed.tenantASandboxId = res.value;
+        break;
+      }
+      case "--sandbox-b": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        parsed.tenantBSandboxId = res.value;
+        break;
+      }
+      case "--workspace-a": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        parsed.tenantAWorkspace = res.value;
+        break;
+      }
+      case "--workspace-b": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        parsed.tenantBWorkspace = res.value;
+        break;
+      }
+      case "--policy-file": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        parsed.policyFilePath = res.value;
+        break;
+      }
+      case "--config-file": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        parsed.configFilePath = res.value;
+        break;
+      }
+      case "--probe-file": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        parsed.probeFilePath = res.value;
+        break;
+      }
+      default:
+        throw new Error(`Unknown CLI argument "${token}".`);
+    }
+
+    index += step;
+  }
+
+  return parsed;
+}
+
+function loadSupplementalContext(args: ParsedQualificationCliArgs): LiveProbeContext["supplemental"] {
+  const supplemental: NonNullable<LiveProbeContext["supplemental"]> = {};
+
+  if (args.policyFilePath) {
+    const policyRaw = readFileSync(args.policyFilePath, "utf8");
+    const policyDoc = parseYaml(policyRaw) as {
+      landlock?: { compatibility?: string };
+    } | null;
+    if (policyDoc?.landlock?.compatibility) {
+      supplemental.pt3 = {
+        ...supplemental.pt3,
+        landlockPolicyCompatibility: policyDoc.landlock.compatibility,
+      };
+    }
+  }
+
+  if (args.configFilePath) {
+    const configRaw = readFileSync(args.configFilePath, "utf8");
+    const configDoc = JSON.parse(configRaw) as {
+      plugins?: {
+        entries?: {
+          openshell?: {
+            config?: {
+              autoProviders?: boolean;
+              mode?: string;
+            };
+          };
+        };
+      };
+      tools?: {
+        elevated?: {
+          enabled?: boolean;
+        };
+      };
+      commands?: {
+        config?: boolean;
+        plugins?: boolean;
+        mcp?: boolean;
+        bash?: boolean;
+        restart?: boolean;
+      };
+    };
+
+    const osCfg = configDoc.plugins?.entries?.openshell?.config;
+    if (typeof osCfg?.autoProviders === "boolean") {
+      supplemental.pt2 = { ...supplemental.pt2, autoProviders: osCfg.autoProviders };
+    }
+    if (typeof osCfg?.mode === "string") {
+      supplemental.pt3 = { ...supplemental.pt3, openshellMode: osCfg.mode };
+    }
+    if (typeof configDoc.tools?.elevated?.enabled === "boolean") {
+      supplemental.pt9 = {
+        ...supplemental.pt9,
+        toolsElevatedEnabled: configDoc.tools.elevated.enabled,
+      };
+    }
+    if (configDoc.commands) {
+      supplemental.pt9 = {
+        ...supplemental.pt9,
+        commands: {
+          config: Boolean(configDoc.commands.config),
+          plugins: Boolean(configDoc.commands.plugins),
+          mcp: Boolean(configDoc.commands.mcp),
+          bash: Boolean(configDoc.commands.bash),
+          restart: Boolean(configDoc.commands.restart),
+        },
+      };
+    }
+  }
+
+  if (args.probeFilePath) {
+    const probeRaw = readFileSync(args.probeFilePath, "utf8");
+    const probeOverrides = JSON.parse(probeRaw) as NonNullable<LiveProbeContext["supplemental"]>;
+    return {
+      pt2: { ...supplemental.pt2, ...probeOverrides.pt2 },
+      pt3: { ...supplemental.pt3, ...probeOverrides.pt3 },
+      pt5: { ...supplemental.pt5, ...probeOverrides.pt5 },
+      pt7: { ...supplemental.pt7, ...probeOverrides.pt7 },
+      pt8: { ...supplemental.pt8, ...probeOverrides.pt8 },
+      pt9: { ...supplemental.pt9, ...probeOverrides.pt9 },
+    };
+  }
+
+  return supplemental;
+}
+
+export async function runQualificationCli(
+  argv: string[],
+  deps: QualificationCliDeps = {},
+): Promise<QualificationCliResult> {
+  const args = parseQualificationCliArgs(argv);
+  const tenantAWorkspace =
+    args.tenantAWorkspace ?? expectedOpenShellWorkspaceName(args.tenantAAgentId);
+  const tenantBWorkspace =
+    args.tenantBWorkspace ?? expectedOpenShellWorkspaceName(args.tenantBAgentId);
+
+  const executor: ProbeExecutor =
+    deps.executor ??
+    (args.mode === "offline"
+      ? new OfflineFixtureProbeExecutor()
+      : new LiveOpenShellProbeExecutor(
+          deps.commandRunner ?? new OpenShellCliCommandRunner(args.openshellBin),
+        ));
+
+  const context: LiveProbeContext = {
+    target: args.target,
+    tenantAAgentId: args.tenantAAgentId,
+    tenantBAgentId: args.tenantBAgentId,
+    tenantASandboxId: args.tenantASandboxId,
+    tenantBSandboxId: args.tenantBSandboxId,
+    tenantAWorkspace,
+    tenantBWorkspace,
+    supplemental: args.mode === "live" ? loadSupplementalContext(args) : undefined,
+  };
+
+  const probeResults = await executor.collect(context);
+  const receipt = evaluateQualificationSuite(probeResults, {
+    target: args.target,
+    timestamp: deps.timestamp,
+  });
+
+  const serialized = `${JSON.stringify(receipt, null, 2)}\n`;
+  if (args.outputPath) {
+    mkdirSync(path.dirname(path.resolve(args.outputPath)), { recursive: true });
+    writeFileSync(args.outputPath, serialized, { encoding: "utf8", mode: 0o644 });
+  }
+
+  const writeStdout = deps.writeStdout ?? ((text: string) => process.stdout.write(text));
+  writeStdout(serialized);
+
+  return {
+    exitCode: receipt.verdict === "PASS" ? 0 : 1,
+    receipt,
+    outputPath: args.outputPath,
+  };
+}
+
+const isDirectEntrypoint =
+  typeof process.argv[1] === "string" &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isDirectEntrypoint) {
+  runQualificationCli(process.argv.slice(2))
+    .then((result) => {
+      process.exitCode = result.exitCode;
+    })
+    .catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`openshell-qualification error: ${message}\n`);
+      process.exitCode = 2;
+    });
+}
