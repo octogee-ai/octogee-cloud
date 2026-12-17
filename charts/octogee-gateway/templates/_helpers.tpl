@@ -306,9 +306,77 @@ CGNAT (100.64/10), loopback (127/8), and unspecified (0/8).
 {{- end -}}
 
 {{/*
+Validate a public IPv6 address or CIDR (when allowCidr is true).
+Permits ONLY canonical hex IPv6 addresses/CIDRs strictly within Global Unicast
+2000::/3 (first hextet 2000..3fff and prefix 3..128), while also denying
+6to4 (2002::/16, which embeds arbitrary IPv4) and RFC 3849 documentation
+(2001:db8::/32). Automatically rejects broad supernets (8000::/1, fe00::/8, ::/0),
+loopback (::1), link-local (fe80::/10), ULA (fc00::/7), multicast (ff00::/8),
+IPv4-compatible (::169.254.169.254), IPv4-mapped (::ffff:169.254.169.254),
+and NAT64 (64:ff9b::/96, 64:ff9b:1::/48).
+*/}}
+{{- define "octogee-gateway.assertOpenShellPublicIpv6" -}}
+{{- $raw := toString (.value | default "") | trim -}}
+{{- $label := .label -}}
+{{- $allowCidr := .allowCidr | default false -}}
+{{- $lower := lower $raw -}}
+{{- $parts := splitList "/" $lower -}}
+{{- $addr := index $parts 0 -}}
+{{- if eq (len $parts) 2 -}}
+{{- if not $allowCidr -}}
+{{- fail (printf "openshell.shared: %s %q must be an IPv6 address, not a CIDR" $label $raw) -}}
+{{- end -}}
+{{- $pStr := index $parts 1 -}}
+{{- if not (regexMatch `^(?:[3-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$` $pStr) -}}
+{{- fail (printf "openshell.shared: IPv6 %s %q must have prefix length 3..128 (cannot broaden outside 2000::/3)" $label $raw) -}}
+{{- end -}}
+{{- else if ne (len $parts) 1 -}}
+{{- fail (printf "openshell.shared: invalid IPv6 %s %q" $label $raw) -}}
+{{- end -}}
+{{- if or (eq $addr "") (not (regexMatch `^[0-9a-f:]+$` $addr)) (hasPrefix ":" $addr) (contains ":::" $addr) -}}
+{{- fail (printf "openshell.shared: forbidden or invalid IPv6 %s %q (only Global Unicast 2000::/3 is permitted)" $label $raw) -}}
+{{- end -}}
+{{- if and (hasSuffix ":" $addr) (not (hasSuffix "::" $addr)) -}}
+{{- fail (printf "openshell.shared: invalid IPv6 %s %q" $label $raw) -}}
+{{- end -}}
+{{- $halves := splitList "::" $addr -}}
+{{- if gt (len $halves) 2 -}}
+{{- fail (printf "openshell.shared: invalid IPv6 %s %q (multiple '::' compressions)" $label $raw) -}}
+{{- end -}}
+{{- $leftHextets := splitList ":" (index $halves 0) -}}
+{{- $rightHextets := list -}}
+{{- if eq (len $halves) 2 -}}
+{{- if ne (index $halves 1) "" -}}
+{{- $rightHextets = splitList ":" (index $halves 1) -}}
+{{- end -}}
+{{- if gt (add (len $leftHextets) (len $rightHextets)) 7 -}}
+{{- fail (printf "openshell.shared: invalid IPv6 %s %q (too many hextets)" $label $raw) -}}
+{{- end -}}
+{{- else if ne (len $leftHextets) 8 -}}
+{{- fail (printf "openshell.shared: invalid IPv6 %s %q (expected 8 hextets)" $label $raw) -}}
+{{- end -}}
+{{- range $h := concat $leftHextets $rightHextets -}}
+{{- if not (regexMatch `^[0-9a-f]{1,4}$` $h) -}}
+{{- fail (printf "openshell.shared: invalid IPv6 hextet %q in %s %q" $h $label $raw) -}}
+{{- end -}}
+{{- end -}}
+{{- $first := index $leftHextets 0 -}}
+{{- if not (regexMatch `^[23][0-9a-f]{3}$` $first) -}}
+{{- fail (printf "openshell.shared: forbidden IPv6 %s %q (only Global Unicast 2000::/3 is permitted)" $label $raw) -}}
+{{- end -}}
+{{- if eq $first "2002" -}}
+{{- fail (printf "openshell.shared: forbidden IPv6 %s %q (6to4 2002::/16 is denied)" $label $raw) -}}
+{{- end -}}
+{{- if and (eq $first "2001") (ge (len $leftHextets) 2) (regexMatch `^0?db8$` (index $leftHextets 1)) -}}
+{{- fail (printf "openshell.shared: forbidden IPv6 %s %q (documentation range 2001:db8::/32 is denied)" $label $raw) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Validate a public OpenShell policy egress target (hostname, IP, or CIDR when allowCidr=true).
-Rejects metadata hosts, localhost, wildcards, IPv6 link-local/ULA/loopback/unspecified/IPv4-mapped,
-ambiguous numeric literals, and any IPv4 overlapping 169.254.0.0/16, RFC1918, CGNAT, or loopback.
+Rejects metadata hosts, localhost, wildcards, any IPv6 outside Global Unicast 2000::/3
+(plus 6to4/documentation), ambiguous numeric literals, and any IPv4 overlapping
+169.254.0.0/16, RFC1918, CGNAT, or loopback.
 */}}
 {{- define "octogee-gateway.assertOpenShellPublicTarget" -}}
 {{- $raw := toString (.value | default "") | trim -}}
@@ -324,10 +392,8 @@ ambiguous numeric literals, and any IPv4 overlapping 169.254.0.0/16, RFC1918, CG
 {{- if or (eq $lower "") (eq $lower "localhost") (hasSuffix ".localhost" $lower) (eq $lower "metadata") (eq $lower "metadata.goog") (eq $lower "metadata.google.internal") (hasSuffix ".metadata.goog" $lower) (hasSuffix ".metadata.google.internal" $lower) -}}
 {{- fail (printf "openshell.shared: forbidden %s %q (metadata and loopback hosts must remain denied)" $label $raw) -}}
 {{- end -}}
-{{- if contains ":" $lower -}}
-{{- if or (eq $lower "::") (hasPrefix "::/" $lower) (eq $lower "::1") (hasPrefix "::1/" $lower) (contains ":ffff:" $lower) (regexMatch `^0+:` $lower) (regexMatch `^fe[89ab][0-9a-f]:` $lower) (regexMatch `^f[cd][0-9a-f]{2}:` $lower) -}}
-{{- fail (printf "openshell.shared: forbidden IPv6 %s %q (link-local, ULA, loopback, unspecified, and IPv4-mapped addresses are denied)" $label $raw) -}}
-{{- end -}}
+{{- if contains ":" $raw -}}
+{{- include "octogee-gateway.assertOpenShellPublicIpv6" (dict "value" $raw "label" $label "allowCidr" $allowCidr) -}}
 {{- else if contains "/" $lower -}}
 {{- if not $allowCidr -}}
 {{- fail (printf "openshell.shared: %s %q must be a host, not a CIDR" $label $raw) -}}

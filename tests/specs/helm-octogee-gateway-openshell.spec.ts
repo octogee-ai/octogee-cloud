@@ -538,6 +538,25 @@ describe("charts/octogee-gateway/ — opt-in OpenShell shared barn support", () 
     ["registry.npmjs.org", ["172.16.0.0/12"]],
     ["registry.npmjs.org", ["192.168.0.0/16"]],
     ["registry.npmjs.org", ["100.64.0.0/10"]],
+    ["::169.254.169.254", []],
+    ["::ffff:169.254.169.254", []],
+    ["64:ff9b::169.254.169.254", []],
+    ["2002:a9fe:a9fe::1", []],
+    ["2001:db8::1", []],
+    ["registry.npmjs.org", ["fe00::/8"]],
+    ["registry.npmjs.org", ["8000::/1"]],
+    ["registry.npmjs.org", ["2000::/2"]],
+    ["registry.npmjs.org", ["::/0"]],
+    ["registry.npmjs.org", ["::169.254.169.254"]],
+    ["registry.npmjs.org", ["::ffff:169.254.169.254"]],
+    ["registry.npmjs.org", ["64:ff9b::169.254.169.254"]],
+    ["registry.npmjs.org", ["64:ff9b:1::/48"]],
+    ["registry.npmjs.org", ["fc00::/7"]],
+    ["registry.npmjs.org", ["fe80::/10"]],
+    ["registry.npmjs.org", ["ff00::/8"]],
+    ["registry.npmjs.org", ["2002::/16"]],
+    ["registry.npmjs.org", ["2001:db8::/32"]],
+    ["2606:4700:4700::/48", []],
   ])(
     "rejects forbidden policy egress target host=%s allowedIps=%j",
     (host, allowedIps) => {
@@ -563,6 +582,43 @@ describe("charts/octogee-gateway/ — opt-in OpenShell shared barn support", () 
       expect(stderr).toMatch(/openshell\.shared/);
     },
   );
+
+  it("permits valid Global Unicast IPv6 addresses and CIDRs inside 2000::/3", () => {
+    const { docs } = renderDocs(
+      deepMerge(ENABLED_OPENSHELL_VALUES, {
+        openshell: {
+          shared: {
+            policy: {
+              networkPolicies: [
+                {
+                  key: "cloudflare_v6",
+                  name: "Public IPv6 endpoint",
+                  host: "2606:4700:4700::1111",
+                  port: 443,
+                  protocol: "rest",
+                  allowedIps: ["2606:4700:4700::/48"],
+                  binaries: ["/usr/local/bin/node"],
+                },
+              ],
+            },
+          },
+        },
+      }),
+    );
+
+    const cm = findDoc(docs, "ConfigMap", "octogee-gateway-shared-a-openshell-policy")!;
+    const parsed = parseDocument(cm.data!["policy.yaml"]).toJS() as {
+      network_policies: {
+        cloudflare_v6: {
+          endpoints: Array<{ host: string; allowed_ips: string[] }>;
+        };
+      };
+    };
+    expect(parsed.network_policies.cloudflare_v6.endpoints[0]).toMatchObject({
+      host: "2606:4700:4700::1111",
+      allowed_ips: ["2606:4700:4700::/48"],
+    });
+  });
 
   it("rejects image or agentImages outside imageAllowlist and rejects restricted readOnlyPaths", () => {
     expect(
