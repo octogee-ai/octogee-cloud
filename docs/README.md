@@ -11,6 +11,7 @@ to edit a GitHub project and review the changes before you publish them.
 | Invite the agent to a private Slack channel | [Slack](slack.md) · `./install.sh --target=slack` |
 | Connect a Microsoft Teams channel | [Teams](teams.md) · `./install.sh --target=teams` |
 | Connect a repository and publish a draft pull request | [GitHub](github.md) |
+| Fence test execution with NVIDIA OpenShell | [OpenShell sandbox](openshell.md) |
 | Try a change with a teammate | [Software factory exercise](software-factory.md) |
 
 ## Develop and integrate

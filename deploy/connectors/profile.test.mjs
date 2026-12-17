@@ -14,25 +14,54 @@ const env = {
   MSTEAMS_APP_ID: randomUUID(), MSTEAMS_TENANT_ID: randomUUID(),
   MSTEAMS_APP_PASSWORD: randomUUID(), MSTEAMS_USER_IDS: randomUUID(),
   MSTEAMS_TEAM_ID: "19:Example@thread.tacv2", MSTEAMS_CHANNEL_ID: "19:Pilot@thread.tacv2",
+  MATTERMOST_URL: "https://chat.example.com",
+  MATTERMOST_BOT_TOKEN: randomUUID(),
+  MATTERMOST_CHANNEL_ID: "a".repeat(26),
+  MATTERMOST_USER_IDS: "b".repeat(26),
   GITHUB_TOKEN: randomUUID(),
 };
 
-for (const target of ["slack", "teams"]) {
+const TARGET_CHANNEL = { slack: "slack", teams: "msteams", mattermost: "mattermost" };
+const TARGET_SECRETS = {
+  slack: ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
+  teams: ["MSTEAMS_APP_PASSWORD"],
+  mattermost: ["MATTERMOST_BOT_TOKEN"],
+};
+
+for (const target of ["slack", "teams", "mattermost"]) {
   const { config, secrets } = profile(target, env);
   test(target + " has no Git credentials, shell or other chat plugin", () => {
     assert.deepEqual(config.tools.allow, ["read", "write", "edit"]);
     assert.equal(config.tools.fs.workspaceOnly, true);
     assert.equal(config.gateway.controlUi.enabled, false);
-    assert.deepEqual(Object.keys(config.channels), [target === "teams" ? "msteams" : "slack"]);
-    assert.deepEqual(secrets, ["OPENAI_API_KEY", "OPENCLAW_GATEWAY_TOKEN",
-      ...target === "teams" ? ["MSTEAMS_APP_PASSWORD"] : ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"]]);
+    assert.deepEqual(Object.keys(config.channels), [TARGET_CHANNEL[target]]);
+    assert.deepEqual(secrets, ["OPENAI_API_KEY", "OPENCLAW_GATEWAY_TOKEN", ...TARGET_SECRETS[target]]);
     for (const name of [...secrets, "GITHUB_TOKEN"]) assert(!JSON.stringify(config).includes(env[name]));
     assert.throws(() => profile(target, { ...env, OPENAI_API_KEY: "" }), /OPENAI_API_KEY/);
     assert.throws(() => profile(target, { ...env, OCTOGEE_MODEL: "other/model" }), /model/);
   });
 
+  test(target + " unlocks exec strictly inside OpenShell when OCTOGEE_SANDBOX_BACKEND=openshell", () => {
+    const { config: fenced } = profile(target, {
+      ...env,
+      OCTOGEE_SANDBOX_BACKEND: "openshell",
+      OCTOGEE_OPENSHELL_POLICY_PATH: "/etc/octogee/openshell-policy.yaml",
+      OCTOGEE_OPENSHELL_WORKSPACE: "workshop",
+      OCTOGEE_OPENSHELL_PROVIDERS: "staging-api",
+    });
+    assert.deepEqual(fenced.tools.allow, ["read", "write", "edit", "exec"]);
+    assert.equal(fenced.tools.elevated.enabled, false);
+    assert.equal(fenced.agents.defaults.sandbox.backend, "openshell");
+    assert.equal(fenced.agents.defaults.sandbox.mode, "all");
+    assert.equal(fenced.plugins.entries.openshell.enabled, true);
+    assert.equal(fenced.plugins.entries.openshell.config.mode, "mirror");
+    assert.equal(fenced.plugins.entries.openshell.config.autoProviders, false);
+    assert.deepEqual(fenced.plugins.entries.openshell.config.providers, ["staging-api"]);
+    assert(fenced.plugins.allow.includes("openshell"));
+  });
+
   test(target + " validates against installed OpenClaw without network", {
-    skip: process.env.TEST_CONNECTOR_IMAGE !== "1",
+    skip: process.env.TEST_CONNECTOR_IMAGE !== "1" || target === "mattermost",
   }, t => {
     const dir = mkdtempSync(join(tmpdir(), "octogee-check-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
