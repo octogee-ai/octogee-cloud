@@ -128,6 +128,25 @@ func GenerateIdentity() (DeviceIdentity, error) {
 	return identityFromEd25519(priv)
 }
 
+var (
+	defaultIdentityMu sync.Mutex
+	defaultIdentity   *DeviceIdentity
+)
+
+func DefaultDeviceIdentity() (DeviceIdentity, error) {
+	defaultIdentityMu.Lock()
+	defer defaultIdentityMu.Unlock()
+	if defaultIdentity != nil {
+		return *defaultIdentity, nil
+	}
+	id, err := GenerateIdentity()
+	if err != nil {
+		return DeviceIdentity{}, err
+	}
+	defaultIdentity = &id
+	return id, nil
+}
+
 func DeriveDeviceIdentity(secret []byte, subject string) (DeviceIdentity, error) {
 	if len(secret) == 0 {
 		return DeviceIdentity{}, errors.New("device identity derivation requires a non-empty secret")

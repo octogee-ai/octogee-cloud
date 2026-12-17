@@ -83,7 +83,7 @@ func OpenLocalRPC(ctx context.Context, gatewayID string, getenv func(string) str
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	id, err := GenerateIdentity()
+	id, err := DefaultDeviceIdentity()
 	if err != nil {
 		return nil, err
 	}

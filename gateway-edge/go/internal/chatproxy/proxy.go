@@ -1525,7 +1525,7 @@ func (p *ChatProxy) handleOpenClawWSUpgrade(w http.ResponseWriter, r *http.Reque
 	if p.cfg.OpenOCUpstream != nil {
 		upstream, recovered, err = p.cfg.OpenOCUpstream(r.Context(), redeemed.GatewayID)
 	} else {
-		id, idErr := openclawrpc.GenerateIdentity()
+		id, idErr := openclawrpc.DefaultDeviceIdentity()
 		if idErr != nil {
 			p.cfg.Logger.Error(fmt.Sprintf("[proxy] OC WS error: %v", idErr))
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)

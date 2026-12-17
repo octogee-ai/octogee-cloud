@@ -1,13 +1,20 @@
 package workspace
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
 )
 
 func profileRequest(t *testing.T, body, document string) (*httptest.ResponseRecorder, []map[string]any) {
@@ -90,4 +97,120 @@ func TestProfileSummaryUsesWholeParagraph(t *testing.T) {
 			t.Errorf("got %s, want %q", rec.Body, tc.want)
 		}
 	}
+}
+
+func TestProfileReusesSingleRPCSessionPerRequest(t *testing.T) {
+	usersRoot := t.TempDir()
+	wsDir := filepath.Join(usersRoot, "alice")
+	if err := os.MkdirAll(filepath.Join(wsDir, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var opens, closes int
+	var methods []string
+	handler := NewWorkspaceAgentProfileHandler(AgentProfileDeps{
+		LocalGatewayID: func() string { return "gw" },
+		UsersRoot:      func() string { return usersRoot },
+		AuthorizeOwner: func(context.Context, string, string) (AutomationOwnerOutcome, error) {
+			return AutomationOwnerOutcome{Kind: "authorized", Slug: "alice", GatewayID: "gw"}, nil
+		},
+		OpenRPC: func(context.Context) (openclawrpc.LocalRPCCaller, func(), error) {
+			opens++
+			call := func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+				methods = append(methods, method)
+				switch method {
+				case "agent.identity.get":
+					return json.RawMessage(`{"name":"Coach"}`), nil
+				case "agents.files.get":
+					if params["name"] == "IDENTITY.md" {
+						b, _ := json.Marshal(map[string]any{"workspace": wsDir})
+						return b, nil
+					}
+					return json.RawMessage(`{"file":{"content":"Friendly.","hash":"h1"}}`), nil
+				case "agents.update", "agents.files.set":
+					return json.RawMessage(`{}`), nil
+				default:
+					t.Fatalf("unexpected %s", method)
+					return nil, nil
+				}
+			}
+			return call, func() { closes++ }, nil
+		},
+	}, func(*http.Request) string { return "gw" })
+
+	// GET uses 2 RPCs over 1 connection.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/g/gw/workspace/agent-profile", nil))
+	if rec.Code != 200 || opens != 1 || closes != 1 || len(methods) != 2 {
+		t.Fatalf("GET: code=%d opens=%d closes=%d methods=%v", rec.Code, opens, closes, methods)
+	}
+
+	// POST with avatar + name + preferredName uses 4 RPCs over 1 connection.
+	opens, closes, methods = 0, 0, nil
+	pngBytes := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00}
+	body, _ := json.Marshal(map[string]any{
+		"name":          "Pip",
+		"preferredName": "Jo",
+		"avatarPng":     base64.StdEncoding.EncodeToString(pngBytes),
+	})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/g/gw/workspace/agent-profile", bytes.NewReader(body)))
+	if rec.Code != 200 || opens != 1 || closes != 1 || len(methods) != 4 {
+		t.Fatalf("POST: code=%d opens=%d closes=%d methods=%v body=%s", rec.Code, opens, closes, methods, rec.Body)
+	}
+}
+
+func TestProfileLogsReasonWhenWorkspaceUnmountedOrRPCFails(t *testing.T) {
+	t.Run("unmounted workspace skips RPC dial and logs warning", func(t *testing.T) {
+		var logs bytes.Buffer
+		opens := 0
+		handler := NewWorkspaceAgentProfileHandler(AgentProfileDeps{
+			LocalGatewayID: func() string { return "gw" },
+			UsersRoot:      func() string { return t.TempDir() },
+			Logger:         logging.NewLoggerWithWriters("gateway-edge", logging.LevelDebug, &logs, &logs),
+			AuthorizeOwner: func(context.Context, string, string) (AutomationOwnerOutcome, error) {
+				return AutomationOwnerOutcome{Kind: "authorized", Slug: "hollybuilds", GatewayID: "gw"}, nil
+			},
+			OpenRPC: func(context.Context) (openclawrpc.LocalRPCCaller, func(), error) {
+				opens++
+				return nil, nil, errors.New("should not dial")
+			},
+		}, func(*http.Request) string { return "gw" })
+
+		pngBytes := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00}
+		body, _ := json.Marshal(map[string]any{
+			"name":      "Holly",
+			"avatarPng": base64.StdEncoding.EncodeToString(pngBytes),
+		})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/g/gw/workspace/agent-profile", bytes.NewReader(body)))
+		if rec.Code != http.StatusServiceUnavailable || opens != 0 {
+			t.Fatalf("code=%d opens=%d", rec.Code, opens)
+		}
+		if !strings.Contains(logs.String(), "workspace directory is not mounted") {
+			t.Fatalf("expected unmounted workspace warning in logs, got %s", logs.String())
+		}
+	})
+
+	t.Run("RPC failure logs reason", func(t *testing.T) {
+		var logs bytes.Buffer
+		handler := NewWorkspaceAgentProfileHandler(AgentProfileDeps{
+			LocalGatewayID: func() string { return "gw" },
+			Logger:         logging.NewLoggerWithWriters("gateway-edge", logging.LevelDebug, &logs, &logs),
+			AuthorizeOwner: func(context.Context, string, string) (AutomationOwnerOutcome, error) {
+				return AutomationOwnerOutcome{Kind: "authorized", Slug: "santaclaus", GatewayID: "gw"}, nil
+			},
+			CallRPC: func(_ context.Context, method string, _ map[string]any) (json.RawMessage, error) {
+				return nil, errors.New("rpc-timeout after 23s (" + method + ")")
+			},
+		}, func(*http.Request) string { return "gw" })
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/g/gw/workspace/agent-profile", strings.NewReader(`{"name":"Claus"}`)))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("code=%d", rec.Code)
+		}
+		if !strings.Contains(logs.String(), "OpenClaw agents.update failed") {
+			t.Fatalf("expected agents.update failure warning in logs, got %s", logs.String())
+		}
+	})
 }
