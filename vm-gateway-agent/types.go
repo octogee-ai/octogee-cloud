@@ -111,6 +111,7 @@ type GatewayVmRuntimeBundle struct {
 	Kubernetes            *GatewayVmKubernetes        `json:"kubernetes"`
 	RenderedAt            int64                       `json:"renderedAt"`
 	HomeRestoreCheckpoint *GatewayVmHomeCheckpoint    `json:"homeRestoreCheckpoint,omitempty"`
+	OpenShell             *GatewayVmOpenShellConfig   `json:"openshell,omitempty"`
 }
 
 type HomeCheckpointSignal struct {
@@ -324,6 +325,9 @@ func IsGatewayVmRuntimeBundle(b *GatewayVmRuntimeBundle) bool {
 		return false
 	}
 	if b.HomeRestoreCheckpoint != nil && !IsDisposableHomeCheckpoint(b.HomeRestoreCheckpoint) {
+		return false
+	}
+	if b.OpenShell != nil && ValidateOpenShellConfig(b.OpenShell) != nil {
 		return false
 	}
 	return true
