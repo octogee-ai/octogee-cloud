@@ -407,7 +407,7 @@ func (d *deploymentReconciler) startGuest(ctx context.Context, s parkedGuest, op
 		root.DesiredRelease = root.LatestRelease + 1
 	}
 	rel := &platformstate.GatewayRelease{GatewayID: id, Release: root.DesiredRelease, Payload: payload, PayloadHash: hash}
-	opts, _, err := d.releaseOptions(ctx, root, rel)
+	opts, _, err := d.vmReleaseOptions(ctx, root, &s.runtime, rel)
 	if err != nil {
 		return err
 	}
@@ -605,7 +605,7 @@ func (d *deploymentReconciler) rollBackGuest(ctx context.Context, op platformsta
 		return errors.New("missing parked release")
 	}
 	root.DesiredRelease, root.DesiredStatus = previous, "paused"
-	opts, _, err := d.releaseOptions(ctx, root, before)
+	opts, _, err := d.vmReleaseOptions(ctx, root, &s.runtime, before)
 	if err != nil {
 		return err
 	}

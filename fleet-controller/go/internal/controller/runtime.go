@@ -85,6 +85,11 @@ func vmSpec(raw string, prior, computer map[string]any) (map[string]any, error) 
 		}
 		seen[z] = true
 	}
+	if rawOS, ok := spec["openshell"]; ok && rawOS != nil {
+		if _, err := decodeOpenShellAny(rawOS); err != nil {
+			return nil, fmt.Errorf("invalid VM spec openshell config: %w", err)
+		}
+	}
 	return spec, nil
 }
 

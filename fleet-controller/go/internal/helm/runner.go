@@ -105,6 +105,7 @@ type UpsertInstanceOpts struct {
 	WaitForReady                    *bool
 	EphemeralHomeGiB                *int
 	DeferVMPause                    bool
+	OpenShell                       *OpenShellConfig
 }
 
 type Runner interface {

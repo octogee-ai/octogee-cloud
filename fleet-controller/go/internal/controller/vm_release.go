@@ -67,11 +67,20 @@ func (d *deploymentReconciler) renderVMRelease(ctx context.Context, root platfor
 	if _, ok := disk["id"]; ok && textField(disk, "id") == "" {
 		return nil, errors.New("malformed user disk ID")
 	}
+	var registryVMSpec map[string]any
+	if rt != nil {
+		registryVMSpec = rt.VMSpec
+	}
+	openshellCfg, err := resolveBuilderOpenShellConfig(d.env, root.GatewayID, d.env["GATEWAY_VM_SPEC_JSON"], registryVMSpec)
+	if err != nil {
+		return nil, err
+	}
 	return helm.RenderRuntimeBundle(ctx, helm.RuntimeBundleInput{
 		Options: opts, OwnerUID: *root.OwnerUID, BuilderSlug: *root.BuilderSlug, LeaseID: root.Allocation.LeaseID, Generation: root.Allocation.Generation,
 		HomeStorageID: textField(disk, "id"), BridgeIP: bridge, Desktop: spec.Desktop, ServiceAccountEmail: spec.ServiceAccountEmail, ProjectID: d.env["GATEWAY_COMPUTE_PROJECT_ID"],
 		APIHost: d.env["GATEWAY_VM_KUBERNETES_API_HOST"], APIPort: valueOr(d.env["GATEWAY_VM_KUBERNETES_API_PORT"], "443"), CACert: string(cert),
 		Previous: previous, Serving: leaseCurrent(root, user), ReadSecret: d.runtimeSecrets(), RenderedAt: d.now().UnixMilli(),
+		OpenShell: openshellCfg,
 	}, rendered)
 }
 
@@ -125,7 +134,7 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 	if err != nil {
 		return err
 	}
-	opts, _, err := d.releaseOptions(ctx, root, rel)
+	opts, openshellCfg, err := d.vmReleaseOptions(ctx, root, rt, rel)
 	if err != nil {
 		return err
 	}
@@ -140,7 +149,7 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 	if previous == nil || revision == "" || previous["homeRestoreCheckpoint"] != nil {
 		return errors.New("VM release unavailable during provisioning or home restore")
 	}
-	staged := rt.VMInstance["deploymentIntentFingerprint"] == opts.DeploymentIntentFingerprint && verifyPinnedBundle(root, previous, rel, bridge) == nil
+	staged := vmBundleStaged(rt, opts, root, previous, rel, bridge, openshellCfg)
 	bundle := previous
 	if !staged {
 		if root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease {
