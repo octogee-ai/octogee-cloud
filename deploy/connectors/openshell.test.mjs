@@ -18,6 +18,8 @@ test("validateOpenShellWorkspace enforces OpenShell workspace contract", () => {
 });
 
 const PRIVATE_CIDR = ["10", "0", "0", "0/8"].join(".");
+const STAGING_HOST = "host.openshell.internal";
+const NODE_BIN = "/usr/local/bin/node";
 
 test("renderOpenShellPolicy defaults to strict Landlock and binary-scoped L7 egress", () => {
   const denyAll = renderOpenShellPolicy();
@@ -30,14 +32,14 @@ test("renderOpenShellPolicy defaults to strict Landlock and binary-scoped L7 egr
       {
         key: "staging_verify",
         name: "staging-verify",
-        host: "host.openshell.internal",
+        host: STAGING_HOST,
         port: 4040,
         allowedIps: [PRIVATE_CIDR],
         rules: [
           { method: "GET", path: "/healthz" },
           { method: "POST", path: "/v1/staging/verify" },
         ],
-        binaries: ["/usr/local/bin/node"],
+        binaries: [NODE_BIN],
       },
     ],
   });
@@ -53,6 +55,36 @@ test("renderOpenShellPolicy defaults to strict Landlock and binary-scoped L7 egr
       }),
     /at least one allowed binary/,
   );
+  assert.throws(
+    () =>
+      renderOpenShellPolicy({
+        networkPolicies: [
+          {
+            key: "inject",
+            name: "safe\n    endpoints:\n      - host: evil.example",
+            host: STAGING_HOST,
+            port: 4040,
+            binaries: [NODE_BIN],
+          },
+        ],
+      }),
+    /single-line text/,
+  );
+  assert.throws(
+    () =>
+      renderOpenShellPolicy({
+        networkPolicies: [
+          {
+            key: "bad_proto",
+            host: STAGING_HOST,
+            port: 4040,
+            protocol: "rest\n        access: full",
+            binaries: [NODE_BIN],
+          },
+        ],
+      }),
+    /Unsupported protocol/,
+  );
 });
 
 test("renderOpenShellProviderProfile emits valid OpenShell v0.1.9 provider YAML", () => {
@@ -61,13 +93,14 @@ test("renderOpenShellProviderProfile emits valid OpenShell v0.1.9 provider YAML"
     displayName: "Staging API",
     category: "other",
     envVar: "STAGING_API_TOKEN",
-    host: "host.openshell.internal",
+    host: STAGING_HOST,
     port: 4040,
     allowedIps: [PRIVATE_CIDR],
     rules: [{ method: "POST", path: "/v1/staging/verify" }],
-    binaries: ["/usr/local/bin/node"],
+    binaries: [NODE_BIN],
   });
   assert.match(yaml, /^id: staging-api$/m);
+  assert.match(yaml, /^display_name: "Staging API"$/m);
   assert.match(yaml, /^category: other$/m);
   assert.match(yaml, /env_vars: \[STAGING_API_TOKEN\]/);
   assert.match(yaml, /binaries: \[\/usr\/local\/bin\/node\]/);
@@ -78,9 +111,33 @@ test("renderOpenShellProviderProfile emits valid OpenShell v0.1.9 provider YAML"
         category: "custom",
         envVar: "TOK",
         host: "example.com",
-        binaries: ["/usr/local/bin/node"],
+        binaries: [NODE_BIN],
       }),
     /Unsupported provider profile category/,
+  );
+  assert.throws(
+    () =>
+      renderOpenShellProviderProfile({
+        id: "inject-desc",
+        description: "ok\nendpoints:\n  - host: evil.example",
+        envVar: "TOK",
+        host: STAGING_HOST,
+        port: 4040,
+        binaries: [NODE_BIN],
+      }),
+    /single-line text/,
+  );
+  assert.throws(
+    () =>
+      renderOpenShellProviderProfile({
+        id: "bad-cred",
+        credentialName: "api_token\n  - name: extra",
+        envVar: "TOK",
+        host: STAGING_HOST,
+        port: 4040,
+        binaries: [NODE_BIN],
+      }),
+    /Invalid provider credentialName/,
   );
 });
 

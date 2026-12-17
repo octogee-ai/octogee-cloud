@@ -38,12 +38,19 @@ Full Landlock enforcement requires a Linux host with Landlock active in
 grep -qw landlock /sys/kernel/security/lsm && echo "Landlock active"
 ```
 
-1. **Install NVIDIA OpenShell (`v0.1.9+`) and enable user lingering** so the
-   local mTLS OpenShell user-gateway stays alive across SSH sessions:
+1. **Install NVIDIA OpenShell (`v0.1.9+`) from a signed package or verified
+   release archive, then enable user lingering** so the local mTLS OpenShell
+   user-gateway stays alive across SSH sessions. Avoid piping an unpinned branch
+   installer script into `sh` on a host that holds credentials:
 
    ```bash
-   curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh \
-     | OPENSHELL_INSTALL_METHOD=snap sh
+   # Signed Ubuntu Snap package published by NVIDIA:
+   sudo snap install openshell
+   # Register and verify the local mTLS gateway following NVIDIA's docs:
+   # https://docs.nvidia.com/openshell/latest
+   # (Or download a pinned release archive + SHA256SUMS from
+   #  https://github.com/ai-openshell/openshell/releases and verify before installing.)
+
    sudo loginctl enable-linger "$USER"
    export PATH="/snap/bin:$PATH"
    openshell status

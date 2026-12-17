@@ -1,8 +1,11 @@
 const WORKSPACE_NAME = /^[a-z0-9](?:[a-z0-9-]{0,17}[a-z0-9])?$/;
 const PROVIDER_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const CREDENTIAL_NAME = /^[a-z][a-z0-9_]{0,62}$/;
 const ALLOWED_CATEGORIES = new Set(["agent", "data", "inference", "other", "source_control"]);
 const ALLOWED_LANDLOCK_MODES = new Set(["hard_requirement", "best_effort"]);
 const ALLOWED_HTTP_METHODS = new Set(["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"]);
+const ALLOWED_PROTOCOLS = new Set(["rest", "graphql", "http", "https"]);
+const ALLOWED_ACCESS = new Set(["read-only", "read-write", "full"]);
 
 const DEFAULT_READ_ONLY_PATHS = [
   "/usr",
@@ -34,6 +37,22 @@ function assertAbsolutePath(value, label) {
     throw new Error(`${label} must be a single-line absolute path.`);
   }
   return value;
+}
+
+function assertSingleLineText(value, label) {
+  const text = String(value ?? "").trim();
+  if (!text || /[\r\n\0]/.test(text)) {
+    throw new Error(`${label} must be non-empty single-line text without control characters.`);
+  }
+  return text;
+}
+
+function validateEnum(value, allowed, label) {
+  const normalized = String(value ?? "").trim();
+  if (!allowed.has(normalized)) {
+    throw new Error(`Unsupported ${label} "${normalized}".`);
+  }
+  return normalized;
 }
 
 /** Validate an OpenShell control-plane workspace name (1-19 lowercase alnum or single hyphens). */
@@ -104,7 +123,8 @@ function renderEndpointAccessLines(entry, indent) {
   if (Array.isArray(entry.rules) && entry.rules.length > 0) {
     lines.push(...renderRuleLines(entry.rules, indent));
   } else {
-    lines.push(`${indent}access: ${entry.access || "read-only"}`);
+    const access = validateEnum(entry.access || "read-only", ALLOWED_ACCESS, "endpoint access");
+    lines.push(`${indent}access: ${access}`);
   }
   return lines;
 }
@@ -117,15 +137,16 @@ function renderNetworkPolicyBlock(entry) {
   const host = validateHost(entry?.host, key);
   const port = validatePort(entry?.port, key);
   const binaries = validateBinaries(entry?.binaries, `Network policy "${key}"`);
-  const name = String(entry?.name ?? key).trim();
+  const name = assertSingleLineText(entry?.name ?? key, `network policy name (${key})`);
+  const protocol = validateEnum(entry?.protocol || "rest", ALLOWED_PROTOCOLS, "protocol");
 
   const lines = [
     `  ${key}:`,
-    `    name: ${name}`,
+    `    name: ${JSON.stringify(name)}`,
     "    endpoints:",
     `      - host: ${host}`,
     `        port: ${port}`,
-    `        protocol: ${entry.protocol || "rest"}`,
+    `        protocol: ${protocol}`,
     "        enforcement: enforce",
     ...renderEndpointAccessLines(entry, "        "),
     "    binaries:",
@@ -187,10 +208,15 @@ function validateProviderProfileInput(opts) {
   if (!ALLOWED_CATEGORIES.has(opts.category)) {
     throw new Error(`Unsupported provider profile category "${opts.category}".`);
   }
+  if (!CREDENTIAL_NAME.test(String(opts.credentialName || ""))) {
+    throw new Error(`Invalid provider credentialName "${opts.credentialName}".`);
+  }
   if (!/^[A-Z][A-Z0-9_]*$/.test(String(opts.envVar || ""))) {
     throw new Error(`Invalid provider credential envVar "${opts.envVar}".`);
   }
   return {
+    displayName: assertSingleLineText(opts.displayName || opts.id, "provider displayName"),
+    description: assertSingleLineText(opts.description, "provider description"),
     host: validateHost(opts.host, "provider"),
     port: validatePort(opts.port, "provider"),
     binaries: validateBinaries(opts.binaries, "Provider profile"),
@@ -214,17 +240,29 @@ export function renderOpenShellProviderProfile({
   rules = [],
   binaries = [],
 } = {}) {
-  const checked = validateProviderProfileInput({ id, category, envVar, host, port, binaries });
+  const checked = validateProviderProfileInput({
+    id,
+    displayName,
+    description,
+    category,
+    credentialName,
+    envVar,
+    host,
+    port,
+    binaries,
+  });
+
+  const credDesc = JSON.stringify("Brokered " + envVar + " held exclusively by OpenShell supervisor");
 
   const lines = [
     `id: ${id}`,
-    `display_name: ${displayName || id}`,
-    `description: ${description}`,
+    `display_name: ${JSON.stringify(checked.displayName)}`,
+    `description: ${JSON.stringify(checked.description)}`,
     `category: ${category}`,
     `inference_capable: ${category === "inference"}`,
     "credentials:",
     `  - name: ${credentialName}`,
-    `    description: Brokered ${envVar} held exclusively by OpenShell supervisor`,
+    `    description: ${credDesc}`,
     `    env_vars: [${envVar}]`,
     "    required: true",
     "    auth_style: bearer",
