@@ -1,10 +1,12 @@
 package internalroutes
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image/png"
 	"maps"
 	"net/http"
 	"reflect"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/svgraster"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/projects"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
@@ -110,10 +113,20 @@ func registerProductLifecycle(mux *http.ServeMux, d PlatformStateAPIDeps) {
 	}
 }
 
+func isSVGBytes(buf []byte) bool {
+	headLen := min(len(buf), 1024)
+	head := strings.TrimPrefix(string(buf[:headLen]), "\ufeff")
+	head = strings.ToLower(strings.TrimLeft(head, " \t\r\n\v\f"))
+	return strings.HasPrefix(head, "<?xml") || strings.HasPrefix(head, "<svg") ||
+		strings.HasPrefix(head, "<!doctype svg") || strings.Contains(head, "<svg ")
+}
+
 func (d PlatformStateAPIDeps) syncAgent(w http.ResponseWriter, r *http.Request, p *platformstate.WorkspaceProject, b, result map[string]any) bool {
 	agent := agentObject(p.Agent)
+	_, hadIdentity := agent["identity"]
 	identity := agentObject(agent["identity"])
 	updated := false
+	identityUpdated := false
 	for key, maxLen := range map[string]int{"name": 80, "emoji": 32, "persona": 2000, "voice": 80} {
 		if raw, exists := b[key]; exists {
 			s, valid := raw.(string)
@@ -126,6 +139,7 @@ func (d PlatformStateAPIDeps) syncAgent(w http.ResponseWriter, r *http.Request, 
 				agent[key] = s
 			} else {
 				identity[key] = s
+				identityUpdated = true
 			}
 			updated = true
 		}
@@ -138,11 +152,37 @@ func (d PlatformStateAPIDeps) syncAgent(w http.ResponseWriter, r *http.Request, 
 			server.WriteError(w, 400, "invalid_avatar")
 			return false
 		}
+		if isSVGBytes(avatar) {
+			rendered, rErr := svgraster.Render(avatar, 256)
+			if rErr != nil {
+				server.WriteError(w, 400, "invalid_avatar")
+				return false
+			}
+			var pngBuf bytes.Buffer
+			if encErr := png.Encode(&pngBuf, rendered); encErr != nil {
+				server.WriteError(w, 500, "avatar_encode_failed")
+				return false
+			}
+			avatar = pngBuf.Bytes()
+		}
 		updated = true
 	}
 	ctx := r.Context()
 	if updated {
-		agent["identity"] = identity
+		if identityUpdated || hadIdentity {
+			if _, ok := identity["emoji"].(string); !ok {
+				identity["emoji"] = ""
+			}
+			if _, ok := identity["persona"].(string); !ok {
+				identity["persona"] = ""
+			}
+			if strings.TrimSpace(bodyString(identity, "name")) == "" {
+				if reqName := strings.TrimSpace(bodyString(agent, "requestedName")); reqName != "" {
+					identity["name"] = reqName
+				}
+			}
+			agent["identity"] = identity
+		}
 		if err := d.updateAgent(ctx, p, agent); err != nil {
 			server.WriteError(w, 409, "project_patch_conflict")
 			return false
@@ -152,15 +192,16 @@ func (d PlatformStateAPIDeps) syncAgent(w http.ResponseWriter, r *http.Request, 
 			server.WriteError(w, 503, "store_unavailable")
 			return false
 		}
-		if secret != nil && secret.MattermostUserID != nil && secret.Kind == "project-agent-mattermost" {
+		if secret != nil && secret.MattermostUserID != nil && strings.TrimSpace(*secret.MattermostUserID) != "" && secret.Kind == "project-agent-mattermost" {
 			if d.ChatHost == nil {
 				server.WriteError(w, 503, "mattermost_unavailable")
 				return false
 			}
-			if b["name"] != nil && chatFailed(w, d.ChatHost.RenameBot(ctx, *secret.MattermostUserID, bodyString(identity, "name"))) {
+			mmID := strings.TrimSpace(*secret.MattermostUserID)
+			if b["name"] != nil && chatFailed(w, d.ChatHost.RenameBot(ctx, mmID, bodyString(identity, "name"))) {
 				return false
 			}
-			if avatar != nil && chatFailed(w, d.ChatHost.UploadAvatar(ctx, *secret.MattermostUserID, avatar)) {
+			if avatar != nil && chatFailed(w, d.ChatHost.UploadAvatar(ctx, mmID, avatar)) {
 				return false
 			}
 		}

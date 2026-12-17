@@ -128,6 +128,30 @@ func projectRestore(pr platformstate.WorkspaceProject) map[string]any {
 	return out
 }
 
+func parseProjectAgentIdentity(identity map[string]any) (map[string]any, bool) {
+	readOptional := func(key string) (string, bool, bool) {
+		raw, exists := identity[key]
+		if !exists || raw == nil {
+			return "", false, true
+		}
+		s, ok := raw.(string)
+		return s, true, ok
+	}
+	name, hasName, okName := readOptional("name")
+	emoji, hasEmoji, okEmoji := readOptional("emoji")
+	persona, hasPersona, okPersona := readOptional("persona")
+	if !okName || !okEmoji || !okPersona {
+		return nil, false
+	}
+	if hasName && strings.TrimSpace(name) == "" {
+		return nil, false
+	}
+	if !hasName && !hasEmoji && !hasPersona {
+		return nil, true
+	}
+	return map[string]any{"name": name, "emoji": emoji, "persona": persona}, true
+}
+
 func Agents(projects []platformstate.WorkspaceProject, creds []platformstate.UserSecret, uid string) ([]map[string]any, []string) {
 	secrets := map[string]platformstate.UserSecret{}
 	for _, sec := range creds {
@@ -159,15 +183,16 @@ func Agents(projects []platformstate.WorkspaceProject, creds []platformstate.Use
 		if asObject(agent["kickoff"])["status"] == "pending" || asObject(agent["handoff"])["status"] == "pending" {
 			row["deliveryPending"] = true
 		}
-		if raw, exists := agent["identity"]; exists {
-			identity := asObject(raw)
-			emoji, eok := identity["emoji"].(string)
-			persona, pok := identity["persona"].(string)
-			if stringField(identity, "name") == "" || !eok || !pok {
+		if raw, exists := agent["identity"]; exists && raw != nil {
+			identity, ok := raw.(map[string]any)
+			if !ok {
 				row["status"] = "error"
 				row["activationId"] = nil
-			} else {
-				row["identity"] = map[string]any{"name": identity["name"], "emoji": emoji, "persona": persona}
+			} else if parsed, valid := parseProjectAgentIdentity(identity); !valid {
+				row["status"] = "error"
+				row["activationId"] = nil
+			} else if parsed != nil {
+				row["identity"] = parsed
 			}
 		}
 		rows = append(rows, row)

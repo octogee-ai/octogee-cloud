@@ -589,17 +589,23 @@ async function syncProjectAgentIdentity(input: {
   uploadAvatar: typeof defaultMmUploadAvatar;
 }): Promise<void> {
   const { store, workspaceSlug, projectSlug, ownerUid, currentAgent, parsed, callMmApi, uploadAvatar } = input;
-  const currentIdentity = isPlainObject(currentAgent.identity) ? currentAgent.identity : {};
-  const nextIdentity = {
-    ...currentIdentity,
-    ...(parsed.name ? { name: parsed.name } : {}),
-    ...(parsed.emoji ? { emoji: parsed.emoji } : {}),
-    ...(parsed.persona !== undefined ? { persona: parsed.persona } : {}),
-  };
+  const hadIdentity = isPlainObject(currentAgent.identity);
+  const currentIdentity = hadIdentity ? currentAgent.identity : {};
+  const hasIdentityText = Boolean(parsed.name || parsed.emoji || parsed.persona !== undefined);
+  const nextIdentity = hasIdentityText || hadIdentity
+    ? {
+        ...currentIdentity,
+        ...(parsed.name ? { name: parsed.name } : {}),
+        ...(parsed.emoji ? { emoji: parsed.emoji } : {}),
+        ...(parsed.persona !== undefined ? { persona: parsed.persona } : {}),
+        ...(typeof currentIdentity.emoji === "string" || parsed.emoji ? {} : { emoji: "" }),
+        ...(typeof currentIdentity.persona === "string" || parsed.persona !== undefined ? {} : { persona: "" }),
+      }
+    : undefined;
   await store.workspaces.projects.patch(workspaceSlug, projectSlug, {
     agent: {
       ...currentAgent,
-      identity: nextIdentity,
+      ...(nextIdentity ? { identity: nextIdentity } : {}),
       ...(parsed.voice ? { voice: parsed.voice } : {}),
       updatedAt: { serverNow: true },
     },

@@ -282,6 +282,24 @@ func TestPureGoAvatarRenderAndProfileAppearance(t *testing.T) {
 		t.Fatalf("expected external href SVG to fail")
 	}
 
+	coralSVG := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><rect width="256" height="256" rx="48" fill="#0E3D4A"/><path d="M128 22l6.5 13.9 15.2 1.8-11.2 10.6 2.9 15-13.4-7.4-13.4 7.4 2.9-15L106.3 37.7l15.2-1.8z" fill="#FFD36B"/><circle cx="128" cy="128" r="50" fill="#FF9A8A"/></svg>`
+	svgOut, err := RenderAvatarPNG([]byte(coralSVG))
+	if err != nil {
+		t.Fatalf("RenderAvatarPNG(svg): %v", err)
+	}
+	svgImg, err := png.Decode(bytes.NewReader(svgOut))
+	if err != nil {
+		t.Fatalf("decode svg png: %v", err)
+	}
+	starR, starG, starB, starA := svgImg.At(128, 44).RGBA()
+	if starA == 0 || starR>>8 < 240 || starG>>8 < 200 || starB>>8 > 130 {
+		t.Fatalf("expected gold star pixel at (128,44), got rgba(%d,%d,%d,%d)", starR>>8, starG>>8, starB>>8, starA>>8)
+	}
+	bodyR, bodyG, bodyB, bodyA := svgImg.At(128, 128).RGBA()
+	if bodyA == 0 || bodyR>>8 < 240 || bodyG>>8 < 140 || bodyG>>8 > 170 || bodyB>>8 < 120 || bodyB>>8 > 155 {
+		t.Fatalf("expected coral body pixel at (128,128), got rgba(%d,%d,%d,%d)", bodyR>>8, bodyG>>8, bodyB>>8, bodyA>>8)
+	}
+
 	store := newFakePublicStore()
 	mmID := "mmuser12345678901234567890"
 	store.users["u1"] = &platformstate.PlatformUserRecord{UID: "u1", MattermostUserID: &mmID}

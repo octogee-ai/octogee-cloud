@@ -41,19 +41,34 @@ export function mapProjectChannelDoc(
 class ProjectAgentIdentityError extends Error {}
 
 function projectIdentity(value: unknown): ProjectAgentIdentity | undefined {
-  if (value === undefined) return undefined;
-  if (!value || typeof value !== "object") throw new ProjectAgentIdentityError("Invalid project agent identity");
-  const { name, emoji, persona } = value as Record<string, unknown>;
-  if (typeof name !== "string" || !name.trim() || typeof emoji !== "string" || typeof persona !== "string") {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "object" || Array.isArray(value)) {
     throw new ProjectAgentIdentityError("Invalid project agent identity");
   }
-  return { name, emoji, persona };
+  const { name, emoji, persona } = value as Record<string, unknown>;
+  if (name !== undefined && name !== null && (typeof name !== "string" || !name.trim())) {
+    throw new ProjectAgentIdentityError("Invalid project agent identity");
+  }
+  if (emoji !== undefined && emoji !== null && typeof emoji !== "string") {
+    throw new ProjectAgentIdentityError("Invalid project agent identity");
+  }
+  if (persona !== undefined && persona !== null && typeof persona !== "string") {
+    throw new ProjectAgentIdentityError("Invalid project agent identity");
+  }
+  const hasAny = typeof name === "string" || typeof emoji === "string" || typeof persona === "string";
+  if (!hasAny) return undefined;
+  return {
+    name: typeof name === "string" ? name : "",
+    emoji: typeof emoji === "string" ? emoji : "",
+    persona: typeof persona === "string" ? persona : "",
+  };
 }
 
 function projectAgentRuntimeState(value: unknown) {
   const agent = value && typeof value === "object" ? value as Record<string, unknown> : {};
+  const identity = projectIdentity(agent.identity);
   return {
-    ...(agent.identity === undefined ? {} : { identity: projectIdentity(agent.identity) }),
+    ...(identity === undefined ? {} : { identity }),
     ...((agent.kickoff as { status?: string } | undefined)?.status === "pending" ||
       (agent.handoff as { status?: string } | undefined)?.status === "pending" ? { deliveryPending: true } : {}),
     activationId: typeof agent.activationId === "string" ? agent.activationId : null,
