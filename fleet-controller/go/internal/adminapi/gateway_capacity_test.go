@@ -214,3 +214,43 @@ func TestDisposableRetirement(t *testing.T) {
 		})
 	}
 }
+
+func TestExpiredRetiredDisposableGatewayIsHiddenOnceRuntimeIsGone(t *testing.T) {
+	retiredClean := map[string]any{
+		"gatewayId":         "kelton-s-cabba475",
+		"desiredStatus":     "retired",
+		"hasFleetRegistry":  false,
+		"assignedCount":     0,
+		"disposableRuntime": map[string]any{"ownerUid": "u", "generation": 3},
+		"podDiagnostics":    map[string]any{"status": "missing", "totalPods": 0},
+	}
+	users := []platformstate.PlatformUserRecord{capacityUser("parked", "kelton-s-cabba475")}
+	views, c := disposableFleetView([]map[string]any{retiredClean}, users, nil, 900000)
+	if len(views) != 0 {
+		t.Fatalf("expected retired gateway with expired op and deleted FleetRegistry to be hidden, got %v", views)
+	}
+	if c["byLifecycle"].(map[string]int)["retiring"] != 0 {
+		t.Fatalf("expected 0 retiring, got %v", c["byLifecycle"])
+	}
+	visible := disposableVisibleRetired([]map[string]any{retiredClean}, views, nil)
+	if visible["kelton-s-cabba475"] {
+		t.Fatalf("expected cleanly retired gateway to be excluded from visible retired list")
+	}
+
+	stillHasRuntime := map[string]any{
+		"gatewayId":         "kelton-s-cabba475",
+		"desiredStatus":     "retired",
+		"hasFleetRegistry":  true,
+		"assignedCount":     0,
+		"disposableRuntime": map[string]any{"ownerUid": "u", "generation": 3},
+		"podDiagnostics":    map[string]any{"status": "missing", "totalPods": 0},
+	}
+	views2, _ := disposableFleetView([]map[string]any{stillHasRuntime}, users, nil, 900000)
+	if len(views2) != 1 || views2[0]["lifecycle"] != "retiring" {
+		t.Fatalf("expected retired gateway with live FleetRegistry to remain visible as retiring, got %v", views2)
+	}
+	visible2 := disposableVisibleRetired([]map[string]any{stillHasRuntime}, views2, nil)
+	if !visible2["kelton-s-cabba475"] {
+		t.Fatalf("expected retired gateway with live FleetRegistry to stay visible")
+	}
+}

@@ -517,6 +517,7 @@ func NewTerminalRouter(cfg TerminalConfig) *TerminalRouter {
 				UID:       session.UID,
 				GatewayID: session.GatewayID,
 				Getenv:    getenv,
+				RawConn:   true,
 			})
 			if err != nil {
 				return nil, err

@@ -427,6 +427,10 @@ func (c *Conn) WritePong(data []byte) error {
 	return c.writeFrame(OpcodePong, true, data)
 }
 
+func isReservedWireCloseCode(code uint16) bool {
+	return code < 1000 || code == 1004 || code == CloseNoStatusReceived || code == CloseAbnormalClosure || code == 1015
+}
+
 func (c *Conn) WriteClose(code uint16, reason string) error {
 	c.closeMu.Lock()
 	alreadySent := c.closeSent
@@ -435,19 +439,19 @@ func (c *Conn) WriteClose(code uint16, reason string) error {
 	if alreadySent {
 		return nil
 	}
-	if code == 0 {
-		return c.writeFrame(OpcodeClose, true, nil)
-	}
-	if len(reason) > 123 {
-		cut := 123
-		for !utf8.RuneStart(reason[cut]) {
-			cut--
+	var buf []byte
+	if code != 0 && !isReservedWireCloseCode(code) {
+		if len(reason) > 123 {
+			cut := 123
+			for !utf8.RuneStart(reason[cut]) {
+				cut--
+			}
+			reason = reason[:cut]
 		}
-		reason = reason[:cut]
+		buf = make([]byte, 2+len(reason))
+		binary.BigEndian.PutUint16(buf[:2], code)
+		copy(buf[2:], reason)
 	}
-	buf := make([]byte, 2+len(reason))
-	binary.BigEndian.PutUint16(buf[:2], code)
-	copy(buf[2:], reason)
 	_ = c.conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
 	err := c.writeFrame(OpcodeClose, true, buf)
 	c.markClosed(code, reason)

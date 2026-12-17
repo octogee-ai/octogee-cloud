@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
@@ -155,6 +156,79 @@ func TestNativeUserSocketsDeclareRequestedClientCaps(t *testing.T) {
 				t.Fatalf("connect caps = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestOpenNativeUserSocketRawConnDeliversResponsesDirectly(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"workspace-identity-boot", "workspace-identity-ready"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("boot-1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := map[string]string{
+		"GATEWAY_CLASS":             "isolated",
+		"GATEWAY_ID":                "fixture",
+		"OPENCLAW_CONTROL_IDENTITY": "per-user",
+		"OPENCLAW_GATEWAY_TOKEN":    "fixture-token",
+		"API_PUBLIC_URL":            "https://app.example.test/",
+		"OPENCLAW_DIR":              dir,
+	}
+	ln := ws.NewPipeListener()
+	defer ln.Close()
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := ws.Accept(w, r, ws.AcceptOptions{})
+		if err != nil {
+			return
+		}
+		defer conn.Terminate()
+		_ = conn.WriteText(`{"type":"event","event":"connect.challenge","payload":{"nonce":"n1"}}`)
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     string `json:"id"`
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(data, &req) != nil {
+				continue
+			}
+			switch req.Method {
+			case "connect":
+				_ = conn.WriteText(`{"type":"res","id":"` + req.ID + `","ok":true,"payload":{"type":"hello-ok","auth":{"scopes":["operator.admin"]}}}`)
+			case "terminal.open":
+				_ = conn.WriteText(`{"type":"res","id":"` + req.ID + `","ok":true,"payload":{"sessionId":"s1","agentId":"a1"}}`)
+			}
+		}
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	sock, err := OpenNativeUserSocket(t.Context(), NativeUserSocketOptions{
+		UID:         "fixture-user",
+		GatewayID:   "fixture",
+		Getenv:      func(k string) string { return env[k] },
+		DialContext: ln.DialContext,
+		RawConn:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sock.Close()
+	if sock.RPC != nil {
+		t.Fatalf("expected nil RPC for RawConn")
+	}
+	if err := sock.Conn.WriteText(`{"type":"req","id":"t-1","method":"terminal.open","params":{"cols":80,"rows":24}}`); err != nil {
+		t.Fatal(err)
+	}
+	_, data, err := sock.Conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("ReadMessage failed: %v", err)
+	}
+	if !strings.Contains(string(data), `"sessionId":"s1"`) {
+		t.Fatalf("unexpected response frame: %s", string(data))
 	}
 }
 
