@@ -311,6 +311,7 @@ func handleAllocate(deps *ServerDeps) http.HandlerFunc {
 		})
 	}
 }
+
 // UntouchedBackgroundPrewarm reports whether op is a pending background
 // guest-release prewarm that has never started or mutated gateway state.
 func UntouchedBackgroundPrewarm(op platformstate.OperationRecord, gatewayID string) bool {

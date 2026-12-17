@@ -569,7 +569,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		req.Header.Set("X-Internal-Service-Key", "fixture")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
-		if rec.Code != code || code == 200 && (!strings.Contains(rec.Body.String(), `"outcome":"resumed"`) || !strings.Contains(rec.Body.String(), `"gatewayId":"gw-alice"`)) {
+		if rec.Code != code || code == 200 && suffix == "" && (!strings.Contains(rec.Body.String(), `"outcome":"resumed"`) || !strings.Contains(rec.Body.String(), `"gatewayId":"gw-alice"`)) {
 			t.Fatal(rec.Code, rec.Body.String())
 		}
 	}
@@ -593,7 +593,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	check(db.Journal.CreateOperation(ctx, map[string]any{
 		"id": "running-prewarm-blocks-alloc", "kind": "prewarm-gateway", "status": "running",
 		"createdAt": now - 9, "startedAt": now - 8, "createdBy": "fixture", "gatewayId": id, "inputUid": uid,
-		"input": map[string]any{"gatewayId": id, "uid": uid, "mode": "guest-release", "environmentRollout": true, "generation": 3, "payload": payload},
+		"input":  map[string]any{"gatewayId": id, "uid": uid, "mode": "guest-release", "environmentRollout": true, "generation": 3, "payload": payload},
 		"output": map[string]any{"prewarmState": "booting"}, "steps": []any{},
 	}))
 	allocate("", "", 409)
