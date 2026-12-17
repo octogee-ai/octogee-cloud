@@ -8,6 +8,7 @@ import (
 	"net"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
@@ -387,7 +388,63 @@ func (d *deploymentReconciler) rebuildRun(op platformstate.OperationRecord) *reb
 	}
 	return r
 }
+
+const maxRebuildPhases = 16
+
+func runBoundedPhases(
+	ctx context.Context,
+	op platformstate.OperationRecord,
+	now func() time.Time,
+	maxPhases int,
+	step func(context.Context, platformstate.OperationRecord) error,
+	reload func(context.Context, string) (*platformstate.OperationRecord, error),
+	lostErr error,
+	limitErr error,
+	stopOnCancel func(platformstate.OperationRecord) bool,
+) error {
+	for range maxPhases {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if op.NextAttemptAt != nil && *op.NextAttemptAt > now().UnixMilli() {
+			return nil
+		}
+		if err := step(ctx, op); err != nil {
+			return err
+		}
+		current, err := reload(ctx, op.ID)
+		if err != nil {
+			return err
+		}
+		if current == nil {
+			return lostErr
+		}
+		if current.Status != "running" || current.Revision == op.Revision {
+			return nil
+		}
+		if stopOnCancel(*current) || current.StallPark != nil && current.StallPark["resumedAt"] == nil {
+			return nil
+		}
+		op = *current
+	}
+	return limitErr
+}
+
 func (d *deploymentReconciler) durableRebuild(ctx context.Context, op platformstate.OperationRecord) error {
+	return runBoundedPhases(
+		ctx,
+		op,
+		d.now,
+		maxRebuildPhases,
+		d.durableRebuildStep,
+		d.store.Journal.GetOperation,
+		fmt.Errorf("%w (operation lost)", errRebuildOwner),
+		errors.New("durable rebuild step limit reached"),
+		func(cur platformstate.OperationRecord) bool { return cur.CancellationRequestedAt != nil },
+	)
+}
+
+func (d *deploymentReconciler) durableRebuildStep(ctx context.Context, op platformstate.OperationRecord) error {
 	r := d.rebuildRun(op)
 	i := op.Input
 	if d.surge == nil || r.id == "" || r.uid == "" || !r.automatic && !strings.HasPrefix(r.id, "rebuild-") || (i["sourceInstanceId"] == nil) == (r.sourcePodUID == "") {

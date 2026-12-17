@@ -125,6 +125,13 @@ func TestPostgresDisklessReturn(t *testing.T) {
 				check(err)
 				return op
 			}
+			step := func() error {
+				op := read()
+				if len(selectOperations([]platformstate.OperationRecord{*op}, now)) != 1 {
+					t.Fatalf("not selected %v %v", op.Status, op.Output["phase"])
+				}
+				return d.disklessReturnStep(ctx, *op)
+			}
 			tick := func() error {
 				op := read()
 				if len(selectOperations([]platformstate.OperationRecord{*op}, now)) != 1 {
@@ -245,39 +252,37 @@ func TestPostgresDisklessReturn(t *testing.T) {
 				check(json.NewEncoder(w).Encode(out))
 				return w.Result(), nil
 			})
-			check(tick())
-			check(tick())
+			check(step())
+			check(step())
 			if op := read(); op.Output["phase"] != "dispatched" || op.CutoverCommittedAt == nil {
 				t.Fatal("cutover not committed")
 			}
 			changed := pod
 			changed.UID = "changed"
 			pods[to] = changed
-			if err := tick(); err == nil {
+			if err := step(); err == nil {
 				t.Fatal("accepted replacement pod")
 			}
 			pods[to] = pod
 			if !fresh {
-				if err := tick(); err == nil || read().Output["phase"] != "dispatched" {
+				if err := step(); err == nil || read().Output["phase"] != "dispatched" {
 					t.Fatal("accepted unchanged source coach authority")
 				}
 				rebind = true
 			}
 			drift = true
-			if err := tick(); err == nil || read().Output["phase"] != "dispatched" {
+			if err := step(); err == nil || read().Output["phase"] != "dispatched" {
 				t.Fatal("accepted a restored agent outside the committed schedule roster")
 			}
 			drift = false
 			check(db.AgentStores.Delete(ctx, uid, project.AgentID))
-			check(tick())
-			check(tick())
-			if err := tick(); err == nil || read().Output["phase"] != "staged" {
+			check(step())
+			check(step())
+			if err := step(); err == nil || read().Output["phase"] != "staged" {
 				t.Fatal("accepted incomplete verification")
 			}
 			fullVerify = true
-			for n := 0; n < 9 && read().Status != "succeeded"; n++ {
-				check(tick())
-			}
+			check(tick())
 			op := read()
 			u, err := db.Users.Get(ctx, uid)
 			check(err)

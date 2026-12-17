@@ -1008,9 +1008,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			d := deploymentReconciler{store: db, vm: guest, now: time.Now}
 			parked := false
 			sm.Park = func(ctx context.Context, s migration.MoveState, stop *compute.GuestDisks, check func(context.Context) error) error {
-				if s.Operation.CutoverCommittedAt == nil || sends["activate"] != 0 ||
-					!fallback && (sends["retire"] != 1 || sends["unmount-"+from] != 1) ||
-					fallback && (sends["retire"] != 2 || sends["unmount-"+from] != 0) {
+				if s.Operation.CutoverCommittedAt == nil ||
+					!fallback && (sends["activate"] != 1 || sends["retire"] != 1 || sends["unmount-"+from] != 1) ||
+					fallback && (sends["activate"] != 0 || sends["retire"] != 2 || sends["unmount-"+from] != 0) {
 					t.Fatal("misordered parking", sends)
 				}
 				if err := d.parkReturnedVM(ctx, s, stop, check); err != nil {
@@ -1134,8 +1134,12 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 					parkErr = sm.Run(ctx, load())
 				}
 				if instance == returnID {
-					if parkErr == nil || guest.state.Status != expectedStatus || sends["activate"] != 0 {
-						t.Fatal("activated before confirmed park", parkErr)
+					expectedActivate := 1
+					if fallback {
+						expectedActivate = 0
+					}
+					if parkErr == nil || guest.state.Status != expectedStatus || sends["activate"] != expectedActivate {
+						t.Fatal("unexpected activation state around park", parkErr, sends)
 					}
 					// The observer wins the race with the park transaction. Its
 					// observation alone must neither wake nor transfer custody.

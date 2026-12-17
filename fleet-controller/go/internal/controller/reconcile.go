@@ -67,6 +67,11 @@ type deploymentReconciler struct {
 	releaseEnvironment        string
 	routesMu                  sync.Mutex
 	operationsMu              sync.Mutex
+	inFlightOps               map[string]struct{}
+	sharedPairMu              sync.Mutex
+	sharedPairCache           map[string]sharedPairCacheEntry
+	sharedPairOrder           []string
+	probeRunner               kube.CommandRunner
 	mutatingGateways          sync.Map
 	k8s                       *kube.Client
 	surge                     *surge.SurgeRuntimeClient
@@ -416,13 +421,19 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	}
 	if root.EphemeralWriter != nil && *rt.Runtime == "cluster" {
 		gce, _ := d.vm.(writerCompute)
-		changed, observeErr := observeWriter(ctx, root, pods, d.now().UnixMilli(), d.env["GATEWAY_COMPUTE_PROJECT_ID"], d.k8s, gce, d.store.Gateways)
-		if observeErr != nil && d.emit != nil {
-			d.emit("[kubernetes-observation] unable to verify ephemeral writer for " + id)
+		nextRoot, proceed, observeErr := observeAndReloadWriter(ctx, root, pods, d.now().UnixMilli(), d.env["GATEWAY_COMPUTE_PROJECT_ID"], d.k8s, gce, d.store.Gateways, d.store.Gateways.GetRoot)
+		if observeErr != nil {
+			if !proceed {
+				return observeErr
+			}
+			if d.emit != nil {
+				d.emit("[kubernetes-observation] unable to verify ephemeral writer for " + id)
+			}
 		}
-		if changed {
-			return nil // Start the next reconciliation with the new root revision.
+		if !proceed {
+			return nil
 		}
+		root = nextRoot
 	}
 	if held, err := d.holdDrainingRepair(ctx, root, rel); held || err != nil {
 		return err

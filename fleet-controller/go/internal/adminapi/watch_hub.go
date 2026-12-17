@@ -893,6 +893,7 @@ func (h *FleetEventHub) ensureWatchers() {
 				return id, jsonFingerprint(
 					rec["desired_status"], rec["desired_release"], rec["live_release"],
 					rec["allocation_lease_id"], rec["allocation_generation"], rec["latest_release"],
+					rec["ephemeral_writer"], rec["last_pre_stop_flush"],
 				), false
 			},
 		},
@@ -950,6 +951,7 @@ func (h *FleetEventHub) ensureWatchers() {
 				reachable := ok && lastHb+gatewayUnreachableAfterMs+1 > h.now().UnixMilli()
 				return id, jsonFingerprint(
 					rec["release"], rec["lifecycle"], vm["status"], vm["instanceId"], kube["status"],
+					kubePodsSummary(kube["pods"]),
 					hb["status"], hb["version"], builder["state"], builder["generation"], mountedStrs, reachable,
 				), false
 			},
@@ -1097,6 +1099,23 @@ func writeSSEEvent(w http.ResponseWriter, event string, data map[string]any) {
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
 	}
+}
+
+func kubePodsSummary(raw any) []string {
+	pods, _ := raw.([]any)
+	if len(pods) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(pods))
+	for _, item := range pods {
+		p, _ := item.(map[string]any)
+		if p == nil {
+			continue
+		}
+		out = append(out, jsonFingerprint(p["name"], p["uid"], p["phase"], p["ready"]))
+	}
+	sort.Strings(out)
+	return out
 }
 
 func handleFleetEvents(hub *FleetEventHub, now func() time.Time) http.HandlerFunc {

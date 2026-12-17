@@ -417,17 +417,17 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		check(e)
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
 	})}
-	for _, phase := range []string{"reserving", "reserving", "quiescing", "saved", "holding", "holding", "restored", "staged", "acknowledged", "activated", "serving", "complete"} {
+	for _, phase := range []string{"reserving", "reserving", "quiescing", "saved", "holding", "holding"} {
 		if selected := selectOperations([]platformstate.OperationRecord{*journal}, at.UnixMilli()); len(selected) != 1 {
 			t.Fatal("rebuild worker not selected")
 		}
 		if shared && phase == "holding" && journal.Output["phase"] == "saved" {
 			pod.uid = "another-pod"
-			if err := d.advanceOperation(ctx, *journal); err == nil || unmounted {
+			if err := d.durableRebuildStep(ctx, *journal); err == nil || unmounted {
 				t.Fatal("unmounted a different pod")
 			}
 			pod.uid = "wake-pod"
-			if err := d.advanceOperation(ctx, *journal); err != errRebuildAck || !unmounted {
+			if err := d.durableRebuildStep(ctx, *journal); err != errRebuildAck || !unmounted {
 				t.Fatal("accepted stale mount evidence", err)
 			}
 			held, e := db.Journal.GetOperation(ctx, opID)
@@ -436,7 +436,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 				t.Fatal("dispatched without source exclusion")
 			}
 		}
-		err := d.advanceOperation(ctx, *journal)
+		err := d.durableRebuildStep(ctx, *journal)
 		if phase == "reserving" && !wrongTarget {
 			if err != errRebuildAck {
 				t.Fatal("missing target identity proof accepted", err)
@@ -465,6 +465,14 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		if journal.CutoverCommittedAt == nil && (owner.Gateway.GatewayID != id || owner.Home.HomeDisk["id"] != homeID) {
 			t.Fatal("source custody lost early")
 		}
+	}
+	if err := d.advanceOperation(ctx, *journal); err != nil {
+		t.Fatalf("complete rebuild in single tick: %v", err)
+	}
+	journal, err = db.Journal.GetOperation(ctx, opID)
+	check(err)
+	if journal.Output["phase"] != "complete" {
+		t.Fatalf("got %v wanted complete", journal.Output)
 	}
 	owner, err := db.Users.Get(ctx, uid)
 	check(err)

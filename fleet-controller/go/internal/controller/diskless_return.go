@@ -42,7 +42,25 @@ type disklessRun struct {
 	coachStore, coachSchema string
 }
 
+const maxDisklessReturnPhases = 12
+
 func (d *deploymentReconciler) disklessReturn(ctx context.Context, op platformstate.OperationRecord) error {
+	return runBoundedPhases(
+		ctx,
+		op,
+		d.now,
+		maxDisklessReturnPhases,
+		d.disklessReturnStep,
+		d.store.Journal.GetOperation,
+		errDiskless,
+		errors.New("diskless return step limit reached"),
+		func(cur platformstate.OperationRecord) bool {
+			return cur.CancellationRequestedAt != nil && cur.CutoverCommittedAt == nil
+		},
+	)
+}
+
+func (d *deploymentReconciler) disklessReturnStep(ctx context.Context, op platformstate.OperationRecord) error {
 	i := op.Input
 	m := adminapi.PlacementMove{UID: textField(i, "uid"), Slug: textField(i, "userSlug"), From: textField(i, "fromGatewayId"), To: textField(i, "toGatewayId"), ID: op.ID, Source: textField(i, "source"), DurableRecovery: true, Expected: 9007199254740991}
 	if op.Kind != "migrate-user" || value(op.Origin) != "automatic" || value(op.CreatedBy) != "glm-controller-placement-policy" || value(op.InputUID) != m.UID || value(op.GatewayID) != m.To || i["durableRecovery"] != true || len(i) != 6 || m.Source != "builder-activation-lease" || m.UID == "" || m.Slug == "" || m.To == "" || m.From == "" {

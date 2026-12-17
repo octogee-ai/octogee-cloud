@@ -67,3 +67,30 @@ func observeWriter(ctx context.Context, root platformstate.GatewayRoot, pods []k
 	err = roots.PatchRoot(ctx, root.GatewayID, map[string]any{"ephemeralWriter": next}, fence)
 	return err == nil, err
 }
+
+func observeAndReloadWriter(
+	ctx context.Context,
+	root platformstate.GatewayRoot,
+	pods []kube.K8sObject,
+	now int64,
+	project string,
+	api writerObserver,
+	gce writerCompute,
+	roots writerRoots,
+	reload func(context.Context, string) (*platformstate.GatewayRoot, error),
+) (platformstate.GatewayRoot, bool, error) {
+	changed, observeErr := observeWriter(ctx, root, pods, now, project, api, gce, roots)
+	if !changed {
+		return root, true, observeErr
+	}
+	updated, err := reload(ctx, root.GatewayID)
+	if err != nil {
+		return root, false, err
+	}
+	if updated == nil || updated.EphemeralWriter == nil || updated.EphemeralWriter["exclusion"] != nil ||
+		updated.DesiredRelease != root.DesiredRelease || updated.DesiredStatus == "retired" ||
+		updated.RetirementClaim != nil || updated.RuntimeRestartFence != nil {
+		return root, false, nil
+	}
+	return *updated, true, nil
+}

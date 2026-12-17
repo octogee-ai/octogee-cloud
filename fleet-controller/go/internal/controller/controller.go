@@ -534,6 +534,10 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		if k8sClient != nil && informerCache != nil {
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "isolated-pod-blocker", Interval: time.Minute, Tick: deployments.observePodBlockers})
 			observer := newDisruptionObserver(deployments, metrics, clusterName, logFn)
+			observer.onDisruption = func() {
+				runner.Trigger("convergence-reconcile")
+				runner.Trigger("journal-operations")
+			}
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "disruption-observer", Interval: parsePositiveDurationMs(env, "DISRUPTION_OBSERVER_MS", 15*time.Second), Tick: observer.tick})
 		}
 		sweep := &gitHolderSweep{host: deployments.cleanupGit, live: deployments.liveGitHolders, mode: env["GITEA_GATEWAY_KEY_GC_MODE"], now: nowFn, log: logFn}
@@ -577,12 +581,11 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			Name:     "stuck-op-reaper",
 			Interval: defaultReaperInterval,
 			Tick: func(tCtx context.Context) error {
-				deployments.operationsMu.Lock()
-				defer deployments.operationsMu.Unlock()
 				_, rErr := loops.RunStuckOpReaperTick(tCtx, loops.ReaperDeps{
-					Store:  store,
-					Now:    nowFn,
-					Logger: logger,
+					Store:         store,
+					Now:           nowFn,
+					Logger:        logger,
+					SkipOperation: deployments.isOperationInFlight,
 				})
 				return rErr
 			},
@@ -696,8 +699,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 				_, err := authEnsurer.EnsureGatewayAuthSecret(ctx, namespace, id, "", "")
 				return err
 			},
-			Log: logFn,
-			Now: nowFn,
+			Log:      logFn,
+			Now:      nowFn,
+			WakeLoop: rt.triggerLoop,
 		})
 	}
 
@@ -749,6 +753,15 @@ func (rt *Runtime) Wait() {
 
 func (rt *Runtime) Server() *adminapi.Server {
 	return rt.server
+}
+
+func (rt *Runtime) triggerLoop(name string) {
+	rt.loopsMu.Lock()
+	runner := rt.loopRunner
+	rt.loopsMu.Unlock()
+	if runner != nil {
+		runner.Trigger(name)
+	}
 }
 
 func (rt *Runtime) stopLeaderLoops() {

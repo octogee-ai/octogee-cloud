@@ -223,9 +223,6 @@ func queuedBehind(op platformstate.OperationRecord, active []platformstate.Opera
 }
 
 func (d *deploymentReconciler) observeStalls(ctx context.Context, metrics *adminapi.MetricsRegistry) error {
-	// Do not change an operation revision underneath a worker in an external call.
-	d.operationsMu.Lock()
-	defer d.operationsMu.Unlock()
 	active, e := d.store.Journal.ListOperationsByStatus(ctx, []string{"running", "pending"})
 	if e != nil {
 		return e
@@ -269,10 +266,12 @@ func (d *deploymentReconciler) observeStalls(ctx context.Context, metrics *admin
 			}
 			sample.Reason = s.reason
 			park := now-s.stalled >= stallInterval && op.Kind != "erase-user" && op.Kind != "suspend-user"
-			if err := d.journalStall(ctx, op, s, now, park); err != nil {
-				errs = append(errs, err)
-			} else if park {
-				sample.State = "parked"
+			if !d.isOperationInFlight(op.ID) {
+				if err := d.journalStall(ctx, op, s, now, park); err != nil {
+					errs = append(errs, err)
+				} else if park {
+					sample.State = "parked"
+				}
 			}
 		}
 		sample.QueuedOperations = len(queuedBehind(op, active))

@@ -163,20 +163,87 @@ func (d *deploymentReconciler) pairedReceipt(ctx context.Context, s migration.Mo
 		return nil
 	})
 }
+
+const maxSharedPairCacheEntries = 256
+
+type sharedPairCacheEntry struct {
+	err error
+}
+
+func sharedPairCacheKey(src, dst surge.SurgePod) string {
+	if surge.ImmutableImage(src.ObservedGatewayImage) == "" || surge.ImmutableImage(dst.ObservedGatewayImage) == "" {
+		return ""
+	}
+	return src.ObservedGatewayImage + "\x00" + dst.ObservedGatewayImage
+}
+
+func (d *deploymentReconciler) cachedSharedPair(key string) (error, bool) {
+	if key == "" {
+		return nil, false
+	}
+	d.sharedPairMu.Lock()
+	defer d.sharedPairMu.Unlock()
+	entry, ok := d.sharedPairCache[key]
+	if !ok {
+		return nil, false
+	}
+	return entry.err, true
+}
+
+func (d *deploymentReconciler) storeSharedPair(key string, err error) {
+	if key == "" {
+		return
+	}
+	var cached error
+	switch {
+	case err == nil:
+		cached = nil
+	case errors.Is(err, migration.ErrRuntimeDifferent):
+		cached = migration.ErrRuntimeDifferent
+	case errors.Is(err, migration.ErrRuntimeBudget):
+		cached = migration.ErrRuntimeBudget
+	default:
+		return
+	}
+	d.sharedPairMu.Lock()
+	defer d.sharedPairMu.Unlock()
+	if d.sharedPairCache == nil {
+		d.sharedPairCache = make(map[string]sharedPairCacheEntry)
+	}
+	if _, exists := d.sharedPairCache[key]; !exists {
+		if len(d.sharedPairOrder) >= maxSharedPairCacheEntries {
+			evict := d.sharedPairOrder[0]
+			d.sharedPairOrder = d.sharedPairOrder[1:]
+			delete(d.sharedPairCache, evict)
+		}
+		d.sharedPairOrder = append(d.sharedPairOrder, key)
+	}
+	d.sharedPairCache[key] = sharedPairCacheEntry{err: cached}
+}
+
 func (d *deploymentReconciler) measureSharedPair(ctx context.Context, s migration.MoveState, src, dst surge.SurgePod) error {
 	if d.registry == nil {
 		return errors.New("gateway registry unavailable")
 	}
-	runner := &kube.ExecCommandRunner{}
+	key := sharedPairCacheKey(src, dst)
+	if cached, ok := d.cachedSharedPair(key); ok {
+		return cached
+	}
+	runner := d.probeRunner
+	if runner == nil {
+		runner = &kube.ExecCommandRunner{}
+	}
 	err := d.registry.compareGatewayImages(ctx, src, dst)
 	if errors.Is(err, migration.ErrRuntimeBudget) {
 		if err = d.pairedReceipt(ctx, s); err != nil {
 			if errors.Is(err, errUnpaired) {
+				d.storeSharedPair(key, migration.ErrRuntimeBudget)
 				return migration.ErrRuntimeBudget
 			}
 			return err
 		}
 		if err = compareProbes(ctx, runner, d.namespace, src, dst, true); err != nil {
+			d.storeSharedPair(key, err)
 			return err
 		}
 		if err = d.pairedReceipt(ctx, s); err != nil {
@@ -184,14 +251,19 @@ func (d *deploymentReconciler) measureSharedPair(ctx context.Context, s migratio
 		}
 	}
 	if err != nil {
+		d.storeSharedPair(key, err)
 		return err
 	}
 	if err = compareProbes(ctx, runner, d.namespace, src, dst, false); err != nil {
+		d.storeSharedPair(key, err)
 		return err
 	}
 	if _, err = d.freshPods(ctx, s.Request.From, []surge.SurgePod{src}); err != nil {
 		return err
 	}
-	_, err = d.freshPods(ctx, s.Request.To, []surge.SurgePod{dst})
-	return err
+	if _, err = d.freshPods(ctx, s.Request.To, []surge.SurgePod{dst}); err != nil {
+		return err
+	}
+	d.storeSharedPair(key, nil)
+	return nil
 }

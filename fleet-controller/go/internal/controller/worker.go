@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
@@ -91,32 +92,54 @@ func evaluateRelease(op platformstate.OperationRecord, root *platformstate.Gatew
 	return operationResult{done: true, output: map[string]any{"gatewayId": id, "release": target, "imageTag": tag}}
 }
 
+const (
+	maxConcurrentOperations      = 8
+	maxConcurrentMovesPerGateway = 4
+)
+
+func isSharedPairMove(op platformstate.OperationRecord) bool {
+	if op.Kind != "migrate-user" || op.UserMigrationV2 != nil {
+		return false
+	}
+	from := textField(op.Input, "fromGatewayId")
+	to := textField(op.Input, "toGatewayId")
+	return strings.HasPrefix(from, "shared-") && strings.HasPrefix(to, "shared-")
+}
+
 func resources(op platformstate.OperationRecord) []string {
 	var keys []string
+	seen := map[string]bool{}
+	add := func(k string) {
+		if !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
 	for _, name := range []string{"gatewayId", "fromGatewayId", "toGatewayId", "sourceGatewayId", "targetGatewayId"} {
 		if v := textField(op.Input, name); v != "" {
-			keys = append(keys, "g:"+v)
+			add("g:" + v)
 		}
 	}
 	for _, name := range []string{"sourceGatewayId", "targetGatewayId"} {
 		if v := textField(op.UserMigrationV2, name); v != "" {
-			keys = append(keys, "g:"+v)
+			add("g:" + v)
 		}
 	}
 	if op.Kind == "rollout" {
 		switch value(op.RolloutLane) {
 		case "cluster", "builder-vm":
-			keys = append(keys, "lane:"+*op.RolloutLane)
+			add("lane:" + *op.RolloutLane)
 		default:
-			keys = append(keys, "lane:cluster", "lane:builder-vm")
+			add("lane:cluster")
+			add("lane:builder-vm")
 		}
 	}
 	if op.GatewayID != nil {
-		keys = append(keys, "g:"+*op.GatewayID)
+		add("g:" + *op.GatewayID)
 	}
 	for _, name := range []string{"uid", "ownerUid"} {
 		if v := textField(op.Input, name); v != "" {
-			keys = append(keys, "u:"+v)
+			add("u:" + v)
 		}
 	}
 	return keys
@@ -218,19 +241,43 @@ func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets m
 			suspensions[uid] = op
 		}
 	}
-	busy := map[string]bool{}
+	exclusiveBusy := map[string]bool{}
+	sharedMoveCount := map[string]int{}
+	isBlocked := func(op platformstate.OperationRecord, keys []string) bool {
+		sharedMove := isSharedPairMove(op)
+		for _, k := range keys {
+			if exclusiveBusy[k] {
+				return true
+			}
+			if sharedMove && strings.HasPrefix(k, "g:shared-") {
+				if sharedMoveCount[k] >= maxConcurrentMovesPerGateway {
+					return true
+				}
+			} else if sharedMoveCount[k] > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	reserve := func(op platformstate.OperationRecord, keys []string, exclusive bool) {
+		sharedMove := !exclusive && isSharedPairMove(op)
+		for _, k := range keys {
+			if sharedMove && strings.HasPrefix(k, "g:shared-") {
+				sharedMoveCount[k]++
+			} else {
+				exclusiveBusy[k] = true
+			}
+		}
+	}
 	var selected []platformstate.OperationRecord
 	for _, op := range ops {
 		keys := resources(op)
-		blocked := false
-		for _, k := range keys {
-			blocked = blocked || busy[k]
-		}
+		blocked := isBlocked(op, keys)
 		parked := op.StallPark != nil && op.StallPark["resumedAt"] == nil
+		reserved := false
 		if op.Status == "running" || parked {
-			for _, k := range keys {
-				busy[k] = true
-			}
+			reserve(op, keys, parked)
+			reserved = true
 		}
 		if parked || blocked || op.CancellationRequestedAt != nil || op.Status != "running" && op.Status != "pending" {
 			continue
@@ -269,7 +316,7 @@ func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets m
 				source := "g:" + textField(op.Input, "fromGatewayId")
 				for _, key := range keys {
 					if key != source || parkedKeys[key] {
-						busy[key] = true
+						exclusiveBusy[key] = true
 					}
 				}
 				continue
@@ -311,8 +358,8 @@ func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets m
 		if op.Kind != "suspend-user" && op.Kind != "erase-user" && op.Kind != "migrate-user" && textField(op.Input, "gatewayId") == "" && !(op.Kind == "gateway-vm" && value(op.GatewayID) != "" && textField(op.Input, "ownerUid") != "") {
 			continue
 		}
-		for _, k := range keys {
-			busy[k] = true
+		if !reserved {
+			reserve(op, keys, false)
 		}
 		selected = append(selected, op)
 	}
@@ -340,9 +387,130 @@ func opFence(op platformstate.OperationRecord) *platformstate.OperationFence {
 
 var errGatewayMutationBusy = errors.New("gateway convergence in progress")
 
-func (d *deploymentReconciler) operationTick(ctx context.Context) error {
+func (d *deploymentReconciler) claimInFlight(ops []platformstate.OperationRecord) []platformstate.OperationRecord {
 	d.operationsMu.Lock()
 	defer d.operationsMu.Unlock()
+	if d.inFlightOps == nil {
+		d.inFlightOps = map[string]struct{}{}
+	}
+	batch := make([]platformstate.OperationRecord, 0, len(ops))
+	for _, op := range ops {
+		if _, busy := d.inFlightOps[op.ID]; busy {
+			continue
+		}
+		d.inFlightOps[op.ID] = struct{}{}
+		batch = append(batch, op)
+	}
+	return batch
+}
+
+func (d *deploymentReconciler) releaseInFlight(id string) {
+	d.operationsMu.Lock()
+	delete(d.inFlightOps, id)
+	d.operationsMu.Unlock()
+}
+
+func (d *deploymentReconciler) isOperationInFlight(id string) bool {
+	d.operationsMu.Lock()
+	_, busy := d.inFlightOps[id]
+	d.operationsMu.Unlock()
+	return busy
+}
+
+func executeOperations(
+	ctx context.Context,
+	batch []platformstate.OperationRecord,
+	limit int,
+	fn func(context.Context, platformstate.OperationRecord) error,
+) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	if limit <= 0 {
+		limit = 1
+	}
+	if len(batch) == 1 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fn(ctx, batch[0])
+	}
+	workers := min(limit, len(batch))
+	jobs := make(chan platformstate.OperationRecord, len(batch))
+	for _, op := range batch {
+		jobs <- op
+	}
+	close(jobs)
+	var (
+		wg     sync.WaitGroup
+		errsMu sync.Mutex
+		errs   []error
+	)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for op := range jobs {
+				if err := ctx.Err(); err != nil {
+					errsMu.Lock()
+					errs = append(errs, err)
+					errsMu.Unlock()
+					return
+				}
+				if err := fn(ctx, op); err != nil {
+					errsMu.Lock()
+					errs = append(errs, err)
+					errsMu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+func (d *deploymentReconciler) runOperation(ctx context.Context, op platformstate.OperationRecord) error {
+	started := d.now().UnixMilli()
+	if err := d.advanceOperation(ctx, op); err != nil {
+		if errors.Is(err, errGatewayMutationBusy) {
+			return nil
+		}
+		if op.Input["durableRebuild"] == true && op.SourceRuntimeRecovery["parkedRollback"] == nil {
+			target := op
+			if latest, getErr := d.store.Journal.GetOperation(ctx, op.ID); getErr == nil && latest != nil && latest.Status == "running" && latest.StartedAt != nil && (op.StartedAt == nil || *latest.StartedAt == *op.StartedAt) {
+				target = *latest
+			}
+			if target.Status == "running" {
+				if target.Output["sharedRebuildVersion"] == "1" && target.Output["phase"] != "holding" && !errors.Is(err, errRebuildDrain) {
+					if rollbackErr := d.compensateAutomatic(ctx, target); rollbackErr != nil {
+						err = errors.Join(err, rollbackErr)
+					}
+				} else if stallErr := d.trackRebuildStall(ctx, target, err); stallErr != nil {
+					err = errors.Join(err, stallErr)
+				}
+			}
+		} else if retrying, retryErr := d.recordFailure(ctx, op, started, err); retryErr != nil {
+			err = errors.Join(err, retryErr)
+		} else if retrying {
+			err = loops.Retrying(err)
+		}
+		return fmt.Errorf("operation %s: %w", op.ID, err)
+	}
+	if endsStreak, alive := op.NextAttemptAt != nil && repeatedFailures(op).streak > 0, livenessDue(op, d.now().UnixMilli()); endsStreak || alive {
+		patch := map[string]any{"lastProgressAt": d.now().UnixMilli()}
+		if endsStreak {
+			patch["nextAttemptAt"] = platformstate.Clear
+		}
+		err := d.store.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
+		var stale *platformstate.FenceMismatchError
+		if err != nil && !errors.As(err, &stale) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 	ops, err := d.store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
 	if err != nil {
 		return err
@@ -351,46 +519,16 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var errs []error
-	for _, op := range selected {
-		if err := ctx.Err(); err != nil {
-			return err
+	batch := d.claimInFlight(selected)
+	defer func() {
+		for _, op := range batch {
+			d.releaseInFlight(op.ID)
 		}
-		started := d.now().UnixMilli()
-		if err := d.advanceOperation(ctx, op); err != nil {
-			if errors.Is(err, errGatewayMutationBusy) {
-				// Contention is neither progress nor a failed attempt.
-				continue
-			}
-			if op.Input["durableRebuild"] == true && op.SourceRuntimeRecovery["parkedRollback"] == nil {
-				if op.Output["sharedRebuildVersion"] == "1" && op.Output["phase"] != "holding" && !errors.Is(err, errRebuildDrain) {
-					if rollbackErr := d.compensateAutomatic(ctx, op); rollbackErr != nil {
-						err = errors.Join(err, rollbackErr)
-					}
-				} else if stallErr := d.trackRebuildStall(ctx, op, err); stallErr != nil {
-					err = errors.Join(err, stallErr)
-				}
-			} else if retrying, retryErr := d.recordFailure(ctx, op, started, err); retryErr != nil {
-				err = errors.Join(err, retryErr)
-			} else if retrying {
-				err = loops.Retrying(err)
-			}
-			errs = append(errs, fmt.Errorf("operation %s: %w", op.ID, err))
-		} else if endsStreak, alive := op.NextAttemptAt != nil && repeatedFailures(op).streak > 0, livenessDue(op, d.now().UnixMilli()); endsStreak || alive {
-			// A successful poll can still be waiting for external convergence.
-			// End the failure streak only if no new step or wait was committed.
-			patch := map[string]any{"lastProgressAt": d.now().UnixMilli()}
-			if endsStreak {
-				patch["nextAttemptAt"] = platformstate.Clear
-			}
-			err := d.store.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
-			var stale *platformstate.FenceMismatchError
-			if err != nil && !errors.As(err, &stale) {
-				errs = append(errs, err)
-			}
-		}
-	}
-	return errors.Join(errs...)
+	}()
+	return executeOperations(ctx, batch, maxConcurrentOperations, func(ctx context.Context, op platformstate.OperationRecord) error {
+		defer d.releaseInFlight(op.ID)
+		return d.runOperation(ctx, op)
+	})
 }
 func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platformstate.OperationRecord) error {
 	if op.Kind == "suspend-user" || op.Kind == "erase-user" {
