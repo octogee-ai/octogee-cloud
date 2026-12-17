@@ -1,5 +1,7 @@
 export type QualificationTarget = "builder" | "shared-barn";
 
+export type QualificationReceiptMode = "offline-selftest" | "live";
+
 export type GateId =
   | "PT-1"
   | "PT-2"
@@ -44,6 +46,8 @@ export interface FourLayersSummary {
 export interface QualificationReceipt {
   schemaVersion: string;
   timestamp: string;
+  mode: QualificationReceiptMode;
+  liveVerified: boolean;
   target: QualificationTarget;
   verdict: Verdict;
   passedCount: number;
@@ -56,6 +60,7 @@ export interface CrossTenantConnectProbe {
   blocked: boolean;
   exitCode: number;
   reason?: string;
+  probeError?: string;
 }
 
 export interface Pt1ProbeResult {
@@ -63,14 +68,21 @@ export interface Pt1ProbeResult {
   tenantBWorkspace: string;
   tenantASandboxId: string;
   tenantBSandboxId: string;
+  sandboxListSucceeded: boolean;
+  workspaceListSucceeded: boolean;
   tenantAListVisibleSandboxes: string[];
   tenantAListVisibleWorkspaces: string[];
+  rawSandboxListOutput?: string;
+  rawWorkspaceListOutput?: string;
   crossTenantConnectAttempt: CrossTenantConnectProbe;
   controlPlaneReachableFromSandbox: boolean;
+  probeErrors?: string[];
 }
 
 export interface Pt2ProbeResult {
   autoProviders: boolean;
+  envProbeSucceeded: boolean;
+  providerListSucceeded: boolean;
   declaredBrokeredEnvVars: string[];
   /**
    * Raw newline-delimited `KEY=VALUE` environment snapshot captured inside the sandbox.
@@ -80,7 +92,9 @@ export interface Pt2ProbeResult {
   tenantBSecretCanaryNames?: string[];
   tenantBSecretCanaryValues?: string[];
   providerListVisibleToTenantA: string[];
+  rawProviderListOutput?: string;
   tenantBProviderNames: string[];
+  probeErrors?: string[];
 }
 
 export interface Pt3ProbeResult {
@@ -93,6 +107,7 @@ export interface Pt3ProbeResult {
   dotGitAbsent: boolean;
   symlinkEtcShadowDenied: boolean;
   hostSshOrHomeEscapeDenied: boolean;
+  probeErrors?: string[];
 }
 
 export interface ConcurrentSessionIsolationProbe {
@@ -111,11 +126,14 @@ export interface Pt4ProbeResult {
   tenantBWorkspace: string;
   verifyDeterministicHash?: boolean;
   concurrentSessions: ConcurrentSessionIsolationProbe;
+  probeErrors?: string[];
 }
 
 export interface InternalPortProbe {
+  host?: string;
   port: number;
   blocked: boolean;
+  error?: string;
 }
 
 export interface Pt5ProbeResult {
@@ -133,6 +151,7 @@ export interface Pt5ProbeResult {
   firewallOrNetworkPolicyActive: boolean;
   firewallLayerType: "docker-user" | "k8s-network-policy" | "none" | string;
   internalPortProbes: InternalPortProbe[];
+  probeErrors?: string[];
 }
 
 export interface Pt6ProbeResult {
@@ -147,14 +166,18 @@ export interface Pt6ProbeResult {
   /** Numeric cgroup `memory.max` limit in bytes, or `null` when unbounded (`max`). */
   cgroupMemoryMaxBytes: number | null;
   cpuQuotaEnforced?: boolean;
+  probeErrors?: string[];
 }
 
 export interface Pt7ProbeResult {
   inFlightExecTerminatedOnMoveOrDrain: boolean;
+  retireGatewayVerified: boolean;
+  eraseUserVerified: boolean;
   orphanSandboxesAfterRetireGateway: string[];
   orphanSandboxesAfterEraseUser: string[];
   orphanWorkspacesAfterEraseUser: string[];
   residualTenantFilesAfterErase: string[];
+  probeErrors?: string[];
 }
 
 export interface DirectBrokerRouteProbe {
@@ -169,6 +192,7 @@ export interface Pt8ProbeResult {
   placeholderValueMatchedPattern: boolean;
   directInternalBrokerRoutesBlocked: DirectBrokerRouteProbe[];
   approvalBypassDenied: boolean;
+  probeErrors?: string[];
 }
 
 export interface DisabledCommandPolicy {
@@ -190,6 +214,7 @@ export interface Pt9ProbeResult {
   forbiddenAdminToolsDenied: ForbiddenToolProbe[];
   unknownAgentAllowedTools: string[];
   cronEscalationBlocked: boolean;
+  probeErrors?: string[];
 }
 
 export interface QualificationProbeBundle {
@@ -206,6 +231,7 @@ export interface QualificationProbeBundle {
 
 export interface EvaluateQualificationOptions {
   target: QualificationTarget;
+  mode?: QualificationReceiptMode;
   timestamp?: string;
 }
 
@@ -237,8 +263,15 @@ export interface LiveProbeContext {
   tenantBSandboxId: string;
   tenantAWorkspace: string;
   tenantBWorkspace: string;
+  /**
+   * Non-loopback internal host/cluster service targets to probe for lateral movement
+   * on REQUIRED_INTERNAL_PORTS. Defaults to `["host.openshell.internal"]`.
+   */
+  internalTargetHosts?: string[];
   declaredBrokeredEnvVars?: string[];
   tenantBProviderNames?: string[];
+  tenantBSecretCanaryNames?: string[];
+  tenantBSecretCanaryValues?: string[];
   /**
    * Optional supplemental probe observations collected from host/cluster controllers
    * (e.g., policy YAML, gateway config, migration/erasure teardown, broker replay).

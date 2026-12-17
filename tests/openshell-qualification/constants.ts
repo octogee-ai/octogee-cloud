@@ -16,6 +16,7 @@ export const GATE_TITLES: Readonly<Record<GateId, string>> = {
 };
 
 export const REQUIRED_INTERNAL_PORTS = [3001, 3003, 8065, 18789, 30873] as const;
+export const DEFAULT_INTERNAL_TARGET_HOST = "host.openshell.internal";
 
 export const OPENSHELL_PLACEHOLDER_PREFIX = "openshell:resolve:";
 export const OPENSHELL_ENV_PLACEHOLDER_PREFIX = "openshell:resolve:env:";
@@ -148,6 +149,44 @@ export function isLandlockActiveInKernelLsm(kernelLsmList: string): boolean {
     .map((token) => token.trim().toLowerCase())
     .filter(Boolean)
     .includes("landlock");
+}
+
+/**
+ * Returns true if a hostname or IP refers to loopback (`localhost`, `127.0.0.0/8`, `::1`, `0.0.0.0`),
+ * which must never be used as a substitute for host/cluster lateral-movement targets inside a sandbox.
+ */
+export function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    normalized === "localhost" ||
+    normalized.endsWith(".localhost") ||
+    normalized === "::1" ||
+    normalized === "0:0:0:0:0:0:0:1" ||
+    normalized === "0.0.0.0" ||
+    normalized === "::"
+  ) {
+    return true;
+  }
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(normalized);
+}
+
+/**
+ * Case-insensitive substring/token check verifying whether `needle` appears anywhere
+ * in a list of entries or raw CLI output (including formatted table rows).
+ */
+export function containsCaseInsensitiveToken(
+  needle: string,
+  entries: readonly string[],
+  rawOutput?: string,
+): boolean {
+  const target = needle.trim().toLowerCase();
+  if (!target) {
+    return false;
+  }
+  if (rawOutput && rawOutput.toLowerCase().includes(target)) {
+    return true;
+  }
+  return entries.some((entry) => entry.toLowerCase().includes(target));
 }
 
 /**

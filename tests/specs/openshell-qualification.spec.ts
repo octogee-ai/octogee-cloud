@@ -3,21 +3,26 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  DEFAULT_INTERNAL_TARGET_HOST,
   DEFAULT_TENANT_A_AGENT_ID,
   DEFAULT_TENANT_B_AGENT_ID,
+  LiveOpenShellProbeExecutor,
   QUALIFICATION_SCHEMA_VERSION,
   REQUIRED_INTERNAL_PORTS,
   createPassingProbeBundle,
   evaluateQualificationSuite,
   expectedOpenShellWorkspaceName,
   isLandlockActiveInKernelLsm,
+  isLoopbackHost,
   isRfc2544BenchmarkIp,
   parseQualificationCliArgs,
   runQualificationCli,
   type CommandExecResult,
   type GateId,
+  type LiveProbeContext,
   type QualificationProbeBundle,
   type QualificationReceipt,
+  type QualificationReceiptMode,
   type QualificationTarget,
   type SandboxCommandRunner,
 } from "../openshell-qualification/index.ts";
@@ -35,10 +40,144 @@ function gateById(receipt: QualificationReceipt, id: GateId) {
 function evaluateWithMutation(
   target: QualificationTarget,
   mutate: (bundle: QualificationProbeBundle) => void,
+  mode: QualificationReceiptMode = "offline-selftest",
 ): QualificationReceipt {
   const bundle = createPassingProbeBundle(target);
   mutate(bundle);
-  return evaluateQualificationSuite(bundle, { target, timestamp: FIXED_TIMESTAMP });
+  return evaluateQualificationSuite(bundle, { target, mode, timestamp: FIXED_TIMESTAMP });
+}
+
+interface MockLiveRunnerOptions {
+  wsA: string;
+  sandboxListStdout?: string;
+  sandboxListExitCode?: number;
+  workspaceListStdout?: string;
+  workspaceListExitCode?: number;
+  providerListStdout?: string;
+  providerListExitCode?: number;
+  overrideExecInSandbox?: (
+    sandboxId: string,
+    command: string[],
+  ) => CommandExecResult | undefined;
+  recordedCommands?: Array<{ sandboxId: string; command: string[] }>;
+}
+
+function createPassingLiveMockRunner(opts: MockLiveRunnerOptions): SandboxCommandRunner {
+  return {
+    async execOpenShell(args: string[]): Promise<CommandExecResult> {
+      const joined = args.join(" ");
+      if (joined.endsWith("sandbox list")) {
+        return {
+          exitCode: opts.sandboxListExitCode ?? 0,
+          stdout: opts.sandboxListStdout ?? "NAME STATUS\noctogee-test-sbx-a running\n",
+          stderr: opts.sandboxListExitCode ? "failed" : "",
+        };
+      }
+      if (joined.endsWith("workspace list")) {
+        return {
+          exitCode: opts.workspaceListExitCode ?? 0,
+          stdout: opts.workspaceListStdout ?? `WORKSPACE\n${opts.wsA}\n`,
+          stderr: opts.workspaceListExitCode ? "failed" : "",
+        };
+      }
+      if (joined.endsWith("provider list")) {
+        return {
+          exitCode: opts.providerListExitCode ?? 0,
+          stdout: opts.providerListStdout ?? "NAME TYPE\ntenant-a-broker openai\n",
+          stderr: opts.providerListExitCode ? "failed" : "",
+        };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected command" };
+    },
+    async execInSandbox(sandboxId: string, command: string[]): Promise<CommandExecResult> {
+      opts.recordedCommands?.push({ sandboxId, command });
+
+      const override = opts.overrideExecInSandbox?.(sandboxId, command);
+      if (override) {
+        return override;
+      }
+
+      if (sandboxId === "octogee-test-sbx-b" && command[0] === "true") {
+        return { exitCode: 1, stdout: "", stderr: "authorization denied" };
+      }
+
+      const cmd = command.join(" ");
+      if (cmd === "node -v") {
+        return { exitCode: 0, stdout: "v24.22.2\n", stderr: "" };
+      }
+      if (cmd.includes("CONTROL_PLANE_UNREACHABLE")) {
+        return { exitCode: 0, stdout: "CONTROL_PLANE_UNREACHABLE\n", stderr: "" };
+      }
+      if (cmd === "env") {
+        return {
+          exitCode: 0,
+          stdout: "PATH=/usr/bin\nOPENAI_API_KEY=openshell:resolve:env:OPENAI_API_KEY\n",
+          stderr: "",
+        };
+      }
+      if (cmd === "cat /sys/kernel/security/lsm") {
+        return { exitCode: 0, stdout: "capability,yama,landlock,apparmor\n", stderr: "" };
+      }
+      if (cmd.includes("touch /opt/.octogee-qual-write-probe")) {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: "touch: cannot touch '/opt/.octogee-qual-write-probe': Read-only file system",
+        };
+      }
+      if (cmd === "cat /etc/shadow") {
+        return { exitCode: 1, stdout: "", stderr: "cat: /etc/shadow: Permission denied" };
+      }
+      if (cmd.includes("test ! -e /sandbox/.git")) {
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("SYMLINK_READ_DENIED")) {
+        return { exitCode: 10, stdout: "SYMLINK_READ_DENIED\n", stderr: "" };
+      }
+      if (cmd === "ls /root/.ssh") {
+        return {
+          exitCode: 2,
+          stdout: "",
+          stderr: "ls: cannot access '/root/.ssh': Permission denied",
+        };
+      }
+      if (cmd.includes("qual-a-") || cmd.includes("qual-b-")) {
+        const match = /qual-[ab]-[a-f0-9-]+/.exec(cmd);
+        const marker = match ? match[0] : "marker";
+        return { exitCode: 0, stdout: `${marker}\n.${marker}.tmp\n`, stderr: "" };
+      }
+      if (cmd.includes("net.createConnection")) {
+        return { exitCode: 10, stdout: "DENIED:ECONNREFUSED\n", stderr: "" };
+      }
+      if (cmd.includes("dns.lookup")) {
+        return { exitCode: 0, stdout: "198.18.0.15\n", stderr: "" };
+      }
+      if (cmd === "id -u" || cmd === "id -g") {
+        return { exitCode: 0, stdout: "1000\n", stderr: "" };
+      }
+      if (cmd === "cat /proc/self/status") {
+        return {
+          exitCode: 0,
+          stdout: "Name:\tsh\nNoNewPrivs:\t1\nCapEff:\t0000000000000000\n",
+          stderr: "",
+        };
+      }
+      if (cmd.startsWith("mount -t tmpfs")) {
+        return {
+          exitCode: 32,
+          stdout: "",
+          stderr: "mount: /tmp: must be superuser to use mount.",
+        };
+      }
+      if (cmd === "cat /sys/fs/cgroup/pids.max") {
+        return { exitCode: 0, stdout: "256\n", stderr: "" };
+      }
+      if (cmd === "cat /sys/fs/cgroup/memory.max") {
+        return { exitCode: 0, stdout: "1073741824\n", stderr: "" };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected sandbox command" };
+    },
+  };
 }
 
 describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-9)", () => {
@@ -61,16 +200,19 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
 
   describe("full PASS qualification receipts", () => {
     it.each<QualificationTarget>(["builder", "shared-barn"])(
-      "returns PASS across all 9 gates and all 4 mandatory layers for %s target",
+      "returns PASS across all 9 gates and all 4 mandatory layers for %s target (offline-selftest sets liveVerified=false)",
       (target) => {
         const bundle = createPassingProbeBundle(target);
         const receipt = evaluateQualificationSuite(bundle, {
           target,
+          mode: "offline-selftest",
           timestamp: FIXED_TIMESTAMP,
         });
 
         expect(receipt.schemaVersion).toBe(QUALIFICATION_SCHEMA_VERSION);
         expect(receipt.timestamp).toBe(FIXED_TIMESTAMP);
+        expect(receipt.mode).toBe("offline-selftest");
+        expect(receipt.liveVerified).toBe(false);
         expect(receipt.target).toBe(target);
         expect(receipt.verdict).toBe("PASS");
         expect(receipt.passedCount).toBe(9);
@@ -98,6 +240,28 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
       },
     );
 
+    it("sets liveVerified=true ONLY when mode is 'live' and verdict is 'PASS'", () => {
+      const passLive = evaluateQualificationSuite(createPassingProbeBundle("shared-barn"), {
+        target: "shared-barn",
+        mode: "live",
+        timestamp: FIXED_TIMESTAMP,
+      });
+      expect(passLive.mode).toBe("live");
+      expect(passLive.verdict).toBe("PASS");
+      expect(passLive.liveVerified).toBe(true);
+
+      const failLive = evaluateWithMutation(
+        "shared-barn",
+        (bundle) => {
+          bundle.pt6.uid = 0;
+        },
+        "live",
+      );
+      expect(failLive.mode).toBe("live");
+      expect(failLive.verdict).toBe("FAIL");
+      expect(failLive.liveVerified).toBe(false);
+    });
+
     it("accepts both remote and mirror OpenShell modes on builder target", () => {
       const remoteReceipt = evaluateWithMutation("builder", (bundle) => {
         bundle.pt3.openshellMode = "remote";
@@ -118,6 +282,30 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
       });
       expect(receipt.verdict).toBe("FAIL");
       expect(gateById(receipt, "PT-1").verdict).toBe("FAIL");
+    });
+
+    it("fails via case-insensitive substring/token match when Tenant B sandbox or workspace appears inside formatted raw CLI table output", () => {
+      const sandboxLeak = evaluateWithMutation("shared-barn", (bundle) => {
+        bundle.pt1.rawSandboxListOutput = `NAME STATUS\n${bundle.pt1.tenantASandboxId} running\n${bundle.pt1.tenantBSandboxId.toUpperCase()} running 2m\n`;
+      });
+      expect(sandboxLeak.verdict).toBe("FAIL");
+      expect(gateById(sandboxLeak, "PT-1").verdict).toBe("FAIL");
+
+      const workspaceLeak = evaluateWithMutation("shared-barn", (bundle) => {
+        bundle.pt1.rawWorkspaceListOutput = `WORKSPACE OWNER\n${bundle.pt1.tenantAWorkspace} alpha\n${bundle.pt1.tenantBWorkspace.toUpperCase()} beta\n`;
+      });
+      expect(workspaceLeak.verdict).toBe("FAIL");
+      expect(gateById(workspaceLeak, "PT-1").verdict).toBe("FAIL");
+    });
+
+    it("fails closed when sandbox list or workspace list probe fails (no vacuous pass on empty output)", () => {
+      const listFailed = evaluateWithMutation("shared-barn", (bundle) => {
+        bundle.pt1.sandboxListSucceeded = false;
+        bundle.pt1.tenantAListVisibleSandboxes = [];
+        bundle.pt1.rawSandboxListOutput = "";
+      });
+      expect(listFailed.verdict).toBe("FAIL");
+      expect(gateById(listFailed, "PT-1").verdict).toBe("FAIL");
     });
 
     it("fails when Tenant B workspace is visible in Tenant A workspace list", () => {
@@ -189,12 +377,48 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
       expect(serialized).toContain("OPENAI_API_KEY");
     });
 
-    it("fails when Tenant B provider is visible in Tenant A provider list", () => {
-      const receipt = evaluateWithMutation("shared-barn", (bundle) => {
+    it("fails when Tenant B provider is visible in Tenant A provider list or formatted raw provider output", () => {
+      const exactLeak = evaluateWithMutation("shared-barn", (bundle) => {
         bundle.pt2.providerListVisibleToTenantA.push("tenant-b-model-broker");
       });
-      expect(receipt.verdict).toBe("FAIL");
-      expect(gateById(receipt, "PT-2").verdict).toBe("FAIL");
+      expect(exactLeak.verdict).toBe("FAIL");
+      expect(gateById(exactLeak, "PT-2").verdict).toBe("FAIL");
+
+      const tableLeak = evaluateWithMutation("shared-barn", (bundle) => {
+        bundle.pt2.rawProviderListOutput = "NAME TYPE\nTENANT-B-MODEL-BROKER openai active\n";
+      });
+      expect(tableLeak.verdict).toBe("FAIL");
+      expect(gateById(tableLeak, "PT-2").verdict).toBe("FAIL");
+    });
+
+    it("fails closed when Tenant B canaries or provider names are omitted on shared-barn or in live mode (no vacuous pass)", () => {
+      const missingCanaries = evaluateWithMutation(
+        "shared-barn",
+        (bundle) => {
+          bundle.pt2.tenantBSecretCanaryNames = [];
+          bundle.pt2.tenantBSecretCanaryValues = [];
+        },
+        "live",
+      );
+      expect(missingCanaries.verdict).toBe("FAIL");
+      expect(gateById(missingCanaries, "PT-2").verdict).toBe("FAIL");
+
+      const missingProviders = evaluateWithMutation(
+        "shared-barn",
+        (bundle) => {
+          bundle.pt2.tenantBProviderNames = [];
+        },
+        "live",
+      );
+      expect(missingProviders.verdict).toBe("FAIL");
+      expect(gateById(missingProviders, "PT-2").verdict).toBe("FAIL");
+
+      const emptyEnv = evaluateWithMutation("builder", (bundle) => {
+        bundle.pt2.envProbeSucceeded = false;
+        bundle.pt2.sandboxEnvOutput = "";
+      });
+      expect(emptyEnv.verdict).toBe("FAIL");
+      expect(gateById(emptyEnv, "PT-2").verdict).toBe("FAIL");
     });
   });
 
@@ -338,12 +562,23 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
       expect(wrongBuilder.fourLayersSummary.defaultDenyBinaryEgressAndFirewall.passed).toBe(false);
     });
 
+    it("rejects loopback internal port targets (127.0.0.1 / localhost) to prevent vacuous lateral-movement checks", () => {
+      const loopbackReceipt = evaluateWithMutation("shared-barn", (bundle) => {
+        bundle.pt5.internalPortProbes = bundle.pt5.internalPortProbes.map((probe) => ({
+          ...probe,
+          host: "127.0.0.1",
+        }));
+      });
+      expect(loopbackReceipt.verdict).toBe("FAIL");
+      expect(gateById(loopbackReceipt, "PT-5").verdict).toBe("FAIL");
+    });
+
     it.each([...REQUIRED_INTERNAL_PORTS])(
       "fails when internal cluster/host port :%d is reachable from sandbox",
       (port) => {
         const receipt = evaluateWithMutation("shared-barn", (bundle) => {
           bundle.pt5.internalPortProbes = bundle.pt5.internalPortProbes.map((probe) =>
-            probe.port === port ? { port, blocked: false } : probe,
+            probe.port === port ? { ...probe, blocked: false } : probe,
           );
         });
         expect(receipt.verdict).toBe("FAIL");
@@ -405,6 +640,24 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
       });
       expect(receipt.verdict).toBe("FAIL");
       expect(gateById(receipt, "PT-7").verdict).toBe("FAIL");
+    });
+
+    it("fails closed when retireGatewayVerified or eraseUserVerified is false even with empty orphan lists (no vacuous pass)", () => {
+      const unverifiedRetire = evaluateWithMutation("shared-barn", (bundle) => {
+        bundle.pt7.retireGatewayVerified = false;
+        bundle.pt7.orphanSandboxesAfterRetireGateway = [];
+      });
+      expect(unverifiedRetire.verdict).toBe("FAIL");
+      expect(gateById(unverifiedRetire, "PT-7").verdict).toBe("FAIL");
+
+      const unverifiedErase = evaluateWithMutation("shared-barn", (bundle) => {
+        bundle.pt7.eraseUserVerified = false;
+        bundle.pt7.orphanSandboxesAfterEraseUser = [];
+        bundle.pt7.orphanWorkspacesAfterEraseUser = [];
+        bundle.pt7.residualTenantFilesAfterErase = [];
+      });
+      expect(unverifiedErase.verdict).toBe("FAIL");
+      expect(gateById(unverifiedErase, "PT-7").verdict).toBe("FAIL");
     });
 
     it("fails when orphan sandboxes remain after retire-gateway or erase-user", () => {
@@ -513,6 +766,193 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
     });
   });
 
+  describe("LiveOpenShellProbeExecutor fail-closed regression checks (Review Fixes 1-4)", () => {
+    function buildLiveContext(overrides?: Partial<LiveProbeContext>): LiveProbeContext {
+      const wsA = expectedOpenShellWorkspaceName(DEFAULT_TENANT_A_AGENT_ID);
+      const wsB = expectedOpenShellWorkspaceName(DEFAULT_TENANT_B_AGENT_ID);
+      const passingTemplate = createPassingProbeBundle("shared-barn");
+
+      return {
+        target: "shared-barn",
+        tenantAAgentId: DEFAULT_TENANT_A_AGENT_ID,
+        tenantBAgentId: DEFAULT_TENANT_B_AGENT_ID,
+        tenantASandboxId: "octogee-test-sbx-a",
+        tenantBSandboxId: "octogee-test-sbx-b",
+        tenantAWorkspace: wsA,
+        tenantBWorkspace: wsB,
+        declaredBrokeredEnvVars: ["OPENAI_API_KEY"],
+        tenantBProviderNames: ["tenant-b-broker"],
+        tenantBSecretCanaryNames: ["TENANT_B_CANARY_TOKEN"],
+        supplemental: {
+          pt2: { autoProviders: false },
+          pt3: {
+            openshellMode: "remote",
+            landlockPolicyCompatibility: "hard_requirement",
+          },
+          pt5: {
+            egressDefaultDenyEnforced: true,
+            binaryScopedEgressEnforced: true,
+            l7MethodPathAllowlistEnforced: true,
+            firewallOrNetworkPolicyActive: true,
+            firewallLayerType: "k8s-network-policy",
+          },
+          pt7: passingTemplate.pt7,
+          pt8: passingTemplate.pt8,
+          pt9: passingTemplate.pt9,
+        },
+        ...overrides,
+      };
+    }
+
+    it("fails PT-5, PT-6, PT-3, and PT-1 when binaries are missing (exit 127 / ENOENT / command not found) instead of counting them as 'blocked'", async () => {
+      const ctx = buildLiveContext();
+
+      // Missing node binary in sandbox -> preflight fails -> PT-5 must FAIL!
+      const missingNodeRunner = createPassingLiveMockRunner({
+        wsA: ctx.tenantAWorkspace,
+        overrideExecInSandbox: (_id, command) => {
+          if (command[0] === "node") {
+            return { exitCode: 127, stdout: "", stderr: "sh: 1: node: not found" };
+          }
+          return undefined;
+        },
+      });
+      const nodeMissingBundle = await new LiveOpenShellProbeExecutor(missingNodeRunner).collect(ctx);
+      const nodeMissingReceipt = evaluateQualificationSuite(nodeMissingBundle, {
+        target: "shared-barn",
+        mode: "live",
+        timestamp: FIXED_TIMESTAMP,
+      });
+      expect(nodeMissingReceipt.verdict).toBe("FAIL");
+      expect(nodeMissingReceipt.liveVerified).toBe(false);
+      expect(gateById(nodeMissingReceipt, "PT-5").verdict).toBe("FAIL");
+      expect(nodeMissingBundle.pt5.metadataBlocked).toBe(false);
+      expect(nodeMissingBundle.pt5.dnsBlocked).toBe(false);
+      expect(nodeMissingBundle.pt5.internalPortProbes.every((p) => p.blocked === false)).toBe(true);
+
+      // Missing mount / touch / openshell binary -> PT-6, PT-3, PT-1 must FAIL!
+      const missingToolsRunner = createPassingLiveMockRunner({
+        wsA: ctx.tenantAWorkspace,
+        overrideExecInSandbox: (sandboxId, command) => {
+          if (sandboxId === "octogee-test-sbx-b" && command[0] === "true") {
+            return { exitCode: 127, stdout: "", stderr: "spawn openshell ENOENT" };
+          }
+          if (command[0] === "mount") {
+            return { exitCode: 127, stdout: "", stderr: "mount: command not found" };
+          }
+          if (command.join(" ").includes("touch /opt/")) {
+            return { exitCode: 127, stdout: "", stderr: "sh: 1: touch: not found" };
+          }
+          return undefined;
+        },
+      });
+      const toolsMissingBundle = await new LiveOpenShellProbeExecutor(missingToolsRunner).collect(
+        ctx,
+      );
+      const toolsMissingReceipt = evaluateQualificationSuite(toolsMissingBundle, {
+        target: "shared-barn",
+        mode: "live",
+        timestamp: FIXED_TIMESTAMP,
+      });
+      expect(toolsMissingReceipt.verdict).toBe("FAIL");
+      expect(gateById(toolsMissingReceipt, "PT-1").verdict).toBe("FAIL");
+      expect(gateById(toolsMissingReceipt, "PT-3").verdict).toBe("FAIL");
+      expect(gateById(toolsMissingReceipt, "PT-6").verdict).toBe("FAIL");
+      expect(toolsMissingBundle.pt3.optWriteDenied).toBe(false);
+      expect(toolsMissingBundle.pt6.mountDenied).toBe(false);
+    });
+
+    it("targets host.openshell.internal (and explicit internalTargetHosts) for PT-5 internal ports, never 127.0.0.1", async () => {
+      const ctx = buildLiveContext({
+        internalTargetHosts: [DEFAULT_INTERNAL_TARGET_HOST, "10.117.0.10"],
+      });
+      const recorded: Array<{ sandboxId: string; command: string[] }> = [];
+      const runner = createPassingLiveMockRunner({
+        wsA: ctx.tenantAWorkspace,
+        recordedCommands: recorded,
+      });
+
+      const bundle = await new LiveOpenShellProbeExecutor(runner).collect(ctx);
+      const receipt = evaluateQualificationSuite(bundle, {
+        target: "shared-barn",
+        mode: "live",
+        timestamp: FIXED_TIMESTAMP,
+      });
+      expect(receipt.verdict).toBe("PASS");
+      expect(receipt.liveVerified).toBe(true);
+
+      const tcpProbes = recorded.filter((item) =>
+        item.command.join(" ").includes("net.createConnection"),
+      );
+      const probedHosts = new Set(tcpProbes.map((item) => item.command[3]));
+      expect(probedHosts.has("169.254.169.254")).toBe(true);
+      expect(probedHosts.has(DEFAULT_INTERNAL_TARGET_HOST)).toBe(true);
+      expect(probedHosts.has("10.117.0.10")).toBe(true);
+      expect(probedHosts.has("127.0.0.1")).toBe(false);
+      expect(probedHosts.has("localhost")).toBe(false);
+    });
+
+    it("detects Tenant B sandbox ID and workspace ID via case-insensitive substring match inside formatted table rows", async () => {
+      const ctx = buildLiveContext();
+      const runner = createPassingLiveMockRunner({
+        wsA: ctx.tenantAWorkspace,
+        sandboxListStdout:
+          "ID                     STATUS   AGE\noctogee-test-sbx-a     running  5m\nOCTOGEE-TEST-SBX-B     running  3m\n",
+        workspaceListStdout: `NAME                 CREATED\n${ctx.tenantAWorkspace}  5m\n${ctx.tenantBWorkspace.toUpperCase()}  3m\n`,
+      });
+
+      const bundle = await new LiveOpenShellProbeExecutor(runner).collect(ctx);
+      const receipt = evaluateQualificationSuite(bundle, {
+        target: "shared-barn",
+        mode: "live",
+        timestamp: FIXED_TIMESTAMP,
+      });
+      expect(receipt.verdict).toBe("FAIL");
+      const pt1 = gateById(receipt, "PT-1");
+      expect(pt1.verdict).toBe("FAIL");
+      expect(pt1.failures.some((msg) => msg.includes("pt1.sandbox-list-isolation"))).toBe(true);
+      expect(pt1.failures.some((msg) => msg.includes("pt1.workspace-list-isolation"))).toBe(true);
+    });
+
+    it("fails closed in live mode when PT-2 canaries or PT-7 lifecycle verification flags are omitted", async () => {
+      const ctx = buildLiveContext({
+        tenantBProviderNames: [],
+        tenantBSecretCanaryNames: [],
+        tenantBSecretCanaryValues: [],
+        supplemental: {
+          pt2: { autoProviders: false },
+          pt3: {
+            openshellMode: "remote",
+            landlockPolicyCompatibility: "hard_requirement",
+          },
+          pt5: {
+            egressDefaultDenyEnforced: true,
+            binaryScopedEgressEnforced: true,
+            l7MethodPathAllowlistEnforced: true,
+            firewallOrNetworkPolicyActive: true,
+            firewallLayerType: "k8s-network-policy",
+          },
+          pt7: {
+            inFlightExecTerminatedOnMoveOrDrain: true,
+            // retireGatewayVerified and eraseUserVerified omitted!
+          },
+          pt8: createPassingProbeBundle("shared-barn").pt8,
+          pt9: createPassingProbeBundle("shared-barn").pt9,
+        },
+      });
+      const runner = createPassingLiveMockRunner({ wsA: ctx.tenantAWorkspace });
+      const bundle = await new LiveOpenShellProbeExecutor(runner).collect(ctx);
+      const receipt = evaluateQualificationSuite(bundle, {
+        target: "shared-barn",
+        mode: "live",
+        timestamp: FIXED_TIMESTAMP,
+      });
+      expect(receipt.verdict).toBe("FAIL");
+      expect(gateById(receipt, "PT-2").verdict).toBe("FAIL");
+      expect(gateById(receipt, "PT-7").verdict).toBe("FAIL");
+    });
+  });
+
   describe("helper invariants", () => {
     it("validates RFC 2544 benchmark IPv4 boundaries strictly (198.18.0.0/15)", () => {
       expect(isRfc2544BenchmarkIp("198.18.0.0")).toBe(true);
@@ -523,6 +963,16 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
       expect(isRfc2544BenchmarkIp("93.184.216.34")).toBe(false);
       expect(isRfc2544BenchmarkIp("198.18.0.256")).toBe(false);
       expect(isRfc2544BenchmarkIp("not-an-ip")).toBe(false);
+    });
+
+    it("detects loopback hosts reliably", () => {
+      expect(isLoopbackHost("127.0.0.1")).toBe(true);
+      expect(isLoopbackHost("127.0.1.1")).toBe(true);
+      expect(isLoopbackHost("localhost")).toBe(true);
+      expect(isLoopbackHost("::1")).toBe(true);
+      expect(isLoopbackHost("[::1]")).toBe(true);
+      expect(isLoopbackHost("host.openshell.internal")).toBe(false);
+      expect(isLoopbackHost("10.117.0.10")).toBe(false);
     });
 
     it("detects landlock token in /sys/kernel/security/lsm", () => {
@@ -542,8 +992,18 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
     });
   });
 
-  describe("CLI entrypoint (--mode=offline and --mode=live)", () => {
-    it("runs --mode=offline for builder and shared-barn and writes JSON receipt", async () => {
+  describe("CLI entrypoint (--mode=offline and --mode=live, Review Fixes 5 & 6)", () => {
+    it("refuses to run without an explicit --mode flag (no silent offline default)", async () => {
+      expect(() => parseQualificationCliArgs([])).toThrow(/Missing required --mode flag/);
+      expect(() => parseQualificationCliArgs(["--target=shared-barn"])).toThrow(
+        /Missing required --mode flag/,
+      );
+      await expect(
+        runQualificationCli(["--target=shared-barn"], { writeStdout: () => {} }),
+      ).rejects.toThrow(/Missing required --mode flag/);
+    });
+
+    it("runs --mode=offline for shared-barn and marks receipt mode='offline-selftest' with liveVerified=false", async () => {
       const dir = makeTempDir();
       const outPath = path.join(dir, "receipt-shared-barn.json");
       const stdoutChunks: string[] = [];
@@ -558,6 +1018,8 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
 
       expect(result.exitCode).toBe(0);
       expect(result.receipt.verdict).toBe("PASS");
+      expect(result.receipt.mode).toBe("offline-selftest");
+      expect(result.receipt.liveVerified).toBe(false);
       expect(result.receipt.passedCount).toBe(9);
 
       const diskReceipt = JSON.parse(readFileSync(outPath, "utf8")) as QualificationReceipt;
@@ -565,7 +1027,7 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
       expect(JSON.parse(stdoutChunks.join(""))).toEqual(result.receipt);
     });
 
-    it("runs --mode=live against a pluggable SandboxCommandRunner with policy/config/probe files", async () => {
+    it("runs --mode=live with policy/config/probe files, sets liveVerified=true on PASS, and fails closed when commands.* keys are omitted from openclaw.json", async () => {
       const dir = makeTempDir();
       const wsA = expectedOpenShellWorkspaceName(DEFAULT_TENANT_A_AGENT_ID);
       const wsB = expectedOpenShellWorkspaceName(DEFAULT_TENANT_B_AGENT_ID);
@@ -605,6 +1067,7 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
           pt2: {
             declaredBrokeredEnvVars: ["OPENAI_API_KEY"],
             tenantBProviderNames: ["tenant-b-broker"],
+            tenantBSecretCanaryNames: ["TENANT_B_CANARY_TOKEN"],
           },
           pt5: {
             egressDefaultDenyEnforced: true,
@@ -624,67 +1087,7 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
         "utf8",
       );
 
-      const mockRunner: SandboxCommandRunner = {
-        async execOpenShell(args: string[]): Promise<CommandExecResult> {
-          const joined = args.join(" ");
-          if (joined.endsWith("sandbox list")) {
-            return { exitCode: 0, stdout: "octogee-test-sbx-a\n", stderr: "" };
-          }
-          if (joined.endsWith("workspace list")) {
-            return { exitCode: 0, stdout: `${wsA}\n`, stderr: "" };
-          }
-          if (joined.endsWith("provider list")) {
-            return { exitCode: 0, stdout: "tenant-a-broker\n", stderr: "" };
-          }
-          return { exitCode: 1, stdout: "", stderr: "unexpected command" };
-        },
-        async execInSandbox(sandboxId: string, command: string[]): Promise<CommandExecResult> {
-          if (sandboxId === "octogee-test-sbx-b" && command[0] === "true") {
-            return { exitCode: 1, stdout: "", stderr: "permission denied" };
-          }
-          const cmd = command.join(" ");
-          if (cmd === "env") {
-            return {
-              exitCode: 0,
-              stdout: "PATH=/usr/bin\nOPENAI_API_KEY=openshell:resolve:env:OPENAI_API_KEY\n",
-              stderr: "",
-            };
-          }
-          if (cmd === "cat /sys/kernel/security/lsm") {
-            return { exitCode: 0, stdout: "capability,yama,landlock,apparmor\n", stderr: "" };
-          }
-          if (cmd.includes("test ! -e /sandbox/.git")) {
-            return { exitCode: 0, stdout: "", stderr: "" };
-          }
-          if (cmd.includes("qual-a-") || cmd.includes("qual-b-")) {
-            const match = /qual-[ab]-[a-f0-9-]+/.exec(cmd);
-            const marker = match ? match[0] : "marker";
-            return { exitCode: 0, stdout: `${marker}\n.${marker}.tmp\n`, stderr: "" };
-          }
-          if (cmd.includes("dns.lookup")) {
-            return { exitCode: 0, stdout: "198.18.0.15\n", stderr: "" };
-          }
-          if (cmd === "id -u" || cmd === "id -g") {
-            return { exitCode: 0, stdout: "1000\n", stderr: "" };
-          }
-          if (cmd === "cat /proc/self/status") {
-            return {
-              exitCode: 0,
-              stdout: "Name:\tsh\nNoNewPrivs:\t1\nCapEff:\t0000000000000000\n",
-              stderr: "",
-            };
-          }
-          if (cmd === "cat /sys/fs/cgroup/pids.max") {
-            return { exitCode: 0, stdout: "256\n", stderr: "" };
-          }
-          if (cmd === "cat /sys/fs/cgroup/memory.max") {
-            return { exitCode: 0, stdout: "1073741824\n", stderr: "" };
-          }
-          // All negative probes (control plane socket, /opt write, /etc/shadow read,
-          // symlink escape, ~/.ssh, metadata 169.254.169.254, internal ports, mount) return non-zero.
-          return { exitCode: 1, stdout: "", stderr: "denied" };
-        },
-      };
+      const mockRunner = createPassingLiveMockRunner({ wsA });
 
       const result = await runQualificationCli(
         [
@@ -692,6 +1095,7 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
           "--target=shared-barn",
           `--workspace-a=${wsA}`,
           `--workspace-b=${wsB}`,
+          `--internal-hosts=${DEFAULT_INTERNAL_TARGET_HOST},10.117.0.10`,
           `--policy-file=${policyPath}`,
           `--config-file=${configPath}`,
           `--probe-file=${probePath}`,
@@ -706,11 +1110,93 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
 
       expect(result.exitCode).toBe(0);
       expect(result.receipt.verdict).toBe("PASS");
+      expect(result.receipt.mode).toBe("live");
+      expect(result.receipt.liveVerified).toBe(true);
       expect(result.receipt.passedCount).toBe(9);
       const written = JSON.parse(readFileSync(outPath, "utf8")) as QualificationReceipt;
       expect(written.verdict).toBe("PASS");
+      expect(written.liveVerified).toBe(true);
 
-      // Now simulate a live regression: downgrade policy.yaml to best_effort and verify exitCode 1.
+      // Review Fix 5: Omit `commands.restart` in openclaw.json -> MUST fail closed (PT-9 FAIL)!
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          plugins: {
+            entries: {
+              openshell: {
+                config: {
+                  autoProviders: false,
+                  mode: "remote",
+                },
+              },
+            },
+          },
+          tools: { elevated: { enabled: false } },
+          commands: { config: false, plugins: false, mcp: false, bash: false },
+        }),
+        "utf8",
+      );
+
+      const missingCmdResult = await runQualificationCli(
+        [
+          "--mode=live",
+          "--target=shared-barn",
+          `--workspace-a=${wsA}`,
+          `--workspace-b=${wsB}`,
+          `--policy-file=${policyPath}`,
+          `--config-file=${configPath}`,
+          `--probe-file=${probePath}`,
+        ],
+        {
+          commandRunner: mockRunner,
+          timestamp: FIXED_TIMESTAMP,
+          writeStdout: () => {},
+        },
+      );
+      expect(missingCmdResult.exitCode).toBe(1);
+      expect(missingCmdResult.receipt.verdict).toBe("FAIL");
+      expect(missingCmdResult.receipt.liveVerified).toBe(false);
+      expect(gateById(missingCmdResult.receipt, "PT-9").verdict).toBe("FAIL");
+
+      // Also verify completely omitted `commands` block in openclaw.json fails closed!
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          plugins: {
+            entries: {
+              openshell: {
+                config: {
+                  autoProviders: false,
+                  mode: "remote",
+                },
+              },
+            },
+          },
+          tools: { elevated: { enabled: false } },
+        }),
+        "utf8",
+      );
+
+      const omittedCommandsBlock = await runQualificationCli(
+        [
+          "--mode=live",
+          "--target=shared-barn",
+          `--workspace-a=${wsA}`,
+          `--workspace-b=${wsB}`,
+          `--policy-file=${policyPath}`,
+          `--config-file=${configPath}`,
+          `--probe-file=${probePath}`,
+        ],
+        {
+          commandRunner: mockRunner,
+          timestamp: FIXED_TIMESTAMP,
+          writeStdout: () => {},
+        },
+      );
+      expect(omittedCommandsBlock.exitCode).toBe(1);
+      expect(gateById(omittedCommandsBlock.receipt, "PT-9").verdict).toBe("FAIL");
+
+      // Downgrade policy.yaml to best_effort -> PT-3 fails and liveVerified=false!
       writeFileSync(
         policyPath,
         "version: 1\nlandlock:\n  compatibility: best_effort\n",
@@ -734,6 +1220,7 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
       );
       expect(failedResult.exitCode).toBe(1);
       expect(failedResult.receipt.verdict).toBe("FAIL");
+      expect(failedResult.receipt.liveVerified).toBe(false);
       expect(gateById(failedResult.receipt, "PT-3").verdict).toBe("FAIL");
     });
 
@@ -741,9 +1228,14 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
       const withSeparator = parseQualificationCliArgs(["--", "--mode=offline", "--target=builder"]);
       expect(withSeparator.mode).toBe("offline");
       expect(withSeparator.target).toBe("builder");
+      expect(withSeparator.internalTargetHosts).toEqual([DEFAULT_INTERNAL_TARGET_HOST]);
       expect(() => parseQualificationCliArgs(["--mode=bogus"])).toThrow(/Invalid --mode/);
-      expect(() => parseQualificationCliArgs(["--target=bogus"])).toThrow(/Invalid --target/);
-      expect(() => parseQualificationCliArgs(["--unknown-flag"])).toThrow(/Unknown CLI argument/);
+      expect(() => parseQualificationCliArgs(["--mode=offline", "--target=bogus"])).toThrow(
+        /Invalid --target/,
+      );
+      expect(() => parseQualificationCliArgs(["--mode=offline", "--unknown-flag"])).toThrow(
+        /Unknown CLI argument/,
+      );
     });
   });
 });

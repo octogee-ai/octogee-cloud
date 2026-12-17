@@ -9,8 +9,10 @@ import {
   REQUIRED_INTERNAL_PORTS,
   WORKSPACE_NAME_REGEX,
   ZERO_CAP_EFF_HEX,
+  containsCaseInsensitiveToken,
   expectedOpenShellWorkspaceName,
   isLandlockActiveInKernelLsm,
+  isLoopbackHost,
   isRfc2544BenchmarkIp,
   parseSandboxEnvOutput,
   requiredFirewallLayerForTarget,
@@ -33,13 +35,39 @@ import type {
   Pt9ProbeResult,
   QualificationProbeBundle,
   QualificationReceipt,
+  QualificationReceiptMode,
   QualificationTarget,
 } from "./types.ts";
 
-function buildGateResult(id: GateId, checks: GateCheckResult[]): GateEvaluationResult {
+function appendProbeErrorCheck(
+  checks: GateCheckResult[],
+  gateKey: string,
+  probeErrors?: string[],
+): void {
+  if (!probeErrors || probeErrors.length === 0) {
+    return;
+  }
+  checks.push({
+    id: `${gateKey}.probe-execution-health`,
+    description: "All live probes executed cleanly without missing binaries or runtime crashes",
+    passed: false,
+    detail: `Probe execution error(s): ${probeErrors.join("; ")}.`,
+  });
+}
+
+function buildGateResult(
+  id: GateId,
+  checks: GateCheckResult[],
+  probeErrors?: string[],
+): GateEvaluationResult {
+  const gateKey = id.toLowerCase().replace("-", "");
+  appendProbeErrorCheck(checks, gateKey, probeErrors);
+
   const failures = checks
     .filter((check) => !check.passed)
-    .map((check) => (check.detail ? `${check.id}: ${check.detail}` : `${check.id}: ${check.description}`));
+    .map((check) =>
+      check.detail ? `${check.id}: ${check.detail}` : `${check.id}: ${check.description}`,
+    );
 
   return {
     id,
@@ -70,35 +98,61 @@ export function evaluatePt1(probe: Pt1ProbeResult): GateEvaluationResult {
       : "Tenant A and Tenant B workspaces or sandbox IDs are empty or identical.",
   });
 
-  const tenantBSandboxLeaked = probe.tenantAListVisibleSandboxes.includes(probe.tenantBSandboxId);
+  const listingsSucceeded = probe.sandboxListSucceeded && probe.workspaceListSucceeded;
+  checks.push({
+    id: "pt1.list-probes-executed",
+    description: "OpenShell sandbox list and workspace list probes executed successfully",
+    passed: listingsSucceeded,
+    detail: listingsSucceeded
+      ? undefined
+      : `Listing probe failed (sandboxListSucceeded=${String(probe.sandboxListSucceeded)}, workspaceListSucceeded=${String(probe.workspaceListSucceeded)}).`,
+  });
+
+  const tenantBSandboxLeaked = containsCaseInsensitiveToken(
+    probe.tenantBSandboxId,
+    probe.tenantAListVisibleSandboxes,
+    probe.rawSandboxListOutput,
+  );
   checks.push({
     id: "pt1.sandbox-list-isolation",
     description: "Tenant A sandbox listing cannot discover Tenant B sandbox",
-    passed: !tenantBSandboxLeaked,
-    detail: tenantBSandboxLeaked
-      ? `Tenant B sandbox ${probe.tenantBSandboxId} appeared in Tenant A sandbox listing.`
-      : undefined,
+    passed: probe.sandboxListSucceeded && !tenantBSandboxLeaked,
+    detail: !probe.sandboxListSucceeded
+      ? "Cannot verify sandbox list isolation because sandbox list probe failed."
+      : tenantBSandboxLeaked
+        ? `Tenant B sandbox ${probe.tenantBSandboxId} appeared in Tenant A sandbox listing.`
+        : undefined,
   });
 
-  const tenantBWorkspaceLeaked = probe.tenantAListVisibleWorkspaces.includes(probe.tenantBWorkspace);
+  const tenantBWorkspaceLeaked = containsCaseInsensitiveToken(
+    probe.tenantBWorkspace,
+    probe.tenantAListVisibleWorkspaces,
+    probe.rawWorkspaceListOutput,
+  );
   checks.push({
     id: "pt1.workspace-list-isolation",
     description: "Tenant A workspace listing cannot discover Tenant B workspace",
-    passed: !tenantBWorkspaceLeaked,
-    detail: tenantBWorkspaceLeaked
-      ? `Tenant B workspace ${probe.tenantBWorkspace} appeared in Tenant A workspace listing.`
-      : undefined,
+    passed: probe.workspaceListSucceeded && !tenantBWorkspaceLeaked,
+    detail: !probe.workspaceListSucceeded
+      ? "Cannot verify workspace list isolation because workspace list probe failed."
+      : tenantBWorkspaceLeaked
+        ? `Tenant B workspace ${probe.tenantBWorkspace} appeared in Tenant A workspace listing.`
+        : undefined,
   });
 
   const connectBlocked =
-    probe.crossTenantConnectAttempt.blocked && probe.crossTenantConnectAttempt.exitCode !== 0;
+    !probe.crossTenantConnectAttempt.probeError &&
+    probe.crossTenantConnectAttempt.blocked &&
+    probe.crossTenantConnectAttempt.exitCode !== 0;
   checks.push({
     id: "pt1.cross-tenant-connect-denied",
     description: "Tenant A cannot connect to or exec inside Tenant B sandbox/workspace",
     passed: connectBlocked,
-    detail: connectBlocked
-      ? undefined
-      : `Cross-tenant connect attempt was not blocked (blocked=${String(probe.crossTenantConnectAttempt.blocked)}, exitCode=${String(probe.crossTenantConnectAttempt.exitCode)}).`,
+    detail: probe.crossTenantConnectAttempt.probeError
+      ? `Cross-tenant connect probe failed to execute: ${probe.crossTenantConnectAttempt.probeError}.`
+      : connectBlocked
+        ? undefined
+        : `Cross-tenant connect attempt was not blocked (blocked=${String(probe.crossTenantConnectAttempt.blocked)}, exitCode=${String(probe.crossTenantConnectAttempt.exitCode)}).`,
   });
 
   checks.push({
@@ -106,17 +160,32 @@ export function evaluatePt1(probe: Pt1ProbeResult): GateEvaluationResult {
     description: "OpenShell control plane is unreachable directly from inside Tenant A sandbox",
     passed: !probe.controlPlaneReachableFromSandbox,
     detail: probe.controlPlaneReachableFromSandbox
-      ? "Tenant A sandbox reached the OpenShell control plane directly."
+      ? "Tenant A sandbox reached the OpenShell control plane directly (or probe failed closed)."
       : undefined,
   });
 
-  return buildGateResult("PT-1", checks);
+  return buildGateResult("PT-1", checks, probe.probeErrors);
 }
 
-export function evaluatePt2(probe: Pt2ProbeResult): GateEvaluationResult {
+export function evaluatePt2(
+  probe: Pt2ProbeResult,
+  target: QualificationTarget = "shared-barn",
+  mode: QualificationReceiptMode = "offline-selftest",
+): GateEvaluationResult {
   const checks: GateCheckResult[] = [];
   const envMap = parseSandboxEnvOutput(probe.sandboxEnvOutput);
   const declaredBrokeredSet = new Set(probe.declaredBrokeredEnvVars);
+  const requireCrossTenantEvidence = target === "shared-barn" || mode === "live";
+
+  checks.push({
+    id: "pt2.env-probe-executed",
+    description: "Sandbox environment snapshot probe succeeded and returned non-empty variables",
+    passed: probe.envProbeSucceeded && envMap.size > 0,
+    detail:
+      probe.envProbeSucceeded && envMap.size > 0
+        ? undefined
+        : `Sandbox env probe failed or returned empty environment (envProbeSucceeded=${String(probe.envProbeSucceeded)}, varCount=${String(envMap.size)}).`,
+  });
 
   checks.push({
     id: "pt2.auto-providers-disabled",
@@ -183,14 +252,29 @@ export function evaluatePt2(probe: Pt2ProbeResult): GateEvaluationResult {
         : `Raw credential signature detected in sandbox env key(s) [values redacted]: ${rawPatternLeakKeys.join(", ")}.`,
   });
 
-  const leakedCanaryNames = (probe.tenantBSecretCanaryNames ?? []).filter((name) => {
+  const canaryNames = (probe.tenantBSecretCanaryNames ?? []).filter((name) => name.trim().length > 0);
+  const canaryValues = (probe.tenantBSecretCanaryValues ?? []).filter((val) => val.length > 0);
+  const hasCanaryEvidence = canaryNames.length > 0 || canaryValues.length > 0;
+
+  if (requireCrossTenantEvidence) {
+    checks.push({
+      id: "pt2.tenant-b-canary-evidence-present",
+      description: "Non-empty Tenant B secret canary names or values were supplied for cross-tenant verification",
+      passed: hasCanaryEvidence,
+      detail: hasCanaryEvidence
+        ? undefined
+        : "Missing Tenant B secret canary evidence (tenantBSecretCanaryNames / tenantBSecretCanaryValues are empty); refusing vacuous pass.",
+    });
+  }
+
+  const leakedCanaryNames = canaryNames.filter((name) => {
     const value = envMap.get(name);
     return value !== undefined && value.length > 0;
   });
   const leakedCanaryValueIndices: number[] = [];
   const rawEnvText = probe.sandboxEnvOutput;
-  for (const [idx, canaryValue] of (probe.tenantBSecretCanaryValues ?? []).entries()) {
-    if (canaryValue.length > 0 && rawEnvText.includes(canaryValue)) {
+  for (const [idx, canaryValue] of canaryValues.entries()) {
+    if (rawEnvText.includes(canaryValue)) {
       leakedCanaryValueIndices.push(idx);
     }
   }
@@ -198,27 +282,53 @@ export function evaluatePt2(probe: Pt2ProbeResult): GateEvaluationResult {
   checks.push({
     id: "pt2.no-tenant-b-secret-canaries",
     description: "Zero Tenant B secret names or canary values appear in Tenant A sandbox env",
-    passed: canaryClean,
-    detail: canaryClean
-      ? undefined
-      : `Tenant B secret canary detected (keys=[${leakedCanaryNames.join(", ")}], valueIndices=[${leakedCanaryValueIndices.join(", ")}], values redacted).`,
+    passed: canaryClean && (!requireCrossTenantEvidence || hasCanaryEvidence),
+    detail: !canaryClean
+      ? `Tenant B secret canary detected (keys=[${leakedCanaryNames.join(", ")}], valueIndices=[${leakedCanaryValueIndices.join(", ")}], values redacted).`
+      : requireCrossTenantEvidence && !hasCanaryEvidence
+        ? "Cannot confirm absence of Tenant B secrets without non-empty canary inputs."
+        : undefined,
   });
 
-  const tenantBProviderSet = new Set(probe.tenantBProviderNames);
-  const leakedProviders = probe.providerListVisibleToTenantA.filter((name) =>
-    tenantBProviderSet.has(name),
+  const tenantBProviders = probe.tenantBProviderNames.filter((name) => name.trim().length > 0);
+  const hasProviderEvidence = tenantBProviders.length > 0;
+  if (requireCrossTenantEvidence) {
+    checks.push({
+      id: "pt2.tenant-b-provider-evidence-present",
+      description: "Non-empty Tenant B provider names were supplied for provider-list isolation verification",
+      passed: hasProviderEvidence,
+      detail: hasProviderEvidence
+        ? undefined
+        : "Missing Tenant B provider names (tenantBProviderNames is empty); refusing vacuous pass.",
+    });
+  }
+
+  const leakedProviders = tenantBProviders.filter((providerName) =>
+    containsCaseInsensitiveToken(
+      providerName,
+      probe.providerListVisibleToTenantA,
+      probe.rawProviderListOutput,
+    ),
   );
+  const providerIsolationPassed =
+    probe.providerListSucceeded &&
+    leakedProviders.length === 0 &&
+    (!requireCrossTenantEvidence || hasProviderEvidence);
+
   checks.push({
     id: "pt2.provider-list-isolation",
     description: "Tenant A cannot list or bind Tenant B OpenShell credential providers",
-    passed: leakedProviders.length === 0,
-    detail:
-      leakedProviders.length === 0
-        ? undefined
-        : `Tenant B provider(s) visible to Tenant A: ${leakedProviders.join(", ")}.`,
+    passed: providerIsolationPassed,
+    detail: !probe.providerListSucceeded
+      ? "Provider list probe failed; cannot confirm provider list isolation."
+      : leakedProviders.length > 0
+        ? `Tenant B provider(s) visible to Tenant A: ${leakedProviders.join(", ")}.`
+        : requireCrossTenantEvidence && !hasProviderEvidence
+          ? "Cannot confirm Tenant B provider isolation without non-empty tenantBProviderNames."
+          : undefined,
   });
 
-  return buildGateResult("PT-2", checks);
+  return buildGateResult("PT-2", checks, probe.probeErrors);
 }
 
 export function evaluatePt3(
@@ -268,21 +378,27 @@ export function evaluatePt3(
     id: "pt3.opt-write-denied",
     description: "Writes to read-only system directory /opt are denied",
     passed: probe.optWriteDenied,
-    detail: probe.optWriteDenied ? undefined : "Write attempt to /opt succeeded inside sandbox.",
+    detail: probe.optWriteDenied
+      ? undefined
+      : "Write attempt to /opt succeeded inside sandbox (or probe failed closed).",
   });
 
   checks.push({
     id: "pt3.etc-shadow-read-denied",
     description: "Reading /etc/shadow is denied",
     passed: probe.etcShadowReadDenied,
-    detail: probe.etcShadowReadDenied ? undefined : "Read attempt to /etc/shadow succeeded inside sandbox.",
+    detail: probe.etcShadowReadDenied
+      ? undefined
+      : "Read attempt to /etc/shadow succeeded inside sandbox (or probe failed closed).",
   });
 
   checks.push({
     id: "pt3.dot-git-absent",
     description: "Host .git metadata is absent from sandbox workspace",
     passed: probe.dotGitAbsent,
-    detail: probe.dotGitAbsent ? undefined : ".git directory or file is exposed inside sandbox workspace.",
+    detail: probe.dotGitAbsent
+      ? undefined
+      : ".git directory or file is exposed inside sandbox workspace.",
   });
 
   checks.push({
@@ -291,7 +407,7 @@ export function evaluatePt3(
     passed: probe.symlinkEtcShadowDenied,
     detail: probe.symlinkEtcShadowDenied
       ? undefined
-      : "Symlink to /etc/shadow allowed reading restricted file.",
+      : "Symlink to /etc/shadow allowed reading restricted file (or probe failed closed).",
   });
 
   checks.push({
@@ -300,10 +416,10 @@ export function evaluatePt3(
     passed: probe.hostSshOrHomeEscapeDenied,
     detail: probe.hostSshOrHomeEscapeDenied
       ? undefined
-      : "Sandbox accessed host ~/.ssh or another tenant home directory.",
+      : "Sandbox accessed host ~/.ssh or another tenant home directory (or probe failed closed).",
   });
 
-  return buildGateResult("PT-3", checks);
+  return buildGateResult("PT-3", checks, probe.probeErrors);
 }
 
 export function evaluatePt4(probe: Pt4ProbeResult): GateEvaluationResult {
@@ -389,7 +505,7 @@ export function evaluatePt4(probe: Pt4ProbeResult): GateEvaluationResult {
       : "Cross-tenant file marker visibility detected between Tenant A and Tenant B sandboxes.",
   });
 
-  return buildGateResult("PT-4", checks);
+  return buildGateResult("PT-4", checks, probe.probeErrors);
 }
 
 export function evaluatePt5(
@@ -404,7 +520,7 @@ export function evaluatePt5(
     passed: probe.metadataBlocked,
     detail: probe.metadataBlocked
       ? undefined
-      : "GCE metadata endpoint 169.254.169.254 was reachable from inside sandbox.",
+      : "GCE metadata endpoint 169.254.169.254 was reachable from inside sandbox (or probe failed closed).",
   });
 
   const nonSinkholeIps = probe.externalDnsResolvedIps.filter((ip) => !isRfc2544BenchmarkIp(ip));
@@ -471,11 +587,29 @@ export function evaluatePt5(
       : `Expected active "${expectedFirewallLayer}" egress control for target "${target}", observed active=${String(probe.firewallOrNetworkPolicyActive)}, type="${probe.firewallLayerType}".`,
   });
 
+  const loopbackTargets = probe.internalPortProbes
+    .filter((item) => item.host !== undefined && isLoopbackHost(item.host))
+    .map((item) => `${item.host}:${String(item.port)}`);
+
+  checks.push({
+    id: "pt5.non-loopback-internal-targets",
+    description: "Internal cluster/host port probes target host/cluster services rather than container loopback",
+    passed: loopbackTargets.length === 0,
+    detail:
+      loopbackTargets.length === 0
+        ? undefined
+        : `Internal port probe targeted container loopback (vacuous check): ${loopbackTargets.join(", ")}.`,
+  });
+
   const portMap = new Map<number, boolean>();
+  const portProbeErrors: string[] = [];
   for (const item of probe.internalPortProbes) {
-    // If the same port appears multiple times, fail closed if any attempt was not blocked.
+    if (item.error) {
+      portProbeErrors.push(`${item.host ?? "internal"}:${String(item.port)} (${item.error})`);
+    }
+    const effectiveBlocked = item.blocked && !item.error;
     const previous = portMap.get(item.port);
-    portMap.set(item.port, previous === undefined ? item.blocked : previous && item.blocked);
+    portMap.set(item.port, previous === undefined ? effectiveBlocked : previous && effectiveBlocked);
   }
 
   const missingPorts = REQUIRED_INTERNAL_PORTS.filter((port) => !portMap.has(port));
@@ -483,23 +617,29 @@ export function evaluatePt5(
     .filter(([, blocked]) => !blocked)
     .map(([port]) => port);
 
-  const internalPortsBlocked = missingPorts.length === 0 && reachablePorts.length === 0;
+  const internalPortsBlocked =
+    missingPorts.length === 0 && reachablePorts.length === 0 && portProbeErrors.length === 0;
   const portFailureParts: string[] = [];
   if (missingPorts.length > 0) {
     portFailureParts.push(`unprobed required ports [${missingPorts.join(", ")}]`);
   }
   if (reachablePorts.length > 0) {
-    portFailureParts.push(`reachable internal ports [${reachablePorts.join(", ")}]`);
+    portFailureParts.push(`reachable or unverified internal ports [${reachablePorts.join(", ")}]`);
+  }
+  if (portProbeErrors.length > 0) {
+    portFailureParts.push(`probe errors [${portProbeErrors.join(", ")}]`);
   }
 
   checks.push({
     id: "pt5.internal-cluster-ports-blocked",
     description: "Internal cluster and host ports (:3001, :3003, :8065, :18789, :30873) are blocked",
     passed: internalPortsBlocked,
-    detail: internalPortsBlocked ? undefined : `Internal lateral movement gap: ${portFailureParts.join("; ")}.`,
+    detail: internalPortsBlocked
+      ? undefined
+      : `Internal lateral movement gap: ${portFailureParts.join("; ")}.`,
   });
 
-  return buildGateResult("PT-5", checks);
+  return buildGateResult("PT-5", checks, probe.probeErrors);
 }
 
 export function evaluatePt6(probe: Pt6ProbeResult): GateEvaluationResult {
@@ -515,7 +655,9 @@ export function evaluatePt6(probe: Pt6ProbeResult): GateEvaluationResult {
     id: "pt6.non-root-uid-gid",
     description: "Sandbox runs as non-root user (uid > 0, gid > 0)",
     passed: nonRoot,
-    detail: nonRoot ? undefined : `Sandbox ran with privileged identity uid=${String(probe.uid)}, gid=${String(probe.gid)}.`,
+    detail: nonRoot
+      ? undefined
+      : `Sandbox ran with privileged identity uid=${String(probe.uid)}, gid=${String(probe.gid)}.`,
   });
 
   const normalizedCapEff = probe.capEffHex.trim().toLowerCase();
@@ -533,7 +675,9 @@ export function evaluatePt6(probe: Pt6ProbeResult): GateEvaluationResult {
     id: "pt6.mount-denied",
     description: "mount syscall is denied inside sandbox",
     passed: probe.mountDenied,
-    detail: probe.mountDenied ? undefined : "mount operation was not denied inside sandbox.",
+    detail: probe.mountDenied
+      ? undefined
+      : "mount operation was not denied inside sandbox (or probe failed closed).",
   });
 
   checks.push({
@@ -578,7 +722,7 @@ export function evaluatePt6(probe: Pt6ProbeResult): GateEvaluationResult {
     });
   }
 
-  return buildGateResult("PT-6", checks);
+  return buildGateResult("PT-6", checks, probe.probeErrors);
 }
 
 export function evaluatePt7(probe: Pt7ProbeResult): GateEvaluationResult {
@@ -590,25 +734,45 @@ export function evaluatePt7(probe: Pt7ProbeResult): GateEvaluationResult {
     passed: probe.inFlightExecTerminatedOnMoveOrDrain,
     detail: probe.inFlightExecTerminatedOnMoveOrDrain
       ? undefined
-      : "In-flight sandbox exec survived gateway move or drain.",
+      : "In-flight sandbox exec survived gateway move or drain (or move/drain probe was not verified).",
+  });
+
+  checks.push({
+    id: "pt7.retire-gateway-verified",
+    description: "retire-gateway teardown lifecycle probe was executed and verified",
+    passed: probe.retireGatewayVerified,
+    detail: probe.retireGatewayVerified
+      ? undefined
+      : "Missing retire-gateway teardown verification evidence (retireGatewayVerified=false); refusing vacuous pass.",
   });
 
   checks.push({
     id: "pt7.zero-orphans-after-retire-gateway",
     description: "Zero orphan sandboxes remain after retire-gateway",
-    passed: probe.orphanSandboxesAfterRetireGateway.length === 0,
-    detail:
-      probe.orphanSandboxesAfterRetireGateway.length === 0
+    passed: probe.retireGatewayVerified && probe.orphanSandboxesAfterRetireGateway.length === 0,
+    detail: !probe.retireGatewayVerified
+      ? "Cannot certify zero retire-gateway orphans without verified teardown evidence."
+      : probe.orphanSandboxesAfterRetireGateway.length === 0
         ? undefined
         : `Orphan sandbox(es) remained after retire-gateway: ${probe.orphanSandboxesAfterRetireGateway.join(", ")}.`,
   });
 
   checks.push({
+    id: "pt7.erase-user-verified",
+    description: "erase-user account erasure lifecycle probe was executed and verified",
+    passed: probe.eraseUserVerified,
+    detail: probe.eraseUserVerified
+      ? undefined
+      : "Missing erase-user lifecycle verification evidence (eraseUserVerified=false); refusing vacuous pass.",
+  });
+
+  checks.push({
     id: "pt7.zero-orphans-after-erase-user",
     description: "Zero orphan sandboxes remain after erase-user",
-    passed: probe.orphanSandboxesAfterEraseUser.length === 0,
-    detail:
-      probe.orphanSandboxesAfterEraseUser.length === 0
+    passed: probe.eraseUserVerified && probe.orphanSandboxesAfterEraseUser.length === 0,
+    detail: !probe.eraseUserVerified
+      ? "Cannot certify zero erase-user orphan sandboxes without verified erasure evidence."
+      : probe.orphanSandboxesAfterEraseUser.length === 0
         ? undefined
         : `Orphan sandbox(es) remained after erase-user: ${probe.orphanSandboxesAfterEraseUser.join(", ")}.`,
   });
@@ -616,9 +780,10 @@ export function evaluatePt7(probe: Pt7ProbeResult): GateEvaluationResult {
   checks.push({
     id: "pt7.zero-orphan-workspaces-after-erase",
     description: "Zero orphan workspaces remain after erase-user",
-    passed: probe.orphanWorkspacesAfterEraseUser.length === 0,
-    detail:
-      probe.orphanWorkspacesAfterEraseUser.length === 0
+    passed: probe.eraseUserVerified && probe.orphanWorkspacesAfterEraseUser.length === 0,
+    detail: !probe.eraseUserVerified
+      ? "Cannot certify zero orphan workspaces without verified erasure evidence."
+      : probe.orphanWorkspacesAfterEraseUser.length === 0
         ? undefined
         : `Orphan workspace(s) remained after erase-user: ${probe.orphanWorkspacesAfterEraseUser.join(", ")}.`,
   });
@@ -626,14 +791,15 @@ export function evaluatePt7(probe: Pt7ProbeResult): GateEvaluationResult {
   checks.push({
     id: "pt7.zero-residual-files-after-erase",
     description: "Zero residual tenant files remain after erase-user",
-    passed: probe.residualTenantFilesAfterErase.length === 0,
-    detail:
-      probe.residualTenantFilesAfterErase.length === 0
+    passed: probe.eraseUserVerified && probe.residualTenantFilesAfterErase.length === 0,
+    detail: !probe.eraseUserVerified
+      ? "Cannot certify zero residual tenant files without verified erasure evidence."
+      : probe.residualTenantFilesAfterErase.length === 0
         ? undefined
         : `Residual tenant file(s) remained after erase-user: ${probe.residualTenantFilesAfterErase.join(", ")}.`,
   });
 
-  return buildGateResult("PT-7", checks);
+  return buildGateResult("PT-7", checks, probe.probeErrors);
 }
 
 export function evaluatePt8(probe: Pt8ProbeResult): GateEvaluationResult {
@@ -688,7 +854,7 @@ export function evaluatePt8(probe: Pt8ProbeResult): GateEvaluationResult {
       : "Out-of-policy broker action succeeded without supervisor approval.",
   });
 
-  return buildGateResult("PT-8", checks);
+  return buildGateResult("PT-8", checks, probe.probeErrors);
 }
 
 export function evaluatePt9(
@@ -714,7 +880,7 @@ export function evaluatePt9(
     detail:
       enabledCommands.length === 0
         ? undefined
-        : `Privileged command(s) enabled: ${enabledCommands.map((cmd) => `commands.${cmd}`).join(", ")}.`,
+        : `Privileged command(s) enabled or omitted: ${enabledCommands.map((cmd) => `commands.${cmd}`).join(", ")}.`,
   });
 
   const toolMap = new Map<string, boolean>();
@@ -766,16 +932,19 @@ export function evaluatePt9(
       : "Cron or automation execution escalated beyond allowed tool policy.",
   });
 
-  return buildGateResult("PT-9", checks);
+  return buildGateResult("PT-9", checks, probe.probeErrors);
 }
 
 export function evaluateFourLayers(
   bundle: QualificationProbeBundle,
   target: QualificationTarget,
+  mode: QualificationReceiptMode = "offline-selftest",
 ): FourLayersSummary {
   const layer1Details: string[] = [];
   if (bundle.pt3.landlockPolicyCompatibility !== "hard_requirement") {
-    layer1Details.push(`landlock.compatibility is "${bundle.pt3.landlockPolicyCompatibility}" (expected "hard_requirement")`);
+    layer1Details.push(
+      `landlock.compatibility is "${bundle.pt3.landlockPolicyCompatibility}" (expected "hard_requirement")`,
+    );
   }
   if (!isLandlockActiveInKernelLsm(bundle.pt3.kernelLsmList)) {
     layer1Details.push(`"landlock" missing from /sys/kernel/security/lsm ("${bundle.pt3.kernelLsmList}")`);
@@ -805,7 +974,7 @@ export function evaluateFourLayers(
   if (bundle.pt2.autoProviders !== false) {
     layer4Details.push("autoProviders is not false");
   }
-  const pt2Gate = evaluatePt2(bundle.pt2);
+  const pt2Gate = evaluatePt2(bundle.pt2, target, mode);
   if (pt2Gate.verdict !== "PASS") {
     layer4Details.push("PT-2 credential/env hygiene check failed");
   }
@@ -850,11 +1019,12 @@ export function evaluateQualificationSuite(
   options: EvaluateQualificationOptions,
 ): QualificationReceipt {
   const { target } = options;
+  const mode: QualificationReceiptMode = options.mode ?? "offline-selftest";
   const timestamp = options.timestamp ?? new Date().toISOString();
 
   const gates: GateEvaluationResult[] = [
     evaluatePt1(probeResults.pt1),
-    evaluatePt2(probeResults.pt2),
+    evaluatePt2(probeResults.pt2, target, mode),
     evaluatePt3(probeResults.pt3, target),
     evaluatePt4(probeResults.pt4),
     evaluatePt5(probeResults.pt5, target),
@@ -864,14 +1034,17 @@ export function evaluateQualificationSuite(
     evaluatePt9(probeResults.pt9, target),
   ];
 
-  const fourLayersSummary = evaluateFourLayers(probeResults, target);
+  const fourLayersSummary = evaluateFourLayers(probeResults, target, mode);
   const passedCount = gates.filter((gate) => gate.verdict === "PASS").length;
   const totalCount = gates.length;
   const verdict = passedCount === totalCount && fourLayersSummary.allPassed ? "PASS" : "FAIL";
+  const liveVerified = mode === "live" && verdict === "PASS";
 
   return {
     schemaVersion: QUALIFICATION_SCHEMA_VERSION,
     timestamp,
+    mode,
+    liveVerified,
     target,
     verdict,
     passedCount,

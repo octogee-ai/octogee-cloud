@@ -2,7 +2,10 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parse as parseYaml } from "yaml";
-import { expectedOpenShellWorkspaceName } from "./constants.ts";
+import {
+  DEFAULT_INTERNAL_TARGET_HOST,
+  expectedOpenShellWorkspaceName,
+} from "./constants.ts";
 import { evaluateQualificationSuite } from "./evaluators.ts";
 import { DEFAULT_TENANT_A_AGENT_ID, DEFAULT_TENANT_B_AGENT_ID } from "./fixtures.ts";
 import {
@@ -14,6 +17,7 @@ import type {
   LiveProbeContext,
   ProbeExecutor,
   QualificationReceipt,
+  QualificationReceiptMode,
   QualificationTarget,
   SandboxCommandRunner,
 } from "./types.ts";
@@ -31,6 +35,7 @@ export interface ParsedQualificationCliArgs {
   tenantBSandboxId: string;
   tenantAWorkspace?: string;
   tenantBWorkspace?: string;
+  internalTargetHosts: string[];
   policyFilePath?: string;
   configFilePath?: string;
   probeFilePath?: string;
@@ -63,14 +68,15 @@ function readArgValue(argv: string[], index: number, flag: string): { value: str
 }
 
 export function parseQualificationCliArgs(argv: string[]): ParsedQualificationCliArgs {
-  const parsed: ParsedQualificationCliArgs = {
-    mode: "offline",
+  let mode: QualificationMode | undefined;
+  const parsed: Omit<ParsedQualificationCliArgs, "mode"> = {
     target: "shared-barn",
     openshellBin: "openshell",
     tenantAAgentId: DEFAULT_TENANT_A_AGENT_ID,
     tenantBAgentId: DEFAULT_TENANT_B_AGENT_ID,
     tenantASandboxId: "octogee-test-sbx-a",
     tenantBSandboxId: "octogee-test-sbx-b",
+    internalTargetHosts: [DEFAULT_INTERNAL_TARGET_HOST],
   };
 
   let index = 0;
@@ -87,10 +93,15 @@ export function parseQualificationCliArgs(argv: string[]): ParsedQualificationCl
       case "--mode": {
         const res = readArgValue(argv, index, flag);
         step = res.step;
-        if (res.value !== "offline" && res.value !== "live") {
-          throw new Error(`Invalid --mode "${res.value}"; expected "offline" or "live".`);
+        if (res.value === "offline" || res.value === "offline-selftest") {
+          mode = "offline";
+        } else if (res.value === "live") {
+          mode = "live";
+        } else {
+          throw new Error(
+            `Invalid --mode "${res.value}"; expected "offline", "offline-selftest", or "live".`,
+          );
         }
-        parsed.mode = res.value;
         break;
       }
       case "--target": {
@@ -150,6 +161,19 @@ export function parseQualificationCliArgs(argv: string[]): ParsedQualificationCl
         parsed.tenantBWorkspace = res.value;
         break;
       }
+      case "--internal-hosts": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        const hosts = res.value
+          .split(",")
+          .map((host) => host.trim())
+          .filter((host) => host.length > 0);
+        if (hosts.length === 0) {
+          throw new Error("Invalid --internal-hosts: must specify at least one target host.");
+        }
+        parsed.internalTargetHosts = hosts;
+        break;
+      }
       case "--policy-file": {
         const res = readArgValue(argv, index, flag);
         step = res.step;
@@ -175,7 +199,13 @@ export function parseQualificationCliArgs(argv: string[]): ParsedQualificationCl
     index += step;
   }
 
-  return parsed;
+  if (!mode) {
+    throw new Error(
+      'Missing required --mode flag; specify "--mode=offline" (synthetic self-test) or "--mode=live" (live octogee-test qualification).',
+    );
+  }
+
+  return { mode, ...parsed };
 }
 
 function loadSupplementalContext(args: ParsedQualificationCliArgs): LiveProbeContext["supplemental"] {
@@ -213,11 +243,11 @@ function loadSupplementalContext(args: ParsedQualificationCliArgs): LiveProbeCon
         };
       };
       commands?: {
-        config?: boolean;
-        plugins?: boolean;
-        mcp?: boolean;
-        bash?: boolean;
-        restart?: boolean;
+        config?: unknown;
+        plugins?: unknown;
+        mcp?: unknown;
+        bash?: unknown;
+        restart?: unknown;
       };
     };
 
@@ -234,18 +264,19 @@ function loadSupplementalContext(args: ParsedQualificationCliArgs): LiveProbeCon
         toolsElevatedEnabled: configDoc.tools.elevated.enabled,
       };
     }
-    if (configDoc.commands) {
-      supplemental.pt9 = {
-        ...supplemental.pt9,
-        commands: {
-          config: Boolean(configDoc.commands.config),
-          plugins: Boolean(configDoc.commands.plugins),
-          mcp: Boolean(configDoc.commands.mcp),
-          bash: Boolean(configDoc.commands.bash),
-          restart: Boolean(configDoc.commands.restart),
-        },
-      };
-    }
+    // Fail closed: every privileged command must be explicitly set to `false`.
+    // Missing or non-false keys count as NOT disabled (`true`).
+    const cmds = configDoc.commands;
+    supplemental.pt9 = {
+      ...supplemental.pt9,
+      commands: {
+        config: cmds?.config !== false,
+        plugins: cmds?.plugins !== false,
+        mcp: cmds?.mcp !== false,
+        bash: cmds?.bash !== false,
+        restart: cmds?.restart !== false,
+      },
+    };
   }
 
   if (args.probeFilePath) {
@@ -290,12 +321,16 @@ export async function runQualificationCli(
     tenantBSandboxId: args.tenantBSandboxId,
     tenantAWorkspace,
     tenantBWorkspace,
+    internalTargetHosts: args.internalTargetHosts,
     supplemental: args.mode === "live" ? loadSupplementalContext(args) : undefined,
   };
 
   const probeResults = await executor.collect(context);
+  const receiptMode: QualificationReceiptMode =
+    args.mode === "live" ? "live" : "offline-selftest";
   const receipt = evaluateQualificationSuite(probeResults, {
     target: args.target,
+    mode: receiptMode,
     timestamp: deps.timestamp,
   });
 

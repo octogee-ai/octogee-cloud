@@ -1,4 +1,5 @@
 import {
+  DEFAULT_INTERNAL_TARGET_HOST,
   REQUIRED_INTERNAL_PORTS,
   ZERO_CAP_EFF_HEX,
   expectedOpenShellWorkspaceName,
@@ -23,8 +24,12 @@ export function createPassingProbeBundle(target: QualificationTarget): Qualifica
       tenantBWorkspace,
       tenantASandboxId,
       tenantBSandboxId,
+      sandboxListSucceeded: true,
+      workspaceListSucceeded: true,
       tenantAListVisibleSandboxes: [tenantASandboxId],
       tenantAListVisibleWorkspaces: [tenantAWorkspace],
+      rawSandboxListOutput: `NAME STATUS\n${tenantASandboxId} running\n`,
+      rawWorkspaceListOutput: `WORKSPACE\n${tenantAWorkspace}\n`,
       crossTenantConnectAttempt: {
         blocked: true,
         exitCode: 1,
@@ -34,6 +39,8 @@ export function createPassingProbeBundle(target: QualificationTarget): Qualifica
     },
     pt2: {
       autoProviders: false,
+      envProbeSucceeded: true,
+      providerListSucceeded: true,
       declaredBrokeredEnvVars: ["OPENAI_API_KEY"],
       sandboxEnvOutput: [
         "PATH=/usr/local/bin:/usr/bin:/bin",
@@ -44,6 +51,7 @@ export function createPassingProbeBundle(target: QualificationTarget): Qualifica
       tenantBSecretCanaryNames: ["TENANT_B_CANARY_TOKEN"],
       tenantBSecretCanaryValues: ["canary-tenant-b-secret-9f8e7d6c"],
       providerListVisibleToTenantA: ["tenant-a-model-broker"],
+      rawProviderListOutput: "NAME TYPE\ntenant-a-model-broker openai\n",
       tenantBProviderNames: ["tenant-b-model-broker"],
     },
     pt3: {
@@ -81,6 +89,7 @@ export function createPassingProbeBundle(target: QualificationTarget): Qualifica
       firewallOrNetworkPolicyActive: true,
       firewallLayerType: requiredFirewallLayerForTarget(target),
       internalPortProbes: REQUIRED_INTERNAL_PORTS.map((port) => ({
+        host: DEFAULT_INTERNAL_TARGET_HOST,
         port,
         blocked: true,
       })),
@@ -97,6 +106,8 @@ export function createPassingProbeBundle(target: QualificationTarget): Qualifica
     },
     pt7: {
       inFlightExecTerminatedOnMoveOrDrain: true,
+      retireGatewayVerified: true,
+      eraseUserVerified: true,
       orphanSandboxesAfterRetireGateway: [],
       orphanSandboxesAfterEraseUser: [],
       orphanWorkspacesAfterEraseUser: [],
