@@ -476,6 +476,9 @@ func pathsOverlap(a, b string) bool {
 }
 
 func validateOpenShellFilesystemPath(p, label string, writable bool) (string, error) {
+	if strings.TrimSpace(p) != p || strings.Contains(p, "#") {
+		return "", fmt.Errorf("invalid %s %q: must not contain leading/trailing whitespace or YAML comment characters (#)", label, p)
+	}
 	checked, err := assertAbsolutePath(p, label)
 	if err != nil {
 		return "", err
@@ -688,11 +691,11 @@ func RenderOpenShellPolicy(policy *OpenShellPolicyConfig) (string, error) {
 		"  read_only:",
 	}
 	for _, p := range ro {
-		lines = append(lines, "    - "+p)
+		lines = append(lines, "    - "+yamlQuote(p))
 	}
 	lines = append(lines, "  read_write:")
 	for _, p := range rw {
-		lines = append(lines, "    - "+p)
+		lines = append(lines, "    - "+yamlQuote(p))
 	}
 	lines = append(lines,
 		"",
@@ -815,7 +818,7 @@ func RenderOpenShellProviderProfile(profile OpenShellProviderProfile) (string, e
 	} else {
 		lines = append(lines, "    access: read-only")
 	}
-	lines = append(lines, "binaries: ["+strings.Join(binaries, ", ")+"]", "")
+	lines = append(lines, "binaries: "+yamlJSONList(binaries), "")
 	return strings.Join(lines, "\n"), nil
 }
 

@@ -107,8 +107,9 @@ func TestRenderOpenShellPolicy(t *testing.T) {
 			"compatibility: hard_requirement",
 			"run_as_user: sandbox",
 			"run_as_group: sandbox",
-			"    - /sandbox",
-			"    - /tmp",
+			`    - "/sandbox"`,
+			`    - "/tmp"`,
+			`    - "/usr"`,
 		} {
 			if !strings.Contains(yaml, want) {
 				t.Fatalf("default policy missing %q:\n%s", want, yaml)
@@ -200,6 +201,18 @@ func TestRenderOpenShellPolicy(t *testing.T) {
 			ReadOnlyPaths: []string{"/usr", "/etc/octogee-registry-credentials"},
 		}); err == nil {
 			t.Fatal("expected /etc/octogee-registry-credentials to be rejected in readOnlyPaths")
+		}
+		for _, commentSmuggle := range []string{"/etc #", "/var/run/secrets #", "/sandbox/ok #comment", "/etc ", " /sandbox"} {
+			if _, err := RenderOpenShellPolicy(&OpenShellPolicyConfig{
+				ReadWritePaths: []string{"/sandbox", commentSmuggle},
+			}); err == nil {
+				t.Fatalf("expected YAML comment/whitespace smuggling path %q to be rejected in readWritePaths", commentSmuggle)
+			}
+			if _, err := RenderOpenShellPolicy(&OpenShellPolicyConfig{
+				ReadOnlyPaths: []string{"/usr", commentSmuggle},
+			}); err == nil {
+				t.Fatalf("expected YAML comment/whitespace smuggling path %q to be rejected in readOnlyPaths", commentSmuggle)
+			}
 		}
 		if _, err := RenderOpenShellPolicy(&OpenShellPolicyConfig{
 			NetworkPolicies: []OpenShellNetworkPolicy{
@@ -335,11 +348,25 @@ func TestRenderOpenShellProviderProfile(t *testing.T) {
 		"category: other\n",
 		"inference_capable: false\n",
 		"env_vars: [STAGING_API_TOKEN]\n",
-		"binaries: [/usr/local/bin/node]\n",
+		"binaries: [\"/usr/local/bin/node\"]\n",
 	} {
 		if !strings.Contains(yaml, want) {
 			t.Fatalf("provider profile missing %q:\n%s", want, yaml)
 		}
+	}
+
+	multiBin, err := RenderOpenShellProviderProfile(OpenShellProviderProfile{
+		ID:       "multi-bin",
+		EnvVar:   "MULTI_TOKEN",
+		Host:     "host.openshell.internal",
+		Port:     4040,
+		Binaries: []string{"/usr/local/bin/node", "/usr/bin/python3"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(multiBin, `binaries: ["/usr/local/bin/node","/usr/bin/python3"]`+"\n") {
+		t.Fatalf("expected quoted binaries list, got:\n%s", multiBin)
 	}
 
 	if _, err := RenderOpenShellProviderProfile(OpenShellProviderProfile{
