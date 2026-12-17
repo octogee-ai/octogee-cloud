@@ -93,8 +93,13 @@ func evaluateRelease(op platformstate.OperationRecord, root *platformstate.Gatew
 }
 
 const (
-	maxConcurrentOperations      = 8
-	maxConcurrentMovesPerGateway = 4
+	maxConcurrentOperations = 8
+	// Keep one move active per Shared gateway: gateway-supervisor enforces a
+	// single pod-wide transferMu/receiving slot, requires a quiet openclaw.json
+	// across config preflight, and runs openclaw config validate under a 15s
+	// timeout. Disjoint gateway pairs still run in parallel up to
+	// maxConcurrentOperations.
+	maxConcurrentMovesPerGateway = 1
 )
 
 func isSharedPairMove(op platformstate.OperationRecord) bool {

@@ -41,18 +41,18 @@ func TestConcurrentSharedPairMoveSelection(t *testing.T) {
 		return out
 	}
 
-	t.Run("selects up to four concurrent moves on same shared pair and blocks gateway exclusive ops", func(t *testing.T) {
+	t.Run("serializes moves on the same shared pair while allowing disjoint pairs", func(t *testing.T) {
 		ops := []platformstate.OperationRecord{
 			sharedMove("m1", "u1", "shared-a", "shared-b", 10),
 			sharedMove("m2", "u2", "shared-a", "shared-b", 20),
-			sharedMove("m3", "u3", "shared-a", "shared-b", 30),
-			sharedMove("m4", "u4", "shared-a", "shared-b", 40),
-			sharedMove("m5", "u5", "shared-a", "shared-b", 50),
+			sharedMove("m3", "u3", "shared-c", "shared-d", 30),
+			sharedMove("m4", "u4", "shared-c", "shared-d", 40),
+			sharedMove("m5", "u5", "shared-a", "shared-d", 50),
 			{ID: "retire-a", Kind: "retire-gateway", Status: "pending", CreatedAt: 60, Input: map[string]any{"gatewayId": "shared-a"}},
 			{ID: "rollout-b", Kind: "rollout", Status: "pending", CreatedAt: 70, Input: map[string]any{"gatewayId": "shared-b"}},
 		}
 		got := idsOf(selectOperations(ops, 1000))
-		want := []string{"m1", "m2", "m3", "m4"}
+		want := []string{"m1", "m3"}
 		if !slices.Equal(got, want) {
 			t.Fatalf("got %v, want %v", got, want)
 		}
@@ -79,8 +79,8 @@ func TestConcurrentSharedPairMoveSelection(t *testing.T) {
 	t.Run("locks same user exclusively across shared moves", func(t *testing.T) {
 		ops := []platformstate.OperationRecord{
 			sharedMove("m1", "u1", "shared-a", "shared-b", 10),
-			sharedMove("m2", "u1", "shared-a", "shared-c", 20),
-			sharedMove("m3", "u2", "shared-a", "shared-b", 30),
+			sharedMove("m2", "u1", "shared-c", "shared-d", 20),
+			sharedMove("m3", "u2", "shared-c", "shared-d", 30),
 		}
 		got := idsOf(selectOperations(ops, 1000))
 		want := []string{"m1", "m3"}
@@ -118,7 +118,7 @@ func TestConcurrentSharedPairMoveSelection(t *testing.T) {
 		}
 	})
 
-	t.Run("counts running shared move once and preserves cap", func(t *testing.T) {
+	t.Run("counts running shared move once and blocks overlapping shared pair moves", func(t *testing.T) {
 		later := int64(5000)
 		running := sharedMove("m1", "u1", "shared-a", "shared-b", 10)
 		running.Status = "running"
@@ -127,13 +127,11 @@ func TestConcurrentSharedPairMoveSelection(t *testing.T) {
 		ops := []platformstate.OperationRecord{
 			running,
 			sharedMove("m2", "u2", "shared-a", "shared-b", 20),
-			sharedMove("m3", "u3", "shared-a", "shared-b", 30),
-			sharedMove("m4", "u4", "shared-a", "shared-b", 40),
-			sharedMove("m5", "u5", "shared-a", "shared-b", 50),
+			sharedMove("m3", "u3", "shared-c", "shared-d", 30),
 			{ID: "retire-a", Kind: "retire-gateway", Status: "pending", CreatedAt: 60, Input: map[string]any{"gatewayId": "shared-a"}},
 		}
 		got := idsOf(selectOperations(ops, 1000))
-		want := []string{"m2", "m3", "m4"}
+		want := []string{"m3"}
 		if !slices.Equal(got, want) {
 			t.Fatalf("got %v, want %v", got, want)
 		}
@@ -209,19 +207,20 @@ func TestExecuteOperationsRunsConcurrentlyWithinBoundAndTracksInFlight(t *testin
 	}
 }
 
-func TestFourSharedMovesExecuteConcurrentlyInWorkerPool(t *testing.T) {
+func TestDisjointSharedMovesExecuteConcurrentlyInWorkerPool(t *testing.T) {
 	ops := make([]platformstate.OperationRecord, 4)
 	for i := range ops {
 		uid := fmt.Sprintf("u%d", i)
-		gw := "shared-b"
+		from := fmt.Sprintf("shared-src-%d", i)
+		to := fmt.Sprintf("shared-dst-%d", i)
 		ops[i] = platformstate.OperationRecord{
 			ID:        fmt.Sprintf("move-%d", i),
 			Kind:      "migrate-user",
 			Status:    "pending",
 			CreatedAt: int64(i + 1),
-			GatewayID: &gw,
+			GatewayID: &to,
 			InputUID:  &uid,
-			Input:     map[string]any{"uid": uid, "userSlug": uid, "fromGatewayId": "shared-a", "toGatewayId": "shared-b"},
+			Input:     map[string]any{"uid": uid, "userSlug": uid, "fromGatewayId": from, "toGatewayId": to},
 		}
 	}
 	selected := selectOperations(ops, 1000)
@@ -239,7 +238,7 @@ func TestFourSharedMovesExecuteConcurrentlyInWorkerPool(t *testing.T) {
 		select {
 		case <-ready:
 		case <-time.After(2 * time.Second):
-			return errors.New("four shared moves did not overlap")
+			return errors.New("disjoint shared moves did not overlap")
 		}
 		mu.Lock()
 		ran = append(ran, op.ID)
