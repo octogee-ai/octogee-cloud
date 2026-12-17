@@ -238,6 +238,9 @@ func GatewayDeploymentIntentFingerprint(opts helm.UpsertInstanceOpts) string {
 	if opts.EphemeralHomeGiB != nil {
 		payload["ephemeralHomeGiB"] = *opts.EphemeralHomeGiB
 	}
+	if opts.OpenShell != nil {
+		payload["openshell"] = opts.OpenShell
+	}
 	return helm.CanonicalFingerprint(payload)
 }
 

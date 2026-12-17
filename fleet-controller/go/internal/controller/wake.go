@@ -96,7 +96,7 @@ func (d *deploymentReconciler) wakeRetained(ctx context.Context, root platformst
 	if err != nil {
 		return err
 	}
-	opts, _, err := d.releaseOptions(ctx, root, rel)
+	opts, _, err := d.vmReleaseOptions(ctx, root, rt, rel)
 	if err != nil {
 		return err
 	}

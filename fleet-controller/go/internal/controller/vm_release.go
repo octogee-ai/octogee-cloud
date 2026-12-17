@@ -134,7 +134,7 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 	if err != nil {
 		return err
 	}
-	opts, _, err := d.releaseOptions(ctx, root, rel)
+	opts, openshellCfg, err := d.vmReleaseOptions(ctx, root, rt, rel)
 	if err != nil {
 		return err
 	}
@@ -149,7 +149,7 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 	if previous == nil || revision == "" || previous["homeRestoreCheckpoint"] != nil {
 		return errors.New("VM release unavailable during provisioning or home restore")
 	}
-	staged := rt.VMInstance["deploymentIntentFingerprint"] == opts.DeploymentIntentFingerprint && verifyPinnedBundle(root, previous, rel, bridge) == nil
+	staged := vmBundleStaged(rt, opts, root, previous, rel, bridge, openshellCfg)
 	bundle := previous
 	if !staged {
 		if root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease {

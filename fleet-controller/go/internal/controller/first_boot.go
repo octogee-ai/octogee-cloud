@@ -451,7 +451,7 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 	if err != nil {
 		return err
 	}
-	opts, _, err := d.releaseOptions(ctx, root, rel)
+	opts, _, err := d.vmReleaseOptions(ctx, root, rt, rel)
 	if err != nil {
 		return err
 	}

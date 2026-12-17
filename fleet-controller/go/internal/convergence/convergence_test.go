@@ -207,3 +207,30 @@ func TestDeploymentIntentMatchesSharedController(t *testing.T) {
 		t.Fatal("change not detected")
 	}
 }
+
+func TestDeploymentIntentFingerprintIncludesOpenShellWhenSet(t *testing.T) {
+	opts := helm.UpsertInstanceOpts{Namespace: "ns", GatewayID: "gw-alice", ImageRepository: "repo", ImageTag: "a", GatewayEdgeImageRepository: "edge", GatewayEdgeImageTag: "b", ServiceAccountName: "service", ChartPath: "chart", GatewayClass: "isolated", ImageProfile: "isolated", Replicas: intPtr(1), RollStrategy: "recreate"}
+	baseline := GatewayDeploymentIntentFingerprint(opts)
+
+	opts.OpenShell = &helm.OpenShellConfig{
+		Backend:    helm.OpenShellBackend,
+		Image:      "registry/openshell:v1",
+		Workspace:  "octogee",
+		PolicyPath: "/etc/octogee/openshell/policy.yaml",
+	}
+	withOS := GatewayDeploymentIntentFingerprint(opts)
+	if withOS == baseline {
+		t.Fatal("enabling OpenShell must change deployment intent fingerprint")
+	}
+
+	opts.OpenShell.PolicyPath = "/etc/octogee/openshell/policy-v2.yaml"
+	withUpdatedOS := GatewayDeploymentIntentFingerprint(opts)
+	if withUpdatedOS == withOS || withUpdatedOS == baseline {
+		t.Fatal("updating OpenShell policyPath must change deployment intent fingerprint")
+	}
+
+	opts.OpenShell = nil
+	if restored := GatewayDeploymentIntentFingerprint(opts); restored != baseline {
+		t.Fatalf("clearing OpenShell must restore exact baseline fingerprint: got %s want %s", restored, baseline)
+	}
+}

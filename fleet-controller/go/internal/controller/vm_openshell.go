@@ -2,11 +2,15 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 )
 
@@ -66,50 +70,63 @@ func decodeOpenShellAny(raw any) (*helm.OpenShellConfig, error) {
 	return helm.ParseOpenShellConfigJSON(b)
 }
 
-func decodeOpenShellFromVMSpecJSON(vmSpecRaw string) (*helm.OpenShellConfig, error) {
-	if strings.TrimSpace(vmSpecRaw) == "" {
+func extractOpenShellRawFromVMSpecJSON(vmSpecRaw string) (json.RawMessage, error) {
+	trimmed := strings.TrimSpace(vmSpecRaw)
+	if trimmed == "" {
 		return nil, nil
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		return nil, errors.New("invalid GATEWAY_VM_SPEC_JSON: must be a JSON object")
 	}
 	var envelope struct {
 		OpenShell json.RawMessage `json:"openshell"`
 	}
-	if err := json.Unmarshal([]byte(vmSpecRaw), &envelope); err != nil {
-		return nil, nil
+	if err := json.Unmarshal([]byte(trimmed), &envelope); err != nil {
+		return nil, fmt.Errorf("invalid GATEWAY_VM_SPEC_JSON: %w", err)
 	}
 	raw := bytes.TrimSpace(envelope.OpenShell)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return nil, nil
 	}
-	return helm.DecodeOpenShellConfigJSON(raw)
+	return raw, nil
 }
 
 // resolveBuilderOpenShellConfig resolves the strictly opt-in OpenShell runtime
 // bundle configuration for a dedicated Builder VM. When OpenShell is not opted
 // into via per-gateway vmSpec, GATEWAY_VM_SPEC_JSON, or controller environment
 // variables, it returns (nil, nil) so non-OpenShell VM bundles remain unchanged.
+// Explicit OCTOGEE_BUILDER_OPENSHELL_ENABLED=false acts as a global kill switch
+// and OCTOGEE_BUILDER_OPENSHELL_GATEWAYS restricts opt-in across all sources
+// including per-gateway registryVMSpec["openshell"].
 func resolveBuilderOpenShellConfig(env map[string]string, gatewayID, vmSpecRaw string, registryVMSpec map[string]any) (*helm.OpenShellConfig, error) {
-	if registryVMSpec != nil {
-		if raw, exists := registryVMSpec["openshell"]; exists && raw != nil {
-			return decodeOpenShellAny(raw)
-		}
-	}
-
 	enabled, enabledSet, err := parseOptionalBoolEnv(env, builderOpenShellEnabledEnv)
+	if err != nil {
+		return nil, err
+	}
+	specOpenShellRaw, err := extractOpenShellRawFromVMSpecJSON(vmSpecRaw)
 	if err != nil {
 		return nil, err
 	}
 	if enabledSet && !enabled {
 		return nil, nil
 	}
-
-	specCfg, err := decodeOpenShellFromVMSpecJSON(vmSpecRaw)
-	if err != nil {
-		return nil, err
-	}
-	if !enabled && specCfg == nil {
+	if !gatewayAllowedForOpenShell(env[builderOpenShellGatewaysEnv], gatewayID) {
 		return nil, nil
 	}
-	if !gatewayAllowedForOpenShell(env[builderOpenShellGatewaysEnv], gatewayID) {
+	if registryVMSpec != nil {
+		if raw, exists := registryVMSpec["openshell"]; exists && raw != nil {
+			return decodeOpenShellAny(raw)
+		}
+	}
+
+	var specCfg *helm.OpenShellConfig
+	if len(specOpenShellRaw) > 0 {
+		specCfg, err = helm.DecodeOpenShellConfigJSON(specOpenShellRaw)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !enabled && specCfg == nil {
 		return nil, nil
 	}
 
@@ -183,4 +200,49 @@ func resolveBuilderOpenShellConfig(env map[string]string, gatewayID, vmSpecRaw s
 	}
 
 	return helm.NormalizeOpenShellConfig(&cfg)
+}
+
+func (d *deploymentReconciler) vmReleaseOptions(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, rel *platformstate.GatewayRelease) (helm.UpsertInstanceOpts, *helm.OpenShellConfig, error) {
+	opts, _, err := d.releaseOptions(ctx, root, rel)
+	if err != nil {
+		return helm.UpsertInstanceOpts{}, nil, err
+	}
+	var registryVMSpec map[string]any
+	if rt != nil {
+		registryVMSpec = rt.VMSpec
+	}
+	openshellCfg, err := resolveBuilderOpenShellConfig(d.env, root.GatewayID, d.env["GATEWAY_VM_SPEC_JSON"], registryVMSpec)
+	if err != nil {
+		return helm.UpsertInstanceOpts{}, nil, err
+	}
+	if openshellCfg != nil {
+		opts.OpenShell = openshellCfg
+		opts.DeploymentIntentFingerprint = convergence.GatewayDeploymentIntentFingerprint(opts)
+	}
+	return opts, openshellCfg, nil
+}
+
+func bundleOpenShellMatches(bundle map[string]any, desired *helm.OpenShellConfig) bool {
+	if bundle == nil {
+		return desired == nil
+	}
+	raw, exists := bundle["openshell"]
+	if !exists || raw == nil {
+		return desired == nil
+	}
+	if desired == nil {
+		return false
+	}
+	actual, err := decodeOpenShellAny(raw)
+	if err != nil {
+		return false
+	}
+	return helm.CanonicalFingerprint(actual) == helm.CanonicalFingerprint(desired)
+}
+
+func vmBundleStaged(rt *platformstate.FleetRegistryRecord, opts helm.UpsertInstanceOpts, root platformstate.GatewayRoot, previous map[string]any, rel *platformstate.GatewayRelease, bridge string, desiredOpenShell *helm.OpenShellConfig) bool {
+	return rt != nil &&
+		rt.VMInstance["deploymentIntentFingerprint"] == opts.DeploymentIntentFingerprint &&
+		verifyPinnedBundle(root, previous, rel, bridge) == nil &&
+		bundleOpenShellMatches(previous, desiredOpenShell)
 }
