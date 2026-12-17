@@ -125,12 +125,11 @@ func (l *LifecycleService) restoreCommittedWorkspace(ctx context.Context, snap *
 			return err
 		}
 	} else if len(projectRepos) > 1 {
-		workCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		errs := make([]error, len(projectRepos))
-		jobs := make(chan int, len(projectRepos))
-		for i := range projectRepos {
-			jobs <- i
+		workCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		jobs := make(chan string, len(projectRepos))
+		for _, repo := range projectRepos {
+			jobs <- repo
 		}
 		close(jobs)
 		workers := min(len(projectRepos), workspaceGitConcurrency)
@@ -139,46 +138,27 @@ func (l *LifecycleService) restoreCommittedWorkspace(ctx context.Context, snap *
 		for range workers {
 			go func() {
 				defer wg.Done()
-				for i := range jobs {
+				for repo := range jobs {
 					if workCtx.Err() != nil {
 						return
 					}
 					if err := check(); err != nil {
-						errs[i] = err
-						cancel()
+						cancel(err)
 						return
 					}
-					repo := projectRepos[i]
 					if err := l.restoreCheckoutWithLog(workCtx, snap.Slug, projects[repo], repo, commits[repo], mounted, check, logFn); err != nil {
-						errs[i] = err
-						cancel()
+						cancel(err)
 						return
 					}
 				}
 			}()
 		}
 		wg.Wait()
-		if err := firstWorkerError(ctx, errs); err != nil {
+		if err := context.Cause(workCtx); err != nil {
 			return err
 		}
 	}
 	return check()
-}
-
-func firstWorkerError(parentCtx context.Context, errs []error) error {
-	var first error
-	for _, err := range errs {
-		if err == nil {
-			continue
-		}
-		if first == nil {
-			first = err
-		}
-		if parentCtx.Err() == nil && !errors.Is(err, context.Canceled) {
-			return err
-		}
-	}
-	return first
 }
 
 func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, repo, commit string, mounted bool, check func() error) error {
