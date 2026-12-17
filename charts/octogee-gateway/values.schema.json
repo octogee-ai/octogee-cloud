@@ -217,6 +217,101 @@
     "networkPolicy": {
       "type": "object",
       "additionalProperties": true
+    },
+    "openshell": {
+      "type": "object",
+      "description": "Opt-in NVIDIA OpenShell sandboxed execution for Shared Barn gateways (default disabled).",
+      "properties": {
+        "shared": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "gatewayEndpoint": { "type": "string" },
+            "image": { "type": "string" },
+            "policyPath": { "type": "string" },
+            "command": { "type": "string" },
+            "gateway": { "type": "string" },
+            "imageAllowlist": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "agentImages": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "timeoutSeconds": { "type": ["integer", "string", "null"] },
+            "remoteWorkspaceDir": { "type": "string" },
+            "remoteAgentWorkspaceDir": { "type": "string" },
+            "policy": {
+              "type": "object",
+              "properties": {
+                "readOnlyPaths": {
+                  "type": "array",
+                  "items": { "type": "string" }
+                },
+                "networkPolicies": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["key", "host", "port", "binaries"],
+                    "properties": {
+                      "key": { "type": "string" },
+                      "name": { "type": "string" },
+                      "host": { "type": "string" },
+                      "port": { "type": ["integer", "string"] },
+                      "protocol": { "type": "string" },
+                      "access": { "type": "string" },
+                      "allowedIps": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                      },
+                      "rules": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "required": ["method", "path"],
+                          "properties": {
+                            "method": { "type": "string" },
+                            "path": { "type": "string" }
+                          },
+                          "additionalProperties": false
+                        }
+                      },
+                      "binaries": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "additionalProperties": false
+            },
+            "networkPolicy": {
+              "type": "object",
+              "properties": {
+                "port": { "type": ["integer", "string"] },
+                "egressCidrs": {
+                  "type": "array",
+                  "items": { "type": "string" }
+                },
+                "egressNamespaceSelector": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string" }
+                },
+                "egressPodSelector": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string" }
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

@@ -46,6 +46,10 @@
 {{- $gatewayImageTag := .Values.image.tag | default .Values.imageTag -}}
 {{- $isolatedControlUiEnabled := and $isolatedClass (.Values.builderAccess.controlUiEnabled | default false) -}}
 {{- $controlIdentity := ternary (.Values.builderAccess.controlIdentity | default "shared-operator") "shared-operator" $isolatedClass -}}
+{{- $sharedOpenShellEnabled := include "octogee-gateway.openshellSharedEnabled" . -}}
+{{- if $sharedOpenShellEnabled -}}
+{{- include "octogee-gateway.validateOpenShellShared" . -}}
+{{- end -}}
 {{- if not $preset -}}
 {{- fail (printf "octogee-gateway: no preset defined for sizingTier=%q (add it under .Values.tiers in values.yaml)" $tier) -}}
 {{- end -}}
@@ -97,6 +101,10 @@ spec:
         # a SHA). Pod-template label ONLY, never the selector — selectors must
         # stay stable across rolls.
         gateway-image: {{ $gatewayImageLabel | quote }}
+      {{- if $sharedOpenShellEnabled }}
+      annotations:
+        checksum/openshell-policy: {{ include (print $.Template.BasePath "/openshell-policy-configmap.yaml") . | sha256sum | quote }}
+      {{- end }}
     spec:
       terminationGracePeriodSeconds: {{ .Values.preStopFlush.terminationGracePeriodSeconds | default 30 }}
       {{- if $isolatedPod }}
@@ -472,6 +480,53 @@ spec:
                 secretKeyRef:
                   name: gateway-auth-token-{{ .Values.gatewayId }}
                   key: token
+            {{- if $sharedOpenShellEnabled }}
+            {{- $os := .Values.openshell.shared }}
+            - name: OCTOGEE_SHARED_OPENSHELL_ENABLED
+              value: "true"
+            - name: OCTOGEE_SHARED_OPENSHELL_GATEWAY_ENDPOINT
+              value: {{ $os.gatewayEndpoint | toString | trim | quote }}
+            - name: OCTOGEE_SHARED_OPENSHELL_POLICY
+              value: {{ include "octogee-gateway.openshellSharedPolicyPath" . | quote }}
+            - name: OCTOGEE_SHARED_OPENSHELL_IMAGE
+              value: {{ $os.image | toString | trim | quote }}
+            {{- if $os.command }}
+            - name: OCTOGEE_SHARED_OPENSHELL_COMMAND
+              value: {{ $os.command | toString | trim | quote }}
+            {{- end }}
+            {{- if $os.gateway }}
+            - name: OCTOGEE_SHARED_OPENSHELL_GATEWAY
+              value: {{ $os.gateway | toString | trim | quote }}
+            {{- end }}
+            {{- if $os.imageAllowlist }}
+            {{- $allowlistTrimmed := list }}
+            {{- range $img := $os.imageAllowlist }}
+            {{- $allowlistTrimmed = append $allowlistTrimmed ($img | toString | trim) }}
+            {{- end }}
+            - name: OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST
+              value: {{ join "," $allowlistTrimmed | quote }}
+            {{- end }}
+            {{- if $os.agentImages }}
+            {{- $agentImagesTrimmed := dict }}
+            {{- range $agentId, $agentImg := $os.agentImages }}
+            {{- $_ := set $agentImagesTrimmed $agentId ($agentImg | toString | trim) }}
+            {{- end }}
+            - name: OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES
+              value: {{ toJson $agentImagesTrimmed | quote }}
+            {{- end }}
+            {{- if and (not (kindIs "invalid" $os.timeoutSeconds)) (ne (toString $os.timeoutSeconds | trim) "") }}
+            - name: OCTOGEE_SHARED_OPENSHELL_TIMEOUT_SECONDS
+              value: {{ toString $os.timeoutSeconds | trim | quote }}
+            {{- end }}
+            {{- if $os.remoteWorkspaceDir }}
+            - name: OCTOGEE_SHARED_OPENSHELL_REMOTE_WORKSPACE_DIR
+              value: {{ $os.remoteWorkspaceDir | toString | trim | quote }}
+            {{- end }}
+            {{- if $os.remoteAgentWorkspaceDir }}
+            - name: OCTOGEE_SHARED_OPENSHELL_REMOTE_AGENT_WORKSPACE_DIR
+              value: {{ $os.remoteAgentWorkspaceDir | toString | trim | quote }}
+            {{- end }}
+            {{- end }}
           volumeMounts:
             - name: data
               mountPath: /home/node
@@ -514,6 +569,12 @@ spec:
             - name: gateway-credential-sa-token
               mountPath: /var/run/secrets/octogee-gateway-credentials
               readOnly: true
+            {{- if $sharedOpenShellEnabled }}
+            - name: openshell-policy
+              mountPath: {{ include "octogee-gateway.openshellSharedPolicyPath" . | quote }}
+              subPath: policy.yaml
+              readOnly: true
+            {{- end }}
             # No platform secrets are mounted here. The projected token above
             # is this gateway's KSA identity for tenant-bound broker calls.
           # Non-shared startup and liveness probe the fleet controller, which
@@ -905,3 +966,12 @@ spec:
                   items:
                     - key: ca.crt
                       path: ca.crt
+        {{- if $sharedOpenShellEnabled }}
+        - name: openshell-policy
+          configMap:
+            name: {{ include "octogee-gateway.openshellPolicyConfigMapName" . }}
+            defaultMode: 292
+            items:
+              - key: policy.yaml
+                path: policy.yaml
+        {{- end }}
