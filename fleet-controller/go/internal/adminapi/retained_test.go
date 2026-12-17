@@ -138,3 +138,43 @@ func TestParkedOperatorAllocationAfterHoldRelease(t *testing.T) {
 		t.Fatalf("customer prewarm suppressed: %+v", d)
 	}
 }
+
+func TestUntouchedBackgroundPrewarmClassification(t *testing.T) {
+	gw := "vm-a"
+	base := platformstate.OperationRecord{
+		Kind:      "prewarm-gateway",
+		Status:    "pending",
+		GatewayID: &gw,
+		Input:     map[string]any{"mode": "guest-release", "environmentRollout": true},
+	}
+	if !UntouchedBackgroundPrewarm(base, gw) {
+		t.Fatal("expected untouched environment prewarm to match")
+	}
+	manual := base
+	manual.Input = map[string]any{"mode": "guest-release"}
+	if !UntouchedBackgroundPrewarm(manual, gw) {
+		t.Fatal("expected untouched manual guest-release prewarm to match")
+	}
+	if UntouchedBackgroundPrewarm(base, "vm-other") {
+		t.Fatal("matched different gateway")
+	}
+	for _, mutate := range []func(*platformstate.OperationRecord){
+		func(o *platformstate.OperationRecord) { o.Kind = "rollout" },
+		func(o *platformstate.OperationRecord) { o.Status = "running" },
+		func(o *platformstate.OperationRecord) { o.StartedAt = new(int64) },
+		func(o *platformstate.OperationRecord) { o.FirstStartedAt = new(int64) },
+		func(o *platformstate.OperationRecord) { o.Steps = []any{"booting"} },
+		func(o *platformstate.OperationRecord) { o.Output = map[string]any{"prewarmState": "booting"} },
+		func(o *platformstate.OperationRecord) { o.Input["operatorMove"] = "move-1" },
+		func(o *platformstate.OperationRecord) { o.Input["leaseId"] = "operator-1" },
+		func(o *platformstate.OperationRecord) { o.Input["operatorReturn"] = "ret-1" },
+		func(o *platformstate.OperationRecord) { o.Input["mode"] = "other" },
+	} {
+		op := base
+		op.Input = map[string]any{"mode": "guest-release", "environmentRollout": true}
+		mutate(&op)
+		if UntouchedBackgroundPrewarm(op, gw) {
+			t.Fatalf("misclassified non-untouched prewarm: %+v", op)
+		}
+	}
+}
