@@ -152,6 +152,12 @@ func (m *MigrationHTTPState) retainedActivation(owner *identity.UserClaimRecord,
 }
 
 func checkoutTrees(ctx context.Context, root, base, slug string) (retainedCheckout, error) {
+	return checkoutTreesWith(ctx, root, base, slug, func(ctx context.Context, dir string) (string, error) {
+		return treeDigest(ctx, root, dir)
+	})
+}
+
+func checkoutTreesWith(ctx context.Context, root, base, slug string, digestFn func(context.Context, string) (string, error)) (retainedCheckout, error) {
 	var out retainedCheckout
 	for parent, dst := range map[string]*incomingTree{"customers": &out.Workspace, "git-metadata": &out.Git} {
 		dir := filepath.Join(base, parent, slug)
@@ -169,7 +175,7 @@ func checkoutTrees(ctx context.Context, root, base, slug string) (retainedChecko
 				}
 			}
 		}
-		digest, err := treeDigest(ctx, root, dir)
+		digest, err := digestFn(ctx, dir)
 		if err != nil {
 			return out, err
 		}
@@ -309,7 +315,7 @@ func (tx *publication) checkRetained(ctx context.Context, base string) error {
 	if !tx.prelaunch || len(tx.Moves) < 2 || r.Git.Key != tx.Moves[0].Before || r.Workspace.Key != tx.Moves[1].Before || r.Workspace.Key.Inode == 0 && r.Git.Key.Inode == 0 {
 		return errRefuseStage
 	}
-	actual, err := checkoutTrees(ctx, tx.root, base, tx.Slug)
+	actual, err := checkoutTreesWith(ctx, tx.root, base, tx.Slug, tx.treeDigest)
 	if err != nil || actual.Git != r.Git || actual.Workspace != r.Workspace {
 		return errRefuseStage
 	}
@@ -362,7 +368,7 @@ func (m *MigrationHTTPState) retainedAgentDigest(ctx context.Context, tx *public
 		ops = runtimerestore.NodeAnchorOps{LookupEnv: m.LookupEnv}
 	}
 	handoff := sourcetransferstage.PostgresHandoff{Slug: tx.Slug, Anchors: claim.roster.Anchors, Current: tx.current, Ops: ops}
-	digest, err := treeDigest(ctx, tx.root, filepath.Join(tx.root, rel))
+	digest, err := tx.treeDigest(ctx, filepath.Join(tx.root, rel))
 	if err != nil || handoff.VerifyRetainedAgent(ctx, tx.root, landing, filepath.Base(rel)) != nil {
 		return "", errRefuseStage
 	}

@@ -21,6 +21,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacegit"
 )
 
 const publicationRoot = ".migration-publications"
@@ -32,11 +33,38 @@ type preCopyProof struct {
 	Workspace, Git                string
 }
 
+type treeEntryStamp struct {
+	rel   string
+	dev   uint64
+	ino   uint64
+	mode  fs.FileMode
+	size  int64
+	mtime time.Time
+	ctime syscall.Timespec
+}
+
+type cachedTreeDigest struct {
+	digest string
+	stamps []treeEntryStamp
+}
+
+var treeDigestCountHook func(dir string)
+
 func treeDigest(ctx context.Context, root, dir string) (string, error) {
+	digest, _, err := treeDigestSnapshot(ctx, root, dir)
+	return digest, err
+}
+
+func treeDigestSnapshot(ctx context.Context, root, dir string) (string, []treeEntryStamp, error) {
 	if err := runtimerestore.AssertUserStorePath(root, dir); err != nil {
-		return "", err
+		return "", nil, err
+	}
+	if hook := treeDigestCountHook; hook != nil {
+		hook(dir)
 	}
 	h := sha256.New()
+	buf := make([]byte, 128*1024)
+	var stamps []treeEntryStamp
 	err := filepath.WalkDir(dir, func(file string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -44,45 +72,113 @@ func treeDigest(ctx context.Context, root, dir string) (string, error) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
 		rel, err := filepath.Rel(dir, file)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(h, "%q %d ", rel, info.Mode())
-		if info.IsDir() {
+		if d.IsDir() {
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if !info.IsDir() {
+				return errRefuseStage
+			}
+			fmt.Fprintf(h, "%q %d ", rel, info.Mode())
+			if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+				stamps = append(stamps, treeEntryStamp{
+					rel:   rel,
+					dev:   uint64(stat.Dev),
+					ino:   stat.Ino,
+					mode:  info.Mode(),
+					size:  info.Size(),
+					mtime: info.ModTime(),
+					ctime: workspacegit.ChangeTime(stat),
+				})
+			}
 			return nil
 		}
-		if !info.Mode().IsRegular() {
+		if !d.Type().IsRegular() {
 			return errRefuseStage
 		}
-		fmt.Fprintf(h, "%d ", info.Size())
 		f, err := os.OpenFile(file, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
 		actual, err := f.Stat()
-		if err != nil || !os.SameFile(info, actual) {
+		if err != nil || !actual.Mode().IsRegular() {
 			return errRefuseStage
 		}
-		n, err := io.Copy(h, io.LimitReader(f, info.Size()+1))
-		if err != nil || n != info.Size() {
+		fmt.Fprintf(h, "%q %d %d ", rel, actual.Mode(), actual.Size())
+		n, err := io.CopyBuffer(h, io.LimitReader(f, actual.Size()+1), buf)
+		if err != nil || n != actual.Size() {
 			return errRefuseStage
 		}
 		after, err := os.Lstat(file)
-		if err != nil || !os.SameFile(info, after) || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
+		if err != nil || !os.SameFile(actual, after) || actual.Mode() != after.Mode() || actual.Size() != after.Size() || !actual.ModTime().Equal(after.ModTime()) {
 			return errRefuseStage
+		}
+		if stat, ok := after.Sys().(*syscall.Stat_t); ok {
+			stamps = append(stamps, treeEntryStamp{
+				rel:   rel,
+				dev:   uint64(stat.Dev),
+				ino:   stat.Ino,
+				mode:  after.Mode(),
+				size:  after.Size(),
+				mtime: after.ModTime(),
+				ctime: workspacegit.ChangeTime(stat),
+			})
 		}
 		return nil
 	})
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return hex.EncodeToString(h.Sum(nil)), stamps, nil
+}
+
+func treeStampsMatch(ctx context.Context, root, dir string, stamps []treeEntryStamp) bool {
+	if len(stamps) == 0 || runtimerestore.AssertUserStorePath(root, dir) != nil {
+		return false
+	}
+	idx := 0
+	errMismatch := errors.New("tree stamp mismatch")
+	err := filepath.WalkDir(dir, func(file string, d fs.DirEntry, err error) error {
+		if err != nil || ctx.Err() != nil {
+			return errMismatch
+		}
+		if idx >= len(stamps) {
+			return errMismatch
+		}
+		rel, err := filepath.Rel(dir, file)
+		if err != nil {
+			return errMismatch
+		}
+		want := stamps[idx]
+		idx++
+		if rel != want.rel {
+			return errMismatch
+		}
+		info, err := os.Lstat(file)
+		if err != nil {
+			return errMismatch
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return errMismatch
+		}
+		if uint64(stat.Dev) != want.dev || stat.Ino != want.ino || info.Mode() != want.mode {
+			return errMismatch
+		}
+		if rel != "." {
+			if info.Size() != want.size || !info.ModTime().Equal(want.mtime) || workspacegit.ChangeTime(stat) != want.ctime {
+				return errMismatch
+			}
+		}
+		return nil
+	})
+	return err == nil && idx == len(stamps)
 }
 
 func publicationFile(root, slug, name string) (string, error) {
@@ -241,6 +337,27 @@ type publication struct {
 	current   func(context.Context) error
 	prelaunch bool
 	retired   map[string]string
+	digests   map[directoryKey]cachedTreeDigest
+}
+
+func (tx *publication) treeDigest(ctx context.Context, dir string) (string, error) {
+	key, err := dirKey(tx.root, dir)
+	if err == nil && key.Inode != 0 && tx.digests != nil {
+		if cached, ok := tx.digests[key]; ok && treeStampsMatch(ctx, tx.root, dir, cached.stamps) {
+			return cached.digest, nil
+		}
+	}
+	digest, stamps, err := treeDigestSnapshot(ctx, tx.root, dir)
+	if err != nil {
+		return "", err
+	}
+	if key.Inode != 0 && len(stamps) > 0 {
+		if tx.digests == nil {
+			tx.digests = make(map[directoryKey]cachedTreeDigest)
+		}
+		tx.digests[key] = cachedTreeDigest{digest: digest, stamps: stamps}
+	}
+	return digest, nil
 }
 
 // The isolated boot sequence initializes the configured roster's agent
@@ -288,7 +405,7 @@ func (tx *publication) checkPreviousAgents(ctx context.Context) error {
 		return err
 	}
 	for rel, digest := range tx.retired {
-		actual, err := treeDigest(ctx, tx.root, filepath.Join(tx.dir, "previous", rel))
+		actual, err := tx.treeDigest(ctx, filepath.Join(tx.dir, "previous", rel))
 		if err != nil || actual != digest {
 			return errRefuseStage
 		}
@@ -304,7 +421,7 @@ func (tx *publication) checkPreviousAgents(ctx context.Context) error {
 				if tx.Retained == nil || err != nil || key != move.Before {
 					return errRefuseStage
 				}
-				digest, err := treeDigest(ctx, tx.root, path)
+				digest, err := tx.treeDigest(ctx, path)
 				if err != nil || digest != move.RetainedDigest {
 					return errRefuseStage
 				}
@@ -375,7 +492,7 @@ func (m *MigrationHTTPState) newPublication(ctx context.Context, scope transferS
 		}
 		if i > 1 && before.Inode != 0 && m.bootstrapAgent(ctx, claim, rel) != nil {
 			if !HasMountedMarker(filepath.Join(root, "customers"), scope.slug) && tx.returningAgent(claim, rel, before) {
-				sum, err := treeDigest(ctx, root, filepath.Join(root, rel))
+				sum, err := tx.treeDigest(ctx, filepath.Join(root, rel))
 				if err != nil || sum != tx.retired[rel] {
 					return nil, errRefuseStage
 				}

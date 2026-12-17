@@ -591,9 +591,6 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 			return err
 		}
 	}
-	if err := d.tx.checkPreviousAgents(ctx); err != nil {
-		return err
-	}
 	if err := d.tx.finishFiles(ctx); err != nil {
 		return err
 	}

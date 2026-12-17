@@ -2,9 +2,12 @@ package provisioner
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -217,5 +220,136 @@ func TestFreshRestoreRefusesPendingProjectCheckouts(t *testing.T) {
 	err = l.restoreCommittedWorkspace(context.Background(), snap, commits, func() error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "project checkouts pending: broken") {
 		t.Fatalf("a fresh restore with a pending project checkout must refuse, got %v", err)
+	}
+}
+
+func TestRestoreCallsVerifyAndRepairIndexBoundedPerRepoAndParallelizesMultiRepo(t *testing.T) {
+	srv, git, fixture, _ := checkoutFixture(t)
+	orgDir := filepath.Join(filepath.Dir(fixture), "alice")
+	projectSlugs := []string{"alpha", "beta", "gamma", "delta"}
+	projectFixtures := make(map[string]string, len(projectSlugs))
+	for _, slug := range projectSlugs {
+		repoName := "proj-" + slug
+		bare := filepath.Join(orgDir, repoName+".git")
+		git(orgDir, "init", "-q", "--bare", "-b", "main", bare)
+		work := filepath.Join(t.TempDir(), slug)
+		git(orgDir, "init", "-q", "-b", "main", work)
+		if err := os.WriteFile(filepath.Join(work, "README.md"), []byte("v1-"+slug+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		git(work, "add", ".")
+		git(work, "-c", "user.email=fixture@example.com", "-c", "user.name=Fixture", "commit", "-qm", "v1")
+		git(work, "push", "-q", bare, "main")
+		git(bare, "update-server-info")
+		projectFixtures[slug] = work
+	}
+
+	lookup := func(k string) string {
+		if k == "GITEA_URL" {
+			return srv.URL
+		}
+		return ""
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logged []string
+	l := &LifecycleService{
+		OpenClawDir:  dir,
+		CustomersDir: filepath.Join(dir, "customers"),
+		LookupEnv:    lookup,
+		Gitea:        giteabroker.NewClient(giteabroker.ClientOptions{LookupEnv: lookup}),
+		GatewayID:    "gw-fixture",
+		Runtime:      NewRuntimeTracker(),
+		Log:          func(line string) { logged = append(logged, line) },
+	}
+	l.Gitea.SeedHTTPToken("alice", &giteabroker.HTTPToken{AuthorizationHeader: "Basic fixture", RemoteBaseURL: srv.URL, ExpiresAt: float64(time.Now().Add(time.Hour).UnixMilli())})
+
+	fenced := true
+	projects := make([]BrokerProjectRestore, 0, len(projectSlugs))
+	commits := map[string]string{"workspace": git(fixture, "rev-parse", "HEAD")}
+	for _, slug := range projectSlugs {
+		repoName := "proj-" + slug
+		projects = append(projects, BrokerProjectRestore{ProjectSlug: slug, GiteaRepoName: repoName})
+		commits[repoName] = git(projectFixtures[slug], "rev-parse", "HEAD")
+	}
+	snap := &BrokerUserSnapshot{
+		Slug:                  "alice",
+		UID:                   "uid",
+		GatewayID:             l.GatewayID,
+		RepoURL:               srv.URL,
+		RuntimeMutationFenced: &fenced,
+		ProjectCheckoutScope:  "workspace-and-projects",
+		Projects:              projects,
+		RestoreAuthority:      &RestoreAuthority{UID: "uid", GatewayID: l.GatewayID, Slug: "alice", MigrationID: "migration", FreshRuntimeStores: true, Phase: "dispatched"},
+	}
+
+	ctx := context.Background()
+	pending, err := l.ensureWorkspaceCheckouts(ctx, snap)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("ensureWorkspaceCheckouts failed: pending=%v err=%v", pending, err)
+	}
+
+	var mu sync.Mutex
+	verifyCounts := map[string]int{}
+	prevHook := restoreVerifyIndexHook
+	restoreVerifyIndexHook = func(workTree string) {
+		mu.Lock()
+		verifyCounts[workTree]++
+		mu.Unlock()
+	}
+	t.Cleanup(func() { restoreVerifyIndexHook = prevHook })
+
+	if err := l.restoreCommittedWorkspace(ctx, snap, commits, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(verifyCounts) != 5 {
+		t.Fatalf("expected 5 repos verified, got %d: %v", len(verifyCounts), verifyCounts)
+	}
+	for tree, count := range verifyCounts {
+		if count != 1 {
+			t.Fatalf("unchanged repo %s ran VerifyAndRepairIndex %d times, want 1", tree, count)
+		}
+	}
+
+	clear(verifyCounts)
+	nextCommits := map[string]string{"workspace": commits["workspace"]}
+	for _, slug := range projectSlugs {
+		repoName := "proj-" + slug
+		checkoutDir := filepath.Join(l.CustomersDir, "alice", "projects", slug)
+		next := git(checkoutDir, "-c", "user.email=fixture@example.com", "-c", "user.name=Fixture", "commit-tree", "-p", "HEAD", "-m", fmt.Sprintf("next-%s", slug), "HEAD^{tree}")
+		git(checkoutDir, "update-ref", "refs/remotes/origin/main", next)
+		nextCommits[repoName] = next
+	}
+	if err := l.restoreCommittedWorkspace(ctx, snap, nextCommits, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for _, slug := range projectSlugs {
+		checkoutDir := filepath.Join(l.CustomersDir, "alice", "projects", slug)
+		if got := verifyCounts[checkoutDir]; got != 2 {
+			t.Fatalf("advancing repo %s ran VerifyAndRepairIndex %d times, want 2", slug, got)
+		}
+		if head := git(checkoutDir, "rev-parse", "HEAD"); head != nextCommits["proj-"+slug] {
+			t.Fatalf("repo %s HEAD = %s, want %s", slug, head, nextCommits["proj-"+slug])
+		}
+	}
+
+	dirtyFile := filepath.Join(l.CustomersDir, "alice", "projects", "gamma", "README.md")
+	if err := os.WriteFile(dirtyFile, []byte("dirty\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.restoreCommittedWorkspace(ctx, snap, nextCommits, func() error { return nil }); err != errRestoreDrift {
+		t.Fatalf("expected errRestoreDrift for dirty parallel project repo, got %v", err)
+	}
+
+	snapWithMissing := *snap
+	snapWithMissing.Projects = append(slices.Clone(projects),
+		BrokerProjectRestore{ProjectSlug: "zeta", GiteaRepoName: "missing-zeta"},
+		BrokerProjectRestore{ProjectSlug: "aardvark", GiteaRepoName: "missing-aardvark"},
+	)
+	pending, err = l.ensureWorkspaceCheckouts(ctx, &snapWithMissing)
+	if err != nil || !slices.Equal(pending, []string{"aardvark", "zeta"}) {
+		t.Fatalf("expected sorted pending [aardvark zeta], got pending=%v err=%v", pending, err)
 	}
 }

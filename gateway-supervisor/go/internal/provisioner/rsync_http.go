@@ -26,6 +26,8 @@ type transferRequest struct {
 type rsyncImportSession struct {
 	transferScope
 	attemptID, dir, stage string
+	basisSeeded           bool
+	seeded                []seededFile
 	listener              *transferListener
 	finalClaim            *transferClaim
 	surge                 *configuredSurge
@@ -37,7 +39,11 @@ func (s *rsyncImportSession) close() {
 		s.cleanup.Stop()
 	}
 	s.listener.stop()
+	s.restoreMutatedSeedLinks()
 	_ = os.RemoveAll(s.dir)
+	if s.stage != "" && filepath.Dir(s.stage) != s.dir {
+		_ = os.RemoveAll(s.stage)
+	}
 }
 
 func (m *MigrationHTTPState) transferRequest(w http.ResponseWriter, r *http.Request, gw, phase string) (transferRequest, bool) {
@@ -203,7 +209,7 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 		return
 	}
 	l := m.receiving.listener
-	writeJSON(w, 200, map[string]any{"migrationId": p.migration, "slug": p.slug, "imported": true, "module": "state", "certificatePem": l.cert, "host": l.addr.Addr().String(), "port": l.addr.Port()})
+	writeJSON(w, 200, map[string]any{"migrationId": p.migration, "slug": p.slug, "imported": true, "module": "state", "certificatePem": l.cert, "host": l.addr.Addr().String(), "port": l.addr.Port(), "basisSeeded": m.receiving.basisSeeded})
 }
 
 func (m *MigrationHTTPState) startReceive(p transferRequest, bind netip.AddrPort, source netip.Addr) error {
@@ -212,16 +218,28 @@ func (m *MigrationHTTPState) startReceive(p transferRequest, bind netip.AddrPort
 		return err
 	}
 	stage := filepath.Join(tmp, "stage")
-	if err = os.Mkdir(stage, 0700); err != nil {
-		_ = os.RemoveAll(tmp)
-		return err
+	var seeded []seededFile
+	basisSeeded := false
+	if p.mode == "final" && !m.configuredSurgeRequest(p) {
+		if s, links, ok := m.seedFinalStage(p.transferScope); ok {
+			stage, seeded, basisSeeded = s, links, true
+		}
+	}
+	if !basisSeeded {
+		if err = os.Mkdir(stage, 0700); err != nil {
+			_ = os.RemoveAll(tmp)
+			return err
+		}
 	}
 	listener, err := openTransfer(tmp, stage, bind, source, p.credentials())
 	if err != nil {
 		_ = os.RemoveAll(tmp)
+		if basisSeeded {
+			_ = os.RemoveAll(stage)
+		}
 		return err
 	}
-	session := &rsyncImportSession{transferScope: p.transferScope, attemptID: p.attemptID, dir: tmp, stage: stage, listener: listener}
+	session := &rsyncImportSession{transferScope: p.transferScope, attemptID: p.attemptID, dir: tmp, stage: stage, basisSeeded: basisSeeded, seeded: seeded, listener: listener}
 	m.receiving = session
 	session.cleanup = time.AfterFunc(migrationTransferTimeout+time.Minute, func() {
 		m.transferMu.Lock()
@@ -357,6 +375,10 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 				return
 			}
 			p.reply(w, true)
+			return
+		}
+		if err := s.detachMutatedSeedLinks(); err != nil {
+			failedImport(w, err)
 			return
 		}
 		if err := m.finishShared(r.Context(), p, s); err != nil {

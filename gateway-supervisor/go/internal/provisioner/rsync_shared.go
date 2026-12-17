@@ -185,6 +185,14 @@ func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transfe
 	return nil
 }
 
+func copySharedSourceArgs(rulesFile, stage string) []string {
+	opts := sourcetransferstage.RsyncLocalCopyOptions()
+	return append(opts, "--no-owner", "--no-group", "--no-devices", "--no-specials", "--no-links",
+		"--exclude=.octogee-snapshot", "--exclude=.octogee-codex-snapshots", "--exclude=/*/*/.system/.mounted",
+		"--exclude=/*/*/.system/.migrating-in", "--exclude=/*/*/.mounted", "--exclude=/*/*/.migrating-in.json",
+		"--recursive", "--from0", "--files-from=-", "--filter=merge "+rulesFile, "--", "./", stage+"/")
+}
+
 // Overlay regular files on the detached snapshot tree without deleting it.
 // The outgoing final rsync still uses checksums and deletion at its peer.
 func copySharedSources(ctx context.Context, stage string, sources []sourcetransferstage.TransferSource) error {
@@ -204,11 +212,7 @@ func copySharedSources(ctx context.Context, stage string, sources []sourcetransf
 	if err := errors.Join(err, tmp.Close()); err != nil {
 		return err
 	}
-	opts := sourcetransferstage.RsyncTransferOptions("pre")
-	opts = append(opts, "--no-owner", "--no-group", "--no-devices", "--no-specials", "--no-links",
-		"--exclude=.octogee-snapshot", "--exclude=.octogee-codex-snapshots", "--exclude=/*/*/.system/.mounted",
-		"--exclude=/*/*/.system/.migrating-in", "--exclude=/*/*/.mounted", "--exclude=/*/*/.migrating-in.json",
-		"--recursive", "--from0", "--files-from=-", "--filter=merge "+tmp.Name(), "--", "./", stage+"/")
+	opts := copySharedSourceArgs(tmp.Name(), stage)
 	cmd := rsyncCommand(ctx, opts...)
 	cmd.Dir = root
 	cmd.Stdin = strings.NewReader(list)

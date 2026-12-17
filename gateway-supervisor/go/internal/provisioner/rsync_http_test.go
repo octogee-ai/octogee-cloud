@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -294,4 +295,217 @@ func signedTransferRequest(t *testing.T, key ed25519.PrivateKey, id, op string, 
 	}
 	path := "/" + op + "/" + id
 	return string(raw), path, SignFleetHTTPRequest(key, FleetHTTPRequest{Method: "POST", Path: path, JobID: GatewayScopedJobID(body["migrationId"].(string), id), RawBody: string(raw)}, time.Now().UnixMilli())
+}
+
+func TestCopySharedSourceArgsUsesWholeFileWithoutCompression(t *testing.T) {
+	args := copySharedSourceArgs("/tmp/rules", "/tmp/stage")
+	for _, required := range []string{
+		"--whole-file", "--no-owner", "--no-group", "--no-devices", "--no-specials", "--no-links",
+		"--exclude=.octogee-snapshot", "--exclude=.octogee-codex-snapshots", "--exclude=/*/*/.system/.mounted",
+		"--exclude=/*/*/.system/.migrating-in", "--exclude=/*/*/.mounted", "--exclude=/*/*/.migrating-in.json",
+		"--recursive", "--from0", "--files-from=-", "--filter=merge /tmp/rules",
+	} {
+		if !slices.Contains(args, required) {
+			t.Fatalf("missing required flag %q in %v", required, args)
+		}
+	}
+	for _, forbidden := range []string{"--compress", "--compress-choice=zstd", "--checksum", "--inplace"} {
+		if slices.Contains(args, forbidden) {
+			t.Fatalf("unexpected flag %q in %v", forbidden, args)
+		}
+	}
+}
+
+func TestFinalStageReusesVerifiedPreCopyHardlinksAndPreservesSourceOnMutation(t *testing.T) {
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(base, rel, body string, mode os.FileMode) {
+		t.Helper()
+		full := filepath.Join(base, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(root, "customers/alice/unchanged.bin", strings.Repeat("u", 4096), 0600)
+	write(root, "customers/alice/modified.txt", "before", 0600)
+	write(root, "customers/alice/chmod-only.sh", "#!/bin/sh\necho hi\n", 0600)
+	write(root, "customers/alice/deleted.txt", "gone", 0600)
+	write(root, "git-metadata/alice/HEAD", "ref: refs/heads/main\n", 0600)
+	if err := WriteMigratingInPin(filepath.Join(root, "customers"), "alice", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &MigrationHTTPState{
+		GatewayID:   "dst",
+		OpenClawDir: root,
+		LookupEnv: func(k string) string {
+			if k == "POD_UID" {
+				return "pod-1"
+			}
+			return ""
+		},
+	}
+	preScope := transferScope{"mig-1", "alice", "pre"}
+	proof, err := m.preCopyReceipt(ctx, root, preScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preFile, err := publicationFile(root, "alice", "pre.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeReceipt(preFile, proof); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, ok := m.seedFinalStage(transferScope{"mig-other", "alice", "final"}); ok {
+		t.Fatal("seeded final stage from mismatched migration receipt")
+	}
+
+	stage, seeded, ok := m.seedFinalStage(transferScope{"mig-1", "alice", "final"})
+	if !ok {
+		t.Fatal("expected verified pre-copy to seed final stage")
+	}
+	defer os.RemoveAll(stage)
+
+	if _, err := os.Lstat(filepath.Join(stage, "customers/alice", MigratingInPinFile)); !os.IsNotExist(err) {
+		t.Fatalf("runtime marker leaked into seeded final stage: %v", err)
+	}
+	for _, rel := range []string{"customers/alice/unchanged.bin", "customers/alice/modified.txt", "customers/alice/chmod-only.sh", "git-metadata/alice/HEAD"} {
+		srcInfo, err := os.Lstat(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dstInfo, err := os.Lstat(filepath.Join(stage, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(srcInfo, dstInfo) {
+			t.Fatalf("%s was copied instead of hardlinked into stage", rel)
+		}
+	}
+
+	if _, err := os.Stat(rsyncBin); err == nil {
+		srcTree, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(srcTree, "customers/alice/unchanged.bin", strings.Repeat("u", 4096), 0600)
+		if info, err := os.Lstat(filepath.Join(root, "customers/alice/unchanged.bin")); err == nil {
+			_ = os.Chtimes(filepath.Join(srcTree, "customers/alice/unchanged.bin"), info.ModTime(), info.ModTime())
+		}
+		write(srcTree, "customers/alice/modified.txt", "after-final-update", 0600)
+		write(srcTree, "customers/alice/chmod-only.sh", "#!/bin/sh\necho hi\n", 0755)
+		write(srcTree, "git-metadata/alice/HEAD", "ref: refs/heads/main\n", 0600)
+		if info, err := os.Lstat(filepath.Join(root, "git-metadata/alice/HEAD")); err == nil {
+			_ = os.Chtimes(filepath.Join(srcTree, "git-metadata/alice/HEAD"), info.ModTime(), info.ModTime())
+		}
+		cmd := rsyncCommand(ctx, "-a", "--relative", "--delete-delay", "--checksum", "--", "./customers/alice", "./git-metadata/alice", stage+"/")
+		cmd.Dir = srcTree
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("rsync final delta failed: %v: %s", err, out)
+		}
+		if err := os.Chmod(filepath.Join(stage, "customers/alice/chmod-only.sh"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		tmpMod := filepath.Join(stage, "customers/alice/.modified.tmp")
+		if err := os.WriteFile(tmpMod, []byte("after-final-update"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmpMod, filepath.Join(stage, "customers/alice/modified.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(stage, "customers/alice/deleted.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(stage, "customers/alice/chmod-only.sh"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sess := &rsyncImportSession{stage: stage, basisSeeded: true, seeded: seeded}
+	if err := sess.detachMutatedSeedLinks(); err != nil {
+		t.Fatal(err)
+	}
+
+	srcUnchanged, _ := os.Lstat(filepath.Join(root, "customers/alice/unchanged.bin"))
+	dstUnchanged, _ := os.Lstat(filepath.Join(stage, "customers/alice/unchanged.bin"))
+	if !os.SameFile(srcUnchanged, dstUnchanged) {
+		t.Fatal("unchanged file lost hardlink reuse during mode=final delta")
+	}
+	if got, err := os.ReadFile(filepath.Join(stage, "customers/alice/modified.txt")); err != nil || string(got) != "after-final-update" {
+		t.Fatalf("final modified file = %q %v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, "customers/alice/modified.txt")); err != nil || string(got) != "before" {
+		t.Fatalf("pre-copy modified file mutated = %q %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(stage, "customers/alice/deleted.txt")); !os.IsNotExist(err) {
+		t.Fatalf("deleted file survived in final stage: %v", err)
+	}
+	if dstChmod, err := os.Lstat(filepath.Join(stage, "customers/alice/chmod-only.sh")); err != nil || dstChmod.Mode().Perm() != 0755 {
+		t.Fatalf("final chmod-only file mode = %v %v", dstChmod, err)
+	}
+	if srcChmod, err := os.Lstat(filepath.Join(root, "customers/alice/chmod-only.sh")); err != nil || srcChmod.Mode().Perm() != 0600 {
+		t.Fatalf("pre-copy chmod-only file mode mutated = %v %v", srcChmod, err)
+	}
+	afterProof, err := m.preCopyReceipt(ctx, root, preScope)
+	if err != nil || afterProof != proof {
+		t.Fatalf("pre-copy receipt drifted after final delta: got %+v want %+v err=%v", afterProof, proof, err)
+	}
+
+	if err := os.Symlink("/etc/passwd", filepath.Join(root, "customers/alice/evil-link")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := m.seedFinalStage(transferScope{"mig-1", "alice", "final"}); ok {
+		t.Fatal("seeded final stage despite symlink in pre-copy tree")
+	}
+	if err := os.Remove(filepath.Join(root, "customers/alice/evil-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(preFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := clearMigratingInPin(filepath.Join(root, "customers"), "alice"); err != nil {
+		t.Fatal(err)
+	}
+	retained, err := checkoutTrees(ctx, root, root, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	incomingFile, err := publicationFile(root, "alice", "incoming.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeReceipt(incomingFile, incomingReceipt{
+		Migration: "mig-retained",
+		Gateway:   "dst",
+		Pod:       "pod-1",
+		Slug:      "alice",
+		Retained:  &retained,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	retainedStage, _, ok := m.seedFinalStage(transferScope{"mig-retained", "alice", "final"})
+	if !ok {
+		t.Fatal("expected verified retained checkout to seed final stage")
+	}
+	defer os.RemoveAll(retainedStage)
+	srcInfo, err := os.Lstat(filepath.Join(root, "customers/alice/unchanged.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstInfo, err := os.Lstat(filepath.Join(retainedStage, "customers/alice/unchanged.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(srcInfo, dstInfo) {
+		t.Fatal("retained checkout file was not hardlinked into final stage")
+	}
 }
