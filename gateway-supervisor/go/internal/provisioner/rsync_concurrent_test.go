@@ -330,12 +330,21 @@ func TestConcurrentMultiSlugSharedImportsOverlapOnSinglePort(t *testing.T) {
 	defer to.closeAllReceiving()
 
 	for _, slug := range slugs {
-		p := filepath.Join(src, "customers", slug, "note.txt")
-		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte("payload-"+slug), 0600); err != nil {
-			t.Fatal(err)
+		for _, rel := range []string{
+			filepath.Join("customers", slug, "note.txt"),
+			filepath.Join("agents", "octogee-"+slug+"-coach", "openclaw-agent.sqlite"),
+		} {
+			p := filepath.Join(src, rel)
+			if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+				t.Fatal(err)
+			}
+			content := "payload-" + slug
+			if strings.HasSuffix(rel, ".sqlite") {
+				content = "fixture"
+			}
+			if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 
