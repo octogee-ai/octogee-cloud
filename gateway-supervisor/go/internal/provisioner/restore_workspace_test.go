@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -339,9 +340,33 @@ func TestRestoreCallsVerifyAndRepairIndexBoundedPerRepoAndParallelizesMultiRepo(
 	if err := os.WriteFile(dirtyFile, []byte("dirty\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stallDir := t.TempDir()
+	stalled := filepath.Join(stallDir, "stalled")
+	stallingGit := fmt.Sprintf("#!/bin/sh\ncase \"$*\" in *'%s'*) : > '%s'; exec sleep 30 ;; esac\nexec '%s' \"$@\"\n", l.metadataPath("alice", "alpha"), stalled, realGit)
+	if err := os.WriteFile(filepath.Join(stallDir, "git"), []byte(stallingGit), 0700); err != nil {
+		t.Fatal(err)
+	}
+	originalPath := os.Getenv("PATH")
+	t.Setenv("PATH", stallDir+string(os.PathListSeparator)+originalPath)
+	restoreVerifyIndexHook = func(workTree string) {
+		if workTree != filepath.Dir(dirtyFile) {
+			return
+		}
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			if _, err := os.Stat(stalled); err == nil {
+				return
+			}
+		}
+		t.Error("alpha restore never reached git")
+	}
 	if err := l.restoreCommittedWorkspace(ctx, snap, nextCommits, func() error { return nil }); err != errRestoreDrift {
 		t.Fatalf("expected errRestoreDrift for dirty parallel project repo, got %v", err)
 	}
+	t.Setenv("PATH", originalPath)
 
 	snapWithMissing := *snap
 	snapWithMissing.Projects = append(slices.Clone(projects),
