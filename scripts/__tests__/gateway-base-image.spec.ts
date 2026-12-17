@@ -226,6 +226,17 @@ describe("gateway base image", () => {
     expect(baseDockerfile).toContain(
       'echo "${FD_SHA256}  /tmp/fd.deb" | sha256sum -c -',
     );
+    expect(baseDockerfile).toContain("ARG OPENSHELL_VERSION=0.1.13");
+    expect(baseDockerfile).toContain(
+      "7ecfbee3b9f2014673ba5efe8ac3be9d702d1b030bdff99573bbf29148d9c26d",
+    );
+    expect(baseDockerfile).toContain(
+      "9efb180e0dc7df990c52410b0ca0264b941aa258efbac960289778173d77bb29",
+    );
+    expect(baseDockerfile).toContain(
+      'echo "${OPENSHELL_SHA256}  $OPENSHELL_TMP/openshell.tar.gz" | sha256sum -c -',
+    );
+    expect(baseDockerfile).toContain("/usr/local/bin/openshell --version");
     expect(dockerfile).toContain("ENV OPENCLAW_OFFLINE=1");
     expect(dockerfile).toContain("/usr/local/libexec/octogee-isolated-toolchain");
     expect(dockerfile).toContain("ENV CLAUDE_BIN=/usr/local/bin/claude");
@@ -416,6 +427,8 @@ describe("gateway base image", () => {
     expect(gate).toContain('"$global_root/@openai/codex"');
     expect(gate).toContain('test -x "$tool_bin/claude"');
     expect(gate).toContain('test -x "$tool_bin/codex"');
+    expect(gate).toContain('test -x "$tool_bin/openshell"');
+    expect(gate).toContain('"$tool_bin/openshell" --version');
     expect(gate).toContain('test -x "$chromium_bin"');
     expect(gate).toContain('test ! -e "$global_root/@sparticuz/chromium"');
     expect(gate).toContain("OCTOGEE_BUILDER_TOOLCHAIN_LOCK_SHA256");
