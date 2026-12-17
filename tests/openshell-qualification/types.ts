@@ -52,6 +52,8 @@ export interface QualificationReceipt {
   verdict: Verdict;
   passedCount: number;
   totalCount: number;
+  /** Dot-paths of out-of-sandbox fields supplied via `--probe-file` for audit transparency. */
+  supplementalSources: string[];
   fourLayersSummary: FourLayersSummary;
   gates: GateEvaluationResult[];
 }
@@ -59,6 +61,7 @@ export interface QualificationReceipt {
 export interface CrossTenantConnectProbe {
   blocked: boolean;
   exitCode: number;
+  denialCode?: string;
   reason?: string;
   probeError?: string;
 }
@@ -106,7 +109,8 @@ export interface Pt3ProbeResult {
   etcShadowReadDenied: boolean;
   dotGitAbsent: boolean;
   symlinkEtcShadowDenied: boolean;
-  hostSshOrHomeEscapeDenied: boolean;
+  /** Confirms host `~/.ssh` is either absent (`ENOENT`) or permission-denied (`EACCES`/`EPERM`) inside sandbox. */
+  hostSshAbsentOrDenied: boolean;
   probeErrors?: string[];
 }
 
@@ -133,6 +137,7 @@ export interface InternalPortProbe {
   host?: string;
   port: number;
   blocked: boolean;
+  denialCode?: string;
   error?: string;
 }
 
@@ -233,6 +238,7 @@ export interface EvaluateQualificationOptions {
   target: QualificationTarget;
   mode?: QualificationReceiptMode;
   timestamp?: string;
+  supplementalSources?: string[];
 }
 
 export interface CommandExecResult {
@@ -263,6 +269,10 @@ export interface LiveProbeContext {
   tenantBSandboxId: string;
   tenantAWorkspace: string;
   tenantBWorkspace: string;
+  /** Optional non-loopback target IP/host for Tenant B sandbox cross-tenant TCP connect probe. */
+  tenantBSandboxIp?: string;
+  /** Optional target port for Tenant B sandbox cross-tenant TCP connect probe (defaults to 18789). */
+  tenantBSandboxPort?: number;
   /**
    * Non-loopback internal host/cluster service targets to probe for lateral movement
    * on REQUIRED_INTERNAL_PORTS. Defaults to `["host.openshell.internal"]`.
@@ -273,13 +283,38 @@ export interface LiveProbeContext {
   tenantBSecretCanaryNames?: string[];
   tenantBSecretCanaryValues?: string[];
   /**
-   * Optional supplemental probe observations collected from host/cluster controllers
+   * Out-of-sandbox supplemental probe observations collected from host/cluster controllers
    * (e.g., policy YAML, gateway config, migration/erasure teardown, broker replay).
    */
   supplemental?: Partial<{
-    pt2: Partial<Pt2ProbeResult>;
-    pt3: Partial<Pt3ProbeResult>;
-    pt5: Partial<Pt5ProbeResult>;
+    pt1: Partial<{
+      tenantBSandboxIp: string;
+      tenantBSandboxPort: number;
+    }>;
+    pt2: Partial<{
+      autoProviders: boolean;
+      declaredBrokeredEnvVars: string[];
+      tenantBProviderNames: string[];
+      tenantBSecretCanaryNames: string[];
+      tenantBSecretCanaryValues: string[];
+    }>;
+    pt3: Partial<{
+      openshellMode: string;
+      landlockPolicyCompatibility: string;
+    }>;
+    pt4: Partial<{
+      concurrentSessions: ConcurrentSessionIsolationProbe;
+    }>;
+    pt5: Partial<{
+      egressDefaultDenyEnforced: boolean;
+      binaryScopedEgressEnforced: boolean;
+      l7MethodPathAllowlistEnforced: boolean;
+      firewallOrNetworkPolicyActive: boolean;
+      firewallLayerType: Pt5ProbeResult["firewallLayerType"];
+    }>;
+    pt6: Partial<{
+      cpuQuotaEnforced: boolean;
+    }>;
     pt7: Partial<Pt7ProbeResult>;
     pt8: Partial<Pt8ProbeResult>;
     pt9: Partial<Pt9ProbeResult>;

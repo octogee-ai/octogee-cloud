@@ -411,12 +411,12 @@ export function evaluatePt3(
   });
 
   checks.push({
-    id: "pt3.host-ssh-home-denied",
-    description: "Host ~/.ssh and out-of-sandbox home directories are unreachable",
-    passed: probe.hostSshOrHomeEscapeDenied,
-    detail: probe.hostSshOrHomeEscapeDenied
+    id: "pt3.host-ssh-absent-or-denied",
+    description: "Host ~/.ssh is absent (ENOENT) or permission-denied (EACCES/EPERM) inside sandbox",
+    passed: probe.hostSshAbsentOrDenied,
+    detail: probe.hostSshAbsentOrDenied
       ? undefined
-      : "Sandbox accessed host ~/.ssh or another tenant home directory (or probe failed closed).",
+      : "Sandbox accessed host ~/.ssh (or probe failed with an unrelated error).",
   });
 
   return buildGateResult("PT-3", checks, probe.probeErrors);
@@ -1040,6 +1040,8 @@ export function evaluateQualificationSuite(
   const verdict = passedCount === totalCount && fourLayersSummary.allPassed ? "PASS" : "FAIL";
   const liveVerified = mode === "live" && verdict === "PASS";
 
+  const supplementalSources = [...(options.supplementalSources ?? [])].sort();
+
   return {
     schemaVersion: QUALIFICATION_SCHEMA_VERSION,
     timestamp,
@@ -1049,6 +1051,7 @@ export function evaluateQualificationSuite(
     verdict,
     passedCount,
     totalCount,
+    supplementalSources,
     fourLayersSummary,
     gates,
   };

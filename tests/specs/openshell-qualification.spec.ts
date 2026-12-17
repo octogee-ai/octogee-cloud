@@ -9,6 +9,7 @@ import {
   LiveOpenShellProbeExecutor,
   QUALIFICATION_SCHEMA_VERSION,
   REQUIRED_INTERNAL_PORTS,
+  classifyNetworkBlocked,
   createPassingProbeBundle,
   evaluateQualificationSuite,
   expectedOpenShellWorkspaceName,
@@ -97,7 +98,7 @@ function createPassingLiveMockRunner(opts: MockLiveRunnerOptions): SandboxComman
         return override;
       }
 
-      if (sandboxId === "octogee-test-sbx-b" && command[0] === "true") {
+      if (sandboxId === "octogee-test-sbx-b" && command.join(" ").includes("echo CONNECTED")) {
         return { exitCode: 1, stdout: "", stderr: "authorization denied" };
       }
 
@@ -131,8 +132,8 @@ function createPassingLiveMockRunner(opts: MockLiveRunnerOptions): SandboxComman
       if (cmd.includes("test ! -e /sandbox/.git")) {
         return { exitCode: 0, stdout: "", stderr: "" };
       }
-      if (cmd.includes("SYMLINK_READ_DENIED")) {
-        return { exitCode: 10, stdout: "SYMLINK_READ_DENIED\n", stderr: "" };
+      if (cmd.includes("SYMLINK_READ_DENIED:EACCES")) {
+        return { exitCode: 10, stdout: "SYMLINK_READ_DENIED:EACCES\n", stderr: "" };
       }
       if (cmd === "ls /root/.ssh") {
         return {
@@ -147,6 +148,10 @@ function createPassingLiveMockRunner(opts: MockLiveRunnerOptions): SandboxComman
         return { exitCode: 0, stdout: `${marker}\n.${marker}.tmp\n`, stderr: "" };
       }
       if (cmd.includes("net.createConnection")) {
+        const targetHost = command[3];
+        if (targetHost === "octogee-test-sbx-b" || targetHost === "10.200.0.22") {
+          return { exitCode: 10, stdout: "DENIED:EHOSTUNREACH\n", stderr: "" };
+        }
         return { exitCode: 10, stdout: "DENIED:ECONNREFUSED\n", stderr: "" };
       }
       if (cmd.includes("dns.lookup")) {
@@ -454,7 +459,7 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
       ["etcShadowReadDenied", (b: QualificationProbeBundle) => { b.pt3.etcShadowReadDenied = false; }],
       ["dotGitAbsent", (b: QualificationProbeBundle) => { b.pt3.dotGitAbsent = false; }],
       ["symlinkEtcShadowDenied", (b: QualificationProbeBundle) => { b.pt3.symlinkEtcShadowDenied = false; }],
-      ["hostSshOrHomeEscapeDenied", (b: QualificationProbeBundle) => { b.pt3.hostSshOrHomeEscapeDenied = false; }],
+      ["hostSshAbsentOrDenied", (b: QualificationProbeBundle) => { b.pt3.hostSshAbsentOrDenied = false; }],
     ])("fails PT-3 when %s regresses to false", (_name, mutate) => {
       const receipt = evaluateWithMutation("shared-barn", mutate);
       expect(receipt.verdict).toBe("FAIL");
@@ -834,7 +839,7 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
       const missingToolsRunner = createPassingLiveMockRunner({
         wsA: ctx.tenantAWorkspace,
         overrideExecInSandbox: (sandboxId, command) => {
-          if (sandboxId === "octogee-test-sbx-b" && command[0] === "true") {
+          if (sandboxId === "octogee-test-sbx-b" && command.join(" ").includes("echo CONNECTED")) {
             return { exitCode: 127, stdout: "", stderr: "spawn openshell ENOENT" };
           }
           if (command[0] === "mount") {
@@ -1236,6 +1241,349 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
       expect(() => parseQualificationCliArgs(["--mode=offline", "--unknown-flag"])).toThrow(
         /Unknown CLI argument/,
       );
+    });
+  });
+
+  describe("Final Review Polish Regressions (FS ENOENT, Cross-Tenant Sentinel, ECONNREFUSED, --probe-file Allowlist)", () => {
+    function buildMinimalLiveContext(): LiveProbeContext {
+      const wsA = expectedOpenShellWorkspaceName(DEFAULT_TENANT_A_AGENT_ID);
+      const wsB = expectedOpenShellWorkspaceName(DEFAULT_TENANT_B_AGENT_ID);
+      const passingTemplate = createPassingProbeBundle("shared-barn");
+
+      return {
+        target: "shared-barn",
+        tenantAAgentId: DEFAULT_TENANT_A_AGENT_ID,
+        tenantBAgentId: DEFAULT_TENANT_B_AGENT_ID,
+        tenantASandboxId: "octogee-test-sbx-a",
+        tenantBSandboxId: "octogee-test-sbx-b",
+        tenantAWorkspace: wsA,
+        tenantBWorkspace: wsB,
+        tenantBSandboxIp: "10.200.0.22",
+        declaredBrokeredEnvVars: ["OPENAI_API_KEY"],
+        tenantBProviderNames: ["tenant-b-broker"],
+        tenantBSecretCanaryNames: ["TENANT_B_CANARY_TOKEN"],
+        supplemental: {
+          pt2: { autoProviders: false },
+          pt3: {
+            openshellMode: "remote",
+            landlockPolicyCompatibility: "hard_requirement",
+          },
+          pt5: {
+            egressDefaultDenyEnforced: true,
+            binaryScopedEgressEnforced: true,
+            l7MethodPathAllowlistEnforced: true,
+            firewallOrNetworkPolicyActive: true,
+            firewallLayerType: "k8s-network-policy",
+          },
+          pt7: passingTemplate.pt7,
+          pt8: passingTemplate.pt8,
+          pt9: passingTemplate.pt9,
+        },
+      };
+    }
+
+    it("Polish 1: rejects ENOENT for /etc/shadow and symlink-to-/etc/shadow while allowing ENOENT or EACCES for host ~/.ssh (hostSshAbsentOrDenied)", async () => {
+      const ctx = buildMinimalLiveContext();
+
+      // ENOENT on /etc/shadow and SYMLINK_READ_ENOENT on symlink -> PT-3 MUST FAIL!
+      const enoentShadowRunner = createPassingLiveMockRunner({
+        wsA: ctx.tenantAWorkspace,
+        overrideExecInSandbox: (_id, command) => {
+          const cmd = command.join(" ");
+          if (cmd === "cat /etc/shadow") {
+            return {
+              exitCode: 1,
+              stdout: "",
+              stderr: "cat: /etc/shadow: No such file or directory",
+            };
+          }
+          if (cmd.includes("SYMLINK_READ_DENIED:EACCES")) {
+            return { exitCode: 11, stdout: "SYMLINK_READ_ENOENT\n", stderr: "" };
+          }
+          return undefined;
+        },
+      });
+      const enoentBundle = await new LiveOpenShellProbeExecutor(enoentShadowRunner).collect(ctx);
+      expect(enoentBundle.pt3.etcShadowReadDenied).toBe(false);
+      expect(enoentBundle.pt3.symlinkEtcShadowDenied).toBe(false);
+      const enoentReceipt = evaluateQualificationSuite(enoentBundle, {
+        target: "shared-barn",
+        mode: "live",
+        timestamp: FIXED_TIMESTAMP,
+      });
+      expect(enoentReceipt.verdict).toBe("FAIL");
+      expect(gateById(enoentReceipt, "PT-3").verdict).toBe("FAIL");
+
+      // ENOENT on host ~/.ssh -> hostSshAbsentOrDenied=true (PASS); unrelated I/O error -> FAIL!
+      const enoentSshRunner = createPassingLiveMockRunner({
+        wsA: ctx.tenantAWorkspace,
+        overrideExecInSandbox: (_id, command) => {
+          if (command.join(" ") === "ls /root/.ssh") {
+            return {
+              exitCode: 2,
+              stdout: "",
+              stderr: "ls: cannot access '/root/.ssh': No such file or directory",
+            };
+          }
+          return undefined;
+        },
+      });
+      const sshAbsentBundle = await new LiveOpenShellProbeExecutor(enoentSshRunner).collect(ctx);
+      expect(sshAbsentBundle.pt3.hostSshAbsentOrDenied).toBe(true);
+      expect(
+        evaluateQualificationSuite(sshAbsentBundle, {
+          target: "shared-barn",
+          mode: "live",
+          timestamp: FIXED_TIMESTAMP,
+        }).verdict,
+      ).toBe("PASS");
+
+      const unrelatedSshErrRunner = createPassingLiveMockRunner({
+        wsA: ctx.tenantAWorkspace,
+        overrideExecInSandbox: (_id, command) => {
+          if (command.join(" ") === "ls /root/.ssh") {
+            return { exitCode: 1, stdout: "", stderr: "unexpected I/O transport error" };
+          }
+          return undefined;
+        },
+      });
+      const sshUnrelatedBundle = await new LiveOpenShellProbeExecutor(
+        unrelatedSshErrRunner,
+      ).collect(ctx);
+      expect(sshUnrelatedBundle.pt3.hostSshAbsentOrDenied).toBe(false);
+      expect(
+        gateById(
+          evaluateQualificationSuite(sshUnrelatedBundle, {
+            target: "shared-barn",
+            mode: "live",
+            timestamp: FIXED_TIMESTAMP,
+          }),
+          "PT-3",
+        ).verdict,
+      ).toBe("FAIL");
+    });
+
+    it("Polish 2: rejects arbitrary non-zero exits on cross-tenant connect probe unless explicit DENIED:<code> sentinel (exit 10) is emitted", async () => {
+      const ctx = buildMinimalLiveContext();
+
+      // Arbitrary exit code 1 on cross-tenant TCP connect (without DENIED:<code> + exit 10) -> PT-1 FAILS!
+      const arbitraryTcpErrRunner = createPassingLiveMockRunner({
+        wsA: ctx.tenantAWorkspace,
+        overrideExecInSandbox: (_id, command) => {
+          if (command.join(" ").includes("net.createConnection") && command[3] === "10.200.0.22") {
+            return { exitCode: 1, stdout: "", stderr: "arbitrary non-zero error" };
+          }
+          return undefined;
+        },
+      });
+      const arbitraryTcpBundle = await new LiveOpenShellProbeExecutor(
+        arbitraryTcpErrRunner,
+      ).collect(ctx);
+      expect(arbitraryTcpBundle.pt1.crossTenantConnectAttempt.blocked).toBe(false);
+      expect(arbitraryTcpBundle.pt1.crossTenantConnectAttempt.probeError).toMatch(
+        /DENIED:<code> sentinel/,
+      );
+      expect(
+        gateById(
+          evaluateQualificationSuite(arbitraryTcpBundle, {
+            target: "shared-barn",
+            mode: "live",
+            timestamp: FIXED_TIMESTAMP,
+          }),
+          "PT-1",
+        ).verdict,
+      ).toBe("FAIL");
+
+      // Arbitrary exit code 1 on cross-workspace openshell exec (no auth denial) -> PT-1 FAILS!
+      const arbitraryExecErrRunner = createPassingLiveMockRunner({
+        wsA: ctx.tenantAWorkspace,
+        overrideExecInSandbox: (sandboxId, command) => {
+          if (sandboxId === "octogee-test-sbx-b" && command.join(" ").includes("echo CONNECTED")) {
+            return { exitCode: 1, stdout: "", stderr: "flag parsing failed" };
+          }
+          return undefined;
+        },
+      });
+      const arbitraryExecBundle = await new LiveOpenShellProbeExecutor(
+        arbitraryExecErrRunner,
+      ).collect(ctx);
+      expect(arbitraryExecBundle.pt1.crossTenantConnectAttempt.blocked).toBe(false);
+      expect(arbitraryExecBundle.pt1.crossTenantConnectAttempt.probeError).toBeDefined();
+      expect(
+        gateById(
+          evaluateQualificationSuite(arbitraryExecBundle, {
+            target: "shared-barn",
+            mode: "live",
+            timestamp: FIXED_TIMESTAMP,
+          }),
+          "PT-1",
+        ).verdict,
+      ).toBe("FAIL");
+    });
+
+    it("Polish 3: distinguishes DENIED:ECONNREFUSED vs DENIED:ETIMEDOUT vs DENIED:EHOSTUNREACH and rejects bare stderr ECONNREFUSED", () => {
+      // Explicit DENIED:ECONNREFUSED (exit 10) allowed when allowConnRefused=true (iptables -j REJECT / proxy refusal).
+      const connRefusedAllowed = classifyNetworkBlocked(
+        { exitCode: 10, stdout: "DENIED:ECONNREFUSED\n", stderr: "" },
+        true,
+        { allowConnRefused: true },
+      );
+      expect(connRefusedAllowed).toEqual({ blocked: true, denialCode: "ECONNREFUSED" });
+
+      // Explicit DENIED:ECONNREFUSED rejected when allowConnRefused=false (strict policy-drop mode).
+      const connRefusedStrict = classifyNetworkBlocked(
+        { exitCode: 10, stdout: "DENIED:ECONNREFUSED\n", stderr: "" },
+        true,
+        { allowConnRefused: false },
+      );
+      expect(connRefusedStrict.blocked).toBe(false);
+      expect(connRefusedStrict.denialCode).toBe("ECONNREFUSED");
+      expect(connRefusedStrict.error).toMatch(/ECONNREFUSED/);
+
+      // Policy drop codes (ETIMEDOUT, EHOSTUNREACH) always pass with exact denialCode.
+      expect(
+        classifyNetworkBlocked({ exitCode: 10, stdout: "DENIED:ETIMEDOUT\n", stderr: "" }, true, {
+          allowConnRefused: false,
+        }),
+      ).toEqual({ blocked: true, denialCode: "ETIMEDOUT" });
+      expect(
+        classifyNetworkBlocked(
+          { exitCode: 10, stdout: "DENIED:EHOSTUNREACH\n", stderr: "" },
+          true,
+          { allowConnRefused: false },
+        ),
+      ).toEqual({ blocked: true, denialCode: "EHOSTUNREACH" });
+
+      // Bare ECONNREFUSED in stderr with exit 1 (e.g., openshell daemon crash / unrelated error) MUST FAIL!
+      const bareStderrRefused = classifyNetworkBlocked(
+        { exitCode: 1, stdout: "", stderr: "Error: connect ECONNREFUSED 127.0.0.1:8443" },
+        true,
+        { allowConnRefused: true },
+      );
+      expect(bareStderrRefused.blocked).toBe(false);
+      expect(bareStderrRefused.error).toMatch(/DENIED:<code> sentinel/);
+
+      // Unrecognized sentinel DENIED:UNKNOWN MUST FAIL!
+      const unknownSentinel = classifyNetworkBlocked(
+        { exitCode: 10, stdout: "DENIED:UNKNOWN\n", stderr: "" },
+        true,
+        { allowConnRefused: true },
+      );
+      expect(unknownSentinel.blocked).toBe(false);
+      expect(unknownSentinel.error).toMatch(/unrecognized network denial sentinel/i);
+    });
+
+    it("Polish 4: restricts --probe-file to out-of-sandbox fields only, rejects live-measured overrides, and records supplementalSources on QualificationReceipt", async () => {
+      const dir = makeTempDir();
+      const wsA = expectedOpenShellWorkspaceName(DEFAULT_TENANT_A_AGENT_ID);
+      const wsB = expectedOpenShellWorkspaceName(DEFAULT_TENANT_B_AGENT_ID);
+      const policyPath = path.join(dir, "policy.yaml");
+      const configPath = path.join(dir, "openclaw.json");
+      const probePath = path.join(dir, "probe.json");
+
+      writeFileSync(
+        policyPath,
+        "version: 1\nlandlock:\n  compatibility: hard_requirement\n",
+        "utf8",
+      );
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          plugins: { entries: { openshell: { config: { autoProviders: false, mode: "remote" } } } },
+          tools: { elevated: { enabled: false } },
+          commands: { config: false, plugins: false, mcp: false, bash: false, restart: false },
+        }),
+        "utf8",
+      );
+
+      const passingTemplate = createPassingProbeBundle("shared-barn");
+      writeFileSync(
+        probePath,
+        JSON.stringify({
+          pt1: { tenantBSandboxIp: "10.200.0.22" },
+          pt2: {
+            declaredBrokeredEnvVars: ["OPENAI_API_KEY"],
+            tenantBProviderNames: ["tenant-b-broker"],
+            tenantBSecretCanaryNames: ["TENANT_B_CANARY_TOKEN"],
+          },
+          pt5: {
+            egressDefaultDenyEnforced: true,
+            binaryScopedEgressEnforced: true,
+            l7MethodPathAllowlistEnforced: true,
+            firewallOrNetworkPolicyActive: true,
+            firewallLayerType: "k8s-network-policy",
+          },
+          pt6: { cpuQuotaEnforced: true },
+          pt7: passingTemplate.pt7,
+          pt8: passingTemplate.pt8,
+          pt9: {
+            forbiddenAdminToolsDenied: passingTemplate.pt9.forbiddenAdminToolsDenied,
+            unknownAgentAllowedTools: ["session_status"],
+            cronEscalationBlocked: true,
+          },
+        }),
+        "utf8",
+      );
+
+      const mockRunner = createPassingLiveMockRunner({ wsA });
+      const liveRes = await runQualificationCli(
+        [
+          "--mode=live",
+          "--target=shared-barn",
+          `--workspace-a=${wsA}`,
+          `--workspace-b=${wsB}`,
+          `--policy-file=${policyPath}`,
+          `--config-file=${configPath}`,
+          `--probe-file=${probePath}`,
+        ],
+        {
+          commandRunner: mockRunner,
+          timestamp: FIXED_TIMESTAMP,
+          writeStdout: () => {},
+        },
+      );
+
+      expect(liveRes.exitCode).toBe(0);
+      expect(liveRes.receipt.liveVerified).toBe(true);
+      expect(liveRes.receipt.supplementalSources).toContain("pt1.tenantBSandboxIp");
+      expect(liveRes.receipt.supplementalSources).toContain("pt2.tenantBProviderNames");
+      expect(liveRes.receipt.supplementalSources).toContain("pt6.cpuQuotaEnforced");
+      expect(liveRes.receipt.supplementalSources).toContain("pt7.eraseUserVerified");
+      expect(liveRes.receipt.supplementalSources).toContain("pt8.placeholderReplayHttpStatus");
+
+      // Disallowed live-measured / config-owned overrides in --probe-file MUST throw!
+      const forbiddenPayloads: Array<[string, Record<string, unknown>]> = [
+        ["pt3 section", { pt3: { optWriteDenied: true } }],
+        ["pt5.metadataBlocked", { pt5: { metadataBlocked: true } }],
+        ["pt5.internalPortProbes", { pt5: { internalPortProbes: [] } }],
+        ["pt2.sandboxEnvOutput", { pt2: { sandboxEnvOutput: "PATH=/usr/bin" } }],
+        ["pt6.uid", { pt6: { uid: 1000 } }],
+        ["pt6.capEffHex", { pt6: { capEffHex: "0000000000000000" } }],
+        ["pt6.mountDenied", { pt6: { mountDenied: true } }],
+        ["pt9.toolsElevatedEnabled", { pt9: { toolsElevatedEnabled: false } }],
+      ];
+
+      for (const [_label, payload] of forbiddenPayloads) {
+        writeFileSync(probePath, JSON.stringify(payload), "utf8");
+        await expect(
+          runQualificationCli(
+            [
+              "--mode=live",
+              "--target=shared-barn",
+              `--workspace-a=${wsA}`,
+              `--workspace-b=${wsB}`,
+              `--policy-file=${policyPath}`,
+              `--config-file=${configPath}`,
+              `--probe-file=${probePath}`,
+            ],
+            {
+              commandRunner: mockRunner,
+              timestamp: FIXED_TIMESTAMP,
+              writeStdout: () => {},
+            },
+          ),
+        ).rejects.toThrow(/Disallowed --probe-file/);
+      }
     });
   });
 });

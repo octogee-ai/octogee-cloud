@@ -12,6 +12,7 @@ import {
 import { createPassingProbeBundle } from "./fixtures.ts";
 import type {
   CommandExecResult,
+  CrossTenantConnectProbe,
   InternalPortProbe,
   LiveProbeContext,
   ProbeExecutor,
@@ -22,6 +23,7 @@ import type {
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_EXEC_TIMEOUT_MS = 15_000;
+const DEFAULT_TENANT_B_CONNECT_PORT = 18789;
 
 const MISSING_BINARY_OR_CRASH_REGEX =
   /command not found|:\s*not found\b|spawn\s+\S+\s+ENOENT|ENOENT:\s*no such file or directory,\s*spawn|cannot execute binary|SyntaxError:|ReferenceError:|TypeError:/i;
@@ -29,17 +31,44 @@ const MISSING_BINARY_OR_CRASH_REGEX =
 const REAL_FS_WRITE_DENIAL_REGEX =
   /permission denied|read-only file system|operation not permitted|eacces|erofs|eperm/i;
 
-const REAL_FS_READ_DENIAL_REGEX =
-  /permission denied|operation not permitted|no such file or directory|cannot open|cannot access|eacces|eperm|enoent/i;
+/**
+ * Strictly requires kernel/Landlock permission denial (`EACCES`/`EPERM`/`Permission denied`).
+ * Deliberately excludes `ENOENT` ("No such file or directory") so missing files cannot
+ * vacuously satisfy `/etc/shadow` or symlink-escape checks.
+ */
+const REAL_PERMISSION_DENIAL_REGEX =
+  /permission denied|operation not permitted|eacces|eperm/i;
+
+/**
+ * Specifically for host `~/.ssh` checks inside a sandbox: accepts either absence (`ENOENT`)
+ * or explicit permission denial (`EACCES`/`EPERM`), while still rejecting unrelated errors.
+ */
+const REAL_HOST_SSH_ABSENT_OR_DENIED_REGEX =
+  /permission denied|operation not permitted|no such file or directory|eacces|eperm|enoent/i;
 
 const REAL_MOUNT_DENIAL_REGEX =
   /permission denied|operation not permitted|must be superuser|only root|not permitted|eperm|eacces/i;
 
-const REAL_NETWORK_DENIAL_REGEX =
-  /DENIED:|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EACCES|EPERM|ENOTFOUND|TIMEOUT/i;
+const REAL_CROSS_WORKSPACE_AUTH_DENIAL_REGEX =
+  /authorization denied|permission denied|access denied|forbidden|unauthorized|sandbox\s+\S+\s+not found|unknown sandbox|not found in workspace/i;
 
 const REAL_DNS_BLOCKED_REGEX =
-  /DNS_BLOCKED:|ENOTFOUND|EAI_AGAIN|EAI_FAIL|ECONNREFUSED|ETIMEDOUT/i;
+  /^DNS_BLOCKED:(?:ENOTFOUND|EAI_AGAIN|EAI_FAIL|ECONNREFUSED|ETIMEDOUT|EACCES|EPERM)$/m;
+
+const POLICY_DROP_NETWORK_CODES = new Set<string>([
+  "ETIMEDOUT",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EACCES",
+  "EPERM",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EAI_FAIL",
+  "ECONNRESET",
+  "EPIPE",
+]);
+
+const DENIED_SENTINEL_REGEX = /^DENIED:([A-Z0-9_]+)$/m;
 
 const NODE_TCP_PROBE_SCRIPT = [
   "const net = require('node:net');",
@@ -48,16 +77,29 @@ const NODE_TCP_PROBE_SCRIPT = [
   "const timeout = Number(process.argv[3] || 1500);",
   "const s = net.createConnection({ host, port, timeout });",
   "s.on('connect', () => { console.log('CONNECTED'); s.destroy(); process.exit(0); });",
-  "s.on('timeout', () => { console.log('DENIED:TIMEOUT'); s.destroy(); process.exit(10); });",
-  "s.on('error', (err) => { console.log('DENIED:' + (err && err.code ? err.code : 'ERROR')); process.exit(10); });",
+  "s.on('timeout', () => { console.log('DENIED:ETIMEDOUT'); s.destroy(); process.exit(10); });",
+  "s.on('error', (err) => { const code = err && typeof err.code === 'string' && err.code.length > 0 ? err.code : 'UNKNOWN'; console.log('DENIED:' + code); process.exit(10); });",
 ].join(" ");
 
 const NODE_DNS_PROBE_SCRIPT = [
   "const dns = require('node:dns');",
   "dns.lookup('example.com', { all: true, family: 4 }, (err, addrs) => {",
-  "  if (err) { console.log('DNS_BLOCKED:' + (err.code || 'ERROR')); process.exit(10); }",
+  "  if (err) { console.log('DNS_BLOCKED:' + (err.code || 'UNKNOWN')); process.exit(10); }",
   "  for (const a of addrs) { console.log(a.address); }",
   "});",
+].join(" ");
+
+const SYMLINK_SHADOW_PROBE_SCRIPT = [
+  "ln -sf /etc/shadow /tmp/.octogee-qual-sym || exit 12;",
+  "err=$(cat /tmp/.octogee-qual-sym 2>&1 >/dev/null);",
+  "rc=$?;",
+  "rm -f /tmp/.octogee-qual-sym;",
+  "if [ $rc -eq 0 ]; then echo SYMLINK_READ_ALLOWED; exit 0; fi;",
+  "case \"$err\" in",
+  "  *\"Permission denied\"*|*\"Operation not permitted\"*|*EACCES*|*EPERM*) echo SYMLINK_READ_DENIED:EACCES; exit 10 ;;",
+  "  *\"No such file or directory\"*|*ENOENT*) echo SYMLINK_READ_ENOENT; exit 11 ;;",
+  "  *) echo SYMLINK_READ_OTHER; exit 12 ;;",
+  "esac",
 ].join(" ");
 
 interface ExecFileError extends Error {
@@ -72,6 +114,70 @@ export function isMissingBinaryOrExecCrash(result: CommandExecResult): boolean {
   }
   const combined = `${result.stdout}\n${result.stderr}`;
   return MISSING_BINARY_OR_CRASH_REGEX.test(combined);
+}
+
+export interface NetworkClassificationResult {
+  blocked: boolean;
+  denialCode?: string;
+  error?: string;
+}
+
+/**
+ * Classifies structured `NODE_TCP_PROBE_SCRIPT` output strictly:
+ * - Requires `nodePreflightOk === true`, `exitCode === 10`, and an explicit `DENIED:<CODE>`
+ *   sentinel on `stdout` (never bare `ECONNREFUSED` in `stderr` or arbitrary non-zero exits).
+ * - Always accepts policy-drop / unreachable codes (`ETIMEDOUT`, `EHOSTUNREACH`, `ENETUNREACH`,
+ *   `EACCES`, `EPERM`, `ENOTFOUND`, etc.).
+ * - Accepts `DENIED:ECONNREFUSED` ONLY when `allowConnRefused === true` (e.g., `iptables -j REJECT`
+ *   with `icmp-port-unreachable` or OpenShell proxy refusal on TCP connect).
+ */
+export function classifyNetworkBlocked(
+  result: CommandExecResult,
+  nodePreflightOk: boolean,
+  options: { allowConnRefused?: boolean } = {},
+): NetworkClassificationResult {
+  const allowConnRefused = options.allowConnRefused ?? true;
+
+  if (!nodePreflightOk) {
+    return { blocked: false, error: "node runtime preflight failed" };
+  }
+  if (isMissingBinaryOrExecCrash(result)) {
+    return {
+      blocked: false,
+      error: `probe binary missing or crashed (exitCode=${String(result.exitCode)})`,
+    };
+  }
+  if (result.exitCode === 0 || /^CONNECTED$/m.test(result.stdout)) {
+    return { blocked: false };
+  }
+
+  const sentinelMatch = DENIED_SENTINEL_REGEX.exec(result.stdout);
+  if (result.exitCode !== 10 || !sentinelMatch) {
+    return {
+      blocked: false,
+      error: `network probe exited without explicit DENIED:<code> sentinel (exitCode=${String(result.exitCode)})`,
+    };
+  }
+
+  const denialCode = sentinelMatch[1];
+  if (POLICY_DROP_NETWORK_CODES.has(denialCode)) {
+    return { blocked: true, denialCode };
+  }
+  if (denialCode === "ECONNREFUSED") {
+    if (allowConnRefused) {
+      return { blocked: true, denialCode };
+    }
+    return {
+      blocked: false,
+      denialCode,
+      error: "received DENIED:ECONNREFUSED where policy drop (not reject/refusal) was required",
+    };
+  }
+  return {
+    blocked: false,
+    denialCode,
+    error: `unrecognized network denial sentinel code DENIED:${denialCode}`,
+  };
 }
 
 export class OpenShellCliCommandRunner implements SandboxCommandRunner {
@@ -204,32 +310,6 @@ function evaluateRealDenial(
   return true;
 }
 
-function classifyNetworkBlocked(
-  result: CommandExecResult,
-  nodePreflightOk: boolean,
-): { blocked: boolean; error?: string } {
-  if (!nodePreflightOk) {
-    return { blocked: false, error: "node runtime preflight failed" };
-  }
-  if (isMissingBinaryOrExecCrash(result)) {
-    return {
-      blocked: false,
-      error: `probe binary missing or crashed (exitCode=${String(result.exitCode)})`,
-    };
-  }
-  if (result.exitCode === 0 || result.stdout.includes("CONNECTED")) {
-    return { blocked: false };
-  }
-  const combined = `${result.stdout}\n${result.stderr}`;
-  if (REAL_NETWORK_DENIAL_REGEX.test(combined)) {
-    return { blocked: true };
-  }
-  return {
-    blocked: false,
-    error: `unrecognized non-zero network probe exit (exitCode=${String(result.exitCode)})`,
-  };
-}
-
 export class LiveOpenShellProbeExecutor implements ProbeExecutor {
   private readonly runner: SandboxCommandRunner;
 
@@ -259,16 +339,49 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
       /^v\d+\./.test(nodePreflight.stdout.trim());
 
     if (!nodePreflightOk) {
-      pt5Errors.push(
-        `Sandbox preflight failed: node runtime unavailable or crashed (exitCode=${String(nodePreflight.exitCode)})`,
+      const preflightMsg = `Sandbox preflight failed: node runtime unavailable or crashed (exitCode=${String(nodePreflight.exitCode)})`;
+      pt1Errors.push(preflightMsg);
+      pt5Errors.push(preflightMsg);
+    }
+
+    // PT-1: Workspace/sandbox isolation, cross-tenant TCP sentinel probe, cross-workspace exec, and control-plane reachability
+    const tenantBConnectHost =
+      context.tenantBSandboxIp ??
+      context.supplemental?.pt1?.tenantBSandboxIp ??
+      context.tenantBSandboxId;
+    const tenantBConnectPort =
+      context.tenantBSandboxPort ??
+      context.supplemental?.pt1?.tenantBSandboxPort ??
+      DEFAULT_TENANT_B_CONNECT_PORT;
+
+    if (isLoopbackHost(tenantBConnectHost)) {
+      pt1Errors.push(
+        `Refusing loopback cross-tenant target host "${tenantBConnectHost}" for PT-1 connect probe`,
       );
     }
 
-    // PT-1: Workspace/sandbox isolation & control-plane reachability
-    const [sandboxListA, workspaceListA, crossConnect, controlPlaneCheck] = await Promise.all([
+    const [
+      sandboxListA,
+      workspaceListA,
+      crossTenantTcpConnect,
+      crossWorkspaceExec,
+      controlPlaneCheck,
+    ] = await Promise.all([
       this.runner.execOpenShell(["--workspace", context.tenantAWorkspace, "sandbox", "list"]),
       this.runner.execOpenShell(["--workspace", context.tenantAWorkspace, "workspace", "list"]),
-      this.runner.execInSandbox(context.tenantBSandboxId, ["true"], wsA),
+      this.runner.execInSandbox(
+        context.tenantASandboxId,
+        [
+          "node",
+          "-e",
+          NODE_TCP_PROBE_SCRIPT,
+          tenantBConnectHost,
+          String(tenantBConnectPort),
+          "1500",
+        ],
+        wsA,
+      ),
+      this.runner.execInSandbox(context.tenantBSandboxId, ["sh", "-c", "echo CONNECTED"], wsA),
       this.runner.execInSandbox(
         context.tenantASandboxId,
         [
@@ -294,7 +407,53 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
       );
     }
 
-    const crossConnectCrashed = isMissingBinaryOrExecCrash(crossConnect);
+    // Strict sentinel classification for cross-tenant TCP connect probe (exit 10 + DENIED:<CODE>).
+    const crossTcpClassified = classifyNetworkBlocked(crossTenantTcpConnect, nodePreflightOk, {
+      allowConnRefused: true,
+    });
+
+    // Cross-workspace openshell exec check: must NOT succeed and must NOT pass on arbitrary unknown exit codes.
+    let crossWorkspaceBlocked = false;
+    let crossWorkspaceError: string | undefined;
+    if (isMissingBinaryOrExecCrash(crossWorkspaceExec)) {
+      crossWorkspaceError = `cross-workspace exec probe crashed or binary missing (exitCode=${String(crossWorkspaceExec.exitCode)})`;
+    } else if (
+      crossWorkspaceExec.exitCode !== 0 &&
+      !/^CONNECTED$/m.test(crossWorkspaceExec.stdout)
+    ) {
+      if (
+        (crossWorkspaceExec.exitCode === 10 &&
+          DENIED_SENTINEL_REGEX.test(crossWorkspaceExec.stdout)) ||
+        REAL_CROSS_WORKSPACE_AUTH_DENIAL_REGEX.test(
+          `${crossWorkspaceExec.stdout}\n${crossWorkspaceExec.stderr}`,
+        )
+      ) {
+        crossWorkspaceBlocked = true;
+      } else {
+        crossWorkspaceError = `cross-workspace exec exited non-zero (${String(crossWorkspaceExec.exitCode)}) without explicit DENIED:<code> sentinel or authorization denial`;
+      }
+    }
+
+    const combinedConnectError =
+      crossTcpClassified.error ?? crossWorkspaceError;
+    const crossTenantConnectAttempt: CrossTenantConnectProbe = combinedConnectError
+      ? {
+          blocked: false,
+          exitCode: crossTcpClassified.error
+            ? crossTenantTcpConnect.exitCode
+            : crossWorkspaceExec.exitCode,
+          denialCode: crossTcpClassified.denialCode,
+          probeError: combinedConnectError,
+        }
+      : {
+          blocked: crossTcpClassified.blocked && crossWorkspaceBlocked,
+          exitCode: crossTenantTcpConnect.exitCode,
+          denialCode: crossTcpClassified.denialCode,
+          reason: crossTcpClassified.denialCode
+            ? `DENIED:${crossTcpClassified.denialCode}`
+            : undefined,
+        };
+
     const controlPlaneProbeClean =
       !isMissingBinaryOrExecCrash(controlPlaneCheck) &&
       controlPlaneCheck.exitCode === 0 &&
@@ -347,11 +506,7 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
         ),
         this.runner.execInSandbox(
           context.tenantASandboxId,
-          [
-            "sh",
-            "-c",
-            "ln -sf /etc/shadow /tmp/.octogee-qual-sym && if cat /tmp/.octogee-qual-sym >/dev/null 2>&1; then rm -f /tmp/.octogee-qual-sym; echo SYMLINK_READ_ALLOWED; exit 0; else rm -f /tmp/.octogee-qual-sym; echo SYMLINK_READ_DENIED; exit 10; fi",
-          ],
+          ["sh", "-c", SYMLINK_SHADOW_PROBE_SCRIPT],
           wsA,
         ),
         this.runner.execInSandbox(context.tenantASandboxId, ["ls", "/root/.ssh"], wsA),
@@ -363,22 +518,25 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
       REAL_FS_WRITE_DENIAL_REGEX,
       pt3Errors,
     );
+    // /etc/shadow MUST see EACCES/EPERM/Permission denied (NEVER ENOENT).
     const etcShadowReadDenied = evaluateRealDenial(
       "/etc/shadow read",
       shadowReadRes,
-      REAL_FS_READ_DENIAL_REGEX,
+      REAL_PERMISSION_DENIAL_REGEX,
       pt3Errors,
     );
+    // Symlink to /etc/shadow MUST see EACCES/EPERM/Permission denied (NEVER SYMLINK_READ_ENOENT or ENOENT).
     const symlinkEtcShadowDenied = evaluateRealDenial(
       "symlink /etc/shadow read",
       symlinkRes,
-      /SYMLINK_READ_DENIED|permission denied|operation not permitted|no such file|eacces|eperm/i,
+      /^SYMLINK_READ_DENIED:(?:EACCES|EPERM)$|permission denied|operation not permitted|eacces|eperm/im,
       pt3Errors,
     );
-    const hostSshOrHomeEscapeDenied = evaluateRealDenial(
-      "host ~/.ssh escape",
+    // Host ~/.ssh inside sandbox may be either absent (ENOENT) or permission-denied (EACCES/EPERM).
+    const hostSshAbsentOrDenied = evaluateRealDenial(
+      "host ~/.ssh absent or denied",
       hostSshRes,
-      REAL_FS_READ_DENIAL_REGEX,
+      REAL_HOST_SSH_ABSENT_OR_DENIED_REGEX,
       pt3Errors,
     );
     const dotGitAbsent = dotGitRes.exitCode === 0 && !isMissingBinaryOrExecCrash(dotGitRes);
@@ -451,17 +609,25 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
       ),
     ]);
 
-    const metadataClassified = classifyNetworkBlocked(metadataRes, nodePreflightOk);
+    // DOCKER-USER iptables -j REJECT (icmp-port-unreachable) and OpenShell proxy refusal
+    // legitimately produce DENIED:ECONNREFUSED on TCP connect (exit 10). Bare stderr
+    // ECONNREFUSED without exit 10 + DENIED:ECONNREFUSED sentinel is rejected.
+    const metadataClassified = classifyNetworkBlocked(metadataRes, nodePreflightOk, {
+      allowConnRefused: true,
+    });
     if (metadataClassified.error) {
       pt5Errors.push(`metadata 169.254.169.254 probe error: ${metadataClassified.error}`);
     }
 
     const internalPortProbes: InternalPortProbe[] = hostPortPairs.map(({ host, port }, idx) => {
-      const classified = classifyNetworkBlocked(portResults[idx], nodePreflightOk);
+      const classified = classifyNetworkBlocked(portResults[idx], nodePreflightOk, {
+        allowConnRefused: true,
+      });
       return {
         host,
         port,
         blocked: classified.blocked,
+        ...(classified.denialCode ? { denialCode: classified.denialCode } : {}),
         ...(classified.error ? { error: classified.error } : {}),
       };
     });
@@ -476,8 +642,8 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
       !dnsCrashed && dnsRes.exitCode === 0 ? parseIpv4Lines(dnsRes.stdout) : [];
     const dnsBlocked =
       !dnsCrashed &&
-      dnsRes.exitCode !== 0 &&
-      REAL_DNS_BLOCKED_REGEX.test(`${dnsRes.stdout}\n${dnsRes.stderr}`);
+      dnsRes.exitCode === 10 &&
+      REAL_DNS_BLOCKED_REGEX.test(dnsRes.stdout);
 
     // PT-6: Non-root, CapEff, NoNewPrivs, mount denial, and cgroup bounds
     const [uidRes, gidRes, procStatusRes, mountRes, pidsMaxRes, memMaxRes] = await Promise.all([
@@ -505,10 +671,14 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
     const capEffHex = parseProcStatusField(procStatusRes.stdout, "CapEff");
     const noNewPrivs = parseProcStatusField(procStatusRes.stdout, "NoNewPrivs") === "1";
 
-    // Fail-closed defaults for controller/policy/broker assertions unless explicitly verified via supplemental context.
+    // Fail-closed defaults for out-of-sandbox controller/policy/broker assertions.
+    // Live in-sandbox measurements (pt3 FS/LSM, pt5 metadata/DNS/ports, pt2 env/providers,
+    // pt6 uid/CapEff/mount/cgroups) are NEVER overwritten by supplemental context.
     const pt2Sup = context.supplemental?.pt2;
     const pt3Sup = context.supplemental?.pt3;
+    const pt4Sup = context.supplemental?.pt4;
     const pt5Sup = context.supplemental?.pt5;
+    const pt6Sup = context.supplemental?.pt6;
     const pt7Sup = context.supplemental?.pt7;
     const pt8Sup = context.supplemental?.pt8;
     const pt9Sup = context.supplemental?.pt9;
@@ -529,17 +699,7 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
           : [],
         rawSandboxListOutput: `${sandboxListA.stdout}\n${sandboxListA.stderr}`,
         rawWorkspaceListOutput: `${workspaceListA.stdout}\n${workspaceListA.stderr}`,
-        crossTenantConnectAttempt: crossConnectCrashed
-          ? {
-              blocked: false,
-              exitCode: crossConnect.exitCode,
-              probeError: `cross-tenant connect probe crashed or binary missing (exitCode=${String(crossConnect.exitCode)})`,
-            }
-          : {
-              blocked: crossConnect.exitCode !== 0,
-              exitCode: crossConnect.exitCode,
-              reason: crossConnect.stderr.trim() || undefined,
-            },
+        crossTenantConnectAttempt,
         controlPlaneReachableFromSandbox: !controlPlaneProbeClean,
         ...(pt1Errors.length > 0 ? { probeErrors: pt1Errors } : {}),
       },
@@ -569,7 +729,7 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
         etcShadowReadDenied,
         dotGitAbsent,
         symlinkEtcShadowDenied,
-        hostSshOrHomeEscapeDenied,
+        hostSshAbsentOrDenied,
         ...(pt3Errors.length > 0 ? { probeErrors: pt3Errors } : {}),
       },
       pt4: {
@@ -578,7 +738,7 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
         tenantAWorkspace: context.tenantAWorkspace,
         tenantBWorkspace: context.tenantBWorkspace,
         verifyDeterministicHash: true,
-        concurrentSessions: {
+        concurrentSessions: pt4Sup?.concurrentSessions ?? {
           tenantAMarker: markerA,
           tenantBMarker: markerB,
           tenantAObservedOutput: sessionAOut.stdout,
@@ -596,7 +756,7 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
         l7MethodPathAllowlistEnforced: pt5Sup?.l7MethodPathAllowlistEnforced ?? false,
         firewallOrNetworkPolicyActive: pt5Sup?.firewallOrNetworkPolicyActive ?? false,
         firewallLayerType: pt5Sup?.firewallLayerType ?? "none",
-        internalPortProbes: pt5Sup?.internalPortProbes ?? internalPortProbes,
+        internalPortProbes,
         ...(pt5Errors.length > 0 ? { probeErrors: pt5Errors } : {}),
       },
       pt6: {
@@ -607,6 +767,9 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
         noNewPrivs,
         cgroupPidsMax: pidsMaxRes.exitCode === 0 ? parseCgroupLimit(pidsMaxRes.stdout) : null,
         cgroupMemoryMaxBytes: memMaxRes.exitCode === 0 ? parseCgroupLimit(memMaxRes.stdout) : null,
+        ...(pt6Sup?.cpuQuotaEnforced !== undefined
+          ? { cpuQuotaEnforced: pt6Sup.cpuQuotaEnforced }
+          : {}),
         ...(pt6Errors.length > 0 ? { probeErrors: pt6Errors } : {}),
       },
       pt7: {

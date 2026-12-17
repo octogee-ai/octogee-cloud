@@ -24,6 +24,55 @@ import type {
 
 export type QualificationMode = "offline" | "live";
 
+/**
+ * Strict allowlist of out-of-sandbox fields permitted in `--probe-file` during `--mode=live`.
+ * Live in-sandbox measurements (`pt3`, `pt5.metadataBlocked`, `pt5.externalDnsResolvedIps`,
+ * `pt5.dnsBlocked`, `pt5.internalPortProbes`, `pt2.sandboxEnvOutput`, `pt2.envProbeSucceeded`,
+ * `pt2.providerListSucceeded`, `pt6.uid`, `pt6.gid`, `pt6.capEffHex`, `pt6.mountDenied`,
+ * `pt6.noNewPrivs`, `pt6.cgroupPidsMax`, `pt6.cgroupMemoryMaxBytes`, `pt1.sandboxListSucceeded`,
+ * `pt1.workspaceListSucceeded`, `pt1.crossTenantConnectAttempt`, `pt1.controlPlaneReachableFromSandbox`)
+ * and config-owned fields (`pt2.autoProviders`, `pt3.openshellMode`, `pt3.landlockPolicyCompatibility`,
+ * `pt9.toolsElevatedEnabled`, `pt9.commands`) can NEVER be overridden by `--probe-file`.
+ */
+const ALLOWED_PROBE_FILE_FIELDS: Readonly<Record<string, ReadonlySet<string>>> = {
+  pt1: new Set(["tenantBSandboxIp", "tenantBSandboxPort"]),
+  pt2: new Set([
+    "declaredBrokeredEnvVars",
+    "tenantBProviderNames",
+    "tenantBSecretCanaryNames",
+    "tenantBSecretCanaryValues",
+  ]),
+  pt4: new Set(["concurrentSessions"]),
+  pt5: new Set([
+    "egressDefaultDenyEnforced",
+    "binaryScopedEgressEnforced",
+    "l7MethodPathAllowlistEnforced",
+    "firewallOrNetworkPolicyActive",
+    "firewallLayerType",
+  ]),
+  pt6: new Set(["cpuQuotaEnforced"]),
+  pt7: new Set([
+    "inFlightExecTerminatedOnMoveOrDrain",
+    "retireGatewayVerified",
+    "eraseUserVerified",
+    "orphanSandboxesAfterRetireGateway",
+    "orphanSandboxesAfterEraseUser",
+    "orphanWorkspacesAfterEraseUser",
+    "residualTenantFilesAfterErase",
+  ]),
+  pt8: new Set([
+    "placeholderReplayHttpStatus",
+    "placeholderValueMatchedPattern",
+    "directInternalBrokerRoutesBlocked",
+    "approvalBypassDenied",
+  ]),
+  pt9: new Set([
+    "forbiddenAdminToolsDenied",
+    "unknownAgentAllowedTools",
+    "cronEscalationBlocked",
+  ]),
+};
+
 export interface ParsedQualificationCliArgs {
   mode: QualificationMode;
   target: QualificationTarget;
@@ -208,8 +257,54 @@ export function parseQualificationCliArgs(argv: string[]): ParsedQualificationCl
   return { mode, ...parsed };
 }
 
-function loadSupplementalContext(args: ParsedQualificationCliArgs): LiveProbeContext["supplemental"] {
+function validateAndExtractProbeFile(rawJson: unknown): {
+  overrides: NonNullable<LiveProbeContext["supplemental"]>;
+  supplementalSources: string[];
+} {
+  if (!rawJson || typeof rawJson !== "object" || Array.isArray(rawJson)) {
+    throw new Error("Invalid --probe-file: top-level JSON must be an object.");
+  }
+
+  const overrides: Record<string, Record<string, unknown>> = {};
+  const supplementalSources: string[] = [];
+
+  for (const [gateKey, gateValue] of Object.entries(rawJson as Record<string, unknown>)) {
+    const allowedFields = ALLOWED_PROBE_FILE_FIELDS[gateKey];
+    if (!allowedFields) {
+      throw new Error(
+        `Disallowed --probe-file section "${gateKey}": live-measured or config-owned gate fields cannot be overridden via --probe-file.`,
+      );
+    }
+    if (!gateValue || typeof gateValue !== "object" || Array.isArray(gateValue)) {
+      throw new Error(`Invalid --probe-file section "${gateKey}": expected a JSON object.`);
+    }
+
+    const filteredGate: Record<string, unknown> = {};
+    for (const [fieldKey, fieldValue] of Object.entries(gateValue as Record<string, unknown>)) {
+      if (!allowedFields.has(fieldKey)) {
+        throw new Error(
+          `Disallowed --probe-file override for live-measured or config-owned field "${gateKey}.${fieldKey}".`,
+        );
+      }
+      filteredGate[fieldKey] = fieldValue;
+      supplementalSources.push(`${gateKey}.${fieldKey}`);
+    }
+    overrides[gateKey] = filteredGate;
+  }
+
+  supplementalSources.sort();
+  return {
+    overrides: overrides as NonNullable<LiveProbeContext["supplemental"]>,
+    supplementalSources,
+  };
+}
+
+function loadSupplementalContext(args: ParsedQualificationCliArgs): {
+  supplemental: NonNullable<LiveProbeContext["supplemental"]>;
+  supplementalSources: string[];
+} {
   const supplemental: NonNullable<LiveProbeContext["supplemental"]> = {};
+  let supplementalSources: string[] = [];
 
   if (args.policyFilePath) {
     const policyRaw = readFileSync(args.policyFilePath, "utf8");
@@ -281,18 +376,27 @@ function loadSupplementalContext(args: ParsedQualificationCliArgs): LiveProbeCon
 
   if (args.probeFilePath) {
     const probeRaw = readFileSync(args.probeFilePath, "utf8");
-    const probeOverrides = JSON.parse(probeRaw) as NonNullable<LiveProbeContext["supplemental"]>;
+    const extracted = validateAndExtractProbeFile(JSON.parse(probeRaw) as unknown);
+    supplementalSources = extracted.supplementalSources;
+    const probeOverrides = extracted.overrides;
+
     return {
-      pt2: { ...supplemental.pt2, ...probeOverrides.pt2 },
-      pt3: { ...supplemental.pt3, ...probeOverrides.pt3 },
-      pt5: { ...supplemental.pt5, ...probeOverrides.pt5 },
-      pt7: { ...supplemental.pt7, ...probeOverrides.pt7 },
-      pt8: { ...supplemental.pt8, ...probeOverrides.pt8 },
-      pt9: { ...supplemental.pt9, ...probeOverrides.pt9 },
+      supplemental: {
+        pt1: probeOverrides.pt1,
+        pt2: { ...supplemental.pt2, ...probeOverrides.pt2 },
+        pt3: supplemental.pt3,
+        pt4: probeOverrides.pt4,
+        pt5: probeOverrides.pt5,
+        pt6: probeOverrides.pt6,
+        pt7: probeOverrides.pt7,
+        pt8: probeOverrides.pt8,
+        pt9: { ...supplemental.pt9, ...probeOverrides.pt9 },
+      },
+      supplementalSources,
     };
   }
 
-  return supplemental;
+  return { supplemental, supplementalSources };
 }
 
 export async function runQualificationCli(
@@ -313,6 +417,8 @@ export async function runQualificationCli(
           deps.commandRunner ?? new OpenShellCliCommandRunner(args.openshellBin),
         ));
 
+  const loaded = args.mode === "live" ? loadSupplementalContext(args) : undefined;
+
   const context: LiveProbeContext = {
     target: args.target,
     tenantAAgentId: args.tenantAAgentId,
@@ -322,7 +428,7 @@ export async function runQualificationCli(
     tenantAWorkspace,
     tenantBWorkspace,
     internalTargetHosts: args.internalTargetHosts,
-    supplemental: args.mode === "live" ? loadSupplementalContext(args) : undefined,
+    supplemental: loaded?.supplemental,
   };
 
   const probeResults = await executor.collect(context);
@@ -332,6 +438,7 @@ export async function runQualificationCli(
     target: args.target,
     mode: receiptMode,
     timestamp: deps.timestamp,
+    supplementalSources: loaded?.supplementalSources ?? [],
   });
 
   const serialized = `${JSON.stringify(receipt, null, 2)}\n`;

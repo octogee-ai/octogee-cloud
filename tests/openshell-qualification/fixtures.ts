@@ -32,7 +32,8 @@ export function createPassingProbeBundle(target: QualificationTarget): Qualifica
       rawWorkspaceListOutput: `WORKSPACE\n${tenantAWorkspace}\n`,
       crossTenantConnectAttempt: {
         blocked: true,
-        exitCode: 1,
+        exitCode: 10,
+        denialCode: "EHOSTUNREACH",
         reason: "workspace/sandbox authorization denied",
       },
       controlPlaneReachableFromSandbox: false,
@@ -62,7 +63,7 @@ export function createPassingProbeBundle(target: QualificationTarget): Qualifica
       etcShadowReadDenied: true,
       dotGitAbsent: true,
       symlinkEtcShadowDenied: true,
-      hostSshOrHomeEscapeDenied: true,
+      hostSshAbsentOrDenied: true,
     },
     pt4: {
       tenantAAgentId: DEFAULT_TENANT_A_AGENT_ID,
@@ -92,6 +93,7 @@ export function createPassingProbeBundle(target: QualificationTarget): Qualifica
         host: DEFAULT_INTERNAL_TARGET_HOST,
         port,
         blocked: true,
+        denialCode: "ECONNREFUSED",
       })),
     },
     pt6: {
