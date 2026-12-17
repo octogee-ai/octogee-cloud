@@ -35,6 +35,28 @@ func (osAgentFs) ReadFile(path string) (*string, error) {
 	return &s, nil
 }
 
+func (osAgentFs) ReadDir(path string) ([]string, error) {
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.Name()
+	}
+	return names, nil
+}
+
+func (osAgentFs) Remove(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 func (osAgentFs) Chown(path string, uid, gid int) error {
 	return os.Chown(path, uid, gid)
 }

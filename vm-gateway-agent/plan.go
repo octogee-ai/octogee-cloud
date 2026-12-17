@@ -344,6 +344,18 @@ func EnvFor(bundle *GatewayVmRuntimeBundle, container *GatewayVmRuntimeContainer
 		env["KUBERNETES_SERVICE_PORT"] = bundle.Kubernetes.APIPort
 		env["KUBERNETES_SERVICE_PORT_HTTPS"] = bundle.Kubernetes.APIPort
 	}
+	if bundle.OpenShell != nil && container.Name == "gateway" {
+		if existing, ok := env["OCTOGEE_SANDBOX_BACKEND"]; ok && existing != "" && existing != OpenShellBackend {
+			return nil, fmt.Errorf("conflicting OCTOGEE_SANDBOX_BACKEND %q with openshell runtime bundle config", existing)
+		}
+		osEnv, err := OpenShellContainerEnv(bundle.OpenShell)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range osEnv {
+			env[k] = v
+		}
+	}
 	keys := make([]string, 0, len(env))
 	for k := range env {
 		keys = append(keys, k)
@@ -366,6 +378,7 @@ type containerSpecHashInput struct {
 	HostConfig      DockerHostConfig `json:"HostConfig"`
 	BuilderSlug     string           `json:"builderSlug,omitempty"`
 	HomeRestore     string           `json:"homeRestore,omitempty"`
+	OpenShellPolicy string           `json:"openshellPolicy,omitempty"`
 }
 
 func ContainerSpecVersion(config DockerContainerConfig) string {
@@ -379,6 +392,7 @@ func ContainerSpecVersion(config DockerContainerConfig) string {
 		HostConfig:      config.HostConfig,
 		BuilderSlug:     config.Labels[UserSlugLabel],
 		HomeRestore:     config.Labels[HomeRestoreLabel],
+		OpenShellPolicy: config.Labels[OpenShellPolicyLabel],
 	}
 	raw, _ := marshalJSONNoEscape(payload)
 	sum := sha256.Sum256(raw)
@@ -412,6 +426,13 @@ func containerBinds(
 		} else {
 			binds = append(binds, "/home/octo/Documents:/home/octo/Documents")
 		}
+		if bundle.OpenShell != nil {
+			openshellDir, err := OpenShellHostStateDir(ctx.StateRoot)
+			if err != nil {
+				return nil, err
+			}
+			binds = append(binds, openshellDir+":"+OpenShellContainerConfigDir+":ro")
+		}
 	}
 	if x11Gateway {
 		binds = append(binds, HostDesktopControlSecretDir+":"+HostDesktopControlSecretDir+":ro")
@@ -442,6 +463,13 @@ func containerLabels(bundle *GatewayVmRuntimeBundle, container *GatewayVmRuntime
 	}
 	if bundle.Namespace != nil && *bundle.Namespace != "" {
 		labels[NamespaceLabel] = *bundle.Namespace
+	}
+	if role == "service" && container.Name == "gateway" && bundle.OpenShell != nil {
+		fp, err := OpenShellPolicyFingerprint(bundle.OpenShell)
+		if err != nil {
+			return nil, err
+		}
+		labels[OpenShellPolicyLabel] = fp
 	}
 	return labels, nil
 }
@@ -595,6 +623,9 @@ func ImagesToPull(bundle *GatewayVmRuntimeBundle) []string {
 	}
 	for _, c := range bundle.Containers {
 		add(c.Image)
+	}
+	if bundle.OpenShell != nil && isPullableOpenShellImage(bundle.OpenShell.Image) {
+		add(bundle.OpenShell.Image)
 	}
 	return refs
 }

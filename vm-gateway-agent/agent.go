@@ -41,6 +41,8 @@ type AgentFs interface {
 	Mkdir(path string) error
 	WriteFile(path, content string, mode os.FileMode) error
 	ReadFile(path string) (*string, error)
+	ReadDir(path string) ([]string, error)
+	Remove(path string) error
 	Chown(path string, uid, gid int) error
 	Chmod(path string, mode os.FileMode) error
 	DiskUsage(path string) (GatewayVmDiskSample, error)
@@ -424,6 +426,20 @@ func EnsureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 			}
 			break
 		}
+	}
+	return nil
+}
+
+func EnsureOpenShellState(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) error {
+	if bundle == nil || bundle.OpenShell == nil {
+		return nil
+	}
+	res, err := MaterializeOpenShellState(deps.Fs, deps.StateRoot, bundle.OpenShell)
+	if err != nil {
+		return err
+	}
+	if res.Changed {
+		deps.Log(fmt.Sprintf("[vm-agent] materialized OpenShell sandbox config in %s (policy=%s, fingerprint=%s)", res.Dir, res.PolicyContainerPath, res.Fingerprint))
 	}
 	return nil
 }
@@ -917,6 +933,17 @@ func ApplyServices(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 		if !seen[svc.Config.Image] {
 			seen[svc.Config.Image] = true
 			imgs = append(imgs, svc.Config.Image)
+		}
+	}
+	if bundle != nil && bundle.OpenShell != nil && isPullableOpenShellImage(bundle.OpenShell.Image) {
+		for _, svc := range services {
+			if svc.Name == "octogee-gateway" {
+				if !seen[bundle.OpenShell.Image] {
+					seen[bundle.OpenShell.Image] = true
+					imgs = append(imgs, bundle.OpenShell.Image)
+				}
+				break
+			}
 		}
 	}
 	if err := ensureImages(ctx, deps, imgs); err != nil {
@@ -1498,6 +1525,9 @@ func ConvergeOnce(
 		return checkpointHomeIfDue(ctx, deps, bundle, signal, next, scheduledDue), nil
 	}
 	if err := releaseHomeWriterHold(ctx, deps, bundle, running); err != nil {
+		return state, err
+	}
+	if err := EnsureOpenShellState(deps, bundle); err != nil {
 		return state, err
 	}
 	desktopAuth, err := hostDesktopAuth(ctx, deps, next)

@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -523,6 +525,46 @@ func (f *fakeAgentFs) ReadFile(p string) (*string, error) {
 	}
 	s := v.content
 	return &s, nil
+}
+
+func (f *fakeAgentFs) ReadDir(p string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	prefix := strings.TrimRight(p, "/") + "/"
+	seen := make(map[string]bool)
+	for filePath := range f.files {
+		if strings.HasPrefix(filePath, prefix) {
+			rest := filePath[len(prefix):]
+			if rest != "" && !strings.Contains(rest, "/") {
+				seen[rest] = true
+			}
+		}
+	}
+	for dirPath := range f.dirs {
+		if strings.HasPrefix(dirPath, prefix) {
+			rest := dirPath[len(prefix):]
+			if rest != "" && !strings.Contains(rest, "/") {
+				seen[rest] = true
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func (f *fakeAgentFs) Remove(p string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.files, p)
+	delete(f.dirs, p)
+	return nil
 }
 
 func (f *fakeAgentFs) Chown(p string, uid, gid int) error {
