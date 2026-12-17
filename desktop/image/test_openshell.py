@@ -165,6 +165,7 @@ class OpenShellSystemdAndWrapperTests(unittest.TestCase):
         self.assertIn('StateDirectory=octogee/openshell', unit)
         self.assertIn('OPENSHELL_STATE_DIR=/var/lib/octogee/openshell', unit)
         self.assertIn('ProtectHome=true', unit)
+        self.assertIn('ExecStartPre=/usr/local/bin/octo-gateway-firewall', unit)
         self.assertIn('ExecStart=/usr/local/bin/octo-openshell-gateway', unit)
         self.assertNotIn('/home/octo', unit)
         self.assertTrue(os.access(WRAPPER, os.X_OK))
@@ -204,6 +205,7 @@ class OpenShellSystemdAndWrapperTests(unittest.TestCase):
             ok = subprocess.run(['bash', str(WRAPPER)], env=base_env, capture_output=True, text=True)
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn('--bind-address 127.0.0.1 --port 17670', ok.stdout)
+            self.assertNotIn('--policy', ok.stdout)
             self.assertIn(f'HOME={state}', ok.stdout)
             self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o700)
 

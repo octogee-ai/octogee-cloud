@@ -25,8 +25,13 @@ Environment=OPENSHELL_BIND_ADDRESS=127.0.0.1
 Environment=OPENSHELL_GATEWAY_HOST=127.0.0.1
 Environment=OPENSHELL_GATEWAY_PORT=17670
 Environment=OPENSHELL_GATEWAY_NAME=octogee
+# Pre-flight verified at gateway boot; OpenShell enforces policy per-sandbox via
+# OpenClaw (`plugins.entries.openshell.config.policy` -> `openshell sandbox create --policy`).
 Environment=OPENSHELL_POLICY_PATH=/etc/octogee/openshell-builder-policy.yaml
 EnvironmentFile=-/etc/octogee/openshell-gateway.env
+# Always enforce UFW + DOCKER-USER metadata/RFC1918/CGNAT/GKE egress rules
+# before the OpenShell gateway starts (octo-gateway-agent runs later).
+ExecStartPre=/usr/local/bin/octo-gateway-firewall
 ExecStart=/usr/local/bin/octo-openshell-gateway
 Restart=on-failure
 RestartSec=5

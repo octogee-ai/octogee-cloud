@@ -63,6 +63,28 @@ if op == '-L':
         sys.exit(1)
     sys.exit(0)
 
+if op == '-S':
+    if chain not in state['chains']:
+        print(f'iptables: No chain/target/match by that name.', file=sys.stderr)
+        sys.exit(1)
+    print(f'-N {chain}')
+    for rule in state['chains'][chain]:
+        # Match real Linux iptables -S canonicalization.
+        formatted = []
+        idx = 0
+        while idx < len(rule):
+            tok = rule[idx]
+            if tok == '--ctstate' and idx + 1 < len(rule) and rule[idx + 1] == 'ESTABLISHED,RELATED':
+                formatted.extend(['--ctstate', 'RELATED,ESTABLISHED'])
+                idx += 2
+                continue
+            formatted.append(tok)
+            if tok == 'REJECT' and (idx + 1 >= len(rule) or rule[idx + 1] != '--reject-with'):
+                formatted.extend(['--reject-with', 'icmp-port-unreachable'])
+            idx += 1
+        print(f'-A {chain} ' + ' '.join(formatted))
+    sys.exit(0)
+
 if op == '-C':
     if chain not in state['chains']:
         sys.exit(1)
@@ -81,6 +103,24 @@ if op == '-I':
         print('iptables: Index of insertion too big.', file=sys.stderr)
         sys.exit(1)
     state['chains'][chain].insert(pos, rule)
+    state_path.write_text(json.dumps(state))
+    sys.exit(0)
+
+if op == '-D':
+    if chain not in state['chains']:
+        sys.exit(1)
+    if len(rest) == 1 and rest[0].isdigit():
+        pos = int(rest[0]) - 1
+        if pos < 0 or pos >= len(state['chains'][chain]):
+            print('iptables: Index of deletion too big.', file=sys.stderr)
+            sys.exit(1)
+        state['chains'][chain].pop(pos)
+        state_path.write_text(json.dumps(state))
+        sys.exit(0)
+    if rest not in state['chains'][chain]:
+        print('iptables: Bad rule (does a matching rule exist in that chain?).', file=sys.stderr)
+        sys.exit(1)
+    state['chains'][chain].remove(rest)
     state_path.write_text(json.dumps(state))
     sys.exit(0)
 
@@ -254,7 +294,55 @@ class FirewallTests(unittest.TestCase):
             self.assertEqual(second.returncode, 0, second.stderr)
             self.assertEqual(self.read_docker_user(root), EXPECTED_DOCKER_USER_RULES)
             rerun_calls = self.read_iptables_calls(root)
-            self.assertFalse(any('-I' in call or '-A' in call for call in rerun_calls), rerun_calls)
+            self.assertFalse(any(op in call for call in rerun_calls for op in ('-I', '-A', '-D')), rerun_calls)
+
+    def test_repairs_out_of_order_and_premature_return_rules_while_preserving_custom_rules(self):
+        cases = [
+            (
+                'bridge-return-before-metadata-deny',
+                [
+                    ['-o', 'docker0', '-j', 'RETURN'],
+                    ['-d', '169.254.0.0/16', '-j', 'REJECT'],
+                    ['-j', 'RETURN'],
+                ],
+                EXPECTED_DOCKER_USER_RULES,
+            ),
+            (
+                'premature-return-and-reversed-rules',
+                [
+                    ['-j', 'RETURN'],
+                    ['-d', '34.118.224.0/20', '-j', 'REJECT'],
+                    ['-d', '10.0.0.0/8', '-j', 'REJECT'],
+                    ['-o', 'br-+', '-j', 'RETURN'],
+                    ['-d', '169.254.0.0/16', '-j', 'REJECT'],
+                    ['-m', 'conntrack', '--ctstate', 'ESTABLISHED,RELATED', '-j', 'RETURN'],
+                ],
+                EXPECTED_DOCKER_USER_RULES,
+            ),
+            (
+                'preserves-custom-admin-rule-after-managed-prefix',
+                [
+                    ['-j', 'RETURN'],
+                    ['-d', '169.254.0.0/16', '-j', 'REJECT'],
+                    ['-s', '203.0.113.5/32', '-j', 'DROP'],
+                ],
+                [*EXPECTED_DOCKER_USER_RULES[:-1], ['-s', '203.0.113.5/32', '-j', 'DROP'], ['-j', 'RETURN']],
+            ),
+        ]
+        for label, initial, expected in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                env = self.setup_mocks(root, initial_chains={'DOCKER-USER': initial})
+                first = subprocess.run(['bash', str(RUN)], env=env, capture_output=True, text=True)
+                self.assertEqual(first.returncode, 0, first.stderr)
+                self.assertEqual(self.read_docker_user(root), expected)
+
+                (root / 'iptables-calls.jsonl').unlink()
+                second = subprocess.run(['bash', str(RUN)], env=env, capture_output=True, text=True)
+                self.assertEqual(second.returncode, 0, second.stderr)
+                self.assertEqual(self.read_docker_user(root), expected)
+                rerun_calls = self.read_iptables_calls(root)
+                self.assertFalse(any(op in call for call in rerun_calls for op in ('-I', '-A', '-D')), rerun_calls)
 
     def test_restores_deleted_metadata_rule_in_exact_precedence_order(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -266,13 +354,14 @@ class FirewallTests(unittest.TestCase):
             self.assertEqual(self.read_docker_user(root), EXPECTED_DOCKER_USER_RULES)
 
     def test_stops_when_iptables_fails(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            env = self.setup_mocks(root, initial_chains={'DOCKER-USER': [['-j', 'RETURN']]})
-            env['IPTABLES_FAIL_ON'] = '-I'
-            env['IPTABLES_FAIL_CODE'] = '27'
-            result = subprocess.run(['bash', str(RUN)], env=env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 27, result.stderr)
+        for fail_op in ('-S', '-I'):
+            with self.subTest(fail_op=fail_op), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                env = self.setup_mocks(root, initial_chains={'DOCKER-USER': [['-j', 'RETURN']]})
+                env['IPTABLES_FAIL_ON'] = fail_op
+                env['IPTABLES_FAIL_CODE'] = '27'
+                result = subprocess.run(['bash', str(RUN)], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 27, result.stderr)
 
     def test_docker_user_blocks_metadata_private_cgnat_gke_while_preserving_bridge_and_return_traffic(self):
         with tempfile.TemporaryDirectory() as directory:

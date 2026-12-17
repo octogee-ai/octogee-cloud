@@ -55,26 +55,109 @@ ensure_docker_user_chain() {
   iptables -w -N "$DOCKER_USER_CHAIN" 2>/dev/null || iptables -w -L "$DOCKER_USER_CHAIN" -n >/dev/null
 }
 
-docker_user_pos=1
-ensure_docker_user_rule() {
-  if ! iptables -w -C "$DOCKER_USER_CHAIN" "$@" 2>/dev/null; then
-    iptables -w -I "$DOCKER_USER_CHAIN" "$docker_user_pos" "$@"
-  fi
-  docker_user_pos=$((docker_user_pos + 1))
+normalize_docker_user_rule() {
+  local rule="$1"
+  rule="${rule#"-A ${DOCKER_USER_CHAIN} "}"
+  rule="${rule//--ctstate RELATED,ESTABLISHED/--ctstate ESTABLISHED,RELATED}"
+  rule="${rule% --reject-with icmp-port-unreachable}"
+  printf '%s\n' "$rule"
+}
+
+DOCKER_MANAGED_RULES=()
+build_docker_managed_rules() {
+  DOCKER_MANAGED_RULES=(
+    "-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"
+    "-d ${DOCKER_METADATA_CIDR} -j REJECT"
+  )
+  local iface cidr
+  for iface in "${DOCKER_BRIDGE_IFACES[@]}"; do
+    DOCKER_MANAGED_RULES+=("-o ${iface} -j RETURN")
+  done
+  for cidr in "${DOCKER_BLOCKED_EGRESS_CIDRS[@]}"; do
+    DOCKER_MANAGED_RULES+=("-d ${cidr} -j REJECT")
+  done
+}
+
+is_managed_docker_user_rule() {
+  local candidate="$1" managed
+  for managed in "${DOCKER_MANAGED_RULES[@]}"; do
+    if [[ "$candidate" == "$managed" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+read_docker_user_rules() {
+  DOCKER_CURRENT_RULES=()
+  local output line
+  output="$(iptables -w -S "$DOCKER_USER_CHAIN")"
+  while IFS= read -r line; do
+    [[ "$line" == "-A ${DOCKER_USER_CHAIN} "* ]] || continue
+    DOCKER_CURRENT_RULES+=("$(normalize_docker_user_rule "$line")")
+  done <<< "$output"
+}
+
+docker_user_rules_converged() {
+  local managed_count="${#DOCKER_MANAGED_RULES[@]}"
+  local current_count="${#DOCKER_CURRENT_RULES[@]}"
+  (( current_count >= managed_count + 1 )) || return 1
+
+  local i
+  for (( i = 0; i < managed_count; i++ )); do
+    [[ "${DOCKER_CURRENT_RULES[$i]}" == "${DOCKER_MANAGED_RULES[$i]}" ]] || return 1
+  done
+
+  # Ensure no duplicate managed rule or premature unconditional -j RETURN
+  # appears after our managed prefix, and the final rule is -j RETURN.
+  [[ "${DOCKER_CURRENT_RULES[$((current_count - 1))]}" == "-j RETURN" ]] || return 1
+  for (( i = managed_count; i < current_count - 1; i++ )); do
+    if [[ "${DOCKER_CURRENT_RULES[$i]}" == "-j RETURN" ]] || is_managed_docker_user_rule "${DOCKER_CURRENT_RULES[$i]}"; then
+      return 1
+    fi
+  done
+  return 0
 }
 
 install_docker_user_rules() {
   ensure_docker_user_chain
-  ensure_docker_user_rule -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-  ensure_docker_user_rule -d "$DOCKER_METADATA_CIDR" -j REJECT
-  local iface cidr
-  for iface in "${DOCKER_BRIDGE_IFACES[@]}"; do
-    ensure_docker_user_rule -o "$iface" -j RETURN
+  build_docker_managed_rules
+  read_docker_user_rules
+
+  if docker_user_rules_converged; then
+    return 0
+  fi
+
+  # Insert managed rules in exact precedence order at positions 1..N first so
+  # out-of-order rules are immediately shadowed without an unprotected window.
+  local managed_count="${#DOCKER_MANAGED_RULES[@]}"
+  local pos=1 i rule
+  local -a rule_words
+  for (( i = 0; i < managed_count; i++ )); do
+    read -r -a rule_words <<< "${DOCKER_MANAGED_RULES[$i]}"
+    iptables -w -I "$DOCKER_USER_CHAIN" "$pos" "${rule_words[@]}"
+    pos=$((pos + 1))
   done
-  for cidr in "${DOCKER_BLOCKED_EGRESS_CIDRS[@]}"; do
-    ensure_docker_user_rule -d "$cidr" -j REJECT
+
+  # Prune stale/duplicate managed rules and any non-trailing unconditional
+  # -j RETURN from positions > N (top-down from the end so indices stay valid),
+  # preserving any custom non-managed rules and a single trailing -j RETURN.
+  local old_count="${#DOCKER_CURRENT_RULES[@]}"
+  local total=$((managed_count + old_count))
+  local has_trailing_return=0
+  for (( i = old_count - 1; i >= 0; i-- )); do
+    local chain_idx=$((managed_count + i + 1))
+    rule="${DOCKER_CURRENT_RULES[$i]}"
+    if (( chain_idx == total )) && [[ "$rule" == "-j RETURN" ]]; then
+      has_trailing_return=1
+      continue
+    fi
+    if [[ "$rule" == "-j RETURN" ]] || is_managed_docker_user_rule "$rule"; then
+      iptables -w -D "$DOCKER_USER_CHAIN" "$chain_idx"
+    fi
   done
-  if ! iptables -w -C "$DOCKER_USER_CHAIN" -j RETURN 2>/dev/null; then
+
+  if (( has_trailing_return == 0 )); then
     iptables -w -A "$DOCKER_USER_CHAIN" -j RETURN
   fi
 }

@@ -17,6 +17,7 @@ var JournalForwardedUnits = []string{
 	"octo-home-migrate.service",
 	"octo-limine-enroll.service",
 	"octo-metadata-ssh-keys.service",
+	"octo-openshell-gateway.service",
 	"octo-seatd.service",
 }
 

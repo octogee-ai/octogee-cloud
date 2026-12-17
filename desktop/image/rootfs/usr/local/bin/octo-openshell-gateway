@@ -6,6 +6,10 @@ RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/octogee-openshell}"
 BIND_HOST="${OPENSHELL_GATEWAY_HOST:-127.0.0.1}"
 BIND_PORT="${OPENSHELL_GATEWAY_PORT:-17670}"
 GATEWAY_NAME="${OPENSHELL_GATEWAY_NAME:-octogee}"
+# Operator baseline policy pre-flight path. OpenShell enforces policy YAML per-sandbox
+# (passed by OpenClaw via `openshell sandbox create --policy <path>` from
+# `plugins.entries.openshell.config.policy`), not as a daemon flag on openshell-gateway;
+# we verify it is present and readable here so the gateway fails closed if it is missing.
 POLICY_PATH="${OPENSHELL_POLICY_PATH:-/etc/octogee/openshell-builder-policy.yaml}"
 LSM_FILE="${OCTO_SECURITY_LSM_FILE:-/sys/kernel/security/lsm}"
 OPENSHELL_BIN="${OPENSHELL_BIN:-/usr/local/bin/openshell}"
