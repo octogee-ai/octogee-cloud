@@ -87,6 +87,10 @@ if [[ -n "${OCTOGEE_IMAGE_FINGERPRINT:-}" ]]; then
   image_labels+=",input-a=${OCTOGEE_IMAGE_FINGERPRINT:0:32},input-b=${OCTOGEE_IMAGE_FINGERPRINT:32:32}"
 fi
 openshell_env_args=""
+if [[ -n "${OCTOGEE_INSTALL_OPENSHELL:-}" ]]; then
+  [[ "$OCTOGEE_INSTALL_OPENSHELL" =~ ^[01]$ ]] || { echo "invalid OCTOGEE_INSTALL_OPENSHELL (expected 0 or 1)" >&2; exit 2; }
+  openshell_env_args+=" OCTOGEE_INSTALL_OPENSHELL='$OCTOGEE_INSTALL_OPENSHELL'"
+fi
 if [[ -n "${OPENSHELL_VERSION:-}" ]]; then
   [[ "$OPENSHELL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]] || { echo "invalid OPENSHELL_VERSION" >&2; exit 2; }
   openshell_env_args+=" OPENSHELL_VERSION='$OPENSHELL_VERSION'"

@@ -16,10 +16,18 @@ NOVNC_VERSION="${NOVNC_VERSION:-1.7.0}"
 NOVNC_SHA256="${NOVNC_SHA256:-b1003a11b6e6e8d8f7f5e5586daae7f8ca651d8aee0aa155ff9ac841c48f52c6}"
 WEBSOCKIFY_VERSION="${WEBSOCKIFY_VERSION:-0.13.0}"
 # Optional distro-agnostic NVIDIA OpenShell release tarball pin (no snapd required).
-# Set OPENSHELL_SHA256 (and optionally OPENSHELL_GATEWAY_SHA256) to a pinned 64-hex
-# SHA-256 digest from https://github.com/ai-openshell/openshell/releases to enable
-# verified installation; left empty by default so customize.sh never runs an unverified download.
-OPENSHELL_VERSION="${OPENSHELL_VERSION:-0.1.11}"
+# Verified official NVIDIA OpenShell v0.1.13 release SHA-256 digests from
+# https://github.com/ai-openshell/openshell/releases/tag/v0.1.13.
+# Set OCTOGEE_INSTALL_OPENSHELL=1 to opt into installing the pinned v0.1.13 CLI and
+# gateway daemon binaries automatically, or pass explicit OPENSHELL_SHA256 (and
+# optionally OPENSHELL_GATEWAY_SHA256) overrides. Left disabled by default
+# (OCTOGEE_INSTALL_OPENSHELL=0) so customize.sh never downloads unless opted in.
+OPENSHELL_PINNED_VERSION="0.1.13"
+OPENSHELL_PINNED_CLI_SHA256_X86_64="7ecfbee3b9f2014673ba5efe8ac3be9d702d1b030bdff99573bbf29148d9c26d"
+OPENSHELL_PINNED_CLI_SHA256_AARCH64="9efb180e0dc7df990c52410b0ca0264b941aa258efbac960289778173d77bb29"
+OPENSHELL_PINNED_GATEWAY_SHA256_X86_64="db42ffe84f9e8fd83232e6b83aea72d160522a4e10cffbe75425034e921af2e9"
+OCTOGEE_INSTALL_OPENSHELL="${OCTOGEE_INSTALL_OPENSHELL:-0}"
+OPENSHELL_VERSION="${OPENSHELL_VERSION:-${OPENSHELL_PINNED_VERSION}}"
 OPENSHELL_ARCH="${OPENSHELL_ARCH:-x86_64}"
 OPENSHELL_SHA256="${OPENSHELL_SHA256:-}"
 OPENSHELL_RELEASE_BASE_URL="${OPENSHELL_RELEASE_BASE_URL:-https://github.com/ai-openshell/openshell/releases/download}"
@@ -106,7 +114,7 @@ install_openshell_tarball() {
     && printf '%s  %s\n' "$sha256" "$tmp/release.tgz" | sha256sum -c --quiet - \
     && mkdir -p "$tmp/extract" \
     && tar -xzf "$tmp/release.tgz" -C "$tmp/extract"; then
-    bin="$(find "$tmp/extract" -type f -name "$binary_name" | head -n1)"
+    bin="$(find "$tmp/extract" -type f -name "$binary_name" -print -quit)"
     if [[ -z "$bin" ]]; then
       echo "customize.sh: ${label} archive did not contain binary ${binary_name}" >&2
       status=1
@@ -121,8 +129,15 @@ install_openshell_tarball() {
 }
 
 install_openshell() {
-  if [[ -z "$OPENSHELL_SHA256" && -z "$OPENSHELL_GATEWAY_SHA256" ]]; then
-    log "openshell ${OPENSHELL_VERSION} skipped (set OPENSHELL_SHA256 to install verified release tarball)"
+  case "$OCTOGEE_INSTALL_OPENSHELL" in
+    0|1) ;;
+    *)
+      echo "customize.sh: invalid OCTOGEE_INSTALL_OPENSHELL: $OCTOGEE_INSTALL_OPENSHELL (expected 0 or 1)" >&2
+      return 1
+      ;;
+  esac
+  if [[ "$OCTOGEE_INSTALL_OPENSHELL" != 1 && -z "$OPENSHELL_SHA256" && -z "$OPENSHELL_GATEWAY_SHA256" ]]; then
+    log "openshell ${OPENSHELL_VERSION} skipped (set OPENSHELL_SHA256 or OCTOGEE_INSTALL_OPENSHELL=1 to install verified release tarball)"
     return 0
   fi
   [[ "$OPENSHELL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]] || {
@@ -133,14 +148,32 @@ install_openshell() {
     echo "customize.sh: unsupported OPENSHELL_ARCH: $OPENSHELL_ARCH" >&2
     return 1
   }
-  if [[ -n "$OPENSHELL_SHA256" ]]; then
+  local cli_sha256="$OPENSHELL_SHA256"
+  local gw_sha256="$OPENSHELL_GATEWAY_SHA256"
+  if [[ "$OCTOGEE_INSTALL_OPENSHELL" == 1 ]]; then
+    if [[ "$OPENSHELL_VERSION" == "$OPENSHELL_PINNED_VERSION" ]]; then
+      if [[ -z "$cli_sha256" ]]; then
+        case "$OPENSHELL_ARCH" in
+          x86_64) cli_sha256="$OPENSHELL_PINNED_CLI_SHA256_X86_64" ;;
+          aarch64) cli_sha256="$OPENSHELL_PINNED_CLI_SHA256_AARCH64" ;;
+        esac
+      fi
+      if [[ -z "$gw_sha256" && "$OPENSHELL_ARCH" == x86_64 ]]; then
+        gw_sha256="$OPENSHELL_PINNED_GATEWAY_SHA256_X86_64"
+      fi
+    elif [[ -z "$cli_sha256" && -z "$gw_sha256" ]]; then
+      echo "customize.sh: no pinned OpenShell SHA-256 for version ${OPENSHELL_VERSION} (${OPENSHELL_ARCH}); pass explicit OPENSHELL_SHA256" >&2
+      return 1
+    fi
+  fi
+  if [[ -n "$cli_sha256" ]]; then
     log "openshell ${OPENSHELL_VERSION} (${OPENSHELL_ARCH} musl tarball)"
-    install_openshell_tarball "OPENSHELL_SHA256" "$OPENSHELL_TARBALL_URL" "$OPENSHELL_SHA256" "openshell" "$OPENSHELL_INSTALL_DIR"
+    install_openshell_tarball "OPENSHELL_SHA256" "$OPENSHELL_TARBALL_URL" "$cli_sha256" "openshell" "$OPENSHELL_INSTALL_DIR"
     "${OPENSHELL_INSTALL_DIR}/openshell" --version >/dev/null
   fi
-  if [[ -n "$OPENSHELL_GATEWAY_SHA256" ]]; then
+  if [[ -n "$gw_sha256" ]]; then
     log "openshell-gateway ${OPENSHELL_VERSION} (${OPENSHELL_ARCH} tarball)"
-    install_openshell_tarball "OPENSHELL_GATEWAY_SHA256" "$OPENSHELL_GATEWAY_TARBALL_URL" "$OPENSHELL_GATEWAY_SHA256" "openshell-gateway" "$OPENSHELL_INSTALL_DIR"
+    install_openshell_tarball "OPENSHELL_GATEWAY_SHA256" "$OPENSHELL_GATEWAY_TARBALL_URL" "$gw_sha256" "openshell-gateway" "$OPENSHELL_INSTALL_DIR"
   fi
   if [[ "${BASE_ONLY:-0}" != 1 ]]; then
     systemctl enable octo-openshell-gateway.service

@@ -135,6 +135,10 @@ customize_guest() {
   log "gateway image"
   preload_gateway_image
   local openshell_guest_env=""
+  if [[ -n "${OCTOGEE_INSTALL_OPENSHELL:-}" ]]; then
+    [[ "$OCTOGEE_INSTALL_OPENSHELL" =~ ^[01]$ ]] || die "invalid OCTOGEE_INSTALL_OPENSHELL"
+    openshell_guest_env+=" OCTOGEE_INSTALL_OPENSHELL=${OCTOGEE_INSTALL_OPENSHELL}"
+  fi
   if [[ -n "${OPENSHELL_VERSION:-}" ]]; then
     [[ "$OPENSHELL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]] || die "invalid OPENSHELL_VERSION"
     openshell_guest_env+=" OPENSHELL_VERSION=${OPENSHELL_VERSION}"

@@ -41,6 +41,8 @@ test -e "$global_root/@openai/codex" || fail "@openai/codex is absent from $glob
 test -x "$tool_bin/claude" || fail "$tool_bin/claude is not executable"
 "$tool_bin/claude" --version >/dev/null || fail "claude --version failed"
 test -x "$tool_bin/codex" || fail "$tool_bin/codex is not executable"
+test -x "$tool_bin/openshell" || fail "$tool_bin/openshell is not executable"
+"$tool_bin/openshell" --version >/dev/null || fail "openshell --version failed"
 test ! -e "$global_root/@sparticuz/chromium" || fail "@sparticuz/chromium must not be installed under $global_root"
 test -x "$chromium_bin" || fail "$chromium_bin is not executable"
 test -x "$gh_bin" || fail "gh is not executable: ${gh_bin:-not on PATH}"

@@ -34,7 +34,7 @@ function fakeImage({
   bundledParallel = true,
   stagedPlugins = [],
   globalPackages = ["@anthropic-ai/claude-code", "@openai/codex"],
-  tools = ["claude", "codex"],
+  tools = ["claude", "codex", "openshell"],
   chromium = true,
   ghLeaksSessionBus = false,
 }: ImageShape = {}) {
@@ -188,13 +188,23 @@ describe("gateway runtime image gate", () => {
     expect(result.stderr).toContain(`${missing} is absent`);
   });
 
-  it.each(["claude", "codex"])("rejects a non-executable %s launcher", (tool) => {
-    const image = fakeImage({ tools: ["claude", "codex"].filter((name) => name !== tool) });
+  it.each(["claude", "codex", "openshell"])("rejects a non-executable %s launcher", (tool) => {
+    const image = fakeImage({ tools: ["claude", "codex", "openshell"].filter((name) => name !== tool) });
 
     const result = verify("gateway", image.env);
 
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain(`/${tool} is not executable`);
+  });
+
+  it.each(["gateway", "isolated"])("rejects a %s image whose openshell --version fails", (profile) => {
+    const image = fakeImage();
+    writeFileSync(join(image.env.OCTOGEE_TOOL_BIN_DIR, "openshell"), "#!/usr/bin/env bash\nexit 1\n");
+
+    const result = verify(profile, { ...image.env, ...image.toolchainEnv });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("openshell --version failed");
   });
 
   it.each(["gateway", "isolated"])("rejects a %s image whose executable Claude launcher is an installer placeholder", (profile) => {

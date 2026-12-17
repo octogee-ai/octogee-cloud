@@ -63,6 +63,31 @@ RUN chmod 1777 /tmp && apt-get update && apt-get install -y --no-install-recomme
     && rm /tmp/fd.deb \
     && rm -rf /var/lib/apt/lists/*
 
+ARG OPENSHELL_VERSION=0.1.13
+
+RUN set -euo pipefail; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) \
+        OPENSHELL_ARCH=x86_64; \
+        OPENSHELL_SHA256=7ecfbee3b9f2014673ba5efe8ac3be9d702d1b030bdff99573bbf29148d9c26d ;; \
+      arm64) \
+        OPENSHELL_ARCH=aarch64; \
+        OPENSHELL_SHA256=9efb180e0dc7df990c52410b0ca0264b941aa258efbac960289778173d77bb29 ;; \
+      *) echo "Unsupported openshell architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    OPENSHELL_TMP="$(mktemp -d)"; \
+    trap 'rm -rf "$OPENSHELL_TMP"' EXIT; \
+    curl -fsSL --retry 3 --retry-all-errors \
+      "https://github.com/ai-openshell/openshell/releases/download/v${OPENSHELL_VERSION}/openshell-${OPENSHELL_ARCH}-unknown-linux-musl.tar.gz" \
+      -o "$OPENSHELL_TMP/openshell.tar.gz"; \
+    echo "${OPENSHELL_SHA256}  $OPENSHELL_TMP/openshell.tar.gz" | sha256sum -c -; \
+    mkdir -p "$OPENSHELL_TMP/extract"; \
+    tar -xzf "$OPENSHELL_TMP/openshell.tar.gz" -C "$OPENSHELL_TMP/extract"; \
+    OPENSHELL_BIN="$(find "$OPENSHELL_TMP/extract" -type f -name openshell -print -quit)"; \
+    test -n "$OPENSHELL_BIN"; \
+    install -m 0755 "$OPENSHELL_BIN" /usr/local/bin/openshell; \
+    /usr/local/bin/openshell --version | grep -F "$OPENSHELL_VERSION"
+
 RUN sed -i 's|^Exec=/usr/bin/chromium %U$|Exec=/usr/local/bin/octo-desktop-browser --new-window %U|' /usr/share/applications/chromium.desktop \
     && grep -qxF 'Exec=/usr/local/bin/octo-desktop-browser --new-window %U' /usr/share/applications/chromium.desktop
 
