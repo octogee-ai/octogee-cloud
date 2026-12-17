@@ -79,11 +79,14 @@ func (s *profileSync) reconcile(ctx context.Context, slug, required string) erro
 		Action: "reconcile", AgentID: coach, AgentIDs: ids,
 		Credentials: creds, Disconnected: removed,
 	})
-	var result struct{ Ready, RestartRequired bool }
+	var result struct {
+		Ready, RestartRequired bool
+		Expired                []string
+	}
 	if err != nil || json.Unmarshal(response, &result) != nil || !result.Ready {
 		return errors.New("OpenClaw subscription profile update failed")
 	}
-	if required != "" && slices.Contains(removed, required) {
+	if required != "" && (slices.Contains(removed, required) || slices.Contains(result.Expired, required)) {
 		return errors.New("selected subscription is unavailable")
 	}
 	if result.RestartRequired {

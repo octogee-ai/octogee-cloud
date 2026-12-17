@@ -284,3 +284,58 @@ func (r *deliveryRPC) ChannelsStop(ctx context.Context, channel, id string) erro
 	r.stops++
 	return nil
 }
+
+func TestBuilderPatchingRebindsSignedRetryAttempt(t *testing.T) {
+	root := t.TempDir()
+	slot := filepath.Join(root, ".migration-publications", "alice", "publishing")
+	if err := os.MkdirAll(slot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	baseTx := func(phase, attempt string) *publication {
+		return &publication{
+			stageReceipt: stageReceipt{
+				Slug:      "alice",
+				Phase:     phase,
+				Expedited: true,
+				Preserve:  true,
+				Attempt:   attempt,
+			},
+			root:    root,
+			dir:     slot,
+			current: func(context.Context) error { return nil },
+		}
+	}
+
+	// Post-commit "applied" must still reject a different attempt ID.
+	applied := baseTx("applied", "attempt-1")
+	m := &MigrationHTTPState{OpenClawDir: root, Lifecycle: &LifecycleService{inFlightSlugs: map[string]bool{}, inFlightUIDs: map[string]bool{}, appliedFP: map[string]string{}}}
+	d := &sharedDelivery{
+		m:       m,
+		tx:      applied,
+		scope:   transferScope{slug: "alice"},
+		claim:   transferClaim{custody: sourcetransferstage.IdentityCustody{UID: "uid-1"}},
+		builder: &builderAdmission{attempt: "attempt-2", preserve: true},
+	}
+	if err := d.publish(t.Context(), "", true); !errors.Is(err, errRefuseStage) {
+		t.Fatalf("applied phase accepted different attempt: %v", err)
+	}
+	if applied.Attempt != "attempt-1" {
+		t.Fatalf("applied attempt mutated to %q", applied.Attempt)
+	}
+
+	// Pre-commit "patching" rebinds Attempt to the new signed retry and persists it
+	// before advancing to apply (which fails here on nil activation, after rebinding).
+	patching := baseTx("patching", "attempt-1")
+	d.tx = patching
+	_ = d.publish(t.Context(), "", true)
+	if patching.Attempt != "attempt-2" {
+		t.Fatalf("patching phase did not rebind attempt, got %q", patching.Attempt)
+	}
+	var persisted stageReceipt
+	if err := readReceipt(filepath.Join(slot, "intent.json"), &persisted); err != nil {
+		t.Fatalf("read persisted intent: %v", err)
+	}
+	if persisted.Attempt != "attempt-2" || persisted.Phase != "patching" {
+		t.Fatalf("persisted intent mismatch: %+v", persisted)
+	}
+}

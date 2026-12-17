@@ -43,6 +43,15 @@ it("restores and removes a subscription without replacing an unrelated OpenClaw 
       ...input, disconnected: ["openai", "google", "anthropic"], credentials: [],
     }, dir);
     expect(await readAuthProfileStore(agentDir)).toEqual({ version: 1, profiles: other });
+    const expiredSso = JSON.stringify({
+      claudeAiOauth: { accessToken: "a", refreshToken: "r", expiresAt: 1000 },
+    });
+    const expiredResult = await updateOpenClawProfiles(dir, {
+      ...input, disconnected: ["openai", "google"],
+      credentials: [{ provider: "anthropic", secretName: "byosub-owner-anthropic", credential: expiredSso }],
+    }, dir, 2000);
+    expect(expiredResult).toEqual({ ready: true, expired: ["anthropic"] });
+    expect(await readAuthProfileStore(agentDir)).toEqual({ version: 1, profiles: other });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
