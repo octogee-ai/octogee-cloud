@@ -145,3 +145,79 @@ func TestObserveWriterCAS(t *testing.T) {
 		})
 	}
 }
+
+func TestObserveAndReloadWriterContinuesOnNodeBindAndStopsOnExclusion(t *testing.T) {
+	baseRoot := func() platformstate.GatewayRoot {
+		return platformstate.GatewayRoot{
+			GatewayID:       "gw",
+			Revision:        "r1",
+			CreatedAt:       1000,
+			DesiredRelease:  1,
+			GatewayClass:    "isolated",
+			DesiredStatus:   "running",
+			OwnerUID:        new("owner"),
+			Allocation:      &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", Generation: 3, LeaseID: "lease", ClaimedByUID: "owner", EphemeralHomeGiB: new(4)},
+			EphemeralWriter: map[string]any{"podName": "pod", "podUid": "pod-uid"},
+		}
+	}
+
+	t.Run("reloads updated root and continues in same tick after binding node", func(t *testing.T) {
+		root := baseRoot()
+		f := &writerFixture{t: t, observation: kube.WriterObservation{ProviderID: writerProviderID, InstanceID: "123"}}
+		reloaded := 0
+		next, proceed, err := observeAndReloadWriter(t.Context(), root, nil, 5000, "writer-fixture", f, f, f, func(_ context.Context, id string) (*platformstate.GatewayRoot, error) {
+			reloaded++
+			if id != "gw" {
+				t.Fatalf("unexpected id %s", id)
+			}
+			updated := root
+			updated.Revision = "r2"
+			updated.EphemeralWriter = f.patch
+			return &updated, nil
+		})
+		if err != nil || !proceed || reloaded != 1 || next.Revision != "r2" || next.EphemeralWriter["node"] == nil {
+			t.Fatalf("next=%+v proceed=%v err=%v reloaded=%d", next, proceed, err, reloaded)
+		}
+	})
+
+	t.Run("stops same-tick reconciliation after recording exclusion", func(t *testing.T) {
+		root := baseRoot()
+		f := &writerFixture{t: t, observation: kube.WriterObservation{Terminal: true}}
+		next, proceed, err := observeAndReloadWriter(t.Context(), root, nil, 5000, "writer-fixture", f, f, f, func(_ context.Context, _ string) (*platformstate.GatewayRoot, error) {
+			updated := root
+			updated.Revision = "r2"
+			updated.EphemeralWriter = f.patch
+			return &updated, nil
+		})
+		if err != nil || proceed || next.Revision != "r1" {
+			t.Fatalf("next=%+v proceed=%v err=%v", next, proceed, err)
+		}
+	})
+
+	t.Run("stops when reloaded root changed release or retired", func(t *testing.T) {
+		root := baseRoot()
+		f := &writerFixture{t: t, observation: kube.WriterObservation{ProviderID: writerProviderID, InstanceID: "123"}}
+		_, proceed, err := observeAndReloadWriter(t.Context(), root, nil, 5000, "writer-fixture", f, f, f, func(_ context.Context, _ string) (*platformstate.GatewayRoot, error) {
+			updated := root
+			updated.Revision = "r2"
+			updated.DesiredRelease = 2
+			updated.EphemeralWriter = f.patch
+			return &updated, nil
+		})
+		if err != nil || proceed {
+			t.Fatalf("proceed=%v err=%v", proceed, err)
+		}
+	})
+
+	t.Run("propagates reload error without continuing", func(t *testing.T) {
+		root := baseRoot()
+		f := &writerFixture{t: t, observation: kube.WriterObservation{ProviderID: writerProviderID, InstanceID: "123"}}
+		boom := errors.New("db unavailable")
+		_, proceed, err := observeAndReloadWriter(t.Context(), root, nil, 5000, "writer-fixture", f, f, f, func(_ context.Context, _ string) (*platformstate.GatewayRoot, error) {
+			return nil, boom
+		})
+		if !errors.Is(err, boom) || proceed {
+			t.Fatalf("proceed=%v err=%v", proceed, err)
+		}
+	})
+}

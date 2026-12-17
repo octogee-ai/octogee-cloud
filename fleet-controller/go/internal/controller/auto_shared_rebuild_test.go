@@ -166,11 +166,11 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 		check(json.NewEncoder(w).Encode(response))
 		return w.Result(), nil
 	})
-	for _, phase := range []string{"saved", "prepared", "excluding", "excluded", "holding", "restored", "staged", "acknowledged", "activated", "serving", "complete"} {
+	for _, phase := range []string{"saved", "prepared", "excluding", "excluded", "holding"} {
 		if len(selectOperations([]platformstate.OperationRecord{op}, d.now().UnixMilli())) != 1 {
 			t.Fatal("worker not selected", phase)
 		}
-		if phase == "prepared" && (d.advanceOperation(ctx, op) == nil || excluded) {
+		if phase == "prepared" && (d.durableRebuildStep(ctx, op) == nil || excluded) {
 			t.Fatal("unverified config accepted")
 		}
 		if phase == "holding" {
@@ -183,44 +183,7 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 			check(db.AgentStores.Put(ctx, uid, history[0]))
 			delete(endpoints, from)
 		}
-		if phase == "restored" {
-			if op.SchedulerHandoffReleased == nil || *op.SchedulerHandoffReleased || op.SchedulerHandoffReleasedAt != nil {
-				t.Fatal("missing held scheduler")
-			}
-			before := op.Revision
-			_, err := loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: d.now().UnixMilli() + 1, Now: d.now})
-			check(err)
-			recovered, err := db.Journal.GetOperation(ctx, op.ID)
-			check(err)
-			if recovered == nil || recovered.Revision != before {
-				t.Fatal("leader takeover changed dispatched restore")
-			}
-			other := pods[1]
-			other.UID = "replacement"
-			endpoints[to] = other
-			if d.advanceOperation(ctx, op) == nil || !missingReceipt {
-				t.Fatal("wrong pod restored")
-			}
-			endpoints[to] = pods[1]
-			if err := d.advanceOperation(ctx, op); err != errRebuildStores {
-				t.Fatal("missing receipt accepted", err)
-			}
-			delete(endpoints, to)
-			op, pods[1] = testSharedRetarget(t, d, op, pods[1])
-			to = textField(op.Input, "toGatewayId")
-			endpoints[to] = pods[1]
-			for _, next := range []string{"excluded", "holding"} {
-				check(d.advanceOperation(ctx, op))
-				current, e := db.Journal.GetOperation(ctx, op.ID)
-				check(e)
-				op = *current
-				if op.Output["phase"] != next {
-					t.Fatal("retarget did not revalidate", next, op.Output)
-				}
-			}
-
-		}
-		if err := d.advanceOperation(ctx, op); err != nil {
+		if err := d.durableRebuildStep(ctx, op); err != nil {
 			t.Fatalf("before %s: %v", phase, err)
 		}
 		next, e := db.Journal.GetOperation(ctx, op.ID)
@@ -234,6 +197,49 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 		if op.CutoverCommittedAt == nil && u.Gateway.GatewayID != from {
 			t.Fatal("source custody lost early")
 		}
+	}
+	if op.SchedulerHandoffReleased == nil || *op.SchedulerHandoffReleased || op.SchedulerHandoffReleasedAt != nil {
+		t.Fatal("missing held scheduler")
+	}
+	before := op.Revision
+	_, err := loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: d.now().UnixMilli() + 1, Now: d.now})
+	check(err)
+	recovered, err := db.Journal.GetOperation(ctx, op.ID)
+	check(err)
+	if recovered == nil || recovered.Revision != before {
+		t.Fatal("leader takeover changed dispatched restore")
+	}
+	other := pods[1]
+	other.UID = "replacement"
+	endpoints[to] = other
+	if d.durableRebuildStep(ctx, op) == nil || !missingReceipt {
+		t.Fatal("wrong pod restored")
+	}
+	endpoints[to] = pods[1]
+	if err := d.durableRebuildStep(ctx, op); err != errRebuildStores {
+		t.Fatal("missing receipt accepted", err)
+	}
+	delete(endpoints, to)
+	op, pods[1] = testSharedRetarget(t, d, op, pods[1])
+	to = textField(op.Input, "toGatewayId")
+	endpoints[to] = pods[1]
+	for _, next := range []string{"excluded", "holding"} {
+		check(d.durableRebuildStep(ctx, op))
+		current, e := db.Journal.GetOperation(ctx, op.ID)
+		check(e)
+		op = *current
+		if op.Output["phase"] != next {
+			t.Fatal("retarget did not revalidate", next, op.Output)
+		}
+	}
+	if err := d.advanceOperation(ctx, op); err != nil {
+		t.Fatalf("complete automatic rebuild in single tick: %v", err)
+	}
+	next, e := db.Journal.GetOperation(ctx, op.ID)
+	check(e)
+	op = *next
+	if op.Output["phase"] != "complete" {
+		t.Fatal("complete", op.Output)
 	}
 	if !activated || op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.RestoreAttempt["phase"] != "acknowledged" {
 		t.Fatal("incomplete", op.Output)

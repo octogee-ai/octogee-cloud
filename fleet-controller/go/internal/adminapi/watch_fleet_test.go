@@ -1,6 +1,9 @@
 package adminapi
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -87,6 +90,131 @@ func TestFleetPlacementChangesFromSQLRows(t *testing.T) {
 	change("operations", "warm", nil, true)
 }
 
+func TestFleetPlacementChangesOnEphemeralWriterExclusionAndPodLoss(t *testing.T) {
+	type row = map[string]any
+	clock := time.UnixMilli(2_000_000)
+	watches := newFakeWatchClient()
+	watches.records["gateways"] = []row{
+		{
+			"gateway_id":       "gw-ephem",
+			"desired_status":   "running",
+			"desired_release":  1,
+			"live_release":     1,
+			"latest_release":   1,
+			"ephemeral_writer": row{"podName": "pod-1", "podUid": "uid-1", "node": row{"providerId": "gce://p/z/n", "instanceId": "123"}},
+		},
+	}
+	watches.records["fleetRegistry"] = []row{
+		{
+			"gateway_id": "gw-ephem",
+			"heartbeat":  row{"lastHeartbeatAt": float64(clock.UnixMilli()), "status": "ready"},
+			"kubernetes": row{
+				"status":     "ready",
+				"observedAt": clock.UnixMilli(),
+				"pods": []any{
+					row{"name": "pod-a", "uid": "uid-a", "phase": "Running", "ready": true},
+					row{"name": "pod-b", "uid": "uid-b", "phase": "Running", "ready": true},
+				},
+			},
+		},
+	}
+	h := NewFleetEventHub(nil, watches, time.Minute, nil, func() time.Time { return clock })
+	events, stop := h.Subscribe()
+	defer h.Close()
+	defer stop()
+	next := func() FleetEvent {
+		t.Helper()
+		select {
+		case ev := <-events:
+			return ev
+		case <-time.After(2 * time.Second):
+			t.Fatal("missing fleet event")
+			return FleetEvent{}
+		}
+	}
+	for range 6 {
+		if ev := next(); ev.Kind != "placement-reset" {
+			t.Fatal(ev)
+		}
+	}
+	push := func(agg, key string, rec row, wantPlacement bool) {
+		t.Helper()
+		watches.pushChange(agg, platformstate.WatchChange{Type: platformstate.WatchChangeModified, Key: key, Record: rec})
+		ev := next()
+		if ev.Kind != "changed" || ev.Placement != wantPlacement {
+			t.Fatalf("%s %s: got %+v, want placement=%t", agg, key, ev, wantPlacement)
+		}
+	}
+
+	gw := row{
+		"gateway_id":       "gw-ephem",
+		"desired_status":   "running",
+		"desired_release":  1,
+		"live_release":     1,
+		"latest_release":   1,
+		"ephemeral_writer": row{"podName": "pod-1", "podUid": "uid-1", "node": row{"providerId": "gce://p/z/n", "instanceId": "123"}},
+	}
+	push("gateways", "gw-ephem", gw, false)
+
+	gwExcluded := row{
+		"gateway_id":       "gw-ephem",
+		"desired_status":   "running",
+		"desired_release":  1,
+		"live_release":     1,
+		"latest_release":   1,
+		"ephemeral_writer": row{"podName": "pod-1", "podUid": "uid-1", "node": row{"providerId": "gce://p/z/n", "instanceId": "123"}, "exclusion": row{"at": clock.UnixMilli(), "method": "compute-instance-gone"}},
+	}
+	push("gateways", "gw-ephem", gwExcluded, true)
+
+	gwFlushed := row{
+		"gateway_id":          "gw-ephem",
+		"desired_status":      "running",
+		"desired_release":     1,
+		"live_release":        1,
+		"latest_release":      1,
+		"ephemeral_writer":    gwExcluded["ephemeral_writer"],
+		"last_pre_stop_flush": row{"at": clock.UnixMilli(), "ok": true},
+	}
+	push("gateways", "gw-ephem", gwFlushed, true)
+
+	push("fleetRegistry", "gw-ephem", row{
+		"gateway_id": "gw-ephem",
+		"heartbeat":  row{"lastHeartbeatAt": float64(clock.UnixMilli()), "status": "ready"},
+		"kubernetes": row{
+			"status":     "ready",
+			"observedAt": clock.UnixMilli() + 5000,
+			"pods": []any{
+				row{"name": "pod-b", "uid": "uid-b", "phase": "Running", "ready": true},
+				row{"name": "pod-a", "uid": "uid-a", "phase": "Running", "ready": true},
+			},
+		},
+	}, false)
+
+	push("fleetRegistry", "gw-ephem", row{
+		"gateway_id": "gw-ephem",
+		"heartbeat":  row{"lastHeartbeatAt": float64(clock.UnixMilli()), "status": "ready"},
+		"kubernetes": row{
+			"status":     "ready",
+			"observedAt": clock.UnixMilli() + 6000,
+			"pods": []any{
+				row{"name": "pod-a", "uid": "uid-a", "phase": "Running", "ready": true},
+			},
+		},
+	}, true)
+
+	push("fleetRegistry", "gw-ephem", row{
+		"gateway_id": "gw-ephem",
+		"heartbeat":  row{"lastHeartbeatAt": float64(clock.UnixMilli()), "status": "ready"},
+		"kubernetes": row{
+			"status":     "ready",
+			"observedAt": clock.UnixMilli() + 7000,
+			"pods": []any{
+				row{"name": "pod-a", "uid": "uid-a", "phase": "Failed", "ready": false},
+			},
+		},
+	}, true)
+}
+
 func TestFleetEmitDuringClose(t *testing.T) {
 	h := NewFleetEventHub(nil, newFakeWatchClient(), time.Minute, nil, nil)
 	_, stop := h.Subscribe()
@@ -103,4 +231,33 @@ func TestFleetEmitDuringClose(t *testing.T) {
 	stop()
 	h.Close()
 	wg.Wait()
+}
+
+func TestLoopWakeupMiddlewareRoutesWriteTriggers(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method string
+		target string
+		status int
+		want   []string
+	}{
+		{name: "allocate wakes reconcile and operations", method: http.MethodPost, target: "/users/u1/isolated-gateway/allocate", status: http.StatusOK, want: []string{"convergence-reconcile", "journal-operations"}},
+		{name: "placement migration wakes operations", method: http.MethodPost, target: "/users/u1/placement-migrations", status: http.StatusAccepted, want: []string{"journal-operations"}},
+		{name: "dryRun does not wake", method: http.MethodPost, target: "/users/u1/placement-migrations?dryRun=true", status: http.StatusOK, want: nil},
+		{name: "GET does not wake", method: http.MethodGet, target: "/gateways", status: http.StatusOK, want: nil},
+		{name: "conflict does not wake", method: http.MethodPost, target: "/users/u1/isolated-gateway/allocate", status: http.StatusConflict, want: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var woken []string
+			h := withLoopWakeup(func(name string) { woken = append(woken, name) }, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+			}))
+			req := httptest.NewRequest(tc.method, tc.target, nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if !slices.Equal(woken, tc.want) {
+				t.Fatalf("woken=%v want=%v", woken, tc.want)
+			}
+		})
+	}
 }

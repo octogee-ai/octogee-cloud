@@ -81,7 +81,7 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 	}
 	mounted = true
 	check(d.compensateAutomatic(ctx, read()))
-	check(d.advanceOperation(ctx, read()))
+	check(d.durableRebuildStep(ctx, read()))
 	mounted = false
 	if d.advanceOperation(ctx, read()) == nil {
 		t.Fatal("resumed after losing owner")

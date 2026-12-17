@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -53,6 +54,7 @@ type ServerDeps struct {
 	SelectAdmissionCell            func(context.Context, *platformstate.Store) (*string, error)
 	Log                            func(string)
 	Now                            func() time.Time
+	WakeLoop                       func(name string)
 
 	Auditor       *MutationAuditor
 	AccountMeta   *ResolvedUserAccountStore
@@ -118,7 +120,7 @@ func NewServer(deps ServerDeps) *Server {
 		ipLim := NewRateLimiter(300, time.Minute, deps.Now)
 		uidLim := NewRateLimiter(30, time.Minute, deps.Now)
 		mw := NewRequireBuilderOwnerRebuild(deps.Identity, deps.ReviewBuilderOwnerProduct, ipLim, uidLim, deps.Log)
-		rootMux.Handle("/internal/builder-owner-rebuild/", http.StripPrefix("/internal/builder-owner-rebuild", mw(DryRunAdmitMiddleware(ownerMux))))
+		rootMux.Handle("/internal/builder-owner-rebuild/", http.StripPrefix("/internal/builder-owner-rebuild", mw(DryRunAdmitMiddleware(withLoopWakeup(deps.WakeLoop, ownerMux)))))
 	}
 
 	adminMux := http.NewServeMux()
@@ -249,7 +251,7 @@ func NewServer(deps ServerDeps) *Server {
 		Log:                deps.Log,
 	}, preAuthLimiter, actorLimiter)
 
-	adminChain := withLeaderHeaders(deps.LeaderStatus, adminAuth(DryRunAdmitMiddleware(adminMux)))
+	adminChain := withLeaderHeaders(deps.LeaderStatus, adminAuth(DryRunAdmitMiddleware(withLoopWakeup(deps.WakeLoop, adminMux))))
 	rootMux.Handle("/api/admin/", http.StripPrefix("/api/admin", adminChain))
 
 	handler := CORSMiddleware(deps.AllowedOrigins, deps.AllowLocalOrigins, rootMux)
@@ -263,6 +265,96 @@ func NewServer(deps ServerDeps) *Server {
 
 func (s *Server) Handler() http.Handler {
 	return s.handler
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func loopsForWritePath(path string) []string {
+	switch {
+	case strings.HasSuffix(path, "/placement-migrations"),
+		strings.HasSuffix(path, "/migrate"),
+		strings.HasSuffix(path, "/confirm"),
+		strings.HasSuffix(path, "/resume-parked"),
+		strings.HasSuffix(path, "/cancel"),
+		strings.HasSuffix(path, "/retry-shared-rebuild"),
+		strings.HasSuffix(path, "/rollback-durable-rebuild"),
+		strings.HasSuffix(path, "/retarget-shared-rebuild"),
+		strings.HasSuffix(path, "/prewarm-guest-release"),
+		strings.HasSuffix(path, "/retire-owned"),
+		strings.HasSuffix(path, "/retire"),
+		strings.HasSuffix(path, "/delete"),
+		strings.HasSuffix(path, "/restart"),
+		strings.HasSuffix(path, "/recover-source"),
+		strings.HasSuffix(path, "/recover-restore"),
+		strings.HasSuffix(path, "/return/retry"):
+		return []string{"journal-operations"}
+	case strings.HasSuffix(path, "/isolated-gateway/allocate"),
+		strings.HasSuffix(path, "/isolated-gateway"),
+		strings.HasSuffix(path, "/isolated-gateway/repark"),
+		strings.HasSuffix(path, "/durable-rebuild/prepare"),
+		strings.HasSuffix(path, "/durable-rebuild/wake"),
+		strings.HasSuffix(path, "/prepare"),
+		strings.HasSuffix(path, "/deploy"),
+		strings.HasSuffix(path, "/rollback"),
+		strings.HasSuffix(path, "/desired-status"),
+		strings.HasSuffix(path, "/roll-recovery"),
+		strings.HasSuffix(path, "/recover-unreachable"),
+		strings.HasSuffix(path, "/activation-lease/return"),
+		strings.HasSuffix(path, "/activation-lease/fail-and-park"),
+		strings.HasSuffix(path, "/vm/replace"),
+		strings.HasSuffix(path, "/vm/archive"),
+		path == "/gateways",
+		strings.HasPrefix(path, "/gateways/"),
+		path == "/shared-gateways":
+		return []string{"convergence-reconcile", "journal-operations"}
+	default:
+		return nil
+	}
+}
+
+func withLoopWakeup(wake func(string), next http.Handler) http.Handler {
+	if wake == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.URL.Query().Get("dryRun") == "true" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		loops := loopsForWritePath(r.URL.Path)
+		if len(loops) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		rec := &statusCaptureWriter{ResponseWriter: w}
+		next.ServeHTTP(rec, r)
+		if rec.status >= 200 && rec.status < 300 {
+			for _, name := range loops {
+				wake(name)
+			}
+		}
+	})
 }
 
 func (s *Server) ListenAndServe(addr string) error {

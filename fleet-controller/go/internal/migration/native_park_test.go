@@ -59,3 +59,48 @@ func TestObservedNativePark(t *testing.T) {
 		t.Fatal("termination without confirmed cleanup failures")
 	}
 }
+
+func TestObservedNativeParkAfterSchedulerRestoreAndGraceWindow(t *testing.T) {
+	if cleanupGraceMs != 5_000 {
+		t.Fatalf("cleanupGraceMs = %d, want 5000", cleanupGraceMs)
+	}
+	type row = map[string]any
+	kind, at := "gce-vm", int64(200)
+	rt := &platformstate.FleetRegistryRecord{
+		GatewayID: "gw", Runtime: &kind,
+		VM:             row{"instanceId": "42", "startedAt": 100, "status": "SUSPENDED"},
+		VMInstance:     row{"ownerUid": "u", "builderSlug": "alice", "replicas": 1},
+		VMHome:         row{"checkpointAcknowledgedAt": at, "lastCheckpoint": row{"instanceId": "42", "completedAt": 201}},
+		VMBootRecovery: row{"ready": false, "observedAt": 201, "bundleVersion": "unavailable", "instanceId": "42", "freeBytes": int64(3 << 30), "retainedPoints": 1, "currentPointId": "boot-" + strings.Repeat("d", 32)},
+	}
+	retire := row{"name": retireNativeStep, "status": "done", "startedAt": 201, "completedAt": 202}
+	restoreRunning := row{"name": restoreStep, "status": "running", "startedAt": 202}
+	op := &platformstate.OperationRecord{
+		ID: "op", Kind: "migrate-user", Status: "running", CutoverCommittedAt: &at,
+		Input:  row{"uid": "u", "userSlug": "alice", "fromGatewayId": "gw", "source": "builder-activation-lease"},
+		Output: row{"returnInstance": "42"}, Steps: []any{retire, restoreRunning},
+	}
+	if !retiredBeforeRestore(*op) {
+		t.Fatal("expected retiredBeforeRestore to accept restore after retire")
+	}
+	retire["name"] = retryNativeStep
+	if !retiredBeforeRestore(*op) {
+		t.Fatal("expected retiredBeforeRestore to accept restore after retry")
+	}
+	retire["status"] = "failed"
+	if retiredBeforeRestore(*op) {
+		t.Fatal("accepted restore after failed retire")
+	}
+	retire["name"], retire["status"] = retireNativeStep, "done"
+
+	restoreDone := row{"name": restoreStep, "status": "done", "startedAt": 202, "completedAt": 205}
+	park := row{"name": parkNativeStep, "status": "running", "startedAt": 205}
+	op.Steps = []any{retire, restoreDone, park}
+	if !observedNativePark(rt, op) {
+		t.Fatal("expected observedNativePark to accept park after retire and restore")
+	}
+	retire["status"] = "failed"
+	if observedNativePark(rt, op) {
+		t.Fatal("accepted park without completed retirement before restore")
+	}
+}

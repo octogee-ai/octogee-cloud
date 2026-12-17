@@ -139,10 +139,11 @@ func ShouldReapOperation(op platformstate.OperationRecord, nowMs, baseStalenessM
 }
 
 type ReaperDeps struct {
-	Store       *platformstate.Store
-	Now         func() time.Time
-	StalenessMs int64
-	Logger      *servicelogger.Logger
+	Store         *platformstate.Store
+	Now           func() time.Time
+	StalenessMs   int64
+	Logger        *servicelogger.Logger
+	SkipOperation func(id string) bool
 }
 
 type ReaperResult struct {
@@ -165,6 +166,9 @@ func RunStuckOpReaperTick(ctx context.Context, deps ReaperDeps) (ReaperResult, e
 	nowMs := nowFn().UnixMilli()
 	res := ReaperResult{Scanned: len(running)}
 	for _, op := range running {
+		if deps.SkipOperation != nil && deps.SkipOperation(op.ID) {
+			continue
+		}
 		stuck, ageMs := ShouldReapOperation(op, nowMs, deps.StalenessMs)
 		if !stuck {
 			continue

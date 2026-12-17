@@ -7,13 +7,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
@@ -122,5 +126,139 @@ func TestLaunchProof(t *testing.T) {
 				t.Fatalf("%t %t %v", full, mismatch, err)
 			}
 		}
+	}
+}
+
+type countingProbeRunner struct {
+	calls    atomic.Int32
+	failOnce atomic.Bool
+	mismatch bool
+}
+
+func (r *countingProbeRunner) Run(_ context.Context, _ string, args ...string) (string, string, error) {
+	r.calls.Add(1)
+	if r.failOnce.Swap(false) {
+		return "", "", errors.New("transient exec error")
+	}
+	if r.mismatch && args[len(args)-1] == "target" {
+		return strings.Repeat("b", 64), "", nil
+	}
+	return strings.Repeat("a", 64), "", nil
+}
+
+func TestMeasureSharedPairCachesDeterministicResultsAndSkipsTransientErrors(t *testing.T) {
+	const host = "us-central1-docker.pkg.dev"
+	const repo = "test/repo/octogee-gateway"
+	blobs := map[string][]byte{}
+	put := func(v any) map[string]any {
+		data, ok := v.([]byte)
+		if !ok {
+			data, _ = json.Marshal(v)
+		}
+		hash := contentDigest(data)
+		blobs[hash] = data
+		return map[string]any{"digest": hash, "size": len(data)}
+	}
+	layer := func(name, content string) (map[string]any, string) {
+		var raw, compressed bytes.Buffer
+		tw := tar.NewWriter(&raw)
+		if err := tw.WriteHeader(&tar.Header{Name: name, Size: int64(len(content)), Mode: 0644}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		gz := gzip.NewWriter(&compressed)
+		if _, err := gz.Write(raw.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return put(compressed.Bytes()), contentDigest(raw.Bytes())
+	}
+	common, base := layer("usr/local/bin/node", "same")
+	buildPod := func(name, uid, ip, path, content string) surge.SurgePod {
+		suffix, diff := layer(path, content)
+		cfg := put(map[string]any{"config": map[string]any{"Env": []any{"BUILD_SHA=" + content}, "Entrypoint": []string{"/entrypoint"}}, "os": "linux", "architecture": "amd64", "rootfs": map[string]any{"type": "layers", "diff_ids": []string{base, diff}}})
+		manifest := put(map[string]any{"schemaVersion": 2, "layers": []any{common, suffix}, "config": cfg})
+		img := host + "/" + repo + "@" + manifest["digest"].(string)
+		return surge.SurgePod{Name: name, UID: uid, PodIP: ip, Ready: true, GatewayContainerRunning: true, Image: img, EdgeImage: img, ObservedGatewayImage: img, ObservedEdgeImage: img, GatewayContainerID: uid + "-gateway", EdgeContainerID: uid + "-gateway-edge"}
+	}
+
+	var registryReqs atomic.Int32
+	var failRegistry atomic.Bool
+	transport := registryTransport(func(req *http.Request) (*http.Response, error) {
+		registryReqs.Add(1)
+		if failRegistry.Swap(false) {
+			return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("unavailable"))}, nil
+		}
+		digest := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(blobs[digest]))}, nil
+	})
+	src := buildPod("pod-src", "source", "10.0.0.1", "app/gateway", "old")
+	dstOK := buildPod("pod-dst", "target", "10.0.0.2", "app/gateway", "new")
+	dstDiff := buildPod("pod-diff", "target-diff", "10.0.0.3", "usr/local/bin/node", "changed")
+
+	probes := &countingProbeRunner{}
+	d := &deploymentReconciler{
+		namespace:   "ns",
+		registry:    &registryAuthority{cfg: registryConfig{ProjectID: "test", Location: "us-central1", Repository: "repo"}, tokens: compute.StaticTokenProvider{Token: "fixture"}, client: &http.Client{Transport: transport}},
+		k8s:         kube.NewClient("ns", &sharedRebuildPods{endpoints: map[string]surge.SurgePod{"shared-a": src, "shared-b": dstOK}}),
+		probeRunner: probes,
+	}
+	state := migration.MoveState{Request: migration.HandoffRequest{From: "shared-a", To: "shared-b"}}
+
+	failRegistry.Store(true)
+	if err := d.measureSharedPair(t.Context(), state, src, dstOK); err == nil {
+		t.Fatal("expected transient registry error")
+	}
+	probes.failOnce.Store(true)
+	if err := d.measureSharedPair(t.Context(), state, src, dstOK); err == nil {
+		t.Fatal("expected transient probe error")
+	}
+	if err := d.measureSharedPair(t.Context(), state, src, dstOK); err != nil {
+		t.Fatalf("expected compatible pair after transient failures, got %v", err)
+	}
+	reqsAfterFirst := registryReqs.Load()
+	probesAfterFirst := probes.calls.Load()
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := d.measureSharedPair(t.Context(), state, src, dstOK); err != nil {
+				t.Errorf("cached compatible call failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if registryReqs.Load() != reqsAfterFirst || probes.calls.Load() != probesAfterFirst {
+		t.Fatalf("cache miss: registry %d->%d probes %d->%d", reqsAfterFirst, registryReqs.Load(), probesAfterFirst, probes.calls.Load())
+	}
+
+	if err := d.measureSharedPair(t.Context(), state, src, dstDiff); !errors.Is(err, migration.ErrRuntimeDifferent) {
+		t.Fatalf("expected ErrRuntimeDifferent, got %v", err)
+	}
+	reqsAfterDiff := registryReqs.Load()
+	if err := d.measureSharedPair(t.Context(), state, src, dstDiff); !errors.Is(err, migration.ErrRuntimeDifferent) {
+		t.Fatalf("expected cached ErrRuntimeDifferent, got %v", err)
+	}
+	if registryReqs.Load() != reqsAfterDiff {
+		t.Fatalf("ErrRuntimeDifferent was not cached: %d->%d", reqsAfterDiff, registryReqs.Load())
+	}
+
+	for i := range maxSharedPairCacheEntries + 10 {
+		d.storeSharedPair(fmt.Sprintf("img-%d\x00dst-%d", i, i), nil)
+	}
+	d.sharedPairMu.Lock()
+	size := len(d.sharedPairCache)
+	d.sharedPairMu.Unlock()
+	if size != maxSharedPairCacheEntries {
+		t.Fatalf("cache size = %d, want %d", size, maxSharedPairCacheEntries)
 	}
 }

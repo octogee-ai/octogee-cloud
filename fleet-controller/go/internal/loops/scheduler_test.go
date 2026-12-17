@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 )
@@ -61,5 +63,60 @@ func TestBackgroundLoopTickFailureSeverity(t *testing.T) {
 				t.Fatalf("record = %v, want severity %s with loop and cause", record, tc.severity)
 			}
 		})
+	}
+}
+
+func TestBackgroundLoopRunnerTriggerWakesImmediatelyAndCoalesces(t *testing.T) {
+	runner := NewBackgroundLoopRunner(nil)
+	var ticks atomic.Int32
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondDone := make(chan struct{})
+
+	if err := runner.Register(BackgroundLoopSpec{
+		Name:     "convergence-reconcile",
+		Interval: time.Hour,
+		Tick: func(context.Context) error {
+			n := ticks.Add(1)
+			if n == 1 {
+				close(firstStarted)
+				<-releaseFirst
+			} else if n == 2 {
+				close(secondDone)
+			}
+			return nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runner.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer runner.Stop()
+
+	runner.Trigger("unknown-loop")
+	runner.Trigger("convergence-reconcile")
+
+	select {
+	case <-firstStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("trigger did not wake loop immediately")
+	}
+
+	for range 10 {
+		runner.Trigger("convergence-reconcile")
+	}
+	close(releaseFirst)
+
+	select {
+	case <-secondDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued trigger did not fire follow-up tick")
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	if got := ticks.Load(); got != 2 {
+		t.Fatalf("ticks = %d, want 2", got)
 	}
 }

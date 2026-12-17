@@ -17,7 +17,7 @@ const (
 	parkNativeStep   = "park-native-computer"
 	retryNativeStep  = "retry-native-cleanup"
 	stopNativeStep   = "stop-native-computer"
-	cleanupGraceMs   = 60_000
+	cleanupGraceMs   = 5_000
 )
 
 var errAwaitingCheckpoint = errors.New("waiting for native writer checkpoint")
@@ -75,7 +75,7 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 		return tx.FleetRegistry.Patch(ctx, in.From, map[string]any{"vmHome": home}, fence)
 	}
 	held := home["returnOperationId"] != nil || home["checkpointRequestedAt"] != nil || home["parkRequestedAt"] != nil
-	if held && !(missed && (next == stopNativeStep || next == restoreStep)) {
+	if held && !(missed && (next == stopNativeStep || m.phase == stopNativeStep && next == restoreStep)) {
 		return refuse
 	}
 	if next == retryNativeStep {
@@ -89,8 +89,8 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 			return refuse
 		}
 	}
-	if next == restoreStep {
-		if (m.phase != parkNativeStep && m.phase != stopNativeStep) || m.MoveState.Source.DesiredStatus != "running" || rt.VMInstance == nil {
+	if m.phase == parkNativeStep || m.phase == stopNativeStep {
+		if m.MoveState.Source.DesiredStatus != "running" || rt.VMInstance == nil {
 			return refuse
 		}
 		instance := maps.Clone(rt.VMInstance)
@@ -128,7 +128,7 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 		out["nativeSourcePark"] = park
 		fields["output"] = out
 	}
-	if next == cleanupStep || next == "" {
+	if (next == cleanupStep && m.phase != parkNativeStep) || next == "" {
 		if m.MoveState.Source.DesiredStatus != "paused" || m.MoveState.Source.UpdatedBy != in.OperationID || !vmhealth.ReturnParkMatches(rt, &m.Operation, &m.User) {
 			return refuse
 		}
@@ -221,7 +221,7 @@ func (m *moveSession) native(ctx context.Context, src, dst surge.MoveEndpoint) e
 			}
 			err = client.Unmount(ctx, src.Pod, in.From, in.MigrationID, in.Slug)
 		}
-		next = parkNativeStep
+		next = restoreStep
 		if err != nil {
 			if !m.CanStopReturn() {
 				return err
@@ -252,13 +252,25 @@ func (m *moveSession) native(ctx context.Context, src, dst surge.MoveEndpoint) e
 			m.stopped = &compute.GuestDisks{}
 		}
 		err = m.Park(ctx, m.MoveState, m.stopped, m.check)
-		next = restoreStep
+		if m.phase == parkNativeStep && m.Transfer != nil && m.Transfer.RestoredTo == in.To {
+			next = cleanupStep
+		} else {
+			next = restoreStep
+		}
 	case restoreStep:
-		if m.MoveState.Source.DesiredStatus != "paused" || m.Operation.CutoverCommittedAt == nil {
-			return errors.New("native writer not parked")
+		if m.Operation.CutoverCommittedAt == nil {
+			return errors.New("native scheduler restore before cutover")
+		}
+		parked := m.MoveState.Source.DesiredStatus == "paused"
+		if !parked && !retiredBeforeRestore(m.Operation) {
+			return errors.New("native writer not retired or parked")
 		}
 		err = client.ActivateScheduler(ctx, dst.Pod, in.To, in.Slug, scheduler)
-		next = cleanupStep
+		if parked {
+			next = cleanupStep
+		} else {
+			next = parkNativeStep
+		}
 	case cleanupStep:
 		if m.Transfer == nil || m.Transfer.RestoredTo != in.To {
 			return errors.New("portable scheduler not activated")
@@ -286,9 +298,33 @@ func observedNativePark(rt *platformstate.FleetRegistryRecord, op *platformstate
 	prev, _ := op.Steps[n-2].(map[string]any)
 	park, _ := op.Steps[n-1].(map[string]any)
 	completed := retirementTime(prev, "completedAt")
-	return rt.VM["status"] == "SUSPENDED" && (prev["name"] == retireNativeStep || prev["name"] == retryNativeStep) &&
-		prev["status"] == "done" && completed >= *op.CutoverCommittedAt && park["name"] == parkNativeStep &&
-		park["status"] == "running" && retirementTime(park, "startedAt") == completed
+	if rt.VM["status"] != "SUSPENDED" || park["name"] != parkNativeStep || park["status"] != "running" || retirementTime(park, "startedAt") != completed {
+		return false
+	}
+	if (prev["name"] == retireNativeStep || prev["name"] == retryNativeStep) && prev["status"] == "done" && completed >= *op.CutoverCommittedAt {
+		return true
+	}
+	if n < 3 || prev["name"] != restoreStep || prev["status"] != "done" {
+		return false
+	}
+	retired, _ := op.Steps[n-3].(map[string]any)
+	retiredAt := retirementTime(retired, "completedAt")
+	return (retired["name"] == retireNativeStep || retired["name"] == retryNativeStep) &&
+		retired["status"] == "done" && retiredAt >= *op.CutoverCommittedAt &&
+		retirementTime(prev, "startedAt") == retiredAt && completed >= retiredAt
+}
+
+func retiredBeforeRestore(op platformstate.OperationRecord) bool {
+	n := len(op.Steps)
+	if n < 2 || op.CutoverCommittedAt == nil {
+		return false
+	}
+	prev, _ := op.Steps[n-2].(map[string]any)
+	cur, _ := op.Steps[n-1].(map[string]any)
+	completed := retirementTime(prev, "completedAt")
+	return (prev["name"] == retireNativeStep || prev["name"] == retryNativeStep) &&
+		prev["status"] == "done" && completed >= *op.CutoverCommittedAt &&
+		cur["name"] == restoreStep && cur["status"] == "running" && retirementTime(cur, "startedAt") == completed
 }
 
 func confirmedStop(op platformstate.OperationRecord) bool {

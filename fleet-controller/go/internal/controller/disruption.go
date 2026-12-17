@@ -45,13 +45,14 @@ type podView struct {
 	last     int64
 }
 type disruptionObserver struct {
-	d       *deploymentReconciler
-	metrics *adminapi.MetricsRegistry
-	cluster string
-	emit    func(string)
-	nodes   map[string]nodeView
-	pods    map[string]podView
-	seen    map[string]int64
+	d            *deploymentReconciler
+	metrics      *adminapi.MetricsRegistry
+	cluster      string
+	emit         func(string)
+	onDisruption func()
+	nodes        map[string]nodeView
+	pods         map[string]podView
+	seen         map[string]int64
 }
 
 func newDisruptionObserver(d *deploymentReconciler, metrics *adminapi.MetricsRegistry, cluster string, emit func(string)) *disruptionObserver {
@@ -230,7 +231,19 @@ func (o *disruptionObserver) observe(ctx context.Context, event clusterEvent, no
 	o.seen[key] = now
 	o.metrics.RecordDisruptionObservation(adminapi.DisruptionObservationSample{Cause: cause, Source: "kubernetes_event", CapacityClass: capacity, Namespace: o.d.namespace, NowMs: now})
 	o.emit(string(body))
+	if o.onDisruption != nil && isEvictionDisruptionReason(event.Reason) {
+		o.onDisruption()
+	}
 	return nil
+}
+
+func isEvictionDisruptionReason(reason string) bool {
+	switch reason {
+	case "Preempting", "NodeShutdown", "Killing", "TaintManagerEviction", "Evicted":
+		return true
+	default:
+		return false
+	}
 }
 
 func (o *disruptionObserver) gateway(ctx context.Context, id string) (map[string]any, error) {

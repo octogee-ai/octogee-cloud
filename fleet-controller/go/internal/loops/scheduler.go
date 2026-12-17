@@ -21,17 +21,19 @@ type BackgroundLoopSpec struct {
 type BackgroundLoopRunner struct {
 	Logger *servicelogger.Logger
 
-	mu      sync.Mutex
-	loops   []BackgroundLoopSpec
-	running map[string]*atomic.Bool
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	mu       sync.Mutex
+	loops    []BackgroundLoopSpec
+	running  map[string]*atomic.Bool
+	triggers map[string]chan struct{}
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
 }
 
 func NewBackgroundLoopRunner(logger *servicelogger.Logger) *BackgroundLoopRunner {
 	return &BackgroundLoopRunner{
-		Logger:  logger,
-		running: map[string]*atomic.Bool{},
+		Logger:   logger,
+		running:  map[string]*atomic.Bool{},
+		triggers: map[string]chan struct{}{},
 	}
 }
 
@@ -49,7 +51,21 @@ func (r *BackgroundLoopRunner) Register(spec BackgroundLoopSpec) error {
 	}
 	r.loops = append(r.loops, spec)
 	r.running[spec.Name] = &atomic.Bool{}
+	r.triggers[spec.Name] = make(chan struct{}, 1)
 	return nil
+}
+
+func (r *BackgroundLoopRunner) Trigger(name string) {
+	r.mu.Lock()
+	ch := r.triggers[name]
+	r.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
 }
 
 func (r *BackgroundLoopRunner) RunOnce(ctx context.Context, name string) (ran bool, err error) {
@@ -104,11 +120,15 @@ func (r *BackgroundLoopRunner) Start(parent context.Context) error {
 	r.cancel = cancel
 	specs := make([]BackgroundLoopSpec, len(r.loops))
 	copy(specs, r.loops)
+	triggers := make([]<-chan struct{}, len(specs))
+	for i, spec := range specs {
+		triggers[i] = r.triggers[spec.Name]
+	}
 	r.mu.Unlock()
 
-	for _, spec := range specs {
+	for i, spec := range specs {
 		r.wg.Add(1)
-		go func(s BackgroundLoopSpec) {
+		go func(s BackgroundLoopSpec, trigger <-chan struct{}) {
 			defer r.wg.Done()
 			ticker := time.NewTicker(s.Interval)
 			defer ticker.Stop()
@@ -118,9 +138,11 @@ func (r *BackgroundLoopRunner) Start(parent context.Context) error {
 					return
 				case <-ticker.C:
 					_, _ = r.RunOnce(ctx, s.Name)
+				case <-trigger:
+					_, _ = r.RunOnce(ctx, s.Name)
 				}
 			}
-		}(spec)
+		}(spec, triggers[i])
 	}
 	return nil
 }

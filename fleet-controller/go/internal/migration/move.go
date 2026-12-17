@@ -346,7 +346,7 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			fields["output"] = output
 		}
 		schedulesPending := m.phase == revertStep && m.sourceReplaced() && m.Transfer != nil && len(m.Transfer.Records) > 0
-		if next == cleanupStep || next == "" && m.phase == revertStep && m.Transfer != nil && !schedulesPending {
+		if m.phase == restoreStep || next == "" && m.phase == revertStep && m.Transfer != nil && !schedulesPending {
 			at := in.To
 			if m.phase == revertStep {
 				at = in.From
