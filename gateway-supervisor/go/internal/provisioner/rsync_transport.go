@@ -128,13 +128,13 @@ func (mux *transferMux) addSession(l *transferListener) bool {
 	}
 	l.cert = mux.certPEM
 	l.addr = mux.addr
-	mux.sessions[l] = struct{}{}
-	mux.mu.Unlock()
 	l.stopWatch = context.AfterFunc(l.ctx, func() {
 		if mux.removeSession(l) {
 			l.finish(l.ctx.Err())
 		}
 	})
+	mux.sessions[l] = struct{}{}
+	mux.mu.Unlock()
 	return true
 }
 
