@@ -5,11 +5,32 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { pathToFileURL, fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { releaseAssets } from "./fetch-release.mjs";
 
 const execFileAsync = promisify(execFile);
+const sharedDir = fileURLToPath(new URL("../../shared", import.meta.url));
+const sharedTscBin = fileURLToPath(new URL("../../shared/node_modules/.bin/tsc", import.meta.url));
+const refreshCatalogScript = fileURLToPath(new URL("../../shared/refresh-model-catalog.mjs", import.meta.url));
+const compiledSyncModule = fileURLToPath(new URL("../../shared/dist/server/model-catalog-sync.js", import.meta.url));
+
+function defaultRefreshCatalog({ openclawCheckout, today }) {
+  if (!existsSync(compiledSyncModule)) {
+    rmSync(join(sharedDir, ".tsbuildinfo"), { force: true });
+    execFileSync(sharedTscBin, ["-p", join(sharedDir, "tsconfig.json")], {
+      cwd: sharedDir,
+      encoding: "utf8",
+      stdio: ["ignore", "inherit", "inherit"],
+    });
+  }
+  const stdout = execFileSync(
+    process.execPath,
+    [refreshCatalogScript, "--json", `--openclaw-checkout=${openclawCheckout}`, `--today=${today}`],
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "inherit"] },
+  );
+  return JSON.parse(stdout);
+}
 
 export const BUCKET = "gs://octogee-openclaw-fork";
 export const RELEASE_REPOSITORY = "ceckert/openclaw";
@@ -139,7 +160,13 @@ async function publishObjectAsync({ kind, file }, runAsync, scratch) {
   return { kind, name, generation, sha256: hash, outcome };
 }
 
-export async function publishBuild(options, { run, runAsync, download, writePin = pin => writeFileSync(pinFile, `${JSON.stringify(pin, null, 2)}\n`) }) {
+export async function publishBuild(options, {
+  run,
+  runAsync,
+  download,
+  writePin = pin => writeFileSync(pinFile, `${JSON.stringify(pin, null, 2)}\n`),
+  refreshCatalog = defaultRefreshCatalog,
+}) {
   for (const key of ["checkout", "root", "mattermost"]) if (typeof options[key] !== "string" || !options[key]) throw new Error(`--${key} is required`);
   const checkout = resolve(options.checkout);
   const root = resolve(options.root), mattermost = resolve(options.mattermost);
@@ -164,7 +191,17 @@ export async function publishBuild(options, { run, runAsync, download, writePin 
     const mirror = await mirrorRelease({ repository, tag, sourceSha, objects, date }, run, scratch, download);
     const pin = pinFor({ sourceSha, objects, repository, tag });
     writePin(pin);
-    return { sourceSha, pin, objects: objects.map(({ file: _file, ...object }) => object), mirror, evidence: evidenceTable(objects) };
+    let modelCatalog;
+    if (options["skip-model-catalog"]) {
+      modelCatalog = { skipped: true };
+    } else {
+      try {
+        modelCatalog = await refreshCatalog({ openclawCheckout: checkout, today: date });
+      } catch (error) {
+        modelCatalog = { error: error instanceof Error ? error.message : String(error) };
+      }
+    }
+    return { sourceSha, pin, objects: objects.map(({ file: _file, ...object }) => object), mirror, evidence: evidenceTable(objects), modelCatalog };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -205,6 +242,10 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   try {
     const result = await publishBuild(options, { run, runAsync, download });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    if (result.modelCatalog && "error" in result.modelCatalog) {
+      console.error(`ERROR: model catalog refresh failed (release evidence preserved above): ${result.modelCatalog.error}`);
+      process.exitCode = 1;
+    }
   } catch (error) {
     console.error(error instanceof Error ? error.message : error);
     process.exit(1);

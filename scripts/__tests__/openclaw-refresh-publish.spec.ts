@@ -4,6 +4,11 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  CATALOG_OUTPUT_PATHS,
+  findUntrackedOpenClawDirectModels,
+  refreshModelCatalog,
+} from "@octogee/shared/server/model-catalog-sync";
+import {
   BUCKET, checkBuiltSource, evidenceTable, objectName, pinFor, publishBuild, publishObject,
 } from "../../gateway/openclaw-tarball/publish.mjs";
 
@@ -112,7 +117,16 @@ describe("write-once package publication", () => {
     });
     const download = vi.fn(async (url: string) => Buffer.from(url.endsWith(objectName("root", digest("root bytes"))) ? "root bytes" : "mattermost bytes"));
     const pins: object[] = [];
-    const result = await publishBuild({ checkout, root, mattermost, "release-tag": "gateway-aaaaaaaaaaaa-20261202" }, { run, download, writePin: pin => pins.push(pin) });
+    const refreshCatalog = vi.fn(async () => ({
+      source: "https://openrouter.ai/api/v1/models?supported_parameters=tools",
+      updatedAt: "2026-12-17",
+      openrouterCount: 292,
+      written: Object.values(CATALOG_OUTPUT_PATHS),
+      untrackedDirectModels: [],
+    }));
+    const result = await publishBuild({ checkout, root, mattermost, "release-tag": "gateway-aaaaaaaaaaaa-20261202" }, { run, download, writePin: pin => pins.push(pin), refreshCatalog });
+    expect(refreshCatalog).toHaveBeenCalledWith({ openclawCheckout: checkout, today: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) });
+    expect(result.modelCatalog).toMatchObject({ openrouterCount: 292, updatedAt: "2026-12-17" });
     const expectedPin = {
       upstreamRef: "main", sourceSha: sha("a"),
       openclawObject: objectName("root", digest("root bytes")), mattermostObject: objectName("mattermost", digest("mattermost bytes")),
@@ -186,9 +200,121 @@ describe("write-once package publication", () => {
       }
     });
     const download = vi.fn(async (url: string) => Buffer.from(url.endsWith(objectName("root", digest("root bytes"))) ? "root bytes" : "mattermost bytes"));
-    const result = await publishBuild({ checkout, root, mattermost, "release-tag": "gateway-aaaaaaaaaaaa-20261208" }, { run, runAsync, download, writePin: vi.fn() });
+    const refreshCatalog = vi.fn(async () => ({
+      source: "https://openrouter.ai/api/v1/models?supported_parameters=tools",
+      updatedAt: "2026-12-17",
+      openrouterCount: 292,
+      written: Object.values(CATALOG_OUTPUT_PATHS),
+      untrackedDirectModels: [],
+    }));
+    const result = await publishBuild({ checkout, root, mattermost, "release-tag": "gateway-aaaaaaaaaaaa-20261208" }, { run, runAsync, download, writePin: vi.fn(), refreshCatalog });
     expect(peakInFlight).toBe(2);
     expect(result.objects.map(object => object.outcome)).toEqual(["created", "created"]);
+    expect(refreshCatalog).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips automatic model catalog refresh only when --skip-model-catalog is set", async () => {
+    const checkout = temp();
+    mkdirSync(join(checkout, "dist"));
+    writeFileSync(join(checkout, "dist/build-info.json"), JSON.stringify({ commit: sha("a") }));
+    const root = join(checkout, "root.tgz"), mattermost = join(checkout, "mm.tgz");
+    writeFileSync(root, "root bytes");
+    writeFileSync(mattermost, "mattermost bytes");
+    const cloud = fakeCloud();
+    const run = vi.fn((command: string, args: string[]) => {
+      if (command === "git") return args.includes("rev-parse") ? `${sha("a")}\n` : "";
+      if (command === "tar") return args.at(-1) === "package/package.json" ? JSON.stringify({ version: "2026.12.1" }) : JSON.stringify({ commit: sha("a") });
+      return cloud.run(command, args);
+    });
+    const download = vi.fn(async (url: string) => Buffer.from(url.endsWith(objectName("root", digest("root bytes"))) ? "root bytes" : "mattermost bytes"));
+    const refreshCatalog = vi.fn();
+    const result = await publishBuild(
+      { checkout, root, mattermost, "release-tag": "gateway-aaaaaaaaaaaa-20261208", "skip-model-catalog": true },
+      { run, download, writePin: vi.fn(), refreshCatalog },
+    );
+    expect(refreshCatalog).not.toHaveBeenCalled();
+    expect(result.modelCatalog).toEqual({ skipped: true });
+  });
+
+  it("preserves release evidence and pin if model catalog refresh fails", async () => {
+    const checkout = temp();
+    mkdirSync(join(checkout, "dist"));
+    writeFileSync(join(checkout, "dist/build-info.json"), JSON.stringify({ commit: sha("a") }));
+    const root = join(checkout, "root.tgz"), mattermost = join(checkout, "mm.tgz");
+    writeFileSync(root, "root bytes");
+    writeFileSync(mattermost, "mattermost bytes");
+    const cloud = fakeCloud();
+    const run = vi.fn((command: string, args: string[]) => {
+      if (command === "git") return args.includes("rev-parse") ? `${sha("a")}\n` : "";
+      if (command === "tar") return args.at(-1) === "package/package.json" ? JSON.stringify({ version: "2026.12.1" }) : JSON.stringify({ commit: sha("a") });
+      return cloud.run(command, args);
+    });
+    const download = vi.fn(async (url: string) => Buffer.from(url.endsWith(objectName("root", digest("root bytes"))) ? "root bytes" : "mattermost bytes"));
+    const refreshCatalog = vi.fn(async () => {
+      throw new Error("OpenRouter models returned HTTP 503");
+    });
+    const result = await publishBuild(
+      { checkout, root, mattermost, "release-tag": "gateway-aaaaaaaaaaaa-20261208" },
+      { run, download, writePin: vi.fn(), refreshCatalog },
+    );
+    expect(result.evidence).toBe(evidenceTable(result.objects));
+    expect(result.objects.map(object => object.outcome)).toEqual(["created", "created"]);
+    expect(result.modelCatalog).toEqual({ error: "OpenRouter models returned HTTP 503" });
+  });
+
+  it("refreshes TS and all Go model catalog mirrors together and reports untracked OpenClaw direct models", async () => {
+    const repo = temp();
+    mkdirSync(join(repo, "shared/types"), { recursive: true });
+    mkdirSync(join(repo, "core/go/modelcatalog"), { recursive: true });
+    mkdirSync(join(repo, "gateway-supervisor/go/internal/prebootconfig"), { recursive: true });
+    mkdirSync(join(repo, "llm-broker/go/internal/broker"), { recursive: true });
+
+    const openclaw = temp();
+    mkdirSync(join(openclaw, "extensions/anthropic"), { recursive: true });
+    writeFileSync(join(openclaw, "extensions/anthropic/openclaw.plugin.json"), JSON.stringify({
+      modelCatalog: {
+        providers: {
+          anthropic: {
+            models: [
+              { id: "claude-opus-5-5", name: "Claude Opus 5.5", cost: { input: 4, output: 20 } },
+              { id: "claude-future-6", name: "Claude Future 6", cost: { input: 6, output: 30 } },
+              { id: "claude-free-preview", name: "Claude Preview", cost: { input: 0, output: 0 } },
+            ],
+          },
+        },
+      },
+    }));
+
+    const payload = {
+      data: [
+        {
+          id: "acme/agent-1",
+          name: "Acme: Agent 1",
+          context_length: 128_000,
+          architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+          supported_parameters: ["tools", "reasoning"],
+          top_provider: { max_completion_tokens: 16_000 },
+          pricing: { prompt: "0.000001", completion: "0.000005" },
+        },
+      ],
+    };
+
+    const result = await refreshModelCatalog({
+      repoRoot: repo,
+      payload,
+      today: "2026-12-17",
+      openclawCheckout: openclaw,
+    });
+    expect(result.openrouterCount).toBe(1);
+    expect(result.written).toEqual(Object.values(CATALOG_OUTPUT_PATHS));
+    expect(result.untrackedDirectModels).toEqual([
+      { provider: "anthropic", id: "claude-future-6", name: "Claude Future 6", cost: { input: 6, output: 30 } },
+    ]);
+    expect(readFileSync(join(repo, CATALOG_OUTPUT_PATHS.openrouterTs), "utf8")).toContain('"acme/agent-1"');
+    expect(readFileSync(join(repo, CATALOG_OUTPUT_PATHS.coreGoJson), "utf8")).toContain('"platform-openrouter/acme/agent-1"');
+    expect(readFileSync(join(repo, CATALOG_OUTPUT_PATHS.prebootGo), "utf8")).toContain('ID: "acme/agent-1"');
+    expect(readFileSync(join(repo, CATALOG_OUTPUT_PATHS.brokerGo), "utf8")).toContain('"id":"acme/agent-1"');
+    expect(await findUntrackedOpenClawDirectModels(openclaw)).toEqual(result.untrackedDirectModels);
   });
 
   it("requires the checkout and both archives", async () => {

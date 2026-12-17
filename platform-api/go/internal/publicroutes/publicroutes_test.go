@@ -555,8 +555,8 @@ func TestAdminRoutesAuthorizationAndCRUD(t *testing.T) {
 		method, body, fragment string
 		code                   int
 	}{
-		{"GET", "", "platform-openrouter/mistralai/mistral-medium-3", 200},
-		{"PUT", `{"freeTierModelRef":"platform-openrouter/mistralai/mistral-medium-3"}`, defaultUserAgentFallbackRef, 200},
+		{"GET", "", "platform-openrouter/mistralai/mistral-medium-3-5", 200},
+		{"PUT", `{"freeTierModelRef":"platform-openrouter/mistralai/mistral-medium-3-5"}`, defaultUserAgentFallbackRef, 200},
 		{"PUT", `{"freeTierModelRef":"platform-openai/gpt-6-luna","builderAgentFallbackModelRef":null}`, `"builderAgentFallbackModelRef":null`, 200},
 		{"PUT", `{"freeTierModelRef":"platform-openai/gpt-6-luna","opsAgentModelRef":"platform-openai/gpt-6-luna"}`, "invalid_model_ref", 400},
 	} {

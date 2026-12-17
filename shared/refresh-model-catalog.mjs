@@ -1,25 +1,43 @@
 #!/usr/bin/env node
-import { readFile, writeFile } from "node:fs/promises";
-import { parseOpenRouterCatalog } from "./types/openrouter-catalog.ts";
+import { pathToFileURL } from "node:url";
+import { refreshModelCatalog } from "./dist/server/model-catalog-sync.js";
 
-const source = "https://openrouter.ai/api/v1/models?supported_parameters=tools";
-const inputFile = process.argv[2];
-const payload = inputFile
-  ? JSON.parse(await readFile(inputFile, "utf8"))
-  : await fetch(source, { signal: AbortSignal.timeout(30_000) }).then((response) => {
-    if (!response.ok) throw new Error(`OpenRouter models returned HTTP ${response.status}`);
-    return response.json();
-  });
-const entries = parseOpenRouterCatalog(payload);
-const output = new URL("./types/openrouter-model-catalog.generated.ts", import.meta.url);
-await writeFile(output, [
-  'import type { ModelCatalogEntry } from "./model-catalog.js";',
-  "",
-  `export const OPENROUTER_CATALOG_SOURCE = ${JSON.stringify(source)};`,
-  `export const OPENROUTER_CATALOG_UPDATED_AT = ${JSON.stringify(new Date().toISOString().slice(0, 10))};`,
-  "export const OPENROUTER_MODEL_CATALOG: readonly ModelCatalogEntry[] = [",
-  ...entries.map((entry) => `  ${JSON.stringify(entry)},`),
-  "];",
-  "",
-].join("\n"));
-console.log(`Updated ${entries.length} tool-capable text models in ${output.pathname}`);
+function parseCliArgs(argv) {
+  let inputFile;
+  let syncOnly = false;
+  let json = false;
+  let today;
+  let openclawCheckout;
+  for (const arg of argv) {
+    if (arg === "--sync-only") {
+      syncOnly = true;
+    } else if (arg === "--json") {
+      json = true;
+    } else if (arg.startsWith("--today=")) {
+      today = arg.slice("--today=".length);
+    } else if (arg.startsWith("--openclaw-checkout=")) {
+      openclawCheckout = arg.slice("--openclaw-checkout=".length);
+    } else if (!arg.startsWith("--") && !inputFile) {
+      inputFile = arg;
+    }
+  }
+  return { inputFile, syncOnly, json, today, openclawCheckout };
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  const { json, ...options } = parseCliArgs(process.argv.slice(2));
+  const result = await refreshModelCatalog(options);
+  if (json) {
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+  } else {
+    console.log(
+      `Updated ${result.openrouterCount} tool-capable OpenRouter models (${result.updatedAt}) in ${result.written.join(", ")}`,
+    );
+    if (result.untrackedDirectModels.length > 0) {
+      console.log("Bundled OpenClaw direct models not yet in shared/types/model-catalog-direct.ts:");
+      for (const model of result.untrackedDirectModels) {
+        console.log(`  - ${model.provider}/${model.id} (${model.name})`);
+      }
+    }
+  }
+}
