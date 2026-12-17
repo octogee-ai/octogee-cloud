@@ -21,11 +21,11 @@ import (
 func TestNormalizePostgresDSNAndPoolCaching(t *testing.T) {
 	t.Cleanup(CloseAgentStorePools)
 
-	norm1, err := NormalizePostgresDSN("postgres://user:pass@db.local:5432/app?sslmode=no-verify&uselibpqcompat=true")
+	norm1, err := NormalizePostgresDSN("postgres://user:pass@db.example:5432/app?sslmode=no-verify&uselibpqcompat=true")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	norm2, err := NormalizePostgresDSN("postgres://user:pass@db.local:5432/app?sslmode=require")
+	norm2, err := NormalizePostgresDSN("postgres://user:pass@db.example:5432/app?sslmode=require")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -35,9 +35,9 @@ func TestNormalizePostgresDSNAndPoolCaching(t *testing.T) {
 
 	for _, bad := range []string{
 		"",
-		"postgres://user:pass@db.local:5432/app?uselibpqcompat=false",
-		"postgres://user:pass@db.local:5432/app?sslmode=no-verify&ssl=true",
-		"postgres://user:pass@db.local:5432/app?sslmode=require&sslmode=disable",
+		"postgres://user:pass@db.example:5432/app?uselibpqcompat=false",
+		"postgres://user:pass@db.example:5432/app?sslmode=no-verify&ssl=true",
+		"postgres://user:pass@db.example:5432/app?sslmode=require&sslmode=disable",
 	} {
 		if _, err := NormalizePostgresDSN(bad); err == nil {
 			t.Fatalf("expected invalid DSN %q to fail", bad)
@@ -46,13 +46,13 @@ func TestNormalizePostgresDSNAndPoolCaching(t *testing.T) {
 
 	lookup1 := func(k string) string {
 		if k == "OPENCLAW_AGENT_STORE_DSN" {
-			return "postgres://user:pass@db.local:5432/app?sslmode=no-verify&uselibpqcompat=true"
+			return "postgres://user:pass@db.example:5432/app?sslmode=no-verify&uselibpqcompat=true"
 		}
 		return ""
 	}
 	lookup2 := func(k string) string {
 		if k == "AGENT_STORE_CELL_DSNS" {
-			return `{"default":"postgres://user:pass@db.local:5432/app?sslmode=require"}`
+			return `{"default":"postgres://user:pass@db.example:5432/app?sslmode=require"}`
 		}
 		return ""
 	}
