@@ -403,6 +403,104 @@ func TestDashboardProxyCSPReplacesMiddlewareLockdown(t *testing.T) {
 	}
 }
 
+func TestDashboardPerUserWSDialSetsOriginHeader(t *testing.T) {
+	upLn := ws.NewPipeListener()
+	defer upLn.Close()
+	gotOriginCh := make(chan string, 1)
+	gotUserCh := make(chan string, 1)
+	upSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotOriginCh <- r.Header.Get("Origin")
+			gotUserCh <- r.Header.Get("X-Octogee-User")
+			c, err := ws.Accept(w, r, ws.AcceptOptions{})
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			_ = c.WriteText(`{"type":"event","event":"connect.challenge","payload":{"nonce":"n1"}}`)
+			_, data, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(data, &req)
+			_ = c.WriteText(`{"type":"res","id":"` + req.ID + `","ok":true,"payload":{"type":"hello-ok","auth":{"role":"operator","scopes":["operator.read"]}}}`)
+		}),
+	}
+	go func() { _ = upSrv.Serve(upLn) }()
+	defer upSrv.Close()
+
+	env := map[string]string{
+		"OPENCLAW_CONTROL_IDENTITY": "per-user",
+		"OPENCLAW_GATEWAY_TOKEN":    "gw-secret-tok",
+		"API_PUBLIC_URL":            "https://api.example.com",
+	}
+	surf, err := NewSurface(SurfaceOptions{
+		GatewayID:    "gw-1",
+		RevisionID:   "gw-1",
+		GatewayClass: "isolated",
+		AppOrigin:    "https://app.example.com",
+		APIOrigin:    "https://api.example.com",
+		UpstreamBase: &url.URL{Scheme: "http", Host: "127.0.0.1:18789"},
+		Broker:       &fakeControlBroker{},
+		Client:       &http.Client{Transport: &http.Transport{DialContext: upLn.DialContext}},
+		DialContext:  upLn.DialContext,
+		Getenv:       func(k string) string { return env[k] },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	launchRec := httptest.NewRecorder()
+	surf.HTTPHandler(2).ServeHTTP(launchRec, httptest.NewRequest("GET", "/api/g/gw-1/openclaw/launch/"+strings.Repeat("a", 43), nil))
+	if launchRec.Code != http.StatusSeeOther {
+		t.Fatalf("launch status = %d body=%s", launchRec.Code, launchRec.Body.String())
+	}
+	cookiePair := strings.SplitN(launchRec.Header().Get("Set-Cookie"), ";", 2)[0]
+
+	wsLn := ws.NewPipeListener()
+	defer wsLn.Close()
+	wsRouter := ws.NewUpgradeRouter()
+	surf.AttachWSRoutes(wsRouter)
+	wsSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !wsRouter.Dispatch(w, r) {
+				http.NotFound(w, r)
+			}
+		}),
+	}
+	go func() { _ = wsSrv.Serve(wsLn) }()
+	defer wsSrv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := ws.Dial(ctx, "ws://pipe.local/openclaw", ws.DialOptions{
+		Headers: http.Header{
+			"Origin": []string{"https://api.example.com"},
+			"Cookie": []string{cookiePair},
+		},
+		DialContext: wsLn.DialContext,
+	})
+	if err != nil {
+		t.Fatalf("dial dashboard ws: %v", err)
+	}
+	defer conn.Close()
+
+	select {
+	case gotOrigin := <-gotOriginCh:
+		if gotOrigin != "https://api.example.com" {
+			t.Fatalf("upstream Origin = %q, want %q", gotOrigin, "https://api.example.com")
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for upstream WS dial")
+	}
+	if gotUser := <-gotUserCh; gotUser != "u-1" {
+		t.Fatalf("upstream X-Octogee-User = %q, want %q", gotUser, "u-1")
+	}
+}
+
 type fakeControlBroker struct{}
 
 func (f *fakeControlBroker) Redeem(ctx context.Context, ticket, sessionID, gatewayID, revisionID string) (*RedemptionResponse, error) {
