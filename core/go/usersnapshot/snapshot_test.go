@@ -1,8 +1,14 @@
 package usersnapshot
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"reflect"
+	"sync/atomic"
 	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
 func TestModelDials(t *testing.T) {
@@ -34,5 +40,141 @@ func TestModelDials(t *testing.T) {
 				t.Fatalf("got %q %#v, want %q %#v", gotHouse, gotBuilder, tc.house, want)
 			}
 		})
+	}
+}
+
+type countingBatchReader struct {
+	data         BatchData
+	batchCalls   atomic.Int32
+	perUserCalls atomic.Int32
+}
+
+func (r *countingBatchReader) ListWorkspaceProjects(_ context.Context, slug string) ([]platformstate.WorkspaceProject, error) {
+	r.perUserCalls.Add(1)
+	return r.data.Projects[slug], nil
+}
+
+func (r *countingBatchReader) SnapshotChannels(_ context.Context, slug string) ([]platformstate.WorkspaceChannel, error) {
+	r.perUserCalls.Add(1)
+	return r.data.Channels[slug], nil
+}
+
+func (r *countingBatchReader) ProjectAgents(_ context.Context, uid string) ([]platformstate.UserSecret, error) {
+	r.perUserCalls.Add(1)
+	return r.data.ProjectAgents[uid], nil
+}
+
+func (r *countingBatchReader) GetUserSecret(_ context.Context, uid, secretID string) (*platformstate.UserSecret, error) {
+	r.perUserCalls.Add(1)
+	if secretID == platformstate.DefaultAgentMattermostSecretID {
+		return r.data.Coaches[uid], nil
+	}
+	return nil, nil
+}
+
+func (r *countingBatchReader) SnapshotModels(_ context.Context, uid string) (map[string]any, error) {
+	r.perUserCalls.Add(1)
+	if m := r.data.Models[uid]; m != nil {
+		return m, nil
+	}
+	return map[string]any{}, nil
+}
+
+func (r *countingBatchReader) GetAssignment(context.Context, string, string) (*platformstate.GatewayAssignment, error) {
+	return nil, nil
+}
+
+func (r *countingBatchReader) LoadSnapshotBatchData(_ context.Context, _, _ []string) (BatchData, error) {
+	r.batchCalls.Add(1)
+	return r.data, nil
+}
+
+func TestBatchBuildManyUsesBatchedReaderInConstantQueries(t *testing.T) {
+	const userCount = 40
+	data := BatchData{
+		Projects:      map[string][]platformstate.WorkspaceProject{},
+		Channels:      map[string][]platformstate.WorkspaceChannel{},
+		Coaches:       map[string]*platformstate.UserSecret{},
+		ProjectAgents: map[string][]platformstate.UserSecret{},
+		Models:        map[string]map[string]any{},
+	}
+	accounts := map[string]platformstate.UserAccountRecord{}
+	users := make([]platformstate.PlatformUserRecord, userCount)
+	for i := 0; i < userCount; i++ {
+		uid := fmt.Sprintf("u-%02d", i)
+		slug := fmt.Sprintf("user%02d", i)
+		repo := fmt.Sprintf("repo-%02d", i)
+		chID := fmt.Sprintf("ch-%02d", i)
+		mmUID := fmt.Sprintf("mm-%02d", i)
+		projSlug := "proj1"
+		users[i] = platformstate.PlatformUserRecord{
+			UID:      uid,
+			Slug:     &slug,
+			Gateway:  &platformstate.IsolatedGatewayMirror{GatewayID: "shared-1"},
+			OpenClaw: platformstate.UserOpenClawState{Status: "complete"},
+			Agents:   platformstate.UserAgentRoster{AgentIDs: []string{"octogee-" + slug + "-coach"}},
+		}
+		accounts[uid] = platformstate.UserAccountRecord{UID: uid, Name: "Name " + slug, Email: slug + "@example.com"}
+		data.Projects[slug] = []platformstate.WorkspaceProject{{
+			WorkspaceSlug: slug,
+			ProjectSlug:   projSlug,
+			OwnerUID:      uid,
+			GiteaRepoName: &repo,
+			Agent:         map[string]any{"status": "ready"},
+		}}
+		data.Channels[slug] = []platformstate.WorkspaceChannel{{
+			Scope:               platformstate.WorkspaceChannelScope{WorkspaceSlug: slug, ProjectSlug: &projSlug},
+			ChannelID:           "c1",
+			MattermostChannelID: &chID,
+		}}
+		data.Coaches[uid] = &platformstate.UserSecret{
+			Kind:             "coach-mattermost",
+			SecretID:         platformstate.DefaultAgentMattermostSecretID,
+			PersonalToken:    "tok-" + uid,
+			MattermostUserID: &mmUID,
+		}
+		data.ProjectAgents[uid] = []platformstate.UserSecret{{
+			Kind:             "project-agent-mattermost",
+			SecretID:         platformstate.ProjectAgentSecretPrefix + projSlug,
+			ProjectID:        &projSlug,
+			PersonalToken:    "ptok-" + uid,
+			MattermostUserID: &mmUID,
+		}}
+		if i%2 == 0 {
+			data.Models[uid] = map[string]any{
+				"byot":        map[string]any{"provider": "openai", "model": "gpt-5"},
+				"agentModels": map[string]any{"octogee-" + slug + "-coach": map[string]any{"primary": "openai/gpt-5", "fallbacks": []any{}}},
+			}
+		}
+	}
+
+	batch := Batch{
+		Root:     &platformstate.GatewayRoot{GatewayID: "shared-1", GatewayClass: "shared"},
+		Accounts: accounts,
+	}
+	reader := &countingBatchReader{data: data}
+	got, err := batch.BuildMany(t.Context(), reader, users)
+	if err != nil {
+		t.Fatalf("BuildMany: %v", err)
+	}
+	if reader.batchCalls.Load() != 1 {
+		t.Fatalf("expected 1 batched load call, got %d", reader.batchCalls.Load())
+	}
+	if reader.perUserCalls.Load() != 0 {
+		t.Fatalf("expected 0 per-user calls, got %d", reader.perUserCalls.Load())
+	}
+
+	want := make([]map[string]any, len(users))
+	for i, u := range users {
+		rec, err := batch.Build(t.Context(), reader, u)
+		if err != nil {
+			t.Fatalf("Build[%d]: %v", i, err)
+		}
+		want[i] = rec
+	}
+	gotJSON, _ := json.Marshal(got)
+	wantJSON, _ := json.Marshal(want)
+	if string(gotJSON) != string(wantJSON) {
+		t.Fatalf("BuildMany JSON differs from per-user Build:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
 	}
 }

@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -155,10 +157,26 @@ func GetHomeScope(stateRoot string, bundle *GatewayVmRuntimeBundle) (*HomeScope,
 	}, nil
 }
 
+var (
+	fastCompressOnce sync.Once
+	fastCompressCmd  string
+)
+
+func fastCompressProgram() string {
+	fastCompressOnce.Do(func() {
+		if _, err := exec.LookPath("pigz"); err == nil {
+			fastCompressCmd = "pigz -1"
+		} else {
+			fastCompressCmd = "gzip -1"
+		}
+	})
+	return fastCompressCmd
+}
+
 func TarCreateArgs(archive string, scope HomeScope, fast bool) []string {
 	compress := "--gzip"
 	if fast {
-		compress = "--use-compress-program=gzip -1"
+		compress = "--use-compress-program=" + fastCompressProgram()
 	}
 	args := []string{
 		"--create",
@@ -311,38 +329,49 @@ func pruneCheckpoints(ctx context.Context, deps *HomeCheckpointDeps, slug string
 	return &v
 }
 
-func writeHomeArchive(deps *HomeCheckpointDeps, archive string, scope HomeScope, fast bool) (int64, error) {
-	write := func(fastCompression bool) (int64, error) {
+func writeHomeArchive(deps *HomeCheckpointDeps, archive string, scope HomeScope, fast bool) (int64, string, error) {
+	write := func(fastCompression bool) (int64, string, error) {
+		if streamer, ok := deps.Shell.(HomeArchiveStreamer); ok {
+			size, digest, err := streamer.StreamCommandToFileAndHash("tar", TarCreateArgs("-", scope, fastCompression), archive)
+			if err != nil {
+				return 0, "", err
+			}
+			if size <= 0 {
+				return 0, "", errors.New("home checkpoint archive is empty")
+			}
+			return size, digest, nil
+		}
 		if _, err := runShellChecked(deps, "tar", TarCreateArgs(archive, scope, fastCompression)); err != nil {
-			return 0, err
+			return 0, "", err
 		}
 		size, err := deps.Fs.FileSize(archive)
 		if err != nil {
-			return 0, err
+			return 0, "", err
 		}
 		if size <= 0 {
-			return 0, errors.New("home checkpoint archive is empty")
+			return 0, "", errors.New("home checkpoint archive is empty")
 		}
-		return size, nil
+		return size, "", nil
 	}
 	if fast {
-		size, err := write(true)
+		size, digest, err := write(true)
 		if err == nil && size <= VMHomeCheckpointMaxBytes {
-			return size, nil
+			return size, digest, nil
 		}
 		if err != nil && !strings.Contains(err.Error(), "No space left on device") {
-			return 0, err
+			return 0, "", err
 		}
+		_ = deps.Fs.Rm(archive)
 		deps.Log("[vm-agent] retrying home checkpoint with standard compression to fit available space")
 	}
-	size, err := write(false)
+	size, digest, err := write(false)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	if size > VMHomeCheckpointMaxBytes {
-		return 0, fmt.Errorf("home checkpoint archive is %d bytes, over the %d byte cap", size, VMHomeCheckpointMaxBytes)
+		return 0, "", fmt.Errorf("home checkpoint archive is %d bytes, over the %d byte cap", size, VMHomeCheckpointMaxBytes)
 	}
-	return size, nil
+	return size, digest, nil
 }
 
 func recordDesktopTools(
@@ -408,17 +437,22 @@ func createAndUploadCheckpoint(
 		return HomeCheckpointResult{}, errors.New("home snapshot has no complete desktop home")
 	}
 
-	var size int64
+	var (
+		size   int64
+		digest string
+	)
 	if err := timePhase("archive", func() error {
 		var err error
-		size, err = writeHomeArchive(deps, archive, capturedScope, requestedAt != nil)
+		size, digest, err = writeHomeArchive(deps, archive, capturedScope, requestedAt != nil)
 		return err
 	}); err != nil {
 		return HomeCheckpointResult{}, err
 	}
 
-	var digest string
 	if err := timePhase("hash", func() error {
+		if digest != "" {
+			return nil
+		}
 		var err error
 		digest, err = deps.Fs.SHA256(archive)
 		return err
@@ -522,8 +556,8 @@ func CheckpointHome(ctx context.Context, deps *HomeCheckpointDeps, scope HomeSco
 		contextFields["requestedAt"] = *requestedAt
 	}
 	timePhase := homePhaseTimer(deps, contextFields)
-	scope.DesktopToolsRebuildable = recordDesktopTools(ctx, deps, scope, timePhase, "inventory-before-snapshot")
 	if !force {
+		scope.DesktopToolsRebuildable = recordDesktopTools(ctx, deps, scope, timePhase, "inventory-before-snapshot")
 		dirty, err := HomeIsDirty(deps, scope)
 		if err != nil {
 			return HomeCheckpointResult{}, err
@@ -925,7 +959,10 @@ func RestoreHome(ctx context.Context, deps *HomeCheckpointDeps, scope HomeScope)
 		transferTimeout = homeTransferTimeout
 	}
 
-	var size int64
+	var (
+		size         int64
+		inlineDigest string
+	)
 	if err := timePhase("download", func() error {
 		reqCtx, cancel := context.WithTimeout(ctx, transferTimeout)
 		defer cancel()
@@ -945,6 +982,18 @@ func RestoreHome(ctx context.Context, deps *HomeCheckpointDeps, scope HomeScope)
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return BrokerFailure("vm-home download", resp)
 		}
+		if streamer, ok := deps.Fs.(HomeFsStreamSaver); ok {
+			sz, sum, err := streamer.SaveResponseWithHash(resp, archive)
+			if err != nil {
+				return err
+			}
+			if sz != current.Size {
+				return fmt.Errorf("home checkpoint %s downloaded %d bytes, expected %d", current.Name, sz, current.Size)
+			}
+			size = sz
+			inlineDigest = sum
+			return nil
+		}
 		if err := deps.Fs.SaveResponse(resp, archive); err != nil {
 			return err
 		}
@@ -962,9 +1011,13 @@ func RestoreHome(ctx context.Context, deps *HomeCheckpointDeps, scope HomeScope)
 	}
 
 	if err := timePhase("hash", func() error {
-		digest, err := deps.Fs.SHA256(archive)
-		if err != nil {
-			return err
+		digest := inlineDigest
+		if digest == "" {
+			var err error
+			digest, err = deps.Fs.SHA256(archive)
+			if err != nil {
+				return err
+			}
 		}
 		if digest != current.SHA256 {
 			return fmt.Errorf("home checkpoint %s sha256 mismatch", current.Name)

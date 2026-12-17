@@ -416,7 +416,6 @@ func TestCheckpointHome(t *testing.T) {
 			}
 		}
 		wantPhases := []string{
-			"inventory-before-snapshot:running", "inventory-before-snapshot:done",
 			"snapshot:running", "inventory-in-snapshot:running", "inventory-in-snapshot:done", "snapshot:done",
 			"archive:running", "archive:done", "hash:running", "hash:done",
 			"upload:running", "upload:done", "commit:running", "commit:done",
@@ -424,7 +423,7 @@ func TestCheckpointHome(t *testing.T) {
 		if !reflect.DeepEqual(phases, wantPhases) {
 			t.Fatalf("phases = %v, want %v", phases, wantPhases)
 		}
-		wantDurations := []int64{2, 2, 5, 5, 7, 13, 17}
+		wantDurations := []int64{2, 5, 5, 7, 13, 17}
 		for i, d := range donePhases {
 			if d["durationMs"] != wantDurations[i] {
 				t.Fatalf("phase %v duration = %v, want %d", d["phase"], d["durationMs"], wantDurations[i])
@@ -511,6 +510,40 @@ func TestCheckpointHome(t *testing.T) {
 		}
 		if len(h.fetches) != 0 {
 			t.Fatalf("expected no fetches when clean, got %d", len(h.fetches))
+		}
+	})
+
+	t.Run("uses inline archive hash when shell streams directly to disk", func(t *testing.T) {
+		h := newFakeHome(&fakeHomeWorld{dirty: true, markerExists: true, archiveSize: 2048}, map[string]func() (int, any){
+			"/internal/fleet/computer-home/checkpoint-url": func() (int, any) {
+				return 200, map[string]any{"name": testCheckpointName, "upload": signedUploadBody()}
+			},
+			"/internal/fleet/computer-home/commit": func() (int, any) {
+				return 200, map[string]any{"name": testCheckpointName, "size": 2048, "sha256": testCheckpointSHA}
+			},
+		})
+		shaCalls := 0
+		h.mfs.sha256Fn = func(string) (string, error) {
+			shaCalls++
+			return testCheckpointSHA, nil
+		}
+		streamed := false
+		h.deps.Shell = &streamingMockShell{
+			base: h.deps.Shell,
+			streamFn: func(command string, args []string, destPath string) (int64, string, error) {
+				streamed = true
+				if command != "tar" || !strings.Contains(strings.Join(args, " "), "--file=-") {
+					t.Fatalf("unexpected streaming args: %s %v", command, args)
+				}
+				return 2048, testCheckpointSHA, nil
+			},
+		}
+		res, err := CheckpointHome(context.Background(), h.deps, h.scope, true, nil)
+		if err != nil || res.Status != "uploaded" {
+			t.Fatalf("got (%+v, %v)", res, err)
+		}
+		if !streamed || shaCalls != 0 {
+			t.Fatalf("expected inline streaming without SHA256 re-read, streamed=%v shaCalls=%d", streamed, shaCalls)
 		}
 	})
 
@@ -891,4 +924,17 @@ func TestHomeDiagnosticsBoundary(t *testing.T) {
 			t.Fatalf("user file change missed: %q", string(findOut))
 		}
 	}
+}
+
+type streamingMockShell struct {
+	base     HomeShell
+	streamFn func(command string, args []string, destPath string) (int64, string, error)
+}
+
+func (s *streamingMockShell) Run(command string, args ...string) (ShellResult, error) {
+	return s.base.Run(command, args...)
+}
+
+func (s *streamingMockShell) StreamCommandToFileAndHash(command string, args []string, destPath string) (int64, string, error) {
+	return s.streamFn(command, args, destPath)
 }

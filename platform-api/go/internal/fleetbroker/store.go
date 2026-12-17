@@ -39,6 +39,7 @@ type FleetBrokerStore interface {
 	ProjectAgents(ctx context.Context, uid string) ([]platformstate.UserSecret, error)
 
 	Transaction(ctx context.Context, label string, fn func(FleetBrokerStore) error) error
+	ReadTransaction(ctx context.Context, label string, fn func(FleetBrokerStore) error) error
 	GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
 	GetManyUsers(ctx context.Context, uids []string) (map[string]platformstate.PlatformUserRecord, error)
 	FindUserBySlug(ctx context.Context, slug string) (*platformstate.PlatformUserRecord, error)
@@ -55,6 +56,7 @@ type FleetBrokerStore interface {
 	FindAssignmentBySlug(ctx context.Context, gatewayID, slug string) (*platformstate.GatewayAssignment, error)
 	GetFleetRegistry(ctx context.Context, gatewayID string) (*platformstate.FleetRegistryRecord, error)
 	ListUnrestoredScheduleTransfers(ctx context.Context) ([]platformstate.ScheduleTransfer, error)
+	ListUnrestoredScheduleTransfersForUID(ctx context.Context, uid string) ([]platformstate.ScheduleTransfer, error)
 	PatchFleetRegistry(ctx context.Context, gatewayID string, patch map[string]any, revision string) error
 	GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error)
 	PutWorkspace(ctx context.Context, rec map[string]any) error
@@ -203,6 +205,10 @@ func (p *PlatformStateFleetStore) ListUnrestoredScheduleTransfers(ctx context.Co
 	return p.Store.ScheduleTransfers.ListUnrestored(ctx)
 }
 
+func (p *PlatformStateFleetStore) ListUnrestoredScheduleTransfersForUID(ctx context.Context, uid string) ([]platformstate.ScheduleTransfer, error) {
+	return p.Store.ScheduleTransfers.ListUnrestoredForUID(ctx, uid)
+}
+
 func (p *PlatformStateFleetStore) PatchFleetRegistry(ctx context.Context, gatewayID string, patch map[string]any, revision string) error {
 	return p.Store.FleetRegistry.Patch(ctx, gatewayID, patch, &platformstate.FleetRegistryFence{Revision: revision})
 }
@@ -255,6 +261,14 @@ func (p *PlatformStateFleetStore) ReadSizingProfile(ctx context.Context, sizingK
 
 func (p *PlatformStateFleetStore) Transaction(ctx context.Context, label string, fn func(FleetBrokerStore) error) error {
 	return p.Store.Transaction(ctx, platformstate.TransactionOptions{Label: label}, func(tx *platformstate.Store) error { return fn(&PlatformStateFleetStore{Store: tx}) })
+}
+
+func (p *PlatformStateFleetStore) ReadTransaction(ctx context.Context, label string, fn func(FleetBrokerStore) error) error {
+	return p.Store.Transaction(ctx, platformstate.TransactionOptions{Label: label, ReadOnly: true}, func(tx *platformstate.Store) error { return fn(&PlatformStateFleetStore{Store: tx}) })
+}
+
+func (p *PlatformStateFleetStore) LoadSnapshotBatchData(ctx context.Context, uids, slugs []string) (usersnapshot.BatchData, error) {
+	return (&usersnapshot.Postgres{Store: p.Store}).LoadSnapshotBatchData(ctx, uids, slugs)
 }
 
 func (p *PlatformStateFleetStore) SnapshotChannels(ctx context.Context, slug string) ([]platformstate.WorkspaceChannel, error) {

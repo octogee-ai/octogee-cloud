@@ -44,14 +44,12 @@ func scheduleRestore(ctx context.Context, tx FleetBrokerStore, b middleware.Boun
 	if fenced, err := checkpointFenced(ctx, tx, u, true); err != nil || fenced {
 		return nil, "user_fenced", err
 	}
-	transfers, err := tx.ListUnrestoredScheduleTransfers(ctx)
+	transfers, err := tx.ListUnrestoredScheduleTransfersForUID(ctx, uid)
 	if err != nil {
 		return nil, "", err
 	}
-	for _, t := range transfers {
-		if t.UID == uid {
-			return nil, "schedule_transfer_unresolved", nil
-		}
+	if len(transfers) > 0 {
+		return nil, "schedule_transfer_unresolved", nil
 	}
 	last := u.ScheduleCheckpoint
 	stored, _ := last["snapshot"].(map[string]any)
@@ -93,7 +91,7 @@ func handleScheduleRestore(w http.ResponseWriter, r *http.Request, deps FleetDep
 	}
 	var snapshot map[string]any
 	var reason string
-	err = deps.Store.Transaction(r.Context(), "gateway-schedule-checkpoint.restore", func(tx FleetBrokerStore) error {
+	err = deps.Store.ReadTransaction(r.Context(), "gateway-schedule-checkpoint.restore", func(tx FleetBrokerStore) error {
 		var e error
 		snapshot, reason, e = scheduleRestore(r.Context(), tx, b, uid, epoch, now().UnixMilli())
 		return e

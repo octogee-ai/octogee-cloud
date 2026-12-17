@@ -88,3 +88,15 @@ func (r *ScheduleTransfersRepo) ListUnrestored(ctx context.Context) ([]ScheduleT
 	}
 	return out, nil
 }
+
+func (r *ScheduleTransfersRepo) ListUnrestoredForUID(ctx context.Context, uid string) ([]ScheduleTransfer, error) {
+	rows, err := SelectRecords(ctx, r.session, "builders.scheduleTransfers.listUnrestoredForUID", "SELECT * FROM $schema.schedule_transfers WHERE uid = $1::text AND restored_to IS NULL AND native_export IS NULL ORDER BY snapshot_at, migration_id", uid)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ScheduleTransfer, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, decodeScheduleTransfer(row))
+	}
+	return out, nil
+}

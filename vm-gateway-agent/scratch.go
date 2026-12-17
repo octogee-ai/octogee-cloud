@@ -11,6 +11,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 var (
@@ -70,19 +71,53 @@ type scratchVolume struct {
 	Options    map[string]string `json:"Options"`
 }
 
-func prepareVolume(ctx context.Context, engine DockerEngine, name, vmID, root string, beforeCreate func() error) error {
+type ScratchPermissionCache struct {
+	mu    sync.Mutex
+	ready map[string]string
+}
+
+func (c *ScratchPermissionCache) HasAll(entries map[string]string) bool {
+	if c == nil || len(entries) == 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, v := range entries {
+		if c.ready[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *ScratchPermissionCache) Record(entries map[string]string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ready == nil {
+		c.ready = make(map[string]string, len(entries))
+	}
+	for k, v := range entries {
+		c.ready[k] = v
+	}
+}
+
+func prepareVolume(ctx context.Context, engine DockerEngine, name, vmID, root string, beforeCreate func() error) (string, bool, error) {
 	labels := map[string]string{
 		"ai.octogee.computer-id": vmID,
 		"ai.octogee.storage":     "ephemeral",
 	}
 	inspected, err := engine.Request(ctx, http.MethodGet, "/volumes/"+name, nil, nil)
 	if err != nil {
-		return err
+		return "", false, err
 	}
+	createdNew := false
 	if inspected.Status == http.StatusNotFound {
 		if beforeCreate != nil {
 			if err := beforeCreate(); err != nil {
-				return err
+				return "", false, err
 			}
 		}
 		created, err := engine.Request(ctx, http.MethodPost, "/volumes/create", map[string]any{
@@ -91,33 +126,34 @@ func prepareVolume(ctx context.Context, engine DockerEngine, name, vmID, root st
 			"Labels": labels,
 		}, nil)
 		if err != nil {
-			return err
+			return "", false, err
 		}
 		if err := assertScratchResponse(created.Status, "create Docker scratch volume"); err != nil {
-			return err
+			return "", false, err
 		}
+		createdNew = true
 		inspected, err = engine.Request(ctx, http.MethodGet, "/volumes/"+name, nil, nil)
 		if err != nil {
-			return err
+			return "", false, err
 		}
 	}
 	if err := assertScratchResponse(inspected.Status, "inspect Docker scratch volume"); err != nil {
-		return err
+		return "", false, err
 	}
 	vol, err := decodeDockerBody[scratchVolume](inspected)
 	if err != nil {
-		return err
+		return "", false, err
 	}
 	expectedMount := fmt.Sprintf("%s/volumes/%s/_data", root, name)
 	if vol.Driver != "local" || vol.Mountpoint != expectedMount || len(vol.Options) != 0 {
-		return errors.New("scratch volume has unverified owner or backing storage")
+		return "", false, errors.New("scratch volume has unverified owner or backing storage")
 	}
 	for k, v := range labels {
 		if vol.Labels[k] != v {
-			return errors.New("scratch volume has unverified owner or backing storage")
+			return "", false, errors.New("scratch volume has unverified owner or backing storage")
 		}
 	}
-	return nil
+	return vol.Mountpoint, createdNew, nil
 }
 
 type PrepareScratchInput struct {
@@ -127,6 +163,7 @@ type PrepareScratchInput struct {
 	StateRoot    string
 	Names        []string
 	BeforeCreate func() error
+	ReadyCache   *ScratchPermissionCache
 }
 
 func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error {
@@ -145,10 +182,20 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 		}
 		names[i] = full
 	}
+	verified := make(map[string]string, len(names))
+	anyCreated := false
 	for _, name := range names {
-		if err := prepareVolume(ctx, input.Engine, name, input.VMID, root, input.BeforeCreate); err != nil {
+		mountpoint, created, err := prepareVolume(ctx, input.Engine, name, input.VMID, root, input.BeforeCreate)
+		if err != nil {
 			return err
 		}
+		verified[input.VMID+":"+name] = mountpoint
+		if created {
+			anyCreated = true
+		}
+	}
+	if !anyCreated && input.ReadyCache.HasAll(verified) {
+		return nil
 	}
 
 	sum := sha256.Sum256([]byte(input.VMID))
@@ -199,6 +246,7 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 		opErr = errors.New("Docker scratch permissions did not converge")
 		return opErr
 	}
+	input.ReadyCache.Record(verified)
 	return opErr
 }
 

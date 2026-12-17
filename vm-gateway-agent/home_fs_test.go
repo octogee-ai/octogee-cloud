@@ -4,6 +4,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -406,5 +408,80 @@ func TestHomeFsUploadAndSaveResponseAndTarHelpers(t *testing.T) {
 	sum, err := fsImpl.SHA256(dest)
 	if err != nil || len(sum) != 64 {
 		t.Fatalf("sha256 = %q, %v", sum, err)
+	}
+}
+
+func TestHomeFsReplaceDirectoryUsesAtomicRenameAndFallsBackOnEXDEV(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	target := filepath.Join(root, "target")
+	if err := os.MkdirAll(source, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "data.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fsImpl := CreateHomeFs(root).(*osHomeFs)
+	copyCalls := 0
+	fsImpl.copyDirFn = func(src, dst string) error {
+		copyCalls++
+		return os.Rename(src, dst)
+	}
+	if err := fsImpl.ReplaceDirectory(source, target); err != nil {
+		t.Fatalf("ReplaceDirectory same-fs: %v", err)
+	}
+	if copyCalls != 0 {
+		t.Fatalf("expected atomic rename without copyDirFn, got %d copy calls", copyCalls)
+	}
+	if got, err := os.ReadFile(filepath.Join(target, "data.txt")); err != nil || string(got) != "hello" {
+		t.Fatalf("target data = %q, %v", string(got), err)
+	}
+
+	source2 := filepath.Join(root, "source2")
+	target2 := filepath.Join(root, "target2")
+	if err := os.MkdirAll(source2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source2, "data.txt"), []byte("cross-fs"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fsImpl2 := CreateHomeFs(root).(*osHomeFs)
+	copyCalls2 := 0
+	fsImpl2.renameFn = func(from, to string) error {
+		if from == source2 {
+			return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EXDEV}
+		}
+		return os.Rename(from, to)
+	}
+	fsImpl2.copyDirFn = func(src, dst string) error {
+		copyCalls2++
+		return os.Rename(src, dst)
+	}
+	if err := fsImpl2.ReplaceDirectory(source2, target2); err != nil {
+		t.Fatalf("ReplaceDirectory EXDEV fallback: %v", err)
+	}
+	if copyCalls2 != 1 {
+		t.Fatalf("expected EXDEV fallback to invoke copyDirFn once, got %d", copyCalls2)
+	}
+	if got, err := os.ReadFile(filepath.Join(target2, "data.txt")); err != nil || string(got) != "cross-fs" {
+		t.Fatalf("target2 data = %q, %v", string(got), err)
+	}
+}
+
+func TestHomeFsSaveResponseWithHash(t *testing.T) {
+	root := t.TempDir()
+	fsImpl := CreateHomeFs(root).(*osHomeFs)
+	payload := []byte("streaming checkpoint bytes")
+	wantSum := sha256.Sum256(payload)
+	resp := jsonResponse(200, nil)
+	resp.Body = io.NopCloser(bytes.NewReader(payload))
+	dest := filepath.Join(root, "streamed.tar.gz")
+	size, gotHex, err := fsImpl.SaveResponseWithHash(resp, dest)
+	if err != nil {
+		t.Fatalf("SaveResponseWithHash: %v", err)
+	}
+	if size != int64(len(payload)) || gotHex != hex.EncodeToString(wantSum[:]) {
+		t.Fatalf("got (%d, %q), want (%d, %q)", size, gotHex, len(payload), hex.EncodeToString(wantSum[:]))
 	}
 }

@@ -39,8 +39,9 @@ meta_etag() {
 }
 wait_for_metadata_change() {
   local etag="${1:-}"
+  local timeout_sec="${2:-30}"
   if [ -n "$etag" ]; then
-    curl -fsS --connect-timeout 2 --max-time 35 -H 'Metadata-Flavor: Google' "$META/instance/attributes/?recursive=true&wait_for_change=true&last_etag=${etag}&timeout_sec=30" >/dev/null 2>&1 && return 0
+    curl -fsS --connect-timeout 2 --max-time "$((timeout_sec + 5))" -H 'Metadata-Flavor: Google' "$META/instance/attributes/?recursive=true&wait_for_change=true&last_etag=${etag}&timeout_sec=${timeout_sec}" >/dev/null 2>&1 && return 0
   fi
   sleep "$ASSIGNMENT_POLL_SECONDS"
 }
@@ -162,7 +163,8 @@ trap stop_agent EXIT
 trap 'exit 0' TERM INT
 unreachable=0
 while kill -0 "$agent_pid" 2>/dev/null; do
-  sleep "$ASSIGNMENT_POLL_SECONDS"
+  BOUND_ETAG="$(meta_etag)"
+  wait_for_metadata_change "$BOUND_ETAG" 5
   binding=0
   check_binding || binding=$?
   case "$binding" in

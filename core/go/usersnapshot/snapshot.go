@@ -7,6 +7,7 @@ import (
 	"math"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/modelcatalog"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -217,11 +218,20 @@ func DefaultRuntimePolicy() RuntimePolicy {
 	return RuntimePolicy{ContextTemplateKey: "default", ContextFilePolicy: map[string]any{"templateKey": "default", "removedFiles": []string{}}, ResolvedPolicy: map[string]any{"modelAccess": "catalog", "spendWeekUsd": 9007199254740991, "spendWindowUsd": 9007199254740991, "toolAccess": true, "houseFallback": false}}
 }
 
+type BatchData struct {
+	Projects      map[string][]platformstate.WorkspaceProject
+	Channels      map[string][]platformstate.WorkspaceChannel
+	Coaches       map[string]*platformstate.UserSecret
+	ProjectAgents map[string][]platformstate.UserSecret
+	Models        map[string]map[string]any
+}
+
 type Batch struct {
 	Accounts map[string]platformstate.UserAccountRecord
 	Policies map[string]RuntimePolicy
 	Defaults map[string]any
 	Root     *platformstate.GatewayRoot
+	Data     *BatchData
 }
 type Reader interface {
 	ListWorkspaceProjects(ctx context.Context, workspaceSlug string) ([]platformstate.WorkspaceProject, error)
@@ -232,12 +242,25 @@ type Reader interface {
 	GetAssignment(ctx context.Context, gatewayID, uid string) (*platformstate.GatewayAssignment, error)
 }
 
+type BatchReader interface {
+	LoadSnapshotBatchData(ctx context.Context, uids, slugs []string) (BatchData, error)
+}
+
 func (batch Batch) Build(ctx context.Context, db Reader, u platformstate.PlatformUserRecord) (map[string]any, error) {
 	if u.Slug == nil || *u.Slug == "" {
 		return nil, errors.New("missing snapshot slug")
 	}
 	uid, slug := u.UID, *u.Slug
-	account := batch.Accounts[uid]
+	if batch.Data != nil {
+		return batch.assemble(
+			ctx, db, u,
+			batch.Data.Projects[slug],
+			batch.Data.Channels[slug],
+			batch.Data.Coaches[uid],
+			batch.Data.ProjectAgents[uid],
+			batch.Data.Models[uid],
+		)
+	}
 	projects, err := db.ListWorkspaceProjects(ctx, slug)
 	if err != nil {
 		return nil, err
@@ -258,6 +281,67 @@ func (batch Batch) Build(ctx context.Context, db Reader, u platformstate.Platfor
 	if err != nil {
 		return nil, err
 	}
+	return batch.assemble(ctx, db, u, projects, channels, coach, creds, models)
+}
+
+func (batch Batch) BuildMany(ctx context.Context, db Reader, users []platformstate.PlatformUserRecord) ([]map[string]any, error) {
+	out := make([]map[string]any, len(users))
+	if len(users) == 0 {
+		return out, nil
+	}
+	uids := make([]string, len(users))
+	slugs := make([]string, len(users))
+	for i, u := range users {
+		if u.Slug == nil || *u.Slug == "" {
+			return nil, errors.New("missing snapshot slug")
+		}
+		uids[i] = u.UID
+		slugs[i] = *u.Slug
+	}
+	data := batch.Data
+	if data == nil {
+		if br, ok := db.(BatchReader); ok {
+			loaded, err := br.LoadSnapshotBatchData(ctx, uids, slugs)
+			if err != nil {
+				return nil, err
+			}
+			data = &loaded
+		}
+	}
+	if data != nil {
+		b := batch
+		b.Data = data
+		for i, u := range users {
+			rec, err := b.Build(ctx, db, u)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = rec
+		}
+		return out, nil
+	}
+	for i, u := range users {
+		rec, err := batch.Build(ctx, db, u)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = rec
+	}
+	return out, nil
+}
+
+func (batch Batch) assemble(
+	ctx context.Context,
+	db Reader,
+	u platformstate.PlatformUserRecord,
+	projects []platformstate.WorkspaceProject,
+	channels []platformstate.WorkspaceChannel,
+	coach *platformstate.UserSecret,
+	creds []platformstate.UserSecret,
+	models map[string]any,
+) (map[string]any, error) {
+	uid, slug := u.UID, *u.Slug
+	account := batch.Accounts[uid]
 	agents, archived := Agents(projects, creds, uid)
 	scope := "workspace-only"
 	restores := []map[string]any{}
@@ -344,12 +428,8 @@ func (p *Postgres) ProjectAgents(ctx context.Context, uid string) ([]platformsta
 func (p *Postgres) GetUserSecret(ctx context.Context, uid, secretID string) (*platformstate.UserSecret, error) {
 	return p.Store.Secrets.Get(ctx, uid, secretID)
 }
-func (p *Postgres) SnapshotModels(ctx context.Context, uid string) (map[string]any, error) {
+func formatModelConfig(cred *platformstate.ModelCredentialRecord, agentModels map[string]any) map[string]any {
 	cfg := map[string]any{}
-	cred, err := p.Store.Secrets.GetModelCredential(ctx, uid)
-	if err != nil {
-		return nil, err
-	}
 	if cred != nil && cred.Active {
 		byot := map[string]any{"provider": cred.Provider}
 		if cred.BaseURL != nil {
@@ -360,14 +440,89 @@ func (p *Postgres) SnapshotModels(ctx context.Context, uid string) (map[string]a
 		}
 		cfg["byot"] = byot
 	}
+	if len(agentModels) > 0 {
+		cfg["agentModels"] = agentModels
+	}
+	return cfg
+}
+
+func (p *Postgres) SnapshotModels(ctx context.Context, uid string) (map[string]any, error) {
+	cred, err := p.Store.Secrets.GetModelCredential(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
 	models, err := p.Store.Users.SnapshotAgentModels(ctx, uid)
 	if err != nil {
 		return nil, err
 	}
-	if len(models) > 0 {
-		cfg["agentModels"] = models
+	return formatModelConfig(cred, models), nil
+}
+
+func (p *Postgres) LoadSnapshotBatchData(ctx context.Context, uids, slugs []string) (BatchData, error) {
+	var (
+		projects      map[string][]platformstate.WorkspaceProject
+		channels      map[string][]platformstate.WorkspaceChannel
+		coaches       map[string]*platformstate.UserSecret
+		projectAgents map[string][]platformstate.UserSecret
+		modelCreds    map[string]*platformstate.ModelCredentialRecord
+		agentModels   map[string]map[string]any
+		errProjects   error
+		errChannels   error
+		errSecrets    error
+		errCreds      error
+		errModels     error
+	)
+	if p.Store.Transactional() {
+		projects, errProjects = p.Store.Workspaces.ListProjectsMany(ctx, slugs)
+		if errProjects != nil {
+			return BatchData{}, errProjects
+		}
+		channels, errChannels = p.Store.Workspaces.SnapshotChannelsMany(ctx, slugs)
+		if errChannels != nil {
+			return BatchData{}, errChannels
+		}
+		coaches, projectAgents, errSecrets = p.Store.Secrets.ListSnapshotSecretsMany(ctx, uids)
+		if errSecrets != nil {
+			return BatchData{}, errSecrets
+		}
+		modelCreds, errCreds = p.Store.Secrets.GetManyModelCredentials(ctx, uids)
+		if errCreds != nil {
+			return BatchData{}, errCreds
+		}
+		agentModels, errModels = p.Store.Users.SnapshotAgentModelsMany(ctx, uids)
+		if errModels != nil {
+			return BatchData{}, errModels
+		}
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(5)
+		go func() { defer wg.Done(); projects, errProjects = p.Store.Workspaces.ListProjectsMany(ctx, slugs) }()
+		go func() { defer wg.Done(); channels, errChannels = p.Store.Workspaces.SnapshotChannelsMany(ctx, slugs) }()
+		go func() {
+			defer wg.Done()
+			coaches, projectAgents, errSecrets = p.Store.Secrets.ListSnapshotSecretsMany(ctx, uids)
+		}()
+		go func() { defer wg.Done(); modelCreds, errCreds = p.Store.Secrets.GetManyModelCredentials(ctx, uids) }()
+		go func() { defer wg.Done(); agentModels, errModels = p.Store.Users.SnapshotAgentModelsMany(ctx, uids) }()
+		wg.Wait()
+		if err := errors.Join(errProjects, errChannels, errSecrets, errCreds, errModels); err != nil {
+			return BatchData{}, err
+		}
 	}
-	return cfg, nil
+	models := make(map[string]map[string]any, len(uids))
+	for _, uid := range uids {
+		cfg := formatModelConfig(modelCreds[uid], agentModels[uid])
+		if len(cfg) > 0 {
+			models[uid] = cfg
+		}
+	}
+	return BatchData{
+		Projects:      projects,
+		Channels:      channels,
+		Coaches:       coaches,
+		ProjectAgents: projectAgents,
+		Models:        models,
+	}, nil
 }
 func (p *Postgres) GetAssignment(ctx context.Context, gatewayID, uid string) (*platformstate.GatewayAssignment, error) {
 	return p.Store.Gateways.GetAssignment(ctx, gatewayID, uid)

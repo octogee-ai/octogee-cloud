@@ -12,7 +12,7 @@ import (
 // user-snapshot only, never to fresh store reservation or credential grants.
 func disklessSnapshotAuthority(ctx context.Context, store FleetBrokerStore, b middleware.BoundTenant, uid, slug string, now int64) (recoveryObject, error) {
 	var result recoveryObject
-	err := store.Transaction(ctx, "fleet-broker.diskless-snapshot", func(db FleetBrokerStore) error {
+	err := store.ReadTransaction(ctx, "fleet-broker.diskless-snapshot", func(db FleetBrokerStore) error {
 		tx, ok := db.(anchorStore)
 		if !ok {
 			return errAnchorDenied

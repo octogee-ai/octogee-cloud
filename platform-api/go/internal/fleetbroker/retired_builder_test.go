@@ -19,6 +19,9 @@ type retirementStore struct {
 func (s *retirementStore) Transaction(_ context.Context, _ string, f func(FleetBrokerStore) error) error {
 	return f(s)
 }
+func (s *retirementStore) ReadTransaction(_ context.Context, _ string, f func(FleetBrokerStore) error) error {
+	return f(s)
+}
 func (s *retirementStore) ListOperationsForUID(_ context.Context, uid, kind string, statuses []string) (rows []platformstate.OperationRecord, _ error) {
 	for _, op := range s.ops {
 		if str(op.InputUID) == uid && op.Kind == kind && (len(statuses) == 0 || slices.Contains(statuses, op.Status)) {

@@ -1,6 +1,7 @@
 package fleetbroker
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -75,4 +76,67 @@ func TestVmRuntimeObservations(t *testing.T) {
 	postFleet(t, d, b, "/vm-runtime", "{}", 409)
 	rt.VM["instanceId"] = "456"
 	postFleet(t, d, b, "/vm-runtime", body, 403)
+}
+
+type patchCountingStore struct {
+	*mockFleetStore
+	patches int
+}
+
+func (s *patchCountingStore) Transaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
+	return fn(s)
+}
+
+func (s *patchCountingStore) ReadTransaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
+	return fn(s)
+}
+
+func (s *patchCountingStore) PatchFleetRegistry(ctx context.Context, gwID string, patch map[string]any, rev string) error {
+	s.patches++
+	return s.mockFleetStore.PatchFleetRegistry(ctx, gwID, patch, rev)
+}
+
+func TestVmRuntimeThrottlesUnchangedServingReports(t *testing.T) {
+	base, b := snapshotFixture()
+	s := &patchCountingStore{mockFleetStore: base}
+	b.PodName, b.PodUID = "octogee-gateway-gw1-vm-123", "123"
+	nowMs := int64(10_000)
+	d := FleetDeps{Store: s, Now: func() time.Time { return time.UnixMilli(nowMs) }}
+	rt := s.fleet["gw1"]
+	mode := "gce-vm"
+	rt.Runtime = &mode
+	rt.VM = map[string]any{"instanceId": "123"}
+	rt.Lifecycle = "serving"
+	s.bundle = map[string]any{"gatewayId": "gw1", "version": "v1", "revision": "5"}
+
+	digest := "repo@sha256:" + strings.Repeat("a", 64)
+	body := `{"images":{"containers":[{"name":"gateway","running":true,"imageReference":"repo:latest","digests":["` + digest + `"]},{"name":"gateway-edge","running":false,"imageReference":"","digests":[]}]},"disk":{"sizeBytes":100000000000,"freeBytes":50000000000},"bootRecovery":{"currentPointId":null,"ready":true,"retainedPoints":0,"freeBytes":50000000000,"bundleVersion":"v1"}}`
+
+	postFleet(t, d, b, "/vm-runtime", body, 200)
+	if s.patches != 1 {
+		t.Fatalf("expected initial patch, got %d", s.patches)
+	}
+
+	nowMs += 30_000
+	postFleet(t, d, b, "/vm-runtime", body, 200)
+	if s.patches != 1 {
+		t.Fatalf("expected unchanged serving report within throttle window to skip patch, got %d", s.patches)
+	}
+
+	nowMs += 60_000
+	postFleet(t, d, b, "/vm-runtime", body, 200)
+	if s.patches != 2 {
+		t.Fatalf("expected vmImages heartbeat refresh at 90s, got %d", s.patches)
+	}
+	if rt.VMBootRecovery["observedAt"] != int64(10_000) {
+		t.Fatalf("expected unchanged bootRecovery to stay throttled until 600s, got %v", rt.VMBootRecovery["observedAt"])
+	}
+
+	nowMs += 30_000
+	changedBody := strings.Replace(body, `"running":false`, `"running":true`, 1)
+	changedBody = strings.Replace(changedBody, `"imageReference":"","digests":[]`, `"imageReference":"repo:edge","digests":["`+digest+`"]`, 1)
+	postFleet(t, d, b, "/vm-runtime", changedBody, 200)
+	if s.patches != 3 {
+		t.Fatalf("expected changed container state to patch immediately, got %d", s.patches)
+	}
 }

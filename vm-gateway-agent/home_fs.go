@@ -27,6 +27,10 @@ type HomeShell interface {
 	Run(command string, args ...string) (ShellResult, error)
 }
 
+type HomeArchiveStreamer interface {
+	StreamCommandToFileAndHash(command string, args []string, destPath string) (int64, string, error)
+}
+
 type osHomeShell struct{}
 
 var DefaultHomeShell HomeShell = osHomeShell{}
@@ -53,6 +57,56 @@ func (osHomeShell) Run(command string, args ...string) (ShellResult, error) {
 		Stdout: stdout.String(),
 		Stderr: err.Error() + "\n" + stderr.String(),
 	}, nil
+}
+
+func (osHomeShell) StreamCommandToFileAndHash(command string, args []string, destPath string) (int64, string, error) {
+	out, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return 0, "", err
+	}
+	cmd := exec.Command(command, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = out.Close()
+		return 0, "", err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = out.Close()
+		return 0, "", err
+	}
+	h := sha256.New()
+	size, copyErr := io.Copy(io.MultiWriter(out, h), stdout)
+	waitErr := cmd.Wait()
+	closeErr := out.Close()
+	if copyErr != nil {
+		if errors.Is(copyErr, syscall.ENOSPC) {
+			return 0, "", fmt.Errorf("%s write failed: No space left on device: %w", command, copyErr)
+		}
+		return 0, "", copyErr
+	}
+	if waitErr != nil {
+		firstArg := ""
+		if len(args) > 0 {
+			firstArg = args[0]
+		}
+		code := 127
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			code = exitErr.ExitCode()
+		}
+		detail := lastText(strings.TrimSpace(waitErr.Error()+"\n"+stderr.String()), 300)
+		return 0, "", fmt.Errorf("%s %s exited %d: %s", command, firstArg, code, detail)
+	}
+	if closeErr != nil {
+		return 0, "", closeErr
+	}
+	return size, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+type HomeFsStreamSaver interface {
+	SaveResponseWithHash(resp *http.Response, path string) (int64, string, error)
 }
 
 type HomeFs interface {
@@ -197,19 +251,28 @@ func (f *osHomeFs) UploadBody(path string) (io.ReadCloser, int64, error) {
 }
 
 func (f *osHomeFs) SaveResponse(resp *http.Response, path string) error {
+	_, _, err := f.SaveResponseWithHash(resp, path)
+	return err
+}
+
+func (f *osHomeFs) SaveResponseWithHash(resp *http.Response, path string) (int64, string, error) {
 	if resp.Body == nil {
-		return errors.New("home checkpoint download has no body")
+		return 0, "", errors.New("home checkpoint download has no body")
 	}
 	out, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		return err
+		return 0, "", err
 	}
-	_, copyErr := io.Copy(out, resp.Body)
+	h := sha256.New()
+	n, copyErr := io.Copy(out, io.TeeReader(resp.Body, h))
 	closeErr := out.Close()
 	if copyErr != nil {
-		return copyErr
+		return 0, "", copyErr
 	}
-	return closeErr
+	if closeErr != nil {
+		return 0, "", closeErr
+	}
+	return n, hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (f *osHomeFs) Mkdir(path string, mode os.FileMode) error {
@@ -250,8 +313,13 @@ func (f *osHomeFs) ReplaceDirectory(source, target string) error {
 	}()
 
 	run := func() error {
-		if err := f.copyDirFn(source, stage); err != nil {
-			return err
+		if err := f.renameFn(source, stage); err != nil {
+			if !errors.Is(err, syscall.EXDEV) {
+				return err
+			}
+			if err := f.copyDirFn(source, stage); err != nil {
+				return err
+			}
 		}
 		ok, err := f.Exists(target)
 		if err != nil {

@@ -9,30 +9,32 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	TokenRefreshIntervalMs       = int64(20 * 60 * 1000)
-	TokenWatchInterval           = 5 * time.Second
-	TokenClockJumpMs             = int64(30 * 1000)
-	PreemptionWatchRetry         = 5 * time.Second
-	HomeRestoreRetryMs           = int64(60 * 1000)
-	HomeRestoreRetryMaxMs        = int64(30 * 60 * 1000)
-	ImagePruneDeferMs            = int64(5 * 60 * 1000)
-	ImagePruneImmediateFreeBytes = int64(20) * 1024 * 1024 * 1024
-	MinBootDiskFreeBytes         = int64(16) * 1024 * 1024 * 1024
-	ParallelPullExtraImageBytes  = int64(8) * 1024 * 1024 * 1024
-	AgentUID                     = 1000
-	AgentGID                     = 1000
-	AgentContainer               = "octo-gateway-agent"
-	vmRuntimeRoute               = "vm-runtime"
-	checkpointCursorHeader       = "x-octogee-checkpoint-cursor"
-	HostProbeContainer           = "octogee-host-probe"
-	HostOpenClawVNCReflector     = "/usr/local/bin/octo-desktop-openclaw-vnc"
-	hostProbeBin                 = "/octogee-host-bin"
-	defaultImageReportInterval   = 30 * time.Second
+	TokenRefreshIntervalMs        = int64(20 * 60 * 1000)
+	TokenWatchInterval            = 5 * time.Second
+	TokenClockJumpMs              = int64(30 * 1000)
+	PreemptionWatchRetry          = 5 * time.Second
+	HomeRestoreRetryMs            = int64(60 * 1000)
+	HomeRestoreRetryMaxMs         = int64(30 * 60 * 1000)
+	ImagePruneDeferMs             = int64(5 * 60 * 1000)
+	ImagePruneImmediateFreeBytes  = int64(20) * 1024 * 1024 * 1024
+	MinBootDiskFreeBytes          = int64(16) * 1024 * 1024 * 1024
+	ParallelPullExtraImageBytes   = int64(8) * 1024 * 1024 * 1024
+	AgentUID                      = 1000
+	AgentGID                      = 1000
+	AgentContainer                = "octo-gateway-agent"
+	vmRuntimeRoute                = "vm-runtime"
+	checkpointCursorHeader        = "x-octogee-checkpoint-cursor"
+	HostProbeContainer            = "octogee-host-probe"
+	HostOpenClawVNCReflector      = "/usr/local/bin/octo-desktop-openclaw-vnc"
+	hostProbeBin                  = "/octogee-host-bin"
+	defaultImageReportInterval    = 30 * time.Second
+	defaultPreemptionFlushTimeout = 20 * time.Second
 )
 
 type AgentFs interface {
@@ -84,22 +86,54 @@ type VmAgentDeps struct {
 	TransferTimeout            time.Duration
 	SnapshotTimeout            time.Duration
 	CheckpointImageReportEvery time.Duration
+	PreemptionFlushTimeout     time.Duration
+	OnPreempted                func(ctx context.Context)
 
 	bootRecoveryMu      sync.Mutex
 	lastBootRecoveryLog string
 
 	restoreBackoffMu sync.Mutex
 	restoreBackoff   *restoreBackoffState
+
+	tokenCache   BrokerTokenCache
+	scratchCache ScratchPermissionCache
+
+	identityMu     sync.Mutex
+	cachedIdentity *InstanceIdentity
 }
 
 func (d *VmAgentDeps) brokerDeps() BrokerClientDeps {
+	var nowFn func() time.Time
+	if d.Now != nil {
+		nowFn = func() time.Time { return time.UnixMilli(d.Now()) }
+	}
 	return BrokerClientDeps{
 		GatewayID:     d.GatewayID,
 		APIUrl:        d.APIUrl,
 		Metadata:      d.Metadata,
 		HTTPClient:    d.HTTPClient,
 		BrokerTimeout: d.BrokerTimeout,
+		TokenCache:    &d.tokenCache,
+		Now:           nowFn,
 	}
+}
+
+func (d *VmAgentDeps) instanceIdentity(ctx context.Context) (InstanceIdentity, error) {
+	d.identityMu.Lock()
+	if d.cachedIdentity != nil {
+		id := *d.cachedIdentity
+		d.identityMu.Unlock()
+		return id, nil
+	}
+	d.identityMu.Unlock()
+	id, err := d.Metadata.InstanceIdentity(ctx)
+	if err != nil {
+		return InstanceIdentity{}, err
+	}
+	d.identityMu.Lock()
+	d.cachedIdentity = &id
+	d.identityMu.Unlock()
+	return id, nil
 }
 
 func IsAgentUnbound(deps *VmAgentDeps) bool {
@@ -342,11 +376,12 @@ func EnsureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 		for _, owner := range groupOrder {
 			selected := groups[owner]
 			err := PrepareScratchVolumes(ctx, PrepareScratchInput{
-				Engine:    deps.Engine,
-				Image:     agent.Image,
-				VMID:      owner,
-				StateRoot: deps.StateRoot,
-				Names:     selected,
+				Engine:     deps.Engine,
+				Image:      agent.Image,
+				VMID:       owner,
+				StateRoot:  deps.StateRoot,
+				Names:      selected,
+				ReadyCache: &deps.scratchCache,
 				BeforeCreate: func() error {
 					boot, err := deps.Fs.DiskUsage("/")
 					if err != nil {
@@ -476,6 +511,7 @@ func resumeWriters(ctx context.Context, deps *VmAgentDeps, names []string) error
 }
 
 func makeHomeDeps(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, holdAfterSnapshot bool) *HomeCheckpointDeps {
+	var desktopFroze bool
 	return &HomeCheckpointDeps{
 		BrokerClientDeps: deps.brokerDeps(),
 		StateRoot:        deps.StateRoot,
@@ -493,6 +529,7 @@ func makeHomeDeps(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, holdAfterSn
 				Fs:              deps.Home.Fs,
 				Shell:           deps.Home.Shell,
 				SnapshotTimeout: deps.SnapshotTimeout,
+				SkipSync:        desktopFroze,
 			})
 		},
 		DiscardSnapshot: func(ctx context.Context) error {
@@ -507,15 +544,13 @@ func makeHomeDeps(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, holdAfterSn
 			startedAt := deps.Now()
 			var paused []string
 			var errs []error
+			desktopFroze = false
 			label := "scheduled checkpoint"
 			if holdAfterSnapshot {
 				label = "requested checkpoint, then holding them"
 			}
 			deps.Log(fmt.Sprintf("[vm-agent] home snapshot pausing %d writers for a %s", len(bundle.Containers), label))
 			err := func() error {
-				if err := deps.Home.Desktop.Run(ctx, "freeze"); err != nil {
-					return err
-				}
 				for _, container := range bundle.Containers {
 					name := ContainerName(container.Name)
 					paused = append(paused, name)
@@ -534,6 +569,10 @@ func makeHomeDeps(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, holdAfterSn
 						}
 					}
 				}
+				if err := deps.Home.Desktop.Run(ctx, "freeze"); err != nil {
+					return err
+				}
+				desktopFroze = true
 				return work()
 			}()
 			if err != nil {
@@ -839,9 +878,32 @@ func ApplyBundle(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntim
 			return err
 		}
 	}
-	for _, svc := range plan.Services {
-		deps.Log(fmt.Sprintf("[vm-agent] starting %s (%s)", svc.Name, bundle.Version))
-		if err := replaceContainer(ctx, deps.Engine, svc); err != nil {
+	return replaceContainersConcurrently(ctx, deps, bundle.Version, "starting", plan.Services)
+}
+
+func replaceContainersConcurrently(ctx context.Context, deps *VmAgentDeps, version, verb string, services []DockerContainerSpec) error {
+	if len(services) <= 1 {
+		for _, svc := range services {
+			deps.Log(fmt.Sprintf("[vm-agent] %s %s (%s)", verb, svc.Name, version))
+			if err := replaceContainer(ctx, deps.Engine, svc); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	errs := make([]error, len(services))
+	var wg sync.WaitGroup
+	for i, svc := range services {
+		deps.Log(fmt.Sprintf("[vm-agent] %s %s (%s)", verb, svc.Name, version))
+		wg.Add(1)
+		go func(idx int, spec DockerContainerSpec) {
+			defer wg.Done()
+			errs[idx] = replaceContainer(ctx, deps.Engine, spec)
+		}(i, svc)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
 			return err
 		}
 	}
@@ -863,13 +925,7 @@ func ApplyServices(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 	if err := holdGatewayForReplacement(ctx, deps, bundle, services); err != nil {
 		return err
 	}
-	for _, svc := range services {
-		deps.Log(fmt.Sprintf("[vm-agent] replacing %s (%s)", svc.Name, bundle.Version))
-		if err := replaceContainer(ctx, deps.Engine, svc); err != nil {
-			return err
-		}
-	}
-	return nil
+	return replaceContainersConcurrently(ctx, deps, bundle.Version, "replacing", services)
 }
 
 func SyncUserDesk(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) {
@@ -1412,7 +1468,7 @@ func ConvergeOnce(
 		observeCheckpointCursor(fetched.CheckpointCursor)
 	}
 	logBundleDiagnostics(deps, bundle, signal)
-	identity, err := deps.Metadata.InstanceIdentity(ctx)
+	identity, err := deps.instanceIdentity(ctx)
 	if err != nil {
 		return state, err
 	}
@@ -1463,7 +1519,9 @@ func ConvergeOnce(
 			v := bundle.Version
 			next.AppliedVersion = &v
 		}
-		SyncUserDesk(ctx, deps, bundle)
+		if outstandingCheckpointRequestedAt(signal) == nil {
+			SyncUserDesk(ctx, deps, bundle)
+		}
 		inspectUnusedScratch(ctx, deps, identity.InstanceID)
 		if next.PendingImagePrune != nil && deps.Now() >= next.PendingImagePrune.DueAt {
 			reclaimUnusedImages(ctx, deps, next.PendingImagePrune.BundleVersion)
@@ -1501,17 +1559,68 @@ func reportPreemption(ctx context.Context, deps *VmAgentDeps) error {
 }
 
 type WatchPreemptionOptions struct {
-	Sleep func(ctx context.Context, d time.Duration)
-	Stop  func() bool
+	Sleep       func(ctx context.Context, d time.Duration)
+	Stop        func() bool
+	OnPreempted func(ctx context.Context)
+}
+
+func preemptionFlush(ctx context.Context, deps *VmAgentDeps) {
+	timeout := deps.PreemptionFlushTimeout
+	if timeout <= 0 {
+		timeout = defaultPreemptionFlushTimeout
+	}
+	flushCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	if deps.Home.Shell != nil && deps.StateRoot != "" {
+		done := make(chan error, 1)
+		go func() {
+			res, err := deps.Home.Shell.Run("sync", "-f", deps.StateRoot)
+			if err != nil {
+				done <- err
+				return
+			}
+			if res.Code != 0 {
+				done <- fmt.Errorf("sync -f %s exited %d: %s", deps.StateRoot, res.Code, lastText(strings.TrimSpace(res.Stderr), 200))
+				return
+			}
+			done <- nil
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				deps.Log(fmt.Sprintf("[vm-agent] preemption sync failed: %s", err.Error()))
+			}
+		case <-flushCtx.Done():
+			deps.Log("[vm-agent] preemption sync timed out")
+		}
+	}
+	if deps.OnPreempted != nil {
+		deps.OnPreempted(flushCtx)
+	}
 }
 
 func WatchPreemption(ctx context.Context, deps *VmAgentDeps, opts WatchPreemptionOptions) {
 	waitForChange := false
+	var (
+		flushOnce sync.Once
+		flushWg   sync.WaitGroup
+	)
+	defer flushWg.Wait()
 	for ctx.Err() == nil && (opts.Stop == nil || !opts.Stop()) {
 		preempted, err := deps.Metadata.Preempted(ctx, waitForChange)
 		if err == nil {
 			if preempted {
 				deps.Log("[vm-agent] ⚠ GCE announced this Spot VM's preemption; it stops in about 30 s")
+				if opts.OnPreempted != nil {
+					flushOnce.Do(func() {
+						flushWg.Add(1)
+						go func() {
+							defer flushWg.Done()
+							opts.OnPreempted(ctx)
+						}()
+					})
+				}
 				if repErr := reportPreemption(ctx, deps); repErr != nil {
 					err = repErr
 				} else {
@@ -1574,8 +1683,8 @@ func watchCheckpoint(ctx context.Context, deps *VmAgentDeps, cursor string) erro
 	return nil
 }
 
-func waitForAgentTick(ctx context.Context, deps *VmAgentDeps, sleepFn func(context.Context, time.Duration), interval time.Duration, cursor string) {
-	if cursor == "" {
+func waitForAgentTick(ctx context.Context, deps *VmAgentDeps, sleepFn func(context.Context, time.Duration), interval time.Duration, cursor string, wakeCh <-chan struct{}) {
+	if cursor == "" && wakeCh == nil {
 		sleepFn(ctx, interval)
 		return
 	}
@@ -1588,23 +1697,29 @@ func waitForAgentTick(ctx context.Context, deps *VmAgentDeps, sleepFn func(conte
 		sleepFn(raceCtx, interval)
 	}()
 
-	watchDone := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		err := watchCheckpoint(raceCtx, deps, cursor)
-		if err != nil && raceCtx.Err() == nil {
-			deps.Log(fmt.Sprintf("[vm-agent] checkpoint watch unavailable: %s", err.Error()))
-			<-sleepDone
-		}
-	}()
+	var watchDone chan struct{}
+	if cursor != "" {
+		watchDone = make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			err := watchCheckpoint(raceCtx, deps, cursor)
+			if err != nil && raceCtx.Err() == nil {
+				deps.Log(fmt.Sprintf("[vm-agent] checkpoint watch unavailable: %s", err.Error()))
+				<-sleepDone
+			}
+		}()
+	}
 
 	select {
 	case <-sleepDone:
 	case <-watchDone:
+	case <-wakeCh:
 	}
 	cancel()
 	<-sleepDone
-	<-watchDone
+	if watchDone != nil {
+		<-watchDone
+	}
 }
 
 func watchTokenFreshness(
@@ -1697,6 +1812,8 @@ func pollWarmStandbyBinding(ctx context.Context, deps *VmAgentDeps) *VmAgentDeps
 		TransferTimeout:            deps.TransferTimeout,
 		SnapshotTimeout:            deps.SnapshotTimeout,
 		CheckpointImageReportEvery: deps.CheckpointImageReportEvery,
+		PreemptionFlushTimeout:     deps.PreemptionFlushTimeout,
+		OnPreempted:                deps.OnPreempted,
 	}
 	bound.Log(fmt.Sprintf("[vm-agent] warm standby bound to gateway %s", bound.GatewayID))
 	return bound
@@ -1775,6 +1892,7 @@ func RunVmGatewayAgent(ctx context.Context, deps *VmAgentDeps, opts RunAgentOpti
 		return
 	}
 
+	preemptWake := make(chan struct{}, 1)
 	preemptCtx, cancelPreempt := context.WithCancel(ctx)
 	var preemptWg sync.WaitGroup
 	preemptWg.Add(1)
@@ -1783,6 +1901,13 @@ func RunVmGatewayAgent(ctx context.Context, deps *VmAgentDeps, opts RunAgentOpti
 		WatchPreemption(preemptCtx, activeDeps, WatchPreemptionOptions{
 			Sleep: opts.Sleep,
 			Stop:  opts.Stop,
+			OnPreempted: func(flushCtx context.Context) {
+				select {
+				case preemptWake <- struct{}{}:
+				default:
+				}
+				preemptionFlush(flushCtx, activeDeps)
+			},
 		})
 	}()
 
@@ -1807,7 +1932,7 @@ func RunVmGatewayAgent(ctx context.Context, deps *VmAgentDeps, opts RunAgentOpti
 		} else {
 			state = nextState
 		}
-		waitForAgentTick(ctx, activeDeps, opts.Sleep, opts.Interval, checkpointCursor)
+		waitForAgentTick(ctx, activeDeps, opts.Sleep, opts.Interval, checkpointCursor, preemptWake)
 	}
 
 	cancelTokenWatch()

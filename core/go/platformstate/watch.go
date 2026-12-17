@@ -160,16 +160,26 @@ func buildWatchSource(req WatchRequest) (WatchSource, error) {
 			if gwID == "" {
 				return ""
 			}
-			return " AND gateway_id = " + p.Add(gwID, "text")
+			return " AND a.gateway_id = " + p.Add(gwID, "text")
 		}
 		return WatchSource{
 			Aggregate: "assignments",
 			Operation: "watch assignments",
 			SelectAll: func(p *SQLParams) string {
-				return "SELECT * FROM $schema.gateway_assignments WHERE true" + cond(p) + " ORDER BY gateway_id, uid"
+				return "SELECT a.* FROM $schema.gateway_assignments a WHERE true" + cond(p) + " ORDER BY a.gateway_id, a.uid"
 			},
 			SelectKeys: func(keys []string, p *SQLParams) string {
-				return "SELECT * FROM $schema.gateway_assignments WHERE gateway_id || '/' || uid = ANY(" + p.Add(keys, "text[]") + ")" + cond(p)
+				gwIDs := make([]string, 0, len(keys))
+				uids := make([]string, 0, len(keys))
+				for _, key := range keys {
+					g, u, ok := strings.Cut(key, "/")
+					if !ok {
+						continue
+					}
+					gwIDs = append(gwIDs, g)
+					uids = append(uids, u)
+				}
+				return "SELECT a.* FROM $schema.gateway_assignments a JOIN unnest(" + p.Add(gwIDs, "text[]") + ", " + p.Add(uids, "text[]") + ") AS k(gateway_id, uid) USING (gateway_id, uid) WHERE true" + cond(p)
 			},
 			KeyOf: func(row map[string]any) string {
 				g, _ := rowString(row, "gateway_id")

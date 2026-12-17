@@ -8,10 +8,13 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func generateTestCACertPEM(t *testing.T) string {
@@ -95,7 +98,7 @@ func TestSettingsFromEnvPoolMax(t *testing.T) {
 		"PLATFORM_DB_USER":    "app",
 		"PLATFORM_DB_SSLMODE": "disable",
 	}
-	for raw, want := range map[string]int32{"": 10, "1": 1, "1000": 1000} {
+	for raw, want := range map[string]int32{"": DefaultPoolMax, "1": 1, "1000": 1000} {
 		env["PLATFORM_DB_POOL_MAX"] = raw
 		settings, err := SettingsFromEnv(env)
 		if err != nil {
@@ -165,5 +168,51 @@ func TestMigrationsEmbeddedCount(t *testing.T) {
 	}
 	if Migrations[0].Version != 1 || Migrations[len(Migrations)-1].Version != 37 {
 		t.Fatalf("unexpected migration version range: %d..%d", Migrations[0].Version, Migrations[len(Migrations)-1].Version)
+	}
+}
+
+func TestTransactionTimeoutSQLSkipsRedundantDefaults(t *testing.T) {
+	if got := transactionTimeoutSQL(nil, TransactionOptions{}); got == "" {
+		t.Fatal("expected SET LOCAL when pool is nil")
+	}
+	if got := transactionTimeoutSQL(nil, TransactionOptions{LockTimeout: "2s"}); !strings.Contains(got, "lock_timeout = '2s'") {
+		t.Fatalf("unexpected override SQL: %q", got)
+	}
+	cfg, err := (DatabaseSettings{Host: "/tmp", Database: "octogee", User: "app", SSLMode: SSLDisable}).PoolConfig("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if got := transactionTimeoutSQL(pool, TransactionOptions{}); got != "" {
+		t.Fatalf("expected empty SQL when pool sets default RuntimeParams, got %q", got)
+	}
+	if got := transactionTimeoutSQL(pool, TransactionOptions{StatementTimeout: "15s"}); !strings.Contains(got, "statement_timeout = '15s'") {
+		t.Fatalf("expected override SQL when option set, got %q", got)
+	}
+}
+
+func TestAssignmentsWatchSelectKeysUsesUnnest(t *testing.T) {
+	src, err := buildWatchSource(WatchRequest{Aggregate: "assignments", Filter: map[string]any{"gatewayId": "gw-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := &SQLParams{}
+	sql := src.SelectKeys([]string{"gw-1/u1", "gw-2/u2", "malformed"}, params)
+	if strings.Contains(sql, "|| '/' ||") {
+		t.Fatalf("expected index-friendly join instead of string concatenation: %s", sql)
+	}
+	if !strings.Contains(sql, "JOIN unnest($1::text[], $2::text[]) AS k(gateway_id, uid) USING (gateway_id, uid)") {
+		t.Fatalf("unexpected SQL: %s", sql)
+	}
+	if !strings.Contains(sql, "AND a.gateway_id = $3::text") {
+		t.Fatalf("missing qualified gateway filter: %s", sql)
+	}
+	wantValues := []any{[]string{"gw-1", "gw-2"}, []string{"u1", "u2"}, "gw-1"}
+	if !reflect.DeepEqual(params.Values, wantValues) {
+		t.Fatalf("params = %#v, want %#v", params.Values, wantValues)
 	}
 }

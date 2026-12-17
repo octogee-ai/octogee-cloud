@@ -21,6 +21,9 @@ type anchorFixture struct {
 func (f *anchorFixture) Transaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
 	return fn(f)
 }
+func (f *anchorFixture) ReadTransaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
+	return fn(f)
+}
 func (f *anchorFixture) anchors(context.Context, string) ([]agentRow, error) {
 	return slices.Clone(f.rows), nil
 }
