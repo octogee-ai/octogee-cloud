@@ -163,12 +163,50 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 
 func registerPlatformGatewayAndConfigRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 	mux.HandleFunc("GET /gateways/{gatewayId}", func(w http.ResponseWriter, r *http.Request) {
-		root, err := deps.Store.GetGatewayRoot(r.Context(), r.PathValue("gatewayId"))
-		if err != nil || root == nil {
+		ctx := r.Context()
+		gatewayID := r.PathValue("gatewayId")
+		uid := ""
+		if vals := r.URL.Query()["uid"]; len(vals) == 1 {
+			uid = strings.TrimSpace(vals[0])
+		}
+		root, err := deps.Store.GetGatewayRoot(ctx, gatewayID)
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			return
+		}
+		fleetRegistry, err := deps.Store.GetFleetRegistry(ctx, gatewayID)
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			return
+		}
+		var assignment *platformstate.GatewayAssignment
+		if uid != "" {
+			assignment, err = deps.Store.GetAssignment(ctx, gatewayID, uid)
+			if err != nil {
+				server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+				return
+			}
+		}
+		if root == nil && fleetRegistry == nil {
 			server.WriteError(w, http.StatusNotFound, "not_found")
 			return
 		}
-		server.WriteJSON(w, http.StatusOK, root)
+		out := struct {
+			*platformstate.GatewayRoot
+			GatewayID     string                             `json:"gatewayId"`
+			Root          *platformstate.GatewayRoot         `json:"root"`
+			FleetRegistry *platformstate.FleetRegistryRecord `json:"fleetRegistry"`
+			Assignment    **platformstate.GatewayAssignment  `json:"assignment,omitempty"`
+		}{
+			GatewayRoot:   root,
+			GatewayID:     gatewayID,
+			Root:          root,
+			FleetRegistry: fleetRegistry,
+		}
+		if uid != "" {
+			out.Assignment = &assignment
+		}
+		server.WriteJSON(w, http.StatusOK, out)
 	})
 
 	mux.HandleFunc("POST /control-sessions", func(w http.ResponseWriter, r *http.Request) {

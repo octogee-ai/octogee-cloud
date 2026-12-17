@@ -23,19 +23,25 @@ func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 type mockPlatformStore struct {
-	connector map[string]any
-	schedule  *platformstate.GatewayTicket
-	ticket    *platformstate.ControlTicket
-	fleet     *platformstate.FleetRegistryRecord
-	users     map[string]*platformstate.PlatformUserRecord
-	accounts  map[string]*platformstate.UserAccountRecord
-	secrets   map[string]*platformstate.UserSecret
-	configs   map[string]*platformstate.PlatformConfigEntry
-	sizing    map[string]map[string]any
-	ws        map[string]*platformstate.WorkspaceRecord
-	projs     map[string]*platformstate.WorkspaceProject
-	gateways  map[string]*platformstate.GatewayRoot
-	flows     map[string]map[string]any
+	connector        map[string]any
+	schedule         *platformstate.GatewayTicket
+	ticket           *platformstate.ControlTicket
+	fleet            *platformstate.FleetRegistryRecord
+	fleetByID        map[string]*platformstate.FleetRegistryRecord
+	assignments      map[string]*platformstate.GatewayAssignment
+	gatewayRootErr   error
+	fleetRegistryErr error
+	assignmentErr    error
+	assignmentCalls  int
+	users            map[string]*platformstate.PlatformUserRecord
+	accounts         map[string]*platformstate.UserAccountRecord
+	secrets          map[string]*platformstate.UserSecret
+	configs          map[string]*platformstate.PlatformConfigEntry
+	sizing           map[string]map[string]any
+	ws               map[string]*platformstate.WorkspaceRecord
+	projs            map[string]*platformstate.WorkspaceProject
+	gateways         map[string]*platformstate.GatewayRoot
+	flows            map[string]map[string]any
 }
 
 func (m *mockPlatformStore) GetUser(_ context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
@@ -116,6 +122,9 @@ func (m *mockPlatformStore) PatchConnectFlow(_ context.Context, flowID string, p
 	return nil
 }
 func (m *mockPlatformStore) GetGatewayRoot(_ context.Context, gwID string) (*platformstate.GatewayRoot, error) {
+	if m.gatewayRootErr != nil {
+		return nil, m.gatewayRootErr
+	}
 	return m.gateways[gwID], nil
 }
 func (m *mockPlatformStore) PutControlSession(_ context.Context, _ platformstate.ControlSession) error {
@@ -216,6 +225,13 @@ func (m *mockPlatformStore) SetActivationLease(_ context.Context, uid string, le
 	return nil
 }
 func (m *mockPlatformStore) GetAssignment(_ context.Context, gw, uid string) (*platformstate.GatewayAssignment, error) {
+	m.assignmentCalls++
+	if m.assignmentErr != nil {
+		return nil, m.assignmentErr
+	}
+	if m.assignments != nil {
+		return m.assignments[gw+"/"+uid], nil
+	}
 	return &platformstate.GatewayAssignment{GatewayID: gw, UID: uid, Epoch: 7, State: "serving"}, nil
 }
 func (m *mockPlatformStore) ScheduleDeletion(context.Context, string, map[string]any, int64) (deletionResult, error) {
@@ -421,7 +437,13 @@ func (m *mockPlatformStore) FindByAgent(_ context.Context, id, gw string) (*plat
 	}
 	return nil, nil
 }
-func (m *mockPlatformStore) GetFleetRegistry(context.Context, string) (*platformstate.FleetRegistryRecord, error) {
+func (m *mockPlatformStore) GetFleetRegistry(_ context.Context, gwID string) (*platformstate.FleetRegistryRecord, error) {
+	if m.fleetRegistryErr != nil {
+		return nil, m.fleetRegistryErr
+	}
+	if m.fleetByID != nil {
+		return m.fleetByID[gwID], nil
+	}
 	return m.fleet, nil
 }
 func (m *mockPlatformStore) PutScheduleTicket(_ context.Context, t platformstate.GatewayTicket) error {
