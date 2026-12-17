@@ -62,12 +62,20 @@ func gatewayAllowedForOpenShell(allowlist, gatewayID string) bool {
 	return false
 }
 
-func decodeOpenShellAny(raw any) (*helm.OpenShellConfig, error) {
+func decodeOpenShellRawAny(raw any) (*helm.OpenShellConfig, error) {
 	b, err := json.Marshal(raw)
 	if err != nil {
 		return nil, fmt.Errorf("invalid openshell config: %w", err)
 	}
-	return helm.ParseOpenShellConfigJSON(b)
+	return helm.DecodeOpenShellConfigJSON(b)
+}
+
+func decodeOpenShellAny(raw any) (*helm.OpenShellConfig, error) {
+	cfg, err := decodeOpenShellRawAny(raw)
+	if err != nil {
+		return nil, err
+	}
+	return helm.NormalizeOpenShellConfig(cfg)
 }
 
 func extractOpenShellRawFromVMSpecJSON(vmSpecRaw string) (json.RawMessage, error) {
@@ -113,26 +121,16 @@ func resolveBuilderOpenShellConfig(env map[string]string, gatewayID, vmSpecRaw s
 	if !gatewayAllowedForOpenShell(env[builderOpenShellGatewaysEnv], gatewayID) {
 		return nil, nil
 	}
-	if registryVMSpec != nil {
-		if raw, exists := registryVMSpec["openshell"]; exists && raw != nil {
-			return decodeOpenShellAny(raw)
-		}
-	}
 
-	var specCfg *helm.OpenShellConfig
+	var cfg helm.OpenShellConfig
+	hasBase := false
 	if len(specOpenShellRaw) > 0 {
-		specCfg, err = helm.DecodeOpenShellConfigJSON(specOpenShellRaw)
+		specCfg, err := helm.DecodeOpenShellConfigJSON(specOpenShellRaw)
 		if err != nil {
 			return nil, err
 		}
-	}
-	if !enabled && specCfg == nil {
-		return nil, nil
-	}
-
-	var cfg helm.OpenShellConfig
-	if specCfg != nil {
 		cfg = *specCfg
+		hasBase = true
 	}
 	if enabled {
 		if rawJSON := strings.TrimSpace(env[builderOpenShellConfigJSONEnv]); rawJSON != "" {
@@ -141,62 +139,77 @@ func resolveBuilderOpenShellConfig(env map[string]string, gatewayID, vmSpecRaw s
 				return nil, fmt.Errorf("%s: %w", builderOpenShellConfigJSONEnv, err)
 			}
 			cfg = *parsed
+			hasBase = true
 		}
-		if v := strings.TrimSpace(env[builderOpenShellImageEnv]); v != "" {
-			cfg.Image = v
-		}
-		if v := strings.TrimSpace(env[builderOpenShellWorkspaceEnv]); v != "" {
-			cfg.Workspace = v
-		}
-		if v := strings.TrimSpace(env[builderOpenShellModeEnv]); v != "" {
-			cfg.Mode = v
-		}
-		if v := strings.TrimSpace(env[builderOpenShellScopeEnv]); v != "" {
-			cfg.Scope = v
-		}
-		if v := strings.TrimSpace(env[builderOpenShellWorkspaceAccessEnv]); v != "" {
-			cfg.WorkspaceAccess = v
-		}
-		if v := strings.TrimSpace(env[builderOpenShellGatewayEnv]); v != "" {
-			cfg.Gateway = v
-		}
-		if v := strings.TrimSpace(env[builderOpenShellGatewayEndpointEnv]); v != "" {
-			cfg.GatewayEndpoint = v
-		}
-		if v := strings.TrimSpace(env[builderOpenShellCommandEnv]); v != "" {
-			cfg.Command = v
-		}
-		if v := strings.TrimSpace(env[builderOpenShellPolicyPathEnv]); v != "" {
-			cfg.PolicyPath = v
-		}
-		if v := strings.TrimSpace(env[builderOpenShellProvidersEnv]); v != "" {
-			parts := strings.Split(v, ",")
-			providers := make([]string, 0, len(parts))
-			for _, part := range parts {
-				if p := strings.TrimSpace(part); p != "" {
-					providers = append(providers, p)
-				}
+	}
+	if registryVMSpec != nil {
+		if raw, exists := registryVMSpec["openshell"]; exists && raw != nil {
+			regCfg, err := decodeOpenShellRawAny(raw)
+			if err != nil {
+				return nil, err
 			}
-			cfg.Providers = providers
+			cfg = *regCfg
+			hasBase = true
 		}
-		if v := strings.TrimSpace(env[builderOpenShellRemoteWorkspaceDirEnv]); v != "" {
-			cfg.RemoteWorkspaceDir = v
-		}
-		if v := strings.TrimSpace(env[builderOpenShellRemoteAgentWorkspaceDirEnv]); v != "" {
-			cfg.RemoteAgentWorkspaceDir = v
-		}
-		if v := strings.TrimSpace(env[builderOpenShellTimeoutSecondsEnv]); v != "" {
-			n, convErr := strconv.Atoi(v)
-			if convErr != nil || n <= 0 {
-				return nil, fmt.Errorf("invalid %s value %q (expected positive integer)", builderOpenShellTimeoutSecondsEnv, v)
+	}
+	if !enabled && !hasBase {
+		return nil, nil
+	}
+
+	if v := strings.TrimSpace(env[builderOpenShellImageEnv]); v != "" {
+		cfg.Image = v
+	}
+	if v := strings.TrimSpace(env[builderOpenShellWorkspaceEnv]); v != "" {
+		cfg.Workspace = v
+	}
+	if v := strings.TrimSpace(env[builderOpenShellModeEnv]); v != "" {
+		cfg.Mode = v
+	}
+	if v := strings.TrimSpace(env[builderOpenShellScopeEnv]); v != "" {
+		cfg.Scope = v
+	}
+	if v := strings.TrimSpace(env[builderOpenShellWorkspaceAccessEnv]); v != "" {
+		cfg.WorkspaceAccess = v
+	}
+	if v := strings.TrimSpace(env[builderOpenShellGatewayEnv]); v != "" {
+		cfg.Gateway = v
+	}
+	if v := strings.TrimSpace(env[builderOpenShellGatewayEndpointEnv]); v != "" {
+		cfg.GatewayEndpoint = v
+	}
+	if v := strings.TrimSpace(env[builderOpenShellCommandEnv]); v != "" {
+		cfg.Command = v
+	}
+	if v := strings.TrimSpace(env[builderOpenShellPolicyPathEnv]); v != "" {
+		cfg.PolicyPath = v
+	}
+	if v := strings.TrimSpace(env[builderOpenShellProvidersEnv]); v != "" {
+		parts := strings.Split(v, ",")
+		providers := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if p := strings.TrimSpace(part); p != "" {
+				providers = append(providers, p)
 			}
-			cfg.TimeoutSeconds = n
 		}
-		if gpu, gpuSet, gpuErr := parseOptionalBoolEnv(env, builderOpenShellGPUEnv); gpuErr != nil {
-			return nil, gpuErr
-		} else if gpuSet {
-			cfg.GPU = gpu
+		cfg.Providers = providers
+	}
+	if v := strings.TrimSpace(env[builderOpenShellRemoteWorkspaceDirEnv]); v != "" {
+		cfg.RemoteWorkspaceDir = v
+	}
+	if v := strings.TrimSpace(env[builderOpenShellRemoteAgentWorkspaceDirEnv]); v != "" {
+		cfg.RemoteAgentWorkspaceDir = v
+	}
+	if v := strings.TrimSpace(env[builderOpenShellTimeoutSecondsEnv]); v != "" {
+		n, convErr := strconv.Atoi(v)
+		if convErr != nil || n <= 0 {
+			return nil, fmt.Errorf("invalid %s value %q (expected positive integer)", builderOpenShellTimeoutSecondsEnv, v)
 		}
+		cfg.TimeoutSeconds = n
+	}
+	if gpu, gpuSet, gpuErr := parseOptionalBoolEnv(env, builderOpenShellGPUEnv); gpuErr != nil {
+		return nil, gpuErr
+	} else if gpuSet {
+		cfg.GPU = gpu
 	}
 
 	return helm.NormalizeOpenShellConfig(&cfg)

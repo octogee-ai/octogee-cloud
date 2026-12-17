@@ -148,6 +148,20 @@ func TestResolveBuilderOpenShellConfigJSONAndPerGatewayPrecedence(t *testing.T) 
 		t.Fatalf("unexpected per-gateway config: %#v", perGW)
 	}
 
+	// Operator scalar OCTOGEE_BUILDER_OPENSHELL_* overrides must layer on top of stored rt.VMSpec["openshell"]
+	// so rollouts (image/policyPath updates) apply cleanly to existing gateways without losing per-gateway settings.
+	rolledOut, err := resolveBuilderOpenShellConfig(map[string]string{
+		builderOpenShellEnabledEnv:    "true",
+		builderOpenShellImageEnv:      "registry/rolled-out:v3",
+		builderOpenShellPolicyPathEnv: "/etc/octogee/openshell/rolled-out.yaml",
+	}, "gw-alice", "{}", registrySpec)
+	if err != nil {
+		t.Fatalf("env override over rt.VMSpec failed: %v", err)
+	}
+	if rolledOut == nil || rolledOut.Image != "registry/rolled-out:v3" || rolledOut.PolicyPath != "/etc/octogee/openshell/rolled-out.yaml" || rolledOut.Workspace != "gw-special" {
+		t.Fatalf("expected scalar env overrides layered over rt.VMSpec[openshell], got %#v", rolledOut)
+	}
+
 	// Kill switch (OCTOGEE_BUILDER_OPENSHELL_ENABLED=false/0) must override per-gateway rt.VMSpec["openshell"].
 	for _, flag := range []string{"false", "0"} {
 		killed, err := resolveBuilderOpenShellConfig(map[string]string{builderOpenShellEnabledEnv: flag}, "gw-alice", "{}", registrySpec)
@@ -295,12 +309,12 @@ func TestVMSpecRejectsInvalidOpenShell(t *testing.T) {
 		"homeSizeGiB":       30,
 		"bootDisk":          map[string]any{"sizeGb": 40, "type": "pd-balanced"},
 	}
-	baseRaw := `{"zones":["us-central1-a"],"imageFamily":"family","serviceAccountEmail":"sa@proj.iam.gserviceaccount.com","subnetwork":"sub"}`
+	baseRaw := `{"zones":["us-central1-a"],"imageFamily":"family","serviceAccountEmail":"fixture","subnetwork":"sub"}`
 	if _, err := vmSpec(baseRaw, nil, computer); err != nil {
 		t.Fatalf("baseline vmSpec failed: %v", err)
 	}
 
-	badRaw := `{"zones":["us-central1-a"],"imageFamily":"family","serviceAccountEmail":"sa@proj.iam.gserviceaccount.com","subnetwork":"sub","openshell":{"image":"img:v1","policyPath":"/home/octo/.hidden/policy.yaml"}}`
+	badRaw := `{"zones":["us-central1-a"],"imageFamily":"family","serviceAccountEmail":"fixture","subnetwork":"sub","openshell":{"image":"img:v1","policyPath":"/home/octo/.hidden/policy.yaml"}}`
 	if _, err := vmSpec(badRaw, nil, computer); err == nil || !strings.Contains(err.Error(), "hidden dot-directory segment") {
 		t.Fatalf("expected hidden dot-directory error from vmSpec, got %v", err)
 	}
