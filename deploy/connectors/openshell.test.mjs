@@ -3,8 +3,11 @@ import { test } from "node:test";
 import {
   evaluateSandboxEnvHygiene,
   openshellSandboxConfig,
+  openshellWorkerConfig,
   renderOpenShellPolicy,
   renderOpenShellProviderProfile,
+  renderOpenShellWorkerSetupCommands,
+  validateOpenShellWorkerSandboxName,
   validateOpenShellWorkspace,
 } from "./openshell.mjs";
 
@@ -175,4 +178,256 @@ test("evaluateSandboxEnvHygiene passes placeholder tokens and flags raw or forbi
   );
   assert.equal(leaked.ok, false);
   assert.equal(leaked.findings.length, 2);
+
+  const workerBrokered = evaluateSandboxEnvHygiene(
+    "USER=sandbox\nREQUESTY_API_KEY=openshell:resolve:env:v1_REQUESTY_API_KEY\n",
+    { brokeredEnvVars: ["REQUESTY_API_KEY"] },
+  );
+  assert.equal(workerBrokered.ok, true);
+
+  const rawModelKey = evaluateSandboxEnvHygiene("REQUESTY_API_KEY=rq_raw_value\n", {
+    brokeredEnvVars: ["REQUESTY_API_KEY"],
+  });
+  assert.equal(rawModelKey.ok, false);
+
+  const undeclaredModelKey = evaluateSandboxEnvHygiene(
+    "REQUESTY_API_KEY=openshell:resolve:env:v1_REQUESTY_API_KEY\n",
+  );
+  assert.equal(undeclaredModelKey.ok, false);
+
+  const forbiddenNonModel = evaluateSandboxEnvHygiene(
+    "GITHUB_TOKEN=openshell:resolve:env:v1_GITHUB_TOKEN\n",
+    { brokeredEnvVars: ["GITHUB_TOKEN"] },
+  );
+  assert.equal(forbiddenNonModel.ok, false);
+});
+
+const POLICY_PATH = "/etc/octogee/openshell-worker-policy.yaml";
+const DEVICE_HEX = "a".repeat(64);
+const WORKER_BASE_ENV = {
+  OCTOGEE_OPENSHELL_POLICY_PATH: POLICY_PATH,
+  OCTOGEE_OPENSHELL_WORKSPACE: "workers",
+  OCTOGEE_OPENSHELL_PROVIDERS: "model-broker",
+};
+
+test("renderOpenShellPolicy supports tls: skip on Gateway rule and rejects invalid tls", () => {
+  const gwPolicy = renderOpenShellPolicy({
+    networkPolicies: [
+      {
+        key: "openclaw_gateway",
+        name: "openclaw-gateway-wss",
+        host: "gateway.example.test",
+        port: 443,
+        protocol: "https",
+        tls: "skip",
+        access: "full",
+        binaries: [NODE_BIN],
+      },
+    ],
+  });
+  assert.match(gwPolicy, /tls: skip/);
+  assert.match(gwPolicy, /host: gateway\.example\.test/);
+
+  assert.throws(
+    () =>
+      renderOpenShellPolicy({
+        networkPolicies: [
+          {
+            key: "bad_tls",
+            host: "gateway.example.test",
+            port: 443,
+            tls: "skip\n        access: full",
+            binaries: [NODE_BIN],
+          },
+        ],
+      }),
+    /Unsupported endpoint tls mode/,
+  );
+});
+
+test("validateOpenShellWorkerSandboxName matches OpenClaw worker-cli contract", () => {
+  assert.equal(validateOpenShellWorkerSandboxName("native-worker"), "native-worker");
+  assert.equal(validateOpenShellWorkerSandboxName("a"), "a");
+  assert.throws(() => validateOpenShellWorkerSandboxName("-lead"), /Invalid OpenShell worker/);
+  assert.throws(() => validateOpenShellWorkerSandboxName("bad--name"), /Invalid OpenShell worker/);
+  assert.throws(() => validateOpenShellWorkerSandboxName("BAD"), /Invalid OpenShell worker/);
+  assert.throws(() => validateOpenShellWorkerSandboxName("x".repeat(20)), /Invalid OpenShell worker/);
+});
+
+test("openshellWorkerConfig emits valid OpenClaw worker schema for presets and custom models", () => {
+  const requesty = openshellWorkerConfig({
+    ...WORKER_BASE_ENV,
+    OCTOGEE_MODEL: "requesty/openai/gpt-4.1-mini",
+    OCTOGEE_OPENSHELL_GATEWAY: "local-container",
+    OCTOGEE_OPENSHELL_GATEWAY_ENDPOINT: "https://127.0.0.1:8080",
+    OCTOGEE_OPENSHELL_WORKER_IMAGE: "example/openclaw-worker:qualified",
+    OCTOGEE_OPENSHELL_WORKER_CONTEXT_WINDOW: "1047576",
+    OCTOGEE_OPENSHELL_WORKER_MAX_TOKENS: "32768",
+    OCTOGEE_OPENSHELL_WORKER_REASONING: "true",
+    OCTOGEE_OPENSHELL_WORKER_INPUT: "text, image, text",
+    OCTOGEE_OPENSHELL_WORKER_AGENT_ID: "assistant",
+    OCTOGEE_OPENSHELL_WORKER_AGENT_REMOTE_ROOT: "/agent/assistant",
+    OCTOGEE_OPENSHELL_WORKER_DEVICE_ID: DEVICE_HEX,
+    OCTOGEE_OPENSHELL_WORKER_GATEWAY_CATALOG: "true",
+  });
+
+  assert.equal(requesty.modelRef, "requesty/openai/gpt-4.1-mini");
+  assert.equal(requesty.isBundledProvider, true);
+  assert.deepEqual(requesty.agentModels, {
+    "requesty/openai/gpt-4.1-mini": { agentRuntime: { id: "openclaw" } },
+  });
+  const cfg = requesty.pluginEntry.config;
+  assert.equal(cfg.autoProviders, false);
+  assert.equal(cfg.gateway, "local-container");
+  assert.equal(cfg.gatewayEndpoint, "https://127.0.0.1:8080");
+  assert.equal(cfg.from, "example/openclaw-worker:qualified");
+  assert.deepEqual(cfg.providers, ["model-broker"]);
+  assert.deepEqual(cfg.worker, {
+    nodeExecutable: NODE_BIN,
+    nodeCommand: "/usr/local/bin/openclaw",
+    stateDir: "/sandbox/.openclaw-node",
+    agentWorkspace: { agentId: "assistant", remoteRoot: "/agent/assistant" },
+    model: {
+      provider: "requesty",
+      id: "openai/gpt-4.1-mini",
+      api: "openai-completions",
+      baseUrl: "https://router.requesty.ai/v1",
+      credentialEnv: "REQUESTY_API_KEY",
+      contextWindow: 1047576,
+      maxTokens: 32768,
+      reasoning: true,
+      input: ["text", "image"],
+    },
+  });
+  assert.deepEqual(requesty.cloudWorkers, {
+    profiles: {
+      "openshell-native": {
+        provider: "device",
+        settings: { device: DEVICE_HEX, inference: "worker" },
+      },
+    },
+    requiredProfile: "openshell-native",
+  });
+  assert.equal(requesty.models.providers.requesty.api, "openai-completions");
+  assert.equal(requesty.models.providers.requesty.baseUrl, undefined);
+  assert.equal(requesty.models.providers.requesty.apiKey, undefined);
+
+  const custom = openshellWorkerConfig({
+    ...WORKER_BASE_ENV,
+    OCTOGEE_OPENSHELL_WORKER_MODEL_PROVIDER: "corp-proxy",
+    OCTOGEE_OPENSHELL_WORKER_MODEL_ID: "internal-coder",
+    OCTOGEE_OPENSHELL_WORKER_MODEL_API: "openai-responses",
+    OCTOGEE_OPENSHELL_WORKER_MODEL_BASE_URL: "https://llm.corp.example/v1",
+    OCTOGEE_OPENSHELL_WORKER_CREDENTIAL_ENV: "CORP_LLM_TOKEN",
+    OCTOGEE_OPENSHELL_WORKER_REQUIRED: "false",
+    OCTOGEE_OPENSHELL_WORKER_DEVICE_ID: DEVICE_HEX,
+    OCTOGEE_OPENSHELL_WORKER_GATEWAY_CATALOG: "true",
+  });
+  assert.equal(custom.isBundledProvider, false);
+  assert.equal(custom.cloudWorkers.requiredProfile, undefined);
+  assert.equal(custom.models.providers["corp-proxy"].baseUrl, "https://llm.corp.example/v1");
+  assert.equal(custom.models.providers["corp-proxy"].apiKey, undefined);
+});
+
+test("openshellWorkerConfig strictly rejects invalid credentials, URLs, paths, and injection", () => {
+  assert.throws(
+    () => openshellWorkerConfig({ ...WORKER_BASE_ENV, OCTOGEE_OPENSHELL_PROVIDERS: "" }),
+    /at least one existing OpenShell credential provider/,
+  );
+  const badBaseUrls = [
+    ["http", "://api.openai.com/v1"].join(""),
+    "https://user:pass@api.openai.com/v1",
+    "https://api.openai.com/v1?x=1",
+    "https://api.openai.com/v1#frag",
+    "https://api.openai.com/v1\nevil",
+  ];
+  for (const badUrl of badBaseUrls) {
+    assert.throws(
+      () => openshellWorkerConfig({ ...WORKER_BASE_ENV, OCTOGEE_OPENSHELL_WORKER_MODEL_BASE_URL: badUrl }),
+      /baseUrl|single-line|whitespace/,
+    );
+  }
+  const badCredEnvs = ["NODE_OPTIONS", "OPENCLAW_GATEWAY_TOKEN", "OPENSHELL_WORKSPACE", "PATH", "HOME", "lower_key"];
+  for (const badEnv of badCredEnvs) {
+    assert.throws(
+      () => openshellWorkerConfig({ ...WORKER_BASE_ENV, OCTOGEE_OPENSHELL_WORKER_CREDENTIAL_ENV: badEnv }),
+      /credentialEnv/,
+    );
+  }
+  assert.throws(
+    () => openshellWorkerConfig({ ...WORKER_BASE_ENV, OCTOGEE_OPENSHELL_WORKER_STATE_DIR: "/sandbox/../../etc" }),
+    /must stay under \/sandbox or \/agent/,
+  );
+  assert.throws(
+    () =>
+      openshellWorkerConfig({
+        ...WORKER_BASE_ENV,
+        OCTOGEE_OPENSHELL_WORKER_AGENT_ID: "assistant",
+      }),
+    /Set both/,
+  );
+  const badAgentRoots = ["/agent", "/sandbox", "/agent/a/../b", "/agent/*", "/sandbox/.openclaw-node/sub"];
+  for (const root of badAgentRoots) {
+    assert.throws(
+      () =>
+        openshellWorkerConfig({
+          ...WORKER_BASE_ENV,
+          OCTOGEE_OPENSHELL_WORKER_AGENT_ID: "assistant",
+          OCTOGEE_OPENSHELL_WORKER_AGENT_REMOTE_ROOT: root,
+        }),
+      /remoteRoot|overlap/,
+    );
+  }
+  assert.throws(
+    () =>
+      openshellWorkerConfig({
+        ...WORKER_BASE_ENV,
+        OCTOGEE_MODEL: "openai/gpt-5-mini",
+        OCTOGEE_OPENSHELL_WORKER_MODEL_PROVIDER: "anthropic",
+      }),
+    /must match worker model/,
+  );
+  assert.throws(
+    () => openshellWorkerConfig({ ...WORKER_BASE_ENV, OCTOGEE_OPENSHELL_WORKER_PROFILE: "__proto__" }),
+    /Invalid worker profile name/,
+  );
+  assert.throws(
+    () => openshellWorkerConfig({ ...WORKER_BASE_ENV, OCTOGEE_OPENSHELL_WORKER_DEVICE_ID: "short" }),
+    /64-character lowercase hexadecimal/,
+  );
+  assert.throws(
+    () => openshellWorkerConfig({ ...WORKER_BASE_ENV, OCTOGEE_OPENSHELL_WORKER_CONTEXT_WINDOW: "0" }),
+    /positive integer/,
+  );
+  assert.throws(
+    () => openshellWorkerConfig({ ...WORKER_BASE_ENV, OCTOGEE_OPENSHELL_WORKER_REASONING: "yes" }),
+    /"true" or "false"/,
+  );
+  assert.throws(
+    () => openshellWorkerConfig({ ...WORKER_BASE_ENV, OCTOGEE_OPENSHELL_WORKER_INPUT: "audio" }),
+    /Unsupported worker\.model\.input/,
+  );
+});
+
+test("renderOpenShellWorkerSetupCommands emits exact OpenClaw CLI commands and blocks injection", () => {
+  const cmds = renderOpenShellWorkerSetupCommands({
+    sandboxName: "native-worker",
+    workerProfile: "openshell-native",
+    required: true,
+    targetFile: "/private/join-target",
+    deviceId: DEVICE_HEX,
+  });
+  assert.equal(cmds.create, "openclaw openshell worker create native-worker");
+  assert.equal(cmds.run, "openclaw openshell worker run native-worker --target-file /private/join-target");
+  assert.equal(cmds.reconnect, "openclaw openshell worker run native-worker");
+  assert.equal(
+    cmds.configurePreview,
+    `openclaw openshell worker configure native-worker --worker-profile openshell-native --device ${DEVICE_HEX} --required`,
+  );
+  assert.equal(cmds.configureApply, `${cmds.configurePreview} --apply`);
+
+  assert.throws(
+    () => renderOpenShellWorkerSetupCommands({ targetFile: "/private/target; rm -rf /" }),
+    /whitespace or shell metacharacters/,
+  );
 });

@@ -42,13 +42,14 @@ for (const target of ["slack", "teams", "mattermost"]) {
   });
 
   test(target + " unlocks exec strictly inside OpenShell when OCTOGEE_SANDBOX_BACKEND=openshell", () => {
-    const { config: fenced } = profile(target, {
+    const result = profile(target, {
       ...env,
       OCTOGEE_SANDBOX_BACKEND: "openshell",
       OCTOGEE_OPENSHELL_POLICY_PATH: "/etc/octogee/openshell-policy.yaml",
       OCTOGEE_OPENSHELL_WORKSPACE: "workshop",
       OCTOGEE_OPENSHELL_PROVIDERS: "staging-api",
     });
+    const { config: fenced } = result;
     assert.deepEqual(fenced.tools.allow, ["read", "write", "edit", "exec"]);
     assert.equal(fenced.tools.elevated.enabled, false);
     assert.equal(fenced.agents.defaults.sandbox.backend, "openshell");
@@ -56,8 +57,56 @@ for (const target of ["slack", "teams", "mattermost"]) {
     assert.equal(fenced.plugins.entries.openshell.enabled, true);
     assert.equal(fenced.plugins.entries.openshell.config.mode, "mirror");
     assert.equal(fenced.plugins.entries.openshell.config.autoProviders, false);
+    assert.equal(fenced.plugins.entries.openshell.config.worker, undefined);
     assert.deepEqual(fenced.plugins.entries.openshell.config.providers, ["staging-api"]);
     assert(fenced.plugins.allow.includes("openshell"));
+    assert.equal(fenced.cloudWorkers, undefined);
+    assert.equal(result.workerSetup, undefined);
+  });
+
+  test(target + " runs credential-free Gateway when OCTOGEE_OPENSHELL_INFERENCE_MODE=worker", () => {
+    const { OPENAI_API_KEY: _dropKey, ...keylessEnv } = env;
+    const workerEnv = {
+      ...keylessEnv,
+      OCTOGEE_OPENSHELL_INFERENCE_MODE: "worker",
+      OCTOGEE_OPENSHELL_POLICY_PATH: "/etc/octogee/openshell-worker-policy.yaml",
+      OCTOGEE_OPENSHELL_WORKSPACE: "workers",
+      OCTOGEE_OPENSHELL_PROVIDERS: "requesty-broker",
+      OCTOGEE_MODEL: "requesty/openai/gpt-4.1-mini",
+    };
+    const { config: workerCfg, secrets: workerSecrets, workerSetup } = profile(target, workerEnv);
+    assert.deepEqual(workerSecrets, ["OPENCLAW_GATEWAY_TOKEN", ...TARGET_SECRETS[target]]);
+    assert(!workerSecrets.includes("OPENAI_API_KEY"));
+    assert(!workerSecrets.includes("REQUESTY_API_KEY"));
+    assert.deepEqual(workerCfg.tools.allow, ["read", "write", "edit"]);
+    assert.equal(workerCfg.agents.defaults.sandbox, undefined);
+    assert.equal(workerCfg.agents.defaults.model.primary, "requesty/openai/gpt-4.1-mini");
+    assert.deepEqual(workerCfg.agents.defaults.models, {
+      "requesty/openai/gpt-4.1-mini": { agentRuntime: { id: "openclaw" } },
+    });
+    assert.equal(workerCfg.plugins.entries.openshell.enabled, true);
+    assert.equal(workerCfg.plugins.entries.openshell.config.autoProviders, false);
+    assert.equal(workerCfg.plugins.entries.openshell.config.worker.model.credentialEnv, "REQUESTY_API_KEY");
+    assert(workerCfg.plugins.allow.includes("openshell"));
+    assert(workerCfg.plugins.allow.includes("requesty"));
+    assert.equal(workerSetup.create, "openclaw openshell worker create octogee-worker");
+
+    const withAmbientKeys = profile(target, {
+      ...workerEnv,
+      OPENAI_API_KEY: env.OPENAI_API_KEY,
+      REQUESTY_API_KEY: randomUUID(),
+    });
+    assert.deepEqual(withAmbientKeys.secrets, ["OPENCLAW_GATEWAY_TOKEN", ...TARGET_SECRETS[target]]);
+    assert(!JSON.stringify(withAmbientKeys.config).includes(env.OPENAI_API_KEY));
+
+    const combined = profile(target, {
+      ...workerEnv,
+      OCTOGEE_SANDBOX_BACKEND: "openshell",
+    });
+    assert.equal(combined.config.agents.defaults.sandbox.backend, "openshell");
+    assert.equal(combined.config.plugins.entries.openshell.config.mode, "mirror");
+    assert.equal(combined.config.plugins.entries.openshell.config.worker.model.provider, "requesty");
+    assert.deepEqual(combined.secrets, ["OPENCLAW_GATEWAY_TOKEN", ...TARGET_SECRETS[target]]);
   });
 
   test(target + " validates against installed OpenClaw without network", {
@@ -74,6 +123,42 @@ for (const target of ["slack", "teams", "mattermost"]) {
     docker(args, { stdio: "inherit", env: { ...process.env, ...env }, timeout: 90_000 });
   });
 }
+
+test("OCTOGEE_OPENSHELL_INFERENCE_MODE validates values and keeps custom providers off plugins.allow", () => {
+  const gatewayExplicit = profile("slack", {
+    ...env,
+    OCTOGEE_OPENSHELL_INFERENCE_MODE: "gateway",
+  });
+  assert.deepEqual(gatewayExplicit.secrets, [
+    "OPENAI_API_KEY",
+    "OPENCLAW_GATEWAY_TOKEN",
+    "SLACK_BOT_TOKEN",
+    "SLACK_APP_TOKEN",
+  ]);
+  assert.equal(gatewayExplicit.workerSetup, undefined);
+
+  assert.throws(
+    () => profile("slack", { ...env, OCTOGEE_OPENSHELL_INFERENCE_MODE: "invalid" }),
+    /Unsupported OCTOGEE_OPENSHELL_INFERENCE_MODE/,
+  );
+
+  const { OPENAI_API_KEY: _dropKey, ...keylessEnv } = env;
+  const custom = profile("slack", {
+    ...keylessEnv,
+    OCTOGEE_OPENSHELL_INFERENCE_MODE: "worker",
+    OCTOGEE_OPENSHELL_POLICY_PATH: "/etc/octogee/openshell-worker-policy.yaml",
+    OCTOGEE_OPENSHELL_PROVIDERS: "corp-broker",
+    OCTOGEE_OPENSHELL_WORKER_MODEL_PROVIDER: "corp-proxy",
+    OCTOGEE_OPENSHELL_WORKER_MODEL_ID: "internal-coder",
+    OCTOGEE_OPENSHELL_WORKER_MODEL_API: "openai-responses",
+    OCTOGEE_OPENSHELL_WORKER_MODEL_BASE_URL: "https://llm.corp.example/v1",
+    OCTOGEE_OPENSHELL_WORKER_CREDENTIAL_ENV: "CORP_LLM_TOKEN",
+    OCTOGEE_OPENSHELL_WORKER_DEVICE_ID: "b".repeat(64),
+  });
+  assert.deepEqual(custom.config.plugins.allow, ["slack", "openshell"]);
+  assert.equal(custom.config.cloudWorkers.requiredProfile, "openshell-native");
+  assert.equal(custom.config.cloudWorkers.profiles["openshell-native"].settings.inference, "worker");
+});
 
 test("the first binding wins and reading an existing binding never follows a link", t => {
   const dir = mkdtempSync(join(tmpdir(), "octogee-binding-"));

@@ -1,11 +1,54 @@
+import path from "node:path";
+
 const WORKSPACE_NAME = /^[a-z0-9](?:[a-z0-9-]{0,17}[a-z0-9])?$/;
 const PROVIDER_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const CREDENTIAL_NAME = /^[a-z][a-z0-9_]{0,62}$/;
+const WORKER_PROVIDER_ID = /^[a-z0-9][a-z0-9_-]*$/;
+const WORKER_AGENT_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const WORKER_DEVICE_ID = /^[a-f0-9]{64}$/;
+const WORKER_CREDENTIAL_ENV =
+  /^(?!NODE_|OPENCLAW_|OPENSHELL_|PATH$|HOME$|TMPDIR$|TMP$|TEMP$|LANG$|TZ$)[A-Z][A-Z0-9_]*$/;
+const MANAGED_REMOTE_PATH = /^\/(?:sandbox|agent)(?:\/|$)/;
+const FORBIDDEN_WORKSPACE_CHARS = ["\\", "\0", "*", "?", "[", "]", "{", "}", "!", "(", ")"];
+const FORBIDDEN_PROFILE_NAMES = new Set(["__proto__", "prototype", "constructor"]);
 const ALLOWED_CATEGORIES = new Set(["agent", "data", "inference", "other", "source_control"]);
 const ALLOWED_LANDLOCK_MODES = new Set(["hard_requirement", "best_effort"]);
 const ALLOWED_HTTP_METHODS = new Set(["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"]);
 const ALLOWED_PROTOCOLS = new Set(["rest", "graphql", "http", "https"]);
 const ALLOWED_ACCESS = new Set(["read-only", "read-write", "full"]);
+const ALLOWED_TLS_MODES = new Set(["skip", "terminate"]);
+const ALLOWED_WORKER_APIS = new Set([
+  "openai-completions",
+  "openai-responses",
+  "anthropic-messages",
+]);
+const ALLOWED_WORKER_INPUTS = new Set(["text", "image"]);
+const BUNDLED_GATEWAY_MODEL_PROVIDERS = new Set(["openai", "anthropic", "requesty"]);
+const WORKER_PROVIDER_PRESETS = {
+  openai: {
+    api: "openai-responses",
+    baseUrl: "https://api.openai.com/v1",
+    credentialEnv: "OPENAI_API_KEY",
+  },
+  requesty: {
+    api: "openai-completions",
+    baseUrl: "https://router.requesty.ai/v1",
+    credentialEnv: "REQUESTY_API_KEY",
+  },
+  anthropic: {
+    api: "anthropic-messages",
+    baseUrl: "https://api.anthropic.com",
+    credentialEnv: "ANTHROPIC_API_KEY",
+  },
+};
+const BROKERABLE_MODEL_KEYS = new Set([
+  "REQUESTY_API_KEY",
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+]);
+const DEFAULT_WORKER_STATE_DIR = "/sandbox/.openclaw-node";
+const DEFAULT_WORKER_CONTEXT_WINDOW = 128000;
+const DEFAULT_WORKER_MAX_TOKENS = 16384;
 
 const DEFAULT_READ_ONLY_PATHS = [
   "/usr",
@@ -100,9 +143,51 @@ function validatePort(port, label) {
   return num;
 }
 
+function assertNoWhitespaceToken(value, label) {
+  const text = assertSingleLineText(value, label);
+  if (/\s/.test(text)) {
+    throw new Error(`${label} must not contain whitespace.`);
+  }
+  return text;
+}
+
+function assertManagedRemotePath(value, label) {
+  const raw = assertAbsolutePath(value, label);
+  const normalized = path.posix.normalize(raw);
+  if (!MANAGED_REMOTE_PATH.test(raw) || !MANAGED_REMOTE_PATH.test(normalized)) {
+    throw new Error(`${label} must stay under /sandbox or /agent.`);
+  }
+  return normalized;
+}
+
+function validatePositiveInt(value, defaultValue, label) {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return defaultValue;
+  }
+  const text = String(value).trim();
+  if (!/^\d+$/.test(text)) {
+    throw new Error(`${label} must be a positive integer.`);
+  }
+  const num = Number(text);
+  if (!Number.isSafeInteger(num) || num <= 0) {
+    throw new Error(`${label} must be a positive integer.`);
+  }
+  return num;
+}
+
+function validateStrictBoolean(value, defaultValue, label) {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return defaultValue;
+  }
+  const normalized = String(value).trim().toLowerCase();
+  if (normalized === "true") return true;
+  if (normalized === "false") return false;
+  throw new Error(`${label} must be "true" or "false".`);
+}
+
 function validateHost(host, label) {
   const trimmed = String(host ?? "").trim();
-  if (!trimmed || /\s/.test(trimmed)) {
+  if (!trimmed || /[\s\0]/.test(trimmed)) {
     throw new Error(`Invalid ${label} host "${host}".`);
   }
   return trimmed;
@@ -117,8 +202,13 @@ function validateBinaries(binaries, label) {
 
 function renderEndpointAccessLines(entry, indent) {
   const lines = [];
+  if (entry.tls !== undefined) {
+    const tls = validateEnum(entry.tls, ALLOWED_TLS_MODES, "endpoint tls mode");
+    lines.push(`${indent}tls: ${tls}`);
+  }
   if (Array.isArray(entry.allowedIps) && entry.allowedIps.length > 0) {
-    lines.push(`${indent}allowed_ips: ${JSON.stringify(entry.allowedIps)}`);
+    const ips = entry.allowedIps.map(ip => assertSingleLineText(ip, "allowedIp"));
+    lines.push(`${indent}allowed_ips: ${JSON.stringify(ips)}`);
   }
   if (Array.isArray(entry.rules) && entry.rules.length > 0) {
     lines.push(...renderRuleLines(entry.rules, indent));
@@ -276,7 +366,8 @@ export function renderOpenShellProviderProfile({
     "    enforcement: enforce",
   ];
   if (allowedIps.length > 0) {
-    lines.push(`    allowed_ips: ${JSON.stringify(allowedIps)}`);
+    const ips = allowedIps.map(ip => assertSingleLineText(ip, "allowedIp"));
+    lines.push(`    allowed_ips: ${JSON.stringify(ips)}`);
   }
   if (rules.length > 0) {
     lines.push(...renderRuleLines(rules, "    "));
@@ -338,6 +429,399 @@ export function openshellSandboxConfig(env) {
 }
 
 /**
+ * Validate an OpenShell worker sandbox name (1-19 lowercase alnum or single hyphens),
+ * matching `openclaw/extensions/openshell/src/worker-cli.ts`.
+ */
+export function validateOpenShellWorkerSandboxName(name) {
+  if (typeof name !== "string" || !WORKSPACE_NAME.test(name) || name.includes("--")) {
+    throw new Error(
+      `Invalid OpenShell worker sandbox name "${name}". Use 1-19 lowercase letters, digits, or single hyphens.`,
+    );
+  }
+  return name;
+}
+
+function validateWorkerBaseUrl(rawUrl) {
+  const value = assertNoWhitespaceToken(rawUrl, "OCTOGEE_OPENSHELL_WORKER_MODEL_BASE_URL");
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`Invalid worker.model.baseUrl "${value}".`);
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    throw new Error(
+      "worker.model.baseUrl must be an HTTPS endpoint without credentials, query, or fragment.",
+    );
+  }
+  return value;
+}
+
+function validateWorkerInputs(rawInput) {
+  if (rawInput === undefined || rawInput === null || String(rawInput).trim() === "") {
+    return ["text"];
+  }
+  const unique = [];
+  for (const part of String(rawInput).split(",")) {
+    const token = part.trim();
+    if (!token) continue;
+    if (!ALLOWED_WORKER_INPUTS.has(token)) {
+      throw new Error(`Unsupported worker.model.input "${token}". Use "text" and/or "image".`);
+    }
+    if (!unique.includes(token)) unique.push(token);
+  }
+  if (unique.length === 0) {
+    throw new Error("worker.model.input must contain at least one modality (text or image).");
+  }
+  return unique;
+}
+
+function resolveWorkerModelIdentity(env) {
+  const explicitProvider = env.OCTOGEE_OPENSHELL_WORKER_MODEL_PROVIDER?.trim();
+  const explicitId = env.OCTOGEE_OPENSHELL_WORKER_MODEL_ID?.trim();
+  const rawModelRef = env.OCTOGEE_MODEL?.trim();
+
+  let refProvider = "";
+  let refId = "";
+  if (rawModelRef) {
+    const cleaned = assertNoWhitespaceToken(rawModelRef, "OCTOGEE_MODEL");
+    const slash = cleaned.indexOf("/");
+    if (slash <= 0 || slash === cleaned.length - 1) {
+      throw new Error('OCTOGEE_MODEL must use "<provider>/<model-id>" format in worker mode.');
+    }
+    refProvider = cleaned.slice(0, slash);
+    refId = cleaned.slice(slash + 1);
+  }
+
+  const provider = explicitProvider || refProvider || "openai";
+  const id = explicitId || refId || "gpt-5-mini";
+  if (!WORKER_PROVIDER_ID.test(provider)) {
+    throw new Error(`Invalid worker.model.provider "${provider}".`);
+  }
+  assertNoWhitespaceToken(id, "worker.model.id");
+  if (rawModelRef && rawModelRef !== `${provider}/${id}`) {
+    throw new Error(
+      `OCTOGEE_MODEL ("${rawModelRef}") must match worker model "${provider}/${id}".`,
+    );
+  }
+  return { provider, id };
+}
+
+function resolveWorkerModelConfig(env) {
+  const { provider, id } = resolveWorkerModelIdentity(env);
+  const preset = WORKER_PROVIDER_PRESETS[provider];
+
+  const api = validateEnum(
+    env.OCTOGEE_OPENSHELL_WORKER_MODEL_API?.trim() || preset?.api || "",
+    ALLOWED_WORKER_APIS,
+    "worker.model.api",
+  );
+  const rawBaseUrl = env.OCTOGEE_OPENSHELL_WORKER_MODEL_BASE_URL?.trim() || preset?.baseUrl;
+  if (!rawBaseUrl) {
+    throw new Error(
+      `Set OCTOGEE_OPENSHELL_WORKER_MODEL_BASE_URL for worker provider "${provider}".`,
+    );
+  }
+  const baseUrl = validateWorkerBaseUrl(rawBaseUrl);
+
+  const credentialEnv =
+    env.OCTOGEE_OPENSHELL_WORKER_CREDENTIAL_ENV?.trim() || preset?.credentialEnv || "";
+  if (!WORKER_CREDENTIAL_ENV.test(credentialEnv)) {
+    throw new Error(
+      `Invalid worker.model.credentialEnv "${credentialEnv}". Use a dedicated uppercase model credential env var.`,
+    );
+  }
+
+  const contextWindow = validatePositiveInt(
+    env.OCTOGEE_OPENSHELL_WORKER_CONTEXT_WINDOW,
+    DEFAULT_WORKER_CONTEXT_WINDOW,
+    "OCTOGEE_OPENSHELL_WORKER_CONTEXT_WINDOW",
+  );
+  const maxTokens = validatePositiveInt(
+    env.OCTOGEE_OPENSHELL_WORKER_MAX_TOKENS,
+    DEFAULT_WORKER_MAX_TOKENS,
+    "OCTOGEE_OPENSHELL_WORKER_MAX_TOKENS",
+  );
+  const reasoning = validateStrictBoolean(
+    env.OCTOGEE_OPENSHELL_WORKER_REASONING,
+    false,
+    "OCTOGEE_OPENSHELL_WORKER_REASONING",
+  );
+  const input = validateWorkerInputs(env.OCTOGEE_OPENSHELL_WORKER_INPUT);
+
+  return {
+    provider,
+    id,
+    api,
+    baseUrl,
+    credentialEnv,
+    contextWindow,
+    maxTokens,
+    reasoning,
+    input,
+  };
+}
+
+function resolveWorkerAgentWorkspace(env, stateDir) {
+  const agentId = env.OCTOGEE_OPENSHELL_WORKER_AGENT_ID?.trim();
+  const remoteRoot = env.OCTOGEE_OPENSHELL_WORKER_AGENT_REMOTE_ROOT?.trim();
+  if (!agentId && !remoteRoot) return undefined;
+  if (!agentId || !remoteRoot) {
+    throw new Error(
+      "Set both OCTOGEE_OPENSHELL_WORKER_AGENT_ID and OCTOGEE_OPENSHELL_WORKER_AGENT_REMOTE_ROOT together.",
+    );
+  }
+  if (!WORKER_AGENT_ID.test(agentId)) {
+    throw new Error(`Invalid worker.agentWorkspace.agentId "${agentId}".`);
+  }
+  const normalized = assertManagedRemotePath(
+    remoteRoot,
+    "OCTOGEE_OPENSHELL_WORKER_AGENT_REMOTE_ROOT",
+  );
+  if (
+    normalized !== remoteRoot ||
+    remoteRoot === "/sandbox" ||
+    remoteRoot === "/agent" ||
+    FORBIDDEN_WORKSPACE_CHARS.some(ch => remoteRoot.includes(ch))
+  ) {
+    throw new Error(
+      "worker.agentWorkspace.remoteRoot must be a normalized directory strictly below /sandbox or /agent without glob characters.",
+    );
+  }
+  if (
+    remoteRoot === stateDir ||
+    remoteRoot.startsWith(`${stateDir}/`) ||
+    stateDir.startsWith(`${remoteRoot}/`)
+  ) {
+    throw new Error("worker.agentWorkspace.remoteRoot must not overlap worker.stateDir.");
+  }
+  return { agentId, remoteRoot };
+}
+
+function validateWorkerProfileName(name) {
+  const profileName = assertNoWhitespaceToken(name, "OCTOGEE_OPENSHELL_WORKER_PROFILE");
+  if (FORBIDDEN_PROFILE_NAMES.has(profileName)) {
+    throw new Error(`Invalid worker profile name "${profileName}".`);
+  }
+  return profileName;
+}
+
+function validateWorkerDeviceId(deviceId) {
+  const trimmed = String(deviceId ?? "").trim();
+  if (!WORKER_DEVICE_ID.test(trimmed)) {
+    throw new Error(
+      "OCTOGEE_OPENSHELL_WORKER_DEVICE_ID must be a 64-character lowercase hexadecimal device ID.",
+    );
+  }
+  return trimmed;
+}
+
+function validateTargetFileArg(targetFile) {
+  const value = assertAbsolutePath(targetFile, "targetFile");
+  if (/[\s"'`$&;|<>]/.test(value)) {
+    throw new Error("targetFile must not contain whitespace or shell metacharacters.");
+  }
+  return value;
+}
+
+/**
+ * Render exact `openclaw openshell worker` setup commands matching
+ * `openclaw/extensions/openshell/src/worker-cli.ts`.
+ */
+export function renderOpenShellWorkerSetupCommands({
+  sandboxName = "octogee-worker",
+  workerProfile = "openshell-native",
+  required = true,
+  targetFile = "/private/path/join-target",
+  deviceId,
+} = {}) {
+  const validSandbox = validateOpenShellWorkerSandboxName(sandboxName);
+  const validProfile = validateWorkerProfileName(workerProfile);
+  const validTargetFile = validateTargetFileArg(targetFile);
+  const validDeviceId = deviceId ? validateWorkerDeviceId(deviceId) : undefined;
+
+  const configureParts = [
+    "openclaw openshell worker configure",
+    validSandbox,
+    "--worker-profile",
+    validProfile,
+  ];
+  if (validDeviceId) {
+    configureParts.push("--device", validDeviceId);
+  }
+  if (required) {
+    configureParts.push("--required");
+  }
+  const configurePreview = configureParts.join(" ");
+
+  return {
+    create: `openclaw openshell worker create ${validSandbox}`,
+    run: `openclaw openshell worker run ${validSandbox} --target-file ${validTargetFile}`,
+    reconnect: `openclaw openshell worker run ${validSandbox}`,
+    configurePreview,
+    configureApply: `${configurePreview} --apply`,
+  };
+}
+
+function buildGatewayModelCatalog(model) {
+  const providerEntry = {
+    api: model.api,
+    models: [
+      {
+        id: model.id,
+        name: model.id,
+        contextWindow: model.contextWindow,
+        maxTokens: model.maxTokens,
+        reasoning: model.reasoning,
+        input: model.input,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      },
+    ],
+  };
+  if (!BUNDLED_GATEWAY_MODEL_PROVIDERS.has(model.provider)) {
+    providerEntry.baseUrl = model.baseUrl;
+  }
+  return { providers: { [model.provider]: providerEntry } };
+}
+
+function buildWorkerSpec(env, model) {
+  const stateDir = assertManagedRemotePath(
+    env.OCTOGEE_OPENSHELL_WORKER_STATE_DIR?.trim() || DEFAULT_WORKER_STATE_DIR,
+    "OCTOGEE_OPENSHELL_WORKER_STATE_DIR",
+  );
+  const agentWorkspace = resolveWorkerAgentWorkspace(env, stateDir);
+  return {
+    nodeExecutable: assertNoWhitespaceToken(
+      env.OCTOGEE_OPENSHELL_WORKER_NODE_EXECUTABLE || "/usr/local/bin/node",
+      "OCTOGEE_OPENSHELL_WORKER_NODE_EXECUTABLE",
+    ),
+    nodeCommand: assertNoWhitespaceToken(
+      env.OCTOGEE_OPENSHELL_WORKER_NODE_COMMAND || "/usr/local/bin/openclaw",
+      "OCTOGEE_OPENSHELL_WORKER_NODE_COMMAND",
+    ),
+    stateDir,
+    model,
+    ...(agentWorkspace ? { agentWorkspace } : {}),
+  };
+}
+
+function buildWorkerPluginConfig(env, model) {
+  const policyPath = assertAbsolutePath(
+    env.OCTOGEE_OPENSHELL_POLICY_PATH?.trim(),
+    "OCTOGEE_OPENSHELL_POLICY_PATH",
+  );
+  const workspace = validateOpenShellWorkspace(
+    (env.OCTOGEE_OPENSHELL_WORKSPACE || "octogee").trim(),
+  );
+  const from = assertNoWhitespaceToken(
+    env.OCTOGEE_OPENSHELL_WORKER_IMAGE ||
+      env.OCTOGEE_OPENSHELL_IMAGE ||
+      "octogee-openshell-worker:local",
+    "OCTOGEE_OPENSHELL_WORKER_IMAGE",
+  );
+  const providers = validateProviderNames((env.OCTOGEE_OPENSHELL_PROVIDERS || "").split(","));
+  if (providers.length === 0) {
+    throw new Error(
+      "OCTOGEE_OPENSHELL_PROVIDERS must declare at least one existing OpenShell credential provider in worker mode.",
+    );
+  }
+
+  const pluginConfig = {
+    from,
+    workspace,
+    policy: policyPath,
+    providers,
+    autoProviders: false,
+    worker: buildWorkerSpec(env, model),
+  };
+  const gateway = env.OCTOGEE_OPENSHELL_GATEWAY?.trim();
+  if (gateway) {
+    pluginConfig.gateway = assertNoWhitespaceToken(gateway, "OCTOGEE_OPENSHELL_GATEWAY");
+  }
+  const gatewayEndpoint = env.OCTOGEE_OPENSHELL_GATEWAY_ENDPOINT?.trim();
+  if (gatewayEndpoint) {
+    pluginConfig.gatewayEndpoint = assertNoWhitespaceToken(
+      gatewayEndpoint,
+      "OCTOGEE_OPENSHELL_GATEWAY_ENDPOINT",
+    );
+  }
+  return pluginConfig;
+}
+
+function buildWorkerRouting(env) {
+  const sandboxName = validateOpenShellWorkerSandboxName(
+    (env.OCTOGEE_OPENSHELL_WORKER_SANDBOX || "octogee-worker").trim(),
+  );
+  const workerProfile = validateWorkerProfileName(
+    env.OCTOGEE_OPENSHELL_WORKER_PROFILE || "openshell-native",
+  );
+  const required = validateStrictBoolean(
+    env.OCTOGEE_OPENSHELL_WORKER_REQUIRED,
+    true,
+    "OCTOGEE_OPENSHELL_WORKER_REQUIRED",
+  );
+  const rawDeviceId = env.OCTOGEE_OPENSHELL_WORKER_DEVICE_ID?.trim();
+  const deviceId = rawDeviceId ? validateWorkerDeviceId(rawDeviceId) : undefined;
+  const cloudWorkers = deviceId
+    ? {
+        profiles: {
+          [workerProfile]: {
+            provider: "device",
+            settings: { device: deviceId, inference: "worker" },
+          },
+        },
+        ...(required ? { requiredProfile: workerProfile } : {}),
+      }
+    : undefined;
+
+  return {
+    cloudWorkers,
+    setupCommands: renderOpenShellWorkerSetupCommands({
+      sandboxName,
+      workerProfile,
+      required,
+      deviceId,
+    }),
+  };
+}
+
+/**
+ * Build OpenClaw `plugins.entries.openshell` worker-inference configuration and
+ * companion Gateway routing metadata when `OCTOGEE_OPENSHELL_INFERENCE_MODE=worker`
+ * is enabled. Keeps raw model API keys strictly off the OpenClaw Gateway host.
+ */
+export function openshellWorkerConfig(env) {
+  const model = resolveWorkerModelConfig(env);
+  const pluginConfig = buildWorkerPluginConfig(env, model);
+  const { cloudWorkers, setupCommands } = buildWorkerRouting(env);
+  const includeCatalog = validateStrictBoolean(
+    env.OCTOGEE_OPENSHELL_WORKER_GATEWAY_CATALOG,
+    false,
+    "OCTOGEE_OPENSHELL_WORKER_GATEWAY_CATALOG",
+  );
+  const modelRef = `${model.provider}/${model.id}`;
+
+  return {
+    modelRef,
+    isBundledProvider: BUNDLED_GATEWAY_MODEL_PROVIDERS.has(model.provider),
+    agentModels: { [modelRef]: { agentRuntime: { id: "openclaw" } } },
+    pluginEntry: {
+      enabled: true,
+      config: pluginConfig,
+    },
+    ...(cloudWorkers ? { cloudWorkers } : {}),
+    ...(includeCatalog ? { models: buildGatewayModelCatalog(model) } : {}),
+    setupCommands,
+  };
+}
+
+/**
  * Audit `env` output captured inside an OpenShell sandbox.
  * Fails if any host/channel/model secret is present or if a brokered env var
  * contains a raw value instead of an `openshell:resolve:` placeholder.
@@ -352,8 +836,10 @@ export function evaluateSandboxEnvHygiene(envOutput, { brokeredEnvVars = [] } = 
     }
   }
 
+  const brokeredSet = new Set(brokeredEnvVars);
   const findings = [];
   for (const key of FORBIDDEN_SANDBOX_ENV_KEYS) {
+    if (BROKERABLE_MODEL_KEYS.has(key) && brokeredSet.has(key)) continue;
     if (vars.get(key)) {
       findings.push(`Forbidden secret ${key} is present in sandbox environment.`);
     }

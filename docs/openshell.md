@@ -93,18 +93,142 @@ grep -qw landlock /sys/kernel/security/lsm && echo "Landlock active"
    export OCTOGEE_OPENSHELL_PROVIDERS=my-service   # optional, comma-separated
    ```
 
+## Opt-in native worker inference (credential-free Gateway)
+
+In sandbox-only mode above, coding tools run inside OpenShell while the
+OpenClaw Gateway still makes upstream model requests using a host API key. To
+remove raw model API keys (`OPENAI_API_KEY`, `REQUESTY_API_KEY`,
+`ANTHROPIC_API_KEY`, etc.) from the self-hosted OpenClaw Gateway process too,
+opt into OpenClaw's **`openclaw openshell worker`** mode with
+`OCTOGEE_OPENSHELL_INFERENCE_MODE=worker`.
+
+When enabled:
+
+- The native agent loop and coding tools run inside a dedicated OpenShell
+  worker sandbox; the OpenClaw Gateway retains session authority, transcripts,
+  and placement without OCE or Kubernetes.
+- `profile()` omits model API keys from the Gateway's `secrets` list and does
+  not require `OPENAI_API_KEY` on the Gateway host.
+- `plugins.entries.openshell.config.worker` is populated with the verified
+  OpenClaw schema (`nodeExecutable`, `nodeCommand`, `stateDir`, `model`, and
+  optional `agentWorkspace`), with `autoProviders: false` and at least one
+  pre-created OpenShell credential provider in `providers`.
+- `agents.defaults.models["<provider>/<id>"]` sets
+  `agentRuntime: { id: "openclaw" }` to route turns to the native OpenClaw
+  worker runtime.
+
+Existing default (shell-free) and sandbox-only (`OCTOGEE_SANDBOX_BACKEND=openshell`)
+configurations remain completely unchanged unless `OCTOGEE_OPENSHELL_INFERENCE_MODE=worker`
+is explicitly set.
+
+### Worker prerequisites and policy rules
+
+1. **Matching qualified builds:** Both the Gateway and the OpenShell worker
+   image must run compatible OpenClaw builds that include native worker
+   inference, `cloudWorkers.requiredProfile`, and `connect --target-file`
+   (older releases such as `v2026.10.1` do not include this stack).
+2. **Worker image contract:** The OpenShell source image (`OCTOGEE_OPENSHELL_WORKER_IMAGE`)
+   must have `node`, `openclaw`, `git`, `ps`, and `sleep` on `PATH` and run as
+   a non-root user.
+3. **OpenShell version & Linux Landlock:** Requires OpenShell `v0.1.5+`
+   (`v0.1.9+` recommended; OpenClaw E2E uses `v0.1.11`) on a Linux host with
+   full Landlock enforcement. Native Windows worker-local inference is
+   unsupported.
+4. **Provider profile & Gateway TLS pin preservation:**
+   - Import an OpenShell provider profile allowing the exact Node executable in
+     your image (for example `/usr/local/bin/node`), the real upstream model
+     endpoint (not the removed `inference.local` route), TLS inspection, and
+     credential substitution (`openshell:resolve:env:...`).
+   - If your worker pairs over WSS with a pinned Gateway certificate, set
+     `tls: skip` **only** on the exact Gateway host/port network rule in your
+     sandbox policy (`renderOpenShellPolicy({ networkPolicies: [{ ..., tls: "skip" }] })`).
+     Keep TLS inspection and credential substitution enabled on all
+     model-provider endpoints.
+
+### Configure and enroll a worker
+
+1. **Create the model credential provider in OpenShell** (key stays in the
+   OpenShell supervisor, never in argv, images, or Gateway config):
+
+   ```bash
+   openshell --workspace workers profile lint -f /etc/openshell/requesty-worker.yaml
+   openshell --workspace workers profile import -f /etc/openshell/requesty-worker.yaml
+   openshell --workspace workers provider create \
+     --name model-broker --type requesty --credential REQUESTY_API_KEY
+   ```
+
+2. **Enable worker mode in the connector environment** (no model API key on the
+   Gateway host):
+
+   ```bash
+   export OCTOGEE_OPENSHELL_INFERENCE_MODE=worker
+   export OCTOGEE_OPENSHELL_POLICY_PATH="/etc/octogee/openshell-worker-policy.yaml"
+   export OCTOGEE_OPENSHELL_WORKSPACE=workers
+   export OCTOGEE_OPENSHELL_WORKER_IMAGE=example/openclaw-worker:qualified-build
+   export OCTOGEE_OPENSHELL_PROVIDERS=model-broker
+   export OCTOGEE_MODEL=requesty/openai/gpt-4.1-mini
+   # Optional overrides (defaults: openai/requesty/anthropic presets, 128000 / 16384):
+   # export OCTOGEE_OPENSHELL_WORKER_MODEL_API=openai-completions
+   # export OCTOGEE_OPENSHELL_WORKER_MODEL_BASE_URL=https://router.requesty.ai/v1
+   # export OCTOGEE_OPENSHELL_WORKER_CREDENTIAL_ENV=REQUESTY_API_KEY
+   # export OCTOGEE_OPENSHELL_WORKER_CONTEXT_WINDOW=1047576
+   # export OCTOGEE_OPENSHELL_WORKER_MAX_TOKENS=32768
+   # export OCTOGEE_OPENSHELL_WORKER_INPUT=text,image
+   # export OCTOGEE_OPENSHELL_WORKER_REASONING=false
+   # Optional pre-paired declarative binding:
+   # export OCTOGEE_OPENSHELL_WORKER_DEVICE_ID=<64-hex-device-id>
+   # export OCTOGEE_OPENSHELL_WORKER_PROFILE=openshell-native
+   # export OCTOGEE_OPENSHELL_WORKER_REQUIRED=true
+   ```
+
+3. **Create, enroll, and bind the dedicated worker sandbox** using the exact
+   OpenClaw CLI sequence (also returned as `workerSetup` from `profile()`):
+
+   ```bash
+   openclaw openshell worker create octogee-worker
+
+   # Save a single-use join target from `openclaw devices join-code` in a
+   # private local file outside the repo (mode 0600), then run in foreground:
+   openclaw openshell worker run octogee-worker --target-file /private/path/join-target
+
+   # In another terminal, preview and apply the Gateway device profile:
+   openclaw openshell worker configure octogee-worker --worker-profile openshell-native --required
+   openclaw openshell worker configure octogee-worker --worker-profile openshell-native --required --apply
+   ```
+
+   After restarting a stopped sandbox, reconnect without a new join target:
+
+   ```bash
+   openclaw openshell worker run octogee-worker
+   ```
+
+   Note that `--required` blocks turns if the worker is unavailable (never
+   falling back to Gateway inference), and stopping `worker run` stops the
+   entire dedicated sandbox. Before rolling back to an OpenClaw build without
+   worker mode, stop active turns, reclaim native placements, and remove
+   `cloudWorkers.requiredProfile`, the native profile, and
+   `plugins.entries.openshell.config.worker`.
+
 ## Programmatic helpers
 
 [`deploy/connectors/openshell.mjs`](../deploy/connectors/openshell.mjs) exports
 zero-dependency helpers tested in `openshell.test.mjs`:
 
 - `renderOpenShellPolicy(...)` — generates strict `version: 1` YAML with
-  `landlock: { compatibility: hard_requirement }`, binary-scoped egress, and L7
-  HTTP `rules:`.
+  `landlock: { compatibility: hard_requirement }`, binary-scoped egress, L7
+  HTTP `rules:`, and optional `tls: "skip"` for a pinned Gateway WSS endpoint.
 - `renderOpenShellProviderProfile(...)` — generates OpenShell `v0.1.9+`
   provider profile YAML (`category: other | inference | source_control | data | agent`).
 - `openshellSandboxConfig(env)` — produces the OpenClaw `agents.defaults.sandbox`
   and `plugins.entries.openshell` config fragment with `autoProviders: false`.
+- `openshellWorkerConfig(env)` — validates and produces the opt-in OpenClaw
+  `plugins.entries.openshell.config.worker` fragment, `agents.defaults.models`
+  runtime routing, optional pre-paired `cloudWorkers` / non-secret Gateway
+  catalog metadata, and exact `setupCommands`.
+- `renderOpenShellWorkerSetupCommands(...)` — renders strictly validated
+  `openclaw openshell worker create|run|configure` CLI commands.
+- `validateOpenShellWorkerSandboxName(name)` — enforces OpenClaw's 1–19 char
+  lowercase alphanumeric / single-hyphen worker sandbox name contract.
 - `evaluateSandboxEnvHygiene(envOutput, { brokeredEnvVars })` — verifies no
-  host, model, or chat tokens leaked into the sandbox and that brokered
-  variables hold strictly `openshell:resolve:` placeholders.
+  host, chat, or unbrokered model tokens leaked into the sandbox and that
+  declared brokered variables hold strictly `openshell:resolve:` placeholders.
