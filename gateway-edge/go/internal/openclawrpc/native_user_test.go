@@ -2,6 +2,7 @@ package openclawrpc
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net"
@@ -11,7 +12,9 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
@@ -274,5 +277,112 @@ func TestEffectiveNativeScopes(t *testing.T) {
 	}
 	if scopes, err := effectiveNativeScopes([]byte(`{"auth":{"scopes":[]}}`)); err != nil || len(scopes) != 0 {
 		t.Fatal("empty grant is valid")
+	}
+}
+
+func TestDefaultDeviceIdentityReusedAcrossLocalRPCConnections(t *testing.T) {
+	devTokenPath := filepath.Join(t.TempDir(), "device-token")
+	env := map[string]string{
+		"GATEWAY_ID":                        "gw-test",
+		"OPENCLAW_GATEWAY_URL":              "http://127.0.0.1:18789",
+		"OPENCLAW_GATEWAY_TOKEN":            "legacy-secret",
+		"OPENCLAW_GATEWAY_DEVICE_TOKEN_PATH": devTokenPath,
+	}
+	var (
+		mu             sync.Mutex
+		pairedDeviceID string
+		issuedToken    = "paired-device-token-1"
+		mismatches     int
+		deviceAuthHits int
+		pairings       int
+	)
+	ln := ws.NewPipeListener()
+	defer ln.Close()
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := ws.Accept(w, r, ws.AcceptOptions{})
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.WriteText(`{"type":"event","event":"connect.challenge","payload":{"nonce":"n1"}}`)
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     string         `json:"id"`
+				Method string         `json:"method"`
+				Params map[string]any `json:"params"`
+			}
+			if json.Unmarshal(data, &req) != nil {
+				continue
+			}
+			switch req.Method {
+			case "connect":
+				authMap, _ := req.Params["auth"].(map[string]any)
+				devMap, _ := req.Params["device"].(map[string]any)
+				devID, _ := devMap["id"].(string)
+				mu.Lock()
+				switch {
+				case authMap["deviceToken"] != nil:
+					tok, _ := authMap["deviceToken"].(string)
+					if tok != issuedToken || devID != pairedDeviceID {
+						mismatches++
+						mu.Unlock()
+						_ = conn.WriteText(`{"type":"res","id":"` + req.ID + `","ok":false,"error":{"code":"UNAUTHORIZED","message":"device_token_mismatch"}}`)
+						return
+					}
+					deviceAuthHits++
+					mu.Unlock()
+					_ = conn.WriteText(`{"type":"res","id":"` + req.ID + `","ok":true,"payload":{"type":"hello-ok"}}`)
+				case authMap["bootstrapToken"] == "boot-1":
+					pairedDeviceID = devID
+					pairings++
+					mu.Unlock()
+					_ = conn.WriteText(`{"type":"res","id":"` + req.ID + `","ok":true,"payload":{"type":"hello-ok","auth":{"deviceToken":"` + issuedToken + `","role":"operator","scopes":["operator.admin"]}}}`)
+				case authMap["token"] == "legacy-secret":
+					mu.Unlock()
+					_ = conn.WriteText(`{"type":"res","id":"` + req.ID + `","ok":true,"payload":{"type":"hello-ok"}}`)
+				default:
+					mu.Unlock()
+					_ = conn.WriteText(`{"type":"res","id":"` + req.ID + `","ok":false,"error":{"code":"UNAUTHORIZED","message":"bad auth"}}`)
+					return
+				}
+			case "device.pair.setupCode":
+				setupPayload, _ := json.Marshal(map[string]any{
+					"url":            "ws://127.0.0.1:18789",
+					"bootstrapToken": "boot-1",
+					"expiresAtMs":    time.Now().Add(time.Minute).UnixMilli(),
+				})
+				code := base64.RawURLEncoding.EncodeToString(setupPayload)
+				_ = conn.WriteText(`{"type":"res","id":"` + req.ID + `","ok":true,"payload":{"setupCode":"` + code + `","access":"full"}}`)
+			case "status":
+				_ = conn.WriteText(`{"type":"res","id":"` + req.ID + `","ok":true,"payload":{"ok":true}}`)
+			}
+		}
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	for i := range 2 {
+		client, err := OpenLocalRPC(t.Context(), "gw-test", func(k string) string { return env[k] }, ln.DialContext, 5*time.Second)
+		if err != nil {
+			t.Fatalf("call %d OpenLocalRPC: %v", i, err)
+		}
+		if _, err := client.Call(t.Context(), "status", map[string]any{}); err != nil {
+			client.Close()
+			t.Fatalf("call %d status: %v", i, err)
+		}
+		client.Close()
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if mismatches != 0 {
+		t.Fatalf("expected 0 device_token_mismatch errors across OpenLocalRPC calls, got %d", mismatches)
+	}
+	if pairings != 1 || deviceAuthHits != 1 {
+		t.Fatalf("expected 1 initial pairing and 1 reused device-token auth, got pairings=%d deviceAuthHits=%d", pairings, deviceAuthHits)
 	}
 }

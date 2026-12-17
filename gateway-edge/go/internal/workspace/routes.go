@@ -713,6 +713,7 @@ func DefaultAutomationOwnerAuthorizer(client *http.Client, getenv func(string) s
 type AgentProfileDeps struct {
 	AuthorizeOwner AuthorizeAutomationOwnerFunc
 	CallRPC        openclawrpc.LocalRPCCaller
+	OpenRPC        func(ctx context.Context) (openclawrpc.LocalRPCCaller, func(), error)
 	LocalGatewayID func() string
 	UsersRoot      func() string
 	Getenv         func(string) string
@@ -973,10 +974,17 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 			return "/home/node/.openclaw/customers"
 		}
 	}
-	callRPC := deps.CallRPC
-	if callRPC == nil {
-		callRPC = func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
-			return openclawrpc.InvokeLocalOpenClaw(ctx, localGW(), getenv, nil, 23*time.Second, method, params)
+	openRPC := deps.OpenRPC
+	if deps.CallRPC == nil && openRPC == nil {
+		openRPC = func(ctx context.Context) (openclawrpc.LocalRPCCaller, func(), error) {
+			client, err := openclawrpc.OpenLocalRPC(ctx, localGW(), getenv, nil, 45*time.Second)
+			if err != nil {
+				return nil, nil, err
+			}
+			call := func(callCtx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+				return client.Call(callCtx, method, params)
+			}
+			return call, client.Close, nil
 		}
 	}
 
@@ -989,6 +997,12 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 		if gwID == "" || reqGW != gwID {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Workspace access is unavailable"})
 			return
+		}
+		unavailable := func(reason string) {
+			if deps.Logger != nil {
+				deps.Logger.Warn("Could not access the OpenClaw agent profile", map[string]any{"gatewayId": gwID, "reason": reason})
+			}
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
 		}
 		var choices *agentProfileChoices
 		if r.Method == http.MethodPost {
@@ -1006,10 +1020,7 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 		}
 		access, err := authorize(r.Context(), gwID, r.Header.Get("Authorization"))
 		if err != nil {
-			if deps.Logger != nil {
-				deps.Logger.Warn("Could not access the OpenClaw agent profile", map[string]any{"gatewayId": gwID, "reason": err.Error()})
-			}
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+			unavailable(err.Error())
 			return
 		}
 		switch access.Kind {
@@ -1025,16 +1036,38 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 			return
 		}
 
+		var closeRPC func()
+		defer func() {
+			if closeRPC != nil {
+				closeRPC()
+			}
+		}()
+		var sessionCall openclawrpc.LocalRPCCaller
+		callRPC := deps.CallRPC
+		if callRPC == nil {
+			callRPC = func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+				if sessionCall == nil {
+					call, closeFn, openErr := openRPC(ctx)
+					if openErr != nil {
+						return nil, openErr
+					}
+					sessionCall = call
+					closeRPC = closeFn
+				}
+				return sessionCall(ctx, method, params)
+			}
+		}
+
 		agentID := "octogee-" + access.Slug + "-coach"
 		if choices == nil {
 			idRaw, err := callRPC(r.Context(), "agent.identity.get", map[string]any{"agentId": agentID})
 			if err != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("OpenClaw agent.identity.get failed: " + openclawrpc.FormatRPCError(err))
 				return
 			}
 			soulRaw, err := callRPC(r.Context(), "agents.files.get", map[string]any{"agentId": agentID, "name": "SOUL.md"})
 			if err != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("OpenClaw agents.files.get SOUL.md failed: " + openclawrpc.FormatRPCError(err))
 				return
 			}
 			var idRes struct {
@@ -1046,7 +1079,7 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 				} `json:"file"`
 			}
 			if json.Unmarshal(idRaw, &idRes) != nil || idRes.Name == "" || json.Unmarshal(soulRaw, &soulRes) != nil || soulRes.File == nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("incomplete OpenClaw agent profile response")
 				return
 			}
 			sec := parseSoulSection(soulRes.File.Content)
@@ -1076,7 +1109,7 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 			pers := *choices.Personality
 			soul, err := readProfileDocument(r.Context(), callRPC, agentID, "SOUL.md")
 			if err != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("OpenClaw agents.files.get SOUL.md failed: " + openclawrpc.FormatRPCError(err))
 				return
 			}
 			sec := parseSoulSection(soul.content)
@@ -1088,7 +1121,7 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 					if sec.HasLegacyBrief {
 						updated := buildSoulMarkdown(soul.content, sec, sec.Guidance, digest)
 						if err := soul.write(r.Context(), callRPC, agentID, "SOUL.md", updated); err != nil {
-							writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+							unavailable("OpenClaw agents.files.set SOUL.md failed: " + openclawrpc.FormatRPCError(err))
 							return
 						}
 					}
@@ -1117,14 +1150,14 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 								"message":        msg,
 							})
 							if err != nil {
-								writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+								unavailable("OpenClaw agent start failed: " + openclawrpc.FormatRPCError(err))
 								return
 							}
 							var started struct {
 								RunID string `json:"runId"`
 							}
 							if json.Unmarshal(startRaw, &started) != nil || started.RunID != idem {
-								writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+								unavailable("OpenClaw agent did not confirm personality run")
 								return
 							}
 							writeJSON(w, http.StatusAccepted, map[string]any{"personalityJobId": jobID})
@@ -1135,7 +1168,7 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 							"timeoutMs": 500,
 						})
 						if err != nil {
-							writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+							unavailable("OpenClaw agent.wait failed: " + openclawrpc.FormatRPCError(err))
 							return
 						}
 						var finished struct {
@@ -1153,19 +1186,19 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 							return
 						}
 						if finished.Status != "ok" || finished.TerminalReply == nil || finished.TerminalReply.Disposition != "visible" {
-							writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+							unavailable("OpenClaw personality run did not produce a visible reply")
 							return
 						}
 						g := strings.Join(strings.Fields(finished.TerminalReply.Text), " ")
 						if g == "" || jstext.Length(g) > 900 || strings.ContainsAny(g, "<>") {
-							writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+							unavailable("OpenClaw personality guidance failed validation")
 							return
 						}
 						guidance = g
 					}
 					updated := buildSoulMarkdown(soul.content, sec, guidance, digest)
 					if err := soul.write(r.Context(), callRPC, agentID, "SOUL.md", updated); err != nil {
-						writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+						unavailable("OpenClaw agents.files.set SOUL.md failed: " + openclawrpc.FormatRPCError(err))
 						return
 					}
 				}
@@ -1175,12 +1208,12 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 		if len(choices.PNG) > 0 {
 			wsDir, ok := ResolveUserDir(usersRoot(), access.Slug)
 			if !ok {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("workspace directory is not mounted")
 				return
 			}
 			idRaw, err := callRPC(r.Context(), "agents.files.get", map[string]any{"agentId": agentID, "name": "IDENTITY.md"})
 			if err != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("OpenClaw agents.files.get IDENTITY.md failed: " + openclawrpc.FormatRPCError(err))
 				return
 			}
 			var idRes struct {
@@ -1190,11 +1223,11 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 			absWS, _ := filepath.Abs(wsDir)
 			absReported, _ := filepath.Abs(idRes.Workspace)
 			if idRes.Workspace == "" || absReported != absWS {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("agent workspace changed")
 				return
 			}
 			if err := atomicWriteFile(filepath.Join(wsDir, ".blobs", avatarFileName), choices.PNG, 0o600); err != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("avatar write failed: " + err.Error())
 				return
 			}
 		}
@@ -1208,7 +1241,7 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 				params["avatar"] = avatarWorkspacePath
 			}
 			if _, err := callRPC(r.Context(), "agents.update", params); err != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("OpenClaw agents.update failed: " + openclawrpc.FormatRPCError(err))
 				return
 			}
 		}
@@ -1220,7 +1253,7 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 				err = user.write(r.Context(), callRPC, agentID, "USER.md", updated)
 			}
 			if err != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("OpenClaw USER.md update failed: " + openclawrpc.FormatRPCError(err))
 				return
 			}
 		}
