@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 )
 
 type fakeBgChild struct {
@@ -832,5 +834,49 @@ func TestFirstRunOnlyOnIsolatedBoot(t *testing.T) {
 				t.Fatalf("unexpected startup helper: %v", calls)
 			}
 		})
+	}
+}
+
+func TestRestoreOrSeedRuntimeStatePassesSharedAnchorCacheEnv(t *testing.T) {
+	h := newTestHarness(map[string]string{
+		"GATEWAY_CLASS": "isolated",
+		"GATEWAY_ID":    "gw-alice",
+	})
+	var stateCachePath, anchorCachePath string
+	h.spawn.runFn = func(_ string, args []string, opts SpawnRunOptions) (SpawnRunResult, error) {
+		if len(args) > 0 {
+			switch args[0] {
+			case BootEntrypoints.IsolatedRuntimeStateRestore:
+				stateCachePath = opts.Env[runtimerestore.PrebootAnchorsCacheEnv]
+			case BootEntrypoints.AgentAnchorRestore:
+				anchorCachePath = opts.Env[runtimerestore.PrebootAnchorsCacheEnv]
+			}
+		}
+		return SpawnRunResult{Status: 0}, nil
+	}
+
+	err := RestoreOrSeedRuntimeState(h.deps, RestoreOrSeedOptions{
+		GatewayClass:       GatewayClassIsolated,
+		GatewayID:          "gw-alice",
+		BuilderSlug:        "alice",
+		OpenClawConfigPath: "/home/node/.openclaw/openclaw.json",
+		Ctx:                context.Background(),
+	})
+	if err != nil {
+		t.Fatalf("RestoreOrSeedRuntimeState failed: %v", err)
+	}
+	if stateCachePath == "" || stateCachePath != anchorCachePath {
+		t.Fatalf("expected matching anchor cache env across restore steps, got state=%q anchor=%q", stateCachePath, anchorCachePath)
+	}
+	expectedDir := filepath.Dir(stateCachePath)
+	cleaned := false
+	for _, rm := range h.fs.rms {
+		if rm == expectedDir {
+			cleaned = true
+			break
+		}
+	}
+	if !cleaned {
+		t.Fatalf("expected anchor cache dir %q to be cleaned up, rms=%v", expectedDir, h.fs.rms)
 	}
 }

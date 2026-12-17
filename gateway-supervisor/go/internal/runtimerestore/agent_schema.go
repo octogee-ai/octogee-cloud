@@ -16,6 +16,18 @@ import (
 
 func PositiveSchemaVersion(v any) int {
 	switch value := v.(type) {
+	case int:
+		if value >= 1 && int64(value) <= 9007199254740991 {
+			return value
+		}
+	case int32:
+		if value >= 1 {
+			return int(value)
+		}
+	case int64:
+		if value >= 1 && value <= 9007199254740991 {
+			return int(value)
+		}
 	case float64:
 		if value >= 1 && value <= 9007199254740991 && float64(int(value)) == value {
 			return int(value)

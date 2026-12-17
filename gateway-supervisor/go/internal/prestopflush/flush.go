@@ -100,18 +100,29 @@ func RunGatewayPreStopFlush(ctx context.Context, deps GatewayPreStopFlushDeps) f
 
 	quiesceStep, _ := runStep(ctx, nowFn, logFn, "session-quiesce", wrapSimpleStep(deps.QuiesceSessions))
 
-	var runtimeStep fleetbroker.PreStopFlushStep
-	var rtWG sync.WaitGroup
-	rtWG.Add(1)
+	var (
+		runtimeStep    fleetbroker.PreStopFlushStep
+		workspaceStep  fleetbroker.PreStopFlushStep
+		blobsStep      fleetbroker.PreStopFlushStep
+		sysCfgStep     fleetbroker.PreStopFlushStep
+		acceptedCommit string
+		wg             sync.WaitGroup
+	)
+	wg.Add(3)
 	go func() {
-		defer rtWG.Done()
+		defer wg.Done()
 		runtimeStep, _ = runStep(ctx, nowFn, logFn, "runtime-state", wrapSimpleStep(deps.SyncRuntimeState))
 	}()
-
-	workspaceStep, _ := runStep(ctx, nowFn, logFn, "customer-files", wrapSimpleStep(deps.FlushFiles))
-	blobsStep, _ := runStep(ctx, nowFn, logFn, "blob-sync", wrapSimpleStep(deps.SyncBlobs))
-	sysCfgStep, acceptedCommit := runStep(ctx, nowFn, logFn, "system-config", deps.SyncSystemConfig)
-	rtWG.Wait()
+	go func() {
+		defer wg.Done()
+		workspaceStep, _ = runStep(ctx, nowFn, logFn, "customer-files", wrapSimpleStep(deps.FlushFiles))
+		blobsStep, _ = runStep(ctx, nowFn, logFn, "blob-sync", wrapSimpleStep(deps.SyncBlobs))
+	}()
+	go func() {
+		defer wg.Done()
+		sysCfgStep, acceptedCommit = runStep(ctx, nowFn, logFn, "system-config", deps.SyncSystemConfig)
+	}()
+	wg.Wait()
 
 	steps := []fleetbroker.PreStopFlushStep{quiesceStep, workspaceStep, blobsStep, sysCfgStep, runtimeStep}
 	dur := nowFn() - started

@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 )
 
@@ -121,18 +123,6 @@ if (op === 'readAnchor') {
   } finally {
     await closeAgentStorePools();
   }
-} else if (op === 'queryPg') {
-  const [, storeId, schema, sql, ...values] = process.argv.slice(1);
-  const req = createRequire(process.env.OCTOGEE_CORE_RESOLVE_FROM || '/octogee/scripts/package.json');
-  const mod = req('@octogee/core/agent-postgres');
-  try {
-    const rows = await mod.queryAgentStore({ storeId, schema }, sql, values);
-    process.stdout.write(JSON.stringify({ rows }));
-  } catch (err) {
-    process.stdout.write(JSON.stringify({ errorCode: err?.code ?? '', errorMessage: err instanceof Error ? err.message : String(err) }));
-  } finally {
-    await mod.closeAgentStorePools();
-  }
 } else {
   throw new Error('unsupported anchor op: ' + op);
 }
@@ -145,10 +135,15 @@ type NodeAnchorOps struct {
 type pgQueryError struct {
 	code    string
 	message string
+	err     error
 }
 
 func (e *pgQueryError) Error() string {
 	return e.message
+}
+
+func (e *pgQueryError) Unwrap() error {
+	return e.err
 }
 
 func (n NodeAnchorOps) runNode(ctx context.Context, args ...string) ([]byte, error) {
@@ -203,6 +198,9 @@ func (n NodeAnchorOps) ReadPostgresAgentAnchor(ctx context.Context, file string)
 	if _, err := os.Stat(file); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
+	if anchor, handled, err := readSQLiteAnchorNative(file); handled {
+		return anchor, err
+	}
 	raw, err := n.runNode(ctx, "readAnchor", file)
 	if err != nil {
 		return nil, err
@@ -256,22 +254,55 @@ func (n NodeAnchorOps) TransferTranscripts(ctx context.Context, from, to fleetbr
 }
 
 func (n NodeAnchorOps) QueryWithValues(ctx context.Context, anchor PostgresAnchor, sql string, values ...string) ([]map[string]any, error) {
-	raw, err := n.runNode(ctx, append([]string{"queryPg", anchor.StoreID, anchor.Schema, sql}, values...)...)
+	pool, err := GetAgentStorePool(ctx, n.LookupEnv)
 	if err != nil {
 		return nil, err
 	}
-	var res struct {
-		Rows         []map[string]any `json:"rows"`
-		ErrorCode    string           `json:"errorCode"`
-		ErrorMessage string           `json:"errorMessage"`
+	args := make([]any, len(values))
+	for i, v := range values {
+		args[i] = v
 	}
-	if err := json.Unmarshal(raw, &res); err != nil {
+	return queryPostgresRows(ctx, pool, anchor.Schema, sql, args...)
+}
+
+func (n NodeAnchorOps) FetchSessionTranscriptArchives(ctx context.Context, anchor PostgresAnchor, names []string) (map[string][]byte, error) {
+	if len(names) == 0 {
+		return map[string][]byte{}, nil
+	}
+	pool, err := GetAgentStorePool(ctx, n.LookupEnv)
+	if err != nil {
 		return nil, err
 	}
-	if res.ErrorMessage != "" || res.ErrorCode != "" {
-		return nil, &pgQueryError{code: res.ErrorCode, message: res.ErrorMessage}
+	formatted, err := FormatSchemaQuery(anchor.Schema, "SELECT archive_name, archive_blob FROM $schema.session_transcript_archives WHERE archive_name = ANY($1)")
+	if err != nil {
+		return nil, err
 	}
-	return res.Rows, nil
+	out := make(map[string][]byte, len(names))
+	for start := 0; start < len(names); start += archiveBatchChunkSize {
+		end := min(start+archiveBatchChunkSize, len(names))
+		chunk := names[start:end]
+		if err := pool.withConn(ctx, func(conn *pgx.Conn) error {
+			rows, err := conn.Query(ctx, formatted, chunk)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var name string
+				var blob []byte
+				if err := rows.Scan(&name, &blob); err != nil {
+					return err
+				}
+				cp := make([]byte, len(blob))
+				copy(cp, blob)
+				out[name] = cp
+			}
+			return rows.Err()
+		}); err != nil {
+			return nil, wrapPGError(err)
+		}
+	}
+	return out, nil
 }
 
 func newUUIDv4() string {
@@ -418,6 +449,10 @@ func IsAgentAnchorValid(anchor fleetbroker.AgentAnchor) bool {
 func isUndefinedTableError(err error) bool {
 	var pgErr *pgQueryError
 	if errors.As(err, &pgErr) && pgErr.code == "42P01" {
+		return true
+	}
+	var connErr *pgconn.PgError
+	if errors.As(err, &connErr) && connErr.Code == "42P01" {
 		return true
 	}
 	return false
@@ -749,6 +784,9 @@ func AgentIDsFromConfig(config map[string]any) []string {
 }
 
 func (n NodeAnchorOps) SchedulerOwners(ctx context.Context, file string) ([]map[string]any, error) {
+	if anchor, err := n.ReadPostgresAgentAnchor(ctx, file); err == nil && anchor != nil {
+		return n.QueryPostgresStore(ctx, *anchor, "SELECT DISTINCT agent_id FROM $schema.cron_jobs")
+	}
 	raw, err := n.runNode(ctx, "schedulerOwners", file)
 	if err != nil {
 		return nil, err

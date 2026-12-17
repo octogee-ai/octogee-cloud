@@ -814,6 +814,11 @@ type wsGatewayRPCClient struct {
 	statusGen    int64
 	statusClosed bool
 	statusWaitMu sync.Mutex
+
+	rpcMu     sync.Mutex
+	rpcConn   *wsClientConn
+	rpcClosed bool
+	rpcDialMu sync.Mutex
 }
 
 func inPodProxyClientAddress() (string, error) {
@@ -1081,18 +1086,88 @@ func assertWorkspaceIdentityReady(lookup func(string) string) error {
 	return nil
 }
 
+func (w *wsGatewayRPCClient) acquireRPCConn(ctx context.Context) (*wsClientConn, bool, error) {
+	w.rpcMu.Lock()
+	if w.rpcClosed {
+		w.rpcMu.Unlock()
+		return nil, false, &OpenclawWireError{Code: "connect-failed", Message: "gateway RPC client is closed"}
+	}
+	if conn := w.rpcConn; conn != nil && conn.isOpen() {
+		w.rpcMu.Unlock()
+		return conn, true, nil
+	}
+	w.rpcMu.Unlock()
+
+	w.rpcDialMu.Lock()
+	defer w.rpcDialMu.Unlock()
+
+	w.rpcMu.Lock()
+	if w.rpcClosed {
+		w.rpcMu.Unlock()
+		return nil, false, &OpenclawWireError{Code: "connect-failed", Message: "gateway RPC client is closed"}
+	}
+	if conn := w.rpcConn; conn != nil && conn.isOpen() {
+		w.rpcMu.Unlock()
+		return conn, true, nil
+	}
+	w.rpcMu.Unlock()
+
+	opened, err := w.openAndConnect(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+
+	w.rpcMu.Lock()
+	if w.rpcClosed {
+		w.rpcMu.Unlock()
+		opened.close()
+		return nil, false, &OpenclawWireError{Code: "connect-failed", Message: "gateway RPC client closed while connecting"}
+	}
+	w.rpcConn = opened
+	w.rpcMu.Unlock()
+	return opened, false, nil
+}
+
+func (w *wsGatewayRPCClient) evictRPCConn(conn *wsClientConn) {
+	w.rpcMu.Lock()
+	if w.rpcConn == conn {
+		w.rpcConn = nil
+	}
+	w.rpcMu.Unlock()
+	conn.close()
+}
+
 func (w *wsGatewayRPCClient) call(ctx context.Context, method string, params any, timeout time.Duration) (any, error) {
 	if timeout <= 0 {
 		timeout = w.callTimeout
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	conn, err := w.openAndConnect(callCtx)
-	if err != nil {
-		return nil, err
+
+	var res any
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		conn, reused, connErr := w.acquireRPCConn(callCtx)
+		if connErr != nil {
+			return nil, connErr
+		}
+		res, err = conn.request(callCtx, method, params, false)
+		if err == nil {
+			return res, nil
+		}
+		var wire *OpenclawWireError
+		isWire := errors.As(err, &wire)
+		if !isWire || wire.Code != "rpc-error" {
+			isConnectFailed := isWire && wire.Code == "connect-failed"
+			if isConnectFailed || (isWire && wire.Code == "timeout" && ctx.Err() == nil) {
+				w.evictRPCConn(conn)
+			}
+			if reused && isConnectFailed && attempt == 0 && callCtx.Err() == nil {
+				continue
+			}
+		}
+		break
 	}
-	defer conn.close()
-	res, err := conn.request(callCtx, method, params, false)
 	if err != nil && method != "gateway.restart.request" && IsGatewayRestartRequiredRPCError(err) {
 		w.maybeRequestRecoveryRestart(ctx, method)
 	}
@@ -1717,6 +1792,15 @@ func (w *wsGatewayRPCClient) Close() error {
 	w.statusMu.Unlock()
 	if conn != nil {
 		conn.close()
+	}
+
+	w.rpcMu.Lock()
+	w.rpcClosed = true
+	rpcConn := w.rpcConn
+	w.rpcConn = nil
+	w.rpcMu.Unlock()
+	if rpcConn != nil {
+		rpcConn.close()
 	}
 	return nil
 }

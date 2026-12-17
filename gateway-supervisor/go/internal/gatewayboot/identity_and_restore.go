@@ -3,9 +3,12 @@ package gatewayboot
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 )
 
 const (
@@ -128,6 +131,7 @@ func ClaimEphemeralWriterAndRecoverLocks(deps *BootDeps, gatewayClass GatewayCla
 type runUntilSuccessOptions struct {
 	script       string
 	args         []string
+	extraEnv     map[string]string
 	startMessage string
 	retryMessage string
 	fatalExit    *int
@@ -145,8 +149,12 @@ func runUntilSuccess(deps *BootDeps, options runUntilSuccessOptions) error {
 	deps.Log(options.startMessage)
 
 	for options.ctx == nil || options.ctx.Err() == nil {
+		env := cloneEnv(deps.Env)
+		for k, v := range options.extraEnv {
+			env[k] = v
+		}
 		result, err := deps.Spawn.Run(deps.Paths.BundledRunner, fullArgs, SpawnRunOptions{
-			Env: cloneEnv(deps.Env),
+			Env: env,
 			Ctx: options.ctx,
 		})
 		if err != nil {
@@ -224,10 +232,21 @@ func RestoreOrSeedRuntimeState(deps *BootDeps, options RestoreOrSeedOptions) err
 		return err
 	}
 
+	var anchorCacheEnv map[string]string
+	if deps.FS != nil {
+		if cacheDir, err := deps.FS.Mkdtemp(os.TempDir(), "octogee-anchor-cache-"); err == nil && cacheDir != "" {
+			defer func() { _ = deps.FS.RmAll(cacheDir) }()
+			anchorCacheEnv = map[string]string{
+				runtimerestore.PrebootAnchorsCacheEnv: filepath.Join(cacheDir, "anchors.json"),
+			}
+		}
+	}
+
 	fatalRestore := restoreFatalExit
 	if err := runUntilSuccess(deps, runUntilSuccessOptions{
 		script:       BootEntrypoints.IsolatedRuntimeStateRestore,
 		args:         []string{"--defer-builder-store-migration"},
+		extraEnv:     anchorCacheEnv,
 		startMessage: fmt.Sprintf("Pre-boot: restoring user OpenClaw runtime state for %s...", options.BuilderSlug),
 		retryMessage: "Pre-boot: Isolated runtime state restore unavailable; retrying in 5s...",
 		fatalExit:    &fatalRestore,
@@ -239,6 +258,7 @@ func RestoreOrSeedRuntimeState(deps *BootDeps, options RestoreOrSeedOptions) err
 
 	return runUntilSuccess(deps, runUntilSuccessOptions{
 		script:       BootEntrypoints.AgentAnchorRestore,
+		extraEnv:     anchorCacheEnv,
 		startMessage: fmt.Sprintf("Pre-boot: landing recorded PostgreSQL agent anchors for %s...", options.BuilderSlug),
 		retryMessage: "Pre-boot: agent anchor record unavailable; retrying in 5s...",
 		ctx:          options.Ctx,

@@ -10,7 +10,9 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 )
@@ -256,5 +258,81 @@ func TestBrokeredManifestWritesSendTheSignedPreconditionAndReportConflicts(t *te
 				t.Fatalf("storage %+v", s.storage)
 			}
 		})
+	}
+}
+
+type concurrentUploadBlobStore struct {
+	active        atomic.Int32
+	maxConcurrent atomic.Int32
+	uploaded      atomic.Int32
+	failName      string
+	release       chan struct{}
+	twoInFlight   chan struct{}
+	onceTwo       sync.Once
+}
+
+func (c *concurrentUploadBlobStore) ManifestFor(string) ManifestStore { return nil }
+
+func (c *concurrentUploadBlobStore) Download(context.Context, string, string, string, string, int64) error {
+	return nil
+}
+
+func (c *concurrentUploadBlobStore) Upload(_ context.Context, _, relPath, _, _, _ string, _ int64) error {
+	cur := c.active.Add(1)
+	for {
+		prev := c.maxConcurrent.Load()
+		if cur <= prev || c.maxConcurrent.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	if cur >= 2 {
+		c.onceTwo.Do(func() { close(c.twoInFlight) })
+	}
+	select {
+	case <-c.release:
+	case <-time.After(2 * time.Second):
+	}
+	c.active.Add(-1)
+	if relPath == c.failName {
+		return errors.New("upload rejected")
+	}
+	c.uploaded.Add(1)
+	return nil
+}
+
+func TestRunUploadsParallelizesWithBoundedConcurrency(t *testing.T) {
+	blobsDir := t.TempDir()
+	queue := make([]string, 0, 15)
+	for i := 0; i < 15; i++ {
+		name := filepath.Join("dir", string(rune('a'+i))+".png")
+		full := filepath.Join(blobsDir, name)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("payload"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		queue = append(queue, filepath.ToSlash(name))
+	}
+
+	store := &concurrentUploadBlobStore{
+		failName:    "dir/c.png",
+		release:     make(chan struct{}),
+		twoInFlight: make(chan struct{}),
+	}
+	go func() {
+		select {
+		case <-store.twoInFlight:
+		case <-time.After(2 * time.Second):
+		}
+		close(store.release)
+	}()
+
+	count, failures, recorded := runUploads(context.Background(), "alice", blobsDir, queue, store, func(string) {})
+	if count != 14 || len(recorded) != 14 || len(failures) != 1 {
+		t.Fatalf("count=%d recorded=%d failures=%v", count, len(recorded), failures)
+	}
+	if peak := store.maxConcurrent.Load(); peak < 2 || peak > blobSyncMaxConcurrent {
+		t.Fatalf("expected bounded concurrency in [2,%d], got %d", blobSyncMaxConcurrent, peak)
 	}
 }
