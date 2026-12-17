@@ -1900,6 +1900,17 @@ function resolveSharedOpenShellSettings(env) {
   };
 }
 
+function resolveSharedOpenShellAgentImage(agentId, settings, existingAgentImages) {
+  if (settings.envAgentImages[agentId]) {
+    return settings.envAgentImages[agentId];
+  }
+  const carriedOver = existingAgentImages[agentId];
+  if (carriedOver && settings.imageAllowlist?.has(carriedOver)) {
+    return carriedOver;
+  }
+  return settings.from;
+}
+
 function buildSharedOpenShellAgentOverrides(customerAgentIds, settings, existingAgentImages) {
   const agentOverrides = {};
   const seenWorkspaces = new Set();
@@ -1911,15 +1922,7 @@ function buildSharedOpenShellAgentOverrides(customerAgentIds, settings, existing
       );
     }
     seenWorkspaces.add(workspace);
-    const rawImage = settings.envAgentImages[agentId] ?? existingAgentImages[agentId] ?? settings.from;
-    const agentImage = validateOpenShellToken(rawImage, `openshell agentOverrides.${agentId}.from`, {
-      rejectLeadingDash: true,
-    });
-    if (settings.imageAllowlist && !settings.imageAllowlist.has(agentImage)) {
-      throw new Error(
-        `${POLICY_ERROR_PREFIX}: image "${agentImage}" for agent "${agentId}" is not in OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST`,
-      );
-    }
+    const agentImage = resolveSharedOpenShellAgentImage(agentId, settings, existingAgentImages);
     agentOverrides[agentId] = {
       workspace,
       policy: settings.policy,
