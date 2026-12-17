@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/metrics"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/configinvariants"
@@ -290,6 +291,115 @@ func TestCapabilityHeartbeatAndMutationLease(t *testing.T) {
 	}
 	if err := lease.Release(); err != nil {
 		t.Fatalf("release lease: %v", err)
+	}
+}
+
+func TestDashboardProxyCSPReplacesMiddlewareLockdown(t *testing.T) {
+	cases := []struct {
+		name        string
+		upstreamCSP []string
+		wantContain []string
+		wantAbsent  []string
+	}{
+		{
+			name: "fallback dashboard CSP when upstream omits CSP",
+			wantContain: []string{
+				"frame-ancestors https://app.example.com",
+				"script-src 'self' 'unsafe-inline'",
+				"style-src 'self' 'unsafe-inline'",
+				"manifest-src 'self'",
+				"base-uri 'self'",
+			},
+			wantAbsent: []string{
+				"frame-ancestors 'none'",
+				"form-action 'none'",
+				"base-uri 'none'",
+			},
+		},
+		{
+			name: "rewrites upstream CSP without keeping middleware default-src none",
+			upstreamCSP: []string{
+				"default-src 'self'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'",
+			},
+			wantContain: []string{
+				"default-src 'self'",
+				"frame-ancestors https://app.example.com",
+				"script-src 'self' 'wasm-unsafe-eval'",
+				"style-src 'self' 'unsafe-inline'",
+			},
+			wantAbsent: []string{
+				"default-src 'none'",
+				"frame-ancestors 'none'",
+				"form-action 'none'",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upLn := ws.NewPipeListener()
+			defer upLn.Close()
+			upSrv := &http.Server{
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					for _, csp := range tc.upstreamCSP {
+						w.Header().Add("Content-Security-Policy", csp)
+					}
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					_, _ = w.Write([]byte("<html><body>dashboard</body></html>"))
+				}),
+			}
+			go func() { _ = upSrv.Serve(upLn) }()
+			defer upSrv.Close()
+
+			surf, err := NewSurface(SurfaceOptions{
+				GatewayID:    "gw-1",
+				RevisionID:   "gw-1",
+				GatewayClass: "isolated",
+				AppOrigin:    "https://app.example.com",
+				APIOrigin:    "https://api.example.com",
+				UpstreamBase: &url.URL{Scheme: "http", Host: "127.0.0.1:18789"},
+				Broker:       &fakeControlBroker{},
+				Client:       &http.Client{Transport: &http.Transport{DialContext: upLn.DialContext}},
+				DialContext:  upLn.DialContext,
+				LoadGatewayToken: func(context.Context, string) (string, error) {
+					return "gw-secret-tok", nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			h := auth.SecurityHeadersMiddleware(surf.HTTPHandler(2))
+			launchRec := httptest.NewRecorder()
+			h.ServeHTTP(launchRec, httptest.NewRequest("GET", "/api/g/gw-1/openclaw/launch/"+strings.Repeat("a", 43), nil))
+			if launchRec.Code != http.StatusSeeOther {
+				t.Fatalf("launch status = %d body=%s", launchRec.Code, launchRec.Body.String())
+			}
+			cookiePair := strings.SplitN(launchRec.Header().Get("Set-Cookie"), ";", 2)[0]
+
+			req := httptest.NewRequest("GET", "/api/g/gw-1/openclaw/new", nil)
+			req.Header.Set("Cookie", cookiePair)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("dashboard status = %d body=%s", rec.Code, rec.Body.String())
+			}
+			got := rec.Header().Values("Content-Security-Policy")
+			if len(got) != 1 {
+				t.Fatalf("expected 1 Content-Security-Policy header, got %v", got)
+			}
+			csp := got[0]
+			for _, want := range tc.wantContain {
+				if !strings.Contains(csp, want) {
+					t.Errorf("CSP %q missing %q", csp, want)
+				}
+			}
+			for _, forbidden := range tc.wantAbsent {
+				if strings.Contains(csp, forbidden) {
+					t.Errorf("CSP %q unexpectedly contains %q", csp, forbidden)
+				}
+			}
+		})
 	}
 }
 

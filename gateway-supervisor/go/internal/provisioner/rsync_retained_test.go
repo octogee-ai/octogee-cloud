@@ -98,6 +98,71 @@ func TestRetainedBuilderGeneratedOnly(t *testing.T) {
 	}
 }
 
+func TestRetainedBuilderDetachedCodexHome(t *testing.T) {
+	plan, landing, _ := anchorTransferFixture(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := plan.Anchors[0].AgentID
+	agentDir := filepath.Dir(runtimerestore.AgentStorePath(root, id))
+	codexHome := filepath.Join(agentDir, "codex-home")
+	for _, dir := range []string{
+		filepath.Join(codexHome, "tmp"),
+		filepath.Join(codexHome, "skills"),
+		filepath.Join(filepath.Dir(agentDir), "sessions"),
+	} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rel := range []string{
+		filepath.Join(agentDir, "models.json"),
+		filepath.Join(codexHome, "state_5.sqlite"),
+		filepath.Join(codexHome, "state_5.sqlite-wal"),
+		filepath.Join(codexHome, "state_5.sqlite-shm"),
+		filepath.Join(codexHome, ".sqlite-maintenance.lock"),
+		filepath.Join(codexHome, "installation_id"),
+	} {
+		if err := os.WriteFile(rel, []byte("codex"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Without a matching held anchor, codex-home state must be rejected.
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err == nil {
+		t.Fatal("accepted codex-home without a held anchor")
+	}
+	held := filepath.Join(root, ".octogee-prelaunch-anchors", "held-abc123", id+".sqlite")
+	if err := os.MkdirAll(filepath.Dir(held), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.Ops.WriteAnchorTempFile(t.Context(), held, runtimerestore.PostgresAnchor{StoreID: plan.Anchors[0].StoreID, Schema: plan.Anchors[0].Schema}); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err != nil {
+		t.Fatalf("rejected detached agent with codex-home and matching held anchor: %v", err)
+	}
+	// An agent store file inside codex-home must still be rejected.
+	badAnchor := filepath.Join(codexHome, "openclaw-agent.sqlite")
+	if err := os.WriteFile(badAnchor, []byte("bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err == nil {
+		t.Fatal("accepted openclaw-agent.sqlite inside codex-home")
+	}
+	if err := os.Remove(badAnchor); err != nil {
+		t.Fatal(err)
+	}
+	// Stray sqlite files outside codex-home must still be rejected.
+	stray := filepath.Join(agentDir, "stray.sqlite")
+	if err := os.WriteFile(stray, []byte("bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err == nil {
+		t.Fatal("accepted stray sqlite file outside codex-home")
+	}
+}
+
 func retainedCheck(t *testing.T) func(error) {
 	t.Helper()
 	return func(err error) {

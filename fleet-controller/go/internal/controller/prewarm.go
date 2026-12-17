@@ -41,6 +41,7 @@ const retainedPrewarmVersion = "1"
 const guestResumeReportBound = 20 * time.Minute
 
 var errOperatorPrewarm = errors.New("environment prewarm is ineligible for an operator allocation")
+var errSupersededByWake = errors.New("requested placement supersedes background prewarm")
 
 // Older controllers could queue an environment update after Product released
 // an operator hold on Shared. A paired operator move owns guest updates for
@@ -288,6 +289,9 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 		case op.StartedAt != nil || op.Output != nil:
 			return s, refuse("pending operation already started")
 		}
+		if s.owner.ActivationLease["status"] == "requested" && adminapi.UntouchedBackgroundPrewarm(op, id) {
+			return s, errSupersededByWake
+		}
 	} else {
 		o := op.Output
 		switch {
@@ -395,7 +399,7 @@ func (d *deploymentReconciler) startGuest(ctx context.Context, s parkedGuest, op
 		return errors.New("missing parked release")
 	}
 	if s.owner.ActivationLease["status"] == "requested" {
-		return errors.New("requested placement supersedes background prewarm")
+		return errSupersededByWake
 	}
 	root.DesiredStatus = "running"
 	hash := helm.CanonicalFingerprint(payload)
@@ -433,7 +437,11 @@ func (d *deploymentReconciler) startGuest(ctx context.Context, s parkedGuest, op
 				return err
 			}
 		}
-		if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running", "updatedBy": op.ID, "updatedAt": now}, &platformstate.GatewayRootFence{LatestRelease: &root.DesiredRelease, DesiredStatuses: []string{"paused"}}); err != nil {
+		expectedLatest := root.LatestRelease
+		if before.PayloadHash != hash {
+			expectedLatest = root.DesiredRelease
+		}
+		if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running", "updatedBy": op.ID, "updatedAt": now}, &platformstate.GatewayRootFence{LatestRelease: &expectedLatest, DesiredStatuses: []string{"paused"}}); err != nil {
 			return err
 		}
 		if err := tx.Gateways.PutVMRuntime(ctx, id, bundle); err != nil {
@@ -635,6 +643,22 @@ func (d *deploymentReconciler) rollBackGuest(ctx context.Context, op platformsta
 	})
 	return err
 }
+func (d *deploymentReconciler) supersedePendingPrewarm(ctx context.Context, op platformstate.OperationRecord) error {
+	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "isolated-gateway.supersede-prewarm"}, func(tx *platformstate.Store) error {
+		now := d.now().UnixMilli()
+		if _, e := readParkedGuest(ctx, tx, op, now); !errors.Is(e, errSupersededByWake) {
+			if e != nil {
+				return e
+			}
+			return errors.New("prewarm wake demand changed")
+		}
+		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{
+			"status": "failed", "error": errSupersededByWake.Error(), "completedAt": now, "lastProgressAt": now,
+			"output": map[string]any{"prewarmState": "superseded"}, "nextAttemptAt": platformstate.Clear,
+		}, opFence(op))
+	})
+}
+
 func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstate.OperationRecord) error {
 	updater, ok := d.vm.(guestUpdater)
 	if !ok {
@@ -643,6 +667,8 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 	var s parkedGuest
 	if err := d.guestAuthority(ctx, op, &s, nil); errors.Is(err, errGuestReportOverdue) {
 		return d.rollBackGuest(ctx, op)
+	} else if errors.Is(err, errSupersededByWake) {
+		return d.supersedePendingPrewarm(ctx, op)
 	} else if errors.Is(err, errOperatorPrewarm) {
 		// Keep the failed request and retry history. Check the same operation
 		// revision under the gateway lock before making just the journal write.
@@ -707,7 +733,11 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 		if vm.Status != s.runtime.VM["status"] {
 			return errors.New("waiting for parked guest")
 		}
-		return d.startGuest(ctx, s, op, disks)
+		if err := d.startGuest(ctx, s, op, disks); errors.Is(err, errSupersededByWake) && adminapi.UntouchedBackgroundPrewarm(op, id) {
+			return d.supersedePendingPrewarm(ctx, op)
+		} else {
+			return err
+		}
 	}
 	if !reflect.DeepEqual(disks, op.Output["guestDisks"]) {
 		return errors.New("prewarm VM disks changed")

@@ -562,9 +562,9 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	checkHome(t, "", 409)
 	guest.disks.Home = home
 	checkHome(t, "", 200)
-	allocate := func(p string, code int) {
+	allocate := func(suffix, p string, code int) {
 		t.Helper()
-		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/isolated-gateway/allocate", strings.NewReader(`{"leaseId":"wake","generation":4,"sourceGatewayId":"shared-warm","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"`+p+"}"))
+		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/isolated-gateway/allocate"+suffix, strings.NewReader(`{"leaseId":"wake","generation":4,"sourceGatewayId":"shared-warm","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"`+p+"}"))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Internal-Service-Key", "fixture")
 		rec := httptest.NewRecorder()
@@ -573,10 +573,52 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 			t.Fatal(rec.Code, rec.Body.String())
 		}
 	}
-	allocate(`,"parkedGateway":{"gatewayId":"gw-alice","generation":2}`, 409)
-	allocate("", 200)
+	// An untouched pending background prewarm must yield to a requested wake
+	// both in the controller reconciler and during allocation, while an
+	// already-running prewarm must still block allocation.
+	check(db.Journal.CreateOperation(ctx, map[string]any{
+		"id": "stale-prewarm-reconcile", "kind": "prewarm-gateway", "status": "pending",
+		"createdAt": now - 10, "createdBy": "fixture", "gatewayId": id, "inputUid": uid,
+		"input": map[string]any{"gatewayId": id, "uid": uid, "mode": "guest-release", "environmentRollout": true, "generation": 3, "payload": payload},
+		"steps": []any{},
+	}))
+	staleOp, err := db.Journal.GetOperation(ctx, "stale-prewarm-reconcile")
+	check(err)
+	check(d.prewarmGuest(ctx, *staleOp))
+	staleOp, err = db.Journal.GetOperation(ctx, "stale-prewarm-reconcile")
+	check(err)
+	if staleOp.Status != "failed" || staleOp.Output["prewarmState"] != "superseded" || staleOp.NextAttemptAt != nil {
+		t.Fatalf("controller did not supersede untouched pending prewarm on wake: %+v", staleOp)
+	}
+	check(db.Journal.CreateOperation(ctx, map[string]any{
+		"id": "running-prewarm-blocks-alloc", "kind": "prewarm-gateway", "status": "running",
+		"createdAt": now - 9, "startedAt": now - 8, "createdBy": "fixture", "gatewayId": id, "inputUid": uid,
+		"input": map[string]any{"gatewayId": id, "uid": uid, "mode": "guest-release", "environmentRollout": true, "generation": 3, "payload": payload},
+		"output": map[string]any{"prewarmState": "booting"}, "steps": []any{},
+	}))
+	allocate("", "", 409)
+	check(db.Journal.PatchOperation(ctx, "running-prewarm-blocks-alloc", map[string]any{"status": "failed", "completedAt": now, "error": "fixture"}, nil))
+	check(db.Journal.CreateOperation(ctx, map[string]any{
+		"id": "stale-prewarm-alloc", "kind": "prewarm-gateway", "status": "pending",
+		"createdAt": now - 5, "createdBy": "fixture", "gatewayId": id, "inputUid": uid,
+		"input": map[string]any{"gatewayId": id, "uid": uid, "mode": "guest-release", "environmentRollout": true, "generation": 3, "payload": payload},
+		"steps": []any{},
+	}))
+	allocate("?dryRun=true", "", 200)
+	allocPrewarm, err := db.Journal.GetOperation(ctx, "stale-prewarm-alloc")
+	check(err)
+	if allocPrewarm.Status != "pending" {
+		t.Fatalf("dry-run allocation mutated pending prewarm: %+v", allocPrewarm)
+	}
+	allocate("", `,"parkedGateway":{"gatewayId":"gw-alice","generation":2}`, 409)
+	allocate("", "", 200)
+	allocPrewarm, err = db.Journal.GetOperation(ctx, "stale-prewarm-alloc")
+	check(err)
+	if allocPrewarm.Status != "failed" || allocPrewarm.Output["prewarmState"] != "superseded" || allocPrewarm.NextAttemptAt != nil {
+		t.Fatalf("allocation did not supersede untouched pending prewarm: %+v", allocPrewarm)
+	}
 	checkHome(t, "", 200)
-	allocate(`,"parkedGateway":{"gatewayId":"gw-alice","generation":3}`, 200)
+	allocate("", `,"parkedGateway":{"gatewayId":"gw-alice","generation":3}`, 200)
 	root, err := db.Gateways.GetRoot(ctx, id)
 	check(err)
 	status, err := db.FleetRegistry.Get(ctx, id)
@@ -935,6 +977,39 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		t.Fatal("accepted failed return")
 	}
 	check(db.Journal.PatchOperation(ctx, giveID, map[string]any{"status": "failed", "completedAt": now, "error": "fixture end"}, nil))
+	t.Run("same-payload-prewarm-after-rollback-fence", func(t *testing.T) {
+		// When latestRelease > liveRelease (e.g. after a prior rollback) and
+		// before.PayloadHash == hash, startGuest must fence against
+		// root.LatestRelease rather than root.DesiredRelease.
+		check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "cowboy"}}, nil))
+		check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "customer-parked", "generation": 5, "targetGatewayId": id, "status": "parked"}, platformstate.ActivationLeaseFence{HasLeaseID: false}))
+		check(db.Gateways.PatchRoot(ctx, id, map[string]any{"allocation": map[string]any{"leaseId": "customer-parked", "claimedByUid": uid, "generation": 5}, "desiredStatus": "paused", "updatedBy": "fixture"}, nil))
+		rel5, err := db.Gateways.GetRelease(ctx, id, 5)
+		check(err)
+		note := "inactive rollback tail"
+		_, err = db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{GatewayID: id, ExpectedLatestRelease: 5, CreatedAt: now, CreatedBy: "fixture", SourceRelease: new(5), Note: &note, Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload), Activate: false, UpdatedBy: "fixture"})
+		check(err)
+		guest.state.Status = "SUSPENDED"
+		parkedRT, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		parkedVM := maps.Clone(parkedRT.VM)
+		parkedVM["status"] = "SUSPENDED"
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": parkedVM}, nil))
+		check(db.Journal.CreateOperation(ctx, map[string]any{
+			"id": "same-payload-after-rollback", "kind": "prewarm-gateway", "status": "pending",
+			"createdAt": now, "createdBy": "fixture", "gatewayId": id, "inputUid": uid,
+			"input": map[string]any{"gatewayId": id, "uid": uid, "mode": "guest-release", "environmentRollout": true, "generation": 5, "payload": rel5.Payload},
+			"steps": []any{},
+		}))
+		sameOp, err := db.Journal.GetOperation(ctx, "same-payload-after-rollback")
+		check(err)
+		check(d.prewarmGuest(ctx, *sameOp))
+		sameOp, err = db.Journal.GetOperation(ctx, "same-payload-after-rollback")
+		check(err)
+		if sameOp.Status != "running" || sameOp.Output["prewarmState"] != "booting" || number(sameOp.Output["release"]) != 5 {
+			t.Fatalf("same-payload prewarm after rollback failed: %+v", sameOp)
+		}
+	})
 }
 
 func TestOnlyUnstartedEnvironmentPrewarmCanBeRefused(t *testing.T) {

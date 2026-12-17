@@ -368,10 +368,11 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 	dir := filepath.Join(root, "agents", expected.AgentID)
 	agent := filepath.Join(dir, "agent")
 	sessions := filepath.Join(dir, "sessions")
+	codexHome := filepath.Join(agent, "codex-home")
 	if info, err := os.Lstat(agent); err != nil || !info.IsDir() {
 		return errHandoff
 	}
-	hasSessions := false
+	needsHeldAnchor := false
 	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -379,8 +380,15 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		inCodexHome := path == codexHome || strings.HasPrefix(path, codexHome+string(filepath.Separator))
+		if inCodexHome {
+			needsHeldAnchor = true
+		}
 		name := strings.ToLower(entry.Name())
-		if strings.HasSuffix(name, ".sqlite") || strings.Contains(name, ".sqlite-") {
+		if !inCodexHome && (strings.HasSuffix(name, ".sqlite") || strings.Contains(name, ".sqlite-")) {
+			return errHandoff
+		}
+		if inCodexHome && (name == agentStoreBasename || strings.HasPrefix(name, agentStoreBasename+"-")) {
 			return errHandoff
 		}
 		inSessions := strings.HasPrefix(path, sessions+string(filepath.Separator))
@@ -388,15 +396,15 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 		// generated files. Any child, including an empty subdirectory,
 		// still requires an unambiguous held identity.
 		if inSessions {
-			hasSessions = true
+			needsHeldAnchor = true
 		}
 		if entry.IsDir() {
-			if path != dir && path != agent && path != sessions && !inSessions {
+			if path != dir && path != agent && path != sessions && !inSessions && !inCodexHome {
 				return errHandoff
 			}
 			return nil
 		}
-		if !inSessions && (filepath.Dir(path) != agent || !runtimerestore.IsGeneratedAgentFile(entry.Name())) {
+		if !inSessions && !inCodexHome && (filepath.Dir(path) != agent || !runtimerestore.IsGeneratedAgentFile(entry.Name())) {
 			return errHandoff
 		}
 		info, err := entry.Info()
@@ -405,7 +413,7 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 		}
 		return nil
 	})
-	if err != nil || !hasSessions {
+	if err != nil || !needsHeldAnchor {
 		return err
 	}
 	return h.verifyHeldAnchor(ctx, root, expected)

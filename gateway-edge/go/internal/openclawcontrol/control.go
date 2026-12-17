@@ -988,11 +988,14 @@ func IsOpenClawControlHTTPResource(originalURL, gatewayID string) bool {
 	return false
 }
 
-func setDashboardSecurityHeaders(w http.ResponseWriter, frameAncestor string, upstreamCSP string) {
+func setDashboardSecurityHeaders(w http.ResponseWriter, frameAncestor string, upstreamCSPs ...string) {
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
-	csp := "default-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors " + frameAncestor + "; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self' blob:"
-	if upstreamCSP != "" {
+	var policies []string
+	for _, upstreamCSP := range upstreamCSPs {
+		if strings.TrimSpace(upstreamCSP) == "" {
+			continue
+		}
 		parts := strings.Split(upstreamCSP, ";")
 		var out []string
 		found := false
@@ -1011,9 +1014,15 @@ func setDashboardSecurityHeaders(w http.ResponseWriter, frameAncestor string, up
 		if !found {
 			out = append(out, "frame-ancestors "+frameAncestor)
 		}
-		csp = strings.Join(out, "; ")
+		policies = append(policies, strings.Join(out, "; "))
 	}
-	h.Set("Content-Security-Policy", csp)
+	if len(policies) == 0 {
+		policies = []string{"default-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors " + frameAncestor + "; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self' blob:"}
+	}
+	h.Del("Content-Security-Policy")
+	for _, csp := range policies {
+		h.Add("Content-Security-Policy", csp)
+	}
 	h.Set("Cross-Origin-Opener-Policy", "same-origin")
 	h.Set("Cross-Origin-Resource-Policy", "cross-origin")
 	h.Set("Referrer-Policy", "no-referrer")
@@ -1453,11 +1462,22 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 	}
 
 	idle.Reset(s.opts.HTTPTimeout)
+	var upstreamCSPs []string
 	for k, vals := range upResp.Header {
 		low := strings.ToLower(k)
 		if !allowedRespHeaders[low] {
 			continue
 		}
+		if low == "content-security-policy" {
+			for _, v := range vals {
+				if gwToken != "" {
+					v = strings.ReplaceAll(v, gwToken, strings.Repeat("*", len(gwToken)))
+				}
+				upstreamCSPs = append(upstreamCSPs, v)
+			}
+			continue
+		}
+		w.Header().Del(k)
 		for _, v := range vals {
 			if gwToken != "" {
 				v = strings.ReplaceAll(v, gwToken, strings.Repeat("*", len(gwToken)))
@@ -1468,7 +1488,7 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 	if _, ok := w.Header()["Content-Type"]; !ok {
 		w.Header()["Content-Type"] = nil
 	}
-	setDashboardSecurityHeaders(w, s.opts.AppOrigin, w.Header().Get("Content-Security-Policy"))
+	setDashboardSecurityHeaders(w, s.opts.AppOrigin, upstreamCSPs...)
 	w.Header().Set("Set-Cookie", touchedCookie)
 	if upResp.StatusCode < 500 {
 		outcome = "ok"
