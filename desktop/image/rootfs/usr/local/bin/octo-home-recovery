@@ -45,6 +45,7 @@ def accept(state_root=Path("/srv/octogee"), image_file=Path("/etc/octogee-comput
         raise RuntimeError("current native pre-migration point is unverified")
     ready, version, _gateway = native_ready(run)
     if ready:
+        deleted = False
         for old in recovery.iterdir():
             if old == point:
                 continue
@@ -54,7 +55,9 @@ def accept(state_root=Path("/srv/octogee"), image_file=Path("/etc/octogee-comput
                 owned = False
             if owned:
                 run(["btrfs", "subvolume", "delete", str(old)])
-        run(["btrfs", "subvolume", "sync", str(state_root)])
+                deleted = True
+        if deleted:
+            run(["btrfs", "subvolume", "sync", str(state_root)])
     available = os.statvfs(state_root)
     return {"currentPointId": point.name, "retainedPoints": len(list(recovery.iterdir())), "ready": ready,
             "bundleVersion": version, "freeBytes": available.f_bavail * available.f_frsize}

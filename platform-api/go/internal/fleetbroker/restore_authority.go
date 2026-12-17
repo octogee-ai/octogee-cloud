@@ -10,7 +10,7 @@ import (
 
 func RestoreAuthority(ctx context.Context, store FleetBrokerStore, b middleware.BoundTenant, uid, slug string, now int64) (recoveryObject, error) {
 	var authority recoveryObject
-	err := store.Transaction(ctx, "fleet-broker.restore-authority", func(db FleetBrokerStore) error {
+	err := store.ReadTransaction(ctx, "fleet-broker.restore-authority", func(db FleetBrokerStore) error {
 		tx, ok := db.(anchorStore)
 		if !ok {
 			return errAnchorDenied

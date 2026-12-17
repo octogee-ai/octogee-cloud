@@ -44,6 +44,37 @@ func vmImageSample(raw any) ([]any, bool) {
 	return out, true
 }
 
+const (
+	vmImagesRefreshIntervalMs       = 90_000
+	vmBootRecoveryRefreshIntervalMs = 600_000
+	vmBootRecoveryFreeBytesDelta    = 256 << 20
+	vmBootRecoveryMinFreeBytes      = 2 << 30
+)
+
+func vmImagesUnchanged(existing map[string]any, instance string, containers []any) bool {
+	return existing != nil && existing["instanceId"] == instance && sameRecoveryValue(existing["containers"], containers)
+}
+
+func vmBootRecoveryUnchanged(existing map[string]any, instance string, point any, retained, free int64, ready bool, version string) bool {
+	if existing == nil || existing["instanceId"] != instance {
+		return false
+	}
+	oldFree, ok := integer(existing["freeBytes"])
+	if !ok {
+		return false
+	}
+	diff := free - oldFree
+	if diff < 0 {
+		diff = -diff
+	}
+	return sameRecoveryValue(existing["currentPointId"], point) &&
+		sameInt(existing["retainedPoints"], retained) &&
+		existing["ready"] == ready &&
+		existing["bundleVersion"] == version &&
+		(oldFree < vmBootRecoveryMinFreeBytes) == (free < vmBootRecoveryMinFreeBytes) &&
+		diff < vmBootRecoveryFreeBytesDelta
+}
+
 func vmReports(body map[string]any, rt *platformstate.FleetRegistryRecord, instance string, bundle map[string]any, now int64) (map[string]any, string) {
 	patch := map[string]any{}
 	if raw, ok := body["images"]; ok {
@@ -51,8 +82,8 @@ func vmReports(body map[string]any, rt *platformstate.FleetRegistryRecord, insta
 		if !valid {
 			return nil, "invalid_image_sample"
 		}
-		previous, _ := integer(rt.VMImages["observedAt"])
-		if rt.VMImages["instanceId"] != instance || previous <= now {
+		previous, hasPrevious := integer(rt.VMImages["observedAt"])
+		if rt.VMImages["instanceId"] != instance || (previous <= now && (!hasPrevious || candidatePreparing(rt) || rt.Lifecycle != "serving" || !vmImagesUnchanged(rt.VMImages, instance, containers) || now-previous >= vmImagesRefreshIntervalMs)) {
 			patch["vmImages"] = map[string]any{"containers": containers, "instanceId": instance, "observedAt": now}
 		}
 	}
@@ -67,8 +98,8 @@ func vmReports(body map[string]any, rt *platformstate.FleetRegistryRecord, insta
 		if version == "" || !valid || retained < 0 || retained > 1000 || !ok || free < 0 || !flag || !exists || point != nil && !recoveryPoint.MatchString(id) {
 			return nil, "invalid_boot_recovery_sample"
 		}
-		previous, _ := integer(rt.VMBootRecovery["observedAt"])
-		if previous <= now && (!ready || bundle["version"] == version) {
+		previous, hasPrevious := integer(rt.VMBootRecovery["observedAt"])
+		if previous <= now && (!ready || bundle["version"] == version) && (!hasPrevious || rt.Lifecycle != "serving" || !vmBootRecoveryUnchanged(rt.VMBootRecovery, instance, point, retained, free, ready, version) || now-previous >= vmBootRecoveryRefreshIntervalMs) {
 			patch["vmBootRecovery"] = map[string]any{"currentPointId": point, "retainedPoints": retained, "freeBytes": free, "ready": ready, "bundleVersion": version, "instanceId": instance, "observedAt": now}
 		}
 	}

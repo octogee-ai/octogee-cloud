@@ -352,7 +352,11 @@ func handleAgentAnchors(w http.ResponseWriter, r *http.Request, d FleetDeps, rep
 	var result recoveryObject
 	ctx := r.Context()
 	_, fresh := body["freshRuntimeStoreRestore"]
-	err := d.Store.Transaction(ctx, "fleet-broker.agent-anchors", func(store FleetBrokerStore) error {
+	runTx := d.Store.Transaction
+	if !report && !fresh {
+		runTx = d.Store.ReadTransaction
+	}
+	err := runTx(ctx, "fleet-broker.agent-anchors", func(store FleetBrokerStore) error {
 		tx, ok := store.(anchorStore)
 		if !ok {
 			return errPreflight

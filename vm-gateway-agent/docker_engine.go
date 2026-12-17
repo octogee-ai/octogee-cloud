@@ -44,7 +44,6 @@ func CreateDockerEngine(socketPath string) DockerEngine {
 	}
 	client := &http.Client{
 		Transport: &http.Transport{
-			DisableKeepAlives: true,
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				var d net.Dialer
 				return d.DialContext(ctx, "unix", socketPath)

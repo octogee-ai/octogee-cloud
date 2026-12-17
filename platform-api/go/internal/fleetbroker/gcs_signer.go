@@ -26,6 +26,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 )
 
 type BlobSignedURLInput struct {
@@ -116,6 +118,9 @@ type GCSBlobStore struct {
 	tokenMu     sync.Mutex
 	cachedToken string
 	tokenExp    time.Time
+
+	signerMu          sync.Mutex
+	cachedSignerEmail string
 }
 
 func ParseRSAPrivateKeyPEM(pemData string) (*rsa.PrivateKey, error) {
@@ -327,6 +332,14 @@ func (g *GCSBlobStore) resolveSignerEmail(ctx context.Context) (string, error) {
 	if g.serviceAccount != "" {
 		return g.serviceAccount, nil
 	}
+	g.signerMu.Lock()
+	if g.cachedSignerEmail != "" {
+		email := g.cachedSignerEmail
+		g.signerMu.Unlock()
+		return email, nil
+	}
+	g.signerMu.Unlock()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.metadataBaseURL+"/instance/service-accounts/default/email", nil)
 	if err != nil {
 		return "", err
@@ -345,6 +358,9 @@ func (g *GCSBlobStore) resolveSignerEmail(ctx context.Context) (string, error) {
 	if email == "" {
 		return "", errors.New("empty metadata service account email")
 	}
+	g.signerMu.Lock()
+	g.cachedSignerEmail = email
+	g.signerMu.Unlock()
 	return email, nil
 }
 
@@ -640,23 +656,11 @@ func openBlobResponse(resp *http.Response, err error) (io.ReadCloser, int64, err
 }
 
 func (g *GCSBlobStore) Download(ctx context.Context, key string) (*BlobObject, error) {
-	meta, err := g.Metadata(ctx, key)
-	if err != nil {
-		if errors.Is(err, ErrBlobNotFound) {
-			return nil, nil
-		}
-		return nil, err
-	}
 	tok, err := g.accessToken(ctx)
 	if err != nil {
 		return nil, err
 	}
-	q := url.Values{}
-	q.Set("alt", "media")
-	if meta.Generation != "" {
-		q.Set("generation", meta.Generation)
-	}
-	endpoint := g.storageAPIBaseURL + "/b/" + url.PathEscape(g.bucket) + "/o/" + url.PathEscape(key) + "?" + q.Encode()
+	endpoint := g.storageAPIBaseURL + "/b/" + url.PathEscape(g.bucket) + "/o/" + url.PathEscape(key) + "?alt=media"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -677,7 +681,7 @@ func (g *GCSBlobStore) Download(ctx context.Context, key string) (*BlobObject, e
 	if err != nil {
 		return nil, err
 	}
-	return &BlobObject{Bytes: raw, Revision: meta.Generation}, nil
+	return &BlobObject{Bytes: raw, Revision: strings.TrimSpace(resp.Header.Get("X-Goog-Generation"))}, nil
 }
 
 func (g *GCSBlobStore) Move(ctx context.Context, from, to string) error {
@@ -783,12 +787,17 @@ func (g *GCSBlobStore) DeletePrefix(ctx context.Context, prefix string) error {
 	if err != nil {
 		return err
 	}
-	for _, k := range keys {
-		if err := g.Delete(ctx, k, ""); err != nil {
-			return err
-		}
+	if len(keys) == 0 {
+		return nil
 	}
-	return nil
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.SetLimit(8)
+	for _, k := range keys {
+		eg.Go(func() error {
+			return g.Delete(egCtx, k, "")
+		})
+	}
+	return eg.Wait()
 }
 
 type S3BlobStoreOptions struct {
@@ -1200,12 +1209,17 @@ func (s *S3BlobStore) DeletePrefix(ctx context.Context, prefix string) error {
 	if err != nil {
 		return err
 	}
-	for _, name := range names {
-		if err := s.Delete(ctx, name, ""); err != nil {
-			return err
-		}
+	if len(names) == 0 {
+		return nil
 	}
-	return nil
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.SetLimit(8)
+	for _, name := range names {
+		eg.Go(func() error {
+			return s.Delete(egCtx, name, "")
+		})
+	}
+	return eg.Wait()
 }
 
 func (s *S3BlobStore) signRequestHeaders(req *http.Request, body []byte) {

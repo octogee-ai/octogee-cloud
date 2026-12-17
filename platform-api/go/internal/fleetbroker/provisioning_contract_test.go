@@ -23,6 +23,9 @@ type provisioningStore struct {
 func (s *provisioningStore) Transaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
 	return fn(s)
 }
+func (s *provisioningStore) ReadTransaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
+	return fn(s)
+}
 func (s *provisioningStore) PatchUser(_ context.Context, _ string, p map[string]any, f *platformstate.UserFence) error {
 	s.patch = p
 	return nil

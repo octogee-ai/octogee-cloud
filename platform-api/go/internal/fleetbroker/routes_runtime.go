@@ -7,10 +7,12 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
+	"golang.org/x/sync/errgroup"
 )
 
 var (
@@ -365,29 +367,37 @@ func handleBuilderRuntimeStateSnapshotURLs(w http.ResponseWriter, r *http.Reques
 	if deps.Now != nil {
 		now = deps.Now()
 	}
-	livePath := "customers/" + slug + "/runtime-state/latest.tar.gz"
-	live, err := deps.Blobs.SignedURL(r.Context(), BlobSignedURLInput{
-		Action:      "write",
-		GCSPath:     livePath,
-		ContentType: "application/gzip",
-	}, now.Add(5*time.Minute))
-	if err != nil {
+	expiresAt := now.Add(5 * time.Minute)
+	tiers := []string{"minute", "hour", "day"}
+	var live *BlobSignedURL
+	recovery := make([]*BlobSignedURL, len(tiers))
+	eg, egCtx := errgroup.WithContext(r.Context())
+	eg.Go(func() error {
+		var err error
+		live, err = deps.Blobs.SignedURL(egCtx, BlobSignedURLInput{
+			Action:      "write",
+			GCSPath:     "customers/" + slug + "/runtime-state/latest.tar.gz",
+			ContentType: "application/gzip",
+		}, expiresAt)
+		return err
+	})
+	for i, tier := range tiers {
+		eg.Go(func() error {
+			u, err := deps.Blobs.SignedURL(egCtx, BlobSignedURLInput{
+				Action:      "write",
+				GCSPath:     "customers/" + slug + "/runtime-state/recovery/" + tier + ".tar.gz",
+				ContentType: "application/gzip",
+			}, expiresAt)
+			if err != nil {
+				return err
+			}
+			recovery[i] = u
+			return nil
+		})
+	}
+	if err := eg.Wait(); err != nil {
 		server.WriteError(w, http.StatusServiceUnavailable, "signed_url_failed")
 		return
-	}
-	var recovery []*BlobSignedURL
-	for _, tier := range []string{"minute", "hour", "day"} {
-		rp := "customers/" + slug + "/runtime-state/recovery/" + tier + ".tar.gz"
-		u, err := deps.Blobs.SignedURL(r.Context(), BlobSignedURLInput{
-			Action:      "write",
-			GCSPath:     rp,
-			ContentType: "application/gzip",
-		}, now.Add(5*time.Minute))
-		if err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "signed_url_failed")
-			return
-		}
-		recovery = append(recovery, u)
 	}
 	server.WriteJSON(w, http.StatusOK, map[string]any{
 		"live":     live,
@@ -427,15 +437,21 @@ func handleBuilderRuntimeStatePrune(w http.ResponseWriter, r *http.Request, deps
 	}
 	sort.Strings(paths)
 	keep := 5
-	deleted := 0
+	var deleted atomic.Int64
 	if len(paths) > keep {
+		eg, egCtx := errgroup.WithContext(r.Context())
+		eg.SetLimit(8)
 		for _, p := range paths[:len(paths)-keep] {
-			if err := deps.Blobs.Delete(r.Context(), p, ""); err == nil {
-				deleted++
-			}
+			eg.Go(func() error {
+				if err := deps.Blobs.Delete(egCtx, p, ""); err == nil {
+					deleted.Add(1)
+				}
+				return nil
+			})
 		}
+		_ = eg.Wait()
 	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
+	server.WriteJSON(w, http.StatusOK, map[string]any{"deleted": int(deleted.Load())})
 }
 
 func handleComputerEgress(w http.ResponseWriter, r *http.Request, deps FleetDeps) {

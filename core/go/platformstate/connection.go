@@ -20,7 +20,7 @@ const (
 	DefaultSchema            = "platform"
 	DefaultPort              = 5432
 	MaxPort                  = 65535
-	DefaultPoolMax           = 10
+	DefaultPoolMax           = 25
 	maxPoolConnections       = 1000
 	connectTimeout           = 10 * time.Second
 	lockTimeoutMs            = "5000"

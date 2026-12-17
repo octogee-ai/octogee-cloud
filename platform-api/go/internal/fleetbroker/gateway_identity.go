@@ -22,7 +22,7 @@ func handleBuilderIdentity(w http.ResponseWriter, r *http.Request, deps FleetDep
 		return
 	}
 	var identity map[string]any
-	err := deps.Store.Transaction(r.Context(), "fleet-broker.builder-identity", func(tx FleetBrokerStore) error {
+	err := deps.Store.ReadTransaction(r.Context(), "fleet-broker.builder-identity", func(tx FleetBrokerStore) error {
 		var err error
 		identity, err = builderIdentity(r.Context(), tx, b, body)
 		return err

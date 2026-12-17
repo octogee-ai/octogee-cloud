@@ -64,8 +64,12 @@ func snapshotAgents(projects []platformstate.WorkspaceProject, creds []platforms
 func loadSnapshotBatch(ctx context.Context, deps FleetDeps, root *platformstate.GatewayRoot, users []platformstate.PlatformUserRecord) ([]map[string]any, error) {
 	batch := usersnapshot.Batch{Root: root}
 	uids := make([]string, len(users))
+	slugs := make([]string, 0, len(users))
 	for i, u := range users {
 		uids[i] = u.UID
+		if u.Slug != nil && *u.Slug != "" {
+			slugs = append(slugs, *u.Slug)
+		}
 	}
 	meta, metaCtx := errgroup.WithContext(ctx)
 	meta.Go(func() error {
@@ -74,6 +78,16 @@ func loadSnapshotBatch(ctx context.Context, deps FleetDeps, root *platformstate.
 		return err
 	})
 	meta.Go(func() error { var err error; batch.Defaults, err = deps.Store.ModelDefaults(metaCtx); return err })
+	if br, ok := deps.Store.(usersnapshot.BatchReader); ok && len(users) > 0 && len(slugs) == len(users) {
+		meta.Go(func() error {
+			loaded, err := br.LoadSnapshotBatchData(metaCtx, uids, slugs)
+			if err != nil {
+				return err
+			}
+			batch.Data = &loaded
+			return nil
+		})
+	}
 	if deps.ReadRuntimePolicies != nil {
 		meta.Go(func() error {
 			policies, err := deps.ReadRuntimePolicies(metaCtx, uids)
@@ -92,6 +106,16 @@ func loadSnapshotBatch(ctx context.Context, deps FleetDeps, root *platformstate.
 	if err := meta.Wait(); err != nil {
 		return nil, err
 	}
+	if deps.Logger != nil {
+		for _, u := range users {
+			if _, exists := batch.Accounts[u.UID]; !exists {
+				deps.Logger.Warn("assigned user account document missing", servicelogger.Fields{"uid": u.UID})
+			}
+		}
+	}
+	if batch.Data != nil {
+		return batch.BuildMany(ctx, deps.Store, users)
+	}
 	out := make([]map[string]any, len(users))
 	workers, workerCtx := errgroup.WithContext(ctx)
 	workers.SetLimit(8)
@@ -101,9 +125,6 @@ func loadSnapshotBatch(ctx context.Context, deps FleetDeps, root *platformstate.
 				return err
 			}
 			var err error
-			if _, exists := batch.Accounts[u.UID]; !exists && deps.Logger != nil {
-				deps.Logger.Warn("assigned user account document missing", servicelogger.Fields{"uid": u.UID})
-			}
 			out[i], err = batch.Build(workerCtx, deps.Store, u)
 			return err
 		})

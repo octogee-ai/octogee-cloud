@@ -556,7 +556,7 @@ func TestAgentRunLoopWatchersAndStandby(t *testing.T) {
 			var watchSignal sync.Once
 
 			h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-			h.meta.preemptedFn = func(context.Context, bool) (bool, error) { return true, nil }
+			h.meta.preemptedFn = func(ctx context.Context, _ bool) (bool, error) { <-ctx.Done(); return false, ctx.Err() }
 			h.extraFetch = func(req *http.Request, bodyStr string) (*http.Response, bool, error) {
 				if !strings.HasSuffix(req.URL.Path, "/vm-runtime") || strings.Contains(bodyStr, `"preempted"`) {
 					return nil, false, nil
@@ -625,7 +625,7 @@ func TestAgentRunLoopWatchersAndStandby(t *testing.T) {
 			if missingImage {
 				h.docker.agentImage = nil
 			}
-			h.meta.preemptedFn = func(context.Context, bool) (bool, error) { return true, nil }
+			h.meta.preemptedFn = func(ctx context.Context, _ bool) (bool, error) { <-ctx.Done(); return false, ctx.Err() }
 			RunVmGatewayAgent(context.Background(), h.d, RunAgentOptions{
 				Sleep: func(context.Context, time.Duration) {},
 				Stop:  requested.Load,
@@ -645,7 +645,7 @@ func TestAgentRunLoopWatchersAndStandby(t *testing.T) {
 	t.Run("refreshes tokens on wall-clock jump and queues overlapping bundle refreshes", func(t *testing.T) {
 		clock := newAtomicClock(1_000)
 		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, clock, nil, nil, nil, "")
-		h.meta.preemptedFn = func(context.Context, bool) (bool, error) { return true, nil }
+		h.meta.preemptedFn = func(ctx context.Context, _ bool) (bool, error) { <-ctx.Done(); return false, ctx.Err() }
 		var seq atomic.Int32
 		h.meta.identityTokenFn = func(_ context.Context, aud string) (string, error) {
 			n := seq.Add(1)
@@ -1091,4 +1091,240 @@ func TestAgentConvergenceBehaviors(t *testing.T) {
 			t.Fatalf("expected transition to bound convergence, poll=%d", poll)
 		}
 	})
+}
+
+func TestWatchPreemptionReportsAndTriggersFlushAndWakesLoop(t *testing.T) {
+	t.Run("invokes OnPreempted in parallel with reportPreemption", func(t *testing.T) {
+		reportStarted := make(chan struct{})
+		releaseReport := make(chan struct{})
+		flushStarted := make(chan struct{})
+		h := newAgentHarness(func() (int, any) { return 200, map[string]any{} }, newAtomicClock(0), nil, nil, nil, "")
+		h.extraFetch = func(req *http.Request, bodyStr string) (*http.Response, bool, error) {
+			if strings.Contains(bodyStr, `"preempted":true`) {
+				close(reportStarted)
+				<-releaseReport
+				return jsonResponse(200, map[string]any{}), true, nil
+			}
+			return nil, false, nil
+		}
+		h.meta.preemptedFn = func(_ context.Context, wait bool) (bool, error) {
+			return wait, nil
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			WatchPreemption(context.Background(), h.d, WatchPreemptionOptions{
+				Sleep: func(context.Context, time.Duration) {},
+				OnPreempted: func(context.Context) {
+					close(flushStarted)
+				},
+			})
+		}()
+		select {
+		case <-flushStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("OnPreempted did not fire in parallel with reportPreemption")
+		}
+		<-reportStarted
+		close(releaseReport)
+		<-done
+		if len(h.callsBySuffix("/internal/fleet/vm-runtime")) != 1 {
+			t.Fatalf("expected 1 preemption report, got %d", len(h.callsBySuffix("/internal/fleet/vm-runtime")))
+		}
+	})
+
+	t.Run("wakes waitForAgentTick and runs preemptionFlush in RunVmGatewayAgent", func(t *testing.T) {
+		var converges atomic.Int32
+		sleeping := make(chan struct{})
+		var sleepOnce sync.Once
+		triggerPreempt := make(chan struct{})
+		flushHookCalled := make(chan struct{})
+		var flushHookOnce sync.Once
+
+		h := newAgentHarness(func() (int, any) {
+			return runtimeReplyBody(bundleFixture(), nil)
+		}, newAtomicClock(1_000), nil, nil, nil, "")
+		h.extraFetch = func(req *http.Request, bodyStr string) (*http.Response, bool, error) {
+			if strings.HasSuffix(req.URL.Path, "/vm-runtime") && !strings.Contains(bodyStr, `"preempted"`) {
+				converges.Add(1)
+			}
+			return nil, false, nil
+		}
+		h.d.OnPreempted = func(context.Context) {
+			flushHookOnce.Do(func() { close(flushHookCalled) })
+		}
+		h.meta.preemptedFn = func(ctx context.Context, wait bool) (bool, error) {
+			if !wait {
+				return false, nil
+			}
+			select {
+			case <-triggerPreempt:
+				return true, nil
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			RunVmGatewayAgent(context.Background(), h.d, RunAgentOptions{
+				Interval: time.Hour,
+				Sleep: func(ctx context.Context, _ time.Duration) {
+					if converges.Load() == 1 {
+						sleepOnce.Do(func() { close(sleeping) })
+						<-ctx.Done()
+					}
+				},
+				Stop: func() bool { return converges.Load() >= 2 },
+			})
+		}()
+
+		<-sleeping
+		close(triggerPreempt)
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("RunVmGatewayAgent did not wake immediately on preemption")
+		}
+		select {
+		case <-flushHookCalled:
+		case <-time.After(time.Second):
+			t.Fatal("OnPreempted flush hook was not called")
+		}
+		h.docker.mu.Lock()
+		logCopy := append([]string(nil), h.docker.log...)
+		h.docker.mu.Unlock()
+		synced := false
+		for _, entry := range logCopy {
+			if entry == "sync -f" {
+				synced = true
+				break
+			}
+		}
+		if !synced {
+			t.Fatalf("expected sync -f during preemption flush, got %v", logCopy)
+		}
+	})
+}
+
+func TestBrokerPostCachesIdentityTokensAndInvalidatesOn401(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	var tokenSeq atomic.Int32
+	meta := &fakeMetadata{
+		identityTokenFn: func(_ context.Context, aud string) (string, error) {
+			n := tokenSeq.Add(1)
+			return aud + "-" + string(rune('0'+n)), nil
+		},
+	}
+	var status atomic.Int32
+	status.Store(200)
+	var httpCalls atomic.Int32
+	client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		n := httpCalls.Add(1)
+		if status.Load() == 401 && n == 3 {
+			return textResponse(401, "expired"), nil
+		}
+		return textResponse(200, "ok"), nil
+	})
+	cache := &BrokerTokenCache{}
+	deps := BrokerClientDeps{
+		GatewayID:  "b-x",
+		APIUrl:     "http://api.invalid",
+		Metadata:   meta,
+		HTTPClient: client,
+		TokenCache: cache,
+		Now:        func() time.Time { return now },
+	}
+
+	resp, err := BrokerPost(context.Background(), deps, "vm-runtime", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if tokenSeq.Load() != 2 {
+		t.Fatalf("expected 2 initial token fetches, got %d", tokenSeq.Load())
+	}
+
+	now = now.Add(30 * time.Minute)
+	resp, err = BrokerPost(context.Background(), deps, "vm-runtime", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if tokenSeq.Load() != 2 {
+		t.Fatalf("expected cached tokens reused within 45m TTL, got %d fetches", tokenSeq.Load())
+	}
+
+	status.Store(401)
+	resp, err = BrokerPost(context.Background(), deps, "vm-runtime", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("expected retry after 401 to succeed, got %d", resp.StatusCode)
+	}
+	if tokenSeq.Load() != 4 {
+		t.Fatalf("expected 401 to invalidate cache and re-fetch 2 tokens, got %d", tokenSeq.Load())
+	}
+
+	now = now.Add(46 * time.Minute)
+	resp, err = BrokerPost(context.Background(), deps, "vm-runtime", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if tokenSeq.Load() != 6 {
+		t.Fatalf("expected TTL expiry to refresh 2 tokens, got %d", tokenSeq.Load())
+	}
+}
+
+func TestConvergeOnceCachesInstanceIdentityAndSkipsDeskBeforeForcedCheckpoint(t *testing.T) {
+	clock := newAtomicClock(1_000)
+	var sigMu sync.Mutex
+	sig := HomeCheckpointSignal{}
+	h := newAgentHarness(func() (int, any) {
+		sigMu.Lock()
+		s := sig
+		sigMu.Unlock()
+		return runtimeReplyBody(homeBundleFixture(), &s)
+	}, clock, map[string]func() (int, any){
+		"/internal/fleet/configured-builder-bootstrap": func() (int, any) {
+			return 200, map[string]any{"bootstrap": map[string]any{"coachToken": "x", "desk": map[string]any{"builderName": "Bob", "agentName": "Scout", "look": map[string]any{"style": "kit", "color": "#0ea5e9"}}}}
+		},
+	}, &struct {
+		entries []string
+		dirty   bool
+		gate    bool
+	}{entries: []string{"README.md"}, dirty: true}, nil, "")
+
+	var identityCalls atomic.Int32
+	h.meta.identityFn = func(context.Context) (InstanceIdentity, error) {
+		identityCalls.Add(1)
+		return InstanceIdentity{InstanceID: "4242", InstanceName: "octogee-gw-b-x", Zone: "us-central1-a"}, nil
+	}
+
+	st, err := ConvergeOnce(context.Background(), h.d, InitialAgentState(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if identityCalls.Load() != 1 {
+		t.Fatalf("expected 1 identity call, got %d", identityCalls.Load())
+	}
+	bootCallsBefore := len(h.callsBySuffix("/internal/fleet/configured-builder-bootstrap"))
+
+	reqAt := int64(2_000)
+	sigMu.Lock()
+	sig = HomeCheckpointSignal{RequestedAt: &reqAt}
+	sigMu.Unlock()
+	if _, err := ConvergeOnce(context.Background(), h.d, st, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if identityCalls.Load() != 1 {
+		t.Fatalf("expected InstanceIdentity cached across ticks, got %d calls", identityCalls.Load())
+	}
+	if got := len(h.callsBySuffix("/internal/fleet/configured-builder-bootstrap")); got != bootCallsBefore {
+		t.Fatalf("expected SyncUserDesk skipped before forced checkpoint, bootstrap calls went from %d to %d", bootCallsBefore, got)
+	}
 }

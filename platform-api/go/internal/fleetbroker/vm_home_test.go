@@ -1,8 +1,12 @@
 package fleetbroker
 
 import (
+	"context"
+	"io"
 	"maps"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -92,5 +96,82 @@ func TestGCSUsesDeployedBucket(t *testing.T) {
 	g, err := NewGCSBlobStoreFromEnv(nil)
 	if err != nil || g.bucket != "test-bucket" {
 		t.Fatalf("GCS deployment configuration unavailable: %v", err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestGCSBlobStoreCachesSignerEmailAndDownloadsInSingleRequest(t *testing.T) {
+	var emailCalls atomic.Int32
+	var metadataCalls atomic.Int32
+	var downloadCalls atomic.Int32
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch {
+			case strings.HasSuffix(req.URL.Path, "/service-accounts/default/email"):
+				emailCalls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader("signer@example.iam.gserviceaccount.com")),
+				}, nil
+			case strings.Contains(req.URL.Path, "/o/") && req.URL.Query().Get("alt") == "media":
+				downloadCalls.Add(1)
+				hdr := http.Header{}
+				hdr.Set("X-Goog-Generation", "424242")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     hdr,
+					Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+				}, nil
+			case strings.Contains(req.URL.Path, "/o/"):
+				metadataCalls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusInternalServerError,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader("unexpected metadata call")),
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			}
+		}),
+	}
+
+	g, err := NewGCSBlobStore(GCSClientOptions{
+		Bucket:        "bkt",
+		HTTPClient:    client,
+		TokenProvider: func(context.Context) (string, error) { return "tok", nil },
+		SignBlob:      func(context.Context, string) ([]byte, error) { return []byte("sig"), nil },
+		Now:           func() time.Time { return time.Unix(1700000000, 0).UTC() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 4; i++ {
+		if _, err := g.SignedURL(t.Context(), BlobSignedURLInput{Action: "read", GCSPath: "a/b.json"}, time.Unix(1700000300, 0).UTC()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if emailCalls.Load() != 1 {
+		t.Fatalf("expected signer email cached after 1 metadata fetch, got %d", emailCalls.Load())
+	}
+
+	obj, err := g.Download(t.Context(), "customers/alice/computer-home/current.json")
+	if err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if obj == nil || string(obj.Bytes) != `{"ok":true}` || obj.Revision != "424242" {
+		t.Fatalf("unexpected Download result: %+v", obj)
+	}
+	if metadataCalls.Load() != 0 || downloadCalls.Load() != 1 {
+		t.Fatalf("expected 0 metadata calls and 1 download call, got metadata=%d download=%d", metadataCalls.Load(), downloadCalls.Load())
 	}
 }

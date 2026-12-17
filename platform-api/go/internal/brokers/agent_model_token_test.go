@@ -167,8 +167,8 @@ func TestPostgresAgentModelTokenResolution(t *testing.T) {
 	for i := 1; i <= 20; i++ {
 		now = now.Add(25 * time.Hour)
 		_, statements, _ := resolve()
-		if statements != 7 {
-			t.Fatalf("issue %d ran %d statements, want 7", i, statements)
+		if statements != 6 {
+			t.Fatalf("issue %d ran %d statements, want 6", i, statements)
 		}
 		if n := countTokens("gw1") + countTokens("gw2"); n != 1 || !pointerNamesLiveToken() {
 			t.Fatalf("after issue %d a day apart the owner holds %d tokens (pointer live %v), want 1", i, n, pointerNamesLiveToken())

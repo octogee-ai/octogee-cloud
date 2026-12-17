@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 type memBlobStore struct {
+	mu   sync.Mutex
 	data map[string][]byte
 	meta map[string]BlobMetadata
 }
@@ -41,6 +43,8 @@ func newMemBlobStore() *memBlobStore {
 }
 
 func (m *memBlobStore) Save(_ context.Context, key string, b []byte, _ string, ifGen string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if ifGen == "0" {
 		if _, exists := m.data[key]; exists {
 			return ErrBlobPreconditionFailed
@@ -52,25 +56,33 @@ func (m *memBlobStore) Save(_ context.Context, key string, b []byte, _ string, i
 }
 
 func (m *memBlobStore) Download(_ context.Context, key string) (*BlobObject, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	b, ok := m.data[key]
 	if !ok {
 		return nil, nil
 	}
-	return &BlobObject{Bytes: b, Revision: "1001"}, nil
+	return &BlobObject{Bytes: append([]byte(nil), b...), Revision: "1001"}, nil
 }
 
 func (m *memBlobStore) Move(_ context.Context, from, to string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.data[to] = m.data[from]
 	delete(m.data, from)
 	return nil
 }
 
 func (m *memBlobStore) Delete(_ context.Context, key, _ string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	delete(m.data, key)
 	return nil
 }
 
 func (m *memBlobStore) DeletePrefix(_ context.Context, prefix string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	for k := range m.data {
 		if strings.HasPrefix(k, prefix) {
 			delete(m.data, k)
@@ -80,6 +92,8 @@ func (m *memBlobStore) DeletePrefix(_ context.Context, prefix string) error {
 }
 
 func (m *memBlobStore) ListPrefix(_ context.Context, prefix string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	var out []string
 	for k := range m.data {
 		if strings.HasPrefix(k, prefix) {
@@ -90,6 +104,8 @@ func (m *memBlobStore) ListPrefix(_ context.Context, prefix string) ([]string, e
 }
 
 func (m *memBlobStore) Metadata(_ context.Context, key string) (*BlobMetadata, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	b, ok := m.data[key]
 	if !ok {
 		return nil, ErrBlobNotFound
@@ -248,6 +264,16 @@ func (s *mockFleetStore) GetFleetRegistry(_ context.Context, gwID string) (*plat
 
 func (s *mockFleetStore) ListUnrestoredScheduleTransfers(context.Context) ([]platformstate.ScheduleTransfer, error) {
 	return s.transfers, nil
+}
+
+func (s *mockFleetStore) ListUnrestoredScheduleTransfersForUID(_ context.Context, uid string) ([]platformstate.ScheduleTransfer, error) {
+	var out []platformstate.ScheduleTransfer
+	for _, t := range s.transfers {
+		if t.UID == uid {
+			out = append(out, t)
+		}
+	}
+	return out, nil
 }
 
 func (s *mockFleetStore) PatchFleetRegistry(_ context.Context, gwID string, patch map[string]any, _ string) error {
@@ -556,6 +582,10 @@ func TestFleetBrokerRoutesEndToEnd(t *testing.T) {
 }
 
 func (s *mockFleetStore) Transaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
+	return fn(s)
+}
+
+func (s *mockFleetStore) ReadTransaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
 	return fn(s)
 }
 
