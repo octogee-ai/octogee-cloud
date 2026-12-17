@@ -116,7 +116,7 @@ func TestGCSBlobStoreCachesSignerEmailAndDownloadsInSingleRequest(t *testing.T) 
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{},
-					Body:       io.NopCloser(strings.NewReader("signer@test.iam.gserviceaccount.com")),
+					Body:       io.NopCloser(strings.NewReader("signer@example.iam.gserviceaccount.com")),
 				}, nil
 			case strings.Contains(req.URL.Path, "/o/") && req.URL.Query().Get("alt") == "media":
 				downloadCalls.Add(1)
