@@ -11,6 +11,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
+	"maps"
 	"net"
 	"reflect"
 	"regexp"
@@ -511,6 +512,15 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			return err
 		}
 	}
+	phaseOp := op
+	if initial.Request.ReturnInstance != "" && phaseOp.Output["returnInstance"] == nil {
+		out := maps.Clone(phaseOp.Output)
+		if out == nil {
+			out = map[string]any{}
+		}
+		out["returnInstance"] = initial.Request.ReturnInstance
+		phaseOp.Output = out
+	}
 	sm := migration.SharedMove{VM: d.vm, VerifyRetry: func(ctx context.Context, tx *platformstate.Store, s migration.MoveState, now int64) error {
 		return verifyRepairedRetry(ctx, tx, s, src, dst, now)
 	}, ProveReplacement: func(ctx context.Context, state migration.MoveState, prior surge.SurgePod) error {
@@ -532,6 +542,8 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	}, Worker: w, Park: d.parkReturnedVM, Source: src, Target: dst, TargetGone: targetGone, CheckPair: check, Preflight: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
 		_, err := d.runStoreHandoff(ctx, in, verify, true)
 		return err
+	}, OnPhase: func(phase, status string, durationMs int64) {
+		d.recordMigrationPhase(phaseOp, normalizeSharedMovePhase(phase), status, durationMs)
 	}}
 	return sm.Run(ctx, op)
 }

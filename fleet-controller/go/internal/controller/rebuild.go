@@ -401,6 +401,7 @@ func runBoundedPhases(
 	lostErr error,
 	limitErr error,
 	stopOnCancel func(platformstate.OperationRecord) bool,
+	onPhase func(platformstate.OperationRecord, string, int64),
 ) error {
 	for range maxPhases {
 		if err := ctx.Err(); err != nil {
@@ -409,8 +410,15 @@ func runBoundedPhases(
 		if op.NextAttemptAt != nil && *op.NextAttemptAt > now().UnixMilli() {
 			return nil
 		}
+		phaseStart := now()
 		if err := step(ctx, op); err != nil {
+			if onPhase != nil {
+				onPhase(op, "failed", max(int64(0), now().Sub(phaseStart).Milliseconds()))
+			}
 			return err
+		}
+		if onPhase != nil {
+			onPhase(op, "done", max(int64(0), now().Sub(phaseStart).Milliseconds()))
 		}
 		current, err := reload(ctx, op.ID)
 		if err != nil {
@@ -441,6 +449,9 @@ func (d *deploymentReconciler) durableRebuild(ctx context.Context, op platformst
 		fmt.Errorf("%w (operation lost)", errRebuildOwner),
 		errors.New("durable rebuild step limit reached"),
 		func(cur platformstate.OperationRecord) bool { return cur.CancellationRequestedAt != nil },
+		func(cur platformstate.OperationRecord, status string, durationMs int64) {
+			d.recordMigrationPhase(cur, normalizeRebuildPhase(textField(cur.Output, "phase")), status, durationMs)
+		},
 	)
 }
 

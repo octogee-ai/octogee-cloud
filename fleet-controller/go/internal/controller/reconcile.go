@@ -83,6 +83,8 @@ type deploymentReconciler struct {
 	record                    func(context.Context, platformstate.GatewayRoot, helm.UpsertInstanceOpts, bool) error
 	cache                     *kube.FleetInformerCache
 	store                     *platformstate.Store
+	metrics                   *adminapi.MetricsRegistry
+	logger                    *servicelogger.Logger
 	now                       func() time.Time
 }
 

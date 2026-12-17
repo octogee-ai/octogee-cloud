@@ -57,6 +57,9 @@ func (d *deploymentReconciler) disklessReturn(ctx context.Context, op platformst
 		func(cur platformstate.OperationRecord) bool {
 			return cur.CancellationRequestedAt != nil && cur.CutoverCommittedAt == nil
 		},
+		func(cur platformstate.OperationRecord, status string, durationMs int64) {
+			d.recordMigrationPhase(cur, normalizeDisklessPhase(textField(cur.Output, "phase")), status, durationMs)
+		},
 	)
 }
 

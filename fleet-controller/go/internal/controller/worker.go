@@ -471,8 +471,10 @@ func executeOperations(
 
 func (d *deploymentReconciler) runOperation(ctx context.Context, op platformstate.OperationRecord) error {
 	started := d.now().UnixMilli()
+	wasTerminal := isTerminalOperationStatus(op.Status)
 	if err := d.advanceOperation(ctx, op); err != nil {
 		if errors.Is(err, errGatewayMutationBusy) {
+			d.observeMigrationAttempt(ctx, op, wasTerminal, "busy")
 			return nil
 		}
 		if op.Input["durableRebuild"] == true && op.SourceRuntimeRecovery["parkedRollback"] == nil {
@@ -494,8 +496,10 @@ func (d *deploymentReconciler) runOperation(ctx context.Context, op platformstat
 		} else if retrying {
 			err = loops.Retrying(err)
 		}
+		d.observeMigrationAttempt(ctx, op, wasTerminal, "error")
 		return fmt.Errorf("operation %s: %w", op.ID, err)
 	}
+	d.observeMigrationAttempt(ctx, op, wasTerminal, "ok")
 	if endsStreak, alive := op.NextAttemptAt != nil && repeatedFailures(op).streak > 0, livenessDue(op, d.now().UnixMilli()); endsStreak || alive {
 		patch := map[string]any{"lastProgressAt": d.now().UnixMilli()}
 		if endsStreak {
