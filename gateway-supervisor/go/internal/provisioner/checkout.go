@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/atomicfile"
@@ -207,22 +208,88 @@ func (l *LifecycleService) ensureWorkspaceCheckouts(ctx context.Context, snap *B
 	if snap.ProjectCheckoutScope != "workspace-and-projects" {
 		return nil, nil
 	}
-	var pending []string
+	type projectWork struct {
+		project BrokerProjectRestore
+		skipped bool
+	}
+	var eligible []projectWork
+	var runnableIndices []int
 	for _, p := range snap.Projects {
 		if p.CheckoutEnabled != nil && !*p.CheckoutEnabled || p.ProvisioningState != "" && p.ProvisioningState != "active" {
 			continue
 		}
+		idx := len(eligible)
 		if p.GiteaRepoName == "" && (p.RepoSource == nil || p.RepoSource.Provider != "github") {
-			l.Log(fmt.Sprintf("[restore:%s/%s] ✖ project checkout skipped — no Gitea repo and no GitHub repoSource", slug, p.ProjectSlug))
-			pending = append(pending, p.ProjectSlug)
+			eligible = append(eligible, projectWork{project: p, skipped: true})
 			continue
 		}
-		if err := l.ensureProjectCheckout(ctx, slug, dir, p); err != nil {
+		eligible = append(eligible, projectWork{project: p})
+		runnableIndices = append(runnableIndices, idx)
+	}
+	if len(eligible) == 0 {
+		return nil, nil
+	}
+	errs := make([]error, len(eligible))
+	var logMu sync.Mutex
+	logFn := func(line string) {
+		if l.Log == nil {
+			return
+		}
+		logMu.Lock()
+		defer logMu.Unlock()
+		l.Log(line)
+	}
+	if len(runnableIndices) == 1 {
+		idx := runnableIndices[0]
+		if err := l.ensureProjectCheckoutWithLog(ctx, slug, dir, eligible[idx].project, logFn); err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			l.Log(fmt.Sprintf("[restore:%s/%s] ⚠ project clone failed (non-fatal): %v", slug, p.ProjectSlug, err))
-			pending = append(pending, p.ProjectSlug)
+			errs[idx] = err
+		}
+	} else if len(runnableIndices) > 1 {
+		workCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		jobs := make(chan int, len(runnableIndices))
+		for _, idx := range runnableIndices {
+			jobs <- idx
+		}
+		close(jobs)
+		workers := min(len(runnableIndices), workspaceGitConcurrency)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					if workCtx.Err() != nil {
+						return
+					}
+					if err := l.ensureProjectCheckoutWithLog(workCtx, slug, dir, eligible[idx].project, logFn); err != nil {
+						if ctx.Err() != nil {
+							cancel()
+							return
+						}
+						errs[idx] = err
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	var pending []string
+	for i, item := range eligible {
+		if item.skipped {
+			logFn(fmt.Sprintf("[restore:%s/%s] ✖ project checkout skipped — no Gitea repo and no GitHub repoSource", slug, item.project.ProjectSlug))
+			pending = append(pending, item.project.ProjectSlug)
+			continue
+		}
+		if errs[i] != nil {
+			logFn(fmt.Sprintf("[restore:%s/%s] ⚠ project clone failed (non-fatal): %v", slug, item.project.ProjectSlug, errs[i]))
+			pending = append(pending, item.project.ProjectSlug)
 		}
 	}
 	slices.Sort(pending)
@@ -230,10 +297,14 @@ func (l *LifecycleService) ensureWorkspaceCheckouts(ctx context.Context, snap *B
 }
 
 func (l *LifecycleService) ensureProjectCheckout(ctx context.Context, slug, dir string, p BrokerProjectRestore) error {
+	return l.ensureProjectCheckoutWithLog(ctx, slug, dir, p, l.Log)
+}
+
+func (l *LifecycleService) ensureProjectCheckoutWithLog(ctx context.Context, slug, dir string, p BrokerProjectRestore, logFn func(string)) error {
 	if !identity.IsValidProjectID(p.ProjectSlug) {
 		return errors.New("invalid project slug")
 	}
-	if err := l.ensureCheckout(ctx, slug, filepath.Join(dir, "projects", p.ProjectSlug), p); err != nil {
+	if err := l.ensureCheckoutWithLog(ctx, slug, filepath.Join(dir, "projects", p.ProjectSlug), p, logFn); err != nil {
 		return fmt.Errorf("checkout: %w", err)
 	}
 	if !l.Isolated {
@@ -353,6 +424,10 @@ func (l *LifecycleService) quarantineGitEntry(slug, target, path string) error {
 }
 
 func (l *LifecycleService) setCheckoutAside(slug, project, dir, reason string) error {
+	return l.setCheckoutAsideWithLog(slug, project, dir, reason, l.Log)
+}
+
+func (l *LifecycleService) setCheckoutAsideWithLog(slug, project, dir, reason string, logFn func(string)) error {
 	if _, err := os.Lstat(dir); os.IsNotExist(err) {
 		return nil
 	} else if err != nil {
@@ -368,13 +443,17 @@ func (l *LifecycleService) setCheckoutAside(slug, project, dir, reason string) e
 	if err := os.Rename(dir, dest); err != nil {
 		return err
 	}
-	if l.Log != nil {
-		l.Log(fmt.Sprintf("⚠ [git] %s; set aside at %s", reason, dest))
+	if logFn != nil {
+		logFn(fmt.Sprintf("⚠ [git] %s; set aside at %s", reason, dest))
 	}
 	return nil
 }
 
 func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string, p BrokerProjectRestore) error {
+	return l.ensureCheckoutWithLog(ctx, slug, dir, p, l.Log)
+}
+
+func (l *LifecycleService) ensureCheckoutWithLog(ctx context.Context, slug, dir string, p BrokerProjectRestore, logFn func(string)) error {
 	target := l.metadataPath(slug, p.ProjectSlug)
 	repo := p.GiteaRepoName
 	github := p.RepoSource != nil && p.RepoSource.Provider == "github"
@@ -431,11 +510,11 @@ func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string,
 			reason = fmt.Sprintf("%s/%s: %v", slug, p.ProjectSlug, err)
 		}
 		if reason != "" {
-			if err := l.switchGithubCheckout(ctx, slug, p.ProjectSlug, dir, target, remote, []byte(receipt), reason); err != nil {
+			if err := l.switchGithubCheckout(ctx, slug, p.ProjectSlug, dir, target, remote, []byte(receipt), reason, logFn); err != nil {
 				return fmt.Errorf("%w: %s: %v", errCheckoutSourceChanged, reason, err)
 			}
-			if l.Log != nil {
-				l.Log(fmt.Sprintf("[git] Switched %s/%s to %s", slug, p.ProjectSlug, source))
+			if logFn != nil {
+				logFn(fmt.Sprintf("[git] Switched %s/%s to %s", slug, p.ProjectSlug, source))
 			}
 			return nil
 		}
@@ -473,8 +552,8 @@ func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string,
 		if err := l.switchCheckout(ctx, slug, p.ProjectSlug, dir, target, remote, []byte(receipt), checkpoint, token); err != nil {
 			return fmt.Errorf("%w from %s: %v", errCheckoutSourceChanged, switchFrom, err)
 		}
-		if l.Log != nil {
-			l.Log(fmt.Sprintf("[git] Switched %s/%s to %s", slug, p.ProjectSlug, source))
+		if logFn != nil {
+			logFn(fmt.Sprintf("[git] Switched %s/%s to %s", slug, p.ProjectSlug, source))
 		}
 		return nil
 	}
@@ -500,7 +579,7 @@ func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string,
 			}
 		}
 		if reason != "" {
-			if err := l.setCheckoutAside(slug, p.ProjectSlug, dir, reason); err != nil {
+			if err := l.setCheckoutAsideWithLog(slug, p.ProjectSlug, dir, reason, logFn); err != nil {
 				return err
 			}
 		}
@@ -516,7 +595,7 @@ func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string,
 		}
 	}
 	if github && checkpoint == nil {
-		if err := l.cloneAndAdoptGithub(ctx, slug, p.ProjectSlug, dir, target, remote, []byte(receipt)); err != nil {
+		if err := l.cloneAndAdoptGithub(ctx, slug, p.ProjectSlug, dir, target, remote, []byte(receipt), logFn); err != nil {
 			return err
 		}
 	} else if err := l.cloneGitea(ctx, slug, dir, target, remote, []byte(receipt), checkpoint, token, heal); err != nil {
@@ -626,7 +705,7 @@ func (l *LifecycleService) adoptGithubCheckoutLeased(slug, dir, target, remote s
 	return atomicfile.ReplaceFileAtomically(local, []byte("gitdir: "+target+"\n"), 0444)
 }
 
-func (l *LifecycleService) switchGithubCheckout(ctx context.Context, slug, project, dir, target, remote string, receipt []byte, reason string) error {
+func (l *LifecycleService) switchGithubCheckout(ctx context.Context, slug, project, dir, target, remote string, receipt []byte, reason string, logFn func(string)) error {
 	if !l.Isolated || l.BuilderSlug != slug {
 		return errors.New("GitHub checkout requires the configured owner")
 	}
@@ -643,16 +722,16 @@ func (l *LifecycleService) switchGithubCheckout(ctx context.Context, slug, proje
 		}
 	}
 	if err == nil {
-		err = l.setCheckoutAside(slug, project, dir, reason)
+		err = l.setCheckoutAsideWithLog(slug, project, dir, reason, logFn)
 	}
 	lease.Release()
 	if err != nil {
 		return err
 	}
-	return l.cloneAndAdoptGithub(ctx, slug, project, dir, target, remote, receipt)
+	return l.cloneAndAdoptGithub(ctx, slug, project, dir, target, remote, receipt, logFn)
 }
 
-func (l *LifecycleService) cloneAndAdoptGithub(ctx context.Context, slug, project, dir, target, remote string, receipt []byte) error {
+func (l *LifecycleService) cloneAndAdoptGithub(ctx context.Context, slug, project, dir, target, remote string, receipt []byte, logFn func(string)) error {
 	if err := l.cloneGithub(ctx, slug, project, dir); err != nil {
 		return err
 	}
@@ -662,7 +741,7 @@ func (l *LifecycleService) cloneAndAdoptGithub(ctx context.Context, slug, projec
 	err := l.adoptGithubCheckout(slug, dir, target, remote, receipt)
 	if errors.Is(err, errUnadoptable) {
 		reason := fmt.Sprintf("%s/%s: brokered clone %v", slug, project, err)
-		if aside := l.setCheckoutAside(slug, project, dir, reason); aside != nil {
+		if aside := l.setCheckoutAsideWithLog(slug, project, dir, reason, logFn); aside != nil {
 			return errors.Join(fmt.Errorf("%w: %v", errCheckoutNotAdopted, err), aside)
 		}
 		return fmt.Errorf("%w: %v", errCheckoutNotAdopted, err)

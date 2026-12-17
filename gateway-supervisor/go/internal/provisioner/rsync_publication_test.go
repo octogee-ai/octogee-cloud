@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/agentruntimedirs"
@@ -304,5 +305,125 @@ func TestSharedPublicationRecovery(t *testing.T) {
 				t.Fatal(pending, err)
 			}
 		})
+	}
+}
+
+func TestPublicationDeduplicatesTreeDigestAndDetectsTampering(t *testing.T) {
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(base, rel, body string) {
+		t.Helper()
+		file := filepath.Join(base, rel)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const work = "customers/alice/data"
+	const git = "git-metadata/alice/HEAD"
+	const agentRel = "agents/octogee-alice-coach"
+	write(root, work, "retained-workspace")
+	write(root, git, "retained-git")
+	write(root, agentRel+"/agent/data", "retired-agent")
+
+	retained, err := checkoutTrees(ctx, root, root, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentKey, err := dirKey(root, filepath.Join(root, agentRel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentDigest, err := treeDigest(ctx, root, filepath.Join(root, agentRel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	landing, err := os.MkdirTemp(root, ".migration-landing-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(landing, work, "final-workspace")
+	write(landing, git, "final-git")
+	write(landing, agentRel+"/agent/data", "final-agent")
+
+	slot, err := publicationFile(root, "alice", "publishing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(slot), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(slot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(landing, filepath.Join(slot, "incoming")); err != nil {
+		t.Fatal(err)
+	}
+	afterGit, _ := dirKey(root, filepath.Join(slot, "incoming", "git-metadata/alice"))
+	afterWork, _ := dirKey(root, filepath.Join(slot, "incoming", "customers/alice"))
+	afterAgent, _ := dirKey(root, filepath.Join(slot, "incoming", agentRel))
+
+	tx := &publication{
+		stageReceipt: stageReceipt{
+			Retained: &retained,
+			Custody:  sourcetransferstage.IdentityCustody{MigrationID: "mig-cache", GatewayID: "builder", UID: "u1", PodUID: "pod"},
+			Slug:     "alice",
+			Phase:    "files",
+			Moves: []publishMove{
+				{Relative: "git-metadata/alice", Before: retained.Git.Key, After: afterGit},
+				{Relative: "customers/alice", Before: retained.Workspace.Key, After: afterWork},
+				{Relative: agentRel, Before: agentKey, After: afterAgent, RetainedDigest: agentDigest},
+			},
+		},
+		root:      root,
+		dir:       slot,
+		current:   func(ctx context.Context) error { return ctx.Err() },
+		prelaunch: true,
+	}
+
+	var digestCalls atomic.Int64
+	prevHook := treeDigestCountHook
+	treeDigestCountHook = func(string) { digestCalls.Add(1) }
+	t.Cleanup(func() { treeDigestCountHook = prevHook })
+
+	if err := tx.checkRetained(ctx, tx.root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.treeDigest(ctx, filepath.Join(tx.root, agentRel)); err != nil {
+		t.Fatal(err)
+	}
+	if got := digestCalls.Load(); got != 3 {
+		t.Fatalf("initial verification expected 3 treeDigest passes, got %d", got)
+	}
+	if err := tx.install(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.checkPreviousAgents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.checkPreviousAgents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.mark("mounted"); err != nil {
+		t.Fatal(err)
+	}
+	if got := digestCalls.Load(); got != 3 {
+		t.Fatalf("unchanged previous trees should reuse cached digests across install and checks, got %d full passes", got)
+	}
+
+	write(filepath.Join(tx.dir, "previous"), work, "tampered-workspace")
+	if err := tx.checkPreviousAgents(ctx); err == nil {
+		t.Fatal("cached digest missed tampered file in previous workspace")
+	}
+	if err := tx.finishFiles(ctx); err == nil {
+		t.Fatal("finishFiles missed tampered file in previous workspace")
+	}
+	if digestCalls.Load() <= 3 {
+		t.Fatal("expected tampering to invalidate cache and re-hash")
 	}
 }

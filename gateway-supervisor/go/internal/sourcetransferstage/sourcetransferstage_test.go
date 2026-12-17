@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -254,6 +255,38 @@ func TestActivationExportRefusesUnconvergedAppliedFingerprints(t *testing.T) {
 		_, err := exportActivationManifestWithSecret(filepath.Join(root, "openclaw.json"), root, "alice")
 		if err == nil || !strings.Contains(err.Error(), "converge it before migration") {
 			t.Fatalf("%q: %v", fp, err)
+		}
+	}
+}
+
+func TestRsyncTransferOptionsForBasisAndLocalCopy(t *testing.T) {
+	withBasis := RsyncTransferOptionsForBasis("final", true)
+	if !slices.Contains(withBasis, "--delete-delay") || !slices.Contains(withBasis, "--checksum") {
+		t.Fatalf("final with basis must keep --delete-delay and --checksum: %v", withBasis)
+	}
+	for _, opts := range [][]string{
+		RsyncTransferOptionsForBasis("final", false),
+		RsyncTransferOptions("final-no-basis"),
+	} {
+		if !slices.Contains(opts, "--delete-delay") {
+			t.Fatalf("final without basis must keep --delete-delay: %v", opts)
+		}
+		if slices.Contains(opts, "--checksum") {
+			t.Fatalf("final without basis must omit --checksum: %v", opts)
+		}
+	}
+	local := RsyncLocalCopyOptions()
+	if !slices.Contains(local, "--whole-file") {
+		t.Fatalf("local copy options must include --whole-file: %v", local)
+	}
+	for _, forbidden := range []string{"--compress", "--compress-choice=zstd", "--checksum", "--checksum-choice=xxh128"} {
+		if slices.Contains(local, forbidden) {
+			t.Fatalf("local copy options must omit %s: %v", forbidden, local)
+		}
+	}
+	for _, required := range []string{"-a", "--relative", "--ignore-missing-args", "--exclude=" + agentStoreBasename} {
+		if !slices.Contains(local, required) {
+			t.Fatalf("local copy options missing %s: %v", required, local)
 		}
 	}
 }

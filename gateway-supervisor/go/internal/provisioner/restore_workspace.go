@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/atomicfile"
@@ -20,6 +21,10 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/octoproject"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacegit"
 )
+
+const workspaceGitConcurrency = 4
+
+var restoreVerifyIndexHook func(workTree string)
 
 var errRestoreScope = errors.New("workspace restore requires a canonical acknowledged checkout")
 var errRestoreDrift = errors.New("workspace restore branch is not clean or no longer at the acknowledged commit")
@@ -61,11 +66,23 @@ func (l *LifecycleService) restoreCommittedWorkspace(ctx context.Context, snap *
 		return errRestoreScope
 	}
 	mounted := slices.Contains(l.Runtime.MountedUsers(), snap.Slug)
+	var checkMu sync.Mutex
 	check := func() error {
+		checkMu.Lock()
+		defer checkMu.Unlock()
 		if slices.Contains(l.Runtime.MountedUsers(), snap.Slug) != mounted {
 			return errRestoreDrift
 		}
 		return assertCurrent()
+	}
+	var logMu sync.Mutex
+	logFn := func(line string) {
+		if l.Log == nil {
+			return
+		}
+		logMu.Lock()
+		defer logMu.Unlock()
+		l.Log(line)
 	}
 	if err := check(); err != nil {
 		return err
@@ -85,18 +102,90 @@ func (l *LifecycleService) restoreCommittedWorkspace(ctx context.Context, snap *
 			return &pendingProjectClonesError{projects: pending}
 		}
 	}
-	for _, repo := range slices.Sorted(maps.Keys(projects)) {
+	repos := slices.Sorted(maps.Keys(projects))
+	var projectRepos []string
+	for _, repo := range repos {
+		if repo == "workspace" {
+			if err := check(); err != nil {
+				return err
+			}
+			if err := l.restoreCheckoutWithLog(ctx, snap.Slug, projects[repo], repo, commits[repo], mounted, check, logFn); err != nil {
+				return err
+			}
+			continue
+		}
+		projectRepos = append(projectRepos, repo)
+	}
+	if len(projectRepos) == 1 {
+		repo := projectRepos[0]
 		if err := check(); err != nil {
 			return err
 		}
-		if err := l.restoreCheckout(ctx, snap.Slug, projects[repo], repo, commits[repo], mounted, check); err != nil {
+		if err := l.restoreCheckoutWithLog(ctx, snap.Slug, projects[repo], repo, commits[repo], mounted, check, logFn); err != nil {
+			return err
+		}
+	} else if len(projectRepos) > 1 {
+		workCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		errs := make([]error, len(projectRepos))
+		jobs := make(chan int, len(projectRepos))
+		for i := range projectRepos {
+			jobs <- i
+		}
+		close(jobs)
+		workers := min(len(projectRepos), workspaceGitConcurrency)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					if workCtx.Err() != nil {
+						return
+					}
+					if err := check(); err != nil {
+						errs[i] = err
+						cancel()
+						return
+					}
+					repo := projectRepos[i]
+					if err := l.restoreCheckoutWithLog(workCtx, snap.Slug, projects[repo], repo, commits[repo], mounted, check, logFn); err != nil {
+						errs[i] = err
+						cancel()
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if err := firstWorkerError(ctx, errs); err != nil {
 			return err
 		}
 	}
 	return check()
 }
 
+func firstWorkerError(parentCtx context.Context, errs []error) error {
+	var first error
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		if first == nil {
+			first = err
+		}
+		if parentCtx.Err() == nil && !errors.Is(err, context.Canceled) {
+			return err
+		}
+	}
+	return first
+}
+
 func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, repo, commit string, mounted bool, check func() error) error {
+	return l.restoreCheckoutWithLog(ctx, slug, project, repo, commit, mounted, check, l.Log)
+}
+
+func (l *LifecycleService) restoreCheckoutWithLog(ctx context.Context, slug, project, repo, commit string, mounted bool, check func() error, logFn func(string)) error {
 	dir := filepath.Join(l.CustomersDir, slug)
 	if project != "" {
 		dir = filepath.Join(dir, "projects", project)
@@ -144,9 +233,14 @@ func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, r
 	env := []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_REPLACE_OBJECTS=1"}
 	guard := workspacegit.Checkout{MetadataRoot: filepath.Join(l.OpenClawDir, "git-metadata"), GitDir: metadata, WorkTree: dir, Remote: remote, Branch: branch}
 	verify := func(ctx context.Context) error {
+		if hook := restoreVerifyIndexHook; hook != nil {
+			hook(dir)
+		}
 		untracked, err := guard.VerifyAndRepairIndex(ctx, env)
 		for _, path := range untracked {
-			l.Log(fmt.Sprintf("[restore] removed nested repository %s from the index of %s", path, dir))
+			if logFn != nil {
+				logFn(fmt.Sprintf("[restore] removed nested repository %s from the index of %s", path, dir))
+			}
 		}
 		return err
 	}
@@ -156,9 +250,6 @@ func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, r
 	runAt := func(index string, args ...string) (string, error) {
 		bounded, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
-		if err := verify(bounded); err != nil {
-			return "", err
-		}
 		cmd := exec.CommandContext(bounded, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.symlinks=false", "--git-dir=" + metadata, "--work-tree=" + dir}, args...)...)
 		cmd.Dir = dir
 		cmd.Env = env
@@ -181,7 +272,7 @@ func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, r
 			return errRestoreDrift
 		}
 		if project == "" && !matches("", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD", commit, "--", MigratingInPinFile, MountedMarkerFile) {
-			if err := retireMarkersAndAdvance(dir, metadata, commit, clean(), runAt, check); err != nil {
+			if err := retireMarkersAndAdvance(dir, metadata, commit, clean(), runAt, check, func() error { return verify(ctx) }); err != nil {
 				return err
 			}
 		} else {
@@ -193,6 +284,9 @@ func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, r
 			}
 			if _, err := run("checkout", "--no-overwrite-ignore", "-B", branch, commit); err != nil {
 				return errRestoreDrift
+			}
+			if err := verify(ctx); err != nil {
+				return err
 			}
 		}
 		if !matches(commit, "rev-parse", "HEAD") {
@@ -232,7 +326,7 @@ func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, r
 // Build a marker-free comparison tree in a temporary index. The two-tree
 // update then sees no change to the live paths, while retaining Git's
 // conflict checks for every other path. Retire only the index entries.
-func retireMarkersAndAdvance(dir, metadata, commit string, clean bool, runAt func(string, ...string) (string, error), check func() error) error {
+func retireMarkersAndAdvance(dir, metadata, commit string, clean bool, runAt func(string, ...string) (string, error), check func() error, verify func() error) error {
 	run := func(args ...string) (string, error) { return runAt("", args...) }
 	head, err := run("rev-parse", "HEAD")
 	if err != nil {
@@ -319,6 +413,11 @@ func retireMarkersAndAdvance(dir, metadata, commit string, clean bool, runAt fun
 		}
 		if _, err := run("read-tree", "-m", "-u", base, commit); err != nil {
 			return errRestoreDrift
+		}
+		if verify != nil {
+			if err := verify(); err != nil {
+				return err
+			}
 		}
 	} else if data, err := os.ReadFile(receipt); err != nil || string(data) != expected {
 		return errRestoreDrift

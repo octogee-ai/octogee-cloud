@@ -1131,12 +1131,33 @@ func deferredProjectPlaceholderPaths(stateDir, slug string) ([]string, error) {
 
 // RsyncTransferOptions returns fixed flags shared by the native and staged senders.
 func RsyncTransferOptions(mode string) []string {
+	if mode == "final-no-basis" {
+		return RsyncTransferOptionsForBasis("final", false)
+	}
+	return RsyncTransferOptionsForBasis(mode, mode == "final")
+}
+
+func RsyncTransferOptionsForBasis(mode string, hasBasis bool) []string {
 	args := []string{"-a", "--relative"}
 	if mode == "final" {
-		args = append(args, "--delete-delay", "--checksum")
+		args = append(args, "--delete-delay")
+		if hasBasis {
+			args = append(args, "--checksum")
+		}
 	}
 	args = append(args, "--ignore-missing-args", "--compress", "--compress-choice=zstd", "--checksum-choice=xxh128")
-	args = append(args, "--exclude="+agentStoreBasename, "--exclude="+agentStoreBasename+"-*")
+	args = append(args, rsyncExcludeFilterArgs()...)
+	return args
+}
+
+func RsyncLocalCopyOptions() []string {
+	args := []string{"-a", "--relative", "--whole-file", "--ignore-missing-args"}
+	args = append(args, rsyncExcludeFilterArgs()...)
+	return args
+}
+
+func rsyncExcludeFilterArgs() []string {
+	args := []string{"--exclude=" + agentStoreBasename, "--exclude=" + agentStoreBasename + "-*"}
 	args = append(args, codexStoreExcludeArgs...)
 	args = append(args, codexTempExcludeArgs...)
 	args = append(args, sqliteCarryExcludeArgs...)

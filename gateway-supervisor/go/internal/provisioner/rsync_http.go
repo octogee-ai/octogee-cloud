@@ -26,6 +26,7 @@ type transferRequest struct {
 type rsyncImportSession struct {
 	transferScope
 	attemptID, dir, stage string
+	basisSeeded           bool
 	listener              *transferListener
 	finalClaim            *transferClaim
 	surge                 *configuredSurge
@@ -203,7 +204,7 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 		return
 	}
 	l := m.receiving.listener
-	writeJSON(w, 200, map[string]any{"migrationId": p.migration, "slug": p.slug, "imported": true, "module": "state", "certificatePem": l.cert, "host": l.addr.Addr().String(), "port": l.addr.Port()})
+	writeJSON(w, 200, map[string]any{"migrationId": p.migration, "slug": p.slug, "imported": true, "module": "state", "certificatePem": l.cert, "host": l.addr.Addr().String(), "port": l.addr.Port(), "basisSeeded": m.receiving.basisSeeded})
 }
 
 func (m *MigrationHTTPState) startReceive(p transferRequest, bind netip.AddrPort, source netip.Addr) error {
@@ -216,12 +217,24 @@ func (m *MigrationHTTPState) startReceive(p transferRequest, bind netip.AddrPort
 		_ = os.RemoveAll(tmp)
 		return err
 	}
+	basisSeeded := false
+	if p.mode == "final" && !m.configuredSurgeRequest(p) {
+		if m.seedFinalStage(p.transferScope, stage) {
+			basisSeeded = true
+		} else {
+			_ = os.RemoveAll(stage)
+			if err = os.Mkdir(stage, 0700); err != nil {
+				_ = os.RemoveAll(tmp)
+				return err
+			}
+		}
+	}
 	listener, err := openTransfer(tmp, stage, bind, source, p.credentials())
 	if err != nil {
 		_ = os.RemoveAll(tmp)
 		return err
 	}
-	session := &rsyncImportSession{transferScope: p.transferScope, attemptID: p.attemptID, dir: tmp, stage: stage, listener: listener}
+	session := &rsyncImportSession{transferScope: p.transferScope, attemptID: p.attemptID, dir: tmp, stage: stage, basisSeeded: basisSeeded, listener: listener}
 	m.receiving = session
 	session.cleanup = time.AfterFunc(migrationTransferTimeout+time.Minute, func() {
 		m.transferMu.Lock()

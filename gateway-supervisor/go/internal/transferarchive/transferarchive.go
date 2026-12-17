@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -20,7 +21,18 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-const CopyBufferSize = 32 * 1024
+const CopyBufferSize = 256 * 1024
+
+func zstdConcurrency() int {
+	n := runtime.GOMAXPROCS(0)
+	if n < 1 {
+		return 1
+	}
+	if n > 4 {
+		return 4
+	}
+	return n
+}
 
 type Source struct {
 	Cwd  string
@@ -163,7 +175,7 @@ func Export(ctx context.Context, w io.Writer, opts ExportOptions) (ExportStats, 
 
 	digest := sha256.New()
 	cw := &countingWriter{w: io.MultiWriter(w, digest)}
-	zw, err := zstd.NewWriter(cw, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+	zw, err := zstd.NewWriter(cw, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(zstdConcurrency()))
 	if err != nil {
 		return ExportStats{}, err
 	}
@@ -302,11 +314,14 @@ type dirMeta struct {
 	modTime time.Time
 }
 
-func ensureSafeParentDirs(realDest, rel string) (string, error) {
+func ensureSafeParentDirs(realDest, rel string, seenDirs map[string]struct{}) (string, error) {
 	parts := strings.Split(rel, "/")
 	cur := realDest
 	for _, part := range parts[:len(parts)-1] {
 		cur = filepath.Join(cur, part)
+		if _, ok := seenDirs[cur]; ok {
+			continue
+		}
 		info, err := os.Lstat(cur)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
@@ -323,6 +338,7 @@ func ensureSafeParentDirs(realDest, rel string) (string, error) {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return "", fmt.Errorf("archive target parent is not a real directory: %s", cur)
 		}
+		seenDirs[cur] = struct{}{}
 	}
 	return filepath.Join(cur, parts[len(parts)-1]), nil
 }
@@ -348,7 +364,7 @@ func Restore(ctx context.Context, r io.Reader, opts RestoreOptions) (RestoreStat
 
 	digest := sha256.New()
 	cr := &countingReader{r: io.TeeReader(r, digest)}
-	zw, err := zstd.NewReader(cr, zstd.WithDecoderConcurrency(1))
+	zw, err := zstd.NewReader(cr, zstd.WithDecoderConcurrency(zstdConcurrency()))
 	if err != nil {
 		return RestoreStats{}, err
 	}
@@ -358,6 +374,7 @@ func Restore(ctx context.Context, r io.Reader, opts RestoreOptions) (RestoreStat
 	buf := make([]byte, CopyBufferSize)
 	var stats RestoreStats
 	var dirs []dirMeta
+	seenDirs := map[string]struct{}{realDest: {}}
 	entries := 0
 
 	for {
@@ -388,7 +405,7 @@ func Restore(ctx context.Context, r io.Reader, opts RestoreOptions) (RestoreStat
 		if err != nil {
 			return RestoreStats{}, err
 		}
-		target, err := ensureSafeParentDirs(realDest, cleaned)
+		target, err := ensureSafeParentDirs(realDest, cleaned, seenDirs)
 		if err != nil {
 			return RestoreStats{}, err
 		}
@@ -409,6 +426,7 @@ func Restore(ctx context.Context, r io.Reader, opts RestoreOptions) (RestoreStat
 			} else {
 				return RestoreStats{}, err
 			}
+			seenDirs[target] = struct{}{}
 			dirs = append(dirs, dirMeta{
 				absPath: target,
 				mode:    fs.FileMode(hdr.Mode) & 0o777,
