@@ -5,6 +5,7 @@ const PROVIDER_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const CREDENTIAL_NAME = /^[a-z][a-z0-9_]{0,62}$/;
 const WORKER_PROVIDER_ID = /^[a-z0-9][a-z0-9_-]*$/;
 const WORKER_AGENT_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const WORKER_PROFILE_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const WORKER_DEVICE_ID = /^[a-f0-9]{64}$/;
 const WORKER_CREDENTIAL_ENV =
   /^(?!NODE_|OPENCLAW_|OPENSHELL_|PATH$|HOME$|TMPDIR$|TMP$|TEMP$|LANG$|TZ$)[A-Z][A-Z0-9_]*$/;
@@ -151,9 +152,17 @@ function assertNoWhitespaceToken(value, label) {
   return text;
 }
 
+function stripTrailingSlashes(value) {
+  let end = value.length;
+  while (end > 1 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
 function assertManagedRemotePath(value, label) {
   const raw = assertAbsolutePath(value, label);
-  const normalized = path.posix.normalize(raw);
+  const normalized = stripTrailingSlashes(path.posix.normalize(raw));
   if (!MANAGED_REMOTE_PATH.test(raw) || !MANAGED_REMOTE_PATH.test(normalized)) {
     throw new Error(`${label} must stay under /sandbox or /agent.`);
   }
@@ -586,28 +595,31 @@ function resolveWorkerAgentWorkspace(env, stateDir) {
   );
   if (
     normalized !== remoteRoot ||
-    remoteRoot === "/sandbox" ||
-    remoteRoot === "/agent" ||
+    normalized === "/sandbox" ||
+    normalized === "/agent" ||
     FORBIDDEN_WORKSPACE_CHARS.some(ch => remoteRoot.includes(ch))
   ) {
     throw new Error(
       "worker.agentWorkspace.remoteRoot must be a normalized directory strictly below /sandbox or /agent without glob characters.",
     );
   }
+  const canonicalStateDir = stripTrailingSlashes(path.posix.normalize(stateDir));
   if (
-    remoteRoot === stateDir ||
-    remoteRoot.startsWith(`${stateDir}/`) ||
-    stateDir.startsWith(`${remoteRoot}/`)
+    normalized === canonicalStateDir ||
+    normalized.startsWith(`${canonicalStateDir}/`) ||
+    canonicalStateDir.startsWith(`${normalized}/`)
   ) {
     throw new Error("worker.agentWorkspace.remoteRoot must not overlap worker.stateDir.");
   }
-  return { agentId, remoteRoot };
+  return { agentId, remoteRoot: normalized };
 }
 
 function validateWorkerProfileName(name) {
   const profileName = assertNoWhitespaceToken(name, "OCTOGEE_OPENSHELL_WORKER_PROFILE");
-  if (FORBIDDEN_PROFILE_NAMES.has(profileName)) {
-    throw new Error(`Invalid worker profile name "${profileName}".`);
+  if (FORBIDDEN_PROFILE_NAMES.has(profileName) || !WORKER_PROFILE_NAME.test(profileName)) {
+    throw new Error(
+      `Invalid worker profile name "${profileName}". Use 1-64 alphanumeric characters, dots, underscores, or hyphens.`,
+    );
   }
   return profileName;
 }

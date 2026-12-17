@@ -430,4 +430,67 @@ test("renderOpenShellWorkerSetupCommands emits exact OpenClaw CLI commands and b
     () => renderOpenShellWorkerSetupCommands({ targetFile: "/private/target; rm -rf /" }),
     /whitespace or shell metacharacters/,
   );
+
+  const badProfiles = [
+    "native;id",
+    "$(whoami)",
+    "foo`id`",
+    "foo|bar",
+    "foo'bar",
+    "-flag",
+    "constructor",
+    "p".repeat(65),
+  ];
+  for (const workerProfile of badProfiles) {
+    assert.throws(
+      () => renderOpenShellWorkerSetupCommands({ workerProfile }),
+      /Invalid worker profile name/,
+    );
+    assert.throws(
+      () => openshellWorkerConfig({ ...WORKER_BASE_ENV, OCTOGEE_OPENSHELL_WORKER_PROFILE: workerProfile }),
+      /Invalid worker profile name/,
+    );
+  }
+});
+
+test("openshellWorkerConfig blocks trailing-slash bypass in stateDir and remoteRoot overlap", () => {
+  const overlapCases = [
+    ["/sandbox/.openclaw-node/", "/sandbox/.openclaw-node/sub"],
+    ["/sandbox/.openclaw-node/", "/sandbox/.openclaw-node"],
+    ["/sandbox/sub/node/", "/sandbox/sub"],
+    ["/sandbox/.openclaw-node///", "/sandbox/.openclaw-node/nested"],
+  ];
+  for (const [stateDir, remoteRoot] of overlapCases) {
+    assert.throws(
+      () =>
+        openshellWorkerConfig({
+          ...WORKER_BASE_ENV,
+          OCTOGEE_OPENSHELL_WORKER_STATE_DIR: stateDir,
+          OCTOGEE_OPENSHELL_WORKER_AGENT_ID: "assistant",
+          OCTOGEE_OPENSHELL_WORKER_AGENT_REMOTE_ROOT: remoteRoot,
+        }),
+      /must not overlap worker\.stateDir/,
+    );
+  }
+
+  for (const trailingRoot of ["/agent/assistant/", "/agent/", "/sandbox/"]) {
+    assert.throws(
+      () =>
+        openshellWorkerConfig({
+          ...WORKER_BASE_ENV,
+          OCTOGEE_OPENSHELL_WORKER_AGENT_ID: "assistant",
+          OCTOGEE_OPENSHELL_WORKER_AGENT_REMOTE_ROOT: trailingRoot,
+        }),
+      /remoteRoot must be a normalized directory/,
+    );
+  }
+
+  const canonical = openshellWorkerConfig({
+    ...WORKER_BASE_ENV,
+    OCTOGEE_OPENSHELL_WORKER_STATE_DIR: "/sandbox/.openclaw-node/",
+    OCTOGEE_OPENSHELL_WORKER_AGENT_ID: "assistant",
+    OCTOGEE_OPENSHELL_WORKER_AGENT_REMOTE_ROOT: "/agent/assistant",
+  });
+  assert.equal(canonical.pluginEntry.config.worker.stateDir, "/sandbox/.openclaw-node");
+  assert.equal(canonical.pluginEntry.config.worker.agentWorkspace.remoteRoot, "/agent/assistant");
 });
