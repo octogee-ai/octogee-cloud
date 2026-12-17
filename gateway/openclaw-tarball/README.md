@@ -339,6 +339,45 @@ once the workflow qualifies it.
 
 ## Current Gateway overlay
 
+### December 17 second refresh
+
+The [second overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261217-pm)
+ends at `5fff6050c8995bc660ae88bf6d75570cf2f41a1d`. It uses the same
+OpenClaw 2026.12.14 base `64332ee938c580544180c35e6e2b71218de32ad7`.
+[Upstream CI](https://github.com/openclaw/openclaw/actions/runs/50056177147)
+was cancelled before any jobs ran. Range-diff matched all 13 morning
+patches unchanged. The same native comparisons and removal criteria apply.
+
+Patch 14 adapts [the OpenShell change](https://github.com/ceckert/openclaw/commit/5ebea4ec7c92e25bc60f133ac803a219c1aa1bd3)
+with regenerated config baselines and two lint fixes. Native plugin settings
+are global. The patch lets each agent override workspace and image, can require
+an isolated workspace, and preserves placement metadata across registry updates.
+Retire it when upstream provides equivalent overrides, isolation and persisted
+placement. The root package omits the plugin, so the packer vendors the matching
+OpenShell package and Gateway installs it from the archive. This leaves the
+external CLI and agent configuration to the operator.
+
+Node 24.22.2 and pnpm 12.15.0 built the clean overlay. With the same local
+historical mappings as in the morning run, all 11 SQLite files matched under SQLite 3.53.4
+and 3.54.0. The 17 isolated reload tests, 60 focused OpenShell and sandbox
+tests, `pnpm check`, both config checks, package inventory and 25 staged npm
+tests passed. The focused tests used a mock CLI. There was no live sandbox run.
+Browser resources and SDK declarations changed only in provenance and source
+headers. Both objects and the [prerelease mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-5fff6050c899-20261217)
+passed SHA-256 verification.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-04b1ed40.tgz` | `1797521567503147` | `04b1ed4049542d4a9217149cc7d8965df077dbc246498dce27e7a3a767d3ba24` |
+| `openclaw-mattermost-bd346998.tgz` | `1797521500716449` | `bd346998510014807b742ad7558d7f47ad46b0b23de963c94e59a5e984a6574c` |
+
+[Installer](https://console.cloud.google.com/cloud-build/builds;region=us-central1/859abf3e-f03b-4f09-9533-aa5ebdf9ba72?project=octogee)
+and [PostgreSQL 16](https://console.cloud.google.com/cloud-build/builds;region=us-central1/17e92486-1cb8-4b01-9544-06eef65210da?project=octogee)
+passed on the first attempt, including the restricted-role roll from
+`e9c9cd30`. Only `sourceSha` changed in agent catalog generation
+`1797522164500835` and Builder state generation `1797522164596609`. Cloud lint, the scripts
+gate, both package type checks and 99 focused tests passed.
+
 ### December 17 refresh
 
 OpenClaw `2026.12.14` was frozen at `64332ee938c580544180c35e6e2b71218de32ad7`.
