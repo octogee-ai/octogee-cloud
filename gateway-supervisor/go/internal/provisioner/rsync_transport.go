@@ -1,10 +1,12 @@
 package provisioner
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -20,6 +22,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -40,17 +43,294 @@ func (c transferCredentials) valid() bool {
 }
 
 type transferListener struct {
-	cert      string
-	addr      netip.AddrPort
-	done      chan struct{}
-	contacted atomic.Bool
-	cancel    context.CancelFunc
-	err       error // published by closing done
+	cert        string
+	addr        netip.AddrPort
+	done        chan struct{}
+	contacted   atomic.Bool
+	cancel      context.CancelFunc
+	ctx         context.Context
+	source      netip.Addr
+	credentials transferCredentials
+	config      string
+	stopWatch   func() bool
+	once        sync.Once
+	err         error
+}
+
+func (l *transferListener) finish(err error) {
+	l.once.Do(func() {
+		l.err = err
+		l.cancel()
+		close(l.done)
+	})
 }
 
 func (l *transferListener) stop() {
 	l.cancel()
 	<-l.done
+}
+
+type transferMux struct {
+	mu             sync.Mutex
+	addr           netip.AddrPort
+	server         *net.TCPListener
+	tlsConfig      *tls.Config
+	certPEM        string
+	serverGreeting string
+	serverProto    int
+	serverDigests  []string
+	sessions       map[*transferListener]struct{}
+	onEmpty        func()
+	closed         bool
+}
+
+var (
+	rsyncGreetingProbe = probeLocalRsyncGreeting
+	rsyncReceiverFn    = runAuthenticatedReceiver
+)
+
+func newTransferMux(bind netip.AddrPort, onEmpty func()) (*transferMux, error) {
+	if _, err := exec.LookPath(rsyncBin); err != nil {
+		return nil, err
+	}
+	greeting, proto, digests, err := rsyncGreetingProbe()
+	if err != nil {
+		return nil, err
+	}
+	cert, public, err := migrationCertificate()
+	if err != nil {
+		return nil, err
+	}
+	server, err := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(bind))
+	if err != nil {
+		return nil, err
+	}
+	mux := &transferMux{
+		addr:           server.Addr().(*net.TCPAddr).AddrPort(),
+		server:         server,
+		tlsConfig:      &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13},
+		certPEM:        public,
+		serverGreeting: greeting,
+		serverProto:    proto,
+		serverDigests:  digests,
+		sessions:       make(map[*transferListener]struct{}),
+		onEmpty:        onEmpty,
+	}
+	go mux.acceptLoop()
+	return mux, nil
+}
+
+func (mux *transferMux) addSession(l *transferListener) bool {
+	mux.mu.Lock()
+	if mux.closed {
+		mux.mu.Unlock()
+		return false
+	}
+	l.cert = mux.certPEM
+	l.addr = mux.addr
+	mux.sessions[l] = struct{}{}
+	mux.mu.Unlock()
+	l.stopWatch = context.AfterFunc(l.ctx, func() {
+		if mux.removeSession(l) {
+			l.finish(l.ctx.Err())
+		}
+	})
+	return true
+}
+
+func (mux *transferMux) removeSession(l *transferListener) bool {
+	mux.mu.Lock()
+	if _, ok := mux.sessions[l]; !ok {
+		mux.mu.Unlock()
+		return false
+	}
+	delete(mux.sessions, l)
+	callEmpty := false
+	if len(mux.sessions) == 0 && !mux.closed {
+		mux.closed = true
+		_ = mux.server.Close()
+		callEmpty = true
+	}
+	mux.mu.Unlock()
+	if callEmpty && mux.onEmpty != nil {
+		mux.onEmpty()
+	}
+	return true
+}
+
+func (mux *transferMux) hasMatchingSource(peer netip.Addr) bool {
+	mux.mu.Lock()
+	defer mux.mu.Unlock()
+	for s := range mux.sessions {
+		if !s.source.IsValid() || s.source.Unmap() == peer.Unmap() {
+			return true
+		}
+	}
+	return false
+}
+
+func (mux *transferMux) claimSession(peer netip.Addr, user, algo, challenge, digest string) *transferListener {
+	mux.mu.Lock()
+	var matched *transferListener
+	for s := range mux.sessions {
+		if s.source.IsValid() && s.source.Unmap() != peer.Unmap() {
+			continue
+		}
+		if s.credentials.user != user {
+			continue
+		}
+		expected, ok := rsyncAuthDigest(algo, s.credentials.key, challenge)
+		if !ok {
+			continue
+		}
+		if subtle.ConstantTimeCompare([]byte(expected), []byte(digest)) == 1 {
+			matched = s
+			break
+		}
+	}
+	callEmpty := false
+	if matched != nil {
+		matched.contacted.Store(true)
+		delete(mux.sessions, matched)
+		if len(mux.sessions) == 0 && !mux.closed {
+			mux.closed = true
+			_ = mux.server.Close()
+			callEmpty = true
+		}
+	}
+	mux.mu.Unlock()
+	if callEmpty && mux.onEmpty != nil {
+		mux.onEmpty()
+	}
+	return matched
+}
+
+func (mux *transferMux) failSoleSession(peer netip.Addr, cause error) {
+	mux.mu.Lock()
+	var sole *transferListener
+	if len(mux.sessions) == 1 {
+		for s := range mux.sessions {
+			if !s.source.IsValid() || s.source.Unmap() == peer.Unmap() {
+				sole = s
+			}
+		}
+	}
+	callEmpty := false
+	if sole != nil {
+		sole.contacted.Store(true)
+		delete(mux.sessions, sole)
+		if !mux.closed {
+			mux.closed = true
+			_ = mux.server.Close()
+			callEmpty = true
+		}
+	}
+	mux.mu.Unlock()
+	if callEmpty && mux.onEmpty != nil {
+		mux.onEmpty()
+	}
+	if sole != nil {
+		if sole.stopWatch != nil {
+			sole.stopWatch()
+		}
+		sole.finish(cause)
+	}
+}
+
+func (mux *transferMux) acceptLoop() {
+	for {
+		raw, err := mux.server.AcceptTCP()
+		if err != nil {
+			return
+		}
+		go mux.handleConn(raw)
+	}
+}
+
+func (mux *transferMux) handleConn(raw *net.TCPConn) {
+	peer := raw.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
+	if !mux.hasMatchingSource(peer) {
+		_ = raw.Close()
+		return
+	}
+	conn := tls.Server(raw, mux.tlsConfig)
+	handshakeCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	err := conn.HandshakeContext(handshakeCtx)
+	cancel()
+	if err != nil {
+		_ = raw.Close()
+		return
+	}
+	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
+	if _, err := io.WriteString(conn, mux.serverGreeting); err != nil {
+		_ = conn.Close()
+		mux.failSoleSession(peer, err)
+		return
+	}
+	br := bufio.NewReader(conn)
+	clientGreet, err := br.ReadString('\n')
+	if err != nil {
+		_ = conn.Close()
+		mux.failSoleSession(peer, err)
+		return
+	}
+	clientProto, clientDigests, ok := parseRsyncGreeting(clientGreet)
+	if !ok {
+		_ = conn.Close()
+		mux.failSoleSession(peer, errors.New("invalid rsync client greeting"))
+		return
+	}
+	moduleLine, err := br.ReadString('\n')
+	if err != nil {
+		_ = conn.Close()
+		mux.failSoleSession(peer, err)
+		return
+	}
+	if strings.TrimRight(moduleLine, "\r\n") != "state" {
+		_, _ = io.WriteString(conn, "@ERROR: Unknown module\n")
+		_ = conn.Close()
+		return
+	}
+	algo := chooseRsyncAuthAlgo(mux.serverProto, mux.serverDigests, clientProto, clientDigests)
+	if algo == "" {
+		_, _ = io.WriteString(conn, "@ERROR: auth failed on module state\n")
+		_ = conn.Close()
+		return
+	}
+	challenge, err := randomRsyncChallenge()
+	if err != nil {
+		_ = conn.Close()
+		return
+	}
+	if _, err := io.WriteString(conn, rsyncGreetingPrefix+"AUTHREQD "+challenge+"\n"); err != nil {
+		_ = conn.Close()
+		mux.failSoleSession(peer, err)
+		return
+	}
+	authLine, err := br.ReadString('\n')
+	if err != nil {
+		_ = conn.Close()
+		mux.failSoleSession(peer, err)
+		return
+	}
+	user, digest, hasSep := strings.Cut(strings.TrimRight(authLine, "\r\n"), " ")
+	if !hasSep || user == "" || digest == "" {
+		_, _ = io.WriteString(conn, "@ERROR: auth failed on module state\n")
+		_ = conn.Close()
+		return
+	}
+	session := mux.claimSession(peer, user, algo, challenge, digest)
+	if session == nil {
+		_, _ = io.WriteString(conn, "@ERROR: auth failed on module state\n")
+		_ = conn.Close()
+		return
+	}
+	if session.stopWatch != nil {
+		session.stopWatch()
+	}
+	_ = conn.SetDeadline(time.Time{})
+	defer conn.Close()
+	session.finish(rsyncReceiverFn(session.ctx, conn, br, strings.TrimRight(clientGreet, "\r\n"), session.config))
 }
 
 func migrationCertificate() (tls.Certificate, string, error) {
@@ -71,80 +351,54 @@ func migrationCertificate() (tls.Certificate, string, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})), nil
 }
 
-func openTransfer(tmp, stage string, bind netip.AddrPort, source netip.Addr, credentials transferCredentials) (*transferListener, error) {
-	if !credentials.valid() || !bind.IsValid() || !filepath.IsAbs(tmp) || !filepath.IsAbs(stage) || strings.ContainsAny(tmp+stage, "\x00\r\n") {
-		return nil, errors.New("invalid transfer parameters")
+func prepareSessionConfig(tmp, stage string, credentials transferCredentials) (string, error) {
+	if !credentials.valid() || !filepath.IsAbs(tmp) || !filepath.IsAbs(stage) || strings.ContainsAny(tmp+stage, "\x00\r\n") {
+		return "", errors.New("invalid transfer parameters")
 	}
-	if _, err := exec.LookPath(rsyncBin); err != nil {
-		return nil, err
-	}
-	cert, public, err := migrationCertificate()
-	if err != nil {
-		return nil, err
-	}
-	secrets := filepath.Join(tmp, "rsyncd.secrets")
 	config := filepath.Join(tmp, "rsyncd.conf")
-	if err := os.WriteFile(secrets, []byte(credentials.user+":"+credentials.key+"\n"), 0600); err != nil {
-		return nil, err
-	}
-	// Each TLS connection uses rsync's inetd mode. The child only sees a
-	// connected loopback socket, never a public, unencrypted daemon port.
 	conf := strings.Join([]string{
 		"use chroot = no", "munge symlinks = yes", "reverse lookup = no",
 		"max connections = 1", "lock file = " + filepath.Join(tmp, "rsyncd.lock"),
 		"[state]", "path = " + stage, "read only = false", "write only = true", "list = false",
-		"auth users = " + credentials.user, "secrets file = " + secrets, "hosts allow = 127.0.0.1", "",
+		"hosts allow = 127.0.0.1", "",
 	}, "\n")
 	if err := os.WriteFile(config, []byte(conf), 0600); err != nil {
-		return nil, err
+		return "", err
 	}
-	server, err := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(bind))
+	return config, nil
+}
+
+func newTransferListener(config string, source netip.Addr, credentials transferCredentials) *transferListener {
+	ctx, cancel := context.WithTimeout(context.Background(), migrationTransferTimeout)
+	return &transferListener{
+		done:        make(chan struct{}),
+		cancel:      cancel,
+		ctx:         ctx,
+		source:      source,
+		credentials: credentials,
+		config:      config,
+	}
+}
+
+func openTransfer(tmp, stage string, bind netip.AddrPort, source netip.Addr, credentials transferCredentials) (*transferListener, error) {
+	if !bind.IsValid() {
+		return nil, errors.New("invalid transfer parameters")
+	}
+	config, err := prepareSessionConfig(tmp, stage, credentials)
 	if err != nil {
 		return nil, err
 	}
-	// Prepare is an independent RPC. Abort, timeout, or an owned finish ends
-	// the listener, never the normal close of the prepare request.
-	ctx, cancel := context.WithTimeout(context.Background(), migrationTransferTimeout)
-	l := &transferListener{cert: public, addr: server.Addr().(*net.TCPAddr).AddrPort(), cancel: cancel, done: make(chan struct{})}
-	go func() {
-		defer close(l.done)
-		defer cancel()
-		defer server.Close()
-		configTLS := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}
-		l.err = l.receiveTransfer(ctx, server, configTLS, source, config)
-	}()
+	mux, err := newTransferMux(bind, nil)
+	if err != nil {
+		return nil, err
+	}
+	l := newTransferListener(config, source, credentials)
+	if !mux.addSession(l) {
+		return nil, errors.New("transfer listener unavailable")
+	}
 	return l, nil
 }
 
-func (l *transferListener) receiveTransfer(ctx context.Context, listener *net.TCPListener, configTLS *tls.Config, source netip.Addr, config string) error {
-	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
-	defer stop()
-	for {
-		raw, err := listener.AcceptTCP()
-		if err != nil {
-			return err
-		}
-		if source.IsValid() && raw.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap() != source.Unmap() {
-			_ = raw.Close()
-			continue
-		}
-		l.contacted.Store(true)
-		conn := tls.Server(raw, configTLS)
-		handshake, cancel := context.WithTimeout(ctx, 8*time.Second)
-		err = conn.HandshakeContext(handshake)
-		cancel()
-		if err != nil {
-			_ = raw.Close()
-			continue
-		}
-		_ = listener.Close()
-		defer conn.Close()
-		return runReceiver(ctx, conn, config)
-	}
-}
-
-// Accept a private socket pair with TCP peer metadata for rsync's host check.
-// Reject a foreign connection racing the ephemeral loopback socket.
 func rsyncSocketPair() (*net.TCPConn, *os.File, error) {
 	loop, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -181,7 +435,7 @@ func rsyncCommand(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
-func runReceiver(ctx context.Context, conn *tls.Conn, config string) error {
+func runAuthenticatedReceiver(ctx context.Context, conn *tls.Conn, clientBR *bufio.Reader, clientGreet, config string) error {
 	local, file, err := rsyncSocketPair()
 	if err != nil {
 		return err
@@ -197,13 +451,36 @@ func runReceiver(ctx context.Context, conn *tls.Conn, config string) error {
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.NetConn().Close(); _ = local.Close() })
 	defer stop()
+
+	localBR := bufio.NewReader(local)
+	if _, err := localBR.ReadString('\n'); err != nil {
+		_ = local.Close()
+		return errors.Join(err, cmd.Wait())
+	}
+	if _, err := io.WriteString(local, clientGreet+"\nstate\n"); err != nil {
+		_ = local.Close()
+		return errors.Join(err, cmd.Wait())
+	}
+	okLine, err := localBR.ReadString('\n')
+	if err != nil || strings.TrimRight(okLine, "\r\n") != rsyncGreetingPrefix+"OK" {
+		_ = local.Close()
+		if err == nil {
+			err = errors.New("local rsync daemon refused module")
+		}
+		return errors.Join(err, cmd.Wait())
+	}
+	if _, err := io.WriteString(conn, rsyncGreetingPrefix+"OK\n"); err != nil {
+		_ = local.Close()
+		return errors.Join(err, cmd.Wait())
+	}
+
 	copied := make(chan struct{})
 	go func() {
 		defer close(copied)
-		_, _ = io.Copy(local, conn)
+		_, _ = io.Copy(local, clientBR)
 		_ = local.CloseWrite()
 	}()
-	_, sendErr := io.Copy(conn, local)
+	_, sendErr := io.Copy(conn, localBR)
 	_ = conn.Close()
 	_ = local.Close()
 	<-copied
@@ -241,8 +518,6 @@ func (d transferDestination) push(ctx context.Context, mode string, sources []so
 		return err
 	}
 	defer os.RemoveAll(scratch)
-	// RSYNC_CONNECT_PROG is a command string. Only literal TLS options and
-	// strictly validated generated paths, host and port are allowed.
 	if !transferScratch.MatchString(scratch) {
 		return errors.New("invalid scratch path")
 	}
@@ -262,8 +537,6 @@ func (d transferDestination) push(ctx context.Context, mode string, sources []so
 	if err := os.WriteFile(filter, []byte(rules), 0600); err != nil {
 		return err
 	}
-	// The TLS connector owns the actual peer address. Use a fixed module URL
-	// and let rsync read the validated daemon username from its environment.
 	args := sourcetransferstage.RsyncTransferOptions(mode)
 	args = append(args, "--recursive", "--from0", "--files-from=-", "--filter=merge "+filter, "--password-file", pass, "--", "./", "rsync://localhost/state/")
 	ctx, cancel := context.WithTimeout(ctx, migrationTransferTimeout)

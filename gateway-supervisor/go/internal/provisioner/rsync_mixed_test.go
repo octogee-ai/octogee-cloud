@@ -125,11 +125,7 @@ func bundledGateway(t *testing.T, gateway *MigrationHTTPState, anchors []fleetbr
 func exerciseMixedHandoff(t *testing.T, source, target *MigrationHTTPState, key ed25519.PrivateKey, plan sourcetransferstage.PostgresHandoff, bundledSource bool, rejectNextReport *atomic.Bool, reports *atomic.Int32) {
 	t.Helper()
 	src, dst := source.OpenClawDir, target.OpenClawDir
-	defer func() {
-		if target.receiving != nil {
-			target.receiving.close()
-		}
-	}()
+	defer target.closeAllReceiving()
 	sender := mixedGateway(t, source, key, bundledSource, plan.Anchors)
 	receiver := mixedGateway(t, target, key, !bundledSource, plan.Anchors)
 	mounted := func() bool {

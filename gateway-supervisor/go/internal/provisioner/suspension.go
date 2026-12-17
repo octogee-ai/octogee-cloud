@@ -49,7 +49,7 @@ func (m *MigrationHTTPState) confirmSharedSuspension(w http.ResponseWriter, r *h
 	l.inFlightUIDs[uid] = true
 	l.mu.Unlock()
 	defer func() { l.mu.Lock(); delete(l.inFlightUIDs, uid); l.mu.Unlock() }()
-	_, exporting := m.verifiedExports[slug]
+	_, exporting := m.getVerifiedExport(slug)
 	if exporting || !l.evictionComplete(r.Context(), slug, uid, pod, outbound) {
 		busyImport(w)
 		return

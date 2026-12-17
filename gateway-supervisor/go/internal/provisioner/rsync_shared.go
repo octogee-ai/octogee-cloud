@@ -65,7 +65,11 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 		return nil, nil, err
 	}
 	phase = "manifest"
+	if err := m.lockConfig(ctx); err != nil {
+		return nil, nil, err
+	}
 	activation, err := sourcetransferstage.CaptureSharedSource(ctx, workspace, stage, m.sourceActivationConfigPath())
+	m.unlockConfig()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -121,9 +125,11 @@ func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transfe
 			retry := false
 			if receipt != nil {
 				receipt.version = version
-				retry = receipt.matches(m.verifiedExports[handoff.Slug])
+				if prev, ok := m.getVerifiedExport(handoff.Slug); ok {
+					retry = receipt.matches(prev)
+				}
 				if !retry {
-					delete(m.verifiedExports, handoff.Slug)
+					m.deleteVerifiedExport(handoff.Slug)
 				}
 			}
 			ops := handoff.Ops
@@ -159,8 +165,13 @@ func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transfe
 		}
 		ids = slices.DeleteFunc(ids, claim.archived)
 		phase = "detach"
-		if err := m.detachTransferAgents(ctx, ids, handoff.Current, time.Second); err != nil {
+		if err := m.lockConfig(ctx); err != nil {
 			return err
+		}
+		detachErr := m.detachTransferAgents(ctx, ids, handoff.Current, time.Second)
+		m.unlockConfig()
+		if detachErr != nil {
+			return detachErr
 		}
 		phase = "anchor-snapshot"
 		return nil

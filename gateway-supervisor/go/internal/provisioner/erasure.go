@@ -186,8 +186,8 @@ func (l *LifecycleService) eraseShared(ctx context.Context, e sharedUnmount, dur
 		return false, errRefuseStage
 	}
 	defer l.endEviction(slug)
-	l.Runtime.BeginProvisioning()
-	defer l.Runtime.FinishProvisioning()
+	l.Runtime.BeginSlugProvisioning(slug)
+	defer l.Runtime.FinishSlugProvisioning(slug)
 	root := l.sharedUnmountRoot()
 	receipt := sharedMarker(root, sharedReceiptDir, e.MigrationID, slug, e.Pod)
 	saved, _ := json.Marshal(e)

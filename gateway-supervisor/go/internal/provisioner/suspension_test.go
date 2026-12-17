@@ -117,7 +117,7 @@ func TestSignedSuspensionAfterSharedReturn(t *testing.T) {
 			case "incoming.json", "pre.json", "publishing", "cancelled.json":
 				put(filepath.Join(publicationRoot, "alice", mode), "{}")
 			case "receiving":
-				m.receiving = &rsyncImportSession{}
+				m.setReceiving("alice", &rsyncImportSession{})
 			case "exporting":
 				m.verifiedExports = map[string]sourceExportReceipt{"alice": {}}
 			case "agent":

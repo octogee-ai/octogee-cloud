@@ -88,13 +88,8 @@ func (m *MigrationHTTPState) pushShared(ctx context.Context, p transferRequest, 
 	if err := a.Current(ctx); err != nil {
 		return err
 	}
-	// Fleet can transfer ownership only after this final push succeeds. A
-	// staged export, failed detach or interrupted send is not a receipt.
 	if receipt.version > 0 {
-		if m.verifiedExports == nil {
-			m.verifiedExports = make(map[string]sourceExportReceipt)
-		}
-		m.verifiedExports[p.slug] = receipt
+		m.setVerifiedExport(p.slug, receipt)
 	}
 	return nil
 }
@@ -140,6 +135,10 @@ func (m *MigrationHTTPState) finishShared(ctx context.Context, p transferRequest
 		return err
 	}
 	phase = "admission"
+	if err := m.lockConfig(ctx); err != nil {
+		return err
+	}
+	defer m.unlockConfig()
 	d, err := m.openSharedDelivery(ctx, p.transferScope, m.finalCandidate.ops)
 	if err != nil {
 		return err

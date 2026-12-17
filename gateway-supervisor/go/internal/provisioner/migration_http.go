@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -58,12 +59,14 @@ type MigrationHTTPState struct {
 	WaitGatewayReady func(context.Context) error
 	Log              func(string)
 
-	// Set by the Kind-only runner and signed HTTP fixtures.
-	finalCandidate *finalTransferCandidate
-	transferMu     sync.Mutex
-	receiving      *rsyncImportSession
-	rsyncAttempts  map[transferScope]rsyncAttempt
-	// Accessed only under transferMu, one successful outgoing proof per slug.
+	finalCandidate  *finalTransferCandidate
+	transferMu      sync.Mutex
+	receiving       map[string]*rsyncImportSession
+	slugBusy        map[string]bool
+	podExclusive    bool
+	configSem       chan struct{}
+	transferMuxes   map[netip.AddrPort]*transferMux
+	rsyncAttempts   map[transferScope]rsyncAttempt
 	verifiedExports map[string]sourceExportReceipt
 	activeRelease   *activeSurgeRelease
 }
@@ -114,7 +117,11 @@ func NewMigrationHTTPState(
 		ReadImportPermit: permitFn,
 		WaitGatewayReady: waitReadyFn,
 		Log:              logFn,
+		receiving:        make(map[string]*rsyncImportSession),
+		slugBusy:         make(map[string]bool),
+		transferMuxes:    make(map[netip.AddrPort]*transferMux),
 		rsyncAttempts:    make(map[transferScope]rsyncAttempt),
+		verifiedExports:  make(map[string]sourceExportReceipt),
 	}
 }
 
@@ -122,15 +129,221 @@ func (m *MigrationHTTPState) verifyMigration(w http.ResponseWriter, r *http.Requ
 	return ParseAndVerifyMigrationBody(w, r, gatewayID, m.PublicKey, m.GatewayID, m.Log, scopeFn, maxBytes, nil)
 }
 
-func (m *MigrationHTTPState) migrationImportBusy() bool {
-	if !m.transferMu.TryLock() {
+func (m *MigrationHTTPState) isIsolatedGateway() bool {
+	return m.Lifecycle != nil && m.Lifecycle.Isolated
+}
+
+func (m *MigrationHTTPState) tryLockSlug(slug string) bool {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if m.podExclusive || m.slugBusy[slug] {
+		return false
+	}
+	if m.slugBusy == nil {
+		m.slugBusy = make(map[string]bool)
+	}
+	m.slugBusy[slug] = true
+	return true
+}
+
+func (m *MigrationHTTPState) unlockSlug(slug string) {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	delete(m.slugBusy, slug)
+}
+
+func (m *MigrationHTTPState) tryLockPodExclusive() bool {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if m.podExclusive || len(m.slugBusy) > 0 {
+		return false
+	}
+	m.podExclusive = true
+	return true
+}
+
+func (m *MigrationHTTPState) unlockPodExclusive() {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	m.podExclusive = false
+}
+
+func (m *MigrationHTTPState) tryLockOperation(slug string, podWide bool) bool {
+	if podWide {
+		return m.tryLockPodExclusive()
+	}
+	return m.tryLockSlug(slug)
+}
+
+func (m *MigrationHTTPState) unlockOperation(slug string, podWide bool) {
+	if podWide {
+		m.unlockPodExclusive()
+		return
+	}
+	m.unlockSlug(slug)
+}
+
+func (m *MigrationHTTPState) configLockChan() chan struct{} {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if m.configSem == nil {
+		m.configSem = make(chan struct{}, 1)
+	}
+	return m.configSem
+}
+
+func (m *MigrationHTTPState) lockConfig(ctx context.Context) error {
+	sem := m.configLockChan()
+	select {
+	case sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *MigrationHTTPState) unlockConfig() {
+	<-m.configLockChan()
+}
+
+func (m *MigrationHTTPState) getReceiving(slug string) *rsyncImportSession {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	return m.receiving[slug]
+}
+
+func (m *MigrationHTTPState) setReceiving(slug string, s *rsyncImportSession) {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if s == nil {
+		delete(m.receiving, slug)
+		return
+	}
+	if m.receiving == nil {
+		m.receiving = make(map[string]*rsyncImportSession)
+	}
+	m.receiving[slug] = s
+}
+
+func (m *MigrationHTTPState) clearReceivingIf(slug string, s *rsyncImportSession) bool {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if m.receiving[slug] != s {
+		return false
+	}
+	delete(m.receiving, slug)
+	return true
+}
+
+func (m *MigrationHTTPState) hasAnyReceiving() bool {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	return len(m.receiving) > 0
+}
+
+func (m *MigrationHTTPState) hasReceivingFor(slug string, podWide bool) bool {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if podWide {
+		return len(m.receiving) > 0
+	}
+	return m.receiving[slug] != nil
+}
+
+func (m *MigrationHTTPState) closeAllReceiving() {
+	m.transferMu.Lock()
+	sessions := make([]*rsyncImportSession, 0, len(m.receiving))
+	for slug, s := range m.receiving {
+		sessions = append(sessions, s)
+		delete(m.receiving, slug)
+	}
+	m.transferMu.Unlock()
+	for _, s := range sessions {
+		if s != nil {
+			s.close()
+		}
+	}
+}
+
+func (m *MigrationHTTPState) getVerifiedExport(slug string) (sourceExportReceipt, bool) {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	r, ok := m.verifiedExports[slug]
+	return r, ok
+}
+
+func (m *MigrationHTTPState) setVerifiedExport(slug string, r sourceExportReceipt) {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if m.verifiedExports == nil {
+		m.verifiedExports = make(map[string]sourceExportReceipt)
+	}
+	m.verifiedExports[slug] = r
+}
+
+func (m *MigrationHTTPState) deleteVerifiedExport(slug string) {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	delete(m.verifiedExports, slug)
+}
+
+func (m *MigrationHTTPState) openTransferSession(tmp, stage string, bind netip.AddrPort, source netip.Addr, credentials transferCredentials) (*transferListener, error) {
+	if !bind.IsValid() {
+		return nil, errors.New("invalid transfer parameters")
+	}
+	config, err := prepareSessionConfig(tmp, stage, credentials)
+	if err != nil {
+		return nil, err
+	}
+	l := newTransferListener(config, source, credentials)
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if bind.Port() != 0 {
+		if existing := m.transferMuxes[bind]; existing != nil && existing.addSession(l) {
+			return l, nil
+		}
+	}
+	var mux *transferMux
+	onEmpty := func() {
+		if bind.Port() == 0 {
+			return
+		}
+		m.transferMu.Lock()
+		if m.transferMuxes[bind] == mux {
+			delete(m.transferMuxes, bind)
+		}
+		m.transferMu.Unlock()
+	}
+	mux, err = newTransferMux(bind, onEmpty)
+	if err != nil {
+		return nil, err
+	}
+	if !mux.addSession(l) {
+		return nil, errors.New("transfer listener unavailable")
+	}
+	if bind.Port() != 0 {
+		if m.transferMuxes == nil {
+			m.transferMuxes = make(map[netip.AddrPort]*transferMux)
+		}
+		m.transferMuxes[bind] = mux
+	}
+	return l, nil
+}
+
+func (m *MigrationHTTPState) migrationImportBusyFor(slug string) bool {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if m.podExclusive {
 		return true
 	}
-	defer m.transferMu.Unlock()
-	return m.receiving != nil
+	if m.isIsolatedGateway() {
+		return len(m.slugBusy) > 0 || len(m.receiving) > 0
+	}
+	return m.slugBusy[slug] || m.receiving[slug] != nil
 }
+
 func (m *MigrationHTTPState) hasQuietTargetImportState(slug string) bool {
-	return m.Runtime != nil && !slices.Contains(m.Runtime.MountedUsers(), slug) && !m.migrationImportBusy()
+	return m.Runtime != nil && !slices.Contains(m.Runtime.MountedUsers(), slug) && !m.migrationImportBusyFor(slug)
 }
 
 type activeSessionReader struct{ rpc GatewayRPCClient }
@@ -227,14 +440,14 @@ func (m *MigrationHTTPState) HandleFlush(w http.ResponseWriter, r *http.Request,
 	}
 	var surge *configuredSurge
 	if reason == "migration-converge" && m.finalCandidate != nil && m.Lifecycle != nil && m.Lifecycle.IsConfiguredUser(env.Slug) {
-		if !m.transferMu.TryLock() {
+		if !m.tryLockPodExclusive() {
 			busyImport(w)
 			return
 		}
-		defer m.transferMu.Unlock()
+		defer m.unlockPodExclusive()
 		var err error
 		surge, err = m.surgeAuthority(r.Context(), transferScope{env.MigrationID, env.Slug, "converge"}, false, true)
-		if err != nil || m.receiving != nil {
+		if err != nil || m.hasAnyReceiving() {
 			busyImport(w)
 			return
 		}
@@ -449,15 +662,20 @@ func (m *MigrationHTTPState) HandleActivateImport(w http.ResponseWriter, r *http
 		incompleteImport(w)
 		return
 	}
-	if !m.transferMu.TryLock() {
+	if !m.tryLockSlug(env.Slug) {
 		busyImport(w)
 		return
 	}
-	defer m.transferMu.Unlock()
-	if m.receiving != nil {
+	defer m.unlockSlug(env.Slug)
+	if m.getReceiving(env.Slug) != nil {
 		busyImport(w)
 		return
 	}
+	if err := m.lockConfig(r.Context()); err != nil {
+		busyImport(w)
+		return
+	}
+	defer m.unlockConfig()
 	scope := transferScope{env.MigrationID, env.Slug, "final"}
 	d, err := m.openSharedDelivery(r.Context(), scope, m.finalCandidate.ops)
 	if err != nil || d.tx == nil || d.publish(r.Context(), "", d.tx.Expedited) != nil {
@@ -472,23 +690,27 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	// Account erasure and target cleanup have different admission and
-	// receipt requirements. Neither may fall through to source retirement.
-	if !m.transferMu.TryLock() {
+	podWide := m.isIsolatedGateway()
+	if !m.tryLockOperation(env.Slug, podWide) {
 		busyImport(w)
 		return
 	}
-	defer m.transferMu.Unlock()
-	if m.receiving != nil {
+	defer m.unlockOperation(env.Slug, podWide)
+	if m.hasReceivingFor(env.Slug, podWide) {
 		busyImport(w)
 		return
 	}
+	if err := m.lockConfig(r.Context()); err != nil {
+		busyImport(w)
+		return
+	}
+	defer m.unlockConfig()
 	if _, confirming := env.Parsed["suspension"]; confirming {
 		m.confirmSharedSuspension(w, r, env)
 		return
 	}
 	if _, erasing := env.Parsed["agentStoreErasure"]; erasing {
-		delete(m.verifiedExports, env.Slug)
+		m.deleteVerifiedExport(env.Slug)
 		m.handleErasure(w, r, env)
 		return
 	}
@@ -505,7 +727,7 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 		busyImport(w)
 		return
 	}
-	delete(m.verifiedExports, env.Slug)
+	m.deleteVerifiedExport(env.Slug)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"migrationId": env.MigrationID,
 		"slug":        env.Slug,
@@ -559,22 +781,28 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 		writeJSON(w, 400, map[string]string{"error": "invalid role"})
 		return
 	}
-	if !m.transferMu.TryLock() {
+	podWide := m.isIsolatedGateway()
+	if !m.tryLockOperation(env.Slug, podWide) {
 		busyImport(w)
 		return
 	}
-	defer m.transferMu.Unlock()
-	if m.receiving != nil || m.Lifecycle == nil || m.RPC == nil {
+	defer m.unlockOperation(env.Slug, podWide)
+	if m.hasReceivingFor(env.Slug, podWide) || m.Lifecycle == nil || m.RPC == nil {
 		busyImport(w)
 		return
 	}
-	delete(m.verifiedExports, env.Slug)
+	m.deleteVerifiedExport(env.Slug)
 	if m.Lifecycle.Gitea != nil {
 		if _, err := m.Lifecycle.Gitea.EnsureHTTPToken(r.Context(), env.Slug, giteabroker.EnsureTokenOptions{ForceRefresh: true}); err != nil {
 			writeJSON(w, 500, map[string]string{"error": "source control unavailable"})
 			return
 		}
 	}
+	if err := m.lockConfig(r.Context()); err != nil {
+		busyImport(w)
+		return
+	}
+	defer m.unlockConfig()
 	if role == "target" {
 		uid, err := m.resumeAssigned(r.Context(), env.Slug, env.MigrationID, 0)
 		if err != nil {
@@ -769,14 +997,14 @@ func (m *MigrationHTTPState) HandleCompleteSurgeHandoff(w http.ResponseWriter, r
 		return
 	}
 	if m.finalCandidate != nil && m.Lifecycle != nil && m.Lifecycle.Isolated {
-		if !m.transferMu.TryLock() {
+		if !m.tryLockPodExclusive() {
 			busyImport(w)
 			return
 		}
-		defer m.transferMu.Unlock()
+		defer m.unlockPodExclusive()
 		m.freshMu.Lock()
 		defer m.freshMu.Unlock()
-		if m.receiving != nil || m.completeConfiguredSurge(r.Context(), parsed.MigrationID, parsed.TargetPodUID) != nil {
+		if m.hasAnyReceiving() || m.completeConfiguredSurge(r.Context(), parsed.MigrationID, parsed.TargetPodUID) != nil {
 			busyImport(w)
 			return
 		}
@@ -1110,13 +1338,13 @@ func (m *MigrationHTTPState) surgeControl(ctx context.Context, req surgeopenclaw
 	if (inspect || reserve) && (!target || op != "hold") || op == "resume" && target || op == "unreserve" && !target || !slices.Contains([]string{"hold", "resume", "unreserve"}, op) {
 		return empty, errFresh
 	}
-	if !m.transferMu.TryLock() {
+	if !m.tryLockPodExclusive() {
 		return empty, errRefuseStage
 	}
-	defer m.transferMu.Unlock()
+	defer m.unlockPodExclusive()
 	m.freshMu.Lock()
 	defer m.freshMu.Unlock()
-	if m.receiving != nil && !inspect {
+	if m.hasAnyReceiving() && !inspect {
 		return empty, errRefuseStage
 	}
 	if m.finalCandidate != nil && op == "unreserve" {

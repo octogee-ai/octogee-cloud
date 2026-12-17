@@ -785,6 +785,8 @@ func CreateFleetControllerRequestedFlush(deps FlushDeps) func(ctx context.Contex
 type RuntimeTracker struct {
 	mu                 sync.Mutex
 	activeProvisioning int
+	globalProvisioning int
+	slugProvisioning   map[string]int
 	drainCond          *sync.Cond
 	status             string
 	mountedUsers       []string
@@ -800,11 +802,15 @@ func NewRuntimeTracker() *RuntimeTracker {
 func (r *RuntimeTracker) BeginProvisioning() {
 	r.mu.Lock()
 	r.activeProvisioning++
+	r.globalProvisioning++
 	r.mu.Unlock()
 }
 
 func (r *RuntimeTracker) FinishProvisioning() {
 	r.mu.Lock()
+	if r.globalProvisioning > 0 {
+		r.globalProvisioning--
+	}
 	if r.activeProvisioning > 0 {
 		r.activeProvisioning--
 	}
@@ -812,6 +818,46 @@ func (r *RuntimeTracker) FinishProvisioning() {
 		r.drainCond.Broadcast()
 	}
 	r.mu.Unlock()
+}
+
+func (r *RuntimeTracker) BeginSlugProvisioning(slug string) {
+	if slug == "" {
+		r.BeginProvisioning()
+		return
+	}
+	r.mu.Lock()
+	if r.slugProvisioning == nil {
+		r.slugProvisioning = make(map[string]int)
+	}
+	r.slugProvisioning[slug]++
+	r.activeProvisioning++
+	r.mu.Unlock()
+}
+
+func (r *RuntimeTracker) FinishSlugProvisioning(slug string) {
+	if slug == "" {
+		r.FinishProvisioning()
+		return
+	}
+	r.mu.Lock()
+	if n := r.slugProvisioning[slug]; n > 1 {
+		r.slugProvisioning[slug] = n - 1
+	} else if n == 1 {
+		delete(r.slugProvisioning, slug)
+	}
+	if r.activeProvisioning > 0 {
+		r.activeProvisioning--
+	}
+	if r.activeProvisioning == 0 {
+		r.drainCond.Broadcast()
+	}
+	r.mu.Unlock()
+}
+
+func (r *RuntimeTracker) ActiveProvisioningFor(slug string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.globalProvisioning + r.slugProvisioning[slug]
 }
 
 func (r *RuntimeTracker) WaitForDrain() {
@@ -1255,8 +1301,8 @@ func (l *LifecycleService) ReconcileOnce(ctx context.Context) error {
 }
 
 func (l *LifecycleService) ensureSlug(ctx context.Context, slug string) {
-	l.Runtime.BeginProvisioning()
-	defer l.Runtime.FinishProvisioning()
+	l.Runtime.BeginSlugProvisioning(slug)
+	defer l.Runtime.FinishSlugProvisioning(slug)
 
 	ok, err := l.CanEnsureSlug(ctx, slug)
 	if err != nil || !ok {
@@ -1921,8 +1967,8 @@ func (l *LifecycleService) evictSlug(ctx context.Context, slug string, current f
 		}
 		return nil
 	}
-	l.Runtime.BeginProvisioning()
-	defer l.Runtime.FinishProvisioning()
+	l.Runtime.BeginSlugProvisioning(slug)
+	defer l.Runtime.FinishSlugProvisioning(slug)
 	if err := check(); err != nil {
 		return err
 	}

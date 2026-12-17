@@ -118,11 +118,7 @@ func TestNativeRsyncSigned(t *testing.T) {
 		return &MigrationHTTPState{GatewayID: id, OpenClawDir: dir, PublicKey: pub, LookupEnv: env, Runtime: NewRuntimeTracker(), Lifecycle: life, ReadImportPermit: func(context.Context, string) (string, error) { return "permitted", nil }}
 	}
 	from, to := state("src", src, source), state("dst", dst, &LifecycleService{})
-	defer func() {
-		if to.receiving != nil {
-			to.receiving.close()
-		}
-	}()
+	defer to.closeAllReceiving()
 	call := signedTransferCall(t, key)
 	for _, rel := range []string{"customers/alice/data", "customers/alice/workspace/.mounted", "customers/alice/.system/.mounted", "agents/octogee-alice-coach/openclaw-agent.sqlite", "customer-keys/alice/fixture", "customers/bob/other"} {
 		p := filepath.Join(src, rel)
@@ -156,9 +152,9 @@ func TestNativeRsyncSigned(t *testing.T) {
 		old := call(to, prepare, request(prepare, "old"), 200)
 		call(to, prepare, request(prepare, "old"), 409)
 		if mode == "pre" {
-			interruptTransfer(t, to.receiving.listener)
+			interruptTransfer(t, to.getReceiving("alice").listener)
 			call(to, finish, request(finish, "old"), 409)
-			if to.receiving != nil || dirExists(filepath.Join(dst, "customers")) {
+			if to.getReceiving("alice") != nil || dirExists(filepath.Join(dst, "customers")) {
 				t.Fatal("partial transfer survived an interruption")
 			}
 		}
