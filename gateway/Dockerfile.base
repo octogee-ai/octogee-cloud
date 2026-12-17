@@ -145,8 +145,7 @@ RUN set -e; \
     OPENSHELL_DIR="$OPENCLAW_ROOT/dist/extensions/openshell"; \
     mkdir "$OPENSHELL_DIR"; \
     tar -xzf "$OC_VENDOR/openclaw-openshell-sandbox.tgz" -C "$OPENSHELL_DIR" --strip-components=1; \
-    node -e 'const fs = require("node:fs"); const file = process.argv[1]; const pkg = require(file); delete pkg.devDependencies; pkg.openclaw.build = { ...pkg.openclaw.build, bundledDist: true }; fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");' "$OPENSHELL_DIR/package.json"; \
-    npm install --prefix "$OPENSHELL_DIR" --omit=dev --include=optional --ignore-scripts --package-lock=false --no-audit --no-fund; \
+    node -e 'const fs = require("node:fs"); const file = process.argv[1]; const pkg = require(file); pkg.openclaw.build.bundledDist = true; fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");' "$OPENSHELL_DIR/package.json"; \
     MATTERMOST_STAGE="$(mktemp -d)"; \
     tar -xzf /tmp/openclaw-mattermost-fork.tgz -C "$MATTERMOST_STAGE"; \
     MATTERMOST_PACKAGE="$MATTERMOST_STAGE/package"; \
@@ -208,7 +207,7 @@ RUN test "$(node -p "require('/usr/local/lib/node_modules/openclaw/package.json'
     && ln -s ../lib/node_modules/openclaw/openclaw.mjs /usr/local/bin/openclaw \
     && openclaw --version \
     && test -d /opt/openclaw-runtime-deps/npm \
-    && for plugin in mattermost parallel codex; do \
+    && for plugin in mattermost parallel codex openshell; do \
       test -f "/usr/local/lib/node_modules/openclaw/dist/extensions/$plugin/package.json" \
         || { echo "Missing bundled OpenClaw plugin: $plugin" >&2; exit 1; }; \
     done \
