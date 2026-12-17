@@ -1,0 +1,44 @@
+[Unit]
+Description=Octogee NVIDIA OpenShell local gateway (loopback-only)
+Documentation=https://docs.nvidia.com/openshell/latest
+ConditionPathExists=|/usr/local/bin/openshell-gateway
+ConditionPathExists=|/usr/local/bin/openshell
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+Before=octo-gateway-agent.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+StateDirectory=octogee/openshell
+StateDirectoryMode=0700
+RuntimeDirectory=octogee-openshell
+RuntimeDirectoryMode=0700
+Environment=HOME=/var/lib/octogee/openshell
+Environment=XDG_CONFIG_HOME=/var/lib/octogee/openshell/config
+Environment=XDG_DATA_HOME=/var/lib/octogee/openshell/data
+Environment=XDG_STATE_HOME=/var/lib/octogee/openshell/state
+Environment=XDG_RUNTIME_DIR=/run/octogee-openshell
+Environment=OPENSHELL_STATE_DIR=/var/lib/octogee/openshell
+Environment=OPENSHELL_BIND_ADDRESS=127.0.0.1
+Environment=OPENSHELL_GATEWAY_HOST=127.0.0.1
+Environment=OPENSHELL_GATEWAY_PORT=17670
+Environment=OPENSHELL_GATEWAY_NAME=octogee
+# Pre-flight verified at gateway boot; OpenShell enforces policy per-sandbox via
+# OpenClaw (`plugins.entries.openshell.config.policy` -> `openshell sandbox create --policy`).
+Environment=OPENSHELL_POLICY_PATH=/etc/octogee/openshell-builder-policy.yaml
+EnvironmentFile=-/etc/octogee/openshell-gateway.env
+# Always enforce UFW + DOCKER-USER metadata/RFC1918/CGNAT/GKE egress rules
+# before the OpenShell gateway starts (octo-gateway-agent runs later).
+ExecStartPre=/usr/local/bin/octo-gateway-firewall
+ExecStart=/usr/local/bin/octo-openshell-gateway
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal+console
+StandardError=journal+console
+NoNewPrivileges=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

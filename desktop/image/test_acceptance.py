@@ -106,6 +106,18 @@ elif name == 'ssh':
         else: print('success\n/dev/sdb\n/dev/sdb[/desktop-home]')
     elif 'systemctl show octo-grow-root.service' in command: print('exit-code' if case == 'grow-root-failed' else 'success')
     elif 'crypto_LUKS' in command: print(0 if case == 'root-unencrypted' else 1, (40 if case == 'root-not-grown' else 48) * 1024 ** 3 - 4096, sep='\n')
+    elif '/sys/kernel/security/lsm' in command: print('missing' if case == 'landlock-missing' else 'active')
+    elif 'DOCKER-USER' in command: print('missing' if case == 'docker-user-missing' else 'active')
+    elif '/usr/local/bin/openshell' in command:
+        if case == 'openshell-broken':
+            print('openshell: exec format error', file=sys.stderr)
+            sys.exit(1)
+        elif case == 'openshell-empty':
+            pass
+        elif case == 'openshell-installed':
+            print('openshell 0.1.11')
+        else:
+            print('not-installed')
     elif 'systemctl show' in command: print(1 if case == 'desktop-restarted' else 0)
     elif '/health' in command: print(json.dumps({'clients': ['chrome-127.0.0.1__desk-Default']}))
     elif '/windows' in command: print(json.dumps([{'class': 'chrome-127.0.0.1__desk-Default', 'title': 'Desk'}]))
@@ -291,6 +303,27 @@ class ImageAcceptanceTests(unittest.TestCase):
                 result = self.run_acceptance(case)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn('gateway image preload', result.stderr)
+
+    def test_missing_landlock_or_docker_user_metadata_deny_fails_acceptance(self):
+        for case, expected in (
+            ('landlock-missing', 'Landlock LSM is not active'),
+            ('docker-user-missing', 'DOCKER-USER metadata deny rule'),
+        ):
+            with self.subTest(case=case):
+                result = self.run_acceptance(case, smoke=True)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(expected, result.stderr)
+
+    def test_openshell_version_is_reported_when_installed_and_broken_binary_fails(self):
+        result = self.run_acceptance('openshell-installed')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('| Landlock LSM | active |', result.stdout)
+        self.assertIn('| DOCKER-USER metadata deny | active |', result.stdout)
+        self.assertIn('| OpenShell CLI | openshell 0.1.11 |', result.stdout)
+        for case in ('openshell-broken', 'openshell-empty'):
+            with self.subTest(case=case):
+                failed = self.run_acceptance(case, smoke=True)
+                self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+STATE_DIR="${OPENSHELL_STATE_DIR:-/var/lib/octogee/openshell}"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/octogee-openshell}"
+BIND_HOST="${OPENSHELL_GATEWAY_HOST:-127.0.0.1}"
+BIND_PORT="${OPENSHELL_GATEWAY_PORT:-17670}"
+GATEWAY_NAME="${OPENSHELL_GATEWAY_NAME:-octogee}"
+# Operator baseline policy pre-flight path. OpenShell enforces policy YAML per-sandbox
+# (passed by OpenClaw via `openshell sandbox create --policy <path>` from
+# `plugins.entries.openshell.config.policy`), not as a daemon flag on openshell-gateway;
+# we verify it is present and readable here so the gateway fails closed if it is missing.
+POLICY_PATH="${OPENSHELL_POLICY_PATH:-/etc/octogee/openshell-builder-policy.yaml}"
+LSM_FILE="${OCTO_SECURITY_LSM_FILE:-/sys/kernel/security/lsm}"
+OPENSHELL_BIN="${OPENSHELL_BIN:-/usr/local/bin/openshell}"
+OPENSHELL_GATEWAY_BIN="${OPENSHELL_GATEWAY_BIN:-/usr/local/bin/openshell-gateway}"
+GATEWAY_CONFIG="${OPENSHELL_GATEWAY_CONFIG:-/etc/octogee/openshell-gateway.toml}"
+
+case "$BIND_HOST" in
+  127.0.0.1|::1|localhost) ;;
+  *)
+    echo "octo-openshell-gateway: refusing non-loopback bind host: $BIND_HOST" >&2
+    exit 1
+    ;;
+esac
+
+if [[ ! "$BIND_PORT" =~ ^[0-9]+$ ]] || (( 10#$BIND_PORT < 1 || 10#$BIND_PORT > 65535 )); then
+  echo "octo-openshell-gateway: invalid port: $BIND_PORT" >&2
+  exit 1
+fi
+
+case "$STATE_DIR" in
+  /home|/home/*)
+    echo "octo-openshell-gateway: refusing state directory inside agent-writable /home: $STATE_DIR" >&2
+    exit 1
+    ;;
+  /*) ;;
+  *)
+    echo "octo-openshell-gateway: OPENSHELL_STATE_DIR must be an absolute path: $STATE_DIR" >&2
+    exit 1
+    ;;
+esac
+
+if [[ ! -r "$LSM_FILE" ]] || ! grep -qw landlock "$LSM_FILE"; then
+  echo "octo-openshell-gateway: Landlock LSM is not active in $LSM_FILE" >&2
+  exit 1
+fi
+
+if [[ ! -r "$POLICY_PATH" ]]; then
+  echo "octo-openshell-gateway: operator policy file is missing or unreadable: $POLICY_PATH" >&2
+  exit 1
+fi
+
+install -d -m 0700 "$STATE_DIR" "$STATE_DIR/config" "$STATE_DIR/data" "$STATE_DIR/state" "$RUNTIME_DIR"
+
+export HOME="$STATE_DIR"
+export XDG_CONFIG_HOME="$STATE_DIR/config"
+export XDG_DATA_HOME="$STATE_DIR/data"
+export XDG_STATE_HOME="$STATE_DIR/state"
+export XDG_RUNTIME_DIR="$RUNTIME_DIR"
+export OPENSHELL_STATE_DIR="$STATE_DIR"
+export OPENSHELL_BIND_ADDRESS="$BIND_HOST"
+export OPENSHELL_GATEWAY_HOST="$BIND_HOST"
+export OPENSHELL_GATEWAY_PORT="$BIND_PORT"
+
+if [[ -x "$OPENSHELL_GATEWAY_BIN" ]]; then
+  args=(--bind-address "$BIND_HOST" --port "$BIND_PORT" --db-url "sqlite:${STATE_DIR}/data/gateway.db?mode=rwc")
+  if [[ -r "$GATEWAY_CONFIG" ]]; then
+    args+=(--config "$GATEWAY_CONFIG")
+  fi
+  exec "$OPENSHELL_GATEWAY_BIN" "${args[@]}"
+fi
+
+if [[ -x "$OPENSHELL_BIN" ]]; then
+  exec "$OPENSHELL_BIN" gateway start --name "$GATEWAY_NAME" --port "$BIND_PORT" --foreground
+fi
+
+echo "octo-openshell-gateway: neither $OPENSHELL_GATEWAY_BIN nor $OPENSHELL_BIN is installed" >&2
+exit 1

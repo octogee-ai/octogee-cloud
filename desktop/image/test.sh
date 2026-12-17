@@ -160,6 +160,14 @@ read -r luks_volumes root_bytes <<< "${encrypted_root//$'\n'/ }"
 [[ "$luks_volumes" == 1 && "$root_bytes" =~ ^[0-9]+$ ]] && (( root_bytes > (BOOT_DISK_GB - 3) * 1024 ** 3 )) || { echo "root is not a LUKS volume grown to the ${BOOT_DISK_GB} GB boot disk: ${encrypted_root//$'\n'/ }" >&2; exit 1; }
 wait_desktop
 t_desktop=$(date +%s)
+landlock="$(vssh 'grep -qw landlock /sys/kernel/security/lsm && echo active || echo missing')"
+[[ "$landlock" == active ]] || { echo "Landlock LSM is not active in /sys/kernel/security/lsm: $landlock" >&2; exit 1; }
+docker_user_firewall="$(vssh 'sudo iptables -w -C DOCKER-USER -d 169.254.0.0/16 -j REJECT >/dev/null 2>&1 && echo active || echo missing')"
+[[ "$docker_user_firewall" == active ]] || { echo "DOCKER-USER metadata deny rule (169.254.0.0/16) is not active: $docker_user_firewall" >&2; exit 1; }
+openshell_version="$(vssh 'if [ -x /usr/local/bin/openshell ]; then /usr/local/bin/openshell --version; else echo not-installed; fi')"
+if [[ "$openshell_version" != not-installed ]]; then
+  [[ -n "$openshell_version" ]] || { echo "openshell is installed at /usr/local/bin/openshell but --version produced empty output" >&2; exit 1; }
+fi
 if [[ "$SMOKE" == 1 ]]; then
   log "boot smoke passed: ${image_id}, desktop ready after $((t_desktop - t_create)) s, both runtime images present"
   exit 0
@@ -214,6 +222,9 @@ cat <<RESULT
 | Root filesystem growth (octo-grow-root) | ${grow_root} |
 | Root volume | LUKS, $((root_bytes / 1024 ** 3)) GiB of a ${BOOT_DISK_GB} GB boot disk |
 | zram swap | /dev/zram0, zstd, swappiness ${swappiness} |
+| Landlock LSM | ${landlock} |
+| DOCKER-USER metadata deny | ${docker_user_firewall} |
+| OpenShell CLI | ${openshell_version} |
 | Desktop service restarts needed | 0 |
 | Chromium window (the Desk app window) | "${chromium_title}" |
 | Accessibility bus | ${accessibility} |

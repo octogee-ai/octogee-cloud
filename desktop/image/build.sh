@@ -86,6 +86,19 @@ if [[ -n "${OCTOGEE_IMAGE_FINGERPRINT:-}" ]]; then
   [[ "$OCTOGEE_IMAGE_FINGERPRINT" =~ ^[a-f0-9]{64}$ ]] || { echo "invalid image fingerprint" >&2; exit 2; }
   image_labels+=",input-a=${OCTOGEE_IMAGE_FINGERPRINT:0:32},input-b=${OCTOGEE_IMAGE_FINGERPRINT:32:32}"
 fi
+openshell_env_args=""
+if [[ -n "${OPENSHELL_VERSION:-}" ]]; then
+  [[ "$OPENSHELL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]] || { echo "invalid OPENSHELL_VERSION" >&2; exit 2; }
+  openshell_env_args+=" OPENSHELL_VERSION='$OPENSHELL_VERSION'"
+fi
+if [[ -n "${OPENSHELL_SHA256:-}" ]]; then
+  [[ "$OPENSHELL_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid OPENSHELL_SHA256 (expected 64 lowercase hex chars)" >&2; exit 2; }
+  openshell_env_args+=" OPENSHELL_SHA256='$OPENSHELL_SHA256'"
+fi
+if [[ -n "${OPENSHELL_GATEWAY_SHA256:-}" ]]; then
+  [[ "$OPENSHELL_GATEWAY_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid OPENSHELL_GATEWAY_SHA256 (expected 64 lowercase hex chars)" >&2; exit 2; }
+  openshell_env_args+=" OPENSHELL_GATEWAY_SHA256='$OPENSHELL_GATEWAY_SHA256'"
+fi
 service_account_args=()
 [[ -z "$SERVICE_ACCOUNT" ]] || service_account_args=(--service-account "$SERVICE_ACCOUNT")
 run_label="${OCTOGEE_IMAGE_RUN_ID:-manual}"
@@ -156,7 +169,7 @@ run_nested_build() {
 
   gcloud compute scp --zone "$ZONE" --project "$PROJECT" --quiet --ssh-key-file "$SSH_KEY" "$payload.tgz" "imagebuilder@$BUILDER:~/image-payload.tgz" 2>/dev/null
   gssh "rm -rf ~/image-payload && mkdir -p ~/image-payload && tar -C ~/image-payload -xzf ~/image-payload.tgz && chmod +x ~/image-payload/*.sh"
-  gssh "rm -f ~/pipeline.log; nohup env BASE_ONLY='$base_only' OCTOGEE_DESKTOP_REGISTRY='$REGISTRY' OCTOGEE_DESKTOP_REGISTRY_SECRET='$REGISTRY_SECRET' OCTOGEE_DESKTOP_GATEWAY_IMAGE='$GATEWAY_IMAGE' OCTOGEE_DESKTOP_EDGE_IMAGE='$EDGE_IMAGE' OMARCHY_VERSION='$OMARCHY_VERSION' OMARCHY_ISO_SHA256='$ISO_SHA256' IMAGE_NAME='$target_image' IMAGE_BUCKET='$BUCKET' IMAGE_DEVICE='/dev/disk/by-id/google-${IMAGE_DEVICE_NAME}' DISK_GB='$IMAGE_DISK_GB' ~/image-payload/pipeline.sh >~/pipeline.log 2>&1 </dev/null & echo \$! > ~/pipeline.pid; echo started"
+  gssh "rm -f ~/pipeline.log; nohup env BASE_ONLY='$base_only' OCTOGEE_DESKTOP_REGISTRY='$REGISTRY' OCTOGEE_DESKTOP_REGISTRY_SECRET='$REGISTRY_SECRET' OCTOGEE_DESKTOP_GATEWAY_IMAGE='$GATEWAY_IMAGE' OCTOGEE_DESKTOP_EDGE_IMAGE='$EDGE_IMAGE' OMARCHY_VERSION='$OMARCHY_VERSION' OMARCHY_ISO_SHA256='$ISO_SHA256' IMAGE_NAME='$target_image' IMAGE_BUCKET='$BUCKET' IMAGE_DEVICE='/dev/disk/by-id/google-${IMAGE_DEVICE_NAME}' DISK_GB='$IMAGE_DISK_GB'${openshell_env_args} ~/image-payload/pipeline.sh >~/pipeline.log 2>&1 </dev/null & echo \$! > ~/pipeline.pid; echo started"
 
   log "pipeline running on ${BUILDER}; log follows"
   local seen=0 out="" liveness=""
@@ -265,6 +278,9 @@ for dropin in docker.service.d/10-octogee-home.conf sshd.service.d/10-octogee-ho
 done
 rm -rf /usr/share/octogee-image-stage
 systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-gateway-agent.service
+if [ -x /usr/local/bin/openshell ] || [ -x /usr/local/bin/openshell-gateway ]; then
+  systemctl enable octo-openshell-gateway.service
+fi
 printf '%s\n' "$IMAGE_NAME" > /etc/octogee-computer-image
 printf 'OMARCHY_ISO_VERSION=%s\nOMARCHY_VERSION=%s\nIMAGE_NAME=%s\n' "$OMARCHY_VERSION" "$INSTALLED_OMARCHY" "$IMAGE_NAME" > /etc/octogee-computer.env
 systemctl stop docker.service docker.socket >/dev/null 2>&1 || true
