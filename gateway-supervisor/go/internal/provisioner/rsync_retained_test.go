@@ -163,6 +163,66 @@ func TestRetainedBuilderDetachedCodexHome(t *testing.T) {
 	}
 }
 
+func TestRetainedBuilderDetachedDoctorMigrationBackup(t *testing.T) {
+	plan, landing, _ := anchorTransferFixture(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := plan.Anchors[0].AgentID
+	agentDir := filepath.Dir(runtimerestore.AgentStorePath(root, id))
+	backupDir := filepath.Join(agentDir, "openclaw-agent.sqlite.pre-startup-migration-51dcb841-22d9-4436-a974-01234d87cb75.postgres.bak")
+	for _, dir := range []string{
+		backupDir,
+		filepath.Join(filepath.Dir(agentDir), "sessions"),
+	} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rel := range []string{
+		filepath.Join(agentDir, "models.json"),
+		filepath.Join(agentDir, "openclaw-agent.sqlite.pre-startup-migration-61dcb841-22d9-4436-a974-01234d87cb75.scoped.bak"),
+		filepath.Join(backupDir, "database.sqlite"),
+		filepath.Join(backupDir, "anchor.sqlite"),
+		filepath.Join(backupDir, "manifest.json"),
+	} {
+		if err := os.WriteFile(rel, []byte("backup"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err == nil {
+		t.Fatal("accepted pre-startup migration backup without a held anchor")
+	}
+	held := filepath.Join(root, ".octogee-prelaunch-anchors", "held-abc123", id+".sqlite")
+	if err := os.MkdirAll(filepath.Dir(held), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.Ops.WriteAnchorTempFile(t.Context(), held, runtimerestore.PostgresAnchor{StoreID: plan.Anchors[0].StoreID, Schema: plan.Anchors[0].Schema}); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err != nil {
+		t.Fatalf("rejected detached agent with pre-startup migration backup and matching held anchor: %v", err)
+	}
+	nested := filepath.Join(backupDir, "nested")
+	if err := os.Mkdir(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err == nil {
+		t.Fatal("accepted nested directory inside pre-startup migration backup")
+	}
+	if err := os.Remove(nested); err != nil {
+		t.Fatal(err)
+	}
+	badAnchor := filepath.Join(backupDir, "openclaw-agent.sqlite")
+	if err := os.WriteFile(badAnchor, []byte("bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err == nil {
+		t.Fatal("accepted openclaw-agent.sqlite inside pre-startup migration backup")
+	}
+}
+
 func retainedCheck(t *testing.T) func(error) {
 	t.Helper()
 	return func(err error) {

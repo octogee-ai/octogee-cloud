@@ -3,6 +3,7 @@ package surgeopenclaw
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -1178,7 +1179,7 @@ func preservePrelaunchAgentAnchors(ctx context.Context, stateDir, slug, procRoot
 	if realArchive, err := filepath.EvalSymlinks(archiveRoot); err != nil || realArchive != archiveRoot {
 		return errors.New("Builder prelaunch anchor backup directory is not canonical")
 	}
-	archive, err := os.MkdirTemp(archiveRoot, "held-")
+	archive, err := mkdirHeldArchive(archiveRoot)
 	if err != nil {
 		return err
 	}
@@ -1204,6 +1205,29 @@ func preservePrelaunchAgentAnchors(ctx context.Context, stateDir, slug, procRoot
 		log(fmt.Sprintf("[system_config] %s: preserved %d prelaunch agent anchor(s)", slug, len(candidates)))
 	}
 	return nil
+}
+
+func mkdirHeldArchive(archiveRoot string) (string, error) {
+	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	var raw [6]byte
+	for range 64 {
+		if _, err := rand.Read(raw[:]); err != nil {
+			return "", err
+		}
+		var suffix [6]byte
+		for i, b := range raw {
+			suffix[i] = alphabet[int(b)%len(alphabet)]
+		}
+		candidate := filepath.Join(archiveRoot, "held-"+string(suffix[:]))
+		err := os.Mkdir(candidate, 0o700)
+		if err == nil {
+			return candidate, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+	}
+	return "", errors.New("failed to allocate prelaunch anchor archive directory")
 }
 
 func localStateStoreKind(ctx context.Context, stateDir string, lookup func(string) string) runtimerestore.LocalStateStoreKind {

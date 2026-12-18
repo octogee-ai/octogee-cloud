@@ -52,7 +52,8 @@ var (
 	sqliteSidecarSuffixRe  = regexp.MustCompile(`(?i)-(?:wal|shm|journal)$`)
 	sqliteLockShapeRe      = regexp.MustCompile(`(?i)\.sqlite\.(?:generation-lock|generation-writer|reindex-lock)\.sqlite$`)
 	sqliteTempShapeRe      = regexp.MustCompile(`(?i)\.sqlite\.(?:backup|memory-reindex|tmp)-([0-9a-f-]{36})$`)
-	doctorBackupDirRe      = regexp.MustCompile(`(?i)\.sqlite\.(?:pre-startup-migration-([0-9a-f-]{36})\.postgres|auth-profile-migration-([0-9a-f-]{36}))\.bak$`)
+	doctorBackupDirRe       = regexp.MustCompile(`(?i)\.sqlite\.(?:pre-startup-migration-([0-9a-f-]{36})\.postgres|auth-profile-migration-([0-9a-f-]{36}))\.bak$`)
+	agentDoctorBackupFileRe = regexp.MustCompile(`(?i)^openclaw-agent\.sqlite\.(?:pre-startup-migration-(?:restart-recovery-)?([0-9a-f-]{36})(?:\.scoped)?|auth-profile-migration-([0-9a-f-]{36}))\.bak$`)
 	hex16Re                = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	nodeErrorExtractRe     = regexp.MustCompile(`(?:^|\n)(?:\w*Error)(?: \[[^\]]+\])?: ([^\n]+)`)
 	requestFieldNames      = []string{"version", "executionId", "operationId", "claimStartedAt", "migrationId", "uid", "slug", "sourceGatewayId", "sourcePodUid", "assignmentEpoch", "mode", "includeActivationManifest", "targetHost", "targetPort", "targetCertificatePem", "transferUser", "transferKey", "resourceAdmission"}
@@ -444,6 +445,22 @@ func isCodexDatabase(rel string) bool {
 
 func isDoctorMigrationBackupDir(name string) bool {
 	m := doctorBackupDirRe.FindStringSubmatch(name)
+	if m == nil {
+		return false
+	}
+	id := m[1]
+	if id == "" {
+		id = m[2]
+	}
+	return uuidRe.MatchString(id)
+}
+
+func isAgentDoctorMigrationBackupDir(name string) bool {
+	return strings.HasPrefix(strings.ToLower(name), agentStoreBasename+".") && isDoctorMigrationBackupDir(name)
+}
+
+func isAgentDoctorMigrationBackupFile(name string) bool {
+	m := agentDoctorBackupFileRe.FindStringSubmatch(name)
 	if m == nil {
 		return false
 	}

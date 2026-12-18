@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -246,6 +247,10 @@ func TestPreservePrelaunchAgentAnchors(t *testing.T) {
 	matches, _ := filepath.Glob(filepath.Join(root, ".octogee-prelaunch-anchors", "held-*", "octogee-alice-coach.sqlite"))
 	if len(matches) != 1 {
 		t.Fatalf("expected 1 preserved alice anchor, got %v", matches)
+	}
+	dirName := filepath.Base(filepath.Dir(matches[0]))
+	if !regexp.MustCompile(`^held-[a-zA-Z0-9]{6}$`).MatchString(dirName) {
+		t.Fatalf("expected 6-char alphanumeric held-XXXXXX archive dir, got %q", dirName)
 	}
 }
 
