@@ -2,6 +2,7 @@ package provisioner
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/mmsecrets"
@@ -293,8 +294,13 @@ func (m *MigrationHTTPState) resumeAssigned(ctx context.Context, slug, migration
 		if err = sysconfiglease.EnableSystemConfigWatch(ctx, m.OpenClawDir, slug, fence); err != nil {
 			return "", err
 		}
-	} else if m.Lifecycle.CustomersDir != "" {
-		if err = clearMigratingInPin(m.Lifecycle.CustomersDir, slug); err != nil {
+	}
+	customersDir := m.Lifecycle.CustomersDir
+	if customersDir == "" && m.OpenClawDir != "" {
+		customersDir = filepath.Join(m.OpenClawDir, "customers")
+	}
+	if customersDir != "" {
+		if err = clearMigratingInPin(customersDir, slug); err != nil {
 			return "", err
 		}
 	}

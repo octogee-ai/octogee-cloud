@@ -1254,6 +1254,7 @@ func (l *LifecycleService) ReconcileOnce(ctx context.Context) error {
 	l.mu.Unlock()
 
 	toMount := append(createMounts, moveMounts...)
+	l.cleanupStaleMigratingInPins(ctx, desiredSet, mountedSet, staleSet)
 	// Fleet moves customer agents at cutover, but only the running isolated
 	// owner can publish this home's gateway state and auxiliary stores.
 	// Reconcile on assignment notification even if the user is already mounted.
@@ -1378,6 +1379,11 @@ func (l *LifecycleService) settleImportedAccountVerification(ctx context.Context
 		l.replaceApplied(slug, NeedsFullAttachFingerprint)
 		l.Log(fmt.Sprintf("[reconcile] %s: Mattermost accounts differ from the mount; remounting", slug))
 		return false, nil
+	}
+	if l.CustomersDir != "" {
+		if err := clearMigratingInPin(l.CustomersDir, slug); err != nil {
+			return false, err
+		}
 	}
 	l.replaceApplied(slug, inner)
 	l.Log(fmt.Sprintf("[reconcile] %s: Mattermost accounts match the mount", slug))
@@ -1618,6 +1624,11 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 		return err
 	}
 	l.Runtime.MarkMounted(slug)
+	if l.CustomersDir != "" {
+		if err := clearMigratingInPin(l.CustomersDir, slug); err != nil {
+			return err
+		}
+	}
 	if len(pendingClones) > 0 {
 		stage = ""
 		l.replaceApplied(slug, PendingCloneAppliedFingerprint(SnapshotConfigFingerprint(snap)))
@@ -2013,6 +2024,81 @@ func (l *LifecycleService) removeSlugConfig(ctx context.Context, slug string) er
 		},
 	}, ApplyConfigPatchOptions{RPC: l.RPC, Cache: l.ConfigCache, Log: l.Log})
 	return err
+}
+
+func (l *LifecycleService) cleanupStaleMigratingInPins(ctx context.Context, desiredSet, mountedSet, staleSet map[string]bool) {
+	if l.CustomersDir == "" {
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	var cfg any
+	var cfgLoaded, cfgFailed bool
+	for _, slug := range ListLocalUserDirs(l.CustomersDir) {
+		pinPath := filepath.Join(l.CustomersDir, slug, MigratingInPinFile)
+		stat, err := os.Lstat(pinPath)
+		if err != nil {
+			continue
+		}
+		l.mu.Lock()
+		busy := l.inFlightSlugs[slug]
+		du, hasDesired := l.desiredUsers[slug]
+		applied := l.appliedFP[slug]
+		l.mu.Unlock()
+		if busy || (l.Runtime != nil && l.Runtime.ActiveProvisioningFor(slug) > 0) {
+			continue
+		}
+		if !stat.Mode().IsRegular() || nowMs-stat.ModTime().UnixMilli() >= MigratingInPinTTLMs {
+			if err := clearMigratingInPin(l.CustomersDir, slug); err != nil && l.Log != nil {
+				l.Log(fmt.Sprintf("[reconcile] %s: clear expired migrating-in pin for %s failed: %v", l.GatewayID, slug, err))
+			}
+			continue
+		}
+		_, verifyPending := accountVerifyPendingFingerprint(applied)
+		if !desiredSet[slug] || !mountedSet[slug] || staleSet[slug] || !hasDesired || !du.EnsureAllowed || verifyPending {
+			continue
+		}
+		if l.Broker == nil || l.Broker.Base == nil {
+			continue
+		}
+		if ok, err := l.CanEnsureSlug(ctx, slug); err != nil || !ok {
+			continue
+		}
+		if !l.coachAccountActive(ctx, slug, &cfg, &cfgLoaded, &cfgFailed) {
+			continue
+		}
+		if err := clearMigratingInPin(l.CustomersDir, slug); err != nil && l.Log != nil {
+			l.Log(fmt.Sprintf("[reconcile] %s: clear serving migrating-in pin for %s failed: %v", l.GatewayID, slug, err))
+		}
+	}
+}
+
+func (l *LifecycleService) coachAccountActive(ctx context.Context, slug string, cached *any, loaded, failed *bool) bool {
+	if !*loaded && !*failed {
+		if l.RPC != nil {
+			res, err := l.RPC.ConfigGet(ctx)
+			if err != nil {
+				*failed = true
+				return false
+			}
+			*cached = res.Config
+			*loaded = true
+		} else if l.OpenClawConfig != "" {
+			raw, err := os.ReadFile(l.OpenClawConfig)
+			if err != nil || json.Unmarshal(raw, cached) != nil {
+				*failed = true
+				return false
+			}
+			*loaded = true
+		} else {
+			*failed = true
+			return false
+		}
+	}
+	if *failed {
+		return false
+	}
+	coach := asMap(mattermostAccounts(*cached)[slug+"-coach"])
+	return coach != nil && coach["enabled"] != false
 }
 
 func (l *LifecycleService) forgetEvicted(slug string) {

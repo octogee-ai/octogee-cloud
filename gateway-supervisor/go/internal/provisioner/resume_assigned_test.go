@@ -242,7 +242,12 @@ func TestResumeCommittedSettingsOnlyAfterAssignment(t *testing.T) {
 			t.Fatalf("unexpected resume reply: %v", reply)
 		}
 	}
+	isolatedCustomers := filepath.Join(root, "customers")
+	check(WriteMigratingInPin(isolatedCustomers, "alice", time.Now().UnixMilli()))
 	resume(body)
+	if _, err := os.Lstat(filepath.Join(isolatedCustomers, "alice", MigratingInPinFile)); !os.IsNotExist(err) {
+		t.Fatalf("isolated resume left migrating-in pin behind: %v", err)
+	}
 	rpc.onReload = nil
 	if rpc.statusCalls != statusBefore+1 {
 		t.Fatal("warning accepted without checking runtime owners")
@@ -270,8 +275,8 @@ func TestResumeCommittedSettingsOnlyAfterAssignment(t *testing.T) {
 	if _, err := m.resumeAssigned(t.Context(), "alice", "mig-shared", 1); err != nil || rpc.reloads != beforeReload || rpc.started != started+2 {
 		t.Fatalf("Shared resume changed reload behavior: %v", err)
 	}
-	if IsMigratingInPinned(m.Lifecycle.CustomersDir, "alice", MigratingInPinTTLMs, time.Now().UnixMilli()) {
-		t.Fatal("Shared resume left migrating-in pin behind")
+	if _, err := os.Lstat(filepath.Join(m.Lifecycle.CustomersDir, "alice", MigratingInPinFile)); !os.IsNotExist(err) || IsMigratingInPinned(m.Lifecycle.CustomersDir, "alice", MigratingInPinTTLMs, time.Now().UnixMilli()) {
+		t.Fatalf("Shared resume left migrating-in pin behind: %v", err)
 	}
 }
 

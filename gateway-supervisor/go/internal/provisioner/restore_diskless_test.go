@@ -117,7 +117,13 @@ func TestDisklessReturnRestore(t *testing.T) {
 		t.Fatal("mounted without complete store evidence")
 	}
 	absent.Store(false)
+	if err := WriteMigratingInPin(l.CustomersDir, "alice", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
 	call(commit, 200)
+	if _, err := os.Lstat(filepath.Join(l.CustomersDir, "alice", MigratingInPinFile)); !os.IsNotExist(err) {
+		t.Fatalf("same-build diskless restore left migrating-in pin behind: %v", err)
+	}
 	// mountRPC saves only the patch. Restore the unchanged engine setting.
 	if err := os.WriteFile(l.OpenClawConfig, []byte(`{"database":{"engine":"postgres"}}`), 0600); err != nil {
 		t.Fatal(err)
@@ -125,7 +131,13 @@ func TestDisklessReturnRestore(t *testing.T) {
 	absent.Store(true)
 	call(commit, 409)
 	absent.Store(false)
+	if err := WriteMigratingInPin(l.CustomersDir, "alice", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
 	call(commit, 200)
+	if _, err := os.Lstat(filepath.Join(l.CustomersDir, "alice", MigratingInPinFile)); !os.IsNotExist(err) {
+		t.Fatalf("same-build diskless restore left migrating-in pin behind: %v", err)
+	}
 	if !rpc.ready || !slices.Contains(l.Runtime.MountedUsers(), "alice") || reports.Load() != 1 || !HasMountedMarker(l.CustomersDir, "alice") {
 		t.Fatal("missing restore receipt")
 	}

@@ -314,14 +314,15 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 		}
 		a := live.Assignment
 		activating := live.Request.BuilderLease != "" && live.Request.ReturnLease == "" && live.Source.GatewayClass == "shared" && live.Target.GatewayClass == "isolated" && h.BoundImportPins()
-		if !activating && !h.OnlyOwnerImportPin(live.Request.Slug) {
+		sharedDrain := live.Request.BuilderLease == "" && live.Request.ReturnLease == "" && live.Source.GatewayClass == "shared" && live.Target.GatewayClass == "shared" && h.BoundImportPins()
+		if !activating && !sharedDrain && !h.OnlyOwnerImportPin(live.Request.Slug) {
 			return unsettled
 		}
 		imported := a.Source == "migrate-user" && a.Epoch >= 1
-		if !imported && !(activating && a.Source == "onboarding" && a.Epoch >= 0 && !slices.Contains(h.MigratingIn, a.Slug)) {
+		if !imported && !((activating || sharedDrain) && a.Source == "onboarding" && a.Epoch >= 0 && !slices.Contains(h.MigratingIn, a.Slug)) {
 			return unsettled
 		}
-		if live.Request.From != id || live.Request.ReturnLease == "" && live.Request.BuilderLease == "" ||
+		if live.Request.From != id || !sharedDrain && live.Request.ReturnLease == "" && live.Request.BuilderLease == "" ||
 			live.Source.Revision != source.Source.Revision || live.Target.Revision != source.Target.Revision ||
 			a.Epoch != source.Assignment.Epoch || a.State != "serving" || a.GatewayID != id ||
 			a.Slug != source.Request.Slug || a.UID != source.Request.UID || a.Revision != source.Assignment.Revision ||
@@ -329,7 +330,7 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 			!slices.ContainsFunc(rows, func(r platformstate.GatewayAssignment) bool { return r.UID == a.UID && r.Revision == a.Revision }) {
 			return unsettled
 		}
-		if activating {
+		if activating || sharedDrain {
 			return confirmImportPins(ctx, tx, id, pod.UID, current, h.MigratingIn, "", "", &live)
 		}
 		if h.TerminalTarget != nil && *h.TerminalTarget != "surge-"+id+"-"+pod.UID {
@@ -548,10 +549,11 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			}
 			return d.armSharedPlan(ctx, initial, src, dst, func() error {
 				for _, end := range []struct {
-					id  string
-					pod surge.SurgePod
-				}{{from, src}, {to, dst}} {
-					if e := d.checkMoveEndpoint(ctx, end.id, end.pod, nil, &initial); e != nil {
+					id     string
+					pod    surge.SurgePod
+					source *migration.MoveState
+				}{{from, src, &initial}, {to, dst, nil}} {
+					if e := d.checkMoveEndpoint(ctx, end.id, end.pod, end.source, &initial); e != nil {
 						return e
 					}
 					if _, e := d.freshPods(ctx, end.id, []surge.SurgePod{end.pod}); e != nil {
