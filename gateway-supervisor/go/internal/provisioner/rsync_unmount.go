@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
@@ -27,6 +28,28 @@ func (l *LifecycleService) endEviction(slug string) {
 	delete(l.inFlightSlugs, slug)
 }
 
+func detachAgentsBatched(ctx context.Context, rpc GatewayRPCClient, ids []string) error {
+	for batch := range slices.Chunk(ids, 5) {
+		if len(batch) == 1 {
+			if err := rpc.AgentsDetach(ctx, batch[0]); err != nil && !IsAgentNotFoundRPCError(err) {
+				return err
+			}
+			continue
+		}
+		if err := rpc.AgentsDetachMany(ctx, batch); err != nil {
+			if !IsAgentNotFoundRPCError(err) {
+				return err
+			}
+			for _, id := range batch {
+				if err := rpc.AgentsDetach(ctx, id); err != nil && !IsAgentNotFoundRPCError(err) {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // A departing agent can already be serving on the destination. Never
 // delete its PostgreSQL store, even if its local anchor remains on disk.
 func (l *LifecycleService) detachDepartingAgents(ctx context.Context, slug string) error {
@@ -40,14 +63,13 @@ func (l *LifecycleService) detachDepartingAgents(ctx context.Context, slug strin
 	if l.ConfigCache != nil {
 		defer l.ConfigCache.Invalidate()
 	}
+	var ids []string
 	for _, id := range sysconfig.AgentIDsFromConfigMap(asMap(cfg.Config)) {
 		if sysconfig.AgentIDBelongsToSlug(id, slug) {
-			if err := l.RPC.AgentsDetach(ctx, id); err != nil && !IsAgentNotFoundRPCError(err) {
-				return err
-			}
+			ids = append(ids, id)
 		}
 	}
-	return nil
+	return detachAgentsBatched(ctx, l.RPC, ids)
 }
 
 func (m *MigrationHTTPState) unmountSource(ctx context.Context, slug, migration string) (bool, error) {

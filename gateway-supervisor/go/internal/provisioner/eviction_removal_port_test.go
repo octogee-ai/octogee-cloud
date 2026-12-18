@@ -46,6 +46,13 @@ func (r *removalRPC) AgentsDetach(_ context.Context, id string) error {
 	return nil
 }
 
+func (r *removalRPC) AgentsDetachMany(_ context.Context, ids []string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.detached = append(r.detached, ids...)
+	return nil
+}
+
 func (r *removalRPC) ConfigPatch(_ context.Context, patch any, base string, replace []string) (ConfigPatchResult, error) {
 	r.mu.Lock()
 	r.patches = append(r.patches, removalPatch{asMap(patch), base, replace})

@@ -239,10 +239,8 @@ func (l *LifecycleService) eraseShared(ctx context.Context, e sharedUnmount, dur
 	if err := l.removeSlugConfig(ctx, slug); err != nil {
 		return false, err
 	}
-	for _, agent := range e.Agents {
-		if err := l.RPC.AgentsDetach(ctx, agent); err != nil && !IsAgentNotFoundRPCError(err) {
-			return false, err
-		}
+	if err := detachAgentsBatched(ctx, l.RPC, e.Agents); err != nil {
+		return false, err
 	}
 	if err := e.checkApplied(ctx, l, true); err != nil {
 		return false, err

@@ -23,6 +23,13 @@ func (r *evictRPC) AgentsDetach(ctx context.Context, id string) error {
 	return r.deliveryRPC.AgentsDetach(ctx, id)
 }
 
+func (r *evictRPC) AgentsDetachMany(ctx context.Context, ids []string) error {
+	if r.detachErr != nil {
+		return r.detachErr
+	}
+	return r.deliveryRPC.AgentsDetachMany(ctx, ids)
+}
+
 func TestRsyncEvictionRequiresDetachAndCurrentOwnership(t *testing.T) {
 	var assigned atomic.Bool
 	assigned.Store(true)
