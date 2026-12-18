@@ -57,6 +57,8 @@ func (m *MigrationHTTPState) HandleConfigPreflight(w http.ResponseWriter, r *htt
 		if errors.Is(err, errReentry) {
 			reason = "shared_runtime_reentry_unavailable"
 		}
+		fmt.Fprintf(os.Stderr, "[gateway-supervisor] config preflight unavailable gateway=%s slug=%s migration=%s kind=%s reason=%s err=%v\n",
+			m.GatewayID, request.slug, env.MigrationID, request.kind, reason, err)
 		writeJSON(w, 409, map[string]any{"error": reason})
 		return
 	}

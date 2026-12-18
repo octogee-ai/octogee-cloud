@@ -601,6 +601,11 @@ func nativeValidationIssues(exitCode int, stdout []byte) ([]string, error) {
 	return nil, errors.New("Target native config validation was inconclusive")
 }
 
+var (
+	privateValidationSem     = make(chan struct{}, 1)
+	privateValidationTimeout = 30 * time.Second
+)
+
 func AssertPrivateRuntimeConfig(openclawDir string, config map[string]any, lookup func(string) string) error {
 	issues, err := privateValidation(context.Background(), openclawDir, config, lookup, false)
 	if err != nil {
@@ -642,9 +647,15 @@ func privateValidation(ctx context.Context, openclawDir string, config map[strin
 	if err := os.WriteFile(configPath, raw, 0o600); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	select {
+	case privateValidationSem <- struct{}{}:
+		defer func() { <-privateValidationSem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, privateValidationTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, resolveOpenClawBinary(lookup), "config", "validate", "--json")
+	cmd := exec.CommandContext(runCtx, resolveOpenClawBinary(lookup), "config", "validate", "--json")
 	cmd.Dir = state
 	env := map[string]string{
 		"HOME":                 home,
@@ -662,6 +673,9 @@ func privateValidation(ctx context.Context, openclawDir string, config map[strin
 	err = cmd.Run()
 	code := 0
 	if err != nil {
+		if runCtx.Err() != nil {
+			return nil, runCtx.Err()
+		}
 		var exitErr *exec.ExitError
 		if !errors.As(err, &exitErr) {
 			return nil, errors.New("Native rejected the edited runtime config")
