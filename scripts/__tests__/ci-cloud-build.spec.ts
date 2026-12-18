@@ -402,7 +402,7 @@ describe("product tripwire", () => {
       "app/fleet-controller/src/main.ts",
       "app/fleet-controller/dist/fleet-controller/src/main.js",
       "app/fleet-controller/dist/fleet-controller/src/lib/ops.d.ts",
-      "octogee-api/dist/gateway-edge/src/index.js.map",
+      "app/gateway-edge/dist/gateway-edge/src/index.js.map",
       "app/core/dist/identity-provider.js",
       "octogee/shared/dist/types/user.d.ts",
       "octogee/extensions/octogee-chat-tools/index.ts",
