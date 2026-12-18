@@ -178,3 +178,93 @@ func TestBatchBuildManyUsesBatchedReaderInConstantQueries(t *testing.T) {
 		t.Fatalf("BuildMany JSON differs from per-user Build:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
 	}
 }
+
+func TestAgentsAcceptsPartialIdentityAndQuarantinesMalformed(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+	projects := []platformstate.WorkspaceProject{
+		{
+			WorkspaceSlug: "northpole17x",
+			ProjectSlug:   "dispatch",
+			OwnerUID:      "u1",
+			Agent: map[string]any{
+				"status":       "ready",
+				"activationId": "act-dispatch",
+				"identity": map[string]any{
+					"name":    "Octo",
+					"persona": "Warm dispatch helper",
+				},
+			},
+		},
+		{
+			WorkspaceSlug: "northpole17x",
+			ProjectSlug:   "avataronly",
+			OwnerUID:      "u1",
+			Agent: map[string]any{
+				"status":       "ready",
+				"activationId": "act-avatar",
+				"identity":     map[string]any{},
+			},
+		},
+		{
+			WorkspaceSlug: "northpole17x",
+			ProjectSlug:   "broken",
+			OwnerUID:      "u1",
+			Agent: map[string]any{
+				"status":       "ready",
+				"activationId": "act-broken",
+				"identity": map[string]any{
+					"name":  "Octo",
+					"emoji": 42,
+				},
+			},
+		},
+		{
+			WorkspaceSlug: "northpole17x",
+			ProjectSlug:   "blankname",
+			OwnerUID:      "u1",
+			Agent: map[string]any{
+				"status":       "ready",
+				"activationId": "act-blank",
+				"identity": map[string]any{
+					"name": "   ",
+				},
+			},
+		},
+	}
+	creds := []platformstate.UserSecret{
+		{Kind: "project-agent-mattermost", SecretID: platformstate.ProjectAgentSecretPrefix + "dispatch", ProjectID: strPtr("dispatch"), MattermostUserID: strPtr("mm-d"), PersonalToken: "tok-d"},
+		{Kind: "project-agent-mattermost", SecretID: platformstate.ProjectAgentSecretPrefix + "avataronly", ProjectID: strPtr("avataronly"), MattermostUserID: strPtr("mm-a"), PersonalToken: "tok-a"},
+		{Kind: "project-agent-mattermost", SecretID: platformstate.ProjectAgentSecretPrefix + "broken", ProjectID: strPtr("broken"), MattermostUserID: strPtr("mm-b"), PersonalToken: "tok-b"},
+		{Kind: "project-agent-mattermost", SecretID: platformstate.ProjectAgentSecretPrefix + "blankname", ProjectID: strPtr("blankname"), MattermostUserID: strPtr("mm-n"), PersonalToken: "tok-n"},
+	}
+
+	rows, _ := Agents(projects, creds, "u1")
+	byProject := map[string]map[string]any{}
+	for _, row := range rows {
+		byProject[row["projectId"].(string)] = row
+	}
+
+	dispatch := byProject["dispatch"]
+	if dispatch["status"] != "ready" || dispatch["activationId"] != "act-dispatch" {
+		t.Fatalf("dispatch without emoji should remain ready, got status=%v activationId=%v", dispatch["status"], dispatch["activationId"])
+	}
+	wantIdentity := map[string]any{"name": "Octo", "emoji": "", "persona": "Warm dispatch helper"}
+	if !reflect.DeepEqual(dispatch["identity"], wantIdentity) {
+		t.Fatalf("dispatch identity = %#v, want %#v", dispatch["identity"], wantIdentity)
+	}
+
+	avatarOnly := byProject["avataronly"]
+	if avatarOnly["status"] != "ready" || avatarOnly["activationId"] != "act-avatar" {
+		t.Fatalf("avatar-only empty identity should remain ready, got status=%v activationId=%v", avatarOnly["status"], avatarOnly["activationId"])
+	}
+	if _, exists := avatarOnly["identity"]; exists {
+		t.Fatalf("empty identity should be omitted, got %#v", avatarOnly["identity"])
+	}
+
+	for _, bad := range []string{"broken", "blankname"} {
+		row := byProject[bad]
+		if row["status"] != "error" || row["activationId"] != nil {
+			t.Fatalf("%s should be quarantined, got status=%v activationId=%v", bad, row["status"], row["activationId"])
+		}
+	}
+}

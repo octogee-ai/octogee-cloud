@@ -2,6 +2,7 @@ package internalroutes
 
 import (
 	"context"
+	"encoding/base64"
 	"io"
 	"net/http"
 	"strings"
@@ -104,5 +105,96 @@ func TestProductAgentLifecycle(t *testing.T) {
 	p.Agent["handoff"] = map[string]any{"status": "pending", "generation": 1}
 	if err := d.DeliverProjectAgent(context.Background(), "u1", "team", "app"); err != nil || posts != 1 || agentObject(p.Agent["handoff"])["status"] != "sent" {
 		t.Fatalf("receipt recovery failed: %v", err)
+	}
+}
+
+func TestSyncProjectAgentAvatarUploadAndPartialIdentity(t *testing.T) {
+	const bot = "ffaohod84tdx5brkg11fsnbhyc"
+	const base = "/workspaces/northpole17x/projects/wishlight/agent/sync"
+	active := "active"
+	mmID := bot
+	p := &platformstate.WorkspaceProject{
+		WorkspaceSlug:     "northpole17x",
+		ProjectSlug:       "wishlight",
+		OwnerUID:          "u1",
+		ProvisioningState: &active,
+		Agent:             map[string]any{"status": "ready", "requestedName": "Octo"},
+	}
+	store := &agentStore{mockPlatformStore: &mockPlatformStore{
+		projs: map[string]*platformstate.WorkspaceProject{"northpole17x/wishlight": p},
+		secrets: map[string]*platformstate.UserSecret{
+			"u1:" + platformstate.ProjectAgentSecretPrefix + "wishlight": {
+				SecretID:         platformstate.ProjectAgentSecretPrefix + "wishlight",
+				Kind:             "project-agent-mattermost",
+				MattermostUserID: &mmID,
+				PersonalToken:    "pat-wishlight",
+			},
+		},
+	}}
+
+	var renamedTo string
+	var uploadedImage []byte
+	client := &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v4/bots/"+bot:
+			renamedTo = string(bodyBytes)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v4/users/"+bot+"/image":
+			uploadedImage = bodyBytes
+		default:
+			t.Errorf("unexpected Mattermost call %s %s", r.Method, r.URL.Path)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})}
+	d := PlatformStateAPIDeps{
+		Store:    store,
+		ChatHost: hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: "https://chat.test", HTTPClient: client}),
+	}
+	h := NewPlatformStateAPIHandler(d)
+
+	// Avatar-only sync with an SVG rasterizes to PNG and uploads to Mattermost without creating a broken empty identity.
+	svg := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#0E3D4A"/><circle cx="32" cy="32" r="16" fill="#FF9A8A"/></svg>`
+	reqBody := `{"actorUid":"u1","avatarBase64":"` + base64.StdEncoding.EncodeToString([]byte(svg)) + `"}`
+	rec := productCall(h, "POST", base, reqBody)
+	if rec.Code != 200 {
+		t.Fatalf("avatar-only sync returned %d: %s", rec.Code, rec.Body)
+	}
+	if _, hasIdentity := p.Agent["identity"]; hasIdentity {
+		t.Fatalf("avatar-only sync should not create empty identity map, got %#v", p.Agent["identity"])
+	}
+	if !strings.Contains(string(uploadedImage), "\x89PNG\r\n\x1a\n") {
+		t.Fatalf("expected PNG upload to Mattermost, got %d bytes", len(uploadedImage))
+	}
+
+	// Partial identity update (name + persona without emoji) normalizes emoji="" and renames the bot.
+	uploadedImage = nil
+	rec = productCall(h, "POST", base, `{"actorUid":"u1","name":"Octo","persona":"Dispatch helper"}`)
+	if rec.Code != 200 {
+		t.Fatalf("partial identity sync returned %d: %s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(renamedTo, `"Octo"`) {
+		t.Fatalf("expected bot rename to Octo, got %q", renamedTo)
+	}
+	ident := agentObject(p.Agent["identity"])
+	if ident["name"] != "Octo" || ident["persona"] != "Dispatch helper" || ident["emoji"] != "" {
+		t.Fatalf("expected normalized identity with emoji=\"\", got %#v", ident)
+	}
+
+	// Secret with empty MattermostUserID or wrong kind skips chat host upload cleanly.
+	empty := "  "
+	store.secrets["u1:"+platformstate.ProjectAgentSecretPrefix+"wishlight"] = &platformstate.UserSecret{
+		SecretID:         platformstate.ProjectAgentSecretPrefix + "wishlight",
+		Kind:             "project-agent-mattermost",
+		MattermostUserID: &empty,
+		PersonalToken:    "pat-wishlight",
+	}
+	uploadedImage = nil
+	renamedTo = ""
+	rec = productCall(h, "POST", base, `{"actorUid":"u1","name":"Octo2","avatarBase64":"`+base64.StdEncoding.EncodeToString([]byte(svg))+`"}`)
+	if rec.Code != 200 {
+		t.Fatalf("sync with empty mm uid returned %d: %s", rec.Code, rec.Body)
+	}
+	if uploadedImage != nil || renamedTo != "" {
+		t.Fatalf("expected no Mattermost calls when MattermostUserID is blank")
 	}
 }
