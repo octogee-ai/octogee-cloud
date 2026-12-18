@@ -550,9 +550,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 		if operator {
 			// An upgraded controller can select a pending automatic wait
 			// before the prior deadline, which must not delay the next step.
-			now := time.Now().Add(-30 * time.Second).UnixMilli()
+			now := time.Now().Add(-4 * time.Minute).UnixMilli()
 			d := deploymentReconciler{store: db, now: func() time.Time { return time.UnixMilli(now) }}
-			for _, delay := range []int64{5000, 15000, 0} {
+			for _, delay := range []int64{30000, 120000, 0} {
 				check(failureErr(d.recordFailure(ctx, load(), now, errors.New(errMoveRosterMounting.Error()))))
 				now += delay
 			}

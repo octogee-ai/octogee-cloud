@@ -218,10 +218,7 @@ func (s *fleetSnapshot) prewarmBackoff(root platformstate.GatewayRoot, owner pla
 	if reason := asString(op.Output["ineligibleReason"]); reason != "" && op.Input["environmentRollout"] == true {
 		return releaseDecision{"blocked", "none", reason, since}
 	}
-	if age < 60000 {
-		return releaseDecision{"blocked", "none", "Previous prewarm was ineligible", since}
-	}
-	return next
+	return releaseDecision{"blocked", "none", "Previous prewarm was ineligible", since}
 }
 
 func (s *fleetSnapshot) canPlanSharedChartReplacement(root platformstate.GatewayRoot, payload map[string]any) bool {

@@ -24,8 +24,6 @@ const (
 	quickReadinessDelayMs = int64(5_000)
 )
 
-var transientRetryDelays = [3]int64{5_000, 15_000, 60_000}
-
 var errGatewayConflict = errors.New("conflicting operation gateway IDs")
 
 func retryHistory(op platformstate.OperationRecord) (int, []any) {
@@ -128,14 +126,11 @@ func legacyReadinessDue(op platformstate.OperationRecord, now int64) bool {
 		}
 		last = end
 	}
-	legacyDelay := int64(120000)
-	currentDelay := transientRetryDelays[1]
+	delay := int64(120000)
 	if streak.streak >= 3 {
-		legacyDelay = 480000
-		currentDelay = transientRetryDelays[2]
+		delay = 480000
 	}
-	recorded := *op.NextAttemptAt - last
-	return now-last >= quickReadinessDelayMs && (recorded == legacyDelay || recorded == currentDelay)
+	return now-last >= quickReadinessDelayMs && *op.NextAttemptAt-last == delay
 }
 
 func quickReadinessPoll(op platformstate.OperationRecord, cause error) bool {
@@ -165,7 +160,7 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 	a := map[string]any{"attempt": attempts, "startedAt": start, "completedAt": now, "error": message, "classification": classification, "steps": []any{}}
 	fast := quickReadinessPoll(op, cause)
 	history := append(slices.Clone(h), a)
-	// At 30s per poll, a sliding window of 20 loses the first three
+	// At 5s per poll, a sliding window of 20 loses the first three
 	// failures before the 30-minute park deadline. Preserve their timestamps
 	// on the newest attempt only while the entire window is one streak.
 	if fast && len(history) > retryHistoryLimit {
@@ -191,7 +186,7 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 	if failed {
 		patch["status"], patch["error"], patch["completedAt"], patch["nextAttemptAt"] = "failed", message, now, platformstate.Clear
 	} else {
-		delay := transientRetryDelays[min(2, max(0, streak-1))]
+		delay := []int64{30000, 120000, 480000}[min(2, max(0, streak-1))]
 		if fast {
 			delay = quickReadinessDelayMs
 		}
