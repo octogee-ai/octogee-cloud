@@ -44,21 +44,21 @@ const (
 )
 
 var (
-	scratchRe              = regexp.MustCompile(`^/tmp/octogee-source-transfer-[A-Za-z0-9_-]+$`)
-	transferIdentityRe     = regexp.MustCompile(`^[A-Za-z0-9_-]{1,200}$`)
-	certPemRe              = regexp.MustCompile(`^-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n?$`)
-	uuidRe                 = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	codexDBBaseRe          = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}\.sqlite$`)
-	sqliteSidecarSuffixRe  = regexp.MustCompile(`(?i)-(?:wal|shm|journal)$`)
-	sqliteLockShapeRe      = regexp.MustCompile(`(?i)\.sqlite\.(?:generation-lock|generation-writer|reindex-lock)\.sqlite$`)
-	sqliteTempShapeRe      = regexp.MustCompile(`(?i)\.sqlite\.(?:backup|memory-reindex|tmp)-([0-9a-f-]{36})$`)
+	scratchRe               = regexp.MustCompile(`^/tmp/octogee-source-transfer-[A-Za-z0-9_-]+$`)
+	transferIdentityRe      = regexp.MustCompile(`^[A-Za-z0-9_-]{1,200}$`)
+	certPemRe               = regexp.MustCompile(`^-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n?$`)
+	uuidRe                  = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	codexDBBaseRe           = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}\.sqlite$`)
+	sqliteSidecarSuffixRe   = regexp.MustCompile(`(?i)-(?:wal|shm|journal)$`)
+	sqliteLockShapeRe       = regexp.MustCompile(`(?i)\.sqlite\.(?:generation-lock|generation-writer|reindex-lock)\.sqlite$`)
+	sqliteTempShapeRe       = regexp.MustCompile(`(?i)\.sqlite\.(?:backup|memory-reindex|tmp)-([0-9a-f-]{36})$`)
 	doctorBackupDirRe       = regexp.MustCompile(`(?i)\.sqlite\.(?:pre-startup-migration-([0-9a-f-]{36})\.postgres|auth-profile-migration-([0-9a-f-]{36}))\.bak$`)
 	agentDoctorBackupFileRe = regexp.MustCompile(`(?i)^openclaw-agent\.sqlite\.(?:pre-startup-migration-(?:restart-recovery-)?([0-9a-f-]{36})(?:\.scoped)?|auth-profile-migration-([0-9a-f-]{36}))\.bak$`)
-	hex16Re                = regexp.MustCompile(`^[0-9a-f]{16}$`)
-	nodeErrorExtractRe     = regexp.MustCompile(`(?:^|\n)(?:\w*Error)(?: \[[^\]]+\])?: ([^\n]+)`)
-	requestFieldNames      = []string{"version", "executionId", "operationId", "claimStartedAt", "migrationId", "uid", "slug", "sourceGatewayId", "sourcePodUid", "assignmentEpoch", "mode", "includeActivationManifest", "targetHost", "targetPort", "targetCertificatePem", "transferUser", "transferKey", "resourceAdmission"}
-	transferIdentityFields = []string{"executionId", "operationId", "migrationId", "uid", "sourceGatewayId", "sourcePodUid", "transferUser"}
-	sqliteCarryExcludeArgs = []string{
+	hex16Re                 = regexp.MustCompile(`^[0-9a-f]{16}$`)
+	nodeErrorExtractRe      = regexp.MustCompile(`(?:^|\n)(?:\w*Error)(?: \[[^\]]+\])?: ([^\n]+)`)
+	requestFieldNames       = []string{"version", "executionId", "operationId", "claimStartedAt", "migrationId", "uid", "slug", "sourceGatewayId", "sourcePodUid", "assignmentEpoch", "mode", "includeActivationManifest", "targetHost", "targetPort", "targetCertificatePem", "transferUser", "transferKey", "resourceAdmission"}
+	transferIdentityFields  = []string{"executionId", "operationId", "migrationId", "uid", "sourceGatewayId", "sourcePodUid", "transferUser"}
+	sqliteCarryExcludeArgs  = []string{
 		"--exclude=*.sqlite-wal",
 		"--exclude=*.sqlite-shm",
 		"--exclude=*.sqlite.reindex-lock.sqlite*",
