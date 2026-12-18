@@ -503,7 +503,7 @@ func testBackToBackSharedDrainPins(t *testing.T, d *deploymentReconciler, shared
 	}
 	type rec = map[string]any
 	const (
-		sharedC         = "shared-drain-c"
+		sharedC         = "shared-c"
 		carolUID        = "b2b-carol-uid"
 		carolSlug       = "b2bcarol"
 		carolArriveOpID = "b2b-carol-arrive-rebuild"
@@ -528,9 +528,9 @@ func testBackToBackSharedDrainPins(t *testing.T, d *deploymentReconciler, shared
 	}
 	check(db.Gateways.CreateRoot(ctx, sharedCRec))
 	for _, u := range []struct{ uid, slug string }{{carolUID, carolSlug}, {daveUID, daveSlug}, {onbUID, onbSlug}} {
-		check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: u.uid, CreatedAt: 1}))
-		check(db.Users.Admit(ctx, u.uid, platformstate.AdmitUserInput{Slug: u.slug, Persona: rec{"name": "Fixture"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
-		check(db.Users.Patch(ctx, u.uid, rec{"openclaw": rec{"status": "complete"}, "gateway": rec{"gatewayId": sharedB, "gatewayAssignedAt": 100}}, nil))
+		check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: u.uid, CreatedAt: 1, AgentStoreShardID: sharedBRoot.AgentStoreShardID}))
+		check(db.Users.Admit(ctx, u.uid, platformstate.AdmitUserInput{Slug: u.slug, Persona: rec{"name": "Fixture"}, CreatedAt: 1, ProvisioningStartedAt: 2, AgentStoreShardID: sharedBRoot.AgentStoreShardID}))
+		check(db.Users.Patch(ctx, u.uid, rec{"openclaw": rec{"status": "complete"}}, nil))
 	}
 
 	// Peer 1 (carol): arrived on sharedB via durable_rebuild (CreatedAt=90 < CutoverCommittedAt=105),
@@ -551,6 +551,7 @@ func testBackToBackSharedDrainPins(t *testing.T, d *deploymentReconciler, shared
 	check(db.Users.SetFence(ctx, carolUID, "migration", rec{"operationId": carolDrainOpID, "state": "moving"}, "absent"))
 	carolDrainOp := carolDrainOpID
 	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: sharedB, UID: carolUID, Slug: carolSlug, Source: "migrate-user", State: "quiescing", Epoch: 1, CreatedAt: 90, UpdatedAt: 200, UpdatedByOperationID: &carolDrainOp}))
+	check(db.Users.Patch(ctx, carolUID, rec{"gateway": rec{"gatewayId": sharedB, "gatewayAssignedAt": 100}}, nil))
 
 	// Peer 2 (dave): arrived on sharedB via completed live Shared move, queued pending to sharedC.
 	davePrior := platformstate.GatewayAssignment{UID: daveUID, Slug: daveSlug, GatewayID: "shared-a", Epoch: 0}
@@ -564,6 +565,9 @@ func testBackToBackSharedDrainPins(t *testing.T, d *deploymentReconciler, shared
 	}))
 	check(db.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: daveUID, MigrationID: "mig-" + daveArriveOp.ID, Slug: daveSlug, SourceGatewayID: "shared-a", TargetGatewayID: sharedB, SnapshotAt: 100, RestoredTo: sharedB, RestoredAt: 109, Records: []any{}, Skipped: []any{}}))
 	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: sharedB, UID: daveUID, Slug: daveSlug, Source: "migrate-user", State: "serving", Epoch: 1, CreatedAt: 108, UpdatedAt: 108, UpdatedByOperationID: &daveArriveOp.ID}))
+	check(db.Users.Patch(ctx, daveUID, rec{"gateway": rec{"gatewayId": sharedB, "gatewayAssignedAt": 108}}, nil))
+	daveEpoch := 1
+	check(db.AgentStores.Put(ctx, daveUID, platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-" + daveSlug + "-coach", GatewayID: &sharedB, AssignmentEpoch: &daveEpoch, StoreID: "22222222-0000-0000-0000-000000000001", Schema: "agent_" + daveSlug, RecordedAt: 108}))
 	daveAssign, err := db.Gateways.GetAssignment(ctx, sharedB, daveUID)
 	check(err)
 	daveDrainSpec := adminapi.SharedDrainMove(*daveAssign, sharedC, 0)
@@ -575,6 +579,7 @@ func testBackToBackSharedDrainPins(t *testing.T, d *deploymentReconciler, shared
 
 	// Peer 3 (onboarding user on sharedB with no pin).
 	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: sharedB, UID: onbUID, Slug: onbSlug, Source: "onboarding", State: "serving", Epoch: 0, CreatedAt: 100, UpdatedAt: 100}))
+	check(db.Users.Patch(ctx, onbUID, rec{"gateway": rec{"gatewayId": sharedB, "gatewayAssignedAt": 100}}, nil))
 
 	// Enqueue departing drain for alice (who arrived via durable_rebuild on sharedB).
 	aliceAssign, err := db.Gateways.GetAssignment(ctx, sharedB, aliceUID)
