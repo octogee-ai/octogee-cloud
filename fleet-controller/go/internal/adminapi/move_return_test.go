@@ -106,3 +106,271 @@ func TestPostgresLiveReturnAdmission(t *testing.T) {
 		})
 	}
 }
+
+func TestReusablePreStartFailedReturn(t *testing.T) {
+	str := func(s string) *string { return &s }
+	i64 := func(v int64) *int64 { return &v }
+	nint := func(v int) *int { return &v }
+	bval := func(v bool) *bool { return &v }
+
+	m := PlacementMove{
+		UID:    "u-1",
+		Slug:   "ceckert",
+		From:   "ceckert-m-cf3cad90",
+		To:     "shared-new",
+		ID:     "builder-return-ceckert-m-cf3cad90-g69",
+		Source: leaseSource,
+	}
+	src := &platformstate.GatewayRoot{GatewayID: m.From, GatewayClass: "isolated"}
+	dst := &platformstate.GatewayRoot{GatewayID: m.To, GatewayClass: "shared"}
+	base := func() *platformstate.OperationRecord {
+		return &platformstate.OperationRecord{
+			ID:             m.ID,
+			Kind:           "migrate-user",
+			Status:         "failed",
+			Origin:         str("automatic"),
+			CreatedBy:      str(placementActor),
+			CreatedAt:      1000,
+			CompletedAt:    i64(5000),
+			LastProgressAt: i64(5000),
+			WaitingOn:      str("parked; an operator resumes it"),
+			Attempts:       nint(6),
+			Error:          str("superseded by release 11 rollout before ship_prod convergence"),
+			GatewayID:      str("shared-retired"),
+			InputUID:       str(m.UID),
+			ExpireAt:       i64(9000),
+			Steps:          []any{},
+			AttemptHistory: []any{
+				map[string]any{"attempt": 1, "classification": "transient", "startedAt": 1100, "completedAt": 1200, "error": "migrate-user failed (abc)", "steps": []any{}},
+			},
+			Input: map[string]any{
+				"uid":           m.UID,
+				"userSlug":      m.Slug,
+				"fromGatewayId": m.From,
+				"toGatewayId":   "shared-retired",
+				"source":        leaseSource,
+			},
+		}
+	}
+
+	if !reusablePreStartFailedReturn(base(), m, src, dst) {
+		t.Fatal("expected pre-start failed return to be reusable")
+	}
+	withFalseRollback := base()
+	withFalseRollback.RolledBack = bval(false)
+	if !reusablePreStartFailedReturn(withFalseRollback, m, src, dst) {
+		t.Fatal("expected pre-start failed return with rolledBack=false to be reusable")
+	}
+
+	rejections := []struct {
+		name   string
+		mutate func(*platformstate.OperationRecord, *PlacementMove, *platformstate.GatewayRoot, *platformstate.GatewayRoot)
+	}{
+		{"started", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.StartedAt = i64(2000)
+		}},
+		{"firstStarted", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.FirstStartedAt = i64(2000)
+		}},
+		{"lastResumed", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.LastResumedAt = i64(2000)
+		}},
+		{"steps", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.Steps = []any{map[string]any{"name": "quiesce"}}
+		}},
+		{"attemptHistorySteps", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.AttemptHistory = []any{map[string]any{"attempt": 1, "steps": []any{map[string]any{"name": "quiesce"}}}}
+		}},
+		{"progress", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.Progress = []any{map[string]any{"stage": "copy"}}
+		}},
+		{"output", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.Output = map[string]any{"phase": "quiescing"}
+		}},
+		{"rolledBackTrue", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.RolledBack = bval(true)
+		}},
+		{"cutoverCommitted", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.CutoverCommittedAt = i64(3000)
+		}},
+		{"schedulerHandoff", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.SchedulerHandoff = map[string]any{"id": "h"}
+		}},
+		{"sourceTransferExecution", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.SourceTransferExecution = map[string]any{"id": "t"}
+		}},
+		{"userMigrationV2", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.UserMigrationV2 = map[string]any{"phase": "copy"}
+		}},
+		{"cancellationRequested", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.CancellationRequestedAt = i64(4000)
+		}},
+		{"cancelledByDeletion", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.CancelledByDeletionID = str("del-1")
+		}},
+		{"superseded", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.SupersededBy = map[string]any{"operationId": "op-2"}
+		}},
+		{"retryRequested", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.RetryRequestedAt = i64(4000)
+		}},
+		{"restoreAttempt", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.RestoreAttempt = map[string]any{"attempt": 1}
+		}},
+		{"sourceRuntimeRecovery", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.SourceRuntimeRecovery = map[string]any{"phase": "pending"}
+		}},
+		{"statusRolledBack", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.Status = "rolled-back"
+		}},
+		{"durableRecoveryInput", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.Input["durableRecovery"] = true
+		}},
+		{"durableRebuildInput", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.Input["durableRebuild"] = true
+		}},
+		{"wrongFromGateway", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.Input["fromGatewayId"] = "other-iso"
+		}},
+		{"gatewayIdMismatch", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.GatewayID = str("shared-other")
+		}},
+		{"nonLeaseSource", func(_ *platformstate.OperationRecord, mv *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			mv.Source = placementSource
+		}},
+		{"durableRecoveryMove", func(_ *platformstate.OperationRecord, mv *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			mv.DurableRecovery = true
+		}},
+		{"sharedSourceClass", func(_ *platformstate.OperationRecord, _ *PlacementMove, s, _ *platformstate.GatewayRoot) {
+			s.GatewayClass = "shared"
+		}},
+		{"isolatedTargetClass", func(_ *platformstate.OperationRecord, _ *PlacementMove, _, d *platformstate.GatewayRoot) {
+			d.GatewayClass = "isolated"
+		}},
+	}
+
+	for _, tc := range rejections {
+		t.Run(tc.name, func(t *testing.T) {
+			op := base()
+			mv := m
+			s := *src
+			d := *dst
+			tc.mutate(op, &mv, &s, &d)
+			if reusablePreStartFailedReturn(op, mv, &s, &d) {
+				t.Fatalf("expected %s to be rejected", tc.name)
+			}
+		})
+	}
+}
+
+func TestPostgresRearmPreStartFailedReturn(t *testing.T) {
+	ctx := t.Context()
+	db := postgresAdminFixture(t)
+	scenarios := []string{"rearm-active-new-target", "rearm-returning-same-target", "reject-started", "reject-steps", "reject-cutover", "reject-cancelled"}
+	for i, scenario := range scenarios {
+		t.Run(scenario, func(t *testing.T) {
+			suffix := strconv.Itoa(i)
+			uid, slug, from, to := "u-rearm-"+suffix, "rearm"+suffix, "builder-rearm"+suffix, "shared-new"+suffix
+			priorTo := "shared-old" + suffix
+			if scenario == "rearm-returning-same-target" {
+				priorTo = to
+			}
+			m := PlacementMove{UID: uid, Slug: slug, From: from, To: to, ID: "builder-return-" + from + "-g69", Source: leaseSource}
+			f := placementFixture{t: t, db: db, now: 50000}
+			f.root(to, nil)
+			f.runtime(to, f.ready(), nil)
+			f.check(f.db.FleetRegistry.Patch(ctx, to, placementRow{"kubernetes": placementRow{"status": "ready", "readyPods": 1, "totalPods": 1, "observedAt": 49000}}, nil))
+			f.user(uid, slug, "", placementRow{"openclaw": placementRow{"status": "complete"}})
+			f.isolated(from, uid, slug, placementRow{"allocation": placementRow{"leaseId": "lease", "generation": 69, "claimedByUid": uid}})
+			f.check(f.db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "migrate-user", State: "serving", Epoch: 170, CreatedAt: 1000, UpdatedAt: 1000}))
+			f.mirror(uid, from)
+			l := placementRow{"leaseId": "lease", "generation": 69, "status": "active", "builderSlug": slug, "sourceGatewayId": priorTo, "sourceAssignmentEpoch": 169, "targetGatewayId": from, "activationOperationId": "builder-activate-" + from + "-g69", "activeAt": 1200}
+			if scenario == "rearm-returning-same-target" {
+				l["status"], l["returningAt"], l["returnOperationId"] = "returning", 1500, m.ID
+			}
+			f.lease(uid, l)
+
+			priorRow := placementRow{
+				"kind":           "migrate-user",
+				"status":         "failed",
+				"origin":         "automatic",
+				"createdBy":      placementActor,
+				"createdAt":      2000,
+				"completedAt":    4000,
+				"lastProgressAt": 4000,
+				"waitingOn":      "parked; an operator resumes it",
+				"attempts":       6,
+				"error":          "superseded by release 11 rollout before ship_prod convergence",
+				"gatewayId":      priorTo,
+				"inputUid":       uid,
+				"expireAt":       99999,
+				"steps":          []any{},
+				"attemptHistory": []any{placementRow{"attempt": 1, "classification": "transient", "startedAt": 2100, "completedAt": 2200, "error": "migrate-user failed (deadbeef)", "steps": []any{}}},
+				"input":          placementRow{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": priorTo, "source": leaseSource},
+			}
+			switch scenario {
+			case "reject-started":
+				priorRow["startedAt"] = 2100
+			case "reject-steps":
+				priorRow["steps"] = []any{placementRow{"name": "quiesce", "status": "done"}}
+			case "reject-cutover":
+				priorRow["cutoverCommittedAt"] = 3500
+			case "reject-cancelled":
+				priorRow["cancellationRequestedAt"] = 3600
+			}
+			f.operation(m.ID, priorRow)
+
+			getOp := func() *platformstate.OperationRecord {
+				op, e := f.db.Journal.GetOperation(ctx, m.ID)
+				f.check(e)
+				return op
+			}
+			getUser := func() *platformstate.PlatformUserRecord { u, e := f.db.Users.Get(ctx, uid); f.check(e); return u }
+			beforeOp, beforeUser := getOp(), getUser()
+			assertUnchanged := func() {
+				t.Helper()
+				if getOp().Revision != beforeOp.Revision || getUser().Revision != beforeUser.Revision {
+					t.Fatal("changed state on refusal or preview")
+				}
+			}
+
+			shouldSucceed := scenario == "rearm-active-new-target" || scenario == "rearm-returning-same-target"
+			dryOut, err := m.Enqueue(ctx, f.db, f.now, true)
+			if shouldSucceed != (err == nil) {
+				t.Fatalf("dry-run unexpected err=%v", err)
+			}
+			if shouldSucceed && dryOut["outcome"] != "rearmed" {
+				t.Fatalf("expected dry-run outcome rearmed, got %v", dryOut["outcome"])
+			}
+			assertUnchanged()
+
+			out, err := m.Enqueue(ctx, f.db, f.now, false)
+			if !shouldSucceed {
+				if err == nil {
+					t.Fatal("unsafe pre-start rearm accepted")
+				}
+				assertUnchanged()
+				return
+			}
+			f.check(err)
+			if out["outcome"] != "rearmed" {
+				t.Fatalf("expected outcome rearmed, got %v", out["outcome"])
+			}
+			afterOp, afterUser := getOp(), getUser()
+			if afterOp.Status != "pending" || afterOp.CreatedAt != 2000 || ptrStringValue(afterOp.GatewayID) != to || afterOp.Input["toGatewayId"] != to ||
+				afterOp.StartedAt != nil || afterOp.CompletedAt != nil || afterOp.LastProgressAt != nil || afterOp.WaitingOn != nil ||
+				afterOp.Attempts != nil || afterOp.Error != nil || len(afterOp.AttemptHistory) != 0 || afterOp.ExpireAt != nil || len(afterOp.Steps) != 0 {
+				t.Fatalf("rearmed operation not cleanly reset: %+v", afterOp)
+			}
+			next := afterUser.ActivationLease
+			if next["status"] != "returning" || next["returnOperationId"] != m.ID || next["returningAt"] == nil {
+				t.Fatalf("lease not bound on rearm: %+v", next)
+			}
+			again, err := m.Enqueue(ctx, f.db, f.now+1, false)
+			f.check(err)
+			if again["outcome"] != "already-enqueued" || getOp().Revision != afterOp.Revision || getUser().Revision != afterUser.Revision {
+				t.Fatalf("replay mutated rearmed return: out=%v", again)
+			}
+		})
+	}
+}

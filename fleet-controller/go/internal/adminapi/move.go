@@ -25,6 +25,52 @@ type PlacementMove struct {
 	Pair                            string
 }
 
+func attemptHistoryNeverRanSteps(history []any) bool {
+	for _, raw := range history {
+		entry, ok := raw.(map[string]any)
+		if !ok {
+			return false
+		}
+		if rawSteps, present := entry["steps"]; present && rawSteps != nil {
+			steps, ok := rawSteps.([]any)
+			if !ok || len(steps) != 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func reusablePreStartFailedReturn(prior *platformstate.OperationRecord, m PlacementMove, source, target *platformstate.GatewayRoot) bool {
+	if prior == nil || m.Source != leaseSource || m.DurableRecovery || m.Drain || source == nil || target == nil || source.GatewayClass != "isolated" || target.GatewayClass != "shared" {
+		return false
+	}
+	priorTo := asString(prior.Input["toGatewayId"])
+	expectedPriorInput := map[string]any{"uid": m.UID, "userSlug": m.Slug, "fromGatewayId": m.From, "toGatewayId": priorTo, "source": leaseSource}
+	if prior.Kind != "migrate-user" || prior.Status != "failed" ||
+		ptrStringValue(prior.CreatedBy) != placementActor || ptrStringValue(prior.Origin) != "automatic" || ptrStringValue(prior.InputUID) != m.UID ||
+		priorTo == "" || priorTo == m.From || ptrStringValue(prior.GatewayID) != priorTo ||
+		!reflect.DeepEqual(expectedPriorInput, prior.Input) {
+		return false
+	}
+	if prior.StartedAt != nil || prior.FirstStartedAt != nil || prior.LastResumedAt != nil ||
+		len(prior.Steps) != 0 || len(prior.Progress) != 0 || len(prior.Output) != 0 ||
+		(prior.RolledBack != nil && *prior.RolledBack) ||
+		!attemptHistoryNeverRanSteps(prior.AttemptHistory) {
+		return false
+	}
+	return prior.UserMigrationV2 == nil && prior.SourceTransferExecution == nil &&
+		prior.SchedulerHandoff == nil && prior.SchedulerHandoffReleased == nil && prior.SchedulerHandoffReleasedAt == nil && prior.SchedulerHandoffLost == nil &&
+		prior.CutoverCommittedAt == nil &&
+		prior.CancellationRequestedAt == nil && prior.CancelledByDeletionID == nil &&
+		prior.RetryRequestedAt == nil && prior.RetryRequestedBy == nil &&
+		prior.SupersededBy == nil &&
+		prior.RestoreAttempt == nil && prior.RestoreRuntimeRecovery == nil && prior.SourceRuntimeRecovery == nil &&
+		prior.SourceRecoverySupersededBy == nil && prior.SourceRecoveryRequestedAt == nil && prior.SourceRecoveryRequestedBy == nil &&
+		len(prior.NativeReturnSourceRecoveryReceipts) == 0 &&
+		prior.ForceDrainRequest == nil
+}
+
 func SharedDrainMove(a platformstate.GatewayAssignment, to string, limit int64) PlacementMove {
 	id := "placement-" + helm.CanonicalFingerprint([]any{a.UID, a.Slug, a.GatewayID, to, a.Epoch})[:32]
 	return PlacementMove{UID: a.UID, Slug: a.Slug, From: a.GatewayID, To: to, ID: id, Source: placementSource, Expected: limit, Drain: true, Pair: to}
@@ -78,7 +124,8 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 	if m.DurableRecovery {
 		return m.enqueueDiskless(ctx, tx, source, target, u, prior, input, now, dry)
 	}
-	if prior != nil {
+	rearm := reusablePreStartFailedReturn(prior, m, source, target)
+	if prior != nil && !rearm {
 		if prior.Kind != "migrate-user" || ptrStringValue(prior.CreatedBy) != placementActor || ptrStringValue(prior.Origin) != "automatic" || ptrStringValue(prior.GatewayID) != m.To || ptrStringValue(prior.InputUID) != m.UID || !reflect.DeepEqual(input, prior.Input) || prior.CancellationRequestedAt != nil || prior.SupersededBy != nil || !slices.Contains([]string{"pending", "running", "succeeded"}, prior.Status) {
 			return refuse("existing migration requires recovery")
 		}
@@ -188,6 +235,33 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 				return "", err
 			}
 		}
+	}
+	if rearm {
+		if !dry {
+			if err := tx.Journal.PatchOperation(ctx, m.ID, map[string]any{
+				"status":         "pending",
+				"gatewayId":      m.To,
+				"input":          input,
+				"steps":          []any{},
+				"completedAt":    platformstate.Clear,
+				"lastProgressAt": platformstate.Clear,
+				"nextAttemptAt":  platformstate.Clear,
+				"queuedAt":       platformstate.Clear,
+				"waitingOn":      platformstate.Clear,
+				"attempts":       platformstate.Clear,
+				"resumeCount":    platformstate.Clear,
+				"error":          platformstate.Clear,
+				"rolledBack":     platformstate.Clear,
+				"attemptHistory": platformstate.Clear,
+				"output":         platformstate.Clear,
+				"progress":       platformstate.Clear,
+				"stallPark":      platformstate.Clear,
+				"expireAt":       platformstate.Clear,
+			}, &platformstate.OperationFence{Revision: prior.Revision, Statuses: []string{"failed"}, HasStartedAt: true}); err != nil {
+				return "", err
+			}
+		}
+		return "rearmed", nil
 	}
 	if !dry {
 		if err := tx.Journal.CreateOperation(ctx, map[string]any{"id": m.ID, "kind": "migrate-user", "status": "pending", "origin": "automatic", "createdBy": placementActor, "createdAt": now, "input": input, "steps": []any{}, "gatewayId": m.To, "inputUid": m.UID}); err != nil {
