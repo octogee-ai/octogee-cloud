@@ -200,3 +200,55 @@ func TestServerWiresPublicAppOriginsAndLocalOriginsForCORS(t *testing.T) {
 		}
 	}
 }
+
+func TestServerKeepsValidPublicAppOriginsWhenOneEntryIsMalformed(t *testing.T) {
+	netSim := newPipeNetwork(t)
+	var warnMsg string
+	var warnMeta map[string]any
+	env := map[string]string{
+		"K8S_NAMESPACE":      "octogee",
+		"PUBLIC_APP_ORIGINS": "https://app.example.com, https://bad.example.com/, https://alt.example.com",
+	}
+	router := NewServer(ServerOptions{
+		Getenv: func(k string) string { return env[k] },
+		Warn: func(msg string, meta map[string]any) {
+			warnMsg = msg
+			warnMeta = meta
+		},
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			return nil, &net.DNSError{Err: "no such host", Name: "gateway-edge-shared-retired.octogee.svc.cluster.local", IsNotFound: true}
+		},
+	})
+	routerAddr := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+
+	if warnMsg != "[gateway-router] skipping invalid PUBLIC_APP_ORIGINS entries" || warnMeta["validCount"] != 2 {
+		t.Fatalf("unexpected warn log: %q %v", warnMsg, warnMeta)
+	}
+
+	for _, origin := range []string{"https://app.example.com", "https://alt.example.com"} {
+		req, _ := http.NewRequest(http.MethodOptions, "http://"+routerAddr+"/g/shared-retired/chat-model", nil)
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Access-Control-Request-Method", "GET")
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusNoContent || res.Header.Get("Access-Control-Allow-Origin") != origin {
+			t.Fatalf("origin=%s: status=%d allow-origin=%q", origin, res.StatusCode, res.Header.Get("Access-Control-Allow-Origin"))
+		}
+	}
+
+	badReq, _ := http.NewRequest(http.MethodOptions, "http://"+routerAddr+"/g/shared-retired/chat-model", nil)
+	badReq.Header.Set("Origin", "https://bad.example.com")
+	badReq.Header.Set("Access-Control-Request-Method", "GET")
+	badRes, err := client.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRes.Body.Close()
+	if got := badRes.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("malformed origin should not be allowed, got %q", got)
+	}
+}

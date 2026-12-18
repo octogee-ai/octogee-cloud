@@ -1579,3 +1579,45 @@ func TestParsePublicAppOrigins(t *testing.T) {
 		}
 	}
 }
+
+func TestRouterCORSPreflightMergesValidatedRequestedHeaders(t *testing.T) {
+	netSim := newPipeNetwork(t)
+	router := NewRouter(RouterOptions{
+		Namespace:      "octogee",
+		AllowedOrigins: []string{"https://app.example.com"},
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			t.Fatal("preflight must not dial upstream")
+			return nil, nil
+		},
+	})
+	routerAddr := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+
+	req, _ := http.NewRequest(http.MethodOptions, "http://"+routerAddr+"/g/shared-retired/chat-model", nil)
+	req.Header.Set("Origin", "https://app.example.com")
+	req.Header.Set("Access-Control-Request-Method", "GET")
+	req.Header.Set("Access-Control-Request-Headers", "authorization, Last-Event-ID, X-Request-Id, traceparent, bad header, x/invalid")
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", res.StatusCode)
+	}
+	got := res.Header.Get("Access-Control-Allow-Headers")
+	for _, want := range []string{"Content-Type", "Authorization", "Last-Event-ID", "X-Request-Id", "traceparent"} {
+		if !headerContainsToken(res.Header, "Access-Control-Allow-Headers", want) {
+			t.Fatalf("Access-Control-Allow-Headers = %q, missing %q", got, want)
+		}
+	}
+	for _, forbidden := range []string{"bad header", "x/invalid"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("Access-Control-Allow-Headers = %q, must not include invalid token %q", got, forbidden)
+		}
+	}
+	if !headerContainsToken(res.Header, "Vary", "Origin") || !headerContainsToken(res.Header, "Vary", "Access-Control-Request-Headers") {
+		t.Fatalf("Vary = %v, want Origin and Access-Control-Request-Headers", res.Header.Values("Vary"))
+	}
+}
