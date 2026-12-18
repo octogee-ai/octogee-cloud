@@ -280,11 +280,11 @@ func TestIsAllowedWSOrigin(t *testing.T) {
 
 	configured := func(k string) string {
 		if k == "OCTOGEE_ALLOWED_WS_ORIGINS" {
-			return " https://app.example.com , https://app-octogee-test.web.app "
+			return " https://app.example.com , https://alt.example.com "
 		}
 		return ""
 	}
-	if !IsAllowedWSOrigin("https://app.example.com", true, configured) || !IsAllowedWSOrigin("https://app-octogee-test.web.app", true, configured) {
+	if !IsAllowedWSOrigin("https://app.example.com", true, configured) || !IsAllowedWSOrigin("https://alt.example.com", true, configured) {
 		t.Fatal("expected configured origins allowed")
 	}
 	if IsAllowedWSOrigin("http://localhost:4322", true, configured) || IsAllowedWSOrigin("https://other.example.com", true, configured) || IsAllowedWSOrigin("", false, configured) {

@@ -226,8 +226,7 @@ export function productFindings(paths, exists) {
     if (path.endsWith("/") || path.startsWith("usr/")) continue;
     if (/(?:^|\/)node_modules\/@octogee\/product-/.test(path)) { findings.add(path); continue; }
     if (path.includes("node_modules/")) continue;
-    if (/(?:^|\/)llm-broker\/(?:src|dist)\//.test(path)) { findings.add(path); continue; }
-    if (/(?:^|\/)gateway-edge\/(?:src|dist)\//.test(path)) { findings.add(path); continue; }
+    if (/(?:^|\/)(?:llm-broker|gateway-edge)\/(?:src|dist)\//.test(path)) { findings.add(path); continue; }
     if (path.split("/").includes("product")) { findings.add(path); continue; }
     for (const [pattern, sources] of sourceRules) {
       const match = path.match(pattern);
