@@ -53,9 +53,10 @@ func reusablePreStartFailedReturn(prior *platformstate.OperationRecord, m Placem
 		!reflect.DeepEqual(expectedPriorInput, prior.Input) {
 		return false
 	}
+	rolledBackPreStartCancel := prior.RolledBack != nil && *prior.RolledBack && ptrStringValue(prior.Error) == migration.CancelledBeforeStart
 	if prior.StartedAt != nil || prior.FirstStartedAt != nil || prior.LastResumedAt != nil ||
 		len(prior.Steps) != 0 || len(prior.Progress) != 0 || len(prior.Output) != 0 ||
-		(prior.RolledBack != nil && *prior.RolledBack) ||
+		(prior.RolledBack != nil && *prior.RolledBack && !rolledBackPreStartCancel) ||
 		!attemptHistoryNeverRanSteps(prior.AttemptHistory) {
 		return false
 	}
