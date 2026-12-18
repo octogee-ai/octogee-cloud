@@ -10,6 +10,39 @@ import (
 
 var initialConfigSharedSlot = regexp.MustCompile("^shared-[a-f0-9]{12}$")
 
+func compensatedSharedRetryChain(
+	current platformstate.OperationRecord,
+	history []platformstate.OperationRecord,
+	verifyParent func(child, parent platformstate.OperationRecord) (bool, error),
+) (map[string]bool, bool, error) {
+	byID := make(map[string]platformstate.OperationRecord, len(history))
+	for _, op := range history {
+		byID[op.ID] = op
+	}
+	compensated := map[string]bool{}
+	child := current
+	for child.Input["sharedRebuildRetryOf"] != nil {
+		parentID := textField(child.Input, "sharedRebuildRetryOf")
+		if parentID == "" || parentID == current.ID || compensated[parentID] {
+			return nil, false, nil
+		}
+		parent, ok := byID[parentID]
+		if !ok {
+			return nil, false, nil
+		}
+		valid, err := verifyParent(child, parent)
+		if err != nil {
+			return nil, false, err
+		}
+		if !valid || parent.RestoreAttempt != nil || parent.Status != "failed" || parent.CutoverCommittedAt != nil || len(parent.SourceRuntimeRecovery) != 1 || parent.SourceRuntimeRecovery["sharedSourceRollback"] != "complete" {
+			return nil, false, nil
+		}
+		compensated[parentID] = true
+		child = parent
+	}
+	return compensated, true, nil
+}
+
 func (r *rebuildRun) initialConfig(ctx context.Context) ([2]int64, error) {
 	var proof [2]int64
 	err := r.tx(ctx, func(tx *platformstate.Store) error {
@@ -25,28 +58,25 @@ func (r *rebuildRun) initialConfig(ctx context.Context) ([2]int64, error) {
 		if err != nil {
 			return err
 		}
-		retry := textField(r.op.Input, "sharedRebuildRetryOf")
-		verified := r.op.Input["sharedRebuildRetryOf"] == nil
+		compensated, ok, err := compensatedSharedRetryChain(*r.op, history, func(child, parent platformstate.OperationRecord) (bool, error) {
+			return adminapi.IsSharedRetryParent(ctx, tx, child, parent)
+		})
+		if err != nil || !ok {
+			return err
+		}
 		var moves []platformstate.OperationRecord
 		for _, op := range history {
 			if op.ID == r.id {
 				continue
 			}
-			if retry != "" && op.ID == retry {
-				verified, err = adminapi.IsSharedRetryParent(ctx, tx, *r.op, op)
-				if err != nil || !verified {
-					return err
-				}
-			}
-			compensated := verified && op.ID == retry && op.Status == "failed" && op.CutoverCommittedAt == nil && len(op.SourceRuntimeRecovery) == 1 && op.SourceRuntimeRecovery["sharedSourceRollback"] == "complete"
-			if op.RestoreAttempt != nil || op.SourceRuntimeRecovery != nil && !compensated {
+			if op.RestoreAttempt != nil || op.SourceRuntimeRecovery != nil && !compensated[op.ID] {
 				return nil
 			}
 			if op.CutoverCommittedAt != nil {
 				moves = append(moves, op)
 			}
 		}
-		if !verified || len(moves) != r.epoch {
+		if len(moves) != r.epoch {
 			return nil
 		}
 		slices.SortFunc(moves, func(a, b platformstate.OperationRecord) int {

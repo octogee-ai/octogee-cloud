@@ -12,6 +12,19 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
+type condition struct {
+	Type               string `json:"type"`
+	Status             string `json:"status"`
+	LastTransitionTime string `json:"lastTransitionTime"`
+}
+type gitRepo struct {
+	CloneURL string `json:"cloneUrl"`
+	SSHURL   string `json:"sshUrl"`
+}
+type gitOutputs struct {
+	Owner        string             `json:"owner"`
+	Repositories map[string]gitRepo `json:"repositories"`
+}
 type chat struct {
 	UserID, TeamID, AgentBotUserID string
 	Channels                       struct{ General, Agent string }
@@ -22,18 +35,69 @@ type resource struct {
 	Spec                                 object
 	Status                               struct {
 		ObservedGeneration int64
-		Conditions         []struct{ Type, Status string }
-		Outputs            struct{ Chat chat }
+		Conditions         []condition
+		Outputs            struct {
+			Chat chat
+			Git  gitOutputs
+		}
 	}
 }
 
-func (p *resource) ready(field string) bool {
-	for _, c := range p.Status.Conditions {
-		if c.Type == field {
-			return c.Status == "True"
+func (p *resource) condition(field string) *condition {
+	for i := range p.Status.Conditions {
+		if p.Status.Conditions[i].Type == field {
+			return &p.Status.Conditions[i]
 		}
 	}
-	return false
+	return nil
+}
+func (p *resource) ready(field string) bool {
+	c := p.condition(field)
+	return c != nil && c.Status == "True"
+}
+func (p *resource) gitWorkspace(slug string, startedAt *int64, now int64) (string, int64, error) {
+	c := p.condition("GitReady")
+	if c == nil || c.Status != "True" {
+		return "", 0, nil
+	}
+	g := p.Status.Outputs.Git
+	if g.Owner != "" && g.Owner != slug {
+		return "", 0, errSlug
+	}
+	repoURL := strings.TrimSpace(g.Repositories["workspace"].CloneURL)
+	if repoURL == "" || len(repoURL) > 2048 {
+		return "", 0, nil
+	}
+	at := now
+	if c.LastTransitionTime != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, c.LastTransitionTime); err == nil && parsed.UnixMilli() > 0 {
+			at = parsed.UnixMilli()
+		}
+	}
+	if startedAt != nil && *startedAt > 0 && at < *startedAt {
+		at = *startedAt
+	}
+	return repoURL, at, nil
+}
+func gitMirrorPatch(u *platformstate.PlatformUserRecord, repoURL string, gitCreatedAt int64) object {
+	if repoURL == "" {
+		return nil
+	}
+	prov := object{}
+	if u.Provisioning.GitRepoURL == "" {
+		prov["gitRepoUrl"] = repoURL
+	}
+	if u.Provisioning.GitCreatedAt == nil {
+		at := gitCreatedAt
+		if u.Provisioning.StartedAt != nil && *u.Provisioning.StartedAt > 0 && at < *u.Provisioning.StartedAt {
+			at = *u.Provisioning.StartedAt
+		}
+		prov["gitCreatedAt"] = at
+	}
+	if len(prov) == 0 {
+		return nil
+	}
+	return prov
 }
 func str(v *string) string {
 	if v == nil {
@@ -124,36 +188,46 @@ func held(ctx context.Context, db *platformstate.Store, u *platformstate.Platfor
 	return holders, nil
 }
 func (s *Sync) mirror(ctx context.Context, u *platformstate.PlatformUserRecord, p *resource) error {
-	c := p.Status.Outputs.Chat
-	if p.Generation < 1 || p.Status.ObservedGeneration < p.Generation || !p.ready("ChatReady") || !p.ready("CredentialsIssued") || c.UserID == "" || c.TeamID == "" || c.AgentBotUserID == "" || c.Channels.General == "" {
+	if p.Generation < 1 || p.Status.ObservedGeneration < p.Generation {
 		return nil
 	}
-	heldIDs, err := held(ctx, s.store, u, c)
+	c := p.Status.Outputs.Chat
+	chatOK := p.ready("ChatReady") && p.ready("CredentialsIssued") && c.UserID != "" && c.TeamID != "" && c.AgentBotUserID != "" && c.Channels.General != ""
+	now := time.Now().UnixMilli()
+	repoURL, gitAt, err := p.gitWorkspace(str(u.Slug), u.Provisioning.StartedAt, now)
 	if err != nil {
 		return err
 	}
+	if !chatOK && repoURL == "" {
+		return nil
+	}
 	uid, slug := u.UID, str(u.Slug)
 	fresh := map[string]platformstate.UserSecret{}
-	for _, target := range []struct{ key, name, id string }{
-		{platformstate.UserMattermostSecretID, "user-chat-token", c.UserID},
-		{platformstate.DefaultAgentMattermostSecretID, "agent-chat-token", c.AgentBotUserID},
-	} {
-		if _, present := heldIDs[target.key]; present {
-			continue
-		}
-		var credential struct {
-			Name, Value string
-			Version     int
-		}
-		path := strings.TrimSuffix(userPath(uid), "provisioning") + "credentials/" + target.name
-		if err := s.request(ctx, "GET", path, nil, nil, "", &credential); err != nil {
+	if chatOK {
+		heldIDs, err := held(ctx, s.store, u, c)
+		if err != nil {
 			return err
 		}
-		if credential.Name != target.name || credential.Version < 1 || credential.Value == "" {
-			return errResponse
+		for _, target := range []struct{ key, name, id string }{
+			{platformstate.UserMattermostSecretID, "user-chat-token", c.UserID},
+			{platformstate.DefaultAgentMattermostSecretID, "agent-chat-token", c.AgentBotUserID},
+		} {
+			if _, present := heldIDs[target.key]; present {
+				continue
+			}
+			var credential struct {
+				Name, Value string
+				Version     int
+			}
+			path := strings.TrimSuffix(userPath(uid), "provisioning") + "credentials/" + target.name
+			if err := s.request(ctx, "GET", path, nil, nil, "", &credential); err != nil {
+				return err
+			}
+			if credential.Name != target.name || credential.Version < 1 || credential.Value == "" {
+				return errResponse
+			}
+			fresh[target.key] = platformstate.UserSecret{SecretID: target.key, Kind: platformstate.SecretKindOf(target.key), PersonalToken: credential.Value, MattermostUserID: &target.id, CreatedAt: &now}
 		}
-		now := time.Now().UnixMilli()
-		fresh[target.key] = platformstate.UserSecret{SecretID: target.key, Kind: platformstate.SecretKindOf(target.key), PersonalToken: credential.Value, MattermostUserID: &target.id, CreatedAt: &now}
 	}
 	return s.store.Transaction(ctx, platformstate.TransactionOptions{Label: "provisioning.mirror"}, func(tx *platformstate.Store) error {
 		current, err := tx.Users.Get(ctx, uid)
@@ -163,11 +237,18 @@ func (s *Sync) mirror(ctx context.Context, u *platformstate.PlatformUserRecord, 
 		if str(current.Slug) != slug || str(current.WorkspaceID) != "" && str(current.WorkspaceID) != slug {
 			return errSlug
 		}
+		gitPatch := gitMirrorPatch(current, repoURL, gitAt)
+		if !chatOK {
+			if gitPatch == nil {
+				return nil
+			}
+			return tx.Users.Patch(ctx, uid, object{"provisioning": gitPatch}, &platformstate.UserFence{Revision: current.Revision})
+		}
 		currentIDs, err := held(ctx, tx, current, c)
 		if err != nil {
 			return err
 		}
-		if err := s.project(ctx, tx, current, c); err != nil {
+		if err := s.project(ctx, tx, current, c, gitPatch); err != nil {
 			return err
 		}
 		for _, key := range []string{platformstate.UserMattermostSecretID, platformstate.DefaultAgentMattermostSecretID} {
@@ -185,7 +266,7 @@ func (s *Sync) mirror(ctx context.Context, u *platformstate.PlatformUserRecord, 
 		return nil
 	})
 }
-func (s *Sync) project(ctx context.Context, db *platformstate.Store, u *platformstate.PlatformUserRecord, c chat) error {
+func (s *Sync) project(ctx context.Context, db *platformstate.Store, u *platformstate.PlatformUserRecord, c chat, gitPatch object) error {
 	uid, slug := u.UID, str(u.Slug)
 	agent := "octogee-" + slug + "-coach"
 	now := time.Now().UnixMilli()
@@ -218,23 +299,33 @@ func (s *Sync) project(ctx context.Context, db *platformstate.Store, u *platform
 		}
 		existing[key] = ch
 	}
-	if u.Role == nil || str(u.MattermostUserID) != c.UserID || str(u.WorkspaceID) != slug || u.OpenClaw.ProvisionedAt == nil || !slices.Contains(u.Agents.AgentIDs, agent) {
-		patch := object{"workspaceId": slug, "mattermostUserId": c.UserID}
-		if u.Role == nil {
-			patch["role"] = "user"
+	needChatUser := u.Role == nil || str(u.MattermostUserID) != c.UserID || str(u.WorkspaceID) != slug || u.OpenClaw.ProvisionedAt == nil || !slices.Contains(u.Agents.AgentIDs, agent)
+	if needChatUser || gitPatch != nil {
+		patch := object{}
+		if needChatUser {
+			patch["workspaceId"] = slug
+			patch["mattermostUserId"] = c.UserID
+			if u.Role == nil {
+				patch["role"] = "user"
+			}
+			if u.OpenClaw.ProvisionedAt == nil {
+				patch["openclaw"] = object{"version": "v1", "customerDir": filepath.Join(s.home, "customers", slug), "provisionedAt": now}
+			}
 		}
-		if u.OpenClaw.ProvisionedAt == nil {
-			patch["openclaw"] = object{"version": "v1", "customerDir": filepath.Join(s.home, "customers", slug), "provisionedAt": now}
+		if gitPatch != nil {
+			patch["provisioning"] = gitPatch
 		}
 		if err := db.Users.Patch(ctx, uid, patch, &platformstate.UserFence{Revision: u.Revision}); err != nil {
 			return err
 		}
-		if err := db.Users.AddAgents(ctx, uid, []string{agent}); err != nil {
-			return err
-		}
-		if !slices.Contains(u.Agents.ActivatedAgents, "coach") {
-			if err := db.Users.SetActivatedAgents(ctx, uid, append(u.Agents.ActivatedAgents, "coach")); err != nil {
+		if needChatUser {
+			if err := db.Users.AddAgents(ctx, uid, []string{agent}); err != nil {
 				return err
+			}
+			if !slices.Contains(u.Agents.ActivatedAgents, "coach") {
+				if err := db.Users.SetActivatedAgents(ctx, uid, append(u.Agents.ActivatedAgents, "coach")); err != nil {
+					return err
+				}
 			}
 		}
 	}

@@ -20,9 +20,13 @@ describe("initial Shared config history", () => {
   it("accepts only the exact proven predecessor's compensated pre-save attempt", () => {
     const old = { id: "old", kind: "migrate-user", status: "failed", input: { fromGatewayId: a, toGatewayId: b },
       sourceRuntimeRecovery: { sharedSourceRollback: "complete" } };
+    const older = { id: "older", kind: "migrate-user", status: "failed", input: { fromGatewayId: a, toGatewayId: b },
+      sourceRuntimeRecovery: { sharedSourceRollback: "complete" } };
     const chain = [{ id: "move", ...move(a, b, 10) }, old];
     expect(completeSharedConfigHistory(chain, b, 1)).toBe(false);
     expect(completeSharedConfigHistory(chain, b, 1, "old")).toBe(true);
+    expect(completeSharedConfigHistory([...chain, older], b, 1, "old")).toBe(false);
+    expect(completeSharedConfigHistory([...chain, older], b, 1, new Set(["old", "older"]))).toBe(true);
     expect(completeSharedConfigHistory([...chain, { ...old, id: "ambiguous" }], b, 1, "old")).toBe(false);
     expect(completeSharedConfigHistory([chain[0], { ...old, sourceRuntimeRecovery: { sharedSourceRollback: "started" } }], b, 1, "old")).toBe(false);
     expect(completeSharedConfigHistory([chain[0], { ...old, sourceRuntimeRecovery: { sharedSourceRollback: "complete", expectedSystemConfigCommit: "root" } }], b, 1, "old")).toBe(false);

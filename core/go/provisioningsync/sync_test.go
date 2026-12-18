@@ -56,7 +56,11 @@ func TestPostgresUserProjection(t *testing.T) {
 	check(os.WriteFile(token, []byte("test"), 0600))
 	s, err := New(db, map[string]string{"PROVISIONING_SERVICE_URL": "http://provisioning-service.fixture.svc.cluster.local:8080", "PROVISIONING_SERVICE_TOKEN_PATH": token, "K8S_NAMESPACE": "fixture", "OPENCLAW_DIR": "/state"})
 	check(err)
-	ready := object{"uid": "u1", "generation": 1, "sourceRevision": "1", "resourceVersion": "2", "spec": desired(&account, "", nil), "status": object{"observedGeneration": 1, "conditions": []object{{"type": "ChatReady", "status": "True"}, {"type": "CredentialsIssued", "status": "True"}}, "outputs": object{"chat": object{"userId": "caller", "teamId": "team", "agentBotUserId": "coach", "channels": object{"general": "general", "agent": "agent"}}}}}
+	const gitTransition = "2026-12-17T21:14:43.456Z"
+	gitTransitionTime, err := time.Parse(time.RFC3339Nano, gitTransition)
+	check(err)
+	const workspaceURL = "http://octogee-gitea-http.fixture.svc.cluster.local:3000/alice/workspace.git"
+	ready := object{"uid": "u1", "generation": 1, "sourceRevision": "1", "resourceVersion": "2", "spec": desired(&account, "", nil), "status": object{"observedGeneration": 1, "conditions": []object{{"type": "ChatReady", "status": "True"}, {"type": "GitReady", "status": "True", "lastTransitionTime": gitTransition}, {"type": "CredentialsIssued", "status": "True"}}, "outputs": object{"chat": object{"userId": "caller", "teamId": "team", "agentBotUserId": "coach", "channels": object{"general": "general", "agent": "agent"}}, "git": object{"owner": "alice", "repositories": object{"workspace": object{"cloneUrl": workspaceURL, "sshUrl": "ssh://git@example.test/alice/workspace.git"}}}}}}
 	var resourceReady resource
 	raw, err := json.Marshal(ready)
 	check(err)
@@ -129,8 +133,8 @@ func TestPostgresUserProjection(t *testing.T) {
 	check(<-done)
 	u, err := db.Users.Get(ctx, "u1")
 	check(err)
-	if str(u.WorkspaceID) != "alice" || u.OpenClaw.CustomerDir != "/state/customers/alice" || str(u.Role) != "user" || str(u.MattermostUserID) != "caller" || len(u.Agents.AgentIDs) != 1 || u.Agents.AgentIDs[0] != "octogee-alice-coach" {
-		t.Fatalf("incomplete mirror")
+	if str(u.WorkspaceID) != "alice" || u.OpenClaw.CustomerDir != "/state/customers/alice" || str(u.Role) != "user" || str(u.MattermostUserID) != "caller" || len(u.Agents.AgentIDs) != 1 || u.Agents.AgentIDs[0] != "octogee-alice-coach" || u.Provisioning.GitRepoURL != workspaceURL || u.Provisioning.GitCreatedAt == nil || *u.Provisioning.GitCreatedAt != gitTransitionTime.UnixMilli() {
+		t.Fatalf("incomplete mirror: repo=%q gitCreatedAt=%v", u.Provisioning.GitRepoURL, u.Provisioning.GitCreatedAt)
 	}
 	member, id, err := db.Workspaces.MirrorIdentity(ctx, "u1", "alice")
 	check(err)
@@ -162,15 +166,15 @@ func TestPostgresUserProjection(t *testing.T) {
 			return err
 		}
 		var guest struct {
-			Slug, CustomerMmUserID, CoachMmUserID, CoachToken, OwnerName string
-			Channels                                                     []object
-			AgentIDs                                                     []string
+			Slug, RepoURL, CustomerMmUserID, CoachMmUserID, CoachToken, OwnerName string
+			Channels                                                              []object
+			AgentIDs                                                              []string
 		}
 		if err := json.Unmarshal(data, &guest); err != nil {
 			return err
 		}
-		if guest.Slug != "alice" || guest.OwnerName != "alice" || guest.CustomerMmUserID != "caller" || guest.CoachMmUserID != "coach" || guest.CoachToken != "fixture-agent-chat-token" || len(guest.Channels) != 2 || len(guest.AgentIDs) != 1 {
-			return fmt.Errorf("incomplete recovery snapshot, channels=%d agents=%d", len(guest.Channels), len(guest.AgentIDs))
+		if guest.Slug != "alice" || guest.RepoURL != workspaceURL || guest.OwnerName != "alice" || guest.CustomerMmUserID != "caller" || guest.CoachMmUserID != "coach" || guest.CoachToken != "fixture-agent-chat-token" || len(guest.Channels) != 2 || len(guest.AgentIDs) != 1 {
+			return fmt.Errorf("incomplete recovery snapshot, repo=%q channels=%d agents=%d", guest.RepoURL, len(guest.Channels), len(guest.AgentIDs))
 		}
 		return nil
 	}))
@@ -192,6 +196,10 @@ func TestPostgresUserProjection(t *testing.T) {
 	second := resourceReady
 	second.UID = "u2"
 	second.Spec = desired(&account2, "", nil)
+	second.Status.Outputs.Git = gitOutputs{
+		Owner:        "lin",
+		Repositories: map[string]gitRepo{"workspace": {CloneURL: "http://octogee-gitea-http.fixture.svc.cluster.local:3000/lin/workspace.git"}},
+	}
 	c := &second.Status.Outputs.Chat
 	c.UserID, c.AgentBotUserID, c.TeamID = "caller2", "coach2", "team2"
 	c.Channels.General, c.Channels.Agent = "general2", "agent2"
@@ -207,8 +215,21 @@ func TestPostgresUserProjection(t *testing.T) {
 	check(err)
 	if projected == nil || projected.OwnerUID != "u2" || str(projected.MattermostTeamID) != "team2" ||
 		admitted == nil || str(admitted.MattermostUserID) != "caller2" ||
+		admitted.Provisioning.GitRepoURL != "http://octogee-gitea-http.fixture.svc.cluster.local:3000/lin/workspace.git" ||
+		admitted.Provisioning.GitCreatedAt == nil ||
 		len(admitted.Agents.AgentIDs) != 1 || admitted.Agents.AgentIDs[0] != "octogee-lin-coach" {
 		t.Fatal("reserved workspace was not mirrored")
+	}
+	// Existing users already mirrored for Chat still get NULL git fields backfilled on reconcile.
+	check(db.Users.Patch(ctx, "u2", object{"provisioning": object{"gitRepoUrl": nil, "gitCreatedAt": nil}}, nil))
+	readsBeforeBackfill := reads.Load()
+	check(s.reconcile(ctx, "u2", &second))
+	backfilled, err := db.Users.Get(ctx, "u2")
+	check(err)
+	if backfilled.Provisioning.GitRepoURL != "http://octogee-gitea-http.fixture.svc.cluster.local:3000/lin/workspace.git" ||
+		backfilled.Provisioning.GitCreatedAt == nil || *backfilled.Provisioning.GitCreatedAt != gitTransitionTime.UnixMilli() ||
+		reads.Load() != readsBeforeBackfill {
+		t.Fatalf("git backfill failed: repo=%q at=%v reads=%d", backfilled.Provisioning.GitRepoURL, backfilled.Provisioning.GitCreatedAt, reads.Load()-readsBeforeBackfill)
 	}
 	c.TeamID = "foreign-team"
 	if err := s.reconcile(ctx, "u2", &second); err != errConflict {
@@ -306,5 +327,89 @@ func TestAbsentHolderReleaseFencedToServiceClock(t *testing.T) {
 	}
 	if err := s.ReleaseAbsentHolder(t.Context(), "gw/pod", time.Time{}); err == nil {
 		t.Fatal("unfenced release")
+	}
+}
+
+func TestGitWorkspaceMirrorAndDefaults(t *testing.T) {
+	s, err := New(nil, map[string]string{
+		"PROVISIONING_SERVICE_URL":        "http://provisioning-service.fixture.svc.cluster.local:8080",
+		"PROVISIONING_SERVICE_TOKEN_PATH": "/fixture",
+		"K8S_NAMESPACE":                   "fixture",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.home != "/home/node/.openclaw" {
+		t.Fatalf("default home = %q, want /home/node/.openclaw", s.home)
+	}
+
+	const repoURL = "http://octogee-gitea-http.fixture.svc.cluster.local:3000/alice/workspace.git"
+	const transition = "2026-12-17T21:14:43.456Z"
+	parsedTransition, err := time.Parse(time.RFC3339Nano, transition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := parsedTransition.UnixMilli() - 1000
+	now := parsedTransition.UnixMilli() + 5000
+
+	res := resource{UID: "u1", Generation: 1}
+	res.Status.ObservedGeneration = 1
+	res.Status.Conditions = []condition{{Type: "GitReady", Status: "True", LastTransitionTime: transition}}
+	res.Status.Outputs.Git = gitOutputs{
+		Owner:        "alice",
+		Repositories: map[string]gitRepo{"workspace": {CloneURL: repoURL}},
+	}
+
+	gotURL, gotAt, err := res.gitWorkspace("alice", &started, now)
+	if err != nil || gotURL != repoURL || gotAt != parsedTransition.UnixMilli() {
+		t.Fatalf("got (%q, %d, %v), want (%q, %d, nil)", gotURL, gotAt, err, repoURL, parsedTransition.UnixMilli())
+	}
+
+	// Clamp gitCreatedAt to startedAt when transition precedes startedAt by clock skew.
+	laterStart := parsedTransition.UnixMilli() + 200
+	gotURL, gotAt, err = res.gitWorkspace("alice", &laterStart, now)
+	if err != nil || gotURL != repoURL || gotAt != laterStart {
+		t.Fatalf("skew clamp got (%q, %d, %v), want at=%d", gotURL, gotAt, err, laterStart)
+	}
+
+	// Fall back to now when LastTransitionTime is absent.
+	resNoTS := res
+	resNoTS.Status.Conditions = []condition{{Type: "GitReady", Status: "True"}}
+	gotURL, gotAt, err = resNoTS.gitWorkspace("alice", &started, now)
+	if err != nil || gotURL != repoURL || gotAt != now {
+		t.Fatalf("fallback got (%q, %d, %v), want at=%d", gotURL, gotAt, err, now)
+	}
+
+	// Ignore when GitReady is not True.
+	resNotReady := res
+	resNotReady.Status.Conditions = []condition{{Type: "GitReady", Status: "False", LastTransitionTime: transition}}
+	gotURL, gotAt, err = resNotReady.gitWorkspace("alice", &started, now)
+	if err != nil || gotURL != "" || gotAt != 0 {
+		t.Fatalf("not ready got (%q, %d, %v)", gotURL, gotAt, err)
+	}
+
+	// Refuse mismatched Git owner.
+	if _, _, err := res.gitWorkspace("otheruser", &started, now); err != errSlug {
+		t.Fatalf("mismatched owner got err=%v, want %v", err, errSlug)
+	}
+
+	// Missing both fields -> patches both.
+	uEmpty := &platformstate.PlatformUserRecord{Provisioning: platformstate.UserProvisioning{StartedAt: &started}}
+	patch := gitMirrorPatch(uEmpty, repoURL, parsedTransition.UnixMilli())
+	if patch["gitRepoUrl"] != repoURL || patch["gitCreatedAt"] != parsedTransition.UnixMilli() {
+		t.Fatalf("unexpected patch for empty user: %v", patch)
+	}
+
+	// Existing legacy values -> idempotent no-op (never overwrites).
+	existingAt := int64(1796146766651)
+	uExisting := &platformstate.PlatformUserRecord{
+		Provisioning: platformstate.UserProvisioning{
+			StartedAt:    &started,
+			GitRepoURL:   "http://octogee-gitea-http.fixture.svc.cluster.local:3000/bob/workspace",
+			GitCreatedAt: &existingAt,
+		},
+	}
+	if patch := gitMirrorPatch(uExisting, repoURL, parsedTransition.UnixMilli()); patch != nil {
+		t.Fatalf("expected nil patch for already-populated user, got %v", patch)
 	}
 }
