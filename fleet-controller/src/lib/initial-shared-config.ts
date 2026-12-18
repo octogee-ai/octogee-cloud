@@ -17,11 +17,16 @@ function sharedSlot(value: unknown): value is string {
   return typeof value === "string" && SHARED_SLOT.test(value);
 }
 
-function hasHistoricalConfigEvidence(move: HistoricMove, verifiedRetryParent?: string): boolean {
+function isCompensatedRetryParentId(id: string | undefined, verified?: string | ReadonlySet<string>): boolean {
+  if (id === undefined || verified === undefined) return false;
+  return typeof verified === "string" ? id === verified : verified.has(id);
+}
+
+function hasHistoricalConfigEvidence(move: HistoricMove, verifiedRetryParents?: string | ReadonlySet<string>): boolean {
   if (move.restoreAttempt !== undefined) return true;
   const recovery = move.sourceRuntimeRecovery;
   if (recovery === undefined) return false;
-  return !(verifiedRetryParent !== undefined && move.id === verifiedRetryParent && move.kind === "migrate-user" &&
+  return !(isCompensatedRetryParentId(move.id, verifiedRetryParents) && move.kind === "migrate-user" &&
     move.status === "failed" && move.cutoverCommittedAt === undefined && recovery.sharedSourceRollback === "complete" &&
     Object.keys(recovery).length === 1);
 }
@@ -34,10 +39,10 @@ function isSharedCutover(move: HistoricMove, source: unknown, since: number): bo
 }
 
 export function completeSharedConfigHistory(
-  moves: readonly HistoricMove[], source: string, epoch: number, verifiedRetryParent?: string,
+  moves: readonly HistoricMove[], source: string, epoch: number, verifiedRetryParents?: string | ReadonlySet<string>,
 ): boolean {
   if (!sharedSlot(source) || !Number.isSafeInteger(epoch) || epoch < 0 ||
-      moves.some(move => hasHistoricalConfigEvidence(move, verifiedRetryParent))) return false;
+      moves.some(move => hasHistoricalConfigEvidence(move, verifiedRetryParents))) return false;
   const committed = moves.filter(move => move.cutoverCommittedAt !== undefined)
     .sort((left, right) => left.cutoverCommittedAt! - right.cutoverCommittedAt!);
   if (committed.length !== epoch) return false;
@@ -86,6 +91,27 @@ function ownsQuiescedSource(user: PlatformUserRecord, assignment: GatewayAssignm
     Object.keys(user.fences).every(name => name === "migration")].every(Boolean);
 }
 
+async function verifiedSharedRetryParents(
+  tx: Parameters<typeof isCompensatedSharedRebuildRetryParent>[0],
+  op: Parameters<typeof isCompensatedSharedRebuildRetryParent>[1],
+  moves: readonly Parameters<typeof isCompensatedSharedRebuildRetryParent>[2][],
+): Promise<ReadonlySet<string> | null> {
+  const byId = new Map(moves.map(move => [move.id, move]));
+  const verified = new Set<string>();
+  let child = op;
+  while (child.input.sharedRebuildRetryOf !== undefined) {
+    const priorId = child.input.sharedRebuildRetryOf;
+    if (typeof priorId !== "string" || priorId === "" || priorId === op.id || verified.has(priorId)) {
+      return null;
+    }
+    const candidateParent = byId.get(priorId);
+    if (!candidateParent || !await isCompensatedSharedRebuildRetryParent(tx, child, candidateParent)) return null;
+    verified.add(priorId);
+    child = candidateParent;
+  }
+  return verified;
+}
+
 export async function readInitialSharedConfigSource(store: PlatformStateStore, input: SharedConfigSource) {
   return store.transaction({ label: "initial-shared-config.source", readOnly: true }, async (tx) => {
     const { uid, slug, gatewayId, operationId } = input;
@@ -96,10 +122,12 @@ export async function readInitialSharedConfigSource(store: PlatformStateStore, i
     const [source] = assignments;
     if (!op || !user || !source || assignments.length !== 1 || root?.gatewayClass !== "shared" ||
         !matchesClaim(op, input) || !ownsQuiescedSource(user, source, op, input)) return null;
-    const priorId = op.input.sharedRebuildRetryOf;
-    const candidateParent = typeof priorId === "string" ? moves.find(move => move.id === priorId) : undefined;
-    if (priorId !== undefined && (!candidateParent || !await isCompensatedSharedRebuildRetryParent(tx, op, candidateParent))) return null;
-    return completeSharedConfigHistory(moves.filter(move => move.id !== operationId), gatewayId, source.epoch, candidateParent?.id)
-      ? initialProvisioning(user, slug, gatewayId) : null;
+    const verifiedParents = await verifiedSharedRetryParents(tx, op, moves);
+    if (verifiedParents === null) return null;
+    const retries = verifiedParents.size > 0 ? verifiedParents : undefined;
+    if (!completeSharedConfigHistory(moves.filter(move => move.id !== operationId), gatewayId, source.epoch, retries)) {
+      return null;
+    }
+    return initialProvisioning(user, slug, gatewayId);
   });
 }
