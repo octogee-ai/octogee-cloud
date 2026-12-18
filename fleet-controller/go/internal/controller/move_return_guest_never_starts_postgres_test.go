@@ -101,6 +101,19 @@ func TestPostgresCommittedReturnParksItsStoppedGuest(t *testing.T) {
 					t.Fatalf("woke a parked guest without a valid start time %v: %v %v", started, ok, err)
 				}
 			}
+			if !wakeable {
+				return
+			}
+			served, err := c.db.Gateways.GetAssignment(c.ctx, "shared-b", c.uid)
+			c.check(err)
+			c.check(c.db.Gateways.CreateRoot(c.ctx, map[string]any{"gatewayId": "shared-chaine", "gatewayClass": "shared", "imageProfile": "standard", "configSchemaVersion": 1, "desiredStatus": "running", "desiredRelease": 1, "latestRelease": 1, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture"}))
+			now := *end.op.CompletedAt + 100
+			ids := drainSharedChain(t, c.ctx, c.db, c.uid, served.Slug, served.Epoch, now-60, "shared-b", "shared-chainc", "shared-chaind", "shared-chaine")
+			u, err = c.db.Users.Get(c.ctx, c.uid)
+			c.check(err)
+			requireSharedChain(t, c.ctx, c.db, ids, func() (bool, error) {
+				return adminapi.FrozenReturn(c.ctx, c.db, root, rt, u, max(now, c.clock.UnixMilli()))
+			})
 		})
 	}
 }

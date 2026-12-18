@@ -932,6 +932,34 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		t.Fatalf("operator prewarm after Shared rebuild: %v", err)
 	}
 	check(db.Journal.PatchOperation(ctx, drain.ID, record{"input": drained.Input, "output": drained.Output}, nil))
+	t.Run("several Shared drains after an operator return", func(t *testing.T) {
+		served, err := db.Gateways.GetAssignment(ctx, source, uid)
+		check(err)
+		check(db.Journal.PatchOperation(ctx, drain.ID, record{"status": "failed"}, nil))
+		ids := drainSharedChain(t, ctx, db, uid, "alice", 1, now-39, previous, "shared-chainb", "shared-chainc", source)
+		requireSharedChain(t, ctx, db, ids, func() (bool, error) {
+			root, err := db.Gateways.GetRoot(ctx, id)
+			check(err)
+			rt, err := db.FleetRegistry.Get(ctx, id)
+			check(err)
+			owner, err := db.Users.Get(ctx, uid)
+			check(err)
+			return adminapi.FrozenPrewarmReturn(ctx, db, root, rt, owner, now, "return-proof")
+		})
+		for _, id := range ids {
+			check(db.Journal.PatchOperation(ctx, id, record{"status": "failed"}, nil))
+		}
+		check(db.Journal.PatchOperation(ctx, drain.ID, record{"status": "succeeded"}, nil))
+		check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture.restore-drain"}, func(tx *platformstate.Store) error {
+			if err := tx.Gateways.DeleteAssignment(ctx, source, uid, nil); err != nil {
+				return err
+			}
+			if err := tx.Gateways.CreateAssignment(ctx, *served); err != nil {
+				return err
+			}
+			return tx.Users.Patch(ctx, uid, record{"gateway": record{"gatewayId": source, "gatewayAssignedAt": served.UpdatedAt}}, nil)
+		}))
+	})
 	check(d.advanceOperation(ctx, *move))
 	for range 3 {
 		check(d.operationTick(ctx))
