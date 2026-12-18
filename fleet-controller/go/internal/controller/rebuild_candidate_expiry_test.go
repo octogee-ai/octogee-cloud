@@ -464,4 +464,53 @@ func testExpiredRebuildCandidate(t *testing.T, db *platformstate.Store) {
 	if op6.Status != "succeeded" || len(vm6.deletedVMs) != 1 || len(vm6.erasedDisks) != 1 || vm6.erasedDisks[0] != disk6["source"] {
 		t.Fatalf("manual paused candidate retirement failed: status=%s err=%s vms=%v disks=%v", op6.Status, value(op6.Error), vm6.deletedVMs, vm6.erasedDisks)
 	}
+
+	// 7. Unrelated active migration fence (e.g. builder-return from source to shared blocked on ambiguous store owner)
+	// still allows retiring an unused preparing candidate, while keeping the owner's migration fence intact.
+	nowMs = 4_000_000
+	root7, _, vm7, disk7 := seedCandidate("expcand-m-unrelated7", "5369097349434514288", "octogee-computer-test-rebuild-exp7", "530293816876931952", "paused", nowMs-60_000, 66, "preparing")
+	d.vm = vm7
+	check(db.Journal.CreateOperation(ctx, map[string]any{
+		"id": "builder-return-unrelated-7", "kind": "migrate-user", "status": "running", "origin": "automatic", "createdBy": "glm-controller-placement-policy",
+		"gatewayId": "shared-target", "createdAt": nowMs - 10_000, "startedAt": nowMs - 9_000, "steps": []any{},
+		"input": map[string]any{"uid": uid, "fromGatewayId": srcID, "toGatewayId": "shared-target"},
+	}))
+	migFence := map[string]any{"operationId": "builder-return-unrelated-7", "state": "moving"}
+	check(db.Users.SetFence(ctx, uid, "migration", migFence, nil))
+	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "operator-retire-candidate-unrelated-mig"}, func(tx *platformstate.Store) error {
+		cur, err := tx.Gateways.GetRoot(ctx, root7.GatewayID)
+		if err != nil {
+			return err
+		}
+		return adminapi.ClaimRetirement(ctx, tx, cur, "op-manual-retire-cand7", "operator-1", nowMs, map[string]any{})
+	}))
+	op7, err := db.Journal.GetOperation(ctx, "op-manual-retire-cand7")
+	check(err)
+	check(d.advanceOperation(ctx, *op7))
+	op7, err = db.Journal.GetOperation(ctx, op7.ID)
+	check(err)
+	if op7.Status != "succeeded" || len(vm7.deletedVMs) != 1 || len(vm7.erasedDisks) != 1 || vm7.erasedDisks[0] != disk7["source"] {
+		t.Fatalf("candidate retirement under unrelated migration fence failed: status=%s err=%s vms=%v disks=%v", op7.Status, value(op7.Error), vm7.deletedVMs, vm7.erasedDisks)
+	}
+	ownerWithFence, err := db.Users.Get(ctx, uid)
+	check(err)
+	if ownerWithFence.Fences.Migration["operationId"] != "builder-return-unrelated-7" {
+		t.Fatalf("unrelated migration fence unexpectedly modified: %+v", ownerWithFence.Fences.Migration)
+	}
+
+	// 8. A migration fence targeting the candidate itself MUST still block retirement.
+	root8, rt8, vm8, _ := seedCandidate("expcand-m-targeted8", "5369097349434514289", "octogee-computer-test-rebuild-exp8", "530293816876931953", "running", 1_000_000, 66, "preparing")
+	d.vm = vm8
+	check(db.Journal.CreateOperation(ctx, map[string]any{
+		"id": "mig-targets-cand-8", "kind": "migrate-user", "status": "running", "origin": "operator", "createdBy": "op",
+		"gatewayId": root8.GatewayID, "createdAt": nowMs - 5_000, "startedAt": nowMs - 4_000, "steps": []any{},
+		"input": map[string]any{"uid": uid, "fromGatewayId": srcID, "toGatewayId": root8.GatewayID, "durableRebuild": true},
+	}))
+	check(db.Users.SetFence(ctx, uid, "migration", map[string]any{"operationId": "mig-targets-cand-8", "state": "moving"}, migFence))
+	retired, err = d.maybeRetireRebuildCandidate(ctx, *root8, rt8)
+	check(err)
+	if retired {
+		t.Fatal("retired candidate despite active migration fence targeting it")
+	}
+	check(db.Users.SetFence(ctx, uid, "migration", platformstate.Clear, map[string]any{"operationId": "mig-targets-cand-8", "state": "moving"}))
 }

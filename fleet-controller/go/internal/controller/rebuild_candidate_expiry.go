@@ -60,9 +60,39 @@ func candidateOwnsOwnerHome(owner *platformstate.PlatformUserRecord, root *platf
 	return false
 }
 
-func retirableRebuildCandidate(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, cand map[string]any, uid string) (bool, error) {
-	if owner == nil || owner.UID != uid || owner.Fences.ComputerRecovery != nil || owner.Fences.RestoreFence != nil || owner.Fences.RuntimeResetPending() || owner.Fences.Migration != nil {
+func unrelatedCandidateMigration(ctx context.Context, tx *platformstate.Store, owner *platformstate.PlatformUserRecord, gatewayID string, rt *platformstate.FleetRegistryRecord, cand map[string]any) (bool, error) {
+	if owner == nil || owner.Fences.Migration == nil {
+		return true, nil
+	}
+	opID := textField(owner.Fences.Migration, "operationId")
+	if opID == "" {
 		return false, nil
+	}
+	mig, err := tx.Journal.GetOperation(ctx, opID)
+	if err != nil {
+		return false, err
+	}
+	if mig == nil || mig.Kind != "migrate-user" || mig.Input["uid"] != owner.UID {
+		return false, nil
+	}
+	if mig.Input["fromGatewayId"] == gatewayID || mig.Input["toGatewayId"] == gatewayID || value(mig.GatewayID) == gatewayID {
+		return false, nil
+	}
+	if targetInst := mig.Input["targetInstanceId"]; targetInst != nil {
+		if cand["instanceId"] == targetInst || (rt != nil && rt.VM != nil && rt.VM["instanceId"] == targetInst) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func retirableRebuildCandidate(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, cand map[string]any, uid string) (bool, error) {
+	if owner == nil || owner.UID != uid || owner.Fences.ComputerRecovery != nil || owner.Fences.RestoreFence != nil || owner.Fences.RuntimeResetPending() {
+		return false, nil
+	}
+	unrelated, err := unrelatedCandidateMigration(ctx, tx, owner, root.GatewayID, rt, cand)
+	if err != nil || !unrelated {
+		return false, err
 	}
 	if candidateOwnsOwnerHome(owner, root, rt, cand) {
 		return false, nil

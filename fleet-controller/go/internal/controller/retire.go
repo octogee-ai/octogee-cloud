@@ -158,21 +158,33 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 	if r.root != nil && ((rt == nil) != (r.rt == nil) || rt != nil && (value(rt.Runtime) != value(r.rt.Runtime) || rt.VM["instanceId"] != r.rt.VM["instanceId"] || rt.VM["instanceName"] != r.rt.VM["instanceName"] || rt.VM["zone"] != r.rt.VM["zone"])) {
 		return invalid("runtime")
 	}
+	cand, candUID, isCandidate := preparingRebuildCandidate(root, rt)
 	var owner *platformstate.PlatformUserRecord
 	if uid := value(root.OwnerUID); uid != "" {
 		owner, err = tx.Users.Get(ctx, uid)
 		if err != nil {
 			return err
 		}
-		if owner == nil || owner.UID != uid || value(owner.Slug) != value(root.BuilderSlug) || owner.Fences.ComputerRecovery != nil || owner.Fences.RestoreFence != nil || owner.Fences.RuntimeResetPending() || owner.Fences.Migration != nil {
+		if owner == nil || owner.UID != uid || value(owner.Slug) != value(root.BuilderSlug) || owner.Fences.ComputerRecovery != nil || owner.Fences.RestoreFence != nil || owner.Fences.RuntimeResetPending() {
 			return invalid("owner")
+		}
+		if owner.Fences.Migration != nil {
+			if !isCandidate {
+				return invalid("owner")
+			}
+			unrelated, err := unrelatedCandidateMigration(ctx, tx, owner, id, rt, cand)
+			if err != nil {
+				return err
+			}
+			if !unrelated {
+				return invalid("owner")
+			}
 		}
 		if r.user != nil && (value(owner.AgentStoreShardID) != value(r.user.AgentStoreShardID) || !reflect.DeepEqual(owner.Home.HomeDisk, r.user.Home.HomeDisk) || !reflect.DeepEqual(owner.Home.HomeArchive, r.user.Home.HomeArchive)) {
 			return invalid("owner home")
 		}
 	}
 	claim := root.RetirementClaim
-	cand, candUID, isCandidate := preparingRebuildCandidate(root, rt)
 	expiredCandidate := isCandidate &&
 		op.Input["expiredDurableRebuildPreparation"] == true &&
 		value(op.CreatedBy) == adminapi.ExpiredRebuildPreparationActor &&
