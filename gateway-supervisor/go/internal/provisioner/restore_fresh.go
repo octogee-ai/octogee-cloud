@@ -173,7 +173,10 @@ func (m *MigrationHTTPState) restoreDispatched(ctx context.Context, d freshDispa
 			}
 			defer m.unlockConfig()
 			if mounted {
-				return l.registerSharedAgents(ctx, snap, nil, ids, current)
+				if err := l.registerSharedAgents(ctx, snap, nil, ids, current); err != nil {
+					return err
+				}
+				return clearMigratingInPin(l.CustomersDir, a.Slug)
 			}
 			if err := l.applyRuntimeMountConfigPatch(ctx, snap, current); err != nil {
 				return err
@@ -182,6 +185,9 @@ func (m *MigrationHTTPState) restoreDispatched(ctx context.Context, d freshDispa
 				return err
 			}
 			if err := WriteMountedMarker(l.CustomersDir, a.Slug); err != nil {
+				return err
+			}
+			if err := clearMigratingInPin(l.CustomersDir, a.Slug); err != nil {
 				return err
 			}
 			l.SeedSnapshot(snap)

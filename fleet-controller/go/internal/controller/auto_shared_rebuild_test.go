@@ -282,6 +282,9 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 			t.Fatal("unverified import accepted")
 		}
 	}
+	t.Run("back-to-back-shared-drain", func(t *testing.T) {
+		testBackToBackSharedDrainPins(t, d, to, pods[1], op)
+	})
 	testConcurrentSharedDrainAdmission(t, d, from, to, pods, slug)
 	endpoints[from] = pods[0]
 	testSharedCompensation(t, d, original, originalPods, false)

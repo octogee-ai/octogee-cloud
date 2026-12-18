@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 )
@@ -717,5 +718,123 @@ func TestSharedImportEvictionWindow(t *testing.T) {
 	}
 	if got := l.GetEvictObservedSlugs(); len(got) != 1 || got[0] != "expired" {
 		t.Fatalf("eviction candidates = %v, want only expired", got)
+	}
+}
+
+func TestReconcileOnceClearsServingAndExpiredMigratingInPins(t *testing.T) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	check(err)
+	now := time.Now()
+	fixture := filepath.Join(root, "fixture")
+	check(os.WriteFile(fixture, []byte("fixture"), 0600))
+	usersPayload := `{"users":[
+		{"uid":"u-expired-served","slug":"expired-served","gatewayId":"gw","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture"},
+		{"uid":"u-expired-dormant","slug":"expired-dormant","gatewayId":"gw","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture","runtimeMutationFenced":true},
+		{"uid":"u-serving-active","slug":"serving-active","gatewayId":"gw","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture"},
+		{"uid":"u-dormant","slug":"dormant","gatewayId":"gw","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture"},
+		{"uid":"u-restore-pending","slug":"restore-pending","gatewayId":"gw","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture"},
+		{"uid":"u-inflight","slug":"inflight","gatewayId":"gw","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture"}
+	]}`
+	rosterPayload := `{"assignments":[
+		{"uid":"u-expired-served","epoch":1,"state":"serving"},
+		{"uid":"u-expired-dormant","epoch":6,"state":"serving","restorePending":true},
+		{"uid":"u-serving-active","epoch":2,"state":"serving"},
+		{"uid":"u-dormant","epoch":3,"state":"serving"},
+		{"uid":"u-restore-pending","epoch":4,"state":"serving","restorePending":true},
+		{"uid":"u-inflight","epoch":5,"state":"serving"}
+	]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/fleet/assigned-users":
+			fmt.Fprint(w, usersPayload)
+		case "/internal/fleet/assignment-roster":
+			fmt.Fprint(w, rosterPayload)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	env := func(key string) string {
+		return map[string]string{
+			"OPENCLAW_DIR":                          root,
+			"GATEWAY_ID":                            "gw",
+			"GATEWAY_CLASS":                         "shared",
+			"GITEA_URL":                             "https://gitea.example.invalid",
+			"OCTOGEE_API_URL":                       srv.URL,
+			"FLEET_BROKER_URL":                      srv.URL,
+			"OCTOGEE_API_SA_TOKEN_PATH":             fixture,
+			"OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH": fixture,
+		}[key]
+	}
+	mountedWithPin := []struct {
+		slug         string
+		mounted      bool
+		coachEnabled bool
+		age          time.Duration
+		wantPin      bool
+	}{
+		{"expired-served", true, true, 95 * time.Minute, false},
+		{"expired-dormant", false, false, 95 * time.Minute, false},
+		{"serving-active", true, true, 5 * time.Minute, false},
+		{"dormant", true, false, 5 * time.Minute, true},
+		{"restore-pending", true, true, 5 * time.Minute, true},
+		{"inflight", true, true, 5 * time.Minute, true},
+		{"active-unmounted", false, false, 5 * time.Minute, true},
+	}
+	agentList := make([]any, 0, len(mountedWithPin))
+	accounts := map[string]any{}
+	bindings := make([]any, 0, len(mountedWithPin))
+	for _, tc := range mountedWithPin {
+		if !tc.mounted {
+			continue
+		}
+		coachID := "octogee-" + tc.slug + "-coach"
+		acctID := tc.slug + "-coach"
+		agentList = append(agentList, map[string]any{"id": coachID})
+		accounts[acctID] = map[string]any{"enabled": tc.coachEnabled}
+		bindings = append(bindings, map[string]any{"agentId": coachID, "match": map[string]any{"channel": "mattermost", "accountId": acctID}})
+	}
+	cfg := map[string]any{
+		"agents":   map[string]any{"list": agentList},
+		"bindings": bindings,
+		"channels": map[string]any{"mattermost": map[string]any{"accounts": accounts}},
+	}
+	cfgRaw, err := json.Marshal(cfg)
+	check(err)
+	rpc := &deliveryRPC{root: root, cfg: cfg}
+	rt := NewRuntimeTracker()
+	l := NewLifecycleService("gw", "shared", root, false, "", NewProvisionerBroker("gw", "gw", env, srv.Client()), rpc, rt, env, func(string) {})
+	check(os.WriteFile(l.OpenClawConfig, cfgRaw, 0600))
+	rt.BeginSlugProvisioning("inflight")
+	defer rt.FinishSlugProvisioning("inflight")
+
+	for _, tc := range mountedWithPin {
+		check(WriteMigratingInPin(l.CustomersDir, tc.slug, now.Add(-tc.age).UnixMilli()))
+		if tc.mounted {
+			check(WriteMountedMarker(l.CustomersDir, tc.slug))
+			meta := l.metadataPath(tc.slug, "")
+			check(os.MkdirAll(meta, 0700))
+			wantURL, err := giteabroker.GiteaHTTPRemoteURL(env, giteabroker.WorkspaceGiteaOrg(tc.slug), giteabroker.WorkspaceRepo)
+			check(err)
+			check(os.WriteFile(filepath.Join(l.CustomersDir, tc.slug, ".git"), []byte("gitdir: "+meta+"\n"), 0600))
+			check(os.WriteFile(meta+".octogee-trusted-v3", []byte("octogee-customer-git-v3\ngitea:"+giteabroker.WorkspaceRepo+"\n"), 0600))
+			check(os.WriteFile(filepath.Join(meta, "config"), []byte("[remote \"origin\"]\n\turl = "+wantURL+"\n"), 0600))
+			rt.MarkMounted(tc.slug)
+		}
+	}
+	check(l.ReconcileOnce(t.Context()))
+
+	for _, tc := range mountedWithPin {
+		_, err := os.Lstat(filepath.Join(l.CustomersDir, tc.slug, MigratingInPinFile))
+		exists := err == nil
+		if exists != tc.wantPin {
+			t.Errorf("%s: pin exists=%t want=%t (err=%v)", tc.slug, exists, tc.wantPin, err)
+		}
 	}
 }
