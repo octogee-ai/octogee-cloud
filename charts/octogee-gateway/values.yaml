@@ -241,10 +241,10 @@ probes:
   # restore and repair. 10s × 60 gives each identity-pure attempt 10 minutes;
   # an attempt that exceeds the budget restarts from gateway identity.
   startup:
-    initialDelaySeconds: 15
-    periodSeconds: 10
-    failureThreshold: 60
-    sharedFailureThreshold: 90
+    initialDelaySeconds: 3
+    periodSeconds: 3
+    failureThreshold: 200
+    sharedFailureThreshold: 300
     timeoutSeconds: 10
   # Non-shared liveness rides the same runner plane — a dead fleet controller
   # restarts the pod; an OpenClaw failure only drops readiness (repair stays
@@ -259,7 +259,7 @@ probes:
   # Dashboard bridge without turning ordinary cold-start work into restarts.
   readiness:
     initialDelaySeconds: 0
-    periodSeconds: 5
+    periodSeconds: 2
     failureThreshold: 3
     timeoutSeconds: 3
     successThreshold: 1
@@ -278,13 +278,13 @@ gatewayEdge:
   port: 3001
   probes:
     startup:
-      initialDelaySeconds: 5
-      periodSeconds: 10
-      failureThreshold: 60
+      initialDelaySeconds: 1
+      periodSeconds: 2
+      failureThreshold: 300
       timeoutSeconds: 2
     readiness:
       initialDelaySeconds: 0
-      periodSeconds: 10
+      periodSeconds: 2
     liveness:
       initialDelaySeconds: 0
       periodSeconds: 30

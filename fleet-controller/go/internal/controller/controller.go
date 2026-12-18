@@ -40,7 +40,7 @@ const (
 	defaultNamespace               = "default"
 	defaultGatewayChart            = "/charts/octogee-gateway"
 	defaultHeartbeatPollInterval   = 5 * time.Second
-	defaultReconcileInterval       = 30 * time.Second
+	defaultReconcileInterval       = 5 * time.Second
 	defaultReaperInterval          = 60 * time.Second
 	defaultRetirementSweepInterval = 60 * time.Second
 	defaultSweepExpiredLimit       = 500

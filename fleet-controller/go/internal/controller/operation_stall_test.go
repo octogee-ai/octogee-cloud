@@ -132,7 +132,7 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 		for i, cause := range []error{errMovePodNotReady, errMovePodNotReady, errMoveRosterMounting, errMoveRosterMounting, errMoveRosterMounting} {
 			check(failureErr(d.recordFailure(ctx, read(), now, errors.New(cause.Error()))))
 			o := read()
-			wait := []int64{30000, 120000, 30000, 120000, 480000}[i]
+			wait := []int64{5000, 15000, 5000, 15000, 60000}[i]
 			if *o.NextAttemptAt-now != wait {
 				t.Fatal("unexpected automatic delay", i)
 			}
@@ -141,14 +141,14 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 			}
 		}
 		o := read()
-		if !legacyReadinessDue(o, now+30000) || legacyReadinessDue(o, now+29999) {
+		if !legacyReadinessDue(o, now+5000) || legacyReadinessDue(o, now+4999) {
 			t.Fatal("legacy deadline")
 		}
-		due := selectOperations([]platformstate.OperationRecord{o}, now+30000)
-		if len(due) != 1 || *due[0].NextAttemptAt != now+30000 || *read().NextAttemptAt != now+480000 {
+		due := selectOperations([]platformstate.OperationRecord{o}, now+5000)
+		if len(due) != 1 || *due[0].NextAttemptAt != now+5000 || *read().NextAttemptAt != now+60000 {
 			t.Fatal("did not select a copy")
 		}
-		manual := now + 480001
+		manual := now + 60001
 		for _, change := range []func(*platformstate.OperationRecord){
 			func(op *platformstate.OperationRecord) { op.NextAttemptAt = &manual },
 			func(op *platformstate.OperationRecord) { op.RetryRequestedAt = &now },
@@ -160,16 +160,16 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 		} {
 			v := read()
 			change(&v)
-			if legacyReadinessDue(v, now+30000) {
+			if legacyReadinessDue(v, now+5000) {
 				t.Fatal("changed wait admitted")
 			}
 		}
 		onset := now
 		for i := 0; i < 60; i++ {
-			now += 30000
+			now += 5000
 			check(failureErr(d.recordFailure(ctx, read(), now, errMoveRosterMounting)))
 			op := read()
-			if *op.NextAttemptAt != now+30000 || repeatedFailures(op).stalled != onset || len(op.AttemptHistory) > 20 {
+			if *op.NextAttemptAt != now+5000 || repeatedFailures(op).stalled != onset || len(op.AttemptHistory) > 20 {
 				t.Fatalf("lost stall onset or cap at %d", i)
 			}
 		}
@@ -216,7 +216,7 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 		if count != i+1 || len(history) != min(i+1, 20) || strings.Contains(fmt.Sprint(history), "private upstream failure") {
 			t.Fatal("retry history exceeded bound or exposed provider data")
 		}
-		if want := []int64{30000, 120000, 480000}[min(i, 2)]; *x.NextAttemptAt-now != want {
+		if want := []int64{5000, 15000, 60000}[min(i, 2)]; *x.NextAttemptAt-now != want {
 			t.Fatal("invalid backoff")
 		}
 		now = *x.NextAttemptAt

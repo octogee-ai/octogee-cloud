@@ -11,8 +11,8 @@ import (
 
 const (
 	StrandedSourceRestoreAttempts = 12
-	StrandedSourceFirstBackoffMs  = int64(60_000)
-	StrandedSourceMaxBackoffMs    = int64(30 * 60_000)
+	StrandedSourceFirstBackoffMs  = int64(10_000)
+	StrandedSourceMaxBackoffMs    = int64(5 * 60_000)
 )
 
 var transientRefusalReasons = map[string]bool{
