@@ -140,12 +140,15 @@ func testConcurrentSharedDrainAdmission(t *testing.T, d *deploymentReconciler, f
 	for _, u := range []struct{ uid, slug string }{{peerUID, peerSlug}, {livePeerUID, livePeerSlug}, {incomingUID, incomingSlug}} {
 		check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: u.uid, CreatedAt: 1}))
 		check(db.Users.Admit(ctx, u.uid, platformstate.AdmitUserInput{Slug: u.slug, Persona: rec{"name": "Fixture"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
-		check(db.Users.Patch(ctx, u.uid, rec{"openclaw": rec{"status": "complete"}, "gateway": rec{"gatewayId": from, "gatewayAssignedAt": 100}}, nil))
+		check(db.Users.Patch(ctx, u.uid, rec{"openclaw": rec{"status": "complete"}}, nil))
 	}
 	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: incomingUID, Slug: incomingSlug, Source: "onboarding", State: "serving", Epoch: 0, CreatedAt: 100, UpdatedAt: 100}))
 	peerOp := peerOpID
 	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: peerUID, Slug: peerSlug, Source: "onboarding", State: "quiescing", Epoch: 0, CreatedAt: 100, UpdatedAt: 100, UpdatedByOperationID: &peerOp}))
 	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: to, UID: peerUID, Slug: peerSlug, Source: "migrate-user", State: "migrating", Epoch: 1, CreatedAt: 100, UpdatedAt: 100, UpdatedByOperationID: &peerOp}))
+	for _, uid := range []string{peerUID, incomingUID} {
+		check(db.Users.Patch(ctx, uid, rec{"gateway": rec{"gatewayId": from, "gatewayAssignedAt": 100}}, nil))
+	}
 	check(db.Journal.CreateOperation(ctx, rec{
 		"id": peerOpID, "kind": "migrate-user", "status": "running", "origin": "automatic", "createdAt": 10, "createdBy": "glm-controller-placement-policy", "steps": []any{},
 		"inputUid": peerUID,
@@ -240,25 +243,27 @@ func testConcurrentSharedDrainAdmission(t *testing.T, d *deploymentReconciler, f
 		"output":   rec{"sharedMoveVersion": "1"},
 	}))
 	leaseOwner := "test-owner"
+	liveTaskID := "mig-" + livePeerOpID + "__final"
+	wrongSrcTaskID := "mig-" + livePeerOpID + "__pre"
 	check(db.MigrationTasks.Claim(ctx, platformstate.MigrationTransferTask{
-		ID: "task-live-peer", Kind: "rsync-import", MigrationID: "mig-" + livePeerOpID, Slug: livePeerSlug, Mode: "final",
+		ID: liveTaskID, Kind: "rsync-import", MigrationID: "mig-" + livePeerOpID, Slug: livePeerSlug, Mode: "final",
 		SourceGatewayID: from, TargetGatewayID: to, Status: "running", Attempt: 1, AttemptID: "att-1", LeaseOwner: &leaseOwner, CreatedAt: 11, UpdatedAt: 11, StartedAt: 11,
 	}, "", true))
 	dstGate.pins = []string{completedSlug, peerSlug, livePeerSlug}
 	check(d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming))
 
-	check(db.MigrationTasks.Finish(ctx, "task-live-peer", platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "att-1", LeaseOwner: leaseOwner}, 12, nil))
+	check(db.MigrationTasks.Finish(ctx, liveTaskID, platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "att-1", LeaseOwner: leaseOwner}, 12, nil))
 	if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {
 		t.Fatal("accepted live peer pin without active migration task")
 	}
 	check(db.MigrationTasks.Claim(ctx, platformstate.MigrationTransferTask{
-		ID: "task-wrong-src", Kind: "rsync-import", MigrationID: "mig-" + livePeerOpID, Slug: livePeerSlug, Mode: "final",
+		ID: wrongSrcTaskID, Kind: "rsync-import", MigrationID: "mig-" + livePeerOpID, Slug: livePeerSlug, Mode: "pre",
 		SourceGatewayID: "other-shared", TargetGatewayID: to, Status: "running", Attempt: 1, AttemptID: "att-1", LeaseOwner: &leaseOwner, CreatedAt: 11, UpdatedAt: 11, StartedAt: 11,
 	}, "", true))
 	if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {
 		t.Fatal("accepted migration task from different source")
 	}
-	check(db.MigrationTasks.Finish(ctx, "task-wrong-src", platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "att-1", LeaseOwner: leaseOwner}, 12, nil))
+	check(db.MigrationTasks.Finish(ctx, wrongSrcTaskID, platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "att-1", LeaseOwner: leaseOwner}, 12, nil))
 	check(db.Journal.DeleteOperation(ctx, livePeerOpID))
 	dstGate.pins = []string{completedSlug, peerSlug}
 
@@ -297,10 +302,17 @@ func testConcurrentSharedDrainAdmission(t *testing.T, d *deploymentReconciler, f
 	}
 
 	d.surge = prevSurge
-	check(db.Gateways.DeleteAssignment(ctx, to, peerUID, nil))
-	check(db.Gateways.DeleteAssignment(ctx, from, peerUID, nil))
-	check(db.Gateways.DeleteAssignment(ctx, from, incomingUID, nil))
-	for _, uid := range []string{peerUID, livePeerUID, incomingUID} {
-		check(db.Users.SetGatewayMirror(ctx, uid, nil, nil))
-	}
+	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture.cleanup-concurrent-shared"}, func(tx *platformstate.Store) error {
+		for _, uid := range []string{peerUID, incomingUID} {
+			if err := tx.Users.SetGatewayMirror(ctx, uid, nil, nil); err != nil {
+				return err
+			}
+		}
+		for _, pair := range [][2]string{{to, peerUID}, {from, peerUID}, {from, incomingUID}} {
+			if err := tx.Gateways.DeleteAssignment(ctx, pair[0], pair[1], nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
 }
