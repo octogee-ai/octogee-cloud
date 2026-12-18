@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { createServer, request as httpRequest } from "node:http";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { startSurgeOpenClawSupervisor } from "./entrypoints/surge-openclaw-supervisor.ts";
-import { createSurgeReadinessGate } from "./lib/surge-readiness.ts";
-import { prepareIsolatedPrelaunchConfig } from "./lib/system-config.ts";
-import { prepareUserSystemStore } from "./lib/user-system-store.ts";
 
 const slug = "retained-prelaunch";
 const podUid = "retained-prelaunch-fixture";
@@ -18,9 +16,70 @@ assert.ok(database, "DSN must point to the qualification PostgreSQL instance");
 const stateDir = await mkdtemp(join(tmpdir(), "retained-prelaunch-"));
 const repo = join(stateDir, "system_config");
 const configPath = join(repo, "openclaw.json");
+const tokenPath = join(stateDir, "sa-token");
+const credTokenPath = join(stateDir, "gateway-cred-token");
+const claimPath = join(stateDir, ".builder-claim.json");
 const git = (...args) => execFileSync("/usr/bin/git", ["-C", repo, ...args], { encoding: "utf8" });
+
+function postGateState(socketPath) {
+  return new Promise((resolve) => {
+    const body = JSON.stringify({ action: "state" });
+    const req = httpRequest(
+      { socketPath, path: "/", method: "POST", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) } },
+      res => {
+        const chunks = [];
+        res.on("data", chunk => chunks.push(chunk));
+        res.on("end", () => {
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            resolve(res.statusCode === 200 ? parsed : null);
+          } catch {
+            resolve(null);
+          }
+        });
+      },
+    );
+    req.on("error", () => resolve(null));
+    req.end(body);
+  });
+}
+
 let supervisor;
+const brokerServer = createServer((req, res) => {
+  res.setHeader("content-type", "application/json");
+  if (req.url === "/internal/fleet/builder-identity") {
+    res.end(JSON.stringify({
+      identity: {
+        gatewayId: slug,
+        state: "claimed",
+        ownerUid: "uid-retained-prelaunch",
+        builderSlug: slug,
+        bootMode: "prelaunch",
+        leaseId: "qual-lease-1",
+        generation: 1,
+      },
+    }));
+    return;
+  }
+  res.statusCode = 204;
+  res.end();
+});
+
 try {
+  brokerServer.listen(0, "127.0.0.1");
+  await once(brokerServer, "listening");
+  const brokerPort = brokerServer.address().port;
+  await writeFile(tokenPath, "qual-sa-token\n", { mode: 0o600 });
+  await writeFile(credTokenPath, "qual-cred-token\n", { mode: 0o600 });
+  await writeFile(claimPath, JSON.stringify({
+    gatewayId: slug,
+    state: "claimed",
+    ownerUid: "uid-retained-prelaunch",
+    builderSlug: slug,
+    leaseId: "qual-lease-1",
+    generation: 1,
+  }) + "\n", { mode: 0o600 });
+
   await mkdir(repo);
   await symlink("/octogee/extensions", join(stateDir, "extensions"));
   await symlink("/opt/openclaw-runtime-deps/npm", join(stateDir, "npm"));
@@ -35,8 +94,14 @@ try {
     "commit", "--quiet", "-m", "Seed retained Builder config");
   const acceptedHead = git("rev-parse", "HEAD");
 
-  Object.assign(process.env, {
+  const env = {
+    ...process.env,
     API_PUBLIC_URL: "https://api.example.test",
+    FLEET_BROKER_URL: `http://127.0.0.1:${brokerPort}`,
+    API_SA_TOKEN_PATH: tokenPath,
+    OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH: credTokenPath,
+    BUILDER_CLAIM_FILE: claimPath,
+    BUILD_SHA: process.env.BUILD_SHA ?? "qualification",
     GATEWAY_CLASS: "isolated",
     GATEWAY_ID: slug,
     GATEWAY_RUNTIME_KIND: "gce-vm",
@@ -47,25 +112,23 @@ try {
     OPENCLAW_GATEWAY_TOKEN: "retained-prelaunch-fixture-token",
     OPENCLAW_OFFLINE: "1",
     POD_UID: podUid,
-  });
-  supervisor = await startSurgeOpenClawSupervisor({
-    openclawDir: stateDir,
-    podUid,
-    log,
-    prelaunchBoot: true,
-    preparePrelaunch: async assertHeld => {
-      await prepareUserSystemStore({ root: stateDir, assertCurrent: assertHeld, log });
-      await prepareIsolatedPrelaunchConfig(stateDir, slug);
-    },
-    healthTimeoutMs: 120_000,
+  };
+  supervisor = spawn("/usr/local/bin/octogee-supervisor", ["surge-openclaw-supervisor"], {
+    env,
+    stdio: "inherit",
   });
 
+  const socketPath = join(stateDir, ".surge-openclaw-process-gate.sock");
   const deadline = Date.now() + 150_000;
-  while ((await supervisor.state()).phase !== "running") {
+  for (;;) {
+    const current = await postGateState(socketPath);
+    if (current?.phase === "running") break;
+    assert.equal(supervisor.exitCode, null, `supervisor exited early with code ${supervisor.exitCode}`);
     assert.ok(Date.now() < deadline, "OpenClaw did not become healthy in retained Builder prelaunch");
     await delay(500);
   }
-  assert.equal(await createSurgeReadinessGate(stateDir, podUid).released(), true);
+  const readiness = JSON.parse(await readFile(join(stateDir, ".surge-handoff-ready.json"), "utf8"));
+  assert.equal(readiness.targetPodUid, podUid);
   const runtime = JSON.parse(await readFile(configPath, "utf8"));
   assert.equal(Object.hasOwn(runtime.agents.defaults.compaction, "mode"), false);
   assert.equal(runtime.agents.defaults.compaction.keepRecentTokens, 4096);
@@ -74,8 +137,12 @@ try {
   log("Retained Builder reached OpenClaw prelaunch readiness with the accepted config intact");
 } finally {
   try {
-    await supervisor?.stop();
+    if (supervisor && supervisor.exitCode === null) {
+      supervisor.kill("SIGTERM");
+      await once(supervisor, "exit");
+    }
   } finally {
+    brokerServer.close();
     await rm(stateDir, { recursive: true, force: true });
   }
 }

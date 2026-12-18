@@ -15,7 +15,7 @@ COPY --chown=node:node package.json pnpm-workspace.yaml pnpm-lock.yaml /octogee/
 COPY --chown=node:node vendor/picomatch/ /octogee/vendor/picomatch/
 COPY --chown=node:node shared/package.json /octogee/shared/
 COPY --chown=node:node core/package.json /octogee/core/
-COPY --chown=node:node gateway-supervisor/package.json /octogee/gateway-supervisor/
+COPY --chown=node:node scripts/package.json /octogee/scripts/
 COPY --chown=node:node gateway/extensions/platform/octogee-access-tools/package.json /octogee/gateway/extensions/platform/octogee-access-tools/
 COPY --chown=node:node gateway/extensions/platform/octogee-activity-tools/package.json /octogee/gateway/extensions/platform/octogee-activity-tools/
 COPY --chown=node:node gateway/extensions/platform/octogee-broker-tools/package.json /octogee/gateway/extensions/platform/octogee-broker-tools/
@@ -28,7 +28,7 @@ COPY --chown=node:node gateway/extensions/platform/octogee-workspace-tools/packa
 RUN pnpm install --frozen-lockfile \
     --filter @octogee/shared... \
     --filter @octogee/core... \
-    --filter @octogee/gateway-supervisor... \
+    --filter @octogee/scripts... \
     --filter "./gateway/extensions/platform/*"
 
 FROM ${GATEWAY_SYSTEM_IMAGE} AS gateway-production-dependencies
@@ -42,15 +42,15 @@ COPY --chown=node:node package.json pnpm-workspace.yaml pnpm-lock.yaml /octogee/
 COPY --chown=node:node vendor/picomatch/ /octogee/vendor/picomatch/
 COPY --chown=node:node shared/package.json /octogee/shared/
 COPY --chown=node:node core/package.json /octogee/core/
-COPY --chown=node:node gateway-supervisor/package.json /octogee/gateway-supervisor/
 
 RUN pnpm install --frozen-lockfile --prod \
     --filter @octogee/shared... \
     --filter @octogee/core... \
-    --filter @octogee/gateway-supervisor... \
     && pnpm store prune \
-    && mkdir -p /octogee/scripts \
-    && mv /octogee/gateway-supervisor/node_modules /octogee/scripts/node_modules
+    && mkdir -p /octogee/scripts/node_modules/@octogee \
+    && ln -s /octogee/core /octogee/scripts/node_modules/@octogee/core \
+    && ln -s /octogee/shared /octogee/scripts/node_modules/@octogee/shared \
+    && ln -s /octogee/core/node_modules/ws /octogee/scripts/node_modules/ws
 
 FROM scratch AS product
 COPY gateway/extensions/platform/ /gateway/extensions/
@@ -92,75 +92,63 @@ COPY --chown=node:node core/src/ /octogee/core/src/
 RUN pnpm --filter @octogee/shared build \
     && pnpm --filter @octogee/core build
 
-RUN cp -a /octogee/gateway-supervisor /octogee/scripts
 WORKDIR /octogee/scripts
 
-COPY --chown=node:node gateway-supervisor/entrypoints/ /octogee/scripts/entrypoints/
 COPY --chown=node:node gateway-supervisor/libexec/ /octogee/scripts/libexec/
-COPY --chown=node:node gateway-supervisor/secret-resolver.mjs /octogee/scripts/
-COPY --chown=node:node gateway-supervisor/publish-gateway-token.mjs /octogee/scripts/
-COPY --chown=node:node gateway-supervisor/tsconfig.json /octogee/scripts/
-COPY --chown=node:node gateway-supervisor/lib/ /octogee/scripts/lib/
-COPY --chown=node:node gateway-supervisor/src/ /octogee/scripts/src/
-RUN printf '%s\n' \
-      'import { spawn } from "node:child_process";' \
-      'const child = spawn("/usr/local/bin/octogee-vm-gateway-agent", process.argv.slice(2), { stdio: "inherit" });' \
-      'for (const sig of ["SIGTERM", "SIGINT"] as const) {' \
-      '  process.on(sig, () => { child.kill(sig); });' \
-      '}' \
-      'child.on("error", (err: Error) => { console.error(err); process.exit(1); });' \
-      'child.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {' \
-      '  if (signal) { process.kill(process.pid, signal); return; }' \
-      '  process.exit(code ?? 1);' \
-      '});' \
-      > /octogee/scripts/entrypoints/vm-gateway-agent.ts \
-    && chown node:node /octogee/scripts/entrypoints/vm-gateway-agent.ts
 COPY --chown=node:node gateway-supervisor/ops/verify-native-modules.mjs /octogee/scripts/ops/
-COPY --chown=node:node gateway-supervisor/ops/migrate-user-stores.ts \
-      gateway-supervisor/ops/write-image-agent-schema-descriptor.ts /octogee/scripts/ops/
-RUN /octogee/scripts/node_modules/.bin/esbuild /octogee/scripts/secret-resolver.mjs \
-      --bundle --platform=node --format=esm \
-      --outfile=/tmp/octogee-secret-resolver.mjs \
-    && cp /tmp/octogee-secret-resolver.mjs /octogee/scripts/secret-resolver.mjs \
-    && rm /tmp/octogee-secret-resolver.mjs
-
-RUN /octogee/scripts/node_modules/.bin/esbuild /octogee/scripts/entrypoints/source-transfer-stage.ts \
-      --bundle --platform=node --format=esm --packages=external \
-      --outfile=/octogee/scripts/source-transfer-stage.mjs
-RUN /octogee/scripts/node_modules/.bin/esbuild \
-      /octogee/scripts/entrypoints/supervise-runner.ts \
-      /octogee/scripts/entrypoints/openclaw-subscriptions.ts \
-      /octogee/scripts/entrypoints/provisioner.ts \
-      /octogee/scripts/entrypoints/byosub-syncback-runner.ts \
-      /octogee/scripts/entrypoints/runner-metrics-exporter.ts \
-      --bundle --platform=node --format=esm --packages=external \
-      --outdir=/octogee/scripts/shared-runners --out-extension:.js=.mjs
-RUN /octogee/scripts/node_modules/.bin/esbuild \
-      /octogee/scripts/entrypoints/gateway-boot.ts \
-      /octogee/scripts/entrypoints/shared-maintenance-startup.ts \
-      /octogee/scripts/entrypoints/prestop-flush.ts \
-      /octogee/scripts/entrypoints/user-identity.ts \
-      /octogee/scripts/entrypoints/clean-user-project-placeholders.ts \
-      /octogee/scripts/entrypoints/claim-ephemeral-writer.ts \
-      /octogee/scripts/entrypoints/recover-restarted-gateway-container-locks.ts \
-      /octogee/scripts/entrypoints/system-config-restore.ts \
-      /octogee/scripts/entrypoints/configured-user-bootstrap.ts \
-      /octogee/scripts/entrypoints/isolated-runtime-state-restore.ts \
-      /octogee/scripts/entrypoints/agent-anchor-restore.ts \
-      /octogee/scripts/entrypoints/pre-boot-config.ts \
-      /octogee/scripts/entrypoints/ensure-configured-agent-runtime-dirs.ts \
-      /octogee/scripts/entrypoints/user-claim.ts \
-      /octogee/scripts/entrypoints/github-cli-auth-hydrate.ts \
-      /octogee/scripts/entrypoints/surge-openclaw-supervisor.ts \
-      /octogee/scripts/entrypoints/prepare-openclaw-sqlite-journals.ts \
-      /octogee/scripts/entrypoints/openclaw-boot-sentinel.ts \
-      /octogee/scripts/entrypoints/isolated-toolchain-hydrator.ts \
-      /octogee/scripts/entrypoints/system-config-watch.ts \
-      --bundle --platform=node --format=esm --packages=external \
-      --outdir=/octogee/scripts/bundled-entrypoints --out-extension:.js=.mjs
-
-RUN /octogee/scripts/node_modules/.bin/tsc -p tsconfig.json --noEmit \
-    || { echo "Type-check failed — fix errors before deploying" >&2; exit 1; }
+RUN mkdir -p /octogee/scripts/entrypoints /octogee/scripts/ops \
+    && for cmd in \
+      agent-anchor-restore \
+      byosub-syncback-runner \
+      claim-ephemeral-writer \
+      clean-user-project-placeholders \
+      configured-user-bootstrap \
+      ensure-configured-agent-runtime-dirs \
+      gateway-boot \
+      gitea-broker-probe \
+      github-cli-auth-hydrate \
+      held-native-offline-maintenance \
+      isolated-runtime-state-restore \
+      isolated-toolchain-command \
+      isolated-toolchain-hydrator \
+      octo-desk \
+      octo-desktop-style \
+      octo-project \
+      octogee-config \
+      openclaw-boot-sentinel \
+      pre-boot-config \
+      prepare-openclaw-sqlite-journals \
+      prepare-project-storage \
+      prestop-flush \
+      provisioner \
+      recover-restarted-gateway-container-locks \
+      runner-metrics-exporter \
+      shared-maintenance-startup \
+      source-transfer-stage \
+      supervise-runner \
+      surge-openclaw-supervisor \
+      system-config-restore \
+      system-config-watch \
+      user-claim \
+      user-identity; do \
+      printf '#!/bin/sh\nexec /usr/local/bin/octogee-supervisor %s "$@"\n' "$cmd" \
+        > "/octogee/scripts/entrypoints/${cmd}.ts"; \
+      chmod 755 "/octogee/scripts/entrypoints/${cmd}.ts"; \
+    done \
+    && printf '#!/bin/sh\nexec /usr/local/bin/octogee-vm-gateway-agent "$@"\n' \
+      > /octogee/scripts/entrypoints/vm-gateway-agent.ts \
+    && chmod 755 /octogee/scripts/entrypoints/vm-gateway-agent.ts \
+    && printf '#!/bin/sh\nexec /usr/local/bin/octogee-supervisor publish-gateway-token "$@"\n' \
+      > /octogee/scripts/publish-gateway-token.mjs \
+    && printf '#!/bin/sh\nexec /usr/local/bin/octogee-supervisor source-transfer-stage "$@"\n' \
+      > /octogee/scripts/source-transfer-stage.mjs \
+    && printf '#!/bin/sh\nexec /usr/local/bin/octogee-supervisor migrate-user-stores "$@"\n' \
+      > /octogee/scripts/ops/migrate-user-stores.ts \
+    && chmod 755 /octogee/scripts/publish-gateway-token.mjs \
+      /octogee/scripts/source-transfer-stage.mjs \
+      /octogee/scripts/ops/migrate-user-stores.ts \
+    && chown -R node:node /octogee/scripts/entrypoints /octogee/scripts/ops \
+      /octogee/scripts/publish-gateway-token.mjs /octogee/scripts/source-transfer-stage.mjs
 
 COPY --chown=node:node gateway/extensions/platform/ /octogee/extensions/
 COPY --chown=node:node --from=product gateway/extensions/ /octogee/extensions/
@@ -196,8 +184,10 @@ RUN rm -rf /octogee/node_modules \
     /octogee/shared/server \
     /octogee/shared/tsconfig.json \
     /octogee/shared/.tsbuildinfo \
-    /octogee/gateway-supervisor \
-    /octogee/gateway/extensions
+    /octogee/gateway/extensions \
+    && printf '{"name":"@octogee/scripts-runtime","private":true,"type":"module","nativeModules":[]}\n' \
+      > /octogee/scripts/package.json \
+    && chown node:node /octogee/scripts/package.json
 
 FROM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS vm-gateway-agent-builder
 
@@ -235,8 +225,7 @@ RUN chmod 755 /usr/local/bin/octogee-supervisor \
     && chmod 755 /octogee/scripts \
     && chmod 500 /octogee/scripts/secret-resolver.mjs
 RUN node /octogee/scripts/ops/verify-native-modules.mjs
-RUN /octogee/scripts/node_modules/.bin/tsx /octogee/scripts/ops/write-image-agent-schema-descriptor.ts \
-    && rm /octogee/scripts/ops/write-image-agent-schema-descriptor.ts
+RUN /usr/local/bin/octogee-supervisor write-image-agent-schema-descriptor
 
 # Workspace templates are runtime data and bypass the build stage.
 COPY --chown=node:node templates/claws/ /octogee/templates/claws/

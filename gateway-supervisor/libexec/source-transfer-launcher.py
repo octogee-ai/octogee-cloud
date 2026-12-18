@@ -14,7 +14,7 @@ from contextlib import contextmanager, suppress
 MIB = 1024 * 1024
 MAX_SECONDS = 600
 MAX_SCRATCH = 512 * MIB
-STAGE = '/octogee/scripts/source-transfer-stage.mjs'
+STAGE = '/usr/local/bin/octogee-supervisor'
 CURRENT_PHASE = 'admission'
 
 
@@ -172,7 +172,7 @@ def main():
                'OPENCLAW_CONFIG_READONLY': '1', 'OPENCLAW_STATE_DIR': scratch,
                'OPENCLAW_CONFIG_PATH': str(pathlib.Path(scratch, 'openclaw.json'))}
         CURRENT_PHASE = 'plan'
-        run_child(['/usr/local/bin/node', STAGE, 'plan', scratch, execution_id], env, scratch, pathlib.Path(scratch, 'plan-output'), deadline)
+        run_child([STAGE, 'source-transfer-stage', 'plan', scratch, execution_id], env, scratch, pathlib.Path(scratch, 'plan-output'), deadline)
         plan = json.loads(pathlib.Path(scratch, 'plan.json').read_text())
         if len(plan['snapshots']) > 2:
             raise ValueError('store limit exceeded')
@@ -180,7 +180,7 @@ def main():
         for index, snapshot in enumerate(plan['snapshots']):
             run_child(['/usr/local/bin/openclaw', 'backup', 'sqlite', 'create', '--agent', snapshot['agentId'], '--repository', snapshot['repository'], '--json'], env, scratch, pathlib.Path(scratch, f'snapshot-{index}.json'), min(deadline, time.monotonic() + 180))
         CURRENT_PHASE = 'finish'
-        run_child(['/usr/local/bin/node', STAGE, 'finish', scratch, execution_id], env, scratch, pathlib.Path(scratch, 'finish-output'), deadline)
+        run_child([STAGE, 'source-transfer-stage', 'finish', scratch, execution_id], env, scratch, pathlib.Path(scratch, 'finish-output'), deadline)
         for line in pathlib.Path(scratch, 'finish-output').read_text().splitlines():
             if line.startswith('[codex-store-snapshot]'):
                 print(line, file=sys.stderr, flush=True)

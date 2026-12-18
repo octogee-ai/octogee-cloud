@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -143,6 +145,52 @@ func captureScheduleOwner(ctx context.Context, deps ScheduleObserverDeps, owner 
 
 func CheckpointGatewaySchedules(ctx context.Context, deps ScheduleObserverDeps, requireSlug string) error {
 	return checkpointGatewaySchedules(ctx, deps, requireSlug, nil)
+}
+
+func CheckpointGatewaySchedulesForSlug(ctx context.Context, slug, gatewayID string, lookup func(string) string) error {
+	if lookup == nil {
+		lookup = os.Getenv
+	}
+	gw := strings.TrimSpace(gatewayID)
+	if gw == "" {
+		gw = strings.TrimSpace(lookup("GATEWAY_ID"))
+	}
+	rpc := NewGatewayRPCClient(GatewayRPCOptions{
+		LookupEnv:                       lookup,
+		AllowLegacyGatewayTokenFallback: true,
+		ConnectTimeout:                  3 * time.Second,
+		CallTimeout:                     3 * time.Second,
+	})
+	defer func() { _ = rpc.Close() }()
+	broker := NewProvisionerBroker(gw, strings.TrimSpace(lookup("GATEWAY_REVISION_ID")), lookup, nil)
+	return CheckpointGatewaySchedules(ctx, ScheduleObserverDeps{
+		RPC:    rpc,
+		Broker: broker,
+		Log:    func(m string) { fmt.Fprintln(os.Stderr, m) },
+	}, slug)
+}
+
+func RunCheckpointGatewaySchedules(args []string) int {
+	fs := flag.NewFlagSet("checkpoint-gateway-schedules", flag.ContinueOnError)
+	slug := fs.String("slug", "", "user slug")
+	gatewayID := fs.String("gateway-id", "", "gateway id")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	reqSlug := strings.TrimSpace(*slug)
+	gwID := strings.TrimSpace(*gatewayID)
+	rest := fs.Args()
+	if reqSlug == "" && len(rest) >= 1 {
+		reqSlug = strings.TrimSpace(rest[0])
+	}
+	if gwID == "" && len(rest) >= 2 {
+		gwID = strings.TrimSpace(rest[1])
+	}
+	if err := CheckpointGatewaySchedulesForSlug(context.Background(), reqSlug, gwID, os.Getenv); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
 }
 
 func missingRecordedJobs(err error) bool {

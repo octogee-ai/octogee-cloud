@@ -18,8 +18,8 @@ const POLICY_AND_CREDENTIAL_SOURCES = [
     .map((name) => `${FLEET_BROKER_DIRECTORY}/${name}`),
   "platform-api/go/internal/brokers/byok_broker.go",
   "platform-api/go/internal/brokers/byok_credentials.go",
-  "gateway-supervisor/entrypoints/byosub-syncback-runner.ts",
-  "gateway-supervisor/entrypoints/pre-boot-config.ts",
+  "gateway-supervisor/go/internal/byosubsyncback/byosubsyncback.go",
+  "gateway-supervisor/go/internal/prebootconfig/prebootconfig.go",
 ];
 
 describe("durable gateway authority boundary", () => {

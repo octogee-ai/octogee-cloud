@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
 
+supervisor_bin="${OCTOGEE_SUPERVISOR_BIN:-/usr/local/bin/octogee-supervisor}"
+
 case "${1:-}" in
   */entrypoints/*.ts)
     scripts_root=${1%/entrypoints/*.ts}
     entrypoint=${1##*/}
     stem=${entrypoint%.ts}
-    supervisor_bin="${OCTOGEE_SUPERVISOR_BIN:-/usr/local/bin/octogee-supervisor}"
     if [ -x "$supervisor_bin" ] && "$supervisor_bin" --supports "$stem" >/dev/null 2>&1; then
       shift
       exec "$supervisor_bin" "$stem" "$@"
@@ -18,7 +19,9 @@ case "${1:-}" in
         exec node "$bundled" "$@"
       fi
     done
-    exec "${scripts_root}/node_modules/.bin/tsx" "$@"
+    if [ -x "$1" ]; then
+      exec "$@"
+    fi
     ;;
 esac
-exec /octogee/scripts/node_modules/.bin/tsx "$@"
+exec "$@"

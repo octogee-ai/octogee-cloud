@@ -364,6 +364,24 @@ func (h PostgresHandoff) verifyStandaloneAnchor(ctx context.Context, root, file 
 	return h.verify(ctx, root, file, expected)
 }
 
+func isDetachedDoctorBackupPath(agent, path string, entry fs.DirEntry) (inBackupDir bool, isBackupFile bool) {
+	parent := filepath.Dir(path)
+	if parent == agent {
+		if entry.IsDir() {
+			return isAgentDoctorMigrationBackupDir(entry.Name()), false
+		}
+		return false, isAgentDoctorMigrationBackupFile(entry.Name())
+	}
+	if !entry.IsDir() && filepath.Dir(parent) == agent && isAgentDoctorMigrationBackupDir(filepath.Base(parent)) {
+		return true, false
+	}
+	return false, false
+}
+
+func isAllowedDetachedDir(dir, agent, sessions, codexHome, path string, inSessions, inCodexHome, inBackupDir bool) bool {
+	return path == dir || path == agent || path == sessions || inSessions || inCodexHome || inBackupDir
+}
+
 func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, expected fleetbroker.AgentAnchor) error {
 	dir := filepath.Join(root, "agents", expected.AgentID)
 	agent := filepath.Join(dir, "agent")
@@ -381,14 +399,16 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 			return err
 		}
 		inCodexHome := path == codexHome || strings.HasPrefix(path, codexHome+string(filepath.Separator))
-		if inCodexHome {
+		inBackupDir, isBackupFile := isDetachedDoctorBackupPath(agent, path, entry)
+		inAuxDir := inCodexHome || inBackupDir
+		if inAuxDir || isBackupFile {
 			needsHeldAnchor = true
 		}
 		name := strings.ToLower(entry.Name())
-		if !inCodexHome && (strings.HasSuffix(name, ".sqlite") || strings.Contains(name, ".sqlite-")) {
+		if !inAuxDir && (strings.HasSuffix(name, ".sqlite") || strings.Contains(name, ".sqlite-")) {
 			return errHandoff
 		}
-		if inCodexHome && (name == agentStoreBasename || strings.HasPrefix(name, agentStoreBasename+"-")) {
+		if inAuxDir && (name == agentStoreBasename || strings.HasPrefix(name, agentStoreBasename+"-")) {
 			return errHandoff
 		}
 		inSessions := strings.HasPrefix(path, sessions+string(filepath.Separator))
@@ -399,12 +419,12 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 			needsHeldAnchor = true
 		}
 		if entry.IsDir() {
-			if path != dir && path != agent && path != sessions && !inSessions && !inCodexHome {
+			if !isAllowedDetachedDir(dir, agent, sessions, codexHome, path, inSessions, inCodexHome, inBackupDir) {
 				return errHandoff
 			}
 			return nil
 		}
-		if !inSessions && !inCodexHome && (filepath.Dir(path) != agent || !runtimerestore.IsGeneratedAgentFile(entry.Name())) {
+		if !inSessions && !inAuxDir && !isBackupFile && (filepath.Dir(path) != agent || !runtimerestore.IsGeneratedAgentFile(entry.Name())) {
 			return errHandoff
 		}
 		info, err := entry.Info()

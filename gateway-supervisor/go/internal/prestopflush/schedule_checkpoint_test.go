@@ -9,13 +9,13 @@ import (
 )
 
 func TestDefaultScheduleCheckpointerKeepsTheGatewayIdentityEnvironment(t *testing.T) {
-	if _, err := os.Stat("/octogee/scripts/node_modules/.bin/tsx"); err == nil {
-		t.Skip("the image tsx would run instead of the recording stub")
+	if _, err := os.Stat("/usr/local/bin/octogee-supervisor"); err == nil {
+		t.Skip("the image binary would run instead of the recording stub")
 	}
 	bin := t.TempDir()
 	recorded := filepath.Join(bin, "env.out")
 	stub := "#!/bin/sh\nenv > \"$(dirname \"$0\")/env.out\"\n"
-	if err := os.WriteFile(filepath.Join(bin, "tsx"), []byte(stub), 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(bin, "octogee-supervisor"), []byte(stub), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))

@@ -5,17 +5,11 @@ import { describe, expect, test } from "vitest";
 import {
   buildModelCredentialConfigForProvider,
   type ModelCredentialConfigInput,
-} from "../../gateway-supervisor/lib/model-credential-materializer";
+} from "@octogee/core/model-credential-materializer";
 
 const repoRoot = path.resolve(__dirname, "../..");
 
-// Source-inspection guards: a module/spec that moved into @octogee/core is read
-// from core/src; gateway-supervisor/lib + gateway-supervisor/__tests__ paths fall back to their origin.
-const readSrc = (rel: string) => {
-  const moved = rel.replace(/^gateway-supervisor\/(lib|__tests__)\//, "core/src/");
-  const target = existsSync(path.join(repoRoot, moved)) ? moved : rel;
-  return readFileSync(path.join(repoRoot, target), "utf8");
-};
+const readSrc = (rel: string) => readFileSync(path.join(repoRoot, rel), "utf8");
 
 describe("buildModelCredentialConfigForProvider", () => {
   test("materializes Anthropic API keys as auth-profile SecretRefs", () => {
@@ -92,7 +86,7 @@ describe("buildModelCredentialConfigForProvider", () => {
 
 describe("model credential materializer consumers", () => {
   test("model credential materializer owns the catalog-derived implementation", () => {
-    const src = readSrc("gateway-supervisor/lib/model-credential-materializer.ts");
+    const src = readSrc("core/src/model-credential-materializer.ts");
 
     expect(src).toContain("MODEL_CREDENTIAL_CATALOG");
     expect(src).not.toContain('from "./byot-multi-provider-config.js"');
@@ -100,13 +94,13 @@ describe("model credential materializer consumers", () => {
 
   test("legacy BYOT materializer alias module is gone", () => {
     expect(
-      existsSync(path.join(repoRoot, "gateway-supervisor/lib/byot-multi-provider-config.ts")),
+      existsSync(path.join(repoRoot, "core/src/byot-multi-provider-config.ts")),
     ).toBe(false);
   });
 
   test.each([
-    "gateway-supervisor/lib/byot-sync.ts",
-    "gateway-supervisor/lib/byot-sync-runtime.ts",
+    "core/src/byot-sync.ts",
+    "core/src/byot-sync-runtime.ts",
   ])("%s consumes the model credential materializer facade", (relativePath) => {
     const src = readSrc(relativePath);
     expect(src).toContain("./model-credential-materializer.js");
@@ -114,7 +108,7 @@ describe("model credential materializer consumers", () => {
   });
 
   test.each([
-    "gateway-supervisor/lib/byosub-restore.ts",
+    "core/src/byosub-restore.ts",
   ])("%s consumes the model credential materializer facade", (relativePath) => {
     const src = readSrc(relativePath);
 
@@ -131,10 +125,9 @@ describe("model credential materializer consumers", () => {
 
   test.each([
     "tests/specs/byok-provider-registry-parity.spec.ts",
-    "gateway-supervisor/__tests__/model-credential-golden-path.spec.ts",
-    "gateway-supervisor/__tests__/byosub-restore.spec.ts",
-    "gateway-supervisor/__tests__/codex-auth-health.spec.ts",
-    "gateway-supervisor/__tests__/model-credential-materializer-parity.spec.ts",
+    "core/src/model-credential-materializer.spec.ts",
+    "core/src/byosub-restore.spec.ts",
+    "core/src/codex-auth-health.spec.ts",
     "tests/specs/model-credential-materializer-shape.spec.ts",
   ])("%s tests through the model credential materializer facade", (relativePath) => {
     const src = readSrc(relativePath);

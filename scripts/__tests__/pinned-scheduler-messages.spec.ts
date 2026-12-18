@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { checkPinnedSchedulerMessages, supervisorSchedulerMessages } from "../ci/pinned-scheduler-messages.mjs";
 
 const root = join(import.meta.dirname, "../..");
-const OBSERVERS = ["gateway-supervisor/lib/gateway-schedule-observer.ts", "gateway-supervisor/go/internal/provisioner/schedule_observer.go"];
+const OBSERVER = "gateway-supervisor/go/internal/provisioner/schedule_observer.go";
 const scope = "src/cron/migration-scope.ts";
 const kernel = "src/cron/store/migration.kernel.ts";
 const pinned = {
@@ -29,19 +29,19 @@ afterEach(() => {
 });
 
 describe("pinned scheduler messages", () => {
-  it("reads the same messages from both schedule observers", () => {
+  it("reads both messages from the Go schedule observer", () => {
     expect(supervisorSchedulerMessages(root)).toEqual({
       MISSING: "Cron migration requires an exact nonempty agentIds scope",
       ABORTED: "Cron migration already aborted",
     });
   });
 
-  it("refuses observers whose messages differ", () => {
+  it("refuses a schedule observer missing required messages", () => {
     const copy = fixture({});
-    for (const path of OBSERVERS) cpSync(join(root, path), join(copy, path), { recursive: true });
-    const go = join(copy, OBSERVERS[1]);
-    writeFileSync(go, readFileSync(go, "utf8").replace("Cron migration already aborted", "Cron migration was aborted"));
-    expect(() => supervisorSchedulerMessages(copy)).toThrow(/differ or are missing/u);
+    cpSync(join(root, OBSERVER), join(copy, OBSERVER), { recursive: true });
+    const go = join(copy, OBSERVER);
+    writeFileSync(go, readFileSync(go, "utf8").replace("schedulerAbortedOperationMessage", "schedulerOtherMessage"));
+    expect(() => supervisorSchedulerMessages(copy)).toThrow(/missing/u);
   });
 
   it("passes a pinned scheduler that still produces both messages", () => {

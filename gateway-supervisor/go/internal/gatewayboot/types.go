@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/publishgatewaytoken"
 )
 
 type GatewayClass string
@@ -184,6 +185,7 @@ type BootDeps struct {
 	Stderr                     func(message string)
 	Signals                    BootSignals
 	BeginWorkspaceIdentityBoot func(env map[string]string) error
+	PublishGatewayToken        func(ctx context.Context, env map[string]string, log func(string)) int
 	HealthPollInterval         time.Duration
 	HealthFetchTimeout         time.Duration
 	RetryDelay                 time.Duration
@@ -644,10 +646,16 @@ func NewDefaultBootDeps() *BootDeps {
 		Stderr:                     func(message string) { _, _ = fmt.Fprint(os.Stderr, message) },
 		Signals:                    NewDefaultBootSignals(),
 		BeginWorkspaceIdentityBoot: identity.BeginWorkspaceIdentityBoot,
-		HealthPollInterval:         DefaultHealthPollInterval,
-		HealthFetchTimeout:         DefaultHealthFetchTimeout,
-		RetryDelay:                 DefaultRetryDelay,
-		SupervisorRestartDelay:     DefaultSupervisorRestartDelay,
-		PrestopFlushTimeout:        DefaultPrestopFlushTimeout,
+		PublishGatewayToken: func(ctx context.Context, env map[string]string, log func(string)) int {
+			return publishgatewaytoken.Publish(ctx, publishgatewaytoken.Options{
+				Getenv: func(k string) string { return env[k] },
+				Log:    log,
+			})
+		},
+		HealthPollInterval:     DefaultHealthPollInterval,
+		HealthFetchTimeout:     DefaultHealthFetchTimeout,
+		RetryDelay:             DefaultRetryDelay,
+		SupervisorRestartDelay: DefaultSupervisorRestartDelay,
+		PrestopFlushTimeout:    DefaultPrestopFlushTimeout,
 	}
 }

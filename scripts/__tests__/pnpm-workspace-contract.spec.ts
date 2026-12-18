@@ -128,7 +128,7 @@ describe("pnpm workspace contract", () => {
         fs.copyFileSync(path.join(REPO_ROOT, pkg, "package.json"), path.join(scratch, pkg, "package.json"));
         fs.cpSync(path.join(REPO_ROOT, pkg, "dist"), path.join(scratch, pkg, "dist"), { recursive: true });
       }
-      for (const consumer of ["gateway-supervisor", "platform-api"]) {
+      for (const consumer of ["platform-api"]) {
         fs.mkdirSync(path.join(scratch, consumer), { recursive: true });
         fs.copyFileSync(path.join(REPO_ROOT, consumer, "package.json"), path.join(scratch, consumer, "package.json"));
       }
@@ -142,7 +142,7 @@ describe("pnpm workspace contract", () => {
           "--prod",
           "--ignore-scripts",
           "--filter",
-          "@octogee/gateway-supervisor...",
+          "@octogee/core...",
           "--filter",
           "@octogee/platform-api...",
         ],

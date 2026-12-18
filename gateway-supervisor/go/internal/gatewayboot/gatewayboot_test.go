@@ -880,3 +880,56 @@ func TestRestoreOrSeedRuntimeStatePassesSharedAnchorCacheEnv(t *testing.T) {
 		t.Fatalf("expected anchor cache dir %q to be cleaned up, rms=%v", expectedDir, h.fs.rms)
 	}
 }
+
+func TestPublishGatewayTokenAndHarden(t *testing.T) {
+	skip := newTestHarness(map[string]string{"GATEWAY_ID": "gw-1", "GCP_PROJECT_ID": "p1"})
+	called := false
+	skip.deps.PublishGatewayToken = func(context.Context, map[string]string, func(string)) int {
+		called = true
+		return 0
+	}
+	if err := PublishGatewayTokenAndHarden(skip.deps, "gw-1", "/tmp/cfg.json", context.Background()); err != nil {
+		t.Fatalf("skip err = %v", err)
+	}
+	if called {
+		t.Fatal("expected publish skipped when flag unset")
+	}
+
+	okH := newTestHarness(map[string]string{
+		"GATEWAY_ID":                          "gw-1",
+		"GCP_PROJECT_ID":                      "p1",
+		"GATEWAY_AUTH_SECRET_MANAGER_PUBLISH": "true",
+	})
+	okH.deps.PublishGatewayToken = func(context.Context, map[string]string, func(string)) int { return 0 }
+	if err := PublishGatewayTokenAndHarden(okH.deps, "gw-1", "/tmp/cfg.json", context.Background()); err != nil {
+		t.Fatalf("ok err = %v", err)
+	}
+	if !strings.Contains(strings.Join(okH.logs, "\n"), "gateway auth token published to Secret Manager (gateway-auth-token-gw-1)") {
+		t.Fatalf("missing publish log: %v", okH.logs)
+	}
+
+	fatalH := newTestHarness(map[string]string{
+		"GATEWAY_ID":                          "gw-1",
+		"GCP_PROJECT_ID":                      "p1",
+		"GATEWAY_AUTH_SECRET_MANAGER_PUBLISH": "1",
+	})
+	fatalH.deps.PublishGatewayToken = func(context.Context, map[string]string, func(string)) int { return 2 }
+	err := PublishGatewayTokenAndHarden(fatalH.deps, "gw-1", "/tmp/cfg.json", context.Background())
+	var be *BootExitError
+	if !errors.As(err, &be) || be.ExitCode != 1 {
+		t.Fatalf("expected BootExitError(1), got %v", err)
+	}
+
+	warnH := newTestHarness(map[string]string{
+		"GATEWAY_ID":                          "gw-1",
+		"GCP_PROJECT_ID":                      "p1",
+		"GATEWAY_AUTH_SECRET_MANAGER_PUBLISH": "true",
+	})
+	warnH.deps.PublishGatewayToken = func(context.Context, map[string]string, func(string)) int { return 1 }
+	if err := PublishGatewayTokenAndHarden(warnH.deps, "gw-1", "/tmp/cfg.json", context.Background()); err != nil {
+		t.Fatalf("transient err = %v", err)
+	}
+	if !strings.Contains(strings.Join(warnH.logs, "\n"), "WARN: publish-gateway-token exit=1 (transient)") {
+		t.Fatalf("missing transient warning: %v", warnH.logs)
+	}
+}

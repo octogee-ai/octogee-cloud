@@ -3,6 +3,8 @@ package runtimerestore
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -83,5 +85,53 @@ func TestAgentSchemaPreflight(t *testing.T) {
 			t.Errorf("%+v returned %v", tc, err)
 		}
 		row[tc.key] = before
+	}
+}
+
+func TestWriteImageAgentSchemaDescriptor(t *testing.T) {
+	install := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(install, "dist"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	releaseBytes := []byte(`{"commit":"abc123"}`)
+	if err := os.WriteFile(filepath.Join(install, "dist", "build-info.json"), releaseBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	stub := filepath.Join(binDir, "openclaw")
+	script := `#!/bin/sh
+set -eu
+probe="$3"
+printf '{"schema":"openclaw.agent-schema-preflight.v1","agentId":"octogee-image-schema-probe","databasePath":"%s","status":"indeterminate","foundVersion":null,"requiresWrite":false,"targetVersion":42}\n' "$probe"
+exit 1
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteImageAgentSchemaDescriptor(install, stub, uint32(os.Getuid())); err != nil {
+		t.Fatalf("WriteImageAgentSchemaDescriptor failed: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(install, "octogee-agent-schema.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o444 {
+		t.Fatalf("expected 0444 mode, got %o", info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(filepath.Join(install, "octogee-agent-schema.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Schema        string `json:"schema"`
+		ReleaseHash   string `json:"releaseHash"`
+		TargetVersion int    `json:"targetVersion"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(releaseBytes)
+	if got.Schema != "octogee.openclaw-agent-schema.v1" || got.TargetVersion != 42 || got.ReleaseHash != hex.EncodeToString(sum[:]) {
+		t.Fatalf("unexpected descriptor: %+v", got)
 	}
 }

@@ -108,11 +108,6 @@ func (r NodeSessionReader) ReadAgentSessions(ctx context.Context, stateDir, agen
 		"PATH":                     lookup("PATH"),
 		"OPENCLAW_AGENT_STORE_DSN": lookup("OPENCLAW_AGENT_STORE_DSN"),
 	}
-	if _, err := os.Stat("/octogee/scripts/package.json"); err == nil {
-		overrides["OCTOGEE_CORE_RESOLVE_FROM"] = "/octogee/scripts/package.json"
-	} else if _, err := os.Stat("package.json"); err == nil {
-		overrides["OCTOGEE_CORE_RESOLVE_FROM"] = "package.json"
-	}
 	var envList []string
 	for _, entry := range os.Environ() {
 		k, _, ok := strings.Cut(entry, "=")

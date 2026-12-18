@@ -61,7 +61,6 @@ type AnchorOps interface {
 }
 
 const nodeAnchorHelperScript = `
-import { createRequire } from 'node:module';
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -113,16 +112,6 @@ if (op === 'readAnchor') {
   } finally {
     db.close();
   }
-} else if (op === 'transferTranscripts') {
-  const req = createRequire(process.env.OCTOGEE_CORE_RESOLVE_FROM || '/octogee/scripts/package.json');
-  const {writeAgentStore, closeAgentStorePools} = req('@octogee/core/agent-postgres');
-  const {transferAgentTranscripts} = req('@octogee/core/agent-transcripts');
-  const [source,destination] = process.argv.slice(2).map(value => JSON.parse(value));
-  try {
-    await writeAgentStore(destination, client => transferAgentTranscripts(client, source, destination));
-  } finally {
-    await closeAgentStorePools();
-  }
 } else {
   throw new Error('unsupported anchor op: ' + op);
 }
@@ -162,11 +151,6 @@ func (n NodeAnchorOps) runNode(ctx context.Context, args ...string) ([]byte, err
 		"OPENCLAW_AGENT_STORE_DSN": lookup("OPENCLAW_AGENT_STORE_DSN"),
 		"OPENCLAW_DIR":             lookup("OPENCLAW_DIR"),
 		"OPENCLAW_STATE_DIR":       lookup("OPENCLAW_STATE_DIR"),
-	}
-	if _, err := os.Stat("/octogee/scripts/package.json"); err == nil {
-		overrides["OCTOGEE_CORE_RESOLVE_FROM"] = "/octogee/scripts/package.json"
-	} else if _, err := os.Stat("package.json"); err == nil {
-		overrides["OCTOGEE_CORE_RESOLVE_FROM"] = "package.json"
 	}
 	var envList []string
 	for _, entry := range os.Environ() {
@@ -237,20 +221,138 @@ func (n NodeAnchorOps) QueryPostgresStore(ctx context.Context, anchor PostgresAn
 	return n.QueryWithValues(ctx, anchor, sql)
 }
 
+var transcriptHistoryTables = []string{
+	"conversations",
+	"session_nodes",
+	"session_entry_snapshots",
+	"session_participants",
+	"session_members",
+	"session_windows",
+	"session_conversations",
+	"transcript_events",
+	"transcript_event_identities",
+	"transcript_rewrite_watermarks",
+	"session_transcript_archives",
+	"session_transcript_cold_archives",
+	"session_transcript_cold_archive_chunks",
+	"memory_session_tombstones",
+}
+
+func checkTranscriptStore(ctx context.Context, tx pgx.Tx, anchor fleetbroker.AgentAnchor, role string) (string, error) {
+	schema := pgx.Identifier{anchor.Schema}.Sanitize()
+	accessCheck := "n.nspowner = current_user::regrole"
+	if role == "source" {
+		accessCheck = "has_schema_privilege(current_user, n.nspname, 'USAGE')"
+	}
+	query := fmt.Sprintf(`
+		SELECT 1 FROM pg_namespace n, %s.openclaw_schema_meta e, %s.schema_meta a
+		WHERE n.nspname = $1 AND %s AND e.store = 'agent'
+			AND e.store_id = $2 AND a.meta_key = 'primary' AND a.role = 'agent' AND a.agent_id = $3`,
+		schema, schema, accessCheck)
+	var one int
+	if err := tx.QueryRow(ctx, query, anchor.Schema, anchor.StoreID, anchor.AgentID).Scan(&one); err != nil {
+		return "", errors.New("Transcript store identity or database owner changed")
+	}
+	return schema, nil
+}
+
+func transcriptHistoryColumns(ctx context.Context, tx pgx.Tx, sourceSchema, targetSchema string) (map[string][]string, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT s.table_name AS name, s.column_name AS field,
+			COALESCE(t.udt_name = s.udt_name AND t.is_generated = 'NEVER', false) AS compatible
+		FROM information_schema.columns s LEFT JOIN information_schema.columns t
+			ON t.table_schema = $2 AND t.table_name = s.table_name AND t.column_name = s.column_name
+		WHERE s.table_schema = $1 AND s.table_name = ANY($3) AND s.is_generated = 'NEVER'
+		ORDER BY s.table_name, s.ordinal_position`, sourceSchema, targetSchema, transcriptHistoryTables)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	columns := make(map[string][]string)
+	for rows.Next() {
+		var name, field string
+		var compatible bool
+		if err := rows.Scan(&name, &field, &compatible); err != nil {
+			return nil, err
+		}
+		if !compatible {
+			return nil, fmt.Errorf("Incompatible OpenClaw history column in %s", name)
+		}
+		if name == "session_nodes" && field == "snapshot_revision" {
+			continue
+		}
+		columns[name] = append(columns[name], pgx.Identifier{field}.Sanitize())
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return columns, nil
+}
+
+func transferAgentTranscriptsTx(ctx context.Context, tx pgx.Tx, source, target fleetbroker.AgentAnchor) error {
+	if source.AgentID != target.AgentID || source.Schema == target.Schema || source.StoreID == target.StoreID {
+		return errors.New("Transcript transfer requires distinct stores for the same agent")
+	}
+	from, err := checkTranscriptStore(ctx, tx, source, "source")
+	if err != nil {
+		return err
+	}
+	to, err := checkTranscriptStore(ctx, tx, target, "target")
+	if err != nil {
+		return err
+	}
+	columns, err := transcriptHistoryColumns(ctx, tx, source.Schema, target.Schema)
+	if err != nil {
+		return err
+	}
+	invalidQuery := fmt.Sprintf(`
+		SELECT 1 FROM %s.session_nodes WHERE session_key LIKE 'agent:%%' AND split_part(session_key, ':', 2) <> $1
+		UNION ALL SELECT 1 FROM %s.session_windows WHERE session_key LIKE 'agent:%%' AND split_part(session_key, ':', 2) <> $1
+		UNION ALL SELECT 1 FROM %s.session_transcript_archives WHERE session_key LIKE 'agent:%%' AND split_part(session_key, ':', 2) <> $1
+		UNION ALL SELECT 1 FROM %s.memory_session_tombstones WHERE agent_id <> $1
+		UNION ALL SELECT 1 FROM %s.session_transcript_cold_archives WHERE storage = 'file'
+		LIMIT 1`, from, from, from, from, from)
+	var bad int
+	if err := tx.QueryRow(ctx, invalidQuery, source.AgentID).Scan(&bad); err == nil {
+		return errors.New("Transcript checkpoint contains foreign sessions or external cold files")
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	for _, table := range transcriptHistoryTables {
+		fields := columns[table]
+		if len(fields) == 0 {
+			if table == "session_transcript_cold_archive_chunks" {
+				continue
+			}
+			return fmt.Errorf("Missing OpenClaw history table %s", table)
+		}
+		names := strings.Join(fields, ", ")
+		original := fmt.Sprintf("SELECT %s FROM %s.%s", names, from, table)
+		restored := fmt.Sprintf("SELECT %s FROM %s.%s", names, to, table)
+		if _, err := tx.Exec(ctx, fmt.Sprintf("INSERT INTO %s.%s (%s) %s ON CONFLICT DO NOTHING", to, table, names, original)); err != nil {
+			return err
+		}
+		var missing int
+		if err := tx.QueryRow(ctx, fmt.Sprintf("SELECT 1 FROM (%s EXCEPT %s) AS missing LIMIT 1", original, restored)).Scan(&missing); err == nil {
+			return fmt.Errorf("Transcript verification failed for %s", table)
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+	}
+	return nil
+}
+
 func (n NodeAnchorOps) TransferTranscripts(ctx context.Context, from, to fleetbroker.AgentAnchor) error {
 	if !IsAgentAnchorValid(from) || !IsAgentAnchorValid(to) || from.AgentID != to.AgentID || from.Schema == to.Schema || from.StoreID == to.StoreID {
 		return errors.New("invalid transcript transfer scope")
 	}
-	src, err := json.Marshal(from)
+	pool, err := GetAgentStorePool(ctx, n.LookupEnv)
 	if err != nil {
 		return err
 	}
-	dst, err := json.Marshal(to)
-	if err != nil {
-		return err
-	}
-	_, err = n.runNode(ctx, "transferTranscripts", string(src), string(dst))
-	return err
+	return pool.WriteAgentStore(ctx, PostgresAnchor{StoreID: to.StoreID, Schema: to.Schema}, func(tx pgx.Tx, _ string) error {
+		return transferAgentTranscriptsTx(ctx, tx, from, to)
+	})
 }
 
 func (n NodeAnchorOps) QueryWithValues(ctx context.Context, anchor PostgresAnchor, sql string, values ...string) ([]map[string]any, error) {

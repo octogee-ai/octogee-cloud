@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
@@ -128,50 +127,43 @@ func CheckpointUserStoreAnchors(ctx context.Context, input CheckpointUserAnchors
 
 type ScheduleCheckpointer func(ctx context.Context, slug, gatewayID string) error
 
-const nodeScheduleCheckpointScript = `
-import { checkpointGatewaySchedules } from "/octogee/scripts/lib/gateway-schedule-observer.js";
-import { createGatewayRpc } from "/octogee/scripts/lib/gateway-rpc.js";
-import { createFleetBrokerClient } from "/octogee/scripts/lib/fleet-broker-client.js";
-const [slug, gatewayId] = process.argv.slice(1);
-const broker = createFleetBrokerClient(gatewayId);
-const rpc = createGatewayRpc({ allowLegacyGatewayTokenFallback: true, connectTimeoutMs: 3000, callTimeoutMs: 3000 });
-await checkpointGatewaySchedules({ broker, rpc, log: (m) => console.error(m) }, { requireSlug: slug });
-`
+var NativeScheduleCheckpointer func(ctx context.Context, slug, gatewayID string, lookup func(string) string) error
+
+func buildCheckpointSubprocessEnv(lookup func(string) string) []string {
+	if lookup == nil {
+		return nil
+	}
+	overrides := map[string]string{}
+	for _, k := range []string{"PATH", "HOME", "OPENCLAW_DIR", "OPENCLAW_CONFIG_PATH", "OPENCLAW_STATE_DIR", "GATEWAY_ID", "GATEWAY_CLASS", "FLEET_BROKER_URL", "OCTOGEE_API_SA_TOKEN_PATH"} {
+		if v := lookup(k); v != "" {
+			overrides[k] = v
+		}
+	}
+	var envList []string
+	for _, e := range os.Environ() {
+		k, _, ok := strings.Cut(e, "=")
+		if _, overridden := overrides[k]; ok && !overridden {
+			envList = append(envList, e)
+		}
+	}
+	for k, v := range overrides {
+		envList = append(envList, fmt.Sprintf("%s=%s", k, v))
+	}
+	return envList
+}
 
 func DefaultScheduleCheckpointer(lookup func(string) string) ScheduleCheckpointer {
 	return func(ctx context.Context, slug, gatewayID string) error {
-		tsxBin := "/octogee/scripts/node_modules/.bin/tsx"
-		if _, err := os.Stat(tsxBin); err != nil {
-			tsxBin = "tsx"
+		if NativeScheduleCheckpointer != nil {
+			return NativeScheduleCheckpointer(ctx, slug, gatewayID, lookup)
 		}
-		tmpDir, err := os.MkdirTemp("", "octogee-schedule-cp-")
-		if err != nil {
-			return err
+		bin := "/usr/local/bin/octogee-supervisor"
+		if _, err := os.Stat(bin); err != nil {
+			bin = "octogee-supervisor"
 		}
-		defer func() { _ = os.RemoveAll(tmpDir) }()
-		scriptPath := filepath.Join(tmpDir, "checkpoint.mts")
-		if err := os.WriteFile(scriptPath, []byte(nodeScheduleCheckpointScript), 0o600); err != nil {
-			return err
-		}
-		cmd := exec.CommandContext(ctx, tsxBin, scriptPath, slug, gatewayID)
-		if lookup != nil {
-			overrides := map[string]string{}
-			for _, k := range []string{"PATH", "HOME", "OPENCLAW_DIR", "OPENCLAW_CONFIG_PATH", "OPENCLAW_STATE_DIR", "GATEWAY_ID", "GATEWAY_CLASS", "FLEET_BROKER_URL", "OCTOGEE_API_SA_TOKEN_PATH"} {
-				if v := lookup(k); v != "" {
-					overrides[k] = v
-				}
-			}
-			var envList []string
-			for _, e := range os.Environ() {
-				k, _, ok := strings.Cut(e, "=")
-				if _, overridden := overrides[k]; ok && !overridden {
-					envList = append(envList, e)
-				}
-			}
-			for k, v := range overrides {
-				envList = append(envList, fmt.Sprintf("%s=%s", k, v))
-			}
-			cmd.Env = envList
+		cmd := exec.CommandContext(ctx, bin, "checkpoint-gateway-schedules", "--slug", slug, "--gateway-id", gatewayID)
+		if env := buildCheckpointSubprocessEnv(lookup); len(env) > 0 {
+			cmd.Env = env
 		}
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr

@@ -10,9 +10,9 @@
     {
       "name": "gateway-supervisor",
       "installs": "gateway-supervisor",
-      "gateway-npm": true,
       "go": true,
-      "run": "cd gateway-supervisor\npnpm run typecheck\npnpm test\n(cd go && test -z \"$(gofmt -l .)\" && go vet ./...)\nops/prove-native-rsync.sh --suite\n"
+      "goOnly": true,
+      "run": "cd gateway-supervisor/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 120s ./...\ncd ..\nops/prove-native-rsync.sh --suite\n"
     },
     {
       "name": "vm-gateway-agent",
@@ -92,7 +92,7 @@
     },
     {
       "name": "tests",
-      "installs": "scripts gateway-supervisor shared tests",
+      "installs": "core scripts shared tests",
       "helm": true,
       "run": "cd tests\npnpm run typecheck\npnpm test\n"
     },

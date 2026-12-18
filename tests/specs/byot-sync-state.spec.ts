@@ -1,5 +1,5 @@
 import { describe, test, expect } from "vitest";
-import { deriveDesiredByotState } from "../../gateway-supervisor/lib/byot-sync";
+import { deriveDesiredByotState } from "@octogee/core/byot-sync";
 
 describe("deriveDesiredByotState", () => {
   test("enabled when byotActive + complete + username present (defaults to anthropic)", () => {

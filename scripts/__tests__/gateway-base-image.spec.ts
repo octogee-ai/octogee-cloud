@@ -110,7 +110,7 @@ describe("gateway base image", () => {
   });
 
   it("keeps post-readiness hydration npm-only", () => {
-    const hydrator = readRepoFile("gateway-supervisor/lib/isolated-toolchain-hydrator.ts");
+    const hydrator = readRepoFile("gateway-supervisor/go/internal/toolchainhydrator/hydrator.go");
     const isolatedBase = readRepoFile("gateway/Dockerfile.isolated-base");
 
     expect(hydrator).toContain('"ci",');

@@ -143,7 +143,7 @@ func RunProfileSync(args []string) int {
 	rpc := CreateFleetControllerMutationGatedRPC(dir, GatewayRPCOptions{LookupEnv: os.Getenv, Log: func(string) {}})
 	defer func() { _ = rpc.Close() }()
 	broker := NewProvisionerBroker(cfg.GatewayID, os.Getenv("GATEWAY_REVISION_ID"), os.Getenv, nil)
-	worker := &subscriptionWorker{ctx: ctx, dir: dir, runner: subscriptionRunner}
+	worker := newNativeSubscriptionManager(dir, os.Getenv, rpc, os.Getenv("OPENCLAW_GATEWAY_TOKEN"), nil)
 	defer worker.close()
 	err := newIsolatedProfileSync(dir, cfg.GatewayID, rpc, broker, worker).reconcile(ctx, args[0], args[1])
 	if errors.Is(err, errProfileOwner) {
@@ -155,9 +155,7 @@ func RunProfileSync(args []string) int {
 	return 0
 }
 
-const subscriptionRunner = "/octogee/scripts/shared-runners/openclaw-subscriptions.mjs"
-
-func newIsolatedProfileSync(dir, gatewayID string, rpc GatewayRPCClient, broker *ProvisionerBroker, worker *subscriptionWorker) *profileSync {
+func newIsolatedProfileSync(dir, gatewayID string, rpc GatewayRPCClient, broker *ProvisionerBroker, worker *nativeSubscriptionManager) *profileSync {
 	return &profileSync{
 		isolated:   true,
 		claim:      func() (*identity.UserClaimRecord, error) { return identity.ReadUserClaim(dir, gatewayID) },

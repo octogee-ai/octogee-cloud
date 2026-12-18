@@ -247,7 +247,7 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 	}
 
 	internalKey := lookup("OPENCLAW_GATEWAY_TOKEN")
-	subscriptions := &subscriptionWorker{ctx: ctx, dir: openclawDir, runner: subscriptionRunner}
+	subscriptions := newNativeSubscriptionManager(openclawDir, lookup, rpc, internalKey, logFn)
 	defer subscriptions.close()
 	if isolated {
 		profiles := newIsolatedProfileSync(openclawDir, cfg.GatewayID, rpc, broker, subscriptions)
