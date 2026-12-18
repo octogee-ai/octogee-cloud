@@ -703,3 +703,65 @@ func TestGatewayConfigStatusRequiresServingGateway(t *testing.T) {
 		t.Fatal("unrecognized state")
 	}
 }
+
+func TestAdminCORSPreflightAndRateLimitHeaders(t *testing.T) {
+	store := newFakePublicStore()
+	t.Setenv("DEPLOYMENT_TARGET_ID", "test-target")
+
+	mux := http.NewServeMux()
+	MountClusterRoutes(mux, ClusterMountConfig{
+		AdminHandler: NewAdminHandler(AdminDeps{
+			Store:       store,
+			VerifyToken: testVerifier(map[string]middleware.AuthUser{"adm": {UID: "admin-1", IsAdmin: true}}),
+			Limiter:     middleware.NewRateLimiter(2, time.Minute, nil, nil),
+		}),
+	})
+	h := server.Wrap(mux, server.Options{
+		AllowedOrigins: []string{"https://app.example.com"},
+	})
+
+	const origin = "https://app.example.com"
+	call := func(method string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/api/admin/platform-config", nil)
+		req.Header.Set("Origin", origin)
+		if method != http.MethodOptions {
+			req.Header.Set("Authorization", "Bearer adm")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for i := 0; i < 3; i++ {
+		opt := call(http.MethodOptions)
+		if opt.Code != http.StatusNoContent ||
+			opt.Header().Get("Access-Control-Allow-Origin") != origin ||
+			opt.Header().Get("Access-Control-Max-Age") != "3600" {
+			t.Fatalf("preflight %d failed: code=%d headers=%+v", i+1, opt.Code, opt.Header())
+		}
+	}
+
+	for i := 0; i < 2; i++ {
+		ok := call(http.MethodGet)
+		if ok.Code != http.StatusOK {
+			t.Fatalf("GET %d = %d, want 200 (preflights should not consume rate limit)", i+1, ok.Code)
+		}
+	}
+
+	limited := call(http.MethodGet)
+	if limited.Code != http.StatusTooManyRequests {
+		t.Fatalf("3rd GET = %d, want 429", limited.Code)
+	}
+	if limited.Header().Get("Access-Control-Allow-Origin") != origin ||
+		limited.Header().Get("Access-Control-Allow-Credentials") != "true" ||
+		limited.Header().Get("Vary") != "Origin" {
+		t.Fatalf("429 response missing CORS headers: %+v", limited.Header())
+	}
+
+	afterLimitOpt := call(http.MethodOptions)
+	if afterLimitOpt.Code != http.StatusNoContent ||
+		afterLimitOpt.Header().Get("Access-Control-Allow-Origin") != origin ||
+		afterLimitOpt.Header().Get("Access-Control-Max-Age") != "3600" {
+		t.Fatalf("preflight after 429 failed: code=%d headers=%+v", afterLimitOpt.Code, afterLimitOpt.Header())
+	}
+}

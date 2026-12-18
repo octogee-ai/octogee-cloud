@@ -26,9 +26,10 @@ import (
 )
 
 const (
-	DefaultMaxJSONBodyBytes int64 = 64 * 1024
-	LargeUploadBodyBytes    int64 = 10 * 1024 * 1024
-	HugeExportBodyBytes     int64 = 180 * 1024 * 1024
+	DefaultMaxJSONBodyBytes    int64 = 64 * 1024
+	LargeUploadBodyBytes       int64 = 10 * 1024 * 1024
+	HugeExportBodyBytes        int64 = 180 * 1024 * 1024
+	corsPreflightMaxAgeSeconds       = "3600"
 )
 
 var defaultHistogramBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
@@ -348,6 +349,7 @@ func CORSMiddleware(allowedOrigins []string, next http.Handler) http.Handler {
 				h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With, X-Octogee-Checkpoint-Cursor, X-Agent-Import-Mime")
 				h.Add("Vary", "Origin")
 				if r.Method == http.MethodOptions {
+					h.Set("Access-Control-Max-Age", corsPreflightMaxAgeSeconds)
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}

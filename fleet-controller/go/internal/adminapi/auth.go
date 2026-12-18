@@ -35,6 +35,7 @@ const (
 	defaultJWKSCacheTTL         = 300 * time.Second
 	defaultJWKSRefreshCooldown  = 30 * time.Second
 	builderOwnerRebuildAudience = "octogee-builder-owner-rebuild"
+	corsPreflightMaxAgeSeconds  = "3600"
 )
 
 var (
@@ -704,6 +705,9 @@ func CORSMiddleware(allowedOrigins []string, allowLocal bool, next http.Handler)
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Internal-Service-Key, Idempotency-Key")
+			if r.Method == http.MethodOptions {
+				w.Header().Set("Access-Control-Max-Age", corsPreflightMaxAgeSeconds)
+			}
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
