@@ -149,8 +149,8 @@ func TestPostgresSharedReadinessChartDiffAndSafety(t *testing.T) {
 	handoffs = nil
 	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u-1", CreatedAt: 1}))
 	check(db.Users.Admit(ctx, "u-1", platformstate.AdmitUserInput{Slug: "alice", Persona: map[string]any{"name": "Alice"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: gw, UID: "u-1", Slug: "alice", Source: "migrate-user", State: "serving", Epoch: 1, CreatedAt: 10, UpdatedAt: 10}))
 	check(db.Users.Patch(ctx, "u-1", map[string]any{"gateway": map[string]any{"gatewayId": gw, "gatewayAssignedAt": 10}}, nil))
-	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: gw, UID: "u-1", Slug: "alice", Source: "operator", State: "serving", Epoch: 1, CreatedAt: 10, UpdatedAt: 10}))
 	if err := d.sharedReadiness(ctx, *root, payload); err == nil || !strings.Contains(err.Error(), "source pod unavailable") || len(handoffs) != 0 {
 		t.Fatalf("expected refusal when assignments exist with 2 unready pods, got handoffs=%v err=%v", handoffs, err)
 	}

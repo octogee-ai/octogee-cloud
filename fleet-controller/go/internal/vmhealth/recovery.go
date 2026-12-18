@@ -93,7 +93,7 @@ func candidateBase(r *platformstate.FleetRegistryRecord, lifecycle, phase string
 	cand, _ := r.VMHome["durableRebuildCandidate"].(map[string]any)
 	uid, _ := cand["uid"].(string)
 	if cand == nil || cand["phase"] != phase || uid == "" ||
-		r.VMInstance != nil && r.VMInstance["ownerUid"] != uid ||
+		r.VMInstance == nil || r.VMInstance["ownerUid"] != uid ||
 		cand["instanceId"] == nil || cand["instanceId"] != r.VM["instanceId"] {
 		return nil, "", false
 	}
@@ -126,7 +126,7 @@ func PromotedCandidateBootRecoveryBlocked(r *platformstate.FleetRegistryRecord, 
 		op.CancellationRequestedAt != nil || op.SupersededBy != nil ||
 		op.Input["durableRebuild"] != true || op.Input["source"] != "operator-durable-rebuild" ||
 		op.Input["toGatewayId"] != r.GatewayID || op.Output["rebuildVersion"] != "1" ||
-		op.RestoreAttempt["phase"] != "acknowledged" || r.VMInstance == nil ||
+		op.RestoreAttempt["phase"] != "acknowledged" ||
 		uid != op.Input["uid"] || cand["sourceGatewayId"] != op.Input["fromGatewayId"] ||
 		op.Input["targetInstanceId"] != r.VM["instanceId"] {
 		return true

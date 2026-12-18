@@ -213,6 +213,7 @@ func TestHeldAndPromotedCandidateBootRecoveryBlocked(t *testing.T) {
 	badRecord("missing candidate instanceId", func(r *platformstate.FleetRegistryRecord) {
 		delete(r.VMHome["durableRebuildCandidate"].(map[string]any), "instanceId")
 	})
+	badRecord("nil vmInstance", func(r *platformstate.FleetRegistryRecord) { r.VMInstance = nil })
 	badRecord("owner mismatch", func(r *platformstate.FleetRegistryRecord) { r.VMInstance["ownerUid"] = "other" })
 	badRecord("stop on park", func(r *platformstate.FleetRegistryRecord) { r.VMStopOnPark = map[string]any{"at": 90} })
 	badRecord("retired home", func(r *platformstate.FleetRegistryRecord) {
@@ -292,6 +293,9 @@ func TestHeldAndPromotedCandidateBootRecoveryBlocked(t *testing.T) {
 		},
 		"retired home present": func(r *platformstate.FleetRegistryRecord, _ *platformstate.OperationRecord) {
 			r.VMHome["durableRebuildRetiredHome"] = map[string]any{"uid": "u-1"}
+		},
+		"nil vmInstance": func(r *platformstate.FleetRegistryRecord, _ *platformstate.OperationRecord) {
+			r.VMInstance = nil
 		},
 		"corrupt sample": func(r *platformstate.FleetRegistryRecord, _ *platformstate.OperationRecord) {
 			r.VMBootRecovery["bundleVersion"] = "installed"
