@@ -60,7 +60,7 @@ func TestPostgresUserProjection(t *testing.T) {
 	gitTransitionTime, err := time.Parse(time.RFC3339Nano, gitTransition)
 	check(err)
 	const workspaceURL = "http://octogee-gitea-http.fixture.svc.cluster.local:3000/alice/workspace.git"
-	ready := object{"uid": "u1", "generation": 1, "sourceRevision": "1", "resourceVersion": "2", "spec": desired(&account, "", nil), "status": object{"observedGeneration": 1, "conditions": []object{{"type": "ChatReady", "status": "True"}, {"type": "GitReady", "status": "True", "lastTransitionTime": gitTransition}, {"type": "CredentialsIssued", "status": "True"}}, "outputs": object{"chat": object{"userId": "caller", "teamId": "team", "agentBotUserId": "coach", "channels": object{"general": "general", "agent": "agent"}}, "git": object{"owner": "alice", "repositories": object{"workspace": object{"cloneUrl": workspaceURL, "sshUrl": "ssh://git@git.fixture/alice/workspace.git"}}}}}}
+	ready := object{"uid": "u1", "generation": 1, "sourceRevision": "1", "resourceVersion": "2", "spec": desired(&account, "", nil), "status": object{"observedGeneration": 1, "conditions": []object{{"type": "ChatReady", "status": "True"}, {"type": "GitReady", "status": "True", "lastTransitionTime": gitTransition}, {"type": "CredentialsIssued", "status": "True"}}, "outputs": object{"chat": object{"userId": "caller", "teamId": "team", "agentBotUserId": "coach", "channels": object{"general": "general", "agent": "agent"}}, "git": object{"owner": "alice", "repositories": object{"workspace": object{"cloneUrl": workspaceURL, "sshUrl": "ssh://git@example.test/alice/workspace.git"}}}}}}
 	var resourceReady resource
 	raw, err := json.Marshal(ready)
 	check(err)
@@ -343,7 +343,7 @@ func TestGitWorkspaceMirrorAndDefaults(t *testing.T) {
 		t.Fatalf("default home = %q, want /home/node/.openclaw", s.home)
 	}
 
-	const repoURL = "http://octogee-gitea-http.octogee-test.svc.cluster.local:3000/bramfrost17x/workspace.git"
+	const repoURL = "http://octogee-gitea-http.fixture.svc.cluster.local:3000/alice/workspace.git"
 	const transition = "2026-12-17T21:14:43.456Z"
 	parsedTransition, err := time.Parse(time.RFC3339Nano, transition)
 	if err != nil {
@@ -356,18 +356,18 @@ func TestGitWorkspaceMirrorAndDefaults(t *testing.T) {
 	res.Status.ObservedGeneration = 1
 	res.Status.Conditions = []condition{{Type: "GitReady", Status: "True", LastTransitionTime: transition}}
 	res.Status.Outputs.Git = gitOutputs{
-		Owner:        "bramfrost17x",
+		Owner:        "alice",
 		Repositories: map[string]gitRepo{"workspace": {CloneURL: repoURL}},
 	}
 
-	gotURL, gotAt, err := res.gitWorkspace("bramfrost17x", &started, now)
+	gotURL, gotAt, err := res.gitWorkspace("alice", &started, now)
 	if err != nil || gotURL != repoURL || gotAt != parsedTransition.UnixMilli() {
 		t.Fatalf("got (%q, %d, %v), want (%q, %d, nil)", gotURL, gotAt, err, repoURL, parsedTransition.UnixMilli())
 	}
 
 	// Clamp gitCreatedAt to startedAt when transition precedes startedAt by clock skew.
 	laterStart := parsedTransition.UnixMilli() + 200
-	gotURL, gotAt, err = res.gitWorkspace("bramfrost17x", &laterStart, now)
+	gotURL, gotAt, err = res.gitWorkspace("alice", &laterStart, now)
 	if err != nil || gotURL != repoURL || gotAt != laterStart {
 		t.Fatalf("skew clamp got (%q, %d, %v), want at=%d", gotURL, gotAt, err, laterStart)
 	}
@@ -375,7 +375,7 @@ func TestGitWorkspaceMirrorAndDefaults(t *testing.T) {
 	// Fall back to now when LastTransitionTime is absent.
 	resNoTS := res
 	resNoTS.Status.Conditions = []condition{{Type: "GitReady", Status: "True"}}
-	gotURL, gotAt, err = resNoTS.gitWorkspace("bramfrost17x", &started, now)
+	gotURL, gotAt, err = resNoTS.gitWorkspace("alice", &started, now)
 	if err != nil || gotURL != repoURL || gotAt != now {
 		t.Fatalf("fallback got (%q, %d, %v), want at=%d", gotURL, gotAt, err, now)
 	}
@@ -383,7 +383,7 @@ func TestGitWorkspaceMirrorAndDefaults(t *testing.T) {
 	// Ignore when GitReady is not True.
 	resNotReady := res
 	resNotReady.Status.Conditions = []condition{{Type: "GitReady", Status: "False", LastTransitionTime: transition}}
-	gotURL, gotAt, err = resNotReady.gitWorkspace("bramfrost17x", &started, now)
+	gotURL, gotAt, err = resNotReady.gitWorkspace("alice", &started, now)
 	if err != nil || gotURL != "" || gotAt != 0 {
 		t.Fatalf("not ready got (%q, %d, %v)", gotURL, gotAt, err)
 	}
@@ -405,7 +405,7 @@ func TestGitWorkspaceMirrorAndDefaults(t *testing.T) {
 	uExisting := &platformstate.PlatformUserRecord{
 		Provisioning: platformstate.UserProvisioning{
 			StartedAt:    &started,
-			GitRepoURL:   "http://octogee-gitea-http.octogee-test.svc.cluster.local:3000/ceckert/workspace",
+			GitRepoURL:   "http://octogee-gitea-http.fixture.svc.cluster.local:3000/bob/workspace",
 			GitCreatedAt: &existingAt,
 		},
 	}
