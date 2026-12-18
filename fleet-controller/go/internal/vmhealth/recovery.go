@@ -17,7 +17,7 @@ func BootRecoveryBlocked(r *platformstate.FleetRegistryRecord) bool {
 	return recoveryBlocked(r, 0)
 }
 
-func recoveryBlocked(r *platformstate.FleetRegistryRecord, heldAt int64) bool {
+func baseBootRecoveryBlocked(r *platformstate.FleetRegistryRecord) bool {
 	if r == nil {
 		return true
 	}
@@ -41,14 +41,6 @@ func recoveryBlocked(r *platformstate.FleetRegistryRecord, heldAt int64) bool {
 			return true
 		}
 	}
-	if sample["ready"] != true {
-		// A requested checkpoint freezes both writers, including the
-		// gateway that would otherwise answer the boot readiness probe.
-		if sample["ready"] != false || heldAt <= 0 || observed < heldAt || version != "unavailable" ||
-			integer(r.VM, "startedAt") <= 0 || integer(r.VM, "startedAt") > heldAt || integer(sample, "retainedPoints") != 1 {
-			return true
-		}
-	}
 	point, exists := sample["currentPointId"]
 	if !exists {
 		return true
@@ -62,6 +54,88 @@ func recoveryBlocked(r *platformstate.FleetRegistryRecord, heldAt int64) bool {
 	default:
 		return true
 	}
+}
+
+func recoveryBlocked(r *platformstate.FleetRegistryRecord, heldAt int64) bool {
+	if baseBootRecoveryBlocked(r) {
+		return true
+	}
+	sample := r.VMBootRecovery
+	if sample == nil || sample["ready"] == true {
+		return false
+	}
+	version, _ := sample["bundleVersion"].(string)
+	observed := integer(sample, "observedAt")
+	// A requested checkpoint freezes both writers, including the
+	// gateway that would otherwise answer the boot readiness probe.
+	return sample["ready"] != false || heldAt <= 0 || observed < heldAt || version != "unavailable" ||
+		integer(r.VM, "startedAt") <= 0 || integer(r.VM, "startedAt") > heldAt || integer(sample, "retainedPoints") != 1
+}
+
+func unavailableCandidateSampleBlocked(r *platformstate.FleetRegistryRecord) bool {
+	if baseBootRecoveryBlocked(r) {
+		return true
+	}
+	sample := r.VMBootRecovery
+	if sample == nil {
+		return false
+	}
+	version, _ := sample["bundleVersion"].(string)
+	return sample["ready"] != false || version != "unavailable" || integer(r.VM, "startedAt") <= 0
+}
+
+func candidateBase(r *platformstate.FleetRegistryRecord, lifecycle, phase string) (map[string]any, string, bool) {
+	if r == nil || r.Lifecycle != lifecycle || r.VMStopOnPark != nil ||
+		r.VMHome["durableRebuildRetiredHome"] != nil || r.VMHome["returnOperationId"] != nil ||
+		r.VMHome["checkpointRequestedAt"] != nil || r.VMHome["parkRequestedAt"] != nil {
+		return nil, "", false
+	}
+	cand, _ := r.VMHome["durableRebuildCandidate"].(map[string]any)
+	uid, _ := cand["uid"].(string)
+	if cand == nil || cand["phase"] != phase || uid == "" ||
+		r.VMInstance == nil || r.VMInstance["ownerUid"] != uid ||
+		cand["instanceId"] == nil || cand["instanceId"] != r.VM["instanceId"] {
+		return nil, "", false
+	}
+	return cand, uid, true
+}
+
+// HeldCandidateBootRecoveryBlocked permits an unavailable boot probe only for
+// an unpromoted durableRebuildCandidate while its prelaunch hold keeps the
+// local readiness probe at HTTP 503.
+func HeldCandidateBootRecoveryBlocked(r *platformstate.FleetRegistryRecord) bool {
+	if !BootRecoveryBlocked(r) {
+		return false
+	}
+	if _, _, ok := candidateBase(r, "provisioning", "preparing"); !ok {
+		return true
+	}
+	return unavailableCandidateSampleBlocked(r)
+}
+
+// PromotedCandidateBootRecoveryBlocked permits the candidate's prelaunch
+// unavailable probe only while the committed durable rebuild that promoted it
+// is still activating the target before completion.
+func PromotedCandidateBootRecoveryBlocked(r *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) bool {
+	if !BootRecoveryBlocked(r) {
+		return false
+	}
+	cand, uid, ok := candidateBase(r, "serving", "promoted")
+	if !ok || op == nil || op.ID == "" || op.Kind != "migrate-user" || op.Status != "running" ||
+		op.CutoverCommittedAt == nil || *op.CutoverCommittedAt <= 0 ||
+		op.CancellationRequestedAt != nil || op.SupersededBy != nil ||
+		op.Input["durableRebuild"] != true || op.Input["source"] != "operator-durable-rebuild" ||
+		op.Input["toGatewayId"] != r.GatewayID || op.Output["rebuildVersion"] != "1" ||
+		op.RestoreAttempt["phase"] != "acknowledged" ||
+		uid != op.Input["uid"] || cand["sourceGatewayId"] != op.Input["fromGatewayId"] ||
+		op.Input["targetInstanceId"] != r.VM["instanceId"] {
+		return true
+	}
+	phase, _ := op.Output["phase"].(string)
+	if phase != "acknowledged" && phase != "activated" && phase != "serving" {
+		return true
+	}
+	return unavailableCandidateSampleBlocked(r)
 }
 
 func integer(record map[string]any, key string) int64 {

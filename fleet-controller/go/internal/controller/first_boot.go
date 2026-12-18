@@ -608,6 +608,13 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 	return publish()
 }
 
+func firstBootRecoveryBlocked(rt *platformstate.FleetRegistryRecord) bool {
+	if rt != nil && rt.VMHome["durableRebuildCandidate"] != nil {
+		return vmhealth.HeldCandidateBootRecoveryBlocked(rt)
+	}
+	return vmhealth.BootRecoveryBlocked(rt)
+}
+
 func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformstate.GatewayRoot, vm *compute.VmDescription) error {
 	id := root.GatewayID
 	bridge, err := d.bridgeIP(ctx)
@@ -631,7 +638,7 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 		if err != nil {
 			return err
 		}
-		if current == nil || current.Revision != root.Revision || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.LiveRelease != nil || root.DesiredRelease != 1 || rt == nil || rt.Release != 0 && rt.VMHome["durableRebuildCandidate"] == nil || rt.Lifecycle != "provisioning" || rt.VM["instanceId"] != vm.ID || rt.VM["internalIp"] != vm.InternalIP || rt.VMInstance["ownerUid"] != value(root.OwnerUID) || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) {
+		if current == nil || current.Revision != root.Revision || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.LiveRelease != nil || root.DesiredRelease != 1 || rt == nil || rt.Release != 0 && rt.VMHome["durableRebuildCandidate"] == nil || rt.Lifecycle != "provisioning" || rt.VM["instanceId"] != vm.ID || rt.VM["internalIp"] != vm.InternalIP || rt.VMInstance["ownerUid"] != value(root.OwnerUID) || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) || rt.VMStopOnPark != nil || firstBootRecoveryBlocked(rt) {
 			return errors.New("first boot superseded")
 		}
 		u, err := tx.Users.Get(ctx, value(root.OwnerUID))

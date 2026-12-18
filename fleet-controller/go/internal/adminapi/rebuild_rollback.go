@@ -57,6 +57,13 @@ func rollbackNumber(v any) int64 {
 	}
 	return n
 }
+func rollbackGuestRecoveryBlocked(role string, rt *platformstate.FleetRegistryRecord) bool {
+	if role == "target" {
+		return vmhealth.HeldCandidateBootRecoveryBlocked(rt)
+	}
+	return vmhealth.BootRecoveryBlocked(rt)
+}
+
 func (s *RollbackScope) guest(ctx context.Context, tx *platformstate.Store, role, id string, paused bool) (RollbackGuest, error) {
 	var out RollbackGuest
 	invalid := rebuildConflict("Original Builder or candidate custody changed")
@@ -83,7 +90,7 @@ func (s *RollbackScope) guest(ctx context.Context, tx *platformstate.Store, role
 	if c := s.Recreated(); role == "source" && c != nil {
 		guest = map[string]any{"instanceId": c["instanceId"], "instanceName": c["instanceName"], "zone": c["zone"]}
 	}
-	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != u.UID || rt.VMInstance["builderSlug"] != *u.Slug || !numericDiskID.MatchString(asString(rt.VM["instanceId"])) || saved["instanceId"] != s.Op.Input[role+"InstanceId"] || rt.VM["instanceId"] != guest["instanceId"] || rt.VM["instanceName"] != guest["instanceName"] || rt.VM["zone"] != guest["zone"] {
+	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease || rollbackGuestRecoveryBlocked(role, rt) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != u.UID || rt.VMInstance["builderSlug"] != *u.Slug || !numericDiskID.MatchString(asString(rt.VM["instanceId"])) || saved["instanceId"] != s.Op.Input[role+"InstanceId"] || rt.VM["instanceId"] != guest["instanceId"] || rt.VM["instanceName"] != guest["instanceName"] || rt.VM["zone"] != guest["zone"] {
 		return out, invalid
 	}
 	rel, err := tx.Gateways.GetRelease(ctx, id, root.DesiredRelease)
