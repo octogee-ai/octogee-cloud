@@ -15,7 +15,7 @@ func FrozenReturn(ctx context.Context, tx *platformstate.Store, root *platformst
 	return FrozenPrewarmReturn(ctx, tx, root, rt, owner, now, "")
 }
 
-// FrozenPrewarmReturn also accepts one proven Shared drain after a suspended
+// FrozenPrewarmReturn also accepts proven Shared drains after a suspended
 // operator return. Only the paired prewarm carries the original return ID.
 func FrozenPrewarmReturn(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, now int64, operatorReturn string) (bool, error) {
 	if root == nil || rt == nil || owner == nil || owner.Gateway == nil || owner.UID == "" || ptrStringValue(owner.Slug) == "" ||
@@ -96,7 +96,7 @@ func FrozenPrewarmReturn(ctx context.Context, tx *platformstate.Store, root *pla
 				owner.Fences.PendingNativeSchedulerRetirement != nil || root.Allocation.Generation < 2 || !strings.HasPrefix(root.Allocation.LeaseID, "operator-")) {
 				return false, nil
 			}
-			valid, err := movedAfterReturn(ctx, tx, owner, op, !stopped)
+			valid, err := movedAfterReturn(ctx, tx, owner, op, ops, !stopped)
 			if err != nil || !valid {
 				return false, err
 			}
@@ -126,9 +126,10 @@ func FrozenPrewarmReturn(ctx context.Context, tx *platformstate.Store, root *pla
 	return found, nil
 }
 
-// A paired Shared drain may have moved the owner since the return. Require
-// the current serving assignment to name that completed, direct relocation.
-func movedAfterReturn(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, prior *platformstate.OperationRecord, operatorPrewarm bool) (bool, error) {
+// Shared drains may have moved the owner since the return. The current serving
+// assignment must name a completed relocation from the return destination, or
+// end an unbroken chain of drains with one recorded move for every epoch.
+func movedAfterReturn(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, prior *platformstate.OperationRecord, ops []platformstate.OperationRecord, operatorPrewarm bool) (bool, error) {
 	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, u.UID)
 	if err != nil || len(rows) != 1 {
 		return false, err
@@ -141,33 +142,72 @@ func movedAfterReturn(ctx context.Context, tx *platformstate.Store, u *platforms
 	if err != nil || move == nil {
 		return false, err
 	}
-	if operatorPrewarm {
-		// The return and the drain must account for exactly two epochs.
-		previous := rebuildMap(prior.SchedulerHandoff["forwardRecovery"])
-		if a.Epoch < 2 || previous["phase"] != "source-flushed" || previous["sourceEpoch"] != float64(a.Epoch-2) ||
-			ptrStringValue(move.Origin) != "automatic" || ptrStringValue(move.CreatedBy) != placementActor || ptrStringValue(move.GatewayID) != a.GatewayID ||
-			move.SupersededBy != nil || move.CancellationRequestedAt != nil || move.CompletedAt == nil || move.CutoverCommittedAt == nil || *move.CutoverCommittedAt != a.UpdatedAt {
-			return false, nil
-		}
-		switch {
-		case move.Output["sharedMoveVersion"] == "1" && move.Input["durableRebuild"] == nil:
-			f := rebuildMap(move.SchedulerHandoff["forwardRecovery"])
-			if f["phase"] != "source-flushed" || f["sourceEpoch"] != float64(a.Epoch-1) {
-				return false, nil
-			}
-		case move.Output["sharedRebuildVersion"] == "1" && move.Input["durableRebuild"] == true:
-			if move.Output["phase"] != "complete" || move.Input["plannedSharedRestore"] == nil || move.Input["expectedSourceEpoch"] != float64(a.Epoch-1) {
-				return false, nil
-			}
-		default:
-			return false, nil
-		}
+	if !operatorPrewarm && move.Input["fromGatewayId"] == prior.Input["toGatewayId"] {
+		return relocatedAfter(prior, move, a), nil
 	}
+	return drainedAfterReturn(prior, ops, a), nil
+}
+
+func relocatedAfter(prior, move *platformstate.OperationRecord, a platformstate.GatewayAssignment) bool {
 	return move.Kind == "migrate-user" && move.Status == "succeeded" && move.Input["source"] == placementSource &&
-		ptrStringValue(move.InputUID) == u.UID && move.Input["uid"] == u.UID && move.Input["userSlug"] == a.Slug &&
+		ptrStringValue(move.InputUID) == a.UID && move.Input["uid"] == a.UID && move.Input["userSlug"] == a.Slug &&
 		move.Input["fromGatewayId"] == prior.Input["toGatewayId"] && move.Input["toGatewayId"] == a.GatewayID &&
 		prior.CompletedAt != nil && move.CutoverCommittedAt != nil && *move.CutoverCommittedAt >= *prior.CompletedAt &&
-		move.SchedulerHandoffReleased != nil && *move.SchedulerHandoffReleased, nil
+		move.SchedulerHandoffReleased != nil && *move.SchedulerHandoffReleased
+}
+
+// The return took the assignment from sourceEpoch to the next epoch. Every later
+// epoch must have exactly one drain that starts where the previous move ended.
+func drainedAfterReturn(prior *platformstate.OperationRecord, ops []platformstate.OperationRecord, a platformstate.GatewayAssignment) bool {
+	returned := rebuildMap(prior.SchedulerHandoff["forwardRecovery"])
+	source, ok := parseJSONNumberInt64(returned["sourceEpoch"])
+	if !ok || source < 0 || returned["phase"] != "source-flushed" || source+1 >= int64(a.Epoch) {
+		return false
+	}
+	last := prior
+	for epoch := source + 1; epoch < int64(a.Epoch); epoch++ {
+		var next *platformstate.OperationRecord
+		for i := range ops {
+			if from, drained := sharedDrainEpoch(&ops[i]); drained && from == epoch {
+				if next != nil {
+					return false
+				}
+				next = &ops[i]
+			}
+		}
+		if next == nil {
+			return false
+		}
+		step := a
+		step.GatewayID = asString(next.Input["toGatewayId"])
+		if !relocatedAfter(last, next, step) {
+			return false
+		}
+		last = next
+	}
+	return last.ID == *a.UpdatedByOperationID && last.Input["toGatewayId"] == a.GatewayID && *last.CutoverCommittedAt == a.UpdatedAt
+}
+
+func sharedDrainEpoch(move *platformstate.OperationRecord) (int64, bool) {
+	to := ptrStringValue(move.GatewayID)
+	if ptrStringValue(move.Origin) != "automatic" || ptrStringValue(move.CreatedBy) != placementActor || to == "" || move.Input["toGatewayId"] != to ||
+		move.SupersededBy != nil || move.CancellationRequestedAt != nil || move.CompletedAt == nil {
+		return 0, false
+	}
+	switch {
+	case move.Output["sharedMoveVersion"] == "1" && move.Input["durableRebuild"] == nil:
+		f := rebuildMap(move.SchedulerHandoff["forwardRecovery"])
+		if f["phase"] != "source-flushed" {
+			return 0, false
+		}
+		return parseJSONNumberInt64(f["sourceEpoch"])
+	case move.Output["sharedRebuildVersion"] == "1" && move.Input["durableRebuild"] == true:
+		if move.Output["phase"] != "complete" || move.Input["plannedSharedRestore"] == nil {
+			return 0, false
+		}
+		return parseJSONNumberInt64(move.Input["expectedSourceEpoch"])
+	}
+	return 0, false
 }
 
 // A failed cold start may leave the last legitimate held sample older than
