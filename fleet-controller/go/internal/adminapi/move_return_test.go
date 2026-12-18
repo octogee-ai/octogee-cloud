@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
 func guestRelease(gatewayID, image string) platformstate.GatewayRelease {
@@ -196,6 +197,12 @@ func TestReusablePreStartFailedReturn(t *testing.T) {
 	if !reusablePreStartFailedReturn(withFalseRollback, m, src, dst) {
 		t.Fatal("expected pre-start failed return with rolledBack=false to be reusable")
 	}
+	withPreStartCancel := base()
+	withPreStartCancel.RolledBack = bval(true)
+	withPreStartCancel.Error = str(migration.CancelledBeforeStart)
+	if !reusablePreStartFailedReturn(withPreStartCancel, m, src, dst) {
+		t.Fatal("expected pre-start operator-cancelled return with rolledBack=true to be reusable")
+	}
 
 	rejections := []struct {
 		name   string
@@ -301,7 +308,7 @@ func TestReusablePreStartFailedReturn(t *testing.T) {
 func TestPostgresRearmPreStartFailedReturn(t *testing.T) {
 	ctx := t.Context()
 	db := postgresAdminFixture(t)
-	scenarios := []string{"rearm-active-new-target", "rearm-returning-same-target", "reject-started", "reject-steps", "reject-cutover", "reject-cancelled", "release-mismatch"}
+	scenarios := []string{"rearm-active-new-target", "rearm-returning-same-target", "rearm-prestart-cancelled", "reject-started", "reject-steps", "reject-cutover", "reject-cancelled", "release-mismatch"}
 	for i, scenario := range scenarios {
 		t.Run(scenario, func(t *testing.T) {
 			suffix := strconv.Itoa(i)
@@ -350,6 +357,9 @@ func TestPostgresRearmPreStartFailedReturn(t *testing.T) {
 				"input":          placementRow{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": priorTo, "source": leaseSource},
 			}
 			switch scenario {
+			case "rearm-prestart-cancelled":
+				priorRow["rolledBack"] = true
+				priorRow["error"] = migration.CancelledBeforeStart
 			case "reject-started":
 				priorRow["startedAt"] = 2100
 			case "reject-steps":
@@ -375,7 +385,7 @@ func TestPostgresRearmPreStartFailedReturn(t *testing.T) {
 				}
 			}
 
-			shouldSucceed := scenario == "rearm-active-new-target" || scenario == "rearm-returning-same-target"
+			shouldSucceed := scenario == "rearm-active-new-target" || scenario == "rearm-returning-same-target" || scenario == "rearm-prestart-cancelled"
 			dryOut, err := m.Enqueue(ctx, f.db, f.now, true)
 			if shouldSucceed != (err == nil) {
 				t.Fatalf("dry-run unexpected err=%v", err)
@@ -409,7 +419,7 @@ func TestPostgresRearmPreStartFailedReturn(t *testing.T) {
 			afterOp, afterUser := getOp(), getUser()
 			if afterOp.Status != "pending" || afterOp.CreatedAt != 2000 || ptrStringValue(afterOp.GatewayID) != to || afterOp.Input["toGatewayId"] != to ||
 				afterOp.StartedAt != nil || afterOp.CompletedAt != nil || afterOp.LastProgressAt != nil || afterOp.WaitingOn != nil ||
-				afterOp.Attempts != nil || afterOp.Error != nil || len(afterOp.AttemptHistory) != 0 || afterOp.ExpireAt != nil || len(afterOp.Steps) != 0 {
+				afterOp.Attempts != nil || afterOp.Error != nil || afterOp.RolledBack != nil || len(afterOp.AttemptHistory) != 0 || afterOp.ExpireAt != nil || len(afterOp.Steps) != 0 {
 				t.Fatalf("rearmed operation not cleanly reset: %+v", afterOp)
 			}
 			next := afterUser.ActivationLease

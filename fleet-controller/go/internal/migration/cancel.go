@@ -11,8 +11,12 @@ import (
 )
 
 const (
-	cancelledStep        = "cancelled by an operator"
-	cancelledBeforeStart = "migration cancelled by an operator before it started"
+	cancelledStep = "cancelled by an operator"
+	// CancelledBeforeStart is recorded when an operator cancels a migration
+	// before any step starts; ApplyCancel also sets rolledBack=true even though
+	// no migration work ran.
+	CancelledBeforeStart = "migration cancelled by an operator before it started"
+	cancelledBeforeStart = CancelledBeforeStart
 	cancelledRolledBack  = "migration cancelled by an operator before the final copy"
 )
 
