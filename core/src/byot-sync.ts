@@ -148,7 +148,6 @@ export const HOUSE_MODEL_DEFAULT_AGENT_TOOLS: HouseModelDefaultAgentToolsBlock =
     "octogee_project_attach_services",
     "octogee_project_deploy_rules",
     "octogee_project_enable_database",
-    "octogee_project_deploy_database",
     "octogee_project_restore_database",
     "octogee_project_set_recipe",
     "octogee_board_list",

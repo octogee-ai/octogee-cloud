@@ -13,7 +13,7 @@ import {
   type GatewayClass,
 } from "./types.js";
 
-const OPENCLAW_HEALTHZ_URL = "http://127.0.0.1:18789/healthz";
+const OPENCLAW_STARTUPZ_URL = "http://127.0.0.1:18789/startupz";
 
 export interface SupervisedRunnerSpec {
   name: string;
@@ -171,7 +171,7 @@ async function probeOpenClawHealth(
 ): Promise<boolean> {
   const timeoutMs = deps.healthFetchTimeoutMs ?? DEFAULT_HEALTH_FETCH_TIMEOUT_MS;
   try {
-    const response = await deps.fetch(OPENCLAW_HEALTHZ_URL, {
+    const response = await deps.fetch(OPENCLAW_STARTUPZ_URL, {
       signal: AbortSignal.timeout(timeoutMs),
     });
     return response.ok;
