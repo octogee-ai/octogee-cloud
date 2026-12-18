@@ -1,7 +1,6 @@
 package surgeopenclaw
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,6 +24,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/openclawboot"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/servicelogger"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sqlitejournals"
 )
 
 const (
@@ -1337,9 +1337,9 @@ func PrepareConfiguredIsolatedTarget(
 	if run == nil {
 		run = runCommand
 	}
-	tsx := env["TSX"]
-	if tsx == "" {
-		tsx = "/octogee/gateway/bundled-entrypoint-runner.sh"
+	supervisorBin := env["OCTOGEE_SUPERVISOR_BIN"]
+	if supervisorBin == "" {
+		supervisorBin = "/usr/local/bin/octogee-supervisor"
 	}
 	policy := env["GATEWAY_CLASS_POLICY_PATH"]
 	if policy == "" {
@@ -1355,16 +1355,16 @@ func PrepareConfiguredIsolatedTarget(
 	}
 	userEnv["GATEWAY_CLASS"] = "isolated"
 
-	if err := run(ctx, tsx, []string{"/octogee/scripts/entrypoints/pre-boot-config.ts"}, userEnv); err != nil {
+	if err := run(ctx, supervisorBin, []string{"pre-boot-config"}, userEnv); err != nil {
 		return err
 	}
 	if err := run(ctx, nodeBin, []string{policy}, userEnv); err != nil {
 		return err
 	}
-	if err := run(ctx, tsx, []string{"/octogee/scripts/entrypoints/ensure-configured-agent-runtime-dirs.ts"}, userEnv); err != nil {
+	if err := run(ctx, supervisorBin, []string{"ensure-configured-agent-runtime-dirs"}, userEnv); err != nil {
 		return err
 	}
-	return run(ctx, tsx, []string{"/octogee/scripts/entrypoints/clean-user-project-placeholders.ts"}, userEnv)
+	return run(ctx, supervisorBin, []string{"clean-user-project-placeholders"}, userEnv)
 }
 
 func openclawStateRoot(env map[string]string, fallback string) string {
@@ -1437,35 +1437,6 @@ func assertUserPostgresSelection(ctx context.Context, env map[string]string, fal
 	return nil
 }
 
-func runTsxEval(ctx context.Context, script string, env map[string]string, args ...string) error {
-	nodeBin := "/usr/local/bin/node"
-	if _, err := os.Stat(nodeBin); err != nil {
-		nodeBin = "node"
-	}
-	loader := "/octogee/scripts/node_modules/tsx/dist/loader.mjs"
-	allArgs := append([]string{"--import", loader, "--input-type=module", "-e", script}, args...)
-	cmd := exec.CommandContext(ctx, nodeBin, allArgs...)
-	cmd.Dir = "/octogee/scripts"
-	if env != nil {
-		envSlice := make([]string, 0, len(env))
-		for k, v := range env {
-			envSlice = append(envSlice, k+"="+v)
-		}
-		cmd.Env = envSlice
-	}
-	var stderr bytes.Buffer
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return fmt.Errorf("%s", msg)
-		}
-		return err
-	}
-	return nil
-}
-
 func defaultPrepareDatabases(ctx context.Context, openclawDir string, env map[string]string, log func(string)) error {
 	if err := assertUserPostgresSelection(ctx, env, openclawDir); err != nil {
 		return err
@@ -1476,21 +1447,17 @@ func defaultPrepareDatabases(ctx context.Context, openclawDir string, env map[st
 		prepEnv[k] = v
 	}
 	prepEnv["OPENCLAW_STATE_DIR"] = stateDir
-	if err := runCommand(ctx, "/octogee/gateway/bundled-entrypoint-runner.sh", []string{"/octogee/scripts/entrypoints/prepare-openclaw-sqlite-journals.ts"}, prepEnv); err != nil {
+	result, err := sqlitejournals.Prepare(sqlitejournals.Options{
+		StateDir:   stateDir,
+		ConfigPath: prepEnv["OPENCLAW_CONFIG_PATH"],
+	})
+	if err != nil {
 		return err
 	}
-	if identity.IsIsolatedGatewayClassValue(env["GATEWAY_CLASS"]) && env["GATEWAY_RUNTIME_KIND"] == "cluster" {
-		stateFile := filepath.Join(stateDir, "state", "openclaw.sqlite")
-		if _, err := os.Stat(stateFile); err == nil {
-			const script = `import { prepareGatewayStateStore } from "./lib/gateway-state-store-preparation.js";
-await prepareGatewayStateStore({ log: (m) => console.log(m) });`
-			if err := runTsxEval(ctx, script, prepEnv); err != nil {
-				return err
-			}
-		}
+	if log != nil {
+		log(fmt.Sprintf("[openclaw-journal] prepared %d existing WAL store(s) for 9p storage", len(result.Converted)))
 	}
-	_ = log
-	return nil
+	return prepareGatewayStateStore(ctx, openclawDir, prepEnv, log)
 }
 
 type surgeBootWatcher struct {
@@ -1513,9 +1480,7 @@ func (w *surgeBootWatcher) BeforeStart(ctx context.Context) error {
 			configPath = filepath.Join(w.openclawDir, "openclaw.json")
 		}
 		inspectFn = func(c context.Context) error {
-			const script = `import { inspectConfiguredUserAgentStores } from "./lib/openclaw-user-store-preflight.js";
-await inspectConfiguredUserAgentStores({ stateDir: process.argv[1], configPath: process.argv[2] });`
-			return runTsxEval(c, script, w.env, w.openclawDir, configPath)
+			return InspectConfiguredUserAgentStores(c, w.openclawDir, configPath, procRootPath, envLookupMap(w.env))
 		}
 	}
 	return openclawboot.RunPhase(ctx, "before-start", true, openclawboot.Options{
@@ -1667,45 +1632,32 @@ func Run(_ []string) int {
 			if err != nil {
 				return err
 			}
-			const script = `import { prepareUserSystemStore } from "./lib/user-system-store.js";
-const root = process.argv[1];
-const podUid = process.argv[2];
-const expectedAuth = process.argv[3];
-const hasAuth = process.argv[4] === "1";
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
-const assertCurrent = async () => {
-  const gate = JSON.parse(await fs.readFile(path.join(root, ".surge-openclaw-process-gate.json"), "utf8"));
-  if (gate.podUid !== podUid || gate.mode !== "permitted" || gate.phase !== "starting") {
-    throw new Error("User system-store preparation lost its stopped-writer boundary");
-  }
-};
-await prepareUserSystemStore({
-  root,
-  assertCurrent,
-  log: (m) => console.log(m),
-  readAuthority: hasAuth ? async () => expectedAuth : undefined,
-});`
-			hasAuthFlag := "0"
-			if hasAuthority {
-				hasAuthFlag = "1"
-			}
-			if err := runTsxEval(ctx, script, env, openclawDir, podUID, authority, hasAuthFlag); err != nil {
-				return err
-			}
-			if err := assertStopped(); err != nil {
-				return err
-			}
-			if hasAuthority {
-				nextAuth, _, err := readAllocationAuthority(ctx)
-				if err != nil {
-					return err
-				}
-				if nextAuth != authority {
-					return errors.New("User system-store allocation changed")
-				}
-			}
-			return nil
+			return prepareUserSystemStore(
+				ctx,
+				openclawDir,
+				podUID,
+				authority,
+				hasAuthority,
+				func(c context.Context) (string, bool, error) {
+					return readAllocationAuthority(c)
+				},
+				env,
+				func() error {
+					if err := assertStopped(); err != nil {
+						return err
+					}
+					rawGate, err := os.ReadFile(filepath.Join(openclawDir, SurgeOpenClawProcessGateFile))
+					if err != nil {
+						return errors.New("User system-store preparation lost its stopped-writer boundary")
+					}
+					gate, err := ParseGateState(rawGate)
+					if err != nil || gate.PodUID != podUID || gate.Mode != "permitted" || gate.Phase != "starting" {
+						return errors.New("User system-store preparation lost its stopped-writer boundary")
+					}
+					return nil
+				},
+				logger.Info,
+			)
 		},
 		ConfirmRetiredTarget: boot.retirementVerifier(client.BuilderIdentity),
 		AssertPrelaunchAuthority: func(ctx context.Context) error {
@@ -1722,24 +1674,28 @@ await prepareUserSystemStore({
 			if err := assertHeld(); err != nil {
 				return err
 			}
-			const script = `import { prepareUserSystemStore } from "./lib/user-system-store.js";
-import { prepareIsolatedPrelaunchConfig } from "./lib/system-config.js";
-import { userClaimSlug } from "@octogee/shared/server/user-claim";
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
-const root = process.argv[1];
-const podUid = process.argv[2];
-const assertCurrent = async () => {
-  const gate = JSON.parse(await fs.readFile(path.join(root, ".surge-openclaw-process-gate.json"), "utf8"));
-  if (gate.role !== "normal" || gate.mode !== "held" || gate.phase !== "held" || gate.podUid !== podUid) {
-    throw new Error("Isolated prelaunch lost its stopped-writer hold");
-  }
-};
-await prepareUserSystemStore({ root, assertCurrent, log: (m) => console.log(m) });
-const slug = userClaimSlug();
-if (!slug) throw new Error("Isolated prelaunch requires its owner slug");
-await prepareIsolatedPrelaunchConfig(root, slug);`
-			if err := runTsxEval(ctx, script, env, openclawDir, podUID); err != nil {
+			assertPrelaunchGate := func() error {
+				if err := assertHeld(); err != nil {
+					return err
+				}
+				rawGate, err := os.ReadFile(filepath.Join(openclawDir, SurgeOpenClawProcessGateFile))
+				if err != nil {
+					return errors.New("Isolated prelaunch lost its stopped-writer hold")
+				}
+				gate, err := ParseGateState(rawGate)
+				if err != nil || gate.Role != "normal" || gate.Mode != "held" || gate.Phase != "held" || gate.PodUID != podUID {
+					return errors.New("Isolated prelaunch lost its stopped-writer hold")
+				}
+				return nil
+			}
+			if err := prepareUserSystemStore(ctx, openclawDir, podUID, "", false, nil, env, assertPrelaunchGate, logger.Info); err != nil {
+				return err
+			}
+			slug, _ := identity.UserClaimSlug(envLookupMap(env))
+			if slug == "" {
+				return errors.New("Isolated prelaunch requires its owner slug")
+			}
+			if err := prepareIsolatedPrelaunchConfig(ctx, openclawDir, slug, env, logger.Info); err != nil {
 				return err
 			}
 			return assertHeld()
@@ -1748,19 +1704,21 @@ await prepareIsolatedPrelaunchConfig(root, slug);`
 			if err := assertHeld(); err != nil {
 				return err
 			}
-			const script = `import { migrateUserStores } from "./lib/user-store-migration.js";
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
-const root = process.argv[1];
-const podUid = process.argv[2];
-const assertHeld = async () => {
-  const gate = JSON.parse(await fs.readFile(path.join(root, ".surge-openclaw-process-gate.json"), "utf8"));
-  if (gate.role !== "normal" || gate.mode !== "held" || gate.phase !== "held" || gate.podUid !== podUid) {
-    throw new Error("User store migration lost its stopped-writer hold");
-  }
-};
-await migrateUserStores({ assertHeld, log: (m) => console.log(m) });`
-			if err := runTsxEval(ctx, script, env, openclawDir, podUID); err != nil {
+			assertMigrationGate := func() error {
+				if err := assertHeld(); err != nil {
+					return err
+				}
+				rawGate, err := os.ReadFile(filepath.Join(openclawDir, SurgeOpenClawProcessGateFile))
+				if err != nil {
+					return errors.New("User store migration lost its stopped-writer hold")
+				}
+				gate, err := ParseGateState(rawGate)
+				if err != nil || gate.Role != "normal" || gate.Mode != "held" || gate.Phase != "held" || gate.PodUID != podUID {
+					return errors.New("User store migration lost its stopped-writer hold")
+				}
+				return nil
+			}
+			if err := migrateUserStores(ctx, env, assertMigrationGate, logger.Info); err != nil {
 				return err
 			}
 			return assertHeld()

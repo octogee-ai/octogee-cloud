@@ -7,15 +7,18 @@ const entrypoint = readFileSync(
   path.join(platformRoot, "gateway/entrypoint.sh"),
   "utf8",
 );
-const bootPhasesDir = path.join(platformRoot, "gateway-supervisor/lib/boot-phases");
+const gatewayBootGoDir = path.join(platformRoot, "gateway-supervisor/go/internal/gatewayboot");
 const bootSources = [
   entrypoint,
-  readFileSync(path.join(platformRoot, "gateway-supervisor/entrypoints/gateway-boot.ts"), "utf8"),
-  ...readdirSync(bootPhasesDir)
-    .filter((name) => name.endsWith(".ts"))
+  ...readdirSync(gatewayBootGoDir)
+    .filter((name) => name.endsWith(".go") && !name.endsWith("_test.go"))
     .sort()
-    .map((name) => readFileSync(path.join(bootPhasesDir, name), "utf8")),
+    .map((name) => readFileSync(path.join(gatewayBootGoDir, name), "utf8")),
 ].join("\n");
+const mainGo = readFileSync(
+  path.join(platformRoot, "gateway-supervisor/go/main.go"),
+  "utf8",
+);
 const dockerfile = readFileSync(
   path.join(platformRoot, "gateway/Dockerfile"),
   "utf8",
@@ -25,8 +28,8 @@ function entrypointScripts(): string[] {
   const re = /\/octogee\/scripts\/([A-Za-z0-9_.\-/]+\.(?:ts|mjs|js))\b/g;
   const out = new Set<string>();
   for (const m of bootSources.matchAll(re)) {
-    const rel = `gateway-supervisor/${m[1]}`;
-    if (!rel.startsWith("gateway-supervisor/node_modules/")) out.add(rel);
+    const rel = `scripts/${m[1]}`;
+    if (!rel.startsWith("scripts/node_modules/")) out.add(rel);
   }
   return [...out].sort();
 }
@@ -40,18 +43,29 @@ function entrypointInfraGatewayScripts(): string[] {
   return [...out].sort();
 }
 
-function dockerCoverage(): { files: Set<string>; dirs: string[] } {
-  const files = new Set<string>();
-  const dirs: string[] = [];
-  for (const line of dockerfile.split("\n")) {
-    if (!/^\s*COPY\b/.test(line) || !line.includes("/octogee/scripts")) continue;
-    const before = line.slice(0, line.indexOf("/octogee/scripts"));
-    for (const tok of before.match(/\bgateway-supervisor\/[A-Za-z0-9_.\-/]+/g) ?? []) {
-      if (tok.endsWith("/")) dirs.push(tok);
-      else files.add(tok.replace(/\*$/, ""));
+function dockerShimCoverage(): Set<string> {
+  const covered = new Set<string>();
+  const loopMatch = dockerfile.match(/for cmd in([\s\S]*?);\s*do/);
+  if (loopMatch) {
+    for (const token of loopMatch[1].replace(/\\/g, " ").trim().split(/\s+/)) {
+      if (token) covered.add(`scripts/entrypoints/${token}.ts`);
     }
   }
-  return { files, dirs };
+  for (const match of dockerfile.matchAll(/\/octogee\/(scripts\/[A-Za-z0-9_.\-/]+\.(?:ts|mjs|js))\b/g)) {
+    covered.add(match[1]);
+  }
+  return covered;
+}
+
+function registeredGoSubcommands(): Set<string> {
+  const out = new Set<string>();
+  for (const m of mainGo.matchAll(/"([a-z0-9-]+)"\s*:/g)) {
+    out.add(m[1]);
+  }
+  if (mainGo.includes('subcommands["provisioner"]')) {
+    out.add("provisioner");
+  }
+  return out;
 }
 
 function dockerInfraGatewayFiles(): Set<string> {
@@ -65,11 +79,8 @@ function dockerInfraGatewayFiles(): Set<string> {
   return files;
 }
 
-const { files, dirs } = dockerCoverage();
-const covered = (p: string) =>
-  files.has(p) ||
-  dirs.some((d) => p.startsWith(d)) ||
-  p.startsWith("gateway-supervisor/node_modules/");
+const dockerShims = dockerShimCoverage();
+const goSubcommands = registeredGoSubcommands();
 
 describe("gateway entrypoint ↔ Dockerfile coverage", () => {
   it("delegates entrypoint.sh directly to the typed gateway-boot entrypoint", () => {
@@ -81,23 +92,17 @@ describe("gateway entrypoint ↔ Dockerfile coverage", () => {
 
   it("finds the entry scripts (sanity — regex still matches)", () => {
     expect(entrypointScripts().length).toBeGreaterThan(0);
-    expect(entrypointScripts()).toContain("gateway-supervisor/entrypoints/gateway-boot.ts");
+    expect(entrypointScripts()).toContain("scripts/entrypoints/gateway-boot.ts");
   });
 
-  it("every script the entrypoint runs is COPYed into the gateway image", () => {
-    const uncovered = entrypointScripts().filter((p) => !covered(p));
-    expect(
-      uncovered,
-      `gateway boot runs these but gateway/Dockerfile never COPYs them ` +
-        `→ ERR_MODULE_NOT_FOUND crash-loop at boot: ${uncovered.join(", ")}`,
-    ).toEqual([]);
-  });
+  it("every script the entrypoint runs is installed as a shim in /octogee/scripts and registered in octogee-supervisor", () => {
+    const uncoveredShims = entrypointScripts().filter((p) => !dockerShims.has(p));
+    const missingSubcommands = entrypointScripts()
+      .map((p) => p.replace(/^scripts\/entrypoints\//, "").replace(/^scripts\//, "").replace(/\.(?:ts|mjs|js)$/, ""))
+      .filter((stem) => !goSubcommands.has(stem));
 
-  it("every script the entrypoint runs exists in the repo (no typo)", () => {
-    const missing = entrypointScripts().filter(
-      (p) => !existsSync(path.join(platformRoot, p)),
-    );
-    expect(missing, `gateway boot references nonexistent scripts: ${missing.join(", ")}`).toEqual([]);
+    expect(uncoveredShims, `gateway boot runs these shims but gateway/Dockerfile never installs them: ${uncoveredShims.join(", ")}`).toEqual([]);
+    expect(missingSubcommands, `gateway boot runs these subcommands missing from main.go: ${missingSubcommands.join(", ")}`).toEqual([]);
   });
 
   it("standard-image gateway scripts the entrypoint runs exist and are COPYed into the standard gateway image", () => {

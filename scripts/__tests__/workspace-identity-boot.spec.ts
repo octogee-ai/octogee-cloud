@@ -6,12 +6,16 @@ import { afterEach, describe, expect, it } from "vitest";
 
 const repo = path.resolve(import.meta.dirname, "../..");
 const roots: string[] = [];
-const bootTypesSource = readFileSync(
-  path.join(repo, "gateway-supervisor/lib/boot-phases/types.ts"),
+const bootIdentitySource = readFileSync(
+  path.join(repo, "gateway-supervisor/go/internal/identity/identity.go"),
   "utf8",
 );
 const preBootSource = readFileSync(
-  path.join(repo, "gateway-supervisor/lib/boot-phases/pre-boot-config.ts"),
+  path.join(repo, "gateway-supervisor/go/internal/gatewayboot/pre_boot_config.go"),
+  "utf8",
+);
+const bootTypesSource = readFileSync(
+  path.join(repo, "gateway-supervisor/go/internal/gatewayboot/types.go"),
   "utf8",
 );
 
@@ -20,9 +24,10 @@ afterEach(() => {
 });
 
 describe("workspace identity boot in the gateway package layout", () => {
-  it("invokes beginWorkspaceIdentityBoot from the gateway boot phases", () => {
-    expect(bootTypesSource).toContain('import { beginWorkspaceIdentityBoot } from "@octogee/core/openclaw-workspace-bootstrap"');
-    expect(preBootSource).toContain("deps.beginWorkspaceIdentityBoot(deps.env)");
+  it("writes and preserves workspace-identity-boot in gateway boot", () => {
+    expect(bootIdentitySource).toContain("workspace-identity-boot");
+    expect(bootTypesSource).toContain("BeginWorkspaceIdentityBoot: identity.BeginWorkspaceIdentityBoot");
+    expect(preBootSource).toContain("deps.BeginWorkspaceIdentityBoot(deps.Env)");
   });
 
   it.each(["shared", "isolated"])("boots %s with dependencies installed under scripts", gatewayClass => {

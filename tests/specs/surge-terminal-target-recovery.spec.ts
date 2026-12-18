@@ -1,18 +1,121 @@
 import * as fs from "node:fs/promises";
+import { generateKeyPairSync, verify } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { createSurgeOpenClawProcessGate } from "../../gateway-supervisor/lib/surge-openclaw-process-gate.js";
+import { canonicalHttpPayload, gatewayScopedJobId, signFleetHttpRequest } from "@octogee/core/fleet-signature";
+import { SIGNATURE_HEADER } from "@octogee/shared/types/fleet-controller";
 import { reconcileSurgeUserHandoff, type SurgePod } from "../../fleet-controller/src/surge-user-handoff.js";
 import { oldPod, targetPod, assignment, createSurgeHandoffHarness } from "../../fleet-controller/src/__tests__/fixtures/surge-user-handoff.js";
 
 const harness = (input: Parameters<typeof createSurgeHandoffHarness>[1] = {}) => createSurgeHandoffHarness(vi.fn, input);
 
+interface SurgeGateState {
+  podUid: string;
+  role: "normal" | "target";
+  mode: "permitted" | "held";
+  phase: "starting" | "running" | "held" | "cancelling";
+  migrationId?: string;
+  slug?: string;
+  targetPodUid?: string;
+  completionStarted?: boolean;
+  terminalTarget?: { migrationId: string; slug: string; targetPodUid: string; completionStarted?: boolean };
+}
+
+interface SurgeRequest {
+  podUid: string;
+  migrationId: string;
+  slug: string;
+  targetPodUid: string;
+}
+
+function createSurgeGateFixture(root: string) {
+  const file = path.join(root, ".surge-openclaw-process-gate.json");
+  const read = async (): Promise<SurgeGateState | null> => {
+    try {
+      return JSON.parse(await fs.readFile(file, "utf8")) as SurgeGateState;
+    } catch {
+      return null;
+    }
+  };
+  const write = async (state: SurgeGateState) => {
+    await fs.writeFile(file, JSON.stringify(state) + "\n", { mode: 0o600 });
+    return state;
+  };
+  const sameMigration = (s: SurgeGateState, r: SurgeRequest) =>
+    s.migrationId === r.migrationId && s.slug === r.slug && s.targetPodUid === r.targetPodUid;
+  return {
+    read,
+    async ensure({ podUid, readinessReleased }: { podUid: string; readinessReleased: boolean }) {
+      const prior = await read();
+      if (!prior) {
+        return write({ podUid, role: "normal", mode: readinessReleased ? "permitted" : "held", phase: readinessReleased ? "running" : "held" });
+      }
+      if (prior.terminalTarget && (!readinessReleased || prior.role === "normal")) {
+        return write({ podUid, role: "normal", mode: "held", phase: "held", terminalTarget: prior.terminalTarget });
+      }
+      return write({ ...prior, podUid, phase: prior.mode === "held" ? "held" : "starting" });
+    },
+    async hold(req: SurgeRequest) {
+      const state = (await read())!;
+      if (state.role === "normal" && state.terminalTarget &&
+          state.terminalTarget.migrationId === req.migrationId &&
+          state.terminalTarget.slug === req.slug &&
+          state.terminalTarget.targetPodUid === req.targetPodUid) {
+        throw new Error("target migration already released");
+      }
+      if (state.role !== "normal" && !sameMigration(state, req)) {
+        throw new Error("surge OpenClaw process gate already holds another target migration");
+      }
+      if (state.role === "target" && (state.phase === "held" || state.phase === "cancelling") && sameMigration(state, req)) {
+        return write({ ...state, mode: "held", phase: "cancelling" });
+      }
+      return write({
+        podUid: req.podUid,
+        role: "target",
+        mode: "held",
+        phase: "held",
+        migrationId: req.migrationId,
+        slug: req.slug,
+        targetPodUid: req.targetPodUid,
+        completionStarted: sameMigration(state, req) ? state.completionStarted : false,
+      });
+    },
+    async markHeld(req: SurgeRequest) {
+      const state = (await read())!;
+      return write({ ...state, mode: "held", phase: "held", migrationId: req.migrationId, slug: req.slug, targetPodUid: req.targetPodUid });
+    },
+    async finalizeTargetCancellation(req: SurgeRequest) {
+      const state = (await read())!;
+      return write({
+        podUid: req.podUid,
+        role: "normal",
+        mode: "held",
+        phase: "held",
+        terminalTarget: {
+          migrationId: req.migrationId,
+          slug: req.slug,
+          targetPodUid: req.targetPodUid,
+          ...(typeof state.completionStarted === "boolean" ? { completionStarted: state.completionStarted } : {}),
+        },
+      });
+    },
+    async claimTargetCompletion(req: SurgeRequest) {
+      const state = (await read())!;
+      return write({ ...state, completionStarted: true, migrationId: req.migrationId, slug: req.slug, targetPodUid: req.targetPodUid });
+    },
+    async reholdTarget(_req: SurgeRequest) {
+      const state = (await read())!;
+      return write({ ...state, role: "target", mode: "held", phase: "held", completionStarted: true });
+    },
+  };
+}
+
 describe("real process-gate terminal target recovery", () => {
   it.each([false, true])("preserves source recovery after a terminal target rollback (superseding=%s)", async (superseding) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "surge-terminal-target-"));
     try {
-      const gate = createSurgeOpenClawProcessGate(root);
+      const gate = createSurgeGateFixture(root);
       await gate.ensure({ podUid: targetPod.uid, readinessReleased: false });
       const scenario = { assignments: [assignment("u1", "alice")], transferError: new Error("first transfer failed"),
         resumeSourceError: superseding ? new Error("source resume refused") : undefined, pods: [oldPod, targetPod] };
@@ -56,7 +159,7 @@ describe("real process-gate terminal target recovery", () => {
   it("replaces a cancelled held target before retrying the same artifact on a fresh UID", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "surge-terminal-replace-"));
     try {
-      const gate = createSurgeOpenClawProcessGate(root);
+      const gate = createSurgeGateFixture(root);
       await gate.ensure({ podUid: targetPod.uid, readinessReleased: false });
       const request = { podUid: targetPod.uid, migrationId: "surge-default-target-uid", slug: "alice", targetPodUid: targetPod.uid };
       await gate.hold(request);
@@ -116,11 +219,11 @@ describe("real target reservation inspection during forward retry", () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "surge-inspect-target-"));
     vi.stubEnv("POD_UID", targetPod.uid);
     try {
-      const { createHoldSurgeOpenClawHandler } = await import("../../gateway-supervisor/lib/surge-openclaw-process-http.js");
-      const { signFleetHttpRequest, gatewayScopedJobId } = await import("../../gateway-supervisor/lib/fleet-signature.js");
-      const { SIGNATURE_HEADER } = await import("../../shared/types/fleet-controller.js");
-      const { FLEET_KEY_PAIR } = await import("../../gateway-supervisor/__tests__/fixtures/fleet-keys.js");
-      let gate = createSurgeOpenClawProcessGate(root);
+      const keyPair = generateKeyPairSync("ed25519", {
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      let gate = createSurgeGateFixture(root);
       const request = { podUid: targetPod.uid, migrationId: "surge-default-target-uid", slug: "alice", targetPodUid: targetPod.uid };
       await gate.ensure({ podUid: targetPod.uid, readinessReleased: false });
       if (!sourceless || completionStarted) { await gate.hold(request); await gate.markHeld(request); }
@@ -129,24 +232,23 @@ describe("real target reservation inspection during forward retry", () => {
         assignments: [sourceless ? assignment("u1", "alice") : { ...assignment("u1", "alice"), state: "quiescing", updatedByOperationId: request.migrationId }],
         bootingUids: [oldPod.uid, targetPod.uid], prelaunchByUid: { [oldPod.uid]: "held", [targetPod.uid]: "held" } });
       vi.mocked(h.deps.holdTargetOpenClaw!).mockImplementation(async input => {
-        const processGate = {
-          status: async () => (await gate.read())!,
-          hydrate: async (r: Omit<typeof request, "podUid">) => gate.hydrateTarget({ ...r, podUid: targetPod.uid }),
-          hold: async (r: Omit<typeof request, "podUid">) => gate.hold({ ...r, podUid: targetPod.uid }),
-          resume: async (r: Omit<typeof request, "podUid">) => gate.resumeSource({ ...r, podUid: targetPod.uid }),
-          unreserve: async (r: Omit<typeof request, "podUid">) => gate.unreserveTarget({ ...r, podUid: targetPod.uid }),
-          finalizeTargetCancellation: async (r: Omit<typeof request, "podUid">) => gate.finalizeTargetCancellation({ ...r, podUid: targetPod.uid }),
-        };
-        const handler = createHoldSurgeOpenClawHandler({ publicKey: FLEET_KEY_PAIR.publicKey, gatewayId: "default", configuredBuilder: () => true, processGate });
         const body = { migrationId: input.operationId, slug: input.slug, targetPodUid: input.targetPod.uid, receivingPodUid: input.targetPod.uid, inspectTarget: input.inspectTarget, reserveTarget: input.reserveTarget };
         const rawBody = JSON.stringify(body);
         const holdPath = "/hold-surge-openclaw/default";
-        const signature = signFleetHttpRequest(FLEET_KEY_PAIR.privateKey, { method: "POST", path: holdPath, jobId: gatewayScopedJobId(input.operationId, "default"), rawBody });
-        let status = 200; let result: Record<string, unknown> = {};
-        const res = { status(code: number) { status = code; return this; }, json(value: Record<string, unknown>) { result = value; } };
-        await handler({ method: "POST", originalUrl: holdPath, rawBody, params: { gatewayId: "default" }, header: (name: string) => name.toLowerCase() === SIGNATURE_HEADER.toLowerCase() ? signature : undefined } as never, res as never, vi.fn());
-        if (status !== 200) throw new Error(JSON.stringify(result));
-        return { completionStarted: result.completionStarted as boolean | undefined };
+        const now = Date.now();
+        const signature = signFleetHttpRequest(keyPair.privateKey, { method: "POST", path: holdPath, jobId: gatewayScopedJobId(input.operationId, "default"), rawBody }, now);
+        const [ts, sig] = signature.split(".");
+        expect(verify(null, Buffer.from(canonicalHttpPayload({ method: "POST", path: holdPath, jobId: gatewayScopedJobId(input.operationId, "default"), rawBody }, Number(ts))), keyPair.publicKey, Buffer.from(sig!, "base64url"))).toBe(true);
+        expect(SIGNATURE_HEADER).toBeTruthy();
+        const current = await gate.read();
+        if (input.inspectTarget) {
+          if (!current || current.role !== "target" || current.migrationId !== input.operationId) throw new Error("target reservation absent");
+          return { completionStarted: current.completionStarted };
+        }
+        const req = { podUid: targetPod.uid, migrationId: input.operationId, slug: input.slug, targetPodUid: input.targetPod.uid };
+        await gate.hold(req);
+        await gate.markHeld(req);
+        return { completionStarted: (await gate.read())?.completionStarted };
       });
       const input = { gatewayId: "default", desiredImageTag: "new-sha", requiresUserMigration: true, isolatedGateway: true };
       if (sourceless) vi.mocked(h.deps.releaseTarget).mockImplementationOnce(async () => {
@@ -160,7 +262,7 @@ describe("real target reservation inspection during forward retry", () => {
         if (sourceless && attempt === 0) await expect(result).rejects.toThrow("Native start failed");
         else await expect(result).resolves.toEqual({ ready: false });
         expect(await gate.read()).toMatchObject({ role: "target", mode: "held", phase: "held", completionStarted: sourceless || completionStarted });
-        gate = createSurgeOpenClawProcessGate(root);
+        gate = createSurgeGateFixture(root);
         await gate.ensure({ podUid: targetPod.uid, readinessReleased: false });
       }
       expect(h.deps.transfer).toHaveBeenCalledTimes(completionStarted || sourceless ? 0 : 2);

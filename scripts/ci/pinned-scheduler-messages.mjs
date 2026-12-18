@@ -1,10 +1,8 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-const SUPERVISOR_SOURCES = [
-  ["gateway-supervisor/lib/gateway-schedule-observer.ts", /export const SCHEDULER_(MISSING|ABORTED)_OPERATION_MESSAGE = "([^"]+)";/gu],
-  ["gateway-supervisor/go/internal/provisioner/schedule_observer.go", /scheduler(Missing|Aborted)OperationMessage = "([^"]+)"/gu],
-];
+const SUPERVISOR_OBSERVER_PATH = "gateway-supervisor/go/internal/provisioner/schedule_observer.go";
+const SUPERVISOR_MESSAGE_PATTERN = /scheduler(Missing|Aborted)OperationMessage = "([^"]+)"/gu;
 
 const PRODUCERS = {
   MISSING: (message) => [["src/cron/migration-scope.ts", `throw new Error("${message}")`]],
@@ -15,14 +13,14 @@ const PRODUCERS = {
 };
 
 export function supervisorSchedulerMessages(root) {
-  const found = SUPERVISOR_SOURCES.map(([path, pattern]) => Object.fromEntries(
-    [...readFileSync(join(root, path), "utf8").matchAll(pattern)].map(([, kind, text]) => [kind.toUpperCase(), text]),
-  ));
-  const [ts, go] = found;
-  if (Object.keys(PRODUCERS).some((kind) => !ts[kind] || ts[kind] !== go[kind])) {
-    throw new Error(`Supervisor scheduler messages differ or are missing: ${JSON.stringify({ ts, go })}`);
+  const go = Object.fromEntries(
+    [...readFileSync(join(root, SUPERVISOR_OBSERVER_PATH), "utf8").matchAll(SUPERVISOR_MESSAGE_PATTERN)]
+      .map(([, kind, text]) => [kind.toUpperCase(), text]),
+  );
+  if (Object.keys(PRODUCERS).some((kind) => !go[kind])) {
+    throw new Error(`Supervisor scheduler messages are missing: ${JSON.stringify({ go })}`);
   }
-  return ts;
+  return go;
 }
 
 export function checkPinnedSchedulerMessages(root, checkout) {

@@ -9,5 +9,4 @@ case ",$(/usr/bin/findmnt --mountpoint "$runtime" --noheadings --output OPTIONS)
 esac
 exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
   HOME=/home/node OPENCLAW_DIR=/home/node/.openclaw GATEWAY_CLASS=isolated \
-  /usr/local/bin/node --import "$runtime/scripts/node_modules/tsx/dist/loader.mjs" \
-  "$runtime/scripts/entrypoints/held-native-offline-maintenance.ts" --stdio
+  /usr/local/bin/octogee-supervisor held-native-offline-maintenance --stdio

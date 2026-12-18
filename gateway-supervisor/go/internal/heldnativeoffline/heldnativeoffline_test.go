@@ -369,3 +369,48 @@ func TestStdioWorkspaceReconcileAndRollback(t *testing.T) {
 		t.Fatal("rollback maintenance signature failed verification")
 	}
 }
+
+func TestDefaultComposeProjectionValidatesAndComposes(t *testing.T) {
+	if _, err := defaultComposeProjection(context.Background(), map[string]any{"status": "complete"}); err == nil {
+		t.Fatal("expected unfenced snapshot to fail")
+	}
+	ownerID := "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+	projID := "bbbbbbbbbbbbbbbbbbbbbbbbbb"
+	tokProj := "pat-proj"
+	fenced := map[string]any{
+		"uid":                   "u-1",
+		"slug":                  "alice",
+		"gatewayId":             "gw-alice",
+		"status":                "complete",
+		"coachToken":            "pat-coach",
+		"customerMmUserId":      ownerID,
+		"runtimeMutationFenced": true,
+		"channels":              []any{},
+		"projectAgents": []any{
+			map[string]any{
+				"projectId": projID,
+				"enabled":   true,
+				"mmUserId":  &ownerID,
+				"token":     &tokProj,
+			},
+		},
+	}
+	composer, err := defaultComposeProjection(context.Background(), fenced)
+	if err != nil {
+		t.Fatalf("defaultComposeProjection failed: %v", err)
+	}
+	plan, err := composer(map[string]any{
+		"agents": map[string]any{"entries": map[string]any{}},
+	})
+	if err != nil {
+		t.Fatalf("composer failed: %v", err)
+	}
+	agentsMap, _ := plan.Patch["agents"].(map[string]any)
+	entries, _ := agentsMap["entries"].(map[string]any)
+	if entries["octogee-alice-coach"] == nil || entries["octogee-unmatched-route"] == nil {
+		t.Fatalf("expected coach and safe-default agent in entries: %+v", entries)
+	}
+	if len(plan.ReplacePaths) == 0 {
+		t.Fatal("expected replacePaths in projection plan")
+	}
+}

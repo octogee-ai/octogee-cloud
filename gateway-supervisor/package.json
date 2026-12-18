@@ -6,10 +6,10 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "go:check": "cd go && test -z \"$(gofmt -l .)\" && go vet ./... && go test -race -timeout 60s ./...",
-    "provision": "tsx entrypoints/provisioner.ts",
-    "test": "npx vitest run __tests__",
-    "typecheck": "tsc --noEmit"
+    "build": "cd go && CGO_ENABLED=0 go build ./...",
+    "go:check": "cd go && test -z \"$(gofmt -l .)\" && go vet ./... && go test -race -timeout 120s ./...",
+    "test": "cd go && go test -race -timeout 120s ./...",
+    "typecheck": "cd go && test -z \"$(gofmt -l .)\" && go vet ./..."
   },
   "nativeModules": [],
   "dependencies": {

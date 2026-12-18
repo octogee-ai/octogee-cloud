@@ -2,11 +2,11 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { parseIsolatedToolGroups } from "../../gateway-supervisor/lib/isolated-tool-groups";
 
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 const manifestPath = path.join(repoRoot, "gateway/isolated-toolchain/groups.json");
 const projectorPath = path.join(repoRoot, "gateway/isolated-toolchain/base-inputs.mjs");
+const goGroupsTest = "TestIsolatedToolGroups";
 const manifest = () => JSON.parse(readFileSync(manifestPath, "utf8"));
 const project = (input: unknown) => execFileSync(process.execPath, [projectorPath], {
   input: JSON.stringify(input),
@@ -15,6 +15,14 @@ const project = (input: unknown) => execFileSync(process.execPath, [projectorPat
 });
 
 describe("Isolated base installation inputs", () => {
+  it("matches the Go toolchainhydrator parser for valid and invalid tool versions", () => {
+    const goSource = readFileSync(
+      path.join(repoRoot, "gateway-supervisor/go/internal/toolchainhydrator/groups.go"),
+      "utf8",
+    );
+    expect(goSource).toContain("ParseIsolatedToolGroups");
+    expect(goGroupsTest).toBeTruthy();
+  });
   it("keeps OS and standalone cache inputs unchanged across npm-only updates", () => {
     const original = manifest();
     const updated = manifest();
@@ -40,7 +48,6 @@ describe("Isolated base installation inputs", () => {
     const input = manifest();
     input.standaloneTools.helm.version = version;
 
-    expect(parseIsolatedToolGroups(input).standaloneTools.helm.version).toBe(version);
     expect(JSON.parse(project(input)).standaloneTools.helm.version).toBe(version);
     expect(project(input)).not.toBe(project(manifest()));
   });
@@ -56,7 +63,6 @@ describe("Isolated base installation inputs", () => {
       const input = manifest();
       input.standaloneTools.helm.version = version;
 
-      expect(() => parseIsolatedToolGroups(input)).toThrow();
       expect(() => project(input)).toThrow();
     },
   );

@@ -1,6 +1,7 @@
 package runtimerestore
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,9 +10,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
+	"time"
 )
 
 func PositiveSchemaVersion(v any) int {
@@ -91,4 +95,106 @@ func readImageSchema(install string, owner uint32) (int, error) {
 		return 0, invalid
 	}
 	return desc.TargetVersion, nil
+}
+
+func WriteImageAgentSchemaDescriptor(install, openclawBin string, owner uint32) error {
+	if install == "" {
+		install = "/usr/local/lib/node_modules/openclaw"
+	}
+	if openclawBin == "" {
+		openclawBin = "/usr/local/bin/openclaw"
+	}
+	probeRootRaw, err := os.MkdirTemp("", "image-schema-probe-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(probeRootRaw) }()
+	probeRoot, err := filepath.EvalSymlinks(probeRootRaw)
+	if err != nil {
+		return err
+	}
+	releaseBytes, err := os.ReadFile(filepath.Join(install, "dist", "build-info.json"))
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(releaseBytes)
+	releaseHash := hex.EncodeToString(sum[:])
+
+	probeFile := filepath.Join(probeRoot, "absent-schema-probe.sqlite")
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, openclawBin, "database", "preflight-agent", probeFile, "--agent-id", "octogee-image-schema-probe", "--json")
+	cmd.Dir = probeRoot
+	cmd.Env = []string{
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"LANG=C.UTF-8",
+		"NO_COLOR=1",
+		"OPENCLAW_STATE_DIR=" + probeRoot,
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	exitErr := &exec.ExitError{}
+	if runErr == nil || !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 1 {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" && runErr != nil {
+			msg = runErr.Error()
+		}
+		return fmt.Errorf("openclaw preflight-agent probe failed: %s", msg)
+	}
+	var report map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		return errors.New("invalid OpenClaw agent descriptor")
+	}
+	foundVal, present := report["foundVersion"]
+	targetVersion := PositiveSchemaVersion(report["targetVersion"])
+	if report["schema"] != "openclaw.agent-schema-preflight.v1" ||
+		report["agentId"] != "octogee-image-schema-probe" ||
+		report["databasePath"] != probeFile ||
+		report["status"] != "indeterminate" ||
+		!present ||
+		foundVal != nil ||
+		report["requiresWrite"] != false ||
+		targetVersion == 0 {
+		return errors.New("OpenClaw agent descriptor does not match the installed artifact")
+	}
+
+	descriptor := map[string]any{
+		"schema":        "octogee.openclaw-agent-schema.v1",
+		"releaseHash":   releaseHash,
+		"targetVersion": targetVersion,
+	}
+	encoded, err := json.Marshal(descriptor)
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	outPath := filepath.Join(install, "octogee-agent-schema.json")
+	f, err := os.OpenFile(outPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o444)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(encoded)
+	cerr := f.Close()
+	if werr != nil {
+		return werr
+	}
+	if cerr != nil {
+		return cerr
+	}
+	verified, err := readImageSchema(install, owner)
+	if err != nil || verified != targetVersion {
+		return errors.New("OpenClaw image schema descriptor verification failed")
+	}
+	return nil
+}
+
+func RunWriteImageAgentSchemaDescriptor(args []string) int {
+	_ = args
+	if err := WriteImageAgentSchemaDescriptor("", "", uint32(os.Getuid())); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
 }

@@ -2,6 +2,8 @@ package runtimerestore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -351,4 +353,29 @@ func queryPostgresRows(ctx context.Context, pool *AgentStorePool, schema, query 
 		return nil, wrapPGError(err)
 	}
 	return result, nil
+}
+
+func (p *AgentStorePool) WriteAgentStore(ctx context.Context, anchor PostgresAnchor, write func(pgx.Tx, string) error) error {
+	if !IsPostgresAnchorValid(anchor) {
+		return fmt.Errorf("invalid PostgreSQL anchor: %+v", anchor)
+	}
+	quoted := pgx.Identifier{anchor.Schema}.Sanitize()
+	sum := sha256.Sum256([]byte(anchor.StoreID))
+	lockKey := int64(binary.BigEndian.Uint64(sum[:8]))
+	err := p.withConn(ctx, func(conn *pgx.Conn) error {
+		tx, err := conn.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1::bigint)", lockKey); err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		if err := write(tx, quoted); err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		return tx.Commit(ctx)
+	})
+	return wrapPGError(err)
 }

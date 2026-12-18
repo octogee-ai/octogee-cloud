@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -259,5 +260,53 @@ func TestGooglePlanAndAuthHealthAndRunLoop(t *testing.T) {
 	RunLoop(ctx, opts)
 	if pushCount.Load() != 1 {
 		t.Fatalf("expected exactly 1 deduplicated google push, got %d", pushCount.Load())
+	}
+}
+
+func TestNodeStoreReaderSQLiteRoundTrip(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node required for sqlite roundtrip test")
+	}
+	root := t.TempDir()
+	agentDir := filepath.Join(root, "agents", "main", "agent")
+	if err := os.MkdirAll(agentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	reader := NodeStoreReader{}
+	if err := reader.WriteAuthProfileStore(context.Background(), agentDir, map[string]any{"profiles": map[string]any{}}); err == nil {
+		t.Fatal("expected error when openclaw-agent.sqlite does not exist yet")
+	}
+	dbPath := filepath.Join(agentDir, "openclaw-agent.sqlite")
+	initJS := `import { DatabaseSync } from "node:sqlite";
+const db = new DatabaseSync(process.argv[1]);
+db.exec("CREATE TABLE auth_profile_store (store_key TEXT PRIMARY KEY, store_json TEXT, updated_at INTEGER);");
+db.exec("CREATE TABLE auth_profile_state (state_key TEXT PRIMARY KEY, state_json TEXT, updated_at INTEGER);");
+db.close();`
+	cmd := exec.Command("node", "--input-type=module", "-e", initJS, dbPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("init sqlite: %s %v", out, err)
+	}
+	usable, err := reader.SharedAuthStoreUsable(context.Background(), root)
+	if err != nil || !usable {
+		t.Fatalf("SharedAuthStoreUsable = %v, %v", usable, err)
+	}
+	if err := reader.WriteAuthProfileStore(context.Background(), agentDir, map[string]any{
+		"version": 1,
+		"profiles": map[string]any{
+			"openai:octogee-chatgpt": map[string]any{"type": "oauth", "access": "a1", "refresh": "r1"},
+		},
+	}); err != nil {
+		t.Fatalf("WriteAuthProfileStore: %v", err)
+	}
+	got, err := reader.ReadAuthProfileStore(context.Background(), agentDir)
+	if err != nil || got == nil || !strings.Contains(*got, `"access":"a1"`) {
+		t.Fatalf("ReadAuthProfileStore = %v, %v", got, err)
+	}
+	if err := reader.DeleteAuthProfileStore(context.Background(), agentDir); err != nil {
+		t.Fatalf("DeleteAuthProfileStore: %v", err)
+	}
+	after, err := reader.ReadAuthProfileStore(context.Background(), agentDir)
+	if err != nil || after != nil {
+		t.Fatalf("expected nil after delete, got %v %v", after, err)
 	}
 }

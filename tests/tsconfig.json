@@ -11,7 +11,7 @@
     "types": ["node", "vitest/globals"],
     "paths": {
       "@shared/*": ["../shared/*"],
-      "@octogee/core/agent-transcripts": ["../core/dist/agent-transcripts.d.ts"],
+      "@octogee/core/*": ["../core/dist/*.d.ts"],
       "@octogee/shared/*": ["../shared/*"]
     }
   },

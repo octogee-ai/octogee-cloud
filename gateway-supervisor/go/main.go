@@ -10,6 +10,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/configureduserbootstrap"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/deskcontrol"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/ephemeralwriter"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/exporter"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/gatewayboot"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabrokerprobe"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/githubcliauth"
@@ -22,10 +23,12 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prestopflush"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/projectstorage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/provisioner"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/publishgatewaytoken"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/secretresolver"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sqlitejournals"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/supervise"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/toolchainhydrator"
@@ -68,9 +71,16 @@ var subcommands = map[string]runnerFn{
 	"held-native-offline-maintenance":           heldnativeoffline.Run,
 	"prepare-openclaw-sqlite-journals":          sqlitejournals.Run,
 	"pre-boot-config":                           prebootconfig.Run,
+	"publish-gateway-token":                     publishgatewaytoken.Run,
+	"checkpoint-gateway-schedules":              provisioner.RunCheckpointGatewaySchedules,
+	"write-image-agent-schema-descriptor":       runtimerestore.RunWriteImageAgentSchemaDescriptor,
+	"migrate-user-stores":                       surgeopenclaw.RunMigrateUserStoresCommand,
+	"runner-metrics-exporter":                   exporter.Run,
+	"supervise-runner":                          supervise.Run,
 }
 
 func init() {
+	prestopflush.NativeScheduleCheckpointer = provisioner.CheckpointGatewaySchedulesForSlug
 	if provisioner.NativeRunner {
 		subcommands["provisioner"] = provisioner.Run
 	}

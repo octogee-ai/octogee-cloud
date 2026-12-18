@@ -158,7 +158,8 @@ describe("repository conventions", () => {
   it("pins immutable legacy runtime paths and chart names", () => {
     const gatewayDockerfile = readFileSync(join(cloudRoot, "gateway/Dockerfile"), "utf8");
     expect(gatewayDockerfile).toContain("/octogee/scripts");
-    expect(existsSync(join(cloudRoot, "gateway-supervisor/secret-resolver.mjs"))).toBe(true);
+    expect(gatewayDockerfile).toContain("/octogee/scripts/secret-resolver.mjs");
+    expect(existsSync(join(cloudRoot, "gateway-supervisor/go/internal/secretresolver/secretresolver.go"))).toBe(true);
     expect(existsSync(join(cloudRoot, "charts/octogee/charts/glm-controller/Chart.yaml"))).toBe(true);
     expect(existsSync(join(cloudRoot, "charts/octogee/charts/octogee-api/Chart.yaml"))).toBe(true);
   });

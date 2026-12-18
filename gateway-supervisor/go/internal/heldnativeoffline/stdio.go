@@ -1,18 +1,17 @@
 package heldnativeoffline
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/provisioner"
 )
 
 const (
@@ -186,47 +185,19 @@ func (w *osMaintainedWorkspace) AssertOwnerAnchorsAndRoster(value any) error {
 }
 
 func defaultComposeProjection(ctx context.Context, snapshot map[string]any) (ProjectionComposer, error) {
-	scriptsDir := "/opt/octogee-held-native-offline-runtime/scripts"
-	if _, err := os.Stat(scriptsDir); err != nil {
-		scriptsDir = "/octogee/scripts"
-	}
-	nodeBin := "/usr/local/bin/node"
-	if _, err := os.Stat(nodeBin); err != nil {
-		nodeBin = "node"
-	}
-	loader := filepath.Join(scriptsDir, "node_modules/tsx/dist/loader.mjs")
-	snapBytes, err := json.Marshal(snapshot)
+	compose, err := provisioner.PrepareHeldNativeProjectionFromSnapshot(ctx, snapshot, os.Getenv)
 	if err != nil {
 		return nil, err
 	}
-	const bridge = `import { prepareHeldBrokerNativeProjectionFromSnapshot } from "./lib/user-lifecycle-broker-adapter.js";
-const chunks = [];
-for await (const chunk of process.stdin) chunks.push(chunk);
-const input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-const compose = prepareHeldBrokerNativeProjectionFromSnapshot(input.snapshot);
-process.stdout.write(JSON.stringify(compose(input.config)));`
 	return func(config any) (ProjectionPlan, error) {
-		payload, err := json.Marshal(map[string]any{
-			"snapshot": json.RawMessage(snapBytes),
-			"config":   config,
-		})
+		patch, replacePaths, err := compose(config)
 		if err != nil {
 			return ProjectionPlan{}, err
 		}
-		cmd := exec.CommandContext(ctx, nodeBin, "--import", loader, "--input-type=module", "-e", bridge)
-		cmd.Dir = scriptsDir
-		cmd.Stdin = bytes.NewReader(payload)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			return ProjectionPlan{}, fmt.Errorf("Held Native projection compose failed: %s", strings.TrimSpace(stderr.String()))
-		}
-		var plan ProjectionPlan
-		if err := json.Unmarshal(stdout.Bytes(), &plan); err != nil {
-			return ProjectionPlan{}, err
-		}
-		return plan, nil
+		return ProjectionPlan{
+			Patch:        patch,
+			ReplacePaths: replacePaths,
+		}, nil
 	}, nil
 }
 
