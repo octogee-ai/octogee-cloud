@@ -69,6 +69,17 @@ func RetirementHeartbeat(rt *platformstate.FleetRegistryRecord, release int, now
 	return map[string]any{"version": h["version"], "startedAt": started, "openclawVersion": h["openclawVersion"]}, nil
 }
 
+const ExpiredRebuildPreparationActor = "durable-rebuild-preparation-expiry"
+
+func preparingRebuildCandidate(root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) bool {
+	if root == nil || root.GatewayClass != "isolated" || ptrStringValue(root.OwnerUID) == "" ||
+		rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VMHome["durableRebuildRetiredHome"] != nil {
+		return false
+	}
+	candidate := rebuildMap(rt.VMHome["durableRebuildCandidate"])
+	return candidate["phase"] == "preparing" && candidate["uid"] == *root.OwnerUID
+}
+
 func ClaimRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, opID, actor string, at int64, options map[string]any) error {
 	return claimRetirement(ctx, tx, root, opID, actor, at, options, false)
 }
@@ -84,8 +95,11 @@ func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platfor
 	if err != nil {
 		return err
 	}
+	expiredRebuildCandidate := options["expiredDurableRebuildPreparation"] == true &&
+		actor == ExpiredRebuildPreparationActor &&
+		preparingRebuildCandidate(root, rt)
 	var identity map[string]any
-	if root.DesiredStatus != "paused" && (root.LiveRelease != nil || rt != nil) {
+	if !expiredRebuildCandidate && root.DesiredStatus != "paused" && (root.LiveRelease != nil || rt != nil) {
 		if root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease {
 			return retirementRefusal("gateway release not converged")
 		}
@@ -94,19 +108,21 @@ func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platfor
 			return err
 		}
 	}
-	if rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" && (root.DesiredStatus != "paused" || rt.VM["status"] != "SUSPENDED" && rt.VM["status"] != "TERMINATED" && rt.VM["status"] != "STOPPED") {
+	if !expiredRebuildCandidate && rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" && (root.DesiredStatus != "paused" || rt.VM["status"] != "SUSPENDED" && rt.VM["status"] != "TERMINATED" && rt.VM["status"] != "STOPPED") {
 		if root.DesiredStatus != "paused" || root.GatewayClass != "isolated" || rt.VM != nil || rt.VMInstance != nil || ptrStringValue(root.OwnerUID) == "" {
 			return retirementRefusal("park the isolated computer before retiring it")
 		}
-		owner, e := tx.Users.Get(ctx, *root.OwnerUID)
-		if e != nil {
-			return e
-		}
-		if owner == nil || owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id {
-			return retirementRefusal("park the isolated computer before retiring it")
-		}
-		if e = ArchivedHomeProof(ctx, tx, owner); e != nil {
-			return e
+		if !preparingRebuildCandidate(root, rt) {
+			owner, e := tx.Users.Get(ctx, *root.OwnerUID)
+			if e != nil {
+				return e
+			}
+			if owner == nil || owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id {
+				return retirementRefusal("park the isolated computer before retiring it")
+			}
+			if e = ArchivedHomeProof(ctx, tx, owner); e != nil {
+				return e
+			}
 		}
 	}
 	version := ptrIntValue(root.RetirementVersion) + 1
@@ -118,7 +134,7 @@ func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platfor
 	}
 	claim := map[string]any{"operationId": opID, "claimedAt": at, "phase": "claimed", "version": version, "liveRelease": root.LiveRelease, "liveRuntimeIdentity": identity, "previousDesiredStatus": root.DesiredStatus}
 	origin := "operator"
-	if options["source"] != nil || actor == placementActor {
+	if options["source"] != nil || actor == placementActor || actor == ExpiredRebuildPreparationActor {
 		origin = "automatic"
 	}
 	options["gatewayId"], options["retirementClaimVersion"] = id, version

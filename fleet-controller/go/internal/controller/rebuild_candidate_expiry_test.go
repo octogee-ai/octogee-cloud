@@ -1,0 +1,467 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+)
+
+type candidateCleanupVM struct {
+	testVM
+	disks        compute.GuestDisks
+	listed       []compute.VmDescription
+	deletedVMs   []string
+	erasedDisks  []string
+	eraseErr     error
+	deleteErr    error
+	keepAfterDel bool
+}
+
+func (v *candidateCleanupVM) Get(_ context.Context, zone, name string) (*compute.VmDescription, error) {
+	if v.state.Name == "" || v.state.Zone != zone || v.state.Name != name {
+		return nil, nil
+	}
+	copyVM := v.state
+	return &copyVM, nil
+}
+
+func (v *candidateCleanupVM) List(_ context.Context, _ string, _ map[string]string) ([]compute.VmDescription, error) {
+	if len(v.listed) > 0 {
+		return append([]compute.VmDescription(nil), v.listed...), nil
+	}
+	if v.state.Name == "" {
+		return nil, nil
+	}
+	return []compute.VmDescription{v.state}, nil
+}
+
+func (v *candidateCleanupVM) Delete(_ context.Context, zone, name string) error {
+	if v.deleteErr != nil {
+		return v.deleteErr
+	}
+	v.deletedVMs = append(v.deletedVMs, zone+"/"+name)
+	if !v.keepAfterDel && v.state.Zone == zone && v.state.Name == name {
+		v.state = compute.VmDescription{}
+	}
+	return nil
+}
+
+func (v *candidateCleanupVM) VerifiedGuestDisks(_ context.Context, _ compute.VmDescription, _, _ string) (compute.GuestDisks, error) {
+	return v.disks, nil
+}
+
+func (v *candidateCleanupVM) EraseDetachedOwnerHome(_ context.Context, home map[string]any, _ string, check func() error) error {
+	if err := check(); err != nil {
+		return err
+	}
+	if v.eraseErr != nil {
+		return v.eraseErr
+	}
+	v.erasedDisks = append(v.erasedDisks, textField(home, "source"))
+	return nil
+}
+
+type noopRetireKube struct {
+	mockKubeTransport
+	helm.LoggingRunner
+}
+
+func (n *noopRetireKube) RemoveInstance(context.Context, string, string) error { return nil }
+
+func (n *noopRetireKube) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+	if strings.Contains(req.Path, "/pods") {
+		return &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(`{"metadata":{"resourceVersion":"1"},"items":[]}`)}, nil
+	}
+	return &kube.HTTPResponse{Status: http.StatusNotFound, Body: []byte(`{}`)}, nil
+}
+
+func TestPreparingRebuildCandidateGuards(t *testing.T) {
+	uid := "OwnerUID1"
+	gce := "gce-vm"
+	cluster := "cluster"
+	root := &platformstate.GatewayRoot{GatewayID: "cand-1", GatewayClass: "isolated", OwnerUID: &uid}
+	rt := &platformstate.FleetRegistryRecord{
+		GatewayID: "cand-1",
+		Runtime:   &gce,
+		VMHome:    map[string]any{"durableRebuildCandidate": map[string]any{"phase": "preparing", "uid": uid}},
+	}
+	if _, gotUID, ok := preparingRebuildCandidate(root, rt); !ok || gotUID != uid {
+		t.Fatalf("expected valid preparing candidate, got ok=%v uid=%q", ok, gotUID)
+	}
+	for name, mutate := range map[string]func(platformstate.GatewayRoot, platformstate.FleetRegistryRecord) (platformstate.GatewayRoot, platformstate.FleetRegistryRecord){
+		"promoted": func(r platformstate.GatewayRoot, f platformstate.FleetRegistryRecord) (platformstate.GatewayRoot, platformstate.FleetRegistryRecord) {
+			f.VMHome = map[string]any{"durableRebuildCandidate": map[string]any{"phase": "promoted", "uid": uid}}
+			return r, f
+		},
+		"retired-home": func(r platformstate.GatewayRoot, f platformstate.FleetRegistryRecord) (platformstate.GatewayRoot, platformstate.FleetRegistryRecord) {
+			f.VMHome = map[string]any{"durableRebuildCandidate": map[string]any{"phase": "preparing", "uid": uid}, "durableRebuildRetiredHome": map[string]any{"uid": uid}}
+			return r, f
+		},
+		"wrong-uid": func(r platformstate.GatewayRoot, f platformstate.FleetRegistryRecord) (platformstate.GatewayRoot, platformstate.FleetRegistryRecord) {
+			f.VMHome = map[string]any{"durableRebuildCandidate": map[string]any{"phase": "preparing", "uid": "other"}}
+			return r, f
+		},
+		"cluster-runtime": func(r platformstate.GatewayRoot, f platformstate.FleetRegistryRecord) (platformstate.GatewayRoot, platformstate.FleetRegistryRecord) {
+			f.Runtime = &cluster
+			return r, f
+		},
+		"shared-class": func(r platformstate.GatewayRoot, f platformstate.FleetRegistryRecord) (platformstate.GatewayRoot, platformstate.FleetRegistryRecord) {
+			r.GatewayClass = "shared"
+			return r, f
+		},
+	} {
+		r, f := mutate(*root, *rt)
+		if _, _, ok := preparingRebuildCandidate(&r, &f); ok {
+			t.Fatalf("%s: unexpectedly accepted as preparing candidate", name)
+		}
+	}
+}
+
+func TestDeleteRebuildCandidateVM(t *testing.T) {
+	uid, slug, id := "FixtureOwnerUID1", "fixtureowner", "fixtureowner-m-cand0001"
+	gce := "gce-vm"
+	candDisk := map[string]any{
+		"id": "530293816876931946", "name": "octogee-computer-test-rebuild-cand-home",
+		"zone": "us-central1-b", "projectId": "fixture-project", "sizeGb": int64(50), "diskType": "pd-balanced",
+		"source": "projects/fixture-project/zones/us-central1-b/disks/octogee-computer-test-rebuild-cand-home",
+	}
+	ownerDisk := map[string]any{
+		"id": "111111111111111111", "name": "octogee-computer-test-owner-home",
+		"zone": "us-central1-f", "projectId": "fixture-project", "sizeGb": int64(50), "diskType": "pd-balanced",
+		"source": "projects/fixture-project/zones/us-central1-f/disks/octogee-computer-test-owner-home",
+	}
+	makeState := func() (retirement, *candidateCleanupVM) {
+		vm := compute.VmDescription{
+			ID: "5369097349434514282", Name: "octogee-computer-test-rebuild-cand", Zone: "us-central1-b", Status: "RUNNING",
+			Labels: map[string]string{
+				"octogee-environment": "test",
+				"octogee-owner-uid":   strings.ToLower(uid),
+				"octogee-gateway-id":  strings.ToLower(id),
+				"purpose":             "octogee-rebuild-candidate",
+			},
+			Metadata: map[string]string{
+				"gateway-id":        id,
+				"octogee-owner-uid": uid,
+			},
+		}
+		fake := &candidateCleanupVM{
+			testVM: testVM{state: vm},
+			disks:  compute.GuestDisks{Home: candDisk, BootDiskID: "999", BootImageID: "888"},
+		}
+		r := retirement{
+			rebuildCandidate: true,
+			root:             &platformstate.GatewayRoot{GatewayID: id, GatewayClass: "isolated", OwnerUID: &uid, BuilderSlug: &slug},
+			rt: &platformstate.FleetRegistryRecord{
+				GatewayID: id, Runtime: &gce,
+				VM: map[string]any{"instanceId": vm.ID, "instanceName": vm.Name, "zone": vm.Zone, "status": "RUNNING"},
+				VMHome: map[string]any{"durableRebuildCandidate": map[string]any{
+					"phase": "preparing", "uid": uid, "instanceId": vm.ID, "home": candDisk,
+				}},
+			},
+			user: &platformstate.PlatformUserRecord{UID: uid, Home: platformstate.UserHomeState{HomeDisk: ownerDisk}},
+		}
+		return r, fake
+	}
+
+	t.Run("deletes running candidate VM and detached home disk", func(t *testing.T) {
+		r, fake := makeState()
+		d := &deploymentReconciler{vm: fake, releaseEnvironment: "test"}
+		checks := 0
+		if err := d.deleteRebuildCandidateVM(t.Context(), r, func() error { checks++; return nil }); err != nil {
+			t.Fatalf("deleteRebuildCandidateVM failed: %v", err)
+		}
+		if len(fake.deletedVMs) != 1 || fake.deletedVMs[0] != "us-central1-b/octogee-computer-test-rebuild-cand" {
+			t.Fatalf("unexpected deleted VMs: %v", fake.deletedVMs)
+		}
+		if len(fake.erasedDisks) != 1 || fake.erasedDisks[0] != candDisk["source"] {
+			t.Fatalf("unexpected erased disks: %v", fake.erasedDisks)
+		}
+		if checks != 2 {
+			t.Fatalf("expected 2 authority checks (before VM delete and before disk erase), got %d", checks)
+		}
+	})
+
+	t.Run("refuses to delete ordinary octogee-computer VM", func(t *testing.T) {
+		r, fake := makeState()
+		fake.state.Labels["purpose"] = "octogee-computer"
+		d := &deploymentReconciler{vm: fake, releaseEnvironment: "test"}
+		if err := d.deleteRebuildCandidateVM(t.Context(), r, func() error { return nil }); err == nil {
+			t.Fatal("expected refusal for octogee-computer VM")
+		}
+		if len(fake.deletedVMs) != 0 || len(fake.erasedDisks) != 0 {
+			t.Fatalf("mutated ordinary VM or disk: vms=%v disks=%v", fake.deletedVMs, fake.erasedDisks)
+		}
+	})
+
+	t.Run("refuses to delete if home disk matches owner real home disk", func(t *testing.T) {
+		r, fake := makeState()
+		fake.disks.Home = ownerDisk
+		d := &deploymentReconciler{vm: fake, releaseEnvironment: "test"}
+		if err := d.deleteRebuildCandidateVM(t.Context(), r, func() error { return nil }); err == nil {
+			t.Fatal("expected refusal when home disk matches owner HomeDisk")
+		}
+		if len(fake.deletedVMs) != 0 || len(fake.erasedDisks) != 0 {
+			t.Fatalf("mutated owner VM or disk: vms=%v disks=%v", fake.deletedVMs, fake.erasedDisks)
+		}
+	})
+
+	t.Run("idempotent when VM already deleted and still erases detached home disk", func(t *testing.T) {
+		r, fake := makeState()
+		fake.state = compute.VmDescription{}
+		d := &deploymentReconciler{vm: fake, releaseEnvironment: "test"}
+		if err := d.deleteRebuildCandidateVM(t.Context(), r, func() error { return nil }); err != nil {
+			t.Fatalf("expected idempotent cleanup when VM absent, got %v", err)
+		}
+		if len(fake.deletedVMs) != 0 || len(fake.erasedDisks) != 1 {
+			t.Fatalf("expected 0 VM deletes and 1 disk erase, got vms=%v disks=%v", fake.deletedVMs, fake.erasedDisks)
+		}
+	})
+
+	t.Run("fences VM deletion when authority check fails", func(t *testing.T) {
+		r, fake := makeState()
+		d := &deploymentReconciler{vm: fake, releaseEnvironment: "test"}
+		sentinel := errors.New("authority lost")
+		if err := d.deleteRebuildCandidateVM(t.Context(), r, func() error { return sentinel }); !errors.Is(err, sentinel) {
+			t.Fatalf("expected sentinel error, got %v", err)
+		}
+		if len(fake.deletedVMs) != 0 || len(fake.erasedDisks) != 0 {
+			t.Fatalf("deleted after authority failure: vms=%v disks=%v", fake.deletedVMs, fake.erasedDisks)
+		}
+	})
+}
+
+func testExpiredRebuildCandidate(t *testing.T, db *platformstate.Store) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	uid, slug, srcID := "u-exp-cand", "expcand", "expcand-m-src"
+	ownerDisk := map[string]any{
+		"id": "100001", "name": "octogee-computer-test-u-exp-cand-home",
+		"zone": "us-central1-f", "projectId": "fixture-project", "sizeGb": int64(50), "diskType": "pd-balanced",
+		"source": "projects/fixture-project/zones/us-central1-f/disks/octogee-computer-test-u-exp-cand-home",
+	}
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 100}))
+	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": "Expired Candidate"}, CreatedAt: 100, ProvisioningStartedAt: 101}))
+	check(db.Gateways.CreateRoot(ctx, map[string]any{
+		"gatewayId": srcID, "createdAt": 100, "createdBy": "fixture", "updatedAt": 100, "updatedBy": "fixture",
+		"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1,
+		"gatewayClass": "isolated", "profile": "isolated", "imageProfile": "isolated", "sizingTier": "m",
+		"ownerUid": uid, "builderSlug": slug,
+		"allocation": map[string]any{"kind": "disposable-builder", "schemaVersion": 1, "leaseId": "lease-exp", "generation": 25, "claimedByUid": uid},
+	}))
+	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{
+		GatewayID: srcID, UID: uid, Slug: slug, Source: "migrate-user", State: "serving", Epoch: 66, CreatedAt: 100, UpdatedAt: 100,
+	}))
+	check(db.Users.Patch(ctx, uid, map[string]any{
+		"gateway":  map[string]any{"gatewayId": srcID, "gatewayAssignedAt": 100},
+		"openclaw": map[string]any{"status": "complete"},
+		"home":     map[string]any{"homeDisk": ownerDisk},
+	}, nil))
+	check(db.Users.SetActivationLease(ctx, uid, map[string]any{
+		"leaseId": "lease-exp", "generation": 25, "targetGatewayId": srcID, "status": "active",
+	}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+
+	seedCandidate := func(id, vmID, vmName, diskID, desiredStatus string, createdAt int64, sourceEpoch int, phase string) (*platformstate.GatewayRoot, *platformstate.FleetRegistryRecord, *candidateCleanupVM, map[string]any) {
+		candDisk := map[string]any{
+			"id": diskID, "name": vmName + "-home", "zone": "us-central1-b", "projectId": "fixture-project",
+			"sizeGb": int64(50), "diskType": "pd-balanced",
+			"source": "projects/fixture-project/zones/us-central1-b/disks/" + vmName + "-home",
+		}
+		check(db.Gateways.CreateRoot(ctx, map[string]any{
+			"gatewayId": id, "createdAt": createdAt, "createdBy": "fixture", "updatedAt": createdAt, "updatedBy": "fixture",
+			"latestRelease": 1, "desiredRelease": 1, "desiredStatus": desiredStatus, "configSchemaVersion": 1,
+			"gatewayClass": "isolated", "profile": "isolated", "imageProfile": "isolated", "sizingTier": "m",
+			"ownerUid": uid, "builderSlug": slug,
+			"allocation": map[string]any{"kind": "disposable-builder", "schemaVersion": 1, "leaseId": "lease-exp", "generation": 25, "claimedByUid": uid},
+		}))
+		vmStatus := "RUNNING"
+		if desiredStatus == "paused" {
+			vmStatus = "TERMINATED"
+		}
+		check(db.FleetRegistry.Create(ctx, map[string]any{
+			"gatewayId": id, "runtime": "gce-vm", "createdAt": createdAt, "release": 1, "lifecycle": "provisioning",
+			"helm": map[string]any{}, "lastError": map[string]any{},
+			"heartbeat":  map[string]any{"status": "booting", "mountedCustomers": []string{}, "migratingIn": []string{}},
+			"vm":         map[string]any{"instanceId": vmID, "instanceName": vmName, "zone": "us-central1-b", "internalIp": "10.128.0.81", "status": vmStatus},
+			"vmInstance": map[string]any{"replicas": 1, "ownerUid": uid, "builderSlug": slug},
+			"vmHome": map[string]any{"durableRebuildCandidate": map[string]any{
+				"phase": phase, "uid": uid, "sourceGatewayId": srcID, "sourceAssignmentEpoch": sourceEpoch,
+				"instanceId": vmID, "home": candDisk,
+			}},
+			// Held rebuild candidates report ready=false / bundleVersion=unavailable.
+			"vmBootRecovery": map[string]any{
+				"instanceId": vmID, "observedAt": createdAt + 5000, "ready": false,
+				"bundleVersion": "unavailable", "freeBytes": int64(50 << 30), "retainedPoints": 1,
+				"currentPointId": "octogee-computer-" + strings.Repeat("a", 32),
+			},
+		}))
+		check(db.Gateways.PutVMRuntime(ctx, id, map[string]any{"gatewayId": id, "version": "v1"}))
+		root, err := db.Gateways.GetRoot(ctx, id)
+		check(err)
+		rt, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		vm := compute.VmDescription{
+			ID: vmID, Name: vmName, Zone: "us-central1-b", InternalIP: "10.128.0.81", Status: vmStatus,
+			Labels: map[string]string{
+				"octogee-environment": "test", "octogee-owner-uid": strings.ToLower(uid),
+				"octogee-gateway-id": strings.ToLower(id), "purpose": "octogee-rebuild-candidate",
+			},
+			Metadata: map[string]string{"gateway-id": id, "octogee-owner-uid": uid},
+		}
+		fake := &candidateCleanupVM{
+			testVM: testVM{state: vm},
+			disks:  compute.GuestDisks{Home: candDisk, BootDiskID: "77" + diskID, BootImageID: "88" + diskID},
+		}
+		return root, rt, fake, candDisk
+	}
+
+	k := &noopRetireKube{}
+	nowMs := int64(1_000_000)
+	d := &deploymentReconciler{
+		store: db, releaseEnvironment: "test", namespace: "fixture",
+		runner: k, k8s: kube.NewClient("fixture", k),
+		now: func() time.Time { return time.UnixMilli(nowMs) },
+		env: map[string]string{
+			"OPENCLAW_AGENT_STORE_ADMIN_DSN":  dsn,
+			"OPENCLAW_AGENT_STORE_CLIENT_DSN": dsn,
+			"GKE_WORKLOAD_IDENTITY_PROJECT":   "none",
+		},
+	}
+
+	// 1. Expired preparing candidate with BootRecoveryBlocked:
+	// observeVM retires it instead of looping on "first boot superseded", and retireGateway deletes the VM + candidate disk.
+	root1, rt1, vm1, disk1 := seedCandidate("expcand-m-expired1", "5369097349434514282", "octogee-computer-test-rebuild-exp1", "530293816876931946", "running", 1_000_000, 66, "preparing")
+	d.vm = vm1
+	nowMs = 1_000_000 + (30 * time.Minute).Milliseconds()
+	check(d.observeVM(ctx, *root1, rt1))
+
+	afterClaim, err := db.Gateways.GetRoot(ctx, root1.GatewayID)
+	check(err)
+	opID1 := expiredRebuildPreparationOperationID(root1.GatewayID)
+	if afterClaim.DesiredStatus != "retired" || afterClaim.RetirementClaim["operationId"] != opID1 {
+		t.Fatalf("expected retirement claim %s, got status=%s claim=%v", opID1, afterClaim.DesiredStatus, afterClaim.RetirementClaim)
+	}
+	op1, err := db.Journal.GetOperation(ctx, opID1)
+	check(err)
+	if op1 == nil || op1.Kind != "retire-gateway" || op1.Status != "pending" || value(op1.CreatedBy) != adminapi.ExpiredRebuildPreparationActor {
+		t.Fatalf("unexpected retirement op: %+v", op1)
+	}
+	check(d.advanceOperation(ctx, *op1))
+	op1, err = db.Journal.GetOperation(ctx, opID1)
+	check(err)
+	if op1.Status != "succeeded" {
+		t.Fatalf("expected succeeded retirement, got status=%s err=%s", op1.Status, value(op1.Error))
+	}
+	if len(vm1.deletedVMs) != 1 || len(vm1.erasedDisks) != 1 || vm1.erasedDisks[0] != disk1["source"] {
+		t.Fatalf("expected VM and candidate disk deleted, got vms=%v disks=%v", vm1.deletedVMs, vm1.erasedDisks)
+	}
+	if goneRT, err := db.FleetRegistry.Get(ctx, root1.GatewayID); err != nil || goneRT != nil {
+		t.Fatalf("expected fleetRegistry removed, got rt=%v err=%v", goneRT, err)
+	}
+	if goneBundle, _, err := db.Gateways.GetVMRuntime(ctx, root1.GatewayID); err != nil || goneBundle != nil {
+		t.Fatalf("expected vmRuntime removed, got bundle=%v err=%v", goneBundle, err)
+	}
+	ownerAfter, err := db.Users.Get(ctx, uid)
+	check(err)
+	if ownerAfter.Home.HomeDisk["id"] != ownerDisk["id"] || ownerAfter.Home.Computer != nil || ownerAfter.Gateway.GatewayID != srcID {
+		t.Fatalf("owner real home/placement unexpectedly modified: gw=%v disk=%v computer=%v", ownerAfter.Gateway, ownerAfter.Home.HomeDisk, ownerAfter.Home.Computer)
+	}
+
+	// 2. Active/unrolled-back migrate-user targeting candidate blocks automatic retirement even after 30m.
+	root2, rt2, vm2, _ := seedCandidate("expcand-m-busy2", "5369097349434514283", "octogee-computer-test-rebuild-exp2", "530293816876931947", "running", 1_000_000, 66, "preparing")
+	d.vm = vm2
+	check(db.Journal.CreateOperation(ctx, map[string]any{
+		"id": "rebuild-busy-2", "kind": "migrate-user", "status": "failed", "origin": "operator", "createdBy": "op",
+		"createdAt": 1_100_000, "completedAt": 1_200_000, "steps": []any{}, "rolledBack": false,
+		"input": map[string]any{"uid": uid, "fromGatewayId": srcID, "toGatewayId": root2.GatewayID, "durableRebuild": true},
+	}))
+	retired, err := d.maybeRetireRebuildCandidate(ctx, *root2, rt2)
+	check(err)
+	if retired {
+		t.Fatal("retired candidate despite unrolled-back rebuild migration targeting it")
+	}
+
+	// 3. Promoted candidate is NEVER touched even after 30m.
+	root3, rt3, vm3, _ := seedCandidate("expcand-m-promoted3", "5369097349434514284", "octogee-computer-test-rebuild-exp3", "530293816876931948", "running", 1_000_000, 66, "promoted")
+	d.vm = vm3
+	retired, err = d.maybeRetireRebuildCandidate(ctx, *root3, rt3)
+	check(err)
+	if retired {
+		t.Fatal("retired a promoted candidate")
+	}
+
+	// 4. Superseded candidate whose sourceAssignmentEpoch is behind owner's current serving epoch retires immediately (< 30m).
+	nowMs = 2_000_000
+	root4, rt4, vm4, disk4 := seedCandidate("expcand-m-superseded4", "5369097349434514285", "octogee-computer-test-rebuild-exp4", "530293816876931949", "running", nowMs-60_000, 65, "preparing")
+	d.vm = vm4
+	check(d.observeVM(ctx, *root4, rt4))
+	op4, err := db.Journal.GetOperation(ctx, expiredRebuildPreparationOperationID(root4.GatewayID))
+	check(err)
+	if op4 == nil || op4.Status != "pending" {
+		t.Fatalf("expected immediate retirement for superseded epoch candidate, got %+v", op4)
+	}
+	check(d.advanceOperation(ctx, *op4))
+	op4, err = db.Journal.GetOperation(ctx, op4.ID)
+	check(err)
+	if op4.Status != "succeeded" || len(vm4.deletedVMs) != 1 || len(vm4.erasedDisks) != 1 || vm4.erasedDisks[0] != disk4["source"] {
+		t.Fatalf("superseded candidate cleanup incomplete: status=%s err=%s vms=%v disks=%v", op4.Status, value(op4.Error), vm4.deletedVMs, vm4.erasedDisks)
+	}
+
+	// 5. Completed durable rebuild rollback allows expired paused candidate retirement and VM/disk deletion.
+	root5, rt5, vm5, disk5 := seedCandidate("expcand-m-rolledback5", "5369097349434514286", "octogee-computer-test-rebuild-exp5", "530293816876931950", "paused", 1_000_000, 66, "preparing")
+	d.vm = vm5
+	check(db.Journal.CreateOperation(ctx, map[string]any{
+		"id": "rebuild-rolledback-5", "kind": "migrate-user", "status": "failed", "origin": "operator", "createdBy": "op",
+		"inputUid": uid, "createdAt": 1_100_000, "completedAt": 1_200_000, "steps": []any{}, "rolledBack": true,
+		"input":  map[string]any{"uid": uid, "fromGatewayId": srcID, "toGatewayId": root5.GatewayID, "durableRebuild": true, "targetInstanceId": "5369097349434514286"},
+		"output": map[string]any{"durableRebuildRollbackCompleted": true},
+	}))
+	nowMs = 1_000_000 + (30 * time.Minute).Milliseconds()
+	check(d.observeVM(ctx, *root5, rt5))
+	op5, err := db.Journal.GetOperation(ctx, expiredRebuildPreparationOperationID(root5.GatewayID))
+	check(err)
+	if op5 == nil || op5.Status != "pending" {
+		t.Fatalf("expected retirement for expired rolled-back candidate, got %+v", op5)
+	}
+	check(d.advanceOperation(ctx, *op5))
+	op5, err = db.Journal.GetOperation(ctx, op5.ID)
+	check(err)
+	if op5.Status != "succeeded" || len(vm5.deletedVMs) != 1 || len(vm5.erasedDisks) != 1 || vm5.erasedDisks[0] != disk5["source"] {
+		t.Fatalf("rolled-back candidate cleanup incomplete: status=%s err=%s vms=%v disks=%v", op5.Status, value(op5.Error), vm5.deletedVMs, vm5.erasedDisks)
+	}
+
+	// 6. Manual operator retirement of a paused preparing candidate with BootRecoveryBlocked succeeds and deletes VM + candidate disk.
+	nowMs = 3_000_000
+	root6, _, vm6, disk6 := seedCandidate("expcand-m-manual6", "5369097349434514287", "octogee-computer-test-rebuild-exp6", "530293816876931951", "paused", nowMs-60_000, 66, "preparing")
+	d.vm = vm6
+	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "operator-retire-candidate"}, func(tx *platformstate.Store) error {
+		cur, err := tx.Gateways.GetRoot(ctx, root6.GatewayID)
+		if err != nil {
+			return err
+		}
+		return adminapi.ClaimRetirement(ctx, tx, cur, "op-manual-retire-cand6", "operator-1", nowMs, map[string]any{})
+	}))
+	op6, err := db.Journal.GetOperation(ctx, "op-manual-retire-cand6")
+	check(err)
+	check(d.advanceOperation(ctx, *op6))
+	op6, err = db.Journal.GetOperation(ctx, op6.ID)
+	check(err)
+	if op6.Status != "succeeded" || len(vm6.deletedVMs) != 1 || len(vm6.erasedDisks) != 1 || vm6.erasedDisks[0] != disk6["source"] {
+		t.Fatalf("manual paused candidate retirement failed: status=%s err=%s vms=%v disks=%v", op6.Status, value(op6.Error), vm6.deletedVMs, vm6.erasedDisks)
+	}
+}

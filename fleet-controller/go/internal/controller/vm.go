@@ -185,6 +185,11 @@ func (d *deploymentReconciler) recordObservedVM(ctx context.Context, tx *platfor
 	return tx.FleetRegistry.Patch(ctx, root.GatewayID, patch, &platformstate.FleetRegistryFence{Revision: rt.Revision, HasVMInstID: true, VMInstanceID: &vm.ID})
 }
 func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) error {
+	if rt != nil && nestedMap(rt.VMHome, "durableRebuildCandidate")["phase"] == "preparing" {
+		if retired, err := d.maybeRetireRebuildCandidate(ctx, root, rt); err != nil || retired {
+			return err
+		}
+	}
 	if rt == nil || rt.VM == nil {
 		return d.firstBoot(ctx, root, rt)
 	}
