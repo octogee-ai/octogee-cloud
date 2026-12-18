@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
@@ -20,7 +21,8 @@ func (d *deploymentReconciler) checkCompletedImports(ctx context.Context, id, po
 		if err != nil {
 			return err
 		}
-		if id == "" || pod == "" || incoming == "" || len(current) != len(rows) || len(pins) == 0 {
+		hasMigrating := slices.ContainsFunc(current, func(a platformstate.GatewayAssignment) bool { return a.State == "migrating" })
+		if id == "" || pod == "" || incoming == "" || len(current) != len(rows) || len(pins) == 0 && !(from != "" && hasMigrating) {
 			return errImportPending
 		}
 		revisions := map[string]string{}
@@ -32,24 +34,170 @@ func (d *deploymentReconciler) checkCompletedImports(ctx context.Context, id, po
 				return errImportPending
 			}
 		}
-		return confirmImportPins(ctx, tx, id, pod, current, pins, from, nil)
+		return confirmImportPins(ctx, tx, id, pod, current, pins, from, incoming, nil)
 	})
+}
+
+func (d *deploymentReconciler) checkConcurrentSourceQuiescing(ctx context.Context, from, to, sourcePod string, rows []platformstate.GatewayAssignment, incoming string) error {
+	return d.store.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "migration.confirm-concurrent-shared-source"}, func(tx *platformstate.Store) error {
+		current, err := tx.Gateways.ListAssignments(ctx, from, 0)
+		if err != nil {
+			return err
+		}
+		if len(current) != len(rows) {
+			return errors.New("shared migration endpoint not settled")
+		}
+		revisions := map[string]string{}
+		for _, a := range rows {
+			revisions[a.UID] = a.Revision
+		}
+		ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"running"})
+		if err != nil {
+			return err
+		}
+		running := map[string]platformstate.OperationRecord{}
+		for _, op := range ops {
+			running[op.ID] = op
+		}
+		for _, a := range current {
+			if a.Revision != revisions[a.UID] {
+				return errors.New("shared migration endpoint not settled")
+			}
+			if a.State == "serving" {
+				continue
+			}
+			if a.State != "quiescing" || a.UID == incoming || a.UpdatedByOperationID == nil {
+				return errors.New("shared migration endpoint not settled")
+			}
+			peer, ok := running[*a.UpdatedByOperationID]
+			if !ok {
+				return errors.New("shared migration endpoint not settled")
+			}
+			uid, slug, valid := concurrentPeerSharedDrain(peer, from, to, "", incoming)
+			if !valid || uid != a.UID || slug != a.Slug {
+				return errors.New("shared migration endpoint not settled")
+			}
+			if peer.Input["durableRebuild"] == true {
+				if sourcePod != "" && peer.Input["sourcePodUid"] != sourcePod {
+					return errors.New("shared migration endpoint not settled")
+				}
+			} else if sp := textField(peer.Output, "sourcePodUid"); sourcePod != "" && sp != "" && sp != sourcePod {
+				return errors.New("shared migration endpoint not settled")
+			}
+		}
+		return nil
+	})
+}
+
+func concurrentPeerSharedDrain(op platformstate.OperationRecord, from, id, pod, incoming string) (string, string, bool) {
+	if op.Kind != "migrate-user" || op.Status != "running" ||
+		value(op.Origin) != "automatic" || value(op.CreatedBy) != "glm-controller-placement-policy" ||
+		op.Input["source"] != "continuous-placement-policy" || op.Input["durableRecovery"] != nil ||
+		op.Input["fromGatewayId"] != from || op.Input["toGatewayId"] != id ||
+		op.RolledBack != nil && *op.RolledBack {
+		return "", "", false
+	}
+	uid, slug := textField(op.Input, "uid"), textField(op.Input, "userSlug")
+	if uid == "" || slug == "" || uid == incoming || op.InputUID != nil && *op.InputUID != uid {
+		return "", "", false
+	}
+	switch op.Input["durableRebuild"] {
+	case true:
+		targetPod := textField(nestedMap(op.Input, "plannedSharedRestore"), "targetPodUid")
+		if op.Output["sharedRebuildVersion"] != "1" || targetPod == "" || pod != "" && targetPod != pod || op.SourceRuntimeRecovery["sharedSourceRollback"] != nil {
+			return "", "", false
+		}
+	case nil:
+		if target := nestedMap(op.Output, "targetEndpoint"); pod != "" && target["uid"] != nil && target["uid"] != pod {
+			return "", "", false
+		}
+	default:
+		return "", "", false
+	}
+	return uid, slug, true
 }
 
 // For a Builder move there is no common drain source. Each peer must name
 // its own completed operation, including the exact original source and epoch.
-func confirmImportPins(ctx context.Context, tx *platformstate.Store, id, pod string, current []platformstate.GatewayAssignment, pins []string, from string, departure *migration.MoveState) error {
+func confirmImportPins(ctx context.Context, tx *platformstate.Store, id, pod string, current []platformstate.GatewayAssignment, pins []string, from, incoming string, departure *migration.MoveState) error {
+	ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"running", "pending"})
+	if err != nil {
+		return err
+	}
+	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"running", "pending"})
+	if err != nil {
+		return err
+	}
+	allowConcurrentDrain := departure == nil && from != "" && incoming != ""
+	activePeersByUID := map[string]platformstate.OperationRecord{}
+	activePeersBySlug := map[string]platformstate.OperationRecord{}
+	activePeerOpIDs := map[string]bool{}
+	activeLiveTaskBySlug := map[string]bool{}
+	if allowConcurrentDrain {
+		for _, op := range ops {
+			uid, slug, ok := concurrentPeerSharedDrain(op, from, id, pod, incoming)
+			if !ok {
+				continue
+			}
+			if _, dupUID := activePeersByUID[uid]; dupUID {
+				return errImportPending
+			}
+			if _, dupSlug := activePeersBySlug[slug]; dupSlug {
+				return errImportPending
+			}
+			activePeersByUID[uid] = op
+			activePeersBySlug[slug] = op
+			activePeerOpIDs[op.ID] = true
+		}
+		for _, task := range tasks {
+			if task.SourceGatewayID == from && task.TargetGatewayID == id {
+				if peer, ok := activePeersBySlug[task.Slug]; ok && peer.Input["durableRebuild"] == nil && task.MigrationID == "mig-"+peer.ID {
+					activeLiveTaskBySlug[task.Slug] = true
+				}
+			}
+		}
+	}
 	bySlug := map[string]platformstate.GatewayAssignment{}
 	for _, a := range current {
-		if a.State != "serving" || a.GatewayID != id || a.UID == "" || a.Revision == "" || a.Slug == "" || bySlug[a.Slug].UID != "" {
+		if a.GatewayID != id || a.UID == "" || a.Revision == "" || a.Slug == "" || bySlug[a.Slug].UID != "" {
+			return errImportPending
+		}
+		switch a.State {
+		case "serving":
+		case "migrating":
+			peer, ok := activePeersByUID[a.UID]
+			if !allowConcurrentDrain || !ok || a.Source != "migrate-user" || a.Epoch < 1 || a.SharedSurgeForwardRecovery != nil || value(a.UpdatedByOperationID) != peer.ID || textField(peer.Input, "userSlug") != a.Slug {
+				return errImportPending
+			}
+		default:
 			return errImportPending
 		}
 		bySlug[a.Slug] = a
 	}
 	owners := map[string]bool{}
+	seenPins := map[string]bool{}
 	for _, slug := range pins {
+		if slug == "" || seenPins[slug] {
+			return errImportPending
+		}
+		seenPins[slug] = true
 		a, ok := bySlug[slug]
-		if !ok || a.Source != "migrate-user" || a.Epoch < 1 || a.SharedSurgeForwardRecovery != nil || owners[a.UID] {
+		if allowConcurrentDrain {
+			if peer, active := activePeersBySlug[slug]; active {
+				if !ok {
+					if peer.Input["durableRebuild"] == nil && activeLiveTaskBySlug[slug] {
+						continue
+					}
+					return errImportPending
+				}
+				if a.UID == textField(peer.Input, "uid") && value(a.UpdatedByOperationID) == peer.ID && a.Source == "migrate-user" && a.Epoch >= 1 && a.SharedSurgeForwardRecovery == nil &&
+					(a.State == "migrating" || a.State == "serving" && peer.CutoverCommittedAt != nil) {
+					continue
+				}
+				return errImportPending
+			}
+		}
+		if !ok || a.State != "serving" || a.Source != "migrate-user" || a.Epoch < 1 || a.SharedSurgeForwardRecovery != nil || owners[a.UID] {
 			return errImportPending
 		}
 		owners[a.UID] = true
@@ -105,14 +253,13 @@ func confirmImportPins(ctx context.Context, tx *platformstate.Store, id, pod str
 	if departure != nil {
 		owners[departure.Request.UID] = true
 	}
-	ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"running", "pending"})
-	if err != nil {
-		return err
-	}
 	for _, op := range ops {
 		touchesGateway := value(op.GatewayID) == id || op.Input["fromGatewayId"] == id || op.Input["toGatewayId"] == id || op.Input["gatewayId"] == id
 		touchesOwner := owners[value(op.InputUID)] || owners[textField(op.Input, "uid")]
 		if !touchesOwner && (!touchesGateway || departure == nil && op.Status != "running") {
+			continue
+		}
+		if allowConcurrentDrain && !touchesOwner && activePeerOpIDs[op.ID] {
 			continue
 		}
 		if departure != nil && (op.ID == departure.Operation.ID || queuedOtherBuilder(ctx, tx, op, *departure)) {
@@ -120,12 +267,16 @@ func confirmImportPins(ctx context.Context, tx *platformstate.Store, id, pod str
 		}
 		return errImportPending
 	}
-	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"running", "pending"})
-	if err != nil {
-		return err
-	}
 	for _, task := range tasks {
-		if task.SourceGatewayID == id || task.TargetGatewayID == id || owners[bySlug[task.Slug].UID] {
+		if owners[bySlug[task.Slug].UID] {
+			return errImportPending
+		}
+		if task.SourceGatewayID == id || task.TargetGatewayID == id {
+			if allowConcurrentDrain && task.SourceGatewayID == from && task.TargetGatewayID == id {
+				if peer, ok := activePeersBySlug[task.Slug]; ok && peer.Input["durableRebuild"] == nil && task.MigrationID == "mig-"+peer.ID {
+					continue
+				}
+			}
 			return errImportPending
 		}
 	}

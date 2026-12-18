@@ -201,7 +201,7 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 			return err
 		}
 		if in.ReturnLease != "" {
-			if err := checkTargetCapacity(ctx, tx, in); err != nil {
+			if err := checkTargetCapacity(ctx, tx, in, op); err != nil {
 				return err
 			}
 			if in.ReturnInstance == "" {
@@ -220,7 +220,7 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 		if in.BuilderLease != "" {
 			mirror["gatewayProfile"] = "isolated"
 			mirror["controlUiEnabled"] = state.Target.BuilderAccess["controlUiEnabled"] == true
-			if err := checkTargetCapacity(ctx, tx, in); err != nil {
+			if err := checkTargetCapacity(ctx, tx, in, op); err != nil {
 				return err
 			}
 		}

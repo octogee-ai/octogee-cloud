@@ -640,6 +640,47 @@ func TestPostgresReadMoveRefusesSharedMoveStates(t *testing.T) {
 		targetUser(t, m)
 		sharedCutoverCheck(t, db.Gateways.PatchAssignment(ctx, m.in.To, m.other, map[string]any{"state": "quiescing", "updatedByOperationId": "other-op"}, nil))
 	}})
+	markAutoDrain := func(t *testing.T, m *sharedCutoverMove) {
+		input := maps.Clone(m.op.Input)
+		input["source"] = "continuous-placement-policy"
+		f.sharedCutoverExec(t, "UPDATE $schema.operations SET origin = 'automatic', created_by = 'glm-controller-placement-policy' WHERE id = $1", m.in.OperationID)
+		f.readMovePatch(t, *m, map[string]any{"input": input})
+	}
+	peerMigrating := func(fromGateway string) func(*testing.T, *sharedCutoverMove) {
+		return func(t *testing.T, m *sharedCutoverMove) {
+			targetUser(t, m)
+			src := fromGateway
+			if src == "" {
+				src = m.in.From
+			}
+			peerOpID := "peer-" + m.in.OperationID
+			f.sharedCutoverExec(t, "UPDATE $schema.gateway_assignments SET state = 'migrating', source = 'migrate-user', epoch = 1, updated_by_operation_id = $1 WHERE gateway_id = $2 AND uid = $3", peerOpID, m.in.To, m.other)
+			sharedCutoverCheck(t, db.Journal.CreateOperation(ctx, map[string]any{
+				"id": peerOpID, "kind": "migrate-user", "status": "running", "origin": "automatic", "createdAt": 100, "createdBy": "glm-controller-placement-policy", "steps": []any{},
+				"inputUid": m.other,
+				"input": map[string]any{
+					"source": "continuous-placement-policy", "uid": m.other, "userSlug": m.otherSlug, "fromGatewayId": src, "toGatewayId": m.in.To,
+					"durableRebuild": true, "plannedSharedRestore": map[string]any{"targetPodUid": "target-pod-uid"},
+				},
+				"output": map[string]any{"sharedRebuildVersion": "1", "phase": "holding"},
+			}))
+			t.Cleanup(func() { _ = db.Journal.DeleteOperation(ctx, peerOpID) })
+		}
+	}
+	add(readMoveCase{name: "refuses a target with an unverified migrating peer", want: unavailable, at: committedReads, change: func(t *testing.T, m *sharedCutoverMove) {
+		markAutoDrain(t, m)
+		targetUser(t, m)
+		sharedCutoverCheck(t, db.Gateways.PatchAssignment(ctx, m.in.To, m.other, map[string]any{"state": "migrating", "updatedByOperationId": "missing-op"}, nil))
+	}})
+	add(readMoveCase{name: "refuses a manual move when an automatic peer is migrating", want: unavailable, at: committedReads, change: peerMigrating("")})
+	add(readMoveCase{name: "refuses an automatic shared drain when migrating peer is from another source", want: unavailable, at: committedReads, change: func(t *testing.T, m *sharedCutoverMove) {
+		markAutoDrain(t, m)
+		peerMigrating("other-shared")(t, m)
+	}})
+	add(readMoveCase{name: "reads an automatic shared drain with a verified migrating peer", change: func(t *testing.T, m *sharedCutoverMove) {
+		markAutoDrain(t, m)
+		peerMigrating("")(t, m)
+	}})
 
 	add(readMoveCase{name: "refuses a committed assignment that is quiescing", stages: []string{readRestoring}, want: scope, change: patchHeld(map[string]any{"state": "quiescing", "updatedByOperationId": "other-op"})})
 	add(readMoveCase{name: "refuses a committed assignment from another source", stages: []string{readRestoring}, want: scope, change: exec("UPDATE $schema.gateway_assignments SET source = 'repair' WHERE uid = $1", uidArg)})

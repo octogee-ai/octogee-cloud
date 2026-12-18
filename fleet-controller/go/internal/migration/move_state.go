@@ -152,7 +152,7 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		return state, errScope
 	}
 	if op.CutoverCommittedAt == nil {
-		if err := checkTargetCapacity(ctx, tx, req); err != nil {
+		if err := checkTargetCapacity(ctx, tx, req, *op); err != nil {
 			return state, err
 		}
 	}
@@ -311,7 +311,39 @@ func sameShard(a, b *string) bool {
 	return cell(a) == cell(b)
 }
 
-func checkTargetCapacity(ctx context.Context, tx *platformstate.Store, in HandoffRequest) error {
+func automaticSharedDrainOp(op platformstate.OperationRecord, in HandoffRequest) bool {
+	return in.BuilderLease == "" && in.ReturnLease == "" &&
+		op.Kind == "migrate-user" &&
+		op.Origin != nil && *op.Origin == "automatic" &&
+		op.CreatedBy != nil && *op.CreatedBy == "glm-controller-placement-policy" &&
+		op.Input["source"] == "continuous-placement-policy" &&
+		op.Input["durableRecovery"] == nil
+}
+
+func verifiedMigratingPeer(ctx context.Context, tx *platformstate.Store, a platformstate.GatewayAssignment, in HandoffRequest) (bool, error) {
+	if a.State != "migrating" || a.UID == in.UID || a.Source != "migrate-user" || a.Epoch < 1 || a.SharedSurgeForwardRecovery != nil || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID == "" {
+		return false, nil
+	}
+	peer, err := tx.Journal.GetOperation(ctx, *a.UpdatedByOperationID)
+	if err != nil || peer == nil {
+		return false, err
+	}
+	ok := peer.Kind == "migrate-user" && peer.Status == "running" &&
+		peer.Origin != nil && *peer.Origin == "automatic" &&
+		peer.CreatedBy != nil && *peer.CreatedBy == "glm-controller-placement-policy" &&
+		peer.Input["source"] == "continuous-placement-policy" &&
+		peer.Input["durableRecovery"] == nil &&
+		peer.Input["durableRebuild"] == true &&
+		peer.Input["fromGatewayId"] == in.From && peer.Input["toGatewayId"] == in.To &&
+		peer.Input["uid"] == a.UID && peer.Input["userSlug"] == a.Slug &&
+		(peer.InputUID == nil || *peer.InputUID == a.UID) &&
+		(peer.RolledBack == nil || !*peer.RolledBack) &&
+		peer.SourceRuntimeRecovery["sharedSourceRollback"] == nil &&
+		peer.Output["sharedRebuildVersion"] == "1"
+	return ok, nil
+}
+
+func checkTargetCapacity(ctx context.Context, tx *platformstate.Store, in HandoffRequest, op platformstate.OperationRecord) error {
 	cfg, err := tx.Config.GetOrchestrator(ctx)
 	if err != nil {
 		return err
@@ -327,10 +359,27 @@ func checkTargetCapacity(ctx context.Context, tx *platformstate.Store, in Handof
 	if in.BuilderLease != "" {
 		limit = 1
 	}
-	if len(rows) >= limit || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool {
-		return a.Slug == in.Slug || a.State != "serving"
-	}) {
+	if len(rows) >= limit {
 		return errors.New("shared target unavailable")
+	}
+	allowMigrating := automaticSharedDrainOp(op, in)
+	for _, a := range rows {
+		if a.Slug == in.Slug {
+			return errors.New("shared target unavailable")
+		}
+		if a.State == "serving" {
+			continue
+		}
+		if !allowMigrating {
+			return errors.New("shared target unavailable")
+		}
+		ok, err := verifiedMigratingPeer(ctx, tx, a, in)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New("shared target unavailable")
+		}
 	}
 	return nil
 }

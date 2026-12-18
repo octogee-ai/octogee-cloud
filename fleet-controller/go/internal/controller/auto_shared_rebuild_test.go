@@ -258,6 +258,7 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 			t.Fatal("unverified import accepted")
 		}
 	}
+	testConcurrentSharedDrainAdmission(t, d, from, to, pods, slug)
 	endpoints[from] = pods[0]
 	testSharedCompensation(t, d, original, originalPods, false)
 	testSharedCompensation(t, d, original, originalPods, true)
