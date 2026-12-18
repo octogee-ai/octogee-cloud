@@ -151,7 +151,7 @@ func testConcurrentSharedDrainAdmission(t *testing.T, d *deploymentReconciler, f
 		"inputUid": peerUID,
 		"input": rec{
 			"source": "continuous-placement-policy", "uid": peerUID, "userSlug": peerSlug, "fromGatewayId": from, "toGatewayId": to,
-			"durableRebuild": true, "plannedSharedRestore": rec{"targetPodUid": pods[1].UID},
+			"durableRebuild": true, "sourcePodUid": pods[0].UID, "plannedSharedRestore": rec{"targetPodUid": pods[1].UID},
 		},
 		"output": rec{"sharedRebuildVersion": "1", "phase": "holding"},
 	}))
@@ -193,6 +193,20 @@ func testConcurrentSharedDrainAdmission(t *testing.T, d *deploymentReconciler, f
 	if d.checkMoveEndpoint(ctx, from, srcPod, nil, &incoming) == nil {
 		t.Fatal("accepted source missing serving incoming user")
 	}
+	srcGate.customers = []string{incomingSlug}
+	check(db.Journal.PatchOperation(ctx, peerOpID, rec{"input": rec{"source": "continuous-placement-policy", "uid": peerUID, "userSlug": peerSlug, "fromGatewayId": from, "toGatewayId": to, "durableRebuild": true, "sourcePodUid": "other-src-pod", "plannedSharedRestore": rec{"targetPodUid": pods[1].UID}}}, nil))
+	if d.checkMoveEndpoint(ctx, from, srcPod, nil, &incoming) == nil {
+		t.Fatal("accepted source quiescing peer with wrong sourcePodUid")
+	}
+	check(db.Journal.PatchOperation(ctx, peerOpID, rec{"input": rec{"source": "continuous-placement-policy", "uid": peerUID, "userSlug": peerSlug, "fromGatewayId": from, "toGatewayId": "other-target", "durableRebuild": true, "sourcePodUid": pods[0].UID, "plannedSharedRestore": rec{"targetPodUid": pods[1].UID}}}, nil))
+	if d.checkMoveEndpoint(ctx, from, srcPod, nil, &incoming) == nil {
+		t.Fatal("accepted source quiescing peer draining to another target")
+	}
+	check(db.Journal.PatchOperation(ctx, peerOpID, rec{"status": "failed"}, nil))
+	if d.checkMoveEndpoint(ctx, from, srcPod, nil, &incoming) == nil {
+		t.Fatal("accepted source quiescing peer with non-running op")
+	}
+	check(db.Journal.PatchOperation(ctx, peerOpID, rec{"status": "running", "input": rec{"source": "continuous-placement-policy", "uid": peerUID, "userSlug": peerSlug, "fromGatewayId": from, "toGatewayId": to, "durableRebuild": true, "sourcePodUid": pods[0].UID, "plannedSharedRestore": rec{"targetPodUid": pods[1].UID}}}, nil))
 
 	dstGate := signedResumeGate(t, to, completedSlug, pods[1].UID, "bbbbbbb", 1)
 	dstGate.ready = true
@@ -234,6 +248,9 @@ func testConcurrentSharedDrainAdmission(t *testing.T, d *deploymentReconciler, f
 	check(d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming))
 
 	check(db.MigrationTasks.Finish(ctx, "task-live-peer", platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "att-1", LeaseOwner: leaseOwner}, 12, nil))
+	if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {
+		t.Fatal("accepted live peer pin without active migration task")
+	}
 	check(db.MigrationTasks.Claim(ctx, platformstate.MigrationTransferTask{
 		ID: "task-wrong-src", Kind: "rsync-import", MigrationID: "mig-" + livePeerOpID, Slug: livePeerSlug, Mode: "final",
 		SourceGatewayID: "other-shared", TargetGatewayID: to, Status: "running", Attempt: 1, AttemptID: "att-1", LeaseOwner: &leaseOwner, CreatedAt: 11, UpdatedAt: 11, StartedAt: 11,
@@ -244,6 +261,14 @@ func testConcurrentSharedDrainAdmission(t *testing.T, d *deploymentReconciler, f
 	check(db.MigrationTasks.Finish(ctx, "task-wrong-src", platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "att-1", LeaseOwner: leaseOwner}, 12, nil))
 	check(db.Journal.DeleteOperation(ctx, livePeerOpID))
 	dstGate.pins = []string{completedSlug, peerSlug}
+
+	check(db.Gateways.DeleteAssignment(ctx, to, peerUID, nil))
+	dstGate.customers = []string{completedSlug}
+	if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {
+		t.Fatal("accepted rebuild peer pin without migrating assignment row")
+	}
+	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: to, UID: peerUID, Slug: peerSlug, Source: "migrate-user", State: "migrating", Epoch: 1, CreatedAt: 100, UpdatedAt: 100, UpdatedByOperationID: &peerOp}))
+	dstGate.customers = []string{completedSlug, peerSlug}
 
 	check(db.Journal.PatchOperation(ctx, peerOpID, rec{"sourceRuntimeRecovery": rec{"sharedSourceRollback": rec{"phase": "rolling-back"}}}, nil))
 	if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {

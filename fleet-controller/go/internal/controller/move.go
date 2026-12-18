@@ -237,6 +237,7 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 		}
 	}
 	concurrentSharedDrain := incoming != nil && automaticSharedPolicy(*incoming) && (id == incoming.Request.From || id == incoming.Request.To)
+	hasQuiescing := false
 	hasMigrating := false
 	unsettledRow := func(a platformstate.GatewayAssignment) bool {
 		if a.State == "serving" {
@@ -246,6 +247,7 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 			return true
 		}
 		if id == incoming.Request.From && a.State == "quiescing" {
+			hasQuiescing = true
 			return false
 		}
 		if id == incoming.Request.To && a.State == "migrating" {
@@ -272,6 +274,11 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 			return errMoveRosterMounting
 		}
 		return errors.New("shared migration roster mismatch")
+	}
+	if hasQuiescing {
+		if err := d.checkConcurrentSourceQuiescing(ctx, id, incoming.Request.To, pod.UID, rows, incoming.Request.UID); err != nil {
+			return err
+		}
 	}
 	if len(h.MigratingIn) == 0 && h.TerminalTarget == nil && !hasMigrating {
 		return nil
