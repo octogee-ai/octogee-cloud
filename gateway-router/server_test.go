@@ -158,3 +158,45 @@ func TestServerAnswersHealthCheckWithoutDialingGateway(t *testing.T) {
 		}
 	}
 }
+
+func TestServerWiresPublicAppOriginsAndLocalOriginsForCORS(t *testing.T) {
+	netSim := newPipeNetwork(t)
+	env := map[string]string{
+		"K8S_NAMESPACE":               "octogee",
+		"PUBLIC_APP_ORIGINS":          "https://app.example.com, https://alt.example.com",
+		"OCTOGEE_ALLOW_LOCAL_ORIGINS": "true",
+	}
+	router := NewServer(ServerOptions{
+		Getenv: func(k string) string { return env[k] },
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			return nil, &net.DNSError{Err: "no such host", Name: "gateway-edge-shared-retired.octogee.svc.cluster.local", IsNotFound: true}
+		},
+	})
+	routerAddr := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+
+	for _, origin := range []string{"https://app.example.com", "http://localhost:4322"} {
+		preReq, _ := http.NewRequest(http.MethodOptions, "http://"+routerAddr+"/g/shared-retired/chat-model", nil)
+		preReq.Header.Set("Origin", origin)
+		preReq.Header.Set("Access-Control-Request-Method", "GET")
+		preRes, err := client.Do(preReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		preRes.Body.Close()
+		if preRes.StatusCode != http.StatusNoContent || preRes.Header.Get("Access-Control-Allow-Origin") != origin {
+			t.Fatalf("preflight origin=%s: status=%d allow-origin=%q", origin, preRes.StatusCode, preRes.Header.Get("Access-Control-Allow-Origin"))
+		}
+
+		getReq, _ := http.NewRequest(http.MethodGet, "http://"+routerAddr+"/g/shared-retired/chat-model", nil)
+		getReq.Header.Set("Origin", origin)
+		getRes, err := client.Do(getReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		getRes.Body.Close()
+		if getRes.StatusCode != http.StatusBadGateway || getRes.Header.Get("Access-Control-Allow-Origin") != origin {
+			t.Fatalf("get origin=%s: status=%d allow-origin=%q", origin, getRes.StatusCode, getRes.Header.Get("Access-Control-Allow-Origin"))
+		}
+	}
+}
