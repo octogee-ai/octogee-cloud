@@ -4,7 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestPreflightProjection(t *testing.T) {
@@ -97,5 +99,53 @@ echo '{"valid":true}'
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPrivatePreflightSerializesConcurrentValidatorsAndBoundsPerRunTimeout(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"extensions", "npm"} {
+		if err := os.Mkdir(filepath.Join(dir, sub), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lockDir := filepath.Join(dir, "active.lock")
+	validator := filepath.Join(dir, "openclaw")
+	if err := os.WriteFile(validator, []byte(`#!/bin/sh
+set -eu
+if ! mkdir "`+lockDir+`" 2>/dev/null; then
+  echo '{"valid":false,"issues":[{"path":"concurrent"}]}'
+  exit 1
+fi
+sleep 0.15
+rmdir "`+lockDir+`"
+echo '{"valid":true}'
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	prev := privateValidationTimeout
+	privateValidationTimeout = 400 * time.Millisecond
+	t.Cleanup(func() { privateValidationTimeout = prev })
+
+	const workers = 4
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = PreflightDurableConfig(t.Context(), dir, nil, map[string]any{}, nil, false, func(k string) string {
+				if k == "OPENCLAW_BIN" {
+					return validator
+				}
+				return ""
+			})
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("worker %d failed: %v", i, err)
+		}
 	}
 }
