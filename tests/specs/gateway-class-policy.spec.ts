@@ -35,7 +35,6 @@ const userStructuredTools = [
   "octogee_project_attach_services",
   "octogee_project_deploy_rules",
   "octogee_project_enable_database",
-  "octogee_project_deploy_database",
   "octogee_project_restore_database",
   "octogee_project_set_recipe",
   "octogee_board_list",
@@ -631,7 +630,6 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
       "octogee_project_attach_services",
       "octogee_project_deploy_rules",
       "octogee_project_enable_database",
-      "octogee_project_deploy_database",
       "octogee_project_restore_database",
     ]));
     expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.allow).toContain("octogee_project_services");
@@ -641,7 +639,6 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
       "octogee_project_attach_services",
       "octogee_project_deploy_rules",
       "octogee_project_enable_database",
-      "octogee_project_deploy_database",
       "octogee_project_restore_database",
     ]) {
       expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.deny, tool).toContain(tool);

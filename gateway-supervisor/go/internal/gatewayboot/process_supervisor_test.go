@@ -213,3 +213,30 @@ func TestAuxiliaryRunnersStartByClass(t *testing.T) {
 		}
 	}
 }
+
+func TestStartOpenClawRuntimeSharedPollsStartupz(t *testing.T) {
+	h := newTestHarness(map[string]string{"BUILD_SHA": "test-sha"})
+	kids := &sequencedChildren{}
+	h.spawn.spawnBgFn = kids.spawn
+	h.deps.Sleep = func(context.Context, time.Duration) {}
+
+	var fetchURLs []string
+	h.deps.Fetch = func(_ context.Context, url string) (bool, error) {
+		fetchURLs = append(fetchURLs, url)
+		return len(fetchURLs) >= 2, nil
+	}
+
+	sup := NewProcessSupervisor(h.deps)
+	defer sup.Dispose()
+
+	if err := StartOpenClawRuntime(h.deps, sup, GatewayClassShared); err != nil {
+		t.Fatalf("StartOpenClawRuntime() error = %v", err)
+	}
+	wantURLs := []string{
+		"http://127.0.0.1:18789/startupz",
+		"http://127.0.0.1:18789/startupz",
+	}
+	if !reflect.DeepEqual(fetchURLs, wantURLs) {
+		t.Fatalf("fetch URLs = %v, want %v", fetchURLs, wantURLs)
+	}
+}

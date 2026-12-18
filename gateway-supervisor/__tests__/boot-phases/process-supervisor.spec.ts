@@ -35,7 +35,7 @@ describe("boot-phases/process-supervisor", () => {
     expect(signalsControl.listenerCount("SIGINT")).toBe(0);
   });
 
-  it("starts shared OpenClaw, polls /healthz, runs boot sentinel healthy, and exits if OpenClaw dies early", async () => {
+  it("starts shared OpenClaw, polls /startupz, runs boot sentinel healthy, and exits if OpenClaw dies early", async () => {
     const healthyCase = createMockBootDeps({ env: { BUILD_SHA: "abc" } });
     const child = createFakeChild(200);
     healthyCase.spawnBgMock.mockReturnValueOnce(child.handle);
@@ -50,6 +50,11 @@ describe("boot-phases/process-supervisor", () => {
       [BOOT_ENTRYPOINTS.prepareOpenclawSqliteJournals],
       [BOOT_ENTRYPOINTS.openclawBootSentinel, "before-start"],
       [BOOT_ENTRYPOINTS.openclawBootSentinel, "healthy"],
+    ]);
+    expect(healthyCase.fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "http://127.0.0.1:18789/startupz",
+      "http://127.0.0.1:18789/startupz",
+      "http://127.0.0.1:18789/startupz",
     ]);
     expect(healthyCase.spawnBgMock).toHaveBeenCalledWith(
       "openclaw",

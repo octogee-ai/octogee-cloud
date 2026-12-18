@@ -23,7 +23,6 @@ const workflowTools = [
   "octogee_project_attach_services",
   "octogee_project_deploy_rules",
   "octogee_project_enable_database",
-  "octogee_project_deploy_database",
   "octogee_project_restore_database",
   "octogee_board_list",
   "octogee_board_card_read",

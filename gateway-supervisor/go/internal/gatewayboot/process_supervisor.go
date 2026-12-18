@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	openClawHealthzURL       = "http://127.0.0.1:18789/healthz"
+	openClawStartupzURL      = "http://127.0.0.1:18789/startupz"
 	defaultRunnerMetricsPort = "9092"
 )
 
@@ -320,7 +320,7 @@ func probeOpenClawHealth(deps *BootDeps) bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	ok, err := deps.Fetch(ctx, openClawHealthzURL)
+	ok, err := deps.Fetch(ctx, openClawStartupzURL)
 	if err != nil {
 		return false
 	}
