@@ -61,6 +61,12 @@ func testRebuildRollback(t *testing.T, d *deploymentReconciler, handler http.Han
 	if parked.Status != "pending" || parked.StartedAt != nil || len(selectOperations([]platformstate.OperationRecord{*parked}, at.UnixMilli())) != 0 {
 		t.Fatal("stalled rebuild can run", parked.Status, parked.Output)
 	}
+	assertStepSequence(t, parked.Steps, []struct{ name, status string }{
+		{"reserve-target", "done"},
+		{"quiesce-source", "done"},
+		{"exclude-source", "done"},
+		{"restore-target", "failed"},
+	})
 	api("GET", nil, 409)
 	epoch := 3
 	store := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-" + slug + "-coach", GatewayID: &source, AssignmentEpoch: &epoch, Schema: "agent_" + slug + "_store", StoreID: "12345678-1234-1234-1234-000000009920", RecordedAt: at.UnixMilli()}
@@ -121,6 +127,16 @@ func testRebuildRollback(t *testing.T, d *deploymentReconciler, handler http.Han
 	if result.Status != "failed" || result.RolledBack == nil || !*result.RolledBack || owner.Gateway.GatewayID != source || owner.Fences.ComputerRecovery != nil || owner.Fences.Migration != nil || owner.Home.HomeDisk["id"] != "456" {
 		t.Fatal("original custody not restored")
 	}
+	assertStepSequence(t, result.Steps, []struct{ name, status string }{
+		{"reserve-target", "done"},
+		{"quiesce-source", "done"},
+		{"exclude-source", "done"},
+		{"restore-target", "failed"},
+		{"exclude-target", "done"},
+		{"resume-source-scheduler", "done"},
+		{"resume-source-ingress", "done"},
+		{"verify-source", "done"},
+	})
 	for _, id := range []string{target, source} {
 		root, e := db.Gateways.GetRoot(ctx, id)
 		check(e)
@@ -320,6 +336,16 @@ func testRollbackRecreatesSource(t *testing.T, d *deploymentReconciler, machine 
 	if result.Status != "failed" || result.RolledBack == nil || !*result.RolledBack || result.CompletedAt == nil || ptrString(result.Error) != "durable rebuild rolled back to the original serving Builder" || result.Output["durableRebuildRollbackCompleted"] != true {
 		t.Fatal("rollback not completed", result.Status, result.Error)
 	}
+	assertStepSequence(t, result.Steps, []struct{ name, status string }{
+		{"reserve-target", "done"},
+		{"quiesce-source", "done"},
+		{"exclude-source", "done"},
+		{"restore-target", "failed"},
+		{"exclude-target", "done"},
+		{"resume-source-scheduler", "done"},
+		{"resume-source-ingress", "done"},
+		{"verify-source", "done"},
+	})
 	if owner.Gateway.GatewayID != source || owner.Home.HomeDisk["id"] != "456" || owner.Home.HomeDisk["id"] != machine.sourceHome["id"] || owner.Fences.ComputerRecovery != nil || owner.Fences.Migration != nil || owner.Fences.RestoreFence != nil || number(owner.ActivationLease["recoveryReadyAt"]) != at.UnixMilli() {
 		t.Fatal("owner custody not restored on the original home", owner.Gateway, owner.Home.HomeDisk, owner.Fences)
 	}

@@ -196,7 +196,7 @@ func (d *deploymentReconciler) armSharedPlan(ctx context.Context, s migration.Mo
 		input["sourcePodUid"], input["sourcePodName"] = src.UID, src.Name
 		input["sourceRelease"], input["targetRelease"] = pair[0], pair[1]
 		input["plannedSharedRestore"] = map[string]any{"targetPodUid": dst.UID, "targetPodName": dst.Name}
-		patch := map[string]any{"input": input, "status": "running", "startedAt": now, "firstStartedAt": now, "lastProgressAt": now, "output": map[string]any{"sharedRebuildVersion": "1", "phase": "quiescing"}}
+		patch := map[string]any{"input": input, "status": "running", "startedAt": now, "firstStartedAt": now, "lastProgressAt": now, "output": map[string]any{"sharedRebuildVersion": "1", "phase": "quiescing"}, "steps": []any{map[string]any{"name": rebuildStepName("quiescing", true), "status": "running", "startedAt": now}}}
 		if s.QueuedRetry {
 			if op.FirstStartedAt != nil {
 				delete(patch, "firstStartedAt")

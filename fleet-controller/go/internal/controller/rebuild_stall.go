@@ -66,6 +66,9 @@ func (d *deploymentReconciler) trackRebuildStall(ctx context.Context, op platfor
 			return err
 		}
 		patch["stallPark"] = map[string]any{"parkedAt": now, "reason": "repeated-failure", "repeatedError": message, "lastError": message, "attempts": count, "consecutiveFailures": count, "stuckSince": out["stuckSince"], "stalledSince": out["stalledSince"], "auditId": auditID, "queuedBehind": []any{}}
+		if steps := closeRunningRebuildStep(op.Steps, "failed", now); steps != nil {
+			patch["steps"] = steps
+		}
 		patch["status"], patch["startedAt"], patch["waitingOn"], patch["nextAttemptAt"] = "pending", platformstate.Clear, "parked; an operator resumes it", platformstate.Clear
 		return tx.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
 	})
@@ -94,6 +97,9 @@ func (d *deploymentReconciler) resumeRebuild(ctx context.Context, op platformsta
 			version = "sharedRebuildVersion"
 		}
 		patch := map[string]any{"status": "running", "startedAt": now, "lastResumedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear, "output": map[string]any{"phase": op.Output["phase"], version: "1"}}
+		if steps := rebuildResumeSteps(op.Steps, rebuildStepName(textField(op.Output, "phase"), shared), now); steps != nil {
+			patch["steps"] = steps
+		}
 		if retargeted {
 			return tx.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
 		}

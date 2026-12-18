@@ -219,6 +219,14 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 	if err := d.durableRebuildStep(ctx, op); err != errRebuildStores {
 		t.Fatal("missing receipt accepted", err)
 	}
+	assertStepSequence(t, func() []any { cur, _ := db.Journal.GetOperation(ctx, op.ID); return cur.Steps }(), []struct{ name, status string }{
+		{"quiesce-source", "done"},
+		{"preflight-target", "done"},
+		{"prepare-source-exclusion", "done"},
+		{"exclude-source", "done"},
+		{"stage-target-restore", "done"},
+		{"restore-target", "running"},
+	})
 	delete(endpoints, to)
 	op, pods[1] = testSharedRetarget(t, d, op, pods[1])
 	to = textField(op.Input, "toGatewayId")
@@ -244,6 +252,22 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 	if !activated || op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.RestoreAttempt["phase"] != "acknowledged" {
 		t.Fatal("incomplete", op.Output)
 	}
+	assertStepSequence(t, op.Steps, []struct{ name, status string }{
+		{"quiesce-source", "done"},
+		{"preflight-target", "done"},
+		{"prepare-source-exclusion", "done"},
+		{"exclude-source", "done"},
+		{"stage-target-restore", "done"},
+		{"restore-target", "failed"},
+		{"preflight-target", "done"},
+		{"stage-target-restore", "done"},
+		{"restore-target", "done"},
+		{"stage-scheduler", "done"},
+		{"cutover-firestore", "done"},
+		{"activate-target", "done"},
+		{"activate-scheduler", "done"},
+		{"restore-durable-schedule-declarations", "done"},
+	})
 	rows, e := db.Gateways.ListAssignments(ctx, to, 0)
 	check(e)
 	pins := []string{slug}

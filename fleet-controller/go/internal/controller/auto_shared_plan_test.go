@@ -132,6 +132,7 @@ func testAutomaticShared(t *testing.T, db *platformstate.Store) {
 	if cur.Status != "running" || cur.StartedAt == nil || cur.Output["phase"] != "quiescing" || cur.Output["sharedRebuildVersion"] != "1" || cur.Input["durableRebuild"] != true || nestedMap(cur.Input, "plannedSharedRestore")["targetPodUid"] != target || nestedMap(cur.Input, "sourceRelease")["openclawSourceSha"] != shas[0] || nestedMap(cur.Input, "targetRelease")["openclawSourceSha"] != shas[1] || a.State != "quiescing" || u.Fences.Migration["operationId"] != id || u.Fences.Migration["state"] != "preparing" {
 		t.Fatal("partial Shared claim")
 	}
+	assertStepSequence(t, cur.Steps, []struct{ name, status string }{{"quiesce-source", "running"}})
 	testSupersededDrainRebuild(t, &d, db, *cur)
 	testAutomaticSharedExecution(t, &d, *cur, pods)
 	u, e = db.Users.Get(ctx, uid)
