@@ -48,16 +48,18 @@ function callHoldHandler(
     status(code: number) { status = code; return this; },
     json(value: Record<string, unknown>) { result = value; },
   };
-  return handler(
-    {
-      method: "POST",
-      originalUrl: holdPath,
-      rawBody,
-      params: { gatewayId: "default" },
-      header: (name: string) => name.toLowerCase() === SIGNATURE_HEADER.toLowerCase() ? signature : undefined,
-    } as never,
-    res as never,
-    vi.fn(),
+  return Promise.resolve(
+    handler(
+      {
+        method: "POST",
+        originalUrl: holdPath,
+        rawBody,
+        params: { gatewayId: "default" },
+        header: (name: string) => name.toLowerCase() === SIGNATURE_HEADER.toLowerCase() ? signature : undefined,
+      } as never,
+      res as never,
+      vi.fn(),
+    ),
   ).then(() => ({ status, result }));
 }
 
