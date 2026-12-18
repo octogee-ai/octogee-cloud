@@ -33,7 +33,6 @@
     "tests/specs/openclaw-workshop-native.spec.ts -> core",
     "tests/specs/osv-scanner-ignore-policy.spec.ts -> scripts",
     "tests/specs/stamp-claude-first-run.spec.ts -> gateway",
-    "tests/specs/surge-terminal-target-recovery.spec.ts -> fleet-controller",
     "tests/specs/surge-terminal-target-recovery.spec.ts -> gateway-supervisor",
     "tests/specs/surge-terminal-target-recovery.spec.ts -> shared",
     "tests/specs/usage-log-line.spec.ts -> core",

@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
@@ -90,5 +92,152 @@ func TestReadinessChecksInstalledPair(t *testing.T) {
 			t.Fatal("accepted stale installed image", c["name"])
 		}
 		c["imageID"] = expected
+	}
+}
+
+func TestReleaseOptionsIsolatedEgressAndServiceAccount(t *testing.T) {
+	tag := "aaaaaaa-oc2026.12.13@sha256:" + strings.Repeat("1", 64)
+	isoTag := "aaaaaaa-oc2026.12.13@sha256:" + strings.Repeat("2", 64)
+	payload := map[string]any{
+		"imageRepository":  "reg/octogee-gateway",
+		"imageTag":         tag,
+		"gatewayEdgeImage": map[string]any{"imageRepository": "reg/gateway-edge", "imageTag": tag},
+		"profileImages": map[string]any{
+			"builder": map[string]any{"imageRepository": "reg/octogee-gateway-builder", "imageTag": isoTag},
+		},
+	}
+	rel := &platformstate.GatewayRelease{GatewayID: "iso-a", Release: 1, Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}
+	root := platformstate.GatewayRoot{
+		GatewayID:      "iso-a",
+		GatewayClass:   "isolated",
+		ImageProfile:   "isolated",
+		DesiredStatus:  "running",
+		DesiredRelease: 1,
+		LatestRelease:  1,
+		ServiceAccount: map[string]any{
+			"create": true,
+			"annotations": map[string]any{
+				kube.WorkloadIdentityAnnotation: "sa@example.invalid",
+				"octogee.ai/purpose":            "personal-gateway",
+			},
+		},
+		BuilderAccess: map[string]any{"controlUiEnabled": true},
+	}
+
+	dNoCIDRs := deploymentReconciler{
+		namespace: "ns",
+		chart:     "/test",
+		chartFP:   "fp-1",
+		apiEgress: func(context.Context) ([]string, error) { return nil, errors.New("resolver offline") },
+	}
+	if _, _, err := dNoCIDRs.releaseOptions(context.Background(), root, rel); err == nil {
+		t.Fatal("expected isolated gateway without API-server egress CIDRs to fail")
+	}
+
+	rootFallback := root
+	rootFallback.BuilderAccess = map[string]any{"controlUiEnabled": true, "kubeApiServerEgressCidrs": []string{"10.0.0.1/32"}}
+	optsFallback, _, err := dNoCIDRs.releaseOptions(context.Background(), rootFallback, rel)
+	if err != nil {
+		t.Fatalf("expected fallback to persisted egress CIDRs: %v", err)
+	}
+	if optsFallback.RollStrategy != "recreate" || optsFallback.ImageTag != isoTag {
+		t.Fatalf("unexpected isolated release options: %+v", optsFallback)
+	}
+	if optsFallback.ServiceAccount == nil || optsFallback.ServiceAccount.Annotations[kube.WorkloadIdentityAnnotation] != "" || optsFallback.ServiceAccount.Annotations["octogee.ai/purpose"] != "personal-gateway" {
+		t.Fatalf("workload identity annotation was not stripped cleanly: %+v", optsFallback.ServiceAccount)
+	}
+
+	dWithCIDRs := deploymentReconciler{
+		namespace: "ns",
+		chart:     "/test",
+		chartFP:   "fp-1",
+		apiEgress: func(context.Context) ([]string, error) { return []string{"34.118.224.1/32"}, nil },
+	}
+	optsResolved, _, err := dWithCIDRs.releaseOptions(context.Background(), root, rel)
+	if err != nil {
+		t.Fatalf("expected resolved egress CIDRs to succeed: %v", err)
+	}
+	cidrs, _ := optsResolved.UserAccess["kubeApiServerEgressCidrs"].([]string)
+	if len(cidrs) != 1 || cidrs[0] != "34.118.224.1/32" {
+		t.Fatalf("unexpected injected egress CIDRs: %+v", optsResolved.UserAccess)
+	}
+}
+
+func TestReconcilePodChartDriftAndPausedLifecycle(t *testing.T) {
+	tag := "aaaaaaa-oc2026.12.13@sha256:" + strings.Repeat("1", 64)
+	payload := map[string]any{
+		"imageRepository":  "reg/octogee-gateway",
+		"imageTag":         tag,
+		"gatewayEdgeImage": map[string]any{"imageRepository": "reg/gateway-edge", "imageTag": tag},
+	}
+	rel := &platformstate.GatewayRelease{GatewayID: "shared-a", Release: 2, Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}
+	live := 2
+	root := platformstate.GatewayRoot{
+		GatewayID: "shared-a", GatewayClass: "shared", ImageProfile: "standard",
+		DesiredStatus: "running", DesiredRelease: 2, LatestRelease: 2, LiveRelease: &live, Revision: "1",
+	}
+
+	runner := &captureHelm{}
+	var recorded []bool
+	d := deploymentReconciler{
+		runner: runner, namespace: "ns", chart: "/test", chartFP: "chart-v2",
+		beforeWrite: func(context.Context, platformstate.GatewayRoot) error { return nil },
+		record: func(_ context.Context, _ platformstate.GatewayRoot, _ helm.UpsertInstanceOpts, isLive bool) error {
+			recorded = append(recorded, isLive)
+			return nil
+		},
+	}
+
+	baseOpts, _, err := d.releaseOptions(context.Background(), root, rel)
+	if err != nil {
+		t.Fatalf("releaseOptions failed: %v", err)
+	}
+	ambientOpts := baseOpts
+	ambientOpts.ChartFingerprint = "chart-v1"
+	observed := &helm.HelmInstance{
+		Image:                       helm.ImageSpec{Repository: baseOpts.ImageRepository, Tag: baseOpts.ImageTag},
+		GatewayEdgeImage:            &helm.GatewayEdgeImageSpec{ImageRepository: baseOpts.GatewayEdgeImageRepository, ImageTag: baseOpts.GatewayEdgeImageTag},
+		Replicas:                    baseOpts.Replicas,
+		ChartFingerprint:            "chart-v1",
+		DeploymentIntentFingerprint: convergence.GatewayDeploymentIntentFingerprint(ambientOpts),
+	}
+	rt := &platformstate.FleetRegistryRecord{GatewayID: "shared-a", Lifecycle: "serving", Release: 2}
+	if err := d.reconcilePod(context.Background(), root, rel, observed, rt, true); err != nil {
+		t.Fatalf("expected ambient chart drift to stay steady: %v", err)
+	}
+	if len(runner.writes) != 0 {
+		t.Fatalf("ambient chart drift triggered unexpected upsert: %+v", runner.writes)
+	}
+
+	rootRoll := root
+	prev := 1
+	rootRoll.LiveRelease = &prev
+	if err := d.reconcilePod(context.Background(), rootRoll, rel, observed, rt, true); err != nil {
+		t.Fatalf("expected journaled release to authorize chart drift: %v", err)
+	}
+	if len(runner.writes) != 1 {
+		t.Fatalf("expected upsert for journaled release chart drift, got %d writes", len(runner.writes))
+	}
+
+	pausedRoot := rootRoll
+	pausedRoot.DesiredStatus = "paused"
+	pausedZero := 0
+	pausedOpts, _, err := d.releaseOptions(context.Background(), pausedRoot, rel)
+	if err != nil {
+		t.Fatalf("paused releaseOptions failed: %v", err)
+	}
+	pausedObserved := &helm.HelmInstance{
+		Image:                       helm.ImageSpec{Repository: pausedOpts.ImageRepository, Tag: pausedOpts.ImageTag},
+		GatewayEdgeImage:            &helm.GatewayEdgeImageSpec{ImageRepository: pausedOpts.GatewayEdgeImageRepository, ImageTag: pausedOpts.GatewayEdgeImageTag},
+		Replicas:                    &pausedZero,
+		ChartFingerprint:            "chart-v2",
+		DeploymentIntentFingerprint: pausedOpts.DeploymentIntentFingerprint,
+	}
+	recorded = nil
+	if err := d.reconcilePod(context.Background(), pausedRoot, rel, pausedObserved, rt, false); err != nil {
+		t.Fatalf("expected paused zero-pod release to mark live without ready pod: %v", err)
+	}
+	if len(recorded) != 1 || !recorded[0] {
+		t.Fatalf("expected paused mark-live record call, got %v", recorded)
 	}
 }

@@ -4,11 +4,11 @@
     "platform/platform-api/src/main.ts",
     "platform/gateway-edge/src/index.ts",
     "platform/gateway-edge/src/main.ts",
-    "platform/fleet-controller/src/index.ts",
-    "platform/fleet-controller/src/main.ts",
+    "platform/fleet-controller/go/main.go",
     "platform/llm-broker/go/main.go"
   ],
   "platformRoots": [
+    "platform/fleet-controller/go/",
     "platform/llm-broker/go/",
     "platform/desktop/",
     "platform/gateway/",

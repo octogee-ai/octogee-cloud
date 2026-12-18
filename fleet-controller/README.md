@@ -37,22 +37,6 @@ ten minutes. The existing `GITEA_GATEWAY_KEY_GC_MODE` setting applies to both
 passes. In `dry-run` mode the controller reports eligible counts only.
 In TEST, compare those counts with gateway replacements before promotion.
 
-## Compare gateway images
-
-Release tooling in a pinned Cloud checkout can use the same OpenClaw runtime
-comparison as the controller. Run `pnpm run build:libs` and
-`pnpm --filter @octogee/fleet-controller build` from the installed Cloud
-workspace. From the controller package, import
-`createCentralOpenClawRuntimeComparison` from
-`@octogee/fleet-controller/runtime-comparison`. This entry point belongs to
-the local build of the private controller package.
-
-Pass a trusted registry repository, an asynchronous `accessToken` provider
-and a `log` function. Call the returned function with two immutable
-`<repository>/octogee-gateway@sha256:<digest>` references. Only `same`
-establishes equivalent runtimes. Treat `different`, `unknown`, `unavailable`
-and `budget-exceeded` as insufficient for a release that requires equivalence.
-
 ## How it runs
 
 | What | Where |
@@ -164,21 +148,18 @@ Platform state connects with the `PLATFORM_DB_*` variables from the
 
 ## Build and test
 
-Build and test the Go binary directly from `fleet-controller/go/`:
+Build and test the Go binary directly from `fleet-controller/go/` or via the workspace scripts:
 
 ```bash
 cd fleet-controller/go
 go vet ./...
-go test -race -timeout 60s ./...
-CGO_ENABLED=0 go build -trimpath -o ../dist/octogee-fleet-controller .
+go test -race -timeout 120s ./...
+CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o ../dist/octogee-fleet-controller .
 ```
 
-The workspace package scripts run both the Go checks/tests and the TypeScript
-specs (including `@octogee/fleet-controller/runtime-comparison`):
+Or from the repository root:
 
 ```bash
-pnpm install --frozen-lockfile
-pnpm run build:libs
 pnpm --filter @octogee/fleet-controller run typecheck
 pnpm --filter @octogee/fleet-controller test
 pnpm --filter @octogee/fleet-controller build

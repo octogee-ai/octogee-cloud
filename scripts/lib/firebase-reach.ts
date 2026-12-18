@@ -4,7 +4,6 @@ import { reachableSources } from "./platform-boundary.js";
 
 export const FIREBASE_REACH_ENTRYPOINTS = [
   "gateway-edge/src/main.ts",
-  "fleet-controller/src/main.ts",
   "platform-api/src/main.ts",
 ];
 
