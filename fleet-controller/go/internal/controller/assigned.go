@@ -8,24 +8,30 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
-func (d *deploymentReconciler) freshPods(ctx context.Context, id string, expected []surge.SurgePod) (surge.SurgePodSnapshot, error) {
+func (d *deploymentReconciler) freshObservedPods(ctx context.Context, id string, expected []surge.SurgePod) ([]kube.K8sObject, surge.SurgePodSnapshot, error) {
 	var out surge.SurgePodSnapshot
 	list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.namespace, "app=octogee-gateway,gateway-id="+id)
 	if err != nil {
-		return out, err
+		return nil, out, err
 	}
 	observed, err := observeSurgePods(id, list.Items)
 	if err != nil || !reflect.DeepEqual(expected, observed) {
-		return out, errors.New("pod set changed during surge")
+		return nil, out, errors.New("pod set changed during surge")
 	}
 	out.Pods = observed
 	for _, p := range observed {
 		out.ObservedPodUIDs = append(out.ObservedPodUIDs, p.UID)
 	}
-	return out, nil
+	return list.Items, out, nil
+}
+
+func (d *deploymentReconciler) freshPods(ctx context.Context, id string, expected []surge.SurgePod) (surge.SurgePodSnapshot, error) {
+	_, out, err := d.freshObservedPods(ctx, id, expected)
+	return out, err
 }
 
 func (d *deploymentReconciler) verifySurgeBuild(ctx context.Context, root platformstate.GatewayRoot, payload map[string]any, source, target surge.SurgePod) error {

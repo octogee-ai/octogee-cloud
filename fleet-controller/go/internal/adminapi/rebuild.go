@@ -485,7 +485,7 @@ var numericDiskID = regexp.MustCompile("^[0-9]+$")
 
 func RebuildCandidateOwner(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, now int64) (*platformstate.PlatformUserRecord, error) {
 	refuse := rebuildConflict("Durable rebuild candidate ownership changed")
-	if rt == nil || rt.GatewayID != root.GatewayID || root.Allocation == nil || root.Allocation.EphemeralHomeGiB != nil || root.DesiredStatus != "running" || root.DesiredRelease != 1 || root.LatestRelease != 1 || root.CreatedAt <= now-1800000 || root.CreatedAt > now || rt.Release != 1 || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) {
+	if rt == nil || rt.GatewayID != root.GatewayID || root.Allocation == nil || root.Allocation.EphemeralHomeGiB != nil || root.DesiredStatus != "running" || root.DesiredRelease != 1 || root.LatestRelease != 1 || root.CreatedAt <= now-1800000 || root.CreatedAt > now || rt.Release != 1 || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VMStopOnPark != nil || vmhealth.HeldCandidateBootRecoveryBlocked(rt) {
 		return nil, refuse
 	}
 	marker, _ := rt.VMHome["durableRebuildCandidate"].(map[string]any)

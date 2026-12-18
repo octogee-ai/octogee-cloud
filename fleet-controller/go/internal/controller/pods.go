@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-
 	"sort"
+	"strconv"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/sourcerecovery"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
@@ -81,14 +82,156 @@ func expiredServingSharedHeartbeat(root platformstate.GatewayRoot, rt *platforms
 	return at
 }
 
+func (d *deploymentReconciler) currentSharedTargetPod(ctx context.Context, id string, pods []kube.K8sObject) (string, error) {
+	depPath, err := kube.ResourcePath("apps/v1", "Deployment", d.namespace, "octogee-gateway-"+id)
+	if err != nil {
+		return "", err
+	}
+	var dep kube.K8sObject
+	found, err := d.k8s.Get(ctx, depPath, &dep)
+	if err != nil {
+		return "", err
+	}
+	if !found || dep.Metadata.UID == "" || dep.Metadata.Name != "octogee-gateway-"+id ||
+		dep.Metadata.Namespace != "" && dep.Metadata.Namespace != d.namespace || dep.Metadata.DeletionTimestamp != "" ||
+		dep.Spec["replicas"] != nil && number(dep.Spec["replicas"]) != 1 {
+		return "", errors.New("ambiguous shared deployment")
+	}
+	if strategy := nestedMap(dep.Spec, "strategy"); len(strategy) > 0 {
+		roll := nestedMap(strategy, "rollingUpdate")
+		if strategy["type"] != "RollingUpdate" || number(roll["maxSurge"]) != 1 || !sourcerecovery.Same(roll["maxUnavailable"], 0) {
+			return "", errors.New("ambiguous shared rollout strategy")
+		}
+	}
+	if dep.Metadata.Generation > 0 && number(dep.Status["observedGeneration"]) < dep.Metadata.Generation {
+		return "", errors.New("waiting for shared deployment observation")
+	}
+	depRev, err := strconv.ParseInt(dep.Metadata.Annotations["deployment.kubernetes.io/revision"], 10, 64)
+	if err != nil || depRev <= 0 {
+		return "", errors.New("missing shared deployment revision")
+	}
+	rsList, err := d.k8s.ListResources(ctx, "apps/v1", "ReplicaSet", d.namespace, "app=octogee-gateway,gateway-id="+id)
+	if err != nil {
+		return "", err
+	}
+	if rsList == nil || rsList.Metadata.Continue != "" {
+		return "", errors.New("incomplete shared replica set list")
+	}
+	rsByName := map[string]kube.K8sObject{}
+	rsRevByName := map[string]int64{}
+	var currentRS kube.K8sObject
+	currentRSCount := 0
+	for _, rs := range rsList.Items {
+		owner, ownerErr := controllingOwner(rs, "Deployment")
+		if ownerErr != nil || owner.UID != dep.Metadata.UID || owner.Name != dep.Metadata.Name {
+			continue
+		}
+		if rs.Metadata.Name == "" || rs.Metadata.UID == "" || rs.Metadata.Namespace != "" && rs.Metadata.Namespace != d.namespace {
+			return "", errors.New("invalid shared replica set")
+		}
+		revText := rs.Metadata.Annotations["deployment.kubernetes.io/revision"]
+		if revText == "" {
+			if number(rs.Spec["replicas"]) > 0 || number(rs.Status["replicas"]) > 0 {
+				return "", errors.New("missing shared replica set revision")
+			}
+			continue
+		}
+		rev, revErr := strconv.ParseInt(revText, 10, 64)
+		if revErr != nil || rev <= 0 || rev > depRev {
+			return "", errors.New("invalid shared replica set revision")
+		}
+		rsByName[rs.Metadata.Name] = rs
+		rsRevByName[rs.Metadata.Name] = rev
+		if rev == depRev {
+			if rs.Metadata.DeletionTimestamp != "" {
+				return "", errors.New("current shared replica set deleting")
+			}
+			currentRS = rs
+			currentRSCount++
+		}
+	}
+	if currentRSCount != 1 || currentRS.Spec["replicas"] != nil && number(currentRS.Spec["replicas"]) != 1 {
+		return "", errors.New("ambiguous current shared replica set")
+	}
+	var currentPodUID string
+	currentPodCount := 0
+	for _, p := range pods {
+		owner, ownerErr := controllingOwner(p, "ReplicaSet")
+		if ownerErr != nil {
+			return "", errors.New("pod missing controlling replica set")
+		}
+		rs, ok := rsByName[owner.Name]
+		if !ok || rs.Metadata.UID != owner.UID || rsRevByName[owner.Name] <= 0 || rsRevByName[owner.Name] > depRev {
+			return "", errors.New("pod belongs to unknown replica set")
+		}
+		if rsHash, pHash := rs.Metadata.Labels["pod-template-hash"], p.Metadata.Labels["pod-template-hash"]; rsHash != "" || pHash != "" {
+			if rsHash == "" || pHash != rsHash {
+				return "", errors.New("pod template hash mismatch")
+			}
+		}
+		if rs.Metadata.UID == currentRS.Metadata.UID {
+			currentPodUID = p.Metadata.UID
+			currentPodCount++
+		}
+	}
+	if currentPodCount > 1 {
+		return "", errors.New("ambiguous current revision standby pod")
+	}
+	if currentPodCount != 1 || currentPodUID == "" {
+		return "", errors.New("waiting for current revision standby pod")
+	}
+	return currentPodUID, nil
+}
+
+func selectSharedSurgePods(observed []surge.SurgePod, currentUID, image, edgeImage string) (*surge.SurgePod, *surge.SurgePod, error) {
+	if len(observed) > 2 {
+		return nil, nil, errors.New("ambiguous surge roster")
+	}
+	var ready, unready []*surge.SurgePod
+	for i := range observed {
+		if observed[i].Ready {
+			ready = append(ready, &observed[i])
+		} else {
+			unready = append(unready, &observed[i])
+		}
+	}
+	if len(ready) > 1 {
+		return nil, nil, errors.New("multiple ready pods")
+	}
+	if len(unready) == 0 {
+		return nil, nil, nil
+	}
+	if len(ready) == 1 && ready[0].UID == currentUID {
+		if ready[0].Image != image || ready[0].EdgeImage != edgeImage {
+			return nil, nil, errors.New("ambiguous or stale standby pod")
+		}
+		return ready[0], nil, nil
+	}
+	var target *surge.SurgePod
+	for _, p := range unready {
+		if p.UID == currentUID {
+			target = p
+			break
+		}
+	}
+	if target == nil || target.Image != image || target.EdgeImage != edgeImage {
+		return nil, nil, errors.New("ambiguous or stale standby pod")
+	}
+	var source *surge.SurgePod
+	if len(ready) == 1 {
+		source = ready[0]
+	}
+	return source, target, nil
+}
+
 func (d *deploymentReconciler) sharedReadiness(ctx context.Context, root platformstate.GatewayRoot, payload map[string]any) error {
+	if d.cache == nil || d.k8s == nil || d.surge == nil {
+		return errors.New("shared readiness client unavailable")
+	}
 	id := root.GatewayID
 	pods := d.cache.ListGatewayPods(id)
 	if len(pods) == 0 {
 		return nil
-	}
-	if d.k8s == nil || d.surge == nil {
-		return errors.New("shared readiness client unavailable")
 	}
 	observed, err := observeSurgePods(id, pods)
 	if err != nil {
@@ -101,29 +244,38 @@ func (d *deploymentReconciler) sharedReadiness(ctx context.Context, root platfor
 	tag := textField(payload, "imageTag")
 	image := textField(payload, "imageRepository") + ":" + tag
 	edgeImage := textField(edge, "imageRepository") + ":" + textField(edge, "imageTag")
-	var target, source *surge.SurgePod
+	readyCount := 0
 	for i := range observed {
-		p := &observed[i]
-		if p.Ready {
-			if source != nil {
-				return errors.New("multiple ready pods")
-			}
-			source = p
-		} else if p.Image == image && p.EdgeImage == edgeImage && target == nil {
-			target = p
-		} else {
-			return errors.New("ambiguous or stale standby pod")
+		if observed[i].Ready {
+			readyCount++
 		}
+	}
+	if readyCount > 1 {
+		return errors.New("multiple ready pods")
+	}
+	if readyCount == len(observed) {
+		return nil
+	}
+	currentUID, err := d.currentSharedTargetPod(ctx, id, pods)
+	if err != nil {
+		return err
+	}
+	source, target, err := selectSharedSurgePods(observed, currentUID, image, edgeImage)
+	if err != nil {
+		return err
 	}
 	if target == nil {
 		return nil
 	}
-	if source != nil {
+	if source != nil || len(observed) > 1 {
 		rows, err := d.store.Gateways.ListAssignments(ctx, id, 0)
 		if err != nil {
 			return err
 		}
 		if len(rows) > 0 {
+			if source == nil {
+				return errors.New("source pod unavailable for assigned surge")
+			}
 			return d.assignedSurge(ctx, &sharedSession{db: d.store, root: root, rows: rows, target: target.UID, now: d.now}, payload, observed, *source, *target)
 		}
 	}
@@ -143,6 +295,9 @@ func (d *deploymentReconciler) sharedReadiness(ctx context.Context, root platfor
 				return err
 			}
 			if source == nil && len(assignments) > 0 {
+				if len(observed) > 1 {
+					return errors.New("source pod unavailable for assigned surge")
+				}
 				rt, err := tx.FleetRegistry.Get(ctx, id)
 				if err != nil {
 					return err
@@ -161,7 +316,15 @@ func (d *deploymentReconciler) sharedReadiness(ctx context.Context, root platfor
 			return nil
 		})
 		if err == nil {
-			_, err = d.freshPods(ctx, id, observed)
+			var live []kube.K8sObject
+			live, _, err = d.freshObservedPods(ctx, id, observed)
+			if err == nil {
+				var liveUID string
+				liveUID, err = d.currentSharedTargetPod(ctx, id, live)
+				if err == nil && liveUID != target.UID {
+					err = errors.New("target pod superseded during surge")
+				}
+			}
 		}
 		return assignments, expiredAt, err
 	}

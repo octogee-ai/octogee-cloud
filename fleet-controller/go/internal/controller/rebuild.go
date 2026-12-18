@@ -39,6 +39,13 @@ type rebuildRun struct {
 	transfer                                  *platformstate.ScheduleTransfer
 }
 
+func (r *rebuildRun) candidateRecoveryBlocked(rt *platformstate.FleetRegistryRecord) bool {
+	if r.op != nil && r.op.CutoverCommittedAt != nil {
+		return vmhealth.PromotedCandidateBootRecoveryBlocked(rt, r.op)
+	}
+	return vmhealth.HeldCandidateBootRecoveryBlocked(rt)
+}
+
 func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 	op, err := tx.Journal.GetOperation(ctx, r.id)
 	if err != nil {
@@ -113,7 +120,11 @@ func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 		if !native && rt == r.sr {
 			continue
 		}
-		if value(rt.Runtime) != "gce-vm" || rt.VMInstance["ownerUid"] != r.uid || rt.VMInstance["builderSlug"] != r.slug || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil || rt.VMHome["returnOperationId"] != nil || rt.VMHome["parkRequestedAt"] != nil {
+		blocked := vmhealth.BootRecoveryBlocked(rt)
+		if rt == r.dr {
+			blocked = r.candidateRecoveryBlocked(rt)
+		}
+		if value(rt.Runtime) != "gce-vm" || rt.VMInstance["ownerUid"] != r.uid || rt.VMInstance["builderSlug"] != r.slug || blocked || rt.VMStopOnPark != nil || rt.VMHome["returnOperationId"] != nil || rt.VMHome["parkRequestedAt"] != nil {
 			return fmt.Errorf("%w (guest custody)", errRebuildOwner)
 		}
 	}
@@ -516,7 +527,11 @@ func (r *rebuildRun) proof(ctx context.Context, stopping bool) (map[string]any, 
 			return nil, err
 		}
 		if name == "target" || r.op.SourceRuntimeRecovery == nil {
-			if !currentOwnerVM(*root, rt, vm) || !net.ParseIP(vm.InternalIP).IsPrivate() || rt.Lifecycle != "serving" && !(name == "target" && r.op.CutoverCommittedAt == nil && rt.Lifecycle == "provisioning") {
+			okVM := currentOwnerVM(*root, rt, vm)
+			if name == "target" {
+				okVM = !r.candidateRecoveryBlocked(rt) && currentOwnerVMIdentity(*root, rt, vm)
+			}
+			if !okVM || !net.ParseIP(vm.InternalIP).IsPrivate() || rt.Lifecycle != "serving" && !(name == "target" && r.op.CutoverCommittedAt == nil && rt.Lifecycle == "provisioning") {
 				return nil, errRebuildOwner
 			}
 		} else if vm.Status != "TERMINATED" && (!stopping || vm.Status != "RUNNING") {

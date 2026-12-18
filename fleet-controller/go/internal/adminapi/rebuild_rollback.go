@@ -83,7 +83,11 @@ func (s *RollbackScope) guest(ctx context.Context, tx *platformstate.Store, role
 	if c := s.Recreated(); role == "source" && c != nil {
 		guest = map[string]any{"instanceId": c["instanceId"], "instanceName": c["instanceName"], "zone": c["zone"]}
 	}
-	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != u.UID || rt.VMInstance["builderSlug"] != *u.Slug || !numericDiskID.MatchString(asString(rt.VM["instanceId"])) || saved["instanceId"] != s.Op.Input[role+"InstanceId"] || rt.VM["instanceId"] != guest["instanceId"] || rt.VM["instanceName"] != guest["instanceName"] || rt.VM["zone"] != guest["zone"] {
+	recoveryBlocked := vmhealth.BootRecoveryBlocked(rt)
+	if role == "target" {
+		recoveryBlocked = vmhealth.HeldCandidateBootRecoveryBlocked(rt)
+	}
+	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease || recoveryBlocked || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != u.UID || rt.VMInstance["builderSlug"] != *u.Slug || !numericDiskID.MatchString(asString(rt.VM["instanceId"])) || saved["instanceId"] != s.Op.Input[role+"InstanceId"] || rt.VM["instanceId"] != guest["instanceId"] || rt.VM["instanceName"] != guest["instanceName"] || rt.VM["zone"] != guest["zone"] {
 		return out, invalid
 	}
 	rel, err := tx.Gateways.GetRelease(ctx, id, root.DesiredRelease)

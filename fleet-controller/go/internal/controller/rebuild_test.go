@@ -21,6 +21,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 func testRebuild(t *testing.T, d *deploymentReconciler, payload map[string]any, checks []any) {
@@ -292,7 +293,15 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		t.Fatal("admitted a destination with active effects")
 	}
 	report["openclawProcess"] = map[string]any{"state": "held", "migrationId": nil}
-	check(db.FleetRegistry.Patch(ctx, candidate, map[string]any{"heartbeat": report}, nil))
+	patch := map[string]any{"heartbeat": report}
+	if mode == "native" || mode == "rollback" {
+		patch["vmBootRecovery"] = map[string]any{
+			"instanceId": vmID, "bundleVersion": "unavailable", "ready": false,
+			"observedAt": at.UnixMilli(), "retainedPoints": 1,
+			"currentPointId": "boot-" + strings.Repeat("a", 32), "freeBytes": int64(49 << 30),
+		}
+	}
+	check(db.FleetRegistry.Patch(ctx, candidate, patch, nil))
 	check(observe())
 	check(observe())
 	root, err := db.Gateways.GetRoot(ctx, candidate)
@@ -591,6 +600,13 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	}
 	if journal.Status != "succeeded" || owner.Gateway.GatewayID != candidate || owner.Home.HomeDisk["id"] != home || owner.Fences.ComputerRecovery != nil || owner.Fences.RestoreFence != nil || owner.ActivationLease["targetGatewayId"] != candidate || journal.Output["heldSchedules"] != held {
 		t.Fatalf("cutover incomplete %+v %+v", owner.Gateway, journal.Output)
+	}
+	if mode == "native" {
+		finalCand, e := db.FleetRegistry.Get(ctx, candidate)
+		check(e)
+		if !vmhealth.BootRecoveryBlocked(finalCand) || !vmhealth.PromotedCandidateBootRecoveryBlocked(finalCand, journal) {
+			t.Fatal("stale unavailable sample must stay blocked after completion")
+		}
 	}
 	assertStepSequence(t, journal.Steps, []struct{ name, status string }{
 		{"reserve-target", "done"},
