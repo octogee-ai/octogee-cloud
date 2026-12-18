@@ -77,6 +77,29 @@ func (r *rollbackRun) stopped(ctx context.Context) error {
 	}
 	return r.current(ctx)
 }
+func rollbackStepName(phase string) string {
+	switch phase {
+	case "armed":
+		return "exclude-target"
+	case "target-excluded":
+		return "resume-source-scheduler"
+	case "scheduler-resumed":
+		return "resume-source-ingress"
+	case "ingress-resumed":
+		return "verify-source"
+	default:
+		return ""
+	}
+}
+
+func rollbackTransitionSteps(existing []any, fromPhase, toPhase string, at int64) []any {
+	prevName := rollbackStepName(fromPhase)
+	if toPhase == "complete" {
+		return stepTransition(existing, prevName, "", false, true, true, at)
+	}
+	return stepTransition(existing, prevName, rollbackStepName(toPhase), false, false, false, at)
+}
+
 func (r *rollbackRun) advance(ctx context.Context, tx *platformstate.Store, phase string) error {
 	now := r.d.now().UnixMilli()
 	receipt := maps.Clone(r.Receipt)
@@ -84,6 +107,9 @@ func (r *rollbackRun) advance(ctx context.Context, tx *platformstate.Store, phas
 	recovery := maps.Clone(r.Op.SourceRuntimeRecovery)
 	recovery["parkedRollback"] = receipt
 	patch := map[string]any{"sourceRuntimeRecovery": recovery, "lastProgressAt": now}
+	if steps := rollbackTransitionSteps(r.Op.Steps, r.Phase, phase, now); steps != nil {
+		patch["steps"] = steps
+	}
 	if phase == "target-excluded" {
 		receipt["targetExclusion"] = map[string]any{"instanceId": r.Target.Runtime.VM["instanceId"], "bootDiskId": r.Disks["targetBootDiskId"], "homeDiskId": r.Disks["targetHomeDiskId"], "status": "TERMINATED", "observedAt": now}
 	} else if phase == "complete" {
@@ -237,7 +263,11 @@ func (d *deploymentReconciler) rollbackRebuild(ctx context.Context, op platforms
 	if op.Status == "pending" {
 		return r.tx(ctx, func(tx *platformstate.Store) error {
 			now := d.now().UnixMilli()
-			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "running", "startedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear}, opFence(op))
+			patch := map[string]any{"status": "running", "startedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear}
+			if steps := rebuildResumeSteps(r.Op.Steps, rollbackStepName(r.Phase), now); steps != nil {
+				patch["steps"] = steps
+			}
+			return tx.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
 		})
 	}
 	if err := r.current(ctx); err != nil {

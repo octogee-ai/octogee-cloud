@@ -81,14 +81,32 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 	}
 	mounted = true
 	check(d.compensateAutomatic(ctx, read()))
+	assertStepSequence(t, read().Steps, []struct{ name, status string }{
+		{"quiesce-source", "failed"},
+		{"resume-source-scheduler", "running"},
+	})
 	check(d.durableRebuildStep(ctx, read()))
+	assertStepSequence(t, read().Steps, []struct{ name, status string }{
+		{"quiesce-source", "failed"},
+		{"resume-source-scheduler", "done"},
+		{"resume-source-ingress", "running"},
+	})
 	mounted = false
 	if d.advanceOperation(ctx, read()) == nil {
 		t.Fatal("resumed after losing owner")
 	}
+	assertStepSequence(t, read().Steps, []struct{ name, status string }{
+		{"quiesce-source", "failed"},
+		{"resume-source-scheduler", "done"},
+		{"resume-source-ingress", "running"},
+	})
 	mounted = true
 	check(d.advanceOperation(ctx, read()))
 	current := read()
+	assertStepSequence(t, current.Steps, []struct{ name, status string }{
+		{"resume-source-scheduler", "done"},
+		{"resume-source-ingress", "done"},
+	})
 	a, e := db.Gateways.GetAssignment(ctx, from, uid)
 	check(e)
 	u, e := db.Users.Get(ctx, uid)

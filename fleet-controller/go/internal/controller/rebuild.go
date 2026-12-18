@@ -255,7 +255,21 @@ func (r *rebuildRun) patch(ctx context.Context, tx *platformstate.Store, phase s
 	if fields == nil {
 		fields = map[string]any{}
 	}
-	fields["lastProgressAt"] = r.d.now().UnixMilli()
+	now := r.d.now().UnixMilli()
+	fields["lastProgressAt"] = now
+	if _, hasSteps := fields["steps"]; !hasSteps {
+		stepAt := now
+		if v, ok := fields["completedAt"].(int64); ok {
+			stepAt = v
+		} else if v, ok := fields["cutoverCommittedAt"].(int64); ok {
+			stepAt = v
+		} else if v, ok := fields["startedAt"].(int64); ok && phase == "reserving" {
+			stepAt = v
+		}
+		if steps := rebuildTransitionSteps(r.op, r.phase, phase, r.automatic, stepAt); steps != nil {
+			fields["steps"] = steps
+		}
+	}
 	out := map[string]any{"rebuildVersion": "1", "phase": phase}
 	if r.automatic {
 		delete(out, "rebuildVersion")
@@ -273,6 +287,157 @@ func (r *rebuildRun) patch(ctx context.Context, tx *platformstate.Store, phase s
 	fields["output"] = out
 	return tx.Journal.PatchOperation(ctx, r.id, fields, opFence(*r.op))
 }
+func rebuildStepName(phase string, automatic bool) string {
+	switch phase {
+	case "reserving", "dispatched":
+		return "reserve-target"
+	case "releasing":
+		return "release-target"
+	case "quiescing":
+		return "quiesce-source"
+	case "declined":
+		return "resume-source"
+	case "saved":
+		if automatic {
+			return "preflight-target"
+		}
+		return "exclude-source"
+	case "prepared":
+		return "prepare-source-exclusion"
+	case "excluding":
+		return "exclude-source"
+	case "excluded":
+		return "stage-target-restore"
+	case "holding":
+		return "restore-target"
+	case "restored":
+		return "stage-scheduler"
+	case "staged":
+		return "cutover-firestore"
+	case "acknowledged":
+		if automatic {
+			return "activate-target"
+		}
+		return "activate-scheduler"
+	case "activated":
+		if automatic {
+			return "activate-scheduler"
+		}
+		return "activate-target"
+	case "serving":
+		return "restore-durable-schedule-declarations"
+	case "resume-source-scheduler":
+		return "resume-source-scheduler"
+	case "resume-source-ingress":
+		return "resume-source-ingress"
+	default:
+		return ""
+	}
+}
+
+func cloneOperationSteps(existing []any) []any {
+	steps := make([]any, 0, len(existing)+1)
+	for _, raw := range existing {
+		if m, ok := raw.(map[string]any); ok {
+			steps = append(steps, maps.Clone(m))
+		} else {
+			steps = append(steps, raw)
+		}
+	}
+	return steps
+}
+
+func closeRunningStep(steps []any, status string, at int64) bool {
+	if len(steps) == 0 {
+		return false
+	}
+	last, _ := steps[len(steps)-1].(map[string]any)
+	if last == nil || last["status"] != "running" {
+		return false
+	}
+	last["status"] = status
+	if last["startedAt"] == nil {
+		last["startedAt"] = at
+	}
+	last["completedAt"] = at
+	return true
+}
+
+func closeRunningRebuildStep(existing []any, status string, at int64) []any {
+	steps := cloneOperationSteps(existing)
+	if !closeRunningStep(steps, status, at) {
+		return nil
+	}
+	return steps
+}
+
+func rebuildResumeSteps(existing []any, nextName string, at int64) []any {
+	if nextName == "" {
+		return nil
+	}
+	steps := cloneOperationSteps(existing)
+	if len(steps) > 0 {
+		if last, _ := steps[len(steps)-1].(map[string]any); last != nil && last["name"] == nextName && last["status"] == "running" {
+			return nil
+		}
+		closeRunningStep(steps, "failed", at)
+	}
+	return append(steps, map[string]any{"name": nextName, "status": "running", "startedAt": at})
+}
+
+func stepTransition(existing []any, prevName, nextName string, failPrev, terminal, terminalDone bool, at int64) []any {
+	steps := cloneOperationSteps(existing)
+	prevStatus := "done"
+	if failPrev {
+		prevStatus = "failed"
+	}
+	if terminal {
+		status := prevStatus
+		if terminalDone {
+			status = "done"
+		}
+		if closeRunningStep(steps, status, at) {
+			return steps
+		}
+		if prevName == "" {
+			return nil
+		}
+		return append(steps, map[string]any{"name": prevName, "status": status, "startedAt": at, "completedAt": at})
+	}
+	if nextName == "" {
+		return nil
+	}
+	if len(steps) > 0 {
+		if last, _ := steps[len(steps)-1].(map[string]any); last != nil && last["name"] == nextName && last["status"] == "running" {
+			return nil
+		}
+		closeRunningStep(steps, prevStatus, at)
+	} else if prevName != "" {
+		steps = append(steps, map[string]any{"name": prevName, "status": prevStatus, "startedAt": at, "completedAt": at})
+	}
+	return append(steps, map[string]any{"name": nextName, "status": "running", "startedAt": at})
+}
+
+func rebuildTransitionSteps(op *platformstate.OperationRecord, fromPhase, toPhase string, automatic bool, at int64) []any {
+	var existing []any
+	if op != nil {
+		existing = op.Steps
+	}
+	prevName := rebuildStepName(fromPhase, automatic)
+	if toPhase == "complete" {
+		return stepTransition(existing, prevName, "", false, true, true, at)
+	}
+	if toPhase == "failed" {
+		if fromPhase == "" {
+			prevName = "initialized"
+		}
+		terminalDone := fromPhase == "releasing" || fromPhase == "declined"
+		return stepTransition(existing, prevName, "", !terminalDone, true, terminalDone, at)
+	}
+	failPrev := toPhase == "releasing" || toPhase == "declined" || toPhase == "resume-source-scheduler"
+	return stepTransition(existing, prevName, rebuildStepName(toPhase, automatic), failPrev, false, false, at)
+}
+
 func (r *rebuildRun) plan(ctx context.Context, tx *platformstate.Store, snapshot map[string]any) (*adminapi.RebuildPlan, error) {
 	u := *r.u
 	revision := textField(r.approval, "configRevision")

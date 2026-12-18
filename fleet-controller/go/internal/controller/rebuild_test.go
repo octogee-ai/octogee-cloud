@@ -566,6 +566,12 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			t.Fatal("source custody lost early")
 		}
 	}
+	assertStepSequence(t, journal.Steps, []struct{ name, status string }{
+		{"reserve-target", "done"},
+		{"quiesce-source", "done"},
+		{"exclude-source", "done"},
+		{"restore-target", "running"},
+	})
 	if err := d.advanceOperation(ctx, *journal); err != nil {
 		t.Fatalf("complete rebuild in single tick: %v", err)
 	}
@@ -586,6 +592,17 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	if journal.Status != "succeeded" || owner.Gateway.GatewayID != candidate || owner.Home.HomeDisk["id"] != home || owner.Fences.ComputerRecovery != nil || owner.Fences.RestoreFence != nil || owner.ActivationLease["targetGatewayId"] != candidate || journal.Output["heldSchedules"] != held {
 		t.Fatalf("cutover incomplete %+v %+v", owner.Gateway, journal.Output)
 	}
+	assertStepSequence(t, journal.Steps, []struct{ name, status string }{
+		{"reserve-target", "done"},
+		{"quiesce-source", "done"},
+		{"exclude-source", "done"},
+		{"restore-target", "done"},
+		{"stage-scheduler", "done"},
+		{"cutover-firestore", "done"},
+		{"activate-scheduler", "done"},
+		{"activate-target", "done"},
+		{"restore-durable-schedule-declarations", "done"},
+	})
 	if shared {
 		return
 	}
