@@ -7,9 +7,8 @@ We have not tested the complete fleet workflow on a stock OpenClaw release.
 
 ## Which build does the fleet use?
 
-The [December 12 assessment](../gateway/openclaw-tarball/README.md#december-12-refresh)
-records the [upstream snapshot](https://github.com/openclaw/openclaw/commit/306570797641bc6fcd8a16cc69826e9f821b7559)
-and [overlay commit](https://github.com/ceckert/openclaw/commit/60447d2c5018df0e9949fe59f0544570e6f0bbb3).
+The [latest refresh](../gateway/openclaw-tarball/README.md#current-gateway-overlay)
+records the frozen upstream and signed overlay commits for each package pair.
 The [package pin](../gateway/openclaw-tarball/current.json) gives the release
 tag and SHA-256 hashes for OpenClaw and its Mattermost plugin.
 
@@ -17,6 +16,9 @@ tag and SHA-256 hashes for OpenClaw and its Mattermost plugin.
 
 | Operation | What the overlay adds | When we can remove it |
 | --- | --- | --- |
+| Prepare an agent database at startup | [#226726](https://github.com/openclaw/openclaw/pull/226726) retries once when a valid file appears between an unclaimed absence observation and the worker open. Explicit creation witnesses still fence competing writers. | Native preparation accepts the valid concurrent file, refuses foreign bytes and preserves existing creation claims and owner boundaries. |
+| Reload plugins across agent workspaces | [#226727](https://github.com/openclaw/openclaw/pull/226727) shares matching inventories within an uncaptured reader pass and reuses resolved regular parent paths. Captured configs keep their generation cache. | Upstream removes the repeated index and path work while preserving workspace selection, changed manifests, symlink handling and Doctor fleet reuse. |
+| Select an OpenShell workspace and image | Keep per-agent placement settings and the original placement metadata for later sandbox operations. | Upstream supports equivalent overrides, isolated workspaces and persisted placement. |
 | Move an agent | Preserve PostgreSQL identity and history, release detached database handles and allow a return to the previous gateway. | Upstream transfer passes the same move, return and rollback checks. |
 | Retire an agent | Block retirement while replies are pending and prevent new deliveries during cleanup. | Upstream deletion protects the same queue and preserves delivery receipts. |
 | Transfer schedules | Hold jobs during transfer, activate them on the destination and restore them on rollback. | Upstream migration supports the same handoff and recovery across both storage engines. |
