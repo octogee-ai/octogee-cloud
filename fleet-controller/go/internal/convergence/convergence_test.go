@@ -2,6 +2,7 @@ package convergence
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -232,5 +233,149 @@ func TestDeploymentIntentFingerprintIncludesOpenShellWhenSet(t *testing.T) {
 	opts.OpenShell = nil
 	if restored := GatewayDeploymentIntentFingerprint(opts); restored != baseline {
 		t.Fatalf("clearing OpenShell must restore exact baseline fingerprint: got %s want %s", restored, baseline)
+	}
+}
+
+func TestRequiresSurgeUserMigration(t *testing.T) {
+	cases := []struct {
+		name string
+		gw   platformstate.GatewayRoot
+		want bool
+	}{
+		{"running replace", platformstate.GatewayRoot{DesiredStatus: "running", LiveRelease: intPtr(1), DesiredRelease: 2}, true},
+		{"draining replace", platformstate.GatewayRoot{DesiredStatus: "draining", LiveRelease: intPtr(1), DesiredRelease: 2}, true},
+		{"first realization", platformstate.GatewayRoot{DesiredStatus: "running", LiveRelease: nil, DesiredRelease: 1}, false},
+		{"same release", platformstate.GatewayRoot{DesiredStatus: "running", LiveRelease: intPtr(2), DesiredRelease: 2}, false},
+		{"paused replace", platformstate.GatewayRoot{DesiredStatus: "paused", LiveRelease: intPtr(1), DesiredRelease: 2}, false},
+	}
+	for _, tc := range cases {
+		if got := RequiresSurgeUserMigration(tc.gw); got != tc.want {
+			t.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestOrderGatewaysForConvergence(t *testing.T) {
+	input := []platformstate.GatewayRoot{
+		{GatewayID: "zeta", GatewayClass: "shared"},
+		{GatewayID: "beta", GatewayClass: "isolated"},
+		{GatewayID: "alpha", GatewayClass: "isolated"},
+	}
+	ordered := OrderGatewaysForConvergence(input)
+	ids := []string{ordered[0].GatewayID, ordered[1].GatewayID, ordered[2].GatewayID}
+	if !slices.Equal(ids, []string{"alpha", "beta", "zeta"}) {
+		t.Fatalf("unexpected order: %v", ids)
+	}
+	if input[0].GatewayID != "zeta" {
+		t.Fatalf("input slice mutated: %v", input[0].GatewayID)
+	}
+}
+
+func TestGatewayImageForAndProfileResolution(t *testing.T) {
+	payload := ReleasePayload{
+		ImageRepository: "reg/octogee-gateway",
+		ImageTag:        "std-tag",
+		ProfileImages: map[string]GatewayImage{
+			"isolated": {ImageRepository: "reg/octogee-gateway-builder", ImageTag: "iso-tag"},
+		},
+	}
+	stdImg, err := GatewayImageFor(platformstate.GatewayRoot{GatewayID: "shared-1", GatewayClass: "shared"}, payload)
+	if err != nil || stdImg.ImageRepository != "reg/octogee-gateway" || stdImg.ImageTag != "std-tag" {
+		t.Fatalf("unexpected standard image: %+v err=%v", stdImg, err)
+	}
+	for _, gw := range []platformstate.GatewayRoot{
+		{GatewayID: "iso-1", GatewayClass: "shared", ImageProfile: "isolated"},
+		{GatewayID: "iso-2", GatewayClass: "shared", Profile: strPtr("isolated")},
+		{GatewayID: "iso-3", GatewayClass: "isolated"},
+	} {
+		isoImg, err := GatewayImageFor(gw, payload)
+		if err != nil || isoImg.ImageRepository != "reg/octogee-gateway-builder" || isoImg.ImageTag != "iso-tag" {
+			t.Fatalf("%s: unexpected isolated image: %+v err=%v", gw.GatewayID, isoImg, err)
+		}
+		if _, err := GatewayImageFor(gw, ReleasePayload{ImageRepository: "reg/octogee-gateway", ImageTag: "std-tag"}); err == nil {
+			t.Fatalf("%s: expected error when isolated profile image is missing", gw.GatewayID)
+		}
+	}
+}
+
+func TestSupersedingGatewayImageTag(t *testing.T) {
+	desired := GatewayImage{ImageRepository: "reg/gw", ImageTag: "v2"}
+	pendingSame := &ReleasePayload{ImageRepository: "reg/gw", ImageTag: "v2"}
+	pendingNext := &ReleasePayload{ImageRepository: "reg/gw", ImageTag: "v3"}
+	gwQueued := platformstate.GatewayRoot{GatewayID: "shared-1", GatewayClass: "shared", DesiredRelease: 2, LatestRelease: 3}
+	gwCurrent := platformstate.GatewayRoot{GatewayID: "shared-1", GatewayClass: "shared", DesiredRelease: 2, LatestRelease: 2}
+
+	if tag := SupersedingGatewayImageTag(gwCurrent, desired, pendingNext, nil); tag != "" {
+		t.Fatalf("expected empty tag when LatestRelease == DesiredRelease, got %q", tag)
+	}
+	if tag := SupersedingGatewayImageTag(gwQueued, desired, pendingSame, nil); tag != "" {
+		t.Fatalf("expected empty tag when pending matches desired, got %q", tag)
+	}
+	if tag := SupersedingGatewayImageTag(gwQueued, desired, pendingNext, &GatewayImage{ImageRepository: "reg/gw", ImageTag: "v3"}); tag != "" {
+		t.Fatalf("expected empty tag when pending already observed, got %q", tag)
+	}
+	if tag := SupersedingGatewayImageTag(gwQueued, desired, pendingNext, &GatewayImage{ImageRepository: "reg/gw", ImageTag: "v1"}); tag != "v3" {
+		t.Fatalf("expected v3 superseding tag, got %q", tag)
+	}
+}
+
+func TestDiffInstancesAndRollHelpers(t *testing.T) {
+	desired := map[string]helm.HelmInstance{
+		"beta":  {GatewayID: "beta", Image: helm.ImageSpec{Repository: "reg/gw", Tag: "v2"}, Replicas: intPtr(1)},
+		"alpha": {GatewayID: "alpha", Image: helm.ImageSpec{Repository: "reg/gw", Tag: "v1"}, Replicas: intPtr(1)},
+		"same":  {GatewayID: "same", Image: helm.ImageSpec{Repository: "reg/gw", Tag: "v1"}, Replicas: intPtr(1)},
+	}
+	current := map[string]helm.HelmInstance{
+		"beta":  {GatewayID: "beta", Image: helm.ImageSpec{Repository: "reg/gw", Tag: "v1"}, Replicas: intPtr(1)},
+		"same":  {GatewayID: "same", Image: helm.ImageSpec{Repository: "reg/gw", Tag: "v1"}, Replicas: intPtr(1)},
+		"gamma": {GatewayID: "gamma", Image: helm.ImageSpec{Repository: "reg/gw", Tag: "v1"}, Replicas: intPtr(1)},
+	}
+	diff := DiffInstancesMap(desired, current)
+	if !slices.Equal(diff.Upserts, []string{"alpha", "beta"}) || !slices.Equal(diff.Deletes, []string{"gamma"}) {
+		t.Fatalf("unexpected diff: %+v", diff)
+	}
+	if !IsImageRoll(desired["beta"], current["beta"]) || IsImageRoll(desired["same"], current["same"]) {
+		t.Fatal("unexpected IsImageRoll verdict")
+	}
+	base := helm.HelmInstance{GatewayID: "g1", Image: helm.ImageSpec{Repository: "reg/gw", Tag: "v1"}}
+	rep1 := helm.HelmInstance{GatewayID: "g1", Image: helm.ImageSpec{Repository: "reg/gw", Tag: "v1"}, Replicas: intPtr(1)}
+	rep0 := helm.HelmInstance{GatewayID: "g1", Image: helm.ImageSpec{Repository: "reg/gw", Tag: "v1"}, Replicas: intPtr(0)}
+	if IsReplicasOnlyUpdate(rep1, base) {
+		t.Fatal("nil and 1 replicas must be treated as equal")
+	}
+	if !IsReplicasOnlyUpdate(rep0, rep1) {
+		t.Fatal("expected replicas 1 -> 0 to be replicas-only update")
+	}
+	if IsReplicasOnlyUpdate(desired["beta"], current["beta"]) {
+		t.Fatal("image change must not be replicas-only update")
+	}
+	opts := helm.UpsertInstanceOpts{GatewayID: "g1", ImageRepository: "reg/gw", ImageTag: "v1", DeploymentIntentFingerprint: "stale"}
+	if got := DeploymentIntentFingerprintForComparison(opts, "obs"); got == "stale" || got == "" {
+		t.Fatalf("expected recomputed fingerprint when provided value does not match struct, got %q", got)
+	}
+	if got := DeploymentIntentFingerprintForComparison(opts, ""); got != "stale" {
+		t.Fatalf("expected explicit fingerprint preserved when observed is empty, got %q", got)
+	}
+}
+
+func TestPlanGatewayConvergenceDrainingAndChartDrift(t *testing.T) {
+	artifact := &ReleasePayload{ImageRepository: "reg/gw", ImageTag: "sha-v2"}
+	draining := platformstate.GatewayRoot{
+		GatewayID: "shared-1", GatewayClass: "shared", DesiredStatus: "draining", DesiredRelease: 2, LiveRelease: intPtr(1),
+	}
+	act, err := PlanGatewayConvergence(GatewayConvergencePlanInput{
+		Gateway: draining, Artifact: artifact,
+		Helm: &ObservedHelmInstance{ImageRepository: "reg/gw", ImageTag: "sha-v2", Replicas: intPtr(1)}, DeploymentReady: true,
+	})
+	if err != nil || act.Kind != ActionMarkLive {
+		t.Fatalf("expected draining ready release to mark live, got %+v err=%v", act, err)
+	}
+
+	act, err = PlanGatewayConvergence(GatewayConvergencePlanInput{
+		Gateway: draining, Artifact: artifact, DesiredChartFingerprint: "chart-v2",
+		Helm: &ObservedHelmInstance{ImageRepository: "reg/gw", ImageTag: "sha-v1", Replicas: intPtr(1), ChartFingerprint: "chart-v1"},
+	})
+	if err != nil || act.Kind != ActionUpsert || act.Replicas != 1 {
+		t.Fatalf("expected journaled release to authorize chart drift, got %+v err=%v", act, err)
 	}
 }
