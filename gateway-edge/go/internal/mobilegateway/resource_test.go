@@ -381,3 +381,48 @@ func TestResourceGivesUpOnAStalledUpload(t *testing.T) {
 		t.Fatal("stalled upload kept its request open")
 	}
 }
+
+func TestResourceRespectsConfiguredTrustHops(t *testing.T) {
+	const xff = "198.51.100.1, 198.51.100.2, 198.51.100.3"
+	for _, tc := range []struct {
+		name      string
+		trustHops int
+		envHops   string
+		wantXFF   string
+	}{
+		{name: "trust 1 hop", trustHops: 1, wantXFF: "198.51.100.3"},
+		{name: "trust 3 hops", trustHops: 3, wantXFF: "198.51.100.1"},
+		{name: "default 2 hops", trustHops: 0, wantXFF: "198.51.100.2"},
+		{name: "trust 0 hops from env", trustHops: 0, envHops: "0", wantXFF: "203.0.113.9"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newResourceFixture(t)
+			if tc.envHops != "" {
+				f.env["OCTOGEE_TRUST_PROXY_HOPS"] = tc.envHops
+			}
+			f.handler = NewResourceHandler(ResourceOptions{
+				GatewayID: "walter",
+				Getenv:    func(k string) string { return f.env[k] },
+				Broker:    f.broker,
+				RPC: func(_ context.Context, method string, _ map[string]any) (json.RawMessage, error) {
+					if method != "device.pair.list" {
+						return nil, errors.New("unexpected " + method)
+					}
+					return json.Marshal(map[string]any{"paired": []any{f.paired}})
+				},
+				TrustHops: tc.trustHops,
+			})
+			rec := f.do(http.MethodGet, mobileBase+"/chat", operatorToken, "X-Forwarded-For", xff)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status %d %s", rec.Code, rec.Body)
+			}
+			calls := f.calls()
+			if len(calls) != 1 {
+				t.Fatalf("upstream calls = %d, want 1", len(calls))
+			}
+			if got := calls[0].header.Get("X-Forwarded-For"); got != tc.wantXFF {
+				t.Fatalf("upstream X-Forwarded-For = %q, want %q", got, tc.wantXFF)
+			}
+		})
+	}
+}

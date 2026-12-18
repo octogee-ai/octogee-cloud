@@ -428,7 +428,13 @@ func (c *Conn) WritePong(data []byte) error {
 }
 
 func isReservedWireCloseCode(code uint16) bool {
-	return code < 1000 || code == 1004 || code == CloseNoStatusReceived || code == CloseAbnormalClosure || code == 1015
+	return code < 1000 ||
+		code == 1004 ||
+		code == CloseNoStatusReceived ||
+		code == CloseAbnormalClosure ||
+		code == 1015 ||
+		(code >= 1016 && code <= 2999) ||
+		code >= 5000
 }
 
 func (c *Conn) WriteClose(code uint16, reason string) error {
@@ -567,10 +573,20 @@ func (c *Conn) ReadMessage() (Opcode, []byte, error) {
 		case OpcodePong:
 			continue
 		case OpcodeClose:
+			if len(payload) == 1 {
+				_ = c.WriteClose(CloseProtocolError, "invalid close frame")
+				c.markClosed(CloseProtocolError, "invalid close frame")
+				return 0, nil, ErrProtocol
+			}
 			code := CloseNoStatusReceived
 			reason := ""
 			if len(payload) >= 2 {
 				code = binary.BigEndian.Uint16(payload[:2])
+				if isReservedWireCloseCode(code) {
+					_ = c.WriteClose(CloseProtocolError, "invalid close code")
+					c.markClosed(CloseProtocolError, "invalid close code")
+					return 0, nil, ErrProtocol
+				}
 				reason = string(payload[2:])
 			}
 			_ = c.WriteClose(code, reason)

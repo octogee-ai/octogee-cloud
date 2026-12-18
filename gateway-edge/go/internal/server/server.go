@@ -250,6 +250,7 @@ func New(cfg Config) (*Server, error) {
 			Metrics:          edgeMetrics,
 			Logger:           logger,
 			Getenv:           getenv,
+			TrustHops:        trustHops,
 		})
 		if err != nil {
 			return nil, err
@@ -727,6 +728,7 @@ func New(cfg Config) (*Server, error) {
 		Broker:      mobileBroker,
 		RPC:         mobileRPC,
 		Log:         func(message string, fields map[string]any) { logger.Warn(message, fields) },
+		TrustHops:   trustHops,
 	})
 	if controlSurface != nil {
 		mobilegateway.AttachSocket(wsRouter, mobilegateway.SocketOptions{
