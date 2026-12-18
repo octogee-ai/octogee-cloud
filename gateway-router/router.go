@@ -255,6 +255,8 @@ type RouterOptions struct {
 	UpstreamConnectTimeout time.Duration
 	UpstreamIdleTimeout    time.Duration
 	DialContext            func(ctx context.Context, network, addr string) (net.Conn, error)
+	AllowedOrigins         []string
+	AllowLocalOrigins      bool
 }
 
 type Router struct {
@@ -265,6 +267,8 @@ type Router struct {
 	idleTimeout            time.Duration
 	dialContext            func(ctx context.Context, network, addr string) (net.Conn, error)
 	transport              *http.Transport
+	allowedOrigins         map[string]struct{}
+	allowLocalOrigins      bool
 }
 
 type idleTimeoutConn struct {
@@ -304,6 +308,16 @@ func NewRouter(opts RouterOptions) *Router {
 		logFn = func(string, map[string]any) {}
 	}
 
+	var allowedOrigins map[string]struct{}
+	if len(opts.AllowedOrigins) > 0 {
+		allowedOrigins = make(map[string]struct{}, len(opts.AllowedOrigins))
+		for _, o := range opts.AllowedOrigins {
+			if trimmed := strings.TrimSpace(o); trimmed != "" {
+				allowedOrigins[trimmed] = struct{}{}
+			}
+		}
+	}
+
 	r := &Router{
 		namespace:              opts.Namespace,
 		targetOriginForGateway: opts.TargetOriginForGateway,
@@ -311,6 +325,8 @@ func NewRouter(opts RouterOptions) *Router {
 		connectTimeout:         connectTimeout,
 		idleTimeout:            idleTimeout,
 		dialContext:            baseDial,
+		allowedOrigins:         allowedOrigins,
+		allowLocalOrigins:      opts.AllowLocalOrigins,
 	}
 
 	r.transport = &http.Transport{
@@ -433,6 +449,7 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	pathname, _ := splitRawTarget(rawURL)
 	if pathname == "/health" {
+		rt.writeCORSHeaders(w, r)
 		writeJSON(w, http.StatusOK, struct {
 			Status  string `json:"status"`
 			Service string `json:"service"`
@@ -440,20 +457,31 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if isCORSPreflight(r) && rt.hasCORS() {
+		if !rt.writeCORSHeaders(w, r) {
+			ensureVaryOrigin(w)
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
 	target, ok := ResolveGatewaySurfaceTarget(rawURL, rt.namespace, rt.targetOriginForGateway)
 	if !ok {
+		rt.writeCORSHeaders(w, r)
 		writeJSON(w, http.StatusNotFound, struct {
 			Error string `json:"error"`
 		}{Error: "gateway route not found"})
 		return
 	}
 	if target.InvalidRevision {
+		rt.writeCORSHeaders(w, r)
 		writeJSON(w, http.StatusBadRequest, struct {
 			Error string `json:"error"`
 		}{Error: "invalid_revision"})
 		return
 	}
 	if target.Revision != nil {
+		rt.writeCORSHeaders(w, r)
 		writeJSON(w, http.StatusNotFound, struct {
 			Error             string  `json:"error"`
 			GatewayID         string  `json:"gatewayId"`
@@ -514,7 +542,7 @@ func (rt *Router) proxyHTTP(w http.ResponseWriter, r *http.Request, target Gatew
 			"reason":    "gateway_unreachable",
 			"error":     err.Error(),
 		})
-		rt.writeUpstreamUnavailable(w, target, "gateway_unreachable")
+		rt.writeUpstreamUnavailable(w, r, target, "gateway_unreachable")
 		return
 	}
 
@@ -527,7 +555,7 @@ func (rt *Router) proxyHTTP(w http.ResponseWriter, r *http.Request, target Gatew
 			"reason":    "gateway_unreachable",
 			"error":     err.Error(),
 		})
-		rt.writeUpstreamUnavailable(w, target, "gateway_unreachable")
+		rt.writeUpstreamUnavailable(w, r, target, "gateway_unreachable")
 		return
 	}
 	outReq.ContentLength = r.ContentLength
@@ -550,12 +578,15 @@ func (rt *Router) proxyHTTP(w http.ResponseWriter, r *http.Request, target Gatew
 			"reason":    reason,
 			"error":     err.Error(),
 		})
-		rt.writeUpstreamUnavailable(w, target, reason)
+		rt.writeUpstreamUnavailable(w, r, target, reason)
 		return
 	}
 	defer resp.Body.Close()
 
 	copyFilteredHeaders(w.Header(), resp.Header)
+	if resp.StatusCode >= http.StatusInternalServerError && w.Header().Get("Access-Control-Allow-Origin") == "" {
+		rt.writeCORSHeaders(w, r)
+	}
 	w.WriteHeader(resp.StatusCode)
 
 	rc := http.NewResponseController(w)
@@ -587,7 +618,8 @@ func (rt *Router) proxyHTTP(w http.ResponseWriter, r *http.Request, target Gatew
 	}
 }
 
-func (rt *Router) writeUpstreamUnavailable(w http.ResponseWriter, target GatewaySurfaceTarget, reason string) {
+func (rt *Router) writeUpstreamUnavailable(w http.ResponseWriter, r *http.Request, target GatewaySurfaceTarget, reason string) {
+	rt.writeCORSHeaders(w, r)
 	writeJSON(w, http.StatusBadGateway, struct {
 		Error     string `json:"error"`
 		Reason    string `json:"reason"`

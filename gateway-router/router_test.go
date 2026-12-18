@@ -1327,3 +1327,297 @@ func TestRouterRetiresPooledUpstreamConnectionsBeforeTheEdgeIdleClose(t *testing
 		t.Fatalf("POST after the edge keep-alive = %d, want 200: the router reused a connection the edge had closed", code)
 	}
 }
+
+func TestRouterAnswersCORSPreflightWithoutDialingUpstream(t *testing.T) {
+	netSim := newPipeNetwork(t)
+	dialed := false
+	router := NewRouter(RouterOptions{
+		Namespace:      "octogee",
+		AllowedOrigins: []string{"https://app.example.com"},
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			dialed = true
+			return nil, errors.New("no such host")
+		},
+	})
+	routerAddr := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+
+	req, _ := http.NewRequest(http.MethodOptions, "http://"+routerAddr+"/g/shared-bc659a577324/chat-model?channelId=ch-1", nil)
+	req.Header.Set("Origin", "https://app.example.com")
+	req.Header.Set("Access-Control-Request-Method", "GET")
+	req.Header.Set("Access-Control-Request-Headers", "authorization, content-type")
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+
+	if dialed {
+		t.Fatal("CORS preflight must not dial upstream gateway")
+	}
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", res.StatusCode)
+	}
+	if got := res.Header.Get("Access-Control-Allow-Origin"); got != "https://app.example.com" {
+		t.Fatalf("Access-Control-Allow-Origin = %q, want https://app.example.com", got)
+	}
+	if got := res.Header.Get("Access-Control-Allow-Credentials"); got != "true" {
+		t.Fatalf("Access-Control-Allow-Credentials = %q, want true", got)
+	}
+	if got := res.Header.Get("Access-Control-Allow-Methods"); !strings.Contains(got, "GET") || !strings.Contains(got, "OPTIONS") {
+		t.Fatalf("Access-Control-Allow-Methods = %q", got)
+	}
+	if got := res.Header.Get("Access-Control-Allow-Headers"); !strings.Contains(got, "Authorization") || !strings.Contains(got, "Content-Type") {
+		t.Fatalf("Access-Control-Allow-Headers = %q", got)
+	}
+	if !headerContainsToken(res.Header, "Vary", "Origin") {
+		t.Fatalf("Vary = %v, want Origin", res.Header.Values("Vary"))
+	}
+
+	// Disallowed origin preflight omits Access-Control-Allow-Origin and still does not dial upstream.
+	badReq, _ := http.NewRequest(http.MethodOptions, "http://"+routerAddr+"/g/shared-bc659a577324/chat-model", nil)
+	badReq.Header.Set("Origin", "https://evil.example.com")
+	badReq.Header.Set("Access-Control-Request-Method", "GET")
+	badRes, err := client.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRes.Body.Close()
+	if dialed {
+		t.Fatal("disallowed CORS preflight must not dial upstream gateway")
+	}
+	if badRes.StatusCode != http.StatusNoContent {
+		t.Fatalf("disallowed preflight status = %d, want 204", badRes.StatusCode)
+	}
+	if got := badRes.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("disallowed preflight leaked Access-Control-Allow-Origin = %q", got)
+	}
+	if !headerContainsToken(badRes.Header, "Vary", "Origin") {
+		t.Fatalf("disallowed preflight Vary = %v, want Origin", badRes.Header.Values("Vary"))
+	}
+}
+
+func TestRouterNonPreflightOptionsStillProxiesToUpstream(t *testing.T) {
+	netSim := newPipeNetwork(t)
+	var seenMethod string
+	upstreamAddr := netSim.serve("upstream:3001", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenMethod = r.Method
+		w.Header().Set("Allow", "GET, HEAD")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}))
+	router := NewRouter(RouterOptions{
+		Namespace:              "octogee",
+		AllowedOrigins:         []string{"https://app.example.com"},
+		TargetOriginForGateway: func(string, string) string { return "http://" + upstreamAddr },
+		DialContext:            netSim.dialContext,
+	})
+	routerAddr := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+
+	req, _ := http.NewRequest(http.MethodOptions, "http://"+routerAddr+"/g/walter/openclaw/rpc", nil)
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if seenMethod != http.MethodOptions || res.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("seenMethod=%q status=%d, want OPTIONS 405", seenMethod, res.StatusCode)
+	}
+}
+
+func TestRouterEmitsCORSHeadersOnUnreachableAndRouterErrorResponses(t *testing.T) {
+	netSim := newPipeNetwork(t)
+	router := NewRouter(RouterOptions{
+		Namespace:              "octogee",
+		AllowedOrigins:         []string{"https://app.example.com"},
+		TargetOriginForGateway: func(string, string) string { return "http://closed-port:1" },
+		DialContext:            netSim.dialContext,
+	})
+	routerAddr := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+
+	// Allowed origin gets CORS headers on 502 gateway_unreachable.
+	req, _ := http.NewRequest(http.MethodGet, "http://"+routerAddr+"/g/shared-bc659a577324/chat-model", nil)
+	req.Header.Set("Origin", "https://app.example.com")
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	_ = json.NewDecoder(res.Body).Decode(&payload)
+	res.Body.Close()
+
+	if res.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", res.StatusCode)
+	}
+	if payload["reason"] != "gateway_unreachable" || payload["gatewayId"] != "shared-bc659a577324" {
+		t.Fatalf("unexpected payload: %v", payload)
+	}
+	if got := res.Header.Get("Access-Control-Allow-Origin"); got != "https://app.example.com" {
+		t.Fatalf("502 Access-Control-Allow-Origin = %q", got)
+	}
+	if got := res.Header.Get("Access-Control-Allow-Credentials"); got != "true" {
+		t.Fatalf("502 Access-Control-Allow-Credentials = %q", got)
+	}
+
+	// Disallowed origin omits Access-Control-Allow-Origin on 502.
+	badReq, _ := http.NewRequest(http.MethodGet, "http://"+routerAddr+"/g/shared-bc659a577324/chat-model", nil)
+	badReq.Header.Set("Origin", "https://evil.example.com")
+	badRes, err := client.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRes.Body.Close()
+	if badRes.StatusCode != http.StatusBadGateway {
+		t.Fatalf("disallowed status = %d, want 502", badRes.StatusCode)
+	}
+	if got := badRes.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("disallowed 502 leaked Access-Control-Allow-Origin = %q", got)
+	}
+
+	// Router-generated 400 invalid_revision and 404 revision_gone also carry CORS for allowed origins.
+	for _, tc := range []struct {
+		path   string
+		status int
+		errKey string
+	}{
+		{"/g/shared-bc659a577324/r/bad/chat-model", http.StatusBadRequest, "invalid_revision"},
+		{"/g/shared-bc659a577324/r/2/chat-model", http.StatusNotFound, "revision_gone"},
+		{"/not-a-gateway-route", http.StatusNotFound, "gateway route not found"},
+	} {
+		r, _ := http.NewRequest(http.MethodGet, "http://"+routerAddr+tc.path, nil)
+		r.Header.Set("Origin", "https://app.example.com")
+		resp, err := client.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		resp.Body.Close()
+		if resp.StatusCode != tc.status || body["error"] != tc.errKey {
+			t.Fatalf("%s -> status=%d body=%v", tc.path, resp.StatusCode, body)
+		}
+		if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "https://app.example.com" {
+			t.Fatalf("%s Access-Control-Allow-Origin = %q", tc.path, got)
+		}
+	}
+}
+
+func TestRouterAddsFallbackCORSHeadersOnUpstream5xxWithoutCORS(t *testing.T) {
+	netSim := newPipeNetwork(t)
+	upstreamAddr := netSim.serve("upstream:3001", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/g/gw-1/bare-503":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":"service_unavailable"}`)
+		case "/api/g/gw-1/cors-503":
+			w.Header().Set("Access-Control-Allow-Origin", "https://app.example.com")
+			w.Header().Set("Vary", "Origin")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	router := NewRouter(RouterOptions{
+		Namespace:              "octogee",
+		AllowedOrigins:         []string{"https://app.example.com"},
+		TargetOriginForGateway: func(string, string) string { return "http://" + upstreamAddr },
+		DialContext:            netSim.dialContext,
+	})
+	routerAddr := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+
+	// Bare upstream 503 gets fallback CORS headers for allowed origin.
+	req1, _ := http.NewRequest(http.MethodGet, "http://"+routerAddr+"/g/gw-1/bare-503", nil)
+	req1.Header.Set("Origin", "https://app.example.com")
+	res1, err := client.Do(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res1.Body.Close()
+	if res1.StatusCode != http.StatusServiceUnavailable || res1.Header.Get("Access-Control-Allow-Origin") != "https://app.example.com" {
+		t.Fatalf("bare 503: status=%d allow-origin=%q", res1.StatusCode, res1.Header.Get("Access-Control-Allow-Origin"))
+	}
+
+	// Upstream 503 that already set CORS is not duplicated.
+	req2, _ := http.NewRequest(http.MethodGet, "http://"+routerAddr+"/g/gw-1/cors-503", nil)
+	req2.Header.Set("Origin", "https://app.example.com")
+	res2, err := client.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2.Body.Close()
+	if vals := res2.Header.Values("Access-Control-Allow-Origin"); len(vals) != 1 || vals[0] != "https://app.example.com" {
+		t.Fatalf("cors 503 duplicated Access-Control-Allow-Origin: %v", vals)
+	}
+
+	// Non-5xx upstream response without CORS is left untouched.
+	req3, _ := http.NewRequest(http.MethodGet, "http://"+routerAddr+"/g/gw-1/ok", nil)
+	req3.Header.Set("Origin", "https://app.example.com")
+	res3, err := client.Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res3.Body.Close()
+	if got := res3.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("200 response unexpectedly got Access-Control-Allow-Origin=%q", got)
+	}
+}
+
+func TestParsePublicAppOrigins(t *testing.T) {
+	origins, err := ParsePublicAppOrigins("https://app.example.com, https://alt.example.com https://app.example.com http://localhost:4322")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(origins) != 3 || origins[0] != "https://app.example.com" || origins[1] != "https://alt.example.com" || origins[2] != "http://localhost:4322" {
+		t.Fatalf("unexpected origins: %v", origins)
+	}
+	for _, invalid := range []string{"", "http://app.example.com", "https://app.example.com/path", "not-a-url"} {
+		if _, err := ParsePublicAppOrigins(invalid); err == nil {
+			t.Fatalf("expected error for %q", invalid)
+		}
+	}
+}
+
+func TestRouterCORSPreflightMergesValidatedRequestedHeaders(t *testing.T) {
+	netSim := newPipeNetwork(t)
+	router := NewRouter(RouterOptions{
+		Namespace:      "octogee",
+		AllowedOrigins: []string{"https://app.example.com"},
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			t.Fatal("preflight must not dial upstream")
+			return nil, nil
+		},
+	})
+	routerAddr := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+
+	req, _ := http.NewRequest(http.MethodOptions, "http://"+routerAddr+"/g/shared-retired/chat-model", nil)
+	req.Header.Set("Origin", "https://app.example.com")
+	req.Header.Set("Access-Control-Request-Method", "GET")
+	req.Header.Set("Access-Control-Request-Headers", "authorization, Last-Event-ID, X-Request-Id, traceparent, bad header, x/invalid")
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", res.StatusCode)
+	}
+	got := res.Header.Get("Access-Control-Allow-Headers")
+	for _, want := range []string{"Content-Type", "Authorization", "Last-Event-ID", "X-Request-Id", "traceparent"} {
+		if !headerContainsToken(res.Header, "Access-Control-Allow-Headers", want) {
+			t.Fatalf("Access-Control-Allow-Headers = %q, missing %q", got, want)
+		}
+	}
+	for _, forbidden := range []string{"bad header", "x/invalid"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("Access-Control-Allow-Headers = %q, must not include invalid token %q", got, forbidden)
+		}
+	}
+	if !headerContainsToken(res.Header, "Vary", "Origin") || !headerContainsToken(res.Header, "Vary", "Access-Control-Request-Headers") {
+		t.Fatalf("Vary = %v, want Origin and Access-Control-Request-Headers", res.Header.Values("Vary"))
+	}
+}

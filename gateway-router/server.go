@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -54,6 +55,18 @@ func NewServer(opts ServerOptions) *Router {
 			LogInfo:  opts.Info,
 		})
 	}
+	var allowedOrigins []string
+	if rawOrigins := strings.TrimSpace(getenv("PUBLIC_APP_ORIGINS")); rawOrigins != "" {
+		valid, invalid := ParsePublicAppOriginsLenient(rawOrigins)
+		allowedOrigins = valid
+		if len(invalid) > 0 && opts.Warn != nil {
+			opts.Warn("[gateway-router] skipping invalid PUBLIC_APP_ORIGINS entries", map[string]any{
+				"invalid":    invalid,
+				"validCount": len(valid),
+			})
+		}
+	}
+	allowLocalOrigins := getenv("OCTOGEE_ALLOW_LOCAL_ORIGINS") == "true"
 	return NewRouter(RouterOptions{
 		Namespace:              namespace,
 		Log:                    opts.Log,
@@ -61,6 +74,8 @@ func NewServer(opts ServerOptions) *Router {
 		UpstreamConnectTimeout: opts.UpstreamConnectTimeout,
 		UpstreamIdleTimeout:    opts.UpstreamIdleTimeout,
 		DialContext:            opts.DialContext,
+		AllowedOrigins:         allowedOrigins,
+		AllowLocalOrigins:      allowLocalOrigins,
 	})
 }
 
