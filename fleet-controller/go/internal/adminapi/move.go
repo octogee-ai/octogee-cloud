@@ -231,6 +231,17 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 			return "", err
 		}
 		if m.Source == leaseSource {
+			from, err := tx.Gateways.GetRelease(ctx, m.From, source.DesiredRelease)
+			if err != nil {
+				return "", err
+			}
+			to, err := tx.Gateways.GetRelease(ctx, m.To, target.DesiredRelease)
+			if err != nil {
+				return "", err
+			}
+			if from == nil || to == nil || !SameGuestImages(from.Payload, to.Payload) {
+				return refuse("migration endpoints not settled")
+			}
 			if err := m.bindReturn(ctx, tx, u, source, rows[0], now, dry); err != nil {
 				return "", err
 			}

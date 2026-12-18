@@ -75,7 +75,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	now := time.Now()
 	d := deploymentReconciler{store: db, now: func() time.Time { return now }}
 	from, to := "shared-a", "shared-b"
-	artifact := map[string]any{"imageRepository": "reg/octogee-gateway", "imageTag": "build", "profileImages": map[string]any{"isolated": map[string]any{"imageRepository": "reg/octogee-gateway-builder", "imageTag": "build"}}}
+	artifact := guestArtifact()
 	for id, status := range map[string]string{from: "draining", to: "running"} {
 		check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 100, "createdBy": "fixture", "updatedAt": 100, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": status, "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
 		check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 100, CreatedBy: "fixture", Payload: artifact, PayloadHash: helm.CanonicalFingerprint(artifact)}))

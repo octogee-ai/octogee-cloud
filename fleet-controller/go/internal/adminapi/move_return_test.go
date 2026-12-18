@@ -1,17 +1,35 @@
 package adminapi
 
 import (
+	"errors"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
+func guestRelease(gatewayID, image string) platformstate.GatewayRelease {
+	return platformstate.GatewayRelease{GatewayID: gatewayID, Release: 1, CreatedAt: 1, CreatedBy: "fixture", PayloadHash: "hash-" + image, Payload: map[string]any{
+		"openclawSourceSha": strings.Repeat("a", 40),
+		"profileImages":     map[string]any{"isolated": map[string]any{"imageRepository": "registry.example/builder", "imageTag": "build@sha256:" + strings.Repeat(image, 64)}},
+		"gatewayEdgeImage":  map[string]any{"imageRepository": "registry.example/edge", "imageTag": "build@sha256:" + strings.Repeat("e", 64)},
+	}}
+}
+
+func assertReleaseHold(t *testing.T, err error) {
+	t.Helper()
+	var refusal *HTTPRefusalError
+	if !errors.As(err, &refusal) || refusal.Body["reasonCode"] != "assignment-changed" || refusal.Body["reason"] != "migration endpoints not settled" {
+		t.Fatal("release mismatch must use the refusal Product retries", err)
+	}
+}
+
 func TestPostgresLiveReturnAdmission(t *testing.T) {
 	ctx := t.Context()
 	db := postgresAdminFixture(t)
-	for i, scenario := range []string{"idle", "admin", "legacy-admin", "advance-first", "prepared", "prepared-explicit", "unrequested", "wrong-actor", "wrong-epoch", "wrong-operation", "missing-activation", "wrong-generation", "wrong-target", "target-unready"} {
+	for i, scenario := range []string{"idle", "admin", "legacy-admin", "advance-first", "prepared", "prepared-explicit", "unrequested", "wrong-actor", "wrong-epoch", "wrong-operation", "missing-activation", "wrong-generation", "wrong-target", "target-unready", "release-mismatch", "release-missing"} {
 		t.Run(scenario, func(t *testing.T) {
 			suffix := strconv.Itoa(i)
 			uid, slug, from, to := "u-ret-"+suffix, "bob"+suffix, "builder-bob"+suffix, "shared-blue"+suffix
@@ -25,6 +43,14 @@ func TestPostgresLiveReturnAdmission(t *testing.T) {
 			}
 			f.user(uid, slug, "", placementRow{"openclaw": placementRow{"status": "complete"}})
 			f.isolated(from, uid, slug, placementRow{"allocation": placementRow{"leaseId": "lease", "generation": 19, "claimedByUid": uid}})
+			f.check(f.db.Gateways.CreateInitialRelease(ctx, guestRelease(to, "b")))
+			switch scenario {
+			case "release-missing":
+			case "release-mismatch":
+				f.check(f.db.Gateways.CreateInitialRelease(ctx, guestRelease(from, "c")))
+			default:
+				f.check(f.db.Gateways.CreateInitialRelease(ctx, guestRelease(from, "b")))
+			}
 			f.check(f.db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "migrate-user", State: "serving", Epoch: 27, CreatedAt: 1000, UpdatedAt: 1000}))
 			f.mirror(uid, from)
 			l := placementRow{"leaseId": "lease", "generation": 19, "status": "active", "builderSlug": slug, "sourceGatewayId": "shared-old", "sourceAssignmentEpoch": 26, "targetGatewayId": from, "activationOperationId": activation, "activeAt": 1200, "pendingDemand": placementRow{"eventKey": "demand"}}
@@ -84,6 +110,15 @@ func TestPostgresLiveReturnAdmission(t *testing.T) {
 					t.Fatal("unsafe return accepted")
 				}
 				assertUnchanged()
+				if scenario == "release-mismatch" {
+					assertReleaseHold(t, err)
+					f.check(f.db.Gateways.ReplaceRelease(ctx, guestRelease(from, "b")))
+					out, err = m.Enqueue(ctx, f.db, f.now, false)
+					f.check(err)
+					if out["outcome"] != "created" || user().ActivationLease["returnOperationId"] != m.ID {
+						t.Fatal("return stayed held after the releases matched", out)
+					}
+				}
 				return
 			}
 			f.check(err)
@@ -266,7 +301,7 @@ func TestReusablePreStartFailedReturn(t *testing.T) {
 func TestPostgresRearmPreStartFailedReturn(t *testing.T) {
 	ctx := t.Context()
 	db := postgresAdminFixture(t)
-	scenarios := []string{"rearm-active-new-target", "rearm-returning-same-target", "reject-started", "reject-steps", "reject-cutover", "reject-cancelled"}
+	scenarios := []string{"rearm-active-new-target", "rearm-returning-same-target", "reject-started", "reject-steps", "reject-cutover", "reject-cancelled", "release-mismatch"}
 	for i, scenario := range scenarios {
 		t.Run(scenario, func(t *testing.T) {
 			suffix := strconv.Itoa(i)
@@ -282,6 +317,12 @@ func TestPostgresRearmPreStartFailedReturn(t *testing.T) {
 			f.check(f.db.FleetRegistry.Patch(ctx, to, placementRow{"kubernetes": placementRow{"status": "ready", "readyPods": 1, "totalPods": 1, "observedAt": 49000}}, nil))
 			f.user(uid, slug, "", placementRow{"openclaw": placementRow{"status": "complete"}})
 			f.isolated(from, uid, slug, placementRow{"allocation": placementRow{"leaseId": "lease", "generation": 69, "claimedByUid": uid}})
+			f.check(f.db.Gateways.CreateInitialRelease(ctx, guestRelease(to, "b")))
+			image := "b"
+			if scenario == "release-mismatch" {
+				image = "c"
+			}
+			f.check(f.db.Gateways.CreateInitialRelease(ctx, guestRelease(from, image)))
 			f.check(f.db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "migrate-user", State: "serving", Epoch: 170, CreatedAt: 1000, UpdatedAt: 1000}))
 			f.mirror(uid, from)
 			l := placementRow{"leaseId": "lease", "generation": 69, "status": "active", "builderSlug": slug, "sourceGatewayId": priorTo, "sourceAssignmentEpoch": 169, "targetGatewayId": from, "activationOperationId": "builder-activate-" + from + "-g69", "activeAt": 1200}
@@ -350,6 +391,15 @@ func TestPostgresRearmPreStartFailedReturn(t *testing.T) {
 					t.Fatal("unsafe pre-start rearm accepted")
 				}
 				assertUnchanged()
+				if scenario == "release-mismatch" {
+					assertReleaseHold(t, err)
+					f.check(f.db.Gateways.ReplaceRelease(ctx, guestRelease(from, "b")))
+					out, err = m.Enqueue(ctx, f.db, f.now, false)
+					f.check(err)
+					if out["outcome"] != "rearmed" || getOp().Status != "pending" {
+						t.Fatal("failed return stayed held after the releases matched", out)
+					}
+				}
 				return
 			}
 			f.check(err)

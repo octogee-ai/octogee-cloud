@@ -302,6 +302,28 @@ func (a *isolatedActivation) served() (string, bool) {
 	return "", false
 }
 
+func guestArtifact() map[string]any {
+	digest := "build@sha256:" + strings.Repeat("a", 64)
+	return map[string]any{"imageRepository": "reg/octogee-gateway", "imageTag": "build", "openclawSourceSha": strings.Repeat("a", 40),
+		"gatewayEdgeImage": map[string]any{"imageRepository": "reg/octogee-gateway-edge", "imageTag": digest},
+		"profileImages":    map[string]any{"isolated": map[string]any{"imageRepository": "reg/octogee-gateway-builder", "imageTag": digest}}}
+}
+
+func createGuestRelease(t *testing.T, db *platformstate.Store, gatewayID string) {
+	t.Helper()
+	existing, err := db.Gateways.GetRelease(t.Context(), gatewayID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if existing != nil {
+		return
+	}
+	payload := guestArtifact()
+	if err := db.Gateways.CreateInitialRelease(t.Context(), platformstate.GatewayRelease{GatewayID: gatewayID, Release: 1, CreatedAt: 100, CreatedBy: "fixture", Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (a *isolatedActivation) acceptsReturn(t *testing.T) {
 	ctx := t.Context()
 	lease := "lease"
@@ -313,6 +335,7 @@ func (a *isolatedActivation) acceptsReturn(t *testing.T) {
 	}
 	next["status"], next["returnOperationId"] = "returning", fmt.Sprintf("builder-return-%s-g1", a.to)
 	a.check(a.db.Users.SetActivationLease(ctx, a.uid, next, platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &lease, Statuses: []string{"active"}}))
+	createGuestRelease(t, a.db, a.to)
 	now := time.Now().UnixMilli()
 	a.check(a.db.FleetRegistry.Patch(ctx, a.from, map[string]any{"heartbeat": map[string]any{"lastHeartbeatAt": now, "status": "ready"}, "kubernetes": map[string]any{"status": "ready", "observedAt": now, "totalPods": 1, "readyPods": 1}}, nil))
 	req := httptest.NewRequest("POST", "/api/admin/users/"+a.uid+"/placement-migrations?dryRun=true", strings.NewReader(fmt.Sprintf(`{"operationId":"builder-return-%s-g1","slug":%q,"fromGatewayId":%q,"toGatewayId":%q,"expectedTargetUsersAtMost":100,"source":"builder-activation-lease"}`, a.to, a.slug, a.to, a.from)))
@@ -361,7 +384,7 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
 	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
 	boot := deploymentReconciler{store: db, now: time.Now}
-	artifact := map[string]any{"imageRepository": "reg/octogee-gateway", "imageTag": "build", "profileImages": map[string]any{"isolated": map[string]any{"imageRepository": "reg/octogee-gateway-builder", "imageTag": "build"}}}
+	artifact := guestArtifact()
 	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": "shared-a", "createdAt": 100, "createdBy": "fixture", "updatedAt": 100, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
 	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: "shared-a", Release: 1, CreatedAt: 100, CreatedBy: "fixture", Payload: artifact, PayloadHash: helm.CanonicalFingerprint(artifact)}))
 	root, err := db.Gateways.GetRoot(ctx, "shared-a")

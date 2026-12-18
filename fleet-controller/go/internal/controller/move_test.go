@@ -942,6 +942,8 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			next["returnRequestedAt"] = time.Now().UnixMilli()
 			check(db.Users.SetActivationLease(ctx, uid, next, platformstate.ActivationLeaseFence{Statuses: []string{"active"}}))
 			testPlacementVerb(t, db, uid, "activation-lease/advance", `{"leaseId":"lease","generation":1,"fromStatus":"active","toStatus":"returning"}`)
+			createGuestRelease(t, db, from)
+			createGuestRelease(t, db, to)
 			testPlacementVerb(t, db, uid, "placement-migrations", fmt.Sprintf(`{"operationId":%q,"slug":%q,"fromGatewayId":%q,"toGatewayId":%q,"expectedTargetUsersAtMost":0,"source":"builder-activation-lease"}`, id, slug, from, to))
 			sm.Source, sm.Target = sm.Target, sm.Source
 			sm.Source.Ready = true
@@ -993,6 +995,8 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			testPlacementVerb(t, db, uid, "activation-lease/advance", `{"leaseId":"lease","generation":1,"fromStatus":"active","toStatus":"returning"}`)
 			shared, err := db.Gateways.ListAssignments(ctx, to, 0)
 			check(err)
+			createGuestRelease(t, db, from)
+			createGuestRelease(t, db, to)
 			testPlacementVerb(t, db, uid, "placement-migrations", fmt.Sprintf(`{"operationId":%q,"slug":%q,"fromGatewayId":%q,"toGatewayId":%q,"expectedTargetUsersAtMost":%d,"source":"builder-activation-lease"}`, id, slug, from, to, len(shared)))
 			sm.Source, sm.Target = sm.Target, sm.Source
 			sm.Source.UID = compute.GatewayVMPodName(from, returnID)
