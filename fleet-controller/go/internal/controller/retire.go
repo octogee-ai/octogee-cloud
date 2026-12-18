@@ -96,10 +96,11 @@ func matchesRetirement(root *platformstate.GatewayRoot, op platformstate.Operati
 }
 
 type retirement struct {
-	root       *platformstate.GatewayRoot
-	rt         *platformstate.FleetRegistryRecord
-	user       *platformstate.PlatformUserRecord
-	removedPod kube.GatewayPodDiagnostic
+	root             *platformstate.GatewayRoot
+	rt               *platformstate.FleetRegistryRecord
+	user             *platformstate.PlatformUserRecord
+	removedPod       kube.GatewayPodDiagnostic
+	rebuildCandidate bool
 }
 
 // The broker records preStop start/completion on the root during Helm
@@ -171,7 +172,25 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 		}
 	}
 	claim := root.RetirementClaim
-	if claim["previousDesiredStatus"] != "paused" && (root.LiveRelease != nil || rt != nil) {
+	cand, candUID, isCandidate := preparingRebuildCandidate(root, rt)
+	expiredCandidate := isCandidate &&
+		op.Input["expiredDurableRebuildPreparation"] == true &&
+		value(op.CreatedBy) == adminapi.ExpiredRebuildPreparationActor &&
+		value(op.Origin) == "automatic" &&
+		op.ID == expiredRebuildPreparationOperationID(id)
+	if isCandidate {
+		if owner == nil || owner.UID != candUID {
+			return invalid("rebuild candidate")
+		}
+		retirable, err := retirableRebuildCandidate(ctx, tx, root, rt, owner, cand, candUID)
+		if err != nil {
+			return err
+		}
+		if !retirable {
+			return invalid("rebuild candidate")
+		}
+	}
+	if !expiredCandidate && claim["previousDesiredStatus"] != "paused" && (root.LiveRelease != nil || rt != nil) {
 		if root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || number(claim["liveRelease"]) != int64(*root.LiveRelease) {
 			return invalid("release")
 		}
@@ -185,22 +204,28 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 		}
 	}
 	if rt != nil && value(rt.Runtime) == "gce-vm" {
-		if owner == nil || root.GatewayClass != "isolated" || claim["previousDesiredStatus"] != "paused" || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || (vmhealth.BootRecoveryBlocked(rt) && (vmhealth.SuspendedCheckpointBlocked(rt) || !onlyParkOwner(rt, value(root.BuilderSlug)))) || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
-			return invalid("guest")
-		}
-		if rt.VM == nil {
-			if owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id || rt.VMInstance != nil {
-				return invalid("archive")
+		if isCandidate {
+			if owner == nil || (!expiredCandidate && claim["previousDesiredStatus"] != "paused") || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
+				return invalid("guest")
 			}
-			if err := adminapi.ArchivedHomeProof(ctx, tx, owner); err != nil {
-				return err
+		} else {
+			if owner == nil || root.GatewayClass != "isolated" || claim["previousDesiredStatus"] != "paused" || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || (vmhealth.BootRecoveryBlocked(rt) && (vmhealth.SuspendedCheckpointBlocked(rt) || !onlyParkOwner(rt, value(root.BuilderSlug)))) || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
+				return invalid("guest")
 			}
-		}
-		if c := owner.Home.Computer; c != nil && (c["gatewayId"] != id || c["instanceId"] != rt.VM["instanceId"]) {
-			return invalid("computer")
+			if rt.VM == nil {
+				if owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id || rt.VMInstance != nil {
+					return invalid("archive")
+				}
+				if err := adminapi.ArchivedHomeProof(ctx, tx, owner); err != nil {
+					return err
+				}
+			}
+			if c := owner.Home.Computer; c != nil && (c["gatewayId"] != id || c["instanceId"] != rt.VM["instanceId"]) {
+				return invalid("computer")
+			}
 		}
 	}
-	r.root, r.rt, r.user = root, rt, owner
+	r.root, r.rt, r.user, r.rebuildCandidate = root, rt, owner, isCandidate
 	return nil
 }
 
@@ -295,7 +320,12 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	default:
 		return finish(errors.New("unsupported retirement secret backend"))
 	}
-	if _, err := d.retirementVM(ctx, r); err != nil {
+	if r.rebuildCandidate {
+		stage = "rebuild-candidate-vm"
+		if err := d.deleteRebuildCandidateVM(ctx, r, authority); err != nil {
+			return finish(err)
+		}
+	} else if _, err := d.retirementVM(ctx, r); err != nil {
 		return finish(err)
 	}
 	source := *r.root
@@ -394,9 +424,13 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	if err := errors.Join(errs...); err != nil {
 		return finish(err)
 	}
-	parked, err := d.retirementVM(ctx, r)
-	if err != nil {
-		return finish(err)
+	var parked map[string]any
+	if !r.rebuildCandidate {
+		var err error
+		parked, err = d.retirementVM(ctx, r)
+		if err != nil {
+			return finish(err)
+		}
 	}
 	if err := check(); err != nil {
 		return finish(err)

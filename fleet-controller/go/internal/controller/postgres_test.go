@@ -56,6 +56,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	t.Run("account-erasure", func(t *testing.T) { testAccountErasure(t, db) })
 	t.Run("retired-vm", func(t *testing.T) { testEraseRetiredVM(t, db) })
 	t.Run("retirement", func(t *testing.T) { testRetirement(t, db) })
+	t.Run("expired-rebuild-candidate", func(t *testing.T) { testExpiredRebuildCandidate(t, db) })
 	t.Run("vm", func(t *testing.T) { verifyPostgresVMRelease(t, db, false) })
 	t.Run("cold-vm", func(t *testing.T) {
 		cold := schema + "_cold"
