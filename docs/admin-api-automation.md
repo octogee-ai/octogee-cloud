@@ -253,11 +253,14 @@ ids. Otherwise the call answers `400` with an `error` naming the problem:
 holding more than 200. It counts as one request against the per-caller limit
 of 300 requests a minute.
 
-The request line and headers together must fit the server's 16 KiB header
-limit (the Node.js default); a longer request is refused with `431` before
-the route runs. The bound of 200 assumes ids of about 45 characters, the
-length of the activation and return operation ids, about 9 KiB of query. A
-client asking for longer ids sends fewer per request.
+The request line and headers together must fit the server's 1 MiB header
+limit (`http.DefaultMaxHeaderBytes` in Go's `net/http`, since `MaxHeaderBytes`
+is not overridden on the fleet controller's `http.Server`); a longer request is
+refused with `431` before the route runs. Fronting load balancers or reverse
+proxies may enforce a smaller request-line or header limit (for example, the
+bound of 200 assumes ids of about 45 characters, the length of the activation
+and return operation ids, about 9 KiB of query), so a client asking for longer
+ids sends fewer per request.
 
 A refused precondition answers `409` and is logged as the warning
 `fleet mutation refused`, with its failed audit entry kept.
