@@ -33,14 +33,14 @@ const fixtureManifest: PlatformBoundaryManifest = {
 
 describe("platform boundary", () => {
   it("resolves relative, package and alias imports to repository sources, declared or not", () => {
-    const from = resolve(repoRoot, "platform/platform-api/src/main.ts");
-    expect(resolveImport("./app.js", from, repoRoot)).toBe(resolve(repoRoot, "platform/platform-api/src/app.ts"));
+    const from = resolve(repoRoot, "platform/scripts/lib/firebase-reach.ts");
+    expect(resolveImport("./platform-boundary.js", from, repoRoot)).toBe(resolve(repoRoot, "platform/scripts/lib/platform-boundary.ts"));
     expect(resolveImport("@octogee/core/deployment-environment", from, repoRoot))
       .toBe(resolve(repoRoot, "platform/core/src/deployment-environment.ts"));
     expect(resolveImport("@octogee/shared/types/feature-flags", from, repoRoot))
       .toBe(resolve(repoRoot, "platform/shared/types/feature-flags.ts"));
-    expect(resolveImport("../../gateway-edge/src/index.js", from, repoRoot))
-      .toBe(resolve(repoRoot, "platform/gateway-edge/src/index.ts"));
+    expect(resolveImport("../../core/src/index.js", from, repoRoot))
+      .toBe(resolve(repoRoot, "platform/core/src/index.ts"));
     expect(resolveImport("@octogee/product-core/customer-hosting", from, repoRoot))
       .toBe(resolve(repoRoot, "product/core/src/customer-hosting.ts"));
     expect(resolveImport("@octogee/product-shared/types/billing", from, repoRoot))

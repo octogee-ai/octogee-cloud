@@ -7,23 +7,18 @@ import {
   MODEL_CREDENTIAL_CATALOG,
   MODEL_CREDENTIAL_STATIC_PROVIDER_IDS,
 } from "../../shared/types/model-credentials.js";
-import {
-  SUPPORTED,
-  CANONICAL_BASE_URL,
-} from "../../platform-api/src/model-credentials/provider-key-format.js";
 
-// The BYOK provider list lives in three places that MUST agree, or a new
-// provider "works" in one layer and fails at runtime in another (exactly the
-// #1726 review finding). This pins them together so adding a provider to one
-// without the others fails CI:
+// The BYOK provider list lives across Go platform-api, gateway-supervisor, and
+// shared catalog definitions that MUST agree, or a new provider "works" in
+// one layer and fails at runtime in another (exactly the #1726 review finding).
+// This pins them together so adding a provider to one without the others fails CI:
 //   1. gateway-supervisor/lib model-credential-materializer providers (api_key entries) — what byot-sync materializes
-//   2. platform-api provider-key-format SUPPORTED — what the static key route accepts + probes
-//   3. gateway-supervisor/secret-resolver.mjs BYOK_ID_RE — what the gateway resolver will resolve
+//   2. platform-api/go/internal/connections/model.go staticProviders — what the static key route accepts + probes
+//   3. platform-api/go/internal/brokers/byok_credentials.go byokKeyID — what the broker API-key route accepts
+//   4. gateway-supervisor/secret-resolver.mjs BYOK_ID_RE — what the gateway resolver will resolve
 
 const repoRoot = path.resolve(__dirname, "../..");
 
-// Source-inspection guards: a module/spec that moved into @octogee/core is read
-// from core/src; gateway-supervisor/lib + gateway-supervisor/__tests__ paths fall back to their origin.
 const readSrc = (rel: string) => {
   const moved = rel.replace(/^gateway-supervisor\/(lib|__tests__)\//, "core/src/");
   const target = existsSync(path.join(repoRoot, moved)) ? moved : rel;
@@ -44,6 +39,20 @@ const catalogCanonicalBaseUrl = Object.fromEntries(
     ),
 );
 
+function goStaticProviders(): string[] {
+  const src = readSrc("platform-api/go/internal/connections/model.go");
+  const match = src.match(/var staticProviders = \[\]string\{([^}]+)\}/);
+  if (!match) throw new Error("could not find staticProviders in platform-api/go/internal/connections/model.go");
+  return [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]!).sort();
+}
+
+function goStaticProbeEndpoints(): Record<string, string> {
+  const src = readSrc("platform-api/go/internal/connections/model.go");
+  const match = src.match(/var staticEndpoints = map\[string\]string\{([^}]+)\}/);
+  if (!match) throw new Error("could not find staticEndpoints in platform-api/go/internal/connections/model.go");
+  return Object.fromEntries([...match[1].matchAll(/"([^"]+)":\s*"([^"]+)"/g)].map((m) => [m[1]!, m[2]!]));
+}
+
 async function resolverGrammarProviders(): Promise<string[]> {
   const resolver = await import(
     pathToFileURL(path.join(repoRoot, "gateway-supervisor/secret-resolver.mjs")).href
@@ -54,26 +63,19 @@ async function resolverGrammarProviders(): Promise<string[]> {
 }
 
 function brokerRouteProviders(): string[] {
-  const src = readSrc("platform-api/src/routes/byok-broker.ts");
-  if (src.includes("MODEL_CREDENTIAL_STATIC_PROVIDER_IDS")) {
-    return catalogStaticProviders;
-  }
-  const m = src.match(/\(\?<provider>([^)]+)\)/);
-  if (!m) throw new Error("could not find the BYOK_API_KEY_RE provider group in byok-broker.ts");
+  const src = readSrc("platform-api/go/internal/brokers/byok_credentials.go");
+  const m = src.match(/var byokKeyID = regexp\.MustCompile\(`[^`]*-\(([^)]+)\)/);
+  if (!m) throw new Error("could not find the byokKeyID provider group in byok_credentials.go");
   return m[1].split("|").sort();
 }
 
 describe("BYOK provider registry parity (scripts PROVIDERS ↔ route ↔ resolver)", () => {
   it("static provider projections are backed by the shared model credential catalog", async () => {
-    expect(
-      readSrc("platform-api/src/model-credentials/provider-key-format.ts"),
-    ).toContain("MODEL_CREDENTIAL_STATIC_PROVIDER_IDS");
+    expect(goStaticProviders()).toEqual(catalogStaticProviders);
     expect(
       readSrc("gateway-supervisor/lib/model-credential-materializer.ts"),
     ).toContain("MODEL_CREDENTIAL_MATERIALIZER_PROVIDERS");
-    expect(
-      readSrc("platform-api/src/routes/byok-broker.ts"),
-    ).toContain("MODEL_CREDENTIAL_STATIC_PROVIDER_IDS");
+    expect(brokerRouteProviders()).toEqual(catalogStaticProviders);
 
     const resolver = await import(
       pathToFileURL(path.join(repoRoot, "gateway-supervisor/secret-resolver.mjs")).href
@@ -87,8 +89,8 @@ describe("BYOK provider registry parity (scripts PROVIDERS ↔ route ↔ resolve
     expect(apiKeyProviders).toEqual(catalogStaticProviders);
   });
 
-  it("gateway-edge SUPPORTED == catalog active static providers", () => {
-    expect([...SUPPORTED].sort()).toEqual(catalogStaticProviders);
+  it("platform-api staticProviders == catalog active static providers", () => {
+    expect(goStaticProviders()).toEqual(catalogStaticProviders);
   });
 
   it("the secret-resolver grammar accepts exactly the catalog active static providers", async () => {
@@ -99,7 +101,10 @@ describe("BYOK provider registry parity (scripts PROVIDERS ↔ route ↔ resolve
     expect(brokerRouteProviders()).toEqual(catalogStaticProviders);
   });
 
-  it("CANONICAL_BASE_URL matches catalog canonical base URLs", () => {
-    expect(CANONICAL_BASE_URL).toEqual(catalogCanonicalBaseUrl);
+  it("staticEndpoints probe URLs align with catalog canonical base URLs", () => {
+    const endpoints = goStaticProbeEndpoints();
+    for (const [provider, canonicalBaseUrl] of Object.entries(catalogCanonicalBaseUrl)) {
+      expect(endpoints[provider]).toBe(`${canonicalBaseUrl}/models`);
+    }
   });
 });

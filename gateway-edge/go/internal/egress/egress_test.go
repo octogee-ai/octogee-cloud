@@ -474,3 +474,37 @@ func TestBrowserModeSyncQuietlyRetriesMissingControlSecretAndDeliversWhenAvailab
 	}
 	transientMu.Unlock()
 }
+
+func TestDenylistEdgeCasesAndDNSRebinding(t *testing.T) {
+	for _, tc := range []struct {
+		addr, want string
+	}{
+		{"100.64.0.1", "carrier-grade NAT"},
+		{"224.0.0.1", "multicast"},
+		{"255.255.255.255", "reserved"},
+		{"fe80::1%en0", "link-local"},
+		{"64:ff9b::10.0.0.1", "private"},
+		{"::127.0.0.1", "IPv4-compatible"},
+		{"64:ff9b:1::808:808", "local-use NAT64"},
+		{"2002:c0a8:101::1", "private"},
+	} {
+		if got := ForbiddenAddressReason(tc.addr); got != tc.want {
+			t.Fatalf("ForbiddenAddressReason(%q) = %q, want %q", tc.addr, got, tc.want)
+		}
+	}
+	for _, okAddr := range []string{"172.32.0.1", "100.128.0.1", "::ffff:8.8.8.8", "64:ff9b::8.8.8.8", "2002:808:808::1"} {
+		if got := ForbiddenAddressReason(okAddr); got != "" {
+			t.Fatalf("ForbiddenAddressReason(%q) = %q, want empty", okAddr, got)
+		}
+	}
+
+	rebind := ResolveEgressTarget(context.Background(), "rebinder.example", func(context.Context, string) ([]AddressRecord, error) {
+		return []AddressRecord{
+			{Address: "34.160.111.145", Family: 4},
+			{Address: "10.0.0.8", Family: 4},
+		}, nil
+	}, nil, true)
+	if rebind.Allowed || rebind.Reason != "resolves to a private address" {
+		t.Fatalf("DNS rebinding result = %+v, want refused private", rebind)
+	}
+}

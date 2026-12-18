@@ -6,7 +6,7 @@
  * user's. Both tools forward the call plus exact owner-turn context to the
  * fleet broker, which verifies it before resolving the user PAT and returns the already
  * shaped results. Boundary rules (tool names, default-agent-post exclusion, no
- * reranking) are enforced server-side in gateway-edge/src/lib/chat-broker.
+ * reranking) are enforced server-side in gateway-edge/go/internal/chatproxy.
  *
  * Imports `openclaw/plugin-sdk/core` and `typebox` resolve at runtime via
  * the gateway base image. Local typecheck of this file is intentionally

@@ -10,13 +10,13 @@ function readRepoFile(relativePath: string): string {
 
 describe("model credential snapshot projection", () => {
   it("keeps fleet broker snapshots on the shared user snapshot projection helper", () => {
-    const fleetBroker = readRepoFile("platform-api/src/routes/fleet-broker/user-snapshots.ts");
+    const fleetBroker = readRepoFile("platform-api/go/internal/fleetbroker/user_snapshots.go");
 
-    const brokerSnapshot = readRepoFile("core/src/broker-user-snapshot.ts");
-    expect(fleetBroker).toContain('from "@octogee/core/broker-user-snapshot"');
-    expect(fleetBroker).toContain("await loadSnapshot(");
-    expect(brokerSnapshot).toContain("readByotSnapshotProjection");
-    expect(fleetBroker).not.toContain("function snapshotCredentialProjection");
-    expect(fleetBroker).not.toContain("function byotSystemConfigFromCredentialRecord");
+    const brokerSnapshot = readRepoFile("core/go/usersnapshot/snapshot.go");
+    expect(fleetBroker).toContain('"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"');
+    expect(fleetBroker).toContain("batch.BuildMany(");
+    expect(brokerSnapshot).toContain("db.SnapshotModels(");
+    expect(fleetBroker).not.toContain("func snapshotCredentialProjection");
+    expect(fleetBroker).not.toContain("func byotSystemConfigFromCredentialRecord");
   });
 });

@@ -1,25 +1,16 @@
 package connections
 
 import (
-	"bytes"
 	"context"
-	_ "embed"
-	"encoding/json"
 	"errors"
 	"net/http"
-	"os/exec"
 	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/brokers"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/connectors"
 )
-
-// Only the existing provider SDKs run in the short-lived helper. No server
-// environment, user input in arguments, or provider errors reach the caller.
-//
-//go:embed provider.mjs
-var providerSDK string
 
 type identityRequest struct {
 	Action string            `json:"action"`
@@ -33,22 +24,30 @@ type providerIdentity struct {
 	Probe any    `json:"probe,omitempty"`
 }
 
-func sdkIdentity(ctx context.Context, input identityRequest) (providerIdentity, error) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	var identity providerIdentity
-	data, err := json.Marshal(input)
-	if err != nil {
-		return identity, err
+func (d Deps) defaultIdentity(ctx context.Context, input identityRequest) (providerIdentity, error) {
+	client := connectors.ProviderClient{
+		HTTPClient: d.Client,
+		Now:        d.Now,
+		ObsidianRunner: func(rctx context.Context, args []string, authToken string, timeout time.Duration) (connectors.ObsidianCommandResult, error) {
+			res, err := brokers.RunObsidianHeadlessCLI(rctx, args, authToken, timeout)
+			return connectors.ObsidianCommandResult{Stdout: res.Stdout, Stderr: res.Stderr}, err
+		},
 	}
-	cmd := exec.CommandContext(ctx, "/usr/local/bin/node", "--input-type=module", "-e", providerSDK)
-	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp", "NODE_ENV=production"}
-	cmd.Stdin = bytes.NewReader(data)
-	out, err := cmd.Output()
-	if err != nil || len(out) > 1<<20 || json.Unmarshal(out, &identity) != nil || (input.Action != "revoke" && identity.Label == "") {
+	res, err := client.Execute(ctx, connectors.ProviderRequest{
+		Action: input.Action,
+		ID:     input.ID,
+		Token:  input.Token,
+		Fields: input.Fields,
+		Scopes: input.Scopes,
+	})
+	if err != nil {
 		return providerIdentity{}, errors.New("provider request failed")
 	}
-	return identity, nil
+	out := providerIdentity{Label: res.AccountLabel}
+	if res.Probe != nil {
+		out.Probe = res.Probe
+	}
+	return out, nil
 }
 
 var providerFields = map[string][][2]string{

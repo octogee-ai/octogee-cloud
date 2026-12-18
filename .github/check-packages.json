@@ -42,9 +42,10 @@
     },
     {
       "name": "gateway-edge",
-      "installs": "shared gateway-edge",
+      "installs": "gateway-edge",
       "go": true,
-      "run": "cd gateway-edge\npnpm run typecheck\npnpm test\n"
+      "goOnly": true,
+      "run": "cd gateway-edge/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 120s ./...\n"
     },
     {
       "name": "gateway-router",
@@ -84,10 +85,10 @@
     },
     {
       "name": "platform-api",
-      "installs": "shared platform-api",
-      "gateway-npm": true,
+      "installs": "platform-api",
       "go": true,
-      "run": "cd platform-api\npnpm run typecheck\npnpm test\n"
+      "goOnly": true,
+      "run": "cd platform-api/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 120s ./...\n"
     },
     {
       "name": "tests",

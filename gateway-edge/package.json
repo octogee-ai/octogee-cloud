@@ -1,30 +1,18 @@
 {
   "name": "@octogee/gateway-edge",
   "version": "1.0.0",
-  "description": "Octogee gateway-edge sidecar — locality-bound HTTP routes (ESM)",
+  "description": "Octogee gateway-edge sidecar — locality-bound HTTP routes",
   "private": true,
   "license": "MIT",
-  "type": "module",
   "files": [
     "dist",
     "agent-import-gitleaks.toml"
   ],
-  "exports": {
-    "./server": {
-      "types": "./dist/gateway-edge/src/index.d.ts",
-      "default": "./dist/gateway-edge/src/index.js"
-    }
-  },
   "scripts": {
-    "build": "tsc && tsc-alias -p tsconfig.json && npm run verify:no-alias-leakage",
-    "build:watch": "tsc --watch",
-    "start": "node dist/gateway-edge/src/main.js",
-    "dev": "OCTOGEE_ALLOW_LOCAL_ORIGINS=true tsx watch src/main.ts",
-    "test": "(cd go && go test -race -count=1 -timeout 60s ./...) && vitest run --exclude 'src/**/__tests__/**/*.emulator.spec.ts'",
-    "test:watch": "vitest --exclude 'src/**/__tests__/**/*.emulator.spec.ts'",
-    "test:coverage": "vitest run --coverage",
-    "typecheck": "(cd go && test -z \"$(gofmt -l .)\" && go vet ./...) && tsc --noEmit",
-    "verify:no-alias-leakage": "! grep -rq --include='*.js' '@shared' dist/ || (echo '❌ Found un-rewritten @shared/* alias in compiled JS. Fix: ensure tsc-alias is installed and the build script runs `tsc && tsc-alias -p tsconfig.json` (path alias rewriting must run after emit, or Node will fail at runtime with MODULE_NOT_FOUND).' && exit 1)"
+    "build": "cd go && CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o ../dist/octogee-gateway-edge ./cmd/gateway-edge",
+    "start": "./dist/octogee-gateway-edge",
+    "test": "cd go && go test -race -timeout 120s ./...",
+    "typecheck": "cd go && test -z \"$(gofmt -l .)\" && go vet ./..."
   },
   "engines": {
     "node": ">=24"

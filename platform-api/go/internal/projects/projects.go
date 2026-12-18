@@ -788,10 +788,9 @@ func NewProjectHomeUIHandler(deps ProjectHomeUIDeps) http.Handler {
 	if assetsDir == "" {
 		for _, cand := range []string{
 			"/workspace/platform-api/project-home",
-			"/workspace/platform-api/dist/octogee-api/src/project-home",
-			"/workspace/platform-api/src/project-home",
-			"src/project-home",
-			"../src/project-home",
+			"project-home",
+			"../project-home",
+			"../../project-home",
 		} {
 			if info, err := os.Stat(cand); err == nil && info.IsDir() {
 				assetsDir = cand

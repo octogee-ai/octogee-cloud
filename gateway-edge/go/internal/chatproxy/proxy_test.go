@@ -3,8 +3,11 @@ package chatproxy
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"io"
@@ -288,6 +291,119 @@ func TestMattermostInteractionHandlerAndHTTPProxy(t *testing.T) {
 		t.Fatalf("expected 200 from MM proxy, got %d", rec2.Code)
 	}
 	_ = json.Valid
+}
+
+func TestMattermostInteractionHandlerRefusalsAndBounds(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	pubDER, _ := x509.MarshalPKIXPublicKey(pub)
+	privDER, _ := x509.MarshalPKCS8PrivateKey(priv)
+	pubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}))
+	privPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER}))
+	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	otherPubDER, _ := x509.MarshalPKIXPublicKey(otherPub)
+	otherPubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: otherPubDER}))
+	now := time.Unix(1_800_000_000, 0)
+	ts := strconv.FormatInt(now.UnixMilli(), 10)
+	body := []byte(`{"action":"approve"}`)
+	sig, err := auth.SignAgentControlRouterRequest(body, "walter", ts, privPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var upstreamHits int
+	var forwardedSig string
+	newHandler := func(key, gwID string, maxBytes int) http.HandlerFunc {
+		h, err := NewMattermostInteractionHandler(InteractionProxyConfig{
+			GatewayID:        gwID,
+			RouterPublicKey:  key,
+			TargetOrigin:     "http://127.0.0.1:18789",
+			MaxResponseBytes: maxBytes,
+			Now:              func() time.Time { return now },
+			Client: &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					upstreamHits++
+					forwardedSig = r.Header.Get("x-octogee-agent-control-signature")
+					rec := httptest.NewRecorder()
+					rec.WriteHeader(http.StatusOK)
+					if maxBytes == 16 {
+						_, _ = rec.Write([]byte(strings.Repeat("x", 32)))
+					} else {
+						_, _ = rec.Write([]byte(`{"ok":true}`))
+					}
+					return rec.Result(), nil
+				}),
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+
+	okReq := httptest.NewRequest(http.MethodPost, "/internal/openclaw/mattermost/interactions/default", strings.NewReader(string(body)))
+	okReq.Header.Set("x-octogee-agent-control-gateway", "walter")
+	okReq.Header.Set("x-octogee-agent-control-timestamp", ts)
+	okReq.Header.Set("x-octogee-agent-control-signature", sig)
+	okRec := httptest.NewRecorder()
+	newHandler(pubPEM, "walter", 64*1024)(okRec, okReq)
+	if okRec.Code != http.StatusOK || upstreamHits != 1 || forwardedSig != "" {
+		t.Fatalf("expected 200 without signature forwarding, got code=%d hits=%d sig=%q", okRec.Code, upstreamHits, forwardedSig)
+	}
+
+	upstreamHits = 0
+	mac := hmac.New(sha256.New, []byte("legacy-secret"))
+	sum := sha256.Sum256(body)
+	_, _ = mac.Write([]byte("v1\nwalter\n" + ts + "\n" + hex.EncodeToString(sum[:])))
+	hmacSig := hex.EncodeToString(mac.Sum(nil))
+	for _, tc := range []struct {
+		name     string
+		key      string
+		gw       string
+		sendBody string
+		sendSig  string
+	}{
+		{"wrong key", otherPubPEM, "walter", string(body), sig},
+		{"wrong gateway", pubPEM, "other", string(body), sig},
+		{"tampered body", pubPEM, "walter", `{"action":"deny"}`, sig},
+		{"legacy hmac", pubPEM, "walter", string(body), hmacSig},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/internal/openclaw/mattermost/interactions/default", strings.NewReader(tc.sendBody))
+			req.Header.Set("x-octogee-agent-control-gateway", "walter")
+			req.Header.Set("x-octogee-agent-control-timestamp", ts)
+			req.Header.Set("x-octogee-agent-control-signature", tc.sendSig)
+			rec := httptest.NewRecorder()
+			newHandler(tc.key, tc.gw, 64*1024)(rec, req)
+			if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), `"unauthorized"`) || upstreamHits != 0 {
+				t.Fatalf("got code=%d body=%s hits=%d", rec.Code, rec.Body.String(), upstreamHits)
+			}
+		})
+	}
+
+	oversizeReq := httptest.NewRequest(http.MethodPost, "/internal/openclaw/mattermost/interactions/default", strings.NewReader(string(body)))
+	oversizeReq.Header.Set("x-octogee-agent-control-gateway", "walter")
+	oversizeReq.Header.Set("x-octogee-agent-control-timestamp", ts)
+	oversizeReq.Header.Set("x-octogee-agent-control-signature", sig)
+	oversizeRec := httptest.NewRecorder()
+	newHandler(pubPEM, "walter", 16)(oversizeRec, oversizeReq)
+	if oversizeRec.Code != http.StatusBadGateway {
+		t.Fatalf("oversized upstream response: got %d, want 502", oversizeRec.Code)
+	}
+
+	proxy := NewChatProxy(ProxyConfig{GatewayID: "gw-1", MMInternalURL: "http://mm.internal"})
+	uninitRec := httptest.NewRecorder()
+	if !proxy.HandleHTTP(uninitRec, httptest.NewRequest(http.MethodPost, "/internal/openclaw/mattermost/interactions/default", strings.NewReader("{}"))) {
+		t.Fatal("expected HandleHTTP to claim interaction path")
+	}
+	if uninitRec.Code != http.StatusServiceUnavailable || !strings.Contains(uninitRec.Body.String(), `"service_unavailable"`) {
+		t.Fatalf("uninitialized interaction handler: got %d %s", uninitRec.Code, uninitRec.Body.String())
+	}
+	for _, retired := range []string{"/metrics", "/api/auth/mattermost", "/api/v4/users/me", "/internal/openclaw/agent-control/callback", "/api/openclaw/approval/callback"} {
+		rec := httptest.NewRecorder()
+		if proxy.HandleHTTP(rec, httptest.NewRequest(http.MethodPost, retired, nil)) {
+			t.Fatalf("retired path %s claimed by HandleHTTP", retired)
+		}
+	}
 }
 
 func DialOpts(hdr http.Header, ln *ws.PipeListener) ws.DialOptions {

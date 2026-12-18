@@ -12,10 +12,6 @@ const dockerfiles = [...new Set(PLATFORMS.flatMap((platform: string) =>
   Object.values(cloudBakePlan({ registry: "registry.example/octogee/images", sha: "a".repeat(40), platform, root }).target)
     .map((target) => (target as { dockerfile: string }).dockerfile)))].sort();
 
-const CORE_SERVICE_DOCKERFILES = [
-  "platform-api/Dockerfile",
-] as const;
-
 describe("platform image Dockerfiles (pnpm workspaces)", () => {
   it("covers every Dockerfile the platform image build uses", () => {
     expect(dockerfiles).toEqual(expect.arrayContaining([
@@ -31,43 +27,20 @@ describe("platform image Dockerfiles (pnpm workspaces)", () => {
     ]));
   });
 
-  it.each(CORE_SERVICE_DOCKERFILES)(
-    "%s installs from pnpm-workspace.yaml + pnpm-lock.yaml and builds workspace deps from source",
-    (file) => {
-      const source = fs.readFileSync(path.join(root, file), "utf8");
-      const serviceDir = path.dirname(file);
-
-      expect(source).toContain("COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./");
-      expect(source).toContain("COPY vendor/picomatch/ ./vendor/picomatch/");
-      expect(source).toContain("COPY shared/package.json ./shared/");
-      expect(source).toContain(`COPY ${serviceDir}/package.json ./${serviceDir}/`);
-      expect(source).toContain(`RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/${serviceDir}...`);
-      expect(source).toContain(`RUN pnpm install --frozen-lockfile --prod --ignore-scripts --filter @octogee/${serviceDir}...`);
-      expect(source).toContain("pnpm --filter @octogee/shared build");
-      if (serviceDir !== "platform-api") expect(source).toContain(`pnpm --filter @octogee/${serviceDir} build`);
-
-      expect(source).toContain("COPY core/package.json ./core/");
-      expect(source).toContain("pnpm --filter @octogee/core build");
-
-      expect(source).not.toContain("COPY core/dist");
-      expect(source).not.toContain("COPY shared/dist");
-      expect(source).not.toContain("COPY core-testing/dist");
-      expect(source).not.toContain("sync-local-file-deps.mjs");
-      expect(source).not.toContain("package-lock.json");
-    },
-  );
-
-  it("ships the Go platform API with Project Home and only the required Node adapters", () => {
+  it("ships the Go platform API with Project Home and only the obsidian-headless Node CLI", () => {
     const source = fs.readFileSync(path.join(root, "platform-api/Dockerfile"), "utf8");
     const runtime = source.split(/^FROM /mu).at(-1)!;
-    expect(source).not.toContain("COPY core-testing/src/");
-    expect(source).not.toContain("pnpm --filter @octogee/core-testing build");
-    expect(source).not.toContain("pnpm --filter @octogee/platform-api build");
+    expect(source).not.toContain("pnpm");
+    expect(source).not.toContain("COPY core/src/");
+    expect(source).not.toContain("COPY core/package.json");
+    expect(source).not.toContain("COPY shared/");
+    expect(source).not.toContain("COPY core-testing/");
     expect(source).not.toContain("/workspace/platform-api/dist");
+    expect(source).not.toContain("project-seeds.mjs");
     expect(runtime).toContain("COPY --from=go-builder /out/octogee-api /usr/local/bin/octogee-api");
-    expect(runtime).toContain("COPY platform-api/src/project-home/ ./project-home/");
-    expect(runtime).toContain('import {getConnector} from "@octogee/core/connectors"');
+    expect(runtime).toContain("COPY platform-api/project-home/ ./project-home/");
     expect(runtime).toContain("test -r node_modules/obsidian-headless/cli.js");
+    expect(runtime).toContain("test -r project-home/index.html");
     expect(runtime).toContain('CMD ["/usr/local/bin/octogee-api"]');
   });
 

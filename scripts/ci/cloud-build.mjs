@@ -205,14 +205,8 @@ export function readDigestDirectory(directory) {
   return digests;
 }
 
-const SERVICE_SOURCE_DIRS = { "fleet-controller": "fleet-controller", "gateway-edge": "gateway-edge", "octogee-api": "platform-api", "platform-api": "platform-api" };
-const SERVICE_PACKAGES = "fleet-controller|gateway-edge|octogee-api|platform-api";
-const sourceOf = path => path.replace(/^[^/]+/, directory => SERVICE_SOURCE_DIRS[directory]);
 const sourceRules = [
-  [/(?:^|\/)platform-api\/(project-home\/.+)$/, path => [`platform-api/src/${path}`]],
-  [/(?:^|\/)(?:octogee-api|platform-api)\/dist\/(octogee-api\/src\/project-home\/.+)$/, path => [sourceOf(path)]],
-  [new RegExp(`(?:^|/)(?:${SERVICE_PACKAGES})/dist/((?:${SERVICE_PACKAGES})/src/.+?)(?:\\.d\\.ts|\\.js\\.map|\\.js)$`), path => [`${sourceOf(path)}.ts`, `${sourceOf(path)}.tsx`]],
-  [new RegExp(`(?:^|/)((?:${SERVICE_PACKAGES})/src/.+)$`), path => [sourceOf(path)]],
+  [/(?:^|\/)platform-api\/(project-home\/.+)$/, path => [`platform-api/${path}`]],
   [/(?:^|\/)provisioning-service\/dist\/(src\/.+?)(?:\.d\.ts|\.js\.map|\.js)$/, path => [`provisioning-service/${path}.ts`]],
   [/(?:^|\/)core\/dist\/(.+?)(?:\.d\.ts|\.js\.map|\.js)$/, path => [`core/src/${path}.ts`]],
   [/(?:^|\/)shared\/dist\/(.+?)(?:\.d\.ts|\.js\.map|\.js)$/, path => [`shared/${path}.ts`]],
@@ -226,7 +220,7 @@ export function productFindings(paths, exists) {
     if (path.endsWith("/") || path.startsWith("usr/")) continue;
     if (/(?:^|\/)node_modules\/@octogee\/product-/.test(path)) { findings.add(path); continue; }
     if (path.includes("node_modules/")) continue;
-    if (/(?:^|\/)(?:llm-broker|fleet-controller)\/(?:src|dist)\//.test(path)) { findings.add(path); continue; }
+    if (/(?:^|\/)(?:llm-broker|fleet-controller|gateway-edge|platform-api|octogee-api)\/(?:src|dist)\//.test(path)) { findings.add(path); continue; }
     if (path.split("/").includes("product")) { findings.add(path); continue; }
     for (const [pattern, sources] of sourceRules) {
       const match = path.match(pattern);
