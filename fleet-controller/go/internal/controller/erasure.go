@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"reflect"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
 )
 
 type deletionClaim struct {
@@ -20,6 +22,10 @@ type deletionClaim struct {
 }
 
 var errDeletionChanged = errors.New("account deletion authority changed")
+
+func deletionChanged(check string) error {
+	return fmt.Errorf("%w (%s)", errDeletionChanged, check)
+}
 
 func checkDeletionClaim(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, now int64) (*platformstate.UserDeletionJob, error) {
 	claim, err := readDeletionClaim(ctx, tx, op, now)
@@ -36,48 +42,51 @@ func readDeletionClaim(ctx context.Context, tx *platformstate.Store, op platform
 		return nil, err
 	}
 	if uid == "" || id == "" || current == nil || current.Revision != op.Revision || current.Kind != op.Kind || current.Status != op.Status || current.CancellationRequestedAt != nil || current.Input["uid"] != uid || current.Input["deletionId"] != id || (current.InputUID != nil && *current.InputUID != uid) {
-		return nil, errDeletionChanged
+		return nil, deletionChanged("operation")
 	}
 	j, err := tx.Jobs.GetDeletion(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	if j == nil || j.Version != 1 || value(j.UID) != uid || j.SuspensionOperationID == nil || j.ErasureOperationID == nil || *j.SuspensionOperationID == *j.ErasureOperationID {
-		return nil, errDeletionChanged
+		return nil, deletionChanged("deletion job")
 	}
 	suspension := current
 	switch op.Kind {
 	case "suspend-user":
 		if *j.SuspensionOperationID != op.ID || j.Status != "suspension_pending" && j.Status != "suspending" {
-			return nil, errDeletionChanged
+			return nil, deletionChanged("suspension state")
 		}
 	case "erase-user":
 		if *j.ErasureOperationID != op.ID || j.Status != "hibernating" || j.SuspendedAt == nil || j.EraseAfter > now || j.EraseAfter < j.RequestedAt || j.CleanupContext == nil {
-			return nil, errDeletionChanged
+			return nil, deletionChanged("erasure state")
 		}
 		suspension, err = tx.Journal.GetOperation(ctx, *j.SuspensionOperationID)
 		if err != nil {
 			return nil, err
 		}
 		if suspension == nil || suspension.Status != "succeeded" || suspension.Kind != "suspend-user" || suspension.Input["uid"] != uid || suspension.Input["deletionId"] != id {
-			return nil, errDeletionChanged
+			return nil, deletionChanged("completed suspension")
 		}
 	default:
-		return nil, errDeletionChanged
+		return nil, deletionChanged("operation kind")
 	}
 	if j.CleanupContext != nil && (j.CleanupContext["uid"] != uid || j.CleanupContext["slug"] != value(j.Slug) || (j.CleanupContext["currentGatewayId"] != nil && textField(j.CleanupContext, "currentGatewayId") != value(j.CurrentGatewayID))) {
-		return nil, errDeletionChanged
+		return nil, deletionChanged("cleanup scope")
 	}
 	u, err := tx.Users.Get(ctx, uid)
 	if err != nil {
 		return nil, err
 	}
 	if u == nil || value(u.Slug) != value(j.Slug) || u.Gateway != nil || u.AccountLifecycle == nil {
-		return nil, errDeletionChanged
+		return nil, deletionChanged("account")
 	}
 	l, f := u.AccountLifecycle, u.Fences
-	if l.DeletionID != id || l.EraseAfter == nil || *l.EraseAfter != j.EraseAfter || (l.Status != "deletion_scheduled" && !(op.Kind == "erase-user" && l.Status == "erasing")) || f.RestoreFence != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.Migration != nil {
-		return nil, errDeletionChanged
+	if l.DeletionID != id || l.EraseAfter == nil || *l.EraseAfter != j.EraseAfter || (l.Status != "deletion_scheduled" && !(op.Kind == "erase-user" && l.Status == "erasing")) {
+		return nil, deletionChanged("account lifecycle")
+	}
+	if f.RestoreFence != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.Migration != nil {
+		return nil, deletionChanged("account fences")
 	}
 	// A completed return is evidence of a past handoff, never authority
 	// to remove a VM. Pin its exact scope when suspension starts, then
@@ -86,11 +95,15 @@ func readDeletionClaim(ctx context.Context, tx *platformstate.Store, op platform
 	r, pinned := f.PendingNativeSchedulerRetirement, suspension.Output["nativeSchedulerRetirementDigest"]
 	if r != nil || pinned != nil {
 		first := op.Kind == "suspend-user" && current.Status == "pending" && j.Status == "suspension_pending" && pinned == nil
-		if r == nil ||
-			value(j.RequestedBy) != uid || value(current.CreatedBy) != uid || value(suspension.CreatedBy) != uid ||
-			value(current.InputUID) != uid || value(suspension.InputUID) != uid ||
+		// Scheduling admits the owner or an administrator and records one
+		// requester on the job and both operations.
+		requester := value(j.RequestedBy)
+		if requester == "" || value(current.CreatedBy) != requester || value(suspension.CreatedBy) != requester {
+			return nil, deletionChanged("requester")
+		}
+		if r == nil || value(current.InputUID) != uid || value(suspension.InputUID) != uid ||
 			j.RequestedAt <= 0 || number(r["completedAt"]) > j.RequestedAt {
-			return nil, errDeletionChanged
+			return nil, deletionChanged("scheduler return")
 		}
 		confirmed, err := adminapi.ConfirmedSchedulerRetirement(ctx, tx, *u)
 		if err != nil {
@@ -102,7 +115,7 @@ func readDeletionClaim(ctx context.Context, tx *platformstate.Store, op platform
 		}
 		claim.returnDigest = contentDigest(data)
 		if !confirmed || !first && pinned != claim.returnDigest {
-			return nil, errDeletionChanged
+			return nil, deletionChanged("scheduler return proof")
 		}
 	}
 	assignments, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
@@ -110,7 +123,7 @@ func readDeletionClaim(ctx context.Context, tx *platformstate.Store, op platform
 		return nil, err
 	}
 	if len(assignments) > 0 {
-		return nil, errDeletionChanged
+		return nil, deletionChanged("gateway assignment")
 	}
 	return claim, nil
 }
@@ -254,8 +267,14 @@ func (d *deploymentReconciler) suspendAccount(ctx context.Context, op platformst
 			if handled, err := d.finishDeletingPark(ctx, op, j); handled || err != nil {
 				return err
 			}
-			if err := d.unmountUser(ctx, gateway, op.ID, value(j.Slug)); err != nil {
-				return d.confirmReturnedEviction(ctx, op, j, err)
+			retired, err := d.retiredSharedMount(ctx, gateway)
+			if err != nil {
+				return err
+			}
+			if !retired {
+				if err := d.unmountUser(ctx, gateway, op.ID, value(j.Slug)); err != nil {
+					return d.confirmReturnedEviction(ctx, op, j, err)
+				}
 			}
 			return d.store.Journal.PatchOperation(ctx, op.ID, map[string]any{"steps": []any{map[string]any{"name": "unmount-gateway", "status": status}}, "lastProgressAt": d.now().UnixMilli()}, opFence(op))
 		}
@@ -283,6 +302,16 @@ func (d *deploymentReconciler) suspendAccount(ctx context.Context, op platformst
 		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "succeeded", "completedAt": now, "steps": steps}, opFence(op))
 	})
 }
+
+// Scheduling a deletion removes the assignment, so a drain can retire the
+// Shared gateway before suspension asks it to unmount the user.
+func (d *deploymentReconciler) retiredSharedMount(ctx context.Context, id string) (bool, error) {
+	if !convergence.IsSharedPoolSlotID(id) {
+		return false, nil
+	}
+	return (&storeErasure{d: d}).retiredShared(ctx, id)
+}
+
 func hasUnmount(steps []any) bool {
 	for _, raw := range steps {
 		step, _ := raw.(map[string]any)
@@ -355,10 +384,59 @@ func (d *deploymentReconciler) retireAccountGateways(ctx context.Context, op pla
 		proofs[id] = map[string]any{"gatewayId": id, "operationId": prior.ID, "version": *root.RetirementVersion, "completedAt": *prior.CompletedAt, "runtime": runtime}
 		return false, d.store.Jobs.PatchDeletion(ctx, j.DeletionID, map[string]any{"retiredGatewayProofs": proofs, "updatedAt": d.now().UnixMilli()}, deletionFence(j))
 	}
+	if home != "" && proofs[home] == nil {
+		proof, err := d.sweptBuilderProof(ctx, uid, value(j.Slug), home)
+		if err != nil {
+			return false, err
+		}
+		proofs[home] = proof
+		return false, d.store.Jobs.PatchDeletion(ctx, j.DeletionID, map[string]any{"retiredGatewayProofs": proofs, "updatedAt": d.now().UnixMilli()}, deletionFence(j))
+	}
 	if home != "" && proofs[home]["runtime"] != "gce-vm" || home == "" && (owner.Home.HomeDisk != nil || owner.Home.HomeArchive != nil || owner.Home.Computer != nil) {
 		return false, errDeletionChanged
 	}
 	return true, nil
+}
+
+// Placement deletes a Builder root once its retirement succeeds, while the
+// owner keeps the parked computer. The retirement journal then remains the
+// only evidence that the gateway of that computer stopped.
+func (d *deploymentReconciler) sweptBuilderProof(ctx context.Context, uid, slug, id string) (map[string]any, error) {
+	var proof map[string]any
+	err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.swept-builder-proof", ReadOnly: true}, func(tx *platformstate.Store) error {
+		proof = nil
+		root, err := tx.Gateways.GetRoot(ctx, id)
+		if err != nil {
+			return err
+		}
+		rt, err := tx.FleetRegistry.Get(ctx, id)
+		if err != nil {
+			return err
+		}
+		if root != nil || rt != nil {
+			return deletionChanged("retired Builder still registered")
+		}
+		retired, err := tx.Journal.ListLegacyBuilderRetirements(ctx, uid)
+		if err != nil {
+			return err
+		}
+		for _, op := range retired {
+			if textField(op.Input, "gatewayId") != id {
+				continue
+			}
+			version := number(op.Input["retirementClaimVersion"])
+			if proof != nil || slug == "" || value(op.GatewayID) != id || op.Input["uid"] != uid || op.Input["userSlug"] != slug || version <= 0 ||
+				op.CreatedAt <= 0 || op.CompletedAt == nil || *op.CompletedAt < op.CreatedAt || op.SupersededBy != nil || op.RolledBack != nil && *op.RolledBack {
+				return deletionChanged("retired Builder proof")
+			}
+			proof = map[string]any{"gatewayId": id, "operationId": op.ID, "version": version, "completedAt": *op.CompletedAt, "runtime": "gce-vm"}
+		}
+		if proof == nil {
+			return deletionChanged("retired Builder proof")
+		}
+		return adminapi.RetirementUnoccupied(ctx, tx, id, textField(proof, "operationId"))
+	})
+	return proof, err
 }
 
 func (d *deploymentReconciler) beginErasure(ctx context.Context, op platformstate.OperationRecord) error {
