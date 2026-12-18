@@ -25,22 +25,22 @@ describe("package checks selected before runner allocation", () => {
     ]);
   });
 
-  it("runs the Go controller and shared PostgreSQL job for the Go controller", () => {
-    expect(names(["fleet-controller/go/internal/controller/worker.go"])).toEqual(expect.arrayContaining(["core", "fleet-controller"]));
+  it("runs the Go controller and shared Go PostgreSQL job for the Go controller", () => {
+    expect(names(["fleet-controller/go/internal/controller/worker.go"])).toEqual(expect.arrayContaining(["go-postgres", "fleet-controller"]));
   });
 
-  it("runs the shared PostgreSQL job for every Go module whose PostgreSQL tests it runs", () => {
+  it("runs the shared Go PostgreSQL job for every Go module whose PostgreSQL tests it runs", () => {
     const script = readFileSync(new URL("../ci/core-postgres.mjs", import.meta.url), "utf8");
     const modules = [...script.matchAll(/cwd: join\(root, "([a-z-]+\/go)"\)/gu)].map(match => match[1]);
     expect(modules).toEqual(expect.arrayContaining(["core/go", "fleet-controller/go", "platform-api/go", "llm-broker/go", "gateway-supervisor/go"]));
     for (const module of modules) {
-      expect(names([`${module}/internal/store.go`]), module).toContain("core");
+      expect(names([`${module}/internal/store.go`]), module).toContain("go-postgres");
     }
   });
 
   it("includes build consumers and combines changed components", () => {
     expect(names(["llm-broker/go/main.go", "fleet-controller/go/main.go"])).toEqual([
-      "scripts", "core", "llm-broker", "fleet-controller", "platform-api", "tests", "release-artifacts",
+      "scripts", "go-postgres", "llm-broker", "fleet-controller", "platform-api", "tests", "release-artifacts",
     ]);
   });
 
