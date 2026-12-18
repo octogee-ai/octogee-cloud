@@ -46,6 +46,7 @@ type ResourceOptions struct {
 	AuthorizationInterval time.Duration
 	IdleTimeout           time.Duration
 	Log                   func(message string, fields map[string]any)
+	TrustHops             int
 }
 
 type resource struct {
@@ -97,6 +98,21 @@ func NewResourceHandler(opts ResourceOptions) http.Handler {
 	}
 	if opts.Log == nil {
 		opts.Log = func(string, map[string]any) {}
+	}
+	if opts.TrustHops <= 0 {
+		if opts.Getenv != nil {
+			if raw := strings.TrimSpace(opts.Getenv("OCTOGEE_TRUST_PROXY_HOPS")); raw != "" {
+				if hops, err := auth.TrustProxyHopsFromEnv(raw); err == nil {
+					opts.TrustHops = hops
+				} else {
+					opts.TrustHops = 2
+				}
+			} else {
+				opts.TrustHops = 2
+			}
+		} else {
+			opts.TrustHops = 2
+		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id, path, ok := Route(r.RequestURI, opts.GatewayID)
@@ -242,9 +258,14 @@ func proxy(w http.ResponseWriter, r *http.Request, opts ResourceOptions, binding
 		}
 	}
 	if token != "" {
-		identity, err := openclawrpc.OpenClawProxyIdentityHeaders(binding.UID, auth.ClientIP(r, 2), "https", "")
+		identity, err := openclawrpc.OpenClawProxyIdentityHeaders(binding.UID, auth.ClientIP(r, opts.TrustHops), "https", "")
 		origin, originErr := openclawrpc.OpenClawProxyOrigin(opts.Getenv)
 		if err != nil || originErr != nil {
+			logErr := err
+			if logErr == nil {
+				logErr = originErr
+			}
+			opts.Log("Mobile HTTP proxy identity unavailable", map[string]any{"error": logErr.Error()})
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}

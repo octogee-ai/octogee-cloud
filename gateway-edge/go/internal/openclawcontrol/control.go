@@ -1077,6 +1077,7 @@ type SurfaceOptions struct {
 	Client             *http.Client
 	DialContext        func(ctx context.Context, network, addr string) (net.Conn, error)
 	Getenv             func(string) string
+	TrustHops          int
 }
 
 type Surface struct {
@@ -1153,6 +1154,17 @@ func NewSurface(opts SurfaceOptions) (*Surface, error) {
 	}
 	if opts.MobileLimiter == nil {
 		opts.MobileLimiter = NewMobileResourceLimiter()
+	}
+	if opts.TrustHops <= 0 {
+		if raw := strings.TrimSpace(opts.Getenv("OCTOGEE_TRUST_PROXY_HOPS")); raw != "" {
+			if hops, err := auth.TrustProxyHopsFromEnv(raw); err == nil {
+				opts.TrustHops = hops
+			} else {
+				opts.TrustHops = 2
+			}
+		} else {
+			opts.TrustHops = 2
+		}
 	}
 	return &Surface{
 		opts:          opts,
@@ -1232,7 +1244,18 @@ func (s *Surface) recordPolicy(reason string) {
 	})
 }
 
+func (s *Surface) upstreamOrigin() string {
+	origin := strings.TrimSpace(s.opts.APIOrigin)
+	if origin == "" {
+		origin, _ = openclawrpc.OpenClawProxyOrigin(s.opts.Getenv)
+	}
+	return origin
+}
+
 func (s *Surface) HTTPHandler(trustHops int) http.Handler {
+	if trustHops < 0 {
+		trustHops = s.opts.TrustHops
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.opts.GatewayClass != "isolated" {
 			writeDashboardFailure(w, r, s.opts.AppOrigin, http.StatusForbidden, map[string]any{"error": "control-ui-isolated-only"})
@@ -1255,7 +1278,7 @@ func (s *Surface) HTTPHandler(trustHops int) http.Handler {
 			s.handleLaunch(w, r, gwID, rest[len("/launch/"):])
 			return
 		}
-		s.handleAssetProxy(w, r, gwID)
+		s.handleAssetProxy(w, r, gwID, trustHops)
 	})
 }
 
@@ -1332,7 +1355,7 @@ func (s *Surface) handleLaunch(w http.ResponseWriter, r *http.Request, gwID, tic
 	w.WriteHeader(http.StatusSeeOther)
 }
 
-func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID string) {
+func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID string, trustHops int) {
 	started := time.Now()
 	outcome := "error"
 	defer func() { s.recordHTTP("asset", outcome, time.Since(started)) }()
@@ -1427,15 +1450,24 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 		}
 	}
 	upReq.Host = s.opts.UpstreamBase.Host
-	upReq.Header.Set("Origin", s.opts.APIOrigin)
+	if origin := s.upstreamOrigin(); origin != "" {
+		upReq.Header.Set("Origin", origin)
+	}
 	upReq.Header.Set("Accept-Encoding", "identity")
 	if perUser {
-		hdr, err := openclawrpc.OpenClawProxyIdentityHeaders(sess.UID, auth.ClientIP(r, 2), "https", "")
-		if err == nil {
-			for k, vals := range hdr {
-				for _, v := range vals {
-					upReq.Header.Set(k, v)
-				}
+		hdr, err := openclawrpc.OpenClawProxyIdentityHeaders(sess.UID, auth.ClientIP(r, trustHops), "https", "")
+		if err != nil {
+			s.opts.Logger.Warn("OpenClaw asset proxy identity headers invalid", logging.Fields{
+				"gatewayId": gwID,
+				"error":     err.Error(),
+			})
+			outcome = "upstream_unavailable"
+			writeDashboardFailure(w, r, s.opts.AppOrigin, http.StatusBadGateway, map[string]any{"error": "openclaw-upstream-unavailable", "retryable": false})
+			return
+		}
+		for k, vals := range hdr {
+			for _, v := range vals {
+				upReq.Header.Set(k, v)
 			}
 		}
 	} else {
@@ -1595,7 +1627,8 @@ func (s *Surface) AttachWSRoutes(router *ws.UpgradeRouter) {
 			return up, true
 		},
 		AllowOrigin: func(origin string, has bool) bool {
-			return has && origin == s.opts.APIOrigin
+			want := s.upstreamOrigin()
+			return has && want != "" && origin == want
 		},
 		MaxPayloadBytes: MaxBrowserWSFrameBytes,
 		Authorize: func(r *http.Request) error {
@@ -1789,17 +1822,24 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 	upURL := strings.Replace(s.opts.UpstreamBase.String(), "http", "ws", 1) + requestPath
 	var hdr http.Header
 	if perUser {
-		h, err := openclawrpc.OpenClawProxyIdentityHeaders(sess.UID, auth.ClientIP(r, 2), "https", "")
-		if err == nil {
-			hdr = h
-			origin := s.opts.APIOrigin
-			if origin == "" {
-				origin, _ = openclawrpc.OpenClawProxyOrigin(s.opts.Getenv)
-			}
-			if origin != "" {
-				hdr.Set("Origin", origin)
-			}
+		h, err := openclawrpc.OpenClawProxyIdentityHeaders(sess.UID, auth.ClientIP(r, s.opts.TrustHops), "https", "")
+		if err != nil {
+			s.opts.Logger.Warn("OpenClaw control WS proxy identity headers invalid", logging.Fields{
+				"gatewayId": sess.GatewayID,
+				"error":     err.Error(),
+			})
+			s.recordWS("connect", "error")
+			socketRelease()
+			_ = browser.WriteClose(ws.CloseInternalServerErr, "proxy-identity-unavailable")
+			return
 		}
+		hdr = h
+	}
+	if origin := s.upstreamOrigin(); origin != "" {
+		if hdr == nil {
+			hdr = make(http.Header)
+		}
+		hdr.Set("Origin", origin)
 	}
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	upstream, _, err := ws.Dial(dialCtx, upURL, ws.DialOptions{

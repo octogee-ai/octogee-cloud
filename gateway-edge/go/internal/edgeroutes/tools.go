@@ -865,7 +865,12 @@ func (ts *ToolSurface) Handler() http.Handler {
 				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "media_unavailable"})
 				return
 			}
-			hdr, _ := openclawrpc.OpenClawProxyIdentityHeaders(live.session.Context.UID, openclawrpc.PodClientAddress(), "https", "")
+			hdr, err := openclawrpc.OpenClawProxyIdentityHeaders(live.session.Context.UID, openclawrpc.PodClientAddress(), "https", "")
+			if err != nil {
+				ts.cfg.Log("Tool media proxy identity headers invalid", map[string]any{"error": err.Error()})
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "media_unavailable"})
+				return
+			}
 			for k, vals := range hdr {
 				for _, v := range vals {
 					reqUp.Header.Add(k, v)
@@ -1583,7 +1588,13 @@ func (ts *ToolSurface) bridgeToolStream(browser *ws.Conn, grant *streamGrant) {
 		return
 	}
 	targetURL := strings.Replace(strings.TrimRight(upBase.String(), "/"), "http", "ws", 1) + grant.path
-	hdr, _ := openclawrpc.OpenClawProxyIdentityHeaders(grant.live.session.Context.UID, openclawrpc.PodClientAddress(), "https", "")
+	hdr, err := openclawrpc.OpenClawProxyIdentityHeaders(grant.live.session.Context.UID, openclawrpc.PodClientAddress(), "https", "")
+	if err != nil {
+		ts.cfg.Log("Tool stream proxy identity headers invalid", map[string]any{"error": err.Error()})
+		ts.retireGrant(grant)
+		_ = browser.WriteClose(ws.CloseInternalServerErr, "Tool stream unavailable")
+		return
+	}
 	if origin, err := openclawrpc.OpenClawProxyOrigin(ts.getenv); err == nil {
 		hdr.Set("Origin", origin)
 	}
