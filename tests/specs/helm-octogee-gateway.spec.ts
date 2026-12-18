@@ -917,7 +917,7 @@ describe("charts/octogee-gateway/ — gateway-edge sidecar (chat-proxy folded in
     const wsBlock = containerBlock(dep, "gateway-edge");
     expect(wsBlock).toMatch(/containerPort:\s*3001/);
     expect(wsBlock).toMatch(
-      /startupProbe:[\s\S]*?path:\s*\/health[\s\S]*?periodSeconds:\s*10[\s\S]*?failureThreshold:\s*60/,
+      /startupProbe:[\s\S]*?path:\s*\/health[\s\S]*?periodSeconds:\s*2[\s\S]*?failureThreshold:\s*300/,
     );
     expect(wsBlock).toMatch(/livenessProbe:[\s\S]*?path:\s*\/health/);
   });

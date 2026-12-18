@@ -249,7 +249,7 @@ describe("gateway-boot — identity-pure boot (GATEWAY-SIMPLE-ROLL-SPEC)", () =>
     expect(auxIdx).toBeGreaterThan(openclawIdx);
     expect(gatewayDeployment).toMatch(/startupProbe:[\s\S]*?path:\s*\/startup-ready[\s\S]*?port:\s*\{\{ \.Values\.env\.fleetControllerPort/);
     expect(gatewayValues).toMatch(
-      /startup:\s+initialDelaySeconds:\s*15\s+periodSeconds:\s*10\s+failureThreshold:\s*60/,
+      /startup:\s+initialDelaySeconds:\s*3\s+periodSeconds:\s*3\s+failureThreshold:\s*200/,
     );
   });
 

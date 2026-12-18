@@ -44,14 +44,14 @@ func TestReaperAndOrphanClassification(t *testing.T) {
 }
 
 func TestStrandedSourceBackoffAndTracker(t *testing.T) {
-	if got := StrandedSourceBackoffMs(1); got != 60_000 {
-		t.Fatalf("expected 60s for 1st failure, got %d", got)
+	if got := StrandedSourceBackoffMs(1); got != 10_000 {
+		t.Fatalf("expected 10s for 1st failure, got %d", got)
 	}
-	if got := StrandedSourceBackoffMs(2); got != 120_000 {
-		t.Fatalf("expected 120s for 2nd failure, got %d", got)
+	if got := StrandedSourceBackoffMs(2); got != 20_000 {
+		t.Fatalf("expected 20s for 2nd failure, got %d", got)
 	}
 	if got := StrandedSourceBackoffMs(20); got != StrandedSourceMaxBackoffMs {
-		t.Fatalf("expected capped 30m backoff, got %d", got)
+		t.Fatalf("expected capped 5m backoff, got %d", got)
 	}
 
 	tracker := NewStrandedSourceTracker()
@@ -60,16 +60,16 @@ func TestStrandedSourceBackoffAndTracker(t *testing.T) {
 		t.Fatal("expected fresh op to be due")
 	}
 	_, nextAt, exhausted := tracker.RecordFailure(op, 1000)
-	if exhausted || nextAt != 61_000 {
+	if exhausted || nextAt != 11_000 {
 		t.Fatalf("unexpected 1st failure state: nextAt=%d exhausted=%v", nextAt, exhausted)
 	}
-	if tracker.Due(op, 30_000) {
+	if tracker.Due(op, 5_000) {
 		t.Fatal("expected op inside backoff window not to be due")
 	}
-	if !tracker.Due(op, 61_000) {
+	if !tracker.Due(op, 11_000) {
 		t.Fatal("expected op after backoff window to be due")
 	}
-	if keepWaiting := tracker.RecordTransientRefusal(op, "fleet-state-changed", 61_000); !keepWaiting {
+	if keepWaiting := tracker.RecordTransientRefusal(op, "fleet-state-changed", 11_000); !keepWaiting {
 		t.Fatal("expected transient refusal to keep waiting")
 	}
 	tracker.Settle(op)

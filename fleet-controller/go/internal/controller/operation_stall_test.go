@@ -43,7 +43,7 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 			t.Fatal("worker did not retry")
 		}
 		op := read()
-		if op.Attempts == nil || *op.Attempts != i || op.NextAttemptAt == nil || *op.NextAttemptAt != now+30000 || len(op.AttemptHistory) != i {
+		if op.Attempts == nil || *op.Attempts != i || op.NextAttemptAt == nil || *op.NextAttemptAt != now+quickReadinessDelayMs || len(op.AttemptHistory) != i {
 			t.Fatal("missing retry evidence")
 		}
 		check(d.operationTick(ctx))
@@ -141,11 +141,11 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 			}
 		}
 		o := read()
-		if !legacyReadinessDue(o, now+30000) || legacyReadinessDue(o, now+29999) {
+		if !legacyReadinessDue(o, now+5000) || legacyReadinessDue(o, now+4999) {
 			t.Fatal("legacy deadline")
 		}
-		due := selectOperations([]platformstate.OperationRecord{o}, now+30000)
-		if len(due) != 1 || *due[0].NextAttemptAt != now+30000 || *read().NextAttemptAt != now+480000 {
+		due := selectOperations([]platformstate.OperationRecord{o}, now+5000)
+		if len(due) != 1 || *due[0].NextAttemptAt != now+5000 || *read().NextAttemptAt != now+480000 {
 			t.Fatal("did not select a copy")
 		}
 		manual := now + 480001
@@ -160,18 +160,23 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 		} {
 			v := read()
 			change(&v)
-			if legacyReadinessDue(v, now+30000) {
+			if legacyReadinessDue(v, now+5000) {
 				t.Fatal("changed wait admitted")
 			}
 		}
 		onset := now
-		for i := 0; i < 60; i++ {
-			now += 30000
+		for i := 0; i < 25; i++ {
+			now += 5000
 			check(failureErr(d.recordFailure(ctx, read(), now, errMoveRosterMounting)))
 			op := read()
-			if *op.NextAttemptAt != now+30000 || repeatedFailures(op).stalled != onset || len(op.AttemptHistory) > 20 {
+			if *op.NextAttemptAt != now+5000 || repeatedFailures(op).stalled != onset || len(op.AttemptHistory) > 20 {
 				t.Fatalf("lost stall onset or cap at %d", i)
 			}
+		}
+		now = onset + stallInterval
+		check(failureErr(d.recordFailure(ctx, read(), now, errMoveRosterMounting)))
+		if op := read(); *op.NextAttemptAt != now+5000 || repeatedFailures(op).stalled != onset || len(op.AttemptHistory) > 20 {
+			t.Fatal("lost stall onset at park boundary")
 		}
 		check(d.observeStalls(ctx, metrics))
 		if number(read().StallPark["stalledSince"]) != onset {

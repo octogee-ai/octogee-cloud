@@ -209,19 +209,16 @@ func (s *fleetSnapshot) prewarmBackoff(root platformstate.GatewayRoot, owner pla
 		since = *op.CompletedAt
 	}
 	age := s.now - since
-	if (op.Status == "failed" || op.Status == "rolled-back") && age < 300000 {
+	if (op.Status == "failed" || op.Status == "rolled-back") && age < 30000 {
 		return releaseDecision{"failed", "none", "Previous guest installation failed", since}
 	}
-	if op.Output["prewarmState"] != "ineligible" || age >= 900000 || root.UpdatedAt > since || owner.UpdatedAt > since {
+	if op.Output["prewarmState"] != "ineligible" || age >= 60000 || root.UpdatedAt > since || owner.UpdatedAt > since {
 		return next
 	}
 	if reason := asString(op.Output["ineligibleReason"]); reason != "" && op.Input["environmentRollout"] == true {
 		return releaseDecision{"blocked", "none", reason, since}
 	}
-	if age < 300000 {
-		return releaseDecision{"blocked", "none", "Previous prewarm was ineligible", since}
-	}
-	return next
+	return releaseDecision{"blocked", "none", "Previous prewarm was ineligible", since}
 }
 
 func (s *fleetSnapshot) canPlanSharedChartReplacement(root platformstate.GatewayRoot, payload map[string]any) bool {
