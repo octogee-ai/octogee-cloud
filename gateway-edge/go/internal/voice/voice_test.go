@@ -403,3 +403,116 @@ func TestVoiceWSRouteEndToEndOverPipeListener(t *testing.T) {
 		t.Fatal("expected voice grant revoked on close")
 	}
 }
+
+func TestSpectralVadEdgeCases(t *testing.T) {
+	vad := NewSpectralVad()
+	if got := vad.Process(make([]float32, 100)); got != 0 {
+		t.Fatalf("wrong frame length scored %f, want 0", got)
+	}
+
+	var f VadFramer
+	quietHiss := synthPCM16Sine(7500, 0.004, VADFrameSamples)
+	quietFrames := f.Push(quietHiss)
+	if len(quietFrames) != 1 {
+		t.Fatalf("expected 1 quiet frame, got %d", len(quietFrames))
+	}
+	if p := vad.Process(quietFrames[0]); p >= 0.2 {
+		t.Fatalf("expected quiet high-frequency hiss < 0.2, got %f", p)
+	}
+
+	loudHiss := synthPCM16Sine(7500, 0.05, VADFrameSamples)
+	loudHissFrames := f.Push(loudHiss)
+	loudSpeech := synthPCM16Sine(600, 0.05, VADFrameSamples)
+	loudSpeechFrames := f.Push(loudSpeech)
+	if len(loudHissFrames) != 1 || len(loudSpeechFrames) != 1 {
+		t.Fatalf("expected 1 frame each, got %d and %d", len(loudHissFrames), len(loudSpeechFrames))
+	}
+	hissProb := vad.Process(loudHissFrames[0])
+	speechProb := vad.Process(loudSpeechFrames[0])
+	if speechProb <= hissProb {
+		t.Fatalf("expected 600Hz speech (%f) > 7500Hz hiss (%f) at equal amplitude", speechProb, hissProb)
+	}
+
+	vad.Reset()
+	speech := synthPCM16Sine(600, 0.35, VADFrameSamples)
+	sFrames := f.Push(speech)
+	if len(sFrames) != 1 {
+		t.Fatalf("expected 1 speech frame, got %d", len(sFrames))
+	}
+	if p := vad.Process(sFrames[0]); p < 0.5 {
+		t.Fatalf("expected speech probability >= 0.5 after Reset, got %f", p)
+	}
+}
+
+func TestEndpointerBehavior(t *testing.T) {
+	const frameMs = 32
+	runProbs := func(ep *Endpointer, probs []float64) []EndpointerEvent {
+		var out []EndpointerEvent
+		for i, p := range probs {
+			if ev := ep.Push(p, int64(i*frameMs)); ev != nil {
+				out = append(out, *ev)
+			}
+		}
+		return out
+	}
+	fill := func(n int, v float64) []float64 {
+		s := make([]float64, n)
+		for i := range s {
+			s[i] = v
+		}
+		return s
+	}
+	concat := func(parts ...[]float64) []float64 {
+		var out []float64
+		for _, p := range parts {
+			out = append(out, p...)
+		}
+		return out
+	}
+	eventTypes := func(evs []EndpointerEvent) string {
+		var ts []string
+		for _, e := range evs {
+			ts = append(ts, e.Type)
+		}
+		return strings.Join(ts, ",")
+	}
+
+	spurious := runProbs(NewEndpointer(EndpointerProfiles["normal"]), concat(fill(2, 0.05), []float64{0.9}, fill(30, 0.05)))
+	if len(spurious) != 0 {
+		t.Fatalf("single spurious frame emitted %+v", spurious)
+	}
+
+	blip := runProbs(NewEndpointer(EndpointerProfiles["normal"]), concat(fill(3, 0.9), fill(30, 0.05)))
+	if eventTypes(blip) != "speech.start,speech.discard" {
+		t.Fatalf("short blip events = %q", eventTypes(blip))
+	}
+
+	paused := runProbs(NewEndpointer(EndpointerProfiles["normal"]), concat(fill(10, 0.9), fill(10, 0.05), fill(10, 0.9), fill(30, 0.05)))
+	if eventTypes(paused) != "speech.start,speech.end" {
+		t.Fatalf("short pause events = %q", eventTypes(paused))
+	}
+
+	waitProbs := concat(fill(10, 0.9), fill(25, 0.05))
+	if got := eventTypes(runProbs(NewEndpointer(EndpointerProfiles["normal"]), waitProbs)); got != "speech.start,speech.end" {
+		t.Fatalf("normal profile events = %q", got)
+	}
+	if got := eventTypes(runProbs(NewEndpointer(EndpointerProfiles["patient"]), waitProbs)); got != "speech.start" {
+		t.Fatalf("patient profile events = %q", got)
+	}
+
+	maxProf := EndpointerProfiles["normal"]
+	maxProf.MaxSpeechMs = 1000
+	mono := runProbs(NewEndpointer(maxProf), fill(60, 0.9))
+	if eventTypes(mono) != "speech.start,speech.end,speech.start" || mono[1].Reason != "max" {
+		t.Fatalf("monologue max duration events = %+v", mono)
+	}
+
+	ep := NewEndpointer(EndpointerProfiles["normal"])
+	if ev := ep.ForceEnd(10); ev != nil {
+		t.Fatalf("ForceEnd while idle returned %+v", ev)
+	}
+	runProbs(ep, fill(5, 0.9))
+	if ev := ep.ForceEnd(1000); ev == nil || ev.Type != "speech.end" || ev.SpeechMs != 3*frameMs || ep.IsSpeaking() {
+		t.Fatalf("ForceEnd while speaking = %+v speaking=%v", ev, ep.IsSpeaking())
+	}
+}

@@ -1,14 +1,14 @@
 {
   "platformEntrypoints": [
-    "platform/platform-api/src/app.ts",
-    "platform/platform-api/src/main.ts",
-    "platform/gateway-edge/src/index.ts",
-    "platform/gateway-edge/src/main.ts",
-    "platform/fleet-controller/src/index.ts",
-    "platform/fleet-controller/src/main.ts",
+    "platform/platform-api/go/cmd/octogee-api/main.go",
+    "platform/gateway-edge/go/cmd/gateway-edge/main.go",
+    "platform/fleet-controller/go/main.go",
     "platform/llm-broker/go/main.go"
   ],
   "platformRoots": [
+    "platform/platform-api/go/",
+    "platform/gateway-edge/go/",
+    "platform/fleet-controller/go/",
     "platform/llm-broker/go/",
     "platform/desktop/",
     "platform/gateway/",

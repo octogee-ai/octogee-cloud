@@ -3,8 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { REQUIRED_ENV } from "../../gateway-edge/src/lib/required-env";
 import { createStubHost, REPO_ROOT, type StubHost } from "./deploy/stub-host";
+
+const REQUIRED_ENV = ["GCP_PROJECT_ID"] as const;
 
 const SCRIPT = join(REPO_ROOT, "scripts/ops/eks-install.sh");
 const ACCOUNT = "123456789012";
@@ -255,6 +256,8 @@ describe("eks-install.sh", () => {
     });
 
     it("gives each gateway's edge every variable gateway-edge requires, as the kind install does", () => {
+      const serverGo = readFileSync(join(REPO_ROOT, "gateway-edge/go/internal/server/server.go"), "utf8");
+      for (const key of REQUIRED_ENV) expect(serverGo).toContain(`"${key}"`);
       for (const file of ["scripts/ops/eks/values.yaml", "scripts/ops/kind/values.yaml"]) {
         const env = parse(readFileSync(join(REPO_ROOT, file), "utf8"))["glm-controller"].gatewayValues.gatewayEdge.env;
         for (const key of REQUIRED_ENV) expect(env[key], `${file} ${key}`).toMatch(/\S/);

@@ -53,10 +53,10 @@ describe("factory deny-list scan", () => {
 
   it("skips test files and still reports the same text in the code beside them", () => {
     const denied = "project: octogee-test, a 14-day trial";
-    const root = tree({ "fleet-controller/src/__tests__/reconcile.spec.ts": denied, "fleet-controller/src/reconcile.ts": denied });
+    const root = tree({ "gateway-edge/src/__tests__/reconcile.spec.ts": denied, "gateway-edge/src/reconcile.ts": denied });
     expect(scanTree(root).hits).toEqual([
-      { file: "fleet-controller/src/reconcile.ts", line: 1, rule: "TEST environment identity", text: "octogee-test" },
-      { file: "fleet-controller/src/reconcile.ts", line: 1, rule: "trial", text: "trial" },
+      { file: "gateway-edge/src/reconcile.ts", line: 1, rule: "TEST environment identity", text: "octogee-test" },
+      { file: "gateway-edge/src/reconcile.ts", line: 1, rule: "trial", text: "trial" },
     ]);
   });
 });
@@ -425,11 +425,11 @@ describe("factory deny-list test files", () => {
   it.each([
     "scripts/__tests__/factory-deny-list-scan.spec.ts",
     "scripts/__tests__/source-transfer-launcher.test.py",
-    "fleet-controller/src/__tests__/fixtures/placement-policy.ts",
+    "gateway-edge/src/__tests__/fixtures/placement-policy.ts",
     "core/src/fleet-signature.spec.ts",
     "platform-api/src/__tests__/byok-broker.emulator.spec.ts",
     "gateway/openclaw-tarball/npm-distribution.test.mjs",
-    "gateway-edge/src/test-setup/public-app-origins.ts",
+    "platform-api/src/test-setup/public-app-origins.ts",
     "core/src/fixtures/fleet-keys.ts",
     "desktop/fixtures/computer-tool-acceptance.html",
     "desktop/image/test_firewall.py",
@@ -449,14 +449,14 @@ describe("factory deny-list test files", () => {
     "scripts/ci/factory-deny-list-scan.ts",
     "desktop/acceptance/display-resize.py",
     "desktop/image/attest_boot.py",
-    "fleet-controller/src/latest-release.ts",
+    "fleet-controller/go/main.go",
   ])("does not classify %s as a test file", path => {
     expect(isTestFile(path)).toBe(false);
   });
 
   it("reports no rule on a test file and reports the same text in a non-test file", () => {
     const denied = "deploy to octogee-test, then run the trial checkout";
-    expect(ruleHits("gateway-edge/src/__tests__/billing.spec.ts", denied)).toEqual([]);
-    expect(ruleHits("gateway-edge/src/billing.ts", denied)).toEqual([["TEST environment identity", "octogee-test"], ["trial", "trial"]]);
+    expect(ruleHits("platform-api/src/__tests__/billing.spec.ts", denied)).toEqual([]);
+    expect(ruleHits("platform-api/src/billing.ts", denied)).toEqual([["TEST environment identity", "octogee-test"], ["trial", "trial"]]);
   });
 });
