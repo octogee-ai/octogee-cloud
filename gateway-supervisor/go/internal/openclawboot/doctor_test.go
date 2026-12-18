@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 )
@@ -187,11 +188,6 @@ func TestPostgresSourceDoctorBootIntegration(t *testing.T) {
 	}
 	t.Setenv("OPENCLAW_CONFIG_PATH", filepath.Join(root, "openclaw.json"))
 	t.Setenv("OPENCLAW_AGENT_STORE_DSN", dsn)
-	pkg, err := filepath.Abs("../../../package.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("OCTOGEE_CORE_RESOLVE_FROM", pkg)
 	schema := fmt.Sprintf("doctor_fixture_%d", time.Now().UnixNano())
 	req.PostgresAgentStores[0].Schema = schema
 	ops := runtimerestore.NodeAnchorOps{}
@@ -199,24 +195,23 @@ func TestPostgresSourceDoctorBootIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	sql := func(query string) {
-		cmd := exec.Command("node", "--input-type=module", "-e", `
-import {createRequire} from 'node:module';
-import {DatabaseSync} from 'node:sqlite';
-const pg=createRequire(process.env.OCTOGEE_CORE_RESOLVE_FROM)('pg');
-const client=new pg.Client({connectionString:process.env.OCTOGEE_TEST_POSTGRES_DSN});
-await client.connect();
-try {
-await client.query(process.argv[1]);
-if (process.argv[1].includes('CREATE SCHEMA')) {
- const db=new DatabaseSync(process.argv[2]);
- db.exec("CREATE TABLE cron_jobs (agent_id text); INSERT INTO cron_jobs VALUES ('octogee-alice-coach')");
- db.close();
-}
-} finally {await client.end()}
-`, query, runtimerestore.LocalStateStorePath(root))
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("fixture: %v %s", err, out)
+		conn, err := pgx.Connect(context.Background(), dsn)
+		if err != nil {
+			t.Fatalf("fixture pgx connect: %v", err)
 		}
+		defer conn.Close(context.Background())
+		if _, err := conn.Exec(context.Background(), query); err != nil {
+			t.Fatalf("fixture sql: %v", err)
+		}
+	}
+	sqliteCmd := exec.Command("node", "--input-type=module", "-e", `
+import {DatabaseSync} from 'node:sqlite';
+const db=new DatabaseSync(process.argv[1]);
+db.exec("CREATE TABLE cron_jobs (agent_id text); INSERT INTO cron_jobs VALUES ('octogee-alice-coach')");
+db.close();
+`, runtimerestore.LocalStateStorePath(root))
+	if out, err := sqliteCmd.CombinedOutput(); err != nil {
+		t.Fatalf("fixture sqlite: %v %s", err, out)
 	}
 	t.Cleanup(func() { sql("DROP SCHEMA IF EXISTS " + schema + " CASCADE") })
 	sql(fmt.Sprintf(`CREATE SCHEMA %[1]s;

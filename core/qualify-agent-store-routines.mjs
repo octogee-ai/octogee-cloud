@@ -3,7 +3,6 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
-import { agentStoreRoutineFingerprint, agentStoreRoutinesQuery, agentStoreTriggerFingerprint, agentStoreTriggersQuery, agentStoreExpressionFingerprint, agentStoreExpressionsQuery } from "./dist/agent-store-routines.js";
 
 const require = createRequire(new URL("./package.json", import.meta.url));
 const pinFile = new URL("../gateway/openclaw-tarball/current.json", import.meta.url);
@@ -74,6 +73,14 @@ function collect(target, entries) {
 const sorted = table => Object.fromEntries(Object.entries(table).sort(([a], [b]) => a.localeCompare(b)));
 
 export async function qualifyNativeDdl(nativeDdl, { client, escapeIdentifier, schema }) {
+  const {
+    agentStoreRoutineFingerprint,
+    agentStoreRoutinesQuery,
+    agentStoreTriggerFingerprint,
+    agentStoreTriggersQuery,
+    agentStoreExpressionFingerprint,
+    agentStoreExpressionsQuery,
+  } = await import("./dist/agent-store-routines.js");
   const routines = {}, triggers = {}, expressions = {};
   const bind = sql => sql.replaceAll(SCHEMA_PLACEHOLDER, schema);
   try {

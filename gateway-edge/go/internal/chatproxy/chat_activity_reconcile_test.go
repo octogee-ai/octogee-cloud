@@ -194,8 +194,8 @@ func TestChatActivityReconcileResolvesAgainAfterARejectedLogin(t *testing.T) {
 	var replaced *fakeChatSocket
 	for replaced == nil {
 		s := h.nextSocket(t)
-		waitFor(t, func() bool { return len(s.written()) == 1 })
-		if strings.Contains(s.written()[0], `"pat-new"`) {
+		waitFor(t, func() bool { return len(s.written()) == 1 || s.isClosed() })
+		if written := s.written(); len(written) == 1 && strings.Contains(written[0], `"pat-new"`) {
 			replaced = s
 		} else {
 			_ = s.Close()

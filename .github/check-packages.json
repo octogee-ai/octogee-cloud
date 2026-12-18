@@ -24,9 +24,16 @@
     {
       "name": "core",
       "installs": "core",
-      "go": true,
       "postgres": true,
-      "run": "cd core\npnpm run typecheck\npnpm run build\npnpm test\n(cd go && test -z \"$(gofmt -l .)\" && go vet ./...)\nnode ../scripts/ci/core-postgres.mjs\n"
+      "run": "cd core\npnpm run typecheck\npnpm run build\npnpm test\nnode ../scripts/ci/core-postgres.mjs --only=ts\n"
+    },
+    {
+      "name": "go-postgres",
+      "installs": "go-postgres",
+      "go": true,
+      "goOnly": true,
+      "postgres": true,
+      "run": "cd core/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ncd ../..\nnode scripts/ci/core-postgres.mjs --only=go\n"
     },
     {
       "name": "core-testing",

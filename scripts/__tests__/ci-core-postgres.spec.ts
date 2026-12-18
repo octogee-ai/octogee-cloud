@@ -290,4 +290,18 @@ describe("required core PostgreSQL CI", () => {
     expect(calls.some((call) => call.args.some((arg) => arg.includes("DROP DATABASE IF EXISTS octogee_ci_pin_roll")))).toBe(true);
     expect(calls.some((call) => call.args.some((arg) => arg.includes("DROP ROLE IF EXISTS octogee_ci_gateway")))).toBe(true);
   });
+
+  it("allows parallel CI jobs to split TypeScript and Go PostgreSQL suites without skipping either", () => {
+    runCorePostgresChecks({ only: "ts" });
+    expect(calls.some(call => call.command === "npm" && call.args[0] === "test")).toBe(true);
+    expect(calls.some(call => call.command === "go")).toBe(false);
+
+    calls.length = 0;
+    runCorePostgresChecks({ only: "go" });
+    expect(calls.some(call => call.command === "npm" && call.args[0] === "test")).toBe(false);
+    expect(calls.some(call => call.args.includes("--write"))).toBe(false);
+    expect(calls.some(call => call.args.includes("--emit-ddl"))).toBe(true);
+    expect(calls.filter(call => call.command === "go")).toHaveLength(5);
+    expect(startedConfiguration).toMatch(/^max_locks_per_transaction = 64$/m);
+  });
 });

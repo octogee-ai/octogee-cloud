@@ -116,7 +116,7 @@ describe("pnpm workspace contract", () => {
     }
   });
 
-  it("resolves @octogee/shared and hoisted optional peers from @octogee/core in filtered --prod installs", () => {
+  it("resolves @octogee/shared and runtime dependencies from @octogee/core in filtered --prod installs", () => {
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-pnpm-prod-"));
     try {
       for (const file of ["package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml"]) {
@@ -128,7 +128,7 @@ describe("pnpm workspace contract", () => {
         fs.copyFileSync(path.join(REPO_ROOT, pkg, "package.json"), path.join(scratch, pkg, "package.json"));
         fs.cpSync(path.join(REPO_ROOT, pkg, "dist"), path.join(scratch, pkg, "dist"), { recursive: true });
       }
-      for (const consumer of ["platform-api"]) {
+      for (const consumer of ["scripts"]) {
         fs.mkdirSync(path.join(scratch, consumer), { recursive: true });
         fs.copyFileSync(path.join(REPO_ROOT, consumer, "package.json"), path.join(scratch, consumer, "package.json"));
       }
@@ -144,7 +144,7 @@ describe("pnpm workspace contract", () => {
           "--filter",
           "@octogee/core...",
           "--filter",
-          "@octogee/platform-api...",
+          "@octogee/scripts...",
         ],
         { cwd: scratch, stdio: "pipe" },
       );
@@ -157,19 +157,18 @@ describe("pnpm workspace contract", () => {
             "-e",
             `import { createRequire } from "node:module";
              await import("./core/dist/openclaw-workspace-bootstrap.js");
-             await import("./core/dist/connectors/aws.js");
-             await import("./core/dist/workspace/gcs-bucket.js");
+             await import("./core/dist/platform-state/index.js");
              const coreReq = createRequire(new URL("./core/package.json", import.meta.url));
              console.log(JSON.stringify({
-               kms: coreReq.resolve("@google-cloud/kms/package.json"),
-               sharp: coreReq.resolve("sharp"),
+               shared: coreReq.resolve("@octogee/shared"),
+               secretManager: coreReq.resolve("@google-cloud/secret-manager/package.json"),
              }));`,
           ],
           { cwd: scratch, encoding: "utf8" },
         ).trim(),
-      ) as { kms: string; sharp: string };
-      expect(resolved.kms).toContain("@google-cloud/kms");
-      expect(resolved.sharp).toContain("sharp");
+      ) as { shared: string; secretManager: string };
+      expect(resolved.shared).toContain("shared/dist/types/index.js");
+      expect(resolved.secretManager).toContain("@google-cloud/secret-manager");
     } finally {
       fs.rmSync(scratch, { recursive: true, force: true });
     }

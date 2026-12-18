@@ -58,6 +58,12 @@ func (s *fakeChatSocket) written() []string {
 	return append([]string(nil), s.writes...)
 }
 
+func (s *fakeChatSocket) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
 func (s *fakeChatSocket) send(t *testing.T, v any) {
 	t.Helper()
 	raw, err := json.Marshal(v)

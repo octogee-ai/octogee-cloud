@@ -7,16 +7,10 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 
 const workspaceDependencies = [
   ["core", "@octogee/shared", "dependencies"],
-  ["gateway-edge", "@octogee/core", "dependencies"],
-  ["gateway-edge", "@octogee/shared", "dependencies"],
-  ["fleet-controller", "@octogee/core", "dependencies"],
-  ["fleet-controller", "@octogee/shared", "dependencies"],
-  ["platform-api", "@octogee/core", "dependencies"],
-  ["platform-api", "@octogee/shared", "dependencies"],
+  ["core-testing", "@octogee/core", "devDependencies"],
+  ["core-testing", "@octogee/shared", "devDependencies"],
   ["scripts", "@octogee/core", "dependencies"],
   ["scripts", "@octogee/shared", "dependencies"],
-  ["gateway-supervisor", "@octogee/core", "dependencies"],
-  ["gateway-supervisor", "@octogee/shared", "dependencies"],
 ] as const;
 
 function readJson(filePath: string): Record<string, any> {
