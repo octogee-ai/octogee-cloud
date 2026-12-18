@@ -25,8 +25,8 @@ describe("package checks selected before runner allocation", () => {
     ]);
   });
 
-  it("runs the shared PostgreSQL job for the Go controller", () => {
-    expect(names(["fleet-controller/go/internal/controller/worker.go"])).toEqual(expect.arrayContaining(["core", "libraries"]));
+  it("runs the Go controller and shared PostgreSQL job for the Go controller", () => {
+    expect(names(["fleet-controller/go/internal/controller/worker.go"])).toEqual(expect.arrayContaining(["core", "fleet-controller"]));
   });
 
   it("runs the shared PostgreSQL job for every Go module whose PostgreSQL tests it runs", () => {
@@ -39,8 +39,8 @@ describe("package checks selected before runner allocation", () => {
   });
 
   it("includes build consumers and combines changed components", () => {
-    expect(names(["llm-broker/go/main.go", "fleet-controller/src/index.ts"])).toEqual([
-      "scripts", "core", "llm-broker", "platform-api", "tests", "release-artifacts", "libraries",
+    expect(names(["llm-broker/go/main.go", "fleet-controller/go/main.go"])).toEqual([
+      "scripts", "core", "llm-broker", "fleet-controller", "platform-api", "tests", "release-artifacts",
     ]);
   });
 
@@ -50,7 +50,7 @@ describe("package checks selected before runner allocation", () => {
   });
 
   it("scopes desktop, charts, terraform, and vm-bridge changes without running core or unrelated services", () => {
-    expect(names(["desktop/image/build.sh"])).toEqual(["scripts", "gateway-supervisor", "vm-gateway-agent", "tests", "release-artifacts", "libraries"]);
+    expect(names(["desktop/image/build.sh"])).toEqual(["scripts", "gateway-supervisor", "vm-gateway-agent", "fleet-controller", "tests", "release-artifacts"]);
     expect(names(["vm-gateway-agent/agent.go"])).toEqual(["scripts", "vm-gateway-agent", "tests", "release-artifacts"]);
     expect(names(["charts/octogee/values.yaml"])).toEqual(["scripts", "gateway-edge", "tests", "release-artifacts"]);
     expect(names(["terraform/modules/gke/main.tf"])).toEqual(always);

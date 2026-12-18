@@ -3,7 +3,6 @@ import { join, relative, sep } from "node:path";
 import { reachableSources } from "./platform-boundary.js";
 
 export const FIREBASE_REACH_ENTRYPOINTS = [
-  "fleet-controller/src/main.ts",
   "platform-api/src/main.ts",
 ];
 

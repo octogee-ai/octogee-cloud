@@ -514,3 +514,81 @@ func testExpiredRebuildCandidate(t *testing.T, db *platformstate.Store) {
 	}
 	check(db.Users.SetFence(ctx, uid, "migration", platformstate.Clear, map[string]any{"operationId": "mig-targets-cand-8", "state": "moving"}))
 }
+
+func TestCompletedDurableRebuildRollbackAndOwnerHomeGuards(t *testing.T) {
+	rolledBack := true
+	cutoverAt := int64(123)
+	validOp := platformstate.OperationRecord{
+		Kind:       "migrate-user",
+		Status:     "failed",
+		RolledBack: &rolledBack,
+		Input: map[string]any{
+			"uid":              "u1",
+			"toGatewayId":      "cand-1",
+			"durableRebuild":   true,
+			"targetInstanceId": "vm-cand",
+		},
+		Output: map[string]any{
+			"durableRebuildRollbackCompleted": true,
+		},
+	}
+	cand := map[string]any{
+		"uid":        "u1",
+		"instanceId": "vm-cand",
+		"home":       map[string]any{"id": "disk-cand", "source": "projects/p/zones/z/disks/cand"},
+	}
+
+	if !completedDurableRebuildRollback(validOp, "cand-1", cand) {
+		t.Fatal("expected valid durable rebuild rollback to match")
+	}
+	for name, mutate := range map[string]func(*platformstate.OperationRecord){
+		"wrong kind":        func(op *platformstate.OperationRecord) { op.Kind = "rollout" },
+		"not failed":        func(op *platformstate.OperationRecord) { op.Status = "succeeded" },
+		"not rolled back":   func(op *platformstate.OperationRecord) { f := false; op.RolledBack = &f },
+		"cutover committed": func(op *platformstate.OperationRecord) { op.CutoverCommittedAt = &cutoverAt },
+		"not durable":       func(op *platformstate.OperationRecord) { op.Input["durableRebuild"] = false },
+		"wrong uid":         func(op *platformstate.OperationRecord) { op.Input["uid"] = "u2" },
+		"wrong gateway":     func(op *platformstate.OperationRecord) { op.Input["toGatewayId"] = "cand-2" },
+		"missing output":    func(op *platformstate.OperationRecord) { op.Output["durableRebuildRollbackCompleted"] = false },
+		"wrong instance":    func(op *platformstate.OperationRecord) { op.Input["targetInstanceId"] = "vm-other" },
+	} {
+		copyOp := validOp
+		copyInput := map[string]any{}
+		for k, v := range validOp.Input {
+			copyInput[k] = v
+		}
+		copyOutput := map[string]any{}
+		for k, v := range validOp.Output {
+			copyOutput[k] = v
+		}
+		copyOp.Input = copyInput
+		copyOp.Output = copyOutput
+		mutate(&copyOp)
+		if completedDurableRebuildRollback(copyOp, "cand-1", cand) {
+			t.Fatalf("%s: unexpectedly accepted rollback", name)
+		}
+	}
+
+	root := &platformstate.GatewayRoot{GatewayID: "cand-1"}
+	rt := &platformstate.FleetRegistryRecord{GatewayID: "cand-1", VM: map[string]any{"instanceId": "vm-cand"}}
+	unrelated := &platformstate.PlatformUserRecord{
+		UID:     "u1",
+		Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "src-1"},
+		Home: platformstate.UserHomeState{
+			Computer: map[string]any{"gatewayId": "src-1", "instanceId": "vm-src"},
+			HomeDisk: map[string]any{"id": "disk-src", "source": "projects/p/zones/z/disks/src"},
+		},
+	}
+	if candidateOwnsOwnerHome(unrelated, root, rt, cand) {
+		t.Fatal("unrelated owner home falsely matched candidate")
+	}
+	if !candidateOwnsOwnerHome(&platformstate.PlatformUserRecord{Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "cand-1"}}, root, rt, cand) {
+		t.Fatal("owner Gateway match not detected")
+	}
+	if !candidateOwnsOwnerHome(&platformstate.PlatformUserRecord{Home: platformstate.UserHomeState{Computer: map[string]any{"instanceId": "vm-cand"}}}, root, rt, cand) {
+		t.Fatal("owner Home.Computer.instanceId match not detected")
+	}
+	if !candidateOwnsOwnerHome(&platformstate.PlatformUserRecord{Home: platformstate.UserHomeState{HomeDisk: map[string]any{"source": "projects/p/zones/z/disks/cand"}}}, root, rt, cand) {
+		t.Fatal("owner HomeDisk.source match not detected")
+	}
+}
