@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -250,7 +251,8 @@ func TestHealthMetricsCORSAuthAndRateLimit(t *testing.T) {
 	req.Header.Set("Origin", "http://localhost:4322")
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != 204 || rec.Header().Get("Access-Control-Allow-Origin") != "http://localhost:4322" {
+	if rec.Code != 204 || rec.Header().Get("Access-Control-Allow-Origin") != "http://localhost:4322" ||
+		rec.Header().Get("Access-Control-Max-Age") != "3600" {
 		t.Fatalf("unexpected CORS preflight: %d %+v", rec.Code, rec.Header())
 	}
 
@@ -608,4 +610,97 @@ func (l *singleConnListener) Accept() (net.Conn, error) {
 func (l *singleConnListener) Close() error { return nil }
 func (l *singleConnListener) Addr() net.Addr {
 	return &net.TCPAddr{}
+}
+
+func TestAdminCORSHeadersOnRateLimitAndOptionsExempt(t *testing.T) {
+	now := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+	adminRole := "admin"
+	srv := NewServer(ServerDeps{
+		Identity: stubIdentity(VerifiedIdentity{OwnerID: "admin-uid"}, nil),
+		UserAuthLookup: fakeUserLookup{users: map[string]*platformstate.PlatformUserRecord{
+			"admin-uid": {UID: "admin-uid", Role: &adminRole},
+		}},
+		AllowedOrigins:       []string{"https://app.example.com"},
+		AdminRateLimitMax:    2,
+		AdminRateLimitWindow: time.Minute,
+		ProvisioningClient:   fakeProvisioningClient{},
+		Now:                  func() time.Time { return now },
+	})
+
+	doReq := func(method, path, origin, auth string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		req.RemoteAddr = "198.51.100.10:12345"
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	const origin = "https://app.example.com"
+	for i := 0; i < 2; i++ {
+		rec := doReq(http.MethodGet, "/api/admin/provisioning", origin, "Bearer valid")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("request %d status = %d, want 200", i+1, rec.Code)
+		}
+	}
+
+	limited := doReq(http.MethodGet, "/api/admin/provisioning", origin, "Bearer valid")
+	if limited.Code != http.StatusTooManyRequests {
+		t.Fatalf("3rd actor request status = %d, want 429", limited.Code)
+	}
+	if limited.Header().Get("Access-Control-Allow-Origin") != origin ||
+		limited.Header().Get("Access-Control-Allow-Credentials") != "true" ||
+		limited.Header().Get("Vary") != "Origin" {
+		t.Fatalf("429 response missing CORS headers: %+v", limited.Header())
+	}
+
+	preflight := doReq(http.MethodOptions, "/api/admin/provisioning", origin, "")
+	if preflight.Code != http.StatusNoContent ||
+		preflight.Header().Get("Access-Control-Allow-Origin") != origin ||
+		preflight.Header().Get("Access-Control-Max-Age") != "3600" {
+		t.Fatalf("OPTIONS preflight after actor 429 failed: code=%d headers=%+v", preflight.Code, preflight.Header())
+	}
+
+	// Exhaust pre-auth limiter (`min 1200` when default, or custom via direct middleware test) and confirm OPTIONS stays exempt.
+	preAuthSrv := NewRequireAdminMiddleware(
+		AuthMiddlewareDeps{Identity: stubIdentity(VerifiedIdentity{}, errors.New("bad"))},
+		NewRateLimiter(2, time.Minute, func() time.Time { return now }),
+		nil,
+	)
+	wrapped := CORSMiddleware([]string{origin}, false, preAuthSrv(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/admin/placement", nil)
+		req.RemoteAddr = "198.51.100.20:12345"
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		wrapped.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("pre-auth req %d = %d, want 401", i+1, rec.Code)
+		}
+	}
+	preLimitedReq := httptest.NewRequest(http.MethodGet, "/api/admin/placement", nil)
+	preLimitedReq.RemoteAddr = "198.51.100.20:12345"
+	preLimitedReq.Header.Set("Origin", origin)
+	preLimitedRec := httptest.NewRecorder()
+	wrapped.ServeHTTP(preLimitedRec, preLimitedReq)
+	if preLimitedRec.Code != http.StatusTooManyRequests || preLimitedRec.Header().Get("Access-Control-Allow-Origin") != origin {
+		t.Fatalf("pre-auth 429 missing CORS headers: code=%d headers=%+v", preLimitedRec.Code, preLimitedRec.Header())
+	}
+	preOptReq := httptest.NewRequest(http.MethodOptions, "/api/admin/placement", nil)
+	preOptReq.RemoteAddr = "198.51.100.20:12345"
+	preOptReq.Header.Set("Origin", origin)
+	preOptRec := httptest.NewRecorder()
+	wrapped.ServeHTTP(preOptRec, preOptReq)
+	if preOptRec.Code != http.StatusNoContent ||
+		preOptRec.Header().Get("Access-Control-Allow-Origin") != origin ||
+		preOptRec.Header().Get("Access-Control-Max-Age") != "3600" {
+		t.Fatalf("pre-auth OPTIONS failed: code=%d headers=%+v", preOptRec.Code, preOptRec.Header())
+	}
 }

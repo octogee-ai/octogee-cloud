@@ -90,16 +90,18 @@ func TestServerHealthReadyzMetricsSecurityHeadersAndCORS(t *testing.T) {
 	preflight.Header.Set("Origin", "https://app.octogee.com")
 	recPre := httptest.NewRecorder()
 	h.ServeHTTP(recPre, preflight)
-	if recPre.Code != http.StatusNoContent || recPre.Header().Get("Access-Control-Allow-Origin") != "https://app.octogee.com" {
-		t.Fatalf("CORS preflight failed: code=%d allow-origin=%q", recPre.Code, recPre.Header().Get("Access-Control-Allow-Origin"))
+	if recPre.Code != http.StatusNoContent ||
+		recPre.Header().Get("Access-Control-Allow-Origin") != "https://app.octogee.com" ||
+		recPre.Header().Get("Access-Control-Max-Age") != "3600" {
+		t.Fatalf("CORS preflight failed: code=%d headers=%+v", recPre.Code, recPre.Header())
 	}
 
 	disallowed := httptest.NewRequest(http.MethodOptions, "/echo", nil)
 	disallowed.Header.Set("Origin", "https://evil.example.com")
 	recBadOrigin := httptest.NewRecorder()
 	h.ServeHTTP(recBadOrigin, disallowed)
-	if recBadOrigin.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for disallowed origin, got %d", recBadOrigin.Code)
+	if recBadOrigin.Code != http.StatusForbidden || recBadOrigin.Header().Get("Access-Control-Max-Age") != "" {
+		t.Fatalf("expected 403 without CORS max-age for disallowed origin, got %d %+v", recBadOrigin.Code, recBadOrigin.Header())
 	}
 
 	largePayload := `{"data":"` + strings.Repeat("a", int(DefaultMaxJSONBodyBytes)) + `"}`
