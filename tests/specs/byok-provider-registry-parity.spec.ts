@@ -6,13 +6,8 @@ import {
   MODEL_CREDENTIAL_CATALOG,
   MODEL_CREDENTIAL_STATIC_PROVIDER_IDS,
 } from "@octogee/shared/types/model-credentials";
-import {
-  SUPPORTED,
-  CANONICAL_BASE_URL,
-} from "../../platform-api/src/model-credentials/provider-key-format.js";
 
 const repoRoot = path.resolve(__dirname, "../..");
-
 const readSrc = (rel: string) => readFileSync(path.join(repoRoot, rel), "utf8");
 
 const apiKeyProviders = Object.entries(MODEL_CREDENTIAL_MATERIALIZER_PROVIDERS)
@@ -29,35 +24,41 @@ const catalogCanonicalBaseUrl = Object.fromEntries(
     ),
 );
 
+function goStaticProviders(): string[] {
+  const src = readSrc("platform-api/go/internal/connections/model.go");
+  const match = src.match(/var staticProviders = \[\]string\{([^}]+)\}/);
+  if (!match) throw new Error("could not find staticProviders in platform-api/go/internal/connections/model.go");
+  return [...match[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!).sort();
+}
+
+function goStaticProbeEndpoints(): Record<string, string> {
+  const src = readSrc("platform-api/go/internal/connections/model.go");
+  const match = src.match(/var staticEndpoints = map\[string\]string\{([^}]+)\}/);
+  if (!match) throw new Error("could not find staticEndpoints in platform-api/go/internal/connections/model.go");
+  return Object.fromEntries([...match[1]!.matchAll(/"([^"]+)":\s*"([^"]+)"/g)].map((m) => [m[1]!, m[2]!]));
+}
+
 function resolverGrammarProviders(): string[] {
   const src = readSrc("gateway-supervisor/go/internal/secretresolver/secretresolver.go");
   const m = src.match(/ByokAPIKeyProviderIDs\s*=\s*\[\]string\{([\s\S]*?)\}/);
   if (!m) throw new Error("could not find ByokAPIKeyProviderIDs in secretresolver.go");
-  return [...m[1].matchAll(/"([^"]+)"/g)].map(([, id]) => id).sort();
+  return [...m[1]!.matchAll(/"([^"]+)"/g)].map(([, id]) => id!).sort();
 }
 
 function brokerRouteProviders(): string[] {
-  const src = readSrc("platform-api/src/routes/byok-broker.ts");
-  if (src.includes("MODEL_CREDENTIAL_STATIC_PROVIDER_IDS")) {
-    return catalogStaticProviders;
-  }
-  const m = src.match(/\(\?<provider>([^)]+)\)/);
-  if (!m) throw new Error("could not find the BYOK_API_KEY_RE provider group in byok-broker.ts");
-  return m[1].split("|").sort();
+  const src = readSrc("platform-api/go/internal/brokers/byok_credentials.go");
+  const m = src.match(/var byokKeyID = regexp\.MustCompile\(`[^`]*-\(([^)]+)\)/);
+  if (!m) throw new Error("could not find the byokKeyID provider group in byok_credentials.go");
+  return m[1]!.split("|").sort();
 }
 
-describe("BYOK provider registry parity (core PROVIDERS ↔ route ↔ Go resolver)", () => {
+describe("BYOK provider registry parity (core PROVIDERS ↔ Go platform-api ↔ Go resolver)", () => {
   it("static provider projections are backed by the shared model credential catalog", () => {
-    expect(
-      readSrc("platform-api/src/model-credentials/provider-key-format.ts"),
-    ).toContain("MODEL_CREDENTIAL_STATIC_PROVIDER_IDS");
+    expect(goStaticProviders()).toEqual(catalogStaticProviders);
     expect(
       readSrc("core/src/model-credential-materializer.ts"),
     ).toContain("MODEL_CREDENTIAL_MATERIALIZER_PROVIDERS");
-    expect(
-      readSrc("platform-api/src/routes/byok-broker.ts"),
-    ).toContain("MODEL_CREDENTIAL_STATIC_PROVIDER_IDS");
-
+    expect(brokerRouteProviders()).toEqual(catalogStaticProviders);
     expect(resolverGrammarProviders()).toEqual(catalogStaticProviders);
   });
 
@@ -65,8 +66,8 @@ describe("BYOK provider registry parity (core PROVIDERS ↔ route ↔ Go resolve
     expect(apiKeyProviders).toEqual(catalogStaticProviders);
   });
 
-  it("gateway-edge SUPPORTED == catalog active static providers", () => {
-    expect([...SUPPORTED].sort()).toEqual(catalogStaticProviders);
+  it("platform-api staticProviders == catalog active static providers", () => {
+    expect(goStaticProviders()).toEqual(catalogStaticProviders);
   });
 
   it("the Go secret-resolver grammar accepts exactly the catalog active static providers", () => {
@@ -77,7 +78,10 @@ describe("BYOK provider registry parity (core PROVIDERS ↔ route ↔ Go resolve
     expect(brokerRouteProviders()).toEqual(catalogStaticProviders);
   });
 
-  it("CANONICAL_BASE_URL matches catalog canonical base URLs", () => {
-    expect(CANONICAL_BASE_URL).toEqual(catalogCanonicalBaseUrl);
+  it("staticEndpoints probe URLs align with catalog canonical base URLs", () => {
+    const endpoints = goStaticProbeEndpoints();
+    for (const [provider, canonicalBaseUrl] of Object.entries(catalogCanonicalBaseUrl)) {
+      expect(endpoints[provider]).toBe(`${canonicalBaseUrl}/models`);
+    }
   });
 });

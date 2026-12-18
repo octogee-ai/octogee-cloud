@@ -10,10 +10,6 @@ const gatewayDockerfile = read("gateway/Dockerfile");
 const workspaceYaml = read("pnpm-workspace.yaml");
 const scriptsPackageJson = readJson("gateway-supervisor/package.json");
 
-const serviceImagesWithIgnoredScripts = [
-  "platform-api/Dockerfile",
-];
-
 const goServiceImages = [
   "fleet-controller/Dockerfile",
   "llm-broker/Dockerfile",
@@ -76,15 +72,16 @@ describe("gateway image validates declared native modules", () => {
   });
 });
 
-describe.each(serviceImagesWithIgnoredScripts)("%s opts out of dependency install scripts", (file) => {
-  it("passes --ignore-scripts on every pnpm install", () => {
-    const dependencyInstalls = read(file)
+describe("platform-api/Dockerfile opts out of dependency install scripts", () => {
+  it("passes --ignore-scripts on npm install and uses no pnpm install", () => {
+    const dockerfile = read("platform-api/Dockerfile");
+    expect(dockerfile).not.toContain("pnpm install");
+    const npmInstalls = dockerfile
       .split("\n")
-      .filter((line) => /^RUN pnpm install\b/.test(line));
-
-    expect(dependencyInstalls.length).toBeGreaterThan(0);
-    for (const line of dependencyInstalls) {
-      expect(line, `${file}: "${line}" must pass --ignore-scripts`).toContain("--ignore-scripts");
+      .filter((line) => line.includes("npm install "));
+    expect(npmInstalls.length).toBeGreaterThan(0);
+    for (const line of npmInstalls) {
+      expect(line, `platform-api/Dockerfile: "${line}" must pass --ignore-scripts`).toContain("--ignore-scripts");
     }
   });
 });
@@ -101,7 +98,8 @@ describe("octogee-api Obsidian Headless native dependency", () => {
   const dockerfile = read("platform-api/Dockerfile");
 
   it("compiles only the pinned SQLite binding without a network and copies it into an inert runtime install", () => {
-    expect(dockerfile).toContain("RUN pnpm install --frozen-lockfile --prod --ignore-scripts --filter @octogee/platform-api...");
+    expect(dockerfile).toContain("--no-save --omit=dev --ignore-scripts");
+    expect(dockerfile).not.toContain("pnpm");
     expect(dockerfile).toContain('obsReq.resolve("better-sqlite3/package.json")');
     expect(dockerfile).toContain('cd "$SQLITE_DIR"');
     expect(dockerfile).toContain("node-gyp/bin/node-gyp.js rebuild --release --nodedir=/usr/local");

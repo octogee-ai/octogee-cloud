@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -129,5 +130,48 @@ func TestMultiplexClientConcurrentCallsAndEvents(t *testing.T) {
 	}
 	if mc.ConnectionGeneration() != 1 {
 		t.Fatalf("expected single multiplexed connection generation, got %d", mc.ConnectionGeneration())
+	}
+}
+
+func TestOpenClawProxyIdentityHeadersAndOrigin(t *testing.T) {
+	hdr, err := OpenClawProxyIdentityHeaders(" uid-Alice ", "10.4.2.9", "", "")
+	if err != nil {
+		t.Fatalf("OpenClawProxyIdentityHeaders failed: %v", err)
+	}
+	if hdr.Get(OpenClawProxyUserHeader) != "uid-Alice" ||
+		hdr.Get(OpenClawProxyAttestHeader) != OpenClawProxyAttestValue ||
+		hdr.Get("X-Forwarded-For") != "10.4.2.9" ||
+		hdr.Get("X-Forwarded-Proto") != "https" ||
+		hdr.Get("X-Forwarded-Host") != "" {
+		t.Fatalf("unexpected proxy identity headers: %v", hdr)
+	}
+	withHost, err := OpenClawProxyIdentityHeaders("uid-Alice", "", "http", "edge.internal")
+	if err != nil || withHost.Get("X-Forwarded-For") != "" || withHost.Get("X-Forwarded-Proto") != "http" || withHost.Get("X-Forwarded-Host") != "edge.internal" {
+		t.Fatalf("unexpected host/proto headers: %v err=%v", withHost, err)
+	}
+	for _, bad := range []string{"", "   ", "uid\r\nx-octogee-proxy: 1", strings.Repeat("a", 257)} {
+		if _, err := OpenClawProxyIdentityHeaders(bad, "10.0.0.1", "https", ""); err == nil {
+			t.Fatalf("expected invalid proxy user %q to be rejected", bad)
+		}
+	}
+
+	origin, err := OpenClawProxyOrigin(func(k string) string {
+		if k == "API_PUBLIC_URL" {
+			return " https://api.example.com/ "
+		}
+		return ""
+	})
+	if err != nil || origin != "https://api.example.com" {
+		t.Fatalf("OpenClawProxyOrigin = %q err=%v", origin, err)
+	}
+	for _, badURL := range []string{"", "ftp://api.example.com", "https://user:pass@api.example.com", "https://api.example.com/path", "https://api.example.com/?q=1", "https://api.example.com/#frag", "not-a-url"} {
+		if _, err := OpenClawProxyOrigin(func(k string) string {
+			if k == "API_PUBLIC_URL" {
+				return badURL
+			}
+			return ""
+		}); err == nil {
+			t.Fatalf("expected invalid API_PUBLIC_URL %q to be rejected", badURL)
+		}
 	}
 }

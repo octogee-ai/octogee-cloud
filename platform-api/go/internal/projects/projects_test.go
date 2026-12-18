@@ -377,7 +377,7 @@ func TestProductProvisioning(t *testing.T) {
 			t.Fatalf("expected %d, got %d: %s", tc.code, out.Code, out.Body)
 		}
 	}
-	if provisioned != "u1/alice/app" || strings.Join(s.giteaWrites, ",") != "README.md,PLAYBOOK.md,NOTES.md,index.html" {
+	if provisioned != "u1/alice/app" || strings.Join(s.giteaWrites, ",") != "README.md,runbook/how-we-build.md,runbook/what-done-means.md,runbook/working-with-your-agent.md,runbook/shipping-on-gcp.md,DECISIONS.md,notes/welcome.md,index.html" {
 		t.Fatalf("project not provisioned with supplied starter: %q %v", provisioned, s.giteaWrites)
 	}
 }

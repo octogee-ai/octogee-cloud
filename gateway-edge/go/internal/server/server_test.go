@@ -560,3 +560,18 @@ func TestServerDashboardUsesAppURLEnvForFrameAncestors(t *testing.T) {
 		t.Fatalf("expected frame-ancestors https://app.octogee.com in CSP, got %q", csp)
 	}
 }
+
+func TestServerRefusesInvalidTrustProxyHops(t *testing.T) {
+	env := map[string]string{
+		"GATEWAY_ID":               "gw-hops",
+		"PUBLIC_APP_ORIGINS":       "https://app.example.com",
+		"OCTOGEE_TRUST_PROXY_HOPS": "-1",
+	}
+	_, err := New(Config{
+		Getenv:                func(k string) string { return env[k] },
+		DisableBackgroundBoot: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "OCTOGEE_TRUST_PROXY_HOPS must be a non-negative integer") {
+		t.Fatalf("expected New to fail on invalid OCTOGEE_TRUST_PROXY_HOPS, got %v", err)
+	}
+}

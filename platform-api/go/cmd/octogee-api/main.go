@@ -489,6 +489,8 @@ func main() {
 			logger.Error("Invalid project seed templates", servicelogger.Fields{"error": err.Error()})
 			os.Exit(1)
 		}
+	} else {
+		projectsDeps.Seeds = projects.BuiltInSeedCatalog()
 	}
 	platformDeps.ProjectCreator = projects.NewProductProjectHandler(projectsDeps)
 	projectsHandler := projects.NewProjectsHandler(projectsDeps)

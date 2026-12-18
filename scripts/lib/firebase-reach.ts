@@ -3,9 +3,7 @@ import { join, relative, sep } from "node:path";
 import { reachableSources } from "./platform-boundary.js";
 
 export const FIREBASE_REACH_ENTRYPOINTS = [
-  "gateway-edge/src/main.ts",
-  "fleet-controller/src/main.ts",
-  "platform-api/src/main.ts",
+  "scripts/src/main.ts",
 ];
 
 const STATEMENT_SPECIFIER_RE = /\bfrom\s*["']([^"']+)["']/gu;

@@ -7,14 +7,12 @@
   "exceptions": [
     "desktop/acceptance/openclaw-browser.mts -> shared",
     "gateway/apply-gateway-class-policy.mjs -> shared",
-    "scripts/__tests__/eks-install.spec.ts -> gateway-edge",
     "scripts/__tests__/openclaw-refresh-publish.spec.ts -> gateway",
     "scripts/__tests__/openclaw-refresh-qualify.spec.ts -> core",
     "scripts/__tests__/openclaw-refresh-qualify.spec.ts -> gateway",
     "scripts/__tests__/openclaw-release.spec.ts -> gateway",
     "scripts/ops/operator-token.mjs -> core",
     "tests/specs/agent-conversation-wire.spec.ts -> shared",
-    "tests/specs/byok-provider-registry-parity.spec.ts -> platform-api",
     "tests/specs/byot-sync-apply.spec.ts -> core",
     "tests/specs/dependency-update-coverage.spec.ts -> scripts",
     "tests/specs/gateway-class-policy.spec.ts -> core",
@@ -25,7 +23,6 @@
     "tests/specs/openclaw-workshop-native.spec.ts -> core",
     "tests/specs/osv-scanner-ignore-policy.spec.ts -> scripts",
     "tests/specs/stamp-claude-first-run.spec.ts -> gateway",
-    "tests/specs/surge-terminal-target-recovery.spec.ts -> fleet-controller",
     "tests/specs/usage-log-line.spec.ts -> core",
     "tests/test-setup/user-entitlements.ts -> shared"
   ]

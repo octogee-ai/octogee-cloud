@@ -116,11 +116,11 @@ describe("model credential materializer consumers", () => {
     expect(src).not.toContain("./byot-multi-provider-config.js");
   });
 
-  test("byosub health route consumes the model credential materializer facade", () => {
-    const src = readSrc("gateway-edge/src/routes/byosub-health.ts");
+  test("byosub health route consumes the canonical profile identifiers", () => {
+    const src = readSrc("gateway-edge/go/internal/edgeroutes/byosub.go");
 
-    expect(src).toContain("@octogee/core/model-credential-materializer");
-    expect(src).not.toContain("@octogee/core/byot-multi-provider-config");
+    expect(src).toContain("anthropic:claude-cli");
+    expect(src).not.toContain("byot-multi-provider-config");
   });
 
   test.each([

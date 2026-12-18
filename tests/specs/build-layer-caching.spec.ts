@@ -8,8 +8,8 @@ const read = (relativePath: string) => readFileSync(path.join(repoRoot, relative
 const dockerfileOrderingTargets = [
   {
     file: "platform-api/Dockerfile",
-    depsMarker: "RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/platform-api...",
-    sourceMarker: "COPY core/src/ ./core/src/",
+    depsMarker: "COPY platform-api/package.json ./package.json",
+    sourceMarker: "COPY platform-api/project-home/ ./project-home/",
   },
   {
     file: "platform-api/Dockerfile",

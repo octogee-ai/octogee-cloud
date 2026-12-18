@@ -162,3 +162,63 @@ func TestToolStreamFailsClosedOnInvalidProxyIdentityHeaders(t *testing.T) {
 		})
 	}
 }
+
+func TestBrowserPolicyAndStreamPath(t *testing.T) {
+	tab := BrowserTabRef{Target: "host", TargetID: "t1", Profile: "computer"}
+	binding := BrowserScope{
+		SessionKey:     "agent:octogee-alice-coach:mattermost:group:channel",
+		ReferencedTabs: map[string]BrowserTabRef{"t1": tab},
+	}
+
+	for _, bad := range []map[string]any{
+		{"method": "POST", "path": "/act", "target": "node", "node": "other", "body": map[string]any{}},
+		{"method": "GET", "path": "/tabs", "query": map[string]any{"profile": "other"}},
+		{"method": "GET", "path": "/tabs", "sessionKey": "foreign"},
+		{"method": "GET", "path": "/config"},
+		{"method": "POST", "path": "/act", "body": map[string]any{"kind": "evaluate", "targetId": "t1", "fn": "x", "profile": "other"}},
+		{"method": "POST", "path": "/act", "body": map[string]any{"kind": "upload", "targetId": "t1", "path": "/secret"}},
+		{"method": "DELETE", "path": "/tabs/../config"},
+		{"method": "POST", "path": "/control", "body": map[string]any{"profile": "foreign", "control": true}},
+		{"method": "POST", "path": "/control", "body": map[string]any{"profile": "computer", "control": true, "owner": "foreign"}},
+		{"method": "GET", "path": "/tabs", "tabScope": map[string]any{"sessionKey": "foreign"}},
+		{"method": "GET", "path": "/tabs", "tabScope": map[string]any{"sessionKey": binding.SessionKey, "agentId": "foreign"}},
+		{"method": "GET", "path": "/tabs", "tabScope": map[string]any{"sessionKey": binding.SessionKey, "referencedTabs": []any{map[string]any{"target": "host", "targetId": "t1", "profile": "foreign"}}}},
+		{"method": "POST", "path": "/start", "body": map[string]any{}, "tabScope": map[string]any{"sessionKey": binding.SessionKey, "referencedTabs": []any{map[string]any{"target": "host", "targetId": "t1", "profile": "computer"}}}},
+	} {
+		if _, err := BrowserRequestParams(bad, "computer", binding); err == nil {
+			t.Fatalf("expected BrowserRequestParams to reject %+v", bad)
+		}
+	}
+
+	canon, err := BrowserRequestParams(map[string]any{
+		"method": "GET",
+		"path":   "/tabs",
+		"tabScope": map[string]any{
+			"sessionKey":     binding.SessionKey,
+			"referencedTabs": []any{map[string]any{"target": "host", "targetId": "t1"}},
+		},
+	}, "computer", binding)
+	if err != nil {
+		t.Fatalf("canonical BrowserRequestParams failed: %v", err)
+	}
+	scopeOut, ok := canon["tabScope"].(map[string]any)
+	refs, okRefs := scopeOut["referencedTabs"].([]BrowserTabRef)
+	if !ok || !okRefs || len(refs) != 1 || refs[0] != tab {
+		t.Fatalf("unexpected canonical tabScope: %+v", canon["tabScope"])
+	}
+
+	got, err := BrowserStreamPath(map[string]any{"token": "valid-token", "wsPath": "/browser/screencast?token=valid-token"})
+	if err != nil || got != "/browser/screencast?token=valid-token" {
+		t.Fatalf("BrowserStreamPath valid = (%q, %v)", got, err)
+	}
+	for _, badWS := range []string{
+		"ws://evil/browser/screencast?token=valid-token",
+		"/browser/screencast?token=other",
+		"/shell?token=valid-token",
+		"/browser/screencast?token=valid-token&host=evil",
+	} {
+		if _, err := BrowserStreamPath(map[string]any{"token": "valid-token", "wsPath": badWS}); err == nil {
+			t.Fatalf("expected BrowserStreamPath to reject %q", badWS)
+		}
+	}
+}
