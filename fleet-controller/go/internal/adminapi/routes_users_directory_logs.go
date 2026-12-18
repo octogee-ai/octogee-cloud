@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -413,7 +414,7 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 				if err != nil {
 					return err
 				}
-				if owner == nil || user == nil || owner.Revision != user.Revision || owner.Gateway == nil || fromGw == "" || slug == "" || owner.OpenClaw.Status != "complete" {
+				if migrationOwnerChanged(user, owner) || fromGw == "" || slug == "" || owner.OpenClaw.Status != "complete" {
 					return leaseConflict("migration owner changed")
 				}
 				if err := (placementRequest{uid: uid, slug: slug}).eligible(owner); err != nil {
@@ -427,7 +428,7 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 				if err != nil {
 					return err
 				}
-				if source == nil || target == nil || target.Revision != root.Revision || target.DesiredStatus != "running" || source.DesiredStatus != "running" && source.DesiredStatus != "draining" {
+				if source == nil || target == nil || migrationTargetChanged(root, target) || target.DesiredStatus != "running" || source.DesiredStatus != "running" && source.DesiredStatus != "draining" {
 					return leaseConflict("migration endpoints changed")
 				}
 				for _, r := range []*platformstate.GatewayRoot{source, target} {
@@ -489,6 +490,38 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 			return map[string]any{"operationId": id}, MutationClassification{}, err
 		})
 	}
+}
+
+func migrationOwnerChanged(before, current *platformstate.PlatformUserRecord) bool {
+	if before == nil || current == nil || before.Gateway == nil || current.Gateway == nil {
+		return true
+	}
+	return before.Gateway.GatewayID != current.Gateway.GatewayID ||
+		ptrStringValue(before.Slug) != ptrStringValue(current.Slug) ||
+		before.Admitted != current.Admitted ||
+		before.Provisioning.Status != current.Provisioning.Status ||
+		before.OpenClaw.Status != current.OpenClaw.Status ||
+		before.OpenClaw.ManagedBy != current.OpenClaw.ManagedBy ||
+		effectiveShard(before.AgentStoreShardID) != effectiveShard(current.AgentStoreShardID) ||
+		!reflect.DeepEqual(before.AccountLifecycle, current.AccountLifecycle) ||
+		!reflect.DeepEqual(before.Fences, current.Fences) ||
+		!reflect.DeepEqual(before.Home.HomeMigration, current.Home.HomeMigration)
+}
+
+func migrationTargetChanged(before, current *platformstate.GatewayRoot) bool {
+	if before == nil || current == nil {
+		return true
+	}
+	return before.GatewayClass != current.GatewayClass ||
+		before.DesiredStatus != current.DesiredStatus ||
+		before.DesiredRelease != current.DesiredRelease ||
+		!reflect.DeepEqual(before.LiveRelease, current.LiveRelease) ||
+		effectiveShard(before.AgentStoreShardID) != effectiveShard(current.AgentStoreShardID) ||
+		ptrStringValue(before.OwnerUID) != ptrStringValue(current.OwnerUID) ||
+		ptrStringValue(before.BuilderSlug) != ptrStringValue(current.BuilderSlug) ||
+		!reflect.DeepEqual(before.RuntimeRestartFence, current.RuntimeRestartFence) ||
+		!reflect.DeepEqual(before.RetirementClaim, current.RetirementClaim) ||
+		!reflect.DeepEqual(before.Allocation, current.Allocation)
 }
 
 func handleUnassignUser(deps *ServerDeps) http.HandlerFunc {
