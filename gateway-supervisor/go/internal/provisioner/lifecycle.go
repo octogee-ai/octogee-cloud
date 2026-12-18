@@ -1029,6 +1029,12 @@ func (l *LifecycleService) SeedSnapshot(snap *BrokerUserSnapshot) {
 		return
 	}
 	l.mu.Lock()
+	if l.snapshotsByUID == nil {
+		l.snapshotsByUID = make(map[string]*BrokerUserSnapshot)
+	}
+	if l.snapshotsBySlug == nil {
+		l.snapshotsBySlug = make(map[string]*BrokerUserSnapshot)
+	}
 	l.snapshotsByUID[snap.UID] = snap
 	l.snapshotsBySlug[snap.Slug] = snap
 	l.mu.Unlock()
@@ -1171,6 +1177,9 @@ func (l *LifecycleService) recordApplied(slug, fp string) {
 
 func (l *LifecycleService) replaceApplied(slug, fp string) {
 	l.mu.Lock()
+	if l.appliedFP == nil {
+		l.appliedFP = make(map[string]string)
+	}
 	l.appliedFP[slug] = fp
 	copied := make(map[string]string, len(l.appliedFP))
 	for k, v := range l.appliedFP {

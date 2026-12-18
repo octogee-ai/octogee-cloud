@@ -103,6 +103,11 @@ func (l *LifecycleService) restorePreferences(ctx context.Context, a RestoreAuth
 	if err != nil {
 		return nil, err
 	}
+	return l.applyRestorePreferences(ctx, a, ids, desired, current)
+}
+
+func (l *LifecycleService) applyRestorePreferences(ctx context.Context, a RestoreAuthority, ids []string, desired map[string]any, current func() error) ([]sysconfig.ConfigProjectionOmission, error) {
+	opts := sysconfig.AuditOptions{OpenClawDir: l.OpenClawDir, Broker: l.Gitea, LookupEnv: l.LookupEnv}
 	before, baseline, err := l.heldConfigFile(a.Slug)
 	if err != nil {
 		return nil, err
@@ -111,18 +116,33 @@ func (l *LifecycleService) restorePreferences(ctx context.Context, a RestoreAuth
 	if err != nil {
 		return nil, err
 	}
-	if err := l.heldPatch(ctx, current, func() (map[string]any, error) {
+	verifyUnchanged := func() error {
 		latest, _, err := l.heldConfigFile(a.Slug)
 		if err != nil || !bytes.Equal(latest, before) {
-			return nil, errFreshStore
+			return errFreshStore
 		}
 		head, err := sysconfig.ReadDurableSystemConfigHeadForSlug(a.Slug, opts)
 		if err != nil || head != a.ExpectedSystemConfigCommit {
-			return nil, errFreshStore
+			return errFreshStore
 		}
-		return patch, nil
-	}); err != nil {
-		return nil, err
+		return nil
+	}
+	if len(patch) > 0 {
+		if err := l.heldPatch(ctx, current, func() (map[string]any, error) {
+			if err := verifyUnchanged(); err != nil {
+				return nil, err
+			}
+			return patch, nil
+		}); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := current(); err != nil {
+			return nil, err
+		}
+		if err := verifyUnchanged(); err != nil {
+			return nil, err
+		}
 	}
 	_, applied, err := l.heldConfigFile(a.Slug)
 	if err != nil {

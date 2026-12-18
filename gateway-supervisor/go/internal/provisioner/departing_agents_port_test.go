@@ -9,10 +9,11 @@ import (
 
 type departingRPC struct {
 	GatewayRPCClient
-	config   ConfigGetResult
-	detached []string
-	deleted  []string
-	fail     map[string]error
+	config        ConfigGetResult
+	detached      []string
+	detachBatches [][]string
+	deleted       []string
+	fail          map[string]error
 }
 
 func (r *departingRPC) ConfigGet(context.Context) (ConfigGetResult, error) { return r.config, nil }
@@ -20,6 +21,17 @@ func (r *departingRPC) ConfigGet(context.Context) (ConfigGetResult, error) { ret
 func (r *departingRPC) AgentsDetach(_ context.Context, id string) error {
 	r.detached = append(r.detached, id)
 	return r.fail[id]
+}
+
+func (r *departingRPC) AgentsDetachMany(_ context.Context, ids []string) error {
+	r.detachBatches = append(r.detachBatches, slices.Clone(ids))
+	for _, id := range ids {
+		if err := r.fail[id]; err != nil {
+			return err
+		}
+	}
+	r.detached = append(r.detached, ids...)
+	return nil
 }
 
 func (r *departingRPC) AgentsDelete(_ context.Context, id string, _ bool) error {

@@ -64,7 +64,7 @@ type MigrationHTTPState struct {
 	receiving       map[string]*rsyncImportSession
 	slugBusy        map[string]bool
 	podExclusive    bool
-	configSem       chan struct{}
+	configLock      configRWLock
 	transferMuxes   map[netip.AddrPort]*transferMux
 	rsyncAttempts   map[transferScope]rsyncAttempt
 	verifiedExports map[string]sourceExportReceipt
@@ -183,27 +183,144 @@ func (m *MigrationHTTPState) unlockOperation(slug string, podWide bool) {
 	m.unlockSlug(slug)
 }
 
-func (m *MigrationHTTPState) configLockChan() chan struct{} {
-	m.transferMu.Lock()
-	defer m.transferMu.Unlock()
-	if m.configSem == nil {
-		m.configSem = make(chan struct{}, 1)
-	}
-	return m.configSem
+type configLockWaiter struct {
+	write bool
+	ch    chan struct{}
 }
 
-func (m *MigrationHTTPState) lockConfig(ctx context.Context) error {
-	sem := m.configLockChan()
+type configRWLock struct {
+	mu           sync.Mutex
+	readers      int
+	writerActive bool
+	waiters      []configLockWaiter
+}
+
+func (l *configRWLock) rlock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	if !l.writerActive && len(l.waiters) == 0 {
+		l.readers++
+		l.mu.Unlock()
+		return nil
+	}
+	w := configLockWaiter{write: false, ch: make(chan struct{})}
+	l.waiters = append(l.waiters, w)
+	l.mu.Unlock()
+
 	select {
-	case sem <- struct{}{}:
+	case <-w.ch:
 		return nil
 	case <-ctx.Done():
+		l.mu.Lock()
+		if !l.removeWaiterLocked(w.ch) {
+			l.runlockLocked()
+		}
+		l.mu.Unlock()
 		return ctx.Err()
 	}
 }
 
+func (l *configRWLock) runlock() {
+	l.mu.Lock()
+	l.runlockLocked()
+	l.mu.Unlock()
+}
+
+func (l *configRWLock) runlockLocked() {
+	l.readers--
+	if l.readers == 0 {
+		l.wakeLocked()
+	}
+}
+
+func (l *configRWLock) lock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	if !l.writerActive && l.readers == 0 && len(l.waiters) == 0 {
+		l.writerActive = true
+		l.mu.Unlock()
+		return nil
+	}
+	w := configLockWaiter{write: true, ch: make(chan struct{})}
+	l.waiters = append(l.waiters, w)
+	l.mu.Unlock()
+
+	select {
+	case <-w.ch:
+		return nil
+	case <-ctx.Done():
+		l.mu.Lock()
+		if l.removeWaiterLocked(w.ch) {
+			l.wakeLocked()
+		} else {
+			l.unlockLocked()
+		}
+		l.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (l *configRWLock) unlock() {
+	l.mu.Lock()
+	l.unlockLocked()
+	l.mu.Unlock()
+}
+
+func (l *configRWLock) unlockLocked() {
+	l.writerActive = false
+	l.wakeLocked()
+}
+
+func (l *configRWLock) removeWaiterLocked(ch chan struct{}) bool {
+	for i, w := range l.waiters {
+		if w.ch == ch {
+			l.waiters = append(l.waiters[:i], l.waiters[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func (l *configRWLock) wakeLocked() {
+	if l.writerActive || len(l.waiters) == 0 {
+		return
+	}
+	if l.waiters[0].write {
+		if l.readers > 0 {
+			return
+		}
+		w := l.waiters[0]
+		l.waiters = l.waiters[1:]
+		l.writerActive = true
+		close(w.ch)
+		return
+	}
+	for len(l.waiters) > 0 && !l.waiters[0].write {
+		w := l.waiters[0]
+		l.waiters = l.waiters[1:]
+		l.readers++
+		close(w.ch)
+	}
+}
+
+func (m *MigrationHTTPState) rlockConfig(ctx context.Context) error {
+	return m.configLock.rlock(ctx)
+}
+
+func (m *MigrationHTTPState) runlockConfig() {
+	m.configLock.runlock()
+}
+
+func (m *MigrationHTTPState) lockConfig(ctx context.Context) error {
+	return m.configLock.lock(ctx)
+}
+
 func (m *MigrationHTTPState) unlockConfig() {
-	<-m.configLockChan()
+	m.configLock.unlock()
 }
 
 func (m *MigrationHTTPState) getReceiving(slug string) *rsyncImportSession {

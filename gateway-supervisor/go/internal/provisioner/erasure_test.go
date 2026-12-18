@@ -14,10 +14,11 @@ import (
 
 type eraseRPC struct {
 	GatewayRPCClient
-	live     map[string]any
-	root     string
-	detached []string
-	retain   bool
+	live          map[string]any
+	root          string
+	detached      []string
+	detachBatches [][]string
+	retain        bool
 }
 
 func (r *eraseRPC) ConfigGet(context.Context) (ConfigGetResult, error) {
@@ -30,6 +31,17 @@ func (r *eraseRPC) AgentsDetach(_ context.Context, id string) error {
 	r.detached = append(r.detached, id)
 	if !r.retain {
 		delete(r.live, id)
+	}
+	b, _ := json.Marshal(map[string]any{"agents": map[string]any{"entries": r.live}})
+	return os.WriteFile(filepath.Join(r.root, "openclaw.json"), b, 0600)
+}
+func (r *eraseRPC) AgentsDetachMany(_ context.Context, ids []string) error {
+	r.detachBatches = append(r.detachBatches, slices.Clone(ids))
+	for _, id := range ids {
+		r.detached = append(r.detached, id)
+		if !r.retain {
+			delete(r.live, id)
+		}
 	}
 	b, _ := json.Marshal(map[string]any{"agents": map[string]any{"entries": r.live}})
 	return os.WriteFile(filepath.Join(r.root, "openclaw.json"), b, 0600)
@@ -123,8 +135,8 @@ func TestSharedErasure(t *testing.T) {
 				}
 				return
 			}
-			if len(rpc.detached) != 2 || slices.Contains(runtime.MountedUsers(), "alice") {
-				t.Fatal(rpc.detached, runtime.MountedUsers())
+			if len(rpc.detached) != 2 || len(rpc.detachBatches) != 1 || slices.Contains(runtime.MountedUsers(), "alice") {
+				t.Fatal(rpc.detached, rpc.detachBatches, runtime.MountedUsers())
 			}
 			if _, err := os.Stat(runtimerestore.AgentStorePath(root, project)); !os.IsNotExist(err) {
 				t.Fatal("archive anchor retained")

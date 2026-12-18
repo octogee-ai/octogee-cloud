@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
@@ -118,28 +119,92 @@ func fingerprints(id, schema string) []string {
 	return []string{fmt.Sprintf("%x", sha256.Sum256([]byte("id:"+id))), fmt.Sprintf("%x", sha256.Sum256([]byte("schema:"+schema)))}
 }
 
+const freshStoreMaxConcurrency = 4
+
+func runBounded(ctx context.Context, count int, fn func(context.Context, int) error) error {
+	if count <= 0 {
+		return nil
+	}
+	if count == 1 {
+		return fn(ctx, 0)
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	workers := min(count, freshStoreMaxConcurrency)
+	jobs := make(chan int, count)
+	for i := 0; i < count; i++ {
+		jobs <- i
+	}
+	close(jobs)
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		errMu.Unlock()
+	}
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if workCtx.Err() != nil {
+					return
+				}
+				if err := fn(workCtx, idx); err != nil {
+					recordErr(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
+}
+
 func (s *freshStores) verify(ctx context.Context, agents []fleetbroker.AgentAnchor, final bool) error {
 	seen := map[string]bool{}
-	owned := func(id, schema string) error {
+	markSeen := func(id, schema string) error {
 		for _, fp := range fingerprints(id, schema) {
 			if seen[fp] || s.previous[fp] {
 				return errFreshStore
 			}
 			seen[fp] = true
 		}
-		rows, err := s.ops.QueryWithValues(ctx, runtimerestore.PostgresAnchor{StoreID: id, Schema: schema}, "SELECT current_user = pg_get_userbyid(nspowner) AS own FROM pg_namespace WHERE nspname = $1", schema)
+		return nil
+	}
+	checkOwner := func(checkCtx context.Context, id, schema string) error {
+		rows, err := s.ops.QueryWithValues(checkCtx, runtimerestore.PostgresAnchor{StoreID: id, Schema: schema}, "SELECT current_user = pg_get_userbyid(nspowner) AS own FROM pg_namespace WHERE nspname = $1", schema)
 		if err != nil || len(rows) != 1 || rows[0]["own"] != true {
 			return errFreshStore
 		}
 		return nil
 	}
 	for _, a := range agents {
-		if !runtimerestore.IsAgentAnchorValid(a) || owned(a.StoreID, a.Schema) != nil {
+		if !runtimerestore.IsAgentAnchorValid(a) || markSeen(a.StoreID, a.Schema) != nil {
 			return errFreshStore
 		}
-		if err := runtimerestore.VerifyAgentAnchorInPostgres(ctx, s.ops, a); err != nil {
+	}
+	if err := runBounded(ctx, len(agents), func(workCtx context.Context, i int) error {
+		a := agents[i]
+		if err := checkOwner(workCtx, a.StoreID, a.Schema); err != nil {
 			return err
 		}
+		return runtimerestore.VerifyAgentAnchorInPostgres(workCtx, s.ops, a)
+	}); err != nil {
+		return err
 	}
 	if !s.isolated {
 		return nil
@@ -148,8 +213,11 @@ func (s *freshStores) verify(ctx context.Context, agents []fleetbroker.AgentAnch
 		return err
 	}
 	state, err := runtimerestore.ReadLocalGatewayStateAnchor(ctx, s.ops, s.root)
-	if err != nil || state == nil || owned(state.StoreID, state.Schema) != nil || final && (s.state == nil || *state != *s.state) {
+	if err != nil || state == nil || markSeen(state.StoreID, state.Schema) != nil || final && (s.state == nil || *state != *s.state) {
 		return errFreshStore
+	}
+	if err := checkOwner(ctx, state.StoreID, state.Schema); err != nil {
+		return err
 	}
 	if err := runtimerestore.VerifyGatewayStateAnchorInPostgres(ctx, s.ops, *state); err != nil {
 		return err
@@ -159,12 +227,18 @@ func (s *freshStores) verify(ctx context.Context, agents []fleetbroker.AgentAnch
 		return err
 	}
 	for _, a := range aux {
-		if err := owned(a.StoreID, a.Schema); err != nil {
+		if err := markSeen(a.StoreID, a.Schema); err != nil {
 			return err
 		}
-		if err := runtimerestore.VerifyAuxiliaryAnchorInPostgres(ctx, s.ops, a); err != nil {
+	}
+	if err := runBounded(ctx, len(aux), func(workCtx context.Context, i int) error {
+		a := aux[i]
+		if err := checkOwner(workCtx, a.StoreID, a.Schema); err != nil {
 			return err
 		}
+		return runtimerestore.VerifyAuxiliaryAnchorInPostgres(workCtx, s.ops, a)
+	}); err != nil {
+		return err
 	}
 	if final {
 		for _, a := range s.aux {
@@ -269,17 +343,22 @@ func (s *freshStores) report(ctx context.Context) error {
 	}
 	// Complete history and archive transfer before changing the broker inventory.
 	for i, src := range s.sources {
-		dst := agents[i]
-		if dst.AgentID != src.AgentID {
+		if agents[i].AgentID != src.AgentID {
 			return errFreshStore
 		}
+	}
+	if len(s.sources) > 0 {
 		if err := s.current(); err != nil {
 			return err
 		}
-		if err := s.ops.TransferTranscripts(ctx, src, dst); err != nil {
-			return err
-		}
-		if err := s.publishArchives(ctx, dst); err != nil {
+		if err := runBounded(ctx, len(s.sources), func(workCtx context.Context, i int) error {
+			src := s.sources[i]
+			dst := agents[i]
+			if err := s.ops.TransferTranscripts(workCtx, src, dst); err != nil {
+				return err
+			}
+			return s.publishArchives(workCtx, dst)
+		}); err != nil {
 			return err
 		}
 	}

@@ -81,8 +81,6 @@ func freshRoster(snap *BrokerUserSnapshot) ([]string, error) {
 }
 
 func (m *MigrationHTTPState) restoreDispatched(ctx context.Context, d freshDispatch) (map[string]any, error) {
-	m.freshMu.Lock()
-	defer m.freshMu.Unlock()
 	l := m.Lifecycle
 	a := d.authority
 	// Use fixed step names only. Restore errors can include customer data.
@@ -95,14 +93,34 @@ func (m *MigrationHTTPState) restoreDispatched(ctx context.Context, d freshDispa
 	if l == nil || l.Broker == nil || l.Broker.Base == nil || m.Runtime == nil || m.Runtime != l.Runtime || l.ConfigCache == nil || l.RPC == nil || m.LookupEnv == nil || l.Isolated && !l.IsConfiguredUser(a.Slug) {
 		return fail("validate-runtime", errFreshDispatch)
 	}
+	if l.Isolated {
+		m.freshMu.Lock()
+		defer m.freshMu.Unlock()
+	}
 	l.mu.Lock()
-	if l.inFlightUIDs[a.UID] {
+	if l.inFlightUIDs[a.UID] || l.inFlightSlugs[a.Slug] {
 		l.mu.Unlock()
 		return fail("acquire-user", errFreshDispatch)
 	}
+	if l.inFlightUIDs == nil {
+		l.inFlightUIDs = make(map[string]bool)
+	}
+	if l.inFlightSlugs == nil {
+		l.inFlightSlugs = make(map[string]bool)
+	}
 	l.inFlightUIDs[a.UID] = true
+	l.inFlightSlugs[a.Slug] = true
 	l.mu.Unlock()
-	defer func() { l.mu.Lock(); delete(l.inFlightUIDs, a.UID); l.mu.Unlock() }()
+	defer func() {
+		l.mu.Lock()
+		delete(l.inFlightUIDs, a.UID)
+		delete(l.inFlightSlugs, a.Slug)
+		l.mu.Unlock()
+	}()
+	if !l.Isolated {
+		l.Runtime.BeginSlugProvisioning(a.Slug)
+		defer l.Runtime.FinishSlugProvisioning(a.Slug)
+	}
 	mounted := slices.Contains(m.Runtime.MountedUsers(), a.Slug)
 	pod := m.LookupEnv("POD_UID")
 	if pod == "" {
@@ -149,23 +167,31 @@ func (m *MigrationHTTPState) restoreDispatched(ctx context.Context, d freshDispa
 		if err = current(); err != nil {
 			return nil, err
 		}
-		if mounted {
-			if err = l.registerSharedAgents(ctx, snap, nil, ids, current); err != nil {
-				return nil, err
+		err = func() error {
+			if err := m.lockConfig(ctx); err != nil {
+				return err
 			}
-		} else {
-			if err = l.applyRuntimeMountConfigPatch(ctx, snap, current); err != nil {
-				return nil, err
+			defer m.unlockConfig()
+			if mounted {
+				return l.registerSharedAgents(ctx, snap, nil, ids, current)
 			}
-			if err = current(); err != nil {
-				return nil, err
+			if err := l.applyRuntimeMountConfigPatch(ctx, snap, current); err != nil {
+				return err
 			}
-			if err = WriteMountedMarker(l.CustomersDir, a.Slug); err != nil {
-				return nil, err
+			if err := current(); err != nil {
+				return err
+			}
+			if err := WriteMountedMarker(l.CustomersDir, a.Slug); err != nil {
+				return err
 			}
 			l.SeedSnapshot(snap)
+			l.recordApplied(a.Slug, SnapshotConfigFingerprint(snap))
 			l.Runtime.MarkMounted(a.Slug)
 			mounted = true
+			return nil
+		}()
+		if err != nil {
+			return nil, err
 		}
 		if err = current(); err != nil {
 			return nil, err
@@ -216,13 +242,37 @@ func (m *MigrationHTTPState) restoreDispatched(ctx context.Context, d freshDispa
 		if !stores.bound {
 			return fail("verify-bound-stores", errFreshStore)
 		}
-	} else {
+	} else if l.Isolated {
 		if err = l.applyRuntimeMountConfigPatch(ctx, snap, current); err != nil {
 			return fail("apply-mount-config", err)
 		}
 		omissions, err = l.restorePreferences(ctx, a, ids, current)
 		if err != nil {
 			return fail("restore-preferences", err)
+		}
+	} else {
+		opts := sysconfig.AuditOptions{OpenClawDir: l.OpenClawDir, Broker: l.Gitea, LookupEnv: l.LookupEnv}
+		desired, err := sysconfig.ReadRestorePreferences(a.Slug, a.ExpectedSystemConfigCommit, false, opts)
+		if err != nil {
+			return fail("restore-preferences", err)
+		}
+		step, configErr := func() (string, error) {
+			if err := m.lockConfig(ctx); err != nil {
+				return "apply-mount-config", err
+			}
+			defer m.unlockConfig()
+			if err := l.applyRuntimeMountConfigPatch(ctx, snap, current); err != nil {
+				return "apply-mount-config", err
+			}
+			var prefErr error
+			omissions, prefErr = l.applyRestorePreferences(ctx, a, ids, desired, current)
+			if prefErr != nil {
+				return "restore-preferences", prefErr
+			}
+			return "", nil
+		}()
+		if configErr != nil {
+			return fail(step, configErr)
 		}
 	}
 	if err = current(); err != nil {
@@ -242,6 +292,7 @@ func (m *MigrationHTTPState) restoreDispatched(ctx context.Context, d freshDispa
 			return fail("write-mount-marker", err)
 		}
 		l.SeedSnapshot(snap)
+		l.recordApplied(a.Slug, SnapshotConfigFingerprint(snap))
 		l.Runtime.MarkMounted(a.Slug)
 		mounted = true
 	}

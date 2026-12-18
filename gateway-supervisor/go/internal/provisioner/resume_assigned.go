@@ -294,5 +294,7 @@ func (m *MigrationHTTPState) resumeAssigned(ctx context.Context, slug, migration
 			return "", err
 		}
 	}
+	m.Lifecycle.SeedSnapshot(user)
+	m.Lifecycle.recordApplied(slug, SnapshotConfigFingerprint(user))
 	return user.UID, nil
 }

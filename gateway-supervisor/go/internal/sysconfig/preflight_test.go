@@ -13,18 +13,26 @@ func TestPreflightProjection(t *testing.T) {
 	before := cloneMap(baseline)
 	desired := map[string]any{"agents": map[string]any{"entries": map[string]any{id: map[string]any{"name": "alice", "timeoutSeconds": 2.0}}}}
 	for _, tc := range []struct {
-		name, path string
-		step       int
-		ok         bool
-	}{{"brackets", "agents.list[0].name", 2, true}, {"dots", "agents.list.0.name", 2, true}, {"baseline", "agents.list.0.name", 1, false}, {"unrelated", "agents.list.1.name", 2, false}} {
+		name      string
+		issues    map[int][]string
+		wantCalls int
+		ok        bool
+		omitted   bool
+	}{
+		{"clean", nil, 1, true, false},
+		{"brackets", map[int][]string{1: {"agents.list[0].name"}}, 3, true, true},
+		{"dots", map[int][]string{1: {"agents.list.0.name"}}, 3, true, true},
+		{"baseline", map[int][]string{1: {"agents.list.0.name"}, 2: {"agents.list.0.name"}}, 2, false, false},
+		{"unrelated", map[int][]string{1: {"agents.list.1.name"}}, 2, false, false},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
 			got, err := validateProjection(desired, baseline, []string{id}, true, func(b map[string]any) ([]string, error) {
 				calls++
-				if calls == tc.step {
-					return []string{tc.path}, nil
+				if out := tc.issues[calls]; len(out) > 0 {
+					return out, nil
 				}
-				if calls == 3 {
+				if tc.omitted && calls == 3 {
 					row := b["agents"].(map[string]any)["list"].([]any)[0].(map[string]any)
 					if row["name"] != nil || row["timeoutSeconds"] != 2.0 {
 						t.Fatalf("incorrect projection %v", row)
@@ -32,13 +40,35 @@ func TestPreflightProjection(t *testing.T) {
 				}
 				return nil, nil
 			})
-			if tc.ok != (err == nil) || !reflect.DeepEqual(before, baseline) {
-				t.Fatalf("baseline %v error %v", baseline, err)
+			if tc.ok != (err == nil) || !reflect.DeepEqual(before, baseline) || calls != tc.wantCalls {
+				t.Fatalf("baseline %v error %v calls %d want %d", baseline, err, calls, tc.wantCalls)
 			}
-			if tc.ok && (calls != 3 || !reflect.DeepEqual(got, []ConfigProjectionOmission{{Path: "agents.entries." + id + ".name", Reason: "target_rejected"}})) {
-				t.Fatalf("unexpected omissions %v calls %d", got, calls)
+			wantOmissions := []ConfigProjectionOmission{}
+			if tc.omitted {
+				wantOmissions = []ConfigProjectionOmission{{Path: "agents.entries." + id + ".name", Reason: "target_rejected"}}
+			}
+			if tc.ok && !reflect.DeepEqual(got, wantOmissions) {
+				t.Fatalf("unexpected omissions %v want %v", got, wantOmissions)
 			}
 		})
+	}
+}
+
+func TestRestorePreferencePatchSkipsValidationWhenNoFieldsDiffer(t *testing.T) {
+	id := "octogee-alice-coach"
+	baseline := map[string]any{"agents": map[string]any{"entries": map[string]any{id: map[string]any{"name": "alice"}}}}
+	desired := map[string]any{"agents": map[string]any{"entries": map[string]any{id: map[string]any{"name": "alice"}}}}
+	patch, omissions, err := RestorePreferencePatch(t.Context(), t.TempDir(), desired, baseline, []string{id}, false, func(k string) string {
+		if k == "OPENCLAW_BIN" {
+			return "/nonexistent/openclaw-should-not-run"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("RestorePreferencePatch failed: %v", err)
+	}
+	if len(patch) != 0 || len(omissions) != 0 {
+		t.Fatalf("unexpected patch=%v omissions=%v", patch, omissions)
 	}
 }
 func TestPrivatePreflight(t *testing.T) {
