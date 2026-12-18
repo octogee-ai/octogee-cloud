@@ -120,14 +120,14 @@ export async function verifyProjectCollaboration(deps, evidence, stage) {
   if (project?.role !== "member" || project.readiness !== "ready" || project.canAddMember || project.gateway !== null) {
     throw new Error(`Unexpected teammate access in Project Home ${stage}`);
   }
-  if (repo.permissions?.pull !== true || repo.permissions?.push !== false ||
+  if (repo.permissions?.pull !== true || repo.permissions?.push !== true || repo.permissions?.admin !== false ||
       Buffer.from(file.content, "base64").toString("utf8") !== content) {
-    throw new Error(`The teammate could not read commit ${commit} with read-only repository access ${stage}`);
+    throw new Error(`The teammate could not read commit ${commit} with non-admin write repository access ${stage}`);
   }
   if ([ownerReview, teammateReview].some(post => post.id !== review.id || post.message !== review.message)) {
     throw new Error(`The owner and teammate could not both read the same review ${stage}`);
   }
-  deps.log(`Verified private project ${workspace}/${slug}: teammate chat review and read-only access to commit ${commit} ${stage}`);
+  deps.log(`Verified private project ${workspace}/${slug}: teammate chat review and write access to commit ${commit} ${stage}`);
 }
 
 export async function revokeProjectCollaboration(deps, evidence) {
