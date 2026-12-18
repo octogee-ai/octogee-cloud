@@ -41,7 +41,7 @@ func NewHandler(d Deps) http.Handler {
 		d.Reader = &connectors.Reader{Store: d.Store.Secrets, Encryptor: d.Encryptor, Client: d.Client, Now: d.Now, Getenv: d.Getenv}
 	}
 	if d.identity == nil {
-		d.identity = sdkIdentity
+		d.identity = d.defaultIdentity
 	}
 	mux := http.NewServeMux()
 	d.mountModels(mux)

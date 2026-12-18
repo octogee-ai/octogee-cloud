@@ -426,25 +426,22 @@ describe("product tripwire", () => {
     ], withService)).toEqual(["app/provisioning-service/dist/src/product-offer.js"]);
   });
 
-  it("traces copied Project Home assets and platform-api compiled modules back to platform-api source", () => {
-    for (const imageDirectory of [
-      "octogee-api/dist/octogee-api/src/project-home",
-      "workspace/platform-api/dist/octogee-api/src/project-home",
-      "workspace/platform-api/project-home",
-    ]) {
-      const unexpectedAsset = `${imageDirectory}/unexpected.css`;
-      expect(productFindings([
-        `${imageDirectory}/index.html`,
-        `${imageDirectory}/project-home.css`,
-        `${imageDirectory}/project-home.js`,
-        unexpectedAsset,
-      ], path => existsSync(join(root, path)))).toEqual([unexpectedAsset]);
-    }
+  it("traces copied Project Home assets back to platform-api/project-home and flags leftover JS", () => {
+    const imageDirectory = "workspace/platform-api/project-home";
+    const unexpectedAsset = `${imageDirectory}/unexpected.css`;
+    expect(productFindings([
+      `${imageDirectory}/index.html`,
+      `${imageDirectory}/project-home.css`,
+      `${imageDirectory}/project-home.js`,
+      unexpectedAsset,
+    ], path => existsSync(join(root, path)))).toEqual([unexpectedAsset]);
+
     expect(productFindings([
       "workspace/platform-api/dist/octogee-api/src/main.js",
-      "workspace/platform-api/dist/octogee-api/src/product-only.js",
+      "workspace/platform-api/src/main.ts",
     ], path => existsSync(join(root, path)))).toEqual([
-      "workspace/platform-api/dist/octogee-api/src/product-only.js",
+      "workspace/platform-api/dist/octogee-api/src/main.js",
+      "workspace/platform-api/src/main.ts",
     ]);
   });
 

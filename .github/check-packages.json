@@ -76,10 +76,10 @@
     },
     {
       "name": "platform-api",
-      "installs": "shared platform-api",
-      "gateway-npm": true,
+      "installs": "platform-api",
       "go": true,
-      "run": "cd platform-api\npnpm run typecheck\npnpm test\n"
+      "goOnly": true,
+      "run": "cd platform-api/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 120s ./...\n"
     },
     {
       "name": "tests",

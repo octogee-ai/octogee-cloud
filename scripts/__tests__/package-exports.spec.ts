@@ -3,7 +3,11 @@ import { relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
 const platformRoot = resolve(import.meta.dirname, "../..");
-const EXPORTING_PACKAGES = ["gateway-edge", "platform-api"];
+const EXPORTING_PACKAGES = ["gateway-edge"];
+const GO_COMMAND_PACKAGES = [
+  { pkg: "llm-broker", main: "llm-broker/go/main.go", binary: "llm-broker", buildSuffix: "." },
+  { pkg: "platform-api", main: "platform-api/go/cmd/octogee-api/main.go", binary: "octogee-api", buildSuffix: "./cmd/octogee-api" },
+] as const;
 
 interface ExportTarget {
   types?: string;
@@ -54,25 +58,26 @@ describe.each(EXPORTING_PACKAGES)("%s package interface", (name) => {
   });
 });
 
-describe("llm-broker command interface", () => {
-  const broker = manifest("llm-broker");
+describe.each(GO_COMMAND_PACKAGES)("$pkg command interface", ({ pkg, main, binary, buildSuffix }) => {
+  const manifestData = manifest(pkg);
 
   it("keeps the pnpm adapter private and free of JavaScript exports", () => {
-    expect(broker).toMatchObject({ private: true, files: ["dist"] });
-    expect(broker.exports).toBeUndefined();
-    expect(broker).not.toHaveProperty("main");
-    expect(broker).not.toHaveProperty("types");
+    expect(manifestData).toMatchObject({ private: true, files: ["dist"] });
+    expect(manifestData.exports).toBeUndefined();
+    expect(manifestData).not.toHaveProperty("main");
+    expect(manifestData).not.toHaveProperty("types");
   });
 
   it("builds and starts the Go executable", () => {
-    expect(existsSync(resolve(platformRoot, "llm-broker/go/main.go"))).toBe(true);
-    expect(broker).toMatchObject({
-      scripts: { build: expect.stringMatching(/go build .* -o \.\.\/dist\/llm-broker \.$/), start: "./dist/llm-broker" },
+    expect(existsSync(resolve(platformRoot, main))).toBe(true);
+    const buildPattern = new RegExp(`go build .* -o \\.\\./dist/${binary} ${buildSuffix.replace(".", "\\.")}$`);
+    expect(manifestData).toMatchObject({
+      scripts: { build: expect.stringMatching(buildPattern), start: `./dist/${binary}` },
     });
   });
 
   it("keeps the pinned product check commands backed by Go", () => {
-    expect(broker).toMatchObject({
+    expect(manifestData).toMatchObject({
       scripts: { test: expect.stringContaining("go test -race"), typecheck: expect.stringContaining("go vet ./...") },
     });
   });
