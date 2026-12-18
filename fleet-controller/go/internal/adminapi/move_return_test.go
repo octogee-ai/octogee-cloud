@@ -166,35 +166,87 @@ func TestReusablePreStartFailedReturn(t *testing.T) {
 		name   string
 		mutate func(*platformstate.OperationRecord, *PlacementMove, *platformstate.GatewayRoot, *platformstate.GatewayRoot)
 	}{
-		{"started", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.StartedAt = i64(2000) }},
-		{"firstStarted", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.FirstStartedAt = i64(2000) }},
-		{"lastResumed", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.LastResumedAt = i64(2000) }},
-		{"steps", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.Steps = []any{map[string]any{"name": "quiesce"}} }},
+		{"started", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.StartedAt = i64(2000)
+		}},
+		{"firstStarted", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.FirstStartedAt = i64(2000)
+		}},
+		{"lastResumed", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.LastResumedAt = i64(2000)
+		}},
+		{"steps", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.Steps = []any{map[string]any{"name": "quiesce"}}
+		}},
 		{"attemptHistorySteps", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
 			op.AttemptHistory = []any{map[string]any{"attempt": 1, "steps": []any{map[string]any{"name": "quiesce"}}}}
 		}},
-		{"progress", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.Progress = []any{map[string]any{"stage": "copy"}} }},
-		{"output", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.Output = map[string]any{"phase": "quiescing"} }},
-		{"rolledBackTrue", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.RolledBack = bval(true) }},
-		{"cutoverCommitted", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.CutoverCommittedAt = i64(3000) }},
-		{"schedulerHandoff", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.SchedulerHandoff = map[string]any{"id": "h"} }},
-		{"sourceTransferExecution", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.SourceTransferExecution = map[string]any{"id": "t"} }},
-		{"userMigrationV2", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.UserMigrationV2 = map[string]any{"phase": "copy"} }},
-		{"cancellationRequested", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.CancellationRequestedAt = i64(4000) }},
-		{"cancelledByDeletion", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.CancelledByDeletionID = str("del-1") }},
-		{"superseded", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.SupersededBy = map[string]any{"operationId": "op-2"} }},
-		{"retryRequested", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.RetryRequestedAt = i64(4000) }},
-		{"restoreAttempt", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.RestoreAttempt = map[string]any{"attempt": 1} }},
-		{"sourceRuntimeRecovery", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.SourceRuntimeRecovery = map[string]any{"phase": "pending"} }},
-		{"statusRolledBack", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.Status = "rolled-back" }},
-		{"durableRecoveryInput", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.Input["durableRecovery"] = true }},
-		{"durableRebuildInput", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.Input["durableRebuild"] = true }},
-		{"wrongFromGateway", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.Input["fromGatewayId"] = "other-iso" }},
-		{"gatewayIdMismatch", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) { op.GatewayID = str("shared-other") }},
-		{"nonLeaseSource", func(_ *platformstate.OperationRecord, mv *PlacementMove, _, _ *platformstate.GatewayRoot) { mv.Source = placementSource }},
-		{"durableRecoveryMove", func(_ *platformstate.OperationRecord, mv *PlacementMove, _, _ *platformstate.GatewayRoot) { mv.DurableRecovery = true }},
-		{"sharedSourceClass", func(_ *platformstate.OperationRecord, _ *PlacementMove, s, _ *platformstate.GatewayRoot) { s.GatewayClass = "shared" }},
-		{"isolatedTargetClass", func(_ *platformstate.OperationRecord, _ *PlacementMove, _, d *platformstate.GatewayRoot) { d.GatewayClass = "isolated" }},
+		{"progress", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.Progress = []any{map[string]any{"stage": "copy"}}
+		}},
+		{"output", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.Output = map[string]any{"phase": "quiescing"}
+		}},
+		{"rolledBackTrue", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.RolledBack = bval(true)
+		}},
+		{"cutoverCommitted", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.CutoverCommittedAt = i64(3000)
+		}},
+		{"schedulerHandoff", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.SchedulerHandoff = map[string]any{"id": "h"}
+		}},
+		{"sourceTransferExecution", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.SourceTransferExecution = map[string]any{"id": "t"}
+		}},
+		{"userMigrationV2", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.UserMigrationV2 = map[string]any{"phase": "copy"}
+		}},
+		{"cancellationRequested", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.CancellationRequestedAt = i64(4000)
+		}},
+		{"cancelledByDeletion", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.CancelledByDeletionID = str("del-1")
+		}},
+		{"superseded", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.SupersededBy = map[string]any{"operationId": "op-2"}
+		}},
+		{"retryRequested", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.RetryRequestedAt = i64(4000)
+		}},
+		{"restoreAttempt", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.RestoreAttempt = map[string]any{"attempt": 1}
+		}},
+		{"sourceRuntimeRecovery", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.SourceRuntimeRecovery = map[string]any{"phase": "pending"}
+		}},
+		{"statusRolledBack", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.Status = "rolled-back"
+		}},
+		{"durableRecoveryInput", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.Input["durableRecovery"] = true
+		}},
+		{"durableRebuildInput", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.Input["durableRebuild"] = true
+		}},
+		{"wrongFromGateway", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.Input["fromGatewayId"] = "other-iso"
+		}},
+		{"gatewayIdMismatch", func(op *platformstate.OperationRecord, _ *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			op.GatewayID = str("shared-other")
+		}},
+		{"nonLeaseSource", func(_ *platformstate.OperationRecord, mv *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			mv.Source = placementSource
+		}},
+		{"durableRecoveryMove", func(_ *platformstate.OperationRecord, mv *PlacementMove, _, _ *platformstate.GatewayRoot) {
+			mv.DurableRecovery = true
+		}},
+		{"sharedSourceClass", func(_ *platformstate.OperationRecord, _ *PlacementMove, s, _ *platformstate.GatewayRoot) {
+			s.GatewayClass = "shared"
+		}},
+		{"isolatedTargetClass", func(_ *platformstate.OperationRecord, _ *PlacementMove, _, d *platformstate.GatewayRoot) {
+			d.GatewayClass = "isolated"
+		}},
 	}
 
 	for _, tc := range rejections {
@@ -268,7 +320,11 @@ func TestPostgresRearmPreStartFailedReturn(t *testing.T) {
 			}
 			f.operation(m.ID, priorRow)
 
-			getOp := func() *platformstate.OperationRecord { op, e := f.db.Journal.GetOperation(ctx, m.ID); f.check(e); return op }
+			getOp := func() *platformstate.OperationRecord {
+				op, e := f.db.Journal.GetOperation(ctx, m.ID)
+				f.check(e)
+				return op
+			}
 			getUser := func() *platformstate.PlatformUserRecord { u, e := f.db.Users.Get(ctx, uid); f.check(e); return u }
 			beforeOp, beforeUser := getOp(), getUser()
 			assertUnchanged := func() {
