@@ -188,8 +188,7 @@ export default [
     ignores: [
       ...ignores,
       "desktop/rootfs/usr/share/omarchy/octo-desktop/plugins/**",
-      "tests/fixtures/**",
-      "gateway-edge/src/vendor/openclaw-browser-resources/**"
+      "tests/fixtures/**"
     ]
   },
   ...recommended,

@@ -393,7 +393,7 @@ describe("image file listing from the build's existing snapshots", () => {
 describe("product tripwire", () => {
   const source = new Set([
     "fleet-controller/src/main.ts", "fleet-controller/src/lib/ops.ts", "core/src/identity-provider.ts", "shared/types/user.ts",
-    "gateway-edge/src/index.ts", "gateway/extensions/platform/octogee-chat-tools",
+    "platform-api/src/index.ts", "gateway/extensions/platform/octogee-chat-tools",
   ]);
   const exists = (path: string) => source.has(path);
 
@@ -402,7 +402,7 @@ describe("product tripwire", () => {
       "app/fleet-controller/src/main.ts",
       "app/fleet-controller/dist/fleet-controller/src/main.js",
       "app/fleet-controller/dist/fleet-controller/src/lib/ops.d.ts",
-      "octogee-api/dist/gateway-edge/src/index.js.map",
+      "octogee-api/dist/octogee-api/src/index.js.map",
       "app/core/dist/identity-provider.js",
       "octogee/shared/dist/types/user.d.ts",
       "octogee/extensions/octogee-chat-tools/index.ts",
@@ -415,6 +415,11 @@ describe("product tripwire", () => {
   it("allows the broker binary and reports leftover broker JavaScript", () => {
     const oldPaths = ["app/llm-broker/dist/main.js", "app/llm-broker/src/main.ts"];
     expect(productFindings(["llm-broker", ...oldPaths], exists)).toEqual(oldPaths);
+  });
+
+  it("allows the gateway-edge binary and reports leftover gateway-edge JavaScript", () => {
+    const oldPaths = ["app/gateway-edge/dist/main.js", "app/gateway-edge/src/index.ts"];
+    expect(productFindings(["usr/local/bin/octogee-gateway-edge", ...oldPaths], exists)).toEqual(oldPaths);
   });
 
   it("traces the provisioning service's compiled modules back to its own source", () => {

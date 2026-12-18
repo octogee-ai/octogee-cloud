@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -237,4 +238,56 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func TestTrustProxyHopsFromEnv(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"", 2},
+		{"   ", 2},
+		{" 3 ", 3},
+		{"0", 0},
+	} {
+		got, err := TrustProxyHopsFromEnv(tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("TrustProxyHopsFromEnv(%q) = (%d, %v), want (%d, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"-1", "1.5", "two", "2abc", "1e3", "99999999999999999999"} {
+		if _, err := TrustProxyHopsFromEnv(bad); err == nil || !strings.Contains(err.Error(), "OCTOGEE_TRUST_PROXY_HOPS must be a non-negative integer") {
+			t.Fatalf("TrustProxyHopsFromEnv(%q) err = %v, want non-negative integer error", bad, err)
+		}
+	}
+}
+
+func TestIsAllowedWSOrigin(t *testing.T) {
+	unset := func(string) string { return "" }
+	if IsAllowedWSOrigin("", false, unset) || IsAllowedWSOrigin("", true, unset) {
+		t.Fatal("empty or missing origin must be rejected")
+	}
+	for _, okOrigin := range []string{"http://localhost", "http://localhost:4322", "http://localhost:5173", "https://localhost:8443"} {
+		if !IsAllowedWSOrigin(okOrigin, true, unset) {
+			t.Fatalf("expected localhost origin %q allowed when env unset", okOrigin)
+		}
+	}
+	for _, badOrigin := range []string{"http://evil.com", "https://localhost.evil.com"} {
+		if IsAllowedWSOrigin(badOrigin, true, unset) {
+			t.Fatalf("expected %q rejected when env unset", badOrigin)
+		}
+	}
+
+	configured := func(k string) string {
+		if k == "OCTOGEE_ALLOWED_WS_ORIGINS" {
+			return " https://app.example.com , https://app-octogee-test.web.app "
+		}
+		return ""
+	}
+	if !IsAllowedWSOrigin("https://app.example.com", true, configured) || !IsAllowedWSOrigin("https://app-octogee-test.web.app", true, configured) {
+		t.Fatal("expected configured origins allowed")
+	}
+	if IsAllowedWSOrigin("http://localhost:4322", true, configured) || IsAllowedWSOrigin("https://other.example.com", true, configured) || IsAllowedWSOrigin("", false, configured) {
+		t.Fatal("expected unlisted/localhost/missing origins rejected when OCTOGEE_ALLOWED_WS_ORIGINS is set")
+	}
 }

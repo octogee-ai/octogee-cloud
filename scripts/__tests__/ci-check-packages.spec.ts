@@ -13,6 +13,9 @@ describe("package checks selected before runner allocation", () => {
     expect(packageCommand("llm-broker")).toBe(
       "cd llm-broker/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 60s ./...\n",
     );
+    expect(packageCommand("gateway-edge")).toBe(
+      "cd gateway-edge/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 120s ./...\n",
+    );
     expect(() => packageCommand("llm-broker; touch /tmp/injected")).toThrow("Unknown package check");
   });
 
@@ -68,7 +71,7 @@ describe("package checks selected before runner allocation", () => {
   });
 
   it("includes both owners when git reports a cross-component rename as deletion and addition", () => {
-    expect(names(["gateway-edge/src/old.ts", "platform-api/src/new.ts"])).toEqual([
+    expect(names(["gateway-edge/go/old.go", "platform-api/src/new.ts"])).toEqual([
       "scripts", "gateway-edge", "platform-api", "tests", "release-artifacts",
     ]);
   });

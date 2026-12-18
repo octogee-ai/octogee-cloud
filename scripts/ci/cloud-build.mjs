@@ -205,8 +205,8 @@ export function readDigestDirectory(directory) {
   return digests;
 }
 
-const SERVICE_SOURCE_DIRS = { "fleet-controller": "fleet-controller", "gateway-edge": "gateway-edge", "octogee-api": "platform-api", "platform-api": "platform-api" };
-const SERVICE_PACKAGES = "fleet-controller|gateway-edge|octogee-api|platform-api";
+const SERVICE_SOURCE_DIRS = { "fleet-controller": "fleet-controller", "octogee-api": "platform-api", "platform-api": "platform-api" };
+const SERVICE_PACKAGES = "fleet-controller|octogee-api|platform-api";
 const sourceOf = path => path.replace(/^[^/]+/, directory => SERVICE_SOURCE_DIRS[directory]);
 const sourceRules = [
   [/(?:^|\/)platform-api\/(project-home\/.+)$/, path => [`platform-api/src/${path}`]],
@@ -227,6 +227,7 @@ export function productFindings(paths, exists) {
     if (/(?:^|\/)node_modules\/@octogee\/product-/.test(path)) { findings.add(path); continue; }
     if (path.includes("node_modules/")) continue;
     if (/(?:^|\/)llm-broker\/(?:src|dist)\//.test(path)) { findings.add(path); continue; }
+    if (/(?:^|\/)gateway-edge\/(?:src|dist)\//.test(path)) { findings.add(path); continue; }
     if (path.split("/").includes("product")) { findings.add(path); continue; }
     for (const [pattern, sources] of sourceRules) {
       const match = path.match(pattern);

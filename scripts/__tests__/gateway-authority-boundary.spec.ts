@@ -7,7 +7,7 @@ const LEGACY_RUNTIME_COLLECTION = /(?:collection\(["']glmGateways["']\)|GLM_GATE
 const FLEET_BROKER_DIRECTORY = "platform-api/src/routes/fleet-broker";
 
 const POLICY_AND_CREDENTIAL_SOURCES = [
-  "gateway-edge/src/routes/byosub-health.ts",
+  "gateway-edge/go/internal/edgeroutes/byosub.go",
   "platform-api/src/routes/byosub.ts",
   "core/src/model-broker/limits.ts",
   "platform-api/src/lib/sa-to-tenant.ts",

@@ -429,7 +429,7 @@ describe("factory deny-list test files", () => {
     "core/src/fleet-signature.spec.ts",
     "platform-api/src/__tests__/byok-broker.emulator.spec.ts",
     "gateway/openclaw-tarball/npm-distribution.test.mjs",
-    "gateway-edge/src/test-setup/public-app-origins.ts",
+    "platform-api/src/test-setup/public-app-origins.ts",
     "core/src/fixtures/fleet-keys.ts",
     "desktop/fixtures/computer-tool-acceptance.html",
     "desktop/image/test_firewall.py",
@@ -456,7 +456,7 @@ describe("factory deny-list test files", () => {
 
   it("reports no rule on a test file and reports the same text in a non-test file", () => {
     const denied = "deploy to octogee-test, then run the trial checkout";
-    expect(ruleHits("gateway-edge/src/__tests__/billing.spec.ts", denied)).toEqual([]);
-    expect(ruleHits("gateway-edge/src/billing.ts", denied)).toEqual([["TEST environment identity", "octogee-test"], ["trial", "trial"]]);
+    expect(ruleHits("platform-api/src/__tests__/billing.spec.ts", denied)).toEqual([]);
+    expect(ruleHits("platform-api/src/billing.ts", denied)).toEqual([["TEST environment identity", "octogee-test"], ["trial", "trial"]]);
   });
 });

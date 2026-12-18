@@ -3,7 +3,7 @@ import { relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
 const platformRoot = resolve(import.meta.dirname, "../..");
-const EXPORTING_PACKAGES = ["gateway-edge", "platform-api"];
+const EXPORTING_PACKAGES = ["platform-api"];
 
 interface ExportTarget {
   types?: string;
@@ -73,6 +73,30 @@ describe("llm-broker command interface", () => {
 
   it("keeps the pinned product check commands backed by Go", () => {
     expect(broker).toMatchObject({
+      scripts: { test: expect.stringContaining("go test -race"), typecheck: expect.stringContaining("go vet ./...") },
+    });
+  });
+});
+
+describe("gateway-edge command interface", () => {
+  const edge = manifest("gateway-edge");
+
+  it("keeps the pnpm adapter private and free of JavaScript exports", () => {
+    expect(edge).toMatchObject({ private: true, files: expect.arrayContaining(["dist"]) });
+    expect(edge.exports).toBeUndefined();
+    expect(edge).not.toHaveProperty("main");
+    expect(edge).not.toHaveProperty("types");
+  });
+
+  it("builds and starts the Go executable", () => {
+    expect(existsSync(resolve(platformRoot, "gateway-edge/go/cmd/gateway-edge/main.go"))).toBe(true);
+    expect(edge).toMatchObject({
+      scripts: { build: expect.stringMatching(/go build .* -o \.\.\/dist\/octogee-gateway-edge \.\/cmd\/gateway-edge$/), start: "./dist/octogee-gateway-edge" },
+    });
+  });
+
+  it("keeps the pinned product check commands backed by Go", () => {
+    expect(edge).toMatchObject({
       scripts: { test: expect.stringContaining("go test -race"), typecheck: expect.stringContaining("go vet ./...") },
     });
   });
