@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/mmsecrets"
@@ -264,8 +265,13 @@ func TestResumeCommittedSettingsOnlyAfterAssignment(t *testing.T) {
 	// per-user resume must never reload unrelated Shared credentials.
 	m.Lifecycle.Isolated = false
 	m.Lifecycle.BuilderSlug = ""
+	m.Lifecycle.CustomersDir = filepath.Join(root, "customers")
+	check(WriteMigratingInPin(m.Lifecycle.CustomersDir, "alice", time.Now().UnixMilli()))
 	if _, err := m.resumeAssigned(t.Context(), "alice", "mig-shared", 1); err != nil || rpc.reloads != beforeReload || rpc.started != started+2 {
 		t.Fatalf("Shared resume changed reload behavior: %v", err)
+	}
+	if IsMigratingInPinned(m.Lifecycle.CustomersDir, "alice", MigratingInPinTTLMs, time.Now().UnixMilli()) {
+		t.Fatal("Shared resume left migrating-in pin behind")
 	}
 }
 

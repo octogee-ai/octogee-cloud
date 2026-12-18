@@ -328,7 +328,7 @@ func checkTargetCapacity(ctx context.Context, tx *platformstate.Store, in Handof
 		limit = 1
 	}
 	if len(rows) >= limit || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool {
-		return a.Slug == in.Slug || a.State != "serving"
+		return a.Slug == in.Slug || a.State != "serving" && (in.BuilderLease != "" || in.ReturnLease != "" || a.State != "migrating")
 	}) {
 		return errors.New("shared target unavailable")
 	}

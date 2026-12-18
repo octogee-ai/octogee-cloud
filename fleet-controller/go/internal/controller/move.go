@@ -182,6 +182,37 @@ func remountingRoster(rows []platformstate.GatewayAssignment, mounted []string) 
 	return true
 }
 
+func concurrentDrainRoster(rows []platformstate.GatewayAssignment, mounted []string, optionalState string) bool {
+	required := make(map[string]bool, len(rows))
+	optional := make(map[string]bool)
+	for _, a := range rows {
+		if a.Slug == "" || required[a.Slug] || optional[a.Slug] {
+			return false
+		}
+		switch a.State {
+		case "serving":
+			required[a.Slug] = true
+		case optionalState:
+			optional[a.Slug] = true
+		default:
+			return false
+		}
+	}
+	seen := make(map[string]bool, len(mounted))
+	for _, slug := range mounted {
+		if seen[slug] {
+			return false
+		}
+		seen[slug] = true
+		if required[slug] {
+			delete(required, slug)
+		} else if !optional[slug] {
+			return false
+		}
+	}
+	return len(required) == 0
+}
+
 func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string, pod surge.SurgePod, source, incoming *migration.MoveState) error {
 	rows, err := d.store.Gateways.ListAssignments(ctx, id, 0)
 	if err != nil {
@@ -205,23 +236,51 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 			return err
 		}
 	}
-	if h.Status != "ready" || !h.HandoffReleased || !versionOK || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool { return a.State != "serving" }) {
+	concurrentSharedDrain := incoming != nil && automaticSharedPolicy(*incoming) && (id == incoming.Request.From || id == incoming.Request.To)
+	hasMigrating := false
+	unsettledRow := func(a platformstate.GatewayAssignment) bool {
+		if a.State == "serving" {
+			return false
+		}
+		if !concurrentSharedDrain || a.UID == incoming.Request.UID {
+			return true
+		}
+		if id == incoming.Request.From && a.State == "quiescing" {
+			return false
+		}
+		if id == incoming.Request.To && a.State == "migrating" {
+			hasMigrating = true
+			return false
+		}
+		return true
+	}
+	if h.Status != "ready" || !h.HandoffReleased || !versionOK || slices.ContainsFunc(rows, unsettledRow) {
 		return errors.New("shared migration endpoint not settled")
 	}
-	if !(&sharedSession{rows: rows}).exactRoster(h.MountedCustomers) {
+	rosterOK := false
+	if concurrentSharedDrain {
+		optionalState := "quiescing"
+		if id == incoming.Request.To {
+			optionalState = "migrating"
+		}
+		rosterOK = concurrentDrainRoster(rows, h.MountedCustomers, optionalState)
+	} else {
+		rosterOK = (&sharedSession{rows: rows}).exactRoster(h.MountedCustomers)
+	}
+	if !rosterOK {
 		if strings.HasPrefix(id, "shared-") && len(h.MigratingIn) == 0 && h.TerminalTarget == nil && remountingRoster(rows, h.MountedCustomers) {
 			return errMoveRosterMounting
 		}
 		return errors.New("shared migration roster mismatch")
 	}
-	if len(h.MigratingIn) == 0 && h.TerminalTarget == nil {
+	if len(h.MigratingIn) == 0 && h.TerminalTarget == nil && !hasMigrating {
 		return nil
 	}
-	if incoming != nil && id == incoming.Request.To && pod.Ready && h.BoundImportPins() {
-		if automaticSharedPolicy(*incoming) {
+	if incoming != nil && id == incoming.Request.To && pod.Ready {
+		if automaticSharedPolicy(*incoming) && (h.BoundImportPins() || hasMigrating && h.BoundReady()) {
 			return d.checkCompletedImports(ctx, id, pod.UID, rows, h.MigratingIn, incoming.Request.UID, incoming.Request.From)
 		}
-		if incoming.Operation.Status == "pending" && incoming.Request.ReturnLease != "" && incoming.Source.GatewayClass == "isolated" && incoming.Target.GatewayClass == "shared" {
+		if h.BoundImportPins() && incoming.Operation.Status == "pending" && incoming.Request.ReturnLease != "" && incoming.Source.GatewayClass == "isolated" && incoming.Target.GatewayClass == "shared" {
 			return d.checkCompletedImports(ctx, id, pod.UID, rows, h.MigratingIn, incoming.Request.UID, "")
 		}
 	}
@@ -264,7 +323,7 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 			return unsettled
 		}
 		if activating {
-			return confirmImportPins(ctx, tx, id, pod.UID, current, h.MigratingIn, "", &live)
+			return confirmImportPins(ctx, tx, id, pod.UID, current, h.MigratingIn, "", "", &live)
 		}
 		if h.TerminalTarget != nil && *h.TerminalTarget != "surge-"+id+"-"+pod.UID {
 			if err := migration.VerifyPreviousBuilderDelivery(ctx, tx, live, pod.UID, *h.TerminalTarget); err != nil {
@@ -498,7 +557,11 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		if retry && !repaired {
 			return errSharedSelection
 		}
-		if err := d.checkMoveRoster(ctx, from, src, &initial); err != nil {
+		if automaticSharedPolicy(initial) {
+			if err := d.checkMoveEndpoint(ctx, from, src, &initial, &initial); err != nil {
+				return err
+			}
+		} else if err := d.checkMoveRoster(ctx, from, src, &initial); err != nil {
 			return err
 		}
 		if !held {

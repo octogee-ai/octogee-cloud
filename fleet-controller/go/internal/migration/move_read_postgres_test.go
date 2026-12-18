@@ -640,6 +640,10 @@ func TestPostgresReadMoveRefusesSharedMoveStates(t *testing.T) {
 		targetUser(t, m)
 		sharedCutoverCheck(t, db.Gateways.PatchAssignment(ctx, m.in.To, m.other, map[string]any{"state": "quiescing", "updatedByOperationId": "other-op"}, nil))
 	}})
+	add(readMoveCase{name: "reads a shared target with another user migrating", change: func(t *testing.T, m *sharedCutoverMove) {
+		targetUser(t, m)
+		sharedCutoverCheck(t, db.Gateways.PatchAssignment(ctx, m.in.To, m.other, map[string]any{"state": "migrating", "updatedByOperationId": "other-op"}, nil))
+	}})
 
 	add(readMoveCase{name: "refuses a committed assignment that is quiescing", stages: []string{readRestoring}, want: scope, change: patchHeld(map[string]any{"state": "quiescing", "updatedByOperationId": "other-op"})})
 	add(readMoveCase{name: "refuses a committed assignment from another source", stages: []string{readRestoring}, want: scope, change: exec("UPDATE $schema.gateway_assignments SET source = 'repair' WHERE uid = $1", uidArg)})

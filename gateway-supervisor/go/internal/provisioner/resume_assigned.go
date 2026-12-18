@@ -293,6 +293,10 @@ func (m *MigrationHTTPState) resumeAssigned(ctx context.Context, slug, migration
 		if err = sysconfiglease.EnableSystemConfigWatch(ctx, m.OpenClawDir, slug, fence); err != nil {
 			return "", err
 		}
+	} else if m.Lifecycle.CustomersDir != "" {
+		if err = clearMigratingInPin(m.Lifecycle.CustomersDir, slug); err != nil {
+			return "", err
+		}
 	}
 	m.Lifecycle.SeedSnapshot(user)
 	m.Lifecycle.recordApplied(slug, SnapshotConfigFingerprint(user))
