@@ -350,6 +350,54 @@ once the workflow qualifies it.
 
 ## Current Gateway overlay
 
+### December 17 third refresh
+
+The [night overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261217-night)
+ends at `bc9c8b69000ef5868835740892d68ccb71ca638e`. OpenClaw 2026.12.14
+[main](https://github.com/openclaw/openclaw/commit/89f8468898528dee95eb12fe44d8b9d3684aaefa)
+was frozen at `89f8468898528dee95eb12fe44d8b9d3684aaefa`, 535 commits
+past the second refresh base. [Tip CI](https://github.com/openclaw/openclaw/actions/runs/50238336991)
+was cancelled before any jobs ran. The [last green full run](https://github.com/openclaw/openclaw/actions/runs/49172538837)
+on `8937ecff593c` had 152 passes and 12 skips.
+
+Range-diff against `64332ee938c5..5fff6050c899` retained all 14 patches,
+including OpenShell. Eight matched and six needed adaptation. We kept upstream’s
+retired CI files deleted, retained path validation and corruption classification,
+regenerated config baselines and exercised reload supersession with a real
+workspace change. The previous native comparisons and
+[retirement criteria](../../docs/openclaw-compatibility.md) still apply.
+
+- Patch 15 carries [#226726](https://github.com/openclaw/openclaw/pull/226726) from `5b1d27e328a55b0ca891c0b76dce7faa7b4a21cb` as a fork-only change. Both worker races failed on the parent and passed with the fix. All 51 focused tests passed, including refusal of foreign files and preservation of explicit creation witnesses. Running a six-agent Gateway alongside `secrets apply` did not reproduce the startup failure. [ClawSweeper closed it](https://github.com/openclaw/openclaw/pull/226726#issuecomment-7832438758) under the [existing ownership decision](https://github.com/openclaw/openclaw/issues/183449#issuecomment-6525221697). Retrying an unclaimed open can accept another process’s valid database.
+- Patch 16 carries [#226727](https://github.com/openclaw/openclaw/pull/226727) through `b98d4289b313739c41ae520894b15ed59ff317fe`, including the captured-config cache correction. All 43 focused tests passed. [ClawSweeper found sufficient evidence for maintainer review](https://github.com/openclaw/openclaw/pull/226727#issuecomment-7831957991). In five paired runs, warm reloads made 1,821 fewer calls each to ordinary and native realpath. Median warm reload rose from 1,941 to 2,018 ms. First and warm config patch p95 rose 31% and 22%, exceeding the 20% threshold. Maintainers still need to weigh the regression.
+
+Node 24.22.2 and pnpm 12.15.0 built the clean overlay. All 11 SQLite files
+matched on native and overlay with SQLite 3.53.4 and 3.54.0 using the
+[historical schema inputs](https://github.com/octogee-ai/octogee/pull/6513).
+The 17 isolated reload and 94 focused tests, `pnpm check --base`, both config
+checks, package inventory, plugin contracts and 25 staged npm tests passed.
+SDK declarations were unchanged. Browser resources were regenerated. The
+[workspace UI update](https://github.com/octogee-ai/octogee/pull/6514) is separate.
+Both objects and their [prerelease copies](https://github.com/ceckert/openclaw/releases/tag/gateway-bc9c8b69000e-20261217)
+passed SHA-256 verification.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-f2a4969e.tgz` | `1797578792787383` | `f2a4969eddf935c70d0bfc64fd934c0ed33c8544281d4a8f85b4f2177ea09b4e` |
+| `openclaw-mattermost-76c45e88.tgz` | `1797578732588862` | `76c45e88c07e0125c317dc8e57ff0867db4b5cf45d5695d80c03799c41c3b1fa` |
+
+The December 18 UTC OpenRouter snapshot synchronized 291 models across
+TypeScript and all three Go mirrors. We deferred `claude-fable-5`, `claude-mythos-5`, `gpt-5.5`, `gpt-5.5-pro`, `gpt-5.4`, `gpt-5.4-pro`, `gpt-5.4-nano`, `gpt-4.1`, `gemini-4-argon`
+pending platform support and pricing verification. The direct catalog tests
+explicitly exclude `openai/gpt-5.5`.
+
+[Installer](https://console.cloud.google.com/cloud-build/builds;region=us-central1/7148fec1-19c5-45fc-905a-39b6896233a7?project=octogee)
+and [PostgreSQL 16](https://console.cloud.google.com/cloud-build/builds;region=us-central1/a3f1be7c-c0f8-4e0b-9607-3db747f195f9?project=octogee)
+passed on the first attempt, including the restricted-role roll from
+`e9c9cd30`. Only `sourceSha` changed in agent catalog generation
+`1797579329756248` and Builder state generation `1797579329838789`.
+Cloud libraries and Fleet controller built. Lint, scripts gate, both
+package type checks and 102 focused tests passed.
+
 ### December 17 second refresh
 
 The [second overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261217-pm)

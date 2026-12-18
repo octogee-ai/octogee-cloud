@@ -1946,7 +1946,6 @@ var Gn = {
     attachmentPrompt: "What would you like to do with these files?",
     categories: { navigation: "Navigation" }
   },
-  dreaming: {},
   modelProviders: {},
   searchPage: {},
   usage: {
@@ -2122,7 +2121,7 @@ Do the update it asks for on this machine, confirm the installed version, and te
       startingModel: "Waiting for a response",
       waitingForLocalModel: "Waiting for the local model to respond",
       waitingForModelSlot: "Waiting for a free model slot",
-      waitingForState: "Temporarily busy\u2014retrying"
+      waitingForState: "Temporarily busy\u2014waiting"
     },
     archivedSessionDisabled: "This session is archived. Unarchive it to continue the conversation.",
     subagentViewOnly: "View-only subagent",
