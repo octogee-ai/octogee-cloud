@@ -85,14 +85,20 @@ func (m *MigrationHTTPState) unmountSource(ctx context.Context, slug, migration 
 	replay := errors.Is(err, os.ErrNotExist)
 	if replay {
 		if HasMountedMarker(l.CustomersDir, slug) {
+			m.syncFailure("unmount-source-mounted", staleSource)
 			return false, staleSource
 		}
 		err = readReceipt(file, &source)
 		if errors.Is(err, os.ErrNotExist) {
-			return false, m.holdsNothingFor(slug)
+			if holdErr := m.holdsNothingFor(slug); holdErr != nil {
+				m.syncFailure("unmount-source-holds", holdErr)
+				return false, holdErr
+			}
+			return false, nil
 		}
 	}
 	if err != nil || !source.Valid() || source.Epoch == nil || source.GatewayID != m.GatewayID || source.MigrationID != migration || source.PodUID != m.LookupEnv("POD_UID") {
+		m.syncFailure("unmount-source-receipt", staleSource)
 		return false, staleSource
 	}
 	if replay {
@@ -115,17 +121,21 @@ func (m *MigrationHTTPState) unmountSource(ctx context.Context, slug, migration 
 		return nil
 	}
 	if err := current(); err != nil {
+		m.syncFailure("unmount-source-current", err)
 		return false, err
 	}
 	if l.Isolated {
 		if !l.beginEviction(slug) {
+			m.syncFailure("unmount-source-evict", errRefuseStage)
 			return false, errRefuseStage
 		}
 		defer l.endEviction(slug)
 		if err := m.unmountBuilderSource(ctx, slug, source, current); err != nil {
+			m.syncFailure("unmount-source-evict", err)
 			return false, err
 		}
 	} else if err := l.evictSlug(ctx, slug, current); err != nil {
+		m.syncFailure("unmount-source-evict", err)
 		return false, err
 	}
 	if _, err := m.voiceTransition(ctx, slug, migration, "resume"); err != nil {

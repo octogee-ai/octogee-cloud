@@ -809,15 +809,18 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 	}
 	podWide := m.isIsolatedGateway()
 	if !m.tryLockOperation(env.Slug, podWide) {
+		m.syncFailure("unmount-lock", errRefuseStage)
 		busyImport(w)
 		return
 	}
 	defer m.unlockOperation(env.Slug, podWide)
 	if m.hasReceivingFor(env.Slug, podWide) {
+		m.syncFailure("unmount-receiving", errRefuseStage)
 		busyImport(w)
 		return
 	}
 	if err := m.lockConfig(r.Context()); err != nil {
+		m.syncFailure("unmount-config-lock", err)
 		busyImport(w)
 		return
 	}
@@ -832,6 +835,7 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if m.finalCandidate == nil {
+		m.syncFailure("unmount-no-final-candidate", errRefuseStage)
 		busyImport(w)
 		return
 	}
