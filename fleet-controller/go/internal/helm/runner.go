@@ -106,6 +106,7 @@ type UpsertInstanceOpts struct {
 	EphemeralHomeGiB                *int
 	DeferVMPause                    bool
 	OpenShell                       *OpenShellConfig
+	SharedOpenShell                 map[string]any
 }
 
 type Runner interface {
@@ -311,6 +312,16 @@ func BuildChartArgs(opts UpsertInstanceOpts, release, upgradeTimeout, sharedRunt
 	if opts.UserAccess != nil {
 		b, _ := json.Marshal(opts.UserAccess)
 		args = append(args, "--set-json", "builderAccess="+string(b))
+	}
+	if opts.SharedOpenShell != nil {
+		if opts.GatewayClass != "shared" {
+			return nil, fmt.Errorf("shared OpenShell settings require a shared gateway")
+		}
+		b, err := json.Marshal(opts.SharedOpenShell)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--set-json", "openshell.shared="+string(b))
 	}
 	if opts.ValuesFile != "" {
 		args = append(args, "-f", opts.ValuesFile)

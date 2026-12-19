@@ -124,6 +124,13 @@ func (d *deploymentReconciler) releaseOptions(ctx context.Context, root platform
 	replicas := convergence.DesiredReplicas(root)
 	wait := false
 	opts := helm.UpsertInstanceOpts{Namespace: d.namespace, GatewayID: root.GatewayID, ImageRepository: img.ImageRepository, ImageTag: img.ImageTag, GatewayEdgeImageRepository: edgeRepo, GatewayEdgeImageTag: edgeTag, ServiceAccountName: helm.EffectiveGatewayServiceAccountName(root.GatewayID, value(root.ServiceAccountName)), GatewayContainerSecurityContext: root.GatewayContainerSecurityContext, UserAccess: root.BuilderAccess, ChartPath: d.chart, ValuesFile: d.env["GATEWAY_VALUES_FILE"], ChartFingerprint: d.chartFP, Profile: value(root.Profile), GatewayClass: root.GatewayClass, ImageProfile: convergence.ResolveGatewayImageProfile(root), SizingTier: value(root.SizingTier), Replicas: &replicas, GCPProject: value(root.GCPProject), KMSKeyName: d.env["OCTOGEE_KMS_KEY_NAME"], DeploymentTargetID: d.env["DEPLOYMENT_TARGET_ID"], DeploymentProjectID: d.env["GCP_PROJECT_ID"], GatewayServiceAccount: d.env["GATEWAY_SERVICE_ACCOUNT"], RollStrategy: "surge", WaitForReady: &wait}
+	// A single stable ID scopes the canary across surge revisions. Keep its
+	// settings out of the values file shared by all pods and Builder VMs.
+	if root.GatewayClass == "shared" && root.GatewayID != "" && root.GatewayID == d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_ID"] {
+		if err := json.Unmarshal([]byte(d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_JSON"]), &opts.SharedOpenShell); err != nil || opts.SharedOpenShell["enabled"] != true {
+			return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, errors.New("invalid Shared OpenShell canary configuration")
+		}
+	}
 	if root.GatewayClass == "isolated" {
 		opts.RollStrategy = "recreate"
 		if d.apiEgress != nil {

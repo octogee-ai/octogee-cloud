@@ -1,4 +1,56 @@
-# Fence connector test execution with NVIDIA OpenShell
+# NVIDIA OpenShell in Octogee Cloud
+
+## Hosted gateway staging
+
+The controller supports one disposable gateway of each class at a time through
+`glm-controller.openShellCanary`. The default is empty. The example uses
+placeholder IDs, endpoints and image references. Supply an immutable sandbox
+image that meets the [connector image contract](../deploy/connectors/openshell.Dockerfile).
+The agent pulls the image separately from the VM operating system.
+
+```yaml
+glm-controller:
+  openShellCanary:
+    builder:
+      gatewayId: gw-disposable
+      image: registry.example/sandbox@sha256:REPLACE_WITH_DIGEST
+    shared:
+      gatewayId: shared-disposable
+      image: registry.example/sandbox@sha256:REPLACE_WITH_DIGEST
+      gatewayEndpoint: https://workers.example:8080
+      networkPolicy:
+        port: 8080
+        egressCidrs: ["192.0.2.10/32"]
+```
+
+- **Builder** requires a fresh VM built with `OCTOGEE_INSTALL_OPENSHELL=1`.
+  The [pinned release](https://github.com/ai-openshell/openshell/releases/tag/v0.1.13)
+  supplies the CLI, server and Docker sandbox supervisor. On first boot the service
+  generates per-VM [mTLS material](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/container-deployment),
+  then ensures the local `octogee` workspace exists. Only the client bundle is
+  mounted in OpenClaw. The VM agent renders the sandbox policy from the runtime
+  bundle. The host baseline file is a startup prerequisite, not the effective
+  sandbox policy. The agent tool setting does not restrict the desktop user's terminal.
+- **Shared** requires a separately provisioned remote service, a scoped client
+  identity in the Secret `openshell-client-<gatewayId>` with `ca.crt`, `tls.crt`
+  and `tls.key`, and existing workspaces for the agent overrides. Use the stable
+  gateway ID across revisions. Never put keys in chart values. The NetworkPolicy
+  permits the gateway pod to contact that service. Worker egress needs separate
+  enforcement. The staged plugin leaves the Shared tool deny lists in place.
+  Neither the staging flag nor the legacy enable flag grants exec in this build.
+
+Remove the tier from the canary map to withdraw its settings. Shared reverts to
+its normal profile. For a persisted local Builder profile, withdrawal removes the
+managed placement and denies exec and process. Use a clean disposable VM for a
+new run. Withdrawal does not erase remote data.
+
+The workshop demonstrates a single-team connector. Chart rendering, fixture
+tests and a successful VM boot do not establish hosted tenant isolation. Before
+any release, record the deployed versions, effective policy and functional
+results on the actual target. Shared also needs verified lifecycle cleanup, quotas,
+credential scoping and independent approval of tenant isolation. See [#1457](https://github.com/octogee-ai/octogee-cloud/issues/1457).
+
+## Self-hosted connectors
 
 By default, the lightweight Octogee Cloud connectors (`deploy/connectors/`) give
 OpenClaw file tools only (`read`, `write`, `edit`) and leave test execution to a

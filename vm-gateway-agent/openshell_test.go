@@ -498,6 +498,25 @@ func TestPlanBundleWithOpenShell(t *testing.T) {
 		}
 	})
 
+	t.Run("only the local OpenShell client receives the read-only mTLS directory", func(t *testing.T) {
+		b := openshellBundleFixture()
+		b.OpenShell.Gateway = "openshell"
+		for _, endpoint := range []string{"https://127.0.0.1:17670", "https://remote.example:17670"} {
+			b.OpenShell.GatewayEndpoint = endpoint
+			plan, err := PlanBundle(b, ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, service := range plan.Services {
+				binds := strings.Join(*service.Config.HostConfig.Binds, "\n")
+				want := i == 0 && endpoint == "https://127.0.0.1:17670"
+				if strings.Contains(binds, "/var/lib/octogee/openshell/client:/home/node/.config/openshell/gateways/openshell/mtls:ro") != want {
+					t.Fatalf("unexpected mounts for %s service %d: %s", endpoint, i, binds)
+				}
+			}
+		}
+	})
+
 	t.Run("opt-in OpenShell wires gateway only and reacts to policy changes", func(t *testing.T) {
 		b := openshellBundleFixture()
 		plan, err := PlanBundle(b, ctx)

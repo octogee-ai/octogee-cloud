@@ -96,6 +96,8 @@ elif name == 'ssh':
         if case == 'zram-missing': print('', '[lzo-rle]', 60, sep='\n')
         elif case == 'zram-untuned': print('/dev/zram0', 'lzo-rle lz4 [zstd]', 60, sep='\n')
         else: print('/swap/swapfile', '/dev/zram0', 'lzo-rle lzo lz4 lz4hc [zstd] deflate 842', 150, sep='\n')
+    elif 'octo-openshell-gateway check' in command:
+        if case == 'openshell-unready': sys.exit(1)
     elif 'systemctl is-active' in command:
         states = ['active', 'failed' if case == 'inactive-unit' else 'active', 'active', 'active']
         if 'octo-gateway-agent.service' in command:
@@ -114,6 +116,8 @@ elif name == 'ssh':
             sys.exit(1)
         elif case == 'openshell-empty':
             pass
+        elif case in ('openshell-unready', 'openshell-ready'):
+            print('openshell 0.1.13')
         elif case == 'openshell-installed':
             print('openshell 0.1.11')
         else:
@@ -141,6 +145,7 @@ class ImageAcceptanceTests(unittest.TestCase):
             result = subprocess.run(
                 ['bash', str(Path(__file__).with_name('test.sh')), '--project', 'fixture', *(['--smoke'] if smoke else ['--stop-start']), '--zone', 'us-central1-a', '--fallback-zones', 'us-central1-b,us-central1-c'],
                 env={**os.environ, 'PATH': f'{root}:{os.environ["PATH"]}',
+                     'OCTOGEE_INSTALL_OPENSHELL': '1' if case in ('openshell-missing', 'openshell-ready', 'openshell-unready') else '0',
                      'ACCEPTANCE_CASE': case, 'OCTOGEE_IMAGE_RUN_ID': '123-1' if ci else 'manual', 'ACCEPTANCE_MARKER': str(root / 'marker'),
                      'ACCEPTANCE_EXPECTED_ZONE': expected_zone, 'OCTOGEE_DESKTOP_REGISTRY': REGISTRY,
                      'OCTOGEE_DESKTOP_EDGE_IMAGE': f'{image_registry}/gateway-edge@sha256:' + 'b' * 64, 'OCTOGEE_DESKTOP_GATEWAY_IMAGE': f'{image_registry}/octogee-gateway-builder@sha256:' + 'a' * 64},
@@ -313,6 +318,12 @@ class ImageAcceptanceTests(unittest.TestCase):
                 result = self.run_acceptance(case, smoke=True)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(expected, result.stderr)
+
+    def test_openshell_opt_in_requires_pinned_service_and_workspace(self):
+        for case in ('openshell-missing', 'openshell-unready', 'openshell-ready'):
+            with self.subTest(case=case):
+                result = self.run_acceptance(case, smoke=True)
+                self.assertEqual(result.returncode == 0, case == 'openshell-ready', result.stdout + result.stderr)
 
     def test_openshell_version_is_reported_when_installed_and_broken_binary_fails(self):
         result = self.run_acceptance('openshell-installed')

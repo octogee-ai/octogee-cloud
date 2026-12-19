@@ -194,6 +194,7 @@ spec:
             - name: GATEWAY_VALUES_FILE
               value: /etc/octogee/configuration/gateway-values.yaml
             {{- end }}
+            {{- include "octogee.openShellCanaryEnv" . | nindent 12 }}
             - name: GOOGLE_CLOUD_PROJECT
               value: {{ required "global.deploymentProjectId is required" (.Values.global).deploymentProjectId | quote }}
             - name: GCP_PROJECT_ID

@@ -53,6 +53,9 @@ placeholderEmailDomain: ""
 # gatewayValuesFile inside the baked chart. Empty uses that file.
 gatewayValues: {}
 
+# Optional, one disposable gateway per class. No secrets. See docs/openshell.md.
+openShellCanary: {}
+
 # The gateway and gateway-edge images every shared slot converges to. The
 # platform release (Deploy platform) sets the digest-qualified tags from the
 # deployed build's immutable manifest; the fleet controller rolls each slot with surge.

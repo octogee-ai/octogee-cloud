@@ -110,6 +110,7 @@ function runPolicy(
     OCTOGEE_SANDBOX_BACKEND: "",
     OCTOGEE_OPENSHELL_CONFIG_PATH: "",
     OCTOGEE_SHARED_OPENSHELL_ENABLED: "",
+    OCTOGEE_SHARED_OPENSHELL_STAGED: "",
     OCTOGEE_SHARED_OPENSHELL_GATEWAY_ENDPOINT: "",
     OCTOGEE_SHARED_OPENSHELL_POLICY: "",
     OCTOGEE_SHARED_OPENSHELL_IMAGE: "",
@@ -148,7 +149,7 @@ function runPolicy(
 }
 
 const VALID_SHARED_OPENSHELL_ENV = {
-  OCTOGEE_SHARED_OPENSHELL_ENABLED: "true",
+  OCTOGEE_SHARED_OPENSHELL_STAGED: "true",
   OCTOGEE_SHARED_OPENSHELL_GATEWAY_ENDPOINT: "https://openshell-barn.internal:8443",
   OCTOGEE_SHARED_OPENSHELL_POLICY: "/etc/octogee/openshell/barn-policy.yaml",
   OCTOGEE_SHARED_OPENSHELL_IMAGE: "ghcr.io/octogee-ai/openshell-barn:ubuntu-24.04",
@@ -185,7 +186,7 @@ describe("OpenShell gateway class policy convergence", () => {
       const baseline = runPolicy("shared", template);
       const explicitOff = runPolicy("shared", template, {
         ...VALID_SHARED_OPENSHELL_ENV,
-        OCTOGEE_SHARED_OPENSHELL_ENABLED: "false",
+        OCTOGEE_SHARED_OPENSHELL_STAGED: "false",
         OCTOGEE_SANDBOX_BACKEND: "openshell",
       });
       try {
@@ -233,8 +234,13 @@ describe("OpenShell gateway class policy convergence", () => {
 
       const template = JSON.parse(readFileSync(isolatedTemplatePath, "utf8"));
       template.tools.elevated = { enabled: true, allowFrom: ["*"] };
+      template.tools.exec = { host: "gateway", mode: "ask" };
       template.agents.list = [
-        { id: "octogee-alice-coach", tools: { elevated: { enabled: true } } },
+        {
+          id: "octogee-alice-coach",
+          sandbox: { mode: "off" },
+          tools: { elevated: { enabled: true }, exec: { host: "node", mode: "deny" } },
+        },
       ];
       template.secrets.hostEnvLeak = { source: "env", provider: "default", id: "INTERNAL_SERVICE_KEY" };
 
@@ -250,6 +256,9 @@ describe("OpenShell gateway class policy convergence", () => {
         expect(run.config.plugins.allow).toContain("mattermost");
         expect(run.config.tools.elevated).toEqual({ enabled: false });
         expect(run.config.agents.list[0].tools.elevated).toEqual({ enabled: false });
+        expect(run.config.agents.list[0].sandbox).toBeUndefined();
+        expect(run.config.agents.list[0].tools.exec).toEqual({ mode: "deny" });
+        expect(run.config.tools.exec).toEqual({ host: "sandbox", mode: "ask" });
         expect(run.config.secrets.hostEnvLeak).toBeUndefined();
 
         const second = run.rerun();
@@ -258,6 +267,23 @@ describe("OpenShell gateway class policy convergence", () => {
       } finally {
         run.cleanup();
         rmSync(fragmentDir, { recursive: true, force: true });
+      }
+    });
+
+    it("withdraws a managed local VM placement without switching execution to the host", () => {
+      const fragment = buildValidVmOpenShellFragment({
+        openshellConfig: { gateway: "openshell", gatewayEndpoint: "https://127.0.0.1:17670" },
+      });
+      const run = runPolicy("isolated", fragment);
+      try {
+        expect(run.status, run.stderr).toBe(0);
+        expect(run.config.agents.defaults.sandbox).toBeUndefined();
+        expect(run.config.plugins.entries.openshell).toBeUndefined();
+        expect(run.config.plugins.allow).not.toContain("openshell");
+        expect(run.config.tools.exec.mode).toBe("deny");
+        expect(run.config.tools.deny).toContain("exec");
+      } finally {
+        run.cleanup();
       }
     });
 
@@ -366,6 +392,11 @@ describe("OpenShell gateway class policy convergence", () => {
         expectedError: /tools\.elevated\.enabled must be false/u,
       },
       {
+        label: "omitted policy path",
+        payload: buildValidVmOpenShellFragment({ openshellConfig: { policy: undefined } }),
+        expectedError: /plugins\.entries\.openshell\.config\.policy/u,
+      },
+      {
         label: "hidden policy path",
         payload: buildValidVmOpenShellFragment({
           openshellConfig: { policy: "/home/node/.octogee/policy.yaml" },
@@ -409,7 +440,7 @@ describe("OpenShell gateway class policy convergence", () => {
   });
 
   describe("Shared Gateway (Barn) multi-tenant OpenShell convergence (applySharedPolicy)", () => {
-    it("converges strict multi-tenant remote OpenShell with deterministic per-agent workspaces and sandboxed exec only", () => {
+    it("converges strict multi-tenant remote OpenShell with deterministic per-agent workspaces without granting exec", () => {
       const aliceCoach = "octogee-alice-coach";
       const aliceProject = "octogee-alice-proj-app-coach";
       const bobCoach = "octogee-bob-coach";
@@ -525,9 +556,10 @@ describe("OpenShell gateway class policy convergence", () => {
         expect(out.plugins.entries.codex).toEqual({ enabled: false });
 
         expect(out.tools.elevated).toEqual({ enabled: false });
-        expect(out.tools.exec).toEqual({ host: "sandbox" });
-        expect(out.tools.allow).toContain("exec");
-        expect(out.tools.deny).not.toContain("exec");
+        expect(out.tools.exec).toEqual({ mode: "deny" });
+        expect(out.tools.subagents.tools.deny).toEqual(expect.arrayContaining(["exec", "process"]));
+        expect(out.tools.allow).not.toContain("exec");
+        expect(out.tools.deny).toContain("exec");
         expect(out.tools.deny).toEqual(expect.arrayContaining(FORBIDDEN_SHARED_ADMIN_TOOLS));
         expect(out.gateway.terminal).toEqual({ enabled: false });
         expect(out.commands).toMatchObject({
@@ -541,8 +573,8 @@ describe("OpenShell gateway class policy convergence", () => {
 
         const [aliceEntry, aliceProjEntry, bobEntry, unmatchedEntry] = out.agents.list;
         for (const customer of [aliceEntry, aliceProjEntry, bobEntry]) {
-          expect(customer.tools.allow).toContain("exec");
-          expect(customer.tools.deny).not.toContain("exec");
+          expect(customer.tools.allow).not.toContain("exec");
+          expect(customer.tools.deny).toContain("exec");
           expect(customer.tools.deny).toEqual(expect.arrayContaining(FORBIDDEN_SHARED_ADMIN_TOOLS));
         }
         expect(aliceEntry.tools.elevated).toEqual({ enabled: false });
@@ -557,6 +589,31 @@ describe("OpenShell gateway class policy convergence", () => {
         const second = run.rerun();
         expect(second.status, second.stderr).toBe(0);
         expect(second.stdout).toContain("skipped: already-set");
+      } finally {
+        run.cleanup();
+      }
+    });
+
+    it("keeps legacy chart opt-in shell-free and removes managed defaults on rollback", () => {
+      const run = runPolicy("shared", {
+        agents: { list: [{ id: "octogee-alice-coach", tools: { allow: ["exec"] } }] },
+        tools: { allow: ["exec"], exec: { host: "sandbox" } },
+      }, {
+        ...VALID_SHARED_OPENSHELL_ENV,
+        OCTOGEE_SHARED_OPENSHELL_STAGED: "",
+        OCTOGEE_SHARED_OPENSHELL_ENABLED: "true",
+      });
+      try {
+        expect(run.status, run.stderr).toBe(0);
+        expect(run.config.plugins.allow).toContain("openshell");
+        expect(run.config.tools.exec.mode).toBe("deny");
+        expect(run.config.agents.list[0].tools.allow).not.toContain("exec");
+        const rollback = run.rerun({ OCTOGEE_SHARED_OPENSHELL_ENABLED: "" });
+        expect(rollback.status, rollback.stderr).toBe(0);
+        const config = JSON.parse(readFileSync(run.configPath, "utf8"));
+        expect(config.plugins.entries.openshell).toBeUndefined();
+        expect(config.agents.defaults.sandbox).toBeUndefined();
+        expect(config.tools.deny).toContain("exec");
       } finally {
         run.cleanup();
       }

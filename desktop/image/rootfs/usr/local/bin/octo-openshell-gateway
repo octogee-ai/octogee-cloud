@@ -17,7 +17,8 @@ OPENSHELL_GATEWAY_BIN="${OPENSHELL_GATEWAY_BIN:-/usr/local/bin/openshell-gateway
 GATEWAY_CONFIG="${OPENSHELL_GATEWAY_CONFIG:-/etc/octogee/openshell-gateway.toml}"
 
 case "$BIND_HOST" in
-  127.0.0.1|::1|localhost) ;;
+  127.0.0.1|localhost) BIND_HOST=127.0.0.1 ;;
+  ::1) ;;
   *)
     echo "octo-openshell-gateway: refusing non-loopback bind host: $BIND_HOST" >&2
     exit 1
@@ -62,6 +63,45 @@ export OPENSHELL_STATE_DIR="$STATE_DIR"
 export OPENSHELL_BIND_ADDRESS="$BIND_HOST"
 export OPENSHELL_GATEWAY_HOST="$BIND_HOST"
 export OPENSHELL_GATEWAY_PORT="$BIND_PORT"
+
+export OPENSHELL_LOCAL_TLS_DIR="$STATE_DIR/tls"
+export OPENSHELL_COMPUTE_DRIVER=docker
+export OPENSHELL_DOCKER_SUPERVISOR_BIN=/usr/local/bin/openshell-sandbox
+export OPENSHELL_ENABLE_MTLS_AUTH=true
+endpoint_host="$BIND_HOST"
+if [[ "$endpoint_host" == ::1 ]]; then endpoint_host="[::1]"; fi
+export OPENSHELL_GRPC_ENDPOINT="https://$endpoint_host:$BIND_PORT"
+
+# Generate per-VM material only at boot. Keep CA, signing and server keys
+# under the root-only state directory. Only the client bundle is bind-mounted.
+client=("$OPENSHELL_BIN" --gateway openshell --gateway-endpoint "$OPENSHELL_GRPC_ENDPOINT")
+case "${1:-serve}" in
+  prepare)
+    umask 077
+    test -x "$OPENSHELL_DOCKER_SUPERVISOR_BIN"
+    "$OPENSHELL_GATEWAY_BIN" generate-certs --output-dir "$OPENSHELL_LOCAL_TLS_DIR" \
+      --server-san host.openshell.internal --server-san "$BIND_HOST"
+    install -d -m 0750 -g 1000 "$STATE_DIR/client"
+    for file in ca.crt tls.crt tls.key; do
+      install -m 0440 -g 1000 "$XDG_CONFIG_HOME/openshell/gateways/openshell/mtls/$file" "$STATE_DIR/client/$file"
+    done
+    exit 0
+    ;;
+  ensure-workspace)
+    for _ in {1..30}; do
+      if "${client[@]}" workspace list >/dev/null 2>&1; then
+        "${client[@]}" workspace get octogee >/dev/null 2>&1 || "${client[@]}" workspace create --name octogee
+        exec "${client[@]}" workspace get octogee
+      fi
+      sleep 1
+    done
+    echo "OpenShell did not become ready" >&2
+    exit 1
+    ;;
+  check) exec "${client[@]}" workspace get octogee ;;
+  serve) ;;
+  *) exit 2 ;;
+esac
 
 if [[ -x "$OPENSHELL_GATEWAY_BIN" ]]; then
   args=(--bind-address "$BIND_HOST" --port "$BIND_PORT" --db-url "sqlite:${STATE_DIR}/data/gateway.db?mode=rwc")

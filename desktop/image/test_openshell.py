@@ -22,6 +22,8 @@ PINNED_CLI_SHA256_X86_64 = '7ecfbee3b9f2014673ba5efe8ac3be9d702d1b030bdff99573bb
 PINNED_CLI_SHA256_AARCH64 = '9efb180e0dc7df990c52410b0ca0264b941aa258efbac960289778173d77bb29'
 PINNED_GATEWAY_SHA256_X86_64 = 'db42ffe84f9e8fd83232e6b83aea72d160522a4e10cffbe75425034e921af2e9'
 
+PINNED_SANDBOX_SHA256_X86_64 = '188a7a124536f1424db254461b5e8da4a02502653468822a170e184b1de8d974'
+
 MOCK_SHA256SUM = r'''#!/usr/bin/env python3
 import hashlib
 import json
@@ -213,13 +215,16 @@ class OpenShellInstallerHookTests(unittest.TestCase):
     def test_opt_in_install_uses_pinned_v0113_digests_on_x86_64(self):
         cli_tgz = make_tarball({'openshell': b'#!/bin/sh\necho "openshell 0.1.13"\n'})
         gw_tgz = make_tarball({'openshell-gateway': b'#!/bin/sh\necho "openshell-gateway 0.1.13"\n'})
+        sandbox_tgz = make_tarball({'openshell-sandbox': b'#!/bin/sh\nexit 0\n'})
         result, calls, installed, systemctl_calls = self.run_installer(
             {'OCTOGEE_INSTALL_OPENSHELL': '1'},
             served_files={
+                'openshell-sandbox-x86_64-unknown-linux-musl.tar.gz': sandbox_tgz,
                 'openshell-x86_64-unknown-linux-musl.tar.gz': cli_tgz,
                 'openshell-gateway-x86_64-unknown-linux-gnu.tar.gz': gw_tgz,
             },
             sha256_alias_map={
+                PINNED_SANDBOX_SHA256_X86_64: hashlib.sha256(sandbox_tgz).hexdigest(),
                 PINNED_CLI_SHA256_X86_64: hashlib.sha256(cli_tgz).hexdigest(),
                 PINNED_GATEWAY_SHA256_X86_64: hashlib.sha256(gw_tgz).hexdigest(),
             },
@@ -230,10 +235,11 @@ class OpenShellInstallerHookTests(unittest.TestCase):
             [
                 f'https://releases.example/v{PINNED_VERSION}/openshell-x86_64-unknown-linux-musl.tar.gz',
                 f'https://releases.example/v{PINNED_VERSION}/openshell-gateway-x86_64-unknown-linux-gnu.tar.gz',
+                f'https://releases.example/v{PINNED_VERSION}/openshell-sandbox-x86_64-unknown-linux-musl.tar.gz',
             ],
         )
-        self.assertEqual(self.last_sha256_calls, [PINNED_CLI_SHA256_X86_64, PINNED_GATEWAY_SHA256_X86_64])
-        self.assertEqual(installed, ['openshell', 'openshell-gateway'])
+        self.assertEqual(self.last_sha256_calls, [PINNED_CLI_SHA256_X86_64, PINNED_GATEWAY_SHA256_X86_64, PINNED_SANDBOX_SHA256_X86_64])
+        self.assertEqual(installed, ['openshell', 'openshell-gateway', 'openshell-sandbox'])
         self.assertEqual(systemctl_calls, ['enable octo-openshell-gateway.service'])
 
     def test_opt_in_install_rejects_mismatched_tarball_against_real_pinned_v0113_digest(self):
@@ -248,22 +254,32 @@ class OpenShellInstallerHookTests(unittest.TestCase):
         self.assertEqual(installed, [])
         self.assertEqual(systemctl_calls, [])
 
-    def test_opt_in_install_uses_pinned_v0113_cli_digest_on_aarch64(self):
-        cli_tgz = make_tarball({'openshell': b'#!/bin/sh\necho "openshell 0.1.13"\n'})
+    def test_opt_in_install_uses_pinned_v0113_digests_on_aarch64(self):
+        digests = {
+            'openshell': PINNED_CLI_SHA256_AARCH64,
+            'openshell-gateway': '05caa64bc1880c2974aecc2b1f6202f46f5c21fa56b45bc32e1aaff12e0ac080',
+            'openshell-sandbox': 'f8c484ec04a31e670bac1162ae9000891a7e23c0b9fff3ba293c2eb3c3dbd1d4',
+        }
+        files, aliases = {}, {}
+        for name, digest in digests.items():
+            libc = 'gnu' if name == 'openshell-gateway' else 'musl'
+            archive = make_tarball({name: b'#!/bin/sh\nexit 0\n'})
+            files[f'{name}-aarch64-unknown-linux-{libc}.tar.gz'] = archive
+            aliases[digest] = hashlib.sha256(archive).hexdigest()
         result, calls, installed, systemctl_calls = self.run_installer(
             {'OCTOGEE_INSTALL_OPENSHELL': '1', 'OPENSHELL_ARCH': 'aarch64'},
-            served_files={'openshell-aarch64-unknown-linux-musl.tar.gz': cli_tgz},
-            sha256_alias_map={PINNED_CLI_SHA256_AARCH64: hashlib.sha256(cli_tgz).hexdigest()},
+            served_files=files, sha256_alias_map=aliases,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(calls, [f'https://releases.example/v{PINNED_VERSION}/openshell-aarch64-unknown-linux-musl.tar.gz'])
-        self.assertEqual(self.last_sha256_calls, [PINNED_CLI_SHA256_AARCH64])
-        self.assertEqual(installed, ['openshell'])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(self.last_sha256_calls, list(digests.values()))
+        self.assertEqual(installed, sorted(digests))
         self.assertEqual(systemctl_calls, ['enable octo-openshell-gateway.service'])
 
     def test_opt_in_install_honors_explicit_sha256_overrides(self):
         cli_tgz = make_tarball({'openshell': b'#!/bin/sh\necho "openshell custom"\n'})
         gw_tgz = make_tarball({'openshell-gateway': b'#!/bin/sh\necho "openshell-gateway custom"\n'})
+        sandbox_tgz = make_tarball({'openshell-sandbox': b'#!/bin/sh\nexit 0\n'})
         cli_sha = hashlib.sha256(cli_tgz).hexdigest()
         gw_sha = hashlib.sha256(gw_tgz).hexdigest()
         result, calls, installed, systemctl_calls = self.run_installer(
@@ -272,14 +288,16 @@ class OpenShellInstallerHookTests(unittest.TestCase):
                 'OPENSHELL_SHA256': cli_sha,
                 'OPENSHELL_GATEWAY_SHA256': gw_sha,
             },
+            sha256_alias_map={PINNED_SANDBOX_SHA256_X86_64: hashlib.sha256(sandbox_tgz).hexdigest()},
             served_files={
+                'openshell-sandbox-x86_64-unknown-linux-musl.tar.gz': sandbox_tgz,
                 'openshell-x86_64-unknown-linux-musl.tar.gz': cli_tgz,
                 'openshell-gateway-x86_64-unknown-linux-gnu.tar.gz': gw_tgz,
             },
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.last_sha256_calls, [cli_sha, gw_sha])
-        self.assertEqual(installed, ['openshell', 'openshell-gateway'])
+        self.assertEqual(self.last_sha256_calls, [cli_sha, gw_sha, PINNED_SANDBOX_SHA256_X86_64])
+        self.assertEqual(installed, ['openshell', 'openshell-gateway', 'openshell-sandbox'])
         self.assertEqual(systemctl_calls, ['enable octo-openshell-gateway.service'])
 
     def test_opt_in_install_refuses_unpinned_version_without_explicit_sha256(self):
@@ -362,6 +380,25 @@ class OpenShellSystemdAndWrapperTests(unittest.TestCase):
             self.assertNotIn('--policy', ok.stdout)
             self.assertIn(f'HOME={state}', ok.stdout)
             self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o700)
+
+            cli = root / 'openshell'
+            cli.write_text("""#!/bin/sh
+set -eu
+echo "$*" >> "$HOME/calls"
+case "$*" in
+  *"workspace list") exit 0 ;;
+  *"workspace get octogee") test -f "$HOME/exists" ;;
+  *"workspace create --name octogee") touch "$HOME/exists" ;;
+  *) exit 2 ;;
+esac
+""")
+            cli.chmod(0o755)
+            for command in ('ensure-workspace', 'ensure-workspace', 'check'):
+                result = subprocess.run(['bash', str(WRAPPER), command], env={**base_env, 'OPENSHELL_BIN': str(cli)}, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            calls = (state / 'calls').read_text()
+            self.assertEqual(calls.count('workspace create'), 1)
+            self.assertTrue(all(c.startswith('--gateway openshell --gateway-endpoint https://127.0.0.1:17670 ') for c in calls.splitlines()))
 
             for bad_host in ('0.0.0.0', '10.0.0.5', '::'):
                 with self.subTest(bad_host=bad_host):

@@ -173,3 +173,45 @@ func TestInstalledSharedReleaseProof(t *testing.T) {
 		})
 	}
 }
+
+func TestSharedOpenShellCanary(t *testing.T) {
+	const id = "shared-a"
+	tag := "abcdef0-oc2026.12.13@sha256:" + strings.Repeat("a", 64)
+	root := platformstate.GatewayRoot{GatewayID: id, GatewayClass: "shared", DesiredStatus: "running", DesiredRelease: 1}
+	payload := map[string]any{"imageTag": tag, "imageRepository": "registry/octogee-gateway", "gatewayEdgeImage": map[string]any{"imageTag": tag, "imageRepository": "registry/gateway-edge"}}
+	rel := platformstate.GatewayRelease{GatewayID: id, Release: 1, Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}
+	d := deploymentReconciler{namespace: "test", env: map[string]string{}}
+	options := func() helm.UpsertInstanceOpts {
+		t.Helper()
+		opts, _, err := d.releaseOptions(t.Context(), root, &rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return opts
+	}
+	before := options()
+	d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_ID"] = "shared-b"
+	d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_JSON"] = `{"enabled":true,"gatewayEndpoint":"https://test.example:8080","image":"registry/sandbox","networkPolicy":{"port":8080,"egressCidrs":["10.0.0.1/32"]}}`
+	if other := options(); other.SharedOpenShell != nil || other.DeploymentIntentFingerprint != before.DeploymentIntentFingerprint {
+		t.Fatal("unselected gateway changed")
+	}
+	d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_ID"] = id
+	selected := options()
+	if selected.DeploymentIntentFingerprint == before.DeploymentIntentFingerprint {
+		t.Fatal("staging must trigger convergence")
+	}
+	for _, command := range []string{"template", "upgrade"} {
+		args, err := helm.BuildChartArgs(selected, "release", "5m", "", command)
+		if err != nil || !strings.Contains(strings.Join(args, " "), "--set-json openshell.shared=") {
+			t.Fatalf("missing %s settings: %v %v", command, args, err)
+		}
+	}
+	delete(d.env, "OCTOGEE_SHARED_OPENSHELL_CANARY_JSON")
+	if _, _, err := d.releaseOptions(t.Context(), root, &rel); err == nil {
+		t.Fatal("missing canary configuration accepted")
+	}
+	delete(d.env, "OCTOGEE_SHARED_OPENSHELL_CANARY_ID")
+	if options().DeploymentIntentFingerprint != before.DeploymentIntentFingerprint {
+		t.Fatal("rollback did not restore intent")
+	}
+}

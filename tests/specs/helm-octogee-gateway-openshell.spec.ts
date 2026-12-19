@@ -262,7 +262,8 @@ describe("charts/octogee-gateway/ — opt-in OpenShell shared barn support", () 
     const gateway = dep!.spec.template.spec.containers.find((c) => c.name === "gateway")!;
     const edge = dep!.spec.template.spec.containers.find((c) => c.name === "gateway-edge")!;
     const gwEnv = envMap(gateway);
-    expect(gwEnv.OCTOGEE_SHARED_OPENSHELL_ENABLED).toBe("true");
+    expect(gwEnv.OCTOGEE_SHARED_OPENSHELL_STAGED).toBe("true");
+    expect(gwEnv.OCTOGEE_SHARED_OPENSHELL_ENABLED).toBeUndefined();
     expect(gwEnv.OCTOGEE_SHARED_OPENSHELL_GATEWAY_ENDPOINT).toBe(
       "https://openshell.openshell-system.svc.cluster.local:8080",
     );
@@ -415,18 +416,46 @@ describe("charts/octogee-gateway/ — opt-in OpenShell shared barn support", () 
     });
   });
 
-  it("omits optional env vars when unset and respects networkPolicy.enabled=false", () => {
-    const { docs } = renderDocs(
-      deepMerge(ENABLED_OPENSHELL_VALUES, {
-        networkPolicy: { enabled: false },
-      }),
-    );
-    expect(
-      findDoc(docs, "NetworkPolicy", "octogee-gateway-openshell-egress-shared-a"),
-    ).toBeUndefined();
+  it("mounts only the named gateway's OpenShell client bundle across revisions", () => {
+    const settings = deepMerge(ENABLED_OPENSHELL_VALUES, {
+      revisionId: "shared-a-r3",
+      openshell: { shared: { gateway: "openshell", mountClientTLS: true } },
+    });
+    const { docs } = renderDocs(settings);
+    const spec = findDoc<DeploymentDoc>(docs, "Deployment", "octogee-gateway-shared-a-r3")!.spec.template.spec;
+    expect(spec.volumes.find((v) => v.name === "openshell-client")).toEqual({
+      name: "openshell-client",
+      secret: {
+        secretName: "openshell-client-shared-a",
+        defaultMode: 288,
+        items: ["ca.crt", "tls.crt", "tls.key"].map((key) => ({ key, path: key })),
+      },
+    });
+    for (const container of [...spec.initContainers, ...spec.containers]) {
+      const mount = container.volumeMounts?.find((m) => m.name === "openshell-client");
+      if (container.name === "gateway") {
+        expect(mount).toMatchObject({ readOnly: true, mountPath: "/home/node/.config/openshell/gateways/openshell/mtls" });
+      } else {
+        expect(mount).toBeUndefined();
+      }
+    }
+    expect(expectRenderFailure(deepMerge(settings, {
+      openshell: { shared: { gatewayEndpoint: "http://workers.example:8080" } },
+    }))).toContain("requires gateway openshell");
+  });
+
+  it("requires NetworkPolicy for staged gateways", () => {
+    expect(expectRenderFailure(deepMerge(ENABLED_OPENSHELL_VALUES, {
+      networkPolicy: { enabled: false },
+    }))).toContain("requires networkPolicy.enabled");
+  });
+
+  it("omits optional env vars when unset", () => {
+    const { docs } = renderDocs(ENABLED_OPENSHELL_VALUES);
     const dep = findDoc<DeploymentDoc>(docs, "Deployment", "octogee-gateway-shared-a")!;
     const gwEnv = envMap(dep.spec.template.spec.containers.find((c) => c.name === "gateway")!);
-    expect(gwEnv.OCTOGEE_SHARED_OPENSHELL_ENABLED).toBe("true");
+    expect(gwEnv.OCTOGEE_SHARED_OPENSHELL_STAGED).toBe("true");
+    expect(gwEnv.OCTOGEE_SHARED_OPENSHELL_ENABLED).toBeUndefined();
     expect(gwEnv.OCTOGEE_SHARED_OPENSHELL_COMMAND).toBeUndefined();
     expect(gwEnv.OCTOGEE_SHARED_OPENSHELL_GATEWAY).toBeUndefined();
     expect(gwEnv.OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST).toBeUndefined();
