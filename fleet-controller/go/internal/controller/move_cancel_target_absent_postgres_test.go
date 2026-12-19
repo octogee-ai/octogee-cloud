@@ -182,7 +182,17 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 	}
 	wire := func(a *isolatedActivation, targetPods ...map[string]any) *absentTargetMove {
 		m := &absentTargetMove{isolatedActivation: a, cluster: &absentTargetCluster{pods: map[string][]map[string]any{a.from: {srcPod}, a.to: targetPods}}}
-		m.d = &deploymentReconciler{store: a.db, now: a.now, namespace: "ns", k8s: kube.NewClient("ns", m.cluster), surge: a.client, env: map[string]string{"POD_NAME": "fleet", "POD_UID": "pod-fleet"}}
+		m.d = &deploymentReconciler{
+			store:     a.db,
+			now:       a.now,
+			namespace: "ns",
+			k8s:       kube.NewClient("ns", m.cluster),
+			surge:     a.client,
+			env:       map[string]string{"POD_NAME": "fleet", "POD_UID": "pod-fleet"},
+			revertStoreHandoff: func(ctx context.Context, _ migration.HandoffRequest, checkClaim func(context.Context) error) error {
+				return checkClaim(ctx)
+			},
+		}
 		return m
 	}
 	activation := func(t *testing.T, db *platformstate.Store, stopAt string) *isolatedActivation {

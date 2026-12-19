@@ -831,6 +831,23 @@ func TestPostgresCancelUncommittedFinalHeldRetainedVMAndPark(t *testing.T) {
 		}
 		return h.Anchors, checkClaim(ctx)
 	}
+	d.revertStoreHandoff = func(ctx context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error) error {
+		if err := checkClaim(ctx); err != nil {
+			return err
+		}
+		h, _, err := d.resolveRollbackHandoff(ctx, in)
+		if err != nil {
+			return err
+		}
+		if h.Source.Gateway != id || h.Target.Gateway != source || len(h.Anchors) != 1 || h.Anchors[0].AgentID != agent {
+			t.Fatalf("unexpected rollback store handoff %+v", h)
+		}
+		if !targetUnreserved {
+			t.Fatal("revertStoreHandoff called before target unmount")
+		}
+		sends["revert-stores"]++
+		return checkClaim(ctx)
+	}
 
 	root, err := db.Gateways.GetRoot(ctx, id)
 	check(err)
@@ -957,8 +974,8 @@ func TestPostgresCancelUncommittedFinalHeldRetainedVMAndPark(t *testing.T) {
 	if err := d.operationTick(ctx); err == nil {
 		t.Fatal("expected first rollback tick to retry after transient 503 scheduler warming")
 	}
-	if !targetUnreserved || sends["unmount"] != 1 {
-		t.Fatalf("expected first rollback tick to unmount/unreserve held target, sends=%v", sends)
+	if !targetUnreserved || sends["unmount"] != 1 || sends["revert-stores"] != 1 {
+		t.Fatalf("expected first rollback tick to unmount/unreserve held target and revert stores, sends=%v", sends)
 	}
 
 	now += 600_000

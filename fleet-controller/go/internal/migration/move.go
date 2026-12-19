@@ -27,6 +27,7 @@ type SharedMove struct {
 	TargetHeld       func() bool
 	CheckPair        func(context.Context, MoveState) error
 	Preflight        func(context.Context, HandoffRequest, func(context.Context) error) error
+	RevertStores     func(context.Context, HandoffRequest, func(context.Context) error) error
 	OnPhase          func(phase, status string, durationMs int64)
 }
 type moveSession struct {
@@ -653,10 +654,14 @@ func (m *moveSession) do(ctx context.Context) error {
 		if m.Operation.CutoverCommittedAt != nil || m.Operation.SchedulerHandoff["forwardRecovery"] != nil {
 			return errors.New("cannot reverse committed migration")
 		}
+		finalTaskSeen := false
 		for _, mode := range []string{"keys", "pre", "final"} {
 			task, e := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
 			if e != nil {
 				return e
+			}
+			if mode == "final" && task != nil {
+				finalTaskSeen = true
 			}
 			if task != nil && task.Status == "running" && (mode != "final" || m.discardsReplacedTarget() || m.TargetGone) {
 				reason := "move rolled back before cutover"
@@ -686,6 +691,11 @@ func (m *moveSession) do(ctx context.Context) error {
 		if (m.Assignment.State == "quiescing" || priorDrainFailed) && !m.sourceReplaced() {
 			if err = m.check(ctx); err != nil {
 				return err
+			}
+			if finalTaskSeen && m.RevertStores != nil {
+				if err = m.RevertStores(ctx, in, m.check); err != nil {
+					return err
+				}
 			}
 			if err = client.Resume(ctx, src, false); err != nil {
 				return err
