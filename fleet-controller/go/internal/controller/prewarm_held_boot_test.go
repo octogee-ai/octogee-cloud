@@ -950,6 +950,16 @@ func TestPostgresRolledBackActivationPrewarmAndDrainSupersede(t *testing.T) {
 		"entitlementTier": "retained", "sizingTier": "s", "builderSlug": slug,
 	}, platformstate.ActivationLeaseFence{Statuses: []string{"parked"}}))
 
+	prepReq := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/home/prepare",
+		strings.NewReader(`{"leaseId":"lease-g4","generation":4,"sourceGatewayId":"`+source+`","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"}`))
+	prepReq.Header.Set("Content-Type", "application/json")
+	prepReq.Header.Set("X-Internal-Service-Key", "fixture")
+	prepRec := httptest.NewRecorder()
+	adminHandler.ServeHTTP(prepRec, prepReq)
+	if prepRec.Code != 200 {
+		t.Fatalf("/home/prepare failed after rollback-park prewarm %d: %s", prepRec.Code, prepRec.Body.String())
+	}
+
 	allocReq := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/isolated-gateway/allocate",
 		strings.NewReader(`{"leaseId":"lease-g4","generation":4,"sourceGatewayId":"`+source+`","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"}`))
 	allocReq.Header.Set("Content-Type", "application/json")
