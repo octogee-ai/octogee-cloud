@@ -91,7 +91,7 @@ func CheckRollbackPark(ctx context.Context, tx *platformstate.Store, r platforms
 	if err != nil {
 		return err
 	}
-	if src == nil || src.GatewayClass != "shared" || src.DesiredStatus != "running" || src.RetirementClaim != nil || src.RuntimeRestartFence != nil {
+	if src == nil || src.GatewayClass != "shared" || src.DesiredStatus != "running" && src.DesiredStatus != "draining" || src.RetirementClaim != nil || src.RuntimeRestartFence != nil {
 		return leaseConflict("activation rollback refused: Shared source changed")
 	}
 	clear, err := q.noCompetingWork(ctx, tx)
@@ -115,7 +115,11 @@ func CheckRollbackPark(ctx context.Context, tx *platformstate.Store, r platforms
 			return leaseConflict("activation rollback refused: guest roster is not empty")
 		}
 	}
-	for _, v := range []any{rt.VMBootRecovery["observedAt"], rt.VMImages["observedAt"], rt.Heartbeat["lastHeartbeatAt"]} {
+	samples := []any{rt.VMImages["observedAt"], rt.Heartbeat["lastHeartbeatAt"]}
+	if !heldUnreserved {
+		samples = append(samples, rt.VMBootRecovery["observedAt"])
+	}
+	for _, v := range samples {
 		at := rollbackNumber(v)
 		if at < *op.CompletedAt || at > now || now-at > 180000 && (!suspended || r.UpdatedAt-at > 180000) {
 			return leaseConflict("activation rollback refused: guest observation is stale")
