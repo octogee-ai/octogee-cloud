@@ -13,7 +13,7 @@
     "qualify:openshell": "node openshell-qualification/cli.ts"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "@types/pg": "8.23.1",
     "@vitest/coverage-v8": "^5.1.0",
     "pg": "8.23.1",
