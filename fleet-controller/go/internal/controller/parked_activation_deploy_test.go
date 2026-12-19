@@ -438,7 +438,18 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 				if isSource {
 					fmt.Fprintf(w, `{"handoffReleased":true,"openclawUp":true,"prelaunchState":"none"}`)
 				} else if targetServing {
-					fmt.Fprintf(w, `{"handoffReleased":true,"openclawUp":true,"prelaunchState":"serving"}`)
+					_ = json.NewEncoder(w).Encode(rec{
+						"handoffReleased": true,
+						"openclawUp":      true,
+						"prelaunchState":  "serving",
+						"terminalTarget": rec{
+							"migrationId":       migID,
+							"slug":              slug,
+							"targetPodUid":      podUID,
+							"processHeld":       false,
+							"completionStarted": true,
+						},
+					})
 				} else {
 					w.WriteHeader(503)
 					fmt.Fprintf(w, `{"handoffReleased":false,"openclawUp":false,"prelaunchState":%q}`, prelaunchState)
@@ -494,13 +505,40 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 				if action == "prepare-rsync-import" {
 					prelaunchState = "hydrated"
 				}
+				if action == "finish-rsync-import" && mode == "pre" {
+					if body["preserveSource"] != true || body["loadStrategy"] != "expedited" {
+						t.Fatalf("expected pre finish-rsync-import to keep preserveSource=true and loadStrategy=expedited, got %v", body)
+					}
+				}
 				if action == "finish-rsync-import" && mode == "final" {
+					if !targetServing {
+						// Real gateway-supervisor (rsync_http.go:323, rsync_delivery.go:254) rejects preserveSource=true
+						// on a held Builder target and requires omitting preserveSource and loadStrategy while sending
+						// acknowledgeBuilderHandoff=true.
+						if _, hasPreserve := body["preserveSource"]; hasPreserve {
+							w.WriteHeader(http.StatusConflict)
+							w.WriteString(`{"error":"migration import busy or held"}`)
+							return w.Result(), nil
+						}
+						if _, hasLoad := body["loadStrategy"]; hasLoad {
+							w.WriteHeader(http.StatusConflict)
+							w.WriteString(`{"error":"migration import busy or held"}`)
+							return w.Result(), nil
+						}
+						if body["acknowledgeBuilderHandoff"] != true {
+							w.WriteHeader(http.StatusBadRequest)
+							w.WriteString(`{"error":"invalid Builder handoff request"}`)
+							return w.Result(), nil
+						}
+					}
 					if failFinalImport {
 						finalImportFailures++
 						w.WriteHeader(http.StatusInternalServerError)
 						w.WriteString(`{"error":"publish-agent-layout failed"}`)
 						return w.Result(), nil
 					}
+					// releaseHeld -> finish -> release-target releases OpenClaw with terminalTarget before returning ACK.
+					targetServing = true
 					op, e := db.Journal.GetOperation(ctx, moveID)
 					check(e)
 					rsp["builderHandoff"] = rec{
@@ -978,22 +1016,25 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 	}
 
 	// 5. Completing rollout4 immediately woke moveID's NextAttemptAt (no extra resume-parked or 8m wait needed!).
-	// Drive d.operationTick end-to-end through rebind (1 -> 2(succeeded) -> 3(superseded) -> 4(succeeded)) ->
-	// final-sync-state -> cutover -> resume -> restore-schedules -> unmount-source -> succeeded.
+	// Tick A: rebinds (1 -> 2(succeeded) -> 3(superseded) -> 4(succeeded)), executes held-target final-sync-state
+	// (omitting preserveSource & loadStrategy, releasing OpenClaw with terminalTarget, and recording builderAcknowledgment),
+	// and yields transiently before cutover while FleetRegistry still holds the pre-release booting heartbeat.
 	failFinalImport = false
 	now += 10
 	_ = d.operationTick(ctx)
-	midOp, err := db.Journal.GetOperation(ctx, moveID)
+	ackOp, err := db.Journal.GetOperation(ctx, moveID)
 	check(err)
-	if midOp.CutoverCommittedAt == nil || midOp.Output["reboundTargetRelease"] != float64(4) {
-		t.Fatalf("expected rebind across superseded release 3 and cutover committed on first tick, got status=%s cutover=%v output=%v", midOp.Status, midOp.CutoverCommittedAt, midOp.Output)
+	if ackOp.Output["reboundTargetRelease"] != float64(4) || ackOp.SchedulerHandoff["builderAcknowledgment"] == nil || ackOp.CutoverCommittedAt != nil {
+		t.Fatalf("expected rebound release 4 and persisted builderAcknowledgment before FleetRegistry ready heartbeat, got cutover=%v handoff=%v output=%v", ackOp.CutoverCommittedAt, ackOp.SchedulerHandoff, ackOp.Output)
 	}
 
-	// Second tick after backoff completes restore-schedules -> unmount-source -> succeeded!
+	// Tick B: gateway-supervisor posts ready heartbeat + openclawHealthyBuild and vm-gateway-agent posts ready vmBootRecovery.
+	// ReadReleasedOwnerHealth verifies terminalTarget + builderAcknowledgment, commits cutover, runs resume, and hits the 1st schedule-restore 503.
 	now += 360_000
 	bundleLive, _, err := db.Gateways.GetVMRuntime(ctx, id)
 	check(err)
 	check(db.FleetRegistry.Patch(ctx, id, rec{
+		"openclawHealthyBuild": openclawSHA3,
 		"vmBootRecovery": rec{
 			"instanceId": "123", "observedAt": now, "retainedPoints": 1, "ready": true,
 			"freeBytes": int64(3 << 30), "bundleVersion": bundleLive["version"],
@@ -1001,6 +1042,35 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 		},
 		"heartbeat": rec{
 			"status": "ready", "startedAt": now - 360_005, "lastHeartbeatAt": now,
+			"mountedCustomers":  []string{slug},
+			"openclawProcess":   rec{"state": "serving"},
+			"configuredBuilder": rec{"state": "claimed", "generation": gen},
+		},
+		"vmImages": rec{
+			"instanceId": "123", "observedAt": now,
+			"containers": []any{
+				container("gateway", "octogee-gateway-builder", digest4),
+				container("gateway-edge", "gateway-edge", digest4),
+			},
+		},
+	}, nil))
+	_ = d.operationTick(ctx)
+	midOp, err := db.Journal.GetOperation(ctx, moveID)
+	check(err)
+	if midOp.CutoverCommittedAt == nil {
+		t.Fatalf("expected cutover committed once target reports ready heartbeat, got status=%s output=%v", midOp.Status, midOp.Output)
+	}
+
+	// Tick C: after schedule-restore backoff, completes restore-schedules -> unmount-source -> succeeded!
+	now += 360_000
+	check(db.FleetRegistry.Patch(ctx, id, rec{
+		"vmBootRecovery": rec{
+			"instanceId": "123", "observedAt": now, "retainedPoints": 1, "ready": true,
+			"freeBytes": int64(3 << 30), "bundleVersion": bundleLive["version"],
+			"currentPointId": "boot-" + strings.Repeat("a", 32),
+		},
+		"heartbeat": rec{
+			"status": "ready", "startedAt": now - 720_005, "lastHeartbeatAt": now,
 			"mountedCustomers":  []string{slug},
 			"openclawProcess":   rec{"state": "serving"},
 			"configuredBuilder": rec{"state": "claimed", "generation": gen},

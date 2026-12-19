@@ -17,6 +17,7 @@ import (
 
 type TransferWorker struct {
 	operatorRebind *surge.OperatorRebind
+	TargetHeld     func() bool
 	DB             *platformstate.Store
 	Client         *surge.SurgeRuntimeClient
 	Pod            platformstate.MigrationTransferLeasePod
@@ -193,6 +194,7 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 	if in.BuilderLease != "" {
 		attempt.PreserveSource = true
 		attempt.OperatorRebind = w.operatorRebind
+		attempt.TargetHeld = mode == "final" && w.operatorRebind == nil && w.TargetHeld != nil && w.TargetHeld()
 		attempt.BuilderAck = func(receipt map[string]any) error {
 			if !validBuilderAck(receipt, in, target.UID, claim.AttemptID) {
 				return errors.New("builder handoff did not match the active claim")

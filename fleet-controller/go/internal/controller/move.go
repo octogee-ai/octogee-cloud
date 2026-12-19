@@ -638,7 +638,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			}
 		}
 		return d.checkMoveRoster(ctx, to, dst, nil)
-	}, Worker: w, Park: d.parkReturnedVM, Source: src, Target: dst, TargetGone: targetGone, CheckPair: check, Preflight: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
+	}, Worker: w, Park: d.parkReturnedVM, Source: src, Target: dst, TargetGone: targetGone, TargetHeld: func() bool { return held }, CheckPair: check, Preflight: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
 		_, err := d.runStoreHandoff(ctx, in, verify, true)
 		return err
 	}, OnPhase: func(phase, status string, durationMs int64) {

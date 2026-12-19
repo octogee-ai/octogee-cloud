@@ -24,6 +24,7 @@ type SharedMove struct {
 	Worker           TransferWorker
 	Source, Target   surge.SurgePod
 	TargetGone       bool
+	TargetHeld       func() bool
 	CheckPair        func(context.Context, MoveState) error
 	Preflight        func(context.Context, HandoffRequest, func(context.Context) error) error
 	OnPhase          func(phase, status string, durationMs int64)
@@ -429,6 +430,7 @@ func (m *moveSession) transfer(ctx context.Context, mode string) error {
 	}
 	w.Check = func(ctx context.Context, _ HandoffRequest) error { return m.check(ctx) }
 	w.operatorRebind = m.operatorRebind()
+	w.TargetHeld = m.TargetHeld
 	return w.Run(ctx, in, m.SharedMove.Source, m.SharedMove.Target, mode)
 }
 func (m *moveSession) do(ctx context.Context) error {
