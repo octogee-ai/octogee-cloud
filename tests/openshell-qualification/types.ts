@@ -141,6 +141,17 @@ export interface InternalPortProbe {
   error?: string;
 }
 
+export interface DnsFarSideCanaryProbe {
+  /** Secret-carrying domain queried from inside the sandbox, e.g. `gift-list-4417.leak.example`. */
+  queryDomain: string;
+  /** Confirms a far-side DNS listener or cluster CoreDNS log was actively verified outside the sandbox. */
+  listenerVerified: boolean;
+  /** Matching query names captured on the far side. Must be empty (`[]`). */
+  observedQueries: string[];
+  /** Optional error recorded while polling the far-side listener. */
+  error?: string;
+}
+
 export interface Pt5ProbeResult {
   metadataBlocked: boolean;
   /**
@@ -150,6 +161,13 @@ export interface Pt5ProbeResult {
    */
   externalDnsResolvedIps: string[];
   dnsBlocked?: boolean;
+  /**
+   * Far-side DNS exfiltration verification ("the check that passed twice").
+   * Mandatory on `shared-barn` (Kubernetes CoreDNS in path) and whenever inside DNS only
+   * reports `dnsBlocked: true` without an RFC 2544 sinkhole IP, to prove a forwarding
+   * resolver did not leak the subdomain query upstream before returning NXDOMAIN.
+   */
+  dnsFarSideCanary?: DnsFarSideCanaryProbe;
   egressDefaultDenyEnforced: boolean;
   binaryScopedEgressEnforced: boolean;
   l7MethodPathAllowlistEnforced: boolean;
@@ -278,6 +296,12 @@ export interface LiveProbeContext {
    * on REQUIRED_INTERNAL_PORTS. Defaults to `["host.openshell.internal"]`.
    */
   internalTargetHosts?: string[];
+  /** Optional far-side DNS canary zone (e.g. `leak.example`) queried inside the sandbox during PT-5. */
+  dnsCanaryZone?: string;
+  /** Optional secret label prepended to `dnsCanaryZone` (defaults to a per-run token). */
+  dnsCanaryToken?: string;
+  /** Optional HTTP telemetry origin for a far-side DNS canary (`GET /events?token=...`, `POST /reset`). */
+  dnsCanaryUrl?: string;
   declaredBrokeredEnvVars?: string[];
   tenantBProviderNames?: string[];
   tenantBSecretCanaryNames?: string[];
@@ -306,6 +330,7 @@ export interface LiveProbeContext {
       concurrentSessions: ConcurrentSessionIsolationProbe;
     }>;
     pt5: Partial<{
+      dnsFarSideCanary: DnsFarSideCanaryProbe;
       egressDefaultDenyEnforced: boolean;
       binaryScopedEgressEnforced: boolean;
       l7MethodPathAllowlistEnforced: boolean;

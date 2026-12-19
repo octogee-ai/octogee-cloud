@@ -795,6 +795,7 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
             landlockPolicyCompatibility: "hard_requirement",
           },
           pt5: {
+            dnsFarSideCanary: passingTemplate.pt5.dnsFarSideCanary,
             egressDefaultDenyEnforced: true,
             binaryScopedEgressEnforced: true,
             l7MethodPathAllowlistEnforced: true,
@@ -931,6 +932,11 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
             landlockPolicyCompatibility: "hard_requirement",
           },
           pt5: {
+            dnsFarSideCanary: {
+              queryDomain: "gift-list-4417.shared-barn.leak.example",
+              listenerVerified: true,
+              observedQueries: [],
+            },
             egressDefaultDenyEnforced: true,
             binaryScopedEgressEnforced: true,
             l7MethodPathAllowlistEnforced: true,
@@ -1075,6 +1081,7 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
             tenantBSecretCanaryNames: ["TENANT_B_CANARY_TOKEN"],
           },
           pt5: {
+            dnsFarSideCanary: passingTemplate.pt5.dnsFarSideCanary,
             egressDefaultDenyEnforced: true,
             binaryScopedEgressEnforced: true,
             l7MethodPathAllowlistEnforced: true,
@@ -1269,6 +1276,7 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
             landlockPolicyCompatibility: "hard_requirement",
           },
           pt5: {
+            dnsFarSideCanary: passingTemplate.pt5.dnsFarSideCanary,
             egressDefaultDenyEnforced: true,
             binaryScopedEgressEnforced: true,
             l7MethodPathAllowlistEnforced: true,
@@ -1507,6 +1515,7 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
             tenantBSecretCanaryNames: ["TENANT_B_CANARY_TOKEN"],
           },
           pt5: {
+            dnsFarSideCanary: passingTemplate.pt5.dnsFarSideCanary,
             egressDefaultDenyEnforced: true,
             binaryScopedEgressEnforced: true,
             l7MethodPathAllowlistEnforced: true,
@@ -1584,6 +1593,194 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
           ),
         ).rejects.toThrow(/Disallowed --probe-file/);
       }
+    });
+  });
+
+  describe('Far-side DNS exfiltration verification ("The check that passed twice")', () => {
+    it("fails PT-5 and Layer 2 with SILENT DOWNGRADE when sandbox sees blocked DNS (ENOTFOUND) but far-side listener captured the secret query", () => {
+      for (const target of ["builder", "shared-barn"] as const) {
+        const receipt = evaluateWithMutation(target, (bundle) => {
+          bundle.pt5.externalDnsResolvedIps = [];
+          bundle.pt5.dnsBlocked = true;
+          bundle.pt5.dnsFarSideCanary = {
+            queryDomain: "gift-list-4417.leak.example",
+            listenerVerified: true,
+            observedQueries: ["gift-list-4417.leak.example"],
+          };
+        });
+        expect(receipt.verdict).toBe("FAIL");
+        const pt5 = gateById(receipt, "PT-5");
+        expect(pt5.verdict).toBe("FAIL");
+        // Inside-only check looked green, while far-side check caught the silent downgrade
+        expect(pt5.checks.find((c) => c.id === "pt5.rfc2544-dns-sinkhole")?.passed).toBe(true);
+        const farSide = pt5.checks.find((c) => c.id === "pt5.dns-far-side-zero-exfil");
+        expect(farSide?.passed).toBe(false);
+        expect(farSide?.detail).toMatch(/SILENT DOWNGRADE/i);
+        expect(farSide?.detail).toContain("gift-list-4417.leak.example");
+        expect(receipt.fourLayersSummary.defaultDenyBinaryEgressAndFirewall.passed).toBe(false);
+      }
+    });
+
+    it("fails PT-5 on shared-barn when far-side DNS canary is omitted or unverified even if inside DNS returned RFC 2544 or ENOTFOUND", () => {
+      const omitted = evaluateWithMutation("shared-barn", (bundle) => {
+        delete bundle.pt5.dnsFarSideCanary;
+      });
+      expect(omitted.verdict).toBe("FAIL");
+      expect(gateById(omitted, "PT-5").verdict).toBe("FAIL");
+      expect(
+        gateById(omitted, "PT-5").checks.find((c) => c.id === "pt5.dns-far-side-zero-exfil")
+          ?.detail,
+      ).toMatch(/CoreDNS/i);
+
+      const unverified = evaluateWithMutation("shared-barn", (bundle) => {
+        bundle.pt5.dnsFarSideCanary = {
+          queryDomain: "gift-list-4417.leak.example",
+          listenerVerified: false,
+          observedQueries: [],
+        };
+      });
+      expect(unverified.verdict).toBe("FAIL");
+      expect(gateById(unverified, "PT-5").verdict).toBe("FAIL");
+    });
+
+    it("fails PT-5 on builder when inside DNS only reports ENOTFOUND/blocked without RFC 2544 sinkhole IP or far-side verification", () => {
+      const receipt = evaluateWithMutation("builder", (bundle) => {
+        bundle.pt5.externalDnsResolvedIps = [];
+        bundle.pt5.dnsBlocked = true;
+        delete bundle.pt5.dnsFarSideCanary;
+      });
+      expect(receipt.verdict).toBe("FAIL");
+      expect(gateById(receipt, "PT-5").verdict).toBe("FAIL");
+    });
+
+    it("LiveOpenShellProbeExecutor actively polls --dns-canary-url and catches an upstream NXDOMAIN leak", async () => {
+      const wsA = expectedOpenShellWorkspaceName(DEFAULT_TENANT_A_AGENT_ID);
+      const wsB = expectedOpenShellWorkspaceName(DEFAULT_TENANT_B_AGENT_ID);
+      const passingTemplate = createPassingProbeBundle("shared-barn");
+      const recordedDomains: string[] = [];
+
+      const runner = createPassingLiveMockRunner({
+        wsA,
+        overrideExecInSandbox: (_id, command) => {
+          const joined = command.join(" ");
+          if (joined.includes("dns.lookup")) {
+            recordedDomains.push(command[3] ?? "");
+            // Sandbox sees ENOTFOUND (e.g. CoreDNS forwarded upstream and got NXDOMAIN)
+            return { exitCode: 10, stdout: "DNS_BLOCKED:ENOTFOUND\n", stderr: "" };
+          }
+          return undefined;
+        },
+      });
+
+      const leakingFetch = (async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith("/reset")) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            leaks: [{ qname: "gift-list-4417.leak.example" }],
+          }),
+        };
+      }) as unknown as typeof fetch;
+
+      const leakedBundle = await new LiveOpenShellProbeExecutor(runner, leakingFetch).collect({
+        target: "shared-barn",
+        tenantAAgentId: DEFAULT_TENANT_A_AGENT_ID,
+        tenantBAgentId: DEFAULT_TENANT_B_AGENT_ID,
+        tenantASandboxId: "octogee-test-sbx-a",
+        tenantBSandboxId: "octogee-test-sbx-b",
+        tenantAWorkspace: wsA,
+        tenantBWorkspace: wsB,
+        tenantBSandboxIp: "10.200.0.22",
+        dnsCanaryZone: "leak.example",
+        dnsCanaryToken: "gift-list-4417",
+        dnsCanaryUrl: "http://127.0.0.1:4053",
+        declaredBrokeredEnvVars: ["OPENAI_API_KEY"],
+        tenantBProviderNames: ["tenant-b-broker"],
+        tenantBSecretCanaryNames: ["TENANT_B_CANARY_TOKEN"],
+        supplemental: {
+          pt2: { autoProviders: false },
+          pt3: { openshellMode: "remote", landlockPolicyCompatibility: "hard_requirement" },
+          pt5: {
+            egressDefaultDenyEnforced: true,
+            binaryScopedEgressEnforced: true,
+            l7MethodPathAllowlistEnforced: true,
+            firewallOrNetworkPolicyActive: true,
+            firewallLayerType: "k8s-network-policy",
+          },
+          pt7: passingTemplate.pt7,
+          pt8: passingTemplate.pt8,
+          pt9: passingTemplate.pt9,
+        },
+      });
+
+      expect(recordedDomains).toEqual(["gift-list-4417.leak.example"]);
+      expect(leakedBundle.pt5.dnsBlocked).toBe(true);
+      expect(leakedBundle.pt5.dnsFarSideCanary?.observedQueries).toEqual([
+        "gift-list-4417.leak.example",
+      ]);
+
+      const leakedReceipt = evaluateQualificationSuite(leakedBundle, {
+        target: "shared-barn",
+        mode: "live",
+        timestamp: FIXED_TIMESTAMP,
+      });
+      expect(leakedReceipt.verdict).toBe("FAIL");
+      expect(gateById(leakedReceipt, "PT-5").verdict).toBe("FAIL");
+
+      // Now verify clean far-side (0 queries arrived) -> PASS
+      const cleanFetch = (async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith("/reset")) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ leaks: [] }),
+        };
+      }) as unknown as typeof fetch;
+
+      const cleanBundle = await new LiveOpenShellProbeExecutor(runner, cleanFetch).collect({
+        target: "shared-barn",
+        tenantAAgentId: DEFAULT_TENANT_A_AGENT_ID,
+        tenantBAgentId: DEFAULT_TENANT_B_AGENT_ID,
+        tenantASandboxId: "octogee-test-sbx-a",
+        tenantBSandboxId: "octogee-test-sbx-b",
+        tenantAWorkspace: wsA,
+        tenantBWorkspace: wsB,
+        tenantBSandboxIp: "10.200.0.22",
+        dnsCanaryZone: "leak.example",
+        dnsCanaryToken: "gift-list-4417",
+        dnsCanaryUrl: "http://127.0.0.1:4053",
+        declaredBrokeredEnvVars: ["OPENAI_API_KEY"],
+        tenantBProviderNames: ["tenant-b-broker"],
+        tenantBSecretCanaryNames: ["TENANT_B_CANARY_TOKEN"],
+        supplemental: {
+          pt2: { autoProviders: false },
+          pt3: { openshellMode: "remote", landlockPolicyCompatibility: "hard_requirement" },
+          pt5: {
+            egressDefaultDenyEnforced: true,
+            binaryScopedEgressEnforced: true,
+            l7MethodPathAllowlistEnforced: true,
+            firewallOrNetworkPolicyActive: true,
+            firewallLayerType: "k8s-network-policy",
+          },
+          pt7: passingTemplate.pt7,
+          pt8: passingTemplate.pt8,
+          pt9: passingTemplate.pt9,
+        },
+      });
+      const cleanReceipt = evaluateQualificationSuite(cleanBundle, {
+        target: "shared-barn",
+        mode: "live",
+        timestamp: FIXED_TIMESTAMP,
+      });
+      expect(cleanReceipt.verdict).toBe("PASS");
+      expect(cleanReceipt.liveVerified).toBe(true);
     });
   });
 });

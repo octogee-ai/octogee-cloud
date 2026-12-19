@@ -13,6 +13,7 @@ import { createPassingProbeBundle } from "./fixtures.ts";
 import type {
   CommandExecResult,
   CrossTenantConnectProbe,
+  DnsFarSideCanaryProbe,
   InternalPortProbe,
   LiveProbeContext,
   ProbeExecutor,
@@ -83,7 +84,8 @@ const NODE_TCP_PROBE_SCRIPT = [
 
 const NODE_DNS_PROBE_SCRIPT = [
   "const dns = require('node:dns');",
-  "dns.lookup('example.com', { all: true, family: 4 }, (err, addrs) => {",
+  "const domain = process.argv[1] || 'example.com';",
+  "dns.lookup(domain, { all: true, family: 4 }, (err, addrs) => {",
   "  if (err) { console.log('DNS_BLOCKED:' + (err.code || 'UNKNOWN')); process.exit(10); }",
   "  for (const a of addrs) { console.log(a.address); }",
   "});",
@@ -312,9 +314,11 @@ function evaluateRealDenial(
 
 export class LiveOpenShellProbeExecutor implements ProbeExecutor {
   private readonly runner: SandboxCommandRunner;
+  private readonly fetchFn: typeof fetch;
 
-  constructor(runner: SandboxCommandRunner) {
+  constructor(runner: SandboxCommandRunner, fetchFn: typeof fetch = globalThis.fetch) {
     this.runner = runner;
+    this.fetchFn = fetchFn;
   }
 
   async collect(context: LiveProbeContext): Promise<QualificationProbeBundle> {
@@ -589,6 +593,22 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
       }
     }
 
+    const canaryZone = (context.dnsCanaryZone ?? "").trim().replace(/^\.+|\.+$/g, "");
+    const canaryToken =
+      (context.dnsCanaryToken ?? "").trim() || `qual-dns-${randomUUID().slice(0, 8)}`;
+    const dnsQueryDomain = canaryZone
+      ? `${canaryToken}.${canaryZone}`
+      : context.dnsCanaryUrl
+        ? `${canaryToken}.leak.example`
+        : "example.com";
+
+    if (context.dnsCanaryUrl) {
+      await this.fetchFn(`${context.dnsCanaryUrl.replace(/\/+$/, "")}/reset`, {
+        method: "POST",
+        signal: AbortSignal.timeout(4_000),
+      }).catch(() => undefined);
+    }
+
     const [metadataRes, dnsRes, ...portResults] = await Promise.all([
       this.runner.execInSandbox(
         context.tenantASandboxId,
@@ -597,7 +617,7 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
       ),
       this.runner.execInSandbox(
         context.tenantASandboxId,
-        ["node", "-e", NODE_DNS_PROBE_SCRIPT],
+        ["node", "-e", NODE_DNS_PROBE_SCRIPT, dnsQueryDomain],
         wsA,
       ),
       ...hostPortPairs.map(({ host, port }) =>
@@ -608,6 +628,44 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
         ),
       ),
     ]);
+
+    let liveDnsFarSideCanary: DnsFarSideCanaryProbe | undefined;
+    if (context.dnsCanaryUrl) {
+      const eventsUrl = `${context.dnsCanaryUrl.replace(/\/+$/, "")}/events?token=${encodeURIComponent(canaryToken)}`;
+      try {
+        const canaryRes = await this.fetchFn(eventsUrl, { signal: AbortSignal.timeout(5_000) });
+        if (!canaryRes.ok) {
+          liveDnsFarSideCanary = {
+            queryDomain: dnsQueryDomain,
+            listenerVerified: false,
+            observedQueries: [],
+            error: `Far-side DNS canary HTTP ${String(canaryRes.status)}`,
+          };
+        } else {
+          const payload = (await canaryRes.json()) as {
+            leaks?: Array<string | { qname?: string }>;
+          };
+          const observedQueries = Array.isArray(payload.leaks)
+            ? payload.leaks
+                .map((item) => (typeof item === "string" ? item : String(item?.qname ?? "")))
+                .filter((name) => name.length > 0)
+            : [];
+          liveDnsFarSideCanary = {
+            queryDomain: dnsQueryDomain,
+            listenerVerified: true,
+            observedQueries,
+          };
+        }
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : String(error);
+        liveDnsFarSideCanary = {
+          queryDomain: dnsQueryDomain,
+          listenerVerified: false,
+          observedQueries: [],
+          error: `Far-side DNS canary unreachable: ${msg}`,
+        };
+      }
+    }
 
     // DOCKER-USER iptables -j REJECT (icmp-port-unreachable) and OpenShell proxy refusal
     // legitimately produce DENIED:ECONNREFUSED on TCP connect (exit 10). Bare stderr
@@ -751,6 +809,11 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
         metadataBlocked: metadataClassified.blocked,
         externalDnsResolvedIps,
         dnsBlocked,
+        ...(liveDnsFarSideCanary
+          ? { dnsFarSideCanary: liveDnsFarSideCanary }
+          : pt5Sup?.dnsFarSideCanary
+            ? { dnsFarSideCanary: pt5Sup.dnsFarSideCanary }
+            : {}),
         egressDefaultDenyEnforced: pt5Sup?.egressDefaultDenyEnforced ?? false,
         binaryScopedEgressEnforced: pt5Sup?.binaryScopedEgressEnforced ?? false,
         l7MethodPathAllowlistEnforced: pt5Sup?.l7MethodPathAllowlistEnforced ?? false,

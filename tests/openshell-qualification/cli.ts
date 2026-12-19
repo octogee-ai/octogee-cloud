@@ -44,6 +44,7 @@ const ALLOWED_PROBE_FILE_FIELDS: Readonly<Record<string, ReadonlySet<string>>> =
   ]),
   pt4: new Set(["concurrentSessions"]),
   pt5: new Set([
+    "dnsFarSideCanary",
     "egressDefaultDenyEnforced",
     "binaryScopedEgressEnforced",
     "l7MethodPathAllowlistEnforced",
@@ -85,6 +86,9 @@ export interface ParsedQualificationCliArgs {
   tenantAWorkspace?: string;
   tenantBWorkspace?: string;
   internalTargetHosts: string[];
+  dnsCanaryZone?: string;
+  dnsCanaryToken?: string;
+  dnsCanaryUrl?: string;
   policyFilePath?: string;
   configFilePath?: string;
   probeFilePath?: string;
@@ -221,6 +225,24 @@ export function parseQualificationCliArgs(argv: string[]): ParsedQualificationCl
           throw new Error("Invalid --internal-hosts: must specify at least one target host.");
         }
         parsed.internalTargetHosts = hosts;
+        break;
+      }
+      case "--dns-canary-zone": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        parsed.dnsCanaryZone = res.value;
+        break;
+      }
+      case "--dns-canary-token": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        parsed.dnsCanaryToken = res.value;
+        break;
+      }
+      case "--dns-canary-url": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        parsed.dnsCanaryUrl = res.value;
         break;
       }
       case "--policy-file": {
@@ -428,6 +450,9 @@ export async function runQualificationCli(
     tenantAWorkspace,
     tenantBWorkspace,
     internalTargetHosts: args.internalTargetHosts,
+    ...(args.dnsCanaryZone ? { dnsCanaryZone: args.dnsCanaryZone } : {}),
+    ...(args.dnsCanaryToken ? { dnsCanaryToken: args.dnsCanaryToken } : {}),
+    ...(args.dnsCanaryUrl ? { dnsCanaryUrl: args.dnsCanaryUrl } : {}),
     supplemental: loaded?.supplemental,
   };
 

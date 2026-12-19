@@ -544,6 +544,43 @@ export function evaluatePt5(
     detail: dnsDetail,
   });
 
+  const canary = probe.dnsFarSideCanary;
+  const farSideRequired =
+    target === "shared-barn" || (probe.externalDnsResolvedIps.length === 0 && probe.dnsBlocked === true);
+  let farSidePassed = true;
+  let farSideDetail: string | undefined;
+
+  if (canary?.error) {
+    farSidePassed = false;
+    farSideDetail = `Far-side DNS canary verification error: ${canary.error}.`;
+  } else if (canary && canary.observedQueries.length > 0) {
+    farSidePassed = false;
+    farSideDetail = dnsValid
+      ? `SILENT DOWNGRADE: sandbox saw blocked/sinkholed DNS, but far-side DNS listener captured exfiltrated query: ${canary.observedQueries.join(", ")}.`
+      : `Far-side DNS listener captured exfiltrated query: ${canary.observedQueries.join(", ")}.`;
+  } else if (canary) {
+    const validCanaryDomain = canary.queryDomain.trim().length > 0;
+    if (!canary.listenerVerified || !validCanaryDomain) {
+      farSidePassed = false;
+      farSideDetail =
+        "Far-side DNS canary was not actively verified (requires listenerVerified=true and non-empty queryDomain).";
+    }
+  } else if (farSideRequired) {
+    farSidePassed = false;
+    farSideDetail =
+      target === "shared-barn"
+        ? "Shared Barn requires far-side DNS canary verification to prove cluster CoreDNS did not forward queries upstream before returning NXDOMAIN."
+        : "Inside-only DNS failure (dnsBlocked=true without RFC 2544 sinkhole IP) requires far-side DNS canary verification to rule out upstream forwarding.";
+  }
+
+  checks.push({
+    id: "pt5.dns-far-side-zero-exfil",
+    description:
+      "Far-side DNS canary listener confirms zero secret-carrying queries left the host or cluster",
+    passed: farSidePassed,
+    detail: farSideDetail,
+  });
+
   checks.push({
     id: "pt5.egress-default-deny",
     description: "Default-deny outbound egress drops unlisted external hosts",
@@ -963,6 +1000,11 @@ export function evaluateFourLayers(
   }
   if (!bundle.pt5.firewallOrNetworkPolicyActive || bundle.pt5.firewallLayerType !== expectedFirewall) {
     layer2Details.push(`Expected active ${expectedFirewall} egress control for ${target}`);
+  }
+  const pt5Gate = evaluatePt5(bundle.pt5, target);
+  const farSideDnsCheck = pt5Gate.checks.find((c) => c.id === "pt5.dns-far-side-zero-exfil");
+  if (farSideDnsCheck && !farSideDnsCheck.passed) {
+    layer2Details.push(farSideDnsCheck.detail ?? "Far-side DNS zero-exfiltration check failed");
   }
 
   const layer3Details: string[] = [];
