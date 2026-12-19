@@ -695,8 +695,8 @@ func TestPostgresRolledBackActivationPrewarmAndDrainSupersede(t *testing.T) {
 		"steps": []any{},
 	}))
 	check(db.Users.CreatePlacementReceipt(ctx, uid, rec{
-		"id": "lease-g3_g3_activation-failed", "kind": "activation-failed", "leaseId": "lease-g3", "generation": 3,
-		"gatewayId": id, "operationId": activateID, "retirementOperationId": nil, "recordedAt": 200,
+		"kind": "activation-failed", "leaseId": "lease-g3", "generation": 3,
+		"gatewayId": id, "operationId": activateID, "retirementOperationId": nil, "at": 200,
 	}))
 
 	heldSample := rec{
@@ -780,7 +780,24 @@ func TestPostgresRolledBackActivationPrewarmAndDrainSupersede(t *testing.T) {
 		check(d.operationTick(ctx))
 	}
 
-	// 1. An untouched pending background prewarm on a draining Shared source must be superseded cleanly.
+	// 1. An untouched pending background prewarm on a draining Shared source stays pending in prewarmGuest,
+	//    and is atomically superseded when enqueue-migration enqueues the owner's Shared drain.
+	const drainTarget = "shared-next"
+	check(db.Gateways.CreateRoot(ctx, rec{
+		"gatewayId": drainTarget, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture",
+		"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running",
+		"configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard",
+	}))
+	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
+		GatewayID: drainTarget, Release: 1, CreatedAt: 1, CreatedBy: "fixture",
+		Payload: payload3, PayloadHash: helm.CanonicalFingerprint(payload3),
+	}))
+	check(db.FleetRegistry.Create(ctx, rec{
+		"gatewayId": drainTarget, "runtime": "cluster", "createdAt": 1, "release": 1, "lifecycle": "serving",
+		"helm": rec{}, "lastError": rec{},
+		"heartbeat":  rec{"status": "ready", "lastHeartbeatAt": now},
+		"kubernetes": rec{"status": "ready", "observedAt": now, "totalPods": 1, "readyPods": 1},
+	}))
 	check(db.Journal.CreateOperation(ctx, rec{
 		"id": "prewarm-draining", "kind": "prewarm-gateway", "status": "pending",
 		"createdAt": 290, "createdBy": "fixture", "gatewayId": id, "inputUid": uid,
@@ -790,10 +807,17 @@ func TestPostgresRolledBackActivationPrewarmAndDrainSupersede(t *testing.T) {
 		},
 		"steps": []any{},
 	}))
-	tick("prewarm-draining")
-	if got := loadOp("prewarm-draining"); got.Status != "failed" || got.Output["prewarmState"] != "superseded" {
-		t.Fatalf("expected draining source to supersede pending prewarm, got status=%s output=%v err=%v", got.Status, got.Output, got.Error)
+	aRow, err := db.Gateways.GetAssignment(ctx, source, uid)
+	check(err)
+	drainMove := adminapi.SharedDrainMove(*aRow, drainTarget, 10)
+	drainMove.Pair = ""
+	if out, err := drainMove.Enqueue(ctx, db, now, false); err != nil || out["outcome"] != "created" {
+		t.Fatalf("expected Shared drain to supersede untouched pending prewarm, got out=%v err=%v", out, err)
 	}
+	if got := loadOp("prewarm-draining"); got.Status != "failed" || got.Output["prewarmState"] != "superseded" {
+		t.Fatalf("expected draining source enqueue to supersede pending prewarm, got status=%s output=%v err=%v", got.Status, got.Output, got.Error)
+	}
+	check(db.Journal.PatchOperation(ctx, drainMove.ID, rec{"status": "succeeded", "completedAt": now}, nil))
 
 	// 2. Flip Shared source to running and run prewarm #1 directly from FinishRollbackPark (stopReason="idle").
 	check(db.Gateways.PatchRoot(ctx, source, rec{"desiredStatus": "running"}, nil))
