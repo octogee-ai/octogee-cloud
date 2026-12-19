@@ -101,7 +101,12 @@ elif name == 'ssh':
     elif 'systemctl is-active' in command:
         states = ['active', 'failed' if case == 'inactive-unit' else 'active', 'active', 'active']
         if 'octo-gateway-agent.service' in command:
-            states.append('failed' if case == 'inactive-agent' else 'active')
+            marker = pathlib.Path(os.environ['ACCEPTANCE_MARKER'] + '.agent')
+            if case == 'openshell-starting' and not marker.exists():
+                marker.touch()
+                states.append('inactive')
+            else:
+                states.append('failed' if case in ('inactive-agent', 'openshell-agent-failed') else 'active')
         print(' '.join(states))
     elif 'systemctl show octo-home-disk.service' in command:
         if case == 'home-disk-unmounted': print('exit-code')
@@ -116,7 +121,7 @@ elif name == 'ssh':
             sys.exit(1)
         elif case == 'openshell-empty':
             pass
-        elif case in ('openshell-unready', 'openshell-ready'):
+        elif case in ('openshell-unready', 'openshell-ready', 'openshell-starting', 'openshell-agent-failed'):
             print('openshell 0.1.12')
         elif case == 'openshell-installed':
             print('openshell 0.1.11')
@@ -145,7 +150,7 @@ class ImageAcceptanceTests(unittest.TestCase):
             result = subprocess.run(
                 ['bash', str(Path(__file__).with_name('test.sh')), '--project', 'fixture', *(['--smoke'] if smoke else ['--stop-start']), '--zone', 'us-central1-a', '--fallback-zones', 'us-central1-b,us-central1-c'],
                 env={**os.environ, 'PATH': f'{root}:{os.environ["PATH"]}',
-                     'OCTOGEE_INSTALL_OPENSHELL': '1' if case in ('openshell-missing', 'openshell-ready', 'openshell-unready') else '0',
+                     'OCTOGEE_INSTALL_OPENSHELL': '1' if case in ('openshell-missing', 'openshell-ready', 'openshell-unready', 'openshell-starting', 'openshell-agent-failed') else '0',
                      'ACCEPTANCE_CASE': case, 'OCTOGEE_IMAGE_RUN_ID': '123-1' if ci else 'manual', 'ACCEPTANCE_MARKER': str(root / 'marker'),
                      'ACCEPTANCE_EXPECTED_ZONE': expected_zone, 'OCTOGEE_DESKTOP_REGISTRY': REGISTRY,
                      'OCTOGEE_DESKTOP_EDGE_IMAGE': f'{image_registry}/gateway-edge@sha256:' + 'b' * 64, 'OCTOGEE_DESKTOP_GATEWAY_IMAGE': f'{image_registry}/octogee-gateway-builder@sha256:' + 'a' * 64},
@@ -318,6 +323,13 @@ class ImageAcceptanceTests(unittest.TestCase):
                 result = self.run_acceptance(case, smoke=True)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(expected, result.stderr)
+
+    def test_openshell_waits_for_ordered_registration_agent(self):
+        result = self.run_acceptance('openshell-starting', smoke=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = self.run_acceptance('openshell-agent-failed', smoke=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('required units are not active', result.stderr)
 
     def test_openshell_opt_in_requires_pinned_service_and_workspace(self):
         for case in ('openshell-missing', 'openshell-unready', 'openshell-ready'):
