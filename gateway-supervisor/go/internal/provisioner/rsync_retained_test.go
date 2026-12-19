@@ -1282,3 +1282,126 @@ func TestRetainedBuilderRollbackSourceReceipt(t *testing.T) {
 		t.Fatalf("expected unreserved normal/held/held gate after rollback, got %+v", st)
 	}
 }
+
+func TestRetainedBuilderRollbackTargetCapture(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const migration = "mig-builder-activate-builder-g28"
+	rawRoot, err := os.MkdirTemp("/tmp", "held-tgt-")
+	check(err)
+	defer os.RemoveAll(rawRoot)
+	root, err := filepath.EvalSymlinks(rawRoot)
+	check(err)
+	write := func(base, rel, body string) {
+		t.Helper()
+		path := filepath.Join(base, rel)
+		check(os.MkdirAll(filepath.Dir(path), 0700))
+		check(os.WriteFile(path, []byte(body), 0600))
+	}
+
+	plan, _, _ := anchorTransferFixture(t)
+	m, _ := retainedBuilderTarget(t, root, 28, "lease-28", migration, plan.Anchors)
+	m.finalCandidate = &finalTransferCandidate{ops: plan.Ops}
+	check(os.MkdirAll(filepath.Join(root, "agents"), 0700))
+	write(root, "customers/alice/local", "retained-workspace")
+	write(root, "git-metadata/alice/head", "retained-git")
+
+	check(m.ReadinessGate.Hold())
+	_, err = m.ProcessGate.HoldPrelaunch("pod")
+	check(err)
+	_, err = m.ProcessGate.HydrateTarget("pod", surgeopenclaw.MigrationRequest{MigrationID: migration, Slug: "alice", TargetPodUID: "pod"})
+	check(err)
+
+	sock, err := net.Listen("unix", surgeopenclaw.SocketPath(root))
+	check(err)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var action surgeopenclaw.SupervisorRequest
+		if json.NewDecoder(r.Body).Decode(&action) != nil || action.Action != "unreserve" {
+			w.WriteHeader(400)
+			return
+		}
+		st, e := m.ProcessGate.UnreserveTarget("pod", surgeopenclaw.MigrationRequest{
+			MigrationID: action.MigrationID, Slug: action.Slug, TargetPodUID: action.TargetPodUID,
+		})
+		if e != nil {
+			w.WriteHeader(409)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(st)
+	})}
+	go server.Serve(sock)
+	defer server.Close()
+
+	preScope := transferScope{migration, "alice", "pre"}
+	preClaim, err := m.transferClaim(ctx, preScope, false)
+	check(err)
+	preSession := &rsyncImportSession{transferScope: preScope, stage: t.TempDir(), finalClaim: &preClaim}
+	write(preSession.stage, "customers/alice/local", "incoming")
+	write(preSession.stage, "git-metadata/alice/head", "incoming")
+	check(m.noteIncoming(ctx, preSession, "", nil, nil))
+	check(m.installReceived(ctx, preSession))
+
+	receiptFile := filepath.Join(root, ".octogee-migration-activation", "alice", "activation.json")
+	writeEnvelope := func(srcGW, srcPod, tgtGW, tgtPod, tgtUID string, includeTarget bool) {
+		t.Helper()
+		epoch := int64(2)
+		doc := map[string]any{
+			"sourceWorkspaceIdentities": sourcetransferstage.IdentityCustody{
+				MigrationID: migration,
+				UID:         "u-alice",
+				GatewayID:   srcGW,
+				PodUID:      srcPod,
+				Epoch:       &epoch,
+			},
+		}
+		if includeTarget {
+			doc["targetWorkspaceIdentities"] = sourcetransferstage.IdentityCustody{
+				MigrationID: migration,
+				UID:         tgtUID,
+				GatewayID:   tgtGW,
+				PodUID:      tgtPod,
+			}
+		}
+		body, e := json.Marshal(doc)
+		check(e)
+		check(os.MkdirAll(filepath.Dir(receiptFile), 0700))
+		check(os.WriteFile(receiptFile, body, 0600))
+	}
+
+	// Source-only receipt (no targetWorkspaceIdentities) for the active migration must refuse.
+	writeEnvelope("shared-1", "shared-pod", "", "", "", false)
+	if _, err := m.rollbackIncoming(ctx, "alice", migration); !errors.Is(err, errRefuseStage) {
+		t.Fatalf("expected rollbackIncoming to refuse source-only receipt without targetWorkspaceIdentities, got %v", err)
+	}
+
+	// Target-captured receipt pointing to a different target pod or owner UID must refuse.
+	writeEnvelope("shared-1", "shared-pod", "builder", "other-pod", "u1", true)
+	if _, err := m.rollbackIncoming(ctx, "alice", migration); !errors.Is(err, errRefuseStage) {
+		t.Fatalf("expected rollbackIncoming to refuse mismatched target pod receipt, got %v", err)
+	}
+	writeEnvelope("shared-1", "shared-pod", "builder", "pod", "u-other", true)
+	if _, err := m.rollbackIncoming(ctx, "alice", migration); !errors.Is(err, errRefuseStage) {
+		t.Fatalf("expected rollbackIncoming to refuse mismatched target owner receipt, got %v", err)
+	}
+
+	// Target-captured receipt written by CaptureSharedTarget for this target pod allows rollback and is retired.
+	writeEnvelope("shared-1", "shared-pod", "builder", "pod", "u1", true)
+	cancelled, err := m.rollbackIncoming(ctx, "alice", migration)
+	check(err)
+	if !cancelled {
+		t.Fatal("expected rollbackIncoming=true for uncommitted target-captured activation")
+	}
+	if _, err := os.Stat(receiptFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected target-captured activation.json to be retired on rollback, err=%v", err)
+	}
+	st, err := m.ProcessGate.Read()
+	check(err)
+	if st == nil || st.Role != "normal" || st.Mode != "held" || st.Phase != "held" || st.TerminalTarget == nil || st.TerminalTarget.MigrationID != migration {
+		t.Fatalf("expected unreserved normal/held/held gate after rollback, got %+v", st)
+	}
+}

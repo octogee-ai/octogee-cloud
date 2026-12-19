@@ -125,7 +125,15 @@ func (m *MigrationHTTPState) incomingCurrent(ctx context.Context, state incoming
 		return false, errRefuseStage
 	}
 	if src, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, slug); !errors.Is(err, os.ErrNotExist) {
-		if !l.Isolated || state.Retained == nil || err == nil && src.MigrationID == state.Migration {
+		targetCapture := err == nil &&
+			(src.GatewayID != m.GatewayID || src.PodUID != state.Pod) &&
+			src.MigrationID == state.Migration
+		if targetCapture {
+			target, tErr := sourcetransferstage.TargetReceipt(m.OpenClawDir, slug)
+			targetCapture = tErr == nil && target.MigrationID == state.Migration && target.GatewayID == m.GatewayID && target.PodUID == state.Pod && (state.Owner == "" || target.UID == state.Owner)
+		}
+		staleRetained := l.Isolated && state.Retained != nil && (err != nil || src.MigrationID != state.Migration)
+		if !targetCapture && !staleRetained {
 			m.syncFailure("rollback-source-receipt", errRefuseStage)
 			return false, errRefuseStage
 		}
@@ -317,6 +325,12 @@ func (m *MigrationHTTPState) rollbackIncoming(ctx context.Context, slug, migrati
 	}
 	if _, ok := state.Trees[filepath.Join("customers", slug)]; ok {
 		if err := os.Remove(filepath.Join(filepath.Dir(file), "pre.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			m.syncFailure("rollback-finalize", err)
+			return false, err
+		}
+	}
+	if target, tErr := sourcetransferstage.TargetReceipt(root, slug); tErr == nil && target.MigrationID == state.Migration && target.GatewayID == m.GatewayID && target.PodUID == state.Pod && (state.Owner == "" || target.UID == state.Owner) {
+		if err := sourcetransferstage.RetireTarget(root, slug, target); err != nil && !errors.Is(err, os.ErrNotExist) {
 			m.syncFailure("rollback-finalize", err)
 			return false, err
 		}
