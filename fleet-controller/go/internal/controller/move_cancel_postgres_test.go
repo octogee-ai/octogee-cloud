@@ -948,8 +948,10 @@ func TestPostgresCancelUncommittedFinalHeldRetainedVMAndPark(t *testing.T) {
 	}
 
 	// 5. Tick 1 of rollback:unmount-target unreserves held target (/unmount), resumes Shared source, and hits transient 503 on schedule restore.
+	// Also verify rollback proceeds even when source and target report different OpenClaw runtime builds (e.g. target rolled onto a newer release).
 	// Tick 2 exercises ReadUnreservedHeldOwnerHealth on the already-unreserved target (terminalTarget.processHeld=true, completionStarted=false)
 	// and completes schedule restore + assignment serving + migration fence clear!
+	check(db.FleetRegistry.Patch(ctx, source, rec{"openclawHealthyBuild": strings.Repeat("b", 40)}, nil))
 	now += 10
 	refreshHeartbeats()
 	if err := d.operationTick(ctx); err == nil {
