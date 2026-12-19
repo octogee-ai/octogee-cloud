@@ -144,8 +144,7 @@ func parkedActivationTarget(ctx context.Context, db *platformstate.Store, root p
 		return "", false, err
 	}
 	from := textField(op.Input, "fromGatewayId")
-	if op.Kind != "migrate-user" || op.Status != "running" || !isParked(*op) ||
-		op.StartedAt == nil || *op.StartedAt <= 0 || number(op.StallPark["claimStartedAt"]) != *op.StartedAt ||
+	if op.Kind != "migrate-user" || op.Status != "running" || !hasClaimStallPark(*op) ||
 		op.CancellationRequestedAt != nil || op.SupersededBy != nil || op.CutoverCommittedAt != nil ||
 		textField(op.Input, "uid") != u.UID || textField(op.Input, "userSlug") != *root.BuilderSlug ||
 		textField(op.Input, "toGatewayId") != root.GatewayID || from == "" || from == root.GatewayID ||
@@ -266,6 +265,18 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 			ready = true
 		}
 		if !ready {
+			if parkedMig != "" && now-number(rt.VMImages["observedAt"]) > 180000 {
+				if updater, ok := d.vm.(guestUpdater); ok {
+					observed, err := operateVM(ctx, d.vm, root, *rt, "observe", nil)
+					if err != nil {
+						return err
+					}
+					desired, _ := adminapi.GuestImageRefs(rel.Payload)
+					if desired != "" && surge.ImmutableImage(observed.Metadata["gateway-image"]) != desired {
+						return updater.PublishGuestImage(ctx, *observed, id, *root.OwnerUID, desired)
+					}
+				}
+			}
 			return errors.New("waiting for installed guest release")
 		}
 	}

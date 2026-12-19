@@ -110,9 +110,23 @@ func isParked(op platformstate.OperationRecord) bool {
 	return op.StallPark != nil && op.StallPark["resumedAt"] == nil
 }
 
+func hasClaimStallPark(op platformstate.OperationRecord) bool {
+	if op.StallPark == nil || op.StartedAt == nil || *op.StartedAt <= 0 {
+		return false
+	}
+	claimAt := number(op.StallPark["claimStartedAt"])
+	parkedAt := number(op.StallPark["parkedAt"])
+	if claimAt != *op.StartedAt || parkedAt < claimAt {
+		return false
+	}
+	if op.StallPark["resumedAt"] == nil {
+		return true
+	}
+	return number(op.StallPark["resumedAt"]) >= parkedAt
+}
+
 func parkedIsolatedTargetMove(op platformstate.OperationRecord) string {
-	if !isParked(op) || op.Kind != "migrate-user" || op.Status != "running" ||
-		op.StartedAt == nil || *op.StartedAt <= 0 || number(op.StallPark["claimStartedAt"]) != *op.StartedAt ||
+	if !hasClaimStallPark(op) || op.Kind != "migrate-user" || op.Status != "running" ||
 		op.CancellationRequestedAt != nil || op.SupersededBy != nil || op.CutoverCommittedAt != nil {
 		return ""
 	}
@@ -286,6 +300,15 @@ func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets m
 			suspensions[uid] = op
 		}
 	}
+	activeIsolatedRollouts := make(map[string]bool)
+	for _, op := range ops {
+		gw := textField(op.Input, "gatewayId")
+		if op.Kind == "rollout" && (op.Status == "pending" || op.Status == "running") &&
+			op.CancellationRequestedAt == nil && gw != "" && !strings.HasPrefix(gw, "shared-") &&
+			(op.GatewayID == nil || *op.GatewayID == gw) {
+			activeIsolatedRollouts["g:"+gw] = true
+		}
+	}
 	exclusiveBusy := map[string]bool{}
 	exclusiveHolders := map[string]int{}
 	parkedTargetHolders := map[string]int{}
@@ -353,12 +376,14 @@ func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets m
 		keys := resources(op)
 		blocked := isBlocked(op, keys)
 		parked := isParked(op)
+		stalledTarget := parkedIsolatedTargetMove(op)
+		yieldToRollout := !parked && stalledTarget != "" && activeIsolatedRollouts[stalledTarget]
 		reserved := false
 		if op.Status == "running" || parked {
-			reserve(op, keys, parked)
+			reserve(op, keys, parked || yieldToRollout)
 			reserved = true
 		}
-		if parked || blocked || op.CancellationRequestedAt != nil || op.Status != "running" && op.Status != "pending" {
+		if parked || yieldToRollout || blocked || op.CancellationRequestedAt != nil || op.Status != "running" && op.Status != "pending" {
 			continue
 		}
 		if op.NextAttemptAt != nil && *op.NextAttemptAt > now {
@@ -648,15 +673,15 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 				return d.store.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "completedAt": d.now().UnixMilli(), "error": "retained guest activation failed"}, opFence(op))
 			}
 		}
-		if op.Status == "pending" && (op.Input["source"] == "operator-isolated-gateway" || op.Input["source"] == "builder-activation-lease") {
+		if (op.Status == "pending" || hasClaimStallPark(op)) && (op.Input["source"] == "operator-isolated-gateway" || op.Input["source"] == "builder-activation-lease") {
 			root, err := d.store.Gateways.GetRoot(ctx, textField(op.Input, "toGatewayId"))
 			if err != nil {
 				return err
 			}
-			if root != nil && root.DesiredStatus == "paused" && originalMoveTarget(root, op) {
+			if op.Status == "pending" && root != nil && root.DesiredStatus == "paused" && originalMoveTarget(root, op) {
 				return nil
 			}
-			if root != nil && root.GatewayClass == "isolated" && root.DesiredStatus == "running" && root.RetirementClaim == nil && (root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease) {
+			if op.CutoverCommittedAt == nil && root != nil && root.GatewayClass == "isolated" && root.DesiredStatus == "running" && root.RetirementClaim == nil && (root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease) {
 				return nil
 			}
 		}
@@ -818,6 +843,33 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 			change["error"] = result.failure
 		} else {
 			change["output"] = result.output
+			if op.Kind == "rollout" {
+				root, err := tx.Gateways.GetRoot(ctx, id)
+				if err != nil {
+					return err
+				}
+				if root != nil && root.GatewayClass == "isolated" && value(root.OwnerUID) != "" {
+					owner, err := tx.Users.Get(ctx, *root.OwnerUID)
+					if err != nil {
+						return err
+					}
+					migID, ok, err := parkedActivationTarget(ctx, tx, *root, owner)
+					if err != nil {
+						return err
+					}
+					if ok {
+						moveOp, err := tx.Journal.GetOperation(ctx, strings.TrimPrefix(migID, "mig-"))
+						if err != nil {
+							return err
+						}
+						if moveOp != nil && !isParked(*moveOp) && hasClaimStallPark(*moveOp) && moveOp.NextAttemptAt != nil && *moveOp.NextAttemptAt > now {
+							if err := tx.Journal.PatchOperation(ctx, moveOp.ID, map[string]any{"nextAttemptAt": now}, opFence(*moveOp)); err != nil {
+								return err
+							}
+						}
+					}
+				}
+			}
 		}
 		return tx.Journal.PatchOperation(ctx, op.ID, change, opFence(op))
 	})

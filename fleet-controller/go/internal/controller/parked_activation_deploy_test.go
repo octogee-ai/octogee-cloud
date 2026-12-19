@@ -103,15 +103,33 @@ func TestSelectOperationsAllowsTargetRolloutForStallParkedIsolatedMove(t *testin
 		t.Fatalf("expected running targetRollout to remain runnable, got %+v", selected)
 	}
 
-	// When the move is resumed (no longer stall-parked), target rollouts must be blocked.
-	activeMove := parkedMove
-	activeMove.StallPark = map[string]any{"parkedAt": int64(150), "claimStartedAt": started, "resumedAt": int64(320)}
-	activeMove.Output = map[string]any{"sharedMoveVersion": "1"}
+	// When the previously stall-parked move is resumed, it yields to an active target rollout
+	// so an operator can deploy a fix without waiting 30m for re-park, then runs once settled.
+	resumedStalledMove := parkedMove
+	resumedStalledMove.StallPark = map[string]any{"parkedAt": int64(150), "claimStartedAt": started, "resumedAt": int64(320)}
+	resumedStalledMove.Output = map[string]any{"sharedMoveVersion": "1"}
 	selected = selectWithTargets([]platformstate.OperationRecord{
-		activeMove, targetRollout,
+		resumedStalledMove, targetRollout, secondTargetRollout, sourceRollout, userErase,
 	}, 330, nil)
-	if len(selected) != 1 || selected[0].ID != activeMove.ID {
-		t.Fatalf("expected active move to block targetRollout, got %+v", selected)
+	if len(selected) != 1 || selected[0].ID != targetRollout.ID {
+		t.Fatalf("expected resumed stall-parked move to yield to targetRollout, got %+v", selected)
+	}
+	selected = selectWithTargets([]platformstate.OperationRecord{
+		resumedStalledMove, sourceRollout, userErase,
+	}, 330, nil)
+	if len(selected) != 1 || selected[0].ID != resumedStalledMove.ID {
+		t.Fatalf("expected resumed stall-parked move to run once no targetRollout is active, got %+v", selected)
+	}
+
+	// An ordinary running move that has never stall-parked must still block targetRollout.
+	neverParkedMove := parkedMove
+	neverParkedMove.StallPark = nil
+	neverParkedMove.Output = map[string]any{"sharedMoveVersion": "1"}
+	selected = selectWithTargets([]platformstate.OperationRecord{
+		neverParkedMove, targetRollout,
+	}, 330, nil)
+	if len(selected) != 1 || selected[0].ID != neverParkedMove.ID {
+		t.Fatalf("expected never-parked active move to block targetRollout, got %+v", selected)
 	}
 }
 
@@ -770,6 +788,10 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 	rt, err = db.FleetRegistry.Get(ctx, id)
 	check(err)
 	check(d.observeVM(ctx, *root, rt))
+	// Before operationTick settles rollout2, resume-parked must still refuse so rollout2 isn't starved.
+	if rCode, _ := resumeParked("resume-early-2"); rCode != 409 {
+		t.Fatalf("expected 409 while rollout2 operation is still running, got %d", rCode)
+	}
 	check(d.operationTick(ctx))
 	roll2, err = db.Journal.GetOperation(ctx, rollout2ID)
 	check(err)
@@ -777,9 +799,25 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 		t.Fatalf("expected rollout2 succeeded, got %+v", roll2)
 	}
 
-	// 4. Deploy release 3 and exercise held-prelaunch convergence (booting + hydrated + UnavailableBootSample),
-	// leaving the target VM in held-prelaunch activating mode just like LIVE TEST when resume-parked is called.
-	now += 20
+	// 4. Resume moveID on release 2, then simulate octo-gateway-agent crash-looping on release 2
+	// so rt.VMImages["observedAt"] goes stale (>180_000ms) while moveID is unparked (waitingOn == nil, resumedAt >= parkedAt).
+	now += 10
+	if rCode, body := resumeParked("resume-after-r2"); rCode != 202 {
+		t.Fatalf("expected 202 from resume-parked after rollout2, got %d: %s", rCode, body)
+	}
+	now += 240_000
+	if err := d.operationTick(ctx); err == nil {
+		t.Fatal("expected stale vmImages tick to return transient guest not current error")
+	}
+	stalledResumedOp, err := db.Journal.GetOperation(ctx, moveID)
+	check(err)
+	if isParked(*stalledResumedOp) || stalledResumedOp.WaitingOn != nil ||
+		stalledResumedOp.NextAttemptAt == nil || *stalledResumedOp.NextAttemptAt <= now {
+		t.Fatalf("expected unparked move in retry backoff after stale vmImages, got waitingOn=%v nextAttemptAt=%v stallPark=%v", stalledResumedOp.WaitingOn, stalledResumedOp.NextAttemptAt, stalledResumedOp.StallPark)
+	}
+
+	// Deploy release 3 while moveID is operator-resumed (not parked) and rt.VMImages["observedAt"] is stale (>180s).
+	now += 10
 	code, rollout3ID := deploy(buildSHA3, "deploy-r3")
 	if code != 202 || rollout3ID == "" {
 		t.Fatalf("expected 202 from deploy release 3, got %d op=%q", code, rollout3ID)
@@ -788,9 +826,35 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 	check(err)
 	rt, err = db.FleetRegistry.Get(ctx, id)
 	check(err)
+	// Tick 1 stages the release 3 VM runtime bundle and claims rollout3 while moveID yields.
 	check(d.observeVM(ctx, *root, rt))
+	if guest.state.Metadata["gateway-image"] != "registry/octogee-gateway-builder@"+digest2 {
+		t.Fatalf("expected staging tick to write bundle before publishing metadata, got %q", guest.state.Metadata["gateway-image"])
+	}
 	check(d.operationTick(ctx))
+	roll3, err := db.Journal.GetOperation(ctx, rollout3ID)
+	check(err)
+	if roll3.Status != "running" {
+		t.Fatalf("expected rollout3 claimed while resumed move yields, got %+v", roll3)
+	}
 
+	// Tick 2 sees staged release 3 bundle + !ready + stale vmImages (>180s) and calls PublishGuestImage
+	// BEFORE ready so the host octo-gateway-agent wrapper pulls release 3 and revives.
+	now += 5
+	rt, err = db.FleetRegistry.Get(ctx, id)
+	check(err)
+	check(d.observeVM(ctx, *root, rt))
+	if guest.state.Metadata["gateway-image"] != "registry/octogee-gateway-builder@"+digest3 {
+		t.Fatalf("expected PublishGuestImage to unstick stale agent with release 3 metadata, got %q", guest.state.Metadata["gateway-image"])
+	}
+	root, err = db.Gateways.GetRoot(ctx, id)
+	check(err)
+	if root.LiveRelease == nil || *root.LiveRelease != 2 {
+		t.Fatalf("expected liveRelease to remain 2 until revived agent reports release 3 vmImages, got %v", root.LiveRelease)
+	}
+
+	// Revived agent pulls release 3 (via /octogee/scripts/node_modules/.bin/tsx shim) and reports fresh
+	// held-prelaunch vmImages + heartbeat + UnavailableBootSample.
 	now += 20
 	heldSample3 := rec{
 		"instanceId": "123", "observedAt": now, "retainedPoints": 1, "ready": false,
@@ -815,39 +879,21 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 	rt, err = db.FleetRegistry.Get(ctx, id)
 	check(err)
 	check(d.observeVM(ctx, *root, rt))
-	if guest.state.Metadata["gateway-image"] != "registry/octogee-gateway-builder@"+digest3 {
-		t.Fatalf("expected gateway-image metadata published for release 3, got %q", guest.state.Metadata["gateway-image"])
-	}
-	now += 5
-	rt, err = db.FleetRegistry.Get(ctx, id)
-	check(err)
-	check(d.observeVM(ctx, *root, rt))
 	root, err = db.Gateways.GetRoot(ctx, id)
 	check(err)
 	if root.LiveRelease == nil || *root.LiveRelease != 3 {
-		t.Fatalf("expected liveRelease=3 after held convergence, got %v", root.LiveRelease)
-	}
-	// Before operationTick settles rollout3, resume-parked must still refuse so rollout3 isn't starved.
-	if rCode, _ := resumeParked("resume-early-2"); rCode != 409 {
-		t.Fatalf("expected 409 while rollout3 operation is still running, got %d", rCode)
+		t.Fatalf("expected liveRelease=3 after revived held convergence, got %v", root.LiveRelease)
 	}
 	check(d.operationTick(ctx))
-	roll3, err := db.Journal.GetOperation(ctx, rollout3ID)
+	roll3, err = db.Journal.GetOperation(ctx, rollout3ID)
 	check(err)
 	if roll3.Status != "succeeded" {
 		t.Fatalf("expected rollout3 succeeded on held guest, got %+v", roll3)
 	}
 
-	// 5. Resume the stall-parked builder-activate operation on upgraded release 3 (while source is still on release 1!)
-	// and drive d.operationTick end-to-end through rebind -> final-sync-state -> cutover -> resume -> restore-schedules -> unmount-source -> succeeded.
+	// 5. Completing rollout3 immediately woke moveID's NextAttemptAt (no extra resume-parked or 8m wait needed!).
+	// Drive d.operationTick end-to-end through rebind (1 -> 2 -> 3) -> final-sync-state -> cutover -> resume -> restore-schedules -> unmount-source -> succeeded.
 	failFinalImport = false
-	now += 10
-	if rCode, body := resumeParked("resume-now"); rCode != 202 {
-		t.Fatalf("expected 202 from resume-parked after rollout completion, got %d: %s", rCode, body)
-	}
-
-	// First tick performs rebind, final-sync-state, cutover, and target resume, then hits our transient
-	// 503 on restore-schedules so the next tick exercises post-cutover d.sharedMove with measured=false.
 	now += 10
 	_ = d.operationTick(ctx)
 	midOp, err := db.Journal.GetOperation(ctx, moveID)
