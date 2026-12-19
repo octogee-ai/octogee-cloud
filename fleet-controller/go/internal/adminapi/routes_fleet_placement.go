@@ -1,6 +1,7 @@
 package adminapi
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"net/http"
@@ -563,6 +564,37 @@ func handleGetOperation(deps *ServerDeps) http.HandlerFunc {
 	}
 }
 
+func checkParkedMoveTargetSettled(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord) error {
+	if op.Kind != "migrate-user" {
+		return nil
+	}
+	to := asString(op.Input["toGatewayId"])
+	if to == "" || strings.HasPrefix(to, "shared-") {
+		return nil
+	}
+	target, err := tx.Gateways.GetRoot(ctx, to)
+	if err != nil || target == nil || target.GatewayClass != "isolated" {
+		return err
+	}
+	refuse := &HTTPRefusalError{
+		Status: http.StatusConflict,
+		Body:   map[string]any{"error": "target gateway rollout is still in progress", "gatewayId": to},
+	}
+	if target.LiveRelease == nil || *target.LiveRelease != target.DesiredRelease {
+		return refuse
+	}
+	rollouts, err := tx.Journal.ListOperationsByKind(ctx, "rollout", "pending", "running")
+	if err != nil {
+		return err
+	}
+	for _, r := range rollouts {
+		if ptrStringValue(r.GatewayID) == to || asString(r.Input["gatewayId"]) == to {
+			return refuse
+		}
+	}
+	return nil
+}
+
 func handleResumeParkedOperation(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -591,6 +623,12 @@ func handleResumeParkedOperation(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "operation is not parked"})
 			return
 		}
+		if err := checkParkedMoveTargetSettled(ctx, deps.Store, *op); err != nil {
+			if !RespondAuditOrRefusalError(w, err) {
+				writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
+			}
+			return
+		}
 		parkedAt, _ := parseJSONNumberInt64(op.StallPark["parkedAt"])
 		actorUID := "unknown"
 		if actor, ok := ActorFromRequest(r); ok && actor.UID != "" {
@@ -609,12 +647,18 @@ func handleResumeParkedOperation(deps *ServerDeps) http.HandlerFunc {
 			atMs := deps.Now().UnixMilli()
 			nextPark := maps.Clone(op.StallPark)
 			nextPark["resumedAt"], nextPark["resumedBy"], nextPark["resumeReason"], nextPark["resumeAuditId"] = atMs, actorUID, reason, claim.AuditID
-			if pErr := deps.Store.Journal.PatchOperation(ctx, id, map[string]any{
-				"stallPark": nextPark, "waitingOn": platformstate.Clear,
-				"nextAttemptAt":  atMs,
-				"lastProgressAt": atMs,
-			}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{op.Status}, HasStartedAt: true, StartedAt: op.StartedAt}); pErr != nil {
-				return nil, MutationClassification{Outcome: "failed", Error: pErr.Error()}, pErr
+			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.resume-parked"}, func(tx *platformstate.Store) error {
+				if err := checkParkedMoveTargetSettled(ctx, tx, *op); err != nil {
+					return err
+				}
+				return tx.Journal.PatchOperation(ctx, id, map[string]any{
+					"stallPark": nextPark, "waitingOn": platformstate.Clear,
+					"nextAttemptAt":  atMs,
+					"lastProgressAt": atMs,
+				}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{op.Status}, HasStartedAt: true, StartedAt: op.StartedAt})
+			})
+			if txErr != nil {
+				return nil, MutationClassification{Outcome: "failed", Error: txErr.Error()}, txErr
 			}
 			return map[string]any{"operationId": id, "park": nextPark}, MutationClassification{Outcome: "completed"}, nil
 		})
