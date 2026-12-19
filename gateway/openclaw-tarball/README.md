@@ -412,7 +412,10 @@ The [first image build](https://console.cloud.google.com/cloud-build/builds;regi
 passed Shared and isolated runtime checks. Retained Builder prelaunch failed
 because the fixture wrote an incomplete claim to the retired dotfile. It now
 writes the Go supervisor’s versioned `builder-claim.json` and polls `status`.
-The cloud PR records the image rerun against the commit containing these notes.
+The [second attempt](https://console.cloud.google.com/cloud-build/builds;region=us-central1/1edcdb78-d516-4c31-bdd5-d97e649df847?project=octogee)
+reached startup but the mock broker returned an empty boot claim. The fixture
+now returns the normal JSON start action and requires the supervisor’s healthy
+report before accepting readiness. The cloud PR records the final image run.
 
 ### December 18 refresh
 

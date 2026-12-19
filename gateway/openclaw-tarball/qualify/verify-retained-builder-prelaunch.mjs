@@ -45,6 +45,8 @@ function postGateState(socketPath) {
 }
 
 let supervisor;
+let bootClaimed = false;
+let bootHealthy = false;
 const brokerServer = createServer((req, res) => {
   res.setHeader("content-type", "application/json");
   if (req.url === "/internal/fleet/builder-identity") {
@@ -61,8 +63,17 @@ const brokerServer = createServer((req, res) => {
     }));
     return;
   }
-  res.statusCode = 204;
-  res.end();
+  if (req.url === "/internal/fleet/openclaw-boot/claim") {
+    bootClaimed = true;
+    res.end(JSON.stringify({ action: "start" }));
+    return;
+  }
+  if (req.url === "/internal/fleet/openclaw-boot/healthy" && bootClaimed) {
+    bootHealthy = true;
+    res.writeHead(204).end();
+    return;
+  }
+  res.writeHead(400).end();
 });
 
 try {
@@ -128,6 +139,7 @@ try {
     assert.ok(Date.now() < deadline, "OpenClaw did not become healthy in retained Builder prelaunch");
     await delay(500);
   }
+  assert.ok(bootHealthy, "Supervisor must claim the boot and report healthy before running");
   const readiness = JSON.parse(await readFile(join(stateDir, ".surge-handoff-ready.json"), "utf8"));
   assert.equal(readiness.targetPodUid, podUid);
   const runtime = JSON.parse(await readFile(configPath, "utf8"));
