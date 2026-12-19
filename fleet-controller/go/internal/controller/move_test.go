@@ -947,6 +947,8 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			testPlacementVerb(t, db, uid, "placement-migrations", fmt.Sprintf(`{"operationId":%q,"slug":%q,"fromGatewayId":%q,"toGatewayId":%q,"expectedTargetUsersAtMost":0,"source":"builder-activation-lease"}`, id, slug, from, to))
 			sm.Source, sm.Target = sm.Target, sm.Source
 			sm.Source.Ready = true
+			testRolledBackStarterRetry(t, db, sm, load)
+			sends = map[string]int{}
 			// Exercise the production store-authority checks on both sides of the
 			// source flush. Neither can require the later target verification.
 			probe := deploymentReconciler{store: db, now: sm.Worker.Now, env: map[string]string{

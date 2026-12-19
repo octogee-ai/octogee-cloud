@@ -133,3 +133,22 @@ func CheckExcludedActivation(ctx context.Context, tx *platformstate.Store, r pla
 	}
 	return VerifyBuilderDelivery(ctx, tx, op, in, retirementText(r.EphemeralWriter, "podUid"))
 }
+
+// VerifyDisklessReturnRollback proves the exact pre-flush rollback for which
+// the operator may retry. The source must still be the writer that resumed.
+func VerifyDisklessReturnRollback(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, op *platformstate.OperationRecord, uid, slug string) error {
+	if op == nil || !diskless(root) || !claimedWriter(root) || !matchesDisklessPin(root, op.Output["disklessWriter"]) ||
+		op.Output["sourcePodUid"] != root.EphemeralWriter["podUid"] || op.Output["returnInstance"] != nil ||
+		op.CancelledByDeletionID != nil || op.RestoreRuntimeRecovery != nil || op.SourceRecoveryRequestedAt != nil ||
+		op.SourceRecoveryRequestedBy != nil || len(op.NativeReturnSourceRecoveryReceipts) != 0 ||
+		op.Attempts != nil && *op.Attempts != 0 || op.SourceRecoverySupersededBy != nil || op.StallPark != nil || op.ForceDrainRequest != nil || op.LastResumedAt != nil ||
+		len(op.AttemptHistory) != 0 || len(op.Steps) != 6 || op.FirstStartedAt == nil || op.StartedAt == nil || *op.StartedAt != *op.FirstStartedAt {
+		return errDisklessWriter
+	}
+	in := HandoffRequest{OperationID: op.ID, MigrationID: "mig-" + op.ID, UID: uid, Slug: slug,
+		From: root.GatewayID, To: retirementText(op.Input, "toGatewayId"), ClaimStartedAt: *op.StartedAt}
+	if !releasedRollback(op, in, "builder-activation-lease") || !earlyRollbackSteps(op) {
+		return errors.New("diskless return rollback not proven")
+	}
+	return verifyRollbackTransfers(ctx, tx, op, in)
+}

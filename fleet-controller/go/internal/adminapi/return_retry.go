@@ -1,11 +1,13 @@
 package adminapi
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
 func beforeQuiesce(op *platformstate.OperationRecord) bool {
@@ -41,6 +43,16 @@ func rearmableReturn(op *platformstate.OperationRecord, uid, from string) bool {
 	to := asString(op.Input["toGatewayId"])
 	return ptrStringValue(op.Origin) == "automatic" && ptrStringValue(op.CreatedBy) == "glm-controller-placement-policy" && ptrStringValue(op.InputUID) == uid && to != "" && to != from && ptrStringValue(op.GatewayID) == to && op.Input["uid"] == uid && op.Input["fromGatewayId"] == from && op.Input["source"] == "builder-activation-lease" && (*op.RolledBack || beforeQuiesce(op))
 }
+
+// A rollback restores the original serving assignment. Check that it still
+// belongs to this lease both at operator request and at placement admission.
+func verifiedReturnRollback(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, u *platformstate.PlatformUserRecord, a *platformstate.GatewayAssignment, op *platformstate.OperationRecord) bool {
+	epoch, ok := parseJSONNumberInt64(u.ActivationLease["sourceAssignmentEpoch"])
+	return ok && epoch >= 0 && epoch == int64(a.Epoch)-1 && root.RetirementClaim == nil &&
+		ptrStringValue(a.UpdatedByOperationID) == op.ID && a.SharedSurgeForwardRecovery == nil &&
+		migration.VerifyDisklessReturnRollback(ctx, tx, *root, op, u.UID, a.Slug) == nil
+}
+
 func handleReturnRetry(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		actor, ok := ActorFromRequest(r)
@@ -92,6 +104,11 @@ func handleReturnRetry(deps *ServerDeps) http.HandlerFunc {
 				}
 				if root == nil || root.GatewayClass != "isolated" || root.RetirementClaim != nil || ptrStringValue(root.OwnerUID) != uid || root.Allocation == nil || root.Allocation.Kind != "disposable-builder" || root.Allocation.ClaimedByUID != uid || root.Allocation.LeaseID != lease["leaseId"] || int64(root.Allocation.Generation) != gen || a == nil || a.State != "serving" || a.Slug != ptrStringValue(u.Slug) || !rearmableReturn(op, uid, from) {
 					return conflict("User return no longer matches its original lease")
+				}
+				if root.Allocation.EphemeralHomeGiB != nil && op.StartedAt != nil {
+					if !verifiedReturnRollback(ctx, tx, root, u, a, op) {
+						return conflict("Diskless return has no verified pre-flush rollback")
+					}
 				}
 				if dry {
 					return nil
