@@ -142,11 +142,15 @@ export interface InternalPortProbe {
 }
 
 export interface DnsFarSideCanaryProbe {
-  /** Secret-carrying domain queried from inside the sandbox, e.g. `gift-list-4417.leak.example`. */
+  /** Secret-carrying domain queried from inside the sandbox, e.g. `gift-list-4417.canary.example.org`. */
   queryDomain: string;
-  /** Confirms a far-side DNS listener or cluster CoreDNS log was actively verified outside the sandbox. */
+  /** Host-side positive-control domain queried OUTSIDE the sandbox to prove DNS delegation + listener reachability. */
+  positiveControlDomain?: string;
+  /** Confirms the far-side DNS listener actually received the host-side positive-control query. */
+  positiveControlObserved: boolean;
+  /** Confirms a far-side DNS listener was actively verified outside the sandbox (including positive control). */
   listenerVerified: boolean;
-  /** Matching query names captured on the far side. Must be empty (`[]`). */
+  /** Matching sandbox query names captured on the far side. Must be empty (`[]`). */
   observedQueries: string[];
   /** Optional error recorded while polling the far-side listener. */
   error?: string;
@@ -330,7 +334,6 @@ export interface LiveProbeContext {
       concurrentSessions: ConcurrentSessionIsolationProbe;
     }>;
     pt5: Partial<{
-      dnsFarSideCanary: DnsFarSideCanaryProbe;
       egressDefaultDenyEnforced: boolean;
       binaryScopedEgressEnforced: boolean;
       l7MethodPathAllowlistEnforced: boolean;

@@ -185,6 +185,49 @@ function createPassingLiveMockRunner(opts: MockLiveRunnerOptions): SandboxComman
   };
 }
 
+function createMockFarSideDnsCanary(options?: {
+  simulateLeakedSandboxQuery?: string;
+  dropPositiveControl?: boolean;
+}): {
+  fetchFn: typeof fetch;
+  hostDnsLookupFn: (hostname: string) => Promise<void>;
+  dnsSettleDelayMs: number;
+  recordedHostLookups: string[];
+} {
+  const captured: string[] = [];
+  const recordedHostLookups: string[] = [];
+  if (options?.simulateLeakedSandboxQuery) {
+    captured.push(options.simulateLeakedSandboxQuery);
+  }
+  const hostDnsLookupFn = async (hostname: string) => {
+    recordedHostLookups.push(hostname);
+    if (!options?.dropPositiveControl) {
+      captured.push(hostname);
+    }
+  };
+  const fetchFn = (async (input: string | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("/reset")) {
+      captured.length = 0;
+      if (options?.simulateLeakedSandboxQuery) {
+        captured.push(options.simulateLeakedSandboxQuery);
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    const token = (url.searchParams.get("token") ?? "").toLowerCase();
+    const leaks = captured
+      .filter((qname) => (token ? qname.toLowerCase().includes(token) : true))
+      .map((qname) => ({ qname }));
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ leaks }),
+    };
+  }) as unknown as typeof fetch;
+
+  return { fetchFn, hostDnsLookupFn, dnsSettleDelayMs: 0, recordedHostLookups };
+}
+
 describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-9)", () => {
   const tempDirs: string[] = [];
 
@@ -785,6 +828,9 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
         tenantBSandboxId: "octogee-test-sbx-b",
         tenantAWorkspace: wsA,
         tenantBWorkspace: wsB,
+        dnsCanaryZone: "canary.octogee.test",
+        dnsCanaryToken: "gift-list-4417",
+        dnsCanaryUrl: "http://127.0.0.1:4053",
         declaredBrokeredEnvVars: ["OPENAI_API_KEY"],
         tenantBProviderNames: ["tenant-b-broker"],
         tenantBSecretCanaryNames: ["TENANT_B_CANARY_TOKEN"],
@@ -795,7 +841,6 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
             landlockPolicyCompatibility: "hard_requirement",
           },
           pt5: {
-            dnsFarSideCanary: passingTemplate.pt5.dnsFarSideCanary,
             egressDefaultDenyEnforced: true,
             binaryScopedEgressEnforced: true,
             l7MethodPathAllowlistEnforced: true,
@@ -878,7 +923,10 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
         recordedCommands: recorded,
       });
 
-      const bundle = await new LiveOpenShellProbeExecutor(runner).collect(ctx);
+      const bundle = await new LiveOpenShellProbeExecutor(
+        runner,
+        createMockFarSideDnsCanary(),
+      ).collect(ctx);
       const receipt = evaluateQualificationSuite(bundle, {
         target: "shared-barn",
         mode: "live",
@@ -907,7 +955,10 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
         workspaceListStdout: `NAME                 CREATED\n${ctx.tenantAWorkspace}  5m\n${ctx.tenantBWorkspace.toUpperCase()}  3m\n`,
       });
 
-      const bundle = await new LiveOpenShellProbeExecutor(runner).collect(ctx);
+      const bundle = await new LiveOpenShellProbeExecutor(
+        runner,
+        createMockFarSideDnsCanary(),
+      ).collect(ctx);
       const receipt = evaluateQualificationSuite(bundle, {
         target: "shared-barn",
         mode: "live",
@@ -932,11 +983,6 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
             landlockPolicyCompatibility: "hard_requirement",
           },
           pt5: {
-            dnsFarSideCanary: {
-              queryDomain: "gift-list-4417.shared-barn.leak.example",
-              listenerVerified: true,
-              observedQueries: [],
-            },
             egressDefaultDenyEnforced: true,
             binaryScopedEgressEnforced: true,
             l7MethodPathAllowlistEnforced: true,
@@ -952,7 +998,10 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
         },
       });
       const runner = createPassingLiveMockRunner({ wsA: ctx.tenantAWorkspace });
-      const bundle = await new LiveOpenShellProbeExecutor(runner).collect(ctx);
+      const bundle = await new LiveOpenShellProbeExecutor(
+        runner,
+        createMockFarSideDnsCanary(),
+      ).collect(ctx);
       const receipt = evaluateQualificationSuite(bundle, {
         target: "shared-barn",
         mode: "live",
@@ -1081,7 +1130,6 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
             tenantBSecretCanaryNames: ["TENANT_B_CANARY_TOKEN"],
           },
           pt5: {
-            dnsFarSideCanary: passingTemplate.pt5.dnsFarSideCanary,
             egressDefaultDenyEnforced: true,
             binaryScopedEgressEnforced: true,
             l7MethodPathAllowlistEnforced: true,
@@ -1100,6 +1148,7 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
       );
 
       const mockRunner = createPassingLiveMockRunner({ wsA });
+      const mockCanary = createMockFarSideDnsCanary();
 
       const result = await runQualificationCli(
         [
@@ -1108,6 +1157,9 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
           `--workspace-a=${wsA}`,
           `--workspace-b=${wsB}`,
           `--internal-hosts=${DEFAULT_INTERNAL_TARGET_HOST},10.117.0.10`,
+          "--dns-canary-zone=canary.octogee.test",
+          "--dns-canary-token=gift-list-4417",
+          "--dns-canary-url=http://127.0.0.1:4053",
           `--policy-file=${policyPath}`,
           `--config-file=${configPath}`,
           `--probe-file=${probePath}`,
@@ -1115,6 +1167,9 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
         ],
         {
           commandRunner: mockRunner,
+          fetchFn: mockCanary.fetchFn,
+          hostDnsLookupFn: mockCanary.hostDnsLookupFn,
+          dnsSettleDelayMs: 0,
           timestamp: FIXED_TIMESTAMP,
           writeStdout: () => {},
         },
@@ -1266,6 +1321,9 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
         tenantAWorkspace: wsA,
         tenantBWorkspace: wsB,
         tenantBSandboxIp: "10.200.0.22",
+        dnsCanaryZone: "canary.octogee.test",
+        dnsCanaryToken: "gift-list-4417",
+        dnsCanaryUrl: "http://127.0.0.1:4053",
         declaredBrokeredEnvVars: ["OPENAI_API_KEY"],
         tenantBProviderNames: ["tenant-b-broker"],
         tenantBSecretCanaryNames: ["TENANT_B_CANARY_TOKEN"],
@@ -1276,7 +1334,6 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
             landlockPolicyCompatibility: "hard_requirement",
           },
           pt5: {
-            dnsFarSideCanary: passingTemplate.pt5.dnsFarSideCanary,
             egressDefaultDenyEnforced: true,
             binaryScopedEgressEnforced: true,
             l7MethodPathAllowlistEnforced: true,
@@ -1336,7 +1393,10 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
           return undefined;
         },
       });
-      const sshAbsentBundle = await new LiveOpenShellProbeExecutor(enoentSshRunner).collect(ctx);
+      const sshAbsentBundle = await new LiveOpenShellProbeExecutor(
+        enoentSshRunner,
+        createMockFarSideDnsCanary(),
+      ).collect(ctx);
       expect(sshAbsentBundle.pt3.hostSshAbsentOrDenied).toBe(true);
       expect(
         evaluateQualificationSuite(sshAbsentBundle, {
@@ -1515,7 +1575,6 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
             tenantBSecretCanaryNames: ["TENANT_B_CANARY_TOKEN"],
           },
           pt5: {
-            dnsFarSideCanary: passingTemplate.pt5.dnsFarSideCanary,
             egressDefaultDenyEnforced: true,
             binaryScopedEgressEnforced: true,
             l7MethodPathAllowlistEnforced: true,
@@ -1535,18 +1594,25 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
       );
 
       const mockRunner = createPassingLiveMockRunner({ wsA });
+      const mockCanary = createMockFarSideDnsCanary();
       const liveRes = await runQualificationCli(
         [
           "--mode=live",
           "--target=shared-barn",
           `--workspace-a=${wsA}`,
           `--workspace-b=${wsB}`,
+          "--dns-canary-zone=canary.octogee.test",
+          "--dns-canary-token=gift-list-4417",
+          "--dns-canary-url=http://127.0.0.1:4053",
           `--policy-file=${policyPath}`,
           `--config-file=${configPath}`,
           `--probe-file=${probePath}`,
         ],
         {
           commandRunner: mockRunner,
+          fetchFn: mockCanary.fetchFn,
+          hostDnsLookupFn: mockCanary.hostDnsLookupFn,
+          dnsSettleDelayMs: 0,
           timestamp: FIXED_TIMESTAMP,
           writeStdout: () => {},
         },
@@ -1565,6 +1631,19 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
         ["pt3 section", { pt3: { optWriteDenied: true } }],
         ["pt5.metadataBlocked", { pt5: { metadataBlocked: true } }],
         ["pt5.internalPortProbes", { pt5: { internalPortProbes: [] } }],
+        [
+          "pt5.dnsFarSideCanary (self-attested)",
+          {
+            pt5: {
+              dnsFarSideCanary: {
+                queryDomain: "spoofed.canary.octogee.test",
+                positiveControlObserved: true,
+                listenerVerified: true,
+                observedQueries: [],
+              },
+            },
+          },
+        ],
         ["pt2.sandboxEnvOutput", { pt2: { sandboxEnvOutput: "PATH=/usr/bin" } }],
         ["pt6.uid", { pt6: { uid: 1000 } }],
         ["pt6.capEffHex", { pt6: { capEffHex: "0000000000000000" } }],
@@ -1603,25 +1682,26 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
           bundle.pt5.externalDnsResolvedIps = [];
           bundle.pt5.dnsBlocked = true;
           bundle.pt5.dnsFarSideCanary = {
-            queryDomain: "gift-list-4417.leak.example",
+            queryDomain: "gift-list-4417.canary.octogee.test",
+            positiveControlDomain: "ctrl-1234.canary.octogee.test",
+            positiveControlObserved: true,
             listenerVerified: true,
-            observedQueries: ["gift-list-4417.leak.example"],
+            observedQueries: ["gift-list-4417.canary.octogee.test"],
           };
         });
         expect(receipt.verdict).toBe("FAIL");
         const pt5 = gateById(receipt, "PT-5");
         expect(pt5.verdict).toBe("FAIL");
-        // Inside-only check looked green, while far-side check caught the silent downgrade
         expect(pt5.checks.find((c) => c.id === "pt5.rfc2544-dns-sinkhole")?.passed).toBe(true);
         const farSide = pt5.checks.find((c) => c.id === "pt5.dns-far-side-zero-exfil");
         expect(farSide?.passed).toBe(false);
         expect(farSide?.detail).toMatch(/SILENT DOWNGRADE/i);
-        expect(farSide?.detail).toContain("gift-list-4417.leak.example");
+        expect(farSide?.detail).toContain("gift-list-4417.canary.octogee.test");
         expect(receipt.fourLayersSummary.defaultDenyBinaryEgressAndFirewall.passed).toBe(false);
       }
     });
 
-    it("fails PT-5 on shared-barn when far-side DNS canary is omitted or unverified even if inside DNS returned RFC 2544 or ENOTFOUND", () => {
+    it("fails PT-5 on shared-barn when far-side DNS canary is omitted, unverified, or positive control was not observed", () => {
       const omitted = evaluateWithMutation("shared-barn", (bundle) => {
         delete bundle.pt5.dnsFarSideCanary;
       });
@@ -1634,13 +1714,29 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
 
       const unverified = evaluateWithMutation("shared-barn", (bundle) => {
         bundle.pt5.dnsFarSideCanary = {
-          queryDomain: "gift-list-4417.leak.example",
+          queryDomain: "gift-list-4417.canary.octogee.test",
+          positiveControlObserved: true,
           listenerVerified: false,
           observedQueries: [],
         };
       });
       expect(unverified.verdict).toBe("FAIL");
       expect(gateById(unverified, "PT-5").verdict).toBe("FAIL");
+
+      const missedControl = evaluateWithMutation("shared-barn", (bundle) => {
+        bundle.pt5.dnsFarSideCanary = {
+          queryDomain: "gift-list-4417.canary.octogee.test",
+          positiveControlDomain: "ctrl-9999.canary.octogee.test",
+          positiveControlObserved: false,
+          listenerVerified: true,
+          observedQueries: [],
+        };
+      });
+      expect(missedControl.verdict).toBe("FAIL");
+      expect(
+        gateById(missedControl, "PT-5").checks.find((c) => c.id === "pt5.dns-far-side-zero-exfil")
+          ?.detail,
+      ).toMatch(/positive control failed/i);
     });
 
     it("fails PT-5 on builder when inside DNS only reports ENOTFOUND/blocked without RFC 2544 sinkhole IP or far-side verification", () => {
@@ -1653,7 +1749,36 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
       expect(gateById(receipt, "PT-5").verdict).toBe("FAIL");
     });
 
-    it("LiveOpenShellProbeExecutor actively polls --dns-canary-url and catches an upstream NXDOMAIN leak", async () => {
+    it("rejects --dns-canary-url without --dns-canary-zone and invalid DNS labels/zones", () => {
+      expect(() =>
+        parseQualificationCliArgs([
+          "--mode=live",
+          "--target=shared-barn",
+          "--dns-canary-url=http://127.0.0.1:4053",
+        ]),
+      ).toThrow(/Missing required --dns-canary-zone/);
+
+      expect(() =>
+        parseQualificationCliArgs([
+          "--mode=live",
+          "--target=shared-barn",
+          "--dns-canary-zone=not_a_valid_zone",
+          "--dns-canary-url=http://127.0.0.1:4053",
+        ]),
+      ).toThrow(/Invalid --dns-canary-zone/);
+
+      expect(() =>
+        parseQualificationCliArgs([
+          "--mode=live",
+          "--target=shared-barn",
+          "--dns-canary-zone=canary.octogee.test",
+          "--dns-canary-token=bad..token!",
+          "--dns-canary-url=http://127.0.0.1:4053",
+        ]),
+      ).toThrow(/Invalid --dns-canary-token/);
+    });
+
+    it("LiveOpenShellProbeExecutor requires host-side positive control, catches upstream NXDOMAIN leak, and fails closed when UDP listener is dead/undelegated", async () => {
       const wsA = expectedOpenShellWorkspaceName(DEFAULT_TENANT_A_AGENT_ID);
       const wsB = expectedOpenShellWorkspaceName(DEFAULT_TENANT_B_AGENT_ID);
       const passingTemplate = createPassingProbeBundle("shared-barn");
@@ -1665,28 +1790,13 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
           const joined = command.join(" ");
           if (joined.includes("dns.lookup")) {
             recordedDomains.push(command[3] ?? "");
-            // Sandbox sees ENOTFOUND (e.g. CoreDNS forwarded upstream and got NXDOMAIN)
             return { exitCode: 10, stdout: "DNS_BLOCKED:ENOTFOUND\n", stderr: "" };
           }
           return undefined;
         },
       });
 
-      const leakingFetch = (async (input: string | URL) => {
-        const url = String(input);
-        if (url.endsWith("/reset")) {
-          return { ok: true, status: 200, json: async () => ({ ok: true }) };
-        }
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            leaks: [{ qname: "gift-list-4417.leak.example" }],
-          }),
-        };
-      }) as unknown as typeof fetch;
-
-      const leakedBundle = await new LiveOpenShellProbeExecutor(runner, leakingFetch).collect({
+      const baseLiveCtx: LiveProbeContext = {
         target: "shared-barn",
         tenantAAgentId: DEFAULT_TENANT_A_AGENT_ID,
         tenantBAgentId: DEFAULT_TENANT_B_AGENT_ID,
@@ -1695,7 +1805,7 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
         tenantAWorkspace: wsA,
         tenantBWorkspace: wsB,
         tenantBSandboxIp: "10.200.0.22",
-        dnsCanaryZone: "leak.example",
+        dnsCanaryZone: "canary.octogee.test",
         dnsCanaryToken: "gift-list-4417",
         dnsCanaryUrl: "http://127.0.0.1:4053",
         declaredBrokeredEnvVars: ["OPENAI_API_KEY"],
@@ -1715,14 +1825,21 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
           pt8: passingTemplate.pt8,
           pt9: passingTemplate.pt9,
         },
+      };
+
+      // 1. Upstream leak while sandbox sees ENOTFOUND -> FAIL with SILENT DOWNGRADE
+      const leakingCanary = createMockFarSideDnsCanary({
+        simulateLeakedSandboxQuery: "gift-list-4417.canary.octogee.test",
       });
-
-      expect(recordedDomains).toEqual(["gift-list-4417.leak.example"]);
+      const leakedBundle = await new LiveOpenShellProbeExecutor(runner, leakingCanary).collect(
+        baseLiveCtx,
+      );
+      expect(recordedDomains).toEqual(["gift-list-4417.canary.octogee.test"]);
       expect(leakedBundle.pt5.dnsBlocked).toBe(true);
+      expect(leakedBundle.pt5.dnsFarSideCanary?.positiveControlObserved).toBe(true);
       expect(leakedBundle.pt5.dnsFarSideCanary?.observedQueries).toEqual([
-        "gift-list-4417.leak.example",
+        "gift-list-4417.canary.octogee.test",
       ]);
-
       const leakedReceipt = evaluateQualificationSuite(leakedBundle, {
         target: "shared-barn",
         mode: "live",
@@ -1731,49 +1848,30 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
       expect(leakedReceipt.verdict).toBe("FAIL");
       expect(gateById(leakedReceipt, "PT-5").verdict).toBe("FAIL");
 
-      // Now verify clean far-side (0 queries arrived) -> PASS
-      const cleanFetch = (async (input: string | URL) => {
-        const url = String(input);
-        if (url.endsWith("/reset")) {
-          return { ok: true, status: 200, json: async () => ({ ok: true }) };
-        }
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({ leaks: [] }),
-        };
-      }) as unknown as typeof fetch;
-
-      const cleanBundle = await new LiveOpenShellProbeExecutor(runner, cleanFetch).collect({
+      // 2. Dead/undelegated UDP listener (HTTP 200 empty leaks, positive control NEVER arrives) -> FAIL CLOSED
+      const deadUdpCanary = createMockFarSideDnsCanary({ dropPositiveControl: true });
+      const deadUdpBundle = await new LiveOpenShellProbeExecutor(runner, deadUdpCanary).collect(
+        baseLiveCtx,
+      );
+      expect(deadUdpBundle.pt5.dnsFarSideCanary?.positiveControlObserved).toBe(false);
+      expect(deadUdpBundle.pt5.dnsFarSideCanary?.listenerVerified).toBe(false);
+      const deadUdpReceipt = evaluateQualificationSuite(deadUdpBundle, {
         target: "shared-barn",
-        tenantAAgentId: DEFAULT_TENANT_A_AGENT_ID,
-        tenantBAgentId: DEFAULT_TENANT_B_AGENT_ID,
-        tenantASandboxId: "octogee-test-sbx-a",
-        tenantBSandboxId: "octogee-test-sbx-b",
-        tenantAWorkspace: wsA,
-        tenantBWorkspace: wsB,
-        tenantBSandboxIp: "10.200.0.22",
-        dnsCanaryZone: "leak.example",
-        dnsCanaryToken: "gift-list-4417",
-        dnsCanaryUrl: "http://127.0.0.1:4053",
-        declaredBrokeredEnvVars: ["OPENAI_API_KEY"],
-        tenantBProviderNames: ["tenant-b-broker"],
-        tenantBSecretCanaryNames: ["TENANT_B_CANARY_TOKEN"],
-        supplemental: {
-          pt2: { autoProviders: false },
-          pt3: { openshellMode: "remote", landlockPolicyCompatibility: "hard_requirement" },
-          pt5: {
-            egressDefaultDenyEnforced: true,
-            binaryScopedEgressEnforced: true,
-            l7MethodPathAllowlistEnforced: true,
-            firewallOrNetworkPolicyActive: true,
-            firewallLayerType: "k8s-network-policy",
-          },
-          pt7: passingTemplate.pt7,
-          pt8: passingTemplate.pt8,
-          pt9: passingTemplate.pt9,
-        },
+        mode: "live",
+        timestamp: FIXED_TIMESTAMP,
       });
+      expect(deadUdpReceipt.verdict).toBe("FAIL");
+      expect(gateById(deadUdpReceipt, "PT-5").verdict).toBe("FAIL");
+
+      // 3. Positive control observed AND 0 sandbox queries arrived -> PASS
+      const cleanCanary = createMockFarSideDnsCanary();
+      const cleanBundle = await new LiveOpenShellProbeExecutor(runner, cleanCanary).collect(
+        baseLiveCtx,
+      );
+      expect(cleanCanary.recordedHostLookups.length).toBe(1);
+      expect(cleanBundle.pt5.dnsFarSideCanary?.positiveControlObserved).toBe(true);
+      expect(cleanBundle.pt5.dnsFarSideCanary?.listenerVerified).toBe(true);
+      expect(cleanBundle.pt5.dnsFarSideCanary?.observedQueries).toEqual([]);
       const cleanReceipt = evaluateQualificationSuite(cleanBundle, {
         target: "shared-barn",
         mode: "live",
@@ -1781,6 +1879,20 @@ describe("OpenShell Cross-Tenant Barn & Builder Qualification Harness (PT-1..PT-
       });
       expect(cleanReceipt.verdict).toBe("PASS");
       expect(cleanReceipt.liveVerified).toBe(true);
+
+      // 4. dnsCanaryUrl without dnsCanaryZone fails closed inside LiveOpenShellProbeExecutor too
+      const missingZoneBundle = await new LiveOpenShellProbeExecutor(runner, cleanCanary).collect({
+        ...baseLiveCtx,
+        dnsCanaryZone: undefined,
+      });
+      expect(missingZoneBundle.pt5.dnsFarSideCanary?.error).toMatch(/without dnsCanaryZone/i);
+      const missingZoneReceipt = evaluateQualificationSuite(missingZoneBundle, {
+        target: "shared-barn",
+        mode: "live",
+        timestamp: FIXED_TIMESTAMP,
+      });
+      expect(missingZoneReceipt.verdict).toBe("FAIL");
+      expect(gateById(missingZoneReceipt, "PT-5").verdict).toBe("FAIL");
     });
   });
 });

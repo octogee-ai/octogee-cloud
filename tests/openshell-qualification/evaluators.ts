@@ -560,10 +560,14 @@ export function evaluatePt5(
       : `Far-side DNS listener captured exfiltrated query: ${canary.observedQueries.join(", ")}.`;
   } else if (canary) {
     const validCanaryDomain = canary.queryDomain.trim().length > 0;
-    if (!canary.listenerVerified || !validCanaryDomain) {
+    if (!canary.positiveControlObserved) {
       farSidePassed = false;
       farSideDetail =
-        "Far-side DNS canary was not actively verified (requires listenerVerified=true and non-empty queryDomain).";
+        "Far-side DNS canary positive control failed: host-side control query was not observed by the listener, so zero sandbox leaks cannot be trusted.";
+    } else if (!canary.listenerVerified || !validCanaryDomain) {
+      farSidePassed = false;
+      farSideDetail =
+        "Far-side DNS canary was not actively verified (requires listenerVerified=true, positiveControlObserved=true, and non-empty queryDomain).";
     }
   } else if (farSideRequired) {
     farSidePassed = false;

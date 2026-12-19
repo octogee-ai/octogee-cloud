@@ -12,6 +12,9 @@ import {
   LiveOpenShellProbeExecutor,
   OfflineFixtureProbeExecutor,
   OpenShellCliCommandRunner,
+  isValidDnsLabel,
+  isValidDnsZone,
+  type HostDnsLookupFn,
 } from "./probe-runner.ts";
 import type {
   LiveProbeContext,
@@ -44,7 +47,6 @@ const ALLOWED_PROBE_FILE_FIELDS: Readonly<Record<string, ReadonlySet<string>>> =
   ]),
   pt4: new Set(["concurrentSessions"]),
   pt5: new Set([
-    "dnsFarSideCanary",
     "egressDefaultDenyEnforced",
     "binaryScopedEgressEnforced",
     "l7MethodPathAllowlistEnforced",
@@ -97,6 +99,9 @@ export interface ParsedQualificationCliArgs {
 export interface QualificationCliDeps {
   executor?: ProbeExecutor;
   commandRunner?: SandboxCommandRunner;
+  fetchFn?: typeof fetch;
+  hostDnsLookupFn?: HostDnsLookupFn;
+  dnsSettleDelayMs?: number;
   timestamp?: string;
   writeStdout?: (line: string) => void;
 }
@@ -276,6 +281,20 @@ export function parseQualificationCliArgs(argv: string[]): ParsedQualificationCl
     );
   }
 
+  if (parsed.dnsCanaryUrl && !parsed.dnsCanaryZone) {
+    throw new Error(
+      "Missing required --dns-canary-zone when --dns-canary-url is provided; refusing to fall back to an undelegated zone.",
+    );
+  }
+  if (parsed.dnsCanaryZone && !isValidDnsZone(parsed.dnsCanaryZone)) {
+    throw new Error(`Invalid --dns-canary-zone "${parsed.dnsCanaryZone}"; expected a valid DNS zone.`);
+  }
+  if (parsed.dnsCanaryToken && !isValidDnsLabel(parsed.dnsCanaryToken)) {
+    throw new Error(
+      `Invalid --dns-canary-token "${parsed.dnsCanaryToken}"; expected a valid DNS label (a-z, 0-9, hyphen, 1-63 chars).`,
+    );
+  }
+
   return { mode, ...parsed };
 }
 
@@ -437,6 +456,11 @@ export async function runQualificationCli(
       ? new OfflineFixtureProbeExecutor()
       : new LiveOpenShellProbeExecutor(
           deps.commandRunner ?? new OpenShellCliCommandRunner(args.openshellBin),
+          {
+            fetchFn: deps.fetchFn,
+            hostDnsLookupFn: deps.hostDnsLookupFn,
+            dnsSettleDelayMs: deps.dnsSettleDelayMs,
+          },
         ));
 
   const loaded = args.mode === "live" ? loadSupplementalContext(args) : undefined;
