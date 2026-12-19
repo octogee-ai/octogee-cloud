@@ -381,3 +381,30 @@ func RetireSource(root, slug string, want IdentityCustody) error {
 	}
 	return os.Remove(filepath.Join(root, activationDir, slug, activationFile))
 }
+
+// TargetReceipt identifies a target-captured activation envelope written by
+// CaptureSharedTarget, never a source-only receipt.
+func TargetReceipt(root, slug string) (IdentityCustody, error) {
+	v, err := loadActivation(root, slug)
+	if err != nil {
+		return IdentityCustody{}, err
+	}
+	raw, err := json.Marshal(v["targetWorkspaceIdentities"])
+	if err != nil {
+		return IdentityCustody{}, err
+	}
+	var target IdentityCustody
+	if json.Unmarshal(raw, &target) != nil || !target.Valid() || target.Epoch != nil {
+		return IdentityCustody{}, errIdentity
+	}
+	return target, nil
+}
+
+// RetireTarget clears only a target-captured activation envelope for this target pod.
+func RetireTarget(root, slug string, want IdentityCustody) error {
+	got, err := TargetReceipt(root, slug)
+	if err != nil || !got.Equal(want) {
+		return errIdentity
+	}
+	return os.Remove(filepath.Join(root, activationDir, slug, activationFile))
+}
