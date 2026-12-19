@@ -40,9 +40,7 @@ build-info for core, Codex, Parallel and Mattermost alike.
   archives and fails unless the bundled Codex and Parallel plugins install from
   the staged OpenClaw package and carry its version.
 - The `core` check qualifies `core/src/agent-store-routines.json` and `core/src/builder-state-routines.json` against
-  `sourceSha` (`scripts/ci/core-postgres.mjs`) and fails on drift, and
-  `scripts/__tests__/openclaw-browser-resources-provenance.spec.ts` fails when
-  gateway-edge's Browser resources name a different source.
+  `sourceSha` (`scripts/ci/core-postgres.mjs`) and fails on drift.
 - Kind smoke installs the resulting images and runs the shared and isolated
   gateway smokes.
 
@@ -280,19 +278,10 @@ subpath consumed by Octogee gateway extensions. `scripts/__tests__/openclaw-plug
 verifies manifest digests, subpath coverage, and strict `tsc --noEmit` consumer
 compilation against the emitted declarations.
 
-gateway-edge's Browser resource projection ships from the same source.
-Regenerate it from the same clean checkout before publishing, so `sourceSha`
-pins the gateway objects and the committed bundle together:
-
-```bash
-node gateway-edge/openclaw-browser-resources/build.mjs /path/to/openclaw "$(git -C /path/to/openclaw rev-parse HEAD)"
-```
-
-Its `provenance.json` records that source and a digest of the generator and
-adapter files in `gateway-edge/openclaw-browser-resources/`.
-`scripts/__tests__/openclaw-browser-resources-provenance.spec.ts` fails when the
-bundle names a source other than `sourceSha`, or when those files changed
-without a rebuild.
+Gateway-edge now reads Browser resources in Go. The TypeScript projection,
+generator and provenance test were retired together. Check the active route
+from the cloud checkout with
+`(cd gateway-edge/go && go test ./internal/edgeroutes -run 'Test.*(Browser|Tool)')`.
 
 Hosted consumers select their workspace UI source independently of the Gateway
 release. During a daily refresh, compare the candidate's consumed UI source and
@@ -349,6 +338,76 @@ through a separate product PR. Operators can select the published release SHA
 once the workflow qualifies it.
 
 ## Current Gateway overlay
+
+### December 19 refresh
+
+The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261219)
+ends at `111403c4efc03bab383468d2985fdf1c65ecdc2b`. We froze OpenClaw 2026.12.15 at
+[`37c893291438145d891f635a93f18738139e1814`](https://github.com/openclaw/openclaw/commit/37c893291438145d891f635a93f18738139e1814),
+530 commits past the December 18 base. [Tip CI](https://github.com/openclaw/openclaw/actions/runs/50503532599)
+passed security-fast and skipped 46 jobs, including type, lint, package build
+and tests. The latest green [full main run](https://github.com/openclaw/openclaw/actions/runs/49229261334)
+was at `a72246738ca0`. The latest green [scheduled run](https://github.com/openclaw/openclaw/actions/runs/49172538837)
+was at `8937ecff593c`.
+
+Range-diff against `dfb5b533f0d1..b78209e72e1e` retained all 16 patches.
+Nine matched. Seven adapted to strict agent selectors, reorganized PostgreSQL
+docs, automation reauthorization, reload fixtures, Mattermost progress
+callbacks, dependency metadata and generated inventories. Native retry timing
+does not fence delivery during detach. Native automation reauthorization
+leaves schedule handoff and rollback to the overlay. Mattermost directory
+discovery does not revoke stale channel grants. The new sandbox launch hook
+does not persist per-agent placement. The [other native gaps and removal
+criteria](../../docs/openclaw-compatibility.md) remain.
+
+- [#226726](https://github.com/openclaw/openclaw/pull/226726) matches `5b1d27e328a55b0ca891c0b76dce7faa7b4a21cb`. [ClawSweeper closed it](https://github.com/openclaw/openclaw/pull/226726#issuecomment-7832438758) under upstream’s ownership policy. Both concurrent preparation controls failed on native code. The fork still accepts a valid file after an unclaimed absence and refuses foreign bytes and competing explicit claims.
+- [#226727](https://github.com/openclaw/openclaw/pull/226727) matches both commits through `b98d4289b313739c41ae520894b15ed59ff317fe`. Native code loaded the registry six times instead of once and made two extra realpath calls. The overlay preserved captured Doctor reuse, workspace selection and symlink checks. The [review](https://github.com/openclaw/openclaw/pull/226727#issuecomment-7831957991) still requires a maintainer decision on the measured config patch p95 regression.
+
+All 11 SQLite files matched on native and overlay with Node 24.24.0 and
+26.15.1 (SQLite 3.54.1), 24.22.2 (3.53.4) and 26.12.1 (3.54.0). Node
+26.15.0 (3.55.0) failed before file comparison at historical agent hash
+`067f95cffb76` on both trees. Only 54 column types across 29 schemas
+differed in memory, from empty to `BLOB`.
+
+The clean Node 24.24.0 and pnpm 12.15.0 build passed all 17 isolated reload
+tests. The 276 focused tests passed before the final assertion count reductions.
+Typecheck, lint, format, policy, all three config checks and the SQLite worker
+check passed. Aggregate `pnpm check --base` failed preflight. The assertion
+check passed after shrinking three counts. Ten mock findings reproduced
+unchanged on native. The new SQLite dialect check flags four unchanged
+`rowid` references in Doctor’s [legacy cron import](https://github.com/ceckert/openclaw/blob/111403c4efc03bab383468d2985fdf1c65ecdc2b/src/cron/store/migration-legacy.ts#L85-L94).
+They bind source row identity and ordering during offline conversion to
+retained KV. The runtime scheduler uses neither legacy table.
+
+Root inventory, SDK and broker contracts and all 25 npm controls on each
+packaged copy passed. SDK declarations were unchanged. The Go Browser
+route tests passed after [retirement of the TypeScript projection](https://github.com/octogee-ai/octogee-cloud/commit/abc5b5215).
+The [UI update](https://github.com/octogee-ai/octogee/pull/6556) is separate.
+Both packages and their [prerelease copies](https://github.com/ceckert/openclaw/releases/tag/gateway-111403c4efc0-20261219)
+passed SHA-256 verification.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-d3635512.tgz` | `1797695364000130` | `d36355126b0afaf46cfb1962f962187c51138daa6bbc63f839031ad688c113ac` |
+| `openclaw-mattermost-87fd7770.tgz` | `1797695314154126` | `87fd7770840d395846358d194d348193dd89cb17607cacfafe85d68045abd2fd` |
+
+The December 19 OpenRouter snapshot synchronized 294 models across TypeScript
+and three Go mirrors. We added `meta/muse-glimmer-1.5`, `moonshotai/kimi-k3:tee`
+and both `prime-intellect/intellect-4` variants. The feed removed `z-ai/glm-4.5`,
+`z-ai/glm-4.5v` and `z-ai/glm-5-turbo`. Newly bundled `gemini-helium` remains
+available through OpenRouter. [Global rates](https://cloud.google.com/model-garden/pricing)
+match the manifest, but direct Vertex [chat endpoint support](https://docs.cloud.google.com/gemini/platform/models/start/openai)
+is unverified. The nine December 18 direct model deferrals remain unchanged.
+
+[Installer](https://console.cloud.google.com/cloud-build/builds;region=us-central1/2cd3a88d-989d-450c-9d54-eb94246793c3?project=octogee)
+and [PostgreSQL 16](https://console.cloud.google.com/cloud-build/builds;region=us-central1/b4299cc0-4db3-453f-b6e7-5076ab04d8f0?project=octogee)
+passed on the first attempt, including the restricted-role roll from
+`e9c9cd30` and two Builder memory restores with retry. Five tests passed.
+The checkout-only case was skipped in two-tarball mode. Only `sourceSha`
+changed in agent catalog generation `1797695786656927` and Builder generation
+`1797695786730975`. Library and Fleet builds, 61 package tests, 21 model
+tests, 28 routine tests and the supervisor and broker catalog tests passed.
+The cloud PR records the image build against the commit containing these notes.
 
 ### December 18 refresh
 
