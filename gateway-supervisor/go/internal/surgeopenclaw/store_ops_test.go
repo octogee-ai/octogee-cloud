@@ -252,6 +252,51 @@ func TestPreservePrelaunchAgentAnchors(t *testing.T) {
 	if !regexp.MustCompile(`^held-[a-zA-Z0-9]{6}$`).MatchString(dirName) {
 		t.Fatalf("expected 6-char alphanumeric held-XXXXXX archive dir, got %q", dirName)
 	}
+
+	// Prior generations' held-* archives for the same preserved agent must be pruned
+	// when a newer closed live anchor is preserved, while keeping other agents' files.
+	legacySolo := filepath.Join(root, ".octogee-prelaunch-anchors", "held-123456789")
+	sharedDir := filepath.Join(root, ".octogee-prelaunch-anchors", "held-zz1122")
+	for _, d := range []string{legacySolo, sharedDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(legacySolo, "octogee-alice-coach.sqlite"), []byte("old-legacy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedDir, "octogee-alice-coach.sqlite"), []byte("old-shared"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	otherFile := filepath.Join(sharedDir, "octogee-alice-researcher.sqlite")
+	if err := os.WriteFile(otherFile, []byte("keep-other-agent"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.WriteAnchorTempFile(context.Background(), aliceFile, runtimerestore.PostgresAnchor{
+		StoreID: "3514f000-4540-4f4e-92a1-831adeac3d5b",
+		Schema:  "octogee_agent_alice_gen2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := preservePrelaunchAgentAnchors(context.Background(), root, "alice", procRoot, os.Getenv, nil); err != nil {
+		t.Fatalf("second preservePrelaunchAgentAnchors failed: %v", err)
+	}
+	afterMatches, _ := filepath.Glob(filepath.Join(root, ".octogee-prelaunch-anchors", "held-*", "octogee-alice-coach.sqlite"))
+	if len(afterMatches) != 1 {
+		t.Fatalf("expected prior octogee-alice-coach.sqlite archives pruned down to 1, got %v", afterMatches)
+	}
+	newDirName := filepath.Base(filepath.Dir(afterMatches[0]))
+	if newDirName == dirName || newDirName == "held-123456789" || newDirName == "held-zz1122" {
+		t.Fatalf("expected newly allocated archive dir, got %q (prev=%q)", newDirName, dirName)
+	}
+	for _, emptyDir := range []string{filepath.Join(root, ".octogee-prelaunch-anchors", dirName), legacySolo} {
+		if _, err := os.Stat(emptyDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected empty prior held dir %s removed, stat err = %v", emptyDir, err)
+		}
+	}
+	if _, err := os.Stat(otherFile); err != nil {
+		t.Fatalf("expected non-superseded sibling agent archive %s preserved, err = %v", otherFile, err)
+	}
 }
 
 func TestPrepareConfiguredIsolatedTargetCallsPureGoSubcommands(t *testing.T) {

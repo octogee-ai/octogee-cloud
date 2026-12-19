@@ -154,7 +154,7 @@ func (k *parkedDeployKubeTransport) Request(ctx context.Context, req kube.HTTPRe
 	}
 	if req.Method == "GET" && req.Path == "/api/v1/namespaces/"+k.namespace+"/pods" {
 		items := []any{}
-		if req.Query["labelSelector"] == "app=octogee-gateway,gateway-id="+k.sharedID {
+		if req.Query["labelSelector"] == "app=octogee-gateway,gateway-id="+k.sharedID || req.Query["labelSelector"] == "app=octogee-gateway" {
 			gwTag := "aaaaaaa-oc2026.12.13@" + k.sharedDigest
 			items = append(items, map[string]any{
 				"metadata": map[string]any{

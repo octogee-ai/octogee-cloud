@@ -79,6 +79,7 @@ type firstBuilderHome struct {
 }
 
 var firstBuilderUUID = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$`)
+var retainedHeldArchiveDirRe = regexp.MustCompile(`^held-([a-zA-Z0-9]{6}|[0-9]{1,10})$`)
 
 func (m *MigrationHTTPState) firstBuilderHome(slug, lease string) (firstBuilderHome, bool) {
 	root := m.OpenClawDir
@@ -391,7 +392,55 @@ func (tx *publication) finishFiles(ctx context.Context) error {
 	if _, err := os.Lstat(backup); !errors.Is(err, os.ErrNotExist) {
 		return errRefuseStage
 	}
-	return os.Rename(tx.dir, backup)
+	if err := os.Rename(tx.dir, backup); err != nil {
+		return err
+	}
+	tx.pruneHeldPrelaunchAnchors()
+	return nil
+}
+
+func (tx *publication) pruneHeldPrelaunchAnchors() {
+	if len(tx.Moves) <= 2 {
+		return
+	}
+	base := filepath.Join(tx.root, ".octogee-prelaunch-anchors")
+	if runtimerestore.AssertUserStorePath(tx.root, base) != nil {
+		return
+	}
+	var files []string
+	for _, move := range tx.Moves[2:] {
+		if filepath.Dir(move.Relative) != "agents" {
+			continue
+		}
+		agentID := filepath.Base(move.Relative)
+		if agentID != "" && agentID != "." && agentID != ".." {
+			files = append(files, agentID+".sqlite")
+		}
+	}
+	if len(files) == 0 {
+		return
+	}
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || !retainedHeldArchiveDirRe.MatchString(name) {
+			continue
+		}
+		dirPath := filepath.Join(base, name)
+		info, err := os.Lstat(dirPath)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		for _, fn := range files {
+			_ = os.Remove(filepath.Join(dirPath, fn))
+		}
+		if rem, err := os.ReadDir(dirPath); err == nil && len(rem) == 0 {
+			_ = os.Remove(dirPath)
+		}
+	}
 }
 
 // A TypeScript warm return detached the agent but left the local PostgreSQL

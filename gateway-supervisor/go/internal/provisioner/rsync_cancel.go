@@ -170,6 +170,13 @@ func (m *MigrationHTTPState) incomingCurrent(ctx context.Context, state incoming
 
 func (m *MigrationHTTPState) rollbackIncoming(ctx context.Context, slug, migration string) (bool, error) {
 	root := m.OpenClawDir
+	slot, err := publicationFile(root, slug, "publishing")
+	if err != nil {
+		return false, err
+	}
+	if _, err := os.Lstat(slot); !errors.Is(err, os.ErrNotExist) {
+		return false, errRefuseStage
+	}
 	file, err := publicationFile(root, slug, "incoming.json")
 	if err != nil {
 		return false, err

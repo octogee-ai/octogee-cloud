@@ -373,11 +373,14 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 				reason := "shared migration failed before final sync"
 				if cancelledRevert(op.Steps) {
 					reason = cancelledRolledBack
+					if prior, _ := op.Steps[len(op.Steps)-2].(map[string]any); prior["name"] == finalStep {
+						reason = cancelledUncommittedFinal
+					}
 				}
 				fields["error"] = reason + "; source retained"
 				if schedulesPending {
 					fields["error"] = reason + "; source retained on a replaced pod; schedules await restore from the schedule transfer"
-				} else if reason != cancelledRolledBack && m.discardsReplacedTarget() {
+				} else if reason != cancelledRolledBack && reason != cancelledUncommittedFinal && m.discardsReplacedTarget() {
 					fields["error"] = "isolated target pod replaced before cutover; source retained"
 				}
 			}
@@ -665,7 +668,8 @@ func (m *moveSession) do(ctx context.Context) error {
 				if e = m.Worker.Discard(ctx, *task, m.SharedMove.Target, reason); e != nil {
 					return e
 				}
-			} else if task != nil && mode == "final" && !m.discardsReplacedTarget() {
+			} else if task != nil && mode == "final" && !m.discardsReplacedTarget() &&
+				!(cancelledRevert(m.Operation.Steps) && in.BuilderLease != "" && task.Status == "failed" && task.Error != nil && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil) {
 				return errors.New("target import still holds state")
 			}
 		}
@@ -1038,6 +1042,10 @@ func (m *moveSession) rebindUpgradedBuilderTarget(ctx context.Context, blocked e
 	case finalStep:
 		mode = "final"
 	case drainStep, resumeStep, stopStep, removeStep, flushStep:
+	case revertStep:
+		if !cancelledRevert(op.Steps) {
+			return blocked
+		}
 	default:
 		return blocked
 	}

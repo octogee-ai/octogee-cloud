@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 var (
@@ -852,7 +853,14 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 func (d *deploymentReconciler) readBuilderTargetHealth(ctx context.Context, pod surge.SurgePod, s migration.MoveState) (*surge.SurgePodHealth, error) {
 	in, op, a := s.Request, s.Operation, s.Target.Allocation
 	if op.Status != "running" || op.SchedulerHandoff["builderAcknowledgment"] == nil || a == nil || in.BuilderLease == "" || a.LeaseID != in.BuilderLease {
-		return d.surge.ReadPodHealth(ctx, pod, in.To)
+		h, err := d.surge.ReadPodHealth(ctx, pod, in.To)
+		if err != nil && migration.RollingBack(op) && op.SchedulerHandoff["builderAcknowledgment"] == nil && a != nil && in.BuilderLease != "" && a.LeaseID == in.BuilderLease {
+			at := surge.MoveEndpoint{Pod: pod, GatewayID: in.To, Slug: in.Slug, MigrationID: in.MigrationID}
+			if unreserved, uErr := d.surge.ReadUnreservedHeldOwnerHealth(ctx, at, a.Generation); uErr == nil {
+				return unreserved, nil
+			}
+		}
+		return h, err
 	}
 	at := surge.MoveEndpoint{Pod: pod, GatewayID: in.To, Slug: in.Slug, MigrationID: in.MigrationID}
 	h, err := d.surge.ReadReleasedOwnerHealth(ctx, at, a.Generation)
@@ -873,6 +881,64 @@ func (d *deploymentReconciler) readBuilderTargetHealth(ctx context.Context, pod 
 		return nil, err
 	}
 	return h, nil
+}
+
+func (d *deploymentReconciler) checkUncommittedBuilderTarget(ctx context.Context, gatewayID, migrationID, slug, expectedPodUID, attemptID string) error {
+	unverified := func(reason string) error {
+		return &migration.CancelRefusal{Code: "target-unverified", Reason: reason}
+	}
+	committed := func(reason string) error {
+		return &migration.CancelRefusal{Code: "move-committed", Reason: reason}
+	}
+	if d.surge == nil || d.store == nil {
+		return unverified("this controller cannot query the isolated target")
+	}
+	root, err := d.store.Gateways.GetRoot(ctx, gatewayID)
+	if err != nil {
+		return err
+	}
+	if root == nil || root.GatewayClass != "isolated" || root.DesiredStatus != "running" || root.Allocation == nil || value(root.BuilderSlug) != slug {
+		return unverified("the isolated target changed before its uncommitted state could be verified")
+	}
+	pod, err := d.isolatedEndpoint(ctx, *root, true, migrationID)
+	if err != nil || pod.UID == "" || pod.UID != expectedPodUID {
+		return unverified("the target endpoint could not be verified before rolling back the final copy")
+	}
+	at := surge.MoveEndpoint{GatewayID: gatewayID, Pod: pod, MigrationID: migrationID, Slug: slug}
+	h, err := d.surge.ReadPodHealth(ctx, pod, gatewayID)
+	if err != nil {
+		unreserved, uErr := d.surge.ReadUnreservedHeldOwnerHealth(ctx, at, root.Allocation.Generation)
+		if uErr != nil {
+			if released, rErr := d.surge.ReadReleasedOwnerHealth(ctx, at, root.Allocation.Generation); rErr == nil && released != nil && released.TerminalTarget != nil {
+				return committed("the target already released the Builder handoff; the move can only finish forward")
+			}
+			return unverified("the target readiness could not be verified as uncommitted")
+		}
+		h = unreserved
+	}
+	if h == nil {
+		return unverified("the target readiness could not be verified as uncommitted")
+	}
+	if h.TerminalTarget != nil || slices.Contains(h.MountedCustomers, slug) {
+		return committed("the target already mounted the user; the move can only finish forward")
+	}
+	if attemptID != "" {
+		_, ackErr := d.surge.RebuildRequest(ctx, at, "finish-rsync-import", map[string]any{
+			"mode":                      "final",
+			"rpcPhase":                  "finish-rsync-import",
+			"transferAttemptId":         attemptID,
+			"acknowledgeBuilderHandoff": true,
+			"readBuilderHandoffOnly":    true,
+		}, 15*time.Second)
+		if ackErr == nil {
+			return committed("the target has already acknowledged the Builder handoff; the move can only finish forward")
+		}
+		var se *surge.SchedulerError
+		if !errors.As(ackErr, &se) || se.Status != 404 || (se.Code != "Builder handoff acknowledgment unavailable" && se.Code != "superseded transfer attempt") {
+			return unverified("the target Builder handoff state could not be verified as uncommitted")
+		}
+	}
+	return nil
 }
 
 func sameUpgradedParkedOpenClaw(sharedPayload, isolatedPayload map[string]any) bool {

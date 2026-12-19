@@ -15,20 +15,30 @@ const (
 	// CancelledBeforeStart is recorded when an operator cancels a migration
 	// before any step starts; ApplyCancel also sets rolledBack=true even though
 	// no migration work ran.
-	CancelledBeforeStart = "migration cancelled by an operator before it started"
-	cancelledBeforeStart = CancelledBeforeStart
-	cancelledRolledBack  = "migration cancelled by an operator before the final copy"
+	CancelledBeforeStart      = "migration cancelled by an operator before it started"
+	cancelledBeforeStart      = CancelledBeforeStart
+	cancelledRolledBack       = "migration cancelled by an operator before the final copy"
+	cancelledUncommittedFinal = "migration cancelled by an operator before cutover"
 )
 
 type CancelRefusal struct{ Code, Reason string }
 
 func (r *CancelRefusal) Error() string { return r.Reason }
 
+type CancelOptions struct {
+	AllowUncommittedFinal bool
+}
+
 type CancelPlan struct {
-	From, To     string
-	Started      bool
-	Quiesced     bool
-	SourcePodUID string
+	From, To         string
+	Started          bool
+	Quiesced         bool
+	FinalUncommitted bool
+	SourcePodUID     string
+	TargetPodUID     string
+	Slug             string
+	MigrationID      string
+	FinalAttemptID   string
 }
 
 func refuseCancel(code, reason string) (CancelPlan, error) {
@@ -40,7 +50,9 @@ func Cancelled(op platformstate.OperationRecord) bool {
 		return false
 	}
 	if op.Status == "failed" && op.Error != nil {
-		return *op.Error == cancelledBeforeStart || strings.HasPrefix(*op.Error, cancelledRolledBack)
+		return *op.Error == cancelledBeforeStart ||
+			strings.HasPrefix(*op.Error, cancelledRolledBack) ||
+			strings.HasPrefix(*op.Error, cancelledUncommittedFinal)
 	}
 	return op.Status == "running" && cancelledRevert(op.Steps)
 }
@@ -64,13 +76,17 @@ func cancelledRevert(steps []any) bool {
 }
 
 func PlanCancel(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord) (CancelPlan, error) {
+	return PlanCancelWithOptions(ctx, tx, op, CancelOptions{})
+}
+
+func PlanCancelWithOptions(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, opts CancelOptions) (CancelPlan, error) {
 	if op.Kind != "migrate-user" {
 		return refuseCancel("not-a-move", "only a migrate-user operation can be cancelled")
 	}
 	if op.Status != "pending" && op.Status != "running" {
 		return refuseCancel("operation-finished", "the operation has already ended")
 	}
-	if op.CutoverCommittedAt != nil || op.SchedulerHandoff["forwardRecovery"] != nil {
+	if op.CutoverCommittedAt != nil || op.SchedulerHandoff["forwardRecovery"] != nil || op.SchedulerHandoff["builderAcknowledgment"] != nil {
 		return refuseCancel("move-committed", "the move has committed its cutover or recorded forward recovery; it can only finish forward")
 	}
 	if op.Input["durableRebuild"] != nil || op.SupersededBy != nil || op.CancellationRequestedAt != nil || op.SourceTransferExecution != nil || op.RestoreAttempt != nil ||
@@ -111,6 +127,11 @@ func PlanCancel(ctx context.Context, tx *platformstate.Store, op platformstate.O
 	}
 	switch last["name"] {
 	case keysStep, preStep, drainStep, stopStep, removeStep, flushStep:
+	case finalStep:
+		if !opts.AllowUncommittedFinal || target.GatewayClass != "isolated" || target.Allocation == nil || target.Allocation.LeaseID == "" {
+			return refuseCancel("final-copy-started", "the final copy has started; the target may hold the only complete copy of the home")
+		}
+		plan.FinalUncommitted = true
 	case revertStep:
 		return refuseCancel("rollback-in-progress", "the move is already rolling back to its source")
 	case resumeStep:
@@ -124,11 +145,17 @@ func PlanCancel(ctx context.Context, tx *platformstate.Store, op platformstate.O
 		if err != nil {
 			return plan, err
 		}
-		if task != nil && mode == "final" {
-			return refuseCancel("final-copy-started", "the final copy has started; the target may hold the only complete copy of the home")
-		}
 		if task != nil && task.Status == "running" {
 			return refuseCancel("transfer-in-flight", "a copy to the target is running; cancel after it ends")
+		}
+		if task != nil && mode == "final" {
+			if !plan.FinalUncommitted {
+				return refuseCancel("final-copy-started", "the final copy has started; the target may hold the only complete copy of the home")
+			}
+			if task.Status != "failed" || task.Error == nil {
+				return refuseCancel("move-committed", "the final copy has completed on the target; the move can only finish forward")
+			}
+			plan.FinalAttemptID = task.AttemptID
 		}
 	}
 	a, err := tx.Gateways.GetAssignment(ctx, plan.From, uid)
@@ -142,6 +169,14 @@ func PlanCancel(ctx context.Context, tx *platformstate.Store, op platformstate.O
 	plan.SourcePodUID, _ = op.Output["sourcePodUid"].(string)
 	if plan.SourcePodUID == "" {
 		return refuseCancel("move-not-cancellable", "the move recorded no source pod")
+	}
+	if plan.FinalUncommitted {
+		plan.MigrationID = migrationID
+		plan.Slug, _ = op.Input["userSlug"].(string)
+		plan.TargetPodUID, _ = op.Output["targetPodUid"].(string)
+		if plan.Slug == "" || plan.TargetPodUID == "" {
+			return refuseCancel("move-not-cancellable", "the move recorded no target endpoint")
+		}
 	}
 	return plan, nil
 }
@@ -160,6 +195,25 @@ func ApplyCancel(ctx context.Context, tx *platformstate.Store, op platformstate.
 			err = tx.Users.SetFence(ctx, uid, "migration", platformstate.Clear, u.Fences.Migration)
 		}
 	} else {
+		// Re-verify transfer tasks inside the write transaction because claiming
+		// a transfer task writes to migration_tasks before patching op.Revision.
+		migrationID := "mig-" + op.ID
+		for _, mode := range []string{"keys", "pre", "final"} {
+			task, tErr := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(migrationID, mode))
+			if tErr != nil {
+				return tErr
+			}
+			if task != nil && task.Status == "running" {
+				return &CancelRefusal{Code: "operation-changed", Reason: "the operation changed before the cancel was recorded; read it again"}
+			}
+			if task != nil && mode == "final" {
+				if !plan.FinalUncommitted || task.Status != "failed" || task.Error == nil || task.AttemptID != plan.FinalAttemptID {
+					return &CancelRefusal{Code: "operation-changed", Reason: "the operation changed before the cancel was recorded; read it again"}
+				}
+			} else if mode == "final" && plan.FinalAttemptID != "" {
+				return &CancelRefusal{Code: "operation-changed", Reason: "the operation changed before the cancel was recorded; read it again"}
+			}
+		}
 		steps := slices.Clone(op.Steps)
 		last, _ := steps[len(steps)-1].(map[string]any)
 		failed := maps.Clone(note)

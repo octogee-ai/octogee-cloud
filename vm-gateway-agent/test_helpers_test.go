@@ -567,6 +567,26 @@ func (f *fakeAgentFs) Remove(p string) error {
 	return nil
 }
 
+func (f *fakeAgentFs) RemoveAll(p string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	clean := strings.TrimRight(p, "/")
+	prefix := clean + "/"
+	delete(f.files, clean)
+	delete(f.dirs, clean)
+	for k := range f.files {
+		if strings.HasPrefix(k, prefix) {
+			delete(f.files, k)
+		}
+	}
+	for k := range f.dirs {
+		if strings.HasPrefix(k, prefix) {
+			delete(f.dirs, k)
+		}
+	}
+	return nil
+}
+
 func (f *fakeAgentFs) Chown(p string, uid, gid int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

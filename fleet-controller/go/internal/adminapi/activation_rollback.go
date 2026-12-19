@@ -54,8 +54,16 @@ func CheckRollbackPark(ctx context.Context, tx *platformstate.Store, r platforms
 	if uid == "" || r.Allocation == nil || r.RetireAfter != nil || r.Allocation.EphemeralHomeGiB != nil || r.Allocation.Generation < 2 || r.Allocation.LeaseID == "" || r.LiveRelease == nil || *r.LiveRelease != r.DesiredRelease ||
 		rt == nil || rt.GatewayID != r.GatewayID || rt.Lifecycle != "serving" || rt.Release != r.DesiredRelease || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VM["status"] != "RUNNING" ||
 		rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != ptrStringValue(r.BuilderSlug) || rollbackNumber(rt.VMInstance["replicas"]) != 1 ||
-		rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMHome["returnOperationId"] != nil ||
+		rt.VMStopOnPark != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMHome["returnOperationId"] != nil ||
 		rt.VMHome["restoreCheckpoint"] != nil || rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil {
+		return leaseConflict("activation rollback refused: runtime custody changed")
+	}
+	rel, err := tx.Gateways.GetRelease(ctx, r.GatewayID, r.DesiredRelease)
+	if err != nil {
+		return err
+	}
+	heldUnreserved := rel != nil && rt.Heartbeat["status"] == "booting" && vmhealth.UnavailableBootSample(rt, now) && PrelaunchGuest(r, rt, rel.Payload, now, "")
+	if !heldUnreserved && vmhealth.BootRecoveryBlocked(rt) {
 		return leaseConflict("activation rollback refused: runtime custody changed")
 	}
 	u, err := tx.Users.Get(ctx, uid)
@@ -99,7 +107,7 @@ func CheckRollbackPark(ctx context.Context, tx *platformstate.Store, r platforms
 	}
 	claim, _ := rt.Heartbeat["configuredBuilder"].(map[string]any)
 	process, _ := rt.Heartbeat["openclawProcess"].(map[string]any)
-	if op == nil || op.CompletedAt == nil || op.StartedAt == nil || rollbackNumber(rt.VM["startedAt"]) <= 0 || rollbackNumber(rt.VM["startedAt"]) > *op.StartedAt || rt.Heartbeat["status"] != "ready" || claim["state"] != "claimed" || rollbackNumber(claim["generation"]) != int64(q.generation) || process["migrationId"] != nil {
+	if op == nil || op.CompletedAt == nil || op.StartedAt == nil || rollbackNumber(rt.VM["startedAt"]) <= 0 || rollbackNumber(rt.VM["startedAt"]) > *op.StartedAt || (!heldUnreserved && rt.Heartbeat["status"] != "ready") || claim["state"] != "claimed" || rollbackNumber(claim["generation"]) != int64(q.generation) || process["migrationId"] != nil {
 		return leaseConflict("activation rollback refused: guest claim changed")
 	}
 	for _, key := range []string{"mountedCustomers", "migratingIn"} {
@@ -113,18 +121,17 @@ func CheckRollbackPark(ctx context.Context, tx *platformstate.Store, r platforms
 			return leaseConflict("activation rollback refused: guest observation is stale")
 		}
 	}
-	rel, err := tx.Gateways.GetRelease(ctx, r.GatewayID, r.DesiredRelease)
-	if err != nil {
-		return err
-	}
-	if rel == nil || rt.VMImages["instanceId"] != rt.VM["instanceId"] || rt.OpenClawHealthyBuild != rel.Payload["openclawSourceSha"] || !guestImageProof(rt, rel.Payload) {
+	if rel == nil || rt.VMImages["instanceId"] != rt.VM["instanceId"] || (!heldUnreserved && rt.OpenClawHealthyBuild != rel.Payload["openclawSourceSha"]) || !guestImageProof(rt, rel.Payload) {
 		return leaseConflict("activation rollback refused: image proof changed")
 	}
 	if err := migration.VerifyRolledBackActivation(ctx, tx, *u, r.GatewayID, asString(rt.VM["instanceId"]), now); err != nil {
 		return err
 	}
-	if len(op.Steps) == 3 {
-		return nil // A failed pre-copy never quiesced Shared.
+	if !slices.ContainsFunc(op.Steps, func(v any) bool {
+		s, _ := v.(map[string]any)
+		return s["name"] == "quiesce-source" && s["status"] == "done"
+	}) {
+		return nil // A rollback before Shared quiesced never changed the Shared writer.
 	}
 	// A source that was quiesced must have resumed on the same writer. Its
 	// serving assignment must be the one committed with schedule restoration.

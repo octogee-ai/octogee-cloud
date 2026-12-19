@@ -57,6 +57,10 @@ func (osAgentFs) Remove(path string) error {
 	return nil
 }
 
+func (osAgentFs) RemoveAll(path string) error {
+	return os.RemoveAll(path)
+}
+
 func (osAgentFs) Chown(path string, uid, gid int) error {
 	return os.Chown(path, uid, gid)
 }
