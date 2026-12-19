@@ -406,13 +406,16 @@ func (m *MigrationHTTPState) retainedAgentDigest(ctx context.Context, tx *public
 		// and sessions. A first activation may only have generated files.
 		path := filepath.Join(tx.root, rel)
 		if _, err := os.Lstat(runtimerestore.AgentStorePath(tx.root, filepath.Base(rel))); !errors.Is(err, os.ErrNotExist) {
+			m.syncFailure("publish-agent-retained-first-store", errRefuseStage)
 			return "", errRefuseStage
 		}
 		sessions := filepath.Join(path, "sessions")
 		if runtimerestore.AssertUserStorePath(tx.root, sessions) != nil {
+			m.syncFailure("publish-agent-retained-first-sessions", errRefuseStage)
 			return "", errRefuseStage
 		}
 		if entries, err := os.ReadDir(sessions); !errors.Is(err, os.ErrNotExist) && (err != nil || len(entries) != 0) {
+			m.syncFailure("publish-agent-retained-first-sessions", errRefuseStage)
 			return "", errRefuseStage
 		}
 	}
@@ -422,7 +425,14 @@ func (m *MigrationHTTPState) retainedAgentDigest(ctx context.Context, tx *public
 	}
 	handoff := sourcetransferstage.PostgresHandoff{Slug: tx.Slug, Anchors: claim.roster.Anchors, Current: tx.current, Ops: ops}
 	digest, err := tx.treeDigest(ctx, filepath.Join(tx.root, rel))
-	if err != nil || handoff.VerifyRetainedAgent(ctx, tx.root, landing, filepath.Base(rel)) != nil {
+	if err != nil {
+		m.syncFailure("publish-agent-retained-digest", err)
+		return "", errRefuseStage
+	}
+	if reason, err := handoff.VerifyRetainedAgentReason(ctx, tx.root, landing, filepath.Base(rel)); err != nil {
+		if reason != "" {
+			m.syncFailure("publish-agent-retained-"+reason, err)
+		}
 		return "", errRefuseStage
 	}
 	return digest, nil

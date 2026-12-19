@@ -30,6 +30,12 @@ func (m *MigrationHTTPState) syncFailure(stage string, err error) {
 		"precopy-receipt", "precopy-tree", "precopy-claim", "precopy-identity", "precopy-owner", "precopy-baseline",
 		"precopy-roots", "precopy-retained", "precopy-existing", "precopy-copy", "precopy-proof", "precopy-authority", "precopy-install",
 		"publish-agent-claim", "publish-agent-layout", "publish-agent-anchor", "publish-agent-catalog",
+		"publish-agent-retained-first-store", "publish-agent-retained-first-sessions", "publish-agent-retained-digest",
+		"publish-agent-retained-roster", "publish-agent-retained-source-tree", "publish-agent-retained-landing-anchor",
+		"publish-agent-retained-stores", "publish-agent-retained-store-verify", "publish-agent-retained-detached-agent-dir",
+		"publish-agent-retained-detached-sqlite", "publish-agent-retained-detached-dir", "publish-agent-retained-detached-file",
+		"publish-agent-retained-detached-meta", "publish-agent-retained-held-dir", "publish-agent-retained-held-mismatch",
+		"publish-agent-retained-held-missing",
 		"publish-install", "restore", "projects", "profiles",
 		"apply", "verify", "verify-revision", "verify-roster", "verify-bindings",
 		"verify-accounts", "verify-dormant", "verify-authority", "verify-reload", "commit", "ack":
