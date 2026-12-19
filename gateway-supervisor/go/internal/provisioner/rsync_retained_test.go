@@ -18,6 +18,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/projectstorage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfiglease"
 )
@@ -1155,5 +1156,129 @@ func TestRetainedHeldBuilderRollbackFromUncommittedFinal(t *testing.T) {
 	check(os.MkdirAll(slot, 0700))
 	if _, err := m.rollbackIncoming(ctx, "alice", migration); !errors.Is(err, errRefuseStage) {
 		t.Fatalf("expected rollbackIncoming replay to refuse when publishing/ exists, got %v", err)
+	}
+}
+
+func TestRetainedBuilderRollbackSourceReceipt(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const migration = "mig-builder-activate-builder-g27"
+	rawRoot, err := os.MkdirTemp("/tmp", "held-src-")
+	check(err)
+	defer os.RemoveAll(rawRoot)
+	root, err := filepath.EvalSymlinks(rawRoot)
+	check(err)
+	write := func(base, rel, body string) {
+		t.Helper()
+		path := filepath.Join(base, rel)
+		check(os.MkdirAll(filepath.Dir(path), 0700))
+		check(os.WriteFile(path, []byte(body), 0600))
+	}
+
+	plan, _, _ := anchorTransferFixture(t)
+	m, _ := retainedBuilderTarget(t, root, 27, "lease-27", migration, plan.Anchors)
+	m.finalCandidate = &finalTransferCandidate{ops: plan.Ops}
+	check(os.MkdirAll(filepath.Join(root, "agents"), 0700))
+	write(root, "customers/alice/local", "retained-workspace")
+	write(root, "git-metadata/alice/head", "retained-git")
+
+	check(m.ReadinessGate.Hold())
+	_, err = m.ProcessGate.HoldPrelaunch("pod")
+	check(err)
+	_, err = m.ProcessGate.HydrateTarget("pod", surgeopenclaw.MigrationRequest{MigrationID: migration, Slug: "alice", TargetPodUID: "pod"})
+	check(err)
+
+	sock, err := net.Listen("unix", surgeopenclaw.SocketPath(root))
+	check(err)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var action surgeopenclaw.SupervisorRequest
+		if json.NewDecoder(r.Body).Decode(&action) != nil || action.Action != "unreserve" {
+			w.WriteHeader(400)
+			return
+		}
+		st, e := m.ProcessGate.UnreserveTarget("pod", surgeopenclaw.MigrationRequest{
+			MigrationID: action.MigrationID, Slug: action.Slug, TargetPodUID: action.TargetPodUID,
+		})
+		if e != nil {
+			w.WriteHeader(409)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(st)
+	})}
+	go server.Serve(sock)
+	defer server.Close()
+
+	preScope := transferScope{migration, "alice", "pre"}
+	preClaim, err := m.transferClaim(ctx, preScope, false)
+	check(err)
+	preSession := &rsyncImportSession{transferScope: preScope, stage: t.TempDir(), finalClaim: &preClaim}
+	write(preSession.stage, "customers/alice/local", "incoming")
+	write(preSession.stage, "git-metadata/alice/head", "incoming")
+	check(m.noteIncoming(ctx, preSession, "", nil, nil))
+	check(m.installReceived(ctx, preSession))
+
+	receiptFile := filepath.Join(root, ".octogee-migration-activation", "alice", "activation.json")
+	writeSource := func(migID string) {
+		t.Helper()
+		epoch := int64(1)
+		body, e := json.Marshal(map[string]any{
+			"sourceWorkspaceIdentities": sourcetransferstage.IdentityCustody{
+				MigrationID: migID,
+				UID:         "u-alice",
+				GatewayID:   "gw-alice",
+				PodUID:      "pod",
+				Epoch:       &epoch,
+			},
+		})
+		check(e)
+		check(os.MkdirAll(filepath.Dir(receiptFile), 0700))
+		check(os.WriteFile(receiptFile, body, 0600))
+		got, e := sourcetransferstage.SourceReceipt(root, "alice")
+		check(e)
+		if got.MigrationID != migID {
+			t.Fatalf("expected written source receipt migration %q, got %q", migID, got.MigrationID)
+		}
+	}
+
+	// Same-migration source receipt must still refuse rollback on an isolated retained target.
+	writeSource(migration)
+	if _, err := m.rollbackIncoming(ctx, "alice", migration); !errors.Is(err, errRefuseStage) {
+		t.Fatalf("expected rollbackIncoming to refuse same-migration source receipt, got %v", err)
+	}
+
+	// Non-retained receipt must still refuse even when the source receipt is from a prior migration.
+	writeSource("mig-builder-return-gw-alice-g25")
+	file, err := publicationFile(root, "alice", "incoming.json")
+	check(err)
+	var rec incomingReceipt
+	check(readReceipt(file, &rec))
+	nonRetained := rec
+	nonRetained.Retained = nil
+	if _, err := m.incomingCurrent(ctx, nonRetained); !errors.Is(err, errRefuseStage) {
+		t.Fatalf("expected incomingCurrent to refuse stale source receipt when Retained is nil, got %v", err)
+	}
+
+	// Malformed leftover source receipt is ignored for an isolated retained target.
+	check(os.WriteFile(receiptFile, []byte("{corrupt"), 0600))
+	if held, err := m.incomingCurrent(ctx, rec); err != nil || !held {
+		t.Fatalf("expected incomingCurrent to ignore corrupt stale source receipt on isolated retained target, held=%v err=%v", held, err)
+	}
+
+	// Prior-migration source receipt is ignored and rollback succeeds cleanly.
+	writeSource("mig-builder-return-gw-alice-g25")
+	cancelled, err := m.rollbackIncoming(ctx, "alice", migration)
+	check(err)
+	if !cancelled {
+		t.Fatal("expected rollbackIncoming=true with prior-migration source receipt")
+	}
+	st, err := m.ProcessGate.Read()
+	check(err)
+	if st == nil || st.Role != "normal" || st.Mode != "held" || st.Phase != "held" || st.TerminalTarget == nil || st.TerminalTarget.MigrationID != migration {
+		t.Fatalf("expected unreserved normal/held/held gate after rollback, got %+v", st)
 	}
 }

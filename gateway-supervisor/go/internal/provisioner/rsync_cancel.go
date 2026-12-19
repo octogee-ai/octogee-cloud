@@ -124,9 +124,11 @@ func (m *MigrationHTTPState) incomingCurrent(ctx context.Context, state incoming
 		m.syncFailure("rollback-pod-mismatch", errRefuseStage)
 		return false, errRefuseStage
 	}
-	if _, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, slug); !errors.Is(err, os.ErrNotExist) {
-		m.syncFailure("rollback-source-receipt", errRefuseStage)
-		return false, errRefuseStage
+	if src, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, slug); !errors.Is(err, os.ErrNotExist) {
+		if !l.Isolated || state.Retained == nil || err == nil && src.MigrationID == state.Migration {
+			m.syncFailure("rollback-source-receipt", errRefuseStage)
+			return false, errRefuseStage
+		}
 	}
 	slot, err := publicationFile(m.OpenClawDir, slug, "publishing")
 	if err != nil {

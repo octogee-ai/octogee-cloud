@@ -193,6 +193,34 @@ func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM
 	pre.Status, pre.Error = "succeeded", nil
 	check(db.MigrationTasks.Claim(ctx, *pre, pre.Revision, false))
 	check(verify())
+	// A draining Shared source that is still serving the owner remains eligible, while retired is refused.
+	check(db.Gateways.PatchRoot(ctx, source, rec{"desiredStatus": "draining"}, nil))
+	check(verify())
+	check(db.Gateways.PatchRoot(ctx, source, rec{"desiredStatus": "retired"}, nil))
+	refuse("retired Shared source")
+	check(db.Gateways.PatchRoot(ctx, source, rec{"desiredStatus": "running"}, nil))
+
+	// A held unreserved guest with an older unavailable boot-recovery probe still passes
+	// when its vmImages and heartbeat observations are fresh post-completion.
+	heldGuest := *guestRecord
+	heldGuest.Heartbeat = maps.Clone(guestRecord.Heartbeat)
+	heldGuest.Heartbeat["status"] = "booting"
+	heldGuest.Heartbeat["startedAt"] = now - 30
+	heldGuest.Heartbeat["openclawProcess"] = rec{"state": "held"}
+	heldGuest.VMBootRecovery = maps.Clone(guestRecord.VMBootRecovery)
+	heldGuest.VMBootRecovery["ready"] = false
+	heldGuest.VMBootRecovery["bundleVersion"] = "unavailable"
+	heldGuest.VMBootRecovery["observedAt"] = now - 30
+	if err := adminapi.CheckRollbackPark(ctx, db, *running, &heldGuest, op, now, false); err != nil {
+		t.Fatalf("expected held unreserved guest with older unavailable boot-recovery sample to pass, got %v", err)
+	}
+	staleReadyGuest := *guestRecord
+	staleReadyGuest.VMBootRecovery = maps.Clone(guestRecord.VMBootRecovery)
+	staleReadyGuest.VMBootRecovery["observedAt"] = now - 30
+	if err := adminapi.CheckRollbackPark(ctx, db, *running, &staleReadyGuest, op, now, false); err == nil {
+		t.Fatal("accepted ready guest with pre-completion vmBootRecovery observation")
+	}
+
 	tr.RestoredTo = id
 	check(db.ScheduleTransfers.Put(ctx, tr))
 	refuse("schedules restored on Builder")
