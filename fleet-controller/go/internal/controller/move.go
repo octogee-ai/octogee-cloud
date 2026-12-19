@@ -227,9 +227,7 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 	if err != nil {
 		return err
 	}
-	tag, _, _ := strings.Cut(pod.Image, "@")
-	tag = tag[strings.LastIndex(tag, ":")+1:]
-	versionOK := h.Version == tag || strings.HasSuffix(pod.Image, ":"+h.Version)
+	versionOK := reportedVersionMatchesImage(h.Version, pod.Image)
 	if !versionOK && source != nil && source.Request.From == id && source.Source.DesiredStatus == "draining" && h.StartedAt > 0 {
 		versionOK, err = d.drainingSourceVersion(ctx, source.Source, pod, h.Version)
 		if err != nil {
