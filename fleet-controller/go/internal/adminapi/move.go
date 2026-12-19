@@ -173,7 +173,14 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 	if err != nil {
 		return "", err
 	}
-	if len(ops) > 0 {
+	var supersededPrewarms []platformstate.OperationRecord
+	parkedID := asString(u.ActivationLease["targetGatewayId"])
+	drainSupersede := m.Source == placementSource && source.GatewayClass == "shared" && target.GatewayClass == "shared" && source.DesiredStatus == "draining" && parkedID != ""
+	for _, op := range ops {
+		if drainSupersede && UntouchedBackgroundPrewarm(op, parkedID) {
+			supersededPrewarms = append(supersededPrewarms, op)
+			continue
+		}
 		return refuse("another owner operation is active")
 	}
 	l := u.ActivationLease
@@ -304,6 +311,15 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 		return "rearmed", nil
 	}
 	if !dry {
+		for _, prewarm := range supersededPrewarms {
+			if err := tx.Journal.PatchOperation(ctx, prewarm.ID, map[string]any{
+				"status": "failed", "error": "draining Shared source supersedes background prewarm",
+				"completedAt": now, "lastProgressAt": now,
+				"output": map[string]any{"prewarmState": "superseded"}, "nextAttemptAt": platformstate.Clear,
+			}, &platformstate.OperationFence{Revision: prewarm.Revision, Statuses: []string{"pending"}}); err != nil {
+				return "", err
+			}
+		}
 		if err := tx.Journal.CreateOperation(ctx, map[string]any{"id": m.ID, "kind": "migrate-user", "status": "pending", "origin": "automatic", "createdBy": placementActor, "createdAt": now, "input": input, "steps": []any{}, "gatewayId": m.To, "inputUid": m.UID}); err != nil {
 			return "", err
 		}
