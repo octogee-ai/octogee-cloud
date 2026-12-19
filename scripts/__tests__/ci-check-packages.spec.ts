@@ -40,7 +40,7 @@ describe("package checks selected before runner allocation", () => {
 
   it("includes build consumers and combines changed components", () => {
     expect(names(["llm-broker/go/main.go", "fleet-controller/go/main.go"])).toEqual([
-      "scripts", "go-postgres", "llm-broker", "fleet-controller", "platform-api", "tests", "release-artifacts",
+      "scripts", "go-postgres", "go-postgres-fleet", "llm-broker", "fleet-controller", "platform-api", "tests", "release-artifacts",
     ]);
   });
 

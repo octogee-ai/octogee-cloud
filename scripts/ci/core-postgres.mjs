@@ -102,9 +102,11 @@ function recordStepFailure(failures, label, fn) {
 }
 
 function parseMode(only) {
-  if (only === "all") return { runTs: true, runGo: true };
-  if (only === "ts") return { runTs: true, runGo: false };
-  if (only === "go") return { runTs: false, runGo: true };
+  if (only === "all") return { runTs: true, runGoFleet: true, runGoOther: true };
+  if (only === "ts") return { runTs: true, runGoFleet: false, runGoOther: false };
+  if (only === "go") return { runTs: false, runGoFleet: true, runGoOther: true };
+  if (only === "go-fleet") return { runTs: false, runGoFleet: true, runGoOther: false };
+  if (only === "go-other") return { runTs: false, runGoFleet: false, runGoOther: true };
   throw new Error(`Unsupported core-postgres mode: ${only}`);
 }
 
@@ -121,14 +123,20 @@ function runTsPostgresSuites({ failures, qualifier, nativeDdlPath, sourceSha, ch
   recordStepFailure(failures, "PostgreSQL state pin-roll failed", () => runStatePinRollCheck({ bin, connection, directory, socket, checkout, env, run }));
 }
 
-function runGoPostgresSuites({ failures, env, run }) {
-  recordStepFailure(failures, "Go core PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "./..."], { cwd: join(root, "core/go"), env }));
-  // Go applies this limit to the entire package. The controller race suite simulates
-  // hours of restart and recovery ticks against PostgreSQL and can exceed two minutes.
-  recordStepFailure(failures, "Go fleet PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "300s", "-count=1", "-run", "^TestPostgres", "./internal/controller", "./internal/adminapi", "./internal/migration"], { cwd: join(root, "fleet-controller/go"), env }));
-  recordStepFailure(failures, "Go platform API PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "-run", "^TestPostgres", "./internal/...", "./cmd/octogee-api"], { cwd: join(root, "platform-api/go"), env }));
-  recordStepFailure(failures, "Go gateway supervisor PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "-run", "^TestPostgres", "./internal/..."], { cwd: join(root, "gateway-supervisor/go"), env }));
-  recordStepFailure(failures, "Go broker ledger integration failed", () => run("go", ["test", "-race", "-timeout", "60s", "-count=1", "-run", "^TestPostgresUsageLedgerContracts$", "./internal/pgstore"], { cwd: join(root, "llm-broker/go"), env }));
+function runGoPostgresSuites({ failures, env, run, runGoFleet = true, runGoOther = true }) {
+  if (runGoOther) {
+    recordStepFailure(failures, "Go core PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "./..."], { cwd: join(root, "core/go"), env }));
+  }
+  if (runGoFleet) {
+    // Go applies this limit to the entire package. The controller race suite simulates
+    // hours of restart and recovery ticks against PostgreSQL and can exceed two minutes.
+    recordStepFailure(failures, "Go fleet PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "300s", "-count=1", "-run", "^TestPostgres", "./internal/controller", "./internal/adminapi", "./internal/migration"], { cwd: join(root, "fleet-controller/go"), env }));
+  }
+  if (runGoOther) {
+    recordStepFailure(failures, "Go platform API PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "-run", "^TestPostgres", "./internal/...", "./cmd/octogee-api"], { cwd: join(root, "platform-api/go"), env }));
+    recordStepFailure(failures, "Go gateway supervisor PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "-run", "^TestPostgres", "./internal/..."], { cwd: join(root, "gateway-supervisor/go"), env }));
+    recordStepFailure(failures, "Go broker ledger integration failed", () => run("go", ["test", "-race", "-timeout", "60s", "-count=1", "-run", "^TestPostgresUsageLedgerContracts$", "./internal/pgstore"], { cwd: join(root, "llm-broker/go"), env }));
+  }
 }
 
 function stopPrivateCluster({ started, data, directory, server }) {
@@ -143,7 +151,7 @@ function stopPrivateCluster({ started, data, directory, server }) {
 }
 
 export function runCorePostgresChecks({ only = "all" } = {}) {
-  const { runTs, runGo } = parseMode(only);
+  const { runTs, runGoFleet, runGoOther } = parseMode(only);
   const bin = "/usr/lib/postgresql/16/bin";
   const run = (command, args, options = {}) => execFileSync(command, args, { cwd: root, stdio: "inherit", ...options });
   const server = (command, args) => process.getuid?.() === 0
@@ -188,7 +196,7 @@ export function runCorePostgresChecks({ only = "all" } = {}) {
     env.OCTOGEE_TEST_NATIVE_AGENT_DDL = nativeDdlPath;
     const failures = [];
     if (runTs) runTsPostgresSuites({ failures, qualifier, nativeDdlPath, sourceSha, checkout, suites, data, directory, server, bin, connection, socket, env, run });
-    if (runGo) runGoPostgresSuites({ failures, env, run });
+    if (runGoFleet || runGoOther) runGoPostgresSuites({ failures, env, run, runGoFleet, runGoOther });
     if (failures.length) throw new Error(failures.join("\n"));
   } finally {
     stopPrivateCluster({ started, data, directory, server });
