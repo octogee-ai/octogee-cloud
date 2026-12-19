@@ -439,7 +439,10 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 	return h.verifyHeldAnchor(ctx, root, expected)
 }
 
-var prelaunchArchive = regexp.MustCompile(`^held-[a-zA-Z0-9]{6}$`)
+// preservePrelaunchAgentAnchors creates held-[a-zA-Z0-9]{6} directories;
+// earlier Go builds used os.MkdirTemp(archiveRoot, "held-"), which emits
+// held-[0-9]{1,10}. Match both formats while still validating every anchor.
+var prelaunchArchive = regexp.MustCompile(`^held-([a-zA-Z0-9]{6}|[0-9]{1,10})$`)
 
 // preservePrelaunchAgentAnchors moves closed identities into mkdtemp directories.
 // Require at least one matching backup and reject conflicting same-agent evidence.

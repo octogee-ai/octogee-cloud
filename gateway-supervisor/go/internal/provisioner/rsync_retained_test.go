@@ -223,6 +223,64 @@ func TestRetainedBuilderDetachedDoctorMigrationBackup(t *testing.T) {
 	}
 }
 
+func TestRetainedBuilderDetachedLegacyMkdirTempHeldArchive(t *testing.T) {
+	plan, landing, _ := anchorTransferFixture(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := plan.Anchors[0].AgentID
+	agentDir := filepath.Dir(runtimerestore.AgentStorePath(root, id))
+	sessionsDir := filepath.Join(filepath.Dir(agentDir), "sessions")
+	for _, dir := range []string{agentDir, sessionsDir} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(sessionsDir, "prior.jsonl"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Earlier Go prelaunch runs used os.MkdirTemp(archiveRoot, "held-"), producing held-<uint32>.
+	held := filepath.Join(root, ".octogee-prelaunch-anchors", "held-3948172645", id+".sqlite")
+	if err := os.MkdirAll(filepath.Dir(held), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.Ops.WriteAnchorTempFile(t.Context(), held, runtimerestore.PostgresAnchor{StoreID: plan.Anchors[0].StoreID, Schema: plan.Anchors[0].Schema}); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err != nil {
+		t.Fatalf("rejected detached agent with legacy os.MkdirTemp held anchor: %v", err)
+	}
+	// Conflicting legacy archive for the same agent must still be rejected.
+	conflict := filepath.Join(root, ".octogee-prelaunch-anchors", "held-123456789", id+".sqlite")
+	if err := os.MkdirAll(filepath.Dir(conflict), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.Ops.WriteAnchorTempFile(t.Context(), conflict, runtimerestore.PostgresAnchor{StoreID: "22222222-2222-4222-8222-222222222222", Schema: plan.Anchors[0].Schema}); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err == nil {
+		t.Fatal("accepted conflicting legacy os.MkdirTemp held anchor")
+	}
+	if err := os.RemoveAll(filepath.Dir(conflict)); err != nil {
+		t.Fatal(err)
+	}
+	// Unrecognized directory names must not satisfy held-anchor verification.
+	if err := os.RemoveAll(filepath.Dir(held)); err != nil {
+		t.Fatal(err)
+	}
+	invalid := filepath.Join(root, ".octogee-prelaunch-anchors", "held-notnumeric1", id+".sqlite")
+	if err := os.MkdirAll(filepath.Dir(invalid), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.Ops.WriteAnchorTempFile(t.Context(), invalid, runtimerestore.PostgresAnchor{StoreID: plan.Anchors[0].StoreID, Schema: plan.Anchors[0].Schema}); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err == nil {
+		t.Fatal("accepted unrecognized held archive directory name")
+	}
+}
+
 func retainedCheck(t *testing.T) func(error) {
 	t.Helper()
 	return func(err error) {
