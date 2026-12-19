@@ -472,89 +472,93 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			} else if _, err := d.freshPods(ctx, pair.root.GatewayID, []surge.SurgePod{pair.pod}); err != nil {
 				return err
 			}
-			build, err := d.moveBuildFor(ctx, pair.root, pair.pod, held && building && pair.root.GatewayID == to)
-			if err != nil {
-				return err
-			}
-			if sha != "" && sha != build {
-				allowed := false
-				if building {
-					shared, sErr := d.store.Gateways.GetRelease(ctx, from, s.Source.DesiredRelease)
-					if sErr != nil {
-						return sErr
-					}
-					isolated, iErr := d.store.Gateways.GetRelease(ctx, to, s.Target.DesiredRelease)
-					if iErr != nil {
-						return iErr
-					}
-					if shared != nil && isolated != nil {
-						ok, uErr := d.upgradedParkedBuilderFamily(ctx, s, shared.Payload, isolated)
-						if uErr != nil {
-							return uErr
-						}
-						allowed = ok
-					}
-				}
-				if !allowed {
-					return migration.ErrRuntimeDifferent
-				}
-			}
-			sha = build
-			if !measured {
-				rel, err := d.store.Gateways.GetRelease(ctx, pair.root.GatewayID, pair.root.DesiredRelease)
+			if !migration.RollingBack(s.Operation) {
+				build, err := d.moveBuildFor(ctx, pair.root, pair.pod, held && building && pair.root.GatewayID == to)
 				if err != nil {
 					return err
 				}
-				if rel == nil {
-					return errors.New("missing live gateway release")
-				}
-				profiles := nestedMap(rel.Payload, "profileImages")
-				isolated := nestedMap(profiles, "isolated")
-				if isolated == nil {
-					isolated = nestedMap(profiles, "builder")
-				}
-				liveFamily := "none"
-				if profiles != nil {
-					_, digest, _ := strings.Cut(textField(isolated, "imageTag"), "@")
-					if !digestPattern.MatchString(digest) {
-						return errors.New("unverified builder image family")
+				if sha != "" && sha != build {
+					allowed := false
+					if building {
+						shared, sErr := d.store.Gateways.GetRelease(ctx, from, s.Source.DesiredRelease)
+						if sErr != nil {
+							return sErr
+						}
+						isolated, iErr := d.store.Gateways.GetRelease(ctx, to, s.Target.DesiredRelease)
+						if iErr != nil {
+							return iErr
+						}
+						if shared != nil && isolated != nil {
+							ok, uErr := d.upgradedParkedBuilderFamily(ctx, s, shared.Payload, isolated)
+							if uErr != nil {
+								return uErr
+							}
+							allowed = ok
+						}
 					}
-					liveFamily = digest
+					if !allowed {
+						return migration.ErrRuntimeDifferent
+					}
 				}
-				if family != "" && family != liveFamily {
-					different = true
+				sha = build
+				if !measured {
+					rel, err := d.store.Gateways.GetRelease(ctx, pair.root.GatewayID, pair.root.DesiredRelease)
+					if err != nil {
+						return err
+					}
+					if rel == nil {
+						return errors.New("missing live gateway release")
+					}
+					profiles := nestedMap(rel.Payload, "profileImages")
+					isolated := nestedMap(profiles, "isolated")
+					if isolated == nil {
+						isolated = nestedMap(profiles, "builder")
+					}
+					liveFamily := "none"
+					if profiles != nil {
+						_, digest, _ := strings.Cut(textField(isolated, "imageTag"), "@")
+						if !digestPattern.MatchString(digest) {
+							return errors.New("unverified builder image family")
+						}
+						liveFamily = digest
+					}
+					if family != "" && family != liveFamily {
+						different = true
+					}
+					family = liveFamily
 				}
-				family = liveFamily
 			}
 
 		}
-		if (building || returning) && !measured {
-			shared, err := d.store.Gateways.GetRelease(ctx, from, s.Source.DesiredRelease)
-			if err != nil {
-				return err
-			}
-			isolated, err := d.store.Gateways.GetRelease(ctx, to, s.Target.DesiredRelease)
-			if err != nil {
-				return err
-			}
-			if shared == nil || isolated == nil {
-				return errors.New("isolated release differs from shared guest family")
-			}
-			if !adminapi.SameGuestImages(shared.Payload, isolated.Payload) {
-				ok, err := d.upgradedParkedBuilderFamily(ctx, s, shared.Payload, isolated)
+		if !migration.RollingBack(s.Operation) {
+			if (building || returning) && !measured {
+				shared, err := d.store.Gateways.GetRelease(ctx, from, s.Source.DesiredRelease)
 				if err != nil {
 					return err
 				}
-				if !ok {
+				isolated, err := d.store.Gateways.GetRelease(ctx, to, s.Target.DesiredRelease)
+				if err != nil {
+					return err
+				}
+				if shared == nil || isolated == nil {
 					return errors.New("isolated release differs from shared guest family")
 				}
+				if !adminapi.SameGuestImages(shared.Payload, isolated.Payload) {
+					ok, err := d.upgradedParkedBuilderFamily(ctx, s, shared.Payload, isolated)
+					if err != nil {
+						return err
+					}
+					if !ok {
+						return errors.New("isolated release differs from shared guest family")
+					}
+				}
+			} else if (different || repaired && s.Operation.Status == "pending") && !measured {
+				if err := d.measureSharedPair(ctx, s, src, dst); err != nil {
+					return err
+				}
 			}
-		} else if (different || repaired && s.Operation.Status == "pending") && !measured {
-			if err := d.measureSharedPair(ctx, s, src, dst); err != nil {
-				return err
-			}
+			measured = true
 		}
-		measured = true
 		return nil
 	}
 	if op.Status == "pending" {
@@ -607,7 +611,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			}
 		}
 	}
-	if !targetGone {
+	if !targetGone && !migration.RollingBack(op) {
 		if err := d.privateCoachCompatibility(ctx, initial, src, dst); err != nil {
 			return err
 		}
