@@ -1,6 +1,7 @@
 package provisioner
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -25,7 +26,15 @@ func interruptTransfer(t *testing.T, receiver *transferListener) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := bufio.NewReader(c).ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
 	_ = c.Close()
+	select {
+	case <-receiver.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("receiver did not notice the dropped connection")
+	}
 }
 
 func TestNativeRsyncTypeScriptPeer(t *testing.T) {
