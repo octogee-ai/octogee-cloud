@@ -240,8 +240,8 @@ importers:
   core:
     dependencies:
       '@google-cloud/secret-manager':
-        specifier: ^8.0.0
-        version: 8.0.0
+        specifier: ^8.1.0
+        version: 8.1.0
       '@octogee/shared':
         specifier: workspace:*
         version: link:../shared
@@ -1245,8 +1245,8 @@ packages:
     resolution: {integrity: sha512-/+RvLJ5u+WhGay6Z3aY6OApDQmNqq1427Mmt7Eov9kYp69gdUiGSwFnygeTxfz69XBtYZLAnWikGMIoFXtKt+A==}
     engines: {node: '>=22'}
 
-  '@google-cloud/secret-manager@8.0.0':
-    resolution: {integrity: sha512-RUvUiFBuhsNvK8Mj9Mo116rLB3TsS+8r+LufOWiFvyF8r4A8m/l5Tx5+8PcfL4OTrHjGdCBdcERsvuDFGD/pMw==}
+  '@google-cloud/secret-manager@8.1.0':
+    resolution: {integrity: sha512-Dj2UavGJqJr5bnaWmIEu/fZMNxe7rt3s8KHPFxUaEuox/TtWaV/8Yo5R54eiQ7m1uSn/HBt+eJybXnKlTEq+jA==}
     engines: {node: '>=22'}
 
   '@google-cloud/storage@8.4.0':
@@ -4279,7 +4279,7 @@ snapshots:
 
   '@google-cloud/promisify@6.2.1': {}
 
-  '@google-cloud/secret-manager@8.0.0':
+  '@google-cloud/secret-manager@8.1.0':
     dependencies:
       google-gax: 6.17.0
     transitivePeerDependencies:
