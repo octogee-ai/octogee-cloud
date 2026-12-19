@@ -286,8 +286,8 @@ importers:
         specifier: ^3.1185.0
         version: 3.1185.0
       '@google-cloud/kms':
-        specifier: ^6.4.0
-        version: 6.4.0
+        specifier: ^6.5.0
+        version: 6.5.0
       '@google-cloud/storage':
         specifier: ^9.1.0
         version: 9.1.0
@@ -1229,8 +1229,8 @@ packages:
     resolution: {integrity: sha512-arD6dY7H8G1647OqxHmgxb3m1IYAAoVDm9ev/MW1meQRl1XuaNP8j/aGT5HPHTeaV/8AHZVGeXwOGTovWvIKIA==}
     engines: {node: '>=22'}
 
-  '@google-cloud/kms@6.4.0':
-    resolution: {integrity: sha512-vbTghmqtxPLTZN5tNMcWKO0qKe91+GFtOa6Yia/O/BQzyKii0Jx8xJQU9AYdJ5XHqyzudYbAO2bFzAJGhm9+bw==}
+  '@google-cloud/kms@6.5.0':
+    resolution: {integrity: sha512-gK/yTr81GEBRD73lHWvnEjmiBhExRnr/ChIXKhJFaRdCWOf7tZhzCtIJDNxI/KxeDDX4NAl0ep9S9Wh/E6P/hA==}
     engines: {node: '>=22'}
 
   '@google-cloud/paginator@7.2.0':
@@ -4264,7 +4264,7 @@ snapshots:
       - supports-color
     optional: true
 
-  '@google-cloud/kms@6.4.0':
+  '@google-cloud/kms@6.5.0':
     dependencies:
       google-gax: 6.17.0
     transitivePeerDependencies:
