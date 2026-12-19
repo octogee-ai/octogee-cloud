@@ -22,6 +22,31 @@ type CutoverState struct {
 }
 
 func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformstate.GatewayAssignment, []platformstate.AgentStoreRecord, error) {
+	if in.Diskless && in.ReturnLease != "" && !verifiedDisklessCutover(s.Op) {
+		return platformstate.GatewayAssignment{}, nil, errDisklessWriter
+	}
+	return planHandoff(in, s, now)
+}
+
+// CheckStoreHandoff checks ownership before the dry run and again during final
+// import. Target verification depends on that import and is required only by
+// PlanSharedCutover. This check never returns an assignment to commit.
+func CheckStoreHandoff(in HandoffRequest, s CutoverState, now int64) error {
+	if in.Diskless && in.ReturnLease != "" {
+		steps := s.Op.Steps
+		if len(steps) == 0 {
+			return errors.New("missing diskless return step")
+		}
+		step, _ := steps[len(steps)-1].(map[string]any)
+		if step["status"] != "running" || (step["name"] != removeStep && step["name"] != finalStep) {
+			return errors.New("unexpected diskless return step for store handoff")
+		}
+	}
+	_, _, err := planHandoff(in, s, now)
+	return err
+}
+
+func planHandoff(in HandoffRequest, s CutoverState, now int64) (platformstate.GatewayAssignment, []platformstate.AgentStoreRecord, error) {
 	var empty platformstate.GatewayAssignment
 	a, u, op := s.SourceAssignment, s.User, s.Op
 	if in.MigrationID == "" || len(in.Anchors) == 0 || in.ClaimStartedAt > now || op.Status != "running" || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.CutoverCommittedAt != nil || op.Input["uid"] != in.UID || op.Input["userSlug"] != in.Slug || op.Input["fromGatewayId"] != in.From || op.Input["toGatewayId"] != in.To {
@@ -32,7 +57,7 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 			return empty, nil, errors.New("shared release or shard changed")
 		}
 	}
-	if !validDisklessMove(s.Source, s.Target, op, in) || in.Diskless && (u.Fences.PendingNativeSchedulerRetirement != nil || in.ReturnLease != "" && !verifiedDisklessCutover(op)) {
+	if !validDisklessMove(s.Source, s.Target, op, in) || in.Diskless && u.Fences.PendingNativeSchedulerRetirement != nil {
 		return empty, nil, errDisklessWriter
 	}
 	if s.Source.DesiredStatus != "draining" && s.Source.DesiredStatus != "running" || s.Target.DesiredStatus != "running" || s.Source.DesiredRelease != in.FromRelease || s.Target.DesiredRelease != in.ToRelease {

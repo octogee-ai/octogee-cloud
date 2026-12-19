@@ -947,6 +947,31 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			testPlacementVerb(t, db, uid, "placement-migrations", fmt.Sprintf(`{"operationId":%q,"slug":%q,"fromGatewayId":%q,"toGatewayId":%q,"expectedTargetUsersAtMost":0,"source":"builder-activation-lease"}`, id, slug, from, to))
 			sm.Source, sm.Target = sm.Target, sm.Source
 			sm.Source.Ready = true
+			// Exercise the production store-authority checks on both sides of the
+			// source flush. Neither can require the later target verification.
+			probe := deploymentReconciler{store: db, now: sm.Worker.Now, env: map[string]string{
+				"OPENCLAW_AGENT_STORE_ADMIN_DSN":  "postgres://fixture/store",
+				"OPENCLAW_AGENT_STORE_CLIENT_DSN": "postgres://fixture/store",
+			}}
+			checkHandoff := func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
+				check(verify(ctx))
+				_, _, err := probe.resolveHandoff(ctx, in)
+				check(err)
+				state, err := migration.ReadSharedCutover(ctx, db, in)
+				check(err)
+				if _, _, err = migration.PlanSharedCutover(in, state, probe.now().UnixMilli()); err == nil {
+					t.Fatal("unverified Starter return allowed to cut over")
+				}
+				state.Source.EphemeralWriter["podUid"] = "replaced"
+				if migration.CheckStoreHandoff(in, state, probe.now().UnixMilli()) == nil {
+					t.Fatal("store handoff accepted a replacement writer")
+				}
+				return nil
+			}
+			sm.Preflight = checkHandoff
+			sm.Worker.PrepareStores = func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) ([]migration.SourceAnchor, error) {
+				return in.Anchors, checkHandoff(ctx, in, verify)
+			}
 			if e := sm.Run(ctx, load()); e == nil || load().CutoverCommittedAt != nil || sends["verify"] != 1 || sends["restore"] != 0 {
 				t.Fatal("return crossed wrong verification receipt", e, sends)
 			}

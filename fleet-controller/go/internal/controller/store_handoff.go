@@ -26,7 +26,7 @@ func (d *deploymentReconciler) resolveHandoff(ctx context.Context, in migration.
 		if err != nil {
 			return err
 		}
-		if _, _, err = migration.PlanSharedCutover(in, state, d.now().UnixMilli()); err != nil {
+		if err = migration.CheckStoreHandoff(in, state, d.now().UnixMilli()); err != nil {
 			return err
 		}
 		source, err := resolveStore(state.Source, &state.User, d.env)
