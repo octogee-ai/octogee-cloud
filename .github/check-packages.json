@@ -24,8 +24,13 @@
     {
       "name": "core",
       "installs": "core",
+      "run": "cd core\npnpm run typecheck\npnpm run build\npnpm test\n"
+    },
+    {
+      "name": "core-postgres",
+      "installs": "core",
       "postgres": true,
-      "run": "cd core\npnpm run typecheck\npnpm run build\npnpm test\nnode ../scripts/ci/core-postgres.mjs --only=ts\n"
+      "run": "cd core\npnpm run build\nnode ../scripts/ci/core-postgres.mjs --only=ts\n"
     },
     {
       "name": "go-postgres",
