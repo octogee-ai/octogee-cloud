@@ -1436,3 +1436,102 @@ func TestWriteBundleUserClaimPreservesClaimedAtAcrossSameLeaseRollout(t *testing
 		t.Fatalf("expected unleased legacy claim to refresh ClaimedAt=12500, got %+v", recLegacy)
 	}
 }
+
+func TestHoldNormalOpenClawAllowsHeldMigrationTarget(t *testing.T) {
+	cases := []struct {
+		name       string
+		holdStatus int
+		holdBody   string
+		statusCode int
+		statusBody string
+		wantErr    string
+	}{
+		{
+			name:       "held pre-cutover target with completionStarted=false is allowed",
+			holdStatus: http.StatusConflict,
+			holdBody:   `{"error":"surge OpenClaw process gate is owned by a migration"}`,
+			statusCode: http.StatusOK,
+			statusBody: `{"version":1,"podUid":"vm-4242","role":"target","mode":"held","phase":"held","migrationId":"mig-builder-activate-gw-g26","slug":"alice","targetPodUid":"vm-4242","completionStarted":false}`,
+		},
+		{
+			name:       "held pre-cutover target without completionStarted field is allowed",
+			holdStatus: http.StatusConflict,
+			holdBody:   `{"error":"surge OpenClaw process gate is owned by a migration"}`,
+			statusCode: http.StatusOK,
+			statusBody: `{"version":1,"podUid":"vm-4242","role":"target","mode":"held","phase":"held","migrationId":"mig-builder-activate-gw-g26","slug":"alice","targetPodUid":"vm-4242"}`,
+		},
+		{
+			name:       "permitted running target is rejected",
+			holdStatus: http.StatusConflict,
+			holdBody:   `{"error":"surge OpenClaw process gate is owned by a migration"}`,
+			statusCode: http.StatusOK,
+			statusBody: `{"version":1,"podUid":"vm-4242","role":"target","mode":"permitted","phase":"running","migrationId":"mig-builder-activate-gw-g26","slug":"alice","targetPodUid":"vm-4242","completionStarted":true}`,
+			wantErr:    "surge OpenClaw process gate is owned by a migration",
+		},
+		{
+			name:       "completing target is rejected",
+			holdStatus: http.StatusConflict,
+			holdBody:   `{"error":"surge OpenClaw process gate is owned by a migration"}`,
+			statusCode: http.StatusOK,
+			statusBody: `{"version":1,"podUid":"vm-4242","role":"target","mode":"held","phase":"completing","migrationId":"mig-builder-activate-gw-g26","slug":"alice","targetPodUid":"vm-4242","completionStarted":true}`,
+			wantErr:    "surge OpenClaw process gate is owned by a migration",
+		},
+		{
+			name:       "target with completionStarted=true is rejected",
+			holdStatus: http.StatusConflict,
+			holdBody:   `{"error":"surge OpenClaw process gate is owned by a migration"}`,
+			statusCode: http.StatusOK,
+			statusBody: `{"version":1,"podUid":"vm-4242","role":"target","mode":"held","phase":"held","migrationId":"mig-builder-activate-gw-g26","slug":"alice","targetPodUid":"vm-4242","completionStarted":true}`,
+			wantErr:    "surge OpenClaw process gate is owned by a migration",
+		},
+		{
+			name:       "held source is rejected",
+			holdStatus: http.StatusConflict,
+			holdBody:   `{"error":"surge OpenClaw process gate is owned by a migration"}`,
+			statusCode: http.StatusOK,
+			statusBody: `{"version":1,"podUid":"vm-4242","role":"source","mode":"held","phase":"held","migrationId":"mig-builder-activate-gw-g26","slug":"alice","targetPodUid":"vm-other"}`,
+			wantErr:    "surge OpenClaw process gate is owned by a migration",
+		},
+		{
+			name:       "other hold-normal error is returned unchanged",
+			holdStatus: http.StatusConflict,
+			holdBody:   `{"error":"openclaw stop timed out"}`,
+			statusCode: http.StatusOK,
+			statusBody: `{"version":1,"podUid":"vm-4242","role":"target","mode":"held","phase":"held","migrationId":"mig-builder-activate-gw-g26","slug":"alice","targetPodUid":"vm-4242","completionStarted":false}`,
+			wantErr:    "openclaw stop timed out",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var actions []string
+			client, _ := newPipeHTTPClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				var req struct {
+					Action string `json:"action"`
+				}
+				_ = json.Unmarshal(b, &req)
+				actions = append(actions, req.Action)
+				w.Header().Set("content-type", "application/json")
+				if req.Action == "status" {
+					w.WriteHeader(tc.statusCode)
+					_, _ = w.Write([]byte(tc.statusBody))
+					return
+				}
+				w.WriteHeader(tc.holdStatus)
+				_, _ = w.Write([]byte(tc.holdBody))
+			}))
+			err := holdNormalOpenClawWithClient(context.Background(), client)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected nil error, got %v (actions=%v)", err, actions)
+				}
+				if !reflect.DeepEqual(actions, []string{"hold-normal", "status"}) {
+					t.Fatalf("expected hold-normal then status, got %v", actions)
+				}
+			} else if err == nil || err.Error() != tc.wantErr {
+				t.Fatalf("expected error %q, got %v (actions=%v)", tc.wantErr, err, actions)
+			}
+		})
+	}
+}

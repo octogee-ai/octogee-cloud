@@ -265,7 +265,8 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 			ready = true
 		}
 		if !ready {
-			if parkedMig != "" && now-number(rt.VMImages["observedAt"]) > 180000 {
+			renderedAt := number(bundle["renderedAt"])
+			if parkedMig != "" && (now-number(rt.VMImages["observedAt"]) > 180000 || (renderedAt > 0 && now-renderedAt > 60000)) {
 				if updater, ok := d.vm.(guestUpdater); ok {
 					observed, err := operateVM(ctx, d.vm, root, *rt, "observe", nil)
 					if err != nil {
