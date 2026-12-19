@@ -258,6 +258,7 @@ describe.skipIf(!dsn)("PostgreSQL fleet registry", { timeout: 30_000 }, () => {
     await vi.waitFor(() => expect(changeKeys(all)).toEqual(["added:flexo"]), WAIT);
     await registry().recordHeartbeat("walter", { status: "ready", mountedCustomers: [] });
     await vi.waitFor(() => expect(changeKeys(all)).toEqual(["added:flexo", "modified:walter"]), WAIT);
+    await vi.waitFor(() => expect(changeKeys(one)).toEqual(["modified:walter"]), WAIT);
     await registry().delete("walter");
     await vi.waitFor(() => expect(changeKeys(all)).toEqual(["added:flexo", "modified:walter", "removed:walter"]), WAIT);
     await vi.waitFor(() => expect(changeKeys(one)).toEqual(["modified:walter", "removed:walter"]), WAIT);
