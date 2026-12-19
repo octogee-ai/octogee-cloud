@@ -33,7 +33,15 @@
       "go": true,
       "goOnly": true,
       "postgres": true,
-      "run": "cd core/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ncd ../..\nnode scripts/ci/core-postgres.mjs --only=go\n"
+      "run": "cd core/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ncd ../..\nnode scripts/ci/core-postgres.mjs --only=go-other\n"
+    },
+    {
+      "name": "go-postgres-fleet",
+      "installs": "go-postgres",
+      "go": true,
+      "goOnly": true,
+      "postgres": true,
+      "run": "node scripts/ci/core-postgres.mjs --only=go-fleet\n"
     },
     {
       "name": "core-testing",
