@@ -126,6 +126,14 @@ func TestCrdtServerMalformedFramesAndDisconnectCleanup(t *testing.T) {
 	if err := healthy.WriteBinary(encodeSyncUpdate(sampleUpdate)); err != nil {
 		t.Fatalf("healthy WriteBinary failed: %v", err)
 	}
+	// Frames from one peer are handled in order, so this reply means the update is stored.
+	if err := healthy.WriteBinary(encodeSyncStep1([]byte{0})); err != nil {
+		t.Fatalf("healthy sync request failed: %v", err)
+	}
+	stored := readPeerTimeout(t, hCh, "healthy stored update")
+	if stored.err != nil || !bytes.Equal(stored.data, encodeSyncStep2(sampleUpdate)) {
+		t.Fatalf("update was not stored: %v %v", stored.data, stored.err)
+	}
 
 	observerTicket := tickets.Issue(WsSession{WorkspaceSlug: "acme", ProjectSlug: "malformed", UID: "obs", Writable: true})
 	observer := dialWhiteboardPeer(t, upgrader, WhiteboardWSPrefix+observerTicket.Ticket, "https://app.example.com")
