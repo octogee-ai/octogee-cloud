@@ -255,7 +255,9 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 		s.cold = true
 	}
 	overdue := resumedByOperation(op, rt, now) && !awaitingResumedGuestReport(op, rt, now)
-	if vmhealth.BootRecoveryBlocked(rt) && !(cold && rt.VM["status"] == "TERMINATED") && !rollingBack && !overdue && !awaitingResumedGuestReport(op, rt, now) {
+	verifiedHeld := op.Status == "running" && op.StartedAt != nil && op.Output["prewarmState"] == "parking" &&
+		number(op.Output["guestVerifiedAt"]) >= *op.StartedAt && vmhealth.UnavailableBootSample(rt, now)
+	if vmhealth.BootRecoveryBlocked(rt) && !(cold && rt.VM["status"] == "TERMINATED") && !rollingBack && !overdue && !awaitingResumedGuestReport(op, rt, now) && !verifiedHeld {
 		if op.Status != "pending" && op.Output["prewarmState"] != "booting" {
 			return s, refuse("boot recovery is blocked")
 		}
@@ -354,13 +356,23 @@ func resumedByOperation(op platformstate.OperationRecord, rt *platformstate.Flee
 	}
 	stale := number(sample["observedAt"]) < started
 	if sample["ready"] == false {
+		if !stale {
+			return vmhealth.UnavailableBootSample(rt, now)
+		}
 		var previous any
 		if op.Output["stoppedReturn"] != nil {
 			previous = op.Output["priorBootSample"]
 		} else if retry := nestedMap(op.Output, "rebuildRetry"); retry != nil {
 			previous = retry["boot"]
+		} else {
+			previous = op.Output["priorBootSample"]
+			if previous == nil {
+				ack := number(rt.VMHome["checkpointAcknowledgedAt"])
+				return sample["bundleVersion"] == "unavailable" && ack > 0 && number(sample["observedAt"]) >= ack &&
+					number(sample["freeBytes"]) >= 2<<30 && number(sample["retainedPoints"]) == 1
+			}
 		}
-		return previous != nil && (stale && previous == helm.CanonicalFingerprint(sample) || vmhealth.UnavailableBootSample(rt, now))
+		return previous != nil && previous == helm.CanonicalFingerprint(sample)
 	}
 	return sample["ready"] == true && stale
 }
@@ -457,9 +469,11 @@ func (d *deploymentReconciler) startGuest(ctx context.Context, s parkedGuest, op
 			return err
 		}
 		out := map[string]any{"retainedVersion": retainedPrewarmVersion, "bundleHash": helm.CanonicalFingerprint(bundle), "prewarmState": "booting", "previousInstanceId": live.runtime.VM["instanceId"], "release": root.DesiredRelease, "previousRelease": *root.LiveRelease, "sourceGatewayId": s.assignment.GatewayID, "sourceAssignmentEpoch": s.assignment.Epoch, "guestDisks": disks}
+		if live.cold || (live.rebuildRetry == nil && vmhealth.BootRecoveryBlocked(&live.runtime)) {
+			out["priorBootSample"] = helm.CanonicalFingerprint(live.runtime.VMBootRecovery)
+		}
 		if live.cold {
 			out["stoppedReturn"] = helm.CanonicalFingerprint(live.owner.Fences.PendingNativeSchedulerRetirement)
-			out["priorBootSample"] = helm.CanonicalFingerprint(live.runtime.VMBootRecovery)
 			out["priorImages"] = helm.CanonicalFingerprint(live.runtime.VMImages)
 		} else if live.rebuildRetry != nil {
 			out["rebuildRetry"] = live.rebuildRetry
@@ -472,19 +486,21 @@ func (d *deploymentReconciler) verifyGuest(ctx context.Context, s parkedGuest, o
 	payload := nestedMap(op.Input, "payload")
 	now := d.now().UnixMilli()
 	rel := platformstate.GatewayRelease{Payload: payload}
-	held := textField(op.Input, "operatorMove") != "" && heldGuest(s.root, &s.runtime, &rel, s.bundle, now, "")
+	held := heldGuest(s.root, &s.runtime, &rel, s.bundle, now, "")
 	ready := func(live parkedGuest) bool {
+		sample := live.runtime.VMBootRecovery
+		at := number(sample["observedAt"])
+		since := max(*op.StartedAt, number(live.runtime.VM["startedAt"]))
+		heldUnavailable := held && vmhealth.UnavailableBootSample(&live.runtime, now) && sample["instanceId"] == vm.ID && at >= since
 		if op.Output["rebuildRetry"] != nil || live.cold {
-			sample := live.runtime.VMBootRecovery
-			at := number(sample["observedAt"])
-			since := max(*op.StartedAt, number(live.runtime.VM["startedAt"]))
-			if sample["ready"] != true || sample["instanceId"] != vm.ID || at < since || at > now ||
+			if (sample["ready"] != true && !heldUnavailable) || sample["instanceId"] != vm.ID || at < since || at > now ||
 				number(live.runtime.Heartbeat["lastHeartbeatAt"]) < since || number(live.runtime.VMImages["observedAt"]) < since ||
-				vmhealth.BootRecoveryBlocked(&live.runtime) {
+				(vmhealth.BootRecoveryBlocked(&live.runtime) && !heldUnavailable) {
 				return false
 			}
 		}
-		if !eligibleVM(live.root, &live.runtime, vm) || number(live.runtime.VMImages["observedAt"]) < *op.StartedAt {
+		if (!eligibleVM(live.root, &live.runtime, vm) && !(heldUnavailable && live.runtime.Lifecycle == "serving" && currentOwnerVMIdentity(live.root, &live.runtime, vm))) ||
+			number(live.runtime.VMImages["observedAt"]) < *op.StartedAt {
 			return false
 		}
 		if held {
@@ -765,7 +781,8 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 			}
 			return d.recordVM(ctx, s.root, vm, "start")
 		}
-		if awaitingResumedGuestReport(op, &s.runtime, d.now().UnixMilli()) {
+		now := d.now().UnixMilli()
+		if awaitingResumedGuestReport(op, &s.runtime, now) && number(s.runtime.VMBootRecovery["observedAt"]) < number(s.runtime.VM["startedAt"]) {
 			return nil
 		}
 		return d.verifyGuest(ctx, s, op, vm, updater)
