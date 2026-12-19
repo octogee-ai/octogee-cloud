@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -27,6 +28,14 @@ func FrozenPrewarmReturn(ctx context.Context, tx *platformstate.Store, root *pla
 		rt.VMImages["instanceId"] != rt.VM["instanceId"] {
 		return false, nil
 	}
+	ok, err := frozenReturnMatch(ctx, tx, root, rt, owner, now, operatorReturn)
+	if err != nil || ok || operatorReturn != "" || rt.VM["status"] != "SUSPENDED" {
+		return ok, err
+	}
+	return rolledBackActivationPark(ctx, tx, root, rt, owner, now)
+}
+
+func frozenReturnMatch(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, now int64, operatorReturn string) (bool, error) {
 	stopped := rt.VM["status"] == "TERMINATED"
 	prewarmed := false
 	if stopped {
@@ -295,6 +304,11 @@ func prewarmedSuspendedReturn(ctx context.Context, tx *platformstate.Store, root
 			return false, nil
 		}
 	}
+	park, _ := returnOp.Output["nativeSourcePark"].(map[string]any)
+	return verifyPrewarmedSuspended(ctx, tx, root, rt, owner, payload, *returnOp.CompletedAt, park["parked"] == "stopped", now)
+}
+
+func verifyPrewarmedSuspended(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, payload map[string]any, floorCompletedAt int64, stoppedReturn bool, now int64) (bool, error) {
 	instance := asString(rt.VM["instanceId"])
 	started, hasStart := parseJSONNumberInt64(rt.VM["startedAt"])
 	imagesAt, hasImages := parseJSONNumberInt64(rt.VMImages["observedAt"])
@@ -357,7 +371,7 @@ func prewarmedSuspendedReturn(ctx context.Context, tx *platformstate.Store, root
 		ptrStringValue(latest.InputUID) != owner.UID || ptrStringValue(latest.GatewayID) != root.GatewayID ||
 		latest.Input["uid"] != owner.UID || latest.Input["gatewayId"] != root.GatewayID ||
 		latest.Input["mode"] != "guest-release" || latest.Input["operatorMove"] != nil ||
-		*latest.StartedAt < *returnOp.CompletedAt || *latest.CompletedAt < *latest.StartedAt || *latest.CompletedAt > now ||
+		*latest.StartedAt < floorCompletedAt || *latest.CompletedAt < *latest.StartedAt || *latest.CompletedAt > now ||
 		latest.Output["retainedVersion"] != "1" ||
 		latest.Output["instanceId"] != instance || latest.Output["previousInstanceId"] != instance ||
 		latest.Output["homeDiskId"] != owner.Home.HomeDisk["id"] ||
@@ -369,8 +383,7 @@ func prewarmedSuspendedReturn(ctx context.Context, tx *platformstate.Store, root
 		started < *latest.StartedAt || verified < started || verified > *latest.CompletedAt || imagesAt < verified {
 		return false, nil
 	}
-	park, _ := returnOp.Output["nativeSourcePark"].(map[string]any)
-	if park["parked"] == "stopped" && latest.Output["stoppedReturn"] != helm.CanonicalFingerprint(owner.Fences.PendingNativeSchedulerRetirement) {
+	if stoppedReturn && latest.Output["stoppedReturn"] != helm.CanonicalFingerprint(owner.Fences.PendingNativeSchedulerRetirement) {
 		return false, nil
 	}
 	allocGen := int64(root.Allocation.Generation)
@@ -380,4 +393,89 @@ func prewarmedSuspendedReturn(ctx context.Context, tx *platformstate.Store, root
 		owner.ActivationLease["status"] == "provisioning" && owner.ActivationLease["targetGatewayId"] == root.GatewayID &&
 		owner.ActivationLease["leaseId"] == root.Allocation.LeaseID
 	return sameGen || wakingGen, nil
+}
+
+// A held activation rolled back and parked by FinishRollbackPark suspends the
+// guest with UnavailableBootSample and stopReason="idle". Accept that parked
+// VM—and any subsequent guest-release prewarm on it—when the exact
+// activation-failed receipt, rolled-back activation op, and guest image proof match.
+func rolledBackActivationPark(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, now int64) (bool, error) {
+	if rt.VM["status"] != "SUSPENDED" || rollbackNumber(rt.VMInstance["replicas"]) != 0 ||
+		rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMHome["returnOperationId"] != nil ||
+		rt.VMHome["restoreCheckpoint"] != nil || rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil ||
+		owner.OpenClaw.ManagedBy == "operator" || strings.HasPrefix(root.Allocation.LeaseID, "operator-") ||
+		!vmhealth.UnavailableBootSample(rt, now) {
+		return false, nil
+	}
+	release, err := tx.Gateways.GetRelease(ctx, root.GatewayID, *root.LiveRelease)
+	if err != nil || release == nil || release.PayloadHash != helm.CanonicalFingerprint(release.Payload) ||
+		!sourceSHAPattern.MatchString(asString(release.Payload["openclawSourceSha"])) ||
+		!guestImageProof(rt, release.Payload) {
+		return false, err
+	}
+	allocGen := root.Allocation.Generation
+	receiptGen := allocGen
+	receipt, err := tx.Users.GetPlacementReceipt(ctx, owner.UID, root.Allocation.LeaseID, allocGen, "activation-failed")
+	if err != nil {
+		return false, err
+	}
+	waking := false
+	if receipt == nil && allocGen > 1 && root.DesiredStatus == "running" &&
+		owner.ActivationLease["status"] == "provisioning" && owner.ActivationLease["targetGatewayId"] == root.GatewayID &&
+		owner.ActivationLease["leaseId"] == root.Allocation.LeaseID && rollbackNumber(owner.ActivationLease["generation"]) == int64(allocGen) {
+		rows, more, err := tx.Users.ListPlacementReceipts(ctx, owner.UID, 200)
+		if err != nil || more {
+			return false, err
+		}
+		for _, row := range rows {
+			if row["kind"] == "activation-failed" && row["gatewayId"] == root.GatewayID &&
+				rollbackNumber(row["generation"]) == int64(allocGen-1) && row["retirementOperationId"] == nil {
+				if receipt != nil {
+					return false, nil
+				}
+				receipt = row
+			}
+		}
+		receiptGen = allocGen - 1
+		waking = receipt != nil
+	}
+	opID := fmt.Sprintf("builder-activate-%s-g%d", root.GatewayID, receiptGen)
+	if receipt == nil || receipt["gatewayId"] != root.GatewayID || receipt["retirementOperationId"] != nil || asString(receipt["operationId"]) != opID {
+		return false, nil
+	}
+	op, err := tx.Journal.GetOperation(ctx, opID)
+	if err != nil || op == nil || op.Kind != "migrate-user" || op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack ||
+		ptrStringValue(op.InputUID) != owner.UID || op.Input["toGatewayId"] != root.GatewayID || op.Input["source"] != leaseSource ||
+		op.StartedAt == nil || op.CompletedAt == nil || *op.StartedAt <= 0 || *op.CompletedAt < *op.StartedAt || *op.CompletedAt > now {
+		return false, err
+	}
+	if rt.VM["stopReason"] == nil {
+		return verifyPrewarmedSuspended(ctx, tx, root, rt, owner, release.Payload, *op.CompletedAt, false, now)
+	}
+	if rt.VM["stopReason"] != "idle" {
+		return false, nil
+	}
+	started, hasStart := parseJSONNumberInt64(rt.VM["startedAt"])
+	imagesAt, hasImages := parseJSONNumberInt64(rt.VMImages["observedAt"])
+	parkedAt, hasParked := parseJSONNumberInt64(rt.VM["updatedAt"])
+	if !hasStart || !hasImages || !hasParked || started <= 0 || started > *op.StartedAt ||
+		imagesAt < *op.CompletedAt || imagesAt > now || parkedAt < *op.CompletedAt || parkedAt > now {
+		return false, nil
+	}
+	if waking {
+		return true, nil
+	}
+	if root.DesiredStatus == "paused" {
+		return true, nil
+	}
+	if root.DesiredStatus == "running" && root.UpdatedBy != "" {
+		pw, err := tx.Journal.GetOperation(ctx, root.UpdatedBy)
+		if err != nil || pw == nil {
+			return false, err
+		}
+		return pw.Kind == "prewarm-gateway" && pw.Status == "running" && pw.Output["prewarmState"] == "booting" &&
+			ptrStringValue(pw.GatewayID) == root.GatewayID && ptrStringValue(pw.InputUID) == owner.UID &&
+			pw.StartedAt != nil && *pw.StartedAt >= *op.CompletedAt, nil
+	}
+	return false, nil
 }

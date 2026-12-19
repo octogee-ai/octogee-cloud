@@ -585,3 +585,365 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 		t.Fatalf("unexpected isolatedEndpoint pod: %+v", pod)
 	}
 }
+
+func TestPostgresRolledBackActivationPrewarmAndDrainSupersede(t *testing.T) {
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
+	}
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("requires Helm")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	type rec = map[string]any
+	ctx := context.Background()
+	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
+	check(err)
+	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-rollback-prewarm-test")
+	check(err)
+	defer pool.Close()
+	schema := fmt.Sprintf("go_rollback_prewarm_%d", time.Now().UnixNano())
+	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
+	check(err)
+	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
+	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+
+	dir := t.TempDir()
+	ca, values := filepath.Join(dir, "ca"), filepath.Join(dir, "values.yaml")
+	check(os.WriteFile(ca, []byte("fixture"), 0600))
+	check(os.WriteFile(values, []byte("gatewayEdge:\n  enabled: true\n  publicAppOrigins: [https://app.example.com]\n"), 0600))
+
+	id, uid, slug, source := "gw-bob", "u-bob", "bob", "shared-warm"
+	home := rec{"id": "44", "sizeGb": 30, "source": "projects/project/zones/zone/disks/home-bob"}
+	alloc := rec{"kind": "disposable-builder", "schemaVersion": 1, "leaseId": "lease-g3", "generation": 3, "claimedByUid": uid}
+
+	digest1 := "sha256:" + strings.Repeat("1", 64)
+	digest2 := "sha256:" + strings.Repeat("2", 64)
+	digest3 := "sha256:" + strings.Repeat("3", 64)
+	tagFor := func(d string) string { return "aaaaaaa-oc2026.12.15@" + d }
+	payloadFor := func(d, sha string) rec {
+		img := func(name string) rec { return rec{"imageRepository": "registry/" + name, "imageTag": tagFor(d)} }
+		p := img("octogee-gateway")
+		p["profileImages"] = rec{"isolated": img("octogee-gateway-builder")}
+		p["gatewayEdgeImage"] = img("gateway-edge")
+		p["openclawSourceSha"] = sha
+		return p
+	}
+	sha1 := strings.Repeat("a", 40)
+	sha2 := strings.Repeat("b", 40)
+	sha3 := strings.Repeat("c", 40)
+	payload1 := payloadFor(digest1, sha1)
+	payload2 := payloadFor(digest2, sha2)
+	payload3 := payloadFor(digest3, sha3)
+
+	container := func(name, repo, digest string, running bool) rec {
+		ref := "registry/" + repo + "@" + digest
+		return rec{"name": name, "running": running, "imageReference": ref, "digests": []any{ref}}
+	}
+
+	activateID := "builder-activate-" + id + "-g3"
+	check(db.Gateways.CreateRoot(ctx, rec{
+		"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 200, "updatedBy": activateID,
+		"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "paused",
+		"configSchemaVersion": 1, "gatewayClass": "isolated", "profile": "isolated", "imageProfile": "isolated",
+		"sizingTier": "s", "sizingProfile": "retained", "ownerUid": uid, "builderSlug": slug, "allocation": alloc,
+	}))
+	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
+		GatewayID: id, Release: 1, CreatedAt: 1, CreatedBy: "fixture",
+		Payload: payload1, PayloadHash: helm.CanonicalFingerprint(payload1),
+	}))
+	check(db.Gateways.CreateRoot(ctx, rec{
+		"gatewayId": source, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture",
+		"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "draining",
+		"configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard",
+	}))
+	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
+		GatewayID: source, Release: 1, CreatedAt: 1, CreatedBy: "fixture",
+		Payload: payload3, PayloadHash: helm.CanonicalFingerprint(payload3),
+	}))
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
+	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: rec{"name": "Bob"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "seed-rollback-parked-owner"}, func(tx *platformstate.Store) error {
+		if err := tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{
+			GatewayID: source, UID: uid, Slug: slug, State: "serving", Epoch: 2,
+			Source: "migrate-user", CreatedAt: 150, UpdatedAt: 180, UpdatedByOperationID: &activateID,
+		}); err != nil {
+			return err
+		}
+		return tx.Users.Patch(ctx, uid, rec{
+			"openclaw": rec{"status": "complete"},
+			"gateway":  rec{"gatewayId": source, "gatewayAssignedAt": 150},
+			"home":     rec{"homeDisk": home},
+		}, nil)
+	}))
+	check(db.Users.SetActivationLease(ctx, uid, rec{
+		"leaseId": "lease-g3", "generation": 3, "targetGatewayId": id, "status": "parked", "parkedAt": 200, "failedAt": 200,
+		"lastError": rec{"at": 200, "code": "activation-migration-failed", "operationId": activateID},
+	}, platformstate.ActivationLeaseFence{HasLeaseID: false}))
+
+	// Failed rolled-back activation + FinishRollbackPark placement receipt + held UnavailableBootSample.
+	check(db.Journal.CreateOperation(ctx, rec{
+		"id": activateID, "kind": "migrate-user", "origin": "automatic", "status": "failed", "rolledBack": true,
+		"createdAt": 100, "startedAt": 120, "completedAt": 180,
+		"createdBy": "glm-controller-placement-policy", "gatewayId": id, "inputUid": uid,
+		"input": rec{"uid": uid, "userSlug": slug, "source": "builder-activation-lease", "fromGatewayId": "shared-old", "toGatewayId": id},
+		"steps": []any{},
+	}))
+	check(db.Users.CreatePlacementReceipt(ctx, uid, rec{
+		"id": "lease-g3_g3_activation-failed", "kind": "activation-failed", "leaseId": "lease-g3", "generation": 3,
+		"gatewayId": id, "operationId": activateID, "retirementOperationId": nil, "recordedAt": 200,
+	}))
+
+	heldSample := rec{
+		"instanceId": "456", "observedAt": 195, "retainedPoints": 1, "ready": false,
+		"freeBytes": int64(3 << 30), "bundleVersion": "unavailable", "currentPointId": "boot-" + strings.Repeat("b", 32),
+	}
+	check(db.FleetRegistry.Create(ctx, rec{
+		"gatewayId": id, "runtime": "gce-vm", "createdAt": 1, "release": 1, "lifecycle": "serving",
+		"helm": rec{}, "lastError": rec{},
+		"heartbeat": rec{"status": "booting", "lastHeartbeatAt": 195},
+		"vm": rec{
+			"instanceName": "name-bob", "zone": "zone", "instanceId": "456", "internalIp": "10.1.1.3",
+			"status": "SUSPENDED", "stopReason": "idle", "startedAt": 50, "updatedAt": 200, "provisioningModel": "STANDARD",
+		},
+		"vmInstance":     rec{"replicas": 0, "ownerUid": uid, "builderSlug": slug},
+		"vmHome":         rec{},
+		"vmBootRecovery": maps.Clone(heldSample),
+		"vmImages": rec{
+			"instanceId": "456", "observedAt": 195,
+			"containers": []any{
+				container("gateway", "octogee-gateway-builder", digest1, true),
+				container("gateway-edge", "gateway-edge", digest1, true),
+			},
+		},
+	}))
+
+	now := int64(300)
+	guest := &warmVM{
+		testVM: testVM{state: compute.VmDescription{
+			ID: "456", Name: "name-bob", Zone: "zone", InternalIP: "10.1.1.3",
+			Status:            "SUSPENDED",
+			ProvisioningModel: compute.ProvisioningStandard,
+			Metadata: map[string]string{
+				"gateway-id":        id,
+				"octogee-owner-uid": uid,
+				"gateway-image":     "registry/octogee-gateway-builder@" + digest1,
+			},
+		}},
+		disks: compute.GuestDisks{Home: home, BootImageID: "77", BootDiskID: "55"},
+	}
+	podUID := compute.GatewayVMPodName(id, "456")
+	heldGen := 3
+	heldMigration := ""
+	key := testFleetKey(t)
+
+	d := deploymentReconciler{
+		store:              db,
+		k8s:                kube.NewClient("fixture", &vmChartTransport{}),
+		vm:                 guest,
+		surge:              prelaunchClient(t, id, key, podUID, "aaaaaaa-oc2026.12.15", &heldGen, &podUID, &heldMigration),
+		chart:              "../../../../charts/octogee-gateway",
+		chartFP:            strings.Repeat("1", 64),
+		namespace:          "fixture",
+		releaseEnvironment: "test",
+		now:                func() time.Time { return time.UnixMilli(now) },
+		env: map[string]string{
+			"GATEWAY_VALUES_FILE":            values,
+			"GATEWAY_VM_KUBERNETES_CA_PATH":  ca,
+			"GATEWAY_VM_KUBERNETES_API_HOST": "10.0.0.2",
+			"GATEWAY_COMPUTE_PROJECT_ID":     "project",
+			"GATEWAY_VM_SPEC_JSON":           `{"desktop":"omarchy","serviceAccountEmail":"fixture","zones":["zone"],"imageFamily":"family","subnetwork":"fixture"}`,
+		},
+	}
+	guest.resumedAt = d.now
+	check(db.Gateways.PutVMRuntime(ctx, id, rec{
+		"gatewayId": id, "renderedAt": 50,
+		"builderIdentity": rec{"ownerUid": uid, "builderSlug": slug, "leaseId": "lease-g3", "generation": 3},
+	}))
+
+	loadOp := func(opID string) platformstate.OperationRecord {
+		t.Helper()
+		op, err := db.Journal.GetOperation(ctx, opID)
+		check(err)
+		return *op
+	}
+	tick := func(opID string) {
+		t.Helper()
+		if at := loadOp(opID).NextAttemptAt; at != nil && *at > now {
+			now = *at
+		}
+		check(d.operationTick(ctx))
+	}
+
+	// 1. An untouched pending background prewarm on a draining Shared source must be superseded cleanly.
+	check(db.Journal.CreateOperation(ctx, rec{
+		"id": "prewarm-draining", "kind": "prewarm-gateway", "status": "pending",
+		"createdAt": 290, "createdBy": "fixture", "gatewayId": id, "inputUid": uid,
+		"input": rec{
+			"uid": uid, "gatewayId": id, "generation": 3, "sourceSha": sha2,
+			"mode": "guest-release", "environmentRollout": true, "payload": payload2,
+		},
+		"steps": []any{},
+	}))
+	tick("prewarm-draining")
+	if got := loadOp("prewarm-draining"); got.Status != "failed" || got.Output["prewarmState"] != "superseded" {
+		t.Fatalf("expected draining source to supersede pending prewarm, got status=%s output=%v err=%v", got.Status, got.Output, got.Error)
+	}
+
+	// 2. Flip Shared source to running and run prewarm #1 directly from FinishRollbackPark (stopReason="idle").
+	check(db.Gateways.PatchRoot(ctx, source, rec{"desiredStatus": "running"}, nil))
+	now = 320
+	check(db.Journal.CreateOperation(ctx, rec{
+		"id": "prewarm-after-rollback-1", "kind": "prewarm-gateway", "status": "pending",
+		"createdAt": 315, "createdBy": "fixture", "gatewayId": id, "inputUid": uid,
+		"input": rec{
+			"uid": uid, "gatewayId": id, "generation": 3, "sourceSha": sha2,
+			"mode": "guest-release", "environmentRollout": true, "payload": payload2,
+		},
+		"steps": []any{},
+	}))
+	for range 3 {
+		now += 10
+		tick("prewarm-after-rollback-1")
+	}
+	if got := loadOp("prewarm-after-rollback-1"); got.Status != "running" || got.Output["priorBootSample"] == nil || strings.Join(guest.events, ",") != "resume" {
+		t.Fatalf("prewarm #1 after rollback-park did not start and resume: status=%s output=%v events=%v", got.Status, got.Output, guest.events)
+	}
+	resumedRT, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	started2 := number(resumedRT.VM["startedAt"])
+	now = started2 + 20
+	sample2 := maps.Clone(heldSample)
+	sample2["observedAt"] = now
+	check(db.FleetRegistry.Patch(ctx, id, rec{
+		"vmBootRecovery": sample2,
+		"heartbeat": rec{
+			"status": "booting", "startedAt": started2 + 5, "lastHeartbeatAt": now,
+			"mountedCustomers":  []string{},
+			"openclawProcess":   rec{"state": "held"},
+			"configuredBuilder": rec{"state": "claimed", "generation": 3},
+		},
+		"vmImages": rec{
+			"instanceId": "456", "observedAt": now,
+			"containers": []any{
+				container("gateway", "octogee-gateway-builder", digest2, true),
+				container("gateway-edge", "gateway-edge", digest2, true),
+			},
+		},
+	}, nil))
+	for range 5 {
+		now += 5
+		tick("prewarm-after-rollback-1")
+	}
+	if got := loadOp("prewarm-after-rollback-1"); got.Status != "succeeded" || got.Output["prewarmState"] != "parked" {
+		t.Fatalf("prewarm #1 after rollback-park did not succeed: status=%s output=%v err=%v", got.Status, got.Output, got.Error)
+	}
+
+	// 3. Prewarm #2 (Digest A -> Digest B) on the prewarmed rollback-parked VM (stopReason=nil) + customer wake.
+	guest.events = nil
+	now += 50
+	check(db.Journal.CreateOperation(ctx, rec{
+		"id": "prewarm-after-rollback-2", "kind": "prewarm-gateway", "status": "pending",
+		"createdAt": now - 5, "createdBy": "fixture", "gatewayId": id, "inputUid": uid,
+		"input": rec{
+			"uid": uid, "gatewayId": id, "generation": 3, "sourceSha": sha3,
+			"mode": "guest-release", "environmentRollout": true, "payload": payload3,
+		},
+		"steps": []any{},
+	}))
+	for range 3 {
+		now += 10
+		tick("prewarm-after-rollback-2")
+	}
+	if got := loadOp("prewarm-after-rollback-2"); got.Status != "running" || strings.Join(guest.events, ",") != "resume" {
+		t.Fatalf("prewarm #2 after rollback-park did not resume: status=%s output=%v events=%v", got.Status, got.Output, guest.events)
+	}
+	resumedRT3, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	started3 := number(resumedRT3.VM["startedAt"])
+	now = started3 + 20
+	sample3 := maps.Clone(heldSample)
+	sample3["observedAt"] = now
+	check(db.FleetRegistry.Patch(ctx, id, rec{
+		"vmBootRecovery": sample3,
+		"heartbeat": rec{
+			"status": "booting", "startedAt": started3 + 5, "lastHeartbeatAt": now,
+			"mountedCustomers":  []string{},
+			"openclawProcess":   rec{"state": "held"},
+			"configuredBuilder": rec{"state": "claimed", "generation": 3},
+		},
+		"vmImages": rec{
+			"instanceId": "456", "observedAt": now,
+			"containers": []any{
+				container("gateway", "octogee-gateway-builder", digest3, true),
+				container("gateway-edge", "gateway-edge", digest3, true),
+			},
+		},
+	}, nil))
+	for range 5 {
+		now += 5
+		tick("prewarm-after-rollback-2")
+	}
+	if got := loadOp("prewarm-after-rollback-2"); got.Status != "succeeded" || got.Output["prewarmState"] != "parked" {
+		t.Fatalf("prewarm #2 after rollback-park did not succeed: status=%s output=%v err=%v", got.Status, got.Output, got.Error)
+	}
+
+	// Customer demand wake on the prewarmed rollback-parked VM (generation 3 -> 4).
+	check(db.Config.PatchOrchestrator(ctx, rec{
+		"sizingProfiles": rec{
+			"retained": rec{
+				"isolation": "isolated", "sizingTier": "s",
+				"computer": rec{
+					"runtime": "gce-vm", "homeSizeGiB": 40, "machineType": "e2-standard-4",
+					"provisioningModel": "STANDARD", "bootDisk": rec{"type": "pd-balanced", "sizeGb": 40},
+				},
+			},
+		},
+	}, ""))
+	release3 := adminapi.ResolvedGatewayRelease{
+		Payload: payload3, Artifact: payload3, PayloadHash: helm.CanonicalFingerprint(payload3),
+		SourceSHA: sha3, ManifestDigest: digest3,
+	}
+	adminHandler := adminapi.NewServer(adminapi.ServerDeps{
+		Store:              db,
+		ReleaseAuthority:   fixtureAuthority{release3},
+		InternalServiceKey: "fixture",
+		Now:                d.now,
+		ReadSizingKey:      func(context.Context, string) (string, error) { return "retained", nil },
+		VerifyHome:         d.verifyHome,
+	}).Handler()
+
+	now += 50
+	check(db.Users.SetActivationLease(ctx, uid, rec{
+		"status": "requested", "leaseId": "lease-g4", "generation": 4,
+		"sourceGatewayId": source, "sourceAssignmentEpoch": 2,
+		"entitlementTier": "retained", "sizingTier": "s", "builderSlug": slug,
+	}, platformstate.ActivationLeaseFence{Statuses: []string{"parked"}}))
+
+	allocReq := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/isolated-gateway/allocate",
+		strings.NewReader(`{"leaseId":"lease-g4","generation":4,"sourceGatewayId":"`+source+`","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"}`))
+	allocReq.Header.Set("Content-Type", "application/json")
+	allocReq.Header.Set("X-Internal-Service-Key", "fixture")
+	allocRec := httptest.NewRecorder()
+	adminHandler.ServeHTTP(allocRec, allocReq)
+	if allocRec.Code != 200 || !strings.Contains(allocRec.Body.String(), `"outcome":"resumed"`) {
+		t.Fatalf("/allocate failed after rollback-park prewarm %d: %s", allocRec.Code, allocRec.Body.String())
+	}
+
+	wakingRoot, err := db.Gateways.GetRoot(ctx, id)
+	check(err)
+	wakingRT, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	now += 10
+	check(d.observeVM(ctx, *wakingRoot, wakingRT))
+	wokenRT, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	if wokenRT.VM["status"] != "RUNNING" || guest.state.Status != "RUNNING" || number(wokenRT.VMInstance["replicas"]) != 1 {
+		t.Fatalf("wakeRetained did not resume rollback-parked prewarmed VM: vm=%v guest=%s", wokenRT.VM, guest.state.Status)
+	}
+}

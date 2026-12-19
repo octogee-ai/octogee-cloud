@@ -42,6 +42,7 @@ const guestResumeReportBound = 20 * time.Minute
 
 var errOperatorPrewarm = errors.New("environment prewarm is ineligible for an operator allocation")
 var errSupersededByWake = errors.New("requested placement supersedes background prewarm")
+var errSupersededByDrain = errors.New("draining Shared source supersedes background prewarm")
 
 // Older controllers could queue an environment update after Product released
 // an operator hold on Shared. A paired operator move owns guest updates for
@@ -160,6 +161,9 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	// migrate until an existing background prewarm has parked the same VM.
 	// Keep the original source ID, epoch and no-conflicting-work checks below.
 	finishingRollout := source.DesiredStatus == "draining" && op.Status == "running" && op.Input["environmentRollout"] == true && op.Input["operatorMove"] == nil
+	if source.DesiredStatus == "draining" && adminapi.UntouchedBackgroundPrewarm(op, id) {
+		return s, errSupersededByDrain
+	}
 	if source.DesiredStatus != "running" && !finishingRollout {
 		return s, refuse("owner source is " + source.DesiredStatus)
 	}
@@ -659,17 +663,17 @@ func (d *deploymentReconciler) rollBackGuest(ctx context.Context, op platformsta
 	})
 	return err
 }
-func (d *deploymentReconciler) supersedePendingPrewarm(ctx context.Context, op platformstate.OperationRecord) error {
+func (d *deploymentReconciler) supersedePendingPrewarm(ctx context.Context, op platformstate.OperationRecord, cause error) error {
 	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "isolated-gateway.supersede-prewarm"}, func(tx *platformstate.Store) error {
 		now := d.now().UnixMilli()
-		if _, e := readParkedGuest(ctx, tx, op, now); !errors.Is(e, errSupersededByWake) {
+		if _, e := readParkedGuest(ctx, tx, op, now); !errors.Is(e, cause) {
 			if e != nil {
 				return e
 			}
-			return errors.New("prewarm wake demand changed")
+			return errors.New("prewarm supersede condition changed")
 		}
 		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{
-			"status": "failed", "error": errSupersededByWake.Error(), "completedAt": now, "lastProgressAt": now,
+			"status": "failed", "error": cause.Error(), "completedAt": now, "lastProgressAt": now,
 			"output": map[string]any{"prewarmState": "superseded"}, "nextAttemptAt": platformstate.Clear,
 		}, opFence(op))
 	})
@@ -683,8 +687,8 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 	var s parkedGuest
 	if err := d.guestAuthority(ctx, op, &s, nil); errors.Is(err, errGuestReportOverdue) {
 		return d.rollBackGuest(ctx, op)
-	} else if errors.Is(err, errSupersededByWake) {
-		return d.supersedePendingPrewarm(ctx, op)
+	} else if errors.Is(err, errSupersededByWake) || errors.Is(err, errSupersededByDrain) {
+		return d.supersedePendingPrewarm(ctx, op, err)
 	} else if errors.Is(err, errOperatorPrewarm) {
 		// Keep the failed request and retry history. Check the same operation
 		// revision under the gateway lock before making just the journal write.
@@ -749,8 +753,8 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 		if vm.Status != s.runtime.VM["status"] {
 			return errors.New("waiting for parked guest")
 		}
-		if err := d.startGuest(ctx, s, op, disks); errors.Is(err, errSupersededByWake) && adminapi.UntouchedBackgroundPrewarm(op, id) {
-			return d.supersedePendingPrewarm(ctx, op)
+		if err := d.startGuest(ctx, s, op, disks); (errors.Is(err, errSupersededByWake) || errors.Is(err, errSupersededByDrain)) && adminapi.UntouchedBackgroundPrewarm(op, id) {
+			return d.supersedePendingPrewarm(ctx, op, err)
 		} else {
 			return err
 		}
