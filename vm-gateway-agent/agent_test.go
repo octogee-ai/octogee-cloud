@@ -1535,3 +1535,88 @@ func TestHoldNormalOpenClawAllowsHeldMigrationTarget(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteBundleUserClaimRemovesPrelaunchAnchorsOnGatewayMove(t *testing.T) {
+	clock := newAtomicClock(1_000)
+	gen9 := int64(9)
+	bOld := homeBundleFixture()
+	bOld.GatewayID = "bob-m-8a12aca3"
+	bOld.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+		LeaseID:     "lease-9",
+		Generation:  &gen9,
+	}
+	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bOld, nil) }, clock, nil, nil, nil, "")
+	openclawDir := "/srv/octogee/volumes/data/.openclaw"
+	anchorDir := openclawDir + "/.octogee-prelaunch-anchors/held-abc123"
+	anchorFile := anchorDir + "/octogee-bob-coach.sqlite"
+
+	if err := WriteBundleUserClaim(h.d, bOld); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.d.Fs.Mkdir(anchorDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.d.Fs.WriteFile(anchorFile, "old-store-anchor", 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same gateway claim update must keep prelaunch anchors intact.
+	clock.Set(2_000)
+	gen10 := int64(10)
+	bSameGw := homeBundleFixture()
+	bSameGw.GatewayID = "bob-m-8a12aca3"
+	bSameGw.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+		LeaseID:     "lease-10",
+		Generation:  &gen10,
+	}
+	if err := WriteBundleUserClaim(h.d, bSameGw); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := h.d.Fs.ReadFile(anchorFile); err != nil || got == nil {
+		t.Fatalf("expected same-gateway claim update to keep %s, got (%v, %v)", anchorFile, got, err)
+	}
+
+	// Moving the home's claim to a new gateway ID must purge .octogee-prelaunch-anchors.
+	clock.Set(3_000)
+	gen1 := int64(1)
+	bNewGw := homeBundleFixture()
+	bNewGw.GatewayID = "bob-m-732cd511"
+	bNewGw.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+		LeaseID:     "lease-new-1",
+		Generation:  &gen1,
+	}
+	if err := WriteBundleUserClaim(h.d, bNewGw); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := h.d.Fs.ReadFile(anchorFile); err != nil || got != nil {
+		t.Fatalf("expected gateway claim move to remove %s, got (%v, %v)", anchorFile, got, err)
+	}
+	if entries, err := h.d.Fs.ReadDir(openclawDir + "/.octogee-prelaunch-anchors"); err != nil || len(entries) != 0 {
+		t.Fatalf("expected .octogee-prelaunch-anchors removed, got (%v, %v)", entries, err)
+	}
+
+	// Also verify real osAgentFs.RemoveAll on nested directories and missing paths.
+	realRoot := filepath.Join(t.TempDir(), ".octogee-prelaunch-anchors")
+	if err := os.MkdirAll(filepath.Join(realRoot, "held-xyz789"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realRoot, "held-xyz789", "octogee-bob-coach.sqlite"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	realFs := osAgentFs{}
+	if err := realFs.RemoveAll(realRoot); err != nil {
+		t.Fatalf("osAgentFs.RemoveAll(existing) = %v", err)
+	}
+	if _, err := os.Stat(realRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %s deleted, stat err = %v", realRoot, err)
+	}
+	if err := realFs.RemoveAll(realRoot); err != nil {
+		t.Fatalf("osAgentFs.RemoveAll(missing) = %v", err)
+	}
+}

@@ -9,9 +9,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 )
 
-// Only accept the two known rollbacks before a source flush. The second
-// sequence also needs a schedule restoration and a resumed Shared writer.
-func earlyRollback(op *platformstate.OperationRecord, in HandoffRequest, instance, source string) bool {
+func validRollbackEnvelope(op *platformstate.OperationRecord, in HandoffRequest, instance, source string) bool {
 	if op == nil || op.ID != in.OperationID || op.Kind != "migrate-user" || op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.StartedAt == nil ||
 		*op.StartedAt <= 0 || op.CompletedAt == nil || op.CutoverCommittedAt != nil || op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased ||
 		op.SchedulerHandoffReleasedAt == nil || op.SchedulerHandoffLost != nil || op.SupersededBy != nil || op.UserMigrationV2 != nil || op.SourceTransferExecution != nil ||
@@ -33,6 +31,15 @@ func earlyRollback(op *platformstate.OperationRecord, in HandoffRequest, instanc
 			return false
 		}
 	}
+	return true
+}
+
+// Only accept the two known rollbacks before a source flush. The second
+// sequence also needs a schedule restoration and a resumed Shared writer.
+func earlyRollback(op *platformstate.OperationRecord, in HandoffRequest, instance, source string) bool {
+	if !validRollbackEnvelope(op, in, instance, source) {
+		return false
+	}
 	at := *op.StartedAt
 	type checkpoint struct{ name, status string }
 	expected := []checkpoint{{keysStep, "done"}, {preStep, "failed"}, {revertStep, "done"}}
@@ -53,6 +60,61 @@ func earlyRollback(op *platformstate.OperationRecord, in HandoffRequest, instanc
 	return at == *op.CompletedAt && at == *op.SchedulerHandoffReleasedAt
 }
 
+func cancelledActivationRollback(op *platformstate.OperationRecord, in HandoffRequest, instance string) bool {
+	if !validRollbackEnvelope(op, in, instance, "builder-activation-lease") || !cancelledRevert(op.Steps) {
+		return false
+	}
+	n := len(op.Steps)
+	at := *op.StartedAt
+	for i := 0; i < n; i++ {
+		step, _ := op.Steps[i].(map[string]any)
+		start := retirementTime(step, "startedAt")
+		end := retirementTime(step, "completedAt")
+		if start < at || end < start {
+			return false
+		}
+		at = end
+	}
+	if at != *op.CompletedAt || at != *op.SchedulerHandoffReleasedAt {
+		return false
+	}
+	last, _ := op.Steps[n-1].(map[string]any)
+	cancelled, _ := op.Steps[n-2].(map[string]any)
+	if last["name"] != revertStep || last["status"] != "done" || cancelled["status"] != "failed" || cancelled["error"] != cancelledStep {
+		return false
+	}
+	switch cancelled["name"] {
+	case keysStep, preStep, drainStep, stopStep, removeStep, flushStep, finalStep:
+	default:
+		return false
+	}
+	for i := 0; i < n-2; i++ {
+		step, _ := op.Steps[i].(map[string]any)
+		st, _ := step["status"].(string)
+		switch step["name"] {
+		case keysStep, preStep, stopStep, removeStep:
+			if st != "done" {
+				return false
+			}
+		case drainStep:
+			if st != "done" && st != "skipped" {
+				return false
+			}
+		case resumeStep:
+			if st != "done" {
+				return false
+			}
+		case flushStep:
+			if st != "done" && st != "failed" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // VerifyRolledBackActivation checks the original return witness. Never consume it
 // here. Only a successful cutover may retire the prior native scheduler.
 func VerifyRolledBackActivation(ctx context.Context, tx *platformstate.Store, u platformstate.PlatformUserRecord, target, instance string, now int64) error {
@@ -63,7 +125,9 @@ func VerifyRolledBackActivation(ctx context.Context, tx *platformstate.Store, u 
 	if err != nil {
 		return err
 	}
-	if !earlyRollback(op, in, instance, "builder-activation-lease") || *op.CompletedAt > now || l["activationOperationId"] != id {
+	isEarly := earlyRollback(op, in, instance, "builder-activation-lease")
+	isCancelled := !isEarly && cancelledActivationRollback(op, in, instance)
+	if (!isEarly && !isCancelled) || *op.CompletedAt > now || l["activationOperationId"] != id {
 		return errRetirement
 	}
 	in.ClaimStartedAt = *op.StartedAt
@@ -71,8 +135,15 @@ func VerifyRolledBackActivation(ctx context.Context, tx *platformstate.Store, u 
 	if err != nil {
 		return err
 	}
-	if p == nil || p.Instance != instance || p.Receipt["instanceId"] != instance || p.Receipt["sourceGatewayId"] != target || p.Receipt["homeDiskId"] != p.HomeID || p.Receipt["homeDiskSource"] != p.HomeSource || op.Output["priorSchedulerDigest"] != p.digest() {
+	if isCancelled && u.Fences.PendingNativeSchedulerRetirement == nil {
+		if p != nil || op.Output["priorSchedulerDigest"] != nil {
+			return errRetirement
+		}
+	} else if p == nil || p.Instance != instance || p.Receipt["instanceId"] != instance || p.Receipt["sourceGatewayId"] != target || p.Receipt["homeDiskId"] != p.HomeID || p.Receipt["homeDiskSource"] != p.HomeSource || op.Output["priorSchedulerDigest"] != p.digest() {
 		return errRetirement
+	}
+	if isCancelled {
+		return verifyCancelledRollbackTransfers(ctx, tx, op, in)
 	}
 	return verifyRollbackTransfers(ctx, tx, op, in)
 }
@@ -151,6 +222,71 @@ func verifyRollbackTransfers(ctx context.Context, tx *platformstate.Store, op *p
 			task.SourceGatewayID != in.From || task.TargetGatewayID != in.To || task.StartedAt < retirementTime(step, "startedAt") || task.CompletedAt == nil ||
 			*task.CompletedAt < task.StartedAt || *task.CompletedAt > retirementTime(step, "completedAt") || task.AttemptID == "" || task.Attempt != 1 || task.LeaseOwner != nil || task.LeaseExpiresAt != nil || task.LeasePod != nil || task.LeaseRestartCount != nil ||
 			step["status"] == "done" && !completedTask(task, in) || step["status"] == "failed" && (task.Status != "failed" || task.Error == nil) {
+			return errRetirement
+		}
+	}
+	return verifyIdleOperatorTransfers(ctx, tx, in)
+}
+
+func verifyCancelledRollbackTransfers(ctx context.Context, tx *platformstate.Store, op *platformstate.OperationRecord, in HandoffRequest) error {
+	transfer, err := tx.ScheduleTransfers.Get(ctx, in.UID, in.MigrationID)
+	if err != nil {
+		return err
+	}
+	var stop map[string]any
+	stepByMode := map[string]map[string]any{}
+	for _, raw := range op.Steps {
+		s, _ := raw.(map[string]any)
+		switch s["name"] {
+		case keysStep:
+			stepByMode["keys"] = s
+		case preStep:
+			stepByMode["pre"] = s
+		case finalStep:
+			stepByMode["final"] = s
+		case stopStep:
+			if s["status"] == "done" {
+				stop = s
+			}
+		}
+	}
+	done := *op.CompletedAt
+	if stop != nil {
+		if transfer == nil || transfer.UID != in.UID || transfer.MigrationID != in.MigrationID || transfer.Slug != in.Slug ||
+			transfer.SourceGatewayID != in.From || transfer.TargetGatewayID != in.To || transfer.NativeExport != nil ||
+			transfer.SnapshotAt < retirementTime(stop, "startedAt") || transfer.SnapshotAt > retirementTime(stop, "completedAt") ||
+			transfer.Records == nil || transfer.Skipped == nil || transfer.RestoreFailures == nil || len(transfer.RestoreFailures) != 0 ||
+			transfer.RestoreAttemptedTo != in.From || transfer.RestoredTo != in.From || transfer.RestoreAttemptedAt != done || transfer.RestoredAt != done {
+			return errRetirement
+		}
+	} else if transfer != nil {
+		return errRetirement
+	}
+	for _, mode := range []string{"keys", "pre", "final"} {
+		task, e := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
+		if e != nil {
+			return e
+		}
+		step := stepByMode[mode]
+		if step == nil {
+			if task != nil {
+				return errRetirement
+			}
+			continue
+		}
+		if step["status"] == "failed" && task == nil {
+			continue
+		}
+		if task == nil || task.Kind != "gateway-rsync-transfer" || task.Slug != in.Slug || task.MigrationID != in.MigrationID || task.Mode != mode ||
+			task.SourceGatewayID != in.From || task.TargetGatewayID != in.To || task.StartedAt < in.ClaimStartedAt || task.CompletedAt == nil ||
+			*task.CompletedAt < task.StartedAt || *task.CompletedAt > retirementTime(step, "completedAt") || task.AttemptID == "" || task.Attempt < 1 ||
+			task.LeaseOwner != nil || task.LeaseExpiresAt != nil || task.LeasePod != nil || task.LeaseRestartCount != nil {
+			return errRetirement
+		}
+		if step["status"] == "done" && !completedTask(task, in) {
+			return errRetirement
+		}
+		if step["status"] == "failed" && (task.Status != "failed" || task.Error == nil) {
 			return errRetirement
 		}
 	}

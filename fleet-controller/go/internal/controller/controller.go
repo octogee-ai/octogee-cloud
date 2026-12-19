@@ -670,6 +670,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			LogsSource:                     newCloudLogs(target),
 			GatewayGitKeys:                 releaseKeys,
 			RebuildPreflight:               deployments.surge.RebuildPreflight,
+			CheckUncommittedBuilderTarget:  deployments.checkUncommittedBuilderTarget,
 			StrandedSourceRPC:              deployments.strandedSourceRPC,
 			CleanupRetargetStores:          deployments.cleanupRetargetStores,
 			Store:                          store,

@@ -22,7 +22,7 @@ func (c *SurgeRuntimeClient) ReadPrivateCoach(ctx context.Context, pod SurgePod,
 }
 
 func (c *SurgeRuntimeClient) ReadPodHealth(ctx context.Context, pod SurgePod, gatewayID string) (*SurgePodHealth, error) {
-	return c.readPodHealth(ctx, MoveEndpoint{Pod: pod, GatewayID: gatewayID}, 0)
+	return c.readPodHealthMode(ctx, MoveEndpoint{Pod: pod, GatewayID: gatewayID}, 0, false)
 }
 
 // ReadReleasedOwnerHealth allows the completed receipt left by the exact
@@ -31,7 +31,17 @@ func (c *SurgeRuntimeClient) ReadReleasedOwnerHealth(ctx context.Context, at Mov
 	if at.GatewayID == "" || at.Slug == "" || generation < 1 || at.MigrationID == "" {
 		return nil, errors.New("missing isolated release authority")
 	}
-	return c.readPodHealth(ctx, at, generation)
+	return c.readPodHealthMode(ctx, at, generation, false)
+}
+
+// ReadUnreservedHeldOwnerHealth verifies a held isolated guest either before
+// target reservation or after rollback unreserved the exact migration without
+// ever starting target completion or OpenClaw.
+func (c *SurgeRuntimeClient) ReadUnreservedHeldOwnerHealth(ctx context.Context, at MoveEndpoint, generation int) (*SurgePodHealth, error) {
+	if at.GatewayID == "" || at.Slug == "" || generation < 1 || at.MigrationID == "" {
+		return nil, errors.New("missing isolated rollback authority")
+	}
+	return c.readPodHealthMode(ctx, at, generation, true)
 }
 
 // ReadReturningOwnerHealth also reports an earlier activation receipt on
@@ -41,10 +51,10 @@ func (c *SurgeRuntimeClient) ReadReturningOwnerHealth(ctx context.Context, pod S
 	if id == "" || slug == "" || generation < 1 {
 		return nil, errors.New("missing isolated return authority")
 	}
-	return c.readPodHealth(ctx, MoveEndpoint{Pod: pod, GatewayID: id, Slug: slug}, generation)
+	return c.readPodHealthMode(ctx, MoveEndpoint{Pod: pod, GatewayID: id, Slug: slug}, generation, false)
 }
 
-func (c *SurgeRuntimeClient) readPodHealth(ctx context.Context, at MoveEndpoint, generation int) (*SurgePodHealth, error) {
+func (c *SurgeRuntimeClient) readPodHealthMode(ctx context.Context, at MoveEndpoint, generation int, allowUnreservedHeld bool) (*SurgePodHealth, error) {
 	pod, gatewayID := at.Pod, at.GatewayID
 	if net.ParseIP(pod.PodIP) == nil || pod.UID == "" || pod.Terminating || pod.CrashLooping || !pod.GatewayContainerRunning {
 		return nil, errors.New("pod identity unavailable")
@@ -111,6 +121,28 @@ func (c *SurgeRuntimeClient) readPodHealth(ctx context.Context, at MoveEndpoint,
 	result.boundToPod = raw.GatewayID == gatewayID && raw.PodUID == pod.UID && health.PodUID == pod.UID && raw.MigratingIn != nil && state.StartedAt != nil && *state.StartedAt > 0 && (state.Status == "booting" || state.Status == "ready")
 	if result.boundToPod && raw.Customers != nil && state.Status == "ready" && health.Status == "ready" {
 		result.StartedAt = *state.StartedAt
+	}
+	if allowUnreservedHeld {
+		if !result.boundToPod || *ready.OpenclawUp || result.HandoffReleased || ready.PrelaunchState != "held" ||
+			state.Status != "booting" || state.ConfiguredUser == nil || state.ConfiguredUser.Generation == nil || *state.ConfiguredUser.Generation != generation ||
+			state.OpenClawProcess == nil || state.OpenClawProcess.State != "held" || state.OpenClawProcess.MigrationID != nil ||
+			len(result.MountedCustomers) != 0 || len(result.MigratingIn) != 0 {
+			return nil, errors.New("isolated held guest is not unreserved")
+		}
+		if ready.TerminalTarget != nil {
+			var receipt struct {
+				MigrationID, Slug, TargetPodUID string
+				CompletionStarted, ProcessHeld  *bool
+			}
+			if json.Unmarshal(ready.TerminalTarget, &receipt) != nil || receipt.MigrationID != at.MigrationID ||
+				receipt.Slug != at.Slug || receipt.TargetPodUID != pod.UID ||
+				receipt.ProcessHeld == nil || !*receipt.ProcessHeld ||
+				receipt.CompletionStarted == nil || *receipt.CompletionStarted {
+				return nil, errors.New("isolated unreserved receipt does not match the rolled-back migration")
+			}
+		}
+		result.HeldGeneration = generation
+		return result, nil
 	}
 	if ready.TerminalTarget != nil {
 		var receipt struct {

@@ -20,6 +20,7 @@ type ServerDeps struct {
 	TestHomeArchiveGrant           string
 	SignIn                         SignInHosts
 	ObserveGatewayPods             func(context.Context, string) (kube.GatewayPodDiagnostics, error)
+	CheckUncommittedBuilderTarget  func(context.Context, string, string, string, string, string) error
 	StrandedSourceRPC              StrandedRPC
 	CleanupRetargetStores          func(context.Context, RetargetStores, func() error) (map[string]any, error)
 	RebuildPreflight               func(context.Context, string, string, map[string]any) (map[string]any, error)

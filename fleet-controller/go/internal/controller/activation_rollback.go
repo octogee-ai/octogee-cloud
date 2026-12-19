@@ -10,6 +10,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 // The retained computer is empty. Never ask it to checkpoint the owner's home:
@@ -68,7 +69,8 @@ func (d *deploymentReconciler) parkRolledBackGuest(ctx context.Context, root pla
 				return err
 			}
 			desired, _ := adminapi.GuestImageRefs(rel.Payload)
-			if desired == "" || surge.ImmutableImage(vm.Metadata["gateway-image"]) != desired || live.VMBootRecovery["bundleVersion"] != bundle["version"] {
+			heldUnreserved := live.Heartbeat["status"] == "booting" && vmhealth.UnavailableBootSample(live, now) && adminapi.PrelaunchGuest(*current, live, rel.Payload, now, "")
+			if desired == "" || surge.ImmutableImage(vm.Metadata["gateway-image"]) != desired || (!heldUnreserved && live.VMBootRecovery["bundleVersion"] != bundle["version"]) {
 				return refuse
 			}
 			if !suspended {
@@ -88,11 +90,22 @@ func (d *deploymentReconciler) parkRolledBackGuest(ctx context.Context, root pla
 		}
 		pod := surge.SurgePod{UID: compute.GatewayVMPodName(id, vm.ID), PodIP: vm.InternalIP, GatewayContainerRunning: true}
 		h, err := d.surge.ReadPodHealth(ctx, pod, id)
-		if err != nil {
-			return err
-		}
-		if h == nil || h.Status != "ready" || h.StartedAt <= 0 || !h.HandoffReleased || h.PrelaunchState != "serving" || h.TerminalTarget != nil || h.HeldMigrationID != "" || len(h.MountedCustomers) != 0 || len(h.MigratingIn) != 0 {
-			return refuse
+		if err == nil {
+			if h == nil || h.Status != "ready" || h.StartedAt <= 0 || !h.HandoffReleased || h.PrelaunchState != "serving" || h.TerminalTarget != nil || h.HeldMigrationID != "" || len(h.MountedCustomers) != 0 || len(h.MigratingIn) != 0 {
+				return refuse
+			}
+		} else {
+			if root.Allocation == nil {
+				return err
+			}
+			at := surge.MoveEndpoint{Pod: pod, GatewayID: id, Slug: value(root.BuilderSlug), MigrationID: "mig-" + root.UpdatedBy}
+			unreserved, uErr := d.surge.ReadUnreservedHeldOwnerHealth(ctx, at, root.Allocation.Generation)
+			if uErr != nil {
+				return err
+			}
+			if unreserved == nil || unreserved.Status != "booting" || unreserved.PrelaunchState != "held" || unreserved.TerminalTarget != nil || unreserved.HeldMigrationID != "" || len(unreserved.MountedCustomers) != 0 || len(unreserved.MigratingIn) != 0 {
+				return refuse
+			}
 		}
 		if err = check(false); err != nil {
 			return err

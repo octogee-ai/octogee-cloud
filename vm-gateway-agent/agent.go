@@ -43,6 +43,7 @@ type AgentFs interface {
 	ReadFile(path string) (*string, error)
 	ReadDir(path string) ([]string, error)
 	Remove(path string) error
+	RemoveAll(path string) error
 	Chown(path string, uid, gid int) error
 	Chmod(path string, mode os.FileMode) error
 	DiskUsage(path string) (GatewayVmDiskSample, error)
@@ -742,6 +743,11 @@ func WriteBundleUserClaim(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) err
 	existing, err := assertHomeClaimOwner(deps, file, claim)
 	if err != nil {
 		return err
+	}
+	if existing != nil && existing.GatewayID != claim.GatewayID {
+		if err := deps.Fs.RemoveAll(dir + "/.octogee-prelaunch-anchors"); err != nil {
+			return err
+		}
 	}
 	if sameClaimLease(existing, claim) {
 		claim.ClaimedAt = existing.ClaimedAt

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -651,6 +652,12 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 			if _, err := os.Lstat(store); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("prelaunch archive was restored into the detached agent")
 			}
+			if base != root {
+				if _, err := os.Lstat(heldPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("committed finishFiles left stale prelaunch anchor behind")
+				}
+				return
+			}
 			store = heldPath
 		}
 		old, err := m.finalCandidate.ops.ReadPostgresAgentAnchor(ctx, store)
@@ -1004,8 +1011,26 @@ func TestRetainedBuilderRolledClaimedAtAcrossVMUpgrade(t *testing.T) {
 		t.Fatal("expected retained baseline noteIncoming with paths to be rejected")
 	}
 
-	// 3. Matching live broker lease & generation on gce-vm admits both noteIncoming(paths=nil) and bindRetained!
+	// 3. Before publishing, verify rollbackIncoming refuses if publishing/ exists,
+	// and verify finishFiles prunes superseded .octogee-prelaunch-anchors for mounted agents.
 	check(m.noteIncoming(ctx, sValid, "", nil, nil))
+	slot, err := publicationFile(root, "alice", "publishing")
+	check(err)
+	check(os.MkdirAll(slot, 0700))
+	if _, err := m.rollbackIncoming(ctx, "alice", migration); !errors.Is(err, errRefuseStage) {
+		t.Fatalf("expected rollbackIncoming to refuse while publishing/ exists, got %v", err)
+	}
+	check(os.Remove(slot))
+
+	staleHeldDir1 := filepath.Join(root, ".octogee-prelaunch-anchors", "held-abc123")
+	staleHeldDir2 := filepath.Join(root, ".octogee-prelaunch-anchors", "held-987654")
+	check(os.MkdirAll(staleHeldDir1, 0700))
+	check(os.MkdirAll(staleHeldDir2, 0700))
+	staleCoach := filepath.Join(staleHeldDir1, plan.Anchors[0].AgentID+".sqlite")
+	unrelatedAnchor := filepath.Join(staleHeldDir2, "octogee-alice-other.sqlite")
+	check(os.WriteFile(staleCoach, []byte("old-held"), 0600))
+	check(os.WriteFile(unrelatedAnchor, []byte("keep"), 0600))
+
 	tx, err := m.newPublication(ctx, finalScope, cValid, landing, m.stillCurrent(finalScope, false, cValid))
 	check(err)
 	check(tx.install(ctx))
@@ -1013,4 +1038,122 @@ func TestRetainedBuilderRolledClaimedAtAcrossVMUpgrade(t *testing.T) {
 	check(WriteMountedMarker(filepath.Join(root, "customers"), "alice"))
 	check(tx.mark("mounted"))
 	check(tx.finishFiles(ctx))
+
+	if _, err := os.Stat(staleCoach); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected mounted agent held anchor %s pruned by finishFiles, err=%v", staleCoach, err)
+	}
+	if _, err := os.Stat(staleHeldDir1); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected empty held dir %s removed by finishFiles, err=%v", staleHeldDir1, err)
+	}
+	if _, err := os.Stat(unrelatedAnchor); err != nil {
+		t.Fatalf("expected non-mounted agent held anchor %s untouched, err=%v", unrelatedAnchor, err)
+	}
+}
+
+func TestRetainedHeldBuilderRollbackFromUncommittedFinal(t *testing.T) {
+	ctx := t.Context()
+	check := retainedCheck(t)
+	const migration = "mig-builder-activate-builder-g26"
+	rawRoot, err := os.MkdirTemp("/tmp", "held-cancel-")
+	check(err)
+	defer os.RemoveAll(rawRoot)
+	root, err := filepath.EvalSymlinks(rawRoot)
+	check(err)
+	write := func(base, rel, body string) {
+		t.Helper()
+		path := filepath.Join(base, rel)
+		check(os.MkdirAll(filepath.Dir(path), 0700))
+		check(os.WriteFile(path, []byte(body), 0600))
+	}
+
+	plan, _, _ := anchorTransferFixture(t)
+	m, _ := retainedBuilderTarget(t, root, 26, "lease-26", migration, plan.Anchors)
+	m.finalCandidate = &finalTransferCandidate{ops: plan.Ops}
+	check(os.MkdirAll(filepath.Join(root, "agents"), 0700))
+	write(root, "customers/alice/local", "retained-workspace")
+	write(root, "git-metadata/alice/head", "retained-git")
+
+	// Transition target to held pre-cutover migration target ("pod").
+	check(m.ReadinessGate.Hold())
+	_, err = m.ProcessGate.HoldPrelaunch("pod")
+	check(err)
+	_, err = m.ProcessGate.HydrateTarget("pod", surgeopenclaw.MigrationRequest{MigrationID: migration, Slug: "alice", TargetPodUID: "pod"})
+	check(err)
+
+	sock, err := net.Listen("unix", surgeopenclaw.SocketPath(root))
+	check(err)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var action surgeopenclaw.SupervisorRequest
+		if json.NewDecoder(r.Body).Decode(&action) != nil || action.Action != "unreserve" {
+			w.WriteHeader(400)
+			return
+		}
+		st, e := m.ProcessGate.UnreserveTarget("pod", surgeopenclaw.MigrationRequest{
+			MigrationID: action.MigrationID, Slug: action.Slug, TargetPodUID: action.TargetPodUID,
+		})
+		if e != nil {
+			w.WriteHeader(409)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(st)
+	})}
+	go server.Serve(sock)
+	defer server.Close()
+
+	// Stage keys + retained pre + final prepare (all before publishing/).
+	keysScope := transferScope{migration, "alice", "keys"}
+	keysClaim, err := m.transferClaim(ctx, keysScope, false)
+	check(err)
+	keysSession := &rsyncImportSession{transferScope: keysScope, stage: t.TempDir(), finalClaim: &keysClaim}
+	write(keysSession.stage, "customer-keys/alice/key", "secret")
+	check(m.noteIncoming(ctx, keysSession, "", nil, nil))
+	check(m.installReceived(ctx, keysSession))
+
+	preScope := transferScope{migration, "alice", "pre"}
+	preClaim, err := m.transferClaim(ctx, preScope, false)
+	check(err)
+	preSession := &rsyncImportSession{transferScope: preScope, stage: t.TempDir(), finalClaim: &preClaim}
+	write(preSession.stage, "customers/alice/local", "incoming")
+	write(preSession.stage, "git-metadata/alice/head", "incoming")
+	check(m.noteIncoming(ctx, preSession, "", nil, nil))
+	check(m.installReceived(ctx, preSession))
+
+	finalScope := transferScope{migration, "alice", "final"}
+	finalClaim, err := m.transferClaim(ctx, finalScope, false)
+	check(err)
+	finalSession := &rsyncImportSession{transferScope: finalScope, stage: t.TempDir(), finalClaim: &finalClaim}
+	check(m.noteIncoming(ctx, finalSession, "", nil, nil))
+
+	// Rollback unreserves target/held/held -> normal/held/held, removes customer-keys/alice,
+	// preserves retained customers/alice & git-metadata/alice, and writes cancelled.json.
+	cancelled, err := m.rollbackIncoming(ctx, "alice", migration)
+	check(err)
+	if !cancelled {
+		t.Fatal("expected rollbackIncoming=true")
+	}
+	st, err := m.ProcessGate.Read()
+	check(err)
+	if st == nil || st.Role != "normal" || st.Mode != "held" || st.Phase != "held" || st.TerminalTarget == nil || st.TerminalTarget.MigrationID != migration {
+		t.Fatalf("expected unreserved normal/held/held gate with TerminalTarget, got %+v", st)
+	}
+	if _, err := os.Stat(filepath.Join(root, "customer-keys", "alice")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected staged customer-keys/alice removed on rollback, err=%v", err)
+	}
+	for _, rel := range []string{"customers/alice/local", "git-metadata/alice/head"} {
+		if _, err := os.Stat(filepath.Join(root, rel)); err != nil {
+			t.Fatalf("expected retained baseline %s untouched on rollback, err=%v", rel, err)
+		}
+	}
+	// Idempotent replay via cancelled.json returns (true, nil), unless publishing/ later exists.
+	again, err := m.rollbackIncoming(ctx, "alice", migration)
+	check(err)
+	if !again {
+		t.Fatal("expected idempotent rollbackIncoming replay=true")
+	}
+	slot, err := publicationFile(root, "alice", "publishing")
+	check(err)
+	check(os.MkdirAll(slot, 0700))
+	if _, err := m.rollbackIncoming(ctx, "alice", migration); !errors.Is(err, errRefuseStage) {
+		t.Fatalf("expected rollbackIncoming replay to refuse when publishing/ exists, got %v", err)
+	}
 }

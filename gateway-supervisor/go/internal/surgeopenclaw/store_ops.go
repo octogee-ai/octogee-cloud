@@ -56,6 +56,7 @@ var (
 	importAgentIDRe       = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 	podSuffixRe           = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
 	prelaunchAgentIDRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,127}$`)
+	prelaunchArchiveDirRe = regexp.MustCompile(`^held-([a-zA-Z0-9]{6}|[0-9]{1,10})$`)
 	sqliteFamilySuffixes  = []string{"", "-wal", "-shm", "-journal"}
 )
 
@@ -1201,10 +1202,39 @@ func preservePrelaunchAgentAnchors(ctx context.Context, stateDir, slug, procRoot
 			return err
 		}
 	}
+	preserved := make([]string, len(candidates))
+	for i, c := range candidates {
+		preserved[i] = c.agentID + ".sqlite"
+	}
+	prunePriorHeldPrelaunchAnchors(archiveRoot, filepath.Base(archive), preserved)
 	if log != nil {
 		log(fmt.Sprintf("[system_config] %s: preserved %d prelaunch agent anchor(s)", slug, len(candidates)))
 	}
 	return nil
+}
+
+func prunePriorHeldPrelaunchAnchors(archiveRoot, keepDir string, fileNames []string) {
+	entries, err := os.ReadDir(archiveRoot)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == keepDir || !entry.IsDir() || !prelaunchArchiveDirRe.MatchString(name) {
+			continue
+		}
+		dirPath := filepath.Join(archiveRoot, name)
+		info, err := os.Lstat(dirPath)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		for _, fn := range fileNames {
+			_ = os.Remove(filepath.Join(dirPath, fn))
+		}
+		if rem, err := os.ReadDir(dirPath); err == nil && len(rem) == 0 {
+			_ = os.Remove(dirPath)
+		}
+	}
 }
 
 func mkdirHeldArchive(archiveRoot string) (string, error) {

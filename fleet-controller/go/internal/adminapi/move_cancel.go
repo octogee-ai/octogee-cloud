@@ -30,25 +30,32 @@ func observedPodUIDs(d kube.GatewayPodDiagnostics) []string {
 }
 
 func checkCancelPods(r *http.Request, deps *ServerDeps, plan migration.CancelPlan) error {
-	if !plan.Started || !plan.Quiesced {
-		return nil
-	}
-	observe := func(id string) ([]string, error) {
-		if deps.ObserveGatewayPods == nil {
-			return nil, sharedRefusal("pods-unobserved", "this controller cannot observe gateway pods")
+	if plan.Started && plan.Quiesced {
+		observe := func(id string) ([]string, error) {
+			if deps.ObserveGatewayPods == nil {
+				return nil, sharedRefusal("pods-unobserved", "this controller cannot observe gateway pods")
+			}
+			d, err := deps.ObserveGatewayPods(r.Context(), id)
+			if err != nil || d.Error != "" || d.Status == kube.PodStatusUnknown || d.Status == "" {
+				return nil, sharedRefusal("pods-unobserved", "the pods of "+id+" could not be observed")
+			}
+			return observedPodUIDs(d), nil
 		}
-		d, err := deps.ObserveGatewayPods(r.Context(), id)
-		if err != nil || d.Error != "" || d.Status == kube.PodStatusUnknown || d.Status == "" {
-			return nil, sharedRefusal("pods-unobserved", "the pods of "+id+" could not be observed")
+		uids, err := observe(plan.From)
+		if err != nil {
+			return err
 		}
-		return observedPodUIDs(d), nil
+		if !slices.Contains(uids, plan.SourcePodUID) {
+			return sharedRefusal("source-replaced-after-quiesce", "the source pod was replaced after the source was quiesced; it may no longer hold the home, so the move cannot roll back")
+		}
 	}
-	uids, err := observe(plan.From)
-	if err != nil {
-		return err
-	}
-	if !slices.Contains(uids, plan.SourcePodUID) {
-		return sharedRefusal("source-replaced-after-quiesce", "the source pod was replaced after the source was quiesced; it may no longer hold the home, so the move cannot roll back")
+	if plan.FinalUncommitted {
+		if deps.CheckUncommittedBuilderTarget == nil {
+			return sharedRefusal("target-unverified", "this controller cannot verify uncommitted final target state")
+		}
+		if err := deps.CheckUncommittedBuilderTarget(r.Context(), plan.To, plan.MigrationID, plan.Slug, plan.TargetPodUID, plan.FinalAttemptID); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -68,6 +75,15 @@ func handleCancelMove(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "a reason is required to cancel a move"})
 			return
 		}
+		allowUncommittedFinal := false
+		if rawAllow, present := body["allowUncommittedFinal"]; present {
+			v, ok := rawAllow.(bool)
+			if !ok {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "allowUncommittedFinal must be a boolean"})
+				return
+			}
+			allowUncommittedFinal = v
+		}
 		op, err := deps.Store.Journal.GetOperation(ctx, id)
 		if err != nil {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
@@ -85,7 +101,7 @@ func handleCancelMove(deps *ServerDeps) http.HandlerFunc {
 		var plan migration.CancelPlan
 		err = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.cancel-move.plan", ReadOnly: true}, func(tx *platformstate.Store) error {
 			var e error
-			plan, e = migration.PlanCancel(ctx, tx, *op)
+			plan, e = migration.PlanCancelWithOptions(ctx, tx, *op, migration.CancelOptions{AllowUncommittedFinal: allowUncommittedFinal})
 			return e
 		})
 		if err == nil {
@@ -102,13 +118,18 @@ func handleCancelMove(deps *ServerDeps) http.HandlerFunc {
 		if actor, ok := ActorFromRequest(r); ok && actor.UID != "" {
 			actorUID = actor.UID
 		}
+		mutation := map[string]any{"kind": "cancel-move", "operationId": id, "revision": op.Revision}
+		if allowUncommittedFinal {
+			mutation["allowUncommittedFinal"] = true
+		}
 		input := MutationInput{
 			Req:              r,
 			What:             "cancel a move that has not committed",
 			Why:              reason,
 			Target:           map[string]any{"operationId": id},
 			PreActionStatus:  map[string]any{"status": op.Status, "steps": op.Steps},
-			Mutation:         map[string]any{"kind": "cancel-move", "operationId": id, "revision": op.Revision},
+			Mutation:         mutation,
+			Forced:           allowUncommittedFinal,
 			IdempotencyScope: "cancel-move:" + id + ":" + op.Revision,
 		}
 		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusAccepted, nil, func(claim AuditClaim) (map[string]any, MutationClassification, error) {
