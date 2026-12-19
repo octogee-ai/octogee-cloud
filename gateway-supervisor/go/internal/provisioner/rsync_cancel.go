@@ -68,7 +68,7 @@ func (m *MigrationHTTPState) noteIncoming(ctx context.Context, s *rsyncImportSes
 	}
 	old = incomingReceipt{}
 	if err := readReceipt(file, &old); err == nil {
-		if !state.matches(old) {
+		if !state.matches(old) && !(len(paths) == 0 && m.matchesRolledBuilderIncoming(ctx, state, old)) {
 			return errRefuseStage
 		}
 		if len(paths) == 0 {
@@ -142,7 +142,7 @@ func (m *MigrationHTTPState) incomingCurrent(ctx context.Context, state incoming
 		return false, err
 	}
 	current, err := m.incomingScope(scope, &claim)
-	if err != nil || !state.matches(current) {
+	if err != nil || (!state.matches(current) && !m.matchesRolledBuilderIncoming(ctx, current, state)) {
 		return false, errRefuseStage
 	}
 	gate, err := m.ProcessGate.Read()

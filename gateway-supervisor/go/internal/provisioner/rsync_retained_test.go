@@ -763,3 +763,181 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 		verifyAgent(filepath.Join(backups[0], "previous"))
 	}
 }
+
+func TestRetainedBuilderRolledClaimedAtAcrossVMUpgrade(t *testing.T) {
+	ctx := t.Context()
+	check := retainedCheck(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	check(err)
+	write := func(base, rel, body string) {
+		t.Helper()
+		path := filepath.Join(base, rel)
+		check(os.MkdirAll(filepath.Dir(path), 0700))
+		check(os.WriteFile(path, []byte(body), 0600))
+	}
+
+	plan, source, _ := anchorTransferFixture(t)
+	var brokerGen atomic.Int64
+	brokerGen.Store(26)
+	var brokerLease atomic.Value
+	brokerLease.Store("lease-26")
+	migration := "mig-builder-activate-builder-g26"
+
+	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/fleet/agent-anchors/read":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"anchors":    plan.Anchors,
+				"assignment": map[string]any{"uid": "u1", "state": "quiescing", "epoch": 0},
+				"migration":  map[string]any{"migrationId": migration, "sourceGatewayId": "shared-a", "sourceEpoch": 0, "claimStartedAt": 123},
+			})
+		case "/internal/fleet/builder-identity":
+			fmt.Fprintf(w, `{"identity":{"gatewayId":"builder","state":"claimed","ownerUid":"u1","builderSlug":"alice","leaseId":%q,"generation":%d}}`, brokerLease.Load().(string), brokerGen.Load())
+		case "/internal/fleet/assignment-roster":
+			fmt.Fprint(w, `{"assignments":[]}`)
+		case "/internal/fleet/user-snapshot":
+			fmt.Fprint(w, `{"user":{"uid":"u1","slug":"alice","gatewayId":"shared-a","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture"}}`)
+		default:
+			t.Errorf("unexpected broker call %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	t.Cleanup(broker.Close)
+
+	check(os.WriteFile(filepath.Join(root, "fixture"), []byte("test"), 0600))
+	env := map[string]string{
+		"POD_UID":                               "pod",
+		"GATEWAY_RUNTIME_KIND":                  "gce-vm",
+		"OCTOGEE_API_URL":                       broker.URL,
+		"FLEET_BROKER_URL":                      broker.URL,
+		"OCTOGEE_API_SA_TOKEN_PATH":             filepath.Join(root, "fixture"),
+		"OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH": filepath.Join(root, "fixture"),
+	}
+	lookup := func(k string) string { return env[k] }
+
+	m := &MigrationHTTPState{
+		OpenClawDir:    root,
+		GatewayID:      "builder",
+		LookupEnv:      lookup,
+		Runtime:        NewRuntimeTracker(),
+		finalCandidate: &finalTransferCandidate{ops: plan.Ops},
+		ProcessGate:    surgeopenclaw.NewGate(root, nil),
+		ReadinessGate:  surgeopenclaw.NewReadinessGate(root, "pod"),
+	}
+	m.Lifecycle = NewLifecycleService("builder", "isolated", root, true, "alice", NewProvisionerBroker("builder", "builder", lookup, broker.Client()), nil, m.Runtime, lookup, nil)
+	check(m.ReadinessGate.Release("pod"))
+	_, err = m.ProcessGate.Ensure("pod", true)
+	check(err)
+	_, err = m.ProcessGate.MarkRunning("pod", "")
+	check(err)
+
+	writeClaim := func(claimedAt int64, lease string, gen int64) {
+		t.Helper()
+		raw, e := json.Marshal(identity.UserClaimRecord{
+			SchemaVersion:    1,
+			GatewayID:        "builder",
+			OwnerUID:         "u1",
+			BuilderSlug:      "alice",
+			ClaimedAt:        claimedAt,
+			OverlayAppliedAt: &claimedAt,
+			Generation:       &gen,
+			LeaseID:          &lease,
+		})
+		check(e)
+		check(os.WriteFile(identity.UserClaimPath(root), append(raw, '\n'), 0600))
+	}
+	writeClaim(1_000, "lease-26", 26)
+	_, err = sysconfiglease.DisableSystemConfigWatch(ctx, root, "alice", sysconfiglease.WatchFenceOptions{RuntimeProjection: true})
+	check(err)
+
+	// 1. Pre-copy writes incoming.json with ClaimedAt = 1000 and retained checkout baseline.
+	preScope := transferScope{migration, "alice", "pre"}
+	preClaim, err := m.transferClaim(ctx, preScope, false)
+	check(err)
+	preSession := &rsyncImportSession{transferScope: preScope, stage: t.TempDir(), finalClaim: &preClaim}
+	check(m.noteIncoming(ctx, preSession, "", nil, nil))
+	const note = "customers/alice/local"
+	const git = "git-metadata/alice/head"
+	for _, rel := range []string{note, git} {
+		write(root, rel, "original")
+		write(preSession.stage, rel, "incoming")
+	}
+	check(m.installReceived(ctx, preSession))
+
+	// 2. Simulate in-place VM rollout bumping builder-claim.json ClaimedAt from 1000 -> 2000.
+	finalScope := transferScope{migration, "alice", "final"}
+	prepareFinal := func() (*rsyncImportSession, transferClaim) {
+		t.Helper()
+		c, e := m.transferClaim(ctx, finalScope, false)
+		check(e)
+		return &rsyncImportSession{transferScope: finalScope, stage: t.TempDir(), finalClaim: &c}, c
+	}
+
+	// Non-monotonic ClaimedAt (< old.ClaimedAt) must fail closed.
+	writeClaim(900, "lease-26", 26)
+	s900, _ := prepareFinal()
+	if err := m.noteIncoming(ctx, s900, "", nil, nil); err == nil {
+		t.Fatal("expected ClaimedAt < old.ClaimedAt to be rejected")
+	}
+
+	// Operator lease must fail closed even with monotonic ClaimedAt.
+	writeClaim(2_000, "operator-lease-26", 26)
+	brokerLease.Store("operator-lease-26")
+	sOp, _ := prepareFinal()
+	if err := m.noteIncoming(ctx, sOp, "", nil, nil); err == nil {
+		t.Fatal("expected operator lease ClaimedAt drift to be rejected")
+	}
+	brokerLease.Store("lease-26")
+
+	// Non-gce-vm runtime must fail closed.
+	writeClaim(2_000, "lease-26", 26)
+	env["GATEWAY_RUNTIME_KIND"] = "cluster"
+	sCluster, _ := prepareFinal()
+	if err := m.noteIncoming(ctx, sCluster, "", nil, nil); err == nil {
+		t.Fatal("expected cluster runtime ClaimedAt drift to be rejected")
+	}
+	env["GATEWAY_RUNTIME_KIND"] = "gce-vm"
+
+	// Mismatched broker generation must fail closed.
+	brokerGen.Store(27)
+	sGen, cGen := prepareFinal()
+	if err := m.noteIncoming(ctx, sGen, "", nil, nil); err == nil {
+		t.Fatal("expected mismatched broker generation to be rejected in noteIncoming")
+	}
+	landing, err := os.MkdirTemp(root, ".migration-landing-")
+	check(err)
+	write(landing, note, "final")
+	write(landing, git, "final")
+	check(os.Rename(filepath.Join(source, "agents"), filepath.Join(landing, "agents")))
+	if _, err := m.newPublication(ctx, finalScope, cGen, landing, m.stillCurrent(finalScope, false, cGen)); err == nil {
+		t.Fatal("expected mismatched broker generation to be rejected in bindRetained")
+	}
+	brokerGen.Store(26)
+
+	// Mismatched broker lease ID must fail closed.
+	brokerLease.Store("other-lease")
+	sLease, cLease := prepareFinal()
+	if err := m.noteIncoming(ctx, sLease, "", nil, nil); err == nil {
+		t.Fatal("expected mismatched broker leaseId to be rejected in noteIncoming")
+	}
+	if _, err := m.newPublication(ctx, finalScope, cLease, landing, m.stillCurrent(finalScope, false, cLease)); err == nil {
+		t.Fatal("expected mismatched broker leaseId to be rejected in bindRetained")
+	}
+	brokerLease.Store("lease-26")
+
+	// Non-empty paths in noteIncoming must still require exact ClaimedAt equality.
+	sValid, cValid := prepareFinal()
+	if err := m.noteIncoming(ctx, sValid, root, []string{"customer-keys/alice"}, nil); err == nil {
+		t.Fatal("expected non-empty paths noteIncoming to reject ClaimedAt drift")
+	}
+
+	// 3. Matching live broker lease & generation on gce-vm admits both noteIncoming(paths=nil) and bindRetained!
+	check(m.noteIncoming(ctx, sValid, "", nil, nil))
+	tx, err := m.newPublication(ctx, finalScope, cValid, landing, m.stillCurrent(finalScope, false, cValid))
+	check(err)
+	check(tx.install(ctx))
+	tx.Attempt = "attempt-final"
+	check(WriteMountedMarker(filepath.Join(root, "customers"), "alice"))
+	check(tx.mark("mounted"))
+	check(tx.finishFiles(ctx))
+}
