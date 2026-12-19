@@ -571,6 +571,9 @@ spec:
               readOnly: true
             {{- if $sharedOpenShellEnabled }}
             {{- if .Values.openshell.shared.mountClientTLS }}
+            # The CLI records sandbox SSH host keys separately from read-only mTLS.
+            - name: openshell-known-hosts
+              mountPath: /home/node/.config/openshell/known_hosts
             - name: openshell-client
               mountPath: /home/node/.config/openshell/gateways/openshell/mtls
               readOnly: true
@@ -973,6 +976,9 @@ spec:
                       path: ca.crt
         {{- if $sharedOpenShellEnabled }}
         {{- if .Values.openshell.shared.mountClientTLS }}
+        - name: openshell-known-hosts
+          emptyDir:
+            sizeLimit: 16Mi
         - name: openshell-client
           secret:
             secretName: {{ printf "openshell-client-%s" .Values.gatewayId | quote }}

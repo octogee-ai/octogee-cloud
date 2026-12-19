@@ -16,19 +16,21 @@ NOVNC_VERSION="${NOVNC_VERSION:-1.7.0}"
 NOVNC_SHA256="${NOVNC_SHA256:-b1003a11b6e6e8d8f7f5e5586daae7f8ca651d8aee0aa155ff9ac841c48f52c6}"
 WEBSOCKIFY_VERSION="${WEBSOCKIFY_VERSION:-0.13.0}"
 # Optional distro-agnostic NVIDIA OpenShell release tarball pin (no snapd required).
-# Verified official NVIDIA OpenShell v0.1.13 release SHA-256 digests from
-# https://github.com/ai-openshell/openshell/releases/tag/v0.1.13.
-# Set OCTOGEE_INSTALL_OPENSHELL=1 to opt into installing the pinned v0.1.13 CLI and
+# Verified official NVIDIA OpenShell v0.1.12 release SHA-256 digests from
+# https://github.com/ai-openshell/openshell/releases/tag/v0.1.12.
+# Set OCTOGEE_INSTALL_OPENSHELL=1 to opt into installing the pinned v0.1.12 CLI and
 # gateway daemon binaries automatically, or pass explicit OPENSHELL_SHA256 (and
 # optionally OPENSHELL_GATEWAY_SHA256) overrides. Left disabled by default
 # (OCTOGEE_INSTALL_OPENSHELL=0) so customize.sh never downloads unless opted in.
-OPENSHELL_PINNED_VERSION="0.1.13"
-OPENSHELL_PINNED_CLI_SHA256_X86_64="7ecfbee3b9f2014673ba5efe8ac3be9d702d1b030bdff99573bbf29148d9c26d"
-OPENSHELL_PINNED_CLI_SHA256_AARCH64="9efb180e0dc7df990c52410b0ca0264b941aa258efbac960289778173d77bb29"
-OPENSHELL_PINNED_GATEWAY_SHA256_X86_64="db42ffe84f9e8fd83232e6b83aea72d160522a4e10cffbe75425034e921af2e9"
-OPENSHELL_PINNED_GATEWAY_SHA256_AARCH64="05caa64bc1880c2974aecc2b1f6202f46f5c21fa56b45bc32e1aaff12e0ac080"
-OPENSHELL_PINNED_SANDBOX_SHA256_AARCH64="f8c484ec04a31e670bac1162ae9000891a7e23c0b9fff3ba293c2eb3c3dbd1d4"
-OPENSHELL_PINNED_SANDBOX_SHA256_X86_64="188a7a124536f1424db254461b5e8da4a02502653468822a170e184b1de8d974"
+OPENSHELL_PINNED_VERSION="0.1.12"
+OPENSHELL_PINNED_CLI_SHA256_X86_64="c7a405a031cd2900d04a6489980a01653b6adac003b821dba0d5cc0e46240b5d"
+OPENSHELL_PINNED_CLI_SHA256_AARCH64="8eb74835466f39ca82d053462441680704b858410eacc42a9d5d9b735ea9f6bd"
+OPENSHELL_PINNED_GATEWAY_SHA256_X86_64="7bc66d05fce1f374f5d1b3a03b85ffb3feeb89a90c3caec60fed597b7577b6b5"
+OPENSHELL_PINNED_GATEWAY_SHA256_AARCH64="bff0f1361bcf15a30f87785aff6ae8882ed9a087662b0a57edb7fd008fdc1599"
+OPENSHELL_PINNED_SANDBOX_SHA256_AARCH64="07843e91676a078374b538fea167e7b2617215a7fb13426b10b3329718d43314"
+OPENSHELL_PINNED_SANDBOX_SHA256_X86_64="7e6c96f67a13edbbc6f2c7e15ba449301e8279757e22c9c0bc8c94735d3a994e"
+OPENSHELL_PINNED_DRIVER_SHA256_X86_64="ac78851c1913aebde0fa952266f8cdd77515b67941ed3abaa165e81fd4733efc"
+OPENSHELL_PINNED_DRIVER_SHA256_AARCH64="4e9e7d5cf543296038d632f5d9b785417246a631b7d93c766fc61215632632de"
 OCTOGEE_INSTALL_OPENSHELL="${OCTOGEE_INSTALL_OPENSHELL:-0}"
 OPENSHELL_VERSION="${OPENSHELL_VERSION:-${OPENSHELL_PINNED_VERSION}}"
 OPENSHELL_ARCH="${OPENSHELL_ARCH:-x86_64}"
@@ -152,7 +154,7 @@ install_openshell() {
     return 1
   }
   local cli_sha256="$OPENSHELL_SHA256"
-  local gw_sha256="$OPENSHELL_GATEWAY_SHA256" sandbox_sha256=""
+  local gw_sha256="$OPENSHELL_GATEWAY_SHA256" sandbox_sha256="" driver_sha256=""
   if [[ "$OCTOGEE_INSTALL_OPENSHELL" == 1 ]]; then
     if [[ "$OPENSHELL_VERSION" == "$OPENSHELL_PINNED_VERSION" ]]; then
       if [[ -z "$cli_sha256" ]]; then
@@ -164,9 +166,11 @@ install_openshell() {
       if [[ "$OPENSHELL_ARCH" == x86_64 ]]; then
         gw_sha256="${gw_sha256:-$OPENSHELL_PINNED_GATEWAY_SHA256_X86_64}"
         sandbox_sha256="$OPENSHELL_PINNED_SANDBOX_SHA256_X86_64"
+        driver_sha256="$OPENSHELL_PINNED_DRIVER_SHA256_X86_64"
       else
         gw_sha256="${gw_sha256:-$OPENSHELL_PINNED_GATEWAY_SHA256_AARCH64}"
         sandbox_sha256="$OPENSHELL_PINNED_SANDBOX_SHA256_AARCH64"
+        driver_sha256="$OPENSHELL_PINNED_DRIVER_SHA256_AARCH64"
       fi
     elif [[ -z "$cli_sha256" && -z "$gw_sha256" ]]; then
       echo "customize.sh: no pinned OpenShell SHA-256 for version ${OPENSHELL_VERSION} (${OPENSHELL_ARCH}); pass explicit OPENSHELL_SHA256" >&2
@@ -186,6 +190,9 @@ install_openshell() {
     install_openshell_tarball "OPENSHELL_SANDBOX_SHA256" \
       "${OPENSHELL_RELEASE_BASE_URL}/v${OPENSHELL_VERSION}/openshell-sandbox-${OPENSHELL_ARCH}-unknown-linux-musl.tar.gz" \
       "$sandbox_sha256" "openshell-sandbox" "$OPENSHELL_INSTALL_DIR"
+    install_openshell_tarball "OPENSHELL_DRIVER_SHA256" \
+      "${OPENSHELL_RELEASE_BASE_URL}/v${OPENSHELL_VERSION}/openshell-driver-docker-${OPENSHELL_ARCH}-unknown-linux-gnu.tar.gz" \
+      "$driver_sha256" "openshell-driver-docker" "$OPENSHELL_INSTALL_DIR"
   fi
   if [[ "${BASE_ONLY:-0}" != 1 ]]; then
     systemctl enable octo-openshell-gateway.service

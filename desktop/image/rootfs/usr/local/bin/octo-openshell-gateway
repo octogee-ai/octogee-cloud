@@ -66,7 +66,6 @@ export OPENSHELL_GATEWAY_PORT="$BIND_PORT"
 
 export OPENSHELL_LOCAL_TLS_DIR="$STATE_DIR/tls"
 export OPENSHELL_COMPUTE_DRIVER=docker
-export OPENSHELL_DOCKER_SUPERVISOR_BIN=/usr/local/bin/openshell-sandbox
 export OPENSHELL_ENABLE_MTLS_AUTH=true
 endpoint_host="$BIND_HOST"
 if [[ "$endpoint_host" == ::1 ]]; then endpoint_host="[::1]"; fi
@@ -78,10 +77,12 @@ client=("$OPENSHELL_BIN" --gateway openshell --gateway-endpoint "$OPENSHELL_GRPC
 case "${1:-serve}" in
   prepare)
     umask 077
-    test -x "$OPENSHELL_DOCKER_SUPERVISOR_BIN"
+    test -x /usr/local/bin/openshell-driver-docker
+    test -r "$GATEWAY_CONFIG"
     "$OPENSHELL_GATEWAY_BIN" generate-certs --output-dir "$OPENSHELL_LOCAL_TLS_DIR" \
       --server-san host.openshell.internal --server-san "$BIND_HOST"
     install -d -m 0750 -g 1000 "$STATE_DIR/client"
+    install -d -m 0700 -o 1000 -g 1000 "$STATE_DIR/known_hosts"
     for file in ca.crt tls.crt tls.key; do
       install -m 0440 -g 1000 "$XDG_CONFIG_HOME/openshell/gateways/openshell/mtls/$file" "$STATE_DIR/client/$file"
     done

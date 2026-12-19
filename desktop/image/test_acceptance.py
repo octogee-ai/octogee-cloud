@@ -117,7 +117,7 @@ elif name == 'ssh':
         elif case == 'openshell-empty':
             pass
         elif case in ('openshell-unready', 'openshell-ready'):
-            print('openshell 0.1.13')
+            print('openshell 0.1.12')
         elif case == 'openshell-installed':
             print('openshell 0.1.11')
         else:

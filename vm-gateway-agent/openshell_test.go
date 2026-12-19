@@ -510,6 +510,9 @@ func TestPlanBundleWithOpenShell(t *testing.T) {
 			for i, service := range plan.Services {
 				binds := strings.Join(*service.Config.HostConfig.Binds, "\n")
 				want := i == 0 && endpoint == "https://127.0.0.1:17670"
+				if strings.Contains(binds, "/var/lib/octogee/openshell/known_hosts:/home/node/.config/openshell/known_hosts:rw") != want {
+					t.Fatalf("unexpected SSH state mount for %s service %d: %s", endpoint, i, binds)
+				}
 				if strings.Contains(binds, "/var/lib/octogee/openshell/client:/home/node/.config/openshell/gateways/openshell/mtls:ro") != want {
 					t.Fatalf("unexpected mounts for %s service %d: %s", endpoint, i, binds)
 				}
