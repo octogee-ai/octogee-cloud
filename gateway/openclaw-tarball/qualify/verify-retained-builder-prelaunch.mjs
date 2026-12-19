@@ -18,12 +18,12 @@ const repo = join(stateDir, "system_config");
 const configPath = join(repo, "openclaw.json");
 const tokenPath = join(stateDir, "sa-token");
 const credTokenPath = join(stateDir, "gateway-cred-token");
-const claimPath = join(stateDir, ".builder-claim.json");
+const claimPath = join(stateDir, "builder-claim.json");
 const git = (...args) => execFileSync("/usr/bin/git", ["-C", repo, ...args], { encoding: "utf8" });
 
 function postGateState(socketPath) {
   return new Promise((resolve) => {
-    const body = JSON.stringify({ action: "state" });
+    const body = JSON.stringify({ action: "status" });
     const req = httpRequest(
       { socketPath, path: "/", method: "POST", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) } },
       res => {
@@ -45,6 +45,8 @@ function postGateState(socketPath) {
 }
 
 let supervisor;
+let bootClaimed = false;
+let bootHealthy = false;
 const brokerServer = createServer((req, res) => {
   res.setHeader("content-type", "application/json");
   if (req.url === "/internal/fleet/builder-identity") {
@@ -61,8 +63,17 @@ const brokerServer = createServer((req, res) => {
     }));
     return;
   }
-  res.statusCode = 204;
-  res.end();
+  if (req.url === "/internal/fleet/openclaw-boot/claim") {
+    bootClaimed = true;
+    res.end(JSON.stringify({ action: "start" }));
+    return;
+  }
+  if (req.url === "/internal/fleet/openclaw-boot/healthy" && bootClaimed) {
+    bootHealthy = true;
+    res.writeHead(204).end();
+    return;
+  }
+  res.writeHead(400).end();
 });
 
 try {
@@ -72,12 +83,14 @@ try {
   await writeFile(tokenPath, "qual-sa-token\n", { mode: 0o600 });
   await writeFile(credTokenPath, "qual-cred-token\n", { mode: 0o600 });
   await writeFile(claimPath, JSON.stringify({
+    schemaVersion: 1,
     gatewayId: slug,
-    state: "claimed",
     ownerUid: "uid-retained-prelaunch",
     builderSlug: slug,
     leaseId: "qual-lease-1",
     generation: 1,
+    claimedAt: Date.now(),
+    overlayAppliedAt: null,
   }) + "\n", { mode: 0o600 });
 
   await mkdir(repo);
@@ -100,7 +113,6 @@ try {
     FLEET_BROKER_URL: `http://127.0.0.1:${brokerPort}`,
     API_SA_TOKEN_PATH: tokenPath,
     OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH: credTokenPath,
-    BUILDER_CLAIM_FILE: claimPath,
     BUILD_SHA: process.env.BUILD_SHA ?? "qualification",
     GATEWAY_CLASS: "isolated",
     GATEWAY_ID: slug,
@@ -127,6 +139,7 @@ try {
     assert.ok(Date.now() < deadline, "OpenClaw did not become healthy in retained Builder prelaunch");
     await delay(500);
   }
+  assert.ok(bootHealthy, "Supervisor must claim the boot and report healthy before running");
   const readiness = JSON.parse(await readFile(join(stateDir, ".surge-handoff-ready.json"), "utf8"));
   assert.equal(readiness.targetPodUid, podUid);
   const runtime = JSON.parse(await readFile(configPath, "utf8"));
