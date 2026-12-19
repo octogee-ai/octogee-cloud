@@ -17,6 +17,18 @@ var releaseVersion = regexp.MustCompile(`^[a-f0-9]{7,40}-oc(\d{4}\.\d+\.\d+(?:-[
 var hashPattern = regexp.MustCompile("^[a-f0-9]{64}$")
 var sizingPattern = regexp.MustCompile("^[a-z0-9_-]{1,64}$")
 
+func PayloadOpenClawVersion(payload map[string]any) string {
+	if m := releaseVersion.FindStringSubmatch(asString(payload["imageTag"])); len(m) > 1 {
+		return m[1]
+	}
+	if iso := isolatedImage(payload); iso != nil {
+		if m := releaseVersion.FindStringSubmatch(asString(iso["imageTag"])); len(m) > 1 {
+			return m[1]
+		}
+	}
+	return ""
+}
+
 func rebuildRefusal(status int, message string) error {
 	return &HTTPRefusalError{Status: status, Body: map[string]any{"error": message}}
 }

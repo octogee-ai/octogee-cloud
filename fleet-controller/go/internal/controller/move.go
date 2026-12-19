@@ -476,7 +476,27 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				return err
 			}
 			if sha != "" && sha != build {
-				return migration.ErrRuntimeDifferent
+				allowed := false
+				if building {
+					shared, sErr := d.store.Gateways.GetRelease(ctx, from, s.Source.DesiredRelease)
+					if sErr != nil {
+						return sErr
+					}
+					isolated, iErr := d.store.Gateways.GetRelease(ctx, to, s.Target.DesiredRelease)
+					if iErr != nil {
+						return iErr
+					}
+					if shared != nil && isolated != nil {
+						ok, uErr := d.upgradedParkedBuilderFamily(ctx, s, shared.Payload, isolated)
+						if uErr != nil {
+							return uErr
+						}
+						allowed = ok
+					}
+				}
+				if !allowed {
+					return migration.ErrRuntimeDifferent
+				}
 			}
 			sha = build
 			if !measured {
@@ -855,6 +875,17 @@ func (d *deploymentReconciler) readBuilderTargetHealth(ctx context.Context, pod 
 	return h, nil
 }
 
+func sameUpgradedParkedOpenClaw(sharedPayload, isolatedPayload map[string]any) bool {
+	if !adminapi.SameGuestImages(isolatedPayload, isolatedPayload) || !adminapi.SameGuestImages(sharedPayload, sharedPayload) {
+		return false
+	}
+	if isolatedPayload["openclawSourceSha"] == sharedPayload["openclawSourceSha"] {
+		return true
+	}
+	v := adminapi.PayloadOpenClawVersion(isolatedPayload)
+	return v != "" && v == adminapi.PayloadOpenClawVersion(sharedPayload)
+}
+
 func (d *deploymentReconciler) upgradedParkedBuilderFamily(ctx context.Context, s migration.MoveState, sharedPayload map[string]any, isolated *platformstate.GatewayRelease) (bool, error) {
 	op, in := s.Operation, s.Request
 	if op.Status != "running" || in.BuilderLease == "" || s.TargetPodBacked || in.Diskless ||
@@ -862,7 +893,7 @@ func (d *deploymentReconciler) upgradedParkedBuilderFamily(ctx context.Context, 
 		s.Target.GatewayClass != "isolated" || s.Target.LiveRelease == nil || *s.Target.LiveRelease != s.Target.DesiredRelease ||
 		isolated == nil || isolated.GatewayID != in.To || isolated.Release != s.Target.DesiredRelease || isolated.Release <= 1 ||
 		isolated.PayloadHash != helm.CanonicalFingerprint(isolated.Payload) ||
-		!adminapi.SameGuestImages(isolated.Payload, isolated.Payload) || isolated.Payload["openclawSourceSha"] != sharedPayload["openclawSourceSha"] {
+		!sameUpgradedParkedOpenClaw(sharedPayload, isolated.Payload) {
 		return false, nil
 	}
 	if op.CutoverCommittedAt != nil && number(op.Output["reboundTargetRelease"]) != int64(isolated.Release) {

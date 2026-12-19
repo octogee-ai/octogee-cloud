@@ -228,6 +228,7 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 	digest2 := "sha256:" + strings.Repeat("2", 64)
 	digest3 := "sha256:" + strings.Repeat("3", 64)
 	openclawSHA := strings.Repeat("f", 40)
+	openclawSHA3 := strings.Repeat("e", 40)
 	buildSHA2 := strings.Repeat("b", 40)
 	buildSHA3 := strings.Repeat("c", 40)
 	tagFor := func(d string) string { return "aaaaaaa-oc2026.12.13@" + d }
@@ -242,6 +243,8 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 	payload1 := payloadFor(digest1)
 	payload2 := payloadFor(digest2)
 	payload3 := payloadFor(digest3)
+	// Daily OpenClaw refresh within the same -oc2026.12.13 release tag.
+	payload3["openclawSourceSha"] = openclawSHA3
 
 	container := func(name, repo, digest string) rec {
 		ref := "registry/" + repo + "@" + digest
@@ -532,7 +535,7 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 					bundleLive, _, e := db.Gateways.GetVMRuntime(ctx, id)
 					check(e)
 					check(db.FleetRegistry.Patch(ctx, id, rec{
-						"openclawHealthyBuild": openclawSHA,
+						"openclawHealthyBuild": openclawSHA3,
 						"vmBootRecovery": rec{
 							"instanceId": "123", "observedAt": now, "retainedPoints": 1, "ready": true,
 							"freeBytes": int64(3 << 30), "bundleVersion": bundleLive["version"],
@@ -680,7 +683,7 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 
 	releases := map[string]adminapi.ResolvedGatewayRelease{
 		buildSHA2: {Payload: payload2, Artifact: payload2, PayloadHash: helm.CanonicalFingerprint(payload2), SourceSHA: buildSHA2, OpenClawSourceSHA: openclawSHA, ManifestDigest: digest2},
-		buildSHA3: {Payload: payload3, Artifact: payload3, PayloadHash: helm.CanonicalFingerprint(payload3), SourceSHA: buildSHA3, OpenClawSourceSHA: openclawSHA, ManifestDigest: digest3},
+		buildSHA3: {Payload: payload3, Artifact: payload3, PayloadHash: helm.CanonicalFingerprint(payload3), SourceSHA: buildSHA3, OpenClawSourceSHA: openclawSHA3, ManifestDigest: digest3},
 	}
 	auditor := &adminapi.MutationAuditor{Store: db, Now: d.now}
 	handler := adminapi.NewServer(adminapi.ServerDeps{
@@ -942,18 +945,34 @@ func TestPostgresRebindUpgradedBuilderTargetGuardsAndContainerRestart(t *testing
 
 	digest1 := "sha256:" + strings.Repeat("1", 64)
 	digest2 := "sha256:" + strings.Repeat("2", 64)
+	digest3 := "sha256:" + strings.Repeat("3", 64)
 	openclawSHA := strings.Repeat("e", 40)
-	payload := func(d string) map[string]any {
+	refreshedSHA := strings.Repeat("d", 40)
+	payload := func(ocVer, d, sha string) map[string]any {
 		img := func(n string) map[string]any {
-			return map[string]any{"imageRepository": "registry/" + n, "imageTag": "v1@" + d}
+			return map[string]any{"imageRepository": "registry/" + n, "imageTag": "aaaaaaa-oc" + ocVer + "@" + d}
 		}
 		p := img("octogee-gateway")
 		p["profileImages"] = map[string]any{"isolated": img("octogee-gateway-builder")}
 		p["gatewayEdgeImage"] = img("gateway-edge")
-		p["openclawSourceSha"] = openclawSHA
+		p["openclawSourceSha"] = sha
 		return p
 	}
-	p1, p2 := payload(digest1), payload(digest2)
+	p1 := payload("2026.12.13", digest1, openclawSHA)
+	pMismatch := payload("2026.12.14", digest2, refreshedSHA)
+	pSameOC := payload("2026.12.13", digest3, refreshedSHA)
+
+	if got := adminapi.PayloadOpenClawVersion(p1); got != "2026.12.13" {
+		t.Fatalf("expected PayloadOpenClawVersion=2026.12.13, got %q", got)
+	}
+	fallbackPayload := map[string]any{
+		"imageTag":      "unversioned",
+		"profileImages": pMismatch["profileImages"],
+	}
+	if got := adminapi.PayloadOpenClawVersion(fallbackPayload); got != "2026.12.14" {
+		t.Fatalf("expected fallback PayloadOpenClawVersion=2026.12.14, got %q", got)
+	}
+
 	check(db.Gateways.CreateRoot(ctx, map[string]any{
 		"gatewayId": "shared-a", "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture",
 		"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running",
@@ -973,38 +992,64 @@ func TestPostgresRebindUpgradedBuilderTargetGuardsAndContainerRestart(t *testing
 	oldPod := surge.SurgePod{
 		UID: podName, Name: podName, PodIP: "10.0.0.2",
 		Ready: true, GatewayContainerRunning: true,
-		Image:                "registry/octogee-gateway-builder:v1@" + digest1,
+		Image:                "registry/octogee-gateway-builder:aaaaaaa-oc2026.12.13@" + digest1,
 		ObservedGatewayImage: "registry/octogee-gateway-builder@" + digest1,
 		ObservedEdgeImage:    "registry/gateway-edge@" + digest1,
 		GatewayContainerID:   "docker://old-gw",
 		EdgeContainerID:      "docker://old-edge",
 	}
+	reconciler := &deploymentReconciler{store: db, now: a.now}
+	withFamilyCheck := func(target surge.SurgePod) migration.SharedMove {
+		m := a.move("fleet", target)
+		baseCheck := m.CheckPair
+		m.CheckPair = func(ctx context.Context, s migration.MoveState) error {
+			if err := baseCheck(ctx, s); err != nil {
+				return err
+			}
+			sharedRel, err := db.Gateways.GetRelease(ctx, s.Request.From, s.Source.DesiredRelease)
+			check(err)
+			isoRel, err := db.Gateways.GetRelease(ctx, s.Request.To, s.Target.DesiredRelease)
+			check(err)
+			if !adminapi.SameGuestImages(sharedRel.Payload, isoRel.Payload) {
+				ok, err := reconciler.upgradedParkedBuilderFamily(ctx, s, sharedRel.Payload, isoRel)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return errors.New("isolated release differs from shared guest family")
+				}
+			}
+			return nil
+		}
+		return m
+	}
+
 	a.stopAt = "final-sync-state"
-	if err := a.tick(&deploymentReconciler{store: db, now: a.now}, a.move("fleet", oldPod)); !errors.Is(err, errStopMove) {
+	if err := a.tick(reconciler, withFamilyCheck(oldPod)); !errors.Is(err, errStopMove) {
 		t.Fatalf("expected move to stop at final-sync-state, got %v", err)
 	}
 	started := *a.load().StartedAt
 
-	// Append release 2 on target VM and update container IDs + image digests on the same VM UID.
+	// Append release 2 with mismatched -oc version (-oc2026.12.14 vs -oc2026.12.13) and different openclawSourceSha.
 	srcRel := 1
 	rel2, err := db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
 		GatewayID: a.to, ExpectedLatestRelease: 1, CreatedAt: started + 10, CreatedBy: "operator",
-		SourceRelease: &srcRel, Payload: p2, PayloadHash: helm.CanonicalFingerprint(p2), Activate: true, UpdatedBy: "operator",
+		SourceRelease: &srcRel, Payload: pMismatch, PayloadHash: helm.CanonicalFingerprint(pMismatch), Activate: true, UpdatedBy: "operator",
 	})
 	check(err)
 	check(db.Gateways.PatchRoot(ctx, a.to, map[string]any{"liveRelease": rel2}, nil))
 	check(db.FleetRegistry.Patch(ctx, a.to, map[string]any{"release": rel2}, nil))
 
-	newPod := oldPod
-	newPod.Image = "registry/octogee-gateway-builder:v1@" + digest2
-	newPod.ObservedGatewayImage = "registry/octogee-gateway-builder@" + digest2
-	newPod.ObservedEdgeImage = "registry/gateway-edge@" + digest2
-	newPod.GatewayContainerID = "docker://new-gw"
-	newPod.EdgeContainerID = "docker://new-edge"
+	mismatchPod := oldPod
+	mismatchPod.Image = "registry/octogee-gateway-builder:aaaaaaa-oc2026.12.14@" + digest2
+	mismatchPod.ObservedGatewayImage = "registry/octogee-gateway-builder@" + digest2
+	mismatchPod.ObservedEdgeImage = "registry/gateway-edge@" + digest2
+	mismatchPod.GatewayContainerID = "docker://new-gw"
+	mismatchPod.EdgeContainerID = "docker://new-edge"
 
 	// 1. Without stallPark + succeeded rollout, rebind must be rejected.
-	sm := a.move("fleet", newPod)
-	if err := sm.Run(ctx, a.load()); err == nil || !strings.Contains(err.Error(), "migration checkpoint mismatch") {
+	smMismatch := withFamilyCheck(mismatchPod)
+	if err := smMismatch.Run(ctx, a.load()); err == nil || !strings.Contains(err.Error(), "migration checkpoint mismatch") {
 		t.Fatalf("expected checkpoint mismatch without stallPark/rollout, got %v", err)
 	}
 
@@ -1012,11 +1057,11 @@ func TestPostgresRebindUpgradedBuilderTargetGuardsAndContainerRestart(t *testing
 	check(db.Journal.PatchOperation(ctx, a.id, map[string]any{
 		"stallPark": map[string]any{"claimStartedAt": started, "parkedAt": started + 5, "resumedAt": started + 20},
 	}, nil))
-	if err := sm.Run(ctx, a.load()); err == nil || !strings.Contains(err.Error(), "migration checkpoint mismatch") {
+	if err := smMismatch.Run(ctx, a.load()); err == nil || !strings.Contains(err.Error(), "migration checkpoint mismatch") {
 		t.Fatalf("expected checkpoint mismatch without succeeded rollout, got %v", err)
 	}
 
-	// 3. Record succeeded rollout for release 2, then verify a replaced VM UID is STILL rejected.
+	// 3. Record succeeded rollout for release 2 (-oc2026.12.14): mismatched -oc version + different openclawSourceSha must fail closed!
 	completed := started + 15
 	check(db.Journal.CreateOperation(ctx, map[string]any{
 		"id": "rollout-r2", "kind": "rollout", "status": "succeeded",
@@ -1025,17 +1070,47 @@ func TestPostgresRebindUpgradedBuilderTargetGuardsAndContainerRestart(t *testing
 		"input": map[string]any{"gatewayId": a.to, "targetRelease": rel2},
 		"steps": []any{},
 	}))
+	if err := smMismatch.Run(ctx, a.load()); err == nil || !strings.Contains(err.Error(), "isolated release differs from shared guest family") {
+		t.Fatalf("expected mismatched -oc version with different openclawSourceSha to fail closed, got %v", err)
+	}
+	if a.load().Output["reboundTargetRelease"] != nil {
+		t.Fatalf("expected failed-closed version mismatch not to rebind operation output, got %v", a.load().Output)
+	}
+
+	// 4. Append release 3 with matching -oc2026.12.13 and refreshed openclawSourceSha, then verify a replaced VM UID is STILL rejected.
+	srcRel2 := 2
+	rel3, err := db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
+		GatewayID: a.to, ExpectedLatestRelease: 2, CreatedAt: started + 25, CreatedBy: "operator",
+		SourceRelease: &srcRel2, Payload: pSameOC, PayloadHash: helm.CanonicalFingerprint(pSameOC), Activate: true, UpdatedBy: "operator",
+	})
+	check(err)
+	check(db.Gateways.PatchRoot(ctx, a.to, map[string]any{"liveRelease": rel3}, nil))
+	check(db.FleetRegistry.Patch(ctx, a.to, map[string]any{"release": rel3}, nil))
+	completed3 := started + 30
+	check(db.Journal.CreateOperation(ctx, map[string]any{
+		"id": "rollout-r3", "kind": "rollout", "status": "succeeded",
+		"createdAt": started + 25, "startedAt": started + 26, "completedAt": completed3,
+		"createdBy": "operator", "gatewayId": a.to,
+		"input": map[string]any{"gatewayId": a.to, "targetRelease": rel3},
+		"steps": []any{},
+	}))
+
+	newPod := mismatchPod
+	newPod.Image = "registry/octogee-gateway-builder:aaaaaaa-oc2026.12.13@" + digest3
+	newPod.ObservedGatewayImage = "registry/octogee-gateway-builder@" + digest3
+	newPod.ObservedEdgeImage = "registry/gateway-edge@" + digest3
+
 	wrongVMPod := newPod
 	wrongVMPod.UID = compute.GatewayVMPodName(a.to, "99999")
 	wrongVMPod.Name = wrongVMPod.UID
-	if err := a.move("fleet", wrongVMPod).Run(ctx, a.load()); err == nil || !strings.Contains(err.Error(), "migration checkpoint mismatch") {
+	if err := withFamilyCheck(wrongVMPod).Run(ctx, a.load()); err == nil || !strings.Contains(err.Error(), "migration checkpoint mismatch") {
 		t.Fatalf("expected checkpoint mismatch when VM instance UID changed, got %v", err)
 	}
 
-	// 4. Same VM UID with new container IDs & image digests rebinds and finishes activation cleanly!
-	check(sm.Run(ctx, a.load()))
+	// 5. Same VM UID with matching -oc2026.12.13, refreshed openclawSourceSha, and new container IDs & image digests rebinds and finishes cleanly!
+	check(withFamilyCheck(newPod).Run(ctx, a.load()))
 	done := a.load()
-	if done.Status != "succeeded" || done.Output["reboundTargetRelease"] != float64(2) {
+	if done.Status != "succeeded" || done.Output["reboundTargetRelease"] != float64(3) {
 		t.Fatalf("expected move to succeed after container-restart rebind, got status=%s output=%v", done.Status, done.Output)
 	}
 }
