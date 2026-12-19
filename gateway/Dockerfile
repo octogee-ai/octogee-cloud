@@ -218,11 +218,13 @@ COPY --from=vm-gateway-agent-builder /out/octogee-vm-gateway-agent /usr/local/bi
 COPY --from=gateway-payload --chown=root:root /octogee/bundled-extensions/octogee-identity-tools /usr/local/lib/node_modules/openclaw/dist/extensions/octogee-identity-tools
 COPY --from=octogee-supervisor-builder /out/octogee-supervisor /usr/local/bin/octogee-supervisor
 COPY deploy/cloud-sql/octogee-pg-server-ca.pem /etc/ssl/certs/octogee-postgres-ca.pem
-RUN chmod 755 /usr/local/bin/octogee-supervisor \
+COPY --chown=node:node --chmod=755 gateway/retired-tsx-shim.sh /octogee/scripts/node_modules/.bin/tsx
+RUN chmod 755 /usr/local/bin/octogee-supervisor /octogee/scripts/node_modules/.bin/tsx \
+    && chown node:node /octogee/scripts/node_modules/.bin /octogee/scripts/node_modules/.bin/tsx \
     && printf '#!/bin/sh\nexec /usr/local/bin/octogee-supervisor secret-resolver "$@"\n' > /octogee/scripts/secret-resolver.mjs \
     && chown node:node /octogee/scripts/secret-resolver.mjs \
     && chown root:root /octogee/scripts \
-    && chmod 755 /octogee/scripts \
+    && chmod 755 /octogee/scripts /octogee/scripts/node_modules/.bin \
     && chmod 500 /octogee/scripts/secret-resolver.mjs
 RUN node /octogee/scripts/ops/verify-native-modules.mjs
 RUN /usr/local/bin/octogee-supervisor write-image-agent-schema-descriptor
@@ -304,6 +306,8 @@ RUN chmod 755 /usr/local/bin/octogee-hobby-desktop /usr/local/bin/octogee-hobby-
 # ── Runtime image gate ──────────────────────────────────────────────────────
 ARG IMAGE_PROFILE=gateway
 RUN /usr/local/bin/verify-runtime-image "$IMAGE_PROFILE" \
+    && test -x /octogee/scripts/node_modules/.bin/tsx \
+    && test -x /octogee/scripts/entrypoints/vm-gateway-agent.ts \
     && cd /octogee/scripts \
     && node --input-type=module -e 'import { beginWorkspaceIdentityBoot } from "@octogee/core/openclaw-workspace-bootstrap"; beginWorkspaceIdentityBoot({ GATEWAY_CLASS: "shared" });'
 

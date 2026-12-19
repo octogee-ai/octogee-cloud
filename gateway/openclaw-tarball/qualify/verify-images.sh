@@ -17,7 +17,7 @@ qualify_image() {
   docker run --rm --entrypoint /usr/local/bin/verify-runtime-image "$image" "$profile"
   docker run --rm --entrypoint node "$image" /usr/local/libexec/verify-config-templates.mjs /octogee/gateway /octogee/extensions /opt/openclaw-runtime-deps/npm
   if [[ "$profile" == isolated ]]; then
-    docker run --rm --entrypoint sh "$image" -ec 'test -x /usr/local/bin/octogee-supervisor && test -x /usr/local/bin/octogee-vm-gateway-agent && test -s /octogee/scripts/entrypoints/vm-gateway-agent.ts'
+    docker run --rm --entrypoint sh "$image" -ec 'test -x /usr/local/bin/octogee-supervisor && test -x /usr/local/bin/octogee-vm-gateway-agent && test -x /octogee/scripts/node_modules/.bin/tsx && test -x /octogee/scripts/entrypoints/vm-gateway-agent.ts'
   fi
 
   docker run --rm --network cloudbuild \
