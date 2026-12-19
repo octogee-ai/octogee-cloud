@@ -144,9 +144,21 @@ image_id="$(vssh 'cat /etc/octogee-computer-image 2>/dev/null || echo unknown')"
 vssh 'sudo systemd-analyze verify /etc/systemd/system/octo-*.service'
 boot="$(vssh 'systemd-analyze 2>/dev/null | head -1')"
 modules="$(vssh 'lsmod | grep -c -E "^vkms|^vgem"')"
-units="$(vssh 'systemctl is-active octo-seatd.service octo-desktop.service docker.service octo-desktop-lifecycle.service octo-gateway-agent.service | tr "\n" " "')"
 [[ "$modules" == 2 ]] || { echo "required DRM modules missing: ${modules}/2 loaded" >&2; exit 1; }
-read -r -a unit_states <<< "$units"
+# OpenShell's first start pulls its pinned images and creates the workspace.
+# The registration agent is ordered after that service. SSH can be ready first.
+deadline=$((SECONDS + 90))
+while :; do
+  units="$(vssh 'systemctl is-active octo-seatd.service octo-desktop.service docker.service octo-desktop-lifecycle.service octo-gateway-agent.service | tr "\n" " "')"
+  read -r -a unit_states <<< "$units"
+  [[ "${OCTOGEE_INSTALL_OPENSHELL:-0}" == 1 ]] || break
+  case "${unit_states[*]}" in
+    "active active active active inactive"|"active active active active activating") ;;
+    *) break ;;
+  esac
+  (( SECONDS < deadline )) || break
+  sleep 2
+done
 [[ "${unit_states[*]}" == 'active active active active active' ]] || { echo "required units are not active: $units" >&2; exit 1; }
 home_disk="$(vssh 'systemctl show octo-home-disk.service --property=Result --value; findmnt -no SOURCE /srv/octogee; findmnt -no SOURCE /home/octo')"
 [[ "$home_disk" == success*"/dev/"*"[/desktop-home]"* ]] || { echo "octo-home-disk did not mount the home disk: $home_disk" >&2; vssh 'journalctl -u octo-home-disk --no-pager | tail -20' >&2 || true; exit 1; }
