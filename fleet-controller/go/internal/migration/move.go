@@ -1079,13 +1079,17 @@ func (m *moveSession) rebindUpgradedBuilderTarget(ctx context.Context, blocked e
 			}
 			rolled := false
 			for _, roll := range ops {
-				if roll.Kind == "rollout" && roll.Status == "succeeded" && roll.CompletedAt != nil &&
-					roll.CancellationRequestedAt == nil && roll.SupersededBy == nil &&
-					(roll.GatewayID == nil || *roll.GatewayID == in.To) && roll.Input["gatewayId"] == in.To &&
-					retirementTime(roll.Input, "targetRelease") == int64(curRel) && roll.CreatedAt >= in.ClaimStartedAt {
-					rolled = true
-					break
+				if roll.Kind != "rollout" || (roll.GatewayID != nil && *roll.GatewayID != in.To) ||
+					roll.Input["gatewayId"] != in.To || retirementTime(roll.Input, "targetRelease") != int64(curRel) ||
+					roll.CreatedAt < in.ClaimStartedAt {
+					continue
 				}
+				if curRel == in.ToRelease && (roll.Status != "succeeded" || roll.CompletedAt == nil ||
+					roll.CancellationRequestedAt != nil || roll.SupersededBy != nil) {
+					continue
+				}
+				rolled = true
+				break
 			}
 			if !rolled {
 				return 0, blocked

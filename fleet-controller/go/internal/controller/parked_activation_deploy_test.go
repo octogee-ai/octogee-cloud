@@ -245,10 +245,12 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 	digest1 := "sha256:" + strings.Repeat("1", 64)
 	digest2 := "sha256:" + strings.Repeat("2", 64)
 	digest3 := "sha256:" + strings.Repeat("3", 64)
+	digest4 := "sha256:" + strings.Repeat("4", 64)
 	openclawSHA := strings.Repeat("f", 40)
 	openclawSHA3 := strings.Repeat("e", 40)
 	buildSHA2 := strings.Repeat("b", 40)
 	buildSHA3 := strings.Repeat("c", 40)
+	buildSHA4 := strings.Repeat("d", 40)
 	tagFor := func(d string) string { return "aaaaaaa-oc2026.12.13@" + d }
 	payloadFor := func(d string) rec {
 		img := func(name string) rec { return rec{"imageRepository": "registry/" + name, "imageTag": tagFor(d)} }
@@ -261,8 +263,10 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 	payload1 := payloadFor(digest1)
 	payload2 := payloadFor(digest2)
 	payload3 := payloadFor(digest3)
+	payload4 := payloadFor(digest4)
 	// Daily OpenClaw refresh within the same -oc2026.12.13 release tag.
 	payload3["openclawSourceSha"] = openclawSHA3
+	payload4["openclawSourceSha"] = openclawSHA3
 
 	container := func(name, repo, digest string) rec {
 		ref := "registry/" + repo + "@" + digest
@@ -702,6 +706,7 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 	releases := map[string]adminapi.ResolvedGatewayRelease{
 		buildSHA2: {Payload: payload2, Artifact: payload2, PayloadHash: helm.CanonicalFingerprint(payload2), SourceSHA: buildSHA2, OpenClawSourceSHA: openclawSHA, ManifestDigest: digest2},
 		buildSHA3: {Payload: payload3, Artifact: payload3, PayloadHash: helm.CanonicalFingerprint(payload3), SourceSHA: buildSHA3, OpenClawSourceSHA: openclawSHA3, ManifestDigest: digest3},
+		buildSHA4: {Payload: payload4, Artifact: payload4, PayloadHash: helm.CanonicalFingerprint(payload4), SourceSHA: buildSHA4, OpenClawSourceSHA: openclawSHA3, ManifestDigest: digest4},
 	}
 	auditor := &adminapi.MutationAuditor{Store: db, Now: d.now}
 	handler := adminapi.NewServer(adminapi.ServerDeps{
@@ -853,15 +858,96 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 		t.Fatalf("expected liveRelease to remain 2 until revived agent reports release 3 vmImages, got %v", root.LiveRelease)
 	}
 
-	// Revived agent pulls release 3 (via /octogee/scripts/node_modules/.bin/tsx shim) and reports fresh
-	// held-prelaunch vmImages + heartbeat + UnavailableBootSample.
+	// 4b. Before release 3 converges on the guest, simulate a running pre-#1515 agent on release 2 that
+	// keeps reporting FRESH vmImages (observedAt < 180s) while unable to apply release 3, and deploy
+	// release 4 (superseding rollout3!).
+	now += 10
+	check(db.FleetRegistry.Patch(ctx, id, rec{
+		"vmImages": rec{
+			"instanceId": "123", "observedAt": now,
+			"containers": []any{
+				container("gateway", "octogee-gateway-builder", digest2),
+				container("gateway-edge", "gateway-edge", digest2),
+			},
+		},
+	}, nil))
+	code, rollout4ID := deploy(buildSHA4, "deploy-r4")
+	if code != 202 || rollout4ID == "" {
+		t.Fatalf("expected 202 from deploy release 4 superseding release 3, got %d op=%q", code, rollout4ID)
+	}
+	// First operationTick settles rollout3 as failed ("release superseded...") and next tick claims rollout4.
+	check(d.operationTick(ctx))
+	roll3, err = db.Journal.GetOperation(ctx, rollout3ID)
+	check(err)
+	if roll3.Status != "failed" || !strings.Contains(value(roll3.Error), "superseded") {
+		t.Fatalf("expected rollout3 superseded, got %+v", roll3)
+	}
+	check(d.operationTick(ctx))
+	roll4, err := db.Journal.GetOperation(ctx, rollout4ID)
+	check(err)
+	if roll4.Status != "running" {
+		t.Fatalf("expected rollout4 claimed running after rollout3 superseded, got %+v", roll4)
+	}
+
+	// Stage release 4 VM runtime bundle at current `now`.
+	root, err = db.Gateways.GetRoot(ctx, id)
+	check(err)
+	rt, err = db.FleetRegistry.Get(ctx, id)
+	check(err)
+	check(d.observeVM(ctx, *root, rt))
+	if guest.state.Metadata["gateway-image"] != "registry/octogee-gateway-builder@"+digest3 {
+		t.Fatalf("expected staging release 4 not to publish metadata immediately while vmImages is fresh, got %q", guest.state.Metadata["gateway-image"])
+	}
+
+	// At +30s (<= 60s since bundle renderedAt) with fresh vmImages, PublishGuestImage still waits for in-place apply.
+	now += 30_000
+	check(db.FleetRegistry.Patch(ctx, id, rec{
+		"heartbeat": rec{"status": "ready", "startedAt": now - 35_000, "lastHeartbeatAt": now},
+		"vmImages": rec{
+			"instanceId": "123", "observedAt": now,
+			"containers": []any{
+				container("gateway", "octogee-gateway-builder", digest2),
+				container("gateway-edge", "gateway-edge", digest2),
+			},
+		},
+	}, nil))
+	rt, err = db.FleetRegistry.Get(ctx, id)
+	check(err)
+	if err := d.observeVM(ctx, *root, rt); err == nil || !strings.Contains(err.Error(), "waiting for installed guest release") {
+		t.Fatalf("expected waiting for installed guest release at <=60s, got %v", err)
+	}
+	if guest.state.Metadata["gateway-image"] != "registry/octogee-gateway-builder@"+digest3 {
+		t.Fatalf("expected PublishGuestImage not to fire at <=60s when vmImages is fresh, got %q", guest.state.Metadata["gateway-image"])
+	}
+
+	// At +65s (> 60s since bundle renderedAt), EVEN WITH FRESH vmImages (observedAt == now),
+	// PublishGuestImage fires to upgrade octo-gateway-agent onto release 4!
+	now += 35_000
+	check(db.FleetRegistry.Patch(ctx, id, rec{
+		"heartbeat": rec{"status": "ready", "startedAt": now - 70_000, "lastHeartbeatAt": now},
+		"vmImages": rec{
+			"instanceId": "123", "observedAt": now,
+			"containers": []any{
+				container("gateway", "octogee-gateway-builder", digest2),
+				container("gateway-edge", "gateway-edge", digest2),
+			},
+		},
+	}, nil))
+	rt, err = db.FleetRegistry.Get(ctx, id)
+	check(err)
+	check(d.observeVM(ctx, *root, rt))
+	if guest.state.Metadata["gateway-image"] != "registry/octogee-gateway-builder@"+digest4 {
+		t.Fatalf("expected >60s staged bundle to PublishGuestImage for release 4 despite fresh vmImages, got %q", guest.state.Metadata["gateway-image"])
+	}
+
+	// Upgraded release 4 agent applies release 4 across held target gate and reports fresh held-prelaunch vmImages.
 	now += 20
-	heldSample3 := rec{
+	heldSample4 := rec{
 		"instanceId": "123", "observedAt": now, "retainedPoints": 1, "ready": false,
 		"freeBytes": int64(3 << 30), "bundleVersion": "unavailable", "currentPointId": "boot-" + strings.Repeat("a", 32),
 	}
 	check(db.FleetRegistry.Patch(ctx, id, rec{
-		"vmBootRecovery": heldSample3,
+		"vmBootRecovery": heldSample4,
 		"heartbeat": rec{
 			"status": "booting", "startedAt": now - 5, "lastHeartbeatAt": now,
 			"mountedCustomers":  []string{},
@@ -871,8 +957,8 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 		"vmImages": rec{
 			"instanceId": "123", "observedAt": now,
 			"containers": []any{
-				container("gateway", "octogee-gateway-builder", digest3),
-				container("gateway-edge", "gateway-edge", digest3),
+				container("gateway", "octogee-gateway-builder", digest4),
+				container("gateway-edge", "gateway-edge", digest4),
 			},
 		},
 	}, nil))
@@ -881,25 +967,26 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 	check(d.observeVM(ctx, *root, rt))
 	root, err = db.Gateways.GetRoot(ctx, id)
 	check(err)
-	if root.LiveRelease == nil || *root.LiveRelease != 3 {
-		t.Fatalf("expected liveRelease=3 after revived held convergence, got %v", root.LiveRelease)
+	if root.LiveRelease == nil || *root.LiveRelease != 4 {
+		t.Fatalf("expected liveRelease=4 after revived held convergence, got %v", root.LiveRelease)
 	}
 	check(d.operationTick(ctx))
-	roll3, err = db.Journal.GetOperation(ctx, rollout3ID)
+	roll4, err = db.Journal.GetOperation(ctx, rollout4ID)
 	check(err)
-	if roll3.Status != "succeeded" {
-		t.Fatalf("expected rollout3 succeeded on held guest, got %+v", roll3)
+	if roll4.Status != "succeeded" {
+		t.Fatalf("expected rollout4 succeeded on held guest, got %+v", roll4)
 	}
 
-	// 5. Completing rollout3 immediately woke moveID's NextAttemptAt (no extra resume-parked or 8m wait needed!).
-	// Drive d.operationTick end-to-end through rebind (1 -> 2 -> 3) -> final-sync-state -> cutover -> resume -> restore-schedules -> unmount-source -> succeeded.
+	// 5. Completing rollout4 immediately woke moveID's NextAttemptAt (no extra resume-parked or 8m wait needed!).
+	// Drive d.operationTick end-to-end through rebind (1 -> 2(succeeded) -> 3(superseded) -> 4(succeeded)) ->
+	// final-sync-state -> cutover -> resume -> restore-schedules -> unmount-source -> succeeded.
 	failFinalImport = false
 	now += 10
 	_ = d.operationTick(ctx)
 	midOp, err := db.Journal.GetOperation(ctx, moveID)
 	check(err)
-	if midOp.CutoverCommittedAt == nil || midOp.Output["reboundTargetRelease"] != float64(3) {
-		t.Fatalf("expected rebind and cutover committed on first tick after resume-parked, got status=%s cutover=%v output=%v", midOp.Status, midOp.CutoverCommittedAt, midOp.Output)
+	if midOp.CutoverCommittedAt == nil || midOp.Output["reboundTargetRelease"] != float64(4) {
+		t.Fatalf("expected rebind across superseded release 3 and cutover committed on first tick, got status=%s cutover=%v output=%v", midOp.Status, midOp.CutoverCommittedAt, midOp.Output)
 	}
 
 	// Second tick after backoff completes restore-schedules -> unmount-source -> succeeded!
@@ -921,8 +1008,8 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 		"vmImages": rec{
 			"instanceId": "123", "observedAt": now,
 			"containers": []any{
-				container("gateway", "octogee-gateway-builder", digest3),
-				container("gateway-edge", "gateway-edge", digest3),
+				container("gateway", "octogee-gateway-builder", digest4),
+				container("gateway-edge", "gateway-edge", digest4),
 			},
 		},
 	}, nil))
@@ -935,9 +1022,9 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 		t.Fatalf("expected builder-activate to complete succeeded after target upgrade rebind, got %+v", doneOp)
 	}
 	reboundTarget, _ := doneOp.Output["targetEndpoint"].(map[string]any)
-	if !strings.Contains(textField(reboundTarget, "observedGatewayImage"), digest3) ||
-		!strings.Contains(textField(reboundTarget, "observedEdgeImage"), digest3) {
-		t.Fatalf("expected rebound targetEndpoint to record release 3 digest, got %+v", reboundTarget)
+	if !strings.Contains(textField(reboundTarget, "observedGatewayImage"), digest4) ||
+		!strings.Contains(textField(reboundTarget, "observedEdgeImage"), digest4) {
+		t.Fatalf("expected rebound targetEndpoint to record release 4 digest, got %+v", reboundTarget)
 	}
 	finalTask, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(migID, "final"))
 	check(err)
@@ -1123,28 +1210,81 @@ func TestPostgresRebindUpgradedBuilderTargetGuardsAndContainerRestart(t *testing
 		t.Fatalf("expected failed-closed version mismatch not to rebind operation output, got %v", a.load().Output)
 	}
 
-	// 4. Append release 3 with matching -oc2026.12.13 and refreshed openclawSourceSha, then verify a replaced VM UID is STILL rejected.
+	// 4. Append intermediate release 3 (superseded before completing) and live release 4, verifying
+	// lineage guards:
+	//   - missing intermediate rollout op (or created before ClaimStartedAt) fails closed;
+	//   - non-succeeded rollout on the live target release (release 4) fails closed;
+	//   - superseded intermediate rollout (release 3) + succeeded live rollout (release 4) succeeds!
+	digest4 := "sha256:" + strings.Repeat("4", 64)
+	pSameOC4 := payload("2026.12.13", digest4, refreshedSHA)
 	srcRel2 := 2
 	rel3, err := db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
 		GatewayID: a.to, ExpectedLatestRelease: 2, CreatedAt: started + 25, CreatedBy: "operator",
 		SourceRelease: &srcRel2, Payload: pSameOC, PayloadHash: helm.CanonicalFingerprint(pSameOC), Activate: true, UpdatedBy: "operator",
 	})
 	check(err)
-	check(db.Gateways.PatchRoot(ctx, a.to, map[string]any{"liveRelease": rel3}, nil))
-	check(db.FleetRegistry.Patch(ctx, a.to, map[string]any{"release": rel3}, nil))
-	completed3 := started + 30
+	srcRel3 := rel3
+	rel4, err := db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
+		GatewayID: a.to, ExpectedLatestRelease: 3, CreatedAt: started + 30, CreatedBy: "operator",
+		SourceRelease: &srcRel3, Payload: pSameOC4, PayloadHash: helm.CanonicalFingerprint(pSameOC4), Activate: true, UpdatedBy: "operator",
+	})
+	check(err)
+	check(db.Gateways.PatchRoot(ctx, a.to, map[string]any{"liveRelease": rel4}, nil))
+	check(db.FleetRegistry.Patch(ctx, a.to, map[string]any{"release": rel4}, nil))
+
+	newPod := mismatchPod
+	newPod.Image = "registry/octogee-gateway-builder:aaaaaaa-oc2026.12.13@" + digest4
+	newPod.ObservedGatewayImage = "registry/octogee-gateway-builder@" + digest4
+	newPod.ObservedEdgeImage = "registry/gateway-edge@" + digest4
+
+	// 4a. Record non-succeeded rollout on live release 4 and pre-claim rollout on intermediate release 3: both must fail closed.
+	completed4 := started + 35
 	check(db.Journal.CreateOperation(ctx, map[string]any{
-		"id": "rollout-r3", "kind": "rollout", "status": "succeeded",
-		"createdAt": started + 25, "startedAt": started + 26, "completedAt": completed3,
+		"id": "rollout-r3-stale", "kind": "rollout", "status": "failed",
+		"createdAt": started - 1, "startedAt": started - 1, "completedAt": started,
 		"createdBy": "operator", "gatewayId": a.to,
 		"input": map[string]any{"gatewayId": a.to, "targetRelease": rel3},
 		"steps": []any{},
 	}))
+	check(db.Journal.CreateOperation(ctx, map[string]any{
+		"id": "rollout-r4-failed", "kind": "rollout", "status": "failed",
+		"createdAt": started + 30, "startedAt": started + 31, "completedAt": completed4,
+		"createdBy": "operator", "gatewayId": a.to,
+		"input": map[string]any{"gatewayId": a.to, "targetRelease": rel4},
+		"steps": []any{},
+	}))
+	if err := withFamilyCheck(newPod).Run(ctx, a.load()); err == nil || !strings.Contains(err.Error(), "migration checkpoint mismatch") {
+		t.Fatalf("expected checkpoint mismatch when live target release rollout did not succeed, got %v", err)
+	}
 
-	newPod := mismatchPod
-	newPod.Image = "registry/octogee-gateway-builder:aaaaaaa-oc2026.12.13@" + digest3
-	newPod.ObservedGatewayImage = "registry/octogee-gateway-builder@" + digest3
-	newPod.ObservedEdgeImage = "registry/gateway-edge@" + digest3
+	// 4b. Even with a succeeded rollout on live release 4, missing an after-claim rollout op for intermediate release 3 must fail closed.
+	check(db.Journal.CreateOperation(ctx, map[string]any{
+		"id": "rollout-r4", "kind": "rollout", "status": "succeeded",
+		"createdAt": started + 30, "startedAt": started + 31, "completedAt": completed4,
+		"createdBy": "operator", "gatewayId": a.to,
+		"input": map[string]any{"gatewayId": a.to, "targetRelease": rel4},
+		"steps": []any{},
+	}))
+	if err := withFamilyCheck(newPod).Run(ctx, a.load()); err == nil || !strings.Contains(err.Error(), "migration checkpoint mismatch") {
+		t.Fatalf("expected checkpoint mismatch when intermediate release 3 has no post-claim rollout op, got %v", err)
+	}
+	checkState, err := migration.ReadMove(ctx, db, a.load())
+	check(err)
+	isoRel4, err := db.Gateways.GetRelease(ctx, a.to, rel4)
+	check(err)
+	if ok, uErr := reconciler.upgradedParkedBuilderFamily(ctx, checkState, p1, isoRel4); uErr != nil || ok {
+		t.Fatalf("expected upgradedParkedBuilderFamily=false without post-claim intermediate rollout op, got ok=%v err=%v", ok, uErr)
+	}
+
+	// 4c. Record the superseded intermediate rollout op for release 3 (created >= ClaimStartedAt).
+	check(db.Journal.CreateOperation(ctx, map[string]any{
+		"id": "rollout-r3-superseded", "kind": "rollout", "status": "failed",
+		"createdAt": started + 25, "startedAt": started + 26, "completedAt": started + 31,
+		"error":     "release superseded or gateway no longer active",
+		"createdBy": "operator", "gatewayId": a.to,
+		"input": map[string]any{"gatewayId": a.to, "targetRelease": rel3},
+		"steps": []any{},
+	}))
 
 	wrongVMPod := newPod
 	wrongVMPod.UID = compute.GatewayVMPodName(a.to, "99999")
@@ -1153,11 +1293,11 @@ func TestPostgresRebindUpgradedBuilderTargetGuardsAndContainerRestart(t *testing
 		t.Fatalf("expected checkpoint mismatch when VM instance UID changed, got %v", err)
 	}
 
-	// 5. Same VM UID with matching -oc2026.12.13, refreshed openclawSourceSha, and new container IDs & image digests rebinds and finishes cleanly!
+	// 5. Same VM UID with matching -oc2026.12.13, superseded intermediate release 3, and succeeded live release 4 rebinds and finishes cleanly!
 	check(withFamilyCheck(newPod).Run(ctx, a.load()))
 	done := a.load()
-	if done.Status != "succeeded" || done.Output["reboundTargetRelease"] != float64(3) {
-		t.Fatalf("expected move to succeed after container-restart rebind, got status=%s output=%v", done.Status, done.Output)
+	if done.Status != "succeeded" || done.Output["reboundTargetRelease"] != float64(4) {
+		t.Fatalf("expected move to succeed after container-restart rebind to release 4, got status=%s output=%v", done.Status, done.Output)
 	}
 }
 

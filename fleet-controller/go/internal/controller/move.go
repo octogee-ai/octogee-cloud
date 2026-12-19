@@ -920,13 +920,17 @@ func (d *deploymentReconciler) upgradedParkedBuilderFamily(ctx context.Context, 
 		}
 		rolled := false
 		for _, roll := range ops {
-			if roll.Kind == "rollout" && roll.Status == "succeeded" && roll.CompletedAt != nil &&
-				roll.CancellationRequestedAt == nil && roll.SupersededBy == nil &&
-				(roll.GatewayID == nil || *roll.GatewayID == in.To) && roll.Input["gatewayId"] == in.To &&
-				number(roll.Input["targetRelease"]) == int64(cur.Release) && roll.CreatedAt >= in.ClaimStartedAt {
-				rolled = true
-				break
+			if roll.Kind != "rollout" || (roll.GatewayID != nil && *roll.GatewayID != in.To) ||
+				roll.Input["gatewayId"] != in.To || number(roll.Input["targetRelease"]) != int64(cur.Release) ||
+				roll.CreatedAt < in.ClaimStartedAt {
+				continue
 			}
+			if cur.Release == isolated.Release && (roll.Status != "succeeded" || roll.CompletedAt == nil ||
+				roll.CancellationRequestedAt != nil || roll.SupersededBy != nil) {
+				continue
+			}
+			rolled = true
+			break
 		}
 		if !rolled {
 			return false, nil

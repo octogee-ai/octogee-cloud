@@ -779,29 +779,48 @@ func HoldNormalOpenClaw(ctx context.Context, openclawDir string, socketOverride 
 	return holdNormalOpenClawWithClient(ctx, client)
 }
 
-func holdNormalOpenClawWithClient(ctx context.Context, client *http.Client) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/", bytes.NewReader([]byte(`{"action":"hold-normal"}`)))
+func queryOpenClawProcessGateWithClient(ctx context.Context, client *http.Client, payload string) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/", bytes.NewReader([]byte(payload)))
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	req.Header.Set("content-type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
+		return nil, 0, err
+	}
+	return body, resp.StatusCode, nil
+}
+
+func holdNormalOpenClawWithClient(ctx context.Context, client *http.Client) error {
+	body, status, err := queryOpenClawProcessGateWithClient(ctx, client, `{"action":"hold-normal"}`)
+	if err != nil {
 		return err
 	}
-	if resp.StatusCode != http.StatusOK {
+	if status != http.StatusOK {
 		var errBody struct {
 			Error string `json:"error"`
 		}
 		if json.Unmarshal(body, &errBody) == nil && errBody.Error != "" {
-			return errors.New(errBody.Error)
+			holdErr := errors.New(errBody.Error)
+			if errBody.Error == "surge OpenClaw process gate is owned by a migration" {
+				stBody, stCode, stErr := queryOpenClawProcessGateWithClient(ctx, client, `{"action":"status"}`)
+				if stErr == nil && stCode == http.StatusOK {
+					if state, parseErr := ParseSurgeOpenClawProcessGateState(stBody); parseErr == nil &&
+						state.Role == "target" && state.Mode == "held" && state.Phase == "held" &&
+						(state.CompletionStarted == nil || !*state.CompletionStarted) {
+						return nil
+					}
+				}
+			}
+			return holdErr
 		}
-		return fmt.Errorf("surge OpenClaw process supervisor returned HTTP %d", resp.StatusCode)
+		return fmt.Errorf("surge OpenClaw process supervisor returned HTTP %d", status)
 	}
 	_, err = ParseSurgeOpenClawProcessGateState(body)
 	return err
