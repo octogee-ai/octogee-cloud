@@ -33,7 +33,7 @@ steps:
       "$${NEW_OBJECT}" new-openclaw.tgz "$${NEW_SHA256}"
   waitFor: ['-']
 - id: qualify-routines-and-pin-roll
-  name: node:24.22.2-bookworm
+  name: node:24.24.0-bookworm
   entrypoint: bash
   env: ['SOURCE_SHA=${_SOURCE_SHA}', 'PREVIOUS_SHA=${_PREVIOUS_SHA}', 'DSN=postgresql://gateway_user:gateway_pass@pg-qual:5432/octogee_qual']
   args: ['gateway/openclaw-tarball/qualify/qualify-postgres.sh']

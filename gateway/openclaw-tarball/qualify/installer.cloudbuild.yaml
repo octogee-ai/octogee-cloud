@@ -36,7 +36,7 @@ steps:
       "$${MATTERMOST_OBJECT}" gateway/openclaw-tarball/openclaw-mattermost-fork.tgz "$${MATTERMOST_SHA256}"
   waitFor: ['-']
 - id: extract-npm
-  name: node:24.22.2-bookworm
+  name: node:24.24.0-bookworm
   entrypoint: bash
   args:
   - -ec
@@ -49,7 +49,7 @@ steps:
     rm -rf "$$STAGED_NPM"
   waitFor: ['fetch-and-auth']
 - id: verify-installed-pair
-  name: node:24.22.2-bookworm
+  name: node:24.24.0-bookworm
   entrypoint: bash
   env: ['SOURCE_SHA=${_SOURCE_SHA}', 'VERSION=${_VERSION}', 'SKIP_STAGED_NPM_EXTRACT=1']
   args: ['gateway/openclaw-tarball/qualify/verify-installed-pair.sh']

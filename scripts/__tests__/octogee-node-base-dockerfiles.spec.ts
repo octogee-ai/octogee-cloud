@@ -64,7 +64,7 @@ describe("centralized octogee-node-base Dockerfile", () => {
 
     expect(fromLines).toHaveLength(2);
     for (const line of fromLines) {
-      expect(line).toMatch(/^FROM node:26\.13\.0-slim@sha256:[a-f0-9]{64}(?:\s+AS\s+platform-npm)?$/);
+      expect(line).toMatch(/^FROM node:26\.15\.1-slim@sha256:[a-f0-9]{64}(?:\s+AS\s+platform-npm)?$/);
     }
     expect(source).toContain("ARG NPM_VERSION=12.2.1");
     expect(source).toContain("ARG PNPM_VERSION=12.23.0");
@@ -119,7 +119,7 @@ describe("centralized octogee-node-base Dockerfile", () => {
     const nodeFromLines = source.split("\n").filter((line) => /^FROM node:/i.test(line));
     expect(nodeFromLines.length).toBeGreaterThan(0);
     for (const line of nodeFromLines) {
-      expect(line).toMatch(/^FROM node:26\.13\.0-slim@sha256:[a-f0-9]{64}(?:\s+AS\s+\S+)?$/);
+      expect(line).toMatch(/^FROM node:26\.15\.1-slim@sha256:[a-f0-9]{64}(?:\s+AS\s+\S+)?$/);
     }
   });
 
