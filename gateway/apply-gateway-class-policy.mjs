@@ -587,6 +587,7 @@ function userAgentToolProjection(lane, currentDeny) {
 
 function projectUserAgentTools(config, entry, agentId) {
   entry.tools ??= {};
+  delete entry.tools.exec;
   entry.tools.fs ??= {};
   entry.tools.fs.workspaceOnly = true;
   const projected = userAgentToolProjection(userAgentLane(agentId), entry.tools.deny);
@@ -1615,6 +1616,8 @@ function disableAgentElevatedTools(config) {
 function stripAgentSandboxOverrides(config) {
   const stripEntry = (rawEntry) => {
     const entry = objectValue(rawEntry);
+    const exec = objectValue(entry?.tools?.exec);
+    if (exec) delete exec.host;
     if (entry && Object.prototype.hasOwnProperty.call(entry, "sandbox")) {
       delete entry.sandbox;
     }
@@ -1710,12 +1713,9 @@ function validateIsolatedOpenShellPlugin(fragment, fragmentPath) {
       `${POLICY_ERROR_PREFIX}: ${fragmentPath} has invalid plugins.entries.openshell.config.mode "${String(pluginConfig.mode)}"`,
     );
   }
-  if (pluginConfig.policy !== undefined) {
-    validateOpenShellPolicyPath(pluginConfig.policy, `${fragmentPath} plugins.entries.openshell.config.policy`);
-  }
-  if (pluginConfig.workspace !== undefined) {
-    validateOpenShellWorkspaceName(pluginConfig.workspace);
-  }
+  validateOpenShellPolicyPath(pluginConfig.policy, `${fragmentPath} plugins.entries.openshell.config.policy`);
+  validateOpenShellWorkspaceName(pluginConfig.workspace);
+  validateOpenShellToken(pluginConfig.from, "OpenShell sandbox image", { rejectLeadingDash: true });
   return entry;
 }
 
@@ -1732,8 +1732,29 @@ function validateIsolatedOpenShellFragment(fragment, fragmentPath) {
   return { sandbox, openshellEntry };
 }
 
+function withdrawManagedBuilderOpenShell(config) {
+  // A persisted canary config outlives the bundle mounts. Remove only the
+  // managed local placement and keep execution denied on withdrawal.
+  const prior = config.plugins?.entries?.openshell?.config;
+  if (prior?.gateway === "openshell" && prior.gatewayEndpoint === "https://127.0.0.1:17670" &&
+      prior.policy === "/etc/octogee/openshell/policy.yaml" &&
+      config.agents?.defaults?.sandbox?.backend === OPENSHELL_PLUGIN_ID) {
+    delete config.agents.defaults.sandbox;
+    delete config.plugins.entries.openshell;
+    if (Array.isArray(config.plugins.allow)) {
+      config.plugins.allow = config.plugins.allow.filter((id) => id !== OPENSHELL_PLUGIN_ID);
+    }
+    config.tools ??= {};
+    config.tools.exec = { mode: "deny" };
+    config.tools.deny = addTools(config.tools.deny, ["exec", "process"]);
+  }
+}
+
 function applyIsolatedOpenShellPolicy(config, env) {
-  if (env.OCTOGEE_SANDBOX_BACKEND?.trim() !== OPENSHELL_PLUGIN_ID) return;
+  if (env.OCTOGEE_SANDBOX_BACKEND?.trim() !== OPENSHELL_PLUGIN_ID) {
+    withdrawManagedBuilderOpenShell(config);
+    return;
+  }
   const rawPath = env.OCTOGEE_OPENSHELL_CONFIG_PATH?.trim() || DEFAULT_OPENSHELL_CONFIG_PATH;
   const fragmentPath = validateOpenShellAbsolutePath(rawPath, "OCTOGEE_OPENSHELL_CONFIG_PATH");
   const fragment = readIsolatedOpenShellFragment(fragmentPath);
@@ -1749,11 +1770,18 @@ function applyIsolatedOpenShellPolicy(config, env) {
   }
   config.tools ??= {};
   config.tools.elevated = { enabled: false };
+  // A dedicated VM may already contain user-selected host routing. Keep
+  // approval settings, but route agent execution through the managed backend.
+  config.tools.exec = { ...objectValue(config.tools.exec), host: "sandbox" };
+  stripAgentSandboxOverrides(config);
   disableAgentElevatedTools(config);
 }
 
 function isSharedOpenShellEnabled(env) {
-  return env.OCTOGEE_SHARED_OPENSHELL_ENABLED?.trim() === "true";
+  // Older charts set ENABLED. New charts use STAGED so rolling back the
+  // gateway image cannot re-activate the old exec-granting code path.
+  const staged = env.OCTOGEE_SHARED_OPENSHELL_STAGED?.trim();
+  return (staged || env.OCTOGEE_SHARED_OPENSHELL_ENABLED?.trim()) === "true";
 }
 
 function parseSharedOpenShellImageAllowlist(env) {
@@ -1976,38 +2004,15 @@ function verifySharedOpenShellConfig(config, customerAgentIds) {
   }
 }
 
-function enableSharedSandboxedExec(config, customerAgentIds) {
-  const customerAgentSet = new Set(customerAgentIds);
-  config.plugins.allow = addUnique(config.plugins.allow, OPENSHELL_PLUGIN_ID);
-  config.tools.elevated = { enabled: false };
-  config.tools.exec = { host: "sandbox" };
-  config.tools.allow = addUnique(config.tools.allow, "exec");
-  config.tools.deny = removeTools(config.tools.deny, ["exec"]);
-  const updateAgentTools = (rawEntry, agentId) => {
-    const entry = objectValue(rawEntry);
-    if (!entry) return;
-    if (objectValue(entry.tools)) delete entry.tools.exec;
-    if (!customerAgentSet.has(agentId)) return;
-    entry.tools ??= {};
-    entry.tools.allow = addUnique(entry.tools.allow, "exec");
-    entry.tools.deny = removeTools(entry.tools.deny, ["exec"]);
-  };
-  if (Array.isArray(config.agents?.list)) {
-    for (const rawEntry of config.agents.list) {
-      if (typeof rawEntry?.id === "string") updateAgentTools(rawEntry, rawEntry.id);
-    }
-  }
-  const entries = objectValue(config.agents?.entries);
-  if (entries) {
-    for (const [agentId, rawEntry] of Object.entries(entries)) {
-      updateAgentTools(rawEntry, agentId);
-    }
-  }
-  disableAgentElevatedTools(config);
-}
-
 function applySharedOpenShellPolicy(config, env) {
-  if (!isSharedOpenShellEnabled(env)) return;
+  // Staging remote workspaces must never grant shell access. The regular
+  // Shared tool projection (including unknown agents and subagents) still applies.
+  if (!isSharedOpenShellEnabled(env)) {
+    if (config.agents?.defaults?.sandbox?.backend === OPENSHELL_PLUGIN_ID) {
+      delete config.agents.defaults.sandbox;
+    }
+    return;
+  }
   const settings = resolveSharedOpenShellSettings(env);
   const customerAgentIds = configuredUserAgentIds(config).sort();
   const agentOverrides = buildSharedOpenShellAgentOverrides(customerAgentIds, settings);
@@ -2043,7 +2048,7 @@ function applySharedOpenShellPolicy(config, env) {
     config: pluginConfig,
   };
   verifySharedOpenShellConfig(config, customerAgentIds);
-  enableSharedSandboxedExec(config, customerAgentIds);
+  config.plugins.allow = addUnique(config.plugins.allow, OPENSHELL_PLUGIN_ID);
 }
 
 function applySharedPolicy(config, env) {
@@ -2068,6 +2073,7 @@ function applySharedPolicy(config, env) {
   disableUserAutomationsAndSkillWrites(config);
   forceUserMattermostProjection(config);
   forceUserWorkspaceOnly(config);
+  disableAgentElevatedTools(config);
   convergePlatformCapabilities(config, false);
   clearConnectorWriteApproval(config);
   removePolicyCodexAuthPlaceholder(config);

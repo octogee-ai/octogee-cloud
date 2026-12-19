@@ -328,7 +328,7 @@ gatewayEdge:
 networkPolicy:
   enabled: true
 
-# Opt-in NVIDIA OpenShell sandboxed execution for Shared Barn gateways.
+# Opt-in NVIDIA OpenShell workspace staging for Shared Barn gateways. Exec stays denied.
 # Locked OFF by default; when enabled: false, helm template output is 100%
 # unchanged. Allowed on shared gateways only (isolated/builder gateways
 # configure OpenShell on their GCE VM runtime bundle instead).
@@ -338,6 +338,8 @@ openshell:
     # Required when enabled: true. Remote OpenShell gateway endpoint
     # (injected into OCTOGEE_SHARED_OPENSHELL_GATEWAY_ENDPOINT).
     gatewayEndpoint: ""
+    # Project the gateway-specific OpenShell client certificate, key and CA.
+    mountClientTLS: false
     # Required when enabled: true. Default OpenShell sandbox image
     # (injected into OCTOGEE_SHARED_OPENSHELL_IMAGE).
     image: ""

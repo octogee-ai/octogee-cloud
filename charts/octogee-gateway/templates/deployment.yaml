@@ -482,7 +482,7 @@ spec:
                   key: token
             {{- if $sharedOpenShellEnabled }}
             {{- $os := .Values.openshell.shared }}
-            - name: OCTOGEE_SHARED_OPENSHELL_ENABLED
+            - name: OCTOGEE_SHARED_OPENSHELL_STAGED
               value: "true"
             - name: OCTOGEE_SHARED_OPENSHELL_GATEWAY_ENDPOINT
               value: {{ $os.gatewayEndpoint | toString | trim | quote }}
@@ -570,6 +570,11 @@ spec:
               mountPath: /var/run/secrets/octogee-gateway-credentials
               readOnly: true
             {{- if $sharedOpenShellEnabled }}
+            {{- if .Values.openshell.shared.mountClientTLS }}
+            - name: openshell-client
+              mountPath: /home/node/.config/openshell/gateways/openshell/mtls
+              readOnly: true
+            {{- end }}
             - name: openshell-policy
               mountPath: {{ include "octogee-gateway.openshellSharedPolicyPath" . | quote }}
               subPath: policy.yaml
@@ -967,6 +972,17 @@ spec:
                     - key: ca.crt
                       path: ca.crt
         {{- if $sharedOpenShellEnabled }}
+        {{- if .Values.openshell.shared.mountClientTLS }}
+        - name: openshell-client
+          secret:
+            secretName: {{ printf "openshell-client-%s" .Values.gatewayId | quote }}
+            defaultMode: 288
+            items:
+              {{- range $key := list "ca.crt" "tls.crt" "tls.key" }}
+              - key: {{ $key }}
+                path: {{ $key }}
+              {{- end }}
+        {{- end }}
         - name: openshell-policy
           configMap:
             name: {{ include "octogee-gateway.openshellPolicyConfigMapName" . }}

@@ -319,6 +319,10 @@ trap 'rm -rf "$payload"' EXIT
 cp "$HERE/pipeline.sh" "$HERE/customize.sh" "$HERE/registry.sh" "$payload/"
 cp -R "$HERE/cidata" "$HERE/rootfs" "$payload/"
 cp -R "$HERE/../rootfs" "$payload/desktop-rootfs"
+# An opted-in build cannot reuse a base created without the pinned binaries.
+if [[ -n "$openshell_env_args" ]]; then
+  printf '%s\n' "$openshell_env_args" > "$payload/openshell-build-inputs"
+fi
 BASE_FINGERPRINT="$(compute_base_fingerprint "$payload")"
 BASE_IMAGE_NAME="octogee-computer-base-${BASE_FINGERPRINT:0:24}"
 COPYFILE_DISABLE=1 tar -C "$payload" -czf "$payload.tgz" .

@@ -220,13 +220,14 @@
     },
     "openshell": {
       "type": "object",
-      "description": "Opt-in NVIDIA OpenShell sandboxed execution for Shared Barn gateways (default disabled).",
+      "description": "Opt-in NVIDIA OpenShell workspace staging for Shared Barn gateways. Exec stays denied (default disabled).",
       "properties": {
         "shared": {
           "type": "object",
           "properties": {
             "enabled": { "type": "boolean" },
             "gatewayEndpoint": { "type": "string" },
+            "mountClientTLS": { "type": "boolean" },
             "image": { "type": "string" },
             "policyPath": { "type": "string" },
             "command": { "type": "string" },

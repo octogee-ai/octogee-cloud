@@ -26,6 +26,9 @@ OPENSHELL_PINNED_VERSION="0.1.13"
 OPENSHELL_PINNED_CLI_SHA256_X86_64="7ecfbee3b9f2014673ba5efe8ac3be9d702d1b030bdff99573bbf29148d9c26d"
 OPENSHELL_PINNED_CLI_SHA256_AARCH64="9efb180e0dc7df990c52410b0ca0264b941aa258efbac960289778173d77bb29"
 OPENSHELL_PINNED_GATEWAY_SHA256_X86_64="db42ffe84f9e8fd83232e6b83aea72d160522a4e10cffbe75425034e921af2e9"
+OPENSHELL_PINNED_GATEWAY_SHA256_AARCH64="05caa64bc1880c2974aecc2b1f6202f46f5c21fa56b45bc32e1aaff12e0ac080"
+OPENSHELL_PINNED_SANDBOX_SHA256_AARCH64="f8c484ec04a31e670bac1162ae9000891a7e23c0b9fff3ba293c2eb3c3dbd1d4"
+OPENSHELL_PINNED_SANDBOX_SHA256_X86_64="188a7a124536f1424db254461b5e8da4a02502653468822a170e184b1de8d974"
 OCTOGEE_INSTALL_OPENSHELL="${OCTOGEE_INSTALL_OPENSHELL:-0}"
 OPENSHELL_VERSION="${OPENSHELL_VERSION:-${OPENSHELL_PINNED_VERSION}}"
 OPENSHELL_ARCH="${OPENSHELL_ARCH:-x86_64}"
@@ -149,7 +152,7 @@ install_openshell() {
     return 1
   }
   local cli_sha256="$OPENSHELL_SHA256"
-  local gw_sha256="$OPENSHELL_GATEWAY_SHA256"
+  local gw_sha256="$OPENSHELL_GATEWAY_SHA256" sandbox_sha256=""
   if [[ "$OCTOGEE_INSTALL_OPENSHELL" == 1 ]]; then
     if [[ "$OPENSHELL_VERSION" == "$OPENSHELL_PINNED_VERSION" ]]; then
       if [[ -z "$cli_sha256" ]]; then
@@ -158,8 +161,12 @@ install_openshell() {
           aarch64) cli_sha256="$OPENSHELL_PINNED_CLI_SHA256_AARCH64" ;;
         esac
       fi
-      if [[ -z "$gw_sha256" && "$OPENSHELL_ARCH" == x86_64 ]]; then
-        gw_sha256="$OPENSHELL_PINNED_GATEWAY_SHA256_X86_64"
+      if [[ "$OPENSHELL_ARCH" == x86_64 ]]; then
+        gw_sha256="${gw_sha256:-$OPENSHELL_PINNED_GATEWAY_SHA256_X86_64}"
+        sandbox_sha256="$OPENSHELL_PINNED_SANDBOX_SHA256_X86_64"
+      else
+        gw_sha256="${gw_sha256:-$OPENSHELL_PINNED_GATEWAY_SHA256_AARCH64}"
+        sandbox_sha256="$OPENSHELL_PINNED_SANDBOX_SHA256_AARCH64"
       fi
     elif [[ -z "$cli_sha256" && -z "$gw_sha256" ]]; then
       echo "customize.sh: no pinned OpenShell SHA-256 for version ${OPENSHELL_VERSION} (${OPENSHELL_ARCH}); pass explicit OPENSHELL_SHA256" >&2
@@ -174,6 +181,11 @@ install_openshell() {
   if [[ -n "$gw_sha256" ]]; then
     log "openshell-gateway ${OPENSHELL_VERSION} (${OPENSHELL_ARCH} tarball)"
     install_openshell_tarball "OPENSHELL_GATEWAY_SHA256" "$OPENSHELL_GATEWAY_TARBALL_URL" "$gw_sha256" "openshell-gateway" "$OPENSHELL_INSTALL_DIR"
+  fi
+  if [[ -n "$sandbox_sha256" ]]; then
+    install_openshell_tarball "OPENSHELL_SANDBOX_SHA256" \
+      "${OPENSHELL_RELEASE_BASE_URL}/v${OPENSHELL_VERSION}/openshell-sandbox-${OPENSHELL_ARCH}-unknown-linux-musl.tar.gz" \
+      "$sandbox_sha256" "openshell-sandbox" "$OPENSHELL_INSTALL_DIR"
   fi
   if [[ "${BASE_ONLY:-0}" != 1 ]]; then
     systemctl enable octo-openshell-gateway.service

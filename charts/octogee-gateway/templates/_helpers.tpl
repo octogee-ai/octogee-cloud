@@ -430,11 +430,17 @@ Fails helm template cleanly on misconfiguration or non-shared gateway classes.
 {{- if ne $class "shared" -}}
 {{- fail (printf "openshell.shared.enabled=true is allowed on shared gateways only (got gatewayClass=%q)" (include "octogee-gateway.gatewayClass" .)) -}}
 {{- end -}}
+{{- if eq .Values.networkPolicy.enabled false -}}
+{{- fail "openshell.shared requires networkPolicy.enabled" -}}
+{{- end -}}
 {{- $os := .Values.openshell.shared | default dict -}}
 {{- include "octogee-gateway.assertOpenShellToken" (dict "value" $os.gatewayEndpoint "label" "gatewayEndpoint") -}}
 {{- include "octogee-gateway.assertOpenShellToken" (dict "value" $os.image "label" "image") -}}
 {{- $policyPath := include "octogee-gateway.openshellSharedPolicyPath" . -}}
 {{- include "octogee-gateway.assertOpenShellPolicyPath" (dict "value" $policyPath "label" "policyPath") -}}
+{{- if and $os.mountClientTLS (or (ne $os.gateway "openshell") (not (hasPrefix "https://" $os.gatewayEndpoint))) -}}
+{{- fail "openshell.shared.mountClientTLS requires gateway openshell and an HTTPS endpoint" -}}
+{{- end -}}
 {{- if $os.command -}}
 {{- include "octogee-gateway.assertOpenShellToken" (dict "value" $os.command "label" "command") -}}
 {{- end -}}

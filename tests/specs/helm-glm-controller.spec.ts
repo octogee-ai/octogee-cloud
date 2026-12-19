@@ -63,6 +63,39 @@ function findDoc(out: string, kind: string, name: string): string | null {
 }
 
 describe("glm-controller chart", () => {
+  it("scopes OpenShell staging to named gateways with immutable sandbox images", () => {
+    const image = "registry.example/sandbox@sha256:" + "a".repeat(64);
+    const settings = {
+      "global.computer.enabled": "true",
+      "global.computer.projectId": "octogee-test",
+      "global.computer.vmSpec.desktop": "omarchy",
+      "global.computer.kubernetesApiHost": "10.0.0.1",
+      "openShellCanary.builder.gatewayId": "gw-test",
+      "openShellCanary.builder.image": image,
+      "openShellCanary.shared.gatewayId": "shared-test",
+      "openShellCanary.shared.image": image,
+      "openShellCanary.shared.gatewayEndpoint": "https://workers.example:8080",
+      "openShellCanary.shared.networkPolicy.port": "8080",
+      "openShellCanary.shared.networkPolicy.egressCidrs[0]": "10.42.0.10/32",
+    };
+    expect(helmTemplate()).not.toContain("OPENSHELL");
+    const deployment = parse(findDoc(helmTemplate(settings), "Deployment", "glm-controller")!);
+    const env = Object.fromEntries(deployment.spec.template.spec.containers[0].env.map(
+      (entry: { name: string; value?: string }) => [entry.name, entry.value],
+    ));
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_GATEWAYS).toBe("gw-test");
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_IMAGE).toBe(image);
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_GATEWAY_ENDPOINT).toBe("https://127.0.0.1:17670");
+    expect(env.OCTOGEE_SHARED_OPENSHELL_CANARY_ID).toBe("shared-test");
+    expect(JSON.parse(env.OCTOGEE_SHARED_OPENSHELL_CANARY_JSON)).toMatchObject({
+      enabled: true, image, mountClientTLS: true, gateway: "openshell", gatewayEndpoint: "https://workers.example:8080",
+      networkPolicy: { port: 8080, egressCidrs: ["10.42.0.10/32"] },
+    });
+    expect(() => helmTemplate({ ...settings, "openShellCanary.builder.gatewayId": "" })).toThrow(/exact gatewayId/);
+    expect(() => helmTemplate({ ...settings, "openShellCanary.shared.image": "sandbox:latest" })).toThrow(/digest-pinned/);
+    expect(() => helmTemplate({ ...settings, "openShellCanary.shared.networkPolicy.port": "443" })).toThrow(/must match/);
+  });
+
   it("renders PostgreSQL credentials and migrations without the umbrella chart", () => {
     const out = helmTemplate({});
     const deployment = findDoc(out, "Deployment", "glm-controller");
