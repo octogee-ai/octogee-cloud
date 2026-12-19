@@ -76,7 +76,7 @@ func (v *warmVM) Suspend(context.Context, string, string) error {
 	return nil
 }
 func (v *warmVM) PublishGuestImage(_ context.Context, expected compute.VmDescription, gateway, owner, image string) error {
-	if expected.ID != v.state.ID || gateway != "gw-alice" || owner != "u-alice" {
+	if expected.ID != v.state.ID || v.state.Metadata["gateway-id"] != gateway || v.state.Metadata["octogee-owner-uid"] != owner {
 		return context.Canceled
 	}
 	v.events = append(v.events, "publish")

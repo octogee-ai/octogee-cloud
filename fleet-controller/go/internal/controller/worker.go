@@ -110,6 +110,19 @@ func isParked(op platformstate.OperationRecord) bool {
 	return op.StallPark != nil && op.StallPark["resumedAt"] == nil
 }
 
+func parkedIsolatedTargetMove(op platformstate.OperationRecord) string {
+	if !isParked(op) || op.Kind != "migrate-user" || op.Status != "running" ||
+		op.StartedAt == nil || *op.StartedAt <= 0 || number(op.StallPark["claimStartedAt"]) != *op.StartedAt ||
+		op.CancellationRequestedAt != nil || op.SupersededBy != nil || op.CutoverCommittedAt != nil {
+		return ""
+	}
+	from, to := textField(op.Input, "fromGatewayId"), textField(op.Input, "toGatewayId")
+	if from == "" || to == "" || from == to || strings.HasPrefix(to, "shared-") || (op.GatewayID != nil && *op.GatewayID != to) {
+		return ""
+	}
+	return "g:" + to
+}
+
 // A stall-parked migrate-user that was never claimed holds no transfer,
 // scheduler handoff, runtime recovery, or gateway/user fences on Shared.
 // Keep its owner and any isolated gateway reserved, and block retiring its
@@ -274,13 +287,26 @@ func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets m
 		}
 	}
 	exclusiveBusy := map[string]bool{}
+	exclusiveHolders := map[string]int{}
+	parkedTargetHolders := map[string]int{}
 	parkedShared := map[string]bool{}
 	sharedMoveCount := map[string]int{}
+	markExclusive := func(k string) {
+		exclusiveBusy[k] = true
+		exclusiveHolders[k]++
+	}
 	isBlocked := func(op platformstate.OperationRecord, keys []string) bool {
 		sharedMove := isSharedPairMove(op)
 		for _, k := range keys {
 			if exclusiveBusy[k] {
-				return true
+				if op.Kind == "rollout" && !strings.HasPrefix(k, "g:shared-") &&
+					k == "g:"+textField(op.Input, "gatewayId") && (op.GatewayID == nil || "g:"+*op.GatewayID == k) &&
+					exclusiveHolders[k] == 1 && parkedTargetHolders[k] == 1 {
+					// Permit a target-only rollout when the sole holder of the isolated
+					// gateway is a stall-parked inbound migration.
+				} else {
+					return true
+				}
 			}
 			if op.Kind == "retire-gateway" && parkedShared[k] {
 				return true
@@ -301,17 +327,24 @@ func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets m
 				if strings.HasPrefix(k, "g:shared-") {
 					parkedShared[k] = true
 				} else {
-					exclusiveBusy[k] = true
+					markExclusive(k)
 				}
 			}
 			return
+		}
+		parkedTarget := ""
+		if exclusive {
+			parkedTarget = parkedIsolatedTargetMove(op)
 		}
 		sharedMove := !exclusive && isSharedPairMove(op)
 		for _, k := range keys {
 			if sharedMove && strings.HasPrefix(k, "g:shared-") {
 				sharedMoveCount[k]++
 			} else {
-				exclusiveBusy[k] = true
+				markExclusive(k)
+				if parkedTarget != "" && k == parkedTarget {
+					parkedTargetHolders[k]++
+				}
 			}
 		}
 	}
@@ -362,7 +395,7 @@ func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets m
 				source := "g:" + textField(op.Input, "fromGatewayId")
 				for _, key := range keys {
 					if key != source {
-						exclusiveBusy[key] = true
+						markExclusive(key)
 					}
 				}
 				continue
@@ -733,6 +766,28 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 				return err
 			}
 			result = evaluateRelease(op, root, rel, rt, now)
+			if !result.done && result.failure == "" && op.Kind == "rollout" && root != nil && rel != nil && rt != nil &&
+				value(rt.Runtime) == "gce-vm" && root.RuntimeRestartFence == nil && root.LiveRelease != nil &&
+				*root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.GatewayID == id &&
+				value(root.OwnerUID) != "" {
+				owner, err := tx.Users.Get(ctx, *root.OwnerUID)
+				if err != nil {
+					return err
+				}
+				migID, ok, err := parkedActivationTarget(ctx, tx, *root, owner)
+				if err != nil {
+					return err
+				}
+				if ok {
+					bundle, _, err := tx.Gateways.GetVMRuntime(ctx, id)
+					if err != nil {
+						return err
+					}
+					if heldGuest(*root, rt, rel, bundle, now, migID) {
+						result = operationResult{done: true, output: map[string]any{"gatewayId": id, "release": root.DesiredRelease, "imageTag": textField(isolatedReleaseImage(rel.Payload), "imageTag")}}
+					}
+				}
+			}
 			if op.Kind == "rollout" && root != nil && root.LatestRelease > root.DesiredRelease {
 				staged, err := adminapi.StagedSharedRecovery(ctx, tx, root)
 				if err != nil {
