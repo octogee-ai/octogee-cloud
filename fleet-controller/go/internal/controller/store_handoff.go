@@ -119,3 +119,96 @@ func (d *deploymentReconciler) runStoreHandoff(ctx context.Context, in migration
 	}
 	return h.Anchors, nil
 }
+
+func (d *deploymentReconciler) resolveRollbackHandoff(ctx context.Context, in migration.HandoffRequest) (migration.StoreHandoff, string, error) {
+	var h migration.StoreHandoff
+	var admin string
+	err := d.store.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "migration-transfer.rollback-store-authority"}, func(tx *platformstate.Store) error {
+		state, err := migration.ReadSharedCutover(ctx, tx, in)
+		if err != nil {
+			return err
+		}
+		anchors, err := migration.CheckRollbackStoreHandoff(in, state, d.now().UnixMilli())
+		if err != nil {
+			return err
+		}
+		source, err := resolveStore(state.Source, &state.User, d.env)
+		if err != nil {
+			return err
+		}
+		target, err := resolveStore(state.Target, &state.User, d.env)
+		if err != nil {
+			return err
+		}
+		if source.cell != target.cell || source.admin != target.admin || source.scope != target.scope {
+			return errors.New("agent store cell changed")
+		}
+		admin = source.admin
+		// Transfer ownership back from Target (which may have received grants during
+		// an uncommitted final transfer) to Source (which still owns the assignment).
+		h = migration.StoreHandoff{Source: target.binding(), Target: source.binding(), UID: in.UID, Slug: in.Slug, Database: source.scope, Epoch: in.Epoch, Anchors: anchors}
+		for _, pair := range []struct {
+			store   gatewayStore
+			binding *migration.OwnerBinding
+		}{{target, &h.Source}, {source, &h.Target}} {
+			if pair.store.uid == "" {
+				continue
+			}
+			if pair.store.uid != in.UID {
+				return errors.New("builder handoff owner changed")
+			}
+			retired, err := retiredBuilderLogins(ctx, tx, pair.store, in.Slug)
+			if err != nil {
+				return err
+			}
+			pair.binding.RetiredLogins = retired
+		}
+		return h.Validate()
+	})
+	return h, admin, err
+}
+
+func (d *deploymentReconciler) revertStores(ctx context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error) error {
+	if checkClaim == nil {
+		return errors.New("transfer lease missing")
+	}
+	if d.revertStoreHandoff != nil {
+		return d.revertStoreHandoff(ctx, in, checkClaim)
+	}
+	if d.storeHandoff != nil {
+		return checkClaim(ctx)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	if err := checkClaim(ctx); err != nil {
+		return err
+	}
+	h, admin, err := d.resolveRollbackHandoff(ctx, in)
+	if err != nil {
+		return err
+	}
+	catalog, err := migration.LoadCatalog("/app/fleet-controller/agent-store-routines.json")
+	if err != nil {
+		return err
+	}
+	conn, err := connectAgentStore(ctx, admin)
+	if err != nil {
+		return errors.New("store administration unavailable")
+	}
+	defer conn.Close(ctx)
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		return h.Transfer(ctx, tx, catalog, func() error {
+			if err := checkClaim(ctx); err != nil {
+				return err
+			}
+			current, dsn, err := d.resolveRollbackHandoff(ctx, in)
+			if err != nil {
+				return err
+			}
+			if admin != dsn || !reflect.DeepEqual(h, current) {
+				return errors.New("store binding changed during rollback transfer")
+			}
+			return nil
+		})
+	})
+}

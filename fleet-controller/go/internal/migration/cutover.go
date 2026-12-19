@@ -46,6 +46,45 @@ func CheckStoreHandoff(in HandoffRequest, s CutoverState, now int64) error {
 	return err
 }
 
+// CheckRollbackStoreHandoff validates ownership during rollback:unmount-target
+// after an uncommitted final transfer may have transferred PostgreSQL schema
+// ownership to the target, and returns the source-owned anchors to revert.
+func CheckRollbackStoreHandoff(in HandoffRequest, s CutoverState, now int64) ([]SourceAnchor, error) {
+	a, u, op := s.SourceAssignment, s.User, s.Op
+	if !RollingBack(op) || in.MigrationID == "" || in.ClaimStartedAt > now || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.CutoverCommittedAt != nil || op.Input["uid"] != in.UID || op.Input["userSlug"] != in.Slug || op.Input["fromGatewayId"] != in.From || op.Input["toGatewayId"] != in.To {
+		return nil, errors.New("migration claim changed")
+	}
+	if !moveGateway(s.Source, in) || s.Source.RetirementClaim != nil || s.Source.RuntimeRestartFence != nil || s.Source.LiveRelease == nil || *s.Source.LiveRelease != s.Source.DesiredRelease || s.Source.DesiredRelease < 1 || !sameShard(s.Source.AgentStoreShardID, u.AgentStoreShardID) ||
+		!moveGateway(s.Target, in) || !sameShard(s.Target.AgentStoreShardID, u.AgentStoreShardID) {
+		return nil, errors.New("shared release or shard changed")
+	}
+	if s.Source.DesiredStatus != "draining" && s.Source.DesiredStatus != "running" || s.Source.DesiredRelease != in.FromRelease {
+		return nil, errors.New("gateway unavailable for rollback")
+	}
+	if a.State != "quiescing" || a.Slug != in.Slug || a.Epoch != in.Epoch || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != in.OperationID || s.TargetAssignment != nil {
+		return nil, errors.New("assignment custody changed")
+	}
+	ownerOK := validMoveOwner(in, s.Source, s.Target, u, op, s.retirement) ||
+		s.confirmedFailedDrain && in.BuilderLease == "" && in.ReturnLease == "" && s.Source.DesiredStatus == "draining" && u.ActivationLease["status"] == "failed"
+	if u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From || u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || !ownerOK {
+		return nil, errors.New("user migration ownership changed")
+	}
+	var anchors []SourceAnchor
+	for _, v := range s.Stores {
+		if gatewayLocalStore(v) {
+			continue
+		}
+		if !sourceStoreCurrent(s.Source, u, a, s.Projects, v) {
+			return nil, errors.New("PostgreSQL anchor custody changed")
+		}
+		anchors = append(anchors, SourceAnchor{UID: in.UID, Slug: in.Slug, Epoch: a.Epoch, AgentID: v.AgentID, StoreID: v.StoreID, Schema: v.Schema})
+	}
+	if len(anchors) == 0 {
+		return nil, errors.New("PostgreSQL anchor missing")
+	}
+	return anchors, nil
+}
+
 func planHandoff(in HandoffRequest, s CutoverState, now int64) (platformstate.GatewayAssignment, []platformstate.AgentStoreRecord, error) {
 	var empty platformstate.GatewayAssignment
 	a, u, op := s.SourceAssignment, s.User, s.Op
