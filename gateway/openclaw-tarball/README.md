@@ -407,7 +407,12 @@ The checkout-only case was skipped in two-tarball mode. Only `sourceSha`
 changed in agent catalog generation `1797695786656927` and Builder generation
 `1797695786730975`. Library and Fleet builds, 61 package tests, 21 model
 tests, 28 routine tests and the supervisor and broker catalog tests passed.
-The cloud PR records the image build against the commit containing these notes.
+
+The [first image build](https://console.cloud.google.com/cloud-build/builds;region=us-central1/7dc9040b-a386-44b6-bf5a-7e558d718c6f?project=octogee)
+passed Shared and isolated runtime checks. Retained Builder prelaunch failed
+because the fixture wrote an incomplete claim to the retired dotfile. It now
+writes the Go supervisor’s versioned `builder-claim.json` and polls `status`.
+The cloud PR records the image rerun against the commit containing these notes.
 
 ### December 18 refresh
 
