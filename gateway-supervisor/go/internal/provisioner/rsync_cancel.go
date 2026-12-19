@@ -116,22 +116,31 @@ func (m *MigrationHTTPState) noteIncoming(ctx context.Context, s *rsyncImportSes
 func (m *MigrationHTTPState) incomingCurrent(ctx context.Context, state incomingReceipt) (bool, error) {
 	slug := state.Slug
 	l := m.Lifecycle
-	if l == nil || l.Broker == nil || l.Broker.Base == nil || !m.untouchedTarget(ctx, slug) || m.LookupEnv == nil || m.LookupEnv("POD_UID") != state.Pod || m.GatewayID != state.Gateway || state.Pod == "" || state.Gateway == "" {
+	if l == nil || l.Broker == nil || l.Broker.Base == nil || !m.untouchedTarget(ctx, slug) {
+		m.syncFailure("rollback-untouched", errRefuseStage)
+		return false, errRefuseStage
+	}
+	if m.LookupEnv == nil || m.LookupEnv("POD_UID") != state.Pod || m.GatewayID != state.Gateway || state.Pod == "" || state.Gateway == "" {
+		m.syncFailure("rollback-pod-mismatch", errRefuseStage)
 		return false, errRefuseStage
 	}
 	if _, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, slug); !errors.Is(err, os.ErrNotExist) {
+		m.syncFailure("rollback-source-receipt", errRefuseStage)
 		return false, errRefuseStage
 	}
 	slot, err := publicationFile(m.OpenClawDir, slug, "publishing")
 	if err != nil {
+		m.syncFailure("rollback-publishing", err)
 		return false, err
 	}
 	if _, err := os.Lstat(slot); !errors.Is(err, os.ErrNotExist) {
+		m.syncFailure("rollback-publishing", errRefuseStage)
 		return false, errRefuseStage
 	}
 	if !l.Isolated {
 		uid, err := l.Broker.Base.UIDForSlug(ctx, slug)
 		if err != nil || uid != "" || state.Owner != "" || state.ClaimedAt != 0 {
+			m.syncFailure("rollback-claim-mismatch", errRefuseStage)
 			return false, errRefuseStage
 		}
 		return false, nil
@@ -139,30 +148,36 @@ func (m *MigrationHTTPState) incomingCurrent(ctx context.Context, state incoming
 	scope := transferScope{state.Migration, slug, "pre"}
 	claim, err := m.transferClaim(ctx, scope, false)
 	if err != nil {
+		m.syncFailure("rollback-transfer-claim", err)
 		return false, err
 	}
 	current, err := m.incomingScope(scope, &claim)
 	if err != nil || (!state.matches(current) && !m.matchesRolledBuilderIncoming(ctx, current, state)) {
+		m.syncFailure("rollback-claim-mismatch", errRefuseStage)
 		return false, errRefuseStage
 	}
 	gate, err := m.ProcessGate.Read()
 	if err != nil || gate == nil || gate.PodUID != state.Pod {
+		m.syncFailure("rollback-gate-read", errRefuseStage)
 		return false, errRefuseStage
 	}
 	if gate.Role == "normal" && gate.Mode == "held" && gate.Phase == "held" {
 		// A lost unreserve response can leave the terminal marker behind.
 		end := gate.TerminalTarget
 		if end == nil || end.MigrationID != state.Migration || end.Slug != slug || end.TargetPodUID != state.Pod {
+			m.syncFailure("rollback-gate-terminal", errRefuseStage)
 			return false, errRefuseStage
 		}
 		rows, err := l.Broker.Base.AssignmentRoster(ctx)
 		if err != nil || slices.ContainsFunc(rows, func(row fleetbroker.AssignmentRosterEntry) bool { return row.UID == state.Owner }) {
+			m.syncFailure("rollback-gate-roster", errRefuseStage)
 			return false, errRefuseStage
 		}
 		return false, nil
 	}
 	b, err := m.builderAdmission(ctx, scope, claim)
 	if err != nil || !b.held && gate.Role != "normal" {
+		m.syncFailure("rollback-builder-admission", errRefuseStage)
 		return false, errRefuseStage
 	}
 	return b.held, nil
@@ -172,34 +187,46 @@ func (m *MigrationHTTPState) rollbackIncoming(ctx context.Context, slug, migrati
 	root := m.OpenClawDir
 	slot, err := publicationFile(root, slug, "publishing")
 	if err != nil {
+		m.syncFailure("rollback-publishing", err)
 		return false, err
 	}
 	if _, err := os.Lstat(slot); !errors.Is(err, os.ErrNotExist) {
+		m.syncFailure("rollback-publishing", errRefuseStage)
 		return false, errRefuseStage
 	}
 	file, err := publicationFile(root, slug, "incoming.json")
 	if err != nil {
+		m.syncFailure("rollback-incoming-read", err)
 		return false, err
 	}
 	var state incomingReceipt
 	if err := readReceipt(file, &state); errors.Is(err, os.ErrNotExist) {
 		done, err := publicationFile(root, slug, "cancelled.json")
 		if err != nil {
+			m.syncFailure("rollback-cancelled-read", err)
 			return false, err
 		}
 		if err := readReceipt(done, &state); errors.Is(err, os.ErrNotExist) || err == nil && state.Migration != migration {
 			return false, nil
 		} else if err != nil {
+			m.syncFailure("rollback-cancelled-read", err)
 			return false, err
 		}
 		if m.LookupEnv == nil || state.Pod != m.LookupEnv("POD_UID") || state.Gateway != m.GatewayID || state.Slug != slug {
+			m.syncFailure("rollback-cancelled-read", errRefuseStage)
 			return false, errRefuseStage
 		}
 		return true, nil
 	} else if err != nil {
+		m.syncFailure("rollback-incoming-read", err)
 		return false, err
 	}
-	if state.Migration != migration || state.Slug != slug || m.Lifecycle == nil || !m.Lifecycle.beginEviction(slug) {
+	if state.Migration != migration || state.Slug != slug {
+		m.syncFailure("rollback-scope", errRefuseStage)
+		return false, errRefuseStage
+	}
+	if m.Lifecycle == nil || !m.Lifecycle.beginEviction(slug) {
+		m.syncFailure("rollback-eviction-lock", errRefuseStage)
 		return false, errRefuseStage
 	}
 	defer m.Lifecycle.endEviction(slug)
@@ -239,6 +266,7 @@ func (m *MigrationHTTPState) rollbackIncoming(ctx context.Context, slug, migrati
 	}
 	moves, err := verified(root)
 	if err != nil {
+		m.syncFailure("rollback-verify", err)
 		return false, err
 	}
 	quarantine := filepath.Join(filepath.Dir(file), "cancel")
@@ -247,6 +275,7 @@ func (m *MigrationHTTPState) rollbackIncoming(ctx context.Context, slug, migrati
 			return false, err
 		}
 		if err := tx.move(filepath.Join(root, move.Relative), filepath.Join(quarantine, move.Relative), move.Before); err != nil {
+			m.syncFailure("rollback-move", err)
 			return false, err
 		}
 	}
@@ -254,6 +283,7 @@ func (m *MigrationHTTPState) rollbackIncoming(ctx context.Context, slug, migrati
 	// any trees moved before the previous process was interrupted.
 	moved, err := verified(quarantine)
 	if err != nil {
+		m.syncFailure("rollback-verify", err)
 		return false, err
 	}
 	for _, move := range moved {
@@ -261,6 +291,7 @@ func (m *MigrationHTTPState) rollbackIncoming(ctx context.Context, slug, migrati
 			return false, err
 		}
 		if err := os.RemoveAll(filepath.Join(quarantine, move.Relative)); err != nil {
+			m.syncFailure("rollback-move", err)
 			return false, err
 		}
 	}
@@ -272,6 +303,7 @@ func (m *MigrationHTTPState) rollbackIncoming(ctx context.Context, slug, migrati
 		req := surgeopenclaw.MigrationRequest{MigrationID: migration, Slug: slug, TargetPodUID: state.Pod}
 		gate, err := m.processCommand(ctx, req, "unreserve")
 		if err != nil || gate.Role != "normal" || gate.Mode != "held" || gate.Phase != "held" {
+			m.syncFailure("rollback-unreserve", errRefuseStage)
 			return false, errRefuseStage
 		}
 		if _, err := current(); err != nil {
@@ -283,12 +315,18 @@ func (m *MigrationHTTPState) rollbackIncoming(ctx context.Context, slug, migrati
 	}
 	if _, ok := state.Trees[filepath.Join("customers", slug)]; ok {
 		if err := os.Remove(filepath.Join(filepath.Dir(file), "pre.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			m.syncFailure("rollback-finalize", err)
 			return false, err
 		}
 	}
 	done, err := publicationFile(root, slug, "cancelled.json")
 	if err != nil {
+		m.syncFailure("rollback-finalize", err)
 		return false, err
 	}
-	return true, os.Rename(file, done)
+	if err := os.Rename(file, done); err != nil {
+		m.syncFailure("rollback-finalize", err)
+		return false, err
+	}
+	return true, nil
 }

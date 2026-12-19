@@ -38,7 +38,14 @@ func (m *MigrationHTTPState) syncFailure(stage string, err error) {
 		"publish-agent-retained-held-missing",
 		"publish-install", "restore", "projects", "profiles",
 		"apply", "verify", "verify-revision", "verify-roster", "verify-bindings",
-		"verify-accounts", "verify-dormant", "verify-authority", "verify-reload", "commit", "ack":
+		"verify-accounts", "verify-dormant", "verify-authority", "verify-reload", "commit", "ack",
+		"unmount-lock", "unmount-receiving", "unmount-config-lock", "unmount-no-final-candidate",
+		"rollback-publishing", "rollback-incoming-read", "rollback-cancelled-read", "rollback-scope",
+		"rollback-eviction-lock", "rollback-untouched", "rollback-pod-mismatch", "rollback-source-receipt",
+		"rollback-transfer-claim", "rollback-claim-mismatch", "rollback-gate-read", "rollback-gate-terminal",
+		"rollback-gate-roster", "rollback-builder-admission", "rollback-verify", "rollback-move",
+		"rollback-unreserve", "rollback-finalize",
+		"unmount-source-mounted", "unmount-source-holds", "unmount-source-receipt", "unmount-source-current", "unmount-source-evict":
 		m.Log("[native-sync] " + stage + " failed")
 	}
 }
