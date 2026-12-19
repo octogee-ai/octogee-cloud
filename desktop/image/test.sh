@@ -166,7 +166,7 @@ docker_user_firewall="$(vssh 'sudo iptables -w -C DOCKER-USER -d 169.254.0.0/16 
 [[ "$docker_user_firewall" == active ]] || { echo "DOCKER-USER metadata deny rule (169.254.0.0/16) is not active: $docker_user_firewall" >&2; exit 1; }
 openshell_version="$(vssh 'if [ -x /usr/local/bin/openshell ]; then /usr/local/bin/openshell --version; else echo not-installed; fi')"
 if [[ "${OCTOGEE_INSTALL_OPENSHELL:-0}" == 1 ]]; then
-  [[ "$openshell_version" == *"${OPENSHELL_VERSION:-0.1.13}"* ]] || { echo "required OpenShell version missing" >&2; exit 1; }
+  [[ "$openshell_version" == *"${OPENSHELL_VERSION:-0.1.12}"* ]] || { echo "required OpenShell version missing" >&2; exit 1; }
   vssh 'sudo systemctl is-active --quiet octo-openshell-gateway.service && sudo /usr/local/bin/octo-openshell-gateway check'
 fi
 if [[ "$openshell_version" != not-installed ]]; then

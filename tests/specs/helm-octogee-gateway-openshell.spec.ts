@@ -433,6 +433,12 @@ describe("charts/octogee-gateway/ — opt-in OpenShell shared barn support", () 
     });
     for (const container of [...spec.initContainers, ...spec.containers]) {
       const mount = container.volumeMounts?.find((m) => m.name === "openshell-client");
+      const hosts = container.volumeMounts?.find((m) => m.name === "openshell-known-hosts");
+      if (container.name === "gateway") {
+        expect(hosts).toEqual({ name: "openshell-known-hosts", mountPath: "/home/node/.config/openshell/known_hosts" });
+      } else {
+        expect(hosts).toBeUndefined();
+      }
       if (container.name === "gateway") {
         expect(mount).toMatchObject({ readOnly: true, mountPath: "/home/node/.config/openshell/gateways/openshell/mtls" });
       } else {

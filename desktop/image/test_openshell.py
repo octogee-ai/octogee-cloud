@@ -17,12 +17,13 @@ SERVICE = HERE / 'rootfs/etc/systemd/system/octo-openshell-gateway.service'
 WRAPPER = HERE / 'rootfs/usr/local/bin/octo-openshell-gateway'
 POLICY = HERE / 'rootfs/etc/octogee/openshell-builder-policy.yaml'
 
-PINNED_VERSION = '0.1.13'
-PINNED_CLI_SHA256_X86_64 = '7ecfbee3b9f2014673ba5efe8ac3be9d702d1b030bdff99573bbf29148d9c26d'
-PINNED_CLI_SHA256_AARCH64 = '9efb180e0dc7df990c52410b0ca0264b941aa258efbac960289778173d77bb29'
-PINNED_GATEWAY_SHA256_X86_64 = 'db42ffe84f9e8fd83232e6b83aea72d160522a4e10cffbe75425034e921af2e9'
+PINNED_DRIVER_SHA256_X86_64 = 'ac78851c1913aebde0fa952266f8cdd77515b67941ed3abaa165e81fd4733efc'
+PINNED_VERSION = '0.1.12'
+PINNED_CLI_SHA256_X86_64 = 'c7a405a031cd2900d04a6489980a01653b6adac003b821dba0d5cc0e46240b5d'
+PINNED_CLI_SHA256_AARCH64 = '8eb74835466f39ca82d053462441680704b858410eacc42a9d5d9b735ea9f6bd'
+PINNED_GATEWAY_SHA256_X86_64 = '7bc66d05fce1f374f5d1b3a03b85ffb3feeb89a90c3caec60fed597b7577b6b5'
 
-PINNED_SANDBOX_SHA256_X86_64 = '188a7a124536f1424db254461b5e8da4a02502653468822a170e184b1de8d974'
+PINNED_SANDBOX_SHA256_X86_64 = '7e6c96f67a13edbbc6f2c7e15ba449301e8279757e22c9c0bc8c94735d3a994e'
 
 MOCK_SHA256SUM = r'''#!/usr/bin/env python3
 import hashlib
@@ -199,7 +200,7 @@ class OpenShellInstallerHookTests(unittest.TestCase):
         self.assertEqual(systemctl_calls, ['enable octo-openshell-gateway.service'])
 
     def test_base_only_defers_enabling_openshell_service_until_preload_seal(self):
-        cli_tgz = make_tarball({'openshell': b'#!/bin/sh\necho "openshell 0.1.13"\n'})
+        cli_tgz = make_tarball({'openshell': b'#!/bin/sh\necho "openshell 0.1.12"\n'})
         result, calls, installed, systemctl_calls = self.run_installer(
             {
                 'BASE_ONLY': '1',
@@ -212,18 +213,21 @@ class OpenShellInstallerHookTests(unittest.TestCase):
         self.assertEqual(installed, ['openshell'])
         self.assertEqual(systemctl_calls, [])
 
-    def test_opt_in_install_uses_pinned_v0113_digests_on_x86_64(self):
-        cli_tgz = make_tarball({'openshell': b'#!/bin/sh\necho "openshell 0.1.13"\n'})
-        gw_tgz = make_tarball({'openshell-gateway': b'#!/bin/sh\necho "openshell-gateway 0.1.13"\n'})
+    def test_opt_in_install_uses_pinned_v0112_digests_on_x86_64(self):
+        cli_tgz = make_tarball({'openshell': b'#!/bin/sh\necho "openshell 0.1.12"\n'})
+        gw_tgz = make_tarball({'openshell-gateway': b'#!/bin/sh\necho "openshell-gateway 0.1.12"\n'})
+        driver_tgz = make_tarball({'openshell-driver-docker': b'#!/bin/sh\nexit 0\n'})
         sandbox_tgz = make_tarball({'openshell-sandbox': b'#!/bin/sh\nexit 0\n'})
         result, calls, installed, systemctl_calls = self.run_installer(
             {'OCTOGEE_INSTALL_OPENSHELL': '1'},
             served_files={
+                'openshell-driver-docker-x86_64-unknown-linux-gnu.tar.gz': driver_tgz,
                 'openshell-sandbox-x86_64-unknown-linux-musl.tar.gz': sandbox_tgz,
                 'openshell-x86_64-unknown-linux-musl.tar.gz': cli_tgz,
                 'openshell-gateway-x86_64-unknown-linux-gnu.tar.gz': gw_tgz,
             },
             sha256_alias_map={
+                PINNED_DRIVER_SHA256_X86_64: hashlib.sha256(driver_tgz).hexdigest(),
                 PINNED_SANDBOX_SHA256_X86_64: hashlib.sha256(sandbox_tgz).hexdigest(),
                 PINNED_CLI_SHA256_X86_64: hashlib.sha256(cli_tgz).hexdigest(),
                 PINNED_GATEWAY_SHA256_X86_64: hashlib.sha256(gw_tgz).hexdigest(),
@@ -236,14 +240,15 @@ class OpenShellInstallerHookTests(unittest.TestCase):
                 f'https://releases.example/v{PINNED_VERSION}/openshell-x86_64-unknown-linux-musl.tar.gz',
                 f'https://releases.example/v{PINNED_VERSION}/openshell-gateway-x86_64-unknown-linux-gnu.tar.gz',
                 f'https://releases.example/v{PINNED_VERSION}/openshell-sandbox-x86_64-unknown-linux-musl.tar.gz',
+                f'https://releases.example/v{PINNED_VERSION}/openshell-driver-docker-x86_64-unknown-linux-gnu.tar.gz',
             ],
         )
-        self.assertEqual(self.last_sha256_calls, [PINNED_CLI_SHA256_X86_64, PINNED_GATEWAY_SHA256_X86_64, PINNED_SANDBOX_SHA256_X86_64])
-        self.assertEqual(installed, ['openshell', 'openshell-gateway', 'openshell-sandbox'])
+        self.assertEqual(self.last_sha256_calls, [PINNED_CLI_SHA256_X86_64, PINNED_GATEWAY_SHA256_X86_64, PINNED_SANDBOX_SHA256_X86_64, PINNED_DRIVER_SHA256_X86_64])
+        self.assertEqual(installed, ['openshell', 'openshell-driver-docker', 'openshell-gateway', 'openshell-sandbox'])
         self.assertEqual(systemctl_calls, ['enable octo-openshell-gateway.service'])
 
-    def test_opt_in_install_rejects_mismatched_tarball_against_real_pinned_v0113_digest(self):
-        tampered = make_tarball({'openshell': b'#!/bin/sh\necho "not-v0.1.13"\n'})
+    def test_opt_in_install_rejects_mismatched_tarball_against_real_pinned_v0112_digest(self):
+        tampered = make_tarball({'openshell': b'#!/bin/sh\necho "not-v0.1.12"\n'})
         result, calls, installed, systemctl_calls = self.run_installer(
             {'OCTOGEE_INSTALL_OPENSHELL': '1'},
             served_files={'openshell-x86_64-unknown-linux-musl.tar.gz': tampered},
@@ -254,15 +259,16 @@ class OpenShellInstallerHookTests(unittest.TestCase):
         self.assertEqual(installed, [])
         self.assertEqual(systemctl_calls, [])
 
-    def test_opt_in_install_uses_pinned_v0113_digests_on_aarch64(self):
+    def test_opt_in_install_uses_pinned_v0112_digests_on_aarch64(self):
         digests = {
             'openshell': PINNED_CLI_SHA256_AARCH64,
-            'openshell-gateway': '05caa64bc1880c2974aecc2b1f6202f46f5c21fa56b45bc32e1aaff12e0ac080',
-            'openshell-sandbox': 'f8c484ec04a31e670bac1162ae9000891a7e23c0b9fff3ba293c2eb3c3dbd1d4',
+            'openshell-gateway': 'bff0f1361bcf15a30f87785aff6ae8882ed9a087662b0a57edb7fd008fdc1599',
+            'openshell-sandbox': '07843e91676a078374b538fea167e7b2617215a7fb13426b10b3329718d43314',
+            'openshell-driver-docker': '4e9e7d5cf543296038d632f5d9b785417246a631b7d93c766fc61215632632de',
         }
         files, aliases = {}, {}
         for name, digest in digests.items():
-            libc = 'gnu' if name == 'openshell-gateway' else 'musl'
+            libc = 'gnu' if name in ('openshell-gateway', 'openshell-driver-docker') else 'musl'
             archive = make_tarball({name: b'#!/bin/sh\nexit 0\n'})
             files[f'{name}-aarch64-unknown-linux-{libc}.tar.gz'] = archive
             aliases[digest] = hashlib.sha256(archive).hexdigest()
@@ -271,7 +277,7 @@ class OpenShellInstallerHookTests(unittest.TestCase):
             served_files=files, sha256_alias_map=aliases,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
         self.assertEqual(self.last_sha256_calls, list(digests.values()))
         self.assertEqual(installed, sorted(digests))
         self.assertEqual(systemctl_calls, ['enable octo-openshell-gateway.service'])
@@ -279,6 +285,7 @@ class OpenShellInstallerHookTests(unittest.TestCase):
     def test_opt_in_install_honors_explicit_sha256_overrides(self):
         cli_tgz = make_tarball({'openshell': b'#!/bin/sh\necho "openshell custom"\n'})
         gw_tgz = make_tarball({'openshell-gateway': b'#!/bin/sh\necho "openshell-gateway custom"\n'})
+        driver_tgz = make_tarball({'openshell-driver-docker': b'#!/bin/sh\nexit 0\n'})
         sandbox_tgz = make_tarball({'openshell-sandbox': b'#!/bin/sh\nexit 0\n'})
         cli_sha = hashlib.sha256(cli_tgz).hexdigest()
         gw_sha = hashlib.sha256(gw_tgz).hexdigest()
@@ -288,16 +295,18 @@ class OpenShellInstallerHookTests(unittest.TestCase):
                 'OPENSHELL_SHA256': cli_sha,
                 'OPENSHELL_GATEWAY_SHA256': gw_sha,
             },
-            sha256_alias_map={PINNED_SANDBOX_SHA256_X86_64: hashlib.sha256(sandbox_tgz).hexdigest()},
+            sha256_alias_map={PINNED_DRIVER_SHA256_X86_64: hashlib.sha256(driver_tgz).hexdigest(),
+                PINNED_SANDBOX_SHA256_X86_64: hashlib.sha256(sandbox_tgz).hexdigest()},
             served_files={
+                'openshell-driver-docker-x86_64-unknown-linux-gnu.tar.gz': driver_tgz,
                 'openshell-sandbox-x86_64-unknown-linux-musl.tar.gz': sandbox_tgz,
                 'openshell-x86_64-unknown-linux-musl.tar.gz': cli_tgz,
                 'openshell-gateway-x86_64-unknown-linux-gnu.tar.gz': gw_tgz,
             },
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.last_sha256_calls, [cli_sha, gw_sha, PINNED_SANDBOX_SHA256_X86_64])
-        self.assertEqual(installed, ['openshell', 'openshell-gateway', 'openshell-sandbox'])
+        self.assertEqual(self.last_sha256_calls, [cli_sha, gw_sha, PINNED_SANDBOX_SHA256_X86_64, PINNED_DRIVER_SHA256_X86_64])
+        self.assertEqual(installed, ['openshell', 'openshell-driver-docker', 'openshell-gateway', 'openshell-sandbox'])
         self.assertEqual(systemctl_calls, ['enable octo-openshell-gateway.service'])
 
     def test_opt_in_install_refuses_unpinned_version_without_explicit_sha256(self):
@@ -347,6 +356,14 @@ class OpenShellSystemdAndWrapperTests(unittest.TestCase):
         for line in outside_install.splitlines():
             if 'systemctl enable' in line:
                 self.assertNotIn('octo-openshell-gateway.service', line)
+
+    def test_driver_uses_pinned_runtime_images_and_loopback(self):
+        config = (POLICY.parent / 'openshell-gateway.toml').read_text()
+        self.assertIn('compute_driver = "docker"', config)
+        self.assertIn('grpc_endpoint = "https://127.0.0.1:17670"', config)
+        for key, image in [('sandbox_runtime_image', 'sandbox'), ('supervisor_image', 'supervisor')]:
+            self.assertRegex(config, rf'(?m)^{key} = "quay\.io/ai-openshell/{image}@sha256:[a-f0-9]{{64}}"$')
+        self.assertIn('test -x /usr/local/bin/openshell-driver-docker', WRAPPER.read_text())
 
     def test_wrapper_enforces_loopback_state_dir_landlock_and_policy(self):
         with tempfile.TemporaryDirectory() as directory:

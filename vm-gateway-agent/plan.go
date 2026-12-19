@@ -433,7 +433,10 @@ func containerBinds(
 			}
 			binds = append(binds, openshellDir+":"+OpenShellContainerConfigDir+":ro")
 			if bundle.OpenShell.Gateway == "openshell" && bundle.OpenShell.GatewayEndpoint == "https://127.0.0.1:17670" {
-				binds = append(binds, "/var/lib/octogee/openshell/client:/home/node/.config/openshell/gateways/openshell/mtls:ro")
+				binds = append(binds,
+					"/var/lib/octogee/openshell/client:/home/node/.config/openshell/gateways/openshell/mtls:ro",
+					"/var/lib/octogee/openshell/known_hosts:/home/node/.config/openshell/known_hosts:rw",
+				)
 			}
 		}
 	}

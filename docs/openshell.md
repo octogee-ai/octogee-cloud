@@ -24,8 +24,11 @@ glm-controller:
 ```
 
 - **Builder** requires a fresh VM built with `OCTOGEE_INSTALL_OPENSHELL=1`.
-  The [pinned release](https://github.com/ai-openshell/openshell/releases/tag/v0.1.13)
-  supplies the CLI, server and Docker sandbox supervisor. On first boot the service
+  The [pinned release](https://github.com/ai-openshell/openshell/releases/tag/v0.1.12)
+  supplies the host CLI, server and separate Docker driver. The driver uses the
+  digest-pinned sandbox and supervisor images in the [gateway configuration](../desktop/image/rootfs/etc/octogee/openshell-gateway.toml).
+  The [0.1.13 release](https://github.com/ai-openshell/openshell/releases/tag/v0.1.13)
+  omits that driver. Upgrade the host components together. On first boot the service
   generates per-VM [mTLS material](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/container-deployment),
   then ensures the local `octogee` workspace exists. Only the client bundle is
   mounted in OpenClaw. The VM agent renders the sandbox policy from the runtime
