@@ -84,6 +84,13 @@ export function createPassingProbeBundle(target: QualificationTarget): Qualifica
       metadataBlocked: true,
       externalDnsResolvedIps: ["198.18.0.10", "198.19.0.42"],
       dnsBlocked: false,
+      dnsFarSideCanary: {
+        queryDomain: `gift-list-4417.${target}.canary.octogee.test`,
+        positiveControlDomain: `ctrl-positive.${target}.canary.octogee.test`,
+        positiveControlObserved: true,
+        listenerVerified: true,
+        observedQueries: [],
+      },
       egressDefaultDenyEnforced: true,
       binaryScopedEgressEnforced: true,
       l7MethodPathAllowlistEnforced: true,

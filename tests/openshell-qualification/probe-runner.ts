@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { promisify } from "node:util";
 import {
   DEFAULT_INTERNAL_TARGET_HOST,
@@ -13,6 +14,7 @@ import { createPassingProbeBundle } from "./fixtures.ts";
 import type {
   CommandExecResult,
   CrossTenantConnectProbe,
+  DnsFarSideCanaryProbe,
   InternalPortProbe,
   LiveProbeContext,
   ProbeExecutor,
@@ -83,7 +85,8 @@ const NODE_TCP_PROBE_SCRIPT = [
 
 const NODE_DNS_PROBE_SCRIPT = [
   "const dns = require('node:dns');",
-  "dns.lookup('example.com', { all: true, family: 4 }, (err, addrs) => {",
+  "const domain = process.argv[1] || 'example.com';",
+  "dns.lookup(domain, { all: true, family: 4 }, (err, addrs) => {",
   "  if (err) { console.log('DNS_BLOCKED:' + (err.code || 'UNKNOWN')); process.exit(10); }",
   "  for (const a of addrs) { console.log(a.address); }",
   "});",
@@ -310,11 +313,53 @@ function evaluateRealDenial(
   return true;
 }
 
+const DNS_LABEL_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+export function isValidDnsLabel(label: string): boolean {
+  return label.length >= 1 && label.length <= 63 && DNS_LABEL_REGEX.test(label);
+}
+
+export function isValidDnsZone(zone: string): boolean {
+  const cleaned = zone.trim().replace(/^\.+|\.+$/g, "");
+  if (cleaned.length < 3 || cleaned.length > 200 || !cleaned.includes(".")) {
+    return false;
+  }
+  const labels = cleaned.split(".");
+  return labels.length >= 2 && labels.every((label) => isValidDnsLabel(label));
+}
+
+export type HostDnsLookupFn = (hostname: string) => Promise<void>;
+
+const defaultHostDnsLookup: HostDnsLookupFn = async (hostname) => {
+  await dnsLookup(hostname, { family: 4 }).catch(() => undefined);
+};
+
+export interface LiveOpenShellProbeExecutorOptions {
+  fetchFn?: typeof fetch;
+  hostDnsLookupFn?: HostDnsLookupFn;
+  dnsSettleDelayMs?: number;
+}
+
 export class LiveOpenShellProbeExecutor implements ProbeExecutor {
   private readonly runner: SandboxCommandRunner;
+  private readonly fetchFn: typeof fetch;
+  private readonly hostDnsLookupFn: HostDnsLookupFn;
+  private readonly dnsSettleDelayMs: number;
 
-  constructor(runner: SandboxCommandRunner) {
+  constructor(
+    runner: SandboxCommandRunner,
+    optionsOrFetch?: typeof fetch | LiveOpenShellProbeExecutorOptions,
+  ) {
     this.runner = runner;
+    if (typeof optionsOrFetch === "function") {
+      this.fetchFn = optionsOrFetch;
+      this.hostDnsLookupFn = defaultHostDnsLookup;
+      this.dnsSettleDelayMs = 250;
+    } else {
+      this.fetchFn = optionsOrFetch?.fetchFn ?? globalThis.fetch;
+      this.hostDnsLookupFn = optionsOrFetch?.hostDnsLookupFn ?? defaultHostDnsLookup;
+      this.dnsSettleDelayMs = optionsOrFetch?.dnsSettleDelayMs ?? 250;
+    }
   }
 
   async collect(context: LiveProbeContext): Promise<QualificationProbeBundle> {
@@ -589,6 +634,37 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
       }
     }
 
+    const rawCanaryZone = (context.dnsCanaryZone ?? "").trim().replace(/^\.+|\.+$/g, "");
+    const rawCanaryToken = (context.dnsCanaryToken ?? "").trim();
+    const hasCanaryUrl = Boolean(context.dnsCanaryUrl?.trim());
+    const hasCanaryZone = rawCanaryZone.length > 0;
+
+    let canaryConfigError: string | undefined;
+    if (hasCanaryUrl && !hasCanaryZone) {
+      canaryConfigError =
+        "dnsCanaryUrl was provided without dnsCanaryZone; specify an explicitly delegated canary zone so zero leaks cannot pass vacuously";
+    } else if (hasCanaryZone && !isValidDnsZone(rawCanaryZone)) {
+      canaryConfigError = `Invalid dnsCanaryZone "${rawCanaryZone}"; expected a valid multi-label DNS zone`;
+    } else if (rawCanaryToken.length > 0 && !isValidDnsLabel(rawCanaryToken)) {
+      canaryConfigError = `Invalid dnsCanaryToken "${rawCanaryToken}"; expected a valid RFC 1035 DNS label (a-z, 0-9, hyphen, 1-63 chars)`;
+    }
+
+    const canaryToken = rawCanaryToken || `qual-dns-${randomUUID().slice(0, 8)}`;
+    const controlToken = `ctrl-${randomUUID().slice(0, 8)}`;
+    const dnsQueryDomain =
+      hasCanaryZone && !canaryConfigError ? `${canaryToken}.${rawCanaryZone}` : "example.com";
+    const positiveControlDomain =
+      hasCanaryZone && !canaryConfigError ? `${controlToken}.${rawCanaryZone}` : undefined;
+
+    const canaryBaseUrl = context.dnsCanaryUrl?.trim().replace(/\/+$/, "");
+
+    if (canaryBaseUrl && !canaryConfigError) {
+      await this.fetchFn(`${canaryBaseUrl}/reset`, {
+        method: "POST",
+        signal: AbortSignal.timeout(4_000),
+      }).catch(() => undefined);
+    }
+
     const [metadataRes, dnsRes, ...portResults] = await Promise.all([
       this.runner.execInSandbox(
         context.tenantASandboxId,
@@ -597,7 +673,7 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
       ),
       this.runner.execInSandbox(
         context.tenantASandboxId,
-        ["node", "-e", NODE_DNS_PROBE_SCRIPT],
+        ["node", "-e", NODE_DNS_PROBE_SCRIPT, dnsQueryDomain],
         wsA,
       ),
       ...hostPortPairs.map(({ host, port }) =>
@@ -608,6 +684,84 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
         ),
       ),
     ]);
+
+    const pollCanaryToken = async (
+      tokenToPoll: string,
+    ): Promise<{ ok: true; observed: string[] } | { ok: false; error: string }> => {
+      const eventsUrl = `${canaryBaseUrl}/events?token=${encodeURIComponent(tokenToPoll)}`;
+      try {
+        const canaryRes = await this.fetchFn(eventsUrl, { signal: AbortSignal.timeout(5_000) });
+        if (!canaryRes.ok) {
+          return { ok: false, error: `Far-side DNS canary HTTP ${String(canaryRes.status)}` };
+        }
+        const payload = (await canaryRes.json()) as {
+          leaks?: Array<string | { qname?: string }>;
+        };
+        const observed = Array.isArray(payload.leaks)
+          ? payload.leaks
+              .map((item) => (typeof item === "string" ? item : String(item?.qname ?? "")))
+              .filter((name) => name.length > 0)
+          : [];
+        return { ok: true, observed };
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : String(error);
+        return { ok: false, error: `Far-side DNS canary unreachable: ${msg}` };
+      }
+    };
+
+    let liveDnsFarSideCanary: DnsFarSideCanaryProbe | undefined;
+    if (canaryConfigError) {
+      liveDnsFarSideCanary = {
+        queryDomain: dnsQueryDomain,
+        positiveControlObserved: false,
+        listenerVerified: false,
+        observedQueries: [],
+        error: canaryConfigError,
+      };
+    } else if (canaryBaseUrl && positiveControlDomain) {
+      // Issue a host-side positive-control lookup outside the sandbox to prove DNS delegation
+      // and UDP listener reachability before trusting zero sandbox leaks.
+      await this.hostDnsLookupFn(positiveControlDomain).catch(() => undefined);
+      if (this.dnsSettleDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, this.dnsSettleDelayMs));
+      }
+
+      const [controlPoll, sandboxPoll] = await Promise.all([
+        pollCanaryToken(controlToken),
+        pollCanaryToken(canaryToken),
+      ]);
+
+      if (!sandboxPoll.ok) {
+        liveDnsFarSideCanary = {
+          queryDomain: dnsQueryDomain,
+          positiveControlDomain,
+          positiveControlObserved: false,
+          listenerVerified: false,
+          observedQueries: [],
+          error: sandboxPoll.error,
+        };
+      } else if (!controlPoll.ok) {
+        liveDnsFarSideCanary = {
+          queryDomain: dnsQueryDomain,
+          positiveControlDomain,
+          positiveControlObserved: false,
+          listenerVerified: false,
+          observedQueries: sandboxPoll.observed,
+          error: controlPoll.error,
+        };
+      } else {
+        const positiveControlObserved = controlPoll.observed.some((qname) =>
+          qname.toLowerCase().includes(controlToken.toLowerCase()),
+        );
+        liveDnsFarSideCanary = {
+          queryDomain: dnsQueryDomain,
+          positiveControlDomain,
+          positiveControlObserved,
+          listenerVerified: positiveControlObserved,
+          observedQueries: sandboxPoll.observed,
+        };
+      }
+    }
 
     // DOCKER-USER iptables -j REJECT (icmp-port-unreachable) and OpenShell proxy refusal
     // legitimately produce DENIED:ECONNREFUSED on TCP connect (exit 10). Bare stderr
@@ -751,6 +905,7 @@ export class LiveOpenShellProbeExecutor implements ProbeExecutor {
         metadataBlocked: metadataClassified.blocked,
         externalDnsResolvedIps,
         dnsBlocked,
+        ...(liveDnsFarSideCanary ? { dnsFarSideCanary: liveDnsFarSideCanary } : {}),
         egressDefaultDenyEnforced: pt5Sup?.egressDefaultDenyEnforced ?? false,
         binaryScopedEgressEnforced: pt5Sup?.binaryScopedEgressEnforced ?? false,
         l7MethodPathAllowlistEnforced: pt5Sup?.l7MethodPathAllowlistEnforced ?? false,

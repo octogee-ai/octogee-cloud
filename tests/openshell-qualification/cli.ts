@@ -12,6 +12,9 @@ import {
   LiveOpenShellProbeExecutor,
   OfflineFixtureProbeExecutor,
   OpenShellCliCommandRunner,
+  isValidDnsLabel,
+  isValidDnsZone,
+  type HostDnsLookupFn,
 } from "./probe-runner.ts";
 import type {
   LiveProbeContext,
@@ -85,6 +88,9 @@ export interface ParsedQualificationCliArgs {
   tenantAWorkspace?: string;
   tenantBWorkspace?: string;
   internalTargetHosts: string[];
+  dnsCanaryZone?: string;
+  dnsCanaryToken?: string;
+  dnsCanaryUrl?: string;
   policyFilePath?: string;
   configFilePath?: string;
   probeFilePath?: string;
@@ -93,6 +99,9 @@ export interface ParsedQualificationCliArgs {
 export interface QualificationCliDeps {
   executor?: ProbeExecutor;
   commandRunner?: SandboxCommandRunner;
+  fetchFn?: typeof fetch;
+  hostDnsLookupFn?: HostDnsLookupFn;
+  dnsSettleDelayMs?: number;
   timestamp?: string;
   writeStdout?: (line: string) => void;
 }
@@ -223,6 +232,24 @@ export function parseQualificationCliArgs(argv: string[]): ParsedQualificationCl
         parsed.internalTargetHosts = hosts;
         break;
       }
+      case "--dns-canary-zone": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        parsed.dnsCanaryZone = res.value;
+        break;
+      }
+      case "--dns-canary-token": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        parsed.dnsCanaryToken = res.value;
+        break;
+      }
+      case "--dns-canary-url": {
+        const res = readArgValue(argv, index, flag);
+        step = res.step;
+        parsed.dnsCanaryUrl = res.value;
+        break;
+      }
       case "--policy-file": {
         const res = readArgValue(argv, index, flag);
         step = res.step;
@@ -251,6 +278,20 @@ export function parseQualificationCliArgs(argv: string[]): ParsedQualificationCl
   if (!mode) {
     throw new Error(
       'Missing required --mode flag; specify "--mode=offline" (synthetic self-test) or "--mode=live" (live octogee-test qualification).',
+    );
+  }
+
+  if (parsed.dnsCanaryUrl && !parsed.dnsCanaryZone) {
+    throw new Error(
+      "Missing required --dns-canary-zone when --dns-canary-url is provided; refusing to fall back to an undelegated zone.",
+    );
+  }
+  if (parsed.dnsCanaryZone && !isValidDnsZone(parsed.dnsCanaryZone)) {
+    throw new Error(`Invalid --dns-canary-zone "${parsed.dnsCanaryZone}"; expected a valid DNS zone.`);
+  }
+  if (parsed.dnsCanaryToken && !isValidDnsLabel(parsed.dnsCanaryToken)) {
+    throw new Error(
+      `Invalid --dns-canary-token "${parsed.dnsCanaryToken}"; expected a valid DNS label (a-z, 0-9, hyphen, 1-63 chars).`,
     );
   }
 
@@ -415,6 +456,11 @@ export async function runQualificationCli(
       ? new OfflineFixtureProbeExecutor()
       : new LiveOpenShellProbeExecutor(
           deps.commandRunner ?? new OpenShellCliCommandRunner(args.openshellBin),
+          {
+            fetchFn: deps.fetchFn,
+            hostDnsLookupFn: deps.hostDnsLookupFn,
+            dnsSettleDelayMs: deps.dnsSettleDelayMs,
+          },
         ));
 
   const loaded = args.mode === "live" ? loadSupplementalContext(args) : undefined;
@@ -428,6 +474,9 @@ export async function runQualificationCli(
     tenantAWorkspace,
     tenantBWorkspace,
     internalTargetHosts: args.internalTargetHosts,
+    ...(args.dnsCanaryZone ? { dnsCanaryZone: args.dnsCanaryZone } : {}),
+    ...(args.dnsCanaryToken ? { dnsCanaryToken: args.dnsCanaryToken } : {}),
+    ...(args.dnsCanaryUrl ? { dnsCanaryUrl: args.dnsCanaryUrl } : {}),
     supplemental: loaded?.supplemental,
   };
 
