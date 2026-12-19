@@ -126,7 +126,15 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 		return m.enqueueDiskless(ctx, tx, source, target, u, prior, input, now, dry)
 	}
 	rearm := reusablePreStartFailedReturn(prior, m, source, target)
-	if prior != nil && !rearm {
+	// A started return is never automatically reusable. Consume an operator
+	// retry only after rechecking the rollback and normal placement admission.
+	retryDiskless := prior != nil && m.Source == leaseSource && !m.Drain && !m.DurableRecovery &&
+		source.Allocation != nil && source.Allocation.EphemeralHomeGiB != nil &&
+		source.GatewayClass == "isolated" && target.GatewayClass == "shared" &&
+		prior.RetryRequestedAt != nil && ptrStringValue(prior.RetryRequestedBy) != "" &&
+		prior.CompletedAt != nil && *prior.RetryRequestedAt >= *prior.CompletedAt && *prior.RetryRequestedAt <= now &&
+		rearmableReturn(prior, m.UID, m.From) && u.ActivationLease["status"] == "returning" && u.ActivationLease["returnOperationId"] == m.ID
+	if prior != nil && !rearm && !retryDiskless {
 		if prior.Kind != "migrate-user" || ptrStringValue(prior.CreatedBy) != placementActor || ptrStringValue(prior.Origin) != "automatic" || ptrStringValue(prior.GatewayID) != m.To || ptrStringValue(prior.InputUID) != m.UID || !reflect.DeepEqual(input, prior.Input) || prior.CancellationRequestedAt != nil || prior.SupersededBy != nil || !slices.Contains([]string{"pending", "running", "succeeded"}, prior.Status) {
 			return refuse("existing migration requires recovery")
 		}
@@ -248,9 +256,12 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 			}
 		}
 	}
-	if rearm {
+	if retryDiskless && !verifiedReturnRollback(ctx, tx, source, u, &rows[0], prior) {
+		return refuse("diskless return rollback changed")
+	}
+	if rearm || retryDiskless {
 		if !dry {
-			if err := tx.Journal.PatchOperation(ctx, m.ID, map[string]any{
+			patch := map[string]any{
 				"status":         "pending",
 				"gatewayId":      m.To,
 				"input":          input,
@@ -269,7 +280,24 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 				"progress":       platformstate.Clear,
 				"stallPark":      platformstate.Clear,
 				"expireAt":       platformstate.Clear,
-			}, &platformstate.OperationFence{Revision: prior.Revision, Statuses: []string{"failed"}, HasStartedAt: true}); err != nil {
+			}
+			if retryDiskless {
+				archive := fmt.Sprintf("rollback-%s-%d", m.ID, *prior.StartedAt)
+				if err := tx.MigrationTasks.ArchiveRolledBackReturn(ctx, m.UID, "mig-"+m.ID, archive, m.From); err != nil {
+					return "", err
+				}
+				patch["attemptHistory"] = []any{map[string]any{
+					"attempt": 1, "startedAt": *prior.StartedAt, "completedAt": *prior.CompletedAt,
+					"steps": prior.Steps, "error": ptrStringValue(prior.Error), "classification": "rolled-back",
+					"archivedMigrationId": archive, "targetGatewayId": ptrStringValue(prior.GatewayID),
+					"retryRequestedAt": *prior.RetryRequestedAt, "retryRequestedBy": *prior.RetryRequestedBy,
+				}}
+				patch["attempts"] = 1
+				for _, field := range []string{"startedAt", "firstStartedAt", "schedulerHandoff", "schedulerHandoffReleased", "schedulerHandoffReleasedAt", "retryRequestedAt", "retryRequestedBy"} {
+					patch[field] = platformstate.Clear
+				}
+			}
+			if err := tx.Journal.PatchOperation(ctx, m.ID, patch, &platformstate.OperationFence{Revision: prior.Revision, Statuses: []string{"failed"}, HasStartedAt: true, StartedAt: prior.StartedAt}); err != nil {
 				return "", err
 			}
 		}

@@ -10,12 +10,16 @@ import (
 )
 
 func validRollbackEnvelope(op *platformstate.OperationRecord, in HandoffRequest, instance, source string) bool {
+	return releasedRollback(op, in, source) && op.Output["targetPodUid"] == compute.GatewayVMPodName(in.To, instance)
+}
+
+func releasedRollback(op *platformstate.OperationRecord, in HandoffRequest, source string) bool {
 	if op == nil || op.ID != in.OperationID || op.Kind != "migrate-user" || op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.StartedAt == nil ||
 		*op.StartedAt <= 0 || op.CompletedAt == nil || op.CutoverCommittedAt != nil || op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased ||
 		op.SchedulerHandoffReleasedAt == nil || op.SchedulerHandoffLost != nil || op.SupersededBy != nil || op.UserMigrationV2 != nil || op.SourceTransferExecution != nil ||
 		op.CancellationRequestedAt != nil || op.SourceRuntimeRecovery != nil || op.RestoreAttempt != nil || op.InputUID == nil || *op.InputUID != in.UID ||
 		op.GatewayID == nil || *op.GatewayID != in.To || len(op.Input) != 5 || op.Input["source"] != source || op.Input["userSlug"] != in.Slug ||
-		op.Output["sharedMoveVersion"] != "1" || op.Output["targetPodUid"] != compute.GatewayVMPodName(in.To, instance) {
+		op.Output["sharedMoveVersion"] != "1" {
 		return false
 	}
 	h := op.SchedulerHandoff
@@ -37,9 +41,10 @@ func validRollbackEnvelope(op *platformstate.OperationRecord, in HandoffRequest,
 // Only accept the two known rollbacks before a source flush. The second
 // sequence also needs a schedule restoration and a resumed Shared writer.
 func earlyRollback(op *platformstate.OperationRecord, in HandoffRequest, instance, source string) bool {
-	if !validRollbackEnvelope(op, in, instance, source) {
-		return false
-	}
+	return validRollbackEnvelope(op, in, instance, source) && earlyRollbackSteps(op)
+}
+
+func earlyRollbackSteps(op *platformstate.OperationRecord) bool {
 	at := *op.StartedAt
 	type checkpoint struct{ name, status string }
 	expected := []checkpoint{{keysStep, "done"}, {preStep, "failed"}, {revertStep, "done"}}

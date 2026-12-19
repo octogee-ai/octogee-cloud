@@ -1357,6 +1357,15 @@ A different OpenClaw revision still requires a durable rebuild.
 `returnOperationId`. A build mismatch that stopped the return before any
 migration step or scheduler handoff can be retried while the Builder still
 serves the user. Placement verifies the selected destination again.
+
+For a diskless Builder that failed at `remove-schedules`, first use
+`?dryRun=true`. An operator may retry once if the same writer resumed serving,
+schedules were restored to the source, and no final transfer began. Placement
+rechecks those conditions and the lease, archives the completed transfers and
+schedule snapshot under the attempt's `archivedMigrationId`, then starts a
+fresh copy. All three changes commit together. A 202 records the request.
+Verify that the return succeeds and the user's assignment moves to Shared.
+
 A stale lease, competing migration or ineligible failure
 returns 409. Cloud records the authenticated operator and returns 202 with
 `{"status":"return-retried","operationId":"builder-return-iso-ada-g1"}`
