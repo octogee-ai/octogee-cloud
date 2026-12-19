@@ -21,6 +21,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
@@ -60,6 +61,7 @@ func sameHeartbeat(stored, next map[string]any, now int64) bool {
 
 type deploymentReconciler struct {
 	transcriptRead            func(context.Context, transcriptScope, bool, func() error) error
+	storeHandoff              func(context.Context, migration.HandoffRequest, func(context.Context) error, bool) ([]migration.SourceAnchor, error)
 	emit                      func(string)
 	apiEgress                 func(context.Context) ([]string, error)
 	initializeSharedConfig    func(context.Context, string, string, int64, int64) (string, error)

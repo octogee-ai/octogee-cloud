@@ -70,6 +70,9 @@ func (d *deploymentReconciler) runStoreHandoff(ctx context.Context, in migration
 	if checkClaim == nil {
 		return nil, errors.New("transfer lease missing")
 	}
+	if d.storeHandoff != nil {
+		return d.storeHandoff(ctx, in, checkClaim, dry)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	if err := checkClaim(ctx); err != nil {

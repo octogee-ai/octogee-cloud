@@ -516,8 +516,17 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			if err != nil {
 				return err
 			}
-			if shared == nil || isolated == nil || !adminapi.SameGuestImages(shared.Payload, isolated.Payload) {
+			if shared == nil || isolated == nil {
 				return errors.New("isolated release differs from shared guest family")
+			}
+			if !adminapi.SameGuestImages(shared.Payload, isolated.Payload) {
+				ok, err := d.upgradedParkedBuilderFamily(ctx, s, shared.Payload, isolated)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return errors.New("isolated release differs from shared guest family")
+				}
 			}
 		} else if (different || repaired && s.Operation.Status == "pending") && !measured {
 			if err := d.measureSharedPair(ctx, s, src, dst); err != nil {
@@ -844,4 +853,67 @@ func (d *deploymentReconciler) readBuilderTargetHealth(ctx context.Context, pod 
 		return nil, err
 	}
 	return h, nil
+}
+
+func (d *deploymentReconciler) upgradedParkedBuilderFamily(ctx context.Context, s migration.MoveState, sharedPayload map[string]any, isolated *platformstate.GatewayRelease) (bool, error) {
+	op, in := s.Operation, s.Request
+	if op.Status != "running" || in.BuilderLease == "" || s.TargetPodBacked || in.Diskless ||
+		in.ReturnLease != "" || in.ReturnInstance != "" || op.Input["source"] != "builder-activation-lease" ||
+		s.Target.GatewayClass != "isolated" || s.Target.LiveRelease == nil || *s.Target.LiveRelease != s.Target.DesiredRelease ||
+		isolated == nil || isolated.GatewayID != in.To || isolated.Release != s.Target.DesiredRelease || isolated.Release <= 1 ||
+		isolated.PayloadHash != helm.CanonicalFingerprint(isolated.Payload) ||
+		!adminapi.SameGuestImages(isolated.Payload, isolated.Payload) || isolated.Payload["openclawSourceSha"] != sharedPayload["openclawSourceSha"] {
+		return false, nil
+	}
+	if op.CutoverCommittedAt != nil && number(op.Output["reboundTargetRelease"]) != int64(isolated.Release) {
+		return false, nil
+	}
+	claimAt := number(op.StallPark["claimStartedAt"])
+	parkedAt := number(op.StallPark["parkedAt"])
+	resumedAt := number(op.StallPark["resumedAt"])
+	if op.StallPark == nil || claimAt <= 0 || claimAt != in.ClaimStartedAt || parkedAt < claimAt || resumedAt < parkedAt {
+		return false, nil
+	}
+	ops, err := d.store.Journal.ListOperationsByGateway(ctx, in.To, 50)
+	if err != nil {
+		return false, err
+	}
+	cur := isolated
+	for range 16 {
+		if cur.SourceRelease == nil {
+			return false, nil
+		}
+		prevRel := *cur.SourceRelease
+		if prevRel < 1 || prevRel >= cur.Release {
+			return false, nil
+		}
+		rolled := false
+		for _, roll := range ops {
+			if roll.Kind == "rollout" && roll.Status == "succeeded" && roll.CompletedAt != nil &&
+				roll.CancellationRequestedAt == nil && roll.SupersededBy == nil &&
+				(roll.GatewayID == nil || *roll.GatewayID == in.To) && roll.Input["gatewayId"] == in.To &&
+				number(roll.Input["targetRelease"]) == int64(cur.Release) && roll.CreatedAt >= in.ClaimStartedAt {
+				rolled = true
+				break
+			}
+		}
+		if !rolled {
+			return false, nil
+		}
+		prev, err := d.store.Gateways.GetRelease(ctx, in.To, prevRel)
+		if err != nil {
+			return false, err
+		}
+		if prev == nil || prev.GatewayID != in.To || prev.Release != prevRel || prev.PayloadHash != helm.CanonicalFingerprint(prev.Payload) {
+			return false, nil
+		}
+		if adminapi.SameGuestImages(sharedPayload, prev.Payload) {
+			return true, nil
+		}
+		if prevRel == 1 {
+			return false, nil
+		}
+		cur = prev
+	}
+	return false, nil
 }

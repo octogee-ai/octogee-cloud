@@ -12,6 +12,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
@@ -951,6 +952,9 @@ func (m *moveSession) rebindDestination(ctx context.Context) error {
 	if op.CutoverCommittedAt != nil {
 		return m.rebindCommittedSource(ctx, blocked)
 	}
+	if in.BuilderLease != "" && !m.TargetPodBacked && !m.onlySourceChanged() {
+		return m.rebindUpgradedBuilderTarget(ctx, blocked)
+	}
 	if in.BuilderLease != "" || m.onlySourceChanged() {
 		return m.rebindFlushedSource(ctx, blocked)
 	}
@@ -1009,6 +1013,140 @@ func (m *moveSession) rebindDestination(ctx context.Context) error {
 		}
 		output := maps.Clone(op.Output)
 		output["identity"], output["targetEndpoint"], output["replacedPodUid"] = m.identity(), current, old.UID
+		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"output": output, "lastProgressAt": m.Worker.Now().UnixMilli()}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
+	})
+}
+
+func (m *moveSession) rebindUpgradedBuilderTarget(ctx context.Context, blocked error) error {
+	op, in := m.Operation, m.Request
+	target := m.MoveState.Target
+	if op.CutoverCommittedAt != nil || in.BuilderLease == "" || m.TargetPodBacked || in.Diskless ||
+		in.ReturnLease != "" || in.ReturnInstance != "" || m.sourceReplaced() ||
+		op.Input["source"] != "builder-activation-lease" || op.SchedulerHandoff["builderAcknowledgment"] != nil ||
+		target.GatewayClass != "isolated" || target.LiveRelease == nil || *target.LiveRelease != target.DesiredRelease ||
+		in.ToRelease != target.DesiredRelease || in.ToRelease <= 1 {
+		return blocked
+	}
+	mode := ""
+	switch m.phase {
+	case keysStep:
+		mode = "keys"
+	case preStep:
+		mode = "pre"
+	case finalStep:
+		mode = "final"
+	case drainStep, resumeStep, stopStep, removeStep, flushStep:
+	default:
+		return blocked
+	}
+	claimAt := retirementTime(op.StallPark, "claimStartedAt")
+	parkedAt := retirementTime(op.StallPark, "parkedAt")
+	resumedAt := retirementTime(op.StallPark, "resumedAt")
+	if op.StallPark == nil || claimAt <= 0 || claimAt != in.ClaimStartedAt || parkedAt < claimAt || resumedAt < parkedAt {
+		return blocked
+	}
+	old, err := recordedPod(op.Output["targetEndpoint"])
+	if err != nil {
+		return blocked
+	}
+	current := m.SharedMove.Target
+	if old.UID == "" || current.UID != old.UID || op.Output["targetPodUid"] != current.UID ||
+		old.Name == "" || current.Name != old.Name || old.PodIP == "" || current.PodIP == "" ||
+		current.GatewayContainerID == "" || current.EdgeContainerID == "" ||
+		current.Terminating || current.CrashLooping || !current.GatewayContainerRunning ||
+		surge.ImmutableImage(old.ObservedGatewayImage) == "" || surge.ImmutableImage(current.ObservedGatewayImage) == "" ||
+		surge.ImmutableImage(old.ObservedEdgeImage) == "" || surge.ImmutableImage(current.ObservedEdgeImage) == "" {
+		return blocked
+	}
+	verifyLineage := func(tx *platformstate.Store) (int, error) {
+		ops, err := tx.Journal.ListOperationsByGateway(ctx, in.To, 50)
+		if err != nil {
+			return 0, err
+		}
+		curRel := in.ToRelease
+		for range 16 {
+			rel, err := tx.Gateways.GetRelease(ctx, in.To, curRel)
+			if err != nil {
+				return 0, err
+			}
+			if rel == nil || rel.GatewayID != in.To || rel.Release != curRel || rel.SourceRelease == nil ||
+				rel.PayloadHash != helm.CanonicalFingerprint(rel.Payload) {
+				return 0, blocked
+			}
+			prevRel := *rel.SourceRelease
+			if prevRel < 1 || prevRel >= curRel {
+				return 0, blocked
+			}
+			rolled := false
+			for _, roll := range ops {
+				if roll.Kind == "rollout" && roll.Status == "succeeded" && roll.CompletedAt != nil &&
+					roll.CancellationRequestedAt == nil && roll.SupersededBy == nil &&
+					(roll.GatewayID == nil || *roll.GatewayID == in.To) && roll.Input["gatewayId"] == in.To &&
+					retirementTime(roll.Input, "targetRelease") == int64(curRel) && roll.CreatedAt >= in.ClaimStartedAt {
+					rolled = true
+					break
+				}
+			}
+			if !rolled {
+				return 0, blocked
+			}
+			prior := *m
+			prior.Request.ToRelease = prevRel
+			prior.SharedMove.Target = old
+			if op.Output["identity"] == prior.identity() {
+				return prevRel, nil
+			}
+			if prevRel == 1 {
+				break
+			}
+			curRel = prevRel
+		}
+		return 0, blocked
+	}
+	if _, err := verifyLineage(m.Worker.DB); err != nil {
+		return err
+	}
+	var taskID string
+	var task *platformstate.MigrationTransferTask
+	if mode != "" {
+		taskID = platformstate.MigrationTransferTaskID(in.MigrationID, mode)
+		task, err = m.Worker.DB.MigrationTasks.Get(ctx, taskID)
+		if err != nil {
+			return err
+		}
+		if task != nil && !(mode != "final" && completedTask(task, in)) {
+			if task.Kind != "gateway-rsync-transfer" || task.Mode != mode || task.MigrationID != in.MigrationID ||
+				task.Slug != in.Slug || task.SourceGatewayID != in.From || task.TargetGatewayID != in.To ||
+				task.StartedAt < in.ClaimStartedAt || task.AttemptID == "" || task.Attempt < 1 ||
+				(task.Status != "failed" && task.Status != "running") || m.Worker.Recover == nil {
+				return blocked
+			}
+			if err := m.Worker.Recover(ctx, *task, current); err != nil {
+				return err
+			}
+		}
+	}
+	if err := m.check(ctx); err != nil {
+		return err
+	}
+	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.rebind-upgraded-builder"}, func(tx *platformstate.Store) error {
+		if err := m.read(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := verifyLineage(tx); err != nil {
+			return err
+		}
+		if mode != "" {
+			live, err := tx.MigrationTasks.Get(ctx, taskID)
+			if err != nil {
+				return err
+			}
+			if (task == nil) != (live == nil) || (live != nil && task.Revision != live.Revision) {
+				return blocked
+			}
+		}
+		output := maps.Clone(op.Output)
+		output["identity"], output["targetEndpoint"], output["reboundTargetRelease"] = m.identity(), current, in.ToRelease
 		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"output": output, "lastProgressAt": m.Worker.Now().UnixMilli()}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
 	})
 }
