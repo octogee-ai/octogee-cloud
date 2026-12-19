@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -1354,8 +1355,15 @@ func TestWriteBundleUserClaimPreservesClaimedAtAcrossSameLeaseRollout(t *testing
 	// then rolling to a new release bundle on the exact same lease & generation.
 	appliedAt := int64(1_200)
 	rec1.OverlayAppliedAt = &appliedAt
-	if err := WriteBundleUserClaim(h.d, b); err != nil {
+	rawApplied, err := json.Marshal(rec1)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if err := h.d.Fs.WriteFile(claimPath, string(rawApplied)+"\n", 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if persisted := ParseUserClaimRecord([]byte(h.afs.files[claimPath].content)); persisted == nil || persisted.OverlayAppliedAt == nil {
+		t.Fatalf("expected persisted overlayAppliedAt before rollout, got %+v", persisted)
 	}
 	clock.Set(5_000)
 	bRoll := homeBundleFixture()
@@ -1407,5 +1415,24 @@ func TestWriteBundleUserClaimPreservesClaimedAtAcrossSameLeaseRollout(t *testing
 	recLease27 := ParseUserClaimRecord([]byte(h.afs.files[claimPath].content))
 	if recLease27 == nil || recLease27.ClaimedAt != 9_500 {
 		t.Fatalf("expected lease change to write ClaimedAt=9500, got %+v", recLease27)
+	}
+
+	// Unleased legacy claims (nil/empty LeaseID or Generation) must stamp a fresh ClaimedAt.
+	clock.Set(11_000)
+	bLegacy1 := homeBundleFixture()
+	bLegacy1.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+	}
+	if err := WriteBundleUserClaim(h.d, bLegacy1); err != nil {
+		t.Fatal(err)
+	}
+	clock.Set(12_500)
+	if err := WriteBundleUserClaim(h.d, bLegacy1); err != nil {
+		t.Fatal(err)
+	}
+	recLegacy := ParseUserClaimRecord([]byte(h.afs.files[claimPath].content))
+	if recLegacy == nil || recLegacy.ClaimedAt != 12_500 {
+		t.Fatalf("expected unleased legacy claim to refresh ClaimedAt=12500, got %+v", recLegacy)
 	}
 }

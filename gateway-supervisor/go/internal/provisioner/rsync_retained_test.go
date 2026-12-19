@@ -850,7 +850,22 @@ func TestRetainedBuilderRolledClaimedAtAcrossVMUpgrade(t *testing.T) {
 	_, err = sysconfiglease.DisableSystemConfigWatch(ctx, root, "alice", sysconfiglease.WatchFenceOptions{RuntimeProjection: true})
 	check(err)
 
-	// 1. Pre-copy writes incoming.json with ClaimedAt = 1000 and retained checkout baseline.
+	// 1. Keys copy writes incoming.json with ClaimedAt = 1000, then a VM rollout bumps
+	// ClaimedAt to 1200 before keys finishes staging (exercising noteIncoming with non-empty paths),
+	// and pre-copy records the retained checkout baseline at ClaimedAt = 1500.
+	keysScope := transferScope{migration, "alice", "keys"}
+	keysClaim, err := m.transferClaim(ctx, keysScope, false)
+	check(err)
+	keysSession := &rsyncImportSession{transferScope: keysScope, stage: t.TempDir(), finalClaim: &keysClaim}
+	write(keysSession.stage, "customer-keys/alice/key", "k1")
+	check(m.noteIncoming(ctx, keysSession, "", nil, nil))
+	writeClaim(1_200, "lease-26", 26)
+	keysClaimRolled, err := m.transferClaim(ctx, keysScope, false)
+	check(err)
+	keysSession.finalClaim = &keysClaimRolled
+	check(m.installReceived(ctx, keysSession))
+
+	writeClaim(1_500, "lease-26", 26)
 	preScope := transferScope{migration, "alice", "pre"}
 	preClaim, err := m.transferClaim(ctx, preScope, false)
 	check(err)
@@ -864,7 +879,7 @@ func TestRetainedBuilderRolledClaimedAtAcrossVMUpgrade(t *testing.T) {
 	}
 	check(m.installReceived(ctx, preSession))
 
-	// 2. Simulate in-place VM rollout bumping builder-claim.json ClaimedAt from 1000 -> 2000.
+	// 2. Simulate in-place VM rollout bumping builder-claim.json ClaimedAt from 1500 -> 2000.
 	finalScope := transferScope{migration, "alice", "final"}
 	prepareFinal := func() (*rsyncImportSession, transferClaim) {
 		t.Helper()
@@ -925,10 +940,10 @@ func TestRetainedBuilderRolledClaimedAtAcrossVMUpgrade(t *testing.T) {
 	}
 	brokerLease.Store("lease-26")
 
-	// Non-empty paths in noteIncoming must still require exact ClaimedAt equality.
+	// Once retained baseline is recorded, precopy tree installs via noteIncoming must still fail closed.
 	sValid, cValid := prepareFinal()
 	if err := m.noteIncoming(ctx, sValid, root, []string{"customer-keys/alice"}, nil); err == nil {
-		t.Fatal("expected non-empty paths noteIncoming to reject ClaimedAt drift")
+		t.Fatal("expected retained baseline noteIncoming with paths to be rejected")
 	}
 
 	// 3. Matching live broker lease & generation on gce-vm admits both noteIncoming(paths=nil) and bindRetained!

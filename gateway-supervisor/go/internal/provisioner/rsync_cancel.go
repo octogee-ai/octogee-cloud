@@ -68,7 +68,7 @@ func (m *MigrationHTTPState) noteIncoming(ctx context.Context, s *rsyncImportSes
 	}
 	old = incomingReceipt{}
 	if err := readReceipt(file, &old); err == nil {
-		if !state.matches(old) && !(len(paths) == 0 && m.matchesRolledBuilderIncoming(ctx, state, old)) {
+		if !state.matches(old) && !m.matchesRolledBuilderIncoming(ctx, state, old) {
 			return errRefuseStage
 		}
 		if len(paths) == 0 {

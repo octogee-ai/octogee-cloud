@@ -682,12 +682,10 @@ func sameClaimLease(existing *UserClaimRecord, claim UserClaimRecord) bool {
 		existing.BuilderSlug != claim.BuilderSlug {
 		return false
 	}
-	if (existing.LeaseID == nil) != (claim.LeaseID == nil) ||
-		(existing.LeaseID != nil && *existing.LeaseID != *claim.LeaseID) {
+	if existing.LeaseID == nil || claim.LeaseID == nil || *claim.LeaseID == "" || *existing.LeaseID != *claim.LeaseID {
 		return false
 	}
-	if (existing.Generation == nil) != (claim.Generation == nil) ||
-		(existing.Generation != nil && *existing.Generation != *claim.Generation) {
+	if existing.Generation == nil || claim.Generation == nil || *claim.Generation < 1 || *existing.Generation != *claim.Generation {
 		return false
 	}
 	return true
