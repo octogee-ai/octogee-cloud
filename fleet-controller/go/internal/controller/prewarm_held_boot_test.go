@@ -696,7 +696,8 @@ func TestPostgresRolledBackActivationPrewarmAndDrainSupersede(t *testing.T) {
 	}))
 	check(db.Users.CreatePlacementReceipt(ctx, uid, rec{
 		"kind": "activation-failed", "leaseId": "lease-g3", "generation": 3,
-		"gatewayId": id, "operationId": activateID, "retirementOperationId": nil, "at": 200,
+		"gatewayId": id, "operationId": activateID, "retirementOperationId": nil,
+		"operatorTerminated": false, "at": 200,
 	}))
 
 	heldSample := rec{
