@@ -328,18 +328,25 @@ func (h PostgresHandoff) Prepare(ctx context.Context, stage, landing string) err
 // VerifyRetainedAgent checks the detached local identity without exporting
 // or opening it for writes. The full incoming roster is broker-authorized.
 func (h PostgresHandoff) VerifyRetainedAgent(ctx context.Context, root, landing, id string) error {
+	_, err := h.VerifyRetainedAgentReason(ctx, root, landing, id)
+	return err
+}
+
+// VerifyRetainedAgentReason performs VerifyRetainedAgent and returns a bounded
+// static reason tag when verification refuses an existing agent directory.
+func (h PostgresHandoff) VerifyRetainedAgentReason(ctx context.Context, root, landing, id string) (string, error) {
 	rows, err := h.roster()
 	if err != nil || rows[id].AgentID != id || id == "" {
-		return errHandoff
+		return "roster", errHandoff
 	}
 	sources := []TransferSource{{Cwd: root, Path: filepath.Join("agents", id)}}
 	if _, _, err := AdmitSourceTree(root, h.Slug, sources); err != nil {
-		return err
+		return "source-tree", err
 	}
 	// Neither an intact local identity nor a prelaunch backup can replace
 	// the broker-matched identity from this transfer's private landing.
 	if err := h.verifyStandaloneAnchor(ctx, landing, runtimerestore.AgentStorePath(landing, id), rows[id]); err != nil {
-		return err
+		return "landing-anchor", err
 	}
 	stores, err := findPortableAgentStores(sources)
 	file := runtimerestore.AgentStorePath(root, id)
@@ -347,9 +354,12 @@ func (h PostgresHandoff) VerifyRetainedAgent(ctx context.Context, root, landing,
 		return h.verifyDetachedAgent(ctx, root, rows[id])
 	}
 	if err != nil || len(stores) != 1 || stores[0].AgentID != id || filepath.Join(stores[0].SourceAgentDir, agentStoreBasename) != file || !closedAnchor(file) {
-		return errHandoff
+		return "stores", errHandoff
 	}
-	return h.verify(ctx, root, file, rows[id])
+	if err := h.verify(ctx, root, file, rows[id]); err != nil {
+		return "store-verify", err
+	}
+	return "", nil
 }
 
 func (h PostgresHandoff) verifyStandaloneAnchor(ctx context.Context, root, file string, expected fleetbroker.AgentAnchor) error {
@@ -382,20 +392,23 @@ func isAllowedDetachedDir(dir, agent, sessions, codexHome, path string, inSessio
 	return path == dir || path == agent || path == sessions || inSessions || inCodexHome || inBackupDir
 }
 
-func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, expected fleetbroker.AgentAnchor) error {
+func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, expected fleetbroker.AgentAnchor) (string, error) {
 	dir := filepath.Join(root, "agents", expected.AgentID)
 	agent := filepath.Join(dir, "agent")
 	sessions := filepath.Join(dir, "sessions")
 	codexHome := filepath.Join(agent, "codex-home")
 	if info, err := os.Lstat(agent); err != nil || !info.IsDir() {
-		return errHandoff
+		return "detached-agent-dir", errHandoff
 	}
 	needsHeldAnchor := false
+	failReason := ""
 	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
+			failReason = "detached-meta"
 			return err
 		}
 		if err := ctx.Err(); err != nil {
+			failReason = "detached-meta"
 			return err
 		}
 		inCodexHome := path == codexHome || strings.HasPrefix(path, codexHome+string(filepath.Separator))
@@ -406,9 +419,11 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 		}
 		name := strings.ToLower(entry.Name())
 		if !inAuxDir && (strings.HasSuffix(name, ".sqlite") || strings.Contains(name, ".sqlite-")) {
+			failReason = "detached-sqlite"
 			return errHandoff
 		}
 		if inAuxDir && (name == agentStoreBasename || strings.HasPrefix(name, agentStoreBasename+"-")) {
+			failReason = "detached-sqlite"
 			return errHandoff
 		}
 		inSessions := strings.HasPrefix(path, sessions+string(filepath.Separator))
@@ -420,21 +435,27 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 		}
 		if entry.IsDir() {
 			if !isAllowedDetachedDir(dir, agent, sessions, codexHome, path, inSessions, inCodexHome, inBackupDir) {
+				failReason = "detached-dir"
 				return errHandoff
 			}
 			return nil
 		}
 		if !inSessions && !inAuxDir && !isBackupFile && (filepath.Dir(path) != agent || !runtimerestore.IsGeneratedAgentFile(entry.Name())) {
+			failReason = "detached-file"
 			return errHandoff
 		}
 		info, err := entry.Info()
 		if err != nil || !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+			failReason = "detached-meta"
 			return errHandoff
 		}
 		return nil
 	})
-	if err != nil || !needsHeldAnchor {
-		return err
+	if err != nil {
+		return failReason, err
+	}
+	if !needsHeldAnchor {
+		return "", nil
 	}
 	return h.verifyHeldAnchor(ctx, root, expected)
 }
@@ -447,19 +468,19 @@ var prelaunchArchive = regexp.MustCompile(`^held-([a-zA-Z0-9]{6}|[0-9]{1,10})$`)
 // preservePrelaunchAgentAnchors moves closed identities into mkdtemp directories.
 // Require at least one matching backup and reject conflicting same-agent evidence.
 // Never choose by age or restore anything from the archive.
-func (h PostgresHandoff) verifyHeldAnchor(ctx context.Context, root string, expected fleetbroker.AgentAnchor) error {
+func (h PostgresHandoff) verifyHeldAnchor(ctx context.Context, root string, expected fleetbroker.AgentAnchor) (string, error) {
 	base := filepath.Join(root, ".octogee-prelaunch-anchors")
 	if err := runtimerestore.AssertUserStorePath(root, base); err != nil {
-		return err
+		return "held-dir", err
 	}
 	entries, err := os.ReadDir(base)
 	if err != nil {
-		return err
+		return "held-dir", err
 	}
 	found := false
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return err
+			return "held-dir", err
 		}
 		if !entry.IsDir() || !prelaunchArchive.MatchString(entry.Name()) {
 			continue
@@ -468,15 +489,15 @@ func (h PostgresHandoff) verifyHeldAnchor(ctx context.Context, root string, expe
 		if _, err := os.Lstat(file); errors.Is(err, os.ErrNotExist) {
 			continue
 		} else if err != nil {
-			return err
+			return "held-dir", err
 		}
 		if err := h.verifyStandaloneAnchor(ctx, root, file, expected); err != nil {
-			return err
+			return "held-mismatch", err
 		}
 		found = true
 	}
 	if !found {
-		return errHandoff
+		return "held-missing", errHandoff
 	}
-	return nil
+	return "", nil
 }
