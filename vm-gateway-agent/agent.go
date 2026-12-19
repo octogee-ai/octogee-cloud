@@ -675,20 +675,36 @@ func RestoreHomeIfEmpty(ctx context.Context, deps *VmAgentDeps, bundle *GatewayV
 	return nil
 }
 
-func assertHomeClaimOwner(deps *VmAgentDeps, file string, claim UserClaimRecord) error {
+func sameClaimLease(existing *UserClaimRecord, claim UserClaimRecord) bool {
+	if existing == nil || existing.ClaimedAt <= 0 ||
+		existing.GatewayID != claim.GatewayID ||
+		existing.OwnerUID != claim.OwnerUID ||
+		existing.BuilderSlug != claim.BuilderSlug {
+		return false
+	}
+	if existing.LeaseID == nil || claim.LeaseID == nil || *claim.LeaseID == "" || *existing.LeaseID != *claim.LeaseID {
+		return false
+	}
+	if existing.Generation == nil || claim.Generation == nil || *claim.Generation < 1 || *existing.Generation != *claim.Generation {
+		return false
+	}
+	return true
+}
+
+func assertHomeClaimOwner(deps *VmAgentDeps, file string, claim UserClaimRecord) (*UserClaimRecord, error) {
 	raw, err := deps.Fs.ReadFile(file)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if raw == nil {
-		return nil
+		return nil, nil
 	}
 	existing := ParseUserClaimRecord([]byte(*raw))
 	if existing == nil {
-		return fmt.Errorf("[vm-agent] User claim %s in this home is malformed; refusing to start %s", file, claim.GatewayID)
+		return nil, fmt.Errorf("[vm-agent] User claim %s in this home is malformed; refusing to start %s", file, claim.GatewayID)
 	}
 	if existing.OwnerUID != claim.OwnerUID || existing.BuilderSlug != claim.BuilderSlug {
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"[vm-agent] this home is claimed by %s/%s on %s, not %s/%s; refusing to start %s",
 			existing.OwnerUID, existing.BuilderSlug, existing.GatewayID,
 			claim.OwnerUID, claim.BuilderSlug, claim.GatewayID,
@@ -697,7 +713,7 @@ func assertHomeClaimOwner(deps *VmAgentDeps, file string, claim UserClaimRecord)
 	if existing.GatewayID != claim.GatewayID {
 		deps.Log(fmt.Sprintf("[vm-agent] %s's home moves its claim from %s to %s", claim.BuilderSlug, existing.GatewayID, claim.GatewayID))
 	}
-	return nil
+	return existing, nil
 }
 
 func WriteBundleUserClaim(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) error {
@@ -723,8 +739,12 @@ func WriteBundleUserClaim(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) err
 	dir := hostPath + "/.openclaw"
 	file := dir + "/" + UserClaimFile
 	claim := UserClaimFromIdentity(bundle.GatewayID, *identity, deps.Now())
-	if err := assertHomeClaimOwner(deps, file, claim); err != nil {
+	existing, err := assertHomeClaimOwner(deps, file, claim)
+	if err != nil {
 		return err
+	}
+	if sameClaimLease(existing, claim) {
+		claim.ClaimedAt = existing.ClaimedAt
 	}
 	if err := deps.Fs.Mkdir(dir); err != nil {
 		return err

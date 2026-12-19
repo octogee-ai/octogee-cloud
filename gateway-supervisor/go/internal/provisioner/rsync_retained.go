@@ -191,6 +191,39 @@ func (m *MigrationHTTPState) retainedIdentity(ctx context.Context, owner *identi
 		live.LeaseID != nil && *live.LeaseID == *owner.LeaseID
 }
 
+// Legacy VM agent rollouts rewrote builder-claim.json with a newer ClaimedAt
+// while keeping the exact same active Builder lease and generation. Admit the
+// monotonic ClaimedAt advance only when the live broker confirms the lease.
+func (m *MigrationHTTPState) matchesRolledBuilderIncoming(ctx context.Context, state, old incomingReceipt) bool {
+	if m.Lifecycle == nil || !m.Lifecycle.Isolated || m.LookupEnv == nil || m.LookupEnv("GATEWAY_RUNTIME_KIND") != "gce-vm" {
+		return false
+	}
+	if state.Migration == "" || state.Migration != old.Migration ||
+		state.Gateway == "" || state.Gateway != old.Gateway ||
+		state.Pod == "" || state.Pod != old.Pod ||
+		state.Slug == "" || state.Slug != old.Slug ||
+		state.Owner == "" || state.Owner != old.Owner {
+		return false
+	}
+	if old.ClaimedAt <= 0 || state.ClaimedAt <= old.ClaimedAt {
+		return false
+	}
+	owner, err := m.freshClaim(state.Slug)
+	if err != nil || owner == nil || owner.OverlayAppliedAt == nil || owner.ClaimedAt != state.ClaimedAt ||
+		owner.OwnerUID != state.Owner || owner.GatewayID != state.Gateway || owner.BuilderSlug != state.Slug ||
+		owner.Generation == nil || *owner.Generation < 1 ||
+		owner.LeaseID == nil || *owner.LeaseID == "" || strings.HasPrefix(*owner.LeaseID, "operator-") {
+		return false
+	}
+	if state.Migration != fmt.Sprintf("mig-builder-activate-%s-g%d", state.Gateway, *owner.Generation) {
+		return false
+	}
+	if m.Lifecycle.Broker == nil || m.Lifecycle.Broker.Base == nil {
+		return false
+	}
+	return m.retainedIdentity(ctx, owner, old)
+}
+
 func (m *MigrationHTTPState) retainCheckout(ctx context.Context, s *rsyncImportSession, phase *string) (bool, error) {
 	if s.mode != "pre" || s.surge != nil || m.Lifecycle == nil || !m.Lifecycle.IsConfiguredUser(s.slug) {
 		return false, nil
@@ -220,8 +253,14 @@ func (m *MigrationHTTPState) retainCheckout(ctx context.Context, s *rsyncImportS
 		return false, err
 	}
 	var in incomingReceipt
-	if readReceipt(file, &in) != nil || !in.matches(expected) {
+	if readReceipt(file, &in) != nil {
 		return false, errRefuseStage
+	}
+	if !in.matches(expected) {
+		if !m.matchesRolledBuilderIncoming(ctx, expected, in) {
+			return false, errRefuseStage
+		}
+		in.ClaimedAt = expected.ClaimedAt
 	}
 	for _, parent := range []string{"customers", "git-metadata"} {
 		if _, ok := in.Trees[filepath.Join(parent, s.slug)]; ok {
@@ -285,7 +324,17 @@ func (m *MigrationHTTPState) bindRetained(ctx context.Context, tx *publication, 
 		return nil
 	}
 	expected, err := m.incomingScope(scope, &claim)
-	if err != nil || !in.matches(expected) || claim.roster.Migration.SourceGatewayID != in.Retained.Source || m.LookupEnv("GATEWAY_RUNTIME_KIND") != "gce-vm" {
+	if err != nil {
+		return errRefuseStage
+	}
+	rolledClaim := false
+	if !in.matches(expected) {
+		if !m.matchesRolledBuilderIncoming(ctx, expected, in) {
+			return errRefuseStage
+		}
+		rolledClaim = true
+	}
+	if claim.roster.Migration.SourceGatewayID != in.Retained.Source || m.LookupEnv("GATEWAY_RUNTIME_KIND") != "gce-vm" {
 		return errRefuseStage
 	}
 	proof := claim.operatorRebind
@@ -293,13 +342,17 @@ func (m *MigrationHTTPState) bindRetained(ctx context.Context, tx *publication, 
 		return errRefuseStage
 	}
 	owner, err := m.freshClaim(scope.slug)
-	first, ok := m.retainedActivation(owner, in, in.Retained.Source, proof)
+	checkIn := in
+	if rolledClaim && owner != nil {
+		checkIn.ClaimedAt = owner.ClaimedAt
+	}
+	first, ok := m.retainedActivation(owner, checkIn, in.Retained.Source, proof)
 	if err != nil || !ok || first != in.Retained.First || *owner.Generation != in.Retained.Generation {
 		return errRefuseStage
 	}
-	if proof != (operatorRebind{}) || first != (firstBuilderHome{}) {
+	if rolledClaim || proof != (operatorRebind{}) || first != (firstBuilderHome{}) {
 		rows, err := m.Lifecycle.Broker.Base.AssignmentRoster(ctx)
-		if err != nil || len(rows) != 0 || !m.retainedIdentity(ctx, owner, in) {
+		if err != nil || len(rows) != 0 || !m.retainedIdentity(ctx, owner, checkIn) {
 			return errRefuseStage
 		}
 	}

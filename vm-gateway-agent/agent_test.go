@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -1326,5 +1327,112 @@ func TestConvergeOnceCachesInstanceIdentityAndSkipsDeskBeforeForcedCheckpoint(t 
 	}
 	if got := len(h.callsBySuffix("/internal/fleet/configured-builder-bootstrap")); got != bootCallsBefore {
 		t.Fatalf("expected SyncUserDesk skipped before forced checkpoint, bootstrap calls went from %d to %d", bootCallsBefore, got)
+	}
+}
+
+func TestWriteBundleUserClaimPreservesClaimedAtAcrossSameLeaseRollout(t *testing.T) {
+	clock := newAtomicClock(1_000)
+	gen26 := int64(26)
+	b := homeBundleFixture()
+	b.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+		LeaseID:     "lease-26",
+		Generation:  &gen26,
+	}
+	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, clock, nil, nil, nil, "")
+	claimPath := "/srv/octogee/volumes/data/.openclaw/builder-claim.json"
+
+	if err := WriteBundleUserClaim(h.d, b); err != nil {
+		t.Fatal(err)
+	}
+	rec1 := ParseUserClaimRecord([]byte(h.afs.files[claimPath].content))
+	if rec1 == nil || rec1.ClaimedAt != 1_000 || rec1.OverlayAppliedAt != nil {
+		t.Fatalf("unexpected initial claim: %+v", rec1)
+	}
+
+	// Simulate gateway-boot marking overlayAppliedAt on the first container boot,
+	// then rolling to a new release bundle on the exact same lease & generation.
+	appliedAt := int64(1_200)
+	rec1.OverlayAppliedAt = &appliedAt
+	rawApplied, err := json.Marshal(rec1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.d.Fs.WriteFile(claimPath, string(rawApplied)+"\n", 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if persisted := ParseUserClaimRecord([]byte(h.afs.files[claimPath].content)); persisted == nil || persisted.OverlayAppliedAt == nil {
+		t.Fatalf("expected persisted overlayAppliedAt before rollout, got %+v", persisted)
+	}
+	clock.Set(5_000)
+	bRoll := homeBundleFixture()
+	bRoll.Version = "v-25"
+	bRoll.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+		LeaseID:     "lease-26",
+		Generation:  &gen26,
+	}
+	if err := WriteBundleUserClaim(h.d, bRoll); err != nil {
+		t.Fatal(err)
+	}
+	recRolled := ParseUserClaimRecord([]byte(h.afs.files[claimPath].content))
+	if recRolled == nil || recRolled.ClaimedAt != 1_000 || recRolled.OverlayAppliedAt != nil {
+		t.Fatalf("expected same-lease rollout to preserve ClaimedAt=1000 and reset OverlayAppliedAt=nil, got %+v", recRolled)
+	}
+
+	// A new generation must stamp a fresh ClaimedAt.
+	clock.Set(8_000)
+	gen27 := int64(27)
+	bNextGen := homeBundleFixture()
+	bNextGen.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+		LeaseID:     "lease-26",
+		Generation:  &gen27,
+	}
+	if err := WriteBundleUserClaim(h.d, bNextGen); err != nil {
+		t.Fatal(err)
+	}
+	recGen27 := ParseUserClaimRecord([]byte(h.afs.files[claimPath].content))
+	if recGen27 == nil || recGen27.ClaimedAt != 8_000 {
+		t.Fatalf("expected generation change to write ClaimedAt=8000, got %+v", recGen27)
+	}
+
+	// A new lease ID must also stamp a fresh ClaimedAt.
+	clock.Set(9_500)
+	bNextLease := homeBundleFixture()
+	bNextLease.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+		LeaseID:     "lease-27",
+		Generation:  &gen27,
+	}
+	if err := WriteBundleUserClaim(h.d, bNextLease); err != nil {
+		t.Fatal(err)
+	}
+	recLease27 := ParseUserClaimRecord([]byte(h.afs.files[claimPath].content))
+	if recLease27 == nil || recLease27.ClaimedAt != 9_500 {
+		t.Fatalf("expected lease change to write ClaimedAt=9500, got %+v", recLease27)
+	}
+
+	// Unleased legacy claims (nil/empty LeaseID or Generation) must stamp a fresh ClaimedAt.
+	clock.Set(11_000)
+	bLegacy1 := homeBundleFixture()
+	bLegacy1.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+	}
+	if err := WriteBundleUserClaim(h.d, bLegacy1); err != nil {
+		t.Fatal(err)
+	}
+	clock.Set(12_500)
+	if err := WriteBundleUserClaim(h.d, bLegacy1); err != nil {
+		t.Fatal(err)
+	}
+	recLegacy := ParseUserClaimRecord([]byte(h.afs.files[claimPath].content))
+	if recLegacy == nil || recLegacy.ClaimedAt != 12_500 {
+		t.Fatalf("expected unleased legacy claim to refresh ClaimedAt=12500, got %+v", recLegacy)
 	}
 }
