@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
 const DisklessActivationExcluded = "diskless activation destination writer was permanently excluded"
@@ -90,27 +91,96 @@ func (m PlacementMove) DisklessSource(ctx context.Context, tx *platformstate.Sto
 	return &row, nil
 }
 
+func (m PlacementMove) rolledBackLiveReturnForDiskless(prior *platformstate.OperationRecord) bool {
+	if prior == nil || prior.Status != "failed" || prior.RolledBack == nil || !*prior.RolledBack || !rearmableReturn(prior, m.UID, m.From) {
+		return false
+	}
+	priorTo := asString(prior.Input["toGatewayId"])
+	expected := map[string]any{"uid": m.UID, "userSlug": m.Slug, "fromGatewayId": m.From, "toGatewayId": priorTo, "source": leaseSource}
+	return priorTo != "" && priorTo != m.From && ptrStringValue(prior.GatewayID) == priorTo && reflect.DeepEqual(expected, prior.Input)
+}
+
+func (m PlacementMove) rearmFailedLiveReturnPatch(prior *platformstate.OperationRecord, durable map[string]any, rolledBack bool, archive string) map[string]any {
+	patch := map[string]any{
+		"status":         "pending",
+		"gatewayId":      m.To,
+		"input":          durable,
+		"steps":          []any{},
+		"completedAt":    platformstate.Clear,
+		"lastProgressAt": platformstate.Clear,
+		"nextAttemptAt":  platformstate.Clear,
+		"queuedAt":       platformstate.Clear,
+		"waitingOn":      platformstate.Clear,
+		"attempts":       platformstate.Clear,
+		"resumeCount":    platformstate.Clear,
+		"error":          platformstate.Clear,
+		"rolledBack":     platformstate.Clear,
+		"attemptHistory": platformstate.Clear,
+		"output":         platformstate.Clear,
+		"progress":       platformstate.Clear,
+		"stallPark":      platformstate.Clear,
+		"expireAt":       platformstate.Clear,
+	}
+	if rolledBack {
+		entry := map[string]any{
+			"attempt": 1, "startedAt": *prior.StartedAt, "completedAt": *prior.CompletedAt,
+			"steps": prior.Steps, "error": ptrStringValue(prior.Error), "classification": "rolled-back",
+			"archivedMigrationId": archive, "targetGatewayId": ptrStringValue(prior.GatewayID),
+		}
+		if prior.RetryRequestedAt != nil && ptrStringValue(prior.RetryRequestedBy) != "" {
+			entry["retryRequestedAt"], entry["retryRequestedBy"] = *prior.RetryRequestedAt, *prior.RetryRequestedBy
+		}
+		patch["attemptHistory"] = []any{entry}
+		patch["attempts"] = 1
+		for _, field := range []string{"startedAt", "firstStartedAt", "lastResumedAt", "schedulerHandoff", "schedulerHandoffReleased", "schedulerHandoffReleasedAt", "retryRequestedAt", "retryRequestedBy"} {
+			patch[field] = platformstate.Clear
+		}
+	}
+	return patch
+}
+
 func (m PlacementMove) enqueueDiskless(ctx context.Context, tx *platformstate.Store, src, dst *platformstate.GatewayRoot, u *platformstate.PlatformUserRecord, prior *platformstate.OperationRecord, input map[string]any, now int64, dry bool) (string, error) {
 	durable := maps.Clone(input)
 	durable["durableRecovery"] = true
+	preStartFailed := false
+	rolledBackFailed := false
 	if prior != nil {
 		deny := leaseConflict("existing return cannot switch recovery authority")
-		if prior.Kind != "migrate-user" || ptrStringValue(prior.CreatedBy) != placementActor || ptrStringValue(prior.Origin) != "automatic" || ptrStringValue(prior.GatewayID) != m.To || ptrStringValue(prior.InputUID) != m.UID || prior.CancellationRequestedAt != nil || prior.SupersededBy != nil {
+		if prior.Kind != "migrate-user" || ptrStringValue(prior.CreatedBy) != placementActor || ptrStringValue(prior.Origin) != "automatic" || ptrStringValue(prior.InputUID) != m.UID || prior.CancellationRequestedAt != nil || prior.SupersededBy != nil {
 			return "", deny
 		}
-		if reflect.DeepEqual(prior.Input, durable) {
+		if ptrStringValue(prior.GatewayID) == m.To && reflect.DeepEqual(prior.Input, durable) {
 			return "already-enqueued", nil
 		}
-		if !reflect.DeepEqual(prior.Input, input) || prior.Status != "pending" || prior.StartedAt != nil || prior.FirstStartedAt != nil || prior.LastResumedAt != nil || prior.LastProgressAt != nil || prior.CompletedAt != nil || prior.Error != nil || prior.StallPark != nil || prior.Attempts != nil && *prior.Attempts != 0 || len(prior.AttemptHistory)+len(prior.Progress)+len(prior.Steps)+len(prior.Output) > 0 || prior.SchedulerHandoff != nil || prior.CutoverCommittedAt != nil || prior.RestoreAttempt != nil || prior.UserMigrationV2 != nil || prior.SourceTransferExecution != nil || prior.SourceRuntimeRecovery != nil || prior.RetryRequestedAt != nil {
-			return "", deny
+		preStartFailed = reusablePreStartLiveReturn(prior, m, src, dst)
+		rolledBackFailed = !preStartFailed && m.rolledBackLiveReturnForDiskless(prior)
+		if !preStartFailed && !rolledBackFailed {
+			if ptrStringValue(prior.GatewayID) != m.To || !reflect.DeepEqual(prior.Input, input) || prior.Status != "pending" || prior.StartedAt != nil || prior.FirstStartedAt != nil || prior.LastResumedAt != nil || prior.LastProgressAt != nil || prior.CompletedAt != nil || prior.Error != nil || prior.StallPark != nil || prior.Attempts != nil && *prior.Attempts != 0 || len(prior.AttemptHistory)+len(prior.Progress)+len(prior.Steps)+len(prior.Output) > 0 || prior.SchedulerHandoff != nil || prior.CutoverCommittedAt != nil || prior.RestoreAttempt != nil || prior.UserMigrationV2 != nil || prior.SourceTransferExecution != nil || prior.SourceRuntimeRecovery != nil || prior.RetryRequestedAt != nil {
+				return "", deny
+			}
 		}
 	}
 	if _, err := m.DisklessSource(ctx, tx, src, dst, u, now); err != nil {
 		return "", err
 	}
+	if rolledBackFailed {
+		if err := migration.VerifyExcludedDisklessReturnRollback(ctx, tx, *src, prior, m.UID, m.Slug); err != nil {
+			return "", leaseConflict("existing return cannot switch recovery authority")
+		}
+	}
 	if prior != nil {
 		if dry {
 			return "rearmed", nil
+		}
+		if preStartFailed || rolledBackFailed {
+			archive := ""
+			if rolledBackFailed {
+				archive = fmt.Sprintf("rollback-%s-%d", m.ID, *prior.StartedAt)
+				if err := tx.MigrationTasks.ArchiveRolledBackReturn(ctx, m.UID, "mig-"+m.ID, archive, m.From); err != nil {
+					return "", err
+				}
+			}
+			return "rearmed", tx.Journal.PatchOperation(ctx, m.ID, m.rearmFailedLiveReturnPatch(prior, durable, rolledBackFailed, archive), &platformstate.OperationFence{Revision: prior.Revision, Statuses: []string{"failed"}, HasStartedAt: true, StartedAt: prior.StartedAt})
 		}
 		return "rearmed", tx.Journal.PatchOperation(ctx, m.ID, map[string]any{"input": durable}, &platformstate.OperationFence{Revision: prior.Revision, Statuses: []string{"pending"}, HasStartedAt: true})
 	}

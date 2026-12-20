@@ -41,8 +41,8 @@ func attemptHistoryNeverRanSteps(history []any) bool {
 	return true
 }
 
-func reusablePreStartFailedReturn(prior *platformstate.OperationRecord, m PlacementMove, source, target *platformstate.GatewayRoot) bool {
-	if prior == nil || m.Source != leaseSource || m.DurableRecovery || m.Drain || source == nil || target == nil || source.GatewayClass != "isolated" || target.GatewayClass != "shared" {
+func reusablePreStartLiveReturn(prior *platformstate.OperationRecord, m PlacementMove, source, target *platformstate.GatewayRoot) bool {
+	if prior == nil || m.Source != leaseSource || m.Drain || source == nil || target == nil || source.GatewayClass != "isolated" || target.GatewayClass != "shared" {
 		return false
 	}
 	priorTo := asString(prior.Input["toGatewayId"])
@@ -70,6 +70,10 @@ func reusablePreStartFailedReturn(prior *platformstate.OperationRecord, m Placem
 		prior.SourceRecoverySupersededBy == nil && prior.SourceRecoveryRequestedAt == nil && prior.SourceRecoveryRequestedBy == nil &&
 		len(prior.NativeReturnSourceRecoveryReceipts) == 0 &&
 		prior.ForceDrainRequest == nil
+}
+
+func reusablePreStartFailedReturn(prior *platformstate.OperationRecord, m PlacementMove, source, target *platformstate.GatewayRoot) bool {
+	return !m.DurableRecovery && reusablePreStartLiveReturn(prior, m, source, target)
 }
 
 func SharedDrainMove(a platformstate.GatewayAssignment, to string, limit int64) PlacementMove {
