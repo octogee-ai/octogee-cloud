@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -31,11 +32,12 @@ func beginCreate(dir string, data []byte) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("cannot reserve workload, check for unresolved create: %w", err)
 	}
-	defer f.Close()
-	if err := json.NewEncoder(f).Encode(pending{workspace, item.Labels[sandboxKey]}); err != nil {
-		return "", err
+	err = json.NewEncoder(f).Encode(pending{workspace, item.Labels[sandboxKey]})
+	if err == nil {
+		err = f.Sync()
 	}
-	if err := f.Sync(); err != nil {
+	// Some filesystems report a delayed write failure on close.
+	if err := errors.Join(err, f.Close()); err != nil {
 		return "", err
 	}
 	parent, err := os.Open(dir)
