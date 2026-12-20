@@ -519,24 +519,16 @@ func BlobSyncForSlug(ctx context.Context, customersDir, slug string, store BlobS
 	})
 }
 
-func BlobSyncAll(ctx context.Context, customersDir string, storeForSlug func(string) BlobStore, strict bool, logFn func(string)) error {
+func syncBlobSlugs(ctx context.Context, customersDir string, slugs []string, storeForSlug func(string) BlobStore, strict bool, logFn func(string)) error {
 	if logFn == nil {
 		logFn = func(string) {}
 	}
-	entries, err := os.ReadDir(customersDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
 	var failures []string
-	for _, entry := range entries {
-		info, sErr := os.Stat(filepath.Join(customersDir, entry.Name()))
-		if sErr != nil || !info.IsDir() {
+	for _, slug := range slugs {
+		info, sErr := os.Lstat(filepath.Join(customersDir, slug))
+		if sErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			continue
 		}
-		slug := entry.Name()
 		if err := BlobSyncForSlug(ctx, customersDir, slug, storeForSlug(slug), strict, logFn); err != nil {
 			logFn(fmt.Sprintf("⚠ [blob-sync] %s: %v", slug, err))
 			failures = append(failures, fmt.Sprintf("%s: %v", slug, err))
@@ -546,6 +538,21 @@ func BlobSyncAll(ctx context.Context, customersDir string, storeForSlug func(str
 		return fmt.Errorf("[blob-sync] durable flush failed: %s", strings.Join(failures, "; "))
 	}
 	return nil
+}
+
+func BlobSyncAll(ctx context.Context, customersDir string, storeForSlug func(string) BlobStore, strict bool, logFn func(string)) error {
+	entries, err := os.ReadDir(customersDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	slugs := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		slugs = append(slugs, entry.Name())
+	}
+	return syncBlobSlugs(ctx, customersDir, slugs, storeForSlug, strict, logFn)
 }
 
 func runDownloads(ctx context.Context, slug, blobsDir string, queue []DownloadAction, store BlobStore, logFn func(string)) (int, []string) {

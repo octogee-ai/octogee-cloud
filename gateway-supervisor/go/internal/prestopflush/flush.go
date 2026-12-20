@@ -200,9 +200,29 @@ func RunFullFlush(ctx context.Context, opts FullFlushOptions) (fleetbroker.PreSt
 	if sessionReader == nil {
 		sessionReader = NodeSessionReader{LookupEnv: lookup}
 	}
+	var (
+		sharedSlugsOnce sync.Once
+		sharedSlugs     []string
+		sharedSlugsErr  error
+	)
+	loadSharedSlugs := func(c context.Context) ([]string, error) {
+		sharedSlugsOnce.Do(func() {
+			sharedSlugs, sharedSlugsErr = broker.ProvisionedUserSlugs(c)
+		})
+		return sharedSlugs, sharedSlugsErr
+	}
 	quiesceFn := func(c context.Context) error {
-		slugs := []string{cfg.BuilderSlug}
-		if cfg.BuilderSlug == "" {
+		var slugs []string
+		switch {
+		case cfg.BuilderSlug != "":
+			slugs = []string{cfg.BuilderSlug}
+		case cfg.GatewayClass == "shared":
+			var err error
+			slugs, err = loadSharedSlugs(c)
+			if err != nil {
+				return err
+			}
+		default:
 			slugs = ListOnDiskUserSlugs(openclawDir)
 		}
 		return QuiesceUsers(c, slugs, QuiesceOptions{
@@ -229,7 +249,7 @@ func RunFullFlush(ctx context.Context, opts FullFlushOptions) (fleetbroker.PreSt
 			return FlushUserFiles(c, openclawDir, cfg.BuilderSlug, pFn, opts.SyncPath)
 		}
 		if cfg.GatewayClass == "shared" {
-			slugs, err := broker.ProvisionedUserSlugs(c)
+			slugs, err := loadSharedSlugs(c)
 			if err != nil {
 				return err
 			}
@@ -251,10 +271,18 @@ func RunFullFlush(ctx context.Context, opts FullFlushOptions) (fleetbroker.PreSt
 	}
 	customersDir := filepath.Join(openclawDir, "customers")
 	syncBlobsFn := func(c context.Context) error {
-		if cfg.BuilderSlug != "" {
+		switch {
+		case cfg.BuilderSlug != "":
 			return BlobSyncForSlug(c, customersDir, cfg.BuilderSlug, storeForSlug(cfg.BuilderSlug), true, logFn)
+		case cfg.GatewayClass == "shared":
+			slugs, err := loadSharedSlugs(c)
+			if err != nil {
+				return err
+			}
+			return syncBlobSlugs(c, customersDir, slugs, storeForSlug, true, logFn)
+		default:
+			return BlobSyncAll(c, customersDir, storeForSlug, true, logFn)
 		}
-		return BlobSyncAll(c, customersDir, storeForSlug, true, logFn)
 	}
 
 	var syncSysCfgFn func(context.Context) (string, error)
