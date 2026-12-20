@@ -358,6 +358,24 @@ class OpenShellSystemdAndWrapperTests(unittest.TestCase):
             if 'systemctl enable' in line:
                 self.assertNotIn('octo-openshell-gateway.service', line)
 
+    def test_quota_executable_mode_is_restored_after_overlay_copy(self):
+        # The image copy discards the helper's execute bits. Exercise the
+        # actual chmod arguments against a non-executable fixture.
+        helper = '/usr/local/bin/octo-openshell-quota'
+        customize = CUSTOMIZE.read_text()
+        after_copy = customize.split('cp -R --no-preserve=all "$HERE/rootfs/." /', 1)[1]
+        permissions = after_copy.split('\ninstall_openshell\n', 1)[0]
+        commands = [line.split() for line in permissions.splitlines()
+                    if line.startswith('chmod ') and helper in line.split()]
+        self.assertEqual(len(commands), 1)
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory) / Path(helper).name
+            fixture.write_text('#!/bin/sh\nexit 0\n')
+            fixture.chmod(0o644)
+            subprocess.run([*commands[0][:2], str(fixture)], check=True)
+            self.assertEqual(stat.S_IMODE(fixture.stat().st_mode), 0o755)
+            subprocess.run([str(fixture)], check=True)
+
     def test_quota_admission(self):
         subprocess.run(['go', 'test', '.'], cwd=HERE / 'openshell-quota', check=True,
                        env={**os.environ, 'GOWORK': 'off'}, timeout=180)
