@@ -1713,6 +1713,49 @@ ALTER TABLE user_subscription_links ADD CONSTRAINT user_subscription_links_provi
   CHECK (provider IN ('openai', 'anthropic', 'google'));
 `;
 
+const PRUNE_ERASED_TRANSFER_ORPHANS = String.raw`
+DELETE FROM migration_transfer_tasks t
+WHERE t.status IN ('succeeded', 'failed')
+  AND (
+    (
+      t.migration_id LIKE 'mig-%'
+      AND (
+        NOT EXISTS (
+          SELECT 1 FROM operations o
+          WHERE o.id = substr(t.migration_id, 5)
+        )
+        OR EXISTS (
+          SELECT 1 FROM operations o
+          WHERE o.id = substr(t.migration_id, 5)
+            AND o.started_at > t.started_at
+            AND NOT EXISTS (
+              SELECT 1 FROM gateways g
+              WHERE g.gateway_id = t.target_gateway_id
+                AND g.created_at <= t.started_at
+            )
+        )
+      )
+    )
+    OR (
+      t.migration_id LIKE 'rollback-%'
+      AND NOT EXISTS (
+        SELECT 1 FROM operations o
+        WHERE o.id = substring(t.migration_id FROM '^rollback-(.+)-[0-9]+$')
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM users u
+        WHERE u.slug = t.slug
+      )
+    )
+  );
+
+DELETE FROM schedule_transfers st
+WHERE NOT EXISTS (
+  SELECT 1 FROM users u
+  WHERE u.uid = st.uid
+);
+`;
+
 export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 1, name: "core-schema", sql: CORE_SCHEMA },
   { version: 2, name: "change-feed", sql: CHANGE_FEED },
@@ -1751,4 +1794,5 @@ export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 35, name: "encrypted-personal-token", sql: ENCRYPTED_PERSONAL_TOKEN },
   { version: 36, name: "agent-store-shard-id", sql: AGENT_STORE_SHARD_ID },
   { version: 37, name: "google-subscription-provider", sql: GOOGLE_SUBSCRIPTION_PROVIDER },
+  { version: 38, name: "prune-erased-transfer-orphans", sql: PRUNE_ERASED_TRANSFER_ORPHANS },
 ];
