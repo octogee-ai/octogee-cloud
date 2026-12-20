@@ -339,6 +339,54 @@ once the workflow qualifies it.
 
 ## Current Gateway overlay
 
+### December 19 (PM) refresh
+
+The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261219-pm)
+ends at `19b1b0318cddf25e5d8dff6a4911d42293b5855e`. We froze OpenClaw 2026.12.15 at
+[`9194f9a749e49a26fb5f39f00759ff9dd99a419a`](https://github.com/openclaw/openclaw/commit/9194f9a749e49a26fb5f39f00759ff9dd99a419a),
+202 commits past the previous `93936b4ee29` base. Upstream CI runs for that tip
+were skipped (Security Review, ClawSweeper Dispatch, Maintainer Command Reactions);
+Octogee qualified the frozen tip independently below.
+
+`git range-diff` dropped `37c89329143` (`fix: keep the database writer free while
+subagent admission waits (#201462)`) because its contents are already upstream.
+All 16 remaining retained patches stayed, plus:
+
+- `2832d5db900` (`perf(plugins): cache per-workspace metadata inputs on miss`,
+  cherry-picked from `d81d7d4852f`) so adding or removing a single agent workspace
+  stops rescanning unchanged workspaces during config hot reloads.
+- `19b1b0318cd` (`fix(cron): restore validateCronGetParams import after rebase`).
+
+No other upstream PRs in `93936b4ee29..9194f9a749e` superseded retained patches.
+
+Under Node `v26.12.1` (pinned `pnpm@12.15.0`), `scripts/generate-postgres-schema.mts
+--target canonical --verify` passed. (`ci/check-gateway-catalogs.mjs` reported
+stale catalog diffs under Node `v24.22.2` because it does not pass
+`historicalCatalogs`.) Full `pnpm build package` succeeded, `dist/build-info.json`
+matched `19b1b0318cddf25e5d8dff6a4911d42293b5855e`,
+`src/gateway/server-reload-hot.superseded-tail.test.ts` passed (`17/17`),
+`src/plugins/plugin-registry-snapshot.test.ts` passed (`39/39`), and
+`scripts/check-openclaw-package-tarball.mjs` passed. Only `sourceSha` (and the
+`package.json` hash in `provenance.json`) changed in `gateway/openclaw-plugin-types/`.
+
+Both packages and their [prerelease copies](https://github.com/ceckert/openclaw/releases/tag/gateway-19b1b0318cdd-20261220)
+passed SHA-256 verification.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-e5c7a6fd.tgz` | `1797740689376635` | `e5c7a6fdbb17be122d50bcce4c59b6efdd5276f75115762ad6ce1040ad4f7e24` |
+| `openclaw-mattermost-27e464ce.tgz` | `1797740629037729` | `27e464ce966d9a2fc3dfc04b4d87bc35b064de1bc45c36ab429314efd3e37ef2` |
+
+[Installer](https://console.cloud.google.com/cloud-build/builds;region=us-central1/5e3f40e0-147d-4438-84d6-ad8675ba53a9?project=octogee)
+passed on the first attempt. The first
+[PostgreSQL 16](https://console.cloud.google.com/cloud-build/builds;region=us-central1/be64a204-fedc-4d26-abf8-bc88dcee0146?project=octogee)
+attempt qualified both routine catalogs with `definitionsUnchanged=true` and
+passed `builder-memory-native.spec.ts`, but failed `openclaw-state-pin-roll.spec.ts`
+because it was invoked with `--previous-sha=111403c4efc` instead of the oldest
+retained pin (`e9c9cd30ff6d`). The resubmitted
+[PostgreSQL 16](https://console.cloud.google.com/cloud-build/builds;region=us-central1/03c32295-d710-4d86-af26-1dd741f682d3?project=octogee)
+build from `e9c9cd30` (`openclaw-fork-ff0f8c62.tgz#1794261747834210`) passed.
+
 ### December 19 refresh
 
 The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261219)

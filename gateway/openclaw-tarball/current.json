@@ -1,10 +1,10 @@
 {
   "upstreamRef": "main",
-  "sourceSha": "111403c4efc03bab383468d2985fdf1c65ecdc2b",
-  "openclawObject": "openclaw-fork-d3635512.tgz",
-  "mattermostObject": "openclaw-mattermost-87fd7770.tgz",
-  "openclawSha256": "d36355126b0afaf46cfb1962f962187c51138daa6bbc63f839031ad688c113ac",
-  "mattermostSha256": "87fd7770840d395846358d194d348193dd89cb17607cacfafe85d68045abd2fd",
+  "sourceSha": "19b1b0318cddf25e5d8dff6a4911d42293b5855e",
+  "openclawObject": "openclaw-fork-e5c7a6fd.tgz",
+  "mattermostObject": "openclaw-mattermost-27e464ce.tgz",
+  "openclawSha256": "e5c7a6fdbb17be122d50bcce4c59b6efdd5276f75115762ad6ce1040ad4f7e24",
+  "mattermostSha256": "27e464ce966d9a2fc3dfc04b4d87bc35b064de1bc45c36ab429314efd3e37ef2",
   "releaseRepository": "ceckert/openclaw",
-  "releaseTag": "gateway-111403c4efc0-20261219"
+  "releaseTag": "gateway-19b1b0318cdd-20261220"
 }
