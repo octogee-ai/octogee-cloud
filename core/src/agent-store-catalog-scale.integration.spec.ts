@@ -70,6 +70,14 @@ async function createRolesBatch(admin: pg.Client, roles: readonly string[], opti
   }
 }
 
+async function grantRolesToCurrentUser(admin: pg.Client, roles: readonly string[]): Promise<void> {
+  for (let i = 0; i < roles.length; i += 100) {
+    const chunk = roles.slice(i, i + 100);
+    const body = chunk.map((r) => `GRANT ${pg.escapeIdentifier(r)} TO CURRENT_USER WITH INHERIT TRUE, SET TRUE;`).join(" ");
+    await admin.query(`DO $$ BEGIN ${body} END $$;`);
+  }
+}
+
 async function explainAnalyze(admin: pg.Client, sql: string, params: unknown[] = []): Promise<{ text: string; execMs: number }> {
   const res = await admin.query<{ "QUERY PLAN": Array<{ "Execution Time": number }> }>(
     `EXPLAIN (ANALYZE, FORMAT JSON) ${sql}`,
@@ -138,6 +146,7 @@ describe.skipIf(!dsn)("agent-store catalog SQL scale and semantics", () => {
     await admin.query(`CREATE ROLE ${pg.escapeIdentifier(negLogin)} LOGIN`);
     await admin.query(`CREATE ROLE ${pg.escapeIdentifier(targetLogin)} LOGIN`);
     await admin.query(`GRANT ${pg.escapeIdentifier(owner)} TO ${pg.escapeIdentifier(targetLogin)} WITH INHERIT TRUE, SET TRUE`);
+    await admin.query(`GRANT ${pg.escapeIdentifier(sourceSlot)} TO CURRENT_USER WITH INHERIT TRUE, SET TRUE`);
 
     const qs = pg.escapeIdentifier(schema);
     await admin.query(`CREATE SCHEMA ${qs} AUTHORIZATION ${pg.escapeIdentifier(sourceSlot)}`);
@@ -233,6 +242,7 @@ describe.skipIf(!dsn)("agent-store catalog SQL scale and semantics", () => {
     }
     createdRoles.push(aliceOwner, cleanOwner, ...sharedRoles);
     await createRolesBatch(admin, [aliceOwner, cleanOwner, ...sharedRoles], "NOLOGIN");
+    await grantRolesToCurrentUser(admin, [aliceOwner, ...sharedRoles]);
 
     const aliceSharedSchema = `${prefix}_alice_shared`;
     const aliceBuilderSchema = `${prefix}_alice_builder`;

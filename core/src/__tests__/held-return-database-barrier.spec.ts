@@ -63,7 +63,7 @@ describe("heldSharedDatabaseBarrier", () => {
       { name: "agent_bob", oid: "402" },
       { name: "state_shared_a", oid: "403" },
     ));
-    on("FROM pg_roles r WHERE r.rolcanlogin", rows({ oid: "10", name: "fixture_admin", administrator: true }));
+    on("pg_write_all_data", rows({ oid: "10", name: "fixture_admin", administrator: true }));
     on("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datid=$1", rows({ busy: false }));
 
     const acquireLocks = vi.fn(async () => {});
@@ -102,7 +102,7 @@ describe("heldSharedDatabaseBarrier", () => {
       }
       return rows();
     });
-    on("FROM pg_roles r WHERE r.rolcanlogin", rows({ oid: "10", name: "fixture_admin", administrator: true }));
+    on("pg_write_all_data", rows({ oid: "10", name: "fixture_admin", administrator: true }));
     on("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datid=$1", rows({ busy: false }));
 
     const acquireLocks = vi.fn(async () => {});
@@ -154,7 +154,7 @@ describe("heldReturnDatabaseBarrier", () => {
     const uid = "uid-alice";
     on("SELECT s.oid::text AS \"roleOid\"", rows({ roleOid: "100", ownerOid: "200", databaseOid: "300", limit: 16 }));
     on("SELECT nspname AS name,oid::text FROM pg_namespace", rows({ name: "agent_alice", oid: "401" }));
-    on("FROM pg_roles r WHERE r.rolcanlogin", rows({ oid: "10", name: "fixture_admin", administrator: true }));
+    on("pg_write_all_data", rows({ oid: "10", name: "fixture_admin", administrator: true }));
 
     const acquireLocks = vi.fn(async () => {});
     const barrier = heldReturnDatabaseBarrier(ADMIN_DSN, roleFor, acquireLocks);
