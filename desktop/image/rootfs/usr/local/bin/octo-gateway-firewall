@@ -45,11 +45,25 @@ if ! validate_ipv4_cidr "$CLUSTER_POD_CIDR"; then
   exit 1
 fi
 
-ufw default deny incoming
-for port in 3001 3003 30873; do
-  ufw allow proto tcp from "$CLUSTER_POD_CIDR" to any port "$port"
-done
-ufw --force enable
+# OpenShell and the registration agent both call us during boot. Reloading
+# an already configured UFW can flush the Docker rules between those calls.
+# Always reconcile DOCKER-USER below, even if UFW needs no changes.
+gateway_ufw_ready() {
+  LC_ALL=C ufw status verbose | awk -v cidr="$CLUSTER_POD_CIDR" '
+    $0 == "Status: active" { active = 1 }
+    index($0, "Default: deny (incoming),") == 1 { deny = 1 }
+    NF == 4 && $2 == "ALLOW" && $3 == "IN" && $4 == cidr { allow[$1] = 1 }
+    END { exit !(active && deny && allow["3001/tcp"] && allow["3003/tcp"] && allow["30873/tcp"]) }
+  '
+}
+
+if ! gateway_ufw_ready; then
+  ufw default deny incoming
+  for port in 3001 3003 30873; do
+    ufw allow proto tcp from "$CLUSTER_POD_CIDR" to any port "$port"
+  done
+  ufw --force enable
+fi
 
 ensure_docker_user_chain() {
   iptables -w -N "$DOCKER_USER_CHAIN" 2>/dev/null || iptables -w -L "$DOCKER_USER_CHAIN" -n >/dev/null
@@ -163,3 +177,8 @@ install_docker_user_rules() {
 }
 
 install_docker_user_rules
+read_docker_user_rules
+docker_user_rules_converged || {
+  echo "octo-gateway-firewall: required DOCKER-USER rules did not converge" >&2
+  exit 1
+}
