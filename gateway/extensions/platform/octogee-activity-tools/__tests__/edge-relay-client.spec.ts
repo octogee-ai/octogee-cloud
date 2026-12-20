@@ -232,12 +232,23 @@ describe("gateway-edge relay client", () => {
       `${EDGE_URL}${VOICE_EVENT_RELAY_PATH}`,
       `${EDGE_URL}${VOICE_EVENT_RELAY_PATH}`,
     ]);
+    expect(fetchMock.mock.calls[0]?.[1]?.keepalive).toBe(false);
+    expect(fetchMock.mock.calls[1]?.[1]).not.toHaveProperty("keepalive");
     expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
       schemaVersion: 1,
       agentId: "mom-coach",
       kind: "ready",
       ts: 10,
     });
+  });
+
+  it("reports a failed heartbeat without retrying it", async () => {
+    const reset = new Error("ECONNRESET");
+    const fetchMock = vi.fn().mockRejectedValue(reset);
+    const client = createEdgeRelayClient({ gatewayToken: "token", fetchImpl: fetchMock as unknown as typeof fetch, env: EDGE_ENV });
+
+    await expect(client.heartbeat("mom-coach", 10)).rejects.toBe(reset);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("reports whether a Talk session is listening from the relay acknowledgement", async () => {
