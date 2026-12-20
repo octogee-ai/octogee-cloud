@@ -45,35 +45,44 @@ const viewsSQL = `SELECT 'view' AS kind, c.relname, c.relname AS name,
             AND d.refobjsubid = 0 AND d.deptype IN ('i', 'n')))`
 
 const readOnlyRebuildGranteesSQL = `
-    WITH namespace AS (SELECT oid, nspowner, nspacl FROM pg_catalog.pg_namespace WHERE nspname = $1),
-    relations AS (SELECT oid, relkind, relacl FROM pg_catalog.pg_class WHERE relnamespace = (SELECT oid FROM namespace)),
-    grantees AS (
-      SELECT DISTINCT a.grantee AS oid
+    WITH namespace AS (
+      SELECT oid, nspowner, nspacl
+      FROM pg_catalog.pg_namespace
+      WHERE nspname = $1
+    ),
+    relations AS (
+      SELECT oid, relkind, relacl
+      FROM pg_catalog.pg_class
+      WHERE relnamespace = (SELECT oid FROM namespace)
+    ),
+    acl_entries AS (
+      SELECT a.grantee AS oid, true AS from_object,
+        (a.privilege_type <> 'USAGE' OR a.is_grantable) AS bad
       FROM namespace n, LATERAL pg_catalog.aclexplode(n.nspacl) a
-      UNION
-      SELECT DISTINCT a.grantee AS oid
+      WHERE n.nspacl IS NOT NULL
+      UNION ALL
+      SELECT a.grantee AS oid, true AS from_object,
+        (c.relkind NOT IN ('r', 'p', 'v') OR a.privilege_type <> 'SELECT' OR a.is_grantable) AS bad
       FROM relations c, LATERAL pg_catalog.aclexplode(c.relacl) a
+      WHERE c.relacl IS NOT NULL
+      UNION ALL
+      SELECT a.grantee AS oid, false AS from_object, true AS bad
+      FROM relations c
+      JOIN pg_catalog.pg_attribute col ON col.attrelid = c.oid,
+      LATERAL pg_catalog.aclexplode(col.attacl) a
+      WHERE col.attacl IS NOT NULL
+    ),
+    grantee_summary AS (
+      SELECT oid
+      FROM acl_entries
+      GROUP BY oid
+      HAVING bool_or(from_object) AND NOT bool_or(bad)
     )
     SELECT r.rolname
     FROM namespace n
-    JOIN grantees g ON g.oid <> n.nspowner
+    JOIN grantee_summary g ON g.oid <> n.nspowner
     JOIN pg_catalog.pg_roles r ON r.oid = g.oid
       AND NOT r.rolcanlogin AND r.rolname ~ '^octogee_(shared|builder)_[0-9a-f]{24}$'
-    WHERE NOT EXISTS (
-        SELECT 1 FROM LATERAL pg_catalog.aclexplode(n.nspacl) a
-        WHERE a.grantee = r.oid AND (a.privilege_type <> 'USAGE' OR a.is_grantable)
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM relations c, LATERAL pg_catalog.aclexplode(c.relacl) a
-        WHERE a.grantee = r.oid
-          AND (c.relkind NOT IN ('r', 'p', 'v') OR a.privilege_type <> 'SELECT' OR a.is_grantable)
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM relations c
-        JOIN pg_catalog.pg_attribute col ON col.attrelid = c.oid,
-        LATERAL pg_catalog.aclexplode(col.attacl) a
-        WHERE a.grantee = r.oid
-      )
     ORDER BY r.rolname`
 
 const unsafeObjectsSQL = `
@@ -105,13 +114,39 @@ const relationsSQL = `SELECT c.oid, c.relname, c.relkind::text, s.seqcache FROM 
 
 const routineCostsSQL = `SELECT p.oid::regprocedure::text AS signature, p.procost FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = $1 AND p.prokind = 'f' ORDER BY p.oid`
 
-const eraseCandidatesSQL = `SELECT n.nspname, n.oid::text AS oid, r.rolname FROM pg_catalog.pg_namespace n
-    JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
-    WHERE r.rolname = $1
-      OR (r.rolname ~ '^octogee_shared_[0-9a-f]{24}$' AND NOT r.rolcanlogin)
-      OR ((r.rolname LIKE 'octogee_gateway_%' OR r.rolname LIKE 'octogee_unclaimed_%')
-        AND r.oid IN (SELECT m.member FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles parent ON parent.oid = m.roleid WHERE parent.rolname = $1))
-    ORDER BY n.nspname`
+const eraseCandidatesSQL = `
+    WITH candidates AS (
+      SELECT n.oid, n.nspname, r.rolname
+      FROM pg_catalog.pg_namespace n
+      JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
+      WHERE r.rolname = $1
+        OR (r.rolname ~ '^octogee_shared_[0-9a-f]{24}$' AND NOT r.rolcanlogin)
+        OR ((r.rolname LIKE 'octogee_gateway_%' OR r.rolname LIKE 'octogee_unclaimed_%')
+          AND r.oid IN (SELECT m.member FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles parent ON parent.oid = m.roleid WHERE parent.rolname = $1))
+    ),
+    meta_classes AS (
+      SELECT c.relnamespace,
+        count(*) = 2 AND bool_and(c.relkind = 'r' AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity) AS meta_safe,
+        count(*) FILTER (WHERE c.relname = 'schema_meta') = 1 AS has_schema_meta,
+        bool_or(EXISTS (
+          SELECT 1 FROM pg_catalog.pg_attribute a
+          WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+            AND ((c.relname = 'schema_meta' AND a.attname IN ('meta_key', 'role', 'agent_id'))
+              OR (c.relname = 'openclaw_schema_meta' AND a.attname IN ('store', 'store_id')))
+            AND a.atttypid <> 'pg_catalog.text'::regtype
+        )) AS bad_meta_type
+      FROM pg_catalog.pg_class c
+      JOIN candidates cand ON cand.oid = c.relnamespace
+      WHERE c.relname IN ('schema_meta', 'openclaw_schema_meta')
+      GROUP BY c.relnamespace
+    )
+    SELECT cand.nspname, cand.oid::text AS oid, cand.rolname,
+      coalesce(mc.meta_safe, false) AS meta_safe,
+      coalesce(mc.has_schema_meta, false) AS has_schema_meta,
+      coalesce(mc.bad_meta_type, false) AS bad_meta_type
+    FROM candidates cand
+    LEFT JOIN meta_classes mc ON mc.relnamespace = cand.oid
+    ORDER BY cand.nspname`
 
 const eraseDependenciesSQL = `WITH RECURSIVE removed(classid, objid, objsubid) AS (
       SELECT 'pg_catalog.pg_namespace'::regclass::oid, $1::text::oid, 0
