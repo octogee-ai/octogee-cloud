@@ -57,6 +57,24 @@ func untouchedEnvironmentPrewarm(op platformstate.OperationRecord) bool {
 
 var errGuestReportOverdue = fmt.Errorf("retained guest or operation authority changed: resumed guest published no boot recovery within %s", guestResumeReportBound)
 
+func validateCustomerPrewarmLease(l map[string]any, gatewayID, sourceGatewayID string, alloc platformstate.GatewayAllocation) string {
+	switch l["status"] {
+	case "parked":
+		matchesAlloc := l["targetGatewayId"] == gatewayID && number(l["generation"]) == int64(alloc.Generation) && l["leaseId"] == alloc.LeaseID
+		newerTargetless := l["targetGatewayId"] == nil && l["pendingDemand"] == nil && number(l["generation"]) > int64(alloc.Generation) && textField(l, "leaseId") != "" && !strings.HasPrefix(alloc.LeaseID, "operator-")
+		if !matchesAlloc && !newerTargetless {
+			return "parked activation lease does not match the allocation"
+		}
+	case "requested":
+		if number(l["generation"]) <= int64(alloc.Generation) || l["targetGatewayId"] != nil || l["sourceGatewayId"] != sourceGatewayID {
+			return "requested activation lease does not follow the allocation"
+		}
+	default:
+		return fmt.Sprintf("activation lease status is %v", l["status"])
+	}
+	return ""
+}
+
 func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, now int64) (parkedGuest, error) {
 	var s parkedGuest
 	id, uid := textField(op.Input, "gatewayId"), textField(op.Input, "uid")
@@ -130,21 +148,8 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 		case op.Input["fromGatewayId"] != owner.Gateway.GatewayID:
 			return s, refuse("operator move source changed")
 		}
-	} else {
-		switch l["status"] {
-		case "parked":
-			matchesAlloc := l["targetGatewayId"] == id && number(l["generation"]) == int64(root.Allocation.Generation) && l["leaseId"] == root.Allocation.LeaseID
-			newerTargetless := l["targetGatewayId"] == nil && l["pendingDemand"] == nil && number(l["generation"]) > int64(root.Allocation.Generation) && textField(l, "leaseId") != "" && !strings.HasPrefix(root.Allocation.LeaseID, "operator-")
-			if !matchesAlloc && !newerTargetless {
-				return s, refuse("parked activation lease does not match the allocation")
-			}
-		case "requested":
-			if number(l["generation"]) <= int64(root.Allocation.Generation) || l["targetGatewayId"] != nil || l["sourceGatewayId"] != owner.Gateway.GatewayID {
-				return s, refuse("requested activation lease does not follow the allocation")
-			}
-		default:
-			return s, refuse(fmt.Sprintf("activation lease status is %v", l["status"]))
-		}
+	} else if reason := validateCustomerPrewarmLease(l, id, owner.Gateway.GatewayID, *root.Allocation); reason != "" {
+		return s, refuse(reason)
 	}
 	source, err := tx.Gateways.GetRoot(ctx, owner.Gateway.GatewayID)
 	if err != nil {
