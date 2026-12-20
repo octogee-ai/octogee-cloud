@@ -193,7 +193,7 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 			_, err = m.checkBuilder(r.Context(), p.transferScope, claim, true)
 		}
 		if err != nil || !m.Lifecycle.Isolated && !m.targetTransferAllowed(r.Context(), p.transferScope, claim) {
-			m.syncFailure("prepare", errRefuseStage)
+			m.syncPrepareFailure(err)
 			busyImport(w)
 			return
 		}

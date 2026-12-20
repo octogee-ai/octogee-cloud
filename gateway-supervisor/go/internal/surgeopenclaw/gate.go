@@ -127,6 +127,7 @@ func restartedState(state GateState, readinessReleased bool) GateState {
 		if readinessReleased && state.Role == "normal" {
 			state.Mode = "permitted"
 			state.Phase = "starting"
+			state.PrelaunchPreparing = false
 			return state
 		}
 		state.Phase = "held"
@@ -251,6 +252,10 @@ func (g *Gate) Ensure(podUID string, readinessReleased bool) (GateState, error) 
 }
 
 func (g *Gate) HoldPrelaunch(podUID string) (GateState, error) {
+	return g.holdPrelaunch(podUID, false)
+}
+
+func (g *Gate) holdPrelaunch(podUID string, preparing bool) (GateState, error) {
 	state, err := g.current(podUID)
 	if err != nil {
 		return GateState{}, err
@@ -265,12 +270,13 @@ func (g *Gate) HoldPrelaunch(podUID string) (GateState, error) {
 		}
 	}
 	return g.write(GateState{
-		Version:        1,
-		PodUID:         podUID,
-		Role:           "normal",
-		Mode:           "held",
-		Phase:          "held",
-		TerminalTarget: terminal,
+		Version:            1,
+		PodUID:             podUID,
+		Role:               "normal",
+		Mode:               "held",
+		Phase:              "held",
+		PrelaunchPreparing: preparing,
+		TerminalTarget:     terminal,
 	})
 }
 
@@ -583,6 +589,7 @@ func (g *Gate) PermitNormal(podUID string) (GateState, error) {
 	}
 	state.Mode = "permitted"
 	state.Phase = "starting"
+	state.PrelaunchPreparing = false
 	return g.write(state)
 }
 
@@ -602,6 +609,7 @@ func (g *Gate) ResumeSource(podUID string, input MigrationRequest) (GateState, e
 	}
 	state.Mode = "permitted"
 	state.Phase = "starting"
+	state.PrelaunchPreparing = false
 	return g.write(state)
 }
 

@@ -1142,7 +1142,7 @@ func initializeBootGate(s *Supervisor) (GateState, error) {
 		return GateState{}, err
 	}
 	if holdForPrelaunch && !matchingActivation && (!s.opts.DurableRebuildHeld || initial.Role != "target") {
-		initial, err = s.gate.HoldPrelaunch(s.opts.PodUID)
+		initial, err = s.gate.holdPrelaunch(s.opts.PodUID, s.opts.PrelaunchBoot)
 		if err != nil {
 			return GateState{}, err
 		}
