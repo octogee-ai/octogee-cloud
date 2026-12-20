@@ -95,6 +95,6 @@ func (s *Supervisor) permitPrelaunch(held GateState) (GateState, error) {
 	if retired {
 		held.TerminalTarget = nil
 	}
-	held.Mode, held.Phase = "permitted", "starting"
+	held.Mode, held.Phase, held.PrelaunchPreparing = "permitted", "starting", false
 	return s.gate.write(held)
 }

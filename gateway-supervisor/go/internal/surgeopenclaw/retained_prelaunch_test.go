@@ -80,10 +80,26 @@ func TestRetainedPrelaunch(t *testing.T) {
 				}
 				return
 			}
-			if GatePhase(got) != "normal/permitted/starting" || (got.TerminalTarget == nil) != (tc.approved && !tc.absentFlag) {
+			if GatePhase(got) != "normal/permitted/starting" || got.PrelaunchPreparing || (got.TerminalTarget == nil) != (tc.approved && !tc.absentFlag) {
 				t.Fatalf("unexpected gate: %+v", got)
 			}
 		})
+	}
+}
+
+func TestParseGateStateRejectsInvalidPrelaunchPreparing(t *testing.T) {
+	for _, raw := range []string{
+		`{"version":1,"podUid":"pod-a","role":"normal","mode":"permitted","phase":"starting","prelaunchPreparing":true}`,
+		`{"version":1,"podUid":"pod-a","role":"target","mode":"held","phase":"held","migrationId":"m","slug":"alice","targetPodUid":"pod-a","prelaunchPreparing":true}`,
+		`{"version":1,"podUid":"pod-a","role":"normal","mode":"held","phase":"held","prelaunchPreparing":"yes"}`,
+	} {
+		if _, err := ParseGateState([]byte(raw)); err == nil {
+			t.Errorf("ParseGateState(%s) succeeded, want error", raw)
+		}
+	}
+	parsed, err := ParseGateState([]byte(`{"version":1,"podUid":"pod-a","role":"normal","mode":"held","phase":"held","prelaunchPreparing":true}`))
+	if err != nil || !parsed.PrelaunchPreparing {
+		t.Fatalf("ParseGateState valid prelaunchPreparing = %+v, %v", parsed, err)
 	}
 }
 

@@ -3,6 +3,7 @@ package provisioner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -30,7 +31,28 @@ type builderHandoff struct {
 	Anchors            []fleetbroker.AgentAnchor `json:"anchors"`
 }
 
-var commitSHA = regexp.MustCompile("^[a-f0-9]{40}$")
+var (
+	commitSHA                    = regexp.MustCompile("^[a-f0-9]{40}$")
+	errPreparePrelaunchPreparing = fmt.Errorf("%w: prelaunch preparing", errRefuseStage)
+	errPrepareGateStarting       = fmt.Errorf("%w: gate starting", errRefuseStage)
+	errPrepareHydrateUnavailable = fmt.Errorf("%w: hydrate unavailable", errRefuseStage)
+	errPrepareNotReleased        = fmt.Errorf("%w: readiness not released", errRefuseStage)
+)
+
+func (m *MigrationHTTPState) syncPrepareFailure(err error) {
+	switch {
+	case errors.Is(err, errPreparePrelaunchPreparing):
+		m.syncFailure("prepare-prelaunch-preparing", err)
+	case errors.Is(err, errPrepareGateStarting):
+		m.syncFailure("prepare-gate-starting", err)
+	case errors.Is(err, errPrepareHydrateUnavailable):
+		m.syncFailure("prepare-hydrate-unavailable", err)
+	case errors.Is(err, errPrepareNotReleased):
+		m.syncFailure("prepare-not-released", err)
+	default:
+		m.syncFailure("prepare", errRefuseStage)
+	}
+}
 
 type builderAdmission struct {
 	projectSnapshot     *BrokerUserSnapshot
@@ -60,7 +82,7 @@ func (m *MigrationHTTPState) checkBuilder(ctx context.Context, scope transferSco
 		return nil, errRefuseStage
 	}
 	r := surgeopenclaw.MigrationRequest{Slug: scope.slug, TargetPodUID: c.custody.PodUID, MigrationID: scope.migration}
-	unreserved := gate.Role == "normal" && gate.Mode == "held" && gate.Phase == "held" && gate.TerminalTarget == nil
+	unreserved := gate.Role == "normal" && gate.Mode == "held" && gate.Phase == "held" && !gate.PrelaunchPreparing && gate.TerminalTarget == nil
 	switch {
 	case gate.Role == "target":
 		if !matchesFresh(*gate, r) || gate.Mode == "held" && gate.Phase != "held" || gate.Mode == "permitted" && gate.Phase != "running" {
@@ -72,8 +94,12 @@ func (m *MigrationHTTPState) checkBuilder(ctx context.Context, scope transferSco
 		}
 	case gate.Role == "normal" && gate.Mode == "permitted" && gate.Phase == "running" && (gate.TerminalTarget == nil || matchesFresh(*gate, r)):
 		if ready, e := m.ReadinessGate.Released(); e != nil || !ready {
-			return nil, errRefuseStage
+			return nil, errPrepareNotReleased
 		}
+	case gate.Role == "normal" && gate.Mode == "held" && gate.Phase == "held" && gate.PrelaunchPreparing:
+		return nil, errPreparePrelaunchPreparing
+	case gate.Role == "normal" && gate.Mode == "permitted" && gate.Phase == "starting":
+		return nil, errPrepareGateStarting
 	default:
 		return nil, errRefuseStage
 	}
@@ -91,7 +117,7 @@ func (m *MigrationHTTPState) checkBuilder(ctx context.Context, scope transferSco
 			return nil, errRefuseStage
 		}
 		if _, err := m.freshCommand(ctx, r, "hydrate"); err != nil {
-			return nil, err
+			return nil, errPrepareHydrateUnavailable
 		}
 		return m.builderAdmission(ctx, scope, c)
 	}

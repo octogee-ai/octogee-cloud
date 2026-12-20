@@ -2239,6 +2239,9 @@ func IsolatedPrelaunchState(l *LifecycleService, observed *surgeopenclaw.GateSta
 		return "", errFresh
 	}
 	if state.Mode == "held" {
+		if state.PrelaunchPreparing {
+			return "starting", nil
+		}
 		if state.Role == "target" && state.Slug == l.BuilderSlug && HasMountedMarker(l.CustomersDir, l.BuilderSlug) && l.hasCanonicalWorkspace(context.Background(), l.BuilderSlug) {
 			return "hydrated", nil
 		}
