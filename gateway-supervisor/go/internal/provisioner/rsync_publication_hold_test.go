@@ -2,6 +2,7 @@ package provisioner
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -300,5 +301,192 @@ func TestSharedReconcileEvictionDoesNotDeadlockRetryPublication(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(targetDir, "keep")); err != nil {
 		t.Fatalf("symlink target was modified: %v", err)
+	}
+}
+
+func TestSharedFinishPreservesMigratingInPinUntilCutover(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := func() string {
+		d, err := filepath.EvalSymlinks(t.TempDir())
+		check(err)
+		return d
+	}
+	sourceRoot, incomingRoot, dstRoot := dir(), dir(), dir()
+	const owner = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const agentID = "octogee-alice-coach"
+	ownerID := owner
+	built, err := BuildMattermostAccountsMap("alice", &ownerID, "coach-pat", nil)
+	check(err)
+	rawAccounts, err := json.Marshal(built)
+	check(err)
+	var accounts map[string]any
+	check(json.Unmarshal(rawAccounts, &accounts))
+	for _, acc := range accounts {
+		accMap := acc.(map[string]any)
+		delete(accMap, "groups")
+		accMap["botToken"] = map[string]any{"source": "file", "provider": "octogee-mattermost", "id": "__OPENCLAW_REDACTED__"}
+	}
+	coachAccountRaw, err := json.Marshal(accounts)
+	check(err)
+
+	var assigned atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/fleet/assigned-users":
+			if !assigned.Load() {
+				fmt.Fprint(w, `{"users":[]}`)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"users": []any{map[string]any{
+				"uid": "u1", "slug": "alice", "gatewayId": "dst", "status": "complete",
+				"planInputs": map[string]any{}, "contextTemplateKey": "fixture", "persona": nil,
+				"customerMmUserId": owner, "coachToken": "coach-pat", "channels": []any{},
+			}}})
+		case "/internal/fleet/assignment-roster":
+			if !assigned.Load() {
+				fmt.Fprint(w, `{"assignments":[]}`)
+				return
+			}
+			fmt.Fprint(w, `{"assignments":[{"uid":"u1","slug":"alice","epoch":2,"state":"serving","source":"migrate-user"}]}`)
+		case "/internal/fleet/user-snapshot":
+			_ = json.NewEncoder(w).Encode(map[string]any{"user": map[string]any{
+				"uid": "u1", "slug": "alice", "gatewayId": "dst", "status": "complete",
+				"planInputs": map[string]any{}, "contextTemplateKey": "fixture", "persona": nil,
+				"customerMmUserId": owner, "coachToken": "coach-pat", "channels": []any{},
+			}})
+		case "/internal/fleet/uid-for-slug":
+			if !assigned.Load() {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			fmt.Fprint(w, `{"uid":"u1"}`)
+		case "/internal/fleet/agent-anchors/read":
+			fmt.Fprint(w, `{"sharedToShared":true,"assignment":{"uid":"u1","epoch":1,"state":"quiescing"},"migration":{"migrationId":"mig-pin","sourceGatewayId":"src","sourceEpoch":1,"claimStartedAt":100},"anchors":[{"agentId":"octogee-alice-coach","storeId":"a0556906-dcae-4809-9f22-9ee01d658379","schema":"alice_coach"}]}`)
+		case "/internal/fleet/reconcile-error":
+			fmt.Fprint(w, `{"ok":true}`)
+		default:
+			t.Errorf("unexpected broker call: %s", r.URL.Path)
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer srv.Close()
+
+	token := filepath.Join(dstRoot, "fixture")
+	check(os.WriteFile(token, []byte("fixture"), 0600))
+	env := func(key string) string {
+		return map[string]string{
+			"POD_UID":                               "pod-dst",
+			"OCTOGEE_API_URL":                       srv.URL,
+			"FLEET_BROKER_URL":                      srv.URL,
+			"OCTOGEE_API_SA_TOKEN_PATH":             token,
+			"OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH": token,
+		}[key]
+	}
+
+	write := func(root, rel string, data []byte) {
+		p := filepath.Join(root, rel)
+		check(os.MkdirAll(filepath.Dir(p), 0700))
+		check(os.WriteFile(p, data, 0600))
+	}
+	write(sourceRoot, "customers/alice/IDENTITY.md", []byte("alice-identity"))
+	write(sourceRoot, "applied-fingerprints.json", []byte(`{"alice":"0123456789abcdef"}`))
+	write(sourceRoot, "secrets/mattermost-accounts.json", []byte(`{"alice-coach":"fixture"}`))
+	srcWS, err := json.Marshal(filepath.Join(sourceRoot, "customers/alice"))
+	check(err)
+	write(sourceRoot, "openclaw.json", []byte(`{"agents":{"entries":{"`+agentID+`":{"workspace":`+string(srcWS)+`}}},"channels":{"mattermost":{"accounts":`+string(coachAccountRaw)+`}},"bindings":[{"agentId":"`+agentID+`","match":{"channel":"mattermost","accountId":"alice-coach"}}]}`))
+
+	current := func(ctx context.Context) error { return ctx.Err() }
+	srcEpoch := int64(1)
+	srcPlan := sourcetransferstage.WorkspacePlan{
+		Root: sourceRoot, Slug: "alice", Agents: []string{agentID}, Current: current,
+		Custody: sourcetransferstage.IdentityCustody{UID: "u1", GatewayID: "src", PodUID: "pod-src", MigrationID: "mig-pin", Epoch: &srcEpoch},
+	}
+	_, err = sourcetransferstage.CaptureSharedSource(ctx, srcPlan, incomingRoot, filepath.Join(sourceRoot, "openclaw.json"))
+	check(err)
+	write(incomingRoot, "customers/alice/IDENTITY.md", []byte("alice-identity"))
+	dstPlan := sourcetransferstage.WorkspacePlan{
+		Root: incomingRoot, Slug: "alice", Agents: []string{agentID}, Current: current,
+		Custody: sourcetransferstage.IdentityCustody{UID: "u1", GatewayID: "dst", PodUID: "pod-dst", MigrationID: "mig-pin"},
+	}
+	activation, err := sourcetransferstage.CaptureSharedTarget(ctx, dstPlan, dstRoot, srcPlan.Custody)
+	check(err)
+
+	rpc := &removalRPC{hash: "h1", config: map[string]any{
+		"agents":   map[string]any{"entries": map[string]any{agentID: map[string]any{"workspace": filepath.Join(dstRoot, "customers/alice")}}},
+		"bindings": []any{map[string]any{"agentId": agentID, "match": map[string]any{"channel": "mattermost", "accountId": "alice-coach"}}},
+		"channels": map[string]any{"mattermost": map[string]any{"accounts": accounts}},
+	}}
+	dstCfgPath := filepath.Join(dstRoot, "openclaw.json")
+	cfgBytes, err := json.Marshal(rpc.config)
+	check(err)
+	check(os.WriteFile(dstCfgPath, cfgBytes, 0600))
+
+	l := NewLifecycleService("dst", "shared", dstRoot, false, dstCfgPath, NewProvisionerBroker("dst", "dst", env, srv.Client()), rpc, NewRuntimeTracker(), env, func(line string) { t.Log(line) })
+	m := &MigrationHTTPState{
+		GatewayID:        "dst",
+		OpenClawDir:      dstRoot,
+		LookupEnv:        env,
+		Lifecycle:        l,
+		Runtime:          l.Runtime,
+		ReadImportPermit: func(context.Context, string) (string, error) { return "permitted", nil },
+	}
+	scope := transferScope{migration: "mig-pin", slug: "alice", mode: "final"}
+	claim, err := m.transferClaim(ctx, scope, false)
+	check(err)
+
+	landing, err := os.MkdirTemp(dstRoot, ".migration-landing-")
+	check(err)
+	write(landing, "customers/alice/IDENTITY.md", []byte("alice-identity"))
+	write(landing, "agents/"+agentID+"/agent/openclaw-agent.sqlite", []byte("anchor"))
+
+	tx, err := m.newPublication(ctx, scope, claim, landing, current)
+	check(err)
+	check(tx.install(ctx))
+	tx.Manifest = activation.Digest()
+	check(tx.mark("applied"))
+
+	d := &sharedDelivery{m: m, scope: scope, claim: claim, a: activation, tx: tx}
+	// Step 1: d.finish() completes on the Shared target before commitSharedCutover runs.
+	check(d.finish(ctx, false))
+
+	if !HasMountedMarker(l.CustomersDir, "alice") {
+		t.Fatal("expected .mounted marker after d.finish()")
+	}
+	if _, err := os.Lstat(tx.dir); !os.IsNotExist(err) {
+		t.Fatalf("expected publishing dir removed by d.finish(), got %v", err)
+	}
+
+	// Step 2: ReconcileOnce runs during the VerifyTarget -> commitSharedCutover window
+	// (alice is NOT yet in assignedUsers). The migrating-in pin must protect her from eviction.
+	check(l.ReconcileOnce(ctx))
+	if _, err := os.Stat(filepath.Join(l.CustomersDir, "alice")); err != nil {
+		t.Fatalf("ReconcileOnce evicted alice between d.finish() and commitSharedCutover: %v (detached=%v)", err, rpc.detached)
+	}
+	if _, err := os.Stat(filepath.Join(dstRoot, "agents", agentID)); err != nil {
+		t.Fatalf("ReconcileOnce removed alice agent dir between d.finish() and commitSharedCutover: %v", err)
+	}
+	if len(rpc.detached) != 0 {
+		t.Fatalf("ReconcileOnce detached alice agents between d.finish() and commitSharedCutover: detached=%v", rpc.detached)
+	}
+	if !IsMigratingInPinned(l.CustomersDir, "alice", MigratingInPinTTLMs, time.Now().UnixMilli()) {
+		t.Fatal("expected migrating-in pin to remain present until post-cutover verification")
+	}
+
+	// Step 3: After commitSharedCutover adds alice to assignedUsers, ReconcileOnce
+	// verifies the mounted accounts and clears the migrating-in pin.
+	assigned.Store(true)
+	check(l.ReconcileOnce(ctx))
+	check(l.ReconcileOnce(ctx))
+	if _, err := os.Lstat(filepath.Join(l.CustomersDir, "alice", MigratingInPinFile)); !os.IsNotExist(err) {
+		t.Fatalf("expected post-cutover ReconcileOnce to clear migrating-in pin, got %v", err)
+	}
+	if _, pending := accountVerifyPendingFingerprint(l.appliedFP["alice"]); pending {
+		t.Fatalf("expected pending account-verify suffix cleared after cutover, got %q", l.appliedFP["alice"])
 	}
 }

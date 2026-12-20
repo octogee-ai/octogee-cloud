@@ -583,8 +583,15 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 	}
 	m.Lifecycle.recordApplied(slug, fp)
 	m.Runtime.MarkMounted(slug)
-	if err := clearMigratingInPin(users, slug); err != nil {
-		return err
+	// Keep the migrating-in pin on Shared targets across VerifyTarget until
+	// commitSharedCutover adds the user to assignedUsers and post-cutover
+	// reconcile clears it (settleImportedAccountVerification /
+	// MountOrConvergeUser / cleanupStaleMigratingInPins). Isolated Builder
+	// targets are never evicted by ReconcileOnce (IsConfiguredUser guard).
+	if d.builder != nil {
+		if err := clearMigratingInPin(users, slug); err != nil {
+			return err
+		}
 	}
 	for _, file := range []string{"pre.json", "incoming.json"} {
 		if err := os.Remove(filepath.Join(filepath.Dir(d.tx.dir), file)); err != nil && !os.IsNotExist(err) {
