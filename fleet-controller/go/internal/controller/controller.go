@@ -284,19 +284,20 @@ func RunMigratePlatformState(ctx context.Context, env map[string]string) (platfo
 }
 
 type Runtime struct {
-	metrics      *adminapi.MetricsRegistry
-	server       *adminapi.Server
-	elector      *leader.Elector
-	store        *platformstate.Store
-	ownsStore    bool
-	loopsMu      sync.Mutex
-	loopCancel   context.CancelFunc
-	loopRunner   *loops.BackgroundLoopRunner
-	loopPoller   *heartbeat.Poller
-	log          func(string)
-	doneCh       chan struct{}
-	shutdownOnce sync.Once
-	shutdownErr  error
+	metrics       *adminapi.MetricsRegistry
+	server        *adminapi.Server
+	elector       *leader.Elector
+	store         *platformstate.Store
+	ownsStore     bool
+	loopsMu       sync.Mutex
+	loopCancel    context.CancelFunc
+	loopRunner    *loops.BackgroundLoopRunner
+	loopPoller    *heartbeat.Poller
+	loopStopWatch func()
+	log           func(string)
+	doneCh        chan struct{}
+	shutdownOnce  sync.Once
+	shutdownErr   error
 }
 
 // Keep the injectable string sink used by tests and the leader elector, but
@@ -531,6 +532,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		}
 
 		runner := loops.NewBackgroundLoopRunner(logger)
+		deployments.wakeOperations = func() {
+			runner.Trigger("journal-operations")
+		}
 		if k8sClient != nil && informerCache != nil {
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "isolated-pod-blocker", Interval: time.Minute, Tick: deployments.observePodBlockers})
 			observer := newDisruptionObserver(deployments, metrics, clusterName, logFn)
@@ -611,10 +615,15 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			logFn("[glm-controller] failed to start leader background loops: " + startErr.Error())
 			return
 		}
+		stopWatch, watchErr := deployments.startGatewayWakeWatcher(loopCtx, platformstate.WatchOptions{})
+		if watchErr != nil {
+			logFn("[glm-controller] failed to start gateway wake watcher: " + watchErr.Error())
+		}
 		rt.loopsMu.Lock()
 		rt.loopCancel = loopCancel
 		rt.loopRunner = runner
 		rt.loopPoller = poller
+		rt.loopStopWatch = stopWatch
 		rt.loopsMu.Unlock()
 		logFn("[glm-controller] started leader background loops")
 	}
@@ -770,12 +779,17 @@ func (rt *Runtime) stopLeaderLoops() {
 	cancel := rt.loopCancel
 	runner := rt.loopRunner
 	poller := rt.loopPoller
+	stopWatch := rt.loopStopWatch
 	rt.loopCancel = nil
 	rt.loopRunner = nil
 	rt.loopPoller = nil
+	rt.loopStopWatch = nil
 	rt.loopsMu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if stopWatch != nil {
+		stopWatch()
 	}
 	if runner != nil {
 		runner.Stop()
@@ -858,7 +872,14 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			if sameHeartbeat(records[id].Heartbeat, report, nowFn().UnixMilli()) {
 				return nil
 			}
-			return store.FleetRegistry.RecordHeartbeat(ctx, id, report)
+			prevKey := heartbeatWakeKey(records[id].Heartbeat)
+			if err := store.FleetRegistry.RecordHeartbeat(ctx, id, report); err != nil {
+				return err
+			}
+			if prevKey != heartbeatWakeKey(report) {
+				d.notifyGatewayTransition(ctx, id)
+			}
+			return nil
 		},
 		ReadAssignedSlugs: store.Users.ListSlugsByGateway,
 		ListActiveMigrations: func(ctx context.Context) ([]heartbeat.ActiveMigrationSource, error) {

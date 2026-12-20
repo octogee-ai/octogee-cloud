@@ -123,7 +123,9 @@ const startRefused = vmhealth.StartRefused
 var errStartRefused = errors.New("VM start refused")
 
 func (d *deploymentReconciler) recordVM(ctx context.Context, root platformstate.GatewayRoot, vm *compute.VmDescription, action string) error {
-	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.observe-vm"}, func(tx *platformstate.Store) error {
+	changed := false
+	err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.observe-vm"}, func(tx *platformstate.Store) error {
+		changed = false
 		current, err := tx.Gateways.GetRoot(ctx, root.GatewayID)
 		if err != nil {
 			return err
@@ -135,8 +137,26 @@ func (d *deploymentReconciler) recordVM(ctx context.Context, root platformstate.
 		if err != nil {
 			return err
 		}
-		return d.recordObservedVM(ctx, tx, root, rt, vm, action)
+		var prevStatus, prevStop string
+		if rt != nil {
+			prevStatus, prevStop = textField(rt.VM, "status"), textField(rt.VM, "stopReason")
+		}
+		if err := d.recordObservedVM(ctx, tx, root, rt, vm, action); err != nil {
+			return err
+		}
+		if rt != nil && vm != nil && (prevStatus != vm.Status ||
+			(action == "stop" && prevStop != "operator") ||
+			(action == "preempted" && prevStop != "preempted") ||
+			(action == "start" && prevStop != "") ||
+			(action == startRefused && prevStop != startRefused)) {
+			changed = true
+		}
+		return nil
 	})
+	if err == nil && changed {
+		d.notifyGatewayTransition(ctx, root.GatewayID)
+	}
+	return err
 }
 
 func (d *deploymentReconciler) recordObservedVM(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription, action string) error {

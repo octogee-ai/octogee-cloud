@@ -293,7 +293,7 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 			}
 		}
 	}
-	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.publish-release"}, func(tx *platformstate.Store) error {
+	err = d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.publish-release"}, func(tx *platformstate.Store) error {
 		current, err := tx.Gateways.GetRoot(ctx, id)
 		if err != nil {
 			return err
@@ -363,6 +363,10 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 		maps.Copy(instance, deploymentInstance(opts, root))
 		return tx.FleetRegistry.Patch(ctx, id, map[string]any{"vmInstance": instance}, fence)
 	})
+	if err == nil && staged {
+		d.notifyGatewayTransition(ctx, id)
+	}
+	return err
 }
 func guestReady(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, rel *platformstate.GatewayRelease, bundle map[string]any, now int64) bool {
 	at := number(bundle["renderedAt"])

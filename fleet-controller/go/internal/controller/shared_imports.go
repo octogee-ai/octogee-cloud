@@ -53,7 +53,7 @@ func (d *deploymentReconciler) checkConcurrentSourceQuiescing(ctx context.Contex
 			return err
 		}
 		if len(current) != len(rows) {
-			return errors.New("shared migration endpoint not settled")
+			return errSharedEndpointNotSettled
 		}
 		revisions := map[string]string{}
 		for _, a := range rows {
@@ -69,21 +69,21 @@ func (d *deploymentReconciler) checkConcurrentSourceQuiescing(ctx context.Contex
 		}
 		for _, a := range current {
 			if a.Revision != revisions[a.UID] {
-				return errors.New("shared migration endpoint not settled")
+				return errSharedEndpointNotSettled
 			}
 			if a.State == "serving" {
 				continue
 			}
 			if a.State != "quiescing" || a.UID == incoming || a.UpdatedByOperationID == nil {
-				return errors.New("shared migration endpoint not settled")
+				return errSharedEndpointNotSettled
 			}
 			peer, ok := running[*a.UpdatedByOperationID]
 			if !ok {
-				return errors.New("shared migration endpoint not settled")
+				return errSharedEndpointNotSettled
 			}
 			uid, slug, valid := concurrentPeerSharedDrain(peer, from, to, "", incoming)
 			if !valid || uid != a.UID || slug != a.Slug || !concurrentPeerSourcePodMatches(peer, sourcePod) {
-				return errors.New("shared migration endpoint not settled")
+				return errSharedEndpointNotSettled
 			}
 		}
 		return nil

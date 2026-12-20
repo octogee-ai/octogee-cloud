@@ -71,6 +71,7 @@ type deploymentReconciler struct {
 	routesMu                  sync.Mutex
 	operationsMu              sync.Mutex
 	inFlightOps               map[string]struct{}
+	wakeOperations            func()
 	sharedPairMu              sync.Mutex
 	sharedPairCache           map[string]sharedPairCacheEntry
 	sharedPairOrder           []string
