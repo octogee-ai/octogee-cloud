@@ -13,15 +13,21 @@ import (
 
 const (
 	bootstrapFile = "BOOTSTRAP.md"
-	// SHA-256 of the stock first-run BOOTSTRAP.md templates in product
-	// 788092cc5c. A template revision requires explicit review.
-	stockBootstrapSHA256               = "76b3f23c6b5965c5d3c25cf41d4919703b1ca966754cba1235ba6cbfc8ba8ce8"
-	ErrOnboardingConflict GitErrorCode = "ONBOARDING_CONFLICT"
+	// Stock first-run BOOTSTRAP.md SHA-256 digests accepted on completion:
+	// legacy TOOLS.md cross-reference and converged single-file AGENTS.md cross-reference.
+	stockBootstrapLegacySHA256                  = "76b3f23c6b5965c5d3c25cf41d4919703b1ca966754cba1235ba6cbfc8ba8ce8"
+	stockBootstrapSingleFileSHA256              = "a849b737c9da418cd593d66b178e5c395587c9fb0f2e9e9a0644a5c1e2eb623d"
+	ErrOnboardingConflict          GitErrorCode = "ONBOARDING_CONFLICT"
 )
+
+var stockBootstrapDigests = []string{
+	stockBootstrapLegacySHA256,
+	stockBootstrapSingleFileSHA256,
+}
 
 // Called under the workspace mutation lease, only on explicit completion.
 // Never let a caller specify the path or accepted template digest.
-func retireStockBootstrap(ctx context.Context, runner GitRunner, dir, expectedSHA256 string) *GitError {
+func retireStockBootstrap(ctx context.Context, runner GitRunner, dir string, expectedSHA256s ...string) *GitError {
 	refuse := &GitError{Code: ErrOnboardingConflict}
 	m, managed := customerCheckout(dir)
 	if !managed || m.project || !m.bind(dir) || m.repo != "workspace" || m.id != nil {
@@ -50,7 +56,15 @@ func retireStockBootstrap(ctx context.Context, runner GitRunner, dir, expectedSH
 	if e != nil {
 		return e
 	}
-	if fmt.Sprintf("%x", sha256.Sum256([]byte(original))) != expectedSHA256 {
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(original)))
+	matched := false
+	for _, allowed := range expectedSHA256s {
+		if allowed != "" && digest == allowed {
+			matched = true
+			break
+		}
+	}
+	if !matched {
 		return refuse
 	}
 	if removed {

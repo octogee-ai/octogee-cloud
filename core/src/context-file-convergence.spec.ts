@@ -29,7 +29,6 @@ beforeEach(() => {
     const tierDir = path.join(tmpRoot, "tiers", tier);
     fs.mkdirSync(tierDir, { recursive: true });
     fs.writeFileSync(path.join(tierDir, "AGENTS.md"), `# ${label} AGENTS for {{slug}}\n`, "utf-8");
-    fs.writeFileSync(path.join(tierDir, "TOOLS.md"), `# ${label} TOOLS\n`, "utf-8");
     fs.writeFileSync(path.join(tierDir, "SOUL.md"), `# ${label} SOUL {{ownerName}}\n`, "utf-8");
   }
 });
@@ -88,9 +87,8 @@ describe("reassertConvergedContextFiles", () => {
 
     const changed = reassertConvergedContextFiles("alice", dir, { planInputs: { tier: "pro" } }, { slug: "alice" });
 
-    expect(changed.sort()).toEqual(["AGENTS.md", "TOOLS.md"]);
+    expect(changed).toEqual(["AGENTS.md"]);
     expect(fs.readFileSync(path.join(dir, "AGENTS.md"), "utf-8")).toBe("# Default AGENTS for alice\n");
-    expect(fs.readFileSync(path.join(dir, "TOOLS.md"), "utf-8")).toBe("# Default TOOLS\n");
   });
 
   it("keeps BOOTSTRAP.md for a live Signup Offer whose model access is still house-only", () => {
@@ -118,9 +116,9 @@ describe("reassertConvergedContextFiles", () => {
     );
   });
 
-  it("converges a paying user's workspace onto the paid template — the drift that froze a user's tool manual", () => {
+  it("converges a paying user's workspace onto the paid single-file template, retires legacy TOOLS.md, and preserves ## Builder Notes", () => {
     const dir = customerDir();
-    fs.writeFileSync(path.join(dir, "AGENTS.md"), "builder's own AGENTS.md\n", "utf-8");
+    fs.writeFileSync(path.join(dir, "AGENTS.md"), "builder's own AGENTS.md\n\n## Builder Notes\n\nKeep my local shortcut.\n", "utf-8");
     fs.writeFileSync(path.join(dir, "TOOLS.md"), "# tool manual from signup day\n", "utf-8");
     const snapshot = mapUserDocToSnapshot(
       "u1",
@@ -135,7 +133,10 @@ describe("reassertConvergedContextFiles", () => {
     const changed = reassertConvergedContextFiles("alice", dir, snapshot, { slug: "alice" });
 
     expect(changed.sort()).toEqual(["AGENTS.md", "TOOLS.md"]);
-    expect(fs.readFileSync(path.join(dir, "TOOLS.md"), "utf-8")).toBe("# Default TOOLS\n");
+    expect(fs.existsSync(path.join(dir, "TOOLS.md"))).toBe(false);
+    expect(fs.readFileSync(path.join(dir, "AGENTS.md"), "utf-8")).toBe(
+      "# Default AGENTS for alice\n\n## Builder Notes\n\nKeep my local shortcut.\n",
+    );
   });
 });
 
@@ -150,7 +151,6 @@ describe("reassertConvergedContextFiles under a product-supplied policy", () => 
     const dir = path.join(tmpRoot, "tiers", key);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, "AGENTS.md"), `# ${key} AGENTS\n`, "utf-8");
-    fs.writeFileSync(path.join(dir, "TOOLS.md"), `# ${key} TOOLS\n`, "utf-8");
   }
 
   afterEach(() => {
@@ -164,7 +164,7 @@ describe("reassertConvergedContextFiles under a product-supplied policy", () => 
 
     const changed = reassertConvergedContextFiles("alice", dir, { planInputs: {} });
 
-    expect(changed.sort()).toEqual(["AGENTS.md", "TOOLS.md"]);
+    expect(changed).toEqual(["AGENTS.md"]);
     expect(fs.readFileSync(path.join(dir, "AGENTS.md"), "utf-8")).toBe("# studio-eu AGENTS\n");
   });
 
@@ -224,7 +224,7 @@ describe("reassertConvergedContextFiles under a product-supplied policy", () => 
 
     const changed = reassertConvergedContextFiles("alice", dir, { planInputs: { tier: "personal_free" } }, { slug: "alice" });
 
-    expect(changed.sort()).toEqual(["AGENTS.md", "TOOLS.md"]);
+    expect(changed).toEqual(["AGENTS.md"]);
     expect(fs.readFileSync(path.join(dir, "AGENTS.md"), "utf-8")).toBe("# Default AGENTS for alice\n");
     expect(fs.existsSync(path.join(dir, "BOOTSTRAP.md"))).toBe(true);
     expect(fs.readFileSync(path.join(dir, "USER.md"), "utf-8")).toBe("user content\n");
@@ -251,7 +251,7 @@ describe("reassertConvergedContextFiles under a product-supplied policy", () => 
       },
     );
 
-    expect(changed.sort()).toEqual(["AGENTS.md", "BOOTSTRAP.md", "TOOLS.md"]);
+    expect(changed.sort()).toEqual(["AGENTS.md", "BOOTSTRAP.md"]);
     expect(fs.readFileSync(path.join(dir, "AGENTS.md"), "utf-8")).toBe("# custom-tier AGENTS\n");
     expect(fs.existsSync(path.join(dir, "BOOTSTRAP.md"))).toBe(false);
   });
@@ -278,7 +278,7 @@ describe("reassertConvergedContextFilesForSlug", () => {
       path.join(tmpRoot, "customers"),
     );
 
-    expect(changed.sort()).toEqual(["AGENTS.md", "TOOLS.md"]);
+    expect(changed).toEqual(["AGENTS.md"]);
     expect(fs.existsSync(path.join(dir, "AGENTS.md"))).toBe(true);
   });
 });
