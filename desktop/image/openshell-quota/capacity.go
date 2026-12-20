@@ -24,6 +24,7 @@ const (
 	maxWorkspaceSandboxes = 2
 	maxWorkerSandboxes    = 4
 	minFreeBytes          = 4 << 30
+	minFreeInodes         = 65536
 )
 
 var errCapacity = errors.New("OpenShell worker capacity reached")
@@ -58,7 +59,7 @@ func (w workload) workspace() (string, error) {
 
 // Count containers even after stop, until Docker removes their writable layer.
 // The Docker daemon is authoritative across worker and quota service restarts.
-func capacity(data []byte, t http.RoundTripper, free func(string) (uint64, error)) error {
+func capacity(data []byte, t http.RoundTripper, free func(string) (storage, error)) error {
 	var proposed workload
 	if err := json.Unmarshal(data, &proposed); err != nil {
 		return err
@@ -72,7 +73,7 @@ func capacity(data []byte, t http.RoundTripper, free func(string) (uint64, error
 		if err != nil {
 			return fmt.Errorf("storage check: %w", err)
 		}
-		if available < minFreeBytes {
+		if available.bytes < minFreeBytes || (!available.dynamicInodes && available.inodes < minFreeInodes) {
 			return errCapacity
 		}
 	}
@@ -112,13 +113,29 @@ func capacity(data []byte, t http.RoundTripper, free func(string) (uint64, error
 	return nil
 }
 
-func freeBytes(dir string) (uint64, error) {
+type storage struct {
+	bytes, inodes uint64
+	dynamicInodes bool
+}
+
+func freeStorage(dir string) (storage, error) {
 	var stat syscall.Statfs_t
 	if err := syscall.Statfs(dir, &stat); err != nil {
-		return 0, err
+		return storage{}, err
 	}
-	if stat.Bsize <= 0 {
-		return 0, errors.New("invalid filesystem block size")
+	return filesystemStorage(stat)
+}
+
+func filesystemStorage(stat syscall.Statfs_t) (storage, error) {
+	// Builder uses Btrfs, which allocates inodes dynamically and reports
+	// zero for both inode counters. Keep the byte check on every filesystem.
+	const btrfsMagic = 0x9123683e
+	dynamic := uint32(stat.Type) == btrfsMagic && stat.Files == 0 && stat.Ffree == 0
+	if stat.Bsize <= 0 || (stat.Files == 0 && !dynamic) || stat.Ffree > stat.Files || stat.Bavail > stat.Blocks {
+		return storage{}, errors.New("invalid filesystem capacity")
 	}
-	return uint64(stat.Bavail) * uint64(stat.Bsize), nil
+	if uint64(stat.Bavail) > ^uint64(0)/uint64(stat.Bsize) {
+		return storage{}, errors.New("filesystem capacity overflow")
+	}
+	return storage{uint64(stat.Bavail) * uint64(stat.Bsize), uint64(stat.Ffree), dynamic}, nil
 }

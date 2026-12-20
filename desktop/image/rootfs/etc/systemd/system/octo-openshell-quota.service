@@ -4,6 +4,8 @@ Requires=octo-openshell-quota.socket docker.service
 After=octo-openshell-quota.socket docker.service
 
 [Service]
+StateDirectory=octo-openshell-quota
+StateDirectoryMode=0700
 ExecStart=/usr/local/bin/octo-openshell-quota
 NoNewPrivileges=yes
 PrivateTmp=yes

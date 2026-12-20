@@ -122,7 +122,7 @@ func checkEngine(t http.RoundTripper) error {
 
 var version = regexp.MustCompile("^/v[0-9]+[.][0-9]+/")
 
-func handler(next http.Handler, check func([]byte) error) http.Handler {
+func handler(stateDir string, next http.Handler, check func([]byte) error) http.Handler {
 	var creates sync.Mutex
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := version.ReplaceAllString(r.URL.Path, "/")
@@ -163,6 +163,17 @@ func handler(next http.Handler, check func([]byte) error) http.Handler {
 				log.Print(err)
 				http.Error(w, "quota controls unavailable", http.StatusServiceUnavailable)
 				return
+			}
+			path, err := beginCreate(stateDir, data)
+			if err != nil {
+				log.Print(err)
+				http.Error(w, "quota reconciliation required", http.StatusServiceUnavailable)
+				return
+			}
+			if path != "" {
+				reply := &createReply{ResponseWriter: w}
+				defer reply.finish(path)
+				w = reply
 			}
 			// A client disconnect must not release the admission lock while
 			// Docker is still committing the container. Match the driver timeout.
@@ -215,11 +226,11 @@ func main() {
 	server := &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
-		Handler: handler(proxy, func(data []byte) error {
+		Handler: handler("/var/lib/octo-openshell-quota", proxy, func(data []byte) error {
 			if err := check(); err != nil {
 				return err
 			}
-			return capacity(data, transport, freeBytes)
+			return capacity(data, transport, freeStorage)
 		}),
 	}
 	log.Fatal(server.Serve(ln))

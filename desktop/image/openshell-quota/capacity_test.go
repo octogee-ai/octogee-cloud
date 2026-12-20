@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -17,7 +18,7 @@ func fixture(id, name string) workload {
 	return workload{ID: id, Labels: map[string]string{ownerKey: "openshell", roleKey: "sandbox", sandboxKey: "s-" + id, workspaceKey: name}}
 }
 
-func available(string) (uint64, error) { return minFreeBytes, nil }
+func available(string) (storage, error) { return storage{minFreeBytes, minFreeInodes, false}, nil }
 
 type inventory func() string
 
@@ -57,16 +58,18 @@ func TestCapacity(t *testing.T) {
 		t.Fatal("missing workspace")
 	}
 	for _, dir := range []string{"/var/lib/docker", "/var/lib/containerd"} {
-		if !errors.Is(capacity(proposed, empty, func(path string) (uint64, error) {
-			if path == dir {
-				return minFreeBytes - 1, nil
+		for _, low := range []storage{{minFreeBytes - 1, minFreeInodes, false}, {minFreeBytes, minFreeInodes - 1, false}} {
+			if !errors.Is(capacity(proposed, empty, func(path string) (storage, error) {
+				if path == dir {
+					return low, nil
+				}
+				return available(path)
+			}), errCapacity) {
+				t.Fatal("missing disk reserve", dir, low)
 			}
-			return available(path)
-		}), errCapacity) {
-			t.Fatal("missing disk reserve", dir)
 		}
 	}
-	unavailable := func(string) (uint64, error) { return 0, errors.New("statfs failed") }
+	unavailable := func(string) (storage, error) { return storage{}, errors.New("statfs failed") }
 	if capacity(proposed, empty, unavailable) == nil {
 		t.Fatal("accepted unavailable storage")
 	}
@@ -84,7 +87,7 @@ func TestConcurrentCreates(t *testing.T) {
 		result, _ := json.Marshal(items)
 		return string(result)
 	})
-	h := handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := handler(t.TempDir(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var item workload
 		if err := json.NewDecoder(r.Body).Decode(&item); err != nil {
 			t.Error(err)
@@ -131,7 +134,7 @@ func TestDriverRoles(t *testing.T) {
 func TestCreateWaitsForDockerAfterClientCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	h := handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := handler(t.TempDir(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cancel()
 		if r.Context().Err() != nil {
 			t.Fatal("client canceled Docker request")
@@ -145,5 +148,32 @@ func TestCreateWaitsForDockerAfterClientCancellation(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest("POST", "/containers/create", strings.NewReader("{}")).WithContext(ctx))
 	if w.Code != http.StatusCreated {
 		t.Fatal(w.Code)
+	}
+}
+
+func TestBuilderFilesystem(t *testing.T) {
+	stat := syscall.Statfs_t{Bsize: 4096, Blocks: 2 << 20, Bavail: 1 << 20}
+	if _, err := filesystemStorage(stat); err == nil {
+		t.Fatal("accepted unknown missing inode counters")
+	}
+	stat.Type = 0x9123683e
+	proposed, _ := json.Marshal(fixture("new", "A"))
+	inv := inventory(func() string { return "[]" })
+	free := func(string) (storage, error) { return filesystemStorage(stat) }
+	if err := capacity(proposed, inv, free); err != nil {
+		t.Fatal(err)
+	}
+	stat.Bavail--
+	if err := capacity(proposed, inv, free); !errors.Is(err, errCapacity) {
+		t.Fatal("missing byte check on Builder", err)
+	}
+	stat.Bavail++
+	stat.Ffree = 1
+	if _, err := filesystemStorage(stat); err == nil {
+		t.Fatal("accepted inconsistent inode counters")
+	}
+	stat.Files = 100000
+	if err := capacity(proposed, inv, free); !errors.Is(err, errCapacity) {
+		t.Fatal("ignored reported inode limit", err)
 	}
 }

@@ -21,7 +21,7 @@ func TestCreate(t *testing.T) {
 		{"/containers/create", `{"Image":"test","HostConfig":{"Memory":536870912,"NanoCpus":500000000,"PidsLimit":128}}`, 5e8, 1 << 29, 128},
 	} {
 		checked := false
-		h := handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := handler(t.TempDir(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !checked || r.URL.RequestURI() != tc.path {
 				t.Fatal("missing check or altered route")
 			}
@@ -54,7 +54,7 @@ func TestCreate(t *testing.T) {
 }
 
 func TestRejectBeforeDocker(t *testing.T) {
-	h := handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("unexpected call to Docker") }), func([]byte) error { return errors.New("missing budget") })
+	h := handler(t.TempDir(), http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("unexpected call to Docker") }), func([]byte) error { return errors.New("missing budget") })
 	for _, data := range []string{`null`, `{`, `{"hostconfig":{}}`, `{"HostConfig":{"Memory":-1}}`, `{"HostConfig":{"NanoCpus":1000000001}}`, `{"HostConfig":{"PidsLimit":2049}}`, `{"HostConfig":{"Memory":2147483648}}`, `{"HostConfig":{"CpuQuota":4000}}`, strings.Repeat(" ", maxCreate+1)} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("POST", "/v1.45/containers/create", strings.NewReader(data)))

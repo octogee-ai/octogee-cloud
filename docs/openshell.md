@@ -113,6 +113,34 @@ to free capacity. Check the Docker inventory and available disk space before
 retrying. If an interrupted create has an unknown outcome, reconcile it
 against Docker before submitting another request.
 
+New workloads also require 65,536 free inodes on each filesystem that reports a finite inode pool.
+These provisional thresholds apply at admission only. They do not reserve
+space or inodes for active workloads. Missing filesystem statistics block
+new workloads. Builder uses Btrfs with dynamically allocated inodes. When
+Btrfs reports both counters as zero, only the byte threshold applies.
+Recheck both thresholds against the actual filesystem and
+representative traffic before rollout.
+
+### Interrupted workload creation
+
+The service writes the workspace and sandbox ID to a root-only file at
+`/var/lib/octo-openshell-quota/pending.json` before forwarding a workload
+create. Docker's 201, 400, 404 or 409 reply releases the reservation. On
+an ambiguous reply or service interruption the reservation stays on disk.
+New workload creates that reach the reservation return 503. Existing
+capacity limits still apply first. Helper creates, stop and removal remain
+available for recovery. A single pending record can pause the whole worker.
+
+To recover, pause placement and drain new requests. Check the service logs,
+the exact workspace and sandbox ID in OpenShell, and the matching labels
+in Docker's full inventory, including stopped containers. Wait for the
+engine to settle and confirm no create is outstanding. Resolve any incomplete
+allocation through its owner. Archive the record outside the state directory
+only after reconciliation, then verify the inventory and the next admission.
+Do not clear unknown or truncated records on a timer. Keep the worker out
+of placement when ownership or the outcome cannot be established. Preserve
+the state directory alongside its engine across service upgrades.
+
 ## Self-hosted connectors
 
 By default, the lightweight Octogee Cloud connectors (`deploy/connectors/`) give
