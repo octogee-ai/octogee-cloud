@@ -105,6 +105,15 @@ func TestPostgresEraseUserPlatformData(t *testing.T) {
 		INSERT INTO $schema.model_broker_spend_periods SELECT uid,'window',1,1,0,0,0 FROM $schema.users;
 		INSERT INTO $schema.model_broker_rate_windows SELECT uid,1,1 FROM $schema.users;
 		INSERT INTO $schema.model_broker_rate_windows SELECT uid||':model',1,1 FROM $schema.users;
+		INSERT INTO $schema.schedule_transfers(uid,migration_id,slug,source_gateway_id,target_gateway_id,records,skipped,snapshot_at)
+		SELECT uid,'mig-'||CASE WHEN uid='u1' THEN 'by-field' ELSE 'other' END,slug,'shared-test','isolated-test','[]','[]',10 FROM $schema.users;
+		INSERT INTO $schema.migration_transfer_tasks(id,kind,migration_id,slug,mode,source_gateway_id,target_gateway_id,status,attempt,attempt_id,created_at,updated_at,started_at)
+		VALUES
+ ('mig-by-field__keys','transfer','mig-by-field','alice','keys','shared-test','isolated-test','succeeded',1,'a1',10,11,10),
+ ('mig-by-input__pre','transfer','mig-by-input','old-alice','pre','shared-test','isolated-test','failed',1,'a2',10,11,10),
+ ('mig-already-gone__final','transfer','mig-already-gone','alice','final','shared-test','isolated-test','succeeded',1,'a3',10,11,10),
+ ('mig-by-creator__pre','transfer','mig-by-creator','alice','pre','shared-test','isolated-test','running',1,'a4',10,11,10),
+ ('mig-other__keys','transfer','mig-other','bob','keys','shared-test','isolated-test','succeeded',1,'a5',10,11,10);
  `)
 	load := func() UserDeletionJob {
 		t.Helper()
@@ -145,6 +154,10 @@ func TestPostgresEraseUserPlatformData(t *testing.T) {
 	count("operations", "id IN ('erase','suspend','other')", 3)
 	count("operations", "true", 3)
 	count("gateway_recovery_receipts", "id='builder-recover-other'", 1)
+	count("schedule_transfers", "uid='u10'", 1)
+	count("schedule_transfers", "true", 1)
+	count("migration_transfer_tasks", "id IN ('mig-by-creator__pre','mig-other__keys')", 2)
+	count("migration_transfer_tasks", "true", 2)
 	count("model_broker_rate_windows", "owner_key IN ('u10','u10:model')", 2)
 	count("model_broker_rate_windows", "true", 2)
 	for _, table := range []string{
@@ -181,5 +194,23 @@ func TestPostgresEraseUserPlatformData(t *testing.T) {
 		}
 		count("users", "uid='no-slug'", 0)
 		count("workspaces", "slug='bob'", 1)
+	})
+
+	t.Run("refuses when another user owns slug", func(t *testing.T) {
+		exec(`
+		INSERT INTO $schema.users(uid,slug,lifecycle_status) VALUES ('u-new','reused','active');
+		INSERT INTO $schema.user_deletion_jobs(deletion_id,version,uid,slug,status,requested_by,requested_at,erase_after,erasure_operation_id,suspension_operation_id,cleanup_context)
+		VALUES ('d-reused',1,'u-old','reused','hibernating','operator',1,2,'erase-reused','suspend-reused','{"uid":"u-old","slug":"reused"}');
+		INSERT INTO $schema.migration_transfer_tasks(id,kind,migration_id,slug,mode,source_gateway_id,target_gateway_id,status,attempt,attempt_id,created_at,updated_at,started_at)
+		VALUES ('mig-new-owner__keys','transfer','mig-new-owner','reused','keys','shared-test','isolated-new','succeeded',1,'a-new',20,21,20);`)
+		reusedJob, err := db.Jobs.GetDeletion(ctx, "d-reused")
+		if err != nil || reusedJob == nil {
+			t.Fatalf("load reused job: %v", err)
+		}
+		if err := db.EraseUserPlatformData(ctx, *reusedJob); err == nil {
+			t.Fatal("erased data while another user owns the slug")
+		}
+		count("users", "uid='u-new' AND slug='reused'", 1)
+		count("migration_transfer_tasks", "id='mig-new-owner__keys'", 1)
 	})
 }

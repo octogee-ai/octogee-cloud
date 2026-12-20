@@ -12,6 +12,12 @@ import (
 // Use the same predicates for deletion and verification. All SQL identifiers
 // are constants. User values, including literal rate-window prefixes, stay bound.
 var platformErasureRecords = []struct{ table, where string }{
+	{"schedule_transfers", "uid = @uid"},
+	{"migration_transfer_tasks", `(migration_id IN (SELECT 'mig-' || id FROM $schema.operations
+ WHERE (input_uid = @uid OR input_uid_raw = @uid OR created_by = @uid)
+ AND id <> @erase AND id <> @suspend)
+ OR (@slug <> '' AND slug = @slug))
+ AND status <> 'running'`},
 	{"operations", `(input_uid = @uid OR input_uid_raw = @uid OR created_by = @uid)
  AND id <> @erase AND id <> @suspend`},
 	{"gateway_recovery_receipts", "input_uid = @uid OR input_uid_raw = @uid"},
@@ -76,6 +82,7 @@ func (s *Store) EraseUserPlatformData(ctx context.Context, job UserDeletionJob) 
 			AND NOT EXISTS (SELECT 1 FROM $schema.users WHERE uid = @uid AND
 			  (coalesce(slug,'') <> @slug OR lifecycle_deletion_id IS DISTINCT FROM @id
 			       OR coalesce(lifecycle_status,'') NOT IN ('deletion_scheduled','erasing')))
+			AND (@slug = '' OR NOT EXISTS (SELECT 1 FROM $schema.users WHERE slug = @slug AND uid <> @uid))
 			AND NOT EXISTS (SELECT 1 FROM $schema.workspaces WHERE slug = @slug AND owner_uid <> @uid)
 			FOR UPDATE`, args)
 		if err != nil {
