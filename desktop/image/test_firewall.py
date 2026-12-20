@@ -237,6 +237,7 @@ class FirewallTests(unittest.TestCase):
             self.assertEqual(
                 (root / 'calls').read_text().splitlines(),
                 [
+                    'status verbose',
                     'default deny incoming',
                     *[f'allow proto tcp from 10.200.0.0/16 to any port {port}' for port in (3001, 3003, 30873)],
                     '--force enable',
@@ -253,12 +254,41 @@ class FirewallTests(unittest.TestCase):
             self.assertEqual(
                 (root / 'calls').read_text().splitlines(),
                 [
+                    'status verbose',
                     'default deny incoming',
                     *[f'allow proto tcp from 10.117.0.0/17 to any port {port}' for port in (3001, 3003, 30873)],
                     '--force enable',
                 ],
             )
             self.assertEqual(self.read_docker_user(root), EXPECTED_DOCKER_USER_RULES)
+
+    def test_repeated_boot_skips_ufw_reload_only_for_matching_live_rules(self):
+        status = """Status: active
+Default: deny (incoming), allow (outgoing), deny (routed)
+3001/tcp     ALLOW IN    10.117.0.0/17
+3003/tcp     ALLOW IN    10.117.0.0/17
+30873/tcp    ALLOW IN    10.117.0.0/17
+"""
+        for label, output in [
+            ('ready', status),
+            ('inactive', status.replace('Status: active', 'Status: inactive')),
+            ('wrong-default', status.replace('deny (incoming)', 'allow (incoming)')),
+            ('wrong-cidr', status.replace('10.117', '10.118')),
+            ('missing-port', status.replace('30873/tcp', '30873/udp')),
+            ('unrecognized', ''),
+        ]:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                script = '#!/bin/bash\necho "$*" >> "$RECORD"\nif [[ "$*" == "status verbose" ]]; then echo "$STATUS"; fi\n'
+                env = self.setup_mocks(root, ufw_script=script, initial_chains={})
+                result = subprocess.run(['bash', str(RUN)], env={**env, 'STATUS': output}, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = (root / 'calls').read_text().splitlines()
+                if label == 'ready':
+                    self.assertEqual(calls, ['status verbose'])
+                else:
+                    self.assertIn('--force enable', calls)
+                self.assertEqual(self.read_docker_user(root), EXPECTED_DOCKER_USER_RULES)
 
     def test_rejects_invalid_cluster_pod_cidr(self):
         with tempfile.TemporaryDirectory() as directory:

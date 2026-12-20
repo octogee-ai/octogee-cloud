@@ -22,6 +22,18 @@ if command == 'curl':
 elif command == 'df':
     print('Filesystem 1024-blocks Used Available Capacity Mounted')
     print('fixture 0 0 33554432 0% /')
+elif command == 'iptables' and 'DOCKER-USER' in args:
+    # The firewall reads the chain back after installing its managed prefix.
+    state = root/'docker-user.json'
+    rules = json.loads(state.read_text()) if state.exists() else []
+    op, chain, *rest = args[1:] if args[0] == '-w' else args
+    if op == '-S':
+        for rule in rules: print('-A', chain, *rule)
+    elif op == '-I': rules.insert(int(rest[0])-1, rest[1:])
+    elif op == '-A': rules.append(rest)
+    elif op == '-D': rules.pop(int(rest[0])-1)
+    elif op != '-N': sys.exit(2)
+    state.write_text(json.dumps(rules))
 elif command == 'ufw':
     with (root/'events').open('a') as out: out.write(json.dumps(['ufw', *args])+'\\n')
 elif command == 'docker':
@@ -106,7 +118,8 @@ describe("native VM bootstrap supervision", () => {
       expect(await done, output).toBe(0);
       expect(output).toContain("bootstrap metadata changed; restarting the agent");
       const events = (await readFile(`${root}/events`, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as string[]);
-      expect(events.slice(0, 5)).toEqual([
+      expect(events.slice(0, 6)).toEqual([
+        ["ufw", "status", "verbose"],
         ["ufw", "default", "deny", "incoming"],
         ...[3001, 3003, 30873].map((port) => ["ufw", "allow", "proto", "tcp", "from", "10.117.0.0/17", "to", "any", "port", String(port)]),
         ["ufw", "--force", "enable"],
