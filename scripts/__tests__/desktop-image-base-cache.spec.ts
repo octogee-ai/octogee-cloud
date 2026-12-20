@@ -29,6 +29,10 @@ trap 'rm -rf "$payload"' EXIT
 cp "$repo_root/desktop/image/pipeline.sh" "$repo_root/desktop/image/customize.sh" "$repo_root/desktop/image/registry.sh" "$payload/"
 cp -R "$repo_root/desktop/image/cidata" "$repo_root/desktop/image/rootfs" "$payload/"
 cp -R "$repo_root/desktop/rootfs" "$payload/desktop-rootfs"
+# The helper ships even when the service is disabled. Include the binary's
+# actual bytes and mode in the independently assembled cache fixture.
+(cd "$repo_root/desktop/image/openshell-quota" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOWORK=off go build -trimpath -buildvcs=false -o "$payload/rootfs/usr/local/bin/octo-openshell-quota" .)
+test -x "$payload/rootfs/usr/local/bin/octo-openshell-quota"
 python3 "$fingerprint_script" "$payload" "4.6.0" "84fcde71310d0e121099653788a5e36f7d46658fcbfbb94fa7fbf4462f1b1c55" "40"`,
       'expected-base-fingerprint',
       repoRoot,
