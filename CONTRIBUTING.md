@@ -61,8 +61,12 @@ failing behavioral tests *first* before changing code behavior: tests must
 verify externally observable behavior, invariants, and realistic scale (never
 internal implementation details). Never copy/paste production code into tests,
 test code into production code, or queries/logic verbatim across languages or
-modules without independently validating query plans and scale behavior. Do not
-commit generated `dist/` directories or `package-lock.json` files.
+modules without independently validating query plans and scale behavior. When
+writing, reviewing, or sweeping tests, follow
+[`.agents/skills/test-audit/SKILL.md`](.agents/skills/test-audit/SKILL.md) (and
+[`CAMPAIGN.md`](.agents/skills/test-audit/CAMPAIGN.md) for whole-subsystem
+pruning). Do not commit generated `dist/` directories or `package-lock.json`
+files.
 
 ## Open a pull request
 
