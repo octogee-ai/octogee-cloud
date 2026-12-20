@@ -974,7 +974,7 @@ func (m *moveSession) rebindDestination(ctx context.Context) error {
 	if in.BuilderLease != "" || m.onlySourceChanged() {
 		return m.rebindFlushedSource(ctx, blocked)
 	}
-	if m.ProveReplacement == nil || m.phase != finalStep || in.BuilderLease != "" || in.ReturnInstance != "" || op.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" || m.Transfer == nil || m.Transfer.RestoredTo != "" || op.SchedulerHandoff["forwardRecovery"] == nil {
+	if m.ProveReplacement == nil || m.phase != finalStep || in.BuilderLease != "" || op.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" || m.Transfer == nil || m.Transfer.RestoredTo != "" || op.SchedulerHandoff["forwardRecovery"] == nil {
 		return blocked
 	}
 	var old surge.SurgePod
