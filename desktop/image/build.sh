@@ -323,6 +323,10 @@ cp -R "$HERE/../rootfs" "$payload/desktop-rootfs"
 if [[ -n "$openshell_env_args" ]]; then
   printf '%s\n' "$openshell_env_args" > "$payload/openshell-build-inputs"
 fi
+if [[ "${OCTOGEE_INSTALL_OPENSHELL:-0}" == 1 || -n "${OPENSHELL_GATEWAY_SHA256:-}" || -n "${OPENSHELL_SHA256:-}" ]]; then
+  (cd "$HERE/openshell-quota" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOWORK=off \
+    go build -trimpath -buildvcs=false -o "$payload/rootfs/usr/local/bin/octo-openshell-quota" .)
+fi
 BASE_FINGERPRINT="$(compute_base_fingerprint "$payload")"
 BASE_IMAGE_NAME="octogee-computer-base-${BASE_FINGERPRINT:0:24}"
 COPYFILE_DISABLE=1 tar -C "$payload" -czf "$payload.tgz" .

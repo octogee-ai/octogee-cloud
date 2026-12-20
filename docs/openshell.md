@@ -53,6 +53,40 @@ any release, record the deployed versions, effective policy and functional
 results on the actual target. Shared also needs verified lifecycle cleanup, quotas,
 credential scoping and independent approval of tenant isolation. See [#1457](https://github.com/octogee-ai/octogee-cloud/issues/1457).
 
+### Docker resource limits on a fresh worker
+
+The opt-in x86-64 image build requires Go 1.23 or later. It builds the
+[quota service](../desktop/image/openshell-quota) with the standard library
+and includes it in the base fingerprint. The pinned Docker driver uses a
+root-only systemd socket. Treat this socket like the Docker daemon socket.
+Never mount either one into an agent or expose it over the network.
+
+On a dedicated Shared worker, install the same service binary, socket and
+service units, slice and driver TOML before starting the gateway. The Shared
+chart configures a client only. Verify the worker independently. Run
+`sudo /usr/local/bin/octo-openshell-quota check` and inspect the running
+workload and supervisor cgroups below `/sys/fs/cgroup/octosandboxes.slice/`.
+
+| Scope | CPUs | Memory | Swap | Tasks |
+| --- | ---: | ---: | ---: | ---: |
+| Each new container created by the driver, including helpers and supervisors | 1 | 1 GiB | 0 | 2,048 |
+| All of these containers on the host combined | 2 | 4 GiB | 0 | 4,096 |
+
+The service checks for systemd, Docker's cgroup v2 controls and the slice
+limits at startup and before each create. It fills omitted limits, retains
+smaller positive limits, rejects excessive requests and blocks container
+updates through this socket. The gateway client and unrelated containers
+keep their existing budgets. These are initial canary values. They need
+capacity testing under representative loads.
+
+Use fresh placements. Old containers retain their original settings.
+Drain and retire them before moving to a new image. For rollback withdraw
+the placement and return to the last qualified image with OpenShell disabled.
+Do not switch the driver back to a direct Docker socket on an occupied host.
+The service trusts the pinned driver. It does not provide tenant authorization,
+per-workspace fairness, persistent storage limits or a sandbox count limit.
+Keep Shared exec and process denied.
+
 ## Self-hosted connectors
 
 By default, the lightweight Octogee Cloud connectors (`deploy/connectors/`) give

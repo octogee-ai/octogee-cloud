@@ -1,0 +1,9 @@
+[Unit]
+Description=Combined budget for OpenShell Docker containers
+
+[Slice]
+CPUQuota=200%
+CPUQuotaPeriodSec=100ms
+MemoryMax=4G
+MemorySwapMax=0
+TasksMax=4096
