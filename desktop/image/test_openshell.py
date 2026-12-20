@@ -335,6 +335,7 @@ class OpenShellSystemdAndWrapperTests(unittest.TestCase):
         unit = SERVICE.read_text()
         self.assertIn('After=network-online.target docker.service', unit)
         self.assertIn('Before=octo-gateway-agent.service', unit)
+        self.assertIn('WantedBy=multi-user.target docker.service', unit)
         self.assertIn('OPENSHELL_GATEWAY_HOST=127.0.0.1', unit)
         self.assertIn('OPENSHELL_BIND_ADDRESS=127.0.0.1', unit)
         self.assertIn('StateDirectory=octogee/openshell', unit)

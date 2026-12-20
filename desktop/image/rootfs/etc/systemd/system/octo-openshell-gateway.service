@@ -48,4 +48,5 @@ NoNewPrivileges=true
 ProtectHome=true
 
 [Install]
-WantedBy=multi-user.target
+# Retry the full dependency chain when Docker recovers from a failed boot.
+WantedBy=multi-user.target docker.service
