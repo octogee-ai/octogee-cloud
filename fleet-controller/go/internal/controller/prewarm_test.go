@@ -590,6 +590,31 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if staleOp.Status != "failed" || staleOp.Output["prewarmState"] != "superseded" || staleOp.NextAttemptAt != nil {
 		t.Fatalf("controller did not supersede untouched pending prewarm on wake: %+v", staleOp)
 	}
+	// An untouched pending background prewarm on a draining Shared source must
+	// also yield when a migration off that draining source is queued for the owner.
+	check(db.Gateways.PatchRoot(ctx, source, map[string]any{"desiredStatus": "draining"}, nil))
+	check(db.Journal.CreateOperation(ctx, map[string]any{
+		"id": "stale-prewarm-drain-move", "kind": "prewarm-gateway", "status": "pending",
+		"createdAt": now - 9, "createdBy": "fixture", "gatewayId": id, "inputUid": uid,
+		"input": map[string]any{"gatewayId": id, "uid": uid, "mode": "guest-release", "environmentRollout": true, "generation": 3, "payload": payload},
+		"steps": []any{},
+	}))
+	check(db.Journal.CreateOperation(ctx, map[string]any{
+		"id": "drain-move-off-source", "kind": "migrate-user", "status": "pending",
+		"createdAt": now - 8, "createdBy": "operator", "gatewayId": "shared-new", "inputUid": uid,
+		"input": map[string]any{"uid": uid, "fromGatewayId": source, "toGatewayId": "shared-new"},
+		"steps": []any{},
+	}))
+	drainPrewarm, err := db.Journal.GetOperation(ctx, "stale-prewarm-drain-move")
+	check(err)
+	check(d.prewarmGuest(ctx, *drainPrewarm))
+	drainPrewarm, err = db.Journal.GetOperation(ctx, "stale-prewarm-drain-move")
+	check(err)
+	if drainPrewarm.Status != "failed" || drainPrewarm.Output["prewarmState"] != "superseded" || drainPrewarm.NextAttemptAt != nil {
+		t.Fatalf("controller did not supersede untouched pending prewarm on draining source with queued move: %+v", drainPrewarm)
+	}
+	check(db.Journal.PatchOperation(ctx, "drain-move-off-source", map[string]any{"status": "succeeded", "completedAt": now}, nil))
+	check(db.Gateways.PatchRoot(ctx, source, map[string]any{"desiredStatus": "running"}, nil))
 	check(db.Journal.CreateOperation(ctx, map[string]any{
 		"id": "running-prewarm-blocks-alloc", "kind": "prewarm-gateway", "status": "running",
 		"createdAt": now - 9, "startedAt": now - 8, "createdBy": "fixture", "gatewayId": id, "inputUid": uid,
