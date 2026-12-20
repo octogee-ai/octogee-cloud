@@ -1,0 +1,27 @@
+{
+  "ruleA": [
+    "core/src/connectors/kms.ts::_setKmsClientForTesting",
+    "core/src/deployment-environment.ts::resetDeploymentTargetsForTests",
+    "core/src/http-candidates/chat-proxy/openclaw/device-identity.ts::__resetOpenClawDeviceIdentityForTest",
+    "core/src/http-candidates/chat-proxy/openclaw/gateway-token.ts::__resetGatewayTokenCacheForTest",
+    "core/src/local-default-agent-wired.ts::_resetMigratingInProcessPinsForTests",
+    "core/src/user-lifecycle.ts::_inFlightUidsHasForTests",
+    "core/src/user-lifecycle.ts::_resetInFlightUidsForTests",
+    "scripts/lib/firebase-reach.ts::coreTestOnlyDependencies"
+  ],
+  "ruleB": {
+    "core/src/model-credentials/byot-sync-auth-wording.spec.ts": 1,
+    "gateway-supervisor/go/internal/sysconfig/tool_lists_test.go": 1,
+    "platform-api/go/internal/internalroutes/product_contract_test.go": 1,
+    "scripts/__tests__/build-extensions.spec.ts": 1,
+    "scripts/__tests__/ci-check-packages.spec.ts": 1,
+    "scripts/__tests__/eks-install.spec.ts": 1,
+    "scripts/__tests__/workspace-identity-boot.spec.ts": 3,
+    "tests/specs/agent-conversation-wire.spec.ts": 2,
+    "tests/specs/entrypoint-gateway-token.spec.ts": 4,
+    "tests/specs/gateway-entrypoint-scripts.spec.ts": 1,
+    "tests/specs/gateway-entrypoint.spec.ts": 10,
+    "tests/specs/isolated-base-inputs.spec.ts": 1,
+    "tests/specs/openclaw-template-default-model.spec.ts": 2
+  }
+}
