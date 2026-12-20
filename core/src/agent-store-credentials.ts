@@ -153,33 +153,44 @@ function lockSchemaRelation(schema: string, source: string, object: SchemaRelati
 }
 
 const READ_ONLY_REBUILD_GRANTEES = `
+  WITH namespace AS (
+    SELECT oid, nspowner, nspacl
+    FROM pg_catalog.pg_namespace
+    WHERE nspname = $1
+  ),
+  relations AS (
+    SELECT oid, relkind, relacl
+    FROM pg_catalog.pg_class
+    WHERE relnamespace = (SELECT oid FROM namespace)
+  ),
+  acl_entries AS (
+    SELECT a.grantee AS oid, true AS from_object,
+      (a.privilege_type <> 'USAGE' OR a.is_grantable) AS bad
+    FROM namespace n, LATERAL pg_catalog.aclexplode(n.nspacl) a
+    WHERE n.nspacl IS NOT NULL
+    UNION ALL
+    SELECT a.grantee AS oid, true AS from_object,
+      (c.relkind NOT IN ('r', 'p', 'v') OR a.privilege_type <> 'SELECT' OR a.is_grantable) AS bad
+    FROM relations c, LATERAL pg_catalog.aclexplode(c.relacl) a
+    WHERE c.relacl IS NOT NULL
+    UNION ALL
+    SELECT a.grantee AS oid, false AS from_object, true AS bad
+    FROM relations c
+    JOIN pg_catalog.pg_attribute col ON col.attrelid = c.oid,
+    LATERAL pg_catalog.aclexplode(col.attacl) a
+    WHERE col.attacl IS NOT NULL
+  ),
+  grantee_summary AS (
+    SELECT oid
+    FROM acl_entries
+    GROUP BY oid
+    HAVING bool_or(from_object) AND NOT bool_or(bad)
+  )
   SELECT r.rolname
-  FROM pg_catalog.pg_namespace n
-  JOIN pg_catalog.pg_roles r ON NOT r.rolcanlogin AND r.rolname ~ '^octogee_(shared|builder)_[0-9a-f]{24}$'
-  WHERE n.nspname = $1
-    AND r.oid <> n.nspowner
-    AND (
-      EXISTS (SELECT 1 FROM LATERAL pg_catalog.aclexplode(n.nspacl) a WHERE a.grantee = r.oid)
-      OR EXISTS (
-        SELECT 1 FROM pg_catalog.pg_class c, LATERAL pg_catalog.aclexplode(c.relacl) a
-        WHERE c.relnamespace = n.oid AND a.grantee = r.oid
-      )
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM LATERAL pg_catalog.aclexplode(n.nspacl) a
-      WHERE a.grantee = r.oid AND (a.privilege_type <> 'USAGE' OR a.is_grantable)
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM pg_catalog.pg_class c, LATERAL pg_catalog.aclexplode(c.relacl) a
-      WHERE c.relnamespace = n.oid AND a.grantee = r.oid
-        AND (c.relkind NOT IN ('r', 'p', 'v') OR a.privilege_type <> 'SELECT' OR a.is_grantable)
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM pg_catalog.pg_class c
-      JOIN pg_catalog.pg_attribute col ON col.attrelid = c.oid,
-      LATERAL pg_catalog.aclexplode(col.attacl) a
-      WHERE c.relnamespace = n.oid AND a.grantee = r.oid
-    )
+  FROM namespace n
+  JOIN grantee_summary g ON g.oid <> n.nspowner
+  JOIN pg_catalog.pg_roles r ON r.oid = g.oid
+    AND NOT r.rolcanlogin AND r.rolname ~ '^octogee_(shared|builder)_[0-9a-f]{24}$'
   ORDER BY r.rolname`;
 
 async function revokeReadOnlyRebuildGrants(client: Queryable, schema: string): Promise<void> {
@@ -519,19 +530,28 @@ export function createAgentStoreCredentialProvisioner(
 }
 
 const HELD_RETURN_STORE_CUSTODY = `
-WITH roles AS (
+WITH RECURSIVE roles AS (
   SELECT source.oid AS source, target.oid AS target, owner.oid AS owner,
     shared.oid AS shared, source.rolcanlogin AND NOT source.rolsuper
       AND CASE WHEN $6::boolean THEN target.oid IS NULL OR NOT target.rolcanlogin ELSE target.rolcanlogin END AS valid
   FROM pg_roles source LEFT JOIN pg_roles target ON target.rolname = $2
   CROSS JOIN pg_roles owner LEFT JOIN pg_roles shared ON shared.rolname = $4
   WHERE source.rolname = $1 AND owner.rolname = $3
+), target_chain(oid, can_usage, can_set) AS (
+  SELECT target, true, true FROM roles WHERE target IS NOT NULL
+  UNION
+  SELECT m.roleid, c.can_usage AND m.inherit_option, c.can_set AND m.set_option
+  FROM pg_catalog.pg_auth_members m
+  JOIN target_chain c ON c.oid = m.member
+  WHERE (c.can_usage AND m.inherit_option) OR (c.can_set AND m.set_option)
+), target_role_oids AS (
+  SELECT oid FROM target_chain
+  UNION
+  SELECT shared FROM roles WHERE shared IS NOT NULL
 ), target_roles AS (
   SELECT r.oid, r.rolsuper, r.rolcreaterole
-  FROM pg_roles r, roles
-  WHERE r.oid = roles.target OR r.oid = roles.shared
-    OR (roles.target IS NOT NULL AND (pg_has_role(roles.target, r.oid, 'USAGE')
-      OR pg_has_role(roles.target, r.oid, 'SET')))
+  FROM pg_roles r
+  JOIN target_role_oids t ON t.oid = r.oid
 ), stores AS (
   SELECT n.oid, n.nspowner
   FROM pg_namespace n WHERE n.nspname = ANY($5::text[])
@@ -838,6 +858,72 @@ export function createAgentStoreOwnershipTransferer(
   };
 }
 
+type CandidateSchemaRow = {
+  nspname: string;
+  oid: string;
+  rolname: string;
+  has_schema_meta_table: boolean;
+  bad_meta_type: boolean;
+};
+
+const SHARED_SCHEMA_META_BATCH_SIZE = 200;
+
+const ERASURE_CANDIDATES_WITH_METADATA_SQL = `
+  WITH candidates AS (
+    SELECT n.oid, n.nspname, r.rolname
+    FROM pg_catalog.pg_namespace n
+    JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
+    WHERE r.rolname = $1
+      OR (r.rolname ~ '^octogee_shared_[0-9a-f]{24}$' AND NOT r.rolcanlogin)
+      OR ((r.rolname LIKE 'octogee_gateway_%' OR r.rolname LIKE 'octogee_unclaimed_%')
+        AND r.oid IN (SELECT m.member FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles parent ON parent.oid = m.roleid WHERE parent.rolname = $1))
+  ),
+  meta_classes AS (
+    SELECT c.relnamespace,
+      bool_or(c.relname = 'schema_meta' AND c.relkind = 'r') AS has_schema_meta_table,
+      bool_or(EXISTS (
+        SELECT 1 FROM pg_catalog.pg_attribute a
+        WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+          AND ((c.relname = 'schema_meta' AND a.attname IN ('meta_key', 'role', 'agent_id'))
+            OR (c.relname = 'openclaw_schema_meta' AND a.attname IN ('store', 'store_id')))
+          AND a.atttypid <> 'pg_catalog.text'::regtype
+      )) AS bad_meta_type
+    FROM pg_catalog.pg_class c
+    JOIN candidates cand ON cand.oid = c.relnamespace
+    WHERE c.relname IN ('schema_meta', 'openclaw_schema_meta')
+    GROUP BY c.relnamespace
+  )
+  SELECT cand.nspname, cand.oid::text AS oid, cand.rolname,
+    coalesce(mc.has_schema_meta_table, false) AS has_schema_meta_table,
+    coalesce(mc.bad_meta_type, false) AS bad_meta_type
+  FROM candidates cand
+  LEFT JOIN meta_classes mc ON mc.relnamespace = cand.oid
+  ORDER BY cand.nspname`;
+
+async function findMatchingSharedAgentSchemas(
+  client: pg.Client,
+  schemas: readonly string[],
+  slug: string,
+): Promise<Set<string>> {
+  const matched = new Set<string>();
+  const coachId = `octogee-${slug}-coach`;
+  const projPrefix = `octogee-${slug}-proj-`;
+  for (let i = 0; i < schemas.length; i += SHARED_SCHEMA_META_BATCH_SIZE) {
+    const batch = schemas.slice(i, i + SHARED_SCHEMA_META_BATCH_SIZE);
+    const sql = batch
+      .map(
+        (schema) =>
+          `SELECT ${literal(schema)} AS nspname, agent_id FROM ${identifier(schema)}.schema_meta WHERE meta_key = 'primary' AND role = 'agent' AND (agent_id = $1 OR starts_with(agent_id, $2))`,
+      )
+      .join(" UNION ALL ");
+    const result = await client.query<{ nspname: string; agent_id: string }>(sql, [coachId, projPrefix]);
+    for (const row of result.rows) {
+      if (agentIdBelongsToSlug(row.agent_id, slug)) matched.add(row.nspname);
+    }
+  }
+  return matched;
+}
+
 async function assertNoUserAgentStoresInDatabase(
   adminDsn: string,
   user: { uid: string; slug: string },
@@ -848,16 +934,23 @@ async function assertNoUserAgentStoresInDatabase(
   await client.connect();
   try {
     await client.query("SET search_path = pg_catalog");
-    const namespaces = await client.query("SELECT n.nspname, r.rolname FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner WHERE r.rolname = $1 OR (r.rolname ~ '^octogee_shared_[0-9a-f]{24}$' AND NOT r.rolcanlogin) OR ((r.rolname LIKE 'octogee_gateway_%' OR r.rolname LIKE 'octogee_unclaimed_%') AND r.oid IN (SELECT m.member FROM pg_auth_members m JOIN pg_roles parent ON parent.oid = m.roleid WHERE parent.rolname = $1))", [owner]);
-    for (const { nspname, rolname } of namespaces.rows) {
-      if (isSharedSlotRole(rolname)) {
-        const isAgent = await client.query("SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'schema_meta' AND c.relkind = 'r'", [nspname]);
-        if (!isAgent.rowCount) continue;
-        // eslint-disable-next-line sonarjs/sql-queries -- The schema identifier is escaped; metadata filters are constants.
-        const metadata = await client.query(`SELECT agent_id FROM ${identifier(nspname)}.schema_meta WHERE meta_key = 'primary' AND role = 'agent'`);
-        if (!metadata.rows.length || !agentIdBelongsToSlug(metadata.rows[0].agent_id, user.slug)) continue;
+    const namespaces = await client.query<CandidateSchemaRow>(ERASURE_CANDIDATES_WITH_METADATA_SQL, [owner]);
+    const sharedSchemas: string[] = [];
+    for (const row of namespaces.rows) {
+      if (!isSharedSlotRole(row.rolname)) {
+        throw new Error(`PostgreSQL agent stores remain for user ${user.slug}; explicit database erasure is required before account deletion can complete`);
       }
-      throw new Error(`PostgreSQL agent stores remain for user ${user.slug}; explicit database erasure is required before account deletion can complete`);
+      if (!row.has_schema_meta_table) continue;
+      if (row.bad_meta_type) {
+        throw new Error(`Agent-store erasure metadata type changed: ${row.nspname}`);
+      }
+      sharedSchemas.push(row.nspname);
+    }
+    if (sharedSchemas.length > 0) {
+      const matched = await findMatchingSharedAgentSchemas(client, sharedSchemas, user.slug);
+      if (matched.size > 0) {
+        throw new Error(`PostgreSQL agent stores remain for user ${user.slug}; explicit database erasure is required before account deletion can complete`);
+      }
     }
   } finally { await client.end(); }
 }
@@ -948,25 +1041,20 @@ function erasureIdentityBelongsToUser(identity: AgentStoreErasureIdentity, slug:
 }
 
 async function discoverAgentStoreErasureTargets(client: pg.Client, user: { uid: string; slug: string }, owner: string): Promise<AgentStoreErasureTarget[]> {
-  const candidates = await client.query(`
-    SELECT n.nspname, n.oid::text AS oid, r.rolname FROM pg_catalog.pg_namespace n
-    JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
-    WHERE r.rolname = $1
-      OR (r.rolname ~ '^octogee_shared_[0-9a-f]{24}$' AND NOT r.rolcanlogin)
-      OR ((r.rolname LIKE 'octogee_gateway_%' OR r.rolname LIKE 'octogee_unclaimed_%')
-        AND r.oid IN (SELECT m.member FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles parent ON parent.oid = m.roleid WHERE parent.rolname = $1))
-    ORDER BY n.nspname`, [owner]);
+  const candidates = await client.query<CandidateSchemaRow>(ERASURE_CANDIDATES_WITH_METADATA_SQL, [owner]);
+  const sharedSchemas: string[] = [];
+  for (const row of candidates.rows) {
+    if (!isSharedSlotRole(row.rolname) || !row.has_schema_meta_table) continue;
+    if (row.bad_meta_type) throw new Error(`Agent-store erasure metadata type changed: ${row.nspname}`);
+    sharedSchemas.push(row.nspname);
+  }
+  const matchedShared = sharedSchemas.length
+    ? await findMatchingSharedAgentSchemas(client, sharedSchemas, user.slug)
+    : new Set<string>();
   const targets: AgentStoreErasureTarget[] = [];
   for (const row of candidates.rows) {
     const sharedOwner = isSharedSlotRole(row.rolname);
-    if (sharedOwner) {
-      const agentTable = await client.query(`SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = $1 AND c.relname = 'schema_meta' AND c.relkind = 'r'`, [row.nspname]);
-      if (!agentTable.rowCount) continue;
-      await assertAgentErasureMetadataTypes(client, row.nspname);
-      const metadata = await client.query(`SELECT agent_id FROM ${identifier(row.nspname)}.schema_meta WHERE meta_key = 'primary' AND role = 'agent'`);
-      if (!metadata.rows.some(entry => agentIdBelongsToSlug(entry.agent_id, user.slug))) continue;
-    }
+    if (sharedOwner && !matchedShared.has(row.nspname)) continue;
     const identity = await agentStoreErasureIdentity(client, row.nspname);
     if (!erasureIdentityBelongsToUser(identity, user.slug, sharedOwner)) {
       throw new Error(`Agent-store erasure found foreign user data: ${row.nspname}`);

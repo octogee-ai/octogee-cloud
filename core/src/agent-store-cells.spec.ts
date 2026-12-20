@@ -455,7 +455,7 @@ describe("cell-aware credentials, handoffs, erasure, and cross-cell refusal", ()
       return {
         connect: vi.fn(async () => undefined),
         query: vi.fn(async (sql: string) => {
-          if (sql.includes("FROM pg_namespace") && dsn === CELL_1_ADMIN) {
+          if (sql.includes("pg_namespace") && sql.includes("pg_roles") && dsn === CELL_1_ADMIN) {
             return { rows: [{ nspname: "agent_leaked_bob", rolname: "octogee_builder_leaked" }], rowCount: 1 };
           }
           return { rows: [], rowCount: 0 };

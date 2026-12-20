@@ -72,6 +72,12 @@ func (t ErasureTarget) identity(ctx context.Context, tx pgx.Tx, slug string) (Er
 			return t, false, nil
 		}
 	}
+	return t.readIdentity(ctx, tx, slug)
+}
+
+func (t ErasureTarget) readIdentity(ctx context.Context, tx pgx.Tx, slug string) (ErasureTarget, bool, error) {
+	invalid := errors.New("agent store identity or metadata changed")
+	schema := schemaIdentifier(t.Schema)
 	var agent *string
 	rows, err := tx.Query(ctx, "SELECT s.store,s.store_id,m.role,m.agent_id FROM "+schema+".openclaw_schema_meta s CROSS JOIN "+schema+".schema_meta m WHERE m.meta_key='primary'")
 	if err != nil {
@@ -93,6 +99,48 @@ func (t ErasureTarget) identity(ctx context.Context, tx pgx.Tx, slug string) (Er
 	return t, true, nil
 }
 
+const sharedSchemaMetaBatchSize = 200
+
+func findMatchingSharedAgentSchemas(ctx context.Context, tx pgx.Tx, schemas []string, slug string) (map[string]bool, error) {
+	matched := map[string]bool{}
+	if !namePattern.MatchString(slug) || len(schemas) == 0 {
+		return matched, nil
+	}
+	coachID := "octogee-" + slug + "-coach"
+	projPrefix := "octogee-" + slug + "-proj-"
+	for start := 0; start < len(schemas); start += sharedSchemaMetaBatchSize {
+		end := min(start+sharedSchemaMetaBatchSize, len(schemas))
+		batch := schemas[start:end]
+		arms := make([]string, len(batch))
+		args := make([]any, 2+len(batch))
+		args[0] = coachID
+		args[1] = projPrefix
+		for i, s := range batch {
+			args[2+i] = s
+			arms[i] = fmt.Sprintf("SELECT $%d::text AS nspname, coalesce(agent_id, '') AS agent_id FROM %s.schema_meta WHERE meta_key='primary' AND role='agent' AND (agent_id=$1 OR starts_with(agent_id, $2))", 3+i, schemaIdentifier(s))
+		}
+		rows, err := tx.Query(ctx, strings.Join(arms, " UNION ALL "), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var nspname, agentID string
+			if err := rows.Scan(&nspname, &agentID); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if AgentForSlug(agentID, slug) {
+				matched[nspname] = true
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return matched, nil
+}
+
 func storeNames(ctx context.Context, tx pgx.Tx, q string, args ...any) ([]string, error) {
 	rows, err := tx.Query(ctx, q, args...)
 	if err != nil {
@@ -101,21 +149,49 @@ func storeNames(ctx context.Context, tx pgx.Tx, q string, args ...any) ([]string
 	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 func (e ErasureCustody) discover(ctx context.Context, tx pgx.Tx) ([]ErasureTarget, error) {
+	invalid := errors.New("agent store identity or metadata changed")
+	type candidate struct {
+		target        ErasureTarget
+		metaSafe      bool
+		hasSchemaMeta bool
+		badMetaType   bool
+		shared        bool
+	}
 	rows, err := tx.Query(ctx, eraseCandidatesSQL, e.Owner)
 	if err != nil {
 		return nil, err
 	}
-	candidates, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (ErasureTarget, error) {
-		var t ErasureTarget
-		err := row.Scan(&t.Schema, &t.OID, &t.Owner)
-		return t, err
+	candidates, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (candidate, error) {
+		var c candidate
+		err := row.Scan(&c.target.Schema, &c.target.OID, &c.target.Owner, &c.metaSafe, &c.hasSchemaMeta, &c.badMetaType)
+		c.shared = sharedOwner.MatchString(c.target.Owner)
+		return c, err
 	})
+	if err != nil {
+		return nil, err
+	}
+	var sharedSchemas []string
+	for _, entry := range candidates {
+		if entry.shared && !entry.hasSchemaMeta {
+			continue
+		}
+		if !entry.metaSafe || entry.badMetaType {
+			return nil, invalid
+		}
+		if entry.shared {
+			sharedSchemas = append(sharedSchemas, entry.target.Schema)
+		}
+	}
+	matchedShared, err := findMatchingSharedAgentSchemas(ctx, tx, sharedSchemas, e.Slug)
 	if err != nil {
 		return nil, err
 	}
 	targets := []ErasureTarget{}
 	for _, entry := range candidates {
-		t, owned, err := entry.identity(ctx, tx, e.Slug)
+		if entry.shared && (!entry.hasSchemaMeta || !matchedShared[entry.target.Schema]) {
+			continue
+		}
+		t, owned, err := entry.target.readIdentity(ctx, tx, e.Slug)
 		if err != nil {
 			return nil, err
 		}
