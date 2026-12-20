@@ -44,7 +44,7 @@ func TestCreate(t *testing.T) {
 				t.Errorf("wrong create %s", b)
 			}
 			w.WriteHeader(201)
-		}), func() error { checked = true; return nil })
+		}), func([]byte) error { checked = true; return nil })
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("POST", tc.path, strings.NewReader(tc.body)))
 		if w.Code != 201 {
@@ -54,7 +54,7 @@ func TestCreate(t *testing.T) {
 }
 
 func TestRejectBeforeDocker(t *testing.T) {
-	h := handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("unexpected call to Docker") }), func() error { return errors.New("missing budget") })
+	h := handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("unexpected call to Docker") }), func([]byte) error { return errors.New("missing budget") })
 	for _, data := range []string{`null`, `{`, `{"hostconfig":{}}`, `{"HostConfig":{"Memory":-1}}`, `{"HostConfig":{"NanoCpus":1000000001}}`, `{"HostConfig":{"PidsLimit":2049}}`, `{"HostConfig":{"Memory":2147483648}}`, `{"HostConfig":{"CpuQuota":4000}}`, strings.Repeat(" ", maxCreate+1)} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("POST", "/v1.45/containers/create", strings.NewReader(data)))

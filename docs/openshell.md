@@ -83,9 +83,35 @@ Use fresh placements. Old containers retain their original settings.
 Drain and retire them before moving to a new image. For rollback withdraw
 the placement and return to the last qualified image with OpenShell disabled.
 Do not switch the driver back to a direct Docker socket on an occupied host.
-The service trusts the pinned driver. It does not provide tenant authorization,
-per-workspace fairness, persistent storage limits or a sandbox count limit.
-Keep Shared exec and process denied.
+The service trusts the pinned driver. Keep Shared exec and process denied.
+
+### Retained workloads and disk space
+
+Each host admits up to four workload containers, including at most two
+per OpenShell workspace. These are initial canary values. A stopped workload
+retains its slot until Docker removes its writable layer. Restarting an
+existing sandbox and creating its supervisor do not consume additional slots.
+The service serializes creates on its private socket and reads the live
+Docker inventory, including stopped containers. The pinned driver supplies
+the role, workspace and sandbox ID labels. Requalify these labels with
+every driver update. Run one quota service per Docker engine.
+
+New workloads require at least 4 GiB available on each filesystem backing
+`/var/lib/docker` and `/var/lib/containerd`. Verify the actual mount layout
+before placing a worker. These checks use the default data directories.
+On a dedicated worker use a separate bounded data disk for both directories
+and require those mounts before the runtime services start. The image does
+not provision that disk. Existing workloads can continue writing after the
+threshold is crossed. Neither the check nor the worker disk provides a
+per-workspace byte quota or tenant authorization.
+
+A capacity refusal returns HTTP 429 to the driver. OpenShell can retain
+an Error record without a Docker workload. Before retrying, reconcile the
+workspace owner and exact sandbox ID, check for retained state and remove
+only a confirmed failed allocation. Do not delete unrelated stopped workloads
+to free capacity. Check the Docker inventory and available disk space before
+retrying. If an interrupted create has an unknown outcome, reconcile it
+against Docker before submitting another request.
 
 ## Self-hosted connectors
 

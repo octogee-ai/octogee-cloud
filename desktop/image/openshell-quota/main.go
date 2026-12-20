@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -121,7 +122,8 @@ func checkEngine(t http.RoundTripper) error {
 
 var version = regexp.MustCompile("^/v[0-9]+[.][0-9]+/")
 
-func handler(next http.Handler, check func() error) http.Handler {
+func handler(next http.Handler, check func([]byte) error) http.Handler {
+	var creates sync.Mutex
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := version.ReplaceAllString(r.URL.Path, "/")
 		if strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/update") {
@@ -144,11 +146,29 @@ func handler(next http.Handler, check func() error) http.Handler {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			if err := check(); err != nil {
+			// Serialize the inventory read through Docker's create response.
+			// Never hold this lock for wait streams, stop, or removal.
+			creates.Lock()
+			defer creates.Unlock()
+			if r.Context().Err() != nil {
+				return
+			}
+			if err := check(data); err != nil {
+				if errors.Is(err, errCapacity) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = io.WriteString(w, `{"message":"OpenShell worker capacity reached"}`)
+					return
+				}
 				log.Print(err)
 				http.Error(w, "quota controls unavailable", http.StatusServiceUnavailable)
 				return
 			}
+			// A client disconnect must not release the admission lock while
+			// Docker is still committing the container. Match the driver timeout.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 120*time.Second)
+			defer cancel()
+			r = r.WithContext(ctx)
 			r.Body = io.NopCloser(bytes.NewReader(data))
 			r.ContentLength = int64(len(data))
 			r.Header.Del("Content-Length")
@@ -195,7 +215,12 @@ func main() {
 	server := &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
-		Handler:           handler(proxy, check),
+		Handler: handler(proxy, func(data []byte) error {
+			if err := check(); err != nil {
+				return err
+			}
+			return capacity(data, transport, freeBytes)
+		}),
 	}
 	log.Fatal(server.Serve(ln))
 }
