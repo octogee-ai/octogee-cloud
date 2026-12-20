@@ -56,9 +56,13 @@ workspace libraries and run checks across packages. CI selects affected package
 checks via [Checks](.github/workflows/checks.yml) and
 [`.github/check-packages.json`](.github/check-packages.json).
 
-For documentation changes, check links, command accuracy, and the diff. Add
-behavioral tests when changing code behavior. Do not commit generated `dist/`
-directories or `package-lock.json` files.
+For documentation changes, check links, command accuracy, and the diff. Write
+failing behavioral tests *first* before changing code behavior: tests must
+verify externally observable behavior, invariants, and realistic scale (never
+internal implementation details). Never copy/paste production code into tests,
+test code into production code, or queries/logic verbatim across languages or
+modules without independently validating query plans and scale behavior. Do not
+commit generated `dist/` directories or `package-lock.json` files.
 
 ## Open a pull request
 
