@@ -256,7 +256,7 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 		return true
 	}
 	if h.Status != "ready" || !h.HandoffReleased || !versionOK || slices.ContainsFunc(rows, unsettledRow) {
-		return errors.New("shared migration endpoint not settled")
+		return errSharedEndpointNotSettled
 	}
 	rosterOK := false
 	if concurrentSharedDrain {
@@ -465,7 +465,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 					}
 					held = validPrelaunch(pair.root, active, h, scope)
 					if !held && (h.Status != "ready" || !h.HandoffReleased || !ready) {
-						return errors.New("waiting for isolated activation authority")
+						return errIsolatedActivationAuthority
 					}
 				}
 				lastVMRevision = s.Operation.Revision
@@ -639,7 +639,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			meta, _ := obj["metadata"].(map[string]any)
 			uid := textField(meta, "uid")
 			if meta["name"] != prior.Name || uid == "" || uid == prior.UID {
-				return errors.New("waiting for old destination pod to disappear")
+				return errOldDestinationPodPresent
 			}
 		}
 		return d.checkMoveRoster(ctx, to, dst, nil)
@@ -732,7 +732,7 @@ func (d *deploymentReconciler) isolatedEndpoint(ctx context.Context, root platfo
 		return empty, err
 	}
 	if rt == nil {
-		return empty, errors.New("isolated migration target not deployed")
+		return empty, errIsolatedTargetNotDeployed
 	}
 	if value(rt.Runtime) == "cluster" && rt.VM == nil && rt.VMInstance == nil {
 		return d.readMovePod(ctx, id, migrationID != "")
@@ -740,7 +740,7 @@ func (d *deploymentReconciler) isolatedEndpoint(ctx context.Context, root platfo
 	if value(rt.Runtime) != "gce-vm" {
 		return empty, errors.New("isolated runtime changed")
 	}
-	invalid := errors.New("isolated migration guest not current")
+	invalid := errIsolatedGuestNotCurrent
 	rel, err := d.store.Gateways.GetRelease(ctx, id, root.DesiredRelease)
 	if err != nil {
 		return empty, err
@@ -835,7 +835,7 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 	}
 	if stop != nil {
 		if vm.Status != "TERMINATED" {
-			return errors.New("waiting for VM stop")
+			return errWaitingForVMStop
 		}
 		after, err := verifier.VerifiedGuestDisks(ctx, *vm, in.UID, in.From)
 		if err != nil {
@@ -846,7 +846,7 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 		}
 		*stop = after
 	} else if vm.Status != "SUSPENDED" {
-		return errors.New("waiting for VM suspension")
+		return errWaitingForVMSuspension
 	}
 	return check(ctx)
 }

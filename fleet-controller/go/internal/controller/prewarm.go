@@ -776,7 +776,7 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 			}
 		}
 		if vm.Status != s.runtime.VM["status"] {
-			return errors.New("waiting for parked guest")
+			return errWaitingForParkedGuest
 		}
 		if err := d.startGuest(ctx, s, op, disks); errors.Is(err, errSupersededByWake) && adminapi.UntouchedBackgroundPrewarm(op, id) {
 			return d.supersedePendingPrewarm(ctx, op, errSupersededByWake)
@@ -827,10 +827,10 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 	}
 	if s.cold && op.Output["prewarmState"] == "rolling-back" {
 		if vm.Status != "TERMINATED" {
-			return errors.New("waiting for cold prewarm stop")
+			return errWaitingForColdPrewarmStop
 		}
 	} else if vm.Status != "SUSPENDED" {
-		return errors.New("waiting for parked guest")
+		return errWaitingForParkedGuest
 	} else if s.runtime.VM["status"] != "SUSPENDED" {
 		return d.recordVM(ctx, s.root, vm, "observe")
 	}
@@ -854,7 +854,7 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 	return d.guestAuthority(ctx, op, &s, func(tx *platformstate.Store, live parkedGuest) error {
 		now := d.now().UnixMilli()
 		if !adminapi.GuestInstalled(live.root, &live.runtime, nestedMap(op.Input, "payload"), now) || number(live.runtime.VMImages["observedAt"]) < number(op.Output["guestVerifiedAt"]) {
-			return errors.New("suspended guest release is unverified")
+			return errSuspendedGuestReleaseUnverified
 		}
 		out := maps.Clone(op.Output)
 		out["prewarmState"] = "parked"

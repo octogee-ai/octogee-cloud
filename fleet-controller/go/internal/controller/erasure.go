@@ -518,7 +518,7 @@ func (d *deploymentReconciler) eraseAccount(ctx context.Context, op platformstat
 			return err
 		}
 		if !ok {
-			return errors.New("waiting for artifact worker leases")
+			return errArtifactWorkersDraining
 		}
 		return nil
 	}

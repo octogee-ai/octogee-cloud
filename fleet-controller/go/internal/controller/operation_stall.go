@@ -135,10 +135,19 @@ func legacyReadinessDue(op platformstate.OperationRecord, now int64) bool {
 
 func quickReadinessPoll(op platformstate.OperationRecord, cause error) bool {
 	if op.Kind == "prewarm-gateway" {
-		return op.Output["prewarmState"] == "booting"
+		return op.Output["prewarmState"] == "booting" || isDependencyWait(cause)
 	}
-	return op.Kind == "migrate-user" && op.Status == "pending" && len(op.Steps) == 0 && op.StartedAt == nil && op.FirstStartedAt == nil &&
-		op.SchedulerHandoff == nil && op.CutoverCommittedAt == nil && op.Input["durableRebuild"] != true &&
+	if op.Kind == "erase-user" || op.Kind == "suspend-user" {
+		return isDependencyWait(cause)
+	}
+	if op.Kind != "migrate-user" || op.Input["durableRebuild"] == true {
+		return false
+	}
+	if isDependencyWait(cause) {
+		return true
+	}
+	return op.Status == "pending" && len(op.Steps) == 0 && op.StartedAt == nil && op.FirstStartedAt == nil &&
+		op.SchedulerHandoff == nil && op.CutoverCommittedAt == nil &&
 		(errors.Is(cause, errMovePodNotReady) || errors.Is(cause, errMoveRosterMounting) || errors.Is(cause, errPrivateCoachPending))
 }
 

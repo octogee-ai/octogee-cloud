@@ -629,7 +629,7 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 	if err != nil {
 		return err
 	}
-	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.admit-first-boot"}, func(tx *platformstate.Store) error {
+	err = d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.admit-first-boot"}, func(tx *platformstate.Store) error {
 		current, err := tx.Gateways.GetRoot(ctx, id)
 		if err != nil {
 			return err
@@ -693,4 +693,8 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 		}
 		return tx.FleetRegistry.Patch(ctx, id, map[string]any{"release": root.DesiredRelease, "lifecycle": "serving"}, &platformstate.FleetRegistryFence{Revision: rt.Revision, HasVMInstID: true, VMInstanceID: &vm.ID})
 	})
+	if err == nil {
+		d.notifyGatewayTransition(ctx, id)
+	}
+	return err
 }
