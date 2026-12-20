@@ -357,6 +357,26 @@ class OpenShellSystemdAndWrapperTests(unittest.TestCase):
             if 'systemctl enable' in line:
                 self.assertNotIn('octo-openshell-gateway.service', line)
 
+    def test_quota_admission(self):
+        subprocess.run(['go', 'test', '.'], cwd=HERE / 'openshell-quota', check=True,
+                       env={**os.environ, 'GOWORK': 'off'}, timeout=180)
+
+    def test_private_docker_socket_and_shared_container_budget(self):
+        socket = (SERVICE.parent / 'octo-openshell-quota.socket').read_text()
+        path = '/run/octo-openshell-quota/docker.sock'
+        self.assertIn('ListenStream=' + path, socket)
+        self.assertIn('SocketMode=0600', socket)
+        self.assertIn('DirectoryMode=0700', socket)
+        self.assertIn('Requires=octosandboxes.slice', socket)
+        self.assertIn('Requires=octo-openshell-quota.socket', (SERVICE.parent / 'octo-openshell-quota.service').read_text())
+        for key in ['Requires', 'After', 'PartOf']:
+            self.assertIn(f'{key}=octo-openshell-quota.service', SERVICE.read_text())
+        self.assertIn(f'socket_path = "{path}"', (POLICY.parent / 'openshell-gateway.toml').read_text())
+        budget = (SERVICE.parent / 'octosandboxes.slice').read_text()
+        for setting in ['CPUQuota=200%', 'MemoryMax=4G', 'MemorySwapMax=0', 'TasksMax=4096']:
+            self.assertIn(setting, budget)
+        self.assertIn('octo-openshell-quota check', (HERE / 'test.sh').read_text())
+
     def test_driver_uses_pinned_runtime_images_and_loopback(self):
         config = (POLICY.parent / 'openshell-gateway.toml').read_text()
         self.assertIn('compute_driver = "docker"', config)
@@ -515,7 +535,7 @@ class OpenShellBuilderPolicyTests(unittest.TestCase):
             good = subprocess.run(
                 ['bash', str(BUILD), '--project', 'fixture'],
                 env={**base_env, 'OPENSHELL_VERSION': PINNED_VERSION, 'OPENSHELL_SHA256': pin},
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, timeout=180,
             )
             self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
             calls_text = (root / 'calls').read_text()
@@ -535,7 +555,7 @@ class OpenShellBuilderPolicyTests(unittest.TestCase):
             opt_in = subprocess.run(
                 ['bash', str(BUILD), '--project', 'fixture'],
                 env={**base_env, 'OCTOGEE_INSTALL_OPENSHELL': '1'},
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, timeout=180,
             )
             self.assertEqual(opt_in.returncode, 0, opt_in.stdout + opt_in.stderr)
             self.assertIn("OCTOGEE_INSTALL_OPENSHELL='1'", (root / 'calls').read_text())

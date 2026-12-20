@@ -1,0 +1,15 @@
+[Unit]
+Description=OpenShell container resource admission
+Requires=octo-openshell-quota.socket docker.service
+After=octo-openshell-quota.socket docker.service
+
+[Service]
+ExecStart=/usr/local/bin/octo-openshell-quota
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=

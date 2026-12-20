@@ -5,6 +5,10 @@ ConditionPathExists=|/usr/local/bin/openshell-gateway
 ConditionPathExists=|/usr/local/bin/openshell
 Wants=network-online.target docker.service
 After=network-online.target docker.service
+# Stop the driver before its long-lived Docker wait streams are closed.
+Requires=octo-openshell-quota.service
+After=octo-openshell-quota.service
+PartOf=octo-openshell-quota.service
 Before=octo-gateway-agent.service
 
 [Service]

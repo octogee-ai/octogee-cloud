@@ -1,0 +1,10 @@
+[Unit]
+Description=Private Docker socket for the OpenShell driver
+Requires=octosandboxes.slice
+After=octosandboxes.slice
+
+[Socket]
+ListenStream=/run/octo-openshell-quota/docker.sock
+DirectoryMode=0700
+SocketMode=0600
+RemoveOnStop=yes
