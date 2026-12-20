@@ -406,7 +406,7 @@ func (d *sharedDelivery) apply(ctx context.Context) (result error) {
 				}
 				return UserConfigAgentRosterReplacePaths(raw, d.scope.slug, nil)
 			},
-		}, ApplyConfigPatchOptions{RPC: m.RPC, Log: m.Log, TotalDeadline: ConfigPatchDeadline})
+		}, ApplyConfigPatchOptions{RPC: m.RPC, Cache: m.Lifecycle.ConfigCache, Log: m.Log, TotalDeadline: ConfigPatchDeadline})
 		if err != nil {
 			return err
 		}

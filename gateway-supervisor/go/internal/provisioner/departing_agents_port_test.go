@@ -87,6 +87,24 @@ func TestDepartingAgentsAreDetachedNeverDeletedAndOnlyTheUsersOwn(t *testing.T) 
 	}
 }
 
+func TestDetachDepartingAgentsSeedsCacheWhenAlreadyDetached(t *testing.T) {
+	cfg := rosterConfig("r1", "r1")
+	cfg.Hash = "h1"
+	rpc := &departingRPC{config: cfg}
+	cache := &ConfigCache{}
+	l := &LifecycleService{RPC: rpc, ConfigCache: cache, Log: func(string) {}}
+	if err := l.detachDepartingAgents(context.Background(), "charlie"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(rpc.detached) != 0 {
+		t.Fatalf("expected no detach calls, got %v", rpc.detached)
+	}
+	gotCfg, gotHash := cache.read()
+	if gotHash != "h1" || gotCfg == nil {
+		t.Fatalf("expected cache seeded with h1, got hash=%q cfgNil=%v", gotHash, gotCfg == nil)
+	}
+}
+
 type channelRPC struct {
 	GatewayRPCClient
 	config  ConfigGetResult

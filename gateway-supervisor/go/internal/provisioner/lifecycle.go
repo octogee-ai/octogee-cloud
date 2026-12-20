@@ -2013,7 +2013,8 @@ func (l *LifecycleService) evictSlug(ctx context.Context, slug string, current f
 
 func (l *LifecycleService) removeSlugConfig(ctx context.Context, slug string) error {
 	_, err := ApplyConfigPatch(ctx, ApplyConfigPatchArgs{
-		LogPrefix: fmt.Sprintf("[remove:%s] ", slug),
+		SkipIfAlreadyApplied: true,
+		LogPrefix:            fmt.Sprintf("[remove:%s] ", slug),
 		BuildPatch: func(current any) (any, error) {
 			patch := BuildRemoveUserAccountsPatch(current, []string{slug})
 			patch["bindings"] = MergeUserBindings(asMap(current)["bindings"], []string{slug}, nil)

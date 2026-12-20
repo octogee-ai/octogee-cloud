@@ -60,14 +60,20 @@ func (l *LifecycleService) detachDepartingAgents(ctx context.Context, slug strin
 	if cfg.ConfigRevisionHash == "" || cfg.ConfigRevisionHash != cfg.AppliedConfigHash || asMap(asMap(cfg.Config)["agents"]) == nil {
 		return errUnconfirmed
 	}
-	if l.ConfigCache != nil {
-		defer l.ConfigCache.Invalidate()
-	}
 	var ids []string
 	for _, id := range sysconfig.AgentIDsFromConfigMap(asMap(cfg.Config)) {
 		if sysconfig.AgentIDBelongsToSlug(id, slug) {
 			ids = append(ids, id)
 		}
+	}
+	if len(ids) == 0 {
+		if l.ConfigCache != nil && cfg.Hash != "" {
+			l.ConfigCache.Seed(cfg.Config, cfg.Hash)
+		}
+		return nil
+	}
+	if l.ConfigCache != nil {
+		defer l.ConfigCache.Invalidate()
 	}
 	return detachAgentsBatched(ctx, l.RPC, ids)
 }
