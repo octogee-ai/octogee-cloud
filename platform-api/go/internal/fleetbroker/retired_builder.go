@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -18,7 +19,7 @@ var schedulerClaim = regexp.MustCompile(`^[1-9][0-9]*:claim:[1-9][0-9]*$`)
 // operations that can retire a previous activation on this retained computer.
 // Called inside builderIdentity's transaction, after the normal prelaunch
 // checks proved the empty destination and the live Shared reservation.
-func retiredBuilderTarget(ctx context.Context, tx FleetBrokerStore, b middleware.BoundTenant, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, terminal string) (bool, error) {
+func retiredBuilderTarget(ctx context.Context, tx FleetBrokerStore, b middleware.BoundTenant, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, terminal string, rolledBack bool) (bool, error) {
 	a := root.Allocation
 	if a == nil || a.Generation < 2 || a.EphemeralHomeGiB != nil || a.LeaseID == "" || strings.HasPrefix(a.LeaseID, "operator-") ||
 		root.RuntimeRestartFence != nil || root.EphemeralWriter != nil || b.OwnerUID == "" || b.OwnerUID != a.ClaimedByUID ||
@@ -28,9 +29,14 @@ func retiredBuilderTarget(ctx context.Context, tx FleetBrokerStore, b middleware
 	}
 	suffix := fmt.Sprintf("%s-g%d", root.GatewayID, a.Generation-1)
 	// A retained VM may have held its process for the return, replacing
-	// the activation marker. Both receipts require the same committed pair.
+	// the activation marker. Both receipts require the same committed pair,
+	// except a pre-cutover rollback which only retires its activation marker.
 	activationID, returnID := "builder-activate-"+suffix, "builder-return-"+suffix
-	if terminal != "mig-"+activationID && terminal != "mig-"+returnID {
+	if rolledBack {
+		if terminal != "mig-"+activationID {
+			return false, nil
+		}
+	} else if terminal != "mig-"+activationID && terminal != "mig-"+returnID {
 		return false, nil
 	}
 	u, err := tx.GetUser(ctx, b.OwnerUID)
@@ -38,7 +44,8 @@ func retiredBuilderTarget(ctx context.Context, tx FleetBrokerStore, b middleware
 		return false, err
 	}
 	current, err := tx.GetAssignment(ctx, u.Gateway.GatewayID, u.UID)
-	if err != nil || current == nil || current.SharedSurgeForwardRecovery != nil || current.State != "serving" || current.Source != "migrate-user" {
+	if err != nil || current == nil || current.SharedSurgeForwardRecovery != nil || current.State != "serving" ||
+		(current.Source != "migrate-user" && (!rolledBack || current.Source != "provisioning")) {
 		return false, err
 	}
 	ops, err := tx.ListOperationsForUID(ctx, u.UID, "migrate-user", nil)
@@ -78,6 +85,9 @@ func retiredBuilderTarget(ctx context.Context, tx FleetBrokerStore, b middleware
 			return false, nil
 		}
 	}
+	if rolledBack {
+		return rolledBackBuilderActivation(activation, returned, u, root, b) && sharedPathAfterRollback(ops, activation, current), nil
+	}
 	if !completedBuilderMove(activation, u) || !completedBuilderMove(returned, u) || *activation.CompletedAt > *returned.StartedAt ||
 		activation.Input["toGatewayId"] != root.GatewayID || returned.Input["fromGatewayId"] != root.GatewayID ||
 		asObject(returned.Output["nativeSourcePark"])["parked"] != "suspended" {
@@ -92,6 +102,71 @@ func retiredBuilderTarget(ctx context.Context, tx FleetBrokerStore, b middleware
 		return false, nil
 	}
 	return sameReturnedComputer(u, rt, b, activation, returned) && sharedPath(ops, returned, current, epoch+2), nil
+}
+
+func rolledBackBuilderActivation(activation, returned *platformstate.OperationRecord, u *platformstate.PlatformUserRecord, root *platformstate.GatewayRoot, b middleware.BoundTenant) bool {
+	if returned != nil || activation == nil || activation.Kind != "migrate-user" || activation.Status != "failed" ||
+		activation.RolledBack == nil || !*activation.RolledBack || activation.CutoverCommittedAt != nil ||
+		activation.StartedAt == nil || *activation.StartedAt <= 0 || activation.CompletedAt == nil || *activation.CompletedAt < *activation.StartedAt ||
+		str(activation.InputUID) != u.UID || activation.Input["uid"] != u.UID || activation.Input["userSlug"] != str(u.Slug) ||
+		activation.Input["source"] != builderLeaseSource || activation.Input["toGatewayId"] != root.GatewayID ||
+		!strings.HasPrefix(stringField(activation.Input, "fromGatewayId"), "shared-") ||
+		activation.SchedulerHandoffLost != nil || activation.SchedulerHandoffReleased == nil || !*activation.SchedulerHandoffReleased ||
+		activation.Output["sharedMoveVersion"] != "1" || activation.Output["targetPodUid"] != b.PodName {
+		return false
+	}
+	return slices.ContainsFunc(activation.Steps, func(v any) bool {
+		step := asObject(v)
+		return step["name"] == "rollback:unmount-target" && step["status"] == "done"
+	})
+}
+
+func sharedPathAfterRollback(ops []platformstate.OperationRecord, activation *platformstate.OperationRecord, current *platformstate.GatewayAssignment) bool {
+	moves := map[int64]*platformstate.OperationRecord{}
+	for i := range ops {
+		op := &ops[i]
+		if op.CutoverCommittedAt == nil {
+			continue
+		}
+		if *op.CutoverCommittedAt >= *activation.StartedAt && *op.CutoverCommittedAt < *activation.CompletedAt {
+			return false
+		}
+		if *op.CutoverCommittedAt < *activation.CompletedAt {
+			continue
+		}
+		if !successfulMove(op, current.UID, current.Slug) {
+			return false
+		}
+		n, ok := integer(asObject(op.SchedulerHandoff["forwardRecovery"])["sourceEpoch"])
+		if plannedSharedRestore(op) {
+			n, ok = integer(op.Input["expectedSourceEpoch"])
+		} else if !flushedEpoch(op, n) {
+			return false
+		}
+		if !ok || n < 0 || n >= int64(current.Epoch) || moves[n] != nil {
+			return false
+		}
+		moves[n] = op
+	}
+	fromGateway := stringField(activation.Input, "fromGatewayId")
+	if len(moves) == 0 {
+		return current.GatewayID == fromGateway && current.CreatedAt <= *activation.StartedAt
+	}
+	startEpoch := int64(current.Epoch) - int64(len(moves))
+	if startEpoch < 0 {
+		return false
+	}
+	prevGateway := fromGateway
+	prevCompleted := *activation.CompletedAt
+	var last *platformstate.OperationRecord
+	for epoch := startEpoch; epoch < int64(current.Epoch); epoch++ {
+		op := moves[epoch]
+		if op == nil || *op.StartedAt < prevCompleted || stringField(op.Input, "fromGatewayId") != prevGateway || !strings.HasPrefix(stringField(op.Input, "toGatewayId"), "shared-") {
+			return false
+		}
+		prevGateway, prevCompleted, last = stringField(op.Input, "toGatewayId"), *op.CompletedAt, op
+	}
+	return last != nil && last.Input["toGatewayId"] == current.GatewayID && assignmentMatchesFinalMove(last, current)
 }
 
 func successfulMove(op *platformstate.OperationRecord, uid, slug string) bool {

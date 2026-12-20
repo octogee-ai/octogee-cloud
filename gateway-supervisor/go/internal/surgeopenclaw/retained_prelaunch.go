@@ -11,12 +11,13 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 )
 
-// Activation completes a target. The legacy warm return instead reserves
-// the target for unmount cleanup, then unreserves it without starting
-// completion. An absent completion flag proves neither transition.
+// Activation completes a target, or rolls back pre-cutover without starting
+// completion. The legacy warm return instead reserves the target for unmount
+// cleanup, then unreserves it without starting completion. An absent
+// completion flag proves none of those transitions.
 func (t TerminalTarget) retainedPrefix() string {
 	if t.CompletionStarted != nil {
-		if *t.CompletionStarted && strings.HasPrefix(t.MigrationID, "mig-builder-activate-") {
+		if strings.HasPrefix(t.MigrationID, "mig-builder-activate-") {
 			return "mig-builder-activate-"
 		}
 		if !*t.CompletionStarted && strings.HasPrefix(t.MigrationID, "mig-builder-return-") {
@@ -26,8 +27,13 @@ func (t TerminalTarget) retainedPrefix() string {
 	return ""
 }
 
+func (t TerminalTarget) rolledBackActivation() bool {
+	return t.CompletionStarted != nil && !*t.CompletionStarted && strings.HasPrefix(t.MigrationID, "mig-builder-activate-")
+}
+
 // A retained VM keeps its pod UID across allocations. Only the broker can
-// establish that the previous activation and its return to Shared committed.
+// establish that the previous activation and its return to Shared committed,
+// or that a pre-cutover activation rolled back cleanly.
 func (b BootMode) retirementVerifier(read func(context.Context, fleetbroker.BuilderIdentityOptions) (*identity.UserIdentity, error)) func(context.Context, TerminalTarget) (bool, error) {
 	owner := b.prelaunchVM
 	if owner == nil || owner.LeaseID == nil || owner.Generation == nil || strings.HasPrefix(*owner.LeaseID, "operator-") {
@@ -40,7 +46,13 @@ func (b BootMode) retirementVerifier(read func(context.Context, fleetbroker.Buil
 		if prefix == "" || !ok || err != nil || suffix != strconv.FormatInt(prior, 10) || prior < 1 || prior >= *owner.Generation || receipt.Slug != owner.BuilderSlug {
 			return false, nil
 		}
-		current, err := read(ctx, fleetbroker.BuilderIdentityOptions{NativeBoot: true, DurableRebuildHeld: true, CompletedTargetMigrationID: receipt.MigrationID})
+		opts := fleetbroker.BuilderIdentityOptions{NativeBoot: true, DurableRebuildHeld: true}
+		if receipt.rolledBackActivation() {
+			opts.RolledBackTargetMigrationID = receipt.MigrationID
+		} else {
+			opts.CompletedTargetMigrationID = receipt.MigrationID
+		}
+		current, err := read(ctx, opts)
 		if err != nil {
 			return false, err
 		}

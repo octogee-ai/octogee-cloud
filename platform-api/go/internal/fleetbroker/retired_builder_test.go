@@ -266,3 +266,74 @@ func TestCompletedBuilderTargetDuringProvisioningLease(t *testing.T) {
 		})
 	}
 }
+
+func TestRolledBackBuilderTarget(t *testing.T) {
+	const prior = "mig-builder-activate-gw1-g2"
+	check := func(t *testing.T, s *retirementStore, b middleware.BoundTenant, field, terminal string, want bool) {
+		t.Helper()
+		body := fmt.Sprintf(`{"nativeBoot":true,%q:%q}`, field, terminal)
+		id := asObject(postFleet(t, FleetDeps{Store: s}, b, "/builder-identity", body, 200)["identity"])
+		if id["bootMode"] != "prelaunch" || want && id["retiredTargetMigrationId"] != terminal || !want && id["retiredTargetMigrationId"] != nil {
+			t.Fatalf("unexpected identity for %s=%s: %v", field, terminal, id)
+		}
+	}
+	fixture := func(withSharedMoves bool) (*retirementStore, middleware.BoundTenant) {
+		s, b := retainedFixture(false)
+		u := s.users["u1"]
+		actStart, actDone := int64(10), int64(25)
+		act := platformstate.OperationRecord{
+			ID:                       "builder-activate-gw1-g2",
+			Kind:                     "migrate-user",
+			InputUID:                 &u.UID,
+			GatewayID:                new("gw1"),
+			Status:                   "failed",
+			RolledBack:               new(true),
+			StartedAt:                &actStart,
+			CompletedAt:              &actDone,
+			SchedulerHandoffReleased: new(true),
+			Input:                    map[string]any{"uid": u.UID, "userSlug": *u.Slug, "fromGatewayId": "shared-a", "toGatewayId": "gw1", "source": builderLeaseSource},
+			Steps:                    []any{map[string]any{"name": "rollback:unmount-target", "status": "done"}},
+			Output:                   map[string]any{"sharedMoveVersion": "1", "targetPodUid": b.PodName},
+		}
+		if !withSharedMoves {
+			u.Gateway = &platformstate.IsolatedGatewayMirror{GatewayID: "shared-a"}
+			delete(s.assignments, "shared-c")
+			s.assignments["shared-a"] = []platformstate.GatewayAssignment{{GatewayID: "shared-a", UID: u.UID, Slug: *u.Slug, Epoch: 7, State: "serving", Source: "provisioning", CreatedAt: 5}}
+			s.roots["shared-a"] = &platformstate.GatewayRoot{GatewayID: "shared-a", GatewayClass: "shared"}
+			u.ActivationLease["sourceGatewayId"] = "shared-a"
+			u.ActivationLease["sourceAssignmentEpoch"] = 7
+			next := s.ops[4]
+			next.Input["fromGatewayId"] = "shared-a"
+			s.ops = []platformstate.OperationRecord{act, next}
+			return s, b
+		}
+		// Keep rebuild (shared-a -> shared-b, epoch 7 -> 8, start 30) and move (shared-b -> shared-c, epoch 8 -> 9, start 40) + pending g3.
+		s.ops[2].Input["expectedSourceEpoch"] = 7
+		s.ops[3].SchedulerHandoff["forwardRecovery"] = map[string]any{"phase": "source-flushed", "sourceEpoch": 8}
+		s.ops = []platformstate.OperationRecord{act, s.ops[2], s.ops[3], s.ops[4]}
+		return s, b
+	}
+	for _, withMoves := range []bool{false, true} {
+		s, b := fixture(withMoves)
+		check(t, s, b, "rolledBackTargetMigrationId", prior, true)
+		check(t, s, b, "completedTargetMigrationId", prior, false)
+		check(t, s, b, "rolledBackTargetMigrationId", "mig-builder-return-gw1-g2", false)
+		check(t, s, b, "rolledBackTargetMigrationId", "mig-builder-activate-gw1-g3", false)
+	}
+	for name, change := range map[string]func(*retirementStore){
+		"missing rollback unmount step": func(s *retirementStore) { s.ops[0].Steps = nil },
+		"rolledBack false":              func(s *retirementStore) { s.ops[0].RolledBack = new(false) },
+		"cutover committed":             func(s *retirementStore) { s.ops[0].CutoverCommittedAt = new(int64(20)) },
+		"handoff not released":          func(s *retirementStore) { s.ops[0].SchedulerHandoffReleased = new(false) },
+		"target pod mismatch":           func(s *retirementStore) { s.ops[0].Output["targetPodUid"] = "other-pod" },
+		"epoch gap after rollback":      func(s *retirementStore) { s.ops[1].Input["expectedSourceEpoch"] = 6 },
+		"fromGateway mismatch":          func(s *retirementStore) { s.ops[0].Input["fromGatewayId"] = "shared-other" },
+		"move during rollback window":   func(s *retirementStore) { s.ops[1].CutoverCommittedAt = new(int64(15)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, b := fixture(true)
+			change(s)
+			check(t, s, b, "rolledBackTargetMigrationId", prior, false)
+		})
+	}
+}

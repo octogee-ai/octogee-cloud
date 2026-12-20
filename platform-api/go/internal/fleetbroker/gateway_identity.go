@@ -86,13 +86,25 @@ func builderIdentity(ctx context.Context, tx FleetBrokerStore, b middleware.Boun
 			return nil, err
 		}
 		id["bootMode"] = mode
-		if previous, _ := body["completedTargetMigrationId"].(string); mode == "prelaunch" && computer && previous != "" {
-			verified, err := retiredBuilderTarget(ctx, tx, b, root, rt, previous)
-			if err != nil {
-				return nil, err
-			}
-			if verified {
-				id["retiredTargetMigrationId"] = previous
+		if mode == "prelaunch" && computer {
+			previous, _ := body["completedTargetMigrationId"].(string)
+			rolledBack, _ := body["rolledBackTargetMigrationId"].(string)
+			if previous != "" && rolledBack == "" {
+				verified, err := retiredBuilderTarget(ctx, tx, b, root, rt, previous, false)
+				if err != nil {
+					return nil, err
+				}
+				if verified {
+					id["retiredTargetMigrationId"] = previous
+				}
+			} else if rolledBack != "" && previous == "" {
+				verified, err := retiredBuilderTarget(ctx, tx, b, root, rt, rolledBack, true)
+				if err != nil {
+					return nil, err
+				}
+				if verified {
+					id["retiredTargetMigrationId"] = rolledBack
+				}
 			}
 		}
 		if migration != "" {

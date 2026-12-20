@@ -13,19 +13,24 @@ const previousActivation = "mig-builder-activate-b-retained-g16"
 
 func TestRetainedPrelaunch(t *testing.T) {
 	for _, tc := range []struct {
-		name                                    string
-		approved, changed, unconfirmed, failure bool
+		name                                               string
+		approved, changed, absentFlag, rolledBack, failure bool
 	}{
 		{name: "confirmed older activation", approved: true},
 		{name: "old broker"},
-		{name: "incomplete terminal", approved: true, unconfirmed: true},
+		{name: "rolled-back pre-cutover activation", approved: true, rolledBack: true},
+		{name: "rolled-back activation on old broker", rolledBack: true},
+		{name: "absent completion flag", approved: true, absentFlag: true},
 		{name: "gate changed during confirmation", approved: true, changed: true},
 		{name: "broker unavailable", failure: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			gate := NewGate(dir, nil)
-			receipt := &TerminalTarget{MigrationID: previousActivation, Slug: "alice", TargetPodUID: "pod-a", CompletionStarted: boolPtr(!tc.unconfirmed)}
+			receipt := &TerminalTarget{MigrationID: previousActivation, Slug: "alice", TargetPodUID: "pod-a"}
+			if !tc.absentFlag {
+				receipt.CompletionStarted = boolPtr(!tc.rolledBack)
+			}
 			if _, err := gate.write(GateState{Version: 1, Role: "normal", PodUID: "pod-a", Mode: "held", Phase: "held", TerminalTarget: receipt}); err != nil {
 				t.Fatal(err)
 			}
@@ -62,7 +67,7 @@ func TestRetainedPrelaunch(t *testing.T) {
 			if (err != nil) != (tc.changed || tc.failure) {
 				t.Fatalf("prelaunch error = %v", err)
 			}
-			if tc.unconfirmed && calls != 0 || !tc.unconfirmed && calls != 1 {
+			if tc.absentFlag && calls != 0 || !tc.absentFlag && calls != 1 {
 				t.Fatalf("confirmation calls = %d", calls)
 			}
 			got, err := gate.current("pod-a")
@@ -75,7 +80,7 @@ func TestRetainedPrelaunch(t *testing.T) {
 				}
 				return
 			}
-			if GatePhase(got) != "normal/permitted/starting" || (got.TerminalTarget == nil) != (tc.approved && !tc.unconfirmed) {
+			if GatePhase(got) != "normal/permitted/starting" || (got.TerminalTarget == nil) != (tc.approved && !tc.absentFlag) {
 				t.Fatalf("unexpected gate: %+v", got)
 			}
 		})
@@ -194,5 +199,25 @@ func TestRetainedReturnCleanup(t *testing.T) {
 	next, err := s.permitPrelaunch(held)
 	if err != nil || next.TerminalTarget != nil || reads != 1 {
 		t.Fatalf("verified cleanup not retired: %+v %v", next, err)
+	}
+}
+
+func TestRetainedRolledBackActivationRequestsDistinctProof(t *testing.T) {
+	gen, lease := int64(17), "customer-lease"
+	id := identity.UserIdentity{State: "claimed", GatewayID: "b-retained", BuilderSlug: "alice", OwnerUID: "uid-alice", Generation: &gen, LeaseID: &lease, BootMode: "prelaunch"}
+	boot := BootMode{prelaunchVM: &id, PrelaunchBoot: true, UserAuthorityKey: userAllocationKey(&id)}
+	reads := 0
+	verify := boot.retirementVerifier(func(_ context.Context, o fleetbroker.BuilderIdentityOptions) (*identity.UserIdentity, error) {
+		reads++
+		if !o.NativeBoot || !o.DurableRebuildHeld || o.CompletedTargetMigrationID != "" || o.RolledBackTargetMigrationID != previousActivation {
+			t.Fatalf("unexpected rolled-back proof request: %+v", o)
+		}
+		response := id
+		response.RetiredTargetMigrationID = previousActivation
+		return &response, nil
+	})
+	ok, err := verify(context.Background(), TerminalTarget{Slug: "alice", MigrationID: previousActivation, TargetPodUID: "pod-a", CompletionStarted: boolPtr(false)})
+	if err != nil || !ok || reads != 1 {
+		t.Fatalf("rolled-back activation confirmation failed: ok=%v err=%v reads=%d", ok, err, reads)
 	}
 }
