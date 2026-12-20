@@ -43,8 +43,8 @@ func staleDrainPrewarm(ctx context.Context, tx *platformstate.Store, u *platform
 		return false, err
 	}
 
-	// A separately queued deployment may have advanced desiredRelease. Leave
-	// it pending and never claim the suspended guest installed that release.
+	// Separately queued deployments or rollbacks may have advanced desiredRelease.
+	// Leave them pending and never claim the suspended guest installed a newer release.
 	ops, err := tx.Journal.ListOperationsByGateway(ctx, id, 0)
 	if err != nil {
 		return false, err
@@ -54,14 +54,17 @@ func staleDrainPrewarm(ctx context.Context, tx *platformstate.Store, u *platform
 		if other.ID == op.ID || other.Status != "pending" && other.Status != "running" {
 			continue
 		}
-		if !needsRoll || other.Kind != "rollout" || other.Status != "pending" || other.Input["gatewayId"] != id ||
-			rollbackNumber(other.Input["targetRelease"]) != int64(root.DesiredRelease) || other.StartedAt != nil ||
+		targetRel := rollbackNumber(other.Input["targetRelease"])
+		if root.DesiredRelease == *root.LiveRelease || other.Kind != "rollout" || other.Status != "pending" || other.Input["gatewayId"] != id ||
+			targetRel <= int64(*root.LiveRelease) || targetRel > int64(root.DesiredRelease) || other.StartedAt != nil ||
 			other.FirstStartedAt != nil || other.CompletedAt != nil || other.CancellationRequestedAt != nil ||
 			other.Attempts != nil || other.LastProgressAt != nil || len(other.AttemptHistory) != 0 || other.Error != nil ||
 			other.SupersededBy != nil || other.StallPark != nil || len(other.Steps)+len(other.Output)+len(other.Progress) != 0 {
 			return false, nil
 		}
-		needsRoll = false
+		if targetRel == int64(root.DesiredRelease) {
+			needsRoll = false
+		}
 	}
 	return !needsRoll, nil
 }

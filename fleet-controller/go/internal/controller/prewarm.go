@@ -133,11 +133,13 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	} else {
 		switch l["status"] {
 		case "parked":
-			if l["targetGatewayId"] != id || number(l["generation"]) != int64(root.Allocation.Generation) || l["leaseId"] != root.Allocation.LeaseID {
+			matchesAlloc := l["targetGatewayId"] == id && number(l["generation"]) == int64(root.Allocation.Generation) && l["leaseId"] == root.Allocation.LeaseID
+			newerTargetless := l["targetGatewayId"] == nil && l["pendingDemand"] == nil && number(l["generation"]) > int64(root.Allocation.Generation) && textField(l, "leaseId") != "" && !strings.HasPrefix(root.Allocation.LeaseID, "operator-")
+			if !matchesAlloc && !newerTargetless {
 				return s, refuse("parked activation lease does not match the allocation")
 			}
 		case "requested":
-			if number(l["generation"]) != int64(root.Allocation.Generation+1) || l["targetGatewayId"] != nil || l["sourceGatewayId"] != owner.Gateway.GatewayID {
+			if number(l["generation"]) <= int64(root.Allocation.Generation) || l["targetGatewayId"] != nil || l["sourceGatewayId"] != owner.Gateway.GatewayID {
 				return s, refuse("requested activation lease does not follow the allocation")
 			}
 		default:
