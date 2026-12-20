@@ -341,7 +341,10 @@ func (s *fleetSnapshot) assessment(root platformstate.GatewayRoot, w releaseWork
 			return observe("deferred", "Owner's Shared gateway is being replaced")
 		}
 		if status := asString(lease["status"]); status != "" && status != "parked" && status != "failed" {
-			return observe("deferred", "Customer demand has priority")
+			gen, _ := parseJSONNumberInt64(lease["generation"])
+			if !(status == "requested" && lease["targetGatewayId"] == nil && gen > int64(root.Allocation.Generation)) {
+				return observe("deferred", "Customer demand has priority")
+			}
 		}
 		if asString(owner.Home.HomeDisk["id"]) == "" || asString(rt.VM["instanceId"]) == "" {
 			return blocked("Retained VM or home disk identity is unavailable")
