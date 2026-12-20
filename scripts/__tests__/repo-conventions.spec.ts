@@ -155,6 +155,33 @@ describe("repository conventions", () => {
     expect(size).toBeLessThanOrEqual(1024);
   });
 
+  it("enforces single-file ablated AGENTS.md budgets across tier and claw templates", () => {
+    const defaultAgentsPath = join(cloudRoot, "templates/tiers/default/AGENTS.md");
+    const defaultAgentsBody = readFileSync(defaultAgentsPath, "utf8");
+    expect(Buffer.byteLength(defaultAgentsBody, "utf8")).toBeLessThanOrEqual(4500);
+    expect(existsSync(join(cloudRoot, "templates/tiers/default/TOOLS.md"))).toBe(false);
+
+    const projectClawAgentsPath = join(cloudRoot, "templates/claws/project/workspace/AGENTS.md");
+    const projectClawAgentsBody = readFileSync(projectClawAgentsPath, "utf8");
+    expect(Buffer.byteLength(projectClawAgentsBody, "utf8")).toBeLessThanOrEqual(2200);
+
+    const coachClawAgentsPath = join(cloudRoot, "templates/claws/coach/workspace/AGENTS.md");
+    const coachClawAgentsBody = readFileSync(coachClawAgentsPath, "utf8");
+    expect(Buffer.byteLength(coachClawAgentsBody, "utf8")).toBeLessThanOrEqual(1500);
+
+    for (const [file, body] of [
+      [defaultAgentsPath, defaultAgentsBody],
+      [projectClawAgentsPath, projectClawAgentsBody],
+      [coachClawAgentsPath, coachClawAgentsBody],
+    ] as const) {
+      expect(body, file).not.toContain("TOOLS.md");
+      expect(body, file).not.toMatch(/^## Tools\s*$/m);
+      expect(body, file).not.toContain("{{");
+    }
+    expect(defaultAgentsBody).toContain("## Builder Notes");
+    expect(projectClawAgentsBody).toContain("## Project Notes");
+  });
+
   it("pins immutable legacy runtime paths and chart names", () => {
     const gatewayDockerfile = readFileSync(join(cloudRoot, "gateway/Dockerfile"), "utf8");
     expect(gatewayDockerfile).toContain("/octogee/scripts");

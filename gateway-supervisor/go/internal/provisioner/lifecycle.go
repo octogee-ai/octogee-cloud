@@ -958,6 +958,8 @@ type LifecycleService struct {
 	inFlightUIDs              map[string]bool
 	inFlightSlugs             map[string]bool
 	lastReconcileEnsureTime   map[string]time.Time
+	contextTemplateDigest     map[string]string
+	contextMaintainedAt       map[string]int64
 	reconcileRunning          int
 	reconcilePending          bool
 	reconciledDesired         map[string]bool
@@ -1020,6 +1022,8 @@ func NewLifecycleService(
 		inFlightUIDs:              make(map[string]bool),
 		inFlightSlugs:             make(map[string]bool),
 		lastReconcileEnsureTime:   make(map[string]time.Time),
+		contextTemplateDigest:     make(map[string]string),
+		contextMaintainedAt:       make(map[string]int64),
 		reconciledDesired:         make(map[string]bool),
 	}
 }
@@ -1255,6 +1259,7 @@ func (l *LifecycleService) ReconcileOnce(ctx context.Context) error {
 
 	toMount := append(createMounts, moveMounts...)
 	l.cleanupStaleMigratingInPins(ctx, desiredSet, mountedSet, staleSet)
+	l.maintainMountedContextFiles(ctx, desiredList, mountedSet, staleSet)
 	// Fleet moves customer agents at cutover, but only the running isolated
 	// owner can publish this home's gateway state and auxiliary stores.
 	// Reconcile on assignment notification even if the user is already mounted.
@@ -1685,6 +1690,17 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 	}
 	if err := l.restoreMountedProjectAgents(ctx, snap, heldCurrent); err != nil {
 		return err
+	}
+	if heldCurrent == nil {
+		if err := l.convergeMountedProjectCoachInstructions(snap); err != nil {
+			if errors.Is(err, errWorkspaceMutationLeaseBusy) {
+				if l.Log != nil {
+					l.Log(fmt.Sprintf("[context-files] %s: project-agent instruction convergence deferred (lease busy)", snap.Slug))
+				}
+			} else {
+				return err
+			}
+		}
 	}
 	stage = "roster"
 	mmAccounts, err := BuildMattermostAccountsMap(snap.Slug, snap.CustomerMMUserID, snap.CoachToken, snap.ProjectAgents)

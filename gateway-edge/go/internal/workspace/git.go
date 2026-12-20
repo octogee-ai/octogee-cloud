@@ -1109,7 +1109,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 		if opts.Repository.Kind != "workspace" {
 			return CommitAndPushResult{}, &GitError{Code: ErrOnboardingConflict}
 		}
-		if gerr := retireStockBootstrap(ctx, runner, dir, stockBootstrapSHA256); gerr != nil {
+		if gerr := retireStockBootstrap(ctx, runner, dir, stockBootstrapDigests...); gerr != nil {
 			return CommitAndPushResult{}, gerr
 		}
 	}
