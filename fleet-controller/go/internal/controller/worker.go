@@ -804,7 +804,7 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 					if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": root.DesiredRelease, "updatedAt": now, "updatedBy": op.ID}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
 						return err
 					}
-					if err := tx.FleetRegistry.Patch(ctx, id, map[string]any{"release": root.DesiredRelease, "updatedAt": now}, &platformstate.FleetRegistryFence{Revision: rt.Revision}); err != nil {
+					if err := tx.FleetRegistry.Patch(ctx, id, map[string]any{"release": root.DesiredRelease}, &platformstate.FleetRegistryFence{Revision: rt.Revision}); err != nil {
 						return err
 					}
 					result = operationResult{done: true, output: map[string]any{"gatewayId": id, "release": root.DesiredRelease, "imageTag": textField(isolatedReleaseImage(rel.Payload), "imageTag")}}
