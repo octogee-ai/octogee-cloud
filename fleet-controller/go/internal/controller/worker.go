@@ -774,6 +774,8 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 		}
 		now := d.now().UnixMilli()
 		result := vmResult
+		var pausedRollbackRoot *platformstate.GatewayRoot
+		var pausedRollbackRT *platformstate.FleetRegistryRecord
 		if op.Kind != "gateway-vm" {
 			root, err := tx.Gateways.GetRoot(ctx, id)
 			if err != nil {
@@ -801,12 +803,8 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 					return err
 				}
 				if liveRel != nil && liveRel.PayloadHash == rel.PayloadHash && liveRel.PayloadHash == helm.CanonicalFingerprint(liveRel.Payload) {
-					if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": root.DesiredRelease, "updatedAt": now, "updatedBy": op.ID}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
-						return err
-					}
-					if err := tx.FleetRegistry.Patch(ctx, id, map[string]any{"release": root.DesiredRelease}, &platformstate.FleetRegistryFence{Revision: rt.Revision}); err != nil {
-						return err
-					}
+					pausedRollbackRoot = root
+					pausedRollbackRT = rt
 					result = operationResult{done: true, output: map[string]any{"gatewayId": id, "release": root.DesiredRelease, "imageTag": textField(isolatedReleaseImage(rel.Payload), "imageTag")}}
 				}
 			}
@@ -888,6 +886,14 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 						}
 					}
 				}
+			}
+		}
+		if result.failure == "" && pausedRollbackRoot != nil && pausedRollbackRT != nil {
+			if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": pausedRollbackRoot.DesiredRelease, "updatedAt": now, "updatedBy": op.ID}, &platformstate.GatewayRootFence{Revision: pausedRollbackRoot.Revision}); err != nil {
+				return err
+			}
+			if err := tx.FleetRegistry.Patch(ctx, id, map[string]any{"release": pausedRollbackRoot.DesiredRelease}, &platformstate.FleetRegistryFence{Revision: pausedRollbackRT.Revision}); err != nil {
+				return err
 			}
 		}
 		return tx.Journal.PatchOperation(ctx, op.ID, change, opFence(op))
