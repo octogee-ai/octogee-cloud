@@ -587,6 +587,15 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 }
 
 func TestPostgresRolledBackActivationPrewarmAndDrainSupersede(t *testing.T) {
+	testRolledBackPrewarmDrain(t, false)
+}
+
+func TestPostgresTargetlessParkedLeaseDrain(t *testing.T) {
+	testRolledBackPrewarmDrain(t, true)
+}
+
+func testRolledBackPrewarmDrain(t *testing.T, targetless bool) {
+	t.Helper()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
@@ -812,6 +821,96 @@ func TestPostgresRolledBackActivationPrewarmAndDrainSupersede(t *testing.T) {
 	check(err)
 	drainMove := adminapi.SharedDrainMove(*aRow, drainTarget, 10)
 	drainMove.Pair = ""
+	if targetless {
+		// A newer request returned to parked without ever receiving a target.
+		// A separately queued release is not evidence of a guest upgrade.
+		check(db.Journal.PatchOperation(ctx, "prewarm-draining", rec{
+			"stallPark": rec{"reason": "repeated-failure", "parkedAt": 292}, "attempts": 6,
+		}, nil))
+		rel, err := db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
+			GatewayID: id, ExpectedLatestRelease: 1, CreatedAt: 295, CreatedBy: "fixture",
+			Payload: payload3, PayloadHash: helm.CanonicalFingerprint(payload3),
+			Activate: true, UpdatedBy: "fixture",
+		})
+		check(err)
+		check(db.Journal.CreateOperation(ctx, rec{
+			"id": "independent-release", "kind": "rollout", "status": "pending",
+			"createdAt": 295, "createdBy": "fixture", "gatewayId": id, "steps": []any{},
+			"input": rec{"gatewayId": id, "targetRelease": rel, "sourceSha": sha3},
+		}))
+		original := loadOp("prewarm-draining")
+		other := loadOp("independent-release")
+		for _, lease := range []rec{
+			{"leaseId": "fresh", "generation": 4, "status": "requested"},
+			{"leaseId": "fresh", "generation": 4, "status": "parked", "pendingDemand": rec{"cause": "message"}},
+			{"leaseId": "old", "generation": 3, "status": "parked"},
+			{"leaseId": "fresh", "generation": 4, "status": "parked", "targetGatewayId": "other"},
+		} {
+			check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{}))
+			if _, err := drainMove.Enqueue(ctx, db, now, false); err == nil {
+				t.Fatalf("allowed drain with conflicting lease: %v", lease)
+			}
+		}
+		check(db.Users.SetActivationLease(ctx, uid, rec{
+			"leaseId": "fresh", "generation": 4, "status": "parked", "parkedAt": 299,
+		}, platformstate.ActivationLeaseFence{}))
+		deny := func(label string, m adminapi.PlacementMove) {
+			t.Helper()
+			if _, err := m.Enqueue(ctx, db, now, false); err == nil {
+				t.Fatalf("allowed drain with %s", label)
+			}
+		}
+		ordinary := drainMove
+		ordinary.Drain = false
+		deny("non-drain placement", ordinary)
+		vm, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		active := maps.Clone(vm.VM)
+		active["status"] = "RUNNING"
+		check(db.FleetRegistry.Patch(ctx, id, rec{"vm": active}, nil))
+		deny("running guest", drainMove)
+		check(db.FleetRegistry.Patch(ctx, id, rec{"vm": vm.VM}, nil))
+		for _, key := range []string{"prewarm-draining", "independent-release"} {
+			check(db.Journal.PatchOperation(ctx, key, rec{"startedAt": 298}, nil))
+			deny("started "+key, drainMove)
+			check(db.Journal.PatchOperation(ctx, key, rec{"startedAt": platformstate.Clear}, nil))
+		}
+		for field, value := range (rec{"generation": 2, "environmentRollout": false, "operatorMove": "move", "gatewayId": "other"}) {
+			input := maps.Clone(original.Input)
+			input[field] = value
+			check(db.Journal.PatchOperation(ctx, original.ID, rec{"input": input}, nil))
+			deny("changed "+field, drainMove)
+		}
+		check(db.Journal.PatchOperation(ctx, original.ID, rec{"input": original.Input}, nil))
+		original, other = loadOp(original.ID), loadOp(other.ID)
+		if _, err := drainMove.Enqueue(ctx, db, now, true); err != nil {
+			t.Fatalf("targetless drain preview: %v", err)
+		}
+		preview, err := db.Journal.GetOperation(ctx, drainMove.ID)
+		check(err)
+		if preview != nil || loadOp("prewarm-draining").Revision != original.Revision {
+			t.Fatal("refusal or preview changed the journal")
+		}
+		if out, err := drainMove.Enqueue(ctx, db, now, false); err != nil || out["outcome"] != "created" {
+			t.Fatalf("targetless drain: %v %v", out, err)
+		}
+		if op := loadOp("prewarm-draining"); op.Status != "failed" || op.Output["prewarmState"] != "superseded" || op.NextAttemptAt != nil {
+			t.Fatal("old prewarm not superseded")
+		}
+		if op := loadOp(drainMove.ID); op.Status != "pending" || op.Kind != "migrate-user" {
+			t.Fatal("drain migration not queued")
+		}
+		root, err := db.Gateways.GetRoot(ctx, id)
+		check(err)
+		if loadOp("independent-release").Revision != other.Revision || root.DesiredRelease != rel ||
+			root.LiveRelease == nil || *root.LiveRelease != 1 || root.DesiredStatus != "paused" || len(guest.events) != 0 {
+			t.Fatal("drain modified the parked computer or settled an unrelated release")
+		}
+		if out, err := drainMove.Enqueue(ctx, db, now, false); err != nil || out["outcome"] != "already-enqueued" {
+			t.Fatalf("expected idempotent drain, got %v %v", out, err)
+		}
+		return
+	}
 	if out, err := drainMove.Enqueue(ctx, db, now, false); err != nil || out["outcome"] != "created" {
 		t.Fatalf("expected Shared drain to supersede untouched pending prewarm, got out=%v err=%v", out, err)
 	}

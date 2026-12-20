@@ -175,9 +175,16 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 	}
 	var supersededPrewarms []platformstate.OperationRecord
 	parkedID := asString(u.ActivationLease["targetGatewayId"])
-	drainSupersede := m.Source == placementSource && source.GatewayClass == "shared" && target.GatewayClass == "shared" && source.DesiredStatus == "draining" && parkedID != ""
+	drainSupersede := m.Source == placementSource && source.GatewayClass == "shared" && target.GatewayClass == "shared" && source.DesiredStatus == "draining"
 	for _, op := range ops {
-		if drainSupersede && UntouchedBackgroundPrewarm(op, parkedID) {
+		canSupersede := drainSupersede && parkedID != "" && UntouchedBackgroundPrewarm(op, parkedID)
+		if drainSupersede && m.Drain && parkedID == "" && len(ops) == 1 {
+			canSupersede, err = staleDrainPrewarm(ctx, tx, u, op)
+			if err != nil {
+				return "", err
+			}
+		}
+		if canSupersede {
 			supersededPrewarms = append(supersededPrewarms, op)
 			continue
 		}

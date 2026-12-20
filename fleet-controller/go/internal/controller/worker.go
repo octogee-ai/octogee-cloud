@@ -792,6 +792,25 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 			}
 			result = evaluateRelease(op, root, rel, rt, now)
 			if !result.done && result.failure == "" && op.Kind == "rollout" && root != nil && rel != nil && rt != nil &&
+				root.GatewayClass == "isolated" && root.DesiredStatus == "paused" && root.RetirementClaim == nil &&
+				root.RuntimeRestartFence == nil && root.LiveRelease != nil && *root.LiveRelease < root.DesiredRelease &&
+				value(rt.Runtime) == "gce-vm" && rt.GatewayID == id && rt.Release == *root.LiveRelease &&
+				rt.VM["status"] == "SUSPENDED" && rel.SourceRelease != nil && *rel.SourceRelease == *root.LiveRelease {
+				liveRel, err := tx.Gateways.GetRelease(ctx, id, *root.LiveRelease)
+				if err != nil {
+					return err
+				}
+				if liveRel != nil && liveRel.PayloadHash == rel.PayloadHash && liveRel.PayloadHash == helm.CanonicalFingerprint(liveRel.Payload) {
+					if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": root.DesiredRelease, "updatedAt": now, "updatedBy": op.ID}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
+						return err
+					}
+					if err := tx.FleetRegistry.Patch(ctx, id, map[string]any{"release": root.DesiredRelease, "updatedAt": now}, &platformstate.FleetRegistryFence{Revision: rt.Revision}); err != nil {
+						return err
+					}
+					result = operationResult{done: true, output: map[string]any{"gatewayId": id, "release": root.DesiredRelease, "imageTag": textField(isolatedReleaseImage(rel.Payload), "imageTag")}}
+				}
+			}
+			if !result.done && result.failure == "" && op.Kind == "rollout" && root != nil && rel != nil && rt != nil &&
 				value(rt.Runtime) == "gce-vm" && root.RuntimeRestartFence == nil && root.LiveRelease != nil &&
 				*root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.GatewayID == id &&
 				value(root.OwnerUID) != "" {
