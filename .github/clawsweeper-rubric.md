@@ -7,7 +7,7 @@ Read the diff and surrounding code before judging a change. Report only defects 
 ## Primary Rubric Sources
 
 - Test audit & authoring gate: [`.agents/skills/test-audit/SKILL.md`](../.agents/skills/test-audit/SKILL.md)
-- Testing, test-first proof, and hygiene ratchet: [`.agents/skills/octogee-testing/SKILL.md`](../.agents/skills/octogee-testing/SKILL.md)
+- Testing, test-first proof, and hygiene ratchet: [`.agents/skills/cloud-testing/SKILL.md`](../.agents/skills/cloud-testing/SKILL.md)
 - Performance, cardinality, and cache rules: [`.agents/skills/octogee-performance/SKILL.md`](../.agents/skills/octogee-performance/SKILL.md)
 - Debugging & root-cause verification: [`.agents/skills/octogee-debugging/SKILL.md`](../.agents/skills/octogee-debugging/SKILL.md)
 - Copy, error messages, and docs: [`.agents/skills/octogee-writing/SKILL.md`](../.agents/skills/octogee-writing/SKILL.md)

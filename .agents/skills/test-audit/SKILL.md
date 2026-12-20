@@ -30,5 +30,5 @@ Reject assertions that copy the subject, mocks or fixtures that supply the asser
 ## Validation
 
 - Delete obsolete production seams together with their tests.
-- Follow [`octogee-testing`](../octogee-testing/SKILL.md) and run `node --test scripts/ci/check-test-hygiene.test.mjs && node scripts/ci/check-test-hygiene.mjs` (never add entries to `scripts/ci/check-test-hygiene-baseline.json` to hide new debt; shrink with `--write-baseline` when removing debt).
+- Follow [`cloud-testing`](../cloud-testing/SKILL.md) and run `node --test scripts/ci/check-test-hygiene.test.mjs && node scripts/ci/check-test-hygiene.mjs` (never add entries to `scripts/ci/check-test-hygiene-baseline.json` to hide new debt; shrink with `--write-baseline` when removing debt).
 - Report causes, retained contracts, proof/cost, and follow-ups.

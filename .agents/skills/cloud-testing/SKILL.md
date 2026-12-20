@@ -1,5 +1,5 @@
 ---
-name: octogee-testing
+name: cloud-testing
 description: "Choose proportional octogee-cloud tests and checks, write test-first behavioral coverage, avoid test-only seams and source-scraping, manage the hygiene baseline ratchet, and diagnose CI failures."
 ---
 

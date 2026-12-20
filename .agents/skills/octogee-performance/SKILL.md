@@ -47,5 +47,5 @@ Done when the waste is gone from the counts, or the PR states which step stopped
 - Rerun the step 1 workload on baseline and candidate under the same rule.
 - **Every user-facing metric holds or improves:** latency, p95/p99, cold boot, CPU, memory, and operation counts. Any regression needs explicit owner acceptance in the PR. Treat a 20% move in a single cell as a stop, not noise.
 - Revert changes without a measurable gain.
-- Benchmark tables do not replace behavioral regression tests (see [octogee-testing](../octogee-testing/SKILL.md)).
+- Benchmark tables do not replace behavioral regression tests (see [cloud-testing](../cloud-testing/SKILL.md)).
 - PR evidence: workload command, acceptance rule, before/after table (counts, median, p95, sample count), waste removed, and any metric that moved the wrong way.
