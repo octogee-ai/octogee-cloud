@@ -57,7 +57,7 @@ func untouchedEnvironmentPrewarm(op platformstate.OperationRecord) bool {
 
 var errGuestReportOverdue = fmt.Errorf("retained guest or operation authority changed: resumed guest published no boot recovery within %s", guestResumeReportBound)
 
-func validateCustomerPrewarmLease(l map[string]any, gatewayID, sourceGatewayID string, alloc platformstate.GatewayAllocation) string {
+func validateCustomerPrewarmLease(l map[string]any, gatewayID, sourceGatewayID string, alloc platformstate.IsolatedGatewayAllocation) string {
 	switch l["status"] {
 	case "parked":
 		matchesAlloc := l["targetGatewayId"] == gatewayID && number(l["generation"]) == int64(alloc.Generation) && l["leaseId"] == alloc.LeaseID
