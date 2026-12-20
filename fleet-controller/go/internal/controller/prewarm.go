@@ -299,7 +299,13 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 			return s, refuse("pending operation already started")
 		}
 		if s.owner.ActivationLease["status"] == "requested" && adminapi.UntouchedBackgroundPrewarm(op, id) {
-			return s, errSupersededByWake
+			liveRel, err := tx.Gateways.GetRelease(ctx, id, *root.LiveRelease)
+			if err != nil {
+				return s, err
+			}
+			if liveRel != nil && adminapi.SameGuestImages(liveRel.Payload, payload) {
+				return s, errSupersededByWake
+			}
 		}
 	} else {
 		o := op.Output
@@ -417,7 +423,7 @@ func (d *deploymentReconciler) startGuest(ctx context.Context, s parkedGuest, op
 	if before == nil || before.PayloadHash != helm.CanonicalFingerprint(before.Payload) {
 		return errors.New("missing parked release")
 	}
-	if s.owner.ActivationLease["status"] == "requested" {
+	if s.owner.ActivationLease["status"] == "requested" && adminapi.SameGuestImages(before.Payload, payload) {
 		return errSupersededByWake
 	}
 	root.DesiredStatus = "running"
