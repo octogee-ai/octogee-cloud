@@ -134,9 +134,7 @@ func CheckExcludedActivation(ctx context.Context, tx *platformstate.Store, r pla
 	return VerifyBuilderDelivery(ctx, tx, op, in, retirementText(r.EphemeralWriter, "podUid"))
 }
 
-// VerifyDisklessReturnRollback proves the exact pre-flush rollback for which
-// the operator may retry. The source must still be the writer that resumed.
-func VerifyDisklessReturnRollback(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, op *platformstate.OperationRecord, uid, slug string) error {
+func verifyDisklessReturnRollback(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, op *platformstate.OperationRecord, uid, slug string) error {
 	if op == nil || !diskless(root) || !claimedWriter(root) || !matchesDisklessPin(root, op.Output["disklessWriter"]) ||
 		op.Output["sourcePodUid"] != root.EphemeralWriter["podUid"] || op.Output["returnInstance"] != nil ||
 		op.CancelledByDeletionID != nil || op.RestoreRuntimeRecovery != nil || op.SourceRecoveryRequestedAt != nil ||
@@ -151,4 +149,22 @@ func VerifyDisklessReturnRollback(ctx context.Context, tx *platformstate.Store, 
 		return errors.New("diskless return rollback not proven")
 	}
 	return verifyRollbackTransfers(ctx, tx, op, in)
+}
+
+// VerifyDisklessReturnRollback proves the exact pre-flush rollback for which
+// the operator may retry. The source must still be the writer that resumed.
+func VerifyDisklessReturnRollback(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, op *platformstate.OperationRecord, uid, slug string) error {
+	return verifyDisklessReturnRollback(ctx, tx, root, op, uid, slug)
+}
+
+// VerifyExcludedDisklessReturnRollback proves that a failed live return rolled
+// back cleanly on the exact writer pod that was later excluded, authorizing
+// durable recovery to archive its receipts and reuse the canonical return ID.
+func VerifyExcludedDisklessReturnRollback(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, op *platformstate.OperationRecord, uid, slug string) error {
+	if root.EphemeralWriter["exclusion"] == nil {
+		return errDisklessWriter
+	}
+	root.EphemeralWriter = maps.Clone(root.EphemeralWriter)
+	delete(root.EphemeralWriter, "exclusion")
+	return verifyDisklessReturnRollback(ctx, tx, root, op, uid, slug)
 }
