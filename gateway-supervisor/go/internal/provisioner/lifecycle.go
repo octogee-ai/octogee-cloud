@@ -1298,12 +1298,12 @@ func (l *LifecycleService) ReconcileOnce(ctx context.Context) error {
 		if l.holdSharedPublication(ctx, slug) {
 			continue
 		}
-		if err := l.evictSlug(ctx, slug, func() error {
+		if err := l.evictSlugWithOptions(ctx, slug, func() error {
 			if IsMigratingInPinned(l.CustomersDir, slug, MigratingInPinTTLMs, time.Now().UnixMilli()) {
 				return staleSource
 			}
 			return nil
-		}); err != nil {
+		}, true); err != nil {
 			l.Log(fmt.Sprintf("[reconcile] %s: evict %s failed: %v", l.GatewayID, slug, err))
 		}
 	}
@@ -1968,6 +1968,10 @@ func (l *LifecycleService) WaitForAccountHealthy(ctx context.Context, slug strin
 }
 
 func (l *LifecycleService) evictSlug(ctx context.Context, slug string, current func() error) error {
+	return l.evictSlugWithOptions(ctx, slug, current, false)
+}
+
+func (l *LifecycleService) evictSlugWithOptions(ctx context.Context, slug string, current func() error, removeDetachedAgents bool) error {
 	if l.Isolated || l.RPC == nil || l.Runtime == nil || !l.beginEviction(slug) {
 		return errRefuseStage
 	}
@@ -2004,10 +2008,51 @@ func (l *LifecycleService) evictSlug(ctx context.Context, slug string, current f
 	if err := check(); err != nil {
 		return err
 	}
+	if removeDetachedAgents {
+		// Remove local detached agent dirs before removing customers/<slug> so a
+		// failed removal is retried by reconcile instead of leaving an orphan.
+		if err := l.removeDetachedAgentDirs(slug); err != nil {
+			return err
+		}
+	}
 	if err := RemoveDepartedUserFileState(l.OpenClawDir, slug, l.Log); err != nil {
 		return err
 	}
 	l.forgetEvicted(slug)
+	return nil
+}
+
+func (l *LifecycleService) removeDetachedAgentDirs(slug string) error {
+	if !identity.IsValidUsername(slug) {
+		return errors.New("Invalid user slug")
+	}
+	agentsDir := filepath.Join(l.OpenClawDir, "agents")
+	if err := runtimerestore.AssertUserStorePath(l.OpenClawDir, agentsDir); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(agentsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		id := entry.Name()
+		if !sysconfig.AgentIDBelongsToSlug(id, slug) {
+			continue
+		}
+		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing non-directory agent path for %s", slug)
+		}
+		path := filepath.Join(agentsDir, id)
+		if err := runtimerestore.AssertUserStorePath(l.OpenClawDir, path); err != nil {
+			return err
+		}
+		if err := os.RemoveAll(path); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
