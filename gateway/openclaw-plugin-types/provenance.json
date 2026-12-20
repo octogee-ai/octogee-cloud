@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "packageName": "@octogee/openclaw-plugin-types",
   "openclawVersion": "2026.12.15",
-  "sourceSha": "111403c4efc03bab383468d2985fdf1c65ecdc2b",
+  "sourceSha": "641c4daf0aadf8434279617cb83a6bb75b9b3ccb",
   "subpaths": [
     "agent-runtime",
     "core",
@@ -17,7 +17,7 @@
     "tool-results"
   ],
   "files": {
-    "package.json": "8289686fe76187ef342e6ac7315a5c615271941cdbdab6eaebdcfccb9f387ca3",
+    "package.json": "dd4d85ae825dc2a4d75d717e70656ddd505bd15e64063011273258c5e330362e",
     "plugin-sdk/agent-runtime.d.ts": "28b1d23ddc6f891ad09fbef94fe56b07cdc7fa13a9350632ee0823f51ac5e90a",
     "plugin-sdk/core.d.ts": "e94352a9a7b32d09cf4287e8b81233cb1bc644e56c7bb0e0bac62c78717882d1",
     "plugin-sdk/health.d.ts": "8a2718038893b3d678b57e37f9ba9bf5e887715c99e76a60414330c4b281a835",

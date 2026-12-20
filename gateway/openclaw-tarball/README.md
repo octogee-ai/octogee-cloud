@@ -339,6 +339,75 @@ once the workflow qualifies it.
 
 ## Current Gateway overlay
 
+### December 20 refresh (draining-agent hot-reload fix)
+
+The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261220)
+ends at `641c4daf0aadf8434279617cb83a6bb75b9b3ccb`, built on
+[`ceckert/gateway-refresh-20261219-pm`](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261219-pm)
+(`19b1b0318cddf25e5d8dff6a4911d42293b5855e`) over frozen OpenClaw `2026.12.15`
+at [`9194f9a749e49a26fb5f39f00759ff9dd99a419a`](https://github.com/openclaw/openclaw/commit/9194f9a749e49a26fb5f39f00759ff9dd99a419a)
+(202 commits past the `93936b4ee29` base used by the December 19 PM refresh in
+#1552). Upstream tip CI runs for `9194f9a749e` were skipped; Octogee qualified
+the overlay independently below.
+
+`gateway-refresh-20261220` carries the 18 commits from
+`gateway-refresh-20261219-pm` (16 retained patches, `2832d5db900` workspace
+metadata caching, and `19b1b0318cd` import restoration) plus one new fork-only
+fix (not pushed to upstream `openclaw/openclaw`):
+
+- `641c4daf0aa` (`fix(agents): skip draining agents during prepared model runtime reload`)
+  fixes Shared gateway recovery restarts caused when a concurrent `config.patch`
+  hot reload encounters `AgentDeletionPendingError` from `agents.detach` /
+  `agents.delete` work-admission closures during `prepareOpenClawAgentDatabaseExecution`
+  or auth reads. `hasPendingAgentDeletionWorkAdmission` lets
+  `refreshPreparedModelRuntimeSnapshotsNow` skip draining agents (and retry on
+  mid-batch races) while converging all live agents, and
+  `buildReplyDispatchPublication` omits unpublished deletion-pending owners so
+  `commitReplacement` succeeds without triggering `scheduleRecoveryRestart`.
+  Non-deletion database errors still fail and trigger recovery restart.
+  Retire this patch once upstream prepared model runtime reload skips or defers
+  deletion-draining agents cleanly.
+
+Under Node `v24.22.2` (SQLite `3.53.4`, pinned `pnpm@12.15.0`):
+
+- Test-first verification: the two new draining-agent cases
+  (`before-refresh` and `during-database-prep`) failed RED with
+  `Agent draining deletion is draining active work.` before the fix and passed
+  GREEN after (`10/10` in `src/agents/prepared-model-runtime.database-retirement.test.ts`,
+  alongside the non-deletion failure control).
+- `src/sessions/session-agent-work-admission.test.ts`: `8/8` passed.
+- `src/gateway/server-reload-hot.superseded-tail.test.ts` (isolated, `--maxWorkers=1`): `17/17` passed.
+- `oxlint` (`0` warnings, `0` errors), `oxfmt`, and `pnpm tsgo:prod`
+  (`tsgo:core`, `tsgo:ui`, `tsgo:extensions`) passed.
+- `scripts/generate-postgres-schema.mts --target canonical --verify` passed.
+- `pnpm build package` passed (`dist/build-info.json` commit matches
+  `641c4daf0aadf8434279617cb83a6bb75b9b3ccb`).
+- Root and Mattermost packers passed all three plugin contracts, broker runtime
+  contract, channel entry smoke, and `scripts/check-openclaw-package-tarball.mjs`.
+  Only `sourceSha` (and the `package.json` digest in `provenance.json`) changed
+  in `gateway/openclaw-plugin-types/`.
+
+Both write-once objects and their
+[prerelease mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-641c4daf0aad-20261220)
+passed SHA-256 readback verification.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-723227f2.tgz` | `1797791939200131` | `723227f2f53d8e89240481af6c102192e4fe150789a0990a5048f9492e8c009f` |
+| `openclaw-mattermost-2252475e.tgz` | `1797791851408350` | `2252475edb8848ca0a1d044ec7a0b34b528cd4d45e4313a49d35f81e28bbe684` |
+
+[Installer](https://console.cloud.google.com/cloud-build/builds;region=us-central1/ae8fb8ee-fd49-4280-a3bb-1a07cd960deb?project=octogee)
+passed on the first attempt.
+[PostgreSQL 16](https://console.cloud.google.com/cloud-build/builds;region=us-central1/7df2c127-af45-4a03-946f-1caf2920fa85?project=octogee)
+passed on the first attempt from the oldest retained pin `e9c9cd30ff6d`
+(`openclaw-fork-ff0f8c62.tgz#1794261747834210`). Only `sourceSha` changed in
+agent catalog generation `1797792434972778` and Builder state generation
+`1797792435090504`.
+
+`publish.mjs` also synchronized the 294-model OpenRouter snapshot across
+TypeScript and Go mirrors (`deepseek/deepseek-v4.1-flash-1017`, `z-ai/glm-5.1`,
+and `z-ai/glm-5.1:tee` pricing and max-output metadata).
+
 ### December 19 refresh
 
 The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261219)
