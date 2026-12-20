@@ -307,6 +307,9 @@ func (c TrustedCatalog) transferSchema(ctx context.Context, tx pgx.Tx, schema, f
 			return err
 		}
 	}
+	if err := revokeReadOnlyRebuildGrants(ctx, tx, schema); err != nil {
+		return err
+	}
 	if err := c.verifyCatalog(ctx, tx, schema, views); err != nil {
 		return err
 	}
@@ -329,6 +332,28 @@ func (c TrustedCatalog) transferSchema(ctx context.Context, tx pgx.Tx, schema, f
 	}
 	for _, q := range changes {
 		if err := exec(q); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func revokeReadOnlyRebuildGrants(ctx context.Context, tx pgx.Tx, schema string) error {
+	rows, err := tx.Query(ctx, readOnlyRebuildGranteesSQL, schema)
+	if err != nil {
+		return err
+	}
+	grantees, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	quoted := schemaIdentifier(schema)
+	for _, grantee := range grantees {
+		role := schemaIdentifier(grantee)
+		if _, err := tx.Exec(ctx, "REVOKE SELECT ON ALL TABLES IN SCHEMA "+quoted+" FROM "+role); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "REVOKE USAGE ON SCHEMA "+quoted+" FROM "+role); err != nil {
 			return err
 		}
 	}

@@ -44,6 +44,36 @@ const viewsSQL = `SELECT 'view' AS kind, c.relname, c.relname AS name,
           AND NOT (d.refclassid = 'pg_catalog.pg_class'::regclass AND d.refobjid = c.oid
             AND d.refobjsubid = 0 AND d.deptype IN ('i', 'n')))`
 
+const readOnlyRebuildGranteesSQL = `
+    SELECT r.rolname
+    FROM pg_catalog.pg_namespace n
+    JOIN pg_catalog.pg_roles r ON NOT r.rolcanlogin AND r.rolname ~ '^octogee_(shared|builder)_[0-9a-f]{24}$'
+    WHERE n.nspname = $1
+      AND r.oid <> n.nspowner
+      AND (
+        EXISTS (SELECT 1 FROM LATERAL pg_catalog.aclexplode(n.nspacl) a WHERE a.grantee = r.oid)
+        OR EXISTS (
+          SELECT 1 FROM pg_catalog.pg_class c, LATERAL pg_catalog.aclexplode(c.relacl) a
+          WHERE c.relnamespace = n.oid AND a.grantee = r.oid
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM LATERAL pg_catalog.aclexplode(n.nspacl) a
+        WHERE a.grantee = r.oid AND (a.privilege_type <> 'USAGE' OR a.is_grantable)
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class c, LATERAL pg_catalog.aclexplode(c.relacl) a
+        WHERE c.relnamespace = n.oid AND a.grantee = r.oid
+          AND (c.relkind NOT IN ('r', 'p', 'v') OR a.privilege_type <> 'SELECT' OR a.is_grantable)
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_attribute col ON col.attrelid = c.oid,
+        LATERAL pg_catalog.aclexplode(col.attacl) a
+        WHERE c.relnamespace = n.oid AND a.grantee = r.oid
+      )
+    ORDER BY r.rolname`
+
 const unsafeObjectsSQL = `
     WITH namespace AS (SELECT oid, nspowner, nspacl FROM pg_catalog.pg_namespace WHERE nspname = $1),
     relations AS (SELECT c.* FROM pg_catalog.pg_class c JOIN namespace n ON n.oid = c.relnamespace)
