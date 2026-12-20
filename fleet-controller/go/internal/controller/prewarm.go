@@ -449,7 +449,7 @@ func (d *deploymentReconciler) startGuest(ctx context.Context, s parkedGuest, op
 	}
 	now := d.now().UnixMilli()
 	return d.guestAuthority(ctx, op, &s, func(tx *platformstate.Store, live parkedGuest) error {
-		if op.Input["operatorMove"] == nil && live.owner.ActivationLease["status"] != "parked" || live.runtime.VM["status"] != s.runtime.VM["status"] || live.cold != s.cold || live.owner.Revision != s.owner.Revision {
+		if op.Input["operatorMove"] == nil && live.owner.ActivationLease["status"] != s.owner.ActivationLease["status"] || live.runtime.VM["status"] != s.runtime.VM["status"] || live.cold != s.cold || live.owner.Revision != s.owner.Revision {
 			return errors.New("guest demand changed")
 		}
 		if !reflect.DeepEqual(live.rebuildRetry, s.rebuildRetry) || live.rebuildRetry != nil && !reflect.DeepEqual(live.rebuildRetry["disks"], disks) {
