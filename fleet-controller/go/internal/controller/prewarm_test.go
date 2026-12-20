@@ -1063,12 +1063,12 @@ func TestOnlyUnstartedEnvironmentPrewarmCanBeRefused(t *testing.T) {
 }
 
 func TestValidateCustomerPrewarmLease(t *testing.T) {
-	alloc := platformstate.GatewayAllocation{Generation: 27, LeaseID: "lease-27"}
-	opAlloc := platformstate.GatewayAllocation{Generation: 27, LeaseID: "operator-27"}
+	alloc := platformstate.IsolatedGatewayAllocation{Generation: 27, LeaseID: "lease-27"}
+	opAlloc := platformstate.IsolatedGatewayAllocation{Generation: 27, LeaseID: "operator-27"}
 	for _, tc := range []struct {
 		name  string
 		lease map[string]any
-		alloc platformstate.GatewayAllocation
+		alloc platformstate.IsolatedGatewayAllocation
 		ok    bool
 	}{
 		{"matching parked", map[string]any{"status": "parked", "targetGatewayId": "gw-1", "generation": 27, "leaseId": "lease-27"}, alloc, true},
