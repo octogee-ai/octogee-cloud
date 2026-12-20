@@ -1,9 +1,14 @@
 package surge
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
 )
 
 func TestCanRebuildShared(t *testing.T) {
@@ -55,5 +60,48 @@ func TestCanRebuildShared(t *testing.T) {
 	}
 	if canRebuildShared(&fresh, 0, rows) {
 		t.Fatal("missing recovery cutoff must not authorize forced roster reconstruction")
+	}
+}
+
+func TestRebuildPreflightTimeoutHeadroom(t *testing.T) {
+	priv, pub := testKeyPair(t)
+	now := time.Now()
+	const wantTimeout = 150 * time.Second
+	client := SurgeRuntimeClient{
+		PrivateKey: priv,
+		Now:        func() time.Time { return now },
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			raw, err := io.ReadAll(req.Body)
+			proof := heartbeat.FleetHTTPRequest{
+				Method:  http.MethodPost,
+				Path:    "/durable-rebuild-preflight/shared-b",
+				JobID:   heartbeat.GatewayScopedJobID("durable-rebuild-preflight/mig-1", "shared-b"),
+				RawBody: string(raw),
+			}
+			if err != nil || req.URL.Path != proof.Path || !heartbeat.VerifyFleetHTTPRequest(pub, proof, req.Header.Get(heartbeat.SignatureHeader), now.UnixMilli()) {
+				t.Fatalf("invalid signed preflight request: path=%s err=%v", req.URL.Path, err)
+			}
+			deadline, ok := req.Context().Deadline()
+			if !ok {
+				t.Fatal("expected bounded deadline on RebuildPreflight request")
+			}
+			remaining := time.Until(deadline)
+			if remaining > wantTimeout || remaining < wantTimeout-time.Second {
+				t.Fatalf("RebuildPreflight timeout = %v; want ~%v (headroom above 90s supervisor validation)", remaining, wantTimeout)
+			}
+			rec := httptest.NewRecorder()
+			rec.WriteString(`{"configRevision":"rev-1","skippedSettings":[]}`)
+			return rec.Result(), nil
+		}),
+	}
+	out, err := client.RebuildPreflight(t.Context(), "10.0.0.2", "shared-b", map[string]any{
+		"migrationId": "mig-1",
+		"gatewayId":   "shared-b",
+	})
+	if err != nil {
+		t.Fatalf("RebuildPreflight failed: %v", err)
+	}
+	if out["configRevision"] != "rev-1" {
+		t.Fatalf("unexpected response: %v", out)
 	}
 }

@@ -1,6 +1,8 @@
 package sysconfig
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -147,5 +149,50 @@ echo '{"valid":true}'
 		if err != nil {
 			t.Fatalf("worker %d failed: %v", i, err)
 		}
+	}
+}
+
+func TestPrivatePreflightTimeoutBudgetAndRecovery(t *testing.T) {
+	if privateValidationTimeout < 90*time.Second || privateValidationTimeout > 120*time.Second {
+		t.Fatalf("privateValidationTimeout = %v; want [90s, 120s] to tolerate slow applyConfig spikes while staying bounded", privateValidationTimeout)
+	}
+	dir := t.TempDir()
+	for _, sub := range []string{"extensions", "npm"} {
+		if err := os.Mkdir(filepath.Join(dir, sub), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marker := filepath.Join(dir, "hang")
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	validator := filepath.Join(dir, "openclaw")
+	if err := os.WriteFile(validator, []byte(`#!/bin/sh
+set -eu
+if [ -f "`+marker+`" ]; then
+  sleep 2
+fi
+echo '{"valid":true}'
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	prev := privateValidationTimeout
+	privateValidationTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { privateValidationTimeout = prev })
+
+	lookup := func(k string) string {
+		if k == "OPENCLAW_BIN" {
+			return validator
+		}
+		return ""
+	}
+	if _, err := PreflightDurableConfig(t.Context(), dir, nil, map[string]any{}, nil, false, lookup); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context deadline exceeded when validator hangs, got %v", err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PreflightDurableConfig(t.Context(), dir, nil, map[string]any{}, nil, false, lookup); err != nil {
+		t.Fatalf("expected subsequent preflight to succeed after timeout released semaphore, got %v", err)
 	}
 }

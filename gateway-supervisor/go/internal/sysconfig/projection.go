@@ -602,8 +602,10 @@ func nativeValidationIssues(exitCode int, stdout []byte) ([]string, error) {
 }
 
 var (
-	privateValidationSem     = make(chan struct{}, 1)
-	privateValidationTimeout = 30 * time.Second
+	privateValidationSem = make(chan struct{}, 1)
+	// Tolerate openclaw config validate spikes under concurrent applyConfig load
+	// (34-55s observed on shared targets) while still bounding wedged subprocesses.
+	privateValidationTimeout = 90 * time.Second
 )
 
 func AssertPrivateRuntimeConfig(openclawDir string, config map[string]any, lookup func(string) string) error {
