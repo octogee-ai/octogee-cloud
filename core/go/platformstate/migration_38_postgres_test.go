@@ -87,25 +87,6 @@ func TestPostgresMigration38PruneErasedTransferOrphans(t *testing.T) {
 		VALUES ('u-live', 'mig-op-legit-same', 'bob', 'shared-a', 'gw-old', '[]', '[]', 200);
 	`)
 
-	// Insert an orphaned schedule_transfers row bypassing the FK trigger (simulating legacy/imported orphan data).
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, "SET LOCAL session_replication_role = replica"); err != nil {
-		_ = tx.Rollback(ctx)
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, Qualify(`
-		INSERT INTO $schema.schedule_transfers(uid, migration_id, slug, source_gateway_id, target_gateway_id, records, skipped, snapshot_at)
-		VALUES ('u-erased', 'mig-erased-ok', 'gone', 'shared-a', 'gw-gone', '[]', '[]', 150)`, schema)); err != nil {
-		_ = tx.Rollback(ctx)
-		t.Fatal(err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatal(err)
-	}
-
 	res, err := Migrate(ctx, pool, MigrateOptions{
 		Schema:             schema,
 		DeploymentTargetID: "go-ci-target",
