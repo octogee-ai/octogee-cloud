@@ -1061,3 +1061,30 @@ func TestOnlyUnstartedEnvironmentPrewarmCanBeRefused(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateCustomerPrewarmLease(t *testing.T) {
+	alloc := platformstate.GatewayAllocation{Generation: 27, LeaseID: "lease-27"}
+	opAlloc := platformstate.GatewayAllocation{Generation: 27, LeaseID: "operator-27"}
+	for _, tc := range []struct {
+		name  string
+		lease map[string]any
+		alloc platformstate.GatewayAllocation
+		ok    bool
+	}{
+		{"matching parked", map[string]any{"status": "parked", "targetGatewayId": "gw-1", "generation": 27, "leaseId": "lease-27"}, alloc, true},
+		{"newer targetless parked", map[string]any{"status": "parked", "targetGatewayId": nil, "generation": 29, "leaseId": "lease-29"}, alloc, true},
+		{"same gen targetless parked rejected", map[string]any{"status": "parked", "targetGatewayId": nil, "generation": 27, "leaseId": "lease-27"}, alloc, false},
+		{"targetless parked with pendingDemand rejected", map[string]any{"status": "parked", "targetGatewayId": nil, "pendingDemand": map[string]any{"at": 1}, "generation": 29, "leaseId": "lease-29"}, alloc, false},
+		{"targetless parked on operator alloc rejected", map[string]any{"status": "parked", "targetGatewayId": nil, "generation": 29, "leaseId": "lease-29"}, opAlloc, false},
+		{"wrong target parked rejected", map[string]any{"status": "parked", "targetGatewayId": "gw-other", "generation": 27, "leaseId": "lease-27"}, alloc, false},
+		{"requested next gen", map[string]any{"status": "requested", "targetGatewayId": nil, "generation": 28, "sourceGatewayId": "shared-1"}, alloc, true},
+		{"requested higher gen", map[string]any{"status": "requested", "targetGatewayId": nil, "generation": 30, "sourceGatewayId": "shared-1"}, alloc, true},
+		{"requested same gen rejected", map[string]any{"status": "requested", "targetGatewayId": nil, "generation": 27, "sourceGatewayId": "shared-1"}, alloc, false},
+		{"requested wrong source rejected", map[string]any{"status": "requested", "targetGatewayId": nil, "generation": 28, "sourceGatewayId": "shared-other"}, alloc, false},
+	} {
+		got := validateCustomerPrewarmLease(tc.lease, "gw-1", "shared-1", tc.alloc)
+		if (got == "") != tc.ok {
+			t.Errorf("%s: got=%q wantOk=%v", tc.name, got, tc.ok)
+		}
+	}
+}
