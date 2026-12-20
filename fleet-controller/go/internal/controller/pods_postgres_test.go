@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -11,11 +12,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
@@ -161,5 +164,347 @@ func TestPostgresSharedReadinessChartDiffAndSafety(t *testing.T) {
 	check(d.sharedReadiness(ctx, *root, payload))
 	if len(handoffs) != 1 || handoffs[0] != "10.0.0.2:3003" {
 		t.Fatalf("expected sole-pod rebuild handoff after rev-1 removal, got %v", handoffs)
+	}
+}
+
+func TestPostgresSharedReadinessDeadSurgeOwnerRecovery(t *testing.T) {
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
+	}
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := t.Context()
+	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
+	check(t, err)
+	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-dead-surge-test")
+	check(t, err)
+	defer pool.Close()
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	check(t, err)
+	rawKey, err := x509.MarshalPKCS8PrivateKey(priv)
+	check(t, err)
+	privPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: rawKey}))
+
+	const gw = "shared-a"
+	const deadUID = "uid-dead"
+	const deadOwner = "surge-" + gw + "-" + deadUID
+	tag := "876d077-oc2026.12.16@sha256:" + strings.Repeat("1", 64)
+	edgeTag := "876d077@sha256:" + strings.Repeat("3", 64)
+	payload := map[string]any{
+		"imageRepository":  "reg/octogee-gateway",
+		"imageTag":         tag,
+		"gatewayEdgeImage": map[string]any{"imageRepository": "reg/gateway-edge", "imageTag": edgeTag},
+	}
+
+	type fixture struct {
+		db       *platformstate.Store
+		root     *platformstate.GatewayRoot
+		tr       *sharedTopologyTransport
+		cache    *kube.FleetInformerCache
+		d        *deploymentReconciler
+		handoffs *[]string
+		logs     *bytes.Buffer
+		nowMs    *int64
+		pod1     kube.K8sObject
+		pod2     kube.K8sObject
+		rs1      kube.K8sObject
+		rs2      kube.K8sObject
+	}
+
+	newFixture := func(t *testing.T, partialForward bool) fixture {
+		t.Helper()
+		schema := fmt.Sprintf("go_fleet_dead_surge_%d", time.Now().UnixNano())
+		_, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
+		check(t, err)
+		t.Cleanup(func() { _, _ = pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE") })
+		db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+
+		check(t, db.Gateways.CreateRoot(ctx, map[string]any{
+			"gatewayId": gw, "createdAt": 100, "createdBy": "fixture", "updatedAt": 100, "updatedBy": "fixture",
+			"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running",
+			"configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard",
+		}))
+		check(t, db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
+			GatewayID: gw, Release: 1, CreatedAt: 100, CreatedBy: "fixture",
+			Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload),
+		}))
+		nowMs := int64(2_000_000)
+		check(t, db.FleetRegistry.Create(ctx, map[string]any{
+			"gatewayId": gw, "runtime": "cluster", "createdAt": 100, "release": 1, "lifecycle": "serving",
+			"helm": map[string]any{}, "lastError": map[string]any{},
+			"heartbeat": map[string]any{"lastHeartbeatAt": float64(10_000)},
+		}))
+		for i, item := range []struct{ uid, slug string }{{"u-1", "alice"}, {"u-2", "bob"}} {
+			check(t, db.Users.Create(ctx, platformstate.NewUserRecord{UID: item.uid, CreatedAt: 1}))
+			check(t, db.Users.Admit(ctx, item.uid, platformstate.AdmitUserInput{Slug: item.slug, Persona: map[string]any{"name": item.slug}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+			owner := deadOwner
+			var marker map[string]any
+			if partialForward && i == 0 {
+				marker = map[string]any{"operationId": deadOwner, "targetPodUid": deadUID, "receivingPodUid": deadUID}
+			}
+			check(t, db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{
+				GatewayID: gw, UID: item.uid, Slug: item.slug, Source: "migrate-user", State: "quiescing",
+				Epoch: 1, CreatedAt: 10, UpdatedAt: 5000, UpdatedByOperationID: &owner, SharedSurgeForwardRecovery: marker,
+			}))
+			check(t, db.Users.Patch(ctx, item.uid, map[string]any{"gateway": map[string]any{"gatewayId": gw, "gatewayAssignedAt": 10}}, nil))
+			check(t, db.Users.SetFence(ctx, item.uid, "migration", map[string]any{"operationId": deadOwner, "startedAt": 5000, "state": "moving"}, "absent"))
+		}
+		root, err := db.Gateways.GetRoot(ctx, gw)
+		check(t, err)
+
+		dep := sharedFixtureDeployment(gw, "dep-uid", "2", 2, 2)
+		rs1 := sharedFixtureRS(gw, "rs-1", "rs-1-uid", "dep-uid", "1", "hash-1")
+		rs2 := sharedFixtureRS(gw, "rs-2", "rs-2-uid", "dep-uid", "2", "hash-2")
+		pod1 := sharedFixturePod(gw, "pod-dead", deadUID, "10.0.0.1", "rs-1", "rs-1-uid", "hash-1", tag, edgeTag, false)
+		pod2 := sharedFixturePod(gw, "pod-2", "uid-2", "10.0.0.2", "rs-2", "rs-2-uid", "hash-2", tag, edgeTag, false)
+		tr := &sharedTopologyTransport{dep: &dep, rss: []kube.K8sObject{rs1, rs2}, pods: []kube.K8sObject{pod2}}
+		k8s := kube.NewClient("ns", tr)
+		cache := kube.NewFleetInformerCache(k8s, func() time.Time { return time.UnixMilli(nowMs) })
+		check(t, cache.SyncOnce(ctx))
+
+		var handoffs []string
+		var logs bytes.Buffer
+		f := fixture{
+			db: db, root: root, tr: tr, cache: cache, handoffs: &handoffs, logs: &logs, nowMs: &nowMs,
+			pod1: pod1, pod2: pod2, rs1: rs1, rs2: rs2,
+		}
+		surgeClient := &surge.SurgeRuntimeClient{
+			PrivateKey: privPEM,
+			Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
+				podUID := "uid-2"
+				if req.URL.Host == "10.0.0.1:3003" {
+					podUID = deadUID
+				}
+				w := httptest.NewRecorder()
+				switch req.URL.Path {
+				case "/health":
+					w.WriteString(fmt.Sprintf(`{"podUid":%q,"status":"ready"}`, podUID))
+				case "/surge-ready":
+					w.WriteHeader(http.StatusServiceUnavailable)
+					w.WriteString(`{"handoffReleased":false,"openclawUp":true}`)
+				case "/fleet-state/" + gw:
+					b, _ := json.Marshal(map[string]any{
+						"gatewayId": gw, "podUid": podUID, "startedAt": 20_000, "status": "ready",
+						"version": "876d077-oc2026.12.16", "customers": []string{}, "migratingIn": []string{},
+					})
+					w.Write(b)
+				case "/complete-surge-handoff/" + gw:
+					handoffs = append(handoffs, req.URL.Host)
+					w.WriteString(`{"ok":true}`)
+				default:
+					t.Fatalf("unexpected surge path %s", req.URL.Path)
+				}
+				res := w.Result()
+				body, _ := io.ReadAll(res.Body)
+				res.Body.Close()
+				res.Body = io.NopCloser(strings.NewReader(string(body)))
+				return res, nil
+			}),
+		}
+		f.d = &deploymentReconciler{
+			store: db, k8s: k8s, cache: cache, surge: surgeClient, namespace: "ns",
+			logger: servicelogger.New("fleet-controller-test", servicelogger.WithWriter(&logs)),
+			now:    func() time.Time { return time.UnixMilli(nowMs) },
+		}
+		return f
+	}
+
+	assertUnchanged := func(t *testing.T, f fixture, wantMigration map[string]map[string]any, wantStates map[string]string, wantMarkers map[string]map[string]any) {
+		t.Helper()
+		if len(*f.handoffs) != 0 {
+			t.Fatalf("expected 0 handoffs, got %v", *f.handoffs)
+		}
+		rows, err := f.db.Gateways.ListAssignments(ctx, gw, 0)
+		check(t, err)
+		if len(rows) != 2 {
+			t.Fatalf("expected 2 assignments, got %d", len(rows))
+		}
+		for _, a := range rows {
+			if a.State != wantStates[a.UID] {
+				t.Fatalf("assignment %s state changed: got %q want %q", a.UID, a.State, wantStates[a.UID])
+			}
+			if !reflect.DeepEqual(a.SharedSurgeForwardRecovery, wantMarkers[a.UID]) {
+				t.Fatalf("assignment %s marker changed: got %v want %v", a.UID, a.SharedSurgeForwardRecovery, wantMarkers[a.UID])
+			}
+			u, err := f.db.Users.Get(ctx, a.UID)
+			check(t, err)
+			if !reflect.DeepEqual(u.Fences.Migration, wantMigration[a.UID]) {
+				t.Fatalf("user %s migration fence changed: got %v want %v", a.UID, u.Fences.Migration, wantMigration[a.UID])
+			}
+		}
+	}
+
+	snapshot := func(t *testing.T, f fixture) (map[string]map[string]any, map[string]string, map[string]map[string]any) {
+		t.Helper()
+		migs := map[string]map[string]any{}
+		states := map[string]string{}
+		markers := map[string]map[string]any{}
+		rows, err := f.db.Gateways.ListAssignments(ctx, gw, 0)
+		check(t, err)
+		for _, a := range rows {
+			states[a.UID] = a.State
+			markers[a.UID] = a.SharedSurgeForwardRecovery
+			u, err := f.db.Users.Get(ctx, a.UID)
+			check(t, err)
+			migs[a.UID] = u.Fences.Migration
+		}
+		return migs, states, markers
+	}
+
+	for _, tc := range []struct {
+		name           string
+		partialForward bool
+	}{
+		{name: "recovers interrupted reserve and releases sole replacement pod", partialForward: false},
+		{name: "recovers interrupted partial forward and releases sole replacement pod", partialForward: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, tc.partialForward)
+			check(t, f.d.sharedReadiness(ctx, *f.root, payload))
+			if len(*f.handoffs) != 1 || (*f.handoffs)[0] != "10.0.0.2:3003" {
+				t.Fatalf("expected single handoff to 10.0.0.2:3003, got %v", *f.handoffs)
+			}
+			rows, err := f.db.Gateways.ListAssignments(ctx, gw, 0)
+			check(t, err)
+			for _, a := range rows {
+				if a.State != "serving" || a.SharedSurgeForwardRecovery != nil || a.UpdatedAt <= 5000 {
+					t.Fatalf("assignment %s not cleanly restored: %+v", a.UID, a)
+				}
+				u, err := f.db.Users.Get(ctx, a.UID)
+				check(t, err)
+				if u.Fences.Migration != nil {
+					t.Fatalf("user %s migration fence not cleared: %v", a.UID, u.Fences.Migration)
+				}
+			}
+			logText := f.logs.String()
+			for _, want := range []string{"recovered dead shared surge reservation", deadOwner, "uid-2"} {
+				if !strings.Contains(logText, want) {
+					t.Fatalf("expected log %q in %q", want, logText)
+				}
+			}
+		})
+	}
+
+	negativeCases := []struct {
+		name           string
+		partialForward bool
+		setup          func(t *testing.T, f *fixture)
+	}{
+		{
+			name: "refuses when dead surge pod still exists in kubernetes",
+			setup: func(t *testing.T, f *fixture) {
+				f.tr.pods = []kube.K8sObject{f.pod1, f.pod2}
+				check(t, f.cache.SyncOnce(ctx))
+			},
+		},
+		{
+			name: "refuses when target pod UID matches dead surge owner",
+			setup: func(t *testing.T, f *fixture) {
+				same := sharedFixturePod(gw, "pod-dead", deadUID, "10.0.0.2", "rs-2", "rs-2-uid", "hash-2", tag, edgeTag, false)
+				f.tr.pods = []kube.K8sObject{same}
+				check(t, f.cache.SyncOnce(ctx))
+			},
+		},
+		{
+			name: "refuses when serving heartbeat is not expired",
+			setup: func(t *testing.T, f *fixture) {
+				*f.nowMs = 10_000 + surge.GatewayUnreachableAfterMs
+			},
+		},
+		{
+			name: "refuses non-surge migrate-user fence",
+			setup: func(t *testing.T, f *fixture) {
+				nonSurge := "placement-" + gw + "-u1"
+				check(t, f.db.Gateways.PatchAssignment(ctx, gw, "u-1", map[string]any{"updatedByOperationId": nonSurge}, nil))
+				check(t, f.db.Users.SetFence(ctx, "u-1", "migration", map[string]any{"operationId": nonSurge, "startedAt": 5000, "state": "moving"}, nil))
+			},
+		},
+		{
+			name: "refuses when assignment updatedByOperationId mismatches migration fence",
+			setup: func(t *testing.T, f *fixture) {
+				check(t, f.db.Gateways.PatchAssignment(ctx, gw, "u-1", map[string]any{"updatedByOperationId": "surge-" + gw + "-uid-other"}, nil))
+			},
+		},
+		{
+			name:           "refuses when forward recovery marker targets a different pod",
+			partialForward: true,
+			setup: func(t *testing.T, f *fixture) {
+				check(t, f.db.Gateways.PatchAssignment(ctx, gw, "u-1", map[string]any{
+					"sharedSurgeForwardRecovery": map[string]any{"operationId": deadOwner, "targetPodUid": "uid-other", "receivingPodUid": "uid-other"},
+				}, nil))
+			},
+		},
+		{
+			name:           "refuses when forward recovery marker receivingPodUid points to live target",
+			partialForward: true,
+			setup: func(t *testing.T, f *fixture) {
+				check(t, f.db.Gateways.PatchAssignment(ctx, gw, "u-1", map[string]any{
+					"sharedSurgeForwardRecovery": map[string]any{"operationId": deadOwner, "targetPodUid": deadUID, "receivingPodUid": "uid-2"},
+				}, nil))
+			},
+		},
+		{
+			name: "refuses mixed dead surge owners across assignments",
+			setup: func(t *testing.T, f *fixture) {
+				otherOwner := "surge-" + gw + "-uid-other"
+				check(t, f.db.Gateways.PatchAssignment(ctx, gw, "u-2", map[string]any{"updatedByOperationId": otherOwner}, nil))
+				check(t, f.db.Users.SetFence(ctx, "u-2", "migration", map[string]any{"operationId": otherOwner, "startedAt": 5000, "state": "moving"}, nil))
+			},
+		},
+		{
+			name: "refuses when user holds restoreFence",
+			setup: func(t *testing.T, f *fixture) {
+				check(t, f.db.Users.SetFence(ctx, "u-2", "restoreFence", map[string]any{"operationId": "restore-1"}, "absent"))
+			},
+		},
+		{
+			name: "refuses when user holds computerRecovery fence",
+			setup: func(t *testing.T, f *fixture) {
+				check(t, f.db.Users.SetFence(ctx, "u-2", "computerRecovery", map[string]any{"operationId": "recover-1"}, "absent"))
+			},
+		},
+		{
+			name: "refuses when gateway holds runtimeRestartFence",
+			setup: func(t *testing.T, f *fixture) {
+				check(t, f.db.Gateways.PatchRoot(ctx, gw, map[string]any{"runtimeRestartFence": map[string]any{"operationId": "restart-1"}}, nil))
+				var err error
+				f.root, err = f.db.Gateways.GetRoot(ctx, gw)
+				check(t, err)
+			},
+		},
+		{
+			name: "refuses when gateway holds retirementClaim",
+			setup: func(t *testing.T, f *fixture) {
+				check(t, f.db.Gateways.PatchRoot(ctx, gw, map[string]any{"retirementClaim": map[string]any{"operationId": "retire-1", "version": 1, "phase": "claimed", "claimedAt": 1000}}, nil))
+				var err error
+				f.root, err = f.db.Gateways.GetRoot(ctx, gw)
+				check(t, err)
+			},
+		},
+		{
+			name: "refuses when fresh kubernetes list reveals a second pod before write",
+			setup: func(t *testing.T, f *fixture) {
+				// Cache still contains only pod2, while fresh ListResources sees both pod1 and pod2.
+				f.tr.pods = []kube.K8sObject{f.pod1, f.pod2}
+			},
+		},
+	}
+
+	for _, tc := range negativeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, tc.partialForward)
+			tc.setup(t, &f)
+			wantMigs, wantStates, wantMarkers := snapshot(t, f)
+			if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil {
+				t.Fatalf("%s: expected refusal error, got nil", tc.name)
+			}
+			assertUnchanged(t, f, wantMigs, wantStates, wantMarkers)
+		})
 	}
 }

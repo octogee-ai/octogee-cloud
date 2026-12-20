@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/core/go/sourcerecovery"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
@@ -224,6 +227,171 @@ func selectSharedSurgePods(observed []surge.SurgePod, currentUID, image, edgeIma
 	return source, target, nil
 }
 
+func deadSurgeOwnerForAssignment(id, targetUID string, a platformstate.GatewayAssignment, u *platformstate.PlatformUserRecord) (string, bool, error) {
+	if u == nil || value(u.Slug) != a.Slug || u.Gateway == nil || u.Gateway.GatewayID != id || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil {
+		return "", false, errors.New("assignment ownership changed during surge")
+	}
+	if a.State == "serving" && a.SharedSurgeForwardRecovery == nil && u.Fences.Migration == nil {
+		return "", false, nil
+	}
+	if a.State != "quiescing" || !surge.IsSameGatewaySurgeOwner(id, a.UpdatedByOperationID) {
+		return "", false, errors.New("assignment ownership changed during surge")
+	}
+	opID := *a.UpdatedByOperationID
+	deadPodUID := strings.TrimPrefix(opID, "surge-"+id+"-")
+	if deadPodUID == "" || deadPodUID == targetUID {
+		return "", false, errors.New("assignment ownership changed during surge")
+	}
+	if u.Fences.Migration == nil || u.Fences.Migration["operationId"] != opID || u.Fences.Migration["state"] != "moving" {
+		return "", false, errors.New("assignment ownership changed during surge")
+	}
+	if m := a.SharedSurgeForwardRecovery; m != nil {
+		if m["operationId"] != opID || m["targetPodUid"] != deadPodUID || m["receivingPodUid"] != deadPodUID {
+			return "", false, errors.New("assignment ownership changed during surge")
+		}
+	}
+	return opID, true, nil
+}
+
+func (d *deploymentReconciler) inspectDeadSurgeOwners(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, targetUID string) (string, []platformstate.GatewayAssignment, map[string]platformstate.PlatformUserRecord, bool, error) {
+	id := root.GatewayID
+	current, err := tx.Gateways.GetRoot(ctx, id)
+	if err != nil {
+		return "", nil, nil, false, err
+	}
+	if current == nil || current.Revision != root.Revision || current.GatewayClass != "shared" ||
+		(current.DesiredStatus != "running" && current.DesiredStatus != "draining") ||
+		current.RuntimeRestartFence != nil || current.RetirementClaim != nil {
+		return "", nil, nil, false, nil
+	}
+	assignments, err := tx.Gateways.ListAssignments(ctx, id, 0)
+	if err != nil {
+		return "", nil, nil, false, err
+	}
+	if len(assignments) == 0 {
+		return "", nil, nil, false, nil
+	}
+	uids := make([]string, len(assignments))
+	for i, a := range assignments {
+		uids[i] = a.UID
+	}
+	users, err := tx.Users.GetMany(ctx, uids)
+	if err != nil {
+		return "", nil, nil, false, err
+	}
+	hasCandidate := false
+	for _, a := range assignments {
+		u, found := users[a.UID]
+		if !found || a.State != "serving" || a.SharedSurgeForwardRecovery != nil || u.Fences.Migration != nil {
+			hasCandidate = true
+			break
+		}
+	}
+	if !hasCandidate {
+		return "", nil, nil, false, nil
+	}
+	rt, err := tx.FleetRegistry.Get(ctx, id)
+	if err != nil {
+		return "", nil, nil, false, err
+	}
+	if expiredServingSharedHeartbeat(*current, rt, d.now().UnixMilli()) == 0 {
+		return "", nil, nil, false, nil
+	}
+	var deadOwner string
+	var deadAssignments []platformstate.GatewayAssignment
+	for _, a := range assignments {
+		u, found := users[a.UID]
+		var up *platformstate.PlatformUserRecord
+		if found {
+			up = &u
+		}
+		opID, isDead, checkErr := deadSurgeOwnerForAssignment(id, targetUID, a, up)
+		if checkErr != nil {
+			return "", nil, nil, false, nil
+		}
+		if !isDead {
+			continue
+		}
+		if deadOwner == "" {
+			deadOwner = opID
+		} else if deadOwner != opID {
+			return "", nil, nil, false, nil
+		}
+		deadAssignments = append(deadAssignments, a)
+	}
+	return deadOwner, deadAssignments, users, len(deadAssignments) > 0, nil
+}
+
+func (d *deploymentReconciler) recoverDeadSurgeOwners(ctx context.Context, root platformstate.GatewayRoot, observed []surge.SurgePod, target surge.SurgePod) error {
+	id := root.GatewayID
+	var deadOwner string
+	var eligible bool
+	err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "surge.inspect-dead-owner", ReadOnly: true}, func(tx *platformstate.Store) error {
+		var txErr error
+		deadOwner, _, _, eligible, txErr = d.inspectDeadSurgeOwners(ctx, tx, root, target.UID)
+		return txErr
+	})
+	if err != nil || !eligible {
+		return err
+	}
+	live, liveSnap, err := d.freshObservedPods(ctx, id, observed)
+	if err != nil {
+		return err
+	}
+	deadPodUID := strings.TrimPrefix(deadOwner, "surge-"+id+"-")
+	if len(live) != 1 || len(liveSnap.Pods) != 1 || liveSnap.Pods[0].UID != target.UID || liveSnap.Pods[0].Ready ||
+		slices.Contains(liveSnap.ObservedPodUIDs, deadPodUID) {
+		return errors.New("pod set changed during surge")
+	}
+	liveUID, err := d.currentSharedTargetPod(ctx, id, live)
+	if err != nil {
+		return err
+	}
+	if liveUID != target.UID {
+		return errors.New("target pod superseded during surge")
+	}
+	recovered := 0
+	err = d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "surge.recover-dead-owner"}, func(tx *platformstate.Store) error {
+		recheckOwner, deadAssignments, users, stillEligible, txErr := d.inspectDeadSurgeOwners(ctx, tx, root, target.UID)
+		if txErr != nil || !stillEligible || recheckOwner != deadOwner {
+			return txErr
+		}
+		for _, a := range deadAssignments {
+			u := users[a.UID]
+			clock := max(d.now().UnixMilli(), a.UpdatedAt+1)
+			patch := map[string]any{"state": "serving", "updatedAt": clock}
+			if a.SharedSurgeForwardRecovery != nil {
+				patch["sharedSurgeForwardRecovery"] = platformstate.Clear
+			}
+			if err := tx.Users.SetFence(ctx, a.UID, "migration", platformstate.Clear, u.Fences.Migration); err != nil {
+				return err
+			}
+			if err := tx.Gateways.PatchAssignment(ctx, id, a.UID, patch, &platformstate.GatewayAssignmentFence{
+				Revision:  a.Revision,
+				Epoch:     &a.Epoch,
+				UpdatedAt: &a.UpdatedAt,
+				States:    []string{a.State},
+			}); err != nil {
+				return err
+			}
+			recovered++
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if recovered > 0 && d.logger != nil {
+		d.logger.Info("recovered dead shared surge reservation", servicelogger.Fields{
+			"gatewayId":      id,
+			"deadSurgeOwner": deadOwner,
+			"targetPodUid":   target.UID,
+			"recoveredUsers": recovered,
+		})
+	}
+	return nil
+}
+
 func (d *deploymentReconciler) sharedReadiness(ctx context.Context, root platformstate.GatewayRoot, payload map[string]any) error {
 	if d.cache == nil || d.k8s == nil || d.surge == nil {
 		return errors.New("shared readiness client unavailable")
@@ -277,6 +445,11 @@ func (d *deploymentReconciler) sharedReadiness(ctx context.Context, root platfor
 				return errors.New("source pod unavailable for assigned surge")
 			}
 			return d.assignedSurge(ctx, &sharedSession{db: d.store, root: root, rows: rows, target: target.UID, now: d.now}, payload, observed, *source, *target)
+		}
+	}
+	if source == nil && len(observed) == 1 && !target.Ready {
+		if err := d.recoverDeadSurgeOwners(ctx, root, observed, *target); err != nil {
+			return err
 		}
 	}
 	check := func(ctx context.Context) ([]platformstate.GatewayAssignment, int64, error) {
