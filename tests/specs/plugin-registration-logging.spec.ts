@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 
-vi.mock("openclaw/plugin-sdk/core", () => ({
+vi.mock("openclaw/plugin-sdk/plugin-entry", () => ({
   definePluginEntry: (definition: unknown) => definition,
-  jsonResult: (payload: unknown) => ({ result: payload }),
 }));
 vi.mock("openclaw/plugin-sdk/tool-results", () => ({
+  jsonResult: (payload: unknown) => ({ result: payload }),
   textResult: (text: string, details: unknown) => ({ content: [{ type: "text", text }], details }),
 }));
 vi.mock("openclaw/plugin-sdk/security-runtime", () => ({

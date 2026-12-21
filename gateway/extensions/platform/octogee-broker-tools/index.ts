@@ -1,4 +1,4 @@
-import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
+import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { BROKER_PROVIDER_ID, createBrokerCatalog } from "./catalog.js";
 import { registerBrokerProfiles } from "./broker-profiles.js";
 import { registerBrokerInspection } from "./inspect.js";

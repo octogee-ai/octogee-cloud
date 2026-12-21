@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { GatewayRequestHandlerOptions } from "openclaw/plugin-sdk/core";
 import { registerBrokerProfiles } from "../broker-profiles.js";
 
-vi.mock("openclaw/plugin-sdk/core", () => ({ definePluginEntry: (entry: unknown) => entry }));
+vi.mock("openclaw/plugin-sdk/plugin-entry", () => ({ definePluginEntry: (entry: unknown) => entry }));
 
 it("registers operator profile materialization from the broker plugin", () => {
   const registerGatewayMethod = vi.fn();
@@ -20,7 +20,7 @@ it("registers operator profile materialization from the broker plugin", () => {
 });
 
 
-vi.mock("openclaw/plugin-sdk/agent-runtime", () => ({
+vi.mock("openclaw/plugin-sdk/agent-scope-runtime", () => ({
   resolveAgentDir: (config: { agents: { entries: Record<string, { agentDir?: string }> } }, id: string) =>
     config.agents.entries[id]?.agentDir ?? `/gateway/agents/${id}/agent`,
   listAgentIds: (config: { agents: { entries: Record<string, unknown> } }) => Object.keys(config.agents.entries),

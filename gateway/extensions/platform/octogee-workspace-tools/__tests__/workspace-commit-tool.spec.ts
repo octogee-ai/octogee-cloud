@@ -3,8 +3,10 @@ import { describe, expect, it, vi } from "vitest";
 const PUSHED = "0123456789abcdef0123456789abcdef01234567";
 const commit = vi.fn();
 
-vi.mock("openclaw/plugin-sdk/core", () => ({
+vi.mock("openclaw/plugin-sdk/plugin-entry", () => ({
   definePluginEntry: (def: unknown) => def,
+}));
+vi.mock("openclaw/plugin-sdk/tool-results", () => ({
   jsonResult: (payload: unknown) => ({ result: payload }),
 }));
 vi.mock("../commit-client.js", () => ({

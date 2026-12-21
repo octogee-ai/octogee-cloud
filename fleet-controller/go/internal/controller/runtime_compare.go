@@ -49,7 +49,7 @@ func compareProbes(ctx context.Context, run kube.CommandRunner, ns string, src, 
 		}()
 	}
 	a, b := <-results, <-results
-	if a.err != nil || b.err != nil || !runtimeProof.MatchString(a.value) {
+	if a.err != nil || b.err != nil || !runtimeProof.MatchString(a.value) || !runtimeProof.MatchString(b.value) {
 		return errors.New("shared OpenClaw runtime or launch comparison unavailable")
 	}
 	if ctx.Err() != nil {

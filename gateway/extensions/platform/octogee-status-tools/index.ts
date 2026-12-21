@@ -10,7 +10,8 @@
  * gateway base image; tests target the pure status-client module.
  */
 
-import { definePluginEntry, jsonResult } from "openclaw/plugin-sdk/core";
+import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
+import { jsonResult } from "openclaw/plugin-sdk/tool-results";
 import { Type } from "typebox";
 
 import { fetchAgentUsageStatus, formatStatusText, gatewayClassMismatchNote, StatusToolError } from "./status-client.js";

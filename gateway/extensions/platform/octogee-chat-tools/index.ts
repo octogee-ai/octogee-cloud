@@ -14,7 +14,8 @@
  * (chat-client, identity-client) which have no openclaw dep.
  */
 
-import { definePluginEntry, jsonResult, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
+import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
+import { jsonResult } from "openclaw/plugin-sdk/tool-results";
 import { Type } from "typebox";
 
 import { registerChannelRunOrigin } from "./channel-run-origin.js";

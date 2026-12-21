@@ -15,7 +15,30 @@ MIB = 1024 * 1024
 MAX_SECONDS = 600
 MAX_SCRATCH = 512 * MIB
 STAGE = '/usr/local/bin/octogee-supervisor'
+OPENCLAW = '/usr/local/bin/openclaw'
+NODE_ADDRESS_SPACE = 1536 * MIB
+AOT_ADDRESS_SPACE = 16384 * MIB
 CURRENT_PHASE = 'admission'
+
+
+def is_aot_openclaw(path=OPENCLAW):
+    resolved = os.path.realpath(path)
+    if resolved.startswith('/opt/openclaw-aot/'):
+        return True
+    try:
+        with open(resolved, 'rb') as handle:
+            return handle.read(4) == b'\x7fELF'
+    except OSError:
+        return False
+
+
+def snapshot_exec_config(base_env, openclaw_bin=OPENCLAW):
+    env = dict(base_env)
+    if is_aot_openclaw(openclaw_bin):
+        env.pop('NODE_OPTIONS', None)
+        env['GIGACAGE_ENABLED'] = '0'
+        return env, AOT_ADDRESS_SPACE
+    return env, NODE_ADDRESS_SPACE
 
 
 def resource_admission(admission, meminfo, free_disk, now):
@@ -152,7 +175,8 @@ def main():
     deadline = time.monotonic() + MAX_SECONDS
     if len(sys.argv) != 2 or os.getuid() == 0:
         raise ValueError('invalid helper invocation')
-    resource.setrlimit(resource.RLIMIT_AS, (512 * MIB, 1536 * MIB))
+    parent_hard_limit = AOT_ADDRESS_SPACE if is_aot_openclaw(OPENCLAW) else NODE_ADDRESS_SPACE
+    resource.setrlimit(resource.RLIMIT_AS, (512 * MIB, parent_hard_limit))
     execution_id = sys.argv[1]
     readonly_source(pathlib.Path('/proc/self/mountinfo').read_text())
 
@@ -177,8 +201,9 @@ def main():
         if len(plan['snapshots']) > 2:
             raise ValueError('store limit exceeded')
         CURRENT_PHASE = 'snapshot'
+        snapshot_env, snapshot_address_space = snapshot_exec_config(env, OPENCLAW)
         for index, snapshot in enumerate(plan['snapshots']):
-            run_child(['/usr/local/bin/openclaw', 'backup', 'sqlite', 'create', '--agent', snapshot['agentId'], '--repository', snapshot['repository'], '--json'], env, scratch, pathlib.Path(scratch, f'snapshot-{index}.json'), min(deadline, time.monotonic() + 180))
+            run_child([OPENCLAW, 'backup', 'sqlite', 'create', '--agent', snapshot['agentId'], '--repository', snapshot['repository'], '--json'], snapshot_env, scratch, pathlib.Path(scratch, f'snapshot-{index}.json'), min(deadline, time.monotonic() + 180), snapshot_address_space)
         CURRENT_PHASE = 'finish'
         run_child([STAGE, 'source-transfer-stage', 'finish', scratch, execution_id], env, scratch, pathlib.Path(scratch, 'finish-output'), deadline)
         for line in pathlib.Path(scratch, 'finish-output').read_text().splitlines():

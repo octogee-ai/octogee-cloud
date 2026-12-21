@@ -130,7 +130,7 @@ describe("@octogee/openclaw-plugin-types artifact", () => {
     }
   });
 
-  it("typechecks a strict TypeScript consumer across all 12 plugin-sdk entrypoints with zero errors", () => {
+  it("typechecks a strict TypeScript consumer across all 14 plugin-sdk entrypoints with zero errors", () => {
     const temp = mkdtempSync(path.join(tmpdir(), "octogee-plugin-types-consumer-"));
     try {
       const consumer = path.join(temp, "consumer.ts");
@@ -139,24 +139,31 @@ describe("@octogee/openclaw-plugin-types artifact", () => {
         [
           'import { definePluginEntry, jsonResult as rootJsonResult, textResult as rootTextResult } from "openclaw/plugin-sdk";',
           'import { listAgentIds, resolveAgentDir } from "openclaw/plugin-sdk/agent-runtime";',
+          'import { listAgentIds as scopeListAgentIds, resolveAgentDir as scopeResolveAgentDir, resolveDefaultAgentId as scopeResolveDefaultAgentId } from "openclaw/plugin-sdk/agent-scope-runtime";',
           'import type { OpenClawPluginApi, ProviderCatalogContext, ProviderCatalogResult, UnifiedModelCatalogEntry } from "openclaw/plugin-sdk/core";',
           'import { readConfigFileSnapshot } from "openclaw/plugin-sdk/health";',
           'import { buildNativeHookRelayCommandPlan } from "openclaw/plugin-sdk/native-hook-relay-runtime";',
+          'import { definePluginEntry as entryDefinePluginEntry, type OpenClawPluginApi as EntryPluginApi } from "openclaw/plugin-sdk/plugin-entry";',
           'import { updateAuthProfileStoreWithLock } from "openclaw/plugin-sdk/provider-auth";',
           'import { resolveApiKeyForProvider } from "openclaw/plugin-sdk/provider-auth-runtime";',
           'import { resolvePluginProviders } from "openclaw/plugin-sdk/provider-catalog-runtime";',
           'import { getRealtimeVoiceProvider, REALTIME_VOICE_AUDIO_FORMAT_PCM16_24KHZ, createSpeechThresholdGate, createRealtimeVoiceAgentTalkbackQueue, readPcm16AudioStats, type RealtimeVoiceBridgeCreateRequest } from "openclaw/plugin-sdk/realtime-voice";',
           'import { createLazyRealtimeVoiceBridgeLifecycle, createStreamingPcmResampler } from "openclaw/plugin-sdk/realtime-voice-provider";',
           'import { wrapExternalContent, wrapWebContent } from "openclaw/plugin-sdk/security-runtime";',
-          'import { textResult } from "openclaw/plugin-sdk/tool-results";',
+          'import { jsonResult as subJsonResult, textResult } from "openclaw/plugin-sdk/tool-results";',
           "",
-          "export const plugin = definePluginEntry({",
+          "export const plugin = entryDefinePluginEntry({",
           '  id: "consumer-smoke",',
           '  name: "Consumer Smoke",',
           '  description: "Verifies emitted declarations.",',
-          "  async register(api: OpenClawPluginApi) {",
-          "    const agents = listAgentIds(api.config);",
-          '    const dir = resolveAgentDir(api.config, agents[0] ?? "main");',
+          "  async register(api: EntryPluginApi) {",
+          "    const sameApi: OpenClawPluginApi = api;",
+          "    const agents = listAgentIds(sameApi.config);",
+          "    const scopeAgents = scopeListAgentIds(sameApi.config);",
+          '    const dir = resolveAgentDir(sameApi.config, agents[0] ?? "main");',
+          '    void scopeResolveAgentDir(sameApi.config, scopeAgents[0] ?? "main");',
+          "    void scopeResolveDefaultAgentId(sameApi.config);",
+          "    void definePluginEntry;",
           "    const snap = await readConfigFileSnapshot({ observe: true });",
           "    void snap.sourceConfig;",
           "    buildNativeHookRelayCommandPlan({});",
@@ -173,6 +180,7 @@ describe("@octogee/openclaw-plugin-types artifact", () => {
           '    wrapExternalContent("hello", { source: "api" });',
           '    wrapWebContent("hello");',
           '    rootJsonResult({ ok: true });',
+          '    subJsonResult({ ok: true });',
           '    rootTextResult("ok", { ok: true });',
           '    textResult("ok", { ok: true });',
           '    api.on("message_sent", (event, ctx) => { void event.isFinalReply; void ctx.sessionKey; });',

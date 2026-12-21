@@ -1,6 +1,7 @@
 ARG OPENCLAW_BASE_IMAGE=octogee-gateway-base
 ARG RUNTIME_BASE_IMAGE=${OPENCLAW_BASE_IMAGE}
 ARG GATEWAY_SYSTEM_IMAGE=${OPENCLAW_BASE_IMAGE}
+ARG OPENCLAW_RUNTIME_MODE=node
 
 FROM ${OPENCLAW_BASE_IMAGE} AS openclaw-base
 
@@ -162,14 +163,22 @@ RUN OCTOGEE_EXTENSION_NODE_PATH=/octogee/gateway/extensions/platform/octogee-acc
       /octogee/scripts/node_modules/.bin/esbuild
 
 COPY gateway/bundled-extensions/octogee-identity-tools/ /octogee/bundled-extensions/octogee-identity-tools/
-RUN /octogee/scripts/node_modules/.bin/esbuild /octogee/bundled-extensions/octogee-identity-tools/index.ts \
-      --bundle --platform=node --format=esm --target=node24 --packages=external \
-      --alias:@octogee/core=/octogee/core/dist --alias:@octogee/shared=/octogee/shared/dist \
-      --outfile=/octogee/bundled-extensions/octogee-identity-tools/index.js \
-    && rm /octogee/bundled-extensions/octogee-identity-tools/index.ts
+RUN OCTOGEE_EXTENSION_NODE_PATH=/octogee/core/node_modules \
+    node /octogee/gateway/build-extensions.mjs \
+      /octogee/bundled-extensions \
+      /octogee/scripts/node_modules/.bin/esbuild
 
-RUN --mount=type=bind,from=openclaw-base,source=/usr/local/lib/node_modules/openclaw,target=/usr/local/lib/node_modules/openclaw,readonly \
-    node /octogee/gateway/verify-extension-bundles.mjs /octogee/extensions /usr/local/lib/node_modules/openclaw
+RUN --mount=type=bind,from=openclaw-base,source=/,target=/tmp/openclaw-base-root,readonly \
+    set -euo pipefail; \
+    if [ -d /tmp/openclaw-base-root/opt/openclaw-aot/runtime ]; then \
+      OPENCLAW_ROOT=/tmp/openclaw-base-root/opt/openclaw-aot/runtime; \
+    elif [ -d /tmp/openclaw-base-root/usr/local/lib/node_modules/openclaw ]; then \
+      OPENCLAW_ROOT=/tmp/openclaw-base-root/usr/local/lib/node_modules/openclaw; \
+    else \
+      echo "FATAL: OpenClaw runtime root not found in openclaw-base" >&2; exit 1; \
+    fi; \
+    node /octogee/gateway/verify-extension-bundles.mjs /octogee/extensions "$OPENCLAW_ROOT"; \
+    node /octogee/gateway/verify-extension-bundles.mjs /octogee/bundled-extensions "$OPENCLAW_ROOT"
 
 FROM gateway-build AS gateway-payload
 
@@ -214,8 +223,29 @@ COPY --from=gateway-payload --chown=node:node /octogee/core /octogee/core
 COPY --from=gateway-payload --chown=node:node /octogee/scripts /octogee/scripts
 COPY --from=gateway-payload --chown=node:node /octogee/shared /octogee/shared
 COPY --from=gateway-payload --chown=node:node /octogee/extensions /octogee/extensions
+ARG OPENCLAW_RUNTIME_MODE=node
 COPY --from=vm-gateway-agent-builder /out/octogee-vm-gateway-agent /usr/local/bin/octogee-vm-gateway-agent
-COPY --from=gateway-payload --chown=root:root /octogee/bundled-extensions/octogee-identity-tools /usr/local/lib/node_modules/openclaw/dist/extensions/octogee-identity-tools
+RUN --mount=type=bind,from=gateway-payload,source=/octogee/bundled-extensions/octogee-identity-tools,target=/tmp/octogee-identity-tools,readonly \
+    set -euo pipefail; \
+    case "$OPENCLAW_RUNTIME_MODE" in \
+      node|bun-aot) ;; \
+      *) echo "OPENCLAW_RUNTIME_MODE must be node or bun-aot" >&2; exit 2 ;; \
+    esac; \
+    if [ "$OPENCLAW_RUNTIME_MODE" = "bun-aot" ]; then \
+      if [ ! -d /opt/openclaw-aot/runtime/dist/extensions ] || [ -e /usr/local/lib/node_modules/openclaw ]; then \
+        echo "FATAL: OPENCLAW_RUNTIME_MODE=bun-aot requires /opt/openclaw-aot/runtime/dist/extensions without Node openclaw" >&2; exit 1; \
+      fi; \
+      BUNDLED_EXT_ROOT=/opt/openclaw-aot/runtime/dist/extensions; \
+    else \
+      if [ ! -d /usr/local/lib/node_modules/openclaw/dist/extensions ] || [ -e /opt/openclaw-aot ]; then \
+        echo "FATAL: OPENCLAW_RUNTIME_MODE=node requires /usr/local/lib/node_modules/openclaw/dist/extensions without /opt/openclaw-aot" >&2; exit 1; \
+      fi; \
+      BUNDLED_EXT_ROOT=/usr/local/lib/node_modules/openclaw/dist/extensions; \
+    fi; \
+    rm -rf "$BUNDLED_EXT_ROOT/octogee-identity-tools"; \
+    cp -a /tmp/octogee-identity-tools "$BUNDLED_EXT_ROOT/octogee-identity-tools"; \
+    chown -R root:root "$BUNDLED_EXT_ROOT/octogee-identity-tools"; \
+    chmod -R a-w "$BUNDLED_EXT_ROOT/octogee-identity-tools"
 COPY --from=octogee-supervisor-builder /out/octogee-supervisor /usr/local/bin/octogee-supervisor
 COPY deploy/cloud-sql/octogee-pg-server-ca.pem /etc/ssl/certs/octogee-postgres-ca.pem
 COPY --chown=node:node --chmod=755 gateway/retired-tsx-shim.sh /octogee/scripts/node_modules/.bin/tsx
@@ -237,11 +267,24 @@ COPY --chown=node:node templates/tiers/ /octogee/templates/tiers/
 COPY --chown=node:node --from=product templates/ /octogee/templates/
 
 # ── Computer-use skills ────────────────────────────────────────────────────
+ARG IMAGE_PROFILE=gateway
 COPY gateway/hobby-skills /opt/octogee/skills/computer-x11
 COPY gateway/cua-skills /tmp/cua-skills
 COPY gateway/install-cua-skills.mjs /tmp/install-cua-skills.mjs
-RUN node /tmp/install-cua-skills.mjs "$(npm root -g)/openclaw" /tmp/cua-skills /opt/octogee/skills/computer \
-    && rm -rf /tmp/cua-skills /tmp/install-cua-skills.mjs
+RUN set -euo pipefail; \
+    case "$IMAGE_PROFILE" in \
+      isolated) \
+        if [ -d /opt/openclaw-aot/runtime ]; then \
+          OPENCLAW_RUNTIME_ROOT=/opt/openclaw-aot/runtime; \
+        else \
+          OPENCLAW_RUNTIME_ROOT="$(npm root -g)/openclaw"; \
+        fi; \
+        node /tmp/install-cua-skills.mjs "$OPENCLAW_RUNTIME_ROOT" /tmp/cua-skills /opt/octogee/skills/computer \
+        ;; \
+      gateway) ;; \
+      *) echo "IMAGE_PROFILE must be gateway or isolated" >&2; exit 2 ;; \
+    esac; \
+    rm -rf /tmp/cua-skills /tmp/install-cua-skills.mjs
 
 # ── Entrypoint + config templates ──────────────────────────────────────────
 COPY --chown=node:node gateway/openclaw.template.json /octogee/gateway/openclaw.template.json
@@ -278,33 +321,44 @@ ARG OPENCLAW_RUNTIME_PLUGINS=mattermost,parallel-plugin,codex
 ARG ENABLE_BUILDER_TOOLCHAIN_WRAPPER=false
 RUN chmod 755 /usr/local/bin/octogee-hobby-desktop /usr/local/bin/octogee-hobby-session /usr/local/bin/octo-desktop-browser /usr/local/bin/octo-desktop-control /usr/local/bin/entrypoint.sh /usr/local/bin/octogee-desktop-node /usr/local/bin/octogee /usr/local/bin/octo-desk /usr/local/bin/octo-desktop-style /usr/local/bin/verify-openclaw-runtime-deps /usr/local/bin/verify-runtime-image /usr/local/libexec/octogee-isolated-toolchain \
     && /usr/local/bin/verify-openclaw-runtime-deps "$OPENCLAW_RUNTIME_PLUGINS" \
-    && case "$ENABLE_BUILDER_TOOLCHAIN_WRAPPER" in \
-      false) \
-        test -x /usr/local/bin/claude \
-        && test -x /usr/local/bin/codex \
-        && test -x /usr/bin/chromium \
-        && test -x /usr/bin/gtk-launch \
-        && test -x /usr/bin/tint2 \
-        && test -x /usr/bin/sakura \
-        && test -x /usr/bin/mousepad \
-        && test -f /usr/share/themes/Octogee/openbox-3/themerc \
-        && python3 -c 'import xml.etree.ElementTree as tree; tree.parse("/usr/share/octogee/hobby-desktop/rc.xml"); tree.parse("/usr/share/octogee/hobby-desktop/menu.xml")' \
-        && grep -qxF 'Exec=/usr/local/bin/octo-desktop-browser --new-window %U' /usr/share/applications/chromium.desktop \
+    && if [ "$ENABLE_BUILDER_TOOLCHAIN_WRAPPER" != "true" ] && [ "$ENABLE_BUILDER_TOOLCHAIN_WRAPPER" != "false" ]; then \
+      echo "ENABLE_BUILDER_TOOLCHAIN_WRAPPER must be true or false" >&2; exit 2; \
+    fi \
+    && case "$IMAGE_PROFILE" in \
+      isolated) \
+        case "$ENABLE_BUILDER_TOOLCHAIN_WRAPPER" in \
+          false) \
+            test -x /usr/local/bin/claude \
+            && test -x /usr/local/bin/codex \
+            && test -x /usr/bin/chromium \
+            && test -x /usr/bin/gtk-launch \
+            && test -x /usr/bin/tint2 \
+            && test -x /usr/bin/sakura \
+            && test -x /usr/bin/mousepad \
+            && test -f /usr/share/themes/Octogee/openbox-3/themerc \
+            && python3 -c 'import xml.etree.ElementTree as tree; tree.parse("/usr/share/octogee/hobby-desktop/rc.xml"); tree.parse("/usr/share/octogee/hobby-desktop/menu.xml")' \
+            && grep -qxF 'Exec=/usr/local/bin/octo-desktop-browser --new-window %U' /usr/share/applications/chromium.desktop \
+            ;; \
+          true) \
+            rm -f /usr/local/bin/claude /usr/local/bin/codex /usr/bin/chromium \
+            && ln -s /usr/local/libexec/octogee-isolated-toolchain /usr/local/bin/claude \
+            && ln -s /usr/local/libexec/octogee-isolated-toolchain /usr/local/bin/codex \
+            && ln -s /usr/local/libexec/octogee-isolated-toolchain /usr/bin/chromium \
+            ;; \
+        esac \
         ;; \
-      true) \
-        rm -f /usr/local/bin/claude /usr/local/bin/codex /usr/bin/chromium \
-        && ln -s /usr/local/libexec/octogee-isolated-toolchain /usr/local/bin/claude \
-        && ln -s /usr/local/libexec/octogee-isolated-toolchain /usr/local/bin/codex \
-        && ln -s /usr/local/libexec/octogee-isolated-toolchain /usr/bin/chromium \
+      gateway) \
+        if [ "$ENABLE_BUILDER_TOOLCHAIN_WRAPPER" = "true" ]; then \
+          echo "ENABLE_BUILDER_TOOLCHAIN_WRAPPER=true is only valid for IMAGE_PROFILE=isolated" >&2; exit 2; \
+        fi \
         ;; \
       *) \
-        echo "ENABLE_BUILDER_TOOLCHAIN_WRAPPER must be true or false" >&2 \
+        echo "IMAGE_PROFILE must be gateway or isolated" >&2 \
         && exit 2 \
         ;; \
     esac
 
 # ── Runtime image gate ──────────────────────────────────────────────────────
-ARG IMAGE_PROFILE=gateway
 RUN /usr/local/bin/verify-runtime-image "$IMAGE_PROFILE" \
     && test -x /octogee/scripts/node_modules/.bin/tsx \
     && test -x /octogee/scripts/entrypoints/vm-gateway-agent.ts \

@@ -27,6 +27,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/byosubsyncback"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prebootconfig"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 )
 
 const (
@@ -1020,15 +1021,32 @@ func (m *googlePlanManager) resolveOAuthClientLocked() (googlePlanOAuthClient, e
 	if installDir == "" {
 		installDir = strings.TrimSpace(m.lookup("OPENCLAW_INSTALL_DIR"))
 	}
+	var installRoot, runtimeRoot string
 	if installDir == "" {
-		installDir = defaultOpenClawInstallDir
+		var err error
+		installRoot, runtimeRoot, err = runtimerestore.ResolveOpenClawInstallPaths("")
+		if err != nil {
+			installRoot = defaultOpenClawInstallDir
+			runtimeRoot = defaultOpenClawInstallDir
+		}
+	} else {
+		installRoot, _ = filepath.Abs(installDir)
+		runtimeRoot = installRoot
+		if info, err := os.Lstat(filepath.Join(installRoot, "runtime", "dist")); err == nil && info.IsDir() {
+			runtimeRoot = filepath.Join(installRoot, "runtime")
+		}
 	}
-	installRoot, _ := filepath.Abs(installDir)
 	candidates := []string{
+		filepath.Join(runtimeRoot, "dist", "extensions", "google", "plan-oauth.js"),
 		filepath.Join(installRoot, "dist", "extensions", "google", "plan-oauth.js"),
 		filepath.Join(installRoot, "extensions", "google", "plan-oauth.ts"),
 	}
+	seen := make(map[string]bool, len(candidates))
 	for _, candidate := range candidates {
+		if seen[candidate] {
+			continue
+		}
+		seen[candidate] = true
 		if c, ok := readOAuthClientFromOpenClawFile(installRoot, candidate); ok {
 			m.cachedClient = &c
 			return c, nil

@@ -175,5 +175,111 @@ class LauncherTest(unittest.TestCase):
             self.assertFalse(pathlib.Path('/proc', pathlib.Path(scratch, 'pid').read_text(), 'stat').exists())
 
 
+    def test_aot_openclaw_detection_and_snapshot_exec_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            node_script = pathlib.Path(directory, 'node-openclaw')
+            node_script.write_text('#!/usr/bin/env node\nconsole.log("hi")\n')
+            elf_bin = pathlib.Path(directory, 'elf-openclaw')
+            elf_bin.write_bytes(b'\x7fELF\x02\x01\x01\x00')
+            aot_link = pathlib.Path(directory, 'aot-link')
+            aot_link.symlink_to('/opt/openclaw-aot/openclaw')
+
+            self.assertFalse(launcher.is_aot_openclaw(str(node_script)))
+            self.assertTrue(launcher.is_aot_openclaw(str(elf_bin)))
+            self.assertTrue(launcher.is_aot_openclaw(str(aot_link)))
+
+            base_env = {
+                'PATH': '/usr/local/bin:/usr/bin:/bin',
+                'NODE_OPTIONS': '--jitless --max-old-space-size=192 --max-semi-space-size=4 --v8-pool-size=1',
+            }
+            node_env, node_as = launcher.snapshot_exec_config(base_env, str(node_script))
+            self.assertEqual(node_as, 1536 * launcher.MIB)
+            self.assertIn('NODE_OPTIONS', node_env)
+            self.assertNotIn('GIGACAGE_ENABLED', node_env)
+
+            aot_env, aot_as = launcher.snapshot_exec_config(base_env, str(elf_bin))
+            self.assertEqual(aot_as, 16384 * launcher.MIB)
+            self.assertNotIn('NODE_OPTIONS', aot_env)
+            self.assertEqual(aot_env['GIGACAGE_ENABLED'], '0')
+            self.assertIn('NODE_OPTIONS', base_env)
+
+    def test_main_limits_only_snapshot_child_for_aot(self):
+        for aot in (False, True):
+            with self.subTest(aot=aot), tempfile.TemporaryDirectory() as directory:
+                setrlimits = []
+                children = []
+                request_payload = json.dumps({
+                    'version': 1,
+                    'executionId': 'exec-1',
+                    'migrationId': 'mig-1',
+                    'sourcePodUid': 'pod-1',
+                    'resourceAdmission': {
+                        'observedAt': int(time.time() * 1000),
+                        'sourceMemoryMax': 8 * 1024**3,
+                        'sourceMemoryCurrent': 1024**3,
+                    },
+                }).encode()
+
+                def fake_run_child(argv, env, scratch, output, deadline, address_space=1536 * launcher.MIB):
+                    children.append((argv, dict(env), address_space))
+                    if argv[0] == launcher.STAGE and argv[2] == 'plan':
+                        pathlib.Path(scratch, 'plan.json').write_text(json.dumps({
+                            'snapshots': [{'agentId': 'agent-a', 'repository': '/tmp/repo'}],
+                        }))
+                    elif argv[0] == launcher.STAGE and argv[2] == 'finish':
+                        pathlib.Path(scratch, 'finish-output').write_text('')
+                        pathlib.Path(scratch, 'transfer.json').write_text(json.dumps({
+                            'connectProgram': '/usr/bin/true',
+                            'args': ['src', 'dst'],
+                        }))
+
+                real_read_text = pathlib.Path.read_text
+                real_write_text = pathlib.Path.write_text
+
+                def fake_read_text(path_obj, *args, **kwargs):
+                    s = str(path_obj)
+                    if s == '/proc/self/mountinfo':
+                        return '1 0 0:1 / /home/node ro,relatime - tmpfs tmpfs rw\n'
+                    if s == '/proc/meminfo':
+                        return f'MemAvailable: {8 * 1024 * 1024} kB\n'
+                    return real_read_text(path_obj, *args, **kwargs)
+
+                def fake_write_text(path_obj, data, *args, **kwargs):
+                    if str(path_obj) == '/dev/termination-log':
+                        return len(data)
+                    return real_write_text(path_obj, data, *args, **kwargs)
+
+                disk = type('Disk', (), {'free': 4 * 1024**3})()
+                with (
+                    patch.object(sys, 'argv', ['source-transfer-launcher.py', 'exec-1']),
+                    patch.object(launcher.os, 'getuid', return_value=1000),
+                    patch.object(launcher, 'install_signal_handlers'),
+                    patch.object(launcher.resource, 'setrlimit', side_effect=lambda k, v: setrlimits.append((k, v))),
+                    patch.object(launcher, 'is_aot_openclaw', return_value=aot),
+                    patch.object(launcher, 'read_request', return_value=request_payload),
+                    patch.object(launcher.shutil, 'disk_usage', return_value=disk),
+                    patch.object(launcher.tempfile, 'mkdtemp', return_value=directory),
+                    patch.object(launcher.shutil, 'rmtree'),
+                    patch.object(pathlib.Path, 'read_text', fake_read_text),
+                    patch.object(pathlib.Path, 'write_text', fake_write_text),
+                    patch.object(launcher, 'run_child', side_effect=fake_run_child),
+                ):
+                    launcher.main()
+
+                want_hard = 16384 * launcher.MIB if aot else 1536 * launcher.MIB
+                self.assertEqual(setrlimits, [(launcher.resource.RLIMIT_AS, (512 * launcher.MIB, want_hard))])
+                by_cmd = {argv[0]: (env, limit) for argv, env, limit in children}
+                self.assertEqual(by_cmd[launcher.STAGE][1], 1536 * launcher.MIB)
+                self.assertEqual(by_cmd['/usr/bin/rsync'][1], 512 * launcher.MIB)
+                snap_env, snap_limit = by_cmd[launcher.OPENCLAW]
+                self.assertEqual(snap_limit, want_hard)
+                if aot:
+                    self.assertNotIn('NODE_OPTIONS', snap_env)
+                    self.assertEqual(snap_env['GIGACAGE_ENABLED'], '0')
+                else:
+                    self.assertIn('NODE_OPTIONS', snap_env)
+                    self.assertNotIn('GIGACAGE_ENABLED', snap_env)
+
+
 if __name__ == '__main__':
     unittest.main()

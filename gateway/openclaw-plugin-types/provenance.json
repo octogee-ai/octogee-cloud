@@ -5,9 +5,11 @@
   "sourceSha": "641c4daf0aadf8434279617cb83a6bb75b9b3ccb",
   "subpaths": [
     "agent-runtime",
+    "agent-scope-runtime",
     "core",
     "health",
     "native-hook-relay-runtime",
+    "plugin-entry",
     "provider-auth",
     "provider-auth-runtime",
     "provider-catalog-runtime",
@@ -17,12 +19,14 @@
     "tool-results"
   ],
   "files": {
-    "package.json": "dd4d85ae825dc2a4d75d717e70656ddd505bd15e64063011273258c5e330362e",
+    "package.json": "7478782b3d7c30010ca4391ee123ab7d7c9ac5532ce9c2a2e39c3d8e95a19652",
     "plugin-sdk/agent-runtime.d.ts": "28b1d23ddc6f891ad09fbef94fe56b07cdc7fa13a9350632ee0823f51ac5e90a",
+    "plugin-sdk/agent-scope-runtime.d.ts": "6a2bbdfb85cbbb1921e786cf27d16ec60023ae4353b2d111b1a8dc0f87e386c0",
     "plugin-sdk/core.d.ts": "e94352a9a7b32d09cf4287e8b81233cb1bc644e56c7bb0e0bac62c78717882d1",
     "plugin-sdk/health.d.ts": "8a2718038893b3d678b57e37f9ba9bf5e887715c99e76a60414330c4b281a835",
     "plugin-sdk/index.d.ts": "90a588a672e1f759ad5205d2ca62c3545686a66cbbcc35efaddaf2f665701856",
     "plugin-sdk/native-hook-relay-runtime.d.ts": "4efa8ffeb552a07335b1de31a21a6aa82efbab5317e58737124e0126c64edec7",
+    "plugin-sdk/plugin-entry.d.ts": "42a737ec3bab04b0c564e3b24b4de3954d2f502108a4ff5f94e416c85ecf246c",
     "plugin-sdk/provider-auth-runtime.d.ts": "1d870fe62093881fb49355cb660a20b80a6afe27c9ad2400faf0810ea24905a7",
     "plugin-sdk/provider-auth.d.ts": "f6d3464c0563a1b46676469c8c0369d7655b98a1df2e757bdb32d34c52ecf480",
     "plugin-sdk/provider-catalog-runtime.d.ts": "c5a61ccb4ef376f944161a9bad9fd49139c988bc1b918756ca240c04639a812f",
