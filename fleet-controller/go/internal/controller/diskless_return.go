@@ -40,6 +40,7 @@ type disklessRun struct {
 	plan       *adminapi.RebuildPlan
 
 	coachStore, coachSchema string
+	allowRebind, rebind     bool
 }
 
 const maxDisklessReturnPhases = 12
@@ -69,13 +70,23 @@ func (d *deploymentReconciler) disklessReturnStep(ctx context.Context, op platfo
 	if op.Kind != "migrate-user" || value(op.Origin) != "automatic" || value(op.CreatedBy) != "glm-controller-placement-policy" || value(op.InputUID) != m.UID || value(op.GatewayID) != m.To || i["durableRecovery"] != true || len(i) != 6 || m.Source != "builder-activation-lease" || m.UID == "" || m.Slug == "" || m.To == "" || m.From == "" {
 		return errDiskless
 	}
-	r := &disklessRun{PlacementMove: m, d: d, op: &op, mig: "mig-" + op.ID, phase: textField(op.Output, "phase")}
+	r := &disklessRun{PlacementMove: m, d: d, op: &op, mig: "mig-" + op.ID, phase: textField(op.Output, "phase"), allowRebind: true}
 	if op.StartedAt != nil {
 		r.claim = *op.StartedAt
 	}
 	if err := r.tx(ctx, nil); err != nil {
 		return err
 	}
+	if r.rebind {
+		if err := r.rebindTarget(ctx); err != nil {
+			return err
+		}
+		r.allowRebind = false
+		if err := r.tx(ctx, nil); err != nil {
+			return err
+		}
+	}
+	r.allowRebind = false
 	switch r.phase {
 	case "":
 		return r.tx(ctx, func(tx *platformstate.Store) error {
@@ -123,6 +134,7 @@ func disklessArtifact(payload map[string]any) string {
 }
 
 func (r *disklessRun) load(ctx context.Context, tx *platformstate.Store) error {
+	r.rebind = false
 	op, err := tx.Journal.GetOperation(ctx, r.ID)
 	if err != nil {
 		return err
@@ -177,8 +189,25 @@ func (r *disklessRun) load(ctx context.Context, tx *platformstate.Store) error {
 		return errDiskless
 	}
 	r.pin = pin
-	if r.phase != "" && (op.Output["targetPodUid"] != r.pod.UID || op.Output["targetPodName"] != r.pod.Name || !reflect.DeepEqual(op.Output["writer"], r.src.EphemeralWriter) || helm.CanonicalFingerprint(op.Output["targetRelease"]) != helm.CanonicalFingerprint(pin)) {
-		return errDiskless
+	if r.phase != "" {
+		if !reflect.DeepEqual(op.Output["writer"], r.src.EphemeralWriter) {
+			return errDiskless
+		}
+		oldPodUID, oldPodName := textField(op.Output, "targetPodUid"), textField(op.Output, "targetPodName")
+		if oldPodUID == "" || oldPodName == "" {
+			return errDiskless
+		}
+		releaseChanged := helm.CanonicalFingerprint(op.Output["targetRelease"]) != helm.CanonicalFingerprint(pin)
+		podChanged := oldPodUID != r.pod.UID || oldPodName != r.pod.Name
+		if releaseChanged && r.phase != "claimed" {
+			return errDiskless
+		}
+		if podChanged || releaseChanged {
+			if !r.allowRebind {
+				return errDiskless
+			}
+			r.rebind = true
+		}
 	}
 	r.transfer, err = tx.ScheduleTransfers.Get(ctx, r.UID, r.mig)
 	if err != nil {
@@ -294,6 +323,37 @@ func (r *disklessRun) checkpoints(ctx context.Context, tx *platformstate.Store, 
 	}
 	r.plan = plan
 	return nil
+}
+
+func (r *disklessRun) rebindTarget(ctx context.Context) error {
+	return r.tx(ctx, func(tx *platformstate.Store) error {
+		if !r.rebind {
+			return nil
+		}
+		patch := map[string]any{}
+		if r.phase != "claimed" && r.fresh {
+			attempt := maps.Clone(r.op.RestoreAttempt)
+			preflight := maps.Clone(nestedMap(attempt, "freshPreflight"))
+			preflight["targetPodUid"] = r.pod.UID
+			attempt["freshPreflight"] = preflight
+			if _, exists := attempt["freshRuntimeStoreReceipt"]; exists {
+				receipt := maps.Clone(nestedMap(attempt, "freshRuntimeStoreReceipt"))
+				receipt["podUid"] = r.pod.UID
+				attempt["freshRuntimeStoreReceipt"] = receipt
+			}
+			patch["restoreAttempt"] = attempt
+			if r.u.Fences.RestoreFence != nil {
+				fence := maps.Clone(r.u.Fences.RestoreFence)
+				fencePreflight := maps.Clone(nestedMap(fence, "freshPreflight"))
+				fencePreflight["targetPodUid"] = r.pod.UID
+				fence["freshPreflight"] = fencePreflight
+				if err := tx.Users.SetFence(ctx, r.UID, "restoreFence", fence, r.u.Fences.RestoreFence); err != nil {
+					return err
+				}
+			}
+		}
+		return r.advance(ctx, tx, r.phase, patch)
+	})
 }
 
 func (r *disklessRun) advance(ctx context.Context, tx *platformstate.Store, next string, patch map[string]any, steps ...string) error {
@@ -427,14 +487,32 @@ func (r *disklessRun) resumeState(ctx context.Context, tx *platformstate.Store) 
 		return errDiskless
 	}
 	r.fresh = f["freshRuntimeStores"] == true
+	expectedPod := r.pod.UID
+	if r.rebind {
+		expectedPod = textField(op.Output, "targetPodUid")
+	}
 	if r.fresh {
 		preflight := nestedMap(f, "freshPreflight")
-		if preflight["targetPodUid"] != r.pod.UID || preflight["configRevision"] != f["expectedSystemConfigCommit"] || preflight["configRevision"] != nestedMap(f, "sourceConfigCheckpoint")["commit"] {
+		if preflight["targetPodUid"] != expectedPod || preflight["configRevision"] != f["expectedSystemConfigCommit"] || preflight["configRevision"] != nestedMap(f, "sourceConfigCheckpoint")["commit"] {
 			return errDiskless
 		}
 		if r.phase != "dispatched" {
-			if err := r.freshStores(ctx, tx); err != nil {
+			if err := r.freshStoresForPod(ctx, tx, expectedPod); err != nil {
 				return err
+			}
+		} else if r.rebind {
+			if raw, exists := f["freshRuntimeStoreReceipt"]; exists {
+				receipt, ok := raw.(map[string]any)
+				if !ok || receipt == nil {
+					return errRebuildStores
+				}
+				if _, bound := receipt["anchors"]; bound {
+					if err := r.freshStoresForPod(ctx, tx, expectedPod); err != nil {
+						return err
+					}
+				} else if _, ok := receipt["sourceAnchors"].([]any); !ok || receipt["podUid"] != expectedPod || receipt["boundAt"] != nil || !sameAgentSet(receipt["roster"], r.transfer.NativeExport["agentIds"]) || number(receipt["reservedAt"]) < number(f["dispatchedAt"]) {
+					return errRebuildStores
+				}
 			}
 		}
 	} else if f["freshPreflight"] != nil || f["freshRuntimeStoreReceipt"] != nil || f["expectedSystemConfigCommit"] != nil {
@@ -496,11 +574,15 @@ func (r *disklessRun) verifyStoreRebind(ctx context.Context, tx *platformstate.S
 }
 
 func (r *disklessRun) freshStores(ctx context.Context, tx *platformstate.Store) error {
+	return r.freshStoresForPod(ctx, tx, r.pod.UID)
+}
+
+func (r *disklessRun) freshStoresForPod(ctx context.Context, tx *platformstate.Store, podUID string) error {
 	receipt := nestedMap(r.op.RestoreAttempt, "freshRuntimeStoreReceipt")
 	if !sameAgentSet(receipt["roster"], r.transfer.NativeExport["agentIds"]) {
 		return errRebuildStores
 	}
-	return checkFreshStores(ctx, tx, r.op, r.UID, r.Slug, r.To, r.row.Epoch, r.pod.UID, nil)
+	return checkFreshStores(ctx, tx, r.op, r.UID, r.Slug, r.To, r.row.Epoch, podUID, nil)
 }
 
 func (r *disklessRun) call(ctx context.Context, action string, body map[string]any) (map[string]any, error) {
