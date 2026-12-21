@@ -104,6 +104,17 @@ func (d *sourceDoctor) metadata(ctx context.Context, version int, exact bool) er
 	return nil
 }
 
+const systemDreamingDeclarationKey = "memory-core:memory-dreaming-promotion"
+
+func isBuiltinSystemCronRow(row map[string]any) bool {
+	agent, hasAgent := row["agent_id"]
+	owner, hasOwner := row["owner_agent_id"]
+	key, hasKey := row["declaration_key"]
+	return hasAgent && agent == nil &&
+		hasOwner && owner == nil &&
+		hasKey && key == systemDreamingDeclarationKey
+}
+
 func (d *sourceDoctor) checkScheduler(ctx context.Context) error {
 	if err := d.current(); err != nil {
 		return err
@@ -138,7 +149,7 @@ func (d *sourceDoctor) checkScheduler(ctx context.Context) error {
 		if err != nil {
 			return errors.New("invalid scheduler PostgreSQL store")
 		}
-		rows, err = d.ops.QueryPostgresStore(ctx, *anchor, "SELECT DISTINCT agent_id FROM $schema.cron_jobs")
+		rows, err = runtimerestore.QuerySchedulerOwnersInPostgres(ctx, d.ops, *anchor)
 	} else {
 		if d.scheduler != nil {
 			return errors.New("scheduler PostgreSQL state anchor missing")
@@ -149,6 +160,9 @@ func (d *sourceDoctor) checkScheduler(ctx context.Context) error {
 		return errors.New("scheduler roster unavailable")
 	}
 	for _, row := range rows {
+		if isBuiltinSystemCronRow(row) {
+			continue
+		}
 		id := text(row["agent_id"])
 		if id == "" {
 			id = unmatchedAgent

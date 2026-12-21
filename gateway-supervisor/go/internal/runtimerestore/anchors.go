@@ -101,8 +101,13 @@ if (op === 'readAnchor') {
   process.stdout.write('{}');
 } else if (op === 'schedulerOwners') {
   const db = new DatabaseSync(process.argv[2], { readOnly: true });
-  try { process.stdout.write(JSON.stringify(db.prepare('SELECT DISTINCT agent_id FROM cron_jobs').all())); }
-  finally { db.close(); }
+  try {
+    const cols = new Set(db.prepare('PRAGMA table_info(cron_jobs)').all().map((c) => c.name));
+    const sql = cols.has('owner_agent_id') && cols.has('declaration_key')
+      ? 'SELECT DISTINCT agent_id, owner_agent_id, declaration_key FROM cron_jobs'
+      : 'SELECT DISTINCT agent_id FROM cron_jobs';
+    process.stdout.write(JSON.stringify(db.prepare(sql).all()));
+  } finally { db.close(); }
 } else if (op === 'sqliteJournal') {
   const dbPath = process.argv[2];
   const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -885,9 +890,40 @@ func AgentIDsFromConfig(config map[string]any) []string {
 	return ids
 }
 
+// QuerySchedulerOwnersInPostgres reads scheduler ownership rows from $schema.cron_jobs,
+// selecting owner_agent_id and declaration_key only when both columns exist so legacy
+// schemas without those columns still succeed for tenant-owned rows and fail closed on NULLs.
+func QuerySchedulerOwnersInPostgres(ctx context.Context, ops AnchorOps, anchor PostgresAnchor) ([]map[string]any, error) {
+	if !schemaShapeRe.MatchString(anchor.Schema) {
+		return nil, fmt.Errorf("invalid PostgreSQL schema identifier: %q", anchor.Schema)
+	}
+	colQuery := fmt.Sprintf(
+		"SELECT column_name FROM information_schema.columns WHERE table_schema = '%s' AND table_name = 'cron_jobs' AND column_name IN ('owner_agent_id', 'declaration_key')",
+		anchor.Schema,
+	)
+	cols, err := ops.QueryPostgresStore(ctx, anchor, colQuery)
+	if err != nil {
+		return nil, err
+	}
+	var hasOwner, hasKey bool
+	for _, col := range cols {
+		switch col["column_name"] {
+		case "owner_agent_id":
+			hasOwner = true
+		case "declaration_key":
+			hasKey = true
+		}
+	}
+	query := "SELECT DISTINCT agent_id FROM $schema.cron_jobs"
+	if hasOwner && hasKey {
+		query = "SELECT DISTINCT agent_id, owner_agent_id, declaration_key FROM $schema.cron_jobs"
+	}
+	return ops.QueryPostgresStore(ctx, anchor, query)
+}
+
 func (n NodeAnchorOps) SchedulerOwners(ctx context.Context, file string) ([]map[string]any, error) {
 	if anchor, err := n.ReadPostgresAgentAnchor(ctx, file); err == nil && anchor != nil {
-		return n.QueryPostgresStore(ctx, *anchor, "SELECT DISTINCT agent_id FROM $schema.cron_jobs")
+		return QuerySchedulerOwnersInPostgres(ctx, n, *anchor)
 	}
 	raw, err := n.runNode(ctx, "schedulerOwners", file)
 	if err != nil {
