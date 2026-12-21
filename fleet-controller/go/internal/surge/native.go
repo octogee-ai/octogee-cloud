@@ -95,5 +95,5 @@ func (c *SurgeRuntimeClient) NativeStage(ctx context.Context, src, dst MoveEndpo
 	if err != nil || !slices.Equal(scope, next) {
 		return nil, errors.New("native scheduler stage scope changed")
 	}
-	return map[string]any{"operationId": scheduler, "agentIds": scope, "retainedJobIds": s.RetainedJobIDs}, nil
+	return map[string]any{"operationId": scheduler, "agentIds": scope, "retainedJobIds": s.RetainedJobIDs, "snapshot": rsp["snapshot"]}, nil
 }

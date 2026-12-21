@@ -2,8 +2,10 @@ package migration
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -266,6 +268,19 @@ func (m *moveSession) native(ctx context.Context, src, dst surge.MoveEndpoint) e
 			return errors.New("native writer not retired or parked")
 		}
 		err = client.ActivateScheduler(ctx, dst.Pod, in.To, in.Slug, scheduler)
+		if err != nil && m.Operation.Output["replacedPodUid"] != nil && surge.IsSchedulerMissingOperation(err) {
+			agentIDs, snap, recErr := m.nativeRestageSnapshot(scheduler)
+			if recErr != nil {
+				return errors.Join(err, recErr)
+			}
+			if checkErr := m.check(ctx); checkErr != nil {
+				return checkErr
+			}
+			if stageErr := client.StageScheduler(ctx, dst.Pod, in.To, in.Slug, scheduler, agentIDs, snap); stageErr != nil {
+				return stageErr
+			}
+			err = client.ActivateScheduler(ctx, dst.Pod, in.To, in.Slug, scheduler)
+		}
 		if parked {
 			next = cleanupStep
 		} else {
@@ -360,4 +375,158 @@ func (s MoveState) StoppedParkChosen() bool {
 	}
 	last, _ := s.Operation.Steps[n-1].(map[string]any)
 	return last["name"] == stopNativeStep && last["status"] == "running"
+}
+
+func nativeStringSlice(v any) ([]string, bool) {
+	switch raw := v.(type) {
+	case nil:
+		return nil, true
+	case []string:
+		for _, s := range raw {
+			if s == "" {
+				return nil, false
+			}
+		}
+		return slices.Clone(raw), true
+	case []any:
+		out := make([]string, 0, len(raw))
+		for _, item := range raw {
+			s, ok := item.(string)
+			if !ok || s == "" {
+				return nil, false
+			}
+			out = append(out, s)
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func nativeInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		if n >= 0 && n <= 9007199254740991 && float64(int64(n)) == n {
+			return int64(n), true
+		}
+	case int64:
+		if n >= 0 {
+			return n, true
+		}
+	case int:
+		if n >= 0 {
+			return int64(n), true
+		}
+	case json.Number:
+		i, err := n.Int64()
+		if err == nil && i >= 0 {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (m *moveSession) nativeRestageSnapshot(scheduler string) ([]string, map[string]any, error) {
+	in := m.Request
+	if m.Transfer == nil || m.Transfer.NativeExport == nil || m.Transfer.NativeExport["operationId"] != scheduler {
+		return nil, nil, errors.New("native scheduler export missing")
+	}
+	agentIDs, ok := nativeStringSlice(m.Transfer.NativeExport["agentIds"])
+	if !ok || len(agentIDs) == 0 {
+		return nil, nil, errors.New("native scheduler export scope missing")
+	}
+	wantAgents := slices.Clone(agentIDs)
+	slices.Sort(wantAgents)
+
+	if rawSnap, present := m.Transfer.NativeExport["snapshot"]; present && rawSnap != nil {
+		snapMap, ok := rawSnap.(map[string]any)
+		if !ok {
+			return nil, nil, errors.New("native scheduler export snapshot invalid")
+		}
+		snap := maps.Clone(snapMap)
+		if err := validateNativeSnapshot(snap, scheduler, wantAgents); err != nil {
+			return nil, nil, err
+		}
+		return agentIDs, snap, nil
+	}
+
+	// Pre-fix in-flight moves did not persist NativeExport["snapshot"].
+	// Recover only from the source VM's exact matching ScheduleCheckpoint so a
+	// post-cutover empty target checkpoint can never silently drop jobs.
+	cp := m.User.ScheduleCheckpoint
+	if cp == nil || cp["gatewayId"] != in.From {
+		return nil, nil, errors.New("native scheduler snapshot unavailable for replaced target")
+	}
+	epoch, ok := nativeInt64(cp["assignmentEpoch"])
+	if !ok || epoch != int64(in.Epoch) {
+		return nil, nil, errors.New("native scheduler checkpoint epoch mismatch")
+	}
+	cpSnap, ok := cp["snapshot"].(map[string]any)
+	if !ok || cpSnap == nil {
+		return nil, nil, errors.New("native scheduler checkpoint snapshot invalid")
+	}
+	snap := maps.Clone(cpSnap)
+	if opID, _ := snap["operationId"].(string); opID == "" {
+		return nil, nil, errors.New("native scheduler checkpoint operation missing")
+	}
+	snap["operationId"] = scheduler
+	if err := validateNativeSnapshot(snap, scheduler, wantAgents); err != nil {
+		return nil, nil, err
+	}
+
+	retained := map[string]bool{}
+	for _, src := range []any{m.Transfer.NativeExport["retainedJobIds"], snap["retainedJobIds"]} {
+		ids, ok := nativeStringSlice(src)
+		if !ok {
+			return nil, nil, errors.New("native scheduler retained job ids invalid")
+		}
+		for _, id := range ids {
+			retained[id] = true
+		}
+	}
+	if len(retained) > 0 {
+		jobs, _ := snap["jobs"].([]any)
+		keptJobs := make([]any, 0, len(jobs))
+		for _, raw := range jobs {
+			job, _ := raw.(map[string]any)
+			if id, _ := job["id"].(string); id != "" && retained[id] {
+				continue
+			}
+			keptJobs = append(keptJobs, raw)
+		}
+		scratch, _ := snap["scratch"].([]any)
+		keptScratch := make([]any, 0, len(scratch))
+		for _, raw := range scratch {
+			row, _ := raw.(map[string]any)
+			if id, _ := row["jobId"].(string); id != "" && retained[id] {
+				continue
+			}
+			keptScratch = append(keptScratch, raw)
+		}
+		snap["jobs"] = keptJobs
+		snap["scratch"] = keptScratch
+	}
+	delete(snap, "retainedJobIds")
+	return agentIDs, snap, nil
+}
+
+func validateNativeSnapshot(snap map[string]any, scheduler string, wantAgents []string) error {
+	ver, ok := nativeInt64(snap["version"])
+	if !ok || ver != 1 || snap["operationId"] != scheduler {
+		return errors.New("native scheduler snapshot header invalid")
+	}
+	snapAgents, ok := nativeStringSlice(snap["agentIds"])
+	if !ok || len(snapAgents) == 0 {
+		return errors.New("native scheduler snapshot scope invalid")
+	}
+	slices.Sort(snapAgents)
+	if !slices.Equal(snapAgents, wantAgents) {
+		return errors.New("native scheduler snapshot scope mismatch")
+	}
+	jobs, jobsOK := snap["jobs"].([]any)
+	scratch, scratchOK := snap["scratch"].([]any)
+	if !jobsOK || jobs == nil || !scratchOK || scratch == nil {
+		return errors.New("native scheduler snapshot incomplete")
+	}
+	return nil
 }
