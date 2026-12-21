@@ -133,6 +133,47 @@ func installedRecoveryPodImages(gw string, pod kube.K8sObject, expected recovery
 	return textField(statusImages, "gateway"), nil
 }
 
+func waitingForRecoveryImages(gw string, pod kube.K8sObject, original, expected recoveryMap) bool {
+	meta := pod.Metadata
+	if meta.UID == "" || meta.Name == "" || meta.Labels["gateway-id"] != gw || meta.DeletionTimestamp != "" || pod.Status["phase"] != "Running" {
+		return false
+	}
+	specImages, _, err := recoveryContainers(pod, false)
+	if err != nil {
+		return false
+	}
+	for _, name := range []string{"gateway", "gateway-edge"} {
+		want := textField(expected, name)
+		if want == "" || textField(specImages, name) != want || surge.ImmutableImage(want) == "" {
+			return false
+		}
+	}
+	rows, _ := pod.Status["containerStatuses"].([]any)
+	seen := recoveryMap{}
+	for _, v := range rows {
+		c, _ := v.(recoveryMap)
+		name := textField(c, "name")
+		if name != "gateway" && name != "gateway-edge" {
+			continue
+		}
+		if seen[name] != nil {
+			return false
+		}
+		seen[name] = true
+		imageID := textField(c, "imageID")
+		if imageID == "" {
+			continue
+		}
+		got := surge.ImmutableImage(imageID)
+		want := surge.ImmutableImage(textField(expected, name))
+		orig := surge.ImmutableImage(textField(original, name))
+		if got == "" || (got != want && (orig == "" || got != orig)) {
+			return false
+		}
+	}
+	return true
+}
+
 func recoveryContainers(obj kube.K8sObject, template bool) (recoveryMap, []any, error) {
 	spec := obj.Spec
 	if template {

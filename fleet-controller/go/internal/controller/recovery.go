@@ -40,7 +40,17 @@ func (r *sourceRepair) verifyRegistry(ctx context.Context, registry adminapi.Rel
 		return sourcerecovery.ErrConflict
 	}
 	if snap := nestedMap(r.input, "supersede"); snap != nil {
-		if e := adminapi.VerifyPriorRelease(ctx, registry, snap, textField(r.payload, "openclawSourceSha")); e != nil {
+		var healthyBuild string
+		if r.d != nil && r.d.store != nil {
+			rt, e := r.d.store.FleetRegistry.Get(ctx, r.gw)
+			if e != nil {
+				return e
+			}
+			if rt != nil {
+				healthyBuild, _ = rt.OpenClawHealthyBuild.(string)
+			}
+		}
+		if e := adminapi.VerifyPriorRelease(ctx, registry, snap, textField(r.payload, "openclawSourceSha"), healthyBuild); e != nil {
 			return e
 		}
 	}
@@ -198,28 +208,36 @@ func (r *sourceRepair) advance(ctx context.Context) error {
 	}
 	installed := nestedMap(r.fence, "installedImage")
 	doctor := nestedMap(r.fence, "doctor")
-	if installed != nil && doctor["startedAt"] != nil {
+	if installed == nil {
 		gatewayImageID, e := installedRecoveryPodImages(r.gw, w.pod, r.images)
 		if e != nil {
+			if waitingForRecoveryImages(r.gw, w.pod, nestedMap(target, "originalImages"), r.images) {
+				return nil
+			}
 			return e
 		}
-		if installed["podUid"] != r.pod.UID || installed["gatewayImageId"] != gatewayImageID {
-			return sourcerecovery.ErrConflict
-		}
-		if !podConditionReady(w.pod) || doctor["completedAt"] == nil {
-			return r.failIfNotReady(ctx, doctor)
-		}
+		next := maps.Clone(r.fence)
+		next["installedImage"] = recoveryMap{"podUid": r.pod.UID, "gatewayImageId": gatewayImageID, "verifiedAt": r.d.now().UnixMilli()}
+		return r.transaction(ctx, func(tx *platformstate.Store, _ *platformstate.GatewayRoot) error {
+			return tx.Gateways.CompareAndSetRuntimeRestartFence(ctx, r.gw, r.fence, next)
+		})
+	}
+	gatewayImageID, e := installedRecoveryPodImages(r.gw, w.pod, r.images)
+	if e != nil {
+		return e
+	}
+	if installed["podUid"] != r.pod.UID || installed["gatewayImageId"] != gatewayImageID {
+		return sourcerecovery.ErrConflict
+	}
+	if doctor["startedAt"] == nil {
+		return nil
+	}
+	if !podConditionReady(w.pod) || doctor["completedAt"] == nil {
+		return r.failIfNotReady(ctx, doctor)
 	}
 	observed, e := observeSurgePods(r.gw, []kube.K8sObject{w.pod})
 	if e != nil {
 		return e
-	}
-	if installed == nil {
-		next := maps.Clone(r.fence)
-		next["installedImage"] = recoveryMap{"podUid": r.pod.UID, "gatewayImageId": observed[0].ObservedGatewayImage, "verifiedAt": r.d.now().UnixMilli()}
-		return r.transaction(ctx, func(tx *platformstate.Store, _ *platformstate.GatewayRoot) error {
-			return tx.Gateways.CompareAndSetRuntimeRestartFence(ctx, r.gw, r.fence, next)
-		})
 	}
 	if installed["gatewayImageId"] != observed[0].ObservedGatewayImage {
 		return sourcerecovery.ErrConflict
