@@ -209,6 +209,83 @@ func TestOwnerOpenShellErrorMappingAndRuleUpsert(t *testing.T) {
 	if _, _, conflict := upsertAutoApplyRule([]helm.OpenShellApprovedRule{baseRule}, diffSameID); !conflict {
 		t.Fatal("expected auto-apply conflict for same ruleId with different spec")
 	}
+
+	// Owner PUT /config must reject owner-supplied sandboxImage.
+	if _, err := decodeOpenShellConfigPutRequest(map[string]any{
+		"enabled":      true,
+		"sandboxImage": "evil.example/sandbox@sha256:" + strings.Repeat("f", 64),
+	}); err == nil {
+		t.Fatal("expected sandboxImage to be rejected by strict PUT /config decoder")
+	}
+	defaultImg := "registry.example/default@sha256:" + strings.Repeat("a", 64)
+	existingImg := "registry.example/existing@sha256:" + strings.Repeat("b", 64)
+	if got := openShellDefaultImage(&ServerDeps{OpenShellDefaultImage: defaultImg}, nil); got != defaultImg {
+		t.Fatalf("expected platform default image %q, got %q", defaultImg, got)
+	}
+	if got := openShellDefaultImage(&ServerDeps{OpenShellDefaultImage: defaultImg}, &helm.OpenShellConfig{Image: existingImg}); got != existingImg {
+		t.Fatalf("expected existing gateway image %q, got %q", existingImg, got)
+	}
+
+	// Disable-then-decode round trip preserves operator settings and active approved rules.
+	enabledTrue := true
+	fullCfg := &helm.OpenShellConfig{
+		Enabled:        &enabledTrue,
+		ApprovalMode:   helm.OpenShellApprovalModeAlwaysAllow,
+		Backend:        helm.OpenShellBackend,
+		Image:          existingImg,
+		GPU:            true,
+		TimeoutSeconds: 420,
+		Policy: &helm.OpenShellPolicyConfig{
+			LandlockMode: helm.OpenShellHardRequirementLandlock,
+			NetworkPolicies: []helm.OpenShellNetworkPolicy{
+				{Key: "baseline_npm", Host: "registry.npmjs.org", Port: 443, Protocol: "rest", Binaries: []string{"/usr/local/bin/node"}},
+				{Key: helm.SanitizeOpenShellRuleKey("aprv-1"), Host: "api.example.com", Port: 443, Protocol: "rest", Binaries: []string{"/usr/bin/curl"}},
+			},
+		},
+		ApprovedRules: []helm.OpenShellApprovedRule{
+			baseRule,
+			{
+				ID:          "expired-session",
+				Scope:       "session",
+				Host:        "expired.example.com",
+				Port:        443,
+				Methods:     []string{"GET"},
+				Path:        "/**",
+				Binaries:    []string{"/usr/bin/curl"},
+				ExpiresAtMs: 500,
+			},
+		},
+	}
+	disabled := disableOpenShellConfig(fullCfg, 1000)
+	encoded, err := encodeOpenShellToMap(&disabled)
+	if err != nil {
+		t.Fatalf("encodeOpenShellToMap: %v", err)
+	}
+	decoded, err := decodeStoredOpenShell(map[string]any{"openshell": encoded})
+	if err != nil {
+		t.Fatalf("decodeStoredOpenShell: %v", err)
+	}
+	if decoded == nil || decoded.Enabled == nil || *decoded.Enabled {
+		t.Fatalf("expected disabled flag preserved, got %#v", decoded)
+	}
+	if !decoded.GPU || decoded.TimeoutSeconds != 420 || decoded.Image != existingImg || decoded.ApprovalMode != helm.OpenShellApprovalModeAlwaysAllow {
+		t.Fatalf("expected operator settings preserved on disable, got %#v", decoded)
+	}
+	if decoded.Policy == nil || len(decoded.Policy.NetworkPolicies) != 1 || decoded.Policy.NetworkPolicies[0].Key != "baseline_npm" {
+		t.Fatalf("expected baseline policy preserved with approved_* stripped, got %#v", decoded.Policy)
+	}
+	if len(decoded.ApprovedRules) != 1 || decoded.ApprovedRules[0].ID != "aprv-1" {
+		t.Fatalf("expected active approved gateway rule preserved (and expired pruned), got %#v", decoded.ApprovedRules)
+	}
+	// Re-normalizing on re-enable cleanly re-merges approved rules into policy.
+	decoded.Enabled = ptrBool(true)
+	renorm, err := helm.NormalizeOpenShellConfigAt(decoded, 1000)
+	if err != nil {
+		t.Fatalf("re-enable NormalizeOpenShellConfigAt: %v", err)
+	}
+	if len(renorm.Policy.NetworkPolicies) != 2 {
+		t.Fatalf("expected baseline + approved policy restored on re-enable, got %#v", renorm.Policy.NetworkPolicies)
+	}
 }
 
 func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
@@ -305,6 +382,12 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 		t.Fatalf("expected status enabled:false after rejected implicit enable, got %d %s", rec.Code, rec.Body.String())
 	}
 
+	// Owner-supplied sandboxImage must be rejected with 400.
+	rec = call(http.MethodPut, "/internal/builder-owner-openshell/config", "u-alice", `{"enabled":true,"sandboxImage":"evil.example/img@sha256:`+strings.Repeat("b", 64)+`"}`, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting owner sandboxImage, got %d %s", rec.Code, rec.Body.String())
+	}
+
 	// Enable isolated gateway.
 	rec = call(http.MethodPut, "/internal/builder-owner-openshell/config", "u-alice", `{"enabled":true}`, nil)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"enabled":true`) {
@@ -385,7 +468,11 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 		t.Fatalf("expected duplicate auto-apply rule to be skipped: %d vs %d", len(afterAutoDup.ApprovedRules), len(beforeAutoDup.ApprovedRules))
 	}
 
-	// Opt-out writes {"enabled": false}.
+	// Opt-out writes {"enabled": false} while preserving operator settings and active rules.
+	rt, err = db.FleetRegistry.Get(ctx, "gw-alice")
+	check(err)
+	beforeDisable, err := decodeStoredOpenShell(rt.VMSpec)
+	check(err)
 	rec = call(http.MethodPut, "/internal/builder-owner-openshell/config", "u-alice", `{"enabled":false}`, nil)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"enabled":false`) {
 		t.Fatalf("expected opt-out 200, got %d %s", rec.Code, rec.Body.String())
@@ -396,6 +483,14 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 	check(err)
 	if stored == nil || stored.Enabled == nil || *stored.Enabled {
 		t.Fatalf("expected stored enabled:false, got %#v", stored)
+	}
+	if stored.Image != beforeDisable.Image || len(stored.ApprovedRules) != len(beforeDisable.ApprovedRules) {
+		t.Fatalf("expected image and approved rules preserved on disable: before=%#v after=%#v", beforeDisable, stored)
+	}
+	// Re-enable restores preserved approvalMode and approved rules.
+	rec = call(http.MethodPut, "/internal/builder-owner-openshell/config", "u-alice", `{"enabled":true}`, nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"enabled":true`) || !strings.Contains(rec.Body.String(), `"approvalMode":"always-allow"`) {
+		t.Fatalf("expected re-enable 200 restoring approvalMode, got %d %s", rec.Code, rec.Body.String())
 	}
 	if len(woke) == 0 {
 		t.Fatal("expected convergence-reconcile wakeups on OpenShell writes")

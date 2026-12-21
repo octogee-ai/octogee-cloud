@@ -167,9 +167,8 @@ func resolveOwnerIsolatedGateway(ctx context.Context, tx *platformstate.Store, u
 	}, nil
 }
 
-func openShellDefaultImage(deps *ServerDeps, requested string, existing *helm.OpenShellConfig) string {
+func openShellDefaultImage(deps *ServerDeps, existing *helm.OpenShellConfig) string {
 	for _, candidate := range []string{
-		strings.TrimSpace(requested),
 		existingOpenShellImage(existing),
 		strings.TrimSpace(deps.OpenShellDefaultImage),
 	} {
@@ -178,6 +177,37 @@ func openShellDefaultImage(deps *ServerDeps, requested string, existing *helm.Op
 		}
 	}
 	return ""
+}
+
+type openShellConfigPutRequest struct {
+	Enabled      *bool  `json:"enabled"`
+	ApprovalMode string `json:"approvalMode"`
+	RemoveRuleID string `json:"removeRuleId"`
+}
+
+func decodeOpenShellConfigPutRequest(rawBody map[string]any) (openShellConfigPutRequest, error) {
+	bodyBytes, err := json.Marshal(rawBody)
+	if err != nil {
+		return openShellConfigPutRequest{}, err
+	}
+	var req openShellConfigPutRequest
+	dec := json.NewDecoder(strings.NewReader(string(bodyBytes)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return openShellConfigPutRequest{}, err
+	}
+	return req, nil
+}
+
+func disableOpenShellConfig(existing *helm.OpenShellConfig, nowMs int64) helm.OpenShellConfig {
+	if existing == nil {
+		return helm.OpenShellConfig{Enabled: ptrBool(false)}
+	}
+	candidate := *existing
+	candidate.Enabled = ptrBool(false)
+	candidate.Policy = stripApprovedPolicies(candidate.Policy)
+	candidate.ApprovedRules = activeApprovedRules(existing, nowMs)
+	return candidate
 }
 
 func existingOpenShellImage(cfg *helm.OpenShellConfig) string {
@@ -261,16 +291,8 @@ func handleOwnerOpenShellConfigPut(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, err.Error())
 			return
 		}
-		bodyBytes, _ := json.Marshal(rawBody)
-		var req struct {
-			Enabled      *bool  `json:"enabled"`
-			ApprovalMode string `json:"approvalMode"`
-			RemoveRuleID string `json:"removeRuleId"`
-			SandboxImage string `json:"sandboxImage"`
-		}
-		dec := json.NewDecoder(strings.NewReader(string(bodyBytes)))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil {
+		req, err := decodeOpenShellConfigPutRequest(rawBody)
+		if err != nil {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, err.Error())
 			return
 		}
@@ -300,17 +322,37 @@ func handleOwnerOpenShellConfigPut(deps *ServerDeps) http.HandlerFunc {
 			nextVMSpec := cloneVMSpec(st.registry.VMSpec)
 			fence := &platformstate.FleetRegistryFence{Revision: st.registry.Revision}
 			if req.Enabled != nil && !*req.Enabled {
-				nextVMSpec["openshell"] = map[string]any{"enabled": false}
+				if st.cfg == nil {
+					nextVMSpec["openshell"] = map[string]any{"enabled": false}
+					if patchErr := tx.FleetRegistry.Patch(r.Context(), st.root.GatewayID, map[string]any{"vmSpec": nextVMSpec}, fence); patchErr != nil {
+						return patchErr
+					}
+					outState = ownerOpenShellGateway{
+						root:       st.root,
+						registry:   st.registry,
+						cfg:        &helm.OpenShellConfig{Enabled: ptrBool(false)},
+						enabled:    false,
+						supported:  true,
+						approvalMd: helm.OpenShellApprovalModeRestricted,
+					}
+					return nil
+				}
+				candidate := disableOpenShellConfig(st.cfg, nowMs)
+				encoded, encErr := encodeOpenShellToMap(&candidate)
+				if encErr != nil {
+					return encErr
+				}
+				nextVMSpec["openshell"] = encoded
 				if patchErr := tx.FleetRegistry.Patch(r.Context(), st.root.GatewayID, map[string]any{"vmSpec": nextVMSpec}, fence); patchErr != nil {
 					return patchErr
 				}
 				outState = ownerOpenShellGateway{
 					root:       st.root,
 					registry:   st.registry,
-					cfg:        &helm.OpenShellConfig{Enabled: ptrBool(false)},
+					cfg:        &candidate,
 					enabled:    false,
 					supported:  true,
-					approvalMd: helm.OpenShellApprovalModeRestricted,
+					approvalMd: effectiveOpenShellApprovalMode(&candidate),
 				}
 				return nil
 			}
@@ -350,7 +392,7 @@ func handleOwnerOpenShellConfigPut(deps *ServerDeps) http.HandlerFunc {
 			if candidate.Backend == "" {
 				candidate.Backend = helm.OpenShellBackend
 			}
-			img := openShellDefaultImage(deps, req.SandboxImage, st.cfg)
+			img := openShellDefaultImage(deps, st.cfg)
 			if img == "" || !openShellDigestImageRe.MatchString(img) {
 				statusHTTP = http.StatusConflict
 				statusErrCode = "openshell-image-unconfigured"
