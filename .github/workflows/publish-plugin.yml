@@ -74,7 +74,7 @@ jobs:
           pnpm install --frozen-lockfile --filter @octogee/scripts... --filter @octogee/core... --filter "./gateway/extensions/platform/$PLUGIN..."
           pnpm --filter @octogee/shared build
           pnpm --filter @octogee/core build
-          npm ci --prefix .github/clawhub-cli --no-audit --no-fund
+          npm ci --prefix scripts/ci/clawhub-cli --no-audit --no-fund
       - name: Sign in to ClawHub
         if: steps.release.outputs.dry-run != 'true'
         env:
@@ -86,10 +86,10 @@ jobs:
             echo "::error::The clawhub environment has no CLAWHUB_TOKEN secret"
             exit 1
           fi
-          .github/clawhub-cli/node_modules/.bin/clawhub --no-input login --token "$CLAWHUB_TOKEN"
+          scripts/ci/clawhub-cli/node_modules/.bin/clawhub --no-input login --token "$CLAWHUB_TOKEN"
       - name: Publish
         env:
-          CLAWHUB: ${{ github.workspace }}/.github/clawhub-cli/node_modules/.bin/clawhub
+          CLAWHUB: ${{ github.workspace }}/scripts/ci/clawhub-cli/node_modules/.bin/clawhub
           CLAWHUB_CONFIG_PATH: ${{ runner.temp }}/clawhub/config.json
           CLAWHUB_DISABLE_TELEMETRY: "1"
           PLUGIN: ${{ steps.release.outputs.plugin }}
