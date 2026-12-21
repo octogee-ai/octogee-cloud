@@ -386,6 +386,9 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 		mux.HandleFunc("POST /abort-rsync-import/{gatewayId}", func(w http.ResponseWriter, r *http.Request) {
 			mig.HandleAbortRsyncImport(w, r, r.PathValue("gatewayId"))
 		})
+		mux.HandleFunc("POST /quarantine-orphaned-agents/{gatewayId}", func(w http.ResponseWriter, r *http.Request) {
+			mig.HandleQuarantineOrphanedAgents(w, r, r.PathValue("gatewayId"))
+		})
 		mux.HandleFunc("POST /restore/{gatewayId}", func(w http.ResponseWriter, r *http.Request) {
 			mig.HandleRestore(w, r, r.PathValue("gatewayId"))
 		})

@@ -21,6 +21,7 @@ type ServerDeps struct {
 	SignIn                         SignInHosts
 	ObserveGatewayPods             func(context.Context, string) (kube.GatewayPodDiagnostics, error)
 	CheckUncommittedBuilderTarget  func(context.Context, string, string, string, string, string) error
+	QuarantineOrphanedAgentsRPC    func(context.Context, QuarantineOrphanedAgentsRequest) (map[string]any, error)
 	StrandedSourceRPC              StrandedRPC
 	CleanupRetargetStores          func(context.Context, RetargetStores, func() error) (map[string]any, error)
 	RebuildPreflight               func(context.Context, string, string, map[string]any) (map[string]any, error)
@@ -218,6 +219,7 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/prewarm-guest-release", handlePrewarm(&deps))
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/retire-owned", handleRetireOwned(&deps))
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/recover-unreachable", handleIsolatedRepair(&deps, "recover"))
+	adminMux.HandleFunc("POST /isolated-gateways/{id}/quarantine-orphaned-agents", handleQuarantineOrphanedAgents(&deps))
 
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/advance", handleLeaseCommand(&deps, "advance"))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/complete", handleLeaseCommand(&deps, "complete"))

@@ -28,6 +28,7 @@ gateway-router Service to the selected gateway's internal services.
   "/api/admin/fleet/state"
   "/api/admin/shared-gateways/*"
   "/api/admin/shared-gateways"
+  "/api/admin/isolated-gateways/*"
   "/api/admin/gateway-releases/*"
   "/api/admin/operations/*"
   "/api/admin/operations"
