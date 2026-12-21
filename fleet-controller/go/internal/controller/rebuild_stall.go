@@ -15,7 +15,7 @@ import (
 
 func (d *deploymentReconciler) trackRebuildStall(ctx context.Context, op platformstate.OperationRecord, cause error) error {
 	native := op.Output["rebuildVersion"] == "1" && op.Input["sourceInstanceId"] != nil && value(op.Origin) == "operator"
-	shared := op.Output["sharedRebuildVersion"] == "1" && op.Input["plannedSharedRestore"] != nil && value(op.Origin) == "automatic"
+	shared := op.Output["sharedRebuildVersion"] == "1" && op.Input["plannedSharedRestore"] != nil && (value(op.Origin) == "automatic" || isOperatorSharedRebuildOp(op))
 	if native {
 		if op.Status != "running" || op.Output["phase"] != "holding" || op.SourceRuntimeRecovery["parkedRollback"] != nil || op.RestoreAttempt["freshRuntimeStoreReceipt"] != nil || op.RestoreAttempt["phase"] != "dispatched" || op.CutoverCommittedAt != nil || op.CancellationRequestedAt != nil {
 			return nil
@@ -90,7 +90,7 @@ func (d *deploymentReconciler) resumeRebuild(ctx context.Context, op platformsta
 		if err != nil {
 			return err
 		}
-		shared := op.Output["sharedRebuildVersion"] == "1" && value(op.Origin) == "automatic"
+		shared := op.Output["sharedRebuildVersion"] == "1" && (value(op.Origin) == "automatic" || isOperatorSharedRebuildOp(op))
 		retargeted := shared && op.Output["phase"] == "saved" && op.RestoreAttempt == nil && validRetarget(op)
 		sharedNoDispatch := shared && op.RestoreAttempt == nil
 		if current == nil || current.Revision != op.Revision || op.Status != "pending" || op.StartedAt != nil || op.StallPark["resumedAt"] == nil || !shared && op.Output["rebuildVersion"] != "1" || op.CutoverCommittedAt != nil || !retargeted && !sharedNoDispatch && (op.Output["phase"] != "holding" || op.RestoreAttempt["phase"] != "dispatched") || !shared && op.RestoreAttempt["freshRuntimeStoreReceipt"] != nil || op.CancellationRequestedAt != nil {

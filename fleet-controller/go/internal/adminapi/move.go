@@ -201,20 +201,23 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 			return refuse("continuous placement requires the current shared assignment")
 		}
 		if len(l) > 0 && (l["status"] != "parked" || l["pendingDemand"] != nil) {
-			if l["status"] != "failed" {
+			if m.Drain && source.DesiredStatus == "draining" && migration.SharedLeaseAllowsSharedMove(l, rows[0].GatewayID, rows[0].Epoch) {
+				// Keep the pending Builder wake request intact while draining off the old Shared release.
+			} else if l["status"] != "failed" {
 				return refuse("continuous placement requires an idle Shared lease")
-			}
-			// Keep an unresolved owner blocked without starving the rest of
-			// the placement pass. Only automatic drains may use this proof.
-			if !m.Drain {
-				return "", p.refuse("user-held", "failed activation requires a verified Shared drain")
-			}
-			ok, e := migration.ConfirmedSupersededActivation(ctx, tx, *u, rows[0], now)
-			if e != nil {
-				return "", e
-			}
-			if !ok {
-				return "", p.refuse("user-held", "failed activation is not proven superseded")
+			} else {
+				// Keep an unresolved owner blocked without starving the rest of
+				// the placement pass. Only automatic drains may use this proof.
+				if !m.Drain {
+					return "", p.refuse("user-held", "failed activation requires a verified Shared drain")
+				}
+				ok, e := migration.ConfirmedSupersededActivation(ctx, tx, *u, rows[0], now)
+				if e != nil {
+					return "", e
+				}
+				if !ok {
+					return "", p.refuse("user-held", "failed activation is not proven superseded")
+				}
 			}
 		}
 	case leaseSource:

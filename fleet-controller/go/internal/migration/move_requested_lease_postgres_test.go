@@ -2,6 +2,7 @@ package migration
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
 	"testing"
 
@@ -76,8 +77,11 @@ func TestPostgresSharedMoveProceedsPastARequestedActivationLease(t *testing.T) {
 		lease := readsWithLease(t, m)
 		sharedCutoverCheck(t, commitSharedCutover(ctx, db, m.in, sharedCutoverNow, ""))
 		f.sharedCutoverAssertCommitted(t, m)
-		if after := f.sharedCutoverSnapshot(t, m.in).User.ActivationLease; !reflect.DeepEqual(after, lease) {
-			t.Fatalf("lease after cutover %+v, want %+v", after, lease)
+		expected := maps.Clone(lease)
+		expected["sourceGatewayId"] = m.in.To
+		expected["sourceAssignmentEpoch"] = float64(1)
+		if after := f.sharedCutoverSnapshot(t, m.in).User.ActivationLease; !reflect.DeepEqual(after, expected) {
+			t.Fatalf("lease after cutover %+v, want %+v", after, expected)
 		}
 	})
 

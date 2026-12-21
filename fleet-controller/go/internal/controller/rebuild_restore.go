@@ -377,7 +377,13 @@ func (r *rebuildRun) promote(ctx context.Context, tx *platformstate.Store) error
 			return err
 		}
 	}
-	if lease := maps.Clone(r.u.ActivationLease); !r.automatic && len(lease) != 0 {
+	if r.automatic {
+		if nextLease, leaseFence, ok := migration.ReboundRequestedLease(*r.u, r.from, r.to, r.epoch, r.next.Epoch); ok {
+			if err := tx.Users.SetActivationLease(ctx, r.uid, nextLease, leaseFence); err != nil {
+				return err
+			}
+		}
+	} else if lease := maps.Clone(r.u.ActivationLease); len(lease) != 0 {
 		a := r.dst.Allocation
 		status := textField(lease, "status")
 		lease["targetGatewayId"] = r.to
