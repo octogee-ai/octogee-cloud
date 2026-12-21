@@ -1097,12 +1097,27 @@ func renderOpenShellArtifacts(cfg *GatewayVmOpenShellConfig) (renderedOpenShellA
 		profiles[profile.ID] = rendered
 	}
 
+	var landlockMode string
+	var readOnlyPaths, readWritePaths []string
+	if n.Policy != nil {
+		if n.Policy.LandlockMode != OpenShellHardRequirementLandlock {
+			landlockMode = n.Policy.LandlockMode
+		}
+		readOnlyPaths = n.Policy.ReadOnlyPaths
+		readWritePaths = n.Policy.ReadWritePaths
+	}
 	mountPayload := struct {
 		PolicyPath       string            `json:"policyPath"`
+		LandlockMode     string            `json:"landlockMode,omitempty"`
+		ReadOnlyPaths    []string          `json:"readOnlyPaths,omitempty"`
+		ReadWritePaths   []string          `json:"readWritePaths,omitempty"`
 		ConfigJSON       string            `json:"configJson"`
 		ProviderProfiles map[string]string `json:"providerProfiles,omitempty"`
 	}{
 		PolicyPath:       n.PolicyPath,
+		LandlockMode:     landlockMode,
+		ReadOnlyPaths:    readOnlyPaths,
+		ReadWritePaths:   readWritePaths,
 		ConfigJSON:       configJSON,
 		ProviderProfiles: profiles,
 	}

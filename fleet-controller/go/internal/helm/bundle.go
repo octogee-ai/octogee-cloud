@@ -356,7 +356,18 @@ func RenderRuntimeBundle(ctx context.Context, in RuntimeBundleInput, rendered st
 	if osMap, ok := normalized["openshell"].(map[string]any); ok {
 		bootInput := maps.Clone(normalized)
 		bootOS := maps.Clone(osMap)
-		delete(bootOS, "policy")
+		if polMap, okPol := bootOS["policy"].(map[string]any); okPol {
+			bootPol := maps.Clone(polMap)
+			delete(bootPol, "networkPolicies")
+			if bootPol["landlockMode"] == OpenShellHardRequirementLandlock {
+				delete(bootPol, "landlockMode")
+			}
+			if len(bootPol) == 0 {
+				delete(bootOS, "policy")
+			} else {
+				bootOS["policy"] = bootPol
+			}
+		}
 		delete(bootOS, "approvedRules")
 		delete(bootOS, "approvalMode")
 		bootInput["openshell"] = bootOS

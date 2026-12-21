@@ -308,4 +308,23 @@ func TestRuntimeBundleOpenShellPolicyUpdatePreservesBootFingerprint(t *testing.T
 	if second["version"] == first["version"] {
 		t.Fatal("adding approved rule must advance bundle version")
 	}
+
+	// Changing Landlock/filesystem paths MUST change bootFingerprintEnv because Landlock cannot hot-reload on live sandboxes.
+	withFilesystemChange := withRule
+	withFilesystemChange.Policy = &OpenShellPolicyConfig{
+		LandlockMode:   OpenShellHardRequirementLandlock,
+		ReadWritePaths: []string{"/sandbox/workspace"},
+	}
+	in3 := in2
+	in3.OpenShell = &withFilesystemChange
+	in3.Previous = second
+	in3.RenderedAt++
+	third, err := RenderRuntimeBundle(t.Context(), in3, manifest)
+	if err != nil {
+		t.Fatalf("third render failed: %v", err)
+	}
+	thirdStamp := third["containers"].([]any)[0].(map[string]any)["env"].(map[string]any)[bootFingerprintEnv]
+	if thirdStamp == secondStamp {
+		t.Fatal("changing Landlock readWritePaths must update bootFingerprintEnv")
+	}
 }
