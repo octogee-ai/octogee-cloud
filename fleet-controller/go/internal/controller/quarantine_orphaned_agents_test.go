@@ -111,6 +111,24 @@ func TestQuarantineEndpointEligibilityAndSignedRequest(t *testing.T) {
 		}
 	}
 
+	for _, tc := range []struct {
+		name   string
+		mutate func(*platformstate.FleetRegistryRecord)
+	}{
+		{"wrong ownerUid", func(rt *platformstate.FleetRegistryRecord) { rt.VMInstance["ownerUid"] = "other-uid" }},
+		{"replicas != 1", func(rt *platformstate.FleetRegistryRecord) { rt.VMInstance["replicas"] = 2 }},
+		{"public IP", func(rt *platformstate.FleetRegistryRecord) { rt.VM["internalIp"] = "8.8.8.8" }},
+		{"VMStopOnPark set", func(rt *platformstate.FleetRegistryRecord) { rt.VMStopOnPark = map[string]any{"reason": "idle"} }},
+	} {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			rt := makeHeldRT("provisioning")
+			tc.mutate(rt)
+			if quarantineEndpointEligible(root, rt, rel, bundle, now) {
+				t.Fatalf("expected quarantineEndpointEligible to reject %s", tc.name)
+			}
+		})
+	}
+
 	// Verify surge.RebuildRequest sends an Ed25519 signature scoped with GatewayScopedJobID(migrationId, gwID).
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
