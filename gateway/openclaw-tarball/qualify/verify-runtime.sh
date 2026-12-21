@@ -123,7 +123,23 @@ if (list.length < 50) throw new Error(`Too few plugins indexed: ${list.length}`)
 for (const id of ["mattermost", "codex", "parallel"]) if (!list.some(p => p.id === id)) throw new Error(`Missing bundled plugin ${id}`);
 console.log(`Plugin registry lists ${list.length} plugins`);
 '
-node /tmp/verify-codex-native-hook-runtime.mjs "$OPENCLAW_RUNTIME_ROOT/dist/extensions/codex/package.json"
+if [ "$OPENCLAW_RUNTIME_ROOT" = "$OPENCLAW_INSTALL_ROOT" ]; then
+  node /tmp/verify-codex-native-hook-runtime.mjs "$OPENCLAW_RUNTIME_ROOT/dist/extensions/codex/package.json"
+else
+  # The AOT binary holds the Codex modules, so there are no files to import; its own report must name the bundled plugin.
+  openclaw plugins inspect codex --json > /tmp/codex-inspect.json
+  node - /tmp/codex-inspect.json "$OPENCLAW_RUNTIME_ROOT/dist/extensions/codex" <<'NODE'
+const fs = require("node:fs");
+const [file, expectedRoot] = process.argv.slice(2);
+const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+const plugin = raw.plugin ?? raw;
+if (plugin.id !== "codex" || plugin.origin !== "bundled" || plugin.trust?.reason !== "bundled" || plugin.trust.origin !== "bundled") {
+  throw new Error(`Expected bundled Codex, received ${JSON.stringify({ id: plugin.id, origin: plugin.origin, trust: plugin.trust })}`);
+}
+if (plugin.rootDir !== expectedRoot) throw new Error(`Codex resolved outside the AOT runtime: ${plugin.rootDir}`);
+console.log(`Codex AOT gate: PASS (bundled ${plugin.version} at ${plugin.rootDir})`);
+NODE
+fi
 
 openclaw skills list --agent "$AGENT" --json > /tmp/skills.json
 node -e '
