@@ -35,9 +35,12 @@ type execCall struct {
 }
 
 type fakeReloadDockerEngine struct {
-	running bool
-	calls   []execCall
-	listOut string
+	running       bool
+	calls         []execCall
+	listOut       string
+	failSetTarget string
+	setExecCount  int
+	execTargets   map[string]string
 }
 
 func dockerMultiplexFrame(stream byte, payload string) []byte {
@@ -64,15 +67,29 @@ func (f *fakeReloadDockerEngine) Request(_ context.Context, method, path string,
 		return &DockerResponse{Status: http.StatusOK, Raw: raw}, nil
 	case method == http.MethodPost && path == "/containers/octogee-gateway/exec":
 		id := "exec-set"
+		target := ""
 		if bodyMap != nil {
 			if rawCmd, ok := bodyMap["Cmd"].([]any); ok && len(rawCmd) > 0 {
-				for _, arg := range rawCmd {
+				for i, arg := range rawCmd {
 					if arg == "list" {
 						id = "exec-list"
 						break
 					}
+					if arg == "set" && i+1 < len(rawCmd) {
+						if s, ok := rawCmd[i+1].(string); ok {
+							target = s
+							f.setExecCount++
+							id = "exec-set-" + s
+						}
+					}
 				}
 			}
+		}
+		if f.execTargets == nil {
+			f.execTargets = map[string]string{}
+		}
+		if target != "" {
+			f.execTargets[id] = target
 		}
 		raw := []byte(`{"Id":"` + id + `"}`)
 		return &DockerResponse{Status: http.StatusCreated, Raw: raw}, nil
@@ -81,9 +98,13 @@ func (f *fakeReloadDockerEngine) Request(_ context.Context, method, path string,
 		return &DockerResponse{Status: http.StatusOK, Raw: raw}, nil
 	case method == http.MethodGet && path == "/exec/exec-list/json":
 		return &DockerResponse{Status: http.StatusOK, Raw: []byte(`{"ExitCode":0}`)}, nil
-	case method == http.MethodPost && path == "/exec/exec-set/start":
+	case method == http.MethodPost && strings.HasPrefix(path, "/exec/exec-set-") && strings.HasSuffix(path, "/start"):
 		return &DockerResponse{Status: http.StatusOK, Raw: dockerMultiplexFrame(1, "ok")}, nil
-	case method == http.MethodGet && path == "/exec/exec-set/json":
+	case method == http.MethodGet && strings.HasPrefix(path, "/exec/exec-set-") && strings.HasSuffix(path, "/json"):
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/exec/"), "/json")
+		if f.failSetTarget != "" && f.execTargets[id] == f.failSetTarget {
+			return &DockerResponse{Status: http.StatusOK, Raw: []byte(`{"ExitCode":1}`)}, nil
+		}
 		return &DockerResponse{Status: http.StatusOK, Raw: []byte(`{"ExitCode":0}`)}, nil
 	default:
 		return &DockerResponse{Status: http.StatusNotFound}, nil
@@ -204,7 +225,7 @@ func TestHotReloadOpenShellPoliciesExecsActiveSandboxes(t *testing.T) {
 		Engine: engine,
 		Log:    func(msg string, _ ...LogContext) { logs = append(logs, msg) },
 	}
-	if err := HotReloadOpenShellPolicies(context.Background(), deps, "octogee"); err != nil {
+	if err := HotReloadOpenShellPolicies(context.Background(), deps, "octogee", "fp-1"); err != nil {
 		t.Fatalf("hot reload failed: %v", err)
 	}
 
@@ -240,23 +261,88 @@ func TestHotReloadOpenShellPoliciesExecsActiveSandboxes(t *testing.T) {
 }
 
 func TestHotReloadOpenShellPoliciesSkipsWhenGatewayStoppedOrEmpty(t *testing.T) {
+	fs := &fakeAtomicAgentFs{fakeAgentFs: newFakeAgentFs(nil)}
+	dir := "/srv/octogee"
+	cfg := openshellBundleFixture().OpenShell
+	mat, err := MaterializeOpenShellState(fs, dir, cfg)
+	if err != nil {
+		t.Fatalf("materialize failed: %v", err)
+	}
+	if !mat.PolicyReloadNeeded {
+		t.Fatal("expected PolicyReloadNeeded=true before applied-policy.sha256 is written")
+	}
+
+	markerPath := dir + "/openshell/" + OpenShellAppliedPolicyFilename
+
+	// 1. Gateway stopped returns an error and leaves applied-policy.sha256 unwritten.
 	stopped := &fakeReloadDockerEngine{running: false}
-	deps := &VmAgentDeps{Engine: stopped, Log: func(string, ...LogContext) {}}
-	if err := HotReloadOpenShellPolicies(context.Background(), deps, "octogee"); err != nil {
-		t.Fatalf("expected graceful skip when gateway stopped, got %v", err)
+	deps := &VmAgentDeps{Engine: stopped, Fs: fs, StateRoot: dir, Log: func(string, ...LogContext) {}}
+	if err := HotReloadOpenShellPolicies(context.Background(), deps, "octogee", mat.PolicyFingerprint); err == nil {
+		t.Fatal("expected error when gateway stopped so marker is not written")
 	}
 	if len(stopped.calls) != 1 {
 		t.Fatalf("expected only inspect call when gateway stopped, got %d", len(stopped.calls))
 	}
-
-	empty := &fakeReloadDockerEngine{running: true, listOut: `[]`}
-	deps2 := &VmAgentDeps{Engine: empty, Log: func(string, ...LogContext) {}}
-	if err := HotReloadOpenShellPolicies(context.Background(), deps2, "octogee"); err != nil {
-		t.Fatalf("expected graceful skip when no active sandboxes, got %v", err)
+	if raw, _ := fs.ReadFile(markerPath); raw != nil {
+		t.Fatal("applied-policy.sha256 must not be written when gateway is stopped")
 	}
-	for _, call := range empty.calls {
-		if call.path == "/exec/exec-set/start" {
-			t.Fatal("must not call policy set when sandbox list is empty")
-		}
+
+	// 2. Partial sandbox failure (1 of 2 fails, including transitional status "provisioning") returns error and leaves marker unwritten.
+	partial := &fakeReloadDockerEngine{
+		running:       true,
+		listOut:       `[{"name":"sbx-ok","status":"ready"},{"name":"sbx-prov","status":"provisioning"},{"name":"sbx-stopped","status":"stopped"}]`,
+		failSetTarget: "sbx-prov",
+	}
+	depsPartial := &VmAgentDeps{Engine: partial, Fs: fs, StateRoot: dir, Log: func(string, ...LogContext) {}}
+	if err := HotReloadOpenShellPolicies(context.Background(), depsPartial, "octogee", mat.PolicyFingerprint); err == nil {
+		t.Fatal("expected error when policy set fails on provisioning sandbox")
+	}
+	if partial.setExecCount != 2 {
+		t.Fatalf("expected policy set attempted on both non-terminal sandboxes (ready + provisioning), got %d", partial.setExecCount)
+	}
+	if raw, _ := fs.ReadFile(markerPath); raw != nil {
+		t.Fatal("applied-policy.sha256 must not be written after partial failure")
+	}
+	// Re-materializing identical policy.yaml MUST still request reload.
+	matRetry, err := MaterializeOpenShellState(fs, dir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !matRetry.PolicyReloadNeeded {
+		t.Fatal("expected PolicyReloadNeeded=true on retry even when policy.yaml is unchanged")
+	}
+
+	// 3. Retry succeeds for all non-terminal sandboxes -> marker written, next pass needs no reload.
+	partial.failSetTarget = ""
+	if err := HotReloadOpenShellPolicies(context.Background(), depsPartial, "octogee", matRetry.PolicyFingerprint); err != nil {
+		t.Fatalf("expected retry to succeed, got %v", err)
+	}
+	if raw, _ := fs.ReadFile(markerPath); raw == nil || strings.TrimSpace(*raw) != matRetry.PolicyFingerprint {
+		t.Fatalf("expected applied-policy.sha256=%q, got %v", matRetry.PolicyFingerprint, raw)
+	}
+	matDone, err := MaterializeOpenShellState(fs, dir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if matDone.PolicyReloadNeeded {
+		t.Fatal("expected PolicyReloadNeeded=false after marker matches current policy fingerprint")
+	}
+
+	// 4. Empty sandbox list with running gateway succeeds and records the marker.
+	fsEmpty := &fakeAtomicAgentFs{fakeAgentFs: newFakeAgentFs(nil)}
+	matEmpty, err := MaterializeOpenShellState(fsEmpty, dir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty := &fakeReloadDockerEngine{running: true, listOut: `[]`}
+	deps2 := &VmAgentDeps{Engine: empty, Fs: fsEmpty, StateRoot: dir, Log: func(string, ...LogContext) {}}
+	if err := HotReloadOpenShellPolicies(context.Background(), deps2, "octogee", matEmpty.PolicyFingerprint); err != nil {
+		t.Fatalf("expected success when no active sandboxes, got %v", err)
+	}
+	if empty.setExecCount != 0 {
+		t.Fatal("must not call policy set when sandbox list is empty")
+	}
+	if raw, _ := fsEmpty.ReadFile(markerPath); raw == nil || strings.TrimSpace(*raw) != matEmpty.PolicyFingerprint {
+		t.Fatalf("expected marker written when 0 non-terminal sandboxes exist, got %v", raw)
 	}
 }

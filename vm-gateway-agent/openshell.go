@@ -29,6 +29,7 @@ const (
 	OpenShellStateSubdir                    = "openshell"
 	OpenShellContainerConfigDir             = "/etc/octogee/openshell"
 	OpenShellPolicyFilename                 = "policy.yaml"
+	OpenShellAppliedPolicyFilename          = "applied-policy.sha256"
 	OpenShellConfigFilename                 = "openclaw-sandbox.json"
 	OpenShellProvidersSubdir                = "providers"
 	OpenShellPolicyLabel                    = "ai.octogee.openshell-policy"
@@ -264,8 +265,10 @@ type MaterializedOpenShellState struct {
 	ConfigContainerPath      string
 	ProviderProfileHostPaths map[string]string
 	Fingerprint              string
+	PolicyFingerprint        string
 	Changed                  bool
 	PolicyChanged            bool
+	PolicyReloadNeeded       bool
 }
 
 type OpenShellEnvHygieneResult struct {
@@ -1310,6 +1313,17 @@ func MaterializeOpenShellState(fs AgentFs, stateRoot string, cfg *GatewayVmOpenS
 		}
 	}
 
+	appliedMarkerPath := dir + "/" + OpenShellAppliedPolicyFilename
+	appliedRaw, err := fs.ReadFile(appliedMarkerPath)
+	if err != nil {
+		return nil, err
+	}
+	appliedFP := ""
+	if appliedRaw != nil {
+		appliedFP = strings.TrimSpace(*appliedRaw)
+	}
+	policyReloadNeeded := artifacts.managedPolicy && artifacts.policyFingerprint != "" && appliedFP != artifacts.policyFingerprint
+
 	return &MaterializedOpenShellState{
 		Dir:                      dir,
 		PolicyHostPath:           policyHostPath,
@@ -1318,8 +1332,10 @@ func MaterializeOpenShellState(fs AgentFs, stateRoot string, cfg *GatewayVmOpenS
 		ConfigContainerPath:      OpenShellContainerConfigDir + "/" + OpenShellConfigFilename,
 		ProviderProfileHostPaths: profileHostPaths,
 		Fingerprint:              artifacts.fingerprint,
+		PolicyFingerprint:        artifacts.policyFingerprint,
 		Changed:                  changed,
 		PolicyChanged:            policyChanged,
+		PolicyReloadNeeded:       policyReloadNeeded,
 	}, nil
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -124,14 +125,11 @@ func runDockerExec(ctx context.Context, engine DockerEngine, container, user str
 
 func isActiveSandboxStatus(status string) bool {
 	s := strings.ToLower(strings.TrimSpace(status))
-	if s == "" {
-		return true
-	}
 	switch s {
-	case "ready", "running", "active", "starting", "healthy":
-		return true
-	default:
+	case "stopped", "exited", "terminated", "deleted", "dead", "removing":
 		return false
+	default:
+		return true
 	}
 }
 
@@ -186,9 +184,9 @@ func parseOpenShellSandboxNames(stdout string) ([]string, error) {
 	return nil, fmt.Errorf("unexpected openshell sandbox list JSON: %s", lastText(trimmed, 200))
 }
 
-func HotReloadOpenShellPolicies(ctx context.Context, deps *VmAgentDeps, workspace string) error {
+func HotReloadOpenShellPolicies(ctx context.Context, deps *VmAgentDeps, workspace, policyFingerprint string) error {
 	if deps == nil || deps.Engine == nil {
-		return nil
+		return errors.New("openshell policy hot-reload: docker engine unavailable")
 	}
 	ws := strings.TrimSpace(workspace)
 	if ws == "" {
@@ -202,12 +200,10 @@ func HotReloadOpenShellPolicies(ctx context.Context, deps *VmAgentDeps, workspac
 
 	gw, err := InspectContainer(reloadCtx, deps.Engine, openShellGatewayContainer)
 	if err != nil {
-		deps.Log(fmt.Sprintf("[vm-agent] OpenShell policy hot-reload skipped: inspect %s failed: %s", openShellGatewayContainer, err.Error()))
-		return nil
+		return fmt.Errorf("inspect %s failed: %w", openShellGatewayContainer, err)
 	}
 	if gw == nil || gw.State == nil || !gw.State.Running {
-		deps.Log(fmt.Sprintf("[vm-agent] OpenShell policy hot-reload skipped: %s is not running", openShellGatewayContainer))
-		return nil
+		return fmt.Errorf("%s is not running", openShellGatewayContainer)
 	}
 
 	listCmd := []string{
@@ -219,22 +215,16 @@ func HotReloadOpenShellPolicies(ctx context.Context, deps *VmAgentDeps, workspac
 	}
 	listRes, err := runDockerExec(reloadCtx, deps.Engine, openShellGatewayContainer, "node", listCmd)
 	if err != nil {
-		deps.Log(fmt.Sprintf("[vm-agent] OpenShell sandbox list exec failed: %s", err.Error()))
-		return nil
+		return fmt.Errorf("openshell sandbox list exec failed: %w", err)
 	}
 	if listRes.ExitCode != 0 {
-		deps.Log(fmt.Sprintf("[vm-agent] OpenShell sandbox list exited %d: %s", listRes.ExitCode, lastText(strings.TrimSpace(listRes.Stderr), 200)))
-		return nil
+		return fmt.Errorf("openshell sandbox list exited %d: %s", listRes.ExitCode, lastText(strings.TrimSpace(listRes.Stderr), 200))
 	}
 	sandboxes, err := parseOpenShellSandboxNames(listRes.Stdout)
 	if err != nil {
-		deps.Log(fmt.Sprintf("[vm-agent] OpenShell sandbox list parse failed: %s", err.Error()))
-		return nil
+		return fmt.Errorf("openshell sandbox list parse failed: %w", err)
 	}
-	if len(sandboxes) == 0 {
-		deps.Log("[vm-agent] OpenShell policy hot-reload: no active sandboxes")
-		return nil
-	}
+	var errs []error
 	for _, sandboxName := range sandboxes {
 		setCmd := []string{
 			openShellBinaryPath,
@@ -247,13 +237,35 @@ func HotReloadOpenShellPolicies(ctx context.Context, deps *VmAgentDeps, workspac
 		res, err := runDockerExec(reloadCtx, deps.Engine, openShellGatewayContainer, "node", setCmd)
 		if err != nil {
 			deps.Log(fmt.Sprintf("[vm-agent] OpenShell policy set failed for %s: %s", sandboxName, err.Error()))
+			errs = append(errs, fmt.Errorf("policy set %s: %w", sandboxName, err))
 			continue
 		}
 		if res.ExitCode != 0 {
-			deps.Log(fmt.Sprintf("[vm-agent] OpenShell policy set exited %d for %s: %s", res.ExitCode, sandboxName, lastText(strings.TrimSpace(res.Stderr), 200)))
+			stderrTail := lastText(strings.TrimSpace(res.Stderr), 200)
+			deps.Log(fmt.Sprintf("[vm-agent] OpenShell policy set exited %d for %s: %s", res.ExitCode, sandboxName, stderrTail))
+			errs = append(errs, fmt.Errorf("policy set %s exited %d: %s", sandboxName, res.ExitCode, stderrTail))
 			continue
 		}
 		deps.Log(fmt.Sprintf("[vm-agent] hot-reloaded OpenShell policy on sandbox %s", sandboxName))
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	if len(sandboxes) == 0 {
+		deps.Log("[vm-agent] OpenShell policy hot-reload: no active sandboxes")
+	}
+	fp := strings.TrimSpace(policyFingerprint)
+	if fp != "" && deps.Fs != nil && deps.StateRoot != "" {
+		dir, err := OpenShellHostStateDir(deps.StateRoot)
+		if err != nil {
+			return err
+		}
+		if err := ensureRootReadableDir(deps.Fs, dir); err != nil {
+			return err
+		}
+		if _, err := writeRootReadableFileIfChanged(deps.Fs, dir+"/"+OpenShellAppliedPolicyFilename, fp+"\n"); err != nil {
+			return err
+		}
 	}
 	return nil
 }
