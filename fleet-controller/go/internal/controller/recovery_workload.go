@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/octogee-ai/octogee-cloud/core/go/sourcerecovery"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -93,6 +94,43 @@ func (r *sourceRepair) workload(ctx context.Context) (w recoveryWorkload, err er
 		return w, sourcerecovery.ErrConflict
 	}
 	return w, nil
+}
+
+func installedRecoveryPodImages(gw string, pod kube.K8sObject, expected recoveryMap) (string, error) {
+	meta := pod.Metadata
+	if meta.UID == "" || meta.Name == "" || meta.Labels["gateway-id"] != gw || meta.DeletionTimestamp != "" || pod.Status["phase"] != "Running" {
+		return "", sourcerecovery.ErrConflict
+	}
+	specImages, _, err := recoveryContainers(pod, false)
+	if err != nil {
+		return "", err
+	}
+	rows, _ := pod.Status["containerStatuses"].([]any)
+	statusImages := recoveryMap{}
+	for _, v := range rows {
+		c, _ := v.(recoveryMap)
+		name := textField(c, "name")
+		if name != "gateway" && name != "gateway-edge" {
+			continue
+		}
+		if statusImages[name] != nil {
+			return "", sourcerecovery.ErrConflict
+		}
+		imageID := textField(c, "imageID")
+		if imageID == "" {
+			return "", sourcerecovery.ErrConflict
+		}
+		statusImages[name] = imageID
+	}
+	for _, name := range []string{"gateway", "gateway-edge"} {
+		want := textField(expected, name)
+		spec := textField(specImages, name)
+		got := textField(statusImages, name)
+		if want == "" || spec != want || surge.ImmutableImage(spec) == "" || surge.ImmutableImage(spec) != surge.ImmutableImage(got) {
+			return "", sourcerecovery.ErrConflict
+		}
+	}
+	return textField(statusImages, "gateway"), nil
 }
 
 func recoveryContainers(obj kube.K8sObject, template bool) (recoveryMap, []any, error) {

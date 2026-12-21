@@ -196,11 +196,24 @@ func (r *sourceRepair) advance(ctx context.Context) error {
 	if e != nil || !pinned {
 		return e
 	}
+	installed := nestedMap(r.fence, "installedImage")
+	doctor := nestedMap(r.fence, "doctor")
+	if installed != nil && doctor["startedAt"] != nil {
+		gatewayImageID, e := installedRecoveryPodImages(r.gw, w.pod, r.images)
+		if e != nil {
+			return e
+		}
+		if installed["podUid"] != r.pod.UID || installed["gatewayImageId"] != gatewayImageID {
+			return sourcerecovery.ErrConflict
+		}
+		if !podConditionReady(w.pod) || doctor["completedAt"] == nil {
+			return r.failIfNotReady(ctx, doctor)
+		}
+	}
 	observed, e := observeSurgePods(r.gw, []kube.K8sObject{w.pod})
 	if e != nil {
 		return e
 	}
-	installed := nestedMap(r.fence, "installedImage")
 	if installed == nil {
 		next := maps.Clone(r.fence)
 		next["installedImage"] = recoveryMap{"podUid": r.pod.UID, "gatewayImageId": observed[0].ObservedGatewayImage, "verifiedAt": r.d.now().UnixMilli()}
@@ -211,7 +224,6 @@ func (r *sourceRepair) advance(ctx context.Context) error {
 	if installed["gatewayImageId"] != observed[0].ObservedGatewayImage {
 		return sourcerecovery.ErrConflict
 	}
-	doctor := nestedMap(r.fence, "doctor")
 	if !observed[0].Ready || doctor["completedAt"] == nil {
 		return nil
 	}
@@ -328,10 +340,16 @@ func (r *sourceRepair) replaceFailed(ctx context.Context, w recoveryWorkload) er
 	if oldID == "" || oldID == r.op.ID || target["podUid"] != w.pod.Metadata.UID || target["podName"] != w.pod.Metadata.Name || !sourcerecovery.Same(w.identity(), target["workload"]) {
 		return sourcerecovery.ErrConflict
 	}
-	if _, e := observeSurgePods(r.gw, []kube.K8sObject{w.pod}); e != nil {
+	original := nestedMap(target, "images")
+	gatewayImageID, e := installedRecoveryPodImages(r.gw, w.pod, original)
+	if e != nil {
 		return e
 	}
-	original := nestedMap(target, "images")
+	if installed := nestedMap(f, "installedImage"); installed != nil {
+		if installed["podUid"] != w.pod.Metadata.UID || installed["gatewayImageId"] != gatewayImageID {
+			return sourcerecovery.ErrConflict
+		}
+	}
 	for i, obj := range []kube.K8sObject{w.pod, w.dep, w.rs} {
 		if _, e := recoveryPatch(obj, i != 0, original, original); e != nil {
 			return e
@@ -360,7 +378,80 @@ func (r *sourceRepair) replaceFailed(ctx context.Context, w recoveryWorkload) er
 	})
 }
 
-const errSourcePodReplaced = "source recovery pod was replaced before its doctor ran; the original images are restored; request a new recovery"
+const (
+	errSourcePodReplaced     = "source recovery pod was replaced before its doctor ran; the original images are restored; request a new recovery"
+	errSourceRepairNotReady  = "source repair is not ready; outcome remains fenced"
+	sourceRepairReadyTimeout = 20 * time.Minute
+)
+
+func sourceRepairReadyAnchor(doctor recoveryMap) (started, anchor int64, ok bool) {
+	started = number(doctor["startedAt"])
+	if started <= 0 {
+		return 0, 0, false
+	}
+	switch len(doctor) {
+	case 3:
+		if doctor["completedAt"] != nil {
+			return 0, 0, false
+		}
+		return started, started, true
+	case 5:
+		completed := number(doctor["completedAt"])
+		if completed < started {
+			return 0, 0, false
+		}
+		return started, completed, true
+	default:
+		return 0, 0, false
+	}
+}
+
+func (r *sourceRepair) failIfNotReady(ctx context.Context, doctor recoveryMap) error {
+	doctorStarted, anchor, ok := sourceRepairReadyAnchor(doctor)
+	if !ok {
+		return nil
+	}
+	now := r.d.now().UnixMilli()
+	if now < doctorStarted || now < anchor || now-anchor < sourceRepairReadyTimeout.Milliseconds() {
+		return nil
+	}
+	if _, _, e := r.authority.Doctor(r.fence, r.input, sourcerecovery.Boot{
+		Gateway: r.gw,
+		Pod:     r.pod.Name,
+		UID:     r.pod.UID,
+		Release: textField(doctor, "releaseKey"),
+		Request: r.op.ID,
+		Action:  "doctor-current",
+	}); e != nil {
+		return e
+	}
+	return r.transaction(ctx, func(tx *platformstate.Store, _ *platformstate.GatewayRoot) error {
+		freshDoctor := nestedMap(r.fence, "doctor")
+		freshStarted, freshAnchor, ok := sourceRepairReadyAnchor(freshDoctor)
+		if !ok {
+			return nil
+		}
+		now := r.d.now().UnixMilli()
+		if now < freshStarted || now < freshAnchor || now-freshAnchor < sourceRepairReadyTimeout.Milliseconds() {
+			return nil
+		}
+		msg := errSourceRepairNotReady
+		candidate := r.op
+		candidate.Status = "failed"
+		candidate.CompletedAt = &now
+		candidate.Error = &msg
+		if _, e := r.authority.Predecessor(&candidate, r.fence, helm.CanonicalFingerprint); e != nil {
+			return e
+		}
+		return tx.Journal.PatchOperation(ctx, r.op.ID, recoveryMap{
+			"status":        "failed",
+			"completedAt":   now,
+			"error":         errSourceRepairNotReady,
+			"nextAttemptAt": platformstate.Clear,
+			"waitingOn":     platformstate.Clear,
+		}, opFence(r.op))
+	})
+}
 
 var errSourceDoctorStarted = &readableFact{"source recovery pod was replaced after its doctor started; agent stores may already use the repaired schema, so the original images cannot return and an operator must decide"}
 

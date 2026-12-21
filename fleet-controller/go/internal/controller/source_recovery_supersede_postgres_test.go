@@ -1,0 +1,590 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/sourcerecovery"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+)
+
+type crashableSharedWorkload struct {
+	mu                             sync.Mutex
+	gw, podUID                     string
+	images                         recoveryMap
+	rsImages, depImages, podImages recoveryMap
+	paused                         bool
+	crashLooping                   bool
+	podNotReady                    bool
+	missingImageID                 bool
+	mismatchGatewayImageID         bool
+	mismatchEdgeImageID            bool
+}
+
+func (w *crashableSharedWorkload) set(f func(*crashableSharedWorkload)) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	f(w)
+}
+
+func (w *crashableSharedWorkload) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if req.Method != http.MethodGet {
+		return &kube.HTTPResponse{Status: 405, Body: []byte(`{}`)}, nil
+	}
+	yes := true
+	specOf := func(images recoveryMap) recoveryMap {
+		if images == nil {
+			images = w.images
+		}
+		containers := []any{}
+		for _, name := range []string{"gateway", "gateway-edge"} {
+			containers = append(containers, recoveryMap{
+				"name":         name,
+				"image":        images[name],
+				"volumeMounts": []any{recoveryMap{"name": "data", "mountPath": "/home/node"}},
+			})
+		}
+		return recoveryMap{
+			"volumes":    []any{recoveryMap{"name": "data", "emptyDir": recoveryMap{}}},
+			"containers": containers,
+		}
+	}
+	podImages := w.podImages
+	if podImages == nil {
+		podImages = w.images
+	}
+	statuses := []any{}
+	for _, name := range []string{"gateway", "gateway-edge"} {
+		imageID := textField(podImages, name)
+		if w.missingImageID && name == "gateway" {
+			imageID = ""
+		}
+		if w.mismatchGatewayImageID && name == "gateway" {
+			imageID = "us-central1-docker.pkg.dev/test/repo/octogee-gateway@sha256:" + strings.Repeat("9", 64)
+		}
+		if w.mismatchEdgeImageID && name == "gateway-edge" {
+			imageID = "us-central1-docker.pkg.dev/test/repo/gateway-edge@sha256:" + strings.Repeat("8", 64)
+		}
+		state := recoveryMap{"running": recoveryMap{}}
+		ready := !w.podNotReady
+		if name == "gateway" && w.crashLooping {
+			state = recoveryMap{"waiting": recoveryMap{"reason": "CrashLoopBackOff"}}
+			ready = false
+		}
+		status := recoveryMap{
+			"name":        name,
+			"ready":       ready,
+			"containerID": "containerd://" + name,
+			"state":       state,
+		}
+		if imageID != "" {
+			status["imageID"] = imageID
+		}
+		statuses = append(statuses, status)
+	}
+	readyCond := "True"
+	if w.crashLooping || w.podNotReady {
+		readyCond = "False"
+	}
+	rs := "octogee-gateway-" + w.gw + "-rs"
+	var body any
+	switch {
+	case strings.Contains(req.Path, "/pods"):
+		pod := kube.K8sObject{
+			Metadata: kube.ObjectMeta{
+				Name:            "pod-" + w.podUID,
+				Namespace:       "fixture",
+				UID:             w.podUID,
+				ResourceVersion: "1",
+				Labels:          map[string]string{"gateway-id": w.gw, "gateway-instance": w.gw},
+				OwnerReferences: []kube.OwnerReference{{Kind: "ReplicaSet", Name: rs, UID: "rs-uid", Controller: &yes}},
+			},
+			Spec: specOf(w.podImages),
+			Status: recoveryMap{
+				"phase":             "Running",
+				"podIP":             "10.0.0.9",
+				"containerStatuses": statuses,
+				"conditions":        []any{recoveryMap{"type": "Ready", "status": readyCond}},
+			},
+		}
+		body = recoveryMap{"metadata": recoveryMap{"resourceVersion": "1"}, "items": []any{pod}}
+	case strings.Contains(req.Path, "/replicasets/"):
+		body = kube.K8sObject{
+			Metadata: kube.ObjectMeta{
+				Name:            rs,
+				Namespace:       "fixture",
+				UID:             "rs-uid",
+				ResourceVersion: "1",
+				OwnerReferences: []kube.OwnerReference{{Kind: "Deployment", Name: "octogee-gateway-" + w.gw, UID: "dep-uid", Controller: &yes}},
+			},
+			Spec: recoveryMap{"replicas": 1, "template": recoveryMap{"spec": specOf(w.rsImages)}},
+		}
+	case strings.Contains(req.Path, "/deployments/"):
+		body = kube.K8sObject{
+			Metadata: kube.ObjectMeta{
+				Name:            "octogee-gateway-" + w.gw,
+				Namespace:       "fixture",
+				UID:             "dep-uid",
+				ResourceVersion: "1",
+			},
+			Spec: recoveryMap{
+				"replicas": 1,
+				"paused":   w.paused,
+				"strategy": recoveryMap{"type": "RollingUpdate", "rollingUpdate": recoveryMap{"maxSurge": 1, "maxUnavailable": 0}},
+				"template": recoveryMap{"spec": specOf(w.depImages)},
+			},
+		}
+	default:
+		return &kube.HTTPResponse{Status: 404, Body: []byte(`{"reason":"NotFound"}`)}, nil
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	return &kube.HTTPResponse{Status: 200, Body: raw}, nil
+}
+
+type sourceRecoveryFixture struct {
+	ctx       context.Context
+	db        *platformstate.Store
+	gw, agent string
+	sha       string
+	registry  *registryAuthority
+	workload  *crashableSharedWorkload
+	d         *deploymentReconciler
+	clock     *time.Time
+	now       func() time.Time
+	patchLog  string
+	applied   int
+	setExec   func(any)
+	call      func(string) (int, recoveryMap)
+}
+
+func newSourceRecoveryFixture(t *testing.T, schemaPrefix string) *sourceRecoveryFixture {
+	t.Helper()
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
+	check(err)
+	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-test")
+	check(err)
+	t.Cleanup(pool.Close)
+	schema := fmt.Sprintf("%s_%d", schemaPrefix, time.Now().UnixNano())
+	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
+	check(err)
+	t.Cleanup(func() {
+		_, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE")
+		if err != nil {
+			t.Errorf("drop schema %s: %v", schema, err)
+		}
+	})
+	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+
+	const gw, uid, slug, peer = "shared-recovery", "recover-user", "recover", "shared-recovery-peer"
+	epoch := 7
+	agent := "octogee-" + slug + "-coach"
+	sha := strings.Repeat("a", 40)
+	registry := fixtureRegistry(t, sha)
+	resolved, err := registry.ResolveBySourceSHA(ctx, sha)
+	check(err)
+	payload := resolved.Payload
+
+	bin := t.TempDir()
+	replyFile, patchLog := filepath.Join(bin, "reply"), filepath.Join(bin, "patches")
+	setExec := func(v any) {
+		reply, err := json.Marshal(v)
+		check(err)
+		check(os.WriteFile(replyFile, append(reply, '\n'), 0o600))
+	}
+	setExec(map[string]any{"version": 1, "podUid": "pod-1", "agentIds": []string{agent}})
+	check(os.WriteFile(filepath.Join(bin, "kubectl"), []byte("#!/bin/sh\nif [ \"$3\" = patch ]; then printf '%s\\t%s\\n' \"$4\" \"$8\" >> "+patchLog+"; exit 0; fi\nfor a in \"$@\"; do [ \"$a\" = exec ] && { while IFS= read -r l; do :; done; while IFS= read -r l; do printf '%s\\n' \"$l\"; done < "+replyFile+"; exit 0; }; done\nexit 1\n"), 0o700))
+	t.Setenv("PATH", bin)
+
+	check(db.Gateways.CreateRoot(ctx, recoveryMap{"gatewayId": gw, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "draining", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: gw, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: resolved.PayloadHash}))
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
+	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: recoveryMap{"name": "Test"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: gw, UID: uid, Slug: slug, Epoch: epoch, State: "serving", Source: "onboarding", CreatedAt: 1, UpdatedAt: 1}))
+	check(db.Users.Patch(ctx, uid, recoveryMap{"openclaw": recoveryMap{"status": "complete"}, "gateway": recoveryMap{"gatewayId": gw, "gatewayAssignedAt": 2}}, nil))
+	g := gw
+	check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &g, AssignmentEpoch: &epoch, StoreID: "11111111-1111-1111-1111-111111111111", Schema: "agent_recover", RecordedAt: 1}))
+
+	clock := time.Now().Truncate(time.Millisecond)
+	now := func() time.Time { return clock }
+	move := adminapi.SharedDrainMove(platformstate.GatewayAssignment{UID: uid, Slug: slug, GatewayID: gw, Epoch: epoch}, peer, 0)
+	at := clock.UnixMilli() - 2200000
+	check(db.Journal.CreateOperation(ctx, recoveryMap{
+		"id": move.ID, "kind": "migrate-user", "origin": "automatic", "status": "pending", "createdBy": "glm-controller-placement-policy",
+		"createdAt": at, "inputUid": uid, "gatewayId": peer, "steps": []any{},
+		"input": recoveryMap{"uid": uid, "userSlug": slug, "source": move.Source, "fromGatewayId": gw, "toGatewayId": peer},
+	}))
+	preflight := deploymentReconciler{store: db, now: func() time.Time { return time.UnixMilli(at) }}
+	for _, elapsed := range []int64{10, 30010, 120010} {
+		at += elapsed
+		pending, err := db.Journal.GetOperation(ctx, move.ID)
+		check(err)
+		check(failureErr(preflight.recordFailure(ctx, *pending, at-1, &surge.SchedulerError{Status: 400, Code: "invalid_durable_config_preflight"})))
+	}
+	scaler := &platformstate.SharedPoolScalerState{SchemaVersion: 1, ActionSequence: 1}
+	scaler.Replacements = append(scaler.Replacements, recoveryMap{"sourceGatewayId": gw, "targetGatewayId": peer})
+	check(db.ControllerState.PutSharedPoolScaler(ctx, *scaler, true, nil))
+
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", ReleaseAuthority: registry, Now: now}).Handler()
+	call := func(body string) (int, recoveryMap) {
+		req := httptest.NewRequest("POST", "/api/admin/gateways/"+gw+"/recover-source", strings.NewReader(body))
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var out recoveryMap
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+
+	original := recoveryMap{
+		"gateway":      "us-central1-docker.pkg.dev/test/repo/octogee-gateway:old@sha256:" + strings.Repeat("1", 64),
+		"gateway-edge": "us-central1-docker.pkg.dev/test/repo/gateway-edge:old@sha256:" + strings.Repeat("2", 64),
+	}
+	workload := &crashableSharedWorkload{gw: gw, podUID: "pod-1", images: original}
+	d := &deploymentReconciler{store: db, now: now, namespace: "fixture", env: map[string]string{"BUILD_SHA": sha}, registry: registry, k8s: kube.NewClient("fixture", workload)}
+
+	return &sourceRecoveryFixture{
+		ctx: ctx, db: db, gw: gw, agent: agent, sha: sha, registry: registry,
+		workload: workload, d: d, clock: &clock, now: now, patchLog: patchLog,
+		setExec: setExec, call: call,
+	}
+}
+
+func (f *sourceRecoveryFixture) applyPatches(t *testing.T) {
+	t.Helper()
+	data, err := os.ReadFile(f.patchLog)
+	if os.IsNotExist(err) {
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := strings.TrimSpace(string(data))
+	if raw == "" {
+		return
+	}
+	lines := strings.Split(raw, "\n")
+	for _, line := range lines[f.applied:] {
+		kind, patchJSON, _ := strings.Cut(line, "\t")
+		var ops []recoveryMap
+		if err := json.Unmarshal([]byte(patchJSON), &ops); err != nil {
+			t.Fatal(err)
+		}
+		f.workload.set(func(w *crashableSharedWorkload) {
+			target := map[string]*recoveryMap{"replicaset": &w.rsImages, "deployment": &w.depImages, "pod": &w.podImages}[kind]
+			for _, op := range ops {
+				path := textField(op, "path")
+				if op["op"] != "replace" && op["op"] != "add" {
+					continue
+				}
+				if path == "/spec/paused" {
+					w.paused = op["value"] == true
+					continue
+				}
+				next := maps.Clone(*target)
+				if next == nil {
+					next = maps.Clone(w.images)
+				}
+				next[[]string{"gateway", "gateway-edge"}[int(path[len(path)-7]-'0')]] = op["value"]
+				*target = next
+			}
+		})
+	}
+	f.applied = len(lines)
+}
+
+func (f *sourceRecoveryFixture) pinAndInstall(t *testing.T, id string) recoveryMap {
+	t.Helper()
+	for range 12 {
+		if err := f.d.operationTick(f.ctx); err != nil {
+			t.Logf("tick during pin: %v", err)
+		}
+		f.applyPatches(t)
+		root, err := f.db.Gateways.GetRoot(f.ctx, f.gw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if root.RuntimeRestartFence != nil && root.RuntimeRestartFence["attemptId"] == id && root.RuntimeRestartFence["installedImage"] != nil {
+			return root.RuntimeRestartFence
+		}
+	}
+	t.Fatalf("source recovery %s never recorded installedImage", id)
+	return nil
+}
+
+func (f *sourceRecoveryFixture) doctorAction(t *testing.T, id, action, releaseKey string, nowMs int64) recoveryMap {
+	t.Helper()
+	var next recoveryMap
+	err := f.db.Transaction(f.ctx, platformstate.TransactionOptions{Label: "test.doctor"}, func(tx *platformstate.Store) error {
+		root, err := tx.Gateways.GetRoot(f.ctx, f.gw)
+		if err != nil {
+			return err
+		}
+		op, err := tx.Journal.GetOperation(f.ctx, id)
+		if err != nil {
+			return err
+		}
+		a, err := sourcerecovery.CaptureFor(f.ctx, tx, root, id, id)
+		if err != nil {
+			return err
+		}
+		_, updated, err := a.Doctor(root.RuntimeRestartFence, nestedMap(op.Input, "sourceRecovery"), sourcerecovery.Boot{
+			Action:   action,
+			Gateway:  f.gw,
+			Pod:      "pod-pod-1",
+			UID:      "pod-1",
+			Release:  releaseKey,
+			Request:  id,
+			Verified: []string{f.agent},
+			Now:      nowMs,
+		})
+		if err != nil {
+			return err
+		}
+		if updated == nil {
+			next = root.RuntimeRestartFence
+			return nil
+		}
+		next = updated
+		return tx.Gateways.CompareAndSetRuntimeRestartFence(f.ctx, f.gw, root.RuntimeRestartFence, updated)
+	})
+	if err != nil {
+		t.Fatalf("doctor action %s failed: %v", action, err)
+	}
+	return next
+}
+
+func (f *sourceRecoveryFixture) read(t *testing.T, id string) (*platformstate.OperationRecord, *platformstate.GatewayRoot) {
+	t.Helper()
+	op, err := f.db.Journal.GetOperation(f.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := f.db.Gateways.GetRoot(f.ctx, f.gw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return op, root
+}
+
+func TestPostgresSourceRecoveryTimeoutAndSupersedeInCrashLoop(t *testing.T) {
+	f := newSourceRecoveryFixture(t, "go_fleet_src_timeout")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// a. Start source recovery and pin pod with installedImage recorded.
+	code, out := f.call(`{"sourceSha":"` + f.sha + `"}`)
+	if code != 202 {
+		t.Fatalf("recover-source: %d %v", code, out)
+	}
+	prior := textField(out, "operationId")
+	f.pinAndInstall(t, prior)
+
+	// Doctor claims doctor.startedAt + releaseKey, then gateway enters CrashLoopBackOff.
+	doctorStarted := *f.clock
+	f.doctorAction(t, prior, "claim", "rel-1", doctorStarted.UnixMilli())
+	f.workload.set(func(w *crashableSharedWorkload) {
+		w.crashLooping = true
+	})
+
+	// b. Before 20 minutes elapse: stays running, fence held, not parked, not reaped.
+	metrics := adminapi.NewMetricsRegistry()
+	for _, step := range []time.Duration{5 * time.Minute, 10 * time.Minute, 4 * time.Minute} {
+		*f.clock = f.clock.Add(step)
+		check(f.d.operationTick(f.ctx))
+		check(f.d.observeStalls(f.ctx, metrics))
+		_, err := loops.RunStuckOpReaperTick(f.ctx, loops.ReaperDeps{Store: f.db, Now: f.now})
+		check(err)
+		_, err = loops.ResumeOrphanedOperations(f.ctx, loops.ResumeOrphanedDeps{Store: f.db, ControllerStartedAt: f.clock.UnixMilli(), Now: f.now})
+		check(err)
+		op, root := f.read(t, prior)
+		if op.Status != "running" || root.RuntimeRestartFence["attemptId"] != prior || op.StallPark != nil || len(op.AttemptHistory) != 0 {
+			t.Fatalf("at %s expected running without failure/park, got status=%s fence=%v park=%v history=%v", f.clock.Sub(doctorStarted), op.Status, root.RuntimeRestartFence["attemptId"], op.StallPark, op.AttemptHistory)
+		}
+	}
+
+	// Simulate an operator resuming a previously-parked operation before timeout completes.
+	op, _ := f.read(t, prior)
+	parkAt := doctorStarted.Add(15 * time.Minute).UnixMilli()
+	check(f.db.Journal.PatchOperation(f.ctx, prior, recoveryMap{
+		"stallPark": recoveryMap{"parkedAt": parkAt, "resumedAt": f.clock.UnixMilli(), "reason": "repeated-failure"},
+		"waitingOn": "waiting for readiness",
+	}, opFence(*op)))
+
+	// c. Once 20 minutes elapse after doctor.startedAt: fails cleanly and retains fence.
+	*f.clock = doctorStarted.Add(20 * time.Minute)
+	check(f.d.operationTick(f.ctx))
+	op, root := f.read(t, prior)
+	if op.Status != "failed" || ptrString(op.Error) != "source repair is not ready; outcome remains fenced" || op.CompletedAt == nil || op.NextAttemptAt != nil || op.WaitingOn != nil {
+		t.Fatalf("expected clean readiness-timeout failure at 20m, got status=%s error=%q completedAt=%v nextAttemptAt=%v waitingOn=%v", op.Status, ptrString(op.Error), op.CompletedAt, op.NextAttemptAt, op.WaitingOn)
+	}
+	if root.RuntimeRestartFence == nil || root.RuntimeRestartFence["attemptId"] != prior {
+		t.Fatalf("expected runtime_restart_fence to remain held on timeout failure, got %v", root.RuntimeRestartFence)
+	}
+
+	// d. Supersede route accepts the failed predecessor.
+	code, out = f.call(`{"sourceSha":"` + f.sha + `","supersedeRecoveryId":"` + prior + `"}`)
+	if code != 202 {
+		t.Fatalf("supersede recover-source: %d %v", code, out)
+	}
+	successor := textField(out, "operationId")
+
+	// e. While the pod is STILL in CrashLoopBackOff, first tick supersedes immediately.
+	check(f.d.operationTick(f.ctx))
+	oldOp, root := f.read(t, prior)
+	if oldOp.SourceRecoverySupersededBy == nil || *oldOp.SourceRecoverySupersededBy != successor || oldOp.CancellationRequestedAt == nil {
+		t.Fatalf("predecessor not marked superseded: %+v", oldOp)
+	}
+	f2 := root.RuntimeRestartFence
+	if f2 == nil || f2["attemptId"] != successor || f2["installedImage"] != nil || len(nestedMap(f2, "doctor")) != 1 || nestedMap(f2, "doctor")["requestId"] != successor {
+		t.Fatalf("fence not atomically replaced for successor: %v", f2)
+	}
+
+	// f. Pod recovers (state.running, Ready=True); successor installs image, runs doctor, probes, finishes.
+	f.workload.set(func(w *crashableSharedWorkload) {
+		w.crashLooping = false
+	})
+	f.pinAndInstall(t, successor)
+	f.doctorAction(t, successor, "claim", "rel-2", f.clock.UnixMilli())
+	f.doctorAction(t, successor, "doctor-complete", "rel-2", f.clock.UnixMilli())
+	f.setExec(map[string]any{"version": 1, "attemptId": successor, "health": true, "bootId": "boot-2"})
+	check(f.d.operationTick(f.ctx))
+	done, root := f.read(t, successor)
+	if done.SourceRuntimeRecovery == nil || root.RuntimeRestartFence != nil || root.DesiredRelease != 2 {
+		t.Fatalf("successor recovery did not complete cleanly: receipt=%v fence=%v desiredRelease=%d", done.SourceRuntimeRecovery, root.RuntimeRestartFence, root.DesiredRelease)
+	}
+}
+
+func TestPostgresSourceRecoveryTimeoutEdgeCases(t *testing.T) {
+	t.Run("does not fail when doctor never started", func(t *testing.T) {
+		f := newSourceRecoveryFixture(t, "go_fleet_src_nodoctor")
+		code, out := f.call(`{"sourceSha":"` + f.sha + `"}`)
+		if code != 202 {
+			t.Fatalf("recover-source: %d %v", code, out)
+		}
+		id := textField(out, "operationId")
+		f.pinAndInstall(t, id)
+		f.workload.set(func(w *crashableSharedWorkload) { w.podNotReady = true })
+		*f.clock = f.clock.Add(25 * time.Minute)
+		if err := f.d.operationTick(f.ctx); err != nil {
+			t.Fatalf("unexpected error while waiting for unstarted doctor: %v", err)
+		}
+		op, root := f.read(t, id)
+		if op.Status != "running" || root.RuntimeRestartFence["attemptId"] != id {
+			t.Fatalf("recovery without doctor.startedAt must stay running: status=%s error=%q fence=%v", op.Status, ptrString(op.Error), root.RuntimeRestartFence)
+		}
+	})
+
+	t.Run("fails 20m after doctor completed if pod never ready and validates image digests on supersede", func(t *testing.T) {
+		f := newSourceRecoveryFixture(t, "go_fleet_src_docdone")
+		code, out := f.call(`{"sourceSha":"` + f.sha + `"}`)
+		if code != 202 {
+			t.Fatalf("recover-source: %d %v", code, out)
+		}
+		prior := textField(out, "operationId")
+		f.pinAndInstall(t, prior)
+
+		started := *f.clock
+		f.doctorAction(t, prior, "claim", "rel-1", started.UnixMilli())
+		completed := started.Add(5 * time.Minute)
+		f.doctorAction(t, prior, "doctor-complete", "rel-1", completed.UnixMilli())
+		f.workload.set(func(w *crashableSharedWorkload) {
+			w.podNotReady = true
+			w.crashLooping = true
+		})
+
+		// 19m after doctor.completedAt (24m after doctor.startedAt): must still be running.
+		*f.clock = completed.Add(19 * time.Minute)
+		if err := f.d.operationTick(f.ctx); err != nil {
+			t.Fatalf("unexpected tick error before completedAt+20m: %v", err)
+		}
+		if op, _ := f.read(t, prior); op.Status != "running" {
+			t.Fatalf("failed before completedAt+20m: status=%s error=%q", op.Status, ptrString(op.Error))
+		}
+
+		// 20m after doctor.completedAt: fails with errSourceRepairNotReady and retains fence.
+		*f.clock = completed.Add(20 * time.Minute)
+		if err := f.d.operationTick(f.ctx); err != nil {
+			t.Fatalf("unexpected tick error at completedAt+20m: %v", err)
+		}
+		op, root := f.read(t, prior)
+		if op.Status != "failed" || ptrString(op.Error) != "source repair is not ready; outcome remains fenced" || root.RuntimeRestartFence == nil {
+			t.Fatalf("expected timeout failure retaining fence: status=%s error=%q fence=%v", op.Status, ptrString(op.Error), root.RuntimeRestartFence)
+		}
+
+		code, out = f.call(`{"sourceSha":"` + f.sha + `","supersedeRecoveryId":"` + prior + `"}`)
+		if code != 202 {
+			t.Fatalf("supersede after len(doctor)==5 timeout: %d %v", code, out)
+		}
+		successor := textField(out, "operationId")
+
+		// Predecessor pod missing imageID or with mismatched digests must still be refused.
+		for _, tc := range []struct {
+			name  string
+			apply func(*crashableSharedWorkload)
+		}{
+			{"missing gateway imageID", func(w *crashableSharedWorkload) { w.missingImageID = true }},
+			{"mismatched gateway imageID", func(w *crashableSharedWorkload) { w.mismatchGatewayImageID = true }},
+			{"mismatched gateway-edge imageID", func(w *crashableSharedWorkload) { w.mismatchEdgeImageID = true }},
+		} {
+			f.workload.set(func(w *crashableSharedWorkload) {
+				w.missingImageID, w.mismatchGatewayImageID, w.mismatchEdgeImageID = false, false, false
+				tc.apply(w)
+			})
+			sucOp, _ := f.read(t, successor)
+			if err := f.d.recoverSharedSource(f.ctx, *sucOp); err == nil {
+				t.Fatalf("%s: expected supersede refusal", tc.name)
+			}
+			_, curRoot := f.read(t, successor)
+			if curRoot.RuntimeRestartFence["attemptId"] != prior {
+				t.Fatalf("%s: fence changed unexpectedly", tc.name)
+			}
+		}
+
+		// With matching digests while still in CrashLoopBackOff, supersede succeeds.
+		f.workload.set(func(w *crashableSharedWorkload) {
+			w.missingImageID, w.mismatchGatewayImageID, w.mismatchEdgeImageID = false, false, false
+		})
+		if err := f.d.operationTick(f.ctx); err != nil {
+			t.Fatalf("expected supersede to succeed on matching CrashLoopBackOff pod: %v", err)
+		}
+		_, curRoot := f.read(t, successor)
+		if curRoot.RuntimeRestartFence["attemptId"] != successor {
+			t.Fatalf("expected fence to move to %s, got %v", successor, curRoot.RuntimeRestartFence["attemptId"])
+		}
+	})
+}
