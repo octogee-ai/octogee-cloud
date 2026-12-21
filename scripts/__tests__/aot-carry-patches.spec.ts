@@ -1,28 +1,24 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { parse as parseYaml } from "yaml";
-import {
-  applyCarryPatches,
-  DEFAULT_PATCHES_DIR,
-  listCarryPatches,
-} from "../../gateway/openclaw-tarball/aot/apply-carry-patches.mjs";
-import {
-  DEFAULT_ARCHIVE_NAME,
-  DEFAULT_PLUGINS_FILE,
-  PINNED_BUN_SHA256,
-  readPluginsList,
-  verifyAotArchive,
-} from "../../gateway/openclaw-tarball/aot/verify-aot-archive.mjs";
 
 const cloudRoot = fileURLToPath(new URL("../..", import.meta.url));
+const aotDir = join(cloudRoot, "gateway/openclaw-tarball/aot");
+const applyScript = join(aotDir, "apply-carry-patches.mjs");
+const verifyScript = join(aotDir, "verify-aot-archive.mjs");
+const defaultPatchesDir = join(aotDir, "patches");
+const defaultPluginsFile = join(aotDir, "plugins.txt");
+const DEFAULT_ARCHIVE_NAME = "openclaw-aot-linux-x64.tar.gz";
+const PINNED_BUN_SHA256 = "323303f7f3d43ff465f76d452a6a3a4a95c1493f76a4441b3f819f9a4e197f63";
+
 const scratch: string[] = [];
 
-function tempDir(prefix: string) {
+function createTempDir(prefix: string) {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   scratch.push(dir);
   return dir;
@@ -32,8 +28,16 @@ afterEach(() => {
   for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
+function runApplyCli(args: string[]) {
+  return spawnSync(process.execPath, [applyScript, ...args], { encoding: "utf8" });
+}
+
+function runVerifyCli(args: string[]) {
+  return spawnSync(process.execPath, [verifyScript, ...args], { encoding: "utf8" });
+}
+
 function initGitRepo(files: Record<string, string>) {
-  const repo = tempDir("aot-carry-repo-");
+  const repo = createTempDir("aot-carry-repo-");
   execFileSync("git", ["-C", repo, "init", "-q"]);
   execFileSync("git", ["-C", repo, "config", "user.email", "test@example.com"]);
   execFileSync("git", ["-C", repo, "config", "user.name", "Test"]);
@@ -77,7 +81,7 @@ function buildSyntheticAotFixture({
   supportBuildIdOverride?: string;
   tamperArchive?: boolean;
 } = {}) {
-  const dir = tempDir("aot-verify-fixture-");
+  const dir = createTempDir("aot-verify-fixture-");
   const stage = join(dir, "stage");
   const out = join(dir, "out");
   mkdirSync(join(stage, "runtime/dist"), { recursive: true });
@@ -151,21 +155,24 @@ function buildSyntheticAotFixture({
   return { out, pluginsFile, sourceSha, archiveSha256: sha256(readFileSync(archivePath)) };
 }
 
-describe("OpenClaw AOT carry patches and verifier", () => {
+describe("OpenClaw AOT carry patches and verifier CLI", () => {
   it("ships the three ordered production carry patches and the 88-plugin closure", () => {
-    const patches = listCarryPatches(DEFAULT_PATCHES_DIR);
-    expect(patches.map(patch => patch.name)).toEqual([
+    const patches = readdirSync(defaultPatchesDir).filter(name => name.endsWith(".patch")).sort();
+    expect(patches).toEqual([
       "0001-bound-launcher-inspection.patch",
       "0002-bun-standalone-support-staging.patch",
       "0003-bun-plugin-scanner-lazy-imports.patch",
     ]);
-    const plugins = readPluginsList(DEFAULT_PLUGINS_FILE);
+    const plugins = readFileSync(defaultPluginsFile, "utf8")
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(line => line.length > 0 && !line.startsWith("#"));
     expect(plugins).toHaveLength(88);
     expect(plugins).toEqual(expect.arrayContaining(["mattermost", "parallel", "codex", "openshell"]));
   });
 
-  it("applies patches cleanly, skips already-applied patches idempotently, and supports dry-run", () => {
-    const patchDir = tempDir("aot-patches-");
+  it("applies patches cleanly, skips already-applied patches idempotently, and supports --dry-run", () => {
+    const patchDir = createTempDir("aot-patches-");
     const patch1 = makePatchFromChange(
       { "src/a.ts": "export const a = 1;\n" },
       { "src/a.ts": "export const a = 2;\n" },
@@ -179,30 +186,33 @@ describe("OpenClaw AOT carry patches and verifier", () => {
 
     const scratchCheckout = initGitRepo({ "src/a.ts": "export const a = 1;\n", "src/b.ts": "export const b = 1;\n" });
 
-    const dry = applyCarryPatches({ checkout: scratchCheckout, patchesDir: patchDir, dryRun: true });
-    expect(dry.results).toEqual([
+    const dry = runApplyCli([`--checkout=${scratchCheckout}`, `--patches-dir=${patchDir}`, "--dry-run", "--json"]);
+    expect(dry.status, dry.stderr).toBe(0);
+    expect(JSON.parse(dry.stdout).results).toEqual([
       { patch: "0001-first.patch", status: "would-apply" },
       { patch: "0002-second.patch", status: "would-apply" },
     ]);
     expect(readFileSync(join(scratchCheckout, "tmp", "..", "src/a.ts"), "utf8")).toBe("export const a = 1;\n");
 
-    const applied = applyCarryPatches({ checkout: scratchCheckout, patchesDir: patchDir });
-    expect(applied.results).toEqual([
+    const applied = runApplyCli([`--checkout=${scratchCheckout}`, `--patches-dir=${patchDir}`, "--json"]);
+    expect(applied.status, applied.stderr).toBe(0);
+    expect(JSON.parse(applied.stdout).results).toEqual([
       { patch: "0001-first.patch", status: "applied" },
       { patch: "0002-second.patch", status: "applied" },
     ]);
     expect(readFileSync(join(scratchCheckout, "tmp", "..", "src/a.ts"), "utf8")).toBe("export const a = 2;\n");
     expect(readFileSync(join(scratchCheckout, "tmp", "..", "src/new.ts"), "utf8")).toBe("export const added = true;\n");
 
-    const secondPass = applyCarryPatches({ checkout: scratchCheckout, patchesDir: patchDir });
-    expect(secondPass.results).toEqual([
+    const secondPass = runApplyCli([`--checkout=${scratchCheckout}`, `--patches-dir=${patchDir}`, "--json"]);
+    expect(secondPass.status, secondPass.stderr).toBe(0);
+    expect(JSON.parse(secondPass.stdout).results).toEqual([
       { patch: "0001-first.patch", status: "already-applied" },
       { patch: "0002-second.patch", status: "already-applied" },
     ]);
   });
 
-  it("throws a clear error naming the conflicting patch when neither forward nor reverse check passes", () => {
-    const patchDir = tempDir("aot-conflict-patches-");
+  it("exits non-zero naming the conflicting patch when neither forward nor reverse check passes", () => {
+    const patchDir = createTempDir("aot-conflict-patches-");
     const patch = makePatchFromChange(
       { "src/a.ts": "export const a = 1;\n" },
       { "src/a.ts": "export const a = 2;\n" },
@@ -210,19 +220,23 @@ describe("OpenClaw AOT carry patches and verifier", () => {
     writeFileSync(join(patchDir, "0001-conflict.patch"), patch);
 
     const checkout = initGitRepo({ "src/a.ts": "export const a = 999;\n" });
-    expect(() => applyCarryPatches({ checkout, patchesDir: patchDir })).toThrow("0001-conflict.patch");
+    const failed = runApplyCli([`--checkout=${checkout}`, `--patches-dir=${patchDir}`]);
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toContain("0001-conflict.patch");
   });
 
-  it("verifies a deterministic AOT archive with streaming tar checks and rejects tampering", async () => {
+  it("verifies a deterministic AOT archive with streaming tar checks and rejects tampering", () => {
     const valid = buildSyntheticAotFixture();
-    const summary = await verifyAotArchive({
-      dir: valid.out,
-      expectedArchiveSha256: valid.archiveSha256,
-      sourceSha: valid.sourceSha,
-      bunSha256: PINNED_BUN_SHA256,
-      pluginsFile: valid.pluginsFile,
-    });
-    expect(summary).toMatchObject({
+    const ok = runVerifyCli([
+      `--dir=${valid.out}`,
+      `--expected-sha256=${valid.archiveSha256}`,
+      `--source-sha=${valid.sourceSha}`,
+      `--bun-sha256=${PINNED_BUN_SHA256}`,
+      `--plugins-file=${valid.pluginsFile}`,
+      "--json",
+    ]);
+    expect(ok.status, ok.stderr).toBe(0);
+    expect(JSON.parse(ok.stdout)).toMatchObject({
       archive: DEFAULT_ARCHIVE_NAME,
       archiveSha256: valid.archiveSha256,
       runtimeFileCount: 1,
@@ -230,25 +244,30 @@ describe("OpenClaw AOT carry patches and verifier", () => {
     });
 
     const wrongMode = buildSyntheticAotFixture({ mode: "jit" });
-    await expect(verifyAotArchive({ dir: wrongMode.out, pluginsFile: wrongMode.pluginsFile }))
-      .rejects.toThrow('manifest.mode must be "aot"');
+    const wrongModeRes = runVerifyCli([`--dir=${wrongMode.out}`, `--plugins-file=${wrongMode.pluginsFile}`]);
+    expect(wrongModeRes.status).toBe(1);
+    expect(wrongModeRes.stderr).toContain('manifest.mode must be "aot"');
 
     const badSupport = buildSyntheticAotFixture({ supportBuildIdOverride: "9".repeat(64) });
-    await expect(verifyAotArchive({ dir: badSupport.out, pluginsFile: badSupport.pluginsFile }))
-      .rejects.toThrow("support-manifest.json mismatch for build.id");
+    const badSupportRes = runVerifyCli([`--dir=${badSupport.out}`, `--plugins-file=${badSupport.pluginsFile}`]);
+    expect(badSupportRes.status).toBe(1);
+    expect(badSupportRes.stderr).toContain("support-manifest.json mismatch for build.id");
 
     const badPlugins = buildSyntheticAotFixture({ plugins: ["codex", "mattermost"] });
     writeFileSync(badPlugins.pluginsFile, "codex\nmattermost\nparallel\n");
-    await expect(verifyAotArchive({ dir: badPlugins.out, pluginsFile: badPlugins.pluginsFile }))
-      .rejects.toThrow("plugins.txt closure mismatch");
+    const badPluginsRes = runVerifyCli([`--dir=${badPlugins.out}`, `--plugins-file=${badPlugins.pluginsFile}`]);
+    expect(badPluginsRes.status).toBe(1);
+    expect(badPluginsRes.stderr).toContain("plugins.txt closure mismatch");
 
     const tampered = buildSyntheticAotFixture({ tamperArchive: true });
-    await expect(verifyAotArchive({ dir: tampered.out, pluginsFile: tampered.pluginsFile }))
-      .rejects.toThrow("archive inventory mismatch");
+    const tamperedRes = runVerifyCli([`--dir=${tampered.out}`, `--plugins-file=${tampered.pluginsFile}`]);
+    expect(tamperedRes.status).toBe(1);
+    expect(tamperedRes.stderr).toContain("archive inventory mismatch");
 
     const nonExec = buildSyntheticAotFixture({ executableMode: 0o644 });
-    await expect(verifyAotArchive({ dir: nonExec.out, pluginsFile: nonExec.pluginsFile }))
-      .rejects.toThrow("openclaw binary is not executable");
+    const nonExecRes = runVerifyCli([`--dir=${nonExec.out}`, `--plugins-file=${nonExec.pluginsFile}`]);
+    expect(nonExecRes.status).toBe(1);
+    expect(nonExecRes.stderr).toContain("openclaw binary is not executable");
   });
 
   it("enforces zizmor and pinning invariants on .github/workflows/build-openclaw-aot.yml", () => {
