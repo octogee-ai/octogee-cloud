@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"path"
 	"regexp"
 	"sort"
@@ -28,6 +30,7 @@ const (
 	OpenShellStateSubdir                    = "openshell"
 	OpenShellContainerConfigDir             = "/etc/octogee/openshell"
 	OpenShellPolicyFilename                 = "policy.yaml"
+	OpenShellAppliedPolicyFilename          = "applied-policy.sha256"
 	OpenShellConfigFilename                 = "openclaw-sandbox.json"
 	OpenShellProvidersSubdir                = "providers"
 	OpenShellPolicyLabel                    = "ai.octogee.openshell-policy"
@@ -264,7 +267,10 @@ type MaterializedOpenShellState struct {
 	ConfigContainerPath      string
 	ProviderProfileHostPaths map[string]string
 	Fingerprint              string
+	PolicyFingerprint        string
 	Changed                  bool
+	PolicyChanged            bool
+	PolicyReloadNeeded       bool
 }
 
 type OpenShellEnvHygieneResult struct {
@@ -1052,12 +1058,14 @@ func OpenShellContainerEnv(cfg *GatewayVmOpenShellConfig) (map[string]string, er
 }
 
 type renderedOpenShellArtifacts struct {
-	policyYAML       string
-	managedPolicy    bool
-	policyPath       string
-	configJSON       string
-	providerProfiles map[string]string
-	fingerprint      string
+	policyYAML        string
+	managedPolicy     bool
+	policyPath        string
+	configJSON        string
+	providerProfiles  map[string]string
+	mountFingerprint  string
+	policyFingerprint string
+	fingerprint       string
 }
 
 func renderOpenShellArtifacts(cfg *GatewayVmOpenShellConfig) (renderedOpenShellArtifacts, error) {
@@ -1091,6 +1099,38 @@ func renderOpenShellArtifacts(cfg *GatewayVmOpenShellConfig) (renderedOpenShellA
 		profiles[profile.ID] = rendered
 	}
 
+	var landlockMode string
+	var readOnlyPaths, readWritePaths []string
+	if n.Policy != nil {
+		if n.Policy.LandlockMode != OpenShellHardRequirementLandlock {
+			landlockMode = n.Policy.LandlockMode
+		}
+		readOnlyPaths = n.Policy.ReadOnlyPaths
+		readWritePaths = n.Policy.ReadWritePaths
+	}
+	mountPayload := struct {
+		PolicyPath       string            `json:"policyPath"`
+		LandlockMode     string            `json:"landlockMode,omitempty"`
+		ReadOnlyPaths    []string          `json:"readOnlyPaths,omitempty"`
+		ReadWritePaths   []string          `json:"readWritePaths,omitempty"`
+		ConfigJSON       string            `json:"configJson"`
+		ProviderProfiles map[string]string `json:"providerProfiles,omitempty"`
+	}{
+		PolicyPath:       n.PolicyPath,
+		LandlockMode:     landlockMode,
+		ReadOnlyPaths:    readOnlyPaths,
+		ReadWritePaths:   readWritePaths,
+		ConfigJSON:       configJSON,
+		ProviderProfiles: profiles,
+	}
+	rawMount, err := marshalJSONNoEscape(mountPayload)
+	if err != nil {
+		return renderedOpenShellArtifacts{}, err
+	}
+	mountSum := sha256.Sum256(rawMount)
+
+	policySum := sha256.Sum256([]byte(policyYAML))
+
 	hashPayload := struct {
 		PolicyPath       string            `json:"policyPath"`
 		PolicyYAML       string            `json:"policyYaml,omitempty"`
@@ -1109,13 +1149,26 @@ func renderOpenShellArtifacts(cfg *GatewayVmOpenShellConfig) (renderedOpenShellA
 	sum := sha256.Sum256(rawHash)
 
 	return renderedOpenShellArtifacts{
-		policyYAML:       policyYAML,
-		managedPolicy:    n.ManagedPolicy,
-		policyPath:       n.PolicyPath,
-		configJSON:       configJSON,
-		providerProfiles: profiles,
-		fingerprint:      hex.EncodeToString(sum[:])[:16],
+		policyYAML:        policyYAML,
+		managedPolicy:     n.ManagedPolicy,
+		policyPath:        n.PolicyPath,
+		configJSON:        configJSON,
+		providerProfiles:  profiles,
+		mountFingerprint:  hex.EncodeToString(mountSum[:])[:16],
+		policyFingerprint: hex.EncodeToString(policySum[:])[:16],
+		fingerprint:       hex.EncodeToString(sum[:])[:16],
 	}, nil
+}
+
+// OpenShellContainerMountFingerprint hashes only container-level OpenShell
+// configuration (policyContainerPath, openclaw-sandbox.json, providerProfiles)
+// so changing policy.yaml rules alone does not recreate octogee-gateway.
+func OpenShellContainerMountFingerprint(cfg *GatewayVmOpenShellConfig) (string, error) {
+	artifacts, err := renderOpenShellArtifacts(cfg)
+	if err != nil {
+		return "", err
+	}
+	return artifacts.mountFingerprint, nil
 }
 
 func OpenShellPolicyFingerprint(cfg *GatewayVmOpenShellConfig) (string, error) {
@@ -1123,7 +1176,19 @@ func OpenShellPolicyFingerprint(cfg *GatewayVmOpenShellConfig) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return artifacts.fingerprint, nil
+	return artifacts.policyFingerprint, nil
+}
+
+type atomicRenamer interface {
+	Rename(oldPath, newPath string) error
+}
+
+func tempSuffixHex() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "tmp"
+	}
+	return hex.EncodeToString(b[:])
 }
 
 func writeRootReadableFileIfChanged(fs AgentFs, filePath, content string) (bool, error) {
@@ -1133,6 +1198,25 @@ func writeRootReadableFileIfChanged(fs AgentFs, filePath, content string) (bool,
 	}
 	if existing != nil && *existing == content {
 		return false, nil
+	}
+	if renamer, ok := fs.(atomicRenamer); ok {
+		tmpPath := filePath + ".tmp." + tempSuffixHex()
+		if err := fs.WriteFile(tmpPath, content, os.FileMode(0o644)); err != nil {
+			return false, err
+		}
+		if err := fs.Chown(tmpPath, 0, 0); err != nil {
+			_ = fs.Remove(tmpPath)
+			return false, err
+		}
+		if err := fs.Chmod(tmpPath, 0o644); err != nil {
+			_ = fs.Remove(tmpPath)
+			return false, err
+		}
+		if err := renamer.Rename(tmpPath, filePath); err != nil {
+			_ = fs.Remove(tmpPath)
+			return false, err
+		}
+		return true, nil
 	}
 	if err := fs.WriteFile(filePath, content, 0o644); err != nil {
 		return false, err
@@ -1170,6 +1254,7 @@ func MaterializeOpenShellState(fs AgentFs, stateRoot string, cfg *GatewayVmOpenS
 	}
 
 	changed := false
+	policyChanged := false
 	policyHostPath := ""
 	managedPolicyPath := dir + "/" + OpenShellPolicyFilename
 	if artifacts.managedPolicy {
@@ -1179,6 +1264,7 @@ func MaterializeOpenShellState(fs AgentFs, stateRoot string, cfg *GatewayVmOpenS
 			return nil, err
 		}
 		changed = changed || wrote
+		policyChanged = wrote
 	} else {
 		existingPolicy, err := fs.ReadFile(managedPolicyPath)
 		if err != nil {
@@ -1189,6 +1275,7 @@ func MaterializeOpenShellState(fs AgentFs, stateRoot string, cfg *GatewayVmOpenS
 				return nil, err
 			}
 			changed = true
+			policyChanged = true
 		}
 	}
 
@@ -1243,6 +1330,17 @@ func MaterializeOpenShellState(fs AgentFs, stateRoot string, cfg *GatewayVmOpenS
 		}
 	}
 
+	appliedMarkerPath := dir + "/" + OpenShellAppliedPolicyFilename
+	appliedRaw, err := fs.ReadFile(appliedMarkerPath)
+	if err != nil {
+		return nil, err
+	}
+	appliedFP := ""
+	if appliedRaw != nil {
+		appliedFP = strings.TrimSpace(*appliedRaw)
+	}
+	policyReloadNeeded := artifacts.managedPolicy && artifacts.policyFingerprint != "" && appliedFP != artifacts.policyFingerprint
+
 	return &MaterializedOpenShellState{
 		Dir:                      dir,
 		PolicyHostPath:           policyHostPath,
@@ -1251,7 +1349,10 @@ func MaterializeOpenShellState(fs AgentFs, stateRoot string, cfg *GatewayVmOpenS
 		ConfigContainerPath:      OpenShellContainerConfigDir + "/" + OpenShellConfigFilename,
 		ProviderProfileHostPaths: profileHostPaths,
 		Fingerprint:              artifacts.fingerprint,
+		PolicyFingerprint:        artifacts.policyFingerprint,
 		Changed:                  changed,
+		PolicyChanged:            policyChanged,
+		PolicyReloadNeeded:       policyReloadNeeded,
 	}, nil
 }
 

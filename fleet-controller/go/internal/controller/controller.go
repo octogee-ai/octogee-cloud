@@ -440,11 +440,25 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		return nil, err
 	}
 	var reviewProduct func(context.Context, string) (bool, error)
+	var reviewOpenShellProduct func(context.Context, string) (bool, error)
 	if k8sClient != nil {
 		reviewer := k8sauth.NewKubernetesTokenReviewer(k8sauth.KubernetesTokenReviewerOptions{
 			Audience: "octogee-builder-owner-rebuild",
 		})
 		reviewProduct = adminapi.NewBuilderOwnerProductReview(namespace, reviewer)
+
+		osAudience := strings.TrimSpace(env["OCTOGEE_BUILDER_OPENSHELL_SA_AUDIENCE"])
+		if osAudience == "" {
+			osAudience = adminapi.DefaultBuilderOwnerOpenShellAudience
+		}
+		osReviewer := k8sauth.NewKubernetesTokenReviewer(k8sauth.KubernetesTokenReviewerOptions{
+			Audience: osAudience,
+		})
+		reviewOpenShellProduct = adminapi.NewBuilderOwnerOpenShellReview(namespace, osAudience, osReviewer)
+	}
+	openShellDefaultImage := strings.TrimSpace(env["OCTOGEE_BUILDER_OPENSHELL_DEFAULT_IMAGE"])
+	if openShellDefaultImage == "" {
+		openShellDefaultImage = strings.TrimSpace(env["OCTOGEE_BUILDER_OPENSHELL_IMAGE"])
 	}
 
 	var diagBatch func(context.Context, []string) (map[string]kube.GatewayPodDiagnostics, error)
@@ -703,6 +717,8 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			ObserveGatewayPods:             k8sClient.ObserveGatewayPods,
 			ReadGatewayPodDiagnosticsBatch: diagBatch,
 			ReviewBuilderOwnerProduct:      reviewProduct,
+			ReviewBuilderOwnerOpenShell:    reviewOpenShellProduct,
+			OpenShellDefaultImage:          openShellDefaultImage,
 			ReadSizingKey:                  readSizingKey,
 			VerifyHome:                     deployments.verifyHome,
 			ProvisionGatewayAuthSecret: func(ctx context.Context, id, sa string) error {

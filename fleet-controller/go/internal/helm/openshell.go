@@ -2,6 +2,8 @@ package helm
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +11,9 @@ import (
 	"net/netip"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
+	"time"
 )
 
 const (
@@ -23,6 +27,8 @@ const (
 	OpenShellDefaultTimeoutSeconds          = 180
 	OpenShellMaxTimeoutSeconds              = 2147000
 	OpenShellHardRequirementLandlock        = "hard_requirement"
+	OpenShellApprovalModeRestricted         = "restricted"
+	OpenShellApprovalModeAlwaysAllow        = "always-allow"
 )
 
 var (
@@ -77,15 +83,71 @@ var (
 		"ro":   true,
 		"none": true,
 	}
+	openshellAllowedApprovalModes = map[string]bool{
+		OpenShellApprovalModeRestricted:  true,
+		OpenShellApprovalModeAlwaysAllow: true,
+	}
+	openshellAllowedApprovedRuleScopes = map[string]bool{
+		"session": true,
+		"gateway": true,
+	}
+	openshellAllowedBinaryPrefixes = []string{
+		"/usr/local/bin/",
+		"/usr/bin/",
+		"/bin/",
+		"/usr/local/go/bin/",
+	}
+	openshellForbiddenShellBinaries = map[string]bool{
+		"sh":      true,
+		"bash":    true,
+		"dash":    true,
+		"zsh":     true,
+		"ksh":     true,
+		"ash":     true,
+		"csh":     true,
+		"tcsh":    true,
+		"fish":    true,
+		"busybox": true,
+		"env":     true,
+		"nohup":   true,
+		"nice":    true,
+		"stdbuf":  true,
+		"timeout": true,
+		"xargs":   true,
+		"find":    true,
+		"su":      true,
+		"sudo":    true,
+		"chroot":  true,
+		"setsid":  true,
+		"script":  true,
+		"expect":  true,
+	}
 
 	openshellIPv4LinkLocalPrefix = netip.MustParsePrefix("169.254.0.0/16")
 	openshellIPv6LinkLocalPrefix = netip.MustParsePrefix("fe80::/10")
+	openshellPrivateIPPrefixes   = []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("::1/128"),
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("::/128"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("fc00::/7"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+		netip.MustParsePrefix("ff00::/8"),
+	}
 
 	openshellForbiddenMetadataHosts = map[string]bool{
 		"metadata":                 true,
 		"metadata.goog":            true,
 		"metadata.google.internal": true,
 	}
+	openshellRuleKeySanitizeRe = regexp.MustCompile(`[^a-z0-9_]+`)
+	openshellRuleKeyPrefixMax  = 32
 
 	openshellForbiddenHostPathPrefixes = []string{
 		"/var/run/secrets",
@@ -144,8 +206,26 @@ type OpenShellProviderProfile struct {
 	Binaries       []string            `json:"binaries"`
 }
 
+// OpenShellApprovedRule represents an owner-approved (or YOLO auto-approved)
+// outbound egress rule enforced through OpenShell policy.networkPolicies.
+type OpenShellApprovedRule struct {
+	ID           string   `json:"id"`
+	Scope        string   `json:"scope"`
+	Host         string   `json:"host"`
+	Port         int      `json:"port"`
+	Protocol     string   `json:"protocol,omitempty"`
+	Methods      []string `json:"methods"`
+	Path         string   `json:"path"`
+	Binaries     []string `json:"binaries"`
+	ExpiresAtMs  int64    `json:"expiresAtMs,omitempty"`
+	ApprovedAtMs int64    `json:"approvedAtMs,omitempty"`
+}
+
 // OpenShellConfig mirrors vm-gateway-agent's GatewayVmOpenShellConfig JSON wire schema.
 type OpenShellConfig struct {
+	Enabled                 *bool                      `json:"enabled,omitempty"`
+	ApprovalMode            string                     `json:"approvalMode,omitempty"`
+	ApprovedRules           []OpenShellApprovedRule    `json:"approvedRules,omitempty"`
 	Backend                 string                     `json:"backend"`
 	Image                   string                     `json:"image"`
 	Workspace               string                     `json:"workspace,omitempty"`
@@ -619,11 +699,266 @@ func normalizeOpenShellProviderProfiles(profiles []OpenShellProviderProfile) ([]
 	return out, nil
 }
 
+// SanitizeOpenShellRuleKey converts an approval or rule identifier into a
+// deterministic, collision-resistant OpenShell network_policies map key
+// prefixed with "approved_".
+func SanitizeOpenShellRuleKey(id string) string {
+	trimmed := strings.TrimSpace(id)
+	sanitized := openshellRuleKeySanitizeRe.ReplaceAllString(strings.ToLower(trimmed), "_")
+	sanitized = strings.Trim(sanitized, "_")
+	if len(sanitized) > openshellRuleKeyPrefixMax {
+		sanitized = strings.TrimRight(sanitized[:openshellRuleKeyPrefixMax], "_")
+	}
+	if sanitized == "" {
+		sanitized = "rule"
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return "approved_" + sanitized + "_" + hex.EncodeToString(sum[:])[:10]
+}
+
+// SameOpenShellApprovedRuleSpec reports whether two approved rules match on
+// their effective egress policy specification (ignoring ID and timestamps).
+func SameOpenShellApprovedRuleSpec(a, b OpenShellApprovedRule) bool {
+	if a.Scope != b.Scope ||
+		a.Host != b.Host ||
+		a.Port != b.Port ||
+		a.Protocol != b.Protocol ||
+		a.Path != b.Path {
+		return false
+	}
+	if len(a.Methods) != len(b.Methods) || len(a.Binaries) != len(b.Binaries) {
+		return false
+	}
+	am := append([]string(nil), a.Methods...)
+	bm := append([]string(nil), b.Methods...)
+	sort.Strings(am)
+	sort.Strings(bm)
+	for i := range am {
+		if am[i] != bm[i] {
+			return false
+		}
+	}
+	ab := append([]string(nil), a.Binaries...)
+	bb := append([]string(nil), b.Binaries...)
+	sort.Strings(ab)
+	sort.Strings(bb)
+	for i := range ab {
+		if ab[i] != bb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func validateOpenShellApprovedRuleHost(host string) (string, error) {
+	checked, err := validateOpenShellHost(host, "approved rule")
+	if err != nil {
+		return "", err
+	}
+	lower := strings.TrimSuffix(strings.ToLower(checked), ".")
+	if lower == "localhost" ||
+		strings.HasSuffix(lower, ".localhost") ||
+		lower == "host.openshell.internal" ||
+		strings.HasSuffix(lower, ".internal") {
+		return "", fmt.Errorf("approvalBypassDenied: forbidden approved rule host %q: internal and loopback hosts are denied", host)
+	}
+	if addr, err := netip.ParseAddr(lower); err == nil {
+		unmapped := addr.Unmap()
+		if unmapped.IsLoopback() || unmapped.IsUnspecified() {
+			return "", fmt.Errorf("approvalBypassDenied: forbidden approved rule IP %q: loopback and unspecified addresses are denied", host)
+		}
+		for _, prefix := range openshellPrivateIPPrefixes {
+			if prefix.Contains(unmapped) {
+				return "", fmt.Errorf("approvalBypassDenied: forbidden approved rule IP %q: overlaps restricted CIDR %s", host, prefix.String())
+			}
+		}
+	}
+	return checked, nil
+}
+
+func validateOpenShellApprovedRuleBinaries(binaries []string) ([]string, error) {
+	if len(binaries) == 0 {
+		return nil, errors.New("approvalBypassDenied: approved rule must declare at least one binary path")
+	}
+	seen := make(map[string]bool, len(binaries))
+	out := make([]string, 0, len(binaries))
+	for _, raw := range binaries {
+		checked, err := openshellAssertAbsolutePath(raw, "approved rule binary")
+		if err != nil {
+			return nil, fmt.Errorf("approvalBypassDenied: %w", err)
+		}
+		if openshellHasWhitespace(checked) || strings.ContainsAny(checked, "[]{},#\"'") {
+			return nil, fmt.Errorf("approvalBypassDenied: invalid binary path %q", raw)
+		}
+		cleaned := path.Clean(checked)
+		if cleaned != checked {
+			return nil, fmt.Errorf("approvalBypassDenied: binary path %q must be clean without redundant segments", raw)
+		}
+		allowedPrefix := ""
+		for _, prefix := range openshellAllowedBinaryPrefixes {
+			if strings.HasPrefix(cleaned, prefix) && len(cleaned) > len(prefix) {
+				allowedPrefix = prefix
+				break
+			}
+		}
+		if allowedPrefix == "" {
+			return nil, fmt.Errorf("approvalBypassDenied: binary %q must be under /usr/local/bin/, /usr/bin/, /bin/, or /usr/local/go/bin/", raw)
+		}
+		rest := strings.TrimPrefix(cleaned, allowedPrefix)
+		if strings.Contains(rest, "/") {
+			return nil, fmt.Errorf("approvalBypassDenied: binary %q must reference a direct executable name", raw)
+		}
+		if openshellForbiddenShellBinaries[strings.ToLower(rest)] {
+			return nil, fmt.Errorf("approvalBypassDenied: shell or generic launcher binary %q is not allowed in egress rules", raw)
+		}
+		if !seen[cleaned] {
+			seen[cleaned] = true
+			out = append(out, cleaned)
+		}
+	}
+	return out, nil
+}
+
+// ValidateOpenShellApprovedRule enforces the non-overridable Hard Ceiling (PT-8)
+// on an approved outbound egress rule.
+func ValidateOpenShellApprovedRule(rule OpenShellApprovedRule) (OpenShellApprovedRule, error) {
+	id, err := openshellAssertSingleLineText(rule.ID, "approved rule id")
+	if err != nil {
+		return OpenShellApprovedRule{}, err
+	}
+	scope := strings.TrimSpace(rule.Scope)
+	if !openshellAllowedApprovedRuleScopes[scope] {
+		return OpenShellApprovedRule{}, fmt.Errorf("unsupported approved rule scope %q (expected session or gateway)", rule.Scope)
+	}
+	if scope == "session" && rule.ExpiresAtMs <= 0 {
+		return OpenShellApprovedRule{}, errors.New("session-scoped approved rule requires expiresAtMs > 0")
+	}
+	if scope == "gateway" && rule.ExpiresAtMs != 0 {
+		return OpenShellApprovedRule{}, errors.New("gateway-scoped approved rule must have expiresAtMs == 0")
+	}
+	host, err := validateOpenShellApprovedRuleHost(rule.Host)
+	if err != nil {
+		return OpenShellApprovedRule{}, err
+	}
+	if err := validateOpenShellPort(rule.Port, "approved rule"); err != nil {
+		return OpenShellApprovedRule{}, err
+	}
+	protocol := strings.TrimSpace(rule.Protocol)
+	if protocol == "" {
+		protocol = "rest"
+	}
+	if !openshellAllowedProtocols[protocol] {
+		return OpenShellApprovedRule{}, fmt.Errorf("unsupported approved rule protocol %q", rule.Protocol)
+	}
+	if len(rule.Methods) == 0 {
+		return OpenShellApprovedRule{}, errors.New("approved rule must declare at least one HTTP method")
+	}
+	seenMethods := make(map[string]bool, len(rule.Methods))
+	methods := make([]string, 0, len(rule.Methods))
+	for _, rawMethod := range rule.Methods {
+		method := strings.ToUpper(strings.TrimSpace(rawMethod))
+		if !openshellAllowedHTTPMethods[method] {
+			return OpenShellApprovedRule{}, fmt.Errorf("unsupported approved rule HTTP method %q", rawMethod)
+		}
+		if !seenMethods[method] {
+			seenMethods[method] = true
+			methods = append(methods, method)
+		}
+	}
+	rulePath := strings.TrimSpace(rule.Path)
+	if rulePath == "" || !strings.HasPrefix(rulePath, "/") || strings.ContainsAny(rulePath, "\r\n\x00\"'") {
+		return OpenShellApprovedRule{}, fmt.Errorf("invalid approved rule path %q", rule.Path)
+	}
+	binaries, err := validateOpenShellApprovedRuleBinaries(rule.Binaries)
+	if err != nil {
+		return OpenShellApprovedRule{}, err
+	}
+	return OpenShellApprovedRule{
+		ID:           id,
+		Scope:        scope,
+		Host:         host,
+		Port:         rule.Port,
+		Protocol:     protocol,
+		Methods:      methods,
+		Path:         rulePath,
+		Binaries:     binaries,
+		ExpiresAtMs:  rule.ExpiresAtMs,
+		ApprovedAtMs: rule.ApprovedAtMs,
+	}, nil
+}
+
+func mergeApprovedRulesIntoPolicy(policy *OpenShellPolicyConfig, approved []OpenShellApprovedRule) *OpenShellPolicyConfig {
+	if len(approved) == 0 {
+		return policy
+	}
+	out := &OpenShellPolicyConfig{}
+	seenKeys := make(map[string]bool)
+	if policy != nil {
+		out.LandlockMode = policy.LandlockMode
+		if len(policy.ReadOnlyPaths) > 0 {
+			out.ReadOnlyPaths = append([]string(nil), policy.ReadOnlyPaths...)
+		}
+		if len(policy.ReadWritePaths) > 0 {
+			out.ReadWritePaths = append([]string(nil), policy.ReadWritePaths...)
+		}
+		for _, np := range policy.NetworkPolicies {
+			seenKeys[np.Key] = true
+			out.NetworkPolicies = append(out.NetworkPolicies, np)
+		}
+	}
+	converted := make([]OpenShellNetworkPolicy, 0, len(approved))
+	for _, rule := range approved {
+		key := SanitizeOpenShellRuleKey(rule.ID)
+		if seenKeys[key] {
+			continue
+		}
+		seenKeys[key] = true
+		httpRules := make([]OpenShellHTTPRule, 0, len(rule.Methods))
+		for _, method := range rule.Methods {
+			httpRules = append(httpRules, OpenShellHTTPRule{Method: method, Path: rule.Path})
+		}
+		protocol := rule.Protocol
+		if protocol == "" {
+			protocol = "rest"
+		}
+		converted = append(converted, OpenShellNetworkPolicy{
+			Key:      key,
+			Name:     "Approved " + rule.Host,
+			Host:     rule.Host,
+			Port:     rule.Port,
+			Protocol: protocol,
+			Rules:    httpRules,
+			Binaries: append([]string(nil), rule.Binaries...),
+		})
+	}
+	sort.Slice(converted, func(i, j int) bool {
+		return converted[i].Key < converted[j].Key
+	})
+	out.NetworkPolicies = append(out.NetworkPolicies, converted...)
+	return out
+}
+
 // NormalizeOpenShellConfig validates and returns a normalized copy of cfg
 // conforming to vm-gateway-agent's GatewayVmOpenShellConfig wire contract.
 func NormalizeOpenShellConfig(cfg *OpenShellConfig) (*OpenShellConfig, error) {
+	return NormalizeOpenShellConfigAt(cfg, time.Now().UnixMilli())
+}
+
+// NormalizeOpenShellConfigAt validates cfg, prunes expired session-scoped
+// ApprovedRules relative to nowMs, and merges active ApprovedRules into
+// Policy.NetworkPolicies when inline policy mode is active.
+func NormalizeOpenShellConfigAt(cfg *OpenShellConfig, nowMs int64) (*OpenShellConfig, error) {
 	if cfg == nil {
 		return nil, errors.New("openshell config is nil")
+	}
+	var enabled *bool
+	if cfg.Enabled != nil {
+		v := *cfg.Enabled
+		enabled = &v
+	}
+	approvalMode := strings.TrimSpace(cfg.ApprovalMode)
+	if approvalMode != "" && !openshellAllowedApprovalModes[approvalMode] {
+		return nil, fmt.Errorf("unsupported openshell approvalMode %q", cfg.ApprovalMode)
 	}
 	backend := strings.TrimSpace(cfg.Backend)
 	if backend == "" {
@@ -693,6 +1028,28 @@ func NormalizeOpenShellConfig(cfg *OpenShellConfig) (*OpenShellConfig, error) {
 		return nil, err
 	}
 
+	var activeRules []OpenShellApprovedRule
+	if len(cfg.ApprovedRules) > 0 {
+		seenByID := make(map[string]OpenShellApprovedRule, len(cfg.ApprovedRules))
+		for _, rawRule := range cfg.ApprovedRules {
+			if rawRule.Scope == "session" && rawRule.ExpiresAtMs > 0 && rawRule.ExpiresAtMs <= nowMs {
+				continue
+			}
+			checked, err := ValidateOpenShellApprovedRule(rawRule)
+			if err != nil {
+				return nil, err
+			}
+			if prev, exists := seenByID[checked.ID]; exists {
+				if !SameOpenShellApprovedRuleSpec(prev, checked) {
+					return nil, fmt.Errorf("duplicate approved rule id %q with conflicting specification", checked.ID)
+				}
+				continue
+			}
+			seenByID[checked.ID] = checked
+			activeRules = append(activeRules, checked)
+		}
+	}
+
 	policyPath := strings.TrimSpace(cfg.PolicyPath)
 	var normalizedPolicy *OpenShellPolicyConfig
 	if policyPath != "" {
@@ -709,6 +1066,9 @@ func NormalizeOpenShellConfig(cfg *OpenShellConfig) (*OpenShellConfig, error) {
 			return nil, err
 		}
 	}
+	if policyPath == "" && len(activeRules) > 0 {
+		normalizedPolicy = mergeApprovedRulesIntoPolicy(normalizedPolicy, activeRules)
+	}
 
 	profiles, err := normalizeOpenShellProviderProfiles(cfg.ProviderProfiles)
 	if err != nil {
@@ -716,6 +1076,9 @@ func NormalizeOpenShellConfig(cfg *OpenShellConfig) (*OpenShellConfig, error) {
 	}
 
 	return &OpenShellConfig{
+		Enabled:                 enabled,
+		ApprovalMode:            approvalMode,
+		ApprovedRules:           activeRules,
 		Backend:                 backend,
 		Image:                   img,
 		Workspace:               workspace,

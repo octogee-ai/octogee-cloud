@@ -575,7 +575,7 @@ func TestPlanBundleWithOpenShell(t *testing.T) {
 			}
 		}
 
-		// Policy edit changes gateway SpecVersion without touching gateway-edge
+		// Policy-only edit keeps both gateway and gateway-edge SpecVersions stable for zero-restart hot-reload
 		b2 := openshellBundleFixture()
 		b2.OpenShell.Policy.NetworkPolicies[0].Rules = append(
 			b2.OpenShell.Policy.NetworkPolicies[0].Rules,
@@ -585,8 +585,8 @@ func TestPlanBundleWithOpenShell(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if SpecVersion(plan.Services[0]) == SpecVersion(plan2.Services[0]) {
-			t.Fatal("expected gateway SpecVersion to change when OpenShell policy changes")
+		if SpecVersion(plan.Services[0]) != SpecVersion(plan2.Services[0]) {
+			t.Fatal("expected gateway SpecVersion to remain stable when only OpenShell policy rules change")
 		}
 		if SpecVersion(plan.Services[1]) != SpecVersion(plan2.Services[1]) {
 			t.Fatal("expected gateway-edge SpecVersion to remain stable when OpenShell policy changes")
@@ -762,6 +762,7 @@ func TestAgentConvergeOnceWithOpenShell(t *testing.T) {
 		h.docker.mu.Unlock()
 		replacedGateway := false
 		replacedEdge := false
+		execReload := false
 		for _, entry := range updateLog {
 			if entry == "POST /containers/octogee-gateway/start" {
 				replacedGateway = true
@@ -769,9 +770,12 @@ func TestAgentConvergeOnceWithOpenShell(t *testing.T) {
 			if entry == "POST /containers/octogee-gateway-edge/start" {
 				replacedEdge = true
 			}
+			if entry == "POST /containers/octogee-gateway/exec" {
+				execReload = true
+			}
 		}
-		if !replacedGateway || replacedEdge {
-			t.Fatalf("expected targeted gateway replacement only, log=%v", updateLog)
+		if replacedGateway || replacedEdge || !execReload {
+			t.Fatalf("expected zero-restart exec hot-reload without replacing containers, log=%v", updateLog)
 		}
 	})
 

@@ -56,6 +56,10 @@ gatewayValues: {}
 # Optional, one disposable gateway per class. No secrets. See docs/openshell.md.
 openShellCanary: {}
 
+# Optional digest-pinned default sandbox image for owner-initiated per-gateway
+# Builder OpenShell opt-in (keeps OpenShell disabled by default unless an owner opts in).
+builderOpenShell: {}
+
 # Optional persistent Shared OpenShell workspace erasure config (independent of
 # openShellCanary.shared so cleanup continues after a canary rollback).
 openShellCleanup: {}

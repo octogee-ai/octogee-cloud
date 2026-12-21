@@ -69,6 +69,10 @@ func (osAgentFs) Chmod(path string, mode os.FileMode) error {
 	return os.Chmod(path, mode)
 }
 
+func (osAgentFs) Rename(oldPath, newPath string) error {
+	return os.Rename(oldPath, newPath)
+}
+
 func (osAgentFs) DiskUsage(path string) (GatewayVmDiskSample, error) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(path, &st); err != nil {

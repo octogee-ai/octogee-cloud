@@ -329,7 +329,12 @@ func RenderRuntimeBundle(ctx context.Context, in RuntimeBundleInput, rendered st
 		if existing := strings.TrimSpace(gatewayEnv["OCTOGEE_SANDBOX_BACKEND"]); existing != "" && existing != OpenShellBackend {
 			return nil, fmt.Errorf("conflicting OCTOGEE_SANDBOX_BACKEND %q with openshell runtime bundle config", existing)
 		}
-		openshellCfg, err := NormalizeOpenShellConfig(in.OpenShell)
+		var openshellCfg *OpenShellConfig
+		if in.RenderedAt > 0 {
+			openshellCfg, err = NormalizeOpenShellConfigAt(in.OpenShell, in.RenderedAt)
+		} else {
+			openshellCfg, err = NormalizeOpenShellConfig(in.OpenShell)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -347,6 +352,27 @@ func RenderRuntimeBundle(ctx context.Context, in RuntimeBundleInput, rendered st
 	// gateway label is required for the broker to accept ready reports.
 	// Omit render time so reconciliation never causes a restart by itself.
 	stamp := CanonicalFingerprint(normalized)
+	bootStamp := stamp
+	if osMap, ok := normalized["openshell"].(map[string]any); ok {
+		bootInput := maps.Clone(normalized)
+		bootOS := maps.Clone(osMap)
+		if polMap, okPol := bootOS["policy"].(map[string]any); okPol {
+			bootPol := maps.Clone(polMap)
+			delete(bootPol, "networkPolicies")
+			if bootPol["landlockMode"] == OpenShellHardRequirementLandlock {
+				delete(bootPol, "landlockMode")
+			}
+			if len(bootPol) == 0 {
+				delete(bootOS, "policy")
+			} else {
+				bootOS["policy"] = bootPol
+			}
+		}
+		delete(bootOS, "approvedRules")
+		delete(bootOS, "approvalMode")
+		bootInput["openshell"] = bootOS
+		bootStamp = CanonicalFingerprint(bootInput)
+	}
 	var version string
 	if in.Serving {
 		// A legacy active guest has no stamp and TypeScript used a different
@@ -361,7 +387,7 @@ func RenderRuntimeBundle(ctx context.Context, in RuntimeBundleInput, rendered st
 	}
 	if version == "" {
 		gateway := normalized["containers"].([]any)[gatewayIndex].(map[string]any)
-		gateway["env"].(map[string]any)[bootFingerprintEnv] = stamp
+		gateway["env"].(map[string]any)[bootFingerprintEnv] = bootStamp
 		version = CanonicalFingerprint(normalized)[:16]
 	}
 	normalized["version"] = version

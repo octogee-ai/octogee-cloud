@@ -431,18 +431,18 @@ func EnsureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 	return nil
 }
 
-func EnsureOpenShellState(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) error {
+func EnsureOpenShellState(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) (*MaterializedOpenShellState, error) {
 	if bundle == nil || bundle.OpenShell == nil {
-		return nil
+		return nil, nil
 	}
 	res, err := MaterializeOpenShellState(deps.Fs, deps.StateRoot, bundle.OpenShell)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if res.Changed {
 		deps.Log(fmt.Sprintf("[vm-agent] materialized OpenShell sandbox config in %s (policy=%s, fingerprint=%s)", res.Dir, res.PolicyContainerPath, res.Fingerprint))
 	}
-	return nil
+	return res, nil
 }
 
 func ProbeHostDesktopAuth(ctx context.Context, deps *VmAgentDeps) (bool, error) {
@@ -1553,8 +1553,17 @@ func ConvergeOnce(
 	if err := releaseHomeWriterHold(ctx, deps, bundle, running); err != nil {
 		return state, err
 	}
-	if err := EnsureOpenShellState(deps, bundle); err != nil {
+	openShellState, err := EnsureOpenShellState(deps, bundle)
+	if err != nil {
 		return state, err
+	}
+	reloaded := false
+	if openShellState != nil && openShellState.PolicyReloadNeeded && bundle.OpenShell != nil {
+		if err := HotReloadOpenShellPolicies(ctx, deps, bundle.OpenShell.Workspace, openShellState.PolicyFingerprint); err != nil {
+			deps.Log(fmt.Sprintf("[vm-gateway-agent] openshell policy hot-reload retry pending: %s", err.Error()))
+		} else {
+			reloaded = true
+		}
 	}
 	desktopAuth, err := hostDesktopAuth(ctx, deps, next)
 	if err != nil {
@@ -1590,6 +1599,11 @@ func ConvergeOnce(
 	}
 	if err := applyDecision(ctx, deps, bundle, plan, decision, running, identity.InstanceID); err != nil {
 		return state, err
+	}
+	if !reloaded && openShellState != nil && openShellState.PolicyReloadNeeded && bundle.OpenShell != nil {
+		if err := HotReloadOpenShellPolicies(ctx, deps, bundle.OpenShell.Workspace, openShellState.PolicyFingerprint); err != nil {
+			deps.Log(fmt.Sprintf("[vm-gateway-agent] openshell policy hot-reload retry pending: %s", err.Error()))
+		}
 	}
 	if err := WithdrawOpenShellState(ctx, deps, bundle); err != nil {
 		deps.Log(fmt.Sprintf("[vm-gateway-agent] openshell withdrawal warning: %s", err.Error()))

@@ -561,6 +561,7 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
       "sessions_create",
       "sessions_search",
       "session_project",
+      "octogee_openshell_egress_request",
     ]);
     expect(out.tools.allow).toEqual(SHARED_COACH_ALLOWED_TOOLS);
     expect(out.tools.alsoAllow).toBeUndefined();

@@ -49,6 +49,8 @@ type ServerDeps struct {
 	ProvisionGatewayAuthSecret     func(ctx context.Context, gatewayID, gatewayServiceAccount string) error
 	ReadGatewayPodDiagnosticsBatch func(ctx context.Context, gatewayIDs []string) (map[string]kube.GatewayPodDiagnostics, error)
 	ReviewBuilderOwnerProduct      func(ctx context.Context, token string) (bool, error)
+	ReviewBuilderOwnerOpenShell    func(ctx context.Context, token string) (bool, error)
+	OpenShellDefaultImage          string
 	ProvisioningClient             UserProvisioningClient
 	LogsSource                     LogEntriesSource
 	CreateUserAccount              func(ctx context.Context, uid, name, email string) error
@@ -122,6 +124,26 @@ func NewServer(deps ServerDeps) *Server {
 		uidLim := NewRateLimiter(30, time.Minute, deps.Now)
 		mw := NewRequireBuilderOwnerRebuild(deps.Identity, deps.ReviewBuilderOwnerProduct, ipLim, uidLim, deps.Log)
 		rootMux.Handle("/internal/builder-owner-rebuild/", http.StripPrefix("/internal/builder-owner-rebuild", mw(DryRunAdmitMiddleware(withLoopWakeup(deps.WakeLoop, ownerMux)))))
+	}
+
+	if deps.ReviewBuilderOwnerOpenShell != nil {
+		osOwnerMux := http.NewServeMux()
+		osOwnerMux.HandleFunc("GET /status", handleOwnerOpenShellStatus(&deps))
+		osOwnerMux.HandleFunc("PUT /config", handleOwnerOpenShellConfigPut(&deps))
+		osOwnerMux.HandleFunc("POST /rules", handleOwnerOpenShellRulesPost(&deps))
+
+		osServiceMux := http.NewServeMux()
+		osServiceMux.HandleFunc("POST /agent-auto-apply", handleAgentOpenShellAutoApply(&deps))
+
+		osIPLim := NewRateLimiter(300, time.Minute, deps.Now)
+		osUIDLim := NewRateLimiter(60, time.Minute, deps.Now)
+		ownerMW := NewRequireBuilderOwnerOpenShell(deps.Identity, deps.ReviewBuilderOwnerOpenShell, osIPLim, osUIDLim, deps.Log)
+		serviceMW := NewRequireBuilderOwnerOpenShellService(deps.ReviewBuilderOwnerOpenShell, osIPLim, deps.Log)
+
+		osRootMux := http.NewServeMux()
+		osRootMux.Handle("POST /agent-auto-apply", serviceMW(DryRunAdmitMiddleware(withLoopWakeup(deps.WakeLoop, osServiceMux))))
+		osRootMux.Handle("/", ownerMW(DryRunAdmitMiddleware(withLoopWakeup(deps.WakeLoop, osOwnerMux))))
+		rootMux.Handle("/internal/builder-owner-openshell/", http.StripPrefix("/internal/builder-owner-openshell", osRootMux))
 	}
 
 	adminMux := http.NewServeMux()
@@ -320,6 +342,9 @@ func loopsForWritePath(path string) []string {
 		strings.HasSuffix(path, "/activation-lease/fail-and-park"),
 		strings.HasSuffix(path, "/vm/replace"),
 		strings.HasSuffix(path, "/vm/archive"),
+		path == "/config",
+		path == "/rules",
+		path == "/agent-auto-apply",
 		path == "/gateways",
 		strings.HasPrefix(path, "/gateways/"),
 		path == "/shared-gateways":
