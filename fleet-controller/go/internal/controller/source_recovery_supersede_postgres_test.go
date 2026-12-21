@@ -1,9 +1,14 @@
 package controller
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +22,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/sourcerecovery"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
@@ -27,6 +33,7 @@ type crashableSharedWorkload struct {
 	gw, podUID                     string
 	images                         recoveryMap
 	rsImages, depImages, podImages recoveryMap
+	statusImages                   recoveryMap
 	paused                         bool
 	crashLooping                   bool
 	podNotReady                    bool
@@ -65,13 +72,16 @@ func (w *crashableSharedWorkload) Request(_ context.Context, req kube.HTTPReques
 			"containers": containers,
 		}
 	}
-	podImages := w.podImages
-	if podImages == nil {
-		podImages = w.images
+	statusImages := w.statusImages
+	if statusImages == nil {
+		statusImages = w.podImages
+	}
+	if statusImages == nil {
+		statusImages = w.images
 	}
 	statuses := []any{}
 	for _, name := range []string{"gateway", "gateway-edge"} {
-		imageID := textField(podImages, name)
+		imageID := textField(statusImages, name)
 		if w.missingImageID && name == "gateway" {
 			imageID = ""
 		}
@@ -587,4 +597,284 @@ func TestPostgresSourceRecoveryTimeoutEdgeCases(t *testing.T) {
 			t.Fatalf("expected fence to move to %s, got %v", successor, curRoot.RuntimeRestartFence["attemptId"])
 		}
 	})
+}
+
+type fixtureReleaseSpec struct {
+	sourceSHA, openclawSHA, gwDigest, edgeDigest string
+}
+
+func multiReleaseRegistry(t *testing.T, specs []fixtureReleaseSpec) *registryAuthority {
+	t.Helper()
+	repo := "us-central1-docker.pkg.dev/test/repo"
+	type entry struct {
+		layer, manifest []byte
+		manifestDigest  string
+	}
+	bySHA := map[string]entry{}
+	byManifest := map[string][]byte{}
+	byBlob := map[string][]byte{}
+	for _, s := range specs {
+		payload, _ := json.Marshal(map[string]any{
+			"sourceSha":         s.sourceSHA,
+			"repository":        repo,
+			"openclawVersion":   "2026.12.13",
+			"openclawSourceSha": s.openclawSHA,
+			"surfaces": map[string]any{
+				"gateway": map[string]string{
+					"octogee-gateway":         s.gwDigest,
+					"gateway-edge":            s.edgeDigest,
+					"octogee-gateway-builder": "sha256:" + strings.Repeat("d", 64),
+				},
+				"platform": map[string]string{},
+			},
+		})
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		if err := tw.WriteHeader(&tar.Header{Name: "release-digest-manifest.json", Size: int64(len(payload)), Mode: 0o600}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = tw.Write(payload)
+		_ = tw.Close()
+		_ = gz.Close()
+		layer := buf.Bytes()
+		ld := contentDigest(layer)
+		manifest, _ := json.Marshal(map[string]any{"layers": []map[string]string{{"digest": ld}}})
+		md := contentDigest(manifest)
+		bySHA[s.sourceSHA] = entry{layer: layer, manifest: manifest, manifestDigest: md}
+		byManifest[md] = manifest
+		byBlob[ld] = layer
+	}
+	rt := registryTransport(func(r *http.Request) (*http.Response, error) {
+		var data []byte
+		switch {
+		case strings.Contains(r.URL.Path, "/tags/"):
+			sha := r.URL.Path[strings.LastIndex(r.URL.Path, "/tags/")+len("/tags/"):]
+			e, ok := bySHA[sha]
+			if !ok {
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			}
+			data = []byte(`{"version":"repo/versions/` + e.manifestDigest + `"}`)
+		case strings.Contains(r.URL.Path, "/manifests/"):
+			md := r.URL.Path[strings.LastIndex(r.URL.Path, "/manifests/")+len("/manifests/"):]
+			var ok bool
+			if data, ok = byManifest[md]; !ok {
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			}
+		case strings.Contains(r.URL.Path, "/blobs/"):
+			ld := r.URL.Path[strings.LastIndex(r.URL.Path, "/blobs/")+len("/blobs/"):]
+			var ok bool
+			if data, ok = byBlob[ld]; !ok {
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			}
+		default:
+			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(data))}, nil
+	})
+	return &registryAuthority{
+		cfg:    registryConfig{ProjectID: "test", Location: "us-central1", Repository: "repo"},
+		tokens: compute.StaticTokenProvider{Token: "fixture"},
+		client: &http.Client{Transport: rt},
+	}
+}
+
+func TestPostgresSourceRecoverySupersedeHealthyOpenClawBuildAndImagePull(t *testing.T) {
+	f := newSourceRecoveryFixture(t, "go_fleet_src_healthy")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	oldSHA := strings.Repeat("8", 40)
+	oldOC := strings.Repeat("1", 40)
+	newSHA := strings.Repeat("6", 40)
+	healthyOC := strings.Repeat("4", 40)
+	otherSHA := strings.Repeat("7", 40)
+	otherOC := strings.Repeat("5", 40)
+
+	registry := multiReleaseRegistry(t, []fixtureReleaseSpec{
+		{sourceSHA: oldSHA, openclawSHA: oldOC, gwDigest: "sha256:" + strings.Repeat("b", 64), edgeDigest: "sha256:" + strings.Repeat("c", 64)},
+		{sourceSHA: newSHA, openclawSHA: healthyOC, gwDigest: "sha256:" + strings.Repeat("e", 64), edgeDigest: "sha256:" + strings.Repeat("f", 64)},
+		{sourceSHA: otherSHA, openclawSHA: otherOC, gwDigest: "sha256:" + strings.Repeat("2", 64), edgeDigest: "sha256:" + strings.Repeat("3", 64)},
+	})
+	f.registry = registry
+	f.d.registry = registry
+	f.d.env = map[string]string{"BUILD_SHA": newSHA}
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: f.db, InternalServiceKey: "fixture", ReleaseAuthority: registry, Now: f.now}).Handler()
+	call := func(body string) (int, recoveryMap) {
+		req := httptest.NewRequest("POST", "/api/admin/gateways/"+f.gw+"/recover-source", strings.NewReader(body))
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var out recoveryMap
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+
+	// Start predecessor on oldSHA/oldOC with BUILD_SHA pointing at oldSHA temporarily.
+	f.d.env = map[string]string{"BUILD_SHA": oldSHA}
+	code, out := call(`{"sourceSha":"` + oldSHA + `"}`)
+	if code != 202 {
+		t.Fatalf("initial recover-source: %d %v", code, out)
+	}
+	prior := textField(out, "operationId")
+	f.pinAndInstall(t, prior)
+
+	// Record failed pre-completion doctor (len==3) on CrashLoopBackOff pod after 20m timeout.
+	doctorStarted := *f.clock
+	f.doctorAction(t, prior, "claim", "rel-1", doctorStarted.UnixMilli())
+	f.workload.set(func(w *crashableSharedWorkload) { w.crashLooping = true })
+	*f.clock = doctorStarted.Add(20 * time.Minute)
+	check(f.d.operationTick(f.ctx))
+	oldOp, root := f.read(t, prior)
+	if oldOp.Status != "failed" || ptrString(oldOp.Error) != errSourceRepairNotReady || len(nestedMap(root.RuntimeRestartFence, "doctor")) != 3 {
+		t.Fatalf("expected failed pre-completion predecessor, got status=%s error=%q doctor=%v", oldOp.Status, ptrString(oldOp.Error), nestedMap(root.RuntimeRestartFence, "doctor"))
+	}
+
+	// Switch BUILD_SHA to newSHA; without FleetRegistry.OpenClawHealthyBuild cross-build supersede is rejected.
+	f.d.env = map[string]string{"BUILD_SHA": newSHA}
+	code, out = call(`{"sourceSha":"` + newSHA + `","supersedeRecoveryId":"` + prior + `"}`)
+	if code != 409 {
+		t.Fatalf("expected 409 without OpenClawHealthyBuild, got %d %v", code, out)
+	}
+
+	// Record OpenClawHealthyBuild = healthyOC; otherOC is still rejected, healthyOC is accepted.
+	check(f.db.FleetRegistry.Create(f.ctx, recoveryMap{
+		"gatewayId": f.gw, "runtime": "cluster", "lifecycle": "serving", "release": 1, "createdAt": 1,
+		"helm": recoveryMap{}, "lastError": recoveryMap{}, "heartbeat": recoveryMap{},
+		"openclawHealthyBuild": healthyOC,
+	}))
+	code, out = call(`{"sourceSha":"` + otherSHA + `","supersedeRecoveryId":"` + prior + `"}`)
+	if code != 409 {
+		t.Fatalf("expected 409 for oc != healthyBuild, got %d %v", code, out)
+	}
+	code, out = call(`{"sourceSha":"` + newSHA + `","supersedeRecoveryId":"` + prior + `"}`)
+	if code != 202 {
+		t.Fatalf("expected 202 for oc == healthyBuild on len(doctor)==3, got %d %v", code, out)
+	}
+	successor := textField(out, "operationId")
+
+	// First tick supersedes the failed predecessor while pod is still CrashLoopBackOff.
+	check(f.d.operationTick(f.ctx))
+	_, root = f.read(t, successor)
+	if root.RuntimeRestartFence == nil || root.RuntimeRestartFence["attemptId"] != successor || root.RuntimeRestartFence["installedImage"] != nil {
+		t.Fatalf("expected successor fence without installedImage, got %v", root.RuntimeRestartFence)
+	}
+	// Pin RS, Deployment, and Pod specs to newSHA while keeping status.containerStatuses on oldImages (simulating image pull).
+	f.workload.set(func(w *crashableSharedWorkload) {
+		w.statusImages = maps.Clone(w.podImages)
+	})
+	for range 4 {
+		check(f.d.operationTick(f.ctx))
+		f.applyPatches(t)
+	}
+	// Pod spec now has newSHA, status still reports oldImages; tick must wait cleanly with NO error/backoff.
+	check(f.d.operationTick(f.ctx))
+	sucOp, root := f.read(t, successor)
+	if root.RuntimeRestartFence["installedImage"] != nil || sucOp.NextAttemptAt != nil || len(sucOp.AttemptHistory) != 0 {
+		t.Fatalf("expected clean wait during image pull without backoff, got installed=%v nextAttemptAt=%v history=%v", root.RuntimeRestartFence["installedImage"], sucOp.NextAttemptAt, sucOp.AttemptHistory)
+	}
+
+	// Empty gateway imageID during container creation also waits cleanly without backoff.
+	f.workload.set(func(w *crashableSharedWorkload) {
+		w.missingImageID = true
+	})
+	check(f.d.operationTick(f.ctx))
+	sucOp, root = f.read(t, successor)
+	if root.RuntimeRestartFence["installedImage"] != nil || sucOp.NextAttemptAt != nil || len(sucOp.AttemptHistory) != 0 {
+		t.Fatalf("expected clean wait with empty imageID without backoff, got installed=%v nextAttemptAt=%v history=%v", root.RuntimeRestartFence["installedImage"], sucOp.NextAttemptAt, sucOp.AttemptHistory)
+	}
+
+	// Rogue unexpected third digest must still be rejected with ErrConflict.
+	f.workload.set(func(w *crashableSharedWorkload) {
+		w.missingImageID = false
+		w.mismatchGatewayImageID = true
+	})
+	if err := f.d.recoverSharedSource(f.ctx, *sucOp); !errors.Is(err, sourcerecovery.ErrConflict) {
+		t.Fatalf("expected ErrConflict for rogue digest while installed==nil, got %v", err)
+	}
+
+	// Once kubelet pulls newSHA into status.containerStatuses, installedImage is stamped immediately even while CrashLoopBackOff!
+	f.workload.set(func(w *crashableSharedWorkload) {
+		w.mismatchGatewayImageID = false
+		w.statusImages = nil
+		w.crashLooping = true
+	})
+	check(f.d.operationTick(f.ctx))
+	sucOp, root = f.read(t, successor)
+	if root.RuntimeRestartFence["installedImage"] == nil || sucOp.NextAttemptAt != nil || len(sucOp.AttemptHistory) != 0 {
+		t.Fatalf("expected immediate installedImage stamp on CrashLoopBackOff pod without backoff, got installed=%v nextAttemptAt=%v history=%v", root.RuntimeRestartFence["installedImage"], sucOp.NextAttemptAt, sucOp.AttemptHistory)
+	}
+
+	// Doctor runs, pod becomes ready, probe succeeds, recovery finishes cleanly.
+	f.workload.set(func(w *crashableSharedWorkload) { w.crashLooping = false })
+	f.doctorAction(t, successor, "claim", "rel-2", f.clock.UnixMilli())
+	f.doctorAction(t, successor, "doctor-complete", "rel-2", f.clock.UnixMilli())
+	f.setExec(map[string]any{"version": 1, "attemptId": successor, "health": true, "bootId": "boot-healthy"})
+	check(f.d.operationTick(f.ctx))
+	done, root := f.read(t, successor)
+	if done.SourceRuntimeRecovery == nil || root.RuntimeRestartFence != nil || root.DesiredRelease != 2 {
+		t.Fatalf("successor recovery did not complete: receipt=%v fence=%v desiredRelease=%d", done.SourceRuntimeRecovery, root.RuntimeRestartFence, root.DesiredRelease)
+	}
+}
+
+func TestPostgresSourceRecoveryRejectsCrossBuildSupersedeAfterDoctorComplete(t *testing.T) {
+	f := newSourceRecoveryFixture(t, "go_fleet_src_healthy_done")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	oldSHA := strings.Repeat("8", 40)
+	oldOC := strings.Repeat("1", 40)
+	newSHA := strings.Repeat("6", 40)
+	healthyOC := strings.Repeat("4", 40)
+
+	registry := multiReleaseRegistry(t, []fixtureReleaseSpec{
+		{sourceSHA: oldSHA, openclawSHA: oldOC, gwDigest: "sha256:" + strings.Repeat("b", 64), edgeDigest: "sha256:" + strings.Repeat("c", 64)},
+		{sourceSHA: newSHA, openclawSHA: healthyOC, gwDigest: "sha256:" + strings.Repeat("e", 64), edgeDigest: "sha256:" + strings.Repeat("f", 64)},
+	})
+	f.registry = registry
+	f.d.registry = registry
+	f.d.env = map[string]string{"BUILD_SHA": oldSHA}
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: f.db, InternalServiceKey: "fixture", ReleaseAuthority: registry, Now: f.now}).Handler()
+	call := func(body string) (int, recoveryMap) {
+		req := httptest.NewRequest("POST", "/api/admin/gateways/"+f.gw+"/recover-source", strings.NewReader(body))
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var out recoveryMap
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+
+	check(f.db.FleetRegistry.Create(f.ctx, recoveryMap{
+		"gatewayId": f.gw, "runtime": "cluster", "lifecycle": "serving", "release": 1, "createdAt": 1,
+		"helm": recoveryMap{}, "lastError": recoveryMap{}, "heartbeat": recoveryMap{},
+		"openclawHealthyBuild": healthyOC,
+	}))
+	code, out := call(`{"sourceSha":"` + oldSHA + `"}`)
+	if code != 202 {
+		t.Fatalf("recover-source: %d %v", code, out)
+	}
+	prior := textField(out, "operationId")
+	f.pinAndInstall(t, prior)
+	started := *f.clock
+	f.doctorAction(t, prior, "claim", "rel-1", started.UnixMilli())
+	f.doctorAction(t, prior, "doctor-complete", "rel-1", started.Add(time.Minute).UnixMilli())
+	f.workload.set(func(w *crashableSharedWorkload) { w.crashLooping = true })
+	*f.clock = started.Add(21 * time.Minute)
+	check(f.d.operationTick(f.ctx))
+	f.d.env = map[string]string{"BUILD_SHA": newSHA}
+	code, out = call(`{"sourceSha":"` + newSHA + `","supersedeRecoveryId":"` + prior + `"}`)
+	if code != 409 {
+		t.Fatalf("expected 409 for cross-build supersede after doctor completion, got %d %v", code, out)
+	}
 }

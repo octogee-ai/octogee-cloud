@@ -99,6 +99,7 @@ func handleRecoverGatewaySource(deps *ServerDeps) http.HandlerFunc {
 			input["pairedRelease"] = map[string]any{"sourceSha": pairedSHA, "payload": pairedPayload}
 		}
 		var authority sourcerecovery.Authority
+		var healthyBuild string
 		err = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.recoverSource"}, func(tx *platformstate.Store) error {
 			root, e := tx.Gateways.GetRoot(ctx, id)
 			if e != nil {
@@ -117,6 +118,13 @@ func handleRecoverGatewaySource(deps *ServerDeps) http.HandlerFunc {
 				if e != nil {
 					return e
 				}
+				rt, e := tx.FleetRegistry.Get(ctx, id)
+				if e != nil {
+					return e
+				}
+				if rt != nil {
+					healthyBuild, _ = rt.OpenClawHealthyBuild.(string)
+				}
 				input["supersede"] = snap
 			}
 			if paired {
@@ -134,7 +142,7 @@ func handleRecoverGatewaySource(deps *ServerDeps) http.HandlerFunc {
 		}
 		if prior {
 			snap, _ := input["supersede"].(map[string]any)
-			if e := VerifyPriorRelease(ctx, deps.ReleaseAuthority, snap, resolved.OpenClawSourceSHA); e != nil {
+			if e := VerifyPriorRelease(ctx, deps.ReleaseAuthority, snap, resolved.OpenClawSourceSHA, healthyBuild); e != nil {
 				writeJSON(w, 409, map[string]any{"error": "source recovery predecessor immutable build changed"})
 				return
 			}
@@ -160,7 +168,7 @@ func handleRecoverGatewaySource(deps *ServerDeps) http.HandlerFunc {
 	}
 }
 
-func VerifyPriorRelease(ctx context.Context, registry ReleaseAuthority, snap map[string]any, oc string) error {
+func VerifyPriorRelease(ctx context.Context, registry ReleaseAuthority, snap map[string]any, oc, healthyBuild string) error {
 	input, _ := snap["input"].(map[string]any)
 	src, _ := input["sourceRecovery"].(map[string]any)
 	sha, _ := src["sourceSha"].(string)
@@ -171,8 +179,16 @@ func VerifyPriorRelease(ctx context.Context, registry ReleaseAuthority, snap map
 	if err != nil {
 		return err
 	}
-	if old == nil || old.SourceSHA != sha || old.OpenClawSourceSHA != oc {
+	if old == nil || old.SourceSHA != sha || !sourceSHAPattern.MatchString(old.OpenClawSourceSHA) {
 		return sourcerecovery.ErrConflict
+	}
+	if old.OpenClawSourceSHA != oc {
+		fence, _ := snap["fence"].(map[string]any)
+		doctor, _ := fence["doctor"].(map[string]any)
+		_, completed := doctor["completedAt"]
+		if !sourceSHAPattern.MatchString(healthyBuild) || oc != healthyBuild || completed || (len(doctor) != 1 && len(doctor) != 3) {
+			return sourcerecovery.ErrConflict
+		}
 	}
 	images, err := RecoveryImages(old.Payload)
 	if err != nil || !sourcerecovery.Same(src["images"], images) {
