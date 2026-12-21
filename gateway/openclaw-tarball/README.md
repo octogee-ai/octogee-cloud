@@ -339,6 +339,67 @@ once the workflow qualifies it.
 
 ## Current Gateway overlay
 
+### December 21 refresh
+
+The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261221)
+ends at `3b7495c98e95ef9f10f8bedf533c84a485f603d1` on OpenClaw 2026.12.17
+[`5dbff79fdfa3cdaa6704a073925ae46c8776e317`](https://github.com/openclaw/openclaw/commit/5dbff79fdfa3cdaa6704a073925ae46c8776e317),
+595 commits beyond December 20’s base. [Tip CI](https://github.com/openclaw/openclaw/actions/runs/50846117535)
+passed security-fast and skipped 46 jobs, including types, lint, packaging and
+tests. The last green [full main run](https://github.com/openclaw/openclaw/actions/runs/49229261334)
+was at `a72246738ca0`.
+
+Range-diff against `9194f9a749e4..641c4daf0aad` paired all 19 commits. Thirteen
+matched and six changed. Native deferred wake-ups after restart now coexist
+with the schedule migration hold. Native config revision caching still leaves
+per-account cleanup to the overlay. Sandbox factory changes do not persist
+per-agent OpenShell placement. Native model catalog supersession does not
+skip draining agents. We kept the [existing boundaries and retirement tests](../../docs/openclaw-compatibility.md)
+and regenerated the database worker inventory.
+
+- [#226726](https://github.com/openclaw/openclaw/pull/226726) matches `5b1d27e328a55b0ca891c0b76dce7faa7b4a21cb`. Both concurrent preparation controls failed on native. The fork admits valid concurrent creation while refusing foreign files and preserving explicit creation witnesses. [ClawSweeper closed the proposal](https://github.com/openclaw/openclaw/pull/226726#issuecomment-7832438758) under upstream’s ownership policy.
+- [#226727](https://github.com/openclaw/openclaw/pull/226727) matches both commits through `b98d4289b313739c41ae520894b15ed59ff317fe`. Native loaded the registry six times instead of once and made two extra realpath calls. The overlay preserved captured Doctor reuse, workspace selection and symlink handling. The [ClawSweeper review](https://github.com/openclaw/openclaw/pull/226727#issuecomment-7831957991) still leaves the config patch p95 tradeoff open.
+
+All 11 SQLite catalogs matched native and overlay on Node 24.24.0 (SQLite
+3.54.1), 24.22.2 (3.53.4) and 26.12.1 (3.54.0). Node 24.24.0 with pnpm
+12.15.0 passed the clean package build, exact commit check, 17 isolated reload
+tests, 439 focused tests, production typecheck, three config checks and
+canonical PostgreSQL schema verification. The Go Browser and Tool route
+tests passed. Aggregate `pnpm check --base` stopped at the SQLite dialect
+guard. Its only preflight failure on retry was four unchanged `rowid`
+references in [Doctor’s offline cron import](https://github.com/ceckert/openclaw/blob/3b7495c98e95ef9f10f8bedf533c84a485f603d1/src/cron/store/migration-legacy.ts#L85-L94).
+They preserve physical identity and ordering when importing old SQLite
+tables. The worker guard and all 113 npm lock checks passed.
+
+Separate lint, format and policy checks passed. The root and Mattermost
+packers passed the plugin contracts, broker runtime, channel entry smoke and
+upstream package integrity check. The plugin declarations are unchanged.
+[Linux x64 Bun 1.5 AOT](https://github.com/octogee-ai/octogee-cloud/actions/runs/50848877543)
+uses the same overlay with the maintained AOT patches.
+
+All three packages passed generation-specific and [mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-3b7495c98e95-20261221)
+SHA-256 readback.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-d17588e0.tgz` | `1797874794634060` | `d17588e09112a9b2ed9c69408ccf604782c63f1519dc2f17854d6e11c3b7d091` |
+| `openclaw-mattermost-360ca279.tgz` | `1797874404032305` | `360ca279c9e0cf8fae827a97a691110a2227cdb8890a9f4f52ddac86c314b3a6` |
+| `openclaw-aot-a01411b2.tgz` | `1797874752675489` | `a01411b2f33729858bd7625dc6dad5f5fdb0a1a4b978da3e8a8793caec7edb92` |
+
+The 2026-12-21 OpenRouter snapshot synchronized 297 models across TypeScript
+and all three Go mirrors. No new direct model IDs appeared in the upstream
+manifests. The ten existing candidates remain deferred pending platform
+support and pricing verification (`claude-fable-5`, `claude-mythos-5`, `gpt-5.5`, `gpt-5.5-pro`, `gpt-5.4`, `gpt-5.4-pro`, `gpt-5.4-nano`, `gpt-4.1`, `gemini-helium`, `gemini-4-argon`).
+
+[Installer](https://console.cloud.google.com/cloud-build/builds;region=us-central1/7754b662-49b3-455c-b665-1aa3b92ce8b8?project=octogee)
+and [PostgreSQL 16](https://console.cloud.google.com/cloud-build/builds;region=us-central1/cc3f0162-14e4-4dd6-93f6-909ea623abaf?project=octogee)
+passed on their first attempts. The retained pin roll used
+`openclaw-fork-ff0f8c62.tgz#1794261747834210` (`e9c9cd30ff6d`).
+Five tests passed and the checkout-only case was skipped in two-tarball mode.
+Only `sourceSha` changed in the agent (`1797876044708980`) and Builder state
+(`1797876044792777`) catalogs. The [workspace snapshot](https://github.com/octogee-ai/octogee/pull/6643)
+is separate. The image proof for this commit belongs in the Cloud PR.
+
 ### December 20 refresh (draining-agent hot-reload fix)
 
 The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261220)

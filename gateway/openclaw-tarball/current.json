@@ -1,13 +1,13 @@
 {
   "upstreamRef": "main",
-  "sourceSha": "641c4daf0aadf8434279617cb83a6bb75b9b3ccb",
+  "sourceSha": "3b7495c98e95ef9f10f8bedf533c84a485f603d1",
+  "openclawObject": "openclaw-fork-d17588e0.tgz",
+  "mattermostObject": "openclaw-mattermost-360ca279.tgz",
+  "openclawSha256": "d17588e09112a9b2ed9c69408ccf604782c63f1519dc2f17854d6e11c3b7d091",
+  "mattermostSha256": "360ca279c9e0cf8fae827a97a691110a2227cdb8890a9f4f52ddac86c314b3a6",
+  "aotObject": "openclaw-aot-a01411b2.tgz",
+  "aotSha256": "a01411b2f33729858bd7625dc6dad5f5fdb0a1a4b978da3e8a8793caec7edb92",
   "runtimeMode": "bun-aot",
-  "openclawObject": "openclaw-fork-723227f2.tgz",
-  "mattermostObject": "openclaw-mattermost-2252475e.tgz",
-  "aotObject": "openclaw-aot-76a1a8f7.tgz",
-  "openclawSha256": "723227f2f53d8e89240481af6c102192e4fe150789a0990a5048f9492e8c009f",
-  "mattermostSha256": "2252475edb8848ca0a1d044ec7a0b34b528cd4d45e4313a49d35f81e28bbe684",
-  "aotSha256": "76a1a8f7cfd59439392adf284f27ea3280ea6d1f2f5e16e958a8ac88838b6f69",
   "releaseRepository": "ceckert/openclaw",
-  "releaseTag": "gateway-641c4daf0aad-20261220"
+  "releaseTag": "gateway-3b7495c98e95-20261221"
 }
