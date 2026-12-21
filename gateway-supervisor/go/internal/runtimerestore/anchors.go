@@ -101,8 +101,13 @@ if (op === 'readAnchor') {
   process.stdout.write('{}');
 } else if (op === 'schedulerOwners') {
   const db = new DatabaseSync(process.argv[2], { readOnly: true });
-  try { process.stdout.write(JSON.stringify(db.prepare('SELECT DISTINCT agent_id FROM cron_jobs').all())); }
-  finally { db.close(); }
+  try {
+    const cols = new Set(db.prepare('PRAGMA table_info(cron_jobs)').all().map((c) => c.name));
+    const sql = cols.has('owner_agent_id') && cols.has('declaration_key')
+      ? 'SELECT DISTINCT agent_id, owner_agent_id, declaration_key FROM cron_jobs'
+      : 'SELECT DISTINCT agent_id FROM cron_jobs';
+    process.stdout.write(JSON.stringify(db.prepare(sql).all()));
+  } finally { db.close(); }
 } else if (op === 'sqliteJournal') {
   const dbPath = process.argv[2];
   const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -887,7 +892,7 @@ func AgentIDsFromConfig(config map[string]any) []string {
 
 func (n NodeAnchorOps) SchedulerOwners(ctx context.Context, file string) ([]map[string]any, error) {
 	if anchor, err := n.ReadPostgresAgentAnchor(ctx, file); err == nil && anchor != nil {
-		return n.QueryPostgresStore(ctx, *anchor, "SELECT DISTINCT agent_id FROM $schema.cron_jobs")
+		return n.QueryPostgresStore(ctx, *anchor, "SELECT DISTINCT agent_id, owner_agent_id, declaration_key FROM $schema.cron_jobs")
 	}
 	raw, err := n.runNode(ctx, "schedulerOwners", file)
 	if err != nil {

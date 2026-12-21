@@ -22,20 +22,36 @@ const doctorConfigFixture = `{"agents":{"ownership":"explicit","entries":{"octog
 
 type testDoctorOps struct {
 	runtimerestore.AnchorOps
-	version int
-	owner   string
+	version          int
+	owner            string
+	schedulerRows    []map[string]any
+	schedulerAnchor  *runtimerestore.PostgresAnchor
+	schedulerQueries []string
 }
 
-func (o testDoctorOps) ReadPostgresAgentAnchor(_ context.Context, path string) (*runtimerestore.PostgresAnchor, error) {
+func (o *testDoctorOps) ReadPostgresAgentAnchor(_ context.Context, path string) (*runtimerestore.PostgresAnchor, error) {
 	if filepath.Base(path) == "openclaw.sqlite" {
-		return nil, nil
+		return o.schedulerAnchor, nil
 	}
 	return &runtimerestore.PostgresAnchor{StoreID: doctorUUID, Schema: "fixture"}, nil
 }
-func (o testDoctorOps) QueryPostgresStore(_ context.Context, _ runtimerestore.PostgresAnchor, _ string) ([]map[string]any, error) {
+func (o *testDoctorOps) QueryPostgresStore(_ context.Context, _ runtimerestore.PostgresAnchor, query string) ([]map[string]any, error) {
+	if strings.Contains(query, "cron_jobs") {
+		o.schedulerQueries = append(o.schedulerQueries, query)
+		if o.schedulerRows != nil {
+			return o.schedulerRows, nil
+		}
+		return []doctorObject{{"agent_id": o.owner}}, nil
+	}
+	if o.schedulerAnchor != nil && strings.Contains(query, "openclaw_schema_meta") {
+		return []doctorObject{{"store": "gateway_state", "store_id": o.schedulerAnchor.StoreID, "version": float64(o.version)}}, nil
+	}
 	return []doctorObject{{"store_id": doctorUUID, "version": float64(o.version), "schema_version": fmt.Sprint(o.version), "role": "agent", "agent_id": doctorID}}, nil
 }
-func (o testDoctorOps) SchedulerOwners(_ context.Context, _ string) ([]map[string]any, error) {
+func (o *testDoctorOps) SchedulerOwners(_ context.Context, _ string) ([]map[string]any, error) {
+	if o.schedulerRows != nil {
+		return o.schedulerRows, nil
+	}
 	return []doctorObject{{"agent_id": o.owner}}, nil
 }
 
@@ -91,7 +107,7 @@ esac
 		t.Fatal(err)
 	}
 	env := map[string]string{"OPENCLAW_STATE_DIR": root, "OPENCLAW_AGENT_STORE_DSN": "fixture", "HOME": home, "BUILD_SHA": "release", "GATEWAY_ID": "gw"}
-	d := sourceDoctor{binary: bin, env: func(k string) string { return env[k] }, assert: func() error { return nil }, ops: testDoctorOps{version: 16, owner: doctorID}}
+	d := sourceDoctor{binary: bin, env: func(k string) string { return env[k] }, assert: func() error { return nil }, ops: &testDoctorOps{version: 16, owner: doctorID}}
 	req := fleetbroker.SourceDoctorRequest{AgentIDs: []string{doctorID}, RequestID: "request", HasPostgresAgentStores: true, PostgresAgentStores: []fleetbroker.PostgresAgentStoreAnchor{{AgentID: doctorID, StoreID: doctorUUID, Schema: "fixture"}}, SchedulerStateRecovery: true, HasSchedulerRecovery: true}
 	return d, req, anchor
 }
@@ -110,9 +126,9 @@ func TestDoctorClaimFences(t *testing.T) {
 			}
 			switch tc.name {
 			case "foreign":
-				d.ops = testDoctorOps{owner: "outside", version: 16}
+				d.ops = &testDoctorOps{owner: "outside", version: 16}
 			case "version":
-				d.ops = testDoctorOps{owner: doctorID, version: 15}
+				d.ops = &testDoctorOps{owner: doctorID, version: 15}
 			case "changed", "revoked":
 				count := 0
 				d.assert = func() error {
@@ -274,6 +290,153 @@ func TestDefaultDoctorRespectsOriginalClaim(t *testing.T) {
 			}})
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("got %v, want %s", err, test.want)
+			}
+		})
+	}
+}
+
+func TestCheckSchedulerSystemCron(t *testing.T) {
+	const wantErr = "scheduler source Doctor found jobs outside the captured source roster"
+	const dreamingKey = "memory-core:memory-dreaming-promotion"
+	dreamingRow := doctorObject{"agent_id": nil, "owner_agent_id": nil, "declaration_key": dreamingKey}
+	tenantRow := doctorObject{"agent_id": doctorID, "owner_agent_id": doctorID, "declaration_key": nil}
+
+	for _, tc := range []struct {
+		name    string
+		rows    []map[string]any
+		wantErr string
+	}{
+		{"dreaming_with_tenant", []map[string]any{dreamingRow, tenantRow}, ""},
+		{"dreaming_only", []map[string]any{dreamingRow}, ""},
+		{"null_agent_null_key", []map[string]any{{"agent_id": nil, "owner_agent_id": nil, "declaration_key": nil}}, wantErr},
+		{"null_agent_empty_key", []map[string]any{{"agent_id": nil, "owner_agent_id": nil, "declaration_key": ""}}, wantErr},
+		{"null_agent_unknown_key", []map[string]any{{"agent_id": nil, "owner_agent_id": nil, "declaration_key": "other:system-job"}}, wantErr},
+		{"empty_agent_dreaming_key", []map[string]any{{"agent_id": "", "owner_agent_id": nil, "declaration_key": dreamingKey}}, wantErr},
+		{"null_agent_empty_owner_dreaming_key", []map[string]any{{"agent_id": nil, "owner_agent_id": "", "declaration_key": dreamingKey}}, wantErr},
+		{"null_agent_tenant_owner_dreaming_key", []map[string]any{{"agent_id": nil, "owner_agent_id": doctorID, "declaration_key": dreamingKey}}, wantErr},
+		{"null_agent_foreign_owner_dreaming_key", []map[string]any{{"agent_id": nil, "owner_agent_id": "outside", "declaration_key": dreamingKey}}, wantErr},
+		{"foreign_agent_dreaming_key", []map[string]any{{"agent_id": "outside", "owner_agent_id": nil, "declaration_key": dreamingKey}}, wantErr},
+		{"missing_owner_and_key_columns", []map[string]any{{"agent_id": nil}}, wantErr},
+		{"missing_owner_column", []map[string]any{{"agent_id": nil, "declaration_key": dreamingKey}}, wantErr},
+		{"departed_tenant_agent", []map[string]any{{"agent_id": "octogee-bob-coach", "owner_agent_id": "octogee-bob-coach", "declaration_key": nil}}, wantErr},
+		{"dreaming_plus_unknown_null_job", []map[string]any{dreamingRow, {"agent_id": nil, "owner_agent_id": nil, "declaration_key": nil}}, wantErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _, anchor := doctorFixture(t)
+			d.root = d.env("OPENCLAW_STATE_DIR")
+			snap, err := snapshot(anchor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.stores = []doctorStore{{id: doctorID, anchor: runtimerestore.PostgresAnchor{StoreID: doctorUUID, Schema: "fixture"}, file: snap}}
+			d.ops = &testDoctorOps{version: 16, schedulerRows: tc.rows}
+			err = d.checkScheduler(t.Context())
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if tc.name == "dreaming_with_tenant" {
+					dFull, fullReq, _ := doctorFixture(t)
+					dFull.ops = &testDoctorOps{version: 16, schedulerRows: tc.rows}
+					if err := dFull.repair(t.Context(), fullReq, "release", func(string) {}); err != nil {
+						t.Fatalf("repair failed with built-in system cron: %v", err)
+					}
+					checkDoctorResult(t, dFull.env("HOME"), filepath.Join(dFull.env("OPENCLAW_STATE_DIR"), "openclaw.json"))
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("postgres_query_selects_owner_and_declaration_key", func(t *testing.T) {
+		d, _, anchor := doctorFixture(t)
+		d.root = d.env("OPENCLAW_STATE_DIR")
+		snap, err := snapshot(anchor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.stores = []doctorStore{{id: doctorID, anchor: runtimerestore.PostgresAnchor{StoreID: doctorUUID, Schema: "agent_schema"}, file: snap}}
+		ops := &testDoctorOps{
+			version:         16,
+			schedulerAnchor: &runtimerestore.PostgresAnchor{StoreID: "11111111-1111-4111-8111-111111111111", Schema: "state_schema"},
+			schedulerRows:   []map[string]any{dreamingRow, tenantRow},
+		}
+		d.ops = ops
+		if err := d.checkScheduler(t.Context()); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(ops.schedulerQueries) != 1 ||
+			!strings.Contains(ops.schedulerQueries[0], "owner_agent_id") ||
+			!strings.Contains(ops.schedulerQueries[0], "declaration_key") {
+			t.Fatalf("expected cron_jobs query to select owner_agent_id and declaration_key, got %v", ops.schedulerQueries)
+		}
+	})
+}
+
+func TestCheckSchedulerSQLiteSystemCron(t *testing.T) {
+	const wantErr = "scheduler source Doctor found jobs outside the captured source roster"
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		wantErr string
+	}{
+		{
+			name: "dreaming_with_tenant",
+			sql: `CREATE TABLE cron_jobs (agent_id TEXT, owner_agent_id TEXT, declaration_key TEXT);
+INSERT INTO cron_jobs VALUES (NULL, NULL, 'memory-core:memory-dreaming-promotion');
+INSERT INTO cron_jobs VALUES ('octogee-alice-coach', 'octogee-alice-coach', NULL);`,
+		},
+		{
+			name: "dreaming_with_unowned_unknown_job",
+			sql: `CREATE TABLE cron_jobs (agent_id TEXT, owner_agent_id TEXT, declaration_key TEXT);
+INSERT INTO cron_jobs VALUES (NULL, NULL, 'memory-core:memory-dreaming-promotion');
+INSERT INTO cron_jobs VALUES (NULL, NULL, NULL);`,
+			wantErr: wantErr,
+		},
+		{
+			name: "dreaming_with_owned_row",
+			sql: `CREATE TABLE cron_jobs (agent_id TEXT, owner_agent_id TEXT, declaration_key TEXT);
+INSERT INTO cron_jobs VALUES (NULL, 'outside', 'memory-core:memory-dreaming-promotion');`,
+			wantErr: wantErr,
+		},
+		{
+			name: "legacy_schema_null_agent_fails_closed",
+			sql: `CREATE TABLE cron_jobs (agent_id TEXT);
+INSERT INTO cron_jobs VALUES (NULL);`,
+			wantErr: wantErr,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _, anchor := doctorFixture(t)
+			d.root = d.env("OPENCLAW_STATE_DIR")
+			snap, err := snapshot(anchor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dbPath := runtimerestore.LocalStateStorePath(d.root)
+			cmd := exec.Command("node", "--input-type=module", "-e", `
+import {DatabaseSync} from 'node:sqlite';
+const db = new DatabaseSync(process.argv[1]);
+db.exec(process.argv[2]);
+db.close();
+`, dbPath, tc.sql)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("sqlite fixture: %v %s", err, out)
+			}
+			d.stores = []doctorStore{{id: doctorID, anchor: runtimerestore.PostgresAnchor{StoreID: doctorUUID, Schema: "fixture"}, file: snap}}
+			d.ops = runtimerestore.NodeAnchorOps{}
+			err = d.checkScheduler(t.Context())
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want %q", err, tc.wantErr)
 			}
 		})
 	}
