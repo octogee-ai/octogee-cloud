@@ -21,7 +21,7 @@
     "@octogee/core": "workspace:*",
     "@octogee/shared": "workspace:*",
     "@streamparser/json": "0.0.26",
-    "google-auth-library": "^11.0.2",
+    "google-auth-library": "^11.4.0",
     "picocolors": "1.1.1",
     "tsx": "^4.23.16",
     "ws": "^8.23.2",
