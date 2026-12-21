@@ -7,8 +7,16 @@ set -euo pipefail
 : "${TEMPLATE:?TEMPLATE is required}"
 : "${DSN:?DSN is required}"
 
-cat /usr/local/lib/node_modules/openclaw/dist/build-info.json
-ACTUAL_SHA=$(node -p 'require("/usr/local/lib/node_modules/openclaw/dist/build-info.json").commit')
+if [ -d "${OPENCLAW_AOT_ROOT:-/opt/openclaw-aot}/runtime" ]; then
+  OPENCLAW_INSTALL_ROOT="${OPENCLAW_AOT_ROOT:-/opt/openclaw-aot}"
+  OPENCLAW_RUNTIME_ROOT="$OPENCLAW_INSTALL_ROOT/runtime"
+else
+  OPENCLAW_INSTALL_ROOT="/usr/local/lib/node_modules/openclaw"
+  OPENCLAW_RUNTIME_ROOT="/usr/local/lib/node_modules/openclaw"
+fi
+
+cat "$OPENCLAW_INSTALL_ROOT/dist/build-info.json"
+ACTUAL_SHA=$(node -p 'require(process.argv[1]).commit' "$OPENCLAW_INSTALL_ROOT/dist/build-info.json")
 test "$ACTUAL_SHA" = "$EXPECTED_SHA"
 openclaw --version
 
@@ -115,7 +123,7 @@ if (list.length < 50) throw new Error(`Too few plugins indexed: ${list.length}`)
 for (const id of ["mattermost", "codex", "parallel"]) if (!list.some(p => p.id === id)) throw new Error(`Missing bundled plugin ${id}`);
 console.log(`Plugin registry lists ${list.length} plugins`);
 '
-node /tmp/verify-codex-native-hook-runtime.mjs /usr/local/lib/node_modules/openclaw/dist/extensions/codex/package.json
+node /tmp/verify-codex-native-hook-runtime.mjs "$OPENCLAW_RUNTIME_ROOT/dist/extensions/codex/package.json"
 
 openclaw skills list --agent "$AGENT" --json > /tmp/skills.json
 node -e '

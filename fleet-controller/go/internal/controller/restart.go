@@ -78,7 +78,7 @@ func (r processRestart) authority(ctx context.Context, tx *platformstate.Store) 
 		if audit["status"] != "completed" || audit["outcome"] != "completed" || m["kind"] != "restart-gateway" || m["gatewayId"] != r.id {
 			return nil, errProcessRestart
 		}
-		ops, e := tx.Journal.ListOperationsByStatus(ctx, []string{"running", "pending"})
+		ops, e := tx.Journal.ListOperationsByStatus(ctx, []string{"running"})
 		if e != nil {
 			return nil, e
 		}

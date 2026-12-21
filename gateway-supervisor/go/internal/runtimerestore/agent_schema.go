@@ -62,34 +62,80 @@ WHERE physical.store='agent' AND owner.meta_key='primary'`)
 	return nil
 }
 
+const (
+	defaultOpenClawBin         = "/usr/local/bin/openclaw"
+	defaultOpenClawInstallRoot = "/usr/local/lib/node_modules/openclaw"
+	maxAgentSchemaBytes        = 1024
+	maxBuildInfoBytes          = 64 * 1024
+)
+
+func pathExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+func ResolveOpenClawInstallPaths(openclawBin string) (installRoot, runtimeRoot string, err error) {
+	usingDefault := strings.TrimSpace(openclawBin) == ""
+	if usingDefault {
+		openclawBin = defaultOpenClawBin
+	}
+	resolved, evalErr := filepath.EvalSymlinks(openclawBin)
+	if evalErr != nil {
+		if usingDefault && errors.Is(evalErr, os.ErrNotExist) {
+			return defaultOpenClawInstallRoot, defaultOpenClawInstallRoot, nil
+		}
+		return "", "", evalErr
+	}
+	dir := filepath.Dir(resolved)
+	if pathExists(filepath.Join(dir, "manifest.json")) || pathExists(filepath.Join(dir, "runtime", "dist")) {
+		return dir, filepath.Join(dir, "runtime"), nil
+	}
+	return dir, dir, nil
+}
+
+func readProtectedRegularFile(path string, owner uint32, forbiddenPerm os.FileMode, maxSize int64) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&forbiddenPerm != 0 || info.Size() > maxSize {
+		return nil, errors.New("invalid immutable file")
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != owner {
+		return nil, errors.New("invalid immutable file owner")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxSize+1))
+	if err != nil || int64(len(raw)) != info.Size() {
+		return nil, errors.New("invalid immutable file content")
+	}
+	return raw, nil
+}
+
 func ImageAgentSchemaVersion() (int, error) {
-	return readImageSchema("/usr/local/lib/node_modules/openclaw", 0)
+	install, _, err := ResolveOpenClawInstallPaths("")
+	if err != nil {
+		return 0, errors.New("missing or invalid OpenClaw agent schema descriptor")
+	}
+	return readImageSchema(install, 0)
 }
 
 func readImageSchema(install string, owner uint32) (int, error) {
 	invalid := errors.New("missing or invalid OpenClaw agent schema descriptor")
-	f, err := os.OpenFile(filepath.Join(install, "octogee-agent-schema.json"), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	raw, err := readProtectedRegularFile(filepath.Join(install, "octogee-agent-schema.json"), owner, 0222, maxAgentSchemaBytes)
 	if err != nil {
-		return 0, invalid
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0222 != 0 || info.Size() > 1024 {
-		return 0, invalid
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat.Uid != owner {
 		return 0, invalid
 	}
 	var desc struct {
 		Schema, ReleaseHash string
 		TargetVersion       int
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, 1025))
-	if err != nil || int64(len(raw)) != info.Size() || json.Unmarshal(raw, &desc) != nil || desc.Schema != "octogee.openclaw-agent-schema.v1" || desc.TargetVersion < 1 || int64(desc.TargetVersion) > 9007199254740991 {
+	if json.Unmarshal(raw, &desc) != nil || desc.Schema != "octogee.openclaw-agent-schema.v1" || desc.TargetVersion < 1 || int64(desc.TargetVersion) > 9007199254740991 {
 		return 0, invalid
 	}
-	release, err := os.ReadFile(filepath.Join(install, "dist", "build-info.json"))
+	release, err := readProtectedRegularFile(filepath.Join(install, "dist", "build-info.json"), owner, 0022, maxBuildInfoBytes)
 	hash := sha256.Sum256(release)
 	if err != nil || desc.ReleaseHash != hex.EncodeToString(hash[:]) {
 		return 0, invalid
@@ -98,11 +144,15 @@ func readImageSchema(install string, owner uint32) (int, error) {
 }
 
 func WriteImageAgentSchemaDescriptor(install, openclawBin string, owner uint32) error {
-	if install == "" {
-		install = "/usr/local/lib/node_modules/openclaw"
-	}
 	if openclawBin == "" {
-		openclawBin = "/usr/local/bin/openclaw"
+		openclawBin = defaultOpenClawBin
+	}
+	if install == "" {
+		var err error
+		install, _, err = ResolveOpenClawInstallPaths(openclawBin)
+		if err != nil {
+			return err
+		}
 	}
 	probeRootRaw, err := os.MkdirTemp("", "image-schema-probe-")
 	if err != nil {
@@ -113,7 +163,7 @@ func WriteImageAgentSchemaDescriptor(install, openclawBin string, owner uint32) 
 	if err != nil {
 		return err
 	}
-	releaseBytes, err := os.ReadFile(filepath.Join(install, "dist", "build-info.json"))
+	releaseBytes, err := readProtectedRegularFile(filepath.Join(install, "dist", "build-info.json"), owner, 0022, maxBuildInfoBytes)
 	if err != nil {
 		return err
 	}

@@ -94,6 +94,105 @@ describe("glm-controller chart", () => {
     expect(() => helmTemplate({ ...settings, "openShellCanary.builder.gatewayId": "" })).toThrow(/exact gatewayId/);
     expect(() => helmTemplate({ ...settings, "openShellCanary.shared.image": "sandbox:latest" })).toThrow(/digest-pinned/);
     expect(() => helmTemplate({ ...settings, "openShellCanary.shared.networkPolicy.port": "443" })).toThrow(/must match/);
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_RECEIPT_SHA256).toBeUndefined();
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_DESKTOP_IMAGE).toBeUndefined();
+  });
+
+  it("renders persistent Shared OpenShell cleanup env and read-only mTLS secret mount independently of canary staging", () => {
+    const rendered = helmTemplate({
+      "openShellCleanup.gatewayEndpoint": "https://workers.example:8443",
+      "openShellCleanup.clientTlsSecretName": "openshell-cleanup-client-tls",
+      "openShellCleanup.cliBin": "/usr/local/bin/openshell",
+    });
+    const deployment = parse(findDoc(rendered, "Deployment", "glm-controller")!);
+    const pod = deployment.spec.template.spec;
+    const container = pod.containers[0];
+    const env = Object.fromEntries(container.env.map((entry: { name: string; value?: string }) => [entry.name, entry.value]));
+    expect(env.OCTOGEE_OPENSHELL_CLEANUP_ENABLED).toBe("true");
+    expect(env.OCTOGEE_OPENSHELL_CLEANUP_ENDPOINT).toBe("https://workers.example:8443");
+    expect(env.OCTOGEE_OPENSHELL_CLIENT_TLS_DIR).toBe("/var/run/secrets/openshell-cleanup-tls");
+    expect(env.OCTOGEE_OPENSHELL_CLI_BIN).toBe("/usr/local/bin/openshell");
+    expect(env.OCTOGEE_SHARED_OPENSHELL_CANARY_JSON).toBeUndefined();
+    expect(container.volumeMounts).toContainEqual({
+      name: "openshell-cleanup-tls",
+      mountPath: "/var/run/secrets/openshell-cleanup-tls",
+      readOnly: true,
+    });
+    expect(pod.volumes).toContainEqual({
+      name: "openshell-cleanup-tls",
+      secret: {
+        secretName: "openshell-cleanup-client-tls",
+        defaultMode: 288,
+        items: [
+          { key: "ca.crt", path: "openshell/gateways/openshell/mtls/ca.crt" },
+          { key: "tls.crt", path: "openshell/gateways/openshell/mtls/tls.crt" },
+          { key: "tls.key", path: "openshell/gateways/openshell/mtls/tls.key" },
+        ],
+      },
+    });
+    expect(() =>
+      helmTemplate({
+        "openShellCleanup.gatewayEndpoint": "http://workers.example:8443",
+        "openShellCleanup.clientTlsSecretName": "openshell-cleanup-client-tls",
+      }),
+    ).toThrow(/HTTPS endpoint/);
+    expect(() =>
+      helmTemplate({
+        "openShellCleanup.gatewayEndpoint": "https://workers.example:8443",
+      }),
+    ).toThrow(/clientTlsSecretName/);
+  });
+
+  it("validates and emits optional Builder OpenShell qualification receipt and desktop image metadata", () => {
+    const image = "registry.example/sandbox@sha256:" + "a".repeat(64);
+    const receiptSha = "b".repeat(64);
+    const desktopImage = "octogee-computer-" + "c".repeat(24);
+    const baseSettings = {
+      "global.computer.enabled": "true",
+      "global.computer.projectId": "octogee-test",
+      "global.computer.vmSpec.desktop": "omarchy",
+      "global.computer.kubernetesApiHost": "10.0.0.1",
+      "openShellCanary.builder.gatewayId": "gw-test",
+      "openShellCanary.builder.image": image,
+    };
+
+    const withMetadata = parse(
+      findDoc(
+        helmTemplate({
+          ...baseSettings,
+          "openShellCanary.builder.qualificationReceiptSha256": receiptSha,
+          "openShellCanary.builder.qualifiedDesktopImage": desktopImage,
+        }),
+        "Deployment",
+        "glm-controller",
+      )!,
+    );
+    const env = Object.fromEntries(
+      withMetadata.spec.template.spec.containers[0].env.map((entry: { name: string; value?: string }) => [
+        entry.name,
+        entry.value,
+      ]),
+    );
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_RECEIPT_SHA256).toBe(receiptSha);
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_DESKTOP_IMAGE).toBe(desktopImage);
+
+    for (const badSha of ["not-a-sha", "A".repeat(64), "b".repeat(63), "g".repeat(64)]) {
+      expect(() =>
+        helmTemplate({
+          ...baseSettings,
+          "openShellCanary.builder.qualificationReceiptSha256": badSha,
+        }),
+      ).toThrow("Builder OpenShell qualificationReceiptSha256 must be a 64-character lowercase hex SHA-256 digest");
+    }
+
+    for (const badImage of ["octogee-computer-short", "octogee-computer-" + "C".repeat(24), "other-" + "c".repeat(24)]) {
+      expect(() =>
+        helmTemplate({
+          ...baseSettings,
+          "openShellCanary.builder.qualifiedDesktopImage": badImage,
+        }),
+      ).toThrow("Builder OpenShell qualifiedDesktopImage must match octogee-computer-<24hex>");
+    }
   });
 
   it("configures optional per-gateway Builder OpenShell defaultImage without force-enabling fleet-wide", () => {

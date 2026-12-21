@@ -1,4 +1,5 @@
 ARG OS_PACKAGE_REFRESH=2026-12-07
+ARG OPENCLAW_RUNTIME_MODE=node
 
 FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS gateway-debian
 
@@ -20,7 +21,7 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN --mount=type=bind,from=gateway-debian-backports,source=/out,target=/backports,readonly \
     test -n "$OS_PACKAGE_REFRESH" && apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
-    ca-certificates curl git jq rsync tar /backports/libxml2.deb /backports/openssh-client.deb \
+    ca-certificates curl git jq procps python3 rsync sqlite3 tar /backports/libxml2.deb /backports/openssh-client.deb \
     && rm -rf /var/lib/apt/lists/*
 
 COPY gateway/openclaw-tarball/npm-distribution.test.mjs /tmp/npm-distribution.test.mjs
@@ -35,33 +36,6 @@ RUN --mount=type=bind,source=gateway/openclaw-tarball/npm-fork.tgz,target=/tmp/n
     && test "$(pnpm --version)" = "$PNPM_VERSION" \
     && npm cache clean --force \
     && install -d -o node -g node /home/node/.npm
-
-ENV HOME=/home/node
-
-FROM gateway-core-system AS gateway-workstation-system
-
-ARG FD_VERSION=10.5.2
-
-RUN chmod 1777 /tmp && apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-pip python3-venv sqlite3 xxd \
-    bash-completion vim less ripgrep tree cloc \
-    wget unzip zip file bc \
-    ffmpeg imagemagick chromium fonts-liberation fonts-noto-color-emoji \
-    pandoc htop strace net-tools fzf \
-    btrfs-progs gettext-base libx11-6 libxi6 libxkbcommon0 \
-    tigervnc-standalone-server tigervnc-tools openbox tint2 sakura pcmanfm mousepad \
-    adwaita-icon-theme fonts-noto-core dbus-x11 at-spi2-core wmctrl x11-utils \
-    x11-xserver-utils xdotool libglib2.0-bin libgtk-3-bin \
-    && case "$(dpkg --print-architecture)" in \
-      amd64) FD_SHA256=342a9d1618c4340668cb7ad96d353064bf226ac403add80e587103975d5fa49c ;; \
-      arm64) FD_SHA256=5e42e06db345fe3b0b337c7efb2ec6b29eb2cf955e3826a152160940770c6db6 ;; \
-      *) echo "Unsupported fd architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
-    esac \
-    && curl -fsSL "https://github.com/sharkdp/fd/releases/download/v${FD_VERSION}/fd_${FD_VERSION}_$(dpkg --print-architecture).deb" -o /tmp/fd.deb \
-    && echo "${FD_SHA256}  /tmp/fd.deb" | sha256sum -c - \
-    && dpkg -i /tmp/fd.deb \
-    && rm /tmp/fd.deb \
-    && rm -rf /var/lib/apt/lists/*
 
 ARG OPENSHELL_VERSION=0.1.13
 
@@ -88,10 +62,36 @@ RUN set -euo pipefail; \
     install -m 0755 "$OPENSHELL_BIN" /usr/local/bin/openshell; \
     /usr/local/bin/openshell --version | grep -F "$OPENSHELL_VERSION"
 
+ENV HOME=/home/node
+ENV DBUS_SESSION_BUS_ADDRESS=disabled:
+
+FROM gateway-core-system AS gateway-workstation-system
+
+ARG FD_VERSION=10.5.2
+
+RUN chmod 1777 /tmp && apt-get update && apt-get install -y --no-install-recommends \
+    python3-pip python3-venv xxd \
+    bash-completion vim less ripgrep tree cloc \
+    wget unzip zip file bc \
+    ffmpeg imagemagick chromium fonts-liberation fonts-noto-color-emoji \
+    pandoc htop strace net-tools fzf \
+    btrfs-progs gettext-base libx11-6 libxi6 libxkbcommon0 \
+    tigervnc-standalone-server tigervnc-tools openbox tint2 sakura pcmanfm mousepad \
+    adwaita-icon-theme fonts-noto-core dbus-x11 at-spi2-core wmctrl x11-utils \
+    x11-xserver-utils xdotool libglib2.0-bin libgtk-3-bin \
+    && case "$(dpkg --print-architecture)" in \
+      amd64) FD_SHA256=342a9d1618c4340668cb7ad96d353064bf226ac403add80e587103975d5fa49c ;; \
+      arm64) FD_SHA256=5e42e06db345fe3b0b337c7efb2ec6b29eb2cf955e3826a152160940770c6db6 ;; \
+      *) echo "Unsupported fd architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://github.com/sharkdp/fd/releases/download/v${FD_VERSION}/fd_${FD_VERSION}_$(dpkg --print-architecture).deb" -o /tmp/fd.deb \
+    && echo "${FD_SHA256}  /tmp/fd.deb" | sha256sum -c - \
+    && dpkg -i /tmp/fd.deb \
+    && rm /tmp/fd.deb \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN sed -i 's|^Exec=/usr/bin/chromium %U$|Exec=/usr/local/bin/octo-desktop-browser --new-window %U|' /usr/share/applications/chromium.desktop \
     && grep -qxF 'Exec=/usr/local/bin/octo-desktop-browser --new-window %U' /usr/share/applications/chromium.desktop
-
-ENV DBUS_SESSION_BUS_ADDRESS=disabled:
 
 FROM gateway-workstation-system AS gateway-runtime-system
 
@@ -220,7 +220,7 @@ RUN set -e; \
     rm -f /tmp/oc-plugin.log /tmp/oc-codex-inspect.json; \
     npm cache clean --force
 
-FROM gateway-runtime-system AS gateway-runtime
+FROM gateway-core-system AS openclaw-selected-node
 
 COPY --from=openclaw-installer /usr/local/lib/node_modules/openclaw /usr/local/lib/node_modules/openclaw
 COPY --from=openclaw-core-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/mattermost /usr/local/lib/node_modules/openclaw/dist/extensions/mattermost
@@ -240,3 +240,37 @@ RUN test "$(node -p "require('/usr/local/lib/node_modules/openclaw/package.json'
       test -z "$(find /opt/openclaw-runtime-deps/npm -type d -path "*/node_modules/@openclaw/$package" -print -quit)" \
         || { echo "Duplicate external runtime package: $package" >&2; exit 1; }; \
     done
+
+FROM gateway-core-system AS openclaw-selected-bun-aot
+
+RUN --mount=type=bind,source=gateway/openclaw-tarball/openclaw-aot.tgz,target=/tmp/openclaw-aot.tgz,readonly \
+    set -euo pipefail; \
+    mkdir -p /opt/openclaw-aot /opt/openclaw-runtime-deps/npm; \
+    tar --no-same-owner -xzf /tmp/openclaw-aot.tgz -C /opt/openclaw-aot; \
+    test -x /opt/openclaw-aot/openclaw; \
+    test -f /opt/openclaw-aot/manifest.json; \
+    mkdir -p /opt/openclaw-aot/dist; \
+    node -e ' \
+      const fs = require("node:fs"); \
+      const manifest = JSON.parse(fs.readFileSync("/opt/openclaw-aot/manifest.json", "utf8")); \
+      if (manifest.mode !== "aot") { console.error("FATAL: manifest.mode is not aot:", manifest.mode); process.exit(1); } \
+      if (!manifest.openclaw || typeof manifest.openclaw !== "object" || !/^[0-9a-f]{40}$/.test(manifest.openclaw.commit ?? "")) { console.error("FATAL: manifest.openclaw commit invalid"); process.exit(1); } \
+      fs.writeFileSync("/opt/openclaw-aot/dist/build-info.json", JSON.stringify(manifest.openclaw, null, 2) + "\n"); \
+    '; \
+    chown root:root /opt/openclaw-aot/dist/build-info.json; \
+    chmod 0444 /opt/openclaw-aot/dist/build-info.json; \
+    chown -R node:node /opt/openclaw-runtime-deps; \
+    ln -s /opt/openclaw-aot/openclaw /usr/local/bin/openclaw; \
+    openclaw --version; \
+    test ! -e /usr/local/lib/node_modules/openclaw; \
+    test -d /opt/openclaw-runtime-deps/npm; \
+    for plugin in mattermost parallel codex openshell; do \
+      test -f "/opt/openclaw-aot/runtime/dist/extensions/$plugin/package.json" \
+        || { echo "Missing bundled OpenClaw AOT plugin: $plugin" >&2; exit 1; }; \
+    done; \
+    for package in mattermost parallel-plugin codex; do \
+      test -z "$(find /opt/openclaw-runtime-deps/npm -type d -path "*/node_modules/@openclaw/$package" -print -quit)" \
+        || { echo "Duplicate external runtime package: $package" >&2; exit 1; }; \
+    done
+
+FROM openclaw-selected-${OPENCLAW_RUNTIME_MODE} AS gateway-runtime

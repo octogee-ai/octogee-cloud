@@ -1,0 +1,259 @@
+diff --git a/src/plugins/native-module-require.ts b/src/plugins/native-module-require.ts
+index 92eed5fe2fb..c109e81cc9e 100644
+--- a/src/plugins/native-module-require.ts
++++ b/src/plugins/native-module-require.ts
+@@ -161,6 +161,15 @@ function installCapturedPluginModuleResolver(bun: BunPluginRuntime | undefined):
+           const target = resolveCapturedPluginModule((owner) =>
+             owner.prepare(request, importer, kind),
+           );
++          if (target?.startsWith("file:") && target.includes("?")) {
++            const url = new URL(target);
++            if (url.search && !url.hash) {
++              const filename = fileURLToPath(url);
++              if (!/[?#]/u.test(filename)) {
++                return { path: filename + url.search, namespace: "file" };
++              }
++            }
++          }
+           return target ? { path: target, namespace: "file" } : undefined;
+         });
+       },
+diff --git a/src/plugins/plugin-generation-reference-capture.ts b/src/plugins/plugin-generation-reference-capture.ts
+index 77ada367b80..226c5d01e1a 100644
+--- a/src/plugins/plugin-generation-reference-capture.ts
++++ b/src/plugins/plugin-generation-reference-capture.ts
+@@ -19,6 +19,52 @@ import {
+   visitPluginSourceReferences,
+ } from "./plugin-source-references.js";
+ 
++type BunJavaScriptScanner = {
++  Transpiler: new (options: { loader: "js" }) => {
++    scan(source: string): { imports: Array<{ kind: string; path: string }> };
++  };
++};
++
++function scanCapturedBunBundle(source: string, text: string) {
++  if (!process.versions.bun || !/\.m?js$/.test(source)) {
++    return undefined;
++  }
++  const body = text.replace(/\bconst\s+require\s*=\s*[\w$]+\(import\.meta\.url\);/, "");
++  // A word following "require" on the same line (e.g. "require a cursor") cannot
++  // be a call or property access. Keep comments, grouping and line breaks conservative.
++  const mayUseRequire = /\brequire\b(?![ \t]+\w)/.test(body);
++  // Ignore data such as provider names containing "meta". Leave import.meta,
++  // comments after import, and computed or attributed imports to the full visitor.
++  if (
++    mayUseRequire ||
++    /\b__filename\b|\bimport\s*[./]/.test(body) ||
++    /\bimport\s*\((?!\s*("[^"\\\r\n]*"|'[^'\\\r\n]*')\s*\))/.test(body)
++  ) {
++    return undefined;
++  }
++  const bun: BunJavaScriptScanner | undefined = Reflect.get(globalThis, "Bun");
++  if (!bun?.Transpiler) {
++    return undefined;
++  }
++  try {
++    const { imports } = new bun.Transpiler({ loader: "js" }).scan(text);
++    const staticImports = new Set<string>();
++    const dynamicImports = new Set<string>();
++    for (const item of imports) {
++      if (item.kind === "import-statement") {
++        staticImports.add(item.path);
++      } else if (item.kind === "dynamic-import") {
++        dynamicImports.add(item.path);
++      } else {
++        return undefined;
++      }
++    }
++    return { staticImports, dynamicImports };
++  } catch {
++    return undefined;
++  }
++}
++
+ export function createPluginGenerationReferenceCapture({
+   source,
+   rootDir,
+@@ -269,10 +315,22 @@ export function createPluginGenerationReferenceCapture({
+         }
+         return inspected;
+       }
++      const text = readSource();
++      if (!entry) {
++        const scanned = scanCapturedBunBundle(source, text);
++        if (scanned) {
++          // Lazy imports are observed with import conditions, never eagerly loaded.
++          const { staticImports, dynamicImports } = scanned;
++          for (const specifier of [...staticImports, ...dynamicImports]) {
++            observed.set(`import\0${specifier}`, null);
++          }
++          return { staticImports, observed: new Map(observed), acquisitions: [] };
++        }
++      }
+       acquisitions = [];
+       const staticImports = visitPluginSourceReferences(
+         source,
+-        readSource(),
++        text,
+         () => resolution.get(source),
+         entry && !executableEntry
+           ? captureObserved
+diff --git a/src/plugins/plugin-instance-module-loader.ts b/src/plugins/plugin-instance-module-loader.ts
+index 26734711eb6..b4a565053f5 100644
+--- a/src/plugins/plugin-instance-module-loader.ts
++++ b/src/plugins/plugin-instance-module-loader.ts
+@@ -402,7 +402,9 @@ export function bindPluginInstanceModuleLoader(input: PluginInstanceModuleLoader
+           ({ specifier, sideEffect }) => sideEffect && /\.cjs(?:[?#].*)?$/u.test(specifier),
+         ) === true);
+     const tryNative =
+-      process.env.JITI_JSX === "1" || process.env.JITI_JSX === "true"
++      (bunSourceFacts?.hasComputedImport && bunSourceFacts.hasBareRequire) ||
++      process.env.JITI_JSX === "1" ||
++      process.env.JITI_JSX === "true"
+         ? false
+         : bunNeedsNativeSource
+           ? true
+diff --git a/src/plugins/plugin-module-generation.bun.test.ts b/src/plugins/plugin-module-generation.bun.test.ts
+index 7309d5abb11..d02caea3648 100644
+--- a/src/plugins/plugin-module-generation.bun.test.ts
++++ b/src/plugins/plugin-module-generation.bun.test.ts
+@@ -1,4 +1,5 @@
+ import { spawnSync } from "node:child_process";
++import fs from "node:fs";
+ import path from "node:path";
+ import { afterEach, expect, it } from "vitest";
+ import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
+@@ -35,3 +36,94 @@ it.runIf(process.env.OPENCLAW_TEST_BUN_LAUNCHER === "1")(
+     expect(result.status, result.stderr).toBe(0);
+   },
+ );
++
++it.runIf(process.env.OPENCLAW_TEST_BUN_LAUNCHER === "1")(
++  "scans static and lazy Bun imports separately while preserving createRequire aliases",
++  () => {
++    const home = temp.make("plugin-bun-bundle-");
++    const root = path.join(home, "plugin");
++    fs.mkdirSync(root);
++    fs.writeFileSync(path.join(root, "package.json"), '{"type":"module"}');
++    fs.writeFileSync(
++      path.join(root, "index.js"),
++      `import { createRequire } from "node:module";
++      const require = createRequire(import.meta.url);
++      export const help = "Some operations require a cursor.";
++      export const provider = { id: "platform-meta", name: "meta" };
++      export const lazy = async () => [await import("node:path"), await import("./lazy.js")];
++      export { join } from "node:path";`,
++    );
++    fs.writeFileSync(
++      path.join(root, "alias.js"),
++      `import { createRequire } from "node:module";
++      const local = createRequire(import.meta.url);
++      export const dep = local.resolve("./dep.cjs");`,
++    );
++    fs.writeFileSync(
++      path.join(root, "grouped.js"),
++      `import { createRequire } from "node:module";
++      const require = createRequire(import.meta.url);
++      export const dep = (require /* keep the condition */).resolve("./dep.cjs");`,
++    );
++    fs.writeFileSync(
++      path.join(root, "computed.js"),
++      `import { createRequire } from "node:module";
++      const require = createRequire(import.meta.url);
++      export const lazy = (file) => import("./" + file);`,
++    );
++    fs.writeFileSync(path.join(root, "lazy.js"), 'throw new Error("must stay lazy");');
++    fs.writeFileSync(path.join(root, "dep.cjs"), "module.exports = 1;");
++    const result = spawnSync(
++      process.env.BUN_BIN ?? "bun",
++      [
++        "--no-install",
++        "-e",
++        `
++      import {createPluginGenerationArtifact} from "./src/plugins/plugin-generation-capture.ts";
++      let factoryCalls = 0;
++      globalThis.openclawStandaloneLoadJitiFactory = () => {
++        factoryCalls++;
++        return require("jiti").createJiti;
++      };
++      const root = process.env.HOME + "/plugin";
++      const artifact = createPluginGenerationArtifact(root, undefined, run => run());
++      try {
++        const captured = artifact.resolve(root + "/index.js");
++        artifact.prepareModule(captured);
++        const imports = [...artifact.moduleFacts(captured).staticImports];
++        const bundleCalls = factoryCalls;
++        artifact.prepareModule(artifact.resolve(root + "/computed.js"));
++        const computedCalls = factoryCalls;
++        delete globalThis.openclawStandaloneLoadJitiFactory;
++        const alias = artifact.resolve(root + "/alias.js");
++        artifact.prepareModule(alias);
++        const grouped = artifact.resolve(root + "/grouped.js");
++        artifact.prepareModule(grouped);
++        console.log(JSON.stringify({
++          imports,
++          bundleCalls,
++          computedCalls,
++          required: artifact.moduleFacts(alias).isRequireReference("./dep.cjs"),
++          grouped: artifact.moduleFacts(grouped).isRequireReference("./dep.cjs"),
++        }));
++      } finally {
++        artifact.dispose();
++      }
++    `,
++      ],
++      {
++        encoding: "utf8",
++        timeout: 30000,
++        env: { PATH: process.env.PATH, HOME: home, OPENCLAW_STATE_DIR: path.join(home, "state") },
++      },
++    );
++    expect(result.status, result.stderr).toBe(0);
++    expect(JSON.parse(result.stdout)).toEqual({
++      imports: ["node:module", "node:path"],
++      bundleCalls: 0,
++      computedCalls: 1,
++      required: true,
++      grouped: true,
++    });
++  },
++);
+diff --git a/src/plugins/plugin-source-references.ts b/src/plugins/plugin-source-references.ts
+index e670e5541ea..72d923d1bdb 100644
+--- a/src/plugins/plugin-source-references.ts
++++ b/src/plugins/plugin-source-references.ts
+@@ -162,9 +162,11 @@ export function inspectPluginTypeScriptExecutionFacts(
+   resolver: ReturnType<typeof createJiti>,
+ ): {
+   hasComputedImport: boolean;
++  hasBareRequire: boolean;
+   staticImports: Array<{ specifier: string; sideEffect: boolean }>;
+ } {
+   let hasComputedImport = false;
++  let hasBareRequire = false;
+   const staticImports = new Map<string, boolean>();
+   const recordStaticImport = (specifier: string, sideEffect: boolean) => {
+     staticImports.set(specifier, (staticImports.get(specifier) ?? false) || sideEffect);
+@@ -198,6 +200,13 @@ export function inspectPluginTypeScriptExecutionFacts(
+                 }
+               },
+               CallExpression(call) {
++                const callee = call.get("callee");
++                if (
++                  callee.isIdentifier({ name: "require" }) &&
++                  !callee.scope.getBinding("require")
++                ) {
++                  hasBareRequire = true;
++                }
+                 const args = call.get("arguments");
+                 if (
+                   call.get("callee").node?.type === "Import" &&
+@@ -214,6 +223,7 @@ export function inspectPluginTypeScriptExecutionFacts(
+   });
+   return {
+     hasComputedImport,
++    hasBareRequire,
+     staticImports: [...staticImports].map(([specifier, sideEffect]) => ({
+       specifier: copySourceReference(specifier),
+       sideEffect,

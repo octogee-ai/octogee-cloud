@@ -604,6 +604,51 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 	return d.a.Complete(ctx)
 }
 
+func (d *sharedDelivery) heldTargetTransition(expedited bool) bool {
+	return d.builder != nil && d.tx != nil && !d.builder.held &&
+		!d.tx.Preserve && !d.tx.Expedited && d.builder.preserve && expedited &&
+		d.tx.Attempt != d.builder.attempt &&
+		(d.tx.Phase == "patching" || d.tx.Phase == "applied" || d.tx.Phase == "mounted")
+}
+
+// Rebind an admitted retry attempt to an existing applied or mounted Builder
+// publication (or a released held target transitioning to preserve/expedited)
+// only after re-verifying custody, roster, manifest digest, and source receipt.
+func (d *sharedDelivery) rebindCommittedAttempt(ctx context.Context, expedited bool) error {
+	if d.builder == nil || d.builder.attempt == "" || d.m == nil || d.scope.migration == "" || d.tx == nil || d.a == nil {
+		return errRefuseStage
+	}
+	if d.m.attemptIDFor(d.scope) != d.builder.attempt {
+		return errRefuseStage
+	}
+	c := d.tx.Custody
+	if d.tx.Slug != d.scope.slug || !c.Valid() || c.Epoch != nil || c.MigrationID != d.scope.migration ||
+		c.GatewayID != d.m.GatewayID || d.m.LookupEnv == nil || c.PodUID != d.m.LookupEnv("POD_UID") ||
+		!c.Equal(d.claim.custody) || d.tx.Authority == [32]byte{} || d.tx.Authority != rosterDigest(d.claim) ||
+		d.tx.Manifest == [32]byte{} || d.tx.Manifest != d.a.Digest() {
+		return errRefuseStage
+	}
+	receipt, err := sourcetransferstage.SourceReceipt(d.m.OpenClawDir, d.scope.slug)
+	migration := d.claim.roster.Migration
+	if err != nil || migration == nil || receipt.PodUID == c.PodUID || receipt.UID != c.UID ||
+		receipt.GatewayID != migration.SourceGatewayID || receipt.MigrationID != d.scope.migration ||
+		receipt.Epoch == nil || *receipt.Epoch != migration.SourceEpoch {
+		return errRefuseStage
+	}
+	if err := d.current(ctx); err != nil {
+		return err
+	}
+	next := d.tx.stageReceipt
+	next.Attempt = d.builder.attempt
+	next.Preserve = d.builder.preserve
+	next.Expedited = expedited
+	if err := writeReceipt(filepath.Join(d.tx.dir, "intent.json"), next); err != nil {
+		return err
+	}
+	d.tx.stageReceipt = next
+	return nil
+}
+
 func (d *sharedDelivery) publish(ctx context.Context, landing string, expedited bool) error {
 	life := d.m.Lifecycle
 	slug, uid := d.scope.slug, d.claim.custody.UID
@@ -626,13 +671,27 @@ func (d *sharedDelivery) publish(ctx context.Context, landing string, expedited 
 		}
 	} else if d.tx.Phase == "files" {
 		return errors.Join(errRefuseStage, d.rollback(ctx))
-	} else if d.tx.Expedited != expedited || d.builder != nil && (d.tx.Preserve != d.builder.preserve || d.builder.attempt == "" || d.tx.Attempt != d.builder.attempt && d.tx.Phase != "patching") {
+	} else if d.builder == nil && d.tx.Expedited != expedited {
+		return errRefuseStage
+	} else if d.builder != nil && (d.builder.attempt == "" ||
+		(d.tx.Expedited != expedited || d.tx.Preserve != d.builder.preserve) && !d.heldTargetTransition(expedited) ||
+		d.tx.Attempt != d.builder.attempt && !slices.Contains([]string{"patching", "applied", "mounted"}, d.tx.Phase)) {
 		return errRefuseStage
 	} else if d.builder != nil && d.tx.Phase == "patching" && d.tx.Attempt != d.builder.attempt {
 		// Pre-commit failures during patching leave files installed without a
 		// config patch, mount marker, or Builder ACK; rebind to the signed retry.
-		d.tx.Attempt = d.builder.attempt
-		if err := d.tx.mark("patching"); err != nil {
+		if d.heldTargetTransition(expedited) {
+			if err := d.rebindCommittedAttempt(ctx, expedited); err != nil {
+				return err
+			}
+		} else {
+			d.tx.Attempt = d.builder.attempt
+			if err := d.tx.mark("patching"); err != nil {
+				return err
+			}
+		}
+	} else if d.builder != nil && (d.tx.Phase == "applied" || d.tx.Phase == "mounted") && d.tx.Attempt != d.builder.attempt {
+		if err := d.rebindCommittedAttempt(ctx, expedited); err != nil {
 			return err
 		}
 	} else if d.tx.Phase == "attaching" {

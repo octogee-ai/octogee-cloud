@@ -14,6 +14,9 @@
     "./plugin-sdk/agent-runtime": {
       "types": "./plugin-sdk/agent-runtime.d.ts"
     },
+    "./plugin-sdk/agent-scope-runtime": {
+      "types": "./plugin-sdk/agent-scope-runtime.d.ts"
+    },
     "./plugin-sdk/core": {
       "types": "./plugin-sdk/core.d.ts"
     },
@@ -22,6 +25,9 @@
     },
     "./plugin-sdk/native-hook-relay-runtime": {
       "types": "./plugin-sdk/native-hook-relay-runtime.d.ts"
+    },
+    "./plugin-sdk/plugin-entry": {
+      "types": "./plugin-sdk/plugin-entry.d.ts"
     },
     "./plugin-sdk/provider-auth": {
       "types": "./plugin-sdk/provider-auth.d.ts"

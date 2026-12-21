@@ -145,6 +145,64 @@ describe("gateway bake plan", () => {
   it("rejects an image outside the gateway family", () => {
     expect(() => plan({ base: false, isolatedBase: false, images: ["octogee-api"] })).toThrow("octogee-api");
   });
+
+  it("supports bun-aot runtimeMode with distinct inputs-aot base tags and forwards OPENCLAW_RUNTIME_MODE", () => {
+    const aotBase = `inputs-aot-${"b".repeat(64)}`;
+    const aotIsolatedBase = `${aotBase}-builder-123456789abc`;
+    const { target } = gatewayBakePlan(
+      {
+        repository,
+        sha,
+        base: aotBase,
+        isolatedBase: aotIsolatedBase,
+        runtimeMode: "bun-aot",
+        toolchain,
+        build: { base: true, isolatedBase: true, images },
+      },
+      platformOnly,
+    );
+    expect(target["octogee-gateway-base"].args).toEqual({ OPENCLAW_RUNTIME_MODE: "bun-aot" });
+    expect(target["octogee-gateway-builder-base"].args).toMatchObject({ OPENCLAW_RUNTIME_MODE: "bun-aot" });
+    expect(target["octogee-gateway"].args).toMatchObject({ OPENCLAW_RUNTIME_MODE: "bun-aot" });
+    expect(target["octogee-gateway-builder"].args).toMatchObject({ OPENCLAW_RUNTIME_MODE: "bun-aot" });
+    expect(target["gateway-edge"].args).not.toHaveProperty("OPENCLAW_RUNTIME_MODE");
+    expect(target["octogee-gateway-system"].args).toBeUndefined();
+  });
+
+  it("keeps default node runtimeMode byte-identical without OPENCLAW_RUNTIME_MODE args and rejects mismatched base tags", () => {
+    const { target } = plan({ base: true, isolatedBase: true, images });
+    expect(target["octogee-gateway-base"].args).toBeUndefined();
+    expect(target["octogee-gateway-builder-base"].args).not.toHaveProperty("OPENCLAW_RUNTIME_MODE");
+    expect(target["octogee-gateway"].args).not.toHaveProperty("OPENCLAW_RUNTIME_MODE");
+    expect(target["octogee-gateway-builder"].args).not.toHaveProperty("OPENCLAW_RUNTIME_MODE");
+
+    expect(() =>
+      gatewayBakePlan(
+        { repository, sha, base, isolatedBase, runtimeMode: "bun-aot", toolchain, build: { base: true, isolatedBase: true, images } },
+        platformOnly,
+      ),
+    ).toThrow("AOT gateway base");
+    expect(() =>
+      gatewayBakePlan(
+        {
+          repository,
+          sha,
+          base: `inputs-aot-${"b".repeat(64)}`,
+          isolatedBase: `inputs-aot-${"b".repeat(64)}-builder-123456789abc`,
+          runtimeMode: "node",
+          toolchain,
+          build: { base: true, isolatedBase: true, images },
+        },
+        platformOnly,
+      ),
+    ).toThrow("gateway base");
+    expect(() =>
+      gatewayBakePlan(
+        { repository, sha, base, isolatedBase, runtimeMode: "deno", toolchain, build: { base: true, isolatedBase: true, images } },
+        platformOnly,
+      ),
+    ).toThrow("Unsupported OpenClaw runtime mode: deno");
+  });
 });
 
 describe("gateway image family build", () => {

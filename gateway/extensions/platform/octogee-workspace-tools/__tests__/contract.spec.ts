@@ -9,8 +9,10 @@
 import { describe, it, expect, vi } from "vitest";
 import { WorkspaceToolError } from "../errors.js";
 
-vi.mock("openclaw/plugin-sdk/core", () => ({
+vi.mock("openclaw/plugin-sdk/plugin-entry", () => ({
   definePluginEntry: (def: any) => def,
+}));
+vi.mock("openclaw/plugin-sdk/tool-results", () => ({
   jsonResult: (payload: unknown) => ({ result: payload }),
 }));
 

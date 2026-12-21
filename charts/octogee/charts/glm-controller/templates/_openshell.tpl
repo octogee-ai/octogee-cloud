@@ -14,6 +14,16 @@
 {{- if not ((($.Values.global).computer | default dict).enabled) }}
 {{- fail "Builder OpenShell requires global.computer.enabled" }}
 {{- end }}
+{{- if $cfg.qualificationReceiptSha256 }}
+{{- if not (regexMatch "^[a-f0-9]{64}$" (toString $cfg.qualificationReceiptSha256)) }}
+{{- fail "Builder OpenShell qualificationReceiptSha256 must be a 64-character lowercase hex SHA-256 digest" }}
+{{- end }}
+{{- end }}
+{{- if $cfg.qualifiedDesktopImage }}
+{{- if not (regexMatch "^octogee-computer-[a-f0-9]{24}$" (toString $cfg.qualifiedDesktopImage)) }}
+{{- fail "Builder OpenShell qualifiedDesktopImage must match octogee-computer-<24hex>" }}
+{{- end }}
+{{- end }}
 - name: OCTOGEE_BUILDER_OPENSHELL_GATEWAYS
   value: {{ $cfg.gatewayId | quote }}
 - name: OCTOGEE_BUILDER_OPENSHELL_ENABLED
@@ -24,6 +34,14 @@
   value: "openshell"
 - name: OCTOGEE_BUILDER_OPENSHELL_GATEWAY_ENDPOINT
   value: "https://127.0.0.1:17670"
+{{- if $cfg.qualificationReceiptSha256 }}
+- name: OCTOGEE_BUILDER_OPENSHELL_RECEIPT_SHA256
+  value: {{ $cfg.qualificationReceiptSha256 | quote }}
+{{- end }}
+{{- if $cfg.qualifiedDesktopImage }}
+- name: OCTOGEE_BUILDER_OPENSHELL_DESKTOP_IMAGE
+  value: {{ $cfg.qualifiedDesktopImage | quote }}
+{{- end }}
 {{- else }}
 {{- if not (regexMatch "^https://[a-z0-9.-]+:[1-9][0-9]{0,4}$" ($cfg.gatewayEndpoint | default "")) }}
 {{- fail "Shared OpenShell requires an HTTPS gatewayEndpoint with an explicit port" }}
@@ -48,5 +66,26 @@
 {{- end }}
 - name: OCTOGEE_BUILDER_OPENSHELL_DEFAULT_IMAGE
   value: {{ . | quote }}
+{{- end }}
+{{- end -}}
+
+{{- define "octogee.openShellCleanupEnv" -}}
+{{- with .Values.openShellCleanup }}
+{{- if not (regexMatch "^https://[a-z0-9.-]+:[1-9][0-9]{0,4}$" (.gatewayEndpoint | default "")) }}
+{{- fail "openShellCleanup.gatewayEndpoint must be an HTTPS endpoint with an explicit port" }}
+{{- end }}
+{{- if not (regexMatch "^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$" (.clientTlsSecretName | default "")) }}
+{{- fail "openShellCleanup.clientTlsSecretName is required" }}
+{{- end }}
+- name: OCTOGEE_OPENSHELL_CLEANUP_ENABLED
+  value: "true"
+- name: OCTOGEE_OPENSHELL_CLEANUP_ENDPOINT
+  value: {{ .gatewayEndpoint | quote }}
+- name: OCTOGEE_OPENSHELL_CLIENT_TLS_DIR
+  value: "/var/run/secrets/openshell-cleanup-tls"
+{{- with .cliBin }}
+- name: OCTOGEE_OPENSHELL_CLI_BIN
+  value: {{ . | quote }}
+{{- end }}
 {{- end }}
 {{- end -}}

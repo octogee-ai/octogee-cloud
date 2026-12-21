@@ -328,4 +328,75 @@ describe("write-once package publication", () => {
     ];
     expect(pinFor({ sourceSha: sha("a"), objects, repository: "r/o", tag: "t" })).toMatchObject({ openclawObject: "openclaw-fork-11111111.tgz", mattermostSha256: "2".repeat(64), releaseRepository: "r/o" });
   });
+
+  it("names, validates, publishes, mirrors, and pins an optional AOT archive with runtimeMode", async () => {
+    expect(objectName("aot", digest("aot"))).toBe(`openclaw-aot-${digest("aot").slice(0, 8)}.tgz`);
+
+    const checkout = temp();
+    mkdirSync(join(checkout, "dist"));
+    writeFileSync(join(checkout, "dist/build-info.json"), JSON.stringify({ commit: sha("a") }));
+    const root = join(checkout, "root.tgz");
+    const mattermost = join(checkout, "mm.tgz");
+    const aot = join(checkout, "aot.tgz");
+    writeFileSync(root, "root bytes");
+    writeFileSync(mattermost, "mattermost bytes");
+    writeFileSync(aot, "aot bytes");
+
+    const tarStub = (aotManifest: object) => vi.fn((command: string, args: string[]) => {
+      if (command === "git") return args.includes("rev-parse") ? `${sha("a")}\n` : "";
+      if (command === "tar") {
+        if (args.at(-1) === "manifest.json") return JSON.stringify(aotManifest);
+        if (args.at(-1) === "package/package.json") return JSON.stringify({ version: "2026.12.20" });
+        return JSON.stringify({ commit: sha("a") });
+      }
+      return "";
+    });
+
+    expect(() => checkBuiltSource({ checkout, root, mattermost, aot, sourceSha: sha("a") }, tarStub({ mode: "jit", openclaw: { commit: sha("a"), version: "2026.12.20" } }))).toThrow('expected "aot"');
+    expect(() => checkBuiltSource({ checkout, root, mattermost, aot, sourceSha: sha("a") }, tarStub({ mode: "aot", openclaw: { commit: sha("b"), version: "2026.12.20" } }))).toThrow(`was built from ${sha("b")}`);
+    expect(() => checkBuiltSource({ checkout, root, mattermost, aot, sourceSha: sha("a") }, tarStub({ mode: "aot", openclaw: { commit: sha("a"), version: "2026.11.1" } }))).toThrow("not the root package version 2026.12.20");
+
+    const cloud = fakeCloud();
+    const run = vi.fn((command: string, args: string[]) => {
+      if (command === "git") return args.includes("rev-parse") ? `${sha("a")}\n` : "";
+      if (command === "tar") {
+        if (args.at(-1) === "manifest.json") return JSON.stringify({ mode: "aot", openclaw: { commit: sha("a"), version: "2026.12.20" } });
+        if (args.at(-1) === "package/package.json") return JSON.stringify({ version: "2026.12.20" });
+        return JSON.stringify({ commit: sha("a") });
+      }
+      return cloud.run(command, args);
+    });
+    const download = vi.fn(async (url: string) => {
+      if (url.endsWith(objectName("aot", digest("aot bytes")))) return Buffer.from("aot bytes");
+      if (url.endsWith(objectName("root", digest("root bytes")))) return Buffer.from("root bytes");
+      return Buffer.from("mattermost bytes");
+    });
+
+    await expect(publishBuild(
+      { checkout, root, mattermost, "release-tag": "t", "runtime-mode": "bun-aot", "skip-model-catalog": true },
+      { run, download, writePin: vi.fn() },
+    )).rejects.toThrow("--aot is required when --runtime-mode=bun-aot");
+
+    const pins: object[] = [];
+    const result = await publishBuild(
+      { checkout, root, mattermost, aot, "runtime-mode": "bun-aot", "release-tag": "gateway-aaaaaaaaaaaa-20261221", "skip-model-catalog": true },
+      { run, download, writePin: pin => pins.push(pin) },
+    );
+    expect(result.pin).toEqual({
+      upstreamRef: "main",
+      sourceSha: sha("a"),
+      openclawObject: objectName("root", digest("root bytes")),
+      mattermostObject: objectName("mattermost", digest("mattermost bytes")),
+      openclawSha256: digest("root bytes"),
+      mattermostSha256: digest("mattermost bytes"),
+      aotObject: objectName("aot", digest("aot bytes")),
+      aotSha256: digest("aot bytes"),
+      runtimeMode: "bun-aot",
+      releaseRepository: "ceckert/openclaw",
+      releaseTag: "gateway-aaaaaaaaaaaa-20261221",
+    });
+    expect(pins).toEqual([result.pin]);
+    expect(result.objects.map(object => object.kind)).toEqual(["root", "mattermost", "aot"]);
+    expect(download).toHaveBeenCalledTimes(3);
+  });
 });

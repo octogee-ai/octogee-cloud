@@ -8,7 +8,7 @@ const broker = vi.hoisted(() => ({
   fetch: vi.fn<typeof internalFetch>(),
   webSocket: vi.fn(function () { throw new Error('Unexpected STT WebSocket in HTTP TTS broker wiring'); }),
 }));
-vi.mock('openclaw/plugin-sdk/core', () => ({ definePluginEntry: (entry: unknown) => entry }));
+vi.mock('openclaw/plugin-sdk/plugin-entry', () => ({ definePluginEntry: (entry: unknown) => entry }));
 vi.mock('@octogee/core/internal-fetch', () => ({ internalFetch: broker.fetch }));
 vi.mock('ws', () => ({ WebSocket: broker.webSocket }));
 vi.mock('openclaw/plugin-sdk/realtime-voice', async () => {

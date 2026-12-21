@@ -15,20 +15,45 @@ const common = {
 
 export const PLATFORM_EDGE = { dockerfile: "gateway-edge/Dockerfile" };
 
-const requireImmutable = (tag, label) => {
-  if (!/^inputs-[a-f0-9]{64}$/.test(tag ?? "")) throw new Error(`An immutable ${label} is required`);
+const RUNTIME_MODES = ["node", "bun-aot"];
+const BASE_PATTERNS = {
+  node: { label: "gateway base", base: /^inputs-[a-f0-9]{64}$/, isolated: /^inputs-[a-f0-9]{64}-builder-[a-f0-9]{12}$/ },
+  "bun-aot": { label: "AOT gateway base", base: /^inputs-aot-[a-f0-9]{64}$/, isolated: /^inputs-aot-[a-f0-9]{64}-builder-[a-f0-9]{12}$/ },
 };
 
-function validateBakeInputs({ repository, sha, base, isolatedBase, nodeBase, build }) {
+const requireImmutable = (tag, label, pattern = BASE_PATTERNS.node.base) => {
+  if (!pattern.test(tag ?? "")) throw new Error(`An immutable ${label} is required`);
+};
+
+function validateBakeInputs({ repository, sha, base, isolatedBase, nodeBase, runtimeMode = "node", build }) {
   if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error("A full source SHA is required");
   if (!/^[a-z0-9.-]+\/[a-z0-9-]+\/[a-z0-9-]+$/.test(repository)) throw new Error("Invalid registry repository");
-  requireImmutable(base, "gateway base");
-  if (!/^inputs-[a-f0-9]{64}-builder-[a-f0-9]{12}$/.test(isolatedBase ?? "") || !isolatedBase.startsWith(`${base}-`)) {
+  if (!RUNTIME_MODES.includes(runtimeMode)) throw new Error(`Unsupported OpenClaw runtime mode: ${runtimeMode}`);
+  const modePatterns = BASE_PATTERNS[runtimeMode];
+  requireImmutable(base, modePatterns.label, modePatterns.base);
+  if (!modePatterns.isolated.test(isolatedBase ?? "") || !isolatedBase.startsWith(`${base}-`)) {
     throw new Error("An immutable isolated base over the gateway base is required");
   }
   if (nodeBase) requireImmutable(nodeBase, "node base");
   const unknown = build.images.filter(image => !IMAGES.includes(image));
   if (unknown.length) throw new Error(`Unknown gateway image: ${unknown.join(", ")}`);
+}
+
+function runtimeModeArgs(runtimeMode) {
+  return runtimeMode === "bun-aot" ? { OPENCLAW_RUNTIME_MODE: "bun-aot" } : {};
+}
+
+function baseTargetDefinition({ repository, baseRef, runtimeMode }) {
+  const modeArgs = runtimeModeArgs(runtimeMode);
+  return {
+    ...common,
+    "cache-from": [`type=registry,ref=${repository}/cache/${BASE}:buildcache`],
+    "cache-to": [`type=registry,ref=${repository}/cache/${BASE}:buildcache,mode=max`],
+    dockerfile: "gateway/Dockerfile.base",
+    target: "gateway-runtime",
+    tags: [baseRef],
+    ...(Object.keys(modeArgs).length ? { args: modeArgs } : {}),
+  };
 }
 
 function edgeDefinition(edge, { repository, nodeBase, build }, cwd = process.cwd()) {
@@ -42,14 +67,15 @@ function edgeDefinition(edge, { repository, nodeBase, build }, cwd = process.cwd
   return { ...edge, contexts: { ...edge.contexts, [NODE_BASE_IMAGE]: source } };
 }
 
-export function gatewayBakePlan({ repository, sha, base, isolatedBase, nodeBase = "", toolchain, build, edge = PLATFORM_EDGE }, cwd = process.cwd()) {
-  validateBakeInputs({ repository, sha, base, isolatedBase, nodeBase, build });
+export function gatewayBakePlan({ repository, sha, base, isolatedBase, nodeBase = "", runtimeMode = "node", toolchain, build, edge = PLATFORM_EDGE }, cwd = process.cwd()) {
+  validateBakeInputs({ repository, sha, base, isolatedBase, nodeBase, runtimeMode, build });
   const short = sha.slice(0, 7);
   const baseRef = { [BASE]: `${repository}/${BASE}:${base}`, [ISOLATED_BASE]: `${repository}/${ISOLATED_BASE}:${isolatedBase}` };
   const inRun = { [BASE]: build.base, [ISOLATED_BASE]: build.isolatedBase };
   const from = name => inRun[name] ? `target:${name}` : `docker-image://${baseRef[name]}`;
   const systemContext = { [SYSTEM]: `target:${SYSTEM}` };
   const systemArg = { GATEWAY_SYSTEM_IMAGE: SYSTEM };
+  const runtimeModeArg = runtimeModeArgs(runtimeMode);
   const cached = name => ({
     "cache-from": [`type=registry,ref=${repository}/cache/${name}:buildcache`],
     "cache-to": [`type=registry,ref=${repository}/cache/${name}:buildcache,mode=max`],
@@ -60,15 +86,13 @@ export function gatewayBakePlan({ repository, sha, base, isolatedBase, nodeBase 
     labels: { "org.opencontainers.image.revision": sha },
   });
   const product = productContext(cwd);
-  const runtimeArgs = { OPENCLAW_RUNTIME_PLUGINS: "mattermost,parallel-plugin,codex", ...systemArg };
+  const runtimeArgs = { OPENCLAW_RUNTIME_PLUGINS: "mattermost,parallel-plugin,codex", ...systemArg, ...runtimeModeArg };
   const candidates = {
-    [BASE]: build.base && {
-      ...common, ...cached(BASE), dockerfile: "gateway/Dockerfile.base", target: "gateway-runtime", tags: [baseRef[BASE]],
-    },
+    [BASE]: build.base && baseTargetDefinition({ repository, baseRef: baseRef[BASE], runtimeMode }),
     [ISOLATED_BASE]: build.isolatedBase && {
       ...common, dockerfile: "gateway/Dockerfile.isolated-base", tags: [baseRef[ISOLATED_BASE]],
       contexts: { [BASE]: from(BASE), ...systemContext },
-      args: { ...systemArg, BUILDER_TOOLCHAIN_LOCK_SHA256: toolchain.lockSha256, BUILDER_TOOL_GROUPS_SHA256: toolchain.groupsSha256 },
+      args: { ...systemArg, ...runtimeModeArg, BUILDER_TOOLCHAIN_LOCK_SHA256: toolchain.lockSha256, BUILDER_TOOL_GROUPS_SHA256: toolchain.groupsSha256 },
     },
     [NODE_BASE_IMAGE]: Boolean(nodeBase && build.nodeBase) && {
       ...common, ...cached(NODE_BASE_IMAGE), dockerfile: NODE_BASE_DOCKERFILE, tags: [nodeBaseRef(repository, nodeBase)],
@@ -111,7 +135,7 @@ function edgeNeedsNodeBase(edge, nodeBase, images, root) {
 }
 
 export async function buildGatewayImages(
-  { repository, sha, base, isolatedBase, nodeBase = "", toolchain, edge, force = false, root = process.cwd() },
+  { repository, sha, base, isolatedBase, nodeBase = "", runtimeMode = "node", toolchain, edge, force = false, root = process.cwd() },
   { exists, script, bake, prepareBase, now = Date.now },
 ) {
   const short = sha.slice(0, 7);
@@ -130,7 +154,7 @@ export async function buildGatewayImages(
   if (edgeNeedsNodeBase(edge, nodeBase, build.images, root)) {
     build.nodeBase = !(await exists(nodeBaseRef(repository, nodeBase)));
   }
-  const plan = gatewayBakePlan({ repository, sha, base, isolatedBase, nodeBase, toolchain, build, edge }, root);
+  const plan = gatewayBakePlan({ repository, sha, base, isolatedBase, nodeBase, runtimeMode, toolchain, build, edge }, root);
   const started = now();
   if (plan.group.default.targets.length) {
     if (build.base || plan.target[SYSTEM]) await prepareBase();

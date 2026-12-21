@@ -1587,6 +1587,9 @@ func ConvergeOnce(
 		if outstandingCheckpointRequestedAt(signal) == nil {
 			SyncUserDesk(ctx, deps, bundle)
 		}
+		if err := WithdrawOpenShellState(ctx, deps, bundle); err != nil {
+			deps.Log(fmt.Sprintf("[vm-gateway-agent] openshell withdrawal warning: %s", err.Error()))
+		}
 		inspectUnusedScratch(ctx, deps, identity.InstanceID)
 		if next.PendingImagePrune != nil && deps.Now() >= next.PendingImagePrune.DueAt {
 			reclaimUnusedImages(ctx, deps, next.PendingImagePrune.BundleVersion)
@@ -1601,6 +1604,9 @@ func ConvergeOnce(
 		if err := HotReloadOpenShellPolicies(ctx, deps, bundle.OpenShell.Workspace, openShellState.PolicyFingerprint); err != nil {
 			deps.Log(fmt.Sprintf("[vm-gateway-agent] openshell policy hot-reload retry pending: %s", err.Error()))
 		}
+	}
+	if err := WithdrawOpenShellState(ctx, deps, bundle); err != nil {
+		deps.Log(fmt.Sprintf("[vm-gateway-agent] openshell withdrawal warning: %s", err.Error()))
 	}
 	pendingPrune := scheduleOrReclaimUnusedImages(ctx, deps, bundle.Version)
 	SyncUserDesk(ctx, deps, bundle)

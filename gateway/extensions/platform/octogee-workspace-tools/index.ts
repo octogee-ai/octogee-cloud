@@ -14,7 +14,8 @@
  * vi.mocks the SDK import.
  */
 
-import { definePluginEntry, jsonResult } from "openclaw/plugin-sdk/core";
+import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
+import { jsonResult } from "openclaw/plugin-sdk/tool-results";
 import { Type } from "typebox";
 
 import { resolveLane, type WorkspaceToolContext } from "./slug.js";

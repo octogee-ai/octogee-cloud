@@ -356,7 +356,7 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	var pod kube.GatewayPodDiagnostic
 	switch {
 	case obs.Status == kube.PodStatusMissing && obs.TotalPods == 0:
-	case source.DesiredStatus != "paused" && obs.TotalPods == 1 && len(obs.Pods) == 1 && value(obs.Pods[0].UID) != "" && obs.Pods[0].Name != "":
+	case (source.DesiredStatus != "paused" || source.GatewayClass == "isolated" && r.rt != nil && value(r.rt.Runtime) == "cluster") && obs.TotalPods == 1 && len(obs.Pods) == 1 && value(obs.Pods[0].UID) != "" && obs.Pods[0].Name != "":
 		pod = obs.Pods[0]
 	default:
 		return finish(errors.New("ambiguous gateway pods before retirement"))

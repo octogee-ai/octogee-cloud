@@ -1,0 +1,105 @@
+name: Build OpenClaw AOT archive
+
+on:
+  workflow_dispatch:
+    inputs:
+      openclaw_repository:
+        description: OpenClaw GitHub repository (owner/repo)
+        type: string
+        default: ceckert/openclaw
+      source_sha:
+        description: Full 40-character OpenClaw commit SHA to compile
+        type: string
+        required: true
+      apply_carry_patches:
+        description: Apply Octogee AOT carry patches before building
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-aot:
+    name: Build OpenClaw AOT (linux-x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 210
+    permissions:
+      contents: read
+    steps:
+      - name: Free runner disk space and configure 16 GiB NVMe swap
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/julia*
+          sudo fallocate -l 16G /swapfile-aot
+          sudo chmod 600 /swapfile-aot
+          sudo mkswap /swapfile-aot
+          sudo swapon /swapfile-aot
+          sudo sysctl vm.swappiness=10
+          free -h
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+        with:
+          node-version: 24.24.0
+
+      - name: Fetch OpenClaw, apply carry patches, and build AOT archive
+        env:
+          OPENCLAW_REPO: ${{ inputs.openclaw_repository }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          APPLY_CARRY: ${{ inputs.apply_carry_patches }}
+        run: |
+          set -euo pipefail
+          [[ "$OPENCLAW_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
+            echo "Invalid openclaw_repository: $OPENCLAW_REPO" >&2
+            exit 1
+          }
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]] || {
+            echo "Invalid source_sha: $SOURCE_SHA" >&2
+            exit 1
+          }
+          [[ "$APPLY_CARRY" == "true" || "$APPLY_CARRY" == "false" ]] || {
+            echo "Invalid apply_carry_patches: $APPLY_CARRY" >&2
+            exit 1
+          }
+
+          rm -rf /tmp/openclaw-checkout "$RUNNER_TEMP/aot-out"
+          mkdir -p /tmp/openclaw-checkout "$RUNNER_TEMP/aot-out"
+          git -C /tmp/openclaw-checkout init -q
+          git -C /tmp/openclaw-checkout remote add origin "https://github.com/${OPENCLAW_REPO}.git"
+          git -C /tmp/openclaw-checkout fetch --depth 1 origin "$SOURCE_SHA"
+          git -C /tmp/openclaw-checkout checkout --detach FETCH_HEAD
+          actual_sha="$(git -C /tmp/openclaw-checkout rev-parse HEAD)"
+          if [[ "$actual_sha" != "$SOURCE_SHA" ]]; then
+            echo "Fetched HEAD $actual_sha does not match requested $SOURCE_SHA" >&2
+            exit 1
+          fi
+
+          if [[ "$APPLY_CARRY" == "true" ]]; then
+            node gateway/openclaw-tarball/aot/apply-carry-patches.mjs --checkout=/tmp/openclaw-checkout
+          fi
+
+          bash gateway/openclaw-tarball/aot/build-aot-archive.sh /tmp/openclaw-checkout "$RUNNER_TEMP/aot-out"
+
+          {
+            echo "### OpenClaw Bun AOT archive (${SOURCE_SHA:0:12})"
+            echo
+            echo "- Repository: \`${OPENCLAW_REPO}\`"
+            echo "- Commit: \`${SOURCE_SHA}\`"
+            echo "- Carry patches applied: \`${APPLY_CARRY}\`"
+            echo
+            echo '```text'
+            cat "$RUNNER_TEMP/aot-out/SHA256SUMS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openclaw-aot-linux-x64
+          path: ${{ runner.temp }}/aot-out/
+          if-no-files-found: error
+          retention-days: 90

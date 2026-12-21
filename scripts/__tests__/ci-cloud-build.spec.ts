@@ -180,6 +180,47 @@ describe("public platform image plan", () => {
     });
   });
 
+  it("supports bun-aot runtimeMode explicitly and via gateway/openclaw-tarball/current.json", () => {
+    const aotBaseTag = `inputs-aot-${"b".repeat(64)}`;
+    const aotIsolatedBaseTag = `${aotBaseTag}-builder-${"c".repeat(12)}`;
+    const { target } = plan({
+      platform: "linux/amd64",
+      images: ["octogee-gateway", "octogee-gateway-builder"],
+      load: true,
+      tagPrefix: "us-central1-docker.pkg.dev/octogee/octogee/",
+      baseTag: aotBaseTag,
+      isolatedBaseTag: aotIsolatedBaseTag,
+      runtimeMode: "bun-aot",
+    });
+    expect(target["octogee-gateway-base"].args).toEqual({ OPENCLAW_RUNTIME_MODE: "bun-aot" });
+    expect(target["octogee-gateway-base"].tags).toEqual([`us-central1-docker.pkg.dev/octogee/octogee/octogee-gateway-base:${aotBaseTag}`]);
+    expect(target["octogee-gateway-builder-base"].args).toMatchObject({ OPENCLAW_RUNTIME_MODE: "bun-aot" });
+    expect(target["octogee-gateway"].args).toMatchObject({ OPENCLAW_RUNTIME_MODE: "bun-aot" });
+    expect(target["octogee-gateway-builder"].args).toMatchObject({ OPENCLAW_RUNTIME_MODE: "bun-aot" });
+
+    const fixture = mkdtempSync(join(tmpdir(), "cloud-build-pin-runtime-"));
+    try {
+      mkdirSync(join(fixture, "gateway/openclaw-tarball"), { recursive: true });
+      mkdirSync(join(fixture, "gateway/isolated-toolchain"), { recursive: true });
+      writeFileSync(join(fixture, "gateway/Dockerfile"), "FROM scratch\n");
+      writeFileSync(join(fixture, "gateway/Dockerfile.base"), "FROM scratch\n");
+      writeFileSync(join(fixture, "gateway/Dockerfile.isolated-base"), "FROM scratch\n");
+      writeFileSync(join(fixture, "gateway/isolated-toolchain/package-lock.json"), "{}\n");
+      writeFileSync(join(fixture, "gateway/isolated-toolchain/groups.json"), "{}\n");
+      writeFileSync(join(fixture, "gateway/openclaw-tarball/current.json"), JSON.stringify({ runtimeMode: "bun-aot" }));
+
+      const fromPin = plan({ root: fixture, platform: "linux/amd64", images: ["octogee-gateway"] });
+      expect(fromPin.target["octogee-gateway-base"].args).toEqual({ OPENCLAW_RUNTIME_MODE: "bun-aot" });
+      expect(fromPin.target["octogee-gateway"].args).toMatchObject({ OPENCLAW_RUNTIME_MODE: "bun-aot" });
+
+      const overridden = plan({ root: fixture, platform: "linux/amd64", images: ["octogee-gateway"], runtimeMode: "node" });
+      expect(overridden.target["octogee-gateway-base"].args).toBeUndefined();
+      expect(overridden.target["octogee-gateway"].args).not.toHaveProperty("OPENCLAW_RUNTIME_MODE");
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     [{ push: true }, "tag prefix"],
     [{ push: true, load: true, tagPrefix: "x/" }, "either load or push"],
@@ -397,13 +438,15 @@ describe("product tripwire", () => {
   ]);
   const exists = (path: string) => source.has(path);
 
-  it("passes files that come from the platform tree, system files and third-party packages", () => {
+  it("passes files that come from the platform tree, system files, Bun AOT OpenClaw runtime, and third-party packages", () => {
     expect(productFindings([
       "app/core/dist/identity-provider.js",
       "octogee/shared/dist/types/user.d.ts",
       "octogee/extensions/octogee-chat-tools/index.ts",
       "app/node_modules/express/index.js",
       "usr/local/lib/node_modules/openclaw/dist/product/x.js",
+      "opt/openclaw-aot/openclaw",
+      "opt/openclaw-aot/runtime/dist/product/x.js",
       "app/gateway-edge/dist/",
     ], exists)).toEqual([]);
   });

@@ -20,7 +20,12 @@ try {
     const configPath = path.join(stateDir, "openclaw.json"), tokenPath = path.join(home, "broker-token");
     copyFileSync(path.join(templates, template), configPath);
     writeFileSync(tokenPath, "config-validation-token", { mode: 0o600 });
-    const result = spawnSync(process.execPath, [cli, "config", "validate", "--json"], {
+    const isJsEntrypoint = /\.[cm]?js$/u.test(cli);
+    const spawnCmd = isJsEntrypoint ? process.execPath : cli;
+    const spawnArgs = isJsEntrypoint
+      ? [cli, "config", "validate", "--json"]
+      : ["config", "validate", "--json"];
+    const result = spawnSync(spawnCmd, spawnArgs, {
       encoding: "utf8", timeout: 120_000, maxBuffer: 4 * 1024 * 1024,
       env: { ...process.env, HOME: home, OPENCLAW_STATE_DIR: stateDir, OPENCLAW_CONFIG_PATH: configPath, OPENCLAW_OFFLINE: "1",
         OPENCLAW_AGENT_STORE_DSN: "postgresql://config-validation@127.0.0.1:5432/config_validation",

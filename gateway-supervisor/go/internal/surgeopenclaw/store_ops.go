@@ -690,8 +690,14 @@ func runOpenClawCLI(ctx context.Context, binary string, args []string, env map[s
 func resolveExpectedAgentSchemaVersion(ctx context.Context, root, agentID string, env map[string]string, assertCurrent func() error) (int, error) {
 	if v, err := runtimerestore.ImageAgentSchemaVersion(); err == nil && v > 0 {
 		return v, nil
-	} else if _, statErr := os.Lstat("/usr/local/lib/node_modules/openclaw/octogee-agent-schema.json"); statErr == nil || !errors.Is(statErr, os.ErrNotExist) {
-		return 0, err
+	} else {
+		installRoot, _, resolveErr := runtimerestore.ResolveOpenClawInstallPaths("")
+		if resolveErr != nil {
+			return 0, err
+		}
+		if _, statErr := os.Lstat(filepath.Join(installRoot, "octogee-agent-schema.json")); statErr == nil || !errors.Is(statErr, os.ErrNotExist) {
+			return 0, err
+		}
 	}
 	importDescriptorMu.Lock()
 	defer importDescriptorMu.Unlock()
