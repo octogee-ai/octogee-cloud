@@ -1,6 +1,6 @@
 module github.com/octogee-ai/octogee-cloud/gateway-edge/go
 
-go 1.27.4
+go 1.27.5
 
 require github.com/octogee-ai/octogee-cloud/gateway-supervisor/go v0.0.0
 

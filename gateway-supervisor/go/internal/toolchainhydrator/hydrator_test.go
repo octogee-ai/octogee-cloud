@@ -61,12 +61,12 @@ func sha256Hex(b []byte) string {
 
 func fixtureNPMPackages() map[string]string {
 	return map[string]string{
-		"@anthropic-ai/claude-code": "2.1.337",
+		"@anthropic-ai/claude-code": "2.1.347",
 		"@openai/codex":             "0.160.0",
 		"@sparticuz/chromium":       "149.0.0",
 		"firebase-tools":            "15.28.2",
 		"npm-check-updates":         "23.1.0",
-		"pnpm":                      "12.27.0",
+		"pnpm":                      "12.29.0",
 		"tsx":                       "4.23.15",
 		"typescript":                "5.9.3",
 	}
@@ -82,7 +82,7 @@ func fixtureGroupsBytes(t *testing.T) []byte {
 				"enabled":  true,
 				"delivery": "npm",
 				"npmPackages": map[string]any{
-					"@anthropic-ai/claude-code": "2.1.337",
+					"@anthropic-ai/claude-code": "2.1.347",
 					"@openai/codex":             "0.160.0",
 				},
 				"commands": []string{"claude", "codex"},
@@ -101,7 +101,7 @@ func fixtureGroupsBytes(t *testing.T) []byte {
 				"npmPackages": map[string]any{
 					"firebase-tools":    "15.28.2",
 					"npm-check-updates": "23.1.0",
-					"pnpm":              "12.27.0",
+					"pnpm":              "12.29.0",
 					"tsx":               "4.23.15",
 					"typescript":        "5.9.3",
 				},
@@ -127,7 +127,7 @@ func fixtureLockMap() map[string]any {
 			"dependencies": pkgs,
 		},
 		"node_modules/@anthropic-ai/claude-code": map[string]any{
-			"version":          "2.1.337",
+			"version":          "2.1.347",
 			"integrity":        "sha512-Y2xhdWRl",
 			"hasInstallScript": true,
 			"bin":              map[string]any{"claude": "bin/claude.exe"},
@@ -201,9 +201,9 @@ func writePinnedInputs(t *testing.T, dir string) (pkgPath, lockPath, lockSha, gr
 		"private":      true,
 		"dependencies": fixtureNPMPackages(),
 		"allowScripts": map[string]bool{
-			"@anthropic-ai/claude-code@2.1.337": true,
+			"@anthropic-ai/claude-code@2.1.347": true,
 			"esbuild@0.28.2":                    true,
-			"pnpm@12.27.0":                      true,
+			"pnpm@12.29.0":                      true,
 			"protobufjs@7.6.6":                  true,
 			"re2@1.27.0":                        true,
 		},
@@ -237,7 +237,7 @@ func fakeInstall(t *testing.T, destination string) {
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte("#!/bin/sh\necho '2.1.337 (Claude Code)'\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte("#!/bin/sh\necho '2.1.347 (Claude Code)'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte("#!/bin/sh\necho 'codex-cli 0.160.0'\n"), 0o755); err != nil {
@@ -391,7 +391,7 @@ func TestHydrateFailuresAndDigestChecks(t *testing.T) {
 		t.Fatalf("expected invalid-command-version:claude, got %v", err)
 	}
 	detail, _ := ReadToolchainDetail(root)
-	if detail == nil || detail.ReasonCode != "invalid-command-version:claude" || !strings.Contains(detail.Diagnostic, "claude --version expected 2.1.337") {
+	if detail == nil || detail.ReasonCode != "invalid-command-version:claude" || !strings.Contains(detail.Diagnostic, "claude --version expected 2.1.347") {
 		t.Fatalf("unexpected detail: %+v", detail)
 	}
 }

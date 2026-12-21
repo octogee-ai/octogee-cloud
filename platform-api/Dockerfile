@@ -1,7 +1,7 @@
 ARG NODE_BASE_IMAGE=octogee-node-base
 FROM ${NODE_BASE_IMAGE} AS platform-npm
 
-FROM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS go-builder
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS go-builder
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /go-src
@@ -30,7 +30,7 @@ RUN --network=none set -eu; \
     && cp build/Release/better_sqlite3.node /tmp/better_sqlite3.node
 
 FROM node:26.15.1-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
-ARG OS_PACKAGE_REFRESH=2026-12-07
+ARG OS_PACKAGE_REFRESH=2026-12-21
 RUN test -n "$OS_PACKAGE_REFRESH" && apt-get update && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/* /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx

@@ -1,3 +1,3 @@
 module github.com/octogee-ai/octogee-cloud/vm-gateway-agent
 
-go 1.27.4
+go 1.27.5

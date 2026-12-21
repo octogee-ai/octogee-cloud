@@ -2,16 +2,16 @@ FROM scratch AS product
 COPY charts/octogee/values*.yaml /charts/octogee/
 COPY charts/octogee-gateway/values*.yaml /charts/octogee-gateway/
 
-FROM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS builder
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH
-ARG HELM_VERSION=v4.3.1
-ARG KUBECTL_VERSION=v1.36.6
+ARG HELM_VERSION=v4.3.3
+ARG KUBECTL_VERSION=v1.36.8
 
 RUN apk add --no-cache ca-certificates curl tar \
     && case "${TARGETARCH}" in \
-         amd64) HELM_SHA256=0403a88ae20913d11b10a2467b50087721fea7581736da6b9d3992f5357fe54b; KUBECTL_SHA256=29818b6729dc9262b692307470d0558d027725e738be5dd47c760261868a2634 ;; \
-         arm64) HELM_SHA256=8cf8f66ecbc252ac8f7f06cca68aba88508ddfde3a6a34feb1678ad1694b4f88; KUBECTL_SHA256=35507ef408c3d38849e5d3203e18f8e861db822aa664101a9ced0869edd06046 ;; \
+         amd64) HELM_SHA256=6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656; KUBECTL_SHA256=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d ;; \
+         arm64) HELM_SHA256=4df87b2eb63600185b960efb3eb16524e4cc50a0165555943639fae4ca462637; KUBECTL_SHA256=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb ;; \
          *) echo "Unsupported controller architecture: ${TARGETARCH}" >&2; exit 1 ;; \
        esac \
     && mkdir -p /out/usr/bin /out/usr/local/bin \
