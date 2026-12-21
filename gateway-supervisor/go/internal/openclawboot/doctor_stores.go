@@ -104,10 +104,7 @@ func (d *sourceDoctor) metadata(ctx context.Context, version int, exact bool) er
 	return nil
 }
 
-const (
-	systemDreamingDeclarationKey = "memory-core:memory-dreaming-promotion"
-	schedulerOwnersPostgresQuery = "SELECT DISTINCT agent_id, owner_agent_id, declaration_key FROM $schema.cron_jobs"
-)
+const systemDreamingDeclarationKey = "memory-core:memory-dreaming-promotion"
 
 func isBuiltinSystemCronRow(row map[string]any) bool {
 	agent, hasAgent := row["agent_id"]
@@ -152,7 +149,7 @@ func (d *sourceDoctor) checkScheduler(ctx context.Context) error {
 		if err != nil {
 			return errors.New("invalid scheduler PostgreSQL store")
 		}
-		rows, err = d.ops.QueryPostgresStore(ctx, *anchor, schedulerOwnersPostgresQuery)
+		rows, err = runtimerestore.QuerySchedulerOwnersInPostgres(ctx, d.ops, *anchor)
 	} else {
 		if d.scheduler != nil {
 			return errors.New("scheduler PostgreSQL state anchor missing")

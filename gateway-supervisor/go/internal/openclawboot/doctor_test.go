@@ -26,6 +26,7 @@ type testDoctorOps struct {
 	owner            string
 	schedulerRows    []map[string]any
 	schedulerAnchor  *runtimerestore.PostgresAnchor
+	schedulerCols    []string
 	schedulerQueries []string
 }
 
@@ -36,6 +37,18 @@ func (o *testDoctorOps) ReadPostgresAgentAnchor(_ context.Context, path string) 
 	return &runtimerestore.PostgresAnchor{StoreID: doctorUUID, Schema: "fixture"}, nil
 }
 func (o *testDoctorOps) QueryPostgresStore(_ context.Context, _ runtimerestore.PostgresAnchor, query string) ([]map[string]any, error) {
+	if strings.Contains(query, "information_schema.columns") {
+		o.schedulerQueries = append(o.schedulerQueries, query)
+		cols := o.schedulerCols
+		if cols == nil {
+			cols = []string{"owner_agent_id", "declaration_key"}
+		}
+		rows := make([]map[string]any, 0, len(cols))
+		for _, c := range cols {
+			rows = append(rows, doctorObject{"column_name": c})
+		}
+		return rows, nil
+	}
 	if strings.Contains(query, "cron_jobs") {
 		o.schedulerQueries = append(o.schedulerQueries, query)
 		if o.schedulerRows != nil {
@@ -351,29 +364,63 @@ func TestCheckSchedulerSystemCron(t *testing.T) {
 		})
 	}
 
-	t.Run("postgres_query_selects_owner_and_declaration_key", func(t *testing.T) {
-		d, _, anchor := doctorFixture(t)
-		d.root = d.env("OPENCLAW_STATE_DIR")
-		snap, err := snapshot(anchor)
-		if err != nil {
-			t.Fatal(err)
-		}
-		d.stores = []doctorStore{{id: doctorID, anchor: runtimerestore.PostgresAnchor{StoreID: doctorUUID, Schema: "agent_schema"}, file: snap}}
-		ops := &testDoctorOps{
-			version:         16,
-			schedulerAnchor: &runtimerestore.PostgresAnchor{StoreID: "11111111-1111-4111-8111-111111111111", Schema: "state_schema"},
-			schedulerRows:   []map[string]any{dreamingRow, tenantRow},
-		}
-		d.ops = ops
-		if err := d.checkScheduler(t.Context()); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(ops.schedulerQueries) != 1 ||
-			!strings.Contains(ops.schedulerQueries[0], "owner_agent_id") ||
-			!strings.Contains(ops.schedulerQueries[0], "declaration_key") {
-			t.Fatalf("expected cron_jobs query to select owner_agent_id and declaration_key, got %v", ops.schedulerQueries)
-		}
-	})
+	for _, tc := range []struct {
+		name      string
+		cols      []string
+		rows      []map[string]any
+		wantQuery string
+		wantErr   string
+	}{
+		{
+			name:      "postgres_query_selects_owner_and_declaration_key",
+			cols:      []string{"owner_agent_id", "declaration_key"},
+			rows:      []map[string]any{dreamingRow, tenantRow},
+			wantQuery: "SELECT DISTINCT agent_id, owner_agent_id, declaration_key FROM $schema.cron_jobs",
+		},
+		{
+			name:      "postgres_legacy_schema_tenant_only",
+			cols:      []string{},
+			rows:      []map[string]any{{"agent_id": doctorID}},
+			wantQuery: "SELECT DISTINCT agent_id FROM $schema.cron_jobs",
+		},
+		{
+			name:      "postgres_legacy_schema_missing_owner_null_agent_fails_closed",
+			cols:      []string{"declaration_key"},
+			rows:      []map[string]any{{"agent_id": nil}},
+			wantQuery: "SELECT DISTINCT agent_id FROM $schema.cron_jobs",
+			wantErr:   wantErr,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _, anchor := doctorFixture(t)
+			d.root = d.env("OPENCLAW_STATE_DIR")
+			snap, err := snapshot(anchor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.stores = []doctorStore{{id: doctorID, anchor: runtimerestore.PostgresAnchor{StoreID: doctorUUID, Schema: "agent_schema"}, file: snap}}
+			ops := &testDoctorOps{
+				version:         16,
+				schedulerAnchor: &runtimerestore.PostgresAnchor{StoreID: "11111111-1111-4111-8111-111111111111", Schema: "state_schema"},
+				schedulerCols:   tc.cols,
+				schedulerRows:   tc.rows,
+			}
+			d.ops = ops
+			err = d.checkScheduler(t.Context())
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want %q", err, tc.wantErr)
+			}
+			if len(ops.schedulerQueries) != 2 ||
+				!strings.Contains(ops.schedulerQueries[0], "table_schema = 'state_schema'") ||
+				ops.schedulerQueries[1] != tc.wantQuery {
+				t.Fatalf("unexpected scheduler queries: got %v, want %q", ops.schedulerQueries, tc.wantQuery)
+			}
+		})
+	}
 }
 
 func TestCheckSchedulerSQLiteSystemCron(t *testing.T) {
