@@ -16,6 +16,7 @@ const GATEWAY_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 const DIGEST_IMAGE_RE = /^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$/;
 const DESKTOP_IMAGE_RE = /^octogee-computer-[a-f0-9]{24}$/;
 const RESERVED_PASSTHROUGH_FLAGS = new Set(["--mode", "--target", "--output"]);
+const REQUIRED_GATE_IDS = ["PT-1", "PT-2", "PT-3", "PT-4", "PT-5", "PT-6", "PT-7", "PT-8", "PT-9"];
 
 export function sha256Hex(input) {
   return createHash("sha256").update(input).digest("hex");
@@ -100,7 +101,7 @@ export function parseCliArgs(argv) {
         break;
       }
       const flag = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
-      let step = 1;
+      let step;
       switch (flag) {
         case "--gateway-id": {
           const res = readFlagValue(rest, index, flag);
@@ -169,7 +170,7 @@ export function parseCliArgs(argv) {
   while (index < rest.length) {
     const arg = rest[index];
     const flag = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
-    let step = 1;
+    let step;
     switch (flag) {
       case "--gateway-id": {
         const res = readFlagValue(rest, index, flag);
@@ -268,6 +269,11 @@ export function evaluateQualificationReceipt(receiptRawBytes, options) {
       const failedGates = receipt.gates.filter((gate) => gate?.verdict !== "PASS").map((gate) => gate?.id ?? "unknown");
       if (failedGates.length > 0) {
         failures.push(`Qualification receipt contains non-passing gates: ${failedGates.join(", ")}.`);
+      }
+      const presentGateIds = new Set(receipt.gates.map((gate) => gate?.id));
+      const missingGates = REQUIRED_GATE_IDS.filter((id) => !presentGateIds.has(id));
+      if (missingGates.length > 0) {
+        failures.push(`Qualification receipt is missing required gates: ${missingGates.join(", ")}.`);
       }
     }
   }

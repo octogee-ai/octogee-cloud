@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -25,7 +26,6 @@ const (
 var (
 	openShellWorkspaceRe   = regexp.MustCompile(`^ocw-[a-f0-9]{15}$`)
 	openShellSandboxNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
-	openShellTokenRe       = regexp.MustCompile(`(?:^|[^a-z0-9])(ocw-[a-f0-9]{15})(?:[^a-z0-9]|$)`)
 )
 
 // ExpectedSharedOpenShellWorkspace derives the deterministic OpenShell
@@ -138,7 +138,22 @@ func isOpenShellNotFound(stdout, stderr []byte, err error) bool {
 	if err == nil {
 		return false
 	}
-	combined := strings.ToLower(string(stdout) + "\n" + string(stderr) + "\n" + err.Error())
+	if errors.Is(err, exec.ErrNotFound) {
+		return false
+	}
+	var execErr *exec.Error
+	if errors.As(err, &execErr) {
+		return false
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return false
+	}
+	respText := strings.TrimSpace(string(stdout) + "\n" + string(stderr))
+	if respText == "" {
+		return false
+	}
+	combined := strings.ToLower(respText)
 	if strings.Contains(combined, "unauthorized") ||
 		strings.Contains(combined, "unauthenticated") ||
 		strings.Contains(combined, "permission denied") ||
@@ -146,7 +161,8 @@ func isOpenShellNotFound(stdout, stderr []byte, err error) bool {
 		strings.Contains(combined, "deadline exceeded") ||
 		strings.Contains(combined, "connection refused") ||
 		strings.Contains(combined, "no such host") ||
-		strings.Contains(combined, "tls") {
+		strings.Contains(combined, "tls") ||
+		strings.Contains(combined, "executable file not found") {
 		return false
 	}
 	return strings.Contains(combined, "not found") || strings.Contains(combined, "does not exist")
@@ -199,7 +215,7 @@ func (c *CliOpenShellWorkspaceCleaner) exec(ctx context.Context, args []string) 
 
 func parseOpenShellNameList(raw []byte) ([]string, error) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
 	}
 	if trimmed[0] == '[' {
@@ -295,25 +311,13 @@ func (c *CliOpenShellWorkspaceCleaner) VerifyWorkspaceAbsent(ctx context.Context
 		return false, fmt.Errorf("openshell workspace list: %w", err)
 	}
 	names, parseErr := parseOpenShellNameList(stdout)
-	if parseErr == nil {
-		for _, name := range names {
-			if name == workspace {
-				return false, nil
-			}
+	if parseErr != nil {
+		return false, fmt.Errorf("openshell workspace list: %w", parseErr)
+	}
+	for _, name := range names {
+		if name == workspace {
+			return false, nil
 		}
-		return true, nil
 	}
-	// Fallback token match only if plain-text output is returned.
-	if openShellTokenRe.FindStringSubmatch(string(stdout)) != nil {
-		for _, match := range openShellTokenRe.FindAllStringSubmatch(string(stdout), -1) {
-			if len(match) >= 2 && match[1] == workspace {
-				return false, nil
-			}
-		}
-		return true, nil
-	}
-	if bytes.Equal(bytes.TrimSpace(stdout), []byte{}) {
-		return true, nil
-	}
-	return false, fmt.Errorf("openshell workspace list: %w", parseErr)
+	return true, nil
 }

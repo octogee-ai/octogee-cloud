@@ -39,36 +39,72 @@ func (f *fakeOpenShellCleaner) VerifyWorkspaceAbsent(ctx context.Context, worksp
 func TestOpenShellCleanerSelection(t *testing.T) {
 	// Default: nil when no OpenShell canary cleanup configured.
 	d := &deploymentReconciler{env: map[string]string{}}
-	if d.openShellCleaner() != nil {
-		t.Fatal("expected nil cleaner by default")
+	if cleaner, err := d.openShellCleaner(); err != nil || cleaner != nil {
+		t.Fatalf("expected (nil, nil) by default, got (%#v, %v)", cleaner, err)
 	}
 
-	// Canary JSON alone without explicit cleanup enable / CLI bin: stays nil.
+	// Canary JSON with enabled:true defaults cliBin to "openshell" unless explicitly opted out.
 	d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_JSON"] = `{"enabled":true,"gateway":"openshell","gatewayEndpoint":"https://worker.example:8080"}`
-	if d.openShellCleaner() != nil {
-		t.Fatal("expected nil cleaner without explicit cleanup enable or CLI bin")
-	}
-
-	// Explicit cleanup enable activates CliOpenShellWorkspaceCleaner.
-	d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"] = "true"
-	cleaner := d.openShellCleaner()
+	cleaner, err := d.openShellCleaner()
 	cli, ok := cleaner.(*migration.CliOpenShellWorkspaceCleaner)
-	if !ok || cli == nil || cli.GatewayEndpoint != "https://worker.example:8080" || cli.Gateway != "openshell" {
-		t.Fatalf("unexpected cleaner: %#v", cleaner)
+	if err != nil || !ok || cli == nil || cli.Binary != "openshell" || cli.GatewayEndpoint != "https://worker.example:8080" || cli.Gateway != "openshell" {
+		t.Fatalf("unexpected default cleaner: (%#v, %v)", cleaner, err)
 	}
 
-	// Kill switch disables CLI cleaner even if CLI bin is set.
+	// Explicit cleanup enable activates CliOpenShellWorkspaceCleaner with custom CLI bin.
+	d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"] = "true"
 	d.env["OCTOGEE_OPENSHELL_CLI_BIN"] = "/usr/local/bin/openshell"
-	d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"] = "false"
-	if d.openShellCleaner() != nil {
-		t.Fatal("expected kill switch to disable OpenShell cleaner")
+	cleaner, err = d.openShellCleaner()
+	cli, ok = cleaner.(*migration.CliOpenShellWorkspaceCleaner)
+	if err != nil || !ok || cli == nil || cli.Binary != "/usr/local/bin/openshell" {
+		t.Fatalf("unexpected explicit cleaner: (%#v, %v)", cleaner, err)
+	}
+
+	// Kill switch ("false" or "0") disables CLI cleaner even if CLI bin is set.
+	for _, off := range []string{"false", "0"} {
+		d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"] = off
+		if cleaner, err := d.openShellCleaner(); err != nil || cleaner != nil {
+			t.Fatalf("expected kill switch %q to disable OpenShell cleaner, got (%#v, %v)", off, cleaner, err)
+		}
+	}
+
+	// Malformed JSON and missing gatewayEndpoint fail closed on purge and verify.
+	delete(d.env, "OCTOGEE_OPENSHELL_CLEANUP_ENABLED")
+	d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_JSON"] = `{not-json`
+	c := userCleanup{Slug: "alice"}
+	if err := d.purgeOpenShellWorkspaces(context.Background(), c); err == nil {
+		t.Fatal("expected malformed canary JSON to fail closed on purge")
+	}
+	if err := d.verifyOpenShellWorkspacesAbsent(context.Background(), c); err == nil {
+		t.Fatal("expected malformed canary JSON to fail closed on verify")
+	}
+
+	d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_JSON"] = `{"enabled":true,"gateway":"openshell"}`
+	if err := d.purgeOpenShellWorkspaces(context.Background(), c); err == nil {
+		t.Fatal("expected missing gatewayEndpoint to fail closed on purge")
+	}
+	if err := d.verifyOpenShellWorkspacesAbsent(context.Background(), c); err == nil {
+		t.Fatal("expected missing gatewayEndpoint to fail closed on verify")
+	}
+
+	// Explicitly disabled canary JSON without explicit cleanup flag returns (nil, nil).
+	d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_JSON"] = `{"enabled":false}`
+	if cleaner, err := d.openShellCleaner(); err != nil || cleaner != nil {
+		t.Fatalf("expected disabled canary JSON to return (nil, nil), got (%#v, %v)", cleaner, err)
+	}
+
+	// Explicitly enabled cleanup with empty canary JSON fails closed.
+	d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"] = "true"
+	delete(d.env, "OCTOGEE_SHARED_OPENSHELL_CANARY_JSON")
+	if err := d.purgeOpenShellWorkspaces(context.Background(), c); err == nil {
+		t.Fatal("expected explicit enable with empty canary JSON to fail closed")
 	}
 
 	// Injected cleaner always wins.
 	injected := &fakeOpenShellCleaner{}
 	d.openshellCleaner = injected
-	if d.openShellCleaner() != injected {
-		t.Fatal("expected injected cleaner to take precedence")
+	if got, err := d.openShellCleaner(); err != nil || got != injected {
+		t.Fatalf("expected injected cleaner to take precedence, got (%#v, %v)", got, err)
 	}
 }
 

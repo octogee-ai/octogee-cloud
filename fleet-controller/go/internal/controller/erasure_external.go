@@ -18,35 +18,46 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
-func (d *deploymentReconciler) openShellCleaner() migration.OpenShellWorkspaceCleaner {
+func (d *deploymentReconciler) openShellCleaner() (migration.OpenShellWorkspaceCleaner, error) {
 	if d.openshellCleaner != nil {
-		return d.openshellCleaner
+		return d.openshellCleaner, nil
 	}
-	if strings.EqualFold(strings.TrimSpace(d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"]), "false") {
-		return nil
+	cleanupFlag := strings.ToLower(strings.TrimSpace(d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"]))
+	if cleanupFlag == "false" || cleanupFlag == "0" {
+		return nil, nil
 	}
 	raw := strings.TrimSpace(d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_JSON"])
-	if raw == "" {
-		return nil
+	explicitEnabled := cleanupFlag == "true"
+	if raw == "" && !explicitEnabled {
+		return nil, nil
 	}
-	cliBin := strings.TrimSpace(d.env["OCTOGEE_OPENSHELL_CLI_BIN"])
-	explicitEnabled := strings.EqualFold(strings.TrimSpace(d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"]), "true")
-	if cliBin == "" && !explicitEnabled {
-		return nil
+	if raw == "" {
+		return nil, errors.New("OpenShell cleanup enabled but OCTOGEE_SHARED_OPENSHELL_CANARY_JSON is empty")
 	}
 	var cfg struct {
 		Enabled         bool   `json:"enabled"`
 		Gateway         string `json:"gateway"`
 		GatewayEndpoint string `json:"gatewayEndpoint"`
 	}
-	if err := json.Unmarshal([]byte(raw), &cfg); err != nil || !cfg.Enabled || strings.TrimSpace(cfg.GatewayEndpoint) == "" {
-		return nil
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return nil, fmt.Errorf("invalid OCTOGEE_SHARED_OPENSHELL_CANARY_JSON: %w", err)
+	}
+	if !cfg.Enabled && !explicitEnabled {
+		return nil, nil
+	}
+	endpoint := strings.TrimSpace(cfg.GatewayEndpoint)
+	if endpoint == "" {
+		return nil, errors.New("OpenShell cleanup enabled but gatewayEndpoint is missing in OCTOGEE_SHARED_OPENSHELL_CANARY_JSON")
+	}
+	cliBin := strings.TrimSpace(d.env["OCTOGEE_OPENSHELL_CLI_BIN"])
+	if cliBin == "" {
+		cliBin = "openshell"
 	}
 	return &migration.CliOpenShellWorkspaceCleaner{
 		Binary:          cliBin,
 		Gateway:         cfg.Gateway,
-		GatewayEndpoint: cfg.GatewayEndpoint,
-	}
+		GatewayEndpoint: endpoint,
+	}, nil
 }
 
 func cleanupAgentIDs(c userCleanup) []string {
@@ -57,7 +68,10 @@ func cleanupAgentIDs(c userCleanup) []string {
 }
 
 func (d *deploymentReconciler) purgeOpenShellWorkspaces(ctx context.Context, c userCleanup) error {
-	cleaner := d.openShellCleaner()
+	cleaner, err := d.openShellCleaner()
+	if err != nil {
+		return err
+	}
 	if cleaner == nil {
 		return nil
 	}
@@ -76,7 +90,10 @@ func (d *deploymentReconciler) purgeOpenShellWorkspaces(ctx context.Context, c u
 }
 
 func (d *deploymentReconciler) verifyOpenShellWorkspacesAbsent(ctx context.Context, c userCleanup) error {
-	cleaner := d.openShellCleaner()
+	cleaner, err := d.openShellCleaner()
+	if err != nil {
+		return err
+	}
 	if cleaner == nil {
 		return nil
 	}

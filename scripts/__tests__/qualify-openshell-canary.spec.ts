@@ -52,6 +52,13 @@ function makeLiveReceipt(overrides: Record<string, unknown> = {}) {
     },
     gates: [
       { id: "PT-1", title: "Isolation", verdict: "PASS", checks: [], failures: [] },
+      { id: "PT-2", title: "Credentials", verdict: "PASS", checks: [], failures: [] },
+      { id: "PT-3", title: "Filesystem", verdict: "PASS", checks: [], failures: [] },
+      { id: "PT-4", title: "Sessions", verdict: "PASS", checks: [], failures: [] },
+      { id: "PT-5", title: "SSRF", verdict: "PASS", checks: [], failures: [] },
+      { id: "PT-6", title: "Capabilities", verdict: "PASS", checks: [], failures: [] },
+      { id: "PT-7", title: "Lifecycle", verdict: "PASS", checks: [], failures: [] },
+      { id: "PT-8", title: "Broker", verdict: "PASS", checks: [], failures: [] },
       { id: "PT-9", title: "Guardrails", verdict: "PASS", checks: [], failures: [] },
     ],
     ...overrides,
@@ -150,6 +157,22 @@ describe("qualify-openshell-canary qualify subcommand", () => {
     expect(failSummary.verdict).toBe("FAIL");
     expect(failSummary.failures.some((msg: string) => msg.includes('verdict must be "PASS"'))).toBe(true);
     expect(failSummary.failures.some((msg: string) => msg.includes('target must be "builder"'))).toBe(true);
+
+    const incompleteSummary = evaluateQualificationReceipt(
+      JSON.stringify(
+        makeLiveReceipt({
+          gates: [{ id: "PT-1", title: "Isolation", verdict: "PASS", checks: [], failures: [] }],
+        }),
+      ),
+      {
+        gatewayId: "gw-canary-01",
+        target: "builder",
+        sandboxImage: SANDBOX_IMAGE,
+        qualifiedDesktopImage: DESKTOP_IMAGE,
+      },
+    );
+    expect(incompleteSummary.verdict).toBe("FAIL");
+    expect(incompleteSummary.failures.some((msg: string) => msg.includes("missing required gates: PT-2"))).toBe(true);
   });
 
   it("validates CLI arguments and refuses attempts to override --mode", () => {
