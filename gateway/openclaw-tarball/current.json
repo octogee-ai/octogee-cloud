@@ -5,8 +5,8 @@
   "mattermostObject": "openclaw-mattermost-360ca279.tgz",
   "openclawSha256": "d17588e09112a9b2ed9c69408ccf604782c63f1519dc2f17854d6e11c3b7d091",
   "mattermostSha256": "360ca279c9e0cf8fae827a97a691110a2227cdb8890a9f4f52ddac86c314b3a6",
-  "aotObject": "openclaw-aot-a01411b2.tgz",
-  "aotSha256": "a01411b2f33729858bd7625dc6dad5f5fdb0a1a4b978da3e8a8793caec7edb92",
+  "aotObject": "openclaw-aot-0218982a.tgz",
+  "aotSha256": "0218982adcfa91b99e89cd98ead1d9245c68bb6b6d39626a27293517fc853fc5",
   "runtimeMode": "bun-aot",
   "releaseRepository": "ceckert/openclaw",
   "releaseTag": "gateway-3b7495c98e95-20261221"

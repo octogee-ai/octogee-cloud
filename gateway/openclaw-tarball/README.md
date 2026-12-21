@@ -377,8 +377,11 @@ tables. The worker guard and all 113 npm lock checks passed.
 Separate lint, format and policy checks passed. The root and Mattermost
 packers passed the plugin contracts, broker runtime, channel entry smoke and
 upstream package integrity check. The plugin declarations are unchanged.
-[Linux x64 Bun 1.5 AOT](https://github.com/octogee-ai/octogee-cloud/actions/runs/50848877543)
-uses the same overlay with the maintained AOT patches.
+[Linux x64 Bun 1.5 AOT](https://github.com/octogee-ai/octogee-cloud/actions/runs/50869254507)
+includes the Node host launcher from [#1605](https://github.com/octogee-ai/octogee-cloud/pull/1605)
+on the same overlay. It supersedes the [first build](https://github.com/octogee-ai/octogee-cloud/actions/runs/50848877543).
+The unpinned archive remains at `openclaw-aot-a01411b2.tgz#1797874752675489`
+(SHA-256 `a01411b2f33729858bd7625dc6dad5f5fdb0a1a4b978da3e8a8793caec7edb92`).
 
 All three packages passed generation-specific and [mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-3b7495c98e95-20261221)
 SHA-256 readback.
@@ -387,7 +390,7 @@ SHA-256 readback.
 | --- | --- | --- |
 | `openclaw-fork-d17588e0.tgz` | `1797874794634060` | `d17588e09112a9b2ed9c69408ccf604782c63f1519dc2f17854d6e11c3b7d091` |
 | `openclaw-mattermost-360ca279.tgz` | `1797874404032305` | `360ca279c9e0cf8fae827a97a691110a2227cdb8890a9f4f52ddac86c314b3a6` |
-| `openclaw-aot-a01411b2.tgz` | `1797874752675489` | `a01411b2f33729858bd7625dc6dad5f5fdb0a1a4b978da3e8a8793caec7edb92` |
+| `openclaw-aot-0218982a.tgz` | `1797880429378038` | `0218982adcfa91b99e89cd98ead1d9245c68bb6b6d39626a27293517fc853fc5` |
 
 The 2026-12-21 OpenRouter snapshot synchronized 297 models across TypeScript
 and all three Go mirrors. No new direct model IDs appeared in the upstream
@@ -400,14 +403,21 @@ passed on their first attempts. The retained pin roll used
 `openclaw-fork-ff0f8c62.tgz#1794261747834210` (`e9c9cd30ff6d`).
 Five tests passed and the checkout-only case was skipped in two-tarball mode.
 Only `sourceSha` changed in the agent (`1797876044708980`) and Builder state
-(`1797876044792777`) catalogs. The [workspace snapshot](https://github.com/octogee-ai/octogee/pull/6643)
+(`1797876044792777`) catalogs. After rebasing onto `ed9f60930`, both
+[installer](https://console.cloud.google.com/cloud-build/builds;region=us-central1/0b37377b-4750-4046-bba3-fad313777fa5?project=octogee)
+and [PostgreSQL](https://console.cloud.google.com/cloud-build/builds;region=us-central1/b313b2bd-b03a-4f09-8411-8ca8e01655f9?project=octogee)
+passed again. The new catalog generations (`1797879788994523` and
+`1797879789093892`) matched the first pair byte for byte.
+The [workspace snapshot](https://github.com/octogee-ai/octogee/pull/6643)
 is separate.
 
 The [first image run](https://console.cloud.google.com/cloud-build/builds;region=us-central1/a7d109a9-824e-44c9-9a60-b902bce8691d?project=octogee)
 built both images and failed during test discovery. The Node verifier expected
 a loose Codex `dist` directory in Bun AOT. The installer had imported all three
 Node consumers. The harness now checks the embedded contract and loads
-bundled Codex in each AOT image. The Cloud PR records the final image run.
+bundled Codex in each AOT image. The [rerun](https://console.cloud.google.com/cloud-build/builds;region=us-central1/cbdf0ca8-0bd9-45ef-9241-8839d32ba9fa?project=octogee)
+passed at `2cbfcfcc8` with the first archive. The Cloud PR records the
+final image run with the Node host launcher and the Codex trust and path checks.
 
 ### December 20 refresh (draining-agent hot-reload fix)
 
