@@ -242,11 +242,22 @@ func TestComputerHomeCommitAcknowledgesOnlyTheRequestObservedBeforeCapture(t *te
 	if !sameInt(f.rt.VMHome["checkpointAcknowledgedAt"], homeNow-1_000) || !sameInt(f.rt.VMHome["checkpointRequestedAt"], homeNow-1_000) {
 		t.Fatalf("observed request not acknowledged %v", f.rt.VMHome)
 	}
+	// After Fleet clears checkpointRequestedAt (e.g. when entering retire-source-scheduler
+	// during a native return), a periodic checkpoint arriving with requestedAt:null must
+	// advance lastCheckpoint without wiping the already-recorded checkpointAcknowledgedAt.
+	delete(f.rt.VMHome, "checkpointRequestedAt")
+	commit(homeCheckpoint2, "null", 200)
+	if !sameInt(f.rt.VMHome["checkpointAcknowledgedAt"], homeNow-1_000) {
+		t.Fatalf("periodic upload wiped checkpointAcknowledgedAt: %v", f.rt.VMHome)
+	}
+	if stringField(asObject(f.rt.VMHome["lastCheckpoint"]), "name") != homeCheckpoint2 {
+		t.Fatalf("periodic upload did not advance lastCheckpoint: %v", f.rt.VMHome)
+	}
 	for _, requestedAt := range []string{"1788603300501", "-1", `"1000"`} {
 		commit(homeCheckpoint2, requestedAt, 400)
 	}
 	f.post(t, "commit", `{"name":"`+homeCheckpoint2+`","size":2048,"sha256":"`+homeSha+`"}`, 400)
-	if len(f.home.commits) != 2 {
+	if len(f.home.commits) != 3 {
 		t.Fatalf("invalid acknowledgements reached the store: %d commits", len(f.home.commits))
 	}
 }
