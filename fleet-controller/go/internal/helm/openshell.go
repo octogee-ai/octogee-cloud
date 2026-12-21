@@ -98,10 +98,29 @@ var (
 		"/usr/local/go/bin/",
 	}
 	openshellForbiddenShellBinaries = map[string]bool{
-		"/bin/sh":       true,
-		"/bin/bash":     true,
-		"/usr/bin/sh":   true,
-		"/usr/bin/bash": true,
+		"sh":      true,
+		"bash":    true,
+		"dash":    true,
+		"zsh":     true,
+		"ksh":     true,
+		"ash":     true,
+		"csh":     true,
+		"tcsh":    true,
+		"fish":    true,
+		"busybox": true,
+		"env":     true,
+		"nohup":   true,
+		"nice":    true,
+		"stdbuf":  true,
+		"timeout": true,
+		"xargs":   true,
+		"find":    true,
+		"su":      true,
+		"sudo":    true,
+		"chroot":  true,
+		"setsid":  true,
+		"script":  true,
+		"expect":  true,
 	}
 
 	openshellIPv4LinkLocalPrefix = netip.MustParsePrefix("169.254.0.0/16")
@@ -775,18 +794,22 @@ func validateOpenShellApprovedRuleBinaries(binaries []string) ([]string, error) 
 		if cleaned != checked {
 			return nil, fmt.Errorf("approvalBypassDenied: binary path %q must be clean without redundant segments", raw)
 		}
-		if openshellForbiddenShellBinaries[cleaned] {
-			return nil, fmt.Errorf("approvalBypassDenied: shell wrapper binary %q is not allowed in egress rules", raw)
-		}
-		allowedPrefix := false
+		allowedPrefix := ""
 		for _, prefix := range openshellAllowedBinaryPrefixes {
 			if strings.HasPrefix(cleaned, prefix) && len(cleaned) > len(prefix) {
-				allowedPrefix = true
+				allowedPrefix = prefix
 				break
 			}
 		}
-		if !allowedPrefix {
+		if allowedPrefix == "" {
 			return nil, fmt.Errorf("approvalBypassDenied: binary %q must be under /usr/local/bin/, /usr/bin/, /bin/, or /usr/local/go/bin/", raw)
+		}
+		rest := strings.TrimPrefix(cleaned, allowedPrefix)
+		if strings.Contains(rest, "/") {
+			return nil, fmt.Errorf("approvalBypassDenied: binary %q must reference a direct executable name", raw)
+		}
+		if openshellForbiddenShellBinaries[strings.ToLower(rest)] {
+			return nil, fmt.Errorf("approvalBypassDenied: shell or generic launcher binary %q is not allowed in egress rules", raw)
 		}
 		if !seen[cleaned] {
 			seen[cleaned] = true
