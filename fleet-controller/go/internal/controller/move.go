@@ -21,11 +21,15 @@ import (
 )
 
 var (
-	errMovePodNotReady    = errors.New("waiting for a unique ready gateway pod")
-	errMoveRosterMounting = errors.New("shared migration roster not settled")
+	errMovePodNotReady     = errors.New("waiting for a unique ready gateway pod")
+	errMoveRosterMounting  = errors.New("shared migration roster not settled")
+	errBuilderAckRecovered = errors.New("builder handoff acknowledgment recovered")
 )
 
-var healthyBuildRE = regexp.MustCompile("^[0-9a-f]{40}$")
+var (
+	healthyBuildRE  = regexp.MustCompile("^[0-9a-f]{40}$")
+	builderCommitRE = regexp.MustCompile("^[0-9a-f]{40,64}$")
+)
 
 func (d *deploymentReconciler) migrationWorker(ctx context.Context) (migration.TransferWorker, error) {
 	w := migration.TransferWorker{DB: d.store, Client: d.surge, Now: d.now, Recover: d.recoverTransfer, PrepareStores: d.prepareStores}
@@ -696,6 +700,94 @@ func (d *deploymentReconciler) reclaimableTransfer(ctx context.Context, task pla
 	return nil
 }
 
+func validRecoveredBuilderAck(ack map[string]any, in migration.HandoffRequest, pod, attempt string) bool {
+	commit, _ := ack["systemConfigCommit"].(string)
+	return pod != "" && attempt != "" && ack["migrationId"] == in.MigrationID && ack["slug"] == in.Slug && ack["uid"] == in.UID && ack["gatewayId"] == in.To && ack["sourceGatewayId"] == in.From && ack["sourceEpoch"] == float64(in.Epoch) && ack["claimStartedAt"] == float64(in.ClaimStartedAt) && ack["targetPodUid"] == pod && ack["transferAttemptId"] == attempt && builderCommitRE.MatchString(commit)
+}
+
+func (d *deploymentReconciler) readBuilderMoveState(ctx context.Context, task platformstate.MigrationTransferTask) (migration.MoveState, bool, error) {
+	var state migration.MoveState
+	opID, ok := strings.CutPrefix(task.MigrationID, "mig-")
+	if !ok || opID == "" {
+		return state, false, nil
+	}
+	err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.read-builder-recovery", ReadOnly: true}, func(tx *platformstate.Store) error {
+		op, err := tx.Journal.GetOperation(ctx, opID)
+		if err != nil || op == nil || op.Status != "running" || op.CutoverCommittedAt != nil || op.SchedulerHandoff["builderAcknowledgment"] != nil {
+			return err
+		}
+		s, err := migration.ReadMove(ctx, tx, *op)
+		if err != nil {
+			return err
+		}
+		if s.Request.BuilderLease != "" && s.Assignment.State == "quiescing" && s.Target.Allocation != nil && s.Target.Allocation.LeaseID == s.Request.BuilderLease {
+			state = s
+			ok = true
+		} else {
+			ok = false
+		}
+		return nil
+	})
+	return state, ok, err
+}
+
+func (d *deploymentReconciler) recoverBuilderHandoff(ctx context.Context, task platformstate.MigrationTransferTask, pod surge.SurgePod, s migration.MoveState, terminalTarget string) error {
+	in := s.Request
+	if terminalTarget != in.MigrationID || task.Kind != "gateway-rsync-transfer" || task.Mode != "final" || task.Status != "running" ||
+		task.MigrationID != in.MigrationID || task.Slug != in.Slug || task.SourceGatewayID != in.From || task.TargetGatewayID != in.To ||
+		task.StartedAt < in.ClaimStartedAt || task.Attempt < 1 || task.AttemptID == "" || task.Revision == "" || task.LeaseOwner == nil || *task.LeaseOwner == "" ||
+		in.BuilderLease == "" || s.Operation.Status != "running" || s.Operation.CutoverCommittedAt != nil || s.Operation.SchedulerHandoff["builderAcknowledgment"] != nil ||
+		s.Assignment.State != "quiescing" || s.Operation.Output["targetPodUid"] != pod.UID || pod.UID == "" {
+		return errors.New("builder handoff recovery scope changed")
+	}
+	at := surge.MoveEndpoint{Pod: pod, GatewayID: in.To, Slug: in.Slug, MigrationID: in.MigrationID}
+	resp, err := d.surge.RebuildRequest(ctx, at, "finish-rsync-import", map[string]any{
+		"mode":                      "final",
+		"rpcPhase":                  "finish-rsync-import",
+		"transferAttemptId":         task.AttemptID,
+		"acknowledgeBuilderHandoff": true,
+		"readBuilderHandoffOnly":    true,
+	}, 15*time.Second)
+	if err != nil {
+		return err
+	}
+	imported, _ := resp["imported"].(bool)
+	ack, _ := resp["builderHandoff"].(map[string]any)
+	if !imported || resp["migrationId"] != in.MigrationID || resp["slug"] != in.Slug || textField(resp, "verificationPending") != "" || !validRecoveredBuilderAck(ack, in, pod.UID, task.AttemptID) {
+		return errors.New("builder handoff receipt did not match active claim")
+	}
+	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.recover-builder-ack"}, func(tx *platformstate.Store) error {
+		op, err := tx.Journal.GetOperation(ctx, in.OperationID)
+		if err != nil {
+			return err
+		}
+		if op == nil || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.Status != "running" || op.CutoverCommittedAt != nil || op.SchedulerHandoff == nil || op.SchedulerHandoff["builderAcknowledgment"] != nil || op.Output["targetPodUid"] != pod.UID {
+			return errors.New("builder claim changed")
+		}
+		liveState, err := migration.ReadMove(ctx, tx, *op)
+		if err != nil {
+			return err
+		}
+		if liveState.Request.BuilderLease != in.BuilderLease || liveState.Request.Epoch != in.Epoch || liveState.Assignment.State != "quiescing" {
+			return errors.New("builder custody changed")
+		}
+		liveTask, err := tx.MigrationTasks.Get(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if liveTask == nil || liveTask.Revision != task.Revision || liveTask.Status != "running" || liveTask.Attempt != task.Attempt || liveTask.AttemptID != task.AttemptID || liveTask.LeaseOwner == nil || *liveTask.LeaseOwner != *task.LeaseOwner {
+			return errors.New("builder transfer claim changed")
+		}
+		claim := platformstate.MigrationTransferClaim{Attempt: liveTask.Attempt, AttemptID: liveTask.AttemptID, LeaseOwner: *liveTask.LeaseOwner}
+		if err := tx.MigrationTasks.Finish(ctx, liveTask.ID, claim, d.now().UnixMilli(), nil); err != nil {
+			return err
+		}
+		handoff := maps.Clone(op.SchedulerHandoff)
+		handoff["builderAcknowledgment"] = ack
+		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"schedulerHandoff": handoff}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
+	})
+}
+
 func (d *deploymentReconciler) recoverTransfer(ctx context.Context, task platformstate.MigrationTransferTask, pod surge.SurgePod) error {
 	if err := d.reclaimableTransfer(ctx, task); err != nil {
 		return err
@@ -704,6 +796,25 @@ func (d *deploymentReconciler) recoverTransfer(ctx context.Context, task platfor
 		return nil
 	}
 	h, err := d.surge.ReadPodHealth(ctx, pod, task.TargetGatewayID)
+	if (err != nil || h.TerminalTarget != nil) && task.Mode == "final" && task.Status == "running" {
+		if s, ok, sErr := d.readBuilderMoveState(ctx, task); sErr == nil && ok && s.Target.Allocation != nil && s.Target.Allocation.LeaseID == s.Request.BuilderLease && s.Operation.Output["targetPodUid"] == pod.UID {
+			terminal := ""
+			if err == nil && h.TerminalTarget != nil {
+				terminal = *h.TerminalTarget
+			} else if err != nil {
+				at := surge.MoveEndpoint{Pod: pod, GatewayID: s.Request.To, Slug: s.Request.Slug, MigrationID: s.Request.MigrationID}
+				if released, rErr := d.surge.ReadReleasedOwnerHealth(ctx, at, s.Target.Allocation.Generation); rErr == nil && released != nil && released.TerminalTarget != nil {
+					terminal = *released.TerminalTarget
+				}
+			}
+			if terminal != "" {
+				if recErr := d.recoverBuilderHandoff(ctx, task, pod, s, terminal); recErr != nil {
+					return recErr
+				}
+				return errBuilderAckRecovered
+			}
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -858,10 +969,22 @@ func (d *deploymentReconciler) readBuilderTargetHealth(ctx context.Context, pod 
 	in, op, a := s.Request, s.Operation, s.Target.Allocation
 	if op.Status != "running" || op.SchedulerHandoff["builderAcknowledgment"] == nil || a == nil || in.BuilderLease == "" || a.LeaseID != in.BuilderLease {
 		h, err := d.surge.ReadPodHealth(ctx, pod, in.To)
-		if err != nil && migration.RollingBack(op) && op.SchedulerHandoff["builderAcknowledgment"] == nil && a != nil && in.BuilderLease != "" && a.LeaseID == in.BuilderLease {
+		if err != nil && op.SchedulerHandoff["builderAcknowledgment"] == nil && a != nil && in.BuilderLease != "" && a.LeaseID == in.BuilderLease {
 			at := surge.MoveEndpoint{Pod: pod, GatewayID: in.To, Slug: in.Slug, MigrationID: in.MigrationID}
-			if unreserved, uErr := d.surge.ReadUnreservedHeldOwnerHealth(ctx, at, a.Generation); uErr == nil {
-				return unreserved, nil
+			if migration.RollingBack(op) {
+				if unreserved, uErr := d.surge.ReadUnreservedHeldOwnerHealth(ctx, at, a.Generation); uErr == nil {
+					return unreserved, nil
+				}
+			} else if op.Status == "running" && op.CutoverCommittedAt == nil {
+				if released, rErr := d.surge.ReadReleasedOwnerHealth(ctx, at, a.Generation); rErr == nil && released != nil && released.TerminalTarget != nil {
+					task, tErr := d.store.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, "final"))
+					if tErr == nil && task != nil && task.Status == "running" && d.reclaimableTransfer(ctx, *task) == nil {
+						if recErr := d.recoverBuilderHandoff(ctx, *task, pod, s, *released.TerminalTarget); recErr != nil {
+							return nil, recErr
+						}
+						return nil, errBuilderAckRecovered
+					}
+				}
 			}
 		}
 		return h, err
