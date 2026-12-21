@@ -327,11 +327,44 @@ type ContainerConfigView struct {
 	Image  string            `json:"Image,omitempty"`
 }
 
+type ContainerHostConfigView struct {
+	CgroupParent string `json:"CgroupParent,omitempty"`
+}
+
+type ContainerSummary struct {
+	ID     string            `json:"Id"`
+	Names  []string          `json:"Names"`
+	Labels map[string]string `json:"Labels"`
+}
+
 type ContainerInspection struct {
-	ID     string               `json:"Id"`
-	State  *ContainerState      `json:"State,omitempty"`
-	Config *ContainerConfigView `json:"Config,omitempty"`
-	Image  string               `json:"Image,omitempty"`
+	ID         string                   `json:"Id"`
+	State      *ContainerState          `json:"State,omitempty"`
+	Config     *ContainerConfigView     `json:"Config,omitempty"`
+	HostConfig *ContainerHostConfigView `json:"HostConfig,omitempty"`
+	Image      string                   `json:"Image,omitempty"`
+}
+
+func ListContainers(ctx context.Context, engine DockerEngine, all bool) ([]ContainerSummary, error) {
+	query := "all=false"
+	if all {
+		query = "all=true"
+	}
+	resp, err := engine.Request(ctx, http.MethodGet, "/containers/json?"+query, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := assertDockerOK(resp, "list containers"); err != nil {
+		return nil, err
+	}
+	list, err := decodeDockerBody[[]ContainerSummary](resp)
+	if err != nil {
+		return nil, err
+	}
+	if list == nil {
+		return []ContainerSummary{}, nil
+	}
+	return list, nil
 }
 
 func InspectContainer(ctx context.Context, engine DockerEngine, name string) (*ContainerInspection, error) {
@@ -386,12 +419,20 @@ func ContainerPathExists(ctx context.Context, engine DockerEngine, name, path st
 	return true, nil
 }
 
-func RemoveContainer(ctx context.Context, engine DockerEngine, name string) error {
-	resp, err := engine.Request(ctx, http.MethodDelete, "/containers/"+encodeURIComponent(name)+"?force=true&v=false", nil, nil)
+func RemoveContainerWithOptions(ctx context.Context, engine DockerEngine, nameOrID string, removeVolumes bool) error {
+	volFlag := "false"
+	if removeVolumes {
+		volFlag = "true"
+	}
+	resp, err := engine.Request(ctx, http.MethodDelete, "/containers/"+encodeURIComponent(nameOrID)+"?force=true&v="+volFlag, nil, nil)
 	if err != nil {
 		return err
 	}
-	return assertDockerOK(resp, "remove "+name, http.StatusNotFound)
+	return assertDockerOK(resp, "remove "+nameOrID, http.StatusNotFound)
+}
+
+func RemoveContainer(ctx context.Context, engine DockerEngine, name string) error {
+	return RemoveContainerWithOptions(ctx, engine, name, false)
 }
 
 func CreateContainer(ctx context.Context, engine DockerEngine, name string, config any) (string, error) {

@@ -50,6 +50,7 @@ interface RunOptions {
   extraArgs?: string[];
   registry?: string;
   versionRef?: string;
+  envOverrides?: Record<string, string>;
 }
 
 function runBuild(options: RunOptions) {
@@ -163,6 +164,7 @@ exit 0
         OCTOGEE_DESKTOP_GATEWAY_IMAGE: gatewayImage.replace(registry, buildRegistry),
         OCTOGEE_DESKTOP_EDGE_IMAGE: edgeImage.replace(registry, buildRegistry),
         OCTOGEE_IMAGE_RUN_ID: '1-1',
+        ...(options.envOverrides ?? {}),
       },
     },
   );
@@ -244,5 +246,23 @@ describe('desktop image two-stage base cache', () => {
     expect(result.status, result.stderr).toBe(0);
     expect(gcloudCalls.some(line => line.includes('--enable-nested-virtualization') && line.includes('compute instances create octogee-image-ci-1-1 '))).toBe(true);
     expect(gcloudCalls.some(line => line.includes("BASE_ONLY='0'"))).toBe(true);
+  });
+
+  it('keeps OCTOGEE_INSTALL_OPENSHELL=0 on the same cached base fingerprint as unset, while salting OCTOGEE_INSTALL_OPENSHELL=1', () => {
+    const optOut = runBuild({ baseStatus: 'ready', envOverrides: { OCTOGEE_INSTALL_OPENSHELL: '0' } });
+    expect(optOut.result.status, optOut.result.stderr).toBe(0);
+    expect(optOut.gcloudCalls.some(line => line.includes('--enable-nested-virtualization'))).toBe(false);
+    expect(
+      optOut.gcloudCalls.some(
+        line => line.includes('compute instances create octogee-image-ci-1-1') && line.includes(`--image octogee-computer-base-${optOut.fp.slice(0, 24)}`),
+      ),
+    ).toBe(true);
+
+    const optIn = runBuild({ baseStatus: 'absent', envOverrides: { OCTOGEE_INSTALL_OPENSHELL: '1' } });
+    expect(optIn.result.status, optIn.result.stderr).toBe(0);
+    const createdBaseCall = optIn.gcloudCalls.find(line => line.includes('compute images create octogee-computer-base-'));
+    expect(createdBaseCall).toBeDefined();
+    expect(createdBaseCall).not.toContain(`octogee-computer-base-${optIn.fp.slice(0, 24)}`);
+    expect(optIn.gcloudCalls.some(line => line.includes("OCTOGEE_INSTALL_OPENSHELL='1'"))).toBe(true);
   });
 });

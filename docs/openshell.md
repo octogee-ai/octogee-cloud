@@ -14,6 +14,9 @@ glm-controller:
     builder:
       gatewayId: gw-disposable
       image: registry.example/sandbox@sha256:REPLACE_WITH_DIGEST
+      # Required when promoting a Builder canary outside the staging target:
+      # qualifiedDesktopImage: octogee-computer-0123456789abcdef01234567
+      # qualificationReceiptSha256: <64-char-lowercase-hex-sha256>
     shared:
       gatewayId: shared-disposable
       image: registry.example/sandbox@sha256:REPLACE_WITH_DIGEST
@@ -79,13 +82,63 @@ updates through this socket. The gateway client and unrelated containers
 keep their existing budgets. These are initial canary values. They need
 capacity testing under representative loads.
 
+`octo-openshell-quota` v2 also enforces `HostConfig` hardening, container count
+and per-workspace fairness caps, and deterministic eviction:
+
+- **HostConfig hardening:** rejects `Privileged`, host namespace sharing
+  (`NetworkMode`, `PidMode`, `IpcMode`, `UtsMode`, `UsernsMode`), `Devices`,
+  `DeviceRequests`, `VolumesFrom`, host-escape capabilities, and host mounts
+  targeting sockets, TLS material, credentials, `/root`, `/home`, `/srv/octogee`,
+  or writable `/etc`, while bounding `ShmSize`.
+- **Container count & per-workspace fairness caps:** serializes `/containers/create`
+  admission and bounds total `octosandboxes.slice` containers
+  (`OCTO_OPENSHELL_MAX_CONTAINERS`) and per-workspace (`ocw-<15hex>`) containers
+  (`OCTO_OPENSHELL_MAX_WORKSPACE_CONTAINERS`).
+- **Deterministic eviction:** run `sudo /usr/local/bin/octo-openshell-quota purge-workspace <ocw-...>`
+  to force-remove all `octosandboxes.slice` containers for a single workspace during
+  move, drain, retirement, or account erasure, or `purge-all` to evict every
+  sandbox container on the host during withdrawal.
+
 Use fresh placements. Old containers retain their original settings.
 Drain and retire them before moving to a new image. For rollback withdraw
 the placement and return to the last qualified image with OpenShell disabled.
 Do not switch the driver back to a direct Docker socket on an occupied host.
-The service trusts the pinned driver. It does not provide tenant authorization,
-per-workspace fairness, persistent storage limits or a sandbox count limit.
 Keep Shared exec and process denied.
+
+### Sandbox image pipeline and canary qualification CLI
+
+- **Hardened sandbox image pipeline:**
+  [`.github/workflows/build-openshell-sandbox.yml`](../.github/workflows/build-openshell-sandbox.yml)
+  builds [`deploy/connectors/openshell.Dockerfile`](../deploy/connectors/openshell.Dockerfile)
+  on digest-pinned Debian Trixie Node 26 (`linux/amd64`), verifies the image
+  contract at build time with
+  [`deploy/connectors/verify-openshell-sandbox.sh`](../deploy/connectors/verify-openshell-sandbox.sh)
+  (confirming `node`, `python3`, `git`, `jq`, `rg`, `ps`, GNU `stat`, `readlink`,
+  `find`, `core.hooksPath=/dev/null`, `/sandbox` ownership `1000660000:1000660000`,
+  and the absence of `curl`, `wget`, `ssh`, and `nc`), pushes
+  `ghcr.io/octogee-ai/octogee-cloud/octogee-openshell-sandbox`, and records the
+  immutable `@sha256:...` digest in the workflow summary.
+- **Canary qualification & withdrawal CLI:**
+  [`scripts/ops/qualify-openshell-canary.mjs`](../scripts/ops/qualify-openshell-canary.mjs)
+  runs the live qualification suite (`--mode=live`), validates `mode === "live"`
+  and `verdict === "PASS"`, computes `qualificationReceiptSha256` over the
+  canonical receipt file, and emits the non-secret Helm promotion payload:
+
+  ```bash
+  node scripts/ops/qualify-openshell-canary.mjs qualify \
+    --gateway-id gw-canary-01 \
+    --target builder \
+    --sandbox-image ghcr.io/octogee-ai/octogee-cloud/octogee-openshell-sandbox@sha256:REPLACE_WITH_DIGEST \
+    --desktop-image octogee-computer-0123456789abcdef01234567 \
+    --receipt-out /tmp/openshell-canary-receipt.json -- \
+    --policy-file /etc/octogee/openshell/policy.yaml \
+    --config-file /tmp/openclaw.json
+
+  node scripts/ops/qualify-openshell-canary.mjs verify-withdrawal \
+    --gateway-id gw-canary-01 \
+    --config-file /tmp/withdrawn-openclaw.json \
+    --active-containers 0
+  ```
 
 ## Self-hosted connectors
 
@@ -152,7 +205,7 @@ grep -qw landlock /sys/kernel/security/lsm && echo "Landlock active"
 
 2. **Build the custom OpenShell sandbox image** meeting OpenClaw's image
    contract (`/bin/sh`, `sleep`, `python3`, GNU `stat`/`readlink`/`find`,
-   Node 24, non-root `sandbox` user):
+   Node 26, `git`, `jq`, `ripgrep`, `procps`, non-root `sandbox` user):
 
    ```bash
    docker build -t octogee-openshell-sandbox:local \

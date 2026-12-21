@@ -65,6 +65,7 @@ type deploymentReconciler struct {
 	revertStoreHandoff        func(context.Context, migration.HandoffRequest, func(context.Context) error) error
 	emit                      func(string)
 	apiEgress                 func(context.Context) ([]string, error)
+	openshellCleaner          migration.OpenShellWorkspaceCleaner
 	initializeSharedConfig    func(context.Context, string, string, int64, int64) (string, error)
 	registry                  *registryAuthority
 	releaseEnvironment        string

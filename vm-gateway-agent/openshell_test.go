@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1015,5 +1016,332 @@ func TestOsAgentFsReadDirAndRemove(t *testing.T) {
 	}
 	if _, err := os.Stat(f1); !os.IsNotExist(err) {
 		t.Fatalf("expected %s to be removed, stat err=%v", f1, err)
+	}
+}
+
+func TestWithdrawOpenShellState(t *testing.T) {
+	t.Run("zero docker calls when openshell state dir is absent", func(t *testing.T) {
+		afs := newFakeAgentFs(nil)
+		docker := newFakeDocker()
+		logs := &logCapture{}
+		deps := &VmAgentDeps{
+			StateRoot: "/srv/octogee",
+			Fs:        afs,
+			Engine:    docker,
+			Log:       logs.fn(),
+		}
+		bundle := homeBundleFixture()
+		if err := WithdrawOpenShellState(context.Background(), deps, bundle); err != nil {
+			t.Fatalf("WithdrawOpenShellState: %v", err)
+		}
+		if len(docker.log) != 0 {
+			t.Fatalf("expected zero docker calls, got %v", docker.log)
+		}
+	})
+
+	t.Run("no-op when bundle.OpenShell is still configured", func(t *testing.T) {
+		afs := newFakeAgentFs(nil)
+		docker := newFakeDocker()
+		logs := &logCapture{}
+		bundle := openshellBundleFixture()
+		if _, err := MaterializeOpenShellState(afs, "/srv/octogee", bundle.OpenShell); err != nil {
+			t.Fatal(err)
+		}
+		deps := &VmAgentDeps{
+			StateRoot: "/srv/octogee",
+			Fs:        afs,
+			Engine:    docker,
+			Log:       logs.fn(),
+		}
+		if err := WithdrawOpenShellState(context.Background(), deps, bundle); err != nil {
+			t.Fatalf("WithdrawOpenShellState: %v", err)
+		}
+		if len(docker.log) != 0 {
+			t.Fatalf("expected zero docker calls when OpenShell is enabled, got %v", docker.log)
+		}
+		if _, exists := afs.files["/srv/octogee/openshell/policy.yaml"]; !exists {
+			t.Fatal("expected policy.yaml to remain intact when OpenShell is enabled")
+		}
+	})
+
+	t.Run("evicts octosandboxes.slice containers with v=true and preserves platform and host TLS state", func(t *testing.T) {
+		afs := newFakeAgentFs(nil)
+		docker := newFakeDocker()
+		logs := &logCapture{}
+		withOpenShell := openshellBundleFixture()
+		if _, err := MaterializeOpenShellState(afs, "/srv/octogee", withOpenShell.OpenShell); err != nil {
+			t.Fatal(err)
+		}
+		// Sentinel host mTLS file outside <StateRoot>/openshell must remain untouched.
+		afs.files["/var/lib/octogee/openshell/tls/key.pem"] = fakeAgentFile{content: "keep-me", mode: 0o600}
+
+		var deletePaths []string
+		var mu sync.Mutex
+		docker.override = func(ctx context.Context, method, reqPath string, body any, headers map[string]string) (*DockerResponse, bool, error) {
+			if method == "DELETE" {
+				mu.Lock()
+				deletePaths = append(deletePaths, reqPath)
+				mu.Unlock()
+			}
+			return nil, false, nil
+		}
+		docker.containers["octogee-gateway"] = &fakeContainerEntry{
+			Config:  map[string]any{"Image": "gw", "HostConfig": map[string]any{}},
+			Running: true,
+		}
+		docker.containers["octogee-gateway-edge"] = &fakeContainerEntry{
+			Config:  map[string]any{"Image": "edge", "HostConfig": map[string]any{}},
+			Running: true,
+		}
+		docker.containers["octo-gateway-agent"] = &fakeContainerEntry{
+			Config:  map[string]any{"Image": "agent", "HostConfig": map[string]any{"CgroupParent": OpenShellSandboxCgroupParent}},
+			Running: true,
+		}
+		docker.containers["unrelated"] = &fakeContainerEntry{
+			Config:  map[string]any{"Image": "other", "HostConfig": map[string]any{"CgroupParent": "system.slice"}},
+			Running: true,
+		}
+		docker.containers["sandbox-running"] = &fakeContainerEntry{
+			Config:  map[string]any{"Image": "sbx", "HostConfig": map[string]any{"CgroupParent": OpenShellSandboxCgroupParent}},
+			Running: true,
+		}
+		docker.containers["sandbox-stopped"] = &fakeContainerEntry{
+			Config:  map[string]any{"Image": "sbx", "HostConfig": map[string]any{"CgroupParent": OpenShellSandboxCgroupParent}},
+			Running: false,
+		}
+
+		withoutOpenShell := homeBundleFixture()
+		deps := &VmAgentDeps{
+			StateRoot: "/srv/octogee",
+			Fs:        afs,
+			Engine:    docker,
+			Log:       logs.fn(),
+		}
+		if err := WithdrawOpenShellState(context.Background(), deps, withoutOpenShell); err != nil {
+			t.Fatalf("WithdrawOpenShellState: %v", err)
+		}
+
+		for _, evicted := range []string{"sandbox-running", "sandbox-stopped"} {
+			if _, exists := docker.containers[evicted]; exists {
+				t.Fatalf("expected sandbox container %s to be evicted", evicted)
+			}
+		}
+		for _, kept := range []string{"octogee-gateway", "octogee-gateway-edge", "octo-gateway-agent", "unrelated"} {
+			if _, exists := docker.containers[kept]; !exists {
+				t.Fatalf("expected non-sandbox/platform container %s to remain", kept)
+			}
+		}
+		if len(deletePaths) != 2 {
+			t.Fatalf("expected 2 DELETE calls, got %v", deletePaths)
+		}
+		for _, p := range deletePaths {
+			if !strings.Contains(p, "force=true&v=true") {
+				t.Fatalf("expected force=true&v=true on sandbox delete, got %s", p)
+			}
+		}
+		for filePath := range afs.files {
+			if strings.HasPrefix(filePath, "/srv/octogee/openshell") {
+				t.Fatalf("expected materialized OpenShell file %s to be removed", filePath)
+			}
+		}
+		if afs.files["/var/lib/octogee/openshell/tls/key.pem"].content != "keep-me" {
+			t.Fatal("expected /var/lib/octogee/openshell/tls/key.pem to remain untouched")
+		}
+	})
+
+	t.Run("retains openshell dir as retry marker on transient docker failure", func(t *testing.T) {
+		afs := newFakeAgentFs(nil)
+		docker := newFakeDocker()
+		logs := &logCapture{}
+		withOpenShell := openshellBundleFixture()
+		if _, err := MaterializeOpenShellState(afs, "/srv/octogee", withOpenShell.OpenShell); err != nil {
+			t.Fatal(err)
+		}
+		docker.containers["sandbox-1"] = &fakeContainerEntry{
+			Config:  map[string]any{"Image": "sbx", "HostConfig": map[string]any{"CgroupParent": OpenShellSandboxCgroupParent}},
+			Running: true,
+		}
+		failDelete := true
+		docker.override = func(ctx context.Context, method, reqPath string, body any, headers map[string]string) (*DockerResponse, bool, error) {
+			if method == "DELETE" && strings.Contains(reqPath, "sandbox-1") && failDelete {
+				return nil, true, errors.New("docker timeout")
+			}
+			return nil, false, nil
+		}
+
+		deps := &VmAgentDeps{
+			StateRoot: "/srv/octogee",
+			Fs:        afs,
+			Engine:    docker,
+			Log:       logs.fn(),
+		}
+		withoutOpenShell := homeBundleFixture()
+		if err := WithdrawOpenShellState(context.Background(), deps, withoutOpenShell); err == nil {
+			t.Fatal("expected error when docker eviction fails")
+		}
+		if _, exists := afs.files["/srv/octogee/openshell/policy.yaml"]; !exists {
+			t.Fatal("expected /srv/octogee/openshell/policy.yaml to remain as retry marker after failed eviction")
+		}
+		if _, exists := docker.containers["sandbox-1"]; !exists {
+			t.Fatal("expected sandbox-1 to still exist after failed delete")
+		}
+
+		failDelete = false
+		if err := WithdrawOpenShellState(context.Background(), deps, withoutOpenShell); err != nil {
+			t.Fatalf("retry WithdrawOpenShellState failed: %v", err)
+		}
+		if _, exists := afs.files["/srv/octogee/openshell/policy.yaml"]; exists {
+			t.Fatal("expected /srv/octogee/openshell/policy.yaml to be removed after retry succeeded")
+		}
+		if _, exists := docker.containers["sandbox-1"]; exists {
+			t.Fatal("expected sandbox-1 to be removed after retry succeeded")
+		}
+	})
+}
+
+func TestConvergeOnceWithdrawsOpenShellAfterGatewayReplacementAndOnSteady(t *testing.T) {
+	stateRoot := t.TempDir()
+	enabledBundle := openshellBundleFixture()
+	disabledBundle := homeBundleFixture()
+	active := enabledBundle
+
+	h := newAgentHarness(
+		func() (int, any) {
+			return runtimeReplyBody(active, &HomeCheckpointSignal{DeferScheduled: true})
+		},
+		newAtomicClock(1_000),
+		map[string]func() (int, any){
+			"/internal/fleet/configured-builder-bootstrap": func() (int, any) {
+				return 404, map[string]any{"error": "configured_builder_bootstrap_unavailable"}
+			},
+		},
+		nil, nil, "",
+	)
+	h.d.StateRoot = stateRoot
+	h.d.Home.Fs = CreateHomeFs(stateRoot)
+
+	// 1. Converge with OpenShell enabled.
+	state, err := ConvergeOnce(context.Background(), h.d, InitialAgentState(), nil, nil)
+	if err != nil {
+		t.Fatalf("ConvergeOnce (enabled): %v", err)
+	}
+	policyPath := stateRoot + "/openshell/policy.yaml"
+	if _, err := h.d.Fs.ReadFile(policyPath); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := h.d.Fs.ReadFile(policyPath); p == nil {
+		t.Fatal("expected materialized OpenShell policy.yaml")
+	}
+
+	// Add an active sandbox container in octosandboxes.slice.
+	h.docker.containers["sbx-live"] = &fakeContainerEntry{
+		Config:  map[string]any{"Image": "sbx", "HostConfig": map[string]any{"CgroupParent": OpenShellSandboxCgroupParent}},
+		Running: true,
+	}
+
+	// 2. Withdraw OpenShell -> gateway must be replaced BEFORE sandbox eviction.
+	active = disabledBundle
+	h.docker.mu.Lock()
+	h.docker.log = nil
+	h.docker.mu.Unlock()
+
+	state, err = ConvergeOnce(context.Background(), h.d, state, nil, nil)
+	if err != nil {
+		t.Fatalf("ConvergeOnce (withdraw): %v", err)
+	}
+	gwStartIdx := -1
+	sbxDeleteIdx := -1
+	h.docker.mu.Lock()
+	logCopy := append([]string(nil), h.docker.log...)
+	h.docker.mu.Unlock()
+	for i, entry := range logCopy {
+		if entry == "POST /containers/octogee-gateway/start" {
+			gwStartIdx = i
+		}
+		if entry == "DELETE /containers/sbx-live" && sbxDeleteIdx == -1 {
+			sbxDeleteIdx = i
+		}
+	}
+	if gwStartIdx == -1 || sbxDeleteIdx == -1 || gwStartIdx >= sbxDeleteIdx {
+		t.Fatalf("expected octogee-gateway start (%d) before sbx-live delete (%d); log=%v", gwStartIdx, sbxDeleteIdx, logCopy)
+	}
+	if p, _ := h.d.Fs.ReadFile(policyPath); p != nil {
+		t.Fatal("expected OpenShell policy.yaml to be removed after withdrawal")
+	}
+	if _, exists := h.docker.containers["sbx-live"]; exists {
+		t.Fatal("expected sbx-live to be evicted after withdrawal")
+	}
+
+	// 3. Verify steady-state retry cleans up leftover state/container if withdrawal had failed previously.
+	if _, err := MaterializeOpenShellState(h.d.Fs, stateRoot, enabledBundle.OpenShell); err != nil {
+		t.Fatal(err)
+	}
+	h.docker.containers["sbx-leftover"] = &fakeContainerEntry{
+		Config:  map[string]any{"Image": "sbx", "HostConfig": map[string]any{"CgroupParent": OpenShellSandboxCgroupParent}},
+		Running: true,
+	}
+	if _, err := ConvergeOnce(context.Background(), h.d, state, nil, nil); err != nil {
+		t.Fatalf("ConvergeOnce (steady withdrawal retry): %v", err)
+	}
+	if p, _ := h.d.Fs.ReadFile(policyPath); p != nil {
+		t.Fatal("expected leftover OpenShell policy.yaml to be removed on steady convergence")
+	}
+	if _, exists := h.docker.containers["sbx-leftover"]; exists {
+		t.Fatal("expected sbx-leftover to be evicted on steady convergence")
+	}
+
+	// 4. Transient withdrawal error logs a warning and advances state without wedging ConvergeOnce.
+	if _, err := MaterializeOpenShellState(h.d.Fs, stateRoot, enabledBundle.OpenShell); err != nil {
+		t.Fatal(err)
+	}
+	h.docker.containers["sbx-retry"] = &fakeContainerEntry{
+		Config:  map[string]any{"Image": "sbx", "HostConfig": map[string]any{"CgroupParent": OpenShellSandboxCgroupParent}},
+		Running: true,
+	}
+	failRetry := true
+	h.docker.override = func(ctx context.Context, method, reqPath string, body any, headers map[string]string) (*DockerResponse, bool, error) {
+		if method == "DELETE" && strings.Contains(reqPath, "sbx-retry") && failRetry {
+			return nil, true, errors.New("transient docker 500")
+		}
+		return nil, false, nil
+	}
+	bumped := homeBundleFixture()
+	bumped.Version = "v-withdraw-warn"
+	active = bumped
+	logs := &logCapture{}
+	h.d.Log = logs.fn()
+
+	state, err = ConvergeOnce(context.Background(), h.d, state, nil, nil)
+	if err != nil {
+		t.Fatalf("expected ConvergeOnce not to wedge on withdrawal error, got: %v", err)
+	}
+	if state.AppliedVersion == nil || *state.AppliedVersion != "v-withdraw-warn" {
+		t.Fatalf("expected AppliedVersion to advance despite withdrawal error, got %v", state.AppliedVersion)
+	}
+	if p, _ := h.d.Fs.ReadFile(policyPath); p == nil {
+		t.Fatal("expected OpenShell policy.yaml preserved as retry marker after failed withdrawal")
+	}
+	logs.mu.Lock()
+	sawWarn := false
+	for _, entry := range logs.entries {
+		if strings.Contains(entry.msg, "[vm-gateway-agent] openshell withdrawal warning:") {
+			sawWarn = true
+			break
+		}
+	}
+	logs.mu.Unlock()
+	if !sawWarn {
+		t.Fatalf("expected withdrawal warning log, got %+v", logs.entries)
+	}
+
+	failRetry = false
+	if _, err := ConvergeOnce(context.Background(), h.d, state, nil, nil); err != nil {
+		t.Fatalf("ConvergeOnce (retry after transient withdrawal error): %v", err)
+	}
+	if p, _ := h.d.Fs.ReadFile(policyPath); p != nil {
+		t.Fatal("expected OpenShell policy.yaml removed once transient withdrawal error cleared")
+	}
+	if _, exists := h.docker.containers["sbx-retry"]; exists {
+		t.Fatal("expected sbx-retry evicted on retry")
 	}
 }

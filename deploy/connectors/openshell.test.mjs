@@ -1,5 +1,10 @@
 import { strict as assert } from "node:assert";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   evaluateSandboxEnvHygiene,
   openshellSandboxConfig,
@@ -10,6 +15,10 @@ import {
   validateOpenShellWorkerSandboxName,
   validateOpenShellWorkspace,
 } from "./openshell.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SANDBOX_DOCKERFILE = path.join(HERE, "openshell.Dockerfile");
+const SANDBOX_VERIFY_SCRIPT = path.join(HERE, "verify-openshell-sandbox.sh");
 
 test("validateOpenShellWorkspace enforces OpenShell workspace contract", () => {
   assert.equal(validateOpenShellWorkspace("octogee"), "octogee");
@@ -493,4 +502,132 @@ test("openshellWorkerConfig blocks trailing-slash bypass in stateDir and remoteR
   });
   assert.equal(canonical.pluginEntry.config.worker.stateDir, "/sandbox/.openclaw-node");
   assert.equal(canonical.pluginEntry.config.worker.agentWorkspace.remoteRoot, "/agent/assistant");
+});
+
+const EXPECTED_SANDBOX_OWNER = "1000660000:1000660000";
+
+test("openshell.Dockerfile pins Node 26 Trixie digest, installs required tools without exfil binaries, and runs verifier", () => {
+  const dockerfile = readFileSync(SANDBOX_DOCKERFILE, "utf8");
+  assert.match(
+    dockerfile,
+    /^FROM node:26\.15\.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e$/m,
+  );
+  assert.match(dockerfile, /^ARG BUILD_SHA=unknown$/m);
+  assert.match(dockerfile, /org\.opencontainers\.image\.source="https:\/\/github\.com\/octogee-ai\/octogee-cloud"/);
+  assert.match(dockerfile, /org\.opencontainers\.image\.revision="\$\{BUILD_SHA\}"/);
+  const tokens = new Set(dockerfile.split(/[^a-zA-Z0-9._-]+/));
+  for (const pkg of ["ca-certificates", "coreutils", "findutils", "git", "jq", "procps", "python3", "ripgrep"]) {
+    assert.ok(tokens.has(pkg), `expected apt package ${pkg}`);
+  }
+  assert.match(dockerfile, /apt-get install -y --no-install-recommends/);
+  assert.match(dockerfile, /rm -rf \/var\/lib\/apt\/lists\/\*/);
+  assert.match(dockerfile, /git config --system core\.hooksPath \/dev\/null/);
+  for (const forbidden of ["curl", "wget", "netcat", "openssh-client"]) {
+    assert.ok(!tokens.has(forbidden), `unexpected package ${forbidden}`);
+  }
+  assert.match(dockerfile, /groupadd -g 1000660000 sandbox/);
+  assert.match(dockerfile, /useradd -m -u 1000660000 -g sandbox -s \/bin\/sh sandbox/);
+  assert.match(dockerfile, /install -d -o sandbox -g sandbox -m 0755 \/sandbox \/sandbox\/workspace \/sandbox\/agent/);
+  assert.match(dockerfile, /^COPY verify-openshell-sandbox\.sh \/tmp\/verify-openshell-sandbox\.sh$/m);
+  assert.match(dockerfile, /^RUN bash \/tmp\/verify-openshell-sandbox\.sh && rm -f \/tmp\/verify-openshell-sandbox\.sh$/m);
+  assert.match(dockerfile, /^USER sandbox$/m);
+  assert.match(dockerfile, /^WORKDIR \/sandbox$/m);
+  assert.match(dockerfile, /^CMD \["sleep", "infinity"\]$/m);
+});
+
+function writeMockCommand(binDir, name, body) {
+  const full = path.join(binDir, name);
+  writeFileSync(full, `#!/bin/sh\n${body}\n`, "utf8");
+  chmodSync(full, 0o755);
+}
+
+function setupMockSandboxEnv(root, { hooksPath = "/dev/null", owner = EXPECTED_SANDBOX_OWNER, extraBinaries = [] } = {}) {
+  const binDir = path.join(root, "bin");
+  const sandboxRoot = path.join(root, "sandbox");
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(path.join(sandboxRoot, "workspace"), { recursive: true });
+  mkdirSync(path.join(sandboxRoot, "agent"), { recursive: true });
+
+  for (const cmd of ["sh", "sleep", "node", "python3", "jq", "rg", "ps", "find", "mkdir", "mv", "rm", "rmdir"]) {
+    writeMockCommand(binDir, cmd, "exit 0");
+  }
+  writeMockCommand(
+    binDir,
+    "git",
+    `if [ "$1" = "config" ] && [ "$2" = "--system" ] && [ "$3" = "--get" ] && [ "$4" = "core.hooksPath" ]; then printf '%s\\n' '${hooksPath}'; exit 0; fi\nexit 0`,
+  );
+  writeMockCommand(
+    binDir,
+    "stat",
+    `if [ "$1" = "-c" ]; then printf '%s\\n' '${owner}'; exit 0; fi\nexit 1`,
+  );
+  writeMockCommand(
+    binDir,
+    "readlink",
+    `if [ "$1" = "-f" ]; then printf '%s\\n' "$2"; exit 0; fi\nexit 1`,
+  );
+  for (const extra of extraBinaries) {
+    writeMockCommand(binDir, extra, "exit 0");
+  }
+  return { binDir, sandboxRoot };
+}
+
+test("verify-openshell-sandbox.sh enforces required commands, hooksPath, ownership, and forbidden exfil binaries", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "verify-openshell-sandbox-"));
+  try {
+    const okEnv = setupMockSandboxEnv(path.join(root, "ok"));
+    const okRes = spawnSync("/bin/bash", [SANDBOX_VERIFY_SCRIPT], {
+      encoding: "utf8",
+      env: {
+        PATH: okEnv.binDir,
+        OPENSHELL_VERIFY_SANDBOX_ROOT: okEnv.sandboxRoot,
+        OPENSHELL_VERIFY_EXPECTED_OWNER: EXPECTED_SANDBOX_OWNER,
+      },
+    });
+    assert.equal(okRes.status, 0, okRes.stderr);
+    assert.match(okRes.stdout, /openshell-sandbox contract verified/);
+
+    for (const forbidden of ["curl", "wget", "ssh", "nc"]) {
+      const badEnv = setupMockSandboxEnv(path.join(root, `forbid-${forbidden}`), { extraBinaries: [forbidden] });
+      const res = spawnSync("/bin/bash", [SANDBOX_VERIFY_SCRIPT], {
+        encoding: "utf8",
+        env: {
+          PATH: badEnv.binDir,
+          OPENSHELL_VERIFY_SANDBOX_ROOT: badEnv.sandboxRoot,
+          OPENSHELL_VERIFY_EXPECTED_OWNER: EXPECTED_SANDBOX_OWNER,
+        },
+      });
+      assert.notEqual(res.status, 0, `expected failure when ${forbidden} is present`);
+      assert.ok(
+        res.stderr.includes(`forbidden network binary present on PATH: ${forbidden}`),
+        `unexpected stderr: ${res.stderr}`,
+      );
+    }
+
+    const badHooks = setupMockSandboxEnv(path.join(root, "bad-hooks"), { hooksPath: "" });
+    const hooksRes = spawnSync("/bin/bash", [SANDBOX_VERIFY_SCRIPT], {
+      encoding: "utf8",
+      env: {
+        PATH: badHooks.binDir,
+        OPENSHELL_VERIFY_SANDBOX_ROOT: badHooks.sandboxRoot,
+        OPENSHELL_VERIFY_EXPECTED_OWNER: EXPECTED_SANDBOX_OWNER,
+      },
+    });
+    assert.notEqual(hooksRes.status, 0);
+    assert.match(hooksRes.stderr, /core\.hooksPath=\/dev\/null/);
+
+    const badOwner = setupMockSandboxEnv(path.join(root, "bad-owner"), { owner: "0:0" });
+    const ownerRes = spawnSync("/bin/bash", [SANDBOX_VERIFY_SCRIPT], {
+      encoding: "utf8",
+      env: {
+        PATH: badOwner.binDir,
+        OPENSHELL_VERIFY_SANDBOX_ROOT: badOwner.sandboxRoot,
+        OPENSHELL_VERIFY_EXPECTED_OWNER: EXPECTED_SANDBOX_OWNER,
+      },
+    });
+    assert.notEqual(ownerRes.status, 0);
+    assert.match(ownerRes.stderr, /owned by 0:0, expected 1000660000:1000660000/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

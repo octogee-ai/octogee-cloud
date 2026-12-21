@@ -288,7 +288,7 @@ func (f *fakeDocker) Request(ctx context.Context, method, reqPath string, body a
 	}
 	if hasPrefix(reqPath, "/containers/json?") {
 		out := make([]map[string]any, 0, len(f.containers))
-		for _, c := range f.containers {
+		for name, c := range f.containers {
 			var binds []string
 			if hc, ok := c.Config["HostConfig"].(map[string]any); ok {
 				if rawBinds, ok := hc["Binds"].([]any); ok {
@@ -313,7 +313,16 @@ func (f *fakeDocker) Request(ctx context.Context, method, reqPath string, body a
 					mounts = append(mounts, map[string]any{"Type": "volume", "Name": src, "Source": "/var/lib/docker/volumes/" + src + "/_data"})
 				}
 			}
-			out = append(out, map[string]any{"Mounts": mounts})
+			var labels any
+			if l, ok := c.Config["Labels"]; ok {
+				labels = l
+			}
+			out = append(out, map[string]any{
+				"Id":     name,
+				"Names":  []string{"/" + name},
+				"Labels": labels,
+				"Mounts": mounts,
+			})
 		}
 		return &DockerResponse{Status: 200, Body: out}, nil
 	}
@@ -369,14 +378,18 @@ func (f *fakeDocker) Request(ctx context.Context, method, reqPath string, body a
 		if !ok {
 			return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, nil
 		}
+		bodyMap := map[string]any{
+			"Id":     n,
+			"Image":  "sha256:" + repeatChar("b", 64),
+			"State":  map[string]any{"Running": c.Running, "Paused": c.Paused},
+			"Config": map[string]any{"Image": c.Config["Image"], "Labels": c.Config["Labels"]},
+		}
+		if hc, ok := c.Config["HostConfig"].(map[string]any); ok {
+			bodyMap["HostConfig"] = hc
+		}
 		return &DockerResponse{
 			Status: 200,
-			Body: map[string]any{
-				"Id":     n,
-				"Image":  "sha256:" + repeatChar("b", 64),
-				"State":  map[string]any{"Running": c.Running, "Paused": c.Paused},
-				"Config": map[string]any{"Image": c.Config["Image"], "Labels": c.Config["Labels"]},
-			},
+			Body:   bodyMap,
 		}, nil
 	}
 	if method == http.MethodDelete {

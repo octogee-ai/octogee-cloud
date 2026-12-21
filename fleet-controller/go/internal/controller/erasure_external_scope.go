@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
 var (
@@ -29,6 +30,8 @@ type userCleanup struct {
 	Agents     []string `json:"projectAgentMmUserIds"`
 	AgentPaths []string `json:"projectAgentCredentialDocPaths"`
 	Repos      []string `json:"repoNames"`
+	Projects   []string `json:"projectSlugs,omitempty"`
+	AgentIDs   []string `json:"agentIds,omitempty"`
 	Artifacts  []string `json:"chatArtifactIds"`
 }
 
@@ -69,6 +72,11 @@ func readCleanup(job platformstate.UserDeletionJob) (userCleanup, error) {
 		id, ok := strings.CutPrefix(path, "users/"+c.UID+"/secrets/projectAgentMattermost-")
 		if !ok || id == "" || strings.Contains(id, "/") {
 			return c, errors.New("invalid project agent secret scope")
+		}
+	}
+	for _, agentID := range c.AgentIDs {
+		if strings.TrimSpace(agentID) == "" || strings.ContainsAny(agentID, " \t\r\n\v\f\x00/\\") {
+			return c, errors.New("invalid cleanup agent id")
 		}
 	}
 	return c, nil
@@ -145,8 +153,9 @@ func (d *deploymentReconciler) userCleanupContext(ctx context.Context, job platf
 	if slug != "" {
 		repos = append([]string{hosts.WorkspaceRepo, hosts.SystemConfigRepo}, repos...)
 	}
+	agentIDs := migration.DeriveUserOpenShellAgentIDs(slug, projects)
 	result := map[string]any{
-		"uid": uid, "slug": slug, "giteaOrg": slug, "email": email, "repoNames": repos, "projectSlugs": projects,
+		"uid": uid, "slug": slug, "giteaOrg": slug, "email": email, "repoNames": repos, "projectSlugs": projects, "agentIds": agentIDs,
 		"mmUserId": owner, "mmCoachUserId": coach, "workspaceTeamId": team, "adminChannelId": admin, "currentGatewayId": gateway,
 		"projectAgentMmUserIds": agents, "projectAgentCredentialDocPaths": paths, "credentialSecretNames": platformCredentialNames(uid, slug),
 		"agentImportIds": imports, "chatArtifactIds": artifacts,
@@ -190,6 +199,11 @@ func (d *deploymentReconciler) externalCleanupScope(ctx context.Context, job pla
 	}
 	if !ok {
 		return c, errors.New("external cleanup ownership or captured context changed")
+	}
+	for _, agentID := range c.AgentIDs {
+		if strings.TrimSpace(agentID) == "" || strings.ContainsAny(agentID, " \t\r\n\v\f\x00/\\") {
+			return c, errors.New("invalid cleanup agent id")
+		}
 	}
 	return c, nil
 }
