@@ -195,6 +195,7 @@ spec:
               value: /etc/octogee/configuration/gateway-values.yaml
             {{- end }}
             {{- include "octogee.openShellCanaryEnv" . | nindent 12 }}
+            {{- include "octogee.openShellCleanupEnv" . | nindent 12 }}
             - name: GOOGLE_CLOUD_PROJECT
               value: {{ required "global.deploymentProjectId is required" (.Values.global).deploymentProjectId | quote }}
             - name: GCP_PROJECT_ID
@@ -384,6 +385,7 @@ spec:
             {{- toYaml .Values.resources | nindent 12 }}
           {{- $configuration := or .Values.deploymentTargets .Values.gatewayValues }}
           {{- $provisioningService := (.Values.provisioningService).url }}
+          {{- $openShellCleanup := .Values.openShellCleanup | default dict }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp
@@ -403,6 +405,11 @@ spec:
             {{- if $provisioningService }}
             - name: provisioning-service-token
               mountPath: /var/run/secrets/provisioning-service
+              readOnly: true
+            {{- end }}
+            {{- with $openShellCleanup.clientTlsSecretName }}
+            - name: openshell-cleanup-tls
+              mountPath: /var/run/secrets/openshell-cleanup-tls
               readOnly: true
             {{- end }}
       volumes:
@@ -433,4 +440,15 @@ spec:
                   path: token
                   audience: provisioning-service
                   expirationSeconds: 3600
+        {{- end }}
+        {{- with $openShellCleanup.clientTlsSecretName }}
+        - name: openshell-cleanup-tls
+          secret:
+            secretName: {{ . | quote }}
+            defaultMode: 288
+            items:
+              {{- range $key := list "ca.crt" "tls.crt" "tls.key" }}
+              - key: {{ $key }}
+                path: {{ printf "openshell/gateways/openshell/mtls/%s" $key }}
+              {{- end }}
         {{- end }}

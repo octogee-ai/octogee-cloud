@@ -93,11 +93,28 @@ func TestOpenShellCleanerSelection(t *testing.T) {
 		t.Fatalf("expected disabled canary JSON to return (nil, nil), got (%#v, %v)", cleaner, err)
 	}
 
-	// Explicitly enabled cleanup with empty canary JSON fails closed.
+	// Explicitly enabled cleanup with empty canary JSON and no endpoint fails closed.
 	d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"] = "true"
 	delete(d.env, "OCTOGEE_SHARED_OPENSHELL_CANARY_JSON")
 	if err := d.purgeOpenShellWorkspaces(context.Background(), c); err == nil {
-		t.Fatal("expected explicit enable with empty canary JSON to fail closed")
+		t.Fatal("expected explicit enable with empty canary JSON and no endpoint to fail closed")
+	}
+
+	// Persistent cleanup endpoint remains active even after Shared canary JSON is removed.
+	delete(d.env, "OCTOGEE_OPENSHELL_CLEANUP_ENABLED")
+	d.env["OCTOGEE_OPENSHELL_CLEANUP_ENDPOINT"] = "https://cleanup.example:8443"
+	d.env["OCTOGEE_OPENSHELL_CLIENT_TLS_DIR"] = "/var/run/secrets/openshell-cleanup-tls"
+	cleaner, err = d.openShellCleaner()
+	cli, ok = cleaner.(*migration.CliOpenShellWorkspaceCleaner)
+	if err != nil || !ok || cli == nil || cli.GatewayEndpoint != "https://cleanup.example:8443" || cli.ClientTLSDir != "/var/run/secrets/openshell-cleanup-tls" {
+		t.Fatalf("unexpected persistent cleanup cleaner: (%#v, %v)", cleaner, err)
+	}
+	// Persistent endpoint takes precedence over canary JSON endpoint.
+	d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_JSON"] = `{"enabled":true,"gateway":"openshell","gatewayEndpoint":"https://canary.example:8080"}`
+	cleaner, err = d.openShellCleaner()
+	cli, ok = cleaner.(*migration.CliOpenShellWorkspaceCleaner)
+	if err != nil || !ok || cli == nil || cli.GatewayEndpoint != "https://cleanup.example:8443" {
+		t.Fatalf("expected persistent cleanup endpoint to take precedence, got (%#v, %v)", cleaner, err)
 	}
 
 	// Injected cleaner always wins.

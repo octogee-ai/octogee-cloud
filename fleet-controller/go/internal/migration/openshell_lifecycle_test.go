@@ -51,24 +51,6 @@ func TestDeriveUserOpenShellAgentIDs(t *testing.T) {
 	}
 }
 
-func TestShouldPurgeOpenShellWorkspaceOnMove(t *testing.T) {
-	cases := []struct {
-		src, dst string
-		want     bool
-	}{
-		{"", "https://w1.example:8080", false},
-		{"https://w1.example:8080", "https://w1.example:8080", false},
-		{" https://w1.example:8080 ", "https://w1.example:8080", false},
-		{"https://w1.example:8080", "https://w2.example:8080", true},
-		{"https://w1.example:8080", "", true},
-	}
-	for _, tc := range cases {
-		if got := ShouldPurgeOpenShellWorkspaceOnMove(tc.src, tc.dst); got != tc.want {
-			t.Errorf("ShouldPurgeOpenShellWorkspaceOnMove(%q, %q) = %v, want %v", tc.src, tc.dst, got, tc.want)
-		}
-	}
-}
-
 func TestCliOpenShellWorkspaceCleaner(t *testing.T) {
 	ws, err := ExpectedSharedOpenShellWorkspace("octogee-alice-coach")
 	if err != nil {
@@ -240,35 +222,4 @@ func TestCliOpenShellWorkspaceCleaner(t *testing.T) {
 			}
 		}
 	})
-}
-
-func TestExecuteUserDeprovisionPurgesOpenShellWorkspaces(t *testing.T) {
-	var purged []string
-	deps := DeprovisionUserDeps{
-		PurgeOpenShellWorkspaces: func(ctx context.Context, agentIDs []string) error {
-			purged = append(purged, agentIDs...)
-			return nil
-		},
-	}
-	if err := ExecuteUserDeprovision(context.Background(), nil, deps, DeprovisionUserInput{
-		UID:  "u1",
-		Slug: "alice",
-	}); err != nil {
-		t.Fatalf("ExecuteUserDeprovision: %v", err)
-	}
-	if !reflect.DeepEqual(purged, []string{"octogee-alice-coach"}) {
-		t.Fatalf("expected derived coach agentID to be purged, got %v", purged)
-	}
-
-	purged = nil
-	if err := ExecuteUserDeprovision(context.Background(), nil, deps, DeprovisionUserInput{
-		UID:      "u1",
-		Slug:     "alice",
-		AgentIDs: []string{"octogee-alice-coach", "octogee-alice-proj-web-coach"},
-	}); err != nil {
-		t.Fatalf("ExecuteUserDeprovision explicit agentIDs: %v", err)
-	}
-	if !reflect.DeepEqual(purged, []string{"octogee-alice-coach", "octogee-alice-proj-web-coach"}) {
-		t.Fatalf("unexpected explicit agentIDs purged: %v", purged)
-	}
 }

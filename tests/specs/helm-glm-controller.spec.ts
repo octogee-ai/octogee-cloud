@@ -98,6 +98,51 @@ describe("glm-controller chart", () => {
     expect(env.OCTOGEE_BUILDER_OPENSHELL_DESKTOP_IMAGE).toBeUndefined();
   });
 
+  it("renders persistent Shared OpenShell cleanup env and read-only mTLS secret mount independently of canary staging", () => {
+    const rendered = helmTemplate({
+      "openShellCleanup.gatewayEndpoint": "https://workers.example:8443",
+      "openShellCleanup.clientTlsSecretName": "openshell-cleanup-client-tls",
+      "openShellCleanup.cliBin": "/usr/local/bin/openshell",
+    });
+    const deployment = parse(findDoc(rendered, "Deployment", "glm-controller")!);
+    const pod = deployment.spec.template.spec;
+    const container = pod.containers[0];
+    const env = Object.fromEntries(container.env.map((entry: { name: string; value?: string }) => [entry.name, entry.value]));
+    expect(env.OCTOGEE_OPENSHELL_CLEANUP_ENABLED).toBe("true");
+    expect(env.OCTOGEE_OPENSHELL_CLEANUP_ENDPOINT).toBe("https://workers.example:8443");
+    expect(env.OCTOGEE_OPENSHELL_CLIENT_TLS_DIR).toBe("/var/run/secrets/openshell-cleanup-tls");
+    expect(env.OCTOGEE_OPENSHELL_CLI_BIN).toBe("/usr/local/bin/openshell");
+    expect(env.OCTOGEE_SHARED_OPENSHELL_CANARY_JSON).toBeUndefined();
+    expect(container.volumeMounts).toContainEqual({
+      name: "openshell-cleanup-tls",
+      mountPath: "/var/run/secrets/openshell-cleanup-tls",
+      readOnly: true,
+    });
+    expect(pod.volumes).toContainEqual({
+      name: "openshell-cleanup-tls",
+      secret: {
+        secretName: "openshell-cleanup-client-tls",
+        defaultMode: 288,
+        items: [
+          { key: "ca.crt", path: "openshell/gateways/openshell/mtls/ca.crt" },
+          { key: "tls.crt", path: "openshell/gateways/openshell/mtls/tls.crt" },
+          { key: "tls.key", path: "openshell/gateways/openshell/mtls/tls.key" },
+        ],
+      },
+    });
+    expect(() =>
+      helmTemplate({
+        "openShellCleanup.gatewayEndpoint": "http://workers.example:8443",
+        "openShellCleanup.clientTlsSecretName": "openshell-cleanup-client-tls",
+      }),
+    ).toThrow(/HTTPS endpoint/);
+    expect(() =>
+      helmTemplate({
+        "openShellCleanup.gatewayEndpoint": "https://workers.example:8443",
+      }),
+    ).toThrow(/clientTlsSecretName/);
+  });
+
   it("validates and emits optional Builder OpenShell qualification receipt and desktop image metadata", () => {
     const image = "registry.example/sandbox@sha256:" + "a".repeat(64);
     const receiptSha = "b".repeat(64);

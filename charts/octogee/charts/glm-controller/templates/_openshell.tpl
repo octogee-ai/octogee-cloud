@@ -58,3 +58,24 @@
 {{- end }}
 {{- end }}
 {{- end -}}
+
+{{- define "octogee.openShellCleanupEnv" -}}
+{{- with .Values.openShellCleanup }}
+{{- if not (regexMatch "^https://[a-z0-9.-]+:[1-9][0-9]{0,4}$" (.gatewayEndpoint | default "")) }}
+{{- fail "openShellCleanup.gatewayEndpoint must be an HTTPS endpoint with an explicit port" }}
+{{- end }}
+{{- if not (regexMatch "^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$" (.clientTlsSecretName | default "")) }}
+{{- fail "openShellCleanup.clientTlsSecretName is required" }}
+{{- end }}
+- name: OCTOGEE_OPENSHELL_CLEANUP_ENABLED
+  value: "true"
+- name: OCTOGEE_OPENSHELL_CLEANUP_ENDPOINT
+  value: {{ .gatewayEndpoint | quote }}
+- name: OCTOGEE_OPENSHELL_CLIENT_TLS_DIR
+  value: "/var/run/secrets/openshell-cleanup-tls"
+{{- with .cliBin }}
+- name: OCTOGEE_OPENSHELL_CLI_BIN
+  value: {{ . | quote }}
+{{- end }}
+{{- end }}
+{{- end -}}

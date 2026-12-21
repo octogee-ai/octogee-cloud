@@ -1579,7 +1579,7 @@ func ConvergeOnce(
 			SyncUserDesk(ctx, deps, bundle)
 		}
 		if err := WithdrawOpenShellState(ctx, deps, bundle); err != nil {
-			return state, err
+			deps.Log(fmt.Sprintf("[vm-gateway-agent] openshell withdrawal warning: %s", err.Error()))
 		}
 		inspectUnusedScratch(ctx, deps, identity.InstanceID)
 		if next.PendingImagePrune != nil && deps.Now() >= next.PendingImagePrune.DueAt {
@@ -1592,7 +1592,7 @@ func ConvergeOnce(
 		return state, err
 	}
 	if err := WithdrawOpenShellState(ctx, deps, bundle); err != nil {
-		return state, err
+		deps.Log(fmt.Sprintf("[vm-gateway-agent] openshell withdrawal warning: %s", err.Error()))
 	}
 	pendingPrune := scheduleOrReclaimUnusedImages(ctx, deps, bundle.Version)
 	SyncUserDesk(ctx, deps, bundle)

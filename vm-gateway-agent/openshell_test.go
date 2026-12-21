@@ -1289,4 +1289,59 @@ func TestConvergeOnceWithdrawsOpenShellAfterGatewayReplacementAndOnSteady(t *tes
 	if _, exists := h.docker.containers["sbx-leftover"]; exists {
 		t.Fatal("expected sbx-leftover to be evicted on steady convergence")
 	}
+
+	// 4. Transient withdrawal error logs a warning and advances state without wedging ConvergeOnce.
+	if _, err := MaterializeOpenShellState(h.d.Fs, stateRoot, enabledBundle.OpenShell); err != nil {
+		t.Fatal(err)
+	}
+	h.docker.containers["sbx-retry"] = &fakeContainerEntry{
+		Config:  map[string]any{"Image": "sbx", "HostConfig": map[string]any{"CgroupParent": OpenShellSandboxCgroupParent}},
+		Running: true,
+	}
+	failRetry := true
+	h.docker.override = func(ctx context.Context, method, reqPath string, body any, headers map[string]string) (*DockerResponse, bool, error) {
+		if method == "DELETE" && strings.Contains(reqPath, "sbx-retry") && failRetry {
+			return nil, true, errors.New("transient docker 500")
+		}
+		return nil, false, nil
+	}
+	bumped := homeBundleFixture()
+	bumped.Version = "v-withdraw-warn"
+	active = bumped
+	logs := &logCapture{}
+	h.d.Log = logs.fn()
+
+	state, err = ConvergeOnce(context.Background(), h.d, state, nil, nil)
+	if err != nil {
+		t.Fatalf("expected ConvergeOnce not to wedge on withdrawal error, got: %v", err)
+	}
+	if state.AppliedVersion == nil || *state.AppliedVersion != "v-withdraw-warn" {
+		t.Fatalf("expected AppliedVersion to advance despite withdrawal error, got %v", state.AppliedVersion)
+	}
+	if p, _ := h.d.Fs.ReadFile(policyPath); p == nil {
+		t.Fatal("expected OpenShell policy.yaml preserved as retry marker after failed withdrawal")
+	}
+	logs.mu.Lock()
+	sawWarn := false
+	for _, entry := range logs.entries {
+		if strings.Contains(entry.msg, "[vm-gateway-agent] openshell withdrawal warning:") {
+			sawWarn = true
+			break
+		}
+	}
+	logs.mu.Unlock()
+	if !sawWarn {
+		t.Fatalf("expected withdrawal warning log, got %+v", logs.entries)
+	}
+
+	failRetry = false
+	if _, err := ConvergeOnce(context.Background(), h.d, state, nil, nil); err != nil {
+		t.Fatalf("ConvergeOnce (retry after transient withdrawal error): %v", err)
+	}
+	if p, _ := h.d.Fs.ReadFile(policyPath); p != nil {
+		t.Fatal("expected OpenShell policy.yaml removed once transient withdrawal error cleared")
+	}
+	if _, exists := h.docker.containers["sbx-retry"]; exists {
+		t.Fatal("expected sbx-retry evicted on retry")
+	}
 }

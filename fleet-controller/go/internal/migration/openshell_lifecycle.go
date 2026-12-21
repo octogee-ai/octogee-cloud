@@ -68,17 +68,8 @@ func DeriveUserOpenShellAgentIDs(slug string, projectSlugs []string) []string {
 	return slices.Compact(ids)
 }
 
-// ShouldPurgeOpenShellWorkspaceOnMove protects Shared-to-Shared moves that stay
-// on the same remote OpenShell worker endpoint so the target workspace is never
-// clobbered.
-func ShouldPurgeOpenShellWorkspaceOnMove(sourceEndpoint, targetEndpoint string) bool {
-	src := strings.TrimSpace(sourceEndpoint)
-	dst := strings.TrimSpace(targetEndpoint)
-	return src != "" && src != dst
-}
-
 // OpenShellWorkspaceCleaner drains sandboxes and removes isolated OpenShell
-// workspaces during customer erasure, retirement, or cross-worker moves.
+// workspaces during customer erasure or retirement.
 type OpenShellWorkspaceCleaner interface {
 	PurgeWorkspace(ctx context.Context, workspace string) error
 	VerifyWorkspaceAbsent(ctx context.Context, workspace string) (bool, error)
@@ -93,6 +84,7 @@ type CliOpenShellWorkspaceCleaner struct {
 	Binary          string
 	Gateway         string
 	GatewayEndpoint string
+	ClientTLSDir    string
 	Timeout         time.Duration
 	Env             []string
 	Run             CommandRunner
@@ -199,12 +191,19 @@ func (c *CliOpenShellWorkspaceCleaner) exec(ctx context.Context, args []string) 
 	if strings.ContainsAny(bin, "\r\n\x00") {
 		return nil, nil, errors.New("invalid OpenShell CLI binary path")
 	}
+	runEnv := slices.Clone(c.Env)
+	if tlsDir := strings.TrimSpace(c.ClientTLSDir); tlsDir != "" {
+		if !strings.HasPrefix(tlsDir, "/") || strings.ContainsAny(tlsDir, " \t\r\n\v\f\x00") {
+			return nil, nil, fmt.Errorf("invalid OpenShell client TLS directory %q", tlsDir)
+		}
+		runEnv = append(runEnv, "XDG_CONFIG_HOME="+tlsDir)
+	}
 	if c.Run != nil {
-		return c.Run(runCtx, bin, args, c.Env)
+		return c.Run(runCtx, bin, args, runEnv)
 	}
 	cmd := exec.CommandContext(runCtx, bin, args...)
-	if len(c.Env) > 0 {
-		cmd.Env = append(cmd.Environ(), c.Env...)
+	if len(runEnv) > 0 {
+		cmd.Env = append(cmd.Environ(), runEnv...)
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

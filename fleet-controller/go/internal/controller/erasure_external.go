@@ -26,37 +26,49 @@ func (d *deploymentReconciler) openShellCleaner() (migration.OpenShellWorkspaceC
 	if cleanupFlag == "false" || cleanupFlag == "0" {
 		return nil, nil
 	}
+	explicitEndpoint := strings.TrimSpace(d.env["OCTOGEE_OPENSHELL_CLEANUP_ENDPOINT"])
 	raw := strings.TrimSpace(d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_JSON"])
-	explicitEnabled := cleanupFlag == "true"
+	explicitEnabled := cleanupFlag == "true" || explicitEndpoint != ""
 	if raw == "" && !explicitEnabled {
 		return nil, nil
-	}
-	if raw == "" {
-		return nil, errors.New("OpenShell cleanup enabled but OCTOGEE_SHARED_OPENSHELL_CANARY_JSON is empty")
 	}
 	var cfg struct {
 		Enabled         bool   `json:"enabled"`
 		Gateway         string `json:"gateway"`
 		GatewayEndpoint string `json:"gatewayEndpoint"`
 	}
-	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
-		return nil, fmt.Errorf("invalid OCTOGEE_SHARED_OPENSHELL_CANARY_JSON: %w", err)
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			return nil, fmt.Errorf("invalid OCTOGEE_SHARED_OPENSHELL_CANARY_JSON: %w", err)
+		}
 	}
 	if !cfg.Enabled && !explicitEnabled {
 		return nil, nil
 	}
-	endpoint := strings.TrimSpace(cfg.GatewayEndpoint)
+	endpoint := explicitEndpoint
 	if endpoint == "" {
-		return nil, errors.New("OpenShell cleanup enabled but gatewayEndpoint is missing in OCTOGEE_SHARED_OPENSHELL_CANARY_JSON")
+		endpoint = strings.TrimSpace(cfg.GatewayEndpoint)
+	}
+	if endpoint == "" {
+		return nil, errors.New("OpenShell cleanup enabled but gatewayEndpoint is missing")
+	}
+	clientTLSDir := strings.TrimSpace(d.env["OCTOGEE_OPENSHELL_CLIENT_TLS_DIR"])
+	if clientTLSDir != "" && (!strings.HasPrefix(clientTLSDir, "/") || strings.ContainsAny(clientTLSDir, " \t\r\n\v\f\x00")) {
+		return nil, fmt.Errorf("invalid OCTOGEE_OPENSHELL_CLIENT_TLS_DIR %q", clientTLSDir)
 	}
 	cliBin := strings.TrimSpace(d.env["OCTOGEE_OPENSHELL_CLI_BIN"])
 	if cliBin == "" {
 		cliBin = "openshell"
 	}
+	gw := strings.TrimSpace(cfg.Gateway)
+	if gw == "" {
+		gw = "openshell"
+	}
 	return &migration.CliOpenShellWorkspaceCleaner{
 		Binary:          cliBin,
-		Gateway:         cfg.Gateway,
+		Gateway:         gw,
 		GatewayEndpoint: endpoint,
+		ClientTLSDir:    clientTLSDir,
 	}, nil
 }
 
