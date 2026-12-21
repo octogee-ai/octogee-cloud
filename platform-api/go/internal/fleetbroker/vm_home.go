@@ -206,7 +206,12 @@ func (s vmHomeScope) record(ctx context.Context, store FleetBrokerStore, cp VmHo
 		}
 		home := map[string]any{}
 		maps.Copy(home, rt.VMHome)
-		home["lastCheckpoint"], home["checkpointAcknowledgedAt"] = m, ack
+		home["lastCheckpoint"] = m
+		if ack != nil {
+			home["checkpointAcknowledgedAt"] = ack
+		} else if !accepted {
+			home["checkpointAcknowledgedAt"] = nil
+		}
 		if err := tx.PatchFleetRegistry(ctx, gw, map[string]any{"vmHome": home}, rt.Revision); err != nil {
 			return err
 		}

@@ -63,7 +63,13 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 	completed, ok := last["completedAt"].(float64)
 	requested := float64(*m.Operation.CutoverCommittedAt)
 	missed := m.CanStopReturn() && vmhealth.ReturnCheckpointMissed(rt, &m.Operation)
-	if !missed && (!ok || completed < requested || last["instanceId"] != in.ReturnInstance || home["checkpointAcknowledgedAt"] != requested) {
+	held := home["returnOperationId"] != nil || home["checkpointRequestedAt"] != nil || home["parkRequestedAt"] != nil
+	// Pre-fix periodic home checkpoints wiped checkpointAcknowledgedAt to nil after
+	// retire-source-scheduler deleted the request keys. Once retire has started,
+	// that ACK was already proven against the same cutover and request; restore it
+	// from the matching post-cutover checkpoint so park and wake gates can proceed.
+	ackWiped := !missed && next != retireNativeStep && !held && ok && completed >= requested && last["instanceId"] == in.ReturnInstance && home["checkpointAcknowledgedAt"] == nil && returnAckAlreadyReleased(m.Operation)
+	if !missed && !ackWiped && (!ok || completed < requested || last["instanceId"] != in.ReturnInstance || home["checkpointAcknowledgedAt"] != requested) {
 		return errAwaitingCheckpoint
 	}
 	fence := &platformstate.FleetRegistryFence{Revision: rt.Revision, HasVMInstID: true, VMInstanceID: &in.ReturnInstance}
@@ -76,9 +82,11 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 		}
 		return tx.FleetRegistry.Patch(ctx, in.From, map[string]any{"vmHome": home}, fence)
 	}
-	held := home["returnOperationId"] != nil || home["checkpointRequestedAt"] != nil || home["parkRequestedAt"] != nil
 	if held && !(missed && (next == stopNativeStep || m.phase == stopNativeStep && next == restoreStep)) {
 		return refuse
+	}
+	if ackWiped {
+		home["checkpointAcknowledgedAt"] = requested
 	}
 	if next == retryNativeStep {
 		fields["nextAttemptAt"] = now + cleanupGraceMs
@@ -113,7 +121,7 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 			}
 		}
 		patch := map[string]any{"vm": vm, "vmInstance": instance}
-		if held {
+		if held || ackWiped {
 			for _, key := range []string{"returnOperationId", "checkpointRequestedAt", "parkRequestedAt"} {
 				delete(home, key)
 			}
@@ -125,10 +133,16 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 		if err := tx.FleetRegistry.Patch(ctx, in.From, patch, fence); err != nil {
 			return err
 		}
+		rt.VMHome = home
 		out := maps.Clone(m.Operation.Output)
 		delete(out, "nativeCleanupSource")
 		out["nativeSourcePark"] = park
 		fields["output"] = out
+	} else if ackWiped {
+		if err := tx.FleetRegistry.Patch(ctx, in.From, map[string]any{"vmHome": home}, fence); err != nil {
+			return err
+		}
+		rt.VMHome = home
 	}
 	if (next == cleanupStep && m.phase != parkNativeStep) || next == "" {
 		if m.MoveState.Source.DesiredStatus != "paused" || m.MoveState.Source.UpdatedBy != in.OperationID || !vmhealth.ReturnParkMatches(rt, &m.Operation, &m.User) {
@@ -340,6 +354,19 @@ func retiredBeforeRestore(op platformstate.OperationRecord) bool {
 	return (prev["name"] == retireNativeStep || prev["name"] == retryNativeStep) &&
 		prev["status"] == "done" && completed >= *op.CutoverCommittedAt &&
 		cur["name"] == restoreStep && cur["status"] == "running" && retirementTime(cur, "startedAt") == completed
+}
+
+func returnAckAlreadyReleased(op platformstate.OperationRecord) bool {
+	if op.CutoverCommittedAt == nil {
+		return false
+	}
+	for _, raw := range op.Steps {
+		step, _ := raw.(map[string]any)
+		if step["name"] == retireNativeStep && retirementTime(step, "startedAt") >= *op.CutoverCommittedAt {
+			return true
+		}
+	}
+	return false
 }
 
 func confirmedStop(op platformstate.OperationRecord) bool {
