@@ -22,7 +22,8 @@ BUN_SHA256="323303f7f3d43ff465f76d452a6a3a4a95c1493f76a4441b3f819f9a4e197f63"
 GIT_COMMIT="$(git -C "$checkout_dir" rev-parse HEAD)"
 [[ "$GIT_COMMIT" =~ ^[a-f0-9]{40}$ ]] || { echo "Invalid OpenClaw HEAD commit: $GIT_COMMIT" >&2; exit 1; }
 export GIT_COMMIT
-export OPENCLAW_BUILD_TIMESTAMP="${OPENCLAW_BUILD_TIMESTAMP:-$(git -C "$checkout_dir" show -s --format=%cI HEAD)}"
+commit_epoch="$(git -C "$checkout_dir" show -s --format=%ct HEAD)"
+export OPENCLAW_BUILD_TIMESTAMP="${OPENCLAW_BUILD_TIMESTAMP:-$(node -p "new Date(Number(process.argv[1]) * 1000).toISOString()" "$commit_epoch")}"
 
 work_tmp="$(mktemp -d /tmp/openclaw-aot-build-XXXXXX)"
 support_out="/tmp/support-out"
@@ -82,6 +83,10 @@ node "$script_dir/verify-aot-archive.mjs" \
   --source-sha="$GIT_COMMIT" \
   --bun-sha256="$BUN_SHA256" \
   --plugins-file="$script_dir/plugins.txt"
+
+aot_sha256="$(awk '$2 == "openclaw-aot-linux-x64.tar.gz" { print $1 }' "$output_dir/SHA256SUMS")"
+[[ "$aot_sha256" =~ ^[a-f0-9]{64}$ ]] || { echo "Missing archive SHA-256 in SHA256SUMS" >&2; exit 1; }
+cp "$output_dir/openclaw-aot-linux-x64.tar.gz" "$output_dir/openclaw-aot-${aot_sha256:0:8}.tgz"
 
 mkdir -p "$work_tmp/check-aot"
 tar -xzf "$output_dir/openclaw-aot-linux-x64.tar.gz" -C "$work_tmp/check-aot"
