@@ -10,6 +10,10 @@ import (
 	"time"
 )
 
+// An absent bind source cannot be treated like a transient service outage.
+// Docker would otherwise create a missing host directory on first start.
+var errOpenShellClientMissing = errors.New("OpenShell client mount unavailable")
+
 const openShellProbeConfig = "/run/octogee-openshell-client"
 
 // The VM launcher mounts only the client material, never the gateway signing
@@ -17,12 +21,12 @@ const openShellProbeConfig = "/run/octogee-openshell-client"
 func checkLocalOpenShell(ctx context.Context) error {
 	const root = openShellProbeConfig + "/openshell"
 	if fi, err := os.Stat(root + "/known_hosts"); err != nil || !fi.IsDir() {
-		return errors.New("OpenShell SSH state unavailable")
+		return fmt.Errorf("%w: known_hosts", errOpenShellClientMissing)
 	}
 	for _, name := range []string{"ca.crt", "tls.crt", "tls.key"} {
 		fi, err := os.Lstat(root + "/gateways/openshell/mtls/" + name)
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
-			return fmt.Errorf("OpenShell client %s unavailable", name)
+			return fmt.Errorf("%w: %s", errOpenShellClientMissing, name)
 		}
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)

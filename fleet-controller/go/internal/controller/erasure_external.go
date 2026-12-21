@@ -73,15 +73,23 @@ func (d *deploymentReconciler) openShellCleaner() (migration.OpenShellWorkspaceC
 	}, nil
 }
 
+// This message is recorded in operator-visible attempt history. Keep customer
+// identifiers out of it, even if the original error joins other causes.
+var errOpenShellCleanupScope = errors.New("OpenShell erasure blocked by inconsistent captured user, projects or agent IDs")
+
 // A captured agent list can corroborate the reserved slug and project scope,
 // never expand it or omit a workspace from the erasure post-check.
 func cleanupAgentIDs(c userCleanup) ([]string, error) {
+	if c.Slug == "" && len(c.Projects) != 0 {
+		return nil, errOpenShellCleanupScope
+	}
 	expected := migration.DeriveUserOpenShellAgentIDs(c.Slug, c.Projects)
-	if len(c.AgentIDs) != 0 {
+	// Only legacy snapshots without an agent list may rely on derivation alone.
+	if c.AgentIDs != nil {
 		captured := slices.Clone(c.AgentIDs)
 		slices.Sort(captured)
-		if !slices.Equal(captured, expected) {
-			return nil, errors.New("OpenShell cleanup agent IDs do not match captured user and project scope")
+		if !slices.Equal(slices.Compact(captured), expected) {
+			return nil, errOpenShellCleanupScope
 		}
 	}
 	return expected, nil

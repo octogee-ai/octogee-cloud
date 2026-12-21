@@ -1,13 +1,21 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestUncertainCreateSurvivesRestart(t *testing.T) {
@@ -18,6 +26,9 @@ func TestUncertainCreateSurvivesRestart(t *testing.T) {
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		if calls == 1 {
+			if err := checkReservation(cfg.stateDir); err != nil {
+				t.Fatalf("reported in-flight create as stale: %v", err)
+			}
 			var got pending
 			b, err := os.ReadFile(path)
 			if err != nil || json.Unmarshal(b, &got) != nil || got != (pending{builder, "first"}) {
@@ -45,6 +56,9 @@ func TestUncertainCreateSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	run(createRequest(sharedName, driverLabels(shared, "second")), 201)
+	if err := checkReservation(cfg.stateDir); err != nil {
+		t.Fatalf("healthy after reconciliation: %v", err)
+	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("completed reservation remained")
 	}
@@ -95,4 +109,61 @@ func TestCreateCancellation(t *testing.T) {
 		t.Fatal("forwarded a canceled request")
 	}
 	expectResult(t, h, makeRequest(), 201)
+}
+
+func TestAmbiguousDockerRepliesAlert(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		want int
+	}{
+		{"docker500", 500, 500}, {"docker502", 502, 502}, {"response timeout", 0, 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig(t)
+			var logs bytes.Buffer
+			logger := reservationLog
+			original := logger.Writer()
+			logger.SetOutput(&logs)
+			defer logger.SetOutput(original)
+
+			release := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					t.Error(err)
+					return
+				}
+				if tc.code == 0 {
+					<-release
+					return
+				}
+				w.WriteHeader(tc.code)
+			}))
+			defer server.Close()
+			defer close(release)
+			target, err := url.Parse(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proxy := httputil.NewSingleHostReverseProxy(target)
+			proxy.ErrorLog = log.New(io.Discard, "", 0)
+			if tc.code == 0 {
+				proxy.Transport = &http.Transport{ResponseHeaderTimeout: 100 * time.Millisecond}
+			}
+			tr := newFakeDockerTransport()
+			h := newHandler(proxy, func() error { return nil }, tr, cfg)
+			expectResult(t, h, createRequest(builderName, driverLabels(builder, "uncertain")), tc.want)
+			if !strings.Contains(logs.String(), "<3>openshell_quota_reservation") || !strings.Contains(logs.String(), fmt.Sprintf("HTTP %d", tc.want)) {
+				t.Fatalf("missing journal alert: %q", logs.String())
+			}
+			if err := checkReservation(cfg.stateDir); err == nil {
+				t.Fatal("health check missed unresolved reservation")
+			}
+			logs.Reset()
+			expectResult(t, h, createRequest(sharedName, driverLabels(shared, "other")), 503)
+			if !strings.HasPrefix(logs.String(), "<3>openshell_quota_reservation") || !strings.Contains(logs.String(), "pending.json") {
+				t.Fatalf("missing stale reservation alert: %q", logs.String())
+			}
+		})
+	}
 }

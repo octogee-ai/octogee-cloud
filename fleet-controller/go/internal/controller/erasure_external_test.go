@@ -462,6 +462,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 		}
 		t.Fatal("account erasure did not converge")
 	})
+	t.Run("OpenShell scope conflict", func(t *testing.T) { testOpenShellScopeConflict(t, db) })
 	mu.Lock()
 	defer mu.Unlock()
 	for _, want := range []string{"DELETE /v1/users/signup/provisioning", "PUT /api/v4/users/owner/active", "POST /api/v4/users/owner/sessions/revoke/all", "PATCH /api/v1/admin/users/ws-alice", "PATCH /api/v1/admin/users/gw-alice",

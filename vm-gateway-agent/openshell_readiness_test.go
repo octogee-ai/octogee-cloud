@@ -131,3 +131,89 @@ func TestOpenShellRollbackReappliesAfterInterruptedReload(t *testing.T) {
 		t.Fatalf("skipped rollback: %+v, %v", rollback, err)
 	}
 }
+
+func TestOpenShellOutageAllowsUpdatesAndCheckpoints(t *testing.T) {
+	for _, forced := range []bool{false, true} {
+		name := "scheduled"
+		if forced {
+			name = "requested"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			b := openshellBundleFixture()
+			signal := HomeCheckpointSignal{}
+			h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, &signal) }, nil, nil, nil, nil, "")
+			state, err := ConvergeOnce(ctx, h.d, InitialAgentState(), nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.d.CheckOpenShell = func(context.Context) error { return errors.New("service offline") }
+			b.Version = "gateway-patch"
+			b.Containers[0].Image = "registry.example/gateway:patched"
+			state, err = ConvergeOnce(ctx, h.d, state, nil, nil)
+			if err == nil || state.AppliedVersion != nil && *state.AppliedVersion == b.Version {
+				t.Fatal("reported unavailable bundle applied")
+			}
+			if c := h.docker.containers[openShellGatewayContainer]; c == nil || c.Config["Image"] != b.Containers[0].Image {
+				t.Fatal("service outage blocked gateway image update")
+			}
+			checkOpenShellReport(t, h, b.Version, false, true, false)
+			h.homeState.dirty = true
+			if forced {
+				at := h.clock.Now()
+				signal.RequestedAt = &at
+				state.HomeCheckpointCheckedAt = &at
+			}
+			state, err = ConvergeOnce(ctx, h.d, state, nil, nil)
+			if err == nil || len(h.callsBySuffix("/computer-home/commit")) != 1 || state.HomeCheckpointCheckedAt == nil {
+				t.Fatalf("checkpoint blocked during outage: %v; logs: %v", err, h.logs)
+			}
+			checkOpenShellReport(t, h, b.Version, false, true, false)
+		})
+	}
+}
+
+func TestOpenShellMissingMountDefersGatewayReplacement(t *testing.T) {
+	b := openshellBundleFixture()
+	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, nil, nil, nil, nil, "")
+	ctx := t.Context()
+	state, err := ConvergeOnce(ctx, h.d, InitialAgentState(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing := h.docker.containers[openShellGatewayContainer]
+	b.Version = "mount-recovery"
+	b.Containers[0].Image = "registry.example/gateway:patched"
+	h.d.CheckOpenShell = func(context.Context) error { return errOpenShellClientMissing }
+	state, err = ConvergeOnce(ctx, h.d, state, nil, nil)
+	if !errors.Is(err, errOpenShellClientMissing) || h.docker.containers[openShellGatewayContainer] != existing {
+		t.Fatal("replaced the gateway without its client mounts")
+	}
+	checkOpenShellReport(t, h, b.Version, false, true, false)
+	h.d.CheckOpenShell = func(context.Context) error { return nil }
+	state, err = ConvergeOnce(ctx, h.d, state, nil, nil)
+	if err != nil || state.AppliedVersion == nil || *state.AppliedVersion != b.Version {
+		t.Fatalf("failed after restoring mounts: %v", err)
+	}
+	checkOpenShellReport(t, h, b.Version, true, true, true)
+}
+
+func TestOpenShellOutageDoesNotAdmitDifferentPlacement(t *testing.T) {
+	b := openshellBundleFixture()
+	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, nil, nil, nil, nil, "")
+	state, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A local gateway left by a different placement may have the same client paths.
+	existing := h.docker.containers[openShellGatewayContainer]
+	existing.Config["Labels"].(map[string]any)[GatewayIDLabel] = "other"
+	b.Version = "gateway-rebind"
+	b.Containers[0].Image = "registry.example/gateway:updated"
+	h.d.CheckOpenShell = func(context.Context) error { return errors.New("service offline") }
+	_, err = ConvergeOnce(t.Context(), h.d, state, nil, nil)
+	if err == nil || h.docker.containers[openShellGatewayContainer] != existing {
+		t.Fatal("reused another gateway's placement during service outage")
+	}
+	checkOpenShellReport(t, h, b.Version, false, true, false)
+}

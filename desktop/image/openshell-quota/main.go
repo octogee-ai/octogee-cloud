@@ -960,7 +960,7 @@ func newHandler(next http.Handler, check func() error, transport http.RoundTripp
 				}
 				marker, err := beginCreate(cfg.stateDir, adm.workload)
 				if err != nil {
-					log.Print(err)
+					reservationLog.Print(err)
 					http.Error(w, "workload reservation unavailable", http.StatusServiceUnavailable)
 					return
 				}
@@ -1028,13 +1028,20 @@ func main() {
 	if err := check(); err != nil {
 		log.Fatal(err)
 	}
-	if len(os.Args) == 2 && os.Args[1] == "check" {
-		return
-	}
-
 	cfg, err := loadQuotaConfig()
 	if err != nil {
 		log.Fatal(err)
+	}
+	checkOnly := len(os.Args) == 2 && os.Args[1] == "check"
+	if err := checkReservation(cfg.stateDir); err != nil {
+		reservationLog.Print(err)
+		// Report degraded admission to the CLI, but keep serving cleanup and helpers.
+		if checkOnly {
+			os.Exit(1)
+		}
+	}
+	if checkOnly {
+		return
 	}
 
 	if os.Getenv("LISTEN_PID") != strconv.Itoa(os.Getpid()) || os.Getenv("LISTEN_FDS") != "1" {

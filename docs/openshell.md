@@ -55,6 +55,12 @@ The host check uses the gateway user's credentials to read workspace
 `octogee`. If the service failed before generating the client directories,
 recover it before restarting the launcher on a drained VM.
 
+During a service outage, the agent withholds OpenShell readiness and retries.
+A gateway already using the same managed client mounts can still receive
+image updates and take home checkpoints. New placements wait for the service.
+A missing client mount prevents replacement of the gateway. The agent keeps
+the configured sandbox backend throughout recovery.
+
 A default sandbox digest alone leaves hosted owner controls unavailable.
 The controller requires an explicitly selected Builder. The kill switch
 overrides selection. The product chart checks the qualification receipt.
@@ -86,6 +92,12 @@ membership is expected. Drain new work before cleanup. The CLI addresses
 resources by name, so checking stable IDs between operations cannot
 prevent concurrent recreation. Partial inventories, unexpected owners,
 unknown phases or remaining resources require investigation and a retry.
+Duplicate captured agent IDs count once. If captured IDs disagree with the
+reserved user and projects, the controller stops the erasure operation before
+retiring gateways or removing data. Its journal records a terminal OpenShell
+scope error and the receipt stays pending. Review the reserved slug, projects
+and agent IDs against the captured record before resuming through the
+operator recovery process. Never combine conflicting sets of IDs for a purge.
 Exercise this path on disposable workspaces before making erasure claims.
 
 Remove the tier from the canary map to withdraw its settings. Shared reverts to
@@ -150,7 +162,11 @@ and per-workspace limits. Operators can evict containers explicitly.
   sandbox ID with Docker inventory, including stopped containers. Confirm
   the create has finished and account for any resulting workload before
   clearing the marker. Preserve it if the outcome remains unknown.
-  The `check` subcommand verifies engine and slice health only.
+  Monitor the error-priority journal event `openshell_quota_reservation`
+  with `journalctl -u octo-openshell-quota.service -p err`. The `check`
+  command exits nonzero for an unresolved marker, even after a restart.
+  A create still in progress keeps its lock and does not trigger that alert.
+  Helpers and cleanup remain available while admission is blocked.
 - After draining, `sudo /usr/local/bin/octo-openshell-quota purge-workspace <ocw-...>`
   removes containers for one Shared workspace. Reserve `purge-all` for an
   evacuated worker. These commands do not verify remote workspace erasure.
