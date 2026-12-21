@@ -266,8 +266,8 @@ var errBuilderPending = errors.New("builder handoff pending")
 // partial installs, or stale custody as retryable.
 func (d *sharedDelivery) publishImport(ctx context.Context, landing string, expedited bool) error {
 	err := d.publish(ctx, landing, expedited)
-	if err != nil && !errors.Is(err, errRefuseStage) && d.builder != nil && d.builder.preserve &&
-		d.tx != nil && d.tx.Preserve && d.tx.Expedited == expedited && d.tx.Attempt != "" && d.tx.Attempt == d.builder.attempt &&
+	if err != nil && !errors.Is(err, errRefuseStage) && d.builder != nil &&
+		d.tx != nil && d.tx.Preserve == d.builder.preserve && d.tx.Expedited == expedited && d.tx.Attempt != "" && d.tx.Attempt == d.builder.attempt &&
 		(d.tx.Phase == "applied" && errors.Is(err, errUnconfirmed) || d.tx.Phase == "mounted") &&
 		d.current(ctx) == nil {
 		return errors.Join(errBuilderPending, err)

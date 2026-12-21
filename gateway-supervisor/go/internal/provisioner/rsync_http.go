@@ -119,6 +119,70 @@ func (m *MigrationHTTPState) untouchedTarget(ctx context.Context, slug string) b
 	return err == nil && permit == "permitted" && ctx.Err() == nil && m.Runtime.ActiveProvisioningFor(slug) == 0 && !slices.Contains(m.Runtime.MountedUsers(), slug) && !HasMountedMarker(filepath.Join(m.OpenClawDir, "customers"), slug)
 }
 
+// A retry of an already-applied or already-mounted final import may resume its
+// own durable publication slot instead of failing untouchedTarget. Cross-user,
+// cross-migration, foreign-pod, and tampered-receipt requests are still refused.
+func (m *MigrationHTTPState) resumableFinalPublication(ctx context.Context, p transferRequest) bool {
+	if p.mode != "final" || m.configuredSurgeRequest(p) || m.finalCandidate == nil || m.Runtime == nil || m.Lifecycle == nil || m.LookupEnv == nil || m.GatewayID == "" || p.migration == "" {
+		return false
+	}
+	if m.Lifecycle.Isolated {
+		if !m.Lifecycle.IsConfiguredUser(p.slug) || m.Runtime.ActiveProvisioning() != 0 {
+			return false
+		}
+	} else {
+		if m.ReadImportPermit == nil {
+			return false
+		}
+		permit, err := m.ReadImportPermit(ctx, p.slug)
+		if err != nil || permit != "permitted" || ctx.Err() != nil || m.Runtime.ActiveProvisioningFor(p.slug) != 0 {
+			return false
+		}
+	}
+	slot, err := publicationFile(m.OpenClawDir, p.slug, "publishing")
+	if err != nil {
+		return false
+	}
+	if info, err := os.Lstat(slot); err != nil || !info.IsDir() {
+		return false
+	}
+	var intent stageReceipt
+	if err := readReceipt(filepath.Join(slot, "intent.json"), &intent); err != nil {
+		return false
+	}
+	c := intent.Custody
+	if (intent.Phase != "applied" && intent.Phase != "mounted") || intent.Slug != p.slug ||
+		intent.Manifest == [32]byte{} || intent.Authority == [32]byte{} ||
+		!c.Valid() || c.Epoch != nil || c.MigrationID != p.migration || c.GatewayID != m.GatewayID || c.PodUID != m.LookupEnv("POD_UID") {
+		return false
+	}
+	claim, err := m.transferClaim(ctx, p.transferScope, false)
+	if err != nil || !m.targetTransferAllowed(ctx, p.transferScope, claim) {
+		return false
+	}
+	receipt, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, p.slug)
+	migration := claim.roster.Migration
+	if err != nil || migration == nil || receipt.PodUID == claim.custody.PodUID || receipt.UID != claim.custody.UID ||
+		receipt.GatewayID != migration.SourceGatewayID || receipt.MigrationID != p.migration ||
+		receipt.Epoch == nil || *receipt.Epoch != migration.SourceEpoch {
+		return false
+	}
+	current := func(ctx context.Context) error { return ctx.Err() }
+	tx, err := m.pendingPublication(ctx, p.transferScope, claim, current)
+	if err != nil || tx == nil || tx.Phase != intent.Phase {
+		return false
+	}
+	for _, move := range tx.Moves {
+		key, err := dirKey(m.OpenClawDir, filepath.Join(m.OpenClawDir, move.Relative))
+		if err != nil || move.After != key {
+			return false
+		}
+	}
+	_, plan := m.handoff(p.transferScope, claim, m.OpenClawDir)
+	a, err := sourcetransferstage.RecoverSharedActivation(ctx, plan)
+	return err == nil && tx.Manifest == a.Digest()
+}
+
 func busyImport(w http.ResponseWriter) {
 	writeJSON(w, 409, map[string]string{"error": "migration import busy or held"})
 }
@@ -155,7 +219,7 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 		return
 	}
 	defer m.unlockOperation(p.slug, podWide)
-	if !m.untouchedTarget(r.Context(), p.slug) {
+	if !m.untouchedTarget(r.Context(), p.slug) && !m.resumableFinalPublication(r.Context(), p) {
 		busyImport(w)
 		return
 	}
@@ -362,7 +426,7 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 		writeJSON(w, 409, map[string]string{"error": "transfer did not complete"})
 		return
 	}
-	if !m.untouchedTarget(r.Context(), p.slug) {
+	if !m.untouchedTarget(r.Context(), p.slug) && !m.resumableFinalPublication(r.Context(), p) {
 		busyImport(w)
 		return
 	}
