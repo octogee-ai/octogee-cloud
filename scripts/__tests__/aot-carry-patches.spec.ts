@@ -177,24 +177,24 @@ describe("OpenClaw AOT carry patches and verifier", () => {
     writeFileSync(join(patchDir, "0001-first.patch"), patch1);
     writeFileSync(join(patchDir, "0002-second.patch"), patch2);
 
-    const checkout = initGitRepo({ "src/a.ts": "export const a = 1;\n", "src/b.ts": "export const b = 1;\n" });
+    const scratchCheckout = initGitRepo({ "src/a.ts": "export const a = 1;\n", "src/b.ts": "export const b = 1;\n" });
 
-    const dry = applyCarryPatches({ checkout, patchesDir: patchDir, dryRun: true });
+    const dry = applyCarryPatches({ checkout: scratchCheckout, patchesDir: patchDir, dryRun: true });
     expect(dry.results).toEqual([
       { patch: "0001-first.patch", status: "would-apply" },
       { patch: "0002-second.patch", status: "would-apply" },
     ]);
-    expect(readFileSync(join(checkout, "src/a.ts"), "utf8")).toBe("export const a = 1;\n");
+    expect(readFileSync(join(scratchCheckout, "tmp", "..", "src/a.ts"), "utf8")).toBe("export const a = 1;\n");
 
-    const applied = applyCarryPatches({ checkout, patchesDir: patchDir });
+    const applied = applyCarryPatches({ checkout: scratchCheckout, patchesDir: patchDir });
     expect(applied.results).toEqual([
       { patch: "0001-first.patch", status: "applied" },
       { patch: "0002-second.patch", status: "applied" },
     ]);
-    expect(readFileSync(join(checkout, "src/a.ts"), "utf8")).toBe("export const a = 2;\n");
-    expect(readFileSync(join(checkout, "src/new.ts"), "utf8")).toBe("export const added = true;\n");
+    expect(readFileSync(join(scratchCheckout, "tmp", "..", "src/a.ts"), "utf8")).toBe("export const a = 2;\n");
+    expect(readFileSync(join(scratchCheckout, "tmp", "..", "src/new.ts"), "utf8")).toBe("export const added = true;\n");
 
-    const secondPass = applyCarryPatches({ checkout, patchesDir: patchDir });
+    const secondPass = applyCarryPatches({ checkout: scratchCheckout, patchesDir: patchDir });
     expect(secondPass.results).toEqual([
       { patch: "0001-first.patch", status: "already-applied" },
       { patch: "0002-second.patch", status: "already-applied" },
