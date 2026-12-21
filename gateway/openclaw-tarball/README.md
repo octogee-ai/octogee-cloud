@@ -314,7 +314,10 @@ It archives exactly `HEAD`, fetches the pinned packages through
 complete image against its real pre-boot config writer and class policy, native
 `config validate`, the strict isolated Doctor comparison, the plugin registry
 and bundled plugins, the three native Codex hook imports, the Skills and Memory
-workers, and a Gateway `/healthz` answer. Nothing is pushed: neither Build main
+workers, and a Gateway `/healthz` answer. For Bun AOT, the installer verifies the
+three Node imports. Each image loads bundled Codex in isolated CLI state
+and verifies the embedded Codex and native-hook relay manifest entries.
+Nothing is pushed: neither Build main
 here nor the product's Build gateway consumes a pre-published gateway base, so
 the Cloud Build id and log are the evidence. Record the build id in the PR.
 
@@ -398,7 +401,13 @@ passed on their first attempts. The retained pin roll used
 Five tests passed and the checkout-only case was skipped in two-tarball mode.
 Only `sourceSha` changed in the agent (`1797876044708980`) and Builder state
 (`1797876044792777`) catalogs. The [workspace snapshot](https://github.com/octogee-ai/octogee/pull/6643)
-is separate. The image proof for this commit belongs in the Cloud PR.
+is separate.
+
+The [first image run](https://console.cloud.google.com/cloud-build/builds;region=us-central1/a7d109a9-824e-44c9-9a60-b902bce8691d?project=octogee)
+built both images and failed during test discovery. The Node verifier expected
+a loose Codex `dist` directory in Bun AOT. The installer had imported all three
+Node consumers. The harness now checks the embedded contract and loads
+bundled Codex in each AOT image. The Cloud PR records the final image run.
 
 ### December 20 refresh (draining-agent hot-reload fix)
 
