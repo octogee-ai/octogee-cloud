@@ -2,15 +2,245 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"io"
 	"maps"
+	"net"
+	"net/http"
 	"reflect"
 	"slices"
+	"syscall"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
+
+const (
+	maxPreflightTransientRetries = 2
+	preflightTransientBackoffMs  = int64(15 * time.Second / time.Millisecond)
+)
+
+func isTransientPreflightError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var se *surge.SchedulerError
+	if errors.As(err, &se) {
+		switch se.Status {
+		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		case http.StatusConflict:
+			return se.Code == "durable_config_preflight_transient" || se.Code == "durable_config_preflight_busy"
+		}
+	}
+	return false
+}
+
+func (d *deploymentReconciler) retryAutomaticPreflight(ctx context.Context, op platformstate.OperationRecord, cause error) (bool, error) {
+	retries := number(op.Output["preflightRetries"])
+	if retries >= maxPreflightTransientRetries {
+		return false, nil
+	}
+	now := d.now().UnixMilli()
+	out := maps.Clone(op.Output)
+	out["preflightRetries"] = retries + 1
+	out["lastPreflightError"] = cause.Error()
+	patch := map[string]any{
+		"output":        out,
+		"nextAttemptAt": now + preflightTransientBackoffMs,
+	}
+	if err := d.store.Journal.PatchOperation(ctx, op.ID, patch, opFence(op)); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (r *rebuildRun) rebindAutomaticPods(ctx context.Context) error {
+	if !r.automatic || r.d.k8s == nil {
+		return nil
+	}
+	op, err := r.d.store.Journal.GetOperation(ctx, r.id)
+	if err != nil {
+		return err
+	}
+	if op == nil || op.Kind != "migrate-user" || op.Status != "running" || op.StartedAt == nil || *op.StartedAt != r.claim || op.CutoverCommittedAt != nil || op.CancellationRequestedAt != nil || op.Output["sharedRebuildVersion"] != "1" || op.Output["phase"] != r.phase {
+		return nil
+	}
+	r.op = op
+	if !r.compensating && op.RestoreAttempt["freshRuntimeStoreReceipt"] == nil {
+		if err := r.maybeRebindAutomaticPod(ctx, false); err != nil {
+			return err
+		}
+	}
+	if r.op.SourceRuntimeRecovery["sharedSourceExclusionStarted"] == nil && r.op.SourceRuntimeRecovery["sharedSourceExclusionConfirmed"] == nil && r.op.RestoreAttempt == nil {
+		if err := r.maybeRebindAutomaticPod(ctx, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *rebuildRun) maybeRebindAutomaticPod(ctx context.Context, source bool) error {
+	op := r.op
+	plan := nestedMap(op.Input, "plannedSharedRestore")
+	id, pinnedUID, pinnedName, pin := r.to, textField(plan, "targetPodUid"), textField(plan, "targetPodName"), nestedMap(op.Input, "targetRelease")
+	otherUID := r.sourcePodUID
+	if source {
+		id, pinnedUID, pinnedName, pin = r.from, r.sourcePodUID, textField(op.Input, "sourcePodName"), nestedMap(op.Input, "sourceRelease")
+		otherUID = textField(plan, "targetPodUid")
+	}
+	if id == "" || pinnedUID == "" || pinnedName == "" || pin == nil {
+		return nil
+	}
+	rt, err := r.d.store.FleetRegistry.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if rt == nil || value(rt.Runtime) != "cluster" {
+		return nil
+	}
+	pods, _ := rt.Kubernetes["pods"].([]any)
+	if len(pods) != 1 {
+		return nil
+	}
+	observed, _ := pods[0].(map[string]any)
+	obsUID, obsName := textField(observed, "uid"), textField(observed, "name")
+	if obsUID == "" || obsName == "" || obsUID == pinnedUID && obsName == pinnedName {
+		return nil
+	}
+	return r.rebindAutomaticPod(ctx, source, id, obsUID, obsName, otherUID, pin)
+}
+
+func (r *rebuildRun) rebindAutomaticPod(ctx context.Context, source bool, id, obsUID, obsName, otherUID string, pin map[string]any) error {
+	pod, err := r.d.movePod(ctx, id)
+	if err != nil {
+		return err
+	}
+	if pod.UID == "" || pod.Name == "" || pod.UID != obsUID || pod.Name != obsName || pod.UID == otherUID {
+		return errRebuildOwner
+	}
+	var root *platformstate.GatewayRoot
+	var release *platformstate.GatewayRelease
+	if err := r.d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "durable-rebuild.rebind-verify", ReadOnly: true}, func(tx *platformstate.Store) error {
+		var readErr error
+		root, _, release, readErr = adminapi.ReadSharedWriter(ctx, tx, id, pod.UID, pod.Name, pin, source, r.d.now().UnixMilli())
+		return readErr
+	}); err != nil {
+		return err
+	}
+	checkRoot := *root
+	if source {
+		checkRoot.DesiredRelease = *checkRoot.LiveRelease
+	}
+	if _, err := r.d.moveBuild(ctx, checkRoot, pod); err != nil {
+		return err
+	}
+	var rebindOmissions []map[string]any
+	op := r.op
+	if !source && op.SourceRuntimeRecovery["targetPreflight"] != nil {
+		saved := op.SourceRuntimeRecovery
+		scope := map[string]any{"fromGatewayId": r.from, "claimStartedAt": r.claim, "targetPodUid": pod.UID, "targetRelease": op.Input["targetRelease"]}
+		body := map[string]any{"migrationId": r.mig, "gatewayId": r.to, "uid": r.uid, "slug": r.slug, "expectedSystemConfigCommit": saved["expectedSystemConfigCommit"], "targetOpenClawSourceSha": release.Payload["openclawSourceSha"], "plannedShared": scope}
+		report, err := r.d.surge.RebuildPreflight(ctx, pod.PodIP, r.to, body)
+		if err != nil {
+			return err
+		}
+		omissions, ok := adminapi.RebuildOmissions(report["skippedSettings"])
+		if !ok || report["configRevision"] != saved["expectedSystemConfigCommit"] {
+			return errRebuildAck
+		}
+		existingPreflight := nestedMap(saved, "targetPreflight")
+		expectedOmissions, valid := adminapi.RebuildOmissions(existingPreflight["skippedSettings"])
+		if !valid || !reflect.DeepEqual(omissions, expectedOmissions) {
+			return errRebuildApproval
+		}
+		again, err := r.d.movePod(ctx, id)
+		if err != nil {
+			return err
+		}
+		if again.UID != pod.UID || again.Name != pod.Name || again.PodIP != pod.PodIP {
+			return errRebuildOwner
+		}
+		rebindOmissions = omissions
+	}
+	if err := r.d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "durable-rebuild.rebind"}, func(tx *platformstate.Store) error {
+		cur, err := tx.Journal.GetOperation(ctx, r.id)
+		if err != nil {
+			return err
+		}
+		if cur == nil || cur.Revision != op.Revision || cur.Status != "running" || cur.StartedAt == nil || *cur.StartedAt != r.claim || cur.CutoverCommittedAt != nil || cur.CancellationRequestedAt != nil || cur.Output["sharedRebuildVersion"] != "1" {
+			return errRebuildOwner
+		}
+		now := r.d.now().UnixMilli()
+		if _, _, _, err := adminapi.ReadSharedWriter(ctx, tx, id, pod.UID, pod.Name, pin, source, now); err != nil {
+			return err
+		}
+		input := maps.Clone(cur.Input)
+		patch := map[string]any{"input": input, "lastProgressAt": now}
+		if source {
+			if cur.SourceRuntimeRecovery["sharedSourceExclusionStarted"] != nil || cur.SourceRuntimeRecovery["sharedSourceExclusionConfirmed"] != nil || cur.RestoreAttempt != nil || pod.UID == textField(nestedMap(cur.Input, "plannedSharedRestore"), "targetPodUid") {
+				return errRebuildOwner
+			}
+			input["sourcePodUid"], input["sourcePodName"] = pod.UID, pod.Name
+		} else {
+			if cur.RestoreAttempt["freshRuntimeStoreReceipt"] != nil || pod.UID == textField(cur.Input, "sourcePodUid") {
+				return errRebuildOwner
+			}
+			nextPlan := map[string]any{"targetPodUid": pod.UID, "targetPodName": pod.Name}
+			input["plannedSharedRestore"] = nextPlan
+			if rebindOmissions != nil {
+				saved := maps.Clone(cur.SourceRuntimeRecovery)
+				saved["targetPreflight"] = map[string]any{"configRevision": saved["expectedSystemConfigCommit"], "targetPodUid": pod.UID, "skippedSettings": rebindOmissions}
+				patch["sourceRuntimeRecovery"] = saved
+			}
+			if cur.RestoreAttempt != nil {
+				u, err := tx.Users.Get(ctx, r.uid)
+				if err != nil {
+					return err
+				}
+				if u == nil || !sameDispatch(cur.RestoreAttempt, u.Fences.RestoreFence) {
+					return errRebuildOwner
+				}
+				attempt := maps.Clone(cur.RestoreAttempt)
+				attempt["plannedSharedRestore"] = nextPlan
+				if err := tx.Users.SetFence(ctx, r.uid, "restoreFence", attempt, u.Fences.RestoreFence); err != nil {
+					return err
+				}
+				patch["restoreAttempt"] = attempt
+			}
+		}
+		return tx.Journal.PatchOperation(ctx, r.id, patch, opFence(*cur))
+	}); err != nil {
+		return err
+	}
+	updated, err := r.d.store.Journal.GetOperation(ctx, r.id)
+	if err != nil {
+		return err
+	}
+	if updated == nil {
+		return errRebuildOwner
+	}
+	r.op = updated
+	if source {
+		r.sourcePodUID = pod.UID
+		r.pod = pod
+	} else {
+		r.targetPod = pod
+	}
+	return nil
+}
 
 func (r *rebuildRun) automaticGuest(ctx context.Context, tx *platformstate.Store, source bool) error {
 	i := r.op.Input

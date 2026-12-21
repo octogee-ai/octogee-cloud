@@ -645,6 +645,11 @@ func (d *deploymentReconciler) durableRebuildStep(ctx context.Context, op platfo
 		r.compensating = true
 		return r.resumeAutomaticSource(ctx)
 	}
+	if r.automatic {
+		if err := r.rebindAutomaticPods(ctx); err != nil {
+			return err
+		}
+	}
 	if err := r.tx(ctx, nil); err != nil {
 		return err
 	}
