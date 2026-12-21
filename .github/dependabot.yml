@@ -6,6 +6,9 @@ updates:
       - /core/src/templates/project-seeds/vite-static
     schedule:
       interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: America/Los_Angeles
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
@@ -19,11 +22,17 @@ updates:
     directory: /gateway/isolated-toolchain
     schedule:
       interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: America/Los_Angeles
     open-pull-requests-limit: 0
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: America/Los_Angeles
     cooldown:
       default-days: 7
     groups:
@@ -33,3 +42,6 @@ updates:
     directory: /deploy/connectors
     schedule:
       interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: America/Los_Angeles
