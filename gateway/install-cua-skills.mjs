@@ -1,18 +1,37 @@
 #!/usr/bin/env node
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 const [openclawRoot, source, destination] = process.argv.slice(2);
 if (!openclawRoot || !source || !destination) {
   throw new Error("usage: install-cua-skills.mjs <openclaw-root> <skills-source> <destination>");
 }
+
+function resolveDriverPackageJson(rootDir, packageName) {
+  const nodeCandidate = path.join(rootDir, "node_modules", packageName, "package.json");
+  if (existsSync(nodeCandidate)) return nodeCandidate;
+  const nativeDir = path.join(rootDir, "native");
+  if (existsSync(nativeDir)) {
+    const prefix = `${packageName.replace("/", "+")}@`;
+    const matches = readdirSync(nativeDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith(prefix))
+      .map((entry) => path.join(nativeDir, entry.name, packageName, "package.json"))
+      .filter((candidate) => existsSync(candidate));
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) {
+      throw new Error(`Multiple AOT native entries for ${packageName}: ${matches.join(", ")}`);
+    }
+  }
+  return nodeCandidate;
+}
+
 const json = (file) => JSON.parse(readFileSync(file, "utf8"));
 const provenance = json(path.join(source, "provenance.json"));
-const nativeRoot = path.join(openclawRoot, `node_modules/@trycua/cua-driver-linux-${process.arch}-gnu`);
+const nativePkgName = `@trycua/cua-driver-linux-${process.arch}-gnu`;
 const installed = {
-  native: json(path.join(nativeRoot, "package.json")).version,
+  native: json(resolveDriverPackageJson(openclawRoot, nativePkgName)).version,
   plugin: json(path.join(openclawRoot, "dist/extensions/cua-computer/package.json")).dependencies?.["@trycua/cua-driver"],
-  sdk: json(path.join(openclawRoot, "node_modules/@trycua/cua-driver/package.json")).version,
+  sdk: json(resolveDriverPackageJson(openclawRoot, "@trycua/cua-driver")).version,
 };
 if (installed.native !== provenance.driverVersion || installed.plugin !== provenance.driverVersion || installed.sdk !== provenance.driverVersion) {
   throw new Error(

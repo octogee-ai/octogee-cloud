@@ -71,15 +71,54 @@ function writePluginSdkStub(root, imports) {
   }
 }
 
+function isExportedPluginSdkSubpath(exportsMap, specifier) {
+  if (!exportsMap || typeof exportsMap !== "object") return false;
+  const subpath = `./${specifier.slice("openclaw/".length)}`;
+  if (Object.prototype.hasOwnProperty.call(exportsMap, subpath)) return true;
+  return Object.keys(exportsMap).some((pattern) => {
+    if (!pattern.includes("*")) return false;
+    const escaped = pattern.replace(/[.+?^${}()|[\]\\]/gu, "\\$&").replaceAll("*", ".+");
+    return new RegExp(`^${escaped}$`, "u").test(subpath);
+  });
+}
+
+function isAotRuntimeRoot(openclawRoot) {
+  if (existsSync(path.join(openclawRoot, "openclaw-install-owner.json"))) return true;
+  const siblingManifest = path.join(openclawRoot, "..", "manifest.json");
+  if (!existsSync(siblingManifest)) return false;
+  try {
+    return JSON.parse(readFileSync(siblingManifest, "utf8"))?.mode === "aot";
+  } catch {
+    return false;
+  }
+}
+
 function loadBundle(dir, openclawRoot) {
   const root = mkdtempSync(path.join(os.tmpdir(), `${path.basename(dir)}-load-`));
   try {
     const source = readFileSync(path.join(dir, "index.js"), "utf8");
+    const sdkImports = pluginSdkImports(source);
     if (openclawRoot) {
-      mkdirSync(path.join(root, "node_modules"));
-      symlinkSync(path.resolve(openclawRoot), path.join(root, "node_modules", "openclaw"), "dir");
+      const resolvedRoot = path.resolve(openclawRoot);
+      const hasNodeSdkOnDisk =
+        existsSync(path.join(resolvedRoot, "dist", "plugin-sdk", "plugin-entry.js")) ||
+        existsSync(path.join(resolvedRoot, "dist", "plugin-sdk", "core.js"));
+      if (!hasNodeSdkOnDisk && isAotRuntimeRoot(resolvedRoot)) {
+        const pkgPath = path.join(resolvedRoot, "package.json");
+        if (!existsSync(pkgPath)) return `AOT runtime root is missing package.json: ${pkgPath}`;
+        const exportsMap = JSON.parse(readFileSync(pkgPath, "utf8")).exports;
+        for (const specifier of sdkImports.keys()) {
+          if (!isExportedPluginSdkSubpath(exportsMap, specifier)) {
+            return `OpenClaw package.json does not export ${specifier}`;
+          }
+        }
+        writePluginSdkStub(root, sdkImports);
+      } else {
+        mkdirSync(path.join(root, "node_modules"));
+        symlinkSync(resolvedRoot, path.join(root, "node_modules", "openclaw"), "dir");
+      }
     } else {
-      writePluginSdkStub(root, pluginSdkImports(source));
+      writePluginSdkStub(root, sdkImports);
     }
     const entry = path.join(root, "index.mjs");
     copyFileSync(path.join(dir, "index.js"), entry);
