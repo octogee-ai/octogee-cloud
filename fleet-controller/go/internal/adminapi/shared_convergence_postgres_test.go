@@ -208,39 +208,35 @@ func TestPostgresPreCutoverRolledBackActivation(t *testing.T) {
 		t.Fatalf("automatic drain helper accepted managedBy=operator: got=%v err=%v", got, e)
 	}
 	f.check(f.db.Journal.PatchOperation(ctx, move.ID, placementRow{"status": "failed", "completedAt": f.now + 1}, nil))
-	opID := "op-rb-move"
-	f.operation(opID, placementRow{
-		"kind": "migrate-user", "status": "pending", "origin": "operator", "createdBy": "admin-uid",
-		"createdAt": f.now + 2, "inputUid": uid, "gatewayId": to,
-		"input": placementRow{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to},
-		"steps": []any{},
-	})
-	opMove, err := f.db.Journal.GetOperation(ctx, opID)
-	f.check(err)
-	for _, srcStatus := range []string{"draining", "running"} {
+	for i, srcStatus := range []string{"draining", "running"} {
+		opID := "op-rb-move-" + srcStatus
+		f.operation(opID, placementRow{
+			"kind": "migrate-user", "status": "pending", "origin": "operator", "createdBy": "admin-uid",
+			"createdAt": f.now + int64(2+i*10), "inputUid": uid, "gatewayId": to,
+			"input": placementRow{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to},
+			"steps": []any{},
+		})
+		opMove, err := f.db.Journal.GetOperation(ctx, opID)
+		f.check(err)
 		f.check(f.db.Gateways.PatchRoot(ctx, from, placementRow{"desiredStatus": srcStatus}, nil))
 		state, err := migration.ReadMove(ctx, f.db, *opMove)
 		if err != nil {
 			t.Fatalf("ReadMove rejected operator move with srcStatus=%s: %v", srcStatus, err)
 		}
 		in := state.Request
-		in.ClaimStartedAt = f.now + 3
+		in.ClaimStartedAt = f.now + int64(3+i*10)
 		f.check(f.db.Journal.PatchOperation(ctx, opID, placementRow{"status": "running", "startedAt": in.ClaimStartedAt, "schedulerHandoff": placementRow{"migrationId": in.MigrationID, "scheduleTransfer": true}, "output": placementRow{"sharedMoveVersion": "1"}}, nil))
 		f.check(f.db.Users.SetFence(ctx, uid, "migration", placementRow{"operationId": opID, "state": "moving"}, "absent"))
 		f.check(f.db.Gateways.PatchAssignment(ctx, from, uid, placementRow{"state": "quiescing", "updatedByOperationId": opID}, &platformstate.GatewayAssignmentFence{Epoch: &epoch}))
-		if srcStatus == "draining" {
-			f.check(f.db.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: uid, MigrationID: in.MigrationID, Slug: slug, SourceGatewayID: from, TargetGatewayID: to, SnapshotAt: f.now + 4, Records: []any{}, Skipped: []any{}}))
-		}
+		f.check(f.db.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: uid, MigrationID: in.MigrationID, Slug: slug, SourceGatewayID: from, TargetGatewayID: to, SnapshotAt: f.now + int64(4+i*10), Records: []any{}, Skipped: []any{}}))
 		cutover, err := migration.ReadSharedCutover(ctx, f.db, in)
 		f.check(err)
-		if _, _, err := migration.PlanSharedCutover(in, cutover, f.now+5); err != nil {
+		if _, _, err := migration.PlanSharedCutover(in, cutover, f.now+int64(5+i*10)); err != nil {
 			t.Fatalf("PlanSharedCutover rejected operator move with srcStatus=%s: %v", srcStatus, err)
 		}
-		// Reset back to pending for next source status iteration.
+		// Reset user and assignment state before the next source status iteration.
 		f.check(f.db.Gateways.PatchAssignment(ctx, from, uid, placementRow{"state": "serving", "updatedByOperationId": platformstate.Clear}, &platformstate.GatewayAssignmentFence{Epoch: &epoch}))
 		f.check(f.db.Users.SetFence(ctx, uid, "migration", platformstate.Clear, map[string]any{"operationId": opID, "state": "moving"}))
-		f.check(f.db.Journal.PatchOperation(ctx, opID, placementRow{"status": "pending", "startedAt": platformstate.Clear, "schedulerHandoff": platformstate.Clear, "output": platformstate.Clear}, nil))
-		opMove, err = f.db.Journal.GetOperation(ctx, opID)
-		f.check(err)
+		f.check(f.db.Journal.PatchOperation(ctx, opID, placementRow{"status": "failed", "completedAt": f.now + int64(6+i*10)}, nil))
 	}
 }

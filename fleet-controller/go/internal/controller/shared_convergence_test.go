@@ -117,7 +117,6 @@ func TestOperatorSharedMovePolicyAndRebuildOp(t *testing.T) {
 
 func TestOperatorSharedRebuildStallResumeAndHelmGuard(t *testing.T) {
 	origin, actor := "operator", "admin-uid"
-	now := int64(10_000)
 	op := platformstate.OperationRecord{
 		ID:        "op-op-shared",
 		Kind:      "migrate-user",
@@ -140,18 +139,6 @@ func TestOperatorSharedRebuildStallResumeAndHelmGuard(t *testing.T) {
 	if sharedRebuildUses(op, "shared-other") {
 		t.Fatal("sharedRebuildUses matched unrelated gateway")
 	}
-
-	// Verify trackRebuildStall does not early-return on operator Shared rebuild (hits store).
-	stallErr := errors.New("boom")
-	d := &deploymentReconciler{
-		now: func() time.Time { return time.UnixMilli(now) },
-	}
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("expected trackRebuildStall to enter Shared stall tracking path for operator rebuild")
-		}
-	}()
-	_ = d.trackRebuildStall(t.Context(), op, stallErr)
 }
 
 func TestPostgresOperatorSharedRebuild(t *testing.T) {

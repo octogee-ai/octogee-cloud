@@ -201,7 +201,7 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 			return refuse("continuous placement requires the current shared assignment")
 		}
 		if len(l) > 0 && (l["status"] != "parked" || l["pendingDemand"] != nil) {
-			if l["status"] == "requested" && l["targetGatewayId"] == nil && m.Drain && source.DesiredStatus == "draining" {
+			if m.Drain && source.DesiredStatus == "draining" && migration.SharedLeaseAllowsSharedMove(l, rows[0].GatewayID, rows[0].Epoch) {
 				// Keep the pending Builder wake request intact while draining off the old Shared release.
 			} else if l["status"] != "failed" {
 				return refuse("continuous placement requires an idle Shared lease")
