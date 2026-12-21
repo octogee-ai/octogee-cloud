@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
 const retryMutation = "retry-rolled-back-shared-rebuild"
@@ -137,10 +138,10 @@ func VerifySharedRetry(ctx context.Context, tx *platformstate.Store, child platf
 	if !ok {
 		return rebuildConflict("retry does not match the audited original")
 	}
-	return sharedRetryAuthority(ctx, tx, *op, child.ID, asString(child.Input["sharedSourceRepairId"]), now)
+	return sharedRetryAuthority(ctx, tx, *op, child, asString(child.Input["sharedSourceRepairId"]), now)
 }
 
-func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, child, repairID string, now int64) error {
+func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op, child platformstate.OperationRecord, repairID string, now int64) error {
 	conflict := rebuildConflict("Shared rollback no longer has its original sole source and empty destination")
 	i := op.Input
 	uid, slug, from, to := asString(i["uid"]), asString(i["userSlug"]), asString(i["fromGatewayId"]), asString(i["toGatewayId"])
@@ -148,7 +149,7 @@ func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op platf
 	if e != nil {
 		return e
 	}
-	if u == nil || !u.Admitted || !AccountAllowsInteractiveAccess(u) || ptrStringValue(u.Slug) != slug || u.Gateway == nil || u.Gateway.GatewayID != from || u.OpenClaw.ManagedBy == "operator" || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() || u.ActivationLease["status"] != nil && u.ActivationLease["status"] != "parked" {
+	if u == nil || !u.Admitted || !AccountAllowsInteractiveAccess(u) || ptrStringValue(u.Slug) != slug || u.Gateway == nil || u.Gateway.GatewayID != from || u.OpenClaw.ManagedBy == "operator" || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() || u.ActivationLease["status"] != nil && u.ActivationLease["status"] != "parked" && u.ActivationLease["status"] != "failed" {
 		return conflict
 	}
 	// Only the repaired same-build path can preserve a parked Builder's
@@ -174,12 +175,35 @@ func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op platf
 	if a.GatewayID != from || a.Slug != slug || a.State != "serving" || int64(a.Epoch) != rollbackNumber(i["expectedSourceEpoch"]) || ptrStringValue(a.UpdatedByOperationID) != op.ID || a.SharedSurgeForwardRecovery != nil {
 		return conflict
 	}
+	if u.ActivationLease["status"] == "failed" {
+		if i["builderLease"] != nil || i["returnLease"] != nil {
+			return conflict
+		}
+		src, err := tx.Gateways.GetRoot(ctx, from)
+		if err != nil {
+			return err
+		}
+		dst, err := tx.Gateways.GetRoot(ctx, to)
+		if err != nil {
+			return err
+		}
+		if src == nil || dst == nil {
+			return conflict
+		}
+		ok, err := migration.ConfirmedFailedDrain(ctx, tx, *src, *dst, *u, a, child)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return conflict
+		}
+	}
 	active, e := tx.Journal.ListOperationsForUID(ctx, uid, "", []string{"pending", "running"})
 	if e != nil {
 		return e
 	}
 	for _, other := range active {
-		if other.ID != child {
+		if other.ID != child.ID {
 			return conflict
 		}
 	}
@@ -268,6 +292,17 @@ func handleRetrySharedRebuild(deps *ServerDeps) http.HandlerFunc {
 					return nil
 				}
 				now := deps.Now().UnixMilli()
+				makeChild := func(childID, auditID string) platformstate.OperationRecord {
+					i := map[string]any{"sharedRebuildRetryOf": id, "sharedRebuildRetryAuditId": auditID}
+					if plan["sharedSourceRepairId"] != nil {
+						i["sharedSourceRepairId"] = plan["sharedSourceRepairId"]
+					}
+					for _, k := range []string{"uid", "userSlug", "fromGatewayId", "toGatewayId", "source"} {
+						i[k] = op.Input[k]
+					}
+					actor, origin := placementActor, "automatic"
+					return platformstate.OperationRecord{ID: childID, Kind: "migrate-user", CreatedBy: &actor, Origin: &origin, CreatedAt: now, Input: i, GatewayID: op.GatewayID, InputUID: op.InputUID}
+				}
 				if audit == "" {
 					repairID, err := retrySourceRepair(ctx, tx, *op)
 					if err != nil {
@@ -276,21 +311,13 @@ func handleRetrySharedRebuild(deps *ServerDeps) http.HandlerFunc {
 					if repairID != "" {
 						plan["sharedSourceRepairId"] = repairID
 					}
-					return sharedRetryAuthority(ctx, tx, *op, "", repairID, now)
+					return sharedRetryAuthority(ctx, tx, *op, makeChild("", ""), repairID, now)
 				}
-				i := map[string]any{"sharedRebuildRetryOf": id, "sharedRebuildRetryAuditId": audit}
-				if plan["sharedSourceRepairId"] != nil {
-					i["sharedSourceRepairId"] = plan["sharedSourceRepairId"]
-				}
-				for _, k := range []string{"uid", "userSlug", "fromGatewayId", "toGatewayId", "source"} {
-					i[k] = op.Input[k]
-				}
-				actor, origin := placementActor, "automatic"
-				child := platformstate.OperationRecord{ID: next, Kind: "migrate-user", CreatedBy: &actor, Origin: &origin, Input: i, GatewayID: op.GatewayID, InputUID: op.InputUID}
+				child := makeChild(next, audit)
 				if err := VerifySharedRetry(ctx, tx, child, now); err != nil {
 					return err
 				}
-				return tx.Journal.CreateOperation(ctx, map[string]any{"id": next, "kind": child.Kind, "origin": origin, "createdBy": actor, "inputUid": i["uid"], "gatewayId": i["toGatewayId"], "createdAt": now, "status": "pending", "steps": []any{}, "input": i})
+				return tx.Journal.CreateOperation(ctx, map[string]any{"id": next, "kind": child.Kind, "origin": *child.Origin, "createdBy": *child.CreatedBy, "inputUid": child.Input["uid"], "gatewayId": child.Input["toGatewayId"], "createdAt": now, "status": "pending", "steps": []any{}, "input": child.Input})
 			})
 		}
 		if e = run(""); e != nil {
