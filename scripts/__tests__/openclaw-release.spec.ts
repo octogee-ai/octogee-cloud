@@ -66,7 +66,7 @@ describe("pinned OpenClaw release", () => {
     expect(() => readFileSync(join(to, "openclaw-fork.tgz"))).toThrow();
   });
 
-  it("validates and stages aotObject alongside mattermost when runtime is bun-aot", async () => {
+  it("validates and stages openclaw, mattermost, and aotObject when runtime is bun-aot", async () => {
     const aotPin = {
       ...pin,
       aotObject: `openclaw-aot-${sha256("aot-bundle").slice(0, 8)}.tgz`,
@@ -74,20 +74,58 @@ describe("pinned OpenClaw release", () => {
     };
     expect(releaseAssets(aotPin, { runtime: "bun-aot" })).toEqual([
       {
-        name: aotPin.aotObject, sha256: aotPin.aotSha256, staged: "openclaw-aot.tgz",
-        url: `https://github.com/fixture/openclaw/releases/download/octogee-99999999/${aotPin.aotObject}`,
+        name: aotPin.openclawObject, sha256: aotPin.openclawSha256, staged: "openclaw-fork.tgz",
+        url: `https://github.com/fixture/openclaw/releases/download/octogee-99999999/${aotPin.openclawObject}`,
       },
       {
         name: aotPin.mattermostObject, sha256: aotPin.mattermostSha256, staged: "openclaw-mattermost-fork.tgz",
         url: `https://github.com/fixture/openclaw/releases/download/octogee-99999999/${aotPin.mattermostObject}`,
       },
+      {
+        name: aotPin.aotObject, sha256: aotPin.aotSha256, staged: "openclaw-aot.tgz",
+        url: `https://github.com/fixture/openclaw/releases/download/octogee-99999999/${aotPin.aotObject}`,
+      },
     ]);
     const to = mkdtempSync(join(tmpdir(), "openclaw-release-aot-"));
-    const download = vi.fn(async (url: string) => bytes(url.endsWith(aotPin.aotObject) ? "aot-bundle" : "mattermost"));
+    const download = vi.fn(async (url: string) => {
+      if (url.endsWith(aotPin.aotObject)) return bytes("aot-bundle");
+      if (url.endsWith(aotPin.openclawObject)) return bytes("openclaw");
+      return bytes("mattermost");
+    });
     await stageRelease(aotPin, { to, runtime: "bun-aot", download });
+    expect(readFileSync(join(to, "openclaw-fork.tgz"), "utf8")).toBe("openclaw");
     expect(readFileSync(join(to, "openclaw-aot.tgz"), "utf8")).toBe("aot-bundle");
     expect(readFileSync(join(to, "openclaw-mattermost-fork.tgz"), "utf8")).toBe("mattermost");
     expect(() => releaseAssets(pin, { runtime: "bun-aot" })).toThrow("full sha256");
     expect(() => releaseAssets(pin, { runtime: "invalid" })).toThrow("Unsupported OpenClaw runtime mode: invalid");
+  });
+
+  it("defaults runtime from pin.runtimeMode when set to bun-aot and omits openclaw-fork when absent", async () => {
+    const aotPin = {
+      ...pin,
+      aotObject: `openclaw-aot-${sha256("aot-bundle").slice(0, 8)}.tgz`,
+      aotSha256: sha256("aot-bundle"),
+      runtimeMode: "bun-aot",
+    };
+    expect(releaseAssets(aotPin).map(asset => asset.staged)).toEqual([
+      "openclaw-fork.tgz",
+      "openclaw-mattermost-fork.tgz",
+      "openclaw-aot.tgz",
+    ]);
+    const to = mkdtempSync(join(tmpdir(), "openclaw-release-pin-mode-"));
+    const download = vi.fn(async (url: string) => {
+      if (url.endsWith(aotPin.aotObject)) return bytes("aot-bundle");
+      if (url.endsWith(aotPin.openclawObject)) return bytes("openclaw");
+      return bytes("mattermost");
+    });
+    await stageRelease(aotPin, { to, download });
+    expect(readFileSync(join(to, "openclaw-aot.tgz"), "utf8")).toBe("aot-bundle");
+    expect(readFileSync(join(to, "openclaw-fork.tgz"), "utf8")).toBe("openclaw");
+
+    const { openclawObject: _o, openclawSha256: _s, ...aotOnlyPin } = aotPin;
+    expect(releaseAssets(aotOnlyPin).map(asset => asset.staged)).toEqual([
+      "openclaw-mattermost-fork.tgz",
+      "openclaw-aot.tgz",
+    ]);
   });
 });

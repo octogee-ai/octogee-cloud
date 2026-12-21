@@ -21,7 +21,16 @@ const uncached = [ISOLATED_BASE, ISOLATED_GATEWAY];
 const stageContexts = new Set(unpublished);
 const stagesOf = { "octogee-gateway": [GATEWAY_BASE, GATEWAY_SYSTEM], [ISOLATED_GATEWAY]: [GATEWAY_BASE, GATEWAY_SYSTEM, ISOLATED_BASE] };
 const placeholderBase = `inputs-${"0".repeat(64)}`;
+const placeholderAotBase = `inputs-aot-${"0".repeat(64)}`;
+const RUNTIME_MODES = ["node", "bun-aot"];
 const ISOLATED_TOOLCHAIN = "gateway/isolated-toolchain";
+
+function readPinnedRuntimeMode(root) {
+  const pinPath = join(root, "gateway/openclaw-tarball/current.json");
+  if (!existsSync(pinPath)) return "node";
+  const pin = JSON.parse(readFileSync(pinPath, "utf8"));
+  return pin.runtimeMode ?? "node";
+}
 
 const imagePlatforms = { [ISOLATED_GATEWAY]: ["linux/amd64"] };
 export const platformsOf = name => imagePlatforms[name] ?? PLATFORMS;
@@ -34,10 +43,11 @@ function checkImages(images, platform) {
   if (elsewhere.length) throw new Error(`${elsewhere.join(", ")} is not published for ${platform}`);
 }
 
-function checkInputs({ registry, sha, platform }) {
+function checkInputs({ registry, sha, platform, runtimeMode = "node" }) {
   if (!/^[a-f0-9]{40}$/.test(sha ?? "")) throw new Error("A full source SHA is required");
   if (!/^[a-z0-9.-]+\/[a-z0-9-]+\/[a-z0-9-]+$/.test(registry ?? "")) throw new Error("Invalid registry repository");
   if (!PLATFORMS.includes(platform)) throw new Error(`Unsupported platform: ${platform}`);
+  if (!RUNTIME_MODES.includes(runtimeMode)) throw new Error(`Unsupported OpenClaw runtime mode: ${runtimeMode}`);
 }
 
 function toolchainPins(root) {
@@ -45,10 +55,11 @@ function toolchainPins(root) {
   return { lockSha256: sha256("package-lock.json"), groupsSha256: sha256("groups.json") };
 }
 
-function gatewayTargets(registry, sha, root, wanted) {
+function gatewayTargets(registry, sha, root, wanted, runtimeMode) {
   const isolated = wanted.has(ISOLATED_GATEWAY);
+  const base = runtimeMode === "bun-aot" ? placeholderAotBase : placeholderBase;
   return gatewayBakePlan({
-    repository: registry, sha, base: placeholderBase, isolatedBase: `${placeholderBase}-builder-${"0".repeat(12)}`,
+    repository: registry, sha, base, isolatedBase: `${base}-builder-${"0".repeat(12)}`, runtimeMode,
     toolchain: isolated ? toolchainPins(root) : {},
     build: { base: true, isolatedBase: isolated, images: ["gateway-edge", "octogee-gateway", ISOLATED_GATEWAY].filter(name => wanted.has(name)) },
   }, root).target;
@@ -89,18 +100,24 @@ function cacheFor(cache, name, platform, registry) {
   return {};
 }
 
-function resolvedBaseTags({ load, push, tagPrefix, baseTag, isolatedBaseTag }, wanted) {
+const BASE_TAG_PATTERNS = {
+  node: { base: /^inputs-[a-f0-9]{64}$/, isolated: /^inputs-[a-f0-9]{64}-builder-[a-f0-9]{12}$/ },
+  "bun-aot": { base: /^inputs-aot-[a-f0-9]{64}$/, isolated: /^inputs-aot-[a-f0-9]{64}-builder-[a-f0-9]{12}$/ },
+};
+
+function resolvedBaseTags({ load, push, tagPrefix, baseTag, isolatedBaseTag, runtimeMode = "node" }, wanted) {
   if (!baseTag && !isolatedBaseTag) return {};
   if (!load && !push) throw new Error("Base image tags require load or push");
   if (!tagPrefix) throw new Error("A tag prefix is required to load or push tagged images");
+  const patterns = BASE_TAG_PATTERNS[runtimeMode];
   const tags = {};
   if (baseTag) {
-    if (!/^inputs-[a-f0-9]{64}$/.test(baseTag)) throw new Error("An immutable gateway base tag is required");
+    if (!patterns.base.test(baseTag)) throw new Error("An immutable gateway base tag is required");
     if (!wanted.has(GATEWAY_BASE)) throw new Error(`${GATEWAY_BASE} is not in this build plan`);
     tags[GATEWAY_BASE] = baseTag;
   }
   if (isolatedBaseTag) {
-    if (!/^inputs-[a-f0-9]{64}-builder-[a-f0-9]{12}$/.test(isolatedBaseTag)) throw new Error("An immutable isolated gateway base tag is required");
+    if (!patterns.isolated.test(isolatedBaseTag)) throw new Error("An immutable isolated gateway base tag is required");
     if (baseTag && !isolatedBaseTag.startsWith(`${baseTag}-`)) throw new Error("Isolated gateway base tag must derive from the gateway base tag");
     if (!wanted.has(ISOLATED_BASE)) throw new Error(`${ISOLATED_BASE} is not in this build plan`);
     tags[ISOLATED_BASE] = isolatedBaseTag;
@@ -120,8 +137,8 @@ function outputFor({ name, registry, push, load, tagPrefix, short, baseTags }) {
 
 const planOptions = ({
   registry, sha, platform, root = ".", context = root, load = false, push = false, tagPrefix = "", cache = "",
-  baseTag = "", isolatedBaseTag = "", images = imagesFor(platform),
-}) => ({ registry, sha, platform, root, context, load, push, tagPrefix, cache, baseTag, isolatedBaseTag, images });
+  baseTag = "", isolatedBaseTag = "", runtimeMode = readPinnedRuntimeMode(root), images = imagesFor(platform),
+}) => ({ registry, sha, platform, root, context, load, push, tagPrefix, cache, baseTag, isolatedBaseTag, runtimeMode, images });
 
 const revisionLabel = sha => ({ labels: { "org.opencontainers.image.revision": sha } });
 
@@ -146,14 +163,14 @@ function bakeTarget(name, source, options) {
 
 export function cloudBakePlan(input) {
   const options = planOptions(input);
-  const { registry, sha, platform, root, load, push, images } = options;
-  checkInputs({ registry, sha, platform });
+  const { registry, sha, platform, root, load, push, runtimeMode, images } = options;
+  checkInputs({ registry, sha, platform, runtimeMode });
   if (load && push) throw new Error("Choose either load or push");
   checkImages(images, platform);
   const wanted = new Set(images);
   for (const image of images) (stagesOf[image] ?? []).forEach(stage => wanted.add(stage));
   const baseTags = resolvedBaseTags(options, wanted);
-  const gateway = [...wanted].some(name => name.startsWith("octogee-gateway") || name === "gateway-edge") ? gatewayTargets(registry, sha, root, wanted) : {};
+  const gateway = [...wanted].some(name => name.startsWith("octogee-gateway") || name === "gateway-edge") ? gatewayTargets(registry, sha, root, wanted, runtimeMode) : {};
   const target = Object.fromEntries([...wanted].map(name => [name, bakeTarget(name, sourceFor(name, gateway, options), { ...options, baseTags })]));
   if (Object.values(target).some(definition => definition.contexts?.[NODE_BASE_IMAGE] === `target:${NODE_BASE_IMAGE}`)) {
     target[NODE_BASE_IMAGE] = bakeTarget(NODE_BASE_IMAGE, { dockerfile: NODE_BASE_DOCKERFILE }, { ...options, baseTags });
@@ -415,6 +432,7 @@ const COMMANDS = {
     load: opts.load === true, push: opts.push === true, tagPrefix: opts["tag-prefix"], cache: opts.cache,
     baseTag: typeof opts["base-tag"] === "string" ? opts["base-tag"] : "",
     isolatedBaseTag: typeof opts["isolated-base-tag"] === "string" ? opts["isolated-base-tag"] : "",
+    ...(typeof opts.runtime === "string" ? { runtimeMode: opts.runtime } : {}),
     ...selectedImages(opts),
   }),
   digests: opts => {
