@@ -301,8 +301,8 @@ importers:
         specifier: ^7.2.1
         version: 7.2.1
       firebase-admin:
-        specifier: ^14.5.1
-        version: 14.5.1(@firebase/app-compat@0.5.23)(@firebase/app@0.16.7)
+        specifier: ^14.6.0
+        version: 14.6.0(@firebase/app-compat@0.5.23)(@firebase/app@0.16.7)
       sharp:
         specifier: ^0.35.5
         version: 0.35.6(@types/node@26.6.12)
@@ -338,8 +338,8 @@ importers:
         specifier: ^7.2.1
         version: 7.2.1
       firebase-admin:
-        specifier: ^14.5.1
-        version: 14.5.1(@firebase/app-compat@0.5.23)(@firebase/app@0.16.7)
+        specifier: ^14.6.0
+        version: 14.6.0(@firebase/app-compat@0.5.23)(@firebase/app@0.16.7)
       supertest:
         specifier: ^7.3.2
         version: 7.3.2
@@ -615,7 +615,7 @@ importers:
         version: 13.4.0
       firebase-admin:
         specifier: ^14.1.0
-        version: 14.5.1(@firebase/app-compat@0.5.23)(@firebase/app@0.16.7)
+        version: 14.6.0(@firebase/app-compat@0.5.23)(@firebase/app@0.16.7)
       pino:
         specifier: 10.4.0
         version: 10.4.0
@@ -2480,8 +2480,8 @@ packages:
     resolution: {integrity: sha512-78/PXT1wlLLDgTzDs7sjq9hzz0vXD+zn+7wypEe4fXQxCmdmqfGsEPQxmiCSQI3ajFV91bVSsvNtrJRiW6nGng==}
     engines: {node: '>=10'}
 
-  firebase-admin@14.5.1:
-    resolution: {integrity: sha512-3NSWRREeFCET2tyiOd0ENvRFdagi9voBRGCiNbGSIRbwuMJh2Eh/dcmItNWd82rcqd+fyW5/77/oZOZxC27/sA==}
+  firebase-admin@14.6.0:
+    resolution: {integrity: sha512-ebV0K7ElEqfFzFylxLKOmWSW+a6uf/pw2nFApMn0rBt3UepC2sQ+HK+WDkkHk78kW8p2gdTa8DtEWSNgHMGebQ==}
     engines: {node: '>=22'}
 
   firebase@13.4.0:
@@ -5490,7 +5490,7 @@ snapshots:
       locate-path: 6.0.0
       path-exists: 4.0.0
 
-  firebase-admin@14.5.1(@firebase/app-compat@0.5.23)(@firebase/app@0.16.7):
+  firebase-admin@14.6.0(@firebase/app-compat@0.5.23)(@firebase/app@0.16.7):
     dependencies:
       '@fastify/busboy': 3.2.7
       '@firebase/database-compat': 2.1.8(@firebase/app-compat@0.5.23)(@firebase/app@0.16.7)
