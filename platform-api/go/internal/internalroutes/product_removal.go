@@ -26,6 +26,11 @@ func (a *FullPlatformStateAdapter) ArchiveProject(ctx context.Context, p *platfo
 				return err
 			}
 		}
+		if patch["archived"] == false && p.Agent != nil {
+			if err := tx.Users.AddAgents(ctx, p.OwnerUID, []string{"octogee-" + projectAgentName(p.WorkspaceSlug, p.ProjectSlug)}); err != nil {
+				return err
+			}
+		}
 		return tx.Workspaces.PatchProject(ctx, p.WorkspaceSlug, p.ProjectSlug, patch, p.Revision)
 	})
 }

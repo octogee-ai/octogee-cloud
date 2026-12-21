@@ -320,8 +320,15 @@ func exerciseProjectLifecycle(t *testing.T, db *platformstate.Store) {
 			t.Fatalf("%s %s returned %d %s", method, path, r.Code, r.Body)
 		}
 	}
+	agent := "octogee-alice-proj-app-coach"
+	must(db.Users.AddAgents(ctx, "u1", []string{agent}))
 	for _, action := range []string{"/archive", "/restore"} {
 		check("POST", action, 200)
+		if action == "/archive" {
+			must(db.Users.RemoveAgents(ctx, "u1", []string{agent}))
+		} else if owner, err := db.Users.FindByAgent(ctx, agent, ""); err != nil || owner == nil || owner.UID != "u1" {
+			t.Fatalf("restored project agent has no owner: %v %v", owner, err)
+		}
 		channel, err := db.Workspaces.GetChannel(ctx, scope, "general")
 		must(err)
 		if channel == nil || (channel.ArchivedAt != nil) != archived || archived != (action == "/archive") {
