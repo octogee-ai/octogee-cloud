@@ -1,15 +1,20 @@
 #!/usr/bin/env node
-// Stage the pinned OpenClaw build for the gateway image: fetch-release.mjs --to=<dir> [--from=<dir>]
+// Stage the pinned OpenClaw build for the gateway image: fetch-release.mjs --to=<dir> [--from=<dir>] [--runtime=node|bun-aot]
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const stagedNames = { openclaw: "openclaw-fork.tgz", mattermost: "openclaw-mattermost-fork.tgz" };
+const stagedNamesByRuntime = {
+  node: { openclaw: "openclaw-fork.tgz", mattermost: "openclaw-mattermost-fork.tgz" },
+  "bun-aot": { aot: "openclaw-aot.tgz", mattermost: "openclaw-mattermost-fork.tgz" },
+};
 
-export function releaseAssets(pin) {
+export function releaseAssets(pin, { runtime = "node" } = {}) {
   if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(pin.releaseRepository ?? "")) throw new Error("The pin names no release repository");
   if (!/^[A-Za-z0-9._-]+$/.test(pin.releaseTag ?? "")) throw new Error("The pin names no release tag");
+  const stagedNames = stagedNamesByRuntime[runtime];
+  if (!stagedNames) throw new Error(`Unsupported OpenClaw runtime mode: ${runtime}`);
   return Object.entries(stagedNames).map(([kind, staged]) => {
     const name = pin[`${kind}Object`];
     const sha256 = pin[`${kind}Sha256`];
@@ -25,8 +30,8 @@ async function downloadFromGitHub(url) {
   return Buffer.from(await response.arrayBuffer());
 }
 
-export async function stageRelease(pin, { to, from, download = downloadFromGitHub }) {
-  const assets = releaseAssets(pin);
+export async function stageRelease(pin, { to, from, runtime = "node", download = downloadFromGitHub }) {
+  const assets = releaseAssets(pin, { runtime });
   mkdirSync(to, { recursive: true });
   for (const asset of assets) {
     const bytes = from ? readFileSync(join(from, asset.name)) : await download(asset.url);
@@ -39,12 +44,12 @@ export async function stageRelease(pin, { to, from, download = downloadFromGitHu
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const options = Object.fromEntries(process.argv.slice(2).map(arg => arg.replace(/^--/, "").split(/=(.*)/s).slice(0, 2)));
   if (!options.to) {
-    console.error("Usage: fetch-release.mjs --to=<dir> [--from=<dir>]");
+    console.error("Usage: fetch-release.mjs --to=<dir> [--from=<dir>] [--runtime=node|bun-aot]");
     process.exit(2);
   }
   const pin = JSON.parse(readFileSync(new URL("./current.json", import.meta.url), "utf8"));
   try {
-    await stageRelease(pin, { to: options.to, from: options.from });
+    await stageRelease(pin, { to: options.to, from: options.from, runtime: options.runtime ?? "node" });
   } catch (error) {
     console.error(error instanceof Error ? error.message : error);
     process.exit(1);

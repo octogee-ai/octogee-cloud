@@ -17,9 +17,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const PLUGIN_SDK_SUBPATHS = Object.freeze([
   "agent-runtime",
+  "agent-scope-runtime",
   "core",
   "health",
   "native-hook-relay-runtime",
+  "plugin-entry",
   "provider-auth",
   "provider-auth-runtime",
   "provider-catalog-runtime",
@@ -518,6 +520,12 @@ export declare function resolveApiKeyForProvider(params: {
   mode: "api-key" | "oauth" | "token" | "aws-sdk" | "none";
 }>;
 `,
+  "agent-scope-runtime.d.ts": `import type { OpenClawConfig } from "./core.js";
+
+export declare function listAgentIds(cfg: OpenClawConfig): string[];
+export declare function resolveAgentDir(cfg: OpenClawConfig, agentId: string): string;
+export declare function resolveDefaultAgentId(cfg: OpenClawConfig): string;
+`,
   "health.d.ts": `import type { OpenClawConfig } from "./core.js";
 
 export type ConfigFileSnapshot = {
@@ -556,6 +564,19 @@ export declare function buildNativeHookRelayCommandPlan(
 export declare function registerNativeHookRelayForBundledRuntime(
   params: Record<string, unknown>,
 ): Promise<unknown>;
+`,
+  "plugin-entry.d.ts": `export type {
+  DefinePluginEntryOptions,
+  OpenClawConfig,
+  OpenClawPluginApi,
+  OpenClawPluginService,
+  OpenClawPluginToolContext,
+  PluginLogger,
+  ProviderCatalogContext,
+  ProviderCatalogResult,
+  ProviderPlugin,
+} from "./core.js";
+export { definePluginEntry } from "./core.js";
 `,
   "provider-auth.d.ts": `import type { OpenClawConfig } from "./core.js";
 
@@ -998,9 +1019,11 @@ export declare function jsonResult(payload: unknown): AgentToolResult;
 });
 
 const CONTRACT_CHECK_TS = `import type * as SrcAgentRuntime from "openclaw/plugin-sdk/agent-runtime";
+import type * as SrcAgentScopeRuntime from "openclaw/plugin-sdk/agent-scope-runtime";
 import type * as SrcCore from "openclaw/plugin-sdk/core";
 import type * as SrcHealth from "openclaw/plugin-sdk/health";
 import type * as SrcNativeHookRelay from "openclaw/plugin-sdk/native-hook-relay-runtime";
+import type * as SrcPluginEntry from "openclaw/plugin-sdk/plugin-entry";
 import type * as SrcProviderAuth from "openclaw/plugin-sdk/provider-auth";
 import type * as SrcProviderAuthRuntime from "openclaw/plugin-sdk/provider-auth-runtime";
 import type * as SrcProviderCatalogRuntime from "openclaw/plugin-sdk/provider-catalog-runtime";
@@ -1010,9 +1033,11 @@ import type * as SrcSecurityRuntime from "openclaw/plugin-sdk/security-runtime";
 import type * as SrcToolResults from "openclaw/plugin-sdk/tool-results";
 
 import type * as EmitAgentRuntime from "__EMIT__/plugin-sdk/agent-runtime.js";
+import type * as EmitAgentScopeRuntime from "__EMIT__/plugin-sdk/agent-scope-runtime.js";
 import type * as EmitCore from "__EMIT__/plugin-sdk/core.js";
 import type * as EmitHealth from "__EMIT__/plugin-sdk/health.js";
 import type * as EmitNativeHookRelay from "__EMIT__/plugin-sdk/native-hook-relay-runtime.js";
+import type * as EmitPluginEntry from "__EMIT__/plugin-sdk/plugin-entry.js";
 import type * as EmitProviderAuth from "__EMIT__/plugin-sdk/provider-auth.js";
 import type * as EmitProviderAuthRuntime from "__EMIT__/plugin-sdk/provider-auth-runtime.js";
 import type * as EmitProviderCatalogRuntime from "__EMIT__/plugin-sdk/provider-catalog-runtime.js";
@@ -1026,6 +1051,16 @@ type AssertTrue<T extends true> = T;
 
 type _ListAgentIds = AssertTrue<AssertAssignable<typeof SrcAgentRuntime.listAgentIds, typeof EmitAgentRuntime.listAgentIds>>;
 type _ResolveAgentDir = AssertTrue<AssertAssignable<typeof SrcAgentRuntime.resolveAgentDir, typeof EmitAgentRuntime.resolveAgentDir>>;
+type _ScopeListAgentIds = AssertTrue<AssertAssignable<typeof SrcAgentScopeRuntime.listAgentIds, typeof EmitAgentScopeRuntime.listAgentIds>>;
+type _ScopeResolveAgentDir = AssertTrue<AssertAssignable<typeof SrcAgentScopeRuntime.resolveAgentDir, typeof EmitAgentScopeRuntime.resolveAgentDir>>;
+type _ScopeResolveDefaultAgentId = AssertTrue<AssertAssignable<typeof SrcAgentScopeRuntime.resolveDefaultAgentId, typeof EmitAgentScopeRuntime.resolveDefaultAgentId>>;
+type _PluginEntryCatalogCtx = AssertTrue<AssertAssignable<SrcPluginEntry.ProviderCatalogContext, EmitPluginEntry.ProviderCatalogContext>>;
+declare const srcEntryPluginApi: SrcPluginEntry.OpenClawPluginApi;
+srcEntryPluginApi.on("message_sent", (event) => {
+  const flag: EmitCore.PluginHookMessageSentEvent["isFinalReply"] = event.isFinalReply;
+  void flag;
+});
+type _PluginEntryDefine = AssertTrue<AssertAssignable<typeof SrcPluginEntry.definePluginEntry, (...args: never[]) => unknown>>;
 type _WrapWeb = AssertTrue<AssertAssignable<typeof SrcSecurityRuntime.wrapWebContent, typeof EmitSecurityRuntime.wrapWebContent>>;
 type _TextResult = AssertTrue<AssertAssignable<ReturnType<typeof SrcToolResults.textResult>, ReturnType<typeof EmitToolResults.textResult>>>;
 type _JsonResult = AssertTrue<AssertAssignable<ReturnType<typeof SrcToolResults.jsonResult>, ReturnType<typeof EmitToolResults.jsonResult>>>;
@@ -1055,6 +1090,11 @@ type _NativeHookRelay = AssertTrue<AssertAssignable<keyof typeof SrcNativeHookRe
 export type VerificationTokens = [
   _ListAgentIds,
   _ResolveAgentDir,
+  _ScopeListAgentIds,
+  _ScopeResolveAgentDir,
+  _ScopeResolveDefaultAgentId,
+  _PluginEntryCatalogCtx,
+  _PluginEntryDefine,
   _WrapWeb,
   _TextResult,
   _JsonResult,

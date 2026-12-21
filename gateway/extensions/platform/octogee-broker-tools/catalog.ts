@@ -1,5 +1,5 @@
 import type { ProviderCatalogContext, ProviderCatalogResult, UnifiedModelCatalogEntry } from "openclaw/plugin-sdk/core";
-import { listAgentIds, resolveAgentDir } from "openclaw/plugin-sdk/agent-runtime";
+import { listAgentIds, resolveAgentDir } from "openclaw/plugin-sdk/agent-scope-runtime";
 import { resolveApiKeyForProvider } from "openclaw/plugin-sdk/provider-auth-runtime";
 import { brokerOrigin, BrokerMetadataUnavailable, readBrokerJson, record } from "./http.js";
 

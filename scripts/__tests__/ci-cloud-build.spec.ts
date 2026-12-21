@@ -397,13 +397,15 @@ describe("product tripwire", () => {
   ]);
   const exists = (path: string) => source.has(path);
 
-  it("passes files that come from the platform tree, system files and third-party packages", () => {
+  it("passes files that come from the platform tree, system files, Bun AOT OpenClaw runtime, and third-party packages", () => {
     expect(productFindings([
       "app/core/dist/identity-provider.js",
       "octogee/shared/dist/types/user.d.ts",
       "octogee/extensions/octogee-chat-tools/index.ts",
       "app/node_modules/express/index.js",
       "usr/local/lib/node_modules/openclaw/dist/product/x.js",
+      "opt/openclaw-aot/openclaw",
+      "opt/openclaw-aot/runtime/dist/product/x.js",
       "app/gateway-edge/dist/",
     ], exists)).toEqual([]);
   });

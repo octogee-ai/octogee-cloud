@@ -2,8 +2,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const status = vi.hoisted(() => ({ fetch: vi.fn(), format: vi.fn() }));
 
-vi.mock("openclaw/plugin-sdk/core", () => ({
+vi.mock("openclaw/plugin-sdk/plugin-entry", () => ({
   definePluginEntry: (definition: unknown) => definition,
+}));
+vi.mock("openclaw/plugin-sdk/tool-results", () => ({
   jsonResult: (payload: unknown) => ({ result: payload }),
 }));
 

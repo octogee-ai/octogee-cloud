@@ -62,4 +62,27 @@ describe("Native config template image gate", () => {
     expect(f.calls()).toHaveLength(2);
     for (const call of f.calls()) expect(existsSync(call.configPath)).toBe(false);
   });
+
+  it("executes non-JS AOT binaries directly without wrapping them in node, while keeping node execution for .mjs entrypoints", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "gateway-template-aot-")));
+    roots.push(root);
+    for (const name of ["templates", "extensions", "npm", "bin"]) mkdirSync(join(root, name));
+    writeFileSync(join(root, "templates/openclaw.template.json"), JSON.stringify({ kind: "shared" }));
+    writeFileSync(join(root, "templates/openclaw.isolated.template.json"), JSON.stringify({ kind: "builder" }));
+
+    const aotBin = join(root, "bin/openclaw");
+    writeFileSync(aotBin, '#!/bin/sh\nprintf \'{"valid":true,"warnings":[]}\'\n');
+    chmodSync(aotBin, 0o755);
+    const aotResult = spawnSync(process.execPath, [helper, join(root, "templates"), join(root, "extensions"), join(root, "npm"), aotBin], {
+      encoding: "utf8",
+    });
+    expect(aotResult.status, aotResult.stderr).toBe(0);
+
+    const mjsEntry = join(root, "bin/openclaw.mjs");
+    writeFileSync(mjsEntry, 'process.stdout.write(JSON.stringify({ valid: true, warnings: [] }));\n');
+    const mjsResult = spawnSync(process.execPath, [helper, join(root, "templates"), join(root, "extensions"), join(root, "npm"), mjsEntry], {
+      encoding: "utf8",
+    });
+    expect(mjsResult.status, mjsResult.stderr).toBe(0);
+  });
 });

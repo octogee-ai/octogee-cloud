@@ -9,9 +9,14 @@ const gate = resolve(import.meta.dirname, "../../gateway/verify-runtime-image.sh
 const roots: string[] = [];
 
 type ImageShape = {
+  runtimeMode?: "node" | "bun-aot";
+  aotManifestMode?: string;
+  aotBinary?: boolean;
+  coexistNodeOpenClaw?: boolean;
   bundledMattermost?: boolean;
   bundledCodex?: boolean;
   bundledParallel?: boolean;
+  bundledOpenshell?: boolean;
   stagedPlugins?: string[];
   globalPackages?: string[];
   tools?: string[];
@@ -29,37 +34,63 @@ function executable(path: string) {
 }
 
 function fakeImage({
+  runtimeMode = "node",
+  aotManifestMode = "aot",
+  aotBinary = true,
+  coexistNodeOpenClaw = false,
   bundledMattermost = true,
   bundledCodex = true,
   bundledParallel = true,
+  bundledOpenshell = true,
   stagedPlugins = [],
-  globalPackages = ["@anthropic-ai/claude-code", "@openai/codex"],
-  tools = ["claude", "codex", "openshell"],
-  chromium = true,
+  globalPackages = [],
+  tools = ["openshell"],
+  chromium = false,
   ghLeaksSessionBus = false,
 }: ImageShape = {}) {
   const root = mkdtempSync(join(tmpdir(), "gateway-runtime-image-"));
   roots.push(root);
   const globalRoot = join(root, "global");
+  const aotRoot = join(root, "openclaw-aot");
   const runtimeRoot = join(root, "runtime-deps");
   const toolBin = join(root, "bin");
+  mkdirSync(globalRoot, { recursive: true });
   mkdirSync(runtimeRoot, { recursive: true });
   mkdirSync(toolBin, { recursive: true });
 
+  const bundledRoot =
+    runtimeMode === "bun-aot"
+      ? join(aotRoot, "runtime", "dist", "extensions")
+      : join(globalRoot, "openclaw", "dist", "extensions");
+  mkdirSync(bundledRoot, { recursive: true });
+
+  if (runtimeMode === "bun-aot") {
+    if (aotBinary) executable(join(aotRoot, "openclaw"));
+    writeFileSync(join(aotRoot, "manifest.json"), JSON.stringify({ mode: aotManifestMode, openclaw: { commit: "a".repeat(40) } }));
+    if (coexistNodeOpenClaw) {
+      mkdirSync(join(globalRoot, "openclaw"), { recursive: true });
+    }
+  }
+
   if (bundledMattermost) {
-    const bundled = join(globalRoot, "openclaw", "dist", "extensions", "mattermost");
+    const bundled = join(bundledRoot, "mattermost");
     mkdirSync(bundled, { recursive: true });
     writeFileSync(join(bundled, "package.json"), JSON.stringify({ name: "@openclaw/mattermost" }));
   }
   if (bundledCodex) {
-    const bundled = join(globalRoot, "openclaw", "dist", "extensions", "codex");
+    const bundled = join(bundledRoot, "codex");
     mkdirSync(bundled, { recursive: true });
     writeFileSync(join(bundled, "package.json"), JSON.stringify({ name: "@openclaw/codex" }));
   }
   if (bundledParallel) {
-    const bundled = join(globalRoot, "openclaw", "dist", "extensions", "parallel");
+    const bundled = join(bundledRoot, "parallel");
     mkdirSync(bundled, { recursive: true });
     writeFileSync(join(bundled, "package.json"), JSON.stringify({ name: "@openclaw/parallel-plugin" }));
+  }
+  if (bundledOpenshell) {
+    const bundled = join(bundledRoot, "openshell");
+    mkdirSync(bundled, { recursive: true });
+    writeFileSync(join(bundled, "package.json"), JSON.stringify({ name: "@openclaw/openshell-sandbox" }));
   }
   for (const plugin of stagedPlugins) {
     mkdirSync(join(runtimeRoot, "projects", plugin, "node_modules", "@openclaw", plugin), { recursive: true });
@@ -92,6 +123,7 @@ function fakeImage({
     env: {
       OPENCLAW_RUNTIME_DEPS_ROOT: runtimeRoot,
       NPM_GLOBAL_ROOT: globalRoot,
+      OPENCLAW_AOT_ROOT: aotRoot,
       OCTOGEE_TOOL_BIN_DIR: toolBin,
       OCTOGEE_CHROMIUM_BIN: chromiumBin,
       OCTOGEE_GH_BIN: ghBin,
@@ -104,6 +136,15 @@ function fakeImage({
     },
     globalRoot,
   };
+}
+
+function fakeIsolatedImage(overrides: ImageShape = {}) {
+  return fakeImage({
+    globalPackages: ["@anthropic-ai/claude-code", "@openai/codex"],
+    tools: ["claude", "codex", "openshell"],
+    chromium: true,
+    ...overrides,
+  });
 }
 
 function verify(profile: string, env: Record<string, string>) {
@@ -122,8 +163,8 @@ afterEach(() => {
 });
 
 describe("gateway runtime image gate", () => {
-  it("passes a gateway image with bundled plugins and the agent CLIs", () => {
-    const image = fakeImage();
+  it.each(["node", "bun-aot"] as const)("passes a lean Shared gateway image in %s mode with bundled plugins and openshell", (runtimeMode) => {
+    const image = fakeImage({ runtimeMode });
 
     const result = verify("gateway", image.env);
 
@@ -170,6 +211,13 @@ describe("gateway runtime image gate", () => {
     expect(result.stderr).toContain("Codex is not bundled");
   });
 
+  it("rejects a missing bundled OpenShell extension", () => {
+    const result = verify("gateway", fakeImage({ bundledOpenshell: false }).env);
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("OpenShell is not bundled");
+  });
+
   it("rejects managed Codex that could shadow the image-owned companion", () => {
     const result = verify("gateway", fakeImage({ stagedPlugins: ["parallel-plugin", "codex"] }).env);
 
@@ -177,45 +225,56 @@ describe("gateway runtime image gate", () => {
     expect(result.stderr).toContain("@openclaw/codex must not be staged");
   });
 
-  it.each(["@anthropic-ai/claude-code", "@openai/codex"])("rejects a missing global %s", (missing) => {
-    const image = fakeImage({
-      globalPackages: ["@anthropic-ai/claude-code", "@openai/codex"].filter((name) => name !== missing),
-    });
+  it("rejects a Bun AOT image with invalid manifest mode, missing binary, or coexisting Node openclaw root", () => {
+    const badManifest = verify("gateway", fakeImage({ runtimeMode: "bun-aot", aotManifestMode: "node" }).env);
+    expect(badManifest.status).not.toBe(0);
+    expect(badManifest.stderr).toContain("manifest.json does not declare mode=aot");
 
-    const result = verify("gateway", image.env);
+    const missingBinary = verify("gateway", fakeImage({ runtimeMode: "bun-aot", aotBinary: false }).env);
+    expect(missingBinary.status).not.toBe(0);
+    expect(missingBinary.stderr).toContain("OpenClaw AOT binary is not executable");
 
-    expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain(`${missing} is absent`);
+    const coexisting = verify("gateway", fakeImage({ runtimeMode: "bun-aot", coexistNodeOpenClaw: true }).env);
+    expect(coexisting.status).not.toBe(0);
+    expect(coexisting.stderr).toContain("Node OpenClaw root must not coexist with Bun AOT runtime");
   });
 
-  it.each(["claude", "codex", "openshell"])("rejects a non-executable %s launcher", (tool) => {
-    const image = fakeImage({ tools: ["claude", "codex", "openshell"].filter((name) => name !== tool) });
+  it.each(["claude", "codex"])("rejects Shared gateway image leaking Builder CLI %s", (leakedTool) => {
+    const image = fakeImage({ tools: ["openshell", leakedTool] });
 
     const result = verify("gateway", image.env);
 
     expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain(`/${tool} is not executable`);
+    expect(result.stderr).toContain(`Shared gateway image must not ship`);
+    expect(result.stderr).toContain(`/${leakedTool}`);
+  });
+
+  it("rejects Shared gateway image leaking executable chromium", () => {
+    const image = fakeImage({ chromium: true });
+
+    const result = verify("gateway", image.env);
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("Shared gateway image must not ship executable");
+  });
+
+  it("rejects a missing openshell launcher on gateway", () => {
+    const image = fakeImage({ tools: [] });
+
+    const result = verify("gateway", image.env);
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("/openshell is not executable");
   });
 
   it.each(["gateway", "isolated"])("rejects a %s image whose openshell --version fails", (profile) => {
-    const image = fakeImage();
+    const image = profile === "isolated" ? fakeIsolatedImage() : fakeImage();
     writeFileSync(join(image.env.OCTOGEE_TOOL_BIN_DIR, "openshell"), "#!/usr/bin/env bash\nexit 1\n");
 
     const result = verify(profile, { ...image.env, ...image.toolchainEnv });
 
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("openshell --version failed");
-  });
-
-  it.each(["gateway", "isolated"])("rejects a %s image whose executable Claude launcher is an installer placeholder", (profile) => {
-    const image = fakeImage();
-    writeFileSync(join(image.env.OCTOGEE_TOOL_BIN_DIR, "claude"),
-      'echo "Error: claude native binary not installed." >&2\nexit 1\n');
-
-    const result = verify(profile, { ...image.env, ...image.toolchainEnv });
-
-    expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain("claude --version failed");
   });
 
   it("rejects a globally installed @sparticuz/chromium payload", () => {
@@ -227,51 +286,11 @@ describe("gateway runtime image gate", () => {
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("@sparticuz/chromium must not be installed");
   });
-
-  it.each(["gateway", "isolated"])("rejects a %s image whose gh auth token leaves a session bus daemon behind", (profile) => {
-    const image = fakeImage({ ghLeaksSessionBus: true });
-
-    const result = verify(profile, { ...image.env, ...image.toolchainEnv });
-
-    expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain("gh auth token leaves dbus-daemon processes behind");
-  });
-
-  it("checks the gh that PATH resolves when no gh is named", () => {
-    const image = fakeImage({ ghLeaksSessionBus: true });
-    const { OCTOGEE_GH_BIN: ghBin, ...env } = image.env;
-
-    const result = verify("gateway", { ...env, PATH: `${dirname(ghBin)}:${process.env.PATH ?? ""}` });
-
-    expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain("gh auth token leaves dbus-daemon processes behind");
-  });
-
-  it("rejects an image without pgrep instead of counting no daemons", () => {
-    const image = fakeImage();
-    const bin = join(dirname(image.env.OCTOGEE_GH_BIN), "path-without-pgrep");
-    mkdirSync(bin);
-    for (const tool of ["bash", "env", "find", "mktemp", "rm", "tr", "wc"]) {
-      symlinkSync(spawnSync("bash", ["-c", `command -v ${tool}`], { encoding: "utf8" }).stdout.trim(), join(bin, tool));
-    }
-
-    const result = verify("gateway", { ...image.env, PATH: bin });
-
-    expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain("pgrep is required");
-  });
-
-  it("rejects a missing system chromium", () => {
-    const result = verify("gateway", fakeImage({ chromium: false }).env);
-
-    expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain("chromium is not executable");
-  });
 });
 
 describe("isolated runtime image gate", () => {
-  it("passes when the toolchain catalog matches its recorded digests", () => {
-    const image = fakeImage();
+  it.each(["node", "bun-aot"] as const)("passes when the Builder image and toolchain catalog match in %s mode", (runtimeMode) => {
+    const image = fakeIsolatedImage({ runtimeMode });
 
     const result = verify("isolated", { ...image.env, ...image.toolchainEnv });
 
@@ -287,13 +306,88 @@ describe("isolated runtime image gate", () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it.each(["@anthropic-ai/claude-code", "@openai/codex"])("rejects an isolated image missing global %s", (missing) => {
+    const image = fakeIsolatedImage({
+      globalPackages: ["@anthropic-ai/claude-code", "@openai/codex"].filter((name) => name !== missing),
+    });
+
+    const result = verify("isolated", { ...image.env, ...image.toolchainEnv });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(`${missing} is absent`);
+  });
+
+  it.each(["claude", "codex", "openshell"])("rejects an isolated image with a non-executable %s launcher", (tool) => {
+    const image = fakeIsolatedImage({ tools: ["claude", "codex", "openshell"].filter((name) => name !== tool) });
+
+    const result = verify("isolated", { ...image.env, ...image.toolchainEnv });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(`/${tool} is not executable`);
+  });
+
+  it.each(["claude", "codex"])("rejects an isolated image whose executable %s launcher fails --version", (tool) => {
+    const image = fakeIsolatedImage();
+    writeFileSync(
+      join(image.env.OCTOGEE_TOOL_BIN_DIR, tool),
+      `#!/usr/bin/env bash\necho "Error: ${tool} native binary not installed." >&2\nexit 1\n`,
+    );
+
+    const result = verify("isolated", { ...image.env, ...image.toolchainEnv });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(`${tool} --version failed`);
+  });
+
+  it("rejects an isolated image whose gh auth token leaves a session bus daemon behind", () => {
+    const image = fakeIsolatedImage({ ghLeaksSessionBus: true });
+
+    const result = verify("isolated", { ...image.env, ...image.toolchainEnv });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("gh auth token leaves dbus-daemon processes behind");
+  });
+
+  it("checks the gh that PATH resolves on isolated when no gh is named", () => {
+    const image = fakeIsolatedImage({ ghLeaksSessionBus: true });
+    const { OCTOGEE_GH_BIN: ghBin, ...env } = image.env;
+
+    const result = verify("isolated", { ...env, ...image.toolchainEnv, PATH: `${dirname(ghBin)}:${process.env.PATH ?? ""}` });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("gh auth token leaves dbus-daemon processes behind");
+  });
+
+  it("rejects an isolated image without pgrep instead of counting no daemons", () => {
+    const image = fakeIsolatedImage();
+    const bin = join(dirname(image.env.OCTOGEE_GH_BIN), "path-without-pgrep");
+    mkdirSync(bin);
+    for (const tool of ["bash", "env", "find", "mktemp", "rm", "tr", "wc"]) {
+      symlinkSync(spawnSync("bash", ["-c", `command -v ${tool}`], { encoding: "utf8" }).stdout.trim(), join(bin, tool));
+    }
+
+    const result = verify("isolated", { ...image.env, ...image.toolchainEnv, PATH: bin });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("pgrep is required");
+  });
+
+  it("rejects an isolated image missing system chromium", () => {
+    const image = fakeIsolatedImage({ chromium: false });
+
+    const result = verify("isolated", { ...image.env, ...image.toolchainEnv });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("chromium is not executable");
+  });
+
   it.each([
     "OCTOGEE_BUILDER_TOOLCHAIN_LOCK_SHA256",
     "OCTOGEE_BUILDER_TOOLCHAIN_PACKAGE_LOCK_PATH",
     "OCTOGEE_BUILDER_TOOL_GROUPS_SHA256",
     "OCTOGEE_BUILDER_TOOL_GROUPS_PATH",
   ])("rejects a isolated image missing %s", (missing) => {
-    const image = fakeImage();
+    const image = fakeIsolatedImage();
     const toolchainEnv = Object.fromEntries(
       Object.entries(image.toolchainEnv).filter(([name]) => name !== missing),
     );
@@ -305,7 +399,7 @@ describe("isolated runtime image gate", () => {
   });
 
   it("rejects a toolchain lock that drifted from its recorded digest", () => {
-    const image = fakeImage();
+    const image = fakeIsolatedImage();
     writeFileSync(image.toolchainEnv.OCTOGEE_BUILDER_TOOLCHAIN_PACKAGE_LOCK_PATH, "{}\n");
 
     const result = verify("isolated", { ...image.env, ...image.toolchainEnv });
@@ -315,7 +409,7 @@ describe("isolated runtime image gate", () => {
   });
 
   it("rejects a tool group catalog that drifted from its recorded digest", () => {
-    const image = fakeImage();
+    const image = fakeIsolatedImage();
     writeFileSync(image.toolchainEnv.OCTOGEE_BUILDER_TOOL_GROUPS_PATH, "{}\n");
 
     const result = verify("isolated", { ...image.env, ...image.toolchainEnv });

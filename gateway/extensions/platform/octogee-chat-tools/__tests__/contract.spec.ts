@@ -33,11 +33,13 @@ const sessionContext = vi.hoisted(() => ({
   read: vi.fn(),
 }));
 
-vi.mock("openclaw/plugin-sdk/core", () => ({
+vi.mock("openclaw/plugin-sdk/plugin-entry", () => ({
   // Identity passthrough is enough — the plugin's `register` is the only
   // thing this test calls; the rest of the definePluginEntry shape is
   // OpenClaw's concern.
   definePluginEntry: (def: any) => def,
+}));
+vi.mock("openclaw/plugin-sdk/tool-results", () => ({
   jsonResult: (payload: unknown) => ({ result: payload }),
 }));
 

@@ -1,5 +1,6 @@
 ARG GATEWAY_BASE_IMAGE=octogee-gateway-base
 ARG GATEWAY_SYSTEM_IMAGE=${GATEWAY_BASE_IMAGE}
+ARG OPENCLAW_RUNTIME_MODE=node
 FROM ${GATEWAY_BASE_IMAGE} AS openclaw-runtime
 
 FROM ${GATEWAY_SYSTEM_IMAGE} AS isolated-base-inputs
@@ -151,7 +152,7 @@ RUN set -eu; \
     terraform version | grep -F "Terraform v${TERRAFORM_VERSION}"; \
     yq --version | grep -F "version v${YQ_VERSION}"
 
-FROM isolated-base-system
+FROM isolated-base-system AS isolated-base-toolchain
 
 ARG BUILDER_TOOLCHAIN_LOCK_SHA256
 ARG BUILDER_TOOL_GROUPS_SHA256
@@ -189,9 +190,20 @@ ENV OCTOGEE_BUILDER_TOOL_GROUPS_SHA256=${BUILDER_TOOL_GROUPS_SHA256}
 ENV OCTOGEE_BUILDER_NPM_PROXY_REGISTRY=https://us-central1-npm.pkg.dev/octogee/octogee-npm-cache/
 ENV OCTOGEE_BUILDER_NPM_FALLBACK_REGISTRY=https://registry.npmjs.org/
 
+FROM isolated-base-toolchain AS isolated-openclaw-node
+
 COPY --link --from=openclaw-runtime /usr/local/lib/node_modules/openclaw /usr/local/lib/node_modules/openclaw
 COPY --link --from=openclaw-runtime --chown=1000:1000 /opt/openclaw-runtime-deps /opt/openclaw-runtime-deps
 RUN ln -sfn ../lib/node_modules/openclaw/openclaw.mjs /usr/local/bin/openclaw \
     && openclaw --version
+
+FROM isolated-base-toolchain AS isolated-openclaw-bun-aot
+
+COPY --link --from=openclaw-runtime /opt/openclaw-aot /opt/openclaw-aot
+COPY --link --from=openclaw-runtime --chown=1000:1000 /opt/openclaw-runtime-deps /opt/openclaw-runtime-deps
+RUN ln -sfn /opt/openclaw-aot/openclaw /usr/local/bin/openclaw \
+    && openclaw --version
+
+FROM isolated-openclaw-${OPENCLAW_RUNTIME_MODE}
 
 USER node

@@ -217,7 +217,7 @@ export function productFindings(paths, exists) {
   const findings = new Set();
   for (const raw of paths) {
     const path = raw.replace(/^\.?\//, "");
-    if (path.endsWith("/") || path.startsWith("usr/")) continue;
+    if (path.endsWith("/") || path.startsWith("usr/") || path.startsWith("opt/openclaw-aot/")) continue;
     if (/(?:^|\/)node_modules\/@octogee\/product-/.test(path)) { findings.add(path); continue; }
     if (path.includes("node_modules/")) continue;
     if (/(?:^|\/)(?:llm-broker|fleet-controller|gateway-edge|platform-api|octogee-api)\/(?:src|dist)\//.test(path)) { findings.add(path); continue; }

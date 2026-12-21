@@ -3,7 +3,7 @@ import { createBrokerCatalog } from "../catalog.js";
 import { readBrokerJson } from "../http.js";
 import { registerBrokerInspection } from "../inspect.js";
 const auth = vi.hoisted(() => vi.fn());
-vi.mock("openclaw/plugin-sdk/agent-runtime", () => ({ listAgentIds: (cfg: any) => cfg.agents.list.map((a: any) => a.id), resolveAgentDir: (cfg: any, id: string) => cfg.agents.list.find((a: any) => a.id === id)?.agentDir }));
+vi.mock("openclaw/plugin-sdk/agent-scope-runtime", () => ({ listAgentIds: (cfg: any) => cfg.agents.list.map((a: any) => a.id), resolveAgentDir: (cfg: any, id: string) => cfg.agents.list.find((a: any) => a.id === id)?.agentDir }));
 vi.mock("openclaw/plugin-sdk/provider-auth-runtime", () => ({ resolveApiKeyForProvider: auth }));
 const price = { inputPerMTok: 2, outputPerMTok: 8, cacheReadPerMTok: .2, cacheWritePerMTok: 2.5 };
 function context(agent = "a", api = "openai-responses") { return { config: { agents: { list: [{ id: "a", agentDir: "/agents/a" }, { id: "b", agentDir: "/agents/b" }] }, models: { providers: { "platform-openai": { baseUrl: "https://broker.example", api, models: [], headers: { "x-preserved": "yes" } } } } }, env: { PLATFORM_OPENAI_BASE_URL: "https://broker.example" }, agentDir: `/agents/${agent}` } as any; }

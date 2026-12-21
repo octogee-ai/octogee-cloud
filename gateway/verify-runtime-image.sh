@@ -4,6 +4,7 @@ set -euo pipefail
 profile="${1:?image profile required: gateway or isolated}"
 runtime_root="${OPENCLAW_RUNTIME_DEPS_ROOT:-/opt/openclaw-runtime-deps/npm}"
 global_root="${NPM_GLOBAL_ROOT:-$(npm root -g)}"
+aot_root="${OPENCLAW_AOT_ROOT:-/opt/openclaw-aot}"
 tool_bin="${OCTOGEE_TOOL_BIN_DIR:-/usr/local/bin}"
 chromium_bin="${OCTOGEE_CHROMIUM_BIN:-/usr/bin/chromium}"
 gh_bin="${OCTOGEE_GH_BIN:-$(command -v gh || true)}"
@@ -27,37 +28,62 @@ case "$profile" in
 esac
 
 test -d "$runtime_root" || fail "OpenClaw runtime dependency root is absent: $runtime_root"
-test -f "$global_root/openclaw/dist/extensions/mattermost/package.json" \
-  || fail "Mattermost is not bundled under $global_root/openclaw/dist/extensions"
+
+node_openclaw_root="$global_root/openclaw"
+if [ -d "$aot_root/runtime/dist/extensions" ]; then
+  bundled_extensions_root="$aot_root/runtime/dist/extensions"
+  test -x "$aot_root/openclaw" || fail "OpenClaw AOT binary is not executable: $aot_root/openclaw"
+  test -f "$aot_root/manifest.json" || fail "OpenClaw AOT manifest.json is absent: $aot_root/manifest.json"
+  node -e 'const fs = require("node:fs"); const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); if (m.mode !== "aot") process.exit(1);' "$aot_root/manifest.json" \
+    || fail "OpenClaw AOT manifest.json does not declare mode=aot"
+  test ! -e "$node_openclaw_root" || fail "Node OpenClaw root must not coexist with Bun AOT runtime: $node_openclaw_root"
+else
+  bundled_extensions_root="$node_openclaw_root/dist/extensions"
+fi
+
+test -f "$bundled_extensions_root/mattermost/package.json" \
+  || fail "Mattermost is not bundled under $bundled_extensions_root"
 ! staged_plugin mattermost || fail "@openclaw/mattermost must not be staged under $runtime_root"
-test -f "$global_root/openclaw/dist/extensions/codex/package.json" \
-  || fail "Codex is not bundled under $global_root/openclaw/dist/extensions"
+test -f "$bundled_extensions_root/codex/package.json" \
+  || fail "Codex is not bundled under $bundled_extensions_root"
 ! staged_plugin codex || fail "@openclaw/codex must not be staged under $runtime_root"
-test -f "$global_root/openclaw/dist/extensions/parallel/package.json" \
-  || fail "Parallel is not bundled under $global_root/openclaw/dist/extensions"
+test -f "$bundled_extensions_root/parallel/package.json" \
+  || fail "Parallel is not bundled under $bundled_extensions_root"
 ! staged_plugin parallel-plugin || fail "@openclaw/parallel-plugin must not be staged under $runtime_root"
-test -e "$global_root/@anthropic-ai/claude-code" || fail "@anthropic-ai/claude-code is absent from $global_root"
-test -e "$global_root/@openai/codex" || fail "@openai/codex is absent from $global_root"
-test -x "$tool_bin/claude" || fail "$tool_bin/claude is not executable"
-"$tool_bin/claude" --version >/dev/null || fail "claude --version failed"
-test -x "$tool_bin/codex" || fail "$tool_bin/codex is not executable"
+test -f "$bundled_extensions_root/openshell/package.json" \
+  || fail "OpenShell is not bundled under $bundled_extensions_root"
+! staged_plugin openshell || fail "@openclaw/openshell must not be staged under $runtime_root"
+
 test -x "$tool_bin/openshell" || fail "$tool_bin/openshell is not executable"
 "$tool_bin/openshell" --version >/dev/null || fail "openshell --version failed"
 test ! -e "$global_root/@sparticuz/chromium" || fail "@sparticuz/chromium must not be installed under $global_root"
-test -x "$chromium_bin" || fail "$chromium_bin is not executable"
-test -x "$gh_bin" || fail "gh is not executable: ${gh_bin:-not on PATH}"
-command -v pgrep >/dev/null || fail "pgrep is required to count dbus-daemon processes"
-gh_home="$(mktemp -d)"
-buses_before="$(session_bus_daemons)"
-for _ in 1 2 3; do
-  env -u GH_TOKEN -u GITHUB_TOKEN HOME="$gh_home" "$gh_bin" auth token --hostname github.com >/dev/null 2>&1 || true
-done
-buses_after="$(session_bus_daemons)"
-rm -rf "$gh_home"
-[ "$buses_after" -le "$buses_before" ] \
-  || fail "gh auth token leaves dbus-daemon processes behind ($buses_before before three runs, $buses_after after)"
+
+if [ "$profile" = gateway ]; then
+  test ! -e "$tool_bin/claude" || fail "Shared gateway image must not ship $tool_bin/claude"
+  test ! -e "$tool_bin/codex" || fail "Shared gateway image must not ship $tool_bin/codex"
+  test ! -x "$chromium_bin" || fail "Shared gateway image must not ship executable $chromium_bin"
+fi
 
 if [ "$profile" = isolated ]; then
+  test -e "$global_root/@anthropic-ai/claude-code" || fail "@anthropic-ai/claude-code is absent from $global_root"
+  test -e "$global_root/@openai/codex" || fail "@openai/codex is absent from $global_root"
+  test -x "$tool_bin/claude" || fail "$tool_bin/claude is not executable"
+  "$tool_bin/claude" --version >/dev/null || fail "claude --version failed"
+  test -x "$tool_bin/codex" || fail "$tool_bin/codex is not executable"
+  "$tool_bin/codex" --version >/dev/null || fail "codex --version failed"
+  test -x "$chromium_bin" || fail "$chromium_bin is not executable"
+  test -x "$gh_bin" || fail "gh is not executable: ${gh_bin:-not on PATH}"
+  command -v pgrep >/dev/null || fail "pgrep is required to count dbus-daemon processes"
+  gh_home="$(mktemp -d)"
+  buses_before="$(session_bus_daemons)"
+  for _ in 1 2 3; do
+    env -u GH_TOKEN -u GITHUB_TOKEN HOME="$gh_home" "$gh_bin" auth token --hostname github.com >/dev/null 2>&1 || true
+  done
+  buses_after="$(session_bus_daemons)"
+  rm -rf "$gh_home"
+  [ "$buses_after" -le "$buses_before" ] \
+    || fail "gh auth token leaves dbus-daemon processes behind ($buses_before before three runs, $buses_after after)"
+
   for name in \
     OCTOGEE_BUILDER_TOOLCHAIN_LOCK_SHA256 \
     OCTOGEE_BUILDER_TOOLCHAIN_PACKAGE_LOCK_PATH \

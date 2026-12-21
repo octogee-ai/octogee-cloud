@@ -120,7 +120,7 @@ func readRuntimeImage(ctx context.Context, read ReadArtifact, digest string) (ru
 	return out, nil
 }
 
-var runtimeRoots = []string{"usr/local/lib/node_modules/openclaw", "usr/local/bin/node", "usr/local/bin/openclaw", "usr/local/bin/entrypoint.sh", "octogee/gateway/bundled-entrypoint-runner.sh", "opt/openclaw-runtime-deps", "octogee/extensions", "usr/lib", "lib", "lib64", "etc/ld.so.conf", "etc/ld.so.conf.d", "etc/ld.so.cache", "etc/ld.so.preload"}
+var runtimeRoots = []string{"usr/local/lib/node_modules/openclaw", "opt/openclaw-aot", "usr/local/bin/node", "usr/local/bin/openclaw", "usr/local/bin/entrypoint.sh", "octogee/gateway/bundled-entrypoint-runner.sh", "opt/openclaw-runtime-deps", "octogee/extensions", "usr/lib", "lib", "lib64", "etc/ld.so.conf", "etc/ld.so.conf.d", "etc/ld.so.cache", "etc/ld.so.preload"}
 
 func runtimePath(name string) (inside, ancestor bool) {
 	for _, root := range runtimeRoots {
