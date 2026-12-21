@@ -3,6 +3,7 @@ updates:
   - package-ecosystem: npm
     directories:
       - /
+      - /.github/clawhub-cli
       - /core/src/templates/project-seeds/vite-static
     schedule:
       interval: weekly
