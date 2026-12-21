@@ -134,32 +134,32 @@ describe("gateway base image", () => {
     ) as { packages: Record<string, { version?: string; integrity?: string }> };
 
     expect(packageJson.dependencies).toEqual({
-      "@anthropic-ai/claude-code": "2.1.337",
-      "@openai/codex": "0.174.0",
-      "@sparticuz/chromium": "158.0.0",
-      "firebase-tools": "15.35.0",
+      "@anthropic-ai/claude-code": "2.1.347",
+      "@openai/codex": "0.177.4",
+      "@sparticuz/chromium": "158.0.1",
+      "firebase-tools": "15.40.0",
       "npm-check-updates": "23.1.1",
-      "pnpm": "12.27.0",
-      "tsx": "4.23.15",
+      "pnpm": "12.29.0",
+      "tsx": "4.23.16",
       "typescript": "7.0.2",
     });
     expect(packageJson.allowScripts).toEqual({
-      "@anthropic-ai/claude-code@2.1.337": true,
+      "@anthropic-ai/claude-code@2.1.347": true,
       "esbuild@0.28.2": true,
-      "pnpm@12.27.0": true,
+      "pnpm@12.29.0": true,
       "protobufjs@7.6.6": true,
       "re2@1.27.0": true,
     });
     expect(packageLock.packages["node_modules/@anthropic-ai/claude-code"]).toMatchObject({
-      version: "2.1.337",
+      version: "2.1.347",
       integrity: expect.stringMatching(/^sha512-/),
     });
     expect(packageLock.packages["node_modules/@openai/codex"]).toMatchObject({
-      version: "0.174.0",
+      version: "0.177.4",
       integrity: expect.stringMatching(/^sha512-/),
     });
     expect(packageLock.packages["node_modules/@sparticuz/chromium"]).toMatchObject({
-      version: "158.0.0",
+      version: "158.0.1",
       integrity: expect.stringMatching(/^sha512-/),
     });
     for (const packageName of [

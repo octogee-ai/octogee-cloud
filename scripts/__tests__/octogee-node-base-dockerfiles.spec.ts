@@ -169,7 +169,7 @@ describe("centralized octogee-node-base Dockerfile", () => {
 
   it.each(GO_SERVICE_IMAGES)("%s builds a static Go binary onto distroless without Node or octogee-node-base", (image) => {
     const source = read(`${image === "glm-controller" ? "fleet-controller" : image}/Dockerfile`);
-    expect(source).toMatch(/^FROM golang:1\.27\.4-alpine@sha256:[a-f0-9]{64}\s+AS\s+builder$/m);
+    expect(source).toMatch(/^FROM golang:\d+\.\d+\.\d+-alpine@sha256:[a-f0-9]{64}\s+AS\s+builder$/m);
     expect(source).toContain("CGO_ENABLED=0");
     expect(source).toContain("go build");
     expect(source).toMatch(/^FROM gcr\.io\/distroless\/static-debian12:nonroot@sha256:[a-f0-9]{64}$/m);
@@ -182,7 +182,7 @@ describe("centralized octogee-node-base Dockerfile", () => {
 
   it.each(GO_DEBIAN_SERVICE_DOCKERFILES)("%s builds a static Go binary on a digest-pinned Debian slim runtime without Node", (file) => {
     const source = read(file);
-    expect(source).toMatch(/^FROM golang:1\.27\.4-alpine@sha256:[a-f0-9]{64} AS go-builder$/m);
+    expect(source).toMatch(/^FROM golang:\d+\.\d+\.\d+-alpine@sha256:[a-f0-9]{64} AS go-builder$/m);
     expect(source).toContain("CGO_ENABLED=0");
     expect(source).toContain("go build");
     expect(source).toMatch(/^FROM debian:bookworm-slim@sha256:[a-f0-9]{64}$/m);

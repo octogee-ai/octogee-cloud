@@ -41,7 +41,7 @@ In TEST, compare those counts with gateway replacements before promotion.
 
 | What | Where |
 | --- | --- |
-| Image | `ghcr.io/octogee-ai/octogee-cloud/glm-controller`, built from [`Dockerfile`](Dockerfile) (`golang:1.27.4-alpine` builder onto `gcr.io/distroless/static-debian12:nonroot`) with the repository root as the build context |
+| Image | `ghcr.io/octogee-ai/octogee-cloud/glm-controller`, built from [`Dockerfile`](Dockerfile) (`golang:1.27.5-alpine` builder onto `gcr.io/distroless/static-debian12:nonroot`) with the repository root as the build context |
 | Workload | Deployment `glm-controller`, two replicas (`RollingUpdate`, `maxUnavailable: 0`, `maxSurge: 1`) coordinated via Kubernetes `Lease` leader election (`glm-controller-leader`), service account `glm-controller`, Service `glm-controller` on port 8080 |
 | Chart | the `glm-controller` subchart of the platform chart, [`charts/octogee/charts/glm-controller/`](../charts/octogee/charts/glm-controller/) |
 | Entrypoint | `/usr/local/bin/octogee-fleet-controller` (built from [`go/main.go`](go/main.go)) |

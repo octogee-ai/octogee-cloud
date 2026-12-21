@@ -19,6 +19,7 @@ to edit a GitHub project and review the changes before you publish them.
 - [Developer guide](development.md) — run local tests and trace a request through the code.
 - [Build a product on Cloud](product-integrations.md) — choose a library, API or service to extend.
 - [Contributing](../CONTRIBUTING.md) — report a bug, run the checks and sign off a change.
+- [Weekly image refresh](weekly-image-refresh.md) — move the image pins that Dependabot does not own.
 - [Security policy](../SECURITY.md) — report a vulnerability privately.
 
 ## Enterprise deployments

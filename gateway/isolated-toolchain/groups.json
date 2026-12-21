@@ -20,8 +20,8 @@
       "enabled": true,
       "delivery": "npm",
       "npmPackages": {
-        "@anthropic-ai/claude-code": "2.1.337",
-        "@openai/codex": "0.174.0"
+        "@anthropic-ai/claude-code": "2.1.347",
+        "@openai/codex": "0.177.4"
       },
       "commands": ["claude", "codex"]
     },
@@ -30,7 +30,7 @@
       "enabled": true,
       "delivery": "npm",
       "npmPackages": {
-        "@sparticuz/chromium": "158.0.0"
+        "@sparticuz/chromium": "158.0.1"
       },
       "commands": ["chromium"]
     },
@@ -46,10 +46,10 @@
       "enabled": true,
       "delivery": "npm",
       "npmPackages": {
-        "firebase-tools": "15.35.0",
+        "firebase-tools": "15.40.0",
         "npm-check-updates": "23.1.1",
-        "pnpm": "12.27.0",
-        "tsx": "4.23.15",
+        "pnpm": "12.29.0",
+        "tsx": "4.23.16",
         "typescript": "7.0.2"
       },
       "commands": [
@@ -170,19 +170,19 @@
     }
   ],
   "pythonPackages": [
-    "PyYAML==6.0.3",
+    "PyYAML==6.0.4",
     "beautifulsoup4==4.15.0",
-    "pandas==3.1.1",
+    "pandas==3.1.2",
     "matplotlib==3.11.2"
   ],
   "standaloneTools": {
     "gcloud": {
-      "version": "593.0.0",
-      "sha256": "42c32b7553c712f71fcf6f124546c0519437f53755f47f9bd0c957998cd6b826"
+      "version": "595.0.0",
+      "sha256": "74261a128caf8741c2b6aefff463cc452d2d39c0ece612b8d105a50526853134"
     },
-    "gh": { "version": "2.103.3" },
-    "helm": { "version": "4.3.1" },
-    "terraform": { "version": "1.17.2" },
-    "yq": { "version": "4.54.3" }
+    "gh": { "version": "2.107.0" },
+    "helm": { "version": "4.3.3" },
+    "terraform": { "version": "1.17.3" },
+    "yq": { "version": "4.55.1" }
   }
 }

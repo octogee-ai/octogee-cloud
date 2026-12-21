@@ -4,9 +4,11 @@ updates:
     directories:
       - /
       - /core/src/templates/project-seeds/vite-static
-      - /gateway/isolated-toolchain
     schedule:
       interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: America/Los_Angeles
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
@@ -14,10 +16,23 @@ updates:
       security-updates:
         applies-to: security-updates
         patterns: ['*']
+  # Security updates only. Version bumps move the manifest, groups.json, the base
+  # image and the hydrator allowlist together: scripts/ci/weekly-image-refresh.mjs.
+  - package-ecosystem: npm
+    directory: /gateway/isolated-toolchain
+    schedule:
+      interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: America/Los_Angeles
+    open-pull-requests-limit: 0
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: America/Los_Angeles
     cooldown:
       default-days: 7
     groups:
@@ -27,3 +42,6 @@ updates:
     directory: /deploy/connectors
     schedule:
       interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: America/Los_Angeles

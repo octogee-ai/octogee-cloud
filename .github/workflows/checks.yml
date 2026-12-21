@@ -32,7 +32,7 @@ jobs:
         run: node --test deploy/connectors/*.test.mjs docs/examples/software-factory/*.test.mjs
       - name: Check test hygiene ratchet (no new test-only prod exports or test source-scraping)
         run: |
-          node --test scripts/ci/check-test-hygiene.test.mjs scripts/ci/clawsweeper-vertex-review.test.mjs
+          node --test scripts/ci/check-test-hygiene.test.mjs scripts/ci/clawsweeper-vertex-review.test.mjs scripts/ci/weekly-image-refresh.test.mjs
           node scripts/ci/check-test-hygiene.mjs
       - name: Select package checks
         id: packages
@@ -111,7 +111,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         if: matrix.go
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           cache: false
       - name: Use the gateway image's npm
         if: matrix.gateway-npm
@@ -126,11 +126,11 @@ jobs:
           key: pnpm-store-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml') }}
           restore-keys: |
             pnpm-store-${{ runner.os }}-node24-
-      - name: Install Helm 4.3.1
+      - name: Install Helm 4.3.3
         if: matrix.helm
         run: |
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/helm.tar.gz" https://get.helm.sh/helm-v4.3.1-linux-amd64.tar.gz
-          echo "0403a88ae20913d11b10a2467b50087721fea7581736da6b9d3992f5357fe54b  $RUNNER_TEMP/helm.tar.gz" | sha256sum -c -
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/helm.tar.gz" https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz
+          echo "6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  $RUNNER_TEMP/helm.tar.gz" | sha256sum -c -
           sudo tar -xzf "$RUNNER_TEMP/helm.tar.gz" -C /usr/local/bin --strip-components=1 linux-amd64/helm
           helm version --short
       - name: Install PostgreSQL 16 with pgvector 0.8.7
