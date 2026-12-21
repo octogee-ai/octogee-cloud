@@ -313,12 +313,12 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 
 	check(db.Users.Admit(ctx, "u-shared", platformstate.AdmitUserInput{Slug: "shareduser", CreatedAt: 1000, ProvisioningStartedAt: 1000}))
 	check(db.Gateways.CreateRoot(ctx, map[string]any{
-		"gatewayId": "gw-shared", "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture",
+		"gatewayId": "shared-alice", "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture",
 		"configSchemaVersion": 1, "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running",
-		"gatewayClass": "shared", "imageProfile": "shared",
+		"gatewayClass": "shared", "imageProfile": "standard",
 	}))
 	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{
-		GatewayID: "gw-shared", UID: "u-shared", Slug: "shareduser", Source: "fixture", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1,
+		GatewayID: "shared-alice", UID: "u-shared", Slug: "shareduser", Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1,
 	}))
 
 	check(db.Users.Admit(ctx, "u-alice", platformstate.AdmitUserInput{Slug: "alice", CreatedAt: 1000, ProvisioningStartedAt: 1000}))
@@ -328,7 +328,7 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 		"gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": "u-alice", "builderSlug": "alice",
 	}))
 	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{
-		GatewayID: "gw-alice", UID: "u-alice", Slug: "alice", Source: "fixture", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1,
+		GatewayID: "gw-alice", UID: "u-alice", Slug: "alice", Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1,
 	}))
 	check(db.FleetRegistry.Create(ctx, map[string]any{
 		"gatewayId": "gw-alice", "runtime": "gce-vm", "lifecycle": "serving", "release": 1, "createdAt": 1,
@@ -342,6 +342,17 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 	srv := NewServer(ServerDeps{
 		Store:                 db,
 		OpenShellDefaultImage: defaultImg,
+		ResolveOwnerOpenShell: func(id string, spec map[string]any, ms int64) (*helm.OpenShellConfig, bool) {
+			cfg, err := decodeStoredOpenShell(spec)
+			if err != nil || id != "gw-alice" {
+				return nil, false
+			}
+			if cfg == nil || cfg.Enabled != nil && !*cfg.Enabled {
+				return nil, true
+			}
+			normalized, err := helm.NormalizeOpenShellConfigAt(cfg, ms)
+			return normalized, err == nil
+		},
 		ReviewBuilderOwnerOpenShell: func(_ context.Context, token string) (bool, error) {
 			return token == "valid-sa", nil
 		},
@@ -388,12 +399,45 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 		t.Fatalf("expected 400 rejecting owner sandboxImage, got %d %s", rec.Code, rec.Body.String())
 	}
 
+	// A pinned sandbox image alone does not establish host capability.
+	rec = call(http.MethodPut, "/internal/builder-owner-openshell/config", "u-alice", `{"enabled":true}`, nil)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "openshell-unavailable") {
+		t.Fatalf("unverified host admitted: %d %s", rec.Code, rec.Body.String())
+	}
+	report := func(enabled bool) {
+		t.Helper()
+		current, err := db.FleetRegistry.Get(ctx, "gw-alice")
+		check(err)
+		bundle := map[string]any{"gatewayId": "gw-alice", "version": "v1", "renderedAt": now.UnixMilli() - 1}
+		if enabled {
+			cfg, err := decodeStoredOpenShell(current.VMSpec)
+			check(err)
+			if cfg.Gateway != "openshell" || cfg.GatewayEndpoint != "https://127.0.0.1:17670" {
+				t.Fatal("missing local gateway client configuration")
+			}
+			bundle["openshell"], err = helm.NormalizeOpenShellConfigAt(cfg, now.UnixMilli())
+			check(err)
+			bundle["version"] = "v2"
+		}
+		check(db.Gateways.PutVMRuntime(ctx, "gw-alice", bundle))
+		check(db.FleetRegistry.Patch(ctx, "gw-alice", map[string]any{
+			"vm": map[string]any{"instanceId": "123", "startedAt": now.UnixMilli() - 100, "status": "RUNNING"},
+			"vmImages": map[string]any{"observedAt": now.UnixMilli(), "instanceId": "123", "openShell": map[string]any{
+				"bundleVersion": bundle["version"], "ready": true, "available": true, "enabled": enabled}},
+		}, &platformstate.FleetRegistryFence{Revision: current.Revision}))
+	}
+	report(false)
 	// Enable isolated gateway.
 	rec = call(http.MethodPut, "/internal/builder-owner-openshell/config", "u-alice", `{"enabled":true}`, nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"enabled":true`) {
-		t.Fatalf("expected enable 200, got %d %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"requestedEnabled":true`) || !strings.Contains(rec.Body.String(), `"enabled":false`) {
+		t.Fatalf("expected enable pending, got %d %s", rec.Code, rec.Body.String())
 	}
 
+	report(true)
+	rec = call(http.MethodGet, "/internal/builder-owner-openshell/status", "u-alice", "", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"enabled":true`) {
+		t.Fatalf("missing confirmed enable: %s", rec.Body.String())
+	}
 	// Hard ceiling violation returns 400 approvalBypassDenied.
 	rec = call(http.MethodPost, "/internal/builder-owner-openshell/rules", "u-alice",
 		`{"approvalId":"bad-1","scope":"session","rule":{"host":"169.254.169.254","port":80,"methods":["GET"],"path":"/**","binaries":["/usr/bin/curl"]}}`, nil)
@@ -418,6 +462,7 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 	// Idempotent session rule apply + always-allow promotion.
 	ruleBody := `{"approvalId":"aprv-1","scope":"session","ttlSeconds":3600,"rule":{"host":"api.example.com","port":443,"methods":["GET"],"path":"/**","binaries":["/usr/bin/curl"]}}`
 	rec1 := call(http.MethodPost, "/internal/builder-owner-openshell/rules", "u-alice", ruleBody, map[string]string{"Idempotency-Key": "aprv-1"})
+	report(true)
 	rec2 := call(http.MethodPost, "/internal/builder-owner-openshell/rules", "u-alice", ruleBody, map[string]string{"Idempotency-Key": "aprv-1"})
 	if rec1.Code != http.StatusOK || rec2.Code != http.StatusOK {
 		t.Fatalf("expected 200 idempotent rule apply, got %d / %d", rec1.Code, rec2.Code)
@@ -443,6 +488,7 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 		t.Fatalf("expected always-allow mode promotion, got %d %s", rec.Code, rec.Body.String())
 	}
 
+	report(true)
 	// Now agent-auto-apply succeeds.
 	rec = call(http.MethodPost, "/internal/builder-owner-openshell/agent-auto-apply", "",
 		`{"uid":"u-alice","gatewayId":"gw-alice","ruleId":"auto-1","rule":{"host":"api.github.com","port":443,"methods":["GET"],"path":"/**","binaries":["/usr/bin/curl"]}}`, nil)
@@ -450,6 +496,7 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 		t.Fatalf("expected 200 autoApproved:true, got %d %s", rec.Code, rec.Body.String())
 	}
 
+	report(true)
 	// Identical rule spec under a new ruleId deduplicates cleanly.
 	rt, err = db.FleetRegistry.Get(ctx, "gw-alice")
 	check(err)
@@ -468,6 +515,11 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 		t.Fatalf("expected duplicate auto-apply rule to be skipped: %d vs %d", len(afterAutoDup.ApprovedRules), len(beforeAutoDup.ApprovedRules))
 	}
 
+	now = now.Add(4 * time.Minute)
+	rec = call(http.MethodGet, "/internal/builder-owner-openshell/status", "u-alice", "", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"enabled":false`) {
+		t.Fatalf("stale enable: %s", rec.Body.String())
+	}
 	// Opt-out writes {"enabled": false} while preserving operator settings and active rules.
 	rt, err = db.FleetRegistry.Get(ctx, "gw-alice")
 	check(err)
@@ -487,9 +539,10 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 	if stored.Image != beforeDisable.Image || len(stored.ApprovedRules) != len(beforeDisable.ApprovedRules) {
 		t.Fatalf("expected image and approved rules preserved on disable: before=%#v after=%#v", beforeDisable, stored)
 	}
+	report(false)
 	// Re-enable restores approved rules while resetting approvalMode to restricted unless re-selected.
 	rec = call(http.MethodPut, "/internal/builder-owner-openshell/config", "u-alice", `{"enabled":true}`, nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"enabled":true`) || !strings.Contains(rec.Body.String(), `"approvalMode":"restricted"`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"requestedEnabled":true`) || !strings.Contains(rec.Body.String(), `"approvalMode":"restricted"`) {
 		t.Fatalf("expected re-enable 200 resetting approvalMode to restricted, got %d %s", rec.Code, rec.Body.String())
 	}
 	if len(woke) == 0 {

@@ -136,9 +136,20 @@ if [ -x "$HOME_DISK_BIN" ] && { [ -e "$HOME_DEVICE" ] || [ "$waiting" -eq 1 ]; }
 fi
 ensure_state_dirs
 
+# A VM without OpenShell must still boot. Never let Docker create missing
+# credential paths, or give the agent the gateway's signing and server keys.
+openshell_mounts=()
+if [[ -d /var/lib/octogee/openshell/client && -d /var/lib/octogee/openshell/known_hosts ]]; then
+  openshell_mounts=(
+    --mount type=bind,src=/var/lib/octogee/openshell/client,dst=/run/octogee-openshell-client/openshell/gateways/openshell/mtls,readonly
+    --mount type=bind,src=/var/lib/octogee/openshell/known_hosts,dst=/run/octogee-openshell-client/openshell/known_hosts,readonly
+  )
+fi
+
 docker rm -f octo-gateway-agent >/dev/null 2>&1 || true
 docker run --rm --name octo-gateway-agent \
   --network host --user 0:0 \
+  "${openshell_mounts[@]}" \
   --entrypoint /bin/sh \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$STATE_ROOT:$STATE_ROOT" \

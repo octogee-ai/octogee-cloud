@@ -91,6 +91,7 @@ export function parseCliArgs(argv) {
       qualifiedDesktopImage: undefined,
       receiptOut: undefined,
       receiptFile: undefined,
+      observedTargetFile: undefined,
       passThroughArgs: [],
     };
     let index = 0;
@@ -127,6 +128,12 @@ export function parseCliArgs(argv) {
           parsed.qualifiedDesktopImage = res.value;
           break;
         }
+        case "--observed-target-file": {
+          const res = readFlagValue(rest, index, flag);
+          step = res.step;
+          parsed.observedTargetFile = res.value;
+          break;
+        }
         case "--receipt-out": {
           const res = readFlagValue(rest, index, flag);
           step = res.step;
@@ -150,6 +157,9 @@ export function parseCliArgs(argv) {
     parsed.sandboxImage = validateSandboxImage(parsed.sandboxImage);
     if (parsed.target === "builder" || parsed.qualifiedDesktopImage !== undefined) {
       parsed.qualifiedDesktopImage = validateDesktopImage(parsed.qualifiedDesktopImage);
+    }
+    if (parsed.receiptFile && parsed.observedTargetFile) {
+      throw new Error("An existing receipt must already identify the observed target.");
     }
     if (parsed.receiptFile && parsed.receiptOut) {
       throw new Error("Specify either --receipt-file or --receipt-out, not both.");
@@ -278,10 +288,20 @@ export function evaluateQualificationReceipt(receiptRawBytes, options) {
     if (receipt.fourLayersSummary?.allPassed !== true) {
       failures.push("Qualification receipt fourLayersSummary.allPassed must be true.");
     }
+    for (const layer of ["landlockHardRequirement", "defaultDenyBinaryEgressAndFirewall", "l7HttpMethodPathAllowlist", "supervisorCredentialBrokering"]) {
+      if (receipt.fourLayersSummary?.[layer]?.passed !== true) failures.push(`Missing or failed layer ${layer}.`);
+    }
+    if (receipt.passedCount !== REQUIRED_GATE_IDS.length || receipt.totalCount !== REQUIRED_GATE_IDS.length) {
+      failures.push("Qualification gate counts do not match the required suite.");
+    }
     if (!Array.isArray(receipt.gates)) {
       failures.push("Qualification receipt gates array is required.");
     } else {
-      const failedGates = receipt.gates.filter((gate) => gate?.verdict !== "PASS").map((gate) => gate?.id ?? "unknown");
+      if (receipt.gates.length !== REQUIRED_GATE_IDS.length) failures.push("Expected exactly one result per gate.");
+      const failedGates = receipt.gates.filter((gate) =>
+        gate?.verdict !== "PASS" || !Array.isArray(gate.failures) || gate.failures.length !== 0 ||
+        !Array.isArray(gate.checks) || !gate.checks.length || gate.checks.some((check) => check?.passed !== true)
+      ).map((gate) => gate?.id ?? "unknown");
       if (failedGates.length > 0) {
         failures.push(`Qualification receipt contains non-passing gates: ${failedGates.join(", ")}.`);
       }
@@ -378,32 +398,22 @@ export function runQualify(options, deps = {}) {
       throw error;
     }
 
-    try {
-      const parsedReceipt = JSON.parse(rawBytes.toString("utf8"));
-      if (parsedReceipt && typeof parsedReceipt === "object" && !Array.isArray(parsedReceipt)) {
-        let stamped = false;
-        if (parsedReceipt.gatewayId === undefined) {
-          parsedReceipt.gatewayId = options.gatewayId;
-          stamped = true;
+    // The suite measures behavior. Its caller's requested deployment is
+    // never evidence of the gateway or images that ran those checks.
+    if (options.observedTargetFile) {
+      const observedBytes = readFileSync(options.observedTargetFile);
+      const observed = JSON.parse(observedBytes.toString("utf8"));
+      const receipt = JSON.parse(rawBytes.toString("utf8"));
+      const keys = ["gatewayId", "sandboxImage"];
+      if (options.qualifiedDesktopImage !== undefined) keys.push("qualifiedDesktopImage");
+      for (const key of keys) {
+        if (typeof observed?.[key] !== "string" || (receipt[key] !== undefined && receipt[key] !== observed[key])) {
+          throw new Error(`Missing or inconsistent observed ${key}.`);
         }
-        if (parsedReceipt.sandboxImage === undefined) {
-          parsedReceipt.sandboxImage = options.sandboxImage;
-          stamped = true;
-        }
-        if (options.qualifiedDesktopImage !== undefined && parsedReceipt.qualifiedDesktopImage === undefined) {
-          parsedReceipt.qualifiedDesktopImage = options.qualifiedDesktopImage;
-          stamped = true;
-        }
-        if (stamped) {
-          rawBytes = Buffer.from(`${JSON.stringify(parsedReceipt, null, 2)}\n`, "utf8");
-        }
+        receipt[key] = observed[key];
       }
-    } catch {
-      // Leave unparseable bytes intact for evaluateQualificationReceipt to report.
-    }
-    if (outReceiptPath) {
-      mkdirSync(path.dirname(outReceiptPath), { recursive: true });
-      writeFileSync(outReceiptPath, rawBytes);
+      receipt.observedTargetSha256 = sha256Hex(observedBytes);
+      rawBytes = Buffer.from(`${JSON.stringify(receipt, null, 2)}\n`, "utf8");
     }
     const summary = evaluateQualificationReceipt(rawBytes, {
       ...options,
@@ -414,6 +424,10 @@ export function runQualify(options, deps = {}) {
       summary.failures.push(`Qualification CLI exited with non-zero status ${result.status}.`);
       delete summary.helmPromotion;
     }
+    if (outReceiptPath && result.status === 0 && summary.verdict === "PASS") {
+      mkdirSync(path.dirname(outReceiptPath), { recursive: true });
+      writeFileSync(outReceiptPath, rawBytes);
+    }
     return { exitCode: summary.verdict === "PASS" ? 0 : 1, summary };
   } finally {
     if (tempDir) {
@@ -423,7 +437,11 @@ export function runQualify(options, deps = {}) {
 }
 
 function resolveSliceContainerCount(observation) {
-  if (typeof observation.activeSandboxContainers === "number") {
+  if (observation.activeSandboxContainers !== undefined) {
+    if (observation.sliceContainers !== undefined &&
+        (!Array.isArray(observation.sliceContainers) || observation.sliceContainers.length !== observation.activeSandboxContainers)) {
+      return { count: null, error: "Container inventory does not match the reported count." };
+    }
     if (!Number.isInteger(observation.activeSandboxContainers) || observation.activeSandboxContainers < 0) {
       return { count: null, error: "activeSandboxContainers must be a non-negative integer." };
     }
@@ -438,6 +456,10 @@ function resolveSliceContainerCount(observation) {
 export function evaluateWithdrawalObservation(observation, options = {}) {
   const failures = [];
   const gatewayId = options.gatewayId ?? observation?.gatewayId;
+  if (options.gatewayId && (options.observationFile || observation?.gatewayId !== undefined) &&
+      options.gatewayId !== observation?.gatewayId) {
+    failures.push("Withdrawal observation must identify the requested gateway.");
+  }
   const config = observation?.openclawConfig ?? observation?.config;
 
   const hasValidConfig = Boolean(config && typeof config === "object" && !Array.isArray(config));
@@ -500,7 +522,7 @@ export function evaluateWithdrawalObservation(observation, options = {}) {
 function parseSliceContainersFile(filePath) {
   const raw = readFileSync(filePath, "utf8").trim();
   if (!raw) {
-    return [];
+    throw new Error("Empty slice inventory. Supply an explicit JSON array, including [] for zero containers.");
   }
   if (raw.startsWith("[")) {
     const parsed = JSON.parse(raw);
@@ -529,7 +551,7 @@ export function runVerifyWithdrawal(options) {
     };
   }
 
-  const summary = evaluateWithdrawalObservation(observation, { gatewayId: options.gatewayId });
+  const summary = evaluateWithdrawalObservation(observation, options);
   return { exitCode: summary.verdict === "PASS" ? 0 : 1, summary };
 }
 
@@ -539,7 +561,7 @@ function usageText() {
     "  qualify-openshell-canary.mjs qualify \\",
     "    --gateway-id <id> --sandbox-image <ref@sha256:...> \\",
     "    [--target builder|shared-barn] [--desktop-image octogee-computer-<24hex>] \\",
-    "    [--receipt-out <path> | --receipt-file <path>] [-- <cli.ts flags...>]",
+    "    [--observed-target-file <path> --receipt-out <path> | --receipt-file <path>] [-- <cli.ts flags...>]",
     "",
     "  qualify-openshell-canary.mjs verify-withdrawal \\",
     "    [--gateway-id <id>] (--observation-file <path|-> | --config-file <path> (--active-containers <n> | --slice-containers-file <path>))",

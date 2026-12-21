@@ -58,7 +58,7 @@ func (d *deploymentReconciler) openShellCleaner() (migration.OpenShellWorkspaceC
 	}
 	cliBin := strings.TrimSpace(d.env["OCTOGEE_OPENSHELL_CLI_BIN"])
 	if cliBin == "" {
-		cliBin = "openshell"
+		cliBin = "/usr/local/bin/openshell"
 	}
 	gw := strings.TrimSpace(cfg.Gateway)
 	if gw == "" {
@@ -68,15 +68,23 @@ func (d *deploymentReconciler) openShellCleaner() (migration.OpenShellWorkspaceC
 		Binary:          cliBin,
 		Gateway:         gw,
 		GatewayEndpoint: endpoint,
+		GatewayID:       strings.TrimSpace(d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_ID"]),
 		ClientTLSDir:    clientTLSDir,
 	}, nil
 }
 
-func cleanupAgentIDs(c userCleanup) []string {
-	if len(c.AgentIDs) > 0 {
-		return c.AgentIDs
+// A captured agent list can corroborate the reserved slug and project scope,
+// never expand it or omit a workspace from the erasure post-check.
+func cleanupAgentIDs(c userCleanup) ([]string, error) {
+	expected := migration.DeriveUserOpenShellAgentIDs(c.Slug, c.Projects)
+	if len(c.AgentIDs) != 0 {
+		captured := slices.Clone(c.AgentIDs)
+		slices.Sort(captured)
+		if !slices.Equal(captured, expected) {
+			return nil, errors.New("OpenShell cleanup agent IDs do not match captured user and project scope")
+		}
 	}
-	return migration.DeriveUserOpenShellAgentIDs(c.Slug, c.Projects)
+	return expected, nil
 }
 
 func (d *deploymentReconciler) purgeOpenShellWorkspaces(ctx context.Context, c userCleanup) error {
@@ -87,11 +95,12 @@ func (d *deploymentReconciler) purgeOpenShellWorkspaces(ctx context.Context, c u
 	if cleaner == nil {
 		return nil
 	}
-	if strings.TrimSpace(c.Slug) == "" && len(c.AgentIDs) == 0 {
-		return nil
+	agentIDs, err := cleanupAgentIDs(c)
+	if err != nil {
+		return err
 	}
 	var errs []error
-	for _, agentID := range cleanupAgentIDs(c) {
+	for _, agentID := range agentIDs {
 		ws, err := migration.ExpectedSharedOpenShellWorkspace(agentID)
 		if err != nil {
 			errs = append(errs, err)
@@ -112,11 +121,12 @@ func (d *deploymentReconciler) verifyOpenShellWorkspacesAbsent(ctx context.Conte
 	if cleaner == nil {
 		return nil
 	}
-	if strings.TrimSpace(c.Slug) == "" && len(c.AgentIDs) == 0 {
-		return nil
+	agentIDs, err := cleanupAgentIDs(c)
+	if err != nil {
+		return err
 	}
 	var errs []error
-	for _, agentID := range cleanupAgentIDs(c) {
+	for _, agentID := range agentIDs {
 		ws, err := migration.ExpectedSharedOpenShellWorkspace(agentID)
 		if err != nil {
 			errs = append(errs, err)

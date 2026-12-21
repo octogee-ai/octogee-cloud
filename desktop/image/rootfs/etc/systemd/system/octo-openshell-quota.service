@@ -5,6 +5,8 @@ After=octo-openshell-quota.socket docker.service
 
 [Service]
 ExecStart=/usr/local/bin/octo-openshell-quota
+StateDirectory=octo-openshell-quota
+StateDirectoryMode=0700
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes

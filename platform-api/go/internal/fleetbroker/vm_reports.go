@@ -82,9 +82,25 @@ func vmReports(body map[string]any, rt *platformstate.FleetRegistryRecord, insta
 		if !valid {
 			return nil, "invalid_image_sample"
 		}
+		// Reports arrive before fetching the next bundle. Drop an acknowledgement
+		// for the previous version without blocking delivery of the new one.
+		images := map[string]any{"containers": containers, "instanceId": instance, "observedAt": now}
+		if value, exists := asObject(raw)["openShell"]; exists {
+			sample := asObject(value)
+			version, _ := sample["bundleVersion"].(string)
+			available, hasAvailable := sample["available"].(bool)
+			enabled, hasEnabled := sample["enabled"].(bool)
+			ready, hasReady := sample["ready"].(bool)
+			if version == "" || len(version) > 128 || !hasAvailable || !hasEnabled || !hasReady {
+				return nil, "invalid_openshell_sample"
+			}
+			if version == bundle["version"] {
+				images["openShell"] = map[string]any{"available": available, "enabled": enabled, "ready": ready, "bundleVersion": version}
+			}
+		}
 		previous, hasPrevious := integer(rt.VMImages["observedAt"])
-		if rt.VMImages["instanceId"] != instance || (previous <= now && (!hasPrevious || candidatePreparing(rt) || rt.Lifecycle != "serving" || !vmImagesUnchanged(rt.VMImages, instance, containers) || now-previous >= vmImagesRefreshIntervalMs)) {
-			patch["vmImages"] = map[string]any{"containers": containers, "instanceId": instance, "observedAt": now}
+		if rt.VMImages["instanceId"] != instance || (previous <= now && (!hasPrevious || candidatePreparing(rt) || rt.Lifecycle != "serving" || !vmImagesUnchanged(rt.VMImages, instance, containers) || !sameRecoveryValue(rt.VMImages["openShell"], images["openShell"]) || now-previous >= vmImagesRefreshIntervalMs)) {
+			patch["vmImages"] = images
 		}
 	}
 	if raw, ok := body["bootRecovery"]; ok {

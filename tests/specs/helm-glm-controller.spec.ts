@@ -108,6 +108,9 @@ describe("glm-controller chart", () => {
     const pod = deployment.spec.template.spec;
     const container = pod.containers[0];
     const env = Object.fromEntries(container.env.map((entry: { name: string; value?: string }) => [entry.name, entry.value]));
+    expect(pod.securityContext).toMatchObject({ runAsUser: 1000, fsGroup: 1000 });
+    const defaults = parse(findDoc(helmTemplate(), "Deployment", "glm-controller")!);
+    expect(defaults.spec.template.spec.securityContext.fsGroup).toBeUndefined();
     expect(env.OCTOGEE_OPENSHELL_CLEANUP_ENABLED).toBe("true");
     expect(env.OCTOGEE_OPENSHELL_CLEANUP_ENDPOINT).toBe("https://workers.example:8443");
     expect(env.OCTOGEE_OPENSHELL_CLIENT_TLS_DIR).toBe("/var/run/secrets/openshell-cleanup-tls");

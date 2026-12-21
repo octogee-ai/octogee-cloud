@@ -33,8 +33,8 @@ glm-controller:
   The [0.1.13 release](https://github.com/ai-openshell/openshell/releases/tag/v0.1.13)
   omits that driver. Upgrade the host components together. On first boot the service
   generates per-VM [mTLS material](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/container-deployment),
-  then ensures the local `octogee` workspace exists. Only the client bundle is
-  mounted in OpenClaw. The VM agent renders the sandbox policy from the runtime
+  then ensures the local `octogee` workspace exists. OpenClaw and the VM agent
+  receive only the client material. The agent mounts it read-only. The VM agent renders the sandbox policy from the runtime
   bundle. The host baseline file is a startup prerequisite, not the effective
   sandbox policy. The agent tool setting does not restrict the desktop user's terminal.
 - **Shared** requires a separately provisioned remote service, a scoped client
@@ -44,6 +44,49 @@ glm-controller:
   permits the gateway pod to contact that service. Worker egress needs separate
   enforcement. The staged plugin leaves the Shared tool deny lists in place.
   Neither the staging flag nor the legacy enable flag grants exec in this build.
+
+### Builder rollout and runtime status
+
+Deploy the broker and controller together with the updated gateway agent
+and a fresh desktop image. Old launchers lack the client mounts and cannot
+report availability. Builder uses the local `openshell` gateway at
+`https://127.0.0.1:17670`. Remote worker endpoints belong to Shared.
+The host check uses the gateway user's credentials to read workspace
+`octogee`. If the service failed before generating the client directories,
+recover it before restarting the launcher on a drained VM.
+
+A default sandbox digest alone leaves hosted owner controls unavailable.
+The controller requires an explicitly selected Builder. The kill switch
+overrides selection. The product chart checks the qualification receipt.
+When a desktop image is specified, the controller compares it with the
+boot image before publishing a new OpenShell bundle. The agent must
+report the exact bundle version, including policy-only changes.
+
+The controller's owner status endpoint returns `requestedEnabled` for intent,
+`supported` for an eligible host with a working local service, and `enabled`
+for a confirmed active configuration. Check `ready` before treating a
+configuration change as complete. Evidence expires after three minutes
+and must come from the current VM instance and boot. A successful PUT
+saves intent. Re-read status after convergence. Opt-out remains possible
+when the service is down. For a withdrawn placement, verify the broker
+report for the withdrawal bundle has `ready=true` and `enabled=false`
+and verify the effective tool policy and remaining containers separately.
+
+### Shared cleanup
+
+Keep `glm-controller.openShellCleanup.gatewayEndpoint` and
+`clientTlsSecretName` configured through account erasure and its
+post-check, including after canary withdrawal. The controller uses the
+pinned 0.1.12 CLI with its own client identity. The Secret must contain
+`ca.crt`, `tls.crt` and `tls.key`. Its identity needs complete administrative
+visibility on the selected worker. Use workspaces named `ocw-<15hex>`
+derived from the agent ID. The workspace label `owner` must equal that
+name, and `gateway` must match the Shared gateway ID. Only its user
+membership is expected. Drain new work before cleanup. The CLI addresses
+resources by name, so checking stable IDs between operations cannot
+prevent concurrent recreation. Partial inventories, unexpected owners,
+unknown phases or remaining resources require investigation and a retry.
+Exercise this path on disposable workspaces before making erasure claims.
 
 Remove the tier from the canary map to withdraw its settings. Shared reverts to
 its normal profile. For a persisted local Builder profile, withdrawal removes the
@@ -83,21 +126,34 @@ keep their existing budgets. These are initial canary values. They need
 capacity testing under representative loads.
 
 `octo-openshell-quota` v2 also enforces `HostConfig` hardening, container count
-and per-workspace fairness caps, and deterministic eviction:
+and per-workspace limits. Operators can evict containers explicitly.
 
 - **HostConfig hardening:** rejects `Privileged`, host namespace sharing
   (`NetworkMode`, `PidMode`, `IpcMode`, `UtsMode`, `UsernsMode`), `Devices`,
   `DeviceRequests`, `VolumesFrom`, host-escape capabilities, and host mounts
   targeting sockets, TLS material, credentials, `/root`, `/home`, `/srv/octogee`,
   or writable `/etc`, while bounding `ShmSize`.
-- **Container count & per-workspace fairness caps:** serializes `/containers/create`
-  admission and bounds total `octosandboxes.slice` containers
-  (`OCTO_OPENSHELL_MAX_CONTAINERS`) and per-workspace (`ocw-<15hex>`) containers
-  (`OCTO_OPENSHELL_MAX_WORKSPACE_CONTAINERS`).
-- **Deterministic eviction:** run `sudo /usr/local/bin/octo-openshell-quota purge-workspace <ocw-...>`
-  to force-remove all `octosandboxes.slice` containers for a single workspace during
-  move, drain, retirement, or account erasure, or `purge-all` to evict every
-  sandbox container on the host during withdrawal.
+- Active containers in the slice default to 16 per worker and four per
+  workspace. The settings are `OCTO_OPENSHELL_MAX_CONTAINERS` and
+  `OCTO_OPENSHELL_MAX_WORKSPACE_CONTAINERS`.
+- Retained workloads are limited to four per worker and two per workspace
+  for Builder `octogee` and Shared `ocw-<15hex>`. Stopping a sandbox keeps its
+  slot until Docker removes it. Helpers still count toward active limits.
+- Before admitting a workload, the service requires 4 GiB free on both
+  `/var/lib/docker` and `/var/lib/containerd` and 65,536 free inodes on
+  filesystems with fixed inode capacity. Btrfs with dynamic inode allocation
+  still needs the free bytes. Running workloads can consume the reserve.
+  These checks do not cap individual writable layers.
+- A lost Docker response or ambiguous create leaves a reservation in
+  `/var/lib/octo-openshell-quota/pending.json`. New workloads stay blocked
+  across restarts. Drain creates and reconcile the recorded workspace and
+  sandbox ID with Docker inventory, including stopped containers. Confirm
+  the create has finished and account for any resulting workload before
+  clearing the marker. Preserve it if the outcome remains unknown.
+  The `check` subcommand verifies engine and slice health only.
+- After draining, `sudo /usr/local/bin/octo-openshell-quota purge-workspace <ocw-...>`
+  removes containers for one Shared workspace. Reserve `purge-all` for an
+  evacuated worker. These commands do not verify remote workspace erasure.
 
 Use fresh placements. Old containers retain their original settings.
 Drain and retire them before moving to a new image. For rollback withdraw
@@ -120,9 +176,15 @@ Keep Shared exec and process denied.
   immutable `@sha256:...` digest in the workflow summary.
 - **Canary qualification & withdrawal CLI:**
   [`scripts/ops/qualify-openshell-canary.mjs`](../scripts/ops/qualify-openshell-canary.mjs)
-  runs the live qualification suite (`--mode=live`), validates `mode === "live"`
-  and `verdict === "PASS"`, computes `qualificationReceiptSha256` over the
-  canonical receipt file, and emits the non-secret Helm promotion payload:
+  checks every gate, its check results and all four layer verdicts before
+  emitting Builder promotion settings. For an unbound live report, pass
+  `--observed-target-file` with a JSON object containing `gatewayId`,
+  `sandboxImage` and (for Builder) `qualifiedDesktopImage` from the actual
+  placement. Record the running digest and boot disk source independently
+  of the requested settings. The wrapper records the observation file hash.
+  This is operator-supplied evidence and needs independent review. Existing
+  receipt files must already contain the matching identities. Supply the
+  tenant and supplemental observations required by the live suite as well.
 
   ```bash
   node scripts/ops/qualify-openshell-canary.mjs qualify \
@@ -130,6 +192,7 @@ Keep Shared exec and process denied.
     --target builder \
     --sandbox-image ghcr.io/octogee-ai/octogee-cloud/octogee-openshell-sandbox@sha256:REPLACE_WITH_DIGEST \
     --desktop-image octogee-computer-0123456789abcdef01234567 \
+    --observed-target-file /tmp/observed-target.json \
     --receipt-out /tmp/openshell-canary-receipt.json -- \
     --policy-file /etc/octogee/openshell/policy.yaml \
     --config-file /tmp/openclaw.json
@@ -137,7 +200,7 @@ Keep Shared exec and process denied.
   node scripts/ops/qualify-openshell-canary.mjs verify-withdrawal \
     --gateway-id gw-canary-01 \
     --config-file /tmp/withdrawn-openclaw.json \
-    --active-containers 0
+    --slice-containers-file /tmp/observed-slice-containers.json
   ```
 
 ## Self-hosted connectors

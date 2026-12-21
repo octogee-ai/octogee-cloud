@@ -43,20 +43,21 @@ func TestOpenShellCleanerSelection(t *testing.T) {
 		t.Fatalf("expected (nil, nil) by default, got (%#v, %v)", cleaner, err)
 	}
 
-	// Canary JSON with enabled:true defaults cliBin to "openshell" unless explicitly opted out.
+	// Canary JSON with enabled:true selects the packaged CLI unless explicitly opted out.
+	d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_ID"] = "shared-os6593"
 	d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_JSON"] = `{"enabled":true,"gateway":"openshell","gatewayEndpoint":"https://worker.example:8080"}`
 	cleaner, err := d.openShellCleaner()
 	cli, ok := cleaner.(*migration.CliOpenShellWorkspaceCleaner)
-	if err != nil || !ok || cli == nil || cli.Binary != "openshell" || cli.GatewayEndpoint != "https://worker.example:8080" || cli.Gateway != "openshell" {
+	if err != nil || !ok || cli == nil || cli.Binary != "/usr/local/bin/openshell" || cli.GatewayID != "shared-os6593" || cli.GatewayEndpoint != "https://worker.example:8080" || cli.Gateway != "openshell" {
 		t.Fatalf("unexpected default cleaner: (%#v, %v)", cleaner, err)
 	}
 
 	// Explicit cleanup enable activates CliOpenShellWorkspaceCleaner with custom CLI bin.
 	d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"] = "true"
-	d.env["OCTOGEE_OPENSHELL_CLI_BIN"] = "/usr/local/bin/openshell"
+	d.env["OCTOGEE_OPENSHELL_CLI_BIN"] = "/custom/openshell"
 	cleaner, err = d.openShellCleaner()
 	cli, ok = cleaner.(*migration.CliOpenShellWorkspaceCleaner)
-	if err != nil || !ok || cli == nil || cli.Binary != "/usr/local/bin/openshell" {
+	if err != nil || !ok || cli == nil || cli.Binary != "/custom/openshell" {
 		t.Fatalf("unexpected explicit cleaner: (%#v, %v)", cleaner, err)
 	}
 
@@ -96,6 +97,7 @@ func TestOpenShellCleanerSelection(t *testing.T) {
 	// Explicitly enabled cleanup with empty canary JSON and no endpoint fails closed.
 	d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"] = "true"
 	delete(d.env, "OCTOGEE_SHARED_OPENSHELL_CANARY_JSON")
+	delete(d.env, "OCTOGEE_SHARED_OPENSHELL_CANARY_ID")
 	if err := d.purgeOpenShellWorkspaces(context.Background(), c); err == nil {
 		t.Fatal("expected explicit enable with empty canary JSON and no endpoint to fail closed")
 	}
@@ -218,7 +220,28 @@ func TestPurgeAndVerifyOpenShellWorkspaces(t *testing.T) {
 
 	// Explicit AgentIDs path + error propagation.
 	cleaner.purgeErr = errors.New("gateway unreachable")
-	if err := d.purgeOpenShellWorkspaces(context.Background(), userCleanup{AgentIDs: []string{"octogee-alice-coach"}}); err == nil {
+	if err := d.purgeOpenShellWorkspaces(context.Background(), userCleanup{Slug: "alice", AgentIDs: []string{"octogee-alice-coach"}}); !errors.Is(err, cleaner.purgeErr) {
 		t.Fatal("expected purge error to propagate")
+	}
+}
+
+func TestOpenShellRejectsMismatchedCapturedAgents(t *testing.T) {
+	cleaner := &fakeOpenShellCleaner{}
+	d := &deploymentReconciler{openshellCleaner: cleaner}
+	for _, c := range []userCleanup{
+		{Slug: "alice", AgentIDs: []string{"octogee-bob-coach"}},
+		{Slug: "alice", Projects: []string{"web"}, AgentIDs: []string{"octogee-alice-coach"}},
+		{Slug: "alice", AgentIDs: []string{"octogee-alice-coach", "octogee-alice-proj-unowned-coach"}},
+		{AgentIDs: []string{"octogee-bob-coach"}},
+	} {
+		if err := d.purgeOpenShellWorkspaces(t.Context(), c); err == nil {
+			t.Errorf("unexpected purge for %+v", c)
+		}
+		if err := d.verifyOpenShellWorkspacesAbsent(t.Context(), c); err == nil {
+			t.Errorf("unexpected verification for %+v", c)
+		}
+	}
+	if len(cleaner.purged) != 0 || len(cleaner.verified) != 0 {
+		t.Fatal("mismatched agent scope reached the worker")
 	}
 }

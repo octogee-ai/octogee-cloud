@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -24,8 +23,9 @@ const (
 )
 
 var (
-	openShellWorkspaceRe   = regexp.MustCompile(`^ocw-[a-f0-9]{15}$`)
-	openShellSandboxNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+	openShellWorkspaceRe    = regexp.MustCompile(`^ocw-[a-f0-9]{15}$`)
+	openShellGatewayIDRe    = regexp.MustCompile(`^shared-[a-z0-9]+$`)
+	openShellResourceNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 )
 
 // ExpectedSharedOpenShellWorkspace derives the deterministic OpenShell
@@ -84,10 +84,12 @@ type CliOpenShellWorkspaceCleaner struct {
 	Binary          string
 	Gateway         string
 	GatewayEndpoint string
-	ClientTLSDir    string
-	Timeout         time.Duration
-	Env             []string
-	Run             CommandRunner
+	// GatewayID is the Shared member subject, distinct from the CLI gateway alias.
+	GatewayID    string
+	ClientTLSDir string
+	Timeout      time.Duration
+	Env          []string
+	Run          CommandRunner
 }
 
 func validateOpenShellGatewayEndpoint(endpoint string) (string, error) {
@@ -102,7 +104,7 @@ func validateOpenShellGatewayEndpoint(endpoint string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid OpenShell gateway endpoint: %w", err)
 	}
-	if parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", errors.New("invalid OpenShell gateway endpoint: must be https://host:port without userinfo, query, or fragment")
 	}
 	if parsed.Path != "" && parsed.Path != "/" {
@@ -124,57 +126,6 @@ func validateOpenShellCLIFlagValue(val, label string) error {
 		return fmt.Errorf("invalid OpenShell %s %q", label, val)
 	}
 	return nil
-}
-
-func isOpenShellTargetNotFound(stdout, stderr []byte, err error, targetKind, targetName string) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, exec.ErrNotFound) {
-		return false
-	}
-	var execErr *exec.Error
-	if errors.As(err, &execErr) {
-		return false
-	}
-	var pathErr *os.PathError
-	if errors.As(err, &pathErr) {
-		return false
-	}
-	target := strings.ToLower(strings.TrimSpace(targetName))
-	if target == "" {
-		return false
-	}
-	respText := strings.TrimSpace(string(stdout) + "\n" + string(stderr))
-	if respText == "" {
-		return false
-	}
-	combined := strings.ToLower(respText)
-	if strings.Contains(combined, "unauthorized") ||
-		strings.Contains(combined, "unauthenticated") ||
-		strings.Contains(combined, "permission denied") ||
-		strings.Contains(combined, "forbidden") ||
-		strings.Contains(combined, "deadline exceeded") ||
-		strings.Contains(combined, "connection refused") ||
-		strings.Contains(combined, "no such host") ||
-		strings.Contains(combined, "tls") ||
-		strings.Contains(combined, "certificate") ||
-		strings.Contains(combined, "config") ||
-		strings.Contains(combined, "unknown command") ||
-		strings.Contains(combined, "unknown flag") ||
-		strings.Contains(combined, "executable file not found") {
-		return false
-	}
-	if strings.Contains(combined, "gateway ") && strings.Contains(combined, "not found") {
-		return false
-	}
-	_ = targetKind
-	if !strings.Contains(combined, target) {
-		return false
-	}
-	return strings.Contains(combined, "not found") ||
-		strings.Contains(combined, "does not exist") ||
-		strings.Contains(combined, "not_found")
 }
 
 func (c *CliOpenShellWorkspaceCleaner) baseArgs() ([]string, error) {
@@ -208,20 +159,18 @@ func (c *CliOpenShellWorkspaceCleaner) exec(ctx context.Context, args []string) 
 	if strings.ContainsAny(bin, "\r\n\x00") {
 		return nil, nil, errors.New("invalid OpenShell CLI binary path")
 	}
-	runEnv := slices.Clone(c.Env)
-	if tlsDir := strings.TrimSpace(c.ClientTLSDir); tlsDir != "" {
-		if !strings.HasPrefix(tlsDir, "/") || strings.ContainsAny(tlsDir, " \t\r\n\v\f\x00") {
-			return nil, nil, fmt.Errorf("invalid OpenShell client TLS directory %q", tlsDir)
-		}
-		runEnv = append(runEnv, "XDG_CONFIG_HOME="+tlsDir)
+	runEnv := append([]string{"HOME=/tmp"}, c.Env...)
+	tlsDir := c.ClientTLSDir
+	if !strings.HasPrefix(tlsDir, "/") || strings.ContainsAny(tlsDir, " \t\r\n\v\f\x00") {
+		return nil, nil, errors.New("OpenShell cleanup requires an absolute client TLS directory")
 	}
+	runEnv = append(runEnv, "XDG_CONFIG_HOME="+tlsDir)
 	if c.Run != nil {
 		return c.Run(runCtx, bin, args, runEnv)
 	}
 	cmd := exec.CommandContext(runCtx, bin, args...)
-	if len(runEnv) > 0 {
-		cmd.Env = append(cmd.Environ(), runEnv...)
-	}
+	// Do not inherit the controller's service credentials or a different CLI context.
+	cmd.Env = runEnv
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -229,108 +178,195 @@ func (c *CliOpenShellWorkspaceCleaner) exec(ctx context.Context, args []string) 
 	return stdout.Bytes(), stderr.Bytes(), err
 }
 
-func parseOpenShellNameList(raw []byte) ([]string, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil, errors.New("empty openshell JSON array output")
-	}
-	if trimmed[0] == '[' {
-		var items []json.RawMessage
-		if err := json.Unmarshal(trimmed, &items); err != nil {
-			return nil, err
-		}
-		var names []string
-		for _, item := range items {
-			var s string
-			if json.Unmarshal(item, &s) == nil {
-				if trimmedName := strings.TrimSpace(s); trimmedName != "" {
-					names = append(names, trimmedName)
-				}
-				continue
-			}
-			var obj struct {
-				Name string `json:"name"`
-				ID   string `json:"id"`
-			}
-			if err := json.Unmarshal(item, &obj); err != nil {
-				return nil, err
-			}
-			name := strings.TrimSpace(obj.Name)
-			if name == "" {
-				name = strings.TrimSpace(obj.ID)
-			}
-			if name != "" {
-				names = append(names, name)
-			}
-		}
-		return names, nil
-	}
-	return nil, errors.New("unexpected non-JSON openshell list output")
+type openShellWorkspace struct {
+	Name   string            `json:"name"`
+	ID     string            `json:"id"`
+	Labels map[string]string `json:"labels"`
 }
 
-func (c *CliOpenShellWorkspaceCleaner) PurgeWorkspace(ctx context.Context, workspace string) error {
-	if err := ValidateOpenShellWorkspaceName(workspace); err != nil {
-		return err
+type openShellSandbox struct {
+	Name      string `json:"name"`
+	ID        string `json:"id"`
+	Workspace string `json:"workspace"`
+	Phase     string `json:"phase"`
+}
+
+type openShellMember struct {
+	Subject string `json:"subject"`
+	Role    string `json:"role"`
+}
+
+func (c *CliOpenShellWorkspaceCleaner) command(ctx context.Context, args ...string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	base, err := c.baseArgs()
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	// 1. Drain all sandboxes in the workspace before deleting the workspace itself.
-	listArgs := append(slices.Clone(base), "--workspace", workspace, "sandbox", "list", "--output", "json")
-	stdout, stderr, err := c.exec(ctx, listArgs)
+	out, _, err := c.exec(ctx, append(base, args...))
 	if err != nil {
-		if isOpenShellTargetNotFound(stdout, stderr, err, "workspace", workspace) {
-			return nil
-		}
-		return fmt.Errorf("openshell sandbox list %s: %w", workspace, err)
+		return nil, fmt.Errorf("openshell %s: %w", strings.Join(args, " "), err)
 	}
-	sandboxes, err := parseOpenShellNameList(stdout)
-	if err != nil {
-		return fmt.Errorf("openshell sandbox list %s: %w", workspace, err)
-	}
-	for _, sbx := range sandboxes {
-		if !openShellSandboxNameRe.MatchString(sbx) {
-			return fmt.Errorf("openshell sandbox list %s returned invalid sandbox name %q", workspace, sbx)
-		}
-		delArgs := append(slices.Clone(base), "--workspace", workspace, "sandbox", "delete", sbx)
-		out, errOut, delErr := c.exec(ctx, delArgs)
-		if delErr != nil && !isOpenShellTargetNotFound(out, errOut, delErr, "sandbox", sbx) {
-			return fmt.Errorf("openshell sandbox delete %s in %s: %w", sbx, workspace, delErr)
-		}
-	}
+	return out, nil
+}
 
-	// 2. Delete the workspace record itself (idempotent on explicit not found).
-	wsDelArgs := append(slices.Clone(base), "workspace", "delete", workspace)
-	out, errOut, wsErr := c.exec(ctx, wsDelArgs)
-	if wsErr != nil && !isOpenShellTargetNotFound(out, errOut, wsErr, "workspace", workspace) {
-		return fmt.Errorf("openshell workspace delete %s: %w", workspace, wsErr)
+// A successful CLI exit is insufficient. The pinned CLI returns an envelope,
+// and a partial page must never be used as proof of absence or ownership.
+func openShellList[T any](ctx context.Context, c *CliOpenShellWorkspaceCleaner, field string, args ...string) ([]T, error) {
+	raw, err := c.command(ctx, append(args, "-o", "json")...)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil, fmt.Errorf("invalid OpenShell %s response: %w", field, err)
+	}
+	for _, key := range []string{"next_page_token", "nextPageToken"} {
+		if token, ok := envelope[key]; ok && string(token) != `""` && string(token) != "null" {
+			return nil, fmt.Errorf("incomplete OpenShell %s list", field)
+		}
+	}
+	var rows []T
+	if err := json.Unmarshal(envelope[field], &rows); err != nil || rows == nil {
+		return nil, fmt.Errorf("missing or invalid OpenShell %s list", field)
+	}
+	return rows, nil
+}
+
+func (c *CliOpenShellWorkspaceCleaner) lookup(ctx context.Context, name string) (*openShellWorkspace, error) {
+	if err := ValidateOpenShellWorkspaceName(name); err != nil {
+		return nil, err
+	}
+	rows, err := openShellList[openShellWorkspace](ctx, c, "workspaces", "workspace", "list")
+	if err != nil {
+		return nil, err
+	}
+	var target *openShellWorkspace
+	seen := make(map[string]bool, len(rows))
+	for i, w := range rows {
+		if !openShellResourceNameRe.MatchString(w.Name) || seen[w.Name] {
+			return nil, errors.New("invalid or duplicate OpenShell workspace name")
+		}
+		seen[w.Name] = true
+		if w.Name == name {
+			target = &rows[i]
+		}
+	}
+	return target, nil
 }
 
 func (c *CliOpenShellWorkspaceCleaner) VerifyWorkspaceAbsent(ctx context.Context, workspace string) (bool, error) {
-	if err := ValidateOpenShellWorkspaceName(workspace); err != nil {
-		return false, err
-	}
-	base, err := c.baseArgs()
+	w, err := c.lookup(ctx, workspace)
+	return err == nil && w == nil, err
+}
+
+// Pin the first validated identities for this attempt. Subsequent polls may
+// lose sandboxes, but must not silently acquire a new or replaced one.
+func (c *CliOpenShellWorkspaceCleaner) sandboxes(ctx context.Context, workspace string, previous map[string]string) ([]openShellSandbox, map[string]string, error) {
+	rows, err := openShellList[openShellSandbox](ctx, c, "sandboxes", "--workspace", workspace, "sandbox", "list")
 	if err != nil {
-		return false, err
+		return nil, nil, err
 	}
-	listArgs := append(slices.Clone(base), "workspace", "list", "--output", "json")
-	stdout, _, err := c.exec(ctx, listArgs)
-	if err != nil {
-		return false, fmt.Errorf("openshell workspace list: %w", err)
+	current := make(map[string]string, len(rows))
+	ids := make(map[string]bool, len(rows))
+	for _, s := range rows {
+		if s.Workspace != workspace || !openShellResourceNameRe.MatchString(s.Name) ||
+			strings.TrimSpace(s.ID) == "" || current[s.Name] != "" || ids[s.ID] ||
+			(previous != nil && previous[s.Name] != s.ID) {
+			return nil, nil, fmt.Errorf("unexpected OpenShell sandbox identity in %s", workspace)
+		}
+		switch s.Phase {
+		case "Ready", "Stopping", "Stopped", "Deleting":
+		default:
+			return nil, nil, fmt.Errorf("unexpected OpenShell sandbox phase in %s", workspace)
+		}
+		current[s.Name] = s.ID
+		ids[s.ID] = true
 	}
-	names, parseErr := parseOpenShellNameList(stdout)
-	if parseErr != nil {
-		return false, fmt.Errorf("openshell workspace list: %w", parseErr)
-	}
-	for _, name := range names {
-		if name == workspace {
-			return false, nil
+	return rows, current, nil
+}
+
+func (c *CliOpenShellWorkspaceCleaner) PurgeWorkspace(ctx context.Context, workspace string) error {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	var workspaceID, gateway string
+	var previous map[string]string
+	var pendingID, pendingAction string
+	var revoked, deleting bool
+	for {
+		w, err := c.lookup(ctx, workspace)
+		if err != nil {
+			return err
+		}
+		if w == nil {
+			return nil
+		}
+		subject := w.Labels["gateway"]
+		if strings.TrimSpace(w.ID) == "" || w.Labels["owner"] != workspace ||
+			!openShellGatewayIDRe.MatchString(subject) || (c.GatewayID != "" && c.GatewayID != subject) ||
+			(workspaceID != "" && (workspaceID != w.ID || gateway != subject)) {
+			return fmt.Errorf("unexpected OpenShell workspace identity or owner for %s", workspace)
+		}
+		workspaceID, gateway = w.ID, subject
+		if deleting {
+			return fmt.Errorf("OpenShell workspace %s remains after deletion", workspace)
+		}
+
+		rows, current, err := c.sandboxes(ctx, workspace, previous)
+		if err != nil {
+			return err
+		}
+		previous = current
+		members, err := openShellList[openShellMember](ctx, c, "members", "workspace", "member", "list", "--workspace", workspace)
+		if err != nil {
+			return err
+		}
+		if len(members) > 0 {
+			if revoked || len(members) != 1 || members[0].Subject != gateway || members[0].Role != "user" {
+				return fmt.Errorf("unexpected OpenShell workspace membership for %s", workspace)
+			}
+			if _, err := c.command(ctx, "workspace", "member", "remove", "--workspace", workspace, "--subject", gateway); err != nil {
+				return err
+			}
+			revoked = true
+			continue
+		}
+		revoked = true
+
+		if len(rows) == 0 {
+			if _, err := c.command(ctx, "workspace", "delete", workspace); err != nil {
+				return err
+			}
+			deleting = true
+			continue
+		}
+		s := rows[0]
+		// Listing order can change. Finish the outstanding operation first.
+		for _, candidate := range rows {
+			if candidate.ID == pendingID {
+				s = candidate
+				break
+			}
+		}
+		if s.Phase == "Ready" && s.ID != pendingID {
+			if _, err := c.command(ctx, "--workspace", workspace, "sandbox", "stop", s.Name); err != nil {
+				return err
+			}
+			pendingID, pendingAction = s.ID, "stop"
+			continue
+		}
+		if s.Phase == "Stopped" && (s.ID != pendingID || pendingAction == "stop") {
+			if _, err := c.command(ctx, "--workspace", workspace, "sandbox", "delete", s.Name); err != nil {
+				return err
+			}
+			pendingID, pendingAction = s.ID, "delete"
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for OpenShell sandbox %s in %s: %w", s.Name, workspace, ctx.Err())
+		case <-time.After(time.Second):
 		}
 	}
-	return true, nil
 }

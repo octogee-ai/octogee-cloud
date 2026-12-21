@@ -276,6 +276,14 @@ func (f *fakeDocker) Request(ctx context.Context, method, reqPath string, body a
 		return ""
 	}
 
+	switch reqPath {
+	case "/containers/octogee-gateway/exec":
+		return &DockerResponse{Status: 201, Body: map[string]string{"Id": "gateway-cli"}}, nil
+	case "/exec/gateway-cli/start":
+		return &DockerResponse{Status: 200, Raw: dockerMultiplexFrame(1, `{"sandboxes":[],"next_page_token":""}`)}, nil
+	case "/exec/gateway-cli/json":
+		return &DockerResponse{Status: 200, Body: map[string]any{"Running": false, "ExitCode": 0}}, nil
+	}
 	if reqPath == "/info" {
 		return &DockerResponse{Status: 200, Body: map[string]any{"DockerRootDir": "/var/lib/docker"}}, nil
 	}

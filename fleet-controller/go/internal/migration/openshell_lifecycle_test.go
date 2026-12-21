@@ -9,8 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestExpectedSharedOpenShellWorkspace(t *testing.T) {
@@ -59,7 +61,7 @@ func TestCliOpenShellWorkspaceCleaner(t *testing.T) {
 
 	t.Run("rejects invalid workspace and endpoints", func(t *testing.T) {
 		c := &CliOpenShellWorkspaceCleaner{
-			GatewayEndpoint: "https://worker.example:8080",
+			GatewayEndpoint: "https://worker.example:8080", ClientTLSDir: "/var/run/secrets/openshell-cleanup-tls",
 			Run: func(ctx context.Context, bin string, args, env []string) ([]byte, []byte, error) {
 				t.Fatal("command should not have executed")
 				return nil, nil, nil
@@ -85,94 +87,6 @@ func TestCliOpenShellWorkspaceCleaner(t *testing.T) {
 		}
 	})
 
-	t.Run("drains sandboxes before deleting workspace", func(t *testing.T) {
-		var calls []string
-		c := &CliOpenShellWorkspaceCleaner{
-			Gateway:         "openshell",
-			GatewayEndpoint: "https://worker.example:8080",
-			Run: func(ctx context.Context, bin string, args, env []string) ([]byte, []byte, error) {
-				calls = append(calls, bin+" "+strings.Join(args, " "))
-				joined := strings.Join(args, " ")
-				if strings.Contains(joined, "sandbox list") {
-					return []byte(`[{"name":"sbx-1"},{"id":"sbx-2"}]`), nil, nil
-				}
-				return nil, nil, nil
-			},
-		}
-		if err := c.PurgeWorkspace(context.Background(), ws); err != nil {
-			t.Fatalf("PurgeWorkspace: %v", err)
-		}
-		wantCalls := []string{
-			"openshell --gateway openshell --gateway-endpoint https://worker.example:8080 --workspace " + ws + " sandbox list --output json",
-			"openshell --gateway openshell --gateway-endpoint https://worker.example:8080 --workspace " + ws + " sandbox delete sbx-1",
-			"openshell --gateway openshell --gateway-endpoint https://worker.example:8080 --workspace " + ws + " sandbox delete sbx-2",
-			"openshell --gateway openshell --gateway-endpoint https://worker.example:8080 workspace delete " + ws,
-		}
-		if !reflect.DeepEqual(calls, wantCalls) {
-			t.Fatalf("calls = %v\nwant  = %v", calls, wantCalls)
-		}
-	})
-
-	t.Run("treats explicit target not found as idempotent on purge and fails closed on list/gateway/auth errors", func(t *testing.T) {
-		notFound := &CliOpenShellWorkspaceCleaner{
-			GatewayEndpoint: "https://worker.example:8080",
-			Run: func(ctx context.Context, bin string, args, env []string) ([]byte, []byte, error) {
-				return nil, []byte("workspace " + ws + " not found"), errors.New("exit status 1")
-			},
-		}
-		if err := notFound.PurgeWorkspace(context.Background(), ws); err != nil {
-			t.Fatalf("expected idempotent nil on target-specific not found, got %v", err)
-		}
-		// workspace list MUST never treat CLI errors as absent.
-		if absent, err := notFound.VerifyWorkspaceAbsent(context.Background(), ws); err == nil || absent {
-			t.Fatalf("VerifyWorkspaceAbsent(error) = (%v, %v), want (false, error)", absent, err)
-		}
-
-		for _, msg := range []string{
-			"unauthorized: " + ws + " not found",
-			`gateway "openshell" not found`,
-			"not found",
-			"unknown command workspace for " + ws + " not found",
-			"certificate error: " + ws + " not found",
-		} {
-			fail := &CliOpenShellWorkspaceCleaner{
-				GatewayEndpoint: "https://worker.example:8080",
-				Run: func(ctx context.Context, bin string, args, env []string) ([]byte, []byte, error) {
-					return nil, []byte(msg), errors.New("exit status 1")
-				},
-			}
-			if err := fail.PurgeWorkspace(context.Background(), ws); err == nil {
-				t.Errorf("expected PurgeWorkspace to fail closed for %q", msg)
-			}
-			if absent, err := fail.VerifyWorkspaceAbsent(context.Background(), ws); err == nil || absent {
-				t.Errorf("expected VerifyWorkspaceAbsent to fail closed for %q, got (%v, %v)", msg, absent, err)
-			}
-		}
-	})
-
-	t.Run("VerifyWorkspaceAbsent checks exact workspace match", func(t *testing.T) {
-		other, _ := ExpectedSharedOpenShellWorkspace("octogee-bob-coach")
-		present := true
-		c := &CliOpenShellWorkspaceCleaner{
-			GatewayEndpoint: "https://worker.example:8080",
-			Run: func(ctx context.Context, bin string, args, env []string) ([]byte, []byte, error) {
-				if present {
-					return []byte(`[{"name":"` + other + `"},{"name":"` + ws + `"}]`), nil, nil
-				}
-				return []byte(`[{"name":"` + other + `"}]`), nil, nil
-			},
-		}
-		absent, err := c.VerifyWorkspaceAbsent(context.Background(), ws)
-		if err != nil || absent {
-			t.Fatalf("expected absent=false when present, got (%v, %v)", absent, err)
-		}
-		present = false
-		absent, err = c.VerifyWorkspaceAbsent(context.Background(), ws)
-		if err != nil || !absent {
-			t.Fatalf("expected absent=true when gone, got (%v, %v)", absent, err)
-		}
-	})
-
 	t.Run("fails closed when openshell CLI binary is missing", func(t *testing.T) {
 		execErrs := []error{
 			&exec.Error{Name: "openshell", Err: exec.ErrNotFound},
@@ -182,7 +96,7 @@ func TestCliOpenShellWorkspaceCleaner(t *testing.T) {
 		}
 		for _, runErr := range execErrs {
 			c := &CliOpenShellWorkspaceCleaner{
-				GatewayEndpoint: "https://worker.example:8080",
+				GatewayEndpoint: "https://worker.example:8080", ClientTLSDir: "/var/run/secrets/openshell-cleanup-tls",
 				Run: func(ctx context.Context, bin string, args, env []string) ([]byte, []byte, error) {
 					return nil, nil, runErr
 				},
@@ -196,47 +110,173 @@ func TestCliOpenShellWorkspaceCleaner(t *testing.T) {
 		}
 	})
 
-	t.Run("VerifyWorkspaceAbsent fails closed on non-JSON stdout", func(t *testing.T) {
-		other, _ := ExpectedSharedOpenShellWorkspace("octogee-bob-coach")
-		badOutputs := []string{
-			"Warning: session expired",
-			"NAME STATUS\n" + other + " running\n",
-			`[{"name":"` + other + `"`,
-			`{"workspaces":[]}`,
-		}
-		for _, out := range badOutputs {
-			c := &CliOpenShellWorkspaceCleaner{
-				GatewayEndpoint: "https://worker.example:8080",
-				Run: func(ctx context.Context, bin string, args, env []string) ([]byte, []byte, error) {
-					return []byte(out), nil, nil
-				},
-			}
-			if absent, err := c.VerifyWorkspaceAbsent(context.Background(), ws); err == nil || absent {
-				t.Errorf("VerifyWorkspaceAbsent(%q) = (%v, %v), want (false, error)", out, absent, err)
-			}
-		}
-	})
+}
 
-	t.Run("VerifyWorkspaceAbsent rejects empty stdout or null and requires valid JSON array", func(t *testing.T) {
-		for _, out := range []string{"", "   \n", "null"} {
-			c := &CliOpenShellWorkspaceCleaner{
-				GatewayEndpoint: "https://worker.example:8080",
-				Run: func(ctx context.Context, bin string, args, env []string) ([]byte, []byte, error) {
-					return []byte(out), nil, nil
-				},
+// Use the wrapped JSON and command forms returned by the 0.1.12 worker CLI.
+const (
+	fixtureWorkspace  = "ocw-4fcdf8041ee18da"
+	fixtureWorkspaces = `{"workspaces":[{"name":"default"},{"name":"` + fixtureWorkspace + `","id":"455fdb5e-08a5-4b5e-9bd3-9b69af6d99e4","labels":{"owner":"` + fixtureWorkspace + `","gateway":"shared-os6593"}}],"next_page_token":""}`
+	fixtureMembers    = `{"members":[{"subject":"shared-os6593","role":"user"}]}`
+	fixtureSandboxes  = `{"sandboxes":[{"name":"oc-25kkfhek1cah1eyt","workspace":"` + fixtureWorkspace + `","id":"01d3a20f-439d-4438-a52f-da58fcead349","phase":"Ready"}]}`
+	sandboxPrefix     = "--workspace " + fixtureWorkspace + " sandbox "
+	revoke            = "workspace member remove --workspace " + fixtureWorkspace + " --subject shared-os6593"
+	stop              = sandboxPrefix + "stop oc-25kkfhek1cah1eyt"
+	deleteSandbox     = sandboxPrefix + "delete oc-25kkfhek1cah1eyt"
+	deleteWorkspace   = "workspace delete " + fixtureWorkspace
+)
+
+type cleanupCLI struct {
+	workspaces, members, sandboxes string
+	mutations                      []string
+	onMutation                     func(string) error
+	listErr                        error
+}
+
+func (f *cleanupCLI) cleaner(t *testing.T) *CliOpenShellWorkspaceCleaner {
+	return &CliOpenShellWorkspaceCleaner{Gateway: "openshell", GatewayID: "shared-os6593", GatewayEndpoint: "https://worker.example:17670", ClientTLSDir: "/var/run/secrets/openshell-cleanup-tls", Run: func(ctx context.Context, bin string, args, env []string) ([]byte, []byte, error) {
+		const base = "--gateway openshell --gateway-endpoint https://worker.example:17670 "
+		cmd, ok := strings.CutPrefix(strings.Join(args, " "), base)
+		if !ok || bin != "openshell" || !slices.Contains(env, "XDG_CONFIG_HOME=/var/run/secrets/openshell-cleanup-tls") {
+			t.Fatalf("unexpected CLI invocation %q %q %q", bin, args, env)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		switch cmd {
+		case "workspace list -o json":
+			return []byte(f.workspaces), []byte("workspace " + fixtureWorkspace + " not found"), f.listErr
+		case "workspace member list --workspace " + fixtureWorkspace + " -o json":
+			return []byte(f.members), nil, nil
+		case sandboxPrefix + "list -o json":
+			return []byte(f.sandboxes), nil, nil
+		default:
+			f.mutations = append(f.mutations, cmd)
+			if f.onMutation == nil {
+				t.Fatalf("unexpected mutation %s", cmd)
 			}
-			if absent, err := c.VerifyWorkspaceAbsent(context.Background(), ws); err == nil || absent {
-				t.Errorf("VerifyWorkspaceAbsent(%q) = (%v, %v), want (false, error)", out, absent, err)
+			return nil, nil, f.onMutation(cmd)
+		}
+	}}
+}
+
+func TestOpenShellPurgeWithRetry(t *testing.T) {
+	f := cleanupCLI{workspaces: fixtureWorkspaces, members: fixtureMembers, sandboxes: fixtureSandboxes}
+	c := f.cleaner(t)
+	lostReply := errors.New("connection closed after stopping")
+	f.onMutation = func(cmd string) error {
+		switch cmd {
+		case revoke:
+			f.members = `{"members":[]}`
+		case stop:
+			f.sandboxes = strings.Replace(f.sandboxes, "Ready", "Stopped", 1)
+			return lostReply
+		case deleteSandbox:
+			f.sandboxes = `{"sandboxes":[]}`
+		case deleteWorkspace:
+			f.workspaces = `{"workspaces":[{"name":"default"}]}`
+		default:
+			t.Fatalf("unknown mutation %s", cmd)
+		}
+		return nil
+	}
+	if absent, err := c.VerifyWorkspaceAbsent(t.Context(), fixtureWorkspace); err != nil || absent {
+		t.Fatalf("expected present, got %v, %v", absent, err)
+	}
+	if err := c.PurgeWorkspace(t.Context(), fixtureWorkspace); !errors.Is(err, lostReply) {
+		t.Fatalf("expected interrupted stop, got %v", err)
+	}
+	for range 2 {
+		if err := c.PurgeWorkspace(t.Context(), fixtureWorkspace); err != nil {
+			t.Fatal(err)
+		}
+		if absent, err := c.VerifyWorkspaceAbsent(t.Context(), fixtureWorkspace); err != nil || !absent {
+			t.Fatalf("expected absent, got %v, %v", absent, err)
+		}
+	}
+	if !slices.Equal(f.mutations, []string{revoke, stop, deleteSandbox, deleteWorkspace}) {
+		t.Fatalf("unexpected mutations %v", f.mutations)
+	}
+}
+
+func TestOpenShellIncompleteInventory(t *testing.T) {
+	for _, out := range []string{"", "null", "Warning: session expired", "{}", `{"workspaces":null}`, `{"workspaces":[{}]}`, `{"workspaces":[null]}`, `{"workspaces":[{"name":" default "}]}`, `{"workspaces":[],"next_page_token":"page2"}`, `{"workspaces":[],"nextPageToken":"page2"}`, `{"workspaces":[],"next_page_token":true}`, `{"workspaces":[]}`} {
+		f := cleanupCLI{workspaces: out}
+		if out == `{"workspaces":[]}` {
+			f.listErr = errors.New("authorization failure")
+		}
+		c := f.cleaner(t)
+		if absent, err := c.VerifyWorkspaceAbsent(t.Context(), fixtureWorkspace); err == nil || absent {
+			t.Errorf("accepted inventory %q as absent", out)
+		}
+		if err := c.PurgeWorkspace(t.Context(), fixtureWorkspace); err == nil {
+			t.Errorf("accepted inventory %q on purge", out)
+		}
+	}
+}
+
+func TestOpenShellPurgeRejectsUnsafeScope(t *testing.T) {
+	for name, alter := range map[string]func(*cleanupCLI){
+		"wrong owner": func(f *cleanupCLI) { f.workspaces = strings.Replace(f.workspaces, `"owner":"ocw`, `"owner":"other`, 1) },
+		"different shared gateway": func(f *cleanupCLI) {
+			f.workspaces = strings.Replace(f.workspaces, "shared-os6593", "shared-other", 1)
+			f.members = strings.Replace(f.members, "shared-os6593", "shared-other", 1)
+		},
+		"wrong gateway":     func(f *cleanupCLI) { f.workspaces = strings.Replace(f.workspaces, "shared-os6593", "builder", 1) },
+		"foreign member":    func(f *cleanupCLI) { f.members = strings.Replace(f.members, "shared-os6593", "shared-foreign", 1) },
+		"privileged member": func(f *cleanupCLI) { f.members = strings.Replace(f.members, "user", "admin", 1) },
+		"partial members":   func(f *cleanupCLI) { f.members = `{"members":[],"next_page_token":"more"}` },
+		"partial sandboxes": func(f *cleanupCLI) { f.sandboxes = `{"sandboxes":[],"next_page_token":"more"}` },
+		"foreign sandbox":   func(f *cleanupCLI) { f.sandboxes = strings.Replace(f.sandboxes, fixtureWorkspace, "default", 1) },
+		"invalid sandbox":   func(f *cleanupCLI) { f.sandboxes = strings.Replace(f.sandboxes, "oc-", "--", 1) },
+		"unknown phase":     func(f *cleanupCLI) { f.sandboxes = strings.Replace(f.sandboxes, "Ready", "Unknown", 1) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := cleanupCLI{workspaces: fixtureWorkspaces, members: fixtureMembers, sandboxes: fixtureSandboxes}
+			alter(&f)
+			if err := f.cleaner(t).PurgeWorkspace(t.Context(), fixtureWorkspace); err == nil {
+				t.Fatal("unsafe inventory was accepted")
 			}
-		}
-		c := &CliOpenShellWorkspaceCleaner{
-			GatewayEndpoint: "https://worker.example:8080",
-			Run: func(ctx context.Context, bin string, args, env []string) ([]byte, []byte, error) {
-				return []byte("[]"), nil, nil
-			},
-		}
-		if absent, err := c.VerifyWorkspaceAbsent(context.Background(), ws); err != nil || !absent {
-			t.Errorf("VerifyWorkspaceAbsent(\"[]\") = (%v, %v), want (true, nil)", absent, err)
-		}
-	})
+		})
+	}
+}
+
+func TestOpenShellPurgeRequiresPostconditions(t *testing.T) {
+	for _, scenario := range []string{"member remains", "workspace replaced", "sandbox replaced", "workspace remains", "sandbox remains", "stop pending"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := cleanupCLI{workspaces: fixtureWorkspaces, members: fixtureMembers, sandboxes: fixtureSandboxes}
+			want := revoke
+			switch scenario {
+			case "workspace remains":
+				f.members = `{"members":[]}`
+				f.sandboxes = `{"sandboxes":[]}`
+				want = deleteWorkspace
+			case "sandbox remains":
+				f.members = `{"members":[]}`
+				f.sandboxes = strings.Replace(f.sandboxes, "Ready", "Stopped", 1)
+				want = deleteSandbox
+			case "stop pending":
+				f.members = `{"members":[]}`
+				want = stop
+			}
+			f.onMutation = func(cmd string) error {
+				if len(f.mutations) != 1 || cmd != want {
+					t.Fatalf("unexpected mutation %s", cmd)
+				}
+				switch scenario {
+				case "workspace replaced":
+					f.members = `{"members":[]}`
+					f.workspaces = strings.Replace(f.workspaces, "455fdb5e", "12345678", 1)
+				case "sandbox replaced":
+					f.members = `{"members":[]}`
+					f.sandboxes = strings.Replace(f.sandboxes, "01d3a20f", "12345678", 1)
+				}
+				return nil
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			if err := f.cleaner(t).PurgeWorkspace(ctx, fixtureWorkspace); err == nil || len(f.mutations) != 1 {
+				t.Fatalf("unexpected purge result %v, %v", err, f.mutations)
+			}
+		})
+	}
 }

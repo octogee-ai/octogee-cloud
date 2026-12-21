@@ -111,6 +111,70 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 		testRetainedGuest(t, &d, payload, rt.VM, true)
 		return
 	}
+	t.Run("OpenShell", func(t *testing.T) {
+		// No gateway release change. A normal observation must stage opt-in and
+		// withdrawal exactly once and leave unrelated VMs alone.
+		t.Cleanup(func() {
+			delete(d.env, builderOpenShellEnabledEnv)
+			delete(d.env, builderOpenShellImageEnv)
+			delete(d.env, builderOpenShellGatewaysEnv)
+			if err := db.Gateways.PutVMRuntime(ctx, id, bundle); err != nil {
+				t.Error(err)
+			}
+			if err := db.FleetRegistry.Patch(ctx, id, map[string]any{"vmInstance": rt.VMInstance}, nil); err != nil {
+				t.Error(err)
+			}
+		})
+		d.env[builderOpenShellEnabledEnv] = "true"
+		d.env[builderOpenShellImageEnv] = "registry/sandbox@" + digest
+		d.env[builderOpenShellGatewaysEnv] = id
+		const qualified = "octogee-computer-0123456789abcdef01234567"
+		d.env["OCTOGEE_BUILDER_OPENSHELL_RECEIPT_SHA256"] = strings.Repeat("a", 64)
+		d.env["OCTOGEE_BUILDER_OPENSHELL_DESKTOP_IMAGE"] = qualified
+		guest := &warmVM{testVM: vm, disks: compute.GuestDisks{BootImageName: "outdated", BootImageID: "77"}}
+		d.vm = guest
+		t.Cleanup(func() {
+			d.vm = &vm
+			delete(d.env, "OCTOGEE_BUILDER_OPENSHELL_RECEIPT_SHA256")
+			delete(d.env, "OCTOGEE_BUILDER_OPENSHELL_DESKTOP_IMAGE")
+		})
+		if err := d.observeVM(ctx, *after, rt); err == nil {
+			t.Fatal("canary installed on unqualified boot image")
+		}
+		guest.disks.BootImageName = qualified
+		observe := func() (map[string]any, string) {
+			t.Helper()
+			current, err := db.FleetRegistry.Get(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = d.observeVM(ctx, *after, current); err != nil {
+				t.Fatal(err)
+			}
+			received, rev, err := db.Gateways.GetVMRuntime(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return received, rev
+		}
+		enabled, rev := observe()
+		if enabled["openshell"] == nil {
+			t.Fatal("unchanged release skipped enable")
+		}
+		if _, again := observe(); again != rev {
+			t.Fatal("no-op wrote runtime")
+		}
+		delete(d.env, builderOpenShellEnabledEnv)
+		delete(d.env, builderOpenShellGatewaysEnv)
+		delete(d.env, builderOpenShellImageEnv)
+		disabled, rev := observe()
+		if disabled["openshell"] != nil || disabled["openShellWithdrawal"] != true {
+			t.Fatal("canary removal skipped withdrawal")
+		}
+		if _, again := observe(); again != rev {
+			t.Fatal("withdrawal repeated")
+		}
+	})
 	t.Run("preemption", func(t *testing.T) {
 		check := func(err error) {
 			t.Helper()

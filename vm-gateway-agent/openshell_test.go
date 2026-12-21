@@ -15,10 +15,12 @@ import (
 func openshellBundleFixture() *GatewayVmRuntimeBundle {
 	b := homeBundleFixture()
 	b.OpenShell = &GatewayVmOpenShellConfig{
-		Backend:   OpenShellBackend,
-		Image:     "octogee-openshell-sandbox:local",
-		Workspace: "builder-bob",
-		Providers: []string{"staging-api"},
+		Backend:         OpenShellBackend,
+		Gateway:         "openshell",
+		GatewayEndpoint: "https://127.0.0.1:17670",
+		Image:           "octogee-openshell-sandbox:local",
+		Workspace:       "builder-bob",
+		Providers:       []string{"staging-api"},
 		ProviderProfiles: []OpenShellProviderProfile{
 			{
 				ID:          "staging-api",
@@ -674,7 +676,7 @@ func TestAgentConvergeOnceWithOpenShell(t *testing.T) {
 		}
 	})
 
-	t.Run("materializes policy/config/profiles and replaces only gateway on policy update", func(t *testing.T) {
+	t.Run("materializes policy/config/profiles and reloads policy without replacing gateway", func(t *testing.T) {
 		bundle := openshellBundleFixture()
 		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundle, nil) }, nil, nil, nil, nil, "")
 
@@ -739,7 +741,7 @@ func TestAgentConvergeOnceWithOpenShell(t *testing.T) {
 			}
 		}
 
-		// Update policy rules -> should recreate ONLY octogee-gateway, not octogee-gateway-edge
+		// Update policy rules without recreating the gateway or edge.
 		updated := openshellBundleFixture()
 		updated.Version = "v2"
 		updated.OpenShell.Policy.NetworkPolicies[0].Rules = append(
@@ -1294,7 +1296,7 @@ func TestConvergeOnceWithdrawsOpenShellAfterGatewayReplacementAndOnSteady(t *tes
 		t.Fatal("expected sbx-leftover to be evicted on steady convergence")
 	}
 
-	// 4. Transient withdrawal error logs a warning and advances state without wedging ConvergeOnce.
+	// 4. A transient withdrawal failure must leave the bundle unacknowledged until cleanup succeeds.
 	if _, err := MaterializeOpenShellState(h.d.Fs, stateRoot, enabledBundle.OpenShell); err != nil {
 		t.Fatal(err)
 	}
@@ -1310,38 +1312,28 @@ func TestConvergeOnceWithdrawsOpenShellAfterGatewayReplacementAndOnSteady(t *tes
 		return nil, false, nil
 	}
 	bumped := homeBundleFixture()
-	bumped.Version = "v-withdraw-warn"
+	bumped.Version = "v-withdraw"
+	bumped.OpenShellWithdrawal = true
 	active = bumped
-	logs := &logCapture{}
-	h.d.Log = logs.fn()
+	h.d.CheckOpenShell = func(context.Context) error { return errors.New("host unavailable") }
 
 	state, err = ConvergeOnce(context.Background(), h.d, state, nil, nil)
-	if err != nil {
-		t.Fatalf("expected ConvergeOnce not to wedge on withdrawal error, got: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "transient docker 500") {
+		t.Fatalf("expected transient withdrawal failure, got: %v", err)
 	}
-	if state.AppliedVersion == nil || *state.AppliedVersion != "v-withdraw-warn" {
-		t.Fatalf("expected AppliedVersion to advance despite withdrawal error, got %v", state.AppliedVersion)
+	if state.AppliedVersion != nil && *state.AppliedVersion == bumped.Version {
+		t.Fatal("acknowledged failed withdrawal")
 	}
+	checkOpenShellReport(t, h, bumped.Version, false, false, false)
 	if p, _ := h.d.Fs.ReadFile(policyPath); p == nil {
 		t.Fatal("expected OpenShell policy.yaml preserved as retry marker after failed withdrawal")
-	}
-	logs.mu.Lock()
-	sawWarn := false
-	for _, entry := range logs.entries {
-		if strings.Contains(entry.msg, "[vm-gateway-agent] openshell withdrawal warning:") {
-			sawWarn = true
-			break
-		}
-	}
-	logs.mu.Unlock()
-	if !sawWarn {
-		t.Fatalf("expected withdrawal warning log, got %+v", logs.entries)
 	}
 
 	failRetry = false
 	if _, err := ConvergeOnce(context.Background(), h.d, state, nil, nil); err != nil {
 		t.Fatalf("ConvergeOnce (retry after transient withdrawal error): %v", err)
 	}
+	checkOpenShellReport(t, h, bumped.Version, true, false, false)
 	if p, _ := h.d.Fs.ReadFile(policyPath); p != nil {
 		t.Fatal("expected OpenShell policy.yaml removed once transient withdrawal error cleared")
 	}

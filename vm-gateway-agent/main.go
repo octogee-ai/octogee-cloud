@@ -122,10 +122,11 @@ func main() {
 	defer stop()
 
 	deps := &VmAgentDeps{
-		GatewayID: requireEnv("GATEWAY_ID"),
-		APIUrl:    strings.TrimRight(requireEnv("OCTOGEE_API_URL"), "/"),
-		StateRoot: stateRoot,
-		Engine:    CreateDockerEngine(dockerSocket),
+		CheckOpenShell: checkLocalOpenShell,
+		GatewayID:      requireEnv("GATEWAY_ID"),
+		APIUrl:         strings.TrimRight(requireEnv("OCTOGEE_API_URL"), "/"),
+		StateRoot:      stateRoot,
+		Engine:         CreateDockerEngine(dockerSocket),
 		HoldOpenClaw: func(holdCtx context.Context, openclawDir string) error {
 			return HoldNormalOpenClaw(holdCtx, openclawDir)
 		},
