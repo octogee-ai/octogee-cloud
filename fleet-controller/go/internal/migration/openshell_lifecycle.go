@@ -231,8 +231,8 @@ func (c *CliOpenShellWorkspaceCleaner) exec(ctx context.Context, args []string) 
 
 func parseOpenShellNameList(raw []byte) ([]string, error) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil, nil
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty openshell JSON array output")
 	}
 	if trimmed[0] == '[' {
 		var items []json.RawMessage

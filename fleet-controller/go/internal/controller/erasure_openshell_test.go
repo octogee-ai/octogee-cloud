@@ -123,6 +123,13 @@ func TestOpenShellCleanerSelection(t *testing.T) {
 	if got, err := d.openShellCleaner(); err != nil || got != injected {
 		t.Fatalf("expected injected cleaner to take precedence, got (%#v, %v)", got, err)
 	}
+	// Empty slug and empty AgentIDs fail closed when cleanup is enabled.
+	if err := d.purgeOpenShellWorkspaces(context.Background(), userCleanup{}); err == nil {
+		t.Fatal("expected empty slug/agentIDs to fail closed on purge when cleanup is enabled")
+	}
+	if err := d.verifyOpenShellWorkspacesAbsent(context.Background(), userCleanup{}); err == nil {
+		t.Fatal("expected empty slug/agentIDs to fail closed on verify when cleanup is enabled")
+	}
 }
 
 func TestReadCleanupAgentIDsBackwardCompatibilityAndValidation(t *testing.T) {

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -341,15 +341,9 @@ export function runQualify(options, deps = {}) {
     return { exitCode: summary.verdict === "PASS" ? 0 : 1, summary };
   }
 
-  let tempDir;
-  let receiptPath;
-  if (options.receiptOut) {
-    receiptPath = path.resolve(options.receiptOut);
-    mkdirSync(path.dirname(receiptPath), { recursive: true });
-  } else {
-    tempDir = mkdtempSync(path.join(tmpdir(), "openshell-canary-qualify-"));
-    receiptPath = path.join(tempDir, "receipt.json");
-  }
+  const tempDir = mkdtempSync(path.join(tmpdir(), "openshell-canary-qualify-"));
+  const cliReceiptPath = path.join(tempDir, "receipt.json");
+  const outReceiptPath = options.receiptOut ? path.resolve(options.receiptOut) : null;
 
   try {
     const cliArgs = [
@@ -359,7 +353,7 @@ export function runQualify(options, deps = {}) {
       "--target",
       options.target,
       "--output",
-      receiptPath,
+      cliReceiptPath,
       ...options.passThroughArgs,
     ];
     const result = spawn(process.execPath, cliArgs, {
@@ -370,14 +364,20 @@ export function runQualify(options, deps = {}) {
     if (result.error) {
       throw new Error(`Failed to execute qualification CLI: ${result.error.message}`);
     }
-    if (!existsSync(receiptPath)) {
-      const stderrTail = (result.stderr ?? "").trim();
-      throw new Error(
-        `Qualification CLI exited with status ${result.status ?? "unknown"} without writing receipt${stderrTail ? `: ${stderrTail}` : ""}`,
-      );
+
+    let rawBytes;
+    try {
+      rawBytes = readFileSync(cliReceiptPath);
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+        const stderrTail = (result.stderr ?? "").trim();
+        throw new Error(
+          `Qualification CLI exited with status ${result.status ?? "unknown"} without writing receipt${stderrTail ? `: ${stderrTail}` : ""}`,
+        );
+      }
+      throw error;
     }
 
-    let rawBytes = readFileSync(receiptPath);
     try {
       const parsedReceipt = JSON.parse(rawBytes.toString("utf8"));
       if (parsedReceipt && typeof parsedReceipt === "object" && !Array.isArray(parsedReceipt)) {
@@ -396,17 +396,18 @@ export function runQualify(options, deps = {}) {
         }
         if (stamped) {
           rawBytes = Buffer.from(`${JSON.stringify(parsedReceipt, null, 2)}\n`, "utf8");
-          if (options.receiptOut) {
-            writeFileSync(receiptPath, rawBytes);
-          }
         }
       }
     } catch {
       // Leave unparseable bytes intact for evaluateQualificationReceipt to report.
     }
+    if (outReceiptPath) {
+      mkdirSync(path.dirname(outReceiptPath), { recursive: true });
+      writeFileSync(outReceiptPath, rawBytes);
+    }
     const summary = evaluateQualificationReceipt(rawBytes, {
       ...options,
-      ...(options.receiptOut ? { receiptPath } : {}),
+      ...(outReceiptPath ? { receiptPath: outReceiptPath } : {}),
     });
     if (result.status !== 0 && summary.verdict === "PASS") {
       summary.verdict = "FAIL";

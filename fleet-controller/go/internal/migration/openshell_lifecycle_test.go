@@ -217,17 +217,26 @@ func TestCliOpenShellWorkspaceCleaner(t *testing.T) {
 		}
 	})
 
-	t.Run("VerifyWorkspaceAbsent accepts empty stdout and JSON null when exit is 0", func(t *testing.T) {
-		for _, out := range []string{"", "   \n", "null", "[]"} {
+	t.Run("VerifyWorkspaceAbsent rejects empty stdout or null and requires valid JSON array", func(t *testing.T) {
+		for _, out := range []string{"", "   \n", "null"} {
 			c := &CliOpenShellWorkspaceCleaner{
 				GatewayEndpoint: "https://worker.example:8080",
 				Run: func(ctx context.Context, bin string, args, env []string) ([]byte, []byte, error) {
 					return []byte(out), nil, nil
 				},
 			}
-			if absent, err := c.VerifyWorkspaceAbsent(context.Background(), ws); err != nil || !absent {
-				t.Errorf("VerifyWorkspaceAbsent(%q) = (%v, %v), want (true, nil)", out, absent, err)
+			if absent, err := c.VerifyWorkspaceAbsent(context.Background(), ws); err == nil || absent {
+				t.Errorf("VerifyWorkspaceAbsent(%q) = (%v, %v), want (false, error)", out, absent, err)
 			}
+		}
+		c := &CliOpenShellWorkspaceCleaner{
+			GatewayEndpoint: "https://worker.example:8080",
+			Run: func(ctx context.Context, bin string, args, env []string) ([]byte, []byte, error) {
+				return []byte("[]"), nil, nil
+			},
+		}
+		if absent, err := c.VerifyWorkspaceAbsent(context.Background(), ws); err != nil || !absent {
+			t.Errorf("VerifyWorkspaceAbsent(\"[]\") = (%v, %v), want (true, nil)", absent, err)
 		}
 	})
 }
