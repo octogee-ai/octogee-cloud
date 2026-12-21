@@ -15,8 +15,16 @@ import (
 
 func (d *deploymentReconciler) trackRebuildStall(ctx context.Context, op platformstate.OperationRecord, cause error) error {
 	native := op.Output["rebuildVersion"] == "1" && op.Input["sourceInstanceId"] != nil && value(op.Origin) == "operator"
-	shared := op.Output["sharedRebuildVersion"] == "1" && op.Input["plannedSharedRestore"] != nil && value(op.Origin) == "automatic" && op.SourceRuntimeRecovery["sharedSourceExclusionConfirmed"] != nil
-	if !native && !shared || op.Status != "running" || op.Output["phase"] != "holding" || op.SourceRuntimeRecovery["parkedRollback"] != nil || !shared && op.RestoreAttempt["freshRuntimeStoreReceipt"] != nil || op.RestoreAttempt["phase"] != "dispatched" || op.CutoverCommittedAt != nil || op.CancellationRequestedAt != nil {
+	shared := op.Output["sharedRebuildVersion"] == "1" && op.Input["plannedSharedRestore"] != nil && value(op.Origin) == "automatic"
+	if native {
+		if op.Status != "running" || op.Output["phase"] != "holding" || op.SourceRuntimeRecovery["parkedRollback"] != nil || op.RestoreAttempt["freshRuntimeStoreReceipt"] != nil || op.RestoreAttempt["phase"] != "dispatched" || op.CutoverCommittedAt != nil || op.CancellationRequestedAt != nil {
+			return nil
+		}
+	} else if shared {
+		if op.Status != "running" || op.SourceRuntimeRecovery["parkedRollback"] != nil || op.CutoverCommittedAt != nil || op.CancellationRequestedAt != nil {
+			return nil
+		}
+	} else {
 		return nil
 	}
 	now := d.now().UnixMilli()
@@ -54,6 +62,9 @@ func (d *deploymentReconciler) trackRebuildStall(ctx context.Context, op platfor
 		auditID := fmt.Sprintf("audit-%x", sha256.Sum256([]byte(key)))
 		mutation := map[string]any{"operationId": op.ID, "kind": "park-operation", "reason": "repeated-failure", "stalledSince": out["stalledSince"]}
 		message := "Durable rebuild is awaiting a verified target restore"
+		if shared && op.Output["phase"] != "holding" {
+			message = "Durable rebuild stalled in phase " + textField(op.Output, "phase")
+		}
 		if err := tx.Journal.CreateAudit(ctx, map[string]any{
 			"id": auditID, "idempotencyKey": key, "recordType": "audit", "schemaVersion": 1,
 			"actor": "fleet-controller", "forced": false, "what": "park a stalled durable rebuild", "why": message,
@@ -81,14 +92,15 @@ func (d *deploymentReconciler) resumeRebuild(ctx context.Context, op platformsta
 		}
 		shared := op.Output["sharedRebuildVersion"] == "1" && value(op.Origin) == "automatic"
 		retargeted := shared && op.Output["phase"] == "saved" && op.RestoreAttempt == nil && validRetarget(op)
-		if current == nil || current.Revision != op.Revision || op.Status != "pending" || op.StartedAt != nil || op.StallPark["resumedAt"] == nil || !shared && op.Output["rebuildVersion"] != "1" || op.CutoverCommittedAt != nil || !retargeted && (op.Output["phase"] != "holding" || op.RestoreAttempt["phase"] != "dispatched") || !shared && op.RestoreAttempt["freshRuntimeStoreReceipt"] != nil || op.CancellationRequestedAt != nil {
+		sharedNoDispatch := shared && op.RestoreAttempt == nil
+		if current == nil || current.Revision != op.Revision || op.Status != "pending" || op.StartedAt != nil || op.StallPark["resumedAt"] == nil || !shared && op.Output["rebuildVersion"] != "1" || op.CutoverCommittedAt != nil || !retargeted && !sharedNoDispatch && (op.Output["phase"] != "holding" || op.RestoreAttempt["phase"] != "dispatched") || !shared && op.RestoreAttempt["freshRuntimeStoreReceipt"] != nil || op.CancellationRequestedAt != nil {
 			return errRebuildOwner
 		}
 		u, err := tx.Users.Get(ctx, textField(op.Input, "uid"))
 		if err != nil {
 			return err
 		}
-		if u == nil || u.Fences.Migration["operationId"] != op.ID || retargeted && u.Fences.RestoreFence != nil || !retargeted && !sameDispatch(op.RestoreAttempt, u.Fences.RestoreFence) {
+		if u == nil || u.Fences.Migration["operationId"] != op.ID || (retargeted || sharedNoDispatch) && u.Fences.RestoreFence != nil || !retargeted && !sharedNoDispatch && !sameDispatch(op.RestoreAttempt, u.Fences.RestoreFence) {
 			return errRebuildOwner
 		}
 		now := d.now().UnixMilli()
@@ -100,7 +112,7 @@ func (d *deploymentReconciler) resumeRebuild(ctx context.Context, op platformsta
 		if steps := rebuildResumeSteps(op.Steps, rebuildStepName(textField(op.Output, "phase"), shared), now); steps != nil {
 			patch["steps"] = steps
 		}
-		if retargeted {
+		if retargeted || sharedNoDispatch {
 			return tx.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
 		}
 		attempt := maps.Clone(op.RestoreAttempt)

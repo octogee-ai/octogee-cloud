@@ -586,13 +586,29 @@ func (d *deploymentReconciler) runOperation(ctx context.Context, op platformstat
 			if latest, getErr := d.store.Journal.GetOperation(ctx, op.ID); getErr == nil && latest != nil && latest.Status == "running" && latest.StartedAt != nil && (op.StartedAt == nil || *latest.StartedAt == *op.StartedAt) {
 				target = *latest
 			}
-			if target.Status == "running" {
-				if target.Output["sharedRebuildVersion"] == "1" && target.Output["phase"] != "holding" && !errors.Is(err, errRebuildDrain) {
+			if target.Status == "running" && !(errors.Is(err, context.Canceled) && ctx.Err() != nil) {
+				if target.Output["sharedRebuildVersion"] == "1" && target.Output["phase"] == "saved" && isTransientPreflightError(err) {
+					retried, retryErr := d.retryAutomaticPreflight(ctx, target, err)
+					if retryErr != nil {
+						err = errors.Join(err, retryErr)
+					} else if retried {
+						err = loops.Retrying(err)
+						d.observeMigrationAttempt(ctx, op, wasTerminal, "error")
+						return fmt.Errorf("operation %s: %w", op.ID, err)
+					}
+				}
+				compensated := false
+				if target.Output["sharedRebuildVersion"] == "1" && target.Output["phase"] != "holding" && !errors.Is(err, errRebuildDrain) && d.canCompensateAutomatic(target) {
 					if rollbackErr := d.compensateAutomatic(ctx, target); rollbackErr != nil {
 						err = errors.Join(err, rollbackErr)
+					} else {
+						compensated = true
 					}
-				} else if stallErr := d.trackRebuildStall(ctx, target, err); stallErr != nil {
-					err = errors.Join(err, stallErr)
+				}
+				if !compensated {
+					if stallErr := d.trackRebuildStall(ctx, target, err); stallErr != nil {
+						err = errors.Join(err, stallErr)
+					}
 				}
 			}
 		} else if retrying, retryErr := d.recordFailure(ctx, op, started, err); retryErr != nil {

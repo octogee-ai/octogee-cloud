@@ -39,6 +39,9 @@ func (r *rebuildRun) compensationCustody(ctx context.Context, tx *platformstate.
 	return nil
 }
 func (r *rebuildRun) mountedOriginal(ctx context.Context) error {
+	if err := r.rebindAutomaticPods(ctx); err != nil {
+		return err
+	}
 	if err := r.tx(ctx, nil); err != nil {
 		return err
 	}
@@ -54,8 +57,16 @@ func (r *rebuildRun) mountedOriginal(ctx context.Context) error {
 	}
 	return nil
 }
+func (d *deploymentReconciler) canCompensateAutomatic(op platformstate.OperationRecord) bool {
+	return op.Output["sharedRebuildVersion"] == "1" &&
+		slices.Contains([]string{"quiescing", "saved", "prepared"}, textField(op.Output, "phase")) &&
+		op.SourceRuntimeRecovery["sharedSourceExclusionStarted"] == nil &&
+		op.CutoverCommittedAt == nil &&
+		op.RestoreAttempt == nil &&
+		d.surge != nil
+}
 func (d *deploymentReconciler) compensateAutomatic(ctx context.Context, op platformstate.OperationRecord) error {
-	if op.Output["sharedRebuildVersion"] != "1" || !slices.Contains([]string{"quiescing", "saved", "prepared"}, textField(op.Output, "phase")) || op.SourceRuntimeRecovery["sharedSourceExclusionStarted"] != nil || op.CutoverCommittedAt != nil || op.RestoreAttempt != nil || d.surge == nil {
+	if !d.canCompensateAutomatic(op) {
 		return nil
 	}
 	r := d.rebuildRun(op)
@@ -63,21 +74,22 @@ func (d *deploymentReconciler) compensateAutomatic(ctx context.Context, op platf
 	if err := r.mountedOriginal(ctx); err != nil {
 		return err
 	}
+	expectedRev := r.op.Revision
 	return r.tx(ctx, func(tx *platformstate.Store) error {
-		if op.Revision != r.op.Revision || op.SourceRuntimeRecovery["sharedSourceRollback"] != nil {
+		if expectedRev != r.op.Revision || r.op.SourceRuntimeRecovery["sharedSourceRollback"] != nil {
 			return errRebuildOwner
 		}
 		saved := map[string]any{}
-		maps.Copy(saved, op.SourceRuntimeRecovery)
+		maps.Copy(saved, r.op.SourceRuntimeRecovery)
 		saved["sharedSourceRollback"] = "started"
 		now := d.now().UnixMilli()
-		out := maps.Clone(op.Output)
+		out := maps.Clone(r.op.Output)
 		out["phase"], out["rollbackStartedAt"] = "resume-source-scheduler", now
 		patch := map[string]any{"sourceRuntimeRecovery": saved, "output": out, "lastProgressAt": now}
-		if steps := rebuildTransitionSteps(&op, textField(op.Output, "phase"), "resume-source-scheduler", true, now); steps != nil {
+		if steps := rebuildTransitionSteps(r.op, textField(r.op.Output, "phase"), "resume-source-scheduler", true, now); steps != nil {
 			patch["steps"] = steps
 		}
-		return tx.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
+		return tx.Journal.PatchOperation(ctx, r.op.ID, patch, opFence(*r.op))
 	})
 }
 func (r *rebuildRun) resumeAutomaticSource(ctx context.Context) error {
