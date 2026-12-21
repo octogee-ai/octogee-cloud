@@ -144,19 +144,21 @@ func TestOperatorSharedRebuildStallResumeAndHelmGuard(t *testing.T) {
 func TestPostgresOperatorSharedRebuild(t *testing.T) {
 	ctx := t.Context()
 	f := newAutoSharedFixture(t, "quiescing")
-	check := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
 	for _, managedBy := range []string{"operator", "cowboy"} {
 		t.Run("managedBy-"+managedBy, func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			uid := "op-user-" + managedBy
 			slug := "op" + managedBy
 			opID := "op-mig-" + managedBy
 			check(f.db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
 			check(f.db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": slug}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+			row := platformstate.GatewayAssignment{GatewayID: f.from, UID: uid, Slug: slug, Epoch: 3, State: "serving", Source: "onboarding", CreatedAt: 1, UpdatedAt: 1}
+			check(f.db.Gateways.CreateAssignment(ctx, row))
 			check(f.db.Users.Patch(ctx, uid, map[string]any{
 				"gateway":  map[string]any{"gatewayId": f.from, "gatewayAssignedAt": 1},
 				"openclaw": map[string]any{"status": "complete", "managedBy": managedBy},
@@ -169,8 +171,6 @@ func TestPostgresOperatorSharedRebuild(t *testing.T) {
 				"sourceAssignmentEpoch": float64(3),
 				"targetGatewayId":       nil,
 			}, platformstate.ActivationLeaseFence{}))
-			row := platformstate.GatewayAssignment{GatewayID: f.from, UID: uid, Slug: slug, Epoch: 3, State: "serving", Source: "onboarding", CreatedAt: 1, UpdatedAt: 1}
-			check(f.db.Gateways.CreateAssignment(ctx, row))
 			check(f.db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{
 				Kind:            "agent",
 				AgentID:         "octogee-" + slug + "-coach",
@@ -322,6 +322,10 @@ func TestPostgresOperatorSharedRebuild(t *testing.T) {
 			r := d.rebuildRun(*armed)
 			check(f.db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.operator-promote"}, func(tx *platformstate.Store) error {
 				at := f.now.UnixMilli()
+				freshUser, err := tx.Users.Get(ctx, uid)
+				if err != nil {
+					return err
+				}
 				if err := tx.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{
 					UID: uid, MigrationID: r.mig, Slug: slug, SourceGatewayID: f.from, TargetGatewayID: f.to,
 					SnapshotAt: at, NativeExport: map[string]any{"agentIds": []any{"octogee-" + slug + "-coach"}, "snapshot": map[string]any{"operationId": r.mig, "agentIds": []any{"octogee-" + slug + "-coach"}, "jobs": []any{}, "scratch": []any{}}},
@@ -335,7 +339,7 @@ func TestPostgresOperatorSharedRebuild(t *testing.T) {
 					return err
 				}
 				saved := map[string]any{"kind": "durable-rebuild", "sourceEpoch": 3, "expectedSystemConfigCommit": strings.Repeat("c", 40), "workspaceCommits": map[string]any{}, "savedAt": at, "targetPreflight": map[string]any{"targetPodUid": f.pods[1].UID, "configRevision": strings.Repeat("c", 40), "skippedSettings": []any{}}, "sharedSourceExclusionStarted": map[string]any{"podUid": f.pods[0].UID, "excludedAgentIds": []any{"octogee-" + slug + "-coach"}}, "sharedSourceExclusionConfirmed": map[string]any{"podUid": f.pods[0].UID, "excludedAgentIds": []any{"octogee-" + slug + "-coach"}}, "targetSchedulerMigrationId": r.mig + "-declarations"}
-				dispatch := map[string]any{"uid": uid, "slug": slug, "gatewayId": f.to, "fromGatewayId": f.from, "assignmentEpoch": 4, "operationId": opID, "claimStartedAt": *armed.StartedAt, "attemptId": opID + "-1", "dispatchClaimStartedAt": *armed.StartedAt, "phase": "dispatched", "dispatchedAt": at, "targetRelease": armed.Input["targetRelease"], "expectedSystemConfigCommit": strings.Repeat("c", 40), "workspaceCommits": map[string]any{}, "freshRuntimeStores": true, "rebuildActivationScope": activationScope(u), "plannedSharedRestore": armed.Input["plannedSharedRestore"], "sharedSourceExclusion": saved["sharedSourceExclusionConfirmed"], "freshRuntimeStoreReceipt": map[string]any{"roster": []any{"octogee-" + slug + "-coach"}}}
+				dispatch := map[string]any{"uid": uid, "slug": slug, "gatewayId": f.to, "fromGatewayId": f.from, "assignmentEpoch": 4, "operationId": opID, "claimStartedAt": *armed.StartedAt, "attemptId": opID + "-1", "dispatchClaimStartedAt": *armed.StartedAt, "phase": "dispatched", "dispatchedAt": at, "targetRelease": armed.Input["targetRelease"], "expectedSystemConfigCommit": strings.Repeat("c", 40), "workspaceCommits": map[string]any{}, "freshRuntimeStores": true, "rebuildActivationScope": activationScope(freshUser), "plannedSharedRestore": armed.Input["plannedSharedRestore"], "sharedSourceExclusion": saved["sharedSourceExclusionConfirmed"], "freshRuntimeStoreReceipt": map[string]any{"roster": []any{"octogee-" + slug + "-coach"}}}
 				fence := maps.Clone(dispatch)
 				delete(fence, "freshRuntimeStoreReceipt")
 				if err := tx.Users.SetFence(ctx, uid, "restoreFence", fence, "absent"); err != nil {
@@ -369,12 +373,12 @@ func TestPostgresOperatorSharedRebuild(t *testing.T) {
 			if after.ActivationLease["status"] != "requested" || after.ActivationLease["sourceGatewayId"] != f.to || number(after.ActivationLease["sourceAssignmentEpoch"]) != 4 {
 				t.Fatalf("expected requested lease rebound to %s epoch 4 after promote, got %#v", f.to, after.ActivationLease)
 			}
-			// Clean up assignment/user fence so next subtest starts cleanly on the same gateways.
+			// Clean up user gateway mirror before deleting assignment so trigger check passes.
 			check(f.db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.cleanup-op-rebuild"}, func(tx *platformstate.Store) error {
-				if err := tx.Gateways.DeleteAssignment(ctx, f.to, uid, nil); err != nil {
+				if err := tx.Users.SetGatewayMirror(ctx, uid, nil, nil); err != nil {
 					return err
 				}
-				return tx.Users.SetGatewayMirror(ctx, uid, nil, nil)
+				return tx.Gateways.DeleteAssignment(ctx, f.to, uid, nil)
 			}))
 		})
 	}
