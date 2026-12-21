@@ -3,6 +3,7 @@ package migration
 import (
 	"context"
 	"errors"
+	"maps"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
@@ -64,8 +65,9 @@ func CheckRollbackStoreHandoff(in HandoffRequest, s CutoverState, now int64) ([]
 	if a.State != "quiescing" || a.Slug != in.Slug || a.Epoch != in.Epoch || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != in.OperationID || s.TargetAssignment != nil {
 		return nil, errors.New("assignment custody changed")
 	}
+	failedSourceAllowed := s.Source.DesiredStatus == "draining" || (s.Source.DesiredStatus == "running" && op.Origin != nil && *op.Origin == "operator" && op.Input["source"] == nil)
 	ownerOK := validMoveOwner(in, s.Source, s.Target, u, op, s.retirement) ||
-		s.confirmedFailedDrain && in.BuilderLease == "" && in.ReturnLease == "" && s.Source.DesiredStatus == "draining" && u.ActivationLease["status"] == "failed"
+		s.confirmedFailedDrain && in.BuilderLease == "" && in.ReturnLease == "" && failedSourceAllowed && u.ActivationLease["status"] == "failed"
 	if u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From || u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || !ownerOK {
 		return nil, errors.New("user migration ownership changed")
 	}
@@ -105,8 +107,9 @@ func planHandoff(in HandoffRequest, s CutoverState, now int64) (platformstate.Ga
 	if a.State != "quiescing" || a.Slug != in.Slug || a.Epoch != in.Epoch || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != in.OperationID || s.TargetAssignment != nil {
 		return empty, nil, errors.New("assignment custody changed")
 	}
+	failedSourceAllowed := s.Source.DesiredStatus == "draining" || (s.Source.DesiredStatus == "running" && op.Origin != nil && *op.Origin == "operator" && op.Input["source"] == nil)
 	ownerOK := validMoveOwner(in, s.Source, s.Target, u, op, s.retirement) ||
-		s.confirmedFailedDrain && in.BuilderLease == "" && in.ReturnLease == "" && s.Source.DesiredStatus == "draining" && u.ActivationLease["status"] == "failed"
+		s.confirmedFailedDrain && in.BuilderLease == "" && in.ReturnLease == "" && failedSourceAllowed && u.ActivationLease["status"] == "failed"
 	if u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From || u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || !ownerOK {
 		return empty, nil, errors.New("user migration ownership changed")
 	}
@@ -294,6 +297,13 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 		if err := tx.Users.SetFence(ctx, in.UID, "migration", platformstate.Clear, user.Fences.Migration); err != nil {
 			return err
 		}
+		if in.BuilderLease == "" && in.ReturnLease == "" {
+			if nextLease, leaseFence, ok := ReboundRequestedLease(user, in.From, in.To, prior.Epoch, next.Epoch); ok {
+				if err := tx.Users.SetActivationLease(ctx, in.UID, nextLease, leaseFence); err != nil {
+					return err
+				}
+			}
+		}
 		if err := tx.Gateways.CreateAssignment(ctx, next); err != nil {
 			return err
 		}
@@ -307,4 +317,45 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 		}
 		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"cutoverCommittedAt": now, "lastProgressAt": now}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
 	})
+}
+
+func jsonNonNegativeInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		if n >= 0 && n <= 9007199254740991 && float64(int64(n)) == n {
+			return int64(n), true
+		}
+	case int64:
+		if n >= 0 && n <= 9007199254740991 {
+			return n, true
+		}
+	case int:
+		if n >= 0 && int64(n) <= 9007199254740991 {
+			return int64(n), true
+		}
+	}
+	return 0, false
+}
+
+// ReboundRequestedLease advances sourceGatewayId and sourceAssignmentEpoch on a
+// pending Builder wake request when a Shared-to-Shared cutover moves the owner.
+func ReboundRequestedLease(u platformstate.PlatformUserRecord, from, to string, priorEpoch, nextEpoch int) (map[string]any, platformstate.ActivationLeaseFence, bool) {
+	l := u.ActivationLease
+	if l["status"] != "requested" || l["targetGatewayId"] != nil || l["sourceGatewayId"] != from {
+		return nil, platformstate.ActivationLeaseFence{}, false
+	}
+	epoch, ok := jsonNonNegativeInt64(l["sourceAssignmentEpoch"])
+	if !ok || epoch != int64(priorEpoch) {
+		return nil, platformstate.ActivationLeaseFence{}, false
+	}
+	leaseID := retirementText(l, "leaseId")
+	gen, genOK := jsonNonNegativeInt64(l["generation"])
+	if leaseID == "" || !genOK || gen < 1 || gen > int64(^uint32(0)>>1) {
+		return nil, platformstate.ActivationLeaseFence{}, false
+	}
+	g := int(gen)
+	next := maps.Clone(l)
+	next["sourceGatewayId"] = to
+	next["sourceAssignmentEpoch"] = nextEpoch
+	return next, platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &leaseID, HasGeneration: true, Generation: &g, Statuses: []string{"requested"}}, true
 }

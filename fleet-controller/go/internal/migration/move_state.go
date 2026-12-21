@@ -299,6 +299,29 @@ func sharedLeaseAvailable(l platformstate.UserActivationLease) bool {
 	return len(l) == 0 || l["status"] == "parked" && l["pendingDemand"] == nil
 }
 
+func requestedLeaseReady(l platformstate.UserActivationLease, from string, epoch int) bool {
+	if l["status"] != "requested" || l["targetGatewayId"] != nil {
+		return false
+	}
+	if src, ok := l["sourceGatewayId"]; ok && src != nil && src != from {
+		return false
+	}
+	if raw, ok := l["sourceAssignmentEpoch"]; ok && raw != nil {
+		e, valid := jsonNonNegativeInt64(raw)
+		if !valid || e != int64(epoch) {
+			return false
+		}
+	}
+	return true
+}
+
+// SharedLeaseAllowsSharedMove reports whether a user's activation lease permits
+// a Shared-to-Shared move before cutover (excluding failed leases, which require
+// ConfirmedFailedDrain).
+func SharedLeaseAllowsSharedMove(l platformstate.UserActivationLease, from string, epoch int) bool {
+	return sharedLeaseAvailable(l) || requestedLeaseReady(l, from, epoch)
+}
+
 // An omitted pin selects the first cell, just as it does during assignment
 // and gateway credential provisioning.
 func sameShard(a, b *string) bool {
@@ -480,7 +503,7 @@ func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot,
 		return false
 	}
 	if in.BuilderLease == "" {
-		return target.GatewayClass == "shared" && (op.CutoverCommittedAt != nil || sharedLeaseAvailable(l) || l["status"] == "requested")
+		return target.GatewayClass == "shared" && (op.CutoverCommittedAt != nil || SharedLeaseAllowsSharedMove(l, in.From, in.Epoch))
 	}
 	a := target.Allocation
 	if a == nil || a.LeaseID != in.BuilderLease || !u.Admitted {

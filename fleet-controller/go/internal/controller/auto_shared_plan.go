@@ -38,6 +38,24 @@ func automaticSharedPolicy(s migration.MoveState) bool {
 	return s.Source.GatewayClass == "shared" && s.Target.GatewayClass == "shared" && s.Assignment.State == "serving" && op.ID == expected && s.User.OpenClaw.ManagedBy != "operator" && (s.User.Fences.Migration == nil || s.QueuedRetry)
 }
 
+func operatorSharedMovePolicy(s migration.MoveState) bool {
+	op := s.Operation
+	if op.Status != "pending" || op.Kind != "migrate-user" || value(op.Origin) != "operator" ||
+		value(op.CreatedBy) == "" || op.Input["source"] != nil ||
+		op.Input["builderLease"] != nil || op.Input["returnLease"] != nil ||
+		op.Input["durableRecovery"] != nil || op.Input["durableRebuild"] != nil ||
+		op.Input["sharedRebuildRetryOf"] != nil || op.Input["sharedRebuildRetryAuditId"] != nil ||
+		len(op.Progress) != 0 || op.CompletedAt != nil {
+		return false
+	}
+	return s.Source.GatewayClass == "shared" && s.Target.GatewayClass == "shared" &&
+		s.Assignment.State == "serving" && s.User.Fences.Migration == nil
+}
+
+func sharedRebuildPlanPolicy(s migration.MoveState) bool {
+	return automaticSharedPolicy(s) || operatorSharedMovePolicy(s)
+}
+
 func sharedWriterProof(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, pod surge.SurgePod, now int64) (sharedReleaseProof, error) {
 	var out sharedReleaseProof
 	rt, err := tx.FleetRegistry.Get(ctx, root.GatewayID)
@@ -110,7 +128,7 @@ func sharedPlanProof(ctx context.Context, tx *platformstate.Store, s migration.M
 	if err != nil {
 		return pair, err
 	}
-	if !automaticSharedPolicy(current) || current.Operation.Input["sharedSourceRepairId"] != nil || src.UID == dst.UID || !reflect.DeepEqual(current.Request, s.Request) || current.Assignment.Revision != s.Assignment.Revision || current.Source.Revision != s.Source.Revision || current.Target.Revision != s.Target.Revision {
+	if !sharedRebuildPlanPolicy(current) || current.Operation.Input["sharedSourceRepairId"] != nil || src.UID == dst.UID || !reflect.DeepEqual(current.Request, s.Request) || current.Assignment.Revision != s.Assignment.Revision || current.Source.Revision != s.Source.Revision || current.Target.Revision != s.Target.Revision {
 		return pair, errSharedSelection
 	}
 	if current.Operation.Input["sharedRebuildRetryOf"] != nil {

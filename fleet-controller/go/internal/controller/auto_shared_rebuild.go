@@ -260,13 +260,24 @@ func (r *rebuildRun) automaticGuest(ctx context.Context, tx *platformstate.Store
 	}
 	return nil
 }
+func isOperatorSharedRebuildOp(op platformstate.OperationRecord) bool {
+	return op.Kind == "migrate-user" && value(op.Origin) == "operator" && value(op.CreatedBy) != "" &&
+		op.Input["source"] == nil && op.Input["builderLease"] == nil && op.Input["returnLease"] == nil &&
+		op.Input["durableRecovery"] == nil && op.Input["sharedRebuildRetryOf"] == nil && op.Input["sharedRebuildRetryAuditId"] == nil
+}
+
 func (r *rebuildRun) loadAutomatic(ctx context.Context, tx *platformstate.Store, op *platformstate.OperationRecord) error {
-	if op == nil || op.Kind != "migrate-user" || op.Status != "running" || op.StartedAt == nil || *op.StartedAt != r.claim || r.claim <= 0 || op.CancellationRequestedAt != nil || value(op.Origin) != "automatic" || op.Output["sharedRebuildVersion"] != "1" || op.Output["phase"] != r.phase || r.epoch < 0 || r.epoch >= 9007199254740991 || r.to == r.from {
+	if op == nil {
+		return errRebuildOwner
+	}
+	operatorShared := isOperatorSharedRebuildOp(*op)
+	if op.Kind != "migrate-user" || op.Status != "running" || op.StartedAt == nil || *op.StartedAt != r.claim || r.claim <= 0 || op.CancellationRequestedAt != nil || (value(op.Origin) != "automatic" && !operatorShared) || op.Output["sharedRebuildVersion"] != "1" || op.Output["phase"] != r.phase || r.epoch < 0 || r.epoch >= 9007199254740991 || r.to == r.from {
 		return errRebuildOwner
 	}
 	i := op.Input
 	plan := nestedMap(i, "plannedSharedRestore")
-	if i["source"] != "continuous-placement-policy" || i["durableRebuild"] != true || i["uid"] != r.uid || i["userSlug"] != r.slug || i["fromGatewayId"] != r.from || i["toGatewayId"] != r.to || number(i["expectedSourceEpoch"]) != int64(r.epoch) || i["sourcePodUid"] != r.sourcePodUID || r.sourcePodUID == "" || plan["targetPodUid"] == r.sourcePodUID || i["sourceInstanceId"] != nil || i["targetInstanceId"] != nil {
+	sourceOK := (value(op.Origin) == "automatic" && i["source"] == "continuous-placement-policy") || operatorShared
+	if !sourceOK || i["durableRebuild"] != true || i["uid"] != r.uid || i["userSlug"] != r.slug || i["fromGatewayId"] != r.from || i["toGatewayId"] != r.to || number(i["expectedSourceEpoch"]) != int64(r.epoch) || i["sourcePodUid"] != r.sourcePodUID || r.sourcePodUID == "" || plan["targetPodUid"] == r.sourcePodUID || i["sourceInstanceId"] != nil || i["targetInstanceId"] != nil {
 		return errRebuildOwner
 	}
 	committed := op.CutoverCommittedAt != nil
@@ -294,7 +305,7 @@ func (r *rebuildRun) loadAutomatic(ctx context.Context, tx *platformstate.Store,
 	if err != nil {
 		return err
 	}
-	if u == nil || value(u.Slug) != r.slug || u.Gateway == nil || u.OpenClaw.Status != "complete" || u.OpenClaw.ManagedBy == "operator" || !adminapi.AccountAllowsInteractiveAccess(u) || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() {
+	if u == nil || value(u.Slug) != r.slug || u.Gateway == nil || u.OpenClaw.Status != "complete" || (!operatorShared && u.OpenClaw.ManagedBy == "operator") || !adminapi.AccountAllowsInteractiveAccess(u) || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() {
 		return errRebuildOwner
 	}
 	r.u = u
@@ -353,6 +364,8 @@ func (r *rebuildRun) loadAutomatic(ctx context.Context, tx *platformstate.Store,
 			if !ok {
 				return errRebuildOwner
 			}
+		} else if !migration.SharedLeaseAllowsSharedMove(u.ActivationLease, r.from, r.epoch) {
+			return errRebuildOwner
 		}
 		if dispatch == nil {
 			if r.next != nil || u.Fences.RestoreFence != nil {

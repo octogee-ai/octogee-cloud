@@ -287,7 +287,8 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 		return nil
 	}
 	if incoming != nil && id == incoming.Request.To && pod.Ready {
-		if automaticSharedPolicy(*incoming) && (h.BoundImportPins() || hasMigrating && h.BoundReady()) {
+		if automaticSharedPolicy(*incoming) && (h.BoundImportPins() || hasMigrating && h.BoundReady()) ||
+			operatorSharedMovePolicy(*incoming) && h.BoundImportPins() {
 			return d.checkCompletedImports(ctx, id, pod.UID, rows, h.MigratingIn, incoming.Request.UID, incoming.Request.From)
 		}
 		if h.BoundImportPins() && incoming.Operation.Status == "pending" && incoming.Request.ReturnLease != "" && incoming.Source.GatewayClass == "isolated" && incoming.Target.GatewayClass == "shared" {
@@ -580,7 +581,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			if repaired {
 				return err
 			}
-			if !automaticSharedPolicy(initial) || (!errors.Is(err, migration.ErrRuntimeDifferent) && !errors.Is(err, migration.ErrRuntimeBudget)) {
+			if !sharedRebuildPlanPolicy(initial) || (!errors.Is(err, migration.ErrRuntimeDifferent) && !errors.Is(err, migration.ErrRuntimeBudget)) {
 				return err
 			}
 			return d.armSharedPlan(ctx, initial, src, dst, func() error {

@@ -10,23 +10,33 @@ import (
 )
 
 // ConfirmedSupersededActivation applies only to automatic Shared drains. A legacy
-// failed lease can survive a later successful Shared placement. Preserve the
-// original lease and journal, and require both a newer assignment and proof
-// that the isolated target is gone. Call inside the current move transaction.
+// failed lease can survive either a later successful Shared placement (superseded)
+// or a pre-cutover rolled-back activation on the current Shared assignment.
+// Preserve the original lease and journal, and require proof that the isolated
+// target is gone or retired. Call inside the current move transaction.
 //
 // Require a day of journal retention for queueing, retries and transfer.
 // admittedAt is Fleet's admission timestamp in Unix milliseconds. Rechecks
 // use this drain's original createdAt so the minimum never slides forward.
 func ConfirmedSupersededActivation(ctx context.Context, tx *platformstate.Store, u platformstate.PlatformUserRecord, a platformstate.GatewayAssignment, admittedAt int64) (bool, error) {
+	return confirmedFailedActivation(ctx, tx, u, a, admittedAt, false)
+}
+
+func confirmedFailedActivation(ctx context.Context, tx *platformstate.Store, u platformstate.PlatformUserRecord, a platformstate.GatewayAssignment, admittedAt int64, allowOperator bool) (bool, error) {
 	l := u.ActivationLease
 	target, source := retirementText(l, "targetGatewayId"), retirementText(l, "sourceGatewayId")
 	gen, failed := retirementTime(l, "generation"), retirementTime(l, "failedAt")
 	epoch, ok := l["sourceAssignmentEpoch"].(float64)
 	if l["status"] != "failed" || l["pendingDemand"] != nil || l["activeAt"] != nil || l["returnOperationId"] != nil || l["returnRequestedAt"] != nil ||
-		!u.Admitted || u.OpenClaw.ManagedBy == "operator" || u.Fences.PendingNativeSchedulerRetirement != nil ||
+		!u.Admitted || (!allowOperator && u.OpenClaw.ManagedBy == "operator") || u.Fences.PendingNativeSchedulerRetirement != nil ||
 		u.UID != a.UID || u.Slug == nil || *u.Slug != a.Slug || u.Gateway == nil || u.Gateway.GatewayID != a.GatewayID ||
 		!strings.HasPrefix(source, "shared-") || target == "" || strings.HasPrefix(target, "shared-") || retirementText(l, "leaseId") == "" ||
-		!ok || epoch < 0 || epoch >= float64(a.Epoch) || float64(int(epoch)) != epoch || failed == 0 || failed >= a.CreatedAt || gen == 0 {
+		!ok || epoch < 0 || float64(int(epoch)) != epoch || failed == 0 || gen == 0 {
+		return false, nil
+	}
+	superseded := epoch < float64(a.Epoch) && failed < a.CreatedAt
+	preCutoverRollback := epoch == float64(a.Epoch) && source == a.GatewayID && failed >= a.CreatedAt && failed <= admittedAt
+	if !superseded && !preCutoverRollback {
 		return false, nil
 	}
 	id := fmt.Sprintf("builder-activate-%s-g%d", target, gen)
@@ -49,7 +59,7 @@ func ConfirmedSupersededActivation(ctx context.Context, tx *platformstate.Store,
 		return false, nil
 	}
 	root, err := tx.Gateways.GetRoot(ctx, target)
-	if err != nil || root != nil {
+	if err != nil || (root != nil && root.DesiredStatus != "retired") {
 		return false, err
 	}
 	rt, err := tx.FleetRegistry.Get(ctx, target)
@@ -68,13 +78,24 @@ func ConfirmedSupersededActivation(ctx context.Context, tx *platformstate.Store,
 	return true, nil
 }
 
-// ConfirmedFailedDrain binds the failed activation proof to a live automatic Shared drain.
+// ConfirmedFailedDrain binds the failed activation proof to a live automatic
+// Shared drain or an operator-initiated Shared-to-Shared move.
 func ConfirmedFailedDrain(ctx context.Context, tx *platformstate.Store, src, dst platformstate.GatewayRoot, u platformstate.PlatformUserRecord, a platformstate.GatewayAssignment, op platformstate.OperationRecord) (bool, error) {
-	if src.GatewayClass != "shared" || dst.GatewayClass != "shared" || src.DesiredStatus != "draining" || dst.DesiredStatus != "running" ||
+	if src.GatewayClass != "shared" || dst.GatewayClass != "shared" || dst.DesiredStatus != "running" ||
 		a.GatewayID != src.GatewayID || op.Input["fromGatewayId"] != src.GatewayID || op.Input["toGatewayId"] != dst.GatewayID ||
-		op.Input["builderLease"] != nil || op.Input["returnLease"] != nil ||
-		op.Origin == nil || *op.Origin != "automatic" || op.CreatedBy == nil || *op.CreatedBy != "glm-controller-placement-policy" || op.Input["source"] != "continuous-placement-policy" {
+		op.Input["builderLease"] != nil || op.Input["returnLease"] != nil {
 		return false, nil
 	}
-	return ConfirmedSupersededActivation(ctx, tx, u, a, op.CreatedAt)
+	automatic := src.DesiredStatus == "draining" &&
+		op.Origin != nil && *op.Origin == "automatic" &&
+		op.CreatedBy != nil && *op.CreatedBy == "glm-controller-placement-policy" &&
+		op.Input["source"] == "continuous-placement-policy"
+	operator := (src.DesiredStatus == "draining" || src.DesiredStatus == "running") &&
+		op.Origin != nil && *op.Origin == "operator" &&
+		op.CreatedBy != nil && *op.CreatedBy != "" &&
+		op.Input["source"] == nil
+	if !automatic && !operator {
+		return false, nil
+	}
+	return confirmedFailedActivation(ctx, tx, u, a, op.CreatedAt, operator)
 }

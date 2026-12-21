@@ -20,7 +20,7 @@ type pendingRelease struct {
 type pendingReleases map[string]pendingRelease
 
 func sharedRebuildUses(op platformstate.OperationRecord, id string) bool {
-	return op.Kind == "migrate-user" && (op.Status == "running" || op.Status == "pending") && op.Input["source"] == "continuous-placement-policy" && op.Input["plannedSharedRestore"] != nil && op.Input["durableRebuild"] == true && slices.Contains(resources(op), "g:"+id)
+	return op.Kind == "migrate-user" && (op.Status == "running" || op.Status == "pending") && (op.Input["source"] == "continuous-placement-policy" || isOperatorSharedRebuildOp(op)) && op.Input["plannedSharedRestore"] != nil && op.Input["durableRebuild"] == true && slices.Contains(resources(op), "g:"+id)
 }
 
 func (d *deploymentReconciler) checkMoveWrite(ctx context.Context, id string, replacesPod bool) error {
