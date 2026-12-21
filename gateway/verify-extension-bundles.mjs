@@ -71,15 +71,19 @@ function writePluginSdkStub(root, imports) {
   }
 }
 
+function matchesWildcardPattern(pattern, subpath) {
+  const starIndex = pattern.indexOf("*");
+  if (starIndex === -1 || pattern.indexOf("*", starIndex + 1) !== -1) return false;
+  const prefix = pattern.slice(0, starIndex);
+  const suffix = pattern.slice(starIndex + 1);
+  return subpath.length > prefix.length + suffix.length && subpath.startsWith(prefix) && subpath.endsWith(suffix);
+}
+
 function isExportedPluginSdkSubpath(exportsMap, specifier) {
   if (!exportsMap || typeof exportsMap !== "object") return false;
   const subpath = `./${specifier.slice("openclaw/".length)}`;
   if (Object.prototype.hasOwnProperty.call(exportsMap, subpath)) return true;
-  return Object.keys(exportsMap).some((pattern) => {
-    if (!pattern.includes("*")) return false;
-    const escaped = pattern.replace(/[.+?^${}()|[\]\\]/gu, "\\$&").replaceAll("*", ".+");
-    return new RegExp(`^${escaped}$`, "u").test(subpath);
-  });
+  return Object.keys(exportsMap).some((pattern) => matchesWildcardPattern(pattern, subpath));
 }
 
 function isAotRuntimeRoot(openclawRoot) {
@@ -93,33 +97,38 @@ function isAotRuntimeRoot(openclawRoot) {
   }
 }
 
+function stageOpenClawRoot(root, openclawRoot, sdkImports) {
+  if (!openclawRoot) {
+    writePluginSdkStub(root, sdkImports);
+    return null;
+  }
+  const resolvedRoot = path.resolve(openclawRoot);
+  const hasNodeSdkOnDisk =
+    existsSync(path.join(resolvedRoot, "dist", "plugin-sdk", "plugin-entry.js")) ||
+    existsSync(path.join(resolvedRoot, "dist", "plugin-sdk", "core.js"));
+  if (hasNodeSdkOnDisk || !isAotRuntimeRoot(resolvedRoot)) {
+    mkdirSync(path.join(root, "node_modules"));
+    symlinkSync(resolvedRoot, path.join(root, "node_modules", "openclaw"), "dir");
+    return null;
+  }
+  const pkgPath = path.join(resolvedRoot, "package.json");
+  if (!existsSync(pkgPath)) return `AOT runtime root is missing package.json: ${pkgPath}`;
+  const exportsMap = JSON.parse(readFileSync(pkgPath, "utf8")).exports;
+  for (const specifier of sdkImports.keys()) {
+    if (!isExportedPluginSdkSubpath(exportsMap, specifier)) {
+      return `OpenClaw package.json does not export ${specifier}`;
+    }
+  }
+  writePluginSdkStub(root, sdkImports);
+  return null;
+}
+
 function loadBundle(dir, openclawRoot) {
   const root = mkdtempSync(path.join(os.tmpdir(), `${path.basename(dir)}-load-`));
   try {
     const source = readFileSync(path.join(dir, "index.js"), "utf8");
-    const sdkImports = pluginSdkImports(source);
-    if (openclawRoot) {
-      const resolvedRoot = path.resolve(openclawRoot);
-      const hasNodeSdkOnDisk =
-        existsSync(path.join(resolvedRoot, "dist", "plugin-sdk", "plugin-entry.js")) ||
-        existsSync(path.join(resolvedRoot, "dist", "plugin-sdk", "core.js"));
-      if (!hasNodeSdkOnDisk && isAotRuntimeRoot(resolvedRoot)) {
-        const pkgPath = path.join(resolvedRoot, "package.json");
-        if (!existsSync(pkgPath)) return `AOT runtime root is missing package.json: ${pkgPath}`;
-        const exportsMap = JSON.parse(readFileSync(pkgPath, "utf8")).exports;
-        for (const specifier of sdkImports.keys()) {
-          if (!isExportedPluginSdkSubpath(exportsMap, specifier)) {
-            return `OpenClaw package.json does not export ${specifier}`;
-          }
-        }
-        writePluginSdkStub(root, sdkImports);
-      } else {
-        mkdirSync(path.join(root, "node_modules"));
-        symlinkSync(resolvedRoot, path.join(root, "node_modules", "openclaw"), "dir");
-      }
-    } else {
-      writePluginSdkStub(root, sdkImports);
-    }
+    const stageError = stageOpenClawRoot(root, openclawRoot, pluginSdkImports(source));
+    if (stageError) return stageError;
     const entry = path.join(root, "index.mjs");
     copyFileSync(path.join(dir, "index.js"), entry);
     const probe =
