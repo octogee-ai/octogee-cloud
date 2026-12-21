@@ -2,6 +2,7 @@ package provisioner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -484,6 +485,15 @@ func waitAppliedConfig(ctx context.Context, rpc GatewayRPCClient, followLatest b
 	return ConfigGetResult{}, errors.Join(errUnconfirmed, ctx.Err())
 }
 
+func otherUsersAuthProfile(owner DegradedSecretOwner, slug string) bool {
+	var id []string
+	if owner.OwnerKind != "account" || json.Unmarshal([]byte(owner.OwnerID), &id) != nil || len(id) != 2 {
+		return false
+	}
+	agent := identity.ParseAgentID(filepath.Base(filepath.Dir(filepath.Dir(id[0]))))
+	return agent.Kind != identity.AgentKindUnknown && agent.Username != slug
+}
+
 func (d *sharedDelivery) verifyProjection(ctx context.Context, projection *sourcetransferstage.SharedProjection) (result error) {
 	m := d.m
 	phase := "verify-revision"
@@ -499,8 +509,19 @@ func (d *sharedDelivery) verifyProjection(ctx context.Context, projection *sourc
 	} else {
 		phase = "verify-reload"
 		reload, reloadErr := m.RPC.SecretsReload(ctx)
-		if reloadErr != nil || !reload.OK || reload.WarningCount > 0 {
+		if reloadErr != nil || !reload.OK {
 			return errUnconfirmed
+		}
+		if reload.WarningCount > 0 {
+			if d.builder != nil {
+				return errUnconfirmed
+			}
+			owners, statusErr := m.RPC.DegradedSecretsStatus(ctx)
+			if statusErr != nil || slices.ContainsFunc(owners, func(owner DegradedSecretOwner) bool {
+				return !otherUsersAuthProfile(owner, d.scope.slug)
+			}) {
+				return errUnconfirmed
+			}
 		}
 		phase = "verify-revision"
 		cfg, err = m.RPC.ConfigGet(ctx)
