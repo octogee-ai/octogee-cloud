@@ -23,7 +23,7 @@
     "@streamparser/json": "0.0.26",
     "google-auth-library": "^11.0.2",
     "picocolors": "1.1.1",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "ws": "^8.23.1",
     "yaml": "^2.9.1"
   },
