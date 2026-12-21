@@ -1660,23 +1660,49 @@ func TestWriteBundleUserClaimRemovesPrelaunchAnchorsOnGatewayMove(t *testing.T) 
 	realOpenClaw := filepath.Join(tmpDir, ".openclaw")
 	realRoot := filepath.Join(realOpenClaw, ".octogee-prelaunch-anchors")
 	realHeldKeep := filepath.Join(realRoot, "held-keep01")
+	realHeldKeep2 := filepath.Join(realRoot, "held-12345")
 	realHeldDrop := filepath.Join(realRoot, "held-drop01")
+	realHeldBadName := filepath.Join(realRoot, "held-notnumeric1")
 	for _, d := range []string{
 		filepath.Join(realOpenClaw, "agents", "octogee-bob-coach", "agent"),
 		filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-app-coach", "agent"),
+		filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-symlink-coach", "agent"),
+		filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-fileagent-coach"),
 		realHeldKeep,
+		realHeldKeep2,
 		realHeldDrop,
+		realHeldBadName,
 	} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	realKeepFile := filepath.Join(realHeldKeep, "octogee-bob-coach.sqlite")
+	realKeepFile2 := filepath.Join(realHeldKeep2, "octogee-bob-coach.sqlite")
+	realSymAnchor := filepath.Join(realHeldKeep, "octogee-bob-proj-symlink-coach.sqlite")
+	realFileDirAnchor := filepath.Join(realHeldDrop, "octogee-bob-proj-filedir-coach.sqlite")
+	realFileAgentAnchor := filepath.Join(realHeldKeep, "octogee-bob-proj-fileagent-coach.sqlite")
+	realBadNameAnchor := filepath.Join(realHeldBadName, "octogee-bob-coach.sqlite")
 	realLiveDB := filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-app-coach", "agent", "openclaw-agent.sqlite")
 	realDropFile := filepath.Join(realHeldDrop, "octogee-bob-proj-app-coach.sqlite")
 	realSymLink := filepath.Join(realRoot, "held-symlink")
 	realJunk := filepath.Join(realRoot, "junk")
-	for f, b := range map[string]string{realKeepFile: "keep", realLiveDB: "live", realDropFile: "drop", realJunk: "junk"} {
+	// Regular file at agents/<id> and at agents/<id>/agent (must NOT fail with ENOTDIR).
+	realFileDir := filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-filedir-coach")
+	realFileAgent := filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-fileagent-coach", "agent")
+	for f, b := range map[string]string{
+		realKeepFile:        "keep-1",
+		realKeepFile2:       "keep-2",
+		realSymAnchor:       "keep-symlink-live",
+		realFileDirAnchor:   "drop-file-dir",
+		realFileAgentAnchor: "drop-file-agent",
+		realBadNameAnchor:   "drop-bad-name",
+		realLiveDB:          "live",
+		realDropFile:        "drop",
+		realJunk:            "junk",
+		realFileDir:         "not-a-dir",
+		realFileAgent:       "not-a-dir",
+	} {
 		if err := os.WriteFile(f, []byte(b), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -1684,19 +1710,30 @@ func TestWriteBundleUserClaimRemovesPrelaunchAnchorsOnGatewayMove(t *testing.T) 
 	if err := os.Symlink(realLiveDB, realSymLink); err != nil {
 		t.Fatal(err)
 	}
+	// Symlink at openclaw-agent.sqlite must NOT count as a live regular DB, so held anchor is preserved.
+	if err := os.Symlink(realLiveDB, filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-symlink-coach", "agent", "openclaw-agent.sqlite")); err != nil {
+		t.Fatal(err)
+	}
 	realFs := osAgentFs{}
 	if err := prunePrelaunchAnchorsOnGatewayMove(realFs, realOpenClaw); err != nil {
 		t.Fatalf("prunePrelaunchAnchorsOnGatewayMove(real) = %v", err)
 	}
-	if _, err := os.Stat(realKeepFile); err != nil {
-		t.Fatalf("expected %s preserved on real fs, stat err = %v", realKeepFile, err)
+	for _, kept := range []string{realKeepFile, realKeepFile2, realSymAnchor, realFileAgentAnchor} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s preserved on real fs, stat err = %v", kept, err)
+		}
 	}
-	for _, gone := range []string{realDropFile, realHeldDrop, realSymLink, realJunk} {
+	for _, gone := range []string{realDropFile, realFileDirAnchor, realHeldDrop, realBadNameAnchor, realHeldBadName, realSymLink, realJunk} {
 		if _, err := os.Lstat(gone); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected %s removed on real fs, lstat err = %v", gone, err)
 		}
 	}
 	if _, err := os.Stat(realLiveDB); err != nil {
 		t.Fatalf("expected live db %s untouched, stat err = %v", realLiveDB, err)
+	}
+
+	// Missing .octogee-prelaunch-anchors on gateway move returns nil cleanly.
+	if err := prunePrelaunchAnchorsOnGatewayMove(realFs, filepath.Join(t.TempDir(), ".openclaw")); err != nil {
+		t.Fatalf("prunePrelaunchAnchorsOnGatewayMove(missing) = %v", err)
 	}
 }

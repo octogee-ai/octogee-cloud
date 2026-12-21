@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -770,6 +771,8 @@ func WriteBundleUserClaim(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) err
 	return deps.Fs.Chown(file, AgentUID, AgentGID)
 }
 
+var prelaunchArchiveDirRe = regexp.MustCompile(`^held-([a-zA-Z0-9]{6}|[0-9]{1,10})$`)
+
 func prunePrelaunchAnchorsOnGatewayMove(afs AgentFs, openclawDir string) error {
 	base := openclawDir + "/.octogee-prelaunch-anchors"
 	baseInfo, err := afs.Lstat(base)
@@ -782,6 +785,12 @@ func prunePrelaunchAnchorsOnGatewayMove(afs AgentFs, openclawDir string) error {
 	if !baseInfo.IsDir() || baseInfo.Mode()&os.ModeSymlink != 0 {
 		return afs.RemoveAll(base)
 	}
+	agentsRoot := openclawDir + "/agents"
+	agentsInfo, err := afs.Lstat(agentsRoot)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	agentsDirValid := err == nil && agentsInfo.IsDir() && agentsInfo.Mode()&os.ModeSymlink == 0
 	entries, err := afs.ReadDir(base)
 	if err != nil {
 		return err
@@ -795,7 +804,7 @@ func prunePrelaunchAnchorsOnGatewayMove(afs AgentFs, openclawDir string) error {
 			}
 			return err
 		}
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !strings.HasPrefix(entry, "held-") {
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !prelaunchArchiveDirRe.MatchString(entry) {
 			if err := afs.RemoveAll(entryPath); err != nil {
 				return err
 			}
@@ -827,18 +836,31 @@ func prunePrelaunchAnchorsOnGatewayMove(afs AgentFs, openclawDir string) error {
 				}
 				continue
 			}
-			agentDir := openclawDir + "/agents/" + agentID
-			agentInfo, err := afs.Lstat(agentDir)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
+			agentExists := false
+			liveExists := false
+			if agentsDirValid {
+				agentDir := agentsRoot + "/" + agentID
+				agentInfo, err := afs.Lstat(agentDir)
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				agentExists = err == nil && agentInfo.IsDir() && agentInfo.Mode()&os.ModeSymlink == 0
+				if agentExists {
+					agentSubDir := agentDir + "/agent"
+					subInfo, err := afs.Lstat(agentSubDir)
+					if err != nil && !errors.Is(err, os.ErrNotExist) {
+						return err
+					}
+					if err == nil && subInfo.IsDir() && subInfo.Mode()&os.ModeSymlink == 0 {
+						livePath := agentSubDir + "/openclaw-agent.sqlite"
+						liveInfo, err := afs.Lstat(livePath)
+						if err != nil && !errors.Is(err, os.ErrNotExist) {
+							return err
+						}
+						liveExists = err == nil && liveInfo.Mode().IsRegular()
+					}
+				}
 			}
-			agentExists := err == nil && agentInfo.IsDir() && agentInfo.Mode()&os.ModeSymlink == 0
-			livePath := agentDir + "/agent/openclaw-agent.sqlite"
-			_, err = afs.Lstat(livePath)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			liveExists := err == nil
 			if !agentExists || liveExists {
 				if err := afs.Remove(filePath); err != nil {
 					return err

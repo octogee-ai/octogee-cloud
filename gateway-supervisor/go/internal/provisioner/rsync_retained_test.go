@@ -92,6 +92,39 @@ func TestRetainedBuilderGeneratedOnly(t *testing.T) {
 	if err := os.Remove(history); err != nil {
 		t.Fatal(err)
 	}
+	// Verify distinct failure reasons for .octogee-prelaunch-anchors states
+	// when a detached agent requires a held anchor.
+	anchorsRoot := filepath.Join(root, ".octogee-prelaunch-anchors")
+	if err := os.RemoveAll(anchorsRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(history, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if reason, err := plan.VerifyRetainedAgentReason(t.Context(), root, landing, id); err == nil || reason != "held-dir-missing" {
+		t.Fatalf("expected held-dir-missing when .octogee-prelaunch-anchors absent, got reason=%q err=%v", reason, err)
+	}
+	if err := os.Mkdir(anchorsRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if reason, err := plan.VerifyRetainedAgentReason(t.Context(), root, landing, id); err == nil || reason != "held-missing" {
+		t.Fatalf("expected held-missing when .octogee-prelaunch-anchors empty, got reason=%q err=%v", reason, err)
+	}
+	if err := os.Remove(anchorsRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(anchorsRoot, []byte("not-a-dir"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if reason, err := plan.VerifyRetainedAgentReason(t.Context(), root, landing, id); err == nil || reason != "held-dir" {
+		t.Fatalf("expected held-dir when .octogee-prelaunch-anchors is regular file, got reason=%q err=%v", reason, err)
+	}
+	if err := os.Remove(anchorsRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(history); err != nil {
+		t.Fatal(err)
+	}
 	// An empty codex-home directory mirrors an empty sessions directory:
 	// it must not require a historical held anchor until it holds children.
 	codexHome := filepath.Join(dir, "codex-home")
