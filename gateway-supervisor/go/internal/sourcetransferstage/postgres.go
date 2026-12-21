@@ -389,7 +389,7 @@ func isDetachedDoctorBackupPath(agent, path string, entry fs.DirEntry) (inBackup
 }
 
 func isAllowedDetachedDir(dir, agent, sessions, codexHome, path string, inSessions, inCodexHome, inBackupDir bool) bool {
-	return path == dir || path == agent || path == sessions || inSessions || inCodexHome || inBackupDir
+	return path == dir || path == agent || path == sessions || path == codexHome || inSessions || inCodexHome || inBackupDir
 }
 
 func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, expected fleetbroker.AgentAnchor) (string, error) {
@@ -411,7 +411,7 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 			failReason = "detached-meta"
 			return err
 		}
-		inCodexHome := path == codexHome || strings.HasPrefix(path, codexHome+string(filepath.Separator))
+		inCodexHome := strings.HasPrefix(path, codexHome+string(filepath.Separator))
 		inBackupDir, isBackupFile := isDetachedDoctorBackupPath(agent, path, entry)
 		inAuxDir := inCodexHome || inBackupDir
 		if inAuxDir || isBackupFile {
@@ -475,6 +475,9 @@ func (h PostgresHandoff) verifyHeldAnchor(ctx context.Context, root string, expe
 	}
 	entries, err := os.ReadDir(base)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "held-dir-missing", err
+		}
 		return "held-dir", err
 	}
 	found := false

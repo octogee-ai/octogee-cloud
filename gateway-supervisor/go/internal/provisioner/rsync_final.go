@@ -35,7 +35,7 @@ func (m *MigrationHTTPState) syncFailure(stage string, err error) {
 		"publish-agent-retained-roster", "publish-agent-retained-source-tree", "publish-agent-retained-landing-anchor",
 		"publish-agent-retained-stores", "publish-agent-retained-store-verify", "publish-agent-retained-detached-agent-dir",
 		"publish-agent-retained-detached-sqlite", "publish-agent-retained-detached-dir", "publish-agent-retained-detached-file",
-		"publish-agent-retained-detached-meta", "publish-agent-retained-held-dir", "publish-agent-retained-held-mismatch",
+		"publish-agent-retained-detached-meta", "publish-agent-retained-held-dir", "publish-agent-retained-held-dir-missing", "publish-agent-retained-held-mismatch",
 		"publish-agent-retained-held-missing",
 		"publish-install", "restore", "projects", "profiles",
 		"apply", "verify", "verify-revision", "verify-roster", "verify-bindings",

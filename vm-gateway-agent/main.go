@@ -50,6 +50,10 @@ func (osAgentFs) ReadDir(path string) ([]string, error) {
 	return names, nil
 }
 
+func (osAgentFs) Lstat(path string) (os.FileInfo, error) {
+	return os.Lstat(path)
+}
+
 func (osAgentFs) Remove(path string) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
