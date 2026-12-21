@@ -26,7 +26,7 @@ func quarantinePreconditions(ctx context.Context, tx *platformstate.Store, id st
 	if err != nil {
 		return QuarantineOrphanedAgentsRequest{}, err
 	}
-	if root == nil || root.GatewayClass != "isolated" || root.OwnerUID == nil || root.BuilderSlug == nil || root.RetirementClaim != nil || root.RuntimeRestartFence != nil {
+	if root == nil || root.GatewayClass != "isolated" || root.DesiredStatus != "running" || root.RetireAfter != nil || root.OwnerUID == nil || root.BuilderSlug == nil || root.RetirementClaim != nil || root.RuntimeRestartFence != nil {
 		return QuarantineOrphanedAgentsRequest{}, &HTTPRefusalError{Status: http.StatusConflict, Body: map[string]any{"error": "isolated gateway is not eligible for orphaned agent quarantine"}}
 	}
 	ownerUID := strings.TrimSpace(*root.OwnerUID)
@@ -97,7 +97,15 @@ func handleQuarantineOrphanedAgents(deps *ServerDeps) http.HandlerFunc {
 				return
 			}
 		}
-		opID := strings.TrimSpace(asString(body["operationId"]))
+		var opID string
+		if raw, exists := body["operationId"]; exists {
+			s, ok := raw.(string)
+			if !ok {
+				writeClientError(w, http.StatusBadRequest, errInvalidRequest, "operationId must be a string")
+				return
+			}
+			opID = strings.TrimSpace(s)
+		}
 		if opID == "" {
 			opID = newUUIDLike()
 		}

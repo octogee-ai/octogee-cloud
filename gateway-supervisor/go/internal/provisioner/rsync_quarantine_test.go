@@ -94,6 +94,9 @@ func TestHandleQuarantineOrphanedAgents(t *testing.T) {
 
 	var rosterEmpty atomic.Bool
 	rosterEmpty.Store(true)
+	var sawNativeBoot atomic.Bool
+	var identityState atomic.Value
+	identityState.Store("claimed")
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -104,10 +107,18 @@ func TestHandleQuarantineOrphanedAgents(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"assignments": rows})
 		case identity.UserIdentityRoute:
+			var reqBody map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&reqBody)
+			if reqBody["nativeBoot"] == true {
+				sawNativeBoot.Store(true)
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "nativeBoot refused on failed lease"})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"identity": map[string]any{
 					"gatewayId":   gwID,
-					"state":       "claimed",
+					"state":       identityState.Load(),
 					"bootMode":    "normal",
 					"ownerUid":    ownerUID,
 					"builderSlug": slug,
@@ -168,14 +179,13 @@ func TestHandleQuarantineOrphanedAgents(t *testing.T) {
 		Migration:   mig,
 	})
 
-	call := func(body map[string]any) (int, map[string]any) {
+	callWithJobID := func(body map[string]any, jobID string) (int, map[string]any) {
 		t.Helper()
 		raw, err := json.Marshal(body)
 		if err != nil {
 			t.Fatal(err)
 		}
 		path := "/quarantine-orphaned-agents/" + gwID
-		jobID, _ := body["migrationId"].(string)
 		sig := SignFleetHTTPRequest(priv, FleetHTTPRequest{
 			Method:  http.MethodPost,
 			Path:    path,
@@ -191,10 +201,15 @@ func TestHandleQuarantineOrphanedAgents(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &out)
 		return rec.Code, out
 	}
+	call := func(body map[string]any) (int, map[string]any) {
+		t.Helper()
+		migID, _ := body["migrationId"].(string)
+		return callWithJobID(body, GatewayScopedJobID(migID, gwID))
+	}
 
 	baseReq := func(dryRun bool, op string) map[string]any {
 		return map[string]any{
-			"migrationId":  op,
+			"migrationId":  "mig-quarantine-" + op,
 			"operationId":  op,
 			"slug":         slug,
 			"ownerUid":     ownerUID,
@@ -202,6 +217,22 @@ func TestHandleQuarantineOrphanedAgents(t *testing.T) {
 			"dryRun":       dryRun,
 		}
 	}
+
+	// Rejects unscoped Ed25519 signature and mismatched migrationId.
+	if code, _ := callWithJobID(baseReq(true, opID), "mig-quarantine-"+opID); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unscoped signature, got %d", code)
+	}
+	badMig := baseReq(true, opID)
+	badMig["migrationId"] = "mig-other"
+	if code, _ := call(badMig); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for mismatched migrationId, got %d", code)
+	}
+	// Rejects broker identity whose state is not "claimed".
+	identityState.Store("unclaimed")
+	if code, out := call(baseReq(true, opID)); code != http.StatusConflict || out["error"] != "broker builder identity mismatch" {
+		t.Fatalf("expected 409 for non-claimed builder identity, got %d %v", code, out)
+	}
+	identityState.Store("claimed")
 
 	// Refusal checks (all before mutation):
 	t.Run("refuses when prelaunch anchors dir or symlink exists", func(t *testing.T) {
@@ -366,5 +397,8 @@ func TestHandleQuarantineOrphanedAgents(t *testing.T) {
 	}
 	if q, _ := out["quarantined"].([]any); len(q) != 0 {
 		t.Fatalf("expected empty quarantined slice on repeat apply, got %v", out["quarantined"])
+	}
+	if sawNativeBoot.Load() {
+		t.Fatal("quarantine-orphaned-agents must not pass NativeBoot: true to BuilderIdentity")
 	}
 }

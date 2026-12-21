@@ -25,7 +25,7 @@ var quarantineOpIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 // unmounted with an empty broker roster, and OpenClaw holds no live owner agents.
 func (m *MigrationHTTPState) HandleQuarantineOrphanedAgents(w http.ResponseWriter, r *http.Request, gatewayID string) {
 	ctx := r.Context()
-	env, ok := m.verifyMigration(w, r, gatewayID, func(migrationID, _ string) string { return migrationID }, 64<<10)
+	env, ok := m.verifyMigration(w, r, gatewayID, nil, 64<<10)
 	if !ok {
 		return
 	}
@@ -42,7 +42,7 @@ func (m *MigrationHTTPState) HandleQuarantineOrphanedAgents(w http.ResponseWrite
 		}
 		dryRun = b
 	}
-	if !identity.IsValidUsername(slug) || strings.TrimSpace(ownerUID) == "" || strings.TrimSpace(targetPodUID) == "" || !quarantineOpIDRe.MatchString(opID) {
+	if !identity.IsValidUsername(slug) || strings.TrimSpace(ownerUID) == "" || strings.TrimSpace(targetPodUID) == "" || !quarantineOpIDRe.MatchString(opID) || env.MigrationID != "mig-quarantine-"+opID {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid quarantine request fields"})
 		return
 	}
@@ -86,8 +86,8 @@ func (m *MigrationHTTPState) HandleQuarantineOrphanedAgents(w http.ResponseWrite
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "broker assignment roster is not empty"})
 		return
 	}
-	bid, err := m.Lifecycle.Broker.Base.BuilderIdentity(ctx, fleetbroker.BuilderIdentityOptions{NativeBoot: true})
-	if err != nil || bid == nil || bid.GatewayID != m.GatewayID || bid.OwnerUID != ownerUID || bid.BuilderSlug != slug {
+	bid, err := m.Lifecycle.Broker.Base.BuilderIdentity(ctx, fleetbroker.BuilderIdentityOptions{})
+	if err != nil || bid == nil || bid.State != "claimed" || bid.GatewayID != m.GatewayID || bid.OwnerUID != ownerUID || bid.BuilderSlug != slug {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "broker builder identity mismatch"})
 		return
 	}
@@ -169,7 +169,11 @@ func (m *MigrationHTTPState) HandleQuarantineOrphanedAgents(w http.ResponseWrite
 		return
 	}
 	relDest := filepath.Join(publicationRoot, slug, "quarantined-orphaned-agents-"+opID)
-	destDir := filepath.Join(root, relDest)
+	destDir, err := publicationFile(root, slug, "quarantined-orphaned-agents-"+opID)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "quarantine destination is not canonical"})
+		return
+	}
 	if err := os.Mkdir(destDir, 0o700); err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "quarantine directory already exists or could not be created"})
 		return

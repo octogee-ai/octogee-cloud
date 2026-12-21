@@ -32,6 +32,7 @@ func TestHandleQuarantineOrphanedAgentsValidationAndUnavailable(t *testing.T) {
 	}
 
 	send("/isolated-gateways/gw-iso/quarantine-orphaned-agents", `{"unexpected":true}`, http.StatusBadRequest)
+	send("/isolated-gateways/gw-iso/quarantine-orphaned-agents", `{"operationId":123}`, http.StatusBadRequest)
 	send("/isolated-gateways/gw-iso/quarantine-orphaned-agents", `{"operationId":"bad/id"}`, http.StatusBadRequest)
 	send("/isolated-gateways/gw-iso/quarantine-orphaned-agents", `{}`, http.StatusServiceUnavailable)
 }
