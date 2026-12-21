@@ -456,9 +456,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		})
 		reviewOpenShellProduct = adminapi.NewBuilderOwnerOpenShellReview(namespace, osAudience, osReviewer)
 	}
-	openShellDefaultImage := strings.TrimSpace(env["OCTOGEE_BUILDER_OPENSHELL_DEFAULT_IMAGE"])
+	openShellDefaultImage := strings.TrimSpace(env[builderOpenShellDefaultImageEnv])
 	if openShellDefaultImage == "" {
-		openShellDefaultImage = strings.TrimSpace(env["OCTOGEE_BUILDER_OPENSHELL_IMAGE"])
+		openShellDefaultImage = strings.TrimSpace(env[builderOpenShellImageEnv])
 	}
 
 	var diagBatch func(context.Context, []string) (map[string]kube.GatewayPodDiagnostics, error)
@@ -720,8 +720,15 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			ReviewBuilderOwnerProduct:      reviewProduct,
 			ReviewBuilderOwnerOpenShell:    reviewOpenShellProduct,
 			OpenShellDefaultImage:          openShellDefaultImage,
-			ReadSizingKey:                  readSizingKey,
-			VerifyHome:                     deployments.verifyHome,
+			ResolveOwnerOpenShell: func(id string, spec map[string]any, now int64) (*helm.OpenShellConfig, bool) {
+				if !ownerOpenShellAllowed(env, id) {
+					return nil, false
+				}
+				cfg, err := resolveBuilderOpenShellConfigAt(env, id, env["GATEWAY_VM_SPEC_JSON"], spec, now)
+				return cfg, err == nil
+			},
+			ReadSizingKey: readSizingKey,
+			VerifyHome:    deployments.verifyHome,
 			ProvisionGatewayAuthSecret: func(ctx context.Context, id, sa string) error {
 				_, err := authEnsurer.EnsureGatewayAuthSecret(ctx, namespace, id, "", "")
 				return err

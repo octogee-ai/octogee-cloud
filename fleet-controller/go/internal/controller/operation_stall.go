@@ -160,11 +160,12 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 	attempts++
 	// Never persist provider response bodies or customer details in diagnostics.
 	message := failureMessage(op.Kind, cause)
-	terminal := errors.Is(cause, errGatewayConflict) && op.Status == "pending"
 	classification := "transient"
-	if terminal {
-		classification = "terminal"
-		message = errGatewayConflict.Error()
+	switch {
+	case errors.Is(cause, errGatewayConflict) && op.Status == "pending":
+		classification, message = "terminal", errGatewayConflict.Error()
+	case op.Kind == "erase-user" && op.Status == "running" && errors.Is(cause, errOpenShellCleanupScope):
+		classification, message = "terminal", errOpenShellCleanupScope.Error()
 	}
 	a := map[string]any{"attempt": attempts, "startedAt": start, "completedAt": now, "error": message, "classification": classification, "steps": []any{}}
 	fast := quickReadinessPoll(op, cause)
@@ -191,7 +192,7 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 		patch["attempts"], patch["attemptHistory"] = attempts, history
 	}
 	streak := repeatedFailures(op).streak
-	failed := terminal || streak >= retryLimit && (op.Kind == "add-gateway" || op.Kind == "gateway-vm" && (op.Input["action"] == "start" || op.Input["action"] == "stop"))
+	failed := classification == "terminal" || streak >= retryLimit && (op.Kind == "add-gateway" || op.Kind == "gateway-vm" && (op.Input["action"] == "start" || op.Input["action"] == "stop"))
 	if failed {
 		patch["status"], patch["error"], patch["completedAt"], patch["nextAttemptAt"] = "failed", message, now, platformstate.Clear
 	} else {

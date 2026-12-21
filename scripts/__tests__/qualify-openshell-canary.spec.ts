@@ -54,15 +54,15 @@ function makeLiveReceipt(overrides: Record<string, unknown> = {}) {
       allPassed: true,
     },
     gates: [
-      { id: "PT-1", title: "Isolation", verdict: "PASS", checks: [], failures: [] },
-      { id: "PT-2", title: "Credentials", verdict: "PASS", checks: [], failures: [] },
-      { id: "PT-3", title: "Filesystem", verdict: "PASS", checks: [], failures: [] },
-      { id: "PT-4", title: "Sessions", verdict: "PASS", checks: [], failures: [] },
-      { id: "PT-5", title: "SSRF", verdict: "PASS", checks: [], failures: [] },
-      { id: "PT-6", title: "Capabilities", verdict: "PASS", checks: [], failures: [] },
-      { id: "PT-7", title: "Lifecycle", verdict: "PASS", checks: [], failures: [] },
-      { id: "PT-8", title: "Broker", verdict: "PASS", checks: [], failures: [] },
-      { id: "PT-9", title: "Guardrails", verdict: "PASS", checks: [], failures: [] },
+      { id: "PT-1", title: "Isolation", verdict: "PASS", checks: [{ id: "observed", passed: true }], failures: [] },
+      { id: "PT-2", title: "Credentials", verdict: "PASS", checks: [{ id: "observed", passed: true }], failures: [] },
+      { id: "PT-3", title: "Filesystem", verdict: "PASS", checks: [{ id: "observed", passed: true }], failures: [] },
+      { id: "PT-4", title: "Sessions", verdict: "PASS", checks: [{ id: "observed", passed: true }], failures: [] },
+      { id: "PT-5", title: "SSRF", verdict: "PASS", checks: [{ id: "observed", passed: true }], failures: [] },
+      { id: "PT-6", title: "Capabilities", verdict: "PASS", checks: [{ id: "observed", passed: true }], failures: [] },
+      { id: "PT-7", title: "Lifecycle", verdict: "PASS", checks: [{ id: "observed", passed: true }], failures: [] },
+      { id: "PT-8", title: "Broker", verdict: "PASS", checks: [{ id: "observed", passed: true }], failures: [] },
+      { id: "PT-9", title: "Guardrails", verdict: "PASS", checks: [{ id: "observed", passed: true }], failures: [] },
     ],
     ...overrides,
   };
@@ -134,6 +134,38 @@ describe("qualify-openshell-canary qualify subcommand", () => {
     });
   });
 
+  it("requires observed target identity and rejects empty or contradictory evidence", () => {
+    const dir = makeTempDir();
+    const options = {
+      target: "builder", gatewayId: "gw-canary-01", sandboxImage: SANDBOX_IMAGE,
+      qualifiedDesktopImage: DESKTOP_IMAGE, passThroughArgs: [],
+    };
+    const receipt = makeLiveReceipt();
+    const { gatewayId, sandboxImage, qualifiedDesktopImage, ...unbound } = receipt;
+    const run = (file?: string) => runQualify({ ...options, observedTargetFile: file }, {
+      spawnSync(_cmd: string, args: string[]) {
+        writeFileSync(args[args.indexOf("--output") + 1]!, JSON.stringify(unbound));
+        return { status: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(run().summary.helmPromotion).toBeUndefined();
+    const file = path.join(dir, "observed.json");
+    writeFileSync(file, JSON.stringify({ gatewayId: "gw-other", sandboxImage, qualifiedDesktopImage }));
+    expect(run(file).summary.helmPromotion).toBeUndefined();
+    writeFileSync(file, JSON.stringify({ gatewayId, sandboxImage, qualifiedDesktopImage }));
+    expect(run(file).summary.helmPromotion).toBeDefined();
+    const gates = receipt.gates;
+    for (const invalid of [
+      { gates: [...gates, gates[0]] },
+      { gates: [{ ...gates[0], checks: [] }, ...gates.slice(1)] },
+      { gates: [{ ...gates[0], checks: [{ passed: false }] }, ...gates.slice(1)] },
+      { passedCount: 8 },
+      { fourLayersSummary: { ...receipt.fourLayersSummary, landlockHardRequirement: { passed: false } } },
+    ]) {
+      expect(evaluateQualificationReceipt(JSON.stringify({ ...receipt, ...invalid }), options).verdict).toBe("FAIL");
+    }
+  });
+
   it("rejects offline-selftest receipts, FAIL verdicts, and target mismatches", () => {
     const offlineSummary = evaluateQualificationReceipt(
       JSON.stringify(makeLiveReceipt({ mode: "offline-selftest", liveVerified: false })),
@@ -164,7 +196,7 @@ describe("qualify-openshell-canary qualify subcommand", () => {
     const incompleteSummary = evaluateQualificationReceipt(
       JSON.stringify(
         makeLiveReceipt({
-          gates: [{ id: "PT-1", title: "Isolation", verdict: "PASS", checks: [], failures: [] }],
+          gates: [{ id: "PT-1", title: "Isolation", verdict: "PASS", checks: [{ id: "observed", passed: true }], failures: [] }],
         }),
       ),
       {
@@ -356,6 +388,23 @@ describe("qualify-openshell-canary verify-withdrawal subcommand", () => {
     );
     expect(run.status, run.stderr).toBe(0);
     expect(JSON.parse(run.stdout).verdict).toBe("PASS");
+  });
+
+  it("rejects contradictory inventories, empty output and observations of another gateway", () => {
+    const observation = {
+      gatewayId: "gw-canary-01",
+      openclawConfig: cleanWithdrawnConfig,
+      activeSandboxContainers: 0,
+    };
+    expect(evaluateWithdrawalObservation({ ...observation, sliceContainers: ["still-running"] }).verdict).toBe("FAIL");
+    expect(evaluateWithdrawalObservation(observation, { gatewayId: "gw-other" }).verdict).toBe("FAIL");
+    const dir = makeTempDir();
+    const config = path.join(dir, "config.json");
+    const inventory = path.join(dir, "inventory.json");
+    writeFileSync(config, JSON.stringify(cleanWithdrawnConfig));
+    writeFileSync(inventory, "");
+    const run = spawnSync(process.execPath, [CLI_PATH, "verify-withdrawal", "--config-file", config, "--slice-containers-file", inventory]);
+    expect(run.status).not.toBe(0);
   });
 
   it("fails closed when openshell plugin remains, exec is not denied, deny list is incomplete, or slice containers linger", () => {

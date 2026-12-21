@@ -401,6 +401,23 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 
 		return d.convergeVMRelease(ctx, root, vm)
 	}
+	// OpenShell policy and opt-in can change independently of the gateway
+	// release. Use the usual lease, pinned-release and revision fences to stage
+	// drift. A staged bundle is left alone while the guest retries its apply.
+	if eligibleVM(root, rt, vm) && rt.VMHome["returnOperationId"] == nil && rt.VMHome["durableRebuildCandidate"] == nil && rt.VMHome["checkpointRequestedAt"] == nil {
+		now := d.now().UnixMilli()
+		desired, err := resolveBuilderOpenShellConfigAt(d.env, root.GatewayID, d.env["GATEWAY_VM_SPEC_JSON"], rt.VMSpec, now)
+		if err != nil {
+			return err
+		}
+		previous, _, err := d.store.Gateways.GetVMRuntime(ctx, root.GatewayID)
+		if err != nil {
+			return err
+		}
+		if previous != nil && !bundleOpenShellMatchesAt(previous, desired, now) {
+			return d.convergeVMRelease(ctx, root, vm)
+		}
+	}
 	return d.resumeOwnedVM(ctx, root, rt, vm)
 }
 func (d *deploymentReconciler) handleVMOperation(ctx context.Context, op platformstate.OperationRecord) operationResult {

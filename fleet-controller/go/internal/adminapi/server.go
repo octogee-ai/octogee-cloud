@@ -11,6 +11,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/leader"
 )
@@ -52,6 +53,7 @@ type ServerDeps struct {
 	ReviewBuilderOwnerProduct      func(ctx context.Context, token string) (bool, error)
 	ReviewBuilderOwnerOpenShell    func(ctx context.Context, token string) (bool, error)
 	OpenShellDefaultImage          string
+	ResolveOwnerOpenShell          func(id string, spec map[string]any, now int64) (*helm.OpenShellConfig, bool)
 	ProvisioningClient             UserProvisioningClient
 	LogsSource                     LogEntriesSource
 	CreateUserAccount              func(ctx context.Context, uid, name, email string) error

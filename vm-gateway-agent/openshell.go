@@ -1341,6 +1341,15 @@ func MaterializeOpenShellState(fs AgentFs, stateRoot string, cfg *GatewayVmOpenS
 	}
 	policyReloadNeeded := artifacts.managedPolicy && artifacts.policyFingerprint != "" && appliedFP != artifacts.policyFingerprint
 
+	// A partial reload may have changed some sandboxes. A rollback to the
+	// previous policy must reapply it even when its old marker matched.
+	if appliedRaw != nil && (policyReloadNeeded || !artifacts.managedPolicy || policyChanged) {
+		if err := fs.Remove(appliedMarkerPath); err != nil {
+			return nil, err
+		}
+		policyReloadNeeded = artifacts.managedPolicy
+	}
+
 	return &MaterializedOpenShellState{
 		Dir:                      dir,
 		PolicyHostPath:           policyHostPath,
@@ -1431,7 +1440,9 @@ func WithdrawOpenShellState(ctx context.Context, deps *VmAgentDeps, bundle *Gate
 	if err != nil {
 		return err
 	}
-	if !exists {
+	// A controller-requested withdrawal also checks for orphaned sandboxes
+	// after a restart or loss of the on-disk marker.
+	if !exists && (bundle == nil || !bundle.OpenShellWithdrawal) {
 		return nil
 	}
 
@@ -1494,6 +1505,9 @@ func WithdrawOpenShellState(ctx context.Context, deps *VmAgentDeps, bundle *Gate
 	}
 	if err := errors.Join(evictErrs...); err != nil {
 		return fmt.Errorf("withdraw OpenShell state: %w", err)
+	}
+	if !exists && evicted == 0 {
+		return nil
 	}
 	if err := deps.Fs.RemoveAll(openshellDir); err != nil {
 		return fmt.Errorf("withdraw OpenShell state: remove %s: %w", openshellDir, err)

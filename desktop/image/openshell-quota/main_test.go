@@ -91,6 +91,7 @@ func TestRejectBeforeDocker(t *testing.T) {
 		`{"HostConfig":{"Binds":["/run/docker.sock:/run/docker.sock:ro"]}}`,
 		`{"HostConfig":{"Binds":["/var/run/docker.sock:/var/run/docker.sock:ro"]}}`,
 		`{"HostConfig":{"Binds":["/run/octo-openshell-quota/docker.sock:/sock:ro"]}}`,
+		`{"HostConfig":{"Binds":["/var/lib/octo-openshell-quota:/state:ro"]}}`,
 		`{"HostConfig":{"Binds":["/var/lib/octogee/openshell/tls:/tls:ro"]}}`,
 		`{"HostConfig":{"Binds":["/var/lib/octogee/openshell/client:/client:ro"]}}`,
 		`{"HostConfig":{"Binds":["/root:/mnt/root:ro"]}}`,

@@ -10,6 +10,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 const (
@@ -23,7 +24,9 @@ type ownerOpenShellGateway struct {
 	root       platformstate.GatewayRoot
 	registry   *platformstate.FleetRegistryRecord
 	cfg        *helm.OpenShellConfig
+	requested  bool
 	enabled    bool
+	ready      bool
 	supported  bool
 	approvalMd string
 }
@@ -115,7 +118,7 @@ func encodeOpenShellToMap(cfg *helm.OpenShellConfig) (map[string]any, error) {
 	return out, nil
 }
 
-func resolveOwnerIsolatedGateway(ctx context.Context, tx *platformstate.Store, uid string, targetGatewayID string, nowMs int64) (ownerOpenShellGateway, error) {
+func resolveOwnerIsolatedGateway(ctx context.Context, deps *ServerDeps, tx *platformstate.Store, uid string, targetGatewayID string, nowMs int64) (ownerOpenShellGateway, error) {
 	assignments, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
 	if err != nil {
 		return ownerOpenShellGateway{}, err
@@ -148,18 +151,35 @@ func resolveOwnerIsolatedGateway(ctx context.Context, tx *platformstate.Store, u
 		if err != nil {
 			return ownerOpenShellGateway{}, err
 		}
-		enabled := cfg != nil && (cfg.Enabled == nil || *cfg.Enabled)
-		if cfg != nil && cfg.Enabled != nil && !*cfg.Enabled {
-			enabled = false
+		requested := cfg != nil && (cfg.Enabled == nil || *cfg.Enabled)
+		st := ownerOpenShellGateway{root: *root, registry: rt, cfg: cfg, requested: requested, approvalMd: effectiveOpenShellApprovalMode(cfg)}
+		if root.DesiredStatus != "running" || rt.Lifecycle != "serving" || rt.VM["status"] != "RUNNING" ||
+			deps.ResolveOwnerOpenShell == nil {
+			return st, nil
 		}
-		return ownerOpenShellGateway{
-			root:       *root,
-			registry:   rt,
-			cfg:        cfg,
-			enabled:    enabled,
-			supported:  true,
-			approvalMd: effectiveOpenShellApprovalMode(cfg),
-		}, nil
+		// Include operator defaults and overrides in the comparison. A saved
+		// owner setting alone cannot attest to the policy applied by the guest.
+		desired, allowed := deps.ResolveOwnerOpenShell(root.GatewayID, rt.VMSpec, nowMs)
+		if !allowed || !openShellDigestImageRe.MatchString(openShellDefaultImage(deps, desired)) {
+			return st, nil
+		}
+		if desired != nil {
+			st.requested = true
+			st.cfg = desired
+			st.approvalMd = effectiveOpenShellApprovalMode(desired)
+		}
+		bundle, _, err := tx.Gateways.GetVMRuntime(ctx, root.GatewayID)
+		if err != nil {
+			return ownerOpenShellGateway{}, err
+		}
+		available, ready := vmhealth.OpenShellObserved(rt, bundle, nowMs)
+		st.supported = available
+		st.ready = available && ready && (bundle["openshell"] != nil) == st.requested
+		if st.ready && st.requested {
+			st.ready = desired != nil && helm.CanonicalFingerprint(desired) == helm.CanonicalFingerprint(bundle["openshell"])
+		}
+		st.enabled = st.requested && st.ready
+		return st, nil
 	}
 	return ownerOpenShellGateway{
 		supported:  false,
@@ -219,21 +239,14 @@ func existingOpenShellImage(cfg *helm.OpenShellConfig) string {
 }
 
 func writeOpenShellStatus(w http.ResponseWriter, st ownerOpenShellGateway, nowMs int64) {
-	if !st.supported {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"supported":    false,
-			"enabled":      false,
-			"approvalMode": helm.OpenShellApprovalModeRestricted,
-			"rules":        []helm.OpenShellApprovedRule{},
-		})
-		return
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"supported":    true,
-		"gatewayId":    st.root.GatewayID,
-		"enabled":      st.enabled,
-		"approvalMode": st.approvalMd,
-		"rules":        activeApprovedRules(st.cfg, nowMs),
+		"supported":        st.supported,
+		"requestedEnabled": st.requested,
+		"ready":            st.ready,
+		"gatewayId":        st.root.GatewayID,
+		"enabled":          st.enabled,
+		"approvalMode":     st.approvalMd,
+		"rules":            activeApprovedRules(st.cfg, nowMs),
 	})
 }
 
@@ -264,7 +277,7 @@ func handleOwnerOpenShellStatus(deps *ServerDeps) http.HandlerFunc {
 		var st ownerOpenShellGateway
 		err := deps.Store.Transaction(r.Context(), platformstate.TransactionOptions{ReadOnly: true, Label: "owner.openshell.status"}, func(tx *platformstate.Store) error {
 			var txErr error
-			st, txErr = resolveOwnerIsolatedGateway(r.Context(), tx, actor.UID, "", nowMs)
+			st, txErr = resolveOwnerIsolatedGateway(r.Context(), deps, tx, actor.UID, "", nowMs)
 			return txErr
 		})
 		if err != nil {
@@ -310,11 +323,11 @@ func handleOwnerOpenShellConfigPut(deps *ServerDeps) http.HandlerFunc {
 		var statusErrMsg string
 		var statusHTTP int
 		err = deps.Store.Transaction(r.Context(), platformstate.TransactionOptions{Label: "owner.openshell.config"}, func(tx *platformstate.Store) error {
-			st, txErr := resolveOwnerIsolatedGateway(r.Context(), tx, actor.UID, "", nowMs)
+			st, txErr := resolveOwnerIsolatedGateway(r.Context(), deps, tx, actor.UID, "", nowMs)
 			if txErr != nil {
 				return txErr
 			}
-			if !st.supported {
+			if st.registry == nil {
 				statusHTTP = http.StatusConflict
 				statusErrCode = "isolated-gateway-required"
 				statusErrMsg = "OpenShell is only available on an active isolated Builder gateway"
@@ -333,7 +346,7 @@ func handleOwnerOpenShellConfigPut(deps *ServerDeps) http.HandlerFunc {
 						registry:   st.registry,
 						cfg:        &helm.OpenShellConfig{Enabled: ptrBool(false)},
 						enabled:    false,
-						supported:  true,
+						supported:  st.supported,
 						approvalMd: helm.OpenShellApprovalModeRestricted,
 					}
 					return nil
@@ -352,13 +365,13 @@ func handleOwnerOpenShellConfigPut(deps *ServerDeps) http.HandlerFunc {
 					registry:   st.registry,
 					cfg:        &candidate,
 					enabled:    false,
-					supported:  true,
+					supported:  st.supported,
 					approvalMd: effectiveOpenShellApprovalMode(&candidate),
 				}
 				return nil
 			}
 
-			wantEnabled := st.enabled || (req.Enabled != nil && *req.Enabled)
+			wantEnabled := st.requested || (req.Enabled != nil && *req.Enabled)
 			if !wantEnabled {
 				if approvalMode != "" || strings.TrimSpace(req.RemoveRuleID) != "" {
 					statusHTTP = http.StatusConflict
@@ -370,6 +383,12 @@ func handleOwnerOpenShellConfigPut(deps *ServerDeps) http.HandlerFunc {
 				return nil
 			}
 
+			if !st.supported && (req.Enabled != nil || approvalMode == helm.OpenShellApprovalModeAlwaysAllow) {
+				statusHTTP = http.StatusConflict
+				statusErrCode = "openshell-unavailable"
+				statusErrMsg = "OpenShell requires an eligible Builder with a fresh host readiness report"
+				return nil
+			}
 			var candidate helm.OpenShellConfig
 			if st.cfg != nil {
 				candidate = *st.cfg
@@ -401,6 +420,10 @@ func handleOwnerOpenShellConfigPut(deps *ServerDeps) http.HandlerFunc {
 				return nil
 			}
 			candidate.Image = img
+			if candidate.Gateway == "" && candidate.GatewayEndpoint == "" {
+				candidate.Gateway = helm.OpenShellLocalGateway
+				candidate.GatewayEndpoint = helm.OpenShellLocalEndpoint
+			}
 			if _, normErr := helm.NormalizeOpenShellConfigAt(&candidate, nowMs); normErr != nil {
 				statusHTTP = http.StatusBadRequest
 				statusErrCode = errInvalidRequest
@@ -419,8 +442,8 @@ func handleOwnerOpenShellConfigPut(deps *ServerDeps) http.HandlerFunc {
 				root:       st.root,
 				registry:   st.registry,
 				cfg:        &candidate,
-				enabled:    wantEnabled,
-				supported:  true,
+				requested:  wantEnabled,
+				supported:  st.supported,
 				approvalMd: effectiveOpenShellApprovalMode(&candidate),
 			}
 			return nil
@@ -562,20 +585,26 @@ func handleOwnerOpenShellRulesPost(deps *ServerDeps) http.HandlerFunc {
 		var statusErrCode string
 		var statusErrMsg string
 		err = deps.Store.Transaction(r.Context(), platformstate.TransactionOptions{Label: "owner.openshell.rules"}, func(tx *platformstate.Store) error {
-			st, txErr := resolveOwnerIsolatedGateway(r.Context(), tx, actor.UID, "", nowMs)
+			st, txErr := resolveOwnerIsolatedGateway(r.Context(), deps, tx, actor.UID, "", nowMs)
 			if txErr != nil {
 				return txErr
 			}
-			if !st.supported {
+			if st.registry == nil {
 				statusHTTP = http.StatusConflict
 				statusErrCode = "isolated-gateway-required"
 				statusErrMsg = "OpenShell is only available on an active isolated Builder gateway"
 				return nil
 			}
-			if !st.enabled || st.cfg == nil {
+			if !st.requested || st.cfg == nil {
 				statusHTTP = http.StatusConflict
 				statusErrCode = "openshell-disabled"
 				statusErrMsg = "OpenShell is disabled on this isolated gateway"
+				return nil
+			}
+			if !st.enabled {
+				statusHTTP = http.StatusConflict
+				statusErrCode = "openshell-unavailable"
+				statusErrMsg = "OpenShell has not applied the current configuration"
 				return nil
 			}
 			nextRules, appliedRule, conflict := upsertApprovedRule(activeApprovedRules(st.cfg, nowMs), validatedRule)
@@ -678,7 +707,7 @@ func handleAgentOpenShellAutoApply(deps *ServerDeps) http.HandlerFunc {
 				respBody = map[string]any{"autoApproved": false, "reason": "gateway-ownership-denied"}
 				return nil
 			}
-			st, txErr := resolveOwnerIsolatedGateway(r.Context(), tx, req.UID, req.GatewayID, nowMs)
+			st, txErr := resolveOwnerIsolatedGateway(r.Context(), deps, tx, req.UID, req.GatewayID, nowMs)
 			if txErr != nil {
 				return txErr
 			}
