@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -30,6 +31,7 @@ const (
 	OpenShellConfigFilename                 = "openclaw-sandbox.json"
 	OpenShellProvidersSubdir                = "providers"
 	OpenShellPolicyLabel                    = "ai.octogee.openshell-policy"
+	OpenShellSandboxCgroupParent            = "octosandboxes.slice"
 )
 
 var (
@@ -1287,4 +1289,114 @@ func EvaluateSandboxEnvHygiene(envOutput string, brokeredEnvVars []string) OpenS
 		OK:       len(findings) == 0,
 		Findings: findings,
 	}
+}
+
+func openshellDirExists(fs AgentFs, dir string) (bool, error) {
+	entries, err := fs.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	if len(entries) > 0 {
+		return true, nil
+	}
+	parentEntries, err := fs.ReadDir(path.Dir(dir))
+	if err != nil {
+		return false, err
+	}
+	base := path.Base(dir)
+	for _, entry := range parentEntries {
+		if entry == base {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// WithdrawOpenShellState evicts any containers placed in octosandboxes.slice
+// and removes materialized <StateRoot>/openshell artifacts after the gateway
+// container has been converged without OpenShell mounts. If eviction fails,
+// <StateRoot>/openshell is left intact as a durable retry marker. Host client
+// credentials under /var/lib/octogee/openshell/{client,tls,known_hosts} are
+// never touched.
+func WithdrawOpenShellState(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) error {
+	if bundle != nil && bundle.OpenShell != nil {
+		return nil
+	}
+	openshellDir, err := OpenShellHostStateDir(deps.StateRoot)
+	if err != nil {
+		return err
+	}
+	exists, err := openshellDirExists(deps.Fs, openshellDir)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+
+	protected := map[string]bool{
+		AgentContainer:     true,
+		HostProbeContainer: true,
+	}
+	if bundle != nil {
+		if bundle.Init != nil && bundle.Init.Name != "" {
+			protected[ContainerName(bundle.Init.Name)] = true
+		}
+		for _, c := range bundle.Containers {
+			if c.Name != "" {
+				protected[ContainerName(c.Name)] = true
+			}
+		}
+	}
+
+	containers, err := ListContainers(ctx, deps.Engine, true)
+	if err != nil {
+		return fmt.Errorf("withdraw OpenShell state: %w", err)
+	}
+
+	var evicted int
+	var evictErrs []error
+	for _, summary := range containers {
+		skip := protected[summary.ID]
+		if !skip {
+			for _, rawName := range summary.Names {
+				name := strings.TrimPrefix(rawName, "/")
+				if protected[name] {
+					skip = true
+					break
+				}
+			}
+		}
+		if skip {
+			continue
+		}
+		target := summary.ID
+		if target == "" && len(summary.Names) > 0 {
+			target = strings.TrimPrefix(summary.Names[0], "/")
+		}
+		if target == "" {
+			continue
+		}
+		insp, err := InspectContainer(ctx, deps.Engine, target)
+		if err != nil {
+			evictErrs = append(evictErrs, fmt.Errorf("inspect %s: %w", target, err))
+			continue
+		}
+		if insp == nil || insp.HostConfig == nil || insp.HostConfig.CgroupParent != OpenShellSandboxCgroupParent {
+			continue
+		}
+		if err := RemoveContainerWithOptions(ctx, deps.Engine, target, true); err != nil {
+			evictErrs = append(evictErrs, fmt.Errorf("remove sandbox %s: %w", target, err))
+			continue
+		}
+		evicted++
+	}
+	if err := errors.Join(evictErrs...); err != nil {
+		return fmt.Errorf("withdraw OpenShell state: %w", err)
+	}
+	if err := deps.Fs.RemoveAll(openshellDir); err != nil {
+		return fmt.Errorf("withdraw OpenShell state: remove %s: %w", openshellDir, err)
+	}
+	deps.Log(fmt.Sprintf("[vm-agent] withdrew OpenShell sandbox config from %s (evicted %d sandbox container(s))", openshellDir, evicted))
+	return nil
 }

@@ -1,0 +1,322 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  evaluateQualificationReceipt,
+  evaluateWithdrawalObservation,
+  main,
+  parseCliArgs,
+  runQualify,
+} from "../ops/qualify-openshell-canary.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CLI_PATH = path.resolve(HERE, "../ops/qualify-openshell-canary.mjs");
+
+const SANDBOX_IMAGE = `ghcr.io/octogee-ai/octogee-cloud/octogee-openshell-sandbox@sha256:${"a".repeat(64)}`;
+const DESKTOP_IMAGE = `octogee-computer-${"b".repeat(24)}`;
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(path.join(tmpdir(), "qualify-openshell-canary-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeLiveReceipt(overrides: Record<string, unknown> = {}) {
+  return {
+    schemaVersion: "1.0.0",
+    timestamp: "2026-12-20T00:00:00.000Z",
+    mode: "live",
+    liveVerified: true,
+    target: "builder",
+    verdict: "PASS",
+    passedCount: 9,
+    totalCount: 9,
+    supplementalSources: [],
+    fourLayersSummary: {
+      landlockHardRequirement: { passed: true, details: [] },
+      defaultDenyBinaryEgressAndFirewall: { passed: true, details: [] },
+      l7HttpMethodPathAllowlist: { passed: true, details: [] },
+      supervisorCredentialBrokering: { passed: true, details: [] },
+      allPassed: true,
+    },
+    gates: [
+      { id: "PT-1", title: "Isolation", verdict: "PASS", checks: [], failures: [] },
+      { id: "PT-9", title: "Guardrails", verdict: "PASS", checks: [], failures: [] },
+    ],
+    ...overrides,
+  };
+}
+
+describe("qualify-openshell-canary qualify subcommand", () => {
+  it("invokes the qualification CLI in live mode via child process, hashes the canonical receipt, and emits Helm promotion provenance", () => {
+    const dir = makeTempDir();
+    const receiptOut = path.join(dir, "live-receipt.json");
+    const canonicalReceipt = `${JSON.stringify(makeLiveReceipt(), null, 2)}\n`;
+    const expectedSha = createHash("sha256").update(canonicalReceipt, "utf8").digest("hex");
+
+    const capturedCalls: Array<{ cmd: string; args: string[] }> = [];
+    const parsed = parseCliArgs([
+      "qualify",
+      "--gateway-id",
+      "gw-canary-01",
+      "--target",
+      "builder",
+      "--sandbox-image",
+      SANDBOX_IMAGE,
+      "--desktop-image",
+      DESKTOP_IMAGE,
+      "--receipt-out",
+      receiptOut,
+      "--",
+      "--policy-file",
+      "/etc/octogee/openshell/policy.yaml",
+    ]);
+
+    const result = runQualify(parsed, {
+      spawnSync(cmd: string, args: string[]) {
+        capturedCalls.push({ cmd, args });
+        const outputIdx = args.indexOf("--output");
+        expect(outputIdx).toBeGreaterThan(-1);
+        writeFileSync(args[outputIdx + 1]!, canonicalReceipt, "utf8");
+        return { status: 0, stdout: canonicalReceipt, stderr: "" };
+      },
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(capturedCalls).toHaveLength(1);
+    expect(capturedCalls[0]!.args).toContain("--mode=live");
+    expect(capturedCalls[0]!.args).toContain("--target");
+    expect(capturedCalls[0]!.args).toContain("builder");
+    expect(capturedCalls[0]!.args).toContain("--policy-file");
+    expect(result.summary).toMatchObject({
+      verdict: "PASS",
+      gatewayId: "gw-canary-01",
+      target: "builder",
+      sandboxImage: SANDBOX_IMAGE,
+      qualifiedDesktopImage: DESKTOP_IMAGE,
+      qualificationReceiptSha256: expectedSha,
+      receiptMode: "live",
+      receiptVerdict: "PASS",
+      gatesPassed: 9,
+      gatesTotal: 9,
+      failures: [],
+      helmPromotion: {
+        openShellCanary: {
+          builder: {
+            gatewayId: "gw-canary-01",
+            image: SANDBOX_IMAGE,
+            qualifiedDesktopImage: DESKTOP_IMAGE,
+            qualificationReceiptSha256: expectedSha,
+          },
+        },
+      },
+    });
+  });
+
+  it("rejects offline-selftest receipts, FAIL verdicts, and target mismatches", () => {
+    const offlineSummary = evaluateQualificationReceipt(
+      JSON.stringify(makeLiveReceipt({ mode: "offline-selftest", liveVerified: false })),
+      {
+        gatewayId: "gw-canary-01",
+        target: "builder",
+        sandboxImage: SANDBOX_IMAGE,
+        qualifiedDesktopImage: DESKTOP_IMAGE,
+      },
+    );
+    expect(offlineSummary.verdict).toBe("FAIL");
+    expect(offlineSummary.helmPromotion).toBeUndefined();
+    expect(offlineSummary.failures.some((msg: string) => msg.includes('mode must be "live"'))).toBe(true);
+
+    const failSummary = evaluateQualificationReceipt(
+      JSON.stringify(makeLiveReceipt({ verdict: "FAIL", target: "shared-barn" })),
+      {
+        gatewayId: "gw-canary-01",
+        target: "builder",
+        sandboxImage: SANDBOX_IMAGE,
+        qualifiedDesktopImage: DESKTOP_IMAGE,
+      },
+    );
+    expect(failSummary.verdict).toBe("FAIL");
+    expect(failSummary.failures.some((msg: string) => msg.includes('verdict must be "PASS"'))).toBe(true);
+    expect(failSummary.failures.some((msg: string) => msg.includes('target must be "builder"'))).toBe(true);
+  });
+
+  it("validates CLI arguments and refuses attempts to override --mode", () => {
+    expect(() =>
+      parseCliArgs([
+        "qualify",
+        "--gateway-id",
+        "gw-canary-01",
+        "--sandbox-image",
+        SANDBOX_IMAGE,
+        "--desktop-image",
+        DESKTOP_IMAGE,
+        "--",
+        "--mode=offline",
+      ]),
+    ).toThrow(/cannot be overridden/);
+
+    expect(() =>
+      parseCliArgs([
+        "qualify",
+        "--gateway-id",
+        "gw-canary-01",
+        "--sandbox-image",
+        "registry.example/sandbox:latest",
+        "--desktop-image",
+        DESKTOP_IMAGE,
+      ]),
+    ).toThrow(/immutable @sha256/);
+
+    expect(() =>
+      parseCliArgs([
+        "qualify",
+        "--gateway-id",
+        "gw-canary-01",
+        "--sandbox-image",
+        SANDBOX_IMAGE,
+        "--desktop-image",
+        "octogee-computer-short",
+      ]),
+    ).toThrow(/octogee-computer-<24hex>/);
+  });
+
+  it("validates an existing live receipt via --receipt-file on the CLI entrypoint", () => {
+    const dir = makeTempDir();
+    const receiptPath = path.join(dir, "receipt.json");
+    const raw = `${JSON.stringify(makeLiveReceipt(), null, 2)}\n`;
+    writeFileSync(receiptPath, raw, "utf8");
+
+    const run = spawnSync(
+      process.execPath,
+      [
+        CLI_PATH,
+        "qualify",
+        "--gateway-id",
+        "gw-canary-01",
+        "--sandbox-image",
+        SANDBOX_IMAGE,
+        "--desktop-image",
+        DESKTOP_IMAGE,
+        "--receipt-file",
+        receiptPath,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(run.status, run.stderr).toBe(0);
+    const output = JSON.parse(run.stdout);
+    expect(output.verdict).toBe("PASS");
+    expect(output.qualificationReceiptSha256).toBe(createHash("sha256").update(raw, "utf8").digest("hex"));
+  });
+});
+
+describe("qualify-openshell-canary verify-withdrawal subcommand", () => {
+  const cleanWithdrawnConfig = {
+    plugins: {
+      allow: ["parallel"],
+      entries: {
+        parallel: { enabled: true },
+      },
+    },
+    agents: {
+      defaults: {},
+    },
+    tools: {
+      exec: { mode: "deny" },
+      deny: ["exec", "process"],
+    },
+  };
+
+  it("passes when openshell plugin is absent, exec/process are denied, and active slice containers are zero", () => {
+    const dir = makeTempDir();
+    const obsPath = path.join(dir, "observation.json");
+    writeFileSync(
+      obsPath,
+      JSON.stringify({
+        gatewayId: "gw-canary-01",
+        openclawConfig: cleanWithdrawnConfig,
+        activeSandboxContainers: 0,
+      }),
+      "utf8",
+    );
+
+    const lines: string[] = [];
+    const code = main(["verify-withdrawal", "--observation-file", obsPath], {
+      writeStdout: (text: string) => lines.push(text),
+    });
+    expect(code).toBe(0);
+    const parsed = JSON.parse(lines.join(""));
+    expect(parsed).toEqual({
+      verdict: "PASS",
+      gatewayId: "gw-canary-01",
+      checks: {
+        openshellPluginAbsent: true,
+        openshellSandboxBackendAbsent: true,
+        execModeDenied: true,
+        execAndProcessToolsDenied: true,
+        zeroActiveSliceContainers: true,
+      },
+      activeSliceContainerCount: 0,
+      failures: [],
+    });
+  });
+
+  it("supports --config-file paired with --slice-containers-file via CLI entrypoint", () => {
+    const dir = makeTempDir();
+    const configPath = path.join(dir, "openclaw.json");
+    const containersPath = path.join(dir, "containers.json");
+    writeFileSync(configPath, JSON.stringify(cleanWithdrawnConfig), "utf8");
+    writeFileSync(containersPath, "[]\n", "utf8");
+
+    const run = spawnSync(
+      process.execPath,
+      [
+        CLI_PATH,
+        "verify-withdrawal",
+        "--gateway-id",
+        "gw-canary-01",
+        "--config-file",
+        configPath,
+        "--slice-containers-file",
+        containersPath,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(run.status, run.stderr).toBe(0);
+    expect(JSON.parse(run.stdout).verdict).toBe("PASS");
+  });
+
+  it("fails closed when openshell plugin remains, exec is not denied, deny list is incomplete, or slice containers linger", () => {
+    const failed = evaluateWithdrawalObservation({
+      gatewayId: "gw-canary-01",
+      openclawConfig: {
+        plugins: { entries: { openshell: { enabled: false } } },
+        agents: { defaults: { sandbox: { backend: "openshell" } } },
+        tools: { exec: { mode: "allow" }, deny: ["exec"] },
+      },
+      sliceContainers: ["sbx-leftover-1"],
+    });
+
+    expect(failed.verdict).toBe("FAIL");
+    expect(failed.activeSliceContainerCount).toBe(1);
+    expect(failed.checks).toEqual({
+      openshellPluginAbsent: false,
+      openshellSandboxBackendAbsent: false,
+      execModeDenied: false,
+      execAndProcessToolsDenied: false,
+      zeroActiveSliceContainers: false,
+    });
+    expect(failed.failures).toHaveLength(5);
+  });
+});

@@ -94,6 +94,60 @@ describe("glm-controller chart", () => {
     expect(() => helmTemplate({ ...settings, "openShellCanary.builder.gatewayId": "" })).toThrow(/exact gatewayId/);
     expect(() => helmTemplate({ ...settings, "openShellCanary.shared.image": "sandbox:latest" })).toThrow(/digest-pinned/);
     expect(() => helmTemplate({ ...settings, "openShellCanary.shared.networkPolicy.port": "443" })).toThrow(/must match/);
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_RECEIPT_SHA256).toBeUndefined();
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_DESKTOP_IMAGE).toBeUndefined();
+  });
+
+  it("validates and emits optional Builder OpenShell qualification receipt and desktop image metadata", () => {
+    const image = "registry.example/sandbox@sha256:" + "a".repeat(64);
+    const receiptSha = "b".repeat(64);
+    const desktopImage = "octogee-computer-" + "c".repeat(24);
+    const baseSettings = {
+      "global.computer.enabled": "true",
+      "global.computer.projectId": "octogee-test",
+      "global.computer.vmSpec.desktop": "omarchy",
+      "global.computer.kubernetesApiHost": "10.0.0.1",
+      "openShellCanary.builder.gatewayId": "gw-test",
+      "openShellCanary.builder.image": image,
+    };
+
+    const withMetadata = parse(
+      findDoc(
+        helmTemplate({
+          ...baseSettings,
+          "openShellCanary.builder.qualificationReceiptSha256": receiptSha,
+          "openShellCanary.builder.qualifiedDesktopImage": desktopImage,
+        }),
+        "Deployment",
+        "glm-controller",
+      )!,
+    );
+    const env = Object.fromEntries(
+      withMetadata.spec.template.spec.containers[0].env.map((entry: { name: string; value?: string }) => [
+        entry.name,
+        entry.value,
+      ]),
+    );
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_RECEIPT_SHA256).toBe(receiptSha);
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_DESKTOP_IMAGE).toBe(desktopImage);
+
+    for (const badSha of ["not-a-sha", "A".repeat(64), "b".repeat(63), "g".repeat(64)]) {
+      expect(() =>
+        helmTemplate({
+          ...baseSettings,
+          "openShellCanary.builder.qualificationReceiptSha256": badSha,
+        }),
+      ).toThrow("Builder OpenShell qualificationReceiptSha256 must be a 64-character lowercase hex SHA-256 digest");
+    }
+
+    for (const badImage of ["octogee-computer-short", "octogee-computer-" + "C".repeat(24), "other-" + "c".repeat(24)]) {
+      expect(() =>
+        helmTemplate({
+          ...baseSettings,
+          "openShellCanary.builder.qualifiedDesktopImage": badImage,
+        }),
+      ).toThrow("Builder OpenShell qualifiedDesktopImage must match octogee-computer-<24hex>");
+    }
   });
 
   it("renders PostgreSQL credentials and migrations without the umbrella chart", () => {

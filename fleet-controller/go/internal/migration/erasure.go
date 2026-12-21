@@ -80,9 +80,10 @@ func BuildAnonymousArchiveRecord(deletionID string, verification DeletionVerific
 }
 
 type DeprovisionUserDeps struct {
-	UnmountFromGateway func(ctx context.Context, gatewayID, slug string) error
-	EraseAgentStores   func(ctx context.Context, targets []PostgresAgentStoreTarget) error
-	RetireNativeVM     func(ctx context.Context, gatewayID string) error
+	UnmountFromGateway       func(ctx context.Context, gatewayID, slug string) error
+	EraseAgentStores         func(ctx context.Context, targets []PostgresAgentStoreTarget) error
+	RetireNativeVM           func(ctx context.Context, gatewayID string) error
+	PurgeOpenShellWorkspaces func(ctx context.Context, agentIDs []string) error
 }
 
 type DeprovisionUserInput struct {
@@ -90,6 +91,7 @@ type DeprovisionUserInput struct {
 	Slug              string
 	GatewayID         string
 	IsNativeVM        bool
+	AgentIDs          []string
 	AgentStoreTargets []PostgresAgentStoreTarget
 }
 
@@ -110,6 +112,17 @@ func ExecuteUserDeprovision(ctx context.Context, store *platformstate.Store, dep
 	if len(in.AgentStoreTargets) > 0 && deps.EraseAgentStores != nil {
 		if err := deps.EraseAgentStores(ctx, in.AgentStoreTargets); err != nil {
 			return err
+		}
+	}
+	if deps.PurgeOpenShellWorkspaces != nil {
+		agentIDs := in.AgentIDs
+		if len(agentIDs) == 0 && in.Slug != "" {
+			agentIDs = DeriveUserOpenShellAgentIDs(in.Slug, nil)
+		}
+		if len(agentIDs) > 0 {
+			if err := deps.PurgeOpenShellWorkspaces(ctx, agentIDs); err != nil {
+				return err
+			}
 		}
 	}
 	if store != nil && in.GatewayID != "" {

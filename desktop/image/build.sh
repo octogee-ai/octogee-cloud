@@ -89,19 +89,29 @@ fi
 openshell_env_args=""
 if [[ -n "${OCTOGEE_INSTALL_OPENSHELL:-}" ]]; then
   [[ "$OCTOGEE_INSTALL_OPENSHELL" =~ ^[01]$ ]] || { echo "invalid OCTOGEE_INSTALL_OPENSHELL (expected 0 or 1)" >&2; exit 2; }
-  openshell_env_args+=" OCTOGEE_INSTALL_OPENSHELL='$OCTOGEE_INSTALL_OPENSHELL'"
 fi
 if [[ -n "${OPENSHELL_VERSION:-}" ]]; then
   [[ "$OPENSHELL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]] || { echo "invalid OPENSHELL_VERSION" >&2; exit 2; }
-  openshell_env_args+=" OPENSHELL_VERSION='$OPENSHELL_VERSION'"
 fi
 if [[ -n "${OPENSHELL_SHA256:-}" ]]; then
   [[ "$OPENSHELL_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid OPENSHELL_SHA256 (expected 64 lowercase hex chars)" >&2; exit 2; }
-  openshell_env_args+=" OPENSHELL_SHA256='$OPENSHELL_SHA256'"
 fi
 if [[ -n "${OPENSHELL_GATEWAY_SHA256:-}" ]]; then
   [[ "$OPENSHELL_GATEWAY_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid OPENSHELL_GATEWAY_SHA256 (expected 64 lowercase hex chars)" >&2; exit 2; }
-  openshell_env_args+=" OPENSHELL_GATEWAY_SHA256='$OPENSHELL_GATEWAY_SHA256'"
+fi
+if [[ "${OCTOGEE_INSTALL_OPENSHELL:-0}" == 1 || -n "${OPENSHELL_SHA256:-}" || -n "${OPENSHELL_GATEWAY_SHA256:-}" ]]; then
+  if [[ -n "${OCTOGEE_INSTALL_OPENSHELL:-}" ]]; then
+    openshell_env_args+=" OCTOGEE_INSTALL_OPENSHELL='$OCTOGEE_INSTALL_OPENSHELL'"
+  fi
+  if [[ -n "${OPENSHELL_VERSION:-}" ]]; then
+    openshell_env_args+=" OPENSHELL_VERSION='$OPENSHELL_VERSION'"
+  fi
+  if [[ -n "${OPENSHELL_SHA256:-}" ]]; then
+    openshell_env_args+=" OPENSHELL_SHA256='$OPENSHELL_SHA256'"
+  fi
+  if [[ -n "${OPENSHELL_GATEWAY_SHA256:-}" ]]; then
+    openshell_env_args+=" OPENSHELL_GATEWAY_SHA256='$OPENSHELL_GATEWAY_SHA256'"
+  fi
 fi
 service_account_args=()
 [[ -z "$SERVICE_ACCOUNT" ]] || service_account_args=(--service-account "$SERVICE_ACCOUNT")
@@ -282,11 +292,23 @@ for dropin in docker.service.d/10-octogee-home.conf sshd.service.d/10-octogee-ho
 done
 rm -rf /usr/share/octogee-image-stage
 systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-gateway-agent.service
+openshell_version=""
 if [ -x /usr/local/bin/openshell ] || [ -x /usr/local/bin/openshell-gateway ]; then
   systemctl enable octo-openshell-gateway.service
+  if [ -f /etc/octogee-computer.env ]; then
+    openshell_version="$(sed -n 's/^OPENSHELL_VERSION=//p' /etc/octogee-computer.env | head -n1)"
+  fi
+  if [ -z "$openshell_version" ] && [ -x /usr/local/bin/openshell ]; then
+    openshell_version="$(/usr/local/bin/openshell --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*' | head -n1 || true)"
+  fi
 fi
 printf '%s\n' "$IMAGE_NAME" > /etc/octogee-computer-image
-printf 'OMARCHY_ISO_VERSION=%s\nOMARCHY_VERSION=%s\nIMAGE_NAME=%s\n' "$OMARCHY_VERSION" "$INSTALLED_OMARCHY" "$IMAGE_NAME" > /etc/octogee-computer.env
+{
+  printf 'OMARCHY_ISO_VERSION=%s\nOMARCHY_VERSION=%s\nIMAGE_NAME=%s\n' "$OMARCHY_VERSION" "$INSTALLED_OMARCHY" "$IMAGE_NAME"
+  if [ -n "$openshell_version" ]; then
+    printf 'OPENSHELL_VERSION=%s\n' "$openshell_version"
+  fi
+} > /etc/octogee-computer.env
 systemctl stop docker.service docker.socket >/dev/null 2>&1 || true
 rm -f /home/octo/.ssh/authorized_keys /root/.ssh/authorized_keys
 : > /etc/machine-id

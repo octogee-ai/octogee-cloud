@@ -15,7 +15,89 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
+
+func (d *deploymentReconciler) openShellCleaner() migration.OpenShellWorkspaceCleaner {
+	if d.openshellCleaner != nil {
+		return d.openshellCleaner
+	}
+	if strings.EqualFold(strings.TrimSpace(d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"]), "false") {
+		return nil
+	}
+	raw := strings.TrimSpace(d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_JSON"])
+	if raw == "" {
+		return nil
+	}
+	cliBin := strings.TrimSpace(d.env["OCTOGEE_OPENSHELL_CLI_BIN"])
+	explicitEnabled := strings.EqualFold(strings.TrimSpace(d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"]), "true")
+	if cliBin == "" && !explicitEnabled {
+		return nil
+	}
+	var cfg struct {
+		Enabled         bool   `json:"enabled"`
+		Gateway         string `json:"gateway"`
+		GatewayEndpoint string `json:"gatewayEndpoint"`
+	}
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil || !cfg.Enabled || strings.TrimSpace(cfg.GatewayEndpoint) == "" {
+		return nil
+	}
+	return &migration.CliOpenShellWorkspaceCleaner{
+		Binary:          cliBin,
+		Gateway:         cfg.Gateway,
+		GatewayEndpoint: cfg.GatewayEndpoint,
+	}
+}
+
+func cleanupAgentIDs(c userCleanup) []string {
+	if len(c.AgentIDs) > 0 {
+		return c.AgentIDs
+	}
+	return migration.DeriveUserOpenShellAgentIDs(c.Slug, c.Projects)
+}
+
+func (d *deploymentReconciler) purgeOpenShellWorkspaces(ctx context.Context, c userCleanup) error {
+	cleaner := d.openShellCleaner()
+	if cleaner == nil {
+		return nil
+	}
+	var errs []error
+	for _, agentID := range cleanupAgentIDs(c) {
+		ws, err := migration.ExpectedSharedOpenShellWorkspace(agentID)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if err := cleaner.PurgeWorkspace(ctx, ws); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (d *deploymentReconciler) verifyOpenShellWorkspacesAbsent(ctx context.Context, c userCleanup) error {
+	cleaner := d.openShellCleaner()
+	if cleaner == nil {
+		return nil
+	}
+	var errs []error
+	for _, agentID := range cleanupAgentIDs(c) {
+		ws, err := migration.ExpectedSharedOpenShellWorkspace(agentID)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		absent, err := cleaner.VerifyWorkspaceAbsent(ctx, ws)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !absent {
+			errs = append(errs, fmt.Errorf("OpenShell workspace %s remains after erasure", ws))
+		}
+	}
+	return errors.Join(errs...)
+}
 
 func (d *deploymentReconciler) cleanupChat() (*hosts.MattermostChatHost, error) {
 	if d.env["MM_URL"] == "" || d.env["MM_ADMIN_TOKEN"] == "" {
@@ -144,12 +226,15 @@ func (d *deploymentReconciler) eraseUserExternal(ctx context.Context, job platfo
 		}
 		chatErr = chat.Erase(ctx, spec)
 	}
-	return errors.Join(gitErr, chatErr, d.cleanupStorage(ctx, c, false), d.cleanupCredentials(ctx, c, false))
+	return errors.Join(gitErr, chatErr, d.purgeOpenShellWorkspaces(ctx, c), d.cleanupStorage(ctx, c, false), d.cleanupCredentials(ctx, c, false))
 }
 
 func (d *deploymentReconciler) verifyUserExternal(ctx context.Context, job platformstate.UserDeletionJob) error {
 	c, err := d.externalCleanupScope(ctx, job)
 	if err != nil {
+		return err
+	}
+	if err := d.verifyOpenShellWorkspacesAbsent(ctx, c); err != nil {
 		return err
 	}
 	if err := d.cleanupStorage(ctx, c, true); err != nil {

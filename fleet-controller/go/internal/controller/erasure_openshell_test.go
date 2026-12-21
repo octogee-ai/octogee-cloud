@@ -1,0 +1,161 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
+)
+
+type fakeOpenShellCleaner struct {
+	purged   []string
+	verified []string
+	present  map[string]bool
+	purgeErr error
+	verErr   error
+}
+
+func (f *fakeOpenShellCleaner) PurgeWorkspace(ctx context.Context, workspace string) error {
+	f.purged = append(f.purged, workspace)
+	if f.purgeErr != nil {
+		return f.purgeErr
+	}
+	delete(f.present, workspace)
+	return nil
+}
+
+func (f *fakeOpenShellCleaner) VerifyWorkspaceAbsent(ctx context.Context, workspace string) (bool, error) {
+	f.verified = append(f.verified, workspace)
+	if f.verErr != nil {
+		return false, f.verErr
+	}
+	return !f.present[workspace], nil
+}
+
+func TestOpenShellCleanerSelection(t *testing.T) {
+	// Default: nil when no OpenShell canary cleanup configured.
+	d := &deploymentReconciler{env: map[string]string{}}
+	if d.openShellCleaner() != nil {
+		t.Fatal("expected nil cleaner by default")
+	}
+
+	// Canary JSON alone without explicit cleanup enable / CLI bin: stays nil.
+	d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_JSON"] = `{"enabled":true,"gateway":"openshell","gatewayEndpoint":"https://worker.example:8080"}`
+	if d.openShellCleaner() != nil {
+		t.Fatal("expected nil cleaner without explicit cleanup enable or CLI bin")
+	}
+
+	// Explicit cleanup enable activates CliOpenShellWorkspaceCleaner.
+	d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"] = "true"
+	cleaner := d.openShellCleaner()
+	cli, ok := cleaner.(*migration.CliOpenShellWorkspaceCleaner)
+	if !ok || cli == nil || cli.GatewayEndpoint != "https://worker.example:8080" || cli.Gateway != "openshell" {
+		t.Fatalf("unexpected cleaner: %#v", cleaner)
+	}
+
+	// Kill switch disables CLI cleaner even if CLI bin is set.
+	d.env["OCTOGEE_OPENSHELL_CLI_BIN"] = "/usr/local/bin/openshell"
+	d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"] = "false"
+	if d.openShellCleaner() != nil {
+		t.Fatal("expected kill switch to disable OpenShell cleaner")
+	}
+
+	// Injected cleaner always wins.
+	injected := &fakeOpenShellCleaner{}
+	d.openshellCleaner = injected
+	if d.openShellCleaner() != injected {
+		t.Fatal("expected injected cleaner to take precedence")
+	}
+}
+
+func TestReadCleanupAgentIDsBackwardCompatibilityAndValidation(t *testing.T) {
+	uid := "u1"
+	slug := "alice"
+	base := map[string]any{
+		"uid":                            uid,
+		"slug":                           slug,
+		"projectAgentMmUserIds":          []any{},
+		"projectAgentCredentialDocPaths": []any{},
+		"repoNames":                      []any{},
+		"chatArtifactIds":                []any{},
+	}
+	// Legacy cleanup context without agentIds remains valid.
+	if _, err := readCleanup(platformstate.UserDeletionJob{UID: &uid, Slug: &slug, CleanupContext: base}); err != nil {
+		t.Fatalf("expected legacy cleanup context to decode: %v", err)
+	}
+	// New cleanup context with agentIds decodes cleanly.
+	withAgents := map[string]any{
+		"uid":                            uid,
+		"slug":                           slug,
+		"projectSlugs":                   []any{"web"},
+		"agentIds":                       []any{"octogee-alice-coach", "octogee-alice-proj-web-coach"},
+		"projectAgentMmUserIds":          []any{},
+		"projectAgentCredentialDocPaths": []any{},
+		"repoNames":                      []any{},
+		"chatArtifactIds":                []any{},
+	}
+	c, err := readCleanup(platformstate.UserDeletionJob{UID: &uid, Slug: &slug, CleanupContext: withAgents})
+	if err != nil {
+		t.Fatalf("expected cleanup context with agentIds to decode: %v", err)
+	}
+	if !reflect.DeepEqual(c.AgentIDs, []string{"octogee-alice-coach", "octogee-alice-proj-web-coach"}) {
+		t.Fatalf("unexpected agentIds: %v", c.AgentIDs)
+	}
+	// Invalid agentId is rejected.
+	bad := map[string]any{
+		"uid":                            uid,
+		"slug":                           slug,
+		"agentIds":                       []any{"bad/id"},
+		"projectAgentMmUserIds":          []any{},
+		"projectAgentCredentialDocPaths": []any{},
+		"repoNames":                      []any{},
+		"chatArtifactIds":                []any{},
+	}
+	if _, err := readCleanup(platformstate.UserDeletionJob{UID: &uid, Slug: &slug, CleanupContext: bad}); err == nil {
+		t.Fatal("expected invalid agentId to be rejected")
+	}
+}
+
+func TestPurgeAndVerifyOpenShellWorkspaces(t *testing.T) {
+	wsMain, err := migration.ExpectedSharedOpenShellWorkspace("octogee-alice-coach")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsProj, err := migration.ExpectedSharedOpenShellWorkspace("octogee-alice-proj-web-coach")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleaner := &fakeOpenShellCleaner{
+		present: map[string]bool{
+			wsMain: true,
+			wsProj: true,
+		},
+	}
+	d := &deploymentReconciler{openshellCleaner: cleaner}
+
+	// Fallback derivation from Slug + Projects when AgentIDs was not captured.
+	c := userCleanup{Slug: "alice", Projects: []string{"web"}}
+	if err := d.verifyOpenShellWorkspacesAbsent(context.Background(), c); err == nil || !strings.Contains(err.Error(), "remains after erasure") {
+		t.Fatalf("expected verify error while workspaces remain, got %v", err)
+	}
+	if err := d.purgeOpenShellWorkspaces(context.Background(), c); err != nil {
+		t.Fatalf("purgeOpenShellWorkspaces: %v", err)
+	}
+	want := []string{wsMain, wsProj}
+	if !reflect.DeepEqual(cleaner.purged, want) {
+		t.Fatalf("purged = %v, want %v", cleaner.purged, want)
+	}
+	if err := d.verifyOpenShellWorkspacesAbsent(context.Background(), c); err != nil {
+		t.Fatalf("verifyOpenShellWorkspacesAbsent after purge: %v", err)
+	}
+
+	// Explicit AgentIDs path + error propagation.
+	cleaner.purgeErr = errors.New("gateway unreachable")
+	if err := d.purgeOpenShellWorkspaces(context.Background(), userCleanup{AgentIDs: []string{"octogee-alice-coach"}}); err == nil {
+		t.Fatal("expected purge error to propagate")
+	}
+}

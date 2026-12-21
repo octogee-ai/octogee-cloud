@@ -1578,6 +1578,9 @@ func ConvergeOnce(
 		if outstandingCheckpointRequestedAt(signal) == nil {
 			SyncUserDesk(ctx, deps, bundle)
 		}
+		if err := WithdrawOpenShellState(ctx, deps, bundle); err != nil {
+			return state, err
+		}
 		inspectUnusedScratch(ctx, deps, identity.InstanceID)
 		if next.PendingImagePrune != nil && deps.Now() >= next.PendingImagePrune.DueAt {
 			reclaimUnusedImages(ctx, deps, next.PendingImagePrune.BundleVersion)
@@ -1586,6 +1589,9 @@ func ConvergeOnce(
 		return checkpointHomeIfDue(ctx, deps, bundle, signal, next, scheduledDue), nil
 	}
 	if err := applyDecision(ctx, deps, bundle, plan, decision, running, identity.InstanceID); err != nil {
+		return state, err
+	}
+	if err := WithdrawOpenShellState(ctx, deps, bundle); err != nil {
 		return state, err
 	}
 	pendingPrune := scheduleOrReclaimUnusedImages(ctx, deps, bundle.Version)

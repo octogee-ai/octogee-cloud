@@ -56,7 +56,12 @@ record_image_identity() {
   local installed
   installed="$(omarchy version)" || return 1
   [[ "$installed" == "$OMARCHY_PACKAGE_VERSION" ]] || { echo "installed Omarchy $installed does not match pinned package $OMARCHY_PACKAGE_VERSION" >&2; return 1; }
-  printf 'OMARCHY_ISO_VERSION=%s\nOMARCHY_VERSION=%s\nIMAGE_NAME=%s\n' "$OMARCHY_VERSION" "$installed" "$IMAGE_NAME" > /etc/octogee-computer.env
+  {
+    printf 'OMARCHY_ISO_VERSION=%s\nOMARCHY_VERSION=%s\nIMAGE_NAME=%s\n' "$OMARCHY_VERSION" "$installed" "$IMAGE_NAME"
+    if [[ -n "${OPENSHELL_VERSION:-}" ]] && { [[ -x "${OPENSHELL_INSTALL_DIR:-/usr/local/bin}/openshell" ]] || [[ -x "${OPENSHELL_INSTALL_DIR:-/usr/local/bin}/openshell-gateway" ]]; }; then
+      printf 'OPENSHELL_VERSION=%s\n' "$OPENSHELL_VERSION"
+    fi
+  } > /etc/octogee-computer.env
 }
 
 enroll_boot_unlock_key() {
