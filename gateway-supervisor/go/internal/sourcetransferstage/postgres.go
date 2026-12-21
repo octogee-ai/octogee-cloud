@@ -389,16 +389,16 @@ func isDetachedDoctorBackupPath(agent, path string, entry fs.DirEntry) (inBackup
 }
 
 func isAllowedDetachedDir(dir, agent, sessions, codexHome, path string, inSessions, inCodexHome, inBackupDir bool) bool {
-	return path == dir || path == agent || path == sessions || inSessions || inCodexHome || inBackupDir
+	return path == dir || path == agent || path == sessions || path == codexHome || inSessions || inCodexHome || inBackupDir
 }
 
-func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, expected fleetbroker.AgentAnchor) (string, error) {
-	dir := filepath.Join(root, "agents", expected.AgentID)
+func inspectDetachedAgent(ctx context.Context, root, agentID string) (bool, string, error) {
+	dir := filepath.Join(root, "agents", agentID)
 	agent := filepath.Join(dir, "agent")
 	sessions := filepath.Join(dir, "sessions")
 	codexHome := filepath.Join(agent, "codex-home")
 	if info, err := os.Lstat(agent); err != nil || !info.IsDir() {
-		return "detached-agent-dir", errHandoff
+		return false, "detached-agent-dir", errHandoff
 	}
 	needsHeldAnchor := false
 	failReason := ""
@@ -411,7 +411,7 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 			failReason = "detached-meta"
 			return err
 		}
-		inCodexHome := path == codexHome || strings.HasPrefix(path, codexHome+string(filepath.Separator))
+		inCodexHome := strings.HasPrefix(path, codexHome+string(filepath.Separator))
 		inBackupDir, isBackupFile := isDetachedDoctorBackupPath(agent, path, entry)
 		inAuxDir := inCodexHome || inBackupDir
 		if inAuxDir || isBackupFile {
@@ -452,6 +452,36 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 		return nil
 	})
 	if err != nil {
+		return false, failReason, err
+	}
+	return needsHeldAnchor, "", nil
+}
+
+// InspectOrphanedDetachedAgent validates a single owner agent directory using the
+// same strict tree, portable-store, and detached-agent checks as PostgresHandoff.
+// It returns needsHeldAnchor=true only when no SQLite agent store exists on disk
+// and the directory holds non-empty detached state requiring a held anchor.
+func InspectOrphanedDetachedAgent(ctx context.Context, root, slug, agentID string) (bool, string, error) {
+	if !identity.IsValidUsername(slug) || agentID == "" || agentID == "." || agentID == ".." || filepath.Base(agentID) != agentID || strings.Contains(agentID, string(filepath.Separator)) {
+		return false, "detached-agent-dir", errHandoff
+	}
+	sources := []TransferSource{{Cwd: root, Path: filepath.Join("agents", agentID)}}
+	if _, _, err := AdmitSourceTree(root, slug, sources); err != nil {
+		return false, "source-tree", err
+	}
+	stores, err := findPortableAgentStores(sources)
+	if err != nil {
+		return false, "stores", err
+	}
+	if len(stores) != 0 {
+		return false, "stores", errHandoff
+	}
+	return inspectDetachedAgent(ctx, root, agentID)
+}
+
+func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, expected fleetbroker.AgentAnchor) (string, error) {
+	needsHeldAnchor, failReason, err := inspectDetachedAgent(ctx, root, expected.AgentID)
+	if err != nil {
 		return failReason, err
 	}
 	if !needsHeldAnchor {
@@ -475,6 +505,9 @@ func (h PostgresHandoff) verifyHeldAnchor(ctx context.Context, root string, expe
 	}
 	entries, err := os.ReadDir(base)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "held-dir-missing", err
+		}
 		return "held-dir", err
 	}
 	found := false

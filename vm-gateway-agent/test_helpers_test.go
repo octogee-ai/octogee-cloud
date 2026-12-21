@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -570,6 +572,44 @@ func (f *fakeAgentFs) ReadDir(p string) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+type fakeFileInfo struct {
+	name  string
+	size  int64
+	mode  os.FileMode
+	isDir bool
+}
+
+func (i fakeFileInfo) Name() string       { return i.name }
+func (i fakeFileInfo) Size() int64        { return i.size }
+func (i fakeFileInfo) Mode() os.FileMode  { return i.mode }
+func (i fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (i fakeFileInfo) IsDir() bool        { return i.isDir }
+func (i fakeFileInfo) Sys() any           { return nil }
+
+func (f *fakeAgentFs) Lstat(p string) (fs.FileInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	clean := strings.TrimRight(p, "/")
+	if v, ok := f.files[clean]; ok {
+		return fakeFileInfo{name: path.Base(clean), size: int64(len(v.content)), mode: v.mode & os.ModePerm}, nil
+	}
+	if f.dirs[clean] {
+		return fakeFileInfo{name: path.Base(clean), mode: os.ModeDir | 0o755, isDir: true}, nil
+	}
+	prefix := clean + "/"
+	for k := range f.files {
+		if strings.HasPrefix(k, prefix) {
+			return fakeFileInfo{name: path.Base(clean), mode: os.ModeDir | 0o755, isDir: true}, nil
+		}
+	}
+	for k := range f.dirs {
+		if strings.HasPrefix(k, prefix) {
+			return fakeFileInfo{name: path.Base(clean), mode: os.ModeDir | 0o755, isDir: true}, nil
+		}
+	}
+	return nil, os.ErrNotExist
 }
 
 func (f *fakeAgentFs) Remove(p string) error {

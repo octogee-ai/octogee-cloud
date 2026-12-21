@@ -1549,20 +1549,42 @@ func TestWriteBundleUserClaimRemovesPrelaunchAnchorsOnGatewayMove(t *testing.T) 
 	}
 	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bOld, nil) }, clock, nil, nil, nil, "")
 	openclawDir := "/srv/octogee/volumes/data/.openclaw"
-	anchorDir := openclawDir + "/.octogee-prelaunch-anchors/held-abc123"
-	anchorFile := anchorDir + "/octogee-bob-coach.sqlite"
+	anchorRoot := openclawDir + "/.octogee-prelaunch-anchors"
+	staleDir := anchorRoot + "/held-abc123"
+	detachedAnchorFile := staleDir + "/octogee-bob-coach.sqlite"
+	liveAnchorFile := staleDir + "/octogee-bob-proj-live-coach.sqlite"
+	orphanAnchorFile := anchorRoot + "/held-orphan1/octogee-bob-proj-orphan-coach.sqlite"
+	junkFile := anchorRoot + "/stray.tmp"
 
 	if err := WriteBundleUserClaim(h.d, bOld); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.d.Fs.Mkdir(anchorDir); err != nil {
+	// Detached agent: agents/octogee-bob-coach exists with NO openclaw-agent.sqlite (sole remaining anchor).
+	if err := h.d.Fs.Mkdir(openclawDir + "/agents/octogee-bob-coach/agent"); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.d.Fs.WriteFile(anchorFile, "old-store-anchor", 0o600); err != nil {
+	// Live agent: agents/octogee-bob-proj-live-coach/agent/openclaw-agent.sqlite EXISTS (held anchor is stale).
+	if err := h.d.Fs.WriteFile(openclawDir+"/agents/octogee-bob-proj-live-coach/agent/openclaw-agent.sqlite", "live-db", 0o600); err != nil {
 		t.Fatal(err)
+	}
+	// Populate held anchors (detached, live, orphan) and non-held junk.
+	for _, dir := range []string{staleDir, anchorRoot + "/held-orphan1"} {
+		if err := h.d.Fs.Mkdir(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for file, content := range map[string]string{
+		detachedAnchorFile: "detached-sole-anchor",
+		liveAnchorFile:     "stale-live-anchor",
+		orphanAnchorFile:   "orphan-anchor",
+		junkFile:           "junk",
+	} {
+		if err := h.d.Fs.WriteFile(file, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	// Same gateway claim update must keep prelaunch anchors intact.
+	// Same gateway claim update must keep all prelaunch anchors intact.
 	clock.Set(2_000)
 	gen10 := int64(10)
 	bSameGw := homeBundleFixture()
@@ -1576,11 +1598,14 @@ func TestWriteBundleUserClaimRemovesPrelaunchAnchorsOnGatewayMove(t *testing.T) 
 	if err := WriteBundleUserClaim(h.d, bSameGw); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := h.d.Fs.ReadFile(anchorFile); err != nil || got == nil {
-		t.Fatalf("expected same-gateway claim update to keep %s, got (%v, %v)", anchorFile, got, err)
+	for _, f := range []string{detachedAnchorFile, liveAnchorFile, orphanAnchorFile, junkFile} {
+		if got, err := h.d.Fs.ReadFile(f); err != nil || got == nil {
+			t.Fatalf("expected same-gateway claim update to keep %s, got (%v, %v)", f, got, err)
+		}
 	}
 
-	// Moving the home's claim to a new gateway ID must purge .octogee-prelaunch-anchors.
+	// Moving the home's claim to a new gateway ID must preserve detached sole anchors
+	// while pruning stale anchors (live sqlite present / agent dir absent), empty held-* dirs, and junk.
 	clock.Set(3_000)
 	gen1 := int64(1)
 	bNewGw := homeBundleFixture()
@@ -1594,29 +1619,121 @@ func TestWriteBundleUserClaimRemovesPrelaunchAnchorsOnGatewayMove(t *testing.T) 
 	if err := WriteBundleUserClaim(h.d, bNewGw); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := h.d.Fs.ReadFile(anchorFile); err != nil || got != nil {
-		t.Fatalf("expected gateway claim move to remove %s, got (%v, %v)", anchorFile, got, err)
+	if got, err := h.d.Fs.ReadFile(detachedAnchorFile); err != nil || got == nil || *got != "detached-sole-anchor" {
+		t.Fatalf("expected gateway move to preserve detached sole anchor %s, got (%v, %v)", detachedAnchorFile, got, err)
 	}
-	if entries, err := h.d.Fs.ReadDir(openclawDir + "/.octogee-prelaunch-anchors"); err != nil || len(entries) != 0 {
-		t.Fatalf("expected .octogee-prelaunch-anchors removed, got (%v, %v)", entries, err)
+	for _, removed := range []string{liveAnchorFile, orphanAnchorFile, junkFile} {
+		if got, err := h.d.Fs.ReadFile(removed); err != nil || got != nil {
+			t.Fatalf("expected gateway move to remove %s, got (%v, %v)", removed, got, err)
+		}
+	}
+	if entries, err := h.d.Fs.ReadDir(anchorRoot); err != nil || len(entries) != 1 || entries[0] != "held-abc123" {
+		t.Fatalf("expected only held-abc123 remaining in %s, got (%v, %v)", anchorRoot, entries, err)
 	}
 
-	// Also verify real osAgentFs.RemoveAll on nested directories and missing paths.
-	realRoot := filepath.Join(t.TempDir(), ".octogee-prelaunch-anchors")
-	if err := os.MkdirAll(filepath.Join(realRoot, "held-xyz789"), 0o700); err != nil {
+	// Once the detached agent gets a live openclaw-agent.sqlite, the next move prunes everything including .octogee-prelaunch-anchors.
+	if err := h.d.Fs.WriteFile(openclawDir+"/agents/octogee-bob-coach/agent/openclaw-agent.sqlite", "live-now", 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(realRoot, "held-xyz789", "octogee-bob-coach.sqlite"), []byte("x"), 0o600); err != nil {
+	clock.Set(4_000)
+	bThirdGw := homeBundleFixture()
+	bThirdGw.GatewayID = "bob-m-9999aaaa"
+	bThirdGw.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+		LeaseID:     "lease-new-2",
+		Generation:  &gen1,
+	}
+	if err := WriteBundleUserClaim(h.d, bThirdGw); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := h.d.Fs.ReadFile(detachedAnchorFile); err != nil || got != nil {
+		t.Fatalf("expected move after live sqlite restored to remove %s, got (%v, %v)", detachedAnchorFile, got, err)
+	}
+	if entries, err := h.d.Fs.ReadDir(anchorRoot); err != nil || len(entries) != 0 {
+		t.Fatalf("expected .octogee-prelaunch-anchors removed once empty, got (%v, %v)", entries, err)
+	}
+
+	// Verify real osAgentFs pruning preserves detached sole anchors, prunes stale/junk/symlinks,
+	// and removes empty directories cleanly.
+	tmpDir := t.TempDir()
+	realOpenClaw := filepath.Join(tmpDir, ".openclaw")
+	realRoot := filepath.Join(realOpenClaw, ".octogee-prelaunch-anchors")
+	realHeldKeep := filepath.Join(realRoot, "held-keep01")
+	realHeldKeep2 := filepath.Join(realRoot, "held-12345")
+	realHeldDrop := filepath.Join(realRoot, "held-drop01")
+	realHeldBadName := filepath.Join(realRoot, "held-notnumeric1")
+	for _, d := range []string{
+		filepath.Join(realOpenClaw, "agents", "octogee-bob-coach", "agent"),
+		filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-app-coach", "agent"),
+		filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-symlink-coach", "agent"),
+		filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-fileagent-coach"),
+		realHeldKeep,
+		realHeldKeep2,
+		realHeldDrop,
+		realHeldBadName,
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realKeepFile := filepath.Join(realHeldKeep, "octogee-bob-coach.sqlite")
+	realKeepFile2 := filepath.Join(realHeldKeep2, "octogee-bob-coach.sqlite")
+	realSymAnchor := filepath.Join(realHeldKeep, "octogee-bob-proj-symlink-coach.sqlite")
+	realFileDirAnchor := filepath.Join(realHeldDrop, "octogee-bob-proj-filedir-coach.sqlite")
+	realFileAgentAnchor := filepath.Join(realHeldKeep, "octogee-bob-proj-fileagent-coach.sqlite")
+	realBadNameAnchor := filepath.Join(realHeldBadName, "octogee-bob-coach.sqlite")
+	realLiveDB := filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-app-coach", "agent", "openclaw-agent.sqlite")
+	realDropFile := filepath.Join(realHeldDrop, "octogee-bob-proj-app-coach.sqlite")
+	realSymLink := filepath.Join(realRoot, "held-symlink")
+	realJunk := filepath.Join(realRoot, "junk")
+	// Regular file at agents/<id> and at agents/<id>/agent (must NOT fail with ENOTDIR).
+	realFileDir := filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-filedir-coach")
+	realFileAgent := filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-fileagent-coach", "agent")
+	for f, b := range map[string]string{
+		realKeepFile:        "keep-1",
+		realKeepFile2:       "keep-2",
+		realSymAnchor:       "keep-symlink-live",
+		realFileDirAnchor:   "drop-file-dir",
+		realFileAgentAnchor: "drop-file-agent",
+		realBadNameAnchor:   "drop-bad-name",
+		realLiveDB:          "live",
+		realDropFile:        "drop",
+		realJunk:            "junk",
+		realFileDir:         "not-a-dir",
+		realFileAgent:       "not-a-dir",
+	} {
+		if err := os.WriteFile(f, []byte(b), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(realLiveDB, realSymLink); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink at openclaw-agent.sqlite must NOT count as a live regular DB, so held anchor is preserved.
+	if err := os.Symlink(realLiveDB, filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-symlink-coach", "agent", "openclaw-agent.sqlite")); err != nil {
 		t.Fatal(err)
 	}
 	realFs := osAgentFs{}
-	if err := realFs.RemoveAll(realRoot); err != nil {
-		t.Fatalf("osAgentFs.RemoveAll(existing) = %v", err)
+	if err := prunePrelaunchAnchorsOnGatewayMove(realFs, realOpenClaw); err != nil {
+		t.Fatalf("prunePrelaunchAnchorsOnGatewayMove(real) = %v", err)
 	}
-	if _, err := os.Stat(realRoot); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected %s deleted, stat err = %v", realRoot, err)
+	for _, kept := range []string{realKeepFile, realKeepFile2, realSymAnchor, realFileAgentAnchor} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s preserved on real fs, stat err = %v", kept, err)
+		}
 	}
-	if err := realFs.RemoveAll(realRoot); err != nil {
-		t.Fatalf("osAgentFs.RemoveAll(missing) = %v", err)
+	for _, gone := range []string{realDropFile, realFileDirAnchor, realHeldDrop, realBadNameAnchor, realHeldBadName, realSymLink, realJunk} {
+		if _, err := os.Lstat(gone); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s removed on real fs, lstat err = %v", gone, err)
+		}
+	}
+	if _, err := os.Stat(realLiveDB); err != nil {
+		t.Fatalf("expected live db %s untouched, stat err = %v", realLiveDB, err)
+	}
+
+	// Missing .octogee-prelaunch-anchors on gateway move returns nil cleanly.
+	if err := prunePrelaunchAnchorsOnGatewayMove(realFs, filepath.Join(t.TempDir(), ".openclaw")); err != nil {
+		t.Fatalf("prunePrelaunchAnchorsOnGatewayMove(missing) = %v", err)
 	}
 }

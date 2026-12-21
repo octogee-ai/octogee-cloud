@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +44,7 @@ type AgentFs interface {
 	WriteFile(path, content string, mode os.FileMode) error
 	ReadFile(path string) (*string, error)
 	ReadDir(path string) ([]string, error)
+	Lstat(path string) (fs.FileInfo, error)
 	Remove(path string) error
 	RemoveAll(path string) error
 	Chown(path string, uid, gid int) error
@@ -745,7 +748,7 @@ func WriteBundleUserClaim(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) err
 		return err
 	}
 	if existing != nil && existing.GatewayID != claim.GatewayID {
-		if err := deps.Fs.RemoveAll(dir + "/.octogee-prelaunch-anchors"); err != nil {
+		if err := prunePrelaunchAnchorsOnGatewayMove(deps.Fs, dir); err != nil {
 			return err
 		}
 	}
@@ -766,6 +769,122 @@ func WriteBundleUserClaim(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) err
 		return err
 	}
 	return deps.Fs.Chown(file, AgentUID, AgentGID)
+}
+
+var prelaunchArchiveDirRe = regexp.MustCompile(`^held-([a-zA-Z0-9]{6}|[0-9]{1,10})$`)
+
+func prunePrelaunchAnchorsOnGatewayMove(afs AgentFs, openclawDir string) error {
+	base := openclawDir + "/.octogee-prelaunch-anchors"
+	baseInfo, err := afs.Lstat(base)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !baseInfo.IsDir() || baseInfo.Mode()&os.ModeSymlink != 0 {
+		return afs.RemoveAll(base)
+	}
+	agentsRoot := openclawDir + "/agents"
+	agentsInfo, err := afs.Lstat(agentsRoot)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	agentsDirValid := err == nil && agentsInfo.IsDir() && agentsInfo.Mode()&os.ModeSymlink == 0
+	entries, err := afs.ReadDir(base)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		entryPath := base + "/" + entry
+		info, err := afs.Lstat(entryPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !prelaunchArchiveDirRe.MatchString(entry) {
+			if err := afs.RemoveAll(entryPath); err != nil {
+				return err
+			}
+			continue
+		}
+		subEntries, err := afs.ReadDir(entryPath)
+		if err != nil {
+			return err
+		}
+		for _, name := range subEntries {
+			filePath := entryPath + "/" + name
+			finfo, err := afs.Lstat(filePath)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return err
+			}
+			if !finfo.Mode().IsRegular() || !strings.HasSuffix(name, ".sqlite") {
+				if err := afs.RemoveAll(filePath); err != nil {
+					return err
+				}
+				continue
+			}
+			agentID := strings.TrimSuffix(name, ".sqlite")
+			if agentID == "" || strings.Contains(agentID, "/") || agentID == "." || agentID == ".." {
+				if err := afs.RemoveAll(filePath); err != nil {
+					return err
+				}
+				continue
+			}
+			agentExists := false
+			liveExists := false
+			if agentsDirValid {
+				agentDir := agentsRoot + "/" + agentID
+				agentInfo, err := afs.Lstat(agentDir)
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				agentExists = err == nil && agentInfo.IsDir() && agentInfo.Mode()&os.ModeSymlink == 0
+				if agentExists {
+					agentSubDir := agentDir + "/agent"
+					subInfo, err := afs.Lstat(agentSubDir)
+					if err != nil && !errors.Is(err, os.ErrNotExist) {
+						return err
+					}
+					if err == nil && subInfo.IsDir() && subInfo.Mode()&os.ModeSymlink == 0 {
+						livePath := agentSubDir + "/openclaw-agent.sqlite"
+						liveInfo, err := afs.Lstat(livePath)
+						if err != nil && !errors.Is(err, os.ErrNotExist) {
+							return err
+						}
+						liveExists = err == nil && liveInfo.Mode().IsRegular()
+					}
+				}
+			}
+			if !agentExists || liveExists {
+				if err := afs.Remove(filePath); err != nil {
+					return err
+				}
+			}
+		}
+		remaining, err := afs.ReadDir(entryPath)
+		if err != nil {
+			return err
+		}
+		if len(remaining) == 0 {
+			if err := afs.Remove(entryPath); err != nil {
+				return err
+			}
+		}
+	}
+	remaining, err := afs.ReadDir(base)
+	if err != nil {
+		return err
+	}
+	if len(remaining) == 0 {
+		return afs.Remove(base)
+	}
+	return nil
 }
 
 func assertBootDiskHeadroom(deps *VmAgentDeps) (int64, error) {

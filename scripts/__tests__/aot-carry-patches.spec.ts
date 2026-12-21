@@ -156,19 +156,87 @@ function buildSyntheticAotFixture({
 }
 
 describe("OpenClaw AOT carry patches and verifier CLI", () => {
-  it("ships the three ordered production carry patches and the 88-plugin closure", () => {
+  it("ships the four ordered production carry patches and the 88-plugin closure", () => {
     const patches = readdirSync(defaultPatchesDir).filter(name => name.endsWith(".patch")).sort();
     expect(patches).toEqual([
       "0001-bound-launcher-inspection.patch",
       "0002-bun-standalone-support-staging.patch",
       "0003-bun-plugin-scanner-lazy-imports.patch",
+      "0004-node-host-launcher-standalone-entry.patch",
     ]);
+    const patch4 = readFileSync(join(defaultPatchesDir, "0004-node-host-launcher-standalone-entry.patch"), "utf8");
+    expect(patch4).toContain("import { isStandaloneRuntimeExecutable, resolveOpenClawCliInvocation } from \"./cli-invocation.mjs\";");
+    expect(patch4).toContain("entryPath: !selected.runtimeRoot && isStandaloneRuntimeExecutable() ? null : selected.entryPath,");
     const plugins = readFileSync(defaultPluginsFile, "utf8")
       .split(/\r?\n/)
       .map(line => line.trim())
       .filter(line => line.length > 0 && !line.startsWith("#"));
     expect(plugins).toHaveLength(88);
     expect(plugins).toEqual(expect.arrayContaining(["mattermost", "parallel", "codex", "openshell"]));
+  });
+
+  it("applies 0004-node-host-launcher-standalone-entry.patch cleanly and passes entryPath: null for standalone executables", () => {
+    const base = [
+      ...Array.from({ length: 17 }, (_, i) => `// line ${i + 1}`),
+      "import { Socket } from \"node:net\";",
+      "import path from \"node:path\";",
+      "import { pathToFileURL } from \"node:url\";",
+      "import { resolveOpenClawCliInvocation } from \"./cli-invocation.mjs\";",
+      "",
+      "const CHILD_ARGUMENT = \"--openclaw-node-host-child\";",
+      "const MANAGED_CHILD_ARGUMENT = \"--openclaw-node-host-managed-child\";",
+      "export async function runPatched(selected, childExecArgv = [], childArguments = [], restartArgs = []) {",
+      ...Array.from({ length: 556 }, (_, i) => `// line ${i + 26}`),
+      "      let readyKillTimer;",
+      "      const result = await new Promise((resolve, reject) => {",
+      "        const childInvocation = resolveOpenClawCliInvocation({",
+      "          entryPath: selected.entryPath,",
+      "          execArgv: childExecArgv,",
+      "          args: [...childArguments, ...restartArgs],",
+      "        });",
+      "        resolve(childInvocation);",
+      "      });",
+      "      return result;",
+      "}",
+      "",
+    ].join("\n");
+    const cliStub = [
+      "export function isStandaloneRuntimeExecutable() {",
+      "  return process.env.STUB_STANDALONE === \"1\";",
+      "}",
+      "export function resolveOpenClawCliInvocation(args) {",
+      "  return args;",
+      "}",
+      "",
+    ].join("\n");
+    const scratchCheckout = initGitRepo({
+      "node-host-launcher.mjs": base,
+      "cli-invocation.mjs": cliStub,
+    });
+    const patch4 = readFileSync(join(defaultPatchesDir, "0004-node-host-launcher-standalone-entry.patch"), "utf8");
+    execFileSync("git", ["-C", scratchCheckout, "apply", "--check"], { input: patch4 });
+    execFileSync("git", ["-C", scratchCheckout, "apply"], { input: patch4 });
+
+    const runCase = (standalone: boolean, selected: { runtimeRoot: string | null; entryPath: string }) => {
+      const res = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import { runPatched } from ${JSON.stringify(`file://${join(scratchCheckout, "tmp", "..", "node-host-launcher.mjs")}`)}; console.log(JSON.stringify(await runPatched(${JSON.stringify(selected)})));`,
+        ],
+        {
+          encoding: "utf8",
+          env: { ...process.env, STUB_STANDALONE: standalone ? "1" : "0" },
+        },
+      );
+      expect(res.status, res.stderr).toBe(0);
+      return JSON.parse(res.stdout) as { entryPath: string | null };
+    };
+
+    expect(runCase(true, { runtimeRoot: null, entryPath: "/$bunfs/root/openclaw" }).entryPath).toBeNull();
+    expect(runCase(true, { runtimeRoot: "/opt/openclaw", entryPath: "/opt/openclaw/openclaw.mjs" }).entryPath).toBe("/opt/openclaw/openclaw.mjs");
+    expect(runCase(false, { runtimeRoot: null, entryPath: "/app/openclaw.mjs" }).entryPath).toBe("/app/openclaw.mjs");
   });
 
   it("applies patches cleanly, skips already-applied patches idempotently, and supports --dry-run", () => {

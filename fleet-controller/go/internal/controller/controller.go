@@ -694,6 +694,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			GatewayGitKeys:                 releaseKeys,
 			RebuildPreflight:               deployments.surge.RebuildPreflight,
 			CheckUncommittedBuilderTarget:  deployments.checkUncommittedBuilderTarget,
+			QuarantineOrphanedAgentsRPC:    deployments.quarantineOrphanedAgentsRPC,
 			StrandedSourceRPC:              deployments.strandedSourceRPC,
 			CleanupRetargetStores:          deployments.cleanupRetargetStores,
 			Store:                          store,

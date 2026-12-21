@@ -1139,7 +1139,7 @@ func preservePrelaunchAgentAnchors(ctx context.Context, stateDir, slug, procRoot
 	var heldCheck []string
 	for _, entry := range entries {
 		aid := entry.Name()
-		if !prelaunchAgentIDRe.MatchString(aid) || !sysconfig.AgentIDBelongsToSlug(aid, slug) {
+		if !prelaunchAgentIDRe.MatchString(aid) || !sysconfig.AgentIDBelongsToConfigOwner(aid, slug) {
 			continue
 		}
 		file := runtimerestore.AgentStorePath(root, aid)
