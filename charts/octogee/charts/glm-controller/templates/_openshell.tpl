@@ -58,14 +58,13 @@
 {{- end }}
 {{- end }}
 {{- with (.Values.builderOpenShell | default dict).defaultImage }}
-{{- if not ((($.Values.global).computer | default dict).enabled) }}
-{{- fail "builderOpenShell.defaultImage requires global.computer.enabled" }}
-{{- end }}
 {{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}$" .) }}
 {{- fail "builderOpenShell.defaultImage requires a digest-pinned sandbox image" }}
 {{- end }}
+{{- if ((($.Values.global).computer | default dict).enabled) }}
 - name: OCTOGEE_BUILDER_OPENSHELL_DEFAULT_IMAGE
   value: {{ . | quote }}
+{{- end }}
 {{- end }}
 {{- end -}}
 

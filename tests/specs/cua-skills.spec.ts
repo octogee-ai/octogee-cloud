@@ -118,4 +118,26 @@ describe("vendored CUA computer skills", () => {
     writeFileSync(file, JSON.stringify(provenance));
     expect(() => install(f)).toThrow("cua-omarchy is not pinned to an exact commit");
   });
+
+  it("installs skills from a Bun AOT runtime root where native packages live under runtime/native/", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "cua-skills-aot-"));
+    roots.push(root);
+    const openclaw = path.join(root, "runtime");
+    const nativePkg = `@trycua/cua-driver-linux-${process.arch}-gnu`;
+    const aotNative = path.join(openclaw, `native/${nativePkg.replace("/", "+")}@0.38.0/${nativePkg}`);
+    const aotSdk = path.join(openclaw, "native/@trycua+cua-driver@0.38.0/@trycua/cua-driver");
+    mkdirSync(aotNative, { recursive: true });
+    mkdirSync(aotSdk, { recursive: true });
+    writeFileSync(path.join(aotNative, "package.json"), JSON.stringify({ version: "0.38.0" }));
+    writeFileSync(path.join(aotSdk, "package.json"), JSON.stringify({ version: "0.38.0" }));
+    const plugin = path.join(openclaw, "dist/extensions/cua-computer");
+    mkdirSync(plugin, { recursive: true });
+    writeFileSync(path.join(plugin, "package.json"), JSON.stringify({ dependencies: { "@trycua/cua-driver": "0.38.0" } }));
+    const source = path.join(root, "source");
+    cpSync(vendored, source, { recursive: true });
+    const destination = path.join(root, "skills");
+    execFileSync(process.execPath, [installer, openclaw, source, destination], { stdio: "pipe" });
+    expect(existsSync(path.join(destination, "cua-driver/SKILL.md"))).toBe(true);
+    expect(existsSync(path.join(destination, "cua-omarchy/SKILL.md"))).toBe(true);
+  });
 });

@@ -212,6 +212,8 @@ describe("glm-controller chart", () => {
     expect(env.OCTOGEE_BUILDER_OPENSHELL_ENABLED).toBeUndefined();
     expect(env.OCTOGEE_BUILDER_OPENSHELL_GATEWAYS).toBeUndefined();
     expect(() => helmTemplate({ ...settings, "builderOpenShell.defaultImage": "sandbox:latest" })).toThrow(/digest-pinned/);
+    const disabledVms = findDoc(helmTemplate({ "global.computer.enabled": "false", "builderOpenShell.defaultImage": image }), "Deployment", "glm-controller") ?? "";
+    expect(disabledVms).not.toContain("OCTOGEE_BUILDER_OPENSHELL_DEFAULT_IMAGE");
   });
 
   it("renders PostgreSQL credentials and migrations without the umbrella chart", () => {

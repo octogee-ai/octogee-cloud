@@ -60,5 +60,22 @@ describe("build-extensions.mjs", () => {
     const verified = spawnSync("node", [verify, staged], { encoding: "utf8", env });
     expect(verified.status, verified.stderr).toBe(0);
     expect(verified.stderr).toContain("ok: octogee-identity-tools");
+
+    const aotRoot = join(root, "opt-openclaw-aot/runtime");
+    mkdirSync(aotRoot, { recursive: true });
+    writeFileSync(join(root, "opt-openclaw-aot/manifest.json"), JSON.stringify({ mode: "aot" }));
+    writeFileSync(join(aotRoot, "openclaw-install-owner.json"), JSON.stringify({ schemaVersion: 1 }));
+    writeFileSync(join(aotRoot, "package.json"), JSON.stringify({
+      name: "openclaw",
+      exports: { "./plugin-sdk/plugin-entry": "./dist/plugin-sdk/plugin-entry.js" },
+    }));
+    const verifiedAot = spawnSync("node", [verify, staged, aotRoot], { encoding: "utf8", env });
+    expect(verifiedAot.status, verifiedAot.stderr).toBe(0);
+    expect(verifiedAot.stderr).toContain("ok: octogee-identity-tools");
+
+    writeFileSync(join(aotRoot, "package.json"), JSON.stringify({ name: "openclaw", exports: {} }));
+    const rejectedAot = spawnSync("node", [verify, staged, aotRoot], { encoding: "utf8", env });
+    expect(rejectedAot.status).toBe(1);
+    expect(rejectedAot.stderr).toContain("does not export openclaw/plugin-sdk/");
   }, 60_000);
 });
