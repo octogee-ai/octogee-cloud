@@ -253,7 +253,7 @@ func deadSurgeOwnerForAssignment(id, targetUID string, a platformstate.GatewayAs
 	return opID, true, nil
 }
 
-func (d *deploymentReconciler) inspectDeadSurgeOwners(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, targetUID string) (string, []platformstate.GatewayAssignment, map[string]platformstate.PlatformUserRecord, bool, error) {
+func (d *deploymentReconciler) inspectDeadSurgeOwners(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, targetUID string, requireExpiredHeartbeat bool) (string, []platformstate.GatewayAssignment, map[string]platformstate.PlatformUserRecord, bool, error) {
 	id := root.GatewayID
 	current, err := tx.Gateways.GetRoot(ctx, id)
 	if err != nil {
@@ -290,12 +290,14 @@ func (d *deploymentReconciler) inspectDeadSurgeOwners(ctx context.Context, tx *p
 	if !hasCandidate {
 		return "", nil, nil, false, nil
 	}
-	rt, err := tx.FleetRegistry.Get(ctx, id)
-	if err != nil {
-		return "", nil, nil, false, err
-	}
-	if expiredServingSharedHeartbeat(*current, rt, d.now().UnixMilli()) == 0 {
-		return "", nil, nil, false, nil
+	if requireExpiredHeartbeat {
+		rt, err := tx.FleetRegistry.Get(ctx, id)
+		if err != nil {
+			return "", nil, nil, false, err
+		}
+		if expiredServingSharedHeartbeat(*current, rt, d.now().UnixMilli()) == 0 {
+			return "", nil, nil, false, nil
+		}
 	}
 	var deadOwner string
 	var deadAssignments []platformstate.GatewayAssignment
@@ -322,37 +324,64 @@ func (d *deploymentReconciler) inspectDeadSurgeOwners(ctx context.Context, tx *p
 	return deadOwner, deadAssignments, users, len(deadAssignments) > 0, nil
 }
 
-func (d *deploymentReconciler) recoverDeadSurgeOwners(ctx context.Context, root platformstate.GatewayRoot, observed []surge.SurgePod, target surge.SurgePod) error {
+func (d *deploymentReconciler) recoverDeadSurgeOwners(ctx context.Context, root platformstate.GatewayRoot, observed []surge.SurgePod, source *surge.SurgePod, target surge.SurgePod) (bool, error) {
 	id := root.GatewayID
+	requireExpiredHeartbeat := source == nil
 	var deadOwner string
 	var eligible bool
 	err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "surge.inspect-dead-owner", ReadOnly: true}, func(tx *platformstate.Store) error {
 		var txErr error
-		deadOwner, _, _, eligible, txErr = d.inspectDeadSurgeOwners(ctx, tx, root, target.UID)
+		deadOwner, _, _, eligible, txErr = d.inspectDeadSurgeOwners(ctx, tx, root, target.UID, requireExpiredHeartbeat)
 		return txErr
 	})
 	if err != nil || !eligible {
-		return err
+		return false, err
 	}
 	live, liveSnap, err := d.freshObservedPods(ctx, id, observed)
 	if err != nil {
-		return err
+		return false, err
 	}
 	deadPodUID := strings.TrimPrefix(deadOwner, "surge-"+id+"-")
-	if len(live) != 1 || len(liveSnap.Pods) != 1 || liveSnap.Pods[0].UID != target.UID || liveSnap.Pods[0].Ready ||
-		slices.Contains(liveSnap.ObservedPodUIDs, deadPodUID) {
-		return errors.New("pod set changed during surge")
+	if len(live) == 0 || len(liveSnap.Pods) != len(observed) || len(liveSnap.ObservedPodUIDs) != len(liveSnap.Pods) ||
+		deadPodUID == "" || deadPodUID == target.UID || slices.Contains(liveSnap.ObservedPodUIDs, deadPodUID) {
+		return false, errors.New("pod set changed during surge")
+	}
+	if source == nil {
+		for _, p := range liveSnap.Pods {
+			if p.Ready {
+				return false, errors.New("pod set changed during surge")
+			}
+		}
+		if len(liveSnap.Pods) == 1 && liveSnap.Pods[0].UID != target.UID {
+			return false, errors.New("pod set changed during surge")
+		}
+	} else {
+		if deadPodUID == source.UID {
+			return false, errors.New("pod set changed during surge")
+		}
+		foundSource, foundTarget := false, false
+		for _, p := range liveSnap.Pods {
+			if p.UID == source.UID && p.Ready {
+				foundSource = true
+			}
+			if p.UID == target.UID && !p.Ready {
+				foundTarget = true
+			}
+		}
+		if !foundSource || !foundTarget {
+			return false, errors.New("pod set changed during surge")
+		}
 	}
 	liveUID, err := d.currentSharedTargetPod(ctx, id, live)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if liveUID != target.UID {
-		return errors.New("target pod superseded during surge")
+		return false, errors.New("target pod superseded during surge")
 	}
 	recovered := 0
 	err = d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "surge.recover-dead-owner"}, func(tx *platformstate.Store) error {
-		recheckOwner, deadAssignments, users, stillEligible, txErr := d.inspectDeadSurgeOwners(ctx, tx, root, target.UID)
+		recheckOwner, deadAssignments, users, stillEligible, txErr := d.inspectDeadSurgeOwners(ctx, tx, root, target.UID, requireExpiredHeartbeat)
 		if txErr != nil || !stillEligible || recheckOwner != deadOwner {
 			return txErr
 		}
@@ -379,7 +408,7 @@ func (d *deploymentReconciler) recoverDeadSurgeOwners(ctx context.Context, root 
 		return nil
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if recovered > 0 && d.logger != nil {
 		d.logger.Info("recovered dead shared surge reservation", servicelogger.Fields{
@@ -389,7 +418,7 @@ func (d *deploymentReconciler) recoverDeadSurgeOwners(ctx context.Context, root 
 			"recoveredUsers": recovered,
 		})
 	}
-	return nil
+	return recovered > 0, nil
 }
 
 func (d *deploymentReconciler) sharedReadiness(ctx context.Context, root platformstate.GatewayRoot, payload map[string]any) error {
@@ -441,6 +470,18 @@ func (d *deploymentReconciler) sharedReadiness(ctx context.Context, root platfor
 			return err
 		}
 		if len(rows) > 0 {
+			if !target.Ready {
+				recovered, err := d.recoverDeadSurgeOwners(ctx, root, observed, source, *target)
+				if err != nil {
+					return err
+				}
+				if recovered {
+					rows, err = d.store.Gateways.ListAssignments(ctx, id, 0)
+					if err != nil {
+						return err
+					}
+				}
+			}
 			if source == nil {
 				return errors.New("source pod unavailable for assigned surge")
 			}
@@ -448,7 +489,7 @@ func (d *deploymentReconciler) sharedReadiness(ctx context.Context, root platfor
 		}
 	}
 	if source == nil && len(observed) == 1 && !target.Ready {
-		if err := d.recoverDeadSurgeOwners(ctx, root, observed, *target); err != nil {
+		if _, err := d.recoverDeadSurgeOwners(ctx, root, observed, nil, *target); err != nil {
 			return err
 		}
 	}
