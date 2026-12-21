@@ -810,6 +810,13 @@ func TestPostgresSourceRecoverySupersedeHealthyOpenClawBuildAndImagePull(t *test
 		t.Fatalf("expected immediate installedImage stamp on CrashLoopBackOff pod without backoff, got installed=%v nextAttemptAt=%v history=%v", root.RuntimeRestartFence["installedImage"], sucOp.NextAttemptAt, sucOp.AttemptHistory)
 	}
 
+	// Next tick while still CrashLoopBackOff before doctor claim must also wait cleanly without backoff.
+	check(f.d.operationTick(f.ctx))
+	sucOp, root = f.read(t, successor)
+	if root.RuntimeRestartFence["installedImage"] == nil || sucOp.NextAttemptAt != nil || len(sucOp.AttemptHistory) != 0 {
+		t.Fatalf("expected clean wait on CrashLoopBackOff pod before doctor claim without backoff, got installed=%v nextAttemptAt=%v history=%v", root.RuntimeRestartFence["installedImage"], sucOp.NextAttemptAt, sucOp.AttemptHistory)
+	}
+
 	// Doctor runs, pod becomes ready, probe succeeds, recovery finishes cleanly.
 	f.workload.set(func(w *crashableSharedWorkload) { w.crashLooping = false })
 	f.doctorAction(t, successor, "claim", "rel-2", f.clock.UnixMilli())

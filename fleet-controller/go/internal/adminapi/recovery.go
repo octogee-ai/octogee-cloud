@@ -101,6 +101,7 @@ func handleRecoverGatewaySource(deps *ServerDeps) http.HandlerFunc {
 		var authority sourcerecovery.Authority
 		var healthyBuild string
 		err = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.recoverSource"}, func(tx *platformstate.Store) error {
+			healthyBuild = ""
 			root, e := tx.Gateways.GetRoot(ctx, id)
 			if e != nil {
 				return e

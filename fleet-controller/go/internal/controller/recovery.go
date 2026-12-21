@@ -222,17 +222,18 @@ func (r *sourceRepair) advance(ctx context.Context) error {
 			return tx.Gateways.CompareAndSetRuntimeRestartFence(ctx, r.gw, r.fence, next)
 		})
 	}
-	if doctor["startedAt"] != nil {
-		gatewayImageID, e := installedRecoveryPodImages(r.gw, w.pod, r.images)
-		if e != nil {
-			return e
-		}
-		if installed["podUid"] != r.pod.UID || installed["gatewayImageId"] != gatewayImageID {
-			return sourcerecovery.ErrConflict
-		}
-		if !podConditionReady(w.pod) || doctor["completedAt"] == nil {
-			return r.failIfNotReady(ctx, doctor)
-		}
+	gatewayImageID, e := installedRecoveryPodImages(r.gw, w.pod, r.images)
+	if e != nil {
+		return e
+	}
+	if installed["podUid"] != r.pod.UID || installed["gatewayImageId"] != gatewayImageID {
+		return sourcerecovery.ErrConflict
+	}
+	if doctor["startedAt"] == nil {
+		return nil
+	}
+	if !podConditionReady(w.pod) || doctor["completedAt"] == nil {
+		return r.failIfNotReady(ctx, doctor)
 	}
 	observed, e := observeSurgePods(r.gw, []kube.K8sObject{w.pod})
 	if e != nil {
