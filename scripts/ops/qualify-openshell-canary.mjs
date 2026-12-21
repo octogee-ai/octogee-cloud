@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -253,8 +253,8 @@ export function evaluateQualificationReceipt(receiptRawBytes, options) {
     if (receipt.mode !== "live") {
       failures.push(`Qualification receipt mode must be "live", got ${JSON.stringify(receipt.mode)}.`);
     }
-    if (typeof receipt.liveVerified === "boolean" && !receipt.liveVerified) {
-      failures.push("Qualification receipt liveVerified must be true.");
+    if (receipt.liveVerified !== true) {
+      failures.push(`Qualification receipt liveVerified must be true, got ${JSON.stringify(receipt.liveVerified)}.`);
     }
     if (receipt.verdict !== "PASS") {
       failures.push(`Qualification receipt verdict must be "PASS", got ${JSON.stringify(receipt.verdict)}.`);
@@ -262,10 +262,25 @@ export function evaluateQualificationReceipt(receiptRawBytes, options) {
     if (receipt.target !== target) {
       failures.push(`Qualification receipt target must be "${target}", got ${JSON.stringify(receipt.target)}.`);
     }
-    if (receipt.fourLayersSummary && receipt.fourLayersSummary.allPassed !== true) {
+    if (receipt.gatewayId !== gatewayId) {
+      failures.push(`Qualification receipt gatewayId must be "${gatewayId}", got ${JSON.stringify(receipt.gatewayId)}.`);
+    }
+    if (receipt.sandboxImage !== sandboxImage) {
+      failures.push(`Qualification receipt sandboxImage must be "${sandboxImage}", got ${JSON.stringify(receipt.sandboxImage)}.`);
+    }
+    if (target === "builder" || receipt.qualifiedDesktopImage !== undefined) {
+      if (receipt.qualifiedDesktopImage !== qualifiedDesktopImage) {
+        failures.push(
+          `Qualification receipt qualifiedDesktopImage must be "${qualifiedDesktopImage}", got ${JSON.stringify(receipt.qualifiedDesktopImage)}.`,
+        );
+      }
+    }
+    if (receipt.fourLayersSummary?.allPassed !== true) {
       failures.push("Qualification receipt fourLayersSummary.allPassed must be true.");
     }
-    if (Array.isArray(receipt.gates)) {
+    if (!Array.isArray(receipt.gates)) {
+      failures.push("Qualification receipt gates array is required.");
+    } else {
       const failedGates = receipt.gates.filter((gate) => gate?.verdict !== "PASS").map((gate) => gate?.id ?? "unknown");
       if (failedGates.length > 0) {
         failures.push(`Qualification receipt contains non-passing gates: ${failedGates.join(", ")}.`);
@@ -362,7 +377,33 @@ export function runQualify(options, deps = {}) {
       );
     }
 
-    const rawBytes = readFileSync(receiptPath);
+    let rawBytes = readFileSync(receiptPath);
+    try {
+      const parsedReceipt = JSON.parse(rawBytes.toString("utf8"));
+      if (parsedReceipt && typeof parsedReceipt === "object" && !Array.isArray(parsedReceipt)) {
+        let stamped = false;
+        if (parsedReceipt.gatewayId === undefined) {
+          parsedReceipt.gatewayId = options.gatewayId;
+          stamped = true;
+        }
+        if (parsedReceipt.sandboxImage === undefined) {
+          parsedReceipt.sandboxImage = options.sandboxImage;
+          stamped = true;
+        }
+        if (options.qualifiedDesktopImage !== undefined && parsedReceipt.qualifiedDesktopImage === undefined) {
+          parsedReceipt.qualifiedDesktopImage = options.qualifiedDesktopImage;
+          stamped = true;
+        }
+        if (stamped) {
+          rawBytes = Buffer.from(`${JSON.stringify(parsedReceipt, null, 2)}\n`, "utf8");
+          if (options.receiptOut) {
+            writeFileSync(receiptPath, rawBytes);
+          }
+        }
+      }
+    } catch {
+      // Leave unparseable bytes intact for evaluateQualificationReceipt to report.
+    }
     const summary = evaluateQualificationReceipt(rawBytes, {
       ...options,
       ...(options.receiptOut ? { receiptPath } : {}),

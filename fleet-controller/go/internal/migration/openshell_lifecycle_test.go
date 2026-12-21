@@ -113,32 +113,40 @@ func TestCliOpenShellWorkspaceCleaner(t *testing.T) {
 		}
 	})
 
-	t.Run("treats explicit not found as idempotent success and fails closed on auth/network errors", func(t *testing.T) {
+	t.Run("treats explicit target not found as idempotent on purge and fails closed on list/gateway/auth errors", func(t *testing.T) {
 		notFound := &CliOpenShellWorkspaceCleaner{
 			GatewayEndpoint: "https://worker.example:8080",
 			Run: func(ctx context.Context, bin string, args, env []string) ([]byte, []byte, error) {
-				return nil, []byte("workspace not found"), errors.New("exit status 1")
+				return nil, []byte("workspace " + ws + " not found"), errors.New("exit status 1")
 			},
 		}
 		if err := notFound.PurgeWorkspace(context.Background(), ws); err != nil {
-			t.Fatalf("expected idempotent nil on not found, got %v", err)
+			t.Fatalf("expected idempotent nil on target-specific not found, got %v", err)
 		}
-		absent, err := notFound.VerifyWorkspaceAbsent(context.Background(), ws)
-		if err != nil || !absent {
-			t.Fatalf("VerifyWorkspaceAbsent(not found) = (%v, %v), want (true, nil)", absent, err)
+		// workspace list MUST never treat CLI errors as absent.
+		if absent, err := notFound.VerifyWorkspaceAbsent(context.Background(), ws); err == nil || absent {
+			t.Fatalf("VerifyWorkspaceAbsent(error) = (%v, %v), want (false, error)", absent, err)
 		}
 
-		authFail := &CliOpenShellWorkspaceCleaner{
-			GatewayEndpoint: "https://worker.example:8080",
-			Run: func(ctx context.Context, bin string, args, env []string) ([]byte, []byte, error) {
-				return nil, []byte("unauthorized: not found"), errors.New("exit status 1")
-			},
-		}
-		if err := authFail.PurgeWorkspace(context.Background(), ws); err == nil {
-			t.Fatal("expected auth failure to fail closed")
-		}
-		if absent, err := authFail.VerifyWorkspaceAbsent(context.Background(), ws); err == nil || absent {
-			t.Fatalf("expected auth failure to fail closed, got (%v, %v)", absent, err)
+		for _, msg := range []string{
+			"unauthorized: " + ws + " not found",
+			`gateway "openshell" not found`,
+			"not found",
+			"unknown command workspace for " + ws + " not found",
+			"certificate error: " + ws + " not found",
+		} {
+			fail := &CliOpenShellWorkspaceCleaner{
+				GatewayEndpoint: "https://worker.example:8080",
+				Run: func(ctx context.Context, bin string, args, env []string) ([]byte, []byte, error) {
+					return nil, []byte(msg), errors.New("exit status 1")
+				},
+			}
+			if err := fail.PurgeWorkspace(context.Background(), ws); err == nil {
+				t.Errorf("expected PurgeWorkspace to fail closed for %q", msg)
+			}
+			if absent, err := fail.VerifyWorkspaceAbsent(context.Background(), ws); err == nil || absent {
+				t.Errorf("expected VerifyWorkspaceAbsent to fail closed for %q, got (%v, %v)", msg, absent, err)
+			}
 		}
 	})
 

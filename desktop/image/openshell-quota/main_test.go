@@ -413,3 +413,33 @@ func TestPurgeWorkspaceAndPurgeAll(t *testing.T) {
 		t.Fatal("expected non-slice container to survive purge-all")
 	}
 }
+
+func TestRejectsVolumeDriverConfigAndUnsafeSecurityOpt(t *testing.T) {
+	tr := newFakeDockerTransport()
+	h := newHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	}), func() error { return nil }, tr, defaultQuotaConfig())
+
+	rejected := []string{
+		`{"Image":"sbx","HostConfig":{"Mounts":[{"Type":"volume","Target":"/host","VolumeOptions":{"DriverConfig":{"Name":"local","Options":{"type":"none","o":"bind","device":"/"}}}}]}}`,
+		`{"Image":"sbx","HostConfig":{"Mounts":[{"Target":"/host","VolumeOptions":{"DriverConfig":{"Name":"local","Options":{"o":"bind","device":"/var/run/docker.sock"}}}}]}}`,
+		`{"Image":"sbx","HostConfig":{"Mounts":[{"Type":"image","Target":"/x"}]}}`,
+		`{"Image":"sbx","HostConfig":{"SecurityOpt":["seccomp=unconfined"]}}`,
+		`{"Image":"sbx","HostConfig":{"SecurityOpt":["label=disable"]}}`,
+		`{"Image":"sbx","HostConfig":{"SecurityOpt":["apparmor=unconfined"]}}`,
+		`{"Image":"sbx","HostConfig":{"SecurityOpt":["no-new-privileges=false"]}}`,
+	}
+	for _, body := range rejected {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("POST", "/containers/create", strings.NewReader(body)))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 for %s, got %d: %s", body, w.Code, w.Body.String())
+		}
+	}
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/containers/create", strings.NewReader(`{"Image":"sbx","HostConfig":{"SecurityOpt":["no-new-privileges:true"],"Mounts":[{"Type":"volume","Target":"/data"}]}}`)))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for safe SecurityOpt and volume mount without DriverConfig, got %d: %s", w.Code, w.Body.String())
+	}
+}

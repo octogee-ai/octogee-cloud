@@ -39,6 +39,9 @@ function makeLiveReceipt(overrides: Record<string, unknown> = {}) {
     mode: "live",
     liveVerified: true,
     target: "builder",
+    gatewayId: "gw-canary-01",
+    sandboxImage: SANDBOX_IMAGE,
+    qualifiedDesktopImage: DESKTOP_IMAGE,
     verdict: "PASS",
     passedCount: 9,
     totalCount: 9,
@@ -173,6 +176,41 @@ describe("qualify-openshell-canary qualify subcommand", () => {
     );
     expect(incompleteSummary.verdict).toBe("FAIL");
     expect(incompleteSummary.failures.some((msg: string) => msg.includes("missing required gates: PT-2"))).toBe(true);
+
+    const missingGatesAndLive = makeLiveReceipt();
+    delete (missingGatesAndLive as Record<string, unknown>).gates;
+    delete (missingGatesAndLive as Record<string, unknown>).liveVerified;
+    delete (missingGatesAndLive as Record<string, unknown>).fourLayersSummary;
+    const missingSummary = evaluateQualificationReceipt(JSON.stringify(missingGatesAndLive), {
+      gatewayId: "gw-canary-01",
+      target: "builder",
+      sandboxImage: SANDBOX_IMAGE,
+      qualifiedDesktopImage: DESKTOP_IMAGE,
+    });
+    expect(missingSummary.verdict).toBe("FAIL");
+    expect(missingSummary.failures.some((msg: string) => msg.includes("liveVerified must be true"))).toBe(true);
+    expect(missingSummary.failures.some((msg: string) => msg.includes("gates array is required"))).toBe(true);
+    expect(missingSummary.failures.some((msg: string) => msg.includes("fourLayersSummary.allPassed must be true"))).toBe(true);
+
+    const wrongBinding = evaluateQualificationReceipt(
+      JSON.stringify(
+        makeLiveReceipt({
+          gatewayId: "gw-other",
+          sandboxImage: `ghcr.io/octogee-ai/octogee-cloud/octogee-openshell-sandbox@sha256:${"f".repeat(64)}`,
+          qualifiedDesktopImage: `octogee-computer-${"e".repeat(24)}`,
+        }),
+      ),
+      {
+        gatewayId: "gw-canary-01",
+        target: "builder",
+        sandboxImage: SANDBOX_IMAGE,
+        qualifiedDesktopImage: DESKTOP_IMAGE,
+      },
+    );
+    expect(wrongBinding.verdict).toBe("FAIL");
+    expect(wrongBinding.failures.some((msg: string) => msg.includes("gatewayId must be"))).toBe(true);
+    expect(wrongBinding.failures.some((msg: string) => msg.includes("sandboxImage must be"))).toBe(true);
+    expect(wrongBinding.failures.some((msg: string) => msg.includes("qualifiedDesktopImage must be"))).toBe(true);
   });
 
   it("validates CLI arguments and refuses attempts to override --mode", () => {

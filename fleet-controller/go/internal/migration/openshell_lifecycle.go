@@ -126,7 +126,7 @@ func validateOpenShellCLIFlagValue(val, label string) error {
 	return nil
 }
 
-func isOpenShellNotFound(stdout, stderr []byte, err error) bool {
+func isOpenShellTargetNotFound(stdout, stderr []byte, err error, targetKind, targetName string) bool {
 	if err == nil {
 		return false
 	}
@@ -139,6 +139,10 @@ func isOpenShellNotFound(stdout, stderr []byte, err error) bool {
 	}
 	var pathErr *os.PathError
 	if errors.As(err, &pathErr) {
+		return false
+	}
+	target := strings.ToLower(strings.TrimSpace(targetName))
+	if target == "" {
 		return false
 	}
 	respText := strings.TrimSpace(string(stdout) + "\n" + string(stderr))
@@ -154,10 +158,23 @@ func isOpenShellNotFound(stdout, stderr []byte, err error) bool {
 		strings.Contains(combined, "connection refused") ||
 		strings.Contains(combined, "no such host") ||
 		strings.Contains(combined, "tls") ||
+		strings.Contains(combined, "certificate") ||
+		strings.Contains(combined, "config") ||
+		strings.Contains(combined, "unknown command") ||
+		strings.Contains(combined, "unknown flag") ||
 		strings.Contains(combined, "executable file not found") {
 		return false
 	}
-	return strings.Contains(combined, "not found") || strings.Contains(combined, "does not exist")
+	if strings.Contains(combined, "gateway ") && strings.Contains(combined, "not found") {
+		return false
+	}
+	_ = targetKind
+	if !strings.Contains(combined, target) {
+		return false
+	}
+	return strings.Contains(combined, "not found") ||
+		strings.Contains(combined, "does not exist") ||
+		strings.Contains(combined, "not_found")
 }
 
 func (c *CliOpenShellWorkspaceCleaner) baseArgs() ([]string, error) {
@@ -264,7 +281,7 @@ func (c *CliOpenShellWorkspaceCleaner) PurgeWorkspace(ctx context.Context, works
 	listArgs := append(slices.Clone(base), "--workspace", workspace, "sandbox", "list", "--output", "json")
 	stdout, stderr, err := c.exec(ctx, listArgs)
 	if err != nil {
-		if isOpenShellNotFound(stdout, stderr, err) {
+		if isOpenShellTargetNotFound(stdout, stderr, err, "workspace", workspace) {
 			return nil
 		}
 		return fmt.Errorf("openshell sandbox list %s: %w", workspace, err)
@@ -279,7 +296,7 @@ func (c *CliOpenShellWorkspaceCleaner) PurgeWorkspace(ctx context.Context, works
 		}
 		delArgs := append(slices.Clone(base), "--workspace", workspace, "sandbox", "delete", sbx)
 		out, errOut, delErr := c.exec(ctx, delArgs)
-		if delErr != nil && !isOpenShellNotFound(out, errOut, delErr) {
+		if delErr != nil && !isOpenShellTargetNotFound(out, errOut, delErr, "sandbox", sbx) {
 			return fmt.Errorf("openshell sandbox delete %s in %s: %w", sbx, workspace, delErr)
 		}
 	}
@@ -287,7 +304,7 @@ func (c *CliOpenShellWorkspaceCleaner) PurgeWorkspace(ctx context.Context, works
 	// 2. Delete the workspace record itself (idempotent on explicit not found).
 	wsDelArgs := append(slices.Clone(base), "workspace", "delete", workspace)
 	out, errOut, wsErr := c.exec(ctx, wsDelArgs)
-	if wsErr != nil && !isOpenShellNotFound(out, errOut, wsErr) {
+	if wsErr != nil && !isOpenShellTargetNotFound(out, errOut, wsErr, "workspace", workspace) {
 		return fmt.Errorf("openshell workspace delete %s: %w", workspace, wsErr)
 	}
 	return nil
@@ -302,11 +319,8 @@ func (c *CliOpenShellWorkspaceCleaner) VerifyWorkspaceAbsent(ctx context.Context
 		return false, err
 	}
 	listArgs := append(slices.Clone(base), "workspace", "list", "--output", "json")
-	stdout, stderr, err := c.exec(ctx, listArgs)
+	stdout, _, err := c.exec(ctx, listArgs)
 	if err != nil {
-		if isOpenShellNotFound(stdout, stderr, err) {
-			return true, nil
-		}
 		return false, fmt.Errorf("openshell workspace list: %w", err)
 	}
 	names, parseErr := parseOpenShellNameList(stdout)

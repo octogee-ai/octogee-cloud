@@ -123,7 +123,7 @@ var (
 		"SecurityOpt",
 		"ShmSize",
 	}
-	canonicalMountField = []string{"Type", "Source", "ReadOnly"}
+	canonicalMountField = []string{"Type", "Source", "ReadOnly", "VolumeOptions", "BindOptions", "TmpfsOptions"}
 	forbiddenCapAdd     = map[string]bool{
 		"ALL":           true,
 		"SYS_MODULE":    true,
@@ -344,8 +344,24 @@ func validateMounts(raw json.RawMessage) error {
 				return errors.New("invalid mount Type")
 			}
 		}
-		if !strings.EqualFold(strings.TrimSpace(mountType), "bind") {
+		normType := strings.ToLower(strings.TrimSpace(mountType))
+		switch normType {
+		case "", "volume":
+			if rawVolOpts, empty := isNullOrAbsent(m, "VolumeOptions"); !empty {
+				volOpts, err := decodeStrictObject(rawVolOpts, []string{"DriverConfig"})
+				if err != nil {
+					return errors.New("invalid mount VolumeOptions")
+				}
+				if _, dcEmpty := isNullOrAbsent(volOpts, "DriverConfig"); !dcEmpty {
+					return errors.New("volume mount DriverConfig forbidden")
+				}
+			}
 			continue
+		case "tmpfs":
+			continue
+		case "bind":
+		default:
+			return fmt.Errorf("unsupported mount Type %q", mountType)
 		}
 		if rawSrc, empty := isNullOrAbsent(m, "Source"); !empty {
 			if err := json.Unmarshal(rawSrc, &source); err != nil {
@@ -434,6 +450,14 @@ func validateHostConfigSecurity(host object) ([]string, error) {
 		var opts []string
 		if err := json.Unmarshal(raw, &opts); err != nil {
 			return nil, errors.New("invalid HostConfig.SecurityOpt")
+		}
+		for _, opt := range opts {
+			norm := strings.ToLower(strings.TrimSpace(opt))
+			switch norm {
+			case "no-new-privileges", "no-new-privileges=true", "no-new-privileges:true":
+			default:
+				return nil, fmt.Errorf("forbidden HostConfig.SecurityOpt entry %q", opt)
+			}
 		}
 	}
 
