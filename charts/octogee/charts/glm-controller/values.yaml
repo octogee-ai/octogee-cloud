@@ -56,6 +56,10 @@ gatewayValues: {}
 # Optional, one disposable gateway per class. No secrets. See docs/openshell.md.
 openShellCanary: {}
 
+# Optional digest-pinned default sandbox image for owner-initiated per-gateway
+# Builder OpenShell opt-in (keeps OpenShell disabled by default unless an owner opts in).
+builderOpenShell: {}
+
 # The gateway and gateway-edge images every shared slot converges to. The
 # platform release (Deploy platform) sets the digest-qualified tags from the
 # deployed build's immutable manifest; the fleet controller rolls each slot with surge.

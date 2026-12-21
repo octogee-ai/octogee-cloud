@@ -96,6 +96,25 @@ describe("glm-controller chart", () => {
     expect(() => helmTemplate({ ...settings, "openShellCanary.shared.networkPolicy.port": "443" })).toThrow(/must match/);
   });
 
+  it("configures optional per-gateway Builder OpenShell defaultImage without force-enabling fleet-wide", () => {
+    const image = "registry.example/sandbox@sha256:" + "b".repeat(64);
+    const settings = {
+      "global.computer.enabled": "true",
+      "global.computer.projectId": "octogee-test",
+      "global.computer.vmSpec.desktop": "omarchy",
+      "global.computer.kubernetesApiHost": "10.0.0.1",
+      "builderOpenShell.defaultImage": image,
+    };
+    const deployment = parse(findDoc(helmTemplate(settings), "Deployment", "glm-controller")!);
+    const env = Object.fromEntries(deployment.spec.template.spec.containers[0].env.map(
+      (entry: { name: string; value?: string }) => [entry.name, entry.value],
+    ));
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_DEFAULT_IMAGE).toBe(image);
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_ENABLED).toBeUndefined();
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_GATEWAYS).toBeUndefined();
+    expect(() => helmTemplate({ ...settings, "builderOpenShell.defaultImage": "sandbox:latest" })).toThrow(/digest-pinned/);
+  });
+
   it("renders PostgreSQL credentials and migrations without the umbrella chart", () => {
     const out = helmTemplate({});
     const deployment = findDoc(out, "Deployment", "glm-controller");

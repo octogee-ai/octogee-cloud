@@ -861,4 +861,92 @@ describe("OpenShell gateway class policy convergence", () => {
       expect(result.rejectedDefault).toBe(true);
     });
   });
+
+  describe("octogee_openshell_egress_request isolated-only capability gating", () => {
+    it("excludes the egress approval tool from shared workflow tools and denies it on Shared gateways", () => {
+      const probe = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import { OCTOGEE_WORKFLOW_TOOLS, USER_CODE_DENIED_TOOLS } from ${JSON.stringify(policyScript)};
+           console.log(JSON.stringify({
+             inWorkflow: OCTOGEE_WORKFLOW_TOOLS.includes("octogee_openshell_egress_request"),
+             inUserDenied: USER_CODE_DENIED_TOOLS.includes("octogee_openshell_egress_request"),
+           }));`,
+        ],
+        { encoding: "utf8" },
+      );
+      expect(probe.status, probe.stderr).toBe(0);
+      expect(JSON.parse(probe.stdout)).toEqual({ inWorkflow: false, inUserDenied: true });
+
+      const run = runPolicy("shared", {
+        agents: {
+          list: [
+            { id: "octogee-alice-coach" },
+            { id: "octogee-alice-proj-app-coach" },
+          ],
+        },
+      });
+      try {
+        expect(run.status).toBe(0);
+        const cfg = run.config as {
+          tools: { allow?: string[]; deny?: string[] };
+          agents: { list: Array<{ id: string; tools: { allow?: string[]; deny?: string[] } }> };
+        };
+        expect(cfg.tools.deny).toContain("octogee_openshell_egress_request");
+        expect(cfg.tools.allow).not.toContain("octogee_openshell_egress_request");
+        for (const agent of cfg.agents.list) {
+          expect(agent.tools.deny).toContain("octogee_openshell_egress_request");
+          expect(agent.tools.allow).not.toContain("octogee_openshell_egress_request");
+        }
+      } finally {
+        run.cleanup();
+      }
+    });
+
+    it("grants octogee_openshell_egress_request on isolated gateways only while OpenShell is enabled and withdraws it on disable", () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "octogee-os-egress-"));
+      try {
+        const fragmentPath = path.join(dir, "openclaw-sandbox.json");
+        writeFileSync(
+          fragmentPath,
+          JSON.stringify(
+            buildValidVmOpenShellFragment({
+              openshellConfig: {
+                gateway: "openshell",
+                gatewayEndpoint: "https://127.0.0.1:17670",
+              },
+            }),
+          ),
+        );
+        const enabledRun = runPolicy("isolated", {}, {
+          OCTOGEE_SANDBOX_BACKEND: "openshell",
+          OCTOGEE_OPENSHELL_CONFIG_PATH: fragmentPath,
+        });
+        let enabledCfg: Record<string, unknown>;
+        try {
+          expect(enabledRun.status, enabledRun.stderr).toBe(0);
+          enabledCfg = enabledRun.config as Record<string, unknown>;
+          const tools = enabledCfg.tools as { alsoAllow?: string[]; allow?: string[] };
+          const granted = [...(tools.allow ?? []), ...(tools.alsoAllow ?? [])];
+          expect(granted).toContain("octogee_openshell_egress_request");
+        } finally {
+          enabledRun.cleanup();
+        }
+
+        const withdrawnRun = runPolicy("isolated", enabledCfg, {});
+        try {
+          expect(withdrawnRun.status, withdrawnRun.stderr).toBe(0);
+          const tools = (withdrawnRun.config as { tools: { alsoAllow?: string[]; allow?: string[] } }).tools;
+          const granted = [...(tools.allow ?? []), ...(tools.alsoAllow ?? [])];
+          expect(granted).not.toContain("octogee_openshell_egress_request");
+        } finally {
+          withdrawnRun.cleanup();
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
 });

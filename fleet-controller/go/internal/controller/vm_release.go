@@ -73,7 +73,7 @@ func (d *deploymentReconciler) renderVMRelease(ctx context.Context, root platfor
 	if rt != nil {
 		registryVMSpec = rt.VMSpec
 	}
-	openshellCfg, err := resolveBuilderOpenShellConfig(d.env, root.GatewayID, d.env["GATEWAY_VM_SPEC_JSON"], registryVMSpec)
+	openshellCfg, err := resolveBuilderOpenShellConfigAt(d.env, root.GatewayID, d.env["GATEWAY_VM_SPEC_JSON"], registryVMSpec, d.now().UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -232,11 +232,12 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 	if previous == nil || revision == "" || previous["homeRestoreCheckpoint"] != nil {
 		return errors.New("VM release unavailable during provisioning or home restore")
 	}
-	staged := vmBundleStaged(rt, opts, root, previous, rel, bridge, openshellCfg)
+	staged := vmBundleStagedAt(rt, opts, root, previous, rel, bridge, openshellCfg, now)
 	bundle := previous
 	held := false
 	if !staged {
-		if root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease {
+		if root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease &&
+			!canConvergeOpenShellInPlace(root, previous, rel, bridge, openshellCfg, now) {
 			return errors.New("VM release needs a new deployment intent")
 		}
 		bundle, err = d.renderVMRelease(ctx, root, rt, user, opts, bridge, previous)

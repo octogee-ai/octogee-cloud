@@ -431,18 +431,18 @@ func EnsureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 	return nil
 }
 
-func EnsureOpenShellState(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) error {
+func EnsureOpenShellState(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) (bool, error) {
 	if bundle == nil || bundle.OpenShell == nil {
-		return nil
+		return false, nil
 	}
 	res, err := MaterializeOpenShellState(deps.Fs, deps.StateRoot, bundle.OpenShell)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if res.Changed {
 		deps.Log(fmt.Sprintf("[vm-agent] materialized OpenShell sandbox config in %s (policy=%s, fingerprint=%s)", res.Dir, res.PolicyContainerPath, res.Fingerprint))
 	}
-	return nil
+	return res.PolicyChanged, nil
 }
 
 func ProbeHostDesktopAuth(ctx context.Context, deps *VmAgentDeps) (bool, error) {
@@ -1553,8 +1553,14 @@ func ConvergeOnce(
 	if err := releaseHomeWriterHold(ctx, deps, bundle, running); err != nil {
 		return state, err
 	}
-	if err := EnsureOpenShellState(deps, bundle); err != nil {
+	policyChanged, err := EnsureOpenShellState(deps, bundle)
+	if err != nil {
 		return state, err
+	}
+	if policyChanged && bundle.OpenShell != nil {
+		if err := HotReloadOpenShellPolicies(ctx, deps, bundle.OpenShell.Workspace); err != nil {
+			deps.Log(fmt.Sprintf("[vm-agent] OpenShell policy hot-reload failed: %s", err.Error()))
+		}
 	}
 	desktopAuth, err := hostDesktopAuth(ctx, deps, next)
 	if err != nil {

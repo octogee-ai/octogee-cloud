@@ -471,7 +471,7 @@ func containerLabels(bundle *GatewayVmRuntimeBundle, container *GatewayVmRuntime
 		labels[NamespaceLabel] = *bundle.Namespace
 	}
 	if role == "service" && container.Name == "gateway" && bundle.OpenShell != nil {
-		fp, err := OpenShellPolicyFingerprint(bundle.OpenShell)
+		fp, err := OpenShellContainerMountFingerprint(bundle.OpenShell)
 		if err != nil {
 			return nil, err
 		}

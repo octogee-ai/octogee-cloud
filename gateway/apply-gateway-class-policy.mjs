@@ -57,6 +57,7 @@ export const USER_CODE_DENIED_TOOLS = [
   "sessions_create",
   "sessions_search",
   "session_project",
+  "octogee_openshell_egress_request",
 ];
 const SHARED_COACH_CORE_TOOLS = [
   "decision_evaluate",
@@ -204,6 +205,7 @@ const PROJECT_AGENT_DENIED_TOOLS = [
   "sessions_create",
   "sessions_search",
   "session_project",
+  "octogee_openshell_egress_request",
 ];
 export const USER_APPROVED_PLUGINS = [
   "mattermost",
@@ -505,6 +507,18 @@ function addIsolatedToolCapabilities(config, capabilities) {
     delete config.tools.alsoAllow;
   } else {
     config.tools.alsoAllow = [...new Set([...alsoAllow, ...capabilities])];
+  }
+}
+
+function removeIsolatedToolCapabilities(config, capabilities) {
+  if (!config.tools) return;
+  if (Array.isArray(config.tools.allow)) {
+    config.tools.allow = removeTools(config.tools.allow, capabilities);
+  }
+  if (Array.isArray(config.tools.alsoAllow)) {
+    const nextAlsoAllow = removeTools(config.tools.alsoAllow, capabilities);
+    if (nextAlsoAllow.length > 0) config.tools.alsoAllow = nextAlsoAllow;
+    else delete config.tools.alsoAllow;
   }
 }
 
@@ -1747,6 +1761,7 @@ function withdrawManagedBuilderOpenShell(config) {
     config.tools ??= {};
     config.tools.exec = { mode: "deny" };
     config.tools.deny = addTools(config.tools.deny, ["exec", "process"]);
+    removeIsolatedToolCapabilities(config, ["octogee_openshell_egress_request"]);
   }
 }
 
@@ -1773,6 +1788,7 @@ function applyIsolatedOpenShellPolicy(config, env) {
   // A dedicated VM may already contain user-selected host routing. Keep
   // approval settings, but route agent execution through the managed backend.
   config.tools.exec = { ...objectValue(config.tools.exec), host: "sandbox" };
+  addIsolatedToolCapabilities(config, ["octogee_openshell_egress_request"]);
   stripAgentSandboxOverrides(config);
   disableAgentElevatedTools(config);
 }
