@@ -47,7 +47,7 @@ func TestPostgresQuarantineOrphanedAgents(t *testing.T) {
 		}
 	}
 
-	const shared, iso, uid, slug = "shared-a", "alice-m-89a8471b", "u-alice", "alice"
+	const shared, iso, uid, slug = "shared-qorph-src", "qorph-m-89a8471b", "u-admin-qorph", "qorph"
 	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
 	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, CreatedAt: 1, ProvisioningStartedAt: 2}))
 	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": shared, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
@@ -88,14 +88,14 @@ func TestPostgresQuarantineOrphanedAgents(t *testing.T) {
 	}
 
 	// Dry-run dispatches with DryRun=true and includes wouldQuarantine in the plan.
-	rpcReply = map[string]any{"dryRun": true, "wouldQuarantine": []string{"octogee-alice-coach"}}
+	rpcReply = map[string]any{"dryRun": true, "wouldQuarantine": []string{"octogee-qorph-coach"}}
 	out := send("?dryRun=true", `{"operationId":"op-q-1"}`, http.StatusOK)
-	if !lastReq.DryRun || lastReq.TargetPodUID != "octogee-gateway-alice-m-89a8471b-vm-42" || lastReq.OperationID != "op-q-1" || out["dryRun"] != true {
+	if !lastReq.DryRun || lastReq.TargetPodUID != "octogee-gateway-qorph-m-89a8471b-vm-42" || lastReq.OperationID != "op-q-1" || out["dryRun"] != true {
 		t.Fatalf("unexpected dry-run request/response: req=%+v out=%v", lastReq, out)
 	}
 
 	// Apply dispatches with DryRun=false and returns quarantined result.
-	rpcReply = map[string]any{"quarantined": []string{"octogee-alice-coach"}, "quarantineDir": ".migration-publications/alice/quarantined-orphaned-agents-op-q-2"}
+	rpcReply = map[string]any{"quarantined": []string{"octogee-qorph-coach"}, "quarantineDir": ".migration-publications/qorph/quarantined-orphaned-agents-op-q-2"}
 	out = send("", `{"operationId":"op-q-2"}`, http.StatusOK)
 	if lastReq.DryRun || out["gatewayId"] != iso || out["operationId"] != "op-q-2" {
 		t.Fatalf("unexpected apply request/response: req=%+v out=%v", lastReq, out)
