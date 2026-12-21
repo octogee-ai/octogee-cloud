@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { PINS, compareVersions, installScriptChanges, pickCooled, pinnedValues, rewrite } from "./weekly-image-refresh.mjs";
+import { PINS, compareVersions, filesHolding, installScriptChanges, pickCooled, pinnedValues, rewrite } from "./weekly-image-refresh.mjs";
 
 const cutoff = new Date("2026-12-14T23:59:59Z");
 const releases = [
@@ -76,4 +76,15 @@ test("names only files that exist for every pin it rewrites", () => {
 
 test("pins every repeated version to one value across the repository", () => {
   for (const pin of PINS) assert.equal(pinnedValues(pin).length, 1, `${pin.name}: ${pinnedValues(pin).join(", ")}`);
+});
+
+test("follows digests only in the files a selected pin lives in", () => {
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  const go = PINS.find(pin => pin.name === "go");
+  const [current] = pinnedValues(go);
+  const files = [...filesHolding([{ pin: go, current, target: current }])];
+  const dockerfiles = files.filter(file => file.includes("Dockerfile"));
+  assert.ok(dockerfiles.length > 0);
+  for (const file of dockerfiles) assert.match(readFileSync(`${root}${file}`, "utf8"), /golang:/, file);
+  assert.ok(!files.includes("gateway/Dockerfile.base"));
 });

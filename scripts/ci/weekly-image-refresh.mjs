@@ -94,7 +94,7 @@ async function sha256Of(url) {
 
 const resolvers = {
   async npm({ name }) {
-    const doc = await json(`https://registry.npmjs.org/${name.replace("/", "%2f")}`);
+    const doc = await json(`https://registry.npmjs.org/${name.replaceAll("/", "%2f")}`);
     return Object.keys(doc.versions)
       .filter(version => !doc.versions[version].deprecated && compareVersions(version, doc["dist-tags"].latest) <= 0)
       .map(version => ({ version, date: doc.time[version] }));
@@ -329,16 +329,19 @@ function applySite(site, current, next, label) {
   if (total === 0 && !site.optional) throw new Error(`${label}: nothing matched ${site.pattern ?? current} in ${site.files.join(", ")}`);
 }
 
+const REGISTRIES = new Set(["registry-1.docker.io", "gcr.io", "ghcr.io", "mirror.gcr.io", "registry.k8s.io"]);
+
 async function registryDigest(image, tag) {
   const [host, repository] = image.includes(".") && image.includes("/")
     ? [image.slice(0, image.indexOf("/")), image.slice(image.indexOf("/") + 1)]
     : ["registry-1.docker.io", image.includes("/") ? image : `library/${image}`];
+  if (!REGISTRIES.has(host)) throw new Error(`${image}: add ${host} to REGISTRIES before following its digests`);
   const url = `https://${host}/v2/${repository}/manifests/${tag}`;
   const accept = [
     "application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json",
     "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json",
   ].join(", ");
-  let response = await fetch(url, { method: "HEAD", headers: { accept } });
+  let response = await fetch(url, { method: "HEAD", headers: { accept }, redirect: "error" });
   if (response.status === 401) {
     const challenge = Object.fromEntries(
       response.headers.get("www-authenticate").replace(/^Bearer /, "").split(",").map(part => {
@@ -347,18 +350,32 @@ async function registryDigest(image, tag) {
       }),
     );
     const { token } = await json(`${challenge.realm}?service=${challenge.service}&scope=${challenge.scope}`);
-    response = await fetch(url, { method: "HEAD", headers: { accept, authorization: `Bearer ${token}` } });
+    response = await fetch(url, { method: "HEAD", headers: { accept, authorization: `Bearer ${token}` }, redirect: "error" });
   }
   const digest = response.headers.get("docker-content-digest");
   if (!response.ok || !digest) throw new Error(`${image}:${tag}: no digest (${response.status})`);
   return digest;
 }
 
-async function refreshDigests(apply) {
+// With --only, digests still follow their tags in every file a selected pin lives in: a moved tag with its old digest builds the old image.
+export function filesHolding(rows) {
+  const files = new Set();
+  for (const { pin, current, target } of rows) {
+    for (const site of pin.sites) {
+      for (const file of siteFiles(site)) {
+        const text = read(file);
+        if ([current, target].some(value => rewrite(text, site, value, value).count > 0)) files.add(file);
+      }
+    }
+  }
+  return files;
+}
+
+async function refreshDigests(apply, files) {
   const pattern = /^FROM (?:--platform=\S+ )?([^\s:@$]+):([^\s@$]+)@(sha256:[a-f0-9]{64})/gm;
   const cache = new Map();
   const rows = [];
-  for (const file of tracked(DOCKERFILES)) {
+  for (const file of tracked(DOCKERFILES).filter(candidate => !files || files.has(candidate))) {
     const before = read(file);
     let updated = before;
     for (const [, image, tag, pinned] of before.matchAll(pattern)) {
@@ -469,7 +486,7 @@ async function main(argv) {
     rows.push(row);
     if (options.apply && await applyPin(row)) relock = true;
   }
-  report(rows, options.only ? [] : await refreshDigests(options.apply));
+  report(rows, await refreshDigests(options.apply, options.only && filesHolding(rows)));
   if (!options.apply) return;
   const undecided = relock ? relockToolchain(options.cutoff) : [];
   if (undecided.length > 0) {
