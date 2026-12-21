@@ -166,6 +166,7 @@ describe("public platform image plan", () => {
       tagPrefix: "us-central1-docker.pkg.dev/octogee/octogee/",
       baseTag,
       isolatedBaseTag,
+      runtimeMode: "node",
     });
     expect(group.default.targets).toEqual([
       "octogee-gateway-base", "octogee-gateway-builder-base", "octogee-gateway", "octogee-gateway-builder",
@@ -226,8 +227,8 @@ describe("public platform image plan", () => {
     [{ push: true, load: true, tagPrefix: "x/" }, "either load or push"],
     [{ platform: "linux/amd64", images: ["octogee-gateway"], baseTag: `inputs-${"b".repeat(64)}` }, "Base image tags require load or push"],
     [{ platform: "linux/amd64", images: ["octogee-gateway"], load: true, tagPrefix: "x/", baseTag: "latest" }, "immutable gateway base tag"],
-    [{ platform: "linux/amd64", images: ["octogee-gateway", "octogee-gateway-builder"], load: true, tagPrefix: "x/", baseTag: `inputs-${"b".repeat(64)}`, isolatedBaseTag: `inputs-${"d".repeat(64)}-builder-${"c".repeat(12)}` }, "must derive from the gateway base tag"],
-    [{ platform: "linux/amd64", images: ["octogee-gateway"], load: true, tagPrefix: "x/", isolatedBaseTag: `inputs-${"b".repeat(64)}-builder-${"c".repeat(12)}` }, "octogee-gateway-builder-base is not in this build plan"],
+    [{ platform: "linux/amd64", images: ["octogee-gateway", "octogee-gateway-builder"], load: true, tagPrefix: "x/", runtimeMode: "node", baseTag: `inputs-${"b".repeat(64)}`, isolatedBaseTag: `inputs-${"d".repeat(64)}-builder-${"c".repeat(12)}` }, "must derive from the gateway base tag"],
+    [{ platform: "linux/amd64", images: ["octogee-gateway"], load: true, tagPrefix: "x/", runtimeMode: "node", isolatedBaseTag: `inputs-${"b".repeat(64)}-builder-${"c".repeat(12)}` }, "octogee-gateway-builder-base is not in this build plan"],
     [{ platform: "linux/s390x" }, "Unsupported platform"],
     [{ images: ["artifact-worker"] }, "Unknown platform image"],
     [{ images: ["octogee-gateway-builder"] }, "octogee-gateway-builder is not published for linux/arm64"],
