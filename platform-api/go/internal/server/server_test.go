@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -287,6 +288,42 @@ func TestHealthReflectsTenantBinding(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &info); err != nil || info.Status != tc.status || rec.Code != tc.code || info.TenantBinding.Status != tc.binding || info.TenantBinding.CheckedAt != state.CheckedAt || info.Timestamp == "" || strings.Contains(rec.Body.String(), "internal detail") {
 				t.Fatalf("%s %s: %d %s", path, tc.binding, rec.Code, rec.Body.String())
 			}
+		}
+	}
+}
+
+func TestChatUploadAndProjectProvisionAcceptBodiesAboveTheJSONDefault(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /", func(w http.ResponseWriter, r *http.Request) {
+		n, err := io.Copy(io.Discard, r.Body)
+		if err != nil {
+			WriteError(w, http.StatusRequestEntityTooLarge, "request_too_large")
+			return
+		}
+		WriteJSON(w, http.StatusOK, map[string]any{"read": n})
+	})
+	h := Wrap(mux, Options{Logger: servicelogger.New("api", servicelogger.WithWriter(io.Discard)), Metrics: NewMetrics()})
+	post := func(path string, size int64) int {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(strings.Repeat("a", int(size)))))
+		return rec.Code
+	}
+	provision := "/internal/platform/workspaces/acme/projects/provision"
+	for _, tc := range []struct {
+		path string
+		size int64
+		want int
+	}{
+		{"/api/v4/files", 5 << 20, http.StatusOK},
+		{"/api/v4/files", (101 << 20) + 1, http.StatusRequestEntityTooLarge},
+		{"/api/mm/files", 5 << 20, http.StatusOK},
+		{"/api/v4/posts", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+		{provision, 3 << 20, http.StatusOK},
+		{provision, (4 << 20) + 1, http.StatusRequestEntityTooLarge},
+		{"/internal/platform/workspaces/acme/projects/p1/agent/sync", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+	} {
+		if got := post(tc.path, tc.size); got != tc.want {
+			t.Fatalf("POST %s with %d bytes: status %d, want %d", tc.path, tc.size, got, tc.want)
 		}
 	}
 }
