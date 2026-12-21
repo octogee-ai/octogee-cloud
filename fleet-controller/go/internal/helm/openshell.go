@@ -2,6 +2,8 @@ package helm
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -126,6 +128,7 @@ var (
 		"metadata.google.internal": true,
 	}
 	openshellRuleKeySanitizeRe = regexp.MustCompile(`[^a-z0-9_]+`)
+	openshellRuleKeyPrefixMax  = 32
 
 	openshellForbiddenHostPathPrefixes = []string{
 		"/var/run/secrets",
@@ -678,14 +681,54 @@ func normalizeOpenShellProviderProfiles(profiles []OpenShellProviderProfile) ([]
 }
 
 // SanitizeOpenShellRuleKey converts an approval or rule identifier into a
-// deterministic OpenShell network_policies map key prefixed with "approved_".
+// deterministic, collision-resistant OpenShell network_policies map key
+// prefixed with "approved_".
 func SanitizeOpenShellRuleKey(id string) string {
-	sanitized := openshellRuleKeySanitizeRe.ReplaceAllString(strings.ToLower(strings.TrimSpace(id)), "_")
+	trimmed := strings.TrimSpace(id)
+	sanitized := openshellRuleKeySanitizeRe.ReplaceAllString(strings.ToLower(trimmed), "_")
 	sanitized = strings.Trim(sanitized, "_")
+	if len(sanitized) > openshellRuleKeyPrefixMax {
+		sanitized = strings.TrimRight(sanitized[:openshellRuleKeyPrefixMax], "_")
+	}
 	if sanitized == "" {
 		sanitized = "rule"
 	}
-	return "approved_" + sanitized
+	sum := sha256.Sum256([]byte(trimmed))
+	return "approved_" + sanitized + "_" + hex.EncodeToString(sum[:])[:10]
+}
+
+// SameOpenShellApprovedRuleSpec reports whether two approved rules match on
+// their effective egress policy specification (ignoring ID and timestamps).
+func SameOpenShellApprovedRuleSpec(a, b OpenShellApprovedRule) bool {
+	if a.Scope != b.Scope ||
+		a.Host != b.Host ||
+		a.Port != b.Port ||
+		a.Protocol != b.Protocol ||
+		a.Path != b.Path {
+		return false
+	}
+	if len(a.Methods) != len(b.Methods) || len(a.Binaries) != len(b.Binaries) {
+		return false
+	}
+	am := append([]string(nil), a.Methods...)
+	bm := append([]string(nil), b.Methods...)
+	sort.Strings(am)
+	sort.Strings(bm)
+	for i := range am {
+		if am[i] != bm[i] {
+			return false
+		}
+	}
+	ab := append([]string(nil), a.Binaries...)
+	bb := append([]string(nil), b.Binaries...)
+	sort.Strings(ab)
+	sort.Strings(bb)
+	for i := range ab {
+		if ab[i] != bb[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func validateOpenShellApprovedRuleHost(host string) (string, error) {
@@ -964,7 +1007,7 @@ func NormalizeOpenShellConfigAt(cfg *OpenShellConfig, nowMs int64) (*OpenShellCo
 
 	var activeRules []OpenShellApprovedRule
 	if len(cfg.ApprovedRules) > 0 {
-		seenIDs := make(map[string]bool, len(cfg.ApprovedRules))
+		seenByID := make(map[string]OpenShellApprovedRule, len(cfg.ApprovedRules))
 		for _, rawRule := range cfg.ApprovedRules {
 			if rawRule.Scope == "session" && rawRule.ExpiresAtMs > 0 && rawRule.ExpiresAtMs <= nowMs {
 				continue
@@ -973,10 +1016,13 @@ func NormalizeOpenShellConfigAt(cfg *OpenShellConfig, nowMs int64) (*OpenShellCo
 			if err != nil {
 				return nil, err
 			}
-			if seenIDs[checked.ID] {
+			if prev, exists := seenByID[checked.ID]; exists {
+				if !SameOpenShellApprovedRuleSpec(prev, checked) {
+					return nil, fmt.Errorf("duplicate approved rule id %q with conflicting specification", checked.ID)
+				}
 				continue
 			}
-			seenIDs[checked.ID] = true
+			seenByID[checked.ID] = checked
 			activeRules = append(activeRules, checked)
 		}
 	}

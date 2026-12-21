@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -133,6 +134,83 @@ func TestOwnerOpenShellAuthAndValidation(t *testing.T) {
 	}
 }
 
+func TestOwnerOpenShellErrorMappingAndRuleUpsert(t *testing.T) {
+	var logged []string
+	deps := &ServerDeps{Log: func(msg string) { logged = append(logged, msg) }}
+
+	// Fence mismatch maps to 409 conflict without leaking internal details.
+	fenceRec := httptest.NewRecorder()
+	fenceErr := fmt.Errorf("patch failed: %w", &platformstate.FenceMismatchError{
+		Record:   platformstate.RecordKey{Aggregate: "fleet-registry", Key: "gw-1"},
+		Fence:    "revision",
+		Expected: "1",
+		Actual:   "2",
+	})
+	writeOpenShellTxError(fenceRec, deps, "owner.openshell.config", fenceErr)
+	if fenceRec.Code != http.StatusConflict || !strings.Contains(fenceRec.Body.String(), `"conflict"`) {
+		t.Fatalf("expected 409 conflict for FenceMismatchError, got %d %s", fenceRec.Code, fenceRec.Body.String())
+	}
+
+	// Internal store error returns generic 500 and logs raw error server-side.
+	internalRec := httptest.NewRecorder()
+	writeOpenShellTxError(internalRec, deps, "owner.openshell.rules", errors.New("pq: secret_db_detail leaked"))
+	if internalRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 for internal error, got %d %s", internalRec.Code, internalRec.Body.String())
+	}
+	if strings.Contains(internalRec.Body.String(), "secret_db_detail") {
+		t.Fatalf("500 response leaked internal error details: %s", internalRec.Body.String())
+	}
+	if len(logged) != 1 || !strings.Contains(logged[0], "secret_db_detail") {
+		t.Fatalf("expected server log to record underlying error, got %#v", logged)
+	}
+
+	baseRule := helm.OpenShellApprovedRule{
+		ID:           "aprv-1",
+		Scope:        "gateway",
+		Host:         "api.example.com",
+		Port:         443,
+		Protocol:     "rest",
+		Methods:      []string{"GET", "POST"},
+		Path:         "/v1/**",
+		Binaries:     []string{"/usr/bin/curl"},
+		ApprovedAtMs: 1000,
+	}
+
+	// Idempotent retry (same ID, same spec ignoring method order) keeps existing rule.
+	retrySame := baseRule
+	retrySame.Methods = []string{"POST", "GET"}
+	retrySame.ApprovedAtMs = 2000
+	rules, applied, conflict := upsertApprovedRule([]helm.OpenShellApprovedRule{baseRule}, retrySame)
+	if conflict || len(rules) != 1 || applied.ApprovedAtMs != 1000 {
+		t.Fatalf("expected idempotent retry to preserve original rule, got rules=%#v applied=%#v conflict=%v", rules, applied, conflict)
+	}
+
+	// Same ID with different host or path returns conflict.
+	for _, mut := range []func(*helm.OpenShellApprovedRule){
+		func(r *helm.OpenShellApprovedRule) { r.Host = "other.example.com" },
+		func(r *helm.OpenShellApprovedRule) { r.Path = "/v2/**" },
+	} {
+		diff := baseRule
+		mut(&diff)
+		if _, _, conflict := upsertApprovedRule([]helm.OpenShellApprovedRule{baseRule}, diff); !conflict {
+			t.Fatalf("expected idempotency conflict for %#v", diff)
+		}
+	}
+
+	// Auto-apply deduplicates identical spec under a different ruleId and rejects conflicting same ID.
+	dupOtherID := baseRule
+	dupOtherID.ID = "auto-other"
+	autoRules, duplicate, conflict := upsertAutoApplyRule([]helm.OpenShellApprovedRule{baseRule}, dupOtherID)
+	if conflict || !duplicate || len(autoRules) != 1 {
+		t.Fatalf("expected auto-apply to skip duplicate spec, got rules=%#v dup=%v conflict=%v", autoRules, duplicate, conflict)
+	}
+	diffSameID := baseRule
+	diffSameID.Host = "other.example.com"
+	if _, _, conflict := upsertAutoApplyRule([]helm.OpenShellApprovedRule{baseRule}, diffSameID); !conflict {
+		t.Fatal("expected auto-apply conflict for same ruleId with different spec")
+	}
+}
+
 func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -217,6 +295,16 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 		t.Fatalf("expected shared status supported:false, got %d %s", rec.Code, rec.Body.String())
 	}
 
+	// Updating approvalMode before enabling must fail closed with 409 openshell-disabled.
+	rec = call(http.MethodPut, "/internal/builder-owner-openshell/config", "u-alice", `{"approvalMode":"always-allow"}`, nil)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "openshell-disabled") {
+		t.Fatalf("expected 409 openshell-disabled on implicit enable, got %d %s", rec.Code, rec.Body.String())
+	}
+	rec = call(http.MethodGet, "/internal/builder-owner-openshell/status", "u-alice", "", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"enabled":false`) {
+		t.Fatalf("expected status enabled:false after rejected implicit enable, got %d %s", rec.Code, rec.Body.String())
+	}
+
 	// Enable isolated gateway.
 	rec = call(http.MethodPut, "/internal/builder-owner-openshell/config", "u-alice", `{"enabled":true}`, nil)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"enabled":true`) {
@@ -259,6 +347,13 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 		t.Fatalf("expected 1 deduplicated rule, got %#v", stored.ApprovedRules)
 	}
 
+	// Reusing approvalId with different host/path returns 409 idempotency_conflict.
+	conflictRule := `{"approvalId":"aprv-1","scope":"session","ttlSeconds":3600,"rule":{"host":"other.example.com","port":443,"methods":["GET"],"path":"/**","binaries":["/usr/bin/curl"]}}`
+	rec = call(http.MethodPost, "/internal/builder-owner-openshell/rules", "u-alice", conflictRule, map[string]string{"Idempotency-Key": "aprv-1"})
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "idempotency_conflict") {
+		t.Fatalf("expected 409 idempotency_conflict, got %d %s", rec.Code, rec.Body.String())
+	}
+
 	rec = call(http.MethodPost, "/internal/builder-owner-openshell/rules", "u-alice",
 		`{"approvalId":"aprv-yolo","scope":"always-allow","rule":{"host":"registry.npmjs.org","port":443,"methods":["GET"],"path":"/**","binaries":["/usr/local/bin/node"]}}`, nil)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"approvalMode":"always-allow"`) {
@@ -270,6 +365,24 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 		`{"uid":"u-alice","gatewayId":"gw-alice","ruleId":"auto-1","rule":{"host":"api.github.com","port":443,"methods":["GET"],"path":"/**","binaries":["/usr/bin/curl"]}}`, nil)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"autoApproved":true`) {
 		t.Fatalf("expected 200 autoApproved:true, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Identical rule spec under a new ruleId deduplicates cleanly.
+	rt, err = db.FleetRegistry.Get(ctx, "gw-alice")
+	check(err)
+	beforeAutoDup, err := decodeStoredOpenShell(rt.VMSpec)
+	check(err)
+	rec = call(http.MethodPost, "/internal/builder-owner-openshell/agent-auto-apply", "",
+		`{"uid":"u-alice","gatewayId":"gw-alice","ruleId":"auto-2","rule":{"host":"api.github.com","port":443,"methods":["GET"],"path":"/**","binaries":["/usr/bin/curl"]}}`, nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"autoApproved":true`) {
+		t.Fatalf("expected 200 autoApproved:true for duplicate spec, got %d %s", rec.Code, rec.Body.String())
+	}
+	rt, err = db.FleetRegistry.Get(ctx, "gw-alice")
+	check(err)
+	afterAutoDup, err := decodeStoredOpenShell(rt.VMSpec)
+	check(err)
+	if len(afterAutoDup.ApprovedRules) != len(beforeAutoDup.ApprovedRules) {
+		t.Fatalf("expected duplicate auto-apply rule to be skipped: %d vs %d", len(afterAutoDup.ApprovedRules), len(beforeAutoDup.ApprovedRules))
 	}
 
 	// Opt-out writes {"enabled": false}.

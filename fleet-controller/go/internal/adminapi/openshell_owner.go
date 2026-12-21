@@ -206,6 +206,18 @@ func writeOpenShellStatus(w http.ResponseWriter, st ownerOpenShellGateway, nowMs
 	})
 }
 
+func writeOpenShellTxError(w http.ResponseWriter, deps *ServerDeps, label string, err error) {
+	var fence *platformstate.FenceMismatchError
+	if errors.As(err, &fence) {
+		writeClientError(w, http.StatusConflict, "conflict", "concurrent configuration update; please retry")
+		return
+	}
+	if deps.Log != nil {
+		deps.Log(label + ": " + err.Error())
+	}
+	writeClientError(w, http.StatusInternalServerError, errInternalError, "internal server error")
+}
+
 func handleOwnerOpenShellStatus(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if deps.Store == nil {
@@ -225,7 +237,7 @@ func handleOwnerOpenShellStatus(deps *ServerDeps) http.HandlerFunc {
 			return txErr
 		})
 		if err != nil {
-			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
+			writeOpenShellTxError(w, deps, "owner.openshell.status", err)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -304,7 +316,13 @@ func handleOwnerOpenShellConfigPut(deps *ServerDeps) http.HandlerFunc {
 			}
 
 			wantEnabled := st.enabled || (req.Enabled != nil && *req.Enabled)
-			if !wantEnabled && approvalMode == "" && strings.TrimSpace(req.RemoveRuleID) == "" {
+			if !wantEnabled {
+				if approvalMode != "" || strings.TrimSpace(req.RemoveRuleID) != "" {
+					statusHTTP = http.StatusConflict
+					statusErrCode = "openshell-disabled"
+					statusErrMsg = "OpenShell must be enabled before updating approvalMode or rules"
+					return nil
+				}
 				outState = st
 				return nil
 			}
@@ -328,9 +346,7 @@ func handleOwnerOpenShellConfigPut(deps *ServerDeps) http.HandlerFunc {
 			if approvalMode != "" {
 				candidate.ApprovalMode = approvalMode
 			}
-			if wantEnabled {
-				candidate.Enabled = ptrBool(true)
-			}
+			candidate.Enabled = ptrBool(true)
 			if candidate.Backend == "" {
 				candidate.Backend = helm.OpenShellBackend
 			}
@@ -367,7 +383,7 @@ func handleOwnerOpenShellConfigPut(deps *ServerDeps) http.HandlerFunc {
 			return nil
 		})
 		if err != nil {
-			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
+			writeOpenShellTxError(w, deps, "owner.openshell.config", err)
 			return
 		}
 		if statusHTTP != 0 {
@@ -379,13 +395,33 @@ func handleOwnerOpenShellConfigPut(deps *ServerDeps) http.HandlerFunc {
 	}
 }
 
-func upsertApprovedRule(existing []helm.OpenShellApprovedRule, next helm.OpenShellApprovedRule) []helm.OpenShellApprovedRule {
+func upsertApprovedRule(existing []helm.OpenShellApprovedRule, next helm.OpenShellApprovedRule) (rules []helm.OpenShellApprovedRule, applied helm.OpenShellApprovedRule, conflict bool) {
 	for i := range existing {
 		if existing[i].ID == next.ID {
-			return existing
+			if !helm.SameOpenShellApprovedRuleSpec(existing[i], next) {
+				return nil, helm.OpenShellApprovedRule{}, true
+			}
+			return existing, existing[i], false
 		}
 	}
-	return append(existing, next)
+	return append(existing, next), next, false
+}
+
+func upsertAutoApplyRule(existing []helm.OpenShellApprovedRule, next helm.OpenShellApprovedRule) (rules []helm.OpenShellApprovedRule, duplicate bool, conflict bool) {
+	for i := range existing {
+		if existing[i].ID == next.ID {
+			if !helm.SameOpenShellApprovedRuleSpec(existing[i], next) {
+				return nil, false, true
+			}
+			return existing, true, false
+		}
+	}
+	for i := range existing {
+		if helm.SameOpenShellApprovedRuleSpec(existing[i], next) {
+			return existing, true, false
+		}
+	}
+	return append(existing, next), false, false
 }
 
 func isHardCeilingError(err error) bool {
@@ -499,10 +535,17 @@ func handleOwnerOpenShellRulesPost(deps *ServerDeps) http.HandlerFunc {
 				statusErrMsg = "OpenShell is disabled on this isolated gateway"
 				return nil
 			}
+			nextRules, appliedRule, conflict := upsertApprovedRule(activeApprovedRules(st.cfg, nowMs), validatedRule)
+			if conflict {
+				statusHTTP = http.StatusConflict
+				statusErrCode = "idempotency_conflict"
+				statusErrMsg = "approvalId already exists with a different rule specification"
+				return nil
+			}
 			candidate := *st.cfg
 			candidate.Enabled = ptrBool(true)
 			candidate.Policy = stripApprovedPolicies(candidate.Policy)
-			candidate.ApprovedRules = upsertApprovedRule(activeApprovedRules(st.cfg, nowMs), validatedRule)
+			candidate.ApprovedRules = nextRules
 			if reqScope == helm.OpenShellApprovalModeAlwaysAllow {
 				candidate.ApprovalMode = helm.OpenShellApprovalModeAlwaysAllow
 			}
@@ -531,12 +574,12 @@ func handleOwnerOpenShellRulesPost(deps *ServerDeps) http.HandlerFunc {
 				"approvalMode":      effectiveOpenShellApprovalMode(&candidate),
 				"gatewayId":         st.root.GatewayID,
 				"policyFingerprint": policyFP,
-				"rule":              validatedRule,
+				"rule":              appliedRule,
 			}
 			return nil
 		})
 		if err != nil {
-			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
+			writeOpenShellTxError(w, deps, "owner.openshell.rules", err)
 			return
 		}
 		if statusHTTP != 0 {
@@ -622,12 +665,33 @@ func handleAgentOpenShellAutoApply(deps *ServerDeps) http.HandlerFunc {
 				respBody = map[string]any{"autoApproved": false, "error": code, "message": valErr.Error()}
 				return nil
 			}
+			nextRules, duplicate, conflict := upsertAutoApplyRule(activeApprovedRules(st.cfg, nowMs), validatedRule)
+			if conflict {
+				statusHTTP = http.StatusConflict
+				respBody = map[string]any{
+					"autoApproved": false,
+					"error":        "idempotency_conflict",
+					"message":      "ruleId already exists with a different rule specification",
+				}
+				return nil
+			}
+			if duplicate {
+				statusHTTP = http.StatusOK
+				respBody = map[string]any{
+					"autoApproved": true,
+					"appliedScope": "gateway",
+					"gatewayId":    st.root.GatewayID,
+				}
+				return nil
+			}
 			candidate := *st.cfg
 			candidate.Enabled = ptrBool(true)
 			candidate.Policy = stripApprovedPolicies(candidate.Policy)
-			candidate.ApprovedRules = upsertApprovedRule(activeApprovedRules(st.cfg, nowMs), validatedRule)
+			candidate.ApprovedRules = nextRules
 			if _, normErr := helm.NormalizeOpenShellConfigAt(&candidate, nowMs); normErr != nil {
-				return errors.New(normErr.Error())
+				statusHTTP = http.StatusBadRequest
+				respBody = map[string]any{"autoApproved": false, "error": errInvalidRequest, "message": normErr.Error()}
+				return nil
 			}
 			encoded, encErr := encodeOpenShellToMap(&candidate)
 			if encErr != nil {
@@ -647,7 +711,7 @@ func handleAgentOpenShellAutoApply(deps *ServerDeps) http.HandlerFunc {
 			return nil
 		})
 		if err != nil {
-			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
+			writeOpenShellTxError(w, deps, "owner.openshell.auto-apply", err)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")

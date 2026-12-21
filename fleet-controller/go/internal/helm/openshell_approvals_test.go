@@ -28,8 +28,12 @@ func TestValidateOpenShellApprovedRuleHardCeiling(t *testing.T) {
 	if len(got.Methods) != 2 || got.Methods[0] != "GET" || got.Methods[1] != "POST" {
 		t.Fatalf("expected normalized deduplicated methods, got %#v", got.Methods)
 	}
-	if SanitizeOpenShellRuleKey("aprv-GitHub.1!") != "approved_aprv_github_1" {
-		t.Fatalf("unexpected sanitized key: %q", SanitizeOpenShellRuleKey("aprv-GitHub.1!"))
+	key := SanitizeOpenShellRuleKey("aprv-GitHub.1!")
+	if !strings.HasPrefix(key, "approved_aprv_github_1_") || !openshellPolicyKeyRe.MatchString(key) {
+		t.Fatalf("unexpected sanitized key: %q", key)
+	}
+	if SanitizeOpenShellRuleKey("aprv-GitHub.1!") != key {
+		t.Fatal("SanitizeOpenShellRuleKey must be deterministic")
 	}
 
 	blockedHosts := []string{
@@ -167,7 +171,11 @@ func TestNormalizeOpenShellConfigMergesAndPrunesApprovedRules(t *testing.T) {
 	if norm.Policy == nil || len(norm.Policy.NetworkPolicies) != 3 {
 		t.Fatalf("expected 1 baseline + 2 approved network policies, got %#v", norm.Policy)
 	}
-	if norm.Policy.NetworkPolicies[1].Key != "approved_live_session" || norm.Policy.NetworkPolicies[2].Key != "approved_perm_gateway" {
+	wantKeys := map[string]bool{
+		SanitizeOpenShellRuleKey("live-session"): true,
+		SanitizeOpenShellRuleKey("perm-gateway"): true,
+	}
+	if !wantKeys[norm.Policy.NetworkPolicies[1].Key] || !wantKeys[norm.Policy.NetworkPolicies[2].Key] || norm.Policy.NetworkPolicies[1].Key == norm.Policy.NetworkPolicies[2].Key {
 		t.Fatalf("unexpected merged policy keys: %#v", norm.Policy.NetworkPolicies)
 	}
 
@@ -183,6 +191,64 @@ func TestNormalizeOpenShellConfigMergesAndPrunesApprovedRules(t *testing.T) {
 	badMode.ApprovalMode = "yolo-unchecked"
 	if _, err := NormalizeOpenShellConfigAt(&badMode, nowMs); err == nil {
 		t.Fatal("expected unsupported approvalMode to be rejected")
+	}
+}
+
+func TestNormalizeOpenShellConfigAvoidsRuleKeyCollisionsAndRejectsConflictingIDs(t *testing.T) {
+	enabled := true
+	nowMs := int64(1700000000000)
+	cfg := &OpenShellConfig{
+		Enabled: &enabled,
+		Image:   "registry/octogee-openshell:v1@sha256:" + strings.Repeat("a", 64),
+		ApprovedRules: []OpenShellApprovedRule{
+			{ID: "a-b", Scope: "gateway", Host: "one.example.com", Port: 443, Methods: []string{"GET"}, Path: "/**", Binaries: []string{"/usr/bin/curl"}},
+			{ID: "a_b", Scope: "gateway", Host: "two.example.com", Port: 443, Methods: []string{"GET"}, Path: "/**", Binaries: []string{"/usr/bin/curl"}},
+			{ID: "A.B", Scope: "gateway", Host: "three.example.com", Port: 443, Methods: []string{"GET"}, Path: "/**", Binaries: []string{"/usr/bin/curl"}},
+		},
+	}
+
+	norm, err := NormalizeOpenShellConfigAt(cfg, nowMs)
+	if err != nil {
+		t.Fatalf("NormalizeOpenShellConfigAt failed: %v", err)
+	}
+	if norm.Policy == nil || len(norm.Policy.NetworkPolicies) != 3 {
+		t.Fatalf("expected 3 distinct approved network policies without collision, got %#v", norm.Policy)
+	}
+	hosts := map[string]bool{}
+	keys := map[string]bool{}
+	for _, np := range norm.Policy.NetworkPolicies {
+		if !strings.HasPrefix(np.Key, "approved_") || !openshellPolicyKeyRe.MatchString(np.Key) {
+			t.Fatalf("invalid policy key %q", np.Key)
+		}
+		hosts[np.Host] = true
+		keys[np.Key] = true
+	}
+	if len(hosts) != 3 || len(keys) != 3 {
+		t.Fatalf("expected 3 unique hosts and keys, got hosts=%#v keys=%#v", hosts, keys)
+	}
+
+	// Same raw ID with different spec must fail validation.
+	conflict := *cfg
+	conflict.ApprovedRules = []OpenShellApprovedRule{
+		{ID: "dup", Scope: "gateway", Host: "one.example.com", Port: 443, Methods: []string{"GET"}, Path: "/**", Binaries: []string{"/usr/bin/curl"}},
+		{ID: "dup", Scope: "gateway", Host: "two.example.com", Port: 443, Methods: []string{"GET"}, Path: "/**", Binaries: []string{"/usr/bin/curl"}},
+	}
+	if _, err := NormalizeOpenShellConfigAt(&conflict, nowMs); err == nil {
+		t.Fatal("expected duplicate rule ID with different spec to be rejected")
+	}
+
+	// Same raw ID with identical spec deduplicates cleanly.
+	sameDup := *cfg
+	sameDup.ApprovedRules = []OpenShellApprovedRule{
+		{ID: "dup", Scope: "gateway", Host: "one.example.com", Port: 443, Methods: []string{"GET", "POST"}, Path: "/**", Binaries: []string{"/usr/bin/curl"}},
+		{ID: "dup", Scope: "gateway", Host: "one.example.com", Port: 443, Methods: []string{"POST", "GET"}, Path: "/**", Binaries: []string{"/usr/bin/curl"}},
+	}
+	deduped, err := NormalizeOpenShellConfigAt(&sameDup, nowMs)
+	if err != nil {
+		t.Fatalf("expected identical duplicate rule to deduplicate, got %v", err)
+	}
+	if len(deduped.ApprovedRules) != 1 || len(deduped.Policy.NetworkPolicies) != 1 {
+		t.Fatalf("expected 1 deduplicated rule/policy, got %#v", deduped.ApprovedRules)
 	}
 }
 
