@@ -318,14 +318,13 @@ func TestPostgresOperatorSharedRebuild(t *testing.T) {
 				}
 			}
 
-			// Simulate staged state and verify promote() preserves managedBy and rebinds requested lease.
+			// Stage in one transaction, then run loadAutomatic + promote in a separate
+			// transaction (platformstate forbids read-after-write within one transaction).
 			r := d.rebuildRun(*armed)
-			check(f.db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.operator-promote"}, func(tx *platformstate.Store) error {
+			freshUser, err := f.db.Users.Get(ctx, uid)
+			check(err)
+			check(f.db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.operator-stage"}, func(tx *platformstate.Store) error {
 				at := f.now.UnixMilli()
-				freshUser, err := tx.Users.Get(ctx, uid)
-				if err != nil {
-					return err
-				}
 				if err := tx.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{
 					UID: uid, MigrationID: r.mig, Slug: slug, SourceGatewayID: f.from, TargetGatewayID: f.to,
 					SnapshotAt: at, NativeExport: map[string]any{"agentIds": []any{"octogee-" + slug + "-coach"}, "snapshot": map[string]any{"operationId": r.mig, "agentIds": []any{"octogee-" + slug + "-coach"}, "jobs": []any{}, "scratch": []any{}}},
@@ -345,17 +344,15 @@ func TestPostgresOperatorSharedRebuild(t *testing.T) {
 				if err := tx.Users.SetFence(ctx, uid, "restoreFence", fence, "absent"); err != nil {
 					return err
 				}
-				if err := tx.Journal.PatchOperation(ctx, opID, map[string]any{
+				return tx.Journal.PatchOperation(ctx, opID, map[string]any{
 					"sourceRuntimeRecovery": saved,
 					"restoreAttempt":        dispatch,
 					"output":                map[string]any{"sharedRebuildVersion": "1", "phase": "staged"},
-				}, opFence(*armed)); err != nil {
-					return err
-				}
-				cur, err := tx.Journal.GetOperation(ctx, opID)
-				if err != nil {
-					return err
-				}
+				}, opFence(*armed))
+			}))
+			cur, err := f.db.Journal.GetOperation(ctx, opID)
+			check(err)
+			check(f.db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.operator-promote"}, func(tx *platformstate.Store) error {
 				r2 := d.rebuildRun(*cur)
 				if err := r2.loadAutomatic(ctx, tx, cur); err != nil {
 					return err
@@ -374,12 +371,8 @@ func TestPostgresOperatorSharedRebuild(t *testing.T) {
 				t.Fatalf("expected requested lease rebound to %s epoch 4 after promote, got %#v", f.to, after.ActivationLease)
 			}
 			// Clean up user gateway mirror before deleting assignment so trigger check passes.
-			check(f.db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.cleanup-op-rebuild"}, func(tx *platformstate.Store) error {
-				if err := tx.Users.SetGatewayMirror(ctx, uid, nil, nil); err != nil {
-					return err
-				}
-				return tx.Gateways.DeleteAssignment(ctx, f.to, uid, nil)
-			}))
+			check(f.db.Users.SetGatewayMirror(ctx, uid, nil, nil))
+			check(f.db.Gateways.DeleteAssignment(ctx, f.to, uid, nil))
 		})
 	}
 }
