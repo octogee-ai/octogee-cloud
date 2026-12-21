@@ -87,12 +87,11 @@ func (d *deploymentReconciler) purgeOpenShellWorkspaces(ctx context.Context, c u
 	if cleaner == nil {
 		return nil
 	}
-	ids := cleanupAgentIDs(c)
-	if len(ids) == 0 {
-		return errors.New("OpenShell cleanup enabled but no user slug or agent IDs available")
+	if strings.TrimSpace(c.Slug) == "" && len(c.AgentIDs) == 0 {
+		return nil
 	}
 	var errs []error
-	for _, agentID := range ids {
+	for _, agentID := range cleanupAgentIDs(c) {
 		ws, err := migration.ExpectedSharedOpenShellWorkspace(agentID)
 		if err != nil {
 			errs = append(errs, err)
@@ -113,12 +112,11 @@ func (d *deploymentReconciler) verifyOpenShellWorkspacesAbsent(ctx context.Conte
 	if cleaner == nil {
 		return nil
 	}
-	ids := cleanupAgentIDs(c)
-	if len(ids) == 0 {
-		return errors.New("OpenShell cleanup enabled but no user slug or agent IDs available")
+	if strings.TrimSpace(c.Slug) == "" && len(c.AgentIDs) == 0 {
+		return nil
 	}
 	var errs []error
-	for _, agentID := range ids {
+	for _, agentID := range cleanupAgentIDs(c) {
 		ws, err := migration.ExpectedSharedOpenShellWorkspace(agentID)
 		if err != nil {
 			errs = append(errs, err)

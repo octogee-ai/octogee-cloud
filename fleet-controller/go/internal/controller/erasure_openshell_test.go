@@ -123,12 +123,15 @@ func TestOpenShellCleanerSelection(t *testing.T) {
 	if got, err := d.openShellCleaner(); err != nil || got != injected {
 		t.Fatalf("expected injected cleaner to take precedence, got (%#v, %v)", got, err)
 	}
-	// Empty slug and empty AgentIDs fail closed when cleanup is enabled.
-	if err := d.purgeOpenShellWorkspaces(context.Background(), userCleanup{}); err == nil {
-		t.Fatal("expected empty slug/agentIDs to fail closed on purge when cleanup is enabled")
+	// Un-onboarded slug-less user cannot have OpenShell workspaces and must not be blocked from erasure.
+	if err := d.purgeOpenShellWorkspaces(context.Background(), userCleanup{}); err != nil {
+		t.Fatalf("expected un-onboarded slug-less user purge to succeed as no-op, got %v", err)
 	}
-	if err := d.verifyOpenShellWorkspacesAbsent(context.Background(), userCleanup{}); err == nil {
-		t.Fatal("expected empty slug/agentIDs to fail closed on verify when cleanup is enabled")
+	if err := d.verifyOpenShellWorkspacesAbsent(context.Background(), userCleanup{}); err != nil {
+		t.Fatalf("expected un-onboarded slug-less user verify to succeed as no-op, got %v", err)
+	}
+	if len(injected.purged) != 0 || len(injected.verified) != 0 {
+		t.Fatalf("expected zero workspace calls for slug-less user, got purged=%v verified=%v", injected.purged, injected.verified)
 	}
 }
 
