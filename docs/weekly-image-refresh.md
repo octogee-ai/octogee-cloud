@@ -2,9 +2,9 @@
 
 The Shared and Builder gateway images, and the services built beside them, pin
 their operating system packages, base images, toolchains and standalone tools.
-Dependabot keeps the workspace packages, the Actions and one Dockerfile
-current. Everything else here moves once a week with one script, because most
-of these pins are repeated in several files that must agree.
+Dependabot keeps the workspace packages, the ClawHub CLI pin, the Actions and
+one Dockerfile current. Everything else here moves once a week with one script,
+because most of these pins are repeated in several files that must agree.
 
 ```bash
 node scripts/ci/weekly-image-refresh.mjs check
