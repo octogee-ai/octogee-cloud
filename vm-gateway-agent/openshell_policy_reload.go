@@ -20,7 +20,7 @@ const (
 	openShellContainerPolicyPath = OpenShellContainerConfigDir + "/" + OpenShellPolicyFilename
 )
 
-var openShellSandboxNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+var openShellSandboxNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 
 type dockerExecResult struct {
 	ExitCode int
@@ -135,51 +135,55 @@ func isActiveSandboxStatus(status string) bool {
 
 func parseOpenShellSandboxNames(stdout string) ([]string, error) {
 	trimmed := strings.TrimSpace(stdout)
-	if trimmed == "" {
-		return nil, nil
+	if trimmed == "" || trimmed == "null" {
+		return nil, errors.New("empty or null openshell sandbox list JSON")
 	}
 	type sandboxEntry struct {
 		Name   string `json:"name"`
 		Status string `json:"status"`
 		State  string `json:"state"`
 	}
-	var entries []sandboxEntry
-	var names []string
-	if err := json.Unmarshal([]byte(trimmed), &entries); err == nil {
+	collectEntries := func(entries []sandboxEntry) ([]string, error) {
+		var names []string
 		for _, e := range entries {
 			status := e.Status
 			if status == "" {
 				status = e.State
 			}
-			if openShellSandboxNameRe.MatchString(e.Name) && isActiveSandboxStatus(status) {
-				names = append(names, e.Name)
+			if !isActiveSandboxStatus(status) {
+				continue
 			}
+			if !openShellSandboxNameRe.MatchString(e.Name) {
+				return nil, fmt.Errorf("invalid active openshell sandbox name %q", e.Name)
+			}
+			names = append(names, e.Name)
 		}
 		return names, nil
 	}
-	var wrapped struct {
-		Sandboxes []sandboxEntry `json:"sandboxes"`
-	}
-	if err := json.Unmarshal([]byte(trimmed), &wrapped); err == nil && wrapped.Sandboxes != nil {
-		for _, e := range wrapped.Sandboxes {
-			status := e.Status
-			if status == "" {
-				status = e.State
-			}
-			if openShellSandboxNameRe.MatchString(e.Name) && isActiveSandboxStatus(status) {
-				names = append(names, e.Name)
-			}
+	if trimmed[0] == '[' {
+		var entries []sandboxEntry
+		if err := json.Unmarshal([]byte(trimmed), &entries); err == nil {
+			return collectEntries(entries)
 		}
-		return names, nil
-	}
-	var bare []string
-	if err := json.Unmarshal([]byte(trimmed), &bare); err == nil {
-		for _, name := range bare {
-			if openShellSandboxNameRe.MatchString(name) {
+		var bare []string
+		if err := json.Unmarshal([]byte(trimmed), &bare); err == nil {
+			var names []string
+			for _, name := range bare {
+				if !openShellSandboxNameRe.MatchString(name) {
+					return nil, fmt.Errorf("invalid openshell sandbox name %q", name)
+				}
 				names = append(names, name)
 			}
+			return names, nil
 		}
-		return names, nil
+	}
+	if trimmed[0] == '{' {
+		var wrapped struct {
+			Sandboxes []sandboxEntry `json:"sandboxes"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &wrapped); err == nil && wrapped.Sandboxes != nil {
+			return collectEntries(wrapped.Sandboxes)
+		}
 	}
 	return nil, fmt.Errorf("unexpected openshell sandbox list JSON: %s", lastText(trimmed, 200))
 }

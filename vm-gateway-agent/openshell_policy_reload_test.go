@@ -218,7 +218,7 @@ func TestMaterializeOpenShellStateTracksPolicyChangedAndAtomicWrites(t *testing.
 func TestHotReloadOpenShellPoliciesExecsActiveSandboxes(t *testing.T) {
 	engine := &fakeReloadDockerEngine{
 		running: true,
-		listOut: `[{"name":"sbx-active-1","status":"ready"},{"name":"sbx-stopped","status":"stopped"},{"name":"INVALID!NAME","status":"ready"},{"name":"sbx-active-2","state":"running"}]`,
+		listOut: `[{"name":"sbx-active-1","status":"ready"},{"name":"sbx-stopped","status":"stopped"},{"name":"sbx_Active.2","state":"running"}]`,
 	}
 	var logs []string
 	deps := &VmAgentDeps{
@@ -254,9 +254,16 @@ func TestHotReloadOpenShellPoliciesExecsActiveSandboxes(t *testing.T) {
 	if strings.Join(execCmds[1], " ") != strings.Join(wantSet1, " ") {
 		t.Fatalf("unexpected set cmd 1: %#v", execCmds[1])
 	}
-	wantSet2 := []string{"/usr/local/bin/openshell", "--gateway", "openshell", "--gateway-endpoint", "https://127.0.0.1:17670", "--workspace", "octogee", "policy", "set", "sbx-active-2", "--policy", "/etc/octogee/openshell/policy.yaml"}
+	wantSet2 := []string{"/usr/local/bin/openshell", "--gateway", "openshell", "--gateway-endpoint", "https://127.0.0.1:17670", "--workspace", "octogee", "policy", "set", "sbx_Active.2", "--policy", "/etc/octogee/openshell/policy.yaml"}
 	if strings.Join(execCmds[2], " ") != strings.Join(wantSet2, " ") {
 		t.Fatalf("unexpected set cmd 2: %#v", execCmds[2])
+	}
+
+	// Malformed active sandbox names or bare null fail closed instead of silently skipping.
+	for _, bad := range []string{"", "null", `[{"name":"INVALID!NAME","status":"ready"}]`} {
+		if _, err := parseOpenShellSandboxNames(bad); err == nil {
+			t.Fatalf("expected parseOpenShellSandboxNames(%q) to fail closed", bad)
+		}
 	}
 }
 

@@ -268,8 +268,8 @@ func TestOwnerOpenShellErrorMappingAndRuleUpsert(t *testing.T) {
 	if decoded == nil || decoded.Enabled == nil || *decoded.Enabled {
 		t.Fatalf("expected disabled flag preserved, got %#v", decoded)
 	}
-	if !decoded.GPU || decoded.TimeoutSeconds != 420 || decoded.Image != existingImg || decoded.ApprovalMode != helm.OpenShellApprovalModeAlwaysAllow {
-		t.Fatalf("expected operator settings preserved on disable, got %#v", decoded)
+	if !decoded.GPU || decoded.TimeoutSeconds != 420 || decoded.Image != existingImg || decoded.ApprovalMode != helm.OpenShellApprovalModeRestricted {
+		t.Fatalf("expected operator settings preserved and approvalMode reset to restricted on disable, got %#v", decoded)
 	}
 	if decoded.Policy == nil || len(decoded.Policy.NetworkPolicies) != 1 || decoded.Policy.NetworkPolicies[0].Key != "baseline_npm" {
 		t.Fatalf("expected baseline policy preserved with approved_* stripped, got %#v", decoded.Policy)
@@ -487,10 +487,10 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 	if stored.Image != beforeDisable.Image || len(stored.ApprovedRules) != len(beforeDisable.ApprovedRules) {
 		t.Fatalf("expected image and approved rules preserved on disable: before=%#v after=%#v", beforeDisable, stored)
 	}
-	// Re-enable restores preserved approvalMode and approved rules.
+	// Re-enable restores approved rules while resetting approvalMode to restricted unless re-selected.
 	rec = call(http.MethodPut, "/internal/builder-owner-openshell/config", "u-alice", `{"enabled":true}`, nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"enabled":true`) || !strings.Contains(rec.Body.String(), `"approvalMode":"always-allow"`) {
-		t.Fatalf("expected re-enable 200 restoring approvalMode, got %d %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"enabled":true`) || !strings.Contains(rec.Body.String(), `"approvalMode":"restricted"`) {
+		t.Fatalf("expected re-enable 200 resetting approvalMode to restricted, got %d %s", rec.Code, rec.Body.String())
 	}
 	if len(woke) == 0 {
 		t.Fatal("expected convergence-reconcile wakeups on OpenShell writes")

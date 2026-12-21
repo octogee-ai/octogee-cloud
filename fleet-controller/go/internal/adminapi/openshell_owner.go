@@ -205,6 +205,7 @@ func disableOpenShellConfig(existing *helm.OpenShellConfig, nowMs int64) helm.Op
 	}
 	candidate := *existing
 	candidate.Enabled = ptrBool(false)
+	candidate.ApprovalMode = helm.OpenShellApprovalModeRestricted
 	candidate.Policy = stripApprovedPolicies(candidate.Policy)
 	candidate.ApprovedRules = activeApprovedRules(existing, nowMs)
 	return candidate
