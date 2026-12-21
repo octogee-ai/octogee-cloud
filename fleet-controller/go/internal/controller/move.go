@@ -711,6 +711,7 @@ func (d *deploymentReconciler) readBuilderMoveState(ctx context.Context, task pl
 	if !ok || opID == "" {
 		return state, false, nil
 	}
+	found := false
 	err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.read-builder-recovery", ReadOnly: true}, func(tx *platformstate.Store) error {
 		op, err := tx.Journal.GetOperation(ctx, opID)
 		if err != nil || op == nil || op.Status != "running" || op.CutoverCommittedAt != nil || op.SchedulerHandoff["builderAcknowledgment"] != nil {
@@ -722,13 +723,11 @@ func (d *deploymentReconciler) readBuilderMoveState(ctx context.Context, task pl
 		}
 		if s.Request.BuilderLease != "" && s.Assignment.State == "quiescing" && s.Target.Allocation != nil && s.Target.Allocation.LeaseID == s.Request.BuilderLease {
 			state = s
-			ok = true
-		} else {
-			ok = false
+			found = true
 		}
 		return nil
 	})
-	return state, ok, err
+	return state, found, err
 }
 
 func (d *deploymentReconciler) recoverBuilderHandoff(ctx context.Context, task platformstate.MigrationTransferTask, pod surge.SurgePod, s migration.MoveState, terminalTarget string) error {
