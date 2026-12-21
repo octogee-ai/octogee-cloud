@@ -674,7 +674,7 @@ func (m *moveSession) do(ctx context.Context) error {
 					return e
 				}
 			} else if task != nil && mode == "final" && !m.discardsReplacedTarget() &&
-				!(cancelledRevert(m.Operation.Steps) && in.BuilderLease != "" && task.Status == "failed" && task.Error != nil && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil) {
+				!((cancelledRevert(m.Operation.Steps) || m.TargetGone) && in.BuilderLease != "" && task.Status == "failed" && task.Error != nil && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil) {
 				return errors.New("target import still holds state")
 			}
 		}
@@ -810,14 +810,15 @@ func (m *moveSession) sourceReplaced() bool {
 func (m *moveSession) reversible() bool {
 	in, op := m.Request, m.Operation
 	uid, _ := op.Output["sourcePodUid"].(string)
-	target := m.MoveState.Target.GatewayClass == "shared" && in.BuilderLease == "" || m.MoveState.Target.GatewayClass == "isolated" && in.BuilderLease != "" && m.TargetPodBacked && m.Assignment.State == "quiescing"
+	target := m.MoveState.Target.GatewayClass == "shared" && in.BuilderLease == "" ||
+		m.MoveState.Target.GatewayClass == "isolated" && in.BuilderLease != "" && (m.TargetPodBacked && m.Assignment.State == "quiescing" || m.onlySourceChanged() && (m.Assignment.State == "serving" || m.phase != finalStep))
 	return uid != "" && op.CutoverCommittedAt == nil && op.SchedulerHandoff["forwardRecovery"] == nil && in.ReturnLease == "" && in.ReturnInstance == "" &&
 		m.MoveState.Source.GatewayClass == "shared" && target
 }
 
 func (m *moveSession) discardsReplacedTarget() bool {
 	_, replaced := m.Operation.Output["replacedTargetEndpoint"]
-	return replaced && m.Request.BuilderLease != "" && m.TargetPodBacked && !m.sourceReplaced()
+	return replaced && m.Request.BuilderLease != "" && m.TargetPodBacked && (!m.sourceReplaced() || m.phase == revertStep)
 }
 
 func (m *moveSession) reverse(ctx context.Context) error {
@@ -826,7 +827,7 @@ func (m *moveSession) reverse(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if final != nil && (m.sourceReplaced() || m.phase == finalStep && !m.targetChanged()) {
+		if final != nil && m.phase == finalStep && (m.sourceReplaced() || !m.targetChanged()) {
 			return m.rebindDestination(ctx)
 		}
 	}
@@ -846,7 +847,7 @@ func (m *moveSession) reverse(ctx context.Context) error {
 				return err
 			}
 			prior.Ready = m.SharedMove.Target.Ready
-			if prior != m.SharedMove.Target {
+			if !m.TargetGone && prior != m.SharedMove.Target {
 				output["replacedTargetEndpoint"] = op.Output["targetEndpoint"]
 			}
 		}
