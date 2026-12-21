@@ -299,6 +299,50 @@ these `reasonCode` values; nothing changes:
 - `operation-changed`: the move advanced while the cancel was recorded. Read
   it again; a move that committed meanwhile is refused.
 
+## `POST /operations/<id>/recover-missing-schedules`
+
+Explicitly recovers a pre-#1583 committed `native_return` (`migrate-user`)
+operation stuck in `restore-schedules` after a Shared target pod replacement
+when `NativeExport["snapshot"]` is absent and the source `ScheduleCheckpoint`
+has already been overwritten. The body is
+`{"reason": "...", "confirmEmptySchedules": true}`. Both a non-empty trimmed
+`reason` and `confirmEmptySchedules: true` are required (otherwise `400`).
+Supports `?dryRun=true` and `Idempotency-Key`.
+
+When all preconditions hold, the handler records an empty portable snapshot
+(`version: 1`, matching `operationId` and `agentIds`, empty `jobs` and
+`scratch`) alongside `operatorRecoveredAt`, `operatorRecoveredBy`,
+`operatorRecoveredReason` and `operatorRecoveredAuditId` on
+`ScheduleTransfer.NativeExport`, clears `nextAttemptAt`, updates
+`lastProgressAt`, writes a completed audit entry (`forced: true`), and wakes
+`journal-operations`. Answers `202` with `{operationId, recovered: true}`. If
+the operator recovery snapshot was already written, answers `202` with
+`{operationId, recovered: false, alreadyPresent: true}` and makes no change.
+
+Anything else is refused with `409`, `code: "precondition-failed"` and one of
+these `reasonCode` values; nothing changes:
+
+- `not-a-move`, `operation-not-running`, `move-not-committed`, `wrong-step`:
+  the operation must be a running, committed (`cutoverCommittedAt` set)
+  `migrate-user` whose last step is a running `restore-schedules`.
+- `target-pod-not-replaced`: `output.replacedPodUid` is missing or empty.
+- `not-a-native-return`: `output.returnInstance` is missing or empty.
+- `scheduler-migration-missing`: `schedulerHandoff.migrationId` is missing or
+  empty.
+- `operation-scope-invalid`: `input.uid` or `input.userSlug` is missing or
+  mismatched.
+- `schedule-transfer-missing`, `schedule-already-restored`,
+  `native-export-missing`, `native-export-mismatch`: the `mig-<id>` transfer
+  must exist, be unrestored, and carry a `nativeExport` matching
+  `schedulerHandoff.migrationId`.
+- `native-export-agents-invalid`: `nativeExport.agentIds` must be a non-empty
+  unique list of agents owned by `userSlug`, including
+  `octogee-<userSlug>-coach`.
+- `snapshot-already-present`: `nativeExport.snapshot` is already present from
+  normal `NativeStage` (not a prior operator recovery).
+- `operation-changed`: the operation or schedule transfer changed while
+  recording recovery.
+
 ## `POST /shared-gateways`
 
 Adds a running shared gateway on the fleet controller's platform build and

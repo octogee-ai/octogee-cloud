@@ -226,6 +226,7 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("GET /operations/{id}", handleGetOperation(&deps))
 	adminMux.HandleFunc("POST /operations/{id}/resume-parked", handleResumeParkedOperation(&deps))
 	adminMux.HandleFunc("POST /operations/{id}/cancel", handleCancelMove(&deps))
+	adminMux.HandleFunc("POST /operations/{id}/recover-missing-schedules", handleRecoverMissingSchedules(&deps))
 	adminMux.HandleFunc("POST /operations/{id}/retry-shared-rebuild", handleRetrySharedRebuild(&deps))
 	adminMux.HandleFunc("GET /operations/{id}/rollback-durable-rebuild", handleRollbackRebuild(&deps))
 	adminMux.HandleFunc("POST /operations/{id}/rollback-durable-rebuild", handleRollbackRebuild(&deps))
@@ -291,6 +292,7 @@ func loopsForWritePath(path string) []string {
 		strings.HasSuffix(path, "/confirm"),
 		strings.HasSuffix(path, "/resume-parked"),
 		strings.HasSuffix(path, "/cancel"),
+		strings.HasSuffix(path, "/recover-missing-schedules"),
 		strings.HasSuffix(path, "/retry-shared-rebuild"),
 		strings.HasSuffix(path, "/rollback-durable-rebuild"),
 		strings.HasSuffix(path, "/retarget-shared-rebuild"),
