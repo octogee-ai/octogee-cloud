@@ -77,6 +77,18 @@ func IsSurgeSchedulerAlreadyResumed(err error) bool {
 	return false
 }
 
+func IsSchedulerMissingOperation(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se *SchedulerError
+	if errors.As(err, &se) {
+		return se.Status == 500 && se.Code == "scheduler migration failed" &&
+			strings.Contains(se.Message, "Cron migration requires an exact nonempty agentIds scope")
+	}
+	return false
+}
+
 type SurgeSchedulerSourceRecoveryInput struct {
 	GatewayID     string
 	Assignment    SurgeAssignment
@@ -330,6 +342,33 @@ func stageScheduler(ctx context.Context, deps SurgeHandoffDeps, id string, a Sur
 		return errors.New("scheduler stage scope changed")
 	}
 	return assertCustody(ctx, deps, id, a, source, target)
+}
+
+func (c *SurgeRuntimeClient) StageScheduler(ctx context.Context, target SurgePod, id, slug, op string, agentIDs []string, snapshot map[string]any) error {
+	if len(agentIDs) == 0 || snapshot == nil {
+		return errors.New("scheduler stage snapshot required")
+	}
+	if snapshot["operationId"] != op {
+		return errors.New("scheduler stage snapshot operation changed")
+	}
+	want := slices.Clone(agentIDs)
+	slices.Sort(want)
+	var out SchedulerMigrationResult
+	_, err := c.signedPost(ctx, target, id, "/scheduler/"+id, op, map[string]any{
+		"phase":       "stage",
+		"migrationId": op,
+		"slug":        slug,
+		"agentIds":    agentIDs,
+		"snapshot":    snapshot,
+	}, &out)
+	if err != nil {
+		return err
+	}
+	got, err := acknowledgementScope(&out, op, "stage", slug)
+	if err != nil || !slices.Equal(want, got) {
+		return errors.New("native scheduler stage scope changed")
+	}
+	return nil
 }
 
 func (c *SurgeRuntimeClient) ActivateScheduler(ctx context.Context, target SurgePod, id, slug, op string) error {
