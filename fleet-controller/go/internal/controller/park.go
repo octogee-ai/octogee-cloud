@@ -3,11 +3,160 @@ package controller
 import (
 	"context"
 	"errors"
+	"maps"
+	"net"
+	"slices"
+	"time"
+
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
-	"maps"
 )
+
+var errVMStillAssigned = errors.New("VM still assigned")
+
+// parkUnassignedPausedVM observes or stops an isolated VM marked paused after
+// its owner is already serving elsewhere and no operation targets this gateway.
+// Assigned VMs return handled=false so parkAssignedVM retains full custody checks.
+func (d *deploymentReconciler) parkUnassignedPausedVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) (bool, error) {
+	if root.DesiredStatus != "paused" || rt == nil || value(rt.Runtime) != "gce-vm" ||
+		rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil ||
+		rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil ||
+		rt.VMStopOnPark != nil || number(rt.VMInstance["replicas"]) != 1 {
+		return false, nil
+	}
+	id, uid := root.GatewayID, value(root.OwnerUID)
+	invalid := errors.New("assigned VM parking authority changed")
+	check := func(commit bool, observed *compute.VmDescription, stopped bool) error {
+		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.park-unassigned", ReadOnly: !commit}, func(tx *platformstate.Store) error {
+			assigned, err := tx.Gateways.GetAssignment(ctx, id, uid)
+			if err != nil {
+				return err
+			}
+			if !commit && observed == nil && assigned != nil {
+				return errVMStillAssigned
+			}
+			if assigned != nil {
+				return invalid
+			}
+			current, err := tx.Gateways.GetRoot(ctx, id)
+			if err != nil {
+				return err
+			}
+			live, err := tx.FleetRegistry.Get(ctx, id)
+			if err != nil {
+				return err
+			}
+			if current == nil || current.Revision != root.Revision || current.DesiredStatus != "paused" || current.RetirementClaim != nil || current.RuntimeRestartFence != nil ||
+				live == nil || live.Release != root.DesiredRelease || live.VM["instanceId"] != vm.ID || live.VM["zone"] != vm.Zone || live.VM["instanceName"] != vm.Name ||
+				live.VMInstance["ownerUid"] != uid || live.VMInstance["builderSlug"] != value(root.BuilderSlug) || number(live.VMInstance["replicas"]) != 1 ||
+				live.VMHome["returnOperationId"] != nil || live.VMHome["checkpointRequestedAt"] != nil || live.VMHome["parkRequestedAt"] != nil ||
+				live.VMHome["durableRebuildCandidate"] != nil || live.VMHome["durableRebuildRetiredHome"] != nil || live.VMStopOnPark != nil {
+				return invalid
+			}
+			for _, key := range []string{"mountedCustomers", "migratingIn"} {
+				if items, ok := live.Heartbeat[key].([]any); ok && len(items) > 0 {
+					return invalid
+				}
+			}
+			empty, err := tx.Gateways.IsEmpty(ctx, id)
+			if err != nil {
+				return err
+			}
+			if !empty {
+				return invalid
+			}
+			user, err := tx.Users.Get(ctx, uid)
+			if err != nil {
+				return err
+			}
+			if user == nil || user.UID != uid || value(user.Slug) != value(root.BuilderSlug) || user.Gateway == nil || user.Gateway.GatewayID == id {
+				return invalid
+			}
+			rows, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
+			if err != nil {
+				return err
+			}
+			if len(rows) != 1 || rows[0].GatewayID != user.Gateway.GatewayID || rows[0].GatewayID == id || rows[0].State != "serving" {
+				return invalid
+			}
+			ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+			if err != nil {
+				return err
+			}
+			for _, op := range ops {
+				if slices.Contains(resources(op), "g:"+id) {
+					return invalid
+				}
+			}
+			tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"pending", "running"})
+			if err != nil {
+				return err
+			}
+			for _, task := range tasks {
+				if task.SourceGatewayID == id || task.TargetGatewayID == id {
+					return invalid
+				}
+			}
+			if !commit {
+				return nil
+			}
+			state := maps.Clone(live.VM)
+			state["status"], state["internalIp"], state["provisioningModel"] = observed.Status, observed.InternalIP, string(observed.ProvisioningModel)
+			if observed.LastStartTimestamp != "" {
+				started, err := time.Parse(time.RFC3339Nano, observed.LastStartTimestamp)
+				if err != nil {
+					return err
+				}
+				state["startedAt"] = float64(started.UnixMilli())
+			}
+			if stopped {
+				state["stopReason"] = "operator"
+			}
+			state["updatedAt"] = d.now().UnixMilli()
+			instance := maps.Clone(live.VMInstance)
+			instance["replicas"] = 0
+			return tx.FleetRegistry.Patch(ctx, id, map[string]any{"vm": state, "vmInstance": instance}, &platformstate.FleetRegistryFence{Revision: live.Revision, HasVMInstID: true, VMInstanceID: &vm.ID})
+		})
+	}
+	if err := check(false, nil, false); err != nil {
+		if errors.Is(err, errVMStillAssigned) {
+			return false, nil
+		}
+		return true, err
+	}
+	switch vm.Status {
+	case "TERMINATED", "STOPPED", "SUSPENDED":
+		if err := check(true, vm, false); err != nil {
+			return true, err
+		}
+		if rt.VM["status"] != vm.Status {
+			d.notifyGatewayTransition(ctx, id)
+		}
+		return true, nil
+	case "RUNNING":
+		if d.surge != nil && rt.VM["internalIp"] == vm.InternalIP && net.ParseIP(vm.InternalIP).IsPrivate() {
+			pod := surge.SurgePod{UID: compute.GatewayVMPodName(id, vm.ID), PodIP: vm.InternalIP, GatewayContainerRunning: true}
+			if h, err := d.surge.ReadPodHealth(ctx, pod, id); err == nil && h != nil && (len(h.MountedCustomers) != 0 || len(h.MigratingIn) != 0) {
+				return true, invalid
+			}
+		}
+		stopped, err := operateVM(ctx, d.vm, root, *rt, "stop", func(ctx context.Context) error {
+			return check(false, vm, false)
+		})
+		if err != nil {
+			return true, err
+		}
+		if err := check(true, stopped, true); err != nil {
+			return true, err
+		}
+		d.notifyGatewayTransition(ctx, id)
+		return true, nil
+	default:
+		return true, d.recordVM(ctx, root, vm, "observe")
+	}
+}
 
 func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) error {
 	return d.parkCurrentVM(ctx, root, rt, vm, nil)

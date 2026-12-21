@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
@@ -463,5 +465,231 @@ func TestRetirementPreStopScope(t *testing.T) {
 	runtime = "gce-vm"
 	if state.observedPreStop(&current) {
 		t.Fatal("accepted a VM observation")
+	}
+}
+
+type retirePausedTransport struct {
+	mockKubeTransport
+	helm.LoggingRunner
+	id          string
+	podCount    int
+	uninstalled int
+	podChecks   int
+}
+
+func (k *retirePausedTransport) RemoveInstance(_ context.Context, ns, id string) error {
+	if ns != "fixture" || id != k.id {
+		return errors.New("uninstall scope changed")
+	}
+	k.uninstalled++
+	return nil
+}
+
+func (k *retirePausedTransport) Request(_ context.Context, r kube.HTTPRequest) (*kube.HTTPResponse, error) {
+	respond := func(body any) (*kube.HTTPResponse, error) {
+		b, err := json.Marshal(body)
+		return &kube.HTTPResponse{Status: 200, Body: b}, err
+	}
+	if strings.HasSuffix(r.Path, "/pods") {
+		k.podChecks++
+		items := []any{}
+		if k.uninstalled == 0 {
+			for i := 0; i < k.podCount; i++ {
+				items = append(items, map[string]any{
+					"metadata": map[string]any{
+						"name":   fmt.Sprintf("%s-%d", k.id, i),
+						"uid":    fmt.Sprintf("crash-pod-%d", i+1),
+						"labels": map[string]string{"gateway-id": k.id},
+					},
+					"status": map[string]any{
+						"phase": "Running",
+						"containerStatuses": []any{map[string]any{
+							"name":  "gateway",
+							"ready": false,
+							"state": map[string]any{"waiting": map[string]any{"reason": "CrashLoopBackOff"}},
+						}},
+					},
+				})
+			}
+		} else if k.podChecks == 2 {
+			items = append(items, map[string]any{
+				"metadata": map[string]any{
+					"name":              k.id + "-0",
+					"uid":               "crash-pod-1",
+					"deletionTimestamp": "2026-12-21T00:00:00Z",
+					"labels":            map[string]string{"gateway-id": k.id},
+				},
+				"status": map[string]any{"phase": "Running"},
+			})
+		}
+		return respond(map[string]any{"metadata": map[string]any{"resourceVersion": "30"}, "items": items})
+	}
+	if r.Method == http.MethodGet {
+		if strings.Contains(r.Path, "/persistentvolumeclaims/") {
+			return &kube.HTTPResponse{Status: http.StatusNotFound, Body: []byte("{}")}, nil
+		}
+		return respond(map[string]any{"metadata": map[string]any{"uid": "res-uid", "resourceVersion": "10"}})
+	}
+	return respond(map[string]any{})
+}
+
+type retirePausedVM struct {
+	compute.VmClient
+	state compute.VmDescription
+	disks compute.GuestDisks
+}
+
+func (v *retirePausedVM) Get(context.Context, string, string) (*compute.VmDescription, error) {
+	d := v.state
+	return &d, nil
+}
+
+func (v *retirePausedVM) VerifiedGuestDisks(context.Context, compute.VmDescription, string, string) (compute.GuestDisks, error) {
+	return v.disks, nil
+}
+
+func TestPostgresRetirePausedClusterIsolatedGatewayWithSinglePod(t *testing.T) {
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := t.Context()
+	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
+	check(err)
+	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-retire-paused-test")
+	check(err)
+	defer pool.Close()
+
+	for _, tc := range []struct {
+		name         string
+		gatewayClass string
+		runtime      string
+		podCount     int
+		wantSuccess  bool
+		wantErr      string
+	}{
+		{"paused-isolated-cluster-one-crashloop-pod-succeeds", "isolated", "cluster", 1, true, ""},
+		{"paused-isolated-cluster-two-pods-refused", "isolated", "cluster", 2, false, "ambiguous gateway pods before retirement"},
+		{"paused-shared-cluster-one-pod-refused", "shared", "cluster", 1, false, "ambiguous gateway pods before retirement"},
+		{"paused-isolated-gce-vm-one-pod-refused", "isolated", "gce-vm", 1, false, "ambiguous gateway pods before retirement"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := fmt.Sprintf("go_retire_p_%s_%d", strings.ReplaceAll(tc.name, "-", "_"), time.Now().UnixNano())
+			_, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
+			check(err)
+			t.Cleanup(func() {
+				_, _ = pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
+			})
+			db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+			now := time.Now().UnixMilli()
+			id := "gw-iso-diskless"
+			if tc.gatewayClass == "shared" {
+				id = "shared-paused"
+			}
+			const uid, slug = "u-doc", "docincredible"
+			artifact := guestArtifact()
+			rootDoc := recoveryMap{
+				"gatewayId": id, "createdAt": now - 10000, "createdBy": "fixture",
+				"updatedAt": now - 1000, "updatedBy": "builder-return-" + id + "-g2",
+				"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1,
+				"desiredStatus": "paused", "configSchemaVersion": 1,
+				"gatewayClass": tc.gatewayClass, "imageProfile": "standard",
+			}
+			var vmClient compute.VmClient
+			if tc.gatewayClass == "isolated" {
+				rootDoc["ownerUid"], rootDoc["builderSlug"] = uid, slug
+				rootDoc["sizingTier"], rootDoc["sizingProfile"] = "s", "small"
+				rootDoc["imageProfile"] = "isolated"
+				alloc := recoveryMap{"leaseId": "lease-1", "generation": 2, "claimedByUid": uid}
+				if tc.runtime == "cluster" {
+					alloc["kind"], alloc["ephemeralHomeGiB"] = "disposable-builder", 10
+					rootDoc["ephemeralWriter"] = recoveryMap{
+						"podUid": "old-dead-pod", "podName": id + "-old",
+						"exclusion": recoveryMap{"method": "terminal-pod", "at": now - 2000},
+					}
+				}
+				rootDoc["allocation"] = alloc
+				check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: now - 10000}))
+				check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: recoveryMap{"name": "Doc"}, CreatedAt: now - 10000, ProvisioningStartedAt: now - 10000}))
+				check(db.Users.Patch(ctx, uid, recoveryMap{
+					"openclaw": recoveryMap{"status": "complete"},
+					"home":     recoveryMap{"homeDisk": recoveryMap{"id": "111222333", "source": "projects/p/zones/z/disks/d"}},
+				}, nil))
+			}
+			check(db.Gateways.CreateRoot(ctx, rootDoc))
+			check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
+				GatewayID: id, Release: 1, CreatedAt: now - 10000, CreatedBy: "fixture",
+				Payload: artifact, PayloadHash: helm.CanonicalFingerprint(artifact),
+			}))
+			rtDoc := recoveryMap{
+				"gatewayId": id, "lifecycle": "serving", "runtime": tc.runtime, "release": 1,
+				"createdAt": now - 10000, "helm": recoveryMap{}, "lastError": recoveryMap{},
+				"heartbeat": recoveryMap{"mountedCustomers": []any{}, "migratingIn": []any{}},
+			}
+			if tc.runtime == "gce-vm" {
+				const instID, instName, zone = "9876543210", "octogee-computer-u-doc", "us-central1-a"
+				rtDoc["vm"] = recoveryMap{"instanceId": instID, "instanceName": instName, "zone": zone, "status": "SUSPENDED", "updatedAt": now - 2000}
+				rtDoc["vmInstance"] = recoveryMap{"ownerUid": uid, "builderSlug": slug, "gatewayId": id, "replicas": 0}
+				rtDoc["vmHome"] = recoveryMap{}
+				vmClient = &retirePausedVM{
+					state: compute.VmDescription{
+						ID: instID, Name: instName, Zone: zone, Status: "SUSPENDED",
+						Metadata: map[string]string{"gateway-id": id, "octogee-owner-uid": uid},
+						Labels:   map[string]string{"octogee-owner-uid": strings.ToLower(uid)},
+					},
+					disks: compute.GuestDisks{
+						BootDiskID: "111", BootImageID: "222",
+						Home: map[string]any{"id": "111222333", "source": "projects/p/zones/z/disks/d"},
+					},
+				}
+			}
+			check(db.FleetRegistry.Create(ctx, rtDoc))
+
+			k := &retirePausedTransport{id: id, podCount: tc.podCount}
+			d := &deploymentReconciler{
+				store: db, vm: vmClient, now: func() time.Time { return time.UnixMilli(now) },
+				namespace: "fixture", runner: k, k8s: kube.NewClient("fixture", k),
+				env: map[string]string{
+					"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn,
+					"OPENCLAW_AGENT_STORE_DSN":       dsn,
+					"GKE_WORKLOAD_IDENTITY_PROJECT":  "none",
+				},
+			}
+			h := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now}).Handler()
+			req := httptest.NewRequest("DELETE", "/api/admin/gateways/"+id, nil)
+			req.Header.Set("X-Internal-Service-Key", "fixture")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != 202 {
+				t.Fatalf("retirement admission %d: %s", rec.Code, rec.Body.String())
+			}
+			var result struct{ OperationID string }
+			check(json.Unmarshal(rec.Body.Bytes(), &result))
+			op, err := db.Journal.GetOperation(ctx, result.OperationID)
+			check(err)
+			check(d.advanceOperation(ctx, *op))
+			done, err := db.Journal.GetOperation(ctx, result.OperationID)
+			check(err)
+			if tc.wantSuccess {
+				if done.Status != "succeeded" || k.uninstalled != 1 {
+					t.Fatalf("expected retirement succeeded with 1 uninstall, got status=%s err=%q uninstalls=%d", done.Status, value(done.Error), k.uninstalled)
+				}
+				rt, err := db.FleetRegistry.Get(ctx, id)
+				check(err)
+				if rt != nil {
+					t.Fatalf("expected fleet_registry entry deleted after retirement")
+				}
+			} else {
+				if done.Status != "failed" || value(done.Error) != tc.wantErr || k.uninstalled != 0 {
+					t.Fatalf("expected failed (%q) with 0 uninstalls, got status=%s err=%q uninstalls=%d", tc.wantErr, done.Status, value(done.Error), k.uninstalled)
+				}
+			}
+		})
 	}
 }
