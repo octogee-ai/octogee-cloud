@@ -153,6 +153,8 @@ func (r *sourceRepair) transaction(ctx context.Context, action repairAction) err
 	})
 }
 
+var errUnregisteredAgent = errors.New("source recovery found an unregistered agent directory before restart; reconcile the roster before retrying")
+
 func (r *sourceRepair) advance(ctx context.Context) error {
 	if receipt := r.op.SourceRuntimeRecovery; receipt != nil {
 		return r.resume(ctx, receipt)
@@ -179,8 +181,9 @@ func (r *sourceRepair) advance(ctx context.Context) error {
 		if e != nil {
 			return e
 		}
-		if _, e = r.probe(ctx, false); e != nil {
-			return e
+		_, discoveryErr := r.probe(ctx, false)
+		if discoveryErr != nil && !errors.Is(discoveryErr, errUnregisteredAgent) {
+			return discoveryErr
 		}
 		current, e := r.workload(ctx)
 		if e != nil {
@@ -193,6 +196,15 @@ func (r *sourceRepair) advance(ctx context.Context) error {
 		return r.transaction(ctx, func(tx *platformstate.Store, root *platformstate.GatewayRoot) error {
 			if root.RuntimeRestartFence != nil {
 				return sourcerecovery.ErrConflict
+			}
+			// Ownership, operation revision and workload were rechecked after
+			// discovery. Never release a restart fence or touch a foreign store.
+			if discoveryErr != nil {
+				now := r.d.now().UnixMilli()
+				return tx.Journal.PatchOperation(ctx, r.op.ID, recoveryMap{
+					"status": "failed", "completedAt": now, "lastProgressAt": now,
+					"nextAttemptAt": platformstate.Clear, "error": discoveryErr.Error(),
+				}, opFence(r.op))
 			}
 			f := recoveryMap{"gatewayId": r.gw, "kind": "source-recovery", "phase": "dispatched", "startedAt": r.d.now().UnixMilli(), "attemptId": r.op.ID, "auditId": r.op.ID, "doctor": recoveryMap{"requestId": r.op.ID}, "target": target}
 			return tx.Gateways.CompareAndSetRuntimeRestartFence(ctx, r.gw, nil, f)

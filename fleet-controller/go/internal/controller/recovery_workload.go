@@ -296,6 +296,9 @@ func (r *sourceRepair) probe(ctx context.Context, health bool) (recoveryMap, err
 		if len(proof) != 3 || proof["podUid"] != r.pod.UID {
 			return nil, sourcerecovery.ErrConflict
 		}
+		if proof["refusal"] == "unexpected-agent-directory" {
+			return nil, errUnregisteredAgent
+		}
 		if !sourcerecovery.Same(proof["agentIds"], ids) {
 			ids = append(ids, "octogee-unmatched-route")
 			slices.Sort(ids)
