@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"errors"
+	"net"
 	"net/http"
 	"time"
 )
@@ -27,7 +28,11 @@ func NewSender(workerID string, caPEM []byte, cert tls.Certificate, serverSHA256
 	if !workerIDPattern.MatchString(workerID) || !pool.AppendCertsFromPEM(caPEM) || len(cert.Certificate) == 0 || cert.PrivateKey == nil || err != nil || len(pin) != sha256.Size || hex.EncodeToString(pin) != serverSHA256 {
 		return nil, errors.New("invalid TEST meter identity or trust")
 	}
+	// A canceled request can leave a dial completing in the background.
+	// Bound both stages so it cannot monopolize the only connection slot.
 	tr := &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 4 * time.Second,
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS13, ServerName: poolHost, RootCAs: pool, Certificates: []tls.Certificate{cert},
 			VerifyConnection: func(cs tls.ConnectionState) error {

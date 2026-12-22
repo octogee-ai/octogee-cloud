@@ -117,7 +117,7 @@ func (c config) database(dsn string) (*pgxpool.Config, error) {
 	conn := opts.ConnConfig
 	if ok, _ := regexp.MatchString(`^[a-z][a-z0-9-]{0,24}-test$`, c.ProjectID); !ok || conn.Database != "openshell_pool_test" || conn.User != "openshell_pool_app" ||
 		conn.Host != "/cloudsql/"+c.ProjectID+":us-central1:octogee-platform-test" ||
-		conn.Port != 5432 || len(conn.RuntimeParams) != 0 {
+		conn.Port != 5432 || conn.TLSConfig != nil || len(conn.RuntimeParams) != 0 {
 		return nil, errors.New("expected dedicated TEST database, role and proxy socket")
 	}
 	return opts, nil

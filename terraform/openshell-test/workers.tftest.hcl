@@ -22,6 +22,9 @@ mock_provider "google" {
       }
     }
   }
+  mock_resource "google_compute_instance" {
+    defaults = { instance_id = "456789012345" }
+  }
   mock_resource "google_compute_disk" {
     defaults = { source_image_id = "1234567890123456789" }
   }
@@ -193,4 +196,17 @@ run "reject_subnet_drift" {
     values = { ip_cidr_range = "10.129.0.0/20" }
   }
   expect_failures = [data.google_compute_subnetwork.worker[0]]
+}
+
+run "incomplete_activation_after_reservation" {
+  command = plan
+  override_resource {
+    target          = google_compute_instance.worker["alpha"]
+    override_during = plan
+    values          = { instance_id = "" }
+  }
+  assert {
+    condition     = output.worker_addresses["alpha"] == "10.128.0.44" && length(output.helm_values.workers) == 0
+    error_message = "A reserved address with no created worker must stay out of Helm discovery."
+  }
 }

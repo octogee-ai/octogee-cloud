@@ -81,32 +81,37 @@ func run(path string) error {
 		return err
 	}
 	defer j.Close()
-	if len(rows) > 0 {
-		if err := j.Append(rows); err != nil {
-			return err
+	sender, err := c.sender()
+	if err != nil {
+		// Preserve offline collection even while credentials rotate.
+		if len(rows) > 0 {
+			if appendErr := j.Append(rows); appendErr != nil {
+				return appendErr
+			}
 		}
-	}
-	ca, err := os.ReadFile(c.CAFile)
-	if err != nil {
-		return invalid
-	}
-	cert, err := tls.LoadX509KeyPair(c.CertFile, c.KeyFile)
-	if err != nil {
-		return invalid
-	}
-	sender, err := producer.NewSender(c.WorkerID, ca, cert, c.ServerSHA256)
-	if err != nil {
 		return err
 	}
 	defer sender.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	n, err := j.Flush(ctx, sender)
+	n, err := j.Forward(ctx, sender, rows)
 	if err != nil {
 		return err
 	}
 	fmt.Printf("acknowledged %d TEST events\n", n)
 	return nil
+}
+
+func (c config) sender() (*producer.Sender, error) {
+	ca, err := os.ReadFile(c.CAFile)
+	if err != nil {
+		return nil, invalid
+	}
+	cert, err := tls.LoadX509KeyPair(c.CertFile, c.KeyFile)
+	if err != nil {
+		return nil, invalid
+	}
+	return producer.NewSender(c.WorkerID, ca, cert, c.ServerSHA256)
 }
 
 func main() {

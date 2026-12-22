@@ -61,6 +61,15 @@ jobs:
         run: |
           helm lint --strict charts/openshell-pool
           POOL_FIXTURE_PATH="$RUNNER_TEMP/pool.json" ruby charts/openshell-pool/checks/render_test.rb
+      - name: Verify isolated meter without credentials
+        run: |
+          docker build --network=none -f core/go/cmd/openshell-meter/Dockerfile -t meter:fixture .
+          test "$(docker image inspect --format '{{.Config.User}}' meter:fixture)" = "65532:65532"
+          status=0
+          output=$(docker run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges meter:fixture 2>&1) || status=$?
+          test "$status" = 1
+          test "$output" = 'invalid TEST meter configuration or input'
       - name: Build and smoke test the local controller with disposable PostgreSQL
         run: |
           docker build -f core/go/cmd/openshell-pool/Dockerfile -t pool:fixture .

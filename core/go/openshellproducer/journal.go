@@ -43,12 +43,13 @@ type cursor struct {
 func (c cursor) file() string { return fmt.Sprintf("batch-%019d", c.First) }
 
 type Journal struct {
-	mu      sync.Mutex
-	root    *os.Root
-	lock    *os.File
-	ack     cursor
-	pending []cursor
-	failed  bool
+	mu       sync.Mutex
+	delivery chan struct{}
+	root     *os.Root
+	lock     *os.File
+	ack      cursor
+	pending  []cursor
+	failed   bool
 }
 
 // Open takes an exclusive non-blocking directory lock. Use a private,
@@ -66,7 +67,7 @@ func Open(dir, workerID, bootID string) (*Journal, error) {
 		root.Close()
 		return nil, errStorage
 	}
-	j := &Journal{root: root, lock: lock, ack: cursor{Worker: workerID, Boot: bootID}}
+	j := &Journal{root: root, lock: lock, delivery: make(chan struct{}, 1), ack: cursor{Worker: workerID, Boot: bootID}}
 	st, err := lock.Stat()
 	if err != nil || st.Mode().Perm() != 0700 || syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil || j.recover() != nil {
 		j.Close()
@@ -231,11 +232,47 @@ func (j *Journal) Append(events []usage.Event) error {
 	return nil
 }
 
-// Flush sends oldest first. Only a 204 advances the durable checkpoint.
+// Forward journals one batch and drains the queue. At capacity, acknowledge
+// only the oldest batch before retrying Append, so a later delivery failure
+// cannot strand the new evidence outside the journal. On error, retain the
+// input upstream and retry with the same batch. Empty input only flushes.
+func (j *Journal) Forward(ctx context.Context, s *Sender, events []usage.Event) (int, error) {
+	drained := 0
+	if len(events) > 0 {
+		err := j.Append(events)
+		if errors.Is(err, ErrFull) {
+			drained, err = j.flush(ctx, s, 1)
+			if err == nil {
+				err = j.Append(events)
+			}
+		}
+		if err != nil {
+			return drained, err
+		}
+	}
+	n, err := j.Flush(ctx, s)
+	return drained + n, err
+}
+
+// Flush sends the batches pending at entry in order. Concurrent appends
+// remain available for the next flush. Only a 204 advances the checkpoint.
 // If the server committed but its reply was lost, retry the identical bytes.
 func (j *Journal) Flush(ctx context.Context, s *Sender) (int, error) {
+	return j.flush(ctx, s, maxBatches)
+}
+
+func (j *Journal) flush(ctx context.Context, s *Sender, limit int) (int, error) {
+	select {
+	case j.delivery <- struct{}{}:
+		defer func() { <-j.delivery }()
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if j.failed {
 		return 0, errStorage
 	}
@@ -243,13 +280,24 @@ func (j *Journal) Flush(ctx context.Context, s *Sender) (int, error) {
 		return 0, errInvalid
 	}
 	n := 0
-	for len(j.pending) > 0 {
+	for range min(len(j.pending), limit) {
+		if err := ctx.Err(); err != nil {
+			return n, err
+		}
 		c := j.pending[0]
 		body, err := j.load(c.file())
 		if err != nil || sha256.Sum256(body) != c.Digest {
 			return n, errStorage
 		}
-		if err := s.send(ctx, body); err != nil {
+		// The delivery gate alone protects the head. Append may extend
+		// the tail and Close may release the directory to a new handle.
+		j.mu.Unlock()
+		err = s.send(ctx, body)
+		j.mu.Lock()
+		if j.failed {
+			return n, errStorage
+		}
+		if err != nil {
 			return n, err
 		}
 		raw, _ := json.Marshal(c)

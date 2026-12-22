@@ -57,7 +57,7 @@ Mount a versioned Kubernetes Secret with key `url` in the following form, using 
 postgresql://openshell_pool_app:<encoded-password>@/openshell_pool_test?host=/cloudsql/<project-id>:us-central1:octogee-platform-test&sslmode=disable
 ```
 
-The local Unix socket ends at the Cloud SQL Auth Proxy. The pod configuration checks the resolved role, socket, database and port before DDL. Build the [controller image](../core/go/cmd/openshell-pool/Dockerfile) from the repository root and supply a reviewed TEST registry digest. Follow the [chart inputs](../charts/openshell-pool/README.md) for independent TLS roles, marker data, mount keys and client labels. Export the non-secret Terraform output and render with a separately reviewed operator overlay.
+The local Unix socket ends at the Cloud SQL Auth Proxy. The pod configuration checks the resolved role, socket, database and port before DDL. Build the [controller image](../core/go/cmd/openshell-pool/Dockerfile) from the repository root and supply a reviewed TEST registry digest. Follow the [chart inputs](../charts/openshell-pool/README.md) for independent TLS roles, marker data, mount keys and client labels. Only export discovery after a successful apply. Check each returned route against the VM identity, reserved address and realm. A failed activation can leave stale state. Export the non-secret Terraform output and render with a separately reviewed operator overlay.
 
 ```sh
 terraform -chdir=terraform/openshell-test output -json helm_values > "$PRIVATE_DIR/endpoints.json"

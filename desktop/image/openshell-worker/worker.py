@@ -3,6 +3,7 @@
 import argparse
 import base64
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -107,6 +108,7 @@ def validate(vm, disk, bundle):
     clients = certificate(bundle["clientCA"], True)
     require(clients.public_key() != ca.public_key())
     server = certificate(bundle["serverCert"], False)
+    require(server.public_key() not in (ca.public_key(), clients.public_key()))
     server.verify_directly_issued_by(ca)
     san = server.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     require(list(san) == [x509.IPAddress(ip_address(vm["address"]))])
@@ -116,20 +118,39 @@ def validate(vm, disk, bundle):
     require(key.public_key() == server.public_key())
 
 
-def state_device(path, state_uuid):
+def check_mount(mount, root, writable):
+    # The VFS mount and the underlying ext4 superblock can go read-only independently.
+    fs = mount.index("-") + 1
+    require(mount[3] == root and mount[fs] == "ext4")
+    flags = set(mount[5].split(","))
+    super_flags = set(mount[fs + 2].split(","))
+    require({"nodev", "nosuid", "noexec"} <= flags)
+    require("rw" in super_flags and "ro" not in super_flags)
+    require(("rw" in flags) != ("ro" in flags))
+    if writable:
+        require("rw" in flags)
+
+
+def state_device(path, state_uuid, *, serving=False):
     require(str(uuid.UUID(state_uuid)) == state_uuid)
     device = Path("/dev/disk/by-id/google-openshell-state").stat()
     fs = path.stat()
     require(stat.S_ISBLK(device.st_mode) and device.st_rdev == fs.st_dev)
     require((Path("/dev/disk/by-uuid") / state_uuid).stat().st_rdev == fs.st_dev)
     require(fs.st_uid == 0 and fs.st_mode & 0o022 == 0 and fs.st_dev != path.parent.stat().st_dev)
-    mounts = [
-        line.split()
-        for line in Path("/proc/self/mountinfo").read_text().splitlines()
-        if line.split()[4] == str(path)
-    ]
-    require(len(mounts) == 1 and mounts[0][3] == "/" and mounts[0][mounts[0].index("-") + 1] == "ext4")
-    require({"nodev", "nosuid", "noexec"}.issubset(mounts[0][5].split(",")))
+    mounts = [line.split() for line in Path("/proc/self/mountinfo").read_text().splitlines()]
+    anchors = [m for m in mounts if m[4] == str(path)]
+    children = [m for m in mounts if m[4].startswith(str(path) + "/")]
+    require(len(anchors) == 1)
+    anchor = anchors[0]
+    # ProtectSystem=strict can make the anchor read-only. Only the service's
+    # ReadWritePaths bind of this exact data directory may override it.
+    check_mount(anchor, "/", writable=not children)
+    if children:
+        require(serving and len(children) == 1)
+        child = children[0]
+        require(child[4] == str(path / "data") and child[1] == anchor[0] and child[2] == anchor[2])
+        check_mount(child, "/data", writable=True)
 
 
 def initialize(path, binding, uid):
@@ -171,27 +192,45 @@ def gce(path):
     )
 
 
+def retry(operation):
+    # First boot can precede route setup and Secret Manager IAM propagation.
+    # Allow just over seven minutes of backoff, with each request time-limited.
+    delays = (1, 2, 4, 8, 16) + (30,) * 13
+    for attempt in range(len(delays) + 1):
+        try:
+            return operation(attempt)
+        except ssl.SSLError:
+            raise
+        except OSError as exc:
+            transient = isinstance(exc, (TimeoutError, ConnectionError)) or exc.errno in (
+                errno.ENETUNREACH,
+                errno.ENETDOWN,
+                errno.EHOSTUNREACH,
+                errno.EADDRNOTAVAIL,
+            )
+            if not transient or attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
+
+
 def fetch(vm):
     # Connect to a restricted VIP directly, preserving the API hostname for
     # TLS and HTTP. No redirects, proxy environment or public DNS fallback.
-    for attempt in range(4):
-        try:
-            token = json.loads(gce("instance/service-accounts/default/token"))
-            require(token["token_type"] == "Bearer" and token["access_token"])
-            tls = ssl.create_default_context()
-            conn = http.client.HTTPSConnection(API, context=tls, timeout=4)
-            with socket.create_connection((f"199.36.153.{4+attempt}", 443), timeout=4) as tcp:
-                conn.sock = tls.wrap_socket(tcp, server_hostname=API)
-                value = request(
-                    conn,
-                    "/v1/" + vm["resource"] + ":access",
-                    {"Authorization": "Bearer " + token["access_token"]},
-                )
-            return payload(json.loads(value), vm)
-        except (TimeoutError, ConnectionError):
-            if attempt == 3:
-                raise
-            time.sleep(2**attempt)
+    def access(attempt):
+        token = json.loads(gce("instance/service-accounts/default/token"))
+        require(token["token_type"] == "Bearer" and token["access_token"])
+        tls = ssl.create_default_context()
+        conn = http.client.HTTPSConnection(API, context=tls, timeout=4)
+        with socket.create_connection((f"199.36.153.{4 + attempt % 4}", 443), timeout=4) as tcp:
+            conn.sock = tls.wrap_socket(tcp, server_hostname=API)
+            value = request(
+                conn,
+                "/v1/" + vm["resource"] + ":access",
+                {"Authorization": "Bearer " + token["access_token"]},
+            )
+        return payload(json.loads(value), vm)
+
+    return retry(access)
 
 
 def serve():
@@ -199,7 +238,7 @@ def serve():
     with RUNTIME.open("rb") as runtime:
         require(hashlib.file_digest(runtime, "sha256").hexdigest() == QUALIFIED_SHA256)
     require(os.getuid() == UID)
-    vm = metadata(gce)
+    vm = retry(lambda _: metadata(gce))
     marker = STATE / "identity.json"
     require(
         marker.lstat().st_uid == 0
@@ -207,7 +246,7 @@ def serve():
         and marker.stat().st_mode & 0o222 == 0
     )
     disk = json.loads(marker.read_text())
-    state_device(STATE, disk["stateUUID"])
+    state_device(STATE, disk["stateUUID"], serving=True)
     data = STATE / "data"
     require(
         stat.S_ISDIR(data.lstat().st_mode)
@@ -218,7 +257,9 @@ def serve():
     require(all(vm[k] == disk[k] for k in ("project", "worker", "realm")))
     bundle = fetch(vm)
     validate(vm, disk, bundle)
-    require(vm == metadata(gce))
+    require(vm == retry(lambda _: metadata(gce)))
+    # The volume may have gone read-only during a prolonged IAM retry.
+    state_device(STATE, disk["stateUUID"], serving=True)
     # Runtime interface reserved for a reviewed, allowlisted upstream build.
     # Keep credentials out of argv, inherited environment and persistent files.
     fd = os.memfd_create("bootstrap", os.MFD_ALLOW_SEALING)

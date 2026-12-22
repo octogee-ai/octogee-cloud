@@ -20,7 +20,7 @@ Create an empty private directory with mode 0700 on an encrypted persistent Unix
 
 ## Use
 
-Build from `core/go` with `go build -o openshell-meter ./cmd/openshell-meter`. Example mounted configuration, with the pin and boot ID to be supplied by the operator
+Build from `core/go` with `go build -o openshell-meter ./cmd/openshell-meter`. The standalone [scratch image](../core/go/cmd/openshell-meter/Dockerfile) builds from the repository root with no module downloads. It runs one batch as UID and GID 65532, accepts standard input and exits. Provide the journal on a writable private persistent mount owned by that UID. Mount the rest read-only. Supply the pin and boot ID in the mounted configuration.
 
 ```json
 {
@@ -41,8 +41,8 @@ Submit one ordered JSON array on standard input. Each batch holds 1–256 facts 
 ./openshell-meter /etc/meter/config.json < /dev/null
 ```
 
-The second invocation drains pending batches without new input. A long-lived observer can use [Open, Append and Flush](../core/go/openshellproducer/journal.go) directly. Append syncs the batch before returning. Flush serializes delivery and advances the checkpoint only on HTTP 204. Keep the original batch upstream until durable append or successful command exit. A lost reply can cause replay. The controller deduplicates by environment, worker, boot and sequence.
+The second invocation drains pending batches without new input. A long-lived observer can use [Open, Append and Flush](../core/go/openshellproducer/journal.go) directly. Append syncs the batch before returning. Flush serializes delivery and advances the checkpoint only on HTTP 204. Each flush takes a snapshot when it acquires the delivery slot. Concurrent appends remain durable for the next flush. Waiting callers can cancel independently. Closing during delivery releases the directory immediately and prevents the old response from updating the checkpoint. A reopened sender may therefore replay that request. Keep the original batch upstream until durable append or successful command exit. A lost reply can cause replay. The controller deduplicates by environment, worker, boot and sequence.
 
 Retry with the identical batch boundaries and content. The journal recognizes pending batches and the latest acknowledged batch. Older retries fail closed. Back off on transport failures, inspect persistent rejections and keep subsequent observations in sequence. Do not renumber disputed facts or skip a rejected batch. On a storage error reopen the journal before retrying. Preserve damaged evidence for independent reconciliation.
 
-At 128 pending batches (at most 64 MiB of payload plus filesystem overhead), append applies backpressure. Drain with empty input, retain any unaccepted observations upstream and pause new metered activity. Cleanup must remain available. A new boot uses a separate directory and the old one still needs draining. A checksum detects accidental corruption. The trusted observer and volume permissions protect integrity.
+At 128 pending batches (at most 64 MiB of payload plus filesystem overhead), append applies backpressure. The command and the Go Forward method try to acknowledge one queued batch, immediately append the new observations and then resume draining. If that first acknowledgment fails, keep the new input upstream and retry it unchanged. Empty input drains the existing queue. Pause new metered activity while storage remains full. Cleanup must remain available. A new boot uses a separate directory and the old one still needs draining. A checksum detects accidental corruption. The trusted observer and volume permissions protect integrity.

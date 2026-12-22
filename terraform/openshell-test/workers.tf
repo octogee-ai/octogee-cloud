@@ -40,10 +40,12 @@ locals {
   staged_workers = var.enabled ? var.workers : {}
   active_workers = { for id, w in local.staged_workers : id => w if w.provision }
   worker_routes = {
-    for id, w in local.active_workers : id => {
-      address = google_compute_address.worker[id].address
-      realm   = w.realm
-    }
+    # Do not advertise a reservation on a partial apply. Depend on the
+    # actual VM, including the IAM, firewall and boot disk checks upstream.
+    for id, vm in google_compute_instance.worker : id => {
+      address = vm.network_interface[0].network_ip
+      realm   = vm.metadata["octogee-worker-realm"]
+    } if try(vm.instance_id != null && vm.instance_id != "", false)
   }
   worker_labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" }
   worker_rules = {

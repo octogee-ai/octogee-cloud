@@ -129,6 +129,8 @@ func TestPodDatabaseScope(t *testing.T) {
 		strings.Replace(good, "openshell_pool_test", "postgres", 1),
 		strings.Replace(good, "openshell_pool_app", "postgres", 1),
 		strings.Replace(good, "platform-test", "other", 1),
+		strings.Replace(good, "platform-test&", "platform-test,/other&", 1),
+		strings.Replace(good, "platform-test&", "platform-test,db.example&", 1),
 		good + "&port=6543",
 		good + "&options=-crole%3Dpostgres",
 		"postgresql://openshell_pool_app@db.example/openshell_pool_test?sslmode=verify-full",

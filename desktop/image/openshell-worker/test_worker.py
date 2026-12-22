@@ -1,8 +1,10 @@
 import base64
 import datetime as dt
+import errno
 import json
 import os
 from pathlib import Path
+import ssl
 import tempfile
 import unittest
 import uuid
@@ -16,9 +18,9 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 import worker
 
 
-def certificate(name, issuer=None, address="10.128.0.44"):
+def certificate(name, issuer=None, address="10.128.0.44", key=None):
     now = dt.datetime.now(dt.timezone.utc)
-    key = ec.generate_private_key(ec.SECP256R1())
+    key = key or ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
     signer, signing_key = (issuer[0].subject, issuer[1]) if issuer else (subject, key)
     builder = (
@@ -71,7 +73,7 @@ class Worker(unittest.TestCase):
             serverCert=pem(server),
             serverKey=key.private_bytes(
                 serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
-            ).decode()
+            ).decode(),
         )
 
     def test_vm_and_bundle_bound_to_numeric_secret(self):
@@ -119,6 +121,25 @@ class Worker(unittest.TestCase):
                 vm | {"address": "10.128.0.42"}, self.identity, self.bundle | {"address": "10.128.0.42"}
             )
 
+    def test_leaf_must_have_its_own_key(self):
+        vm = worker.metadata(self.metadata.__getitem__)
+        root, clients = certificate("server CA"), certificate("client CA")
+        for name, ca in (("server", root), ("client", clients)):
+            leaf, key = certificate("fixture worker", root, key=ca[1])
+            bundle = dict(
+                self.bundle,
+                serverCA=pem(root[0]),
+                clientCA=pem(clients[0]),
+                serverCert=pem(leaf),
+                serverKey=key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                ).decode(),
+            )
+            with self.subTest(ca=name), self.assertRaises(ValueError):
+                worker.validate(vm, self.identity, bundle)
+
     def test_prepare_refuses_unrelated_or_already_bound_disk(self):
         with tempfile.TemporaryDirectory() as p:
             path = Path(p)
@@ -153,8 +174,48 @@ class Worker(unittest.TestCase):
             "worker.time.sleep"
         ) as wait, self.assertRaises(ConnectionError):
             worker.fetch(vm)
-        self.assertEqual(gce.call_count, 4)
-        self.assertEqual(wait.call_args_list, [mock.call(1), mock.call(2), mock.call(4)])
+        delays = [1, 2, 4, 8, 16] + [30] * 13
+        self.assertEqual(gce.call_count, len(delays) + 1)
+        self.assertEqual(wait.call_args_list, [mock.call(delay) for delay in delays])
+
+    def test_transient_route_and_extended_iam_delay_then_recovery(self):
+        vm = worker.metadata(self.metadata.__getitem__)
+        token = json.dumps({"token_type": "Bearer", "access_token": "test"})
+        reply = dict(
+            name=self.resource,
+            payload=dict(data=base64.b64encode(json.dumps(self.bundle).encode()).decode()),
+        )
+        success = mock.Mock(status=200)
+        success.read.return_value = json.dumps(reply).encode()
+        with mock.patch("worker.gce", return_value=token), mock.patch(
+            "worker.socket.create_connection"
+        ) as connect, mock.patch("worker.ssl.create_default_context"), mock.patch(
+            "worker.http.client.HTTPSConnection"
+        ) as conn, mock.patch(
+            "worker.time.sleep"
+        ) as wait:
+            connect.side_effect = [OSError(errno.ENETUNREACH, "network unreachable")] + [mock.DEFAULT] * 11
+            conn.return_value.getresponse.side_effect = [mock.Mock(status=403)] * 10 + [success]
+            self.assertEqual(worker.fetch(vm), self.bundle)
+            self.assertEqual(
+                connect.call_args_list,
+                [mock.call((f"199.36.153.{4 + i % 4}", 443), timeout=4) for i in range(12)],
+            )
+            self.assertGreater(sum(call.args[0] for call in wait.call_args_list), 120)
+
+    def test_tls_and_permanent_os_errors_fail_immediately(self):
+        vm = worker.metadata(self.metadata.__getitem__)
+        token = json.dumps({"token_type": "Bearer", "access_token": "test"})
+        for failure in (ssl.SSLCertVerificationError(), PermissionError(errno.EACCES, "denied")):
+            with self.subTest(failure=failure), mock.patch("worker.gce", return_value=token), mock.patch(
+                "worker.socket.create_connection"
+            ), mock.patch("worker.ssl.create_default_context") as context, mock.patch(
+                "worker.time.sleep"
+            ) as wait:
+                context.return_value.wrap_socket.side_effect = failure
+                with self.assertRaises(type(failure)):
+                    worker.fetch(vm)
+                wait.assert_not_called()
 
     def test_secret_request_has_no_dns_or_redirect_fallback(self):
         vm = worker.metadata(self.metadata.__getitem__)
@@ -189,6 +250,8 @@ class Worker(unittest.TestCase):
             worker.state_device(path, self.disk)
             for wrong in (
                 mount.replace("noexec", "exec"),
+                mount.replace("rw,nodev", "ro,nodev"),
+                mount.replace("/dev/sdb rw", "/dev/sdb ro"),
                 mount.replace("ext4", "xfs"),
                 mount.replace(" / /srv", " /subdir /srv"),
             ):
@@ -200,3 +263,33 @@ class Worker(unittest.TestCase):
             stat.side_effect = [device, volume, SimpleNamespace(st_rdev=99), parent]
             with self.assertRaises(ValueError):
                 worker.state_device(path, self.disk)
+
+    def test_runtime_requires_rw_data_on_the_state_filesystem(self):
+        from types import SimpleNamespace
+
+        path = Path("/srv/openshell")
+        root = "50 25 8:16 / /srv/openshell ro,nodev,nosuid,noexec - ext4 /dev/sdb rw"
+        data = "51 50 8:16 /data /srv/openshell/data rw,nodev,nosuid,noexec - ext4 /dev/sdb rw"
+        device = SimpleNamespace(st_mode=worker.stat.S_IFBLK, st_rdev=816)
+        volume = SimpleNamespace(st_mode=0o755, st_uid=0, st_dev=816)
+        parent = SimpleNamespace(st_dev=81)
+        with mock.patch.object(Path, "read_text") as table, mock.patch.object(Path, "stat") as stat:
+            for anchor, child, valid in (
+                (root, data, True),
+                (root, "", False),
+                (root, data.replace("rw,nodev", "ro,nodev"), False),
+                (root.replace("ro,nodev", "rw,nodev"), data.replace("rw,nodev", "ro,nodev"), False),
+                (root, data.replace("8:16", "8:32"), False),
+                (root, data.replace(" /data ", " /other "), False),
+                (root, data.replace("noexec", "exec"), False),
+                (root, data.replace("/dev/sdb rw", "/dev/sdb ro"), False),
+                (root.replace("/dev/sdb rw", "/dev/sdb ro"), data, False),
+            ):
+                with self.subTest(anchor=anchor, child=child):
+                    table.return_value = anchor + "\n" + child
+                    stat.side_effect = [device, volume, device, parent]
+                    if valid:
+                        worker.state_device(path, self.disk, serving=True)
+                    else:
+                        with self.assertRaises(ValueError):
+                            worker.state_device(path, self.disk, serving=True)

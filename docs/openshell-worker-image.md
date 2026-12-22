@@ -48,9 +48,9 @@ Provision a numbered version of `openshell-test-<worker>-bootstrap` outside Terr
 | serverCA, clientCA | Distinct self-signed, currently valid CA certificates, one PEM each |
 | controllerSHA256 | Lowercase SHA-256 of the exact controller client leaf certificate in DER form |
 | serverCert | Directly serverCA-signed non-CA certificate, serverAuth EKU only, sole SAN the reserved IP |
-| serverKey | Matching unencrypted private key in PEM form |
+| serverKey | Matching unencrypted private key in PEM form, distinct from both CA keys |
 
-Keep signing keys outside the worker. The service account can access its dedicated secret. The launcher checks the metadata reference and version in the response. It uses TLS with the Secret Manager hostname over the restricted VIPs, bounded transient retries and no redirects. Changes require a controlled restart and verification. Remove obsolete versions only after independent rotation checks.
+Keep signing keys outside the worker. The service account can access its dedicated secret. The launcher checks the metadata reference and version in the response. It uses TLS with the Secret Manager hostname over the restricted VIPs, bounded transient retries and no redirects. Metadata and Secret Manager calls allow up to 421 seconds of backoff per retry loop for routing and IAM propagation. Certificate errors stop bootstrap immediately. The worker rechecks the disk before starting. The service can have a read-only mount root only with a writable data directory on the same writable filesystem. Changes require a controlled restart and verification. Remove obsolete versions only after independent rotation checks.
 
 ## Verification
 
