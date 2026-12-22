@@ -319,6 +319,150 @@ func TestIsolatedFlushUsesCurrentFleetClaim(t *testing.T) {
 	flush("lin", 403)
 }
 
+type stubControlBroker struct{}
+
+func (stubControlBroker) Redeem(_ context.Context, _, _, gatewayID, revisionID string) (*openclawcontrol.RedemptionResponse, error) {
+	return &openclawcontrol.RedemptionResponse{UID: "owner", GatewayID: gatewayID, WorkspaceSlug: "lin", RevisionID: revisionID, ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}, nil
+}
+
+func (stubControlBroker) Authorize(context.Context, string, string, string) (bool, error) {
+	return true, nil
+}
+
+func TestIsolatedDashboardWritesFollowTheClaimedOwnersAssignment(t *testing.T) {
+	credential := t.TempDir() + "/credential"
+	if err := os.WriteFile(credential, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var identity atomic.Value
+	identity.Store(`{"state":"unavailable","reason":"retiring","gatewayId":"lin-s-one"}`)
+	var identityReads atomic.Int32
+	fleet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/fleet/builder-identity" {
+			t.Errorf("unexpected broker path %s", r.URL.Path)
+			w.WriteHeader(404)
+			return
+		}
+		identityReads.Add(1)
+		io.WriteString(w, `{"identity":`+identity.Load().(string)+`}`)
+	}))
+	defer fleet.Close()
+
+	openclaw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := ws.Accept(w, r, ws.AcceptOptions{})
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_ = c.WriteText(`{"type":"event","event":"connect.challenge","payload":{"nonce":"n1"}}`)
+		for {
+			_, data, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     string `json:"id"`
+				Method string `json:"method"`
+			}
+			_ = json.Unmarshal(data, &req)
+			payload := `{"accepted":true}`
+			if req.Method == "connect" {
+				payload = `{"type":"hello-ok","auth":{"role":"operator","scopes":["operator.admin"]},"features":{"methods":["chat.send"]}}`
+			}
+			_ = c.WriteText(`{"type":"res","id":"` + req.ID + `","ok":true,"payload":` + payload + `}`)
+		}
+	}))
+	defer openclaw.Close()
+
+	env := map[string]string{
+		"GATEWAY_CLASS":                         "isolated",
+		"GATEWAY_ID":                            "lin-s-one",
+		"GATEWAY_REVISION_ID":                   "lin-s-one",
+		"OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH": credential,
+		"FLEET_BROKER_URL":                      fleet.URL,
+		"OPENCLAW_DASHBOARD_BRIDGE_ENABLED":     "true",
+		"OPENCLAW_CONTROL_IDENTITY":             "per-user",
+		"OPENCLAW_GATEWAY_TOKEN":                "gw-token-secret-value-1234",
+		"OPENCLAW_GATEWAY_URL":                  openclaw.URL,
+		"INTERNAL_SERVICE_KEY":                  "fixture-internal",
+		"APP_URL":                               "https://app.example.org",
+		"API_PUBLIC_URL":                        "https://api.example.org",
+		"PUBLIC_APP_ORIGINS":                    "https://app.example.org",
+	}
+	var pushRoster func([]rollroster.RosterEntry)
+	srv, err := New(Config{
+		Getenv:           func(k string) string { return env[k] },
+		IdentityProvider: stubIDProvider{},
+		ControlBroker:    stubControlBroker{},
+		RosterSubscription: func(onDocs func([]rollroster.RosterEntry), _ func(error)) func() {
+			pushRoster = onDocs
+			return func() {}
+		},
+		DisableBackgroundBoot: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	pushRoster([]rollroster.RosterEntry{{UID: "owner", State: rollroster.StateServing, Epoch: 1}})
+
+	launch := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(launch, httptest.NewRequest(http.MethodGet, "/api/g/lin-s-one/openclaw/launch/"+strings.Repeat("a", 43), nil))
+	if launch.Code != http.StatusSeeOther {
+		t.Fatalf("launch returned %d: %s", launch.Code, launch.Body)
+	}
+	edge := httptest.NewServer(srv.Handler())
+	defer edge.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	browser, _, err := ws.Dial(ctx, "ws"+strings.TrimPrefix(edge.URL, "http")+"/api/g/lin-s-one/openclaw", ws.DialOptions{Headers: http.Header{
+		"Origin": {"https://api.example.org"},
+		"Cookie": {strings.SplitN(launch.Header().Get("Set-Cookie"), ";", 2)[0]},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer browser.Close()
+	call := func(id, method string) string {
+		t.Helper()
+		if err := browser.WriteText(`{"type":"req","id":"` + id + `","method":"` + method + `","params":{}}`); err != nil {
+			t.Fatal(err)
+		}
+		_ = browser.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for {
+			_, data, err := browser.ReadMessage()
+			if err != nil {
+				t.Fatalf("%s: %v", id, err)
+			}
+			var reply struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(data, &reply) == nil && reply.ID == id {
+				return string(data)
+			}
+		}
+	}
+	if reply := call("connect", "connect"); !strings.Contains(reply, `"ok":true`) {
+		t.Fatalf("connect: %s", reply)
+	}
+
+	if reply := call("unclaimed", "chat.send"); !strings.Contains(reply, "workspace-not-serving") {
+		t.Fatalf("write before the claim: %s", reply)
+	}
+	identity.Store(`{"state":"claimed","gatewayId":"lin-s-one","builderSlug":"lin","ownerUid":"owner","leaseId":null,"generation":null}`)
+	if reply := call("claimed", "chat.send"); !strings.Contains(reply, `"accepted":true`) {
+		t.Fatalf("write while serving: %s", reply)
+	}
+	reads := identityReads.Load()
+	if reply := call("again", "chat.send"); !strings.Contains(reply, `"accepted":true`) || identityReads.Load() != reads {
+		t.Fatalf("second write read the claim again (%d then %d): %s", reads, identityReads.Load(), reply)
+	}
+	pushRoster([]rollroster.RosterEntry{{UID: "owner", State: rollroster.StateQuiescing, Epoch: 2}})
+	if reply := call("quiescing", "chat.send"); !strings.Contains(reply, "workspace-not-serving") {
+		t.Fatalf("write while quiescing: %s", reply)
+	}
+}
+
 func TestEdgeMetricCardinality(t *testing.T) {
 	m := metrics.NewEdgeMetrics()
 	h := metricsMiddleware(m, http.NotFoundHandler())
