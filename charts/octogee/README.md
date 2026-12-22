@@ -112,6 +112,9 @@ A Certificate Manager wildcard certificate needs DNS authorization. Point the
 wildcard DNS record at the address without a proxy in front, so Cloud Armor
 sees client addresses.
 
+A request may take up to 120 seconds, so that a preview that starts on its first
+request can answer it. Google's default is 30 seconds.
+
 The chart renders the Gateway with one HTTPS listener on port 443, an
 HTTPRoute, and a Service named `<name>-backend` that selects the platform API
 pods. A `GCPBackendPolicy` applies the Cloud Armor policy to that Service and

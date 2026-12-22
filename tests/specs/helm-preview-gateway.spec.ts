@@ -97,7 +97,7 @@ describe("preview gateway", () => {
     });
   });
 
-  it("puts the Cloud Armor policy and full request logging on the preview backend Service", () => {
+  it("puts the Cloud Armor policy, full request logging and a two-minute limit on the preview backend Service", () => {
     const policy = find(chart.helmTemplate({ extraValues: enabledValues }), "GCPBackendPolicy", "preview-gateway-backend");
 
     expect(policy.apiVersion).toBe("networking.gke.io/v1");
@@ -105,6 +105,7 @@ describe("preview gateway", () => {
       default: {
         securityPolicy: "previews-example-policy",
         logging: { enabled: true, sampleRate: 1000000 },
+        timeoutSec: 120,
       },
       targetRef: { group: "", kind: "Service", name: "preview-gateway-backend" },
     });
