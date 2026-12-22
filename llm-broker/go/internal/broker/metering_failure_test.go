@@ -409,4 +409,41 @@ func TestClientCanceledRequestDoesNotReportMeteringError(t *testing.T) {
 			t.Fatalf("expected metering error when client context is still active, got %v", meteringErrs)
 		}
 	})
+
+	t.Run("held billing record flush still reports context.Canceled as metering error", func(t *testing.T) {
+		env := newMeteringFailureEnv(t, model.ProviderAnthropic, spendWindowGrant, anthropicReply)
+		defer env.cleanup()
+		// First call fails usage write and places the record in meteringHolds.
+		env.store.fail(-1)
+		if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 {
+			t.Fatalf("status %d", w.Code)
+		}
+		before := len(env.meteringErrors())
+
+		// Make RecordUsage return context.Canceled on a client-canceled follow-up request.
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var canceledErrs []error
+		env.h.deps.UsageStore = &cancelAwareUsageStore{UsageStore: env.store.UsageStore, err: context.Canceled}
+		env.h.deps.OnMeteringError = func(err error) { canceledErrs = append(canceledErrs, err) }
+
+		req := httptest.NewRequestWithContext(ctx, "POST", "/v1/messages", strings.NewReader(messageFixture))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("x-api-key", testToken)
+		w := httptest.NewRecorder()
+		env.h.ServeHTTP(w, req)
+
+		if w.Code != 503 || len(canceledErrs) == 0 || !errors.Is(canceledErrs[len(canceledErrs)-1], context.Canceled) {
+			t.Fatalf("expected held billing flush error to report metering error (before=%d): status=%d errs=%v", before, w.Code, canceledErrs)
+		}
+	})
+}
+
+type cancelAwareUsageStore struct {
+	UsageStore
+	err error
+}
+
+func (s *cancelAwareUsageStore) RecordUsage(context.Context, ModelBrokerUsageRecordInput) error {
+	return s.err
 }

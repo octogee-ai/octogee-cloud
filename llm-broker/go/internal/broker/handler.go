@@ -867,8 +867,8 @@ func (h *BrokerHandler) preflightGate(ctx context.Context, method, pathname stri
 	if !requiresPreflightGate(method, pathname, record, grant, rail, source) {
 		return GateDecision{Allowed: true}
 	}
-	if held, err := h.meteringHolds.release(ctx, model.WindowOwnerKey(record.GatewayID, record.OwnerUID), h.deps.UsageStore, func(e error) { h.reportRequestError(ctx, e) }); held {
-		h.reportRequestError(ctx, err)
+	if held, err := h.meteringHolds.release(ctx, model.WindowOwnerKey(record.GatewayID, record.OwnerUID), h.deps.UsageStore, h.reportError); held {
+		h.reportError(err)
 		return GateDecision{Allowed: false, Status: 503, Error: "model broker metering unavailable"}
 	}
 	gateCtx := RailGateContext{
