@@ -144,6 +144,21 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 		return
 	}
 	retry("?dryRun=true", 200)
+	// Demand can arrive after rollback. Only an unallocated request matching
+	// the original source is eligible for the normal Shared drain.
+	request := recoveryMap{"status": "requested", "generation": 2, "leaseId": "retry-request", "sourceGatewayId": from, "sourceAssignmentEpoch": row.Epoch}
+	setLease := func(l recoveryMap) {
+		t.Helper()
+		check(db.Users.SetActivationLease(ctx, uid, l, platformstate.ActivationLeaseFence{}))
+	}
+	for key, value := range (recoveryMap{"targetGatewayId": "allocated", "sourceAssignmentEpoch": row.Epoch + 1, "sourceGatewayId": to}) {
+		wrong := maps.Clone(request)
+		wrong[key] = value
+		setLease(wrong)
+		retry("?dryRun=true", 409)
+	}
+	setLease(request)
+	retry("?dryRun=true", 200)
 	active, e := db.Journal.ListOperationsForUID(ctx, uid, "", []string{"pending", "running"})
 	check(e)
 	if len(active) != 0 {
@@ -195,6 +210,18 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 		t.Fatal("retry not recognized")
 	}
 	check(adminapi.VerifySharedRetry(ctx, db, *op, now))
+	owner, e := db.Users.Get(ctx, uid)
+	check(e)
+	if owner.ActivationLease["status"] != "requested" || owner.ActivationLease["leaseId"] != "retry-request" || owner.ActivationLease["targetGatewayId"] != nil {
+		t.Fatal("retry changed the unallocated Builder request")
+	}
+	allocated := maps.Clone(request)
+	allocated["targetGatewayId"] = "claimed"
+	setLease(allocated)
+	if adminapi.VerifySharedRetry(ctx, db, *op, now) == nil {
+		t.Fatal("retry ignored a subsequent Builder allocation")
+	}
+	setLease(request)
 	heartbeat(to, slug)
 	if adminapi.VerifySharedRetry(ctx, db, *op, now) == nil {
 		t.Fatal("retry allowed on occupied destination")

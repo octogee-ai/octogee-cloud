@@ -885,3 +885,46 @@ func TestPostgresSourceRecoveryRejectsCrossBuildSupersedeAfterDoctorComplete(t *
 		t.Fatalf("expected 409 for cross-build supersede after doctor completion, got %d %v", code, out)
 	}
 }
+
+func TestPostgresSourceRecoveryUndeclaredDirectory(t *testing.T) {
+	f := newSourceRecoveryFixture(t, "go_fleet_src_undeclared")
+	code, out := f.call(`{"sourceSha":"` + f.sha + `"}`)
+	if code != 202 {
+		t.Fatalf("recover-source: %d %v", code, out)
+	}
+	id := textField(out, "operationId")
+	for _, pod := range []string{"different", "pod-1"} {
+		f.setExec(recoveryMap{"version": 1, "podUid": pod, "refusal": "unexpected-agent-directory"})
+		if pod == "different" {
+			// Claim the restart. Transport and writer errors must remain retryable.
+			_ = f.d.operationTick(f.ctx)
+		}
+		active, err := f.db.Journal.GetOperation(f.ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.d.advanceOperation(f.ctx, *active)
+		if pod == "different" && !errors.Is(err, sourcerecovery.ErrConflict) || pod == "pod-1" && err != nil {
+			t.Fatalf("unexpected result for writer %s: %v", pod, err)
+		}
+		f.applyPatches(t)
+		root, err := f.db.Gateways.GetRoot(f.ctx, f.gw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op, err := f.db.Journal.GetOperation(f.ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if root.RuntimeRestartFence != nil || f.applied != 0 || op.SourceRuntimeRecovery != nil {
+			t.Fatal("refusal touched the source")
+		}
+		if pod == "different" {
+			if op.Status != "running" {
+				t.Fatalf("wrong writer terminated recovery: %s", op.Status)
+			}
+		} else if op.Status != "failed" || op.CompletedAt == nil || op.Error == nil || !strings.Contains(*op.Error, "unregistered agent") {
+			t.Fatalf("discovery conflict should end the untouched operation: status=%s error=%q", op.Status, ptrString(op.Error))
+		}
+	}
+}

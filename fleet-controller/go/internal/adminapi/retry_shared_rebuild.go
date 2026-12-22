@@ -149,7 +149,7 @@ func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op, chil
 	if e != nil {
 		return e
 	}
-	if u == nil || !u.Admitted || !AccountAllowsInteractiveAccess(u) || ptrStringValue(u.Slug) != slug || u.Gateway == nil || u.Gateway.GatewayID != from || u.OpenClaw.ManagedBy == "operator" || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() || u.ActivationLease["status"] != nil && u.ActivationLease["status"] != "parked" && u.ActivationLease["status"] != "failed" {
+	if u == nil || !u.Admitted || !AccountAllowsInteractiveAccess(u) || ptrStringValue(u.Slug) != slug || u.Gateway == nil || u.Gateway.GatewayID != from || u.OpenClaw.ManagedBy == "operator" || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() {
 		return conflict
 	}
 	// Only the repaired same-build path can preserve a parked Builder's
@@ -197,6 +197,10 @@ func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op, chil
 		if !ok {
 			return conflict
 		}
+	} else if !migration.SharedLeaseAllowsSharedMove(u.ActivationLease, from, a.Epoch) {
+		// Match the automatic drain and recheck the request at execution.
+		// A claimed Builder or demand for a different assignment blocks retry.
+		return conflict
 	}
 	active, e := tx.Journal.ListOperationsForUID(ctx, uid, "", []string{"pending", "running"})
 	if e != nil {
