@@ -303,22 +303,6 @@ func (s *PersistenceService) defaultReadUser(ctx context.Context, slug string) (
 			return PersistenceUser{}, err
 		}
 	}
-	u, err := readSnapshot(uid)
-	if err != nil {
-		if !fromCache {
-			return PersistenceUser{}, err
-		}
-		evictUID()
-		freshUID, lookupErr := lookupUID()
-		if lookupErr != nil || freshUID == uid {
-			return PersistenceUser{}, err
-		}
-		uid = freshUID
-		u, err = readSnapshot(uid)
-		if err != nil {
-			return PersistenceUser{}, err
-		}
-	}
 	var rosterRes struct {
 		Assignments []struct {
 			UID   string `json:"uid"`
@@ -326,29 +310,49 @@ func (s *PersistenceService) defaultReadUser(ctx context.Context, slug string) (
 			State string `json:"state"`
 		} `json:"assignments"`
 	}
-	if err := post("assignment-roster", map[string]any{"revisionId": gwID}, &rosterRes); err != nil {
-		evictUID()
-		return PersistenceUser{}, err
-	}
-	var foundCount int
-	var epoch int64
-	var state string
-	for _, row := range rosterRes.Assignments {
-		if row.UID == uid {
-			foundCount++
-			epoch = row.Epoch
-			state = row.State
+	rosterLoaded := false
+	admit := func(candidate string) (*PersistenceUser, error) {
+		u, err := readSnapshot(candidate)
+		if err != nil {
+			return nil, err
 		}
+		if !rosterLoaded {
+			if err := post("assignment-roster", map[string]any{"revisionId": gwID}, &rosterRes); err != nil {
+				return nil, err
+			}
+			rosterLoaded = true
+		}
+		var foundCount int
+		for _, row := range rosterRes.Assignments {
+			if row.UID == candidate {
+				foundCount++
+				u.CheckpointEpoch = row.Epoch
+				u.CheckpointState = row.State
+			}
+		}
+		if foundCount != 1 || (u.CheckpointState != "serving" && u.CheckpointState != "quiescing") || u.CheckpointEpoch < 0 {
+			return nil, errors.New("Project checkpoint canonical assignment is unavailable")
+		}
+		return u, nil
 	}
-	if foundCount != 1 || (state != "serving" && state != "quiescing") || epoch < 0 {
+	u, err := admit(uid)
+	if err != nil {
 		evictUID()
-		return PersistenceUser{}, errors.New("Project checkpoint canonical assignment is unavailable")
+		if !fromCache {
+			return PersistenceUser{}, err
+		}
+		freshUID, lookupErr := lookupUID()
+		if lookupErr != nil || freshUID == uid {
+			return PersistenceUser{}, err
+		}
+		uid = freshUID
+		if u, err = admit(uid); err != nil {
+			return PersistenceUser{}, err
+		}
 	}
 	s.uidMu.Lock()
 	s.uidCache[cacheKey] = uid
 	s.uidMu.Unlock()
-	u.CheckpointEpoch = epoch
-	u.CheckpointState = state
 	return *u, nil
 }
 
