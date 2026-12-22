@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -100,7 +101,7 @@ func TestPostgresProductBroker(t *testing.T) {
 	}
 	must(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", Persona: map[string]any{"name": "Alice"}, CreatedAt: int64(1000), ProvisioningStartedAt: int64(1000)}))
 	t.Run("vm-reports", func(t *testing.T) { exerciseVmReports(t, db) })
-	must(s.AddAgents(ctx, "u1", []string{"octogee-alice-coach"}))
+	must(db.Users.AddAgents(ctx, "u1", []string{"octogee-alice-coach"}))
 	check("GET", "/users/by-agent/octogee-alice-coach", "", 200, `"uid":"u1"`)
 	check("PUT", "/users/u1/agent-identity", `{"mattermostUserId":"abcdefghijklmnopqrstuvwxyz","syncMattermost":false}`, 200, `"mattermostUserId":"abcdefghijklmnopqrstuvwxyz"`)
 	check("POST", "/workspaces", `{"slug":"alice"}`, 400, "invalid_workspace_input")
@@ -112,6 +113,9 @@ func TestPostgresProductBroker(t *testing.T) {
 	check("PUT", "/workspaces/alice/projects/app/members/u1", `{"role":"owner","joinedAt":500}`, 200, `"uid":"u1"`)
 	check("GET", "/projects?ownerUid=u1", "", 200, `"projectSlug":"app"`)
 	check("GET", "/workspaces/alice?include=members,projects,agentIdentity", "", 200, `"mattermostUserId":"abcdefghijklmnopqrstuvwxyz"`)
+	t.Run("project enrollment during a move", func(t *testing.T) {
+		exerciseProjectEnrollment(t, db)
+	})
 	t.Run("project-lifecycle", func(t *testing.T) { exerciseProjectLifecycle(t, db) })
 	must(s.PutScheduleTicket(ctx, platformstate.GatewayTicket{TicketID: "schedule-1", UID: "u1", GatewayID: "gw1", Grant: map[string]any{"jobId": "daily"}, ExpiresAt: 9999}))
 	ticket, err := s.GetGatewayTicket(ctx, "schedule-1")
@@ -340,6 +344,13 @@ func exerciseProjectLifecycle(t *testing.T, db *platformstate.Store) {
 		if action == "/archive" {
 			must(db.Users.RemoveAgents(ctx, "u1", []string{agent}))
 			modelToken(403, "while archived and dropped by a Shared rebuild")
+			fence := map[string]any{"operationId": "move", "state": "preparing"}
+			must(db.Users.SetFence(ctx, "u1", "migration", fence, "absent"))
+			check("POST", "/restore", 409)
+			if !archived {
+				t.Fatal("blocked restore touched the channel")
+			}
+			must(db.Users.SetFence(ctx, "u1", "migration", platformstate.Clear, fence))
 		} else {
 			modelToken(200, "after restore")
 		}
@@ -527,4 +538,92 @@ func exerciseAgentAnchors(t *testing.T, db *platformstate.Store) {
 			t.Fatal(row)
 		}
 	}
+}
+
+func exerciseProjectEnrollment(t *testing.T, db *platformstate.Store) {
+	ctx := t.Context()
+	adapter := &FullPlatformStateAdapter{Store: db}
+	deps := PlatformStateAPIDeps{Store: adapter}
+	const agentID = "octogee-alice-proj-app-coach"
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := db.Workspaces.GetProject(ctx, "alice", "app")
+	must(err)
+	fence := map[string]any{"operationId": "move", "state": "preparing", "startedAt": int64(123)}
+	// Begin with an unfenced snapshot, then commit a move from another
+	// connection before enrollment. The losing transaction must retry.
+	attempts := 0
+	err = db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.project.enrollment"}, func(tx *platformstate.Store) error {
+		attempts++
+		if _, err := tx.Users.Get(ctx, "u1"); err != nil {
+			return err
+		}
+		if attempts == 1 {
+			if err := db.Users.SetFence(ctx, "u1", "migration", fence, "absent"); err != nil {
+				return err
+			}
+		}
+		return tx.Users.EnrollAgents(ctx, "u1", []string{agentID})
+	})
+	if !errors.Is(err, errOwnerMoving) || attempts < 2 {
+		t.Fatalf("concurrent move: attempts=%d err=%v", attempts, err)
+	}
+	assertUnchanged := func() {
+		t.Helper()
+		after, err := db.Workspaces.GetProject(ctx, "alice", "app")
+		must(err)
+		owner, err := db.Users.Get(ctx, "u1")
+		must(err)
+		if before.Revision != after.Revision || owner.Fences.Migration["operationId"] != "move" || slices.Contains(owner.Agents.AgentIDs, agentID) {
+			t.Fatal("a moving owner changed project or roster")
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		run  func() error
+	}{
+		{"gateway enrollment", func() error {
+			return (&fleetbroker.PlatformStateFleetStore{Store: db}).AddAgents(ctx, "u1", []string{"octogee-alice-coach", agentID})
+		}},
+		{"provision", func() error { return deps.ProvisionProjectAgent(ctx, "u1", "alice", "app") }},
+		{"unarchive", func() error { return adapter.ArchiveProject(ctx, before, nil, map[string]any{"archived": false}) }},
+	} {
+		if err := tc.run(); !errors.Is(err, errOwnerMoving) {
+			t.Fatalf("%s: expected retryable owner conflict, got %v", tc.name, err)
+		}
+		assertUnchanged()
+	}
+	resp := productCall(NewPlatformStateAPIHandler(deps), "POST", "/workspaces/alice/projects/app/agent/sync", `{"provision":true}`)
+	if resp.Code != http.StatusConflict || !strings.Contains(resp.Body.String(), "owner_moving") {
+		t.Fatalf("agent sync: %d %s", resp.Code, resp.Body)
+	}
+	assertUnchanged()
+	must(db.Users.SetFence(ctx, "u1", "migration", platformstate.Clear, fence))
+	stale := *before
+	stale.Revision = "1"
+	patch := map[string]any{"agent": map[string]any{"status": "provisioning"}}
+	var conflict *platformstate.FenceMismatchError
+	if err := adapter.BeginProjectAgent(ctx, &stale, patch); !errors.As(err, &conflict) {
+		t.Fatalf("expected stale project refusal: %v", err)
+	}
+	owner, err := db.Users.Get(ctx, "u1")
+	must(err)
+	if slices.Contains(owner.Agents.AgentIDs, agentID) {
+		t.Fatal("stale project leaked an agent into the roster")
+	}
+	for range 2 {
+		p, err := db.Workspaces.GetProject(ctx, "alice", "app")
+		must(err)
+		must(adapter.BeginProjectAgent(ctx, p, patch))
+	}
+	owner, err = db.Users.Get(ctx, "u1")
+	must(err)
+	if !slices.Contains(owner.Agents.AgentIDs, agentID) {
+		t.Fatal("enrollment did not resume after rollback")
+	}
+	must(db.Users.RemoveAgents(ctx, "u1", []string{agentID}))
 }

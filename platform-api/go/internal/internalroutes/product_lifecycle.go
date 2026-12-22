@@ -209,6 +209,9 @@ func (d PlatformStateAPIDeps) syncAgent(w http.ResponseWriter, r *http.Request, 
 	provision := b["provision"] == true || (!updated && b["deliver"] != true)
 	if provision {
 		if err := d.ProvisionProjectAgent(ctx, p.OwnerUID, p.WorkspaceSlug, p.ProjectSlug); err != nil {
+			if writeOwnerBusy(w, err) {
+				return false
+			}
 			server.WriteError(w, 502, "project_agent_failed")
 			return false
 		}
@@ -227,7 +230,9 @@ func (d PlatformStateAPIDeps) ProvisionProjectAgent(ctx context.Context, uid, sl
 	}
 	agent := agentObject(p.Agent)
 	agent["status"], agent["lastError"], agent["activationId"] = "provisioning", nil, nil
-	if err := d.updateAgent(ctx, p, agent); err != nil {
+	now := d.millis()
+	agent["updatedAt"] = now
+	if err := d.Store.BeginProjectAgent(ctx, p, map[string]any{"agent": agent, "updatedAt": now}); err != nil {
 		return err
 	}
 	p, err = d.Store.GetWorkspaceProject(ctx, slug, pid)
@@ -246,9 +251,6 @@ func (d PlatformStateAPIDeps) ProvisionProjectAgent(ctx context.Context, uid, sl
 
 func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, uid, slug, pid string, agent map[string]any) error {
 	name := projectAgentName(slug, pid)
-	if err := d.Store.AddAgents(ctx, uid, []string{"octogee-" + name}); err != nil {
-		return err
-	}
 	ws, err := d.Store.GetWorkspace(ctx, slug)
 	if err != nil || ws == nil || ws.MattermostTeamID == nil || ws.OwnerUID != uid || d.ChatHost == nil {
 		return errProjectAgent

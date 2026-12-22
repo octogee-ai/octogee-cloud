@@ -932,6 +932,28 @@ func (r *UsersRepo) SetGatewayMirror(ctx context.Context, uid string, mirror any
 	return r.Patch(ctx, uid, map[string]any{"gateway": mirror}, fence)
 }
 
+var ErrProjectOwnerMoving = errors.New("project owner is moving between gateways")
+
+// EnrollAgents serializes product and gateway enrollment with the user's
+// migration fence. Fleet restores its own verified roster via AddAgents.
+func (r *UsersRepo) EnrollAgents(ctx context.Context, uid string, agentIDs []string) error {
+	const op = "builders.records.enrollAgents"
+	return r.session.Atomically(ctx, op, func(tx Session) error {
+		rows, err := SelectRecords(ctx, tx, op,
+			"SELECT migration_marker IS NOT NULL AS moving FROM $schema.users WHERE uid = $1::text FOR UPDATE", uid)
+		if err != nil {
+			return err
+		}
+		if len(rows) != 1 {
+			return &MissingRecordError{Record: userKey(uid)}
+		}
+		if rows[0]["moving"] != false {
+			return ErrProjectOwnerMoving
+		}
+		return (&UsersRepo{session: tx}).AddAgents(ctx, uid, agentIDs)
+	})
+}
+
 func (r *UsersRepo) AddAgents(ctx context.Context, uid string, agentIDs []string) error {
 	if len(agentIDs) == 0 {
 		return nil

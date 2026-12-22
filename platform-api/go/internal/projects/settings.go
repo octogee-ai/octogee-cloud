@@ -217,7 +217,15 @@ func mountSettings(mux *http.ServeMux, deps ProjectsDeps, now func() time.Time) 
 		server.WriteJSON(w, 200, body)
 	})
 	mount(agentRoute, "Only the project owner can manage its agent", true, func(w http.ResponseWriter, r *http.Request, p *platformstate.WorkspaceProject, _ map[string]any) {
-		if deps.ProvisionAgent == nil || deps.ProvisionAgent(r.Context(), p.OwnerUID, p.WorkspaceSlug, p.ProjectSlug) != nil {
+		if deps.ProvisionAgent == nil {
+			server.WriteError(w, 502, "Project Agent provisioning failed - retry from project settings")
+			return
+		}
+		if err := deps.ProvisionAgent(r.Context(), p.OwnerUID, p.WorkspaceSlug, p.ProjectSlug); err != nil {
+			if errors.Is(err, platformstate.ErrProjectOwnerMoving) {
+				server.WriteError(w, 409, "owner_moving")
+				return
+			}
 			server.WriteError(w, 502, "Project Agent provisioning failed - retry from project settings")
 			return
 		}

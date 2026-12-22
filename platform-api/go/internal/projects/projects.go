@@ -824,6 +824,10 @@ func NewProductProjectHandler(deps ProjectsDeps) http.Handler {
 	return newCreateProjectHandler(deps, true)
 }
 
+func writeProjectAgentDeferred(w http.ResponseWriter) {
+	server.WriteJSON(w, http.StatusConflict, map[string]string{"code": "owner_moving", "error": "Project created. Retry the agent from project settings after the gateway move."})
+}
+
 func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 	gh := deps.Github
 	if gh == nil {
@@ -933,6 +937,10 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 				server.WriteError(w, 403, "workspace_mismatch")
 				return
 			}
+		}
+		if rec != nil && rec.Fences.Migration != nil {
+			server.WriteError(w, http.StatusConflict, "owner_moving")
+			return
 		}
 		wsSlug := callerWorkspaceSlug(user, rec)
 		if wsSlug == "" {
@@ -1151,6 +1159,10 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 		}
 		if deps.ProvisionAgent != nil {
 			if err := deps.ProvisionAgent(r.Context(), user.UID, wsSlug, slug); err != nil {
+				if errors.Is(err, platformstate.ErrProjectOwnerMoving) {
+					writeProjectAgentDeferred(w)
+					return
+				}
 				server.WriteError(w, 502, "project_agent_failed")
 				return
 			}

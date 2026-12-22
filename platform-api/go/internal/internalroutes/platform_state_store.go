@@ -27,7 +27,7 @@ type PlatformStateAPIStore interface {
 	SnapshotAgentModels(context.Context, string) (map[string]any, error)
 	PutAgentIdentity(context.Context, string, string, int64) error
 	SubscriptionSummaries(context.Context, string) ([]map[string]any, error)
-	AddAgents(context.Context, string, []string) error
+	BeginProjectAgent(context.Context, *platformstate.WorkspaceProject, map[string]any) error
 	ListProjectMembers(context.Context, string, string, string) ([]platformstate.WorkspaceProjectMember, error)
 	FindChannelByMattermostID(context.Context, string) (*platformstate.WorkspaceChannel, error)
 	GetAgentIdentity(context.Context, string) (map[string]any, error)
@@ -345,8 +345,14 @@ func (a *FullPlatformStateAdapter) GetAgentIdentity(ctx context.Context, uid str
 	return a.Store.Workspaces.GetAgentIdentity(ctx, uid)
 }
 
-func (a *FullPlatformStateAdapter) AddAgents(ctx context.Context, uid string, ids []string) error {
-	return a.Store.Users.AddAgents(ctx, uid, ids)
+func (a *FullPlatformStateAdapter) BeginProjectAgent(ctx context.Context, p *platformstate.WorkspaceProject, patch map[string]any) error {
+	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.beginAgent"}, func(tx *platformstate.Store) error {
+		id := "octogee-" + projectAgentName(p.WorkspaceSlug, p.ProjectSlug)
+		if err := tx.Users.EnrollAgents(ctx, p.OwnerUID, []string{id}); err != nil {
+			return err
+		}
+		return tx.Workspaces.PatchProject(ctx, p.WorkspaceSlug, p.ProjectSlug, patch, p.Revision)
+	})
 }
 func (a *FullPlatformStateAdapter) PutAgentIdentity(ctx context.Context, uid, id string, now int64) error {
 	return a.Store.Workspaces.PutAgentIdentity(ctx, uid, id, now)

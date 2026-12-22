@@ -52,6 +52,10 @@ func requireOwnedGatewayUser(ctx context.Context, deps FleetDeps, bound middlewa
 }
 
 func writeProvisioningResult(w http.ResponseWriter, err error) {
+	if errors.Is(err, platformstate.ErrProjectOwnerMoving) {
+		server.WriteError(w, 409, "owner_moving")
+		return
+	}
 	if errors.Is(err, errResetChanged) {
 		server.WriteError(w, 409, "runtime_reset_fence_changed")
 		return

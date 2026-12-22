@@ -197,6 +197,12 @@ func TestProjectCreateRepoSourceAndRollback(t *testing.T) {
 	})
 
 	h := NewProjectsHandler(ProjectsDeps{
+		ProvisionAgent: func(_ context.Context, _, _, pid string) error {
+			if pid == "late" {
+				return platformstate.ErrProjectOwnerMoving
+			}
+			return nil
+		},
 		Store:           store,
 		Github:          ghClient,
 		DeliveryIntents: intents,
@@ -209,10 +215,23 @@ func TestProjectCreateRepoSourceAndRollback(t *testing.T) {
 	if unknown.Code != http.StatusNotFound {
 		t.Fatalf("unknown subroute reached create: %d", unknown.Code)
 	}
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"Demo App","slug":"demo","projectType":"game"}`))
-	req.Header.Set("Authorization", "Bearer tok")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	create := func(slug string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"Demo App","slug":"`+slug+`","projectType":"game"}`))
+		req.Header.Set("Authorization", "Bearer tok")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	store.users["u1"].Fences.Migration = map[string]any{"operationId": "move"}
+	if result := create("demo"); result.Code != http.StatusConflict || !strings.Contains(result.Body.String(), "owner_moving") || len(store.projects) != 0 {
+		t.Fatalf("moving owner reserved project: status=%d body=%s", result.Code, result.Body)
+	}
+	store.users["u1"].Fences.Migration = nil
+	if late := create("late"); late.Code != http.StatusConflict || !strings.Contains(late.Body.String(), "owner_moving") || store.projects["alice:late"] == nil {
+		t.Fatalf("lost existing project on a late move: status=%d body=%s", late.Code, late.Body)
+	}
+	rec := create("demo")
 	if rec.Code != http.StatusOK || store.projects["alice:demo"] == nil {
 		t.Fatalf("project create failed: status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -238,10 +257,7 @@ func TestProjectCreateRepoSourceAndRollback(t *testing.T) {
 	}
 
 	store.repoErr = errors.New("gitea down")
-	failReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"Fail App","slug":"failapp"}`))
-	failReq.Header.Set("Authorization", "Bearer tok")
-	failRec := httptest.NewRecorder()
-	h.ServeHTTP(failRec, failReq)
+	failRec := create("failapp")
 	if failRec.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502 on gitea failure, got %d", failRec.Code)
 	}

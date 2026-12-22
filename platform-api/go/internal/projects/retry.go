@@ -35,6 +35,16 @@ func claimProjectRetry(ctx context.Context, s *platformstate.Store, p *platforms
 		if row == nil || row.Revision != p.Revision || row.OwnerUID != p.OwnerUID || row.ProvisioningCleanup["status"] == "in_progress" || settingsArchived(row) || row.PendingDeletion != nil && *row.PendingDeletion {
 			return errCannotRetry
 		}
+		owner, err := tx.Users.Get(ctx, row.OwnerUID)
+		if err != nil {
+			return err
+		}
+		if owner == nil {
+			return errCannotRetry
+		}
+		if owner.Fences.Migration != nil {
+			return platformstate.ErrProjectOwnerMoving
+		}
 		ch, err := tx.Workspaces.GetChannel(ctx, retryChannelScope(row), "general")
 		if err != nil {
 			return err
@@ -109,6 +119,10 @@ func retryProvisioning(deps ProjectsDeps, now func() time.Time) settingsHandler 
 		}
 		ctx := r.Context()
 		row, stored, err := claimProjectRetry(ctx, store.Store, p, now().UnixMilli())
+		if errors.Is(err, platformstate.ErrProjectOwnerMoving) {
+			server.WriteError(w, http.StatusConflict, "owner_moving")
+			return
+		}
 		if errors.Is(err, errCannotRetry) {
 			server.WriteError(w, 409, errCannotRetry.Error())
 			return
@@ -168,7 +182,10 @@ func retryProvisioning(deps ProjectsDeps, now func() time.Time) settingsHandler 
 			return
 		}
 		if deps.ProvisionAgent != nil {
-			_ = deps.ProvisionAgent(ctx, row.OwnerUID, wid, pid)
+			if err := deps.ProvisionAgent(ctx, row.OwnerUID, wid, pid); errors.Is(err, platformstate.ErrProjectOwnerMoving) {
+				writeProjectAgentDeferred(w)
+				return
+			}
 		}
 		server.WriteJSON(w, 200, map[string]any{"success": true, "channelId": channel})
 	}

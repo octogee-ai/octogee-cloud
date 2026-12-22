@@ -20,14 +20,14 @@ type projectLifecycleStore interface {
 
 func (a *FullPlatformStateAdapter) ArchiveProject(ctx context.Context, p *platformstate.WorkspaceProject, channels []platformstate.WorkspaceChannel, patch map[string]any) error {
 	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.archive"}, func(tx *platformstate.Store) error {
-		scope := platformstate.WorkspaceChannelScope{WorkspaceSlug: p.WorkspaceSlug, ProjectSlug: &p.ProjectSlug}
-		for _, channel := range channels {
-			if err := tx.Workspaces.PatchProjectChannelArchive(ctx, scope, channel, patch["archivedAt"]); err != nil {
+		if patch["archived"] == false && p.Agent != nil {
+			if err := tx.Users.EnrollAgents(ctx, p.OwnerUID, []string{"octogee-" + projectAgentName(p.WorkspaceSlug, p.ProjectSlug)}); err != nil {
 				return err
 			}
 		}
-		if patch["archived"] == false && p.Agent != nil {
-			if err := tx.Users.AddAgents(ctx, p.OwnerUID, []string{"octogee-" + projectAgentName(p.WorkspaceSlug, p.ProjectSlug)}); err != nil {
+		scope := platformstate.WorkspaceChannelScope{WorkspaceSlug: p.WorkspaceSlug, ProjectSlug: &p.ProjectSlug}
+		for _, channel := range channels {
+			if err := tx.Workspaces.PatchProjectChannelArchive(ctx, scope, channel, patch["archivedAt"]); err != nil {
 				return err
 			}
 		}
@@ -36,7 +36,7 @@ func (a *FullPlatformStateAdapter) ArchiveProject(ctx context.Context, p *platfo
 }
 
 var (
-	errOwnerMoving      = errors.New("project owner is moving between gateways")
+	errOwnerMoving      = platformstate.ErrProjectOwnerMoving
 	errGatewayRepairing = errors.New("project owner's gateway is under source repair")
 )
 
@@ -184,6 +184,17 @@ func archiveProductProject(w http.ResponseWriter, r *http.Request, d PlatformSta
 		return
 	}
 	ctx := r.Context()
+	if !archive && p.Agent != nil {
+		owner, err := d.Store.GetUser(ctx, p.OwnerUID)
+		if err != nil || owner == nil {
+			server.WriteError(w, 503, "store_unavailable")
+			return
+		}
+		if owner.Fences.Migration != nil {
+			writeOwnerBusy(w, errOwnerMoving)
+			return
+		}
+	}
 	repo := nativeProjectRepo(p)
 	now := d.millis()
 	patch := map[string]any{"archived": archive, "archivedAt": nil, "commercialLifecycleStatus": "active", "updatedAt": now}
@@ -205,6 +216,9 @@ func archiveProductProject(w http.ResponseWriter, r *http.Request, d PlatformSta
 		return
 	}
 	if err := store.ArchiveProject(ctx, p, channels, patch); err != nil {
+		if writeOwnerBusy(w, err) {
+			return
+		}
 		server.WriteError(w, 409, "archive_conflict")
 		return
 	}

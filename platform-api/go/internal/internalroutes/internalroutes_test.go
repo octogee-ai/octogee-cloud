@@ -425,7 +425,9 @@ func (m *mockPlatformStore) GetAgentIdentity(_ context.Context, uid string) (map
 	return map[string]any{"uid": uid, "mattermostUserId": "agent1"}, nil
 }
 
-func (m *mockPlatformStore) AddAgents(context.Context, string, []string) error { return nil }
+func (m *mockPlatformStore) BeginProjectAgent(context.Context, *platformstate.WorkspaceProject, map[string]any) error {
+	return nil
+}
 
 func (m *mockPlatformStore) FindByAgent(_ context.Context, id, gw string) (*platformstate.PlatformUserRecord, error) {
 	for _, u := range m.users {

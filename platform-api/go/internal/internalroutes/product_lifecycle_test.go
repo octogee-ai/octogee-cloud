@@ -19,8 +19,11 @@ type agentStore struct {
 	roster  []string
 }
 
-func (s *agentStore) AddAgents(_ context.Context, uid string, ids []string) error {
-	s.roster = append(s.roster, ids...)
+func (s *agentStore) BeginProjectAgent(ctx context.Context, p *platformstate.WorkspaceProject, patch map[string]any) error {
+	if err := s.PatchWorkspaceProject(ctx, p.WorkspaceSlug, p.ProjectSlug, patch, p.Revision); err != nil {
+		return err
+	}
+	s.roster = append(s.roster, "octogee-"+projectAgentName(p.WorkspaceSlug, p.ProjectSlug))
 	return nil
 }
 func (s *agentStore) PatchWorkspaceProject(_ context.Context, slug, pid string, patch map[string]any, revision string) error {

@@ -144,9 +144,13 @@ func TestPostgresProjectSettings(t *testing.T) {
 	chat := hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: mock.URL, AdminToken: "fixture"})
 	adapter := &PlatformStateProjectsStore{Store: db, ChatHost: chat, GitHost: git, GiteaURL: mock.URL}
 	var n int
+	moving := true
 	deps := ProjectsDeps{VerifyToken: settingsUsers(), Store: adapter, ProvisionAgent: func(_ context.Context, uid, wid, pid string) error {
 		if uid != "u1" || wid != "alice" || pid != "app" {
 			t.Fatal(uid, wid, pid)
+		}
+		if moving {
+			return platformstate.ErrProjectOwnerMoving
 		}
 		n++
 		return nil
@@ -164,6 +168,17 @@ func TestPostgresProjectSettings(t *testing.T) {
 	if p.Agent["voice"] != "Cora 3" || p.Agent["identity"] == nil || p.OwnerUID != "u1" || *p.Status != "building" {
 		t.Fatal(p)
 	}
+	fence := map[string]any{"state": "preparing", "operationId": "move"}
+	must(db.Users.SetFence(ctx, "u1", "migration", fence, "absent"))
+	call("POST", "agent", "", 409, "owner_moving")
+	call("POST", "retry-provisioning", "", 409, "owner_moving")
+	after, err := db.Workspaces.GetProject(ctx, "alice", "app")
+	must(err)
+	if p.Revision != after.Revision || len(calls) != 0 || n != 0 {
+		t.Fatalf("blocked retry changed the project or contacted hosts: %v", calls)
+	}
+	must(db.Users.SetFence(ctx, "u1", "migration", platformstate.Clear, fence))
+	moving = false
 	call("POST", "agent", "", 200, `"provisioned":true`)
 	call("POST", "retry-provisioning", "", 200, `"channelId":"ch"`)
 	p, err = db.Workspaces.GetProject(ctx, "alice", "app")
