@@ -1,6 +1,7 @@
 package openshellworker
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -52,16 +53,30 @@ func checkProviderRestrictions(t *testing.T) {
 	}
 }
 
+func signalSupervisor(t *testing.T, pid int, sig unix.Signal) {
+	t.Helper()
+	proc, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil || int(proc.Eproc.Ppid) != os.Getpid() || int(proc.Eproc.Pgid) != pid {
+		t.Fatal("expected our private supervisor", err)
+	}
+	if err := unix.Kill(pid, sig); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Simulate a stalled supervisor from the controller side. The sandboxed
 // provider itself must have no permission to suspend other processes.
 func TestCancelSuspendedSupervisorTerminatesProvider(t *testing.T) {
-	cancelBlockedProvider(t, func(pid int) {
-		proc, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
-		if err != nil || int(proc.Eproc.Ppid) != os.Getpid() || int(proc.Eproc.Pgid) != pid {
-			t.Fatal("expected our private supervisor", err)
-		}
-		if err := unix.Kill(pid, unix.SIGSTOP); err != nil {
-			t.Fatal(err)
-		}
+	assertBlockedProviderStops(t, false, context.Canceled, func(pid int, cancel context.CancelFunc) {
+		signalSupervisor(t, pid, unix.SIGSTOP)
+		cancel()
+	})
+}
+
+// Redirected stdout reaches EOF when the supervisor dies, even with a live
+// provider. No cancellation deadline should be needed to remove that reader.
+func TestSupervisorCrashTerminatesRedirectedProvider(t *testing.T) {
+	assertBlockedProviderStops(t, true, errCLI, func(pid int, _ context.CancelFunc) {
+		signalSupervisor(t, pid, unix.SIGKILL)
 	})
 }

@@ -54,6 +54,9 @@ func isolatedCLI(_ context.Context, binary string, args []string) *exec.Cmd {
 
 // EOF on the private pipe signals controller death. Explicit cancellation
 // kills the whole private process group even when its supervisor is stopped.
+// This assumes a trusted local proof host: external suspension of the
+// supervisor combined with loss of the controller leaves neither watcher
+// runnable. Darwin must never serve a remote worker.
 func runCLI(ctx context.Context, cmd *exec.Cmd) error {
 	reader, writer, err := os.Pipe()
 	if err != nil {
@@ -91,7 +94,9 @@ func runCLI(ctx context.Context, cmd *exec.Cmd) error {
 	_, copyErr := io.Copy(out, stdout)
 	if !stop() {
 		<-stopped
-	} else if copyErr != nil {
+	} else {
+		// Even clean EOF can mean the supervisor crashed after its child
+		// redirected stdout. Stop any survivors before reaping the leader.
 		killGroup()
 	}
 	if err := cmd.Wait(); err != nil {

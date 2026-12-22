@@ -81,9 +81,13 @@ func (s *Service) claim(ctx context.Context, limit int, cleanupFirst bool) ([]qu
 	return claims, err
 }
 
+func (s *Service) returnClaim(work context.Context, claim queueClaim) {
+	s.rescheduleClaim(work, claim, 0)
+}
+
 // Match the row version as well as the retry deadline so a concurrent
 // transition or replacement claim wins even on a timestamp collision.
-func (s *Service) returnClaim(work context.Context, claim queueClaim) {
+func (s *Service) rescheduleClaim(work context.Context, claim queueClaim, delay time.Duration) {
 	ctx, cancel := context.WithTimeout(work, queueTimeout)
 	defer cancel()
 	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
@@ -93,9 +97,11 @@ func (s *Service) returnClaim(work context.Context, claim queueClaim) {
 		if _, err := tx.Exec(ctx, "SELECT id FROM openshell_test.placements WHERE id=$1 FOR UPDATE", claim.id); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE openshell_test.placements SET retry_after='-infinity'
+		_, err := tx.Exec(ctx, `UPDATE openshell_test.placements SET retry_after=
+ CASE WHEN $4::bigint=0 THEN '-infinity'::timestamptz
+ ELSE least(retry_after,clock_timestamp()+$4*interval '1 millisecond') END
  WHERE id=$1 AND retry_after=$2 AND xmin=$3 AND removed_at IS NULL
- AND body->>'phase' IN ('reserved','fenced')`, claim.id, claim.retryAfter, claim.version)
+ AND body->>'phase' IN ('reserved','fenced')`, claim.id, claim.retryAfter, claim.version, delay.Milliseconds())
 		return err
 	})
 	if err != nil {
@@ -179,6 +185,11 @@ func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
 						_, started, err := s.runProvider(ctx, work, claim.id, nil, &claim)
 						if !started && ctx.Err() != nil {
 							s.returnClaim(work, claim)
+						} else if !started && errors.Is(err, pool.ErrConflict) {
+							// A late create can briefly hold the placement
+							// lock. Avoid both a tight loop and the full
+							// provider-failure backoff for an unstarted call.
+							s.rescheduleClaim(work, claim, time.Second)
 						} else if err != nil && ctx.Err() == nil {
 							slog.Warn("OpenShell placement reconciliation pending")
 						}

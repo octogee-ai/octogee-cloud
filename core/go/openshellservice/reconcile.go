@@ -159,6 +159,17 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 		if err := lease.Err(); err != nil {
 			return err
 		}
+		// A successful provider response is not a lease extension. Keep
+		// control and placement lock waits inside the monotonic deadline
+		// even if PostgreSQL's wall clock stalls before expiry.
+		finishLease := func(c pool.Command) error {
+			r, err := transition(lease, tx, c)
+			if err != nil {
+				return err
+			}
+			result = r
+			return lease.Err()
+		}
 		switch p.Phase {
 		case "reserved":
 			started = true
@@ -166,8 +177,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			if err != nil {
 				return err
 			}
-			_, err = transition(ctx, tx, pool.Command{Op: "confirm", WorkerID: p.WorkerID, Realm: p.Realm, Epoch: p.Epoch, PlacementID: id, WorkspaceID: uid})
-			return err
+			return finishLease(pool.Command{Op: "confirm", WorkerID: p.WorkerID, Realm: p.Realm, Epoch: p.Epoch, PlacementID: id, WorkspaceID: uid})
 		case "fenced":
 			if removed {
 				return nil
@@ -186,17 +196,15 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			// A concurrent release, drain or lease expiration wins, even when
 			// the worker returned a successful observation.
 			if renewal != nil {
-				var err error
-				result, err = transition(ctx, tx, *renewal)
-				return err
+				return finishLease(*renewal)
 			}
-			if err := readPlacement(ctx); err != nil {
+			if err := readPlacement(lease); err != nil {
 				return err
 			}
 			if p.Phase != "active" {
 				return pool.ErrStale
 			}
-			return observeClock(ctx, tx, now, nil)
+			return observeClock(lease, tx, now, nil)
 		case "verified":
 			return nil
 		default:

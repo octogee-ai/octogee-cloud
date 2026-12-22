@@ -259,6 +259,59 @@ func TestUnconfirmedMutation(t *testing.T) {
 	}
 }
 
+func TestUnconfirmedCreateWithConflictingName(t *testing.T) {
+	for _, kind := range []string{"renamed", "extra-label", "inactive"} {
+		t.Run(kind, func(t *testing.T) {
+			p := fixture(t)
+			p.lose = "create"
+			ctx := t.Context()
+			if id, err := p.client.Ensure(ctx, target); id != "" || !errors.Is(err, errPending) || len(p.inventory) != 2 {
+				t.Fatal("expected committed create with lost reply", id, err)
+			}
+			renamed := &p.inventory[1]
+			renamed.Name = "ocw-abcdef123456789"
+			switch kind {
+			case "extra-label":
+				renamed.Labels["foreign"] = "other"
+			case "inactive":
+				renamed.Status = "Deleting"
+			}
+			if err := p.client.Remove(ctx, target); !errors.Is(err, errIdentity) {
+				t.Error("reported absence of renamed placement", err)
+			}
+			if id, err := p.client.Ensure(ctx, target); id != "" || !errors.Is(err, errIdentity) {
+				t.Error("recreated renamed placement", id, err)
+			}
+			if !slices.Equal(p.mutations, []string{"create"}) || len(p.inventory) != 2 || len(p.members) != 0 {
+				t.Fatal("modified ambiguous inventory", p.mutations)
+			}
+		})
+	}
+}
+
+func TestPinnedWorkspaceWithDuplicateAttribution(t *testing.T) {
+	p := fixture(t)
+	ctx := t.Context()
+	id, err := p.client.Ensure(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned := target
+	pinned.WorkspaceID = id
+	duplicate := p.inventory[1]
+	duplicate.Name, duplicate.ID = "other", "other-id"
+	p.inventory = append(p.inventory, duplicate)
+	if err := p.client.Check(ctx, pinned); !errors.Is(err, errIdentity) {
+		t.Fatal("renewed ambiguous placement", err)
+	}
+	if id, err := p.client.Ensure(ctx, pinned); id != "" || !errors.Is(err, errIdentity) {
+		t.Fatal("accepted ambiguous placement", id, err)
+	}
+	if err := p.client.Remove(ctx, pinned); !errors.Is(err, errIdentity) || !slices.Equal(p.mutations, []string{"create", "add"}) {
+		t.Fatal("modified ambiguous placement", err, p.mutations)
+	}
+}
+
 func TestCreateCannotReuseObservedID(t *testing.T) {
 	for _, reused := range []string{cfg.SentinelID, "other-id"} {
 		t.Run(reused, func(t *testing.T) {
@@ -290,7 +343,9 @@ func TestPlacementAcrossInventoryOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.WorkspaceID = id
-	p.inventory = append(p.inventory, workspace{Name: "other", ID: "other-id", Status: "Active"})
+	// Other placements on the same gateway and epoch remain independent.
+	p.inventory = append(p.inventory, workspace{Name: "other", ID: "other-id", Status: "Active",
+		Labels: map[string]string{"owner": "other", "gateway": a.Subject, "placement": "another", "epoch": "2"}})
 	if err := p.client.Check(t.Context(), a); err != nil {
 		t.Fatal(err)
 	}
