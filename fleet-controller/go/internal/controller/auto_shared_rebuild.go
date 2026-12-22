@@ -159,7 +159,7 @@ func (r *rebuildRun) rebindAutomaticPod(ctx context.Context, source bool, id, ob
 		}
 		omissions, ok := adminapi.RebuildOmissions(report["skippedSettings"])
 		if !ok || report["configRevision"] != saved["expectedSystemConfigCommit"] {
-			return errRebuildAck
+			return rebuildAck("target preflight")
 		}
 		existingPreflight := nestedMap(saved, "targetPreflight")
 		expectedOmissions, valid := adminapi.RebuildOmissions(existingPreflight["skippedSettings"])
@@ -451,7 +451,7 @@ func (r *rebuildRun) automaticPreflight(ctx context.Context) error {
 	}
 	omissions, ok := adminapi.RebuildOmissions(report["skippedSettings"])
 	if !ok || report["configRevision"] != saved["expectedSystemConfigCommit"] {
-		return errRebuildAck
+		return rebuildAck("target preflight")
 	}
 	if err = r.automaticTarget(ctx); err != nil {
 		return err

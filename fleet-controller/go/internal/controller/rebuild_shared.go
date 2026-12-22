@@ -8,6 +8,8 @@ import (
 	"slices"
 )
 
+const maxSharedAgents = 512
+
 func (r *rebuildRun) validateSharedSource(now int64) error {
 	root, rt, u, op := r.src, r.sr, r.u, r.op
 	if root.GatewayClass != "shared" || root.OwnerUID != nil || root.Allocation != nil || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.DesiredStatus != "running" || value(rt.Runtime) != "cluster" || op.Input["sourcePodUid"] != r.sourcePodUID || op.Input["sourceInstanceId"] != nil || op.Input["sourceConfigRevision"] != r.approval["configRevision"] || u.Fences.ComputerRecovery != nil {
@@ -25,15 +27,8 @@ func (r *rebuildRun) validateSharedSource(now int64) error {
 	}
 	if op.RestoreAttempt != nil {
 		exclusion := nestedMap(op.RestoreAttempt, "sharedSourceExclusion")
-		agents, ok := exclusion["excludedAgentIds"].([]any)
-		if exclusion["podUid"] != r.sourcePodUID || !ok || len(agents) == 0 || len(agents) > 512 {
+		if _, ok := savedAgentIDs(exclusion["excludedAgentIds"], r.slug); !ok || exclusion["podUid"] != r.sourcePodUID {
 			return errRebuildOwner
-		}
-		for _, id := range agents {
-			agent, ok := id.(string)
-			if !ok || !migration.AgentForSlug(agent, r.slug) {
-				return errRebuildOwner
-			}
 		}
 		return nil
 	}
@@ -47,6 +42,22 @@ func (r *rebuildRun) validateSharedSource(now int64) error {
 		return errRebuildOwner
 	}
 	return nil
+}
+
+func savedAgentIDs(saved any, slug string) ([]string, bool) {
+	raw, _ := saved.([]any)
+	if len(raw) == 0 || len(raw) > maxSharedAgents {
+		return nil, false
+	}
+	ids := make([]string, len(raw))
+	for i, v := range raw {
+		id, ok := v.(string)
+		if !ok || !migration.AgentForSlug(id, slug) {
+			return nil, false
+		}
+		ids[i] = id
+	}
+	return ids, true
 }
 
 func (r *rebuildRun) observeSource(ctx context.Context) error {
@@ -96,11 +107,19 @@ func (r *rebuildRun) excludeShared(ctx context.Context) ([]string, error) {
 	if err := r.observeSource(ctx); err != nil {
 		return nil, err
 	}
-	unmount := r.d.surge.UnmountForErasure
+	unmount, held := r.d.surge.UnmountForErasure, agents
 	if r.automatic {
 		unmount = r.d.surge.UnmountDurableSource
+		if saved := r.op.SourceRuntimeRecovery["departedAgentIds"]; saved != nil {
+			departed, ok := savedAgentIDs(saved, r.slug)
+			if !ok {
+				return nil, errRebuildOwner
+			}
+			held = slices.Concat(agents, departed)
+			slices.Sort(held)
+		}
 	}
-	if err := unmount(ctx, r.pod, r.from, r.mig, r.slug, agents); err != nil {
+	if err := unmount(ctx, r.pod, r.from, r.mig, r.slug, held); err != nil {
 		return nil, err
 	}
 	if err := r.observeSource(ctx); err != nil {
@@ -111,7 +130,7 @@ func (r *rebuildRun) excludeShared(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	if slices.Contains(roster.Customers, r.slug) || slices.Contains(roster.MigratingIn, r.slug) {
-		return nil, errRebuildAck
+		return nil, rebuildAck("source gateway still lists the tenant")
 	}
 	return agents, nil
 }

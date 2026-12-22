@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"maps"
 	"net/http"
@@ -536,7 +537,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 				t.Fatal("unmounted a different pod")
 			}
 			pod.uid = "wake-pod"
-			if err := d.durableRebuildStep(ctx, *journal); err != errRebuildAck || !unmounted {
+			if err := d.durableRebuildStep(ctx, *journal); !errors.Is(err, errRebuildAck) || !unmounted {
 				t.Fatal("accepted stale mount evidence", err)
 			}
 			held, e := db.Journal.GetOperation(ctx, opID)
@@ -547,7 +548,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		}
 		err := d.durableRebuildStep(ctx, *journal)
 		if phase == "reserving" && !wrongTarget {
-			if err != errRebuildAck {
+			if !errors.Is(err, errRebuildAck) {
 				t.Fatal("missing target identity proof accepted", err)
 			}
 		} else if phase == "holding" && !stale {

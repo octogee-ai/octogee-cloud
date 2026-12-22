@@ -4,8 +4,11 @@ import (
 	"context"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
+	"maps"
 	"regexp"
 	"slices"
+	"strings"
 )
 
 var initialConfigSharedSlot = regexp.MustCompile("^shared-[a-f0-9]{12}$")
@@ -125,34 +128,77 @@ func (r *rebuildRun) initializeShared(ctx context.Context) (string, error) {
 	}
 	return commit, nil
 }
-func (r *rebuildRun) autoSourceReceipts(ctx context.Context, tx *platformstate.Store, snap map[string]any, started, now int64) error {
-	if started < r.prior.UpdatedAt || number(r.u.WorkspaceCheckpoint["observedAt"]) > now || snap["operationId"] != r.mig {
-		return errRebuildAck
+
+// autoSourceReceipts checks the source export against the registered agents. It
+// returns the agents of deleted projects that the source gateway still holds.
+func (r *rebuildRun) autoSourceReceipts(ctx context.Context, tx *platformstate.Store, snap map[string]any, started, now int64) ([]string, error) {
+	switch {
+	case started < r.prior.UpdatedAt:
+		return nil, rebuildAck("schedule export is older than the source assignment")
+	case number(r.u.WorkspaceCheckpoint["observedAt"]) > now:
+		return nil, rebuildAck("workspace checkpoint time is in the future")
+	case snap["operationId"] != r.mig:
+		return nil, rebuildAck("schedule export belongs to another operation")
 	}
 	roster, err := r.sharedAgents(ctx, tx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	projects, err := tx.Workspaces.ListProjects(ctx, r.slug)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	scheduled, _ := snap["agentIds"].([]any)
-	for _, project := range projects {
-		if project.OwnerUID != r.uid || value(project.Status) != "archived" && value(project.CommercialLifecycleStatus) != "archived" {
-			continue
+	listed, _ := snap["agentIds"].([]any)
+	unregistered := make(map[string]bool, len(listed))
+	for _, v := range listed {
+		id, ok := v.(string)
+		if !ok || unregistered[id] {
+			return nil, rebuildAck("schedule export has an invalid agent list")
 		}
-		id := "octogee-" + r.slug + "-proj-" + project.ProjectSlug + "-coach"
-		if !slices.Contains(scheduled, any(id)) {
+		unregistered[id] = true
+	}
+	existing := map[string]bool{}
+	for _, project := range projects {
+		id := projectCoachID(r.slug, project.ProjectSlug)
+		existing[id] = true
+		if project.OwnerUID == r.uid && migration.ArchivedProject(project) && !unregistered[id] {
 			roster = slices.DeleteFunc(roster, func(v string) bool { return v == id })
 		}
 	}
-	ids := make([]any, len(roster))
-	for i, v := range roster {
-		ids[i] = v
+	for _, id := range roster {
+		if !unregistered[id] {
+			return nil, rebuildAck("source gateway does not hold registered agent " + id)
+		}
+		delete(unregistered, id)
 	}
-	if !sameAgentSet(ids, scheduled) {
-		return errRebuildAck
+	departed := slices.Sorted(maps.Keys(unregistered))
+	if len(departed) == 0 {
+		return nil, nil
 	}
-	return nil
+	if len(roster)+len(departed) > maxSharedAgents {
+		return nil, rebuildAck("source gateway holds too many agents")
+	}
+	jobs, _ := snap["jobs"].([]any)
+	for _, id := range departed {
+		if !migration.AgentForSlug(id, r.slug) || !strings.HasSuffix(id, "-coach") {
+			return nil, rebuildAck("source gateway holds unknown agent " + id)
+		}
+		if existing[id] {
+			return nil, rebuildAck("agent " + id + " of an existing project is not registered")
+		}
+		if slices.ContainsFunc(jobs, func(v any) bool {
+			job, _ := v.(map[string]any)
+			return job["agentId"] == id
+		}) {
+			return nil, rebuildAck("agent " + id + " of a deleted project still has scheduled jobs")
+		}
+	}
+	if retained, _ := snap["retainedJobIds"].([]any); len(retained) > 0 {
+		return nil, rebuildAck("scheduled jobs that cannot move may belong to deleted project agents " + strings.Join(departed, ", "))
+	}
+	return departed, nil
+}
+
+func projectCoachID(slug, project string) string {
+	return "octogee-" + slug + "-proj-" + project + "-coach"
 }

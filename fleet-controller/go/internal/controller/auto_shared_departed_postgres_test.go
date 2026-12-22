@@ -1,0 +1,259 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+)
+
+// sharedPairFake holds the agents each gateway has registered. Like the real
+// gateway, it refuses an unmount that does not name every agent of the tenant.
+type sharedPairFake struct {
+	source, target []string
+	jobs, scratch  []any
+	retained       []string
+	unmounted      [][]string
+
+	loseUnmountReply bool
+}
+
+func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
+	t.Helper()
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.d.env = map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": "postgres://fixture/agent", "OPENCLAW_AGENT_STORE_DSN": "postgres://fixture/agent"}
+	f.d.transcriptRead = func(_ context.Context, _ transcriptScope, _ bool, current func() error) error { return current() }
+	f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
+		var b map[string]any
+		check(json.NewDecoder(req.Body).Decode(&b))
+		path := strings.Split(req.URL.Path, "/")
+		action, onSource := path[1], path[2] == f.from
+		out := map[string]any{"migrationId": f.migID, "slug": f.slug}
+		status := http.StatusOK
+		switch action {
+		case "quiesce":
+			out["drained"], out["runningCount"] = true, 0
+		case "scheduler":
+			agents := p.target
+			if onSource {
+				agents = p.source
+			}
+			out["operationId"], out["phase"], out["drained"], out["agentIds"] = b["migrationId"], b["phase"], true, agents
+			if b["phase"] == "export" {
+				snapshot := map[string]any{"version": 1, "agentIds": agents, "operationId": f.migID, "jobs": p.jobs, "scratch": p.scratch}
+				if p.retained != nil {
+					snapshot["retainedJobIds"] = p.retained
+				}
+				out["snapshot"] = snapshot
+			}
+		case "flush":
+			check(f.db.Users.Patch(ctx, f.uid, map[string]any{"workspaceCheckpoint": map[string]any{"gatewayId": f.from, "assignmentEpoch": f.epoch, "commits": map[string]any{"workspace": f.rev}, "observedAt": f.now.UnixMilli()}}, nil))
+			out["ok"], out["systemConfigCommit"] = true, f.rev
+		case "durable-rebuild-preflight":
+			out["configRevision"], out["skippedSettings"] = f.rev, []any{}
+		case "unmount":
+			scope := nestedMap(b, "agentStoreErasure")
+			ids, _ := scope["agentIds"].([]any)
+			for _, id := range p.source {
+				if !slices.Contains(ids, any(id)) {
+					status = http.StatusInternalServerError
+					out = map[string]any{"error": "unmount failed"}
+				}
+			}
+			if status == http.StatusOK {
+				var removed []string
+				for _, id := range ids {
+					removed = append(removed, id.(string))
+				}
+				p.unmounted = append(p.unmounted, removed)
+				p.source = nil
+				if p.loseUnmountReply {
+					p.loseUnmountReply = false
+					return nil, errors.New("connection reset")
+				}
+				out["agentStoreErasure"] = scope
+			}
+		case "fleet-state":
+			customers := []string{"neighbor"}
+			if len(p.source) > 0 {
+				customers = append(customers, f.slug)
+			}
+			out = map[string]any{"gatewayId": f.from, "podUid": f.pods[0].UID, "startedAt": 1, "customers": customers, "migratingIn": []string{}, "status": "ready"}
+		case "resume-restore":
+			p.restore(t, f, check)
+			out["restored"] = true
+		case "verify":
+			out["ready"] = true
+		case "resume":
+			out["resumed"] = true
+		default:
+			t.Errorf("unexpected gateway action %s", action)
+		}
+		w := httptest.NewRecorder()
+		w.WriteHeader(status)
+		check(json.NewEncoder(w).Encode(out))
+		return w.Result(), nil
+	})
+}
+
+// restore mounts the agents the platform still registers and records the new
+// stores, as the receiving gateway and its broker do.
+func (p *sharedPairFake) restore(t *testing.T, f *autoSharedFixture, check func(error)) {
+	t.Helper()
+	ctx := t.Context()
+	rows, err := f.db.AgentStores.List(ctx, f.uid)
+	check(err)
+	raw, err := json.Marshal(rows)
+	check(err)
+	var archived []any
+	check(json.Unmarshal(raw, &archived))
+	for _, row := range archived {
+		delete(row.(map[string]any), "revision")
+	}
+	var anchors []any
+	next, at := f.epoch+1, f.now.UnixMilli()
+	for i, row := range rows {
+		store := platformstate.AgentStoreRecord{Kind: "agent", AgentID: row.AgentID, GatewayID: &f.to, AssignmentEpoch: &next, Schema: row.Schema + "_new", StoreID: fmt.Sprintf("22222222-0000-0000-0000-%012d", i+1), RecordedAt: at}
+		check(f.db.AgentStores.Put(ctx, f.uid, store))
+		anchors = append(anchors, map[string]any{"agentId": store.AgentID, "schema": store.Schema, "storeId": store.StoreID})
+		p.target = append(p.target, row.AgentID)
+	}
+	op := f.mustOp(t)
+	attempt := maps.Clone(op.RestoreAttempt)
+	attempt["freshRuntimeStoreReceipt"] = map[string]any{"podUid": f.pods[1].UID, "anchors": anchors, "state": nil, "auxiliary": []any{}, "sourceAnchors": archived, "roster": p.target, "reservedAt": at, "boundAt": at}
+	check(f.db.Journal.PatchOperation(ctx, op.ID, map[string]any{"restoreAttempt": attempt}, opFence(op)))
+}
+
+func (f *autoSharedFixture) addProject(t *testing.T, project string) string {
+	t.Helper()
+	id := "octogee-" + f.slug + "-proj-" + project + "-coach"
+	if err := errors.Join(
+		f.db.Workspaces.Put(t.Context(), map[string]any{"slug": f.slug, "id": "ws-" + f.slug, "ownerUid": f.uid, "ownerActive": true, "giteaOrgName": f.slug}),
+		f.db.Workspaces.PutProject(t.Context(), map[string]any{"workspaceSlug": f.slug, "projectSlug": project, "ownerUid": f.uid, "ownerActive": true, "giteaRepoName": project, "visibility": "private", "provisioningState": "active", "agent": map[string]any{"enabled": true}}),
+		f.db.AgentStores.Put(t.Context(), f.uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: id, GatewayID: &f.from, AssignmentEpoch: &f.epoch, StoreID: "11111111-0000-0000-0000-000000000002", Schema: "agent_resil_" + project, RecordedAt: 1}),
+	); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+const (
+	goneCoach    = "octogee-resil-proj-gone-coach"
+	oldSiteCoach = "octogee-resil-proj-old-site-coach"
+)
+
+func TestPostgresSharedMoveAfterProjectDeletion(t *testing.T) {
+	for name, replyLost := range map[string]bool{"first attempt": false, "unmount reply lost": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newAutoSharedFixture(t, "quiescing")
+			kept := f.addProject(t, "kept")
+			live := []string{f.agent, kept}
+			held := []string{f.agent, goneCoach, kept, oldSiteCoach}
+			job := map[string]any{"id": "job-1", "agentId": kept, "name": "weekly report", "enabled": true}
+			p := &sharedPairFake{source: held, jobs: []any{job}, scratch: []any{}, loseUnmountReply: replyLost}
+			p.attach(t, f)
+
+			want := [][]string{held}
+			if replyLost {
+				if err := f.d.runOperation(t.Context(), f.mustOp(t)); err == nil {
+					t.Fatal("move continued without the unmount reply")
+				}
+				want = append(want, held)
+			}
+			if err := f.d.runOperation(t.Context(), f.mustOp(t)); err != nil {
+				t.Fatalf("tenant with deleted projects did not move: %v", err)
+			}
+			op := f.mustOp(t)
+			if op.Status != "succeeded" || f.mustUser(t).Gateway.GatewayID != f.to {
+				t.Fatalf("status=%s output=%v", op.Status, op.Output)
+			}
+			if !slices.EqualFunc(p.unmounted, want, slices.Equal) {
+				t.Fatalf("source removed %v; want %v", p.unmounted, want)
+			}
+			if !slices.Equal(p.target, live) {
+				t.Fatalf("target holds %v; want %v", p.target, live)
+			}
+		})
+	}
+}
+
+func TestPostgresSharedMoveRefusesUnexplainedAgents(t *testing.T) {
+	for name, tc := range map[string]struct {
+		projects, source []string
+		jobs             []any
+		retained         []string
+		dropStore        bool
+		reason           string
+	}{
+		"deleted project still has a job": {
+			source: []string{goneCoach},
+			jobs:   []any{map[string]any{"id": "job-1", "agentId": goneCoach, "name": "weekly report"}},
+			reason: "agent " + goneCoach + " of a deleted project still has scheduled jobs",
+		},
+		"job without a known owner": {
+			source:   []string{goneCoach},
+			retained: []string{"job-2"},
+			reason:   "scheduled jobs that cannot move may belong to deleted project agents " + goneCoach,
+		},
+		"project exists but its agent is not registered": {
+			projects:  []string{"gone"},
+			source:    []string{goneCoach},
+			dropStore: true,
+			reason:    "agent " + goneCoach + " of an existing project is not registered",
+		},
+		"registered agent is missing": {
+			projects: []string{"gone"},
+			reason:   "source gateway does not hold registered agent " + goneCoach,
+		},
+		"agent is not a project coach": {
+			source: []string{"octogee-resil-proj-gone-helper"},
+			reason: "source gateway holds unknown agent octogee-resil-proj-gone-helper",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAutoSharedFixture(t, "quiescing")
+			for _, project := range tc.projects {
+				id := f.addProject(t, project)
+				if tc.dropStore {
+					if err := f.db.AgentStores.Delete(t.Context(), f.uid, id); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			source := append([]string{f.agent}, tc.source...)
+			p := &sharedPairFake{source: source, jobs: tc.jobs, scratch: []any{}, retained: tc.retained}
+			if p.jobs == nil {
+				p.jobs = []any{}
+			}
+			p.attach(t, f)
+
+			err := f.d.runOperation(t.Context(), f.mustOp(t))
+			if !errors.Is(err, errRebuildAck) || !strings.Contains(err.Error(), "("+tc.reason+")") {
+				t.Fatalf("got %v; want reason %q", err, tc.reason)
+			}
+			if err := f.d.runOperation(t.Context(), f.mustOp(t)); err != nil {
+				t.Fatalf("source did not resume: %v", err)
+			}
+			if op := f.mustOp(t); op.Status != "failed" || op.SourceRuntimeRecovery["sharedSourceRollback"] != "complete" {
+				t.Fatalf("status=%s recovery=%v", op.Status, op.SourceRuntimeRecovery)
+			}
+			if len(p.unmounted) != 0 || !slices.Equal(p.source, source) || f.mustUser(t).Gateway.GatewayID != f.from {
+				t.Fatalf("source changed: unmounted=%v agents=%v", p.unmounted, p.source)
+			}
+		})
+	}
+}
