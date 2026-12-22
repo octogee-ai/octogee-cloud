@@ -27,55 +27,98 @@ func TestPostgresMoveAndProjectWritesExcludeEachOther(t *testing.T) {
 	hold := func(s *Store) error {
 		return s.Users.SetFence(ctx, "u1", "migration", map[string]any{"operationId": "move", "state": "preparing", "startedAt": 1}, "absent")
 	}
-	projects := func() []string {
+	projects := func() ([]string, error) {
 		rows, err := db.Workspaces.ListProjects(ctx, "alice")
-		must(err)
 		slugs := []string{}
 		for _, row := range rows {
 			slugs = append(slugs, row.ProjectSlug)
 		}
-		return slugs
+		return slugs, err
 	}
-	// Runs first in a transaction and keeps it open until second has returned
-	// or waits for a lock. onSecond sees what a gateway reads at that moment.
-	overlap := func(first, second func(*Store) error, onSecond func()) (error, error) {
-		done := make(chan error, 1)
+	agents := func() ([]string, error) {
+		u, err := db.Users.Get(ctx, "u1")
+		if err != nil {
+			return nil, err
+		}
+		return u.Agents.AgentIDs, nil
+	}
+	// holdAndRead reads what a gateway sees as soon as the move holds the user.
+	holdAndRead := func(read func() ([]string, error), seen *[]string) func(*Store) error {
+		return func(s *Store) error {
+			if err := hold(s); err != nil {
+				return err
+			}
+			var err error
+			*seen, err = read()
+			return err
+		}
+	}
+	// overlap keeps first's transaction open until each queued write, in order,
+	// has returned or waits for a lock. It returns the results of the queued
+	// writes.
+	overlap := func(first func(*Store) error, queued ...func(*Store) error) []error {
+		t.Helper()
+		done := make([]chan error, len(queued))
 		started := false
-		err := db.Transaction(ctx, TransactionOptions{Label: "test.overlap"}, func(tx *Store) error {
+		must(db.Transaction(ctx, TransactionOptions{Label: "test.overlap"}, func(tx *Store) error {
 			if err := first(tx); err != nil || started {
 				return err
 			}
 			started = true
-			go func() {
-				err := second(db)
-				onSecond()
-				done <- err
-			}()
-			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-				var waiting bool
-				if err := db.Pool().QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%'||$1||'%')", schema).Scan(&waiting); err != nil {
-					return err
-				}
-				if waiting || len(done) > 0 {
-					return nil
+			for i, write := range queued {
+				done[i] = make(chan error, 1)
+				go func() { done[i] <- write(db) }()
+				for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+					var waiting int
+					if err := db.Pool().QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%'||$1||'%'", schema).Scan(&waiting); err != nil {
+						return err
+					}
+					if waiting > i || len(done[i]) > 0 {
+						break
+					}
+					if time.Now().After(deadline) {
+						return errors.New("queued write neither finished nor waited")
+					}
 				}
 			}
-			return errors.New("second transaction neither finished nor waited")
-		})
-		return err, <-done
+			return nil
+		}))
+		results := make([]error, len(queued))
+		for i := range queued {
+			select {
+			case results[i] = <-done[i]:
+			case <-time.After(20 * time.Second):
+				t.Fatalf("queued write %d did not return", i)
+			}
+		}
+		return results
 	}
 
 	var seen []string
-	created, held := overlap(func(tx *Store) error { return reserve(tx, "first") }, hold, func() { seen = projects() })
-	must(errors.Join(created, held))
-	if now := projects(); !slices.Equal(seen, now) {
+	must(overlap(func(tx *Store) error { return reserve(tx, "first") }, holdAndRead(projects, &seen))[0])
+	now, err := projects()
+	must(err)
+	if !slices.Equal(seen, now) {
 		t.Fatalf("projects changed from %v to %v after the move held the user", seen, now)
 	}
 	must(db.Users.SetFence(ctx, "u1", "migration", Clear, nil))
 
-	held, created = overlap(hold, func(s *Store) error { return reserve(s, "second") }, func() {})
-	must(held)
-	if !errors.Is(created, ErrUserMoving) || slices.Contains(projects(), "second") {
-		t.Fatalf("project write that waited for the move returned %v and left %v", created, projects())
+	created := overlap(hold, func(s *Store) error { return reserve(s, "second") })[0]
+	now, err = projects()
+	must(err)
+	if !errors.Is(created, ErrUserMoving) || slices.Contains(now, "second") {
+		t.Fatalf("project write that waited for the move returned %v and left %v", created, now)
+	}
+	must(db.Users.SetFence(ctx, "u1", "migration", Clear, nil))
+
+	const agent = "octogee-alice-proj-first-coach"
+	register := func(s *Store) error { return s.Users.RegisterAgents(ctx, "u1", []string{agent}) }
+	must(register(db))
+	results := overlap(func(tx *Store) error { return tx.Users.RemoveAgents(ctx, "u1", []string{agent}) }, holdAndRead(agents, &seen), register)
+	must(results[0])
+	now, err = agents()
+	must(err)
+	if !slices.Equal(seen, now) || slices.Contains(now, agent) != (results[1] == nil) || results[1] != nil && !errors.Is(results[1], ErrUserMoving) {
+		t.Fatalf("agents changed from %v to %v after the move held the user; registration returned %v", seen, now, results[1])
 	}
 }
