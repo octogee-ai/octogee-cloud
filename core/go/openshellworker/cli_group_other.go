@@ -1,8 +1,10 @@
-//go:build !unix
+//go:build !darwin && !(linux && (amd64 || arm64))
 
 package openshellworker
 
-import "os/exec"
+import (
+	"context"
+	"os/exec"
+)
 
-// Refuse provider operations without process-group cancellation.
-func isolateCommand(*exec.Cmd) error { return errCLI }
+func isolatedCLI(context.Context, string, []string) *exec.Cmd { return nil }

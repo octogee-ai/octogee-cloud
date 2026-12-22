@@ -197,7 +197,7 @@ type projection struct {
 	active []interval
 }
 
-func (r *projection) collect(k attempt, p evidence, clockConflict bool, uncertain map[string]bool) {
+func (r *projection) collect(k attempt, p evidence, clockConflict, gap bool, uncertain map[string]bool) {
 	if clockConflict || !p.confirmed() {
 		// An unmatched start can affect every subsequent window. The
 		// converse holds for an unmatched stop. Contradictory clocks and
@@ -212,10 +212,9 @@ func (r *projection) collect(k attempt, p evidence, clockConflict bool, uncertai
 	if period.start >= period.end {
 		return
 	}
-	// A late session stop can cross the placement fence. Hold this
-	// attempt only, without inventing a stop at lease expiry or causing
-	// a sequence gap for unrelated work from the same source.
-	if len(uncertain) > 0 && uncertain[p.stop.Key()] {
+	// A missing sequence holds the boot pending, a late stop only its
+	// own attempt. Both still have trustworthy interval bounds.
+	if gap || (len(uncertain) > 0 && uncertain[p.stop.Key()]) {
 		r.Pending++
 		return
 	}
@@ -236,10 +235,12 @@ func (r *projection) collect(k attempt, p evidence, clockConflict bool, uncertai
 // Source identifies a worker journal within the requested environment.
 type Source struct{ WorkerID, BootID string }
 
-// Quarantine keeps worker-wide integrity failures separate from unresolved
-// stop events. Stops are indexed by Event.Key within the report scope.
+// Quarantine distinguishes disputed Sources with untrusted timestamps
+// from sequence Gaps with intact clocks. Stops are indexed by Event.Key
+// within the report scope.
 type Quarantine struct {
 	Sources map[Source]bool
+	Gaps    map[Source]bool
 	Stops   map[string]bool
 }
 
@@ -280,9 +281,10 @@ func ProjectWithQuarantine(events []Event, q Query, pending Quarantine) (Report,
 		if err != nil {
 			return Report{}, err
 		}
-		blocked := pending.Sources[Source{rows[0].WorkerID, rows[0].BootID}]
+		source := Source{rows[0].WorkerID, rows[0].BootID}
+		blocked, gap := pending.Sources[source], pending.Gaps[source]
 		for k, p := range pairs {
-			r.collect(k, p, clockConflict || blocked, pending.Stops)
+			r.collect(k, p, clockConflict || blocked, gap, pending.Stops)
 		}
 		rows = rows[end:]
 	}

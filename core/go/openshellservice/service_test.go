@@ -37,11 +37,15 @@ func fixture(t testing.TB) *Service {
 			t.Error(err)
 		}
 	})
-	s, err := New(ctx, db, map[string]worker.Config{"node": {Realm: "realm", Binary: "/bin/false", Gateway: "openshell", Endpoint: "https://worker.invalid:17670", ClientTLSDir: "/unused", AdminSubject: "admin", AdminRole: "admin", IdentityProvider: "mtls", SentinelName: "inventory-sentinel", SentinelID: "marker"}})
+	s, err := New(ctx, db, testRoutes())
 	if err != nil {
 		t.Fatal(err)
 	}
 	return s
+}
+
+func testRoutes() map[string]worker.Config {
+	return map[string]worker.Config{"node": {Realm: "realm", Binary: "/bin/false", Gateway: "openshell", Endpoint: "https://worker.invalid:17670", ClientTLSDir: "/unused", AdminSubject: "admin", AdminRole: "admin", IdentityProvider: "mtls", SentinelName: "inventory-sentinel", SentinelID: "marker"}}
 }
 
 var slot = pool.Resources{MilliCPU: 500, MemoryMiB: 1024, Tasks: 512, Slots: 1, DiskMiB: 512, Inodes: 5000}
@@ -222,6 +226,51 @@ func TestRouteAuthorityUniqueAcrossSpellingsAndRestarts(t *testing.T) {
 	}
 }
 
+func waitingOn(t *testing.T, ctx context.Context, s *Service, pid int) int {
+	t.Helper()
+	for {
+		var waiter int
+		if err := s.db.QueryRow(ctx, `SELECT coalesce(max(pid),0) FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))`, pid).Scan(&waiter); err != nil {
+			t.Fatal(err)
+		}
+		if waiter != 0 {
+			return waiter
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestStartupWhileReserving(t *testing.T) {
+	s := configured(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	var pid int
+	if err := tx.QueryRow(ctx, "SELECT pg_backend_pid() FROM openshell_test.control WHERE singleton FOR UPDATE").Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan error, 1)
+	go func() {
+		_, err := New(ctx, s.db, testRoutes())
+		started <- err
+	}()
+	// Startup must wait without blocking the transition's placement write.
+	waitingOn(t, ctx, s, pid)
+	if _, err := transition(ctx, tx, request(1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestFenceWaitsForCollector(t *testing.T) {
 	for _, op := range []string{"release", "drain", "sweep"} {
 		t.Run(op, func(t *testing.T) {
@@ -255,28 +304,16 @@ func TestFenceWaitsForCollector(t *testing.T) {
 			if err := block.QueryRow(ctx, "SELECT pg_backend_pid() FROM openshell_test.usage_sources FOR UPDATE").Scan(&pid); err != nil {
 				t.Fatal(err)
 			}
-			waiting := func(pid int) int {
-				for {
-					var waiter int
-					if err := s.db.QueryRow(ctx, `SELECT coalesce(max(pid),0) FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))`, pid).Scan(&waiter); err != nil {
-						t.Fatal(err)
-					}
-					if waiter != 0 {
-						return waiter
-					}
-					time.Sleep(time.Millisecond)
-				}
-			}
 			e.Sequence, e.Kind = 2, usage.AllocationStop
 			collected := make(chan error, 1)
 			go func() { collected <- s.Collect(ctx, "node", []usage.Event{e}) }()
-			collector := waiting(pid)
+			collector := waitingOn(t, ctx, s, pid)
 			fenced := make(chan error, 1)
 			go func() {
 				_, err := s.Command(ctx, pool.Command{Op: op, WorkerID: "node", Realm: "realm", PlacementID: c.PlacementID, Epoch: 1})
 				fenced <- err
 			}()
-			waiting(collector)
+			waitingOn(t, ctx, s, collector)
 			var beforeCommit time.Time
 			if err := s.db.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&beforeCommit); err != nil {
 				t.Fatal(err)
