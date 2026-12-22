@@ -200,3 +200,100 @@ func TestReceiptCannotInvalidateAcceptedHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRouteAuthorityUniqueAcrossSpellingsAndRestarts(t *testing.T) {
+	s := fixture(t)
+	c := worker.Config{Realm: "realm", Binary: "/bin/false", Gateway: "openshell", Endpoint: "https://WORKER.invalid.:017670", ClientTLSDir: "/unused", AdminSubject: "admin", AdminRole: "admin", IdentityProvider: "mtls", SentinelName: "inventory-sentinel", SentinelID: "marker"}
+	if _, err := New(t.Context(), s.db, map[string]worker.Config{"node": c}); err != nil {
+		t.Fatal("equivalent spelling failed", err)
+	}
+	d := c
+	d.Realm, d.Endpoint = "other", "https://worker.invalid:17670"
+	if _, err := New(t.Context(), s.db, map[string]worker.Config{"node": c, "second": d}); !errors.Is(err, pool.ErrInvalid) {
+		t.Fatal("accepted duplicate authority", err)
+	}
+	// Include rows persisted by an older controller, even when the old
+	// route has been retired and omitted from the new configuration.
+	if _, err := s.db.Exec(t.Context(), "UPDATE openshell_test.routes SET endpoint=$1 WHERE worker='node'", c.Endpoint); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(t.Context(), s.db, map[string]worker.Config{"second": d}); err == nil {
+		t.Fatal("reused historical authority")
+	}
+}
+
+func TestFenceWaitsForCollector(t *testing.T) {
+	for _, op := range []string{"release", "drain", "sweep"} {
+		t.Run(op, func(t *testing.T) {
+			s := configured(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			c := request(1)
+			r, err := s.Command(ctx, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := r.Placement
+			e := usage.Event{Version: 1, Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, WorkerID: p.WorkerID, BootID: "boot", Sequence: 1, PlacementID: p.PlacementID, Epoch: 1, AttemptID: "a", Kind: usage.AllocationStart, UnixMS: p.ReservedAt.UnixMilli(), MonotonicMS: 100}
+			if err := s.Collect(ctx, "node", []usage.Event{e}); err != nil {
+				t.Fatal(err)
+			}
+			if op == "sweep" {
+				p.ExpiresAt = p.ReservedAt.Add(time.Millisecond)
+				if _, err := s.db.Exec(ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id=$2", p, p.PlacementID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Hold the source row so the real collector pauses after it has
+			// locked the placement. Verify the fence waits for that transaction.
+			block, err := s.db.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer block.Rollback(context.Background())
+			var pid int
+			if err := block.QueryRow(ctx, "SELECT pg_backend_pid() FROM openshell_test.usage_sources FOR UPDATE").Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			waiting := func(pid int) int {
+				for {
+					var waiter int
+					if err := s.db.QueryRow(ctx, `SELECT coalesce(max(pid),0) FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))`, pid).Scan(&waiter); err != nil {
+						t.Fatal(err)
+					}
+					if waiter != 0 {
+						return waiter
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+			e.Sequence, e.Kind = 2, usage.AllocationStop
+			collected := make(chan error, 1)
+			go func() { collected <- s.Collect(ctx, "node", []usage.Event{e}) }()
+			collector := waiting(pid)
+			fenced := make(chan error, 1)
+			go func() {
+				_, err := s.Command(ctx, pool.Command{Op: op, WorkerID: "node", Realm: "realm", PlacementID: c.PlacementID, Epoch: 1})
+				fenced <- err
+			}()
+			waiting(collector)
+			var beforeCommit time.Time
+			if err := s.db.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&beforeCommit); err != nil {
+				t.Fatal(err)
+			}
+			if err := block.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-collected; err != nil {
+				t.Fatal(err)
+			}
+			if err := <-fenced; err != nil {
+				t.Fatal(err)
+			}
+			st, err := s.Inspect(ctx, c.PlacementID)
+			if err != nil || st.Placement.FencedAt.Before(beforeCommit) {
+				t.Fatalf("fence predates collection: %v, %v, %v", st.Placement.FencedAt, beforeCommit, err)
+			}
+		})
+	}
+}

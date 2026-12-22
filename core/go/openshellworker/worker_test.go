@@ -55,9 +55,16 @@ func (p *provider) call(_ context.Context, args ...string) ([]byte, error) {
 		return page("members", p.members)
 	case "--workspace " + w + " sandbox list -o json":
 		return []byte(p.sandboxList), nil
-	case "workspace get " + w + " -o json":
-		return json.Marshal(p.inventory[len(p.inventory)-1])
 	}
+	if len(args) == 5 && args[0] == "workspace" && args[1] == "get" && args[3] == "-o" && args[4] == "json" {
+		for _, entry := range p.inventory {
+			if entry.Name == args[2] {
+				return json.Marshal(entry)
+			}
+		}
+		return nil, errors.New("workspace not found")
+	}
+	var created workspace
 	var op string
 	switch {
 	case strings.HasPrefix(cmd, "workspace create --name "+w+" --label "):
@@ -74,8 +81,9 @@ func (p *provider) call(_ context.Context, args ...string) ([]byte, error) {
 			k, v, _ := strings.Cut(args[i+1], "=")
 			labels[k] = v
 		}
+		created = workspace{Name: w, ID: "provider-id", Status: "Active", Labels: labels}
 		if p.ignore != op {
-			p.inventory = append(p.inventory, workspace{Name: w, ID: "provider-id", Status: "Active", Labels: labels})
+			p.inventory = append(p.inventory, created)
 		}
 	case cmd == "workspace member add --workspace "+w+" --subject "+MemberSubject(target)+" --role user":
 		op = "add"
@@ -90,7 +98,8 @@ func (p *provider) call(_ context.Context, args ...string) ([]byte, error) {
 	case cmd == "workspace delete "+w:
 		op = "delete"
 		if p.ignore != op {
-			p.inventory = p.inventory[:len(p.inventory)-1]
+			p.inventory = slices.DeleteFunc(p.inventory, func(item workspace) bool { return item.Name == w })
+			p.members = []member{}
 		}
 	default:
 		return nil, fmt.Errorf("unexpected CLI invocation %s", cmd)
@@ -100,8 +109,8 @@ func (p *provider) call(_ context.Context, args ...string) ([]byte, error) {
 		p.lose = ""
 		return nil, errors.New("sensitive")
 	}
-	if op == "create" && p.ignore != op {
-		return json.Marshal(p.inventory[len(p.inventory)-1])
+	if op == "create" {
+		return json.Marshal(created)
 	}
 	return nil, nil
 }
@@ -207,19 +216,59 @@ func TestRefusesWrongIdentity(t *testing.T) {
 }
 
 func TestUnconfirmedMutation(t *testing.T) {
-	for _, op := range []string{"create", "add", "remove", "delete"} {
-		p := fixture(t)
-		p.ignore = op
-		_, err := p.client.Ensure(t.Context(), target)
-		if op == "remove" || op == "delete" {
-			if err != nil {
-				t.Fatal(err)
+	ops := []string{"create", "add", "remove", "delete"}
+	for i, op := range ops {
+		t.Run(op, func(t *testing.T) {
+			p := fixture(t)
+			p.ignore = op
+			a := target
+			if op == "create" {
+				p.client.run = func(ctx context.Context, args ...string) ([]byte, error) {
+					raw, err := p.call(ctx, args...)
+					if args[0] == "workspace" && args[1] == "create" {
+						var w workspace
+						if err != nil || json.Unmarshal(raw, &w) != nil || !matches(&w, a) || len(p.inventory) != 1 {
+							t.Fatal("expected a successful create reply without a persisted workspace")
+						}
+					}
+					return raw, err
+				}
 			}
-			err = p.client.Remove(t.Context(), target)
-		}
-		if err == nil {
-			t.Fatalf("accepted lost %s", op)
-		}
+			id, err := p.client.Ensure(t.Context(), a)
+			if op == "remove" || op == "delete" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				a.WorkspaceID = id
+				err = p.client.Remove(t.Context(), a)
+			}
+			if err == nil {
+				t.Fatalf("accepted lost %s", op)
+			}
+			if want := ops[:i+1]; !slices.Equal(p.mutations, want) {
+				t.Fatalf("expected mutations %v, got %v", want, p.mutations)
+			}
+		})
+	}
+}
+
+func TestPlacementAcrossInventoryOrder(t *testing.T) {
+	p := fixture(t)
+	a := target
+	id, err := p.client.Ensure(t.Context(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.WorkspaceID = id
+	p.inventory = append(p.inventory, workspace{Name: "other", ID: "other-id", Status: "Active"})
+	if err := p.client.Check(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.client.Remove(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.inventory) != 2 || p.inventory[1].ID != "other-id" {
+		t.Fatal("unrelated workspace removed")
 	}
 }
 
@@ -276,16 +325,28 @@ func TestRejectsUnsafeRoute(t *testing.T) {
 }
 
 func TestBoundedInventory(t *testing.T) {
-	p := fixture(t)
-	for i := 1; i < 100; i++ {
-		p.inventory = append(p.inventory, workspace{Name: fmt.Sprintf("ws-%d", i), ID: fmt.Sprintf("id-%d", i), Status: "Active"})
+	for _, n := range []int{99, 100} {
+		t.Run(fmt.Sprintf("%d-resident", n), func(t *testing.T) {
+			p := fixture(t)
+			for i := 1; i < n; i++ {
+				p.inventory = append(p.inventory, workspace{Name: fmt.Sprintf("ws-%d", i), ID: fmt.Sprintf("id-%d", i), Status: "Active"})
+			}
+			id, err := p.client.Ensure(t.Context(), target)
+			if n == 99 {
+				if err != nil || id != "provider-id" || len(p.inventory) != 100 || !slices.Equal(p.mutations, []string{"create", "add"}) {
+					t.Fatal("failed to admit final available workspace", id, err, p.mutations)
+				}
+			} else if err == nil || len(p.mutations) != 0 {
+				t.Fatal("admitted beyond inventory bound")
+			}
+			if err := p.client.Remove(t.Context(), target); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
-	if _, err := p.client.Ensure(t.Context(), target); err == nil || len(p.mutations) > 0 {
-		t.Fatal("admitted beyond inventory bound")
-	}
-	if err := p.client.Remove(t.Context(), target); err != nil {
-		t.Fatal(err)
-	}
+}
+
+func TestBoundedOutput(t *testing.T) {
 	var out output
 	if _, err := out.Write(make([]byte, 1<<20)); err != nil {
 		t.Fatal(err)

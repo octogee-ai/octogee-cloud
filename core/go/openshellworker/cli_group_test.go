@@ -48,3 +48,30 @@ wait
 		t.Fatal("helper outlived cancellation", err)
 	}
 }
+
+func TestExitedLeaderCannotLeaveProviderHelper(t *testing.T) {
+	for _, redirect := range []string{"", ">/dev/null"} {
+		t.Run("stdout"+redirect, func(t *testing.T) {
+			c := processClient(t)
+			dir := c.config.ClientTLSDir
+			c.config.Binary = filepath.Join(dir, "early-exit.sh")
+			script := `#!/bin/sh
+cd "$XDG_CONFIG_HOME" || exit 1
+( sleep 0.3; echo late > mutation ) ` + redirect + ` &
+echo response
+exit 0
+`
+			if err := os.WriteFile(c.config.Binary, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			_, err := c.command(t.Context(), "workspace", "list")
+			if err == nil {
+				t.Error("provider success accepted with a live helper")
+			}
+			time.Sleep(500 * time.Millisecond)
+			if _, err := os.Stat(filepath.Join(dir, "mutation")); !os.IsNotExist(err) {
+				t.Fatal("late provider mutation", err)
+			}
+		})
+	}
+}

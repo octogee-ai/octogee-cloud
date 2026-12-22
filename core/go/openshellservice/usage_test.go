@@ -319,3 +319,50 @@ func TestConflictingSequenceQuarantinesBothOwners(t *testing.T) {
 		})
 	}
 }
+
+func TestUsageClockInversionAcrossMissingSequence(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reverse-%t", reverse), func(t *testing.T) {
+			s, q, events := journal(t)
+			events[0].Sequence, events[1].Sequence = 3, 1
+			if reverse {
+				events[0], events[1] = events[1], events[0]
+			}
+			if err := s.Collect(t.Context(), "node", events[:1]); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Collect(t.Context(), "node", events[1:]); !errors.Is(err, pool.ErrConflict) {
+				t.Fatalf("undetected journal inversion: %v", err)
+			}
+			if err := s.Collect(t.Context(), "node", events[:1]); !errors.Is(err, pool.ErrConflict) {
+				t.Fatal("lost quarantine", err)
+			}
+			if r, err := s.Report(t.Context(), q); err != nil || r.Pending != 1 || r.BuilderMS != 0 {
+				t.Fatal(r, err)
+			}
+		})
+	}
+}
+
+func TestUsageSameMillisecondFenceReplay(t *testing.T) {
+	s, q, events := journal(t)
+	ctx := t.Context()
+	e := events[0]
+	e.UnixMS = q.ToMS - 1
+	if err := s.Collect(ctx, "node", []usage.Event{e}); err != nil {
+		t.Fatal(err)
+	}
+	// A prior start and the later fence can have indistinguishable
+	// millisecond timestamps. Only the already committed fact can replay.
+	fence := time.UnixMilli(e.UnixMS).UTC().Add(900 * time.Microsecond)
+	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{fencedAt}',to_jsonb($1::timestamptz))`, fence); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Collect(ctx, "node", []usage.Event{e}); err != nil {
+		t.Fatal("committed fact refused", err)
+	}
+	e.Sequence++
+	if err := s.Collect(ctx, "node", []usage.Event{e}); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("new fact at fence accepted", err)
+	}
+}

@@ -36,9 +36,9 @@ type API interface {
 }
 
 type handler struct {
-	api                                            API
-	clients                                        map[[32]byte]Principal
-	controller, cleanup, provider, report, collect chan struct{}
+	api                                                     API
+	clients                                                 map[[32]byte]Principal
+	controller, renewal, cleanup, provider, report, collect chan struct{}
 }
 
 // ValidatePrincipals checks operator-provided roles and pins before starting
@@ -88,6 +88,7 @@ func NewHandler(api API, clients []Principal) (http.Handler, error) {
 	return &handler{
 		api: api, clients: indexed,
 		controller: make(chan struct{}, 3),
+		renewal:    make(chan struct{}, 1),
 		cleanup:    make(chan struct{}, 2),
 		provider:   make(chan struct{}, 4),
 		collect:    make(chan struct{}, 2),
@@ -170,12 +171,24 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		switch c.Op {
-		case "configure", "register", "reserve", "renew", "release", "drain", "retire", "sweep":
-			out, err = h.api.Command(ctx, c)
+		case "renew":
+			// Give back the controller slot before any slow live check.
+			// The deferred receive releases the lane we end up using.
+			select {
+			case h.renewal <- struct{}{}:
+				<-lane
+				lane = h.renewal
+			default:
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+		case "configure", "register", "reserve", "release", "drain", "retire", "sweep":
 		default:
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
+		out, err = h.api.Command(ctx, c)
 	case "/v1/reconcile", "/v1/recheck", "/v1/inspect":
 		var req struct {
 			PlacementID string `json:"placementId"`

@@ -87,7 +87,8 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 		}
 		if !conflict {
 			// The boot lock makes all existing and newly inserted neighbors
-			// visible here. Every late arrival checks both sides of its gap.
+			// visible here. Seek the nearest recorded neighbors via the
+			// primary key even when intermediate sequences are missing.
 			err = tx.QueryRow(ctx, `SELECT EXISTS (
                 SELECT 1 FROM jsonb_array_elements($3::jsonb) incoming
                 WHERE incoming IS DISTINCT FROM (
@@ -95,10 +96,12 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
                     WHERE worker=$1 AND boot=$2 AND seq=(incoming->>'sequence')::bigint)
                 OR (incoming->>'monotonicMs')::bigint < (
                     SELECT elapsed FROM openshell_test.usage_events
-                    WHERE worker=$1 AND boot=$2 AND seq=(incoming->>'sequence')::bigint-1)
+                    WHERE worker=$1 AND boot=$2 AND seq<(incoming->>'sequence')::bigint
+                    ORDER BY seq DESC LIMIT 1)
                 OR (incoming->>'monotonicMs')::bigint > (
                     SELECT elapsed FROM openshell_test.usage_events
-                    WHERE worker=$1 AND boot=$2 AND seq=(incoming->>'sequence')::bigint+1)
+                    WHERE worker=$1 AND boot=$2 AND seq>(incoming->>'sequence')::bigint
+                    ORDER BY seq LIMIT 1)
             )`, workerID, first.BootID, batch).Scan(&conflict)
 			if err != nil {
 				return err
@@ -143,6 +146,7 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	var boundary []usage.Event
 	for _, e := range events {
 		p, ok := placements[e.PlacementID]
 		if !ok || p.PlacementID != e.PlacementID || p.WorkerID != e.WorkerID || p.TenantID != e.TenantID ||
@@ -168,9 +172,31 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
 		// stops in sequence but quarantine their attempts in Report.
 		switch e.Kind {
 		case usage.AllocationStart, usage.SessionStart, usage.WorkloadStart:
-			if e.UnixMS >= cutoff {
+			if e.UnixMS > cutoff {
 				return pool.ErrStale
 			}
+			if e.UnixMS == cutoff {
+				boundary = append(boundary, e)
+			}
+		}
+	}
+	// Events have millisecond precision. If a start committed immediately
+	// before a fence in that same millisecond, permit its exact replay.
+	// A new start at the boundary is ambiguous and must stay rejected.
+	if len(boundary) > 0 {
+		var missing bool
+		err := tx.QueryRow(ctx, `SELECT EXISTS (
+            SELECT 1 FROM jsonb_array_elements($1::jsonb) incoming
+            WHERE incoming IS DISTINCT FROM (
+                SELECT body FROM openshell_test.usage_events
+                WHERE worker=incoming->>'workerId' AND boot=incoming->>'bootId'
+                AND seq=(incoming->>'sequence')::bigint)
+        )`, boundary).Scan(&missing)
+		if err != nil {
+			return err
+		}
+		if missing {
+			return pool.ErrStale
 		}
 	}
 	return nil

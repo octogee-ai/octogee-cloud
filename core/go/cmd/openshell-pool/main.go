@@ -83,8 +83,12 @@ func databaseConfig(dsn string) (*pgxpool.Config, error) {
 	if err != nil || parsed.Scheme != "postgresql" && parsed.Scheme != "postgres" {
 		return nil, invalid
 	}
+	name := strings.TrimPrefix(parsed.Path, "/")
+	if strings.TrimSpace(name) == "" || strings.Contains(name, "/") {
+		return nil, invalid
+	}
 	query, err := url.ParseQuery(parsed.RawQuery)
-	if err != nil || len(query["sslmode"]) > 1 || len(query["host"]) > 1 || parsed.Hostname() == "" && query.Get("host") == "" {
+	if err != nil || query.Has("dbname") || query.Has("database") || len(query["sslmode"]) > 1 || len(query["host"]) > 1 || parsed.Hostname() == "" && query.Get("host") == "" {
 		return nil, invalid
 	}
 	db, err := pgxpool.ParseConfig(dsn)
@@ -92,7 +96,7 @@ func databaseConfig(dsn string) (*pgxpool.Config, error) {
 		return nil, invalid
 	}
 	conn := db.ConnConfig
-	if len(conn.Fallbacks) > 0 || (!filepath.IsAbs(conn.Host) && (query.Get("sslmode") != "verify-full" || conn.TLSConfig == nil ||
+	if conn.Database != name || len(conn.Fallbacks) > 0 || (!filepath.IsAbs(conn.Host) && (query.Get("sslmode") != "verify-full" || conn.TLSConfig == nil ||
 		conn.TLSConfig.InsecureSkipVerify || conn.TLSConfig.ServerName == "")) {
 		return nil, invalid
 	}
@@ -219,8 +223,11 @@ func serve(ctx context.Context, server *http.Server, listener net.Listener, runQ
 		}
 		go func() { served <- health.Serve(probe) }()
 	}
+	// Stop dispatch immediately, independently of the HTTP drain.
+	dispatch, stopDispatch := context.WithCancel(ctx)
+	defer stopDispatch()
 	stopped := make(chan struct{})
-	go func() { defer close(stopped); runQueue(work) }()
+	go func() { defer close(stopped); runQueue(dispatch) }()
 	go func() { served <- server.ServeTLS(listener, "", "") }()
 	select {
 	case <-ctx.Done():
@@ -233,6 +240,7 @@ func serve(ctx context.Context, server *http.Server, listener net.Listener, runQ
 	if health != nil {
 		_ = health.Close()
 	}
+	stopDispatch()
 	closeCtx, stop := context.WithTimeout(context.Background(), 15*time.Second)
 	defer stop()
 	if shutdownErr := server.Shutdown(closeCtx); shutdownErr != nil {

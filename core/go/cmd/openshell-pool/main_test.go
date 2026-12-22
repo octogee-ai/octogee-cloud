@@ -41,11 +41,16 @@ func TestOnlyPrivateTESTListener(t *testing.T) {
 
 func TestDatabaseRequiresVerifiedRemoteTLS(t *testing.T) {
 	t.Setenv("PGSSLMODE", "verify-full")
+	t.Setenv("PGDATABASE", "ambient")
 	for _, v := range []struct {
 		url string
 		ok  bool
 	}{
 		{"postgresql://db.example.com/test", false},
+		{"postgresql://db.example.com?sslmode=verify-full", false},
+		{"postgresql://db.example.com/?sslmode=verify-full", false},
+		{"postgresql://db.example.com/test?dbname=other&sslmode=verify-full", false},
+		{"postgresql:///?host=/var/run/postgresql&sslmode=disable", false},
 		{"postgresql://db.example.com/test?sslmode=disable", false},
 		{"postgresql://db.example.com/test?sslmode=disable&sslmode=verify-full", false},
 		{"postgresql://db.example.com/test?sslmode=require", false},

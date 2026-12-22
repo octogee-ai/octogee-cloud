@@ -303,3 +303,44 @@ func TestExpiredPlacementCannotBeRenewedOrConfirmedLive(t *testing.T) {
 		t.Fatal("expired slot reused without cleanup", err)
 	}
 }
+
+// Observe cancellation at the provider boundary, before the controller
+// tries to commit a stale creation.
+type blockedCreate struct {
+	backend
+	deadline time.Time
+}
+
+func (b *blockedCreate) Ensure(ctx context.Context, _ worker.Target) (string, error) {
+	b.deadline, _ = ctx.Deadline()
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+func TestBlockedCreateStopsAtReservationExpiry(t *testing.T) {
+	s := configured(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	c := request(32)
+	if _, err := s.Command(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	provider := &blockedCreate{backend: s.routes["node"].client}
+	s.routes["node"] = route{"realm", provider}
+	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements
+ SET body=jsonb_set(body,'{expiresAt}',to_jsonb(clock_timestamp()+interval '500 milliseconds'))
+ WHERE id=$1`, c.PlacementID); err != nil {
+		t.Fatal(err)
+	}
+	latest := time.Now().Add(500 * time.Millisecond)
+	if err := s.Reconcile(ctx, c.PlacementID); !errors.Is(err, context.DeadlineExceeded) || provider.deadline.IsZero() || provider.deadline.After(latest) {
+		t.Fatalf("provider outlived remaining lease: deadline %v, latest %v, error %v", provider.deadline, latest, err)
+	}
+	state, err := s.Inspect(t.Context(), c.PlacementID)
+	if err != nil || state.Placement.Phase != "reserved" || state.Placement.WorkspaceID != "" {
+		t.Fatal(state, err)
+	}
+	if _, err := s.Command(t.Context(), request(33)); !errors.Is(err, pool.ErrCapacity) {
+		t.Fatal("released uncertain capacity", err)
+	}
+}

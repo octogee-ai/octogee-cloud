@@ -3,6 +3,9 @@ package openshellworker
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
+	"os"
 	"os/exec"
 	"time"
 )
@@ -26,10 +29,38 @@ func (c *Client) command(ctx context.Context, args ...string) ([]byte, error) {
 	if err := isolateCommand(cmd); err != nil {
 		return nil, errCLI
 	}
-	cmd.WaitDelay = time.Second
+	// Own stdout so Wait returns when the leader exits. Otherwise os/exec
+	// waits for inherited pipes and a helper can mutate during WaitDelay.
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return nil, errCLI
+	}
+	defer reader.Close()
+	cmd.Stdout = writer
+	err = cmd.Start()
+	writer.Close()
+	if err != nil {
+		return nil, errCLI
+	}
 	var out output
-	cmd.Stdout = &out
-	if cmd.Run() != nil {
+	copied := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(&out, reader)
+		if err != nil {
+			reader.Close()
+		}
+		copied <- err
+	}()
+	waitErr := cmd.Wait()
+	// An isolated group should now be empty. Any surviving process, even
+	// after apparent success, makes the remote result ambiguous.
+	groupErr := cmd.Cancel()
+	select {
+	case err := <-copied:
+		if err != nil || waitErr != nil || !errors.Is(groupErr, os.ErrProcessDone) {
+			return nil, errCLI
+		}
+	case <-time.After(time.Second):
 		return nil, errCLI
 	}
 	return out.buf.Bytes(), nil
