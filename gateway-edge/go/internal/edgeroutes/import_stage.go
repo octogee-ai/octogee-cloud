@@ -177,7 +177,7 @@ func mergeImportIgnore(stage, target *os.Root) error {
 
 func importTextFile(name string, data []byte) bool {
 	switch strings.ToLower(filepath.Ext(name)) {
-	case ".gitignore", ".md", ".mdx", ".txt", ".json", ".ts", ".tsx", ".js", ".jsx", ".html", ".css", ".yml", ".yaml", ".toml", ".env", ".sh", ".py", ".astro", ".xml", ".csv", ".sql", ".graphql", ".svelte", ".vue":
+	case ".gitignore", ".md", ".mdx", ".txt", ".json", ".ts", ".tsx", ".js", ".jsx", ".html", ".css", ".yml", ".yaml", ".toml", ".env", ".sh", ".py", ".astro", ".xml", ".csv", ".sql", ".graphql", ".gql", ".svelte", ".vue":
 		return true
 	}
 	return !bytes.Contains(data, []byte{0}) && utf8.Valid(data)
