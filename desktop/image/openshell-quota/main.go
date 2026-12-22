@@ -41,6 +41,7 @@ const (
 type object map[string]json.RawMessage
 
 type quotaConfig struct {
+	supervisorPinFile      string
 	maxContainers          int
 	maxWorkspaceContainers int
 	stateDir               string
@@ -78,6 +79,8 @@ func loadQuotaConfig() (quotaConfig, error) {
 		return quotaConfig{}, err
 	}
 	cfg := defaultQuotaConfig()
+	// RuntimeDirectory exists only after the gateway starts. Read the pin at admission.
+	cfg.supervisorPinFile = "/run/octogee-openshell/supervisor-id"
 	cfg.maxContainers = maxTotal
 	cfg.maxWorkspaceContainers = maxWS
 	return cfg, nil
@@ -114,7 +117,7 @@ var (
 		"CpuQuota",
 		"CpuPeriod",
 		"Privileged",
-		"NetworkMode",
+		"NetworkMode", "CapDrop", "ReadonlyRootfs",
 		"PidMode",
 		"IpcMode",
 		"UtsMode",
@@ -543,8 +546,8 @@ func extractCreateWorkspace(req object, containerName string, labels map[string]
 	return ""
 }
 
-func boundedCreateWithAdmission(data []byte, containerName string) (createAdmission, error) {
-	req, err := decodeStrictObject(data, []string{"HostConfig", "Labels"})
+func boundedCreateWithAdmission(data []byte, containerName string, supervisorPin string) (createAdmission, error) {
+	req, err := decodeStrictObject(data, []string{"HostConfig", "Labels", "Image", "User", "Entrypoint", "NetworkingConfig"})
 	if err != nil || req == nil {
 		if err != nil && strings.HasPrefix(err.Error(), "ambiguous ") {
 			return createAdmission{}, err
@@ -585,15 +588,6 @@ func boundedCreateWithAdmission(data []byte, containerName string) (createAdmiss
 	// On Docker, memory+swap equal to memory turns swap off.
 	host["MemorySwap"] = host["Memory"]
 	host["CgroupParent"], _ = json.Marshal(slice)
-	raw, err := json.Marshal(host)
-	if err != nil {
-		return createAdmission{}, err
-	}
-	req["HostConfig"] = raw
-	out, err := json.Marshal(req)
-	if err != nil {
-		return createAdmission{}, err
-	}
 	var labels map[string]string
 	if raw, empty := isNullOrAbsent(req, "Labels"); !empty {
 		if _, err := decodeStrictObject(raw, nil); err != nil || json.Unmarshal(raw, &labels) != nil {
@@ -601,6 +595,20 @@ func boundedCreateWithAdmission(data []byte, containerName string) (createAdmiss
 		}
 	}
 	item, err := driverIdentity(labels, containerName)
+	if err != nil {
+		return createAdmission{}, err
+	}
+	if supervisorPin != "" {
+		if err := routeSupervisor(req, host, labels, supervisorPin); err != nil {
+			return createAdmission{}, err
+		}
+	}
+	raw, err := json.Marshal(host)
+	if err != nil {
+		return createAdmission{}, err
+	}
+	req["HostConfig"] = raw
+	out, err := json.Marshal(req)
 	if err != nil {
 		return createAdmission{}, err
 	}
@@ -617,7 +625,7 @@ func boundedCreateWithAdmission(data []byte, containerName string) (createAdmiss
 }
 
 func boundedCreate(data []byte) ([]byte, error) {
-	adm, err := boundedCreateWithAdmission(data, "")
+	adm, err := boundedCreateWithAdmission(data, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -912,6 +920,10 @@ func newHandler(next http.Handler, check func() error, transport http.RoundTripp
 	var createMu sync.Mutex
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		normPath := normalizeDockerPath(r.URL.Path)
+		if strings.HasPrefix(normPath, "/networks/") && strings.HasSuffix(normPath, "/connect") {
+			http.Error(w, "network attachment disabled", http.StatusForbidden)
+			return
+		}
 		if strings.HasPrefix(normPath, "/containers/") && strings.HasSuffix(normPath, "/update") {
 			http.Error(w, "container updates disabled", http.StatusForbidden)
 			return
@@ -921,20 +933,34 @@ func newHandler(next http.Handler, check func() error, transport http.RoundTripp
 				http.Error(w, "unsupported create", http.StatusBadRequest)
 				return
 			}
+			// Serialize before buffering multi-MiB create requests. Bound slow reads
+			// without setting a deadline on Docker event streams or cleanup.
+			createMu.Lock()
+			defer createMu.Unlock()
+			if r.Context().Err() != nil {
+				return
+			}
+			rc := http.NewResponseController(w)
+			_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
 			b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxCreate))
 			r.Body.Close()
+			_ = rc.SetReadDeadline(time.Time{})
 			if err != nil {
 				http.Error(w, "invalid create body", http.StatusBadRequest)
 				return
 			}
-			adm, err := boundedCreateWithAdmission(b, r.URL.Query().Get("name"))
+			var pin string
+			if cfg.supervisorPinFile != "" {
+				raw, err := os.ReadFile(cfg.supervisorPinFile)
+				pin = strings.TrimSpace(string(raw))
+				if err != nil || !imageIDPattern.MatchString(pin) {
+					http.Error(w, "supervisor pin unavailable", http.StatusServiceUnavailable)
+					return
+				}
+			}
+			adm, err := boundedCreateWithAdmission(b, r.URL.Query().Get("name"), pin)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			createMu.Lock()
-			defer createMu.Unlock()
-			if r.Context().Err() != nil {
 				return
 			}
 			if err := check(); err != nil {

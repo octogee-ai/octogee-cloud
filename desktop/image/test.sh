@@ -177,10 +177,16 @@ landlock="$(vssh 'grep -qw landlock /sys/kernel/security/lsm && echo active || e
 docker_user_firewall="$(vssh 'sudo iptables -w -C DOCKER-USER -d 169.254.0.0/16 -j REJECT >/dev/null 2>&1 && echo active || echo missing')"
 [[ "$docker_user_firewall" == active ]] || { echo "DOCKER-USER metadata deny rule (169.254.0.0/16) is not active: $docker_user_firewall" >&2; exit 1; }
 openshell_version="$(vssh 'if [ -x /usr/local/bin/openshell ]; then /usr/local/bin/openshell --version; else echo not-installed; fi')"
-if [[ "${OCTOGEE_INSTALL_OPENSHELL:-0}" == 1 ]]; then
+check_openshell() {
+  [[ "${OCTOGEE_INSTALL_OPENSHELL:-0}" == 1 ]] || return 0
+  local sandbox_image
   [[ "$openshell_version" == *"${OPENSHELL_VERSION:-0.1.12}"* ]] || { echo "required OpenShell version missing" >&2; exit 1; }
   vssh 'sudo systemctl is-active --quiet octo-openshell-gateway.service && sudo /usr/local/bin/octo-openshell-gateway check && sudo systemctl is-active --quiet octo-openshell-quota.service && sudo /usr/local/bin/octo-openshell-quota check'
-fi
+  sandbox_image="${OCTOGEE_DESKTOP_OPENSHELL_IMAGE:-$REGISTRY/octogee-openshell-sandbox@sha256:c969c6a9e3053a1444a4b5a674ebfeb6c3609179b311327fc5e19fc9b23c4075}"
+  desktop_registry_image octogee-openshell-sandbox "OpenShell sandbox" "$sandbox_image" "$REGISTRY" || exit 2
+  vssh "sudo timeout 360 bash -s -- $sandbox_image openshell-smoke" < "$HERE/openshell-quota/openshell-smoke.sh"
+}
+check_openshell
 if [[ "$openshell_version" != not-installed ]]; then
   [[ -n "$openshell_version" ]] || { echo "openshell is installed at /usr/local/bin/openshell but --version produced empty output" >&2; exit 1; }
 fi
@@ -218,6 +224,10 @@ if [[ "$STOP_START" == 1 ]]; then
   check_gateway_image
   check_edge_image
   wait_desktop
+  if [[ "${OCTOGEE_INSTALL_OPENSHELL:-0}" == 1 ]]; then
+    vssh 'timeout 90 bash -c "until systemctl is-active --quiet octo-openshell-gateway.service; do sleep 2; done"'
+    check_openshell
+  fi
   vssh 'python3 -' < "$HERE/../acceptance/display-resize.py"
   after="$(vssh 'cat ~/persist-marker 2>/dev/null; if test -f ~/.config/octogee-chromium/Default/Cookies; then echo profile-present; fi')"
   if [[ "$after" == *"$marker"* && "$after" == *profile-present* ]]; then persist="yes ($((t_back - t_start)) s start to ssh)"; else persist="NO: $after"; fi

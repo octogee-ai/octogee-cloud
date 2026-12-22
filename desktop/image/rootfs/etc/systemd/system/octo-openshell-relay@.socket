@@ -1,0 +1,11 @@
+[Unit]
+Description=Private OpenShell supervisor TLS socket on %i
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+PartOf=octo-openshell-gateway.service
+
+[Socket]
+BindToDevice=br-octo-sup
+ListenStream=%i:17671
+NoDelay=yes

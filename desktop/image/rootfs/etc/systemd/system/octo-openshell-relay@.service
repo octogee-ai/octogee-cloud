@@ -1,0 +1,18 @@
+[Unit]
+Description=Forward supervisor TLS unchanged to the local OpenShell gateway
+PartOf=octo-openshell-gateway.service
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=64 --exit-idle-time=60s 127.0.0.1:17670
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+CapabilityBoundingSet=
+MemoryMax=64M
+TasksMax=8

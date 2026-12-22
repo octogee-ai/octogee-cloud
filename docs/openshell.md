@@ -111,6 +111,36 @@ any release, record the deployed versions, effective policy and functional
 results on the actual target. Shared also needs verified lifecycle cleanup, quotas,
 credential scoping and independent approval of tenant isolation. See [#1457](https://github.com/octogee-ai/octogee-cloud/issues/1457).
 
+### Builder supervisor transport
+
+OpenShell 0.1.12 defaults to a host-networked Docker supervisor. The Builder
+quota service denies host namespaces. Keep the API on loopback. The packaged
+Builder unit creates a dedicated Docker bridge with inter-container traffic
+disabled and a systemd socket bound to that bridge's address and device.
+Only the supervisor uses `https://host.openshell.internal:17671`. A dynamic
+user forwards TLS unchanged to `127.0.0.1:17670`. The relay holds no keys
+and has no Docker access. Access to the host Docker daemon remains privileged.
+The transport is local to a Builder and is unsuitable as a Shared endpoint.
+
+The bridge setup resolves the digest-pinned supervisor to its local image ID
+and writes the admission pin under the root-only runtime directory. The proxy
+checks that ID, role, user, entrypoint, read-only root, dropped capabilities
+and no-new-privileges setting before choosing the supervisor network.
+The workload and setup helpers have no Docker network. Network attachment
+requests through the quota socket are denied. A missing pin blocks creates.
+Keep the launcher, quota binary, bridge script and units together on upgrade.
+
+With `OCTOGEE_INSTALL_OPENSHELL=1`, image acceptance uses the baked Builder
+client and operator baseline policy to run and delete one disposable sandbox.
+The test checks the running image, network assignments, kernel cgroup limits,
+cleanup and metadata firewall. It runs again after `--stop-start`. The TEST
+sandbox digest is the default. For another registry, supply
+`OCTOGEE_DESKTOP_OPENSHELL_IMAGE` pinned to an accessible digest of
+`octogee-openshell-sandbox` in the desktop registry. Artifact Registry pulls use
+the guest service account via a checksum-pinned helper in temporary storage.
+This test does not confirm broker enrollment, the agent's deployed policy,
+withdrawal, tenant isolation or a hosted qualification receipt.
+
 ### Docker resource limits on a fresh worker
 
 The opt-in x86-64 image build requires Go 1.23 or later. It builds the
@@ -119,9 +149,10 @@ and includes it in the base fingerprint. The pinned Docker driver uses a
 root-only systemd socket. Treat this socket like the Docker daemon socket.
 Never mount either one into an agent or expose it over the network.
 
-On a dedicated Shared worker, install the same service binary, socket and
-service units, slice and driver TOML before starting the gateway. The Shared
-chart configures a client only. Verify the worker independently. Run
+The Shared chart configures a client only. A dedicated worker needs its
+own reviewed transport, authentication, image pin and network setup. The
+Builder bridge configuration assumes a local gateway. Verify any separate
+worker independently before selecting a canary. Run
 `sudo /usr/local/bin/octo-openshell-quota check` and inspect the running
 workload and supervisor cgroups below `/sys/fs/cgroup/octosandboxes.slice/`.
 

@@ -396,10 +396,17 @@ class OpenShellSystemdAndWrapperTests(unittest.TestCase):
             self.assertIn(setting, budget)
         self.assertIn('octo-openshell-quota check', (HERE / 'test.sh').read_text())
 
-    def test_driver_uses_pinned_runtime_images_and_loopback(self):
+    def test_only_supervisor_gets_private_bridge_to_loopback(self):
         config = (POLICY.parent / 'openshell-gateway.toml').read_text()
         self.assertIn('compute_driver = "docker"', config)
-        self.assertIn('grpc_endpoint = "https://127.0.0.1:17670"', config)
+        self.assertIn('supervisor_network_mode = "bridge"', config)
+        self.assertIn('grpc_endpoint = "https://host.openshell.internal:17671"', config)
+        socket = SERVICE.with_name('octo-openshell-relay@.socket').read_text()
+        self.assertIn('BindToDevice=br-octo-sup', socket)
+        self.assertIn('ListenStream=%i:17671', socket)
+        relay = SERVICE.with_name('octo-openshell-relay@.service').read_text()
+        self.assertIn('127.0.0.1:17670', relay)
+        self.assertIn('DynamicUser=yes', relay)
         for key, image in [('sandbox_runtime_image', 'sandbox'), ('supervisor_image', 'supervisor')]:
             self.assertRegex(config, rf'(?m)^{key} = "quay\.io/ai-openshell/{image}@sha256:[a-f0-9]{{64}}"$')
         self.assertIn('test -x /usr/local/bin/openshell-driver-docker', WRAPPER.read_text())

@@ -36,7 +36,9 @@ EnvironmentFile=-/etc/octogee/openshell-gateway.env
 # Always enforce UFW + DOCKER-USER metadata/RFC1918/CGNAT/GKE egress rules
 # before the OpenShell gateway starts (octo-gateway-agent runs later).
 ExecStartPre=/usr/local/bin/octo-gateway-firewall
+ExecStartPre=/usr/local/bin/octo-openshell-bridge
 ExecStartPre=/usr/local/bin/octo-openshell-gateway prepare
+Environment=OPENSHELL_GATEWAY_CONFIG=/run/octogee-openshell/driver.toml
 ExecStart=/usr/local/bin/octo-openshell-gateway
 ExecStartPost=/usr/local/bin/octo-openshell-gateway ensure-workspace
 TimeoutStartSec=90
