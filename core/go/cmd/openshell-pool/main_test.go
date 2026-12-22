@@ -152,6 +152,33 @@ func TestPodCertificateReadiness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	root := &x509.Certificate{SerialNumber: big.NewInt(2), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, NotBefore: now.Add(-24 * time.Hour), NotAfter: now.Add(24 * time.Hour)}
+	root.Subject.CommonName = "test root"
+	issue := func(c, parent *x509.Certificate, signer *ecdsa.PrivateKey, k *ecdsa.PrivateKey) *x509.Certificate {
+		t.Helper()
+		der, err := x509.CreateCertificate(rand.Reader, c, parent, &k.PublicKey, signer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return leaf
+	}
+	root = issue(root, root, key, key)
+	roots := x509.NewCertPool()
+	roots.AddCert(root)
+	issuer := *root
+	issuer.Subject.CommonName = "test issuer"
+	issuer.RawSubject = nil
+	issuer.SerialNumber = big.NewInt(3)
+	intermediateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer.SubjectKeyId = nil
+	intermediate := issue(&issuer, root, key, intermediateKey)
 	for _, tc := range []struct {
 		name, host string
 		usage      x509.ExtKeyUsage
@@ -167,20 +194,18 @@ func TestPodCertificateReadiness(t *testing.T) {
 			if tc.host != "" {
 				c.DNSNames = []string{tc.host}
 			}
-			der, err := x509.CreateCertificate(rand.Reader, c, c, &key.PublicKey, key)
-			if err != nil {
-				t.Fatal(err)
+			leaf := issue(c, intermediate, intermediateKey, key)
+			pair := tls.Certificate{Certificate: [][]byte{leaf.Raw}}
+			check := func(at time.Time) error { return validatePair(pair, roots, serviceDNS, x509.ExtKeyUsageServerAuth, at) }
+			if check(now) == nil {
+				t.Fatal("accepted missing intermediate")
 			}
-			leaf, err := x509.ParseCertificate(der)
-			if err != nil {
-				t.Fatal(err)
-			}
-			chain := []*x509.Certificate{leaf}
-			if err := validateServingChain(chain, now); (err == nil) != tc.ok {
+			pair.Certificate = append(pair.Certificate, intermediate.Raw)
+			if err := check(now); (err == nil) != tc.ok {
 				t.Fatal("wrong readiness result", err)
 			}
 			for _, at := range []time.Time{now.Add(-2 * time.Hour), now.Add(2 * time.Hour)} {
-				if validateServingChain(chain, at) == nil {
+				if check(at) == nil {
 					t.Fatal("ready outside serving validity")
 				}
 			}

@@ -14,7 +14,7 @@ class PoolChart < Minitest::Test
     @fixture = {
       'enabled' => true, 'projectId' => 'example-test', 'databasePrivateIP' => '10.89.1.8',
       'image' => "us-central1-docker.pkg.dev/example-test/octogee/pool@sha256:#{'a' * 64}",
-      'databaseSecret' => 'pool-url', 'serverTLSSecret' => 'pool-server', 'clientCASecret' => 'pool-clients',
+      'databaseSecret' => 'pool-url', 'serverTLSSecret' => 'pool-server', 'serverCASecret' => 'pool-roots', 'clientCASecret' => 'pool-clients',
       'clients' => [
         {'role' => 'controller', 'sha256' => 'b' * 64},
         {'role' => 'verifier', 'sha256' => 'c' * 64},
@@ -53,7 +53,7 @@ class PoolChart < Minitest::Test
       clients = fixture['clients'].reject { |p| p['role'] == role }
       render(fixture.merge('clients' => clients), reject: true)
     end
-    %w[projectId databasePrivateIP databaseSecret serverTLSSecret clientCASecret image clients workers routeAuth].each do |k|
+    %w[projectId databasePrivateIP databaseSecret serverTLSSecret serverCASecret clientCASecret image clients workers routeAuth].each do |k|
       render(fixture.reject { |key,_| key == k }, reject: true)
     end
   end
@@ -132,7 +132,7 @@ class PoolChart < Minitest::Test
     assert_equal 65532,pod.dig('securityContext','runAsUser')
     paths = app.fetch('volumeMounts').to_h { |m| [m['mountPath'],m] }
     volumes = pod.fetch('volumes').to_h { |v| [v['name'],v] }
-    {'databaseURLFile'=>'pool-url','clientCA'=>'pool-clients','serverCert'=>'pool-server','serverKey'=>'pool-server'}.each do |key,secret|
+    {'databaseURLFile'=>'pool-url','clientCA'=>'pool-clients','serverCert'=>'pool-server','serverKey'=>'pool-server','serverCA'=>'pool-roots'}.each do |key,secret|
       path = cfg.fetch(key)
       mount = paths.fetch(File.dirname(path))
       assert mount['readOnly']
@@ -148,6 +148,7 @@ class PoolChart < Minitest::Test
       root = c.fetch('ClientTLSDir') + '/openshell'
       mount = paths.fetch("#{root}/gateways/#{c.fetch('Gateway')}/mtls")
       assert mount.fetch('readOnly')
+      assert_equal %w[admin-ca.crt ca.crt tls.crt tls.key], volumes.fetch(mount['name']).dig('secret','items').map { |entry| entry['path'] }.sort
       assert_equal "admin-#{id}",volumes.fetch(mount['name']).dig('secret','secretName')
       assert volumes.fetch(paths.fetch("#{root}/known_hosts")['name']).dig('emptyDir','sizeLimit')
     end

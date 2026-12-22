@@ -5,7 +5,11 @@
 variable "workers" {
   description = "Dedicated TEST worker realms. Pin a reviewed GCE image and a numbered version of a pre-existing, per-worker bootstrap secret. No secret payload enters Terraform."
   type = map(object({
-    provision             = optional(bool, false)
+    provision = optional(bool, false)
+    promotion = optional(object({
+      instance_id       = string
+      bootstrap_version = number
+    }))
     expected_address      = optional(string)
     retained_boot_disk_id = optional(string)
     realm                 = string
@@ -26,6 +30,7 @@ variable "workers" {
         can(regex("^[a-z]([a-z0-9-]{0,18}[a-z0-9])?$", id)) &&
         can(regex("^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$", w.realm)) &&
         (w.provision ? can(cidrnetmask("${w.expected_address}/32")) : w.expected_address == null) &&
+        (w.promotion == null ? true : w.provision && can(regex("^[1-9][0-9]{0,19}$", w.promotion.instance_id)) && w.promotion.bootstrap_version == w.bootstrap_version) &&
         (w.retained_boot_disk_id == null || (w.provision && can(regex("^[1-9][0-9]{0,19}$", w.retained_boot_disk_id)))) &&
         contains(["us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"], w.zone) &&
         can(regex("^octogee-openshell-worker-[a-z0-9][a-z0-9-]{0,36}[a-z0-9]$", w.image_name)) &&
@@ -34,7 +39,7 @@ variable "workers" {
         w.bootstrap_version >= 1 && w.bootstrap_version == floor(w.bootstrap_version) &&
         w.state_gib >= 10 && w.state_gib <= 100 && w.state_gib == floor(w.state_gib)
     ]), false)
-    error_message = "Only existing provisioned disks can have a numeric retained_boot_disk_id. Supply expected_address only for provisioned workers. Use up to four distinct TEST worker realms with canonical IDs, us-central1 zones, pinned worker images, numbered openshell-test-<id>-bootstrap versions and 10–100 GiB state disks."
+    error_message = "Promote only qualified instances at the current bootstrap version. Only existing provisioned disks can have a numeric retained_boot_disk_id. Supply expected_address only for provisioned workers. Use up to four distinct TEST worker realms with canonical IDs, us-central1 zones, pinned worker images, numbered openshell-test-<id>-bootstrap versions and 10–100 GiB state disks."
   }
 }
 
@@ -42,12 +47,14 @@ locals {
   staged_workers = var.enabled ? var.workers : {}
   active_workers = { for id, w in local.staged_workers : id => w if w.provision }
   worker_routes = {
-    # Do not advertise a reservation on a partial apply. Depend on the
-    # actual VM, including the IAM, firewall and boot disk checks upstream.
+    # Promotion follows external qualification of this exact instance and
+    # bootstrap version. Withdrawing it leaves all protected resources intact.
     for id, vm in google_compute_instance.worker : id => {
       address = vm.network_interface[0].network_ip
       realm   = vm.metadata["octogee-worker-realm"]
-    } if try(vm.instance_id != null && vm.instance_id != "", false)
+      } if try(vm.instance_id == local.active_workers[id].promotion.instance_id &&
+      vm.metadata["octogee-bootstrap-version"] == "projects/${local.project_id}/secrets/${local.active_workers[id].bootstrap_secret_id}/versions/${local.active_workers[id].promotion.bootstrap_version}" &&
+    vm.current_status == "RUNNING", false)
   }
   worker_labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" }
   worker_rules = {
@@ -149,6 +156,11 @@ resource "google_compute_address" "worker" {
       error_message = "Reserve addresses first and pin the worker certificate IP SAN in expected_address before provisioning."
     }
   }
+}
+
+output "worker_instance_ids" {
+  description = "Candidates for independent bootstrap qualification, never automatic admission."
+  value       = { for id, vm in google_compute_instance.worker : id => vm.instance_id }
 }
 
 output "worker_addresses" {

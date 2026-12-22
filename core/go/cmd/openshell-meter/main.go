@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	producer "github.com/octogee-ai/octogee-cloud/core/go/openshellproducer"
@@ -76,6 +78,10 @@ func run(path string) error {
 	if err != nil {
 		return err
 	}
+	// Once input is complete, finish any durable append and unwind an
+	// interrupted delivery through the ordinary sender and journal cleanup.
+	shutdown, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	j, err := producer.Open(c.JournalDir, c.WorkerID, c.BootID)
 	if err != nil {
 		return err
@@ -92,7 +98,7 @@ func run(path string) error {
 		return err
 	}
 	defer sender.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(shutdown, time.Minute)
 	defer cancel()
 	n, err := j.Forward(ctx, sender, rows)
 	if err != nil {

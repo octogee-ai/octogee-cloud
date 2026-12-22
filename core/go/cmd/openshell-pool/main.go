@@ -38,6 +38,7 @@ type config struct {
 	Environment     string                   `json:"environment"`
 	Listen          string                   `json:"listen"`
 	ClientCA        string                   `json:"clientCA"`
+	ServerCA        string                   `json:"serverCA,omitempty"`
 	ServerCert      string                   `json:"serverCert"`
 	ServerKey       string                   `json:"serverKey"`
 	DatabaseURLFile string                   `json:"databaseURLFile"`
@@ -161,16 +162,8 @@ func run(ctx context.Context, path string) error {
 	if err != nil {
 		return errors.New("invalid server key pair")
 	}
-	var servingChain []*x509.Certificate
 	if cfg.Listen == podListen {
-		for _, der := range cert.Certificate {
-			c, err := x509.ParseCertificate(der)
-			if err != nil {
-				return errors.New("invalid pod serving chain")
-			}
-			servingChain = append(servingChain, c)
-		}
-		if err := validateServingChain(servingChain, time.Now()); err != nil {
+		if err := cfg.validatePodTLS(cert, time.Now()); err != nil {
 			return err
 		}
 	}
@@ -219,7 +212,7 @@ func run(ctx context.Context, path string) error {
 	}
 
 	return serve(ctx, server, listener, svc.Run, 15*time.Second, probe, func(ctx context.Context) error {
-		if err := validateServingChain(servingChain, time.Now()); err != nil {
+		if err := cfg.validatePodTLS(cert, time.Now()); err != nil {
 			return err
 		}
 		return db.Ping(ctx)

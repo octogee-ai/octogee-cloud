@@ -14,7 +14,7 @@
 {{- if not (semverCompare ">=1.33.0-0" .Capabilities.KubeVersion.Version) -}}
   {{- fail "requires Kubernetes 1.33 or later for native sidecars" -}}
 {{- end -}}
-{{- range $field := list "databasePrivateIP" "image" "workers" "routeAuth" "clients" "databaseSecret" "serverTLSSecret" "clientCASecret" -}}
+{{- range $field := list "databasePrivateIP" "image" "workers" "routeAuth" "clients" "databaseSecret" "serverTLSSecret" "serverCASecret" "clientCASecret" -}}
   {{- if empty (index $.Values $field) -}}{{ fail (printf "missing %s" $field) }}{{- end -}}
 {{- end -}}
 {{- if not (hasPrefix (printf "us-central1-docker.pkg.dev/%s/" .Values.projectId) .Values.image) -}}
@@ -24,8 +24,8 @@
 {{- if ne (len .Values.workers) (len .Values.routeAuth) -}}{{ fail "incomplete route credentials" }}{{- end -}}
 {{- $seenIPs := dict .Values.databasePrivateIP true -}}
 {{- $realms := dict -}}
-{{- $secrets := dict .Values.databaseSecret true .Values.serverTLSSecret true .Values.clientCASecret true -}}
-{{- if ne (len $secrets) 3 -}}{{ fail "provide dedicated database and TLS Secrets" }}{{- end -}}
+{{- $secrets := dict .Values.databaseSecret true .Values.serverTLSSecret true .Values.serverCASecret true .Values.clientCASecret true -}}
+{{- if ne (len $secrets) 4 -}}{{ fail "provide dedicated database and TLS Secrets" }}{{- end -}}
 {{- $routes := dict -}}
 {{- range $id, $worker := .Values.workers -}}
   {{- $a := required "worker needs a matching routeAuth entry" (index $.Values.routeAuth $id) -}}
@@ -64,7 +64,7 @@
 {{- end -}}
 {{- dict
   "environment" "test" "projectId" .Values.projectId "listen" "${POD_IP}:9443" "serverCert" "/etc/pool/server/tls.crt"
-  "serverKey" "/etc/pool/server/tls.key" "clientCA" "/etc/pool/clients/ca.crt"
+  "serverKey" "/etc/pool/server/tls.key" "serverCA" "/etc/pool/serving-roots/ca.crt" "clientCA" "/etc/pool/clients/ca.crt"
   "databaseURLFile" "/etc/pool/database/url" "routes" $routes "clients" .Values.clients
    | mustToJson -}}
 {{- end -}}

@@ -180,6 +180,9 @@ spec:
             - name: server
               mountPath: /etc/pool/server
               readOnly: true
+            - name: serving-roots
+              mountPath: /etc/pool/serving-roots
+              readOnly: true
             - name: clients
               mountPath: /etc/pool/clients
               readOnly: true
@@ -213,6 +216,12 @@ spec:
             items:
               - { key: tls.crt, path: tls.crt }
               - { key: tls.key, path: tls.key }
+        - name: serving-roots
+          secret:
+            secretName: {{ .Values.serverCASecret | quote }}
+            defaultMode: 288
+            items:
+              - { key: ca.crt, path: ca.crt }
         - name: clients
           secret:
             secretName: {{ .Values.clientCASecret | quote }}
@@ -228,6 +237,7 @@ spec:
             defaultMode: 288
             items:
               - { key: ca.crt, path: ca.crt }
+              - { key: admin-ca.crt, path: admin-ca.crt }
               - { key: tls.crt, path: tls.crt }
               - { key: tls.key, path: tls.key }
         {{- end }}

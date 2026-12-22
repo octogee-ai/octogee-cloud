@@ -72,7 +72,9 @@ def image_mount(root):
 
 def stage(root):
     expected = image_mount(root)
-    with ExitStack() as handles:
+    # On failure undo only entries created by this invocation, in reverse
+    # order, while their verified parent descriptors are still open.
+    with ExitStack() as handles, ExitStack() as rollback:
         # All image paths below are recipe constants. Pin every component
         # and never follow an image link, including at the final write.
         dirs = {}
@@ -88,6 +90,7 @@ def stage(root):
             else:
                 base, name = None, root
             flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            created = False
             try:
                 fd = os.open(name, flags, dir_fd=base)
             except FileNotFoundError:
@@ -95,11 +98,15 @@ def stage(root):
                     raise
                 if not create:
                     return None
-                os.mkdir(name, 0o755, dir_fd=base)
+                os.mkdir(name, 0o700, dir_fd=base)
+                rollback.callback(os.rmdir, name, dir_fd=base)
+                created = True
                 fd = os.open(name, flags, dir_fd=base)
             handles.callback(os.close, fd)
             info = os.fstat(fd)
             require(mount_id(fd) == expected and info.st_uid == os.geteuid() and not info.st_mode & 0o022)
+            if created:
+                os.fchmod(fd, 0o755)
             if not path or path in ("usr", "srv", "srv/openshell", "usr/bin", "usr/lib", WORKER) or path.startswith("usr/lib/python3"):
                 require_worker_access(fd)
             dirs[path] = fd
@@ -159,21 +166,41 @@ def stage(root):
         require(existing.isdisjoint(MASKS + FILES[UNITS]))
         require("openshell-worker.service" not in entries(WANTS))
 
+        inputs = {(path, name): Path(__file__).with_name(name).read_bytes()
+                  for path, names in FILES.items() for name in names}
+        require(all(inputs.values()))
         for path in (WORKER, "srv/openshell", WANTS):
             directory(path, create=True)
-        for path, names in FILES.items():
-            for name in names:
-                data = Path(__file__).with_name(name).read_bytes()
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                fd = os.open(name, flags, 0o644, dir_fd=dirs[path])
-                with os.fdopen(fd, "wb") as f:
-                    f.write(data)
+        for (path, name), data in inputs.items():
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            fd = os.open(name, flags, 0o600, dir_fd=dirs[path])
+            rollback.callback(os.unlink, name, dir_fd=dirs[path])
+            try:
+                pending = memoryview(data)
+                while pending:
+                    written = os.write(fd, pending)
+                    require(written > 0)
+                    pending = pending[written:]
+                os.fchmod(fd, 0o644)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+        def link(path, name, target):
+            os.symlink(target, name, dir_fd=dirs[path])
+            rollback.callback(os.unlink, name, dir_fd=dirs[path])
+
         for unit in MASKS:
-            if unit == SSH_ALIAS and alias:
-                require(os.readlink(unit, dir_fd=dirs[UNITS]) == SSH_VENDOR)
-                os.unlink(unit, dir_fd=dirs[UNITS])
-            os.symlink("/dev/null", unit, dir_fd=dirs[UNITS])
-        os.symlink("../openshell-worker.service", "openshell-worker.service", dir_fd=dirs[WANTS])
+            if unit != SSH_ALIAS or not alias:
+                link(UNITS, unit, "/dev/null")
+        link(WANTS, "openshell-worker.service", "../openshell-worker.service")
+        if alias:
+            # The one pre-existing entry stays untouched until the final
+            # atomic replacement. A failed rename leaves the alias intact.
+            link(WORKER, SSH_ALIAS, "/dev/null")
+            require(os.readlink(SSH_ALIAS, dir_fd=dirs[UNITS]) == SSH_VENDOR)
+            os.replace(SSH_ALIAS, SSH_ALIAS, src_dir_fd=dirs[WORKER], dst_dir_fd=dirs[UNITS])
+        rollback.pop_all()
 
 
 if __name__ == "__main__":

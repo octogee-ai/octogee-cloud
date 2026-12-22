@@ -278,3 +278,84 @@ func TestPressureDoesNotOverwriteEvidence(t *testing.T) {
 		t.Fatal("accepted alternate sender")
 	}
 }
+
+func TestInvalidBootIDLeavesNoCheckpoint(t *testing.T) {
+	dir := privateDir(t)
+	if bad, err := Open(dir, "node", "boot\xff"); !errors.Is(err, errInvalid) {
+		if bad != nil {
+			bad.Close()
+		}
+		t.Fatal("invalid UTF-8 boot ID was accepted", err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatal("created a lossy checkpoint", err, entries)
+	}
+	for range 2 {
+		j, err := Open(dir, "node", "boot")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := j.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestReopenInterruptedStagingAndAcknowledgedDuplicate(t *testing.T) {
+	dir := privateDir(t)
+	j, err := Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := []usage.Event{observation(1)}, []usage.Event{observation(2)}
+	if err := j.Append(a); err != nil {
+		t.Fatal(err)
+	}
+	name := dir + "/" + cursor{First: 1}.file()
+	duplicate, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := make(chan int64, 3)
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
+		var rows []usage.Event
+		if err := json.NewDecoder(r.Body).Decode(&rows); err != nil || len(rows) != 1 {
+			t.Error("invalid request")
+			return
+		}
+		sent <- rows[0].Sequence
+		w.WriteHeader(http.StatusNoContent)
+	})
+	if n, err := j.Flush(t.Context(), sender); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	if err := j.Append(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an interrupted write and the last acknowledged unlink lost on crash.
+	if err := os.WriteFile(name, duplicate, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/"+staging, []byte("partial"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	j, err = Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	for _, file := range []string{name, dir + "/" + staging} {
+		if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("orphan not cleaned up", err)
+		}
+	}
+	if n, err := j.Flush(t.Context(), sender); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	if len(sent) != 2 || <-sent != 1 || <-sent != 2 {
+		t.Fatal("lost pending batch or replayed acknowledged one")
+	}
+}

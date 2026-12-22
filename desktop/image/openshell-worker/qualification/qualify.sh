@@ -21,6 +21,10 @@ case "$(uname -sm)" in
     cli_sha=c7a405a031cd2900d04a6489980a01653b6adac003b821dba0d5cc0e46240b5d
     gateway_sha=7bc66d05fce1f374f5d1b3a03b85ffb3feeb89a90c3caec60fed597b7577b6b5 ;;
   'Darwin arm64')
+    if ! python3 -I -c 'import os, sys; sys.exit(not (sys.version_info >= (3, 13) and hasattr(os, "waitid")))'; then
+      echo "Darwin qualification requires Python 3.13 or newer with os.waitid" >&2
+      exit 1
+    fi
     cli=aarch64-apple-darwin
     gateway=$cli
     cli_sha=d0d13a5a7b8e7b6d9d2a51ea626325c5fbb4f061b01b822d45310346c2677041

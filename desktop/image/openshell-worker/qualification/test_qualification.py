@@ -4,6 +4,7 @@ from contextlib import closing
 import errno
 import os
 from pathlib import Path
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -52,7 +53,7 @@ def active_proof(root, port):
 
 
 class Proof(unittest.TestCase):
-    def test_termination_reaps_children_before_next_proof(self):
+    def test_termination_and_group_hangup_reap_active_controllers(self):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -76,6 +77,7 @@ class Proof(unittest.TestCase):
                     str(port),
                 ],
                 cwd=Path(__file__).parent,
+                start_new_session=True,
                 stderr=subprocess.PIPE,
                 text=True,
             )
@@ -98,10 +100,15 @@ class Proof(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             two.wait(timeout=0.25)
         self.assertFalse((second / "gateway.pid").exists())
-        for root, proc in ((first, one), (second, two)):
+        for root, proc, sig in ((first, one, signal.SIGTERM), (second, two, signal.SIGHUP)):
             wait_for(root, proc, "cycle.pid", "gateway.pid")
-            proc.terminate()
-            self.assertNotEqual(proc.wait(timeout=5), 0)
+            if sig == signal.SIGHUP:
+                # Only this disposable proof and gateway share the group.
+                # Its controller has a separate session and needs explicit cleanup.
+                os.killpg(proc.pid, sig)
+            else:
+                proc.terminate()
+            self.assertEqual(proc.wait(timeout=5), 128 + sig)
             self.assertTrue((root / "reaped").exists(), proc.stderr.read())
 
     def test_controller_exit_cannot_leave_a_running_descendant(self):
@@ -126,6 +133,40 @@ class Proof(unittest.TestCase):
             os.close(writer)
             self.fail("a CLI descendant survived the controller")
 
+    def test_darwin_requires_waitid_before_downloads(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name, body in (
+            ("uname", "echo Darwin arm64"),
+            ("curl", 'touch "$SIGNALS/fetched"; exit 77'),
+            (
+                "python3",
+                """exec "$INTERPRETER" -I -c '
+import os, sys
+sys.version_info = (3, 12)
+del os.waitid
+exec(sys.argv[-1])
+' "$@" """,
+            ),
+        ):
+            binary = root / name
+            binary.write_text("#!/bin/sh\n" + body + "\n")
+            binary.chmod(0o700)
+        result = subprocess.run(
+            ["bash", Path(__file__).with_name("qualify.sh").resolve()],
+            env=dict(
+                os.environ,
+                PATH=str(root) + os.pathsep + os.environ["PATH"],
+                SIGNALS=str(root),
+                INTERPRETER=sys.executable,
+            ),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((root / "fetched").exists())
+        self.assertIn("os.waitid", result.stderr)
+
     def test_shell_waits_for_terminated_proof_before_cleanup(self):
         # Run the real shell entry point with local stand-ins for downloads,
         # builds and PostgreSQL. Only the proof needs to observe termination.
@@ -141,7 +182,7 @@ class Proof(unittest.TestCase):
         tool("initdb", "mkdir db; touch db/postmaster.pid")
         tool("psql", 'case "$*" in *fail.sql*) exit 3;; esac')
         tool("pg_ctl", 'case "$*" in *stop*) if test -f reaped; then touch "$SIGNALS/safe"; fi;; esac')
-        tool("python3", 'mkdir -p venv/bin; cp "$SIGNALS/python" venv/bin/')
+        tool("python3", '[ "$1" != -I ] || exit 0; mkdir -p venv/bin; cp "$SIGNALS/python" venv/bin/')
         tool(
             "python",
             """

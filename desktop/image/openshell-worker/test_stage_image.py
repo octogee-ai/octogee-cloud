@@ -26,7 +26,11 @@ class OfflineImage(unittest.TestCase):
         for name, value in (("debian_version", "13.1"), ("passwd", "root:x:0:0::/root:/bin/sh"), ("group", "root:x:0:")):
             (self.root / "etc" / name).write_text(value + "\n")
         python = self.root / "usr/bin/python3.13"
-        python.touch(mode=0o755)
+        python.touch()
+        python.chmod(0o755)
+        for directory in (self.root, *self.root.rglob("*")):
+            if directory.is_dir():
+                directory.chmod(0o755)
         (self.root / "usr/bin/python3").symlink_to(python.name)
 
         # Only the Linux kernel mount inventory is simulated. All file
@@ -48,7 +52,13 @@ class OfflineImage(unittest.TestCase):
 
     def test_stages_only_bootstrap_on_clean_image(self):
         self.wants.rmdir()
-        stage_image.stage(self.root)
+        mask = os.umask(0o077)
+        try:
+            stage_image.stage(self.root)
+        finally:
+            os.umask(mask)
+        for directory in (self.worker, self.wants, self.root / "srv/openshell"):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
         self.assertEqual([p.name for p in self.worker.iterdir()], ["worker.py"])
         for path in (self.worker / "worker.py", self.units / "openshell-worker.service", self.units / "srv-openshell.mount"):
             self.assertTrue(stat.S_ISREG(path.lstat().st_mode))
@@ -166,3 +176,41 @@ class OfflineImage(unittest.TestCase):
         self.assertEqual(vendor.read_text(), "untouched")
         self.assertEqual(os.readlink(alias), "/dev/null")
         self.assertEqual(os.readlink(self.units / "ssh.service"), "/dev/null")
+
+    def test_missing_late_input_never_mutates_image(self):
+        source = self.base / "recipe"
+        source.mkdir()
+        for name in ("worker.py", "srv-openshell.mount"):
+            (source / name).write_bytes(b"sample")
+        with mock.patch.object(stage_image, "__file__", str(source / "stage_image.py")), \
+             mock.patch.object(os, "mkdir", wraps=os.mkdir) as mkdir:
+            self.reject()
+            mkdir.assert_not_called()
+
+    def test_partial_file_write_unwinds_new_tree(self):
+        self.wants.rmdir()
+        self.units.rmdir()
+        self.units.parent.rmdir()
+        write = os.write
+        def partial(fd, data):
+            write(fd, data[:2])
+            raise OSError("disk full during write")
+        with mock.patch.object(os, "write", side_effect=partial) as broken:
+            self.reject()
+            self.assertTrue(broken.called)
+        stage_image.stage(self.root)
+
+    def test_alias_failure_preserves_original_and_unwinds_staging(self):
+        alias = self.units / "sshd.service"
+        vendor = self.root / "usr/lib/systemd/system/ssh.service"
+        vendor.parent.mkdir(parents=True)
+        vendor.write_text("untouched")
+        alias.symlink_to("/usr/lib/systemd/system/ssh.service")
+        original = alias.lstat()
+        with mock.patch.object(os, "replace", side_effect=OSError("cannot replace alias")) as broken:
+            self.reject()
+            self.assertTrue(broken.called)
+        self.assertTrue(os.path.samestat(alias.lstat(), original))
+        self.assertEqual(os.readlink(alias), "/usr/lib/systemd/system/ssh.service")
+        self.assertEqual(vendor.read_text(), "untouched")
+        stage_image.stage(self.root)

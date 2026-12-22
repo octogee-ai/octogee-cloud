@@ -61,6 +61,9 @@ func (s *Sender) send(ctx context.Context, body []byte) error {
 	// cookies, ambient authentication or server-provided log messages.
 	response, err := s.transport.RoundTrip(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return errors.New("TEST meter delivery unconfirmed")
 	}
 	defer response.Body.Close()

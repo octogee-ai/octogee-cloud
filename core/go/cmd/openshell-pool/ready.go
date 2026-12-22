@@ -1,10 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -47,20 +52,79 @@ func checkReady(endpoint string) error {
 
 const serviceDNS = "openshell-pool.octogee-openshell-test.svc"
 
-// Validate the material actually loaded by the pod. The client CA is
-// independent. The last supplied issuer anchors this consistency check,
-// while each client still verifies its own trust root and pin.
-func validateServingChain(chain []*x509.Certificate, now time.Time) error {
-	if len(chain) == 0 || (chain[0].KeyUsage != 0 && chain[0].KeyUsage&x509.KeyUsageDigitalSignature == 0) {
-		return errors.New("missing TLS signing certificate")
+// Trust anchors are operator inputs. Never infer them from the peer chain.
+func trustRoots(path string, now time.Time) (*x509.CertPool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, errors.New("missing trust bundle")
 	}
-	opts := x509.VerifyOptions{DNSName: serviceDNS, CurrentTime: now, Roots: x509.NewCertPool(), Intermediates: x509.NewCertPool(), KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	opts.Roots.AddCert(chain[len(chain)-1])
-	for i := 1; i < len(chain)-1; i++ {
-		opts.Intermediates.AddCert(chain[i])
+	pool := x509.NewCertPool()
+	for len(bytes.TrimSpace(data)) > 0 {
+		block, rest := pem.Decode(data)
+		if block == nil || block.Type != "CERTIFICATE" {
+			return nil, errors.New("invalid CA bundle")
+		}
+		ca, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || !ca.IsCA || (ca.KeyUsage != 0 && ca.KeyUsage&x509.KeyUsageCertSign == 0) {
+			return nil, errors.New("invalid trust anchor")
+		}
+		if !now.Before(ca.NotBefore) && now.Before(ca.NotAfter) {
+			pool.AddCert(ca)
+		}
+		data = rest
 	}
-	if _, err := chain[0].Verify(opts); err != nil {
-		return errors.New("invalid TEST service certificate or issuer")
+	if len(pool.Subjects()) == 0 {
+		return nil, errors.New("no current trust anchor")
+	}
+	return pool, nil
+}
+
+func validatePair(pair tls.Certificate, roots *x509.CertPool, host string, usage x509.ExtKeyUsage, now time.Time) error {
+	invalid := errors.New("invalid TEST certificate chain")
+	if len(pair.Certificate) == 0 || roots == nil {
+		return invalid
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil || leaf.IsCA || (leaf.KeyUsage != 0 && leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0) {
+		return invalid
+	}
+	opts := x509.VerifyOptions{DNSName: host, CurrentTime: now, Roots: roots, Intermediates: x509.NewCertPool(), KeyUsages: []x509.ExtKeyUsage{usage}}
+	for _, der := range pair.Certificate[1:] {
+		ca, err := x509.ParseCertificate(der)
+		if err != nil {
+			return invalid
+		}
+		opts.Intermediates.AddCert(ca)
+	}
+	if _, err := leaf.Verify(opts); err != nil {
+		return invalid
+	}
+	return nil
+}
+
+// Validate the loaded serving identity and the same versioned route files
+// that each CLI invocation will open. Keep probes local to the pod.
+func (c config) validatePodTLS(server tls.Certificate, now time.Time) error {
+	roots, err := trustRoots(c.ServerCA, now)
+	if err != nil || validatePair(server, roots, serviceDNS, x509.ExtKeyUsageServerAuth, now) != nil {
+		return errors.New("invalid pod serving identity")
+	}
+	if _, err := trustRoots(c.ClientCA, now); err != nil {
+		return errors.New("invalid controller client CA")
+	}
+	for _, route := range c.Routes {
+		dir := filepath.Join(route.ClientTLSDir, "openshell", "gateways", route.Gateway, "mtls")
+		if _, err := trustRoots(filepath.Join(dir, "ca.crt"), now); err != nil {
+			return errors.New("invalid worker server CA")
+		}
+		issuers, err := trustRoots(filepath.Join(dir, "admin-ca.crt"), now)
+		if err != nil {
+			return errors.New("invalid worker admin CA")
+		}
+		pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"))
+		if err != nil || validatePair(pair, issuers, "", x509.ExtKeyUsageClientAuth, now) != nil {
+			return errors.New("invalid worker admin identity")
+		}
 	}
 	return nil
 }

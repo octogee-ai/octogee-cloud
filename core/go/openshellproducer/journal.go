@@ -29,9 +29,12 @@ const (
 
 var (
 	workerIDPattern = regexp.MustCompile(`^[a-z]([a-z0-9-]{0,18}[a-z0-9])?$`)
-	errInvalid      = errors.New("invalid TEST meter batch or journal identity")
-	errStorage      = errors.New("TEST meter journal unavailable or inconsistent")
-	ErrFull         = errors.New("TEST meter journal full")
+	// Match the usage journal's visible ASCII IDs. In particular, never
+	// let JSON replace invalid UTF-8 in an irreversible boot binding.
+	bootIDPattern = regexp.MustCompile(`^[!-~]{1,256}$`)
+	errInvalid    = errors.New("invalid TEST meter batch or journal identity")
+	errStorage    = errors.New("TEST meter journal unavailable or inconsistent")
+	ErrFull       = errors.New("TEST meter journal full")
 	// ErrRetryExpired requires reconciliation against the trusted source.
 	ErrRetryExpired = errors.New("TEST meter retry predates retained acknowledgments")
 )
@@ -80,7 +83,7 @@ type Journal struct {
 // Open takes an exclusive non-blocking directory lock. Use a private,
 // persistent Unix filesystem with atomic rename, fsync and flock support.
 func Open(dir, workerID, bootID string) (*Journal, error) {
-	if !workerIDPattern.MatchString(workerID) || bootID == "" || len(bootID) > 256 {
+	if !workerIDPattern.MatchString(workerID) || !bootIDPattern.MatchString(bootID) {
 		return nil, errInvalid
 	}
 	root, err := os.OpenRoot(dir)

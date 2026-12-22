@@ -143,7 +143,7 @@ func TestHandshakeStallDoesNotConsumeOnlyConnection(t *testing.T) {
 	}
 	attempt, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	if n, err := j.Flush(attempt, sender); err == nil || n != 0 {
+	if n, err := j.Flush(attempt, sender); !errors.Is(err, context.DeadlineExceeded) || n != 0 {
 		t.Fatal(n, err)
 	}
 	retry, stop := context.WithTimeout(t.Context(), 7*time.Second)
@@ -487,5 +487,38 @@ func TestSingleAckCheckpointMigration(t *testing.T) {
 		if err := reopened.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestCanceledRoundTripPreservesPendingEvidence(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var requests atomic.Int64
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			var rows []usage.Event
+			if err := json.NewDecoder(r.Body).Decode(&rows); err != nil {
+				t.Error(err)
+			}
+			cancel()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+				t.Error("cancellation did not release HTTP connection")
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	j, err := Open(privateDir(t), "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if n, err := j.Forward(ctx, sender, []usage.Event{observation(1)}); n != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatal(n, err)
+	}
+	if n, err := j.Flush(t.Context(), sender); n != 1 || err != nil || requests.Load() != 2 {
+		t.Fatal(n, err, requests.Load())
 	}
 }

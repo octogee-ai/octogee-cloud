@@ -39,7 +39,7 @@ def proof_guard():
         if interrupted is not None:
             raise SystemExit(128 + interrupted)
 
-    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
+    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     try:
         # Serialize both gateway stages, including the restart gap. No listen,
         # address reuse, filesystem race or persistent lock after owner exit.

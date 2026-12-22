@@ -5,21 +5,39 @@ set -euo pipefail
 image=${1:?expected local image}
 fixture=${2:?expected rendered pool.json}
 work=$(mktemp -d)
-name="openshell-fixture-${work##*/}"
+name="openshell-fixture-$(cat /proc/sys/kernel/random/uuid)"
+# Register the generated names before creation. A signal can interrupt
+# command substitution after Docker has committed the new resource.
+owner=$(cat /proc/sys/kernel/random/uuid)
 container_id=
 network_id=
 # shellcheck disable=SC2329 # Called by the EXIT trap
 cleanup() {
-  if [[ -n "$container_id" ]]; then
+  # A name is only a lookup hint. Require our independent ownership
+  # label and remove by immutable ID even on the interrupted path.
+  if [[ -z "$container_id" ]]; then
+    container_id=$(docker container inspect --format '{{.Id}} {{index .Config.Labels "fixture-owner"}}' "$name" 2>/dev/null || true)
+    [[ "$container_id" == *" $owner" ]] || container_id=
+    container_id=${container_id%% *}
+  fi
+  if [[ -z "$network_id" ]]; then
+    network_id=$(docker network inspect --format '{{.Id}} {{index .Labels "fixture-owner"}}' "$name" 2>/dev/null || true)
+    [[ "$network_id" == *" $owner" ]] || network_id=
+    network_id=${network_id%% *}
+  fi
+  if [[ "$container_id" =~ ^[a-f0-9]{64}$ ]]; then
     docker rm -f "$container_id" >/dev/null 2>&1 || true
   fi
-  if [[ -n "$network_id" ]]; then
+  if [[ "$network_id" =~ ^[a-f0-9]{64}$ ]]; then
     docker network rm "$network_id" >/dev/null 2>&1 || true
   fi
   pg_ctl -D "$work/db" -m immediate stop >/dev/null || true
   rm -rf -- "$work"
 }
 trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 mkdir -p "$work"/{socket,pool/{config,clients,server,database}}
 initdb -D "$work/db" -A trust --no-locale -E UTF8 >/dev/null
 pg_ctl -D "$work/db" -o "-k $work/socket -h '' -p 5432" -l "$work/log" -w start
@@ -37,24 +55,59 @@ psql -X -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql
   go test -race -count=1 ./openshellproducer ./cmd/openshell-meter
 )
 cp "$fixture" "$work/pool/config/pool.json"
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
-  -addext 'subjectAltName=DNS:openshell-pool.octogee-openshell-test.svc' -addext 'extendedKeyUsage=serverAuth' \
-  -subj /CN=fixture -keyout "$work/pool/server/tls.key" -out "$work/pool/server/tls.crt"
-cp "$work/pool/server/tls.crt" "$work/pool/clients/ca.crt"
+mkdir -p "$work/pool/serving-roots"
+create_root() {
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+    -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign \
+    -subj "/CN=$1" -keyout "$work/$1.key" -out "$work/$1.crt"
+}
+issue_pair() {
+  local dir=$1 issuer=$2 subject=$3 usage=$4
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -subj "/CN=$subject" -keyout "$dir/tls.key" -out "$work/leaf.csr"
+  printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=%s\nsubjectAltName=DNS:%s\n' "$usage" "$subject" > "$work/extensions"
+  openssl x509 -req -days 1 -CA "$work/$issuer.crt" -CAkey "$work/$issuer.key" -CAcreateserial \
+    -in "$work/leaf.csr" -extfile "$work/extensions" -out "$dir/tls.crt"
+}
+create_root serving
+create_root clients
+cp "$work/serving.crt" "$work/pool/serving-roots/ca.crt"
+cp "$work/clients.crt" "$work/pool/clients/ca.crt"
+issue_pair "$work/pool/server" serving openshell-pool.octogee-openshell-test.svc serverAuth
+for id in east west; do
+  route="$work/routes/$id/openshell/gateways/openshell/mtls"
+  mkdir -p "$route"
+  create_root "$id-server"
+  create_root "$id-admin"
+  cp "$work/$id-server.crt" "$route/ca.crt"
+  cp "$work/$id-admin.crt" "$route/admin-ca.crt"
+  issue_pair "$route" "$id-admin" "cleaner-$id" clientAuth
+done
 socket=/cloudsql/example-test:us-central1:octogee-platform-test
 echo "postgresql://openshell_pool_app@/openshell_pool_test?host=$socket&sslmode=disable" > "$work/pool/database/url"
-chmod -R a+rX "$work/pool"
-created_network=$(docker network create --internal --subnet 10.255.240.0/28 "$name")
+chmod -R a+rX "$work/pool" "$work/routes"
+admin_key="$work/routes/east/openshell/gateways/openshell/mtls/tls.key"
+cp "$admin_key" "$work/correct.key"
+cp "$work/pool/server/tls.key" "$admin_key"
+created_network=$(docker network create --label "fixture-owner=$owner" --internal --subnet 10.255.240.0/28 "$name")
 [[ "$created_network" =~ ^[a-f0-9]{64}$ ]]
 network_id=$created_network
 ip=10.255.240.2
-created_container=$(docker create --pull=never --name "$name" --network "$network_id" --ip "$ip" \
+created_container=$(docker create --label "fixture-owner=$owner" --pull=never --name "$name" --network "$network_id" --ip "$ip" \
   --cap-drop=ALL --read-only --security-opt=no-new-privileges -e POD_IP="$ip" \
   --mount "type=bind,src=$work/socket,dst=$socket,readonly" \
   --mount "type=bind,src=$work/pool,dst=/etc/pool,readonly" \
+  --mount "type=bind,src=$work/routes,dst=/var/run/openshell,readonly" \
   "$image" /etc/pool/config/pool.json)
 [[ "$created_container" =~ ^[a-f0-9]{64}$ ]]
 container_id=$created_container
+docker start "$container_id"
+if [[ $(timeout 20 docker wait "$container_id") != 1 ]] ||
+    ! docker logs "$container_id" 2>&1 | grep -F 'invalid worker admin identity' >/dev/null; then
+  echo 'Startup did not reject a mismatched admin key' >&2
+  exit 1
+fi
+cp "$work/correct.key" "$admin_key"
 docker start "$container_id"
 for _ in {1..30}; do
   if docker exec "$container_id" /usr/local/bin/openshell-pool ready; then

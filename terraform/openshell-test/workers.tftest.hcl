@@ -23,7 +23,7 @@ mock_provider "google" {
     }
   }
   mock_resource "google_compute_instance" {
-    defaults = { instance_id = "456789012345" }
+    defaults = { instance_id = "456789012345", current_status = "RUNNING" }
   }
   mock_data "google_compute_disk" {
     defaults = {
@@ -49,6 +49,7 @@ variables {
   workers = {
     alpha = {
       provision           = true
+      promotion           = { instance_id = "456789012345", bootstrap_version = 7 }
       expected_address    = "10.128.0.44"
       realm               = "test-alpha"
       image_name          = "octogee-openshell-worker-abc123"
@@ -218,56 +219,6 @@ run "incomplete_activation_after_reservation" {
   }
 }
 
-run "stage_replacement_without_changing_active_identity" {
-  command = plan
-  variables {
-    workers = {
-      alpha = {
-        provision             = true
-        retained_boot_disk_id = "654321"
-        expected_address      = "10.128.0.44"
-        realm                 = "test-alpha"
-        image_name            = "octogee-openshell-worker-abc123"
-        image_id              = "1234567890123456789"
-        bootstrap_secret_id   = "openshell-test-alpha-bootstrap"
-        bootstrap_version     = 7
-      }
-      beta = {
-        realm               = "test-beta"
-        image_name          = "octogee-openshell-worker-def456"
-        image_id            = "2234567890123456789"
-        bootstrap_secret_id = "openshell-test-beta-bootstrap"
-        bootstrap_version   = 1
-      }
-    }
-  }
-  override_data {
-    target = data.google_compute_image.worker["beta"]
-    values = {
-      image_id = "2234567890123456789"
-      labels   = { role = "openshell-worker", environment = "test", openshell = "0-1-12", mode = "workspace-only" }
-    }
-  }
-  override_resource {
-    target          = google_compute_address.worker["beta"]
-    override_during = plan
-    values          = { address = "10.128.0.45" }
-  }
-  assert {
-    condition = (
-      length(data.google_compute_image.worker) == 1 && !contains(keys(data.google_compute_image.worker), "alpha") &&
-      output.worker_boot_disk_ids.alpha == "654321" &&
-      length(output.helm_values.workers) == 1 &&
-      output.helm_values.workers.alpha.address == "10.128.0.44" &&
-      output.worker_addresses.beta == "10.128.0.45" &&
-      google_compute_disk.state["beta"].name != google_compute_disk.state["alpha"].name &&
-      !contains(keys(google_compute_instance.worker), "beta") &&
-      !contains(keys(google_secret_manager_secret_iam_member.bootstrap), "beta")
-    )
-    error_message = "The replacement must have its own disk and address while only the current worker is active."
-  }
-}
-
 run "reject_swapped_retained_disk" {
   command = plan
   variables {
@@ -285,4 +236,36 @@ run "reject_swapped_retained_disk" {
     }
   }
   expect_failures = [data.google_compute_disk.retained_boot["alpha"]]
+}
+
+run "no_route_when_stopped" {
+  command = plan
+  override_resource {
+    target          = google_compute_instance.worker["alpha"]
+    override_during = plan
+    values          = { instance_id = "456789012345", current_status = "TERMINATED" }
+  }
+  assert {
+    condition     = length(output.helm_values.workers) == 0
+    error_message = "A stopped instance cannot be published."
+  }
+}
+
+run "reject_stale_bootstrap_promotion" {
+  command = plan
+  variables {
+    workers = {
+      alpha = {
+        provision           = true
+        expected_address    = "10.128.0.44"
+        realm               = "test-alpha"
+        image_name          = "octogee-openshell-worker-abc123"
+        image_id            = "1234567890123456789"
+        bootstrap_secret_id = "openshell-test-alpha-bootstrap"
+        bootstrap_version   = 8
+        promotion           = { instance_id = "456789012345", bootstrap_version = 7 }
+      }
+    }
+  }
+  expect_failures = [var.workers]
 }

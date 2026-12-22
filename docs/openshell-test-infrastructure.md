@@ -47,6 +47,9 @@ workers = {
 5. Verify that bootstrap checks the worker ID, realm, workspace-only mode, state identity on `/dev/disk/by-id/google-openshell-state`, credential version, trust roots and IP SAN before listening. Missing identity, wrong disk, wrong realm or missing secrets must prevent startup. Require bounded IAM retries and restricted VIP resolution in the image. Bind TCP 17670 only to the reserved IP with mTLS. Independently verify the permanent memberless marker and admin identity. Keep the marker ID as a trusted external input. Test reboot, state persistence and rotation. Changing a metadata pointer alone does not prove a reload.
 6. For that same map entry set `provision = true` and `expected_address` to the reserved IP string. Review the VM, identity, disks and firewall changes before activation. The worker admits the pod range, so mTLS remains essential. Verify the endpoint, marker and negative access tests after boot and before admitting any placements.
 
+7. Keep `promotion` absent while provisioning. Read `terraform -chdir=terraform/openshell-test output -json worker_instance_ids`, check the live instance ID, and independently qualify the running worker against the exact bootstrap version. After successful qualification, set the worker’s `promotion = { instance_id = "456789012345", bootstrap_version = 7 }` using those verified values. Recheck after reboot or rotation. The route output checks the running instance and version at refresh time. It cannot prove live endpoint health.
+8. For a planned withdrawal, drain and verify while the route remains accessible, retire the identity, then remove only its `promotion` and matching chart credentials and client pins. Leave `provision = true`. Re-render and review the chart before applying. A stopped VM can drop out of discovery on refresh, so preserve the prior configuration until all outstanding placements have been reconciled. If the last route is withdrawn, stop admissions and the controller after verified retirement. Protected resources still consume quota.
+
 ## Worker image upgrades
 
 Every change of image name or numeric image ID requires a new worker ID and a new realm. Terraform protects the original identity, VM and disks from replacement. Leave the old entry in the map. Plan one spare slot within the four-worker limit. If all four are occupied, drain, verify and decommission one under a separate approved plan before adding its replacement.
@@ -73,7 +76,7 @@ helm template openshell-pool charts/openshell-pool -n octogee-openshell-test \
   --kube-version 1.36.6 -f "$PRIVATE_DIR/endpoints.json" -f "$PRIVATE_DIR/operator.yaml"
 ```
 
-Check admission and any injected containers against the intended cluster before release. Verify proxy connectivity, pod isolation, TLS rejection with wrong identities and an empty workspace lifecycle including independent cleanup proof. Readiness confirms initialization and database connectivity only. A successful renewal checks the empty workspace and grant at that moment only. Drain unhealthy workers and stop renewals if inventory evidence is stale.
+Check admission and any injected containers against the intended cluster before release. Verify proxy connectivity, pod isolation, TLS rejection with wrong identities and an empty workspace lifecycle including independent cleanup proof. Readiness checks the serving chain against separate configured roots, worker credential files and database connectivity. Independently verify remote worker trust, admin subjects and marker visibility. A successful renewal checks the empty workspace and grant at that moment only. Drain unhealthy workers and stop renewals if inventory evidence is stale.
 
 ## Metering and recovery
 
