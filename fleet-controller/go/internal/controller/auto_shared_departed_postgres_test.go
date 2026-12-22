@@ -344,6 +344,40 @@ func TestPostgresSharedMoveWithRecreatedProject(t *testing.T) {
 	})
 }
 
+func TestPostgresSharedMoveRefusesNewAgentsUntilItEnds(t *testing.T) {
+	f := newAutoSharedFixture(t, "quiescing")
+	p := &sharedPairFake{source: []string{f.agent}, jobs: []any{}, scratch: []any{}}
+	p.attach(t, f)
+	f.addWorkspace(t)
+	const agent = "octogee-resil-proj-tide-coach"
+	add := func() []error {
+		return []error{
+			f.db.Workspaces.ReserveProject(t.Context(), map[string]any{"workspaceSlug": f.slug, "projectSlug": "tide", "ownerUid": f.uid, "ownerActive": true}),
+			f.db.Users.RegisterAgents(t.Context(), f.uid, []string{agent}),
+		}
+	}
+	cutOver := 0
+	for f.mustOp(t).Status == "running" {
+		if f.mustUser(t).Fences.Migration == nil {
+			cutOver++
+		}
+		for _, err := range add() {
+			if !errors.Is(err, platformstate.ErrUserMoving) {
+				t.Fatalf("in phase %v: got %v; want %v", f.mustOp(t).Output["phase"], err, platformstate.ErrUserMoving)
+			}
+		}
+		if err := f.d.durableRebuildStep(t.Context(), f.mustOp(t)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if op := f.mustOp(t); op.Status != "succeeded" || cutOver == 0 {
+		t.Fatalf("status=%s phases after cutover=%d", op.Status, cutOver)
+	}
+	if err := errors.Join(add()...); err != nil {
+		t.Fatalf("refused after the move ended: %v", err)
+	}
+}
+
 func TestPostgresSharedMoveRefusesOversizedExport(t *testing.T) {
 	f := newAutoSharedFixture(t, "quiescing")
 	p := &sharedPairFake{source: append([]string{f.agent}, projectCoaches(f.slug, maxSharedAgents+1)...), jobs: []any{}, scratch: []any{}}

@@ -959,6 +959,11 @@ func (r *UsersRepo) AddAgents(ctx context.Context, uid string, agentIDs []string
 // projects and agents must not change until it settles.
 var ErrUserMoving = errors.New("user is moving between gateways")
 
+// A move clears its fence at cutover, but compares the user's agents until its
+// operation ends.
+const userMoving = `(u.migration_marker IS NOT NULL OR EXISTS (
+	SELECT 1 FROM $schema.operations o WHERE o.kind = 'migrate-user' AND o.status = 'running' AND o.input_uid = u.uid))`
+
 // refuseWhile locks the user row, so a move cannot start before the caller
 // commits, and returns ErrUserMoving if moving is true for the locked row.
 // Callers may update the row later; a shared lock would let two of them
@@ -976,7 +981,7 @@ func refuseWhile(ctx context.Context, session Session, moving string, args ...an
 }
 
 func refuseWhileMoving(ctx context.Context, session Session, uid string) error {
-	return refuseWhile(ctx, session, "u.migration_marker IS NOT NULL", uid)
+	return refuseWhile(ctx, session, userMoving, uid)
 }
 
 // RefuseWhileMoving returns ErrUserMoving while a move holds the user. In a
@@ -992,7 +997,7 @@ func (r *UsersRepo) RegisterAgents(ctx context.Context, uid string, agentIDs []s
 	return r.session.Atomically(ctx, "builders.records.registerAgents", func(session Session) error {
 		if err := refuseWhile(
 			ctx, session,
-			`u.migration_marker IS NOT NULL AND EXISTS (
+			userMoving+` AND EXISTS (
 			   SELECT 1 FROM unnest($2::text[]) AS agent (id)
 			   WHERE NOT EXISTS (SELECT 1 FROM $schema.user_agents a WHERE a.uid = u.uid AND a.agent_id = agent.id))`,
 			uid, agentIDs,
