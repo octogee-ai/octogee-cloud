@@ -461,6 +461,10 @@ func TestIsolatedDashboardWritesFollowTheClaimedOwnersAssignment(t *testing.T) {
 	if reply := call("quiescing", "chat.send"); !strings.Contains(reply, "workspace-not-serving") {
 		t.Fatalf("write while quiescing: %s", reply)
 	}
+	pushRoster([]rollroster.RosterEntry{{UID: "someone-else", State: rollroster.StateServing, Epoch: 3}})
+	if reply := call("released", "chat.send"); !strings.Contains(reply, "workspace-not-serving") {
+		t.Fatalf("write after the owner's assignment left this gateway: %s", reply)
+	}
 }
 
 func TestEdgeMetricCardinality(t *testing.T) {
