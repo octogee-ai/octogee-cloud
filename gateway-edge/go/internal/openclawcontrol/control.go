@@ -1781,14 +1781,15 @@ func (s *Surface) BridgeMobileDesktop(browser *ws.Conn, sess Session, upstreamPa
 }
 
 type pendingControlRPC struct {
-	projecting    bool
-	category      RpcCategory
-	method        string
-	internal      bool
-	proposed      map[string]any
-	leaseRelease  func()
-	mutationLease *MutationLease
-	timer         *time.Timer
+	history          *dashboardHistoryRequest
+	cancelProjection context.CancelFunc
+	category         RpcCategory
+	method           string
+	internal         bool
+	proposed         map[string]any
+	leaseRelease     func()
+	mutationLease    *MutationLease
+	timer            *time.Timer
 }
 
 func rpcDeadlineFor(cat RpcCategory, method string, override time.Duration) time.Duration {
@@ -1992,7 +1993,12 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 
 	var wg sync.WaitGroup
 	wg.Add(2)
-	var refreshing bool
+	var refreshing, restoring bool
+	var history dashboardHistory
+	dashboardBroker, _ := s.opts.Broker.(*HTTPBroker)
+	if !perUser || mobile != nil || dashboardBroker != nil && !dashboardMMOrigin.MatchString(strings.TrimSpace(dashboardBroker.getenv("MM_INTERNAL_URL"))) {
+		dashboardBroker = nil
+	}
 
 	go func() {
 		defer wg.Done()
@@ -2060,35 +2066,57 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 					continue
 				}
 				req = pending[id]
-				if req != nil && req.projecting {
+				if req != nil && req.cancelProjection != nil {
 					mu.Unlock()
 					continue
 				}
-				// Keep the native reader and the RPC deadline live while looking
-				// up labels. Only one page per socket may trigger enrichment.
-				if b, ok := s.opts.Broker.(*HTTPBroker); ok && mobile == nil && perUser && !refreshing && req != nil && req.method == "sessions.list" {
-					if rows := dashboardChannelRows(frame); len(rows) > 0 {
-						req.projecting = true
-						refreshing = true
-						mu.Unlock()
-						wg.Go(func() {
-							b.refreshDashboardRows(ctx, sess, rows)
-							mu.Lock()
-							refreshing = false
-							if pending[id] != req {
-								mu.Unlock()
-								return
-							}
-							delete(pending, id)
-							mu.Unlock()
-							req.timer.Stop()
-							req.leaseRelease()
-							if err := browser.WriteText(SanitizeServerFrame(frame, []string{gwToken})); err != nil {
-								closeBoth("browser-closed")
-							}
-						})
-						continue
+				// Leave the native reader and RPC deadline live during optional
+				// enrichment. At most one transcript and one discovery lookup per socket.
+				var project func(context.Context)
+				if dashboardBroker != nil && req != nil && frame["ok"] == true {
+					switch {
+					case req.history != nil && req.history.older:
+						if restoring {
+							frame = historyFailure(id)
+						} else {
+							project = func(ctx context.Context) { frame = history.restore(ctx, dashboardBroker, sess, req.history, frame) }
+						}
+					case req.history != nil:
+						payload, _ := frame["payload"].(map[string]any)
+						history.attach(req.history, payload)
+					case req.method == "sessions.list" && !refreshing:
+						if rows := dashboardChannelRows(frame); len(rows) > 0 {
+							project = func(ctx context.Context) { dashboardBroker.refreshDashboardRows(ctx, sess, rows) }
+						}
 					}
+				}
+				if project != nil {
+					projectCtx, cancelProjection := context.WithCancel(ctx)
+					req.cancelProjection = cancelProjection
+					busy := &refreshing
+					if req.history != nil {
+						busy = &restoring
+					}
+					*busy = true
+					mu.Unlock()
+					wg.Go(func() {
+						project(projectCtx)
+						cancelProjection()
+						mu.Lock()
+						*busy = false
+						if pending[id] != req {
+							mu.Unlock()
+							return
+						}
+						delete(pending, id)
+						mu.Unlock()
+						req.timer.Stop()
+						req.leaseRelease()
+						if err := browser.WriteText(SanitizeServerFrame(frame, []string{gwToken})); err != nil {
+							closeBoth("browser-closed")
+						}
+					})
+					continue
 				}
 				if req != nil {
 					delete(pending, id)
@@ -2333,6 +2361,15 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				leaseRelease:  leaseRel,
 				mutationLease: mutLease,
 			}
+			if dashboardBroker != nil {
+				var allowed bool
+				pr.history, allowed = history.prepare(method, dec.Outbound)
+				if !allowed {
+					leaseRel()
+					_ = browser.WriteText(PolicyErrorJSON(id, "invalid-history-cursor"))
+					continue
+				}
+			}
 			pr.timer = time.AfterFunc(deadline, func() {
 				mu.Lock()
 				cur := pending[id]
@@ -2341,7 +2378,11 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 					return
 				}
 				delete(pending, id)
-				if !pr.projecting {
+				if pr.cancelProjection != nil {
+					// A native reply already arrived. Cancel any local follow-up
+					// and allow the browser to reuse this request ID.
+					pr.cancelProjection()
+				} else {
 					timedOut[id] = pr.mutationLease
 				}
 				mu.Unlock()

@@ -1,0 +1,266 @@
+package openclawcontrol
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Each socket holds opaque, short-lived continuations. No user-controlled
+// session id, timestamp or post id is trusted as the transcript boundary.
+const dashboardCursorPrefix = "mattermost-history:v2:"
+
+type dashboardCursor struct {
+	key, sessionID, postID, seam string
+	before                       int64
+	expires                      time.Time
+}
+type dashboardHistory struct {
+	mu      sync.Mutex
+	order   []string
+	cursors map[string]dashboardCursor
+}
+
+func (h *dashboardHistory) remember(c dashboardCursor) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cursors == nil {
+		h.cursors = map[string]dashboardCursor{}
+	}
+	if len(h.order) >= 64 {
+		delete(h.cursors, h.order[0])
+		h.order = h.order[1:]
+	}
+	c.expires = time.Now().Add(10 * time.Minute)
+	id := dashboardCursorPrefix + newUUID()
+	h.cursors[id] = c
+	h.order = append(h.order, id)
+	return id
+}
+
+type dashboardHistoryRequest struct {
+	dashboardCursor
+	subscription, older bool
+	limit, maxBytes     int
+	route               dashboardChannelRow
+}
+
+func historyInt(v any, min, max, fallback int) int {
+	if v == nil {
+		return fallback
+	}
+	n, ok := v.(float64)
+	if !ok || n != math.Trunc(n) || n < float64(min) || n > float64(max) {
+		return -1
+	}
+	return int(n)
+}
+
+func (h *dashboardHistory) prepare(method string, frame map[string]any) (*dashboardHistoryRequest, bool) {
+	if method != "chat.history" && method != "chat.startup" && method != "sessions.messages.subscribe" {
+		return nil, true
+	}
+	params, _ := frame["params"].(map[string]any)
+	key, _ := params["sessionKey"].(string)
+	sub := method == "sessions.messages.subscribe"
+	if sub {
+		if _, ok := params["initialHistory"].(map[string]any); !ok {
+			return nil, true
+		}
+		key, _ = params["key"].(string)
+	}
+	token, _ := params["cursor"].(string)
+	older := strings.HasPrefix(token, "mattermost-history:")
+	route, ok := dashboardRoute(key)
+	if !ok || len(key) > 512 {
+		return nil, !older
+	}
+	req := &dashboardHistoryRequest{route: route, subscription: sub, older: older}
+	req.key = key
+	if !older {
+		return req, true
+	}
+	h.mu.Lock()
+	cursor, exists := h.cursors[token]
+	h.mu.Unlock()
+	if method != "chat.history" || !exists || cursor.key != key || !cursor.expires.After(time.Now()) {
+		return nil, false
+	}
+	for k := range params {
+		switch k {
+		case "cursor", "sessionKey", "limit", "maxBytes", "agentId":
+		case "toolResultMaxChars":
+			if historyInt(params[k], 1, 500_000, -1) < 1 {
+				return nil, false
+			}
+		default:
+			return nil, false
+		}
+	}
+	if agent, ok := params["agentId"]; ok && agent != route.agent {
+		return nil, false
+	}
+	req.dashboardCursor = cursor
+	req.limit = historyInt(params["limit"], 1, 1000, 800)
+	req.maxBytes = historyInt(params["maxBytes"], 1, 1<<53-1, 8<<20)
+	if req.limit < 1 || req.maxBytes < 1 {
+		return nil, false
+	}
+	// Require a fresh successful native read under this same subject before
+	// evaluating the platform grant. An edge cursor never goes to OpenClaw.
+	frame["params"] = map[string]any{"sessionKey": key, "limit": 1}
+	return req, true
+}
+
+func nativeHistoryID(payload map[string]any) string {
+	info, _ := payload["sessionInfo"].(map[string]any)
+	id, _ := info["sessionId"].(string)
+	if id == "" {
+		id, _ = payload["sessionId"].(string)
+	}
+	return id
+}
+
+func (h *dashboardHistory) attach(req *dashboardHistoryRequest, payload map[string]any) {
+	if req.subscription {
+		initial, _ := payload["initialHistory"].(map[string]any)
+		if initial["ok"] != true {
+			return
+		}
+		payload, _ = initial["payload"].(map[string]any)
+	}
+	messages, ok := payload["messages"].([]any)
+	if !ok || payload["kind"] != nil || payload["hasMore"] == true || payload["olderCursor"] != nil && payload["olderCursor"] != "" {
+		return
+	}
+	if k, ok := payload["sessionKey"]; ok && k != req.key {
+		return
+	}
+	c := dashboardCursor{key: req.key, sessionID: nativeHistoryID(payload), before: time.Now().UnixMilli()}
+	if len(c.sessionID) > 1024 {
+		return
+	}
+	if len(messages) > 0 {
+		c.before = math.MaxInt64
+		for _, raw := range messages {
+			msg, _ := raw.(map[string]any)
+			if ts := historyInt(msg["timestamp"], 0, 1<<53-1, -1); ts >= 0 {
+				c.before = min(c.before, int64(ts))
+			}
+			if c.seam == "" && msg["role"] == "user" {
+				meta, _ := msg["__openclaw"].(map[string]any)
+				if key, _ := meta["idempotencyKey"].(string); len(key) == len("channel-user:v1:")+64 && strings.HasPrefix(key, "channel-user:v1:") {
+					c.seam = key
+				}
+			}
+		}
+		if c.before == math.MaxInt64 {
+			return
+		}
+	}
+	payload["hasMore"] = true
+	payload["olderCursor"] = h.remember(c)
+	delete(payload, "completeSnapshot")
+}
+
+func historyFailure(id any) map[string]any {
+	return map[string]any{"type": "res", "id": id, "ok": false, "error": map[string]any{"code": "UNAVAILABLE", "message": "Earlier channel history is unavailable"}}
+}
+
+func (h *dashboardHistory) restore(ctx context.Context, b *HTTPBroker, s Session, r *dashboardHistoryRequest, frame map[string]any) map[string]any {
+	id := frame["id"]
+	native, _ := frame["payload"].(map[string]any)
+	if _, ok := native["messages"].([]any); !ok || native["kind"] != nil || nativeHistoryID(native) != r.sessionID {
+		return historyFailure(id)
+	}
+	if k, ok := native["sessionKey"]; ok && k != r.key {
+		return historyFailure(id)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	client, base := b.dashboardClient()
+	if client == nil {
+		return historyFailure(id)
+	}
+	access, ok := b.authorizeDashboardChannel(ctx, client, base, s, r.route)
+	if !ok {
+		return historyFailure(id)
+	}
+	messages, err := access.readEarlier(ctx, client, base, r)
+	if err != nil || ctx.Err() != nil {
+		return historyFailure(id)
+	}
+	count := len(messages)
+	from := max(0, count-r.limit)
+	if err := b.labelDashboardAuthors(ctx, s, r.route.channel, messages[from:]); err != nil || ctx.Err() != nil {
+		return historyFailure(id)
+	}
+	size := 1
+	for i := count - 1; i >= from; i-- {
+		raw, err := json.Marshal(messages[i])
+		if err != nil {
+			return historyFailure(id)
+		}
+		size += len(raw) + 1
+		if size > r.maxBytes && i < count-1 {
+			from = i + 1
+			break
+		}
+	}
+	payload := map[string]any{"sessionKey": r.key, "messages": messages[from:], "hasMore": from > 0}
+	if r.sessionID != "" {
+		payload["sessionId"] = r.sessionID
+	}
+	if from > 0 {
+		msg := messages[from]
+		payload["olderCursor"] = h.remember(dashboardCursor{key: r.key, sessionID: r.sessionID, before: msg.Timestamp, postID: msg.Metadata.ID, seam: r.seam})
+	}
+	return map[string]any{"id": id, "type": "res", "ok": true, "payload": payload}
+}
+
+var dashboardUsername = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+
+// Treat post display names and client-supplied metadata as untrusted. Use the
+// broker's verified author, retaining no profile ID, avatar or user credentials.
+func (b *HTTPBroker) labelDashboardAuthors(ctx context.Context, s Session, channel string, messages []dashboardMessage) error {
+	names := map[string]string{}
+	for i := len(messages) - 1; i >= 0; i-- {
+		msg := &messages[i]
+		if msg.Role != "user" {
+			continue
+		}
+		name, ok := names[msg.author]
+		if !ok {
+			if len(names) >= 16 {
+				continue
+			}
+			resp, err := b.post(ctx, "/internal/openclaw-control/profile", map[string]any{
+				"gatewayId": s.GatewayID, "revisionId": s.RevisionID, "sessionId": s.SessionID,
+				"channelId": channel, "postId": msg.Metadata.ID,
+			})
+			if err != nil {
+				return errDashboardPosts
+			}
+			if resp.StatusCode == 204 {
+				resp.Body.Close()
+				name = "Mattermost user"
+			} else {
+				var profile struct {
+					Author struct{ Username, MattermostUserID string }
+				}
+				if !readDashboardJSON(resp, &profile) || profile.Author.MattermostUserID != msg.author ||
+					!dashboardUsername.MatchString(profile.Author.Username) || len(profile.Author.Username) > 128 {
+					return errDashboardPosts
+				}
+				name = profile.Author.Username
+			}
+			names[msg.author] = name
+		}
+		msg.Metadata.SenderName = name
+	}
+	return nil
+}
