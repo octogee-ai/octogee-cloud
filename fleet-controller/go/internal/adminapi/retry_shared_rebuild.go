@@ -98,10 +98,11 @@ func rollbackSchedule(op platformstate.OperationRecord, t *platformstate.Schedul
 	at, failed := rollbackNumber(saved["savedAt"]), retryStep(steps, "preflight-target", "failed")
 	if saved["targetPreflight"] != nil {
 		preflight, target := rebuildMap(saved["targetPreflight"]), rebuildMap(i["plannedSharedRestore"])
-		if preflight["targetPodUid"] != target["targetPodUid"] || preflight["configRevision"] != saved["expectedSystemConfigCommit"] || retryStep(steps, "preflight-target", "done") < at {
+		pod, done := asString(preflight["targetPodUid"]), retryStep(steps, "preflight-target", "done")
+		failed = retryStep(steps, "prepare-source-exclusion", "failed")
+		if pod == "" || pod != target["targetPodUid"] || preflight["configRevision"] != saved["expectedSystemConfigCommit"] || done < at || failed < done {
 			return false
 		}
-		failed = retryStep(steps, "prepare-source-exclusion", "failed")
 	}
 	return at == t.SnapshotAt && *op.StartedAt <= first && first <= flush && flush <= second && second <= at && at <= failed && failed <= retryStep(steps, "resume-source-scheduler", "done")
 }

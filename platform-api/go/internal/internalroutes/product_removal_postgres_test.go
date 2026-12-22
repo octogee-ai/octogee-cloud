@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -217,4 +218,53 @@ func TestPostgresProjectChangesRefusedWhileAMoveHoldsTheOwner(t *testing.T) {
 	}
 	release()
 	call("DELETE", "/app", "", 204, "")
+}
+
+func TestPostgresMoveWaitsForARemovalThatStarted(t *testing.T) {
+	ctx, db := t.Context(), removalStore(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	project := func() *platformstate.WorkspaceProject {
+		t.Helper()
+		p, err := db.Workspaces.GetProject(ctx, "alice", "app")
+		must(err)
+		return p
+	}
+	waitFor := func(waiting int, done chan error) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			var n int
+			must(db.Pool().QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%'||$1||'%'", db.Schema()).Scan(&n))
+			if n >= waiting || len(done) > 0 {
+				return
+			}
+		}
+		t.Fatal("transaction neither finished nor waited")
+	}
+	blocker, err := db.Pool().Begin(ctx)
+	must(err)
+	defer func() { _ = blocker.Rollback(ctx) }()
+	_, err = blocker.Exec(ctx, "SELECT 1 FROM "+db.Schema()+".workspace_projects FOR UPDATE")
+	must(err)
+
+	p, removal, move := project(), make(chan error, 1), make(chan error, 1)
+	go func() { removal <- (&FullPlatformStateAdapter{Store: db}).PrepareRemoval(ctx, p, nil) }()
+	waitFor(1, removal)
+	go func() {
+		move <- db.Users.SetFence(ctx, "u1", "migration", map[string]any{"operationId": "move", "state": "preparing", "startedAt": 100}, "absent")
+	}()
+	waitFor(2, move)
+	if len(move) > 0 {
+		t.Fatal("move held the owner while a removal was changing the project")
+	}
+	must(blocker.Rollback(ctx))
+	must(<-removal)
+	must(<-move)
+	if pending := project().PendingDeletion; pending == nil || !*pending {
+		t.Fatal("removal that started before the move was lost")
+	}
 }

@@ -423,6 +423,16 @@ func TestPostgresSharedMoveRefusesUnexplainedAgents(t *testing.T) {
 			source: []string{"octogee-resil-proj-coach"},
 			reason: "source gateway holds unknown agent octogee-resil-proj-coach",
 		},
+		"job names no agent": {
+			source: []string{goneCoach},
+			jobs:   []any{map[string]any{"id": "job-1", "name": "weekly report"}},
+			reason: "schedule export has a job without an agent",
+		},
+		"export has no job list": {
+			source:     []string{goneCoach},
+			editExport: func(s map[string]any) { delete(s, "jobs") },
+			reason:     "schedule export has no job list",
+		},
 		"export omits the jobs that cannot move": {
 			source:     []string{goneCoach},
 			editExport: func(s map[string]any) { delete(s, "retainedJobIds") },

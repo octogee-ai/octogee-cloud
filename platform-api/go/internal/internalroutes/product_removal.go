@@ -76,10 +76,12 @@ func ownerBusy(ctx context.Context, s *platformstate.Store, uid string, statuses
 }
 
 func (a *FullPlatformStateAdapter) PrepareRemoval(ctx context.Context, p *platformstate.WorkspaceProject, revoke func(platformstate.ProjectGrant) error) error {
-	if err := ownerBusy(ctx, a.Store, p.OwnerUID, "pending", "running"); err != nil {
-		return err
-	}
-	if err := a.Store.Workspaces.PatchProject(ctx, p.WorkspaceSlug, p.ProjectSlug, map[string]any{"pendingDeletion": true}, p.Revision); err != nil {
+	if err := a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.claimRemoval"}, func(tx *platformstate.Store) error {
+		if err := ownerBusy(ctx, tx, p.OwnerUID, "pending", "running"); err != nil {
+			return err
+		}
+		return tx.Workspaces.PatchProject(ctx, p.WorkspaceSlug, p.ProjectSlug, map[string]any{"pendingDeletion": true}, p.Revision)
+	}); err != nil {
 		return err
 	}
 	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.prepareRemoval", MaxAttempts: 1}, func(tx *platformstate.Store) error {
