@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { lockfilePackages, scanCoverage } from "./osv-scan-coverage.mjs";
 
@@ -81,4 +86,18 @@ test("fails a scan that never reported one of the lockfiles", () => {
 test("refuses an npm lockfile too old to list its packages, since nothing could be compared", () => {
   const stored = { "/repo/old/package-lock.json": JSON.stringify({ lockfileVersion: 1, dependencies: { "package-0": { version: "1.0.0" } } }) };
   assert.throws(() => coverage({ results: [result("/repo/old/package-lock.json", [])] }, stored), /lockfileVersion 1 has no packages map/);
+});
+
+test("fails the job for a cut-short scan when the checkout is reached through a symlink", t => {
+  const root = mkdtempSync(join(tmpdir(), "osv-scan-coverage-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const checkout = join(root, "checkout");
+  symlinkSync(dirname(fileURLToPath(import.meta.url)), checkout);
+  const lockfile = join(root, "pnpm-lock.yaml");
+  writeFileSync(lockfile, pnpmLock(names(600)));
+  const report = join(root, "osv.json");
+  writeFileSync(report, JSON.stringify({ results: [result(lockfile, ["pnpm"])] }));
+  const run = spawnSync(process.execPath, [join(checkout, "osv-scan-coverage.mjs"), report, lockfile], { encoding: "utf8" });
+  assert.equal(run.status, 3);
+  assert.match(run.stderr, /the scanner read 1 of 601 packages/);
 });

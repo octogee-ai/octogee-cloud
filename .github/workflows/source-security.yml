@@ -11,6 +11,7 @@ on:
       - 'charts/**'
       - 'scripts/ops/kind/**'
       - 'scripts/ci/install-security-tool.sh'
+      - 'scripts/ci/osv-scan-coverage.mjs'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - '**/package-lock.json'

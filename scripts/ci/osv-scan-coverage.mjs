@@ -45,7 +45,7 @@ export function scanCoverage(report, lockfiles, read = file => readFileSync(file
   return { failures, packages };
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const [report, ...lockfiles] = process.argv.slice(2);
   const { failures, packages } = scanCoverage(JSON.parse(readFileSync(report, "utf8")), lockfiles);
   if (failures.length > 0) {
