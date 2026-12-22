@@ -93,6 +93,7 @@ type PlatformStateAPIDeps struct {
 	RevokeConnectorGrants func(context.Context, string) error
 	ReadRuntimePolicies   func(context.Context, []string) (map[string]fleetbroker.RuntimePolicy, error)
 	Publisher             hosts.GitCheckpointPublisher
+	Syncer                hosts.GitCheckpointSyncer
 	ReadFreshToken        func(context.Context, string, string) (string, string, error)
 	Github                *projects.GithubClient
 	ProjectCreator        http.Handler

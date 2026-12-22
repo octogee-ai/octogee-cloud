@@ -30,17 +30,21 @@ type GitCheckpointPublisher interface {
 
 type checkpointGit struct{ directory string }
 
-func (g checkpointGit) run(ctx context.Context, remote, auth string, args ...string) (string, error) {
-	bounded, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
+func (g checkpointGit) command(ctx context.Context, remote, auth string, args ...string) *exec.Cmd {
 	options := []string{"-c", "core.symlinks=false", "-c", "core.fsmonitor=", "-c", "core.pager=cat", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", "-c", "gpg.program=/bin/false", "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.http.allow=always", "-c", "protocol.https.allow=always", "-c", "protocol.file.allow=never", "-c", "protocol.ext.allow=never"}
-	cmd := exec.CommandContext(bounded, "/usr/bin/git", append(options, args...)...)
+	cmd := exec.CommandContext(ctx, "/usr/bin/git", append(options, args...)...)
 	cmd.Dir = g.directory
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/bin/false", "SSH_ASKPASS=/bin/false", "GIT_EDITOR=/bin/false", "GIT_SEQUENCE_EDITOR=/bin/false", "GIT_PAGER=cat", "GIT_PROTOCOL_FROM_USER=0", "GIT_OPTIONAL_LOCKS=0"}
 	if remote != "" {
 		cmd.Env = append(cmd.Env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http."+remote+".extraHeader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+base64.StdEncoding.EncodeToString([]byte(auth)))
 	}
-	out, err := cmd.Output()
+	return cmd
+}
+
+func (g checkpointGit) run(ctx context.Context, remote, auth string, args ...string) (string, error) {
+	bounded, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	out, err := g.command(bounded, remote, auth, args...).Output()
 	if err != nil {
 		if args[0] == "push" && (strings.Contains(string(out), "non-fast-forward") || strings.Contains(string(out), "fetch first")) {
 			return "", ErrDiverged

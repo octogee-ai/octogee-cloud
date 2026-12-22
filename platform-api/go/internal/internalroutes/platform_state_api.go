@@ -518,6 +518,9 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 	mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/github-export", func(w http.ResponseWriter, r *http.Request) {
 		publishGithubExport(w, r, deps)
 	})
+	mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/github-sync", func(w http.ResponseWriter, r *http.Request) {
+		syncGithubProject(w, r, deps)
+	})
 }
 
 func registerPlatformHostAndLedgerRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {

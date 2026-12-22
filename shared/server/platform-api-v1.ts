@@ -683,6 +683,27 @@ export const platformApiV1 = {
     "/internal/platform/workspaces/:slug/projects/:projectSlug/github-export",
     shape<{ url: string; state: string }>({ url: text, state: text }),
   ),
+  syncGithubProject: endpoint(
+    "POST",
+    "/internal/platform/workspaces/:slug/projects/:projectSlug/github-sync",
+    shape<{
+      state: string;
+      upstream: string;
+      head?: string;
+      merged?: boolean;
+      files?: string[];
+      fileCount?: number;
+      resolvable?: boolean;
+    }>({
+      state: text,
+      upstream: text,
+      head: optional(text),
+      merged: optional(bool),
+      files: optional(list(text)),
+      fileCount: optional(numeric),
+      resolvable: optional(bool),
+    }),
+  ),
   createProject: endpoint("POST", "/internal/platform/workspaces/:slug/projects", workspaceProject),
   patchProject: endpoint("PATCH", "/internal/platform/workspaces/:slug/projects/:projectSlug", workspaceProject),
   provisionProject: endpoint("POST", "/internal/platform/workspaces/:slug/projects/provision", object),
