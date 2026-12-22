@@ -94,6 +94,7 @@ def validate(vm, disk, bundle):
             "address",
             "serverCA",
             "clientCA",
+            "controllerSHA256",
             "serverCert",
             "serverKey",
         }
@@ -101,6 +102,7 @@ def validate(vm, disk, bundle):
     for key in ("project", "worker", "realm"):
         require(bundle[key] == disk[key] == vm[key])
     require(bundle["stateUUID"] == disk["stateUUID"] and bundle["address"] == vm["address"])
+    require(re.fullmatch(r"[0-9a-f]{64}", bundle["controllerSHA256"]))
     ca = certificate(bundle["serverCA"], True)
     clients = certificate(bundle["clientCA"], True)
     require(clients.public_key() != ca.public_key())

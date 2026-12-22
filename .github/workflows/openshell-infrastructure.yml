@@ -35,6 +35,11 @@ jobs:
           "$RUNNER_TEMP/worker-venv/bin/python" -m pip install --only-binary=:all: cryptography==51.0.1
           "$RUNNER_TEMP/worker-venv/bin/python" -IB -m unittest discover -s .
           shellcheck stage-image.sh
+      - name: Qualify workspace-only lifecycle on loopback
+        run: |
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          shellcheck desktop/image/openshell-worker/qualification/qualify.sh
+          bash desktop/image/openshell-worker/qualification/qualify.sh
       - name: Install verified local tools
         working-directory: ${{ runner.temp }}
         run: |

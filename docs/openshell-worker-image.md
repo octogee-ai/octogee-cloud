@@ -4,9 +4,15 @@
 
 ## Why the release binary cannot be used directly
 
-The pinned 0.1.12 gateway [registers compute drivers](https://github.com/ai-openshell/openshell/blob/v0.1.12/crates/openshell-gateway/src/lib.rs#L160-L198), [selects a backend](https://github.com/ai-openshell/openshell/blob/v0.1.12/crates/openshell-server/src/lib.rs#L2645-L2652) and exposes [sandbox creation](https://github.com/ai-openshell/openshell/blob/v0.1.12/crates/openshell-server/src/grpc/mod.rs#L330-L345). A missing Docker socket fails [daemon version and info checks](https://github.com/ai-openshell/openshell/blob/v0.1.12/crates/openshell-driver-docker/src/lib.rs#L885-L898) before the gateway can serve workspaces. Binding it to loopback behind an RPC filter does not resolve that dependency. No Docker engine, fabricated inventory or alternative workload driver is provided.
+The pinned 0.1.12 gateway [registers compute drivers](https://github.com/ai-openshell/openshell/blob/v0.1.12/crates/openshell-gateway/src/lib.rs#L160-L198), [selects a backend](https://github.com/ai-openshell/openshell/blob/v0.1.12/crates/openshell-server/src/lib.rs#L2645-L2652) and exposes [sandbox creation](https://github.com/ai-openshell/openshell/blob/v0.1.12/crates/openshell-server/src/grpc/mod.rs#L330-L345). A missing Docker socket fails [daemon version and info checks](https://github.com/ai-openshell/openshell/blob/v0.1.12/crates/openshell-driver-docker/src/lib.rs#L885-L898) before the gateway can serve workspaces.
 
-A candidate runtime needs a reviewed pinned-source OpenShell build retaining upstream workspace persistence and authorization while removing compute startup. The [workspace handlers](https://github.com/ai-openshell/openshell/blob/v0.1.12/crates/openshell-server/src/grpc/mod.rs#L1198-L1276) currently share server state with compute. Register only current-user lookup, workspace create/get/list/delete, member add/remove/list and authoritative sandbox inventory for the existing CLI adapter. Reject missing or partial inventory, all other RPCs and unauthenticated clients. Require explicit mTLS role mapping and independent verification of the permanent memberless marker. Require an audited source revision, build provenance, reviewed digest and independent live tests before enabling the bootstrap. The launcher reserves an interface using a sealed in-memory JSON descriptor, private listen address and state directory. It is not an interface supported by the stock binary.
+## Reproduce the workspace-only qualification
+
+The [local fixture](../desktop/image/openshell-worker/qualification/qualify.sh) uses the pinned [compute extension](https://github.com/ai-openshell/openshell/blob/v0.1.12/proto/compute_driver.proto) on a private Unix socket. There is no compute backend or sandbox creation path in the driver. It accepts namespace operations and checks the gateway SQLite inventory before reporting an empty backend. Unexpected objects, loss of the default workspace, schema drift or database replacement block the check. The public sandbox list goes through the upstream gateway itself. A separate loopback mTLS listener pins the controller leaf, maps it to a temporary local operator and allows nine RPCs for identity, inventory, workspace and user membership. The private operator can provision the sentinel. The controller cannot create or delete it.
+
+From the repo root run `bash desktop/image/openshell-worker/qualification/qualify.sh` unprivileged on Linux amd64 or macOS arm64 with Go, Python with venv, curl, sha256sum and PostgreSQL server tools on PATH. Leave loopback ports 36546 and 36547 free. The script verifies release archives and protobuf definitions, generates ephemeral credentials and uses a fresh database on a private socket. It runs the real CLI, controller and gateway across a restart and checks denial for an unpinned client, invalid creation and sandbox RPCs. Provider removal alone cannot free capacity. No independent receipt is issued.
+
+This fixture is excluded from the offline recipe. A deployable build still requires an audited package and digest including the dependencies, a sealed descriptor consumer, an isolated internal listener and a reviewed systemd network policy. Keep private operator material in service-owned volatile storage. Pin the sentinel externally and fail closed on loss across restarts. Verify independent inventory and authorization on the actual image before promotion. The stock binary has no sealed descriptor interface.
 
 ## Prepare a non-serving image
 
@@ -40,6 +46,7 @@ Provision a numbered version of `openshell-test-<worker>-bootstrap` outside Terr
 | project, worker, realm, stateUUID | Exact disk binding |
 | address | Reserved TEST IPv4 address |
 | serverCA, clientCA | Distinct self-signed, currently valid CA certificates, one PEM each |
+| controllerSHA256 | Lowercase SHA-256 of the exact controller client leaf certificate in DER form |
 | serverCert | Directly serverCA-signed non-CA certificate, serverAuth EKU only, sole SAN the reserved IP |
 | serverKey | Matching unencrypted private key in PEM form |
 

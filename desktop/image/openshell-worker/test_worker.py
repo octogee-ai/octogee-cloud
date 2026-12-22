@@ -66,6 +66,7 @@ class Worker(unittest.TestCase):
             **self.identity,
             address="10.128.0.44",
             serverCA=pem(root[0]),
+            controllerSHA256="ab" * 32,
             clientCA=pem(certificate("clients")[0]),
             serverCert=pem(server),
             serverKey=key.private_bytes(
@@ -106,6 +107,7 @@ class Worker(unittest.TestCase):
             ("realm", "other"),
             ("address", "10.128.0.43"),
             ("serverKey", "malformed"),
+            ("controllerSHA256", "wrong"),
             ("clientCA", self.bundle["serverCert"]),
             ("serverCA", pem(certificate("other")[0])),
             ("startup-script", "anything"),
