@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -240,6 +241,7 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 			t.Fatal("retarget did not revalidate", next, op.Output)
 		}
 	}
+	check(db.Users.AddAgents(ctx, uid, []string{"octogee-" + slug + "-proj-dropped-coach"}))
 	if err := d.advanceOperation(ctx, op); err != nil {
 		t.Fatalf("complete automatic rebuild in single tick: %v", err)
 	}
@@ -248,6 +250,9 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 	op = *next
 	if op.Output["phase"] != "complete" {
 		t.Fatal("complete", op.Output)
+	}
+	if owner, e := db.Users.Get(ctx, uid); e != nil || !slices.Equal(owner.Agents.AgentIDs, []string{agent}) {
+		t.Fatal("registered agents do not match the restored roster", e, owner.Agents.AgentIDs)
 	}
 	if !activated || op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.RestoreAttempt["phase"] != "acknowledged" {
 		t.Fatal("incomplete", op.Output)

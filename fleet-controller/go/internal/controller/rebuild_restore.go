@@ -401,13 +401,21 @@ func (r *rebuildRun) promote(ctx context.Context, tx *platformstate.Store) error
 		}
 	}
 	roster, _ := nestedMap(attempt, "freshRuntimeStoreReceipt")["roster"].([]any)
-	var dropped []string
+	var dropped, restored []string
 	for _, id := range r.u.Agents.AgentIDs {
 		if !slices.Contains(roster, any(id)) {
 			dropped = append(dropped, id)
 		}
 	}
+	for _, raw := range roster {
+		if id, ok := raw.(string); ok && migration.AgentForSlug(id, r.slug) && !slices.Contains(r.u.Agents.AgentIDs, id) {
+			restored = append(restored, id)
+		}
+	}
 	if err := tx.Users.RemoveAgents(ctx, r.uid, dropped); err != nil {
+		return err
+	}
+	if err := tx.Users.AddAgents(ctx, r.uid, restored); err != nil {
 		return err
 	}
 	attempt["phase"], attempt["acknowledgedAt"] = "acknowledged", at
