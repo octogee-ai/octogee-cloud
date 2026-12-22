@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -322,5 +323,86 @@ func TestDashboardHistoryDeadlineCancelsBrokerAndReleasesRequestID(t *testing.T)
 	}
 	if !strings.Contains(send(""), "olderCursor") {
 		t.Fatal("completed native request remained quarantined")
+	}
+}
+
+// The pinned 6384859d89 browser requests 1,000 older messages with a 3 MiB
+// limit. Use a real page boundary plus equal timestamps and a native turn
+// whose Mattermost clock precedes its canonical transcript timestamp.
+func TestDashboardHistoryRecoversPinnedBrowserPageWithoutRepeatingNativeTurn(t *testing.T) {
+	const sourceTurn = "channel-user:v1:891d4e69b7d0e309427690b7afa39e4ecab5e2b60e51ce005942d7f42e0d97cf"
+	const prefix = "/api/v4/channels/" + dashboardChannel
+	calls := 0
+	client := &http.Client{Transport: brokerTransport(func(r *http.Request) (*http.Response, error) {
+		var body string
+		switch r.URL.Path {
+		case "/internal/openclaw-control/mattermost/authorize":
+			body = dashboardGrant
+		case prefix:
+			body = dashboardMetadata
+		case prefix + "/posts":
+			calls++
+			start := 1022
+			if before := r.URL.Query().Get("before"); before != "" {
+				n, err := strconv.Atoi(before)
+				if err != nil {
+					t.Fatalf("invalid upstream cursor: %v", err)
+				}
+				start = n - 1
+			}
+			rows := []map[string]any{}
+			for n := start; n >= 1 && len(rows) < 50; n-- {
+				author := dashboardAgent
+				if n == 1022 {
+					author = dashboardHuman
+				}
+				rows = append(rows, fixtureDashboardPost(fmt.Sprintf("%026d", n), author, fmt.Sprintf("line %d", n), 1+n/3))
+			}
+			body = dashboardPosts(rows...)
+			if len(rows) == 50 {
+				body = strings.Replace(body, `"prev_post_id":""`, `"prev_post_id":"`+rows[49]["id"].(string)+`"`, 1)
+			}
+		default:
+			t.Fatalf("unexpected route %s", r.URL.Path)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	b := NewHTTPBroker("https://broker.test", client, t.TempDir()+"/missing", func(k string) string {
+		if k == "MM_INTERNAL_URL" {
+			return "http://mattermost.test.svc.cluster.local:8065"
+		}
+		return ""
+	})
+	var h dashboardHistory
+	initial := map[string]any{"messages": []any{map[string]any{"timestamp": float64(350), "role": "user", "__openclaw": map[string]any{"idempotencyKey": sourceTurn}}}}
+	h.attach(fixtureDashboardHistory(t), initial)
+	fetch := func(token any) map[string]any {
+		t.Helper()
+		frame := map[string]any{"params": map[string]any{"sessionKey": dashboardSession, "cursor": token, "limit": float64(1000), "maxBytes": float64(3 << 20), "toolResultMaxChars": float64(2000)}}
+		req, ok := h.prepare("chat.history", frame)
+		if !ok {
+			t.Fatal("rejected browser page")
+		}
+		out := h.restore(t.Context(), b, Session{WorkspaceSlug: "alice"}, req, map[string]any{"payload": map[string]any{"messages": []any{}}})
+		payload, ok := out["payload"].(map[string]any)
+		if !ok {
+			t.Fatal("missing page")
+		}
+		return payload
+	}
+	older := fetch(initial["olderCursor"])
+	if older["hasMore"] != true || calls != 21 {
+		t.Fatal("did not recover the complete first page")
+	}
+	last := fetch(older["olderCursor"])
+	firstPage := older["messages"].([]dashboardMessage)
+	lastPage := last["messages"].([]dashboardMessage)
+	if len(firstPage) != 1000 || len(lastPage) != 21 || last["hasMore"] != false {
+		t.Fatal("unexpected page size or duplicate native message")
+	}
+	for i, msg := range append(lastPage, firstPage...) {
+		if msg.Metadata.ID != fmt.Sprintf("%026d", i+1) {
+			t.Fatal("history order or equal-timestamp boundary was lost")
+		}
 	}
 }
