@@ -22,8 +22,9 @@ import (
 )
 
 const (
-	persistenceQueueWait  = 60 * time.Second
-	sharedPersistenceConc = 5
+	persistenceQueueWait         = 60 * time.Second
+	sharedPersistenceConc        = 5
+	autosaveRemoteVerifyInterval = 30 * time.Minute
 )
 
 type PersistenceProject struct {
@@ -102,6 +103,15 @@ type ProjectPersistenceDeps struct {
 	ProjectAgentTransport   func(ctx context.Context, slug string, write bool) (remote string, env []string, err error)
 }
 
+type autosaveState struct {
+	sig        string
+	uid        string
+	gwID       string
+	epoch      int64
+	commits    map[string]string
+	verifiedAt time.Time
+}
+
 type PersistenceService struct {
 	deps   ProjectPersistenceDeps
 	getenv func(string) string
@@ -109,8 +119,11 @@ type PersistenceService struct {
 	queueMu sync.Mutex
 	tails   map[string]chan struct{}
 
-	sigMu           sync.Mutex
-	lastAutosaveSig map[string]string
+	sigMu        sync.Mutex
+	lastAutosave map[string]autosaveState
+
+	uidMu    sync.Mutex
+	uidCache map[string]string
 
 	agentMu          sync.Mutex
 	agentFingerprint map[string]string
@@ -125,7 +138,8 @@ func NewPersistenceService(deps ProjectPersistenceDeps) *PersistenceService {
 		deps:             deps,
 		getenv:           getenv,
 		tails:            make(map[string]chan struct{}),
-		lastAutosaveSig:  make(map[string]string),
+		lastAutosave:     make(map[string]autosaveState),
+		uidCache:         make(map[string]string),
 		agentFingerprint: make(map[string]string),
 	}
 	if s.deps.Runner == nil {
@@ -248,24 +262,62 @@ func (s *PersistenceService) defaultReadUser(ctx context.Context, slug string) (
 		}
 		return json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(out)
 	}
-	var uidRes struct {
-		UID string `json:"uid"`
+	cacheKey := gwID + "\x00" + slug
+	lookupUID := func() (string, error) {
+		var uidRes struct {
+			UID string `json:"uid"`
+		}
+		if err := post("uid-for-slug", map[string]any{"slug": slug}, &uidRes); err != nil {
+			return "", err
+		}
+		if uidRes.UID == "" {
+			return "", errors.New("Project checkpoint owner is unavailable")
+		}
+		return uidRes.UID, nil
 	}
-	if err := post("uid-for-slug", map[string]any{"slug": slug}, &uidRes); err != nil || uidRes.UID == "" {
+	readSnapshot := func(candidate string) (*PersistenceUser, error) {
+		var userRes struct {
+			User *PersistenceUser `json:"user"`
+		}
+		if err := post("user-snapshot", map[string]any{"uid": candidate}, &userRes); err != nil {
+			return nil, err
+		}
+		u := userRes.User
+		if u == nil || u.UID != candidate || u.Slug != slug || u.GatewayID != gwID || u.Status != "complete" {
+			return nil, errors.New("Project checkpoint owner is no longer assigned and ready here")
+		}
+		return u, nil
+	}
+	evictUID := func() {
+		s.uidMu.Lock()
+		delete(s.uidCache, cacheKey)
+		s.uidMu.Unlock()
+	}
+
+	s.uidMu.Lock()
+	uid, fromCache := s.uidCache[cacheKey]
+	s.uidMu.Unlock()
+	if !fromCache {
+		uid, err = lookupUID()
 		if err != nil {
 			return PersistenceUser{}, err
 		}
-		return PersistenceUser{}, errors.New("Project checkpoint owner is unavailable")
 	}
-	var userRes struct {
-		User *PersistenceUser `json:"user"`
-	}
-	if err := post("user-snapshot", map[string]any{"uid": uidRes.UID}, &userRes); err != nil {
-		return PersistenceUser{}, err
-	}
-	u := userRes.User
-	if u == nil || u.UID != uidRes.UID || u.Slug != slug || u.GatewayID != gwID || u.Status != "complete" {
-		return PersistenceUser{}, errors.New("Project checkpoint owner is no longer assigned and ready here")
+	u, err := readSnapshot(uid)
+	if err != nil {
+		if !fromCache {
+			return PersistenceUser{}, err
+		}
+		evictUID()
+		freshUID, lookupErr := lookupUID()
+		if lookupErr != nil || freshUID == uid {
+			return PersistenceUser{}, err
+		}
+		uid = freshUID
+		u, err = readSnapshot(uid)
+		if err != nil {
+			return PersistenceUser{}, err
+		}
 	}
 	var rosterRes struct {
 		Assignments []struct {
@@ -275,21 +327,26 @@ func (s *PersistenceService) defaultReadUser(ctx context.Context, slug string) (
 		} `json:"assignments"`
 	}
 	if err := post("assignment-roster", map[string]any{"revisionId": gwID}, &rosterRes); err != nil {
+		evictUID()
 		return PersistenceUser{}, err
 	}
 	var foundCount int
 	var epoch int64
 	var state string
 	for _, row := range rosterRes.Assignments {
-		if row.UID == uidRes.UID {
+		if row.UID == uid {
 			foundCount++
 			epoch = row.Epoch
 			state = row.State
 		}
 	}
 	if foundCount != 1 || (state != "serving" && state != "quiescing") || epoch < 0 {
+		evictUID()
 		return PersistenceUser{}, errors.New("Project checkpoint canonical assignment is unavailable")
 	}
+	s.uidMu.Lock()
+	s.uidCache[cacheKey] = uid
+	s.uidMu.Unlock()
 	u.CheckpointEpoch = epoch
 	u.CheckpointState = state
 	return *u, nil
@@ -640,6 +697,17 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 			targets[i] = e
 		}
 
+		sigKey := filepath.Clean(filepath.Join(root, slug))
+		s.sigMu.Lock()
+		prevAutosave, hasPrevAutosave := s.lastAutosave[sigKey]
+		s.sigMu.Unlock()
+		canSkipRemoteLsRemote := autosave && hasPrevAutosave &&
+			prevAutosave.uid == user.UID &&
+			prevAutosave.gwID == user.GatewayID &&
+			prevAutosave.epoch == user.CheckpointEpoch &&
+			len(prevAutosave.commits) == len(targets) &&
+			time.Since(prevAutosave.verifiedAt) < autosaveRemoteVerifyInterval
+
 		type saveOutcome struct {
 			repoName        string
 			commit          string
@@ -681,12 +749,17 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 					return nil
 				}
 
+				expectedCleanCommit := ""
+				if canSkipRemoteLsRemote && tgt.skipWhenClean {
+					expectedCleanCommit = prevAutosave.commits[tgt.repo.repo]
+				}
 				res, gerr := s.deps.CommitAndPush(ctx, tgt.dir, workspace.CommitAndPushOptions{
-					Message:                 "autosave: workspace changes",
-					Author:                  workspace.CommitAuthor{Name: "Octogee autosave", Email: slug + "@octogee.com"},
-					AssertCurrent:           assertCurrent,
-					Repository:              tgt.repo.checkout,
-					SkipRemoteSyncWhenClean: tgt.skipWhenClean,
+					Message:                   "autosave: workspace changes",
+					Author:                    workspace.CommitAuthor{Name: "Octogee autosave", Email: slug + "@octogee.com"},
+					AssertCurrent:             assertCurrent,
+					Repository:                tgt.repo.checkout,
+					SkipRemoteSyncWhenClean:   tgt.skipWhenClean,
+					ExpectedCleanRemoteCommit: expectedCleanCommit,
 					BeforeCommit: func() workspace.CommitPreparation {
 						if workspace.GithubCheckpointBranch(tgt.repo.repo) != "" {
 							return workspace.CommitPreparation{}
@@ -754,15 +827,9 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 			}
 		}
 
-		sigKey := filepath.Clean(filepath.Join(root, slug))
 		sig := checkpointSignature(user.UID, user.GatewayID, user.CheckpointEpoch, commits)
-		if autosave && allClean {
-			s.sigMu.Lock()
-			prevSig, hasPrev := s.lastAutosaveSig[sigKey]
-			s.sigMu.Unlock()
-			if hasPrev && prevSig == sig {
-				return PersistResult{Projects: len(projects)}, nil
-			}
+		if autosave && allClean && hasPrevAutosave && prevAutosave.sig == sig {
+			return PersistResult{Projects: len(projects)}, nil
 		}
 
 		for _, t := range targets {
@@ -797,9 +864,16 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 		})
 		s.sigMu.Lock()
 		if acknowledged {
-			s.lastAutosaveSig[sigKey] = sig
+			s.lastAutosave[sigKey] = autosaveState{
+				sig:        sig,
+				uid:        user.UID,
+				gwID:       user.GatewayID,
+				epoch:      user.CheckpointEpoch,
+				commits:    commits,
+				verifiedAt: time.Now(),
+			}
 		} else {
-			delete(s.lastAutosaveSig, sigKey)
+			delete(s.lastAutosave, sigKey)
 		}
 		s.sigMu.Unlock()
 		if err != nil {

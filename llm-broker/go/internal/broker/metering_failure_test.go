@@ -345,3 +345,68 @@ func TestHeldFundedUsageRecordsAtCostOnceLedgerIsGone(t *testing.T) {
 		t.Fatalf("metering errors %v", errs)
 	}
 }
+
+type cancelAwareTokenStore struct {
+	pgstore.TokenStore
+	mu  sync.Mutex
+	err error
+}
+
+func (s *cancelAwareTokenStore) LookupToken(ctx context.Context, rawToken string, nowMs int64) (model.ModelBrokerTokenLookup, error) {
+	s.mu.Lock()
+	err := s.err
+	s.mu.Unlock()
+	if err != nil {
+		return model.ModelBrokerTokenLookup{}, err
+	}
+	return s.TokenStore.LookupToken(ctx, rawToken, nowMs)
+}
+
+func TestClientCanceledRequestDoesNotReportMeteringError(t *testing.T) {
+	t.Run("client disconnect during token lookup logs without metering error", func(t *testing.T) {
+		var logs []string
+		var meteringErrs []error
+		var store *cancelAwareTokenStore
+		h, _, _, cleanup := testBrokerEnv(t, http.NotFoundHandler(), func(_ *pgstore.InMemoryStateStore, _ *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, d *AppDeps) {
+			store = &cancelAwareTokenStore{TokenStore: d.Store, err: context.Canceled}
+			d.Store = store
+			d.OnMeteringError = func(err error) { meteringErrs = append(meteringErrs, err) }
+			d.Log = func(msg string, _ map[string]any) { logs = append(logs, msg) }
+		})
+		defer cleanup()
+
+		clientCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := httptest.NewRequestWithContext(clientCtx, "POST", "/v1/messages", strings.NewReader(messageFixture))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("x-api-key", testToken)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+
+		if len(meteringErrs) != 0 {
+			t.Fatalf("expected no metering error on client-canceled context, got %v", meteringErrs)
+		}
+		if len(logs) == 0 {
+			t.Fatalf("expected informational log for client cancellation")
+		}
+	})
+
+	t.Run("unexpected context.Canceled while client is connected still reports metering error", func(t *testing.T) {
+		var meteringErrs []error
+		h, _, _, cleanup := testBrokerEnv(t, http.NotFoundHandler(), func(_ *pgstore.InMemoryStateStore, _ *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, d *AppDeps) {
+			d.Store = &cancelAwareTokenStore{TokenStore: d.Store, err: context.Canceled}
+			d.OnMeteringError = func(err error) { meteringErrs = append(meteringErrs, err) }
+		})
+		defer cleanup()
+
+		req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(messageFixture))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("x-api-key", testToken)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+
+		if len(meteringErrs) != 1 || !errors.Is(meteringErrs[0], context.Canceled) {
+			t.Fatalf("expected metering error when client context is still active, got %v", meteringErrs)
+		}
+	})
+}
