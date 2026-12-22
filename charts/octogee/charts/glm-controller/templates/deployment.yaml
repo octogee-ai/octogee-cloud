@@ -1,3 +1,4 @@
+{{- $openShellCleanup := .Values.openShellCleanup | default dict -}}
 {{- $sharedIngressName := .Values.ingress.sharedName | default "" -}}
 {{- $apiIngressName := default (.Values.ingress.apiName | default "gateway-edge-ingress") $sharedIngressName -}}
 {{- $sourceSha := (.Values.platformRelease).sourceSha | default "" -}}
@@ -47,6 +48,10 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
+        {{- with $openShellCleanup.clientTlsSecretName }}
+        # Give the non-root CLI group read access to the 0440 mTLS projection.
+        fsGroup: 1000
+        {{- end }}
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -385,7 +390,6 @@ spec:
             {{- toYaml .Values.resources | nindent 12 }}
           {{- $configuration := or .Values.deploymentTargets .Values.gatewayValues }}
           {{- $provisioningService := (.Values.provisioningService).url }}
-          {{- $openShellCleanup := .Values.openShellCleanup | default dict }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp

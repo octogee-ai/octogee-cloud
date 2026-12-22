@@ -497,6 +497,19 @@ func (d *deploymentReconciler) beginErasure(ctx context.Context, op platformstat
 }
 
 func (d *deploymentReconciler) eraseAccount(ctx context.Context, op platformstate.OperationRecord, j *platformstate.UserDeletionJob) error {
+	// Reject contradictory captures before retiring gateways or erasing stores.
+	// The external purge and final verification recheck the live snapshot.
+	if cleaner, err := d.openShellCleaner(); err != nil {
+		return err
+	} else if cleaner != nil {
+		c, err := readCleanup(*j)
+		if err != nil {
+			return err
+		}
+		if _, err := cleanupAgentIDs(c); err != nil {
+			return err
+		}
+	}
 	ready, err := d.retireAccountGateways(ctx, op, j)
 	if err != nil || !ready {
 		return err

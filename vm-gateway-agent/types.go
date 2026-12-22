@@ -112,6 +112,7 @@ type GatewayVmRuntimeBundle struct {
 	RenderedAt            int64                       `json:"renderedAt"`
 	HomeRestoreCheckpoint *GatewayVmHomeCheckpoint    `json:"homeRestoreCheckpoint,omitempty"`
 	OpenShell             *GatewayVmOpenShellConfig   `json:"openshell,omitempty"`
+	OpenShellWithdrawal   bool                        `json:"openShellWithdrawal,omitempty"`
 }
 
 type HomeCheckpointSignal struct {
@@ -137,7 +138,17 @@ type GatewayVmContainerImage struct {
 	Running        bool     `json:"running"`
 }
 
+// Ready means convergence succeeded for this version. Availability is a
+// separate capability: a host can withdraw OpenShell while its service is down.
+type GatewayVmOpenShellSample struct {
+	BundleVersion string `json:"bundleVersion"`
+	Enabled       bool   `json:"enabled"`
+	Available     bool   `json:"available"`
+	Ready         bool   `json:"ready"`
+}
+
 type GatewayVmImageSample struct {
+	OpenShell  *GatewayVmOpenShellSample `json:"openShell,omitempty"`
 	Containers []GatewayVmContainerImage `json:"containers"`
 }
 
@@ -327,7 +338,7 @@ func IsGatewayVmRuntimeBundle(b *GatewayVmRuntimeBundle) bool {
 	if b.HomeRestoreCheckpoint != nil && !IsDisposableHomeCheckpoint(b.HomeRestoreCheckpoint) {
 		return false
 	}
-	if b.OpenShell != nil && ValidateOpenShellConfig(b.OpenShell) != nil {
+	if b.OpenShell != nil && (b.OpenShellWithdrawal || ValidateOpenShellConfig(b.OpenShell) != nil) {
 		return false
 	}
 	return true

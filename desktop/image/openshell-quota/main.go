@@ -43,12 +43,16 @@ type object map[string]json.RawMessage
 type quotaConfig struct {
 	maxContainers          int
 	maxWorkspaceContainers int
+	stateDir               string
+	free                   func(string) (storage, error)
 }
 
 func defaultQuotaConfig() quotaConfig {
 	return quotaConfig{
 		maxContainers:          defaultMaxContainers,
 		maxWorkspaceContainers: defaultMaxWSContainers,
+		stateDir:               "/var/lib/octo-openshell-quota",
+		free:                   freeStorage,
 	}
 }
 
@@ -73,10 +77,10 @@ func loadQuotaConfig() (quotaConfig, error) {
 	if err != nil {
 		return quotaConfig{}, err
 	}
-	return quotaConfig{
-		maxContainers:          maxTotal,
-		maxWorkspaceContainers: maxWS,
-	}, nil
+	cfg := defaultQuotaConfig()
+	cfg.maxContainers = maxTotal
+	cfg.maxWorkspaceContainers = maxWS
+	return cfg, nil
 }
 
 func envOrDefault(key, fallback string) string {
@@ -97,6 +101,7 @@ func sliceExpectationsFromEnv() map[string]string {
 
 var (
 	version            = regexp.MustCompile("^/v[0-9]+[.][0-9]+/")
+	driverNameRe       = regexp.MustCompile(`^/?openshell-(octogee|ocw-[a-f0-9]{15})--`)
 	workspaceStrictRe  = regexp.MustCompile(`^ocw-[a-f0-9]{15}$`)
 	workspaceTokenRe   = regexp.MustCompile(`(?:^|[^a-z0-9])(ocw-[a-f0-9]{15})(?:[^a-z0-9]|$)`)
 	containerRefRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
@@ -142,6 +147,7 @@ var (
 		"/run/docker.sock",
 		"/var/run/docker.sock",
 		"/run/octo-openshell-quota",
+		"/var/lib/octo-openshell-quota",
 		"/var/lib/octogee/openshell/tls",
 		"/var/lib/octogee/openshell/client",
 		"/root",
@@ -478,9 +484,13 @@ type createAdmission struct {
 	body       []byte
 	sharedRefs []string
 	workspace  string
+	workload   pending
 }
 
 func extractWorkspaceToken(s string) string {
+	if name := driverNameRe.FindStringSubmatch(s); name != nil {
+		return name[1]
+	}
 	m := workspaceTokenRe.FindStringSubmatch(s)
 	if m == nil {
 		return ""
@@ -489,6 +499,9 @@ func extractWorkspaceToken(s string) string {
 }
 
 func extractWorkspaceFromLabels(labels map[string]string) string {
+	if ws := labels[workspaceKey]; ws == "octogee" || workspaceStrictRe.MatchString(ws) {
+		return ws
+	}
 	if len(labels) == 0 {
 		return ""
 	}
@@ -510,17 +523,12 @@ func extractWorkspaceFromLabels(labels map[string]string) string {
 	return ""
 }
 
-func extractCreateWorkspace(req object, containerName string) string {
+func extractCreateWorkspace(req object, containerName string, labels map[string]string) string {
 	if ws := extractWorkspaceToken(containerName); ws != "" {
 		return ws
 	}
-	if raw, empty := isNullOrAbsent(req, "Labels"); !empty {
-		var labels map[string]string
-		if json.Unmarshal(raw, &labels) == nil {
-			if ws := extractWorkspaceFromLabels(labels); ws != "" {
-				return ws
-			}
-		}
+	if ws := extractWorkspaceFromLabels(labels); ws != "" {
+		return ws
 	}
 	if rawCfg, empty := isNullOrAbsent(req, "Config"); !empty {
 		var cfg struct {
@@ -586,10 +594,25 @@ func boundedCreateWithAdmission(data []byte, containerName string) (createAdmiss
 	if err != nil {
 		return createAdmission{}, err
 	}
+	var labels map[string]string
+	if raw, empty := isNullOrAbsent(req, "Labels"); !empty {
+		if _, err := decodeStrictObject(raw, nil); err != nil || json.Unmarshal(raw, &labels) != nil {
+			return createAdmission{}, errors.New("invalid create labels")
+		}
+	}
+	item, err := driverIdentity(labels, containerName)
+	if err != nil {
+		return createAdmission{}, err
+	}
+	ws := extractCreateWorkspace(req, containerName, labels)
+	if item.Workspace != "" {
+		ws = item.Workspace
+	}
 	return createAdmission{
 		body:       out,
 		sharedRefs: sharedRefs,
-		workspace:  extractCreateWorkspace(req, containerName),
+		workspace:  ws,
+		workload:   item,
 	}, nil
 }
 
@@ -663,9 +686,11 @@ func dockerListContainers(t http.RoundTripper, all bool) ([]dockerSummary, error
 	if res.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("list containers returned HTTP %d", res.StatusCode)
 	}
+	const maxList = 4 << 20
+	b, err := io.ReadAll(io.LimitReader(res.Body, maxList+1))
 	var list []dockerSummary
-	if err := json.NewDecoder(res.Body).Decode(&list); err != nil {
-		return nil, err
+	if err != nil || len(b) > maxList || json.Unmarshal(b, &list) != nil || list == nil {
+		return nil, errors.New("incomplete Docker inventory")
 	}
 	return list, nil
 }
@@ -713,47 +738,33 @@ func dockerDeleteContainer(t http.RoundTripper, id string) error {
 	return fmt.Errorf("delete %s returned HTTP %d", id, res.StatusCode)
 }
 
-func containerMatchesWorkspace(s dockerSummary, insp *dockerInspection, workspace string) bool {
-	if extractWorkspaceFromLabels(s.Labels) == workspace {
-		return true
-	}
-	for _, n := range s.Names {
-		if extractWorkspaceToken(strings.TrimPrefix(n, "/")) == workspace {
-			return true
-		}
-	}
-	if insp != nil {
-		if insp.Config != nil && extractWorkspaceFromLabels(insp.Config.Labels) == workspace {
-			return true
-		}
-		if extractWorkspaceToken(strings.TrimPrefix(insp.Name, "/")) == workspace {
-			return true
-		}
-		for _, n := range insp.Names {
-			if extractWorkspaceToken(strings.TrimPrefix(n, "/")) == workspace {
-				return true
-			}
-		}
-	}
-	return false
-}
-
+// Use the same single owner for active admission and scoped purge. A template
+// label mentioning another workspace must not transfer ownership of a helper.
 func containerWorkspace(s dockerSummary, insp *dockerInspection) string {
+	names := append([]string{insp.Name}, s.Names...)
+	names = append(names, insp.Names...)
+	if insp.Config != nil && insp.Config.Labels[workspaceKey] != "" {
+		return insp.Config.Labels[workspaceKey]
+	}
+	if ws := s.Labels[workspaceKey]; ws != "" {
+		return ws
+	}
+	for _, name := range names {
+		if match := driverNameRe.FindStringSubmatch(name); match != nil {
+			return match[1]
+		}
+	}
+	// Retain the legacy fallback for older, unstructured containers.
 	if ws := extractWorkspaceFromLabels(s.Labels); ws != "" {
 		return ws
 	}
-	for _, n := range s.Names {
-		if ws := extractWorkspaceToken(strings.TrimPrefix(n, "/")); ws != "" {
+	if insp.Config != nil {
+		if ws := extractWorkspaceFromLabels(insp.Config.Labels); ws != "" {
 			return ws
 		}
 	}
-	if insp != nil {
-		if insp.Config != nil {
-			if ws := extractWorkspaceFromLabels(insp.Config.Labels); ws != "" {
-				return ws
-			}
-		}
-		if ws := extractWorkspaceToken(strings.TrimPrefix(insp.Name, "/")); ws != "" {
+	for _, name := range names {
+		if ws := extractWorkspaceToken(name); ws != "" {
 			return ws
 		}
 	}
@@ -773,36 +784,64 @@ func verifySharedNamespaceRefs(t http.RoundTripper, refs []string) error {
 	return nil
 }
 
-func checkActiveQuotas(t http.RoundTripper, cfg quotaConfig, workspace string) (status int, err error) {
+func checkQuotas(t http.RoundTripper, cfg quotaConfig, adm createAdmission) (status int, err error) {
+	workspace := adm.workspace
+	workload := adm.workload.Workspace != ""
+	if workload {
+		if status, err := checkStorage(cfg.free); err != nil {
+			return status, err
+		}
+	}
 	list, err := dockerListContainers(t, true)
 	if err != nil {
 		return http.StatusServiceUnavailable, err
 	}
-	totalActive := 0
-	wsActive := 0
+	totalActive, wsActive, retained, wsRetained := 0, 0, 0, 0
 	for _, s := range list {
+		if s.ID == "" || s.State == "" {
+			return http.StatusServiceUnavailable, errors.New("incomplete Docker inventory entry")
+		}
+		// Retained workload layers occupy storage even after exit and across
+		// daemon or proxy restarts. Only Docker removal returns a slot.
+		if workload {
+			item, err := driverIdentity(s.Labels, s.Names...)
+			if err != nil {
+				return http.StatusServiceUnavailable, err
+			}
+			if item.Workspace != "" {
+				retained++
+				if item.Workspace == workspace {
+					wsRetained++
+				}
+			}
+		}
 		state := strings.ToLower(strings.TrimSpace(s.State))
 		if state == "exited" || state == "dead" {
 			continue
 		}
-		ref := s.ID
-		if ref == "" && len(s.Names) > 0 {
-			ref = strings.TrimPrefix(s.Names[0], "/")
-		}
-		if ref == "" {
-			continue
-		}
-		insp, err := dockerInspectContainer(t, ref)
+		insp, err := dockerInspectContainer(t, s.ID)
 		if err != nil {
 			return http.StatusServiceUnavailable, err
 		}
-		if insp == nil || insp.HostConfig == nil || insp.HostConfig.CgroupParent != slice {
+		if insp == nil { // Concurrent removal.
+			continue
+		}
+		if insp.HostConfig == nil {
+			return http.StatusServiceUnavailable, errors.New("incomplete Docker inspection")
+		}
+		if insp.HostConfig.CgroupParent != slice {
 			continue
 		}
 		totalActive++
 		if workspace != "" && containerWorkspace(s, insp) == workspace {
 			wsActive++
 		}
+	}
+	if retained >= maxWorkerSandboxes {
+		return http.StatusTooManyRequests, fmt.Errorf("retained sandbox limit reached (%d/%d)", retained, maxWorkerSandboxes)
+	}
+	if wsRetained >= maxWorkspaceSandboxes {
+		return http.StatusTooManyRequests, fmt.Errorf("workspace %s retained sandbox limit reached (%d/%d)", workspace, wsRetained, maxWorkspaceSandboxes)
 	}
 	if totalActive >= cfg.maxContainers {
 		return http.StatusTooManyRequests, fmt.Errorf("active sandbox limit reached (%d/%d)", totalActive, cfg.maxContainers)
@@ -839,7 +878,7 @@ func purgeContainers(t http.RoundTripper, workspace string) (int, error) {
 		if insp == nil || insp.HostConfig == nil || insp.HostConfig.CgroupParent != slice {
 			continue
 		}
-		if workspace != "" && !containerMatchesWorkspace(s, insp, workspace) {
+		if workspace != "" && containerWorkspace(s, insp) != workspace {
 			continue
 		}
 		target := insp.ID
@@ -895,6 +934,9 @@ func newHandler(next http.Handler, check func() error, transport http.RoundTripp
 			}
 			createMu.Lock()
 			defer createMu.Unlock()
+			if r.Context().Err() != nil {
+				return
+			}
 			if err := check(); err != nil {
 				log.Print(err)
 				http.Error(w, "quota controls unavailable", http.StatusServiceUnavailable)
@@ -907,10 +949,29 @@ func newHandler(next http.Handler, check func() error, transport http.RoundTripp
 						return
 					}
 				}
-				if status, err := checkActiveQuotas(transport, cfg, adm.workspace); err != nil {
+				if status, err := checkQuotas(transport, cfg, adm); err != nil {
 					http.Error(w, err.Error(), status)
 					return
 				}
+			}
+			if adm.workload.Workspace != "" {
+				if r.Context().Err() != nil {
+					return
+				}
+				marker, err := beginCreate(cfg.stateDir, adm.workload)
+				if err != nil {
+					reservationLog.Print(err)
+					http.Error(w, "workload reservation unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				// Once issued, keep watching Docker even after a driver disconnect.
+				// Only a definitive response can release the durable reservation.
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 120*time.Second)
+				defer cancel()
+				r = r.WithContext(ctx)
+				reply := &createReply{ResponseWriter: w}
+				defer reply.finish(marker)
+				w = reply
 			}
 			r.Body = io.NopCloser(bytes.NewReader(adm.body))
 			r.ContentLength = int64(len(adm.body))
@@ -967,13 +1028,20 @@ func main() {
 	if err := check(); err != nil {
 		log.Fatal(err)
 	}
-	if len(os.Args) == 2 && os.Args[1] == "check" {
-		return
-	}
-
 	cfg, err := loadQuotaConfig()
 	if err != nil {
 		log.Fatal(err)
+	}
+	checkOnly := len(os.Args) == 2 && os.Args[1] == "check"
+	if err := checkReservation(cfg.stateDir); err != nil {
+		reservationLog.Print(err)
+		// Report degraded admission to the CLI, but keep serving cleanup and helpers.
+		if checkOnly {
+			os.Exit(1)
+		}
+	}
+	if checkOnly {
+		return
 	}
 
 	if os.Getenv("LISTEN_PID") != strconv.Itoa(os.Getpid()) || os.Getenv("LISTEN_FDS") != "1" {

@@ -187,10 +187,11 @@ func newAgentHarness(
 	parsedCreds, _ := ParseRegistryCredentials(regCreds)
 	h.meta = meta
 	h.d = &VmAgentDeps{
-		GatewayID: "b-x",
-		APIUrl:    "http://10.128.9.9:3001",
-		StateRoot: "/srv/octogee",
-		Engine:    docker,
+		CheckOpenShell: func(context.Context) error { return nil },
+		GatewayID:      "b-x",
+		APIUrl:         "http://10.128.9.9:3001",
+		StateRoot:      "/srv/octogee",
+		Engine:         docker,
 		HoldOpenClaw: func(context.Context, string) error {
 			return nil
 		},

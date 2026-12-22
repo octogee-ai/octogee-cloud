@@ -77,6 +77,14 @@ func (d *deploymentReconciler) renderVMRelease(ctx context.Context, root platfor
 	if err != nil {
 		return nil, err
 	}
+	if openshellCfg != nil && (openshellCfg.Gateway != helm.OpenShellLocalGateway || openshellCfg.GatewayEndpoint != helm.OpenShellLocalEndpoint) {
+		return nil, errors.New("Builder OpenShell requires the local gateway and endpoint")
+	}
+	if openshellCfg != nil && previous != nil {
+		if err := d.verifyOpenShellDesktop(ctx, root, rt); err != nil {
+			return nil, err
+		}
+	}
 	return helm.RenderRuntimeBundle(ctx, helm.RuntimeBundleInput{
 		Options: opts, OwnerUID: *root.OwnerUID, BuilderSlug: *root.BuilderSlug, LeaseID: root.Allocation.LeaseID, Generation: root.Allocation.Generation,
 		HomeStorageID: textField(disk, "id"), BridgeIP: bridge, Desktop: spec.Desktop, ServiceAccountEmail: spec.ServiceAccountEmail, ProjectID: d.env["GATEWAY_COMPUTE_PROJECT_ID"],
@@ -371,5 +379,5 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 }
 func guestReady(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, rel *platformstate.GatewayRelease, bundle map[string]any, now int64) bool {
 	at := number(bundle["renderedAt"])
-	return at > 0 && at <= now && number(rt.VMImages["observedAt"]) >= at && number(rt.Heartbeat["lastHeartbeatAt"]) >= at && adminapi.GuestRunsRelease(root, rt, rel.Payload, now)
+	return at > 0 && at <= now && number(rt.VMImages["observedAt"]) >= at && number(rt.Heartbeat["lastHeartbeatAt"]) >= at && vmhealth.OpenShellConverged(rt, bundle, now) && adminapi.GuestRunsRelease(root, rt, rel.Payload, now)
 }

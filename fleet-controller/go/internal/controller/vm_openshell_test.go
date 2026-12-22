@@ -414,6 +414,10 @@ func TestRenderVMReleaseOptInOpenShellAndVerifyPinnedBundle(t *testing.T) {
 	d.env[builderOpenShellPolicyPathEnv] = "/etc/octogee/openshell/policy.yaml"
 	d.env[builderOpenShellProvidersEnv] = "model-broker"
 
+	if _, err := d.renderVMRelease(t.Context(), root, rt, user, opts, "10.0.0.4", nil); err == nil {
+		t.Fatal("published an endpoint without managed client material")
+	}
+	delete(d.env, builderOpenShellGatewayEndpointEnv)
 	osBundle, err := d.renderVMRelease(t.Context(), root, rt, user, opts, "10.0.0.4", nil)
 	if err != nil {
 		t.Fatalf("opt-in renderVMRelease failed: %v", err)
@@ -428,7 +432,7 @@ func TestRenderVMReleaseOptInOpenShellAndVerifyPinnedBundle(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected openshell object in bundle, got %#v", osBundle["openshell"])
 	}
-	if osBlock["backend"] != "openshell" || osBlock["workspace"] != "builder-alice" || osBlock["policyPath"] != "/etc/octogee/openshell/policy.yaml" || osBlock["gatewayEndpoint"] != "https://127.0.0.1:8443" {
+	if osBlock["backend"] != "openshell" || osBlock["workspace"] != "builder-alice" || osBlock["policyPath"] != "/etc/octogee/openshell/policy.yaml" || osBlock["gatewayEndpoint"] != "https://127.0.0.1:17670" || osBlock["gateway"] != "openshell" {
 		t.Fatalf("unexpected openshell block: %#v", osBlock)
 	}
 
@@ -600,4 +604,25 @@ func TestVMReleaseOptionsIntentFingerprintAndStagedBundleMatch(t *testing.T) {
 	if vmBundleStaged(&revertedRT, disabledOpts, root, osBundle, rel, "10.0.0.4", nil) {
 		t.Fatal("stale bundle still containing openshell block must not match nil OpenShell config")
 	}
+}
+
+func TestHostedOpenShellNeedsSelectedGateway(t *testing.T) {
+	const id = "gw-alice"
+	image := "registry/sandbox@sha256:" + strings.Repeat("a", 64)
+	env := map[string]string{"OCTOGEE_BUILDER_OPENSHELL_DEFAULT_IMAGE": image}
+	spec := map[string]any{"openshell": map[string]any{"enabled": true, "image": image}}
+	check := func(want bool) {
+		t.Helper()
+		cfg, err := resolveBuilderOpenShellConfig(env, id, "{}", spec)
+		if err != nil || (cfg != nil) != want || ownerOpenShellAllowed(env, id) != want {
+			t.Fatalf("hosted rollout eligibility mismatch: cfg=%v err=%v", cfg, err)
+		}
+	}
+	check(false)
+	env[builderOpenShellGatewaysEnv] = "gw-bob"
+	check(false)
+	env[builderOpenShellGatewaysEnv] = id
+	check(true)
+	env[builderOpenShellEnabledEnv] = "false"
+	check(false)
 }

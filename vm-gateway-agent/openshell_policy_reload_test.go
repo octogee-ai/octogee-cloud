@@ -35,12 +35,14 @@ type execCall struct {
 }
 
 type fakeReloadDockerEngine struct {
-	running       bool
-	calls         []execCall
-	listOut       string
-	failSetTarget string
-	setExecCount  int
-	execTargets   map[string]string
+	running        bool
+	calls          []execCall
+	listOut        string
+	failSetTarget  string
+	setStderr      string
+	revisionStatus string
+	setExecCount   int
+	execTargets    map[string]string
 }
 
 func dockerMultiplexFrame(stream byte, payload string) []byte {
@@ -71,6 +73,10 @@ func (f *fakeReloadDockerEngine) Request(_ context.Context, method, path string,
 		if bodyMap != nil {
 			if rawCmd, ok := bodyMap["Cmd"].([]any); ok && len(rawCmd) > 0 {
 				for i, arg := range rawCmd {
+					if arg == "get" {
+						id = "exec-get"
+						break
+					}
 					if arg == "list" {
 						id = "exec-list"
 						break
@@ -93,13 +99,15 @@ func (f *fakeReloadDockerEngine) Request(_ context.Context, method, path string,
 		}
 		raw := []byte(`{"Id":"` + id + `"}`)
 		return &DockerResponse{Status: http.StatusCreated, Raw: raw}, nil
+	case method == http.MethodPost && path == "/exec/exec-get/start":
+		return &DockerResponse{Status: 200, Raw: dockerMultiplexFrame(1, f.revisionStatus)}, nil
 	case method == http.MethodPost && path == "/exec/exec-list/start":
 		raw := dockerMultiplexFrame(1, f.listOut)
 		return &DockerResponse{Status: http.StatusOK, Raw: raw}, nil
-	case method == http.MethodGet && path == "/exec/exec-list/json":
+	case method == http.MethodGet && (path == "/exec/exec-list/json" || path == "/exec/exec-get/json"):
 		return &DockerResponse{Status: http.StatusOK, Raw: []byte(`{"ExitCode":0}`)}, nil
 	case method == http.MethodPost && strings.HasPrefix(path, "/exec/exec-set-") && strings.HasSuffix(path, "/start"):
-		return &DockerResponse{Status: http.StatusOK, Raw: dockerMultiplexFrame(1, "ok")}, nil
+		return &DockerResponse{Status: http.StatusOK, Raw: dockerMultiplexFrame(2, f.setStderr)}, nil
 	case method == http.MethodGet && strings.HasPrefix(path, "/exec/exec-set-") && strings.HasSuffix(path, "/json"):
 		id := strings.TrimSuffix(strings.TrimPrefix(path, "/exec/"), "/json")
 		if f.failSetTarget != "" && f.execTargets[id] == f.failSetTarget {
@@ -250,11 +258,11 @@ func TestHotReloadOpenShellPoliciesExecsActiveSandboxes(t *testing.T) {
 	if strings.Join(execCmds[0], " ") != strings.Join(wantList, " ") {
 		t.Fatalf("unexpected list cmd: %#v", execCmds[0])
 	}
-	wantSet1 := []string{"/usr/local/bin/openshell", "--gateway", "openshell", "--gateway-endpoint", "https://127.0.0.1:17670", "--workspace", "octogee", "policy", "set", "sbx-active-1", "--policy", "/etc/octogee/openshell/policy.yaml"}
+	wantSet1 := []string{"/usr/local/bin/openshell", "--gateway", "openshell", "--gateway-endpoint", "https://127.0.0.1:17670", "--workspace", "octogee", "policy", "set", "sbx-active-1", "--policy", "/etc/octogee/openshell/policy.yaml", "--wait", "--timeout", "10"}
 	if strings.Join(execCmds[1], " ") != strings.Join(wantSet1, " ") {
 		t.Fatalf("unexpected set cmd 1: %#v", execCmds[1])
 	}
-	wantSet2 := []string{"/usr/local/bin/openshell", "--gateway", "openshell", "--gateway-endpoint", "https://127.0.0.1:17670", "--workspace", "octogee", "policy", "set", "sbx_Active.2", "--policy", "/etc/octogee/openshell/policy.yaml"}
+	wantSet2 := []string{"/usr/local/bin/openshell", "--gateway", "openshell", "--gateway-endpoint", "https://127.0.0.1:17670", "--workspace", "octogee", "policy", "set", "sbx_Active.2", "--policy", "/etc/octogee/openshell/policy.yaml", "--wait", "--timeout", "10"}
 	if strings.Join(execCmds[2], " ") != strings.Join(wantSet2, " ") {
 		t.Fatalf("unexpected set cmd 2: %#v", execCmds[2])
 	}
@@ -351,5 +359,39 @@ func TestHotReloadOpenShellPoliciesSkipsWhenGatewayStoppedOrEmpty(t *testing.T) 
 	}
 	if raw, _ := fsEmpty.ReadFile(markerPath); raw == nil || strings.TrimSpace(*raw) != matEmpty.PolicyFingerprint {
 		t.Fatalf("expected marker written when 0 non-terminal sandboxes exist, got %v", raw)
+	}
+}
+
+func TestOpenShellCLIWrappedSandboxList(t *testing.T) {
+	names, err := parseOpenShellSandboxNames(`{"sandboxes":[{"phase":"Stopped","name":"retired"},{"phase":"Completed","name":"done"},{"phase":"Error","name":"failed"},{"phase":"Ready","name":"live","status":"stopped"}],"next_page_token":""}`)
+	if err != nil || len(names) != 1 || names[0] != "live" {
+		t.Fatalf("unexpected active names %q, %v", names, err)
+	}
+	for _, partial := range []string{
+		`{"sandboxes":[],"next_page_token":"more"}`,
+		`{"sandboxes":[],"nextPageToken":"more"}`,
+		`{"sandboxes":null}`,
+	} {
+		if _, err := parseOpenShellSandboxNames(partial); err == nil {
+			t.Errorf("accepted incomplete listing %q", partial)
+		}
+	}
+}
+
+func TestOpenShellRetryRequiresLoadedPolicy(t *testing.T) {
+	engine := &fakeReloadDockerEngine{running: true, listOut: `{"sandboxes":[{"name":"live","phase":"Ready"}]}`, setStderr: "· Policy unchanged (version 17, hash: abcdef123456)"}
+	deps := &VmAgentDeps{Engine: engine, Log: func(string, ...LogContext) {}}
+	reload := func() error { return HotReloadOpenShellPolicies(context.Background(), deps, "octogee", "fp") }
+	engine.revisionStatus = `{"status":"failed","version":17,"active_version":16}`
+	if err := reload(); err == nil {
+		t.Fatal("accepted failed policy revision")
+	}
+	engine.revisionStatus = `{"status":"loaded","version":17,"active_version":17}`
+	if err := reload(); err != nil {
+		t.Fatal(err)
+	}
+	engine.setStderr = "Policy version 17 was superseded (active version: 18)"
+	if err := reload(); err == nil {
+		t.Fatal("accepted superseded policy revision")
 	}
 }

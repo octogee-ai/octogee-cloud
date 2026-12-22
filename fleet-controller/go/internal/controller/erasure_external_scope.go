@@ -76,7 +76,7 @@ func readCleanup(job platformstate.UserDeletionJob) (userCleanup, error) {
 	}
 	for _, agentID := range c.AgentIDs {
 		if strings.TrimSpace(agentID) == "" || strings.ContainsAny(agentID, " \t\r\n\v\f\x00/\\") {
-			return c, errors.New("invalid cleanup agent id")
+			return c, errOpenShellCleanupScope
 		}
 	}
 	return c, nil
@@ -202,7 +202,7 @@ func (d *deploymentReconciler) externalCleanupScope(ctx context.Context, job pla
 	}
 	for _, agentID := range c.AgentIDs {
 		if strings.TrimSpace(agentID) == "" || strings.ContainsAny(agentID, " \t\r\n\v\f\x00/\\") {
-			return c, errors.New("invalid cleanup agent id")
+			return c, errOpenShellCleanupScope
 		}
 	}
 	return c, nil

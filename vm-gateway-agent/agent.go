@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -70,6 +71,8 @@ type restoreBackoffState struct {
 }
 
 type VmAgentDeps struct {
+	CheckOpenShell             func(context.Context) error
+	openShellSample            atomic.Pointer[GatewayVmOpenShellSample]
 	GatewayID                  string
 	APIUrl                     string
 	StateRoot                  string
@@ -175,6 +178,7 @@ func InitialAgentState() VmAgentState {
 }
 
 type BundleFetch struct {
+	openShellErr     error
 	Kind             string
 	Bundle           *GatewayVmRuntimeBundle
 	HomeCheckpoint   HomeCheckpointSignal
@@ -196,6 +200,7 @@ func imageReport(ctx context.Context, deps *VmAgentDeps) *GatewayVmImageSample {
 		deps.Log(fmt.Sprintf("[vm-agent] image observation unavailable: %s", err.Error()))
 		return nil
 	}
+	sample.OpenShell = deps.openShellSample.Load()
 	return &sample
 }
 
@@ -223,7 +228,16 @@ func FetchRuntimeBundle(ctx context.Context, deps *VmAgentDeps, checkScheduledHo
 		recovery *GatewayVmBootRecoverySample
 		wg       sync.WaitGroup
 	)
-	wg.Add(3)
+	var openShellErr error
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		if deps.CheckOpenShell == nil {
+			openShellErr = errOpenShellClientMissing
+			return
+		}
+		openShellErr = deps.CheckOpenShell(ctx)
+	}()
 	go func() { defer wg.Done(); disk = diskReport(deps) }()
 	go func() { defer wg.Done(); images = imageReport(ctx, deps) }()
 	go func() { defer wg.Done(); recovery = BootRecoveryReport(ctx, deps) }()
@@ -234,6 +248,16 @@ func FetchRuntimeBundle(ctx context.Context, deps *VmAgentDeps, checkScheduledHo
 		reqBody["disk"] = disk
 	}
 	if images != nil {
+		// Do not forward a previous success when the host just lost its service.
+		if images.OpenShell != nil && openShellErr != nil {
+			current := *images.OpenShell
+			current.Available = false
+			if current.Enabled {
+				current.Ready = false
+			}
+			images.OpenShell = &current
+			deps.openShellSample.Store(&current)
+		}
 		reqBody["images"] = images
 	}
 	if recovery != nil {
@@ -275,6 +299,7 @@ func FetchRuntimeBundle(ctx context.Context, deps *VmAgentDeps, checkScheduledHo
 	}
 	return BundleFetch{
 		Kind:             "bundle",
+		openShellErr:     openShellErr,
 		Bundle:           parsed.Bundle,
 		CheckpointCursor: cursor,
 		HomeCheckpoint:   ParseHomeCheckpointSignal(parsed.HomeCheckpoint),
@@ -1612,6 +1637,32 @@ func joinComma(items []string) string {
 	return out
 }
 
+// A transient service outage can coexist with an image update on a gateway
+// that already has the same managed mounts. Never start a new placement or
+// let Docker create absent bind sources while the preflight is failing.
+func canApplyDuringOpenShellOutage(plan BundlePlan, running []*ContainerInspection, decision ConvergenceDecision, probeErr error) bool {
+	for i, svc := range plan.Services {
+		if svc.Name != openShellGatewayContainer {
+			continue
+		}
+		existing := running[i]
+		if existing == nil || existing.Config == nil || svc.Config.Labels[OpenShellPolicyLabel] == "" {
+			return false
+		}
+		for _, key := range []string{GatewayIDLabel, UserSlugLabel, NamespaceLabel, HomeRestoreLabel, OpenShellPolicyLabel} {
+			if existing.Config.Labels[key] != svc.Config.Labels[key] {
+				return false
+			}
+		}
+		if !errors.Is(probeErr, errOpenShellClientMissing) {
+			return true
+		}
+		// Missing source paths matter only if this tick would bind them.
+		return decision.Kind != "full" && existing.State != nil && existing.State.Running && RunningSpec(existing) == SpecVersion(svc)
+	}
+	return false
+}
+
 func ConvergeOnce(
 	ctx context.Context,
 	deps *VmAgentDeps,
@@ -1640,6 +1691,15 @@ func ConvergeOnce(
 		observeCheckpointCursor(fetched.CheckpointCursor)
 	}
 	logBundleDiagnostics(deps, bundle, signal)
+	if (bundle.OpenShell != nil || bundle.OpenShellWithdrawal) && state.AppliedVersion != nil && *state.AppliedVersion == bundle.Version {
+		state.AppliedVersion = nil
+	}
+	sample := GatewayVmOpenShellSample{
+		BundleVersion: bundle.Version,
+		Enabled:       bundle.OpenShell != nil,
+		Available:     fetched.openShellErr == nil,
+	}
+	defer func() { deps.recordOpenShellConvergence(ctx, sample, bundle.OpenShellWithdrawal) }()
 	identity, err := deps.instanceIdentity(ctx)
 	if err != nil {
 		return state, err
@@ -1672,17 +1732,12 @@ func ConvergeOnce(
 	if err := releaseHomeWriterHold(ctx, deps, bundle, running); err != nil {
 		return state, err
 	}
+	if cfg := bundle.OpenShell; cfg != nil && (cfg.Gateway != "openshell" || cfg.GatewayEndpoint != openShellLocalEndpoint) {
+		return state, errors.New("OpenShell requires the local gateway and endpoint")
+	}
 	openShellState, err := EnsureOpenShellState(deps, bundle)
 	if err != nil {
 		return state, err
-	}
-	reloaded := false
-	if openShellState != nil && openShellState.PolicyReloadNeeded && bundle.OpenShell != nil {
-		if err := HotReloadOpenShellPolicies(ctx, deps, bundle.OpenShell.Workspace, openShellState.PolicyFingerprint); err != nil {
-			deps.Log(fmt.Sprintf("[vm-gateway-agent] openshell policy hot-reload retry pending: %s", err.Error()))
-		} else {
-			reloaded = true
-		}
 	}
 	desktopAuth, err := hostDesktopAuth(ctx, deps, next)
 	if err != nil {
@@ -1698,45 +1753,57 @@ func ConvergeOnce(
 		return state, err
 	}
 	decision := DecideConvergence(plan, running)
-	if decision.Kind == "steady" {
-		if next.AppliedVersion == nil || *next.AppliedVersion != bundle.Version {
-			v := bundle.Version
-			next.AppliedVersion = &v
+	if bundle.OpenShell != nil && fetched.openShellErr != nil && !canApplyDuringOpenShellOutage(plan, running, decision, fetched.openShellErr) {
+		// Only checkpoint an existing allocation with matching init state.
+		if decision.Kind == "services" {
+			next = checkpointHomeIfDue(ctx, deps, bundle, signal, next, scheduledDue)
 		}
+		return next, fetched.openShellErr
+	}
+	if decision.Kind != "steady" {
+		if err := applyDecision(ctx, deps, bundle, plan, decision, running, identity.InstanceID); err != nil {
+			return state, err
+		}
+	}
+	// Service outages must not pin the gateway to an old image or prevent
+	// checkpoints. Keep the configured backend and withhold acknowledgement
+	// until both the service and any pending policy update are confirmed.
+	var applyErr error
+	if bundle.OpenShell != nil && fetched.openShellErr != nil {
+		applyErr = fmt.Errorf("OpenShell preflight: %w", fetched.openShellErr)
+	} else if openShellState != nil && openShellState.PolicyReloadNeeded {
+		if err := HotReloadOpenShellPolicies(ctx, deps, bundle.OpenShell.Workspace, openShellState.PolicyFingerprint); err != nil {
+			applyErr = fmt.Errorf("OpenShell policy reload: %w", err)
+		}
+	} else if err := WithdrawOpenShellState(ctx, deps, bundle); err != nil {
+		applyErr = fmt.Errorf("OpenShell withdrawal: %w", err)
+	}
+	if applyErr == nil {
+		sample.Ready = true
+		v := bundle.Version
+		next.AppliedVersion = &v
+	} else {
+		// Checkpoints also send image reports while the upload runs.
+		deps.recordOpenShellConvergence(ctx, sample, bundle.OpenShellWithdrawal)
+	}
+	if decision.Kind == "steady" {
 		if outstandingCheckpointRequestedAt(signal) == nil {
 			SyncUserDesk(ctx, deps, bundle)
-		}
-		if err := WithdrawOpenShellState(ctx, deps, bundle); err != nil {
-			deps.Log(fmt.Sprintf("[vm-gateway-agent] openshell withdrawal warning: %s", err.Error()))
 		}
 		inspectUnusedScratch(ctx, deps, identity.InstanceID)
 		if next.PendingImagePrune != nil && deps.Now() >= next.PendingImagePrune.DueAt {
 			reclaimUnusedImages(ctx, deps, next.PendingImagePrune.BundleVersion)
 			next.PendingImagePrune = nil
 		}
-		return checkpointHomeIfDue(ctx, deps, bundle, signal, next, scheduledDue), nil
+		return checkpointHomeIfDue(ctx, deps, bundle, signal, next, scheduledDue), applyErr
 	}
-	if err := applyDecision(ctx, deps, bundle, plan, decision, running, identity.InstanceID); err != nil {
-		return state, err
-	}
-	if !reloaded && openShellState != nil && openShellState.PolicyReloadNeeded && bundle.OpenShell != nil {
-		if err := HotReloadOpenShellPolicies(ctx, deps, bundle.OpenShell.Workspace, openShellState.PolicyFingerprint); err != nil {
-			deps.Log(fmt.Sprintf("[vm-gateway-agent] openshell policy hot-reload retry pending: %s", err.Error()))
-		}
-	}
-	if err := WithdrawOpenShellState(ctx, deps, bundle); err != nil {
-		deps.Log(fmt.Sprintf("[vm-gateway-agent] openshell withdrawal warning: %s", err.Error()))
-	}
-	pendingPrune := scheduleOrReclaimUnusedImages(ctx, deps, bundle.Version)
+	next.PendingImagePrune = scheduleOrReclaimUnusedImages(ctx, deps, bundle.Version)
 	SyncUserDesk(ctx, deps, bundle)
-	v := bundle.Version
-	next.AppliedVersion = &v
-	next.PendingImagePrune = pendingPrune
 	if signal.DeferScheduled {
 		now := deps.Now()
 		next.HomeCheckpointCheckedAt = &now
 	}
-	return next, nil
+	return next, applyErr
 }
 
 func reportPreemption(ctx context.Context, deps *VmAgentDeps) error {
@@ -1985,6 +2052,7 @@ func pollWarmStandbyBinding(ctx context.Context, deps *VmAgentDeps) *VmAgentDeps
 		return nil
 	}
 	bound := &VmAgentDeps{
+		CheckOpenShell:             deps.CheckOpenShell,
 		GatewayID:                  trimSpaces(binding.GatewayID),
 		APIUrl:                     trimSpaces(binding.APIUrl),
 		StateRoot:                  deps.StateRoot,
@@ -2122,10 +2190,11 @@ func RunVmGatewayAgent(ctx context.Context, deps *VmAgentDeps, opts RunAgentOpti
 		nextState, err := ConvergeOnce(ctx, activeDeps, state, func(cursor string) {
 			checkpointCursor = cursor
 		}, refresher)
+		// ConvergeOnce preserves completed maintenance even when an
+		// OpenShell update remains unacknowledged.
+		state = nextState
 		if err != nil {
 			activeDeps.Log("[vm-agent] converge failed: " + err.Error())
-		} else {
-			state = nextState
 		}
 		waitForAgentTick(ctx, activeDeps, opts.Sleep, opts.Interval, checkpointCursor, preemptWake)
 	}

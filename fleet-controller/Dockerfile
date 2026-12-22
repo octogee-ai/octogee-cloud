@@ -32,6 +32,25 @@ RUN apk add --no-cache ca-certificates curl tar \
          && /out/usr/local/bin/kubectl version --client=true; \
        fi
 
+# Match the worker CLI used for Shared workspace retirement. The musl
+# releases are self-contained for the distroless static runtime.
+ARG OPENSHELL_VERSION=0.1.12
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64) OPENSHELL_ARCH=x86_64; OPENSHELL_SHA256=c7a405a031cd2900d04a6489980a01653b6adac003b821dba0d5cc0e46240b5d ;; \
+      arm64) OPENSHELL_ARCH=aarch64; OPENSHELL_SHA256=8eb74835466f39ca82d053462441680704b858410eacc42a9d5d9b735ea9f6bd ;; \
+      *) echo "Unsupported OpenShell architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    mkdir /tmp/openshell-cli; \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
+      "https://github.com/ai-openshell/openshell/releases/download/v${OPENSHELL_VERSION}/openshell-${OPENSHELL_ARCH}-unknown-linux-musl.tar.gz" \
+      -o /tmp/openshell.tar.gz; \
+    echo "${OPENSHELL_SHA256}  /tmp/openshell.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/openshell.tar.gz -C /tmp/openshell-cli; \
+    install -m 0755 "$(find /tmp/openshell-cli -type f -name openshell -print -quit)" /out/usr/local/bin/openshell; \
+    rm -rf /tmp/openshell-cli /tmp/openshell.tar.gz; \
+    /out/usr/local/bin/openshell --version | grep -F "${OPENSHELL_VERSION}"
+
 WORKDIR /src
 COPY core/go/go.mod core/go/go.sum ./core/go/
 COPY fleet-controller/go/go.mod fleet-controller/go/go.sum ./fleet-controller/go/

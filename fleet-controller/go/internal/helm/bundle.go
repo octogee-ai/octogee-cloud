@@ -339,6 +339,9 @@ func RenderRuntimeBundle(ctx context.Context, in RuntimeBundleInput, rendered st
 			return nil, err
 		}
 		bundle["openshell"] = openshellCfg
+	} else if in.Previous["openshell"] != nil || in.Previous["openShellWithdrawal"] == true {
+		// Keep the fence through retries and agent restarts until re-enabled.
+		bundle["openShellWithdrawal"] = true
 	}
 	raw, err := json.Marshal(bundle)
 	if err != nil {

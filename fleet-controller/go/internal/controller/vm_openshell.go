@@ -6,16 +6,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 )
 
 const (
+	builderOpenShellDesktopEnv                 = "OCTOGEE_BUILDER_OPENSHELL_DESKTOP_IMAGE"
+	builderOpenShellReceiptEnv                 = "OCTOGEE_BUILDER_OPENSHELL_RECEIPT_SHA256"
+	builderOpenShellDefaultImageEnv            = "OCTOGEE_BUILDER_OPENSHELL_DEFAULT_IMAGE"
 	builderOpenShellEnabledEnv                 = "OCTOGEE_BUILDER_OPENSHELL_ENABLED"
 	builderOpenShellGatewaysEnv                = "OCTOGEE_BUILDER_OPENSHELL_GATEWAYS"
 	builderOpenShellConfigJSONEnv              = "OCTOGEE_BUILDER_OPENSHELL_CONFIG_JSON"
@@ -61,6 +66,14 @@ func gatewayAllowedForOpenShell(allowlist, gatewayID string) bool {
 		}
 	}
 	return false
+}
+
+// A default sandbox image is not authorization to enroll arbitrary hosts.
+// The chart scopes qualified Builder rollout to named gateways.
+func ownerOpenShellAllowed(env map[string]string, id string) bool {
+	enabled, set, err := parseOptionalBoolEnv(env, builderOpenShellEnabledEnv)
+	ids := env[builderOpenShellGatewaysEnv]
+	return err == nil && (!set || enabled) && strings.TrimSpace(ids) != "" && gatewayAllowedForOpenShell(ids, id)
 }
 
 func decodeOpenShellRawAny(raw any) (*helm.OpenShellConfig, error) {
@@ -125,6 +138,11 @@ func resolveBuilderOpenShellConfigAt(env map[string]string, gatewayID, vmSpecRaw
 		return nil, err
 	}
 	if enabledSet && !enabled {
+		return nil, nil
+	}
+	// When hosted owner controls are configured, removing the canary
+	// must also withdraw saved owner settings.
+	if strings.TrimSpace(env[builderOpenShellDefaultImageEnv]) != "" && !ownerOpenShellAllowed(env, gatewayID) {
 		return nil, nil
 	}
 	if !gatewayAllowedForOpenShell(env[builderOpenShellGatewaysEnv], gatewayID) {
@@ -227,6 +245,13 @@ func resolveBuilderOpenShellConfigAt(env map[string]string, gatewayID, vmSpecRaw
 		cfg.GPU = gpu
 	}
 
+	if cfg.Gateway == "" && cfg.GatewayEndpoint == "" {
+		cfg.Gateway = helm.OpenShellLocalGateway
+		cfg.GatewayEndpoint = helm.OpenShellLocalEndpoint
+	}
+	if env[builderOpenShellReceiptEnv] != "" && (!receiptDigest.MatchString(env[builderOpenShellReceiptEnv]) || !qualifiedDesktop.MatchString(env[builderOpenShellDesktopEnv])) {
+		return nil, errors.New("OpenShell receipt requires a qualified desktop image")
+	}
 	return helm.NormalizeOpenShellConfigAt(&cfg, nowMs)
 }
 
@@ -287,4 +312,33 @@ func vmBundleStagedAt(rt *platformstate.FleetRegistryRecord, opts helm.UpsertIns
 		rt.VMInstance["deploymentIntentFingerprint"] == opts.DeploymentIntentFingerprint &&
 		verifyPinnedBundle(root, previous, rel, bridge) == nil &&
 		bundleOpenShellMatchesAt(previous, desiredOpenShell, nowMs)
+}
+
+var receiptDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var qualifiedDesktop = regexp.MustCompile(`^octogee-computer-[0-9a-f]{24}$`)
+
+// The product chart verifies the receipt. Check the actual guest disk
+// against its named desktop image before publishing to a retained VM.
+func (d *deploymentReconciler) verifyOpenShellDesktop(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) error {
+	expected := d.env[builderOpenShellDesktopEnv]
+	if expected == "" {
+		return nil
+	}
+	verifier, ok := d.vm.(diskVerifier)
+	if !ok || rt == nil {
+		return errors.New("OpenShell guest disk verification unavailable")
+	}
+	vm := compute.VmDescription{ID: textField(rt.VM, "instanceId"), Name: textField(rt.VM, "instanceName"), Zone: textField(rt.VM, "zone")}
+	disks, err := verifier.VerifiedGuestDisks(ctx, vm, value(root.OwnerUID), root.GatewayID)
+	if err != nil {
+		return err
+	}
+	return d.checkOpenShellDesktop(disks.BootImageName)
+}
+
+func (d *deploymentReconciler) checkOpenShellDesktop(name string) error {
+	if expected := d.env[builderOpenShellDesktopEnv]; expected != "" && (!qualifiedDesktop.MatchString(expected) || expected != name) {
+		return errors.New("OpenShell requires the qualified desktop image")
+	}
+	return nil
 }

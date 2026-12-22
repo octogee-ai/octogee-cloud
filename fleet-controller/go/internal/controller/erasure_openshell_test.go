@@ -6,8 +6,10 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
@@ -43,20 +45,21 @@ func TestOpenShellCleanerSelection(t *testing.T) {
 		t.Fatalf("expected (nil, nil) by default, got (%#v, %v)", cleaner, err)
 	}
 
-	// Canary JSON with enabled:true defaults cliBin to "openshell" unless explicitly opted out.
+	// Canary JSON with enabled:true selects the packaged CLI unless explicitly opted out.
+	d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_ID"] = "shared-os6593"
 	d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_JSON"] = `{"enabled":true,"gateway":"openshell","gatewayEndpoint":"https://worker.example:8080"}`
 	cleaner, err := d.openShellCleaner()
 	cli, ok := cleaner.(*migration.CliOpenShellWorkspaceCleaner)
-	if err != nil || !ok || cli == nil || cli.Binary != "openshell" || cli.GatewayEndpoint != "https://worker.example:8080" || cli.Gateway != "openshell" {
+	if err != nil || !ok || cli == nil || cli.Binary != "/usr/local/bin/openshell" || cli.GatewayID != "shared-os6593" || cli.GatewayEndpoint != "https://worker.example:8080" || cli.Gateway != "openshell" {
 		t.Fatalf("unexpected default cleaner: (%#v, %v)", cleaner, err)
 	}
 
 	// Explicit cleanup enable activates CliOpenShellWorkspaceCleaner with custom CLI bin.
 	d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"] = "true"
-	d.env["OCTOGEE_OPENSHELL_CLI_BIN"] = "/usr/local/bin/openshell"
+	d.env["OCTOGEE_OPENSHELL_CLI_BIN"] = "/custom/openshell"
 	cleaner, err = d.openShellCleaner()
 	cli, ok = cleaner.(*migration.CliOpenShellWorkspaceCleaner)
-	if err != nil || !ok || cli == nil || cli.Binary != "/usr/local/bin/openshell" {
+	if err != nil || !ok || cli == nil || cli.Binary != "/custom/openshell" {
 		t.Fatalf("unexpected explicit cleaner: (%#v, %v)", cleaner, err)
 	}
 
@@ -96,6 +99,7 @@ func TestOpenShellCleanerSelection(t *testing.T) {
 	// Explicitly enabled cleanup with empty canary JSON and no endpoint fails closed.
 	d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"] = "true"
 	delete(d.env, "OCTOGEE_SHARED_OPENSHELL_CANARY_JSON")
+	delete(d.env, "OCTOGEE_SHARED_OPENSHELL_CANARY_ID")
 	if err := d.purgeOpenShellWorkspaces(context.Background(), c); err == nil {
 		t.Fatal("expected explicit enable with empty canary JSON and no endpoint to fail closed")
 	}
@@ -216,9 +220,97 @@ func TestPurgeAndVerifyOpenShellWorkspaces(t *testing.T) {
 		t.Fatalf("verifyOpenShellWorkspacesAbsent after purge: %v", err)
 	}
 
+	// Captured order and duplicates cannot expand scope or trigger repeated calls.
+	c.AgentIDs = []string{"octogee-alice-proj-web-coach", "octogee-alice-coach", "octogee-alice-proj-web-coach"}
+	cleaner.purged, cleaner.verified = nil, nil
+	if err := d.purgeOpenShellWorkspaces(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.verifyOpenShellWorkspacesAbsent(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cleaner.purged, want) || !reflect.DeepEqual(cleaner.verified, want) {
+		t.Fatalf("unexpected duplicate scope: %v, %v", cleaner.purged, cleaner.verified)
+	}
+
 	// Explicit AgentIDs path + error propagation.
 	cleaner.purgeErr = errors.New("gateway unreachable")
-	if err := d.purgeOpenShellWorkspaces(context.Background(), userCleanup{AgentIDs: []string{"octogee-alice-coach"}}); err == nil {
+	if err := d.purgeOpenShellWorkspaces(context.Background(), userCleanup{Slug: "alice", AgentIDs: []string{"octogee-alice-coach"}}); !errors.Is(err, cleaner.purgeErr) {
 		t.Fatal("expected purge error to propagate")
+	}
+}
+
+func TestOpenShellRejectsMismatchedCapturedAgents(t *testing.T) {
+	cleaner := &fakeOpenShellCleaner{}
+	d := &deploymentReconciler{openshellCleaner: cleaner}
+	for _, c := range []userCleanup{
+		{Slug: "alice", AgentIDs: []string{"octogee-bob-coach"}},
+		{Slug: "alice", AgentIDs: []string{}},
+		{Slug: "alice", Projects: []string{"web"}, AgentIDs: []string{"octogee-alice-coach"}},
+		{Slug: "alice", AgentIDs: []string{"octogee-alice-coach", "octogee-alice-proj-unowned-coach"}},
+		{AgentIDs: []string{"octogee-bob-coach"}},
+		{Projects: []string{"web"}},
+		{Slug: "alice", Projects: []string{"web"}, AgentIDs: []string{"octogee-alice-coach", "octogee-alice-proj-other-coach"}},
+	} {
+		if err := d.purgeOpenShellWorkspaces(t.Context(), c); !errors.Is(err, errOpenShellCleanupScope) {
+			t.Errorf("expected a scope conflict on purge for %+v, got %v", c, err)
+		}
+		if err := d.verifyOpenShellWorkspacesAbsent(t.Context(), c); !errors.Is(err, errOpenShellCleanupScope) {
+			t.Errorf("expected a scope conflict on verification for %+v, got %v", c, err)
+		}
+	}
+	if len(cleaner.purged) != 0 || len(cleaner.verified) != 0 {
+		t.Fatal("mismatched agent scope reached the worker")
+	}
+}
+
+// A stale capture is an operator decision. Exercise the actual worker so a
+// generic retry or a successful customer receipt cannot mask a scope conflict.
+func testOpenShellScopeConflict(t *testing.T, db *platformstate.Store) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().Add(-time.Minute)
+	cleaner := &fakeOpenShellCleaner{}
+	d := deploymentReconciler{store: db, now: func() time.Time { return now }, openshellCleaner: cleaner}
+	const uid = "scopeConflict"
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
+	plan, err := db.ScheduleCustomerDeletion(ctx, platformstate.DeletionRequest{UID: uid, Actor: "fixture", Now: now.UnixMilli(), EraseNow: true})
+	check(err)
+	operation := func(id string) platformstate.OperationRecord {
+		t.Helper()
+		op, err := db.Journal.GetOperation(ctx, id)
+		check(err)
+		if op == nil {
+			t.Fatal("missing operation")
+		}
+		return *op
+	}
+	check(d.advanceOperation(ctx, operation(plan.SuspensionOperationID)))
+	check(d.advanceOperation(ctx, operation(plan.SuspensionOperationID)))
+	job, err := db.Jobs.GetDeletion(ctx, plan.DeletionID)
+	check(err)
+	job.CleanupContext["agentIds"] = []any{"octogee-foreign-coach"}
+	check(db.Jobs.PatchDeletion(ctx, plan.DeletionID, map[string]any{"cleanupContext": job.CleanupContext, "status": "hibernating", "suspendedAt": now.UnixMilli()}, deletionFence(job)))
+	check(db.Journal.PatchOperation(ctx, plan.SuspensionOperationID, map[string]any{"status": "succeeded", "completedAt": now.UnixMilli()}, opFence(operation(plan.SuspensionOperationID))))
+	check(d.runOperation(ctx, operation(plan.ErasureOperationID)))
+	err = d.runOperation(ctx, operation(plan.ErasureOperationID))
+	if err == nil || loops.IsRetrying(err) {
+		t.Fatalf("expected a terminal conflict, got %v", err)
+	}
+	failed := operation(plan.ErasureOperationID)
+	if failed.Status != "failed" || failed.CompletedAt == nil || failed.NextAttemptAt != nil || len(failed.AttemptHistory) != 1 ||
+		failed.AttemptHistory[0].(map[string]any)["classification"] != "terminal" ||
+		!strings.Contains(value(failed.Error), "OpenShell") || strings.Contains(value(failed.Error), "foreign") {
+		t.Fatalf("missing redacted terminal reason: %s %+v", failed.Status, failed.AttemptHistory)
+	}
+	pending, err := db.Jobs.GetDeletion(ctx, plan.DeletionID)
+	check(err)
+	if pending.ReceiptFor(uid) != "pending" || pending.ArchiveID != nil || len(cleaner.purged) != 0 || len(cleaner.verified) != 0 {
+		t.Fatal("erasure advanced through a mismatched capture")
 	}
 }

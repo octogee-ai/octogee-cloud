@@ -18,6 +18,8 @@ import (
 
 const (
 	OpenShellBackend                        = "openshell"
+	OpenShellLocalGateway                   = "openshell"
+	OpenShellLocalEndpoint                  = "https://127.0.0.1:17670"
 	OpenShellDefaultWorkspace               = "octogee"
 	OpenShellDefaultMode                    = "mirror"
 	OpenShellDefaultScope                   = "session"
@@ -753,6 +755,9 @@ func SameOpenShellApprovedRuleSpec(a, b OpenShellApprovedRule) bool {
 func validateOpenShellApprovedRuleHost(host string) (string, error) {
 	checked, err := validateOpenShellHost(host, "approved rule")
 	if err != nil {
+		if strings.HasPrefix(err.Error(), "forbidden ") {
+			return "", fmt.Errorf("approvalBypassDenied: %w", err)
+		}
 		return "", err
 	}
 	lower := strings.TrimSuffix(strings.ToLower(checked), ".")

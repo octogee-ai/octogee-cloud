@@ -469,6 +469,11 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 	if err := d.beforeWrite(ctx, root); err != nil {
 		return err
 	}
+	if opts.OpenShell != nil && image != nil {
+		if err := d.checkOpenShellDesktop(image.Image); err != nil {
+			return err
+		}
+	}
 	bundle, err := d.renderVMRelease(ctx, root, rt, user, opts, bridge, nil)
 	if err != nil {
 		return err
@@ -515,6 +520,11 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 			}
 			if vm == nil {
 				return nil
+			}
+			if bundle["openshell"] != nil {
+				if err := d.checkOpenShellDesktop(disks.BootImageName); err != nil {
+					return err
+				}
 			}
 			started, err := time.Parse(time.RFC3339Nano, vm.LastStartTimestamp)
 			if err != nil {
