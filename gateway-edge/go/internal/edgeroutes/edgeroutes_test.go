@@ -472,7 +472,8 @@ func TestChannelReadinessAfterResume(t *testing.T) {
 		t.Fatal("expected channel agent ready")
 	}
 
-	account := snap.Channels.(map[string]any)["channelAccounts"].(map[string]any)["mattermost"].([]any)[0].(map[string]any)
+	channels := snap.Channels.(map[string]any)
+	account := channels["channelAccounts"].(map[string]any)["mattermost"].([]any)[0].(map[string]any)
 	account["ingressUnavailable"] = true
 	if ChannelAgentReady(scope, snap) {
 		t.Fatal("unavailable connector reported ready")
@@ -484,12 +485,40 @@ func TestChannelReadinessAfterResume(t *testing.T) {
 		now       int64
 		want      bool
 	}{
-		{nil, 120001, false}, {json.Number("119999"), 164999, false}, {json.Number("120000"), 120001, true}, {120000.5, 120001, false}, {json.Number("119999"), 165000, true},
+		{nil, 120001, false},
+		{json.Number("119999"), 164999, false},
+		{json.Number("120000"), 120001, true},
+		{120000.5, 120001, false},
+		{json.Number("119999"), 165000, false},
+		{json.Number("119999"), 720000, false},
+		{nil, 720000, false},
+		{120000.5, 720000, false},
+		{json.Number("720001"), 720000, false},
+		{json.Number("120001"), 720000, true},
 	} {
 		account["lastConnectedAt"] = tt.connected
 		if got := channelAgentReadyAt(scope, snap, tt.now); got != tt.want {
 			t.Errorf("connected=%v now=%d ready=%t", tt.connected, tt.now, got)
 		}
+	}
+	// OpenClaw reports connected on WebSocket open, before authentication.
+	account["lastConnectedAt"] = json.Number("120001")
+	account["lifecycle"] = "starting"
+	if ChannelAgentReady(scope, snap) {
+		t.Fatal("unauthenticated socket reported ready")
+	}
+	delete(account, "lifecycle")
+	if ChannelAgentReady(scope, snap) {
+		t.Error("VM connector without authenticated lifecycle reported ready")
+	}
+	account["lifecycle"] = "ready"
+	channels["partial"] = true
+	if ChannelAgentReady(scope, snap) {
+		t.Fatal("recorded account state during a Mattermost reload reported ready")
+	}
+	delete(channels, "partial")
+	if !ChannelAgentReady(scope, snap) {
+		t.Fatal("authenticated connector after reload should be ready")
 	}
 }
 func TestChannelsRunControlAndModel(t *testing.T) {

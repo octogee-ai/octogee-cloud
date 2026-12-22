@@ -165,6 +165,10 @@ func channelAgentReadyAt(scope ChannelReadinessScope, snap ReadinessSnapshot, no
 		return false
 	}
 	channelsMap, _ := toMap(snap.Channels)
+	// During a connector reload OpenClaw can return recorded account state.
+	if channelsMap["partial"] == true {
+		return false
+	}
 	chanAccounts, _ := toMap(channelsMap["channelAccounts"])
 	accounts, ok := chanAccounts["mattermost"].([]any)
 	if !ok {
@@ -175,16 +179,19 @@ func channelAgentReadyAt(scope ChannelReadinessScope, snap ReadinessSnapshot, no
 		if !ok {
 			continue
 		}
-		if acc["ingressUnavailable"] == true {
+		if acc["accountId"] != accountID || acc["ingressUnavailable"] == true || acc["running"] != true || acc["connected"] != true {
 			continue
 		}
-		if scope.VMStartedAt > 0 && now-scope.VMStartedAt < 45000 && unixMillis(acc["lastConnectedAt"]) < scope.VMStartedAt {
-			continue
-		}
-		running, _ := acc["running"].(bool)
-		connected, _ := acc["connected"].(bool)
 		lifecycle, hasLC := acc["lifecycle"]
-		if acc["accountId"] == accountID && running && connected && (!hasLC || lifecycle == "ready") {
+		if scope.VMStartedAt > 0 {
+			// WebSocket open precedes authentication. A deferred thaw can retain
+			// the pre-park status indefinitely, so elapsed time is never proof.
+			connectedAt := unixMillis(acc["lastConnectedAt"])
+			if connectedAt < scope.VMStartedAt || connectedAt > now || !hasLC {
+				continue
+			}
+		}
+		if !hasLC || lifecycle == "ready" {
 			return true
 		}
 	}
@@ -350,7 +357,7 @@ func NewChannelAgentReadinessHandler(cfg ChannelAgentReadinessConfig) http.Handl
 			if err != nil {
 				return false, err
 			}
-			chanRes, err := call("channels.status", map[string]any{})
+			chanRes, err := call("channels.status", map[string]any{"channel": "mattermost"})
 			if err != nil {
 				return false, err
 			}
