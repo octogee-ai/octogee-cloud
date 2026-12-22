@@ -7,6 +7,8 @@ on:
       - 'terraform/openshell-test/**'
       - 'charts/openshell-pool/**'
       - 'core/go/cmd/openshell-pool/**'
+      - 'core/go/cmd/openshell-meter/**'
+      - 'desktop/image/openshell-worker/**'
       - 'core/go/openshell*/**'
       - 'core/go/go.*'
       - '.dockerignore'
@@ -22,6 +24,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: core/go/go.sum
+      - name: Check non-serving worker bootstrap
+        working-directory: desktop/image/openshell-worker
+        run: |
+          python3 -m venv "$RUNNER_TEMP/worker-venv"
+          "$RUNNER_TEMP/worker-venv/bin/python" -m pip install --only-binary=:all: cryptography==51.0.1
+          "$RUNNER_TEMP/worker-venv/bin/python" -IB -m unittest discover -s .
+          shellcheck stage-image.sh
       - name: Install verified local tools
         working-directory: ${{ runner.temp }}
         run: |

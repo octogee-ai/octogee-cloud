@@ -24,6 +24,12 @@ if psql -X -d postgres -f terraform/openshell-test/bootstrap.sql; then
   exit 1
 fi
 psql -X -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql
+# The collector test owns a fresh schema and releases it before startup.
+(
+  cd core/go
+  export OCTOGEE_METER_TEST_POSTGRES_DSN="postgresql://openshell_pool_app@/openshell_pool_test?host=$PGHOST&sslmode=disable"
+  go test -race -count=1 ./openshellproducer ./cmd/openshell-meter
+)
 cp "$fixture" "$work/pool/config/pool.json"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
   -subj /CN=fixture -keyout "$work/pool/server/tls.key" -out "$work/pool/server/tls.crt"
@@ -40,7 +46,12 @@ docker run --pull=never -d --name "$name" --network "$name" --ip "$ip" \
   "$image" /etc/pool/config/pool.json
 for _ in {1..30}; do
   if docker exec "$name" /usr/local/bin/openshell-pool ready; then
-    test "$(psql -XAt -d openshell_pool_test -c 'SELECT count(*) FROM openshell_test.routes')" = 2
+    routes=$(psql -XAt -d openshell_pool_test -c 'SELECT count(*) FROM openshell_test.routes')
+    if [[ "$routes" != 2 ]]; then
+      echo "Expected 2 fixture routes, found $routes" >&2
+      docker logs "$name" >&2
+      exit 1
+    fi
     exit 0
   fi
   sleep 1

@@ -1,0 +1,265 @@
+// Package openshellproducer durably forwards confirmed TEST observations.
+// A trusted observer supplies all identity, sequence and timing evidence.
+// The journal never infers usage or manufactures transitions.
+package openshellproducer
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"regexp"
+	"slices"
+	"sync"
+	"syscall"
+
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
+)
+
+const (
+	maxBody    = 512 << 10
+	maxBatches = 128
+	checkpoint = "ack"
+	staging    = ".openshell-meter.new"
+)
+
+var (
+	workerIDPattern = regexp.MustCompile(`^[a-z]([a-z0-9-]{0,18}[a-z0-9])?$`)
+	errInvalid      = errors.New("invalid TEST meter batch or journal identity")
+	errStorage      = errors.New("TEST meter journal unavailable or inconsistent")
+	ErrFull         = errors.New("TEST meter journal full")
+)
+
+type cursor struct {
+	Worker, Boot                 string
+	First, Last, Anchor, Elapsed int64
+	Digest                       [sha256.Size]byte
+}
+
+func (c cursor) file() string { return fmt.Sprintf("batch-%019d", c.First) }
+
+type Journal struct {
+	mu      sync.Mutex
+	root    *os.Root
+	lock    *os.File
+	ack     cursor
+	pending []cursor
+	failed  bool
+}
+
+// Open takes an exclusive non-blocking directory lock. Use a private,
+// persistent Unix filesystem with atomic rename, fsync and flock support.
+func Open(dir, workerID, bootID string) (*Journal, error) {
+	if !workerIDPattern.MatchString(workerID) || bootID == "" || len(bootID) > 256 {
+		return nil, errInvalid
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, errStorage
+	}
+	lock, err := root.Open(".")
+	if err != nil {
+		root.Close()
+		return nil, errStorage
+	}
+	j := &Journal{root: root, lock: lock, ack: cursor{Worker: workerID, Boot: bootID}}
+	st, err := lock.Stat()
+	if err != nil || st.Mode().Perm() != 0700 || syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil || j.recover() != nil {
+		j.Close()
+		return nil, errStorage
+	}
+	return j, nil
+}
+
+func (j *Journal) Close() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.failed = true
+	return errors.Join(j.root.Close(), j.lock.Close())
+}
+
+// Durability order is file sync, rename and directory sync. A crash can
+// leave a staging file but only a committed filename represents acceptance.
+func (j *Journal) save(name string, body []byte) error {
+	f, err := j.root.OpenFile(staging, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return errStorage
+	}
+	digest := sha256.Sum256(body)
+	_, err = f.Write(digest[:])
+	if err == nil {
+		_, err = f.Write(body)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if f.Close() != nil || err != nil || j.root.Rename(staging, name) != nil || j.lock.Sync() != nil {
+		return errStorage
+	}
+	return nil
+}
+
+func (j *Journal) load(name string) ([]byte, error) {
+	st, err := j.root.Lstat(name)
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Size() > maxBody+sha256.Size {
+		return nil, errStorage
+	}
+	b, err := j.root.ReadFile(name)
+	if err != nil || len(b) <= sha256.Size || sha256.Sum256(b[sha256.Size:]) != [sha256.Size]byte(b[:sha256.Size]) {
+		return nil, errStorage
+	}
+	return b[sha256.Size:], nil
+}
+
+func (j *Journal) recover() error {
+	names, err := j.lock.Readdirnames(maxBatches + 3)
+	if err != nil && err != io.EOF || len(names) > maxBatches+2 {
+		return errStorage
+	}
+	if slices.Contains(names, staging) && j.root.Remove(staging) != nil {
+		return errStorage
+	}
+	if !slices.Contains(names, checkpoint) {
+		if len(names) != 0 && !(len(names) == 1 && names[0] == staging) {
+			return errStorage
+		}
+		raw, _ := json.Marshal(j.ack)
+		return j.save(checkpoint, raw)
+	}
+	raw, err := j.load(checkpoint)
+	var ack cursor
+	if err != nil || json.Unmarshal(raw, &ack) != nil || ack.Worker != j.ack.Worker || ack.Boot != j.ack.Boot {
+		return errStorage
+	}
+	j.ack = ack
+	slices.Sort(names)
+	for _, name := range names {
+		if name == checkpoint || name == staging {
+			continue
+		}
+		body, err := j.load(name)
+		var events []usage.Event
+		if err != nil || json.Unmarshal(body, &events) != nil || len(events) == 0 {
+			return errStorage
+		}
+		// A lost unlink after checkpoint sync is safe to finish.
+		if name == ack.file() && sha256.Sum256(body) == ack.Digest {
+			if j.root.Remove(name) != nil {
+				return errStorage
+			}
+			continue
+		}
+		info, err := j.describe(events, body)
+		if err != nil || name != info.file() || info.First != j.tail().Last+1 || len(j.pending) >= maxBatches {
+			return errStorage
+		}
+		j.pending = append(j.pending, info)
+	}
+	return j.lock.Sync()
+}
+
+func (j *Journal) tail() cursor {
+	if len(j.pending) == 0 {
+		return j.ack
+	}
+	return j.pending[len(j.pending)-1]
+}
+
+func (j *Journal) describe(events []usage.Event, body []byte) (cursor, error) {
+	if len(events) == 0 || len(events) > 256 || len(body) > maxBody {
+		return cursor{}, errInvalid
+	}
+	prev := j.tail()
+	first := events[0]
+	c := cursor{Worker: prev.Worker, Boot: prev.Boot, First: first.Sequence, Last: first.Sequence - 1, Anchor: first.UnixMS - first.MonotonicMS, Digest: sha256.Sum256(body)}
+	for _, e := range events {
+		if usage.Validate(e) != nil || e.Environment != "test" || e.WorkerID != c.Worker || e.BootID != c.Boot ||
+			e.Sequence != c.Last+1 || e.Sequence == math.MaxInt64 || e.MonotonicMS < c.Elapsed ||
+			c.Anchor < 0 || e.UnixMS-e.MonotonicMS != c.Anchor {
+			return cursor{}, errInvalid
+		}
+		c.Last, c.Elapsed = e.Sequence, e.MonotonicMS
+	}
+	if c.First == prev.Last+1 && prev.Last > 0 && (c.Anchor != prev.Anchor || first.MonotonicMS < prev.Elapsed) {
+		return cursor{}, errInvalid
+	}
+	return c, nil
+}
+
+// Append accepts one ordered batch. An exact retry of a pending batch or
+// the most recently acknowledged batch succeeds without an additional write.
+func (j *Journal) Append(events []usage.Event) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.failed {
+		return errStorage
+	}
+	if len(events) > 256 {
+		return errInvalid
+	}
+	for _, e := range events {
+		if usage.Validate(e) != nil {
+			return errInvalid
+		}
+	}
+	raw, err := json.Marshal(events)
+	if err != nil {
+		return errInvalid
+	}
+	c, err := j.describe(events, raw)
+	if err != nil {
+		return err
+	}
+	if c == j.ack || slices.Contains(j.pending, c) {
+		return nil
+	}
+	if c.First != j.tail().Last+1 {
+		return errInvalid
+	}
+	if len(j.pending) >= maxBatches {
+		return ErrFull
+	}
+	if err := j.save(c.file(), raw); err != nil {
+		j.failed = true
+		return err
+	}
+	j.pending = append(j.pending, c)
+	return nil
+}
+
+// Flush sends oldest first. Only a 204 advances the durable checkpoint.
+// If the server committed but its reply was lost, retry the identical bytes.
+func (j *Journal) Flush(ctx context.Context, s *Sender) (int, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.failed {
+		return 0, errStorage
+	}
+	if s == nil || s.worker != j.ack.Worker {
+		return 0, errInvalid
+	}
+	n := 0
+	for len(j.pending) > 0 {
+		c := j.pending[0]
+		body, err := j.load(c.file())
+		if err != nil || sha256.Sum256(body) != c.Digest {
+			return n, errStorage
+		}
+		if err := s.send(ctx, body); err != nil {
+			return n, err
+		}
+		raw, _ := json.Marshal(c)
+		if j.save(checkpoint, raw) != nil || j.root.Remove(c.file()) != nil || j.lock.Sync() != nil {
+			j.failed = true
+			return n, errStorage
+		}
+		j.ack = c
+		j.pending = j.pending[1:]
+		n += int(c.Last - c.First + 1)
+	}
+	return n, nil
+}

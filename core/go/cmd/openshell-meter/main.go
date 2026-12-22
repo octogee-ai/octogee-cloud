@@ -1,0 +1,121 @@
+// Command openshell-meter journals a trusted batch and drains acknowledged
+// TEST observations. Empty stdin retries an interrupted delivery.
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"time"
+
+	producer "github.com/octogee-ai/octogee-cloud/core/go/openshellproducer"
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
+)
+
+type config struct {
+	WorkerID     string `json:"workerId"`
+	BootID       string `json:"bootId"`
+	JournalDir   string `json:"journalDir"`
+	CAFile       string `json:"caFile"`
+	CertFile     string `json:"certFile"`
+	KeyFile      string `json:"keyFile"`
+	ServerSHA256 string `json:"serverSHA256"`
+}
+
+var invalid = errors.New("invalid TEST meter configuration or input")
+
+func readBatch(r io.Reader) ([]usage.Event, error) {
+	limited := &io.LimitedReader{R: r, N: (512 << 10) + 1}
+	dec := json.NewDecoder(limited)
+	dec.DisallowUnknownFields()
+	first, err := dec.Token()
+	if err == io.EOF && limited.N > 0 {
+		return nil, nil
+	}
+	if err != nil || first != json.Delim('[') {
+		return nil, invalid
+	}
+	var rows []usage.Event
+	for dec.More() {
+		var e usage.Event
+		if len(rows) == 256 || dec.Decode(&e) != nil {
+			return nil, invalid
+		}
+		rows = append(rows, e)
+	}
+	last, err := dec.Token()
+	if err != nil || last != json.Delim(']') || len(rows) == 0 || dec.Decode(new(json.RawMessage)) != io.EOF || limited.N == 0 {
+		return nil, invalid
+	}
+	return rows, nil
+}
+
+func run(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return invalid
+	}
+	defer f.Close()
+	var c config
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields()
+	if dec.Decode(&c) != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
+		return invalid
+	}
+	for _, path := range []string{c.JournalDir, c.CAFile, c.CertFile, c.KeyFile} {
+		if !filepath.IsAbs(path) {
+			return invalid
+		}
+	}
+	rows, err := readBatch(os.Stdin)
+	if err != nil {
+		return err
+	}
+	j, err := producer.Open(c.JournalDir, c.WorkerID, c.BootID)
+	if err != nil {
+		return err
+	}
+	defer j.Close()
+	if len(rows) > 0 {
+		if err := j.Append(rows); err != nil {
+			return err
+		}
+	}
+	ca, err := os.ReadFile(c.CAFile)
+	if err != nil {
+		return invalid
+	}
+	cert, err := tls.LoadX509KeyPair(c.CertFile, c.KeyFile)
+	if err != nil {
+		return invalid
+	}
+	sender, err := producer.NewSender(c.WorkerID, ca, cert, c.ServerSHA256)
+	if err != nil {
+		return err
+	}
+	defer sender.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	n, err := j.Flush(ctx, sender)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("acknowledged %d TEST events\n", n)
+	return nil
+}
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: openshell-meter <config.json>")
+		os.Exit(2)
+	}
+	if err := run(os.Args[1]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}

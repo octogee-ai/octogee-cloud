@@ -177,8 +177,15 @@ resource "google_compute_disk" "boot" {
   }
 }
 
+# Stage state separately so the operator can bind a new, verified volume
+# before first boot. A worker must never format a disk on its own.
+output "worker_state_disks" {
+  description = "Dedicated volumes for offline initialization, before provision=true."
+  value       = { for id, disk in google_compute_disk.state : id => { name = disk.name, zone = disk.zone } }
+}
+
 resource "google_compute_disk" "state" {
-  for_each        = local.active_workers
+  for_each        = local.staged_workers
   project         = local.project_id
   zone            = each.value.zone
   name            = "openshell-test-${each.key}-state"

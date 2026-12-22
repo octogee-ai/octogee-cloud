@@ -1,0 +1,276 @@
+package openshellproducer
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
+)
+
+func testCredentials(t testing.TB) ([]byte, tls.Certificate, tls.Certificate, string) {
+	t.Helper()
+	issue := func(serial int64, parent *tls.Certificate, kind x509.ExtKeyUsage) tls.Certificate {
+		public, private, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert := &x509.Certificate{SerialNumber: big.NewInt(serial), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature}
+		issuer, key := cert, private
+		if parent == nil {
+			cert.IsCA = true
+			cert.KeyUsage |= x509.KeyUsageCertSign
+		} else {
+			issuer, key = parent.Leaf, parent.PrivateKey.(ed25519.PrivateKey)
+			cert.ExtKeyUsage = []x509.ExtKeyUsage{kind}
+			if kind == x509.ExtKeyUsageServerAuth {
+				cert.DNSNames = []string{poolHost}
+			}
+		}
+		der, err := x509.CreateCertificate(rand.Reader, cert, issuer, public, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: private, Leaf: leaf}
+	}
+	ca := issue(1, nil, 0)
+	server := issue(2, &ca, x509.ExtKeyUsageServerAuth)
+	client := issue(3, &ca, x509.ExtKeyUsageClientAuth)
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Leaf.Raw}), server, client, fmt.Sprintf("%x", sha256.Sum256(server.Leaf.Raw))
+}
+
+func testDial(s *Sender, addr string) {
+	s.transport.DialContext = func(ctx context.Context, network, dst string) (net.Conn, error) {
+		if dst != poolHost+":9443" {
+			return nil, errors.New("unexpected destination")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+}
+
+func observation(seq int64) usage.Event {
+	return usage.Event{Version: 1, Environment: "test", WorkerID: "node", BootID: "boot", TenantID: "owner", BuilderID: "builder", PlacementID: "lease", Epoch: 3, AttemptID: fmt.Sprint(seq), Kind: usage.AllocationStart, UnixMS: 100000 + seq, MonotonicMS: seq, Sequence: seq}
+}
+func privateDir(t testing.TB) string {
+	t.Helper()
+	d := t.TempDir()
+	if err := os.Chmod(d, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func TestDeliveryAndAmbiguousReply(t *testing.T) {
+	ca, server, cert, pin := testCredentials(t)
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(ca)
+	deliveries := make(chan []usage.Event, 8)
+	replies := make(chan int, 8)
+	for _, status := range []int{307, 503, 204, 409, 204} {
+		replies <- status
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.String() != "/v1/collect" || r.Host != poolHost+":9443" || r.Header.Get("Content-Type") != "application/json" || !r.TLS.PeerCertificates[0].Equal(cert.Leaf) {
+			t.Error("unexpected request")
+		}
+		var rows []usage.Event
+		if err := json.NewDecoder(r.Body).Decode(&rows); err != nil {
+			t.Error(err)
+		}
+		deliveries <- rows
+		w.Header().Set("Location", "https://"+poolHost+":9443/forward")
+		select {
+		case status := <-replies:
+			w.WriteHeader(status)
+		default:
+			t.Error("unexpected retry")
+			w.WriteHeader(500)
+		}
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{server}, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13}
+	srv.StartTLS()
+	defer srv.Close()
+	dir := privateDir(t)
+	a, b := []usage.Event{observation(1), observation(2)}, []usage.Event{observation(3)}
+	for i := range 5 {
+		j, err := Open(dir, "node", "boot")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			for _, batch := range [][]usage.Event{a, b, a} {
+				if err := j.Append(batch); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if i == 4 {
+			if err := j.Append(b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		selected := pin
+		if i == 0 {
+			selected = strings.Repeat("0", 64)
+		}
+		s, err := NewSender("node", ca, cert, selected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		testDial(s, srv.Listener.Addr().String())
+		count, err := j.Flush(t.Context(), s)
+		s.Close()
+		if count != []int{0, 0, 0, 2, 1}[i] || (err == nil) != (i == 4) {
+			t.Fatalf("%d: %d, %v", i, count, err)
+		}
+		if err := j.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(deliveries) != 5 {
+		t.Fatal(len(deliveries))
+	}
+	for _, want := range [][]usage.Event{a, a, a, b, b} {
+		if got := <-deliveries; !reflect.DeepEqual(got, want) {
+			t.Fatalf("unexpected sequence: %+v", got)
+		}
+	}
+	j, err := Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if err := j.Append(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Append([]usage.Event{observation(4)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestJournalIntegrity(t *testing.T) {
+	d := privateDir(t)
+	j, err := Open(d, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(d, "node", "boot"); err == nil {
+		t.Fatal("concurrent writer")
+	}
+	if err := j.Append(make([]usage.Event, 257)); err == nil {
+		t.Fatal("oversized batch")
+	}
+	if err := j.Append([]usage.Event{observation(1), observation(3)}); err == nil {
+		t.Fatal("partial gap")
+	}
+	if err := j.Append([]usage.Event{observation(1)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*usage.Event){
+		func(e *usage.Event) { e.WorkerID = "other" }, func(e *usage.Event) { e.Environment = "prod" }, func(e *usage.Event) { e.BootID = "different" },
+		func(e *usage.Event) { e.Sequence = 3 }, func(e *usage.Event) { e.Sequence = 1 }, func(e *usage.Event) { e.MonotonicMS = 0 },
+	} {
+		event := observation(2)
+		mutate(&event)
+		if j.Append([]usage.Event{event}) == nil {
+			t.Fatal("accepted invalid event")
+		}
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(d, "node", "another"); err == nil {
+		t.Fatal("rebound boot")
+	}
+	files, err := os.ReadDir(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if err := os.WriteFile(d+"/"+f.Name(), []byte("partial"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Open(d, "node", "boot"); err == nil {
+		t.Fatal("silent corruption")
+	}
+}
+
+func BenchmarkAppend256(b *testing.B) {
+	var j *Journal
+	var seq int64
+	batch := make([]usage.Event, 256)
+	for b.Loop() {
+		if seq%32768 == 0 {
+			if j != nil {
+				j.Close()
+			}
+			var err error
+			j, err = Open(privateDir(b), "node", "boot")
+			if err != nil {
+				b.Fatal(err)
+			}
+			seq = 0
+		}
+		for i := range batch {
+			seq++
+			batch[i] = observation(seq)
+		}
+		if err := j.Append(batch); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if j != nil {
+		j.Close()
+	}
+}
+
+func TestPressureDoesNotOverwriteEvidence(t *testing.T) {
+	d := privateDir(t)
+	j, err := Open(d, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for seq := int64(1); seq <= 128; seq++ {
+		if err := j.Append([]usage.Event{observation(seq)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j, err = Open(d, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if !errors.Is(j.Append([]usage.Event{observation(129)}), ErrFull) {
+		t.Fatal("overwrote queued evidence")
+	}
+	if err := j.Append([]usage.Event{observation(1)}); err != nil {
+		t.Fatal("lost first receipt", err)
+	}
+	if n, err := j.Flush(t.Context(), &Sender{worker: "another"}); n != 0 || err == nil {
+		t.Fatal("accepted alternate sender")
+	}
+}

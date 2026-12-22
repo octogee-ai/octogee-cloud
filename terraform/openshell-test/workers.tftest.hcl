@@ -166,11 +166,13 @@ run "reserve_address_before_bootstrap" {
   assert {
     condition = (
       output.worker_addresses["alpha"] == "10.128.0.44" && length(output.helm_values.workers) == 0 &&
-      length(google_compute_instance.worker) == 0 && length(google_compute_disk.state) == 0 &&
+      length(google_compute_instance.worker) == 0 && length(google_compute_disk.boot) == 0 &&
+      google_compute_disk.state["alpha"].name == "openshell-test-alpha-state" &&
+      google_compute_disk.state["alpha"].zone == "us-central1-a" &&
       length(google_compute_firewall.worker) == 0 && length(google_service_account.worker) == 0 &&
       length(google_secret_manager_secret_iam_member.bootstrap) == 0
     )
-    error_message = "Reserve a private IP for mTLS before creating worker IAM, disks, VM or routes."
+    error_message = "Stage a private IP and dedicated state disk before creating IAM, boot disks, VMs or routes."
   }
 }
 
