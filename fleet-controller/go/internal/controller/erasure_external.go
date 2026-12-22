@@ -68,7 +68,6 @@ func (d *deploymentReconciler) openShellCleaner() (migration.OpenShellWorkspaceC
 		Binary:          cliBin,
 		Gateway:         gw,
 		GatewayEndpoint: endpoint,
-		GatewayID:       strings.TrimSpace(d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_ID"]),
 		ClientTLSDir:    clientTLSDir,
 	}, nil
 }

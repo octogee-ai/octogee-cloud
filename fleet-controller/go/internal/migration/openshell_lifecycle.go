@@ -90,6 +90,21 @@ type CliOpenShellWorkspaceCleaner struct {
 	Timeout      time.Duration
 	Env          []string
 	Run          CommandRunner
+	sleep        func(context.Context, time.Duration) error
+}
+
+func (c *CliOpenShellWorkspaceCleaner) wait(ctx context.Context, d time.Duration) error {
+	if c.sleep != nil {
+		return c.sleep(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func validateOpenShellGatewayEndpoint(endpoint string) (string, error) {
@@ -277,7 +292,7 @@ func (c *CliOpenShellWorkspaceCleaner) sandboxes(ctx context.Context, workspace 
 			return nil, nil, fmt.Errorf("unexpected OpenShell sandbox identity in %s", workspace)
 		}
 		switch s.Phase {
-		case "Ready", "Stopping", "Stopped", "Deleting":
+		case "Pending", "Provisioning", "Creating", "Starting", "Ready", "Stopping", "Stopped", "Failed", "Error", "Deleting":
 		default:
 			return nil, nil, fmt.Errorf("unexpected OpenShell sandbox phase in %s", workspace)
 		}
@@ -290,10 +305,13 @@ func (c *CliOpenShellWorkspaceCleaner) sandboxes(ctx context.Context, workspace 
 func (c *CliOpenShellWorkspaceCleaner) PurgeWorkspace(ctx context.Context, workspace string) error {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
+	const maxDeletePolls = 10
 	var workspaceID, gateway string
 	var previous map[string]string
 	var pendingID, pendingAction string
 	var revoked, deleting bool
+	var deletePolls int
+	deleteBackoff := 100 * time.Millisecond
 	for {
 		w, err := c.lookup(ctx, workspace)
 		if err != nil {
@@ -310,7 +328,17 @@ func (c *CliOpenShellWorkspaceCleaner) PurgeWorkspace(ctx context.Context, works
 		}
 		workspaceID, gateway = w.ID, subject
 		if deleting {
-			return fmt.Errorf("OpenShell workspace %s remains after deletion", workspace)
+			if deletePolls >= maxDeletePolls {
+				return fmt.Errorf("OpenShell workspace %s remains after deletion", workspace)
+			}
+			deletePolls++
+			if err := c.wait(ctx, deleteBackoff); err != nil {
+				return fmt.Errorf("OpenShell workspace %s remains after deletion: %w", workspace, err)
+			}
+			if deleteBackoff < time.Second {
+				deleteBackoff = min(deleteBackoff*2, time.Second)
+			}
+			continue
 		}
 
 		rows, current, err := c.sandboxes(ctx, workspace, previous)
@@ -356,17 +384,15 @@ func (c *CliOpenShellWorkspaceCleaner) PurgeWorkspace(ctx context.Context, works
 			pendingID, pendingAction = s.ID, "stop"
 			continue
 		}
-		if s.Phase == "Stopped" && (s.ID != pendingID || pendingAction == "stop") {
+		if (s.Phase == "Stopped" || s.Phase == "Failed" || s.Phase == "Error") && (s.ID != pendingID || pendingAction == "stop") {
 			if _, err := c.command(ctx, "--workspace", workspace, "sandbox", "delete", s.Name); err != nil {
 				return err
 			}
 			pendingID, pendingAction = s.ID, "delete"
 			continue
 		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("waiting for OpenShell sandbox %s in %s: %w", s.Name, workspace, ctx.Err())
-		case <-time.After(time.Second):
+		if err := c.wait(ctx, time.Second); err != nil {
+			return fmt.Errorf("waiting for OpenShell sandbox %s in %s: %w", s.Name, workspace, err)
 		}
 	}
 }

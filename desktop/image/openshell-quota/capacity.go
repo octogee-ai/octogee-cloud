@@ -17,10 +17,10 @@ const (
 	workspaceKey = "openshell.ai/sandbox-workspace"
 	sandboxKey   = "openshell.ai/sandbox-id"
 
-	maxWorkspaceSandboxes = 2
-	maxWorkerSandboxes    = 4
-	minFreeBytes          = 4 << 30
-	minFreeInodes         = 65536
+	defaultMaxWorkspaceSandboxes = 2
+	defaultMaxWorkerSandboxes    = 4
+	minFreeBytes                 = 4 << 30
+	minFreeInodes                = 65536
 )
 
 // The workload identity comes from the driver, never from arbitrary template

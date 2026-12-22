@@ -210,3 +210,43 @@ func TestPurgeUsesDriverIdentityBeforeTemplateLabels(t *testing.T) {
 		t.Fatalf("removed %d owned containers: %v", n, err)
 	}
 }
+
+func TestQuotaEnvOverridesRetainedCaps(t *testing.T) {
+	t.Setenv("OCTO_OPENSHELL_MAX_CONTAINERS", "6")
+	t.Setenv("OCTO_OPENSHELL_MAX_WORKSPACE_CONTAINERS", "3")
+	cfg, err := loadQuotaConfig()
+	if err != nil {
+		t.Fatalf("loadQuotaConfig: %v", err)
+	}
+	cfg.stateDir = t.TempDir()
+	cfg.supervisorPinFile = ""
+	cfg.free = func(string) (storage, error) { return storage{minFreeBytes, minFreeInodes, false}, nil }
+
+	tr := newFakeDockerTransport()
+	h := newHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Labels map[string]string }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		id := body.Labels["openshell.ai/sandbox-id"]
+		tr.mu.Lock()
+		tr.containers[id] = &fakeContainer{id: id, name: r.URL.Query().Get("name"), state: "exited", cgroupParent: slice, labels: body.Labels}
+		tr.mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}), func() error { return nil }, tr, cfg)
+
+	// Workspace cap overridden to 3 (previously silently capped at 2).
+	for i := 1; i <= 3; i++ {
+		expectResult(t, h, createRequest(sharedName+fmt.Sprintf("-%d", i), driverLabels(shared, fmt.Sprintf("s-%d", i))), http.StatusCreated)
+	}
+	expectResult(t, h, createRequest(sharedName+"-4", driverLabels(shared, "s-4")), http.StatusTooManyRequests)
+
+	// Total cap overridden to 6 (previously silently capped at 4).
+	const otherWS = "ocw-0123456789abcde"
+	otherName := "openshell-" + otherWS + "--oc-25kkfhek1cah1eyt-01d3a20f-439d-4438-a52f-da58fcead349"
+	for i := 1; i <= 3; i++ {
+		expectResult(t, h, createRequest(otherName+fmt.Sprintf("-%d", i), driverLabels(otherWS, fmt.Sprintf("o-%d", i))), http.StatusCreated)
+	}
+	expectResult(t, h, createRequest(builderName, driverLabels(builder, "b-1")), http.StatusTooManyRequests)
+}
