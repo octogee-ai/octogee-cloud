@@ -72,13 +72,13 @@ func TestPostgresProjectBirthRejectsRetainedStoreAndSurvivesRestart(t *testing.T
 	oldPath := filepath.Join(root, "retired")
 	must(os.WriteFile(oldPath, nil, 0600))
 	staleRoot := filepath.Join(root, "late")
-	must(restart().prepareProjectBirths(ctx, staleRoot, snap))
+	must(restart().reserveProjectBirth(ctx, runtimerestore.AgentStorePath(staleRoot, agent), snap.ProjectAgents[0].StoreGeneration))
 	old := store(1)
 	defer db.Exec(ctx, "DROP SCHEMA "+old.Schema+" CASCADE")
 	write(oldPath, old)
 	stalePath := runtimerestore.AgentStorePath(staleRoot, agent)
 	must(os.Rename(oldPath, stalePath))
-	must(restart().prepareProjectBirths(ctx, staleRoot, snap))
+	must(restart().reserveProjectBirth(ctx, runtimerestore.AgentStorePath(staleRoot, agent), snap.ProjectAgents[0].StoreGeneration))
 	check(staleRoot, old, "")
 	retained, err := restart().mountAnchorOps.ReadPostgresAgentAnchor(ctx, stalePath)
 	must(err)
@@ -87,13 +87,13 @@ func TestPostgresProjectBirthRejectsRetainedStoreAndSurvivesRestart(t *testing.T
 	}
 
 	// Retry after PG initialization but before SQLite commits its identity.
-	must(restart().prepareProjectBirths(ctx, root, snap))
+	must(restart().reserveProjectBirth(ctx, runtimerestore.AgentStorePath(root, agent), snap.ProjectAgents[0].StoreGeneration))
 	path := runtimerestore.AgentStorePath(root, agent)
 	pending, err := os.Lstat(path)
 	must(err)
 	fresh := store(2)
 	defer db.Exec(ctx, "DROP SCHEMA "+fresh.Schema+" CASCADE")
-	must(restart().prepareProjectBirths(ctx, root, snap))
+	must(restart().reserveProjectBirth(ctx, runtimerestore.AgentStorePath(root, agent), snap.ProjectAgents[0].StoreGeneration))
 	write(path, fresh)
 	current, err := os.Lstat(path)
 	must(err)
@@ -106,6 +106,32 @@ func TestPostgresProjectBirthRejectsRetainedStoreAndSurvivesRestart(t *testing.T
 	must(unix.Setxattr(path, birthAttr, []byte("current"), 0))
 	check(root, fresh, "")
 	must(unix.Removexattr(path, birthAttr))
-	must(restart().prepareProjectBirths(ctx, root, snap))
+	must(restart().reserveProjectBirth(ctx, runtimerestore.AgentStorePath(root, agent), snap.ProjectAgents[0].StoreGeneration))
 	check(root, fresh, "")
+
+	// After rehydration a verified broker registration is sufficient without
+	// a local receipt. A mismatched recorded identity is never sufficient.
+	for _, isolated := range []bool{false, true} {
+		l := restart()
+		l.Isolated = isolated
+		l.LookupEnv = func(k string) string {
+			if k == "OPENCLAW_STATE_DIR" {
+				return root
+			}
+			return ""
+		}
+		current, err := l.projectRoster(ctx, snap, []fleetbroker.AgentAnchor{fresh}, true)
+		must(err)
+		if !current.ProjectAgents[0].Active() {
+			t.Fatal("recorded restore was quarantined")
+		}
+		mismatch, err := l.projectRoster(ctx, snap, []fleetbroker.AgentAnchor{old}, true)
+		must(err)
+		if mismatch.ProjectAgents[0].Active() {
+			t.Fatal("wrong store admitted on restore")
+		}
+		if _, err := l.projectRoster(ctx, snap, []fleetbroker.AgentAnchor{old}, false); err == nil {
+			t.Fatal("mismatched identity passed final mount check")
+		}
+	}
 }

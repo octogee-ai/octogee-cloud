@@ -925,6 +925,7 @@ type LifecycleService struct {
 	SyncProfiles   profileSyncFunc
 	mountAnchorOps runtimerestore.AnchorOps
 	projectBirthMu sync.Mutex
+	readBirthAttr  func(int, string, []byte) (int, error)
 	mountProfiles  prebootconfig.BrokerProfileSweepOptions
 	GatewayID      string
 	GatewayClass   string
@@ -1575,6 +1576,10 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 			return err
 		}
 	}
+	snap, err = l.projectMountSnapshot(ctx, snap, true)
+	if err != nil {
+		return err
+	}
 	pending, err := captureProjectBaselines(ctx, l.RPC, snap)
 	if err != nil {
 		return err
@@ -1819,7 +1824,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 
 	stage = "config"
 	if l.Isolated && heldCurrent == nil {
-		if err := l.prepareProjectBirths(ctx, runtimerestore.OpenClawStateRoot(l.LookupEnv), snap); err != nil {
+		if _, err := l.projectMountSnapshot(ctx, snap, false); err != nil {
 			return err
 		}
 	}

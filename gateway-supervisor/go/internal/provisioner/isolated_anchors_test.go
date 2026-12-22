@@ -3,6 +3,7 @@ package provisioner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -253,7 +255,7 @@ func TestReportServingAnchorsCachesStatFingerprintBeforeAnchorReads(t *testing.T
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.prepareProjectBirths(t.Context(), root, snap); err != nil {
+	if err := l.reserveProjectBirth(t.Context(), path, snap.ProjectAgents[0].StoreGeneration); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte("app"), 0600); err != nil {
@@ -278,17 +280,31 @@ func TestReportServingAnchorsCachesStatFingerprintBeforeAnchorReads(t *testing.T
 		}
 	}
 	const first = "44444444-4444-4444-8444-444444444444"
+	ops.anchors[path] = runtimerestore.PostgresAnchor{StoreID: first, Schema: "app1"}
+	before := reportCalls.Load()
+	l.readBirthAttr = func(int, string, []byte) (int, error) { return 0, syscall.EIO }
+	if err := l.reportServingAnchors(t.Context()); !errors.Is(err, syscall.EIO) || reportCalls.Load() != before {
+		t.Fatal("transient receipt failure was published")
+	}
+	l.readBirthAttr = nil
+	if err := l.reportServingAnchors(t.Context()); err != nil || reportCalls.Load() != before+1 || report.ProjectStoreBirths[first] != "first" {
+		t.Fatal("unchanged store did not retry after EIO")
+	}
 	checkBirth(first, "first")
 	retry := "activation-retry"
 	snap.ProjectAgents[0].ActivationID = &retry
-	if err := l.prepareProjectBirths(t.Context(), root, snap); err != nil {
+	if err := l.reserveProjectBirth(t.Context(), path, snap.ProjectAgents[0].StoreGeneration); err != nil {
 		t.Fatal(err)
 	}
 	checkBirth(first, "first")
 	checkBirth("55555555-5555-4555-8555-555555555555", "")
 	snap.ProjectAgents[0].StoreGeneration = "replacement"
-	if err := l.prepareProjectBirths(t.Context(), root, snap); err != nil {
+	if err := l.reserveProjectBirth(t.Context(), path, snap.ProjectAgents[0].StoreGeneration); err != nil {
 		t.Fatal(err)
 	}
 	checkBirth(first, "")
+	projected, err := l.projectMountSnapshot(t.Context(), snap, true)
+	if err != nil || projected.ProjectAgents[0].Active() || !snap.ProjectAgents[0].Active() {
+		t.Fatal("stale Builder store admitted or input mutated")
+	}
 }

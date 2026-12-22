@@ -1,15 +1,19 @@
 package fleetbroker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
-	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 )
 
 type anchorFixture struct {
@@ -331,5 +335,98 @@ func TestIsolatedAnchorReportKeepsServiceStoresSeparateFromProjects(t *testing.T
 	got := anchorCall(t, f, bound, recoveryObject{"uid": "u1"}, 200)
 	if !sameRecoveryValue(got["anchors"], []any{coach, router}) || !sameRecoveryValue(got["state"], state) || !sameRecoveryValue(got["auxiliary"], []any{board}) {
 		t.Fatalf("missing service stores: %v", got)
+	}
+}
+
+// Exercise a completed callback whose commit fails or is retried. The first
+// attempt runs against a disposable copy just as a rolled-back transaction does.
+type retryingBirthStore struct {
+	*anchorFixture
+	rollback bool
+}
+
+func (s *retryingBirthStore) Transaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
+	discarded := *s.anchorFixture
+	discarded.rows = slices.Clone(discarded.rows)
+	if err := fn(&discarded); err != nil {
+		return err
+	}
+	if s.rollback {
+		return errors.New("commit failed")
+	}
+	return fn(s.anchorFixture)
+}
+
+func TestProjectBirthLogOnlyAfterCommit(t *testing.T) {
+	for _, class := range []string{"shared", "isolated"} {
+		t.Run(class, func(t *testing.T) {
+			base, bound := snapshotFixture()
+			f := &anchorFixture{recoveryFixture: &recoveryFixture{mockFleetStore: base}}
+			if class == "isolated" {
+				f, bound = isolatedAnchorFixture()
+			}
+			p := &f.projects["alice"][0]
+			p.OwnerUID, p.Agent, p.StoreGeneration = "u1", recoveryObject{"status": "ready"}, "replacement"
+			store := &retryingBirthStore{anchorFixture: f}
+			var logs bytes.Buffer
+			deps := FleetDeps{Store: store, Now: func() time.Time { return time.UnixMilli(1000000) }, Logger: servicelogger.New("platform", servicelogger.WithWriter(&logs), servicelogger.WithEnvLookup(func(string) string { return "" }))}
+			coach, app := testAnchor("1", "coach"), testAnchor("2", "new_schema")
+			app["agentId"] = "octogee-alice-proj-app1-coach"
+			request := recoveryObject{"slug": "alice", "uid": "u1", "assignmentEpoch": 2, "assignmentState": "serving", "configuredAgentIds": []any{coach["agentId"], app["agentId"]}, "anchors": []any{coach, app}}
+			report := func(status int) {
+				t.Helper()
+				raw, err := json.Marshal(request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				postFleet(t, deps, bound, "/agent-anchors/report", string(raw), status)
+			}
+			report(204) // Legacy report commits only the workspace coach.
+			id := app["storeId"].(string)
+			request["projectStoreBirths"] = recoveryObject{id: p.StoreGeneration}
+			// A retired UUID stays retired even when its schema and proof change.
+			f.retired = map[string]bool{id: true}
+			if class == "shared" {
+				report(409)
+			} else {
+				report(204)
+			}
+			f.retired = nil
+			store.rollback = true
+			report(503)
+			if logs.Len() != 0 || len(f.rows) != 1 {
+				t.Fatal("published an uncommitted or unproven replacement")
+			}
+			store.rollback = false
+			report(204)
+			report(204) // Idempotent replay cannot count twice.
+			var event map[string]any
+			if err := json.Unmarshal(logs.Bytes(), &event); err != nil || event["message"] != "Project store registration committed" || event["gatewayClass"] != class || event["count"] != float64(1) || len(event) != 6 {
+				t.Fatalf("expected one redacted committed event, got %q", logs.String())
+			}
+		})
+	}
+}
+
+func TestMissingProjectProofCannotBypassAssignmentConflict(t *testing.T) {
+	for _, class := range []string{"shared", "isolated"} {
+		t.Run(class, func(t *testing.T) {
+			store, bound := snapshotFixture()
+			f := &anchorFixture{recoveryFixture: &recoveryFixture{mockFleetStore: store}}
+			app := testAnchor("2", "replacement")
+			const id = "octogee-alice-proj-app1-coach"
+			app["agentId"] = id
+			if class == "isolated" {
+				f, bound = isolatedAnchorFixture()
+				foreign := "gw-other"
+				f.rows = []agentRow{{AgentID: id, Kind: "agent", StoreID: app["storeId"].(string), Schema: "replacement", GatewayID: &foreign}}
+			} else {
+				f.assignments["gw1"][0].State = "quiescing"
+			}
+			pr := &f.projects["alice"][0]
+			pr.OwnerUID, pr.Agent, pr.StoreGeneration = "u1", recoveryObject{}, "current"
+			anchorCall(t, f, bound, recoveryObject{"uid": "u1", "assignmentEpoch": 2, "assignmentState": f.assignments["gw1"][0].State,
+				"configuredAgentIds": []string{id}, "anchors": []any{app}}, 409)
+		})
 	}
 }

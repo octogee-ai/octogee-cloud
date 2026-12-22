@@ -57,13 +57,14 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 	}))
 	broker := fleetbroker.NewHandler(fleetbroker.FleetDeps{Store: &fleetbroker.PlatformStateFleetStore{Store: db}})
 	bound := middleware.BoundTenant{Kind: "gateway", GatewayID: "shared-a", PodName: "octogee-gateway-shared-a-p1", PodUID: "p1"}
+	projectSchema := "agent_alice_app"
 	report := func(storeID string, want int, proof ...string) {
 		t.Helper()
 		ids := []string{"octogee-alice-coach"}
 		anchors := []map[string]string{{"agentId": ids[0], "schema": "coach", "storeId": "11111111-aaaa-bbbb-cccc-dddddddddddd"}}
 		if storeID != "" {
 			ids = append(ids, agent)
-			anchors = append(anchors, map[string]string{"agentId": agent, "schema": "agent_alice_app", "storeId": storeID})
+			anchors = append(anchors, map[string]string{"agentId": agent, "schema": projectSchema, "storeId": storeID})
 		}
 		payload := map[string]any{"slug": "alice", "uid": "u1", "assignmentEpoch": 2, "assignmentState": "serving", "configuredAgentIds": ids, "anchors": anchors}
 		if len(proof) > 0 {
@@ -223,6 +224,11 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 	must(err)
 	if len(previous) != 1 || previous[0].StoreGeneration == "" {
 		t.Fatal("no generation after anchored removal")
+	}
+	projectSchema = "agent_alice_replacement"
+	report(oldStore, 409, previous[0].StoreGeneration)
+	if stored() {
+		t.Fatal("retired UUID reappeared under a new schema with a current proof")
 	}
 	report("33333333-aaaa-bbbb-cccc-dddddddddddd", 204, previous[0].StoreGeneration)
 	if !stored() {

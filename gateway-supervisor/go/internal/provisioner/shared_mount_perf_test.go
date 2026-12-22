@@ -182,7 +182,11 @@ func TestRegisterSharedAgentsAvoidsRedundantAnchorReadsAndVerifications(t *testi
 		{ProjectID: "p2", Enabled: true, Token: &token, StoreGeneration: "fresh"},
 	}}
 
-	if err := l.registerSharedAgents(context.Background(), snap, entries, ids, nil); err != nil {
+	admitted, err := l.projectMountSnapshot(t.Context(), snap, true)
+	if err != nil || !admitted.ProjectAgents[1].Active() {
+		t.Fatal("fresh project unavailable")
+	}
+	if err := l.registerSharedAgents(context.Background(), admitted, entries, ids, nil); err != nil {
 		t.Fatalf("registerSharedAgents failed: %v", err)
 	}
 	if !reported {
@@ -191,7 +195,17 @@ func TestRegisterSharedAgentsAvoidsRedundantAnchorReadsAndVerifications(t *testi
 	if got := ops.queries.Load(); got != 6 {
 		t.Fatalf("expected exactly 6 Postgres verification queries (2 per unique anchor x 3 agents), got %d", got)
 	}
-	if got := ops.reads.Load(); got != 7 {
-		t.Fatalf("expected 6 ordinary local reads plus 1 identity check on the freshly reserved store, got %d", got)
+	if got := ops.reads.Load(); got != 8 {
+		t.Fatalf("expected 6 ordinary local reads plus landed and newly reserved identity checks, got %d", got)
+	}
+
+	snap.ProjectAgents[1].StoreGeneration = "replacement"
+	projected, err := l.projectMountSnapshot(t.Context(), snap, true)
+	if err != nil || !projected.ProjectAgents[0].Active() || projected.ProjectAgents[1].Active() || !snap.ProjectAgents[1].Active() {
+		t.Fatal("Shared mount did not isolate stale project")
+	}
+	entries = BuildProjectAgentEntries(snap.Slug, root, l.AgentsDir, projected.ProjectAgents, "model", false, lookup)
+	if len(entries) != 1 || entries[0]["id"] != landedID {
+		t.Fatal("stale project reached the Shared roster")
 	}
 }

@@ -136,7 +136,7 @@ func (l *LifecycleService) registerSharedAgents(ctx context.Context, snap *Broke
 	}
 	stage = "agent-create"
 	if heldCurrent == nil {
-		if err := l.prepareProjectBirths(ctx, root, snap); err != nil {
+		if _, err := l.projectRoster(ctx, snap, recorded.Anchors, false); err != nil {
 			return err
 		}
 	}

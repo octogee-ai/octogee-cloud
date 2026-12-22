@@ -326,10 +326,22 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 		}
 	}
 	accepted := rows[:0]
+	registrations := 0
 	births := asObject(s.body["projectStoreBirths"])
 	for _, row := range rows {
 		key := anchorKey(row)
 		prior, known := existing[key]
+		// Withholding a legacy unproven row must not bypass custody fences.
+		if !known && shared && a.State != "serving" {
+			return nil, errAnchorConflict
+		}
+		if !shared && gen == nil && !known {
+			for _, foreign := range s.rows {
+				if anchorKey(foreign) == key {
+					return nil, errAnchorConflict
+				}
+			}
+		}
 		// Shared mounts report the desired snapshot. Builder checkpoints report
 		// the on-disk roster, which may include a project awaiting detachment.
 		if isProject(row) {
@@ -342,6 +354,9 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 					continue
 				}
 				refused = births[row.StoreID] != project.StoreGeneration
+				if !refused {
+					registrations++
+				}
 			}
 			if refused {
 				if shared {
@@ -350,15 +365,8 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 				continue
 			}
 		}
-		if known && (prior.StoreID != row.StoreID || prior.Schema != row.Schema) || !known && shared && a.State != "serving" {
+		if known && (prior.StoreID != row.StoreID || prior.Schema != row.Schema) {
 			return nil, errAnchorConflict
-		}
-		if !shared && gen == nil && !known {
-			for _, foreign := range s.rows {
-				if anchorKey(foreign) == key {
-					return nil, errAnchorConflict
-				}
-			}
 		}
 		accepted = append(accepted, row)
 	}
@@ -386,6 +394,9 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 		if err := tx.recordAnchor(ctx, s.uid, row); err != nil {
 			return nil, err
 		}
+	}
+	if registrations > 0 {
+		return recoveryObject{"projectRegistrations": registrations, "gatewayClass": root.GatewayClass}, nil
 	}
 	return nil, nil
 }
@@ -434,6 +445,11 @@ func handleAgentAnchors(w http.ResponseWriter, r *http.Request, d FleetDeps, rep
 	case err != nil:
 		server.WriteError(w, 503, "store_unavailable")
 	case report:
+		// A serializable retry replaces the result. Emit only after commit,
+		// without request identity, store identifiers or submitted proofs.
+		if count, _ := result["projectRegistrations"].(int); count > 0 && d.Logger != nil {
+			d.Logger.Info("Project store registration committed", recoveryObject{"gatewayClass": result["gatewayClass"], "count": count})
+		}
 		w.WriteHeader(204)
 	default:
 		server.WriteJSON(w, 200, result)
