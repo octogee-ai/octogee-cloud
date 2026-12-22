@@ -76,6 +76,13 @@ func TestOwnerGitCredential(t *testing.T) {
 	call(`{"actorUid":"u1","access":"write"}`, 403, "project_owner_required")
 	active := true
 	p.OwnerActive = &active
+	p.PendingDeletion = &archived
+	call(`{"actorUid":"u1","access":"read"}`, 403, "project_owner_required")
+	p.PendingDeletion = nil
+	suspended := "suspended"
+	p.CommercialLifecycleStatus = &suspended
+	call(`{"actorUid":"u1","access":"read"}`, 403, "project_owner_required")
+	p.CommercialLifecycleStatus = nil
 	p.RepoSource = map[string]any{"provider": "github", "owner": "acme", "repo": "demo"}
 	call(`{"actorUid":"u1","access":"read"}`, 409, "external_repo_not_supported")
 	p.RepoSource = nil
