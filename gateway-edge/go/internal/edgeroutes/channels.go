@@ -19,6 +19,9 @@ import (
 
 const maxModelRefLength = 128
 
+// Match Fleet's upper bound for clock skew. Never relax the wake boundary.
+const maxChannelClockSkewMs = 15_000
+
 var validModelRefRe = regexp.MustCompile(`(?i)^[a-z0-9][a-z0-9._:-]*(/[a-z0-9][a-z0-9._:-]*){1,2}$`)
 var reasoningEffortRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 var channelSessionRouteRe = regexp.MustCompile(`^agent:([^:]+):mattermost:(group|channel):([a-z0-9]{26})$`)
@@ -165,6 +168,10 @@ func channelAgentReadyAt(scope ChannelReadinessScope, snap ReadinessSnapshot, no
 		return false
 	}
 	channelsMap, _ := toMap(snap.Channels)
+	// During a connector reload OpenClaw can return recorded account state.
+	if channelsMap["partial"] == true {
+		return false
+	}
 	chanAccounts, _ := toMap(channelsMap["channelAccounts"])
 	accounts, ok := chanAccounts["mattermost"].([]any)
 	if !ok {
@@ -175,18 +182,22 @@ func channelAgentReadyAt(scope ChannelReadinessScope, snap ReadinessSnapshot, no
 		if !ok {
 			continue
 		}
-		if acc["ingressUnavailable"] == true {
+		if acc["accountId"] != accountID || acc["ingressUnavailable"] == true || acc["running"] != true || acc["connected"] != true {
 			continue
 		}
-		if scope.VMStartedAt > 0 && now-scope.VMStartedAt < 45000 && unixMillis(acc["lastConnectedAt"]) < scope.VMStartedAt {
-			continue
-		}
-		running, _ := acc["running"].(bool)
-		connected, _ := acc["connected"].(bool)
 		lifecycle, hasLC := acc["lifecycle"]
-		if acc["accountId"] == accountID && running && connected && (!hasLC || lifecycle == "ready") {
-			return true
+		if scope.VMStartedAt > 0 {
+			// Mattermost opens with lifecycle "starting" and can retain the
+			// previous connection time. The auth ACK sets "ready" and a new
+			// timestamp together. Require both on a VM, even after a long thaw.
+			connectedAt := unixMillis(acc["lastConnectedAt"])
+			if lifecycle != "ready" || connectedAt < scope.VMStartedAt || connectedAt > now+maxChannelClockSkewMs {
+				continue
+			}
+		} else if hasLC && lifecycle != "ready" {
+			continue
 		}
+		return true
 	}
 	return false
 }
@@ -350,7 +361,7 @@ func NewChannelAgentReadinessHandler(cfg ChannelAgentReadinessConfig) http.Handl
 			if err != nil {
 				return false, err
 			}
-			chanRes, err := call("channels.status", map[string]any{})
+			chanRes, err := call("channels.status", map[string]any{"channel": "mattermost"})
 			if err != nil {
 				return false, err
 			}

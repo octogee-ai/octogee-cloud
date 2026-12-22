@@ -31,6 +31,47 @@ func TestGatewayTelemetry(t *testing.T) {
 	}
 }
 
+func TestResumedBuilderReadiness(t *testing.T) {
+	const now = int64(1797899508000)
+	root := platformstate.GatewayRoot{GatewayID: "builder", GatewayClass: "isolated", DesiredStatus: "running"}
+	for _, tc := range []struct {
+		name, power, want string
+		start, heartbeat  any
+	}{
+		{"still suspended", "SUSPENDED", "booting", now - 300000, now - 77000},
+		{"power not yet observed", "", "booting", now - 14000, now - 1000},
+		{"guest provisioning", "PROVISIONING", "booting", now - 14000, now - 1000},
+		{"guest staging", "STAGING", "booting", now - 14000, now - 1000},
+		{"guest repairing", "REPAIRING", "booting", now - 14000, now - 1000},
+		{"running at wake boundary", "RUNNING", "ready", now - 14000, now - 14000},
+		{"heartbeat predates resume", "RUNNING", "booting", now - 14000, now - 77000},
+		{"missing heartbeat time", "RUNNING", "booting", now - 14000, nil},
+		{"missing boot time", "RUNNING", "booting", nil, now - 1000},
+		{"first fresh heartbeat", "RUNNING", "ready", now - 14000, now - 1000},
+		{"heartbeat expired", "RUNNING", "unreachable", now - 400000, now - 300000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := platformstate.FleetRegistryRecord{GatewayID: root.GatewayID, Runtime: new("gce-vm"),
+				VM: placementRow{"startedAt": tc.start}, VMInstance: placementRow{"replicas": 1},
+				Heartbeat: placementRow{"status": "ready", "startedAt": now - 600000, "lastHeartbeatAt": tc.heartbeat, "mountedCustomers": []any{"alex"}}}
+			if tc.power != "" {
+				rt.VM["status"] = tc.power
+			}
+			summary := placementRow{}
+			enrichGatewaySummary(summary, root, rt, nil, nil, now)
+			snapshot := placementSnapshot{roots: []platformstate.GatewayRoot{root}, runtimes: []platformstate.FleetRegistryRecord{rt}, now: time.UnixMilli(now)}
+			view, err := snapshot.view()
+			if err != nil {
+				t.Fatal(err)
+			}
+			placement := view["gateways"].([]placementRow)[0]
+			if summary["status"] != tc.want || placement["status"] != tc.want {
+				t.Fatalf("gateway status %v, placement %v, want %s", summary["status"], placement["status"], tc.want)
+			}
+		})
+	}
+}
+
 type placementRow = map[string]any
 
 type placementFixture struct {
