@@ -25,16 +25,11 @@ supportedArchitectures:
     - arm64
 
 minimumReleaseAge: 10080
-minimumReleaseAgeExclude:
-  - "@google-cloud/storage@9.1.0"
 
 ignoreWorkspaceCycles: true
 
 publicHoistPattern:
-  - "@aws-sdk/client-sts"
   - "@google-cloud/kms"
-  - "@google-cloud/storage"
-  - sharp
 
 allowBuilds:
   "@firebase/util": true

@@ -106,7 +106,7 @@ The [isolated gateway](#an-isolated-gateway) requires amd64.
 On amd64, choose **one** of these paths from the repository root.
 
 **Tagged release.** [Cloud v0.4.3](https://github.com/octogee-ai/octogee-cloud/releases/tag/v0.4.3)
-includes Project home and was tested with Fleet v0.6.0. The
+includes Project home and was tested with Fleet v0.8.1. The
 [Fleet installation step](#operate-the-fleet) reads the pin from the checkout.
 
 ```bash

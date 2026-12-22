@@ -86,7 +86,7 @@ do not mean to give the cluster before you run it.
 
 Choose a checkout before starting the installer. For the Medium gateway
 and OpenClaw UI, [Cloud v0.4.3](https://github.com/octogee-ai/octogee-cloud/releases/tag/v0.4.3)
-includes Project home and the Medium profile. Its smoke tests use Fleet v0.6.0.
+includes Project home and the Medium profile. Its smoke tests use Fleet v0.8.1.
 
 ```bash
 git checkout v0.4.3
