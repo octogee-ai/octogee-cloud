@@ -49,6 +49,8 @@ func init() {
 	os.Exit(126)
 }
 
+// Defense in depth for the trusted, pinned CLI. Process-tree teardown on
+// controller loss also requires the controller to own its PID namespace.
 // OpenShell needs threads, never child processes. Restrict the thread
 // that execs the CLI, inherited by all of its threads. clone3 passes flags
 // indirectly, so return ENOSYS to select libc's inspectable clone fallback.

@@ -16,7 +16,7 @@ import (
 )
 
 func TestCancelTerminatesProvider(t *testing.T) {
-	cancelBlockedProvider(t, nil)
+	assertBlockedProviderStops(t, false, context.Canceled, func(_ int, cancel context.CancelFunc) { cancel() })
 }
 
 // Run the package's compiled test binary inside the actual provider sandbox.
@@ -37,6 +37,7 @@ func blockedProvider(t *testing.T, dir string) string {
 	}
 	script := `#!/bin/sh
 cd "$XDG_CONFIG_HOME" || exit 1
+if [ -f redirect ]; then exec >/dev/null; fi
 exec ./probe -test.run=^TestControllerCrashTerminatesCLI$ blocked-provider
 `
 	if err := os.WriteFile(filepath.Join(dir, "provider"), []byte(script), 0700); err != nil {
@@ -68,12 +69,17 @@ func runBlockedProvider(t *testing.T) {
 	}
 }
 
-func cancelBlockedProvider(t *testing.T, beforeCancel func(int)) {
+func assertBlockedProviderStops(t *testing.T, redirect bool, want error, interrupt func(int, context.CancelFunc)) {
 	t.Helper()
 	c := processClient(t)
 	dir := c.config.ClientTLSDir
 	c.config.Binary = filepath.Join(dir, "provider")
 	fifo := blockedProvider(t, dir)
+	if redirect {
+		if err := os.WriteFile(filepath.Join(dir, "redirect"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
@@ -84,27 +90,24 @@ func cancelBlockedProvider(t *testing.T, beforeCancel func(int)) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if beforeCancel != nil {
-				beforeCancel(pid)
-			}
+			interrupt(pid, cancel)
 			break
 		}
 		select {
 		case err := <-done:
-			t.Fatal("fixture exited before cancellation", err)
+			t.Fatal("fixture exited before interruption", err)
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		case <-time.After(5 * time.Millisecond):
 		}
 	}
-	cancel()
 	select {
 	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected cancellation, got %v", err)
+		if !errors.Is(err, want) {
+			t.Fatalf("expected %v, got %v", want, err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("provider stdout blocked cancellation")
+		t.Fatal("provider stdout blocked shutdown")
 	}
 	assertProviderStopped(t, fifo)
 	if _, err := os.Stat(filepath.Join(dir, "mutation")); !os.IsNotExist(err) {

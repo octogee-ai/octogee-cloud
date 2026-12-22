@@ -70,9 +70,10 @@ func TestReportConnectionsLeaveRenewalCapacity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := httptest.NewUnstartedServer(h)
+	s := httptest.NewUnstartedServer(server.Handler)
 	s.TLS = server.TLSConfig
 	s.Config.ConnState = server.ConnState
+	s.Config.ConnContext = server.ConnContext
 	// httptest clones its config and supplies a default certificate there.
 	fixture := httptest.NewTLSServer(nil)
 	s.TLS.Certificates = fixture.TLS.Certificates
@@ -122,23 +123,64 @@ func TestRotationSharesRoleBudgetAndReleasesOnClose(t *testing.T) {
 	})
 	open := func() net.Conn {
 		c, peer := net.Pipe()
-		t.Cleanup(func() { c.Close(); peer.Close() })
+		t.Cleanup(func() { l.state(c, http.StateClosed); c.Close(); peer.Close() })
 		l.state(c, http.StateNew)
 		return c
 	}
 	var previous net.Conn
 	for range maxPerPin {
 		previous = open()
-		if err := l.admit(previous, first); err != nil {
+		if err := l.admit(previous, first, time.Now().Add(time.Hour)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	next := open()
-	if l.admit(next, second) == nil {
+	if l.admit(next, second, time.Now().Add(time.Hour)) == nil {
 		t.Fatal("rotation bypassed role budget")
 	}
 	l.state(previous, http.StateClosed)
-	if err := l.admit(next, second); err != nil {
+	if err := l.admit(next, second, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal("closed connection kept a slot", err)
+	}
+}
+
+func TestIdentityBudgetStartsAfterHandshakeAndExpires(t *testing.T) {
+	peer := &x509.Certificate{Raw: []byte("verifier"), NotAfter: time.Now().Add(time.Hour)}
+	issuer := &x509.Certificate{NotAfter: time.Now().Add(300 * time.Millisecond)}
+	pin := fmt.Sprintf("%x", sha256.Sum256(peer.Raw))
+	replacement := strings.Repeat("r", 32)
+	l := newConnectionLimits([]service.Principal{{SHA256: pin, Role: "verifier"}, {SHA256: fmt.Sprintf("%x", replacement), Role: "verifier"}})
+	state := &tls.ConnectionState{PeerCertificates: []*x509.Certificate{peer}, VerifiedChains: [][]*x509.Certificate{{peer, issuer}}}
+	open := func() (net.Conn, net.Conn) {
+		c, other := net.Pipe()
+		t.Cleanup(func() { l.state(c, http.StateClosed); c.Close(); other.Close() })
+		l.state(c, http.StateNew)
+		return c, other
+	}
+	c, _ := open()
+	if err := l.authenticate(c, state); err == nil || l.sockets[c].pin != "" {
+		t.Fatal("charged quota before key proof")
+	}
+	state.HandshakeComplete = true
+	var first, reader net.Conn
+	for range maxPerPin {
+		conn, peer := open()
+		if first == nil {
+			first, reader = conn, peer
+		}
+		if err := l.authenticate(conn, state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := l.admit(c, replacement, time.Now().Add(time.Hour)); err == nil {
+		t.Fatal("exceeded verifier budget")
+	}
+	reader.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := reader.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatal("idle connection survived issuer expiry", err)
+	}
+	l.state(first, http.StateClosed)
+	if err := l.admit(c, replacement, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal("replacement blocked after expiry", err)
 	}
 }

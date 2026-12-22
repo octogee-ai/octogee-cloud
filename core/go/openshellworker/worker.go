@@ -236,6 +236,11 @@ func (c *Client) inventory(ctx context.Context, t Target, creating bool) (*works
 		}
 		if w.Name == t.Workspace {
 			found = w
+		} else if attributedTo(w, t) {
+			// A lost create reply leaves no provider ID to pin. Contradictory
+			// names defeat both absence and uniqueness, even on inactive rows
+			// or rows with extra labels that could never be adopted.
+			return nil, nil, errIdentity
 		}
 	}
 	if !sentinel || found == nil && ids[t.WorkspaceID] {
@@ -258,10 +263,14 @@ func (c *Client) inventory(ctx context.Context, t Target, creating bool) (*works
 	return found, ids, nil
 }
 
+func attributedTo(w *workspace, t Target) bool {
+	return w.Labels["owner"] == t.Workspace && w.Labels["gateway"] == t.Subject &&
+		w.Labels["placement"] == t.PlacementID && w.Labels["epoch"] == strconv.FormatUint(t.Generation, 10)
+}
+
 func matches(w *workspace, t Target) bool {
-	return len(w.Labels) == 4 && w.Name == t.Workspace && identifier.MatchString(w.ID) && (t.WorkspaceID == "" || w.ID == t.WorkspaceID) && w.Status == "Active" &&
-		w.Labels["owner"] == t.Workspace && w.Labels["gateway"] == t.Subject && w.Labels["placement"] == t.PlacementID &&
-		w.Labels["epoch"] == strconv.FormatUint(t.Generation, 10)
+	return len(w.Labels) == 4 && attributedTo(w, t) && w.Name == t.Workspace && w.Status == "Active" &&
+		identifier.MatchString(w.ID) && (t.WorkspaceID == "" || w.ID == t.WorkspaceID)
 }
 
 func (c *Client) checkWorkspace(ctx context.Context, t Target) error {

@@ -223,11 +223,14 @@ func (q observedQueue) Remove(ctx context.Context, t worker.Target) error {
 func TestQueueRefillAndShutdown(t *testing.T) {
 	s := queued(t, 1, 6)
 	ctx, cancel := context.WithCancel(t.Context())
-	var wg sync.WaitGroup
-	defer func() { cancel(); wg.Wait() }()
+	defer cancel()
+	done := make(chan struct{})
 	q := observedQueue{make(chan string, 10)}
 	s.routes["node"] = route{"realm", q}
-	wg.Go(func() { s.runQueue(ctx, 100*time.Millisecond) })
+	go func() {
+		defer close(done)
+		s.runQueue(ctx, 100*time.Millisecond)
+	}()
 	// One slow cleanup cannot prevent all six failed reservations being
 	// attempted promptly, before the five-second expiry ticker fires.
 	deadline := time.NewTimer(4 * time.Second)
@@ -248,7 +251,11 @@ func TestQueueRefillAndShutdown(t *testing.T) {
 		}
 	}
 	cancel()
-	wg.Wait()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown did not cancel slow provider after 100ms grace")
+	}
 	if len(s.provider) != 0 {
 		t.Fatal("shutdown left provider operations running")
 	}
@@ -521,5 +528,66 @@ func TestQueueRechecksClaimAfterRealmLock(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("dispatcher did not refill")
+	}
+}
+
+func TestQueueRetriesCleanupAfterCreateLockConflict(t *testing.T) {
+	first := queued(t, 0, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	second, err := New(ctx, first.db, testRoutes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	created := make(chan struct{})
+	resume := make(chan struct{})
+	finish := sync.OnceFunc(func() { close(resume) })
+	first.routes["node"] = route{"realm", delayedConfirmation{backend: &heldCleanup{}, onCreated: func(ctx context.Context) error {
+		close(created)
+		select {
+		case <-resume:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}}}
+	removal := &heldCleanup{started: make(chan string, 1), resume: resume}
+	second.routes["node"] = route{"realm", removal}
+	stop, halt := context.WithCancel(ctx)
+	var dispatch sync.WaitGroup
+	dispatch.Go(func() { first.Run(stop) })
+	defer func() { finish(); halt(); dispatch.Wait() }()
+	select {
+	case <-created:
+	case <-ctx.Done():
+		t.Fatal("creation never started")
+	}
+	if _, err := first.Command(ctx, pool.Command{Op: "release", PlacementID: "p0", WorkerID: "node", Realm: "realm", Epoch: 1}); err != nil {
+		t.Fatal(err)
+	}
+	dispatch.Go(func() { second.Run(stop) })
+	// The second dispatcher loses the advisory lock before it can
+	// start removal. Back off briefly without consuming a full retry.
+	waitQueueState(t, first, "SELECT retry_after BETWEEN now() AND now()+interval '2 seconds' FROM openshell_test.placements WHERE id='p0'")
+	if len(removal.started) != 0 {
+		t.Fatal("second dispatcher removed a workspace while creation held the lock")
+	}
+	finish()
+	halt()
+	dispatch.Wait()
+	var retry time.Time
+	if err := first.db.QueryRow(ctx, "SELECT retry_after FROM openshell_test.placements WHERE id='p0'").Scan(&retry); err != nil {
+		t.Fatal(err)
+	}
+	awaitDBTime(t, ctx, first, retry)
+	if claims, err := second.due(ctx, 1); err != nil || len(claims) != 1 || claims[0].id != "p0" {
+		t.Fatal("cleanup still delayed", claims, err)
+	}
+	if err := second.Reconcile(ctx, "p0"); err != nil {
+		t.Fatal(err)
+	}
+	status, err := second.Inspect(ctx, "p0")
+	if err != nil || status.RemovedAt == nil {
+		t.Fatal("cleanup never completed", status, err)
 	}
 }

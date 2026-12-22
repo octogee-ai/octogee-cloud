@@ -227,9 +227,20 @@ func TestRouteAuthorityUniqueAcrossSpellingsAndRestarts(t *testing.T) {
 	if _, err := New(t.Context(), s.db, map[string]worker.Config{"node": c}); err != nil {
 		t.Fatal("equivalent spelling failed", err)
 	}
+	cfg := s.db.Config()
+	cfg.MaxConns = 5
+	db, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
 	d := c
-	d.Realm, d.Endpoint = "other", "https://worker.invalid:17670"
-	if _, err := New(t.Context(), s.db, map[string]worker.Config{"node": c, "second": d}); !errors.Is(err, pool.ErrInvalid) {
+	d.Realm, d.Endpoint = "other", "https://other.invalid:17670"
+	if _, err := New(t.Context(), db, map[string]worker.Config{"node": c, "second": d}); err != nil {
+		t.Fatal("distinct authorities rejected", err)
+	}
+	d.Endpoint = "https://worker.invalid:17670"
+	if _, err := New(t.Context(), db, map[string]worker.Config{"node": c, "second": d}); !errors.Is(err, pool.ErrInvalid) {
 		t.Fatal("accepted duplicate authority", err)
 	}
 	// Include rows persisted by an older controller, even when the old
@@ -237,7 +248,8 @@ func TestRouteAuthorityUniqueAcrossSpellingsAndRestarts(t *testing.T) {
 	if _, err := s.db.Exec(t.Context(), "UPDATE openshell_test.routes SET endpoint=$1 WHERE worker='node'", c.Endpoint); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(t.Context(), s.db, map[string]worker.Config{"second": d}); err == nil {
+	d.Realm = "replacement"
+	if _, err := New(t.Context(), s.db, map[string]worker.Config{"replacement": d}); err == nil {
 		t.Fatal("reused historical authority")
 	}
 }
@@ -552,6 +564,66 @@ func TestCommittedStartCannotBeBackdated(t *testing.T) {
 			}
 			if err := s.Collect(ctx, p.WorkerID, []usage.Event{start}); err != nil {
 				t.Fatal("lost exact start replay", err)
+			}
+		})
+	}
+}
+
+func TestLeaseDeadlineIncludesControlWait(t *testing.T) {
+	for _, op := range []string{"confirm", "renew"} {
+		t.Run(op, func(t *testing.T) {
+			s := configured(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			s.routes["node"] = route{"realm", &heldCleanup{}}
+			r, err := s.Command(ctx, request(1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := r.Placement
+			if op == "renew" {
+				if err := s.Reconcile(ctx, p.PlacementID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The database clock stalls just short of expiry. Only the
+			// monotonic deadline can invalidate the pending transition.
+			back := shiftedClock(t, s, p.ExpiresAt.Add(-500*time.Millisecond))
+			tx, err := s.db.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(context.Background())
+			if _, err := tx.Exec(ctx, "SELECT 1 FROM openshell_test.control WHERE singleton FOR UPDATE"); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				if op == "renew" {
+					_, err := back.Command(ctx, pool.Command{Op: "renew", WorkerID: p.WorkerID, Realm: p.Realm, PlacementID: p.PlacementID, Epoch: p.Epoch, ExpiresAt: p.ExpiresAt})
+					done <- err
+				} else {
+					done <- back.Reconcile(ctx, p.PlacementID)
+				}
+			}()
+			waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal("expected monotonic timeout", err)
+				}
+			case <-time.After(1500 * time.Millisecond):
+				if err := tx.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+				t.Fatalf("transition outlived the lease and returned %v", <-done)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			st, err := s.Inspect(ctx, p.PlacementID)
+			if err != nil || !st.Placement.ExpiresAt.Equal(p.ExpiresAt) || (op == "confirm" && st.Placement.Phase != "reserved") {
+				t.Fatal("late transition committed", st, err)
 			}
 		})
 	}

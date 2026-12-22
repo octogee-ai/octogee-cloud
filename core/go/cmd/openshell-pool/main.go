@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -48,9 +49,8 @@ func (c config) server(roots *x509.CertPool, h http.Handler) (*http.Server, erro
 	}
 	security := &tls.Config{MinVersion: tls.VersionTLS13, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, SessionTicketsDisabled: true}
 	limits := newConnectionLimits(c.Clients)
-	security.GetConfigForClient = limits.forClient(security)
 	return &http.Server{
-		Addr: c.Listen, Handler: h,
+		Addr: c.Listen, Handler: limits.handler(h), ConnContext: connectionContext,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 75 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
 		TLSConfig: security,
 		ConnState: limits.state,
@@ -134,7 +134,14 @@ func run(ctx context.Context, path string) error {
 	}
 
 	// Validate transport before initializing persistent state.
-	server, err := cfg.server(roots, http.NotFoundHandler())
+	// The command is the private container's namespace init. Its exit
+	// tears down all workers, including after an unexpected CLI re-exec.
+	// Local qualification uses the library with disposable fixtures only.
+	if runtime.GOOS != "linux" || os.Getpid() != 1 {
+		return errors.New("run the TEST controller as PID 1 in its own Linux container")
+	}
+	var api http.Handler
+	server, err := cfg.server(roots, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { api.ServeHTTP(w, r) }))
 	if err != nil {
 		return err
 	}
@@ -155,7 +162,7 @@ func run(ctx context.Context, path string) error {
 	if err != nil {
 		return errors.New("cannot initialize TEST pool routes or database")
 	}
-	server.Handler, err = service.NewHandler(svc, cfg.Clients)
+	api, err = service.NewHandler(svc, cfg.Clients)
 	if err != nil {
 		return err
 	}
@@ -225,6 +232,9 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	// Let a second signal terminate a stuck drain, even if a handler
+	// or provider ignores cancellation beyond the shutdown grace.
+	context.AfterFunc(ctx, cancel)
 	if err := run(ctx, os.Args[1]); err != nil {
 		log.Fatal(err)
 	}
