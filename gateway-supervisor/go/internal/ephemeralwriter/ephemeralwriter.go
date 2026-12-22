@@ -102,7 +102,7 @@ func Claim(ctx context.Context, lookup func(string) string, client *http.Client)
 	}
 
 	if client == nil {
-		client = &http.Client{}
+		client = defaultHTTPClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -118,9 +118,11 @@ func Claim(ctx context.Context, lookup func(string) string, client *http.Client)
 	return fmt.Errorf("fleet-broker POST %s → %d %s", routePath, resp.StatusCode, snippet)
 }
 
+var defaultHTTPClient = &http.Client{Timeout: 30 * time.Second}
+
 func Run(_ []string) int {
 	logger := servicelogger.New("claim-ephemeral-writer")
-	if err := Claim(context.Background(), os.Getenv, &http.Client{}); err != nil {
+	if err := Claim(context.Background(), os.Getenv, defaultHTTPClient); err != nil {
 		logger.ErrorWithFields("Ephemeral writer claim failed", map[string]any{
 			"error": map[string]any{"message": err.Error()},
 		})

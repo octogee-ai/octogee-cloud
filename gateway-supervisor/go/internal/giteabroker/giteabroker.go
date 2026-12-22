@@ -199,6 +199,8 @@ type Client struct {
 	generations map[string]uint64
 }
 
+var defaultHTTPClient = &http.Client{Timeout: 30 * time.Second}
+
 func NewClient(opts ClientOptions) *Client {
 	lookup := opts.LookupEnv
 	if lookup == nil {
@@ -206,7 +208,7 @@ func NewClient(opts ClientOptions) *Client {
 	}
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = defaultHTTPClient
 	}
 	now := opts.Now
 	if now == nil {

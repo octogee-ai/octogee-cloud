@@ -48,8 +48,10 @@ type httpMetadataClient struct {
 	timeout time.Duration
 }
 
+var defaultMetadataHTTPClient = &http.Client{Timeout: 10 * time.Second}
+
 func CreateMetadataClient(doer ...HTTPDoer) MetadataClient {
-	var c HTTPDoer = &http.Client{}
+	var c HTTPDoer = defaultMetadataHTTPClient
 	if len(doer) > 0 && doer[0] != nil {
 		c = doer[0]
 	}

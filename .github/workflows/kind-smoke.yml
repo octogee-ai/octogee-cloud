@@ -22,8 +22,8 @@ permissions:
 
 env:
   KIND_AGENT_MODEL: ${{ inputs.luna_diagnostic && 'platform-openrouter/openai/gpt-6-luna' || 'platform-openrouter/meta/muse-ember' }}
-  OCTOGEE_FLEET_VERSION: v0.7.0
-  OCTOGEE_FLEET_COMMIT: 216e187162aee33cd6d8eb1684217ed3c02ca107
+  OCTOGEE_FLEET_VERSION: v0.8.1
+  OCTOGEE_FLEET_COMMIT: c977054843ad9bf5b5613f419e922d29c0df203f
 
 jobs:
   build:

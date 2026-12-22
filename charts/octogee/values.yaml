@@ -470,7 +470,7 @@ llmBroker:
   resources:
     requests:
       cpu: 50m
-      memory: 64Mi
+      memory: 32Mi
     limits:
       cpu: 500m
       memory: 512Mi
@@ -497,7 +497,7 @@ provisioningService:
   resources:
     requests:
       cpu: 50m
-      memory: 128Mi
+      memory: 48Mi
     limits:
       cpu: 500m
       memory: 384Mi

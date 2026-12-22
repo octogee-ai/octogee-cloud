@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const DockerAPIPrefix = "/v1.45"
@@ -44,6 +45,7 @@ func CreateDockerEngine(socketPath string) DockerEngine {
 	}
 	client := &http.Client{
 		Transport: &http.Transport{
+			IdleConnTimeout: 90 * time.Second,
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				var d net.Dialer
 				return d.DialContext(ctx, "unix", socketPath)

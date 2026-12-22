@@ -815,6 +815,7 @@ func main() {
 		Addr:              addr,
 		Handler:           appHandler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       75 * time.Second,
 	}
 
 	go func() {

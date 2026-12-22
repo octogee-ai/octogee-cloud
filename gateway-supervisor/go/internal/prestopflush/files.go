@@ -55,12 +55,21 @@ type PersistenceDeps struct {
 	ReadToken  func(path string) (string, error)
 }
 
+var defaultFlushHTTPClient = &http.Client{
+	Transport: func() *http.Transport {
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.ResponseHeaderTimeout = 30 * time.Second
+		t.IdleConnTimeout = 90 * time.Second
+		return t
+	}(),
+}
+
 func defaultPersistenceDeps(deps PersistenceDeps) PersistenceDeps {
 	if deps.LookupEnv == nil {
 		deps.LookupEnv = os.Getenv
 	}
 	if deps.HTTPClient == nil {
-		deps.HTTPClient = &http.Client{}
+		deps.HTTPClient = defaultFlushHTTPClient
 	}
 	if deps.ReadToken == nil {
 		deps.ReadToken = func(p string) (string, error) {

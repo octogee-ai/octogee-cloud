@@ -162,6 +162,8 @@ describe("gateway bake plan", () => {
       platformOnly,
     );
     expect(target["octogee-gateway-base"].args).toEqual({ OPENCLAW_RUNTIME_MODE: "bun-aot" });
+    expect(target["octogee-gateway-base"]["cache-from"]).toEqual([`type=registry,ref=${repository}/cache/octogee-gateway-base-bun-aot:buildcache`]);
+    expect(target["octogee-gateway-base"]["cache-to"]).toEqual([`type=registry,ref=${repository}/cache/octogee-gateway-base-bun-aot:buildcache,mode=max`]);
     expect(target["octogee-gateway-builder-base"].args).toMatchObject({ OPENCLAW_RUNTIME_MODE: "bun-aot" });
     expect(target["octogee-gateway"].args).toMatchObject({ OPENCLAW_RUNTIME_MODE: "bun-aot" });
     expect(target["octogee-gateway-builder"].args).toMatchObject({ OPENCLAW_RUNTIME_MODE: "bun-aot" });

@@ -174,7 +174,7 @@ func InternalFetch(ctx context.Context, opts FetchOptions) (*http.Response, erro
 
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = defaultHTTPClient
 	}
 	if opts.DisallowRedirects {
 		cloned := *client
@@ -210,6 +210,15 @@ func (c *cancelCloser) Close() error {
 	err := c.ReadCloser.Close()
 	c.cancel()
 	return err
+}
+
+var defaultHTTPClient = newDefaultHTTPClient()
+
+func newDefaultHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 30 * time.Second
+	transport.IdleConnTimeout = 90 * time.Second
+	return &http.Client{Transport: transport}
 }
 
 func BaseURL(lookup func(string) string) string {
@@ -285,7 +294,7 @@ func NewClient(gatewayID string, revisionID string, opts ClientOptions) *Client 
 	}
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{}
+		httpClient = defaultHTTPClient
 	}
 	return &Client{
 		gatewayID:                gatewayID,
