@@ -90,12 +90,20 @@ func rollbackSchedule(op platformstate.OperationRecord, t *platformstate.Schedul
 	if p.Snapshot["operationId"] != t.MigrationID || !reflect.DeepEqual(t.NativeExport["agentIds"], p.Snapshot["agentIds"]) || !p.parseSchedule(t.Slug, "", "") {
 		return false
 	}
-	if saved["kind"] != "durable-rebuild" || rollbackNumber(saved["sourceEpoch"]) != rollbackNumber(i["expectedSourceEpoch"]) || saved["targetPreflight"] != nil || !configRevisionPattern.MatchString(asString(saved["expectedSystemConfigCommit"])) || !validWorkspace(rebuildMap(saved["workspaceCommits"])) {
+	if saved["kind"] != "durable-rebuild" || rollbackNumber(saved["sourceEpoch"]) != rollbackNumber(i["expectedSourceEpoch"]) || !configRevisionPattern.MatchString(asString(saved["expectedSystemConfigCommit"])) || !validWorkspace(rebuildMap(saved["workspaceCommits"])) {
 		return false
 	}
 	steps, _ := rebuildMap(op.AttemptHistory[len(op.AttemptHistory)-1])["steps"].([]any)
 	first, flush, second := retryStep(steps, "save-schedules", "done"), rollbackNumber(saved["flushStartedAt"]), retryStep(steps, "save-source", "done")
 	at, failed := rollbackNumber(saved["savedAt"]), retryStep(steps, "preflight-target", "failed")
+	if saved["targetPreflight"] != nil {
+		preflight, target := rebuildMap(saved["targetPreflight"]), rebuildMap(i["plannedSharedRestore"])
+		pod, done := asString(preflight["targetPodUid"]), retryStep(steps, "preflight-target", "done")
+		failed = retryStep(steps, "prepare-source-exclusion", "failed")
+		if pod == "" || pod != target["targetPodUid"] || preflight["configRevision"] != saved["expectedSystemConfigCommit"] || done < at || failed < done {
+			return false
+		}
+	}
 	return at == t.SnapshotAt && *op.StartedAt <= first && first <= flush && flush <= second && second <= at && at <= failed && failed <= retryStep(steps, "resume-source-scheduler", "done")
 }
 

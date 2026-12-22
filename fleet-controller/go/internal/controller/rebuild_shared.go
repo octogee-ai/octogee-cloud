@@ -117,13 +117,27 @@ func (r *rebuildRun) withDeparted(roster []string) ([]string, error) {
 	return held, nil
 }
 
-// admitDeparted refuses to start exclusion if a deleted project exists again.
-// Once exclusion starts the move must finish. The source provisions nothing for
-// a quiescing tenant, so it can only hold the deleted project's agent.
-func (r *rebuildRun) admitDeparted(ctx context.Context, tx *platformstate.Store, roster []string) error {
+// admitExclusion refuses to start exclusion if the agents changed since the
+// checkpoint: the source rejects an unmount that omits an agent it still holds,
+// and a deleted project must not exist again. Once exclusion starts the move
+// must finish. The source provisions nothing for a quiescing tenant, so it can
+// only hold the deleted project's agent.
+func (r *rebuildRun) admitExclusion(ctx context.Context, tx *platformstate.Store, roster []string) error {
 	held, err := r.withDeparted(roster)
-	if err != nil || len(held) == len(roster) {
+	if err != nil {
 		return err
+	}
+	exported, ok := savedAgentIDs(r.transfer.NativeExport["agentIds"], r.slug)
+	if !ok {
+		return rebuildAck("saved schedule export has an invalid agent list")
+	}
+	for _, id := range exported {
+		if !slices.Contains(held, id) {
+			return fmt.Errorf("%w (agent %s was removed after the checkpoint)", errRebuildOwner, id)
+		}
+	}
+	if len(held) == len(roster) {
+		return nil
 	}
 	projects, err := tx.Workspaces.ListProjects(ctx, r.slug)
 	if err != nil {

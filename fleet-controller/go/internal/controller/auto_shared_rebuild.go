@@ -490,7 +490,7 @@ func (r *rebuildRun) automaticExclusion(ctx context.Context) error {
 				return errRebuildOwner
 			}
 			phase, key = "excluded", "sharedSourceExclusionConfirmed"
-		} else if err := r.admitDeparted(ctx, tx, roster); err != nil {
+		} else if err := r.admitExclusion(ctx, tx, roster); err != nil {
 			return err
 		}
 		saved[key] = map[string]any{"podUid": r.sourcePodUID, "excludedAgentIds": roster}
