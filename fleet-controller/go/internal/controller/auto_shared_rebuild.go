@@ -483,9 +483,6 @@ func (r *rebuildRun) automaticExclusion(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if _, err := r.withDeparted(roster); err != nil {
-			return err
-		}
 		saved := maps.Clone(r.op.SourceRuntimeRecovery)
 		phase, key := "excluding", "sharedSourceExclusionStarted"
 		if r.phase == "excluding" {
@@ -493,6 +490,8 @@ func (r *rebuildRun) automaticExclusion(ctx context.Context) error {
 				return errRebuildOwner
 			}
 			phase, key = "excluded", "sharedSourceExclusionConfirmed"
+		} else if _, err := r.withDeparted(ctx, tx, roster); err != nil {
+			return err
 		}
 		saved[key] = map[string]any{"podUid": r.sourcePodUID, "excludedAgentIds": roster}
 		return r.patch(ctx, tx, phase, map[string]any{"sourceRuntimeRecovery": saved})

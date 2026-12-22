@@ -97,8 +97,9 @@ func (r *rebuildRun) sharedAgents(ctx context.Context, tx *platformstate.Store) 
 	return adminapi.SharedRebuildRoster(r.u, rows)
 }
 
-// withDeparted adds the deleted projects' agents saved at the checkpoint.
-func (r *rebuildRun) withDeparted(roster []string) ([]string, error) {
+// withDeparted adds the deleted projects' agents saved at the checkpoint. It
+// refuses if one of those projects exists again.
+func (r *rebuildRun) withDeparted(ctx context.Context, tx *platformstate.Store, roster []string) ([]string, error) {
 	saved := r.op.SourceRuntimeRecovery["departedAgentIds"]
 	if saved == nil {
 		return roster, nil
@@ -107,28 +108,38 @@ func (r *rebuildRun) withDeparted(roster []string) ([]string, error) {
 	if !ok {
 		return nil, errRebuildOwner
 	}
+	if len(roster)+len(departed) > maxSharedAgents {
+		return nil, rebuildAck("source gateway holds too many agents")
+	}
+	projects, err := tx.Workspaces.ListProjects(ctx, r.slug)
+	if err != nil {
+		return nil, err
+	}
+	present := slices.Clone(roster)
+	for _, project := range projects {
+		present = append(present, projectCoachID(r.slug, project.ProjectSlug))
+	}
 	for _, id := range departed {
-		if slices.Contains(roster, id) {
-			return nil, fmt.Errorf("%w (deleted project agent %s is registered again)", errRebuildOwner, id)
+		if slices.Contains(present, id) {
+			return nil, fmt.Errorf("%w (project of departed agent %s exists again)", errRebuildOwner, id)
 		}
 	}
 	return slices.Sorted(slices.Values(slices.Concat(roster, departed))), nil
 }
 
 func (r *rebuildRun) excludeShared(ctx context.Context) ([]string, error) {
-	var agents []string
+	var agents, held []string
 	if err := r.tx(ctx, func(tx *platformstate.Store) error {
 		var err error
-		agents, err = r.sharedAgents(ctx, tx)
+		if agents, err = r.sharedAgents(ctx, tx); err != nil {
+			return err
+		}
+		held, err = r.withDeparted(ctx, tx, agents)
 		return err
 	}); err != nil {
 		return nil, err
 	}
 	if err := r.observeSource(ctx); err != nil {
-		return nil, err
-	}
-	held, err := r.withDeparted(agents)
-	if err != nil {
 		return nil, err
 	}
 	unmount := r.d.surge.UnmountForErasure
