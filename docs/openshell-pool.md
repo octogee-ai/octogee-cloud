@@ -1,0 +1,86 @@
+# Shared OpenShell workspace service in TEST
+
+This prototype provisions **empty workspaces** and collects usage observations in an isolated TEST realm. It has no command execution, workload creation, token issuance, settlement, or production listener mode. Keep Shared exec and process denied. Keep isolated Builders on their local VM path. Nothing in this PR installs the controller, changes Helm values, creates a standing pool or routes customer traffic.
+
+Use this service to qualify the lifecycle protocol before choosing the compute backend. The original [worker proposal](https://github.com/octogee-ai/octogee-cloud/issues/1457) left placement and backend operations open. A worker here is one independently inventoried realm with a fixed capacity and endpoint. Do not load-balance independent Docker databases behind one route. A future Kubernetes backend needs separate capacity, workload isolation, node autoscaling, durable storage and failover tests. Coordinate through the placement record, independent of where a sandbox runs.
+
+## Running a private fixture
+
+Build with Go from `core/go` using `go build -o openshell-pool ./cmd/openshell-pool`. Start as an unprivileged dedicated account with `./openshell-pool /etc/octogee/pool.json`. Supply only dedicated, disposable TEST resources. The environment check cannot identify cloud projects from arbitrary endpoints. Use network isolation and separate credentials to prevent access to other environments. No Docker socket is needed.
+
+- Use a private listener with TLS 1.3. Pin each client leaf certificate by the lowercase hex SHA-256 of its DER bytes and supply a separate trust root. Role pins allow overlapping old and new certificates during rotation. Reload by restart. Do not terminate TLS upstream.
+- Supply a restricted file containing a PostgreSQL URL for a dedicated database with schema creation rights, using a private Unix socket or verified TLS with `sslmode=verify-full`. This prototype creates the `openshell_test` schema and owns it. Run one trusted writer installation per database. The replay ledger is logically append-only. Separate migration, collector and reporting permissions are still needed before general use.
+- Each route requires an exclusive OpenShell 0.1.12 realm with mTLS, enforced admin/user separation, immutable endpoint and a permanent memberless inventory marker with an independently pinned provider ID. Configure an audited admin identity. Do not issue its credentials to gateways. Point ClientTLSDir at the CLI's XDG configuration root, containing `openshell/gateways/<Gateway>/mtls`. Mount that bundle read-only and provide a private known-hosts directory. Install a digest-verified, operator-owned CLI. Do not allow a legacy cleaner or another provisioning service to mutate these workspaces.
+- Provision the marker separately. The adapter checks its identity and membership alongside admin role and identity on every inventory. Missing visibility, foreign memberships, incomplete pages, unknown labels, retained workloads and ambiguous provider replies prevent completion. Use one inventory page of at most 100 workspaces including default and marker. Reserve headroom for any other permanent workspace. A route change requires a new worker and realm. Keep historical routes until retirement.
+
+Illustrative configuration with placeholders to replace before use
+
+```json
+{
+  "environment": "test",
+  "listen": "127.0.0.1:9443",
+  "clientCA": "/run/pool/clients.pem",
+  "serverCert": "/run/pool/server.crt",
+  "serverKey": "/run/pool/server.key",
+  "databaseURLFile": "/run/pool/postgres",
+  "clients": [
+    {"sha256": "<controller fingerprint>", "role": "controller"},
+    {"sha256": "<verifier fingerprint>", "role": "verifier"},
+    {"sha256": "<worker fingerprint>", "role": "worker", "workerId": "node-a"},
+    {"sha256": "<reporter fingerprint>", "role": "reporter", "tenantId": "tenant-a"}
+  ],
+  "routes": {
+    "node-a": {
+      "Realm": "private-test-a", "Binary": "/usr/local/bin/openshell",
+      "Endpoint": "https://worker.test.internal:17670", "Gateway": "openshell",
+      "ClientTLSDir": "/run/worker-a", "AdminSubject": "<fixture subject>",
+      "AdminRole": "openshell-admin", "IdentityProvider": "mtls",
+      "SentinelName": "inventory-sentinel", "SentinelID": "<provider ID>"
+    }
+  }
+}
+```
+
+## Lifecycle
+
+Send JSON POSTs with Content-Type application/json. The controller is a trusted internal principal. It must derive tenant, agent, Builder, Shared gateway ID, region, resource class and epoch from authoritative assignments. Never forward customer-supplied identity or budgets.
+
+1. Use `/v1/command` with op `configure` for the per-tenant ceiling, then `register` per configured worker with workerId, realm, region and resources. All six fields are positive integers. For example, one experimental reservation uses `{"milliCPU":500,"memoryMiB":1024,"tasks":512,"slots":1,"diskMiB":512,"inodes":5000}`. Account for supervisor, images, helpers, retained storage and cleanup headroom before declaring capacity. These are admission counters. Kernel and storage enforcement remain backend responsibilities.
+2. Reserve with op `reserve`, one slot and a unique placementId, tenantId, builderId, agentId, gatewayId, region and epoch. Retry with the same request. Capacity exhaustion returns 429 with Retry-After. The durable reservation precedes any provider call. Use a new generation only after verified cleanup. Epochs increase per workspace. Never use a fresh ID to retry an uncertain create.
+3. Reconciliation runs in the background. For a synchronous attempt POST `{"placementId":"p1"}` to `/v1/reconcile`. Inspect through `/v1/inspect` with the same payload. A confirmed empty workspace gets exactly one placement-derived user grant. The service never issues this user's credentials. A lost reply is reconciled by labels, generation, inventory and immutable provider identity.
+4. Renew active placements with op `renew` using the current expiresAt plus placementId, workerId, realm and epoch. Leases expire after two minutes. Release uses the same binding with op `release`. Draining takes workerId and realm and fences all leases on that worker. Expiry and release both retain capacity. The retry queue prioritizes fenced work. A transport error or 409 requires inspection before retry. Never fall back to direct host execution.
+5. Reconciliation revokes access and removes only empty correctly attributed workspaces. A separate verifier uses `/v1/inspect` to check removedAt. Require independent quiescence of outstanding operations, complete administrative inventory, retained artifact and volume checks and workspace absence before submitting the [receipt](../core/go/openshellpool/pool.go) to `/v1/verify`. Verification time must follow observed removal. A successful receipt frees capacity and survives retries. Retire a drained, empty worker with op `retire`. On move, retirement or erasure reconcile **every historical placement**. A missing realm, uncertain create or old worker outage blocks completion. The existing account erasure workflow has not yet been connected.
+6. The provider CLI deletes by name. Database serialization alone cannot cancel a remote operation after a connection loss. Do not sign a receipt for an uncertain operation until backend quiescence is independently proved. Receipts in this prototype are authenticated assertions. They do not constitute independent hosted qualification.
+
+## Usage and reporting
+
+A worker submits up to 256 [events](../core/go/openshellusage/usage.go) from one boot via `/v1/collect`. Route and immutable ownership must match. Sequence starts at 1 and spans all tenants on that worker boot. Use one reconciled UTC anchor plus monotonic milliseconds. Emit transitions from a durable trusted producer, with a new attempt ID on resume. Never infer activity from messages, VM uptime or heartbeats. No prompts, commands or credentials belong in these events.
+
+The collector accepts late facts within historical placement bounds. Gaps remain pending. Conflicting payloads and inconsistent clocks quarantine a source boot. Unknown stops contribute no duration. Replays cannot overwrite previous observations. The reporter submits environment, tenantId, builderId, fromMs and toMs to `/v1/report`. Reports use half-open UTC periods of at most 31 days. Each quantity is integer milliseconds. Sum before dividing by 1000 for display.
+
+| Field | What counts |
+|---|---|
+| sessionMs and sessions | Union per logical session, summed across sessions |
+| builderMs | Union across the Builder, counting concurrent activity once |
+| runningMs | Sum by running workload incarnation including idle time |
+| allocatedMs | Sum of observed retained allocation time per placement |
+| pending | Number of unresolved attempts that can affect the period |
+
+These are provisional reports. No pricing, billing or credit writer exists here. Live event producers, clock reconciliation, immutable payer mapping, finalization, retention, compact rollups and corrections are outstanding. Above 50,000 facts for a tenant and Builder the reader refuses the report. Never charge TEST usage or convert historical observations into charges. Any future settlement needs a prospective policy selecting one quantity, stable settlement IDs, explicit authorization and independent reconciliation.
+
+## Qualification measurements
+
+On December 22 UTC the private TEST fixture ran one loopback OpenShell 0.1.12 gateway with a synthetic identity discovery endpoint, a PostgreSQL 19 database on a private socket and an unprivileged controller with separate mTLS client roles. The VM had four vCPUs. The controller and its CLI children had a 1.5 CPU and 384 MiB cgroup limit. There was no Shared gateway connection and no workload execution.
+
+Compare the same mix of 21 end-to-end empty workspace lifecycles per configuration, including grant, revoke, separate inventory read and TEST receipt. Each run used 3 operations at concurrency one, 6 at two, and 12 at four. These small samples measure this fixture only. CPU and peak memory exclude the database, OpenShell server, external verifier, Docker and OS.
+
+| Concurrent provider calls | Four-client median | Four-client maximum | Controller peak | Controller CPU time |
+|---|---:|---:|---:|---:|
+| 4 | 5.617 s | 5.649 s | 16.1 MiB | 36.78 s |
+| 2 | 3.723 s | 3.834 s | 12.8 MiB | 28.50 s |
+
+The default keeps two provider calls, four HTTP reconciliation requests and independent verifier capacity. With two provider calls the single-client median was 1.415 s and the two-client median was 1.872 s. The earlier shared request lane caused 429s that delayed verification. All 70 fixture placements, including those recovery cases, reached verified cleanup. The last worker drained with one active placement and retired at zero reserved resources. No Docker workloads remained. Synthetic session evidence through the authenticated API produced 1.100 session seconds and 0.850 Builder seconds after a sequence gap was filled, replayed and the process restarted.
+
+Run `go test -race ./openshell... ./cmd/openshell-pool` from `core/go` with OCTOGEE_TEST_POSTGRES_DSN set to an isolated test database with schema creation rights. The fixture requires an unused openshell_test schema name. Run `go test ./openshell... -run '^$' -bench . -benchmem` to separate placement, CLI fixture, journal and reducer costs. Local M1 Max, PostgreSQL and Go 1.27.5 measurements included 6.59 ms per 256 appended facts and 60.81 ms to report 10,000 synthetic sessions. The in-memory projection of 10,000 overlapping sessions took 9.28 ms and allocated 2.90 MB. These exclude network and TLS.
+
+Before any persistent rollout, qualify identities, route rotation, multi-worker failover, fair scheduling under sustained pressure, crash recovery, historical cleanup, effective quotas, live collection and independent hosted isolation evidence. Benchmark actual sandbox workloads separately. Keep Shared exec and process denied pending an explicit release decision.

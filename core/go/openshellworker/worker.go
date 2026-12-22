@@ -1,0 +1,297 @@
+// Package openshellworker reconciles empty OpenShell workspaces via the
+// v0.1.12 CLI. It has no execution, workload or credential issuance API.
+//
+// The caller must serialize mutations per realm and workspace, fence stale
+// placements and quiesce in-flight calls before reusing names. OpenShell's
+// name-based CLI has no compare-and-delete. Never share a realm with another
+// writer. Pin the binary and read-only mTLS configuration for each client.
+package openshellworker
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config identifies one trusted realm. SentinelName must name a permanent,
+// non-default workspace with no members. Pin its provider ID at bootstrap
+// outside this service. Do not learn either it or the role from live output.
+type Config struct {
+	Realm, Binary, Endpoint, Gateway, ClientTLSDir string
+	AdminSubject, AdminRole, IdentityProvider      string
+	SentinelName, SentinelID                       string
+}
+
+// Target comes from a durable reservation. Subject is the gateway attribution,
+// never the principal granted access. Pin WorkspaceID once Ensure succeeds.
+type Target struct {
+	Realm, Workspace, Subject, PlacementID, WorkspaceID string
+	Generation                                          uint64
+}
+
+type Client struct {
+	config Config
+	run    func(context.Context, ...string) ([]byte, error)
+}
+
+var (
+	identifier     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+	placementLabel = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$`)
+	workspaceName  = regexp.MustCompile(`^ocw-[a-f0-9]{15}$`)
+	sentinelName   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,17}[a-z0-9])?$`)
+	gatewayID      = regexp.MustCompile(`^shared-[a-z0-9]{1,56}$`)
+	errScope       = errors.New("OpenShell administrative inventory unavailable")
+	errIdentity    = errors.New("OpenShell workspace identity or membership diverged")
+	errPending     = errors.New("OpenShell operation unconfirmed")
+	errCLI         = errors.New("OpenShell command failed")
+)
+
+func New(cfg Config) (*Client, error) {
+	u, err := url.Parse(cfg.Endpoint)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || cfg.Endpoint != "https://"+u.Host || strings.ContainsAny(u.Host, "\\%") {
+		return nil, errors.New("invalid OpenShell HTTPS endpoint")
+	}
+	port, err := strconv.ParseUint(u.Port(), 10, 16)
+	if err != nil || port == 0 || !filepath.IsAbs(cfg.Binary) || !filepath.IsAbs(cfg.ClientTLSDir) ||
+		!identifier.MatchString(cfg.Gateway) || !identifier.MatchString(cfg.Realm) || !identifier.MatchString(cfg.SentinelID) ||
+		!sentinelName.MatchString(cfg.SentinelName) || workspaceName.MatchString(cfg.SentinelName) || cfg.SentinelName == "default" {
+		return nil, errors.New("invalid OpenShell worker route or sentinel")
+	}
+	for _, v := range []string{cfg.AdminRole, cfg.AdminSubject, cfg.IdentityProvider} {
+		if strings.TrimSpace(v) == "" || strings.TrimSpace(v) != v || strings.ContainsAny(v, "\x00\n\r") {
+			return nil, errScope
+		}
+	}
+	c := &Client{config: cfg}
+	c.run = c.command
+	return c, nil
+}
+
+// MemberSubject identifies one broker-controlled user identity. The identity
+// issuer must reserve this namespace and withhold credentials from gateways.
+func MemberSubject(t Target) string {
+	digest := sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%s\x00%s\x00%d", t.Realm, t.Workspace, t.Subject, t.PlacementID, t.Generation))
+	return fmt.Sprintf("octo-session-%x", digest[:20])
+}
+
+type workspace struct {
+	Name   string            `json:"name"`
+	ID     string            `json:"id"`
+	Status string            `json:"status"`
+	Labels map[string]string `json:"labels"`
+}
+type member struct {
+	Subject string `json:"subject"`
+	Role    string `json:"role"`
+}
+
+// Require the exact pagination contract. A single complete page is the
+// supported shard size. Do not infer absence across independently read pages.
+func list[T any](ctx context.Context, c *Client, key string, args ...string) ([]T, error) {
+	raw, err := c.run(ctx, append(args, "-o", "json")...)
+	if err != nil {
+		return nil, errCLI
+	}
+	var envelope map[string]json.RawMessage
+	var rows []T
+	if json.Unmarshal(raw, &envelope) != nil || len(envelope) != 2 || string(envelope["next_page_token"]) != `""` ||
+		json.Unmarshal(envelope[key], &rows) != nil || rows == nil {
+		return nil, errScope
+	}
+	return rows, nil
+}
+
+func (c *Client) members(ctx context.Context, name string) ([]member, error) {
+	return list[member](ctx, c, "members", "workspace", "member", "list", "--workspace", name)
+}
+
+// A scoped user can see an empty list after losing membership. Require both
+// the expected authenticated admin role and visibility of a memberless marker
+// on the very same inventory page used for every conclusion of absence.
+func (c *Client) inventory(ctx context.Context, t Target, creating bool) (*workspace, error) {
+	cfg := c.config
+	if t.Realm != cfg.Realm || !workspaceName.MatchString(t.Workspace) || !gatewayID.MatchString(t.Subject) ||
+		!placementLabel.MatchString(t.PlacementID) || t.Generation == 0 || t.WorkspaceID != "" && !identifier.MatchString(t.WorkspaceID) || MemberSubject(t) == cfg.AdminSubject {
+		return nil, errIdentity
+	}
+	var who struct {
+		Subject  string   `json:"subject"`
+		Roles    []string `json:"roles"`
+		Provider string   `json:"identity_provider"`
+	}
+	raw, err := c.run(ctx, "whoami", "-o", "json")
+	if err != nil || json.Unmarshal(raw, &who) != nil || who.Subject != cfg.AdminSubject ||
+		who.Provider != cfg.IdentityProvider || !slices.Contains(who.Roles, cfg.AdminRole) {
+		return nil, errScope
+	}
+	rows, err := list[workspace](ctx, c, "workspaces", "workspace", "list")
+	if err != nil {
+		return nil, err
+	}
+	ids, names := make(map[string]bool, len(rows)), make(map[string]bool, len(rows))
+	var sentinel bool
+	var found *workspace
+	for i := range rows {
+		w := &rows[i]
+		if !identifier.MatchString(w.Name) || !identifier.MatchString(w.ID) || names[w.Name] || ids[w.ID] {
+			return nil, errScope
+		}
+		names[w.Name], ids[w.ID] = true, true
+		if w.Name == cfg.SentinelName {
+			sentinel = w.ID == cfg.SentinelID && w.Status == "Active"
+		}
+		if w.Name == t.Workspace {
+			found = w
+		}
+	}
+	if !sentinel || found == nil && ids[t.WorkspaceID] {
+		return nil, errScope
+	}
+	proof, err := c.members(ctx, cfg.SentinelName)
+	if err != nil || len(proof) != 0 {
+		return nil, errScope
+	}
+	if found != nil && !matches(found, t) {
+		return nil, errIdentity
+	}
+	// Default workspace page size on v0.1.12 is 100, including the marker.
+	if creating && found == nil && len(rows) >= 100 {
+		return nil, errScope
+	}
+	return found, nil
+}
+
+func matches(w *workspace, t Target) bool {
+	return w.Name == t.Workspace && identifier.MatchString(w.ID) && (t.WorkspaceID == "" || w.ID == t.WorkspaceID) && w.Status == "Active" &&
+		w.Labels["owner"] == t.Workspace && w.Labels["gateway"] == t.Subject && w.Labels["placement"] == t.PlacementID &&
+		w.Labels["epoch"] == strconv.FormatUint(t.Generation, 10)
+}
+
+func (c *Client) check(ctx context.Context, t Target) error {
+	raw, err := c.run(ctx, "workspace", "get", t.Workspace, "-o", "json")
+	var w workspace
+	if err != nil || json.Unmarshal(raw, &w) != nil || !matches(&w, t) {
+		return errIdentity
+	}
+	return nil
+}
+
+func (c *Client) empty(ctx context.Context, t Target) error {
+	rows, err := list[json.RawMessage](ctx, c, "sandboxes", "--workspace", t.Workspace, "sandbox", "list")
+	if err != nil {
+		return err
+	}
+	if len(rows) != 0 {
+		return errors.New("OpenShell workspace contains retained workloads")
+	}
+	return nil
+}
+
+func (c *Client) setMember(ctx context.Context, t Target, want bool) error {
+	subject := MemberSubject(t)
+	for attempt := 0; attempt < 2; attempt++ {
+		members, err := c.members(ctx, t.Workspace)
+		if err != nil {
+			return err
+		}
+		if len(members) > 1 || len(members) == 1 && (members[0].Subject != subject || members[0].Role != "user") {
+			return errIdentity
+		}
+		if (len(members) == 1) == want {
+			return nil
+		}
+		if attempt == 1 {
+			return errPending
+		}
+		if err := c.check(ctx, t); err != nil {
+			return err
+		}
+		verb := "remove"
+		if want {
+			verb = "add"
+		}
+		args := []string{"workspace", "member", verb, "--workspace", t.Workspace, "--subject", subject}
+		if want {
+			args = append(args, "--role", "user")
+		}
+		if _, err := c.run(ctx, args...); err != nil {
+			return errPending
+		}
+	}
+	return errPending
+}
+
+// Ensure reconciles an empty, uniquely attributed workspace and user grant.
+// After an ambiguous create only the same placement and epoch may adopt it.
+func (c *Client) Ensure(ctx context.Context, t Target) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	w, err := c.inventory(ctx, t, true)
+	if err != nil {
+		return "", err
+	}
+	if w == nil {
+		if t.WorkspaceID != "" {
+			return "", errIdentity
+		}
+		raw, err := c.run(ctx, "workspace", "create", "--name", t.Workspace, "--label", "owner="+t.Workspace,
+			"--label", "gateway="+t.Subject, "--label", "placement="+t.PlacementID, "--label", "epoch="+strconv.FormatUint(t.Generation, 10), "-o", "json")
+		w = new(workspace)
+		if err != nil || json.Unmarshal(raw, w) != nil || !matches(w, t) {
+			return "", errPending
+		}
+	}
+	t.WorkspaceID = w.ID
+	if err := c.empty(ctx, t); err != nil {
+		return "", err
+	}
+	if err := c.setMember(ctx, t, true); err != nil {
+		return "", err
+	}
+	if err := c.check(ctx, t); err != nil {
+		return "", err
+	}
+	return w.ID, nil
+}
+
+// Remove revokes before checking retained workloads. Success proves only
+// provider workspace absence in this realm. The caller still owns independent
+// fencing, quiescence, storage and historical placement verification.
+func (c *Client) Remove(ctx context.Context, t Target) error {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	w, err := c.inventory(ctx, t, false)
+	if err != nil || w == nil {
+		return err
+	}
+	t.WorkspaceID = w.ID
+	if err := c.setMember(ctx, t, false); err != nil {
+		return err
+	}
+	if err := c.empty(ctx, t); err != nil {
+		return err
+	}
+	if err := c.check(ctx, t); err != nil {
+		return err
+	}
+	if _, err := c.run(ctx, "workspace", "delete", t.Workspace); err != nil {
+		return errPending
+	}
+	w, err = c.inventory(ctx, t, false)
+	if err != nil {
+		return err
+	}
+	if w != nil {
+		return errPending
+	}
+	return nil
+}

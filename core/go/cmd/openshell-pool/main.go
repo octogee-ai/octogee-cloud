@@ -1,0 +1,198 @@
+// Command openshell-pool serves TEST workspace control and usage only.
+// Supply one operator-owned JSON configuration path. No default environment,
+// implicit database, public listener or plaintext transport is provided.
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	service "github.com/octogee-ai/octogee-cloud/core/go/openshellservice"
+	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
+)
+
+type config struct {
+	Environment     string                   `json:"environment"`
+	Listen          string                   `json:"listen"`
+	ClientCA        string                   `json:"clientCA"`
+	ServerCert      string                   `json:"serverCert"`
+	ServerKey       string                   `json:"serverKey"`
+	DatabaseURLFile string                   `json:"databaseURLFile"`
+	Clients         []service.Principal      `json:"clients"`
+	Routes          map[string]worker.Config `json:"routes"`
+}
+
+func (c config) server(roots *x509.CertPool, h http.Handler) (*http.Server, error) {
+	addr, err := netip.ParseAddrPort(c.Listen)
+	if err != nil || addr.Port() == 0 || (!addr.Addr().IsLoopback() && !addr.Addr().IsPrivate()) ||
+		c.Environment != "test" || roots == nil || h == nil {
+		return nil, errors.New("TEST requires a private or loopback listener, client trust and handler")
+	}
+	var connections atomic.Int32
+	return &http.Server{
+		Addr: c.Listen, Handler: h,
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 75 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
+		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, SessionTicketsDisabled: true},
+		ConnState: func(conn net.Conn, state http.ConnState) {
+			switch state {
+			case http.StateNew:
+				if connections.Add(1) > 48 {
+					_ = conn.Close()
+				}
+			case http.StateClosed, http.StateHijacked:
+				connections.Add(-1)
+			}
+		},
+	}, nil
+}
+
+func databaseConfig(dsn string) (*pgxpool.Config, error) {
+	invalid := errors.New("expected a dedicated TEST PostgreSQL URL with verified TLS or a local Unix socket")
+	parsed, err := url.Parse(dsn)
+	if err != nil || parsed.Scheme != "postgresql" && parsed.Scheme != "postgres" {
+		return nil, invalid
+	}
+	query, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil || len(query["sslmode"]) > 1 || len(query["host"]) > 1 || parsed.Hostname() == "" && query.Get("host") == "" {
+		return nil, invalid
+	}
+	db, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, invalid
+	}
+	conn := db.ConnConfig
+	if len(conn.Fallbacks) > 0 || (!filepath.IsAbs(conn.Host) && (query.Get("sslmode") != "verify-full" || conn.TLSConfig == nil ||
+		conn.TLSConfig.InsecureSkipVerify || conn.TLSConfig.ServerName == "")) {
+		return nil, invalid
+	}
+	db.MinIdleConns = 0
+	db.MinConns = 0
+	db.MaxConns = 12
+	conn.ConnectTimeout = 5 * time.Second
+	return db, nil
+}
+
+func readConfig(path string) (config, error) {
+	var cfg config
+	f, err := os.Open(path)
+	if err != nil {
+		return cfg, errors.New("cannot open configuration")
+	}
+	defer f.Close()
+	d := json.NewDecoder(f)
+	d.DisallowUnknownFields()
+	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF || cfg.Environment != "test" || len(cfg.Clients) == 0 || len(cfg.Routes) == 0 {
+		return cfg, errors.New("expected TEST configuration with worker routes")
+	}
+	for _, p := range cfg.Clients {
+		if _, ok := cfg.Routes[p.WorkerID]; p.Role == "worker" && !ok {
+			return cfg, errors.New("unknown worker identity")
+		}
+	}
+	return cfg, nil
+}
+
+func run(ctx context.Context, path string) error {
+	cfg, err := readConfig(path)
+	if err != nil {
+		return err
+	}
+	roots := x509.NewCertPool()
+	pem, err := os.ReadFile(cfg.ClientCA)
+	if err != nil || !roots.AppendCertsFromPEM(pem) {
+		return errors.New("invalid client CA")
+	}
+	cert, err := tls.LoadX509KeyPair(cfg.ServerCert, cfg.ServerKey)
+	if err != nil {
+		return errors.New("invalid server key pair")
+	}
+	url, err := os.ReadFile(cfg.DatabaseURLFile)
+	if err != nil {
+		return errors.New("cannot read TEST database configuration")
+	}
+	opts, err := databaseConfig(strings.TrimSpace(string(url)))
+	if err != nil {
+		return err
+	}
+
+	initCtx, stopInit := context.WithTimeout(ctx, 20*time.Second)
+	defer stopInit()
+	db, err := pgxpool.NewWithConfig(initCtx, opts)
+	if err != nil {
+		return errors.New("cannot open TEST database")
+	}
+	defer db.Close()
+	// Validate transport before initializing persistent state.
+	server, err := cfg.server(roots, http.NotFoundHandler())
+	if err != nil {
+		return err
+	}
+	server.TLSConfig.Certificates = []tls.Certificate{cert}
+	svc, err := service.New(initCtx, db, cfg.Routes)
+	if err != nil {
+		return errors.New("cannot initialize TEST pool routes or database")
+	}
+	server.Handler, err = service.NewHandler(svc, cfg.Clients)
+	if err != nil {
+		return err
+	}
+
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return errors.New("cannot bind TEST listener")
+	}
+	work, cancel := context.WithCancel(ctx)
+	defer cancel()
+	server.BaseContext = func(net.Listener) context.Context { return work }
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); svc.Run(work) }()
+	served := make(chan error, 1)
+	go func() { served <- server.ServeTLS(listener, "", "") }()
+	select {
+	case <-ctx.Done():
+		err = nil
+	case err = <-served:
+		if err != nil {
+			err = errors.New("TEST listener failed")
+		}
+	}
+	cancel()
+	closeCtx, stop := context.WithTimeout(context.Background(), 15*time.Second)
+	defer stop()
+	if shutdownErr := server.Shutdown(closeCtx); shutdownErr != nil {
+		_ = server.Close()
+		err = errors.New("TEST shutdown exceeded grace period")
+	}
+	<-stopped
+	return err
+}
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: openshell-pool <config.json>")
+		os.Exit(2)
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if err := run(ctx, os.Args[1]); err != nil {
+		log.Fatal(err)
+	}
+}

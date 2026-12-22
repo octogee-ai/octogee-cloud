@@ -1,0 +1,51 @@
+package openshellworker
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func processClient(t testing.TB) *Client {
+	t.Helper()
+	executable, err := filepath.Abs("testdata/fixture.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(Config{Realm: "test-us", Binary: executable, Gateway: "openshell", Endpoint: "https://worker.invalid:17670", ClientTLSDir: t.TempDir(),
+		AdminSubject: "admin", AdminRole: "admin", IdentityProvider: "mtls", SentinelName: "inventory-sentinel", SentinelID: "marker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func cycle(t testing.TB, c *Client) {
+	t.Helper()
+	a := target
+	id, err := c.Ensure(t.Context(), a)
+	if err != nil || id != "opaque-id" {
+		t.Fatalf("ensure %q: %v", id, err)
+	}
+	a.WorkspaceID = id
+	if err := c.Remove(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCLIProcess(t *testing.T) {
+	t.Setenv("PARENT_SECRET_FIXTURE", "must-not-be-forwarded")
+	c := processClient(t)
+	cycle(t, c)
+	if _, err := os.Stat(filepath.Join(c.config.ClientTLSDir, "fixture-workspace")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkCLIProcess(b *testing.B) {
+	c := processClient(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		cycle(b, c)
+	}
+}

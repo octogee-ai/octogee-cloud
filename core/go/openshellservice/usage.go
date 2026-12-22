@@ -1,0 +1,224 @@
+package openshellservice
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
+)
+
+const usageSchema = `
+CREATE TABLE IF NOT EXISTS openshell_test.usage_sources (
+    worker text NOT NULL, boot text NOT NULL, anchor bigint NOT NULL,
+    recorded bigint NOT NULL DEFAULT 0, highest bigint NOT NULL DEFAULT 0,
+    conflict jsonb, PRIMARY KEY(worker,boot)
+);
+CREATE TABLE IF NOT EXISTS openshell_test.usage_events (
+    worker text NOT NULL, boot text NOT NULL, seq bigint NOT NULL CHECK(seq>0),
+    tenant text NOT NULL, builder text NOT NULL, elapsed bigint NOT NULL,
+    body jsonb NOT NULL, received_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    PRIMARY KEY(worker,boot,seq), FOREIGN KEY(worker,boot)
+        REFERENCES openshell_test.usage_sources(worker,boot)
+);
+CREATE INDEX IF NOT EXISTS os_usage_scope ON openshell_test.usage_events(tenant,builder);
+`
+
+// Collect appends authenticated TEST facts for one boot, numbered from one.
+// The caller derives workerID from the verified client identity. A missing
+// sequence holds the boot pending until late delivery. A contradictory
+// sequence or clock commits a quarantine record before returning ErrConflict.
+func (s *Service) Collect(ctx context.Context, workerID string, events []usage.Event) error {
+	if len(events) == 0 || len(events) > 256 {
+		return pool.ErrInvalid
+	}
+	first := events[0]
+	placements := make([]string, 0, len(events))
+	var high int64
+	for _, e := range events {
+		if e.Environment != "test" || e.WorkerID != workerID || e.BootID != first.BootID ||
+			usage.Validate(e) != nil || e.Sequence == math.MaxInt64 || e.MonotonicMS > e.UnixMS {
+			return pool.ErrInvalid
+		}
+		placements = append(placements, e.PlacementID)
+		high = max(high, e.Sequence)
+	}
+	batch, err := json.Marshal(events)
+	if err != nil {
+		return err
+	}
+	var conflict bool
+	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if err := validateBindings(ctx, tx, placements, events); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor)
+            VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, workerID, first.BootID, first.UnixMS-first.MonotonicMS)
+		if err != nil {
+			return err
+		}
+		var anchor int64
+		if err := tx.QueryRow(ctx, `SELECT anchor,conflict IS NOT NULL FROM openshell_test.usage_sources
+            WHERE worker=$1 AND boot=$2 FOR UPDATE`, workerID, first.BootID).Scan(&anchor, &conflict); err != nil {
+			return err
+		}
+		if conflict {
+			return pool.ErrConflict
+		}
+		for _, e := range events {
+			if e.UnixMS-e.MonotonicMS != anchor {
+				conflict = true
+			}
+		}
+		inserted, err := tx.Exec(ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
+            SELECT $1,$2,(e->>'sequence')::bigint,e->>'tenantId',e->>'builderId',(e->>'monotonicMs')::bigint,e
+            FROM jsonb_array_elements($3::jsonb) e ON CONFLICT DO NOTHING`, workerID, first.BootID, batch)
+		if err != nil {
+			return err
+		}
+		if !conflict {
+			// The boot lock makes all existing and newly inserted neighbors
+			// visible here. Every late arrival checks both sides of its gap.
+			err = tx.QueryRow(ctx, `SELECT EXISTS (
+                SELECT 1 FROM jsonb_array_elements($3::jsonb) incoming
+                WHERE incoming IS DISTINCT FROM (
+                    SELECT body FROM openshell_test.usage_events
+                    WHERE worker=$1 AND boot=$2 AND seq=(incoming->>'sequence')::bigint)
+                OR (incoming->>'monotonicMs')::bigint < (
+                    SELECT elapsed FROM openshell_test.usage_events
+                    WHERE worker=$1 AND boot=$2 AND seq=(incoming->>'sequence')::bigint-1)
+                OR (incoming->>'monotonicMs')::bigint > (
+                    SELECT elapsed FROM openshell_test.usage_events
+                    WHERE worker=$1 AND boot=$2 AND seq=(incoming->>'sequence')::bigint+1)
+            )`, workerID, first.BootID, batch).Scan(&conflict)
+			if err != nil {
+				return err
+			}
+		}
+		if !conflict && inserted.RowsAffected() == 0 {
+			return nil
+		}
+		var dispute []usage.Event
+		if conflict {
+			dispute = events
+		}
+		_, err = tx.Exec(ctx, `UPDATE openshell_test.usage_sources SET recorded=recorded+$3,highest=greatest(highest,$4),
+            conflict=$5 WHERE worker=$1 AND boot=$2`, workerID, first.BootID, inserted.RowsAffected(), high, dispute)
+		return err
+	})
+	if err == nil && conflict {
+		return pool.ErrConflict
+	}
+	return err
+}
+
+// Historical leases remain authoritative after a move or retirement. Use
+// the database clock and lock the relevant rows against concurrent fencing.
+func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usage.Event) error {
+	rows, err := tx.Query(ctx, `SELECT id,body,statement_timestamp() FROM openshell_test.placements
+        WHERE id=ANY($1) ORDER BY id COLLATE "C" FOR SHARE`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	placements := make(map[string]pool.Placement)
+	var now time.Time
+	for rows.Next() {
+		var id string
+		var p pool.Placement
+		if err := rows.Scan(&id, &p, &now); err != nil {
+			return err
+		}
+		placements[id] = p
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, e := range events {
+		p, ok := placements[e.PlacementID]
+		if !ok || p.PlacementID != e.PlacementID || p.WorkerID != e.WorkerID || p.TenantID != e.TenantID ||
+			p.BuilderID != e.BuilderID || p.Epoch != uint64(e.Epoch) || p.ReservedAt.IsZero() ||
+			e.UnixMS < p.ReservedAt.UnixMilli() || e.UnixMS > now.UnixMilli() ||
+			p.Receipt != nil && e.UnixMS > p.Receipt.VerifiedAt.UnixMilli() {
+			return pool.ErrStale
+		}
+		switch e.Kind {
+		case usage.AllocationStart, usage.AllocationStop:
+		default:
+			if p.WorkspaceID == "" || p.ConfirmedAt.IsZero() || e.UnixMS < p.ConfirmedAt.UnixMilli() {
+				return pool.ErrStale
+			}
+		}
+		cutoff := p.ExpiresAt.UnixMilli()
+		if !p.FencedAt.IsZero() {
+			cutoff = min(cutoff, p.FencedAt.UnixMilli())
+		}
+		switch e.Kind {
+		case usage.AllocationStart, usage.SessionStart, usage.WorkloadStart:
+			if e.UnixMS >= cutoff {
+				return pool.ErrStale
+			}
+		case usage.SessionStop:
+			// A late stop beyond the fence needs independent reconciliation.
+			if e.UnixMS > cutoff {
+				return pool.ErrStale
+			}
+		}
+	}
+	return nil
+}
+
+// Report reads one consistent snapshot of the owner-scoped journal. Late
+// stops and clock disputes can change prior projections. Until compacted
+// watermarks exist, fail closed above the TEST replay budget instead of
+// silently truncating a report or dropping a boundary-spanning attempt.
+func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, error) {
+	var empty usage.Report
+	if _, err := usage.Project(nil, q); err != nil || q.Environment != "test" || q.ToMS-q.FromMS > int64(31*24*time.Hour/time.Millisecond) {
+		return empty, pool.ErrInvalid
+	}
+	const maxEvents = 50000
+	// Count on the same snapshot to reserve a single contiguous replay
+	// buffer. Bound the index scan even when the history is over budget.
+	rows, err := s.db.Query(ctx, `SELECT
+        (SELECT count(*) FROM (SELECT 1 FROM openshell_test.usage_events
+            WHERE tenant=$1 AND builder=$2 LIMIT $3) bounded),
+        e.body, s.recorded<>s.highest OR s.conflict IS NOT NULL
+        FROM openshell_test.usage_events e JOIN openshell_test.usage_sources s USING(worker,boot)
+        WHERE tenant=$1 AND builder=$2 LIMIT $3`, q.TenantID, q.BuilderID, maxEvents+1)
+	if err != nil {
+		return empty, err
+	}
+	defer rows.Close()
+	var events []usage.Event
+	var blocked bool
+	var count int
+	pending := map[usage.Source]bool{}
+	for rows.Next() {
+		events = append(events, usage.Event{})
+		event := &events[len(events)-1]
+		if err := rows.Scan(&count, event, &blocked); err != nil {
+			return empty, err
+		}
+		if count > maxEvents || len(events) > count {
+			return empty, pool.ErrCapacity
+		}
+		if len(events) == 1 && count > 1 {
+			events = make([]usage.Event, 1, count)
+			events[0] = *event
+		}
+		if blocked {
+			pending[usage.Source{WorkerID: event.WorkerID, BootID: event.BootID}] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return empty, err
+	}
+	if len(events) != count {
+		return empty, pool.ErrConflict
+	}
+	return usage.ProjectWithQuarantine(events, q, pending)
+}

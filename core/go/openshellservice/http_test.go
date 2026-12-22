@@ -1,0 +1,217 @@
+package openshellservice_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
+	service "github.com/octogee-ai/octogee-cloud/core/go/openshellservice"
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
+)
+
+// A real pool state receives commands here. Only the database-backed
+// interfaces record the dispatch rather than touching a worker or ledger.
+type backend struct {
+	state pool.State
+	calls []string
+}
+
+func (b *backend) Command(_ context.Context, c pool.Command) (pool.Result, error) {
+	b.calls = append(b.calls, c.Op)
+	return b.state.Apply(c, time.Now())
+}
+func (b *backend) Inspect(_ context.Context, id string) (service.Status, error) {
+	b.calls = append(b.calls, "inspect:"+id)
+	return service.Status{}, nil
+}
+func (b *backend) Verify(_ context.Context, r pool.Receipt) (pool.Result, error) {
+	b.calls = append(b.calls, "verify:"+r.ID)
+	return pool.Result{}, nil
+}
+func (b *backend) Reconcile(_ context.Context, id string) error {
+	b.calls = append(b.calls, "reconcile:"+id)
+	return fmt.Errorf("private worker detail")
+}
+func (b *backend) Collect(_ context.Context, id string, _ []usage.Event) error {
+	b.calls = append(b.calls, "collect:"+id)
+	return nil
+}
+func (b *backend) Report(_ context.Context, q usage.Query) (usage.Report, error) {
+	b.calls = append(b.calls, "report:"+q.TenantID)
+	return usage.Report{BuilderMS: 1250}, nil
+}
+
+func principal(role string) service.Principal {
+	p := service.Principal{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(role))), Role: role}
+	if role == "worker" {
+		p.WorkerID = "worker-a"
+	}
+	if role == "reporter" {
+		p.TenantID = "tenant-a"
+	}
+	return p
+}
+
+func post(h http.Handler, role, path, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", "https://pool.test/v1/"+path, strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-Forwarded-Client-Cert", "controller")
+	if role != "" {
+		leaf := &x509.Certificate{Raw: []byte(role), NotAfter: time.Now().Add(time.Minute)}
+		r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func TestAuthorizedPoolRoutes(t *testing.T) {
+	b := new(backend)
+	h, err := service.NewHandler(b, []service.Principal{principal("controller"), principal("worker"), principal("reporter"), principal("verifier")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		role, path, body, called string
+		status                   int
+	}{
+		{"controller", "command", `{"op":"configure","resources":{"milliCPU":10,"memoryMiB":10,"diskMiB":10,"slots":1,"tasks":10,"inodes":10}}`, "configure", 200},
+		{"controller", "command", `{"op":"reserve","placementId":"p1","epoch":1,"tenantId":"tenant-a","builderId":"b1","agentId":"a1","gatewayId":"shared-a","region":"test","resources":{"milliCPU":10,"memoryMiB":10,"diskMiB":10,"slots":1,"tasks":10,"inodes":10}}`, "reserve", 429},
+		{"controller", "reconcile", `{"placementId":"p1"}`, "reconcile:p1", 503},
+		{"verifier", "inspect", `{"placementId":"p1"}`, "inspect:p1", 200},
+		{"verifier", "verify", `{"id":"proof"}`, "verify:proof", 200},
+		{"worker", "collect", `[{"workerId":"worker-a","environment":"test","version":1,"tenantId":"tenant-a","builderId":"b","bootId":"c","sequence":1,"placementId":"p1","epoch":1,"attemptId":"a","kind":"allocation_start"}]`, "collect:worker-a", 204},
+		{"reporter", "report", `{"tenantId":"tenant-a","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`, "report:tenant-a", 200},
+	} {
+		b.calls = nil
+		w := post(h, tc.role, tc.path, tc.body)
+		if w.Code != tc.status || len(b.calls) != 1 || b.calls[0] != tc.called || strings.Contains(w.Body.String(), "private worker detail") {
+			t.Fatalf("%s got %d %v %s", tc.path, w.Code, b.calls, w.Body.String())
+		}
+		if tc.status == 429 && w.Header().Get("Retry-After") == "" {
+			t.Fatal("no capacity backoff")
+		}
+		if tc.path == "report" && !strings.Contains(w.Body.String(), `"builderMs":1250`) {
+			t.Fatal("missing report")
+		}
+	}
+}
+
+func TestCollectBoundedBatch(t *testing.T) {
+	b := new(backend)
+	h, err := service.NewHandler(b, []service.Principal{principal("worker")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const event = `{"workerId":"worker-a","environment":"test","version":1,"tenantId":"tenant-a","builderId":"b","bootId":"c","sequence":1,"placementId":"p1","epoch":1,"attemptId":"a","kind":"allocation_start"}`
+	for _, v := range []struct {
+		batch string
+		want  int
+	}{
+		{"[" + strings.Repeat(event+",", 255) + event + "]", 204},
+		{"[" + strings.Repeat(event+",", 256) + event + "]", 400},
+		{"[" + event + "," + strings.Replace(event, "worker-a", "worker-b", 1) + "]", 403},
+		{"[" + event + "]{}", 400},
+		{"[]", 400},
+	} {
+		w := post(h, "worker", "collect", v.batch)
+		if w.Code != v.want || len(b.calls) != 1 {
+			t.Fatalf("batch %d bytes status %d calls %v", len(v.batch), w.Code, b.calls)
+		}
+	}
+}
+
+func TestRejectUnverifiedOrOutOfScopeClient(t *testing.T) {
+	b := new(backend)
+	h, err := service.NewHandler(b, []service.Principal{principal("controller"), principal("worker"), principal("reporter"), principal("verifier")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ role, path, body string }{
+		{"", "command", `{"op":"sweep"}`},
+		{"unknown", "command", `{"op":"sweep"}`},
+		{"controller", "verify", `{"id":"proof"}`},
+		{"controller", "command", `{"op":"verify"}`},
+		{"controller", "command", `{"op":"confirm"}`},
+		{"controller", "command", `{"op":"exec"}`},
+		{"controller", "command", `{"op":"sweep","secret":"x"}`},
+		{"controller", "command", `{"op":"sweep"}{}`},
+		{"controller", "command", `{"op":"sweep"}` + strings.Repeat(" ", 1048576)},
+		{"reporter", "inspect", `{"placementId":"p1"}`},
+		{"verifier", "command", `{"op":"drain"}`},
+		{"worker", "collect", `[{"workerId":"worker-a","environment":"test"},{"workerId":"worker-b","environment":"test"}]`},
+		{"worker", "collect", `[{"workerId":"worker-a","environment":"prod"}]`},
+		{"worker", "report", `{"tenantId":"tenant-a","environment":"test"}`},
+		{"reporter", "report", `{"tenantId":"tenant-b","environment":"test"}`},
+		{"reporter", "report", `{"tenantId":"tenant-a","environment":"prod"}`},
+	} {
+		w := post(h, tc.role, tc.path, tc.body)
+		if w.Code < 400 || len(b.calls) != 0 {
+			t.Fatalf("%s %s status %d calls %v", tc.role, tc.path, w.Code, b.calls)
+		}
+	}
+}
+
+func TestFailClosedOnAmbiguousIdentity(t *testing.T) {
+	same := principal("controller")
+	same.Role = "verifier"
+	for _, cfg := range [][]service.Principal{
+		nil, {principal("controller"), same}, {{Role: "worker", SHA256: same.SHA256}}, {{Role: "reporter", SHA256: same.SHA256}},
+		{principal("unknown")}, {{Role: "controller", SHA256: "invalid"}},
+	} {
+		if _, err := service.NewHandler(new(backend), cfg); err == nil {
+			t.Fatalf("accepted invalid config %v", cfg)
+		}
+	}
+}
+
+// Slow provider calls must leave the verifier free to finalize cleanup.
+type busyProvider struct {
+	backend
+	started chan struct{}
+	done    chan struct{}
+}
+
+func (b *busyProvider) Reconcile(ctx context.Context, id string) error {
+	b.started <- struct{}{}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.done:
+		return nil
+	}
+}
+
+func TestSlowReconciliationLeavesVerificationAvailable(t *testing.T) {
+	b := &busyProvider{started: make(chan struct{}, 4), done: make(chan struct{})}
+	defer close(b.done)
+	h, err := service.NewHandler(b, []service.Principal{principal("controller"), principal("verifier")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	completed := make(chan int, 4)
+	for range 4 {
+		go func() { completed <- post(h, "controller", "reconcile", `{"placementId":"test"}`).Code }()
+		select {
+		case <-b.started:
+		case status := <-completed:
+			t.Fatalf("reconcile refused within budget: %d", status)
+		case <-time.After(3 * time.Second):
+			t.Fatal("busy provider did not start")
+		}
+	}
+	if w := post(h, "verifier", "verify", `{"id":"proof"}`); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	if w := post(h, "controller", "reconcile", `{"placementId":"extra"}`); w.Code != 429 {
+		t.Fatal(w.Code)
+	}
+}

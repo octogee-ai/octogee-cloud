@@ -1,0 +1,157 @@
+package openshellservice
+
+import (
+	"context"
+
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
+	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
+)
+
+// Claim a fresh schema on a disposable database. Never adopt or drop a
+// pre-existing schema. Core CI uses an unprivileged owner without CREATEDB.
+func fixture(t testing.TB) *Service {
+	t.Helper()
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set OCTOGEE_TEST_POSTGRES_DSN to a disposable Postgres database")
+	}
+	ctx := context.Background()
+	db, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	if _, err = db.Exec(ctx, "CREATE SCHEMA openshell_test"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.Exec(ctx, "DROP SCHEMA openshell_test CASCADE"); err != nil {
+			t.Error(err)
+		}
+	})
+	s, err := New(ctx, db, map[string]worker.Config{"node": {Realm: "realm", Binary: "/bin/false", Gateway: "openshell", Endpoint: "https://worker.invalid:17670", ClientTLSDir: "/unused", AdminSubject: "admin", AdminRole: "admin", IdentityProvider: "mtls", SentinelName: "inventory-sentinel", SentinelID: "marker"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+var slot = pool.Resources{MilliCPU: 500, MemoryMiB: 1024, Tasks: 512, Slots: 1, DiskMiB: 512, Inodes: 5000}
+
+func request(i int) pool.Command {
+	id := fmt.Sprintf("p%d", i)
+	return pool.Command{Op: "reserve", PlacementID: id, TenantID: "owner", BuilderID: "builder", AgentID: "agent-" + id, GatewayID: "shared-a", Epoch: 1, Region: "test", Resources: slot}
+}
+
+func configured(t testing.TB) *Service {
+	t.Helper()
+	s := fixture(t)
+	for _, cmd := range []pool.Command{{Op: "configure", Resources: slot}, {Op: "register", Resources: slot, Region: "test", WorkerID: "node", Realm: "realm"}} {
+		if _, err := s.Command(context.Background(), cmd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s
+}
+
+func TestConcurrentReservationAndOfflineWorker(t *testing.T) {
+	s := configured(t)
+	ctx := t.Context()
+	winner := make(chan *pool.Placement, 16)
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Go(func() {
+			r, err := s.Command(ctx, request(i))
+			if err == nil {
+				winner <- r.Placement
+			} else if !errors.Is(err, pool.ErrCapacity) {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if len(winner) != 1 {
+		t.Fatalf("%d admissions", len(winner))
+	}
+	p := <-winner
+	if err := s.Reconcile(ctx, p.PlacementID); err == nil {
+		t.Fatal("offline worker confirmed")
+	}
+	cmd := pool.Command{Op: "release", PlacementID: p.PlacementID, WorkerID: p.WorkerID, Realm: p.Realm, Epoch: p.Epoch}
+	if _, err := s.Command(ctx, cmd); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reconcile(ctx, p.PlacementID); err == nil {
+		t.Fatal("offline worker removed")
+	}
+	proof := pool.Receipt{ID: "receipt", WorkerID: p.WorkerID, Realm: p.Realm, PlacementID: p.PlacementID, Epoch: p.Epoch, WorkspaceName: p.WorkspaceName, VerifiedAt: time.Now(), AdminScope: true, Complete: true, Absent: true, Quiesced: true}
+	if _, err := s.Verify(ctx, proof); err == nil {
+		t.Fatal("receipt accepted without observed cleanup")
+	}
+	if _, err := s.Command(ctx, request(30)); !errors.Is(err, pool.ErrCapacity) {
+		t.Fatal("lost reservation on offline worker", err)
+	}
+	cmd.Op = "confirm"
+	cmd.WorkspaceID = "injected"
+	if _, err := s.Command(ctx, cmd); err == nil {
+		t.Fatal("controller can confirm without a worker")
+	}
+}
+
+func BenchmarkReservationReplay(b *testing.B) {
+	s := configured(b)
+	c := request(1)
+	if _, err := s.Command(b.Context(), c); err != nil {
+		b.Fatal(err)
+	}
+	for b.Loop() {
+		if _, err := s.Command(b.Context(), c); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestRouteIdentitySurvivesRestart(t *testing.T) {
+	s := configured(t)
+	c := worker.Config{Realm: "realm", Binary: "/bin/false", Gateway: "openshell", Endpoint: "https://replacement.invalid:17670", ClientTLSDir: "/unused", AdminSubject: "admin", AdminRole: "admin", IdentityProvider: "mtls", SentinelName: "inventory-sentinel", SentinelID: "marker"}
+	if _, err := New(t.Context(), s.db, map[string]worker.Config{"node": c}); err == nil {
+		t.Fatal("rebound worker to a new endpoint")
+	}
+	if _, err := New(t.Context(), s.db, nil); err == nil {
+		t.Fatal("lost route to registered worker")
+	}
+}
+
+func TestDrainKeepsQueueAndQuarantinesHistoricalLease(t *testing.T) {
+	s := configured(t)
+	ctx := t.Context()
+	if _, err := s.Command(ctx, request(1)); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := s.due(ctx, 2)
+	if err != nil || len(ids) != 1 {
+		t.Fatal(ids, err)
+	}
+	if more, err := s.due(ctx, 2); err != nil || len(more) != 0 {
+		t.Fatal(more, err)
+	}
+	r, err := s.Command(ctx, pool.Command{Op: "drain", WorkerID: "node", Realm: "realm"})
+	if err != nil || r.Fenced != 1 {
+		t.Fatal(r, err)
+	}
+	ids, err = s.due(ctx, 2)
+	if err != nil || len(ids) != 1 {
+		t.Fatal("cleanup must be immediately eligible", ids, err)
+	}
+	if _, err := s.Command(ctx, pool.Command{Op: "retire", WorkerID: "node", Realm: "realm"}); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("retired with unresolved placement", err)
+	}
+}

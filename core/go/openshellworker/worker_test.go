@@ -1,0 +1,328 @@
+package openshellworker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+)
+
+var cfg = Config{Realm: "test-us", Binary: "/bin/openshell", Gateway: "openshell", Endpoint: "https://os.internal:17670", ClientTLSDir: "/run/keys", AdminSubject: "test-cleaner", AdminRole: "platform-admin", IdentityProvider: "mtls", SentinelName: "pool-sentinel", SentinelID: "proof-01"}
+var target = Target{Realm: "test-us", Workspace: "ocw-123456789abcdef", PlacementID: "placement-1", Subject: "shared-123abc", Generation: 2}
+
+// Emulate only the pinned workspace CLI. Each mutation can lose its reply after
+// commit so a fresh reconcile must discover the server state without guessing.
+type provider struct {
+	client                                  *Client
+	principal, sentinelMembers, sandboxList string
+	inventory                               []workspace
+	members                                 []member
+	mutations                               []string
+	lose, ignore                            string
+}
+
+func fixture(t testing.TB) *provider {
+	t.Helper()
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &provider{client: c, principal: `{"subject":"test-cleaner","identity_provider":"mtls","roles":["platform-admin"]}`,
+		inventory: []workspace{{Name: cfg.SentinelName, ID: cfg.SentinelID, Status: "Active"}}, members: []member{},
+		sentinelMembers: `{"members":[],"next_page_token":""}`, sandboxList: `{"sandboxes":[],"next_page_token":""}`}
+	c.run = p.call
+	return p
+}
+
+func page(field string, v any) ([]byte, error) {
+	return json.Marshal(map[string]any{field: v, "next_page_token": ""})
+}
+
+func (p *provider) call(_ context.Context, args ...string) ([]byte, error) {
+	cmd := strings.Join(args, " ")
+	w := target.Workspace
+	switch cmd {
+	case "whoami -o json":
+		return []byte(p.principal), nil
+	case "workspace list -o json":
+		return page("workspaces", p.inventory)
+	case "workspace member list --workspace " + cfg.SentinelName + " -o json":
+		return []byte(p.sentinelMembers), nil
+	case "workspace member list --workspace " + w + " -o json":
+		return page("members", p.members)
+	case "--workspace " + w + " sandbox list -o json":
+		return []byte(p.sandboxList), nil
+	case "workspace get " + w + " -o json":
+		return json.Marshal(p.inventory[len(p.inventory)-1])
+	}
+	var op string
+	switch {
+	case strings.HasPrefix(cmd, "workspace create --name "+w+" --label "):
+		op = "create"
+		if !slices.Equal(args[len(args)-2:], []string{"-o", "json"}) {
+			return nil, fmt.Errorf("missing response format")
+		}
+		args = args[:len(args)-2]
+		labels := map[string]string{}
+		for i := 4; i < len(args); i += 2 {
+			if args[i] != "--label" || i+1 >= len(args) {
+				return nil, fmt.Errorf("bad label")
+			}
+			k, v, _ := strings.Cut(args[i+1], "=")
+			labels[k] = v
+		}
+		if p.ignore != op {
+			p.inventory = append(p.inventory, workspace{Name: w, ID: "provider-id", Status: "Active", Labels: labels})
+		}
+	case cmd == "workspace member add --workspace "+w+" --subject "+MemberSubject(target)+" --role user":
+		op = "add"
+		if p.ignore != op {
+			p.members = append(p.members, member{Subject: MemberSubject(target), Role: "user"})
+		}
+	case cmd == "workspace member remove --workspace "+w+" --subject "+MemberSubject(target):
+		op = "remove"
+		if p.ignore != op {
+			p.members = []member{}
+		}
+	case cmd == "workspace delete "+w:
+		op = "delete"
+		if p.ignore != op {
+			p.inventory = p.inventory[:len(p.inventory)-1]
+		}
+	default:
+		return nil, fmt.Errorf("unexpected CLI invocation %s", cmd)
+	}
+	p.mutations = append(p.mutations, op)
+	if p.lose == op {
+		p.lose = ""
+		return nil, errors.New("sensitive")
+	}
+	if op == "create" && p.ignore != op {
+		return json.Marshal(p.inventory[len(p.inventory)-1])
+	}
+	return nil, nil
+}
+
+func TestReplay(t *testing.T) {
+	for _, op := range []string{"", "create", "add", "remove", "delete"} {
+		t.Run(op, func(t *testing.T) {
+			ctx := t.Context()
+			p := fixture(t)
+			p.lose = op
+			a := target
+			if op == "create" || op == "add" {
+				if _, err := p.client.Ensure(ctx, a); err == nil || strings.Contains(err.Error(), "sensitive") {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				id, err := p.client.Ensure(ctx, a)
+				if err != nil || id != "provider-id" {
+					t.Fatal(id, err)
+				}
+				a.WorkspaceID = id
+			}
+			if len(p.members) != 1 || p.members[0].Subject == a.Subject {
+				t.Fatal("expected placement-specific grant")
+			}
+			if op == "remove" || op == "delete" {
+				if err := p.client.Remove(ctx, a); err == nil || strings.Contains(err.Error(), "sensitive") {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				if err := p.client.Remove(ctx, a); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !slices.Equal(p.mutations, []string{"create", "add", "remove", "delete"}) {
+				t.Fatal(p.mutations)
+			}
+		})
+	}
+}
+
+func TestRejectsAmbiguousAbsence(t *testing.T) {
+	for name, change := range map[string]func(*provider){
+		"role":        func(p *provider) { p.principal = strings.Replace(p.principal, "platform-admin", "user", 1) },
+		"subject":     func(p *provider) { p.principal = strings.Replace(p.principal, "test-cleaner", "other", 1) },
+		"issuer":      func(p *provider) { p.principal = strings.Replace(p.principal, "mtls", "other", 1) },
+		"empty":       func(p *provider) { p.inventory = []workspace{} },
+		"wrong realm": func(p *provider) { p.inventory[0].ID = "other" },
+		"filtered": func(p *provider) {
+			p.sentinelMembers = `{"members":[{"subject":"test-cleaner","role":"user"}],"next_page_token":""}`
+		},
+		"missing token": func(p *provider) { p.sentinelMembers = `{"members":[]}` },
+		"partial":       func(p *provider) { p.sentinelMembers = `{"members":[],"next_page_token":"next"}` },
+		"null":          func(p *provider) { p.sentinelMembers = `{"members":null,"next_page_token":""}` },
+		"ambiguous":     func(p *provider) { p.inventory = append(p.inventory, p.inventory[0]) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := fixture(t)
+			change(p)
+			if p.client.Remove(t.Context(), target) == nil {
+				t.Fatal("accepted absence")
+			}
+			if _, err := p.client.Ensure(t.Context(), target); err == nil || len(p.mutations) != 0 {
+				t.Fatal(err, p.mutations)
+			}
+		})
+	}
+}
+
+func TestRefusesWrongIdentity(t *testing.T) {
+	for name, change := range map[string]func(*provider, *Target){
+		"realm":           func(_ *provider, a *Target) { a.Realm = "elsewhere" },
+		"generation":      func(_ *provider, a *Target) { a.Generation++ },
+		"placement":       func(_ *provider, a *Target) { a.PlacementID = "different" },
+		"workspace ID":    func(_ *provider, a *Target) { a.WorkspaceID = "different" },
+		"wrong subject":   func(_ *provider, a *Target) { a.Subject = "shared-other" },
+		"other member":    func(p *provider, _ *Target) { p.members[0].Subject = "other" },
+		"unexpected role": func(p *provider, _ *Target) { p.members[0].Role = "admin" },
+		"wrong owner":     func(p *provider, _ *Target) { p.inventory[1].Labels["owner"] = "other" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := fixture(t)
+			a := target
+			if _, err := p.client.Ensure(t.Context(), a); err != nil {
+				t.Fatal(err)
+			}
+			change(p, &a)
+			if err := p.client.Remove(t.Context(), a); err == nil || len(p.mutations) != 2 {
+				t.Fatal(err, p.mutations)
+			}
+		})
+	}
+}
+
+func TestUnconfirmedMutation(t *testing.T) {
+	for _, op := range []string{"create", "add", "remove", "delete"} {
+		p := fixture(t)
+		p.ignore = op
+		_, err := p.client.Ensure(t.Context(), target)
+		if op == "remove" || op == "delete" {
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = p.client.Remove(t.Context(), target)
+		}
+		if err == nil {
+			t.Fatalf("accepted lost %s", op)
+		}
+	}
+}
+
+func TestWorkloadBlocksDeletion(t *testing.T) {
+	p := fixture(t)
+	if _, err := p.client.Ensure(t.Context(), target); err != nil {
+		t.Fatal(err)
+	}
+	p.sandboxList = `{"sandboxes":[{"phase":"Stopped"}],"next_page_token":""}`
+	if err := p.client.Remove(t.Context(), target); err == nil || len(p.members) > 0 || len(p.inventory) != 2 {
+		t.Fatal(err, p.mutations)
+	}
+}
+
+func BenchmarkReconcile(b *testing.B) {
+	for _, n := range []int{1, 96} {
+		b.Run(fmt.Sprintf("%d-resident", n), func(b *testing.B) {
+			p := fixture(b)
+			for i := 1; i < n; i++ {
+				p.inventory = append(p.inventory, workspace{Name: fmt.Sprintf("ws-%d", i), ID: fmt.Sprintf("id-%d", i), Status: "Active"})
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				p.mutations = p.mutations[:0]
+				id, err := p.client.Ensure(b.Context(), target)
+				if err != nil {
+					b.Fatal(err)
+				}
+				a := target
+				a.WorkspaceID = id
+				if err := p.client.Remove(b.Context(), a); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestRejectsUnsafeRoute(t *testing.T) {
+	for _, endpoint := range []string{"https://user@host:1234", "http://host:80", "https://host", "https://host:0", "https://host:65536", "https://host:443/path", "https://host:443?query"} {
+		route := cfg
+		route.Endpoint = endpoint
+		if _, err := New(route); err == nil {
+			t.Errorf("accepted invalid endpoint %s", endpoint)
+		}
+	}
+	for _, s := range []string{"", target.Workspace, "default", "--sentinel"} {
+		route := cfg
+		route.SentinelName = s
+		if _, err := New(route); err == nil {
+			t.Errorf("accepted invalid sentinel %s", s)
+		}
+	}
+}
+
+func TestBoundedInventory(t *testing.T) {
+	p := fixture(t)
+	for i := 1; i < 100; i++ {
+		p.inventory = append(p.inventory, workspace{Name: fmt.Sprintf("ws-%d", i), ID: fmt.Sprintf("id-%d", i), Status: "Active"})
+	}
+	if _, err := p.client.Ensure(t.Context(), target); err == nil || len(p.mutations) > 0 {
+		t.Fatal("admitted beyond inventory bound")
+	}
+	if err := p.client.Remove(t.Context(), target); err != nil {
+		t.Fatal(err)
+	}
+	var out output
+	if _, err := out.Write(make([]byte, 1<<20)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := out.Write([]byte{1}); err == nil {
+		t.Fatal("accepted oversize response")
+	}
+}
+
+func TestConfirmedWorkspaceNotRecreated(t *testing.T) {
+	p := fixture(t)
+	a := target
+	a.WorkspaceID = "old-id"
+	if _, err := p.client.Ensure(t.Context(), a); err == nil || len(p.mutations) != 0 {
+		t.Fatal("recreated missing confirmed workspace")
+	}
+}
+
+func TestRefusesPartialInventory(t *testing.T) {
+	p := fixture(t)
+	original := p.client.run
+	p.client.run = func(ctx context.Context, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") == "workspace list -o json" {
+			return []byte(`{"workspaces":[{"name":"pool-sentinel","id":"proof-01","status":"Active"}],"next_page_token":"more"}`), nil
+		}
+		return original(ctx, args...)
+	}
+	if p.client.Remove(t.Context(), target) == nil {
+		t.Fatal("trusted truncated inventory")
+	}
+}
+
+func TestReplacementDuringCleanup(t *testing.T) {
+	p := fixture(t)
+	if _, err := p.client.Ensure(t.Context(), target); err != nil {
+		t.Fatal(err)
+	}
+	original := p.client.run
+	p.client.run = func(ctx context.Context, args ...string) ([]byte, error) {
+		if args[0] == "--workspace" {
+			p.inventory[1].ID = "new-id"
+		}
+		return original(ctx, args...)
+	}
+	if p.client.Remove(t.Context(), target) == nil || len(p.inventory) != 2 {
+		t.Fatal("deleted replacement")
+	}
+}

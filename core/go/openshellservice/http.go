@@ -1,0 +1,231 @@
+package openshellservice
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"time"
+
+	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
+)
+
+// Principal binds one verified leaf certificate to exactly one responsibility.
+// SHA256 is the hex digest of the DER certificate. Remove the previous pin
+// after rotation. The listener must terminate mTLS itself.
+type Principal struct {
+	SHA256   string `json:"sha256"`
+	Role     string `json:"role"`
+	WorkerID string `json:"workerId,omitempty"`
+	TenantID string `json:"tenantId,omitempty"`
+}
+
+type API interface {
+	Inspect(context.Context, string) (Status, error)
+	Command(context.Context, pool.Command) (pool.Result, error)
+	Verify(context.Context, pool.Receipt) (pool.Result, error)
+	Reconcile(context.Context, string) error
+	Collect(context.Context, string, []usage.Event) error
+	Report(context.Context, usage.Query) (usage.Report, error)
+}
+
+type handler struct {
+	api                         API
+	clients                     map[[32]byte]Principal
+	ordinary, cleanup, provider chan struct{}
+}
+
+func NewHandler(api API, clients []Principal) (http.Handler, error) {
+	if api == nil || len(clients) == 0 {
+		return nil, errors.New("missing service or client identities")
+	}
+	h := &handler{api: api, clients: make(map[[32]byte]Principal), ordinary: make(chan struct{}, 6), cleanup: make(chan struct{}, 2), provider: make(chan struct{}, 4)}
+	for _, p := range clients {
+		pin, err := hex.DecodeString(p.SHA256)
+		if err != nil || len(pin) != sha256.Size {
+			return nil, errors.New("bad client fingerprint")
+		}
+		key := [32]byte(pin)
+		if _, ok := h.clients[key]; ok {
+			return nil, errors.New("duplicate client fingerprint")
+		}
+		switch p.Role {
+		case "controller", "verifier", "worker", "reporter":
+		default:
+			return nil, errors.New("unknown client role")
+		}
+		if (p.Role == "worker") != (p.WorkerID != "") || (p.Role == "reporter") != (p.TenantID != "") {
+			return nil, errors.New("client scope does not match role")
+		}
+		h.clients[key] = p
+	}
+	return h, nil
+}
+
+func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost || r.URL.RawQuery != "" || r.URL.RawPath != "" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.VerifiedChains[0]) == 0 {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	leaf := r.TLS.VerifiedChains[0][0]
+	p, ok := h.clients[sha256.Sum256(leaf.Raw)]
+	if !ok || !time.Now().Before(leaf.NotAfter) {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || kind != "application/json" || r.Header.Get("Content-Encoding") != "" {
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		return
+	}
+	lane := h.ordinary
+	size := int64(16 << 10)
+	switch p.Role {
+	case "controller":
+		if r.URL.Path != "/v1/command" && r.URL.Path != "/v1/reconcile" && r.URL.Path != "/v1/inspect" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if r.URL.Path == "/v1/reconcile" {
+			lane = h.provider
+		}
+	case "verifier":
+		if r.URL.Path != "/v1/verify" && r.URL.Path != "/v1/inspect" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		lane = h.cleanup
+	case "worker":
+		if r.URL.Path != "/v1/collect" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		size = 512 << 10
+	case "reporter":
+		if r.URL.Path != "/v1/report" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+	}
+	select {
+	case lane <- struct{}{}:
+		defer func() { <-lane }()
+	default:
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, size))
+	dec.DisallowUnknownFields()
+	decode := func(v any) bool { return dec.Decode(v) == nil && dec.Decode(new(json.RawMessage)) == io.EOF }
+	var out any
+	switch r.URL.Path {
+	case "/v1/command":
+		var c pool.Command
+		if !decode(&c) || c.Receipt != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch c.Op {
+		case "configure", "register", "reserve", "renew", "release", "drain", "retire", "sweep":
+			out, err = h.api.Command(ctx, c)
+		default:
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+	case "/v1/reconcile", "/v1/inspect":
+		var req struct {
+			PlacementID string `json:"placementId"`
+		}
+		if !decode(&req) || req.PlacementID == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if r.URL.Path == "/v1/inspect" {
+			out, err = h.api.Inspect(ctx, req.PlacementID)
+		} else {
+			err = h.api.Reconcile(ctx, req.PlacementID)
+		}
+	case "/v1/verify":
+		var receipt pool.Receipt
+		if !decode(&receipt) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		out, err = h.api.Verify(ctx, receipt)
+	case "/v1/collect":
+		// Stream and cap entries before appending. A small request containing
+		// thousands of empty objects must never allocate an unbounded event slice.
+		first, parseErr := dec.Token()
+		if parseErr != nil || first != json.Delim('[') {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var events []usage.Event
+		for dec.More() {
+			var e usage.Event
+			if len(events) >= 256 || dec.Decode(&e) != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if e.WorkerID != p.WorkerID || e.Environment != "test" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			if usage.Validate(e) != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			events = append(events, e)
+		}
+		end, parseErr := dec.Token()
+		if parseErr != nil || end != json.Delim(']') || len(events) == 0 || dec.Decode(new(json.RawMessage)) != io.EOF {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		err = h.api.Collect(ctx, p.WorkerID, events)
+	case "/v1/report":
+		var q usage.Query
+		if !decode(&q) || q.BuilderID == "" || q.FromMS < 0 || q.ToMS <= q.FromMS {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if p.TenantID != q.TenantID || q.Environment != "test" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		out, err = h.api.Report(ctx, q)
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	// Never include worker CLI errors or database details on the wire.
+	switch {
+	case errors.Is(err, pool.ErrInvalid):
+		w.WriteHeader(http.StatusBadRequest)
+	case errors.Is(err, pool.ErrCapacity):
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+	case errors.Is(err, pool.ErrStale), errors.Is(err, pool.ErrConflict):
+		w.WriteHeader(http.StatusConflict)
+	case err != nil:
+		w.WriteHeader(http.StatusServiceUnavailable)
+	case out == nil:
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+	}
+}
