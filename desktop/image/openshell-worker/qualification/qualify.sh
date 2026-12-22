@@ -7,7 +7,6 @@ repo=$(cd "$src/../../../.." && pwd -P)
 work=$(mktemp -d /tmp/openshell-proof.XXXXXXXX)
 cd "$work"
 work=$PWD
-# shellcheck disable=SC2329
 cleanup() {
   if [[ -e db/postmaster.pid ]]; then
     pg_ctl -D "$work/db" -m fast -w stop >/dev/null || return 1
@@ -85,4 +84,8 @@ if (( interrupted )); then
   wait "$proof" 2>/dev/null || true
   exit "$interrupted"
 fi
+# Propagate cleanup failures on the normal path too. The EXIT trap
+# handles signals and setup failures before this point.
+trap - EXIT
+cleanup
 exit "$status"
