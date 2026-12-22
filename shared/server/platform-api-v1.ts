@@ -678,6 +678,15 @@ export const platformApiV1 = {
     "/internal/platform/workspaces/:slug/projects/:projectSlug/repository-access",
     projectRepositoryAccess,
   ),
+  issueProjectGitCredential: endpoint(
+    "POST",
+    "/internal/platform/workspaces/:slug/projects/:projectSlug/git-credential",
+    shape<{ remoteUrl: string; authorizationHeader: string; expiresAt: number }>({
+      remoteUrl: text,
+      authorizationHeader: text,
+      expiresAt: numeric,
+    }),
+  ),
   exportGithubProject: endpoint(
     "POST",
     "/internal/platform/workspaces/:slug/projects/:projectSlug/github-export",
