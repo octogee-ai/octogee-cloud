@@ -342,6 +342,47 @@ func TestPostgresSharedMoveRefusesChangedDepartureList(t *testing.T) {
 	}
 }
 
+func TestPostgresSharedMoveRefusesMissingCheckpointAgent(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		departed, replace bool
+	}{
+		{name: "no previous deletions"},
+		{name: "another deleted project", departed: true},
+		{name: "same count but different agent", replace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newAutoSharedFixture(t, "quiescing")
+			id := f.addProject(t, "kept")
+			p := &sharedPairFake{source: []string{f.agent, id}, jobs: []any{}, scratch: []any{}}
+			if tc.departed {
+				p.source = append(p.source, goneCoach)
+			}
+			p.attach(t, f)
+			f.advance(t, "saved", "prepared")
+			// Simulate a project deletion that raced the source checkpoint.
+			project, err := f.db.Workspaces.GetProject(ctx, f.slug, "kept")
+			if err != nil || project == nil {
+				t.Fatalf("project setup: %v", err)
+			}
+			if err := f.db.AgentStores.Delete(ctx, f.uid, id); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.Workspaces.DeleteProjectRevision(ctx, project); err != nil {
+				t.Fatal(err)
+			}
+			if tc.replace {
+				f.addProject(t, "new")
+			}
+			p.refused(t, f, "checkpoint agent "+id+" is no longer registered")
+			if f.mustOp(t).SourceRuntimeRecovery["sharedSourceExclusionStarted"] != nil {
+				t.Fatal("started exclusion with incomplete roster")
+			}
+		})
+	}
+}
+
 func TestPostgresSharedMoveRefusesRosterGrowthPastUnmountLimit(t *testing.T) {
 	f := newAutoSharedFixture(t, "quiescing")
 	source := append([]string{f.agent, goneCoach}, projectCoaches(f.slug, maxSharedAgents-2)...)

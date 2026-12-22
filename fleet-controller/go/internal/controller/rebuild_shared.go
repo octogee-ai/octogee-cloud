@@ -127,13 +127,29 @@ func (r *rebuildRun) withDeparted(roster []string) ([]string, error) {
 	return held, nil
 }
 
-// admitDeparted refuses to start exclusion if a deleted project exists again.
+// admitDeparted refuses to start exclusion if a deleted project exists again
+// or the source still holds an agent that the unmount would now omit.
 // Once exclusion starts the move must finish. The source provisions nothing for
 // a quiescing tenant, so it can only hold the deleted project's agent.
 func (r *rebuildRun) admitDeparted(ctx context.Context, tx *platformstate.Store, roster []string) error {
 	held, err := r.withDeparted(roster)
-	if err != nil || len(held) == len(roster) {
+	if err != nil {
 		return err
+	}
+	// The transfer snapshot excludes the saved departures. Every agent in
+	// it must still be registered, even if no departures were recorded.
+	// Archived agents may be registered without appearing in the snapshot.
+	exported, ok := savedAgentIDs(nestedMap(r.transfer.NativeExport, "snapshot")["agentIds"], r.slug)
+	if !ok {
+		return errRebuildOwner
+	}
+	for _, id := range exported {
+		if _, present := slices.BinarySearch(roster, id); !present {
+			return fmt.Errorf("%w (checkpoint agent %s is no longer registered)", errRebuildOwner, id)
+		}
+	}
+	if len(held) == len(roster) {
+		return nil
 	}
 	projects, err := tx.Workspaces.ListProjects(ctx, r.slug)
 	if err != nil {
