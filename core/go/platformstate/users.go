@@ -940,7 +940,7 @@ func (r *UsersRepo) EnrollAgents(ctx context.Context, uid string, agentIDs []str
 	const op = "builders.records.enrollAgents"
 	return r.session.Atomically(ctx, op, func(tx Session) error {
 		rows, err := SelectRecords(ctx, tx, op,
-			"SELECT migration_marker IS NOT NULL AS moving FROM $schema.users WHERE uid = $1::text FOR UPDATE", uid)
+			"SELECT slug, migration_marker IS NOT NULL AS moving FROM $schema.users WHERE uid = $1::text FOR UPDATE", uid)
 		if err != nil {
 			return err
 		}
@@ -948,7 +948,12 @@ func (r *UsersRepo) EnrollAgents(ctx context.Context, uid string, agentIDs []str
 			return &MissingRecordError{Record: userKey(uid)}
 		}
 		if rows[0]["moving"] != false {
-			return ErrProjectOwnerMoving
+			// The canonical workspace coach is always part of the Shared
+			// roster. A legacy username can itself contain "-proj-".
+			slug, _ := rows[0]["slug"].(string)
+			if slug == "" || len(agentIDs) != 1 || agentIDs[0] != "octogee-"+slug+"-coach" {
+				return ErrProjectOwnerMoving
+			}
 		}
 		return (&UsersRepo{session: tx}).AddAgents(ctx, uid, agentIDs)
 	})

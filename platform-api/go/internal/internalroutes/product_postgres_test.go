@@ -602,7 +602,40 @@ func exerciseProjectEnrollment(t *testing.T, db *platformstate.Store) {
 		t.Fatalf("agent sync: %d %s", resp.Code, resp.Body)
 	}
 	assertUnchanged()
+	// The workspace coach may contain the same discriminator as project IDs.
+	const slug = "foo-proj-bar"
+	must(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "other-owner", CreatedAt: 1}))
+	must(db.Users.Admit(ctx, "other-owner", platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": "Foo"}, CreatedAt: 2, ProvisioningStartedAt: 2}))
+	must(db.Users.SetFence(ctx, "other-owner", "migration", fence, "absent"))
+	broker := &fleetbroker.PlatformStateFleetStore{Store: db}
+	root := "octogee-" + slug + "-coach"
+	if err := broker.AddAgents(ctx, "other-owner", []string{root}); err != nil {
+		t.Errorf("workspace coach was blocked: %v", err)
+	}
+	if err := broker.AddAgents(ctx, "other-owner", []string{"octogee-" + slug + "-proj-app-coach"}); !errors.Is(err, errOwnerMoving) {
+		t.Fatalf("project agent was accepted: %v", err)
+	}
+	must(db.Users.SetFence(ctx, "other-owner", "migration", platformstate.Clear, fence))
+
+	// A move that starts after project creation must not hide Retry setup.
+	must(db.Workspaces.ReserveProject(ctx, map[string]any{"workspaceSlug": "alice", "projectSlug": "late", "ownerUid": "u1", "agent": map[string]any{"status": "provisioning", "requestedName": "Nova"}}))
+	if err := deps.ProvisionProjectAgent(ctx, "u1", "alice", "late"); !errors.Is(err, errOwnerMoving) {
+		t.Fatal(err)
+	}
+	late, err := db.Workspaces.GetProject(ctx, "alice", "late")
+	must(err)
+	if late.Agent["status"] != "error" || late.Agent["requestedName"] != "Nova" || late.Agent["lastError"] == nil {
+		t.Fatalf("late reservation cannot retry from settings: %v", late.Agent)
+	}
 	must(db.Users.SetFence(ctx, "u1", "migration", platformstate.Clear, fence))
+	must(adapter.BeginProjectAgent(ctx, late, map[string]any{"agent": map[string]any{"status": "provisioning", "lastError": nil}}))
+	retried, err := db.Workspaces.GetProject(ctx, "alice", "late")
+	must(err)
+	if retried.Agent["status"] != "provisioning" || retried.Agent["lastError"] != nil {
+		t.Fatalf("late retry failed: %v", retried.Agent)
+	}
+	must(db.Users.RemoveAgents(ctx, "u1", []string{"octogee-alice-proj-late-coach"}))
+	must(db.Workspaces.DeleteProject(ctx, "alice", "late"))
 	stale := *before
 	stale.Revision = "1"
 	patch := map[string]any{"agent": map[string]any{"status": "provisioning"}}

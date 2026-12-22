@@ -233,6 +233,14 @@ func (d PlatformStateAPIDeps) ProvisionProjectAgent(ctx context.Context, uid, sl
 	now := d.millis()
 	agent["updatedAt"] = now
 	if err := d.Store.BeginProjectAgent(ctx, p, map[string]any{"agent": agent, "updatedAt": now}); err != nil {
+		// A move may start after the repository and chat channel were
+		// created. Settings only offers retry for failed or unset agents.
+		if errors.Is(err, platformstate.ErrProjectOwnerMoving) && p.Agent["status"] == "provisioning" && bodyString(p.Agent, "activationId") == "" {
+			agent["status"], agent["lastError"] = "error", "Retry setup after your gateway finishes moving."
+			if patchErr := d.updateAgent(ctx, p, agent); patchErr != nil {
+				return patchErr
+			}
+		}
 		return err
 	}
 	p, err = d.Store.GetWorkspaceProject(ctx, slug, pid)
