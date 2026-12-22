@@ -64,4 +64,25 @@ status=0
 bootstrap fail.sql > fail.log 2>&1 || status=$?
 [[ "$status" == 3 ]] || { echo "Unexpected bootstrap error handling" >&2; exit 1; }
 bootstrap "$repo/terraform/openshell-test/bootstrap.sql"
-venv/bin/python -B "$src/prove.py"
+# The proof is the only background job. Signal the shell's job, never a
+# saved numeric PID that could have been reaped and recycled. A trapped
+# signal interrupts wait, so wait again before EXIT cleans up its state.
+interrupted=0
+forward() {
+  interrupted=$1
+  kill -TERM %+ 2>/dev/null || true
+}
+trap 'forward 143' TERM
+trap 'forward 130' INT
+trap 'forward 129' HUP
+venv/bin/python -B "$src/prove.py" &
+proof=$!
+if (( interrupted )); then forward "$interrupted"; fi
+status=0
+wait "$proof" || status=$?
+if (( interrupted )); then
+  trap '' TERM INT HUP
+  wait "$proof" 2>/dev/null || true
+  exit "$interrupted"
+fi
+exit "$status"

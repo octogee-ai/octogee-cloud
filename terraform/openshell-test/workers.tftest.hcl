@@ -25,8 +25,15 @@ mock_provider "google" {
   mock_resource "google_compute_instance" {
     defaults = { instance_id = "456789012345" }
   }
+  mock_data "google_compute_disk" {
+    defaults = {
+      disk_id         = "654321"
+      source_image_id = "1234567890123456789"
+      labels          = { role = "openshell-worker", environment = "test", openshell = "0-1-12", mode = "workspace-only" }
+    }
+  }
   mock_resource "google_compute_disk" {
-    defaults = { source_image_id = "1234567890123456789" }
+    defaults = { disk_id = "654321", source_image_id = "1234567890123456789" }
   }
   mock_resource "google_service_account" {
     defaults = { email = "os-test-alpha@example.iam.gserviceaccount.com", name = "projects/example-test/serviceAccounts/os-test-alpha@example.iam.gserviceaccount.com" }
@@ -216,13 +223,14 @@ run "stage_replacement_without_changing_active_identity" {
   variables {
     workers = {
       alpha = {
-        provision           = true
-        expected_address    = "10.128.0.44"
-        realm               = "test-alpha"
-        image_name          = "octogee-openshell-worker-abc123"
-        image_id            = "1234567890123456789"
-        bootstrap_secret_id = "openshell-test-alpha-bootstrap"
-        bootstrap_version   = 7
+        provision             = true
+        retained_boot_disk_id = "654321"
+        expected_address      = "10.128.0.44"
+        realm                 = "test-alpha"
+        image_name            = "octogee-openshell-worker-abc123"
+        image_id              = "1234567890123456789"
+        bootstrap_secret_id   = "openshell-test-alpha-bootstrap"
+        bootstrap_version     = 7
       }
       beta = {
         realm               = "test-beta"
@@ -247,6 +255,8 @@ run "stage_replacement_without_changing_active_identity" {
   }
   assert {
     condition = (
+      length(data.google_compute_image.worker) == 1 && !contains(keys(data.google_compute_image.worker), "alpha") &&
+      output.worker_boot_disk_ids.alpha == "654321" &&
       length(output.helm_values.workers) == 1 &&
       output.helm_values.workers.alpha.address == "10.128.0.44" &&
       output.worker_addresses.beta == "10.128.0.45" &&
@@ -256,4 +266,23 @@ run "stage_replacement_without_changing_active_identity" {
     )
     error_message = "The replacement must have its own disk and address while only the current worker is active."
   }
+}
+
+run "reject_swapped_retained_disk" {
+  command = plan
+  variables {
+    workers = {
+      alpha = {
+        provision             = true
+        retained_boot_disk_id = "777777"
+        expected_address      = "10.128.0.44"
+        realm                 = "test-alpha"
+        image_name            = "octogee-openshell-worker-abc123"
+        image_id              = "1234567890123456789"
+        bootstrap_secret_id   = "openshell-test-alpha-bootstrap"
+        bootstrap_version     = 7
+      }
+    }
+  }
+  expect_failures = [data.google_compute_disk.retained_boot["alpha"]]
 }

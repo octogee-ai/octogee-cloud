@@ -230,8 +230,23 @@ func (j *Journal) describe(events []usage.Event, body []byte) (cursor, error) {
 // Append accepts one ordered batch. An exact retry of a pending batch or
 // one of the last 128 acknowledged batches needs no additional write.
 func (j *Journal) Append(events []usage.Event) error {
+	_, err := j.appendWithHead(events)
+	return err
+}
+
+// Snapshot the original head under the same lock as the capacity check.
+// Recovery may free that slot only. A replacement head belongs to a later call.
+func (j *Journal) appendWithHead(events []usage.Event) (int64, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	err := j.appendLocked(events)
+	if errors.Is(err, ErrFull) {
+		return j.pending[0].Last, err
+	}
+	return 0, err
+}
+
+func (j *Journal) appendLocked(events []usage.Event) error {
 	if j.failed {
 		return errStorage
 	}
@@ -287,11 +302,11 @@ func (j *Journal) Forward(ctx context.Context, s *Sender, events []usage.Event) 
 		return j.Flush(ctx, s)
 	}
 	drained := 0
-	err := j.Append(events)
+	head, err := j.appendWithHead(events)
 	if errors.Is(err, ErrFull) {
 		// Free one slot before retrying Append so a later delivery failure
 		// cannot strand new evidence outside the journal.
-		drained, err = j.flush(ctx, s, 1, math.MaxInt64)
+		drained, err = j.flush(ctx, s, head)
 		if err == nil {
 			err = j.Append(events)
 		}
@@ -299,7 +314,7 @@ func (j *Journal) Forward(ctx context.Context, s *Sender, events []usage.Event) 
 	if err != nil {
 		return drained, err
 	}
-	n, err := j.flush(ctx, s, maxBatches, events[len(events)-1].Sequence)
+	n, err := j.flush(ctx, s, events[len(events)-1].Sequence)
 	return drained + n, err
 }
 
@@ -307,15 +322,15 @@ func (j *Journal) Forward(ctx context.Context, s *Sender, events []usage.Event) 
 // remain available for the next flush. Only a 204 advances the checkpoint.
 // If the server committed but its reply was lost, retry the identical bytes.
 func (j *Journal) Flush(ctx context.Context, s *Sender) (int, error) {
-	return j.flush(ctx, s, maxBatches, math.MaxInt64)
-}
-
-func (j *Journal) flush(ctx context.Context, s *Sender, limit int, through int64) (int, error) {
 	// Bound this call before waiting. Other deliveries may advance the
 	// checkpoint while we wait, but appends cannot extend this snapshot.
 	j.mu.Lock()
-	through = min(through, j.tail().Last)
+	through := j.tail().Last
 	j.mu.Unlock()
+	return j.flush(ctx, s, through)
+}
+
+func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, error) {
 	select {
 	case j.delivery <- struct{}{}:
 		defer func() { <-j.delivery }()
@@ -334,7 +349,7 @@ func (j *Journal) flush(ctx context.Context, s *Sender, limit int, through int64
 		return 0, errInvalid
 	}
 	n := 0
-	for range min(len(j.pending), limit) {
+	for range len(j.pending) {
 		if j.ack.Last >= through {
 			break
 		}

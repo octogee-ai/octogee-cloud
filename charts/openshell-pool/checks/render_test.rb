@@ -30,9 +30,9 @@ class PoolChart < Minitest::Test
     end
   end
 
-  def render(values = fixture, namespace: NS, version: '1.34.1', reject: false)
+  def render(values = fixture, namespace: NS, version: '1.34.1', reject: false, upgrade: false)
     out, err, status = Open3.capture3('helm', 'template', 'fixture', ROOT, '-n', namespace,
-      '--kube-version', version, '-f', '-', stdin_data: JSON.generate(values))
+      '--kube-version', version, '-f', '-', *(upgrade ? ['--is-upgrade'] : []), stdin_data: JSON.generate(values))
     return refute(status.success?, 'accepted invalid configuration') if reject
     assert status.success?, err
     out.split(/^---$/).map { |doc| YAML.safe_load(doc, aliases: true) }.compact.to_h { |doc| [doc.fetch('kind'), doc] }
@@ -154,13 +154,21 @@ class PoolChart < Minitest::Test
   end
 
   def test_one_controller_with_immutable_versioned_config
+    original = JSON.parse(JSON.generate(fixture))
     before = render
     fixture['clients'].first['sha256'] = 'f' * 64
-    after = render
-    names = [before,after].map do |docs|
+    fixture['serverTLSSecret'] = 'pool-server-v2'
+    fixture['image'] = fixture['image'].sub('a'*64,'9'*64)
+    after = render(upgrade: true)
+    # Helm replays the stored manifest. Require that the old inputs still
+    # reproduce it and every revision supplies its own immutable config.
+    restored = render(original, upgrade: true)
+    assert_equal before, restored
+    names = [before,after,restored].map do |docs|
       deploy = docs.fetch('Deployment')
       assert_equal 1,deploy.dig('spec','replicas')
       assert_equal 'Recreate',deploy.dig('spec','strategy','type')
+      assert_equal 0,deploy.dig('spec','revisionHistoryLimit')
       cfg = docs.fetch('ConfigMap')
       assert_equal true,cfg['immutable']
       ref = deploy.dig('spec','template','spec','volumes').find { |v| v['name'] == 'config' }
@@ -168,7 +176,13 @@ class PoolChart < Minitest::Test
       assert_equal name,ref.dig('configMap','name')
       name
     end
-    refute_equal names.first,names.last
+    refute_equal names[0], names[1]
+    assert_equal names[0], names[2]
+    restored_pod = restored.fetch('Deployment').dig('spec','template','spec')
+    assert_equal original['image'], restored_pod.fetch('containers').first['image']
+    secrets = restored_pod.fetch('volumes').map { |v| v.dig('secret','secretName') }.compact
+    assert_includes secrets, original['serverTLSSecret']
+    refute_includes secrets, fixture['serverTLSSecret']
     assert_equal after.fetch('Service'),before.fetch('Service')
   end
 

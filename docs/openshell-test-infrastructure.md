@@ -51,6 +51,8 @@ workers = {
 
 Every change of image name or numeric image ID requires a new worker ID and a new realm. Terraform protects the original identity, VM and disks from replacement. Leave the old entry in the map. Plan one spare slot within the four-worker limit. If all four are occupied, drain, verify and decommission one under a separate approved plan before adding its replacement.
 
+Record `terraform -chdir=terraform/openshell-test output -json worker_boot_disk_ids` after provisioning. Independently verify the boot disk ID, zone, numeric source image ID and labels against the qualified VM. Set the existing provisioned worker’s `retained_boot_disk_id` to that disk ID as a string. Review the plan for zero changes to the VM and disks. Terraform now checks the existing disk without reading the old image, even if the image has been removed. A missing or mismatched disk blocks rotation. Omit this field on new workers so the original image qualification runs.
+
 Stage a new address and disk, initialize the disk and issue new credentials and a sentinel for the replacement. Review a plan with only the expected additions and firewall membership updates. Stop on any proposed deletion or identity replacement. Qualify the replacement before moving admissions. Drain the prior worker and reconcile every historical placement, disputed observation and retained resource. Retire the prior identity after independent proof and keep its protected records and disk until retention and erasure requirements are satisfied. Never transfer the state disk or client identity to another realm.
 
 ## Controller setup

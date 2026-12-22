@@ -1,6 +1,7 @@
 """Host-local proof coordination and persistent cleanup checks."""
 
 from contextlib import closing
+import errno
 import os
 from pathlib import Path
 import socket
@@ -102,6 +103,73 @@ class Proof(unittest.TestCase):
             proc.terminate()
             self.assertNotEqual(proc.wait(timeout=5), 0)
             self.assertTrue((root / "reaped").exists(), proc.stderr.read())
+
+    def test_controller_exit_cannot_leave_a_running_descendant(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cycle = root / "cycle"
+        # The controller exits after starting a blocked CLI. A reader keeps
+        # this pipe alive only while the descendant can still do work.
+        fifo = root / "hold"
+        os.mkfifo(fifo)
+        cycle.write_text(
+            '#!/bin/sh\ncd "$(dirname "$0")" || exit 1\n' "exec 3<>hold\n/bin/sleep 5 &\nexit 17\n"
+        )
+        cycle.chmod(0o700)
+        with self.assertRaises(subprocess.CalledProcessError) as result:
+            prove.run_controller(root, "keep", lambda: None)
+        self.assertEqual(result.exception.returncode, 17)
+        try:
+            writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            self.assertEqual(exc.errno, errno.ENXIO)
+        else:
+            os.close(writer)
+            self.fail("a CLI descendant survived the controller")
+
+    def test_shell_waits_for_terminated_proof_before_cleanup(self):
+        # Run the real shell entry point with local stand-ins for downloads,
+        # builds and PostgreSQL. Only the proof needs to observe termination.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def tool(name, body):
+            executable = root / name
+            executable.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+            executable.chmod(0o700)
+
+        for name in ("curl", "tar", "sha256sum", "go", "createdb"):
+            tool(name, "exit 0")
+        tool("initdb", "mkdir db; touch db/postmaster.pid")
+        tool("psql", 'case "$*" in *fail.sql*) exit 3;; esac')
+        tool("pg_ctl", 'case "$*" in *stop*) if test -f reaped; then touch "$SIGNALS/safe"; fi;; esac')
+        tool("python3", 'mkdir -p venv/bin; cp "$SIGNALS/python" venv/bin/')
+        tool(
+            "python",
+            """
+case "$*" in
+  *prove.py*)
+    trap 'sleep 0.1; touch reaped; exit 143' TERM
+    echo "$PWD" > "$SIGNALS/ready"
+    n=0; while [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
+    ;;
+esac
+""",
+        )
+        shell = subprocess.Popen(
+            ["bash", Path(__file__).with_name("qualify.sh").resolve()],
+            env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"], SIGNALS=str(root)),
+        )
+        self.addCleanup(prove.worker.stop_gateway, shell)
+        ready = root / "ready"
+        deadline = time.monotonic() + 5
+        while not ready.exists():
+            self.assertIsNone(shell.poll())
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        work = Path(ready.read_text().strip())
+        shell.terminate()
+        self.assertEqual(shell.wait(timeout=4), 143)
+        self.assertTrue((root / "safe").exists())
+        self.assertFalse(work.exists())
 
     def test_persisted_records_detect_leftover_workspace_or_member(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

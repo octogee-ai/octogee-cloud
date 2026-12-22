@@ -177,7 +177,11 @@ func TestJournalIntegrity(t *testing.T) {
 	if _, err := Open(d, "node", "boot"); err == nil {
 		t.Fatal("concurrent writer")
 	}
-	if err := j.Append(make([]usage.Event, 257)); err == nil {
+	oversized := make([]usage.Event, 257)
+	for i := range oversized {
+		oversized[i] = observation(int64(i + 1))
+	}
+	if err := j.Append(oversized); !errors.Is(err, errInvalid) {
 		t.Fatal("oversized batch")
 	}
 	if err := j.Append([]usage.Event{observation(1), observation(3)}); err == nil {

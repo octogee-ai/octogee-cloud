@@ -38,6 +38,7 @@ psql -X -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql
 )
 cp "$fixture" "$work/pool/config/pool.json"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+  -addext 'subjectAltName=DNS:openshell-pool.octogee-openshell-test.svc' -addext 'extendedKeyUsage=serverAuth' \
   -subj /CN=fixture -keyout "$work/pool/server/tls.key" -out "$work/pool/server/tls.crt"
 cp "$work/pool/server/tls.crt" "$work/pool/clients/ca.crt"
 socket=/cloudsql/example-test:us-central1:octogee-platform-test

@@ -1,6 +1,6 @@
 """Run the actual controller and pinned CLI through a loopback mTLS worker."""
 
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager
 import errno
 import json
 import os
@@ -61,25 +61,50 @@ def proof_guard():
             signal.signal(sig, handler)
 
 
+def group_running(pgid):
+    # A zombie cannot issue requests, but Unix still reserves its group ID.
+    # Read only group IDs and status flags, never arguments or environment.
+    rows = subprocess.check_output(["/bin/ps", "-axo", "pgid=,stat="], timeout=3)
+    return any(
+        int(group) == pgid and not state.startswith(b"Z")
+        for group, state in (row.split() for row in rows.splitlines())
+    )
+
+
+def stop_controller(proc):
+    # The session leader is still our unreaped child. Keep its ID reserved
+    # through the last group signal and until all descendants have stopped.
+    try:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (PermissionError, ProcessLookupError):
+            # Darwin returns EPERM for a group containing only a zombie.
+            if group_running(proc.pid):
+                raise
+        deadline = time.monotonic() + 5
+        while group_running(proc.pid):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("controller group survived shutdown")
+            time.sleep(0.02)
+    finally:
+        proc.wait()
+
+
 def run_controller(root, stage, check):
     check()
     proc = subprocess.Popen([root / "cycle", stage], start_new_session=True)
     try:
         deadline = time.monotonic() + 90
-        while proc.poll() is None:
+        # poll() and wait() reap the leader and can release its numeric ID.
+        while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
             check()
             if time.monotonic() >= deadline:
                 raise subprocess.TimeoutExpired(proc.args, 90)
             time.sleep(0.1)
-        if proc.returncode:
-            raise subprocess.CalledProcessError(proc.returncode, proc.args)
     finally:
-        if proc.returncode is None:
-            # The unreaped controller owns this private group, including any
-            # in-flight CLI. Stop them before closing the gateway and state.
-            with suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
+        stop_controller(proc)
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, proc.args)
 
 
 def records(database):

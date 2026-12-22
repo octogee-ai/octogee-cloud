@@ -2,9 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestOnlyPrivateTESTListener(t *testing.T) {
@@ -138,5 +143,47 @@ func TestPodDatabaseScope(t *testing.T) {
 		if _, err := (config{Listen: podListen, ProjectID: "example-test"}).database(url); err == nil {
 			t.Error("accepted a database outside the pod contract")
 		}
+	}
+}
+
+func TestPodCertificateReadiness(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, host string
+		usage      x509.ExtKeyUsage
+		ok         bool
+	}{
+		{"usable", serviceDNS, x509.ExtKeyUsageServerAuth, true},
+		{"missing SAN", "", x509.ExtKeyUsageServerAuth, false},
+		{"wrong name", "other.test", x509.ExtKeyUsageServerAuth, false},
+		{"client only", serviceDNS, x509.ExtKeyUsageClientAuth, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{tc.usage}}
+			if tc.host != "" {
+				c.DNSNames = []string{tc.host}
+			}
+			der, err := x509.CreateCertificate(rand.Reader, c, c, &key.PublicKey, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			leaf, err := x509.ParseCertificate(der)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chain := []*x509.Certificate{leaf}
+			if err := validateServingChain(chain, now); (err == nil) != tc.ok {
+				t.Fatal("wrong readiness result", err)
+			}
+			for _, at := range []time.Time{now.Add(-2 * time.Hour), now.Add(2 * time.Hour)} {
+				if validateServingChain(chain, at) == nil {
+					t.Fatal("ready outside serving validity")
+				}
+			}
+		})
 	}
 }

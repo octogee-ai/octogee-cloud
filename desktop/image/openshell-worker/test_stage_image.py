@@ -133,3 +133,36 @@ class OfflineImage(unittest.TestCase):
                 self.reject()
                 path.unlink()
                 moved.rename(path)
+
+    def test_refuses_other_users_primary_worker_group(self):
+        with (self.root / "etc/passwd").open("a") as users:
+            users.write("existing:x:1001:059243::/home/existing:/bin/bash\n")
+        self.reject()
+
+    def test_worker_must_be_able_to_execute_python(self):
+        (self.root / "usr/bin/python3.13").chmod(0o750)
+        self.reject()
+
+    def test_worker_must_be_able_to_traverse_runtime_paths(self):
+        for name in ("usr", "usr/bin", "usr/lib", "usr/lib/python3/dist-packages/cryptography", "srv"):
+            with self.subTest(name=name):
+                directory = self.root / name
+                directory.chmod(0o750)
+                self.reject()
+                directory.chmod(0o755)
+
+    def test_masks_only_the_debian_sshd_alias(self):
+        alias = self.units / "sshd.service"
+        for target in ("ssh.service", "/tmp/ssh.service", "/usr/lib/systemd/system/../system/ssh.service"):
+            alias.symlink_to(target)
+            self.reject()
+            self.assertEqual(os.readlink(alias), target)
+            alias.unlink()
+        vendor = self.root / "usr/lib/systemd/system/ssh.service"
+        vendor.parent.mkdir(parents=True)
+        vendor.write_text("untouched")
+        alias.symlink_to("/usr/lib/systemd/system/ssh.service")
+        stage_image.stage(self.root)
+        self.assertEqual(vendor.read_text(), "untouched")
+        self.assertEqual(os.readlink(alias), "/dev/null")
+        self.assertEqual(os.readlink(self.units / "ssh.service"), "/dev/null")

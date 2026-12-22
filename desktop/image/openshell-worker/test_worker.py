@@ -142,9 +142,98 @@ class Worker(unittest.TestCase):
             with self.subTest(ca=name), self.assertRaises(ValueError):
                 worker.validate(vm, self.identity, bundle)
 
+    def simulate_volume(self, path):
+        # Simulate Linux mount metadata and root ownership around real files.
+        from types import SimpleNamespace
+
+        path.chmod(0o755)
+        dev = path.stat().st_dev
+        disk = SimpleNamespace(st_mode=worker.stat.S_IFBLK, st_rdev=dev)
+        original_stat, original_fstat = os.stat, os.fstat
+
+        def stat(item, *args, **kwargs):
+            if item in (Path("/dev/disk/by-id/google-openshell-state"), Path("/dev/disk/by-uuid") / self.disk):
+                return disk
+            if item == ".." and kwargs.get("dir_fd") is not None:
+                return SimpleNamespace(st_dev=dev + 1)
+            return original_stat(item, *args, **kwargs)
+
+        def fstat(fd):
+            st = list(original_fstat(fd))
+            st[4] = 0
+            return os.stat_result(st)
+
+        record = f"50 25 {os.major(dev)}:{os.minor(dev)} / {path} rw,nodev,nosuid,noexec - ext4 /dev/disk rw"
+        self.enterContext(mock.patch.object(os, "stat", stat))
+        self.enterContext(mock.patch.object(os, "fstat", fstat))
+        table = self.enterContext(mock.patch.object(worker, "MOUNTINFO"))
+        table.read_text.return_value = record
+        return self.enterContext(mock.patch.object(worker, "mount_id", return_value=50))
+
+    def test_prepare_refuses_inaccessible_or_substituted_volume_before_writing(self):
+        with tempfile.TemporaryDirectory() as p:
+            path = Path(p)
+            mounted = self.simulate_volume(path)
+            for mode, identifier in ((0o700, 50), (0o755, 51)):
+                path.chmod(mode)
+                mounted.return_value = identifier
+                with self.subTest(mode=mode, identifier=identifier), self.assertRaises(ValueError):
+                    worker.initialize(path, self.identity, os.getuid())
+                self.assertEqual(list(path.iterdir()), [])
+
+    def test_mount_replaced_after_validation_cannot_redirect_writes_or_reads(self):
+        with tempfile.TemporaryDirectory() as p:
+            path, original = Path(p) / "volume", Path(p) / "original"
+            path.mkdir()
+            self.simulate_volume(path)
+            validate = worker.state_device
+
+            def replace(*args, **kwargs):
+                result = validate(*args, **kwargs)
+                path.rename(original)
+                path.mkdir()
+                return result
+
+            with mock.patch.object(worker, "state_device", replace):
+                worker.initialize(path, self.identity, os.getuid())
+            self.assertEqual(list(path.iterdir()), [])
+            self.assertTrue((original / "data").is_dir())
+            with worker.directory(original) as root:
+                original.rename(Path(p) / "moved")
+                original.mkdir()
+                (original / "identity.json").write_text("{}")
+                self.assertEqual(worker.read_identity(root), self.identity)
+
+    def test_marker_must_be_on_the_same_mount_and_not_a_link(self):
+        with tempfile.TemporaryDirectory() as p:
+            path = Path(p)
+            mounted = self.simulate_volume(path)
+            worker.initialize(path, self.identity, os.getuid())
+            with worker.directory(path, traverse=True) as root:
+                mounted.side_effect = lambda fd: 50 if fd == root else 51
+                with self.assertRaises(ValueError):
+                    worker.read_identity(root)
+                mounted.side_effect = None
+                marker = path / "identity.json"
+                marker.rename(path / "other")
+                marker.symlink_to("other")
+                with self.assertRaises(OSError):
+                    worker.read_identity(root)
+
+    def test_prepare_refuses_redirected_data_before_chown(self):
+        with tempfile.TemporaryDirectory() as p:
+            path = Path(p)
+            mounted = self.simulate_volume(path)
+            mounted.side_effect = lambda fd: 50 if os.path.samestat(os.fstat(fd), path.stat()) else 51
+            with mock.patch.object(os, "fchown") as chown, self.assertRaises(ValueError):
+                worker.initialize(path, self.identity, os.getuid())
+            chown.assert_not_called()
+            self.assertFalse((path / "identity.json").exists())
+
     def test_prepare_refuses_unrelated_or_already_bound_disk(self):
         with tempfile.TemporaryDirectory() as p:
             path = Path(p)
+            self.simulate_volume(path)
             other = path / "foreign-data"
             other.write_text("preserve")
             with self.assertRaises(ValueError):
@@ -267,58 +356,55 @@ class Worker(unittest.TestCase):
     def test_preparation_rejects_wrong_disk_or_mount(self):
         from types import SimpleNamespace
 
-        path = Path("/srv/openshell")
-        mount = "50 25 8:16 / /srv/openshell rw,nodev,nosuid,noexec - ext4 /dev/sdb rw"
-        device = SimpleNamespace(st_mode=worker.stat.S_IFBLK, st_rdev=816)
-        volume = SimpleNamespace(st_mode=0o755, st_uid=0, st_dev=816)
-        parent = SimpleNamespace(st_dev=81)
-        with mock.patch.object(Path, "read_text", return_value=mount) as table, mock.patch.object(
-            Path, "stat"
-        ) as stat:
-            stat.side_effect = [device, volume, device, parent]
-            worker.state_device(path, self.disk)
-            for wrong in (
-                mount.replace("noexec", "exec"),
-                mount.replace("rw,nodev", "ro,nodev"),
-                mount.replace("/dev/sdb rw", "/dev/sdb ro"),
-                mount.replace("ext4", "xfs"),
-                mount.replace(" / /srv", " /subdir /srv"),
-            ):
-                table.return_value = wrong
-                stat.side_effect = [device, volume, device, parent]
-                with self.assertRaises(ValueError):
-                    worker.state_device(path, self.disk)
-            table.return_value = mount
-            stat.side_effect = [device, volume, SimpleNamespace(st_rdev=99), parent]
-            with self.assertRaises(ValueError):
-                worker.state_device(path, self.disk)
+        with tempfile.TemporaryDirectory() as p:
+            path = Path(p)
+            self.simulate_volume(path)
+            mount = worker.MOUNTINFO.read_text.return_value
+            with worker.directory(path) as root:
+                worker.state_device(path, root)
+                worker.check_uuid(root, self.disk)
+                for wrong in (
+                    mount.replace("noexec", "exec"),
+                    mount.replace("rw,nodev", "ro,nodev"),
+                    mount.replace("/dev/disk rw", "/dev/disk ro"),
+                    mount.replace("ext4", "xfs"),
+                    mount.replace(" / /", " /subdir /"),
+                    mount.replace(mount.split()[2], "8:999"),
+                ):
+                    worker.MOUNTINFO.read_text.return_value = wrong
+                    with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                        worker.state_device(path, root)
+                worker.MOUNTINFO.read_text.return_value = mount
+                wrong_disk = SimpleNamespace(st_mode=worker.stat.S_IFBLK, st_rdev=path.stat().st_dev + 1)
+                with mock.patch.object(Path, "stat", return_value=wrong_disk):
+                    with self.assertRaises(ValueError):
+                        worker.check_uuid(root, self.disk)
+                    with self.assertRaises(ValueError):
+                        worker.state_device(path, root)
 
     def test_runtime_requires_rw_data_on_the_state_filesystem(self):
-        from types import SimpleNamespace
-
-        path = Path("/srv/openshell")
-        root = "50 25 8:16 / /srv/openshell ro,nodev,nosuid,noexec - ext4 /dev/sdb rw"
-        data = "51 50 8:16 /data /srv/openshell/data rw,nodev,nosuid,noexec - ext4 /dev/sdb rw"
-        device = SimpleNamespace(st_mode=worker.stat.S_IFBLK, st_rdev=816)
-        volume = SimpleNamespace(st_mode=0o755, st_uid=0, st_dev=816)
-        parent = SimpleNamespace(st_dev=81)
-        with mock.patch.object(Path, "read_text") as table, mock.patch.object(Path, "stat") as stat:
-            for anchor, child, valid in (
-                (root, data, True),
-                (root, "", False),
-                (root, data.replace("rw,nodev", "ro,nodev"), False),
-                (root.replace("ro,nodev", "rw,nodev"), data.replace("rw,nodev", "ro,nodev"), False),
-                (root, data.replace("8:16", "8:32"), False),
-                (root, data.replace(" /data ", " /other "), False),
-                (root, data.replace("noexec", "exec"), False),
-                (root, data.replace("/dev/sdb rw", "/dev/sdb ro"), False),
-                (root.replace("/dev/sdb rw", "/dev/sdb ro"), data, False),
-            ):
-                with self.subTest(anchor=anchor, child=child):
-                    table.return_value = anchor + "\n" + child
-                    stat.side_effect = [device, volume, device, parent]
-                    if valid:
-                        worker.state_device(path, self.disk, serving=True)
-                    else:
-                        with self.assertRaises(ValueError):
-                            worker.state_device(path, self.disk, serving=True)
+        with tempfile.TemporaryDirectory() as p:
+            path = Path(p)
+            self.simulate_volume(path)
+            root = worker.MOUNTINFO.read_text.return_value.replace("rw,nodev", "ro,nodev")
+            device = root.split()[2]
+            data = f"51 50 {device} /data {path}/data rw,nodev,nosuid,noexec - ext4 /dev/disk rw"
+            with worker.directory(path, traverse=True) as fd:
+                for anchor, child, valid in (
+                    (root, data, True),
+                    (root, "", False),
+                    (root, data.replace("rw,nodev", "ro,nodev"), False),
+                    (root.replace("ro,nodev", "rw,nodev"), data.replace("rw,nodev", "ro,nodev"), False),
+                    (root, data.replace(device, "8:999"), False),
+                    (root, data.replace(" /data ", " /other "), False),
+                    (root, data.replace("noexec", "exec"), False),
+                    (root, data.replace("/dev/disk rw", "/dev/disk ro"), False),
+                    (root.replace("/dev/disk rw", "/dev/disk ro"), data, False),
+                ):
+                    with self.subTest(anchor=anchor, child=child):
+                        worker.MOUNTINFO.read_text.return_value = anchor + "\n" + child
+                        if valid:
+                            self.assertEqual(worker.state_device(path, fd, serving=True), 51)
+                        else:
+                            with self.assertRaises(ValueError):
+                                worker.state_device(path, fd, serving=True)

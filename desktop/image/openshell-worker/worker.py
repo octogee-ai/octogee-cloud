@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -27,6 +28,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID
 RUNTIME = Path("/usr/lib/openshell-worker/openshell-workspaces")
 QUALIFIED_SHA256 = None
 STATE = Path("/srv/openshell")
+MOUNTINFO = Path("/proc/self/mountinfo")
 UID = 59243
 API = "secretmanager.googleapis.com"
 
@@ -131,18 +133,47 @@ def check_mount(mount, root, writable):
         require("rw" in flags)
 
 
-def state_device(path, state_uuid, *, serving=False):
+@contextmanager
+def directory(path, parent=None, *, traverse=False):
+    # A service account needs search permission, not a listing of the root.
+    flags = getattr(os, "O_PATH", os.O_RDONLY) if traverse else os.O_RDONLY
+    fd = os.open(path, flags | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def mount_id(fd):
+    # Device numbers alone cannot distinguish bind mounts of the same disk.
+    for line in Path(f"/proc/self/fdinfo/{fd}").read_bytes().splitlines():
+        if line.startswith(b"mnt_id:"):
+            return int(line.split()[1])
+    raise ValueError("Missing Linux mount identity")
+
+
+def check_uuid(root, state_uuid):
     require(str(uuid.UUID(state_uuid)) == state_uuid)
+    device = (Path("/dev/disk/by-uuid") / state_uuid).stat()
+    require(stat.S_ISBLK(device.st_mode) and device.st_rdev == os.fstat(root).st_dev)
+
+
+def state_device(path, root, *, serving=False):
     device = Path("/dev/disk/by-id/google-openshell-state").stat()
-    fs = path.stat()
+    fs = os.fstat(root)
     require(stat.S_ISBLK(device.st_mode) and device.st_rdev == fs.st_dev)
-    require((Path("/dev/disk/by-uuid") / state_uuid).stat().st_rdev == fs.st_dev)
-    require(fs.st_uid == 0 and fs.st_mode & 0o022 == 0 and fs.st_dev != path.parent.stat().st_dev)
-    mounts = [line.split() for line in Path("/proc/self/mountinfo").read_text().splitlines()]
+    require(fs.st_uid == 0 and fs.st_mode & 0o022 == 0)
+    require(fs.st_dev != os.stat("..", dir_fd=root, follow_symlinks=False).st_dev)
+    # The service runs as UID:GID 59243:59243. Check its applicable search
+    # permission before creating anything on a previously blank volume.
+    require(fs.st_mode & (0o010 if fs.st_gid == UID else 0o001))
+    mounts = [line.split() for line in MOUNTINFO.read_text().splitlines()]
     anchors = [m for m in mounts if m[4] == str(path)]
     children = [m for m in mounts if m[4].startswith(str(path) + "/")]
     require(len(anchors) == 1)
     anchor = anchors[0]
+    require(int(anchor[0]) == mount_id(root))
+    require(anchor[2] == f"{os.major(fs.st_dev)}:{os.minor(fs.st_dev)}")
     # ProtectSystem=strict can make the anchor read-only. Only the service's
     # ReadWritePaths bind of this exact data directory may override it.
     check_mount(anchor, "/", writable=not children)
@@ -151,22 +182,54 @@ def state_device(path, state_uuid, *, serving=False):
         child = children[0]
         require(child[4] == str(path / "data") and child[1] == anchor[0] and child[2] == anchor[2])
         check_mount(child, "/data", writable=True)
+        return int(child[0])
+    return int(anchor[0])
+
+
+def checked_child(root, fd, expected_mount):
+    info = os.fstat(fd)
+    require(info.st_dev == os.fstat(root).st_dev and mount_id(fd) == expected_mount)
+    return info
 
 
 def initialize(path, binding, uid):
-    # Only a separately formatted, operator-mounted ext4 volume. Never erase,
-    # repair or adopt existing state, including an interrupted initialization.
-    for entry in path.iterdir():
-        require(entry.name == "lost+found" and stat.S_ISDIR(entry.lstat().st_mode))
-        require(not any(entry.iterdir()))
-    data = path / "data"
-    data.mkdir(mode=0o700)
-    os.chown(data, uid, -1)
-    with (path / "identity.json").open("x") as f:
-        json.dump(binding, f)
-        os.fchmod(f.fileno(), 0o444)
-        f.flush()
-        os.fsync(f.fileno())
+    # Pin the mounted directory before checking it. No subsequent operation
+    # may resolve the mount path again, even if the volume is detached.
+    with directory(path) as root:
+        expected = state_device(path, root)
+        check_uuid(root, binding["stateUUID"])
+        with os.scandir(root) as entries:
+            for entry in entries:
+                require(entry.name == "lost+found")
+                with directory(entry.name, root) as recovered:
+                    checked_child(root, recovered, expected)
+                    with os.scandir(recovered) as fragments:
+                        require(not any(fragments))
+        os.mkdir("data", 0o700, dir_fd=root)
+        with directory("data", root) as data:
+            checked_child(root, data, expected)
+            os.fchmod(data, 0o700)
+            os.fchown(data, uid, -1)
+            os.fsync(data)
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+        fd = os.open("identity.json", flags, 0o600, dir_fd=root)
+        with os.fdopen(fd, "w") as f:
+            checked_child(root, fd, expected)
+            json.dump(binding, f)
+            f.flush()
+            os.fchmod(fd, 0o444)
+            os.fsync(fd)
+        os.fsync(root)
+
+
+def read_identity(root):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open("identity.json", flags, dir_fd=root)
+    with os.fdopen(fd, "rb") as marker:
+        info = checked_child(root, fd, mount_id(root))
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o222)
+        require(info.st_nlink == 1 and info.st_size <= 4096)
+        return json.load(marker)
 
 
 def request(conn, path, headers, gce=False):
@@ -248,27 +311,25 @@ def serve():
         require(hashlib.file_digest(runtime, "sha256").hexdigest() == QUALIFIED_SHA256)
     require(os.getuid() == UID)
     vm = retry(lambda _: metadata(gce))
-    marker = STATE / "identity.json"
-    require(
-        marker.lstat().st_uid == 0
-        and stat.S_ISREG(marker.lstat().st_mode)
-        and marker.stat().st_mode & 0o222 == 0
-    )
-    disk = json.loads(marker.read_text())
-    state_device(STATE, disk["stateUUID"], serving=True)
-    data = STATE / "data"
-    require(
-        stat.S_ISDIR(data.lstat().st_mode)
-        and data.stat().st_uid == UID
-        and data.stat().st_dev == STATE.stat().st_dev
-        and data.stat().st_mode & 0o077 == 0
-    )
-    require(all(vm[k] == disk[k] for k in ("project", "worker", "realm")))
-    bundle = fetch(vm)
-    validate(vm, disk, bundle)
-    require(vm == retry(lambda _: metadata(gce)))
-    # The volume may have gone read-only during a prolonged IAM retry.
-    state_device(STATE, disk["stateUUID"], serving=True)
+    with directory(STATE, traverse=True) as root:
+        expected = state_device(STATE, root, serving=True)
+        disk = read_identity(root)
+        check_uuid(root, disk["stateUUID"])
+        require(all(vm[k] == disk[k] for k in ("project", "worker", "realm")))
+        with directory("data", root) as data:
+            info = checked_child(root, data, expected)
+            require(info.st_uid == UID and stat.S_IMODE(info.st_mode) == 0o700)
+            bundle = fetch(vm)
+            validate(vm, disk, bundle)
+            require(vm == retry(lambda _: metadata(gce)))
+            # The volume may have gone read-only during a prolonged IAM retry.
+            require(state_device(STATE, root, serving=True) == expected)
+            check_uuid(root, disk["stateUUID"])
+            checked_child(root, data, expected)
+            launch(vm, bundle, data)
+
+
+def launch(vm, bundle, data):
     # Runtime interface reserved for a reviewed, allowlisted upstream build.
     # Keep credentials out of argv, inherited environment and persistent files.
     fd = os.memfd_create("bootstrap", os.MFD_ALLOW_SEALING)
@@ -281,9 +342,13 @@ def serve():
     )
     os.lseek(fd, 0, os.SEEK_SET)
     os.set_inheritable(fd, True)
+    os.set_inheritable(data, True)
     os.execve(
         RUNTIME,
-        [str(RUNTIME), "--bootstrap-fd", str(fd), "--listen", vm["address"] + ":17670", "--state", str(data)],
+        [
+            str(RUNTIME), "--bootstrap-fd", str(fd), "--listen", vm["address"] + ":17670",
+            "--state", f"/proc/self/fd/{data}",
+        ],
         {},
     )
 
@@ -299,7 +364,6 @@ def main():
     args = parser.parse_args()
     require(os.getuid() == 0)
     binding = identity(args.project, args.worker, args.realm)
-    state_device(STATE, args.uuid)
     initialize(STATE, dict(**binding, stateUUID=args.uuid), UID)
 
 

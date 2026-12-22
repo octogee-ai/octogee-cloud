@@ -161,6 +161,19 @@ func run(ctx context.Context, path string) error {
 	if err != nil {
 		return errors.New("invalid server key pair")
 	}
+	var servingChain []*x509.Certificate
+	if cfg.Listen == podListen {
+		for _, der := range cert.Certificate {
+			c, err := x509.ParseCertificate(der)
+			if err != nil {
+				return errors.New("invalid pod serving chain")
+			}
+			servingChain = append(servingChain, c)
+		}
+		if err := validateServingChain(servingChain, time.Now()); err != nil {
+			return err
+		}
+	}
 	url, err := os.ReadFile(cfg.DatabaseURLFile)
 	if err != nil {
 		return errors.New("cannot read TEST database configuration")
@@ -205,7 +218,12 @@ func run(ctx context.Context, path string) error {
 		return err
 	}
 
-	return serve(ctx, server, listener, svc.Run, 15*time.Second, probe, db.Ping)
+	return serve(ctx, server, listener, svc.Run, 15*time.Second, probe, func(ctx context.Context) error {
+		if err := validateServingChain(servingChain, time.Now()); err != nil {
+			return err
+		}
+		return db.Ping(ctx)
+	})
 }
 
 // A forced http.Server.Close can return before its handlers unwind. Hold

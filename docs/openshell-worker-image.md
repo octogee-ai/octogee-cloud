@@ -28,14 +28,14 @@ Inspect guest networking independently with the masked guest agents. The unit de
 
 After image qualification and before VM provisioning, stage a worker with its private IP and separate state disk as described in the [TEST infrastructure guide](openshell-test-infrastructure.md). Use a dedicated isolated Linux preparation host. Independently verify the project, exact disk ID, zone and attachment. Attach only the intended state disk under the device name `openshell-state`. A qualified operator must format a confirmed new, blank disk as ext4 once with a fresh UUID. Never format an existing, ambiguous or recovered volume. The binding script does no formatting, repair or erasure.
 
-Mount the whole filesystem as root at `/srv/openshell` with `rw,nodev,nosuid,noexec`. Require a root-owned mount point with no group or other write access. Run the following from the recipe directory with the independently verified identifiers.
+Mount the whole filesystem as root at `/srv/openshell` with `rw,nodev,nosuid,noexec`. Require a root-owned mount point with search permission for UID and GID 59243 and no group or other write access (for example, root:root mode 0755). Run the following from the recipe directory with the independently verified identifiers.
 
 ```sh
 python3 -IB worker.py bind-state --project "$TEST_PROJECT" --worker alpha \
   --realm test-alpha --uuid "$STATE_UUID"
 ```
 
-The script checks the device link, UUID link, mounted device numbers, mount flags and empty filesystem. It leaves a root-owned identity record and a private data directory for UID 59243. A second initialization fails. Inspect and preserve any partially initialized volume. Cleanly unmount and detach before provisioning. Never reuse a volume with a different realm.
+The script pins the mount directory by file descriptor, checks the device link, UUID link, mounted device numbers, mount flags and empty filesystem. It leaves a root-owned identity record and a private data directory for UID 59243. A second initialization fails. Inspect and preserve any partially initialized volume. Cleanly unmount and detach before provisioning. Never reuse a volume with a different realm.
 
 ## Bootstrap Secret Manager payload
 

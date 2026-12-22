@@ -22,6 +22,12 @@ Keep credentials out of values and ConfigMaps. The CLI uses an isolated XDG path
 
 The Pod shares one Workload Identity between controller and proxy. Restrict the linked Google service account to Cloud SQL Client on the TEST instance. Only the controller mounts database and TLS Secrets. Reserve the namespace for trusted operators, keep gateway pods out and restrict use of both the service account and the `openshell.octogee.ai/client: "true"` pod label. Same-namespace labeled pods can reach port 9443 with mTLS. Review other NetworkPolicies for additive grants. The allowed destinations include [GKE metadata](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy), the [restricted Google APIs VIP](https://docs.cloud.google.com/vpc/docs/configure-private-google-access) mapped for `sqladmin.googleapis.com` in this Pod, and specific worker and SQL addresses.
 
+## Recover a previous release
+
+Use Helm release history for rollback. An upgrade prunes the old hash-named ConfigMap. Deployment-only rollback with `kubectl rollout undo` cannot restore it, so the chart retains no inactive ReplicaSets after a successful rollout. Keep the last known-good Helm revision, its image digests and versioned Secrets available. Check its routes against every unretired worker, confirm database compatibility and verify certificate dates and client pins. Do not reinstate revoked credentials. If those checks fail, repair forward.
+
+Pause admissions and inspect `helm history <release> -n octogee-openshell-test` and `helm get manifest <release> -n octogee-openshell-test --revision <revision>`. Run `helm rollback <release> <revision> -n octogee-openshell-test --wait --timeout 5m` to restore the complete release, including its ConfigMap. Expect downtime under Recreate. Confirm the mounted config name, readiness and a verified mTLS inspection before resuming admissions. Rollback leaves the database, disks and worker identities intact.
+
 ## Offline checks
 
 From this directory run `helm lint --strict .` and `ruby checks/render_test.rb` with Helm, Ruby, Psych and Minitest. The tests render synthetic credentials and endpoint metadata only. Verify admission, proxy connectivity, certificate rotation and cleanup with a dedicated TEST fixture before relying on the service.

@@ -5,15 +5,16 @@
 variable "workers" {
   description = "Dedicated TEST worker realms. Pin a reviewed GCE image and a numbered version of a pre-existing, per-worker bootstrap secret. No secret payload enters Terraform."
   type = map(object({
-    provision           = optional(bool, false)
-    expected_address    = optional(string)
-    realm               = string
-    zone                = optional(string, "us-central1-a")
-    image_name          = string
-    image_id            = string
-    bootstrap_secret_id = string
-    bootstrap_version   = number
-    state_gib           = optional(number, 20)
+    provision             = optional(bool, false)
+    expected_address      = optional(string)
+    retained_boot_disk_id = optional(string)
+    realm                 = string
+    zone                  = optional(string, "us-central1-a")
+    image_name            = string
+    image_id              = string
+    bootstrap_secret_id   = string
+    bootstrap_version     = number
+    state_gib             = optional(number, 20)
   }))
   default  = {}
   nullable = false
@@ -25,6 +26,7 @@ variable "workers" {
         can(regex("^[a-z]([a-z0-9-]{0,18}[a-z0-9])?$", id)) &&
         can(regex("^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$", w.realm)) &&
         (w.provision ? can(cidrnetmask("${w.expected_address}/32")) : w.expected_address == null) &&
+        (w.retained_boot_disk_id == null || (w.provision && can(regex("^[1-9][0-9]{0,19}$", w.retained_boot_disk_id)))) &&
         contains(["us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"], w.zone) &&
         can(regex("^octogee-openshell-worker-[a-z0-9][a-z0-9-]{0,36}[a-z0-9]$", w.image_name)) &&
         can(regex("^[1-9][0-9]{0,19}$", w.image_id)) &&
@@ -32,7 +34,7 @@ variable "workers" {
         w.bootstrap_version >= 1 && w.bootstrap_version == floor(w.bootstrap_version) &&
         w.state_gib >= 10 && w.state_gib <= 100 && w.state_gib == floor(w.state_gib)
     ]), false)
-    error_message = "Supply expected_address only for provisioned workers. Use up to four distinct TEST worker realms with canonical IDs, us-central1 zones, pinned worker images, numbered openshell-test-<id>-bootstrap versions and 10–100 GiB state disks."
+    error_message = "Only existing provisioned disks can have a numeric retained_boot_disk_id. Supply expected_address only for provisioned workers. Use up to four distinct TEST worker realms with canonical IDs, us-central1 zones, pinned worker images, numbered openshell-test-<id>-bootstrap versions and 10–100 GiB state disks."
   }
 }
 
@@ -70,8 +72,10 @@ data "google_compute_subnetwork" "worker" {
   }
 }
 
+# New disks always qualify against the image. Rotation can pin an existing
+# boot disk instead, even if the original image no longer exists.
 data "google_compute_image" "worker" {
-  for_each = local.staged_workers
+  for_each = { for id, w in local.staged_workers : id => w if w.retained_boot_disk_id == null }
   project  = local.project_id
   name     = each.value.image_name
 
@@ -81,6 +85,26 @@ data "google_compute_image" "worker" {
       error_message = "Expected the individually pinned TEST OpenShell 0.1.12 workspace-only image."
     }
   }
+}
+
+data "google_compute_disk" "retained_boot" {
+  for_each = { for id, w in local.active_workers : id => w if w.retained_boot_disk_id != null }
+  project  = local.project_id
+  zone     = each.value.zone
+  name     = "openshell-test-${each.key}-boot"
+  lifecycle {
+    postcondition {
+      condition = (tostring(self.disk_id) == each.value.retained_boot_disk_id &&
+        tostring(self.source_image_id) == each.value.image_id &&
+      alltrue([for k, v in local.worker_labels : try(self.labels[k], null) == v]))
+      error_message = "Retained TEST boot disk identity, source image or workspace labels changed."
+    }
+  }
+}
+
+output "worker_boot_disk_ids" {
+  description = "Record these immutable disk IDs after qualification, before retiring the source images."
+  value       = { for id, disk in google_compute_disk.boot : id => tostring(disk.disk_id) }
 }
 
 # Realm reassignment must be a new worker, never an in-place metadata edit.
@@ -166,14 +190,17 @@ resource "google_compute_disk" "boot" {
   project         = local.project_id
   zone            = each.value.zone
   name            = "openshell-test-${each.key}-boot"
-  image           = data.google_compute_image.worker[each.key].self_link
+  image           = each.value.retained_boot_disk_id == null ? data.google_compute_image.worker[each.key].self_link : null
   type            = "pd-balanced"
   deletion_policy = "PREVENT"
   labels          = local.worker_labels
   lifecycle {
     prevent_destroy = true
+    # Image is a create-only input. A missing source image must never
+    # cause a disk replacement. The stored numeric origin remains mandatory.
+    ignore_changes = [image]
     postcondition {
-      condition     = tostring(self.source_image_id) == each.value.image_id
+      condition     = tostring(self.source_image_id) == each.value.image_id && (each.value.retained_boot_disk_id == null ? true : tostring(self.disk_id) == tostring(data.google_compute_disk.retained_boot[each.key].disk_id))
       error_message = "Boot disk origin changed. Do not attach this disk to a worker."
     }
   }

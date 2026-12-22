@@ -13,6 +13,8 @@ MOUNTINFO = Path("/proc/self/mountinfo")
 UNITS = "etc/systemd/system"
 WANTS = UNITS + "/multi-user.target.wants"
 WORKER = "usr/lib/openshell-worker"
+SSH_ALIAS = "sshd.service"
+SSH_VENDOR = "/usr/lib/systemd/system/ssh.service"
 MASKS = (
     "ssh.service", "sshd.service", "ssh.socket", "sshd.socket", "serial-getty@.service",
     "google-startup-scripts.service", "google-shutdown-scripts.service", "google-osconfig-agent.service",
@@ -29,6 +31,18 @@ FILES = {
 def require(condition):
     if not condition:
         raise ValueError("Unsafe or unexpected offline image content")
+
+
+def require_worker_access(fd):
+    # systemd runs with UID and GID 59243. An owner execute bit on a
+    # root-owned file does not imply the service can execute it.
+    info = os.fstat(fd)
+    require(info.st_uid == os.geteuid() and not info.st_mode & 0o022)
+    require(info.st_mode & (stat.S_IXGRP if info.st_gid == 59243 else stat.S_IXOTH))
+    if sys.platform == "linux":
+        # Named ACL entries override the group/other mode bits.
+        require("system.posix_acl_access" not in os.listxattr(fd))
+        require("system.posix_acl_default" not in os.listxattr(fd))
 
 
 def mount_id(fd):
@@ -86,6 +100,8 @@ def stage(root):
             handles.callback(os.close, fd)
             info = os.fstat(fd)
             require(mount_id(fd) == expected and info.st_uid == os.geteuid() and not info.st_mode & 0o022)
+            if not path or path in ("usr", "srv", "srv/openshell", "usr/bin", "usr/lib", WORKER) or path.startswith("usr/lib/python3"):
+                require_worker_access(fd)
             dirs[path] = fd
             return fd
 
@@ -102,13 +118,16 @@ def stage(root):
             with os.fdopen(fd, "rb") as f:
                 require(mount_id(fd) == expected and stat.S_ISREG(os.fstat(fd).st_mode))
                 if executable:
-                    require(info.st_mode & 0o111)
+                    require_worker_access(fd)
                 else:
                     return f.read()
 
         require(re.match(rb"^13([.]|\n|$)", check_file("etc", "debian_version")))
         for name in ("passwd", "group"):
-            require(not re.search(rb"^[^:\n]+:[^:\n]*:0*59243:", check_file("etc", name), re.M))
+            for line in check_file("etc", name).splitlines():
+                # A primary GID in passwd can exist without a group entry.
+                ids = line.split(b":")[2:4 if name == "passwd" else 3]
+                require(all(value.lstrip(b"0") != b"59243" for value in ids))
         require(directory("usr/lib/python3/dist-packages/cryptography") is not None)
         binaries = directory("usr/bin")
         require(binaries is not None)
@@ -129,7 +148,15 @@ def stage(root):
         require(not any(name.startswith("ssh_host_") for name in entries("etc/ssh")))
         require("openshell-worker" not in entries("usr/lib"))
         require(not entries("srv/openshell"))
-        require(set(entries(UNITS)).isdisjoint(MASKS + FILES[UNITS]))
+        existing = set(entries(UNITS))
+        alias = SSH_ALIAS in existing
+        if alias:
+            # Debian enables ssh.service with an absolute sshd.service
+            # alias. Read its literal target, never resolve it on the host.
+            require(os.readlink(SSH_ALIAS, dir_fd=dirs[UNITS]) == SSH_VENDOR)
+            check_file("usr/lib/systemd/system", "ssh.service")
+            existing.remove(SSH_ALIAS)
+        require(existing.isdisjoint(MASKS + FILES[UNITS]))
         require("openshell-worker.service" not in entries(WANTS))
 
         for path in (WORKER, "srv/openshell", WANTS):
@@ -142,6 +169,9 @@ def stage(root):
                 with os.fdopen(fd, "wb") as f:
                     f.write(data)
         for unit in MASKS:
+            if unit == SSH_ALIAS and alias:
+                require(os.readlink(unit, dir_fd=dirs[UNITS]) == SSH_VENDOR)
+                os.unlink(unit, dir_fd=dirs[UNITS])
             os.symlink("/dev/null", unit, dir_fd=dirs[UNITS])
         os.symlink("../openshell-worker.service", "openshell-worker.service", dir_fd=dirs[WANTS])
 

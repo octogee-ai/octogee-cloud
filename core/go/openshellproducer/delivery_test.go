@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -286,15 +287,51 @@ func TestForwardStopsAtRequestedCheckpoint(t *testing.T) {
 // The delivery select evaluates Done even if its slot is occupied.
 type waitingContext struct {
 	context.Context
-	entered chan struct{}
+	beforeWait func()
 }
 
 func (c waitingContext) Done() <-chan struct{} {
-	select {
-	case c.entered <- struct{}{}:
-	default:
-	}
+	c.beforeWait()
 	return c.Context.Done()
+}
+
+func TestForwardFullJournalConcurrentRecovery(t *testing.T) {
+	var requests atomic.Int64
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) > maxBatches+1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	j, err := Open(privateDir(t), "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	for seq := int64(1); seq <= maxBatches; seq++ {
+		if err := j.Append([]usage.Event{observation(seq)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := []usage.Event{observation(maxBatches + 1)}
+	later := []usage.Event{observation(maxBatches + 2)}
+	// Between observing a full queue and acquiring delivery, another caller
+	// delivers the same input and queues a batch the server will reject.
+	ctx := waitingContext{t.Context(), sync.OnceFunc(func() {
+		if n, err := j.Forward(t.Context(), sender, next); n != maxBatches+1 || err != nil {
+			t.Fatal(n, err)
+		}
+		if err := j.Append(later); err != nil {
+			t.Fatal(err)
+		}
+	})}
+	if n, err := j.Forward(ctx, sender, next); err != nil || n != 0 || requests.Load() != maxBatches+1 {
+		t.Fatal("recovery delivered beyond requested input", n, err, requests.Load())
+	}
+	if n, err := j.Flush(t.Context(), sender); err == nil || n != 0 || requests.Load() != maxBatches+2 {
+		t.Fatal("later rejection lost", n, err, requests.Load())
+	}
 }
 
 func TestFlushSnapshotPrecedesDeliveryWait(t *testing.T) {
@@ -332,7 +369,8 @@ func TestFlushSnapshotPrecedesDeliveryWait(t *testing.T) {
 	if err := j.Append([]usage.Event{observation(2)}); err != nil {
 		t.Fatal(err)
 	}
-	waiting := waitingContext{ctx, make(chan struct{}, 1)}
+	entered := make(chan struct{})
+	waiting := waitingContext{ctx, sync.OnceFunc(func() { close(entered) })}
 	count := make(chan int, 1)
 	go func() {
 		n, err := j.Flush(waiting, sender)
@@ -342,7 +380,7 @@ func TestFlushSnapshotPrecedesDeliveryWait(t *testing.T) {
 		count <- n
 	}()
 	select {
-	case <-waiting.entered:
+	case <-entered:
 	case <-ctx.Done():
 		t.Fatal("no waiting flush")
 	}
