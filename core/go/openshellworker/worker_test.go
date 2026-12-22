@@ -252,6 +252,29 @@ func TestUnconfirmedMutation(t *testing.T) {
 	}
 }
 
+func TestCreateCannotReuseObservedID(t *testing.T) {
+	for _, reused := range []string{cfg.SentinelID, "other-id"} {
+		t.Run(reused, func(t *testing.T) {
+			p := fixture(t)
+			p.inventory = append(p.inventory, workspace{Name: "other", ID: "other-id", Status: "Active"})
+			p.client.run = func(ctx context.Context, args ...string) ([]byte, error) {
+				raw, err := p.call(ctx, args...)
+				if args[0] == "workspace" && args[1] == "create" && err == nil {
+					// The provider repeats the conflicting ID on subsequent get, too.
+					created := &p.inventory[len(p.inventory)-1]
+					created.ID = reused
+					return json.Marshal(created)
+				}
+				return raw, err
+			}
+			if id, err := p.client.Ensure(t.Context(), target); id != "" || err == nil ||
+				len(p.members) != 0 || !slices.Equal(p.mutations, []string{"create"}) {
+				t.Fatalf("accepted duplicate ID: %q %v %v", id, err, p.mutations)
+			}
+		})
+	}
+}
+
 func TestPlacementAcrossInventoryOrder(t *testing.T) {
 	p := fixture(t)
 	a := target
@@ -455,6 +478,69 @@ func TestReplacementDuringCleanup(t *testing.T) {
 	}
 	if p.client.Remove(t.Context(), target) == nil || len(p.inventory) != 2 {
 		t.Fatal("deleted replacement")
+	}
+}
+
+func TestContextErrorsAtEveryRead(t *testing.T) {
+	// Exercise repeated reads too, including confirmation after each mutation.
+	inventory := []string{"whoami", "workspace list", "workspace member list --workspace " + cfg.SentinelName}
+	members := "workspace member list --workspace " + target.Workspace
+	get := "workspace get " + target.Workspace
+	sandboxes := "--workspace " + target.Workspace + " sandbox list"
+	for op, reads := range map[string][]string{
+		"Check":  slices.Concat(inventory, []string{members, sandboxes, get}),
+		"Ensure": slices.Concat(inventory, []string{sandboxes, members, get, members, get}),
+		"Remove": slices.Concat(inventory, []string{members, get, members, sandboxes, get}, inventory),
+	} {
+		for i, stage := range reads {
+			for _, want := range []error{context.Canceled, context.DeadlineExceeded} {
+				t.Run(fmt.Sprintf("%s/%d-%s/%v", op, i, stage, want), func(t *testing.T) {
+					p := fixture(t)
+					a := target
+					if op != "Ensure" {
+						id, err := p.client.Ensure(t.Context(), a)
+						if err != nil {
+							t.Fatal(err)
+						}
+						a.WorkspaceID = id
+					}
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					index := 0
+					p.client.run = func(ctx context.Context, args ...string) ([]byte, error) {
+						if index > i {
+							t.Fatal("continued after interrupted read")
+						}
+						if args[1] != "create" && args[len(args)-1] == "json" {
+							if got := strings.Join(args[:len(args)-2], " "); got != reads[index] {
+								t.Fatalf("expected read %s, got %s", reads[index], got)
+							}
+							index++
+							if index > i {
+								if want == context.Canceled {
+									cancel()
+									return nil, errCLI
+								}
+								return nil, fmt.Errorf("private diagnostics: %w", want)
+							}
+						}
+						return p.call(ctx, args...)
+					}
+					var err error
+					switch op {
+					case "Check":
+						err = p.client.Check(ctx, a)
+					case "Ensure":
+						_, err = p.client.Ensure(ctx, a)
+					case "Remove":
+						err = p.client.Remove(ctx, a)
+					}
+					if err != want {
+						t.Fatalf("expected sanitized %v, got %v", want, err)
+					}
+				})
+			}
+		}
 	}
 }
 

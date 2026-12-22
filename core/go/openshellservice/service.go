@@ -155,7 +155,7 @@ func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config)
 		realms[c.Realm] = true
 		endpoints[c.Endpoint] = true
 	}
-	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+	err := pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(1627,1)"); err != nil {
 			return err
 		}
@@ -221,7 +221,7 @@ func (s *Service) Verify(ctx context.Context, r pool.Receipt) (pool.Result, erro
 }
 
 func (s *Service) apply(ctx context.Context, c pool.Command) (result pool.Result, err error) {
-	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		var e error
 		result, e = transition(ctx, tx, c)
 		if e == nil && c.Op == "reserve" && result.Placement != nil &&
@@ -279,11 +279,20 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 		if removed == nil || c.Receipt.VerifiedAt.Before(*removed) {
 			return empty, pool.ErrConflict
 		}
-		// Collection takes a shared row lock. Inspect committed events
-		// after acquiring the exclusive lock to preserve replay validity.
+		// Collect holds a shared placement lock. Read committed gives this
+		// statement a fresh snapshot after the exclusive lock wait. Include
+		// disputed observations that lost a sequence collision.
 		var later bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM openshell_test.usage_events
-        WHERE body->>'placementId'=$1 AND (body->>'unixMs')::bigint>$2)`, c.PlacementID, c.Receipt.VerifiedAt.UnixMilli()).Scan(&later); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+        SELECT 1 FROM openshell_test.usage_events
+        WHERE body->>'placementId'=$1 AND (body->>'unixMs')::bigint>$2
+    ) OR EXISTS (
+        SELECT 1 FROM openshell_test.usage_sources
+        CROSS JOIN LATERAL jsonb_array_elements(conflict) fact
+        WHERE conflict IS NOT NULL AND conflict @> jsonb_build_array(
+            jsonb_build_object('placementId',$1::text))
+        AND fact->>'placementId'=$1 AND (fact->>'unixMs')::bigint>$2
+    )`, c.PlacementID, c.Receipt.VerifiedAt.UnixMilli()).Scan(&later); err != nil {
 			return empty, err
 		}
 		if later {

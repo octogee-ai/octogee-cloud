@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -204,21 +205,38 @@ func run(ctx context.Context, path string) error {
 		return err
 	}
 
-	return serve(ctx, server, listener, svc.Run, probe, db.Ping)
+	return serve(ctx, server, listener, svc.Run, 15*time.Second, probe, db.Ping)
 }
 
-func serve(ctx context.Context, server *http.Server, listener net.Listener, runQueue func(context.Context), probe net.Listener, ping func(context.Context) error) error {
+// A forced http.Server.Close can return before its handlers unwind. Hold
+// a shared lock for the lifetime of each callback, including its defers.
+// Late callbacks observe cancellation before touching shared resources.
+func trackHandlers(work context.Context, handlers *sync.RWMutex, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.RLock()
+		defer handlers.RUnlock()
+		if work.Err() != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func serve(ctx context.Context, server *http.Server, listener net.Listener, runQueue func(context.Context), grace time.Duration, probe net.Listener, ping func(context.Context) error) error {
 	var err error
 	// The signal requests a drain. Propagating it to BaseContext would
 	// abort in-flight provider calls and database transactions immediately.
 	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
+	var handlers sync.RWMutex
+	server.Handler = trackHandlers(work, &handlers, server.Handler)
 	server.BaseContext = func(net.Listener) context.Context { return work }
 	served := make(chan error, 2)
 	var health *http.Server
 	if probe != nil {
 		health = &http.Server{
-			Handler: readyHandler(ping), ReadHeaderTimeout: 2 * time.Second,
+			Handler: trackHandlers(work, &handlers, readyHandler(ping)), ReadHeaderTimeout: 2 * time.Second,
 			WriteTimeout: 3 * time.Second, IdleTimeout: 5 * time.Second, BaseContext: server.BaseContext,
 		}
 		go func() { served <- health.Serve(probe) }()
@@ -241,13 +259,17 @@ func serve(ctx context.Context, server *http.Server, listener net.Listener, runQ
 		_ = health.Close()
 	}
 	stopDispatch()
-	closeCtx, stop := context.WithTimeout(context.Background(), 15*time.Second)
+	closeCtx, stop := context.WithTimeout(context.Background(), grace)
 	defer stop()
 	if shutdownErr := server.Shutdown(closeCtx); shutdownErr != nil {
 		_ = server.Close()
 		err = errors.New("TEST shutdown exceeded grace period")
 	}
 	cancel()
+	// No handler can enter the application after cancel. Wait for those
+	// already inside before run's deferred database close.
+	handlers.Lock()
+	handlers.Unlock()
 	<-stopped
 	return err
 }

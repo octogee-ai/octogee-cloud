@@ -371,3 +371,43 @@ func TestUsageSameMillisecondFenceReplay(t *testing.T) {
 		t.Fatal("new fact at fence accepted", err)
 	}
 }
+
+func TestReportBudgetCountsDistinctFacts(t *testing.T) {
+	s, q, events := journal(t)
+	ctx := t.Context()
+	if err := s.Collect(ctx, "node", events[:1]); err != nil {
+		t.Fatal(err)
+	}
+	losing := events[0]
+	losing.AttemptID = "other"
+	// This dispute contains both primary records, including a new stop,
+	// and two copies of one losing payload with the first sequence.
+	if err := s.Collect(ctx, "node", []usage.Event{losing, events[0], events[1], losing}); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal(err)
+	}
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 2 {
+		t.Fatal(r, err)
+	}
+	// Seed the rest of the 50k replay budget without 196 round trips.
+	filler := events[0]
+	filler.BootID = "filler"
+	if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest)
+ VALUES ('node', 'filler', $1, 49997, 49997)`, filler.UnixMS-filler.MonotonicMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
+ SELECT 'node','filler',i,'owner','builder',$2,$1::jsonb || jsonb_build_object('sequence',i,'attemptId',i::text)
+ FROM generate_series(1,49997) i`, filler, filler.MonotonicMS); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 49999 {
+		t.Fatal(r.Pending, err)
+	}
+	filler.Sequence = 49998
+	if err := s.Collect(ctx, "node", []usage.Event{filler}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Report(ctx, q); !errors.Is(err, ErrReportLimit) {
+		t.Fatal("missing distinct losing fact", err)
+	}
+}

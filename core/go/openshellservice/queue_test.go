@@ -204,8 +204,8 @@ func waitQueueState(t *testing.T, s *Service, query string, args ...any) {
 	}
 }
 
-func TestQueueShutdownReturnsOnlyUnstartedOwnedClaims(t *testing.T) {
-	s := queued(t, 2, 2)
+func holdProviderSlots(t *testing.T, s *Service) (*heldCleanup, func()) {
+	t.Helper()
 	ctx := t.Context()
 	// Saturate provider admission with foreground cleanup requests.
 	if _, err := s.db.Exec(ctx, "UPDATE openshell_test.placements SET retry_after=now()+interval '1 minute' WHERE id IN ('p0','p1')"); err != nil {
@@ -214,7 +214,8 @@ func TestQueueShutdownReturnsOnlyUnstartedOwnedClaims(t *testing.T) {
 	b := &heldCleanup{started: make(chan string, 4), resume: make(chan struct{})}
 	s.routes["node"] = route{"realm", b}
 	var foreground sync.WaitGroup
-	defer func() { close(b.resume); foreground.Wait() }()
+	resume := sync.OnceFunc(func() { close(b.resume); foreground.Wait() })
+	t.Cleanup(resume)
 	for _, id := range []string{"p0", "p1"} {
 		foreground.Go(func() {
 			if err := s.Reconcile(ctx, id); err != nil {
@@ -227,6 +228,14 @@ func TestQueueShutdownReturnsOnlyUnstartedOwnedClaims(t *testing.T) {
 			t.Fatal("foreground cleanup stalled")
 		}
 	}
+	return b, resume
+}
+
+func TestQueueShutdownReturnsOnlyUnstartedOwnedClaims(t *testing.T) {
+	s := queued(t, 2, 2)
+	_, resume := holdProviderSlots(t, s)
+	defer resume()
+	ctx := t.Context()
 	stop, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	wg.Go(func() { s.Run(stop) })
@@ -290,5 +299,96 @@ func TestQueueShutdownInterruptsRealmWait(t *testing.T) {
 	waitQueueState(t, s, "SELECT pg_try_advisory_xact_lock(hashtextextended('p0', $1))", placementLock)
 	if claims, err := s.due(ctx, 1); err != nil || len(claims) != 1 {
 		t.Fatal("blocked reservation unavailable to next dispatcher", claims, err)
+	}
+}
+
+func TestQueueSupersededReservationDoesNotRetryFailedCleanup(t *testing.T) {
+	s := queued(t, 2, 1)
+	b, resume := holdProviderSlots(t, s)
+	defer resume()
+	ctx := t.Context()
+	stop, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() { s.Run(stop) })
+	defer func() { cancel(); wg.Wait() }()
+	waitQueueState(t, s, "SELECT retry_after>now() FROM openshell_test.placements WHERE id='p2'")
+	release := func(id string) {
+		t.Helper()
+		if _, err := s.Command(ctx, pool.Command{Op: "release", PlacementID: id, WorkerID: "node", Realm: "realm", Epoch: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release("p2")
+
+	// A second dispatcher owns the new cleanup. Its provider fails and
+	// it exits while the original reservation still waits for admission.
+	q := observedQueue{make(chan string, 2)}
+	other := Service{db: s.db, provider: make(chan struct{}, 2), routes: map[string]route{"node": {"realm", q}}}
+	replica, halt := context.WithCancel(ctx)
+	var active sync.WaitGroup
+	active.Go(func() { other.runQueue(replica, 50*time.Millisecond) })
+	defer func() { halt(); active.Wait() }()
+	select {
+	case id := <-q.running:
+		if id != "p2" {
+			t.Fatal(id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("replacement cleanup did not start")
+	}
+	halt()
+	active.Wait()
+	// Give the original dispatcher fresh work to observe its next refill.
+	if _, err := s.Command(ctx, request(3)); err != nil {
+		t.Fatal(err)
+	}
+	release("p3")
+	resume()
+	select {
+	case id := <-b.started:
+		if id != "p3" {
+			t.Fatal("retried superseded cleanup during replacement backoff", id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("original dispatcher did not refill")
+	}
+}
+
+func TestQueueRechecksClaimAfterRealmLock(t *testing.T) {
+	s := queued(t, 0, 1)
+	ctx := t.Context()
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended('realm', $1))", realmLock); err != nil {
+		t.Fatal(err)
+	}
+	q := observedQueue{make(chan string, 2)}
+	s.routes["node"] = route{"realm", q}
+	stop, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() { s.Run(stop) })
+	defer func() { cancel(); wg.Wait() }()
+	waitQueueState(t, s, "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))", tx.Conn().PgConn().PID())
+	// A replacement owns the same reservation and retry deadline but
+	// a different row version while the first dispatcher waits.
+	if _, err := s.db.Exec(ctx, "UPDATE openshell_test.placements SET retry_after=retry_after WHERE id='p0'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Command(ctx, request(1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case id := <-q.running:
+		if id != "p1" {
+			t.Fatal("started superseded reservation after realm wait", id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("dispatcher did not refill")
 	}
 }

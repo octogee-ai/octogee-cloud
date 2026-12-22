@@ -41,7 +41,7 @@ func TestShutdownDrainsInFlightHandler(t *testing.T) {
 	server.RegisterOnShutdown(func() { close(draining) })
 	done := make(chan error, 1)
 	go func() {
-		done <- serve(ctx, server, listener, func(work context.Context) { <-work.Done(); close(queueStopped) }, nil, nil)
+		done <- serve(ctx, server, listener, func(work context.Context) { <-work.Done(); close(queueStopped) }, time.Second, nil, nil)
 	}()
 	status := make(chan int, 1)
 	client := certs.Client()
@@ -66,5 +66,66 @@ func TestShutdownDrainsInFlightHandler(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestForcedShutdownWaitsForHandlerCleanup(t *testing.T) {
+	certs := httptest.NewTLSServer(nil)
+	defer certs.Close()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	started := make(chan struct{})
+	cleaning := make(chan struct{})
+	release := make(chan struct{})
+	server := &http.Server{TLSConfig: certs.TLS.Clone(), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		close(cleaning)
+		<-release
+	})}
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(ctx, server, listener, func(work context.Context) { <-work.Done() }, 50*time.Millisecond, nil, nil)
+	}()
+	client := certs.Client()
+	client.Timeout = 5 * time.Second
+	go func() {
+		res, err := client.Get("https://" + listener.Addr().String())
+		if err == nil {
+			res.Body.Close()
+		}
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("handler did not start")
+	}
+	stop()
+	select {
+	case <-cleaning:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("handler did not receive cancellation")
+	}
+	select {
+	case <-done:
+		close(release)
+		t.Fatal("server returned during active cleanup")
+	case <-time.After(80 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("missing forced drain error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown failed to finish")
 	}
 }
