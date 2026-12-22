@@ -48,6 +48,16 @@ inference request. The plugin does not replace the `anthropic` or `platform-*`
 providers or their auth, and its usage hooks report usage as handled with no
 data, so OpenClaw shows no usage from other sources for it.
 
+## Vertex transport
+
+`platform-vertex` serves Claude at `<broker>/v1/messages` and Gemini at
+`<broker>/v1/chat/completions` from one provider base URL without `/v1`.
+OpenClaw adds `/v1` itself only for Claude, and a provider's configured base URL
+overrides a model's own. The plugin's `normalizeTransport` hook adds `/v1` to
+`platform-vertex` requests that use the `openai-completions` API. The manifest
+names the provider in `activation.onProviders`, not `providers`, so OpenClaw
+runs the hook without running catalog discovery for it.
+
 ## Usage reads
 
 Gateway method `octogee.broker.inspect`, scope `operator.read`. Parameters:
