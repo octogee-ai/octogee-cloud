@@ -96,6 +96,10 @@ elif name == 'ssh':
         if case == 'zram-missing': print('', '[lzo-rle]', 60, sep='\n')
         elif case == 'zram-untuned': print('/dev/zram0', 'lzo-rle lz4 [zstd]', 60, sep='\n')
         else: print('/swap/swapfile', '/dev/zram0', 'lzo-rle lzo lz4 lz4hc [zstd] deflate 842', 150, sep='\n')
+    elif 'openshell-smoke' in command:
+        if case == 'openshell-supervisor-failed':
+            print('sandbox could not start', file=sys.stderr)
+            sys.exit(1)
     elif 'octo-openshell-gateway check' in command:
         if case == 'openshell-unready': sys.exit(1)
     elif 'systemctl is-active' in command:
@@ -121,7 +125,7 @@ elif name == 'ssh':
             sys.exit(1)
         elif case == 'openshell-empty':
             pass
-        elif case in ('openshell-unready', 'openshell-ready', 'openshell-starting', 'openshell-agent-failed'):
+        elif case in ('openshell-unready', 'openshell-ready', 'openshell-starting', 'openshell-agent-failed', 'openshell-supervisor-failed'):
             print('openshell 0.1.12')
         elif case == 'openshell-installed':
             print('openshell 0.1.11')
@@ -150,7 +154,7 @@ class ImageAcceptanceTests(unittest.TestCase):
             result = subprocess.run(
                 ['bash', str(Path(__file__).with_name('test.sh')), '--project', 'fixture', *(['--smoke'] if smoke else ['--stop-start']), '--zone', 'us-central1-a', '--fallback-zones', 'us-central1-b,us-central1-c'],
                 env={**os.environ, 'PATH': f'{root}:{os.environ["PATH"]}',
-                     'OCTOGEE_INSTALL_OPENSHELL': '1' if case in ('openshell-missing', 'openshell-ready', 'openshell-unready', 'openshell-starting', 'openshell-agent-failed') else '0',
+                     'OCTOGEE_INSTALL_OPENSHELL': '1' if case in ('openshell-missing', 'openshell-ready', 'openshell-unready', 'openshell-starting', 'openshell-agent-failed', 'openshell-supervisor-failed') else '0',
                      'ACCEPTANCE_CASE': case, 'OCTOGEE_IMAGE_RUN_ID': '123-1' if ci else 'manual', 'ACCEPTANCE_MARKER': str(root / 'marker'),
                      'ACCEPTANCE_EXPECTED_ZONE': expected_zone, 'OCTOGEE_DESKTOP_REGISTRY': REGISTRY,
                      'OCTOGEE_DESKTOP_EDGE_IMAGE': f'{image_registry}/gateway-edge@sha256:' + 'b' * 64, 'OCTOGEE_DESKTOP_GATEWAY_IMAGE': f'{image_registry}/octogee-gateway-builder@sha256:' + 'a' * 64},
@@ -323,6 +327,11 @@ class ImageAcceptanceTests(unittest.TestCase):
                 result = self.run_acceptance(case, smoke=True)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(expected, result.stderr)
+
+    def test_workspace_health_alone_does_not_pass_smoke(self):
+        result = self.run_acceptance('openshell-supervisor-failed', smoke=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('sandbox could not start', result.stderr)
 
     def test_openshell_waits_for_ordered_registration_agent(self):
         result = self.run_acceptance('openshell-starting', smoke=True)

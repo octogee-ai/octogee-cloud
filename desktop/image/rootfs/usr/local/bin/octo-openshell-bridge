@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# The supervisor needs a return path to the gateway. Keep the API on
+# loopback and expose only a TLS pass-through on its private bridge.
+set -euo pipefail
+umask 077
+network=octo-supervisors
+iface=br-octo-sup
+run=/run/octogee-openshell
+config=/etc/octogee/openshell-gateway.toml
+
+if ! docker network inspect "$network" >/dev/null 2>&1; then
+  docker network create --driver bridge --label octogee.role=supervisor \
+    --opt com.docker.network.bridge.name="$iface" \
+    --opt com.docker.network.bridge.enable_icc=false "$network" >/dev/null
+fi
+
+# Do not adopt an unrelated network. Docker picks a free IPv4 subnet.
+info="$(docker network inspect "$network" | python3 -c '
+import ipaddress, json, sys
+n, = json.load(sys.stdin)
+if (n["Name"] != "octo-supervisors" or n["Driver"] != "bridge" or n["EnableIPv6"]
+    or n["Labels"].get("octogee.role") != "supervisor"
+    or n["Options"].get("com.docker.network.bridge.name") != "br-octo-sup"
+    or n["Options"].get("com.docker.network.bridge.enable_icc") != "false"):
+    raise SystemExit("Unexpected supervisor network")
+cfg, = n["IPAM"]["Config"]
+net, gw = ipaddress.IPv4Network(cfg["Subnet"]), ipaddress.IPv4Address(cfg["Gateway"])
+if gw not in net or not any(net.subnet_of(ipaddress.ip_network(x)) for x in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")):
+    raise SystemExit("Expected private supervisor bridge")
+print(net,gw)
+')"
+read -r subnet address <<< "$info"
+
+image="$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["openshell"]["drivers"]["docker"]["supervisor_image"])' "$config")"
+[[ "$image" =~ ^quay\.io/ai-openshell/supervisor@sha256:[0-9a-f]{64}$ ]]
+docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image" >/dev/null
+id="$(docker image inspect --format '{{.Id}}' "$image")"
+[[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]]
+printf '%s\n' "$id" > "$run/supervisor-id"
+
+# Only the dedicated bridge receives this route. The socket also binds to
+# that device, so the VM's VPC and default Docker bridge cannot use it.
+ufw allow in on "$iface" from "$subnet" to "$address" port 17671 proto tcp
+# Reconcile Docker rules after creating the network, before accepting connections.
+/usr/local/bin/octo-gateway-firewall
+systemctl start "octo-openshell-relay@$address.socket"
+cp "$config" "$run/driver.toml"
+printf '\nhost_gateway_ip = "%s"\n' "$address" >> "$run/driver.toml"

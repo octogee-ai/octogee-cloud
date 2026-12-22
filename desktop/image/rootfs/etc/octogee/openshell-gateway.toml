@@ -7,6 +7,7 @@ compute_driver = "docker"
 [openshell.drivers.docker]
 socket_path = "/run/octo-openshell-quota/docker.sock"
 image_pull_policy = "if_not_present"
-grpc_endpoint = "https://127.0.0.1:17670"
+supervisor_network_mode = "bridge"
+grpc_endpoint = "https://host.openshell.internal:17671"
 sandbox_runtime_image = "quay.io/ai-openshell/sandbox@sha256:df6123b3de3b546e669165facec25e66fd949da08ba458effb90e48746f20362"
 supervisor_image = "quay.io/ai-openshell/supervisor@sha256:3750e2cb0dfda4b7985cec1e3975520174483b42561517a6971d838c1f47916f"
