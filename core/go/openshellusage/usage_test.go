@@ -228,3 +228,18 @@ func TestConflictingTimestampDoesNotInvalidateUnrelatedPair(t *testing.T) {
 		t.Fatalf("collision order: %+v %+v", a, b)
 	}
 }
+
+func TestWorkloadIDIsScopedToPlacementAndGeneration(t *testing.T) {
+	one := pair(1, 0, 1000, "")
+	two := pair(2, 100, 800, "")
+	three := pair(3, 200, 600, "")
+	one[1].Sequence, two[1].Sequence, three[1].Sequence = 6, 5, 4
+	for i := range two {
+		two[i].PlacementID = "other"
+		three[i].Epoch++
+	}
+	r := report(t, slices.Concat(one, two, three), window)
+	if r.Pending != 0 || r.RunningMS != 2100 {
+		t.Fatalf("concurrent placements coalesced: %+v", r)
+	}
+}

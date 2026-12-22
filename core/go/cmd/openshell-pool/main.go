@@ -200,20 +200,27 @@ func run(ctx context.Context, path string) error {
 		return err
 	}
 
-	work, cancel := context.WithCancel(ctx)
+	return serve(ctx, server, listener, svc.Run, probe, db.Ping)
+}
+
+func serve(ctx context.Context, server *http.Server, listener net.Listener, runQueue func(context.Context), probe net.Listener, ping func(context.Context) error) error {
+	var err error
+	// The signal requests a drain. Propagating it to BaseContext would
+	// abort in-flight provider calls and database transactions immediately.
+	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 	server.BaseContext = func(net.Listener) context.Context { return work }
 	served := make(chan error, 2)
+	var health *http.Server
 	if probe != nil {
-		health := &http.Server{
-			Handler: readyHandler(db.Ping), ReadHeaderTimeout: 2 * time.Second,
+		health = &http.Server{
+			Handler: readyHandler(ping), ReadHeaderTimeout: 2 * time.Second,
 			WriteTimeout: 3 * time.Second, IdleTimeout: 5 * time.Second, BaseContext: server.BaseContext,
 		}
-		defer health.Close()
 		go func() { served <- health.Serve(probe) }()
 	}
 	stopped := make(chan struct{})
-	go func() { defer close(stopped); svc.Run(work) }()
+	go func() { defer close(stopped); runQueue(work) }()
 	go func() { served <- server.ServeTLS(listener, "", "") }()
 	select {
 	case <-ctx.Done():
@@ -223,13 +230,16 @@ func run(ctx context.Context, path string) error {
 			err = errors.New("TEST listener failed")
 		}
 	}
-	cancel()
+	if health != nil {
+		_ = health.Close()
+	}
 	closeCtx, stop := context.WithTimeout(context.Background(), 15*time.Second)
 	defer stop()
 	if shutdownErr := server.Shutdown(closeCtx); shutdownErr != nil {
 		_ = server.Close()
 		err = errors.New("TEST shutdown exceeded grace period")
 	}
+	cancel()
 	<-stopped
 	return err
 }

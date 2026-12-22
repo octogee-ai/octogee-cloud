@@ -3,6 +3,7 @@ package openshellservice
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -16,13 +17,18 @@ import (
 // excluding real OpenShell and network latency.
 func processService(t testing.TB) *Service {
 	t.Helper()
+	return processServiceAt(t, t.TempDir())
+}
+
+func processServiceAt(t testing.TB, dir string) *Service {
+	t.Helper()
 	s := configured(t)
 	path, err := filepath.Abs("../openshellworker/testdata/fixture.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
 	client, err := worker.New(worker.Config{Realm: "realm", Binary: path, Gateway: "openshell", Endpoint: "https://worker.invalid:17670",
-		ClientTLSDir: t.TempDir(), AdminSubject: "admin", AdminRole: "admin", IdentityProvider: "mtls", SentinelName: "inventory-sentinel", SentinelID: "marker"})
+		ClientTLSDir: dir, AdminSubject: "admin", AdminRole: "admin", IdentityProvider: "mtls", SentinelName: "inventory-sentinel", SentinelID: "marker"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,5 +195,111 @@ func TestLateProviderMaterialization(t *testing.T) {
 	}
 	if err = s.Recheck(ctx, p.PlacementID); !errors.Is(err, pool.ErrStale) {
 		t.Fatal("rechecked retired generation", err)
+	}
+}
+
+func confirmedLease(t *testing.T, s *Service) pool.Command {
+	t.Helper()
+	c := request(15)
+	if _, err := s.Command(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reconcile(t.Context(), c.PlacementID); err != nil {
+		t.Fatal(err)
+	}
+	status, err := s.Inspect(t.Context(), c.PlacementID)
+	if err != nil || status.Placement.Phase != "active" {
+		t.Fatal(status, err)
+	}
+	p := status.Placement
+	return pool.Command{Op: "renew", PlacementID: p.PlacementID, WorkerID: p.WorkerID, Realm: p.Realm, Epoch: p.Epoch, ExpiresAt: p.ExpiresAt}
+}
+
+func TestRenewRequiresLiveGrantOnEveryRequest(t *testing.T) {
+	dir := t.TempDir()
+	s := processServiceAt(t, dir)
+	ctx := t.Context()
+	c := confirmedLease(t, s)
+	renewed, err := s.Command(ctx, c)
+	if err != nil || !renewed.Placement.ExpiresAt.After(c.ExpiresAt) {
+		t.Fatal(renewed, err)
+	}
+	if _, err = s.Command(ctx, c); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("replayed renewal", err)
+	}
+	c.ExpiresAt = renewed.Placement.ExpiresAt
+	// Remove the grant at the subprocess fixture while the database is healthy.
+	member := filepath.Join(dir, "fixture-member")
+	if err = os.WriteFile(member, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Command(ctx, c); err == nil {
+		t.Fatal("renewed despite withdrawn membership")
+	}
+	status, err := s.Inspect(ctx, c.PlacementID)
+	if err != nil || !status.Placement.ExpiresAt.Equal(c.ExpiresAt) {
+		t.Fatal("failed renewal changed the lease", status, err)
+	}
+	if data, err := os.ReadFile(member); err != nil || len(data) != 0 {
+		t.Fatal("renewal restored a revoked grant", err)
+	}
+}
+
+// Simulate a slow read returning after a concurrent release. No provider
+// writes should run between the two attempts on the same placement.
+type delayedCheck struct {
+	backend
+	after func(context.Context) error
+}
+
+func (b delayedCheck) Check(ctx context.Context, t worker.Target) error {
+	if err := b.backend.Check(ctx, t); err != nil {
+		return err
+	}
+	return b.after(ctx)
+}
+
+func TestReleaseWinsOverInFlightRenewal(t *testing.T) {
+	s := processService(t)
+	c := confirmedLease(t, s)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var released bool
+	s.routes["node"] = route{"realm", delayedCheck{backend: s.routes["node"].client, after: func(ctx context.Context) error {
+		release := c
+		release.Op = "release"
+		r, err := s.Command(ctx, release)
+		released = err == nil && r.Placement.Phase == "fenced"
+		return err
+	}}}
+	if _, err := s.Command(ctx, c); !errors.Is(err, pool.ErrStale) || !released {
+		t.Fatalf("release blocked or late renewal accepted: %v", err)
+	}
+	st, err := s.Inspect(ctx, c.PlacementID)
+	if err != nil || st.Placement.Phase != "fenced" || !st.Placement.ExpiresAt.Equal(c.ExpiresAt) {
+		t.Fatal(st, err)
+	}
+	if err := s.Reconcile(ctx, c.PlacementID); err != nil {
+		t.Fatal("cleanup blocked after renewal", err)
+	}
+}
+
+func TestExpiredPlacementCannotBeRenewedOrConfirmedLive(t *testing.T) {
+	s := processService(t)
+	ctx := t.Context()
+	c := confirmedLease(t, s)
+	c.ExpiresAt = time.Now().UTC().Add(-time.Second)
+	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{expiresAt}',to_jsonb($1::timestamptz)) WHERE id=$2`, c.ExpiresAt, c.PlacementID); err != nil {
+		t.Fatal(err)
+	}
+	c.ExpiresAt = c.ExpiresAt.Truncate(time.Microsecond)
+	if _, err := s.Command(ctx, c); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("expired lease renewed", err)
+	}
+	if err := s.Reconcile(ctx, c.PlacementID); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("expired lease considered live", err)
+	}
+	if _, err := s.Command(ctx, request(16)); !errors.Is(err, pool.ErrCapacity) {
+		t.Fatal("expired slot reused without cleanup", err)
 	}
 }

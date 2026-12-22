@@ -83,6 +83,9 @@ type observedQueue struct {
 	running chan string
 }
 
+func (q observedQueue) Check(context.Context, worker.Target) error {
+	return errors.New("offline")
+}
 func (q observedQueue) Ensure(ctx context.Context, t worker.Target) (string, error) {
 	q.running <- t.PlacementID
 	return "", errors.New("offline")

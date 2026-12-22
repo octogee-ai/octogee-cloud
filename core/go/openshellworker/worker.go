@@ -8,6 +8,7 @@
 package openshellworker
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -20,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Config identifies one trusted realm. SentinelName must name a permanent,
@@ -94,6 +96,63 @@ type member struct {
 	Role    string `json:"role"`
 }
 
+// encoding/json merges repeated object fields, including case aliases on
+// structs. Inspect decoded keys at every level first so an empty second
+// list or a repeated identity field cannot override contradictory evidence.
+func decodeEvidence(raw []byte, dst any) error {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	if !utf8.Valid(raw) || !unambiguous(d, 0) {
+		return errScope
+	}
+	// Also reject trailing input.
+	return json.Unmarshal(raw, dst)
+}
+
+func unambiguous(d *json.Decoder, depth int) bool {
+	if depth > 64 {
+		return false
+	}
+	tok, err := d.Token()
+	if err != nil {
+		return false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return true
+	}
+	if delim != '{' && delim != '[' {
+		return false
+	}
+	seen := map[string]bool{}
+	for d.More() {
+		if delim == '{' {
+			raw, err := d.Token()
+			name, ok := raw.(string)
+			if err != nil || !ok {
+				return false
+			}
+			// The CLI emits ASCII field names. Reject non-ASCII aliases rather
+			// than interpreting ambiguous Unicode case folding.
+			for i := 0; i < len(name); i++ {
+				if name[i] < 0x20 || name[i] > 0x7e {
+					return false
+				}
+			}
+			name = strings.ToLower(name)
+			if seen[name] {
+				return false
+			}
+			seen[name] = true
+		}
+		if !unambiguous(d, depth+1) {
+			return false
+		}
+	}
+	_, err = d.Token()
+	return err == nil
+}
+
 // Require the exact pagination contract. A single complete page is the
 // supported shard size. Do not infer absence across independently read pages.
 func list[T any](ctx context.Context, c *Client, key string, args ...string) ([]T, error) {
@@ -103,7 +162,7 @@ func list[T any](ctx context.Context, c *Client, key string, args ...string) ([]
 	}
 	var envelope map[string]json.RawMessage
 	var rows []T
-	if json.Unmarshal(raw, &envelope) != nil || len(envelope) != 2 || string(envelope["next_page_token"]) != `""` ||
+	if decodeEvidence(raw, &envelope) != nil || len(envelope) != 2 || string(envelope["next_page_token"]) != `""` ||
 		json.Unmarshal(envelope[key], &rows) != nil || rows == nil {
 		return nil, errScope
 	}
@@ -129,7 +188,7 @@ func (c *Client) inventory(ctx context.Context, t Target, creating bool) (*works
 		Provider string   `json:"identity_provider"`
 	}
 	raw, err := c.run(ctx, "whoami", "-o", "json")
-	if err != nil || json.Unmarshal(raw, &who) != nil || who.Subject != cfg.AdminSubject ||
+	if err != nil || decodeEvidence(raw, &who) != nil || who.Subject != cfg.AdminSubject ||
 		who.Provider != cfg.IdentityProvider || !slices.Contains(who.Roles, cfg.AdminRole) {
 		return nil, errScope
 	}
@@ -171,15 +230,15 @@ func (c *Client) inventory(ctx context.Context, t Target, creating bool) (*works
 }
 
 func matches(w *workspace, t Target) bool {
-	return w.Name == t.Workspace && identifier.MatchString(w.ID) && (t.WorkspaceID == "" || w.ID == t.WorkspaceID) && w.Status == "Active" &&
+	return len(w.Labels) == 4 && w.Name == t.Workspace && identifier.MatchString(w.ID) && (t.WorkspaceID == "" || w.ID == t.WorkspaceID) && w.Status == "Active" &&
 		w.Labels["owner"] == t.Workspace && w.Labels["gateway"] == t.Subject && w.Labels["placement"] == t.PlacementID &&
 		w.Labels["epoch"] == strconv.FormatUint(t.Generation, 10)
 }
 
-func (c *Client) check(ctx context.Context, t Target) error {
+func (c *Client) checkWorkspace(ctx context.Context, t Target) error {
 	raw, err := c.run(ctx, "workspace", "get", t.Workspace, "-o", "json")
 	var w workspace
-	if err != nil || json.Unmarshal(raw, &w) != nil || !matches(&w, t) {
+	if err != nil || decodeEvidence(raw, &w) != nil || !matches(&w, t) {
 		return errIdentity
 	}
 	return nil
@@ -196,30 +255,65 @@ func (c *Client) empty(ctx context.Context, t Target) error {
 	return nil
 }
 
+// Check proves an existing, pinned workspace is still empty and has exactly
+// its original grant. Renewals must never recreate a workspace or restore access.
+func (c *Client) Check(ctx context.Context, t Target) error {
+	if t.WorkspaceID == "" {
+		return errIdentity
+	}
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	w, err := c.inventory(ctx, t, false)
+	if err != nil {
+		return err
+	}
+	if w == nil {
+		return errIdentity
+	}
+	present, err := c.hasMember(ctx, t)
+	if err != nil {
+		return err
+	}
+	if !present {
+		return errIdentity
+	}
+	if err = c.empty(ctx, t); err != nil {
+		return err
+	}
+	return c.checkWorkspace(ctx, t)
+}
+
+func (c *Client) hasMember(ctx context.Context, t Target) (bool, error) {
+	members, err := c.members(ctx, t.Workspace)
+	if err != nil {
+		return false, err
+	}
+	if len(members) > 1 || len(members) == 1 && (members[0].Subject != MemberSubject(t) || members[0].Role != "user") {
+		return false, errIdentity
+	}
+	return len(members) == 1, nil
+}
+
 func (c *Client) setMember(ctx context.Context, t Target, want bool) error {
-	subject := MemberSubject(t)
 	for attempt := 0; attempt < 2; attempt++ {
-		members, err := c.members(ctx, t.Workspace)
+		present, err := c.hasMember(ctx, t)
 		if err != nil {
 			return err
 		}
-		if len(members) > 1 || len(members) == 1 && (members[0].Subject != subject || members[0].Role != "user") {
-			return errIdentity
-		}
-		if (len(members) == 1) == want {
+		if present == want {
 			return nil
 		}
 		if attempt == 1 {
 			return errPending
 		}
-		if err := c.check(ctx, t); err != nil {
+		if err := c.checkWorkspace(ctx, t); err != nil {
 			return err
 		}
 		verb := "remove"
 		if want {
 			verb = "add"
 		}
-		args := []string{"workspace", "member", verb, "--workspace", t.Workspace, "--subject", subject}
+		args := []string{"workspace", "member", verb, "--workspace", t.Workspace, "--subject", MemberSubject(t)}
 		if want {
 			args = append(args, "--role", "user")
 		}
@@ -246,7 +340,7 @@ func (c *Client) Ensure(ctx context.Context, t Target) (string, error) {
 		raw, err := c.run(ctx, "workspace", "create", "--name", t.Workspace, "--label", "owner="+t.Workspace,
 			"--label", "gateway="+t.Subject, "--label", "placement="+t.PlacementID, "--label", "epoch="+strconv.FormatUint(t.Generation, 10), "-o", "json")
 		w = new(workspace)
-		if err != nil || json.Unmarshal(raw, w) != nil || !matches(w, t) {
+		if err != nil || decodeEvidence(raw, w) != nil || !matches(w, t) {
 			return "", errPending
 		}
 	}
@@ -257,7 +351,7 @@ func (c *Client) Ensure(ctx context.Context, t Target) (string, error) {
 	if err := c.setMember(ctx, t, true); err != nil {
 		return "", err
 	}
-	if err := c.check(ctx, t); err != nil {
+	if err := c.checkWorkspace(ctx, t); err != nil {
 		return "", err
 	}
 	return w.ID, nil
@@ -280,7 +374,7 @@ func (c *Client) Remove(ctx context.Context, t Target) error {
 	if err := c.empty(ctx, t); err != nil {
 		return err
 	}
-	if err := c.check(ctx, t); err != nil {
+	if err := c.checkWorkspace(ctx, t); err != nil {
 		return err
 	}
 	if _, err := c.run(ctx, "workspace", "delete", t.Workspace); err != nil {
