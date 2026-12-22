@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"slices"
 )
@@ -99,16 +100,25 @@ func (r *rebuildRun) sharedAgents(ctx context.Context, tx *platformstate.Store) 
 
 // withDeparted adds the deleted projects' agents saved at the checkpoint.
 func (r *rebuildRun) withDeparted(roster []string) ([]string, error) {
-	saved := r.op.SourceRuntimeRecovery["departedAgentIds"]
-	if saved == nil {
+	saved, recorded := r.op.SourceRuntimeRecovery["departedAgentIds"]
+	var fingerprint any
+	if r.transfer != nil {
+		fingerprint = r.transfer.NativeExport["departedAgentIdsHash"]
+	}
+	if !recorded && fingerprint == nil {
 		return roster, nil
 	}
 	departed, ok := savedAgentIDs(saved, r.slug)
-	if !ok {
+	if !r.automatic || !ok || fingerprint != helm.CanonicalFingerprint(departed) {
 		return nil, errRebuildOwner
 	}
 	if len(roster)+len(departed) > maxSharedAgents {
 		return nil, rebuildAck("source gateway holds too many agents")
+	}
+	for _, id := range departed {
+		if !isProjectCoach(r.slug, id) {
+			return nil, errRebuildOwner
+		}
 	}
 	held := slices.Sorted(slices.Values(slices.Concat(roster, departed)))
 	if len(slices.Compact(slices.Clone(held))) != len(held) {

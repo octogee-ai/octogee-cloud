@@ -169,8 +169,8 @@ func (f *autoSharedFixture) addProject(t *testing.T, project string) string {
 }
 
 const (
-	goneCoach    = "octogee-resil-proj-gone-coach"
-	oldSiteCoach = "octogee-resil-proj-old-site-coach"
+	goneCoach  = "octogee-resil-proj-gone-coach"
+	maxIDCoach = "octogee-resil-proj-oldsite123456789-coach"
 )
 
 func TestPostgresSharedMoveAfterProjectDeletion(t *testing.T) {
@@ -179,7 +179,7 @@ func TestPostgresSharedMoveAfterProjectDeletion(t *testing.T) {
 			f := newAutoSharedFixture(t, "quiescing")
 			kept := f.addProject(t, "kept")
 			live := []string{f.agent, kept}
-			held := []string{f.agent, goneCoach, kept, oldSiteCoach}
+			held := []string{f.agent, goneCoach, kept, maxIDCoach}
 			job := map[string]any{"id": "job-1", "agentId": kept, "name": "weekly report", "enabled": true}
 			p := &sharedPairFake{source: held, jobs: []any{job}, scratch: []any{}, loseUnmountReply: replyLost}
 			p.attach(t, f)
@@ -240,6 +240,17 @@ func (f *autoSharedFixture) advance(t *testing.T, phases ...string) {
 	}
 }
 
+func (p *sharedPairFake) refusedUnmount(t *testing.T, f *autoSharedFixture) {
+	t.Helper()
+	source := slices.Clone(p.source)
+	if err := f.d.runOperation(t.Context(), f.mustOp(t)); !errors.Is(err, errRebuildOwner) {
+		t.Fatalf("got %v; want %v", err, errRebuildOwner)
+	}
+	if len(p.unmounted) != 0 || !slices.Equal(p.source, source) || f.mustUser(t).Gateway.GatewayID != f.from {
+		t.Fatalf("source changed: unmounted=%v agents=%v", p.unmounted, p.source)
+	}
+}
+
 func TestPostgresSharedMoveWithRecreatedProject(t *testing.T) {
 	start := func(t *testing.T, phases ...string) (*autoSharedFixture, *sharedPairFake) {
 		f := newAutoSharedFixture(t, "quiescing")
@@ -295,12 +306,7 @@ func TestPostgresSharedMoveWithRecreatedProject(t *testing.T) {
 	t.Run("agent after exclusion starts", func(t *testing.T) {
 		f, p := start(t, "saved", "prepared", "excluding")
 		f.addProject(t, "gone")
-		if err := f.d.runOperation(t.Context(), f.mustOp(t)); !errors.Is(err, errRebuildOwner) {
-			t.Fatalf("got %v; want %v", err, errRebuildOwner)
-		}
-		if len(p.unmounted) != 0 || len(p.source) != 2 || f.mustUser(t).Gateway.GatewayID != f.from {
-			t.Fatalf("source changed: unmounted=%v agents=%v", p.unmounted, p.source)
-		}
+		p.refusedUnmount(t, f)
 	})
 }
 
@@ -309,6 +315,31 @@ func TestPostgresSharedMoveRefusesOversizedExport(t *testing.T) {
 	p := &sharedPairFake{source: append([]string{f.agent}, projectCoaches(f.slug, maxSharedAgents+1)...), jobs: []any{}, scratch: []any{}}
 	p.attach(t, f)
 	p.refused(t, f, "source gateway holds too many agents")
+}
+
+func TestPostgresSharedMoveRefusesChangedDepartureList(t *testing.T) {
+	for name, saved := range map[string][]string{
+		"missing":                           nil,
+		"unexported project":                {goneCoach, maxIDCoach},
+		"malformed project after valid one": {goneCoach, "octogee-resil-proj-invalid-project-coach"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAutoSharedFixture(t, "quiescing")
+			p := &sharedPairFake{source: []string{f.agent, goneCoach}, jobs: []any{}, scratch: []any{}}
+			p.attach(t, f)
+			f.advance(t, "saved", "prepared", "excluding")
+			op := f.mustOp(t)
+			if saved == nil {
+				delete(op.SourceRuntimeRecovery, "departedAgentIds")
+			} else {
+				op.SourceRuntimeRecovery["departedAgentIds"] = saved
+			}
+			if err := f.db.Journal.PatchOperation(t.Context(), op.ID, map[string]any{"sourceRuntimeRecovery": op.SourceRuntimeRecovery}, opFence(op)); err != nil {
+				t.Fatal(err)
+			}
+			p.refusedUnmount(t, f)
+		})
+	}
 }
 
 func TestPostgresSharedMoveRefusesRosterGrowthPastUnmountLimit(t *testing.T) {
@@ -379,6 +410,18 @@ func TestPostgresSharedMoveRefusesUnexplainedAgents(t *testing.T) {
 			projects: []string{"gone"},
 			reason:   "source gateway does not hold registered agent " + goneCoach,
 		},
+		"only a delimiter": {
+			source: []string{"octogee-resil-proj---coach"},
+			reason: "source gateway holds unknown agent",
+		},
+		"nested project discriminator": {
+			source: []string{"octogee-resil-proj-x-proj-y-coach"},
+			reason: "source gateway holds unknown agent",
+		},
+		"project ID over 16 characters": {
+			source: []string{"octogee-resil-proj-oldsite1234567890-coach"},
+			reason: "source gateway holds unknown agent",
+		},
 		"agent has no project name": {
 			source: []string{"octogee-resil-proj-coach"},
 			reason: "source gateway holds unknown agent octogee-resil-proj-coach",
@@ -431,15 +474,20 @@ func TestPostgresSharedMoveRefusesUnexplainedAgents(t *testing.T) {
 
 func TestProjectCoachIDs(t *testing.T) {
 	for id, want := range map[string]bool{
-		goneCoach:                        true,
-		"octogee-resil-proj-coach-coach": true,
-		"octogee-resil-coach":            false,
-		"octogee-resil-ops-coach":        false,
-		"octogee-resil-proj-coach":       false,
-		"octogee-resil-proj--coach":      false,
-		"octogee-resil-proj-gone":        false,
-		"octogee-other-proj-gone-coach":  false,
-		"octogee-resil-proj-../x-coach":  false,
+		goneCoach:                                    true,
+		"octogee-resil-proj-0-coach":                 true,
+		maxIDCoach:                                   true,
+		"octogee-resil-proj-a-b-coach":               false,
+		"octogee-resil-proj-Alpha-coach":             false,
+		"octogee-resil-proj-oldsite1234567890-coach": false,
+		"octogee-resil-proj-coach-coach":             true,
+		"octogee-resil-coach":                        false,
+		"octogee-resil-ops-coach":                    false,
+		"octogee-resil-proj-coach":                   false,
+		"octogee-resil-proj--coach":                  false,
+		"octogee-resil-proj-gone":                    false,
+		"octogee-other-proj-gone-coach":              false,
+		"octogee-resil-proj-../x-coach":              false,
 	} {
 		if got := isProjectCoach("resil", id); got != want {
 			t.Errorf("isProjectCoach(%q)=%v; want %v", id, got, want)

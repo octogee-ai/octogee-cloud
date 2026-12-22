@@ -218,7 +218,11 @@ func projectCoachID(slug, project string) string {
 
 func projectCoachPrefix(slug string) string { return "octogee-" + slug + "-proj-" }
 
+// Match the broker's project IDs. A workspace slug can contain hyphens,
+// so an owner prefix alone cannot establish a deleted project's identity.
+var departedProjectID = regexp.MustCompile(`^[a-z0-9]{1,16}$`)
+
 func isProjectCoach(slug, id string) bool {
 	project := strings.TrimSuffix(strings.TrimPrefix(id, projectCoachPrefix(slug)), "-coach")
-	return project != "" && id == projectCoachID(slug, project) && migration.AgentForSlug(id, slug)
+	return departedProjectID.MatchString(project) && id == projectCoachID(slug, project) && migration.AgentForSlug(id, slug)
 }
