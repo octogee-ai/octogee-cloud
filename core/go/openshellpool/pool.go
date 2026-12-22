@@ -1,6 +1,6 @@
 // Package openshellpool records Shared OpenShell workspace placement and cleanup.
 // It has no execution API. A trusted controller must serialize Apply calls,
-// supply the clock and persist the successful state before acting on a result.
+// supply the clock and persist ObservedAt even when a command is rejected.
 // The worker must independently reject stale generations and expired leases.
 package openshellpool
 
@@ -130,6 +130,7 @@ type Result struct {
 // Only leased placements participate in expiry sweeps.
 type State struct {
 	Revision    uint64               `json:"revision"`
+	ObservedAt  time.Time            `json:"observedAt,omitzero"`
 	UpdatedAt   time.Time            `json:"updatedAt,omitzero"`
 	TenantLimit Resources            `json:"tenantLimit"`
 	TenantUsed  map[string]Resources `json:"tenantUsed"`
@@ -140,12 +141,14 @@ type State struct {
 }
 
 // Apply processes an authenticated controller command at the supplied UTC time.
-// Rejected commands leave state unchanged. A successful replay keeps Revision.
+// Rejections and replays advance only the clock watermark. A rollback must
+// never revive a lease observed expired since the last successful mutation.
 func (s *State) Apply(c Command, now time.Time) (Result, error) {
 	now = now.UTC()
-	if now.IsZero() || now.Before(s.UpdatedAt) || now.Year() >= 9999 {
+	if now.IsZero() || now.Before(s.UpdatedAt) || now.Before(s.ObservedAt) || now.Year() >= 9999 {
 		return Result{}, ErrStale
 	}
+	s.ObservedAt = now
 	switch c.Op {
 	case "configure":
 		if !c.Resources.valid() {

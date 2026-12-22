@@ -28,6 +28,14 @@ func isolatedCLI(ctx context.Context, binary string, args []string) *exec.Cmd {
 	return cmd
 }
 
+// Pdeathsig follows the creating thread, not just the controller process.
+// Keep that thread alive and unavailable to other goroutines through Wait.
+func runCLI(cmd *exec.Cmd) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	return cmd.Run()
+}
+
 // The controller, integration fixtures and test binaries use the same
 // pre-exec path. No shell, caller-controlled environment or fallback.
 func init() {

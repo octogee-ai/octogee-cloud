@@ -8,3 +8,5 @@ import (
 )
 
 func isolatedCLI(context.Context, string, []string) *exec.Cmd { return nil }
+
+func runCLI(*exec.Cmd) error { return errCLI }
