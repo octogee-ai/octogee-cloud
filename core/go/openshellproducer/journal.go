@@ -32,6 +32,8 @@ var (
 	errInvalid      = errors.New("invalid TEST meter batch or journal identity")
 	errStorage      = errors.New("TEST meter journal unavailable or inconsistent")
 	ErrFull         = errors.New("TEST meter journal full")
+	// ErrRetryExpired requires reconciliation against the trusted source.
+	ErrRetryExpired = errors.New("TEST meter retry predates retained acknowledgments")
 )
 
 type cursor struct {
@@ -42,12 +44,35 @@ type cursor struct {
 
 func (c cursor) file() string { return fmt.Sprintf("batch-%019d", c.First) }
 
+// Preserve the original cursor fields at the top level. Old checkpoints
+// have no History, so only their latest acknowledgment can be proven.
+type acknowledgment struct {
+	cursor
+	History []batchDigest `json:"history,omitempty"`
+}
+
+type batchDigest struct {
+	First  int64
+	Digest [sha256.Size]byte
+}
+
+func (a acknowledgment) advance(c cursor) acknowledgment {
+	history := a.History
+	if len(history) == maxBatches-1 {
+		history = slices.Delete(history, 0, 1)
+	}
+	if a.Last > 0 {
+		history = append(history, batchDigest{a.First, a.Digest})
+	}
+	return acknowledgment{c, history}
+}
+
 type Journal struct {
 	mu       sync.Mutex
 	delivery chan struct{}
 	root     *os.Root
 	lock     *os.File
-	ack      cursor
+	ack      acknowledgment
 	pending  []cursor
 	failed   bool
 }
@@ -67,7 +92,7 @@ func Open(dir, workerID, bootID string) (*Journal, error) {
 		root.Close()
 		return nil, errStorage
 	}
-	j := &Journal{root: root, lock: lock, delivery: make(chan struct{}, 1), ack: cursor{Worker: workerID, Boot: bootID}}
+	j := &Journal{root: root, lock: lock, delivery: make(chan struct{}, 1), ack: acknowledgment{cursor: cursor{Worker: workerID, Boot: bootID}}}
 	st, err := lock.Stat()
 	if err != nil || st.Mode().Perm() != 0700 || syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil || j.recover() != nil {
 		j.Close()
@@ -132,9 +157,20 @@ func (j *Journal) recover() error {
 		return j.save(checkpoint, raw)
 	}
 	raw, err := j.load(checkpoint)
-	var ack cursor
+	var ack acknowledgment
 	if err != nil || json.Unmarshal(raw, &ack) != nil || ack.Worker != j.ack.Worker || ack.Boot != j.ack.Boot {
 		return errStorage
+	}
+	if len(ack.History) >= maxBatches {
+		return errStorage
+	}
+	first := ack.First
+	for i := len(ack.History) - 1; i >= 0; i-- {
+		prior := ack.History[i].First
+		if prior <= 0 || prior >= first || first-prior > 256 {
+			return errStorage
+		}
+		first = prior
 	}
 	j.ack = ack
 	slices.Sort(names)
@@ -165,7 +201,7 @@ func (j *Journal) recover() error {
 
 func (j *Journal) tail() cursor {
 	if len(j.pending) == 0 {
-		return j.ack
+		return j.ack.cursor
 	}
 	return j.pending[len(j.pending)-1]
 }
@@ -192,7 +228,7 @@ func (j *Journal) describe(events []usage.Event, body []byte) (cursor, error) {
 }
 
 // Append accepts one ordered batch. An exact retry of a pending batch or
-// the most recently acknowledged batch succeeds without an additional write.
+// one of the last 128 acknowledged batches needs no additional write.
 func (j *Journal) Append(events []usage.Event) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -215,7 +251,17 @@ func (j *Journal) Append(events []usage.Event) error {
 	if err != nil {
 		return err
 	}
-	if c == j.ack || slices.Contains(j.pending, c) {
+	if c.First < j.ack.First {
+		history := j.ack.History
+		if len(history) == 0 || c.Last < history[0].First {
+			return ErrRetryExpired
+		}
+		if !slices.Contains(history, batchDigest{c.First, c.Digest}) {
+			return errInvalid
+		}
+		return nil
+	}
+	if c == j.ack.cursor || slices.Contains(j.pending, c) {
 		return nil
 	}
 	if c.First != j.tail().Last+1 {
@@ -265,6 +311,11 @@ func (j *Journal) Flush(ctx context.Context, s *Sender) (int, error) {
 }
 
 func (j *Journal) flush(ctx context.Context, s *Sender, limit int, through int64) (int, error) {
+	// Bound this call before waiting. Other deliveries may advance the
+	// checkpoint while we wait, but appends cannot extend this snapshot.
+	j.mu.Lock()
+	through = min(through, j.tail().Last)
+	j.mu.Unlock()
 	select {
 	case j.delivery <- struct{}{}:
 		defer func() { <-j.delivery }()
@@ -306,12 +357,13 @@ func (j *Journal) flush(ctx context.Context, s *Sender, limit int, through int64
 		if err != nil {
 			return n, err
 		}
-		raw, _ := json.Marshal(c)
+		ack := j.ack.advance(c)
+		raw, _ := json.Marshal(ack)
 		if j.save(checkpoint, raw) != nil || j.root.Remove(c.file()) != nil || j.lock.Sync() != nil {
 			j.failed = true
 			return n, errStorage
 		}
-		j.ack = c
+		j.ack = ack
 		j.pending = j.pending[1:]
 		n += int(c.Last - c.First + 1)
 	}

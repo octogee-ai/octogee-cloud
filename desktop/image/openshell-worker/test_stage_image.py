@@ -1,0 +1,135 @@
+import os
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+from unittest import mock
+
+import stage_image
+
+
+class OfflineImage(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.root = self.base / "image root"
+        self.units = self.root / "etc/systemd/system"
+        self.wants = self.units / "multi-user.target.wants"
+        self.worker = self.root / "usr/lib/openshell-worker"
+        self.outside = self.base / "outside"
+        self.outside.mkdir()
+        (self.outside / "sentinel").write_text("untouched")
+        self.wants.mkdir(parents=True)
+        for directory in ("usr/lib/python3/dist-packages/cryptography", "usr/bin", "etc/ssh", "srv"):
+            (self.root / directory).mkdir(parents=True)
+        for name, value in (("debian_version", "13.1"), ("passwd", "root:x:0:0::/root:/bin/sh"), ("group", "root:x:0:")):
+            (self.root / "etc" / name).write_text(value + "\n")
+        python = self.root / "usr/bin/python3.13"
+        python.touch(mode=0o755)
+        (self.root / "usr/bin/python3").symlink_to(python.name)
+
+        # Only the Linux kernel mount inventory is simulated. All file
+        # creation, lookup and symlink operations use the host filesystem.
+        self.table = self.base / "mountinfo"
+        self.mount = str(self.root).replace(" ", r"\040")
+        self.record = f"55 1 8:1 / {self.mount} rw - ext4 /dev/disk rw\n"
+        self.table.write_text(self.record)
+        self.enterContext(mock.patch.object(stage_image, "MOUNTINFO", self.table))
+        self.mounted = self.enterContext(mock.patch.object(stage_image, "mount_id", return_value=55))
+
+    def reject(self):
+        before = set(self.root.rglob("*"))
+        with self.assertRaises((ValueError, OSError)):
+            stage_image.stage(self.root)
+        self.assertEqual(set(self.root.rglob("*")), before)
+        self.assertEqual([p.name for p in self.outside.iterdir()], ["sentinel"])
+        self.assertEqual((self.outside / "sentinel").read_text(), "untouched")
+
+    def test_stages_only_bootstrap_on_clean_image(self):
+        self.wants.rmdir()
+        stage_image.stage(self.root)
+        self.assertEqual([p.name for p in self.worker.iterdir()], ["worker.py"])
+        for path in (self.worker / "worker.py", self.units / "openshell-worker.service", self.units / "srv-openshell.mount"):
+            self.assertTrue(stat.S_ISREG(path.lstat().st_mode))
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+            self.assertGreater(path.stat().st_size, 0)
+        self.assertTrue((self.root / "srv/openshell").is_dir())
+        self.assertEqual(os.readlink(self.units / "ssh.service"), "/dev/null")
+        self.assertEqual(os.readlink(self.wants / "openshell-worker.service"), "../openshell-worker.service")
+        with self.assertRaises((ValueError, OSError)):
+            stage_image.stage(self.root)
+
+    def test_rejects_nested_and_aliased_mounts_before_writing(self):
+        for entry in (
+            "",
+            self.record.replace(" / ", " /subtree "),
+            self.record + f"56 55 8:1 /bind {self.mount}/etc/systemd rw - ext4 /dev/disk rw\n",
+            self.record + f"56 55 8:2 / {self.mount}/unrelated rw - ext4 /dev/other rw\n",
+            self.record + "56 1 8:1 / / rw - ext4 /dev/disk rw\n",
+        ):
+            with self.subTest(entry=entry):
+                self.table.write_text(entry)
+                self.reject()
+
+    def test_refuses_mount_changed_after_inventory(self):
+        # Simulate a bind appearing below an otherwise valid image.
+        target = self.wants.stat()
+        self.mounted.side_effect = lambda fd: 82 if os.path.samestat(os.fstat(fd), target) else 55
+        self.reject()
+
+    def test_refuses_existing_hard_link(self):
+        os.link(self.outside / "sentinel", self.units / "openshell-worker.service")
+        self.reject()
+
+    def test_rejects_absolute_and_escaping_parents_before_writing(self):
+        for path in (self.root / "srv", self.wants, self.units, self.root / "usr/lib", self.root / "etc"):
+            original = path.with_suffix(".original")
+            path.rename(original)
+            for target in (self.outside, os.path.relpath(self.outside, path.parent)):
+                with self.subTest(path=path, target=target):
+                    path.symlink_to(target)
+                    self.reject()
+                    path.unlink()
+            original.rename(path)
+
+    def test_rejects_preexisting_mask_and_output_links_before_writing(self):
+        for path in (
+            self.units / "openshell-worker.service", self.units / "srv-openshell.mount",
+            self.units / "ssh.service", self.units / "cloud-final.service",
+            self.wants / "openshell-worker.service", self.worker, self.root / "srv/openshell",
+        ):
+            for target in (self.outside, self.outside / "sentinel", self.outside / "missing"):
+                with self.subTest(path=path, target=target):
+                    path.symlink_to(target)
+                    self.reject()
+                    self.assertEqual(os.readlink(path), str(target))
+                    path.unlink()
+
+    def test_dangling_forbidden_content_and_existing_identity(self):
+        for name in ("usr/bin/docker", "usr/local/bin/openclaw", "usr/sbin/openshell-dev",
+                     "etc/octogee", "var/lib/octogee", "home/.leftover", "etc/ssh/ssh_host_rsa_key"):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.symlink_to("missing")
+                self.reject()
+                path.unlink()
+        for name in ("passwd", "group"):
+            with self.subTest(name=name):
+                path = self.root / "etc" / name
+                original = path.read_text()
+                path.write_text(original + "assigned:x:59243:\n")
+                self.reject()
+                path.write_text(original)
+
+    def test_rejects_redirected_base_checks(self):
+        for name in ("etc/debian_version", "etc/passwd", "usr/bin/python3", "usr/lib/python3/dist-packages/cryptography"):
+            with self.subTest(name=name):
+                path = self.root / name
+                moved = self.base / path.name
+                path.rename(moved)
+                path.symlink_to(moved)
+                self.reject()
+                path.unlink()
+                moved.rename(path)

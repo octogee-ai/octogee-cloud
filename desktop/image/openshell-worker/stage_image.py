@@ -1,0 +1,156 @@
+"""Stage only the non-serving TEST bootstrap on an isolated offline Linux mount."""
+
+from contextlib import ExitStack
+from fnmatch import fnmatchcase
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+
+MOUNTINFO = Path("/proc/self/mountinfo")
+UNITS = "etc/systemd/system"
+WANTS = UNITS + "/multi-user.target.wants"
+WORKER = "usr/lib/openshell-worker"
+MASKS = (
+    "ssh.service", "sshd.service", "ssh.socket", "sshd.socket", "serial-getty@.service",
+    "google-startup-scripts.service", "google-shutdown-scripts.service", "google-osconfig-agent.service",
+    "google-guest-agent.service", "google-guest-agent-manager.service",
+    "cloud-init.service", "cloud-init-main.service", "cloud-init-local.service", "cloud-config.service",
+    "cloud-final.service",
+)
+FILES = {
+    WORKER: ("worker.py",),
+    UNITS: ("srv-openshell.mount", "openshell-worker.service"),
+}
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("Unsafe or unexpected offline image content")
+
+
+def mount_id(fd):
+    # st_dev alone cannot distinguish bind mounts on the same filesystem.
+    for line in Path(f"/proc/self/fdinfo/{fd}").read_bytes().splitlines():
+        if line.startswith(b"mnt_id:"):
+            return int(line.split()[1])
+    raise ValueError("Missing Linux mount identity")
+
+
+def image_mount(root):
+    require(root.is_absolute() and root not in (Path("/"), Path("/usr"), Path("/var")))
+    require(root.resolve(strict=True) == root)
+    records = [line.split() for line in MOUNTINFO.read_bytes().splitlines()]
+    anchor = []
+    name = os.fsencode(root)
+    for record in records:
+        require(len(record) >= 10)
+        path = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), record[4])
+        require(not path.startswith(name + b"/"))
+        if path == name:
+            anchor.append(record)
+    require(len(anchor) == 1 and anchor[0][3] == b"/")
+    require(sum(row[2] == anchor[0][2] for row in records) == 1)
+    return int(anchor[0][0])
+
+
+def stage(root):
+    expected = image_mount(root)
+    with ExitStack() as handles:
+        # All image paths below are recipe constants. Pin every component
+        # and never follow an image link, including at the final write.
+        dirs = {}
+
+        def directory(path, create=False):
+            if path in dirs:
+                return dirs[path]
+            if path:
+                parent, _, name = path.rpartition("/")
+                base = directory(parent, create)
+                if base is None:
+                    return None
+            else:
+                base, name = None, root
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            try:
+                fd = os.open(name, flags, dir_fd=base)
+            except FileNotFoundError:
+                if not path:
+                    raise
+                if not create:
+                    return None
+                os.mkdir(name, 0o755, dir_fd=base)
+                fd = os.open(name, flags, dir_fd=base)
+            handles.callback(os.close, fd)
+            info = os.fstat(fd)
+            require(mount_id(fd) == expected and info.st_uid == os.geteuid() and not info.st_mode & 0o022)
+            dirs[path] = fd
+            return fd
+
+        def entries(path):
+            fd = directory(path)
+            return os.listdir(fd) if fd is not None else []
+
+        def check_file(path, name, executable=False):
+            base = directory(path)
+            require(base is not None)
+            info = os.stat(name, dir_fd=base, follow_symlinks=False)
+            require(stat.S_ISREG(info.st_mode))
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=base)
+            with os.fdopen(fd, "rb") as f:
+                require(mount_id(fd) == expected and stat.S_ISREG(os.fstat(fd).st_mode))
+                if executable:
+                    require(info.st_mode & 0o111)
+                else:
+                    return f.read()
+
+        require(re.match(rb"^13([.]|\n|$)", check_file("etc", "debian_version")))
+        for name in ("passwd", "group"):
+            require(not re.search(rb"^[^:\n]+:[^:\n]*:0*59243:", check_file("etc", name), re.M))
+        require(directory("usr/lib/python3/dist-packages/cryptography") is not None)
+        binaries = directory("usr/bin")
+        require(binaries is not None)
+        python = "python3"
+        if stat.S_ISLNK(os.stat(python, dir_fd=binaries, follow_symlinks=False).st_mode):
+            python = os.readlink(python, dir_fd=binaries)
+            require(python == "python3.13")
+        check_file("usr/bin", python, executable=True)
+
+        # Directory entries include dangling links. Validate every output
+        # parent and refuse pre-existing leaves before making any changes.
+        forbidden = ("docker", "dockerd", "containerd", "podman", "openshell*", "octo-*", "openclaw*")
+        for path in ("usr/bin", "usr/sbin", "usr/local/bin"):
+            require(not any(fnmatchcase(name, pattern) for name in entries(path) for pattern in forbidden))
+        for path in ("etc", "var/lib"):
+            require("octogee" not in entries(path))
+        require(not entries("home"))
+        require(not any(name.startswith("ssh_host_") for name in entries("etc/ssh")))
+        require("openshell-worker" not in entries("usr/lib"))
+        require(not entries("srv/openshell"))
+        require(set(entries(UNITS)).isdisjoint(MASKS + FILES[UNITS]))
+        require("openshell-worker.service" not in entries(WANTS))
+
+        for path in (WORKER, "srv/openshell", WANTS):
+            directory(path, create=True)
+        for path, names in FILES.items():
+            for name in names:
+                data = Path(__file__).with_name(name).read_bytes()
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                fd = os.open(name, flags, 0o644, dir_fd=dirs[path])
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+        for unit in MASKS:
+            os.symlink("/dev/null", unit, dir_fd=dirs[UNITS])
+        os.symlink("../openshell-worker.service", "openshell-worker.service", dir_fd=dirs[WANTS])
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or os.geteuid() != 0:
+        sys.exit("Expected a root-owned offline image mount.")
+    try:
+        stage(Path(sys.argv[1]))
+    except (ValueError, OSError) as error:
+        sys.exit(f"Image staging refused: {error}")
+    print("Staged TEST bootstrap only. Runtime unqualified. Do not promote.")

@@ -47,7 +47,7 @@ venv/bin/python -I -m pip install --only-binary=:all: --disable-pip-version-chec
   grpcio-tools==1.86.1 grpcio==1.86.1 protobuf==7.37.1 cryptography==51.0.1
 venv/bin/python -I -m grpc_tools.protoc -I. --python_out=proto --grpc_python_out=proto ./*.proto
 export PYTHONPATH="$work/proto:$src"
-venv/bin/python -B -m unittest test_workspace_driver test_workspace_runtime
+venv/bin/python -B -m unittest test_workspace_driver test_workspace_runtime test_qualification
 (cd "$repo/core/go" && go build -mod=readonly -o "$work/cycle" "$src/cycle.go")
 unset PGSERVICE PGHOSTADDR PGOPTIONS PGDATABASE PGUSER
 export PGHOST="$work/socket" PGPORT=54830

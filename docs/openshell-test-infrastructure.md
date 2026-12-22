@@ -47,6 +47,12 @@ workers = {
 5. Verify that bootstrap checks the worker ID, realm, workspace-only mode, state identity on `/dev/disk/by-id/google-openshell-state`, credential version, trust roots and IP SAN before listening. Missing identity, wrong disk, wrong realm or missing secrets must prevent startup. Require bounded IAM retries and restricted VIP resolution in the image. Bind TCP 17670 only to the reserved IP with mTLS. Independently verify the permanent memberless marker and admin identity. Keep the marker ID as a trusted external input. Test reboot, state persistence and rotation. Changing a metadata pointer alone does not prove a reload.
 6. For that same map entry set `provision = true` and `expected_address` to the reserved IP string. Review the VM, identity, disks and firewall changes before activation. The worker admits the pod range, so mTLS remains essential. Verify the endpoint, marker and negative access tests after boot and before admitting any placements.
 
+## Worker image upgrades
+
+Every change of image name or numeric image ID requires a new worker ID and a new realm. Terraform protects the original identity, VM and disks from replacement. Leave the old entry in the map. Plan one spare slot within the four-worker limit. If all four are occupied, drain, verify and decommission one under a separate approved plan before adding its replacement.
+
+Stage a new address and disk, initialize the disk and issue new credentials and a sentinel for the replacement. Review a plan with only the expected additions and firewall membership updates. Stop on any proposed deletion or identity replacement. Qualify the replacement before moving admissions. Drain the prior worker and reconcile every historical placement, disputed observation and retained resource. Retire the prior identity after independent proof and keep its protected records and disk until retention and erasure requirements are satisfied. Never transfer the state disk or client identity to another realm.
+
 ## Controller setup
 
 Have the database administrator verify the TEST instance and connect with psql to the new `openshell_pool_test` database. Run [bootstrap.sql](../terraform/openshell-test/bootstrap.sql) once, then use `\password openshell_pool_app` interactively. It grants CONNECT and CREATE for the service's schema initialization. Review inherited PUBLIC permissions on other databases in the shared instance. Cloud SQL Client IAM allows proxy connection and does not replace SQL authentication. Do not grant the application a Cloud SQL administrative role.

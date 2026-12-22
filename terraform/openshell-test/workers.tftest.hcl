@@ -210,3 +210,50 @@ run "incomplete_activation_after_reservation" {
     error_message = "A reserved address with no created worker must stay out of Helm discovery."
   }
 }
+
+run "stage_replacement_without_changing_active_identity" {
+  command = plan
+  variables {
+    workers = {
+      alpha = {
+        provision           = true
+        expected_address    = "10.128.0.44"
+        realm               = "test-alpha"
+        image_name          = "octogee-openshell-worker-abc123"
+        image_id            = "1234567890123456789"
+        bootstrap_secret_id = "openshell-test-alpha-bootstrap"
+        bootstrap_version   = 7
+      }
+      beta = {
+        realm               = "test-beta"
+        image_name          = "octogee-openshell-worker-def456"
+        image_id            = "2234567890123456789"
+        bootstrap_secret_id = "openshell-test-beta-bootstrap"
+        bootstrap_version   = 1
+      }
+    }
+  }
+  override_data {
+    target = data.google_compute_image.worker["beta"]
+    values = {
+      image_id = "2234567890123456789"
+      labels   = { role = "openshell-worker", environment = "test", openshell = "0-1-12", mode = "workspace-only" }
+    }
+  }
+  override_resource {
+    target          = google_compute_address.worker["beta"]
+    override_during = plan
+    values          = { address = "10.128.0.45" }
+  }
+  assert {
+    condition = (
+      length(output.helm_values.workers) == 1 &&
+      output.helm_values.workers.alpha.address == "10.128.0.44" &&
+      output.worker_addresses.beta == "10.128.0.45" &&
+      google_compute_disk.state["beta"].name != google_compute_disk.state["alpha"].name &&
+      !contains(keys(google_compute_instance.worker), "beta") &&
+      !contains(keys(google_secret_manager_secret_iam_member.bootstrap), "beta")
+    )
+    error_message = "The replacement must have its own disk and address while only the current worker is active."
+  }
+}

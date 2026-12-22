@@ -1,10 +1,17 @@
 """Run the actual controller and pinned CLI through a loopback mTLS worker."""
 
+from contextlib import closing, contextmanager, suppress
+import errno
 import json
+import os
 from pathlib import Path
 import shutil
+import signal
+import socket
+import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
 
 import grpc
@@ -15,10 +22,79 @@ import workspace_runtime as worker
 from workspace_runtime import api
 
 ADDRESS = "127.0.0.1:36547"
+GUARD = ("127.0.0.1", 36545)
+
+
+@contextmanager
+def proof_guard():
+    # Never raise from a signal handler during Popen, cleanup registration
+    # or reaping. Exit at safe points and keep the guard through shutdown.
+    interrupted = None
+
+    def stop(signum, frame):
+        nonlocal interrupted
+        interrupted = signum
+
+    def check():
+        if interrupted is not None:
+            raise SystemExit(128 + interrupted)
+
+    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        # Serialize both gateway stages, including the restart gap. No listen,
+        # address reuse, filesystem race or persistent lock after owner exit.
+        with socket.socket() as guard:
+            deadline = time.monotonic() + 300
+            while True:
+                check()
+                try:
+                    guard.bind(GUARD)
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.1)
+            yield check
+            check()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def run_controller(root, stage, check):
+    check()
+    proc = subprocess.Popen([root / "cycle", stage], start_new_session=True)
+    try:
+        deadline = time.monotonic() + 90
+        while proc.poll() is None:
+            check()
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(proc.args, 90)
+            time.sleep(0.1)
+        if proc.returncode:
+            raise subprocess.CalledProcessError(proc.returncode, proc.args)
+    finally:
+        if proc.returncode is None:
+            # The unreaped controller owns this private group, including any
+            # in-flight CLI. Stop them before closing the gateway and state.
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+
+
+def records(database):
+    worker.verify_inventory(database)
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        return db.execute("SELECT * FROM objects ORDER BY id").fetchall()
 
 
 class Qualification(unittest.TestCase):
     def test_lifecycle(self):
+        with proof_guard() as check:
+            self.lifecycle(check)
+
+    def lifecycle(self, check):
         root = Path.cwd()
         binary = root / "openshell-gateway"
         state = root / "state"
@@ -26,9 +102,13 @@ class Qualification(unittest.TestCase):
         server = root / "server"
         client = root / "client"
         for folder in (server, client):
+            check()
             subprocess.run(
                 [binary, "generate-certs", "--output-dir", folder, "--server-san", "127.0.0.1"],
-                check=True, timeout=15, env={"HOME": str(root)}, stdout=subprocess.DEVNULL,
+                check=True,
+                timeout=15,
+                env={"HOME": str(root)},
+                stdout=subprocess.DEVNULL,
             )
         xdg = root / "xdg/openshell/gateways/openshell/mtls"
         shutil.copytree(client / "client", xdg)
@@ -41,13 +121,16 @@ class Qualification(unittest.TestCase):
             controllerSHA256=leaf.fingerprint(hashes.SHA256()).hex(),
         )
         creds = grpc.ssl_channel_credentials(
-            (xdg / "ca.crt").read_bytes(), (xdg / "tls.key").read_bytes(),
+            (xdg / "ca.crt").read_bytes(),
+            (xdg / "tls.key").read_bytes(),
             (xdg / "tls.crt").read_bytes(),
         )
         for stage in ("keep", "release"):
+            check()
             with tempfile.TemporaryDirectory(dir=root) as private, worker.gateway(
                 binary, Path(private), state, "alpha"
             ) as (channel, proc):
+                check()
                 if stage == "keep":
                     # Provision the memberless sentinel once via private bootstrap.
                     create = channel.unary_unary(
@@ -58,6 +141,7 @@ class Qualification(unittest.TestCase):
                         api.CreateWorkspaceRequest(name="inventory-marker").SerializeToString(), timeout=5
                     ).workspace.metadata.id
                     self.assertTrue(marker)
+                    baseline = records(state / "gateway.db")
                     (root / "marker").write_text(json.dumps({"id": marker}))
                     wrong = bundle | {"controllerSHA256": "0" * 64}
                     listener = worker.expose(ADDRESS, wrong, channel, state / "gateway.db")
@@ -69,11 +153,11 @@ class Qualification(unittest.TestCase):
                 try:
                     self.denied(creds, "CreateSandbox", grpc.StatusCode.UNIMPLEMENTED)
                     self.denied(creds, "CreateWorkspace", grpc.StatusCode.PERMISSION_DENIED)
-                    subprocess.run([root / "cycle", stage], timeout=90, check=True)
+                    run_controller(root, stage, check)
                     self.assertIsNone(proc.poll())
                 finally:
                     listener.stop(0).wait()
-        worker.verify_inventory(state / "gateway.db")
+        self.assertTrue(records(state / "gateway.db") == baseline, "persisted workspace inventory diverged")
 
     def denied(self, creds, method, code):
         with grpc.secure_channel(ADDRESS, creds) as channel:

@@ -1,6 +1,8 @@
 import base64
 import datetime as dt
 import errno
+import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -168,6 +170,32 @@ class Worker(unittest.TestCase):
             metadata.assert_not_called()
             start.assert_not_called()
 
+    def test_truncated_response_retries_before_parsing(self):
+        def response(raw):
+            sock = mock.Mock()
+            sock.makefile.return_value = io.BytesIO(
+                b"HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\n" + raw
+            )
+            reply = http.client.HTTPResponse(sock)
+            reply.begin()
+            self.addCleanup(reply.close)
+            return reply
+
+        for incomplete in (
+            b"Content-Length: 6\r\n\r\nshort",
+            b"Transfer-Encoding: chunked\r\n\r\n6\r\nshort",
+        ):
+            with self.subTest(incomplete=incomplete), mock.patch("worker.time.sleep") as wait:
+                conn = mock.Mock()
+                conn.getresponse.side_effect = [
+                    response(incomplete),
+                    response(b"Content-Length: 6\r\n\r\nintact"),
+                ]
+                value = worker.retry(lambda _: worker.request(conn, "/", {}, gce=True))
+                self.assertEqual(value, "intact")
+                wait.assert_called_once_with(1)
+                self.assertEqual(conn.close.call_count, 2)
+
     def test_retry_budget_exhausted(self):
         vm = worker.metadata(self.metadata.__getitem__)
         with mock.patch("worker.gce", side_effect=ConnectionError()) as gce, mock.patch(
@@ -186,6 +214,7 @@ class Worker(unittest.TestCase):
             payload=dict(data=base64.b64encode(json.dumps(self.bundle).encode()).decode()),
         )
         success = mock.Mock(status=200)
+        success.getheader.return_value = None
         success.read.return_value = json.dumps(reply).encode()
         with mock.patch("worker.gce", return_value=token), mock.patch(
             "worker.socket.create_connection"

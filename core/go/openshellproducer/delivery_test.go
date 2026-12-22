@@ -195,13 +195,27 @@ func TestForwardRecoversSpaceWithoutLosingNewBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+
 	// Sequence 129 must already be durable despite the interrupted second POST.
 	if err := j.Append([]usage.Event{observation(130)}); !errors.Is(err, ErrFull) {
 		t.Fatal("new batch was lost", err)
 	}
 	if n, err := j.Forward(t.Context(), sender, next); n != 128 || err != nil || attempts.Load() != 130 {
 		t.Fatal(n, err, attempts.Load())
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if err := reopened.Append([]usage.Event{observation(1)}); !errors.Is(err, ErrRetryExpired) {
+		t.Fatal("missing history boundary", err)
+	}
+	if err := reopened.Append([]usage.Event{observation(2)}); err != nil {
+		t.Fatal("lost oldest retained batch", err)
 	}
 }
 
@@ -266,5 +280,174 @@ func TestForwardStopsAtRequestedCheckpoint(t *testing.T) {
 	}
 	if n, err := j.Forward(ctx, sender, third); err != nil || n != 1 || attempts.Load() != 5 {
 		t.Fatal("failed to retry undelivered batch", n, err, attempts.Load())
+	}
+}
+
+// The delivery select evaluates Done even if its slot is occupied.
+type waitingContext struct {
+	context.Context
+	entered chan struct{}
+}
+
+func (c waitingContext) Done() <-chan struct{} {
+	select {
+	case c.entered <- struct{}{}:
+	default:
+	}
+	return c.Context.Done()
+}
+
+func TestFlushSnapshotPrecedesDeliveryWait(t *testing.T) {
+	hold := make(chan struct{})
+	started := make(chan struct{})
+	var requests atomic.Int64
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			close(started)
+			<-hold
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	defer func() {
+		select {
+		case <-hold:
+		default:
+			close(hold)
+		}
+	}()
+	j, err := Open(privateDir(t), "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	first := make(chan error, 1)
+	go func() { _, err := j.Forward(ctx, sender, []usage.Event{observation(1)}); first <- err }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("no active delivery")
+	}
+	if err := j.Append([]usage.Event{observation(2)}); err != nil {
+		t.Fatal(err)
+	}
+	waiting := waitingContext{ctx, make(chan struct{}, 1)}
+	count := make(chan int, 1)
+	go func() {
+		n, err := j.Flush(waiting, sender)
+		if err != nil {
+			t.Error(err)
+		}
+		count <- n
+	}()
+	select {
+	case <-waiting.entered:
+	case <-ctx.Done():
+		t.Fatal("no waiting flush")
+	}
+	if err := j.Append([]usage.Event{observation(3)}); err != nil {
+		t.Fatal(err)
+	}
+	close(hold)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if n := <-count; n != 1 || requests.Load() != 2 {
+		t.Fatal("waiting flush included a concurrent append", n, requests.Load())
+	}
+	if n, err := j.Flush(ctx, sender); n != 1 || err != nil || requests.Load() != 3 {
+		t.Fatal("next flush lost concurrent append", n, err)
+	}
+}
+
+func TestForwardTimeoutRetryAfterLaterDrain(t *testing.T) {
+	var requests atomic.Int64
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	dir := privateDir(t)
+	j, err := Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := []usage.Event{observation(1), observation(2)}
+	second := []usage.Event{observation(3)}
+	j.delivery <- struct{}{}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if n, err := j.Forward(ctx, sender, first); !errors.Is(err, context.DeadlineExceeded) || n != 0 {
+		t.Fatal(n, err)
+	}
+	<-j.delivery
+	if n, err := j.Forward(t.Context(), sender, second); err != nil || n != 3 {
+		t.Fatal(n, err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j, err = Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if n, err := j.Forward(t.Context(), sender, first); n != 0 || err != nil || requests.Load() != 2 {
+		t.Fatal("retry lost its durable acknowledgment", n, err, requests.Load())
+	}
+	if err := j.Append(first[:1]); !errors.Is(err, errInvalid) {
+		t.Fatal("accepted changed boundary", err)
+	}
+	first[0].AttemptID = "changed"
+	if err := j.Append(first); !errors.Is(err, errInvalid) {
+		t.Fatal("accepted changed observations", err)
+	}
+}
+
+func TestSingleAckCheckpointMigration(t *testing.T) {
+	dir := privateDir(t)
+	j, err := Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	latest := []usage.Event{observation(2)}
+	body, err := json.Marshal(latest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := j.describe(latest, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.save(checkpoint, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+	for i := range 2 {
+		reopened, err := Open(dir, "node", "boot")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reopened.Append([]usage.Event{observation(1)}); !errors.Is(err, ErrRetryExpired) {
+			t.Fatal("assumed unknown delivery", err)
+		}
+		if err := reopened.Append(latest); err != nil {
+			t.Fatal("lost legacy acknowledgment", err)
+		}
+		if i == 0 {
+			if n, err := reopened.Forward(t.Context(), sender, []usage.Event{observation(3)}); err != nil || n != 1 {
+				t.Fatal("checkpoint upgrade", n, err)
+			}
+		}
+		if err := reopened.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

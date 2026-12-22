@@ -176,7 +176,16 @@ def request(conn, path, headers, gce=False):
         if response.status in (403, 408, 429) or response.status >= 500:
             raise ConnectionError("temporarily unavailable")
         require(response.status == 200 and (not gce or response.getheader("Metadata-Flavor") == "Google"))
-        data = response.read(131073)
+        length = response.getheader("Content-Length")
+        if length is not None:
+            require(re.fullmatch(r"[0-9]{1,6}", length) and 0 < int(length) <= 131072)
+            require(response.getheader("Transfer-Encoding") is None)
+        try:
+            data = response.read(131073)
+        except http.client.IncompleteRead:
+            raise ConnectionError("incomplete response") from None
+        if length is not None and len(data) < int(length):
+            raise ConnectionError("incomplete response")
         require(0 < len(data) <= 131072)
         return data.decode()
     finally:
