@@ -19,6 +19,9 @@ import (
 
 const maxModelRefLength = 128
 
+// Match Fleet's upper bound for clock skew. Never relax the wake boundary.
+const maxChannelClockSkewMs = 15_000
+
 var validModelRefRe = regexp.MustCompile(`(?i)^[a-z0-9][a-z0-9._:-]*(/[a-z0-9][a-z0-9._:-]*){1,2}$`)
 var reasoningEffortRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 var channelSessionRouteRe = regexp.MustCompile(`^agent:([^:]+):mattermost:(group|channel):([a-z0-9]{26})$`)
@@ -184,16 +187,17 @@ func channelAgentReadyAt(scope ChannelReadinessScope, snap ReadinessSnapshot, no
 		}
 		lifecycle, hasLC := acc["lifecycle"]
 		if scope.VMStartedAt > 0 {
-			// WebSocket open precedes authentication. A deferred thaw can retain
-			// the pre-park status indefinitely, so elapsed time is never proof.
+			// Mattermost opens with lifecycle "starting" and can retain the
+			// previous connection time. The auth ACK sets "ready" and a new
+			// timestamp together. Require both on a VM, even after a long thaw.
 			connectedAt := unixMillis(acc["lastConnectedAt"])
-			if connectedAt < scope.VMStartedAt || connectedAt > now || !hasLC {
+			if lifecycle != "ready" || connectedAt < scope.VMStartedAt || connectedAt > now+maxChannelClockSkewMs {
 				continue
 			}
+		} else if hasLC && lifecycle != "ready" {
+			continue
 		}
-		if !hasLC || lifecycle == "ready" {
-			return true
-		}
+		return true
 	}
 	return false
 }

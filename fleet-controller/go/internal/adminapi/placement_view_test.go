@@ -39,6 +39,11 @@ func TestResumedBuilderReadiness(t *testing.T) {
 		start, heartbeat  any
 	}{
 		{"still suspended", "SUSPENDED", "booting", now - 300000, now - 77000},
+		{"power not yet observed", "", "booting", now - 14000, now - 1000},
+		{"guest provisioning", "PROVISIONING", "booting", now - 14000, now - 1000},
+		{"guest staging", "STAGING", "booting", now - 14000, now - 1000},
+		{"guest repairing", "REPAIRING", "booting", now - 14000, now - 1000},
+		{"running at wake boundary", "RUNNING", "ready", now - 14000, now - 14000},
 		{"heartbeat predates resume", "RUNNING", "booting", now - 14000, now - 77000},
 		{"missing heartbeat time", "RUNNING", "booting", now - 14000, nil},
 		{"missing boot time", "RUNNING", "booting", nil, now - 1000},
@@ -47,8 +52,11 @@ func TestResumedBuilderReadiness(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rt := platformstate.FleetRegistryRecord{GatewayID: root.GatewayID, Runtime: new("gce-vm"),
-				VM: placementRow{"status": tc.power, "startedAt": tc.start}, VMInstance: placementRow{"replicas": 1},
+				VM: placementRow{"startedAt": tc.start}, VMInstance: placementRow{"replicas": 1},
 				Heartbeat: placementRow{"status": "ready", "startedAt": now - 600000, "lastHeartbeatAt": tc.heartbeat, "mountedCustomers": []any{"alex"}}}
+			if tc.power != "" {
+				rt.VM["status"] = tc.power
+			}
 			summary := placementRow{}
 			enrichGatewaySummary(summary, root, rt, nil, nil, now)
 			snapshot := placementSnapshot{roots: []platformstate.GatewayRoot{root}, runtimes: []platformstate.FleetRegistryRecord{rt}, now: time.UnixMilli(now)}

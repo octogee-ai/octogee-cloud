@@ -493,7 +493,10 @@ func TestChannelReadinessAfterResume(t *testing.T) {
 		{json.Number("119999"), 720000, false},
 		{nil, 720000, false},
 		{120000.5, 720000, false},
-		{json.Number("720001"), 720000, false},
+		{json.Number("720001"), 720000, true},
+		{json.Number("735000"), 720000, true},
+		{json.Number("735001"), 720000, false},
+		{json.Number("119999"), 120001, false},
 		{json.Number("120001"), 720000, true},
 	} {
 		account["lastConnectedAt"] = tt.connected
@@ -510,6 +513,12 @@ func TestChannelReadinessAfterResume(t *testing.T) {
 	delete(account, "lifecycle")
 	if ChannelAgentReady(scope, snap) {
 		t.Error("VM connector without authenticated lifecycle reported ready")
+	}
+	// A gateway without a VM wake boundary still supports legacy snapshots.
+	nonVM := scope
+	nonVM.VMStartedAt = 0
+	if !ChannelAgentReady(nonVM, snap) {
+		t.Fatal("legacy non-VM snapshot lost readiness")
 	}
 	account["lifecycle"] = "ready"
 	channels["partial"] = true

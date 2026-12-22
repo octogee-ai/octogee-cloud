@@ -15,6 +15,8 @@ const placementRecentOperations = 200
 
 // A short park can leave the old "ready" sample inside the heartbeat TTL.
 // GCE updates startedAt on resume even when OpenClaw keeps the same process.
+// Match the channel readiness broker: require an observed RUNNING state.
+// A missing or transitional power state cannot confirm this wake.
 func waitingForVMHeartbeat(rt *platformstate.FleetRegistryRecord) bool {
 	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Heartbeat["status"] != "ready" {
 		return false
