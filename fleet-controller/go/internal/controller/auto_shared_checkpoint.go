@@ -179,28 +179,47 @@ func (r *rebuildRun) autoSourceReceipts(ctx context.Context, tx *platformstate.S
 	if registered+len(departed) > maxSharedAgents {
 		return nil, rebuildAck("source gateway holds too many agents")
 	}
-	jobs, _ := snap["jobs"].([]any)
+	jobs, ok := snap["jobs"].([]any)
+	if !ok {
+		return nil, rebuildAck("schedule export has no job list")
+	}
+	owners := map[string]bool{}
+	for _, v := range jobs {
+		job, _ := v.(map[string]any)
+		owner := textField(job, "agentId")
+		if owner == "" {
+			return nil, rebuildAck("schedule export has a job without an agent")
+		}
+		owners[owner] = true
+	}
 	for _, id := range departed {
-		project, coach := strings.CutSuffix(strings.TrimPrefix(id, "octogee-"+r.slug+"-proj-"), "-coach")
-		if !migration.AgentForSlug(id, r.slug) || !coach || project == "" {
+		if !isProjectCoach(r.slug, id) {
 			return nil, rebuildAck("source gateway holds unknown agent " + id)
 		}
 		if existing[id] {
 			return nil, rebuildAck("agent " + id + " of an existing project is not registered")
 		}
-		if slices.ContainsFunc(jobs, func(v any) bool {
-			job, _ := v.(map[string]any)
-			return job["agentId"] == id
-		}) {
+		if owners[id] {
 			return nil, rebuildAck("agent " + id + " of a deleted project still has scheduled jobs")
 		}
 	}
-	if retained, _ := snap["retainedJobIds"].([]any); len(retained) > 0 {
+	retained, ok := snap["retainedJobIds"].([]any)
+	if !ok {
+		return nil, rebuildAck("schedule export does not say which jobs cannot move")
+	}
+	if len(retained) > 0 {
 		return nil, rebuildAck("scheduled jobs that cannot move may belong to deleted project agents " + strings.Join(departed, ", "))
 	}
 	return departed, nil
 }
 
 func projectCoachID(slug, project string) string {
-	return "octogee-" + slug + "-proj-" + project + "-coach"
+	return projectCoachPrefix(slug) + project + "-coach"
+}
+
+func projectCoachPrefix(slug string) string { return "octogee-" + slug + "-proj-" }
+
+func isProjectCoach(slug, id string) bool {
+	project := strings.TrimSuffix(strings.TrimPrefix(id, projectCoachPrefix(slug)), "-coach")
+	return project != "" && id == projectCoachID(slug, project) && migration.AgentForSlug(id, slug)
 }

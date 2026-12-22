@@ -50,7 +50,7 @@ func TestSharedErasure(t *testing.T) {
 	const coach = "octogee-alice-coach"
 	const project = "octogee-alice-proj-harbor-coach"
 	const neighbor = "octogee-bob-coach"
-	for _, mode := range []string{"durable", "busy", "regular", "retained", "wrong-pod", "isolated", "foreign", "duplicate", "missing", "bad-flag", "symlink", "partial", "remounted", "sidecar", "changed-coverage", "changed-config", "wrong-gateway"} {
+	for _, mode := range []string{"durable", "busy", "regular", "retained", "wrong-pod", "isolated", "foreign", "duplicate", "missing", "bad-flag", "symlink", "partial", "remounted", "sidecar", "changed-coverage", "changed-config", "wrong-gateway", "configured project"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			file := func(path string) {
@@ -91,6 +91,9 @@ func TestSharedErasure(t *testing.T) {
 			}
 			want := 400
 			switch mode {
+			case "configured project":
+				rpc.live[project] = true
+				want = 200
 			case "busy":
 				m.setReceiving("alice", &rsyncImportSession{})
 				want = 409

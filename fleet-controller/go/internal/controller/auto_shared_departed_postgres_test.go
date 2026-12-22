@@ -20,8 +20,8 @@ import (
 type sharedPairFake struct {
 	source, target []string
 	jobs, scratch  []any
-	retained       []string
 	unmounted      [][]string
+	editExport     func(snapshot map[string]any)
 
 	loseUnmountReply bool
 }
@@ -54,9 +54,9 @@ func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
 			}
 			out["operationId"], out["phase"], out["drained"], out["agentIds"] = b["migrationId"], b["phase"], true, agents
 			if b["phase"] == "export" {
-				snapshot := map[string]any{"version": 1, "agentIds": agents, "operationId": f.migID, "jobs": p.jobs, "scratch": p.scratch}
-				if p.retained != nil {
-					snapshot["retainedJobIds"] = p.retained
+				snapshot := map[string]any{"version": 1, "agentIds": agents, "operationId": f.migID, "jobs": p.jobs, "scratch": p.scratch, "retainedJobIds": []string{}}
+				if p.editExport != nil {
+					p.editExport(snapshot)
 				}
 				out["snapshot"] = snapshot
 			}
@@ -74,11 +74,15 @@ func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
 					out = map[string]any{"error": "unmount failed"}
 				}
 			}
-			if status == http.StatusOK {
-				var removed []string
-				for _, id := range ids {
-					removed = append(removed, id.(string))
+			var removed []string
+			for _, id := range ids {
+				if slices.Contains(removed, id.(string)) {
+					status = http.StatusBadRequest
+					out = map[string]any{"error": "invalid Shared user erasure coverage or pod identity"}
 				}
+				removed = append(removed, id.(string))
+			}
+			if status == http.StatusOK {
 				p.unmounted = append(p.unmounted, removed)
 				p.source = nil
 				if p.loseUnmountReply {
@@ -211,19 +215,34 @@ func (p *sharedPairFake) refused(t *testing.T, f *autoSharedFixture, reason stri
 }
 
 func TestPostgresSharedMoveRefusesRecreatedProject(t *testing.T) {
-	f := newAutoSharedFixture(t, "quiescing")
-	p := &sharedPairFake{source: []string{f.agent, goneCoach}, jobs: []any{}, scratch: []any{}}
-	p.attach(t, f)
-	for _, phase := range []string{"saved", "prepared"} {
-		if err := f.d.durableRebuildStep(t.Context(), f.mustOp(t)); err != nil {
-			t.Fatal(err)
+	start := func(t *testing.T, phases ...string) (*autoSharedFixture, *sharedPairFake) {
+		f := newAutoSharedFixture(t, "quiescing")
+		p := &sharedPairFake{source: []string{f.agent, goneCoach}, jobs: []any{}, scratch: []any{}}
+		p.attach(t, f)
+		for _, phase := range phases {
+			if err := f.d.durableRebuildStep(t.Context(), f.mustOp(t)); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.mustOp(t).Output["phase"]; got != phase {
+				t.Fatalf("phase=%v; want %s", got, phase)
+			}
 		}
-		if got := f.mustOp(t).Output["phase"]; got != phase {
-			t.Fatalf("phase=%v; want %s", got, phase)
-		}
+		f.addProject(t, "gone")
+		return f, p
 	}
-	f.addProject(t, "gone")
-	p.refused(t, f, "deleted project agent "+goneCoach+" is registered again")
+	t.Run("before exclusion starts", func(t *testing.T) {
+		f, p := start(t, "saved", "prepared")
+		p.refused(t, f, "deleted project agent "+goneCoach+" is registered again")
+	})
+	t.Run("after exclusion starts", func(t *testing.T) {
+		f, p := start(t, "saved", "prepared", "excluding")
+		if err := f.d.runOperation(t.Context(), f.mustOp(t)); !errors.Is(err, errRebuildOwner) {
+			t.Fatalf("got %v; want %v", err, errRebuildOwner)
+		}
+		if len(p.unmounted) != 0 || len(p.source) != 2 || f.mustUser(t).Gateway.GatewayID != f.from {
+			t.Fatalf("source changed: unmounted=%v agents=%v", p.unmounted, p.source)
+		}
+	})
 }
 
 func TestPostgresSharedMoveCountsArchivedAgentsInUnmountLimit(t *testing.T) {
@@ -252,9 +271,8 @@ func TestPostgresSharedMoveRefusesUnexplainedAgents(t *testing.T) {
 	for name, tc := range map[string]struct {
 		projects, source []string
 		jobs             []any
-		retained         []string
 		dropStore        bool
-		omitJobs         bool
+		editExport       func(snapshot map[string]any)
 		reason           string
 	}{
 		"deleted project still has a job": {
@@ -263,9 +281,9 @@ func TestPostgresSharedMoveRefusesUnexplainedAgents(t *testing.T) {
 			reason: "agent " + goneCoach + " of a deleted project still has scheduled jobs",
 		},
 		"job without a known owner": {
-			source:   []string{goneCoach},
-			retained: []string{"job-2"},
-			reason:   "scheduled jobs that cannot move may belong to deleted project agents " + goneCoach,
+			source:     []string{goneCoach},
+			editExport: func(s map[string]any) { s["retainedJobIds"] = []string{"job-2"} },
+			reason:     "scheduled jobs that cannot move may belong to deleted project agents " + goneCoach,
 		},
 		"project exists but its agent is not registered": {
 			projects:  []string{"gone"},
@@ -284,12 +302,22 @@ func TestPostgresSharedMoveRefusesUnexplainedAgents(t *testing.T) {
 		"job names no agent": {
 			source: []string{goneCoach},
 			jobs:   []any{map[string]any{"id": "job-1", "name": "weekly report"}},
-			reason: errRebuildApproval.Error(),
+			reason: "schedule export has a job without an agent",
 		},
 		"export has no job list": {
-			source:   []string{goneCoach},
-			omitJobs: true,
-			reason:   errRebuildApproval.Error(),
+			source:     []string{goneCoach},
+			editExport: func(s map[string]any) { delete(s, "jobs") },
+			reason:     "schedule export has no job list",
+		},
+		"export omits the jobs that cannot move": {
+			source:     []string{goneCoach},
+			editExport: func(s map[string]any) { delete(s, "retainedJobIds") },
+			reason:     "schedule export does not say which jobs cannot move",
+		},
+		"export has a malformed list of jobs that cannot move": {
+			source:     []string{goneCoach},
+			editExport: func(s map[string]any) { s["retainedJobIds"] = "job-2" },
+			reason:     "schedule export does not say which jobs cannot move",
 		},
 		"agent is not a project coach": {
 			source: []string{"octogee-resil-proj-gone-helper"},
@@ -307,12 +335,30 @@ func TestPostgresSharedMoveRefusesUnexplainedAgents(t *testing.T) {
 				}
 			}
 			source := append([]string{f.agent}, tc.source...)
-			p := &sharedPairFake{source: source, jobs: tc.jobs, scratch: []any{}, retained: tc.retained}
-			if p.jobs == nil && !tc.omitJobs {
+			p := &sharedPairFake{source: source, jobs: tc.jobs, scratch: []any{}, editExport: tc.editExport}
+			if p.jobs == nil {
 				p.jobs = []any{}
 			}
 			p.attach(t, f)
 			p.refused(t, f, tc.reason)
 		})
+	}
+}
+
+func TestProjectCoachIDs(t *testing.T) {
+	for id, want := range map[string]bool{
+		goneCoach:                        true,
+		"octogee-resil-proj-coach-coach": true,
+		"octogee-resil-coach":            false,
+		"octogee-resil-ops-coach":        false,
+		"octogee-resil-proj-coach":       false,
+		"octogee-resil-proj--coach":      false,
+		"octogee-resil-proj-gone":        false,
+		"octogee-other-proj-gone-coach":  false,
+		"octogee-resil-proj-../x-coach":  false,
+	} {
+		if got := isProjectCoach("resil", id); got != want {
+			t.Errorf("isProjectCoach(%q)=%v; want %v", id, got, want)
+		}
 	}
 }
