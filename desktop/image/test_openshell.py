@@ -404,7 +404,8 @@ class OpenShellSystemdAndWrapperTests(unittest.TestCase):
         socket = SERVICE.with_name('octo-openshell-relay@.socket').read_text()
         self.assertIn('BindToDevice=br-octo-sup', socket)
         self.assertIn('ListenStream=%i:17671', socket)
-        relay = SERVICE.with_name('octo-openshell-relay@.service').read_text()
+        self.assertIn('Service=octo-openshell-relay.service', socket)
+        relay = SERVICE.with_name('octo-openshell-relay.service').read_text()
         self.assertIn('127.0.0.1:17670', relay)
         self.assertIn('DynamicUser=yes', relay)
         for key, image in [('sandbox_runtime_image', 'sandbox'), ('supervisor_image', 'supervisor')]:

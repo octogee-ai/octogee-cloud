@@ -62,6 +62,9 @@ func TestJournalForwardPlanAndEnsure(t *testing.T) {
 	if !hasUnit["_SYSTEMD_UNIT=octo-gateway-agent.service"] || !hasUnit["UNIT=octo-gateway-agent.service"] {
 		t.Fatal("missing agent unit matches")
 	}
+	if !hasUnit["_SYSTEMD_UNIT=octo-openshell-relay.service"] || !hasUnit["UNIT=octo-openshell-relay.service"] {
+		t.Fatal("missing relay service or lifecycle matches")
+	}
 	if !hasUnit["_SYSTEMD_UNIT=octo-metadata-ssh-keys.service"] || hasUnit["UNIT=octo-metadata-ssh-keys.service"] {
 		t.Fatal("ssh-keys unit should not have lifecycle UNIT= match")
 	}

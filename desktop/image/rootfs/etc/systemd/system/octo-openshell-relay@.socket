@@ -6,6 +6,8 @@ Before=shutdown.target
 PartOf=octo-openshell-gateway.service
 
 [Socket]
+# Keep a stable service name for exact VM journal matching.
+Service=octo-openshell-relay.service
 BindToDevice=br-octo-sup
 ListenStream=%i:17671
 NoDelay=yes
