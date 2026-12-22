@@ -79,6 +79,9 @@ func TestProviderCannotDetach(t *testing.T) {
 	c := processClient(t)
 	dir := c.config.ClientTLSDir
 	python, err := exec.LookPath("python3")
+	if errors.Is(err, exec.ErrNotFound) {
+		t.Skip("detached-helper fixture requires python3")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

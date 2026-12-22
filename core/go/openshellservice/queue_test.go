@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
 	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
 )
@@ -68,6 +69,36 @@ func TestQueueFairClaimsAndRetry(t *testing.T) {
 		if slices.Contains(ids, c.id) {
 			t.Fatal("retried too soon", c.id)
 		}
+	}
+}
+
+func TestQueuePartialClaimScanRollsBack(t *testing.T) {
+	s := queued(t, 1, 1)
+	ctx := t.Context()
+	// The database can commit both UPDATEs before the client discovers
+	// that the second timestamp cannot be scanned into a time.Time.
+	if _, err := s.db.Exec(ctx, `
+CREATE FUNCTION openshell_test.break_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ NEW.retry_after := 'infinity';
+ RETURN NEW;
+END $$;
+CREATE TRIGGER break_claim BEFORE UPDATE ON openshell_test.placements
+ FOR EACH ROW WHEN (NEW.id='p1') EXECUTE FUNCTION openshell_test.break_claim();`); err != nil {
+		t.Fatal(err)
+	}
+	partial, err := s.due(ctx, 2)
+	if err == nil {
+		t.Fatal("accepted undecodable claim")
+	}
+	if _, err := s.db.Exec(ctx, "DROP TRIGGER break_claim ON openshell_test.placements"); err != nil {
+		t.Fatal(err)
+	}
+	if claims, err := s.due(ctx, 2); err != nil || len(claims) != 2 {
+		t.Fatalf("failed batch stranded pending work: %v, %v", claims, err)
+	}
+	if len(partial) != 1 || partial[0].id != "p0" {
+		t.Fatal("lost already-scanned claim", partial)
 	}
 }
 
@@ -264,17 +295,24 @@ func TestQueueShutdownReturnsOnlyUnstartedOwnedClaims(t *testing.T) {
 	}
 }
 
-func TestQueueShutdownInterruptsRealmWait(t *testing.T) {
-	s := queued(t, 0, 1)
+func holdRealm(t *testing.T, s *Service) pgx.Tx {
+	t.Helper()
 	ctx := t.Context()
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback(ctx)
+	t.Cleanup(func() { tx.Rollback(context.Background()) })
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended('realm', $1))", realmLock); err != nil {
 		t.Fatal(err)
 	}
+	return tx
+}
+
+func TestQueueShutdownInterruptsRealmWait(t *testing.T) {
+	s := queued(t, 0, 1)
+	ctx := t.Context()
+	tx := holdRealm(t, s)
 	q := observedQueue{make(chan string, 1)}
 	s.routes["node"] = route{"realm", q}
 	stop, cancel := context.WithCancel(ctx)
@@ -303,21 +341,22 @@ func TestQueueShutdownInterruptsRealmWait(t *testing.T) {
 }
 
 func TestQueueSupersededReservationDoesNotRetryFailedCleanup(t *testing.T) {
-	s := queued(t, 2, 1)
+	s := queued(t, 2, 2)
 	b, resume := holdProviderSlots(t, s)
 	defer resume()
 	ctx := t.Context()
-	stop, cancel := context.WithCancel(ctx)
-	var wg sync.WaitGroup
-	wg.Go(func() { s.Run(stop) })
-	defer func() { cancel(); wg.Wait() }()
-	waitQueueState(t, s, "SELECT retry_after>now() FROM openshell_test.placements WHERE id='p2'")
 	release := func(id string) {
 		t.Helper()
 		if _, err := s.Command(ctx, pool.Command{Op: "release", PlacementID: id, WorkerID: "node", Realm: "realm", Epoch: 1}); err != nil {
 			t.Fatal(err)
 		}
 	}
+	release("p3")
+	stop, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() { s.Run(stop) })
+	defer func() { cancel(); wg.Wait() }()
+	waitQueueState(t, s, "SELECT count(*)=2 FROM openshell_test.placements WHERE retry_after>now() AND id IN ('p2','p3')")
 	release("p2")
 
 	// A second dispatcher owns the new cleanup. Its provider fails and
@@ -338,33 +377,36 @@ func TestQueueSupersededReservationDoesNotRetryFailedCleanup(t *testing.T) {
 	}
 	halt()
 	active.Wait()
-	// Give the original dispatcher fresh work to observe its next refill.
-	if _, err := s.Command(ctx, request(3)); err != nil {
-		t.Fatal(err)
-	}
-	release("p3")
-	resume()
-	select {
-	case id := <-b.started:
-		if id != "p3" {
-			t.Fatal("retried superseded cleanup during replacement backoff", id)
+	// Hold two new reservations at the realm lock. Both can be waiting
+	// only after both original dispatches have completed in either order.
+	tx := holdRealm(t, s)
+	for _, i := range []int{4, 5} {
+		if _, err := s.Command(ctx, request(i)); err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("original dispatcher did not refill")
+	}
+	resume()
+	waitQueueState(t, s, "SELECT count(*)=2 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))", tx.Conn().PgConn().PID())
+	cancel()
+	wg.Wait()
+	close(b.started)
+	var attempts []string
+	for id := range b.started {
+		attempts = append(attempts, id)
+	}
+	if !slices.Equal(attempts, []string{"p3"}) {
+		t.Fatal("expected only current cleanup during replacement backoff", attempts)
+	}
+	var retained bool
+	if err := s.db.QueryRow(ctx, "SELECT removed_at IS NULL AND retry_after>now() FROM openshell_test.placements WHERE id='p2'").Scan(&retained); err != nil || !retained {
+		t.Fatal("replacement cleanup backoff lost", err)
 	}
 }
 
 func TestQueueRechecksClaimAfterRealmLock(t *testing.T) {
 	s := queued(t, 0, 1)
 	ctx := t.Context()
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended('realm', $1))", realmLock); err != nil {
-		t.Fatal(err)
-	}
+	tx := holdRealm(t, s)
 	q := observedQueue{make(chan string, 2)}
 	s.routes["node"] = route{"realm", q}
 	stop, cancel := context.WithCancel(ctx)

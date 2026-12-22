@@ -284,7 +284,7 @@ func TestUsageRejectsResourceFactsOutsidePlacementEvidence(t *testing.T) {
 	}
 }
 
-func TestConflictingSequenceQuarantinesBothOwners(t *testing.T) {
+func TestConflictingSequenceQuarantinesAllOwners(t *testing.T) {
 	for _, reverse := range []bool{false, true} {
 		t.Run(fmt.Sprint(reverse), func(t *testing.T) {
 			s, q, original := journal(t)
@@ -311,7 +311,20 @@ func TestConflictingSequenceQuarantinesBothOwners(t *testing.T) {
 			if err := s.Collect(ctx, "node", other); !errors.Is(err, pool.ErrConflict) {
 				t.Fatal(err)
 			}
-			for _, owner := range []usage.Event{original[0], other[0]} {
+			p.PlacementID, p.TenantID, p.BuilderID = "lease3", "owner3", "builder3"
+			if _, err = s.db.Exec(ctx, "INSERT INTO openshell_test.placements(id,body) VALUES($1,$2)", p.PlacementID, p); err != nil {
+				t.Fatal(err)
+			}
+			third := append([]usage.Event(nil), original...)
+			for i := range third {
+				third[i].PlacementID, third[i].TenantID, third[i].BuilderID = p.PlacementID, p.TenantID, p.BuilderID
+			}
+			for range 2 {
+				if err := s.Collect(ctx, "node", third); !errors.Is(err, pool.ErrConflict) {
+					t.Fatal(err)
+				}
+			}
+			for _, owner := range []usage.Event{original[0], other[0], third[0]} {
 				q.TenantID, q.BuilderID = owner.TenantID, owner.BuilderID
 				if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.SessionMS != 0 || len(r.Sessions) > 0 {
 					t.Fatal(r, err)
@@ -388,23 +401,31 @@ func TestReportBudgetCountsDistinctFacts(t *testing.T) {
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 2 {
 		t.Fatal(r, err)
 	}
+	third := losing
+	third.AttemptID = "third"
+	for range 2 {
+		if err := s.Collect(ctx, "node", []usage.Event{events[0], losing, third, third, events[1]}); !errors.Is(err, pool.ErrConflict) {
+			t.Fatal(err)
+		}
+	}
 	// Seed the rest of the 50k replay budget without 196 round trips.
 	filler := events[0]
 	filler.BootID = "filler"
 	if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest)
- VALUES ('node', 'filler', $1, 49997, 49997)`, filler.UnixMS-filler.MonotonicMS); err != nil {
+ VALUES ('node', 'filler', $1, 49996, 49996)`, filler.UnixMS-filler.MonotonicMS); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
  SELECT 'node','filler',i,'owner','builder',$2,$1::jsonb || jsonb_build_object('sequence',i,'attemptId',i::text)
- FROM generate_series(1,49997) i`, filler, filler.MonotonicMS); err != nil {
+ FROM generate_series(1,49996) i`, filler, filler.MonotonicMS); err != nil {
 		t.Fatal(err)
 	}
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 49999 {
 		t.Fatal(r.Pending, err)
 	}
-	filler.Sequence = 49998
-	if err := s.Collect(ctx, "node", []usage.Event{filler}); err != nil {
+	fourth := third
+	fourth.AttemptID = "fourth"
+	if err := s.Collect(ctx, "node", []usage.Event{fourth}); !errors.Is(err, pool.ErrConflict) {
 		t.Fatal(err)
 	}
 	if _, err := s.Report(ctx, q); !errors.Is(err, ErrReportLimit) {
