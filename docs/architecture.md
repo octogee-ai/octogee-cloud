@@ -163,6 +163,11 @@ which is what makes the move possible. The source stops before the final handoff
 so one gateway serves the user at a time. Each phase is recorded, so an
 interrupted move continues from where it stopped.
 
+From the start of a move until its cutover or rollback, the user's projects and
+agents must not change. The platform API refuses to create, delete or restore a
+project, or to register a new agent, with HTTP 409 and the code `owner_moving`.
+Tell the user to try again when the move ends.
+
 ## Services
 
 | Service | Directory | Runs as | What it does |

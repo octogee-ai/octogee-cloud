@@ -178,18 +178,11 @@ func (r *rebuildRun) autoSourceReceipts(ctx context.Context, tx *platformstate.S
 	if len(departed) == 0 {
 		return nil, nil
 	}
-	jobs, ok := snap["jobs"].([]any)
-	if !ok {
-		return nil, rebuildAck("schedule export has no job list")
-	}
 	owners := map[string]bool{}
+	jobs, _ := snap["jobs"].([]any)
 	for _, v := range jobs {
 		job, _ := v.(map[string]any)
-		owner := textField(job, "agentId")
-		if owner == "" {
-			return nil, rebuildAck("schedule export has a job without an agent")
-		}
-		owners[owner] = true
+		owners[textField(job, "agentId")] = true
 	}
 	for _, id := range departed {
 		if !isProjectCoach(r.slug, id) {

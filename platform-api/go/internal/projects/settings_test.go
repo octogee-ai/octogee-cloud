@@ -144,9 +144,13 @@ func TestPostgresProjectSettings(t *testing.T) {
 	chat := hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: mock.URL, AdminToken: "fixture"})
 	adapter := &PlatformStateProjectsStore{Store: db, ChatHost: chat, GitHost: git, GiteaURL: mock.URL}
 	var n int
+	var provisionErr error
 	deps := ProjectsDeps{VerifyToken: settingsUsers(), Store: adapter, ProvisionAgent: func(_ context.Context, uid, wid, pid string) error {
 		if uid != "u1" || wid != "alice" || pid != "app" {
 			t.Fatal(uid, wid, pid)
+		}
+		if provisionErr != nil {
+			return provisionErr
 		}
 		n++
 		return nil
@@ -156,6 +160,25 @@ func TestPostgresProjectSettings(t *testing.T) {
 		t.Helper()
 		settingsRequest(t, h, "a", method, path, body, want, s)
 	}
+	must(db.Users.SetFence(ctx, "u1", "migration", map[string]any{"operationId": "parked-move", "state": "preparing", "startedAt": 1}, "absent"))
+	call("POST", "retry-provisioning", "", 409, "Try setting up this project again in a minute.")
+	provisionErr = platformstate.ErrUserMoving
+	call("POST", "agent", "", 409, "Try setting up this agent again in a minute.")
+	provisionErr = nil
+	create := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/", strings.NewReader(`{"name":"Tide","slug":"tide"}`))
+		req.Header.Set("Authorization", "Bearer a")
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, req)
+		return res
+	}
+	if res := create(); res.Code != 409 || !strings.Contains(res.Body.String(), "Try creating this project again in a minute.") || !strings.Contains(res.Body.String(), `"code":"owner_moving"`) {
+		t.Fatalf("create during a move returned %d %s", res.Code, res.Body)
+	}
+	if created, err := db.Workspaces.GetProject(ctx, "alice", "tide"); err != nil || created != nil || len(calls) != 0 || n != 0 {
+		t.Fatalf("refused create left project %+v calls %v err %v", created, calls, err)
+	}
+	must(db.Users.SetFence(ctx, "u1", "migration", platformstate.Clear, nil))
 	call("PATCH", "settings", `{"visibility":"private","checkoutEnabled":false,"status":"building","ownerUid":"u2"}`, 200, `"success":true`)
 	call("GET", "settings", "", 200, `"checkoutEnabled":false`)
 	call("PUT", "agent/voice", `{"voice":"Cora 3"}`, 200, "Cora 3")

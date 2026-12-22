@@ -27,6 +27,9 @@ func retryState(p *platformstate.WorkspaceProject) string {
 func claimProjectRetry(ctx context.Context, s *platformstate.Store, p *platformstate.WorkspaceProject, at int64) (*platformstate.WorkspaceProject, string, error) {
 	var channel string
 	err := s.Transaction(ctx, platformstate.TransactionOptions{Label: "project-retry.claim"}, func(tx *platformstate.Store) error {
+		if err := tx.Users.RefuseWhileMoving(ctx, p.OwnerUID); err != nil {
+			return err
+		}
 		wid, pid := p.WorkspaceSlug, p.ProjectSlug
 		row, err := tx.Workspaces.GetProject(ctx, wid, pid)
 		if err != nil {
@@ -111,6 +114,9 @@ func retryProvisioning(deps ProjectsDeps, now func() time.Time) settingsHandler 
 		row, stored, err := claimProjectRetry(ctx, store.Store, p, now().UnixMilli())
 		if errors.Is(err, errCannotRetry) {
 			server.WriteError(w, 409, errCannotRetry.Error())
+			return
+		}
+		if ownerMoving(w, err, "Try setting up this project again in a minute.") {
 			return
 		}
 		if err != nil {

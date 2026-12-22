@@ -208,7 +208,9 @@ func (d PlatformStateAPIDeps) syncAgent(w http.ResponseWriter, r *http.Request, 
 	}
 	provision := b["provision"] == true || (!updated && b["deliver"] != true)
 	if provision {
-		if err := d.ProvisionProjectAgent(ctx, p.OwnerUID, p.WorkspaceSlug, p.ProjectSlug); err != nil {
+		if err := d.ProvisionProjectAgent(ctx, p.OwnerUID, p.WorkspaceSlug, p.ProjectSlug); writeOwnerBusy(w, err) {
+			return false
+		} else if err != nil {
 			server.WriteError(w, 502, "project_agent_failed")
 			return false
 		}

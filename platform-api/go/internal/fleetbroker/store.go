@@ -285,7 +285,7 @@ func (p *PlatformStateFleetStore) ModelDefaults(ctx context.Context) (map[string
 }
 
 func (p *PlatformStateFleetStore) AddAgents(ctx context.Context, uid string, ids []string) error {
-	return p.Store.Users.AddAgents(ctx, uid, ids)
+	return p.Store.Users.RegisterAgents(ctx, uid, ids)
 }
 func (p *PlatformStateFleetStore) SetRuntimeReset(ctx context.Context, uid string, marker, expected map[string]any) error {
 	return p.Store.Users.SetFence(ctx, uid, "runtimeReset", marker, expected)

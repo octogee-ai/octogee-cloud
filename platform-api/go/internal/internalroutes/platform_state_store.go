@@ -272,7 +272,13 @@ func (a *FullPlatformStateAdapter) ListAllProjectsByOwner(ctx context.Context, u
 }
 
 func (a *FullPlatformStateAdapter) PutWorkspaceProject(ctx context.Context, project map[string]any) error {
-	return a.Store.Workspaces.PutProject(ctx, project)
+	owner, _ := project["ownerUid"].(string)
+	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.put"}, func(tx *platformstate.Store) error {
+		if err := tx.Users.RefuseWhileMoving(ctx, owner); err != nil {
+			return err
+		}
+		return tx.Workspaces.PutProject(ctx, project)
+	})
 }
 
 func (a *FullPlatformStateAdapter) PatchWorkspaceProject(ctx context.Context, workspaceSlug, projectSlug string, patch map[string]any, revision string) error {
@@ -346,7 +352,7 @@ func (a *FullPlatformStateAdapter) GetAgentIdentity(ctx context.Context, uid str
 }
 
 func (a *FullPlatformStateAdapter) AddAgents(ctx context.Context, uid string, ids []string) error {
-	return a.Store.Users.AddAgents(ctx, uid, ids)
+	return a.Store.Users.RegisterAgents(ctx, uid, ids)
 }
 func (a *FullPlatformStateAdapter) PutAgentIdentity(ctx context.Context, uid, id string, now int64) error {
 	return a.Store.Workspaces.PutAgentIdentity(ctx, uid, id, now)

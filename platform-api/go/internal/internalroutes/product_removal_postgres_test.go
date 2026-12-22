@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,7 +12,8 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
-func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
+func removalStore(t *testing.T) *platformstate.Store {
+	t.Helper()
 	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
 	}
@@ -26,13 +28,13 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 	must(err)
 	pool, err := platformstate.NewPool(ctx, settings, "go-project-removal-move-test")
 	must(err)
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 	schema := randomPlatformID("removal_move_test_")
-	defer func() {
+	t.Cleanup(func() {
 		if _, err := pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {
 			t.Error(err)
 		}
-	}()
+	})
 	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "go-ci-target"})
 	must(err)
 	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
@@ -40,6 +42,17 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 	must(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", Persona: map[string]any{"name": "Fixture"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
 	must(db.Workspaces.Put(ctx, map[string]any{"slug": "alice", "id": "ws1", "ownerUid": "u1", "ownerActive": true, "giteaOrgName": "alice"}))
 	must(db.Workspaces.PutProject(ctx, map[string]any{"workspaceSlug": "alice", "projectSlug": "app", "ownerUid": "u1", "ownerActive": true, "giteaRepoName": "app", "visibility": "private", "provisioningState": "active", "agent": map[string]any{"enabled": true}}))
+	return db
+}
+
+func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
+	ctx, db := t.Context(), removalStore(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	agent := "octogee-alice-proj-app-coach"
 	gateway, epoch := "shared-a", 0
 	must(db.AgentStores.Put(ctx, "u1", platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &gateway, AssignmentEpoch: &epoch, StoreID: "fedcba98-1234-1234-1234-123456789012", Schema: "agent_alice_app", RecordedAt: 100}))
@@ -140,4 +153,68 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 	if p != nil || stored() || !removed {
 		t.Fatalf("removal after the move left project %+v store %t repo removed %t", p, stored(), removed)
 	}
+}
+
+func TestPostgresProjectChangesRefusedWhileAMoveHoldsTheOwner(t *testing.T) {
+	ctx, db := t.Context(), removalStore(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	hold := func() {
+		must(db.Users.SetFence(ctx, "u1", "migration", map[string]any{"operationId": "parked-move", "state": "preparing", "startedAt": 100}, "absent"))
+	}
+	release := func() { must(db.Users.SetFence(ctx, "u1", "migration", platformstate.Clear, nil)) }
+	var calls []string
+	removed := false
+	transport := rtFunc(func(r *http.Request) (*http.Response, error) {
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		if r.Method == "DELETE" {
+			removed = true
+			hold()
+			return projectResponse(204, ""), nil
+		}
+		if removed {
+			return projectResponse(404, ""), nil
+		}
+		return projectResponse(200, `{"name":"app","id":8,"owner":{"login":"alice"},"full_name":"alice/app"}`), nil
+	})
+	git, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{APIBaseURL: "https://gitea.test/api/v1", HTTPClient: &http.Client{Transport: transport}, Token: func() string { return "fixture" }})
+	must(err)
+	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, GitHost: git})
+	call := func(method, path, body string, status int, code string) {
+		t.Helper()
+		if r := productCall(h, method, "/workspaces/alice/projects"+path, body); r.Code != status || !strings.Contains(r.Body.String(), code) {
+			t.Fatalf("%s %s returned %d %s; want %d %s", method, path, r.Code, r.Body, status, code)
+		}
+	}
+	const agent = "octogee-alice-proj-app-coach"
+	const added = `{"projectSlug":"new","ownerUid":"u1"}`
+
+	hold()
+	call("DELETE", "/app", "", 409, "owner_moving")
+	call("POST", "/app/restore", "", 409, "owner_moving")
+	call("POST", "/app/agent/sync", `{"actorUid":"u1","provision":true}`, 409, "owner_moving")
+	call("POST", "", added, 409, "owner_moving")
+	rows, err := db.Workspaces.ListProjects(ctx, "alice")
+	must(err)
+	u, err := db.Users.Get(ctx, "u1")
+	must(err)
+	if len(rows) != 1 || rows[0].PendingDeletion != nil && *rows[0].PendingDeletion || slices.Contains(u.Agents.AgentIDs, agent) || len(calls) != 0 {
+		t.Fatalf("refused changes left projects %+v agents %v calls %v", rows, u.Agents.AgentIDs, calls)
+	}
+
+	must(db.Users.AddAgents(ctx, "u1", []string{agent}))
+	call("POST", "/app/agent/sync", `{"actorUid":"u1","provision":true}`, 502, "project_agent_failed")
+
+	release()
+	call("POST", "", added, 201, `"new"`)
+	call("DELETE", "/app", "", 409, "owner_moving")
+	if p, err := db.Workspaces.GetProject(ctx, "alice", "app"); err != nil || p == nil {
+		t.Fatalf("move that began mid-removal lost the project: %v", err)
+	}
+	release()
+	call("DELETE", "/app", "", 204, "")
 }

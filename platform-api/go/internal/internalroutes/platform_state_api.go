@@ -445,7 +445,9 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 			return
 		}
 		body["workspaceSlug"] = r.PathValue("slug")
-		if err := deps.Store.PutWorkspaceProject(r.Context(), body); err != nil {
+		if err := deps.Store.PutWorkspaceProject(r.Context(), body); writeOwnerBusy(w, err) {
+			return
+		} else if err != nil {
 			server.WriteError(w, http.StatusConflict, "project_put_failed")
 			return
 		}

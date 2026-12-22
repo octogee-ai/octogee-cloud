@@ -953,6 +953,45 @@ func (r *UsersRepo) AddAgents(ctx context.Context, uid string, agentIDs []string
 	return nil
 }
 
+// ErrUserMoving reports that a move between gateways holds the user, whose
+// projects and agents must not change until it settles.
+var ErrUserMoving = errors.New("user is moving between gateways")
+
+func refuseWhile(ctx context.Context, session Session, sqlText string, args ...any) error {
+	rows, err := SelectRecords(ctx, session, "builders.records.moving", sqlText, args...)
+	if err == nil && len(rows) > 0 {
+		err = ErrUserMoving
+	}
+	return err
+}
+
+func refuseWhileMoving(ctx context.Context, session Session, uid string) error {
+	return refuseWhile(ctx, session, "SELECT uid FROM $schema.users WHERE uid = $1::text AND migration_marker IS NOT NULL", uid)
+}
+
+// RefuseWhileMoving returns ErrUserMoving while a move holds the user. Call it
+// in the transaction that writes, before the first write.
+func (r *UsersRepo) RefuseWhileMoving(ctx context.Context, uid string) error {
+	return refuseWhileMoving(ctx, r.session, uid)
+}
+
+// RegisterAgents adds agents like AddAgents, but returns ErrUserMoving if one
+// of them is new while a move holds the user.
+func (r *UsersRepo) RegisterAgents(ctx context.Context, uid string, agentIDs []string) error {
+	return r.session.Atomically(ctx, "builders.records.registerAgents", func(session Session) error {
+		if err := refuseWhile(
+			ctx, session,
+			`SELECT u.uid FROM $schema.users u, unnest($2::text[]) AS agent (id)
+			 WHERE u.uid = $1::text AND u.migration_marker IS NOT NULL
+			   AND NOT EXISTS (SELECT 1 FROM $schema.user_agents a WHERE a.uid = u.uid AND a.agent_id = agent.id)`,
+			uid, agentIDs,
+		); err != nil {
+			return err
+		}
+		return (&UsersRepo{session: session}).AddAgents(ctx, uid, agentIDs)
+	})
+}
+
 func (r *UsersRepo) RemoveAgents(ctx context.Context, uid string, agentIDs []string) error {
 	if len(agentIDs) == 0 {
 		return nil

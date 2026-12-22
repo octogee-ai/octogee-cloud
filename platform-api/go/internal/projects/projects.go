@@ -1058,7 +1058,9 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 			projDoc["repoSource"] = map[string]any{"provider": ghRepo.Provider, "owner": ghRepo.Owner, "repo": ghRepo.Repo}
 			projDoc["checkoutEnabled"] = false
 		}
-		if err := deps.Store.PutWorkspaceProject(r.Context(), projDoc); err != nil {
+		if err := deps.Store.PutWorkspaceProject(r.Context(), projDoc); ownerMoving(w, err, "Try creating this project again in a minute.") {
+			return
+		} else if err != nil {
 			server.WriteError(w, http.StatusInternalServerError, "Failed to reserve project")
 			return
 		}
@@ -1150,7 +1152,9 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 			deps.welcome(r.Context(), wsSlug, slug, name, repoID)
 		}
 		if deps.ProvisionAgent != nil {
-			if err := deps.ProvisionAgent(r.Context(), user.UID, wsSlug, slug); err != nil {
+			if err := deps.ProvisionAgent(r.Context(), user.UID, wsSlug, slug); ownerMoving(w, err, "Your project was created, but its agent was not. Set up the agent from project settings in a minute.") {
+				return
+			} else if err != nil {
 				server.WriteError(w, 502, "project_agent_failed")
 				return
 			}

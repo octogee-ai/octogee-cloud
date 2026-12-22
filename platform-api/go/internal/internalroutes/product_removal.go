@@ -12,21 +12,32 @@ import (
 )
 
 type projectLifecycleStore interface {
+	RefuseWhileMoving(context.Context, string) error
 	ArchiveProject(context.Context, *platformstate.WorkspaceProject, []platformstate.WorkspaceChannel, map[string]any) error
 	PrepareRemoval(context.Context, *platformstate.WorkspaceProject, func(platformstate.ProjectGrant) error) error
 	FinalizeRemoval(context.Context, *platformstate.WorkspaceProject, []platformstate.WorkspaceChannel) error
 	RevokeProjectMember(context.Context, *platformstate.WorkspaceProject, string, func(platformstate.ProjectGrant) error) (bool, error)
 }
 
+func (a *FullPlatformStateAdapter) RefuseWhileMoving(ctx context.Context, uid string) error {
+	return a.Store.Users.RefuseWhileMoving(ctx, uid)
+}
+
 func (a *FullPlatformStateAdapter) ArchiveProject(ctx context.Context, p *platformstate.WorkspaceProject, channels []platformstate.WorkspaceChannel, patch map[string]any) error {
 	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.archive"}, func(tx *platformstate.Store) error {
+		restoring := patch["archived"] == false
+		if restoring {
+			if err := tx.Users.RefuseWhileMoving(ctx, p.OwnerUID); err != nil {
+				return err
+			}
+		}
 		scope := platformstate.WorkspaceChannelScope{WorkspaceSlug: p.WorkspaceSlug, ProjectSlug: &p.ProjectSlug}
 		for _, channel := range channels {
 			if err := tx.Workspaces.PatchProjectChannelArchive(ctx, scope, channel, patch["archivedAt"]); err != nil {
 				return err
 			}
 		}
-		if patch["archived"] == false && p.Agent != nil {
+		if restoring && p.Agent != nil {
 			if err := tx.Users.AddAgents(ctx, p.OwnerUID, []string{"octogee-" + projectAgentName(p.WorkspaceSlug, p.ProjectSlug)}); err != nil {
 				return err
 			}
@@ -35,18 +46,18 @@ func (a *FullPlatformStateAdapter) ArchiveProject(ctx context.Context, p *platfo
 	})
 }
 
-var (
-	errOwnerMoving      = errors.New("project owner is moving between gateways")
-	errGatewayRepairing = errors.New("project owner's gateway is under source repair")
-)
+var errGatewayRepairing = errors.New("project owner's gateway is under source repair")
 
 func ownerBusy(ctx context.Context, s *platformstate.Store, uid string, statuses ...string) error {
+	if err := s.Users.RefuseWhileMoving(ctx, uid); err != nil {
+		return err
+	}
 	moves, err := s.Journal.ListOperationsForUID(ctx, uid, "migrate-user", statuses)
 	if err != nil {
 		return err
 	}
 	if len(moves) > 0 {
-		return errOwnerMoving
+		return platformstate.ErrUserMoving
 	}
 	repairs, err := s.Journal.ListOperationsByKind(ctx, "restart-gateway", "pending", "running")
 	if err != nil {
@@ -184,6 +195,14 @@ func archiveProductProject(w http.ResponseWriter, r *http.Request, d PlatformSta
 		return
 	}
 	ctx := r.Context()
+	if !archive {
+		if err := store.RefuseWhileMoving(ctx, p.OwnerUID); writeOwnerBusy(w, err) {
+			return
+		} else if err != nil {
+			server.WriteError(w, 503, "store_unavailable")
+			return
+		}
+	}
 	repo := nativeProjectRepo(p)
 	now := d.millis()
 	patch := map[string]any{"archived": archive, "archivedAt": nil, "commercialLifecycleStatus": "active", "updatedAt": now}
@@ -204,7 +223,9 @@ func archiveProductProject(w http.ResponseWriter, r *http.Request, d PlatformSta
 		server.WriteError(w, 502, "project_channel_failed")
 		return
 	}
-	if err := store.ArchiveProject(ctx, p, channels, patch); err != nil {
+	if err := store.ArchiveProject(ctx, p, channels, patch); writeOwnerBusy(w, err) {
+		return
+	} else if err != nil {
 		server.WriteError(w, 409, "archive_conflict")
 		return
 	}
@@ -267,7 +288,7 @@ func removeProductProjectMember(w http.ResponseWriter, r *http.Request, d Platfo
 
 func writeOwnerBusy(w http.ResponseWriter, err error) bool {
 	switch {
-	case errors.Is(err, errOwnerMoving):
+	case errors.Is(err, platformstate.ErrUserMoving):
 		server.WriteError(w, 409, "owner_moving")
 	case errors.Is(err, errGatewayRepairing):
 		server.WriteError(w, 409, "gateway_repairing")

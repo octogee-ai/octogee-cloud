@@ -85,6 +85,16 @@ func settingsFailure(w http.ResponseWriter, err error, msg string) {
 	server.WriteError(w, 500, msg)
 }
 
+// ownerMoving answers a change that a move of the owner's workspace refused.
+// Callers show the text to the user.
+func ownerMoving(w http.ResponseWriter, err error, next string) bool {
+	if !errors.Is(err, platformstate.ErrUserMoving) {
+		return false
+	}
+	server.WriteJSON(w, 409, map[string]string{"error": "Your workspace is being moved right now. " + next, "code": "owner_moving"})
+	return true
+}
+
 type settingsHandler func(http.ResponseWriter, *http.Request, *platformstate.WorkspaceProject, map[string]any)
 
 func mountSettings(mux *http.ServeMux, deps ProjectsDeps, now func() time.Time) {
@@ -217,7 +227,14 @@ func mountSettings(mux *http.ServeMux, deps ProjectsDeps, now func() time.Time) 
 		server.WriteJSON(w, 200, body)
 	})
 	mount(agentRoute, "Only the project owner can manage its agent", true, func(w http.ResponseWriter, r *http.Request, p *platformstate.WorkspaceProject, _ map[string]any) {
-		if deps.ProvisionAgent == nil || deps.ProvisionAgent(r.Context(), p.OwnerUID, p.WorkspaceSlug, p.ProjectSlug) != nil {
+		err := errors.New("agent provisioning is not configured")
+		if deps.ProvisionAgent != nil {
+			err = deps.ProvisionAgent(r.Context(), p.OwnerUID, p.WorkspaceSlug, p.ProjectSlug)
+		}
+		if ownerMoving(w, err, "Try setting up this agent again in a minute.") {
+			return
+		}
+		if err != nil {
 			server.WriteError(w, 502, "Project Agent provisioning failed - retry from project settings")
 			return
 		}
