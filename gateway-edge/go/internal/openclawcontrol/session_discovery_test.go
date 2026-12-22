@@ -19,11 +19,12 @@ const dashboardChannel = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
 const dashboardNextChannel = "zzzzzzzzzzzzzzzzzzzzzzzzzz"
 const dashboardSession = "agent:octogee-alice-coach:mattermost:group:" + dashboardChannel
 
-func TestDashboardDiscoveryRefreshesOnlyAuthorizedNativeChannelMetadata(t *testing.T) {
-	// Model a session created before a channel rename. Native grants alone determine
-	// which rows this per-user socket sees, including direct and private threads.
+const dashboardSID = "54135fa6-b48c-4919-a787-c116bc454adb"
+
+func startDashboardBrowser(t *testing.T, client *http.Client, serve func(*ws.Conn), timeout ...time.Duration) (*ws.Conn, func() []byte) {
+	t.Helper()
 	ln := ws.NewPipeListener()
-	defer ln.Close()
+	t.Cleanup(func() { _ = ln.Close() })
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := ws.Accept(w, r, ws.AcceptOptions{})
 		if err != nil {
@@ -34,52 +35,15 @@ func TestDashboardDiscoveryRefreshesOnlyAuthorizedNativeChannelMetadata(t *testi
 		if _, _, err := c.ReadMessage(); err != nil {
 			return
 		}
-		_ = c.WriteText(`{"type":"res","id":"c","ok":true,"payload":{"type":"hello-ok","features":{"methods":["sessions.list"]}}}`)
-		if _, _, err := c.ReadMessage(); err != nil {
-			return
-		}
-		_ = c.WriteText(`{"type":"res","id":"r","ok":true,"payload":{"count":2,"nextOffset":2,"hasMore":true,"sessions":[{"key":"` + dashboardSession + `","displayName":"Old","pinnedAt":17},{"key":"agent:octogee-alice-coach:main","displayName":"Home"}]}}`)
-		_, raw, err := c.ReadMessage()
-		if err != nil {
-			return
-		}
-		var page struct{ Params struct{ Offset, Limit int } }
-		if json.Unmarshal(raw, &page) != nil || page.Params.Offset != 2 || page.Params.Limit != 2 {
-			t.Error("native offset or limit changed")
-		}
-		_ = c.WriteText(`{"type":"res","id":"next","ok":true,"payload":{"count":1,"offset":2,"nextOffset":null,"hasMore":false,"sessions":[{"key":"agent:octogee-alice-coach:mattermost:channel:` + dashboardNextChannel + `","displayName":"Native"}]}}`)
-		_, _, _ = c.ReadMessage()
+		_ = c.WriteText(`{"type":"res","id":"c","ok":true,"payload":{"type":"hello-ok","features":{"methods":["sessions.list","chat.history"]}}}`)
+		serve(c)
 	})}
 	go func() { _ = server.Serve(ln) }()
-	defer server.Close()
+	t.Cleanup(func() { _ = server.Close() })
 
-	const sid = "54135fa6-b48c-4919-a787-c116bc454adb"
 	getenv := func(k string) string {
 		return map[string]string{"OPENCLAW_CONTROL_IDENTITY": "per-user", "OPENCLAW_GATEWAY_TOKEN": "test-gateway", "MM_INTERNAL_URL": "http://mattermost.test.svc.cluster.local:8065"}[k]
 	}
-	client := &http.Client{Transport: brokerTransport(func(r *http.Request) (*http.Response, error) {
-		var body string
-		status := 200
-		switch r.Method + " " + r.URL.String() {
-		case "POST https://broker.test/internal/openclaw-control/mattermost/authorize":
-			var b map[string]any
-			if json.NewDecoder(r.Body).Decode(&b) != nil || len(b) != 5 || b["sessionId"] != sid || b["gatewayId"] != "gw-1" || b["revisionId"] != "gw-1" || (b["channelId"] != dashboardChannel && b["channelId"] != dashboardNextChannel) || b["requireActiveLedger"] != true {
-				t.Error("channel authorization missing the active session binding")
-			}
-			body = dashboardGrant
-			if b["channelId"] == dashboardNextChannel {
-				status = 403
-			}
-		case "GET http://mattermost.test.svc.cluster.local:8065/api/v4/channels/" + dashboardChannel:
-			if r.Header.Get("Authorization") != "Bearer test-only-token" {
-				t.Error("wrong channel credential")
-			}
-			body = dashboardMetadata
-		default:
-			t.Errorf("unexpected route %s", r.URL.Path)
-		}
-		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
-	})}
 	surf, err := NewSurface(SurfaceOptions{
 		GatewayID: "gw-1", RevisionID: "gw-1", GatewayClass: "isolated",
 		AppOrigin: "https://app.example.com", APIOrigin: "https://api.example.com",
@@ -90,15 +54,18 @@ func TestDashboardDiscoveryRefreshesOnlyAuthorizedNativeChannelMetadata(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess, cookie, err := surf.opts.Sessions.Issue(sid, "owner", "gw-1", "alice", "gw-1", time.Now().Add(time.Hour))
+	if len(timeout) > 0 {
+		surf.opts.RPCTimeout = timeout[0]
+	}
+	sess, cookie, err := surf.opts.Sessions.Issue(dashboardSID, "owner", "gw-1", "alice", "gw-1", time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
 	r := httptest.NewRequest("GET", "https://api.example.com/openclaw", nil)
 	r.Header.Set("Cookie", cookie)
 	left, right := net.Pipe()
-	defer left.Close()
-	defer right.Close()
+	t.Cleanup(func() { _ = left.Close() })
+	t.Cleanup(func() { _ = right.Close() })
 	_ = left.SetDeadline(time.Now().Add(4 * time.Second))
 	browser := ws.NewConn(left, false, MaxUpstreamWSFrameBytes)
 	go surf.bridgeControlSocket(ws.NewConn(right, true, MaxBrowserWSFrameBytes), r, "/", sess, func() {}, nil)
@@ -115,6 +82,51 @@ func TestDashboardDiscoveryRefreshesOnlyAuthorizedNativeChannelMetadata(t *testi
 		t.Fatal(err)
 	}
 	read()
+	return browser, read
+}
+
+func TestDashboardDiscoveryRefreshesOnlyAuthorizedNativeChannelMetadata(t *testing.T) {
+	// Model a session created before a channel rename. Native grants alone determine
+	// which rows this per-user socket sees, including direct and private threads.
+	client := &http.Client{Transport: brokerTransport(func(r *http.Request) (*http.Response, error) {
+		var body string
+		status := 200
+		switch r.Method + " " + r.URL.String() {
+		case "POST https://broker.test/internal/openclaw-control/mattermost/authorize":
+			var b map[string]any
+			if json.NewDecoder(r.Body).Decode(&b) != nil || len(b) != 5 || b["sessionId"] != dashboardSID || b["gatewayId"] != "gw-1" || b["revisionId"] != "gw-1" || (b["channelId"] != dashboardChannel && b["channelId"] != dashboardNextChannel) || b["requireActiveLedger"] != true {
+				t.Error("channel authorization missing the active session binding")
+			}
+			body = dashboardGrant
+			if b["channelId"] == dashboardNextChannel {
+				status = 403
+			}
+		case "GET http://mattermost.test.svc.cluster.local:8065/api/v4/channels/" + dashboardChannel:
+			if r.Header.Get("Authorization") != "Bearer fixture-only-token" {
+				t.Error("wrong channel credential")
+			}
+			body = dashboardMetadata
+		default:
+			t.Errorf("unexpected route %s", r.URL.Path)
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	browser, read := startDashboardBrowser(t, client, func(c *ws.Conn) {
+		if _, _, err := c.ReadMessage(); err != nil {
+			return
+		}
+		_ = c.WriteText(`{"type":"res","id":"r","ok":true,"payload":{"count":2,"nextOffset":2,"hasMore":true,"sessions":[{"key":"` + dashboardSession + `","displayName":"Old","pinnedAt":17},{"key":"agent:octogee-alice-coach:main","displayName":"Home"}]}}`)
+		_, raw, err := c.ReadMessage()
+		if err != nil {
+			return
+		}
+		var page struct{ Params struct{ Offset, Limit int } }
+		if json.Unmarshal(raw, &page) != nil || page.Params.Offset != 2 || page.Params.Limit != 2 {
+			t.Error("native offset or limit changed")
+		}
+		_ = c.WriteText(`{"type":"res","id":"next","ok":true,"payload":{"count":1,"offset":2,"nextOffset":null,"hasMore":false,"sessions":[{"key":"agent:octogee-alice-coach:mattermost:channel:` + dashboardNextChannel + `","displayName":"Native"}]}}`)
+		_, _, _ = c.ReadMessage()
+	})
 	if err := browser.WriteText(`{"type":"req","id":"r","method":"sessions.list","params":{"source":"dashboard","limit":2}}`); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +151,7 @@ func TestDashboardDiscoveryRefreshesOnlyAuthorizedNativeChannelMetadata(t *testi
 	if ch := p.Sessions[0]; ch.Key != dashboardSession || ch.DisplayName != "Engineering" || ch.GroupChannel != "eng" || ch.PinnedAt != 17 {
 		t.Errorf("stale or damaged channel after rename: %+v", ch)
 	}
-	if strings.Contains(string(data), "test-only-token") {
+	if strings.Contains(string(data), "fixture-only-token") {
 		t.Fatal("internal grant reached the browser")
 	}
 	if err := browser.WriteText(`{"type":"req","id":"next","method":"sessions.list","params":{"source":"dashboard","offset":2,"limit":2}}`); err != nil {
@@ -162,7 +174,7 @@ func TestDashboardDiscoveryRefreshesOnlyAuthorizedNativeChannelMetadata(t *testi
 	}
 }
 
-const dashboardGrant = `{"forbidden":false,"token":"test-only-token","callerMmUserId":"bbbbbbbbbbbbbbbbbbbbbbbbbb","target":{"ownerUid":"owner","workspaceSlug":"alice","agentId":"octogee-alice-coach","agentMmUserId":"cccccccccccccccccccccccccc"}}`
+const dashboardGrant = `{"forbidden":false,"token":"fixture-only-token","callerMmUserId":"bbbbbbbbbbbbbbbbbbbbbbbbbb","target":{"ownerUid":"owner","workspaceSlug":"alice","agentId":"octogee-alice-coach","agentMmUserId":"cccccccccccccccccccccccccc"}}`
 const dashboardMetadata = `{"id":"` + dashboardChannel + `","type":"P","name":"eng","display_name":"Engineering","team_id":"dddddddddddddddddddddddddd","delete_at":0}`
 
 func TestDashboardDiscoveryLeavesNativeLabelWhenMetadataUnavailable(t *testing.T) {
