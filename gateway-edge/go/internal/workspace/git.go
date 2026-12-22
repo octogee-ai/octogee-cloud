@@ -1165,6 +1165,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 			PushError:       "cannot push a detached workspace HEAD",
 		}, nil
 	}
+	diverged := false
 	if cp := checkpointBranchFromDir(dir); cp != "" {
 		branch = cp
 		remoteRef := "refs/remotes/origin/" + cp
@@ -1226,6 +1227,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 			}
 			if _, rerr := runner(ctx, dir, append(args, endOfOptions, remote), "", DefaultGitCommitTimeout); rerr != nil {
 				_, _ = runner(ctx, dir, []string{action, "--abort"}, "", DefaultGitTimeout)
+				diverged = true
 			}
 		}
 	}
@@ -1245,11 +1247,15 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 		}
 	}
 	if pushErr := GitPush(ctx, runner, dir, branch, false, headCommit, opts.Repository); pushErr != nil {
+		reason := describeGitError(pushErr)
+		if diverged {
+			reason = checkpointConflictMsg
+		}
 		return CommitAndPushResult{
 			Committed:       committed,
 			Pushed:          false,
 			NothingToCommit: !committed,
-			PushError:       describeGitError(pushErr),
+			PushError:       reason,
 		}, nil
 	}
 	return CommitAndPushResult{

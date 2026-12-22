@@ -128,3 +128,55 @@ func TestProjectSaveKeepsCommitsThatArrivedOnThePrivateBranch(t *testing.T) {
 		})
 	}
 }
+
+// The owner can push to a hosted project from their own computer while this
+// checkout holds work that has not been saved.
+func TestProjectSaveKeepsCommitsTheOwnerPushedFromElsewhere(t *testing.T) {
+	author := CommitAuthor{Name: "a", Email: "a@example.invalid"}
+	id := int64(71)
+	for _, tc := range []struct{ name, slug, pushed, pushError string }{
+		{"different files", "lena", "from-laptop.md", ""},
+		{"same file", "yuki", "README.md", checkpointConflictMsg},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := pushableCheckout(t, tc.slug)
+			remote := filepath.Join(f.root, "store", tc.slug, "demo.git")
+			f.git(f.root, "init", "-q", "--bare", "-b", "main", remote)
+			f.git(remote, "config", "http.receivepack", "true")
+			work := f.projectCheckout(tc.slug, "demo", "demo@71", "main")
+			f.git(work, "push", "-q", remote, "main")
+
+			laptop := filepath.Join(f.root, "laptop")
+			f.git(f.root, "clone", "-q", remote, laptop)
+			f.write(filepath.Join(laptop, tc.pushed), "from the owner's computer\n")
+			f.git(laptop, "add", tc.pushed)
+			f.git(laptop, "-c", "user.name=o", "-c", "user.email=o@example.invalid", "commit", "-qm", "pushed")
+			f.git(laptop, "push", "-q", "origin", "main")
+			pushed := f.git(laptop, "rev-parse", "HEAD")
+
+			res, gerr := CommitAndPushWorkspace(t.Context(), nil, work, CommitAndPushOptions{Author: author, Message: "save", Repository: CheckoutRepository{Kind: "repository", ID: &id}})
+			if gerr != nil || !res.Committed || res.PushError != tc.pushError || res.Pushed != (tc.pushError == "") {
+				t.Fatalf("save: %+v %+v", res, gerr)
+			}
+			if got := f.git(work, "show", "HEAD:README.md"); got != "demo edited" {
+				t.Fatalf("the save lost its own change: %q", got)
+			}
+			if status := f.git(work, "status", "--porcelain=v1"); status != "" {
+				t.Fatalf("checkout left unsettled: %q", status)
+			}
+			head := f.git(remote, "rev-parse", "main")
+			if tc.pushError != "" {
+				if head != pushed || f.git(remote, "show", "main:README.md") != "from the owner's computer" {
+					t.Fatalf("a conflicting save replaced what the owner pushed: %s", head)
+				}
+				return
+			}
+			if got := f.git(remote, "show", "main:from-laptop.md") + "|" + f.git(remote, "show", "main:README.md"); got != "from the owner's computer|demo edited" {
+				t.Fatalf("the project lost one side: %q", got)
+			}
+			if f.git(remote, "merge-base", "--is-ancestor", pushed, "main") != "" {
+				t.Fatal("the owner's commit is not in the project's history")
+			}
+		})
+	}
+}
