@@ -303,24 +303,20 @@ func (s *PersistenceService) defaultReadUser(ctx context.Context, slug string) (
 			return PersistenceUser{}, err
 		}
 	}
-	var rosterRes struct {
-		Assignments []struct {
-			UID   string `json:"uid"`
-			Epoch int64  `json:"epoch"`
-			State string `json:"state"`
-		} `json:"assignments"`
-	}
-	rosterLoaded := false
 	admit := func(candidate string) (*PersistenceUser, error) {
 		u, err := readSnapshot(candidate)
 		if err != nil {
 			return nil, err
 		}
-		if !rosterLoaded {
-			if err := post("assignment-roster", map[string]any{"revisionId": gwID}, &rosterRes); err != nil {
-				return nil, err
-			}
-			rosterLoaded = true
+		var rosterRes struct {
+			Assignments []struct {
+				UID   string `json:"uid"`
+				Epoch int64  `json:"epoch"`
+				State string `json:"state"`
+			} `json:"assignments"`
+		}
+		if err := post("assignment-roster", map[string]any{"revisionId": gwID}, &rosterRes); err != nil {
+			return nil, err
 		}
 		var foundCount int
 		for _, row := range rosterRes.Assignments {
