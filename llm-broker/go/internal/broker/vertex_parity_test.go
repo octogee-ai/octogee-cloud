@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -305,5 +306,77 @@ func TestVertexLocalCatalogAndErrors(t *testing.T) {
 				t.Errorf("meter errors: %d", meterErrors)
 			}
 		})
+	}
+}
+
+func TestVertexCatalogModelsReachServedRoutes(t *testing.T) {
+	h, _, _, cleanup := testBrokerEnv(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("unexpected upstream call") }), func(_ *pgstore.InMemoryStateStore, tokens *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, d *AppDeps) {
+		d.Vertex = vertexFixture()
+		d.Vertex.Prices = VertexModelPriceTable{}
+		owner := "u1"
+		tokens.PutToken("ogk_gw1_v", model.ModelBrokerTokenRecord{Provider: model.ProviderVertex, Purpose: model.PurposeModel, OwnerUID: &owner, GatewayID: "gw1", SecretName: "agent-model-token"})
+	})
+	defer cleanup()
+	routes := map[string]string{"anthropic-messages": "/v1/messages", "openai-completions": "/v1/chat/completions"}
+	entries := ModelCatalogForProvider("vertex")
+	if len(entries) == 0 {
+		t.Fatal("empty Vertex catalog")
+	}
+	for _, entry := range entries {
+		route, known := routes[entry.API]
+		if !known {
+			t.Errorf("%s: API %q has no broker route", entry.ID, entry.API)
+			continue
+		}
+		id := strings.TrimPrefix(entry.ID, "vertex/")
+		w := brokerCall(h, route, "ogk_gw1_v", `{"model":"`+id+`","messages":[],"max_tokens":8}`)
+		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), id) {
+			t.Errorf("%s on %s: %d %.160s, want the unpriced-model refusal", id, route, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestRefusedEndpointIsLoggedWithoutCallerText(t *testing.T) {
+	type entry struct {
+		msg    string
+		fields map[string]any
+	}
+	var logged []entry
+	h, _, _, cleanup := testBrokerEnv(t, http.NotFoundHandler(), func(_ *pgstore.InMemoryStateStore, tokens *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, d *AppDeps) {
+		d.Log = func(msg string, fields map[string]any) { logged = append(logged, entry{msg, fields}) }
+		owner := "u1"
+		tokens.PutToken("ogk_gw1_v", model.ModelBrokerTokenRecord{Provider: model.ProviderVertex, Purpose: model.PurposeModel, OwnerUID: &owner, GatewayID: "gw1", SecretName: "agent-model-token"})
+	})
+	defer cleanup()
+	for _, tc := range []struct {
+		path, shape string
+		provider    any
+	}{
+		{"/chat/completions", "/chat/completions", nil},
+		{"/v1/v1/messages", "/v1/v1/messages", nil},
+		{"/v1/secret-path-text/messages", "/v1/*/messages", nil},
+		{"/" + strings.Repeat("secret-path-text/", 40), "/*/*/*/*/*/*/...", nil},
+		{"/v1/responses", "/v1/responses", "vertex"},
+	} {
+		logged = nil
+		w := brokerCall(h, tc.path+"?q=secret-query", "ogk_gw1_v", `{"model":"gemini-3.8-flash","messages":[{"role":"user","content":"secret-prompt"}]}`)
+		if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "unsupported LLM broker endpoint") {
+			t.Errorf("%s: %d %s", tc.shape, w.Code, w.Body.String())
+		}
+		if len(logged) != 1 || logged[0].msg != "llm-broker endpoint refused" {
+			t.Errorf("%s: logged %v, want one refusal line", tc.shape, logged)
+			continue
+		}
+		if got := logged[0].fields; got["pathShape"] != tc.shape || got["method"] != "POST" || got["provider"] != tc.provider {
+			t.Errorf("%s: fields %v", tc.shape, got)
+		}
+		if line := fmt.Sprint(logged); strings.Contains(line, "secret") || strings.Contains(line, "ogk_") {
+			t.Errorf("%s: caller text reached the log: %s", tc.shape, line)
+		}
+	}
+	logged = nil
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("SECRET-METHOD", "/chat/completions", nil))
+	if len(logged) != 1 || logged[0].fields["method"] != "*" {
+		t.Errorf("unknown method: logged %v, want one line with method *", logged)
 	}
 }

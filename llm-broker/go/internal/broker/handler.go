@@ -44,6 +44,7 @@ const (
 	chatCompletionsPath              = "/v1/chat/completions"
 	defaultProjectedAPITokenPath     = "/var/run/secrets/octogee-api/token"
 	k8sSATokenHeader                 = "x-k8s-sa-token"
+	maxLoggedPathSegments            = 6
 )
 
 var (
@@ -58,6 +59,8 @@ var (
 		model.ProviderMeta:       {"POST /v1/responses"},
 	}
 	allowedOpenAIEmbeddingEndpoints = []string{"POST /v1/embeddings"}
+	knownMethods                    = []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions}
+	knownPathSegments               = []string{"v1", "models", "messages", "count_tokens", "chat", "completions", "responses", "embeddings", "catalog"}
 
 	forbiddenResponseHeaders = map[string]struct{}{
 		"connection":          {},
@@ -407,7 +410,37 @@ func (h *BrokerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handleV1Proxy(w, r)
 		return
 	}
+	h.refuseEndpoint(w, r, nil)
+}
+
+func (h *BrokerHandler) refuseEndpoint(w http.ResponseWriter, r *http.Request, record *model.ModelBrokerTokenRecord) {
+	if h.deps.Log != nil {
+		method := r.Method
+		if !slices.Contains(knownMethods, method) {
+			method = "*"
+		}
+		fields := map[string]any{"method": method, "pathShape": endpointPathShape(r.URL.Path)}
+		if record != nil {
+			fields["provider"] = string(record.Provider)
+			fields["purpose"] = string(record.Purpose)
+			fields["gatewayId"] = record.GatewayID
+		}
+		h.deps.Log("llm-broker endpoint refused", fields)
+	}
 	h.writeJSONError(w, http.StatusNotFound, "unsupported LLM broker endpoint")
+}
+
+func endpointPathShape(pathname string) string {
+	segments := strings.SplitN(strings.Trim(pathname, "/"), "/", maxLoggedPathSegments+1)
+	for i, segment := range segments {
+		switch {
+		case i == maxLoggedPathSegments:
+			segments[i] = "..."
+		case !slices.Contains(knownPathSegments, segment):
+			segments[i] = "*"
+		}
+	}
+	return "/" + strings.Join(segments, "/")
 }
 
 func (h *BrokerHandler) handleHealthz(w http.ResponseWriter) {
@@ -660,7 +693,7 @@ func (h *BrokerHandler) handleV1Proxy(w http.ResponseWriter, r *http.Request) {
 
 	pathname := r.URL.Path
 	if !isAllowedEndpoint(r.Method, pathname) {
-		h.writeJSONError(w, http.StatusNotFound, "unsupported LLM broker endpoint")
+		h.refuseEndpoint(w, r, nil)
 		return
 	}
 
@@ -719,7 +752,7 @@ func (h *BrokerHandler) handleV1Proxy(w http.ResponseWriter, r *http.Request) {
 	record := *recordPtr
 
 	if !isProviderAllowedEndpoint(record, r.Method, pathname) {
-		h.writeJSONError(w, http.StatusNotFound, "unsupported LLM broker endpoint")
+		h.refuseEndpoint(w, r, &record)
 		return
 	}
 
