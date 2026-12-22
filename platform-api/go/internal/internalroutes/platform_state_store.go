@@ -44,6 +44,7 @@ type PlatformStateAPIStore interface {
 	PutUserSecret(ctx context.Context, uid string, secret platformstate.UserSecret) error
 	DeleteUserSecret(ctx context.Context, uid, secretID string) error
 	RefuseWhileMoving(ctx context.Context, uid string) error
+	RefuseSetup(ctx context.Context, uid string) error
 	ListUserConnectors(context.Context, string, string) ([]map[string]any, error)
 	PutConnector(context.Context, map[string]any) error
 	CreateConnectFlow(ctx context.Context, flow map[string]any) error
@@ -289,10 +290,29 @@ func (a *FullPlatformStateAdapter) ListAllProjectsByOwner(ctx context.Context, u
 	return a.Store.Workspaces.ListProjectsByOwner(ctx, uid)
 }
 
+func refuseWhileAnyMoves(ctx context.Context, tx *platformstate.Store, uids ...string) error {
+	for _, uid := range uids {
+		if err := tx.Users.RefuseWhileMoving(ctx, uid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (a *FullPlatformStateAdapter) PutWorkspaceProject(ctx context.Context, project map[string]any) error {
 	owner, _ := project["ownerUid"].(string)
+	workspaceSlug, _ := project["workspaceSlug"].(string)
+	projectSlug, _ := project["projectSlug"].(string)
 	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.put"}, func(tx *platformstate.Store) error {
-		if err := tx.Users.RefuseWhileMoving(ctx, owner); err != nil {
+		owners := []string{owner}
+		stored, err := tx.Workspaces.GetProject(ctx, workspaceSlug, projectSlug)
+		if err != nil {
+			return err
+		}
+		if stored != nil && stored.OwnerUID != owner {
+			owners = append(owners, stored.OwnerUID)
+		}
+		if err := refuseWhileAnyMoves(ctx, tx, owners...); err != nil {
 			return err
 		}
 		return tx.Workspaces.PutProject(ctx, project)
@@ -316,10 +336,8 @@ func (a *FullPlatformStateAdapter) PatchWorkspaceProject(ctx context.Context, wo
 			}
 			after, token := patchedProject(*before, patch), secret != nil && secret.PersonalToken != ""
 			if usersnapshot.ProjectServes(*before, token) != usersnapshot.ProjectServes(after, token) || before.OwnerUID != after.OwnerUID {
-				for _, uid := range []string{before.OwnerUID, after.OwnerUID} {
-					if err := tx.Users.RefuseWhileMoving(ctx, uid); err != nil {
-						return err
-					}
+				if err := refuseWhileAnyMoves(ctx, tx, before.OwnerUID, after.OwnerUID); err != nil {
+					return err
 				}
 			}
 		}

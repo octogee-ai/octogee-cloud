@@ -275,6 +275,24 @@ func TestPostgresProjectSettings(t *testing.T) {
 	p, err = db.Workspaces.GetProject(ctx, "alice", "app")
 	must(err)
 	must(db.Workspaces.PatchProject(ctx, "alice", "app", map[string]any{"provisioningState": "failed"}, p.Revision))
+	calls = nil
+	for _, status := range []string{"suspended", "deletion_scheduled", "erasing"} {
+		must(db.Users.Patch(ctx, "u1", map[string]any{"accountLifecycle": map[string]any{"status": status}}, nil))
+		if res := retry(403, `"code":"account_inactive"`); res.Header().Get("Retry-After") != "" {
+			t.Fatalf("a closed account must not be retried: %v", res.Header())
+		}
+		req := httptest.NewRequest("POST", "/", strings.NewReader(`{"name":"Tide","slug":"tide","actorUid":"u1"}`))
+		req.SetPathValue("slug", "alice")
+		res := httptest.NewRecorder()
+		NewProductProjectHandler(deps).ServeHTTP(res, req)
+		if res.Code != 403 || !strings.Contains(res.Body.String(), `"code":"account_inactive"`) {
+			t.Fatalf("create for a %s account returned %d %s", status, res.Code, res.Body)
+		}
+	}
+	if created, err := db.Workspaces.GetProject(ctx, "alice", "tide"); err != nil || created != nil || len(calls) != 0 || n != 3 {
+		t.Fatalf("refused changes left project %+v calls %v agent setups %d err %v", created, calls, n, err)
+	}
+	must(db.Users.Patch(ctx, "u1", map[string]any{"accountLifecycle": map[string]any{"status": "active"}}, nil))
 	retry(200, `"channelId":"ch"`)
 	p, err = db.Workspaces.GetProject(ctx, "alice", "app")
 	must(err)

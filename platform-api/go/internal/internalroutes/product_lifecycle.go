@@ -177,7 +177,7 @@ func (d PlatformStateAPIDeps) syncAgent(w http.ResponseWriter, r *http.Request, 
 	ctx := r.Context()
 	provision := b["provision"] == true || (!updated && b["deliver"] != true)
 	if provision {
-		if err := d.refuseAgentSetup(ctx, p); writeOwnerBusy(w, err) {
+		if err := d.refuseAgentSetup(ctx, p); writeOwnerRefusal(w, err) {
 			return false
 		} else if err != nil {
 			server.WriteError(w, 503, "store_unavailable")
@@ -199,7 +199,7 @@ func (d PlatformStateAPIDeps) syncAgent(w http.ResponseWriter, r *http.Request, 
 			}
 			agent["identity"] = identity
 		}
-		if err := d.updateAgent(ctx, p, agent); writeOwnerBusy(w, err) {
+		if err := d.updateAgent(ctx, p, agent); writeOwnerRefusal(w, err) {
 			return false
 		} else if err != nil {
 			server.WriteError(w, 409, "project_patch_conflict")
@@ -225,7 +225,7 @@ func (d PlatformStateAPIDeps) syncAgent(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 	if provision {
-		if err := d.ProvisionProjectAgent(ctx, p.OwnerUID, p.WorkspaceSlug, p.ProjectSlug); writeOwnerBusy(w, err) {
+		if err := d.ProvisionProjectAgent(ctx, p.OwnerUID, p.WorkspaceSlug, p.ProjectSlug); writeOwnerRefusal(w, err) {
 			return false
 		} else if err != nil {
 			server.WriteError(w, 502, "project_agent_failed")
@@ -244,10 +244,11 @@ func (d PlatformStateAPIDeps) failAgentSetup(ctx context.Context, p *platformsta
 	_ = d.updateAgent(ctx, p, agent)
 }
 
-// refuseAgentSetup returns an error while a move holds the owner. It records a
-// refused first setup as failed, because products offer to repeat only those.
+// refuseAgentSetup returns an error while a move holds the owner or if the
+// account is not active. It records a refused first setup as failed, because
+// products offer to repeat only those.
 func (d PlatformStateAPIDeps) refuseAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject) error {
-	err := d.Store.RefuseWhileMoving(ctx, p.OwnerUID)
+	err := d.Store.RefuseSetup(ctx, p.OwnerUID)
 	if agent := agentObject(p.Agent); err != nil && agent["status"] == "provisioning" && agent["activationId"] == nil {
 		d.failAgentSetup(ctx, p, agent)
 	}

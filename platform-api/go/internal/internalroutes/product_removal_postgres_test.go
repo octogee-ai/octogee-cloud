@@ -2,6 +2,7 @@ package internalroutes
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"os"
 	"slices"
@@ -213,6 +214,8 @@ func TestPostgresProjectChangesRefusedWhileAMoveHoldsTheOwner(t *testing.T) {
 	call("POST", "/app/agent/sync", `{"actorUid":"u1","provision":true}`, 409, "owner_moving")
 	call("POST", "/app/retry-provisioning", `{"actorUid":"u1"}`, 409, "owner_moving")
 	call("POST", "", added, 409, "owner_moving")
+	call("POST", "", `{"projectSlug":"app","ownerUid":"u2","commercialLifecycleStatus":"archived"}`, 409, "owner_moving")
+	call("POST", "", `{"projectSlug":"app","commercialLifecycleStatus":"archived"}`, 409, "owner_moving")
 	rows, err := db.Workspaces.ListProjects(ctx, "alice")
 	must(err)
 	u, err := db.Users.Get(ctx, "u1")
@@ -233,6 +236,12 @@ func TestPostgresProjectChangesRefusedWhileAMoveHoldsTheOwner(t *testing.T) {
 	}
 
 	release()
+	must(db.Users.Patch(ctx, "u1", map[string]any{"accountLifecycle": map[string]any{"status": "deletion_scheduled"}}, nil))
+	call("POST", "/app/agent/sync", `{"actorUid":"u1","provision":true}`, 403, "account_inactive")
+	if len(calls) != 0 {
+		t.Fatalf("agent setup for a closing account called %v", calls)
+	}
+	must(db.Users.Patch(ctx, "u1", map[string]any{"accountLifecycle": map[string]any{"status": "active"}}, nil))
 	call("POST", "", added, 201, `"new"`)
 	call("DELETE", "/app", "", 409, "owner_moving")
 	if p, err := db.Workspaces.GetProject(ctx, "alice", "app"); err != nil || p == nil {
@@ -240,6 +249,63 @@ func TestPostgresProjectChangesRefusedWhileAMoveHoldsTheOwner(t *testing.T) {
 	}
 	release()
 	call("DELETE", "/app", "", 204, "")
+}
+
+func TestPostgresArchiveAndRestoreThatAMoveOvertakesFinishWhenRepeated(t *testing.T) {
+	ctx, db := t.Context(), removalStore(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const agent = "octogee-alice-proj-app-coach"
+	must(db.Users.AddAgents(ctx, "u1", []string{agent}))
+	overtake, repoArchived := false, false
+	transport := rtFunc(func(r *http.Request) (*http.Response, error) {
+		var body struct{ Archived bool }
+		if r.Method != "PATCH" || r.URL.Path != "/api/v1/repos/alice/app" || json.NewDecoder(r.Body).Decode(&body) != nil {
+			t.Errorf("unexpected host request %s %s", r.Method, r.URL.Path)
+		}
+		repoArchived = body.Archived
+		if overtake {
+			must(db.Users.SetFence(ctx, "u1", "migration", map[string]any{"operationId": "move", "state": "preparing", "startedAt": 100}, "absent"))
+		}
+		return projectResponse(200, `{"name":"app","id":8,"owner":{"login":"alice"},"full_name":"alice/app"}`), nil
+	})
+	git, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{APIBaseURL: "https://gitea.test/api/v1", HTTPClient: &http.Client{Transport: transport}, Token: func() string { return "fixture" }})
+	must(err)
+	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, GitHost: git})
+	archived := func() bool {
+		t.Helper()
+		p, err := db.Workspaces.GetProject(ctx, "alice", "app")
+		must(err)
+		return p.Archived != nil && *p.Archived
+	}
+	for _, action := range []string{"archive", "restore"} {
+		want := action == "archive"
+		path := "/workspaces/alice/projects/app/" + action
+		overtake = true
+		if r := productCall(h, "POST", path, ""); r.Code != 409 || !strings.Contains(r.Body.String(), "owner_moving") {
+			t.Fatalf("%s that a move overtook returned %d %s", action, r.Code, r.Body)
+		}
+		if archived() == want || repoArchived != want {
+			t.Fatalf("%s during a move left project archived %t, repository archived %t", action, archived(), repoArchived)
+		}
+		must(db.Users.SetFence(ctx, "u1", "migration", platformstate.Clear, nil))
+		overtake = false
+		if r := productCall(h, "POST", path, ""); r.Code != 200 {
+			t.Fatalf("repeated %s returned %d %s", action, r.Code, r.Body)
+		}
+		if archived() != want || repoArchived != want {
+			t.Fatalf("repeated %s left project archived %t, repository archived %t", action, archived(), repoArchived)
+		}
+	}
+	u, err := db.Users.Get(ctx, "u1")
+	must(err)
+	if !slices.Contains(u.Agents.AgentIDs, agent) {
+		t.Fatalf("restored project's agent is missing from %v", u.Agents.AgentIDs)
+	}
 }
 
 func TestPostgresAgentSetupThatAMoveOvertakesKeepsTheRoster(t *testing.T) {

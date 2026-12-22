@@ -1058,7 +1058,7 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 			projDoc["repoSource"] = map[string]any{"provider": ghRepo.Provider, "owner": ghRepo.Owner, "repo": ghRepo.Repo}
 			projDoc["checkoutEnabled"] = false
 		}
-		if err := deps.Store.PutWorkspaceProject(r.Context(), projDoc); ownerBusy(w, err, "Try creating this project again in a few minutes.") {
+		if err := deps.Store.PutWorkspaceProject(r.Context(), projDoc); ownerRefused(w, err, "Try creating this project again in a few minutes.") {
 			return
 		} else if err != nil {
 			server.WriteError(w, http.StatusInternalServerError, "Failed to reserve project")

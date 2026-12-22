@@ -29,7 +29,7 @@ func retryState(p *platformstate.WorkspaceProject) string {
 func claimProjectRetry(ctx context.Context, s *platformstate.Store, p *platformstate.WorkspaceProject, at int64) (*platformstate.WorkspaceProject, string, error) {
 	var channel string
 	err := s.Transaction(ctx, platformstate.TransactionOptions{Label: "project-retry.claim"}, func(tx *platformstate.Store) error {
-		if err := tx.Users.RefuseWhileMoving(ctx, p.OwnerUID); err != nil {
+		if err := tx.Users.RefuseSetup(ctx, p.OwnerUID); err != nil {
 			return err
 		}
 		wid, pid := p.WorkspaceSlug, p.ProjectSlug
@@ -139,7 +139,7 @@ func retryProvisioning(deps ProjectsDeps, now func() time.Time) settingsHandler 
 			server.WriteJSON(w, 409, map[string]string{"error": errCannotRetry.Error(), "code": "project_not_retryable"})
 			return
 		}
-		if ownerBusy(w, err, "Try setting up this project again in a few minutes.") {
+		if ownerRefused(w, err, "Try setting up this project again in a few minutes.") {
 			return
 		}
 		if err != nil {

@@ -85,18 +85,22 @@ func settingsFailure(w http.ResponseWriter, err error, msg string) {
 	server.WriteError(w, 500, msg)
 }
 
-// ownerBusy answers a change that a move of the owner's workspace or another
-// writer refused. Callers show the text to the user.
-func ownerBusy(w http.ResponseWriter, err error, next string) bool {
-	status, code := server.RetryLater(w, err)
-	if code == "" {
+// ownerRefused answers a change that a move of the owner's workspace, another
+// writer or a closed account refused. Callers show the text to the user.
+func ownerRefused(w http.ResponseWriter, err error, next string) bool {
+	status, code := server.OwnerRefusal(w, err)
+	text := ""
+	switch code {
+	case "":
 		return false
+	case "account_inactive":
+		text = "This account is not active."
+	case "owner_moving":
+		text = "Your workspace is being moved right now. " + next
+	default:
+		text = "Your workspace is busy right now. " + next
 	}
-	reason := "Your workspace is being moved right now. "
-	if code != "owner_moving" {
-		reason = "Your workspace is busy right now. "
-	}
-	server.WriteJSON(w, status, map[string]string{"error": reason + next, "code": code})
+	server.WriteJSON(w, status, map[string]string{"error": text, "code": code})
 	return true
 }
 
@@ -257,7 +261,7 @@ func mountSettings(mux *http.ServeMux, deps ProjectsDeps, now func() time.Time) 
 		if deps.ProvisionAgent != nil {
 			err = deps.ProvisionAgent(r.Context(), p.OwnerUID, p.WorkspaceSlug, p.ProjectSlug)
 		}
-		if ownerBusy(w, err, "Try setting up this agent again in a few minutes.") {
+		if ownerRefused(w, err, "Try setting up this agent again in a few minutes.") {
 			return
 		}
 		if err != nil {

@@ -48,6 +48,7 @@ func (m *mockPlatformStore) GetUser(_ context.Context, uid string) (*platformsta
 	return m.users[uid], nil
 }
 func (m *mockPlatformStore) RefuseWhileMoving(context.Context, string) error { return nil }
+func (m *mockPlatformStore) RefuseSetup(context.Context, string) error       { return nil }
 func (m *mockPlatformStore) GetManyUsers(_ context.Context, uids []string) (map[string]platformstate.PlatformUserRecord, error) {
 	out := map[string]platformstate.PlatformUserRecord{}
 	for _, id := range uids {
