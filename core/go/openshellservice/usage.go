@@ -15,6 +15,10 @@ import (
 // ErrReportLimit requires a compacted history. Retrying cannot reduce journal size.
 var ErrReportLimit = errors.New("OpenShell report exceeds the replay limit")
 
+// Separate rows keep collection off the admission lock. A transition
+// reads the maximum after acquiring placement locks, never FOR UPDATE.
+const usageFloor = `(SELECT max(observed_at) FROM openshell_test.usage_clock)`
+
 const usageSchema = `
 CREATE TABLE IF NOT EXISTS openshell_test.usage_sources (
     worker text NOT NULL, boot text NOT NULL, anchor bigint NOT NULL,
@@ -41,6 +45,24 @@ CREATE INDEX IF NOT EXISTS os_dispute_scope ON openshell_test.usage_disputes
     ((body->>'tenantId'),(body->>'builderId'));
 CREATE INDEX IF NOT EXISTS os_dispute_placement_time ON openshell_test.usage_disputes
     ((body->>'placementId'),((body->>'unixMs')::bigint));
+-- Seed once under New's schema lock, including prior disputed batches.
+DO $clock$
+BEGIN
+ IF to_regclass('openshell_test.usage_clock') IS NULL THEN
+    CREATE TABLE openshell_test.usage_clock (
+        worker text PRIMARY KEY, observed_at timestamptz NOT NULL
+    );
+    INSERT INTO openshell_test.usage_clock
+    SELECT worker, timestamptz 'epoch' + max((body->>'unixMs')::bigint)*interval '1 millisecond'
+    FROM (
+        SELECT worker, body FROM openshell_test.usage_events
+        UNION ALL SELECT worker, body FROM openshell_test.usage_disputes
+        UNION ALL SELECT worker, fact FROM openshell_test.usage_sources
+            CROSS JOIN LATERAL jsonb_array_elements(conflict) fact
+    ) history GROUP BY worker;
+    CREATE INDEX os_usage_clock ON openshell_test.usage_clock(observed_at);
+ END IF;
+END $clock$;
 `
 
 // Collect appends authenticated TEST facts for one boot, numbered from one.
@@ -53,7 +75,7 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 	}
 	first := events[0]
 	placements := make([]string, 0, len(events))
-	var high int64
+	var high, latest int64
 	for _, e := range events {
 		if e.Environment != "test" || e.WorkerID != workerID || e.BootID != first.BootID ||
 			usage.Validate(e) != nil || e.Sequence == math.MaxInt64 || e.MonotonicMS > e.UnixMS {
@@ -61,6 +83,7 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 		}
 		placements = append(placements, e.PlacementID)
 		high = max(high, e.Sequence)
+		latest = max(latest, e.UnixMS)
 	}
 	batch, err := json.Marshal(events)
 	if err != nil {
@@ -69,6 +92,16 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 	var conflict bool
 	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if err := validateBindings(ctx, tx, placements, events); err != nil {
+			return err
+		}
+		// Placement locks precede the per-worker clock and boot row.
+		// Commit this bound with the journal, including quarantined facts.
+		// Skip the write on replays or out-of-order delivery.
+		if _, err := tx.Exec(ctx, `INSERT INTO openshell_test.usage_clock AS c (worker, observed_at)
+            SELECT $1::text,$2::timestamptz WHERE NOT EXISTS (
+                SELECT 1 FROM openshell_test.usage_clock WHERE worker=$1 AND observed_at >= $2)
+            ON CONFLICT(worker) DO UPDATE SET observed_at=excluded.observed_at
+            WHERE c.observed_at < excluded.observed_at`, workerID, time.UnixMilli(latest)); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor)
@@ -177,7 +210,7 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
 		p, ok := placements[e.PlacementID]
 		if !ok || p.PlacementID != e.PlacementID || p.WorkerID != e.WorkerID || p.TenantID != e.TenantID ||
 			p.BuilderID != e.BuilderID || p.Epoch != uint64(e.Epoch) || p.ReservedAt.IsZero() ||
-			e.UnixMS < p.ReservedAt.UnixMilli() || e.UnixMS > now.UnixMilli() ||
+			e.UnixMS < p.ReservedAt.UnixMilli() ||
 			p.Receipt != nil && e.UnixMS > p.Receipt.VerifiedAt.UnixMilli() {
 			return pool.ErrStale
 		}
@@ -196,16 +229,19 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
 		// fencing. Resource and allocation evidence remains meaningful
 		// during cleanup until the verified receipt. Keep late session
 		// stops in sequence but quarantine their attempts in Report.
+		replayOnly := e.UnixMS > now.UnixMilli()
 		switch e.Kind {
 		case usage.AllocationStart, usage.SessionStart, usage.WorkloadStart:
 			if e.UnixMS > cutoff {
 				return pool.ErrStale
 			}
-			if e.UnixMS == cutoff {
-				boundary = append(boundary, e)
-			}
+			replayOnly = replayOnly || e.UnixMS == cutoff
+		}
+		if replayOnly {
+			boundary = append(boundary, e)
 		}
 	}
+	// A clock rollback may also put a committed fact ahead of now.
 	// Events have millisecond precision. If a start committed immediately
 	// before a fence in that same millisecond, permit its exact replay.
 	// A new start at the boundary is ambiguous and must stay rejected.

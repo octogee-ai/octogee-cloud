@@ -15,14 +15,29 @@ import (
 )
 
 func TestCancelTerminatesProvider(t *testing.T) {
+	cancelBlockedProvider(t, "")
+}
+
+func cancelBlockedProvider(t *testing.T, beforeReady string) {
+	t.Helper()
 	c := processClient(t)
 	dir := c.config.ClientTLSDir
 	c.config.Binary = filepath.Join(dir, "helper.sh")
-	// Exercise cancellation independently of the prohibition on forking.
+	fifo := filepath.Join(dir, "hold")
+	if err := unix.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// If cancellation leaks the provider, release it to perform a late
+	// mutation rather than leaving the test's child blocked indefinitely.
+	t.Cleanup(func() { releaseProvider(fifo) })
 	script := `#!/bin/sh
-cd "$XDG_CONFIG_HOME" || exit 1
+set -eu
+cd "$XDG_CONFIG_HOME"
+exec 3<>hold
+` + beforeReady + `
 echo ready > started
-while :; do :; done
+read -r finish <&3
+echo late > mutation
 `
 	if err := os.WriteFile(c.config.Binary, []byte(script), 0700); err != nil {
 		t.Fatal(err)
@@ -47,7 +62,18 @@ while :; do :; done
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation, got %v", err)
 	}
+	assertProviderStopped(t, fifo)
+	if _, err := os.Stat(filepath.Join(dir, "mutation")); !os.IsNotExist(err) {
+		t.Fatal("late provider mutation", err)
+	}
+}
 
+func releaseProvider(fifo string) {
+	writer, err := os.OpenFile(fifo, os.O_WRONLY|unix.O_NONBLOCK, 0)
+	if err == nil {
+		_, _ = writer.WriteString("finish\n")
+		writer.Close()
+	}
 }
 
 func TestExitedLeaderCannotLeaveProviderHelper(t *testing.T) {
@@ -57,8 +83,13 @@ func TestExitedLeaderCannotLeaveProviderHelper(t *testing.T) {
 			dir := c.config.ClientTLSDir
 			c.config.Binary = filepath.Join(dir, "early-exit.sh")
 			script := `#!/bin/sh
-cd "$XDG_CONFIG_HOME" || exit 1
+set -eu
+cd "$XDG_CONFIG_HOME"
+echo attempting > attempt
 ( sleep 0.3; echo late > mutation ) ` + redirect + ` &
+# Darwin can reject fork with EPERM. Never report success unless a
+# background child actually exists.
+[ -n "${!:-}" ] && kill -0 "$!" || exit 1
 echo response
 exit 0
 `
@@ -66,6 +97,9 @@ exit 0
 				t.Fatal(err)
 			}
 			_, err := c.command(t.Context(), "workspace", "list")
+			if _, statErr := os.Stat(filepath.Join(dir, "attempt")); statErr != nil {
+				t.Fatal("fixture never attempted the background launch", statErr)
+			}
 			if err == nil {
 				t.Error("provider success accepted with a live helper")
 			}
@@ -176,7 +210,12 @@ read -r finish <&3
 		t.Fatal(err)
 	}
 	_ = proc.Wait()
-	deadline = time.Now().Add(2 * time.Second)
+	assertProviderStopped(t, fifo)
+}
+
+func assertProviderStopped(t *testing.T, fifo string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
 	for {
 		writer, err := os.OpenFile(fifo, os.O_WRONLY|unix.O_NONBLOCK, 0)
 		if errors.Is(err, unix.ENXIO) {
@@ -188,7 +227,7 @@ read -r finish <&3
 		if time.Now().After(deadline) {
 			_, _ = writer.WriteString("finish\n")
 			writer.Close()
-			t.Fatal("provider survived controller crash")
+			t.Fatal("provider still has a live FIFO reader after shutdown")
 		}
 		writer.Close()
 		time.Sleep(10 * time.Millisecond)

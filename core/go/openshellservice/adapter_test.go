@@ -194,6 +194,7 @@ func TestLateProviderMaterialization(t *testing.T) {
 	if err != nil || st.RemovedAt == nil || !st.RemovedAt.After(*first.RemovedAt) {
 		t.Fatal(st, err)
 	}
+	proof.RemovalGeneration = st.Placement.RemovalGeneration
 	proof.VerifiedAt = *st.RemovedAt
 	if _, err = s.Verify(ctx, proof); err != nil {
 		t.Fatal(err)

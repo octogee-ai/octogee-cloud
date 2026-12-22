@@ -29,7 +29,7 @@ func (c *Client) command(ctx context.Context, args ...string) ([]byte, error) {
 	var out output
 	cmd.Stdout = &out
 	cmd.WaitDelay = time.Second
-	err := runCLI(cmd)
+	err := runCLI(ctx, cmd)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}

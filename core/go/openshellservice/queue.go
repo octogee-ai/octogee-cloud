@@ -30,11 +30,17 @@ func (s *Service) due(ctx context.Context, limit int) ([]queueClaim, error) {
 }
 
 func (s *Service) claim(ctx context.Context, limit int, cleanupFirst bool) ([]queueClaim, error) {
-	if limit <= 0 {
+	if limit <= 0 || len(s.routes) == 0 {
 		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, queueTimeout)
 	defer cancel()
+	// A newer replica may register workers after this one starts. Filter
+	// before the row lock so only a matching local route can delay a retry.
+	realms := make(map[string]string, len(s.routes))
+	for id, r := range s.routes {
+		realms[id] = r.realm
+	}
 	// Later picks see earlier updates in this transaction. Competing
 	// replicas skip locked rows instead of double-dispatching.
 	batch := new(pgx.Batch)
@@ -42,14 +48,15 @@ func (s *Service) claim(ctx context.Context, limit int, cleanupFirst bool) ([]qu
 		batch.Queue(`WITH candidate AS (
  SELECT id FROM openshell_test.placements
  WHERE body->>'phase' IN ('reserved','fenced') AND removed_at IS NULL
- AND retry_after<=now()
+ AND retry_after<=now() AND ($2::jsonb->>(body->>'workerId'))=body->>'realm'
  ORDER BY ((body->>'phase'='fenced')=$1) DESC,
  CASE WHEN retry_after='-infinity' THEN
- (COALESCE(body->>'fencedAt',body->>'reservedAt'))::timestamptz
+ COALESCE(NULLIF((body->>'fencedAt')::timestamptz,'0001-01-01T00:00:00Z'::timestamptz),
+          (body->>'reservedAt')::timestamptz)
  ELSE retry_after END,id
  LIMIT 1 FOR UPDATE SKIP LOCKED)
  UPDATE openshell_test.placements p SET retry_after=now()+interval '40 seconds'
- FROM candidate c WHERE p.id=c.id RETURNING p.id,p.retry_after,p.xmin`, cleanupFirst)
+ FROM candidate c WHERE p.id=c.id RETURNING p.id,p.retry_after,p.xmin`, cleanupFirst, realms)
 		cleanupFirst = !cleanupFirst
 	}
 	// An implicit batch can commit before the client decodes its results.

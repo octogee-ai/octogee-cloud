@@ -72,6 +72,51 @@ func TestQueueFairClaimsAndRetry(t *testing.T) {
 	}
 }
 
+func TestQueueClaimsOnlyLocallyRoutablePlacements(t *testing.T) {
+	ctx := t.Context()
+	older := configured(t)
+	if _, err := older.Command(ctx, request(0)); err != nil {
+		t.Fatal(err)
+	}
+
+	// A newer deployment registers another realm while the first replica
+	// is still running with the original route table.
+	routes := testRoutes()
+	second := routes["node"]
+	second.Realm, second.Endpoint = "other", "https://other.invalid:17670"
+	routes["second"] = second
+	newer, err := New(ctx, older.db, routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newer.Command(ctx, pool.Command{Op: "register", WorkerID: "second", Realm: "other", Region: "test", Resources: slot}); err != nil {
+		t.Fatal(err)
+	}
+	reserve := request(1)
+	reserve.TenantID = "tenant-b"
+	if r, err := newer.Command(ctx, reserve); err != nil || r.Placement.WorkerID != "second" {
+		t.Fatal("second worker unavailable", err)
+	}
+	if claims, err := older.due(ctx, 2); err != nil || len(claims) != 1 || claims[0].id != "p0" {
+		t.Fatal("older replica claimed unconfigured reservation", claims, err)
+	}
+	if claims, err := newer.due(ctx, 1); err != nil || len(claims) != 1 || claims[0].id != "p1" {
+		t.Fatal("reservation stranded on retry delay", claims, err)
+	}
+
+	if _, err := newer.Command(ctx, pool.Command{Op: "release", PlacementID: "p1", WorkerID: "second", Realm: "other", Epoch: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// Knowing a worker ID alone cannot authorize dispatch to a different realm.
+	older.routes["second"] = older.routes["node"]
+	if claims, err := older.due(ctx, 1); err != nil || len(claims) != 0 {
+		t.Fatal("wrong realm claimed cleanup", claims, err)
+	}
+	if claims, err := newer.due(ctx, 1); err != nil || len(claims) != 1 || claims[0].id != "p1" {
+		t.Fatal("cleanup stranded on retry delay", claims, err)
+	}
+}
+
 func TestQueuePartialClaimScanRollsBack(t *testing.T) {
 	s := queued(t, 1, 1)
 	ctx := t.Context()
@@ -105,7 +150,9 @@ CREATE TRIGGER break_claim BEFORE UPDATE ON openshell_test.placements
 func TestQueueOldRetryPrecedesFreshReservation(t *testing.T) {
 	s := queued(t, 0, 3)
 	ctx := t.Context()
-	if _, err := s.db.Exec(ctx, "UPDATE openshell_test.placements SET retry_after=now()-interval '1 hour' WHERE id='p2'"); err != nil {
+	// Older writers serialized zero time rather than omitting fencedAt.
+	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{fencedAt}','"0001-01-01T00:00:00Z"'::jsonb) WHERE id='p0';
+ UPDATE openshell_test.placements SET retry_after=now()-interval '1 hour' WHERE id='p2'`); err != nil {
 		t.Fatal(err)
 	}
 	ids, err := s.due(ctx, 1)

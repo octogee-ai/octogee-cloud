@@ -30,7 +30,7 @@ func isolatedCLI(ctx context.Context, binary string, args []string) *exec.Cmd {
 
 // Pdeathsig follows the creating thread, not just the controller process.
 // Keep that thread alive and unavailable to other goroutines through Wait.
-func runCLI(cmd *exec.Cmd) error {
+func runCLI(_ context.Context, cmd *exec.Cmd) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	return cmd.Run()

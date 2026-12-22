@@ -1,6 +1,7 @@
 package openshellworker
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -27,4 +28,10 @@ func TestDarwinQualificationRoutesOnly(t *testing.T) {
 	if got, err := c.command(t.Context(), "workspace", "list"); err != nil || string(got) != c.config.Endpoint+"\n" {
 		t.Fatal("local qualification unavailable", err)
 	}
+}
+
+// A suspended supervisor cannot react to EOF on the liveness pipe.
+func TestCancelSuspendedSupervisorTerminatesProvider(t *testing.T) {
+	cancelBlockedProvider(t, fmt.Sprintf(`[ "$PPID" -gt 1 ] && [ "$PPID" != "%d" ] || exit 1
+kill -STOP "$PPID"`, os.Getpid()))
 }

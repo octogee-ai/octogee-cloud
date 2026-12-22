@@ -2,10 +2,12 @@ package openshellworker
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"syscall"
 )
 
 // Darwin is only for local qualification. Even if the CLI resolves an
@@ -28,7 +30,7 @@ func qualificationProfile(args []string) string {
 
 const supervisor = "openshell-pool:qualification-supervisor"
 
-func isolatedCLI(ctx context.Context, binary string, args []string) *exec.Cmd {
+func isolatedCLI(_ context.Context, binary string, args []string) *exec.Cmd {
 	if qualificationProfile(args) == "" {
 		return nil
 	}
@@ -36,14 +38,17 @@ func isolatedCLI(ctx context.Context, binary string, args []string) *exec.Cmd {
 	if err != nil {
 		return nil
 	}
-	cmd := exec.CommandContext(ctx, self, append([]string{strconv.Itoa(os.Getpid()), binary}, args...)...)
+	// runCLI owns cancellation and reaping. CommandContext's WaitDelay
+	// could kill a stalled supervisor without killing its provider.
+	cmd := exec.Command(self, append([]string{strconv.Itoa(os.Getpid()), binary}, args...)...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Args[0] = supervisor
 	return cmd
 }
 
-// EOF on the private pipe signals both controller death and cancellation.
-// Never wait for a supervisor whose provider can still make progress.
-func runCLI(cmd *exec.Cmd) error {
+// EOF on the private pipe signals controller death. Explicit cancellation
+// kills the whole private process group even when its supervisor is stopped.
+func runCLI(ctx context.Context, cmd *exec.Cmd) error {
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		return err
@@ -54,8 +59,37 @@ func runCLI(cmd *exec.Cmd) error {
 	// accumulate across a multi-command check and exhaust the lease.
 	cmd.Env = append(cmd.Env, "GORACE=atexit_sleep_ms=0")
 	cmd.Stdin = reader
-	cmd.Cancel = writer.Close
-	return cmd.Run()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	out := cmd.Stdout
+	cmd.Stdout = nil
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	defer stdout.Close()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	// The supervisor holds stdout until exit. Keep its PID reserved through
+	// the last possible group signal by joining cancellation before Wait.
+	killGroup := func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	stopped := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		killGroup()
+		close(stopped)
+	})
+	_, copyErr := io.Copy(out, stdout)
+	if !stop() {
+		<-stopped
+	} else if copyErr != nil {
+		killGroup()
+	}
+	if err := cmd.Wait(); err != nil {
+		return err
+	}
+	return copyErr
 }
 
 func init() {

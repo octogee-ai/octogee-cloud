@@ -89,7 +89,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 		// A release or replacement claim can overtake a dispatcher during
 		// provider admission or a realm lock wait. Never inherit that work.
 		query := `SELECT body,clock_timestamp(),removed_at IS NOT NULL,
- (SELECT ` + clockFloor + ` FROM openshell_test.control WHERE singleton)
+ (SELECT GREATEST(` + clockFloor + `, ` + usageFloor + `) FROM openshell_test.control WHERE singleton)
  FROM openshell_test.placements WHERE id=$1`
 		args := []any{id}
 		if claim != nil {
@@ -217,8 +217,12 @@ func (s *Service) Recheck(ctx context.Context, id string) error {
 	if id == "" || len(id) > 63 {
 		return pool.ErrInvalid
 	}
-	tag, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET removed_at=NULL,retry_after='-infinity'
- WHERE id=$1 AND body->>'phase'='fenced' AND removed_at IS NOT NULL`, id)
+	// Generation zero is the original observation. Advance even if the
+	// rescan later fails so a retry cannot restore the withdrawn evidence.
+	tag, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET removed_at=NULL,retry_after='-infinity',
+ body=jsonb_set(body,'{removalGeneration}',to_jsonb(coalesce((body->>'removalGeneration')::bigint,0)+1))
+ WHERE id=$1 AND body->>'phase'='fenced' AND removed_at IS NOT NULL
+ AND coalesce((body->>'removalGeneration')::numeric,0) BETWEEN 0 AND 9223372036854775806`, id)
 	if err != nil {
 		return err
 	}
