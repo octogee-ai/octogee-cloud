@@ -31,6 +31,7 @@ const (
 	OpenClawScratchPath      = ".openclaw/tmp"
 	endOfOptions             = "--end-of-options"
 	githubPublishRequiredMsg = "GitHub project changes must be published through a pull request"
+	checkpointConflictMsg    = "the project has newer commits that change the same files; merge the fetched branch, resolve the conflicts and save again"
 )
 
 var (
@@ -1182,6 +1183,19 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 					Pushed:          false,
 					NothingToCommit: !committed,
 					PushError:       describeGitError(merr),
+				}, nil
+			}
+		} else if _, aerr := runner(ctx, dir, []string{"merge-base", "--is-ancestor", remoteRef, "HEAD"}, "", DefaultGitTimeout); aerr != nil {
+			// The private branch moved while this checkout held unsaved work.
+			// Join the two; never replace either side.
+			merge := []string{"-c", "user.name=" + opts.Author.Name, "-c", "user.email=" + opts.Author.Email, "merge", "--no-edit", "--no-overwrite-ignore", "--no-verify", endOfOptions, remoteRef}
+			if _, merr := runner(ctx, dir, merge, "", DefaultGitCommitTimeout); merr != nil {
+				_, _ = runner(ctx, dir, []string{"merge", "--abort"}, "", DefaultGitTimeout)
+				return CommitAndPushResult{
+					Committed:       committed,
+					Pushed:          false,
+					NothingToCommit: !committed,
+					PushError:       checkpointConflictMsg,
 				}, nil
 			}
 		}

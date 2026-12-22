@@ -76,3 +76,55 @@ func TestWorkspaceCheckpointLeavesProjectCheckoutsToTheirOwnRepositories(t *test
 		})
 	}
 }
+
+// A sync can move the private branch on the Git host while this checkout
+// holds work that has not been saved yet.
+func TestProjectSaveKeepsCommitsThatArrivedOnThePrivateBranch(t *testing.T) {
+	const branch = "octogee-" + githubCheckpointFixtureID
+	author := CommitAuthor{Name: "a", Email: "a@example.invalid"}
+	for _, tc := range []struct{ name, slug, arrived, pushError string }{
+		{"different files", "ines", "from-github.md", ""},
+		{"same file", "omar", "README.md", checkpointConflictMsg},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := pushableCheckout(t, tc.slug)
+			remote := filepath.Join(f.root, "store", tc.slug, "github_checkpoint_"+githubCheckpointFixtureID+".git")
+			f.git(f.root, "init", "-q", "--bare", "-b", branch, remote)
+			f.git(remote, "config", "http.receivepack", "true")
+			work := f.projectCheckout(tc.slug, "gh", "github_checkpoint_"+githubCheckpointFixtureID, branch)
+			f.git(work, "push", "-q", remote, branch)
+
+			other := filepath.Join(f.root, "sync")
+			f.git(f.root, "clone", "-q", remote, other)
+			f.write(filepath.Join(other, tc.arrived), "from GitHub\n")
+			f.git(other, "add", tc.arrived)
+			f.git(other, "-c", "user.name=s", "-c", "user.email=s@example.invalid", "commit", "-qm", "arrived")
+			f.git(other, "push", "-q", "origin", branch)
+			arrived := f.git(other, "rev-parse", "HEAD")
+
+			res, gerr := CommitAndPushWorkspace(t.Context(), nil, work, CommitAndPushOptions{Author: author, Message: "save", Repository: CheckoutRepository{Kind: "project-checkpoint"}})
+			if gerr != nil || !res.Committed || res.PushError != tc.pushError || res.Pushed != (tc.pushError == "") {
+				t.Fatalf("save: %+v %+v", res, gerr)
+			}
+			if got := f.git(work, "show", "HEAD:README.md"); got != "gh edited" {
+				t.Fatalf("the save lost its own change: %q", got)
+			}
+			if status := f.git(work, "status", "--porcelain=v1"); status != "" {
+				t.Fatalf("checkout left unsettled: %q", status)
+			}
+			head := f.git(remote, "rev-parse", branch)
+			if tc.pushError != "" {
+				if head != arrived {
+					t.Fatalf("a conflicting save moved the private branch to %s", head)
+				}
+				return
+			}
+			if parents := strings.Fields(f.git(remote, "show", "-s", "--format=%P", branch)); len(parents) != 2 || parents[1] != arrived {
+				t.Fatalf("the private branch does not join both sides: %v", parents)
+			}
+			if got := f.git(remote, "show", branch+":from-github.md") + "|" + f.git(remote, "show", branch+":README.md"); got != "from GitHub|gh edited" {
+				t.Fatalf("private branch content: %q", got)
+			}
+		})
+	}
+}
