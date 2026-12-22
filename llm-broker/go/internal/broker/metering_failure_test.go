@@ -345,3 +345,105 @@ func TestHeldFundedUsageRecordsAtCostOnceLedgerIsGone(t *testing.T) {
 		t.Fatalf("metering errors %v", errs)
 	}
 }
+
+type cancelAwareTokenStore struct {
+	pgstore.TokenStore
+	mu  sync.Mutex
+	err error
+}
+
+func (s *cancelAwareTokenStore) LookupToken(ctx context.Context, rawToken string, nowMs int64) (model.ModelBrokerTokenLookup, error) {
+	s.mu.Lock()
+	err := s.err
+	s.mu.Unlock()
+	if err != nil {
+		return model.ModelBrokerTokenLookup{}, err
+	}
+	return s.TokenStore.LookupToken(ctx, rawToken, nowMs)
+}
+
+func TestClientCanceledRequestDoesNotReportMeteringError(t *testing.T) {
+	t.Run("client disconnect during token lookup logs without metering error", func(t *testing.T) {
+		var logs []string
+		var meteringErrs []error
+		var store *cancelAwareTokenStore
+		h, _, _, cleanup := testBrokerEnv(t, http.NotFoundHandler(), func(_ *pgstore.InMemoryStateStore, _ *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, d *AppDeps) {
+			store = &cancelAwareTokenStore{TokenStore: d.Store, err: context.Canceled}
+			d.Store = store
+			d.OnMeteringError = func(err error) { meteringErrs = append(meteringErrs, err) }
+			d.Log = func(msg string, _ map[string]any) { logs = append(logs, msg) }
+		})
+		defer cleanup()
+
+		clientCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := httptest.NewRequestWithContext(clientCtx, "POST", "/v1/messages", strings.NewReader(messageFixture))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("x-api-key", testToken)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+
+		if len(meteringErrs) != 0 {
+			t.Fatalf("expected no metering error on client-canceled context, got %v", meteringErrs)
+		}
+		if len(logs) == 0 {
+			t.Fatalf("expected informational log for client cancellation")
+		}
+	})
+
+	t.Run("unexpected context.Canceled while client is connected still reports metering error", func(t *testing.T) {
+		var meteringErrs []error
+		h, _, _, cleanup := testBrokerEnv(t, http.NotFoundHandler(), func(_ *pgstore.InMemoryStateStore, _ *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, d *AppDeps) {
+			d.Store = &cancelAwareTokenStore{TokenStore: d.Store, err: context.Canceled}
+			d.OnMeteringError = func(err error) { meteringErrs = append(meteringErrs, err) }
+		})
+		defer cleanup()
+
+		req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(messageFixture))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("x-api-key", testToken)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+
+		if len(meteringErrs) != 1 || !errors.Is(meteringErrs[0], context.Canceled) {
+			t.Fatalf("expected metering error when client context is still active, got %v", meteringErrs)
+		}
+	})
+
+	t.Run("held billing record flush still reports context.Canceled as metering error", func(t *testing.T) {
+		env := newMeteringFailureEnv(t, model.ProviderAnthropic, spendWindowGrant, anthropicReply)
+		defer env.cleanup()
+		// First call fails usage write and places the record in meteringHolds.
+		env.store.fail(-1)
+		if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 {
+			t.Fatalf("status %d", w.Code)
+		}
+		before := len(env.meteringErrors())
+
+		// Make RecordUsage return context.Canceled on a client-canceled follow-up request.
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var canceledErrs []error
+		env.h.deps.UsageStore = &cancelAwareUsageStore{UsageStore: env.store.UsageStore, err: context.Canceled}
+		env.h.deps.OnMeteringError = func(err error) { canceledErrs = append(canceledErrs, err) }
+
+		req := httptest.NewRequestWithContext(ctx, "POST", "/v1/messages", strings.NewReader(messageFixture))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("x-api-key", testToken)
+		w := httptest.NewRecorder()
+		env.h.ServeHTTP(w, req)
+
+		if w.Code != 503 || len(canceledErrs) == 0 || !errors.Is(canceledErrs[len(canceledErrs)-1], context.Canceled) {
+			t.Fatalf("expected held billing flush error to report metering error (before=%d): status=%d errs=%v", before, w.Code, canceledErrs)
+		}
+	})
+}
+
+type cancelAwareUsageStore struct {
+	UsageStore
+	err error
+}
+
+func (s *cancelAwareUsageStore) RecordUsage(context.Context, ModelBrokerUsageRecordInput) error {
+	return s.err
+}

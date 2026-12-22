@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -516,5 +517,191 @@ func TestProjectFlushAdmitsOnlyTheCanonicallyAssignedReadyOwner(t *testing.T) {
 				t.Fatalf("%d %s saved=%d", rec.Code, rec.Body, p.savedCount())
 			}
 		})
+	}
+}
+
+func TestDefaultReadUserCachesSlugUIDAndEvictsOnFailure(t *testing.T) {
+	p := newPersistenceHarness(t, map[string]string{"GATEWAY_CLASS": "shared", "GATEWAY_ID": "gw-1"})
+	token := filepath.Join(t.TempDir(), "credential")
+	if err := os.WriteFile(token, []byte("gateway-credential"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.env["FLEET_BROKER_URL"] = "http://octogee-api.octogee.svc.cluster.local:3001"
+	p.env["OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH"] = token
+
+	var uidLookups, snapshotCalls, rosterCalls atomic.Int32
+	var activeUID atomic.Value
+	activeUID.Store("u-builder-1")
+	p.svc.deps.Client = &http.Client{Transport: brokerRoundTrip(func(r *http.Request) (*http.Response, error) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		curUID := activeUID.Load().(string)
+		var out any
+		switch r.URL.Path {
+		case "/internal/fleet/uid-for-slug":
+			uidLookups.Add(1)
+			out = map[string]any{"uid": curUID}
+		case "/internal/fleet/user-snapshot":
+			snapshotCalls.Add(1)
+			if body["uid"] != curUID {
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			}
+			out = map[string]any{"user": PersistenceUser{
+				UID: curUID, Slug: "builder", GatewayID: "gw-1", Status: "complete",
+			}}
+		case "/internal/fleet/assignment-roster":
+			rosterCalls.Add(1)
+			out = map[string]any{"assignments": []map[string]any{
+				{"uid": curUID, "epoch": 4, "state": "serving"},
+			}}
+		default:
+			t.Errorf("unexpected broker call %s", r.URL.Path)
+		}
+		raw, _ := json.Marshal(out)
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(string(raw)))}, nil
+	})}
+
+	if _, err := p.svc.defaultReadUser(t.Context(), "builder"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.svc.defaultReadUser(t.Context(), "builder"); err != nil {
+		t.Fatal(err)
+	}
+	if uidLookups.Load() != 1 || snapshotCalls.Load() != 2 || rosterCalls.Load() != 2 {
+		t.Fatalf("expected cached uid-for-slug across calls: uidLookups=%d snapshots=%d rosters=%d", uidLookups.Load(), snapshotCalls.Load(), rosterCalls.Load())
+	}
+
+	// Simulate the slug moving to a new UID; the stale cache entry must be evicted and re-resolved.
+	activeUID.Store("u-builder-2")
+	u, err := p.svc.defaultReadUser(t.Context(), "builder")
+	if err != nil || u.UID != "u-builder-2" || uidLookups.Load() != 2 {
+		t.Fatalf("expected cache eviction and re-lookup: uid=%q err=%v uidLookups=%d", u.UID, err, uidLookups.Load())
+	}
+}
+
+func TestCleanSharedAutosaveSkipsRemoteLsRemoteAfterAck(t *testing.T) {
+	root := t.TempDir()
+	remote := filepath.Join(t.TempDir(), "workspace.git")
+	run := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		if dir != "" {
+			cmd.Dir = dir
+		}
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.invalid",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	run("", "init", "--bare", "--initial-branch=main", remote)
+	ws := filepath.Join(root, "alice")
+	run("", "clone", remote, ws)
+	run(ws, "checkout", "-b", "main")
+	if err := os.WriteFile(filepath.Join(ws, "README.md"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run(ws, "add", "README.md")
+	run(ws, "commit", "-m", "init")
+	run(ws, "push", "-u", "origin", "main")
+
+	var lsRemoteCalls, recordCalls atomic.Int32
+	var epoch atomic.Int64
+	epoch.Store(1)
+	svc := NewPersistenceService(ProjectPersistenceDeps{
+		Getenv: func(k string) string {
+			switch k {
+			case "GATEWAY_CLASS":
+				return "shared"
+			case "CUSTOMERS_DIR":
+				return root
+			default:
+				return ""
+			}
+		},
+		AuthMW: func(next http.Handler) http.Handler { return next },
+		Runner: func(ctx context.Context, cwd string, args []string, _ string, _ time.Duration) (string, *workspace.GitError) {
+			if len(args) > 0 && args[0] == "ls-remote" {
+				lsRemoteCalls.Add(1)
+			}
+			cmd := exec.CommandContext(ctx, "git", args...)
+			cmd.Dir = cwd
+			cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+			out, err := cmd.Output()
+			if err != nil {
+				return "", &workspace.GitError{Code: workspace.ErrGitFailed, Cwd: cwd}
+			}
+			return string(out), nil
+		},
+		ReadUser: func(_ context.Context, slug string) (PersistenceUser, error) {
+			return PersistenceUser{
+				UID: "u-alice", Slug: slug, GatewayID: "gw-shared-1", Status: "complete",
+				CheckpointEpoch: epoch.Load(), CheckpointState: "serving",
+			}, nil
+		},
+		ResolveUser:  func(r, s string) (string, bool) { return filepath.Join(r, s), true },
+		TrustedGitea: func(_, repo string) bool { return repo == "workspace" },
+		RecordCheckpoint: func(context.Context, CheckpointRecordInput) error {
+			recordCalls.Add(1)
+			return nil
+		},
+	})
+	h := NewProjectPersistenceHandler(svc)
+	flush := func(body string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/flush", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("flush %s: %d %s", body, rec.Code, rec.Body.String())
+		}
+	}
+
+	// First autosave verifies remote via ls-remote and records checkpoint.
+	flush(`{"slug":"alice","autosave":true}`)
+	if lsRemoteCalls.Load() != 1 || recordCalls.Load() != 1 {
+		t.Fatalf("first autosave: lsRemote=%d records=%d", lsRemoteCalls.Load(), recordCalls.Load())
+	}
+
+	// Subsequent clean autosaves at the same epoch skip ls-remote and checkpoint RPC.
+	flush(`{"slug":"alice","autosave":true}`)
+	flush(`{"slug":"alice","autosave":true}`)
+	if lsRemoteCalls.Load() != 1 || recordCalls.Load() != 1 {
+		t.Fatalf("idle clean autosaves must skip ls-remote: lsRemote=%d records=%d", lsRemoteCalls.Load(), recordCalls.Load())
+	}
+
+	// After the verification interval lapses, one autosave re-verifies with ls-remote
+	// and refreshes verifiedAt so the following tick skips ls-remote again.
+	sigKey := filepath.Clean(filepath.Join(root, "alice"))
+	svc.sigMu.Lock()
+	st := svc.lastAutosave[sigKey]
+	st.verifiedAt = time.Now().Add(-(autosaveRemoteVerifyInterval + time.Minute))
+	svc.lastAutosave[sigKey] = st
+	svc.sigMu.Unlock()
+	flush(`{"slug":"alice","autosave":true}`)
+	if lsRemoteCalls.Load() != 2 || recordCalls.Load() != 1 {
+		t.Fatalf("expired verification window must re-verify remote once without rewriting checkpoint: lsRemote=%d records=%d", lsRemoteCalls.Load(), recordCalls.Load())
+	}
+	flush(`{"slug":"alice","autosave":true}`)
+	if lsRemoteCalls.Load() != 2 || recordCalls.Load() != 1 {
+		t.Fatalf("refreshed verification window must skip ls-remote again: lsRemote=%d records=%d", lsRemoteCalls.Load(), recordCalls.Load())
+	}
+
+	// Explicit non-autosave flush still verifies with remote and records checkpoint.
+	flush(`{"slug":"alice","autosave":false}`)
+	if lsRemoteCalls.Load() != 3 || recordCalls.Load() != 2 {
+		t.Fatalf("explicit flush must still hit remote: lsRemote=%d records=%d", lsRemoteCalls.Load(), recordCalls.Load())
+	}
+
+	// Epoch bump bypasses the skip and re-verifies remote.
+	epoch.Store(2)
+	flush(`{"slug":"alice","autosave":true}`)
+	if lsRemoteCalls.Load() != 4 || recordCalls.Load() != 3 {
+		t.Fatalf("epoch change must re-verify remote: lsRemote=%d records=%d", lsRemoteCalls.Load(), recordCalls.Load())
 	}
 }

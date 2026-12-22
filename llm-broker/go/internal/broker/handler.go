@@ -325,6 +325,19 @@ func (h *BrokerHandler) reportError(err error) {
 	}
 }
 
+func (h *BrokerHandler) reportRequestError(ctx context.Context, err error) {
+	if err == nil {
+		return
+	}
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled) {
+		if h.deps.Log != nil {
+			h.deps.Log("llm-broker request canceled by client", map[string]any{"err": err.Error()})
+		}
+		return
+	}
+	h.reportError(err)
+}
+
 func clientIPKey(r *http.Request) string {
 	if r.RemoteAddr == "" {
 		return "unknown"
@@ -459,7 +472,7 @@ func (h *BrokerHandler) authorizeBrokerOwner(ctx context.Context, record model.M
 		BypassCache: bypassCache,
 	})
 	if err != nil {
-		h.reportError(err)
+		h.reportRequestError(ctx, err)
 		h.writeJSONError(w, http.StatusServiceUnavailable, "model broker owner resolution failed")
 		return nil, false
 	}
@@ -493,7 +506,7 @@ func (h *BrokerHandler) authorizeBrokerCredential(r *http.Request, w http.Respon
 		lookup, err = h.deps.Store.LookupToken(r.Context(), rawToken, nowMs)
 	}
 	if err != nil {
-		h.reportError(err)
+		h.reportRequestError(r.Context(), err)
 		h.writeJSONError(w, http.StatusServiceUnavailable, "model catalog unavailable")
 		return nil, false
 	}
@@ -531,7 +544,7 @@ func (h *BrokerHandler) resolveProviderKey(ctx context.Context, record model.Mod
 		}
 		tok, err := h.deps.Vertex.AccessToken(ctx)
 		if err != nil {
-			h.reportError(err)
+			h.reportRequestError(ctx, err)
 			return nil, "key_resolution_failed"
 		}
 		if tok == "" {
@@ -546,7 +559,7 @@ func (h *BrokerHandler) resolveProviderKey(ctx context.Context, record model.Mod
 			BypassCache: bypassCache,
 		})
 		if err != nil {
-			h.reportError(err)
+			h.reportRequestError(ctx, err)
 			return nil, "key_resolution_failed"
 		}
 		if key == nil {
@@ -830,7 +843,7 @@ func (h *BrokerHandler) resolveGrantForRequest(ctx context.Context, record model
 			h.writeJSONError(w, http.StatusForbidden, err.Error())
 			return model.OwnerModelBrokerGrant{}, false
 		}
-		h.reportError(err)
+		h.reportRequestError(ctx, err)
 		h.writeJSONError(w, http.StatusServiceUnavailable, "model broker grant resolution failed")
 		return model.OwnerModelBrokerGrant{}, false
 	}
@@ -872,14 +885,14 @@ func (h *BrokerHandler) preflightGate(ctx context.Context, method, pathname stri
 	}
 	outcome, err := rail.Gate(gateCtx, budgets)
 	if err != nil {
-		h.reportError(err)
+		h.reportRequestError(ctx, err)
 		return GateDecision{Allowed: false, Status: 503, Error: "model broker limit check failed"}
 	}
 	if outcome == nil {
 		if budgets.SpendWindowUsd != nil || budgets.SpendWeekUsd != nil {
 			degrade, winCost, wkCost, denied, err := SpendWindowGate(gateCtx, budgets.SpendWindowUsd, budgets.SpendWeekUsd, 0)
 			if err != nil {
-				h.reportError(err)
+				h.reportRequestError(ctx, err)
 				return GateDecision{Allowed: false, Status: 503, Error: "model broker limit check failed"}
 			}
 			if denied != nil {
@@ -888,7 +901,7 @@ func (h *BrokerHandler) preflightGate(ctx context.Context, method, pathname stri
 			if degrade && !grant.Policy.HouseFallback {
 				exhaustedOutcome, err := rail.BudgetExhausted(gateCtx)
 				if err != nil {
-					h.reportError(err)
+					h.reportRequestError(ctx, err)
 					return GateDecision{Allowed: false, Status: 503, Error: "model broker limit check failed"}
 				}
 				outcome = &exhaustedOutcome
@@ -921,7 +934,7 @@ func (h *BrokerHandler) preflightGate(ctx context.Context, method, pathname stri
 		}
 		rate, err := usageStore.ReserveRateWindow(ctx, record.GatewayID, record.OwnerUID, scope, h.now())
 		if err != nil {
-			h.reportError(err)
+			h.reportRequestError(ctx, err)
 			return GateDecision{Allowed: false, Status: 503, Error: "model broker limit check failed"}
 		}
 		if float64(rate.RequestCount) > *grant.Limits.RequestsPerMinute {
@@ -1107,7 +1120,7 @@ func (h *BrokerHandler) effectiveHouseModel(ctx context.Context, gate GateDecisi
 	if h.deps.ResolveHouseModel != nil {
 		resolved, err := h.deps.ResolveHouseModel(ctx)
 		if err != nil {
-			h.reportError(err)
+			h.reportRequestError(ctx, err)
 		} else {
 			dial = resolved
 		}

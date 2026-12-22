@@ -158,13 +158,14 @@ type CommitPreparation struct {
 }
 
 type CommitAndPushOptions struct {
-	Message                 string
-	Author                  CommitAuthor
-	BeforeCommit            func() CommitPreparation
-	AssertCurrent           func() error
-	Repository              CheckoutRepository
-	SkipRemoteSyncWhenClean bool
-	CompleteOnboarding      bool
+	Message                   string
+	Author                    CommitAuthor
+	BeforeCommit              func() CommitPreparation
+	AssertCurrent             func() error
+	Repository                CheckoutRepository
+	SkipRemoteSyncWhenClean   bool
+	ExpectedCleanRemoteCommit string
+	CompleteOnboarding        bool
 }
 
 type CommitAndPushResult struct {
@@ -937,19 +938,19 @@ func GitPush(ctx context.Context, runner GitRunner, dir, branch string, setUpstr
 	return gerr
 }
 
-func CheckCleanAndSyncedWithOrigin(ctx context.Context, runner GitRunner, dir string, repo CheckoutRepository) (bool, string, *GitError) {
+func checkCleanLocalCommit(ctx context.Context, runner GitRunner, dir string, repo CheckoutRepository) (bool, string, string, *GitError) {
 	if runner == nil {
 		runner = DefaultGitRunner
 	}
 	if gerr := RequireCheckoutRepository(dir, repo); gerr != nil {
-		return false, "", gerr
+		return false, "", "", gerr
 	}
 	if repo.requiresPullRequest(dir) {
-		return false, "", nil
+		return false, "", "", nil
 	}
 	out, gerr := runner(ctx, dir, append([]string{"status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--"}, excludedPathspecs(dir)...), "", DefaultGitTimeout)
 	if gerr != nil {
-		return false, "", gerr
+		return false, "", "", gerr
 	}
 	var oid, head, upstream, ab string
 	for _, rec := range strings.Split(out, "\x00") {
@@ -957,7 +958,7 @@ func CheckCleanAndSyncedWithOrigin(ctx context.Context, runner GitRunner, dir st
 			continue
 		}
 		if !strings.HasPrefix(rec, "# ") {
-			return false, "", nil
+			return false, "", "", nil
 		}
 		switch {
 		case strings.HasPrefix(rec, "# branch.oid "):
@@ -971,13 +972,13 @@ func CheckCleanAndSyncedWithOrigin(ctx context.Context, runner GitRunner, dir st
 		}
 	}
 	if !fullCommitHashRe.MatchString(oid) || head == "" || head == "(detached)" || upstream == "" || ab != "+0 -0" {
-		return false, "", nil
+		return false, "", "", nil
 	}
 	if repo.Kind == "workspace" {
 		// A clean legacy checkout still needs one save to retire tracked markers.
 		markers, err := runner(ctx, dir, []string{"ls-tree", oid, "--", workspaceMounted, workspaceMigratingIn}, "", DefaultGitTimeout)
 		if err != nil || markers != "" {
-			return false, "", err
+			return false, "", "", err
 		}
 	}
 	var remoteBranch string
@@ -989,7 +990,18 @@ func CheckCleanAndSyncedWithOrigin(ctx context.Context, runner GitRunner, dir st
 		remoteBranch = strings.TrimPrefix(upstream, "origin/")
 	}
 	if remoteBranch == "" {
-		return false, "", nil
+		return false, "", "", nil
+	}
+	return true, oid, remoteBranch, nil
+}
+
+func CheckCleanAndSyncedWithOrigin(ctx context.Context, runner GitRunner, dir string, repo CheckoutRepository) (bool, string, *GitError) {
+	if runner == nil {
+		runner = DefaultGitRunner
+	}
+	clean, oid, remoteBranch, gerr := checkCleanLocalCommit(ctx, runner, dir, repo)
+	if gerr != nil || !clean {
+		return false, "", gerr
 	}
 	remOut, gerr := runner(ctx, dir, []string{"ls-remote", endOfOptions, "origin", "refs/heads/" + remoteBranch}, "", DefaultGitPushTimeout)
 	if gerr != nil {
@@ -1075,17 +1087,24 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 	defer release()
 
 	if opts.SkipRemoteSyncWhenClean && !opts.CompleteOnboarding {
-		synced, commit, gerr := CheckCleanAndSyncedWithOrigin(ctx, runner, dir, opts.Repository)
+		clean, oid, remoteBranch, gerr := checkCleanLocalCommit(ctx, runner, dir, opts.Repository)
 		if gerr != nil {
 			return CommitAndPushResult{}, gerr
 		}
-		if synced {
-			return CommitAndPushResult{
-				Committed:       false,
-				Pushed:          true,
-				NothingToCommit: true,
-				Commit:          commit,
-			}, nil
+		if clean {
+			synced := opts.ExpectedCleanRemoteCommit != "" && oid == opts.ExpectedCleanRemoteCommit
+			if !synced {
+				remOut, lerr := runner(ctx, dir, []string{"ls-remote", endOfOptions, "origin", "refs/heads/" + remoteBranch}, "", DefaultGitPushTimeout)
+				synced = lerr == nil && strings.TrimSpace(remOut) == oid+"\trefs/heads/"+remoteBranch
+			}
+			if synced {
+				return CommitAndPushResult{
+					Committed:       false,
+					Pushed:          true,
+					NothingToCommit: true,
+					Commit:          oid,
+				}, nil
+			}
 		}
 	}
 
