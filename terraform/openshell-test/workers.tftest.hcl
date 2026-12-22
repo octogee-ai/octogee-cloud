@@ -1,0 +1,194 @@
+mock_provider "google" {
+  override_during = plan
+
+  mock_data "google_sql_database_instance" {
+    defaults = { private_ip_address = "10.89.1.8" }
+  }
+  mock_data "google_compute_subnetwork" {
+    defaults = {
+      ip_cidr_range            = "10.128.0.0/20"
+      private_ip_google_access = true
+      network                  = "projects/example-test/global/networks/default"
+    }
+  }
+  mock_data "google_compute_image" {
+    defaults = {
+      image_id = "1234567890123456789"
+      labels = {
+        role        = "openshell-worker"
+        environment = "test"
+        openshell   = "0-1-12"
+        mode        = "workspace-only"
+      }
+    }
+  }
+  mock_resource "google_compute_disk" {
+    defaults = { source_image_id = "1234567890123456789" }
+  }
+  mock_resource "google_service_account" {
+    defaults = { email = "os-test-alpha@example.iam.gserviceaccount.com", name = "projects/example-test/serviceAccounts/os-test-alpha@example.iam.gserviceaccount.com" }
+  }
+  mock_resource "google_compute_address" {
+    defaults = { address = "10.128.0.44" }
+  }
+}
+
+variables {
+  project_id = "example-test"
+  enabled    = true
+  workers = {
+    alpha = {
+      provision           = true
+      expected_address    = "10.128.0.44"
+      realm               = "test-alpha"
+      image_name          = "octogee-openshell-worker-abc123"
+      image_id            = "1234567890123456789"
+      bootstrap_secret_id = "openshell-test-alpha-bootstrap"
+      bootstrap_version   = 7
+    }
+  }
+}
+
+run "disabled_remains_inert" {
+  command = plan
+  variables { enabled = false }
+  assert {
+    condition     = length(local.worker_routes) == 0 && length(google_compute_instance.worker) == 0 && length(google_compute_firewall.worker) == 0 && length(google_secret_manager_secret_iam_member.bootstrap) == 0
+    error_message = "Disabled installations must not create worker resources."
+  }
+}
+
+run "private_worker" {
+  command = plan
+  assert {
+    condition     = local.worker_routes["alpha"].realm == "test-alpha" && local.worker_routes["alpha"].address == "10.128.0.44"
+    error_message = "Must publish the reserved private route."
+  }
+  assert {
+    condition = alltrue([for vm in google_compute_instance.worker :
+      vm.project == "example-test" && vm.zone == "us-central1-a" && vm.deletion_protection &&
+      length(vm.network_interface) == 1 && length(vm.network_interface[0].access_config) == 0 &&
+      vm.network_interface[0].stack_type == "IPV4_ONLY" && !vm.can_ip_forward &&
+      vm.shielded_instance_config[0].enable_secure_boot && vm.shielded_instance_config[0].enable_vtpm &&
+      vm.metadata["octogee-worker-mode"] == "workspace-only" &&
+      vm.metadata["octogee-bootstrap-version"] == "projects/example-test/secrets/openshell-test-alpha-bootstrap/versions/7" &&
+      vm.metadata["block-project-ssh-keys"] == "true" && !contains(keys(vm.metadata), "startup-script") &&
+      length(vm.attached_disk) == 1 && vm.attached_disk[0].device_name == "openshell-state" &&
+    !vm.boot_disk[0].auto_delete])
+    error_message = "Worker must be private and shielded, with durable state and no embedded bootstrap script."
+  }
+  assert {
+    condition = (google_compute_disk.state["alpha"].deletion_policy == "PREVENT" && google_compute_disk.boot["alpha"].deletion_policy == "PREVENT" &&
+      google_secret_manager_secret_iam_member.bootstrap["alpha"].secret_id == "openshell-test-alpha-bootstrap" &&
+      google_secret_manager_secret_iam_member.bootstrap["alpha"].role == "roles/secretmanager.secretAccessor" &&
+    google_secret_manager_secret_iam_member.bootstrap["alpha"].member == "serviceAccount:${google_service_account.worker["alpha"].email}")
+    error_message = "Preserve disks and grant only worker-specific secret access."
+  }
+  assert {
+    condition = (length(google_compute_firewall.worker) == 4 &&
+      alltrue([for rule in google_compute_firewall.worker : toset(rule.target_service_accounts) == toset([google_service_account.worker["alpha"].email])]) &&
+      one(google_compute_firewall.worker["ingress"].source_ranges) == "10.117.0.0/17" &&
+      one(one(google_compute_firewall.worker["ingress"].allow).ports) == "17670" &&
+      one(google_compute_firewall.worker["egress"].destination_ranges) == "199.36.153.4/30" &&
+      one(one(google_compute_firewall.worker["egress"].allow).ports) == "443" &&
+    alltrue([for name in ["ingress", "egress"] : google_compute_firewall.worker[name].priority < google_compute_firewall.worker["deny-${name}"].priority && one(google_compute_firewall.worker["deny-${name}"].deny).protocol == "all"]))
+    error_message = "Both directions must default deny and allow only pod mTLS or restricted API access."
+  }
+}
+
+run "reject_builder_image" {
+  command = plan
+  override_data {
+    target = data.google_compute_image.worker["alpha"]
+    values = { image_id = "1234567890123456789", labels = { role = "builder" } }
+  }
+  expect_failures = [data.google_compute_image.worker["alpha"]]
+}
+
+run "reject_replaced_image" {
+  command = plan
+  override_data {
+    target = data.google_compute_image.worker["alpha"]
+    values = { image_id = "3333333333333333333" }
+  }
+  expect_failures = [data.google_compute_image.worker["alpha"]]
+}
+
+run "reject_boot_disk_origin_change" {
+  command = plan
+  override_resource {
+    override_during = plan
+    target          = google_compute_disk.boot["alpha"]
+    values          = { source_image_id = "5555555555555555555" }
+  }
+  expect_failures = [google_compute_disk.boot["alpha"]]
+}
+
+run "private_google_access_required" {
+  command = plan
+  override_data {
+    target = data.google_compute_subnetwork.worker[0]
+    values = { private_ip_google_access = false }
+  }
+  expect_failures = [data.google_compute_subnetwork.worker[0]]
+}
+
+run "reject_secret_rebinding" {
+  command = plan
+  variables {
+    workers = {
+      alpha = {
+        realm               = "test-alpha"
+        image_name          = "octogee-openshell-worker-abc123"
+        image_id            = "1234567890123456789"
+        bootstrap_secret_id = "openshell-test-other-bootstrap"
+        bootstrap_version   = 7
+      }
+    }
+  }
+  expect_failures = [var.workers]
+}
+
+
+run "reserve_address_before_bootstrap" {
+  command = plan
+  variables {
+    workers = {
+      alpha = {
+        realm               = "test-alpha"
+        image_name          = "octogee-openshell-worker-abc123"
+        image_id            = "1234567890123456789"
+        bootstrap_secret_id = "openshell-test-alpha-bootstrap"
+        bootstrap_version   = 7
+      }
+    }
+  }
+  assert {
+    condition = (
+      output.worker_addresses["alpha"] == "10.128.0.44" && length(output.helm_values.workers) == 0 &&
+      length(google_compute_instance.worker) == 0 && length(google_compute_disk.state) == 0 &&
+      length(google_compute_firewall.worker) == 0 && length(google_service_account.worker) == 0 &&
+      length(google_secret_manager_secret_iam_member.bootstrap) == 0
+    )
+    error_message = "Reserve a private IP for mTLS before creating worker IAM, disks, VM or routes."
+  }
+}
+
+run "reject_stale_certificate_address" {
+  command = plan
+  override_resource {
+    target          = google_compute_address.worker["alpha"]
+    override_during = plan
+    values          = { address = "10.128.0.45" }
+  }
+  expect_failures = [google_compute_address.worker["alpha"]]
+}
+
+run "reject_subnet_drift" {
+  command = plan
+  override_data {
+    target = data.google_compute_subnetwork.worker[0]
+    values = { ip_cidr_range = "10.129.0.0/20" }
+  }
+  expect_failures = [data.google_compute_subnetwork.worker[0]]
+}

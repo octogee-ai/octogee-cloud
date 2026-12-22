@@ -1,0 +1,74 @@
+# Shared OpenShell TEST infrastructure
+
+Use this stack only for the [empty workspace service](openshell-pool.md). The Terraform root defaults to zero resources. The chart renders nothing until separately enabled. No deploy pipeline, public listener, gateway credential, Shared exec, process, customer routing or settlement is enabled. Isolated Builder VMs keep their existing path.
+
+## Scope and cost
+
+The [standalone root](../terraform/openshell-test) uses the existing TEST default VPC and private PostgreSQL instance. Its separate GCS state prefix is `test-openshell-pool` in the operator-supplied bucket (`-backend-config=bucket=<state-bucket>` at backend initialization). Never point the product root at this prefix. Use only the default workspace. Verify the authenticated project, cluster and backend independently before any plan with real credentials.
+
+Start with one realm. Each active worker consumes one standing e2-medium VM with separate balanced persistent boot and state disks. A reserved IP creates no worker VM. The maximum is four realms including staged replacements. Leave a spare slot for rotation. There is no autoscaler. One controller and its native proxy request 250m CPU and 512 MiB memory in total before any Autopilot adjustments. Measure actual admitted requests, live RSS, CLI peaks, database connections, disk use and startup latency before changing capacity.
+
+## Offline verification
+
+From the Cloud repository root run these checks in a clean checkout. No cloud identity is required.
+
+```sh
+terraform -chdir=terraform/openshell-test fmt -check
+terraform -chdir=terraform/openshell-test init -backend=false -input=false -lockfile=readonly
+terraform -chdir=terraform/openshell-test validate
+terraform -chdir=terraform/openshell-test test
+helm lint --strict charts/openshell-pool
+ruby charts/openshell-pool/checks/render_test.rb
+```
+
+The [pull request workflow](../.github/workflows/openshell-infrastructure.yml) also builds a local controller image, starts it with a synthetic chart configuration against PostgreSQL 16 and checks readiness and route registration. It does not publish the image, use the real proxy, contact a worker or exercise GKE policy.
+
+## Provisioning gates
+
+1. Verify the TEST cluster has Workload Identity, Dataplane V2, pod range `10.117.0.0/17`, and Private Google Access. Check higher-priority network policy and routed pod source IPs. Reserve the dedicated namespace for trusted workloads. Review the full Terraform plan before each stage. Stop on any unexpected resource, deletion or replacement.
+2. Supply an independently qualified, Secure Boot compatible TEST GCE image for OpenShell 0.1.12. The image implementation and bootstrap secret are separate deliverables. Verify provenance and pin the numeric image ID. Require labels `role=openshell-worker`, `environment=test`, `mode=workspace-only`, `openshell=0-1-12`. Labels alone cannot establish behavior. Require disabled SSH and metadata startup scripts, no workload or execution path, and an authenticated empty-workspace API. Reject a generic gateway or Builder image.
+3. Stage an address with the following example inputs, substituting the reviewed image and version. The first stage also creates the dedicated database and controller identity. Keep inputs and plan files outside the repository.
+
+```hcl
+enabled    = true
+project_id = "example-test" # Replace with the verified TEST project ID.
+workers = {
+  alpha = {
+    realm               = "test-alpha"
+    image_name          = "octogee-openshell-worker-abc123"
+    image_id            = "1234567890123456789"
+    bootstrap_secret_id = "openshell-test-alpha-bootstrap"
+    bootstrap_version   = 7
+  }
+}
+```
+
+4. Read `terraform -chdir=terraform/openshell-test output -json worker_addresses`. Issue a server certificate with the reserved IP SAN. Provision the dedicated Secret Manager version outside Terraform. The worker reads the exact `octogee-bootstrap-version` resource from metadata using the restricted Google APIs VIP. Its IAM grant covers the entire per-worker secret. Disable obsolete versions after verified rotation. Metadata access is local to GCE and outside VPC firewall filtering. Never allow untrusted code on these VMs.
+5. Verify that bootstrap checks the worker ID, realm, workspace-only mode, state identity on `/dev/disk/by-id/google-openshell-state`, credential version, trust roots and IP SAN before listening. Missing identity, wrong disk, wrong realm or missing secrets must prevent startup. Require bounded IAM retries and restricted VIP resolution in the image. Bind TCP 17670 only to the reserved IP with mTLS. Independently verify the permanent memberless marker and admin identity. Keep the marker ID as a trusted external input. Test reboot, state persistence and rotation. Changing a metadata pointer alone does not prove a reload.
+6. For that same map entry set `provision = true` and `expected_address` to the reserved IP string. Review the VM, identity, disks and firewall changes before activation. The worker admits the pod range, so mTLS remains essential. Verify the endpoint, marker and negative access tests after boot and before admitting any placements.
+
+## Controller setup
+
+Have the database administrator verify the TEST instance and connect with psql to the new `openshell_pool_test` database. Run [bootstrap.sql](../terraform/openshell-test/bootstrap.sql) once, then use `\password openshell_pool_app` interactively. It grants CONNECT and CREATE for the service's schema initialization. Review inherited PUBLIC permissions on other databases in the shared instance. Cloud SQL Client IAM allows proxy connection and does not replace SQL authentication. Do not grant the application a Cloud SQL administrative role.
+
+Mount a versioned Kubernetes Secret with key `url` in the following form, using a percent-encoded password. Keep all secret content out of Terraform, Helm values, shell history and logs.
+
+```text
+postgresql://openshell_pool_app:<encoded-password>@/openshell_pool_test?host=/cloudsql/<project-id>:us-central1:octogee-platform-test&sslmode=disable
+```
+
+The local Unix socket ends at the Cloud SQL Auth Proxy. The pod configuration checks the resolved role, socket, database and port before DDL. Build the [controller image](../core/go/cmd/openshell-pool/Dockerfile) from the repository root and supply a reviewed TEST registry digest. Follow the [chart inputs](../charts/openshell-pool/README.md) for independent TLS roles, marker data, mount keys and client labels. Export the non-secret Terraform output and render with a separately reviewed operator overlay.
+
+```sh
+terraform -chdir=terraform/openshell-test output -json helm_values > "$PRIVATE_DIR/endpoints.json"
+helm template openshell-pool charts/openshell-pool -n octogee-openshell-test \
+  --kube-version 1.36.6 -f "$PRIVATE_DIR/endpoints.json" -f "$PRIVATE_DIR/operator.yaml"
+```
+
+Check admission and any injected containers against the intended cluster before release. Verify proxy connectivity, pod isolation, TLS rejection with wrong identities and an empty workspace lifecycle including independent cleanup proof. Readiness confirms initialization and database connectivity only. Lease renewals do not prove worker health. Drain unhealthy workers and stop renewals if inventory evidence is stale.
+
+## Metering and recovery
+
+The controller can accept scoped observations, but no live usage producer is installed. Worker VMs cannot call the ClusterIP. Keep those network boundaries closed. Before live metering, qualify a trusted same-namespace producer that pulls authenticated durable lifecycle evidence through an independently reviewed source, pins each worker identity and replays without gaps. Verify start, pause, resume, termination and crash recovery per builder. No seconds are billable under this design.
+
+To roll back, stop new admissions, drain each affected worker and reconcile all historical placements. Require independent verification, ledger reconciliation and retirement before removing routes. Roll back to a compatible controller digest and preserve Secrets, route identities, PostgreSQL data and disks. Never reuse a worker ID for a different realm. Protected resources require an explicit, separately reviewed decommission plan after retention and erasure checks. Setting enabled to false is not a teardown procedure.

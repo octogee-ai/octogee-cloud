@@ -1,0 +1,233 @@
+{{- if .Values.enabled }}
+{{- $config := include "openshell-pool.config" . }}
+{{- $configName := printf "openshell-pool-%s" (sha256sum $config | trunc 20) }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openshell-pool
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    iam.gke.io/gcp-service-account: {{ printf "openshell-pool@%s.iam.gserviceaccount.com" .Values.projectId | quote }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+immutable: true
+metadata:
+  name: {{ $configName }}
+  namespace: {{ .Release.Namespace }}
+data:
+  pool.json: |-
+    {{ $config }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openshell-pool
+  namespace: {{ .Release.Namespace }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: openshell-pool
+  ports:
+    - name: mtls
+      port: 9443
+      targetPort: mtls
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openshell-pool
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openshell-pool
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              openshell.octogee.ai/client: "true"
+      ports:
+        - { protocol: TCP, port: 9443 }
+  egress:
+    - to:
+        - ipBlock: { cidr: 169.254.169.254/32 }
+      ports:
+        - { protocol: TCP, port: 80 }
+        - { protocol: TCP, port: 8080 }
+    - to:
+        - ipBlock: { cidr: 199.36.153.4/30 }
+      ports:
+        - { protocol: TCP, port: 443 }
+    - to:
+        - ipBlock: { cidr: {{ .Values.databasePrivateIP }}/32 }
+      ports:
+        - { protocol: TCP, port: 3307 }
+    - to:
+        {{- range .Values.workers }}
+        - ipBlock: { cidr: {{ .address }}/32 }
+        {{- end }}
+      ports:
+        - { protocol: TCP, port: 17670 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openshell-pool
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openshell-pool
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openshell-pool
+    spec:
+      serviceAccountName: openshell-pool
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      hostAliases:
+        {{- range $i := untilStep 4 8 1 }}
+        - ip: 199.36.153.{{ $i }}
+          hostnames: [sqladmin.googleapis.com]
+        {{- end }}
+      initContainers:
+        - name: cloud-sql-proxy
+          restartPolicy: Always
+          image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.27.0@sha256:7d156a5c466e31596afd6c8ed134f19c207a297418392fdad2686524ca4e7a3c
+          args:
+            - --private-ip
+            - --structured-logs
+            - --unix-socket=/cloudsql
+            - --run-connection-test
+            - --health-check
+            - --http-address=127.0.0.1
+            - --http-port=9090
+            - {{ printf "%s:us-central1:octogee-platform-test" .Values.projectId | quote }}
+          env:
+            - name: GCE_METADATA_HOST
+              value: "169.254.169.254"
+          startupProbe:
+            exec:
+              command: [/cloud-sql-proxy, wait, --http-address=127.0.0.1, --http-port=9090, --max=2s]
+            timeoutSeconds: 4
+            periodSeconds: 5
+            failureThreshold: 24
+          securityContext: &locked
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 50m, memory: 96Mi, ephemeral-storage: 64Mi }
+            limits: { cpu: 250m, memory: 128Mi, ephemeral-storage: 64Mi }
+          volumeMounts:
+            - name: cloudsql
+              mountPath: /cloudsql
+      containers:
+        - name: controller
+          image: {{ .Values.image | quote }}
+          args: [/etc/pool/config/pool.json]
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef: { fieldPath: status.podIP }
+            - name: GOMEMLIMIT
+              value: 384MiB
+            - name: GOMAXPROCS
+              value: "1"
+          securityContext: *locked
+          ports:
+            - name: mtls
+              containerPort: 9443
+          startupProbe:
+            exec:
+              command: [/usr/local/bin/openshell-pool, ready]
+            timeoutSeconds: 5
+            periodSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command: [/usr/local/bin/openshell-pool, ready]
+            timeoutSeconds: 5
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 200m, memory: 416Mi, ephemeral-storage: 128Mi }
+            limits: { cpu: 750m, memory: 512Mi, ephemeral-storage: 128Mi }
+          volumeMounts:
+            - name: cloudsql
+              mountPath: /cloudsql
+              readOnly: true
+            - name: config
+              mountPath: /etc/pool/config
+              readOnly: true
+            - name: database
+              mountPath: /etc/pool/database
+              readOnly: true
+            - name: server
+              mountPath: /etc/pool/server
+              readOnly: true
+            - name: clients
+              mountPath: /etc/pool/clients
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- range $idx, $id := keys .Values.workers | sortAlpha }}
+            - name: admin-{{ $idx }}
+              mountPath: /var/run/openshell/{{ $id }}/openshell/gateways/openshell/mtls
+              readOnly: true
+            - name: known-{{ $idx }}
+              mountPath: /var/run/openshell/{{ $id }}/openshell/known_hosts
+            {{- end }}
+      volumes:
+        - name: cloudsql
+          emptyDir: { medium: Memory, sizeLimit: 1Mi }
+        - name: tmp
+          emptyDir: { medium: Memory, sizeLimit: 16Mi }
+        - name: config
+          configMap:
+            name: {{ $configName }}
+        - name: database
+          secret:
+            secretName: {{ .Values.databaseSecret | quote }}
+            defaultMode: 288
+            items:
+              - { key: url, path: url }
+        - name: server
+          secret:
+            secretName: {{ .Values.serverTLSSecret | quote }}
+            defaultMode: 288
+            items:
+              - { key: tls.crt, path: tls.crt }
+              - { key: tls.key, path: tls.key }
+        - name: clients
+          secret:
+            secretName: {{ .Values.clientCASecret | quote }}
+            defaultMode: 288
+            items:
+              - { key: ca.crt, path: ca.crt }
+        {{- range $idx, $id := keys .Values.workers | sortAlpha }}
+        - name: known-{{ $idx }}
+          emptyDir: { medium: Memory, sizeLimit: 1Mi }
+        - name: admin-{{ $idx }}
+          secret:
+            secretName: {{ (index $.Values.routeAuth $id).secretName | quote }}
+            defaultMode: 288
+            items:
+              - { key: ca.crt, path: ca.crt }
+              - { key: tls.crt, path: tls.crt }
+              - { key: tls.key, path: tls.key }
+        {{- end }}
+{{- end }}

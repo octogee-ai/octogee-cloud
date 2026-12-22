@@ -1,0 +1,27 @@
+# OpenShell workspace controller for TEST
+
+This standalone chart is off by default. It runs one controller for empty workspaces and usage observations. Shared exec and process stay disabled. The private VM realms and the usage producer are outside the chart.
+
+Use the dedicated `octogee-openshell-test` namespace in the selected TEST Autopilot cluster. Verify the cluster identity independently. Helm checks supplied values and namespace only. Use GKE Dataplane V2 with Kubernetes 1.33 or newer and no service mesh injection. The native [Cloud SQL Auth Proxy sidecar](https://docs.cloud.google.com/sql/docs/postgres/connect-kubernetes-engine) uses a local Unix socket and a [loopback startup check](https://github.com/GoogleCloudPlatform/cloud-sql-proxy/blob/v2.27.0/cmd/root.go). The controller runs its own readiness check after initialization.
+
+## Inputs
+
+Supply the non-secret Terraform `helm_values` output as the first values file. It carries `projectId`, `databasePrivateIP` on `10.89.0.0/16`, and `workers` keyed by worker ID with `realm` and `address` on the TEST [us-central1 subnet](https://docs.cloud.google.com/vpc/docs/subnets). Keep the operator overlay separate. Use the following fields.
+
+| Field | Value |
+|---|---|
+| `enabled` | Boolean true after approval |
+| `image` | Full controller image under `us-central1-docker.pkg.dev/<project-id>/` pinned with `@sha256:` and the digest |
+| `databaseSecret` | Existing Secret name with key `url` for the dedicated `openshell_pool_test` database using socket directory `/cloudsql/<project-id>:us-central1:octogee-platform-test` |
+| `serverTLSSecret` | Existing Secret name with `tls.crt` and `tls.key` for `openshell-pool.octogee-openshell-test.svc` |
+| `clientCASecret` | Existing Secret name with `ca.crt` for verified client identities |
+| `clients` | Array of `role` and `sha256` (lowercase hex DER leaf fingerprint). Include separate controller and verifier pins. A worker also needs `workerId`, a reporter needs `tenantId`. |
+| `routeAuth` | One entry per worker ID with `secretName`, `adminSubject`, `adminRole`, `identityProvider`, `sentinelName`, `sentinelId`. Use a separate existing admin Secret per realm with `ca.crt`, `tls.crt`, `tls.key`. Require the worker IP in its server certificate. |
+
+Keep credentials out of values and ConfigMaps. The CLI uses an isolated XDG path per realm with read-only credentials and a writable, temporary known-hosts directory. Use versioned Secret names to trigger a restart during rotation. Configuration changes replace the immutable ConfigMap and recreate the single controller, causing a short interruption. Keep all historical routes available until verification and retirement.
+
+The Pod shares one Workload Identity between controller and proxy. Restrict the linked Google service account to Cloud SQL Client on the TEST instance. Only the controller mounts database and TLS Secrets. Reserve the namespace for trusted operators, keep gateway pods out and restrict use of both the service account and the `openshell.octogee.ai/client: "true"` pod label. Same-namespace labeled pods can reach port 9443 with mTLS. Review other NetworkPolicies for additive grants. The allowed destinations include [GKE metadata](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy), the [restricted Google APIs VIP](https://docs.cloud.google.com/vpc/docs/configure-private-google-access) mapped for `sqladmin.googleapis.com` in this Pod, and specific worker and SQL addresses.
+
+## Offline checks
+
+From this directory run `helm lint --strict .` and `ruby checks/render_test.rb` with Helm, Ruby, Psych and Minitest. The tests render synthetic credentials and endpoint metadata only. Verify admission, proxy connectivity, certificate rotation and cleanup with a dedicated TEST fixture before relying on the service.

@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -64,5 +68,68 @@ func TestStartupFailsOnAmbiguousPinsBeforeOpeningResources(t *testing.T) {
 	}
 	if _, err := readConfig(path); err == nil {
 		t.Fatal("ambiguous principals were accepted at startup")
+	}
+}
+
+func TestPodListenerRequiresDownwardPrivateIPv4(t *testing.T) {
+	for _, ip := range []string{"", "127.0.0.1", "0.0.0.0", "169.254.169.254", "8.8.8.8", "[fd00::1]", "10.117.1.5:9443", "10.117.1.5"} {
+		t.Setenv("POD_IP", ip)
+		cfg := config{Environment: "test", Listen: "${POD_IP}:9443"}
+		server, err := cfg.server(x509.NewCertPool(), http.NotFoundHandler())
+		if ip == "10.117.1.5" {
+			if err != nil || server.Addr != "10.117.1.5:9443" {
+				t.Fatal(server, err)
+			}
+		} else if err == nil {
+			t.Fatalf("unexpected listener on %q", ip)
+		}
+	}
+}
+
+func TestReadinessRequiresDatabaseAndRejectsRedirects(t *testing.T) {
+	var healthy atomic.Bool
+	mux := http.NewServeMux()
+	mux.Handle("/ready", readyHandler(func(ctx context.Context) error {
+		if _, ok := ctx.Deadline(); !ok || !healthy.Load() {
+			return errors.New("internal detail")
+		}
+		return nil
+	}))
+	mux.Handle("/redirect", http.RedirectHandler("/ready", http.StatusTemporaryRedirect))
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	if checkReady(srv.URL+"/ready") == nil {
+		t.Fatal("reported ready with an unavailable database")
+	}
+	healthy.Store(true)
+	if err := checkReady(srv.URL + "/ready"); err != nil {
+		t.Fatal(err)
+	}
+	if checkReady(srv.URL+"/redirect") == nil {
+		t.Fatal("accepted a redirect")
+	}
+}
+
+func TestPodDatabaseScope(t *testing.T) {
+	const good = "postgresql://openshell_pool_app:fixture@/openshell_pool_test?host=/cloudsql/example-test:us-central1:octogee-platform-test&sslmode=disable"
+	if _, err := (config{Listen: podListen, ProjectID: "example-test"}).database(good); err != nil {
+		t.Fatalf("rejected dedicated TEST socket: %v", err)
+	}
+	for _, project := range []string{"", "example-prod", "other-test"} {
+		if _, err := (config{Listen: podListen, ProjectID: project}).database(good); err == nil {
+			t.Error("unexpected project accepted")
+		}
+	}
+	for _, url := range []string{
+		strings.Replace(good, "openshell_pool_test", "postgres", 1),
+		strings.Replace(good, "openshell_pool_app", "postgres", 1),
+		strings.Replace(good, "platform-test", "other", 1),
+		good + "&port=6543",
+		good + "&options=-crole%3Dpostgres",
+		"postgresql://openshell_pool_app@db.example/openshell_pool_test?sslmode=verify-full",
+	} {
+		if _, err := (config{Listen: podListen, ProjectID: "example-test"}).database(url); err == nil {
+			t.Error("accepted a database outside the pod contract")
+		}
 	}
 }

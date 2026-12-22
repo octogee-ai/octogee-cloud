@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -29,7 +30,10 @@ import (
 	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
 )
 
+const podListen = "${POD_IP}:9443"
+
 type config struct {
+	ProjectID       string                   `json:"projectId,omitempty"`
 	Environment     string                   `json:"environment"`
 	Listen          string                   `json:"listen"`
 	ClientCA        string                   `json:"clientCA"`
@@ -41,6 +45,15 @@ type config struct {
 }
 
 func (c config) server(roots *x509.CertPool, h http.Handler) (*http.Server, error) {
+	// Only the chart's exact downward-API token permits substitution.
+	// Never fall back to an unspecified interface when the pod IP is missing.
+	if c.Listen == podListen {
+		ip, err := netip.ParseAddr(os.Getenv("POD_IP"))
+		if err != nil || !ip.Is4() || !ip.IsPrivate() {
+			return nil, errors.New("expected a private IPv4 pod address")
+		}
+		c.Listen = netip.AddrPortFrom(ip, 9443).String()
+	}
 	addr, err := netip.ParseAddrPort(c.Listen)
 	if err != nil || addr.Port() == 0 || (!addr.Addr().IsLoopback() && !addr.Addr().IsPrivate()) ||
 		c.Environment != "test" || roots == nil || h == nil {
@@ -90,6 +103,22 @@ func databaseConfig(dsn string) (*pgxpool.Config, error) {
 	return db, nil
 }
 
+// The proxy reaches a shared instance. Check the resolved database and
+// role before service.New runs any schema initialization.
+func (c config) database(dsn string) (*pgxpool.Config, error) {
+	opts, err := databaseConfig(dsn)
+	if err != nil || c.Listen != podListen {
+		return opts, err
+	}
+	conn := opts.ConnConfig
+	if ok, _ := regexp.MatchString(`^[a-z][a-z0-9-]{0,24}-test$`, c.ProjectID); !ok || conn.Database != "openshell_pool_test" || conn.User != "openshell_pool_app" ||
+		conn.Host != "/cloudsql/"+c.ProjectID+":us-central1:octogee-platform-test" ||
+		conn.Port != 5432 || len(conn.RuntimeParams) != 0 {
+		return nil, errors.New("expected dedicated TEST database, role and proxy socket")
+	}
+	return opts, nil
+}
+
 func readConfig(path string) (config, error) {
 	var cfg config
 	f, err := os.Open(path)
@@ -131,7 +160,7 @@ func run(ctx context.Context, path string) error {
 	if err != nil {
 		return errors.New("cannot read TEST database configuration")
 	}
-	opts, err := databaseConfig(strings.TrimSpace(string(url)))
+	opts, err := cfg.database(strings.TrimSpace(string(url)))
 	if err != nil {
 		return err
 	}
@@ -147,6 +176,14 @@ func run(ctx context.Context, path string) error {
 		return errors.New("cannot bind TEST listener")
 	}
 	defer listener.Close()
+	var probe net.Listener
+	if cfg.Listen == podListen {
+		probe, err = net.Listen("tcp4", readinessAddr)
+		if err != nil {
+			return errors.New("cannot bind loopback readiness listener")
+		}
+		defer probe.Close()
+	}
 	initCtx, stopInit := context.WithTimeout(ctx, 20*time.Second)
 	defer stopInit()
 	db, err := pgxpool.NewWithConfig(initCtx, opts)
@@ -166,9 +203,17 @@ func run(ctx context.Context, path string) error {
 	work, cancel := context.WithCancel(ctx)
 	defer cancel()
 	server.BaseContext = func(net.Listener) context.Context { return work }
+	served := make(chan error, 2)
+	if probe != nil {
+		health := &http.Server{
+			Handler: readyHandler(db.Ping), ReadHeaderTimeout: 2 * time.Second,
+			WriteTimeout: 3 * time.Second, IdleTimeout: 5 * time.Second, BaseContext: server.BaseContext,
+		}
+		defer health.Close()
+		go func() { served <- health.Serve(probe) }()
+	}
 	stopped := make(chan struct{})
 	go func() { defer close(stopped); svc.Run(work) }()
-	served := make(chan error, 1)
 	go func() { served <- server.ServeTLS(listener, "", "") }()
 	select {
 	case <-ctx.Done():
@@ -191,8 +236,14 @@ func run(ctx context.Context, path string) error {
 
 func main() {
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: openshell-pool <config.json>")
+		fmt.Fprintln(os.Stderr, "usage: openshell-pool <config.json> | ready")
 		os.Exit(2)
+	}
+	if os.Args[1] == "ready" {
+		if checkReady("http://"+readinessAddr+"/ready") != nil {
+			os.Exit(1)
+		}
+		return
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()

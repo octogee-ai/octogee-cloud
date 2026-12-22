@@ -1,6 +1,6 @@
 # Shared OpenShell workspace service in TEST
 
-This prototype provisions **empty workspaces** and collects usage observations in an isolated TEST realm. It has no command execution, workload creation, token issuance, settlement, or production listener mode. Keep Shared exec and process denied. Keep isolated Builders on their local VM path. Nothing in this PR installs the controller, changes Helm values, creates a standing pool or routes customer traffic.
+This prototype provisions **empty workspaces** and collects usage observations in an isolated TEST realm. It has no command execution, workload creation, token issuance, settlement, or production listener mode. Keep Shared exec and process denied. Keep isolated Builders on their local VM path. The separate [TEST infrastructure](openshell-test-infrastructure.md) is opt-in. No customer traffic is routed to this prototype.
 
 Use this service to qualify the lifecycle protocol before choosing the compute backend. The original [worker proposal](https://github.com/octogee-ai/octogee-cloud/issues/1457) left placement and backend operations open. A worker here is one independently inventoried realm with a fixed capacity and endpoint. Do not load-balance independent Docker databases behind one route. A future Kubernetes backend needs separate capacity, workload isolation, node autoscaling, durable storage and failover tests. Coordinate through the placement record, independent of where a sandbox runs.
 

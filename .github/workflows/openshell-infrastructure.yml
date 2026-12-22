@@ -1,0 +1,51 @@
+name: OpenShell TEST infrastructure
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/openshell-infrastructure.yml'
+      - 'terraform/openshell-test/**'
+      - 'charts/openshell-pool/**'
+      - 'core/go/cmd/openshell-pool/**'
+      - 'core/go/openshell*/**'
+      - 'core/go/go.*'
+      - '.dockerignore'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install verified local tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o terraform.zip https://releases.hashicorp.com/terraform/1.17.3/terraform_1.17.3_linux_amd64.zip
+          echo 'c020da3e2b9e6ab1484119034bfe4233aa2b1669fc10e2455edded020ccd0510  terraform.zip' | sha256sum -c -
+          unzip -q terraform.zip terraform
+          curl -fsSL --retry 5 --retry-all-errors -o helm.tar.gz https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz
+          echo '6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  helm.tar.gz' | sha256sum -c -
+          tar -xzf helm.tar.gz --strip-components=1 linux-amd64/helm
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Validate without a backend or cloud identity
+        working-directory: terraform/openshell-test
+        run: |
+          terraform fmt -check
+          terraform init -input=false -backend=false -lockfile=readonly
+          terraform validate
+          terraform test
+      - name: Exercise disabled and enabled chart
+        run: |
+          helm lint --strict charts/openshell-pool
+          POOL_FIXTURE_PATH="$RUNNER_TEMP/pool.json" ruby charts/openshell-pool/checks/render_test.rb
+      - name: Build and smoke test the local controller with disposable PostgreSQL
+        run: |
+          docker build -f core/go/cmd/openshell-pool/Dockerfile -t pool:fixture .
+          sh core/go/cmd/openshell-pool/smoke-image.sh pool:fixture
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          bash charts/openshell-pool/checks/startup.sh pool:fixture "$RUNNER_TEMP/pool.json"

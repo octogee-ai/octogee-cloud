@@ -16,8 +16,9 @@ const (
 	realmLock     int64 = 1628
 )
 
-// Reconcile performs only empty-workspace operations. Never hold the admission
-// lock while talking to the CLI. A concurrent release wins over late confirmation.
+// Reconcile performs only empty-workspace operations. Provider writes hold the
+// per-realm advisory lock across CLI calls. The global admission row lock is
+// released before calling the CLI. A concurrent release wins over late confirmation.
 // An observed removal alone cannot free a slot. The independent verifier must
 // establish provider quiescence even after a lost connection or process death.
 func (s *Service) Reconcile(ctx context.Context, id string) error {

@@ -1,0 +1,241 @@
+# Private, empty-workspace API only. The dedicated prebuilt image must mask
+# sshd, metadata startup scripts and workload creation, enforce mTLS and bind
+# port 17670 only after validating its realm and opening its own state disk.
+# Bootstrap uses Private Google Access with restricted VIP DNS in the image.
+variable "workers" {
+  description = "Dedicated TEST worker realms. Pin a reviewed GCE image and a numbered version of a pre-existing, per-worker bootstrap secret. No secret payload enters Terraform."
+  type = map(object({
+    provision           = optional(bool, false)
+    expected_address    = optional(string)
+    realm               = string
+    zone                = optional(string, "us-central1-a")
+    image_name          = string
+    image_id            = string
+    bootstrap_secret_id = string
+    bootstrap_version   = number
+    state_gib           = optional(number, 20)
+  }))
+  default  = {}
+  nullable = false
+
+  validation {
+    condition = try(length(var.workers) <= 4 &&
+      length(distinct([for w in var.workers : w.realm])) == length(var.workers) &&
+      alltrue([for id, w in var.workers :
+        can(regex("^[a-z]([a-z0-9-]{0,18}[a-z0-9])?$", id)) &&
+        can(regex("^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$", w.realm)) &&
+        (w.provision ? can(cidrnetmask("${w.expected_address}/32")) : w.expected_address == null) &&
+        contains(["us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"], w.zone) &&
+        can(regex("^octogee-openshell-worker-[a-z0-9][a-z0-9-]{0,36}[a-z0-9]$", w.image_name)) &&
+        can(regex("^[1-9][0-9]{0,19}$", w.image_id)) &&
+        w.bootstrap_secret_id == "openshell-test-${id}-bootstrap" &&
+        w.bootstrap_version >= 1 && w.bootstrap_version == floor(w.bootstrap_version) &&
+        w.state_gib >= 10 && w.state_gib <= 100 && w.state_gib == floor(w.state_gib)
+    ]), false)
+    error_message = "Supply expected_address only for provisioned workers. Use up to four distinct TEST worker realms with canonical IDs, us-central1 zones, pinned worker images, numbered openshell-test-<id>-bootstrap versions and 10–100 GiB state disks."
+  }
+}
+
+locals {
+  staged_workers = var.enabled ? var.workers : {}
+  active_workers = { for id, w in local.staged_workers : id => w if w.provision }
+  worker_routes = {
+    for id, w in local.active_workers : id => {
+      address = google_compute_address.worker[id].address
+      realm   = w.realm
+    }
+  }
+  worker_labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" }
+  worker_rules = {
+    ingress      = { direction = "INGRESS", range = local.pod_cidr, port = "17670" }
+    egress       = { direction = "EGRESS", range = "199.36.153.4/30", port = "443" }
+    deny-ingress = { direction = "INGRESS", range = "0.0.0.0/0", port = null }
+    deny-egress  = { direction = "EGRESS", range = "0.0.0.0/0", port = null }
+  }
+}
+
+data "google_compute_subnetwork" "worker" {
+  count   = length(local.staged_workers) > 0 ? 1 : 0
+  name    = "default"
+  project = local.project_id
+  region  = local.region
+
+  lifecycle {
+    postcondition {
+      condition     = self.private_ip_google_access && endswith(self.network, local.network) && self.ip_cidr_range == "10.128.0.0/20"
+      error_message = "TEST workers require Private Google Access in the TEST default subnet 10.128.0.0/20."
+    }
+  }
+}
+
+data "google_compute_image" "worker" {
+  for_each = local.staged_workers
+  project  = local.project_id
+  name     = each.value.image_name
+
+  lifecycle {
+    postcondition {
+      condition     = tostring(self.image_id) == each.value.image_id && alltrue([for k, v in local.worker_labels : try(self.labels[k], null) == v])
+      error_message = "Expected the individually pinned TEST OpenShell 0.1.12 workspace-only image."
+    }
+  }
+}
+
+# Realm reassignment must be a new worker, never an in-place metadata edit.
+resource "terraform_data" "worker_identity" {
+  for_each         = local.staged_workers
+  triggers_replace = [each.key, each.value.realm, each.value.zone, each.value.image_name, each.value.image_id, each.value.bootstrap_secret_id]
+  lifecycle { prevent_destroy = true }
+}
+
+resource "google_service_account" "worker" {
+  for_each        = local.active_workers
+  project         = local.project_id
+  account_id      = "os-test-${each.key}"
+  display_name    = "OpenShell TEST worker ${each.key}"
+  deletion_policy = "PREVENT"
+  lifecycle { prevent_destroy = true }
+}
+
+resource "google_secret_manager_secret_iam_member" "bootstrap" {
+  for_each   = local.active_workers
+  project    = local.project_id
+  secret_id  = each.value.bootstrap_secret_id
+  role       = "roles/secretmanager.secretAccessor"
+  member     = "serviceAccount:${google_service_account.worker[each.key].email}"
+  depends_on = [google_compute_address.worker]
+}
+
+# Start with provision=false. Use the reserved address as the server IP SAN.
+# Install the pinned bootstrap version before setting provision=true and
+# expected_address. The identity and reservation survive this stage change.
+resource "google_compute_address" "worker" {
+  for_each     = local.staged_workers
+  project      = local.project_id
+  name         = "openshell-test-${each.key}"
+  region       = local.region
+  address_type = "INTERNAL"
+  subnetwork   = data.google_compute_subnetwork.worker[0].self_link
+  lifecycle {
+    prevent_destroy = true
+    postcondition {
+      condition     = try(cidrhost("${self.address}/20", 0) == "10.128.0.0", false) && (!each.value.provision || self.address == each.value.expected_address)
+      error_message = "Reserve addresses first and pin the worker certificate IP SAN in expected_address before provisioning."
+    }
+  }
+}
+
+output "worker_addresses" {
+  description = "Private TEST IPv4 reservations for bootstrap certificate issuance. An address alone does not activate a worker."
+  value       = { for id, addr in google_compute_address.worker : id => addr.address }
+}
+
+# Dedicated accounts scope these priorities to worker traffic. The VPC rules
+# do not filter local GCE metadata traffic. Keep the image credential surface
+# limited to its own bootstrap secret and never put user workloads here.
+resource "google_compute_firewall" "worker" {
+  for_each                = length(local.active_workers) > 0 ? local.worker_rules : {}
+  project                 = local.project_id
+  network                 = local.network
+  name                    = "openshell-test-worker-${each.key}"
+  direction               = each.value.direction
+  priority                = each.value.port == null ? 1 : 0
+  target_service_accounts = [for a in google_service_account.worker : a.email]
+  source_ranges           = each.value.direction == "INGRESS" ? [each.value.range] : null
+  destination_ranges      = each.value.direction == "EGRESS" ? [each.value.range] : null
+  dynamic "allow" {
+    for_each = each.value.port == null ? [] : [each.value.port]
+    content {
+      protocol = "tcp"
+      ports    = [allow.value]
+    }
+  }
+  dynamic "deny" {
+    for_each = each.value.port == null ? [true] : []
+    content { protocol = "all" }
+  }
+  lifecycle { prevent_destroy = true }
+}
+
+# Check the actual boot disk's immutable source before attaching it. The image
+# name alone can be reused between data-source lookup and disk creation.
+resource "google_compute_disk" "boot" {
+  for_each        = local.active_workers
+  project         = local.project_id
+  zone            = each.value.zone
+  name            = "openshell-test-${each.key}-boot"
+  image           = data.google_compute_image.worker[each.key].self_link
+  type            = "pd-balanced"
+  deletion_policy = "PREVENT"
+  labels          = local.worker_labels
+  lifecycle {
+    prevent_destroy = true
+    postcondition {
+      condition     = tostring(self.source_image_id) == each.value.image_id
+      error_message = "Boot disk origin changed. Do not attach this disk to a worker."
+    }
+  }
+}
+
+resource "google_compute_disk" "state" {
+  for_each        = local.active_workers
+  project         = local.project_id
+  zone            = each.value.zone
+  name            = "openshell-test-${each.key}-state"
+  type            = "pd-balanced"
+  size            = each.value.state_gib
+  labels          = merge(local.worker_labels, { realm = each.value.realm })
+  deletion_policy = "PREVENT"
+  lifecycle { prevent_destroy = true }
+}
+
+resource "google_compute_instance" "worker" {
+  for_each            = local.active_workers
+  project             = local.project_id
+  zone                = each.value.zone
+  name                = "openshell-test-${each.key}"
+  machine_type        = "e2-medium"
+  labels              = merge(local.worker_labels, { realm = each.value.realm })
+  deletion_protection = true
+  can_ip_forward      = false
+
+  boot_disk {
+    source      = google_compute_disk.boot[each.key].self_link
+    auto_delete = false
+  }
+  attached_disk {
+    source      = google_compute_disk.state[each.key].self_link
+    device_name = "openshell-state"
+    mode        = "READ_WRITE"
+  }
+  network_interface {
+    subnetwork = data.google_compute_subnetwork.worker[0].self_link
+    network_ip = google_compute_address.worker[each.key].address
+    stack_type = "IPV4_ONLY"
+  }
+  shielded_instance_config {
+    enable_secure_boot          = true
+    enable_vtpm                 = true
+    enable_integrity_monitoring = true
+  }
+  service_account {
+    email  = google_service_account.worker[each.key].email
+    scopes = ["https://www.googleapis.com/auth/cloud-platform"]
+  }
+  metadata = {
+    block-project-ssh-keys    = "true"
+    enable-oslogin            = "true"
+    serial-port-enable        = "false"
+    disable-legacy-endpoints  = "true"
+    octogee-worker-id         = each.key
+    octogee-worker-realm      = each.value.realm
+    octogee-worker-mode       = "workspace-only"
+    octogee-state-device      = "openshell-state"
+    octogee-bootstrap-version = "projects/${local.project_id}/secrets/${each.value.bootstrap_secret_id}/versions/${each.value.bootstrap_version}"
+  }
+  lifecycle {
+    prevent_destroy      = true
+    replace_triggered_by = [terraform_data.worker_identity[each.key]]
+  }
+  depends_on = [google_compute_firewall.worker, google_secret_manager_secret_iam_member.bootstrap]
+}
