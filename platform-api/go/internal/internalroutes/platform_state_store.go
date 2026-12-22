@@ -99,6 +99,7 @@ type PlatformStateAPIDeps struct {
 	ReadFreshToken        func(context.Context, string, string) (string, string, error)
 	Github                *projects.GithubClient
 	ProjectCreator        http.Handler
+	ProjectRetrier        http.Handler
 	Intents               projects.DeliveryIntentsStore
 	Store                 PlatformStateAPIStore
 	ChatHost              *hosts.MattermostChatHost

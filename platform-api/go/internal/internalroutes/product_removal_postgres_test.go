@@ -13,6 +13,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/projects"
 )
 
 func removalStore(t *testing.T) *platformstate.Store {
@@ -188,7 +189,8 @@ func TestPostgresProjectChangesRefusedWhileAMoveHoldsTheOwner(t *testing.T) {
 	})
 	git, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{APIBaseURL: "https://gitea.test/api/v1", HTTPClient: &http.Client{Transport: transport}, Token: func() string { return "fixture" }})
 	must(err)
-	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, GitHost: git})
+	retrier := projects.NewProductProjectRetryHandler(projects.ProjectsDeps{Store: &projects.PlatformStateProjectsStore{Store: db}})
+	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, GitHost: git, ProjectRetrier: retrier})
 	call := func(method, path, body string, status int, code string) {
 		t.Helper()
 		if r := productCall(h, method, "/workspaces/alice/projects"+path, body); r.Code != status || !strings.Contains(r.Body.String(), code) {
@@ -209,6 +211,7 @@ func TestPostgresProjectChangesRefusedWhileAMoveHoldsTheOwner(t *testing.T) {
 	call("PATCH", "/app", `{"ownerUid":"u2"}`, 409, "owner_moving")
 	call("PATCH", "/app", `{"recipe":"static","agent":{"status":"ready","voice":"Cora"}}`, 200, "Cora")
 	call("POST", "/app/agent/sync", `{"actorUid":"u1","provision":true}`, 409, "owner_moving")
+	call("POST", "/app/retry-provisioning", `{"actorUid":"u1"}`, 409, "owner_moving")
 	call("POST", "", added, 409, "owner_moving")
 	rows, err := db.Workspaces.ListProjects(ctx, "alice")
 	must(err)

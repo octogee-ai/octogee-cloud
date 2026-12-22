@@ -493,6 +493,7 @@ func main() {
 		projectsDeps.Seeds = projects.BuiltInSeedCatalog()
 	}
 	platformDeps.ProjectCreator = projects.NewProductProjectHandler(projectsDeps)
+	platformDeps.ProjectRetrier = projects.NewProductProjectRetryHandler(projectsDeps)
 	projectsHandler := projects.NewProjectsHandler(projectsDeps)
 	githubWorkspaceHandler := projects.NewGithubWorkspaceRoutesHandler(projectsDeps)
 	projectHomeUIHandler := projects.NewProjectHomeUIHandler(projects.ProjectHomeUIDeps{

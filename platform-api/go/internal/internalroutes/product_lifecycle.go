@@ -62,6 +62,13 @@ func registerProductLifecycle(mux *http.ServeMux, d PlatformStateAPIDeps) {
 		}
 		d.ProjectCreator.ServeHTTP(w, r)
 	})
+	mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/retry-provisioning", func(w http.ResponseWriter, r *http.Request) {
+		if d.ProjectRetrier == nil {
+			server.WriteError(w, 503, "project_retrier_unavailable")
+			return
+		}
+		d.ProjectRetrier.ServeHTTP(w, r)
+	})
 	for _, action := range []string{"sync", "handoff"} {
 		mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/agent/"+action, func(w http.ResponseWriter, r *http.Request) {
 			b, err := server.ReadJSONMap(r)

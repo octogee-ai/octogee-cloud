@@ -112,6 +112,32 @@ func agentPending(w http.ResponseWriter, err error, done string) bool {
 
 type settingsHandler func(http.ResponseWriter, *http.Request, *platformstate.WorkspaceProject, map[string]any)
 
+// ownedProject loads a project for its owner and answers every other caller.
+func ownedProject(w http.ResponseWriter, r *http.Request, deps ProjectsDeps, uid, wid, pid, ownerMessage string, requireActive bool) *platformstate.WorkspaceProject {
+	if !settingsWorkspace.MatchString(wid) || !validProjectIDRe.MatchString(pid) {
+		server.WriteError(w, 404, "Project not found")
+		return nil
+	}
+	project, err := deps.Store.GetWorkspaceProject(r.Context(), wid, pid)
+	if err != nil {
+		server.WriteError(w, 500, "Operation failed")
+		return nil
+	}
+	if project == nil {
+		server.WriteError(w, 404, "Project not found")
+		return nil
+	}
+	if project.OwnerUID != uid {
+		server.WriteError(w, 403, ownerMessage)
+		return nil
+	}
+	if requireActive && settingsArchived(project) {
+		rejectArchived(w)
+		return nil
+	}
+	return project
+}
+
 func mountSettings(mux *http.ServeMux, deps ProjectsDeps, now func() time.Time) {
 	const voiceRoute = "PUT /{wid}/{pid}/agent/voice"
 	const agentRoute = "POST /{wid}/{pid}/agent"
@@ -161,24 +187,9 @@ func mountSettings(mux *http.ServeMux, deps ProjectsDeps, now func() time.Time) 
 					return
 				}
 			}
-			project, err := deps.Store.GetWorkspaceProject(r.Context(), wid, pid)
-			if err != nil {
-				server.WriteError(w, 500, "Operation failed")
-				return
+			if project := ownedProject(w, r, deps, user.UID, wid, pid, ownerMessage, requireActive); project != nil {
+				handler(w, r, project, body)
 			}
-			if project == nil {
-				server.WriteError(w, 404, "Project not found")
-				return
-			}
-			if project.OwnerUID != user.UID {
-				server.WriteError(w, 403, ownerMessage)
-				return
-			}
-			if requireActive && settingsArchived(project) {
-				rejectArchived(w)
-				return
-			}
-			handler(w, r, project, body)
 		})
 		if deps.CreateLimiter != nil {
 			route = deps.CreateLimiter.Middleware("user", route)
@@ -255,5 +266,5 @@ func mountSettings(mux *http.ServeMux, deps ProjectsDeps, now func() time.Time) 
 		}
 		server.WriteJSON(w, 200, map[string]any{"success": true, "status": "provisioning", "provisioned": true})
 	})
-	mount("POST /{wid}/{pid}/retry-provisioning", "Only the project owner can retry provisioning", true, retryProvisioning(deps, now))
+	mount("POST /{wid}/{pid}/retry-provisioning", retryOwnerOnly, true, retryProvisioning(deps, now))
 }

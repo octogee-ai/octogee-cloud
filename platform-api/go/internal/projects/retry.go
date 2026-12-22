@@ -11,6 +11,8 @@ import (
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
+const retryOwnerOnly = "Only the project owner can retry provisioning"
+
 var errCannotRetry = errors.New("Project setup is already running or no longer needs retrying.")
 
 func retryChannelScope(p *platformstate.WorkspaceProject) platformstate.WorkspaceChannelScope {
@@ -99,6 +101,27 @@ func (deps ProjectsDeps) retryRepo(ctx context.Context, project *platformstate.W
 	return id, err
 }
 
+// NewProductProjectRetryHandler sets up a project again for the owner named in
+// actorUid. The caller authenticates as the product, not as the owner.
+func NewProductProjectRetryHandler(deps ProjectsDeps) http.Handler {
+	now := deps.Now
+	if now == nil {
+		now = time.Now
+	}
+	retry := retryProvisioning(deps, now)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := server.ReadJSONMap(r)
+		uid, _ := body["actorUid"].(string)
+		if err != nil || uid == "" {
+			server.WriteError(w, 400, "invalid_retry_input")
+			return
+		}
+		if project := ownedProject(w, r, deps, uid, r.PathValue("slug"), r.PathValue("pid"), retryOwnerOnly, true); project != nil {
+			retry(w, r, project, nil)
+		}
+	})
+}
+
 func retryProvisioning(deps ProjectsDeps, now func() time.Time) settingsHandler {
 	return func(w http.ResponseWriter, r *http.Request, p *platformstate.WorkspaceProject, _ map[string]any) {
 		if p.PendingDeletion != nil && *p.PendingDeletion {
@@ -113,7 +136,7 @@ func retryProvisioning(deps ProjectsDeps, now func() time.Time) settingsHandler 
 		ctx := r.Context()
 		row, stored, err := claimProjectRetry(ctx, store.Store, p, now().UnixMilli())
 		if errors.Is(err, errCannotRetry) {
-			server.WriteError(w, 409, errCannotRetry.Error())
+			server.WriteJSON(w, 409, map[string]string{"error": errCannotRetry.Error(), "code": "project_not_retryable"})
 			return
 		}
 		if ownerBusy(w, err, "Try setting up this project again in a few minutes.") {

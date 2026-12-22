@@ -67,6 +67,40 @@ func TestProjectSettingsValidation(t *testing.T) {
 	}
 }
 
+func TestProductProjectRetryChecks(t *testing.T) {
+	archived, deleting := "archived", true
+	f := newFakeProjectsStore()
+	f.projects["alice:app"] = &platformstate.WorkspaceProject{WorkspaceSlug: "alice", ProjectSlug: "app", OwnerUID: "u1"}
+	f.projects["alice:old"] = &platformstate.WorkspaceProject{WorkspaceSlug: "alice", ProjectSlug: "old", OwnerUID: "u1", CommercialLifecycleStatus: &archived}
+	f.projects["alice:gone"] = &platformstate.WorkspaceProject{WorkspaceSlug: "alice", ProjectSlug: "gone", OwnerUID: "u1", PendingDeletion: &deleting}
+	h := NewProductProjectRetryHandler(ProjectsDeps{Store: f})
+	for _, tc := range []struct {
+		pid, body string
+		code      int
+		contains  string
+	}{
+		{"app", ``, 400, "invalid_retry_input"},
+		{"app", `{}`, 400, "invalid_retry_input"},
+		{"app", `{"actorUid":"u2"}`, 403, "owner"},
+		{"none", `{"actorUid":"u1"}`, 404, "not found"},
+		{"old", `{"actorUid":"u1"}`, 409, `"code":"PROJECT_ARCHIVED"`},
+		{"gone", `{"actorUid":"u1"}`, 409, `"code":"project_pending_deletion"`},
+	} {
+		if res := productRetry(h, tc.pid, tc.body); res.Code != tc.code || !strings.Contains(res.Body.String(), tc.contains) {
+			t.Errorf("%s %s: want %d %s, got %d %s", tc.pid, tc.body, tc.code, tc.contains, res.Code, res.Body)
+		}
+	}
+}
+
+func productRetry(h http.Handler, pid, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest("POST", "/", strings.NewReader(body))
+	req.SetPathValue("slug", "alice")
+	req.SetPathValue("pid", pid)
+	res := httptest.NewRecorder()
+	h.ServeHTTP(res, req)
+	return res
+}
+
 func TestPostgresProjectSettings(t *testing.T) {
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -163,6 +197,17 @@ func TestPostgresProjectSettings(t *testing.T) {
 	}
 	must(db.Users.SetFence(ctx, "u1", "migration", map[string]any{"operationId": "parked-move", "state": "preparing", "startedAt": 1}, "absent"))
 	call("POST", "retry-provisioning", "", 409, "Try setting up this project again in a few minutes.")
+	retry := func(want int, contains string) *httptest.ResponseRecorder {
+		t.Helper()
+		res := productRetry(NewProductProjectRetryHandler(deps), "app", `{"actorUid":"u1"}`)
+		if res.Code != want || !strings.Contains(res.Body.String(), contains) {
+			t.Fatalf("product retry: want %d %s, got %d %s", want, contains, res.Code, res.Body)
+		}
+		return res
+	}
+	if res := retry(409, `"code":"owner_moving"`); res.Header().Get("Retry-After") != "120" {
+		t.Fatalf("product retry during a move had headers %v", res.Header())
+	}
 	provisionErr = platformstate.ErrUserMoving
 	call("POST", "agent", "", 409, "Try setting up this agent again in a few minutes.")
 	provisionErr = &pgconn.PgError{Code: "55P03"}
@@ -224,5 +269,16 @@ func TestPostgresProjectSettings(t *testing.T) {
 	call("POST", "retry-provisioning", "", 200, `"success":true`)
 	if restoreCount.Load() != 1 || n != 3 || duplicate.Load() != 1 {
 		t.Fatal("missing restore or unexpected agent provisioning", calls)
+	}
+
+	retry(409, `"code":"project_not_retryable"`)
+	p, err = db.Workspaces.GetProject(ctx, "alice", "app")
+	must(err)
+	must(db.Workspaces.PatchProject(ctx, "alice", "app", map[string]any{"provisioningState": "failed"}, p.Revision))
+	retry(200, `"channelId":"ch"`)
+	p, err = db.Workspaces.GetProject(ctx, "alice", "app")
+	must(err)
+	if retryState(p) != "active" || n != 4 {
+		t.Fatalf("product retry left the project %s after %d agent setups", retryState(p), n)
 	}
 }
