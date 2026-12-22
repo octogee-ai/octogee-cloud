@@ -39,8 +39,11 @@ func TestCLIProcess(t *testing.T) {
 	t.Setenv("PARENT_SECRET_FIXTURE", "must-not-be-forwarded")
 	c := processClient(t)
 	cycle(t, c)
-	if _, err := os.Stat(filepath.Join(c.config.ClientTLSDir, "fixture-workspace")); err != nil {
-		t.Fatal(err)
+	for _, file := range []string{"fixture-workspace", "fixture-member"} {
+		raw, err := os.ReadFile(filepath.Join(c.config.ClientTLSDir, file))
+		if err != nil || len(raw) != 0 {
+			t.Fatalf("expected empty %s after removal, got %d bytes and %v", file, len(raw), err)
+		}
 	}
 }
 

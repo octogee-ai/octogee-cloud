@@ -57,6 +57,20 @@ func TestConcurrentWorkAndRetainedAllocation(t *testing.T) {
 	}
 }
 
+func TestQuarantinedStartOnlyExcludesItsOwnAttempt(t *testing.T) {
+	rows := slices.Concat(pair(1, 0, 10, "first"), pair(3, 11, 18, "other"))
+	pending := usage.Quarantine{Starts: map[string]bool{rows[0].Key(): true}}
+	r, err := usage.ProjectWithQuarantine(rows, window, pending)
+	if err != nil || r.Pending != 1 || r.BuilderMS != 7 || r.SessionMS != 7 || len(r.Sessions) != 1 || r.Sessions[0].SessionID != "other" {
+		t.Fatal(r, err)
+	}
+	q := window
+	q.FromMS = rows[1].UnixMS
+	if r, err := usage.ProjectWithQuarantine(rows, q, pending); err != nil || r.Pending != 0 || r.BuilderMS != 7 {
+		t.Fatal(r, err)
+	}
+}
+
 func TestSequenceGapRespectsTrustedAttemptBounds(t *testing.T) {
 	rows := pair(2, 1000, 2000, "a")
 	source := usage.Source{WorkerID: rows[0].WorkerID, BootID: rows[0].BootID}

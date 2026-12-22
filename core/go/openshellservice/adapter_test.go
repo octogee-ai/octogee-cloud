@@ -64,20 +64,23 @@ func roundTrip(t testing.TB, s *Service, i int, check bool) {
 	}
 	proof := pool.Receipt{ID: "receipt-" + p.PlacementID, WorkerID: p.WorkerID, Realm: p.Realm, PlacementID: p.PlacementID,
 		WorkspaceName: p.WorkspaceName, WorkspaceID: p.WorkspaceID, Epoch: p.Epoch, AdminScope: true, Complete: true, Absent: true, Quiesced: true}
-	before := time.Now().UTC()
 	if err := s.Reconcile(ctx, c.PlacementID); err != nil {
 		t.Fatal("cleanup", err)
+	}
+	status, err := s.Inspect(ctx, c.PlacementID)
+	if err != nil || status.RemovedAt == nil {
+		t.Fatal("missing cleanup observation", err)
 	}
 	if check {
 		if _, err := s.Command(ctx, request(i+1)); !errors.Is(err, pool.ErrCapacity) {
 			t.Fatal("reused unverified capacity", err)
 		}
-		proof.VerifiedAt = before
-		if _, err := s.Verify(ctx, proof); err == nil {
-			t.Fatal("accepted evidence predating cleanup")
+		proof.VerifiedAt = status.RemovedAt.Add(-time.Microsecond)
+		if _, err := s.Verify(ctx, proof); !errors.Is(err, pool.ErrConflict) {
+			t.Fatal("expected rejection of evidence predating cleanup", err)
 		}
 	}
-	proof.VerifiedAt = time.Now().UTC()
+	proof.VerifiedAt = *status.RemovedAt
 	r, err = s.Verify(ctx, proof)
 	if err != nil || r.Placement == nil || r.Placement.Phase != "verified" {
 		t.Fatal("verification", r, err)

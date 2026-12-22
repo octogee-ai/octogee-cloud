@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // A goroutine that exits while locked retires its OS thread. Keep an actual
@@ -57,5 +59,12 @@ echo complete
 	}
 	if err := <-done; err != nil {
 		t.Fatal("provider stopped while controller remained healthy", err)
+	}
+}
+
+// The caller must still die with its controller after a rejected change.
+func checkProviderRestrictions(t *testing.T) {
+	if err := unix.Prctl(unix.PR_SET_PDEATHSIG, 0, 0, 0, 0); err != unix.EPERM {
+		t.Fatalf("parent-death signal was not protected: %v", err)
 	}
 }

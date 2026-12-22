@@ -35,6 +35,12 @@ CREATE TABLE IF NOT EXISTS openshell_test.usage_events (
         REFERENCES openshell_test.usage_sources(worker,boot)
 );
 CREATE INDEX IF NOT EXISTS os_usage_scope ON openshell_test.usage_events(tenant,builder);
+-- Absence preserves the original eligibility of pre-upgrade starts.
+CREATE TABLE IF NOT EXISTS openshell_test.usage_late_starts (
+    worker text NOT NULL, boot text NOT NULL, seq bigint NOT NULL,
+    PRIMARY KEY(worker,boot,seq), FOREIGN KEY(worker,boot,seq)
+        REFERENCES openshell_test.usage_events(worker,boot,seq)
+);
 CREATE TABLE IF NOT EXISTS openshell_test.usage_disputes (
     worker text NOT NULL, boot text NOT NULL, digest bytea NOT NULL,
     body jsonb NOT NULL, received_at timestamptz NOT NULL DEFAULT statement_timestamp(),
@@ -69,6 +75,8 @@ END $clock$;
 // The caller derives workerID from the verified client identity. A missing
 // sequence holds the boot pending until late delivery. A contradictory
 // sequence or clock commits a quarantine record before returning ErrConflict.
+// Starts at or beyond the lease boundary remain sequenced but contribute
+// no duration. They do not invalidate unrelated work in the same boot.
 func (s *Service) Collect(ctx context.Context, workerID string, events []usage.Event) error {
 	if len(events) == 0 || len(events) > 256 {
 		return pool.ErrInvalid
@@ -91,7 +99,8 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 	}
 	var conflict bool
 	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		if err := validateBindings(ctx, tx, placements, events); err != nil {
+		lateStarts, err := validateBindings(ctx, tx, placements, events)
+		if err != nil {
 			return err
 		}
 		// Placement locks precede the per-worker clock and boot row.
@@ -104,7 +113,7 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
             WHERE c.observed_at < excluded.observed_at`, workerID, time.UnixMilli(latest)); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor)
+		_, err = tx.Exec(ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor)
             VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, workerID, first.BootID, first.UnixMS-first.MonotonicMS)
 		if err != nil {
 			return err
@@ -138,9 +147,18 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 				conflict = true
 			}
 		}
-		inserted, err := tx.Exec(ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
+		// Only newly recorded starts may acquire a quarantine marker. An
+		// exact retry after a same-millisecond fence keeps its original status.
+		var inserted int64
+		err = tx.QueryRow(ctx, `WITH recorded AS (
+            INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
             SELECT $1,$2,(e->>'sequence')::bigint,e->>'tenantId',e->>'builderId',(e->>'monotonicMs')::bigint,e
-            FROM jsonb_array_elements($3::jsonb) e ON CONFLICT DO NOTHING`, workerID, first.BootID, batch)
+            FROM jsonb_array_elements($3::jsonb) e ON CONFLICT DO NOTHING
+            RETURNING worker,boot,seq
+        ), held AS (
+            INSERT INTO openshell_test.usage_late_starts(worker,boot,seq)
+            SELECT worker,boot,seq FROM recorded WHERE seq=ANY($4::bigint[])
+        ) SELECT count(*) FROM recorded`, workerID, first.BootID, batch, lateStarts).Scan(&inserted)
 		if err != nil {
 			return err
 		}
@@ -166,7 +184,7 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 				return err
 			}
 		}
-		if !conflict && inserted.RowsAffected() == 0 {
+		if !conflict && inserted == 0 {
 			return nil
 		}
 		var dispute []usage.Event
@@ -174,7 +192,7 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 			dispute = events
 		}
 		_, err = tx.Exec(ctx, `UPDATE openshell_test.usage_sources SET recorded=recorded+$3,highest=greatest(highest,$4),
-            conflict=$5 WHERE worker=$1 AND boot=$2`, workerID, first.BootID, inserted.RowsAffected(), high, dispute)
+            conflict=$5 WHERE worker=$1 AND boot=$2`, workerID, first.BootID, inserted, high, dispute)
 		return err
 	})
 	if err == nil && conflict {
@@ -183,13 +201,37 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 	return err
 }
 
+func leaseCutoffMS(expires, fenced time.Time) int64 {
+	if !fenced.IsZero() && fenced.Before(expires) {
+		return fenced.UnixMilli()
+	}
+	return expires.UnixMilli()
+}
+
+// Keep report precision consistent with admission. PostgreSQL can round
+// submicrosecond RFC3339 fractions into the next millisecond.
+func lateSessionStop(observed int64, expiry, fence string) bool {
+	expires, err := time.Parse(time.RFC3339Nano, expiry)
+	if err != nil || expires.IsZero() {
+		return true
+	}
+	var fenced time.Time
+	if fence != "" {
+		fenced, err = time.Parse(time.RFC3339Nano, fence)
+		if err != nil {
+			return true
+		}
+	}
+	return observed > leaseCutoffMS(expires, fenced)
+}
+
 // Historical leases remain authoritative after a move or retirement. Use
 // the database clock and lock the relevant rows against concurrent fencing.
-func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usage.Event) error {
+func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usage.Event) ([]int64, error) {
 	rows, err := tx.Query(ctx, `SELECT id,body,statement_timestamp() FROM openshell_test.placements
         WHERE id=ANY($1) ORDER BY id COLLATE "C" FOR SHARE`, ids)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
 	placements := make(map[string]pool.Placement)
@@ -198,55 +240,46 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
 		var id string
 		var p pool.Placement
 		if err := rows.Scan(&id, &p, &now); err != nil {
-			return err
+			return nil, err
 		}
 		placements[id] = p
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	var boundary []usage.Event
+	var lateStarts []int64
+	var future []usage.Event
 	for _, e := range events {
 		p, ok := placements[e.PlacementID]
 		if !ok || p.PlacementID != e.PlacementID || p.WorkerID != e.WorkerID || p.TenantID != e.TenantID ||
 			p.BuilderID != e.BuilderID || p.Epoch != uint64(e.Epoch) || p.ReservedAt.IsZero() ||
 			e.UnixMS < p.ReservedAt.UnixMilli() ||
 			p.Receipt != nil && e.UnixMS > p.Receipt.VerifiedAt.UnixMilli() {
-			return pool.ErrStale
+			return nil, pool.ErrStale
 		}
 		switch e.Kind {
 		case usage.AllocationStart, usage.AllocationStop:
 		default:
 			if p.WorkspaceID == "" || p.ConfirmedAt.IsZero() || e.UnixMS < p.ConfirmedAt.UnixMilli() {
-				return pool.ErrStale
+				return nil, pool.ErrStale
 			}
 		}
-		cutoff := p.ExpiresAt.UnixMilli()
-		if !p.FencedAt.IsZero() {
-			cutoff = min(cutoff, p.FencedAt.UnixMilli())
-		}
-		// All starts require a valid lease. A stop can be observed after
-		// fencing. Resource and allocation evidence remains meaningful
-		// during cleanup until the verified receipt. Keep late session
-		// stops in sequence but quarantine their attempts in Report.
-		replayOnly := e.UnixMS > now.UnixMilli()
+		// Preserve the boot sequence across owners. Starts at or after
+		// the cutoff cannot contribute duration, even for retained resources.
+		// Cleanup stops remain useful until verification.
 		switch e.Kind {
 		case usage.AllocationStart, usage.SessionStart, usage.WorkloadStart:
-			if e.UnixMS > cutoff {
-				return pool.ErrStale
+			if e.UnixMS >= leaseCutoffMS(p.ExpiresAt, p.FencedAt) {
+				lateStarts = append(lateStarts, e.Sequence)
 			}
-			replayOnly = replayOnly || e.UnixMS == cutoff
 		}
-		if replayOnly {
-			boundary = append(boundary, e)
+		if e.UnixMS > now.UnixMilli() {
+			future = append(future, e)
 		}
 	}
-	// A clock rollback may also put a committed fact ahead of now.
-	// Events have millisecond precision. If a start committed immediately
-	// before a fence in that same millisecond, permit its exact replay.
-	// A new start at the boundary is ambiguous and must stay rejected.
-	// Check all three stores. An exact disputed replay remains quarantined.
-	if len(boundary) > 0 {
+	// A clock rollback may put committed facts ahead of now. Permit
+	// exact replays from any evidence store, never new future observations.
+	if len(future) > 0 {
 		var missing bool
 		err := tx.QueryRow(ctx, `SELECT EXISTS (
             SELECT 1 FROM (
@@ -261,15 +294,15 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
             AND incoming IS DISTINCT FROM (
                 SELECT body FROM openshell_test.usage_disputes
                 WHERE worker=$2 AND boot=$3 AND digest=sha256(convert_to(incoming::text,'UTF8')))
-        )`, boundary, boundary[0].WorkerID, boundary[0].BootID).Scan(&missing)
+        )`, future, future[0].WorkerID, future[0].BootID).Scan(&missing)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if missing {
-			return pool.ErrStale
+			return nil, pool.ErrStale
 		}
 	}
-	return nil
+	return lateStarts, nil
 }
 
 // Report reads one consistent snapshot of the owner-scoped journal. Late
@@ -284,7 +317,6 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	const maxEvents = 50000
 	// Resolve stop eligibility against the placement in this snapshot,
 	// including a concurrent fence which committed after ingestion.
-	// Treat an explicit Go zero time like an omitted fence, as in validateBindings.
 	// Count on the same snapshot to reserve a single contiguous replay
 	// buffer. Bound the index scan even when the history is over budget.
 	// The losing owner of a sequence collision may have no primary event.
@@ -292,13 +324,16 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	// exact primary copies by sequence lookup. A global UNION would
 	// scan the entire history before enforcing the replay budget.
 	rows, err := s.db.Query(ctx, `WITH evidence AS NOT MATERIALIZED (
-        SELECT worker,boot,body FROM openshell_test.usage_events
+        SELECT worker,boot,body,coalesce((
+            SELECT true FROM openshell_test.usage_late_starts l
+            WHERE (l.worker,l.boot,l.seq)=(u.worker,u.boot,u.seq)
+        ),false) AS late_start FROM openshell_test.usage_events u
         WHERE tenant=$1 AND builder=$2
         UNION ALL
-        SELECT worker,boot,body FROM openshell_test.usage_disputes
+        SELECT worker,boot,body,false FROM openshell_test.usage_disputes
         WHERE body->>'tenantId'=$1 AND body->>'builderId'=$2
         UNION ALL
-        SELECT s.worker,s.boot,d.fact FROM openshell_test.usage_sources s
+        SELECT s.worker,s.boot,d.fact,false FROM openshell_test.usage_sources s
         CROSS JOIN LATERAL (
             SELECT DISTINCT fact FROM jsonb_array_elements(s.conflict) fact
             WHERE fact->>'tenantId'=$1 AND fact->>'builderId'=$2
@@ -312,11 +347,7 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
     ) SELECT
         (SELECT count(*) FROM (SELECT 1 FROM evidence LIMIT $3) bounded),
         e.body, s.conflict IS NOT NULL, s.recorded<>s.highest,
-        e.body->>'kind'='session_stop' AND (
-            p.id IS NULL OR p.body->>'expiresAt' IS NULL OR
-            (e.body->>'unixMs')::bigint > floor(1000 * extract(epoch FROM least(
-                (p.body->>'expiresAt')::timestamptz,
-                nullif((p.body->>'fencedAt')::timestamptz, '0001-01-01T00:00:00Z'::timestamptz)))))
+        e.late_start,coalesce(p.body->>'expiresAt',''),coalesce(p.body->>'fencedAt','')
         FROM evidence e JOIN openshell_test.usage_sources s USING(worker,boot)
         LEFT JOIN openshell_test.placements p ON e.body->>'kind'='session_stop' AND p.id=e.body->>'placementId'
         LIMIT $3`, q.TenantID, q.BuilderID, maxEvents+1)
@@ -325,17 +356,19 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	}
 	defer rows.Close()
 	var events []usage.Event
-	var blocked, gap, late bool
+	var blocked, gap, lateStart bool
+	var expiry, fence string
 	var count int
 	pending := usage.Quarantine{
 		Sources: make(map[usage.Source]bool),
 		Gaps:    make(map[usage.Source]bool),
+		Starts:  make(map[string]bool),
 		Stops:   make(map[string]bool),
 	}
 	for rows.Next() {
 		events = append(events, usage.Event{})
 		event := &events[len(events)-1]
-		if err := rows.Scan(&count, event, &blocked, &gap, &late); err != nil {
+		if err := rows.Scan(&count, event, &blocked, &gap, &lateStart, &expiry, &fence); err != nil {
 			return empty, err
 		}
 		if count > maxEvents || len(events) > count {
@@ -345,7 +378,10 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 			events = make([]usage.Event, 1, count)
 			events[0] = *event
 		}
-		if late {
+		if lateStart {
+			pending.Starts[event.Key()] = true
+		}
+		if event.Kind == usage.SessionStop && lateSessionStop(event.UnixMS, expiry, fence) {
 			pending.Stops[event.Key()] = true
 		}
 		source := usage.Source{WorkerID: event.WorkerID, BootID: event.BootID}
