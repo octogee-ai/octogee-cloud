@@ -16,19 +16,30 @@ const (
 	queuePoll    = 5 * time.Second
 )
 
+type queueClaim struct {
+	id         string
+	retryAfter time.Time
+	version    uint32
+}
+
 // Prefer cleanup on the first free slot, then alternate. A queue with no
 // eligible work yields its turn. Order retries by due time alongside new
 // entries, whose retry_after is initially negative infinity.
-func (s *Service) due(ctx context.Context, limit int) ([]string, error) {
+func (s *Service) due(ctx context.Context, limit int) ([]queueClaim, error) {
 	return s.claim(ctx, limit, true)
 }
 
-func (s *Service) claim(ctx context.Context, limit int, cleanupFirst bool) ([]string, error) {
+func (s *Service) claim(ctx context.Context, limit int, cleanupFirst bool) ([]queueClaim, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, queueTimeout)
+	acquire, cancel := context.WithTimeout(ctx, queueTimeout)
 	defer cancel()
+	conn, err := s.db.Acquire(acquire)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Release()
 	// One transaction and round trip. Later picks see the earlier updates,
 	// while competing replicas skip locked rows instead of double-dispatching.
 	batch := new(pgx.Batch)
@@ -43,24 +54,44 @@ func (s *Service) claim(ctx context.Context, limit int, cleanupFirst bool) ([]st
  ELSE retry_after END,id
  LIMIT 1 FOR UPDATE SKIP LOCKED)
  UPDATE openshell_test.placements p SET retry_after=now()+interval '40 seconds'
- FROM candidate c WHERE p.id=c.id RETURNING p.id`, cleanupFirst)
+ FROM candidate c WHERE p.id=c.id RETURNING p.id,p.retry_after,p.xmin`, cleanupFirst)
 		cleanupFirst = !cleanupFirst
 	}
-	result := s.db.SendBatch(ctx, batch)
+	if err := acquire.Err(); err != nil {
+		return nil, err
+	}
+	// Finish reading an issued batch even if shutdown races its commit.
+	// Losing the returned tokens would strand the claims until retry_after.
+	deadline, _ := acquire.Deadline()
+	batchCtx, finish := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer finish()
+	result := conn.SendBatch(batchCtx, batch)
 	defer result.Close()
-	var ids []string
+	var claims []queueClaim
 	for range batch.Len() {
-		var id string
-		err := result.QueryRow().Scan(&id)
+		var claim queueClaim
+		err := result.QueryRow().Scan(&claim.id, &claim.retryAfter, &claim.version)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
+		claims = append(claims, claim)
 	}
-	return ids, result.Close()
+	return claims, result.Close()
+}
+
+// Match the row version as well as the retry deadline so a concurrent
+// transition or replacement claim wins even on a timestamp collision.
+func (s *Service) returnClaim(work context.Context, claim queueClaim) {
+	ctx, cancel := context.WithTimeout(work, queueTimeout)
+	defer cancel()
+	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET retry_after='-infinity'
+ WHERE id=$1 AND retry_after=$2 AND xmin=$3 AND removed_at IS NULL
+ AND body->>'phase' IN ('reserved','fenced')`, claim.id, claim.retryAfter, claim.version); err != nil {
+		slog.Warn("OpenShell queue claim release unavailable")
+	}
 }
 
 // Run sweeps independently of dispatch. Refill a slot on completion instead
@@ -71,16 +102,20 @@ func (s *Service) Run(ctx context.Context) {
 }
 
 func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
-	// Cancel claims and sweeps immediately. Let started provider calls
-	// finish or time out within the same grace period as the HTTP server.
+	// Stop admission and sweeps immediately. Start the provider grace
+	// period on the stop signal, even if a claim batch is in flight.
 	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
+	stopTimer := context.AfterFunc(ctx, func() {
+		select {
+		case <-time.After(grace):
+			cancel()
+		case <-work.Done():
+		}
+	})
+	defer stopTimer()
 	var wg sync.WaitGroup
-	defer func() {
-		deadline := time.AfterFunc(grace, cancel)
-		defer deadline.Stop()
-		wg.Wait()
-	}()
+	defer wg.Wait()
 	wg.Go(func() {
 		ticker := time.NewTicker(queuePoll)
 		defer ticker.Stop()
@@ -106,29 +141,30 @@ func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
 	for ctx.Err() == nil {
 		free := cap(completed) - running
 		if free > 0 {
-			var ids []string
+			var claims []queueClaim
 			var err error
 			if free >= 2 || cleanupFirst {
-				ids, err = s.due(ctx, free)
+				claims, err = s.due(ctx, free)
 			} else {
-				ids, err = s.claim(ctx, free, false)
+				claims, err = s.claim(ctx, free, false)
 			}
 			if err != nil {
 				if ctx.Err() == nil {
 					slog.Warn("OpenShell queue unavailable")
 				}
 			} else {
-				if len(ids)%2 != 0 {
+				if len(claims)%2 != 0 {
 					cleanupFirst = !cleanupFirst
 				}
-				for _, id := range ids {
-					if ctx.Err() != nil {
-						return
-					}
+				// Account for the entire committed batch, even on shutdown.
+				for _, claim := range claims {
 					running++
 					wg.Go(func() {
 						defer func() { completed <- struct{}{} }()
-						if _, err := s.runProvider(ctx, work, id, nil); err != nil && ctx.Err() == nil {
+						_, started, err := s.runProvider(ctx, work, claim.id, nil)
+						if !started && ctx.Err() != nil {
+							s.returnClaim(work, claim)
+						} else if err != nil && ctx.Err() == nil {
 							slog.Warn("OpenShell placement reconciliation pending")
 						}
 					})

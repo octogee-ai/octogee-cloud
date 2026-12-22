@@ -39,6 +39,11 @@ func TestUsageOutOfOrderGapAndConcurrentReplay(t *testing.T) {
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.BuilderMS != 0 {
 		t.Fatal(r, err)
 	}
+	after := q
+	after.FromMS = events[1].UnixMS
+	if r, err := s.Report(ctx, after); err != nil || r.Pending != 0 || r.BuilderMS != 0 {
+		t.Fatalf("closed attempt leaked past its stop: %+v %v", r, err)
+	}
 	first := events[0]
 	first.Sequence, first.Kind, first.WorkloadID, first.SessionID = 1, usage.AllocationStart, "", ""
 	first.UnixMS -= 250

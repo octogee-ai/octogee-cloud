@@ -348,10 +348,11 @@ func (s *State) transition(c Command, now time.Time) (Result, error) {
 		p.ConfirmedAt = now
 		p.Phase = "active"
 	case "renew":
-		if p.Phase != "active" || !c.ExpiresAt.Equal(p.ExpiresAt) {
+		expiry := now.Add(LeaseDuration)
+		if p.Phase != "active" || !c.ExpiresAt.Equal(p.ExpiresAt) || !expiry.After(p.ExpiresAt) {
 			return Result{}, ErrStale
 		}
-		p.ExpiresAt = now.Add(LeaseDuration)
+		p.ExpiresAt = expiry
 	case "release":
 		if p.Phase == "verified" {
 			return Result{}, ErrStale

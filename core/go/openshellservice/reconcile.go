@@ -27,17 +27,25 @@ func (s *Service) Reconcile(ctx context.Context, id string) error {
 }
 
 func (s *Service) reconcile(ctx context.Context, id string, renewal *pool.Command) (pool.Result, error) {
-	return s.runProvider(ctx, ctx, id, renewal)
+	result, _, err := s.runProvider(ctx, ctx, id, renewal)
+	return result, err
 }
 
 // stop prevents new work during queue shutdown. work gives provider calls
 // already in progress time to record their outcome before cancellation.
-func (s *Service) runProvider(stop, work context.Context, id string, renewal *pool.Command) (pool.Result, error) {
+func (s *Service) runProvider(stop, work context.Context, id string, renewal *pool.Command) (pool.Result, bool, error) {
 	if id == "" || len(id) > 63 {
-		return pool.Result{}, pool.ErrInvalid
+		return pool.Result{}, false, pool.ErrInvalid
+	}
+	if err := stop.Err(); err != nil {
+		return pool.Result{}, false, err
 	}
 	ctx, cancel := context.WithTimeout(work, 35*time.Second)
 	defer cancel()
+	// Include admission, DB acquisition and advisory locks in shutdown
+	// cancellation until a provider call is ready to start.
+	stopAdmission := context.AfterFunc(stop, cancel)
+	defer stopAdmission()
 	// One additional read-only check can run even when the two background
 	// slots are full. A queue backlog must not silently expire healthy leases.
 	lane := s.provider
@@ -46,21 +54,17 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 		select {
 		case lane <- struct{}{}:
 		default:
-			return pool.Result{}, pool.ErrCapacity
+			return pool.Result{}, false, pool.ErrCapacity
 		}
 	} else {
 		select {
 		case lane <- struct{}{}:
-		case <-stop.Done():
-			return pool.Result{}, stop.Err()
 		case <-ctx.Done():
-			return pool.Result{}, ctx.Err()
+			return pool.Result{}, false, ctx.Err()
 		}
 	}
 	defer func() { <-lane }()
-	if err := stop.Err(); err != nil {
-		return pool.Result{}, err
-	}
+	var started bool
 	var result pool.Result
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var locked bool
@@ -115,14 +119,17 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 				return pool.ErrStale
 			}
 		}
-		if err := stop.Err(); err != nil {
-			return err
+		// Disarm shutdown cancellation only at the provider boundary.
+		// If cancellation won, do not begin work on the detached context.
+		if !stopAdmission() || stop.Err() != nil {
+			return stop.Err()
 		}
 		if err := lease.Err(); err != nil {
 			return err
 		}
 		switch p.Phase {
 		case "reserved":
+			started = true
 			uid, err := r.client.Ensure(lease, t)
 			if err != nil {
 				return err
@@ -133,12 +140,14 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			if removed {
 				return nil
 			}
+			started = true
 			if err := r.client.Remove(ctx, t); err != nil {
 				return err
 			}
 			_, err := tx.Exec(ctx, "UPDATE openshell_test.placements SET removed_at=clock_timestamp() WHERE id=$1", id)
 			return err
 		case "active":
+			started = true
 			if err := r.client.Check(lease, t); err != nil {
 				return err
 			}
@@ -165,9 +174,9 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 		}
 	})
 	if err != nil {
-		return pool.Result{}, err
+		return pool.Result{}, started, err
 	}
-	return result, nil
+	return result, started, nil
 }
 
 // Recheck withdraws the old removal observation before contacting the

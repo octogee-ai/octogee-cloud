@@ -57,6 +57,32 @@ func TestConcurrentWorkAndRetainedAllocation(t *testing.T) {
 	}
 }
 
+func TestSequenceGapRespectsTrustedAttemptBounds(t *testing.T) {
+	rows := pair(2, 1000, 2000, "a")
+	source := usage.Source{WorkerID: rows[0].WorkerID, BootID: rows[0].BootID}
+	pending := usage.Quarantine{Gaps: map[usage.Source]bool{source: true}}
+	for _, tc := range []struct {
+		from, to int64
+		want     int
+	}{
+		{0, 1000, 0}, {999, 1001, 1}, {1999, 2001, 1}, {2000, 3000, 0},
+	} {
+		q := window
+		q.FromMS, q.ToMS = window.FromMS+tc.from, window.FromMS+tc.to
+		r, err := usage.ProjectWithQuarantine(rows, q, pending)
+		if err != nil || r.Pending != tc.want || r.BuilderMS != 0 || r.SessionMS != 0 {
+			t.Fatalf("window %+v: %+v %v", tc, r, err)
+		}
+	}
+	// A disputed source cannot provide a trustworthy bound even with a complete pair.
+	pending.Sources = map[usage.Source]bool{source: true}
+	q := window
+	q.FromMS = rows[1].UnixMS
+	if r, err := usage.ProjectWithQuarantine(rows, q, pending); err != nil || r.Pending != 1 || r.BuilderMS != 0 {
+		t.Fatalf("disputed source: %+v %v", r, err)
+	}
+}
+
 func TestMissingStopAndLateEvidenceAcrossPeriods(t *testing.T) {
 	rows := pair(1, 59999, 60002, "background")
 	if r := report(t, rows[:1], window); r.Pending != 1 || r.BuilderMS != 0 {

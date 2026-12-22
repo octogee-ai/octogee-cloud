@@ -229,7 +229,7 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
         AND fact->>'tenantId'=$1 AND fact->>'builderId'=$2
     ) SELECT
         (SELECT count(*) FROM (SELECT 1 FROM evidence LIMIT $3) bounded),
-        e.body, s.recorded<>s.highest OR s.conflict IS NOT NULL,
+        e.body, s.conflict IS NOT NULL, s.recorded<>s.highest,
         e.body->>'kind'='session_stop' AND (
             p.id IS NULL OR p.body->>'expiresAt' IS NULL OR
             (e.body->>'unixMs')::bigint > floor(1000 * extract(epoch FROM least(
@@ -242,13 +242,17 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	}
 	defer rows.Close()
 	var events []usage.Event
-	var blocked, late bool
+	var blocked, gap, late bool
 	var count int
-	pending := usage.Quarantine{Sources: make(map[usage.Source]bool), Stops: make(map[string]bool)}
+	pending := usage.Quarantine{
+		Sources: make(map[usage.Source]bool),
+		Gaps:    make(map[usage.Source]bool),
+		Stops:   make(map[string]bool),
+	}
 	for rows.Next() {
 		events = append(events, usage.Event{})
 		event := &events[len(events)-1]
-		if err := rows.Scan(&count, event, &blocked, &late); err != nil {
+		if err := rows.Scan(&count, event, &blocked, &gap, &late); err != nil {
 			return empty, err
 		}
 		if count > maxEvents || len(events) > count {
@@ -261,8 +265,11 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 		if late {
 			pending.Stops[event.Key()] = true
 		}
+		source := usage.Source{WorkerID: event.WorkerID, BootID: event.BootID}
 		if blocked {
-			pending.Sources[usage.Source{WorkerID: event.WorkerID, BootID: event.BootID}] = true
+			pending.Sources[source] = true
+		} else if gap {
+			pending.Gaps[source] = true
 		}
 	}
 	if err := rows.Err(); err != nil {

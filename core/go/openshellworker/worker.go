@@ -237,8 +237,22 @@ func matches(w *workspace, t Target) bool {
 
 func (c *Client) checkWorkspace(ctx context.Context, t Target) error {
 	raw, err := c.run(ctx, "workspace", "get", t.Workspace, "-o", "json")
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		// Preserve cancellation, but never return provider diagnostics.
+		switch {
+		case errors.Is(err, context.Canceled):
+			return context.Canceled
+		case errors.Is(err, context.DeadlineExceeded):
+			return context.DeadlineExceeded
+		default:
+			return errCLI
+		}
+	}
 	var w workspace
-	if err != nil || decodeEvidence(raw, &w) != nil || !matches(&w, t) {
+	if decodeEvidence(raw, &w) != nil || !matches(&w, t) {
 		return errIdentity
 	}
 	return nil
@@ -270,11 +284,11 @@ func (c *Client) Check(ctx context.Context, t Target) error {
 	if w == nil {
 		return errIdentity
 	}
-	present, err := c.hasMember(ctx, t)
+	current, err := c.membership(ctx, t)
 	if err != nil {
 		return err
 	}
-	if !present {
+	if !current.placement || current.foreign {
 		return errIdentity
 	}
 	if err = c.empty(ctx, t); err != nil {
@@ -283,45 +297,71 @@ func (c *Client) Check(ctx context.Context, t Target) error {
 	return c.checkWorkspace(ctx, t)
 }
 
-func (c *Client) hasMember(ctx context.Context, t Target) (bool, error) {
+type grants struct {
+	placement, foreign bool
+}
+
+// Removal is keyed by subject alone. A duplicate or wrong-role row for
+// this placement is ambiguous and must never authorize a mutation.
+func (c *Client) membership(ctx context.Context, t Target) (grants, error) {
 	members, err := c.members(ctx, t.Workspace)
 	if err != nil {
-		return false, err
+		return grants{}, err
 	}
-	if len(members) > 1 || len(members) == 1 && (members[0].Subject != MemberSubject(t) || members[0].Role != "user") {
-		return false, errIdentity
+	var found grants
+	subject := MemberSubject(t)
+	for _, m := range members {
+		switch {
+		case m.Subject == "":
+			return grants{}, errIdentity
+		case m.Subject != subject:
+			found.foreign = true
+		case m.Role != "user" || found.placement:
+			return grants{}, errIdentity
+		default:
+			found.placement = true
+		}
 	}
-	return len(members) == 1, nil
+	return found, nil
 }
 
 func (c *Client) setMember(ctx context.Context, t Target, want bool) error {
-	for attempt := 0; attempt < 2; attempt++ {
-		present, err := c.hasMember(ctx, t)
-		if err != nil {
-			return err
-		}
-		if present == want {
-			return nil
-		}
-		if attempt == 1 {
-			return errPending
-		}
-		if err := c.checkWorkspace(ctx, t); err != nil {
-			return err
-		}
-		verb := "remove"
-		if want {
-			verb = "add"
-		}
-		args := []string{"workspace", "member", verb, "--workspace", t.Workspace, "--subject", MemberSubject(t)}
-		if want {
-			args = append(args, "--role", "user")
-		}
-		if _, err := c.run(ctx, args...); err != nil {
-			return errPending
-		}
+	before, err := c.membership(ctx, t)
+	if err != nil {
+		return err
 	}
-	return errPending
+	// A foreign grant blocks everything except revoking this placement.
+	if before.foreign && (want || !before.placement) {
+		return errIdentity
+	}
+	if before.placement == want {
+		return nil
+	}
+	if err := c.checkWorkspace(ctx, t); err != nil {
+		return err
+	}
+	verb := "remove"
+	if want {
+		verb = "add"
+	}
+	args := []string{"workspace", "member", verb, "--workspace", t.Workspace, "--subject", MemberSubject(t)}
+	if want {
+		args = append(args, "--role", "user")
+	}
+	if _, err := c.run(ctx, args...); err != nil {
+		return errPending
+	}
+	after, err := c.membership(ctx, t)
+	if err != nil {
+		return err
+	}
+	if before.foreign || after.foreign {
+		return errIdentity
+	}
+	if after.placement != want {
+		return errPending
+	}
+	return nil
 }
 
 // Ensure reconciles an empty, uniquely attributed workspace and user grant.

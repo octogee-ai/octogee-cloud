@@ -37,7 +37,7 @@ type Service struct {
 	renewal  chan struct{}
 }
 
-const schema = `
+const controlSchema = `
 CREATE SCHEMA IF NOT EXISTS openshell_test;
 CREATE TABLE IF NOT EXISTS openshell_test.routes (
  worker text PRIMARY KEY, realm text UNIQUE NOT NULL, endpoint text UNIQUE NOT NULL,
@@ -47,6 +47,9 @@ CREATE TABLE IF NOT EXISTS openshell_test.control (
  singleton boolean PRIMARY KEY CHECK(singleton), body jsonb NOT NULL
 );
 INSERT INTO openshell_test.control VALUES(true,'{}') ON CONFLICT DO NOTHING;
+`
+
+const placementSchema = `
 CREATE TABLE IF NOT EXISTS openshell_test.placements (
  id text PRIMARY KEY, body jsonb NOT NULL, removed_at timestamptz,
  retry_after timestamptz NOT NULL DEFAULT '-infinity'
@@ -156,7 +159,16 @@ func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config)
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(1627,1)"); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, schema+usageSchema+`
+		if _, err := tx.Exec(ctx, controlSchema); err != nil {
+			return err
+		}
+		// Follow transition's lock order. Even CREATE INDEX IF NOT EXISTS
+		// takes a SHARE lock that can block a placement write.
+		var state pool.State
+		if err := tx.QueryRow(ctx, "SELECT body FROM openshell_test.control WHERE singleton FOR UPDATE").Scan(&state); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, placementSchema+usageSchema+`
  CREATE INDEX IF NOT EXISTS os_usage_placement_time ON openshell_test.usage_events
  ((body->>'placementId'), ((body->>'unixMs')::bigint));`); err != nil {
 			return err
@@ -177,10 +189,6 @@ func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config)
 			if tag.RowsAffected() != 1 {
 				return pool.ErrConflict
 			}
-		}
-		var state pool.State
-		if err := tx.QueryRow(ctx, "SELECT body FROM openshell_test.control WHERE singleton FOR UPDATE").Scan(&state); err != nil {
-			return err
 		}
 		for id, w := range state.Workers {
 			if !w.Retired && s.routes[id].realm != w.Realm {

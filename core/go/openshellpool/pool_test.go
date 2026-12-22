@@ -103,6 +103,21 @@ func TestRecoveryDoesNotReissueAnExpiredPlacement(t *testing.T) {
 	reject(t, &restored, confirm, now, pool.ErrStale)
 }
 
+func TestRenewMustAdvanceExpiry(t *testing.T) {
+	s := setup(t, job)
+	p := apply(t, s, request("one"), start).Placement
+	confirm := target("confirm", p)
+	confirm.WorkspaceID = "uid-1"
+	apply(t, s, confirm, start)
+	renewal := target("renew", p)
+	renewal.ExpiresAt = p.ExpiresAt
+	reject(t, s, renewal, start, pool.ErrStale)
+
+	now := start.Add(time.Microsecond)
+	renewal.ExpiresAt = apply(t, s, renewal, now).Placement.ExpiresAt
+	reject(t, s, renewal, now, pool.ErrStale)
+}
+
 func TestDrainRequiresCompleteCleanupBeforeRetireOrMove(t *testing.T) {
 	s := setup(t, job)
 	c := request("one")

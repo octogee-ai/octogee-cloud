@@ -93,7 +93,7 @@ func (p *provider) call(_ context.Context, args ...string) ([]byte, error) {
 	case cmd == "workspace member remove --workspace "+w+" --subject "+MemberSubject(target):
 		op = "remove"
 		if p.ignore != op {
-			p.members = []member{}
+			p.members = slices.DeleteFunc(p.members, func(m member) bool { return m.Subject == MemberSubject(target) })
 		}
 	case cmd == "workspace delete "+w:
 		op = "delete"
@@ -272,6 +272,68 @@ func TestPlacementAcrossInventoryOrder(t *testing.T) {
 	}
 }
 
+func TestRemoveRevokesOnlyConfirmedPlacementWithForeignMember(t *testing.T) {
+	p := fixture(t)
+	a := target
+	id, err := p.client.Ensure(t.Context(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.WorkspaceID = id
+	foreign := member{Subject: "unrelated", Role: "user"}
+	p.members = append([]member{foreign}, p.members...)
+	if _, err := p.client.Ensure(t.Context(), a); !errors.Is(err, errIdentity) {
+		t.Fatalf("accepted foreign membership: %v", err)
+	}
+	for range 2 {
+		if err := p.client.Remove(t.Context(), a); !errors.Is(err, errIdentity) {
+			t.Fatalf("expected foreign membership to block deletion: %v", err)
+		}
+		if !slices.Equal(p.members, []member{foreign}) || len(p.inventory) != 2 ||
+			!slices.Equal(p.mutations, []string{"create", "add", "remove"}) {
+			t.Fatalf("expected only placement revocation: members=%v mutations=%v", p.members, p.mutations)
+		}
+	}
+}
+
+func TestRemoveRechecksPinBeforeRevokingWithForeignMember(t *testing.T) {
+	p := fixture(t)
+	a := target
+	id, err := p.client.Ensure(t.Context(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.WorkspaceID = id
+	p.members = append(p.members, member{Subject: "foreign", Role: "user"})
+	p.client.run = func(ctx context.Context, args ...string) ([]byte, error) {
+		if args[0] == "workspace" && args[1] == "get" {
+			p.inventory[1].ID = "replacement"
+		}
+		return p.call(ctx, args...)
+	}
+	if err := p.client.Remove(t.Context(), a); !errors.Is(err, errIdentity) || len(p.mutations) != 2 {
+		t.Fatal(err, p.mutations)
+	}
+}
+
+func TestRemoveRefusesAmbiguousPlacementSubject(t *testing.T) {
+	for _, role := range []string{"user", "admin"} {
+		t.Run(role, func(t *testing.T) {
+			p := fixture(t)
+			a := target
+			id, err := p.client.Ensure(t.Context(), a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.WorkspaceID = id
+			p.members = append(p.members, member{Subject: MemberSubject(a), Role: role})
+			if err := p.client.Remove(t.Context(), a); !errors.Is(err, errIdentity) || len(p.mutations) != 2 {
+				t.Fatal(err, p.mutations)
+			}
+		})
+	}
+}
+
 func TestWorkloadBlocksDeletion(t *testing.T) {
 	p := fixture(t)
 	if _, err := p.client.Ensure(t.Context(), target); err != nil {
@@ -393,6 +455,41 @@ func TestReplacementDuringCleanup(t *testing.T) {
 	}
 	if p.client.Remove(t.Context(), target) == nil || len(p.inventory) != 2 {
 		t.Fatal("deleted replacement")
+	}
+}
+
+func TestCheckFinalWorkspaceRead(t *testing.T) {
+	for _, want := range []error{context.Canceled, context.DeadlineExceeded, errCLI, errIdentity} {
+		t.Run(want.Error(), func(t *testing.T) {
+			p := fixture(t)
+			a := target
+			id, err := p.client.Ensure(t.Context(), a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.WorkspaceID = id
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			p.client.run = func(ctx context.Context, args ...string) ([]byte, error) {
+				if args[0] == "workspace" && args[1] == "get" {
+					switch want {
+					case context.Canceled:
+						cancel()
+						return nil, errCLI
+					case context.DeadlineExceeded:
+						return nil, context.DeadlineExceeded
+					case errCLI:
+						return nil, errors.New("private CLI diagnostics")
+					case errIdentity:
+						p.inventory[1].ID = "replaced"
+					}
+				}
+				return p.call(ctx, args...)
+			}
+			if err := p.client.Check(ctx, a); err != want || len(p.mutations) != 2 {
+				t.Fatalf("wanted %v, got %v, mutations=%v", want, err, p.mutations)
+			}
+		})
 	}
 }
 
