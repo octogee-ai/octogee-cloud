@@ -143,6 +143,25 @@ func TestSyncConflictWaitsForAnAnswer(t *testing.T) {
 	}
 }
 
+func TestSyncConflictBetweenAFileAndAFolderIsNotChosenForTheOwner(t *testing.T) {
+	f := newSyncFixture(t)
+	base := f.commit("main", map[string]string{"guide": "one page\n", "app.js": "one\n"})
+	f.work("branch", "project", base)
+	f.commit("main", map[string]string{"guide": ""})
+	upstream := f.commit("main", map[string]string{"guide/intro.md": "intro\n"})
+	project := f.commit("project", map[string]string{"guide": "one page, edited in the project\n"})
+
+	target, conflicts, err := f.combine(project, upstream, "")
+	if !errors.Is(err, ErrUnresolvable) || target != "" || !slices.Equal(conflicts, []string{"guide"}) {
+		t.Fatalf("a file that became a folder must be reported by its own name and not offered a side: %q %v %v", target, conflicts, err)
+	}
+	for _, prefer := range []string{PreferProject, PreferGithub} {
+		if target, _, err := f.combine(project, upstream, prefer); !errors.Is(err, ErrUnresolvable) || target != "" {
+			t.Fatalf("%s: a side was chosen where neither can be kept whole: %q %v", prefer, target, err)
+		}
+	}
+}
+
 func TestSyncRefusesUnrelatedHistory(t *testing.T) {
 	f := newSyncFixture(t)
 	project := f.commit("main", map[string]string{"app.js": "one\n"})

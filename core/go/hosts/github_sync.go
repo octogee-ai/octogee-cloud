@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -100,6 +101,35 @@ func (g checkpointGit) resolve(ctx context.Context, tree, side string, paths []s
 	return g.run(ctx, "", "", "write-tree")
 }
 
+// conflictNames returns the conflicting paths as both sides know them. When a
+// file on one side is a folder on the other, Git moves the file aside under a
+// name neither side has; that conflict cannot be answered by choosing a side.
+func (g checkpointGit) conflictNames(ctx context.Context, head, upstream string, conflicts []string) ([]string, bool, error) {
+	known := map[string]bool{}
+	for _, commit := range []string{head, upstream} {
+		listing, err := g.run(ctx, "", "", "ls-tree", "-r", "-z", "--name-only", commit)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, path := range strings.Split(listing, "\x00") {
+			known[path] = true
+		}
+	}
+	names, answerable := []string{}, true
+	for _, path := range conflicts {
+		if !known[path] {
+			answerable = false
+			if at := strings.LastIndex(path, "~"); at > 0 {
+				path = path[:at]
+			}
+		}
+		if !slices.Contains(names, path) {
+			names = append(names, path)
+		}
+	}
+	return names, answerable, nil
+}
+
 // combine returns the commit the private branch should move to. It returns
 // head when upstream is already included and upstream when head adds nothing.
 func (g checkpointGit) combine(ctx context.Context, in GithubCheckpointSync, head string) (string, []string, error) {
@@ -118,6 +148,13 @@ func (g checkpointGit) combine(ctx context.Context, in GithubCheckpointSync, hea
 	}
 	message := "Merge " + in.Branch + " from GitHub"
 	if len(conflicts) > 0 {
+		var answerable bool
+		if conflicts, answerable, err = g.conflictNames(ctx, head, in.Upstream, conflicts); err != nil {
+			return "", nil, err
+		}
+		if !answerable {
+			return "", conflicts, ErrUnresolvable
+		}
 		side, kept := head, "the project's"
 		switch in.Prefer {
 		case PreferProject:
