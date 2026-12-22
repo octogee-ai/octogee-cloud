@@ -55,7 +55,7 @@ func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config)
 	s := &Service{db: db, routes: make(map[string]route), provider: make(chan struct{}, 2)}
 	realms, endpoints := map[string]bool{}, map[string]bool{}
 	for id, c := range routes {
-		if id == "" || realms[c.Realm] || endpoints[c.Endpoint] {
+		if !pool.ValidWorkerID(id) || realms[c.Realm] || endpoints[c.Endpoint] {
 			return nil, pool.ErrInvalid
 		}
 		client, err := worker.New(c)
@@ -70,7 +70,9 @@ func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config)
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(1627,1)"); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, schema+usageSchema); err != nil {
+		if _, err := tx.Exec(ctx, schema+usageSchema+`
+ CREATE INDEX IF NOT EXISTS os_usage_placement_time ON openshell_test.usage_events
+ ((body->>'placementId'), ((body->>'unixMs')::bigint));`); err != nil {
 			return err
 		}
 		// Bind every realm to the same authority and pinned inventory marker
@@ -169,7 +171,7 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 		}
 	case "verify":
 		var removed *time.Time
-		err := tx.QueryRow(ctx, "SELECT removed_at FROM openshell_test.placements WHERE id=$1", c.PlacementID).Scan(&removed)
+		err := tx.QueryRow(ctx, "SELECT removed_at FROM openshell_test.placements WHERE id=$1 FOR UPDATE", c.PlacementID).Scan(&removed)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return empty, pool.ErrStale
 		}
@@ -177,6 +179,16 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 			return empty, err
 		}
 		if removed == nil || c.Receipt.VerifiedAt.Before(*removed) {
+			return empty, pool.ErrConflict
+		}
+		// Collection takes a shared row lock. Inspect committed events
+		// after acquiring the exclusive lock to preserve replay validity.
+		var later bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM openshell_test.usage_events
+        WHERE body->>'placementId'=$1 AND (body->>'unixMs')::bigint>$2)`, c.PlacementID, c.Receipt.VerifiedAt.UnixMilli()).Scan(&later); err != nil {
+			return empty, err
+		}
+		if later {
 			return empty, pool.ErrConflict
 		}
 	}

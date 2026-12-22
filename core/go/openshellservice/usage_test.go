@@ -176,6 +176,32 @@ func BenchmarkUsageJournal(b *testing.B) {
 			}
 		}
 	})
+	b.Run("appendSameBoot256", func(b *testing.B) {
+		writer, scope, base := journal(b)
+		events := observedSessions(scope, base, 128)
+		var seq int64
+		for b.Loop() {
+			// Parallel one-millisecond sessions, contiguous within a boot.
+			at := seq / 256
+			for i := range events {
+				e := &events[i]
+				e.Sequence = seq + int64(i) + 1
+				e.AttemptID = fmt.Sprint(seq + int64(i%128))
+				e.SessionID = e.AttemptID
+				e.Kind = usage.SessionStart
+				offset := at + int64(i/128)
+				if i >= 128 {
+					e.Kind = usage.SessionStop
+				}
+				e.UnixMS = scope.FromMS + offset
+				e.MonotonicMS = 20000 + offset
+			}
+			if err := writer.Collect(b.Context(), "node", events); err != nil {
+				b.Fatal(err)
+			}
+			seq += 256
+		}
+	})
 	b.Run("report20000", func(b *testing.B) {
 		reader, scope, prototype := journal(b)
 		rows := observedSessions(scope, prototype, 10000)
@@ -193,4 +219,62 @@ func BenchmarkUsageJournal(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestUsageLateStopPreservesOtherAttemptsAndResourceEvidence(t *testing.T) {
+	s, q, base := journal(t)
+	ctx := t.Context()
+	facts := observedSessions(q, base, 2)
+	late := facts[3]
+	late.Sequence = 6
+	late.UnixMS = q.ToMS + 1
+	late.MonotonicMS = 80001
+	retained := facts[2]
+	retained.SessionID = ""
+	retained.Kind, retained.Sequence = usage.WorkloadStart, 4
+	allocation := retained
+	allocation.Kind, allocation.Sequence, allocation.WorkloadID = usage.AllocationStart, 5, ""
+	retainedStop := retained
+	retainedStop.Kind, retainedStop.Sequence, retainedStop.UnixMS, retainedStop.MonotonicMS = usage.WorkloadStop, 7, q.ToMS+2, 80002
+	allocationStop := retainedStop
+	allocationStop.Kind, allocationStop.Sequence, allocationStop.WorkloadID = usage.AllocationStop, 8, ""
+	// Preserve the contiguous journal when the late stop fills the gap.
+	earlier := append(facts[:3:3], retained, allocation, retainedStop, allocationStop)
+	if err := s.Collect(ctx, "node", earlier); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.Report(ctx, q); err != nil || r.SessionMS != 0 {
+		t.Fatal(r, err)
+	}
+	for range 2 {
+		if err := s.Collect(ctx, "node", []usage.Event{late}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q.ToMS += 10
+	if r, err := s.Report(ctx, q); err != nil || r.SessionMS != 1 || r.Pending != 1 || r.RunningMS != 59999 || r.AllocatedMS != 59999 {
+		t.Fatal(r, err)
+	}
+}
+
+func TestUsageRejectsResourceFactsOutsidePlacementEvidence(t *testing.T) {
+	s, q, base := journal(t)
+	ctx := t.Context()
+	receipt := pool.Receipt{VerifiedAt: time.UnixMilli(q.ToMS + 500).UTC()}
+	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{receipt}',$1::jsonb)`, receipt); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{usage.AllocationStop, usage.WorkloadStop, usage.SessionStop} {
+		e := base[1]
+		e.Kind, e.UnixMS, e.MonotonicMS = kind, q.ToMS+501, 80501
+		if kind != usage.SessionStop {
+			e.SessionID = ""
+		}
+		if kind == usage.AllocationStop {
+			e.WorkloadID = ""
+		}
+		if err := s.Collect(ctx, "node", []usage.Event{e}); !errors.Is(err, pool.ErrStale) {
+			t.Fatal(kind, err)
+		}
+	}
 }

@@ -4,6 +4,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -49,5 +52,17 @@ func TestDatabaseRequiresVerifiedRemoteTLS(t *testing.T) {
 		if (err == nil) != v.ok {
 			t.Fatalf("%s got %v", v.url, err)
 		}
+	}
+}
+
+func TestStartupFailsOnAmbiguousPinsBeforeOpeningResources(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	pin := strings.Repeat("a", 64)
+	cfg := `{"environment":"test","routes":{"node":{}},"clients":[{"role":"controller","sha256":"` + pin + `"},{"role":"verifier","sha256":"` + pin + `"}]}`
+	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readConfig(path); err == nil {
+		t.Fatal("ambiguous principals were accepted at startup")
 	}
 }

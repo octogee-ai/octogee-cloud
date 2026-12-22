@@ -30,28 +30,36 @@ type API interface {
 	Command(context.Context, pool.Command) (pool.Result, error)
 	Verify(context.Context, pool.Receipt) (pool.Result, error)
 	Reconcile(context.Context, string) error
+	Recheck(context.Context, string) error
 	Collect(context.Context, string, []usage.Event) error
 	Report(context.Context, usage.Query) (usage.Report, error)
 }
 
 type handler struct {
-	api                         API
-	clients                     map[[32]byte]Principal
-	ordinary, cleanup, provider chan struct{}
+	api                                            API
+	clients                                        map[[32]byte]Principal
+	controller, cleanup, provider, report, collect chan struct{}
 }
 
-func NewHandler(api API, clients []Principal) (http.Handler, error) {
-	if api == nil || len(clients) == 0 {
-		return nil, errors.New("missing service or client identities")
+// ValidatePrincipals checks operator-provided roles and pins before starting
+// a listener or committing any durable worker registration.
+func ValidatePrincipals(clients []Principal) error {
+	_, err := indexPrincipals(clients)
+	return err
+}
+
+func indexPrincipals(clients []Principal) (map[[32]byte]Principal, error) {
+	if len(clients) == 0 {
+		return nil, errors.New("missing client identities")
 	}
-	h := &handler{api: api, clients: make(map[[32]byte]Principal), ordinary: make(chan struct{}, 6), cleanup: make(chan struct{}, 2), provider: make(chan struct{}, 4)}
+	indexed := make(map[[32]byte]Principal, len(clients))
 	for _, p := range clients {
 		pin, err := hex.DecodeString(p.SHA256)
 		if err != nil || len(pin) != sha256.Size {
 			return nil, errors.New("bad client fingerprint")
 		}
 		key := [32]byte(pin)
-		if _, ok := h.clients[key]; ok {
+		if _, ok := indexed[key]; ok {
 			return nil, errors.New("duplicate client fingerprint")
 		}
 		switch p.Role {
@@ -62,9 +70,29 @@ func NewHandler(api API, clients []Principal) (http.Handler, error) {
 		if (p.Role == "worker") != (p.WorkerID != "") || (p.Role == "reporter") != (p.TenantID != "") {
 			return nil, errors.New("client scope does not match role")
 		}
-		h.clients[key] = p
+		indexed[key] = p
 	}
-	return h, nil
+	return indexed, nil
+}
+
+func NewHandler(api API, clients []Principal) (http.Handler, error) {
+	if api == nil {
+		return nil, errors.New("missing service")
+	}
+	indexed, err := indexPrincipals(clients)
+	if err != nil {
+		return nil, err
+	}
+	// Separate controller and verifier capacity from bounded provider work,
+	// event collection and memory-intensive reporting.
+	return &handler{
+		api: api, clients: indexed,
+		controller: make(chan struct{}, 3),
+		cleanup:    make(chan struct{}, 2),
+		provider:   make(chan struct{}, 4),
+		collect:    make(chan struct{}, 2),
+		report:     make(chan struct{}, 1),
+	}, nil
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -88,16 +116,17 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnsupportedMediaType)
 		return
 	}
-	lane := h.ordinary
+	lane := h.controller
 	size := int64(16 << 10)
 	switch p.Role {
 	case "controller":
-		if r.URL.Path != "/v1/command" && r.URL.Path != "/v1/reconcile" && r.URL.Path != "/v1/inspect" {
+		switch r.URL.Path {
+		case "/v1/command", "/v1/inspect":
+		case "/v1/reconcile", "/v1/recheck":
+			lane = h.provider
+		default:
 			w.WriteHeader(http.StatusForbidden)
 			return
-		}
-		if r.URL.Path == "/v1/reconcile" {
-			lane = h.provider
 		}
 	case "verifier":
 		if r.URL.Path != "/v1/verify" && r.URL.Path != "/v1/inspect" {
@@ -110,8 +139,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
+		lane = h.collect
 		size = 512 << 10
 	case "reporter":
+		lane = h.report
 		if r.URL.Path != "/v1/report" {
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -145,7 +176,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-	case "/v1/reconcile", "/v1/inspect":
+	case "/v1/reconcile", "/v1/recheck", "/v1/inspect":
 		var req struct {
 			PlacementID string `json:"placementId"`
 		}
@@ -153,9 +184,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if r.URL.Path == "/v1/inspect" {
+		switch r.URL.Path {
+		case "/v1/inspect":
 			out, err = h.api.Inspect(ctx, req.PlacementID)
-		} else {
+		case "/v1/recheck":
+			err = h.api.Recheck(ctx, req.PlacementID)
+		case "/v1/reconcile":
 			err = h.api.Reconcile(ctx, req.PlacementID)
 		}
 	case "/v1/verify":
@@ -213,6 +247,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// Never include worker CLI errors or database details on the wire.
 	switch {
+	case errors.Is(err, ErrReportLimit):
+		w.WriteHeader(http.StatusUnprocessableEntity)
 	case errors.Is(err, pool.ErrInvalid):
 		w.WriteHeader(http.StatusBadRequest)
 	case errors.Is(err, pool.ErrCapacity):

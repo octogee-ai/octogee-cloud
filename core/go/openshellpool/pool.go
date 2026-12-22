@@ -182,8 +182,11 @@ func (s *State) Apply(c Command, now time.Time) (Result, error) {
 
 func (s *State) changed(now time.Time) { s.UpdatedAt = now; s.Revision++ }
 
+// ValidWorkerID ensures route configuration and registration use the same identity grammar.
+func ValidWorkerID(id string) bool { return identifier.MatchString(id) }
+
 func (s *State) worker(c Command, now time.Time) (Result, error) {
-	if !identifier.MatchString(c.WorkerID) || !identifier.MatchString(c.Realm) {
+	if !ValidWorkerID(c.WorkerID) || !identifier.MatchString(c.Realm) {
 		return Result{}, ErrInvalid
 	}
 	w, ok := s.Workers[c.WorkerID]

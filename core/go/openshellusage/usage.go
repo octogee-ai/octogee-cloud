@@ -197,7 +197,7 @@ type projection struct {
 	active []interval
 }
 
-func (r *projection) collect(k attempt, p evidence, clockConflict bool) {
+func (r *projection) collect(k attempt, p evidence, clockConflict bool, uncertain map[string]bool) {
 	if clockConflict || !p.confirmed() {
 		// An unmatched start can affect every subsequent window. The
 		// converse holds for an unmatched stop. Contradictory clocks and
@@ -210,6 +210,13 @@ func (r *projection) collect(k attempt, p evidence, clockConflict bool) {
 	}
 	period := interval{max(r.FromMS, p.start.UnixMS), min(r.ToMS, p.stop.UnixMS)}
 	if period.start >= period.end {
+		return
+	}
+	// A late session stop can cross the placement fence. Hold this
+	// attempt only, without inventing a stop at lease expiry or causing
+	// a sequence gap for unrelated work from the same source.
+	if len(uncertain) > 0 && uncertain[p.stop.Key()] {
+		r.Pending++
 		return
 	}
 	key := group{activity: k.activity}
@@ -228,6 +235,13 @@ func (r *projection) collect(k attempt, p evidence, clockConflict bool) {
 // Source identifies a worker journal within the requested environment.
 type Source struct{ WorkerID, BootID string }
 
+// Quarantine keeps worker-wide integrity failures separate from unresolved
+// stop events. Stops are indexed by Event.Key within the report scope.
+type Quarantine struct {
+	Sources map[Source]bool
+	Stops   map[string]bool
+}
+
 // Project accepts unordered, at-least-once delivery. Supply all evidence for
 // intersecting attempts including both endpoints beyond [FromMS, ToMS) and
 // conflicting deliveries. Reproject after late evidence. Do not limit the
@@ -235,13 +249,13 @@ type Source struct{ WorkerID, BootID string }
 // Sequence numbers are worker-wide. A scoped projection cannot infer
 // missing journal entries. Reconcile source gaps before finalizing a period.
 func Project(events []Event, q Query) (Report, error) {
-	return ProjectWithQuarantine(events, q, nil)
+	return ProjectWithQuarantine(events, q, Quarantine{})
 }
 
 // ProjectWithQuarantine keeps attempts from incomplete or disputed worker
 // journals pending. The collector is responsible for detecting worker-wide
 // sequence gaps before applying the owner filter.
-func ProjectWithQuarantine(events []Event, q Query, pending map[Source]bool) (Report, error) {
+func ProjectWithQuarantine(events []Event, q Query, pending Quarantine) (Report, error) {
 	if !validID(q.Environment) || !validID(q.TenantID) || !validID(q.BuilderID) || q.FromMS < 0 || q.FromMS >= q.ToMS {
 		return Report{}, errors.New("invalid OpenShell scope or period")
 	}
@@ -265,9 +279,9 @@ func ProjectWithQuarantine(events []Event, q Query, pending map[Source]bool) (Re
 		if err != nil {
 			return Report{}, err
 		}
-		blocked := pending[Source{rows[0].WorkerID, rows[0].BootID}]
+		blocked := pending.Sources[Source{rows[0].WorkerID, rows[0].BootID}]
 		for k, p := range pairs {
-			r.collect(k, p, clockConflict || blocked)
+			r.collect(k, p, clockConflict || blocked, pending.Stops)
 		}
 		rows = rows[end:]
 	}

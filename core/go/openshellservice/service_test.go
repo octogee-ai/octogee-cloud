@@ -2,7 +2,6 @@ package openshellservice
 
 import (
 	"context"
-
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
 )
 
@@ -153,5 +153,50 @@ func TestDrainKeepsQueueAndQuarantinesHistoricalLease(t *testing.T) {
 	}
 	if _, err := s.Command(ctx, pool.Command{Op: "retire", WorkerID: "node", Realm: "realm"}); !errors.Is(err, pool.ErrConflict) {
 		t.Fatal("retired with unresolved placement", err)
+	}
+}
+
+func TestReceiptCannotInvalidateAcceptedHistory(t *testing.T) {
+	s := processService(t)
+	ctx := t.Context()
+	c := request(21)
+	if _, err := s.Command(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reconcile(ctx, c.PlacementID); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Command(ctx, pool.Command{Op: "release", PlacementID: c.PlacementID, WorkerID: "node", Realm: "realm", Epoch: c.Epoch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := r.Placement
+	if err = s.Reconcile(ctx, p.PlacementID); err != nil {
+		t.Fatal(err)
+	}
+	st, err := s.Inspect(ctx, p.PlacementID)
+	if err != nil || st.RemovedAt == nil {
+		t.Fatal(err)
+	}
+	proof := pool.Receipt{ID: "proof", WorkerID: p.WorkerID, Realm: p.Realm, PlacementID: p.PlacementID, WorkspaceID: p.WorkspaceID, WorkspaceName: p.WorkspaceName, Epoch: p.Epoch, AdminScope: true, Complete: true, Absent: true, Quiesced: true, VerifiedAt: *st.RemovedAt}
+	var now time.Time
+	for now.UnixMilli() <= st.RemovedAt.UnixMilli() {
+		if err = s.db.QueryRow(ctx, "select clock_timestamp()").Scan(&now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := usage.Event{Version: 1, Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, WorkerID: p.WorkerID, BootID: "boot", Sequence: 1, PlacementID: p.PlacementID, Epoch: 1, AttemptID: "a", Kind: usage.AllocationStop, UnixMS: now.UnixMilli(), MonotonicMS: 123}
+	if err = s.Collect(ctx, "node", []usage.Event{e}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Verify(ctx, proof); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("retroactive receipt accepted", err)
+	}
+	proof.VerifiedAt = now
+	if _, err = s.Verify(ctx, proof); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Collect(ctx, "node", []usage.Event{e}); err != nil {
+		t.Fatal(err)
 	}
 }

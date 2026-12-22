@@ -3,12 +3,17 @@ package openshellservice
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
 	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
+)
+
+// Separate advisory key spaces for provider writes and inventory admission.
+const (
+	placementLock int64 = 1627
+	realmLock     int64 = 1628
 )
 
 // Reconcile performs only empty-workspace operations. Never hold the admission
@@ -31,7 +36,7 @@ func (s *Service) Reconcile(ctx context.Context, id string) error {
 	}
 	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var locked bool
-		if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtextextended($1,1627))", id).Scan(&locked); err != nil {
+		if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtextextended($1, $2))", id, placementLock).Scan(&locked); err != nil {
 			return err
 		}
 		if !locked {
@@ -54,7 +59,15 @@ func (s *Service) Reconcile(ctx context.Context, id string) error {
 		t := worker.Target{Realm: p.Realm, Workspace: p.WorkspaceName, Subject: p.GatewayID, PlacementID: id, WorkspaceID: p.WorkspaceID, Generation: p.Epoch}
 		switch p.Phase {
 		case "reserved":
-			if !now.Before(p.ExpiresAt) {
+			// Serialize inventory and admission per realm across replicas. Two
+			// concurrent creates must not both take the last inventory slot.
+			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))", p.Realm, realmLock); err != nil {
+				return err
+			}
+			if err := tx.QueryRow(ctx, "SELECT body,clock_timestamp() FROM openshell_test.placements WHERE id=$1", id).Scan(&p, &now); err != nil {
+				return err
+			}
+			if p.Phase != "reserved" || !now.Before(p.ExpiresAt) {
 				return pool.ErrStale
 			}
 			uid, err := r.client.Ensure(ctx, t)
@@ -80,50 +93,21 @@ func (s *Service) Reconcile(ctx context.Context, id string) error {
 	})
 }
 
-// Schedule a bounded batch across replicas. A crash leaves the reservation
-// durable and retryable. Prioritize cleanup without monopolizing admission.
-func (s *Service) due(ctx context.Context, limit int) ([]string, error) {
-	rows, err := s.db.Query(ctx, `WITH candidates AS (
- SELECT id FROM openshell_test.placements
- WHERE body->>'phase' IN ('reserved','fenced') AND removed_at IS NULL
- AND retry_after<=now() ORDER BY (body->>'phase'='fenced') DESC,retry_after,id LIMIT $1 FOR UPDATE SKIP LOCKED)
- UPDATE openshell_test.placements p SET retry_after=now()+interval '40 seconds'
- FROM candidates c WHERE p.id=c.id RETURNING p.id`, limit)
+// Recheck withdraws the old removal observation before contacting the
+// provider. A failed or interrupted rescan stays eligible for background
+// cleanup. Verification locks the same row, so stale receipts cannot win
+// after this change commits. A verified name may already have been reused.
+func (s *Service) Recheck(ctx context.Context, id string) error {
+	if id == "" || len(id) > 63 {
+		return pool.ErrInvalid
+	}
+	tag, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET removed_at=NULL,retry_after='-infinity'
+ WHERE id=$1 AND body->>'phase'='fenced' AND removed_at IS NOT NULL`, id)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return pgx.CollectRows(rows, pgx.RowTo[string])
-}
-
-// Run owns expiration and best-effort retries. Operators can explicitly
-// request reconciliation without waiting for a retry tick.
-func (s *Service) Run(ctx context.Context) {
-	sweep := time.NewTicker(5 * time.Second)
-	defer sweep.Stop()
-	slots := make(chan struct{}, 4)
-	for {
-		if _, err := s.Command(ctx, pool.Command{Op: "sweep"}); err != nil && ctx.Err() == nil {
-			slog.Warn("OpenShell lease sweep unavailable")
-		}
-		if free := cap(slots) - len(slots); free > 0 {
-			ids, err := s.due(ctx, free)
-			if err != nil && ctx.Err() == nil {
-				slog.Warn("OpenShell queue unavailable")
-			}
-			for _, id := range ids {
-				slots <- struct{}{}
-				go func() {
-					defer func() { <-slots }()
-					if err := s.Reconcile(ctx, id); err != nil && ctx.Err() == nil {
-						slog.Warn("OpenShell placement reconciliation pending")
-					}
-				}()
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-sweep.C:
-		}
+	if tag.RowsAffected() != 1 {
+		return pool.ErrStale
 	}
+	return s.Reconcile(ctx, id)
 }

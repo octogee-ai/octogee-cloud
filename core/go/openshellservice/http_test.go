@@ -40,6 +40,10 @@ func (b *backend) Reconcile(_ context.Context, id string) error {
 	b.calls = append(b.calls, "reconcile:"+id)
 	return fmt.Errorf("private worker detail")
 }
+func (b *backend) Recheck(_ context.Context, id string) error {
+	b.calls = append(b.calls, "recheck:"+id)
+	return nil
+}
 func (b *backend) Collect(_ context.Context, id string, _ []usage.Event) error {
 	b.calls = append(b.calls, "collect:"+id)
 	return nil
@@ -85,6 +89,7 @@ func TestAuthorizedPoolRoutes(t *testing.T) {
 	}{
 		{"controller", "command", `{"op":"configure","resources":{"milliCPU":10,"memoryMiB":10,"diskMiB":10,"slots":1,"tasks":10,"inodes":10}}`, "configure", 200},
 		{"controller", "command", `{"op":"reserve","placementId":"p1","epoch":1,"tenantId":"tenant-a","builderId":"b1","agentId":"a1","gatewayId":"shared-a","region":"test","resources":{"milliCPU":10,"memoryMiB":10,"diskMiB":10,"slots":1,"tasks":10,"inodes":10}}`, "reserve", 429},
+		{"controller", "recheck", `{"placementId":"p2"}`, "recheck:p2", 204},
 		{"controller", "reconcile", `{"placementId":"p1"}`, "reconcile:p1", 503},
 		{"verifier", "inspect", `{"placementId":"p1"}`, "inspect:p1", 200},
 		{"verifier", "verify", `{"id":"proof"}`, "verify:proof", 200},
@@ -145,6 +150,10 @@ func TestRejectUnverifiedOrOutOfScopeClient(t *testing.T) {
 		{"controller", "command", `{"op":"sweep","secret":"x"}`},
 		{"controller", "command", `{"op":"sweep"}{}`},
 		{"controller", "command", `{"op":"sweep"}` + strings.Repeat(" ", 1048576)},
+		{"controller", "recheck", `{"placementId":""}`},
+		{"verifier", "recheck", `{"placementId":"p2"}`},
+		{"worker", "recheck", `{"placementId":"p2"}`},
+		{"reporter", "recheck", `{"placementId":"p2"}`},
 		{"reporter", "inspect", `{"placementId":"p1"}`},
 		{"verifier", "command", `{"op":"drain"}`},
 		{"worker", "collect", `[{"workerId":"worker-a","environment":"test"},{"workerId":"worker-b","environment":"test"}]`},
@@ -181,6 +190,15 @@ type busyProvider struct {
 }
 
 func (b *busyProvider) Reconcile(ctx context.Context, id string) error {
+	return b.wait(ctx)
+}
+func (b *busyProvider) Report(ctx context.Context, _ usage.Query) (usage.Report, error) {
+	return usage.Report{}, b.wait(ctx)
+}
+func (b *busyProvider) Collect(ctx context.Context, _ string, _ []usage.Event) error {
+	return b.wait(ctx)
+}
+func (b *busyProvider) wait(ctx context.Context) error {
 	b.started <- struct{}{}
 	select {
 	case <-ctx.Done():
@@ -190,28 +208,61 @@ func (b *busyProvider) Reconcile(ctx context.Context, id string) error {
 	}
 }
 
-func TestSlowReconciliationLeavesVerificationAvailable(t *testing.T) {
-	b := &busyProvider{started: make(chan struct{}, 4), done: make(chan struct{})}
+func TestIndependentRequestBudgets(t *testing.T) {
+	b := &busyProvider{started: make(chan struct{}, 1), done: make(chan struct{})}
 	defer close(b.done)
-	h, err := service.NewHandler(b, []service.Principal{principal("controller"), principal("verifier")})
+	h, err := service.NewHandler(b, []service.Principal{principal("controller"), principal("verifier"), principal("worker"), principal("reporter")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	completed := make(chan int, 4)
-	for range 4 {
-		go func() { completed <- post(h, "controller", "reconcile", `{"placementId":"test"}`).Code }()
-		select {
-		case <-b.started:
-		case status := <-completed:
-			t.Fatalf("reconcile refused within budget: %d", status)
-		case <-time.After(3 * time.Second):
-			t.Fatal("busy provider did not start")
+	completed := make(chan int, 8)
+	for _, v := range []struct {
+		role, path, body string
+		count            int
+	}{
+		{"reporter", "report", `{"tenantId":"tenant-a","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`, 1},
+		{"worker", "collect", `[{"workerId":"worker-a","environment":"test","version":1,"tenantId":"tenant-a","builderId":"b","bootId":"c","sequence":1,"placementId":"p1","epoch":1,"attemptId":"a","kind":"allocation_start"}]`, 2},
+		{"controller", "reconcile", `{"placementId":"test"}`, 4},
+	} {
+		for i := 0; i <= v.count; i++ {
+			go func() { completed <- post(h, v.role, v.path, v.body).Code }()
+			select {
+			case <-b.started:
+				if i == v.count {
+					t.Fatalf("%s admitted excess request", v.path)
+				}
+			case code := <-completed:
+				if i != v.count || code != 429 {
+					t.Fatalf("%s request %d status %d", v.path, i, code)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("no response for %s", v.path)
+			}
 		}
+	}
+	if w := post(h, "controller", "command", `{"op":"sweep"}`); w.Code != 200 {
+		t.Fatal(w.Code)
 	}
 	if w := post(h, "verifier", "verify", `{"id":"proof"}`); w.Code != 200 {
 		t.Fatal(w.Code)
 	}
-	if w := post(h, "controller", "reconcile", `{"placementId":"extra"}`); w.Code != 429 {
+	if w := post(h, "controller", "recheck", `{"placementId":"id"}`); w.Code != 429 {
 		t.Fatal(w.Code)
+	}
+}
+
+type overBudget struct{ backend }
+
+func (*overBudget) Report(context.Context, usage.Query) (usage.Report, error) {
+	return usage.Report{}, fmt.Errorf("reporting: %w", service.ErrReportLimit)
+}
+func TestExhaustedJournalDoesNotAdvertiseRetries(t *testing.T) {
+	h, err := service.NewHandler(new(overBudget), []service.Principal{principal("reporter")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := post(h, "reporter", "report", `{"tenantId":"tenant-a","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`)
+	if w.Code != 422 || w.Header().Get("Retry-After") != "" {
+		t.Fatalf("status %d retry %s", w.Code, w.Header().Get("Retry-After"))
 	}
 }

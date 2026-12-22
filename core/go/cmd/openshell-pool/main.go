@@ -102,6 +102,9 @@ func readConfig(path string) (config, error) {
 	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF || cfg.Environment != "test" || len(cfg.Clients) == 0 || len(cfg.Routes) == 0 {
 		return cfg, errors.New("expected TEST configuration with worker routes")
 	}
+	if err := service.ValidatePrincipals(cfg.Clients); err != nil {
+		return cfg, err
+	}
 	for _, p := range cfg.Clients {
 		if _, ok := cfg.Routes[p.WorkerID]; p.Role == "worker" && !ok {
 			return cfg, errors.New("unknown worker identity")
@@ -133,6 +136,17 @@ func run(ctx context.Context, path string) error {
 		return err
 	}
 
+	// Validate transport before initializing persistent state.
+	server, err := cfg.server(roots, http.NotFoundHandler())
+	if err != nil {
+		return err
+	}
+	server.TLSConfig.Certificates = []tls.Certificate{cert}
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return errors.New("cannot bind TEST listener")
+	}
+	defer listener.Close()
 	initCtx, stopInit := context.WithTimeout(ctx, 20*time.Second)
 	defer stopInit()
 	db, err := pgxpool.NewWithConfig(initCtx, opts)
@@ -140,12 +154,6 @@ func run(ctx context.Context, path string) error {
 		return errors.New("cannot open TEST database")
 	}
 	defer db.Close()
-	// Validate transport before initializing persistent state.
-	server, err := cfg.server(roots, http.NotFoundHandler())
-	if err != nil {
-		return err
-	}
-	server.TLSConfig.Certificates = []tls.Certificate{cert}
 	svc, err := service.New(initCtx, db, cfg.Routes)
 	if err != nil {
 		return errors.New("cannot initialize TEST pool routes or database")
@@ -155,10 +163,6 @@ func run(ctx context.Context, path string) error {
 		return err
 	}
 
-	listener, err := net.Listen("tcp", server.Addr)
-	if err != nil {
-		return errors.New("cannot bind TEST listener")
-	}
 	work, cancel := context.WithCancel(ctx)
 	defer cancel()
 	server.BaseContext = func(net.Listener) context.Context { return work }

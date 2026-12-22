@@ -3,6 +3,7 @@ package openshellservice
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"time"
 
@@ -10,6 +11,9 @@ import (
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
+
+// ErrReportLimit requires a compacted history. Retrying cannot reduce journal size.
+var ErrReportLimit = errors.New("OpenShell report exceeds the replay limit")
 
 const usageSchema = `
 CREATE TABLE IF NOT EXISTS openshell_test.usage_sources (
@@ -156,14 +160,13 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
 		if !p.FencedAt.IsZero() {
 			cutoff = min(cutoff, p.FencedAt.UnixMilli())
 		}
+		// All starts require a valid lease. A stop can be observed after
+		// fencing. Resource and allocation evidence remains meaningful
+		// during cleanup until the verified receipt. Keep late session
+		// stops in sequence but quarantine their attempts in Report.
 		switch e.Kind {
 		case usage.AllocationStart, usage.SessionStart, usage.WorkloadStart:
 			if e.UnixMS >= cutoff {
-				return pool.ErrStale
-			}
-		case usage.SessionStop:
-			// A late stop beyond the fence needs independent reconciliation.
-			if e.UnixMS > cutoff {
 				return pool.ErrStale
 			}
 		}
@@ -181,37 +184,47 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 		return empty, pool.ErrInvalid
 	}
 	const maxEvents = 50000
+	// Resolve stop eligibility against the placement in this snapshot,
+	// including a concurrent fence which committed after ingestion.
 	// Count on the same snapshot to reserve a single contiguous replay
 	// buffer. Bound the index scan even when the history is over budget.
 	rows, err := s.db.Query(ctx, `SELECT
         (SELECT count(*) FROM (SELECT 1 FROM openshell_test.usage_events
             WHERE tenant=$1 AND builder=$2 LIMIT $3) bounded),
-        e.body, s.recorded<>s.highest OR s.conflict IS NOT NULL
+        e.body, s.recorded<>s.highest OR s.conflict IS NOT NULL,
+        e.body->>'kind'='session_stop' AND (
+            p.id IS NULL OR p.body->>'expiresAt' IS NULL OR
+            (e.body->>'unixMs')::bigint > floor(1000 * extract(epoch FROM least(
+                (p.body->>'expiresAt')::timestamptz, (p.body->>'fencedAt')::timestamptz))))
         FROM openshell_test.usage_events e JOIN openshell_test.usage_sources s USING(worker,boot)
+        LEFT JOIN openshell_test.placements p ON e.body->>'kind'='session_stop' AND p.id=e.body->>'placementId'
         WHERE tenant=$1 AND builder=$2 LIMIT $3`, q.TenantID, q.BuilderID, maxEvents+1)
 	if err != nil {
 		return empty, err
 	}
 	defer rows.Close()
 	var events []usage.Event
-	var blocked bool
+	var blocked, late bool
 	var count int
-	pending := map[usage.Source]bool{}
+	pending := usage.Quarantine{Sources: make(map[usage.Source]bool), Stops: make(map[string]bool)}
 	for rows.Next() {
 		events = append(events, usage.Event{})
 		event := &events[len(events)-1]
-		if err := rows.Scan(&count, event, &blocked); err != nil {
+		if err := rows.Scan(&count, event, &blocked, &late); err != nil {
 			return empty, err
 		}
 		if count > maxEvents || len(events) > count {
-			return empty, pool.ErrCapacity
+			return empty, ErrReportLimit
 		}
 		if len(events) == 1 && count > 1 {
 			events = make([]usage.Event, 1, count)
 			events[0] = *event
 		}
+		if late {
+			pending.Stops[event.Key()] = true
+		}
 		if blocked {
-			pending[usage.Source{WorkerID: event.WorkerID, BootID: event.BootID}] = true
+			pending.Sources[usage.Source{WorkerID: event.WorkerID, BootID: event.BootID}] = true
 		}
 	}
 	if err := rows.Err(); err != nil {

@@ -146,3 +146,48 @@ func TestLateCLIConfirmation(t *testing.T) {
 		t.Fatal("consumed quarantined slot", err)
 	}
 }
+
+// A provider can finish creating a workspace after an initial inventory
+// already showed absence. A new scan must invalidate the previous evidence.
+func TestLateProviderMaterialization(t *testing.T) {
+	s := processService(t)
+	ctx := t.Context()
+	c := request(14)
+	r, err := s.Command(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := r.Placement
+	if _, err = s.Command(ctx, pool.Command{Op: "release", PlacementID: p.PlacementID, WorkerID: p.WorkerID, Realm: p.Realm, Epoch: p.Epoch}); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Reconcile(ctx, p.PlacementID); err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.Inspect(ctx, p.PlacementID)
+	if err != nil || first.RemovedAt == nil {
+		t.Fatal(err)
+	}
+	proof := pool.Receipt{ID: "proof", WorkerID: p.WorkerID, Realm: p.Realm, PlacementID: p.PlacementID, WorkspaceName: p.WorkspaceName, Epoch: p.Epoch, AdminScope: true, Complete: true, Absent: true, Quiesced: true, VerifiedAt: *first.RemovedAt}
+	target := worker.Target{Realm: p.Realm, Workspace: p.WorkspaceName, Subject: p.GatewayID, PlacementID: p.PlacementID, Generation: p.Epoch}
+	if _, err = s.routes["node"].client.Ensure(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Recheck(ctx, p.PlacementID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Verify(ctx, proof); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("accepted stale observation", err)
+	}
+	st, err := s.Inspect(ctx, p.PlacementID)
+	if err != nil || st.RemovedAt == nil || !st.RemovedAt.After(*first.RemovedAt) {
+		t.Fatal(st, err)
+	}
+	proof.VerifiedAt = *st.RemovedAt
+	if _, err = s.Verify(ctx, proof); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Recheck(ctx, p.PlacementID); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("rechecked retired generation", err)
+	}
+}
