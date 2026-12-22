@@ -203,6 +203,8 @@ while not os.path.exists("ready"):
 	}
 }
 
+const crashDirKey = "TEST_OPENSHELL_CRASH_DIR"
+
 // A provider whose controller dies must lose the ability to issue late
 // requests. The FIFO reader disappears on process death, even for zombies.
 func TestControllerCrashTerminatesCLI(t *testing.T) {
@@ -210,14 +212,18 @@ func TestControllerCrashTerminatesCLI(t *testing.T) {
 		runBlockedProvider(t)
 		return
 	}
-	const dirKey = "TEST_OPENSHELL_CRASH_DIR"
-	if dir := os.Getenv(dirKey); dir != "" {
+	if dir := os.Getenv(crashDirKey); dir != "" {
 		c := processClient(t)
 		c.config.ClientTLSDir = dir
 		c.config.Binary = filepath.Join(dir, "provider")
 		_, _ = c.command(t.Context(), "workspace", "list")
 		return
 	}
+	crashController(t, nil)
+}
+
+func crashController(t *testing.T, beforeCrash func(controller, supervisor int)) {
+	t.Helper()
 	dir := t.TempDir()
 	fifo := blockedProvider(t, dir)
 	bin, err := os.Executable()
@@ -225,7 +231,7 @@ func TestControllerCrashTerminatesCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	proc := exec.Command(bin, "-test.run=^TestControllerCrashTerminatesCLI$")
-	proc.Env = append(os.Environ(), dirKey+"="+dir)
+	proc.Env = append(os.Environ(), crashDirKey+"="+dir)
 	if err := proc.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +243,14 @@ func TestControllerCrashTerminatesCLI(t *testing.T) {
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if _, err := os.Stat(filepath.Join(dir, "ready")); err == nil {
+		if ready, err := os.ReadFile(filepath.Join(dir, "ready")); err == nil && len(ready) != 0 {
+			pid, err := strconv.Atoi(string(ready))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if beforeCrash != nil {
+				beforeCrash(proc.Process.Pid, pid)
+			}
 			break
 		}
 		if time.Now().After(deadline) {
@@ -250,6 +263,9 @@ func TestControllerCrashTerminatesCLI(t *testing.T) {
 	}
 	_ = proc.Wait()
 	assertProviderStopped(t, fifo)
+	if _, err := os.Stat(filepath.Join(dir, "mutation")); !os.IsNotExist(err) {
+		t.Fatal("late provider mutation", err)
+	}
 }
 
 func assertProviderStopped(t *testing.T, fifo string) {
