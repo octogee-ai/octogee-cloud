@@ -128,7 +128,6 @@ func main() {
 	httpTransport := http.DefaultTransport.(*http.Transport).Clone()
 	httpTransport.MaxIdleConnsPerHost = 32
 	httpTransport.IdleConnTimeout = 90 * time.Second
-	httpTransport.ResponseHeaderTimeout = 30 * time.Second
 
 	deps := &VmAgentDeps{
 		CheckOpenShell: checkLocalOpenShell,

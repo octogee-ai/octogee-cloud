@@ -58,7 +58,6 @@ type PersistenceDeps struct {
 var defaultFlushHTTPClient = &http.Client{
 	Transport: func() *http.Transport {
 		t := http.DefaultTransport.(*http.Transport).Clone()
-		t.ResponseHeaderTimeout = 30 * time.Second
 		t.IdleConnTimeout = 90 * time.Second
 		return t
 	}(),
