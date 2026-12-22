@@ -139,6 +139,12 @@ if (plugin.id !== "codex" || plugin.origin !== "bundled" || plugin.trust?.reason
 if (plugin.rootDir !== expectedRoot) throw new Error(`Codex resolved outside the AOT runtime: ${plugin.rootDir}`);
 console.log(`Codex AOT gate: PASS (bundled ${plugin.version} at ${plugin.rootDir})`);
 NODE
+  # AOT embeds the modules. Probe in a fresh state directory because Shared disables Codex.
+  probe=$(mktemp -d)
+  printf '%s\n' '{"plugins":{"allow":["codex"],"entries":{"codex":{"enabled":true}}}}' > "$probe/openclaw.json"
+  OPENCLAW_STATE_DIR="$probe" OPENCLAW_CONFIG_PATH="$probe/openclaw.json" \
+    "$OPENCLAW_INSTALL_ROOT/openclaw" plugins inspect codex --runtime --json \
+    | node /tmp/verify-codex-aot.mjs "$OPENCLAW_INSTALL_ROOT/manifest.json"
 fi
 
 openclaw skills list --agent "$AGENT" --json > /tmp/skills.json

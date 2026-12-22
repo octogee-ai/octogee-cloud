@@ -23,6 +23,7 @@ qualify_image() {
   docker run --rm --network cloudbuild \
     -e EXPECTED_SHA="$SOURCE_SHA" -e CLASS="$class" -e TEMPLATE="$template" -e DSN="$DSN" \
     -v "$(pwd)/gateway/verify-codex-native-hook-runtime.mjs:/tmp/verify-codex-native-hook-runtime.mjs:ro" \
+    -v "$(pwd)/gateway/openclaw-tarball/qualify/verify-codex-aot.mjs:/tmp/verify-codex-aot.mjs:ro" \
     -v "$(pwd)/gateway/openclaw-tarball/qualify/verify-runtime.sh:/tmp/verify-runtime.sh:ro" \
     --entrypoint bash "$image" /tmp/verify-runtime.sh
 
