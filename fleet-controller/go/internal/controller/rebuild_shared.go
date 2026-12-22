@@ -2,11 +2,14 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"slices"
 )
+
+const maxSharedAgents = 512
 
 func (r *rebuildRun) validateSharedSource(now int64) error {
 	root, rt, u, op := r.src, r.sr, r.u, r.op
@@ -25,15 +28,8 @@ func (r *rebuildRun) validateSharedSource(now int64) error {
 	}
 	if op.RestoreAttempt != nil {
 		exclusion := nestedMap(op.RestoreAttempt, "sharedSourceExclusion")
-		agents, ok := exclusion["excludedAgentIds"].([]any)
-		if exclusion["podUid"] != r.sourcePodUID || !ok || len(agents) == 0 || len(agents) > 512 {
+		if _, ok := savedAgentIDs(exclusion["excludedAgentIds"], r.slug); !ok || exclusion["podUid"] != r.sourcePodUID {
 			return errRebuildOwner
-		}
-		for _, id := range agents {
-			agent, ok := id.(string)
-			if !ok || !migration.AgentForSlug(agent, r.slug) {
-				return errRebuildOwner
-			}
 		}
 		return nil
 	}
@@ -47,6 +43,22 @@ func (r *rebuildRun) validateSharedSource(now int64) error {
 		return errRebuildOwner
 	}
 	return nil
+}
+
+func savedAgentIDs(saved any, slug string) ([]string, bool) {
+	raw, _ := saved.([]any)
+	if len(raw) == 0 || len(raw) > maxSharedAgents {
+		return nil, false
+	}
+	ids := make([]string, len(raw))
+	for i, v := range raw {
+		id, ok := v.(string)
+		if !ok || !migration.AgentForSlug(id, slug) {
+			return nil, false
+		}
+		ids[i] = id
+	}
+	return ids, true
 }
 
 func (r *rebuildRun) observeSource(ctx context.Context) error {
@@ -84,11 +96,56 @@ func (r *rebuildRun) sharedAgents(ctx context.Context, tx *platformstate.Store) 
 	}
 	return adminapi.SharedRebuildRoster(r.u, rows)
 }
+
+// withDeparted adds the deleted projects' agents saved at the checkpoint.
+func (r *rebuildRun) withDeparted(roster []string) ([]string, error) {
+	saved := r.op.SourceRuntimeRecovery["departedAgentIds"]
+	if saved == nil {
+		return roster, nil
+	}
+	departed, ok := savedAgentIDs(saved, r.slug)
+	if !ok {
+		return nil, errRebuildOwner
+	}
+	if len(roster)+len(departed) > maxSharedAgents {
+		return nil, rebuildAck("source gateway holds too many agents")
+	}
+	held := slices.Sorted(slices.Values(slices.Concat(roster, departed)))
+	if len(slices.Compact(slices.Clone(held))) != len(held) {
+		return nil, fmt.Errorf("%w (deleted project agent is registered again)", errRebuildOwner)
+	}
+	return held, nil
+}
+
+// admitDeparted refuses to start exclusion if a deleted project exists again.
+// Once exclusion starts the move must finish. The source provisions nothing for
+// a quiescing tenant, so it can only hold the deleted project's agent.
+func (r *rebuildRun) admitDeparted(ctx context.Context, tx *platformstate.Store, roster []string) error {
+	held, err := r.withDeparted(roster)
+	if err != nil || len(held) == len(roster) {
+		return err
+	}
+	projects, err := tx.Workspaces.ListProjects(ctx, r.slug)
+	if err != nil {
+		return err
+	}
+	for _, project := range projects {
+		id := projectCoachID(r.slug, project.ProjectSlug)
+		if slices.Contains(held, id) && !slices.Contains(roster, id) {
+			return fmt.Errorf("%w (project of departed agent %s exists again)", errRebuildOwner, id)
+		}
+	}
+	return nil
+}
+
 func (r *rebuildRun) excludeShared(ctx context.Context) ([]string, error) {
-	var agents []string
+	var agents, held []string
 	if err := r.tx(ctx, func(tx *platformstate.Store) error {
 		var err error
-		agents, err = r.sharedAgents(ctx, tx)
+		if agents, err = r.sharedAgents(ctx, tx); err != nil {
+			return err
+		}
+		held, err = r.withDeparted(agents)
 		return err
 	}); err != nil {
 		return nil, err
@@ -100,7 +157,7 @@ func (r *rebuildRun) excludeShared(ctx context.Context) ([]string, error) {
 	if r.automatic {
 		unmount = r.d.surge.UnmountDurableSource
 	}
-	if err := unmount(ctx, r.pod, r.from, r.mig, r.slug, agents); err != nil {
+	if err := unmount(ctx, r.pod, r.from, r.mig, r.slug, held); err != nil {
 		return nil, err
 	}
 	if err := r.observeSource(ctx); err != nil {
@@ -111,7 +168,7 @@ func (r *rebuildRun) excludeShared(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	if slices.Contains(roster.Customers, r.slug) || slices.Contains(roster.MigratingIn, r.slug) {
-		return nil, errRebuildAck
+		return nil, rebuildAck("source gateway still lists the tenant")
 	}
 	return agents, nil
 }

@@ -159,7 +159,7 @@ func (r *rebuildRun) rebindAutomaticPod(ctx context.Context, source bool, id, ob
 		}
 		omissions, ok := adminapi.RebuildOmissions(report["skippedSettings"])
 		if !ok || report["configRevision"] != saved["expectedSystemConfigCommit"] {
-			return errRebuildAck
+			return rebuildAck("target preflight")
 		}
 		existingPreflight := nestedMap(saved, "targetPreflight")
 		expectedOmissions, valid := adminapi.RebuildOmissions(existingPreflight["skippedSettings"])
@@ -451,7 +451,7 @@ func (r *rebuildRun) automaticPreflight(ctx context.Context) error {
 	}
 	omissions, ok := adminapi.RebuildOmissions(report["skippedSettings"])
 	if !ok || report["configRevision"] != saved["expectedSystemConfigCommit"] {
-		return errRebuildAck
+		return rebuildAck("target preflight")
 	}
 	if err = r.automaticTarget(ctx); err != nil {
 		return err
@@ -490,6 +490,8 @@ func (r *rebuildRun) automaticExclusion(ctx context.Context) error {
 				return errRebuildOwner
 			}
 			phase, key = "excluded", "sharedSourceExclusionConfirmed"
+		} else if err := r.admitDeparted(ctx, tx, roster); err != nil {
+			return err
 		}
 		saved[key] = map[string]any{"podUid": r.sourcePodUID, "excludedAgentIds": roster}
 		return r.patch(ctx, tx, phase, map[string]any{"sourceRuntimeRecovery": saved})
