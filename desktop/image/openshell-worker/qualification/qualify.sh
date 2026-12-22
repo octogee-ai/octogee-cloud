@@ -54,5 +54,14 @@ export PGHOST="$work/socket" PGPORT=54830
 initdb -D db -A trust --no-locale -E UTF8 >/dev/null
 pg_ctl -D db -o "-k $PGHOST -h '' -p $PGPORT" -l "$work/pg.log" -w start
 createdb openshell_pool_test
-psql -X -d openshell_pool_test -f "$repo/terraform/openshell-test/bootstrap.sql"
+# Test the client behavior separately from the bootstrap's own error policy.
+# A failed statement must terminate the script before the lifecycle runs.
+bootstrap() {
+  psql -X -v ON_ERROR_STOP=1 -d openshell_pool_test -f "$1"
+}
+printf 'SELECT 1/0;\nSELECT 1;\n' > fail.sql
+status=0
+bootstrap fail.sql > fail.log 2>&1 || status=$?
+[[ "$status" == 3 ]] || { echo "Unexpected bootstrap error handling" >&2; exit 1; }
+bootstrap "$repo/terraform/openshell-test/bootstrap.sql"
 venv/bin/python -B "$src/prove.py"

@@ -84,7 +84,15 @@ def public_method(method, channel, pin, database, identity):
             remaining = ctx.time_remaining()
             if not ctx.is_active() or (remaining is not None and remaining <= 0):
                 ctx.abort(grpc.StatusCode.DEADLINE_EXCEEDED, "deadline exceeded")
-            return rpc(req.SerializeToString(), timeout=min(8, remaining or 8))
+            call = rpc.future(req.SerializeToString(), timeout=min(8, remaining or 8))
+            # The controller can disconnect between dispatch and registration.
+            # Cancellation cannot roll back an already committed mutation.
+            if not ctx.add_callback(call.cancel):
+                call.cancel()
+                ctx.abort(grpc.StatusCode.CANCELLED, "controller cancelled")
+            return call.result()
+        except grpc.FutureCancelledError:
+            ctx.abort(grpc.StatusCode.CANCELLED, "controller cancelled")
         except grpc.RpcError as err:
             ctx.abort(err.code(), "workspace operation failed")
         except ValueError:

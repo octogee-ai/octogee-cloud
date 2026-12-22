@@ -58,6 +58,14 @@ class PoolChart < Minitest::Test
     end
   end
 
+  def test_digest_pinned_image_components
+    %w[repo/pool/ repo/a//pool repo/./pool repo/pool. repo/-pool repo-/pool repo/a___b repo/a..b].each do |path|
+      render(fixture.merge('image' => fixture['image'].sub('octogee/pool',path)), reject: true)
+    end
+    render(fixture.merge('image' => fixture['image'].sub('octogee/pool','repo/' + 'a'*256)), reject: true)
+    render(fixture.merge('image' => fixture['image'].sub('octogee/pool','repo/team-a/pool_v1.2')))
+  end
+
   def test_closed_inputs
     [
       ['enabled','false'], ['projectId','example-prod'], ['projectId','other-test'], ['image','registry/image:latest'],

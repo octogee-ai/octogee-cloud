@@ -204,3 +204,67 @@ func TestForwardRecoversSpaceWithoutLosingNewBatch(t *testing.T) {
 		t.Fatal(n, err, attempts.Load())
 	}
 }
+
+func TestForwardStopsAtRequestedCheckpoint(t *testing.T) {
+	var attempts atomic.Int64
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
+		var rows []usage.Event
+		if err := json.NewDecoder(r.Body).Decode(&rows); err != nil || len(rows) != 1 {
+			t.Error("invalid request")
+			return
+		}
+		n := attempts.Add(1)
+		if rows[0].Sequence != min(n, 3) {
+			t.Errorf("attempt %d sent sequence %d", n, rows[0].Sequence)
+		}
+		if n == 3 || n == 4 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	dir := privateDir(t)
+	open := func() *Journal {
+		t.Helper()
+		j, err := Open(dir, "node", "boot")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	j := open()
+	defer func() { j.Close() }()
+	first, second, third := []usage.Event{observation(1)}, []usage.Event{observation(2)}, []usage.Event{observation(3)}
+	for _, batch := range [][]usage.Event{first, second, third} {
+		if err := j.Append(batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := t.Context()
+	if n, err := j.Forward(ctx, sender, first); err != nil || n != 1 || attempts.Load() != 1 {
+		t.Fatal("retry advanced past requested batch", n, err, attempts.Load())
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j = open()
+	if n, err := j.Forward(ctx, sender, first); err != nil || n != 0 || attempts.Load() != 1 {
+		t.Fatal("lost reply could not be retried", n, err, attempts.Load())
+	}
+	if n, err := j.Forward(ctx, sender, nil); err == nil || n != 1 || attempts.Load() != 3 {
+		t.Fatal("expected partial drain", n, err, attempts.Load())
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j = open()
+	if n, err := j.Forward(ctx, sender, second); err != nil || n != 0 || attempts.Load() != 3 {
+		t.Fatal("lost checkpoint after partial drain", n, err, attempts.Load())
+	}
+	if n, err := j.Forward(ctx, sender, third); err == nil || n != 0 || attempts.Load() != 4 {
+		t.Fatal("mistook offline append for acknowledgment", n, err, attempts.Load())
+	}
+	if n, err := j.Forward(ctx, sender, third); err != nil || n != 1 || attempts.Load() != 5 {
+		t.Fatal("failed to retry undelivered batch", n, err, attempts.Load())
+	}
+}

@@ -232,25 +232,28 @@ func (j *Journal) Append(events []usage.Event) error {
 	return nil
 }
 
-// Forward journals one batch and drains the queue. At capacity, acknowledge
-// only the oldest batch before retrying Append, so a later delivery failure
-// cannot strand the new evidence outside the journal. On error, retain the
-// input upstream and retry with the same batch. Empty input only flushes.
+// Forward journals one batch and delivers through that batch only. A retry
+// must not lose its checkpoint to a later batch whose delivery could fail.
+// Empty input drains all pending batches. On error, retain the input upstream
+// and retry with the same batch.
 func (j *Journal) Forward(ctx context.Context, s *Sender, events []usage.Event) (int, error) {
+	if len(events) == 0 {
+		return j.Flush(ctx, s)
+	}
 	drained := 0
-	if len(events) > 0 {
-		err := j.Append(events)
-		if errors.Is(err, ErrFull) {
-			drained, err = j.flush(ctx, s, 1)
-			if err == nil {
-				err = j.Append(events)
-			}
-		}
-		if err != nil {
-			return drained, err
+	err := j.Append(events)
+	if errors.Is(err, ErrFull) {
+		// Free one slot before retrying Append so a later delivery failure
+		// cannot strand new evidence outside the journal.
+		drained, err = j.flush(ctx, s, 1, math.MaxInt64)
+		if err == nil {
+			err = j.Append(events)
 		}
 	}
-	n, err := j.Flush(ctx, s)
+	if err != nil {
+		return drained, err
+	}
+	n, err := j.flush(ctx, s, maxBatches, events[len(events)-1].Sequence)
 	return drained + n, err
 }
 
@@ -258,10 +261,10 @@ func (j *Journal) Forward(ctx context.Context, s *Sender, events []usage.Event) 
 // remain available for the next flush. Only a 204 advances the checkpoint.
 // If the server committed but its reply was lost, retry the identical bytes.
 func (j *Journal) Flush(ctx context.Context, s *Sender) (int, error) {
-	return j.flush(ctx, s, maxBatches)
+	return j.flush(ctx, s, maxBatches, math.MaxInt64)
 }
 
-func (j *Journal) flush(ctx context.Context, s *Sender, limit int) (int, error) {
+func (j *Journal) flush(ctx context.Context, s *Sender, limit int, through int64) (int, error) {
 	select {
 	case j.delivery <- struct{}{}:
 		defer func() { <-j.delivery }()
@@ -281,6 +284,9 @@ func (j *Journal) flush(ctx context.Context, s *Sender, limit int) (int, error) 
 	}
 	n := 0
 	for range min(len(j.pending), limit) {
+		if j.ack.Last >= through {
+			break
+		}
 		if err := ctx.Err(); err != nil {
 			return n, err
 		}

@@ -6,7 +6,7 @@
     "enabled": {"type": "boolean"},
     "projectId": {"type":"string","pattern":"^[a-z][a-z0-9-]{0,24}-test$"},
     "databasePrivateIP": {"type":"string","pattern":"^10[.]89[.][0-9]{1,3}[.][0-9]{1,3}$"},
-    "image": {"type": "string", "pattern": "^us-central1-docker[.]pkg[.]dev/[a-z][a-z0-9-]{0,24}-test/[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9._/-]*@sha256:[a-f0-9]{64}$"},
+    "image": {"type": "string", "maxLength": 327, "pattern": "^us-central1-docker[.]pkg[.]dev/[a-z][a-z0-9-]{0,24}-test/[a-z0-9]+((-+|__?)[a-z0-9]+)*(/[a-z0-9]+(([.]|__?|-+)[a-z0-9]+)*)+@sha256:[a-f0-9]{64}$"},
     "databaseSecret": {"$ref": "#/definitions/name"},
     "serverTLSSecret": {"$ref": "#/definitions/name"},
     "clientCASecret": {"$ref": "#/definitions/name"},
