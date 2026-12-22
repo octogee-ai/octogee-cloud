@@ -294,9 +294,29 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 	if err != nil {
 		return nil, err
 	}
+	coach := "octogee-" + s.slug + "-coach"
+	isProject := func(row agentRow) bool {
+		return row.Kind == "agent" && row.AgentID != coach && row.AgentID != fallbackAgent
+	}
+	reconcile := a != nil && a.State == "serving" && u.Gateway != nil && u.Gateway.GatewayID == b.GatewayID && ownerUnfenced(u.Fences)
+	var projects map[string]*platformstate.WorkspaceProject
+	if (shared && slices.ContainsFunc(rows, isProject)) || (reconcile && slices.ContainsFunc(owned, isProject)) {
+		projects, err = s.projectAgents(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for _, row := range rows {
 		key := anchorKey(row)
 		prior, known := existing[key]
+		// Shared mounts report the desired snapshot. Builder checkpoints report
+		// the on-disk roster, which may include a project awaiting detachment.
+		if shared && isProject(row) {
+			project := projects[row.AgentID]
+			if project == nil || (!known && project.PendingDeletion != nil && *project.PendingDeletion) {
+				return nil, errAnchorConflict
+			}
+		}
 		if known && (prior.StoreID != row.StoreID || prior.Schema != row.Schema) || !known && shared && a.State != "serving" {
 			return nil, errAnchorConflict
 		}
@@ -308,13 +328,11 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 			}
 		}
 	}
-	if a != nil && a.State == "serving" && u.Gateway != nil && u.Gateway.GatewayID == b.GatewayID && ownerUnfenced(u.Fences) {
-		archived, err := s.archivedProjectAnchors(ctx, tx)
-		if err != nil {
-			return nil, err
-		}
+	if reconcile {
+		// A missing token or failed activation can temporarily omit a project from
+		// the runtime roster. The owner's project record still holds its store.
 		for _, row := range owned {
-			if row.Kind == "agent" && !configured[row.AgentID] && !archived[row.AgentID] {
+			if row.Kind == "agent" && row.AgentID != coach && !configured[row.AgentID] && projects[row.AgentID] == nil {
 				if err := tx.deleteAnchor(ctx, s.uid, anchorKey(row)); err != nil {
 					return nil, err
 				}
@@ -386,17 +404,30 @@ func handleAgentAnchors(w http.ResponseWriter, r *http.Request, d FleetDeps, rep
 	}
 }
 
-// Use the same definition for admission during transfer and retention
-// during later roster reconciliation.
-func (s *anchorSession) archivedProjectAnchors(ctx context.Context, tx anchorStore) (map[string]bool, error) {
+func (s *anchorSession) projectAgents(ctx context.Context, tx anchorStore) (map[string]*platformstate.WorkspaceProject, error) {
 	projects, err := tx.ListWorkspaceProjects(ctx, s.slug)
 	if err != nil {
 		return nil, err
 	}
+	owned := make(map[string]*platformstate.WorkspaceProject, len(projects))
+	for i := range projects {
+		project := &projects[i]
+		if project.OwnerUID == s.uid && project.Agent != nil {
+			owned["octogee-"+s.slug+"-proj-"+project.ProjectSlug+"-coach"] = project
+		}
+	}
+	return owned, nil
+}
+
+func (s *anchorSession) archivedProjectAnchors(ctx context.Context, tx anchorStore) (map[string]bool, error) {
+	projects, err := s.projectAgents(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
 	archived := map[string]bool{}
-	for _, project := range projects {
-		if project.OwnerUID == s.uid && project.Agent != nil && (str(project.Status) == "archived" || str(project.CommercialLifecycleStatus) == "archived") {
-			archived["octogee-"+s.slug+"-proj-"+project.ProjectSlug+"-coach"] = true
+	for id, project := range projects {
+		if str(project.Status) == "archived" || str(project.CommercialLifecycleStatus) == "archived" {
+			archived[id] = true
 		}
 	}
 	return archived, nil

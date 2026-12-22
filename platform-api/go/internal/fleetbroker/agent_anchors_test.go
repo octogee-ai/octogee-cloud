@@ -196,3 +196,110 @@ func TestFreshAgentAnchors(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectAnchorCustodyAcrossRosterRefresh(t *testing.T) {
+	for _, class := range []string{"shared", "isolated"} {
+		t.Run(class, func(t *testing.T) {
+			store, bound := snapshotFixture()
+			f := &anchorFixture{recoveryFixture: &recoveryFixture{mockFleetStore: store}}
+			if class == "isolated" {
+				f, bound = isolatedAnchorFixture()
+			}
+			project := &f.projects["alice"][0]
+			project.OwnerUID, project.Agent = "u1", recoveryObject{"status": "provisioning"}
+			coach := testAnchor("1", "coach")
+			app := testAnchor("2", "project")
+			app["agentId"] = "octogee-alice-proj-app1-coach"
+			report := func(code int, rows ...recoveryObject) {
+				t.Helper()
+				var ids []any
+				for _, row := range rows {
+					ids = append(ids, row["agentId"])
+				}
+				anchorCall(t, f, bound, recoveryObject{"uid": "u1", "assignmentEpoch": 2, "assignmentState": "serving", "configuredAgentIds": ids, "anchors": rows}, code)
+			}
+			read := func(want ...recoveryObject) {
+				t.Helper()
+				got := anchorCall(t, f, bound, recoveryObject{"uid": "u1"}, 200)
+				if !sameRecoveryValue(got["anchors"], want) {
+					t.Fatalf("read anchors %v, want %v", got["anchors"], want)
+				}
+			}
+			report(204, coach, app)
+			report(204, app)
+			read(coach, app)
+			project.Agent["status"] = "error"
+			report(204, coach)
+			read(coach, app)
+			project.Agent["status"] = "ready"
+			changed := maps.Clone(app)
+			changed["schema"] = "replacement"
+			report(409, coach, changed)
+			archived := "archived"
+			project.CommercialLifecycleStatus = &archived
+			report(204, coach)
+			read(coach, app)
+			f.projects["alice"] = nil
+			report(204, coach)
+			read(coach)
+			if class == "shared" {
+				report(409, coach, app)
+				report(204, coach)
+				read(coach)
+			}
+		})
+	}
+}
+
+func TestProjectAnchorReportRequiresOwnedProjectAgent(t *testing.T) {
+	deleting := true
+	for _, tc := range []struct {
+		name, owner string
+		agent       recoveryObject
+		pending     *bool
+	}{
+		{"deleted", "", nil, nil},
+		{"foreign owner", "u2", recoveryObject{}, nil},
+		{"no project coach", "u1", nil, nil},
+		{"pending deletion", "u1", recoveryObject{}, &deleting},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, bound := snapshotFixture()
+			f := &anchorFixture{recoveryFixture: &recoveryFixture{mockFleetStore: store}}
+			if tc.owner == "" {
+				f.projects["alice"] = nil
+			} else {
+				project := &f.projects["alice"][0]
+				project.OwnerUID, project.Agent, project.PendingDeletion = tc.owner, tc.agent, tc.pending
+			}
+			coach, app := testAnchor("1", "coach"), testAnchor("2", "project")
+			app["agentId"] = "octogee-alice-proj-app1-coach"
+			anchorCall(t, f, bound, recoveryObject{"uid": "u1", "assignmentEpoch": 2, "assignmentState": "serving",
+				"configuredAgentIds": []any{coach["agentId"], app["agentId"]}, "anchors": []any{coach, app}}, 409)
+			got := anchorCall(t, f, bound, recoveryObject{"uid": "u1"}, 200)
+			if len(got["anchors"].([]any)) != 0 {
+				t.Fatalf("partial report persisted: %v", got)
+			}
+		})
+	}
+}
+
+func TestIsolatedAnchorReportKeepsServiceStoresSeparateFromProjects(t *testing.T) {
+	f, bound := isolatedAnchorFixture()
+	f.projects["alice"] = nil
+	coach, router := testAnchor("1", "coach"), testAnchor("2", "router")
+	router["agentId"] = "octogee-unmatched-route"
+	state, board := testAnchor("3", "state"), testAnchor("4", "workboard")
+	delete(state, "agentId")
+	delete(board, "agentId")
+	board["family"] = "workboard"
+	anchorCall(t, f, bound, recoveryObject{
+		"uid": "u1", "assignmentEpoch": 2, "assignmentState": "serving",
+		"configuredAgentIds": []any{coach["agentId"], router["agentId"]},
+		"anchors":            []any{coach, router}, "state": state, "auxiliary": []any{board},
+	}, 204)
+	got := anchorCall(t, f, bound, recoveryObject{"uid": "u1"}, 200)
+	if !sameRecoveryValue(got["anchors"], []any{coach, router}) || !sameRecoveryValue(got["state"], state) || !sameRecoveryValue(got["auxiliary"], []any{board}) {
+		t.Fatalf("missing service stores: %v", got)
+	}
+}
