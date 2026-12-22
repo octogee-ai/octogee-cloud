@@ -41,7 +41,10 @@ chmod 00700 "$state"
 export OPENCLAW_NO_AUTO_UPDATE=1
 if [ -n "$(ls -A "$state/node-runtime" 2>/dev/null)" ]; then
   echo "desktop-node: removing a saved OpenClaw runtime so the image's version runs"
-  rm -rf -- "$state/node-runtime"
+  find "$state/node-runtime" -mindepth 1 -delete || true
+  if [ -n "$(ls -A "$state/node-runtime" 2>/dev/null)" ]; then
+    echo "desktop-node: could not remove the saved OpenClaw runtime in $state/node-runtime; the node may start it instead of the image's version" >&2
+  fi
 fi
 node --input-type=module - "$state/openclaw.json" <<'JS'
 import fs from "node:fs";

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -8,7 +8,7 @@ import { afterEach, expect, it } from "vitest";
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach((root) => rmSync(root, { recursive: true, force: true })));
 
-type LaunchOptions = { keyboard?: boolean; bus?: boolean; busFailures?: number; existing?: object; identityFails?: boolean; doctorFails?: boolean; stopNode?: boolean; savedRuntime?: "present" | "masked"; env?: Record<string, string> };
+type LaunchOptions = { keyboard?: boolean; bus?: boolean; busFailures?: number; existing?: object; identityFails?: boolean; doctorFails?: boolean; stopNode?: boolean; savedRuntime?: "present" | "masked" | "undeletable"; env?: Record<string, string> };
 
 function launch({ keyboard = true, bus = true, busFailures = 0, existing, identityFails = false, doctorFails = false, stopNode = false, savedRuntime, env = {} }: LaunchOptions = {}) {
   const root = mkdtempSync(join(tmpdir(), "desktop-node-"));
@@ -24,12 +24,13 @@ function launch({ keyboard = true, bus = true, busFailures = 0, existing, identi
   }
   const savedRuntimes = join(root, ".openclaw/node-runtime");
   if (savedRuntime) mkdirSync(savedRuntimes, { recursive: true });
-  if (savedRuntime === "present") {
+  if (savedRuntime === "present" || savedRuntime === "undeletable") {
     mkdirSync(join(savedRuntimes, "releases/9999.1.1/lib"), { recursive: true });
     symlinkSync(join(savedRuntimes, "releases/9999.1.1"), join(savedRuntimes, "current"));
+    if (savedRuntime === "undeletable") chmodSync(savedRuntimes, 0o555);
   }
   writeFileSync(join(runtime, "wayland-1"), "");
-  for (const name of ["mkdir", "chmod", "ls", "grep", "head", "cat", "rm", "stat"]) {
+  for (const name of ["mkdir", "chmod", "ls", "grep", "head", "cat", "rm", "stat", "find"]) {
     const executable = spawnSync("/bin/sh", ["-c", `command -v ${name}`], { encoding: "utf8" });
     if (executable.status !== 0) throw new Error(`Missing test dependency: ${name}`);
     symlinkSync(executable.stdout.trim(), join(bin, name));
@@ -76,6 +77,7 @@ if [ "$remaining" -gt 0 ]; then echo $((remaining - 1)) > "${root}/bus-failures"
     encoding: "utf8", timeout: 15_000,
     env: { PATH: bin, HOME: root, XDG_RUNTIME_DIR: runtime, OCTOGEE_DESKTOP_NODE_NAME: "test-desktop", OCTOGEE_DESKTOP_NODE_IDENTITY_PATH: identityPath, OPENCLAW_GATEWAY_PASSWORD: "fixture", ...env },
   });
+  if (savedRuntime === "undeletable") chmodSync(savedRuntimes, 0o755);
   const configPath = join(root, ".openclaw/openclaw.json");
   const busCallsPath = join(root, "bus-calls");
   return {
@@ -88,7 +90,7 @@ if [ "$remaining" -gt 0 ]; then echo $((remaining - 1)) > "${root}/bus-failures"
     capturedIdentity: existsSync(capturedPath) ? JSON.parse(readFileSync(capturedPath, "utf8")) : null,
     identityRemains: existsSync(identityPath),
     nodeStopped: existsSync(stoppedPath),
-    savedRuntimeRemains: existsSync(savedRuntimes),
+    savedRuntimeEntries: existsSync(savedRuntimes) ? readdirSync(savedRuntimes) : null,
   };
 }
 
@@ -185,11 +187,19 @@ it("runs the image's OpenClaw instead of a runtime an earlier auto-update saved"
   expect(result.stdout).toContain("node run --host 127.0.0.1");
   expect(result.stdout).toContain("updates-disabled=1 saved-runtime=absent");
   expect(result.stdout).not.toContain("saved-runtime=present");
-  expect(result.savedRuntimeRemains).toBe(false);
+  expect(result.savedRuntimeEntries).toEqual([]);
 });
 
 it("leaves an empty runtime directory in place so a mount there cannot stop startup", () => {
   const result = launch({ savedRuntime: "masked" });
   expect(result.status).toBe(0);
-  expect(result.savedRuntimeRemains).toBe(true);
+  expect(result.savedRuntimeEntries).toEqual([]);
+});
+
+it.skipIf(process.getuid?.() === 0)("reports a saved runtime it cannot remove and still starts the node", () => {
+  const result = launch({ savedRuntime: "undeletable" });
+  expect(result.status).toBe(0);
+  expect(result.savedRuntimeEntries).toContain("current");
+  expect(result.stderr).toContain("desktop-node: could not remove the saved OpenClaw runtime");
+  expect(result.stdout).toContain("node run --host 127.0.0.1");
 });
