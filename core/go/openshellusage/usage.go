@@ -197,7 +197,7 @@ type projection struct {
 	active []interval
 }
 
-func (r *projection) collect(k attempt, p evidence, clockConflict, gap bool, uncertain map[string]bool) {
+func (r *projection) collect(k attempt, p evidence, clockConflict, gap bool, pending Quarantine) {
 	if clockConflict || !p.confirmed() {
 		// An unmatched start can affect every subsequent window. The
 		// converse holds for an unmatched stop. Contradictory clocks and
@@ -212,9 +212,10 @@ func (r *projection) collect(k attempt, p evidence, clockConflict, gap bool, unc
 	if period.start >= period.end {
 		return
 	}
-	// A missing sequence holds the boot pending, a late stop only its
-	// own attempt. Both still have trustworthy interval bounds.
-	if gap || (len(uncertain) > 0 && uncertain[p.stop.Key()]) {
+	// A missing sequence holds the boot pending. A late endpoint only
+	// disqualifies its own attempt within the known interval.
+	if gap || (len(pending.Starts) > 0 && pending.Starts[p.start.Key()]) ||
+		(len(pending.Stops) > 0 && pending.Stops[p.stop.Key()]) {
 		r.Pending++
 		return
 	}
@@ -236,11 +237,12 @@ func (r *projection) collect(k attempt, p evidence, clockConflict, gap bool, unc
 type Source struct{ WorkerID, BootID string }
 
 // Quarantine distinguishes disputed Sources with untrusted timestamps
-// from sequence Gaps with intact clocks. Stops are indexed by Event.Key
+// from sequence Gaps with intact clocks. Starts and Stops are indexed by Event.Key
 // within the report scope.
 type Quarantine struct {
 	Sources map[Source]bool
 	Gaps    map[Source]bool
+	Starts  map[string]bool
 	Stops   map[string]bool
 }
 
@@ -284,7 +286,7 @@ func ProjectWithQuarantine(events []Event, q Query, pending Quarantine) (Report,
 		source := Source{rows[0].WorkerID, rows[0].BootID}
 		blocked, gap := pending.Sources[source], pending.Gaps[source]
 		for k, p := range pairs {
-			r.collect(k, p, clockConflict || blocked, gap, pending.Stops)
+			r.collect(k, p, clockConflict || blocked, gap, pending)
 		}
 		rows = rows[end:]
 	}

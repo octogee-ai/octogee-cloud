@@ -86,9 +86,19 @@ func (s *Service) claim(ctx context.Context, limit int, cleanupFirst bool) ([]qu
 func (s *Service) returnClaim(work context.Context, claim queueClaim) {
 	ctx, cancel := context.WithTimeout(work, queueTimeout)
 	defer cancel()
-	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET retry_after='-infinity'
+	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		// If COMMIT is still in flight, the previous row version won't
+		// match the claim. Lock by ID first, then check ownership in a
+		// fresh snapshot after that transaction commits or rolls back.
+		if _, err := tx.Exec(ctx, "SELECT id FROM openshell_test.placements WHERE id=$1 FOR UPDATE", claim.id); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE openshell_test.placements SET retry_after='-infinity'
  WHERE id=$1 AND retry_after=$2 AND xmin=$3 AND removed_at IS NULL
- AND body->>'phase' IN ('reserved','fenced')`, claim.id, claim.retryAfter, claim.version); err != nil {
+ AND body->>'phase' IN ('reserved','fenced')`, claim.id, claim.retryAfter, claim.version)
+		return err
+	})
+	if err != nil {
 		slog.Warn("OpenShell queue claim release unavailable")
 	}
 }

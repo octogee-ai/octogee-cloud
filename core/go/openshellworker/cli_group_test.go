@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -15,39 +16,77 @@ import (
 )
 
 func TestCancelTerminatesProvider(t *testing.T) {
-	cancelBlockedProvider(t, "")
+	cancelBlockedProvider(t, nil)
 }
 
-func cancelBlockedProvider(t *testing.T, beforeReady string) {
+// Run the package's compiled test binary inside the actual provider sandbox.
+// Verify the platform restrictions before announcing an in-flight mutation.
+func blockedProvider(t *testing.T, dir string) string {
 	t.Helper()
-	c := processClient(t)
-	dir := c.config.ClientTLSDir
-	c.config.Binary = filepath.Join(dir, "helper.sh")
 	fifo := filepath.Join(dir, "hold")
 	if err := unix.Mkfifo(fifo, 0600); err != nil {
 		t.Fatal(err)
 	}
-	// If cancellation leaks the provider, release it to perform a late
-	// mutation rather than leaving the test's child blocked indefinitely.
 	t.Cleanup(func() { releaseProvider(fifo) })
-	script := `#!/bin/sh
-set -eu
-cd "$XDG_CONFIG_HOME"
-exec 3<>hold
-` + beforeReady + `
-echo ready > started
-read -r finish <&3
-echo late > mutation
-`
-	if err := os.WriteFile(c.config.Binary, []byte(script), 0700); err != nil {
+	bin, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink(bin, filepath.Join(dir, "probe")); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+cd "$XDG_CONFIG_HOME" || exit 1
+exec ./probe -test.run=^TestControllerCrashTerminatesCLI$ blocked-provider
+`
+	if err := os.WriteFile(filepath.Join(dir, "provider"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	return fifo
+}
+
+func runBlockedProvider(t *testing.T) {
+	info, err := os.Lstat("hold")
+	if err != nil || info.Mode()&os.ModeNamedPipe == 0 || os.Getenv("XDG_CONFIG_HOME") == "" {
+		t.Fatal("missing private provider fixture")
+	}
+	checkProviderRestrictions(t)
+	reader, err := os.OpenFile("hold", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if err := os.WriteFile("ready", []byte(strconv.Itoa(os.Getppid())), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var token [1]byte
+	if _, err := reader.Read(token[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("mutation", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func cancelBlockedProvider(t *testing.T, beforeCancel func(int)) {
+	t.Helper()
+	c := processClient(t)
+	dir := c.config.ClientTLSDir
+	c.config.Binary = filepath.Join(dir, "provider")
+	fifo := blockedProvider(t, dir)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { _, err := c.command(ctx, "workspace", "list"); done <- err }()
 	for {
-		if _, err := os.Stat(filepath.Join(dir, "started")); err == nil {
+		if ready, err := os.ReadFile(filepath.Join(dir, "ready")); err == nil && len(ready) != 0 {
+			pid, err := strconv.Atoi(string(ready))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if beforeCancel != nil {
+				beforeCancel(pid)
+			}
 			break
 		}
 		select {
@@ -59,8 +98,13 @@ echo late > mutation
 		}
 	}
 	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected cancellation, got %v", err)
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancellation, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("provider stdout blocked cancellation")
 	}
 	assertProviderStopped(t, fifo)
 	if _, err := os.Stat(filepath.Join(dir, "mutation")); !os.IsNotExist(err) {
@@ -159,6 +203,10 @@ while not os.path.exists("ready"):
 // A provider whose controller dies must lose the ability to issue late
 // requests. The FIFO reader disappears on process death, even for zombies.
 func TestControllerCrashTerminatesCLI(t *testing.T) {
+	if len(os.Args) == 3 && os.Args[2] == "blocked-provider" {
+		runBlockedProvider(t)
+		return
+	}
 	const dirKey = "TEST_OPENSHELL_CRASH_DIR"
 	if dir := os.Getenv(dirKey); dir != "" {
 		c := processClient(t)
@@ -168,19 +216,7 @@ func TestControllerCrashTerminatesCLI(t *testing.T) {
 		return
 	}
 	dir := t.TempDir()
-	fifo := filepath.Join(dir, "hold")
-	if err := unix.Mkfifo(fifo, 0600); err != nil {
-		t.Fatal(err)
-	}
-	script := `#!/bin/sh
-cd "$XDG_CONFIG_HOME" || exit 1
-exec 3<>hold
-echo started > ready
-read -r finish <&3
-`
-	if err := os.WriteFile(filepath.Join(dir, "provider"), []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	fifo := blockedProvider(t, dir)
 	bin, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

@@ -17,7 +17,13 @@ func qualificationProfile(args []string) string {
 	if len(args) < 5 || args[0] != "--gateway" || args[1] != "openshell" || args[2] != "--gateway-endpoint" {
 		return ""
 	}
-	const profile = `(version 1) (allow default) (deny process-fork) (deny network-outbound)`
+	// Cancellation owns this group. The provider cannot leave it or
+	// suspend the independent watcher for controller death.
+	const profile = `(version 1) (allow default)
+(deny process-fork)
+(deny signal)
+(deny syscall-unix (syscall-number SYS_setsid) (syscall-number SYS_setpgid) (syscall-number SYS_kill))
+(deny network-outbound)`
 	switch args[3] {
 	case "https://127.0.0.1:36547":
 		return profile + ` (allow network-outbound (remote tcp "localhost:36547"))`
@@ -78,6 +84,8 @@ func runCLI(ctx context.Context, cmd *exec.Cmd) error {
 	stopped := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		killGroup()
+		// Bound the copy even if an inherited output descriptor remains open.
+		_ = stdout.Close()
 		close(stopped)
 	})
 	_, copyErr := io.Copy(out, stdout)

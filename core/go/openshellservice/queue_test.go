@@ -157,6 +157,38 @@ CREATE TRIGGER break_claim BEFORE UPDATE ON openshell_test.placements
 	}
 }
 
+func TestQueueReturnClaimWhileCommitPending(t *testing.T) {
+	s := queued(t, 1, 0)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	var claim queueClaim
+	err = tx.QueryRow(ctx, `UPDATE openshell_test.placements SET retry_after=now()+interval '1 minute'
+ WHERE id='p0' RETURNING id,retry_after,xmin`).Scan(&claim.id, &claim.retryAfter, &claim.version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the controller losing the commit acknowledgment. The
+	// queue has the scanned token while the transaction is still open.
+	done := make(chan struct{})
+	go func() {
+		s.returnClaim(ctx, claim)
+		close(done)
+	}()
+	waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if claims, err := s.due(ctx, 1); err != nil || len(claims) != 1 || claims[0].id != claim.id {
+		t.Fatal("committed claim remained unavailable", claims, err)
+	}
+}
+
 func TestQueueOldRetryPrecedesFreshReservation(t *testing.T) {
 	s := queued(t, 0, 3)
 	ctx := t.Context()

@@ -72,6 +72,13 @@ func denyChildren() error {
 		{Code: load, K: 0}, // seccomp_data.nr
 		{Code: unix.BPF_JMP | unix.BPF_JGE | unix.BPF_K, K: 0x40000000, Jf: 1}, // disallow x32
 		{Code: ret, K: unix.SECCOMP_RET_KILL_PROCESS},
+		// The filtered thread and its descendants must not change the
+		// parent-death signal installed at launch. Other prctl calls pass.
+		{Code: eq, K: unix.SYS_PRCTL, Jf: 3},
+		{Code: load, K: 16}, // low word of args[0] on both little-endian targets
+		{Code: eq, K: unix.PR_SET_PDEATHSIG, Jf: 1},
+		{Code: ret, K: unix.SECCOMP_RET_ERRNO | uint32(unix.EPERM)},
+		{Code: load, K: 0}, // restore syscall number
 		{Code: eq, K: unix.SYS_CLONE3, Jf: 1},
 		{Code: ret, K: unix.SECCOMP_RET_ERRNO | uint32(unix.ENOSYS)},
 	}

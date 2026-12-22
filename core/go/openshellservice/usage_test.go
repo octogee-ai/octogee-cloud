@@ -71,6 +71,88 @@ func TestUsageActivePlacementWithoutFence(t *testing.T) {
 	}
 }
 
+func TestUsageCutoffTruncatesFractionBeforeComparison(t *testing.T) {
+	s, q, events := journal(t)
+	ctx := t.Context()
+	if err := s.Collect(ctx, "node", events); err != nil {
+		t.Fatal(err)
+	}
+	st, err := s.Inspect(ctx, "lease")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// PostgreSQL rounds the native timestamp to the next millisecond.
+	// The journal uses Go UnixMilli, which truncates it instead.
+	cutoff := time.UnixMilli(events[1].UnixMS - 1).UTC().Add(999900 * time.Nanosecond)
+	for _, field := range []string{"fence", "expiry"} {
+		p := st.Placement
+		if field == "fence" {
+			p.FencedAt = cutoff
+		} else {
+			p.ExpiresAt = cutoff
+		}
+		if _, err := s.db.Exec(ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id='lease'", p); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.BuilderMS != 0 || r.SessionMS != 0 {
+			t.Errorf("%s: %+v %v", field, r, err)
+		}
+	}
+}
+
+func TestUsageLateStartsKeepSharedBootContiguous(t *testing.T) {
+	for _, field := range []string{"fence", "expiry"} {
+		t.Run(field, func(t *testing.T) {
+			s, q, base := journal(t)
+			ctx := t.Context()
+			st, err := s.Inspect(ctx, "lease")
+			if err != nil {
+				t.Fatal(err)
+			}
+			other := st.Placement
+			other.PlacementID, other.TenantID, other.BuilderID = "second", "another", "another-builder"
+			if _, err := s.db.Exec(ctx, "INSERT INTO openshell_test.placements(id,body) VALUES($1,$2)", other.PlacementID, other); err != nil {
+				t.Fatal(err)
+			}
+			p := st.Placement
+			cutoff := time.UnixMilli(q.FromMS + 3).UTC()
+			if field == "fence" {
+				p.FencedAt = cutoff
+			} else {
+				p.ExpiresAt = cutoff
+			}
+			if _, err := s.db.Exec(ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id='lease'", p); err != nil {
+				t.Fatal(err)
+			}
+			rows := observedSessions(q, base, 5)
+			// Keep one valid attempt, then starts on and beyond the boundary.
+			rows[2].Kind, rows[3].Kind = usage.WorkloadStart, usage.WorkloadStop
+			rows[4].Kind, rows[5].Kind = usage.AllocationStart, usage.AllocationStop
+			for i := 2; i < 6; i++ {
+				rows[i].SessionID = ""
+				if i >= 4 {
+					rows[i].WorkloadID = ""
+				}
+			}
+			for i := 8; i < 10; i++ {
+				rows[i].TenantID, rows[i].BuilderID, rows[i].PlacementID = other.TenantID, other.BuilderID, other.PlacementID
+			}
+			for range 2 {
+				if err := s.Collect(ctx, "node", rows); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if r, err := s.Report(ctx, q); err != nil || r.Pending != 3 || r.SessionMS != 1 || r.BuilderMS != 1 || r.RunningMS != 0 || r.AllocatedMS != 0 {
+				t.Fatal(r, err)
+			}
+			q.TenantID, q.BuilderID = other.TenantID, other.BuilderID
+			if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.SessionMS != 1 || r.BuilderMS != 1 {
+				t.Fatal(r, err)
+			}
+		})
+	}
+}
+
 func TestUsageOutOfOrderGapAndConcurrentReplay(t *testing.T) {
 	s, q, events := journal(t)
 	ctx := t.Context()
@@ -116,7 +198,7 @@ func TestUsageInvalidBindingsRollbackEntireBatch(t *testing.T) {
 	for _, change := range []func(*usage.Event){
 		func(e *usage.Event) { e.TenantID = "another" }, func(e *usage.Event) { e.BuilderID = "other" }, func(e *usage.Event) { e.WorkerID = "another" }, func(e *usage.Event) { e.Epoch++ },
 		func(e *usage.Event) { e.PlacementID = "missing" }, func(e *usage.Event) { e.UnixMS = q.FromMS - 1 },
-		func(e *usage.Event) { e.UnixMS = q.ToMS; e.Kind = usage.SessionStart }, func(e *usage.Event) { e.UnixMS = time.Now().Add(time.Hour).UnixMilli() },
+		func(e *usage.Event) { e.BuilderID = "unauthorized"; e.Kind = usage.SessionStart; e.UnixMS = q.ToMS }, func(e *usage.Event) { e.UnixMS = time.Now().Add(time.Hour).UnixMilli() },
 	} {
 		bad := events[1]
 		change(&bad)
@@ -311,13 +393,13 @@ func TestUsageRejectsResourceFactsOutsidePlacementEvidence(t *testing.T) {
 	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{receipt}',$1::jsonb)`, receipt); err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []string{usage.AllocationStop, usage.WorkloadStop, usage.SessionStop} {
+	for _, kind := range []string{usage.AllocationStart, usage.AllocationStop, usage.WorkloadStart, usage.WorkloadStop, usage.SessionStart, usage.SessionStop} {
 		e := base[1]
 		e.Kind, e.UnixMS, e.MonotonicMS = kind, q.ToMS+501, 80501
-		if kind != usage.SessionStop {
+		if kind != usage.SessionStop && kind != usage.SessionStart {
 			e.SessionID = ""
 		}
-		if kind == usage.AllocationStop {
+		if kind == usage.AllocationStop || kind == usage.AllocationStart {
 			e.WorkloadID = ""
 		}
 		if err := s.Collect(ctx, "node", []usage.Event{e}); !errors.Is(err, pool.ErrStale) {
@@ -409,11 +491,12 @@ func TestUsageSameMillisecondFenceReplay(t *testing.T) {
 	ctx := t.Context()
 	e := events[0]
 	e.UnixMS = q.ToMS - 1
+	e.Kind, e.SessionID = usage.WorkloadStart, ""
 	if err := s.Collect(ctx, "node", []usage.Event{e}); err != nil {
 		t.Fatal(err)
 	}
 	// A prior start and the later fence can have indistinguishable
-	// millisecond timestamps. Only the already committed fact can replay.
+	// millisecond timestamps. Only the already committed start can count.
 	fence := time.UnixMilli(e.UnixMS).UTC().Add(900 * time.Microsecond)
 	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{fencedAt}',to_jsonb($1::timestamptz))`, fence); err != nil {
 		t.Fatal(err)
@@ -421,9 +504,20 @@ func TestUsageSameMillisecondFenceReplay(t *testing.T) {
 	if err := s.Collect(ctx, "node", []usage.Event{e}); err != nil {
 		t.Fatal("committed fact refused", err)
 	}
-	e.Sequence++
-	if err := s.Collect(ctx, "node", []usage.Event{e}); !errors.Is(err, pool.ErrStale) {
-		t.Fatal("new fact at fence accepted", err)
+	late := e
+	late.Sequence, late.AttemptID = 2, "late"
+	stop := e
+	stop.Sequence, stop.Kind = 3, usage.WorkloadStop
+	stop.UnixMS += 2
+	stop.MonotonicMS += 2
+	lateStop := stop
+	lateStop.Sequence, lateStop.AttemptID = 4, late.AttemptID
+	if err := s.Collect(ctx, "node", []usage.Event{late, stop, lateStop}); err != nil {
+		t.Fatal(err)
+	}
+	q.ToMS += 2
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.RunningMS != 2 {
+		t.Fatal("wrong start eligibility on replay", r, err)
 	}
 }
 
@@ -453,8 +547,8 @@ func TestUsageSameMillisecondFenceDisputedReplay(t *testing.T) {
 	}
 	changed := additional
 	changed.SessionID = "changed"
-	if err := s.Collect(ctx, "node", []usage.Event{initial, changed}); !errors.Is(err, pool.ErrStale) {
-		t.Fatal("accepted new start", err)
+	if err := s.Collect(ctx, "node", []usage.Event{initial, changed}); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("lost sequence conflict", err)
 	}
 }
 

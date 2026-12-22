@@ -22,7 +22,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -61,21 +60,14 @@ func (c config) server(roots *x509.CertPool, h http.Handler) (*http.Server, erro
 		c.Environment != "test" || roots == nil || h == nil {
 		return nil, errors.New("TEST requires a private or loopback listener, client trust and handler")
 	}
-	var connections atomic.Int32
+	security := &tls.Config{MinVersion: tls.VersionTLS13, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, SessionTicketsDisabled: true}
+	limits := newConnectionLimits(c.Clients)
+	security.GetConfigForClient = limits.forClient(security)
 	return &http.Server{
 		Addr: c.Listen, Handler: h,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 75 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
-		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, SessionTicketsDisabled: true},
-		ConnState: func(conn net.Conn, state http.ConnState) {
-			switch state {
-			case http.StateNew:
-				if connections.Add(1) > 48 {
-					_ = conn.Close()
-				}
-			case http.StateClosed, http.StateHijacked:
-				connections.Add(-1)
-			}
-		},
+		TLSConfig: security,
+		ConnState: limits.state,
 	}, nil
 }
 

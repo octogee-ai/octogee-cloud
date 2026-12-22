@@ -1,10 +1,11 @@
 package openshellworker
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestDarwinQualificationRoutesOnly(t *testing.T) {
@@ -30,8 +31,37 @@ func TestDarwinQualificationRoutesOnly(t *testing.T) {
 	}
 }
 
-// A suspended supervisor cannot react to EOF on the liveness pipe.
+// Both the cancellation and controller-crash tests block in the sandbox
+// with stdout open only after verifying that these operations were refused.
+func checkProviderRestrictions(t *testing.T) {
+	if _, err := unix.Setsid(); err != unix.EPERM {
+		t.Fatalf("session change was not denied: %v", err)
+	}
+	if err := unix.Setpgid(0, 0); err != unix.EPERM {
+		t.Fatalf("group change was not denied: %v", err)
+	}
+	parent := os.Getppid()
+	if parent <= 1 {
+		t.Fatal("missing supervisor")
+	}
+	if err := unix.Kill(parent, unix.SIGSTOP); err != unix.EPERM {
+		if err == nil {
+			_ = unix.Kill(parent, unix.SIGCONT)
+		}
+		t.Fatalf("supervisor suspension was not denied: %v", err)
+	}
+}
+
+// Simulate a stalled supervisor from the controller side. The sandboxed
+// provider itself must have no permission to suspend other processes.
 func TestCancelSuspendedSupervisorTerminatesProvider(t *testing.T) {
-	cancelBlockedProvider(t, fmt.Sprintf(`[ "$PPID" -gt 1 ] && [ "$PPID" != "%d" ] || exit 1
-kill -STOP "$PPID"`, os.Getpid()))
+	cancelBlockedProvider(t, func(pid int) {
+		proc, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+		if err != nil || int(proc.Eproc.Ppid) != os.Getpid() || int(proc.Eproc.Pgid) != pid {
+			t.Fatal("expected our private supervisor", err)
+		}
+		if err := unix.Kill(pid, unix.SIGSTOP); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
