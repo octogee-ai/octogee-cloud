@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
@@ -95,6 +96,25 @@ func (r *rebuildRun) sharedAgents(ctx context.Context, tx *platformstate.Store) 
 	}
 	return adminapi.SharedRebuildRoster(r.u, rows)
 }
+
+// withDeparted adds the deleted projects' agents saved at the checkpoint.
+func (r *rebuildRun) withDeparted(roster []string) ([]string, error) {
+	saved := r.op.SourceRuntimeRecovery["departedAgentIds"]
+	if saved == nil {
+		return roster, nil
+	}
+	departed, ok := savedAgentIDs(saved, r.slug)
+	if !ok {
+		return nil, errRebuildOwner
+	}
+	for _, id := range departed {
+		if slices.Contains(roster, id) {
+			return nil, fmt.Errorf("%w (deleted project agent %s is registered again)", errRebuildOwner, id)
+		}
+	}
+	return slices.Sorted(slices.Values(slices.Concat(roster, departed))), nil
+}
+
 func (r *rebuildRun) excludeShared(ctx context.Context) ([]string, error) {
 	var agents []string
 	if err := r.tx(ctx, func(tx *platformstate.Store) error {
@@ -107,17 +127,13 @@ func (r *rebuildRun) excludeShared(ctx context.Context) ([]string, error) {
 	if err := r.observeSource(ctx); err != nil {
 		return nil, err
 	}
-	unmount, held := r.d.surge.UnmountForErasure, agents
+	held, err := r.withDeparted(agents)
+	if err != nil {
+		return nil, err
+	}
+	unmount := r.d.surge.UnmountForErasure
 	if r.automatic {
 		unmount = r.d.surge.UnmountDurableSource
-		if saved := r.op.SourceRuntimeRecovery["departedAgentIds"]; saved != nil {
-			departed, ok := savedAgentIDs(saved, r.slug)
-			if !ok {
-				return nil, errRebuildOwner
-			}
-			held = slices.Concat(agents, departed)
-			slices.Sort(held)
-		}
 	}
 	if err := unmount(ctx, r.pod, r.from, r.mig, r.slug, held); err != nil {
 		return nil, err

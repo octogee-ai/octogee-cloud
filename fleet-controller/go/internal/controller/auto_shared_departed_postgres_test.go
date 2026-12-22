@@ -191,12 +191,70 @@ func TestPostgresSharedMoveAfterProjectDeletion(t *testing.T) {
 	}
 }
 
+// refused runs the move and expects it to stop for reason, leave the source
+// mounted and return it to service.
+func (p *sharedPairFake) refused(t *testing.T, f *autoSharedFixture, reason string) {
+	t.Helper()
+	source := slices.Clone(p.source)
+	if err := f.d.runOperation(t.Context(), f.mustOp(t)); err == nil || !strings.Contains(err.Error(), reason) {
+		t.Fatalf("got %v; want reason %q", err, reason)
+	}
+	if err := f.d.runOperation(t.Context(), f.mustOp(t)); err != nil {
+		t.Fatalf("source did not resume: %v", err)
+	}
+	if op := f.mustOp(t); op.Status != "failed" || op.SourceRuntimeRecovery["sharedSourceRollback"] != "complete" {
+		t.Fatalf("status=%s recovery=%v", op.Status, op.SourceRuntimeRecovery)
+	}
+	if len(p.unmounted) != 0 || !slices.Equal(p.source, source) || f.mustUser(t).Gateway.GatewayID != f.from {
+		t.Fatalf("source changed: unmounted=%v agents=%v", p.unmounted, p.source)
+	}
+}
+
+func TestPostgresSharedMoveRefusesRecreatedProject(t *testing.T) {
+	f := newAutoSharedFixture(t, "quiescing")
+	p := &sharedPairFake{source: []string{f.agent, goneCoach}, jobs: []any{}, scratch: []any{}}
+	p.attach(t, f)
+	for _, phase := range []string{"saved", "prepared"} {
+		if err := f.d.durableRebuildStep(t.Context(), f.mustOp(t)); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.mustOp(t).Output["phase"]; got != phase {
+			t.Fatalf("phase=%v; want %s", got, phase)
+		}
+	}
+	f.addProject(t, "gone")
+	p.refused(t, f, "deleted project agent "+goneCoach+" is registered again")
+}
+
+func TestPostgresSharedMoveCountsArchivedAgentsInUnmountLimit(t *testing.T) {
+	f := newAutoSharedFixture(t, "quiescing")
+	f.addProject(t, "archived")
+	project, err := f.db.Workspaces.GetProject(t.Context(), f.slug, "archived")
+	if err == nil {
+		err = f.db.Workspaces.PatchProject(t.Context(), f.slug, "archived", map[string]any{"status": "archived"}, project.Revision)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := []string{f.agent, goneCoach}
+	for i := range maxSharedAgents - 2 {
+		source = append(source, fmt.Sprintf("octogee-%s-proj-p%d-coach", f.slug, i))
+	}
+	if err := f.db.Users.AddAgents(t.Context(), f.uid, source[2:]); err != nil {
+		t.Fatal(err)
+	}
+	p := &sharedPairFake{source: source, jobs: []any{}, scratch: []any{}}
+	p.attach(t, f)
+	p.refused(t, f, "source gateway holds too many agents")
+}
+
 func TestPostgresSharedMoveRefusesUnexplainedAgents(t *testing.T) {
 	for name, tc := range map[string]struct {
 		projects, source []string
 		jobs             []any
 		retained         []string
 		dropStore        bool
+		omitJobs         bool
 		reason           string
 	}{
 		"deleted project still has a job": {
@@ -219,6 +277,20 @@ func TestPostgresSharedMoveRefusesUnexplainedAgents(t *testing.T) {
 			projects: []string{"gone"},
 			reason:   "source gateway does not hold registered agent " + goneCoach,
 		},
+		"agent has no project name": {
+			source: []string{"octogee-resil-proj-coach"},
+			reason: "source gateway holds unknown agent octogee-resil-proj-coach",
+		},
+		"job names no agent": {
+			source: []string{goneCoach},
+			jobs:   []any{map[string]any{"id": "job-1", "name": "weekly report"}},
+			reason: errRebuildApproval.Error(),
+		},
+		"export has no job list": {
+			source:   []string{goneCoach},
+			omitJobs: true,
+			reason:   errRebuildApproval.Error(),
+		},
 		"agent is not a project coach": {
 			source: []string{"octogee-resil-proj-gone-helper"},
 			reason: "source gateway holds unknown agent octogee-resil-proj-gone-helper",
@@ -236,24 +308,11 @@ func TestPostgresSharedMoveRefusesUnexplainedAgents(t *testing.T) {
 			}
 			source := append([]string{f.agent}, tc.source...)
 			p := &sharedPairFake{source: source, jobs: tc.jobs, scratch: []any{}, retained: tc.retained}
-			if p.jobs == nil {
+			if p.jobs == nil && !tc.omitJobs {
 				p.jobs = []any{}
 			}
 			p.attach(t, f)
-
-			err := f.d.runOperation(t.Context(), f.mustOp(t))
-			if !errors.Is(err, errRebuildAck) || !strings.Contains(err.Error(), "("+tc.reason+")") {
-				t.Fatalf("got %v; want reason %q", err, tc.reason)
-			}
-			if err := f.d.runOperation(t.Context(), f.mustOp(t)); err != nil {
-				t.Fatalf("source did not resume: %v", err)
-			}
-			if op := f.mustOp(t); op.Status != "failed" || op.SourceRuntimeRecovery["sharedSourceRollback"] != "complete" {
-				t.Fatalf("status=%s recovery=%v", op.Status, op.SourceRuntimeRecovery)
-			}
-			if len(p.unmounted) != 0 || !slices.Equal(p.source, source) || f.mustUser(t).Gateway.GatewayID != f.from {
-				t.Fatalf("source changed: unmounted=%v agents=%v", p.unmounted, p.source)
-			}
+			p.refused(t, f, tc.reason)
 		})
 	}
 }

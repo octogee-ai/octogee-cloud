@@ -148,6 +148,7 @@ func (r *rebuildRun) autoSourceReceipts(ctx context.Context, tx *platformstate.S
 	if err != nil {
 		return nil, err
 	}
+	registered := len(roster)
 	listed, _ := snap["agentIds"].([]any)
 	unregistered := make(map[string]bool, len(listed))
 	for _, v := range listed {
@@ -175,12 +176,13 @@ func (r *rebuildRun) autoSourceReceipts(ctx context.Context, tx *platformstate.S
 	if len(departed) == 0 {
 		return nil, nil
 	}
-	if len(roster)+len(departed) > maxSharedAgents {
+	if registered+len(departed) > maxSharedAgents {
 		return nil, rebuildAck("source gateway holds too many agents")
 	}
 	jobs, _ := snap["jobs"].([]any)
 	for _, id := range departed {
-		if !migration.AgentForSlug(id, r.slug) || !strings.HasSuffix(id, "-coach") {
+		project, coach := strings.CutSuffix(strings.TrimPrefix(id, "octogee-"+r.slug+"-proj-"), "-coach")
+		if !migration.AgentForSlug(id, r.slug) || !coach || project == "" {
 			return nil, rebuildAck("source gateway holds unknown agent " + id)
 		}
 		if existing[id] {

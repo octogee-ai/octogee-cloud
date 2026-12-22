@@ -483,6 +483,9 @@ func (r *rebuildRun) automaticExclusion(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if _, err := r.withDeparted(roster); err != nil {
+			return err
+		}
 		saved := maps.Clone(r.op.SourceRuntimeRecovery)
 		phase, key := "excluding", "sharedSourceExclusionStarted"
 		if r.phase == "excluding" {
