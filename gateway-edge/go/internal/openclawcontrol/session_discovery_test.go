@@ -55,7 +55,7 @@ func TestDashboardDiscoveryRefreshesOnlyAuthorizedNativeChannelMetadata(t *testi
 
 	const sid = "54135fa6-b48c-4919-a787-c116bc454adb"
 	getenv := func(k string) string {
-		return map[string]string{"OPENCLAW_CONTROL_IDENTITY": "per-user", "OPENCLAW_GATEWAY_TOKEN": "test-gateway", "MM_INTERNAL_URL": "https://chat.test"}[k]
+		return map[string]string{"OPENCLAW_CONTROL_IDENTITY": "per-user", "OPENCLAW_GATEWAY_TOKEN": "test-gateway", "MM_INTERNAL_URL": "http://mattermost.test.svc.cluster.local:8065"}[k]
 	}
 	client := &http.Client{Transport: brokerTransport(func(r *http.Request) (*http.Response, error) {
 		var body string
@@ -70,7 +70,7 @@ func TestDashboardDiscoveryRefreshesOnlyAuthorizedNativeChannelMetadata(t *testi
 			if b["channelId"] == dashboardNextChannel {
 				status = 403
 			}
-		case "GET https://chat.test/api/v4/channels/" + dashboardChannel:
+		case "GET http://mattermost.test.svc.cluster.local:8065/api/v4/channels/" + dashboardChannel:
 			if r.Header.Get("Authorization") != "Bearer test-only-token" {
 				t.Error("wrong channel credential")
 			}
@@ -186,7 +186,7 @@ func TestDashboardDiscoveryLeavesNativeLabelWhenMetadataUnavailable(t *testing.T
 				hdr := make(http.Header)
 				if r.Method == http.MethodGet {
 					gets++
-					if r.URL.Host != "chat.test" || gets != 1 {
+					if r.URL.Host != "mattermost.test.svc.cluster.local:8065" || gets != 1 {
 						t.Error("unexpected follow-on request")
 					}
 					body, status = tc.channel, tc.status
@@ -202,7 +202,7 @@ func TestDashboardDiscoveryLeavesNativeLabelWhenMetadataUnavailable(t *testing.T
 			})}
 			b := NewHTTPBroker("https://broker.test", client, t.TempDir()+"/no-token", func(k string) string {
 				if k == "MM_INTERNAL_URL" {
-					return "https://chat.test"
+					return "http://mattermost.test.svc.cluster.local:8065"
 				}
 				return ""
 			})
@@ -221,5 +221,20 @@ func TestDashboardDiscoveryLeavesNativeLabelWhenMetadataUnavailable(t *testing.T
 				t.Errorf("metadata requests = %d", gets)
 			}
 		})
+	}
+}
+
+func TestDashboardDiscoveryRequiresTheInternalMattermostOrigin(t *testing.T) {
+	for _, base := range []string{"https://chat.example.org", "http://mattermost.test.svc.cluster.local:8066", "http://mattermost.test.svc.cluster.local:8065/path"} {
+		b := NewHTTPBroker("https://broker.test", &http.Client{Transport: brokerTransport(func(r *http.Request) (*http.Response, error) {
+			t.Error("an unsupported origin triggered a grant")
+			return nil, context.Canceled
+		})}, t.TempDir()+"/no-token", func(k string) string {
+			if k == "MM_INTERNAL_URL" {
+				return base
+			}
+			return ""
+		})
+		b.refreshDashboardRows(t.Context(), Session{WorkspaceSlug: "alice"}, []dashboardChannelRow{{agent: "octogee-alice-coach", peer: "group", channel: dashboardChannel}})
 	}
 }
