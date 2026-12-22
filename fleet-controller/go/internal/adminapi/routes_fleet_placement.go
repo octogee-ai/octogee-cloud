@@ -492,17 +492,69 @@ func handleListParkedOperations(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
 			return
 		}
-		var parked []platformstate.OperationRecord
-		for _, op := range active {
-			if resumablePark(op) {
-				parked = append(parked, op)
-			}
-		}
+		now := deps.Now().UTC()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"operations":  viewOperations(parked),
-			"generatedAt": deps.Now().UTC().Format(time.RFC3339Nano),
+			"operations":  parkedOperationViews(active, now.UnixMilli()),
+			"generatedAt": now.Format(time.RFC3339Nano),
 		})
 	}
+}
+
+type queuedBehindView struct {
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	WaitingOn string `json:"waitingOn"`
+}
+
+type parkedOperationView struct {
+	OperationID   string             `json:"operationId"`
+	Kind          string             `json:"kind"`
+	UID           *string            `json:"uid"`
+	FromGatewayID *string            `json:"fromGatewayId"`
+	ToGatewayID   *string            `json:"toGatewayId"`
+	GatewayID     *string            `json:"gatewayId"`
+	Park          map[string]any     `json:"park"`
+	ParkedForMs   int64              `json:"parkedForMs"`
+	QueuedBehind  []queuedBehindView `json:"queuedBehind"`
+}
+
+func parkedOperationViews(active []platformstate.OperationRecord, nowMs int64) []parkedOperationView {
+	pending := make(map[string]platformstate.OperationRecord, len(active))
+	for _, op := range active {
+		if op.Status == "pending" {
+			pending[op.ID] = op
+		}
+	}
+	input := func(op platformstate.OperationRecord, key string) *string {
+		if v := asString(op.Input[key]); v != "" {
+			return &v
+		}
+		return nil
+	}
+	views := []parkedOperationView{}
+	for _, op := range active {
+		if !resumablePark(op) {
+			continue
+		}
+		parkedAt, _ := parseJSONNumberInt64(op.StallPark["parkedAt"])
+		queued := []queuedBehindView{}
+		// The controller recorded who waited on this operation when it parked.
+		// Report the ones still waiting; a later arrival shows after the next park.
+		ids, _ := op.StallPark["queuedBehind"].([]any)
+		for _, raw := range ids {
+			other, ok := pending[asString(raw)]
+			if !ok || other.ID == op.ID {
+				continue
+			}
+			queued = append(queued, queuedBehindView{ID: other.ID, Kind: other.Kind, WaitingOn: ptrStringValue(other.WaitingOn)})
+		}
+		views = append(views, parkedOperationView{
+			OperationID: op.ID, Kind: op.Kind, UID: input(op, "uid"),
+			FromGatewayID: input(op, "fromGatewayId"), ToGatewayID: input(op, "toGatewayId"), GatewayID: input(op, "gatewayId"),
+			Park: op.StallPark, ParkedForMs: nowMs - parkedAt, QueuedBehind: queued,
+		})
+	}
+	return views
 }
 
 func handleLookupOperations(deps *ServerDeps) http.HandlerFunc {
