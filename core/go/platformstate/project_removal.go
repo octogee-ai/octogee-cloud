@@ -11,8 +11,9 @@ type ProjectGrant struct {
 	ManageGit, ManageChat, RemoveTeam                             bool
 }
 
-// RetireProject removes a live anchor and remembers only its owner and store
-// identity. A delayed report can outlive both the project and its slug.
+// RetireProject records known store UUIDs. If a project disappeared before
+// its first report, require proof of creation for later uses of that slug.
+// Rotate on every subsequent deletion so an old proof cannot be replayed.
 func (r *AgentStoresRepo) RetireProject(ctx context.Context, uid, agentID string) error {
 	if !r.session.Transactional() {
 		return errors.New("project retirement requires a transaction")
@@ -22,10 +23,16 @@ func (r *AgentStoresRepo) RetireProject(ctx context.Context, uid, agentID string
    DELETE FROM $schema.agent_stores
    WHERE uid = $1 AND store_key = $2 AND store_kind = 'agent'
    RETURNING uid, store_id
+ ), retired AS (
+   INSERT INTO $schema.retired_project_stores (uid, store_id)
+   SELECT uid, store_id FROM removed
+   ON CONFLICT DO NOTHING
  )
- INSERT INTO $schema.retired_project_stores (uid, store_id)
- SELECT uid, store_id FROM removed
- ON CONFLICT DO NOTHING`, uid, agentID)
+ INSERT INTO $schema.project_store_births (uid, agent_id)
+ SELECT $1, $2
+ WHERE NOT EXISTS (SELECT FROM removed)
+    OR EXISTS (SELECT FROM $schema.project_store_births WHERE uid=$1 AND agent_id=$2)
+ ON CONFLICT (uid,agent_id) DO UPDATE SET generation=excluded.generation`, uid, agentID)
 	return err
 }
 

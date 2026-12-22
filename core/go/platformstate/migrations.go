@@ -1884,6 +1884,12 @@ CREATE TABLE retired_project_stores (
   store_id text NOT NULL,
   PRIMARY KEY (uid, store_id)
 );
+CREATE TABLE project_store_births (
+  uid        text NOT NULL REFERENCES users (uid) ON DELETE CASCADE,
+  agent_id   text NOT NULL,
+  generation text NOT NULL DEFAULT gen_random_uuid()::text,
+  PRIMARY KEY (uid, agent_id)
+);
 `,
 	},
 }

@@ -1035,6 +1035,7 @@ func (c *Client) ReadAgentAnchors(ctx context.Context, input ReadAgentAnchorsInp
 }
 
 type ReportAgentAnchorsInput struct {
+	ProjectStoreBirths       map[string]string         `json:"projectStoreBirths,omitempty"`
 	Slug                     string                    `json:"slug"`
 	UID                      string                    `json:"uid,omitempty"`
 	Migration                *AgentAnchorMigration     `json:"migration,omitempty"`
@@ -1079,6 +1080,9 @@ func (c *Client) ReportAgentAnchors(ctx context.Context, input ReportAgentAnchor
 	}
 	if len(input.Auxiliary) > 0 {
 		body["auxiliary"] = input.Auxiliary
+	}
+	if len(input.ProjectStoreBirths) > 0 {
+		body["projectStoreBirths"] = input.ProjectStoreBirths
 	}
 	return c.postNoContent(ctx, "/internal/fleet/agent-anchors/report", body, headers)
 }

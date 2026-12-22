@@ -326,6 +326,7 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 		}
 	}
 	accepted := rows[:0]
+	births := asObject(s.body["projectStoreBirths"])
 	for _, row := range rows {
 		key := anchorKey(row)
 		prior, known := existing[key]
@@ -333,7 +334,8 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 		// the on-disk roster, which may include a project awaiting detachment.
 		if isProject(row) {
 			project := projects[row.AgentID]
-			if project == nil || retired[row.StoreID] || (!known && project.PendingDeletion != nil && *project.PendingDeletion) {
+			if project == nil || retired[row.StoreID] || (!known && project.PendingDeletion != nil && *project.PendingDeletion) ||
+				(!known && project.StoreGeneration != "" && births[row.StoreID] != project.StoreGeneration) {
 				if shared {
 					return nil, errAnchorConflict
 				}

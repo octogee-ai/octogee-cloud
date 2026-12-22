@@ -183,9 +183,10 @@ func TestAgentsAcceptsPartialIdentityAndQuarantinesMalformed(t *testing.T) {
 	strPtr := func(s string) *string { return &s }
 	projects := []platformstate.WorkspaceProject{
 		{
-			WorkspaceSlug: "northpole17x",
-			ProjectSlug:   "dispatch",
-			OwnerUID:      "u1",
+			WorkspaceSlug:   "northpole17x",
+			ProjectSlug:     "dispatch",
+			OwnerUID:        "u1",
+			StoreGeneration: "first",
 			Agent: map[string]any{
 				"status":       "ready",
 				"activationId": "act-dispatch",
@@ -245,6 +246,9 @@ func TestAgentsAcceptsPartialIdentityAndQuarantinesMalformed(t *testing.T) {
 	}
 
 	dispatch := byProject["dispatch"]
+	if dispatch["storeGeneration"] != "first" || byProject["avataronly"]["storeGeneration"] != nil {
+		t.Fatal("missing or mis-scoped generation")
+	}
 	if dispatch["status"] != "ready" || dispatch["activationId"] != "act-dispatch" {
 		t.Fatalf("dispatch without emoji should remain ready, got status=%v activationId=%v", dispatch["status"], dispatch["activationId"])
 	}

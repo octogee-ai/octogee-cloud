@@ -214,13 +214,14 @@ func TestProjectAnchorCustodyAcrossRosterRefresh(t *testing.T) {
 			coach := testAnchor("1", "coach")
 			app := testAnchor("2", "project")
 			app["agentId"] = "octogee-alice-proj-app1-coach"
+			proofs := recoveryObject{}
 			report := func(code int, rows ...recoveryObject) {
 				t.Helper()
 				var ids []any
 				for _, row := range rows {
 					ids = append(ids, row["agentId"])
 				}
-				anchorCall(t, f, bound, recoveryObject{"uid": "u1", "assignmentEpoch": 2, "assignmentState": "serving", "configuredAgentIds": ids, "anchors": rows}, code)
+				anchorCall(t, f, bound, recoveryObject{"uid": "u1", "assignmentEpoch": 2, "assignmentState": "serving", "configuredAgentIds": ids, "anchors": rows, "projectStoreBirths": proofs}, code)
 			}
 			read := func(want ...recoveryObject) {
 				t.Helper()
@@ -263,6 +264,17 @@ func TestProjectAnchorCustodyAcrossRosterRefresh(t *testing.T) {
 			report(204, coach)
 			replacement := testAnchor("3", "new_project")
 			replacement["agentId"] = app["agentId"]
+			f.projects["alice"][0].StoreGeneration = "current"
+			proofs[replacement["storeId"].(string)] = "previous"
+			if class == "isolated" {
+				report(204, coach, replacement)
+			} else {
+				report(409, coach, replacement)
+			}
+			read(coach)
+			proofs[replacement["storeId"].(string)] = "current"
+			report(204, coach, replacement)
+			clear(proofs)
 			report(204, coach, replacement)
 			read(coach, replacement)
 		})

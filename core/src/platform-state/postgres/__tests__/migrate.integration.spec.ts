@@ -158,11 +158,15 @@ describe.skipIf(!dsn)("migratePlatformState", () => {
     expect(upgraded.applied).toEqual([39]);
     await runtime.query(`INSERT INTO ${db}.retired_project_stores (uid, store_id)
       SELECT uid, '11111111-aaaa-bbbb-cccc-dddddddddddd' FROM ${db}.users`);
+    await runtime.query(`INSERT INTO ${db}.project_store_births (uid, agent_id)
+      SELECT uid, 'octogee-alice-proj-app-coach' FROM ${db}.users`);
     const older = await migratePlatformState(pool, { schema, through: 38, runtimeRole: role });
     expect(older).toEqual({ applied: [], version: 39 });
     await runtime.query(`DELETE FROM ${db}.users WHERE uid = 'u1'`);
     const { rows } = await runtime.query(`SELECT uid FROM ${db}.retired_project_stores`);
     expect(rows).toEqual([{ uid: "u10" }]);
+    const births = await runtime.query(`SELECT uid FROM ${db}.project_store_births`);
+    expect(births.rows).toEqual([{ uid: "u10" }]);
   });
 
   it("admits parked computer upgrades after upgrading the operations journal", async () => {

@@ -135,6 +135,11 @@ func (l *LifecycleService) registerSharedAgents(ctx context.Context, snap *Broke
 		}
 	}
 	stage = "agent-create"
+	if heldCurrent == nil {
+		if err := l.prepareProjectBirths(ctx, root, snap); err != nil {
+			return err
+		}
+	}
 	if err := l.registerMountAgents(ctx, snap.Slug, entries, check); err != nil {
 		return err
 	}
@@ -154,8 +159,16 @@ func (l *LifecycleService) registerSharedAgents(ctx context.Context, snap *Broke
 	if err := check(); err != nil {
 		return err
 	}
+	var births map[string]string
+	if heldCurrent == nil {
+		births, err = l.projectStoreBirths(root, snap, observed)
+		if err != nil {
+			return err
+		}
+	}
 	return broker.ReportAgentAnchors(ctx, fleetbroker.ReportAgentAnchorsInput{
-		UID: snap.UID, Slug: snap.Slug, AssignmentState: as.State, AssignmentEpoch: &as.Epoch,
+		ProjectStoreBirths: births,
+		UID:                snap.UID, Slug: snap.Slug, AssignmentState: as.State, AssignmentEpoch: &as.Epoch,
 		Anchors: observed, ConfiguredAgentIDs: ids,
 	})
 }

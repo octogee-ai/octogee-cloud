@@ -245,6 +245,10 @@ func (l *LifecycleService) reportServingAnchors(ctx context.Context) error {
 	if err := l.checkServingProcess(slug); err != nil {
 		return err
 	}
+	input.ProjectStoreBirths, err = l.projectStoreBirths(root, snapshot, agents)
+	if err != nil {
+		return err
+	}
 	if err := l.Broker.Base.ReportAgentAnchors(ctx, input); err != nil {
 		return err
 	}

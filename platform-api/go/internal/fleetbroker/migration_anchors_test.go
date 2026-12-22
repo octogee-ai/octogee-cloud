@@ -168,6 +168,29 @@ func TestPostgresBuilderReturn(t *testing.T) {
 	anchorCall(t, store, src, read, 403)
 }
 
+func TestPostgresHandoffKeepsFailedActivationInRequiredRoster(t *testing.T) {
+	for _, class := range []string{"shared", "isolated"} {
+		t.Run(class, func(t *testing.T) {
+			store, src, _, coach, project := postgresHandoff(t, class)
+			err := store.Store.Workspaces.PatchProject(t.Context(), "alice", "app1", recoveryObject{
+				"status": "building", "archived": false, "commercialLifecycleStatus": "active",
+				"agent": recoveryObject{"enabled": true, "status": "error"},
+			}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			read := recoveryObject{"uid": "u1"}
+			if class == "isolated" {
+				read["migrationId"] = "mig-test"
+			}
+			got := anchorCall(t, store, src, read, 200)
+			if got["archivedAgentIds"] != nil || !sameRecoveryValue(got["anchors"], []any{anchorWire(coach), anchorWire(project)}) {
+				t.Fatalf("failed activation made a live store optional: %v", got)
+			}
+		})
+	}
+}
+
 // Mirrors fleet-broker-client.ts readAgentAnchors({slug,migrationId}) and
 // agent-anchor-record.ts reportAgentAnchors({uid,slug,...,migration}).
 func TestPostgresProvisionerMigrationAnchors(t *testing.T) {

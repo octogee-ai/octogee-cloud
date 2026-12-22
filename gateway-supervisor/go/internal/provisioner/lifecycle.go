@@ -924,6 +924,7 @@ func (r *RuntimeTracker) UnmarkMounted(slug string) {
 type LifecycleService struct {
 	SyncProfiles   profileSyncFunc
 	mountAnchorOps runtimerestore.AnchorOps
+	projectBirthMu sync.Mutex
 	mountProfiles  prebootconfig.BrokerProfileSweepOptions
 	GatewayID      string
 	GatewayClass   string
@@ -1817,6 +1818,11 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 	}
 
 	stage = "config"
+	if l.Isolated && heldCurrent == nil {
+		if err := l.prepareProjectBirths(ctx, runtimerestore.OpenClawStateRoot(l.LookupEnv), snap); err != nil {
+			return err
+		}
+	}
 	projectsModelRuntime := projectsUserModelRuntime(l.Isolated, snap)
 	githubAgents := map[string]string{}
 	for _, pa := range snap.ProjectAgents {

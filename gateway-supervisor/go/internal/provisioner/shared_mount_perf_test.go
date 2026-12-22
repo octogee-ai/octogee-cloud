@@ -50,6 +50,9 @@ func (c *countingSharedMountOps) QueryPostgresStore(_ context.Context, anchor ru
 	if strings.HasPrefix(anchor.Schema, "alice_proj_") {
 		id = "octogee-alice-proj-" + strings.TrimPrefix(anchor.Schema, "alice_proj_") + "-coach"
 	}
+	if strings.Contains(sql, "pg_namespace") {
+		return []map[string]any{{"inventory": "catalog"}}, nil
+	}
 	if strings.Contains(sql, "openclaw_schema_meta") {
 		return []map[string]any{{"store_id": anchor.StoreID}}, nil
 	}
@@ -138,6 +141,10 @@ func TestRegisterSharedAgentsAvoidsRedundantAnchorReadsAndVerifications(t *testi
 			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
 		case "/internal/fleet/agent-anchors/report":
 			reported = true
+			var report fleetbroker.ReportAgentAnchorsInput
+			if err := json.NewDecoder(r.Body).Decode(&report); err != nil || len(report.ProjectStoreBirths) != 1 || report.ProjectStoreBirths[createdAnchor.StoreID] != "fresh" {
+				t.Fatalf("expected proof only for newly created store, got %v (%v)", report.ProjectStoreBirths, err)
+			}
 			return &http.Response{StatusCode: http.StatusNoContent, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
 		default:
 			t.Fatalf("unexpected broker path %s", r.URL.Path)
@@ -169,7 +176,11 @@ func TestRegisterSharedAgentsAvoidsRedundantAnchorReadsAndVerifications(t *testi
 		{"id": landedID, "workspace": filepath.Join(root, "customers", "alice", "projects", "p1")},
 		{"id": createdID, "workspace": filepath.Join(root, "customers", "alice", "projects", "p2")},
 	}
-	snap := &BrokerUserSnapshot{UID: "u1", Slug: "alice"}
+	token := "project-token"
+	snap := &BrokerUserSnapshot{UID: "u1", Slug: "alice", ProjectAgents: []BrokerProjectAgent{
+		{ProjectID: "p1", Enabled: true, Token: &token, StoreGeneration: "landed"},
+		{ProjectID: "p2", Enabled: true, Token: &token, StoreGeneration: "fresh"},
+	}}
 
 	if err := l.registerSharedAgents(context.Background(), snap, entries, ids, nil); err != nil {
 		t.Fatalf("registerSharedAgents failed: %v", err)
@@ -177,8 +188,8 @@ func TestRegisterSharedAgentsAvoidsRedundantAnchorReadsAndVerifications(t *testi
 	if !reported {
 		t.Fatal("expected ReportAgentAnchors to be called")
 	}
-	if got := ops.queries.Load(); got != 6 {
-		t.Fatalf("expected exactly 6 Postgres verification queries (2 per unique anchor x 3 agents), got %d", got)
+	if got := ops.queries.Load(); got != 7 {
+		t.Fatalf("expected 6 Postgres verification queries and 1 pre-creation inventory, got %d", got)
 	}
 	if got := ops.reads.Load(); got != 6 {
 		t.Fatalf("expected 6 local anchor reads (no redundant post-land re-reads), got %d", got)

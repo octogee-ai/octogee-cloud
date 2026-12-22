@@ -57,7 +57,7 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 	}))
 	broker := fleetbroker.NewHandler(fleetbroker.FleetDeps{Store: &fleetbroker.PlatformStateFleetStore{Store: db}})
 	bound := middleware.BoundTenant{Kind: "gateway", GatewayID: "shared-a", PodName: "octogee-gateway-shared-a-p1", PodUID: "p1"}
-	report := func(storeID string, want int) {
+	report := func(storeID string, want int, proof ...string) {
 		t.Helper()
 		ids := []string{"octogee-alice-coach"}
 		anchors := []map[string]string{{"agentId": ids[0], "schema": "coach", "storeId": "11111111-aaaa-bbbb-cccc-dddddddddddd"}}
@@ -65,7 +65,11 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 			ids = append(ids, agent)
 			anchors = append(anchors, map[string]string{"agentId": agent, "schema": "agent_alice_app", "storeId": storeID})
 		}
-		body, err := json.Marshal(map[string]any{"slug": "alice", "uid": "u1", "assignmentEpoch": 2, "assignmentState": "serving", "configuredAgentIds": ids, "anchors": anchors})
+		payload := map[string]any{"slug": "alice", "uid": "u1", "assignmentEpoch": 2, "assignmentState": "serving", "configuredAgentIds": ids, "anchors": anchors}
+		if len(proof) > 0 {
+			payload["projectStoreBirths"] = map[string]string{storeID: proof[0]}
+		}
+		body, err := json.Marshal(payload)
 		must(err)
 		req := httptest.NewRequest(http.MethodPost, "/agent-anchors/report", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -210,4 +214,39 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 	}
 	report("33333333-aaaa-bbbb-cccc-dddddddddddd", 204)
 	report(oldStore, 409)
+
+	remove := func() {
+		t.Helper()
+		current, err := db.Workspaces.GetProject(ctx, "alice", "app")
+		must(err)
+		must(adapter.PrepareRemoval(ctx, current, func(platformstate.ProjectGrant) error { return nil }))
+		current, err = db.Workspaces.GetProject(ctx, "alice", "app")
+		must(err)
+		must(adapter.FinalizeRemoval(ctx, current, nil))
+	}
+	remove()
+	must(db.Workspaces.ReserveProject(ctx, project))
+	// This incarnation is deleted before the gateway's first report arrives.
+	remove()
+	must(db.Workspaces.ReserveProject(ctx, project))
+	const delayed = "44444444-aaaa-bbbb-cccc-dddddddddddd"
+	report(delayed, 409)
+	report(delayed, 409, "stale")
+	projects, err := db.Workspaces.ListProjects(ctx, "alice")
+	must(err)
+	if len(projects) != 1 || projects[0].StoreGeneration == "" {
+		t.Fatal("reused project has no store generation")
+	}
+	generation := projects[0].StoreGeneration
+	batch, err := db.Workspaces.ListProjectsMany(ctx, []string{"alice"})
+	must(err)
+	if len(batch["alice"]) != 1 || batch["alice"][0].StoreGeneration != generation {
+		t.Fatal("snapshot and broker generation differ")
+	}
+	const fresh = "55555555-aaaa-bbbb-cccc-dddddddddddd"
+	report(fresh, 204, generation)
+	report(fresh, 204)
+	remove()
+	must(db.Workspaces.ReserveProject(ctx, project))
+	report(delayed, 409, generation)
 }

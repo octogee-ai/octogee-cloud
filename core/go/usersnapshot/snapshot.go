@@ -174,6 +174,9 @@ func Agents(projects []platformstate.WorkspaceProject, creds []platformstate.Use
 			return
 		}
 		row := map[string]any{"projectId": id, "enabled": enabled, "mmUserId": sec.MattermostUserID, "token": nil, "status": agent["status"], "activationId": agent["activationId"]}
+		if enabled && pr.OwnerUID == uid && pr.StoreGeneration != "" {
+			row["storeGeneration"] = pr.StoreGeneration
+		}
 		if sec.PersonalToken != "" {
 			row["token"] = sec.PersonalToken
 		}

@@ -49,6 +49,7 @@ type BrokerProjectAgentIdentity struct {
 }
 
 type BrokerProjectAgent struct {
+	StoreGeneration string                      `json:"storeGeneration,omitempty"`
 	ProjectID       string                      `json:"projectId"`
 	Enabled         bool                        `json:"enabled"`
 	MMUserID        *string                     `json:"mmUserId"`

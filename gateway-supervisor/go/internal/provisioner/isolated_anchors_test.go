@@ -50,8 +50,14 @@ func (s *isolatedAnchorOpsStub) WriteAnchorTempFile(context.Context, string, run
 
 func (s *isolatedAnchorOpsStub) QueryPostgresStore(_ context.Context, a runtimerestore.PostgresAnchor, sql string) ([]map[string]any, error) {
 	s.verifyCount.Add(1)
+	if strings.Contains(sql, "pg_namespace") {
+		return []map[string]any{{"inventory": "catalog"}}, nil
+	}
 	if strings.Contains(sql, "openclaw_schema_meta") {
 		return []map[string]any{{"store_id": a.StoreID}}, nil
+	}
+	if a.Schema == "app1" {
+		return []map[string]any{{"agent_id": "octogee-alice-proj-app1-coach"}}, nil
 	}
 	return []map[string]any{{"agent_id": "octogee-alice-coach"}}, nil
 }
@@ -123,6 +129,7 @@ func TestReportServingAnchorsCachesStatFingerprintBeforeAnchorReads(t *testing.T
 	var epoch atomic.Int64
 	epoch.Store(5)
 	var reportCalls atomic.Int32
+	var report fleetbroker.ReportAgentAnchorsInput
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		jsonResp := func(v any) (*http.Response, error) {
 			raw, _ := json.Marshal(v)
@@ -153,6 +160,10 @@ func TestReportServingAnchorsCachesStatFingerprintBeforeAnchorReads(t *testing.T
 			return jsonResp(fleetbroker.AgentAnchorsResponse{Anchors: []fleetbroker.AgentAnchor{}})
 		case "/internal/fleet/agent-anchors/report":
 			reportCalls.Add(1)
+			report = fleetbroker.ReportAgentAnchorsInput{}
+			if err := json.NewDecoder(r.Body).Decode(&report); err != nil {
+				t.Fatal(err)
+			}
 			return &http.Response{StatusCode: http.StatusNoContent, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
 		default:
 			t.Fatalf("unexpected broker path: %s", r.URL.Path)
@@ -235,4 +246,44 @@ func TestReportServingAnchorsCachesStatFingerprintBeforeAnchorReads(t *testing.T
 	if reportCalls.Load() != 3 {
 		t.Fatalf("expected cache invalidation and re-report after epoch bump, reports=%d", reportCalls.Load())
 	}
+
+	snap := l.snapshotsBySlug["alice"]
+	token := "project-token"
+	snap.ProjectAgents = []BrokerProjectAgent{{ProjectID: "app1", Enabled: true, Token: &token, StoreGeneration: "first"}}
+	project := "octogee-alice-proj-app1-coach"
+	path := runtimerestore.AgentStorePath(root, project)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.prepareProjectBirths(t.Context(), root, snap); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("app"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(l.OpenClawConfig, []byte(`{"agents":{"entries":{"`+coachID+`":{},"`+project+`":{}}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkBirth := func(store, want string) {
+		t.Helper()
+		ops.anchors[path] = runtimerestore.PostgresAnchor{StoreID: store, Schema: "app1"}
+		epoch.Add(1)
+		if err := l.reportServingAnchors(t.Context()); err != nil || report.ProjectStoreBirths[store] != want {
+			t.Fatalf("Builder report %v want %q, err=%v", report.ProjectStoreBirths, want, err)
+		}
+	}
+	const first = "44444444-4444-4444-8444-444444444444"
+	checkBirth(first, "first")
+	retry := "activation-retry"
+	snap.ProjectAgents[0].ActivationID = &retry
+	if err := l.prepareProjectBirths(t.Context(), root, snap); err != nil {
+		t.Fatal(err)
+	}
+	checkBirth(first, "first")
+	checkBirth("55555555-5555-4555-8555-555555555555", "")
+	snap.ProjectAgents[0].StoreGeneration = "replacement"
+	if err := l.prepareProjectBirths(t.Context(), root, snap); err != nil {
+		t.Fatal(err)
+	}
+	checkBirth(first, "")
 }
