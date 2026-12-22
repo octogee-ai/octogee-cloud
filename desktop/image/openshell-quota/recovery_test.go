@@ -257,4 +257,19 @@ func TestReconcileReservationClearsOrphanAndPreservesActive(t *testing.T) {
 			t.Fatalf("expected healthy state after corrupt marker cleared: %v", err)
 		}
 	})
+
+	t.Run("strips leading slash from container name when inspecting for corrupt marker", func(t *testing.T) {
+		cfg := testConfig(t)
+		if err := os.WriteFile(filepath.Join(cfg.stateDir, markerName), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		tr := newFakeDockerTransport()
+		tr.containers["host"] = &fakeContainer{
+			id: "", name: "host-gw", state: "running", cgroupParent: "system.slice",
+		}
+		cleared, err := reconcileReservation(tr, cfg.stateDir, "")
+		if err != nil || !cleared {
+			t.Fatalf("expected leading-slash container name to be inspected cleanly: cleared=%v err=%v", cleared, err)
+		}
+	})
 }

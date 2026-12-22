@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -152,7 +153,7 @@ func reconcileReservation(t http.RoundTripper, stateDir, workspace string) (bool
 		for _, s := range list {
 			ref := s.ID
 			if ref == "" && len(s.Names) > 0 {
-				ref = s.Names[0]
+				ref = strings.TrimPrefix(s.Names[0], "/")
 			}
 			if ref == "" {
 				return false, errors.New("incomplete Docker inventory entry")
