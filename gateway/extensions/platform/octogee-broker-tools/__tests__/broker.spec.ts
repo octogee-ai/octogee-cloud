@@ -4,7 +4,7 @@ import { readBrokerJson } from "../http.js";
 import { registerBrokerInspection } from "../inspect.js";
 import plugin from "../index.js";
 import manifest from "../openclaw.plugin.json" with { type: "json" };
-import { modelCatalogForProvider } from "../../../../../shared/types/model-catalog.js";
+import { modelCatalogForProvider } from "@octogee/shared/types/model-catalog";
 const auth = vi.hoisted(() => vi.fn());
 vi.mock("openclaw/plugin-sdk/agent-scope-runtime", () => ({ listAgentIds: (cfg: any) => cfg.agents.list.map((a: any) => a.id), resolveAgentDir: (cfg: any, id: string) => cfg.agents.list.find((a: any) => a.id === id)?.agentDir }));
 vi.mock("openclaw/plugin-sdk/provider-auth-runtime", () => ({ resolveApiKeyForProvider: auth }));
