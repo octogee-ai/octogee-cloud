@@ -579,6 +579,60 @@ func TestDefaultReadUserCachesSlugUIDAndEvictsOnFailure(t *testing.T) {
 	}
 }
 
+func TestDefaultReadUserReresolvesCachedUIDMissingFromRoster(t *testing.T) {
+	for name, staleRosterReads := range map[string]int32{
+		"roster already names the new owner":           0,
+		"roster names the new owner only on the retry": 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPersistenceHarness(t, map[string]string{"GATEWAY_CLASS": "shared", "GATEWAY_ID": "gw-1"})
+			token := filepath.Join(t.TempDir(), "credential")
+			if err := os.WriteFile(token, []byte("gateway-credential"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			p.env["FLEET_BROKER_URL"] = "http://octogee-api.octogee.svc.cluster.local:3001"
+			p.env["OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH"] = token
+
+			var assignedUID atomic.Value
+			assignedUID.Store("u-builder-1")
+			var staleReads atomic.Int32
+			p.svc.deps.Client = &http.Client{Transport: brokerRoundTrip(func(r *http.Request) (*http.Response, error) {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				var out any
+				switch r.URL.Path {
+				case "/internal/fleet/uid-for-slug":
+					out = map[string]any{"uid": assignedUID.Load()}
+				case "/internal/fleet/user-snapshot":
+					out = map[string]any{"user": PersistenceUser{
+						UID: body["uid"].(string), Slug: "builder", GatewayID: "gw-1", Status: "complete",
+					}}
+				case "/internal/fleet/assignment-roster":
+					row := map[string]any{"uid": assignedUID.Load(), "epoch": 7, "state": "serving"}
+					if staleReads.Add(-1) >= 0 {
+						row = map[string]any{"uid": "u-builder-1", "epoch": 6, "state": "released"}
+					}
+					out = map[string]any{"assignments": []map[string]any{row}}
+				default:
+					t.Errorf("unexpected broker call %s", r.URL.Path)
+				}
+				raw, _ := json.Marshal(out)
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(string(raw)))}, nil
+			})}
+
+			if _, err := p.svc.defaultReadUser(t.Context(), "builder"); err != nil {
+				t.Fatal(err)
+			}
+			assignedUID.Store("u-builder-2")
+			staleReads.Store(staleRosterReads)
+			u, err := p.svc.defaultReadUser(t.Context(), "builder")
+			if err != nil || u.UID != "u-builder-2" || u.CheckpointEpoch != 7 {
+				t.Fatalf("expected the reassigned owner on the first call after reassignment: uid=%q epoch=%d err=%v", u.UID, u.CheckpointEpoch, err)
+			}
+		})
+	}
+}
+
 func TestCleanSharedAutosaveSkipsRemoteLsRemoteAfterAck(t *testing.T) {
 	root := t.TempDir()
 	remote := filepath.Join(t.TempDir(), "workspace.git")
