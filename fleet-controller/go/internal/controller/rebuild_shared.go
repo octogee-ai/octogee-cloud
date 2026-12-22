@@ -97,9 +97,8 @@ func (r *rebuildRun) sharedAgents(ctx context.Context, tx *platformstate.Store) 
 	return adminapi.SharedRebuildRoster(r.u, rows)
 }
 
-// withDeparted adds the deleted projects' agents saved at the checkpoint. It
-// refuses if one of those projects exists again.
-func (r *rebuildRun) withDeparted(ctx context.Context, tx *platformstate.Store, roster []string) ([]string, error) {
+// withDeparted adds the deleted projects' agents saved at the checkpoint.
+func (r *rebuildRun) withDeparted(roster []string) ([]string, error) {
 	saved := r.op.SourceRuntimeRecovery["departedAgentIds"]
 	if saved == nil {
 		return roster, nil
@@ -111,20 +110,32 @@ func (r *rebuildRun) withDeparted(ctx context.Context, tx *platformstate.Store, 
 	if len(roster)+len(departed) > maxSharedAgents {
 		return nil, rebuildAck("source gateway holds too many agents")
 	}
+	held := slices.Sorted(slices.Values(slices.Concat(roster, departed)))
+	if len(slices.Compact(slices.Clone(held))) != len(held) {
+		return nil, fmt.Errorf("%w (deleted project agent is registered again)", errRebuildOwner)
+	}
+	return held, nil
+}
+
+// admitDeparted refuses to start exclusion if a deleted project exists again.
+// Once exclusion starts the move must finish. The source provisions nothing for
+// a quiescing tenant, so it can only hold the deleted project's agent.
+func (r *rebuildRun) admitDeparted(ctx context.Context, tx *platformstate.Store, roster []string) error {
+	held, err := r.withDeparted(roster)
+	if err != nil || len(held) == len(roster) {
+		return err
+	}
 	projects, err := tx.Workspaces.ListProjects(ctx, r.slug)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	present := slices.Clone(roster)
 	for _, project := range projects {
-		present = append(present, projectCoachID(r.slug, project.ProjectSlug))
-	}
-	for _, id := range departed {
-		if slices.Contains(present, id) {
-			return nil, fmt.Errorf("%w (project of departed agent %s exists again)", errRebuildOwner, id)
+		id := projectCoachID(r.slug, project.ProjectSlug)
+		if slices.Contains(held, id) && !slices.Contains(roster, id) {
+			return fmt.Errorf("%w (project of departed agent %s exists again)", errRebuildOwner, id)
 		}
 	}
-	return slices.Sorted(slices.Values(slices.Concat(roster, departed))), nil
+	return nil
 }
 
 func (r *rebuildRun) excludeShared(ctx context.Context) ([]string, error) {
@@ -134,7 +145,7 @@ func (r *rebuildRun) excludeShared(ctx context.Context) ([]string, error) {
 		if agents, err = r.sharedAgents(ctx, tx); err != nil {
 			return err
 		}
-		held, err = r.withDeparted(ctx, tx, agents)
+		held, err = r.withDeparted(agents)
 		return err
 	}); err != nil {
 		return nil, err

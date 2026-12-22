@@ -149,6 +149,9 @@ func (r *rebuildRun) autoSourceReceipts(ctx context.Context, tx *platformstate.S
 		return nil, err
 	}
 	listed, _ := snap["agentIds"].([]any)
+	if len(listed) > maxSharedAgents {
+		return nil, rebuildAck("source gateway holds too many agents")
+	}
 	unregistered := make(map[string]bool, len(listed))
 	for _, v := range listed {
 		id, ok := v.(string)

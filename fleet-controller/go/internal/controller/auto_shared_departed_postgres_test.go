@@ -24,6 +24,7 @@ type sharedPairFake struct {
 	editExport     func(snapshot map[string]any)
 
 	loseUnmountReply bool
+	onUnmount        func()
 }
 
 func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
@@ -85,6 +86,9 @@ func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
 			if status == http.StatusOK {
 				p.unmounted = append(p.unmounted, removed)
 				p.source = nil
+				if p.onUnmount != nil {
+					p.onUnmount()
+				}
 				if p.loseUnmountReply {
 					p.loseUnmountReply = false
 					return nil, errors.New("connection reset")
@@ -236,33 +240,75 @@ func (f *autoSharedFixture) advance(t *testing.T, phases ...string) {
 	}
 }
 
-func TestPostgresSharedMoveRefusesRecreatedProject(t *testing.T) {
-	for name, recreate := range map[string]func(*autoSharedFixture, *testing.T){
-		"project only":      func(f *autoSharedFixture, t *testing.T) { f.addProjectRow(t, "gone") },
-		"project and agent": func(f *autoSharedFixture, t *testing.T) { f.addProject(t, "gone") },
-	} {
-		start := func(t *testing.T, phases ...string) (*autoSharedFixture, *sharedPairFake) {
-			f := newAutoSharedFixture(t, "quiescing")
-			p := &sharedPairFake{source: []string{f.agent, goneCoach}, jobs: []any{}, scratch: []any{}}
-			p.attach(t, f)
-			f.advance(t, phases...)
-			recreate(f, t)
-			return f, p
-		}
-		t.Run(name+" before exclusion starts", func(t *testing.T) {
-			f, p := start(t, "saved", "prepared")
-			p.refused(t, f, "project of departed agent "+goneCoach+" exists again")
-		})
-		t.Run(name+" after exclusion starts", func(t *testing.T) {
-			f, p := start(t, "saved", "prepared", "excluding")
-			if err := f.d.runOperation(t.Context(), f.mustOp(t)); !errors.Is(err, errRebuildOwner) {
-				t.Fatalf("got %v; want %v", err, errRebuildOwner)
-			}
-			if len(p.unmounted) != 0 || len(p.source) != 2 || f.mustUser(t).Gateway.GatewayID != f.from {
-				t.Fatalf("source changed: unmounted=%v agents=%v", p.unmounted, p.source)
-			}
-		})
+func TestPostgresSharedMoveWithRecreatedProject(t *testing.T) {
+	start := func(t *testing.T, phases ...string) (*autoSharedFixture, *sharedPairFake) {
+		f := newAutoSharedFixture(t, "quiescing")
+		p := &sharedPairFake{source: []string{f.agent, goneCoach}, jobs: []any{}, scratch: []any{}}
+		p.attach(t, f)
+		f.advance(t, phases...)
+		return f, p
 	}
+	completes := func(t *testing.T, f *autoSharedFixture, p *sharedPairFake) {
+		t.Helper()
+		if err := f.d.runOperation(t.Context(), f.mustOp(t)); err != nil {
+			t.Fatal(err)
+		}
+		if op := f.mustOp(t); op.Status != "succeeded" || f.mustUser(t).Gateway.GatewayID != f.to {
+			t.Fatalf("status=%s output=%v", op.Status, op.Output)
+		}
+		if len(p.source) != 0 || !slices.Equal(p.target, []string{f.agent}) {
+			t.Fatalf("source=%v target=%v", p.source, p.target)
+		}
+		if project, err := f.db.Workspaces.GetProject(t.Context(), f.slug, "gone"); err != nil || project == nil {
+			t.Fatalf("recreated project is missing: %v", err)
+		}
+	}
+	t.Run("project before exclusion starts", func(t *testing.T) {
+		f, p := start(t, "saved", "prepared")
+		f.addProjectRow(t, "gone")
+		p.refused(t, f, "project of departed agent "+goneCoach+" exists again")
+	})
+	t.Run("agent before exclusion starts", func(t *testing.T) {
+		f, p := start(t, "saved", "prepared")
+		f.addProject(t, "gone")
+		p.refused(t, f, "deleted project agent is registered again")
+	})
+	t.Run("project after exclusion starts", func(t *testing.T) {
+		f, p := start(t, "saved", "prepared", "excluding")
+		f.addProjectRow(t, "gone")
+		completes(t, f, p)
+	})
+	t.Run("project during the unmount", func(t *testing.T) {
+		f, p := start(t, "saved", "prepared", "excluding")
+		p.onUnmount = func() { f.addProjectRow(t, "gone") }
+		completes(t, f, p)
+	})
+	t.Run("project after a lost unmount reply", func(t *testing.T) {
+		f, p := start(t, "saved", "prepared", "excluding")
+		p.loseUnmountReply = true
+		if err := f.d.runOperation(t.Context(), f.mustOp(t)); err == nil {
+			t.Fatal("move continued without the unmount reply")
+		}
+		f.addProjectRow(t, "gone")
+		completes(t, f, p)
+	})
+	t.Run("agent after exclusion starts", func(t *testing.T) {
+		f, p := start(t, "saved", "prepared", "excluding")
+		f.addProject(t, "gone")
+		if err := f.d.runOperation(t.Context(), f.mustOp(t)); !errors.Is(err, errRebuildOwner) {
+			t.Fatalf("got %v; want %v", err, errRebuildOwner)
+		}
+		if len(p.unmounted) != 0 || len(p.source) != 2 || f.mustUser(t).Gateway.GatewayID != f.from {
+			t.Fatalf("source changed: unmounted=%v agents=%v", p.unmounted, p.source)
+		}
+	})
+}
+
+func TestPostgresSharedMoveRefusesOversizedExport(t *testing.T) {
+	f := newAutoSharedFixture(t, "quiescing")
+	p := &sharedPairFake{source: append([]string{f.agent}, projectCoaches(f.slug, maxSharedAgents+1)...), jobs: []any{}, scratch: []any{}}
+	p.attach(t, f)
+	p.refused(t, f, "source gateway holds too many agents")
 }
 
 func TestPostgresSharedMoveRefusesRosterGrowthPastUnmountLimit(t *testing.T) {
