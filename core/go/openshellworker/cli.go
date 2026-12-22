@@ -23,6 +23,9 @@ func (c *Client) command(ctx context.Context, args ...string) ([]byte, error) {
 	cfg := c.config
 	cmd := exec.CommandContext(ctx, cfg.Binary, append([]string{"--gateway", cfg.Gateway, "--gateway-endpoint", cfg.Endpoint}, args...)...)
 	cmd.Env = []string{"HOME=/nonexistent", "XDG_CONFIG_HOME=" + cfg.ClientTLSDir}
+	if err := isolateCommand(cmd); err != nil {
+		return nil, errCLI
+	}
 	cmd.WaitDelay = time.Second
 	var out output
 	cmd.Stdout = &out

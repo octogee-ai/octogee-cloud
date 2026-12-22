@@ -16,25 +16,41 @@ const (
 	realmLock     int64 = 1628
 )
 
-// Reconcile performs only empty-workspace operations. Never hold the admission
-// lock while talking to the CLI. A concurrent release wins over late confirmation.
+// Reconcile performs only empty-workspace operations. Workspace creation holds the
+// per-realm advisory lock across CLI calls. The global admission row lock is
+// acquired only after the provider returns. A concurrent release wins over late confirmation.
 // An observed removal alone cannot free a slot. The independent verifier must
 // establish provider quiescence even after a lost connection or process death.
 func (s *Service) Reconcile(ctx context.Context, id string) error {
+	_, err := s.reconcile(ctx, id, nil)
+	return err
+}
+
+// A renewal shares the placement fence and provider budget with reconciliation.
+// It can only observe an active workspace and extend its current live generation.
+// Never wait for capacity on the controller lane needed by release and drain.
+func (s *Service) reconcile(ctx context.Context, id string, renewal *pool.Command) (pool.Result, error) {
 	if id == "" || len(id) > 63 {
-		return pool.ErrInvalid
+		return pool.Result{}, pool.ErrInvalid
 	}
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
-	// Bound CLI concurrency across HTTP requests and the retry loop. Wait
-	// outside the database pool and leave connections for independent proofs.
-	select {
-	case s.provider <- struct{}{}:
-		defer func() { <-s.provider }()
-	case <-ctx.Done():
-		return ctx.Err()
+	if renewal != nil {
+		select {
+		case s.provider <- struct{}{}:
+		default:
+			return pool.Result{}, pool.ErrCapacity
+		}
+	} else {
+		select {
+		case s.provider <- struct{}{}:
+		case <-ctx.Done():
+			return pool.Result{}, ctx.Err()
+		}
 	}
-	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+	defer func() { <-s.provider }()
+	var result pool.Result
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var locked bool
 		if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtextextended($1, $2))", id, placementLock).Scan(&locked); err != nil {
 			return err
@@ -57,6 +73,10 @@ func (s *Service) Reconcile(ctx context.Context, id string) error {
 			return pool.ErrStale
 		}
 		t := worker.Target{Realm: p.Realm, Workspace: p.WorkspaceName, Subject: p.GatewayID, PlacementID: id, WorkspaceID: p.WorkspaceID, Generation: p.Epoch}
+		if renewal != nil && (p.Phase != "active" || renewal.WorkerID != p.WorkerID || renewal.Realm != p.Realm ||
+			renewal.Epoch != p.Epoch || !renewal.ExpiresAt.Equal(p.ExpiresAt)) {
+			return pool.ErrStale
+		}
 		switch p.Phase {
 		case "reserved":
 			// Serialize inventory and admission per realm across replicas. Two
@@ -85,12 +105,39 @@ func (s *Service) Reconcile(ctx context.Context, id string) error {
 			}
 			_, err := tx.Exec(ctx, "UPDATE openshell_test.placements SET removed_at=clock_timestamp() WHERE id=$1", id)
 			return err
-		case "active", "verified":
+		case "active":
+			if !now.Before(p.ExpiresAt) {
+				return pool.ErrStale
+			}
+			if err := r.client.Check(ctx, t); err != nil {
+				return err
+			}
+			// A concurrent release, drain or lease expiration wins, even when
+			// the worker returned a successful observation.
+			if renewal != nil {
+				result, err = transition(ctx, tx, *renewal)
+				return err
+			}
+			var live bool
+			if err := tx.QueryRow(ctx, `SELECT body->>'phase'='active' AND
+ (body->>'expiresAt')::timestamptz > clock_timestamp()
+ FROM openshell_test.placements WHERE id=$1`, id).Scan(&live); err != nil {
+				return err
+			}
+			if !live {
+				return pool.ErrStale
+			}
+			return nil
+		case "verified":
 			return nil
 		default:
 			return pool.ErrConflict
 		}
 	})
+	if err != nil {
+		return pool.Result{}, err
+	}
+	return result, nil
 }
 
 // Recheck withdraws the old removal observation before contacting the

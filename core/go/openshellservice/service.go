@@ -16,6 +16,7 @@ import (
 )
 
 type backend interface {
+	Check(context.Context, worker.Target) error
 	Ensure(context.Context, worker.Target) (string, error)
 	Remove(context.Context, worker.Target) error
 }
@@ -110,7 +111,9 @@ func (s *Service) Command(ctx context.Context, c pool.Command) (pool.Result, err
 		if !ok || r.realm != c.Realm || c.Resources.Slots > 98 {
 			return pool.Result{}, pool.ErrInvalid
 		}
-	case "configure", "drain", "retire", "release", "sweep", "renew", "reserve":
+	case "renew":
+		return s.reconcile(ctx, c.PlacementID, &c)
+	case "configure", "drain", "retire", "release", "sweep", "reserve":
 	default:
 		return pool.Result{}, pool.ErrInvalid
 	}
@@ -125,7 +128,7 @@ func (s *Service) apply(ctx context.Context, c pool.Command) (result pool.Result
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var e error
 		result, e = transition(ctx, tx, c)
-		if e == nil && (c.Op == "reserve" || c.Op == "renew") && result.Placement != nil &&
+		if e == nil && c.Op == "reserve" && result.Placement != nil &&
 			s.routes[result.Placement.WorkerID].realm != result.Placement.Realm {
 			return pool.ErrStale
 		}
@@ -145,6 +148,14 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 	var empty pool.Result
 	if err := tx.QueryRow(ctx, "SELECT body FROM openshell_test.control WHERE singleton FOR UPDATE").Scan(&state); err != nil {
 		return empty, err
+	}
+	// A collector or inventory check can hold a row lock. Sample the
+	// renewal time only after obtaining the placement lock so no wait
+	// during the final write can silently bridge an expired lease.
+	if c.Op == "renew" {
+		if _, err := tx.Exec(ctx, "SELECT id FROM openshell_test.placements WHERE id=$1 FOR UPDATE", c.PlacementID); err != nil {
+			return empty, err
+		}
 	}
 	if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
 		return empty, err

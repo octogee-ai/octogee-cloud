@@ -278,3 +278,44 @@ func TestUsageRejectsResourceFactsOutsidePlacementEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestConflictingSequenceQuarantinesBothOwners(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		t.Run(fmt.Sprint(reverse), func(t *testing.T) {
+			s, q, original := journal(t)
+			ctx := t.Context()
+			st, err := s.Inspect(ctx, "lease")
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := st.Placement
+			p.PlacementID, p.TenantID, p.BuilderID = "lease2", "owner2", "builder2"
+			if _, err = s.db.Exec(ctx, "INSERT INTO openshell_test.placements(id,body) VALUES($1,$2)", p.PlacementID, p); err != nil {
+				t.Fatal(err)
+			}
+			other := append([]usage.Event(nil), original...)
+			for i := range other {
+				other[i].PlacementID, other[i].TenantID, other[i].BuilderID = p.PlacementID, p.TenantID, p.BuilderID
+			}
+			if reverse {
+				original, other = other, original
+			}
+			if err := s.Collect(ctx, "node", original); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Collect(ctx, "node", other); !errors.Is(err, pool.ErrConflict) {
+				t.Fatal(err)
+			}
+			for _, owner := range []usage.Event{original[0], other[0]} {
+				q.TenantID, q.BuilderID = owner.TenantID, owner.BuilderID
+				if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.SessionMS != 0 || len(r.Sessions) > 0 {
+					t.Fatal(r, err)
+				}
+			}
+			q.BuilderID = "unrelated"
+			if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 {
+				t.Fatal(r, err)
+			}
+		})
+	}
+}

@@ -158,7 +158,15 @@ func TestRejectsAmbiguousAbsence(t *testing.T) {
 		"missing token": func(p *provider) { p.sentinelMembers = `{"members":[]}` },
 		"partial":       func(p *provider) { p.sentinelMembers = `{"members":[],"next_page_token":"next"}` },
 		"null":          func(p *provider) { p.sentinelMembers = `{"members":null,"next_page_token":""}` },
-		"ambiguous":     func(p *provider) { p.inventory = append(p.inventory, p.inventory[0]) },
+		"duplicate list": func(p *provider) {
+			p.sentinelMembers = `{"members":[{"subject":"admin"}],"members":[],"next_page_token":""}`
+		},
+		"duplicate next token":   func(p *provider) { p.sentinelMembers = `{"members":[],"next_page_token":"more","next_page_token":""}` },
+		"duplicate escaped list": func(p *provider) { p.sentinelMembers = `{"members":[{}],"m\u0065mbers":[],"next_page_token":""}` },
+		"ambiguous principal": func(p *provider) {
+			p.principal = strings.Replace(p.principal, `"subject":`, `"Subject":"other","subject":`, 1)
+		},
+		"ambiguous": func(p *provider) { p.inventory = append(p.inventory, p.inventory[0]) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := fixture(t)
@@ -324,5 +332,81 @@ func TestReplacementDuringCleanup(t *testing.T) {
 	}
 	if p.client.Remove(t.Context(), target) == nil || len(p.inventory) != 2 {
 		t.Fatal("deleted replacement")
+	}
+}
+
+func TestCheckRequiresCurrentProofWithoutRepair(t *testing.T) {
+	for name, change := range map[string]func(*provider, *Target){
+		"expired admin authority": func(p *provider, _ *Target) { p.principal = strings.Replace(p.principal, "platform-admin", "user", 1) },
+		"wrong inventory marker":  func(p *provider, _ *Target) { p.inventory[0].ID = "different" },
+		"missing placement":       func(p *provider, _ *Target) { p.inventory = p.inventory[:1] },
+		"missing pin":             func(_ *provider, a *Target) { a.WorkspaceID = "" },
+		"replaced workspace":      func(p *provider, _ *Target) { p.inventory[1].ID = "other-id" },
+		"wrong generation":        func(p *provider, _ *Target) { p.inventory[1].Labels["epoch"] = "99" },
+		"revoked grant":           func(p *provider, _ *Target) { p.members = []member{} },
+		"wrong role":              func(p *provider, _ *Target) { p.members[0].Role = "admin" },
+		"foreign subject":         func(p *provider, _ *Target) { p.members[0].Subject = "foreign" },
+		"extra member":            func(p *provider, _ *Target) { p.members = append(p.members, member{Subject: "unknown", Role: "user"}) },
+		"retained workspace": func(p *provider, _ *Target) {
+			p.sandboxList = `{"sandboxes":[{"phase":"Stopped"}],"next_page_token":""}`
+		},
+		"replacement during read": func(p *provider, _ *Target) {
+			original := p.client.run
+			p.client.run = func(ctx context.Context, args ...string) ([]byte, error) {
+				if args[0] == "--workspace" {
+					p.inventory[1].ID = "replaced"
+				}
+				return original(ctx, args...)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := fixture(t)
+			a := target
+			id, err := p.client.Ensure(t.Context(), a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.WorkspaceID = id
+			if err = p.client.Check(t.Context(), a); err != nil {
+				t.Fatal(err)
+			}
+			change(p, &a)
+			if err = p.client.Check(t.Context(), a); err == nil || len(p.mutations) != 2 {
+				t.Fatalf("check incorrectly succeeded or mutated state %v %v", err, p.mutations)
+			}
+		})
+	}
+}
+
+func TestNoAdoptionGrantOrRemovalWithAmbiguousLabels(t *testing.T) {
+	for _, cause := range []string{"extra label", "duplicate owner"} {
+		t.Run(cause, func(t *testing.T) {
+			p := fixture(t)
+			a := target
+			id, err := p.client.Ensure(t.Context(), a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cause == "extra label" {
+				p.inventory[1].Labels["foreign"] = "other"
+			} else {
+				original := p.client.run
+				p.client.run = func(ctx context.Context, args ...string) ([]byte, error) {
+					raw, err := original(ctx, args...)
+					if args[0] == "workspace" && args[1] == "list" {
+						raw = []byte(strings.Replace(string(raw), `"owner":`, `"owner":"other","owner":`, 1))
+					}
+					return raw, err
+				}
+			}
+			if _, err := p.client.Ensure(t.Context(), a); err == nil {
+				t.Fatal("adopted ambiguous workspace")
+			}
+			a.WorkspaceID = id
+			if p.client.Check(t.Context(), a) == nil || p.client.Remove(t.Context(), a) == nil || len(p.mutations) != 2 {
+				t.Fatal("accepted or modified ambiguous workspace", p.mutations)
+			}
+		})
 	}
 }

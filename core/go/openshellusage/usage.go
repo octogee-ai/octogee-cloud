@@ -225,6 +225,7 @@ func (r *projection) collect(k attempt, p evidence, clockConflict bool, uncertai
 		key.id = p.start.SessionID
 		r.active = append(r.active, period)
 	case WorkloadStart:
+		key.placement, key.epoch = k.placement, k.epoch
 		key.worker, key.boot, key.id = p.start.WorkerID, p.start.BootID, p.start.WorkloadID
 	case AllocationStart:
 		key.id, key.epoch = k.placement, k.epoch
@@ -306,7 +307,7 @@ func (r *projection) summarize() (Report, error) {
 		return cmp.Or(
 			cmp.Compare(a.activity, b.activity), cmp.Compare(a.id, b.id),
 			cmp.Compare(a.worker, b.worker), cmp.Compare(a.boot, b.boot),
-			cmp.Compare(a.epoch, b.epoch), cmp.Compare(a.start, b.start),
+			cmp.Compare(a.placement, b.placement), cmp.Compare(a.epoch, b.epoch), cmp.Compare(a.start, b.start),
 		)
 	})
 	for len(spans) > 0 {
@@ -337,8 +338,8 @@ func (r *projection) summarize() (Report, error) {
 }
 
 type group struct {
-	activity, id, worker, boot string
-	epoch                      int64
+	activity, id, worker, boot, placement string
+	epoch                                 int64
 }
 
 type interval struct{ start, end int64 }

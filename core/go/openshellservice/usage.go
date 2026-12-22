@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS openshell_test.usage_sources (
     recorded bigint NOT NULL DEFAULT 0, highest bigint NOT NULL DEFAULT 0,
     conflict jsonb, PRIMARY KEY(worker,boot)
 );
+CREATE INDEX IF NOT EXISTS os_usage_disputed ON openshell_test.usage_sources
+    USING gin (conflict jsonb_path_ops) WHERE conflict IS NOT NULL;
 CREATE TABLE IF NOT EXISTS openshell_test.usage_events (
     worker text NOT NULL, boot text NOT NULL, seq bigint NOT NULL CHECK(seq>0),
     tenant text NOT NULL, builder text NOT NULL, elapsed bigint NOT NULL,
@@ -188,17 +190,27 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	// including a concurrent fence which committed after ingestion.
 	// Count on the same snapshot to reserve a single contiguous replay
 	// buffer. Bound the index scan even when the history is over budget.
-	rows, err := s.db.Query(ctx, `SELECT
-        (SELECT count(*) FROM (SELECT 1 FROM openshell_test.usage_events
-            WHERE tenant=$1 AND builder=$2 LIMIT $3) bounded),
+	// The losing owner of a sequence collision may have no primary event.
+	// Include the disputed payload in that owner's pending projection only.
+	rows, err := s.db.Query(ctx, `WITH evidence AS NOT MATERIALIZED (
+        SELECT worker,boot,body FROM openshell_test.usage_events
+        WHERE tenant=$1 AND builder=$2
+        UNION ALL
+        SELECT worker,boot,fact FROM openshell_test.usage_sources
+        CROSS JOIN LATERAL jsonb_array_elements(conflict) fact
+        WHERE conflict IS NOT NULL AND conflict @> jsonb_build_array(
+            jsonb_build_object('tenantId',$1::text,'builderId',$2::text))
+        AND fact->>'tenantId'=$1 AND fact->>'builderId'=$2
+    ) SELECT
+        (SELECT count(*) FROM (SELECT 1 FROM evidence LIMIT $3) bounded),
         e.body, s.recorded<>s.highest OR s.conflict IS NOT NULL,
         e.body->>'kind'='session_stop' AND (
             p.id IS NULL OR p.body->>'expiresAt' IS NULL OR
             (e.body->>'unixMs')::bigint > floor(1000 * extract(epoch FROM least(
                 (p.body->>'expiresAt')::timestamptz, (p.body->>'fencedAt')::timestamptz))))
-        FROM openshell_test.usage_events e JOIN openshell_test.usage_sources s USING(worker,boot)
+        FROM evidence e JOIN openshell_test.usage_sources s USING(worker,boot)
         LEFT JOIN openshell_test.placements p ON e.body->>'kind'='session_stop' AND p.id=e.body->>'placementId'
-        WHERE tenant=$1 AND builder=$2 LIMIT $3`, q.TenantID, q.BuilderID, maxEvents+1)
+        LIMIT $3`, q.TenantID, q.BuilderID, maxEvents+1)
 	if err != nil {
 		return empty, err
 	}
