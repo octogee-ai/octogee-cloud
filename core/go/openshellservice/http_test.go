@@ -189,6 +189,12 @@ type busyProvider struct {
 	done    chan struct{}
 }
 
+func (b *busyProvider) Command(ctx context.Context, c pool.Command) (pool.Result, error) {
+	if c.Op == "renew" {
+		return pool.Result{}, b.wait(ctx)
+	}
+	return pool.Result{}, nil
+}
 func (b *busyProvider) Reconcile(ctx context.Context, id string) error {
 	return b.wait(ctx)
 }
@@ -264,5 +270,37 @@ func TestExhaustedJournalDoesNotAdvertiseRetries(t *testing.T) {
 	w := post(h, "reporter", "report", `{"tenantId":"tenant-a","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`)
 	if w.Code != 422 || w.Header().Get("Retry-After") != "" {
 		t.Fatalf("status %d retry %s", w.Code, w.Header().Get("Retry-After"))
+	}
+}
+
+func TestSlowRenewalsLeaveReleaseDrainAndSweepAvailable(t *testing.T) {
+	b := &busyProvider{started: make(chan struct{}, 3), done: make(chan struct{})}
+	defer close(b.done)
+	h, err := service.NewHandler(b, []service.Principal{principal("controller")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	completed := make(chan int, 3)
+	blocked := 0
+	for range 3 {
+		go func() { completed <- post(h, "controller", "command", `{"op":"renew"}`).Code }()
+		select {
+		case <-b.started:
+			blocked++
+		case status := <-completed:
+			if status != 429 {
+				t.Fatal(status)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("renewal hung")
+		}
+	}
+	for _, op := range []string{"release", "drain", "sweep"} {
+		if w := post(h, "controller", "command", fmt.Sprintf(`{"op":"%s"}`, op)); w.Code != 200 {
+			t.Errorf("urgent %s rejected with %d", op, w.Code)
+		}
+	}
+	if blocked != 1 {
+		t.Fatalf("admitted %d simultaneous checks", blocked)
 	}
 }

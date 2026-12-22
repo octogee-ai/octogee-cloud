@@ -103,7 +103,7 @@ func TestQueueRefillAndShutdown(t *testing.T) {
 	defer func() { cancel(); wg.Wait() }()
 	q := observedQueue{make(chan string, 10)}
 	s.routes["node"] = route{"realm", q}
-	wg.Go(func() { s.Run(ctx) })
+	wg.Go(func() { s.runQueue(ctx, 100*time.Millisecond) })
 	// One slow cleanup cannot prevent all six failed reservations being
 	// attempted promptly, before the five-second expiry ticker fires.
 	deadline := time.NewTimer(4 * time.Second)
@@ -127,5 +127,59 @@ func TestQueueRefillAndShutdown(t *testing.T) {
 	wg.Wait()
 	if len(s.provider) != 0 {
 		t.Fatal("shutdown left provider operations running")
+	}
+}
+
+type heldCleanup struct {
+	started chan string
+	resume  chan struct{}
+}
+
+func (b *heldCleanup) Ensure(context.Context, worker.Target) (string, error) {
+	return "provider-id", nil
+}
+func (b *heldCleanup) Check(context.Context, worker.Target) error { return nil }
+func (b *heldCleanup) Remove(ctx context.Context, t worker.Target) error {
+	b.started <- t.PlacementID
+	select {
+	case <-b.resume:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestRenewUnderCleanupPressureAndFinishStartedWork(t *testing.T) {
+	s := queued(t, 4, 0)
+	b := &heldCleanup{started: make(chan string, 4), resume: make(chan struct{})}
+	s.routes["node"] = route{"realm", b}
+	renewal := confirmedLease(t, s)
+	stop, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	wg.Go(func() { s.Run(stop) })
+	finish := sync.OnceFunc(func() { cancel(); close(b.resume); wg.Wait() })
+	defer finish()
+	var started []string
+	for range 2 {
+		select {
+		case id := <-b.started:
+			started = append(started, id)
+		case <-time.After(3 * time.Second):
+			t.Fatal("cleanup queue stalled", started)
+		}
+	}
+	result, err := s.Command(t.Context(), renewal)
+	if err != nil || !result.Placement.ExpiresAt.After(renewal.ExpiresAt) {
+		t.Fatal("cleanup backlog prevented renewal", err)
+	}
+	finish()
+	if len(b.started) != 0 {
+		t.Fatal("queue dispatched unstarted work after cancellation")
+	}
+	for _, id := range started {
+		r, err := s.Inspect(t.Context(), id)
+		if err != nil || r.RemovedAt == nil {
+			t.Fatal("dropped in-flight cleanup", id, err)
+		}
 	}
 }

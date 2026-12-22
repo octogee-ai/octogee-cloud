@@ -26,29 +26,41 @@ func (s *Service) Reconcile(ctx context.Context, id string) error {
 	return err
 }
 
-// A renewal shares the placement fence and provider budget with reconciliation.
-// It can only observe an active workspace and extend its current live generation.
-// Never wait for capacity on the controller lane needed by release and drain.
 func (s *Service) reconcile(ctx context.Context, id string, renewal *pool.Command) (pool.Result, error) {
+	return s.runProvider(ctx, ctx, id, renewal)
+}
+
+// stop prevents new work during queue shutdown. work gives provider calls
+// already in progress time to record their outcome before cancellation.
+func (s *Service) runProvider(stop, work context.Context, id string, renewal *pool.Command) (pool.Result, error) {
 	if id == "" || len(id) > 63 {
 		return pool.Result{}, pool.ErrInvalid
 	}
-	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	ctx, cancel := context.WithTimeout(work, 35*time.Second)
 	defer cancel()
+	// One additional read-only check can run even when the two background
+	// slots are full. A queue backlog must not silently expire healthy leases.
+	lane := s.provider
 	if renewal != nil {
+		lane = s.renewal
 		select {
-		case s.provider <- struct{}{}:
+		case lane <- struct{}{}:
 		default:
 			return pool.Result{}, pool.ErrCapacity
 		}
 	} else {
 		select {
-		case s.provider <- struct{}{}:
+		case lane <- struct{}{}:
+		case <-stop.Done():
+			return pool.Result{}, stop.Err()
 		case <-ctx.Done():
 			return pool.Result{}, ctx.Err()
 		}
 	}
-	defer func() { <-s.provider }()
+	defer func() { <-lane }()
+	if err := stop.Err(); err != nil {
+		return pool.Result{}, err
+	}
 	var result pool.Result
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var locked bool
@@ -61,6 +73,7 @@ func (s *Service) reconcile(ctx context.Context, id string, renewal *pool.Comman
 		var p pool.Placement
 		var now time.Time
 		var removed bool
+		sampled := time.Now()
 		err := tx.QueryRow(ctx, "SELECT body,clock_timestamp(),removed_at IS NOT NULL FROM openshell_test.placements WHERE id=$1", id).Scan(&p, &now, &removed)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return pool.ErrStale
@@ -77,20 +90,40 @@ func (s *Service) reconcile(ctx context.Context, id string, renewal *pool.Comman
 			renewal.Epoch != p.Epoch || !renewal.ExpiresAt.Equal(p.ExpiresAt)) {
 			return pool.ErrStale
 		}
-		switch p.Phase {
-		case "reserved":
+		// Convert the DB-clock lease to a local monotonic deadline before any
+		// realm lock wait. Sample before sending the query, so query latency
+		// can only shorten available time. Fenced cleanup has no lease limit.
+		lease := ctx
+		if p.Phase == "reserved" || p.Phase == "active" {
+			var endLease context.CancelFunc
+			lease, endLease = context.WithDeadline(ctx, sampled.Add(p.ExpiresAt.Sub(now)))
+			defer endLease()
+			if lease.Err() != nil {
+				return pool.ErrStale
+			}
+		}
+		if p.Phase == "reserved" {
 			// Serialize inventory and admission per realm across replicas. Two
 			// concurrent creates must not both take the last inventory slot.
-			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))", p.Realm, realmLock); err != nil {
+			if _, err := tx.Exec(lease, "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))", p.Realm, realmLock); err != nil {
 				return err
 			}
-			if err := tx.QueryRow(ctx, "SELECT body,clock_timestamp() FROM openshell_test.placements WHERE id=$1", id).Scan(&p, &now); err != nil {
+			if err := tx.QueryRow(lease, "SELECT body,clock_timestamp() FROM openshell_test.placements WHERE id=$1", id).Scan(&p, &now); err != nil {
 				return err
 			}
 			if p.Phase != "reserved" || !now.Before(p.ExpiresAt) {
 				return pool.ErrStale
 			}
-			uid, err := r.client.Ensure(ctx, t)
+		}
+		if err := stop.Err(); err != nil {
+			return err
+		}
+		if err := lease.Err(); err != nil {
+			return err
+		}
+		switch p.Phase {
+		case "reserved":
+			uid, err := r.client.Ensure(lease, t)
 			if err != nil {
 				return err
 			}
@@ -106,10 +139,7 @@ func (s *Service) reconcile(ctx context.Context, id string, renewal *pool.Comman
 			_, err := tx.Exec(ctx, "UPDATE openshell_test.placements SET removed_at=clock_timestamp() WHERE id=$1", id)
 			return err
 		case "active":
-			if !now.Before(p.ExpiresAt) {
-				return pool.ErrStale
-			}
-			if err := r.client.Check(ctx, t); err != nil {
+			if err := r.client.Check(lease, t); err != nil {
 				return err
 			}
 			// A concurrent release, drain or lease expiration wins, even when

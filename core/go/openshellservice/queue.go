@@ -67,8 +67,20 @@ func (s *Service) claim(ctx context.Context, limit int, cleanupFirst bool) ([]st
 // of waiting another poll interval. Never reserve more background work than
 // the local provider can handle. Reconcile bounds each attempt separately.
 func (s *Service) Run(ctx context.Context) {
+	s.runQueue(ctx, 15*time.Second)
+}
+
+func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
+	// Cancel claims and sweeps immediately. Let started provider calls
+	// finish or time out within the same grace period as the HTTP server.
+	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
 	var wg sync.WaitGroup
-	defer wg.Wait()
+	defer func() {
+		deadline := time.AfterFunc(grace, cancel)
+		defer deadline.Stop()
+		wg.Wait()
+	}()
 	wg.Go(func() {
 		ticker := time.NewTicker(queuePoll)
 		defer ticker.Stop()
@@ -110,10 +122,13 @@ func (s *Service) Run(ctx context.Context) {
 					cleanupFirst = !cleanupFirst
 				}
 				for _, id := range ids {
+					if ctx.Err() != nil {
+						return
+					}
 					running++
 					wg.Go(func() {
 						defer func() { completed <- struct{}{} }()
-						if err := s.Reconcile(ctx, id); err != nil && ctx.Err() == nil {
+						if _, err := s.runProvider(ctx, work, id, nil); err != nil && ctx.Err() == nil {
 							slog.Warn("OpenShell placement reconciliation pending")
 						}
 					})

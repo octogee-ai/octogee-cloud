@@ -21,10 +21,17 @@ func TestShutdownDrainsInFlightHandler(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
 	started := make(chan struct{})
+	queueStopped := make(chan struct{})
 	draining := make(chan struct{})
 	server := &http.Server{TLSConfig: certs.TLS.Clone(), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(started)
 		<-draining
+		select {
+		case <-queueStopped:
+		case <-time.After(time.Second):
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
 		if r.Context().Err() != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -33,7 +40,9 @@ func TestShutdownDrainsInFlightHandler(t *testing.T) {
 	})}
 	server.RegisterOnShutdown(func() { close(draining) })
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, server, listener, func(work context.Context) { <-work.Done() }) }()
+	go func() {
+		done <- serve(ctx, server, listener, func(work context.Context) { <-work.Done(); close(queueStopped) })
+	}()
 	status := make(chan int, 1)
 	client := certs.Client()
 	client.Timeout = 5 * time.Second

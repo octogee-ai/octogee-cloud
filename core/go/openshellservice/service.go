@@ -6,7 +6,13 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"net"
+	"net/netip"
+	"net/url"
+	"regexp"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -28,6 +34,7 @@ type Service struct {
 	db       *pgxpool.Pool
 	routes   map[string]route
 	provider chan struct{}
+	renewal  chan struct{}
 }
 
 const schema = `
@@ -52,10 +59,88 @@ CREATE INDEX IF NOT EXISTS os_leased ON openshell_test.placements ((body->>'phas
  WHERE body->>'phase' IN ('reserved','active');
 `
 
+var dnsLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// Use one authority for the CLI, capacity and persistent route ownership.
+// DNS aliases still require operator validation when provisioning a realm.
+func canonicalEndpoint(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || raw != "https://"+u.Host || strings.ContainsAny(u.Host, "\\%") {
+		return "", pool.ErrInvalid
+	}
+	host, port, err := net.SplitHostPort(u.Host)
+	if err != nil {
+		return "", pool.ErrInvalid
+	}
+	number, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || number == 0 {
+		return "", pool.ErrInvalid
+	}
+	host = strings.TrimSuffix(host, ".")
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.Unmap().String()
+	} else {
+		host = strings.ToLower(host)
+		if len(host) > 253 || strings.Contains(u.Host, "[") {
+			return "", pool.ErrInvalid
+		}
+		labels := strings.Split(host, ".")
+		for _, label := range labels {
+			if !dnsLabel.MatchString(label) {
+				return "", pool.ErrInvalid
+			}
+		}
+		// Avoid short or non-decimal IPv4 forms interpreted differently by URL clients.
+		last := labels[len(labels)-1]
+		if _, err := strconv.ParseUint(last, 0, 64); err == nil || strings.Trim(last, "0123456789") == "" {
+			return "", pool.ErrInvalid
+		}
+	}
+	return "https://" + net.JoinHostPort(host, strconv.FormatUint(number, 10)), nil
+}
+
+// Older installations stored raw URLs. Normalize retired authorities too.
+// A unique constraint collision aborts startup and rolls back all changes.
+func normalizeExistingRoutes(ctx context.Context, tx pgx.Tx) error {
+	rows, err := tx.Query(ctx, "SELECT worker, endpoint FROM openshell_test.routes")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var updates pgx.Batch
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			return err
+		}
+		endpoint, err := canonicalEndpoint(raw)
+		if err != nil {
+			return err
+		}
+		if endpoint != raw {
+			updates.Queue("UPDATE openshell_test.routes SET endpoint=$1 WHERE worker=$2", endpoint, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if updates.Len() == 0 {
+		return nil
+	}
+	return tx.SendBatch(ctx, &updates).Close()
+}
+
 func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config) (*Service, error) {
-	s := &Service{db: db, routes: make(map[string]route), provider: make(chan struct{}, 2)}
+	s := &Service{db: db, routes: make(map[string]route), provider: make(chan struct{}, 2), renewal: make(chan struct{}, 1)}
+	routes = maps.Clone(routes)
 	realms, endpoints := map[string]bool{}, map[string]bool{}
 	for id, c := range routes {
+		endpoint, err := canonicalEndpoint(c.Endpoint)
+		if err != nil {
+			return nil, err
+		}
+		c.Endpoint = endpoint
+		routes[id] = c
 		if !pool.ValidWorkerID(id) || realms[c.Realm] || endpoints[c.Endpoint] {
 			return nil, pool.ErrInvalid
 		}
@@ -74,6 +159,9 @@ func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config)
 		if _, err := tx.Exec(ctx, schema+usageSchema+`
  CREATE INDEX IF NOT EXISTS os_usage_placement_time ON openshell_test.usage_events
  ((body->>'placementId'), ((body->>'unixMs')::bigint));`); err != nil {
+			return err
+		}
+		if err := normalizeExistingRoutes(ctx, tx); err != nil {
 			return err
 		}
 		// Bind every realm to the same authority and pinned inventory marker
@@ -149,23 +237,14 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 	if err := tx.QueryRow(ctx, "SELECT body FROM openshell_test.control WHERE singleton FOR UPDATE").Scan(&state); err != nil {
 		return empty, err
 	}
-	// A collector or inventory check can hold a row lock. Sample the
-	// renewal time only after obtaining the placement lock so no wait
-	// during the final write can silently bridge an expired lease.
-	if c.Op == "renew" {
-		if _, err := tx.Exec(ctx, "SELECT id FROM openshell_test.placements WHERE id=$1 FOR UPDATE", c.PlacementID); err != nil {
-			return empty, err
-		}
-	}
-	if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
-		return empty, err
-	}
 	state.Placements = map[string]pool.Placement{}
 	state.Latest = map[string]string{}
 	state.Leased = map[string]bool{}
 	query := "SELECT body FROM openshell_test.placements WHERE id=$1"
 	args := []any{c.PlacementID}
 	switch c.Op {
+	case "renew", "confirm", "release":
+		query += " FOR UPDATE"
 	case "reserve":
 		name := pool.WorkspaceName(c.AgentID)
 		query += ` OR id=(SELECT id FROM openshell_test.placements WHERE body->>'workspaceName'=$2 ORDER BY (body->>'epoch')::numeric DESC LIMIT 1)`
@@ -177,9 +256,9 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 			query += " AND body->>'workerId'=$1"
 			args = []any{c.WorkerID}
 		} else {
-			query += " AND (body->>'expiresAt')::timestamptz <= $1"
-			args = []any{now}
+			query += " AND (body->>'expiresAt')::timestamptz <= statement_timestamp()"
 		}
+		query += ` ORDER BY id COLLATE "C" FOR UPDATE`
 	case "verify":
 		var removed *time.Time
 		err := tx.QueryRow(ctx, "SELECT removed_at FROM openshell_test.placements WHERE id=$1 FOR UPDATE", c.PlacementID).Scan(&removed)
@@ -222,6 +301,12 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 		}
 	}
 	if err := rows.Err(); err != nil {
+		return empty, err
+	}
+	// Match the collector's lock order before sampling the transition
+	// time. A slow collector must never commit a start after a backdated
+	// fence. Expirations during this sweep wait for the next sweep.
+	if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
 		return empty, err
 	}
 	before := state.Revision
