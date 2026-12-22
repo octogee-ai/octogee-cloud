@@ -183,7 +183,7 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 	for _, op := range ops {
 		canSupersede := drainSupersede && parkedID != "" && UntouchedBackgroundPrewarm(op, parkedID)
 		if drainSupersede && m.Drain && parkedID == "" && len(ops) == 1 {
-			canSupersede, err = staleDrainPrewarm(ctx, tx, u, op)
+			canSupersede, err = staleDrainPrewarm(ctx, tx, u, op, rows[0], m.Pair != "")
 			if err != nil {
 				return "", err
 			}

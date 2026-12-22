@@ -2,23 +2,24 @@ package adminapi
 
 import (
 	"context"
+	"reflect"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
-// A later lease can return to parked without ever allocating a computer.
+// A newer lease may still await a target or return to parked without one.
 // Only the old allocation, never the missing lease target, can identify the
 // stalled background work. The caller has already checked the serving owner,
 // migration fences and Shared replacement pair in this transaction.
-func staleDrainPrewarm(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, op platformstate.OperationRecord) (bool, error) {
+func staleDrainPrewarm(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, op platformstate.OperationRecord, source platformstate.GatewayAssignment, paired bool) (bool, error) {
 	id := ptrStringValue(op.GatewayID)
 	l := u.ActivationLease
 	gen, ok := parseJSONNumberInt64(op.Input["generation"])
 	current, valid := parseJSONNumberInt64(l["generation"])
 	if id == "" || !UntouchedBackgroundPrewarm(op, id) || op.Input["gatewayId"] != id ||
 		op.Input["environmentRollout"] != true || op.Input["uid"] != u.UID || ptrStringValue(op.InputUID) != u.UID ||
-		!ok || gen < 1 || !valid || current <= gen || l["status"] != "parked" ||
+		!ok || gen < 1 || !valid || current <= gen ||
 		l["targetGatewayId"] != nil || l["pendingDemand"] != nil || asString(l["leaseId"]) == "" ||
 		!resumablePark(op) || rollbackNumber(op.StallPark["parkedAt"]) < op.CreatedAt || op.StallPark["reason"] != "repeated-failure" ||
 		!attemptHistoryNeverRanSteps(op.AttemptHistory) || op.LastResumedAt != nil {
@@ -26,11 +27,25 @@ func staleDrainPrewarm(ctx context.Context, tx *platformstate.Store, u *platform
 	}
 	root, err := tx.Gateways.GetRoot(ctx, id)
 	if err != nil || !ParkedCandidate(root, u, u.UID) || root.DesiredStatus != "paused" || root.LiveRelease == nil ||
-		root.LatestRelease != root.DesiredRelease || root.DesiredRelease < *root.LiveRelease ||
+		root.DesiredRelease < *root.LiveRelease ||
 		ptrStringValue(root.BuilderSlug) != ptrStringValue(u.Slug) || root.Allocation.EphemeralHomeGiB != nil ||
 		int64(root.Allocation.Generation) != gen || root.Allocation.LeaseID == "" || strings.HasPrefix(root.Allocation.LeaseID, "operator-") ||
 		asString(u.Home.HomeDisk["id"]) == "" || len(u.Home.HomeErasure) != 0 {
 		return false, err
+	}
+	requested := l["status"] == "requested"
+	switch {
+	case requested:
+		// Preserve the wake request. Normal Shared cutover rebinds it to the
+		// new source. Legacy unbound requests cannot establish this authority.
+		if !paired || source.SharedSurgeForwardRecovery != nil || l["sourceGatewayId"] != source.GatewayID ||
+			rollbackNumber(l["sourceAssignmentEpoch"]) != int64(source.Epoch) || root.DesiredRelease != *root.LiveRelease ||
+			root.LatestRelease <= root.DesiredRelease || root.UpdatedBy == "" || op.Attempts == nil || *op.Attempts < 1 ||
+			len(op.AttemptHistory) != *op.Attempts || op.LastProgressAt != nil || op.ResumeCount != nil {
+			return false, nil
+		}
+	case l["status"] != "parked" || root.LatestRelease != root.DesiredRelease:
+		return false, nil
 	}
 	occupants, err := tx.Gateways.ListAssignments(ctx, id, 0)
 	if err != nil || len(occupants) != 0 {
@@ -49,8 +64,12 @@ func staleDrainPrewarm(ctx context.Context, tx *platformstate.Store, u *platform
 	if err != nil {
 		return false, err
 	}
+	rollbackConfirmed := false
 	needsRoll := root.DesiredRelease != *root.LiveRelease
 	for _, other := range ops {
+		if requested && other.ID == root.UpdatedBy {
+			rollbackConfirmed = rolledBackDrainRetry(other, op, root, rt, u, source)
+		}
 		if other.ID == op.ID || other.Status != "pending" && other.Status != "running" {
 			continue
 		}
@@ -66,5 +85,24 @@ func staleDrainPrewarm(ctx context.Context, tx *platformstate.Store, u *platform
 			needsRoll = false
 		}
 	}
-	return !needsRoll, nil
+	return !needsRoll && (!requested || rollbackConfirmed), nil
+}
+
+// A higher latest release can be history rather than a queued rollout. Accept
+// only an identical, unstarted retry of the update that parked this exact VM
+// back at its live release. This is not evidence that the guest is healthy.
+func rolledBackDrainRetry(prior, retry platformstate.OperationRecord, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, source platformstate.GatewayAssignment) bool {
+	out := prior.Output
+	disks := rebuildMap(out["guestDisks"])
+	return prior.Kind == "prewarm-gateway" && prior.Status == "failed" && prior.RolledBack != nil && *prior.RolledBack &&
+		prior.CompletedAt != nil && *prior.CompletedAt <= retry.CreatedAt && prior.StartedAt != nil && *prior.StartedAt <= *prior.CompletedAt &&
+		ptrStringValue(prior.GatewayID) == root.GatewayID && ptrStringValue(prior.InputUID) == owner.UID &&
+		sourceSHAPattern.MatchString(asString(retry.Input["sourceSha"])) && reflect.DeepEqual(prior.Input, retry.Input) &&
+		out["retainedVersion"] == "1" && out["prewarmState"] == "parked" && out["sourceGatewayId"] == source.GatewayID &&
+		rollbackNumber(out["sourceAssignmentEpoch"]) == int64(source.Epoch) && rollbackNumber(out["release"]) == int64(root.LatestRelease) &&
+		rollbackNumber(out["previousRelease"]) == int64(rt.Release) && out["previousInstanceId"] == rt.VM["instanceId"] &&
+		out["instanceId"] == rt.VM["instanceId"] && rollbackNumber(rt.VMInstance["replicas"]) == 0 &&
+		disks["homeDiskId"] == owner.Home.HomeDisk["id"] && positiveIdentity.MatchString(asString(disks["bootDiskId"])) &&
+		disks["bootDiskId"] != disks["homeDiskId"] && rt.VMHome["checkpointRequestedAt"] == nil &&
+		rt.VMHome["parkRequestedAt"] == nil && rt.VMHome["returnOperationId"] == nil
 }

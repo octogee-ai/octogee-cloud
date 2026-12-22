@@ -11,6 +11,15 @@ import (
 )
 
 func TestPostgresSharedDrainWithRequestedLease(t *testing.T) {
+	testRequestedLeaseDrain(t, false)
+}
+
+func TestPostgresSharedDrainWithStalledPrewarmAfterRollback(t *testing.T) {
+	testRequestedLeaseDrain(t, true)
+}
+
+func testRequestedLeaseDrain(t *testing.T, staleRetry bool) {
+	t.Helper()
 	ctx := t.Context()
 	f := placementFixture{t: t, db: postgresAdminFixture(t), now: 50000}
 	const uid, slug, from, to = "req-owner", "mara", "shared-old", "shared-new"
@@ -53,12 +62,19 @@ func TestPostgresSharedDrainWithRequestedLease(t *testing.T) {
 
 	// Targetless requested lease on draining source is admitted.
 	f.check(f.db.Users.SetActivationLease(ctx, uid, placementRow{"status": "requested", "leaseId": "wake-lease", "generation": 2, "sourceGatewayId": from, "sourceAssignmentEpoch": epoch, "targetGatewayId": nil, "entitlementTier": "builder-m", "sizingTier": "m"}, platformstate.ActivationLeaseFence{}))
+	var verify func()
+	if staleRetry {
+		verify = prepareStalledPrewarm(t, f, a, &move)
+	}
 	for _, dry := range []bool{true, false} {
 		if _, err := move.Enqueue(ctx, f.db, f.now, dry); err != nil {
 			t.Fatalf("drain enqueue (dry=%v) failed: %v", dry, err)
 		}
 	}
 
+	if staleRetry {
+		verify()
+	}
 	op, err := f.db.Journal.GetOperation(ctx, move.ID)
 	f.check(err)
 	state, err := migration.ReadMove(ctx, f.db, *op)
