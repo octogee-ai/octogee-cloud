@@ -235,6 +235,9 @@ func TestSmallestResourceLimitsAdmissions(t *testing.T) {
 	c := request("next")
 	c.Resources.MemoryMiB = math.MaxInt64
 	reject(t, s, c, start, pool.ErrCapacity)
+	// The tenant now fits. Only the already occupied worker would overflow.
+	c.TenantID = "tenant-b"
+	reject(t, s, c, start, pool.ErrCapacity)
 	c.Resources.MemoryMiB = 0
 	reject(t, s, c, start, pool.ErrInvalid)
 }

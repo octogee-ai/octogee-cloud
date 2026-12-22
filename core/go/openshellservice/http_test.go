@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -163,13 +164,58 @@ func TestRejectUnverifiedOrOutOfScopeClient(t *testing.T) {
 		{"worker", "collect", `[{"workerId":"worker-a","environment":"test"},{"workerId":"worker-b","environment":"test"}]`},
 		{"worker", "collect", `[{"workerId":"worker-a","environment":"prod"}]`},
 		{"worker", "report", `{"tenantId":"tenant-a","environment":"test"}`},
-		{"reporter", "report", `{"tenantId":"tenant-b","environment":"test"}`},
-		{"reporter", "report", `{"tenantId":"tenant-a","environment":"prod"}`},
 	} {
 		w := post(h, tc.role, tc.path, tc.body)
 		if w.Code < 400 || len(b.calls) != 0 {
 			t.Fatalf("%s %s status %d calls %v", tc.role, tc.path, w.Code, b.calls)
 		}
+	}
+}
+
+func TestReportScopeRequiresMatchingTenantAndEnvironment(t *testing.T) {
+	b := new(backend)
+	h, err := service.NewHandler(b, []service.Principal{principal("reporter")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{
+		`{"tenantId":"tenant-b","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`,
+		`{"tenantId":"tenant-a","builderId":"b","environment":"prod","fromMs":0,"toMs":3000}`,
+	} {
+		if w := post(h, "reporter", "report", body); w.Code != http.StatusForbidden || len(b.calls) != 0 {
+			t.Fatalf("report %s status %d calls %v", body, w.Code, b.calls)
+		}
+	}
+}
+
+type delayedBody struct {
+	io.Reader
+	until time.Time
+	read  bool
+}
+
+func (d *delayedBody) Read(buf []byte) (int, error) {
+	d.read = true
+	time.Sleep(time.Until(d.until))
+	return d.Reader.Read(buf)
+}
+
+func TestControllerExpiresDuringBodyRead(t *testing.T) {
+	b := new(backend)
+	h, err := service.NewHandler(b, []service.Principal{principal("controller")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := &delayedBody{Reader: strings.NewReader(`{"op":"drain","workerId":"worker-a","realm":"alpha"}`)}
+	r := httptest.NewRequest("POST", "https://pool.test/v1/command", body)
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	body.until = time.Now().Add(250 * time.Millisecond)
+	leaf := &x509.Certificate{Raw: []byte("controller"), NotAfter: body.until}
+	r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	h.ServeHTTP(w, r)
+	if !body.read || w.Code != http.StatusForbidden || len(b.calls) != 0 {
+		t.Fatalf("read %v status %d calls %v", body.read, w.Code, b.calls)
 	}
 }
 

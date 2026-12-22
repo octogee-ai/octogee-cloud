@@ -81,42 +81,44 @@ type Worker struct {
 }
 
 type Placement struct {
-	PlacementID   string    `json:"placementId"`
-	WorkerID      string    `json:"workerId"`
-	Realm         string    `json:"realm"`
-	Region        string    `json:"region"`
-	TenantID      string    `json:"tenantId"`
-	BuilderID     string    `json:"builderId"`
-	GatewayID     string    `json:"gatewayId"`
-	AgentID       string    `json:"agentId"`
-	Epoch         uint64    `json:"epoch"`
-	Resources     Resources `json:"resources"`
-	WorkspaceName string    `json:"workspaceName"`
-	WorkspaceID   string    `json:"workspaceId,omitempty"`
-	Phase         string    `json:"phase"`
-	ReservedAt    time.Time `json:"reservedAt"`
-	ExpiresAt     time.Time `json:"expiresAt"`
-	ConfirmedAt   time.Time `json:"confirmedAt,omitzero"`
-	FencedAt      time.Time `json:"fencedAt,omitzero"`
-	Receipt       *Receipt  `json:"receipt,omitempty"`
+	RemovalGeneration uint64    `json:"removalGeneration,omitempty"`
+	PlacementID       string    `json:"placementId"`
+	WorkerID          string    `json:"workerId"`
+	Realm             string    `json:"realm"`
+	Region            string    `json:"region"`
+	TenantID          string    `json:"tenantId"`
+	BuilderID         string    `json:"builderId"`
+	GatewayID         string    `json:"gatewayId"`
+	AgentID           string    `json:"agentId"`
+	Epoch             uint64    `json:"epoch"`
+	Resources         Resources `json:"resources"`
+	WorkspaceName     string    `json:"workspaceName"`
+	WorkspaceID       string    `json:"workspaceId,omitempty"`
+	Phase             string    `json:"phase"`
+	ReservedAt        time.Time `json:"reservedAt"`
+	ExpiresAt         time.Time `json:"expiresAt"`
+	ConfirmedAt       time.Time `json:"confirmedAt,omitzero"`
+	FencedAt          time.Time `json:"fencedAt,omitzero"`
+	Receipt           *Receipt  `json:"receipt,omitempty"`
 }
 
 // Receipt is attested by an authenticated cleaner, never by a gateway or tenant.
 // Quiesced requires a backend fence against late creates. Complete covers all
 // inventory pages, resources, membership and retained artifacts in this realm.
 type Receipt struct {
-	ID            string    `json:"id"`
-	WorkerID      string    `json:"workerId"`
-	Realm         string    `json:"realm"`
-	PlacementID   string    `json:"placementId"`
-	Epoch         uint64    `json:"epoch"`
-	WorkspaceName string    `json:"workspaceName"`
-	WorkspaceID   string    `json:"workspaceId,omitempty"`
-	VerifiedAt    time.Time `json:"verifiedAt"`
-	AdminScope    bool      `json:"adminScope"`
-	Complete      bool      `json:"complete"`
-	Absent        bool      `json:"absent"`
-	Quiesced      bool      `json:"quiesced"`
+	RemovalGeneration uint64    `json:"removalGeneration,omitempty"`
+	ID                string    `json:"id"`
+	WorkerID          string    `json:"workerId"`
+	Realm             string    `json:"realm"`
+	PlacementID       string    `json:"placementId"`
+	Epoch             uint64    `json:"epoch"`
+	WorkspaceName     string    `json:"workspaceName"`
+	WorkspaceID       string    `json:"workspaceId,omitempty"`
+	VerifiedAt        time.Time `json:"verifiedAt"`
+	AdminScope        bool      `json:"adminScope"`
+	Complete          bool      `json:"complete"`
+	Absent            bool      `json:"absent"`
+	Quiesced          bool      `json:"quiesced"`
 }
 
 type Result struct {
@@ -372,6 +374,9 @@ func (s *State) transition(c Command, now time.Time) (Result, error) {
 			return Result{}, ErrInvalid
 		}
 		proof := *c.Receipt
+		if proof.RemovalGeneration != p.RemovalGeneration || proof.RemovalGeneration > math.MaxInt64 {
+			return Result{}, ErrConflict
+		}
 		proof.VerifiedAt = proof.VerifiedAt.UTC()
 		if p.Phase == "verified" {
 			if p.Receipt == nil || *p.Receipt != proof {

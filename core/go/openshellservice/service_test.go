@@ -444,3 +444,115 @@ func TestFenceWaitsForCollector(t *testing.T) {
 		})
 	}
 }
+
+// Only this controller sees the shifted database clock. No host clock or
+// global PostgreSQL setting is modified.
+func shiftedClock(t *testing.T, s *Service, sample time.Time) *Service {
+	t.Helper()
+	ctx := t.Context()
+	if _, err := s.db.Exec(ctx, fmt.Sprintf(`CREATE FUNCTION openshell_test.clock_timestamp() RETURNS timestamptz LANGUAGE SQL VOLATILE
+ AS $$ SELECT '%s'::timestamptz $$`, sample.UTC().Format(time.RFC3339Nano))); err != nil {
+		t.Fatal(err)
+	}
+	cfg := s.db.Config()
+	cfg.ConnConfig.RuntimeParams["search_path"] = "openshell_test, pg_catalog"
+	db, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	controller, err := New(ctx, db, testRoutes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller.routes["node"] = s.routes["node"]
+	return controller
+}
+
+func TestRecheckRollbackWithdrawsOldProof(t *testing.T) {
+	s, proof, _ := removedPlacement(t)
+	ctx := t.Context()
+	st, err := s.Inspect(ctx, proof.PlacementID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back := shiftedClock(t, s, st.Placement.FencedAt)
+	if err := back.Recheck(ctx, proof.PlacementID); err != nil {
+		t.Fatal(err)
+	}
+	next, err := s.Inspect(ctx, proof.PlacementID)
+	if err != nil || next.RemovedAt == nil || next.RemovedAt.After(proof.VerifiedAt) {
+		t.Fatal("expected clock rollback during rescan", next, err)
+	}
+	if _, err := s.Verify(ctx, proof); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("accepted proof issued before rescan", err)
+	}
+	if next.Placement.RemovalGeneration != 1 {
+		t.Fatal("missing rescan generation", next)
+	}
+	proof.RemovalGeneration = next.Placement.RemovalGeneration
+	proof.VerifiedAt = *next.RemovedAt
+	for range 2 {
+		if _, err := s.Verify(ctx, proof); err != nil {
+			t.Fatal("current proof or replay rejected", err)
+		}
+	}
+	proof.RemovalGeneration--
+	if _, err := s.Verify(ctx, proof); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("replayed a different generation", err)
+	}
+}
+
+func TestRecheckGenerationExhaustion(t *testing.T) {
+	s, proof, _ := removedPlacement(t)
+	ctx := t.Context()
+	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{removalGeneration}','9223372036854775807') WHERE id=$1`, proof.PlacementID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Recheck(ctx, proof.PlacementID); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("generation overflow", err)
+	}
+	st, err := s.Inspect(ctx, proof.PlacementID)
+	if err != nil || st.RemovedAt == nil || st.Placement.RemovalGeneration != 9223372036854775807 {
+		t.Fatal("changed exhausted generation", st, err)
+	}
+}
+
+func TestCommittedStartCannotBeBackdated(t *testing.T) {
+	for _, op := range []string{"release", "drain"} {
+		t.Run(op, func(t *testing.T) {
+			s := configured(t)
+			ctx := t.Context()
+			r, err := s.Command(ctx, request(1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := r.Placement
+			at := awaitDBTime(t, ctx, s, time.UnixMilli(p.ReservedAt.UnixMilli()+2))
+			start := usage.Event{Version: 1, Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, WorkerID: p.WorkerID, BootID: "boot", Sequence: 1, PlacementID: p.PlacementID, Epoch: 1, AttemptID: "a", Kind: usage.AllocationStart, UnixMS: at.UnixMilli(), MonotonicMS: 100}
+			if err := s.Collect(ctx, p.WorkerID, []usage.Event{start}); err != nil {
+				t.Fatal(err)
+			}
+			if op == "drain" {
+				// Simulate the first startup over an earlier TEST journal.
+				if _, err := s.db.Exec(ctx, "DROP TABLE openshell_test.usage_clock"); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := New(ctx, s.db, testRoutes()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			back := shiftedClock(t, s, p.ReservedAt.Add(time.Microsecond))
+			c := pool.Command{Op: op, WorkerID: p.WorkerID, Realm: p.Realm, PlacementID: p.PlacementID, Epoch: p.Epoch}
+			if _, err := back.Command(ctx, c); !errors.Is(err, pool.ErrStale) {
+				t.Fatal("accepted backdated fence", err)
+			}
+			if _, err := s.Command(ctx, c); err != nil {
+				t.Fatal("failed to fence after recovery", err)
+			}
+			if err := s.Collect(ctx, p.WorkerID, []usage.Event{start}); err != nil {
+				t.Fatal("lost exact start replay", err)
+			}
+		})
+	}
+}

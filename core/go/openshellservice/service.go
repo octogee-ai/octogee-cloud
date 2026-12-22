@@ -368,8 +368,15 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 	// Match the collector's lock order before sampling the transition
 	// time. A slow collector must never commit a start after a backdated
 	// fence. Expirations during this sweep wait for the next sweep.
-	if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
+	// A committed start cannot be fenced retroactively, even if the
+	// database clock regresses after collection. Read a fresh snapshot
+	// after the placement lock wait, without locking collector rows.
+	var usageAt *time.Time
+	if err := tx.QueryRow(ctx, "SELECT clock_timestamp(), "+usageFloor).Scan(&now, &usageAt); err != nil {
 		return empty, err
+	}
+	if usageAt != nil && now.Before(*usageAt) {
+		return empty, pool.ErrStale
 	}
 	before, observed := state.Revision, state.ObservedAt
 	r, err := state.Apply(c, now)

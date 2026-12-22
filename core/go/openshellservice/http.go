@@ -192,7 +192,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return err == nil || errors.Is(err, http.ErrNotSupported)
 	}
 	decode := func(v any) bool { return dec.Decode(v) == nil && finishBody() }
-	var out any
+	var dispatch func() (any, error)
 	switch r.URL.Path {
 	case "/v1/command":
 		var c pool.Command
@@ -220,7 +220,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
-		out, err = h.api.Command(ctx, c)
+		dispatch = func() (any, error) { return h.api.Command(ctx, c) }
 	case "/v1/reconcile", "/v1/recheck", "/v1/inspect":
 		var req struct {
 			PlacementID string `json:"placementId"`
@@ -231,11 +231,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch r.URL.Path {
 		case "/v1/inspect":
-			out, err = h.api.Inspect(ctx, req.PlacementID)
+			dispatch = func() (any, error) { return h.api.Inspect(ctx, req.PlacementID) }
 		case "/v1/recheck":
-			err = h.api.Recheck(ctx, req.PlacementID)
+			dispatch = func() (any, error) { return nil, h.api.Recheck(ctx, req.PlacementID) }
 		case "/v1/reconcile":
-			err = h.api.Reconcile(ctx, req.PlacementID)
+			dispatch = func() (any, error) { return nil, h.api.Reconcile(ctx, req.PlacementID) }
 		}
 	case "/v1/verify":
 		var receipt pool.Receipt
@@ -243,7 +243,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		out, err = h.api.Verify(ctx, receipt)
+		dispatch = func() (any, error) { return h.api.Verify(ctx, receipt) }
 	case "/v1/collect":
 		// Stream and cap entries before appending. A small request containing
 		// thousands of empty objects must never allocate an unbounded event slice.
@@ -274,7 +274,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		err = h.api.Collect(ctx, p.WorkerID, events)
+		dispatch = func() (any, error) { return nil, h.api.Collect(ctx, p.WorkerID, events) }
 	case "/v1/report":
 		var q usage.Query
 		if !decode(&q) || q.BuilderID == "" || q.FromMS < 0 || q.ToMS <= q.FromMS {
@@ -285,11 +285,18 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		out, err = h.api.Report(ctx, q)
+		dispatch = func() (any, error) { return h.api.Report(ctx, q) }
 	default:
 		http.NotFound(w, r)
 		return
 	}
+	// A client may have started sending the body just before a certificate
+	// expired. Apply one authorization boundary across all operations.
+	if !validChain(r.TLS.VerifiedChains, time.Now()) {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	out, err := dispatch()
 	// Never include worker CLI errors or database details on the wire.
 	switch {
 	case errors.Is(err, ErrReportLimit):
