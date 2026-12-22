@@ -56,13 +56,13 @@ Fleet CLI. Choose one of the two paths below to match Cloud, images and Fleet.
 
 **Tagged release.** [Cloud v0.4.3](https://github.com/octogee-ai/octogee-cloud/releases/tag/v0.4.3)
 includes Project home and the Medium profile. Its release notes and smoke tests
-specify Fleet v0.8.1. Use that version here. The v0.4.3 copy of this page
+specify Fleet v0.6.0. Use that version here. The v0.4.3 copy of this page
 lists an older CLI. From a fresh directory, run the following in Bash.
 
 ```bash
 git clone --branch v0.4.3 https://github.com/octogee-ai/octogee-cloud.git
 cd octogee-cloud
-go install github.com/octogee-ai/octogee-fleet@v0.8.1
+go install github.com/octogee-ai/octogee-fleet@v0.6.0
 export PATH="${GOBIN:-$(go env GOPATH)/bin}:$PATH"
 octogee-fleet --version
 ```

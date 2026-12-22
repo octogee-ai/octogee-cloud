@@ -24,7 +24,7 @@ platform API and the fleet controller.
 The npm and Helm examples below use
 [Cloud v0.4.3](https://github.com/octogee-ai/octogee-cloud/releases/tag/v0.4.3).
 You can run them without a cluster, model key or cloud account. This release
-was tested with [Fleet v0.8.1](https://github.com/octogee-ai/octogee-fleet/releases/tag/v0.8.1).
+was tested with [Fleet v0.6.0](https://github.com/octogee-ai/octogee-fleet/releases/tag/v0.6.0).
 The CLI is only needed for fleet operations.
 
 For a newer [published release](https://github.com/octogee-ai/octogee-cloud/releases/latest),

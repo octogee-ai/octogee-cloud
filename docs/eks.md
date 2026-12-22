@@ -130,7 +130,7 @@ The installer pulls the images published for your checkout’s commit and uses
 that checkout’s Helm chart. Choose **one** of these paths.
 
 **Tagged release.** [Cloud v0.4.3](https://github.com/octogee-ai/octogee-cloud/releases/tag/v0.4.3)
-includes Project home and the Medium profile. Its smoke tests use Fleet v0.8.1.
+includes Project home and the Medium profile. Its smoke tests use Fleet v0.6.0.
 
 ```bash
 git checkout v0.4.3 && scripts/ops/eks-install.sh up
