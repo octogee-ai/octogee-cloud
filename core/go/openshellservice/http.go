@@ -3,6 +3,7 @@ package openshellservice
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -36,9 +37,9 @@ type API interface {
 }
 
 type handler struct {
-	api                                                     API
-	clients                                                 map[[32]byte]Principal
-	controller, renewal, cleanup, provider, report, collect chan struct{}
+	api                                                                    API
+	clients                                                                map[[32]byte]Principal
+	decodeCommand, controller, renewal, cleanup, provider, report, collect chan struct{}
 }
 
 // ValidatePrincipals checks operator-provided roles and pins before starting
@@ -87,13 +88,31 @@ func NewHandler(api API, clients []Principal) (http.Handler, error) {
 	// event collection and memory-intensive reporting.
 	return &handler{
 		api: api, clients: indexed,
-		controller: make(chan struct{}, 3),
-		renewal:    make(chan struct{}, 1),
-		cleanup:    make(chan struct{}, 2),
-		provider:   make(chan struct{}, 4),
-		collect:    make(chan struct{}, 2),
-		report:     make(chan struct{}, 1),
+		decodeCommand: make(chan struct{}, 4),
+		controller:    make(chan struct{}, 3),
+		renewal:       make(chan struct{}, 4),
+		cleanup:       make(chan struct{}, 2),
+		provider:      make(chan struct{}, 4),
+		collect:       make(chan struct{}, 2),
+		report:        make(chan struct{}, 1),
 	}, nil
+}
+
+// VerifiedChains describes the handshake. A persistent connection can
+// outlive any of its issuers. Require one complete path valid at dispatch.
+func validChain(chains [][]*x509.Certificate, now time.Time) bool {
+chainsLoop:
+	for _, chain := range chains {
+		for _, cert := range chain {
+			if now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
+				continue chainsLoop
+			}
+		}
+		if len(chain) > 0 && chain[0].Equal(chains[0][0]) {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -108,7 +127,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	leaf := r.TLS.VerifiedChains[0][0]
 	p, ok := h.clients[sha256.Sum256(leaf.Raw)]
-	if !ok || !time.Now().Before(leaf.NotAfter) {
+	if !ok || !validChain(r.TLS.VerifiedChains, time.Now()) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -122,7 +141,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch p.Role {
 	case "controller":
 		switch r.URL.Path {
-		case "/v1/command", "/v1/inspect":
+		case "/v1/command":
+			lane = h.decodeCommand
+		case "/v1/inspect":
 		case "/v1/reconcile", "/v1/recheck":
 			lane = h.provider
 		default:
@@ -161,7 +182,16 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, size))
 	dec.DisallowUnknownFields()
-	decode := func(v any) bool { return dec.Decode(v) == nil && dec.Decode(new(json.RawMessage)) == io.EOF }
+	// Bound header and body reads, then let the operation context govern
+	// provider work. HTTP/1 may already be watching for a disconnect.
+	finishBody := func() bool {
+		if dec.Decode(new(json.RawMessage)) != io.EOF {
+			return false
+		}
+		err := http.NewResponseController(w).SetReadDeadline(time.Time{})
+		return err == nil || errors.Is(err, http.ErrNotSupported)
+	}
+	decode := func(v any) bool { return dec.Decode(v) == nil && finishBody() }
 	var out any
 	switch r.URL.Path {
 	case "/v1/command":
@@ -170,22 +200,24 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		operation := h.controller
 		switch c.Op {
 		case "renew":
-			// Give back the controller slot before any slow live check.
-			// The deferred receive releases the lane we end up using.
-			select {
-			case h.renewal <- struct{}{}:
-				<-lane
-				lane = h.renewal
-			default:
-				w.Header().Set("Retry-After", "1")
-				w.WriteHeader(http.StatusTooManyRequests)
-				return
-			}
+			operation = h.renewal
 		case "configure", "register", "reserve", "release", "drain", "retire", "sweep":
 		default:
 			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		// Release the parsing slot immediately. Neither operation class
+		// waits on the other, and the service limits checks per worker.
+		select {
+		case operation <- struct{}{}:
+			<-lane
+			lane = operation
+		default:
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
 		out, err = h.api.Command(ctx, c)
@@ -238,7 +270,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			events = append(events, e)
 		}
 		end, parseErr := dec.Token()
-		if parseErr != nil || end != json.Delim(']') || len(events) == 0 || dec.Decode(new(json.RawMessage)) != io.EOF {
+		if parseErr != nil || end != json.Delim(']') || len(events) == 0 || !finishBody() {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}

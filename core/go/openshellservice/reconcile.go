@@ -40,17 +40,24 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 	if err := stop.Err(); err != nil {
 		return pool.Result{}, false, err
 	}
-	ctx, cancel := context.WithTimeout(work, 35*time.Second)
+	timeout := 35 * time.Second
+	if renewal != nil {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(work, timeout)
 	defer cancel()
 	// Include admission, DB acquisition and advisory locks in shutdown
 	// cancellation until a provider call is ready to start.
 	stopAdmission := context.AfterFunc(stop, cancel)
 	defer stopAdmission()
-	// One additional read-only check can run even when the two background
-	// slots are full. A queue backlog must not silently expire healthy leases.
+	// A stalled check can consume only its own worker's renewal slot.
+	// Unknown workers never allocate lanes.
 	lane := s.provider
 	if renewal != nil {
-		lane = s.renewal
+		lane = s.renewal[renewal.WorkerID]
+		if lane == nil || s.routes[renewal.WorkerID].realm != renewal.Realm {
+			return pool.Result{}, false, pool.ErrStale
+		}
 		select {
 		case lane <- struct{}{}:
 		default:
@@ -68,7 +75,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 	var result pool.Result
 	// Every read after a lock wait needs a fresh snapshot, regardless of
 	// the session's default isolation level.
-	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+	err := s.lifecycleTx(ctx, func(tx pgx.Tx) error {
 		var locked bool
 		if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtextextended($1, $2))", id, placementLock).Scan(&locked); err != nil {
 			return err
@@ -81,7 +88,9 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 		var removed bool
 		// A release or replacement claim can overtake a dispatcher during
 		// provider admission or a realm lock wait. Never inherit that work.
-		query := "SELECT body,clock_timestamp(),removed_at IS NOT NULL FROM openshell_test.placements WHERE id=$1"
+		query := `SELECT body,clock_timestamp(),removed_at IS NOT NULL,
+ (SELECT ` + clockFloor + ` FROM openshell_test.control WHERE singleton)
+ FROM openshell_test.placements WHERE id=$1`
 		args := []any{id}
 		if claim != nil {
 			query += ` AND xmin=$2 AND retry_after=$3 AND retry_after>clock_timestamp()
@@ -89,9 +98,18 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			args = append(args, claim.version, claim.retryAfter)
 		}
 		readPlacement := func(ctx context.Context) error {
-			err := tx.QueryRow(ctx, query, args...).Scan(&p, &now, &removed)
+			var floor time.Time
+			err := tx.QueryRow(ctx, query, args...).Scan(&p, &now, &removed, &floor)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return pool.ErrStale
+			}
+			if err == nil && (p.Phase == "reserved" || p.Phase == "active") {
+				if now.Before(floor) {
+					return pool.ErrStale
+				}
+				if !now.Before(p.ExpiresAt) {
+					return observeClock(ctx, tx, now, pool.ErrStale)
+				}
 			}
 			return err
 		}
@@ -172,16 +190,13 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 				result, err = transition(ctx, tx, *renewal)
 				return err
 			}
-			var live bool
-			if err := tx.QueryRow(ctx, `SELECT body->>'phase'='active' AND
- (body->>'expiresAt')::timestamptz > clock_timestamp()
- FROM openshell_test.placements WHERE id=$1`, id).Scan(&live); err != nil {
+			if err := readPlacement(ctx); err != nil {
 				return err
 			}
-			if !live {
+			if p.Phase != "active" {
 				return pool.ErrStale
 			}
-			return nil
+			return observeClock(ctx, tx, now, nil)
 		case "verified":
 			return nil
 		default:

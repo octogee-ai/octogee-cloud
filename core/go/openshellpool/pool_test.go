@@ -46,7 +46,11 @@ func apply(t testing.TB, s *pool.State, c pool.Command, now time.Time) pool.Resu
 
 func reject(t *testing.T, s *pool.State, c pool.Command, now time.Time, want error) {
 	t.Helper()
-	before, err := json.Marshal(s)
+	expected := *s
+	if now.After(expected.ObservedAt) {
+		expected.ObservedAt = now.UTC()
+	}
+	before, err := json.Marshal(expected)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +79,7 @@ func TestRecoveryDoesNotReissueAnExpiredPlacement(t *testing.T) {
 	}
 	conflict := c
 	conflict.BuilderID = "builder-b"
-	reject(t, s, conflict, start, pool.ErrConflict)
+	reject(t, s, conflict, start.Add(time.Second), pool.ErrConflict)
 	data, err := json.Marshal(s)
 	if err != nil {
 		t.Fatal(err)
@@ -130,10 +134,10 @@ func TestDrainRequiresCompleteCleanupBeforeRetireOrMove(t *testing.T) {
 	}
 	retry := confirm
 	retry.WorkspaceID = "uid-2"
-	reject(t, s, retry, start, pool.ErrConflict)
+	reject(t, s, retry, start.Add(time.Second), pool.ErrConflict)
 	wrongOwner := target("release", p)
 	wrongOwner.TenantID = "different"
-	reject(t, s, wrongOwner, start, pool.ErrStale)
+	reject(t, s, wrongOwner, start.Add(time.Second), pool.ErrStale)
 	renewal := target("renew", p)
 	renewal.ExpiresAt = p.ExpiresAt
 	active := apply(t, s, renewal, start.Add(time.Second)).Placement
@@ -301,4 +305,35 @@ func BenchmarkPool(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestRejectedExpirationSurvivesClockRollback(t *testing.T) {
+	s := setup(t, job)
+	c := request("one")
+	p := apply(t, s, c, start).Placement
+	confirm := target("confirm", p)
+	confirm.WorkspaceID = "uid-1"
+	apply(t, s, confirm, start)
+	renew := target("renew", p)
+	renew.ExpiresAt = p.ExpiresAt
+	rev := s.Revision
+	if _, err := s.Apply(renew, p.ExpiresAt); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("accepted expired renewal", err)
+	}
+	data, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored pool.State
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []pool.Command{renew, confirm, c} {
+		if _, err := restored.Apply(cmd, start.Add(time.Second)); !errors.Is(err, pool.ErrStale) {
+			t.Fatal("clock rollback revived expired lease", cmd.Op, err)
+		}
+	}
+	if restored.Revision != rev || apply(t, &restored, pool.Command{Op: "sweep"}, p.ExpiresAt).Fenced != 1 {
+		t.Fatal("expiration changed revision or prevented later fencing")
+	}
 }

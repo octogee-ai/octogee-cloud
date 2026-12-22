@@ -2,10 +2,14 @@ package openshellservice_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -280,9 +284,9 @@ func TestSlowRenewalsLeaveReleaseDrainAndSweepAvailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	completed := make(chan int, 3)
+	completed := make(chan int, 5)
 	blocked := 0
-	for range 3 {
+	for range 5 {
 		go func() { completed <- post(h, "controller", "command", `{"op":"renew"}`).Code }()
 		select {
 		case <-b.started:
@@ -300,7 +304,118 @@ func TestSlowRenewalsLeaveReleaseDrainAndSweepAvailable(t *testing.T) {
 			t.Errorf("urgent %s rejected with %d", op, w.Code)
 		}
 	}
-	if blocked != 1 {
+	if blocked != 4 {
 		t.Fatalf("admitted %d simultaneous checks", blocked)
+	}
+}
+
+type busyInspector struct{ busyProvider }
+
+func (b *busyInspector) Inspect(ctx context.Context, _ string) (service.Status, error) {
+	return service.Status{}, b.wait(ctx)
+}
+func TestRenewWhileInspectionsSaturated(t *testing.T) {
+	b := &busyInspector{busyProvider{started: make(chan struct{}, 4), done: make(chan struct{})}}
+	defer close(b.done)
+	h, err := service.NewHandler(b, []service.Principal{principal("controller")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan int, 4)
+	for i := range 4 {
+		path, body := "inspect", `{"placementId":"p"}`
+		if i == 3 {
+			if status := post(h, "controller", "command", `{"op":"release"}`).Code; status != 429 {
+				t.Fatal(status)
+			}
+			path, body = "command", `{"op":"renew"}`
+		}
+		go func() { done <- post(h, "controller", path, body).Code }()
+		select {
+		case <-b.started:
+		case status := <-done:
+			t.Fatalf("%s rejected with %d", path, status)
+		case <-time.After(2 * time.Second):
+			t.Fatal("operation blocked")
+		}
+	}
+}
+
+func TestVerifiedIssuerValidityPerRequest(t *testing.T) {
+	h, err := service.NewHandler(&backend{}, []service.Principal{principal("controller")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	leaf := &x509.Certificate{Raw: []byte("controller"), NotAfter: now.Add(time.Hour)}
+	issuer := &x509.Certificate{NotAfter: now.Add(-time.Minute)}
+	state := &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf, issuer}, VerifiedChains: [][]*x509.Certificate{{leaf, issuer}}}
+	check := func(want int) {
+		t.Helper()
+		r := httptest.NewRequest("POST", "https://pool.test/v1/inspect", strings.NewReader(`{"placementId":"a"}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.TLS = state
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("got %d, want %d", w.Code, want)
+		}
+	}
+	check(403)
+	issuer.NotBefore = now.Add(time.Minute)
+	issuer.NotAfter = now.Add(time.Hour)
+	check(403)
+	state.VerifiedChains = append(state.VerifiedChains, []*x509.Certificate{leaf, {NotAfter: now.Add(time.Hour)}})
+	check(200)
+}
+
+type slowInspection struct{ backend }
+
+func (*slowInspection) Inspect(ctx context.Context, _ string) (service.Status, error) {
+	select {
+	case <-ctx.Done():
+		return service.Status{}, ctx.Err()
+	case <-time.After(350 * time.Millisecond):
+		return service.Status{}, nil
+	}
+}
+func TestHTTP1ReadDeadlineEndsWithBody(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+	der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	p := principal("controller")
+	p.SHA256 = fmt.Sprintf("%x", sha256.Sum256(der))
+	h, err := service.NewHandler(&slowInspection{}, []service.Principal{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(h)
+	srv.TLS = &tls.Config{ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13}
+	srv.Config.ReadTimeout = 150 * time.Millisecond
+	srv.Config.ReadHeaderTimeout = 2 * time.Second
+	srv.StartTLS()
+	defer srv.Close()
+	client := srv.Client()
+	client.Timeout = 3 * time.Second
+	client.Transport.(*http.Transport).TLSClientConfig.Certificates = []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}
+	resp, err := client.Post(srv.URL+"/v1/inspect", "application/json", strings.NewReader(`{"placementId":"a"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.ProtoMajor != 1 || resp.StatusCode != 200 {
+		t.Fatalf("%s: %s", resp.Proto, resp.Status)
 	}
 }

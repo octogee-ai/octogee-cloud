@@ -209,15 +209,23 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
 	// Events have millisecond precision. If a start committed immediately
 	// before a fence in that same millisecond, permit its exact replay.
 	// A new start at the boundary is ambiguous and must stay rejected.
+	// Check all three stores. An exact disputed replay remains quarantined.
 	if len(boundary) > 0 {
 		var missing bool
 		err := tx.QueryRow(ctx, `SELECT EXISTS (
-            SELECT 1 FROM jsonb_array_elements($1::jsonb) incoming
+            SELECT 1 FROM (
+                SELECT jsonb_array_elements($1::jsonb)
+                EXCEPT
+                SELECT jsonb_array_elements(conflict) FROM openshell_test.usage_sources
+                WHERE worker=$2 AND boot=$3
+            ) remaining(incoming)
             WHERE incoming IS DISTINCT FROM (
                 SELECT body FROM openshell_test.usage_events
-                WHERE worker=incoming->>'workerId' AND boot=incoming->>'bootId'
-                AND seq=(incoming->>'sequence')::bigint)
-        )`, boundary).Scan(&missing)
+                WHERE worker=$2 AND boot=$3 AND seq=(incoming->>'sequence')::bigint)
+            AND incoming IS DISTINCT FROM (
+                SELECT body FROM openshell_test.usage_disputes
+                WHERE worker=$2 AND boot=$3 AND digest=sha256(convert_to(incoming::text,'UTF8')))
+        )`, boundary, boundary[0].WorkerID, boundary[0].BootID).Scan(&missing)
 		if err != nil {
 			return err
 		}
@@ -240,6 +248,7 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	const maxEvents = 50000
 	// Resolve stop eligibility against the placement in this snapshot,
 	// including a concurrent fence which committed after ingestion.
+	// Treat an explicit Go zero time like an omitted fence, as in validateBindings.
 	// Count on the same snapshot to reserve a single contiguous replay
 	// buffer. Bound the index scan even when the history is over budget.
 	// The losing owner of a sequence collision may have no primary event.
@@ -270,7 +279,8 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
         e.body->>'kind'='session_stop' AND (
             p.id IS NULL OR p.body->>'expiresAt' IS NULL OR
             (e.body->>'unixMs')::bigint > floor(1000 * extract(epoch FROM least(
-                (p.body->>'expiresAt')::timestamptz, (p.body->>'fencedAt')::timestamptz))))
+                (p.body->>'expiresAt')::timestamptz,
+                nullif((p.body->>'fencedAt')::timestamptz, '0001-01-01T00:00:00Z'::timestamptz)))))
         FROM evidence e JOIN openshell_test.usage_sources s USING(worker,boot)
         LEFT JOIN openshell_test.placements p ON e.body->>'kind'='session_stop' AND p.id=e.body->>'placementId'
         LIMIT $3`, q.TenantID, q.BuilderID, maxEvents+1)

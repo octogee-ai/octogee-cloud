@@ -29,6 +29,48 @@ func journal(t testing.TB) (*Service, usage.Query, []usage.Event) {
 	return s, q, []usage.Event{a, b}
 }
 
+func TestUsageActivePlacementWithoutFence(t *testing.T) {
+	s := configured(t)
+	ctx := t.Context()
+	r, err := s.Command(ctx, request(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := r.Placement
+	if _, err := s.apply(ctx, pool.Command{Op: "confirm", WorkerID: p.WorkerID, Realm: p.Realm, PlacementID: p.PlacementID, Epoch: p.Epoch, WorkspaceID: "uid"}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := s.Inspect(ctx, p.PlacementID)
+	if err != nil || st.Placement.Phase != "active" || !st.Placement.FencedAt.IsZero() {
+		t.Fatal("active placement", st, err)
+	}
+	q := usage.Query{Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, FromMS: st.Placement.ConfirmedAt.UnixMilli()}
+	q.ToMS = q.FromMS + 5
+	awaitDBTime(t, ctx, s, time.UnixMilli(q.ToMS))
+	start := usage.Event{Version: 1, Environment: q.Environment, TenantID: q.TenantID, BuilderID: q.BuilderID, WorkerID: p.WorkerID, BootID: "boot", Sequence: 1, PlacementID: p.PlacementID, Epoch: int64(p.Epoch), AttemptID: "attempt", SessionID: "s", WorkloadID: "w", Kind: usage.SessionStart, UnixMS: q.FromMS, MonotonicMS: 100}
+	stop := start
+	stop.Sequence, stop.Kind, stop.UnixMS, stop.MonotonicMS = 2, usage.SessionStop, q.ToMS, 105
+	if err := s.Collect(ctx, p.WorkerID, []usage.Event{start, stop}); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.SessionMS != 5 || r.BuilderMS != 5 {
+		t.Fatal("serialized placement", r, err)
+	}
+	// A legacy writer may emit Go's zero timestamp explicitly.
+	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{fencedAt}','"0001-01-01T00:00:00Z"'::jsonb) WHERE id=$1`, p.PlacementID); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.SessionMS != 5 || r.BuilderMS != 5 {
+		t.Fatal("explicit zero fence", r, err)
+	}
+	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{expiresAt}',to_jsonb($1::timestamptz)) WHERE id=$2`, time.UnixMilli(q.ToMS-1), p.PlacementID); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.SessionMS != 0 || r.BuilderMS != 0 {
+		t.Fatal("ignored lease expiry", r, err)
+	}
+}
+
 func TestUsageOutOfOrderGapAndConcurrentReplay(t *testing.T) {
 	s, q, events := journal(t)
 	ctx := t.Context()
@@ -382,6 +424,37 @@ func TestUsageSameMillisecondFenceReplay(t *testing.T) {
 	e.Sequence++
 	if err := s.Collect(ctx, "node", []usage.Event{e}); !errors.Is(err, pool.ErrStale) {
 		t.Fatal("new fact at fence accepted", err)
+	}
+}
+
+func TestUsageSameMillisecondFenceDisputedReplay(t *testing.T) {
+	s, q, events := journal(t)
+	ctx := t.Context()
+	primary := events[0]
+	primary.UnixMS = q.ToMS - 1
+	if err := s.Collect(ctx, "node", []usage.Event{primary}); err != nil {
+		t.Fatal(err)
+	}
+	initial, additional := primary, primary
+	initial.AttemptID, additional.AttemptID = "initial", "additional"
+	for _, e := range []usage.Event{initial, additional} {
+		if err := s.Collect(ctx, "node", []usage.Event{e}); !errors.Is(err, pool.ErrConflict) {
+			t.Fatal("expected dispute", err)
+		}
+	}
+	fence := time.UnixMilli(primary.UnixMS).UTC().Add(900 * time.Microsecond)
+	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{fencedAt}',to_jsonb($1::timestamptz))`, fence); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []usage.Event{primary, initial, additional} {
+		if err := s.Collect(ctx, "node", []usage.Event{e}); !errors.Is(err, pool.ErrConflict) {
+			t.Errorf("replay %s: %v", e.AttemptID, err)
+		}
+	}
+	changed := additional
+	changed.SessionID = "changed"
+	if err := s.Collect(ctx, "node", []usage.Event{initial, changed}); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("accepted new start", err)
 	}
 }
 

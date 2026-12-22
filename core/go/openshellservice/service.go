@@ -34,7 +34,7 @@ type Service struct {
 	db       *pgxpool.Pool
 	routes   map[string]route
 	provider chan struct{}
-	renewal  chan struct{}
+	renewal  map[string]chan struct{}
 }
 
 const controlSchema = `
@@ -134,11 +134,11 @@ func normalizeExistingRoutes(ctx context.Context, tx pgx.Tx) error {
 }
 
 func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config) (*Service, error) {
-	s := &Service{db: db, routes: make(map[string]route), provider: make(chan struct{}, 2), renewal: make(chan struct{}, 1)}
+	s := &Service{db: db, routes: make(map[string]route), provider: make(chan struct{}, 2), renewal: make(map[string]chan struct{})}
 	// A long-running reconciliation holds one connection. Keep room
-	// for the renewal lane and at least one control operation even with
+	// for one renewal per realm and at least one control operation even with
 	// both regular provider slots occupied.
-	if db == nil || db.Config().MaxConns < int32(cap(s.provider)+cap(s.renewal)+1) {
+	if db == nil || int(db.Config().MaxConns) < cap(s.provider)+len(routes)+1 {
 		return nil, pool.ErrInvalid
 	}
 	routes = maps.Clone(routes)
@@ -158,6 +158,7 @@ func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config)
 			return nil, err
 		}
 		s.routes[id] = route{c.Realm, client}
+		s.renewal[id] = make(chan struct{}, 1)
 		realms[c.Realm] = true
 		endpoints[c.Endpoint] = true
 	}
@@ -226,8 +227,43 @@ func (s *Service) Verify(ctx context.Context, r pool.Receipt) (pool.Result, erro
 	return s.apply(ctx, pool.Command{Op: "verify", PlacementID: r.PlacementID, Epoch: r.Epoch, WorkerID: r.WorkerID, Realm: r.Realm, Receipt: &r})
 }
 
+// A rejected command may need to commit a clock observation. Only this
+// explicit result commits on rejection, never a failed write or a partially
+// completed transition.
+type clockRejection struct{ error }
+
+func (s *Service) lifecycleTx(ctx context.Context, fn func(pgx.Tx) error) error {
+	var rejection error
+	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		err := fn(tx)
+		if observed, ok := err.(clockRejection); ok {
+			rejection = observed.error
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	return rejection
+}
+
+const clockFloor = `GREATEST((body->>'updatedAt')::timestamptz, (body->>'observedAt')::timestamptz, '-infinity'::timestamptz)`
+
+func observeClock(ctx context.Context, tx pgx.Tx, now time.Time, rejection error) error {
+	// Keep the maximum across concurrent observations, without taking
+	// the control lock across a provider call or using another connection.
+	_, err := tx.Exec(ctx, `UPDATE openshell_test.control
+ SET body=jsonb_set(body,'{observedAt}',to_jsonb($1::timestamptz))
+ WHERE singleton AND `+clockFloor+` < $1`, now)
+	if err != nil || rejection == nil {
+		return err
+	}
+	return clockRejection{rejection}
+}
+
 func (s *Service) apply(ctx context.Context, c pool.Command) (result pool.Result, err error) {
-	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+	err = s.lifecycleTx(ctx, func(tx pgx.Tx) error {
 		var e error
 		result, e = transition(ctx, tx, c)
 		if e == nil && c.Op == "reserve" && result.Placement != nil &&
@@ -335,9 +371,12 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 	if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
 		return empty, err
 	}
-	before := state.Revision
+	before, observed := state.Revision, state.ObservedAt
 	r, err := state.Apply(c, now)
 	if err != nil || before == state.Revision {
+		if state.ObservedAt.After(observed) {
+			err = observeClock(ctx, tx, state.ObservedAt, err)
+		}
 		return r, err
 	}
 	batch := new(pgx.Batch)

@@ -26,12 +26,10 @@ func (c *Client) command(ctx context.Context, args ...string) ([]byte, error) {
 		return nil, errCLI
 	}
 	cmd.Env = []string{"HOME=/nonexistent", "XDG_CONFIG_HOME=" + cfg.ClientTLSDir}
-	// Only one process can exist. os/exec owns its handle through cancellation
-	// and Wait. Never signal a numeric PID or process group after reaping.
 	var out output
 	cmd.Stdout = &out
 	cmd.WaitDelay = time.Second
-	err := cmd.Run()
+	err := runCLI(cmd)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
