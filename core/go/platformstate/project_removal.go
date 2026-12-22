@@ -11,6 +11,38 @@ type ProjectGrant struct {
 	ManageGit, ManageChat, RemoveTeam                             bool
 }
 
+// RetireProject removes a live anchor and remembers only its owner and store
+// identity. A delayed report can outlive both the project and its slug.
+func (r *AgentStoresRepo) RetireProject(ctx context.Context, uid, agentID string) error {
+	if !r.session.Transactional() {
+		return errors.New("project retirement requires a transaction")
+	}
+	_, err := r.session.Exec(ctx, "project.removal.retireStore", RecordKey{Aggregate: "agent-store", Key: agentID}, `
+ WITH removed AS (
+   DELETE FROM $schema.agent_stores
+   WHERE uid = $1 AND store_key = $2 AND store_kind = 'agent'
+   RETURNING uid, store_id
+ )
+ INSERT INTO $schema.retired_project_stores (uid, store_id)
+ SELECT uid, store_id FROM removed
+ ON CONFLICT DO NOTHING`, uid, agentID)
+	return err
+}
+
+func (r *AgentStoresRepo) RetiredProjectStores(ctx context.Context, uid string, ids []string) (map[string]bool, error) {
+	rows, err := SelectRecords(ctx, r.session, "project.removal.retiredStores", `
+ SELECT store_id FROM $schema.retired_project_stores
+ WHERE uid = $1 AND store_id = ANY($2::text[])`, uid, ids)
+	if err != nil {
+		return nil, err
+	}
+	retired := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		retired[row["store_id"].(string)] = true
+	}
+	return retired, nil
+}
+
 func (r *WorkspacesRepo) RevokeProjectGrants(ctx context.Context, p *WorkspaceProject, revoke func(ProjectGrant) error) error {
 	return r.revokeProjectGrants(ctx, p, nil, revoke)
 }

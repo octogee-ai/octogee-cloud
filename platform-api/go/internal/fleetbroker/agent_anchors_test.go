@@ -16,6 +16,7 @@ type anchorFixture struct {
 	*recoveryFixture
 	rows    []agentRow
 	patches int
+	retired map[string]bool
 }
 
 func (f *anchorFixture) Transaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
@@ -26,6 +27,9 @@ func (f *anchorFixture) ReadTransaction(_ context.Context, _ string, fn func(Fle
 }
 func (f *anchorFixture) anchors(context.Context, string) ([]agentRow, error) {
 	return slices.Clone(f.rows), nil
+}
+func (f *anchorFixture) retiredProjectStores(context.Context, string, []string) (map[string]bool, error) {
+	return f.retired, nil
 }
 func (f *anchorFixture) allAssignments(_ context.Context, uid string) (out []platformstate.GatewayAssignment, err error) {
 	for _, rows := range f.assignments {
@@ -244,9 +248,23 @@ func TestProjectAnchorCustodyAcrossRosterRefresh(t *testing.T) {
 			read(coach)
 			if class == "shared" {
 				report(409, coach, app)
-				report(204, coach)
+			} else {
+				// A Builder can still have the detached agent on disk. Do not let
+				// its report recreate the project store or block a healthy coach.
+				report(204, coach, app)
+			}
+			read(coach)
+			f.projects["alice"] = []platformstate.WorkspaceProject{{ProjectSlug: "app1", OwnerUID: "u1", Agent: recoveryObject{}}}
+			if class == "isolated" {
+				f.retired = map[string]bool{app["storeId"].(string): true}
+				report(204, coach, app)
 				read(coach)
 			}
+			report(204, coach)
+			replacement := testAnchor("3", "new_project")
+			replacement["agentId"] = app["agentId"]
+			report(204, coach, replacement)
+			read(coach, replacement)
 		})
 	}
 }

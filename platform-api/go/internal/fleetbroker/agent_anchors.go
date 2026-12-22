@@ -20,6 +20,7 @@ type anchorStore interface {
 	recoveryStore
 	allAssignments(context.Context, string) ([]platformstate.GatewayAssignment, error)
 	anchors(context.Context, string) ([]agentRow, error)
+	retiredProjectStores(context.Context, string, []string) (map[string]bool, error)
 	recordAnchor(context.Context, string, agentRow) error
 	deleteAnchor(context.Context, string, string) error
 	patchReceipt(context.Context, *platformstate.OperationRecord, recoveryObject) error
@@ -30,6 +31,9 @@ func (p *PlatformStateFleetStore) allAssignments(ctx context.Context, uid string
 }
 func (p *PlatformStateFleetStore) anchors(ctx context.Context, uid string) ([]agentRow, error) {
 	return p.Store.AgentStores.List(ctx, uid)
+}
+func (p *PlatformStateFleetStore) retiredProjectStores(ctx context.Context, uid string, ids []string) (map[string]bool, error) {
+	return p.Store.AgentStores.RetiredProjectStores(ctx, uid, ids)
 }
 func (p *PlatformStateFleetStore) recordAnchor(ctx context.Context, uid string, row agentRow) error {
 	return p.Store.AgentStores.Put(ctx, uid, row)
@@ -300,21 +304,40 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 	}
 	reconcile := a != nil && a.State == "serving" && u.Gateway != nil && u.Gateway.GatewayID == b.GatewayID && ownerUnfenced(u.Fences)
 	var projects map[string]*platformstate.WorkspaceProject
-	if (shared && slices.ContainsFunc(rows, isProject)) || (reconcile && slices.ContainsFunc(owned, isProject)) {
+	if slices.ContainsFunc(rows, isProject) || (reconcile && slices.ContainsFunc(owned, isProject)) {
 		projects, err = s.projectAgents(ctx, tx)
 		if err != nil {
 			return nil, err
 		}
 	}
+	// A slug may be reused while a previous gateway report is still in flight.
+	// Only candidate identities need the retirement check, in one bounded query.
+	var candidates []string
+	for _, row := range rows {
+		if isProject(row) && existing[anchorKey(row)].StoreID != row.StoreID {
+			candidates = append(candidates, row.StoreID)
+		}
+	}
+	var retired map[string]bool
+	if len(candidates) != 0 {
+		retired, err = tx.retiredProjectStores(ctx, s.uid, candidates)
+		if err != nil {
+			return nil, err
+		}
+	}
+	accepted := rows[:0]
 	for _, row := range rows {
 		key := anchorKey(row)
 		prior, known := existing[key]
 		// Shared mounts report the desired snapshot. Builder checkpoints report
 		// the on-disk roster, which may include a project awaiting detachment.
-		if shared && isProject(row) {
+		if isProject(row) {
 			project := projects[row.AgentID]
-			if project == nil || (!known && project.PendingDeletion != nil && *project.PendingDeletion) {
-				return nil, errAnchorConflict
+			if project == nil || retired[row.StoreID] || (!known && project.PendingDeletion != nil && *project.PendingDeletion) {
+				if shared {
+					return nil, errAnchorConflict
+				}
+				continue
 			}
 		}
 		if known && (prior.StoreID != row.StoreID || prior.Schema != row.Schema) || !known && shared && a.State != "serving" {
@@ -327,6 +350,7 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 				}
 			}
 		}
+		accepted = append(accepted, row)
 	}
 	if reconcile {
 		// A missing token or failed activation can temporarily omit a project from
@@ -341,7 +365,7 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 			}
 		}
 	}
-	for _, row := range rows {
+	for _, row := range accepted {
 		row.GatewayID = &b.GatewayID
 		row.Generation = gen
 		row.AssignmentEpoch = epoch

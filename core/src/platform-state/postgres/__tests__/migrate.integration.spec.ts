@@ -148,6 +148,23 @@ describe.skipIf(!dsn)("migratePlatformState", () => {
     expect(rows).toEqual(PLATFORM_STATE_MIGRATIONS.map(({ version, name }) => ({ version, name })));
   });
 
+  it("keeps retired project stores scoped to their account across an older migration target", async () => {
+    const { pool, schema } = isolated();
+    const { role, runtime } = await runtimeRole(pool, schema);
+    const db = pg.escapeIdentifier(schema);
+    await migratePlatformState(pool, { schema, through: 38, runtimeRole: role });
+    await runtime.query(`INSERT INTO ${db}.users (uid) VALUES ('u1'), ('u10')`);
+    const upgraded = await migratePlatformState(pool, { schema, through: 39, runtimeRole: role });
+    expect(upgraded.applied).toEqual([39]);
+    await runtime.query(`INSERT INTO ${db}.retired_project_stores (uid, store_id)
+      SELECT uid, '11111111-aaaa-bbbb-cccc-dddddddddddd' FROM ${db}.users`);
+    const older = await migratePlatformState(pool, { schema, through: 38, runtimeRole: role });
+    expect(older).toEqual({ applied: [], version: 39 });
+    await runtime.query(`DELETE FROM ${db}.users WHERE uid = 'u1'`);
+    const { rows } = await runtime.query(`SELECT uid FROM ${db}.retired_project_stores`);
+    expect(rows).toEqual([{ uid: "u10" }]);
+  });
+
   it("admits parked computer upgrades after upgrading the operations journal", async () => {
     const { pool, schema } = isolated();
     await migratePlatformState(pool, { schema, through: 21 });

@@ -131,7 +131,7 @@ func (a *FullPlatformStateAdapter) FinalizeRemoval(ctx context.Context, p *platf
 		if err := tx.Users.RemoveAgents(ctx, p.OwnerUID, []string{id}); err != nil {
 			return err
 		}
-		if err := tx.AgentStores.Delete(ctx, p.OwnerUID, id); err != nil {
+		if err := tx.AgentStores.RetireProject(ctx, p.OwnerUID, id); err != nil {
 			return err
 		}
 		if err := tx.Secrets.Delete(ctx, p.OwnerUID, platformstate.ProjectAgentSecretPrefix+p.ProjectSlug); err != nil {

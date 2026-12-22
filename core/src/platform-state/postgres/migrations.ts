@@ -1756,6 +1756,14 @@ WHERE NOT EXISTS (
 );
 `;
 
+const RETIRED_PROJECT_STORES = String.raw`
+CREATE TABLE retired_project_stores (
+  uid      text NOT NULL REFERENCES users (uid) ON DELETE CASCADE,
+  store_id text NOT NULL,
+  PRIMARY KEY (uid, store_id)
+);
+`;
+
 export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 1, name: "core-schema", sql: CORE_SCHEMA },
   { version: 2, name: "change-feed", sql: CHANGE_FEED },
@@ -1795,4 +1803,5 @@ export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 36, name: "agent-store-shard-id", sql: AGENT_STORE_SHARD_ID },
   { version: 37, name: "google-subscription-provider", sql: GOOGLE_SUBSCRIPTION_PROVIDER },
   { version: 38, name: "prune-erased-transfer-orphans", sql: PRUNE_ERASED_TRANSFER_ORPHANS },
+  { version: 39, name: "retired-project-stores", sql: RETIRED_PROJECT_STORES },
 ];

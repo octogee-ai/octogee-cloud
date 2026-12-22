@@ -179,6 +179,17 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 	if !stored() {
 		t.Fatal("partial report dropped a project store before removal committed")
 	}
+	// Prove that an obsolete deletion cannot retire an active store. The
+	// project revision check runs after the store retirement in the transaction.
+	must(db.Workspaces.PatchProject(ctx, "alice", "app", map[string]any{"updatedAt": int64(109)}, p.Revision))
+	if err := adapter.FinalizeRemoval(ctx, p, nil); err == nil {
+		t.Fatal("removal accepted an obsolete project revision")
+	}
+	retired, err := db.AgentStores.RetiredProjectStores(ctx, "u1", []string{oldStore})
+	must(err)
+	if len(retired) != 0 || !stored() {
+		t.Fatal("failed removal changed store custody")
+	}
 	if r := productCall(h, "DELETE", "/workspaces/alice/projects/app", ""); r.Code != 204 {
 		t.Fatalf("removal retried after the move returned %d %s", r.Code, r.Body)
 	}
@@ -190,6 +201,13 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 
 	report(oldStore, 409)
 	must(db.Workspaces.ReserveProject(ctx, project))
+	// A delayed old report and a new store use the very same agent ID.
+	report(oldStore, 409)
+	retired, err = db.AgentStores.RetiredProjectStores(ctx, "u10", []string{oldStore})
+	must(err)
+	if len(retired) != 0 {
+		t.Fatal("retirement escaped the project owner's scope")
+	}
 	report("33333333-aaaa-bbbb-cccc-dddddddddddd", 204)
 	report(oldStore, 409)
 }

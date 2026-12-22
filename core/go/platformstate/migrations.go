@@ -1875,4 +1875,15 @@ WHERE NOT EXISTS (
 );
 `,
 	},
+	{
+		Version: 39,
+		Name:    "retired-project-stores",
+		SQL: `
+CREATE TABLE retired_project_stores (
+  uid      text NOT NULL REFERENCES users (uid) ON DELETE CASCADE,
+  store_id text NOT NULL,
+  PRIMARY KEY (uid, store_id)
+);
+`,
+	},
 }

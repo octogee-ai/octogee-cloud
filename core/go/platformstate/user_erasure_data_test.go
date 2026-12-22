@@ -89,6 +89,7 @@ func TestPostgresEraseUserPlatformData(t *testing.T) {
 		INSERT INTO $schema.workspace_members(workspace_slug,uid,role) SELECT 'bob',uid,'member' FROM $schema.users;
 		INSERT INTO $schema.workspace_project_members(workspace_slug,project_slug,uid,role) SELECT 'bob','sample',uid,'member' FROM $schema.users;
 		INSERT INTO $schema.user_agent_identities(uid) SELECT uid FROM $schema.users;
+		INSERT INTO $schema.retired_project_stores(uid,store_id) SELECT uid,'11111111-aaaa-bbbb-cccc-dddddddddddd' FROM $schema.users;
 		INSERT INTO $schema.user_secrets(uid,secret_id,detail) SELECT uid,'connector','{}' FROM $schema.users;
 		INSERT INTO $schema.chat_artifact_jobs(artifact_id,owner_uid,workspace_slug,workspace_owner_uid,status,attempt,job,created_at,updated_at)
 		SELECT uid,uid,'bob','u10','queued',0,'{}','1','1' FROM $schema.users;
@@ -161,7 +162,7 @@ func TestPostgresEraseUserPlatformData(t *testing.T) {
 	count("model_broker_rate_windows", "owner_key IN ('u10','u10:model')", 2)
 	count("model_broker_rate_windows", "true", 2)
 	for _, table := range []string{
-		"users", "user_secrets", "user_agent_identities", "gateway_assignments",
+		"users", "user_secrets", "user_agent_identities", "gateway_assignments", "retired_project_stores",
 		"workspace_members", "workspace_project_members", "gateway_tickets",
 		"gateway_ticket_mint_log", "control_tickets", "control_sessions", "gateway_access_audit",
 	} {
