@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { lockfilePackageCount, scanCoverage } from "./osv-scan-coverage.mjs";
+import { lockfilePackages, scanCoverage } from "./osv-scan-coverage.mjs";
 
 const names = count => Array.from({ length: count }, (_, index) => `package-${index}`);
 const pnpmLock = packages => [
@@ -10,7 +10,7 @@ const pnpmLock = packages => [
   "",
   "packages:",
   "",
-  "  'pnpm@12.23.0':",
+  "  'pnpm@1.0.0':",
   "    resolution: {integrity: sha512-a}",
   "",
   "---",
@@ -42,25 +42,43 @@ const result = (path, packages) => ({
   source: { path, type: "lockfile" },
   packages: packages.map(name => ({ package: { name, version: "1.0.0", ecosystem: "npm" } })),
 });
-const files = { "/repo/pnpm-lock.yaml": pnpmLock(names(600)), "/repo/tool/package-lock.json": npmLock(names(40)) };
-const coverage = report => scanCoverage(report, Object.keys(files), file => files[file]);
+const PNPM_LOCK = "/repo/pnpm-lock.yaml";
+const NPM_LOCK = "/repo/tool/package-lock.json";
+const files = { [PNPM_LOCK]: pnpmLock(names(600)), [NPM_LOCK]: npmLock(names(40)) };
+const coverage = (report, stored = files) => scanCoverage(report, Object.keys(stored), file => stored[file]);
+const cutShort = [result(PNPM_LOCK, ["pnpm"]), result(NPM_LOCK, names(40))];
 
 test("counts every package of a two-document pnpm lockfile and each installed npm package once", () => {
-  assert.equal(lockfilePackageCount("/repo/pnpm-lock.yaml", files["/repo/pnpm-lock.yaml"]), 601);
-  assert.equal(lockfilePackageCount("/repo/tool/package-lock.json", files["/repo/tool/package-lock.json"]), 40);
+  assert.equal(lockfilePackages(PNPM_LOCK, files[PNPM_LOCK]).size, 601);
+  assert.equal(lockfilePackages(NPM_LOCK, files[NPM_LOCK]).size, 40);
 });
 
 test("accepts a scan that read every lockfile in full", () => {
-  const report = { results: [result("/repo/pnpm-lock.yaml", ["pnpm", ...names(600)]), result("/repo/tool/package-lock.json", names(40))] };
+  const report = { results: [result(PNPM_LOCK, ["pnpm", ...names(600)]), result(NPM_LOCK, names(40))] };
   assert.deepEqual(coverage(report), { failures: [], packages: 641 });
 });
 
 test("fails a scan that stopped after the first document of the pnpm lockfile", () => {
-  const report = { results: [result("/repo/pnpm-lock.yaml", ["pnpm"]), result("/repo/tool/package-lock.json", names(40))] };
-  assert.deepEqual(coverage(report).failures, ["/repo/pnpm-lock.yaml: the scanner read 1 of 601 packages"]);
+  assert.deepEqual(coverage({ results: cutShort }).failures, ["/repo/pnpm-lock.yaml: the scanner read 1 of 601 packages"]);
+});
+
+test("fails the same cut-short scan when the lockfile has Windows line endings", () => {
+  const stored = { ...files, [PNPM_LOCK]: files[PNPM_LOCK].replaceAll("\n", "\r\n") };
+  assert.deepEqual(coverage({ results: cutShort }, stored).failures, ["/repo/pnpm-lock.yaml: the scanner read 1 of 601 packages"]);
+});
+
+test("fails a scan that reports as many packages as the lockfile holds, but different ones", () => {
+  const others = Array.from({ length: 601 }, (_, index) => `unrelated-${index}`);
+  const report = { results: [result(PNPM_LOCK, others), result(NPM_LOCK, names(40))] };
+  assert.deepEqual(coverage(report).failures, ["/repo/pnpm-lock.yaml: the scanner read 0 of 601 packages"]);
 });
 
 test("fails a scan that never reported one of the lockfiles", () => {
-  const report = { results: [result("/repo/pnpm-lock.yaml", ["pnpm", ...names(600)])] };
+  const report = { results: [result(PNPM_LOCK, ["pnpm", ...names(600)])] };
   assert.deepEqual(coverage(report).failures, ["/repo/tool/package-lock.json: the scanner did not report reading it (40 packages)"]);
+});
+
+test("refuses an npm lockfile too old to list its packages, since nothing could be compared", () => {
+  const stored = { "/repo/old/package-lock.json": JSON.stringify({ lockfileVersion: 1, dependencies: { "package-0": { version: "1.0.0" } } }) };
+  assert.throws(() => coverage({ results: [result("/repo/old/package-lock.json", [])] }, stored), /lockfileVersion 1 has no packages map/);
 });
