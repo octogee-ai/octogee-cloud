@@ -7,6 +7,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"reflect"
 	"strings"
@@ -159,6 +160,10 @@ func TestTranslateWriteErrorAndContention(t *testing.T) {
 	}
 	if IsContention(&pgconn.PgError{Code: "23505"}) {
 		t.Fatalf("did not expect 23505 to be contention")
+	}
+	timeout := &pgconn.PgError{Code: "55P03"}
+	if !IsBusy(fmt.Errorf("write: %w", timeout)) || !IsBusy(&ContentionExhaustedError{Cause: errors.New("connection reset")}) || IsBusy(&pgconn.PgError{Code: "23505"}) || IsContention(timeout) {
+		t.Fatal("a lock timeout and exhausted retries are busy, and transactions do not retry a lock timeout")
 	}
 }
 

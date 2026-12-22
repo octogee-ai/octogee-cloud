@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
@@ -161,9 +162,11 @@ func TestPostgresProjectSettings(t *testing.T) {
 		settingsRequest(t, h, "a", method, path, body, want, s)
 	}
 	must(db.Users.SetFence(ctx, "u1", "migration", map[string]any{"operationId": "parked-move", "state": "preparing", "startedAt": 1}, "absent"))
-	call("POST", "retry-provisioning", "", 409, "Try setting up this project again in a minute.")
+	call("POST", "retry-provisioning", "", 409, "Try setting up this project again in a few minutes.")
 	provisionErr = platformstate.ErrUserMoving
-	call("POST", "agent", "", 409, "Try setting up this agent again in a minute.")
+	call("POST", "agent", "", 409, "Try setting up this agent again in a few minutes.")
+	provisionErr = &pgconn.PgError{Code: "55P03"}
+	call("POST", "agent", "", 503, `"code":"store_busy"`)
 	provisionErr = nil
 	create := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", "/", strings.NewReader(`{"name":"Tide","slug":"tide"}`))
@@ -172,7 +175,7 @@ func TestPostgresProjectSettings(t *testing.T) {
 		h.ServeHTTP(res, req)
 		return res
 	}
-	if res := create(); res.Code != 409 || !strings.Contains(res.Body.String(), "Try creating this project again in a minute.") || !strings.Contains(res.Body.String(), `"code":"owner_moving"`) {
+	if res := create(); res.Code != 409 || !strings.Contains(res.Body.String(), "Try creating this project again in a few minutes.") || !strings.Contains(res.Body.String(), `"code":"owner_moving"`) || res.Header().Get("Retry-After") != "120" {
 		t.Fatalf("create during a move returned %d %s", res.Code, res.Body)
 	}
 	if created, err := db.Workspaces.GetProject(ctx, "alice", "tide"); err != nil || created != nil || len(calls) != 0 || n != 0 {
@@ -208,6 +211,16 @@ func TestPostgresProjectSettings(t *testing.T) {
 		t.Fatal("wrong team was restored", calls)
 	}
 	mismatched.Store(false)
+	provisionErr = platformstate.ErrUserMoving
+	call("POST", "retry-provisioning", "", 502, `"code":"project_agent_pending"`)
+	p, err = db.Workspaces.GetProject(ctx, "alice", "app")
+	must(err)
+	if retryState(p) != "active" {
+		t.Fatalf("setup refused only for its agent left the project %s", retryState(p))
+	}
+	must(db.Workspaces.PatchProject(ctx, "alice", "app", map[string]any{"provisioningState": "failed"}, p.Revision))
+	restoreCount.Store(0)
+	provisionErr = nil
 	call("POST", "retry-provisioning", "", 200, `"success":true`)
 	if restoreCount.Load() != 1 || n != 3 || duplicate.Load() != 1 {
 		t.Fatal("missing restore or unexpected agent provisioning", calls)

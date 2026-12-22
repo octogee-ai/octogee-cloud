@@ -149,7 +149,9 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 
 	registerProductConnectors(mux, deps)
 	mux.HandleFunc("DELETE /users/{uid}/secrets/{secretId}", func(w http.ResponseWriter, r *http.Request) {
-		if err := deps.Store.DeleteUserSecret(r.Context(), r.PathValue("uid"), r.PathValue("secretId")); err != nil {
+		if err := deps.Store.DeleteUserSecret(r.Context(), r.PathValue("uid"), r.PathValue("secretId")); writeOwnerBusy(w, err) {
+			return
+		} else if err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "secret_delete_failed")
 			return
 		}
@@ -475,7 +477,9 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 			server.WriteError(w, http.StatusNotFound, "not_found")
 			return
 		}
-		if err := deps.Store.PatchWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"), body, proj.Revision); err != nil {
+		if err := deps.Store.PatchWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"), body, proj.Revision); writeOwnerBusy(w, err) {
+			return
+		} else if err != nil {
 			server.WriteError(w, http.StatusConflict, "project_patch_conflict")
 			return
 		}

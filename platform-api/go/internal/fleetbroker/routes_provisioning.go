@@ -60,8 +60,8 @@ func writeProvisioningResult(w http.ResponseWriter, err error) {
 		server.WriteError(w, 409, "stale_project_agent_readiness")
 		return
 	}
-	if errors.Is(err, platformstate.ErrUserMoving) {
-		server.WriteError(w, 409, "owner_moving")
+	if status, code := server.RetryLater(w, err); code != "" {
+		server.WriteError(w, status, code)
 		return
 	}
 	if err != nil {

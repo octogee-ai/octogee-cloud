@@ -164,9 +164,11 @@ so one gateway serves the user at a time. Each phase is recorded, so an
 interrupted move continues from where it stopped.
 
 From the start of a move until it ends or rolls back, the user's projects and
-agents must not change. The platform API refuses to create, delete or restore a
-project, or to register a new agent, with HTTP 409 and the code `owner_moving`.
-Tell the user to try again when the move ends.
+agents must not change. The platform API refuses to create, delete, archive or
+restore a project, or to set up an agent, with HTTP 409, the code `owner_moving`
+and a `Retry-After` header. The refusal does not expire. The
+`FleetOperationStalled` alert reports a move that stopped making progress, and an
+operator settles it.
 
 ## Services
 

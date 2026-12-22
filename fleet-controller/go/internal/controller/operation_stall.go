@@ -262,6 +262,13 @@ func (d *deploymentReconciler) observeStalls(ctx context.Context, metrics *admin
 			// The rebuild worker owns the failure streak and parking. Keep the
 			// alert visible even between retries without claiming the operation.
 			sample.Reason = "repeated-failure"
+		} else if op.Kind == "migrate-user" && op.Status == "running" && op.Input["durableRebuild"] == true && op.CutoverCommittedAt != nil {
+			// The rebuild worker does not park a move after its cutover, but the
+			// user's projects cannot change until the move ends.
+			if now-*op.CutoverCommittedAt < stallInterval {
+				continue
+			}
+			sample.Reason, sample.State = "unfinished-after-cutover", "parked"
 		} else {
 			if op.Output["gatewayCompatibilityPending"] == true || op.Input["durableRebuild"] == true {
 				continue

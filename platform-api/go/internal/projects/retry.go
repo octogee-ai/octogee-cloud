@@ -116,7 +116,7 @@ func retryProvisioning(deps ProjectsDeps, now func() time.Time) settingsHandler 
 			server.WriteError(w, 409, errCannotRetry.Error())
 			return
 		}
-		if ownerMoving(w, err, "Try setting up this project again in a minute.") {
+		if ownerBusy(w, err, "Try setting up this project again in a few minutes.") {
 			return
 		}
 		if err != nil {
@@ -174,7 +174,9 @@ func retryProvisioning(deps ProjectsDeps, now func() time.Time) settingsHandler 
 			return
 		}
 		if deps.ProvisionAgent != nil {
-			_ = deps.ProvisionAgent(ctx, row.OwnerUID, wid, pid)
+			if err := deps.ProvisionAgent(ctx, row.OwnerUID, wid, pid); agentPending(w, err, "Your project is set up, but its agent is not.") {
+				return
+			}
 		}
 		server.WriteJSON(w, 200, map[string]any{"success": true, "channelId": channel})
 	}

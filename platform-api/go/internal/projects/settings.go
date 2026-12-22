@@ -85,13 +85,28 @@ func settingsFailure(w http.ResponseWriter, err error, msg string) {
 	server.WriteError(w, 500, msg)
 }
 
-// ownerMoving answers a change that a move of the owner's workspace refused.
-// Callers show the text to the user.
-func ownerMoving(w http.ResponseWriter, err error, next string) bool {
-	if !errors.Is(err, platformstate.ErrUserMoving) {
+// ownerBusy answers a change that a move of the owner's workspace or another
+// writer refused. Callers show the text to the user.
+func ownerBusy(w http.ResponseWriter, err error, next string) bool {
+	status, code := server.RetryLater(w, err)
+	if code == "" {
 		return false
 	}
-	server.WriteJSON(w, 409, map[string]string{"error": "Your workspace is being moved right now. " + next, "code": "owner_moving"})
+	reason := "Your workspace is being moved right now. "
+	if code != "owner_moving" {
+		reason = "Your workspace is busy right now. "
+	}
+	server.WriteJSON(w, status, map[string]string{"error": reason + next, "code": code})
+	return true
+}
+
+// agentPending answers a request that set up the project but not its agent.
+// Repeating the request cannot finish the job, so it has its own code.
+func agentPending(w http.ResponseWriter, err error, done string) bool {
+	if !errors.Is(err, platformstate.ErrUserMoving) && !platformstate.IsBusy(err) {
+		return false
+	}
+	server.WriteJSON(w, 502, map[string]string{"error": done + " Set up the agent from project settings in a few minutes.", "code": "project_agent_pending"})
 	return true
 }
 
@@ -231,7 +246,7 @@ func mountSettings(mux *http.ServeMux, deps ProjectsDeps, now func() time.Time) 
 		if deps.ProvisionAgent != nil {
 			err = deps.ProvisionAgent(r.Context(), p.OwnerUID, p.WorkspaceSlug, p.ProjectSlug)
 		}
-		if ownerMoving(w, err, "Try setting up this agent again in a minute.") {
+		if ownerBusy(w, err, "Try setting up this agent again in a few minutes.") {
 			return
 		}
 		if err != nil {

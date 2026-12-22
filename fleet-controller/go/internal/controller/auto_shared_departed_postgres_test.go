@@ -11,8 +11,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 )
 
 // sharedPairFake holds the agents each gateway has registered. Like the real
@@ -360,6 +362,17 @@ func TestPostgresSharedMoveRefusesNewAgentsUntilItEnds(t *testing.T) {
 	for f.mustOp(t).Status == "running" {
 		if f.mustUser(t).Fences.Migration == nil {
 			cutOver++
+			metrics := adminapi.NewMetricsRegistry()
+			now := f.d.now
+			f.d.now = func() time.Time { return now().Add(time.Hour) }
+			err := f.d.observeStalls(t.Context(), metrics)
+			f.d.now = now
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(metrics.Render(), `reason="unfinished-after-cutover",state="parked"`) {
+				t.Fatalf("no alert for a move left in phase %v", f.mustOp(t).Output["phase"])
+			}
 		}
 		for _, err := range add() {
 			if !errors.Is(err, platformstate.ErrUserMoving) {

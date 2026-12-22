@@ -12,7 +12,6 @@ import (
 )
 
 type projectLifecycleStore interface {
-	RefuseWhileMoving(context.Context, string) error
 	ArchiveProject(context.Context, *platformstate.WorkspaceProject, []platformstate.WorkspaceChannel, map[string]any) error
 	PrepareRemoval(context.Context, *platformstate.WorkspaceProject, func(platformstate.ProjectGrant) error) error
 	FinalizeRemoval(context.Context, *platformstate.WorkspaceProject, []platformstate.WorkspaceChannel) error
@@ -25,11 +24,8 @@ func (a *FullPlatformStateAdapter) RefuseWhileMoving(ctx context.Context, uid st
 
 func (a *FullPlatformStateAdapter) ArchiveProject(ctx context.Context, p *platformstate.WorkspaceProject, channels []platformstate.WorkspaceChannel, patch map[string]any) error {
 	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.archive"}, func(tx *platformstate.Store) error {
-		restoring := patch["archived"] == false
-		if restoring {
-			if err := tx.Users.RefuseWhileMoving(ctx, p.OwnerUID); err != nil {
-				return err
-			}
+		if err := tx.Users.RefuseWhileMoving(ctx, p.OwnerUID); err != nil {
+			return err
 		}
 		scope := platformstate.WorkspaceChannelScope{WorkspaceSlug: p.WorkspaceSlug, ProjectSlug: &p.ProjectSlug}
 		for _, channel := range channels {
@@ -37,7 +33,7 @@ func (a *FullPlatformStateAdapter) ArchiveProject(ctx context.Context, p *platfo
 				return err
 			}
 		}
-		if restoring && p.Agent != nil {
+		if patch["archived"] == false && p.Agent != nil {
 			if err := tx.Users.AddAgents(ctx, p.OwnerUID, []string{"octogee-" + projectAgentName(p.WorkspaceSlug, p.ProjectSlug)}); err != nil {
 				return err
 			}
@@ -197,13 +193,11 @@ func archiveProductProject(w http.ResponseWriter, r *http.Request, d PlatformSta
 		return
 	}
 	ctx := r.Context()
-	if !archive {
-		if err := store.RefuseWhileMoving(ctx, p.OwnerUID); writeOwnerBusy(w, err) {
-			return
-		} else if err != nil {
-			server.WriteError(w, 503, "store_unavailable")
-			return
-		}
+	if err := d.Store.RefuseWhileMoving(ctx, p.OwnerUID); writeOwnerBusy(w, err) {
+		return
+	} else if err != nil {
+		server.WriteError(w, 503, "store_unavailable")
+		return
 	}
 	repo := nativeProjectRepo(p)
 	now := d.millis()
@@ -289,14 +283,15 @@ func removeProductProjectMember(w http.ResponseWriter, r *http.Request, d Platfo
 }
 
 func writeOwnerBusy(w http.ResponseWriter, err error) bool {
-	switch {
-	case errors.Is(err, platformstate.ErrUserMoving):
-		server.WriteError(w, 409, "owner_moving")
-	case errors.Is(err, errGatewayRepairing):
+	if errors.Is(err, errGatewayRepairing) {
 		server.WriteError(w, 409, "gateway_repairing")
-	default:
+		return true
+	}
+	status, code := server.RetryLater(w, err)
+	if code == "" {
 		return false
 	}
+	server.WriteError(w, status, code)
 	return true
 }
 
