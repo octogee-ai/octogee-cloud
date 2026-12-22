@@ -37,7 +37,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
-          node-version: 22
+          node-version: 24.24.0
       - name: Stage the pinned OpenClaw build
         run: |
           node gateway/openclaw-tarball/fetch-release.mjs --to=gateway/openclaw-tarball
@@ -97,7 +97,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
-          node-version: 22
+          node-version: 24.24.0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: digests-*

@@ -3,7 +3,7 @@ ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 WORKDIR /src
 COPY gateway-supervisor/go/go.mod gateway-supervisor/go/go.sum ./gateway-supervisor/go/
-COPY gateway-edge/go/go.mod ./gateway-edge/go/
+COPY gateway-edge/go/go.mod gateway-edge/go/go.sum ./gateway-edge/go/
 RUN cd gateway-edge/go && go mod download
 COPY gateway-supervisor/go/modelconfig/ ./gateway-supervisor/go/modelconfig/
 COPY gateway-supervisor/go/workspacegit/ ./gateway-supervisor/go/workspacegit/

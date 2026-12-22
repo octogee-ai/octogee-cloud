@@ -125,6 +125,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
+	httpTransport := http.DefaultTransport.(*http.Transport).Clone()
+	httpTransport.MaxIdleConnsPerHost = 32
+	httpTransport.IdleConnTimeout = 90 * time.Second
+
 	deps := &VmAgentDeps{
 		CheckOpenShell: checkLocalOpenShell,
 		GatewayID:      requireEnv("GATEWAY_ID"),
@@ -135,7 +139,7 @@ func main() {
 			return HoldNormalOpenClaw(holdCtx, openclawDir)
 		},
 		Metadata:            CreateMetadataClient(),
-		HTTPClient:          &http.Client{},
+		HTTPClient:          &http.Client{Transport: httpTransport},
 		RegistryCredentials: creds,
 		Fs:                  osAgentFs{},
 		Home: HomeBundle{

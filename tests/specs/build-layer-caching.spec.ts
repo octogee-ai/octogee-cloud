@@ -23,7 +23,7 @@ const dockerfileOrderingTargets = [
   },
   {
     file: "gateway-edge/Dockerfile",
-    depsMarker: "COPY gateway-edge/go/go.mod ./gateway-edge/go/",
+    depsMarker: "COPY gateway-edge/go/go.mod gateway-edge/go/go.sum ./gateway-edge/go/",
     sourceMarker: "COPY gateway-edge/go/ ./gateway-edge/go/",
   },
 ];

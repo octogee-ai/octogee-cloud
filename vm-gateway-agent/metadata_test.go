@@ -7,7 +7,24 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestDefaultMetadataHTTPClientAllowsLongPoll(t *testing.T) {
+	if defaultMetadataHTTPClient.Timeout != 0 {
+		t.Fatalf("defaultMetadataHTTPClient.Timeout = %v, want 0 so preemption long-polls use per-call context timeouts", defaultMetadataHTTPClient.Timeout)
+	}
+	transport, ok := defaultMetadataHTTPClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("defaultMetadataHTTPClient.Transport = %T, want *http.Transport", defaultMetadataHTTPClient.Transport)
+	}
+	if transport.ResponseHeaderTimeout != 0 {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 0 so 310s preemption long-polls are not cut off", transport.ResponseHeaderTimeout)
+	}
+	if transport.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("IdleConnTimeout = %v, want 90s", transport.IdleConnTimeout)
+	}
+}
 
 func TestMetadataAccessTokenScopes(t *testing.T) {
 	var seenURL string

@@ -112,7 +112,8 @@ jobs:
         if: matrix.go
         with:
           go-version: "1.27.5"
-          cache: false
+          cache: true
+          cache-dependency-path: "**/go.sum"
       - name: Use the gateway image's npm
         if: matrix.gateway-npm
         run: npm install --global "npm@$(sed -n 's/^ARG NPM_VERSION=//p' gateway/Dockerfile.base)" --no-audit --no-fund
