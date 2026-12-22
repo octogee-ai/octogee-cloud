@@ -380,3 +380,39 @@ func TestRefusedEndpointIsLoggedWithoutCallerText(t *testing.T) {
 		t.Errorf("unknown method: logged %v, want one line with method *", logged)
 	}
 }
+
+func TestRepeatedRefusalsKeepTheir404WithBoundedLogs(t *testing.T) {
+	nowMs := int64(1_800_000_000_000)
+	logged := 0
+	h, _, _, cleanup := testBrokerEnv(t, http.NotFoundHandler(), func(_ *pgstore.InMemoryStateStore, _ *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, d *AppDeps) {
+		d.Now = func() int64 { return nowMs }
+		d.Log = func(string, map[string]any) { logged++ }
+	})
+	defer cleanup()
+	refuse := func(remoteAddr, path string, times int) int {
+		before := logged
+		for range times {
+			r := httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}"))
+			r.RemoteAddr = remoteAddr
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "unsupported LLM broker endpoint") {
+				t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
+			}
+		}
+		return logged - before
+	}
+	if got := refuse("10.0.0.1:1", "/chat/completions", 5_000); got != refusalLogsPerMinute {
+		t.Errorf("unversioned path: %d log lines, want %d", got, refusalLogsPerMinute)
+	}
+	if got := refuse("10.0.0.1:2", "/v1/unknown", 100); got != 0 {
+		t.Errorf("same client on another path: %d log lines, want 0", got)
+	}
+	if got := refuse("10.0.0.2:1", "/chat/completions", 1); got != 1 {
+		t.Errorf("another client: %d log lines, want 1", got)
+	}
+	nowMs += 60_000
+	if got := refuse("10.0.0.1:1", "/chat/completions", 1); got != 1 {
+		t.Errorf("next minute: %d log lines, want 1", got)
+	}
+}

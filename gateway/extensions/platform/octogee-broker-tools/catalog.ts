@@ -116,9 +116,11 @@ function trimTrailingSlashes(value: string): string {
 }
 
 export function vertexTransport(transport: { provider: string; api?: string | null; baseUrl?: string }): { api: "openai-completions"; baseUrl: string } | undefined {
-  if (transport.provider !== VERTEX_PROVIDER_ID || transport.api !== "openai-completions" || !transport.baseUrl) return undefined;
-  const root = trimTrailingSlashes(transport.baseUrl);
-  return { api: transport.api, baseUrl: root.endsWith("/v1") ? root : `${root}/v1` };
+  if (transport.provider !== VERTEX_PROVIDER_ID || transport.api !== "openai-completions" || !transport.baseUrl || !URL.canParse(transport.baseUrl)) return undefined;
+  const url = new URL(transport.baseUrl);
+  const path = trimTrailingSlashes(url.pathname);
+  url.pathname = path.endsWith("/v1") ? path : `${path}/v1`;
+  return { api: transport.api, baseUrl: url.toString() };
 }
 
 function runtimeModel(

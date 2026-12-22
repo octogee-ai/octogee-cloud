@@ -195,6 +195,9 @@ describe("Vertex transport", () => {
       expect(models.map(model => [model.id, requestPath(model.api!, base)])).toEqual(models.map(model => [model.id, served[model.api!]]));
     }
     expect(requestPath("openai-completions", "http://broker.example:3010/v1")).toBe("/v1/chat/completions");
+    for (const base of ["http://v1", "http://v1/", "http://v1/v1/"]) {
+      expect(requestPath("openai-completions", base), base).toBe("/v1/chat/completions");
+    }
   });
   it("activates for the Vertex provider without claiming its catalog, and leaves other providers alone", () => {
     expect(manifest.activation.onProviders).toEqual(["platform-vertex"]);

@@ -45,6 +45,7 @@ const (
 	defaultProjectedAPITokenPath     = "/var/run/secrets/octogee-api/token"
 	k8sSATokenHeader                 = "x-k8s-sa-token"
 	maxLoggedPathSegments            = 6
+	refusalLogsPerMinute             = 60
 )
 
 var (
@@ -208,6 +209,7 @@ type BrokerHandler struct {
 	v1RateLimiter           *FixedWindowRateLimiter
 	catalogUnauthLimiter    *FixedWindowRateLimiter
 	catalogAuthLimiter      *FixedWindowRateLimiter
+	refusalLogLimiter       *FixedWindowRateLimiter
 	ipRequestBucket         *BoundedTokenBucket
 	gatewayRequestBucket    *BoundedTokenBucket
 	invalidAuthBucket       *BoundedTokenBucket
@@ -306,6 +308,7 @@ func NewBrokerHandler(deps AppDeps) (*BrokerHandler, error) {
 		v1RateLimiter:           NewFixedWindowRateLimiter(60_000, 60_000, now),
 		catalogUnauthLimiter:    NewFixedWindowRateLimiter(60_000, 2_400, now),
 		catalogAuthLimiter:      NewFixedWindowRateLimiter(60_000, 120, now),
+		refusalLogLimiter:       NewFixedWindowRateLimiter(60_000, refusalLogsPerMinute, now),
 		ipRequestBucket:         NewBoundedTokenBucket(capVal, refillVal, maxBuckets),
 		gatewayRequestBucket:    NewBoundedTokenBucket(capVal, refillVal, maxBuckets),
 		invalidAuthBucket:       NewBoundedTokenBucket(invCap, invRefill, maxBuckets),
@@ -414,7 +417,7 @@ func (h *BrokerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *BrokerHandler) refuseEndpoint(w http.ResponseWriter, r *http.Request, record *model.ModelBrokerTokenRecord) {
-	if h.deps.Log != nil {
+	if logAllowed, _, _ := h.refusalLogLimiter.CheckAndIncrement(clientIPKey(r)); logAllowed && h.deps.Log != nil {
 		method := r.Method
 		if !slices.Contains(knownMethods, method) {
 			method = "*"
