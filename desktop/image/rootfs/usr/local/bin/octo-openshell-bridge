@@ -43,6 +43,81 @@ printf '%s\n' "$id" > "$run/supervisor-id"
 ufw allow in on "$iface" from "$subnet" to "$address" port 17671 proto tcp
 # Reconcile Docker rules after creating the network, before accepting connections.
 /usr/local/bin/octo-gateway-firewall
+# Prune stale or duplicate supervisor bridge rules after ensuring the current rule exists.
+stale_rules="$(LC_ALL=C ufw status numbered | python3 -c '
+import re, sys
+iface, address, subnet = sys.argv[1:4]
+pattern = re.compile(
+    r"^\[\s*(\d+)\]\s+(\S+)\s+17671/tcp\s+on\s+"
+    + re.escape(iface)
+    + r"\s+ALLOW\s+IN\s+(\S+)(?:\s+#.*)?$"
+)
+seen_current = False
+to_delete = []
+for line in sys.stdin:
+    m = pattern.match(line.strip())
+    if not m:
+        continue
+    num, to_addr, from_net = int(m.group(1)), m.group(2), m.group(3)
+    if to_addr == address and from_net == subnet and not seen_current:
+        seen_current = True
+    else:
+        to_delete.append(num)
+for num in sorted(to_delete, reverse=True):
+    print(num)
+' "$iface" "$address" "$subnet")"
+while IFS= read -r rule_num; do
+  [[ -n "$rule_num" ]] || continue
+  ufw --force delete "$rule_num"
+done <<< "$stale_rules"
 systemctl start "octo-openshell-relay@$address.socket"
-cp "$config" "$run/driver.toml"
-printf '\nhost_gateway_ip = "%s"\n' "$address" >> "$run/driver.toml"
+python3 -c '
+import os, re, sys, tempfile, tomllib
+src, dst, address = sys.argv[1:4]
+text = open(src, encoding="utf-8").read()
+lines = text.splitlines(keepends=True)
+section_re = re.compile(r"^\s*\[openshell\.drivers\.docker\]\s*(?:#.*)?$")
+header_re = re.compile(r"^\s*\[")
+key_re = re.compile(r"^\s*host_gateway_ip\s*=")
+matches = [i for i, line in enumerate(lines) if section_re.match(line)]
+if len(matches) != 1:
+    raise SystemExit("Expected exactly one [openshell.drivers.docker] section")
+start = matches[0] + 1
+end = len(lines)
+for i in range(start, len(lines)):
+    if header_re.match(lines[i]):
+        end = i
+        break
+entry = f"host_gateway_ip = \"{address}\"\n"
+section = []
+replaced = False
+for line in lines[start:end]:
+    if key_re.match(line):
+        if not replaced:
+            section.append(entry)
+            replaced = True
+    else:
+        section.append(line)
+if not replaced:
+    if section and not section[-1].endswith("\n"):
+        section[-1] += "\n"
+    insert_at = len(section)
+    while insert_at > 0 and section[insert_at - 1].strip() == "":
+        insert_at -= 1
+    section.insert(insert_at, entry)
+updated = "".join(lines[:start] + section + lines[end:])
+parsed = tomllib.loads(updated)
+if parsed.get("openshell", {}).get("drivers", {}).get("docker", {}).get("host_gateway_ip") != address:
+    raise SystemExit("Failed to update host_gateway_ip in [openshell.drivers.docker]")
+out_dir = os.path.dirname(dst) or "."
+fd, tmp = tempfile.mkstemp(prefix=".driver.toml.", dir=out_dir)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(updated)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, dst)
+except BaseException:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    raise
+' "$config" "$run/driver.toml" "$address"

@@ -167,3 +167,109 @@ func TestAmbiguousDockerRepliesAlert(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileReservationClearsOrphanAndPreservesActive(t *testing.T) {
+	t.Run("clears orphan when no matching container exists", func(t *testing.T) {
+		cfg := testConfig(t)
+		marker, err := beginCreate(cfg.stateDir, pending{Workspace: shared, Sandbox: "sbx-gone"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		marker.parent.Close()
+
+		tr := newFakeDockerTransport()
+		// A different workspace's pending marker must not be cleared by scoped purge.
+		cleared, err := reconcileReservation(tr, cfg.stateDir, "ocw-0123456789abcde")
+		if err != nil || cleared {
+			t.Fatalf("scoped reconcile touched wrong workspace: cleared=%v err=%v", cleared, err)
+		}
+		if err := checkReservation(cfg.stateDir); err == nil {
+			t.Fatal("expected pending reservation for other workspace to remain")
+		}
+
+		// Matching workspace with no container clears cleanly.
+		cleared, err = reconcileReservation(tr, cfg.stateDir, shared)
+		if err != nil || !cleared {
+			t.Fatalf("expected orphaned reservation to clear: cleared=%v err=%v", cleared, err)
+		}
+		if err := checkReservation(cfg.stateDir); err != nil {
+			t.Fatalf("expected clean state after reconcile: %v", err)
+		}
+	})
+
+	t.Run("keeps reservation while matching container exists in Docker", func(t *testing.T) {
+		cfg := testConfig(t)
+		marker, err := beginCreate(cfg.stateDir, pending{Workspace: shared, Sandbox: "sbx-live"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		marker.parent.Close()
+
+		tr := newFakeDockerTransport()
+		tr.containers["live"] = &fakeContainer{
+			id: "live", name: sharedName, state: "created", cgroupParent: slice,
+			labels: driverLabels(shared, "sbx-live"),
+		}
+		cleared, err := reconcileReservation(tr, cfg.stateDir, "")
+		if err == nil || cleared {
+			t.Fatalf("expected reservation to stay while container exists: cleared=%v err=%v", cleared, err)
+		}
+		if err := checkReservation(cfg.stateDir); err == nil {
+			t.Fatal("expected pending marker to remain while container exists")
+		}
+	})
+
+	t.Run("never clears while exclusive lock is held by an in-flight create", func(t *testing.T) {
+		cfg := testConfig(t)
+		marker, err := beginCreate(cfg.stateDir, pending{Workspace: shared, Sandbox: "sbx-inflight"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer marker.parent.Close()
+
+		cleared, err := reconcileReservation(newFakeDockerTransport(), cfg.stateDir, "")
+		if err != nil || cleared {
+			t.Fatalf("expected locked reservation to be left untouched: cleared=%v err=%v", cleared, err)
+		}
+	})
+
+	t.Run("purge-all clears corrupt marker only when slice is empty", func(t *testing.T) {
+		cfg := testConfig(t)
+		if err := os.WriteFile(filepath.Join(cfg.stateDir, markerName), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		tr := newFakeDockerTransport()
+		tr.containers["c1"] = &fakeContainer{
+			id: "c1", name: sharedName, state: "running", cgroupParent: slice,
+			labels: driverLabels(shared, "sbx-1"),
+		}
+		if cleared, err := reconcileReservation(tr, cfg.stateDir, ""); err == nil || cleared {
+			t.Fatalf("expected corrupt marker to remain while slice container exists: cleared=%v err=%v", cleared, err)
+		}
+		delete(tr.containers, "c1")
+		if cleared, err := reconcileReservation(tr, cfg.stateDir, shared); err != nil || cleared {
+			t.Fatalf("scoped reconcile must not clear corrupt marker: cleared=%v err=%v", cleared, err)
+		}
+		if cleared, err := reconcileReservation(tr, cfg.stateDir, ""); err != nil || !cleared {
+			t.Fatalf("expected purge-all reconcile to clear corrupt marker on empty slice: cleared=%v err=%v", cleared, err)
+		}
+		if err := checkReservation(cfg.stateDir); err != nil {
+			t.Fatalf("expected healthy state after corrupt marker cleared: %v", err)
+		}
+	})
+
+	t.Run("strips leading slash from container name when inspecting for corrupt marker", func(t *testing.T) {
+		cfg := testConfig(t)
+		if err := os.WriteFile(filepath.Join(cfg.stateDir, markerName), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		tr := newFakeDockerTransport()
+		tr.containers["host"] = &fakeContainer{
+			id: "", name: "host-gw", state: "running", cgroupParent: "system.slice",
+		}
+		cleared, err := reconcileReservation(tr, cfg.stateDir, "")
+		if err != nil || !cleared {
+			t.Fatalf("expected leading-slash container name to be inspected cleanly: cleared=%v err=%v", cleared, err)
+		}
+	})
+}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -112,4 +113,93 @@ func (r *createReply) finish(marker *reservation) {
 	default:
 		reservationLog.Printf("unresolved Docker create (HTTP %d), reconcile %s before admitting workloads", r.status, marker.path)
 	}
+}
+
+// reconcileReservation clears an orphaned pending.json only when no live create
+// holds the exclusive directory lock and live Docker inventory confirms no
+// matching container exists (or, for a corrupt marker during purge-all, no
+// container remains in octosandboxes.slice).
+func reconcileReservation(t http.RoundTripper, stateDir, workspace string) (bool, error) {
+	parent, err := os.Open(stateDir)
+	if err != nil {
+		return false, err
+	}
+	defer parent.Close()
+	if err := syscall.Flock(int(parent.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return false, nil
+		}
+		return false, err
+	}
+	path := filepath.Join(stateDir, markerName)
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	var item pending
+	if err := json.Unmarshal(raw, &item); err != nil || item.Workspace == "" {
+		if workspace != "" {
+			return false, nil
+		}
+		list, listErr := dockerListContainers(t, true)
+		if listErr != nil {
+			return false, listErr
+		}
+		for _, s := range list {
+			ref := s.ID
+			if ref == "" && len(s.Names) > 0 {
+				ref = strings.TrimPrefix(s.Names[0], "/")
+			}
+			if ref == "" {
+				return false, errors.New("incomplete Docker inventory entry")
+			}
+			insp, inspErr := dockerInspectContainer(t, ref)
+			if inspErr != nil {
+				return false, inspErr
+			}
+			if insp != nil && insp.HostConfig != nil && insp.HostConfig.CgroupParent == slice {
+				return false, fmt.Errorf("cannot clear corrupt reservation %s while containers remain in %s", path, slice)
+			}
+		}
+		if err := os.Remove(path); err != nil {
+			return false, err
+		}
+		if err := parent.Sync(); err != nil {
+			return false, err
+		}
+		reservationLog.Printf("cleared corrupt workload reservation %s after confirming %s is empty", path, slice)
+		return true, nil
+	}
+	if workspace != "" && item.Workspace != workspace {
+		return false, nil
+	}
+	list, err := dockerListContainers(t, true)
+	if err != nil {
+		return false, err
+	}
+	for _, s := range list {
+		if s.ID == "" || s.State == "" {
+			return false, errors.New("incomplete Docker inventory entry")
+		}
+		got, err := driverIdentity(s.Labels, s.Names...)
+		if err != nil {
+			return false, err
+		}
+		if got.Workspace == item.Workspace && (item.Sandbox == "" || got.Sandbox == item.Sandbox) {
+			return false, fmt.Errorf("pending workload %s/%s still exists in Docker", item.Workspace, item.Sandbox)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		return false, err
+	}
+	if err := parent.Sync(); err != nil {
+		return false, err
+	}
+	reservationLog.Printf("cleared orphaned workload reservation for %s/%s", item.Workspace, item.Sandbox)
+	return true, nil
 }
