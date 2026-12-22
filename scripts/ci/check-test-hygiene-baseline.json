@@ -10,7 +10,6 @@
     "scripts/lib/firebase-reach.ts::coreTestOnlyDependencies"
   ],
   "ruleB": {
-    "core/src/model-credentials/byot-sync-auth-wording.spec.ts": 1,
     "gateway-supervisor/go/internal/sysconfig/tool_lists_test.go": 1,
     "platform-api/go/internal/internalroutes/product_contract_test.go": 1,
     "scripts/__tests__/build-extensions.spec.ts": 1,

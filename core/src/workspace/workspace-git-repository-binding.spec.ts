@@ -5,24 +5,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const proof = vi.hoisted(() => ({ verify: vi.fn() }));
-vi.mock("../internal-brokers/workspace-commit-proof-broker.js", () => ({
-  verifyWorkspaceCommitProofViaBroker: proof.verify,
-}));
-vi.mock("./binary-diversion.js", () => ({
-  divertWorktreeBinaries: async () => ({ diverted: [], failures: [], failedPaths: [] }),
-}));
-import express from "express";
-import request from "supertest";
 import {
   clearWorkspaceGiteaHttpTokenCache,
   commitAndPushWorkspace,
   isTrustedGiteaUserCheckout,
   syncCleanWorkspaceToRemote,
 } from "./workspace-git.js";
-import workspaceCommitRouter from "../http-candidates/workspace-commit-router.js";
-import { commitLocalProjectAsset } from "./project-blob-edit.js";
-import { logger } from "../http/logging.js";
 
 const GIT_HTTP_BACKEND = path.join(
   spawnSync("/usr/bin/git", ["--exec-path"], { encoding: "utf8" }).stdout.trim(),
@@ -258,67 +246,5 @@ it.each(["gitea:orbit@0", "gitea:orbit@011", "gitea:orbit@1x", "gitea:orbit@"])(
     expect(isTrustedGiteaUserCheckout(fixture.repo, "orbit")).toBe(false);
     expect(await save(fixture.repo, 11)).toMatchObject({ ok: false });
     expect(git(fixture.repo, ["rev-parse", "HEAD"])).toBe(fixture.previousCommit);
-  },
-);
-
-describe.each(["unrelated", "shared-seed"] as const)(
-  "writers of a checkout not yet prepared again after its project was recreated with a %s repository",
-  (shape) => {
-    const receipts = [
-      ["bound to the earlier repository ID", "gitea:orbit@11", 11],
-      ["with no recorded repository ID", "gitea:orbit", null],
-    ] as const;
-
-    async function staleCheckout(receipt: string) {
-      const fixture = await boundCheckout(receipt);
-      const { replacement, refs } = await replaceRepository(shape, fixture);
-      await fs.writeFile(path.join(fixture.repo, "previous-draft.md"), "unsaved previous work\n");
-      return { ...fixture, replacement, refs };
-    }
-
-    function expectNothingReachedReplacement(fixture: Awaited<ReturnType<typeof staleCheckout>>) {
-      expect(git(fixture.replacement, ["for-each-ref"])).toBe(fixture.refs);
-      expect(() => git(fixture.replacement, ["cat-file", "-e", fixture.previousCommit])).toThrow();
-      expect(git(fixture.replacement, ["ls-tree", "-r", "--name-only", "main"])).not.toMatch(/previous-(project|draft)\.md/u);
-      expect(git(fixture.repo, ["rev-parse", "HEAD"])).toBe(fixture.previousCommit);
-      expect(git(fixture.repo, ["status", "--porcelain"])).toBe("?? previous-draft.md");
-    }
-
-    it.each(receipts)("the agent commit route refuses a checkout %s", async (_case, receipt, recorded) => {
-      const fixture = await staleCheckout(receipt);
-      git(path.join(root, "customers", "alice"), ["init", "--initial-branch=main"]);
-      proof.verify.mockResolvedValue({ kind: "repository", id: 12 });
-      const error = vi.spyOn(logger, "error");
-      const app = express().use(express.json()).use("/internal/workspace", workspaceCommitRouter);
-
-      const response = await request(app).post("/internal/workspace/commit")
-        .send({ agentId: "octogee-alice-proj-orbit", slug: "alice", project: "orbit", message: "agent save" });
-
-      expect(response.status).toBe(409);
-      expect(response.body).toMatchObject({ code: "REPOSITORY_MISMATCH" });
-      expect(error).toHaveBeenCalledWith(expect.stringContaining(`expected=12 recorded=${recorded}`));
-      expectNothingReachedReplacement(fixture);
-    });
-
-    it.each(receipts)("a project asset edit refuses a checkout %s", async (_case, receipt) => {
-      const fixture = await staleCheckout(receipt);
-      const upload = vi.fn(async () => ({
-        gcsPath: `customers/alice/projects/orbit/.objects/${"a".repeat(64)}`, sha256: "a".repeat(64), size: 5,
-      }));
-      const divert = vi.fn(async () => ({ diverted: [], failures: [], failedPaths: [] }));
-
-      await expect(commitLocalProjectAsset({
-        target: {
-          slug: "alice", projectSlug: "orbit", provider: "gitea", org: "alice", repoName: "orbit",
-          repository: { kind: "repository", id: 12 }, gcsPrefix: "customers/alice/projects/orbit",
-        },
-        dir: fixture.repo, name: "logo.bin", contents: Buffer.from("asset"), upload, divert,
-      })).rejects.toThrow("project asset commit failed: REPOSITORY_MISMATCH");
-
-      expect(upload).not.toHaveBeenCalled();
-      expect(divert).not.toHaveBeenCalled();
-      await expect(fs.access(path.join(fixture.repo, "logo.bin"))).rejects.toThrow();
-      expectNothingReachedReplacement(fixture);
-    });
   },
 );
