@@ -11,6 +11,7 @@ on:
       - 'charts/**'
       - 'scripts/ops/kind/**'
       - 'scripts/ci/install-security-tool.sh'
+      - 'scripts/ci/osv-scan-coverage.mjs'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - '**/package-lock.json'
@@ -46,10 +47,7 @@ jobs:
           status=0
           "$RUNNER_TEMP/bin/osv-scanner" scan source "${lockfiles[@]}" --config=osv-scanner.toml --all-packages --format json --output-file "$RUNNER_TEMP/osv.json" || status=$?
           if [[ "$status" == 0 || "$status" == 1 ]]; then
-            jq -er --argjson expected "${#lockfiles[@]}" '
-              [.results[]?.source.path] | unique | length |
-              if . == $expected then "Scanned \(.) npm lockfiles." else error("OSV did not report every lockfile") end
-            ' "$RUNNER_TEMP/osv.json" >> "$GITHUB_STEP_SUMMARY"
+            xargs -0 node scripts/ci/osv-scan-coverage.mjs "$RUNNER_TEMP/osv.json" < "$RUNNER_TEMP/lockfiles" >> "$GITHUB_STEP_SUMMARY"
           fi
           if [[ "$GITHUB_EVENT_NAME" == pull_request && "$status" == 1 ]] &&
             jq -e 'any(.results[]?.packages[]?; (.vulnerabilities // [] | length) > 0)' "$RUNNER_TEMP/osv.json" > /dev/null; then
