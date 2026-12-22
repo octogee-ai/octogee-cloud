@@ -34,7 +34,10 @@ func qualificationProfile(args []string) string {
 	}
 }
 
-const supervisor = "openshell-pool:qualification-supervisor"
+const (
+	guard      = "openshell-pool:qualification-guard"
+	supervisor = "openshell-pool:qualification-supervisor"
+)
 
 func isolatedCLI(_ context.Context, binary string, args []string) *exec.Cmd {
 	if qualificationProfile(args) == "" {
@@ -47,16 +50,12 @@ func isolatedCLI(_ context.Context, binary string, args []string) *exec.Cmd {
 	// runCLI owns cancellation and reaping. CommandContext's WaitDelay
 	// could kill a stalled supervisor without killing its provider.
 	cmd := exec.Command(self, append([]string{strconv.Itoa(os.Getpid()), binary}, args...)...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Args[0] = supervisor
+	cmd.Args[0] = guard
 	return cmd
 }
 
 // EOF on the private pipe signals controller death. Explicit cancellation
 // kills the whole private process group even when its supervisor is stopped.
-// This assumes a trusted local proof host: external suspension of the
-// supervisor combined with loss of the controller leaves neither watcher
-// runnable. Darwin must never serve a remote worker.
 func runCLI(ctx context.Context, cmd *exec.Cmd) error {
 	reader, writer, err := os.Pipe()
 	if err != nil {
@@ -81,9 +80,12 @@ func runCLI(ctx context.Context, cmd *exec.Cmd) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	// The supervisor holds stdout until exit. Keep its PID reserved through
-	// the last possible group signal by joining cancellation before Wait.
-	killGroup := func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	// Keep the guard PID reserved through the last possible group signal
+	// by joining cancellation before Wait. It may still be entering setsid.
+	killGroup := func() {
+		_ = cmd.Process.Kill()
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	stopped := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		killGroup()
@@ -105,15 +107,50 @@ func runCLI(ctx context.Context, cmd *exec.Cmd) error {
 	return copyErr
 }
 
+// The guard and supervisor independently observe the controller pipe. If
+// the supervisor is externally stopped it cannot process EOF, so the guard
+// must still be able to terminate the entire proof. Never signal a group
+// inherited from the caller or identified by an argument.
+func guardSession() int {
+	sid, err := syscall.Setsid()
+	if err != nil || sid <= 1 || sid != os.Getpid() || syscall.Getpgrp() != sid {
+		return 126
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return 126
+	}
+	cmd := exec.Command(self, append([]string{strconv.Itoa(sid)}, os.Args[2:]...)...)
+	cmd.Args[0] = supervisor
+	cmd.Stdin, cmd.Stdout = os.Stdin, os.Stdout
+	go func() {
+		var token [1]byte
+		_, _ = os.Stdin.Read(token[:])
+		// Our own live session leader pins this ID until the signal.
+		_ = syscall.Kill(-sid, syscall.SIGKILL)
+	}()
+	if err := cmd.Run(); err != nil {
+		return 126
+	}
+	return 0
+}
+
 func init() {
-	if len(os.Args) == 0 || os.Args[0] != supervisor {
+	if len(os.Args) == 0 || (os.Args[0] != supervisor && os.Args[0] != guard) {
 		return
 	}
 	if len(os.Args) < 4 || !filepath.IsAbs(os.Args[2]) {
 		os.Exit(126)
 	}
 	profile := qualificationProfile(os.Args[3:])
-	if profile == "" || os.Args[1] != strconv.Itoa(os.Getppid()) {
+	pipe, err := os.Stdin.Stat()
+	if err != nil || pipe.Mode()&os.ModeNamedPipe == 0 || profile == "" || os.Args[1] != strconv.Itoa(os.Getppid()) {
+		os.Exit(126)
+	}
+	if os.Args[0] == guard {
+		os.Exit(guardSession())
+	}
+	if os.Getppid() <= 1 || syscall.Getpgrp() != os.Getppid() {
 		os.Exit(126)
 	}
 	ctx, cancel := context.WithCancel(context.Background())

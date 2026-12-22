@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -53,14 +54,39 @@ func checkProviderRestrictions(t *testing.T) {
 	}
 }
 
-func signalSupervisor(t *testing.T, pid int, sig unix.Signal) {
+func signalSupervisor(t *testing.T, controller, pid int, sig unix.Signal) {
 	t.Helper()
 	proc, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
-	if err != nil || int(proc.Eproc.Ppid) != os.Getpid() || int(proc.Eproc.Pgid) != pid {
-		t.Fatal("expected our private supervisor", err)
+	if err != nil || int(proc.Eproc.Ppid) <= 1 || proc.Eproc.Ppid != proc.Eproc.Pgid {
+		t.Fatal("expected a private supervisor", err)
+	}
+	owner, err := unix.SysctlKinfoProc("kern.proc.pid", int(proc.Eproc.Ppid))
+	if err != nil || int(owner.Eproc.Ppid) != controller || owner.Eproc.Pgid != proc.Eproc.Pgid {
+		t.Fatal("expected our controller's private guard", err)
 	}
 	if err := unix.Kill(pid, sig); err != nil {
 		t.Fatal(err)
+	}
+	if sig == unix.SIGSTOP {
+		// If the test fails, allow our stopped supervisor to finish cleanup.
+		const stopped = 4 // SSTOP in Darwin sys/proc.h
+		t.Cleanup(func() {
+			if current, err := unix.SysctlKinfoProc("kern.proc.pid", pid); err == nil &&
+				current.Proc.P_starttime == proc.Proc.P_starttime && current.Proc.P_stat == stopped {
+				_ = unix.Kill(pid, unix.SIGCONT)
+			}
+		})
+		deadline := time.Now().Add(time.Second)
+		for {
+			current, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+			if err != nil || time.Now().After(deadline) {
+				t.Fatal("supervisor failed to stop", err)
+			}
+			if current.Proc.P_stat == stopped {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
 	}
 }
 
@@ -68,7 +94,7 @@ func signalSupervisor(t *testing.T, pid int, sig unix.Signal) {
 // provider itself must have no permission to suspend other processes.
 func TestCancelSuspendedSupervisorTerminatesProvider(t *testing.T) {
 	assertBlockedProviderStops(t, false, context.Canceled, func(pid int, cancel context.CancelFunc) {
-		signalSupervisor(t, pid, unix.SIGSTOP)
+		signalSupervisor(t, os.Getpid(), pid, unix.SIGSTOP)
 		cancel()
 	})
 }
@@ -77,6 +103,12 @@ func TestCancelSuspendedSupervisorTerminatesProvider(t *testing.T) {
 // provider. No cancellation deadline should be needed to remove that reader.
 func TestSupervisorCrashTerminatesRedirectedProvider(t *testing.T) {
 	assertBlockedProviderStops(t, true, errCLI, func(pid int, _ context.CancelFunc) {
-		signalSupervisor(t, pid, unix.SIGKILL)
+		signalSupervisor(t, os.Getpid(), pid, unix.SIGKILL)
+	})
+}
+
+func TestControllerCrashWhileSupervisorSuspended(t *testing.T) {
+	crashController(t, func(controller, pid int) {
+		signalSupervisor(t, controller, pid, unix.SIGSTOP)
 	})
 }
