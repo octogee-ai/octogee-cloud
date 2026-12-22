@@ -15,6 +15,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/brokers"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 )
@@ -322,12 +323,25 @@ func exerciseProjectLifecycle(t *testing.T, db *platformstate.Store) {
 	}
 	agent := "octogee-alice-proj-app-coach"
 	must(db.Users.AddAgents(ctx, "u1", []string{agent}))
+	broker := brokers.NewByokBrokerHandler(brokers.ByokBrokerDeps{Store: &brokers.PlatformStateByokStore{Store: db}, TokenStore: &brokers.PlatformStateTokenStore{Store: db}})
+	modelToken := func(want int, when string) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/agent-model-token", strings.NewReader(`{"agentId":"`+agent+`"}`))
+		req = req.WithContext(middleware.WithBoundTenant(req.Context(), middleware.BoundTenant{Kind: "gateway", GatewayID: "gw1", OwnerUID: "u1", PodName: "octogee-gateway-gw1-vm-123", PodUID: "123"}))
+		rec := httptest.NewRecorder()
+		broker.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("project agent model token %s: got %d %s, want %d", when, rec.Code, rec.Body, want)
+		}
+	}
+	modelToken(200, "before archive")
 	for _, action := range []string{"/archive", "/restore"} {
 		check("POST", action, 200)
 		if action == "/archive" {
 			must(db.Users.RemoveAgents(ctx, "u1", []string{agent}))
-		} else if owner, err := db.Users.FindByAgent(ctx, agent, ""); err != nil || owner == nil || owner.UID != "u1" {
-			t.Fatalf("restored project agent has no owner: %v %v", owner, err)
+			modelToken(403, "while archived and dropped by a Shared rebuild")
+		} else {
+			modelToken(200, "after restore")
 		}
 		channel, err := db.Workspaces.GetChannel(ctx, scope, "general")
 		must(err)
