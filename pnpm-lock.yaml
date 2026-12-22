@@ -264,8 +264,8 @@ importers:
         specifier: ^8.7.6
         version: 8.7.6(express@5.3.0)
       google-auth-library:
-        specifier: ^11.3.4
-        version: 11.3.4
+        specifier: ^11.4.1
+        version: 11.4.1
       helmet:
         specifier: ^8.3.0
         version: 8.3.0
@@ -491,8 +491,8 @@ importers:
         specifier: ^5.3.0
         version: 5.3.0
       google-auth-library:
-        specifier: ^11.0.2
-        version: 11.3.4
+        specifier: ^11.4.1
+        version: 11.4.1
     devDependencies:
       '@types/express':
         specifier: ^5.0.6
@@ -568,8 +568,8 @@ importers:
         specifier: 0.0.26
         version: 0.0.26
       google-auth-library:
-        specifier: ^11.0.2
-        version: 11.3.4
+        specifier: ^11.4.1
+        version: 11.4.1
       picocolors:
         specifier: 1.1.1
         version: 1.1.1
@@ -2565,8 +2565,8 @@ packages:
     resolution: {integrity: sha512-OyBOdPnzu9B2lFpums9/4wcyNHx4haAxY2X5PgO9LqCvXJgKYMMr/1y4TU7om/vTy4eYqRsVes1ZTJEJYKap8Q==}
     engines: {node: '>=18'}
 
-  google-auth-library@11.3.4:
-    resolution: {integrity: sha512-RaYCDoeYIIFTRgH8hesSxqLrmtC2l+DB3cSCS/SN1TPGjI2VpPdJmF3bfRLUn8VvP/4I2Af9fsktw2f9SvVSVg==}
+  google-auth-library@11.4.1:
+    resolution: {integrity: sha512-PendZ+c9zzT1LeDURlleb9yzRsuPQbettzSNd5xZlsNPPOG774NVQhWBwa3gMBmUk0w9L9SHGVYqgj2Ed/lB+g==}
     engines: {node: '>=22'}
 
   google-gax@6.17.0:
@@ -4292,7 +4292,7 @@ snapshots:
       duplexify: 4.1.3
       fast-xml-parser: 5.12.1
       gaxios: 7.3.1
-      google-auth-library: 11.3.4
+      google-auth-library: 11.4.1
       html-entities: 2.6.0
       mime: 3.0.0
       p-limit: 3.1.0
@@ -4310,7 +4310,7 @@ snapshots:
       duplexify: 4.1.3
       fast-xml-parser: 5.12.1
       gaxios: 8.3.3
-      google-auth-library: 11.3.4
+      google-auth-library: 11.4.1
       mime: 3.0.0
       p-limit: 3.1.0
     transitivePeerDependencies:
@@ -5504,7 +5504,7 @@ snapshots:
       '@firebase/database-compat': 2.1.8(@firebase/app-compat@0.5.23)(@firebase/app@0.16.7)
       '@firebase/database-types': 1.0.22
       fast-deep-equal: 3.1.3
-      google-auth-library: 11.3.4
+      google-auth-library: 11.4.1
       jsonwebtoken: 9.0.3
       jwks-rsa: 4.1.0
     optionalDependencies:
@@ -5648,7 +5648,7 @@ snapshots:
 
   globals@17.15.0: {}
 
-  google-auth-library@11.3.4:
+  google-auth-library@11.4.1:
     dependencies:
       base64-js: 1.5.1
       ecdsa-sig-formatter: 1.0.11
@@ -5665,7 +5665,7 @@ snapshots:
       '@grpc/proto-loader': 0.8.1
       '@opentelemetry/api': 1.10.0
       duplexify: 4.1.3
-      google-auth-library: 11.3.4
+      google-auth-library: 11.4.1
       google-logging-utils: 2.2.0
       node-fetch: 3.3.2
       object-hash: 3.0.0
