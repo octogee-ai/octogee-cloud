@@ -342,6 +342,69 @@ once the workflow qualifies it.
 
 ## Current Gateway overlay
 
+### December 22 refresh (closed-database memory watch/session loop fix)
+
+The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261222)
+ends at `6384859d890644daa873959feefc4c68ef82fe89`, built directly on
+[`ceckert/gateway-refresh-20261221`](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261221)
+(`3b7495c98e95ef9f10f8bedf533c84a485f603d1`) over OpenClaw 2026.12.17
+[`5dbff79fdfa3cdaa6704a073925ae46c8776e317`](https://github.com/openclaw/openclaw/commit/5dbff79fdfa3cdaa6704a073925ae46c8776e317).
+Upstream `openclaw/openclaw` main (`88ffe31278994b5a0d4129219147de2a707c8db1`)
+was not rebased for this targeted PROD fix so the patch ships with zero
+unrelated upstream churn; `range-diff` against `5dbff79fdfa..3b7495c98e9`
+matched all 19 retained commits identically plus 1 new commit (`6384859d890`).
+
+- `6384859d890` (`fix(memory): stop background watch and recovery loops after database close`)
+  fixes the post-detach infinite 5-minute loop observed on Shared gateway
+  `shared-f18b71cb0d49` after `postgres-closed`
+  (`memory sync failed (watch): Error: Memory publication requires its live file owner`
+  and repeated `memory session update failed: Memory maintenance source connection is unavailable`).
+  Because `MemoryIndexManager` only checked `publishedDatabase.isOpen` during
+  `reuse`, closing the underlying database execution left the watch and
+  5-minute session recovery timer active forever. `manager-watch-ops.ts`,
+  `manager-session-sync-ops.ts`, and `manager.ts` now bail cleanly and retire
+  watch/listener resources on a microtask once `!this.publishedDatabase.isOpen`
+  without masking real errors on live agents. The same bug exists on upstream
+  `openclaw/openclaw` `origin/main`.
+
+Under Node `v24.22.2` (`pnpm@12.15.0`):
+
+- RED → GREEN: both new regression tests failed before the fix (reproducing
+  the exact watch error and three consecutive `Memory maintenance source connection is unavailable`
+  warnings) and passed after (`4/4` files, `62/62` tests in
+  `manager-session-scheduling.test.ts`, `manager-search-orchestration.test.ts`,
+  `manager.watcher-config.test.ts`, and `manager.borrowed-connection.test.ts`).
+- `oxlint` (`0` warnings, `0` errors), `oxfmt`, and `pnpm tsgo:extensions` passed.
+- `check-gateway-catalogs.mjs` passed and `pnpm build package` matched
+  `6384859d890644daa873959feefc4c68ef82fe89`.
+- Root and Mattermost packers passed all three plugin contracts, broker runtime
+  contract, channel entry smoke, and `scripts/check-openclaw-package-tarball.mjs`.
+  Only `sourceSha` (and `package.json` digest in `provenance.json`) changed in
+  `gateway/openclaw-plugin-types/`.
+- Go Browser/Tool route tests (`Test.*(Browser|Tool)`) passed (`0.280s`).
+- [Linux x64 Bun 1.5 AOT](https://github.com/octogee-ai/octogee-cloud/actions/runs/51079226321)
+  succeeded in 33m30s with `apply_carry_patches=true`.
+
+All three write-once archives and their
+[mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-6384859d8906-20261222)
+passed generation-specific and SHA-256 readback verification.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-3b19e37c.tgz` | `1797951291178835` | `3b19e37c3fda9aad0fa5bbc5b447e0cb8906b0b5f250e1c0de64ae4e1c4b139d` |
+| `openclaw-mattermost-daaf6781.tgz` | `1797950990994585` | `daaf678163b8acbeaa5830718ee3c2ab108cde408d9571934c304a353c79f50e` |
+| `openclaw-aot-f0fc84f8.tgz` | `1797951262488978` | `f0fc84f87b5b3c08e16d053d8a2e5b402b05f6b4f0dd0405d03b8ce7a2aa3728` |
+
+The 2026-12-22 OpenRouter snapshot synchronized 301 models across TypeScript
+and all three Go mirrors. The ten existing direct model candidates remain
+deferred (`claude-fable-5`, `claude-mythos-5`, `gpt-5.5`, `gpt-5.5-pro`,
+`gpt-5.4`, `gpt-5.4-pro`, `gpt-5.4-nano`, `gpt-4.1`, `gemini-helium`,
+`gemini-4-argon`).
+
+- [Installer](https://console.cloud.google.com/cloud-build/builds;region=us-central1/ac2b0359-a421-44c9-ae73-55de7180d728?project=octogee): `SUCCESS` (first attempt).
+- [PostgreSQL 16](https://console.cloud.google.com/cloud-build/builds;region=us-central1/021d97dc-bcb0-46ef-ba49-d3d5f62397ac?project=octogee): `SUCCESS` (first attempt) from `openclaw-fork-ff0f8c62.tgz#1794261747834210` (`e9c9cd30ff6d`). Only `sourceSha` changed in agent catalog generation `1797952115922906` and Builder state generation `1797952116024659`.
+- Images qualification run: recorded on the Cloud PR.
+
 ### December 21 refresh
 
 The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261221)
