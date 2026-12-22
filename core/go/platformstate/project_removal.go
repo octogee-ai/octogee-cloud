@@ -11,9 +11,8 @@ type ProjectGrant struct {
 	ManageGit, ManageChat, RemoveTeam                             bool
 }
 
-// RetireProject records known store UUIDs. If a project disappeared before
-// its first report, require proof of creation for later uses of that slug.
-// Rotate on every subsequent deletion so an old proof cannot be replayed.
+// RetireProject records known UUIDs and always rotates the generation.
+// A second store from the same incarnation may still be in flight.
 func (r *AgentStoresRepo) RetireProject(ctx context.Context, uid, agentID string) error {
 	if !r.session.Transactional() {
 		return errors.New("project retirement requires a transaction")
@@ -29,9 +28,7 @@ func (r *AgentStoresRepo) RetireProject(ctx context.Context, uid, agentID string
    ON CONFLICT DO NOTHING
  )
  INSERT INTO $schema.project_store_births (uid, agent_id)
- SELECT $1, $2
- WHERE NOT EXISTS (SELECT FROM removed)
-    OR EXISTS (SELECT FROM $schema.project_store_births WHERE uid=$1 AND agent_id=$2)
+ VALUES ($1, $2)
  ON CONFLICT (uid,agent_id) DO UPDATE SET generation=excluded.generation`, uid, agentID)
 	return err
 }

@@ -494,8 +494,8 @@ func (r *WorkspacesRepo) GetProject(ctx context.Context, workspaceSlug, projectS
 	return &p, nil
 }
 
-// Only projects whose predecessor was removed without a known store need an
-// extra proof for their first report. Bind this to the same snapshot as the roster.
+// A reused project needs proof on its first report. Read the challenge
+// alongside the project so it cannot be attached to an older snapshot.
 const snapshotProjects = `SELECT p.*, b.generation AS store_generation FROM $schema.workspace_projects p
  LEFT JOIN $schema.project_store_births b ON b.uid=p.owner_uid
  AND b.agent_id='octogee-'||p.workspace_slug||'-proj-'||p.project_slug||'-coach'

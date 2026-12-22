@@ -161,7 +161,7 @@ func (l *LifecycleService) registerSharedAgents(ctx context.Context, snap *Broke
 	}
 	var births map[string]string
 	if heldCurrent == nil {
-		births, err = l.projectStoreBirths(root, snap, observed)
+		births, err = l.projectStoreBirths(ctx, root, snap, observed, recorded.Anchors)
 		if err != nil {
 			return err
 		}

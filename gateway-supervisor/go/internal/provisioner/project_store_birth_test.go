@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
+	"golang.org/x/sys/unix"
 )
 
 func TestPostgresProjectBirthRejectsRetainedStoreAndSurvivesRestart(t *testing.T) {
@@ -49,34 +50,62 @@ func TestPostgresProjectBirthRejectsRetainedStoreAndSurvivesRestart(t *testing.T
 			return ""
 		}}}
 	}
-	old := store(1)
-	defer db.Exec(ctx, "DROP SCHEMA "+old.Schema+" CASCADE")
-	path := runtimerestore.AgentStorePath(root, old.AgentID)
-	marker := filepath.Join(filepath.Dir(path), birthMarker)
+	const agent = "octogee-alice-proj-app1-coach"
 	token := "token"
 	snap := &BrokerUserSnapshot{Slug: "alice", UID: "u1", ProjectAgents: []BrokerProjectAgent{{ProjectID: "app1", Enabled: true, Token: &token, StoreGeneration: "current"}}}
-	must(restart().prepareProjectBirths(ctx, root, snap))
-	check := func(a fleetbroker.AgentAnchor, want string) {
+	check := func(root string, a fleetbroker.AgentAnchor, want string) {
 		t.Helper()
 		l := restart()
 		must(runtimerestore.VerifyAgentAnchorInPostgres(ctx, l.mountAnchorOps, a))
-		got, err := l.projectStoreBirths(root, snap, []fleetbroker.AgentAnchor{a})
+		got, err := l.projectStoreBirths(ctx, root, snap, []fleetbroker.AgentAnchor{a}, nil)
 		must(err)
 		if got[a.StoreID] != want {
 			t.Fatalf("proof for %s = %q want %q", a.Schema, got[a.StoreID], want)
 		}
 	}
-	// An old identity appears between the empty-path observation and report.
-	must(os.WriteFile(path, []byte("anchor"), 0600))
-	check(old, "")
+	write := func(path string, a fleetbroker.AgentAnchor) {
+		t.Helper()
+		must(restart().mountAnchorOps.WriteAnchorTempFile(ctx, path, runtimerestore.PostgresAnchor{Schema: a.Schema, StoreID: a.StoreID}))
+	}
+	// The retired creator opened a different file before the replacement
+	// reserved its inode, then finishes PostgreSQL initialization afterwards.
+	oldPath := filepath.Join(root, "retired")
+	must(os.WriteFile(oldPath, nil, 0600))
+	staleRoot := filepath.Join(root, "late")
+	must(restart().prepareProjectBirths(ctx, staleRoot, snap))
+	old := store(1)
+	defer db.Exec(ctx, "DROP SCHEMA "+old.Schema+" CASCADE")
+	write(oldPath, old)
+	stalePath := runtimerestore.AgentStorePath(staleRoot, agent)
+	must(os.Rename(oldPath, stalePath))
+	must(restart().prepareProjectBirths(ctx, staleRoot, snap))
+	check(staleRoot, old, "")
+	retained, err := restart().mountAnchorOps.ReadPostgresAgentAnchor(ctx, stalePath)
+	must(err)
+	if retained == nil || retained.StoreID != old.StoreID {
+		t.Fatal("replaced retained anchor")
+	}
+
+	// Retry after PG initialization but before SQLite commits its identity.
+	must(restart().prepareProjectBirths(ctx, root, snap))
+	path := runtimerestore.AgentStorePath(root, agent)
+	pending, err := os.Lstat(path)
+	must(err)
 	fresh := store(2)
 	defer db.Exec(ctx, "DROP SCHEMA "+fresh.Schema+" CASCADE")
-	check(fresh, "current")
-	check(fresh, "current")
-	check(old, "")
-	must(os.WriteFile(marker, []byte("current"), 0600))
-	check(fresh, "")
-	must(os.Remove(marker))
 	must(restart().prepareProjectBirths(ctx, root, snap))
-	check(fresh, "")
+	write(path, fresh)
+	current, err := os.Lstat(path)
+	must(err)
+	if !os.SameFile(pending, current) {
+		t.Fatal("replaced pending store")
+	}
+	check(root, fresh, "current")
+	check(root, fresh, "current")
+	check(root, old, "")
+	must(unix.Setxattr(path, birthAttr, []byte("current"), 0))
+	check(root, fresh, "")
+	must(unix.Removexattr(path, birthAttr))
+	must(restart().prepareProjectBirths(ctx, root, snap))
+	check(root, fresh, "")
 }

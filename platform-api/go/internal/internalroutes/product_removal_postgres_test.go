@@ -212,7 +212,22 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 	if len(retired) != 0 {
 		t.Fatal("retirement escaped the project owner's scope")
 	}
-	report("33333333-aaaa-bbbb-cccc-dddddddddddd", 204)
+	// The old gateway can have a second in-flight identity it never registered.
+	// An older supervisor has no proof field. Its coach must still be recorded.
+	must(db.AgentStores.Delete(ctx, "u1", "octogee-alice-coach"))
+	report("22222222-aaaa-bbbb-cccc-000000000000", 204)
+	if stored() {
+		t.Fatal("accepted a different unreported store from an anchored predecessor")
+	}
+	previous, err := db.Workspaces.ListProjects(ctx, "alice")
+	must(err)
+	if len(previous) != 1 || previous[0].StoreGeneration == "" {
+		t.Fatal("no generation after anchored removal")
+	}
+	report("33333333-aaaa-bbbb-cccc-dddddddddddd", 204, previous[0].StoreGeneration)
+	if !stored() {
+		t.Fatal("new store refused")
+	}
 	report(oldStore, 409)
 
 	remove := func() {
@@ -230,7 +245,10 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 	remove()
 	must(db.Workspaces.ReserveProject(ctx, project))
 	const delayed = "44444444-aaaa-bbbb-cccc-dddddddddddd"
-	report(delayed, 409)
+	report(delayed, 204)
+	if stored() {
+		t.Fatal("legacy report bound an unproven project")
+	}
 	report(delayed, 409, "stale")
 	projects, err := db.Workspaces.ListProjects(ctx, "alice")
 	must(err)

@@ -8,23 +8,26 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
+	"syscall"
 
-	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/atomicfile"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
+	"golang.org/x/sys/unix"
 )
 
-const birthMarker = ".octogee-project-store-birth"
-const maxBirthMarker = 1 << 20
+const birthAttr = "user.octogee.project-store-birth"
 
-// Only a slug previously removed without a known UUID needs proof. Capture
-// the prior namespaces before agents.create/config.patch: a stale anchor
-// copied into a previously empty path must not count as a fresh store.
-// Keep only hashes, never other tenants' schema names.
+// The pinned agent engine initializes PostgreSQL in a transaction on its
+// open SQLite file. Reserve only an empty inode, never a database identity:
+// a pre-populated engine anchor would require an existing PostgreSQL schema.
+// A creator already in progress owns another inode and cannot inherit this tag.
 func (l *LifecycleService) prepareProjectBirths(ctx context.Context, root string, snap *BrokerUserSnapshot) error {
-	return l.visitProjectBirths(root, snap, func(store, marker, generation string) error {
+	return l.visitProjectBirths(root, snap, func(store, generation string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
 			if _, err := os.Lstat(store + suffix); err == nil {
 				return nil
@@ -32,59 +35,94 @@ func (l *LifecycleService) prepareProjectBirths(ctx context.Context, root string
 				return err
 			}
 		}
-		rows, err := l.mountAnchorOps.QueryPostgresStore(ctx, runtimerestore.PostgresAnchor{Schema: "pg_catalog"},
-			`SELECT string_agg(encode(sha256(convert_to(nspname::text,'UTF8')),'hex'),',') AS inventory FROM $schema.pg_namespace`)
-		if err != nil || len(rows) != 1 {
-			return errRefuseStage
-		}
-		prior, _ := rows[0]["inventory"].(string)
-		if prior == "" || len(prior)+65 > maxBirthMarker {
-			return errRefuseStage
-		}
 		if err := os.MkdirAll(filepath.Dir(store), 0700); err != nil {
 			return err
 		}
-		return atomicfile.WriteFileStrictAtomically(marker, []byte(birthTag(generation, prior)+"\n"+prior), 0600)
+		f, err := os.CreateTemp(filepath.Dir(store), ".octogee-birth-")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(f.Name())
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if err := unix.Fsetxattr(int(f.Fd()), birthAttr, birthTag(st, generation, ""), unix.XATTR_CREATE); err != nil {
+			// Preserve legacy coach availability on mounts without user xattrs.
+			// No untagged inode can prove a project binding.
+			if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
+				if l.Log != nil {
+					l.Log("[native-mount] project birth attribute unavailable; new project store cannot be registered")
+				}
+				return nil
+			}
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			return err
+		}
+		if err := os.Link(f.Name(), store); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		return nil
 	})
 }
 
-// The broker challenge stays off disk. A copied, edited or stale receipt
-// cannot grant a different store, even after a supervisor restart.
-func birthTag(generation, payload string) string {
+func birthTag(st os.FileInfo, generation, payload string) []byte {
 	mac := hmac.New(sha256.New, []byte(generation))
-	mac.Write([]byte(payload))
-	return fmt.Sprintf("%x", mac.Sum(nil))
+	fmt.Fprintf(mac, "%d/%s", st.Sys().(*syscall.Stat_t).Ino, payload)
+	return mac.Sum(nil)
 }
 
-// Bind once after PostgreSQL verification. Retries may present the same
-// proof, but a retained file cannot be stamped with a later generation.
-func (l *LifecycleService) projectStoreBirths(root string, snap *BrokerUserSnapshot, verified []fleetbroker.AgentAnchor) (map[string]string, error) {
+// A retry must reuse the same inode and generation. After PostgreSQL
+// verification, seal it to one UUID and schema before the first report.
+func (l *LifecycleService) projectStoreBirths(ctx context.Context, root string, snap *BrokerUserSnapshot, verified, recorded []fleetbroker.AgentAnchor) (map[string]string, error) {
 	var proofs map[string]string
-	err := l.visitProjectBirths(root, snap, func(store, marker, generation string) error {
+	err := l.visitProjectBirths(root, snap, func(store, generation string) error {
 		for _, a := range verified {
-			if runtimerestore.AgentStorePath(root, a.AgentID) != store {
+			if runtimerestore.AgentStorePath(root, a.AgentID) != store || slices.Contains(recorded, a) {
 				continue
 			}
-			st, err := os.Lstat(marker)
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			if err != nil || !st.Mode().IsRegular() || st.Size() > maxBirthMarker {
-				return errRefuseStage
-			}
-			raw, err := os.ReadFile(marker)
+			f, err := os.OpenFile(store, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 			if err != nil {
 				return err
 			}
-			bound := birthTag(generation, a.Schema+"/"+a.StoreID)
-			if tag, prior, pending := strings.Cut(string(raw), "\n"); pending {
-				if !hmac.Equal([]byte(tag), []byte(birthTag(generation, prior))) || strings.Contains(prior, fmt.Sprintf("%x", sha256.Sum256([]byte(a.Schema)))) {
-					return nil
+			defer f.Close()
+			st, err := f.Stat()
+			if err != nil || !st.Mode().IsRegular() {
+				return errRefuseStage
+			}
+			var tag [sha256.Size]byte
+			n, err := unix.Fgetxattr(int(f.Fd()), birthAttr, tag[:])
+			if err != nil || n != len(tag) {
+				if l.Log != nil {
+					l.Log("[native-mount] missing project birth receipt; withholding first registration")
 				}
-				if err := atomicfile.WriteFileStrictAtomically(marker, []byte(bound), 0600); err != nil {
+				return nil
+			}
+			bound := birthTag(st, generation, a.Schema+"/"+a.StoreID)
+			if hmac.Equal(tag[:], birthTag(st, generation, "")) {
+				// Recheck after opening the tagged inode, including a rename
+				// between the original PostgreSQL check and this report.
+				local, err := l.mountAnchorOps.ReadPostgresAgentAnchor(ctx, store)
+				if err != nil {
 					return err
 				}
-			} else if !hmac.Equal(raw, []byte(bound)) {
+				current, err := os.Lstat(store)
+				if err != nil || !os.SameFile(st, current) || local == nil || local.StoreID != a.StoreID || local.Schema != a.Schema {
+					return errRefuseStage
+				}
+				if err := unix.Fsetxattr(int(f.Fd()), birthAttr, bound, unix.XATTR_REPLACE); err != nil {
+					return err
+				}
+				if err := f.Sync(); err != nil {
+					return err
+				}
+			} else if !hmac.Equal(tag[:], bound) {
+				if l.Log != nil {
+					l.Log("[native-mount] stale project birth receipt; withholding first registration")
+				}
 				return nil
 			}
 			if proofs == nil {
@@ -98,7 +136,7 @@ func (l *LifecycleService) projectStoreBirths(root string, snap *BrokerUserSnaps
 	return proofs, err
 }
 
-func (l *LifecycleService) visitProjectBirths(root string, snap *BrokerUserSnapshot, visit func(store, marker, generation string) error) error {
+func (l *LifecycleService) visitProjectBirths(root string, snap *BrokerUserSnapshot, visit func(store, generation string) error) error {
 	for _, p := range snap.ProjectAgents {
 		if p.StoreGeneration == "" || !p.Active() {
 			continue
@@ -107,12 +145,11 @@ func (l *LifecycleService) visitProjectBirths(root string, snap *BrokerUserSnaps
 			return errRefuseStage
 		}
 		store := runtimerestore.AgentStorePath(root, "octogee-"+snap.Slug+"-proj-"+p.ProjectID+"-coach")
-		marker := filepath.Join(filepath.Dir(store), birthMarker)
-		if err := runtimerestore.AssertUserStorePath(root, marker); err != nil {
+		if err := runtimerestore.AssertUserStorePath(root, store); err != nil {
 			return err
 		}
 		l.projectBirthMu.Lock()
-		err := visit(store, marker, p.StoreGeneration)
+		err := visit(store, p.StoreGeneration)
 		l.projectBirthMu.Unlock()
 		if err != nil {
 			return err

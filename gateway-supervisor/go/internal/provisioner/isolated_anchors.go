@@ -245,7 +245,7 @@ func (l *LifecycleService) reportServingAnchors(ctx context.Context) error {
 	if err := l.checkServingProcess(slug); err != nil {
 		return err
 	}
-	input.ProjectStoreBirths, err = l.projectStoreBirths(root, snapshot, agents)
+	input.ProjectStoreBirths, err = l.projectStoreBirths(ctx, root, snapshot, agents, recorded.Anchors)
 	if err != nil {
 		return err
 	}

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,9 +51,6 @@ func (s *isolatedAnchorOpsStub) WriteAnchorTempFile(context.Context, string, run
 
 func (s *isolatedAnchorOpsStub) QueryPostgresStore(_ context.Context, a runtimerestore.PostgresAnchor, sql string) ([]map[string]any, error) {
 	s.verifyCount.Add(1)
-	if strings.Contains(sql, "pg_namespace") {
-		return []map[string]any{{"inventory": "catalog"}}, nil
-	}
 	if strings.Contains(sql, "openclaw_schema_meta") {
 		return []map[string]any{{"store_id": a.StoreID}}, nil
 	}
@@ -268,8 +266,15 @@ func TestReportServingAnchorsCachesStatFingerprintBeforeAnchorReads(t *testing.T
 		t.Helper()
 		ops.anchors[path] = runtimerestore.PostgresAnchor{StoreID: store, Schema: "app1"}
 		epoch.Add(1)
-		if err := l.reportServingAnchors(t.Context()); err != nil || report.ProjectStoreBirths[store] != want {
-			t.Fatalf("Builder report %v want %q, err=%v", report.ProjectStoreBirths, want, err)
+		before := reportCalls.Load()
+		if err := l.reportServingAnchors(t.Context()); err != nil || reportCalls.Load() != before+1 {
+			t.Fatalf("expected a new report, err=%v", err)
+		}
+		if !slices.Contains(report.Anchors, fleetbroker.AgentAnchor{AgentID: project, Schema: "app1", StoreID: store}) {
+			t.Fatalf("missing expected project in %v", report.Anchors)
+		}
+		if report.ProjectStoreBirths[store] != want {
+			t.Fatalf("Builder report %v want %q", report.ProjectStoreBirths, want)
 		}
 	}
 	const first = "44444444-4444-4444-8444-444444444444"

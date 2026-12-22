@@ -334,8 +334,16 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 		// the on-disk roster, which may include a project awaiting detachment.
 		if isProject(row) {
 			project := projects[row.AgentID]
-			if project == nil || retired[row.StoreID] || (!known && project.PendingDeletion != nil && *project.PendingDeletion) ||
-				(!known && project.StoreGeneration != "" && births[row.StoreID] != project.StoreGeneration) {
+			refused := project == nil || retired[row.StoreID] || (!known && project.PendingDeletion != nil && *project.PendingDeletion)
+			if !refused && !known && project.StoreGeneration != "" {
+				// Older supervisors cannot prove a new binding. Withhold only
+				// that project so the workspace coach remains available.
+				if births[row.StoreID] == nil {
+					continue
+				}
+				refused = births[row.StoreID] != project.StoreGeneration
+			}
+			if refused {
 				if shared {
 					return nil, errAnchorConflict
 				}

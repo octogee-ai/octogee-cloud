@@ -46,12 +46,12 @@ func (c *countingSharedMountOps) WriteAnchorTempFile(_ context.Context, staged s
 
 func (c *countingSharedMountOps) QueryPostgresStore(_ context.Context, anchor runtimerestore.PostgresAnchor, sql string) ([]map[string]any, error) {
 	c.queries.Add(1)
+	if strings.Contains(sql, "pg_namespace") {
+		return []map[string]any{{"inventory": strings.Repeat("opaque-namespace-hash,", 50000)}}, nil
+	}
 	id := "octogee-alice-coach"
 	if strings.HasPrefix(anchor.Schema, "alice_proj_") {
 		id = "octogee-alice-proj-" + strings.TrimPrefix(anchor.Schema, "alice_proj_") + "-coach"
-	}
-	if strings.Contains(sql, "pg_namespace") {
-		return []map[string]any{{"inventory": "catalog"}}, nil
 	}
 	if strings.Contains(sql, "openclaw_schema_meta") {
 		return []map[string]any{{"store_id": anchor.StoreID}}, nil
@@ -188,10 +188,10 @@ func TestRegisterSharedAgentsAvoidsRedundantAnchorReadsAndVerifications(t *testi
 	if !reported {
 		t.Fatal("expected ReportAgentAnchors to be called")
 	}
-	if got := ops.queries.Load(); got != 7 {
-		t.Fatalf("expected 6 Postgres verification queries and 1 pre-creation inventory, got %d", got)
+	if got := ops.queries.Load(); got != 6 {
+		t.Fatalf("expected exactly 6 Postgres verification queries (2 per unique anchor x 3 agents), got %d", got)
 	}
-	if got := ops.reads.Load(); got != 6 {
-		t.Fatalf("expected 6 local anchor reads (no redundant post-land re-reads), got %d", got)
+	if got := ops.reads.Load(); got != 7 {
+		t.Fatalf("expected 6 ordinary local reads plus 1 identity check on the freshly reserved store, got %d", got)
 	}
 }
