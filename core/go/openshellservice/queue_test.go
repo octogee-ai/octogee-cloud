@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
 	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
 )
@@ -85,7 +86,16 @@ func TestQueueClaimsOnlyLocallyRoutablePlacements(t *testing.T) {
 	second := routes["node"]
 	second.Realm, second.Endpoint = "other", "https://other.invalid:17670"
 	routes["second"] = second
-	newer, err := New(ctx, older.db, routes)
+	// Two routes require two renewal slots beyond the base three.
+	// The one-route pool on small CI runners defaults to only four.
+	cfg := older.db.Config()
+	cfg.MaxConns = 5
+	db, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	newer, err := New(ctx, db, routes)
 	if err != nil {
 		t.Fatal(err)
 	}
