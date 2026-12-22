@@ -829,6 +829,14 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 
 		sig := checkpointSignature(user.UID, user.GatewayID, user.CheckpointEpoch, commits)
 		if autosave && allClean && hasPrevAutosave && prevAutosave.sig == sig {
+			if !canSkipRemoteLsRemote {
+				s.sigMu.Lock()
+				if curState, ok := s.lastAutosave[sigKey]; ok && curState.sig == sig {
+					curState.verifiedAt = time.Now()
+					s.lastAutosave[sigKey] = curState
+				}
+				s.sigMu.Unlock()
+			}
 			return PersistResult{Projects: len(projects)}, nil
 		}
 

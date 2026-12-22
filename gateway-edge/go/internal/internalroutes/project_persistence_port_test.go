@@ -675,16 +675,33 @@ func TestCleanSharedAutosaveSkipsRemoteLsRemoteAfterAck(t *testing.T) {
 		t.Fatalf("idle clean autosaves must skip ls-remote: lsRemote=%d records=%d", lsRemoteCalls.Load(), recordCalls.Load())
 	}
 
+	// After the verification interval lapses, one autosave re-verifies with ls-remote
+	// and refreshes verifiedAt so the following tick skips ls-remote again.
+	sigKey := filepath.Clean(filepath.Join(root, "alice"))
+	svc.sigMu.Lock()
+	st := svc.lastAutosave[sigKey]
+	st.verifiedAt = time.Now().Add(-(autosaveRemoteVerifyInterval + time.Minute))
+	svc.lastAutosave[sigKey] = st
+	svc.sigMu.Unlock()
+	flush(`{"slug":"alice","autosave":true}`)
+	if lsRemoteCalls.Load() != 2 || recordCalls.Load() != 1 {
+		t.Fatalf("expired verification window must re-verify remote once without rewriting checkpoint: lsRemote=%d records=%d", lsRemoteCalls.Load(), recordCalls.Load())
+	}
+	flush(`{"slug":"alice","autosave":true}`)
+	if lsRemoteCalls.Load() != 2 || recordCalls.Load() != 1 {
+		t.Fatalf("refreshed verification window must skip ls-remote again: lsRemote=%d records=%d", lsRemoteCalls.Load(), recordCalls.Load())
+	}
+
 	// Explicit non-autosave flush still verifies with remote and records checkpoint.
 	flush(`{"slug":"alice","autosave":false}`)
-	if lsRemoteCalls.Load() != 2 || recordCalls.Load() != 2 {
+	if lsRemoteCalls.Load() != 3 || recordCalls.Load() != 2 {
 		t.Fatalf("explicit flush must still hit remote: lsRemote=%d records=%d", lsRemoteCalls.Load(), recordCalls.Load())
 	}
 
 	// Epoch bump bypasses the skip and re-verifies remote.
 	epoch.Store(2)
 	flush(`{"slug":"alice","autosave":true}`)
-	if lsRemoteCalls.Load() != 3 || recordCalls.Load() != 3 {
+	if lsRemoteCalls.Load() != 4 || recordCalls.Load() != 3 {
 		t.Fatalf("epoch change must re-verify remote: lsRemote=%d records=%d", lsRemoteCalls.Load(), recordCalls.Load())
 	}
 }
