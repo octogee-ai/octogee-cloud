@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -22,6 +23,10 @@ func processService(t testing.TB) *Service {
 
 func processServiceAt(t testing.TB, dir string) *Service {
 	t.Helper()
+	// Keep the shared lease helpers available to tests using fake backends.
+	if runtime.GOOS != "darwin" && !(runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64")) {
+		t.Skipf("no isolated OpenShell CLI launcher on %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
 	s := configured(t)
 	path, err := filepath.Abs("../openshellworker/testdata/fixture.sh")
 	if err != nil {

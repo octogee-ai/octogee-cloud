@@ -31,6 +31,16 @@ CREATE TABLE IF NOT EXISTS openshell_test.usage_events (
         REFERENCES openshell_test.usage_sources(worker,boot)
 );
 CREATE INDEX IF NOT EXISTS os_usage_scope ON openshell_test.usage_events(tenant,builder);
+CREATE TABLE IF NOT EXISTS openshell_test.usage_disputes (
+    worker text NOT NULL, boot text NOT NULL, digest bytea NOT NULL,
+    body jsonb NOT NULL, received_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    PRIMARY KEY(worker,boot,digest), FOREIGN KEY(worker,boot)
+        REFERENCES openshell_test.usage_sources(worker,boot)
+);
+CREATE INDEX IF NOT EXISTS os_dispute_scope ON openshell_test.usage_disputes
+    ((body->>'tenantId'),(body->>'builderId'));
+CREATE INDEX IF NOT EXISTS os_dispute_placement_time ON openshell_test.usage_disputes
+    ((body->>'placementId'),((body->>'unixMs')::bigint));
 `
 
 // Collect appends authenticated TEST facts for one boot, numbered from one.
@@ -72,7 +82,23 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 			return err
 		}
 		if conflict {
-			return pool.ErrConflict
+			// Keep the first dispute (including older installations) intact.
+			// EXCEPT compares only two bounded batches. Exclude primary facts
+			// by sequence and index later disputes by the full JSONB payload,
+			// since several distinct observations may share one sequence.
+			_, err = tx.Exec(ctx, `INSERT INTO openshell_test.usage_disputes(worker,boot,digest,body)
+                SELECT $1,$2,sha256(convert_to(fact::text,'UTF8')),fact FROM (
+                    SELECT jsonb_array_elements($3::jsonb)
+                    EXCEPT
+                    SELECT jsonb_array_elements(conflict) FROM openshell_test.usage_sources
+                    WHERE worker=$1 AND boot=$2
+                ) additional(fact)
+                WHERE fact IS DISTINCT FROM (
+                    SELECT body FROM openshell_test.usage_events
+                    WHERE worker=$1 AND boot=$2 AND seq=(fact->>'sequence')::bigint
+                ) ON CONFLICT DO NOTHING`, workerID, first.BootID, batch)
+			// Commit the additional evidence before returning ErrConflict.
+			return err
 		}
 		for _, e := range events {
 			if e.UnixMS-e.MonotonicMS != anchor {
@@ -223,6 +249,9 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	rows, err := s.db.Query(ctx, `WITH evidence AS NOT MATERIALIZED (
         SELECT worker,boot,body FROM openshell_test.usage_events
         WHERE tenant=$1 AND builder=$2
+        UNION ALL
+        SELECT worker,boot,body FROM openshell_test.usage_disputes
+        WHERE body->>'tenantId'=$1 AND body->>'builderId'=$2
         UNION ALL
         SELECT s.worker,s.boot,d.fact FROM openshell_test.usage_sources s
         CROSS JOIN LATERAL (

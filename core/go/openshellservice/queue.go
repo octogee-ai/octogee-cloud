@@ -33,15 +33,10 @@ func (s *Service) claim(ctx context.Context, limit int, cleanupFirst bool) ([]qu
 	if limit <= 0 {
 		return nil, nil
 	}
-	acquire, cancel := context.WithTimeout(ctx, queueTimeout)
+	ctx, cancel := context.WithTimeout(ctx, queueTimeout)
 	defer cancel()
-	conn, err := s.db.Acquire(acquire)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Release()
-	// One transaction and round trip. Later picks see the earlier updates,
-	// while competing replicas skip locked rows instead of double-dispatching.
+	// Later picks see earlier updates in this transaction. Competing
+	// replicas skip locked rows instead of double-dispatching.
 	batch := new(pgx.Batch)
 	for range min(limit, 4) {
 		batch.Queue(`WITH candidate AS (
@@ -57,29 +52,26 @@ func (s *Service) claim(ctx context.Context, limit int, cleanupFirst bool) ([]qu
  FROM candidate c WHERE p.id=c.id RETURNING p.id,p.retry_after,p.xmin`, cleanupFirst)
 		cleanupFirst = !cleanupFirst
 	}
-	if err := acquire.Err(); err != nil {
-		return nil, err
-	}
-	// Finish reading an issued batch even if shutdown races its commit.
-	// Losing the returned tokens would strand the claims until retry_after.
-	deadline, _ := acquire.Deadline()
-	batchCtx, finish := context.WithDeadline(context.WithoutCancel(ctx), deadline)
-	defer finish()
-	result := conn.SendBatch(batchCtx, batch)
-	defer result.Close()
+	// An implicit batch can commit before the client decodes its results.
+	// Commit only after all claim tokens have been read and the batch closed.
 	var claims []queueClaim
-	for range batch.Len() {
-		var claim queueClaim
-		err := result.QueryRow().Scan(&claim.id, &claim.retryAfter, &claim.version)
-		if errors.Is(err, pgx.ErrNoRows) {
-			continue
+	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		result := tx.SendBatch(ctx, batch)
+		defer result.Close()
+		for range batch.Len() {
+			var claim queueClaim
+			err := result.QueryRow().Scan(&claim.id, &claim.retryAfter, &claim.version)
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			claims = append(claims, claim)
 		}
-		if err != nil {
-			return nil, err
-		}
-		claims = append(claims, claim)
-	}
-	return claims, result.Close()
+		return result.Close()
+	})
+	return claims, err
 }
 
 // Match the row version as well as the retry deadline so a concurrent
@@ -149,6 +141,12 @@ func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
 				claims, err = s.claim(ctx, free, false)
 			}
 			if err != nil {
+				// An interrupted COMMIT may have succeeded. Return any
+				// scanned tokens, including on shutdown. Rolled-back tokens
+				// cannot match the version guard.
+				for _, claim := range claims {
+					s.returnClaim(work, claim)
+				}
 				if ctx.Err() == nil {
 					slog.Warn("OpenShell queue unavailable")
 				}

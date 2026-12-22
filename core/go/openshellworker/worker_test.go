@@ -5,12 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 )
 
-var cfg = Config{Realm: "test-us", Binary: "/bin/openshell", Gateway: "openshell", Endpoint: "https://os.internal:17670", ClientTLSDir: "/run/keys", AdminSubject: "test-cleaner", AdminRole: "platform-admin", IdentityProvider: "mtls", SentinelName: "pool-sentinel", SentinelID: "proof-01"}
+var cfg = Config{
+	Realm: "test-us", Gateway: "openshell", Endpoint: "https://os.internal:17670",
+	Binary: filepath.Join(os.TempDir(), "fixture-openshell"), ClientTLSDir: filepath.Join(os.TempDir(), "fixture-keys"),
+	AdminSubject: "test-cleaner", AdminRole: "platform-admin", IdentityProvider: "mtls",
+	SentinelName: "pool-sentinel", SentinelID: "proof-01",
+}
 var target = Target{Realm: "test-us", Workspace: "ocw-123456789abcdef", PlacementID: "placement-1", Subject: "shared-123abc", Generation: 2}
 
 // Emulate only the pinned workspace CLI. Each mutation can lose its reply after

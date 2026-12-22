@@ -135,6 +135,12 @@ func normalizeExistingRoutes(ctx context.Context, tx pgx.Tx) error {
 
 func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config) (*Service, error) {
 	s := &Service{db: db, routes: make(map[string]route), provider: make(chan struct{}, 2), renewal: make(chan struct{}, 1)}
+	// A long-running reconciliation holds one connection. Keep room
+	// for the renewal lane and at least one control operation even with
+	// both regular provider slots occupied.
+	if db == nil || db.Config().MaxConns < int32(cap(s.provider)+cap(s.renewal)+1) {
+		return nil, pool.ErrInvalid
+	}
 	routes = maps.Clone(routes)
 	realms, endpoints := map[string]bool{}, map[string]bool{}
 	for id, c := range routes {
@@ -285,6 +291,9 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 		var later bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (
         SELECT 1 FROM openshell_test.usage_events
+        WHERE body->>'placementId'=$1 AND (body->>'unixMs')::bigint>$2
+    ) OR EXISTS (
+        SELECT 1 FROM openshell_test.usage_disputes
         WHERE body->>'placementId'=$1 AND (body->>'unixMs')::bigint>$2
     ) OR EXISTS (
         SELECT 1 FROM openshell_test.usage_sources

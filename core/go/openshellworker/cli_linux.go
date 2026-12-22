@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -19,6 +20,10 @@ const cliLauncher = "openshell-pool:restricted-cli"
 
 func isolatedCLI(ctx context.Context, binary string, args []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "/proc/self/exe", append([]string{binary}, args...)...)
+	// Linux delivers the signal when the creating thread dies. Go also
+	// compares the parent PID before and after installing the signal, so
+	// a death during fork cannot leave a running provider behind.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	cmd.Args[0] = cliLauncher
 	return cmd
 }

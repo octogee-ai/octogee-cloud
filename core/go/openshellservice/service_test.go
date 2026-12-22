@@ -271,6 +271,35 @@ func TestReceiptCoversBothDisputedStops(t *testing.T) {
 	}
 }
 
+func TestReceiptCoversSubsequentDisputesAfterRestart(t *testing.T) {
+	s, proof, stop := removedPlacement(t)
+	ctx := t.Context()
+	if err := s.Collect(ctx, "node", []usage.Event{stop}); err != nil {
+		t.Fatal(err)
+	}
+	var previous int64
+	for range 3 {
+		previous = stop.UnixMS
+		stop.UnixMS = awaitDBTime(t, ctx, s, time.UnixMilli(previous+1)).UnixMilli()
+		stop.MonotonicMS += stop.UnixMS - previous
+		if err := s.Collect(ctx, "node", []usage.Event{stop}); !errors.Is(err, pool.ErrConflict) {
+			t.Fatal(err)
+		}
+	}
+	restarted, err := New(ctx, s.db, testRoutes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof.VerifiedAt = time.UnixMilli(previous)
+	if _, err := restarted.Verify(ctx, proof); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("receipt excluded the final disputed stop", err)
+	}
+	proof.VerifiedAt = time.UnixMilli(stop.UnixMS)
+	if _, err := restarted.Verify(ctx, proof); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReceiptReadsCollectorCommitAfterLockWait(t *testing.T) {
 	s, proof, late := removedPlacement(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
