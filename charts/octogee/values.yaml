@@ -470,7 +470,7 @@ llmBroker:
   resources:
     requests:
       cpu: 50m
-      memory: 32Mi
+      memory: 48Mi
     limits:
       cpu: 500m
       memory: 512Mi

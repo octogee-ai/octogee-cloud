@@ -48,7 +48,11 @@ type httpMetadataClient struct {
 	timeout time.Duration
 }
 
-var defaultMetadataHTTPClient = &http.Client{Timeout: 10 * time.Second}
+var defaultMetadataHTTPClient = func() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.IdleConnTimeout = 90 * time.Second
+	return &http.Client{Transport: transport}
+}()
 
 func CreateMetadataClient(doer ...HTTPDoer) MetadataClient {
 	var c HTTPDoer = defaultMetadataHTTPClient

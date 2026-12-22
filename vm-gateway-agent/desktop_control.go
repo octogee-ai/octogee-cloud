@@ -119,8 +119,7 @@ func CreateDesktopControl(socketPaths ...string) DesktopControl {
 	}
 	client := &http.Client{
 		Transport: &http.Transport{
-			ResponseHeaderTimeout: 10 * time.Second,
-			IdleConnTimeout:       90 * time.Second,
+			IdleConnTimeout: 90 * time.Second,
 			DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
 				var d net.Dialer
 				return d.DialContext(dialCtx, "unix", socketPath)

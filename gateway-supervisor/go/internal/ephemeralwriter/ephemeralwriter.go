@@ -118,7 +118,11 @@ func Claim(ctx context.Context, lookup func(string) string, client *http.Client)
 	return fmt.Errorf("fleet-broker POST %s → %d %s", routePath, resp.StatusCode, snippet)
 }
 
-var defaultHTTPClient = &http.Client{Timeout: 30 * time.Second}
+var defaultHTTPClient = func() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.IdleConnTimeout = 90 * time.Second
+	return &http.Client{Transport: transport}
+}()
 
 func Run(_ []string) int {
 	logger := servicelogger.New("claim-ephemeral-writer")
