@@ -45,6 +45,8 @@ var (
 	themeIDMax        = 256
 )
 
+const maxBrowserOperatorInputs = 100
+
 type BrowserTabRef struct {
 	Target   string `json:"target"`
 	Profile  string `json:"profile"`
@@ -131,18 +133,49 @@ func validBrowserAct(body map[string]any) bool {
 	}
 }
 
-func validBrowserBody(p string, body map[string]any, profile string) bool {
+func validBrowserOperatorInput(value any) bool {
+	input, ok := toMap(value)
+	if !ok {
+		return false
+	}
+	switch input["kind"] {
+	case "clickCoords":
+		return exactKeysAllowed(input, map[string]bool{"kind": true, "x": true, "y": true}) &&
+			boundedNum(input["x"], 16384) && boundedNum(input["y"], 16384)
+	case "press":
+		_, ok := boundedSafeText(input["key"], 128)
+		return ok && exactKeysAllowed(input, map[string]bool{"kind": true, "key": true})
+	case "insertText":
+		text, ok := input["text"].(string)
+		return ok && jstext.Length(text) <= 65536 && exactKeysAllowed(input, map[string]bool{"kind": true, "text": true})
+	case "selectOption":
+		index, has := input["index"]
+		_, ok := boundedSafeText(input["menuId"], 256)
+		return ok && has && (index == nil || validOptionIndex(index)) &&
+			exactKeysAllowed(input, map[string]bool{"kind": true, "menuId": true, "index": true})
+	case "dismissPasskey":
+		return len(input) == 1
+	default:
+		return false
+	}
+}
+
+func validOptionIndex(value any) bool {
+	const max = 1 << 20
+	switch n := value.(type) {
+	case json.Number:
+		index, err := n.Int64()
+		return err == nil && index >= 0 && index <= max
+	case float64:
+		return n >= 0 && n <= max && n == float64(int64(n))
+	default:
+		return false
+	}
+}
+
+func validBrowserBody(p string, body map[string]any) bool {
 	switch p {
-	case "/control":
-		if !exactKeysAllowed(body, map[string]bool{"profile": true, "control": true}) {
-			return false
-		}
-		if prof, has := body["profile"]; has && prof != nil && prof != profile {
-			return false
-		}
-		_, ok := body["control"].(bool)
-		return ok
-	case "/start":
+	case "/start", "/prewarm":
 		return len(body) == 0
 	case "/tabs/open":
 		if !exactKeysAllowed(body, map[string]bool{"url": true}) {
@@ -170,9 +203,28 @@ func validBrowserBody(p string, body map[string]any, profile string) bool {
 		switch p {
 		case "/tabs/focus":
 			return exactKeysAllowed(body, map[string]bool{"targetId": true})
-		case "/screenshot":
-			if !exactKeysAllowed(body, map[string]bool{"targetId": true, "type": true}) {
+		case "/tabs/mute":
+			_, ok := body["muted"].(bool)
+			return ok && exactKeysAllowed(body, map[string]bool{"targetId": true, "muted": true})
+		case "/operator/input":
+			inputs, ok := body["inputs"].([]any)
+			if !ok || len(inputs) == 0 || len(inputs) > maxBrowserOperatorInputs || !exactKeysAllowed(body, map[string]bool{"targetId": true, "inputs": true}) {
 				return false
+			}
+			for _, input := range inputs {
+				if !validBrowserOperatorInput(input) {
+					return false
+				}
+			}
+			return true
+		case "/screenshot":
+			if !exactKeysAllowed(body, map[string]bool{"targetId": true, "type": true, "selectMenuId": true}) {
+				return false
+			}
+			if menu, has := body["selectMenuId"]; has {
+				if _, ok := boundedSafeText(menu, 256); !ok {
+					return false
+				}
 			}
 			if t, has := body["type"]; has && t != nil && t != "png" && t != "jpeg" {
 				return false
@@ -209,10 +261,18 @@ func BrowserRequestParams(val any, profile string, binding BrowserScope) (map[st
 	if tm, has := p["timeoutMs"]; has && tm != nil && !boundedNum(tm, 150000) {
 		return nil, errors.New("Browser operation is unavailable")
 	}
+	query := map[string]any{"profile": profile}
 	if rawQ, has := p["query"]; has && rawQ != nil {
 		q, ok := toMap(rawQ)
-		if !ok || !exactKeysAllowed(q, map[string]bool{"profile": true}) {
-			return nil, errors.New("Browser profile does not match")
+		if !ok || !exactKeysAllowed(q, map[string]bool{"profile": true, "operatorInput": true}) {
+			return nil, errors.New("Browser operation is unavailable")
+		}
+		if raw, has := q["operatorInput"]; has {
+			operatorInput, ok := raw.(bool)
+			if !ok {
+				return nil, errors.New("Browser operation is unavailable")
+			}
+			query["operatorInput"] = operatorInput
 		}
 		if prof, hasP := q["profile"]; hasP && prof != nil && prof != profile {
 			return nil, errors.New("Browser profile does not match")
@@ -226,12 +286,19 @@ func BrowserRequestParams(val any, profile string, binding BrowserScope) (map[st
 			return nil, errors.New("Browser operation is unavailable")
 		}
 	case http.MethodDelete:
-		if !strings.HasPrefix(pathStr, "/tabs/") || !browserTargetIDRe.MatchString(strings.TrimPrefix(pathStr, "/tabs/")) || p["body"] != nil {
+		closesTab := strings.HasPrefix(pathStr, "/tabs/") && browserTargetIDRe.MatchString(strings.TrimPrefix(pathStr, "/tabs/"))
+		if (pathStr != "/control" && !closesTab) || p["body"] != nil {
 			return nil, errors.New("Browser operation is unavailable")
 		}
 	case http.MethodPost:
+		if pathStr == "/control" {
+			if p["body"] != nil {
+				return nil, errors.New("Browser operation is unavailable")
+			}
+			break
+		}
 		body, ok := toMap(p["body"])
-		if !ok || !validBrowserBody(pathStr, body, profile) {
+		if !ok || !validBrowserBody(pathStr, body) {
 			return nil, errors.New("Browser operation is unavailable")
 		}
 	default:
@@ -292,7 +359,7 @@ func BrowserRequestParams(val any, profile string, binding BrowserScope) (map[st
 		out[k] = v
 	}
 	out["target"] = "host"
-	out["query"] = map[string]any{"profile": profile}
+	out["query"] = query
 	out["tabScope"] = tabScope
 	return out, nil
 }
@@ -1068,10 +1135,14 @@ func (ts *ToolSurface) bridgeToolRPC(browser *ws.Conn, sess *ToolSession) {
 		})
 	}
 
+	unavailable := func(err error) {
+		ts.cfg.Log("Tool unavailable", map[string]any{"surface": sess.Surface, "error": openclawrpc.FormatRPCError(err)})
+		closeAll(ws.CloseInternalServerErr, "Tool unavailable")
+	}
+
 	sockOpened, err := ts.cfg.OpenUpstream(ctx, sess.Context.UID, sess.Context.GatewayID)
 	if err != nil {
-		ts.cfg.Log("Tool upstream failed", map[string]any{"err": err.Error()})
-		closeAll(ws.CloseInternalServerErr, "Tool unavailable")
+		unavailable(err)
 		return
 	}
 	sockMu.Lock()
@@ -1148,20 +1219,20 @@ func (ts *ToolSurface) bridgeToolRPC(browser *ws.Conn, sess *ToolSession) {
 	if sess.Surface == "browser" {
 		stRes, err := rpcCall("browser.request", map[string]any{"method": "GET", "path": "/", "target": "host"}, 35*time.Second)
 		if err != nil {
-			closeAll(ws.CloseInternalServerErr, "Tool unavailable")
+			unavailable(err)
 			return
 		}
 		stMap, _ := toMap(stRes)
 		prof, _ := stMap["profile"].(string)
 		if !browserProfileRe.MatchString(prof) {
-			closeAll(ws.CloseInternalServerErr, "Tool unavailable")
+			unavailable(errors.New("Native Browser returned no usable profile"))
 			return
 		}
 		profile = prof
 	} else if sess.Surface == "computer" {
 		envObj, err := readEnvironment()
 		if err != nil {
-			closeAll(ws.CloseInternalServerErr, "Tool unavailable")
+			unavailable(err)
 			return
 		}
 		environments = []map[string]any{envObj}

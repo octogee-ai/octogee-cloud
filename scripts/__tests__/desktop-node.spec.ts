@@ -8,9 +8,9 @@ import { afterEach, expect, it } from "vitest";
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach((root) => rmSync(root, { recursive: true, force: true })));
 
-type LaunchOptions = { keyboard?: boolean; bus?: boolean; busFailures?: number; existing?: object; identityFails?: boolean; doctorFails?: boolean; stopNode?: boolean; env?: Record<string, string> };
+type LaunchOptions = { keyboard?: boolean; bus?: boolean; busFailures?: number; existing?: object; identityFails?: boolean; doctorFails?: boolean; stopNode?: boolean; savedRuntime?: "present" | "masked"; env?: Record<string, string> };
 
-function launch({ keyboard = true, bus = true, busFailures = 0, existing, identityFails = false, doctorFails = false, stopNode = false, env = {} }: LaunchOptions = {}) {
+function launch({ keyboard = true, bus = true, busFailures = 0, existing, identityFails = false, doctorFails = false, stopNode = false, savedRuntime, env = {} }: LaunchOptions = {}) {
   const root = mkdtempSync(join(tmpdir(), "desktop-node-"));
   roots.push(root);
   const bin = join(root, "bin");
@@ -21,6 +21,12 @@ function launch({ keyboard = true, bus = true, busFailures = 0, existing, identi
     mkdirSync(join(root, ".openclaw"));
     chmodSync(join(root, ".openclaw"), 0o755);
     writeFileSync(join(root, ".openclaw/openclaw.json"), JSON.stringify(existing));
+  }
+  const savedRuntimes = join(root, ".openclaw/node-runtime");
+  if (savedRuntime) mkdirSync(savedRuntimes, { recursive: true });
+  if (savedRuntime === "present") {
+    mkdirSync(join(savedRuntimes, "releases/9999.1.1/lib"), { recursive: true });
+    symlinkSync(join(savedRuntimes, "releases/9999.1.1"), join(savedRuntimes, "current"));
   }
   writeFileSync(join(runtime, "wayland-1"), "");
   for (const name of ["mkdir", "chmod", "ls", "grep", "head", "cat", "rm", "stat"]) {
@@ -47,6 +53,7 @@ if [ "$*" = "node identity --json" ]; then
   ${identityFails ? 'echo "native identity unavailable" >&2; exit 1' : `printf '%s\\n' '${JSON.stringify(identity)}'; exit 0`}
 fi
 printf "%s\\n" "$*"; printf "display=%s\\n" "$DISPLAY"; printf "bus=%s\\n" "$DBUS_SESSION_BUS_ADDRESS"
+printf "updates-disabled=%s saved-runtime=%s\\n" "$OPENCLAW_NO_AUTO_UPDATE" "$([ -e "$HOME/.openclaw/node-runtime/current" ] && echo present || echo absent)"
 if [ "$1 $2" = "node run" ]; then
   while [ ! -s "$OCTOGEE_DESKTOP_NODE_IDENTITY_PATH" ]; do /bin/sleep 0.01; done
   cat "$OCTOGEE_DESKTOP_NODE_IDENTITY_PATH" > "${capturedPath}"
@@ -81,6 +88,7 @@ if [ "$remaining" -gt 0 ]; then echo $((remaining - 1)) > "${root}/bus-failures"
     capturedIdentity: existsSync(capturedPath) ? JSON.parse(readFileSync(capturedPath, "utf8")) : null,
     identityRemains: existsSync(identityPath),
     nodeStopped: existsSync(stoppedPath),
+    savedRuntimeRemains: existsSync(savedRuntimes),
   };
 }
 
@@ -169,4 +177,19 @@ it("terminates and waits for its native child when the container stops", () => {
   expect(result.status).toBe(143);
   expect(result.nodeStopped).toBe(true);
   expect(result.identityRemains).toBe(false);
+});
+
+it("runs the image's OpenClaw instead of a runtime an earlier auto-update saved", () => {
+  const result = launch({ savedRuntime: "present" });
+  expect(result.status).toBe(0);
+  expect(result.stdout).toContain("node run --host 127.0.0.1");
+  expect(result.stdout).toContain("updates-disabled=1 saved-runtime=absent");
+  expect(result.stdout).not.toContain("saved-runtime=present");
+  expect(result.savedRuntimeRemains).toBe(false);
+});
+
+it("leaves an empty runtime directory in place so a mount there cannot stop startup", () => {
+  const result = launch({ savedRuntime: "masked" });
+  expect(result.status).toBe(0);
+  expect(result.savedRuntimeRemains).toBe(true);
 });

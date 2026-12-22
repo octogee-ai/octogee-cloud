@@ -38,6 +38,11 @@ export HOME="${HOME:-/home/node}"
 state="${OPENCLAW_STATE_DIR:-$HOME/.openclaw}"
 mkdir -p "$state"
 chmod 00700 "$state"
+export OPENCLAW_NO_AUTO_UPDATE=1
+if [ -n "$(ls -A "$state/node-runtime" 2>/dev/null)" ]; then
+  echo "desktop-node: removing a saved OpenClaw runtime so the image's version runs"
+  rm -rf -- "$state/node-runtime"
+fi
 node --input-type=module - "$state/openclaw.json" <<'JS'
 import fs from "node:fs";
 const file = process.argv[2];
