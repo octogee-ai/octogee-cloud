@@ -330,7 +330,9 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 	}
 	if reconcile {
 		// A missing token or failed activation can temporarily omit a project from
-		// the runtime roster. The owner's project record still holds its store.
+		// the runtime roster. Keep its store even during pending deletion since
+		// a move can interrupt removal. FinalizeRemoval deletes the anchor and
+		// project together before the slug can be reused.
 		for _, row := range owned {
 			if row.Kind == "agent" && row.AgentID != coach && !configured[row.AgentID] && projects[row.AgentID] == nil {
 				if err := tx.deleteAnchor(ctx, s.uid, anchorKey(row)); err != nil {
