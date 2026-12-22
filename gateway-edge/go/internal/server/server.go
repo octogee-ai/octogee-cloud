@@ -233,7 +233,11 @@ func New(cfg Config) (*Server, error) {
 			authCache = openclawcontrol.NewAuthorizationCache(broker, 30*time.Second)
 		}
 		var storeFacade *rollroster.Store = rosterStore
-		serving := openclawcontrol.NewWorkspaceServingResolver(gatewayClass, cfg.ClaimedOwnerUID, storeFacade)
+		claimedOwnerUID := cfg.ClaimedOwnerUID
+		if claimedOwnerUID == nil && gatewayClass == "isolated" {
+			claimedOwnerUID = builderidentity.ClaimedOwnerUID(getenv)
+		}
+		serving := openclawcontrol.NewWorkspaceServingResolver(gatewayClass, claimedOwnerUID, storeFacade)
 		appOrigin := normalizeOrigin(strings.TrimSpace(getenv("APP_URL")))
 		if appOrigin == "" {
 			appOrigin = normalizeOrigin(strings.TrimSpace(getenv("APP_PUBLIC_URL")))
