@@ -161,7 +161,7 @@ func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
 					running++
 					wg.Go(func() {
 						defer func() { completed <- struct{}{} }()
-						_, started, err := s.runProvider(ctx, work, claim.id, nil)
+						_, started, err := s.runProvider(ctx, work, claim.id, nil, &claim)
 						if !started && ctx.Err() != nil {
 							s.returnClaim(work, claim)
 						} else if err != nil && ctx.Err() == nil {

@@ -27,13 +27,13 @@ func (s *Service) Reconcile(ctx context.Context, id string) error {
 }
 
 func (s *Service) reconcile(ctx context.Context, id string, renewal *pool.Command) (pool.Result, error) {
-	result, _, err := s.runProvider(ctx, ctx, id, renewal)
+	result, _, err := s.runProvider(ctx, ctx, id, renewal, nil)
 	return result, err
 }
 
 // stop prevents new work during queue shutdown. work gives provider calls
 // already in progress time to record their outcome before cancellation.
-func (s *Service) runProvider(stop, work context.Context, id string, renewal *pool.Command) (pool.Result, bool, error) {
+func (s *Service) runProvider(stop, work context.Context, id string, renewal *pool.Command, claim *queueClaim) (pool.Result, bool, error) {
 	if id == "" || len(id) > 63 {
 		return pool.Result{}, false, pool.ErrInvalid
 	}
@@ -66,7 +66,9 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 	defer func() { <-lane }()
 	var started bool
 	var result pool.Result
-	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+	// Every read after a lock wait needs a fresh snapshot, regardless of
+	// the session's default isolation level.
+	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		var locked bool
 		if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtextextended($1, $2))", id, placementLock).Scan(&locked); err != nil {
 			return err
@@ -77,12 +79,24 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 		var p pool.Placement
 		var now time.Time
 		var removed bool
-		sampled := time.Now()
-		err := tx.QueryRow(ctx, "SELECT body,clock_timestamp(),removed_at IS NOT NULL FROM openshell_test.placements WHERE id=$1", id).Scan(&p, &now, &removed)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return pool.ErrStale
+		// A release or replacement claim can overtake a dispatcher during
+		// provider admission or a realm lock wait. Never inherit that work.
+		query := "SELECT body,clock_timestamp(),removed_at IS NOT NULL FROM openshell_test.placements WHERE id=$1"
+		args := []any{id}
+		if claim != nil {
+			query += ` AND xmin=$2 AND retry_after=$3 AND retry_after>clock_timestamp()
+ AND removed_at IS NULL AND body->>'phase' IN ('reserved','fenced')`
+			args = append(args, claim.version, claim.retryAfter)
 		}
-		if err != nil {
+		readPlacement := func(ctx context.Context) error {
+			err := tx.QueryRow(ctx, query, args...).Scan(&p, &now, &removed)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return pool.ErrStale
+			}
+			return err
+		}
+		sampled := time.Now()
+		if err := readPlacement(ctx); err != nil {
 			return err
 		}
 		r, ok := s.routes[p.WorkerID]
@@ -112,7 +126,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			if _, err := tx.Exec(lease, "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))", p.Realm, realmLock); err != nil {
 				return err
 			}
-			if err := tx.QueryRow(lease, "SELECT body,clock_timestamp() FROM openshell_test.placements WHERE id=$1", id).Scan(&p, &now); err != nil {
+			if err := readPlacement(lease); err != nil {
 				return err
 			}
 			if p.Phase != "reserved" || !now.Before(p.ExpiresAt) {
@@ -154,6 +168,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			// A concurrent release, drain or lease expiration wins, even when
 			// the worker returned a successful observation.
 			if renewal != nil {
+				var err error
 				result, err = transition(ctx, tx, *renewal)
 				return err
 			}

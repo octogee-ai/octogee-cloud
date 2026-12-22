@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -167,15 +168,32 @@ func run(ctx context.Context, path string) error {
 		return err
 	}
 
-	return serve(ctx, server, listener, svc.Run)
+	return serve(ctx, server, listener, svc.Run, 15*time.Second)
 }
 
-func serve(ctx context.Context, server *http.Server, listener net.Listener, runQueue func(context.Context)) error {
+// A forced http.Server.Close can return before its handlers unwind. Hold
+// a shared lock for the lifetime of each callback, including its defers.
+// Late callbacks observe cancellation before touching shared resources.
+func trackHandlers(work context.Context, handlers *sync.RWMutex, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.RLock()
+		defer handlers.RUnlock()
+		if work.Err() != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func serve(ctx context.Context, server *http.Server, listener net.Listener, runQueue func(context.Context), grace time.Duration) error {
 	var err error
 	// The signal requests a drain. Propagating it to BaseContext would
 	// abort in-flight provider calls and database transactions immediately.
 	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
+	var handlers sync.RWMutex
+	server.Handler = trackHandlers(work, &handlers, server.Handler)
 	server.BaseContext = func(net.Listener) context.Context { return work }
 	// Stop dispatch immediately, independently of the HTTP drain.
 	dispatch, stopDispatch := context.WithCancel(ctx)
@@ -193,13 +211,17 @@ func serve(ctx context.Context, server *http.Server, listener net.Listener, runQ
 		}
 	}
 	stopDispatch()
-	closeCtx, stop := context.WithTimeout(context.Background(), 15*time.Second)
+	closeCtx, stop := context.WithTimeout(context.Background(), grace)
 	defer stop()
 	if shutdownErr := server.Shutdown(closeCtx); shutdownErr != nil {
 		_ = server.Close()
 		err = errors.New("TEST shutdown exceeded grace period")
 	}
 	cancel()
+	// No handler can enter the application after cancel. Wait for those
+	// already inside before run's deferred database close.
+	handlers.Lock()
+	handlers.Unlock()
 	<-stopped
 	return err
 }

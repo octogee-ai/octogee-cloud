@@ -153,12 +153,35 @@ func unambiguous(d *json.Decoder, depth int) bool {
 	return err == nil
 }
 
+// Only return well-known errors from read operations. The CLI may have a
+// shorter deadline than the reconciliation context. Mutations remain
+// unconfirmed on command failure and require separate reconciliation.
+func (c *Client) read(ctx context.Context, args ...string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	raw, err := c.run(ctx, append(args, "-o", "json")...)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	switch {
+	case err == nil:
+		return raw, nil
+	case errors.Is(err, context.Canceled):
+		return nil, context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return nil, context.DeadlineExceeded
+	default:
+		return nil, errCLI
+	}
+}
+
 // Require the exact pagination contract. A single complete page is the
 // supported shard size. Do not infer absence across independently read pages.
 func list[T any](ctx context.Context, c *Client, key string, args ...string) ([]T, error) {
-	raw, err := c.run(ctx, append(args, "-o", "json")...)
+	raw, err := c.read(ctx, args...)
 	if err != nil {
-		return nil, errCLI
+		return nil, err
 	}
 	var envelope map[string]json.RawMessage
 	var rows []T
@@ -176,25 +199,28 @@ func (c *Client) members(ctx context.Context, name string) ([]member, error) {
 // A scoped user can see an empty list after losing membership. Require both
 // the expected authenticated admin role and visibility of a memberless marker
 // on the very same inventory page used for every conclusion of absence.
-func (c *Client) inventory(ctx context.Context, t Target, creating bool) (*workspace, error) {
+func (c *Client) inventory(ctx context.Context, t Target, creating bool) (*workspace, map[string]bool, error) {
 	cfg := c.config
 	if t.Realm != cfg.Realm || !workspaceName.MatchString(t.Workspace) || !gatewayID.MatchString(t.Subject) ||
 		!placementLabel.MatchString(t.PlacementID) || t.Generation == 0 || t.WorkspaceID != "" && !identifier.MatchString(t.WorkspaceID) || MemberSubject(t) == cfg.AdminSubject {
-		return nil, errIdentity
+		return nil, nil, errIdentity
 	}
 	var who struct {
 		Subject  string   `json:"subject"`
 		Roles    []string `json:"roles"`
 		Provider string   `json:"identity_provider"`
 	}
-	raw, err := c.run(ctx, "whoami", "-o", "json")
-	if err != nil || decodeEvidence(raw, &who) != nil || who.Subject != cfg.AdminSubject ||
+	raw, err := c.read(ctx, "whoami")
+	if err != nil {
+		return nil, nil, err
+	}
+	if decodeEvidence(raw, &who) != nil || who.Subject != cfg.AdminSubject ||
 		who.Provider != cfg.IdentityProvider || !slices.Contains(who.Roles, cfg.AdminRole) {
-		return nil, errScope
+		return nil, nil, errScope
 	}
 	rows, err := list[workspace](ctx, c, "workspaces", "workspace", "list")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ids, names := make(map[string]bool, len(rows)), make(map[string]bool, len(rows))
 	var sentinel bool
@@ -202,7 +228,7 @@ func (c *Client) inventory(ctx context.Context, t Target, creating bool) (*works
 	for i := range rows {
 		w := &rows[i]
 		if !identifier.MatchString(w.Name) || !identifier.MatchString(w.ID) || names[w.Name] || ids[w.ID] {
-			return nil, errScope
+			return nil, nil, errScope
 		}
 		names[w.Name], ids[w.ID] = true, true
 		if w.Name == cfg.SentinelName {
@@ -213,20 +239,23 @@ func (c *Client) inventory(ctx context.Context, t Target, creating bool) (*works
 		}
 	}
 	if !sentinel || found == nil && ids[t.WorkspaceID] {
-		return nil, errScope
+		return nil, nil, errScope
 	}
 	proof, err := c.members(ctx, cfg.SentinelName)
-	if err != nil || len(proof) != 0 {
-		return nil, errScope
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(proof) != 0 {
+		return nil, nil, errScope
 	}
 	if found != nil && !matches(found, t) {
-		return nil, errIdentity
+		return nil, nil, errIdentity
 	}
 	// Default workspace page size on v0.1.12 is 100, including the marker.
 	if creating && found == nil && len(rows) >= 100 {
-		return nil, errScope
+		return nil, nil, errScope
 	}
-	return found, nil
+	return found, ids, nil
 }
 
 func matches(w *workspace, t Target) bool {
@@ -236,20 +265,9 @@ func matches(w *workspace, t Target) bool {
 }
 
 func (c *Client) checkWorkspace(ctx context.Context, t Target) error {
-	raw, err := c.run(ctx, "workspace", "get", t.Workspace, "-o", "json")
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
+	raw, err := c.read(ctx, "workspace", "get", t.Workspace)
 	if err != nil {
-		// Preserve cancellation, but never return provider diagnostics.
-		switch {
-		case errors.Is(err, context.Canceled):
-			return context.Canceled
-		case errors.Is(err, context.DeadlineExceeded):
-			return context.DeadlineExceeded
-		default:
-			return errCLI
-		}
+		return err
 	}
 	var w workspace
 	if decodeEvidence(raw, &w) != nil || !matches(&w, t) {
@@ -277,7 +295,7 @@ func (c *Client) Check(ctx context.Context, t Target) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
-	w, err := c.inventory(ctx, t, false)
+	w, _, err := c.inventory(ctx, t, false)
 	if err != nil {
 		return err
 	}
@@ -369,7 +387,7 @@ func (c *Client) setMember(ctx context.Context, t Target, want bool) error {
 func (c *Client) Ensure(ctx context.Context, t Target) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	w, err := c.inventory(ctx, t, true)
+	w, observed, err := c.inventory(ctx, t, true)
 	if err != nil {
 		return "", err
 	}
@@ -380,7 +398,9 @@ func (c *Client) Ensure(ctx context.Context, t Target) (string, error) {
 		raw, err := c.run(ctx, "workspace", "create", "--name", t.Workspace, "--label", "owner="+t.Workspace,
 			"--label", "gateway="+t.Subject, "--label", "placement="+t.PlacementID, "--label", "epoch="+strconv.FormatUint(t.Generation, 10), "-o", "json")
 		w = new(workspace)
-		if err != nil || decodeEvidence(raw, w) != nil || !matches(w, t) {
+		// A subsequent get could repeat a conflicting provider ID. Check it
+		// against the complete inventory before authorizing any grant.
+		if err != nil || decodeEvidence(raw, w) != nil || !matches(w, t) || observed[w.ID] {
 			return "", errPending
 		}
 	}
@@ -403,7 +423,7 @@ func (c *Client) Ensure(ctx context.Context, t Target) (string, error) {
 func (c *Client) Remove(ctx context.Context, t Target) error {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	w, err := c.inventory(ctx, t, false)
+	w, _, err := c.inventory(ctx, t, false)
 	if err != nil || w == nil {
 		return err
 	}
@@ -420,7 +440,7 @@ func (c *Client) Remove(ctx context.Context, t Target) error {
 	if _, err := c.run(ctx, "workspace", "delete", t.Workspace); err != nil {
 		return errPending
 	}
-	w, err = c.inventory(ctx, t, false)
+	w, _, err = c.inventory(ctx, t, false)
 	if err != nil {
 		return err
 	}

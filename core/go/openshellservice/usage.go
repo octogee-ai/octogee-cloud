@@ -57,7 +57,7 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 		return err
 	}
 	var conflict bool
-	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if err := validateBindings(ctx, tx, placements, events); err != nil {
 			return err
 		}
@@ -217,16 +217,24 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	// Count on the same snapshot to reserve a single contiguous replay
 	// buffer. Bound the index scan even when the history is over budget.
 	// The losing owner of a sequence collision may have no primary event.
-	// Include the disputed payload in that owner's pending projection only.
+	// Deduplicate each disputed batch (at most 256 facts) and exclude
+	// exact primary copies by sequence lookup. A global UNION would
+	// scan the entire history before enforcing the replay budget.
 	rows, err := s.db.Query(ctx, `WITH evidence AS NOT MATERIALIZED (
         SELECT worker,boot,body FROM openshell_test.usage_events
         WHERE tenant=$1 AND builder=$2
         UNION ALL
-        SELECT worker,boot,fact FROM openshell_test.usage_sources
-        CROSS JOIN LATERAL jsonb_array_elements(conflict) fact
-        WHERE conflict IS NOT NULL AND conflict @> jsonb_build_array(
+        SELECT s.worker,s.boot,d.fact FROM openshell_test.usage_sources s
+        CROSS JOIN LATERAL (
+            SELECT DISTINCT fact FROM jsonb_array_elements(s.conflict) fact
+            WHERE fact->>'tenantId'=$1 AND fact->>'builderId'=$2
+        ) d
+        WHERE s.conflict IS NOT NULL AND s.conflict @> jsonb_build_array(
             jsonb_build_object('tenantId',$1::text,'builderId',$2::text))
-        AND fact->>'tenantId'=$1 AND fact->>'builderId'=$2
+        AND d.fact IS DISTINCT FROM (
+            SELECT body FROM openshell_test.usage_events
+            WHERE worker=s.worker AND boot=s.boot AND seq=(d.fact->>'sequence')::bigint
+        )
     ) SELECT
         (SELECT count(*) FROM (SELECT 1 FROM evidence LIMIT $3) bounded),
         e.body, s.conflict IS NOT NULL, s.recorded<>s.highest,

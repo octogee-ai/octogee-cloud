@@ -160,7 +160,8 @@ func TestDrainKeepsQueueAndQuarantinesHistoricalLease(t *testing.T) {
 	}
 }
 
-func TestReceiptCannotInvalidateAcceptedHistory(t *testing.T) {
+func removedPlacement(t *testing.T) (*Service, pool.Receipt, usage.Event) {
+	t.Helper()
 	s := processService(t)
 	ctx := t.Context()
 	c := request(21)
@@ -183,24 +184,39 @@ func TestReceiptCannotInvalidateAcceptedHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	proof := pool.Receipt{ID: "proof", WorkerID: p.WorkerID, Realm: p.Realm, PlacementID: p.PlacementID, WorkspaceID: p.WorkspaceID, WorkspaceName: p.WorkspaceName, Epoch: p.Epoch, AdminScope: true, Complete: true, Absent: true, Quiesced: true, VerifiedAt: *st.RemovedAt}
-	var now time.Time
-	for now.UnixMilli() <= st.RemovedAt.UnixMilli() {
-		if err = s.db.QueryRow(ctx, "select clock_timestamp()").Scan(&now); err != nil {
+	now := awaitDBTime(t, ctx, s, time.UnixMilli(st.RemovedAt.UnixMilli()+1))
+	e := usage.Event{Version: 1, Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, WorkerID: p.WorkerID, BootID: "boot", Sequence: 1, PlacementID: p.PlacementID, Epoch: 1, AttemptID: "a", Kind: usage.AllocationStop, UnixMS: now.UnixMilli(), MonotonicMS: now.UnixMilli() - p.ReservedAt.UnixMilli()}
+	return s, proof, e
+}
+
+func awaitDBTime(t *testing.T, ctx context.Context, s *Service, target time.Time) time.Time {
+	t.Helper()
+	for {
+		var now time.Time
+		if err := s.db.QueryRow(ctx, "select clock_timestamp()").Scan(&now); err != nil {
 			t.Fatal(err)
 		}
+		if !now.Before(target) {
+			return now
+		}
+		time.Sleep(time.Millisecond)
 	}
-	e := usage.Event{Version: 1, Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, WorkerID: p.WorkerID, BootID: "boot", Sequence: 1, PlacementID: p.PlacementID, Epoch: 1, AttemptID: "a", Kind: usage.AllocationStop, UnixMS: now.UnixMilli(), MonotonicMS: 123}
-	if err = s.Collect(ctx, "node", []usage.Event{e}); err != nil {
+}
+
+func TestReceiptCannotInvalidateAcceptedHistory(t *testing.T) {
+	s, proof, e := removedPlacement(t)
+	ctx := t.Context()
+	if err := s.Collect(ctx, "node", []usage.Event{e}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.Verify(ctx, proof); !errors.Is(err, pool.ErrConflict) {
+	if _, err := s.Verify(ctx, proof); !errors.Is(err, pool.ErrConflict) {
 		t.Fatal("retroactive receipt accepted", err)
 	}
-	proof.VerifiedAt = now
-	if _, err = s.Verify(ctx, proof); err != nil {
+	proof.VerifiedAt = time.UnixMilli(e.UnixMS)
+	if _, err := s.Verify(ctx, proof); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Collect(ctx, "node", []usage.Event{e}); err != nil {
+	if err := s.Collect(ctx, "node", []usage.Event{e}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -224,6 +240,96 @@ func TestRouteAuthorityUniqueAcrossSpellingsAndRestarts(t *testing.T) {
 	if _, err := New(t.Context(), s.db, map[string]worker.Config{"second": d}); err == nil {
 		t.Fatal("reused historical authority")
 	}
+}
+
+func TestReceiptCoversBothDisputedStops(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reverse-%t", reverse), func(t *testing.T) {
+			s, proof, late := removedPlacement(t)
+			ctx := t.Context()
+			early := late
+			early.UnixMS = proof.VerifiedAt.UnixMilli()
+			early.MonotonicMS -= late.UnixMS - early.UnixMS
+			first, second := early, late
+			if reverse {
+				first, second = late, early
+			}
+			if err := s.Collect(ctx, "node", []usage.Event{first}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Collect(ctx, "node", []usage.Event{second}); !errors.Is(err, pool.ErrConflict) {
+				t.Fatal(err)
+			}
+			if _, err := s.Verify(ctx, proof); !errors.Is(err, pool.ErrConflict) {
+				t.Fatal("receipt excluded a disputed stop", err)
+			}
+			proof.VerifiedAt = time.UnixMilli(late.UnixMS)
+			if _, err := s.Verify(ctx, proof); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestReceiptReadsCollectorCommitAfterLockWait(t *testing.T) {
+	s, proof, late := removedPlacement(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cfg := s.db.Config()
+	cfg.ConnConfig.RuntimeParams["default_transaction_isolation"] = "repeatable read"
+	db, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	verifier := &Service{db: db}
+	seed := late
+	seed.UnixMS = proof.VerifiedAt.UnixMilli()
+	seed.MonotonicMS -= late.UnixMS - seed.UnixMS
+	seed.AttemptID = "seed"
+	if err := s.Collect(ctx, "node", []usage.Event{seed}); err != nil {
+		t.Fatal(err)
+	}
+	late.Sequence++
+	_, err = raceCollector(t, ctx, s, late, func() error {
+		_, err := verifier.Verify(ctx, proof)
+		return err
+	})
+	if !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("verification missed a committed stop", err)
+	}
+}
+
+// Pause a real collector at its source lock and wait until the transition
+// blocks on its placement. Sample the database clock before releasing it.
+func raceCollector(t *testing.T, ctx context.Context, s *Service, e usage.Event, transition func() error) (time.Time, error) {
+	t.Helper()
+	block, err := s.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer block.Rollback(context.Background())
+	var pid int
+	if err := block.QueryRow(ctx, "SELECT pg_backend_pid() FROM openshell_test.usage_sources FOR UPDATE").Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	collected := make(chan error, 1)
+	go func() { collected <- s.Collect(ctx, "node", []usage.Event{e}) }()
+	collector := waitingOn(t, ctx, s, pid)
+	done := make(chan error, 1)
+	go func() { done <- transition() }()
+	waitingOn(t, ctx, s, collector)
+	var beforeCommit time.Time
+	if err := s.db.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&beforeCommit); err != nil {
+		t.Fatal(err)
+	}
+	if err := block.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-collected; err != nil {
+		t.Fatal(err)
+	}
+	return beforeCommit, <-done
 }
 
 func waitingOn(t *testing.T, ctx context.Context, s *Service, pid int) int {
@@ -292,39 +398,14 @@ func TestFenceWaitsForCollector(t *testing.T) {
 				if _, err := s.db.Exec(ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id=$2", p, p.PlacementID); err != nil {
 					t.Fatal(err)
 				}
-			}
-			// Hold the source row so the real collector pauses after it has
-			// locked the placement. Verify the fence waits for that transaction.
-			block, err := s.db.Begin(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer block.Rollback(context.Background())
-			var pid int
-			if err := block.QueryRow(ctx, "SELECT pg_backend_pid() FROM openshell_test.usage_sources FOR UPDATE").Scan(&pid); err != nil {
-				t.Fatal(err)
+				awaitDBTime(t, ctx, s, p.ExpiresAt)
 			}
 			e.Sequence, e.Kind = 2, usage.AllocationStop
-			collected := make(chan error, 1)
-			go func() { collected <- s.Collect(ctx, "node", []usage.Event{e}) }()
-			collector := waitingOn(t, ctx, s, pid)
-			fenced := make(chan error, 1)
-			go func() {
+			beforeCommit, err := raceCollector(t, ctx, s, e, func() error {
 				_, err := s.Command(ctx, pool.Command{Op: op, WorkerID: "node", Realm: "realm", PlacementID: c.PlacementID, Epoch: 1})
-				fenced <- err
-			}()
-			waitingOn(t, ctx, s, collector)
-			var beforeCommit time.Time
-			if err := s.db.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&beforeCommit); err != nil {
-				t.Fatal(err)
-			}
-			if err := block.Commit(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if err := <-collected; err != nil {
-				t.Fatal(err)
-			}
-			if err := <-fenced; err != nil {
+				return err
+			})
+			if err != nil {
 				t.Fatal(err)
 			}
 			st, err := s.Inspect(ctx, c.PlacementID)
