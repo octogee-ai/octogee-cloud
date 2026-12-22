@@ -626,3 +626,43 @@ func TestHostedOpenShellNeedsSelectedGateway(t *testing.T) {
 	env[builderOpenShellEnabledEnv] = "false"
 	check(false)
 }
+
+func TestResolveBuilderOpenShellConfigPairedQualification(t *testing.T) {
+	validReceipt := strings.Repeat("a", 64)
+	validDesktop := "octogee-computer-" + strings.Repeat("b", 24)
+	base := func(extra map[string]string) map[string]string {
+		env := map[string]string{
+			builderOpenShellEnabledEnv: "true",
+			builderOpenShellImageEnv:   "registry/sandbox@sha256:" + strings.Repeat("c", 64),
+		}
+		for k, v := range extra {
+			env[k] = v
+		}
+		return env
+	}
+
+	// Both unset passes.
+	if cfg, err := resolveBuilderOpenShellConfig(base(nil), "gw-alice", "{}", nil); err != nil || cfg == nil {
+		t.Fatalf("expected valid config with neither qualification var set, got cfg=%v err=%v", cfg, err)
+	}
+	// Both valid passes.
+	if cfg, err := resolveBuilderOpenShellConfig(base(map[string]string{
+		builderOpenShellReceiptEnv: validReceipt,
+		builderOpenShellDesktopEnv: validDesktop,
+	}), "gw-alice", "{}", nil); err != nil || cfg == nil {
+		t.Fatalf("expected valid config with both qualification vars set, got cfg=%v err=%v", cfg, err)
+	}
+	// All asymmetric or invalid pairs must fail closed.
+	for name, extra := range map[string]map[string]string{
+		"receipt_without_desktop": {builderOpenShellReceiptEnv: validReceipt},
+		"desktop_without_receipt": {builderOpenShellDesktopEnv: validDesktop},
+		"invalid_receipt":         {builderOpenShellReceiptEnv: "not-a-sha", builderOpenShellDesktopEnv: validDesktop},
+		"invalid_desktop":         {builderOpenShellReceiptEnv: validReceipt, builderOpenShellDesktopEnv: "bad-image"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := resolveBuilderOpenShellConfig(base(extra), "gw-alice", "{}", nil); err == nil {
+				t.Fatalf("expected error for %s", name)
+			}
+		})
+	}
+}

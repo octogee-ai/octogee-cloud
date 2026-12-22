@@ -202,9 +202,11 @@ func (p *StatusPublication) EnsureReadyPublished(ctx context.Context, artifact S
 	return p.PublishStatus(ctx, artifact)
 }
 
+var defaultHTTPClient = &http.Client{Timeout: 30 * time.Second}
+
 func ProbeUserInteractiveReadiness(ctx context.Context, readinessURL string, client *http.Client) bool {
 	if client == nil {
-		client = &http.Client{}
+		client = defaultHTTPClient
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -420,7 +422,7 @@ func RunHydrator(ctx context.Context, deps RunnerDependencies) error {
 	}
 	httpClient := deps.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{}
+		httpClient = defaultHTTPClient
 	}
 
 	return RunHydrationLoop(ctx, LoopOptions{

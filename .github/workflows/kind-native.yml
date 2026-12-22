@@ -30,7 +30,7 @@ jobs:
         mode: [isolated, upgrade]
     env:
       MODE: ${{ matrix.mode }}
-      OCTOGEE_FLEET_COMMIT: 216e187162aee33cd6d8eb1684217ed3c02ca107
+      OCTOGEE_FLEET_COMMIT: c977054843ad9bf5b5613f419e922d29c0df203f
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

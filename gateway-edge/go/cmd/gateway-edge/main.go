@@ -88,7 +88,7 @@ func Run(ctx context.Context, opts Options) error {
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 30 * time.Second,
 		ReadTimeout:       300 * time.Second,
-		IdleTimeout:       5 * time.Second,
+		IdleTimeout:       75 * time.Second,
 	}
 
 	errCh := make(chan error, 1)

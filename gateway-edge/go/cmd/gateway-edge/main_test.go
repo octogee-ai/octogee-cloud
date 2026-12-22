@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -86,7 +85,7 @@ func TestRunLifecycleOverPipe(t *testing.T) {
 	}
 }
 
-func TestRunClosesAnIdleKeepAliveConnection(t *testing.T) {
+func TestRunKeepsIdleKeepAliveConnectionOpenPastOld5sTimeout(t *testing.T) {
 	ln := ws.NewPipeListener()
 	defer ln.Close()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -124,24 +123,26 @@ func TestRunClosesAnIdleKeepAliveConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if _, err := io.WriteString(conn, "GET /health HTTP/1.1\r\nHost: pipe.local\r\n\r\n"); err != nil {
-		t.Fatal(err)
-	}
 	br := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(br, nil)
-	if err != nil {
-		t.Fatal(err)
+	doHealth := func() int {
+		t.Helper()
+		if _, err := io.WriteString(conn, "GET /health HTTP/1.1\r\nHost: pipe.local\r\n\r\n"); err != nil {
+			t.Fatalf("write GET /health: %v", err)
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("read GET /health response: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
 
-	idleSince := time.Now()
-	_ = conn.SetReadDeadline(idleSince.Add(8 * time.Second))
-	_, err = br.ReadByte()
-	if !errors.Is(err, io.EOF) {
-		t.Fatalf("idle keep-alive connection: read returned %v after %s, want the server to close it", err, time.Since(idleSince).Round(100*time.Millisecond))
+	if code := doHealth(); code != http.StatusOK {
+		t.Fatalf("initial GET /health = %d, want 200", code)
 	}
-	if idle := time.Since(idleSince); idle < 4*time.Second {
-		t.Fatalf("idle keep-alive connection closed after %s, want about 5s", idle)
+	time.Sleep(6 * time.Second)
+	if code := doHealth(); code != http.StatusOK {
+		t.Fatalf("reused keep-alive GET /health after 6s idle = %d, want 200", code)
 	}
 }
