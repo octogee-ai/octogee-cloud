@@ -27,6 +27,9 @@ func retryState(p *platformstate.WorkspaceProject) string {
 func claimProjectRetry(ctx context.Context, s *platformstate.Store, p *platformstate.WorkspaceProject, at int64) (*platformstate.WorkspaceProject, string, error) {
 	var channel string
 	err := s.Transaction(ctx, platformstate.TransactionOptions{Label: "project-retry.claim"}, func(tx *platformstate.Store) error {
+		if err := tx.Users.RefuseWhileMoving(ctx, p.OwnerUID); err != nil {
+			return err
+		}
 		wid, pid := p.WorkspaceSlug, p.ProjectSlug
 		row, err := tx.Workspaces.GetProject(ctx, wid, pid)
 		if err != nil {
@@ -113,6 +116,9 @@ func retryProvisioning(deps ProjectsDeps, now func() time.Time) settingsHandler 
 			server.WriteError(w, 409, errCannotRetry.Error())
 			return
 		}
+		if ownerBusy(w, err, "Try setting up this project again in a few minutes.") {
+			return
+		}
 		if err != nil {
 			settingsFailure(w, err, "Retry provisioning failed")
 			return
@@ -168,7 +174,9 @@ func retryProvisioning(deps ProjectsDeps, now func() time.Time) settingsHandler 
 			return
 		}
 		if deps.ProvisionAgent != nil {
-			_ = deps.ProvisionAgent(ctx, row.OwnerUID, wid, pid)
+			if err := deps.ProvisionAgent(ctx, row.OwnerUID, wid, pid); agentPending(w, err, "Your project is set up, but its agent is not.") {
+				return
+			}
 		}
 		server.WriteJSON(w, 200, map[string]any{"success": true, "channelId": channel})
 	}

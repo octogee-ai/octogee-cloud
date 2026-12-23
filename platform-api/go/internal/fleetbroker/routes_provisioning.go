@@ -60,6 +60,10 @@ func writeProvisioningResult(w http.ResponseWriter, err error) {
 		server.WriteError(w, 409, "stale_project_agent_readiness")
 		return
 	}
+	if status, code := server.RetryLater(w, err); code != "" {
+		server.WriteError(w, status, code)
+		return
+	}
 	if err != nil {
 		server.WriteError(w, 502, "broker_error")
 		return

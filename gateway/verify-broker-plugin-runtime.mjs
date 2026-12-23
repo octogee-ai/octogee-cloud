@@ -46,6 +46,10 @@ assert.deepEqual(await broker.resolveUsageAuth({}),{handled:true}); assert.equal
 const result=await broker.catalog.run({config,env:{...process.env,PLATFORM_OPENAI_BASE_URL:"https://broker.example"},agentDir:${JSON.stringify(agentDir)}});
 assert.equal(calls,1); assert.deepEqual(result.providers["platform-openai"].models[0].cost,{input:2,output:8,cacheRead:.2,cacheWrite:2.5});
 assert.equal(result.providers["platform-openai"].api,"openai-responses");
+const vertexConfig={...config,models:{providers:{"platform-vertex":{baseUrl:"https://broker.example",models:[]}}}};
+const [vertex]=resolvePluginProviders({config:vertexConfig,env:process.env,cache:false,providerRefs:["platform-vertex"]}).filter(p=>p.id==="platform-vertex"); assert.ok(vertex);
+assert.deepEqual(vertex.normalizeTransport({provider:"platform-vertex",api:"openai-completions",baseUrl:"https://broker.example"}),{api:"openai-completions",baseUrl:"https://broker.example/v1"});
+assert.equal(vertex.normalizeTransport({provider:"platform-vertex",api:"anthropic-messages",baseUrl:"https://broker.example"}),undefined);
 console.log("[broker-runtime] exact installed SDK registration, transport ownership, scoped catalog and private-usage suppression passed");
 `);
   run([probe], { env: { ...process.env, HOME: root, OPENCLAW_STATE_DIR: path.join(root, "state"), OPENCLAW_CONFIG_PATH: path.join(root, "state/openclaw.json") } });

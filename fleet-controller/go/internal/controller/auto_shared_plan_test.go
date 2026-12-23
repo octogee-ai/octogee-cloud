@@ -19,11 +19,18 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
-func testAutomaticShared(t *testing.T, db *platformstate.Store) {
+func TestPostgresRetriedSharedMoveKeepsRetirementReceipt(t *testing.T) {
+	db, cleanup := openWakeTestStore(t)
+	defer cleanup()
+	testAutomaticShared(t, db, true)
+}
+
+func testAutomaticShared(t *testing.T, db *platformstate.Store, retried bool) {
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -119,6 +126,12 @@ func testAutomaticShared(t *testing.T, db *platformstate.Store) {
 	if d.armSharedPlan(ctx, initial, pods[0], pods[1], func() error { return context.Canceled }) == nil {
 		t.Fatal("lost pod accepted")
 	}
+	returned := textField(before.Fences.PendingNativeSchedulerRetirement, "returnOperationId")
+	check(db.Journal.PatchOperation(ctx, returned, map[string]any{"status": "failed"}, nil))
+	if err := attempt(); !errors.Is(err, errSharedSelection) {
+		t.Fatalf("claimed without a confirmed receipt: %v", err)
+	}
+	check(db.Journal.PatchOperation(ctx, returned, map[string]any{"status": "succeeded"}, nil))
 	check(attempt())
 	if attempt() == nil {
 		t.Fatal("old operation claim reused")
@@ -134,6 +147,21 @@ func testAutomaticShared(t *testing.T, db *platformstate.Store) {
 	}
 	assertStepSequence(t, cur.Steps, []struct{ name, status string }{{"quiesce-source", "running"}})
 	testSupersededDrainRebuild(t, &d, db, *cur)
+	for range 2 {
+		if !retried {
+			break
+		}
+		preflight := d.surge.Transport
+		id = retryRolledBackSharedMove(t, &d, *cur, pods, before)
+		d.surge.Transport = preflight
+		op, e = db.Journal.GetOperation(ctx, id)
+		check(e)
+		initial, e = migration.ReadMove(ctx, db, *op)
+		check(e)
+		check(attempt())
+		cur, e = db.Journal.GetOperation(ctx, id)
+		check(e)
+	}
 	testAutomaticSharedExecution(t, &d, *cur, pods)
 	u, e = db.Users.Get(ctx, uid)
 	check(e)
@@ -142,6 +170,76 @@ func testAutomaticShared(t *testing.T, db *platformstate.Store) {
 		!reflect.DeepEqual(u.Fences.PendingNativeSchedulerRetirement, before.Fences.PendingNativeSchedulerRetirement) {
 		t.Fatal("Shared relocation must leave the parked replacement and its original scheduler receipt intact")
 	}
+}
+
+func retryRolledBackSharedMove(t *testing.T, d *deploymentReconciler, op platformstate.OperationRecord, pods [2]surge.SurgePod, before *platformstate.PlatformUserRecord) string {
+	t.Helper()
+	ctx, db, now := t.Context(), d.store, d.now().UnixMilli()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	uid, slug := textField(op.Input, "uid"), textField(op.Input, "userSlug")
+	from, to := textField(op.Input, "fromGatewayId"), textField(op.Input, "toGatewayId")
+	receipt := before.Fences.PendingNativeSchedulerRetirement
+	d.k8s = kube.NewClient("fixture", &sharedRebuildPods{endpoints: map[string]surge.SurgePod{from: pods[0], to: pods[1]}})
+	d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
+		var b map[string]any
+		check(json.NewDecoder(req.Body).Decode(&b))
+		ack := map[string]any{"slug": slug, "migrationId": "mig-" + op.ID}
+		switch action := strings.Split(req.URL.Path, "/")[1]; action {
+		case "fleet-state":
+			ack = map[string]any{"gatewayId": from, "startedAt": 1, "podUid": pods[0].UID, "customers": []string{slug}, "migratingIn": []any{}, "status": "ready"}
+		case "scheduler":
+			ack["operationId"], ack["phase"], ack["drained"] = b["migrationId"], b["phase"], true
+		case "resume":
+			ack["resumed"] = true
+		default:
+			t.Fatal(action)
+		}
+		w := httptest.NewRecorder()
+		check(json.NewEncoder(w).Encode(ack))
+		return w.Result(), nil
+	})
+	read := func() platformstate.OperationRecord {
+		t.Helper()
+		current, err := db.Journal.GetOperation(ctx, op.ID)
+		check(err)
+		return *current
+	}
+	check(d.compensateAutomatic(ctx, read()))
+	check(d.advanceOperation(ctx, read()))
+	rolled := read()
+	owner, err := db.Users.Get(ctx, uid)
+	check(err)
+	if rolled.Status != "failed" || rolled.SourceRuntimeRecovery["sharedSourceRollback"] != "complete" || !reflect.DeepEqual(owner.Fences.PendingNativeSchedulerRetirement, receipt) {
+		t.Fatalf("rollback ended as %s with receipt %v", rolled.Status, owner.Fences.PendingNativeSchedulerRetirement)
+	}
+
+	check(db.Users.SetActivationLease(ctx, uid, recoveryMap{"status": "parked", "generation": 1, "leaseId": "parked-lease", "targetGatewayId": "gw-parked-" + slug}, platformstate.ActivationLeaseFence{}))
+	for id, mounted := range map[string][]string{from: {slug}, to: {"neighbor"}} {
+		check(db.FleetRegistry.RecordHeartbeat(ctx, id, map[string]any{"status": "ready", "lastHeartbeatAt": now, "mountedCustomers": mounted}))
+	}
+	srv := sharedRetryServer(t, d)
+	returned := textField(receipt, "returnOperationId")
+	for _, step := range []struct {
+		status string
+		want   int
+	}{{"failed", 409}, {"succeeded", 200}} {
+		check(db.Journal.PatchOperation(ctx, returned, map[string]any{"status": step.status}, nil))
+		if rec := postSharedRetry(srv, op.ID, "?dryRun=true"); rec.Code != step.want {
+			t.Fatalf("return %s: retry got %d want %d: %s", step.status, rec.Code, step.want, rec.Body.String())
+		}
+	}
+	rec := postSharedRetry(srv, op.ID, "")
+	var reply map[string]any
+	check(json.Unmarshal(rec.Body.Bytes(), &reply))
+	if rec.Code != 202 {
+		t.Fatalf("retry got %d: %s", rec.Code, rec.Body.String())
+	}
+	return textField(reply, "retryOperationId")
 }
 
 // Shared custody comes from the completed return and the retained disk. An

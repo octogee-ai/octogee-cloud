@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -210,6 +211,19 @@ func Agents(projects []platformstate.WorkspaceProject, creds []platformstate.Use
 		}
 	}
 	return rows, archived
+}
+
+// Serves reports whether a gateway runs the agent of a row from Agents.
+func Serves(row map[string]any) bool {
+	return row["enabled"] == true && row["status"] != "error" && stringField(row, "token") != ""
+}
+
+// ProjectServes reports whether the project's agent belongs on its owner's
+// gateway. The status of an agent without a token does not matter, because no
+// gateway runs it yet.
+func ProjectServes(pr platformstate.WorkspaceProject, hasToken bool) bool {
+	rows, _ := Agents([]platformstate.WorkspaceProject{pr}, []platformstate.UserSecret{{ProjectID: &pr.ProjectSlug, PersonalToken: "any"}}, pr.OwnerUID)
+	return slices.ContainsFunc(rows, func(row map[string]any) bool { return Serves(row) || !hasToken && row["enabled"] == true })
 }
 
 func snapshotChannels(channels []platformstate.WorkspaceChannel, projects []platformstate.WorkspaceProject) []map[string]any {
