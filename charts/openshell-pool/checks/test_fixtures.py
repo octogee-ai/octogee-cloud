@@ -127,13 +127,33 @@ touch "$work/fixture.key"
 trap cleanup EXIT
 create_owned create --pull=never missing:fixture
 """
-                result = subprocess.run(["bash", "-c", script, "_", library], cwd=root, timeout=6,
+                result = subprocess.run(["bash", "-c", script, "_", library], cwd=root, timeout=10,
                                         env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], ERROR=msg),
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(msg, result.stderr)
                 self.assertEqual((root / "work").exists(), retained)
                 self.assertEqual((root / "work/creating-container").exists(), retained)
+
+    def test_standalone_late_creation(self):
+        library = Path(__file__).with_name("fixture-lib.sh").resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docker = root / "docker"
+            docker.write_text("""#!/bin/sh
+case "$1 $2" in
+ "container ls")
+    if [ ! -e listed ]; then touch listed
+    elif [ ! -e removed ]; then printf '%064d' 1; fi;;
+ "container rm") touch removed;;
+esac
+""")
+            docker.chmod(0o700)
+            script = 'source "$1"; work=$PWD; owner=fixture; touch creating-container; remove_owned container ""'
+            subprocess.run(["bash", "-c", script, "_", library], cwd=root, timeout=9, check=True,
+                           env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]))
+            self.assertTrue((root / "removed").is_file())
+            self.assertFalse((root / "creating-container").exists())
 
     def test_forced_shutdown_reconciles_late_create(self):
         with tempfile.TemporaryDirectory() as tmp:

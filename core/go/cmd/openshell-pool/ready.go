@@ -112,9 +112,15 @@ func (c config) validatePodTLS(server tls.Certificate, now time.Time) error {
 
 // Only PID 1 calls this on the controller's private tmpfs. A container
 // restart keeps the pod volume, including files left by SIGKILL.
+const snapshotDirectory = "openshell-controller-credentials"
+
+func clearSnapshots(tmp string) error {
+	return os.RemoveAll(filepath.Join(tmp, snapshotDirectory))
+}
+
 func freshSnapshots(tmp string) (string, error) {
-	root := filepath.Join(tmp, "openshell-controller-credentials")
-	if err := os.RemoveAll(root); err != nil {
+	root := filepath.Join(tmp, snapshotDirectory)
+	if err := clearSnapshots(tmp); err != nil {
 		return "", err
 	}
 	return root, os.Mkdir(root, 0700)

@@ -47,7 +47,8 @@ remove_owned() {
   local kind=$1 id=$2 ids item
   local -a args=() listing=()
   if [[ "$kind" == container ]]; then args=(--force); listing=(--all); fi
-  for _ in 1 2 3 4; do
+  local until_seconds=$((SECONDS+5))
+  while (( SECONDS <= until_seconds )); do
     while IFS= read -r item; do
       [[ -n "$item" ]] || continue
       [[ "$item" =~ ^[a-f0-9]{64}$ ]] || return 1
@@ -55,10 +56,9 @@ remove_owned() {
       rm -f "$work/creating-$kind"
     done <<< "$id"
     if ids=$(timeout --foreground --kill-after=1 2 docker "$kind" ls --no-trunc --quiet --filter "label=fixture-owner=$owner" ${listing[@]+"${listing[@]}"}); then
-      if [[ -z "$ids" ]]; then
+      if [[ -z "$ids" && ! -e "$work/creating-$kind" ]]; then
         # A bare return in an EXIT trap can inherit the failing command's
         # status even though the empty listing was successful.
-        [[ ! -e "$work/creating-$kind" ]] || return 1
         return 0
       fi
       id=$ids

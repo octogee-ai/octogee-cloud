@@ -85,6 +85,14 @@ func TestStartupFailsOnAmbiguousPinsBeforeOpeningResources(t *testing.T) {
 	}
 }
 
+func TestMissingConfigNeedsNoWritableVolume(t *testing.T) {
+	t.Setenv("POD_IP", "")
+	dir := t.TempDir()
+	if err := runController(t.Context(), filepath.Join(dir, "missing"), filepath.Join(dir, "absent-tmpfs")); err == nil || err.Error() != "cannot open configuration" {
+		t.Fatal(err)
+	}
+}
+
 func TestFailedStartupClearsKilledControllerSnapshots(t *testing.T) {
 	tmp := t.TempDir()
 	root, err := freshSnapshots(tmp)

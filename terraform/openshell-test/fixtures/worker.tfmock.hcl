@@ -24,6 +24,7 @@ mock_data "google_compute_instance" {
     boot_disk      = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-boot" }]
     instance_id    = "456789012345"
     current_status = "RUNNING"
+    attached_disk  = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state" }]
     metadata = {
       octogee-worker-id         = "alpha"
       octogee-boot-image-id     = "1234567890123456789"
@@ -54,4 +55,11 @@ mock_resource "google_service_account" {
 }
 mock_resource "google_compute_address" {
   defaults = { address = "10.128.0.44" }
+}
+
+mock_data "google_secret_manager_secret_version" {
+  defaults = { version = "1", enabled = true }
+}
+mock_data "google_project" {
+  defaults = { number = "123456789012" }
 }

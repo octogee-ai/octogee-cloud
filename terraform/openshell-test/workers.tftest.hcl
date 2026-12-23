@@ -61,6 +61,8 @@ run "private_worker" {
   assert {
     condition = (google_compute_disk.state["alpha"].deletion_policy == "PREVENT" && google_compute_disk.boot["alpha"].deletion_policy == "PREVENT" &&
       google_secret_manager_secret_iam_member.bootstrap["alpha"].secret_id == "openshell-test-alpha-bootstrap-g7" &&
+      data.google_secret_manager_secret_version.bootstrap["alpha"].fetch_secret_data == false &&
+      one(google_secret_manager_secret_iam_member.bootstrap["alpha"].condition).expression == "resource.name == 'projects/123456789012/secrets/openshell-test-alpha-bootstrap-g7/versions/1'" &&
       google_secret_manager_secret_iam_member.bootstrap["alpha"].role == "roles/secretmanager.secretAccessor" &&
     google_secret_manager_secret_iam_member.bootstrap["alpha"].member == "serviceAccount:${google_service_account.worker["alpha"].email}")
     error_message = "Preserve disks and grant only worker-specific secret access."
@@ -77,11 +79,20 @@ run "private_worker" {
   }
 }
 
+run "deny_second_bootstrap_version" {
+  command = plan
+  override_data {
+    target = data.google_secret_manager_secret_version.bootstrap["alpha"]
+    values = { version = "2", enabled = true }
+  }
+  expect_failures = [data.google_secret_manager_secret_version.bootstrap["alpha"]]
+}
+
 run "reject_builder_image" {
   command = plan
   override_data {
     target = data.google_compute_image.worker["alpha"]
-    values = { image_id = "1234567890123456789", labels = { role = "builder" } }
+    values = { image_id = "1234567890123456789", labels = { role = "builder", environment = "test", openshell = "0-1-12", mode = "workspace-only" } }
   }
   expect_failures = [data.google_compute_image.worker["alpha"]]
 }
@@ -334,6 +345,10 @@ run "reject_stale_promotion_after_state_restore" {
     target = google_compute_disk.state["alpha"]
     values = { disk_id = "654333" }
   }
+  override_data {
+    target = data.google_compute_instance.before_activation["alpha"]
+    values = { metadata = { octogee-state-disk-id = "654333" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state" }] }
+  }
   expect_failures = [data.google_compute_instance.promoted["alpha"]]
 }
 
@@ -365,7 +380,7 @@ run "deny_simultaneous_withdrawal_and_maintenance" {
   }
   override_data {
     target = data.google_compute_instance.stopping["alpha"]
-    values = { instance_id = "456789012345", current_status = "RUNNING", attached_disk = [], boot_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-boot" }], metadata = { octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-route = "published", octogee-boot-image-id = "1234567890123456789", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" } }
+    values = { instance_id = "456789012345", current_status = "RUNNING", attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state" }], boot_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-boot" }], metadata = { octogee-state-disk-id = "654321", octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-route = "published", octogee-boot-image-id = "1234567890123456789", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" } }
   }
   expect_failures = [data.google_compute_instance.stopping["alpha"]]
 }
@@ -383,4 +398,18 @@ run "reject_detaching_running_vm" {
   command = plan
   variables { workers = { alpha = merge(var.workers.alpha, { promotion = null, maintenance = true, detach_state = true, drained_instance_id = "456789012345" }) } }
   expect_failures = [data.google_compute_instance.stopping["alpha"]]
+}
+
+run "no_live_attach" {
+  command = plan
+  override_data {
+    target = data.google_compute_instance.before_activation["alpha"]
+    values = { metadata = { octogee-state-disk-id = "654321" }, attached_disk = [] }
+  }
+  expect_failures = [data.google_compute_instance.before_activation["alpha"]]
+}
+
+override_data {
+  target = data.google_compute_instance.isolated["alpha"]
+  values = { current_status = "TERMINATED", instance_id = "456789012345" }
 }

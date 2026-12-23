@@ -444,6 +444,29 @@ func TestForwardTimeoutRetryAfterLaterDrain(t *testing.T) {
 	}
 }
 
+func TestRestrictiveJournalUmask(t *testing.T) {
+	dir := privateDir(t)
+	defer syscall.Umask(syscall.Umask(0777))
+	j, err := Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Append([]usage.Event{observation(1)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j, err = Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if err := j.Append([]usage.Event{observation(1)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSingleAckCheckpointMigration(t *testing.T) {
 	dir := privateDir(t)
 	j, err := Open(dir, "node", "boot")
@@ -494,8 +517,17 @@ func TestSingleAckCheckpointMigration(t *testing.T) {
 	if err := probe.recover(lock.Sync); err != nil || probe.ack.Last != legacy.Last {
 		t.Fatal("legacy recovery requires allocation", err)
 	}
-	if len(probe.pending) != 1 || probe.appendLocked(latest) != nil || probe.appendLocked(pending) != nil {
-		t.Fatal("lost legacy retries under disk pressure")
+	if len(probe.pending) != 1 || probe.appendLocked(latest) != nil || probe.appendLocked(pending) == nil || probe.failed {
+		t.Fatal("must retain acknowledged retries and refuse uncommitted legacy tail under disk pressure")
+	}
+	probe.persist = probe.writeAtomic
+	if err := probe.appendLocked(pending); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := probe.load(checkpoint)
+	var migrated acknowledgment
+	if err != nil || json.Unmarshal(stored, &migrated) != nil || migrated.Tail == nil || *migrated.Tail != next {
+		t.Fatal("legacy retry did not pin tail", err)
 	}
 	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	for i := range 2 {

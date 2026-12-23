@@ -75,15 +75,16 @@ func (a acknowledgment) advance(c cursor) acknowledgment {
 }
 
 type Journal struct {
-	mu       chan struct{}
-	delivery chan struct{}
-	advanced chan struct{}
-	root     *os.Root
-	lock     *os.File
-	ack      acknowledgment
-	pending  []cursor
-	failed   bool
-	persist  func(string, []byte) error
+	mu         chan struct{}
+	delivery   chan struct{}
+	advanced   chan struct{}
+	root       *os.Root
+	lock       *os.File
+	ack        acknowledgment
+	pending    []cursor
+	failed     bool
+	legacyTail bool
+	persist    func(string, []byte) error
 }
 
 // Open takes an exclusive non-blocking directory lock. Use a private,
@@ -200,7 +201,9 @@ func (j *Journal) writeAtomic(name string, body []byte) error {
 		return err
 	}
 	digest := sha256.Sum256(body)
-	_, err = f.Write(digest[:])
+	if err = f.Chmod(0600); err == nil {
+		_, err = f.Write(digest[:])
+	}
 	if err == nil {
 		_, err = f.Write(body)
 	}
@@ -309,6 +312,7 @@ func (j *Journal) recover(syncCheckpoint func() error) error {
 			// Legacy journals had no tail commitment or reserve. Keep
 			// replay available on full disks and migrate on the next
 			// append or acknowledgment that writes a checkpoint.
+			j.legacyTail = true
 			return j.lock.Sync()
 		}
 		encoded, _ := json.Marshal(j.ack)
@@ -401,6 +405,13 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 	}
 	if slices.Contains(j.pending, c) {
 		_, err := j.pendingBody(c)
+		if err == nil && j.legacyTail {
+			body, _ := json.Marshal(j.ack)
+			// Legacy acknowledgments and flushing remain available even
+			// when a pending retry cannot yet persist its tail.
+			err = j.save(checkpoint, body)
+			j.legacyTail = err != nil
+		}
 		return err
 	}
 	if c.First != j.tail().Last+1 {
@@ -427,6 +438,7 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 		j.failLocked()
 		return err
 	}
+	j.legacyTail = false
 	j.pending = append(j.pending, c)
 	return nil
 }
@@ -568,6 +580,7 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 			j.failLocked()
 			return n, errStorage
 		}
+		j.legacyTail = false
 		j.ack = ack
 		close(j.advanced)
 		j.advanced = make(chan struct{})

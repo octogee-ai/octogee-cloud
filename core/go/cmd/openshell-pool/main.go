@@ -161,14 +161,19 @@ func run(ctx context.Context, path string) error {
 func runController(ctx context.Context, path, tmp string) error {
 	// PID 1 exclusively owns this private tmpfs, including on a restart
 	// with unreadable configuration or an expired serving certificate.
-	snapshots, err := freshSnapshots(tmp)
-	if err != nil {
-		return errors.New("cannot create private credential snapshot")
+	cfg, configErr := readConfig(path)
+	if cfg.Listen == podListen || os.Getenv("POD_IP") != "" {
+		volume, err := ownSnapshots(tmp)
+		if err != nil {
+			return err
+		}
+		defer volume.Close()
+		if err := clearSnapshots(tmp); err != nil {
+			return errors.New("cannot clear private credential snapshot")
+		}
 	}
-	defer os.RemoveAll(snapshots)
-	cfg, err := readConfig(path)
-	if err != nil {
-		return err
+	if configErr != nil {
+		return configErr
 	}
 	roots := x509.NewCertPool()
 	pem, err := os.ReadFile(cfg.ClientCA)
@@ -188,6 +193,11 @@ func runController(ctx context.Context, path, tmp string) error {
 		if err := cfg.validatePodTLS(cert, time.Now()); err != nil {
 			return err
 		}
+		snapshots, err := freshSnapshots(tmp)
+		if err != nil {
+			return errors.New("cannot create private credential snapshot")
+		}
+		defer os.RemoveAll(snapshots)
 		if err := cfg.snapshotRoutes(snapshots, time.Now()); err != nil {
 			return err
 		}
@@ -223,6 +233,15 @@ func runController(ctx context.Context, path, tmp string) error {
 	}
 	initCtx, stopInit := context.WithTimeout(ctx, 20*time.Second)
 	defer stopInit()
+	if cfg.Listen == podListen {
+		var release func()
+		ctx, release, err = ownController(initCtx, ctx, opts.ConnConfig)
+		if err != nil {
+			return err
+		}
+		defer release()
+		opts.MaxConns--
+	}
 	db, err := pgxpool.NewWithConfig(initCtx, opts)
 	if err != nil {
 		return errors.New("cannot open TEST database")

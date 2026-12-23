@@ -208,6 +208,10 @@ run "reject_original_state_disk_for_beta" {
       })
     }
   }
+  override_data {
+    target = data.google_compute_instance.before_activation["beta"]
+    values = { metadata = { octogee-state-disk-id = "654321" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-state", device_name = "openshell-state" }] }
+  }
   expect_failures = [data.google_compute_disk.initialized["beta"]]
 }
 
@@ -261,4 +265,26 @@ override_data {
 override_data {
   target = data.google_compute_disk.retained_boot["alpha"]
   values = { disk_id = "654320", source_image_id = "1234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"], labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
+}
+
+run "discard_unprovisioned" {
+  state_key = "discard"
+  command   = apply
+  variables {
+    workers = { alpha = var.workers.alpha, beta = merge(var.candidate, { discarded = true }) }
+  }
+  assert {
+    condition     = length(local.capacity_workers) == 1 && contains(keys(terraform_data.discarded), "beta") && !contains(keys(google_compute_instance.worker), "beta") && !contains(keys(data.google_compute_image.worker), "beta") && length(output.helm_values.workers) == 1 && output.helm_values.workers.alpha.address == "10.128.0.44"
+    error_message = "Unused candidates must release capacity without activating or disturbing the current route."
+  }
+}
+run "reject_provisioned_discard" {
+  command = plan
+  variables { workers = { alpha = merge(var.workers.alpha, { discarded = true }) } }
+  expect_failures = [var.workers]
+}
+
+override_data {
+  target = data.google_compute_instance.before_activation["beta"]
+  values = { metadata = { octogee-state-disk-id = "654323" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-state", device_name = "openshell-state" }] }
 }
