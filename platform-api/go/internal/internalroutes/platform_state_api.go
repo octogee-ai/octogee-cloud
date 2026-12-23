@@ -459,7 +459,11 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 
 	mux.HandleFunc("GET /workspaces/{slug}/projects/{pid}", func(w http.ResponseWriter, r *http.Request) {
 		proj, err := deps.Store.GetWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"))
-		if err != nil || proj == nil {
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			return
+		}
+		if proj == nil {
 			server.WriteError(w, http.StatusNotFound, "not_found")
 			return
 		}
@@ -523,6 +527,9 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 	registerProjectIssues(mux, deps)
 	mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/github-export", func(w http.ResponseWriter, r *http.Request) {
 		publishGithubExport(w, r, deps)
+	})
+	mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/github-sync", func(w http.ResponseWriter, r *http.Request) {
+		syncGithubProject(w, r, deps)
 	})
 }
 

@@ -25,6 +25,7 @@ import (
 )
 
 func TestPostgresRetriedSharedMoveKeepsRetirementReceipt(t *testing.T) {
+	t.Parallel()
 	db, cleanup := openWakeTestStore(t)
 	defer cleanup()
 	testAutomaticShared(t, db, true)

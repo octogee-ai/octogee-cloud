@@ -117,6 +117,14 @@ func verifyStoreOwner(ctx context.Context, tx pgx.Tx, b OwnerBinding) error {
 	return nil
 }
 
+// LockSharedCatalog serializes changes to the rights on the agent store
+// database. Take it last: after the gateway and user locks, and never lock a
+// store's tables while holding it.
+func LockSharedCatalog(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:shared-catalog")
+	return err
+}
+
 func (h StoreHandoff) lock(ctx context.Context, tx pgx.Tx, assertCurrent func() error) error {
 	if assertCurrent == nil {
 		return errors.New("missing handoff claim")

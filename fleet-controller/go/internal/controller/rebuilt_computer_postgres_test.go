@@ -184,9 +184,8 @@ func (f *rebuiltAccount) agentStore() func() bool {
 	roles := []string{owner}
 	f.t.Cleanup(func() {
 		_, _ = db.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
-		_, _ = db.Exec(ctx, "REVOKE CREATE ON DATABASE "+pgx.Identifier{scope}.Sanitize()+" FROM "+owner)
-		for _, role := range roles {
-			_, _ = db.Exec(ctx, "DROP ROLE IF EXISTS "+role)
+		if err := dropStoreRoles(ctx, db, roles...); err != nil {
+			f.t.Error(err)
 		}
 		_ = db.Close(ctx)
 	})
@@ -287,7 +286,6 @@ func TestPostgresClosingAccountErasesEveryRebuiltComputer(t *testing.T) {
 		}, gone: []string{"122", "123", "785480"}, erased: []string{"87", "88", "1240"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			f := newRebuiltAccount(t)
 			if tc.before != nil {
 				tc.before(f)
@@ -333,6 +331,7 @@ func TestPostgresErasureKeepsTheStoreOfAGatewayThatHasAComputer(t *testing.T) {
 }
 
 func TestPostgresErasureKeepsAComputerItCannotProve(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		change func(own, former *rebuiltGuest, f *rebuiltAccount)
 		former bool
@@ -447,6 +446,7 @@ func (f *rebuiltAccount) patchRetirement(id string, change func(closingRow)) {
 }
 
 func TestPostgresClosingAccountKeepsAFormerComputerItCannotProve(t *testing.T) {
+	t.Parallel()
 	custody := func(f *rebuiltAccount, key string, value any) {
 		rt, err := f.db.FleetRegistry.Get(f.t.Context(), f.formerID())
 		f.check(err)
@@ -516,6 +516,7 @@ func TestPostgresClosingAccountKeepsAFormerComputerItCannotProve(t *testing.T) {
 }
 
 func TestPostgresFormerComputerOutlivesAReopenedAccount(t *testing.T) {
+	t.Parallel()
 	f := newRebuiltAccount(t)
 	f.replaced("a", "122", "87", false)
 	reads := 0
@@ -537,6 +538,7 @@ func TestPostgresFormerComputerOutlivesAReopenedAccount(t *testing.T) {
 }
 
 func TestPostgresFormerComputerOutlivesAnOpenAccount(t *testing.T) {
+	t.Parallel()
 	f := newRebuiltAccount(t)
 	f.replaced("a", "122", "87", false)
 	ctx := t.Context()

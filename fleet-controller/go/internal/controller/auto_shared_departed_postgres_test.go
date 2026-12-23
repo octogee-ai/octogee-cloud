@@ -181,6 +181,7 @@ const (
 )
 
 func TestPostgresSharedMoveAfterProjectDeletion(t *testing.T) {
+	t.Parallel()
 	for name, replyLost := range map[string]bool{"first attempt": false, "unmount reply lost": true} {
 		t.Run(name, func(t *testing.T) {
 			f := newAutoSharedFixture(t, "quiescing")
@@ -248,6 +249,7 @@ func (f *autoSharedFixture) advance(t *testing.T, phases ...string) {
 }
 
 func TestPostgresSharedMoveWithRecreatedProject(t *testing.T) {
+	t.Parallel()
 	start := func(t *testing.T, phases ...string) (*autoSharedFixture, *sharedPairFake) {
 		f := newAutoSharedFixture(t, "quiescing")
 		p := &sharedPairFake{source: []string{f.agent, goneCoach}, jobs: []any{}, scratch: []any{}}
@@ -347,6 +349,7 @@ func TestPostgresSharedMoveWithRecreatedProject(t *testing.T) {
 }
 
 func TestPostgresSharedMoveRefusesNewAgentsUntilItEnds(t *testing.T) {
+	t.Parallel()
 	f := newAutoSharedFixture(t, "quiescing")
 	p := &sharedPairFake{source: []string{f.agent}, jobs: []any{}, scratch: []any{}}
 	p.attach(t, f)
@@ -392,6 +395,7 @@ func TestPostgresSharedMoveRefusesNewAgentsUntilItEnds(t *testing.T) {
 }
 
 func TestPostgresSharedMoveRefusesOversizedExport(t *testing.T) {
+	t.Parallel()
 	f := newAutoSharedFixture(t, "quiescing")
 	p := &sharedPairFake{source: append([]string{f.agent}, projectCoaches(f.slug, maxSharedAgents+1)...), jobs: []any{}, scratch: []any{}}
 	p.attach(t, f)
@@ -399,6 +403,7 @@ func TestPostgresSharedMoveRefusesOversizedExport(t *testing.T) {
 }
 
 func TestPostgresSharedMoveRefusesRosterGrowthPastUnmountLimit(t *testing.T) {
+	t.Parallel()
 	f := newAutoSharedFixture(t, "quiescing")
 	source := append([]string{f.agent, goneCoach}, projectCoaches(f.slug, maxSharedAgents-2)...)
 	if err := f.db.Users.AddAgents(t.Context(), f.uid, source[2:]); err != nil {
@@ -420,6 +425,7 @@ func projectCoaches(slug string, count int) []string {
 }
 
 func TestPostgresSharedMoveCountsArchivedAgentsInUnmountLimit(t *testing.T) {
+	t.Parallel()
 	f := newAutoSharedFixture(t, "quiescing")
 	f.addProject(t, "archived")
 	project, err := f.db.Workspaces.GetProject(t.Context(), f.slug, "archived")
@@ -439,6 +445,7 @@ func TestPostgresSharedMoveCountsArchivedAgentsInUnmountLimit(t *testing.T) {
 }
 
 func TestPostgresSharedMoveRefusesUnexplainedAgents(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		projects, source []string
 		jobs             []any
