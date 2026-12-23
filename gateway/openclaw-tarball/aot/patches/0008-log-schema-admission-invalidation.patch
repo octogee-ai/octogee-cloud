@@ -1,5 +1,5 @@
 diff --git a/src/config/sessions/session-transcript-reconcile.admission.test.ts b/src/config/sessions/session-transcript-reconcile.admission.test.ts
-index d52329a65cb..df794d0fd78 100644
+index d52329a65cb..3deec2741fe 100644
 --- a/src/config/sessions/session-transcript-reconcile.admission.test.ts
 +++ b/src/config/sessions/session-transcript-reconcile.admission.test.ts
 @@ -2,6 +2,7 @@ import fs from "node:fs";
@@ -29,7 +29,7 @@ index d52329a65cb..df794d0fd78 100644
  afterEach(() => vi.restoreAllMocks());
  
  it("does not capture the worker environment when no transcript rebuild is running", async () => {
-@@ -107,3 +120,55 @@ it.each(["direct", "deferred"] as const)(
+@@ -107,3 +120,64 @@ it.each(["direct", "deferred"] as const)(
        expect(fs.readdirSync(nextRoot)).toEqual([]);
      }),
  );
@@ -56,37 +56,46 @@ index d52329a65cb..df794d0fd78 100644
 +    ]);
 +  }));
 +
-+it.each([
-+  ["returns structured frames", (_error: Error, frames: NodeJS.CallSite[]) => frames],
++it.each<[string, "prepareStackTrace" | "stackTraceLimit", PropertyDescriptor]>([
 +  [
-+    "throws",
-+    () => {
-+      throw new Error("synthetic stack hook failure");
++    "a stack hook returns structured frames",
++    "prepareStackTrace",
++    { value: (_error: Error, frames: NodeJS.CallSite[]) => frames, writable: true },
++  ],
++  [
++    "a stack hook throws",
++    "prepareStackTrace",
++    {
++      value: () => {
++        throw new Error("synthetic stack hook failure");
++      },
++      writable: true,
 +    },
 +  ],
-+])("invalidates a schema admission when a stack trace hook %s", (_name, hook) =>
++  ["the stack limit is read-only", "stackTraceLimit", { value: 10, writable: false }],
++])("invalidates a schema admission when %s", (_name, property, descriptor) =>
 +  fixture(async ({ options }) => {
 +    await reconcileSessionTranscriptIndexes(options);
 +    const database = openOpenClawAgentDatabase(options);
 +    logger.info.mockClear();
 +    const { stackTraceLimit } = Error;
-+    const original = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
++    const original = Object.getOwnPropertyDescriptor(Error, property);
 +    try {
-+      Error.prepareStackTrace = hook;
++      Object.defineProperty(Error, property, { ...descriptor, configurable: true });
 +      revokeSqliteDatabaseAdmissionsForPath(database.path);
-+      expect(Error.stackTraceLimit).toBe(stackTraceLimit);
 +    } finally {
-+      Reflect.deleteProperty(Error, "prepareStackTrace");
++      Reflect.deleteProperty(Error, property);
 +      if (original) {
-+        Object.defineProperty(Error, "prepareStackTrace", original);
++        Object.defineProperty(Error, property, original);
 +      }
 +    }
++    expect(Error.stackTraceLimit).toBe(stackTraceLimit);
 +    revokeSqliteDatabaseAdmissionsForPath(database.path);
 +    expect(logger.info.mock.calls).toEqual([[expect.stringMatching(/ by unknown$/u)]]);
 +  }),
 +);
 diff --git a/src/infra/sqlite-database-admission.ts b/src/infra/sqlite-database-admission.ts
-index dabe7cab23c..8492bc49187 100644
+index dabe7cab23c..9758defd6f1 100644
 --- a/src/infra/sqlite-database-admission.ts
 +++ b/src/infra/sqlite-database-admission.ts
 @@ -1,5 +1,6 @@
@@ -112,7 +121,7 @@ index dabe7cab23c..8492bc49187 100644
  const integrityVerificationKey: SqliteDatabaseAdmissionKey<number> = {
    name: "sqlite.full-verification",
    lifetime: "process",
-@@ -495,11 +498,42 @@ export function discardSqliteDatabaseTransactionAdmissions(
+@@ -495,11 +498,43 @@ export function discardSqliteDatabaseTransactionAdmissions(
    }
  }
  
@@ -131,19 +140,20 @@ index dabe7cab23c..8492bc49187 100644
 +        return name ?? file ?? [];
 +      })
 +      .join(" <- ");
-+  } catch {
-+    return "";
 +  } finally {
 +    Error.stackTraceLimit = stackTraceLimit;
 +  }
 +}
 +
 +function logSchemaAdmissionInvalidation(record: Admission | undefined): void {
-+  if (record && hasSqliteDatabaseSchemaAdmission(record)) {
-+    log.info(
-+      `Schema admission invalidated for ${record.location} by ${describeCallers() || "unknown"}`,
-+    );
++  if (!record || !hasSqliteDatabaseSchemaAdmission(record)) {
++    return;
 +  }
++  let callers = "";
++  try {
++    callers = describeCallers();
++  } catch {}
++  log.info(`Schema admission invalidated for ${record.location} by ${callers || "unknown"}`);
 +}
 +
  export function publishSqliteDatabaseSchemaChange(
@@ -155,7 +165,7 @@ index dabe7cab23c..8492bc49187 100644
    if (record) {
      const previous = advanceSqliteDatabaseGeneration(record, "schemaRevision");
      const ddlRevision = state.ddlRevisions.get(anchor) ?? 0;
-@@ -523,7 +557,9 @@ export function publishSqliteDatabaseSchemaChange(
+@@ -523,7 +558,9 @@ export function publishSqliteDatabaseSchemaChange(
  }
  
  export function revokeSqliteDatabaseAdmissions(database: DatabaseSync): void {
@@ -166,7 +176,7 @@ index dabe7cab23c..8492bc49187 100644
    state.local.delete(database);
  }
  
-@@ -539,6 +575,7 @@ export function revokeSqliteDatabaseAdmissionsForPath(
+@@ -539,6 +576,7 @@ export function revokeSqliteDatabaseAdmissionsForPath(
      record && verified && isSqliteDatabaseAdmissionFactCurrent(record, verified)
        ? verified.value
        : undefined;
