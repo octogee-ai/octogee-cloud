@@ -135,6 +135,10 @@ func ownedProject(w http.ResponseWriter, r *http.Request, deps ProjectsDeps, uid
 		server.WriteError(w, 403, ownerMessage)
 		return nil
 	}
+	if requireActive && project.OwnerActive != nil && !*project.OwnerActive {
+		ownerRefused(w, platformstate.ErrAccountInactive, "")
+		return nil
+	}
 	if requireActive && settingsArchived(project) {
 		rejectArchived(w)
 		return nil

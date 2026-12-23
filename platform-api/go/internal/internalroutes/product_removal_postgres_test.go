@@ -362,6 +362,151 @@ func TestPostgresAgentSetupThatAMoveOvertakesKeepsTheRoster(t *testing.T) {
 	}
 }
 
+func TestPostgresClosedAccountReceivesNoProject(t *testing.T) {
+	ctx, db := t.Context(), removalStore(t)
+	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}})
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	call := func(method, path, body string, status int, contains string) {
+		t.Helper()
+		if r := productCall(h, method, "/workspaces/alice/projects"+path, body); r.Code != status || !strings.Contains(r.Body.String(), contains) {
+			t.Fatalf("%s %s %s returned %d %s; want %d %s", method, path, body, r.Code, r.Body, status, contains)
+		}
+	}
+	lifecycle := func(uid, status string) {
+		t.Helper()
+		must(db.Users.Patch(ctx, uid, map[string]any{"accountLifecycle": map[string]any{"status": status}}, nil))
+	}
+	refused := func(uid string) {
+		t.Helper()
+		owner := `"ownerUid":"` + uid + `"`
+		call("POST", "", `{"projectSlug":"new",`+owner+`}`, 403, "account_inactive")
+		call("POST", "", `{"projectSlug":"app",`+owner+`}`, 403, "account_inactive")
+		call("PATCH", "/app", `{`+owner+`}`, 403, "account_inactive")
+		created, err := db.Workspaces.GetProject(ctx, "alice", "new")
+		must(err)
+		app, err := db.Workspaces.GetProject(ctx, "alice", "app")
+		must(err)
+		if created != nil || app.OwnerUID != "u1" {
+			t.Fatalf("%s received a project: %+v, %+v", uid, created, app)
+		}
+	}
+	must(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u2", CreatedAt: 1}))
+	for _, status := range []string{"suspended", "deletion_scheduled", "erasing"} {
+		lifecycle("u2", status)
+		refused("u2")
+	}
+	must(db.Users.SetFence(ctx, "u2", "migration", map[string]any{"operationId": "left-behind", "state": "preparing", "startedAt": 100}, "absent"))
+	refused("u2")
+	refused("erased")
+
+	must(db.Users.SetFence(ctx, "u2", "migration", platformstate.Clear, nil))
+	lifecycle("u2", "active")
+	lifecycle("u1", "deletion_scheduled")
+	call("POST", "", `{"projectSlug":"app","ownerUid":"u1","recipe":"static"}`, 201, "static")
+	call("PATCH", "/app", `{"commercialLifecycleStatus":"archived"}`, 200, "archived")
+	call("PATCH", "/app", `{"ownerUid":"u2"}`, 200, `"u2"`)
+}
+
+func TestPostgresProjectTransfersLockTheirOwnersInOneOrder(t *testing.T) {
+	ctx, db := t.Context(), removalStore(t)
+	store := &FullPlatformStateAdapter{Store: db}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u2", CreatedAt: 1}))
+	for _, tc := range []struct {
+		name, from, to string
+		transfer       func(revision string) error
+	}{
+		{"put", "u1", "u2", func(string) error {
+			return store.PutWorkspaceProject(ctx, map[string]any{"workspaceSlug": "alice", "projectSlug": "app", "ownerUid": "u2"})
+		}},
+		{"patch", "u2", "u1", func(revision string) error {
+			return store.PatchWorkspaceProject(ctx, "alice", "app", map[string]any{"ownerUid": "u1"}, revision)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := db.Workspaces.GetProject(ctx, "alice", "app")
+			must(err)
+			if p.OwnerUID != tc.from {
+				t.Fatalf("project belongs to %s", p.OwnerUID)
+			}
+			blocker, err := db.Pool().Begin(ctx)
+			must(err)
+			defer func() { _ = blocker.Rollback(ctx) }()
+			_, err = blocker.Exec(ctx, "SELECT 1 FROM "+db.Schema()+".users WHERE uid = 'u1' FOR UPDATE")
+			must(err)
+			done := make(chan error, 1)
+			go func() { done <- tc.transfer(p.Revision) }()
+			for deadline, waiting := time.Now().Add(10*time.Second), 0; waiting == 0; time.Sleep(5 * time.Millisecond) {
+				must(db.Pool().QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%'||$1||'%'", db.Schema()).Scan(&waiting))
+				if time.Now().After(deadline) {
+					t.Fatal("the transfer never waited for the first owner")
+				}
+			}
+			if _, err := blocker.Exec(ctx, "SELECT 1 FROM "+db.Schema()+".users WHERE uid = 'u2' FOR UPDATE NOWAIT"); err != nil {
+				t.Fatalf("the transfer holds the second owner while it waits for the first: %v", err)
+			}
+			must(blocker.Rollback(ctx))
+			must(<-done)
+			p, err = db.Workspaces.GetProject(ctx, "alice", "app")
+			must(err)
+			if p.OwnerUID != tc.to {
+				t.Fatalf("project went to %s", p.OwnerUID)
+			}
+		})
+	}
+}
+
+func TestPostgresAgentSetupThatAClosingOvertakesLeavesNoCredential(t *testing.T) {
+	ctx, db := t.Context(), removalStore(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const bot = "abcdefghijklmnopqrstuvwxyz"
+	ws, err := db.Workspaces.Get(ctx, "alice")
+	must(err)
+	must(db.Workspaces.Patch(ctx, "alice", map[string]any{"mattermostTeamId": "team"}, ws.Revision))
+	pid := "app"
+	must(db.Workspaces.PutChannel(ctx, platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice", ProjectSlug: &pid}, map[string]any{"channelId": "general", "kind": "general", "mattermostChannelId": "channel", "createdAt": 1}))
+	issued, erased := false, false
+	chat := hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: "https://chat.test", HTTPClient: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.Method + " " + r.URL.RequestURI() {
+		case "POST /api/v4/users/" + bot + "/tokens":
+			_, err := db.ScheduleCustomerDeletion(ctx, platformstate.DeletionRequest{UID: "u1", Actor: "fixture", Now: time.Now().UnixMilli()})
+			must(err)
+			issued = true
+		case "DELETE /api/v4/users/" + bot + "?permanent=true":
+			erased = issued
+		}
+		return projectResponse(200, `{"user_id":"`+bot+`","token":"fixture"}`), nil
+	})}})
+	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, ChatHost: chat})
+	if r := productCall(h, "POST", "/workspaces/alice/projects/app/agent/sync", `{"actorUid":"u1","provision":true}`); r.Code != 403 || !strings.Contains(r.Body.String(), "account_inactive") {
+		t.Fatalf("setup that a closing overtook returned %d %s", r.Code, r.Body)
+	}
+	secret, err := db.Secrets.Get(ctx, "u1", platformstate.ProjectAgentSecretPrefix+pid)
+	must(err)
+	if secret != nil || !erased {
+		t.Fatalf("closed account keeps a stored token %t; its new chat account was removed %t", secret != nil, erased)
+	}
+	body := `{"kind":"project-agent-mattermost","projectId":"app","mattermostUserId":"` + bot + `","personalToken":"fixture"}`
+	if r := productCall(h, "PUT", "/users/u1/secrets/"+platformstate.ProjectAgentSecretPrefix+pid, body); r.Code != 403 || !strings.Contains(r.Body.String(), "account_inactive") {
+		t.Fatalf("storing a token for a closed account returned %d %s", r.Code, r.Body)
+	}
+}
+
 func TestPostgresProjectChangesReportABusyOwner(t *testing.T) {
 	ctx, db := t.Context(), removalStore(t)
 	git, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{APIBaseURL: "https://gitea.test/api/v1", HTTPClient: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {

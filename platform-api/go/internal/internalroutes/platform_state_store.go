@@ -178,21 +178,22 @@ func (a *FullPlatformStateAdapter) GetUserSecret(ctx context.Context, uid, secre
 }
 
 func (a *FullPlatformStateAdapter) PutUserSecret(ctx context.Context, uid string, secret platformstate.UserSecret) error {
-	return a.changeSecret(ctx, uid, secret.SecretID, func(tx *platformstate.Store) error { return tx.Secrets.Put(ctx, uid, secret) })
+	return a.changeSecret(ctx, uid, secret.SecretID, (*platformstate.UsersRepo).RefuseSetup, func(tx *platformstate.Store) error { return tx.Secrets.Put(ctx, uid, secret) })
 }
 
 func (a *FullPlatformStateAdapter) DeleteUserSecret(ctx context.Context, uid, secretID string) error {
-	return a.changeSecret(ctx, uid, secretID, func(tx *platformstate.Store) error { return tx.Secrets.Delete(ctx, uid, secretID) })
+	return a.changeSecret(ctx, uid, secretID, (*platformstate.UsersRepo).RefuseWhileMoving, func(tx *platformstate.Store) error { return tx.Secrets.Delete(ctx, uid, secretID) })
 }
 
 // changeSecret refuses to change a project agent's token during a move: the
-// token decides whether the agent is on the list that the move compares.
-func (a *FullPlatformStateAdapter) changeSecret(ctx context.Context, uid, secretID string, write func(*platformstate.Store) error) error {
+// token decides whether the agent is on the list that the move compares. A
+// closing revokes the tokens it finds once, so none may be stored after it.
+func (a *FullPlatformStateAdapter) changeSecret(ctx context.Context, uid, secretID string, refuse func(*platformstate.UsersRepo, context.Context, string) error, write func(*platformstate.Store) error) error {
 	if !strings.HasPrefix(secretID, platformstate.ProjectAgentSecretPrefix) {
 		return write(a.Store)
 	}
 	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.agentSecret"}, func(tx *platformstate.Store) error {
-		if err := tx.Users.RefuseWhileMoving(ctx, uid); err != nil {
+		if err := refuse(tx.Users, ctx, uid); err != nil {
 			return err
 		}
 		return write(tx)
@@ -290,9 +291,17 @@ func (a *FullPlatformStateAdapter) ListAllProjectsByOwner(ctx context.Context, u
 	return a.Store.Workspaces.ListProjectsByOwner(ctx, uid)
 }
 
-func refuseWhileAnyMoves(ctx context.Context, tx *platformstate.Store, uids ...string) error {
-	for _, uid := range uids {
-		if err := tx.Users.RefuseWhileMoving(ctx, uid); err != nil {
+// refuseOwners refuses a project change while one of its owners moves, or if
+// the account that receives the project is not active. Both owners are locked
+// in one order, so that two transfers cannot deadlock.
+func refuseOwners(ctx context.Context, tx *platformstate.Store, receiver string, owners ...string) error {
+	slices.Sort(owners)
+	for _, uid := range slices.Compact(owners) {
+		refuse := tx.Users.RefuseWhileMoving
+		if uid == receiver && receiver != "" {
+			refuse = tx.Users.RefuseSetup
+		}
+		if err := refuse(ctx, uid); err != nil {
 			return err
 		}
 	}
@@ -304,15 +313,18 @@ func (a *FullPlatformStateAdapter) PutWorkspaceProject(ctx context.Context, proj
 	workspaceSlug, _ := project["workspaceSlug"].(string)
 	projectSlug, _ := project["projectSlug"].(string)
 	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.put"}, func(tx *platformstate.Store) error {
-		owners := []string{owner}
+		receiver, owners := owner, []string{owner}
 		stored, err := tx.Workspaces.GetProject(ctx, workspaceSlug, projectSlug)
 		if err != nil {
 			return err
 		}
-		if stored != nil && stored.OwnerUID != owner {
+		if stored != nil {
 			owners = append(owners, stored.OwnerUID)
+			if stored.OwnerUID == owner {
+				receiver = ""
+			}
 		}
-		if err := refuseWhileAnyMoves(ctx, tx, owners...); err != nil {
+		if err := refuseOwners(ctx, tx, receiver, owners...); err != nil {
 			return err
 		}
 		return tx.Workspaces.PutProject(ctx, project)
@@ -335,8 +347,12 @@ func (a *FullPlatformStateAdapter) PatchWorkspaceProject(ctx context.Context, wo
 				return err
 			}
 			after, token := patchedProject(*before, patch), secret != nil && secret.PersonalToken != ""
-			if usersnapshot.ProjectServes(*before, token) != usersnapshot.ProjectServes(after, token) || before.OwnerUID != after.OwnerUID {
-				if err := refuseWhileAnyMoves(ctx, tx, before.OwnerUID, after.OwnerUID); err != nil {
+			receiver := ""
+			if before.OwnerUID != after.OwnerUID {
+				receiver = after.OwnerUID
+			}
+			if usersnapshot.ProjectServes(*before, token) != usersnapshot.ProjectServes(after, token) || receiver != "" {
+				if err := refuseOwners(ctx, tx, receiver, before.OwnerUID, after.OwnerUID); err != nil {
 					return err
 				}
 			}

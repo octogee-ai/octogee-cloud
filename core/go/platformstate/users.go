@@ -991,26 +991,27 @@ func (r *UsersRepo) RefuseWhileMoving(ctx context.Context, uid string) error {
 	return refuseWhileMoving(ctx, r.session, uid)
 }
 
-// ErrAccountInactive reports that the account is suspended or being deleted.
+// ErrAccountInactive reports that the account is suspended, being deleted or
+// gone.
 var ErrAccountInactive = errors.New("account is not active")
 
 func refuseSetup(ctx context.Context, session Session, uid string) error {
-	if err := refuseWhileMoving(ctx, session, uid); err != nil {
-		return err
-	}
-	var inactive bool
-	err := session.QueryRow(ctx, "builders.records.inactive", "SELECT coalesce(lifecycle_status, 'active') <> 'active' FROM $schema.users WHERE uid = $1::text", uid).Scan(&inactive)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
-	if err == nil && inactive {
-		err = ErrAccountInactive
+	var inactive, moving bool
+	err := session.QueryRow(ctx, "builders.records.setup", "SELECT coalesce(u.lifecycle_status, 'active') <> 'active', "+userMoving+" FROM $schema.users u WHERE u.uid = $1::text FOR NO KEY UPDATE", uid).Scan(&inactive, &moving)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows) || err == nil && inactive:
+		// A closed account never becomes ready, so this comes before the move,
+		// which callers retry.
+		return ErrAccountInactive
+	case err == nil && moving:
+		return ErrUserMoving
 	}
 	return err
 }
 
-// RefuseSetup refuses like RefuseWhileMoving, and returns ErrAccountInactive
-// for an account that must not get new projects, agents or credentials.
+// RefuseSetup locks and refuses like RefuseWhileMoving, but first returns
+// ErrAccountInactive for an account that must not get new projects, agents or
+// credentials.
 func (r *UsersRepo) RefuseSetup(ctx context.Context, uid string) error {
 	return refuseSetup(ctx, r.session, uid)
 }

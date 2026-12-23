@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"image/png"
+	"log/slog"
 	"maps"
 	"net/http"
 	"reflect"
@@ -326,7 +327,16 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, uid, slug, p
 		return errProjectAgent
 	}
 	now := d.millis()
-	return d.Store.PutUserSecret(ctx, uid, platformstate.UserSecret{SecretID: key, Kind: "project-agent-mattermost", ProjectID: &pid, MattermostUserID: &id, PersonalToken: token, CreatedAt: &now})
+	err = d.Store.PutUserSecret(ctx, uid, platformstate.UserSecret{SecretID: key, Kind: "project-agent-mattermost", ProjectID: &pid, MattermostUserID: &id, PersonalToken: token, CreatedAt: &now})
+	if errors.Is(err, platformstate.ErrAccountInactive) {
+		// The closing did not see this chat account, so nothing else removes it.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if e := d.ChatHost.Erase(cleanup, hosts.ChannelEraseSpec{UserIDs: []string{id}}); e != nil {
+			slog.ErrorContext(ctx, "chat account of a closed owner's project agent remains", "chatUserId", id, "error", e)
+		}
+	}
+	return err
 }
 
 func (d PlatformStateAPIDeps) queueHandoff(ctx context.Context, p *platformstate.WorkspaceProject, input map[string]any) error {

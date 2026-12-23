@@ -73,6 +73,8 @@ func TestProductProjectRetryChecks(t *testing.T) {
 	f.projects["alice:app"] = &platformstate.WorkspaceProject{WorkspaceSlug: "alice", ProjectSlug: "app", OwnerUID: "u1"}
 	f.projects["alice:old"] = &platformstate.WorkspaceProject{WorkspaceSlug: "alice", ProjectSlug: "old", OwnerUID: "u1", CommercialLifecycleStatus: &archived}
 	f.projects["alice:gone"] = &platformstate.WorkspaceProject{WorkspaceSlug: "alice", ProjectSlug: "gone", OwnerUID: "u1", PendingDeletion: &deleting}
+	inactive := false
+	f.projects["alice:closed"] = &platformstate.WorkspaceProject{WorkspaceSlug: "alice", ProjectSlug: "closed", OwnerUID: "u1", OwnerActive: &inactive}
 	h := NewProductProjectRetryHandler(ProjectsDeps{Store: f})
 	for _, tc := range []struct {
 		pid, body string
@@ -84,6 +86,7 @@ func TestProductProjectRetryChecks(t *testing.T) {
 		{"app", `{"actorUid":"u2"}`, 403, "owner"},
 		{"none", `{"actorUid":"u1"}`, 404, "not found"},
 		{"old", `{"actorUid":"u1"}`, 409, `"code":"PROJECT_ARCHIVED"`},
+		{"closed", `{"actorUid":"u1"}`, 403, `"code":"account_inactive"`},
 		{"gone", `{"actorUid":"u1"}`, 409, `"code":"project_pending_deletion"`},
 	} {
 		if res := productRetry(h, tc.pid, tc.body); res.Code != tc.code || !strings.Contains(res.Body.String(), tc.contains) {
@@ -288,6 +291,13 @@ func TestPostgresProjectSettings(t *testing.T) {
 		if res.Code != 403 || !strings.Contains(res.Body.String(), `"code":"account_inactive"`) {
 			t.Fatalf("create for a %s account returned %d %s", status, res.Code, res.Body)
 		}
+	}
+	must(db.Users.SetFence(ctx, "u1", "migration", map[string]any{"operationId": "left-behind", "state": "preparing", "startedAt": 1}, "absent"))
+	retry(403, `"code":"account_inactive"`)
+	must(db.Users.SetFence(ctx, "u1", "migration", platformstate.Clear, nil))
+	must(db.Workspaces.PutProject(ctx, map[string]any{"workspaceSlug": "alice", "projectSlug": "orphan", "ownerUid": "erased", "provisioningState": "failed"}))
+	if res := productRetry(NewProductProjectRetryHandler(deps), "orphan", `{"actorUid":"erased"}`); res.Code != 403 || !strings.Contains(res.Body.String(), `"code":"account_inactive"`) {
+		t.Fatalf("retry for an erased owner returned %d %s", res.Code, res.Body)
 	}
 	if created, err := db.Workspaces.GetProject(ctx, "alice", "tide"); err != nil || created != nil || len(calls) != 0 || n != 3 {
 		t.Fatalf("refused changes left project %+v calls %v agent setups %d err %v", created, calls, n, err)
