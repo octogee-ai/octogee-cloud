@@ -5,9 +5,10 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: openshell-pool
+  name: openshell-pool-{{ .Values.projectId }}
   namespace: {{ .Release.Namespace }}
   annotations:
+    helm.sh/resource-policy: keep
     iam.gke.io/gcp-service-account: {{ printf "openshell-pool@%s.iam.gserviceaccount.com" .Values.projectId | quote }}
 automountServiceAccountToken: false
 ---
@@ -97,7 +98,7 @@ spec:
         app.kubernetes.io/name: openshell-pool
         openshell.octogee.ai/network: {{ $network }}
     spec:
-      serviceAccountName: openshell-pool
+      serviceAccountName: openshell-pool-{{ .Values.projectId }}
       # The controller is PID 1. Losing the namespace init tears down
       # the entire provider tree, independent of its thread lifecycle.
       hostPID: false

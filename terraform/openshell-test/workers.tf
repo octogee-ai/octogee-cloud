@@ -14,6 +14,7 @@ variable "workers" {
     quarantine_missing  = optional(bool, false)
     drained_instance_id = optional(string)
     maintenance         = optional(bool, false)
+    retired_removed     = optional(bool, false)
     retired             = optional(bool, false)
     boot_generation     = optional(string)
     additional_boots = optional(map(object({
@@ -48,6 +49,7 @@ variable "workers" {
         !(w.maintenance && w.retired) &&
         (!w.initial_boot || (w.provision && !w.recover_missing && !w.maintenance && !w.retired && w.promotion == null && length(w.additional_boots) == 0)) &&
         (!w.discarded || (!w.provision && !w.retired && w.promotion == null)) &&
+        (!w.retired_removed || w.retired) &&
         (!w.detach_state || w.maintenance) &&
         (!w.quarantine_missing || w.recover_missing) &&
         (!w.maintenance || can(regex("^[1-9][0-9]{0,19}$", w.drained_instance_id))) &&
@@ -80,7 +82,7 @@ locals {
   capacity_workers = { for id, w in local.staged_workers : id => w if !w.retired && !w.discarded }
   active_workers   = { for id, w in local.staged_workers : id => w if w.provision }
   established      = { for id, w in local.active_workers : id => w if !w.initial_boot }
-  present_workers  = { for id, w in local.active_workers : id => w if !w.quarantine_missing }
+  present_workers  = { for id, w in local.active_workers : id => w if !w.quarantine_missing && !w.retired_removed }
   live_workers     = { for id, w in local.established : id => w if !w.retired && !w.maintenance && !w.recover_missing }
   boot_disk_ids    = { for id, w in local.active_workers : id => w.boot_generation == null ? google_compute_disk.boot[id].disk_id : google_compute_disk.additional["${id}/${w.boot_generation}"].disk_id }
   attached_workers = { for id, w in local.established : id => w if !w.retired && !w.recover_missing && !w.detach_state }
@@ -153,14 +155,14 @@ resource "terraform_data" "established" {
 }
 
 data "google_compute_instance" "stopping" {
-  for_each = { for id, w in local.established : id => w if !w.recover_missing }
+  for_each = { for id, w in local.established : id => w if !w.recover_missing && !w.retired_removed }
   project  = local.project_id
   name     = "openshell-test-${each.key}"
   zone     = each.value.zone
   lifecycle {
     postcondition {
       condition = try(
-        (!each.value.detach_state || (length(self.attached_disk) == 0 && self.current_status == "TERMINATED" && !self.deletion_protection && try(self.metadata["octogee-maintenance"], "") == "true")) &&
+        (!each.value.detach_state || length(self.attached_disk) == 0) &&
         (!each.value.retired || (self.current_status == "TERMINATED" && length(self.attached_disk) == 0 &&
           try(self.metadata["octogee-route"], "") == "withdrawn" && try(self.metadata["octogee-maintenance"], "") == "true" &&
         (!self.deletion_protection || try(self.metadata["octogee-retired"], "") == "true"))) &&
@@ -182,6 +184,12 @@ data "google_compute_instance" "stopping" {
 
 # Retirement is monotonic. Reverting to an older tfvars file would destroy
 # the marker and must fail before IAM, firewall or power state can change.
+resource "terraform_data" "removed" {
+  for_each = { for id, w in local.active_workers : id => w if w.retired_removed }
+  input    = each.key
+  lifecycle { prevent_destroy = true }
+}
+
 resource "terraform_data" "retirement" {
   for_each   = { for id, w in local.active_workers : id => w if w.retired }
   depends_on = [data.google_compute_instance.stopping]
@@ -559,41 +567,22 @@ data "google_compute_instance" "isolated" {
   depends_on = [google_compute_instance.worker]
   lifecycle {
     postcondition {
-      condition     = self.current_status == "TERMINATED" && self.instance_id == each.value.drained_instance_id
-      error_message = "Verify the isolated instance is stopped before attachment."
+      condition = try(self.current_status == "TERMINATED" && self.instance_id == each.value.drained_instance_id &&
+        one(self.attached_disk).device_name == "openshell-state" && one(self.attached_disk).mode == "READ_WRITE" &&
+      endswith(one(self.attached_disk).source, "/disks/openshell-test-${each.key}-state"), false)
+      error_message = "Verify independent offline attachment while the isolated instance is stopped."
     }
   }
 }
 
-resource "google_compute_attached_disk" "state" {
-  for_each    = local.attached_workers
-  project     = local.project_id
-  zone        = each.value.zone
-  instance    = google_compute_instance.worker[each.key].self_link
-  disk        = google_compute_disk.state[each.key].self_link
-  device_name = "openshell-state"
-  mode        = "READ_WRITE"
-  # A saved Terraform plan cannot hold a GCE shutdown interlock. Never
-  # issue detach through the provider, even on a replacement. Require
-  # independent offline detachment and refresh before dropping this row.
-  deletion_policy = "PREVENT"
-  depends_on      = [data.google_compute_instance.isolated, data.google_compute_disk.boot_attached, terraform_data.established]
-  lifecycle {
-    replace_triggered_by = [google_compute_instance.worker[each.key].instance_id]
-    precondition {
-      condition     = !each.value.maintenance || google_compute_instance.worker[each.key].desired_status == "TERMINATED"
-      error_message = "Never attach new state to a running worker."
-    }
-  }
-}
-
-# Refresh after attachment even when a saved plan observed the original disk.
+# No provider action can attach or detach writable state, including
+# after a concurrent restart between planning and applying.
 data "google_compute_disk" "attached" {
   for_each   = local.attached_workers
   project    = local.project_id
   zone       = each.value.zone
   name       = "openshell-test-${each.key}-state"
-  depends_on = [google_compute_attached_disk.state]
+  depends_on = [data.google_compute_instance.isolated, data.google_compute_disk.boot_attached, terraform_data.established]
   lifecycle {
     postcondition {
       condition = try(tostring(self.disk_id) == each.value.state_disk_id && length(self.users) == 1 &&
@@ -611,11 +600,26 @@ data "google_service_account" "quarantined" {
   account_id = "os-test-${each.key}"
 }
 
+# Query effective worker targets and outstanding grants independently
+# of the intended graph, including on a retry with a recorded attempt.
+data "external" "revocations" {
+  for_each = data.google_service_account.quarantined
+  program  = ["python3", "-I", "${path.module}/recovery.py"]
+  query    = { project = local.project_id, worker = each.key, zone = local.active_workers[each.key].zone, generation = tostring(local.active_workers[each.key].bootstrap_version) }
+  lifecycle {
+    postcondition {
+      condition     = try(self.result.isolated == "true", false)
+      error_message = "Recovery requires both firewall denies and no remaining worker grants or allowances."
+    }
+  }
+}
+
 # Remember only this recovery attempt. A retry after account enablement
 # must match the same generation. Leaving recovery or re-quarantining
 # removes the observation so it cannot authorize a later incident.
 resource "terraform_data" "recovery_attempt" {
-  for_each = data.google_service_account.quarantined
+  depends_on = [data.external.revocations]
+  for_each   = data.google_service_account.quarantined
   input = {
     disabled = each.value.disabled
     boot     = local.selected_boot[each.key]
@@ -679,7 +683,7 @@ resource "google_compute_instance" "worker" {
     octogee-bootstrap-version = local.bootstrap_paths[each.key]
   }
   lifecycle {
-    ignore_changes = [attached_disk] # Managed by google_compute_attached_disk.state.
+    ignore_changes = [attached_disk] # All state attachment changes are offline operations.
     # GCE deletion protection must first be withdrawn in a separate
     # drained maintenance apply. All durable resources remain protected.
     precondition {

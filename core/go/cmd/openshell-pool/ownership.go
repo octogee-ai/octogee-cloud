@@ -23,6 +23,8 @@ func ownSnapshots(tmp string) (*os.File, error) {
 	return dir, nil
 }
 
+var errOwnershipLost = errors.New("controller ownership heartbeat failed")
+
 // The session stays open through the last handler and queue cleanup.
 // A lost database session also stops admission. Durable placement
 // guards remain authoritative during an unplanned disconnect.
@@ -41,7 +43,7 @@ func ownController(init, parent context.Context, cfg *pgx.ConnConfig) (context.C
 		closeSession()
 		return nil, nil, errors.New("controller ownership unavailable")
 	}
-	ctx, stop := context.WithCancel(parent)
+	ctx, stop := context.WithCancelCause(parent)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -58,11 +60,11 @@ func ownController(init, parent context.Context, cfg *pgx.ConnConfig) (context.C
 				err := session.Ping(probe)
 				cancel()
 				if err != nil {
-					stop()
+					stop(errOwnershipLost)
 					return
 				}
 			}
 		}
 	}()
-	return ctx, func() { stop(); <-done; closeSession() }, nil
+	return ctx, func() { stop(nil); <-done; closeSession() }, nil
 }

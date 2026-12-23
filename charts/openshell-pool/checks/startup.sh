@@ -40,6 +40,8 @@ if psql -X -h "$PGHOST" -p "$PGPORT" -d openshell_pool_test -f terraform/openshe
   echo 'Bootstrap allowed cross-database PUBLIC access' >&2
   exit 1
 fi
+# The failed bootstrap must still leave PUBLIC disconnected.
+test "$(psql -XAt -d postgres -c "SELECT has_database_privilege('cloudsqladmin','openshell_pool_test','CONNECT')")" = f
 # Only this private fixture owns the maintenance database.
 psql -X -h "$PGHOST" -p "$PGPORT" -v ON_ERROR_STOP=1 -d postgres -c 'REVOKE CONNECT ON DATABASE postgres FROM PUBLIC'
 if psql -X -h "$PGHOST" -p "$PGPORT" -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql; then
@@ -51,6 +53,15 @@ if psql -h "$PGHOST" -p "$PGPORT" -X -d postgres -f terraform/openshell-test/boo
   echo 'Bootstrap accepted the wrong database' >&2
   exit 1
 fi
+# Hold a real client open until the nested attempt has returned.
+psql -X -v ON_ERROR_STOP=1 -d openshell_pool_test <<'SQL'
+\! psql -X -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql
+DO $$ BEGIN
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname='openshell_pool_app') THEN
+    RAISE EXCEPTION 'Enabled login with an existing session';
+  END IF;
+END $$;
+SQL
 psql -h "$PGHOST" -p "$PGPORT" -X -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql
 # The collector test owns a fresh schema and releases it before startup.
 (

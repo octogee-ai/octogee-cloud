@@ -1,0 +1,55 @@
+"""Read-only preflight for the managed grants of a quarantined TEST worker."""
+
+import json
+import subprocess
+import sys
+
+
+def isolated(request, read):
+    project, worker = request["project"], request["worker"]
+    account = f"os-test-{worker}@{project}.iam.gserviceaccount.com"
+    principal = "serviceAccount:" + account
+    prefix = f"openshell-test-{worker}"
+    network = f"/projects/{project}/global/networks/default"
+    required = {"INGRESS", "EGRESS"}
+    for rule in read("compute", "firewall-rules", "list"):
+        if not rule["network"].endswith(network) or rule.get("disabled"):
+            continue
+        targets = rule.get("targetServiceAccounts", [])
+        if targets and account not in targets:
+            continue
+        direction = rule["direction"]
+        if rule.get("allowed") and (account in targets or int(rule["priority"]) <= 1):
+            return False
+        ranges = "sourceRanges" if direction == "INGRESS" else "destinationRanges"
+        if (targets == [account] and int(rule["priority"]) == 1
+                and rule.get(ranges) == ["0.0.0.0/0"]
+                and rule["name"] == "openshell-test-worker-deny-" + direction.lower() + "-" + worker
+                and any(d["IPProtocol"] == "all" for d in rule.get("denied", []))):
+            required.discard(direction)
+    if required:
+        return False
+
+    def revoked(policy):
+        return all(principal not in binding["members"] for binding in policy.get("bindings", []))
+
+    if not revoked(read("compute", "disks", "get-iam-policy", prefix + "-state", "--zone=" + request["zone"])):
+        return False
+    # A failed rotation may have left access to an earlier generation.
+    base = prefix + "-bootstrap-g"
+    secrets = {row["name"].split("/")[-1] for row in read("secrets", "list")}
+    return base + request["generation"] in secrets and all(
+        revoked(read("secrets", "get-iam-policy", name)) for name in secrets if name.startswith(base)
+    )
+
+
+if __name__ == "__main__":
+    request = json.load(sys.stdin)
+
+    def read(*args):
+        return json.loads(subprocess.check_output(
+            ["gcloud", *args, "--project=" + request["project"], "--format=json", "--quiet"],
+            timeout=45, stdin=subprocess.DEVNULL,
+        ))
+
+    print(json.dumps({"isolated": "true" if isolated(request, read) else "false"}))

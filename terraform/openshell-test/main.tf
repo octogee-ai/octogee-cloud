@@ -5,6 +5,10 @@ terraform {
     prefix = "test-openshell-pool"
   }
   required_providers {
+    external = {
+      source  = "hashicorp/external"
+      version = "~> 2.3.5"
+    }
     google = {
       source  = "hashicorp/google"
       version = "~> 7.40.0"

@@ -54,7 +54,7 @@ run "private_worker" {
       vm.metadata["octogee-worker-mode"] == "workspace-only" &&
       vm.metadata["octogee-bootstrap-version"] == "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" &&
       vm.metadata["block-project-ssh-keys"] == "true" && !contains(keys(vm.metadata), "startup-script") &&
-      google_compute_attached_disk.state["alpha"].device_name == "openshell-state" &&
+      one(data.google_compute_instance.before_activation["alpha"].attached_disk).device_name == "openshell-state" &&
     !vm.boot_disk[0].auto_delete])
     error_message = "Worker must be private and shielded, with durable state and no embedded bootstrap script."
   }
@@ -411,5 +411,5 @@ run "no_live_attach" {
 
 override_data {
   target = data.google_compute_instance.isolated["alpha"]
-  values = { current_status = "TERMINATED", instance_id = "456789012345" }
+  values = { current_status = "TERMINATED", instance_id = "456789012345", attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
 }

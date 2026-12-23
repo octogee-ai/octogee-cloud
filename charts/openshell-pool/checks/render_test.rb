@@ -39,6 +39,14 @@ class PoolChart < Minitest::Test
     out.split(/^---$/).map { |doc| YAML.safe_load(doc, aliases: true) }.compact.to_h { |doc| [doc.fetch('kind'), doc] }
   end
 
+  def test_project_rollover_preserves_old_account
+    old = render.fetch('ServiceAccount')
+    other = render(fixture.merge('projectId' => 'second-test', 'image' => fixture['image'].sub('example-test','second-test')), upgrade: true)
+    assert_equal 'keep', old.dig('metadata','annotations','helm.sh/resource-policy')
+    refute_equal old.dig('metadata','name'), other.dig('ServiceAccount','metadata','name')
+    assert_equal other.dig('ServiceAccount','metadata','name'), other.dig('Deployment','spec','template','spec','serviceAccountName')
+  end
+
   def test_enabled_lint
     out, err, status = Open3.capture3('helm','lint','--strict',ROOT,'--namespace',NS,'--kube-version','1.36.6','-f','-',
       stdin_data: JSON.generate(fixture))
@@ -94,7 +102,7 @@ class PoolChart < Minitest::Test
     docs.each_value { |d| assert_equal NS, d.dig('metadata','namespace') }
     pod = docs.fetch('Deployment').dig('spec','template','spec')
     assert_equal "openshell-pool@#{fixture.fetch('projectId')}.iam.gserviceaccount.com", docs.fetch('ServiceAccount').dig('metadata','annotations','iam.gke.io/gcp-service-account')
-    assert_equal 'openshell-pool', pod.fetch('serviceAccountName')
+    assert_equal docs.fetch('ServiceAccount').dig('metadata','name'), pod.fetch('serviceAccountName')
     assert_equal false, pod.fetch('automountServiceAccountToken')
     assert_equal false, pod.fetch('hostPID')
     assert_equal false, pod.fetch('shareProcessNamespace')

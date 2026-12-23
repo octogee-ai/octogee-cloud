@@ -40,6 +40,7 @@ jobs:
       - name: Validate without a backend or cloud identity
         working-directory: terraform/openshell-test
         run: |
+          python3 -I test_recovery.py
           terraform fmt -check
           terraform init -input=false -backend=false -lockfile=readonly
           terraform validate

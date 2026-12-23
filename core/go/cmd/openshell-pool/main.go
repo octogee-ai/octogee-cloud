@@ -231,7 +231,8 @@ func runController(ctx context.Context, path, tmp string) error {
 		}
 		defer probe.Close()
 	}
-	initCtx, stopInit := context.WithTimeout(ctx, 20*time.Second)
+	deadline := time.Now().Add(20 * time.Second)
+	initCtx, stopInit := context.WithDeadline(ctx, deadline)
 	defer stopInit()
 	if cfg.Listen == podListen {
 		var release func()
@@ -240,6 +241,9 @@ func runController(ctx context.Context, path, tmp string) error {
 			return err
 		}
 		defer release()
+		stopInit()
+		initCtx, stopInit = context.WithDeadline(ctx, deadline)
+		defer stopInit()
 		opts.MaxConns--
 	}
 	db, err := pgxpool.NewWithConfig(initCtx, opts)
@@ -256,6 +260,9 @@ func runController(ctx context.Context, path, tmp string) error {
 		return err
 	}
 
+	if err := context.Cause(initCtx); err != nil {
+		return err
+	}
 	return serve(ctx, server, listener, svc.Run, 15*time.Second, probe, func(ctx context.Context) error {
 		if err := cfg.validatePodTLS(cert, time.Now()); err != nil {
 			return err
@@ -279,8 +286,18 @@ func trackHandlers(work context.Context, handlers *sync.RWMutex, next http.Handl
 	})
 }
 
-func serve(ctx context.Context, server *http.Server, listener net.Listener, runQueue func(context.Context), grace time.Duration, probe net.Listener, ping func(context.Context) error) error {
-	var err error
+func serve(ctx context.Context, server *http.Server, listener net.Listener, runQueue func(context.Context), grace time.Duration, probe net.Listener, ping func(context.Context) error) (err error) {
+	if ctx.Err() != nil {
+		if errors.Is(context.Cause(ctx), errOwnershipLost) {
+			return errOwnershipLost
+		}
+		return nil
+	}
+	defer func() {
+		if errors.Is(context.Cause(ctx), errOwnershipLost) {
+			err = errors.Join(err, errOwnershipLost)
+		}
+	}()
 	// The signal requests a drain. Propagating it to BaseContext would
 	// abort in-flight provider calls and database transactions immediately.
 	work, cancel := context.WithCancel(context.WithoutCancel(ctx))

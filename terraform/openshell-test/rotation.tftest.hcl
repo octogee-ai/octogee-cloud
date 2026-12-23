@@ -169,7 +169,7 @@ run "promote_replacement" {
         google_secret_manager_secret_iam_member.bootstrap[id].secret_id == "openshell-test-${id}-bootstrap-g${version}"
       ]) &&
       output.worker_state_disks.beta.disk_id == "654323" &&
-    google_compute_attached_disk.state["beta"].disk == google_compute_disk.state["beta"].self_link)
+    tostring(data.google_compute_disk.attached["beta"].disk_id) == tostring(google_compute_disk.state["beta"].disk_id))
     error_message = "Both qualified workers must be available for handoff."
   }
 }
@@ -267,6 +267,28 @@ override_data {
   values = { disk_id = "654320", source_image_id = "1234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"], labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
 }
 
+run "reserve_before_discard" {
+  state_key = "discard"
+  command   = apply
+  variables { workers = { alpha = var.workers.alpha, beta = var.candidate } }
+  assert {
+    condition     = length(local.capacity_workers) == 2 && output.worker_addresses.beta == "10.128.0.45" && output.worker_state_disks.beta.disk_id == "654323"
+    error_message = "Candidate must first reserve capacity and storage."
+  }
+}
+
+run "retired_missing_beside_live" {
+  state_key = "gone"
+  command   = apply
+  variables {
+    workers = { alpha = var.workers.alpha, beta = merge(var.candidate, { provision = true, retired = true, retired_removed = true, state_disk_id = "654323", expected_address = "10.128.0.45" }) }
+  }
+  assert {
+    condition     = contains(keys(terraform_data.retirement), "beta") && google_service_account.worker["beta"].disabled && !contains(keys(data.google_compute_instance.stopping), "beta") && !contains(keys(google_compute_instance.worker), "beta") && output.worker_state_disks.beta.disk_id == "654323" && output.helm_values.workers.alpha.address == "10.128.0.44"
+    error_message = "Removed retired VM must not block the live route."
+  }
+}
+
 run "discard_unprovisioned" {
   state_key = "discard"
   command   = apply
@@ -274,7 +296,7 @@ run "discard_unprovisioned" {
     workers = { alpha = var.workers.alpha, beta = merge(var.candidate, { discarded = true }) }
   }
   assert {
-    condition     = length(local.capacity_workers) == 1 && contains(keys(terraform_data.discarded), "beta") && !contains(keys(google_compute_instance.worker), "beta") && !contains(keys(data.google_compute_image.worker), "beta") && length(output.helm_values.workers) == 1 && output.helm_values.workers.alpha.address == "10.128.0.44"
+    condition     = length(local.capacity_workers) == 1 && output.worker_addresses.beta == run.reserve_before_discard.worker_addresses.beta && output.worker_state_disks.beta.disk_id == run.reserve_before_discard.worker_state_disks.beta.disk_id && contains(keys(terraform_data.discarded), "beta") && !contains(keys(google_compute_instance.worker), "beta") && !contains(keys(data.google_compute_image.worker), "beta") && length(output.helm_values.workers) == 1 && output.helm_values.workers.alpha.address == "10.128.0.44"
     error_message = "Unused candidates must release capacity without activating or disturbing the current route."
   }
 }
