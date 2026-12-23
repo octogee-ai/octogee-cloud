@@ -1,0 +1,29 @@
+name: CuttleCouncil events
+run-name: Recheck ${{ github.event.pull_request.head.sha }} ${{ github.event.before || github.event.pull_request.head.sha }}
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, edited, closed, converted_to_draft]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions: {}
+
+jobs:
+  signal:
+    if: github.event_name == 'pull_request_review' || github.event.action == 'closed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo "Refresh the receipt from GitHub review metadata"
+  tests:
+    if: github.event_name == 'pull_request' && github.event.action != 'closed'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/cuttlecouncil
+      - run: python3 -B -m unittest discover .github/cuttlecouncil
