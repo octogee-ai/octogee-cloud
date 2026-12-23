@@ -13,6 +13,8 @@ import (
 	"time"
 )
 
+var errReloadUnavailable = &OpenclawWireError{Code: "rpc-error", ServerCode: "UNAVAILABLE", Message: "secrets.reload failed"}
+
 type arrivalRPC struct {
 	GatewayRPCClient
 	refused   []string
@@ -109,7 +111,7 @@ func TestGatewayStaysReadyWhileAUserArrives(t *testing.T) {
 func TestGatewayWithoutUsersReloadsNothingForAnArrivingUser(t *testing.T) {
 	g := newArrivalGateway(t)
 	g.runtime.BeginSlugProvisioning("alice")
-	g.rpc.reloading = func(int) error { return errors.New("secrets.reload failed") }
+	g.rpc.reloading = func(int) error { return errReloadUnavailable }
 	g.sweep(t)
 	g.wantReady(t, true, "while the user arrives")
 	if g.rpc.reloads != 0 {
@@ -186,7 +188,7 @@ func TestSupersededSecretsReloadKeepsTheGatewayReady(t *testing.T) {
 						return nil
 					}
 					g.rpc.written, g.rpc.applied = "two", write.applied
-					return &OpenclawWireError{Code: "rpc-error", ServerCode: "UNAVAILABLE", Message: "secrets.reload failed"}
+					return errReloadUnavailable
 				}
 				ctx, stop := context.WithCancel(t.Context())
 				done := make(chan struct{})
@@ -216,7 +218,6 @@ func TestSupersededSecretsReloadKeepsTheGatewayReady(t *testing.T) {
 }
 
 func TestFailingSecretsReloadMakesTheGatewayUnready(t *testing.T) {
-	failure := &OpenclawWireError{Code: "rpc-error", ServerCode: "UNAVAILABLE", Message: "secrets.reload failed"}
 	synctest.Test(t, func(t *testing.T) {
 		g := newArrivalGateway(t)
 		g.users = []string{"bob"}
@@ -224,14 +225,24 @@ func TestFailingSecretsReloadMakesTheGatewayUnready(t *testing.T) {
 		g.sweep(t)
 		g.wantReady(t, true, "after the first reload")
 
-		g.rpc.reloading = func(int) error { return failure }
+		g.rpc.reloading = func(int) error { return errReloadUnavailable }
 		g.sweep(t)
 		g.wantReady(t, false, "when no configuration write explains the failure")
 		g.rpc.reloading = nil
 		g.sweep(t)
 		g.wantReady(t, true, "after it recovers")
 
-		g.rpc.reloading = func(int) error { g.rpc.written += "+"; g.rpc.applied = g.rpc.written; return failure }
+		g.rpc.reloading = func(int) error {
+			g.rpc.written, g.rpc.applied = "two", "two"
+			return &OpenclawWireError{Code: "connect-failed", Message: "connection lost"}
+		}
+		g.sweep(t)
+		g.wantReady(t, false, "when OpenClaw did not answer during a configuration write")
+		g.rpc.reloading = nil
+		g.sweep(t)
+		g.wantReady(t, true, "after it answers again")
+
+		g.rpc.reloading = func(int) error { g.rpc.written += "+"; g.rpc.applied = g.rpc.written; return errReloadUnavailable }
 		g.sweep(t)
 		time.Sleep(BrokerProfileSupersededLimit - time.Second)
 		g.sweep(t)
@@ -247,7 +258,7 @@ func TestFailingReloadWithoutAnAppliedRevisionMakesTheGatewayUnready(t *testing.
 	g.users = []string{"bob"}
 	g.sweep(t)
 	g.rpc.applied = ""
-	g.rpc.reloading = func(int) error { return errors.New("secrets.reload failed") }
+	g.rpc.reloading = func(int) error { return errReloadUnavailable }
 	g.sweep(t)
 	g.wantReady(t, false, "when OpenClaw reports no applied configuration")
 }
@@ -258,7 +269,7 @@ func TestStartingGatewayWaitsForASupersededReload(t *testing.T) {
 	g.rpc.reloading = func(int) error {
 		g.rpc.written += "+"
 		g.rpc.applied = g.rpc.written
-		return errors.New("secrets.reload failed")
+		return errReloadUnavailable
 	}
 	g.sweep(t)
 	g.wantReady(t, false, "before the first complete sweep")

@@ -514,7 +514,7 @@ func (s *BrokerProfileSweeper) run(ctx context.Context, isolated bool, whenReady
 	}
 }
 
-// OpenClaw answers every failed reload alike. A config write that is applied
+// OpenClaw answers every failed reload with the same UNAVAILABLE error. A config write that is applied
 // during the reload supersedes it, and then activates the new secrets itself.
 // OpenClaw reports the write as applied only after that.
 func (s *BrokerProfileSweeper) reloadSecrets(ctx context.Context) (superseded bool, err error) {
@@ -524,7 +524,11 @@ func (s *BrokerProfileSweeper) reloadSecrets(ctx context.Context) (superseded bo
 		return false, nil
 	}
 	if err == nil {
-		err = errors.New("secrets.reload failed")
+		return false, errors.New("secrets.reload failed")
+	}
+	var wire *OpenclawWireError
+	if !errors.As(err, &wire) || wire.Code != "rpc-error" || wire.ServerCode != "UNAVAILABLE" {
+		return false, err
 	}
 	after, afterErr := s.rpc.ConfigGet(ctx)
 	for _, cfg := range []ConfigGetResult{before, after} {
