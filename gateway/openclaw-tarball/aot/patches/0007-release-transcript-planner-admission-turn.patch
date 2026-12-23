@@ -1,5 +1,5 @@
 diff --git a/src/config/sessions/session-transcript-reconcile-pool.test.ts b/src/config/sessions/session-transcript-reconcile-pool.test.ts
-index 7d1b9b48478..db2b241c5b2 100644
+index 7d1b9b48478..e8296f44d71 100644
 --- a/src/config/sessions/session-transcript-reconcile-pool.test.ts
 +++ b/src/config/sessions/session-transcript-reconcile-pool.test.ts
 @@ -8,7 +8,9 @@ import { readGatewayLockProcessNamespace } from "../../infra/gateway-lock-payloa
@@ -12,7 +12,7 @@ index 7d1b9b48478..db2b241c5b2 100644
  import { drainGlobalSingletonLifecycleState } from "../../shared/global-singleton.js";
  import {
    closeOpenClawAgentDatabaseByPathAsync as closeDatabase,
-@@ -214,6 +216,168 @@ it("closes a queued admission without dispatching it after shutdown", async () =
+@@ -214,6 +216,171 @@ it("closes a queued admission without dispatching it after shutdown", async () =
    }
  });
  
@@ -82,6 +82,7 @@ index 7d1b9b48478..db2b241c5b2 100644
 +    await seed(options, "queued", "retained bytes");
 +    const { database } = await openDirtyDatabase(options);
 +    let second: Promise<unknown> | undefined;
++    let overlap: Promise<unknown> | undefined;
 +    observer.onTask = ({ input, port }) => {
 +      if (input.mode !== "disk" || second) {
 +        return;
@@ -94,10 +95,12 @@ index 7d1b9b48478..db2b241c5b2 100644
 +        port.postMessage = post;
 +        revokeAdmission(database.path);
 +        second = runInDetachedAsyncContext(() => reconcile(options));
-+        void vi.waitFor(() => expectPool({ pendingTasks: 2 })).finally(release);
++        overlap = vi.waitFor(() => expectPool({ pendingTasks: 2 })).finally(release);
++        void overlap.catch(() => {});
 +      };
 +    };
 +    await expectReconciled(options, 1);
++    await overlap;
 +    await second;
 +    expectFts(database, "seed", "retained bytes");
 +  } finally {
