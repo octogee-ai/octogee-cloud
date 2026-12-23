@@ -313,6 +313,44 @@ func TestSaveJoinsPastFilesThatAreNotInTheWay(t *testing.T) {
 			t.Fatalf("the project is incomplete: %q", got)
 		}
 	})
+	t.Run("a file in Git became a folder there", func(t *testing.T) {
+		c := newSharedCheckout(t, "repository", "tyra")
+		c.edit("data", "in Git")
+		c.git(c.checkout, "add", "data")
+		c.saved()
+		if err := os.Mkdir(filepath.Join(c.checkout, "notes"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		c.arrive("notes", "theirs")
+		c.git(c.elsewhere, "rm", "-q", "data")
+		c.arrive("data/a.txt", "theirs")
+		c.edit("mine.md", "mine")
+		c.saved()
+		if got := c.read("data/a.txt") + "|" + c.read("notes") + "|" + c.published("mine.md"); got != "theirs|theirs|mine" {
+			t.Fatalf("got %q", got)
+		}
+	})
+	// The remote names a commit there, and Git leaves the folder as it is.
+	for kind, slug := range map[string]string{"repository": "tora", "workspace": "torunn"} {
+		t.Run("a repository inside a "+kind, func(t *testing.T) {
+			c := newSharedCheckout(t, kind, slug)
+			nested := filepath.Join(c.checkout, "vendor", "x")
+			c.git(c.root, "init", "-q", nested)
+			c.edit("vendor/x/lib.txt", "first")
+			c.git(nested, "add", ".")
+			c.git(nested, "-c", "user.name=a", "-c", "user.email=a@example.invalid", "commit", "-qm", "lib")
+			c.git(c.checkout, "add", "vendor/x")
+			c.git(c.checkout, "commit", "-qm", "vendor")
+			c.git(c.checkout, "push", "-q", c.remote, c.branch)
+			c.arrive("other.txt", "theirs")
+			c.edit("vendor/x/lib.txt", "edited")
+			c.edit("mine.md", "mine")
+			c.saved()
+			if got := c.read("vendor/x/lib.txt") + "|" + c.read("other.txt") + "|" + c.published("mine.md"); got != "edited|theirs|mine" {
+				t.Fatalf("got %q", got)
+			}
+		})
+	}
 	t.Run("too many files arrive to list", func(t *testing.T) {
 		c := newSharedCheckout(t, "repository", "sanna")
 		c.arrive("other.txt", "theirs")
@@ -328,6 +366,64 @@ func TestSaveJoinsPastFilesThatAreNotInTheWay(t *testing.T) {
 			t.Fatalf("save: listed %v, %+v %+v", listed, res, gerr)
 		}
 	})
+}
+
+// Git makes room for a folder by removing a file of that name, and for a file
+// by removing the folder with every ignored file in it.
+func TestSaveKeepsALocalFileWhereAFolderArrivesAndTheReverse(t *testing.T) {
+	for name, tc := range map[string]struct {
+		kind, slug              string
+		arrives, local, blocker string
+		ownCommit, inGit        bool
+		reason                  string
+	}{
+		"a folder arrives":                          {kind: "repository", slug: "tuva", arrives: "data/a.txt", local: "data", blocker: "data", ownCommit: true, reason: joinBlockedMsg},
+		"a file arrives":                            {kind: "repository", slug: "thea", arrives: "data", local: "data/deep/x", blocker: "data/", ownCommit: true, reason: joinBlockedMsg},
+		"a file arrives for a folder in Git":        {kind: "repository", slug: "tiril", arrives: "data", local: "data/x.tmp", blocker: "data/x.tmp", ownCommit: true, inGit: true, reason: joinBlockedMsg},
+		"a folder arrives, merge by hand":           {kind: "project-checkpoint", slug: "tone", arrives: "data/a.txt", local: "data", blocker: "data", ownCommit: true, reason: mergeBlockedMsg},
+		"a file arrives, merge by hand":             {kind: "project-checkpoint", slug: "trine", arrives: "data", local: "data/deep/x", blocker: "data/", ownCommit: true, reason: mergeBlockedMsg},
+		"a folder arrives, nothing to combine with": {kind: "project-checkpoint", slug: "turid", arrives: "data/a.txt", local: "data", blocker: "data", reason: joinBlockedMsg},
+		"a file arrives, nothing to combine with":   {kind: "project-checkpoint", slug: "torill", arrives: "data", local: "data/deep/x", blocker: "data/", reason: joinBlockedMsg},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newSharedCheckout(t, tc.kind, tc.slug)
+			c.edit(".gitignore", "*.tmp")
+			if !tc.inGit {
+				c.edit(".gitignore", "data")
+			}
+			c.git(c.checkout, "add", ".gitignore")
+			if tc.inGit {
+				c.edit("data/kept.txt", "in Git")
+				c.git(c.checkout, "add", "data")
+			}
+			c.git(c.checkout, "commit", "-qam", "start")
+			c.saved()
+			if tc.inGit {
+				c.git(c.elsewhere, "pull", "-q", "--ff-only", "origin", c.branch)
+				c.git(c.elsewhere, "rm", "-rq", "data")
+			}
+			c.arrive(tc.arrives, "theirs")
+			c.edit(tc.local, "local")
+			if tc.ownCommit {
+				c.edit("mine.md", "mine")
+			}
+			c.notPushed(nil, tc.reason+": "+tc.blocker)
+			if got := c.read(tc.local); got != "local" {
+				t.Fatalf("the local file was replaced: %q", got)
+			}
+			if err := os.Rename(filepath.Join(c.checkout, tc.blocker), filepath.Join(c.root, "aside")); err != nil {
+				t.Fatal(err)
+			}
+			if tc.reason == mergeBlockedMsg {
+				c.notPushed(nil, fmt.Sprintf(mergeByHandMsg, "origin/"+c.branch))
+				c.git(c.checkout, "merge", "-q", "--no-edit", "refs/remotes/origin/"+c.branch)
+			}
+			c.saved()
+			if got := c.read(tc.arrives) + "|" + c.published(tc.arrives); got != "theirs|theirs" {
+				t.Fatalf("got %q", got)
+			}
+		})
+	}
 }
 
 // Joining works from the remote's files, so an unsaved local copy of one of
