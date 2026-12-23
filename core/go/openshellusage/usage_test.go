@@ -286,6 +286,22 @@ func TestJournalIdentitySurvivesRetryAndReboot(t *testing.T) {
 	}
 }
 
+func TestCollisionsPreserveSharedClockDispute(t *testing.T) {
+	rows := pair(1, 0, 1000, "a")
+	shifted := pair(3, 1100, 1500, "other")[0]
+	shifted.UnixMS++
+	rows = append(rows, shifted)
+	shifted.AttemptID = "another"
+	for _, input := range [][]usage.Event{rows, append(slices.Clone(rows), shifted)} {
+		for range 2 {
+			if r := report(t, input, window); r.SessionMS != 0 || r.Pending == 0 {
+				t.Fatal("revived disputed session", r)
+			}
+			slices.Reverse(input)
+		}
+	}
+}
+
 func TestConflictingTimestampDoesNotInvalidateUnrelatedPair(t *testing.T) {
 	rows := slices.Concat(pair(1, 0, 50, "bad"), pair(3, 100, 150, "good"))
 	conflicting := rows[1]

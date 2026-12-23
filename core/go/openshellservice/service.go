@@ -61,12 +61,9 @@ CREATE TABLE IF NOT EXISTS openshell_test.placements (
 );
 -- A deferred expiry rejection can lose its COMMIT response. Keep the
 -- prior lease closed to retries until success, fencing or expiration.
-DO $upgrade$
-BEGIN
- IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='openshell_test.placements'::regclass AND attname='renewing' AND NOT attisdropped) THEN
-  ALTER TABLE openshell_test.placements ADD COLUMN IF NOT EXISTS renewing boolean NOT NULL DEFAULT false;
- END IF;
-END $upgrade$;
+CREATE TABLE IF NOT EXISTS openshell_test.lease_intents (
+ placement text PRIMARY KEY REFERENCES openshell_test.placements(id), token uuid NOT NULL
+);
 -- A transaction-scoped lock disappears on database disconnect, even
 -- while a provider is still running. Commit this guard independently.
 CREATE TABLE IF NOT EXISTS openshell_test.provider_writes (
@@ -76,7 +73,6 @@ CREATE TABLE IF NOT EXISTS openshell_test.provider_writes (
 CREATE TABLE IF NOT EXISTS openshell_test.provider_identity (
  placement text PRIMARY KEY REFERENCES openshell_test.placements(id), workspace_id text NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS os_one_create ON openshell_test.provider_writes(realm) WHERE creating;
 -- Client cancellation cannot retract a COMMIT already sent. Recheck
 -- the previous lease when the server processes a confirmation or renewal.
 CREATE OR REPLACE FUNCTION openshell_test.check_prior_lease() RETURNS trigger
@@ -103,6 +99,8 @@ CREATE INDEX IF NOT EXISTS os_pending ON openshell_test.placements(retry_after,i
  WHERE body->>'phase' IN ('reserved','fenced') AND removed_at IS NULL;
 CREATE INDEX IF NOT EXISTS os_leased ON openshell_test.placements ((body->>'phase'))
  WHERE body->>'phase' IN ('reserved','active');
+-- Match fenced removal's placement-before-guard write order.
+CREATE UNIQUE INDEX IF NOT EXISTS os_one_create ON openshell_test.provider_writes(realm) WHERE creating;
 `
 
 var dnsLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -280,7 +278,8 @@ type clockRejection struct{ error }
 
 type lifecycleTransaction struct {
 	pgx.Tx
-	commitCtx context.Context
+	commitCtx       context.Context
+	commitAttempted bool
 }
 
 func (s *Service) lifecycleTx(ctx context.Context, fn func(*lifecycleTransaction) error) error {
@@ -293,7 +292,7 @@ func (s *Service) lifecycleTx(ctx context.Context, fn func(*lifecycleTransaction
 		defer cancel()
 		_ = raw.Rollback(rollback)
 	}()
-	tx := &lifecycleTransaction{raw, ctx}
+	tx := &lifecycleTransaction{Tx: raw, commitCtx: ctx}
 	err = fn(tx)
 	var rejection error
 	if observed, ok := err.(clockRejection); ok {
@@ -304,6 +303,7 @@ func (s *Service) lifecycleTx(ctx context.Context, fn func(*lifecycleTransaction
 	if err := tx.commitCtx.Err(); err != nil {
 		return err
 	}
+	tx.commitAttempted = true
 	if err := raw.Commit(tx.commitCtx); err != nil {
 		var dbErr *pgconn.PgError
 		if errors.As(err, &dbErr) && dbErr.Code == "OS001" {

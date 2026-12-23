@@ -621,6 +621,17 @@ func TestUsageSameMillisecondFenceDisputedReplay(t *testing.T) {
 			t.Fatal("expected dispute", err)
 		}
 	}
+	assertStored := func(events ...usage.Event) {
+		t.Helper()
+		for _, e := range events {
+			var count int
+			requireOK(t, s.db.QueryRow(ctx, "SELECT count(*) FROM openshell_test.usage_disputes WHERE body=$1::jsonb AND NOT excluded", e).Scan(&count))
+			if count != 1 {
+				t.Fatalf("got %d copies of %v", count, e)
+			}
+		}
+	}
+	assertStored(additional)
 	fence := time.UnixMilli(primary.UnixMS).UTC().Add(900 * time.Microsecond)
 	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{fencedAt}',to_jsonb($1::timestamptz))`, fence); err != nil {
 		t.Fatal(err)
@@ -630,11 +641,13 @@ func TestUsageSameMillisecondFenceDisputedReplay(t *testing.T) {
 			t.Errorf("replay %s: %v", e.AttemptID, err)
 		}
 	}
+	assertStored(additional)
 	changed := additional
 	changed.SessionID = "changed"
 	if err := s.Collect(ctx, "node", []usage.Event{initial, changed}); !errors.Is(err, pool.ErrConflict) {
 		t.Fatal("lost sequence conflict", err)
 	}
+	assertStored(additional, changed)
 }
 
 func TestReportBudgetCountsDistinctFacts(t *testing.T) {
@@ -700,7 +713,7 @@ func TestLegacyConflictWhileCollecting(t *testing.T) {
 }
 
 func TestUsageGapFillsBeforeConcurrentNewerBatch(t *testing.T) {
-	s, _, events := journal(t)
+	s, q, events := journal(t)
 	ctx := t.Context()
 	requireOK(t, s.Collect(ctx, "node", events[1:]))
 	newer := events[1]
@@ -728,6 +741,11 @@ func TestUsageGapFillsBeforeConcurrentNewerBatch(t *testing.T) {
 	var rows int
 	if err := s.db.QueryRow(ctx, "SELECT count(*) FROM openshell_test.usage_events WHERE worker='node'").Scan(&rows); err != nil || rows != 3 {
 		t.Fatal(rows, err)
+	}
+	var recorded, highest int
+	requireOK(t, s.db.QueryRow(ctx, "SELECT recorded,highest FROM openshell_test.usage_sources WHERE worker='node' AND boot='boot'").Scan(&recorded, &highest))
+	if r, err := s.Report(ctx, q); err != nil || recorded != 3 || highest != 3 || r.SessionMS != 1250 {
+		t.Fatal(recorded, highest, r, err)
 	}
 }
 

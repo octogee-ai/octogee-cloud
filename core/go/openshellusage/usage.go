@@ -158,22 +158,22 @@ func pairBoot(boot []*Event, q Query) (map[attempt]evidence, bool, error) {
 		if !collision {
 			deliveries = deliveries[:1]
 		}
-		for _, e := range deliveries {
+		// Even disputed payloads may agree about the source clock.
+		// Keep a shared anchor and the earliest possible monotonic sample.
+		// A disagreement must not select a winner by delivery order.
+		var sharedAnchor, earliest, latest int64
+		agree := true
+		for i, e := range deliveries {
 			if err := Validate(*e); err != nil {
 				return nil, false, err
 			}
-			// A collided sequence has no authoritative timestamp. Let
-			// neither payload affect ordering of independent attempts.
-			if !collision {
-				if !anchored {
-					anchor = e.UnixMS - e.MonotonicMS
-					anchored = true
-				}
-				if anchor != e.UnixMS-e.MonotonicMS || e.MonotonicMS < previous {
-					clockConflict = true
-				}
-				previous = e.MonotonicMS
+			if i == 0 {
+				sharedAnchor = e.UnixMS - e.MonotonicMS
+				earliest = e.MonotonicMS
 			}
+			agree = agree && sharedAnchor == e.UnixMS-e.MonotonicMS
+			earliest = min(earliest, e.MonotonicMS)
+			latest = max(latest, e.MonotonicMS)
 			if e.TenantID != q.TenantID || e.BuilderID != q.BuilderID {
 				continue
 			}
@@ -189,6 +189,16 @@ func pairBoot(boot []*Event, q Query) (map[attempt]evidence, bool, error) {
 			}
 			*endpoint = e
 			pairs[key] = p
+		}
+		if agree {
+			if !anchored {
+				anchor = sharedAnchor
+				anchored = true
+			}
+			if anchor != sharedAnchor || latest < previous {
+				clockConflict = true
+			}
+			previous = max(previous, earliest)
 		}
 	}
 	return pairs, clockConflict, nil

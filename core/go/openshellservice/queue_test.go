@@ -33,6 +33,20 @@ func queued(t *testing.T, fenced, reserved int) *Service {
 	return s
 }
 
+func TestConflictAfterGraceReturnsClaim(t *testing.T) {
+	s := queued(t, 0, 1)
+	claims, err := s.due(t.Context(), 1)
+	requireOK(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	s.rescheduleClaim(ctx, claims[0], time.Second)
+	var short bool
+	requireOK(t, s.db.QueryRow(t.Context(), "SELECT retry_after<=now()+interval '1 second' FROM openshell_test.placements WHERE id='p0'").Scan(&short))
+	if !short {
+		t.Fatal("unstarted work left on long backoff")
+	}
+}
+
 func TestQueueFairClaimsAndRetry(t *testing.T) {
 	s := queued(t, 32, 2)
 	ctx := t.Context()

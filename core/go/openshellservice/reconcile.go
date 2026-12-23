@@ -49,10 +49,44 @@ func (s *Service) guardWrite(ctx context.Context, id string) (string, bool, erro
 	return s.guardWriteUsing(ctx, id, s.withGuardLock)
 }
 
-func (s *Service) guardWriteUsing(ctx context.Context, id string, run func(context.Context, string, func(pgx.Tx) error) error) (string, bool, error) {
+func newToken() string {
 	var nonce [16]byte
 	rand.Read(nonce[:])
-	token := hex.EncodeToString(nonce[:])
+	return hex.EncodeToString(nonce[:])
+}
+
+type admissionTx func(context.Context, string, func(pgx.Tx) error) error
+
+func (s *Service) guardLease(ctx context.Context, c *pool.Command, run admissionTx) (string, error) {
+	token := newToken()
+	owned := false
+	err := run(ctx, token, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `INSERT INTO openshell_test.lease_intents(placement,token)
+ SELECT id,$6::text::uuid FROM openshell_test.placements
+ WHERE id=$1 AND body->>'phase'='active'
+ AND (body->>'expiresAt')::timestamptz=$2 AND body->>'workerId'=$3
+ AND body->>'realm'=$4 AND (body->>'epoch')::numeric=$5::numeric FOR UPDATE
+ ON CONFLICT DO NOTHING`, c.PlacementID, c.ExpiresAt, c.WorkerID, c.Realm, c.Epoch, token)
+		if err != nil {
+			return err
+		}
+		owned = tag.RowsAffected() == 1
+		if !owned {
+			return pool.ErrStale
+		}
+		return nil
+	})
+	if err != nil {
+		if owned {
+			err = errors.Join(err, s.releaseWrite(c.PlacementID, token))
+		}
+		return "", err
+	}
+	return token, nil
+}
+
+func (s *Service) guardWriteUsing(ctx context.Context, id string, run admissionTx) (string, bool, error) {
+	token := newToken()
 	var creating, owned bool
 	if err := ctx.Err(); err != nil {
 		return "", false, err
@@ -66,6 +100,15 @@ func (s *Service) guardWriteUsing(ctx context.Context, id string, run func(conte
  ON CONFLICT DO NOTHING RETURNING creating`, id, token).Scan(&creating)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
+		}
+		if err == nil && creating {
+			tag, e := tx.Exec(admission, "INSERT INTO openshell_test.lease_intents VALUES($1,$2::text::uuid) ON CONFLICT DO NOTHING", id, token)
+			if e != nil {
+				return e
+			}
+			if tag.RowsAffected() != 1 {
+				return pool.ErrStale
+			}
 		}
 		owned = err == nil
 		return err
@@ -94,7 +137,15 @@ func (s *Service) withGuardLock(ctx context.Context, token string, fn func(pgx.T
 	})
 }
 
-type completedWrite struct{ id, workspace string }
+type completedWrite struct {
+	id, workspace string
+	uncertain     bool
+}
+
+func releaseIntent(ctx context.Context, tx pgx.Tx, id, token string) error {
+	_, err := tx.Exec(ctx, "DELETE FROM openshell_test.lease_intents WHERE placement=$1 AND token=$2::text::uuid", id, token)
+	return err
+}
 
 func (s *Service) releaseWrite(id, token string) error {
 	return s.completeWrite(token, completedWrite{id: id})
@@ -121,6 +172,11 @@ func releaseToken(ctx context.Context, tx pgx.Tx, write completedWrite, token st
 		if _, err := tx.Exec(ctx, `INSERT INTO openshell_test.provider_identity(placement,workspace_id)
     SELECT placement,$3 FROM openshell_test.provider_writes WHERE placement=$1 AND token=$2::text::uuid
     ON CONFLICT (placement) DO NOTHING`, write.id, token, write.workspace); err != nil {
+			return err
+		}
+	}
+	if !write.uncertain {
+		if err := releaseIntent(ctx, tx, write.id, token); err != nil {
 			return err
 		}
 	}
@@ -193,16 +249,9 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 	// If we lose the result, release and sweep still work, but no replica
 	// can renew the old lease even after a database clock rollback.
 	if renewal != nil {
-		tag, e := s.db.Exec(ctx, `UPDATE openshell_test.placements SET renewing=true
-  WHERE id=$1 AND NOT renewing AND body->>'phase'='active'
-  AND (body->>'expiresAt')::timestamptz=$2 AND body->>'workerId'=$3
-  AND body->>'realm'=$4 AND (body->>'epoch')::numeric=$5::numeric`,
-			id, renewal.ExpiresAt, renewal.WorkerID, renewal.Realm, renewal.Epoch)
-		if e != nil {
-			return pool.Result{}, false, e
-		}
-		if tag.RowsAffected() != 1 {
-			return pool.Result{}, false, pool.ErrStale
+		token, err = s.guardLease(ctx, renewal, s.withGuardLock)
+		if err != nil {
+			return pool.Result{}, false, err
 		}
 	}
 	var endLease context.CancelFunc
@@ -212,7 +261,8 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 		}
 	}()
 	write := completedWrite{id: id}
-	var started, released, renewalPrepared bool
+	var started, released bool
+	var leaseTx *lifecycleTransaction
 	var result pool.Result
 	// Every read after a lock wait needs a fresh snapshot, regardless of
 	// the session's default isolation level.
@@ -350,6 +400,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 				return err
 			}
 			result = r
+			leaseTx = tx
 			return lease.Err()
 		}
 		switch p.Phase {
@@ -365,7 +416,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			// Confirmation must never outlive its guard release, even if
 			// the controller exits as soon as PostgreSQL commits.
 			released = true
-			return releaseToken(lease, tx, completedWrite{id, uid}, token)
+			return releaseToken(lease, tx, completedWrite{id: id, workspace: uid}, token)
 		case "fenced":
 			if removed {
 				return nil
@@ -390,11 +441,8 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 				if err := finishLease(*renewal); err != nil {
 					return err
 				}
-				if _, err := tx.Exec(lease, "UPDATE openshell_test.placements SET renewing=false WHERE id=$1", id); err != nil {
-					return err
-				}
-				renewalPrepared = true
-				return nil
+				released = true
+				return releaseIntent(lease, tx, id, token)
 			}
 			// Take a fresh snapshot after a concurrent fence commits.
 			if _, err := tx.Exec(lease, "SELECT FROM openshell_test.control WHERE singleton FOR UPDATE"); err != nil {
@@ -415,14 +463,9 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 	})
 	// The CLI has returned and the transaction has ended. A cleanup error
 	// must be visible even when the provider also failed.
-	if renewal != nil && !renewalPrepared {
-		// No renewal could have committed. Permit another live grant check.
-		cleanup, cancel := context.WithTimeout(context.Background(), queueTimeout)
-		defer cancel()
-		if _, e := s.db.Exec(cleanup, "UPDATE openshell_test.placements SET renewing=false WHERE id=$1 AND renewing", id); e != nil {
-			err = errors.Join(err, e)
-		}
-	}
+	// Once COMMIT was sent, only its successful transaction can erase
+	// the intent. A lost rejection cannot reopen a lease after clock rollback.
+	write.uncertain = leaseTx != nil && leaseTx.commitAttempted
 	if token != "" && (!released || err != nil) {
 		if releaseErr := s.completeWrite(token, write); releaseErr != nil {
 			err = errors.Join(err, releaseErr)

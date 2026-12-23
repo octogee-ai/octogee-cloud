@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -455,6 +456,76 @@ func (p *pauseCommit) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx
 }
 func (*pauseCommit) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
+func TestStartupDuringRemoval(t *testing.T) {
+	s := queued(t, 1, 0)
+	ctx := t.Context()
+	token, _, err := s.guardWrite(ctx, "p0")
+	requireOK(t, err)
+	tx, err := s.db.Begin(ctx)
+	requireOK(t, err)
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, "UPDATE openshell_test.placements SET removed_at=clock_timestamp() WHERE id='p0'")
+	requireOK(t, err)
+	started := make(chan error, 1)
+	go func() { _, e := New(ctx, s.db, testRoutes()); started <- e }()
+	waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
+	requireOK(t, releaseToken(ctx, tx, completedWrite{id: "p0"}, token))
+	requireOK(t, tx.Commit(ctx))
+	requireOK(t, <-started)
+}
+
+func TestRenewalAdmissionReplyLost(t *testing.T) {
+	s := processService(t)
+	c := confirmedLease(t, s)
+	lost := errors.New("lost reply")
+	_, err := s.guardLease(t.Context(), &c, func(ctx context.Context, token string, fn func(pgx.Tx) error) error {
+		if err := s.withGuardLock(ctx, token, fn); err != nil {
+			return err
+		}
+		return lost
+	})
+	if !errors.Is(err, lost) {
+		t.Fatal(err)
+	}
+	s.mustCommand(t, t.Context(), c)
+}
+
+type cancelIntentDelete struct{ cancel context.CancelFunc }
+
+func (c cancelIntentDelete) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if strings.HasPrefix(d.SQL, "DELETE FROM openshell_test.lease_intents") {
+		return context.WithValue(ctx, cancelKey{}, true)
+	}
+	return ctx
+}
+
+type cancelKey struct{}
+
+func (c cancelIntentDelete) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryEndData) {
+	if ctx.Value(cancelKey{}) != nil && d.Err == nil {
+		c.cancel()
+	}
+}
+
+func TestCanceledBeforeRenewalCommit(t *testing.T) {
+	s := processService(t)
+	c := confirmedLease(t, s)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg := s.db.Config()
+	cfg.ConnConfig.Tracer = cancelIntentDelete{cancel}
+	db, err := pgxpool.NewWithConfig(ctx, cfg)
+	requireOK(t, err)
+	defer db.Close()
+	other, err := New(ctx, db, testRoutes())
+	requireOK(t, err)
+	other.routes = s.routes
+	if _, err := other.Command(ctx, c); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	s.mustCommand(t, t.Context(), c)
+}
+
 func TestGuardInsertCommitReplyLost(t *testing.T) {
 	s := queued(t, 0, 2)
 	ctx := t.Context()
@@ -514,7 +585,7 @@ func TestGuardAdmissionWaitsForConfirmation(t *testing.T) {
 	defer tx.Rollback(ctx)
 	_, err = transition(ctx, tx, pool.Command{Op: "confirm", WorkerID: "node", Realm: "realm", Epoch: 1, PlacementID: "p0", WorkspaceID: "uid"})
 	requireOK(t, err)
-	requireOK(t, releaseToken(ctx, tx, completedWrite{"p0", "uid"}, token))
+	requireOK(t, releaseToken(ctx, tx, completedWrite{id: "p0", workspace: "uid"}, token))
 	result := make(chan error, 1)
 	go func() {
 		next, _, err := s.guardWrite(ctx, "p0")
@@ -526,6 +597,25 @@ func TestGuardAdmissionWaitsForConfirmation(t *testing.T) {
 	waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
 	requireOK(t, tx.Commit(ctx))
 	requireOK(t, <-result)
+}
+
+func TestAmbiguousConfirmationCannotReviveReservation(t *testing.T) {
+	s := processService(t)
+	ctx := t.Context()
+	s.mustCommand(t, ctx, request(0))
+	s.mustExec(t, ctx, `CREATE OR REPLACE FUNCTION openshell_test.check_prior_lease() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN RAISE EXCEPTION 'lost commit outcome' USING ERRCODE='08007'; END $$`)
+	if s.Reconcile(ctx, "p0") == nil {
+		t.Fatal("accepted uncertain confirmation")
+	}
+	other, err := New(ctx, s.db, testRoutes())
+	requireOK(t, err)
+	other.routes = s.routes
+	if err := other.Reconcile(ctx, "p0"); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("revived reservation", err)
+	}
+	s.mustCommand(t, ctx, pool.Command{Op: "release", PlacementID: "p0", Epoch: 1, WorkerID: "node", Realm: "realm"})
+	requireOK(t, s.Reconcile(ctx, "p0"))
 }
 
 func TestAmbiguousRenewalCannotReviveRolledBackLease(t *testing.T) {
