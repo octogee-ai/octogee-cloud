@@ -857,10 +857,10 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 			return CommitResult{}, gerr
 		}
 	}
+	fromRemote := false
 	if len(reserved) > 0 {
 		args := append([]string{"reset", "-q", "HEAD", "--"}, reserved...)
 		_, _ = runner(ctx, dir, args, "", DefaultGitTimeout)
-		fromRemote := false
 		if merging && cp != "" {
 			fromRemote, gerr = containsCommit(ctx, runner, dir, "MERGE_HEAD", "refs/remotes/origin/"+cp)
 			if gerr != nil && !unreadableCommit(gerr) {
@@ -900,8 +900,9 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 		return CommitResult{}, gerr
 	}
 	// A merge resolved in favour of this side changes no file, but its commit
-	// still has to record that the other side is included.
-	if cachedOut == "" && !merging {
+	// still has to record that the other side is included. Another local branch
+	// may differ only in reserved files, which must not enter the history.
+	if cachedOut == "" && !(merging && (fromRemote || len(reserved) == 0)) {
 		return CommitResult{Empty: true}, nil
 	}
 
@@ -1180,7 +1181,7 @@ func refuseUnfinishedJoin(ctx context.Context, runner GitRunner, dir string, rep
 		return nil
 	}
 	target, paths, complete := strings.Cut(string(note), "\x00")
-	complete = complete && err == nil && strings.HasSuffix(paths, "\x00\x00") && fullCommitHashRe.MatchString(target)
+	complete = complete && err == nil && strings.HasSuffix(string(note), "\x00\x00") && fullCommitHashRe.MatchString(target)
 	if complete {
 		joined, gerr := containsCommit(ctx, runner, dir, target, "HEAD")
 		// A crash can lose or damage the target. HEAD never moved to it then, and
@@ -1242,7 +1243,7 @@ func joinRefusedUntouched(gerr *GitError) string {
 			}
 		}
 		return joinBlockedMsg + ": " + firstPaths(names)
-	case has("Not possible to fast-forward"), has("Unable to create") && has("index.lock"):
+	case has("Not possible to fast-forward"), has("Unable to create") && has("index.lock") && !has("/refs/"):
 		return changedDuringSaveMsg
 	case has("not concluded your merge"):
 		return openMergeMsg

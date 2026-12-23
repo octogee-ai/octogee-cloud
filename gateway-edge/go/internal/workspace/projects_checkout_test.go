@@ -262,7 +262,7 @@ func TestProjectSaveRespectsWorkInProgress(t *testing.T) {
 			f.write(filepath.Join(other, name), content)
 		}
 		f.git(other, "add", "-A", "-f")
-		f.git(other, "-c", "user.name=o", "-c", "user.email=o@example.invalid", "commit", "-qm", "arrived")
+		f.git(other, "-c", "user.name=o", "-c", "user.email=o@example.invalid", "commit", "-q", "--allow-empty", "-m", "arrived")
 		f.git(other, "push", "-q", "origin", branch)
 		return f, work, remote, func(runner GitRunner) (CommitAndPushResult, *GitError) {
 			return CommitAndPushWorkspace(t.Context(), runner, work, CommitAndPushOptions{Author: CommitAuthor{Name: "a", Email: "a@example.invalid"}, Message: "save", Repository: CheckoutRepository{Kind: "repository", ID: &id}})
@@ -310,28 +310,36 @@ func TestProjectSaveRespectsWorkInProgress(t *testing.T) {
 
 	// The save can end after Git moved to the newer commits but before it could
 	// clear its note.
-	t.Run("a finished join does not hold back later edits", func(t *testing.T) {
-		f, work, remote, save := setup(t, "ravi", map[string]string{"notes.md": "from elsewhere\n"})
-		merged := false
-		res, gerr := save(func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
-			if merged && args[0] == "merge-base" {
-				return "", &GitError{Code: ErrTimeout}
+	for _, tc := range []struct {
+		name, slug, edited string
+		arrived            map[string]string
+	}{
+		{"a finished join does not hold back later edits", "ravi", "notes.md", map[string]string{"notes.md": "from elsewhere\n"}},
+		{"neither does one that changed no file", "runa", "README.md", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, work, remote, save := setup(t, tc.slug, tc.arrived)
+			merged := false
+			res, gerr := save(func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
+				if merged && args[0] == "merge-base" {
+					return "", &GitError{Code: ErrTimeout}
+				}
+				out, gerr := DefaultGitRunner(ctx, cwd, args, stdin, timeout)
+				if args[0] == "merge" {
+					merged = true
+					f.write(filepath.Join(work, tc.edited), "edited here\n")
+					return "", &GitError{Code: ErrTimeout}
+				}
+				return out, gerr
+			})
+			if gerr == nil || gerr.Code != ErrTimeout {
+				t.Fatalf("a check that timed out must not blame the edit on the join: %+v %+v", res, gerr)
 			}
-			out, gerr := DefaultGitRunner(ctx, cwd, args, stdin, timeout)
-			if args[0] == "merge" {
-				merged = true
-				f.write(filepath.Join(work, "notes.md"), "edited here\n")
-				return "", &GitError{Code: ErrTimeout}
+			if res, gerr = save(nil); gerr != nil || !res.Pushed || f.git(remote, "show", branch+":"+tc.edited) != "edited here" {
+				t.Fatalf("the next save must work: %+v %+v", res, gerr)
 			}
-			return out, gerr
 		})
-		if gerr == nil || gerr.Code != ErrTimeout {
-			t.Fatalf("a check that timed out must not blame the edit on the join: %+v %+v", res, gerr)
-		}
-		if res, gerr = save(nil); gerr != nil || !res.Pushed || f.git(remote, "show", branch+":notes.md") != "edited here" {
-			t.Fatalf("the next save must work: %+v %+v", res, gerr)
-		}
-	})
+	}
 
 	for _, tc := range []struct {
 		note, slug string
@@ -400,6 +408,21 @@ func TestProjectSaveRespectsWorkInProgress(t *testing.T) {
 		f.write(filepath.Join(work, "README.md"), "edited again\n")
 		if res, gerr = save(nil); gerr != nil || !res.Pushed || f.git(remote, "show", branch+":notes.md") != "from elsewhere" {
 			t.Fatalf("saving must work again once the files are settled: %+v %+v", res, gerr)
+		}
+	})
+
+	// Git can fail to move a branch named index after it wrote the files.
+	t.Run("files are not saved when only the branch lock failed", func(t *testing.T) {
+		f, work, _, save := setup(t, "liv", map[string]string{"notes.md": "from elsewhere\n"})
+		res, gerr := save(func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
+			if args[0] == "merge" {
+				f.write(filepath.Join(work, "notes.md"), "from elsewhere\n")
+				return "", &GitError{Code: ErrGitFailed, Status: 128, Stderr: "fatal: Unable to create '/x/refs/heads/index.lock': File exists."}
+			}
+			return DefaultGitRunner(ctx, cwd, args, stdin, timeout)
+		})
+		if gerr == nil || gerr.Code != ErrUnfinishedMerge {
+			t.Fatalf("save: %+v %+v", res, gerr)
 		}
 	})
 
@@ -539,6 +562,16 @@ func TestProjectSaveKeepsReservedFilesOutOfAPrivateBranch(t *testing.T) {
 	}
 	if got := f.git(remote, "show", branch+":side.md") + f.git(remote, "show", branch+":.octogee/avatar.svg") + f.git(remote, "ls-tree", "-r", "--name-only", branch, "--", ".files"); got != "side<svg/>" {
 		t.Fatalf("a merged local branch replaced reserved files: %q", got)
+	}
+
+	saved := f.git(remote, "rev-parse", branch)
+	f.git(work, "switch", "-q", "-c", "reserved-only")
+	f.write(filepath.Join(work, ".octogee", "avatar.svg"), "<private/>\n")
+	f.git(work, "commit", "-qam", "reserved only")
+	f.git(work, "switch", "-q", branch)
+	f.git(work, "merge", "-q", "--no-ff", "--no-commit", "reserved-only")
+	if res, gerr := save(); res.Committed || f.git(remote, "rev-parse", branch) != saved {
+		t.Fatalf("a branch that differs only in reserved files was published: %+v %+v", res, gerr)
 	}
 }
 
