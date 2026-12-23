@@ -23,10 +23,12 @@ type identityRPC struct {
 	multiAgentMountRPC
 	registered map[string]string
 	failOn     string
+	requested  []string
 }
 
 func (r *identityRPC) AgentsCreate(ctx context.Context, params map[string]any) (string, error) {
 	id, _ := params["name"].(string)
+	r.requested = append(r.requested, id)
 	if asMap(asMap(r.cfg["agents"])["entries"])[id] != nil {
 		return "", &OpenclawWireError{Code: "rpc-error", Message: `agent "` + id + `" already exists`}
 	}
@@ -226,8 +228,8 @@ func TestMoveDoesNotRegisterAnAgentWithAnUnreadableIdentity(t *testing.T) {
 	if err := m.register(t); !errors.Is(err, os.ErrPermission) {
 		t.Errorf("registration = %v, want the read error", err)
 	}
-	if m.rpc.cfg != nil {
-		t.Errorf("registered %v without a copy of the identity", m.rpc.cfg)
+	if len(m.rpc.requested) != 0 {
+		t.Errorf("asked OpenClaw to create %v without a copy of the identity", m.rpc.requested)
 	}
 }
 
