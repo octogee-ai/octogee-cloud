@@ -471,6 +471,81 @@ func TestSmallResponsesWaitForHTTP2Credit(t *testing.T) {
 	}
 }
 
+type stalledFlush struct {
+	*httptest.ResponseRecorder
+	started, resume chan struct{}
+}
+
+func (w stalledFlush) Flush() {
+	close(w.started)
+	<-w.resume
+}
+
+// Record successful lifecycle dispatches without requiring live placements.
+type writerBackend struct{ backend }
+
+func (b *writerBackend) Command(_ context.Context, c pool.Command) (pool.Result, error) {
+	b.calls = append(b.calls, c.Op)
+	return pool.Result{}, nil
+}
+
+func TestIndependentResponseWriters(t *testing.T) {
+	b := new(writerBackend)
+	clients := []service.Principal{principal("controller"), principal("verifier")}
+	for _, p := range clients {
+		p.SHA256 = principal(p.Role + "-new").SHA256
+		clients = append(clients, p)
+	}
+	h, err := service.NewHandler(b, clients)
+	requireOK(t, err)
+	cases := []struct {
+		role, path, body string
+		limit            int
+	}{
+		{"controller", "inspect", `{"placementId":"p"}`, 3},
+		{"verifier", "inspect", `{"placementId":"p"}`, 2},
+		{"controller", "command", `{"op":"renew"}`, 4},
+		{"controller", "command", `{"op":"sweep"}`, 3},
+		{"verifier", "verify", `{"id":"proof"}`, 2},
+	}
+	// Keep every preceding set of writers stalled while admitting the next.
+	t.Run("stalled", func(t *testing.T) {
+		for _, tc := range cases {
+			for range tc.limit {
+				r := httptest.NewRequest("POST", "https://pool.test/v1/"+tc.path, strings.NewReader(tc.body))
+				r.Header.Set("Content-Type", "application/json")
+				r.TLS = clientState(tc.role)
+				w := stalledFlush{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}
+				done := make(chan struct{})
+				go func() { defer close(done); h.ServeHTTP(deadlineWriter{w}, r) }()
+				defer func() { close(w.resume); <-done }()
+				select {
+				case <-w.started:
+				case <-done:
+					t.Fatalf("%s %s returned before flush with %d", tc.role, tc.body, w.Code)
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s %s never started flush", tc.role, tc.body)
+				}
+			}
+			before := len(b.calls)
+			for _, pin := range []string{tc.role, tc.role + "-new"} {
+				w := post(h, pin, tc.path, tc.body)
+				if w.Code != 429 || w.Header().Get("Retry-After") != "1" || len(b.calls) != before {
+					t.Fatalf("%s %s over capacity status %d, dispatches %d", pin, tc.body, w.Code, len(b.calls)-before)
+				}
+			}
+		}
+		if w := post(h, "controller", "recheck", `{"placementId":"p","removalGeneration":0}`); w.Code != 204 {
+			t.Fatal("stalled writers blocked cleanup", w.Code)
+		}
+	})
+	for _, tc := range cases {
+		if w := post(h, tc.role, tc.path, tc.body); w.Code != 200 {
+			t.Fatalf("%s %s writer not released, status %d", tc.role, tc.body, w.Code)
+		}
+	}
+}
+
 func TestStalledReportReleasesTenantWriter(t *testing.T) {
 	for _, early := range []bool{false, true} {
 		t.Run(fmt.Sprintf("canceled=%t", early), func(t *testing.T) {

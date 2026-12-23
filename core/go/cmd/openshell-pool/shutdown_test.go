@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -47,9 +48,31 @@ func TestBoundedFinalCleanup(t *testing.T) {
 			requireOK(t, err)
 			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestBoundedFinalCleanup$")
 			cmd.Env = append(os.Environ(), "OPENSHELL_TEST_STUCK_CLEANUP="+mode)
-			out, err := cmd.CombinedOutput()
+			// Force stderr backpressure. Keep the read end open and
+			// never drain it until after the child exits.
+			reader, pipe, err := os.Pipe()
+			requireOK(t, err)
+			defer reader.Close()
+			defer pipe.Close()
+			fd := int(pipe.Fd())
+			requireOK(t, syscall.SetNonblock(fd, true))
+			block := make([]byte, 4096)
+			for {
+				_, err := syscall.Write(fd, block)
+				if errors.Is(err, syscall.EAGAIN) {
+					if len(block) == 1 {
+						break
+					}
+					block = block[:1]
+					continue
+				}
+				requireOK(t, err)
+			}
+			requireOK(t, syscall.SetNonblock(fd, false))
+			cmd.Stderr = pipe
+			out, err := cmd.Output()
 			var exited *exec.ExitError
-			if ctx.Err() != nil || !errors.As(err, &exited) || exited.ExitCode() != 1 || string(out) != "TEST shutdown timed out\n" {
+			if ctx.Err() != nil || !errors.As(err, &exited) || exited.ExitCode() != 124 {
 				t.Fatalf("stuck %s: %v %s", mode, err, out)
 			}
 		})

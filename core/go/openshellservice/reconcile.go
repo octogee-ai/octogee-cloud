@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -249,12 +250,25 @@ func releaseToken(ctx context.Context, tx pgx.Tx, write completedWrite, token st
 	return err
 }
 func (s *Service) retryReleases(ctx context.Context) {
+	// Give slow statements the same budget as the initial release. A
+	// second slot lets unrelated guards clear behind a blocked deletion.
+	ctx, cancel := context.WithTimeout(ctx, queueTimeout)
+	defer cancel()
+	slots := make(chan struct{}, 2)
+	var wg sync.WaitGroup
 	s.releases.Range(func(key, value any) bool {
-		attempt, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
-		_ = s.finishRelease(attempt, value.(completedWrite), key.(string))
-		cancel()
-		return ctx.Err() == nil
+		select {
+		case <-ctx.Done():
+			return false
+		case slots <- struct{}{}:
+			wg.Go(func() {
+				defer func() { <-slots }()
+				_ = s.finishRelease(ctx, value.(completedWrite), key.(string))
+			})
+			return ctx.Err() == nil
+		}
 	})
+	wg.Wait()
 }
 
 // stop prevents new work during queue shutdown. work gives provider calls
@@ -324,6 +338,25 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			return pool.Result{}, false, err
 		}
 	}
+	if token == "" {
+		// Another placement may own the realm's create guard. Without
+		// a durable intent we cannot safely observe lease expiry.
+		st, err := s.Inspect(ctx, id)
+		if err != nil {
+			return pool.Result{}, false, err
+		}
+		if r, ok := s.routes[st.Placement.WorkerID]; !ok || r.realm != st.Placement.Realm {
+			return pool.Result{}, false, pool.ErrStale
+		}
+		phase := st.Placement.Phase
+		if phase == "reserved" || phase == "fenced" && st.RemovedAt == nil {
+			return pool.Result{}, false, pool.ErrConflict
+		}
+		if claim == nil && (phase == "verified" || phase == "fenced" && st.RemovedAt != nil) {
+			return pool.Result{}, false, nil
+		}
+		return pool.Result{}, false, pool.ErrStale
+	}
 	var observedExpiry time.Time
 	var endLease context.CancelFunc
 	defer func() {
@@ -375,12 +408,12 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 				return pool.ErrStale
 			}
 			if err == nil && checking && p.Phase == "active" {
-				if token == "" || blocked || !observedExpiry.IsZero() && !p.ExpiresAt.Equal(observedExpiry) {
+				if blocked || !observedExpiry.IsZero() && !p.ExpiresAt.Equal(observedExpiry) {
 					return pool.ErrStale
 				}
 				observedExpiry = p.ExpiresAt
 			}
-			if err == nil && renewal == nil && (!checking && p.Phase == "active" || checking && token != "" && p.Phase != "active") {
+			if err == nil && renewal == nil && checking != (p.Phase == "active") {
 				return pool.ErrStale
 			}
 			if err == nil && (p.Phase == "reserved" || p.Phase == "active") {
@@ -403,7 +436,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			return pool.ErrStale
 		}
 		t := worker.Target{Realm: p.Realm, Workspace: p.WorkspaceName, Subject: p.GatewayID, PlacementID: id, WorkspaceID: p.WorkspaceID, Generation: p.Epoch}
-		if t.WorkspaceID == "" && token != "" {
+		if t.WorkspaceID == "" {
 			err := tx.QueryRow(ctx, "SELECT workspace_id FROM openshell_test.provider_identity WHERE placement=$1", id).Scan(&t.WorkspaceID)
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return err
@@ -433,7 +466,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			}
 		}
 		if p.Phase == "reserved" || (p.Phase == "fenced" && !removed) {
-			if token == "" || creating != (p.Phase == "reserved") {
+			if creating != (p.Phase == "reserved") {
 				return pool.ErrConflict
 			}
 		}
@@ -605,7 +638,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 	// Preserve expiry even when recording the clock floor failed, or the
 	// local monotonic lease ended while the database clock stood still.
 	write.uncertain = expired || (!leaseEnd.IsZero() && !time.Now().Before(leaseEnd)) || leaseTx != nil && leaseTx.uncertainCommit
-	if token != "" && (!released || err != nil) {
+	if !released || err != nil {
 		if releaseErr := s.completeWrite(token, write); releaseErr != nil {
 			err = errors.Join(err, releaseErr)
 		}

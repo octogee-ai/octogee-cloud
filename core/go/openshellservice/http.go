@@ -48,6 +48,9 @@ type handler struct {
 
 	controller, renewal, provider, cleanup chan struct{}
 	verification, report, collect          chan struct{}
+
+	controllerInspectWriters, verifierInspectWriters, verificationWriters chan struct{}
+	commandWriters, renewalWriters                                        chan struct{}
 }
 
 // ValidatePrincipals checks operator-provided roles and pins before starting
@@ -114,7 +117,7 @@ func NewHandler(api API, clients []Principal) (http.Handler, error) {
 	}
 	// Separate controller and verifier capacity from bounded provider work,
 	// event collection and memory-intensive reporting.
-	return &handler{
+	h := &handler{
 		api: api, clients: indexed, parse: parse, writing: writing, decodeReport: make(chan struct{}, 4), decodeCollect: make(chan struct{}, 4),
 		decodeCommand:  make(chan struct{}, 4),
 		decodeInspect:  make(chan struct{}, 2),
@@ -128,7 +131,16 @@ func NewHandler(api API, clients []Principal) (http.Handler, error) {
 		provider:       make(chan struct{}, 4),
 		collect:        make(chan struct{}, 2),
 		report:         make(chan struct{}, 1),
-	}, nil
+	}
+	// Controller and verifier writer limits match the corresponding
+	// operation capacity across pins. Slow inspections cannot occupy lifecycle or
+	// verification writers, and stalled renewals cannot block releases.
+	h.controllerInspectWriters = make(chan struct{}, cap(h.controller))
+	h.verifierInspectWriters = make(chan struct{}, cap(h.cleanup))
+	h.verificationWriters = make(chan struct{}, cap(h.verification))
+	h.commandWriters = make(chan struct{}, cap(h.controller))
+	h.renewalWriters = make(chan struct{}, cap(h.renewal))
+	return h, nil
 }
 
 // VerifiedChains describes the handshake. A persistent connection can
@@ -227,7 +239,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	lane := h.controller
-	var operation chan struct{}
+	var operation, writers chan struct{}
 	size := int64(16 << 10)
 	switch p.Role {
 	case "controller":
@@ -235,7 +247,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "/v1/command":
 			lane = h.decodeCommand
 		case "/v1/inspect":
-			lane, operation = h.decodeRead, h.controller
+			lane, operation, writers = h.decodeRead, h.controller, h.controllerInspectWriters
 		case "/v1/reconcile", "/v1/recheck":
 			lane, operation = h.decodeProvider, h.provider
 		default:
@@ -247,9 +259,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		lane, operation = h.decodeInspect, h.cleanup
+		lane, operation, writers = h.decodeInspect, h.cleanup, h.verifierInspectWriters
 		if r.URL.Path == "/v1/verify" {
-			lane, operation = h.decodeVerify, h.verification
+			lane, operation, writers = h.decodeVerify, h.verification, h.verificationWriters
 		}
 	case "worker":
 		if r.URL.Path != "/v1/collect" {
@@ -349,10 +361,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			rejectBody()
 			return
 		}
-		operation = h.controller
+		operation, writers = h.controller, h.commandWriters
 		switch c.Op {
 		case "renew":
-			operation = h.renewal
+			operation, writers = h.renewal, h.renewalWriters
 		case "configure", "register", "reserve", "release", "drain", "retire", "sweep":
 		default:
 			w.WriteHeader(http.StatusForbidden)
@@ -415,6 +427,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		dispatch = func() (any, error) { return nil, h.api.Collect(ctx, p.WorkerID, events) }
 	case "/v1/report":
+		writers = h.writing[p]
 		var q usage.Query
 		if !decode(&q) || q.BuilderID == "" || q.FromMS < 0 || q.ToMS <= q.FromMS {
 			rejectBody()
@@ -452,8 +465,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// Bound the number of buffered report responses across pin rotation.
-	if writers := h.writing[p]; writers != nil {
+	// Reserve space before dispatch so a busy writer never drops the
+	// result of a mutation. Hold it through the final flush.
+	if writers != nil {
 		select {
 		case writers <- struct{}{}:
 			defer func() { <-writers }()
@@ -512,7 +526,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}()
 		if _, err := w.Write(append(response, '\n')); err == nil {
 			// Even small JSON responses can block on HTTP/2 flow control.
-			// Keep the cancellation hook and any tenant slot until flushed.
+			// Keep the cancellation hook and writer slot until flushed.
 			if err := controller.Flush(); err != nil {
 				_ = controller.SetWriteDeadline(time.Now())
 			}

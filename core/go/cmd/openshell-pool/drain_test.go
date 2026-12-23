@@ -75,6 +75,32 @@ func TestShutdownDrainsInFlightHandler(t *testing.T) {
 	}
 }
 
+type stallCloseListener struct {
+	net.Listener
+	release <-chan struct{}
+	closing chan struct{}
+}
+type stallCloseConn struct {
+	net.Conn
+	owner stallCloseListener
+}
+
+func (l stallCloseListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return stallCloseConn{c, l}, nil
+}
+func (c stallCloseConn) Close() error {
+	select {
+	case c.owner.closing <- struct{}{}:
+	default:
+	}
+	<-c.owner.release
+	return c.Conn.Close()
+}
+
 func TestForcedShutdownWaitsForHandlerCleanup(t *testing.T) {
 	certs := httptest.NewTLSServer(nil)
 	defer certs.Close()
@@ -84,6 +110,16 @@ func TestForcedShutdownWaitsForHandlerCleanup(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
 	started := make(chan struct{})
+	unstall := make(chan struct{})
+	defer func() {
+		select {
+		case <-unstall:
+		default:
+			close(unstall)
+		}
+	}()
+	closing := make(chan struct{}, 1)
+	listener = stallCloseListener{listener, unstall, closing}
 	cleaning := make(chan struct{})
 	release := make(chan struct{})
 	server := &http.Server{TLSConfig: certs.TLS.Clone(), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -117,6 +153,13 @@ func TestForcedShutdownWaitsForHandlerCleanup(t *testing.T) {
 		close(release)
 		t.Fatal("handler did not receive cancellation")
 	}
+	select {
+	case <-closing:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("transport close was not exercised")
+	}
+	close(unstall)
 	select {
 	case <-done:
 		close(release)

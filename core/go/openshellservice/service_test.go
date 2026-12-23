@@ -109,7 +109,15 @@ func TestConcurrentReservationAndOfflineWorker(t *testing.T) {
 	if err := s.Reconcile(ctx, p.PlacementID); err == nil {
 		t.Fatal("offline worker confirmed")
 	}
-	cmd := pool.Command{Op: "release", PlacementID: p.PlacementID, WorkerID: p.WorkerID, Realm: p.Realm, Epoch: p.Epoch}
+	cmd := pool.Command{Op: "confirm", PlacementID: p.PlacementID, WorkerID: p.WorkerID, Realm: p.Realm, Epoch: p.Epoch, WorkspaceID: "injected"}
+	if _, err := s.Command(ctx, cmd); !errors.Is(err, pool.ErrInvalid) {
+		t.Fatal("controller can confirm without a worker", err)
+	}
+	st, err := s.Inspect(ctx, p.PlacementID)
+	if err != nil || st.Placement.Phase != "reserved" || st.Placement.WorkspaceID != "" {
+		t.Fatal("forbidden confirmation changed placement", st, err)
+	}
+	cmd.Op, cmd.WorkspaceID = "release", ""
 	s.mustCommand(t, ctx, cmd)
 	if err := s.Reconcile(ctx, p.PlacementID); err == nil {
 		t.Fatal("offline worker removed")
@@ -121,10 +129,9 @@ func TestConcurrentReservationAndOfflineWorker(t *testing.T) {
 	if _, err := s.Command(ctx, request(30)); !errors.Is(err, pool.ErrCapacity) {
 		t.Fatal("lost reservation on offline worker", err)
 	}
-	cmd.Op = "confirm"
-	cmd.WorkspaceID = "injected"
-	if _, err := s.Command(ctx, cmd); err == nil {
-		t.Fatal("controller can confirm without a worker")
+	cmd.Op, cmd.WorkspaceID = "confirm", "injected"
+	if _, err := s.Command(ctx, cmd); !errors.Is(err, pool.ErrInvalid) {
+		t.Fatal("controller confirmed after release", err)
 	}
 }
 
@@ -550,6 +557,52 @@ func TestGuardInsertCommitReplyLost(t *testing.T) {
 	requireOK(t, s.releaseWrite("p1", token))
 }
 
+func TestReservedRealmConflictDoesNotObserveExpiry(t *testing.T) {
+	s := queued(t, 0, 2)
+	ctx := t.Context()
+	s.routes["node"] = route{"realm", &heldCleanup{}}
+	st, err := s.Inspect(ctx, "p1")
+	requireOK(t, err)
+	ahead := shiftedClock(t, s, st.Placement.ExpiresAt.Add(time.Second))
+	token, _, err := s.guardWrite(ctx, "p0")
+	requireOK(t, err)
+	if err := ahead.Reconcile(ctx, "p1"); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("observed an unguarded expiry", err)
+	}
+	requireOK(t, s.releaseWrite("p0", token))
+	requireOK(t, s.Reconcile(ctx, "p1"))
+}
+
+func TestSlowReleaseRetryDoesNotBlockUnrelatedCleanup(t *testing.T) {
+	s := queued(t, 2, 1)
+	ctx := t.Context()
+	// Hold one removal while retrying a creation whose guard takes
+	// longer than the previous per-token retry deadline to delete.
+	s.mustExec(t, ctx, `CREATE FUNCTION openshell_test.delay_release() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN PERFORM pg_sleep(0.4); RETURN OLD; END $$;
+ CREATE TRIGGER delay_release BEFORE DELETE ON openshell_test.provider_writes FOR EACH ROW
+ WHEN (OLD.creating) EXECUTE FUNCTION openshell_test.delay_release()`)
+	for _, id := range []string{"p0", "p2"} {
+		token, _, err := s.guardWrite(ctx, id)
+		if err != nil || token == "" {
+			t.Fatal("guard", id, err)
+		}
+		s.releases.Store(token, completedWrite{id: id})
+	}
+	tx, err := s.db.Begin(ctx)
+	requireOK(t, err)
+	stop, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() { cancel(); _ = tx.Rollback(ctx); wg.Wait() }()
+	_, err = tx.Exec(ctx, "SELECT FROM openshell_test.provider_writes WHERE placement='p0' FOR UPDATE")
+	requireOK(t, err)
+	wg.Go(func() { s.retryReleases(stop) })
+	waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
+	waitQueueState(t, s, "SELECT NOT EXISTS(SELECT FROM openshell_test.provider_writes WHERE placement='p2')")
+	requireOK(t, tx.Commit(ctx))
+	wg.Wait()
+}
+
 func TestGuardCleanupRecoveredWithoutReleasingNewOwner(t *testing.T) {
 	s := queued(t, 0, 2)
 	ctx := t.Context()
@@ -894,8 +947,14 @@ func TestLeaseDeadlineIncludesControlWait(t *testing.T) {
 					t.Fatal("expected monotonic timeout", err)
 				}
 			case <-time.After(1500 * time.Millisecond):
-				requireOK(t, tx.Commit(ctx))
-				t.Fatalf("transition outlived the lease and returned %v", <-done)
+				cancel()
+				requireOK(t, tx.Rollback(t.Context()))
+				select {
+				case err := <-done:
+					t.Fatalf("transition outlived the lease and returned %v", err)
+				case <-time.After(queueTimeout + time.Second):
+					t.Fatal("transition did not stop after cancellation and control lock release")
+				}
 			}
 			requireOK(t, tx.Commit(ctx))
 			st, err := s.Inspect(ctx, p.PlacementID)
