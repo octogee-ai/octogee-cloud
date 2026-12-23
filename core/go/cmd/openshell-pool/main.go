@@ -1,6 +1,11 @@
 // Command openshell-pool serves TEST workspace control and usage only.
 // Supply one operator-owned JSON configuration path. No default environment,
 // implicit database, public listener or plaintext transport is provided.
+//
+// The Linux CLI launcher installs denyChildren before exec. It permits
+// threads only (see TestProviderCannotDetach), so the CLI processes are
+// direct children reaped by exec.Cmd.Wait. A separate wait(-1) loop
+// would race those waits.
 package main
 
 import (
@@ -137,10 +142,7 @@ func run(ctx context.Context, path string) error {
 	// Validate transport before initializing persistent state.
 	// The command is the private container's namespace init. Its exit
 	// tears down all workers, including after an unexpected CLI re-exec.
-	// The Linux CLI launcher installs denyChildren before exec. It permits
-	// threads only (see TestProviderCannotDetach), so every process here
-	// is a direct child reaped by exec.Cmd.Wait. A separate wait(-1) loop
-	// would race those waits. Local proofs use the library outside service mode.
+	// Local qualification uses the library with disposable fixtures only.
 	if runtime.GOOS != "linux" || os.Getpid() != 1 {
 		return errors.New("run the TEST controller as PID 1 in its own Linux container")
 	}
