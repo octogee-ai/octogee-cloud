@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -29,6 +30,8 @@ type controlRPC struct {
 	scheduler    []map[string]any
 	running      map[string]bool
 	onStatus     func()
+	stuck        string
+	hangs        bool
 }
 
 func (r *controlRPC) record(event string) {
@@ -64,8 +67,17 @@ func (r *controlRPC) ActiveSessions(_ context.Context, agentID string) ([]Gatewa
 	return []GatewaySessionSummary{{Key: "agent:" + agentID + ":mattermost:group:room", AgentID: agentID, HasActiveRun: true}}, nil
 }
 
-func (r *controlRPC) ChannelsStop(_ context.Context, channel, account string) error {
+func (r *controlRPC) ChannelsStop(ctx context.Context, channel, account string) error {
 	r.record("stop " + channel + ":" + account)
+	if account == r.stuck {
+		if r.hangs {
+			<-ctx.Done()
+		}
+		return errors.New("account did not stop")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r.setRunning(false, account)
 	return nil
 }
@@ -104,8 +116,8 @@ func (r *controlRPC) ChannelsStatus(context.Context) (any, error) {
 	r.record("status")
 	r.mu.Lock()
 	rows := []any{}
-	for account, running := range r.running {
-		rows = append(rows, map[string]any{"accountId": account, "running": running})
+	for _, account := range slices.Sorted(maps.Keys(r.running)) {
+		rows = append(rows, map[string]any{"accountId": account, "running": r.running[account]})
 	}
 	r.mu.Unlock()
 	if r.onStatus != nil {
