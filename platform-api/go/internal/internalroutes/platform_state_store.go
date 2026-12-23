@@ -189,9 +189,9 @@ func (a *FullPlatformStateAdapter) PutUserSecret(ctx context.Context, uid string
 	return a.changeSecret(ctx, uid, secret.SecretID, (*platformstate.UsersRepo).RefuseSetup, func(tx *platformstate.Store) error { return tx.Secrets.Put(ctx, uid, secret) })
 }
 
-// RecordAgentSetup writes the outcome of an agent setup into the project's
-// agent, together with the token that the setup issued. It refuses if another
-// setup has claimed the project, but keeps all other changes made meanwhile. A
+// RecordAgentSetup writes the claim or the outcome of an agent setup into the
+// project's agent, together with the token that the setup issued. It refuses if
+// setup is not the last one that claimed the project, but keeps all other changes made meanwhile. A
 // new owner gets only a failure, because the token belongs to the previous one.
 func (a *FullPlatformStateAdapter) RecordAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject, setup any, agent map[string]any, secret *platformstate.UserSecret) error {
 	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.agentSetup"}, func(tx *platformstate.Store) error {

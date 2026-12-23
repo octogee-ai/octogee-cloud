@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -250,25 +251,37 @@ var (
 )
 
 // failAgentSetup records the failure even if the caller has gone away. Products
-// offer to repeat only a setup that failed.
+// offer to repeat only a setup that failed. A move refuses to take an agent with
+// a token off its list, so one that ran before the setup then runs on.
 func (d PlatformStateAPIDeps) failAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject, setup any) {
 	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	failed := map[string]any{"status": "error", "lastError": "project_agent_failed", "updatedAt": d.millis()}
-	if err := d.Store.RecordAgentSetup(bounded, p, setup, failed, nil); err != nil && !errors.Is(err, errProjectChanged) {
+	err := d.Store.RecordAgentSetup(bounded, p, setup, failed, nil)
+	if errors.Is(err, platformstate.ErrUserMoving) && p.Agent["activationId"] != nil {
+		before := map[string]any{"status": p.Agent["status"], "lastError": p.Agent["lastError"], "activationId": p.Agent["activationId"], "updatedAt": d.millis()}
+		err = d.Store.RecordAgentSetup(bounded, p, setup, before, nil)
+	}
+	if err != nil && !errors.Is(err, errProjectChanged) {
 		slog.ErrorContext(ctx, "failed agent setup was not recorded", "workspaceSlug", p.WorkspaceSlug, "projectSlug", p.ProjectSlug, "error", err)
 	}
 }
 
 // refuseAgentSetup returns an error while a move holds the owner or if the
-// account is not active. It records a refused first setup as failed, because
-// products offer to repeat only those.
+// account is not active.
 func (d PlatformStateAPIDeps) refuseAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject) error {
 	err := d.Store.RefuseSetup(ctx, p.OwnerUID)
-	if agent := agentObject(p.Agent); err != nil && agent["status"] == "provisioning" && agent["activationId"] == nil {
-		d.failAgentSetup(ctx, p, agent["setupId"])
+	if err != nil {
+		d.failUnclaimedSetup(ctx, p)
 	}
 	return err
+}
+
+// failUnclaimedSetup records a first setup that never started as failed.
+func (d PlatformStateAPIDeps) failUnclaimedSetup(ctx context.Context, p *platformstate.WorkspaceProject) {
+	if p.Agent["status"] == "provisioning" && p.Agent["activationId"] == nil {
+		d.failAgentSetup(ctx, p, p.Agent["setupId"])
+	}
 }
 
 func (d PlatformStateAPIDeps) ProvisionProjectAgent(ctx context.Context, uid, slug, pid string) error {
@@ -281,28 +294,32 @@ func (d PlatformStateAPIDeps) ProvisionProjectAgent(ctx context.Context, uid, sl
 	}
 	agent := agentObject(p.Agent)
 	previous, setup := agent["setupId"], randomPlatformID("setup-")
-	agent["status"], agent["lastError"], agent["activationId"], agent["setupId"] = "provisioning", nil, nil, setup
-	if err := d.updateAgent(ctx, p, agent); err != nil {
-		return d.unlessOvertaken(ctx, p, previous, err)
+	agent["setupId"] = setup
+	claim := map[string]any{"status": "provisioning", "lastError": nil, "activationId": nil, "setupId": setup, "updatedAt": d.millis()}
+	if err := d.Store.RecordAgentSetup(ctx, p, previous, claim, nil); err != nil {
+		// The claim can be stored although its answer was lost.
+		d.failAgentSetup(ctx, p, setup)
+		d.failUnclaimedSetup(ctx, p)
+		return d.unlessOvertaken(ctx, p, err, previous, setup)
 	}
 	if err := d.prepareAgentChat(ctx, p, agent); err != nil {
 		d.failAgentSetup(ctx, p, setup)
-		return d.unlessOvertaken(ctx, p, setup, err)
+		return d.unlessOvertaken(ctx, p, err, setup)
 	}
 	return nil
 }
 
 // unlessOvertaken returns err, or the result so far of another setup that has
-// claimed the project since the setup last. One that still runs has not failed.
-func (d PlatformStateAPIDeps) unlessOvertaken(ctx context.Context, p *platformstate.WorkspaceProject, last any, err error) error {
-	if err == nil || errors.Is(err, platformstate.ErrAccountInactive) || errors.Is(err, platformstate.ErrUserMoving) {
+// claimed the project since the known ones. One that still runs has not failed.
+func (d PlatformStateAPIDeps) unlessOvertaken(ctx context.Context, p *platformstate.WorkspaceProject, err error, known ...any) error {
+	if errors.Is(err, platformstate.ErrAccountInactive) || errors.Is(err, platformstate.ErrUserMoving) {
 		return err
 	}
 	current, readErr := d.Store.GetWorkspaceProject(ctx, p.WorkspaceSlug, p.ProjectSlug)
-	if readErr == nil && current != nil && current.OwnerUID == p.OwnerUID && agentObject(current.Agent)["setupId"] != last && agentObject(current.Agent)["status"] != "error" {
-		return nil
+	if readErr != nil || current == nil || current.OwnerUID != p.OwnerUID || slices.Contains(known, current.Agent["setupId"]) || current.Agent["status"] == "error" {
+		return err
 	}
-	return err
+	return nil
 }
 
 func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platformstate.WorkspaceProject, agent map[string]any) (err error) {
@@ -379,7 +396,8 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platforms
 		}
 	}
 	now := d.millis()
-	outcome := map[string]any{"activationId": randomPlatformID("activation-"), "updatedAt": now}
+	// A refused repeat can have recorded this setup as failed while it ran.
+	outcome := map[string]any{"status": "provisioning", "lastError": nil, "activationId": randomPlatformID("activation-"), "updatedAt": now}
 	inUse := ""
 	var secret *platformstate.UserSecret
 	if works {
@@ -405,6 +423,9 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platforms
 	} else if err != nil {
 		return err
 	} else if inUse == "" {
+		if len(left) > 1 {
+			slog.WarnContext(ctx, "project agent has several chat tokens and the one in use is unknown, so none was revoked", "chatUserId", id, "tokens", len(left))
+		}
 		return nil
 	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)

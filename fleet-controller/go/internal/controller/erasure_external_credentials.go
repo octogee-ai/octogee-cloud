@@ -137,7 +137,10 @@ func (d *deploymentReconciler) revokeUserCredentials(ctx context.Context, job pl
 		chat, e := d.cleanupChat()
 		chatErr = e
 		if e == nil {
-			bots, _, e := d.projectBots(ctx, chat, c)
+			bots, doubt, e := d.projectBots(ctx, chat, c)
+			for id, name := range doubt {
+				slog.ErrorContext(ctx, "closing left a chat account that is not proven to belong to the closed account, and its tokens stay valid", "deletionId", job.DeletionID, "username", name, "chatUserId", id)
+			}
 			chatErr = errors.Join(e, chat.Erase(ctx, hosts.ChannelEraseSpec{UserIDs: bots}))
 		}
 	}
