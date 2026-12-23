@@ -53,10 +53,11 @@ func chatAdminOperations(mm *MattermostChatHost) map[string]func(context.Context
 			_, err := mm.IssueToken(ctx, "user-1", "agent")
 			return err
 		},
-		"revoke tokens": func(ctx context.Context) error {
-			_, err := mm.RevokeTokens(ctx, "user-1", "agent")
+		"list tokens": func(ctx context.Context) error {
+			_, err := mm.TokenIDs(ctx, "user-1", "agent")
 			return err
 		},
+		"revoke token": func(ctx context.Context) error { return mm.RevokeToken(ctx, "token-1") },
 	}
 }
 
@@ -217,22 +218,15 @@ func TestChatHostFindUserSeparatesAbsentFromRefused(t *testing.T) {
 	}
 }
 
-func TestChatHostRevokeTokensReportsEachRefusalAndKeepsGoing(t *testing.T) {
-	mm := chatHostAnswering(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet {
-			_, _ = io.WriteString(w, `[{"id":"token-1","description":"agent"},{"id":"token-2","description":"agent"},{"id":"token-3","description":"other"}]`)
-			return
-		}
-		body, _ := io.ReadAll(r.Body)
-		if strings.Contains(string(body), "token-1") {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		_, _ = io.WriteString(w, `{"status":"OK"}`)
-	})
-	revoked, err := mm.RevokeTokens(t.Context(), "user-1", "agent")
-	if err == nil || len(revoked) != 1 || revoked[0] != "token-2" {
-		t.Fatalf("RevokeTokens: revoked=%v err=%v", revoked, err)
+func TestTokenIDsListsOnlyTheDescription(t *testing.T) {
+	answer := `[{"id":"token-1","description":"agent"},{"id":"token-2","description":"other"},{"id":"token-3","description":"agent"}]`
+	mm := chatHostAnswering(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, answer) })
+	if ids, err := mm.TokenIDs(t.Context(), "user-1", "agent"); err != nil || strings.Join(ids, " ") != "token-1 token-3" {
+		t.Fatalf("listed %v, %v", ids, err)
+	}
+	answer = `{"tokens":[]}`
+	if ids, err := mm.TokenIDs(t.Context(), "user-1", "agent"); err == nil {
+		t.Fatalf("accepted an invalid list as %v", ids)
 	}
 }
 

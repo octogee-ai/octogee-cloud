@@ -568,7 +568,8 @@ func (c *MattermostChatHost) RevokeToken(ctx context.Context, tokenID string) er
 	return err
 }
 
-func (c *MattermostChatHost) RevokeTokens(ctx context.Context, userID, description string) ([]string, error) {
+// TokenIDs lists the live tokens of a user that have the description.
+func (c *MattermostChatHost) TokenIDs(ctx context.Context, userID, description string) ([]string, error) {
 	listed, err := c.strictJSON(ctx, http.MethodGet, "/users/"+url.PathEscape(userID)+"/tokens", nil)
 	if err != nil {
 		return nil, err
@@ -577,21 +578,14 @@ func (c *MattermostChatHost) RevokeTokens(ctx context.Context, userID, descripti
 	if !ok {
 		return nil, fmt.Errorf("mm list tokens returned an invalid token list")
 	}
-	var revoked []string
-	var failures []error
+	var ids []string
 	for _, item := range tokens {
 		t, _ := item.(map[string]any)
-		id, _ := t["id"].(string)
-		if t["description"] != description || id == "" {
-			continue
+		if id, _ := t["id"].(string); id != "" && t["description"] == description {
+			ids = append(ids, id)
 		}
-		if err := c.RevokeToken(ctx, id); err != nil {
-			failures = append(failures, err)
-			continue
-		}
-		revoked = append(revoked, id)
 	}
-	return revoked, errors.Join(failures...)
+	return ids, nil
 }
 
 func (c *MattermostChatHost) UserExists(ctx context.Context, userID string) (bool, error) {

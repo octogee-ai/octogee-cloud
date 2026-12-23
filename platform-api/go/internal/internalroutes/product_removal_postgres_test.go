@@ -345,7 +345,7 @@ type agentChat struct {
 	revokeFails, checkFails, joinRefused bool
 	accountRemoved                       bool
 	joins                                int
-	onCreate, onJoin, onIssue            func()
+	onCreate, onJoin, onList, onIssue    func()
 }
 
 func newAgentChat() *agentChat {
@@ -393,7 +393,7 @@ func (c *agentChat) reply(t *testing.T, r *http.Request) (int, string, func()) {
 		if err != nil {
 			t.Error(err)
 		}
-		return 200, string(raw), nil
+		return 200, string(raw), c.onList
 	case "POST /users/" + agentBot + "/tokens":
 		c.issued++
 		c.live[fmt.Sprintf("token-%d", c.issued)] = body["description"]
@@ -422,7 +422,11 @@ func (c *agentChat) reply(t *testing.T, r *http.Request) (int, string, func()) {
 }
 
 func agentSetup(t *testing.T, db *platformstate.Store, chat *agentChat) func() int {
-	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, ChatHost: chat.host(t)})
+	return agentSetupOn(t, &FullPlatformStateAdapter{Store: db}, chat)
+}
+
+func agentSetupOn(t *testing.T, store PlatformStateAPIStore, chat *agentChat) func() int {
+	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: store, ChatHost: chat.host(t)})
 	return func() int {
 		return productCall(h, "POST", "/workspaces/alice/projects/app/agent/sync", `{"actorUid":"u1","provision":true}`).Code
 	}
@@ -460,9 +464,6 @@ func TestPostgresNextAgentSetupRepairsTheToken(t *testing.T) {
 			}
 			chat.answer, chat.onIssue = working, nil
 			lifecycle("active")
-			if code := setup(); code == 200 || chat.issued != 1 {
-				t.Fatalf("a setup that could not revoke the left token returned %d and issued %d tokens", code, chat.issued)
-			}
 			chat.revokeFails = false
 			if code := setup(); code != 200 {
 				t.Fatalf("next setup returned %d", code)
@@ -516,44 +517,100 @@ func TestPostgresAgentSetupNeedsAnAccountOfItsOwn(t *testing.T) {
 	}
 }
 
-func TestPostgresOverlappingAgentSetupsKeepTheNewestToken(t *testing.T) {
-	db, chat := chatProjectStore(t), newAgentChat()
-	setup := agentSetup(t, db, chat)
-	joined, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	resume := sync.OnceFunc(func() { close(release) })
-	wait := func(c <-chan struct{}, problem string) {
-		select {
-		case <-c:
-		case <-time.After(10 * time.Second):
-			t.Error(problem)
-		}
+// claimHooks calls beforeClaim before a setup claims its project and afterClaim
+// before it reads the claimed project.
+type claimHooks struct {
+	*FullPlatformStateAdapter
+	beforeClaim, afterClaim func()
+}
+
+func (h *claimHooks) RefuseSetup(ctx context.Context, uid string) error {
+	err := h.FullPlatformStateAdapter.RefuseSetup(ctx, uid)
+	h.beforeClaim()
+	return err
+}
+
+func (h *claimHooks) PatchWorkspaceProject(ctx context.Context, slug, pid string, patch map[string]any, revision string) error {
+	err := h.FullPlatformStateAdapter.PatchWorkspaceProject(ctx, slug, pid, patch, revision)
+	h.afterClaim()
+	return err
+}
+
+func checkOneAgentToken(t *testing.T, db *platformstate.Store, chat *agentChat, older, newer int) {
+	t.Helper()
+	p, err := db.Workspaces.GetProject(t.Context(), "alice", "app")
+	mustSucceed(t)(err)
+	stored := strings.Replace(agentToken(t, db), "value", "token", 1)
+	if older != 200 || newer != 200 || chat.live[stored] == "" || len(chat.live) != 2 {
+		t.Errorf("the older setup returned %d and the newer one %d; stored %s, live %v", older, newer, stored, chat.live)
 	}
-	paused, issued, olderCode := false, false, 0
-	chat.onJoin = func() {
-		if !paused {
-			paused = true
-			close(joined)
-			wait(release, "the newer setup issued no token while the older one waited")
-		}
+	if p.Agent["status"] != "provisioning" || p.Agent["activationId"] == nil || p.Agent["lastError"] != nil {
+		t.Errorf("the setups left the agent %v", p.Agent)
 	}
-	go func() { defer close(done); olderCode = setup() }()
-	defer func() { resume(); <-done }()
-	wait(joined, "the older setup never joined")
-	chat.onIssue = func() {
-		if !issued {
-			issued = true
-			resume()
-			wait(done, "the older setup did not finish")
-		}
+}
+
+func TestPostgresNewerAgentSetupFinishesDuringAnOlderOne(t *testing.T) {
+	for _, step := range []string{"before the claim", "after the claim", "join", "list", "issue"} {
+		t.Run(step, func(t *testing.T) {
+			db, chat := chatProjectStore(t), newAgentChat()
+			newer, started := 0, false
+			var setup func() int
+			during := func(at string) func() {
+				return func() {
+					if at == step && !started {
+						started = true
+						newer = setup()
+					}
+				}
+			}
+			chat.onJoin, chat.onList, chat.onIssue = during("join"), during("list"), during("issue")
+			store := &claimHooks{&FullPlatformStateAdapter{Store: db}, during("before the claim"), during("after the claim")}
+			setup = agentSetupOn(t, store, chat)
+			older := setup()
+			checkOneAgentToken(t, db, chat, older, newer)
+		})
 	}
-	if code := setup(); code != 200 {
-		t.Fatalf("the newer setup returned %d", code)
-	}
-	if t.Failed() {
-		return
-	}
-	if olderCode == 200 || chat.issued != 1 || agentToken(t, db) != "value-1" || chat.live["token-1"] == "" {
-		t.Fatalf("the older setup returned %d; issued %d tokens, stored %s, live %v", olderCode, chat.issued, agentToken(t, db), chat.live)
+}
+
+func TestPostgresOlderAgentSetupFinishesDuringANewerOne(t *testing.T) {
+	for _, step := range []string{"before the claim", "after the claim", "join", "list", "issue"} {
+		t.Run(step, func(t *testing.T) {
+			db, chat := chatProjectStore(t), newAgentChat()
+			paused, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			resume := sync.OnceFunc(func() { close(release) })
+			wait := func(c <-chan struct{}, problem string) {
+				select {
+				case <-c:
+				case <-time.After(10 * time.Second):
+					t.Error(problem)
+				}
+			}
+			started, resumed, older := false, false, 0
+			during := func(at string) func() {
+				return func() {
+					switch {
+					case at == step && !started:
+						started = true
+						close(paused)
+						wait(release, "the newer setup issued no token while the older one waited")
+					case at == "issue" && started && !resumed:
+						resumed = true
+						resume()
+						wait(done, "the older setup did not finish")
+					}
+				}
+			}
+			chat.onJoin, chat.onList, chat.onIssue = during("join"), during("list"), during("issue")
+			setup := agentSetupOn(t, &claimHooks{&FullPlatformStateAdapter{Store: db}, during("before the claim"), during("after the claim")}, chat)
+			go func() { defer close(done); older = setup() }()
+			defer func() { resume(); <-done }()
+			wait(paused, "the older setup never reached its step")
+			newer := setup()
+			if t.Failed() {
+				return
+			}
+			checkOneAgentToken(t, db, chat, older, newer)
+		})
 	}
 }
 

@@ -42,6 +42,7 @@ type PlatformStateAPIStore interface {
 	PutUserAccount(ctx context.Context, acc platformstate.UserAccountRecord, create bool) error
 	GetUserSecret(ctx context.Context, uid, secretID string) (*platformstate.UserSecret, error)
 	PutUserSecret(ctx context.Context, uid string, secret platformstate.UserSecret) error
+	PutProjectAgentToken(ctx context.Context, p *platformstate.WorkspaceProject, secret platformstate.UserSecret) error
 	DeleteUserSecret(ctx context.Context, uid, secretID string) error
 	RefuseWhileMoving(ctx context.Context, uid string) error
 	RefuseSetup(ctx context.Context, uid string) error
@@ -184,6 +185,21 @@ func (a *FullPlatformStateAdapter) GetUserSecret(ctx context.Context, uid, secre
 
 func (a *FullPlatformStateAdapter) PutUserSecret(ctx context.Context, uid string, secret platformstate.UserSecret) error {
 	return a.changeSecret(ctx, uid, secret.SecretID, (*platformstate.UsersRepo).RefuseSetup, func(tx *platformstate.Store) error { return tx.Secrets.Put(ctx, uid, secret) })
+}
+
+// PutProjectAgentToken stores the token only while the project has the revision
+// of p, so that a setup never replaces the token of a newer one.
+func (a *FullPlatformStateAdapter) PutProjectAgentToken(ctx context.Context, p *platformstate.WorkspaceProject, secret platformstate.UserSecret) error {
+	return a.changeSecret(ctx, p.OwnerUID, secret.SecretID, (*platformstate.UsersRepo).RefuseSetup, func(tx *platformstate.Store) error {
+		current, err := tx.Workspaces.GetProject(ctx, p.WorkspaceSlug, p.ProjectSlug)
+		if err != nil {
+			return err
+		}
+		if current == nil || current.Revision != p.Revision {
+			return errProjectChanged
+		}
+		return tx.Secrets.Put(ctx, p.OwnerUID, secret)
+	})
 }
 
 func (a *FullPlatformStateAdapter) DeleteUserSecret(ctx context.Context, uid, secretID string) error {

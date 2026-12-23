@@ -96,6 +96,9 @@ func (m *mockPlatformStore) PutUserSecret(_ context.Context, uid string, s platf
 	m.secrets[uid+":"+s.SecretID] = &s
 	return nil
 }
+func (m *mockPlatformStore) PutProjectAgentToken(ctx context.Context, p *platformstate.WorkspaceProject, s platformstate.UserSecret) error {
+	return m.PutUserSecret(ctx, p.OwnerUID, s)
+}
 func (m *mockPlatformStore) DeleteUserSecret(_ context.Context, uid, sid string) error {
 	delete(m.secrets, uid+":"+sid)
 	return nil
