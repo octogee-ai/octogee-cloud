@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -199,6 +200,8 @@ func TestProjectSaveReportsTheRealFailure(t *testing.T) {
 	}{
 		{"private branch merge times out", "vera", "gh", "github_checkpoint_" + githubCheckpointFixtureID, "github_checkpoint_" + githubCheckpointFixtureID, checkpointBranch,
 			CheckoutRepository{Kind: "project-checkpoint"}, "from-github.md", "merge", "git timed out", &GitError{Code: ErrTimeout}},
+		{"history check times out", "lova", "gh", "github_checkpoint_" + githubCheckpointFixtureID, "github_checkpoint_" + githubCheckpointFixtureID, checkpointBranch,
+			CheckoutRepository{Kind: "project-checkpoint"}, "from-github.md", "merge-base", "git timed out", &GitError{Code: ErrTimeout}},
 		{"conflict, then the push is not signed in", "timo", "demo", "demo@71", "demo", "main",
 			CheckoutRepository{Kind: "repository", ID: &id}, "README.md", "push", "git failed (status 128)", refused},
 		{"join fails without a conflict", "ruth", "demo", "demo@71", "demo", "main",
@@ -251,6 +254,8 @@ func TestProjectSaveRespectsWorkInProgress(t *testing.T) {
 		f.git(f.root, "init", "-q", "--bare", "-b", branch, remote)
 		f.git(remote, "config", "http.receivepack", "true")
 		work = f.projectCheckout(slug, "gh", "github_checkpoint_"+githubCheckpointFixtureID, branch)
+		f.git(work, "config", "user.name", "a")
+		f.git(work, "config", "user.email", "a@example.invalid")
 		f.git(work, "push", "-q", remote, branch)
 		other := filepath.Join(f.root, "other")
 		f.git(f.root, "clone", "-q", remote, other)
@@ -273,15 +278,21 @@ func TestProjectSaveRespectsWorkInProgress(t *testing.T) {
 		}
 	}
 
+	openMerge := func(f guardFixture, work string) {
+		t.Helper()
+		_, gerr := DefaultGitRunner(t.Context(), work, []string{"merge", "refs/remotes/origin/" + branch}, "", 0)
+		if gerr == nil || f.git(work, "ls-files", "--unmerged") == "" {
+			t.Fatalf("the fixture must leave a merge with conflicts open: %+v", gerr)
+		}
+	}
+
 	t.Run("an open merge is saved only once it is resolved", func(t *testing.T) {
 		f, work, remote, save := setup(t, "olga", map[string]string{"README.md": "from GitHub\n"})
 		if res, gerr := save(nil); gerr != nil || res.PushError != checkpointConflictMsg {
 			t.Fatalf("save: %+v %+v", res, gerr)
 		}
 		before := f.git(remote, "rev-parse", branch)
-		if _, gerr := DefaultGitRunner(t.Context(), work, []string{"merge", "refs/remotes/origin/" + branch}, "", 0); gerr == nil {
-			t.Fatal("the fixture must conflict")
-		}
+		openMerge(f, work)
 		if res, gerr := save(nil); gerr == nil || gerr.Code != ErrUnfinishedMerge {
 			t.Fatalf("an unresolved merge was saved: %+v %+v", res, gerr)
 		}
@@ -303,7 +314,7 @@ func TestProjectSaveRespectsWorkInProgress(t *testing.T) {
 		if res, gerr := save(nil); gerr != nil || res.PushError != checkpointConflictMsg {
 			t.Fatalf("save: %+v %+v", res, gerr)
 		}
-		_, _ = DefaultGitRunner(t.Context(), work, []string{"merge", "refs/remotes/origin/" + branch}, "", 0)
+		openMerge(f, work)
 		f.write(filepath.Join(work, "README.md"), "both\n")
 		f.write(filepath.Join(work, ".files", "manifest.json"), "{}\n")
 		f.git(work, "add", "-A")
@@ -322,19 +333,82 @@ func TestProjectSaveRespectsWorkInProgress(t *testing.T) {
 	// clear its note.
 	t.Run("a finished join does not hold back later edits", func(t *testing.T) {
 		f, work, remote, save := setup(t, "ravi", map[string]string{"notes.md": "from GitHub\n"})
+		merged := false
 		res, gerr := save(func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
+			if merged && args[0] == "merge-base" {
+				return "", &GitError{Code: ErrTimeout}
+			}
 			out, gerr := DefaultGitRunner(ctx, cwd, args, stdin, timeout)
 			if args[0] == "merge" {
+				merged = true
 				f.write(filepath.Join(work, "notes.md"), "edited here\n")
 				return "", &GitError{Code: ErrTimeout}
 			}
 			return out, gerr
 		})
-		if gerr != nil || res.PushError != "git timed out" {
-			t.Fatalf("save: %+v %+v", res, gerr)
+		if gerr == nil || gerr.Code != ErrTimeout {
+			t.Fatalf("a check that timed out must not blame the edit on the join: %+v %+v", res, gerr)
 		}
 		if res, gerr = save(nil); gerr != nil || !res.Pushed || f.git(remote, "show", branch+":notes.md") != "edited here" {
 			t.Fatalf("the next save must work: %+v %+v", res, gerr)
+		}
+	})
+
+	for _, tc := range []struct {
+		note, slug string
+		damage     func(string) error
+	}{
+		{"empty", "maja", func(note string) error { return os.Truncate(note, 0) }},
+		{"cut off", "milo", func(note string) error { return os.Truncate(note, 20) }},
+		{"unreadable", "mira", func(note string) error { return errors.Join(os.Remove(note), os.Mkdir(note, 0o700)) }},
+	} {
+		t.Run("files of a cut-short join are not saved when its note is "+tc.note, func(t *testing.T) {
+			f, work, remote, save := setup(t, tc.slug, map[string]string{"notes.md": "from GitHub\n"})
+			res, gerr := save(func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
+				if args[0] == "merge" {
+					f.write(filepath.Join(work, "notes.md"), "from Gi")
+					return "", &GitError{Code: ErrTimeout}
+				}
+				return DefaultGitRunner(ctx, cwd, args, stdin, timeout)
+			})
+			if gerr == nil || gerr.Code != ErrUnfinishedMerge {
+				t.Fatalf("save: %+v %+v", res, gerr)
+			}
+			gitDir, _ := gitMetadataDir(work)
+			if err := tc.damage(filepath.Join(gitDir, unfinishedJoinNote)); err != nil {
+				t.Fatal(err)
+			}
+			head := f.git(work, "rev-parse", "HEAD")
+			if res, gerr = save(nil); gerr == nil || gerr.Code != ErrUnfinishedMerge || f.git(work, "rev-parse", "HEAD") != head {
+				t.Fatalf("the next save must be refused: %+v %+v", res, gerr)
+			}
+			if err := os.Remove(filepath.Join(work, "notes.md")); err != nil {
+				t.Fatal(err)
+			}
+			if res, gerr = save(nil); gerr != nil || !res.Pushed || f.git(remote, "show", branch+":notes.md") != "from GitHub" {
+				t.Fatalf("saving must work again once the files are settled: %+v %+v", res, gerr)
+			}
+		})
+	}
+
+	t.Run("a file deleted during the save does not come back", func(t *testing.T) {
+		f, work, remote, save := setup(t, "tove", map[string]string{"notes.md": "from GitHub\n"})
+		if res, gerr := save(nil); gerr != nil || !res.Pushed {
+			t.Fatalf("save: %+v %+v", res, gerr)
+		}
+		other := filepath.Join(f.root, "other")
+		f.git(other, "pull", "-q", "--ff-only", "origin", branch)
+		f.write(filepath.Join(other, "notes.md"), "changed on GitHub\n")
+		f.git(other, "-c", "user.name=o", "-c", "user.email=o@example.invalid", "commit", "-qam", "changed")
+		f.git(other, "push", "-q", "origin", branch)
+		f.write(filepath.Join(work, "README.md"), "edited again\n")
+		notes := filepath.Join(work, "notes.md")
+		res, gerr := save(duringFetch(func() { _ = os.Remove(notes) }))
+		if _, err := os.Stat(notes); gerr != nil || res.PushError != joinBlockedMsg+": notes.md" || !os.IsNotExist(err) {
+			t.Fatalf("save: %+v %+v, notes.md %v", res, gerr, err)
+		}
+		if res, gerr = save(nil); gerr != nil || res.PushError != checkpointConflictMsg || f.git(remote, "show", branch+":notes.md") != "changed on GitHub" {
+			t.Fatalf("the next save must report the conflict: %+v %+v", res, gerr)
 		}
 	})
 

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -657,6 +658,14 @@ func (repo CheckoutRepository) requiresPullRequest(dir string) bool {
 	return repo.Kind == "github-checkout" || IsTrustedGithubUserCheckout(dir)
 }
 
+// reservedPaths are the files that saves of this checkout never commit.
+func (repo CheckoutRepository) reservedPaths(dir string) []string {
+	if checkpointBranchFromDir(dir) != "" || repo.requiresPullRequest(dir) {
+		return githubProjectMetaPaths
+	}
+	return nil
+}
+
 func IsTrustedGithubUserCheckout(dir string) bool {
 	cfg, ok := readGitMetadataText(dir, "config")
 	if !ok {
@@ -809,10 +818,7 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 	for k := range excludedSet {
 		excluded = append(excluded, k)
 	}
-	var reserved []string
-	if cp != "" || repo.requiresPullRequest(dir) {
-		reserved = append(reserved, githubProjectMetaPaths...)
-	}
+	reserved := repo.reservedPaths(dir)
 
 	lsArgs := []string{"ls-files", "--modified", "--deleted", "--others", "--exclude-standard", "-z", "--", "."}
 	for _, p := range excluded {
@@ -1135,23 +1141,42 @@ func refuseUnsettledCheckout(ctx context.Context, runner GitRunner, dir string) 
 	return refuseUnfinishedJoin(ctx, runner, dir)
 }
 
+// containsCommit tells whether HEAD contains commit. A Git call that failed is
+// an error, never a "no".
+func containsCommit(ctx context.Context, runner GitRunner, dir, commit, head string) (bool, *GitError) {
+	_, gerr := runner(ctx, dir, []string{"merge-base", "--is-ancestor", commit, head}, "", DefaultGitTimeout)
+	if gerr != nil && gerr.Code == ErrGitFailed && gerr.Status == 1 {
+		return false, nil
+	}
+	return gerr == nil, gerr
+}
+
 // refuseUnfinishedJoin reads the note joinRemote keeps while it writes files:
 // the commit it moves to, then the files. The note is obsolete once HEAD holds
-// that commit or none of the files is unsaved.
+// that commit or none of the files is unsaved. A note that cannot be read may
+// mean any file.
 func refuseUnfinishedJoin(ctx context.Context, runner GitRunner, dir string) *GitError {
-	note, noted := readGitMetadataText(dir, unfinishedJoinNote)
-	if !noted {
+	gitDir, ok := gitMetadataDir(dir)
+	if !ok {
 		return nil
 	}
-	settled := func() *GitError {
-		if gitDir, ok := gitMetadataDir(dir); ok {
-			_ = os.Remove(filepath.Join(gitDir, unfinishedJoinNote))
+	notePath := filepath.Join(gitDir, unfinishedJoinNote)
+	note, err := os.ReadFile(notePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	target, paths, complete := strings.Cut(string(note), "\x00")
+	complete = complete && err == nil && fullCommitHashRe.MatchString(target)
+	if complete {
+		joined, gerr := containsCommit(ctx, runner, dir, target, "HEAD")
+		// A crash can lose the target itself; then HEAD never moved to it.
+		if gerr != nil && !strings.Contains(gerr.Stderr, "Not a valid commit name") {
+			return gerr
 		}
-		return nil
-	}
-	target, paths, _ := strings.Cut(note, "\x00")
-	if _, gerr := runner(ctx, dir, []string{"merge-base", "--is-ancestor", target, "HEAD"}, "", DefaultGitTimeout); gerr == nil {
-		return settled()
+		if joined {
+			_ = os.Remove(notePath)
+			return nil
+		}
 	}
 	args := append([]string{"status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--", "."}, excludedPathspecs(dir)...)
 	status, gerr := runner(ctx, dir, args, "", DefaultGitCommitTimeout)
@@ -1160,16 +1185,17 @@ func refuseUnfinishedJoin(ctx context.Context, runner GitRunner, dir string) *Gi
 	}
 	written := map[string]bool{}
 	for _, path := range strings.Split(paths, "\x00") {
-		written[path] = path != ""
+		written[path] = true
 	}
 	var unsaved []string
 	for _, row := range strings.Split(status, "\x00") {
-		if len(row) > 3 && written[row[3:]] {
+		if len(row) > 3 && (!complete || written[row[3:]]) {
 			unsaved = append(unsaved, row[3:])
 		}
 	}
 	if len(unsaved) == 0 {
-		return settled()
+		_ = os.Remove(notePath)
+		return nil
 	}
 	return &GitError{Code: ErrUnfinishedMerge, Cwd: dir, Message: unfinishedMergeMsg + ": " + firstPaths(unsaved), Paths: unsaved}
 }
@@ -1215,20 +1241,31 @@ func joinRefusedUntouched(gerr *GitError) string {
 // A fast-forward that is killed leaves some of its files behind. They are not
 // restored, because new work may be among them; the note written beforehand
 // makes the next save stop instead.
-func joinRemote(ctx context.Context, runner GitRunner, dir, remoteRef string, author CommitAuthor) (string, *GitError) {
-	if _, gerr := runner(ctx, dir, []string{"merge-base", "--is-ancestor", remoteRef, "HEAD"}, "", DefaultGitTimeout); gerr == nil {
-		return "", nil
+func joinRemote(ctx context.Context, runner GitRunner, dir, remoteRef string, author CommitAuthor, repo CheckoutRepository) (string, *GitError) {
+	out, gerr := runner(ctx, dir, []string{"rev-parse", "--verify", "--quiet", remoteRef + "^{commit}"}, "", DefaultGitTimeout)
+	if gerr != nil {
+		if gerr.Code == ErrGitFailed && gerr.Status == 1 {
+			return "", nil // The branch has not been pushed yet.
+		}
+		return describeGitError(gerr), nil
 	}
+	target := strings.TrimSpace(out)
 	head, gerr := GitHeadCommit(ctx, runner, dir)
 	if gerr != nil {
 		return describeGitError(gerr), nil
 	}
-	out, gerr := runner(ctx, dir, []string{"rev-parse", "--verify", "--quiet", remoteRef + "^{commit}"}, "", DefaultGitTimeout)
-	if gerr != nil {
-		return "", nil // The branch has not been pushed yet.
+	joined, gerr := containsCommit(ctx, runner, dir, target, head)
+	if joined || gerr != nil {
+		if gerr != nil {
+			return describeGitError(gerr), nil
+		}
+		return "", nil
 	}
-	target := strings.TrimSpace(out)
-	if _, gerr = runner(ctx, dir, []string{"merge-base", "--is-ancestor", head, target}, "", DefaultGitTimeout); gerr != nil {
+	forward, gerr := containsCommit(ctx, runner, dir, head, target)
+	if gerr != nil {
+		return describeGitError(gerr), nil
+	}
+	if !forward {
 		tree, gerr := runner(ctx, dir, []string{"merge-tree", "--write-tree", "--no-messages", head, target}, "", DefaultGitCommitTimeout)
 		if gerr != nil {
 			if gerr.Code == ErrGitFailed && gerr.Status == 1 {
@@ -1250,11 +1287,32 @@ func joinRemote(ctx context.Context, runner GitRunner, dir, remoteRef string, au
 		}
 		return describeGitError(gerr), nil
 	}
+	// Git would bring back a file that was deleted here but not saved yet.
+	args := []string{"ls-files", "--deleted", "-z", "--", "."}
+	for _, path := range append(WorkspaceExcludedPaths(dir), repo.reservedPaths(dir)...) {
+		args = append(args, ":(exclude,literal)"+path)
+	}
+	deleted, gerr := runner(ctx, dir, args, "", DefaultGitTimeout)
+	if gerr != nil {
+		return describeGitError(gerr), nil
+	}
+	if deleted != "" {
+		incoming := strings.Split(paths, "\x00")
+		var blocked []string
+		for _, path := range strings.Split(deleted, "\x00") {
+			if path != "" && slices.Contains(incoming, path) {
+				blocked = append(blocked, path)
+			}
+		}
+		if len(blocked) > 0 {
+			return joinBlockedMsg + ": " + firstPaths(blocked), nil
+		}
+	}
 	gitDir, ok := gitMetadataDir(dir)
 	if !ok {
 		return string(ErrNotARepo), nil
 	}
-	if err := os.WriteFile(filepath.Join(gitDir, unfinishedJoinNote), []byte(target+"\x00"+paths), 0o600); err != nil {
+	if err := atomicWriteFile(filepath.Join(gitDir, unfinishedJoinNote), []byte(target+"\x00"+paths), 0o600); err != nil {
 		return "could not prepare the checkout for newer commits", nil
 	}
 	_, gerr = runner(ctx, dir, []string{"merge", "--ff-only", "--no-stat", "--no-overwrite-ignore", endOfOptions, target}, "", DefaultGitCommitTimeout)
@@ -1373,7 +1431,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 		_, ferr := runner(ctx, dir, []string{"fetch", "--no-tags", "--no-recurse-submodules", "origin", "+refs/heads/" + cp + ":" + remoteRef}, "", DefaultGitPushTimeout)
 		if ferr != nil {
 			joinFailure = describeGitError(ferr)
-		} else if joinFailure, gerr = joinRemote(ctx, runner, dir, remoteRef, opts.Author); gerr != nil {
+		} else if joinFailure, gerr = joinRemote(ctx, runner, dir, remoteRef, opts.Author, opts.Repository); gerr != nil {
 			return CommitAndPushResult{}, gerr
 		}
 		if joinFailure != "" {
@@ -1394,7 +1452,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 			join = e == nil && incoming == ""
 		}
 		if join {
-			if joinFailure, gerr = joinRemote(ctx, runner, dir, remote, opts.Author); gerr != nil {
+			if joinFailure, gerr = joinRemote(ctx, runner, dir, remote, opts.Author, opts.Repository); gerr != nil {
 				return CommitAndPushResult{}, gerr
 			}
 		}
