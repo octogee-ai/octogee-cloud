@@ -17,7 +17,7 @@ class ShutdownTest(unittest.TestCase):
                 for name, body in {
                     "docker": """
 case "$1 $2" in
-  "network create") touch ready; sleep 0.25; touch committed; printf '%064d' 1;;
+  "network create") trap - TERM; touch ready; sleep 0.25; touch committed; printf '%064d' 1;;
   "wait fixture") touch ready; exec sleep 30;;
   "network ls") if test -e committed; then printf '%064d' 1; fi;;
   "network rm") mv committed removed;;
@@ -106,6 +106,32 @@ esac
                 self.assertTrue((root / "removed").exists())
                 self.assertTrue((root / "stopped").exists())
                 self.assertFalse(work.exists())
+
+                (root / "ours").touch()
+                api["recover"](work, "ours")
+                self.assertFalse((root / "ours").exists())
+                (work / "db").mkdir(parents=True)
+                (work / "db/postmaster.pid").touch()
+                (root / "ours").touch()
+                with mock.patch.dict(api["recover"].__globals__, stop_database=mock.Mock(side_effect=RuntimeError)), self.assertRaises(ExceptionGroup):
+                    api["recover"](work, "ours")
+                self.assertFalse((root / "ours").exists())
+                self.assertTrue(work.exists())
+
+    def test_leader_exit_does_not_abandon_child(self):
+        api = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))
+        with tempfile.TemporaryDirectory() as work:
+            script = "sleep 30 & echo $! > ready; wait"
+            with subprocess.Popen(["bash", "-c", script], cwd=work, start_new_session=True) as job:
+                end = time.monotonic() + 3
+                while not (Path(work) / "ready").exists() and time.monotonic() < end:
+                    time.sleep(0.01)
+                os.kill(job.pid, 9)
+                while not api["exited"](job) and time.monotonic() < end:
+                    time.sleep(0.01)
+                self.assertTrue(api["exited"](job))
+                api["shutdown"]([job])
+                self.assertEqual(job.returncode, -9)
 
     def test_foreground_command(self):
         shutdown = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))["shutdown"]

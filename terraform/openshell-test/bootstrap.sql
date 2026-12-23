@@ -16,7 +16,7 @@ GRANT CONNECT, CREATE ON DATABASE openshell_pool_test TO openshell_pool_app;
 -- bootstrap must not revoke rights in another application database.
 DO $$
 BEGIN
- IF EXISTS (SELECT 1 FROM pg_database WHERE datallowconn AND NOT datistemplate
+ IF EXISTS (SELECT 1 FROM pg_database WHERE datallowconn
     AND datname <> current_database()
     -- Cloud SQL reserves this database for its internal administrator.
     -- Do not exempt customer databases based on the name alone.

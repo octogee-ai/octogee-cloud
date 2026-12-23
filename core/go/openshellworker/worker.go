@@ -39,7 +39,11 @@ func (cfg Config) ValidateCredentials(now time.Time) error {
 	if cfg.CredentialCheck == nil {
 		return nil
 	}
-	return (*cfg.CredentialCheck)(now)
+	check := *cfg.CredentialCheck
+	if check == nil {
+		return errCLI
+	}
+	return check(now)
 }
 
 // Target comes from a durable reservation. Subject is the gateway attribution,

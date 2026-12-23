@@ -12,28 +12,44 @@ import re
 import concurrent.futures
 
 
+def exited(job):
+    # Keep the leader unreaped until its last group signal. This pins its
+    # numeric ID even when an unexpected shell exit leaves children behind.
+    return os.waitid(os.P_PID, job.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+
 def shutdown(jobs):
     def send(job, sig):
-        if job.poll() is None:
-            try:
-                os.killpg(job.pid, sig)
-            except ProcessLookupError:
-                pass
+        try:
+            os.killpg(job.pid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if not exited(job):
+                raise
 
     for job in jobs:
         send(job, signal.SIGTERM)
     deadline = time.monotonic() + 4
+    while time.monotonic() < deadline and not all(exited(job) for job in jobs):
+        time.sleep(0.02)
     for job in jobs:
-        try:
-            job.wait(timeout=max(0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            send(job, signal.SIGKILL)
+        send(job, signal.SIGKILL)
     deadline = time.monotonic() + 1
+    groups = {job.pid for job in jobs}
+    while True:
+        rows = subprocess.check_output(["/bin/ps", "-axo", "pgid=,stat="], timeout=1)
+        if not any(int(pg) in groups and not state.startswith(b"Z")
+                   for pg, state in (row.split() for row in rows.splitlines())):
+            break
+        if time.monotonic() >= deadline:
+            raise TimeoutError("fixture children still running")
+        time.sleep(0.02)
     for job in jobs:
-        job.wait(timeout=max(0, deadline - time.monotonic()))
+        job.wait(timeout=1)
 
 
-def recover(work, owner):
+def stop_database(work):
     # Only the supervisor creates these coordinates. Stop the detached
     # database first, independently of daemon availability.
     if not work.exists():
@@ -44,6 +60,9 @@ def recover(work, owner):
         subprocess.run(ctl + ["-m", "immediate", "-w", "-t", "1", "stop"], timeout=2)
         if subprocess.run(ctl + ["status"], timeout=1).returncode != 3:
             raise RuntimeError(f"Cannot confirm PostgreSQL shutdown in {work}")
+
+
+def reconcile_docker(owner):
     # A killed client may still have a create in flight in the daemon.
     # Reconcile labels for a full settle interval before declaring success.
     deadline = time.monotonic() + 2
@@ -65,7 +84,19 @@ def recover(work, owner):
                 raise RuntimeError(f"Check Docker resources for fixture {owner}")
             break
         time.sleep(0.15)
-    shutil.rmtree(work)
+
+
+def recover(work, owner):
+    failures = []
+    for fn, arg in ((stop_database, work), (reconcile_docker, owner)):
+        try:
+            fn(arg)
+        except Exception as exc:
+            failures.append(exc)
+    if failures:
+        raise ExceptionGroup(f"Cleanup incomplete for {work}", failures)
+    if work.exists():
+        shutil.rmtree(work)
 
 
 def supervise(cmd):
@@ -87,16 +118,15 @@ def supervise(cmd):
                 owned.append((work, owner))
                 jobs.append(subprocess.Popen([*cmd, str(work), owner], env=os.environ | extra, umask=mask,
                                              start_new_session=True))
-        while not stopped and any(job.poll() is None for job in jobs):
+        while not stopped and any(not exited(job) for job in jobs):
             time.sleep(0.1)
     finally:
-        try:
-            shutdown(jobs)
-        finally:
+        shutdown(jobs)
+        if owned:
             # Never remove a directory still owned by a running shell.
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(recover, work, owner)
-                           for (work, owner), job in zip(owned, jobs) if job.poll() is not None]
+                           for work, owner in owned]
                 for future in futures:
                     future.result()
     return int(stopped or any(job.returncode for job in jobs))

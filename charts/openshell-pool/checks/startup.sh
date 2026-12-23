@@ -40,6 +40,11 @@ if psql -X -h "$PGHOST" -p "$PGPORT" -d openshell_pool_test -f terraform/openshe
 fi
 # Only this private fixture owns the maintenance database.
 psql -X -h "$PGHOST" -p "$PGPORT" -v ON_ERROR_STOP=1 -d postgres -c 'REVOKE CONNECT ON DATABASE postgres FROM PUBLIC'
+if psql -X -h "$PGHOST" -p "$PGPORT" -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql; then
+  echo 'Bootstrap allowed template1 access' >&2
+  exit 1
+fi
+psql -X -h "$PGHOST" -p "$PGPORT" -v ON_ERROR_STOP=1 -d postgres -c 'REVOKE CONNECT ON DATABASE template1 FROM PUBLIC'
 if psql -h "$PGHOST" -p "$PGPORT" -X -d postgres -f terraform/openshell-test/bootstrap.sql; then
   echo 'Bootstrap accepted the wrong database' >&2
   exit 1

@@ -23,7 +23,7 @@ type Sender struct {
 // NewSender admits one worker credential and one pinned TEST service.
 // Leaf pinning complements normal private CA, SAN and validity checks.
 func NewSender(workerID string, caPEM []byte, cert tls.Certificate, serverSHA256 string) (*Sender, error) {
-	pool, trustErr := trust.ParseRoots(caPEM, time.Now())
+	pool, trustErr := trust.ParseRoots(caPEM, time.Time{})
 	pin, err := hex.DecodeString(serverSHA256)
 	if !workerIDPattern.MatchString(workerID) || trustErr != nil || len(cert.Certificate) == 0 || cert.PrivateKey == nil || err != nil || len(pin) != sha256.Size || hex.EncodeToString(pin) != serverSHA256 {
 		return nil, errors.New("invalid TEST meter identity or trust")

@@ -5,8 +5,9 @@
 # parent's trap through this foreground operation so the label is visible
 # before cleanup. Avoid command substitution around the protected section.
 create_owned() (
-  trap '' TERM INT HUP
-  exec docker "$@" > "$work/created"
+  # GNU timeout establishes a separate process group. Even clients
+  # that reset TERM handlers can finish before shell cleanup runs.
+  exec timeout --kill-after=1 2 docker "$@" > "$work/created"
 )
 
 wait_container() {
@@ -37,11 +38,13 @@ remove_owned() {
 cleanup() {
   local status=$?
   trap '' TERM INT HUP
-  local alive=false
+  local alive=false unconfirmed=false
   if ! remove_owned container "$container_id"; then
+    unconfirmed=true
     if (( status == 0 )); then status=1; fi
   fi
   if ! remove_owned network "$network_id"; then
+    unconfirmed=true
     if (( status == 0 )); then status=1; fi
   fi
   if [[ -e "$work/db/postmaster.pid" ]] && ! pg_ctl -D "$work/db" -m fast -t 1 -w stop >/dev/null; then
@@ -51,7 +54,7 @@ cleanup() {
       if pg_ctl -D "$work/db" status >/dev/null; then alive=true; fi
     fi
   fi
-  if [[ $alive == false ]] && ! rm -rf -- "$work"; then
+  if [[ $alive == false && $unconfirmed == false ]] && ! rm -rf -- "$work"; then
     if (( status == 0 )); then status=1; fi
   fi
   exit "$status"

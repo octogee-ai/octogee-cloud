@@ -369,3 +369,18 @@ run "deny_simultaneous_withdrawal_and_maintenance" {
   }
   expect_failures = [data.google_compute_instance.stopping["alpha"]]
 }
+
+run "deny_direct_retirement" {
+  command = plan
+  variables { workers = { alpha = merge(var.workers.alpha, { promotion = null, retired = true }) } }
+  override_data {
+    target = data.google_compute_instance.stopping["alpha"]
+    values = { current_status = "TERMINATED", deletion_protection = true, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state" }], boot_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-boot" }], metadata = { octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-route = "published", octogee-boot-image-id = "1234567890123456789", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" } }
+  }
+  expect_failures = [data.google_compute_instance.stopping["alpha"]]
+}
+run "reject_detaching_running_vm" {
+  command = plan
+  variables { workers = { alpha = merge(var.workers.alpha, { promotion = null, maintenance = true, detach_state = true, drained_instance_id = "456789012345" }) } }
+  expect_failures = [data.google_compute_instance.stopping["alpha"]]
+}

@@ -1,5 +1,8 @@
 mock_provider "google" {
   override_during = plan
+  mock_data "google_project" {
+    defaults = { number = "123456789012" }
+  }
   mock_data "google_sql_database_instance" {
     defaults = { private_ip_address = "10.89.1.8" }
   }
@@ -22,8 +25,9 @@ run "inert" {
 run "test_controller" {
   command = plan
   variables {
-    enabled    = true
-    project_id = "example-test"
+    enabled            = true
+    project_id         = "example-test"
+    controller_ksa_uid = "fe78b4bb-de9f-4b9f-b9d8-c886dd2341fa"
   }
   assert {
     condition     = google_sql_database.pool[0].project == "example-test" && google_sql_database.pool[0].name == "openshell_pool_test" && google_sql_database.pool[0].instance == "octogee-platform-test" && google_sql_database.pool[0].deletion_policy == "PREVENT"
@@ -34,7 +38,7 @@ run "test_controller" {
     error_message = "The proxy must have client-only IAM on the single TEST instance."
   }
   assert {
-    condition     = google_service_account_iam_member.controller[0].role == "roles/iam.workloadIdentityUser" && google_service_account_iam_member.controller[0].member == "serviceAccount:example-test.svc.id.goog[octogee-openshell-test/openshell-pool]"
+    condition     = google_service_account_iam_member.controller[0].role == "roles/iam.workloadIdentityUser" && google_service_account_iam_member.controller[0].member == "principal://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/example-test.svc.id.goog/kubernetes.serviceaccount.uid/fe78b4bb-de9f-4b9f-b9d8-c886dd2341fa"
     error_message = "The controller identity cannot be shared with gateway service accounts."
   }
   assert {
@@ -50,4 +54,21 @@ run "reject_non_test" {
     project_id = "example-prod"
   }
   expect_failures = [var.project_id]
+}
+
+run "unqualified_controller" {
+  command = plan
+  variables {
+    enabled    = true
+    project_id = "example-test"
+  }
+  assert {
+    condition     = length(google_service_account_iam_member.controller) == 0
+    error_message = "No impersonation before independent controller UID verification."
+  }
+}
+run "reject_controller_name" {
+  command = plan
+  variables { controller_ksa_uid = "openshell-pool" }
+  expect_failures = [var.controller_ksa_uid]
 }
