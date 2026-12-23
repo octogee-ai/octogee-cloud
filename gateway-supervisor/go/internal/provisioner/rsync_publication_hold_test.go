@@ -519,13 +519,23 @@ func TestSharedFinishPreservesMigratingInPinUntilCutover(t *testing.T) {
 		t.Fatalf("reported an import that is not mounted: %v", got)
 	}
 	check(WriteMountedMarker(l.CustomersDir, "alice"))
+	unfinished := func() {
+		t.Helper()
+		retry("mig-pin", 1, http.StatusConflict)
+		if got := reported(); got != nil {
+			t.Fatalf("reported an import whose publication is not complete: %v", got)
+		}
+	}
 	check(os.WriteFile(activationPath, activationReceipt, 0600))
-	retry("mig-pin", 1, http.StatusConflict)
+	unfinished()
 	check(os.Mkdir(slot, 0700))
-	retry("mig-pin", 1, http.StatusConflict)
+	unfinished()
 	check(os.Remove(activationPath))
-	retry("mig-pin", 1, http.StatusConflict)
+	unfinished()
 	check(os.Remove(slot))
+	if got := reported(); got != "mig-pin" {
+		t.Fatalf("completed import does not name its move: %v", got)
+	}
 	if got := retry("mig-pin", 2, http.StatusOK); got["finished"] != true || got["imported"] != true || got["port"] != nil {
 		t.Fatalf("retry of a finished import was not recognised: %v", got)
 	}
