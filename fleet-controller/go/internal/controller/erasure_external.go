@@ -270,7 +270,7 @@ func (d *deploymentReconciler) eraseUserExternal(ctx context.Context, job platfo
 	chat, chatErr := d.cleanupChat()
 	if chatErr == nil {
 		bots, _, e := d.projectBots(ctx, chat, c)
-		spec := hosts.ChannelEraseSpec{TeamID: c.Team, OwnerUserID: c.Owner, UserIDs: slices.Concat(c.Agents, bots)}
+		spec := hosts.ChannelEraseSpec{TeamID: c.Team, OwnerUserID: c.Owner, UserIDs: bots}
 		if c.Coach != "" {
 			spec.UserIDs = append(spec.UserIDs, c.Coach)
 		}
@@ -282,7 +282,7 @@ func (d *deploymentReconciler) eraseUserExternal(ctx context.Context, job platfo
 	return errors.Join(gitErr, chatErr, d.purgeOpenShellWorkspaces(ctx, c), d.cleanupStorage(ctx, c, false), d.cleanupCredentials(ctx, c, false))
 }
 
-// verifyUserExternal returns the project agents' chat accounts, by name, that
+// verifyUserExternal returns the project agents' chat accounts, by id, that
 // remain because they are not proven to belong to this account.
 func (d *deploymentReconciler) verifyUserExternal(ctx context.Context, job platformstate.UserDeletionJob) (map[string]string, error) {
 	c, err := d.externalCleanupScope(ctx, job)
@@ -302,7 +302,7 @@ func (d *deploymentReconciler) verifyUserExternal(ctx context.Context, job platf
 	if err != nil {
 		return nil, err
 	}
-	for _, id := range append(slices.Clone(c.Agents), c.Owner, c.Coach) {
+	for _, id := range []string{c.Owner, c.Coach} {
 		if id == "" {
 			continue
 		}

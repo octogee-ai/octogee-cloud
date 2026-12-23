@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"time"
 
@@ -139,7 +138,7 @@ func (d *deploymentReconciler) revokeUserCredentials(ctx context.Context, job pl
 		chatErr = e
 		if e == nil {
 			bots, _, e := d.projectBots(ctx, chat, c)
-			chatErr = errors.Join(e, chat.Erase(ctx, hosts.ChannelEraseSpec{UserIDs: slices.Concat(c.Agents, bots)}))
+			chatErr = errors.Join(e, chat.Erase(ctx, hosts.ChannelEraseSpec{UserIDs: bots}))
 		}
 	}
 	docsErr := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "suspension.delete-project-agent-secrets"}, func(tx *platformstate.Store) error {
