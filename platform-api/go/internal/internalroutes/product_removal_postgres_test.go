@@ -334,7 +334,7 @@ func chatProjectStore(t *testing.T) *platformstate.Store {
 	return db
 }
 
-func TestPostgresNextAgentSetupRevokesALeftToken(t *testing.T) {
+func TestPostgresNextAgentSetupRepairsTheToken(t *testing.T) {
 	const bot = "abcdefghijklmnopqrstuvwxyz"
 	for _, tc := range []struct {
 		name, answer, neighbor string
@@ -349,7 +349,7 @@ func TestPostgresNextAgentSetupRevokesALeftToken(t *testing.T) {
 			_, err := db.Pool().Exec(ctx, "INSERT INTO "+db.Schema()+".users(uid, slug) VALUES ('neighbor', $1)", tc.neighbor)
 			must(err)
 			live, issued := map[string]string{"token-other": "Another integration"}, 0
-			broken := true
+			broken, revokeFails, checkFails := true, true, false
 			chat := hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: "https://chat.test", HTTPClient: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
 				var body map[string]string
 				if r.Body != nil {
@@ -372,8 +372,17 @@ func TestPostgresNextAgentSetupRevokesALeftToken(t *testing.T) {
 						return projectResponse(200, fmt.Sprintf(tc.answer, issued, issued)), nil
 					}
 					return projectResponse(200, fmt.Sprintf(`{"id":"token-%d","token":"value-%d"}`, issued, issued)), nil
+				case "GET /api/v4/users/me":
+					number, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer value-")
+					if checkFails {
+						return projectResponse(503, `{}`), nil
+					}
+					if live["token-"+number] == "" {
+						return projectResponse(401, `{}`), nil
+					}
+					return projectResponse(200, `{"id":"`+bot+`"}`), nil
 				case "POST /api/v4/users/tokens/revoke":
-					if broken {
+					if revokeFails {
 						return projectResponse(500, `{}`), nil
 					}
 					delete(live, body["token_id"])
@@ -389,16 +398,38 @@ func TestPostgresNextAgentSetupRevokesALeftToken(t *testing.T) {
 			}
 			broken = false
 			must(db.Users.Patch(ctx, "u1", map[string]any{"accountLifecycle": map[string]any{"status": "active"}}, nil))
+			if !tc.left {
+				if code := setup(); code == 200 || issued != 1 {
+					t.Fatalf("a setup that could not revoke the left token returned %d and issued %d tokens", code, issued)
+				}
+			}
+			revokeFails = false
 			if code := setup(); code != 200 {
 				t.Fatalf("next setup returned %d", code)
 			}
-			secret, err := db.Secrets.Get(ctx, "u1", platformstate.ProjectAgentSecretPrefix+"app")
-			must(err)
-			if secret == nil || secret.PersonalToken != "value-2" || (live["token-1"] != "") != tc.left || live["token-2"] == "" || live["token-other"] == "" {
-				t.Fatalf("stored %v, live tokens %v", secret != nil, live)
+			stored := func() string {
+				t.Helper()
+				secret, err := db.Secrets.Get(ctx, "u1", platformstate.ProjectAgentSecretPrefix+"app")
+				must(err)
+				if secret == nil {
+					return ""
+				}
+				return secret.PersonalToken
+			}
+			if stored() != "value-2" || (live["token-1"] != "") != tc.left || live["token-2"] == "" || live["token-other"] == "" {
+				t.Fatalf("stored %s, live tokens %v", stored(), live)
 			}
 			if code := setup(); code != 200 || issued != 2 || live["token-2"] == "" {
 				t.Fatalf("a repeated setup returned %d, issued %d tokens and left %v", code, issued, live)
+			}
+			checkFails = true
+			if code := setup(); code == 200 || issued != 2 || stored() != "value-2" {
+				t.Fatalf("a setup that could not check the stored token returned %d, issued %d tokens and stored %s", code, issued, stored())
+			}
+			checkFails = false
+			delete(live, "token-2")
+			if code := setup(); code != 200 || issued != 3 || stored() != "value-3" || live["token-3"] == "" {
+				t.Fatalf("a setup with a dead stored token returned %d, stored %s and left %v", code, stored(), live)
 			}
 		})
 	}

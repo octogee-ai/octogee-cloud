@@ -369,7 +369,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 	if err := d.revokeUserCredentials(ctx, job); err == nil {
 		t.Fatal("a failed removal of an agent without a credential was not reported")
 	}
-	if err := d.verifyUserExternal(ctx, job); err == nil {
+	if _, err := d.verifyUserExternal(ctx, job); err == nil {
 		t.Fatal("remaining agent without a credential accepted")
 	}
 	mu.Lock()
@@ -451,14 +451,37 @@ func TestPostgresExternalCleanup(t *testing.T) {
 	mu.Lock()
 	userStillPresent = true
 	mu.Unlock()
-	if err := d.verifyUserExternal(ctx, job); err == nil {
+	if _, err := d.verifyUserExternal(ctx, job); err == nil {
 		t.Fatal("remaining chat user accepted")
 	}
 	mu.Lock()
-	userStillPresent = false
+	userStillPresent, lookupFails = false, true
 	mu.Unlock()
+	if _, err := d.verifyUserExternal(ctx, job); err == nil {
+		t.Fatal("the final check ignored a failed lookup")
+	}
+	mu.Lock()
+	lookupFails = false
+	mu.Unlock()
+	d.now = time.Now
+	claim := map[string]any{"uid": "u1", "deletionId": "d1"}
+	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "suspend", "kind": "suspend-user", "status": "succeeded", "createdAt": 1, "completedAt": 2, "input": claim}))
+	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "erase", "kind": "erase-user", "status": "running", "createdAt": 1, "startedAt": 2, "input": claim}))
+	erase, err := db.Journal.GetOperation(ctx, "erase")
+	check(err)
+	check(db.Jobs.PatchDeletion(ctx, "d1", map[string]any{"suspendedAt": 2, "archiveId": "archive"}, nil))
+	exec(`UPDATE $schema.chat_artifact_jobs SET status='processing' WHERE owner_uid='u1';
+ UPDATE $schema.users SET lifecycle_suspended_at=2, lifecycle_erase_after=2 WHERE uid='u1'`)
+	job = load("d1")
+	if err := d.completeErasure(ctx, *erase, &job); err == nil {
+		t.Fatal("finished during an active artifact lease")
+	}
 	inDoubt(0)
-	check(d.verifyUserExternal(ctx, job))
+	exec(`UPDATE $schema.chat_artifact_jobs SET status='ready' WHERE owner_uid='u1'`)
+	check(d.completeErasure(ctx, *erase, &job))
+	if receipt := load("d1"); receipt.ReceiptFor("u1") != "verified" {
+		t.Fatal("missing verified completion")
+	}
 	inDoubt(3)
 	t.Run("unclaimed signup through worker", func(t *testing.T) {
 		now := time.Now().Add(-time.Minute)

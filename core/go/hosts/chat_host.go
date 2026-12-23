@@ -538,6 +538,23 @@ func (c *MattermostChatHost) IssueToken(ctx context.Context, userID, description
 	return issued, nil
 }
 
+// TokenWorks reports whether the chat host still accepts this user's token.
+func (c *MattermostChatHost) TokenWorks(ctx context.Context, userID, token string) (bool, error) {
+	client := *c
+	client.adminToken = token
+	resp, data, err := client.rawFetch(ctx, http.MethodGet, "/users/me", nil)
+	if err != nil || resp.StatusCode == http.StatusUnauthorized {
+		return false, err
+	}
+	var user struct {
+		ID string `json:"id"`
+	}
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(data, &user) != nil {
+		return false, fmt.Errorf("mm token check failed: %d", resp.StatusCode)
+	}
+	return user.ID == userID, nil
+}
+
 func (c *MattermostChatHost) RevokeToken(ctx context.Context, tokenID string) error {
 	_, err := c.callJSON(ctx, http.MethodPost, "/users/tokens/revoke", map[string]any{"token_id": tokenID})
 	return err

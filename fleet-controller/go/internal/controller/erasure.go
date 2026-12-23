@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"reflect"
 	"strings"
@@ -596,10 +597,24 @@ func (d *deploymentReconciler) eraseAccount(ctx context.Context, op platformstat
 	if err := check(); err != nil {
 		return err
 	}
-	if err := d.verifyUserExternal(ctx, *j); err != nil {
+	return d.completeErasure(ctx, op, j)
+}
+
+// completeErasure reports the chat accounts in doubt only once: after the
+// receipt is stored, no retry checks this account again.
+func (d *deploymentReconciler) completeErasure(ctx context.Context, op platformstate.OperationRecord, j *platformstate.UserDeletionJob) error {
+	doubt, err := d.verifyUserExternal(ctx, *j)
+	if err != nil {
 		return err
 	}
-	return d.finishErasure(ctx, op, j)
+	if err := d.finishErasure(ctx, op, j); err != nil {
+		return err
+	}
+	for name, id := range doubt {
+		slog.ErrorContext(ctx, "erasure left a chat account that could belong to another workspace", "deletionId", j.DeletionID, "username", name, "chatUserId", id)
+		d.metrics.RecordErasureAgentInDoubt()
+	}
+	return nil
 }
 
 func removeRetiredRoots(ctx context.Context, tx *platformstate.Store, j *platformstate.UserDeletionJob) error {

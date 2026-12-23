@@ -322,14 +322,18 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, uid, slug, p
 		return err
 	}
 	if existing != nil && existing.MattermostUserID != nil && *existing.MattermostUserID == id && existing.PersonalToken != "" {
-		return nil
+		if works, err := d.ChatHost.TokenWorks(ctx, id, existing.PersonalToken); err != nil {
+			return errProjectAgent
+		} else if works {
+			return nil
+		}
 	}
 	own, err := d.Store.OwnAgentNames(ctx, uid, slug, []string{name})
 	if err != nil {
 		return err
 	}
-	// Without a stored token, every issued one is left from a failed setup,
-	// unless another workspace could use this chat account.
+	// Without a working stored token, every issued one is left from a failed
+	// setup, unless another workspace could use this chat account.
 	if len(own) > 0 {
 		if _, err := d.ChatHost.RevokeTokens(ctx, id, projectAgentToken); err != nil {
 			return errProjectAgent

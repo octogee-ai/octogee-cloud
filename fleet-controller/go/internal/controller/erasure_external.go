@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -283,23 +282,25 @@ func (d *deploymentReconciler) eraseUserExternal(ctx context.Context, job platfo
 	return errors.Join(gitErr, chatErr, d.purgeOpenShellWorkspaces(ctx, c), d.cleanupStorage(ctx, c, false), d.cleanupCredentials(ctx, c, false))
 }
 
-func (d *deploymentReconciler) verifyUserExternal(ctx context.Context, job platformstate.UserDeletionJob) error {
+// verifyUserExternal returns the project agents' chat accounts, by name, that
+// remain because another workspace could own them.
+func (d *deploymentReconciler) verifyUserExternal(ctx context.Context, job platformstate.UserDeletionJob) (map[string]string, error) {
 	c, err := d.externalCleanupScope(ctx, job)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := d.verifyOpenShellWorkspacesAbsent(ctx, c); err != nil {
-		return err
+		return nil, err
 	}
 	if err := d.cleanupStorage(ctx, c, true); err != nil {
-		return err
+		return nil, err
 	}
 	if err := d.cleanupCredentials(ctx, c, true); err != nil {
-		return err
+		return nil, err
 	}
 	chat, err := d.cleanupChat()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, id := range append(slices.Clone(c.Agents), c.Owner, c.Coach) {
 		if id == "" {
@@ -307,22 +308,18 @@ func (d *deploymentReconciler) verifyUserExternal(ctx context.Context, job platf
 		}
 		exists, err := chat.UserExists(ctx, id)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if exists {
-			return errors.New("Mattermost account remains after erasure")
+			return nil, errors.New("Mattermost account remains after erasure")
 		}
 	}
 	bots, doubt, err := d.projectBots(ctx, chat, c)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(bots) > 0 {
-		return errors.New("Mattermost project agent remains after erasure")
+		return nil, errors.New("Mattermost project agent remains after erasure")
 	}
-	for name, id := range doubt {
-		slog.ErrorContext(ctx, "erasure left a chat account that could belong to another workspace", "deletionId", job.DeletionID, "username", name, "chatUserId", id)
-		d.metrics.RecordErasureAgentInDoubt()
-	}
-	return nil
+	return doubt, nil
 }
