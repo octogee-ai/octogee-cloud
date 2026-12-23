@@ -281,6 +281,33 @@ func TestBotIDFindsOnlyBots(t *testing.T) {
 	}
 }
 
+func TestIsProjectAgentNeedsTheCreatorAndTheDescription(t *testing.T) {
+	mm := chatHostAnswering(t, func(w http.ResponseWriter, r *http.Request) {
+		switch strings.TrimPrefix(r.URL.Path, "/api/v4/") {
+		case "users/me":
+			_, _ = io.WriteString(w, `{"id":"admin"}`)
+		case "bots/agent":
+			_, _ = io.WriteString(w, `{"owner_id":"admin","description":"Project agent"}`)
+		case "bots/coach":
+			_, _ = io.WriteString(w, `{"owner_id":"admin","description":"Coach for Alice"}`)
+		case "bots/imitation":
+			_, _ = io.WriteString(w, `{"owner_id":"someone","description":"Project agent"}`)
+		case "bots/broken":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	for id, want := range map[string]bool{"agent": true, "coach": false, "imitation": false, "missing": false} {
+		if ours, err := mm.IsProjectAgent(t.Context(), id); err != nil || ours != want {
+			t.Errorf("%s is ours: %t (%v), want %t", id, ours, err, want)
+		}
+	}
+	if _, err := mm.IsProjectAgent(t.Context(), "broken"); err == nil {
+		t.Error("a failed lookup was not reported")
+	}
+}
+
 func TestIssueTokenRefusesATokenThatCannotBeRevoked(t *testing.T) {
 	for _, answer := range []string{`{"token":"fixture"}`, `{"id":"","token":"fixture"}`, `{"id":"token-1"}`} {
 		mm := chatHostAnswering(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, answer) })

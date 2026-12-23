@@ -77,6 +77,9 @@ func ProjectAgentUsername(workspaceSlug, projectSlug string) string {
 
 const maxChatUsername = 64
 
+// ProjectAgentDescription marks the bots that an agent setup creates.
+const ProjectAgentDescription = "Project agent"
+
 type ChatHostConfig struct {
 	BaseURL    string
 	AdminToken string
@@ -627,6 +630,20 @@ func (c *MattermostChatHost) BotID(ctx context.Context, username string) (string
 		return "", nil
 	}
 	return user.ID, nil
+}
+
+// IsProjectAgent reports whether an agent setup of this platform created the
+// bot. A bot can have an agent's username by chance.
+func (c *MattermostChatHost) IsProjectAgent(ctx context.Context, botID string) (bool, error) {
+	bot, err := c.find(ctx, "/bots/"+url.PathEscape(botID)+"?include_deleted=true")
+	if err != nil || bot == nil || bot["description"] != ProjectAgentDescription {
+		return false, err
+	}
+	admin, err := c.callJSON(ctx, http.MethodGet, "/users/me", nil)
+	if admin, err = identified("admin", admin, err); err != nil {
+		return false, err
+	}
+	return bot["owner_id"] == admin["id"], nil
 }
 
 func (c *MattermostChatHost) tolerantDelete(ctx context.Context, path, label string) error {

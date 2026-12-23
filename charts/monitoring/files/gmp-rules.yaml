@@ -180,7 +180,7 @@ spec:
             severity: warning
           annotations:
             summary: "An erased account may have left a project agent's chat account in {{ $labels.namespace }}"
-            description: "The erasure finished, but a chat account has a name that another workspace could also own, so it was not deleted. The fleet controller logs `erasure left a chat account that could belong to another workspace` with deletionId, username and chatUserId. Find out which workspace uses that account. Delete it by hand only if no workspace does."
+            description: "The erasure finished, but a chat bot with the name of a project agent was not deleted: another workspace could also own that name, or no agent setup created the bot. The fleet controller logs `erasure left a chat account that is not proven to belong to the erased account` with deletionId, username and chatUserId. Find out who uses that bot. Deactivate it by hand only if nobody does."
         - alert: GlmControllerReconcileStalled
           # Only the elected controller reconciles. A standby can report zero indefinitely.
           # Allow ten missed 30s sweeps and a further two minutes for leader handoff.

@@ -611,7 +611,7 @@ func (d *deploymentReconciler) completeErasure(ctx context.Context, op platforms
 		return err
 	}
 	for name, id := range doubt {
-		slog.ErrorContext(ctx, "erasure left a chat account that could belong to another workspace", "deletionId", j.DeletionID, "username", name, "chatUserId", id)
+		slog.ErrorContext(ctx, "erasure left a chat account that is not proven to belong to the erased account", "deletionId", j.DeletionID, "username", name, "chatUserId", id)
 		d.metrics.RecordErasureAgentInDoubt()
 	}
 	return nil

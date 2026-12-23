@@ -276,7 +276,7 @@ func (d PlatformStateAPIDeps) ProvisionProjectAgent(ctx context.Context, uid, sl
 		return errProjectAgent
 	}
 	agent = agentObject(p.Agent)
-	if err := d.prepareAgentChat(ctx, uid, slug, pid, agent); err != nil {
+	if err := d.prepareAgentChat(ctx, p, agent); err != nil {
 		d.failAgentSetup(ctx, p, agent)
 		return err
 	}
@@ -284,7 +284,8 @@ func (d PlatformStateAPIDeps) ProvisionProjectAgent(ctx context.Context, uid, sl
 	return d.updateAgent(ctx, p, agent)
 }
 
-func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, uid, slug, pid string, agent map[string]any) error {
+func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platformstate.WorkspaceProject, agent map[string]any) (err error) {
+	uid, slug, pid := p.OwnerUID, p.WorkspaceSlug, p.ProjectSlug
 	name := projectAgentName(slug, pid)
 	if err := d.Store.AddAgents(ctx, uid, []string{"octogee-" + name}); err != nil {
 		return err
@@ -301,11 +302,21 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, uid, slug, p
 	if label == "" {
 		label = pid
 	}
-	bot, err := d.ChatHost.EnsureBot(ctx, hosts.ChannelBotSpec{Username: name, DisplayName: label, Description: "Project agent"})
+	bot, err := d.ChatHost.EnsureBot(ctx, hosts.ChannelBotSpec{Username: name, DisplayName: label, Description: hosts.ProjectAgentDescription})
 	id := bodyString(bot, "id", "user_id")
 	if err != nil || !mmID.MatchString(id) {
 		return errProjectAgent
 	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if e := d.removeClosedOwnersBot(cleanup, uid, slug, name, id); e != nil {
+			slog.ErrorContext(ctx, "chat account of a closed owner's project agent remains", "chatUserId", id, "error", e)
+		}
+	}()
 	if _, _, err := d.ChatHost.Join(ctx, true, *ws.MattermostTeamID, id); err != nil {
 		return err
 	}
@@ -315,6 +326,14 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, uid, slug, p
 				return err
 			}
 		}
+	}
+	own, err := d.Store.OwnAgentNames(ctx, uid, slug, []string{name})
+	if err != nil {
+		return err
+	}
+	// Every setup claims a new revision. Only the newest may change tokens.
+	if current, err := d.Store.GetWorkspaceProject(ctx, slug, pid); err != nil || current == nil || current.Revision != p.Revision {
+		return errProjectAgent
 	}
 	key := platformstate.ProjectAgentSecretPrefix + pid
 	existing, err := d.Store.GetUserSecret(ctx, uid, key)
@@ -327,10 +346,6 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, uid, slug, p
 		} else if works {
 			return nil
 		}
-	}
-	own, err := d.Store.OwnAgentNames(ctx, uid, slug, []string{name})
-	if err != nil {
-		return err
 	}
 	// Without a working stored token, every issued one is left from a failed
 	// setup, unless another workspace could use this chat account.
@@ -351,9 +366,6 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, uid, slug, p
 		if e := d.ChatHost.RevokeToken(cleanup, issued.ID); e != nil {
 			slog.ErrorContext(ctx, "unstored chat token of a project agent was not revoked", "chatUserId", id, "tokenId", issued.ID, "error", e)
 		}
-		if e := d.removeClosedOwnersBot(cleanup, uid, slug, name, id); e != nil {
-			slog.ErrorContext(ctx, "chat account of a closed owner's project agent remains", "chatUserId", id, "error", e)
-		}
 	}
 	return err
 }
@@ -369,9 +381,16 @@ func (d PlatformStateAPIDeps) removeClosedOwnersBot(ctx context.Context, uid, sl
 	if owner != nil && (owner.AccountLifecycle == nil || owner.AccountLifecycle.Status != "deletion_scheduled" && owner.AccountLifecycle.Status != "erasing") {
 		return nil
 	}
-	own, err := d.Store.OwnAgentNames(ctx, uid, slug, []string{name})
-	if err != nil || len(own) == 0 {
+	ours, err := d.ChatHost.IsProjectAgent(ctx, id)
+	if err != nil {
 		return err
+	}
+	own, err := d.Store.OwnAgentNames(ctx, uid, slug, []string{name})
+	if err != nil {
+		return err
+	}
+	if !ours || len(own) == 0 {
+		return errors.New("not proven to belong to the owner")
 	}
 	return d.ChatHost.Erase(ctx, hosts.ChannelEraseSpec{UserIDs: []string{id}})
 }

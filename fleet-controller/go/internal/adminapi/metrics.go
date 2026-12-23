@@ -652,7 +652,7 @@ func (m *MetricsRegistry) Render() string {
 			escapePromLabel(parts[0]), escapePromLabel(parts[1]), escapePromLabel(parts[2]), migrationAttempts[k])
 	}
 
-	b.WriteString("# HELP glm_erasure_agents_in_doubt_total Chat accounts that a finished erasure left because another workspace could own them.\n")
+	b.WriteString("# HELP glm_erasure_agents_in_doubt_total Chat accounts that a finished erasure left because they are not proven to belong to the erased account.\n")
 	b.WriteString("# TYPE glm_erasure_agents_in_doubt_total counter\n")
 	fmt.Fprintf(&b, "glm_erasure_agents_in_doubt_total %d\n", erasureAgentsInDoubt)
 

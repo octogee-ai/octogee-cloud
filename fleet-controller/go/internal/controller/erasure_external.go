@@ -283,7 +283,7 @@ func (d *deploymentReconciler) eraseUserExternal(ctx context.Context, job platfo
 }
 
 // verifyUserExternal returns the project agents' chat accounts, by name, that
-// remain because another workspace could own them.
+// remain because they are not proven to belong to this account.
 func (d *deploymentReconciler) verifyUserExternal(ctx context.Context, job platformstate.UserDeletionJob) (map[string]string, error) {
 	c, err := d.externalCleanupScope(ctx, job)
 	if err != nil {

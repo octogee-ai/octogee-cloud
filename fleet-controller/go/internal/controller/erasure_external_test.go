@@ -219,7 +219,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 	// project-coaches role remains. A missing repository is an idempotent 404.
 	coachesRemain := true
 	// A closing overtook the setup of this agent, so no credential is stored.
-	halfAgentRemains, halfAgentErasable, lookupFails := true, false, false
+	halfAgentRemains, halfAgentErasable, lookupFails, proofFails := true, false, false, false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -232,7 +232,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
-			case "/api/v1/repos/alice/workspace", "/api/v1/repos/alice/system_config", "/api/v1/repos/alice/custom", "/api/v1/repos/alice/half", "/api/v1/repos/alice/taken", "/api/v1/repos/alice/b-proj-c", "/api/v1/repos/alice/unused", "/api/v1/repos/alice/late":
+			case "/api/v1/repos/alice/workspace", "/api/v1/repos/alice/system_config", "/api/v1/repos/alice/custom", "/api/v1/repos/alice/half", "/api/v1/repos/alice/taken", "/api/v1/repos/alice/b-proj-c", "/api/v1/repos/alice/unused", "/api/v1/repos/alice/late", "/api/v1/repos/alice/foreign":
 			default:
 				t.Errorf("unexpected repository deletion: %s", r.URL.Path)
 			}
@@ -280,6 +280,24 @@ func TestPostgresExternalCleanup(t *testing.T) {
 			}
 			fmt.Fprint(w, `{"id":"neighbor-agent","is_bot":true}`)
 			return
+		case "GET /api/v4/users/username/alice-proj-foreign-coach":
+			fmt.Fprint(w, `{"id":"foreign-bot","is_bot":true}`)
+			return
+		case "GET /api/v4/bots/half-agent", "GET /api/v4/bots/neighbor-agent":
+			fmt.Fprint(w, `{"owner_id":"admin","description":"Project agent"}`)
+			return
+		case "GET /api/v4/bots/foreign-bot":
+			if proofFails {
+				w.WriteHeader(503)
+				return
+			}
+			fmt.Fprint(w, `{"owner_id":"someone","description":"Reminders"}`)
+			return
+		case "GET /api/v4/users/me":
+			fmt.Fprint(w, `{"id":"admin"}`)
+			return
+		case "DELETE /api/v4/users/foreign-bot":
+			t.Error("deleted a bot that no agent setup created")
 		case "DELETE /api/v4/users/neighbor-agent":
 			t.Error("deleted the agent of another customer")
 		case "DELETE /api/v4/users/person":
@@ -330,7 +348,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
  VALUES ('d1',1,'u1','alice','suspending','operator',1,2,'erase','suspend','shared-old'),
  ('d2',1,'u2',null,'suspending','operator',1,2,'erase2','suspend2',null);
  INSERT INTO $schema.workspaces(slug,id,owner_uid,channel_host_team_id) VALUES ('alice','ws','u1','team');
- INSERT INTO $schema.workspace_projects(workspace_slug,project_slug,owner_uid,git_repo) VALUES ('alice','sample','u1','custom'),('alice','half','u1',null),('alice','taken','u1',null),('alice','b-proj-c','u1',null),('alice','unused','u1',null),('alice','late','u1',null);
+ INSERT INTO $schema.workspace_projects(workspace_slug,project_slug,owner_uid,git_repo) VALUES ('alice','sample','u1','custom'),('alice','half','u1',null),('alice','taken','u1',null),('alice','b-proj-c','u1',null),('alice','unused','u1',null),('alice','late','u1',null),('alice','foreign','u1',null);
  INSERT INTO $schema.workspace_channels(workspace_slug,channel_id,kind,channel_host_channel_id) VALUES ('alice','admin','O','admin-channel');
  INSERT INTO $schema.user_agent_identities(uid) VALUES ('u1');
  INSERT INTO $schema.channel_identities(channel_provider,channel_installation,external_user_id,owner_kind,owner_id)
@@ -461,7 +479,13 @@ func TestPostgresExternalCleanup(t *testing.T) {
 		t.Fatal("the final check ignored a failed lookup")
 	}
 	mu.Lock()
-	lookupFails = false
+	lookupFails, proofFails = false, true
+	mu.Unlock()
+	if _, err := d.verifyUserExternal(ctx, job); err == nil {
+		t.Fatal("the final check ignored a bot whose creator it could not read")
+	}
+	mu.Lock()
+	proofFails = false
 	mu.Unlock()
 	d.now = time.Now
 	claim := map[string]any{"uid": "u1", "deletionId": "d1"}
@@ -482,7 +506,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 	if receipt := load("d1"); receipt.ReceiptFor("u1") != "verified" {
 		t.Fatal("missing verified completion")
 	}
-	inDoubt(3)
+	inDoubt(4)
 	t.Run("unclaimed signup through worker", func(t *testing.T) {
 		now := time.Now().Add(-time.Minute)
 		d.now = func() time.Time { return now }
