@@ -215,12 +215,12 @@ func TestPostgresGatewayReleaseWaitsForARunningComputer(t *testing.T) {
 	const id, uid = "builder-gamma", "uid-gamma"
 	deploy := `{"sourceSha":"` + strings.Repeat("a", 40) + `"}`
 	for _, tc := range []struct {
-		name, desired, power string
-		accepted             bool
+		name, desired, power  string
+		newRelease, reinstall bool
 	}{
-		{"paused", "paused", "SUSPENDED", false},
-		{"waking", "running", "SUSPENDED", false},
-		{"running", "running", "RUNNING", true},
+		{"paused", "paused", "SUSPENDED", false, true},
+		{"waking", "running", "SUSPENDED", false, false},
+		{"running", "running", "RUNNING", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newGatewayReleasePort(t)
@@ -231,14 +231,19 @@ func TestPostgresGatewayReleaseWaitsForARunningComputer(t *testing.T) {
 			p.check(p.db.FleetRegistry.Create(t.Context(), placementRow{"gatewayId": id, "runtime": "gce-vm", "createdAt": 1, "release": 1, "lifecycle": "serving", "helm": placementRow{}, "lastError": placementRow{}, "heartbeat": p.ready(),
 				"vm": placementRow{"instanceName": "name", "zone": "zone", "instanceId": "123", "status": tc.power, "startedAt": 5}}))
 
-			for _, change := range []struct{ method, path, body string }{
-				{"POST", "/deploy", deploy},
-				{"POST", "/releases/2/rollback", "{}"},
-				{"PATCH", "", `{"desiredRelease":2}`},
+			for _, change := range []struct {
+				method, path, body string
+				accepted           bool
+			}{
+				{"POST", "/deploy", deploy, tc.newRelease},
+				{"POST", "/releases/2/rollback", "{}", tc.newRelease},
+				{"PATCH", "", `{"desiredRelease":2}`, tc.newRelease},
+				{"POST", "/releases/1/rollback", "{}", tc.reinstall},
+				{"PATCH", "", `{"desiredRelease":1}`, true},
 			} {
 				before, queued := p.gateway(id), p.rollouts(id)
 				status, body := p.call(change.method, "/gateways/"+id+change.path, change.body)
-				if tc.accepted {
+				if change.accepted {
 					if status != 202 {
 						t.Fatalf("%s %s: %d %v", change.method, change.path, status, body)
 					}
@@ -249,8 +254,8 @@ func TestPostgresGatewayReleaseWaitsForARunningComputer(t *testing.T) {
 					t.Fatalf("%s %s: %d %v, release %d/%d", change.method, change.path, status, body, after.DesiredRelease, after.LatestRelease)
 				}
 			}
-			if status, body := p.call("POST", "/gateways/"+id+"/releases/1/rollback", "{}"); status != 202 {
-				t.Fatalf("return to the installed release: %d %v", status, body)
+			if after := p.gateway(id); after.DesiredRelease != 1 {
+				t.Fatalf("desired release %d after returning to the installed release", after.DesiredRelease)
 			}
 		})
 	}

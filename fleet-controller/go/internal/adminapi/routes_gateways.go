@@ -733,6 +733,9 @@ func checkGatewayReleaseAppend(ctx context.Context, tx *platformstate.Store, id 
 	if err := refuseSharedReleaseDuringMove(ctx, tx, root); err != nil {
 		return err
 	}
+	if root.DesiredStatus != "paused" {
+		sourceRelease = 0
+	}
 	return refuseReleaseForStoppedComputer(ctx, tx, root, sourceRelease)
 }
 
@@ -747,7 +750,7 @@ func refuseReleaseForStoppedComputer(ctx context.Context, tx *platformstate.Stor
 	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || root.DesiredStatus != "paused" && rt.VM["status"] == "RUNNING" {
 		return nil
 	}
-	return sharedRefusal("computer-not-running", "the gateway's computer is not running and cannot install a release; wake it and deploy once it runs, or use prewarm-guest-release while it is parked")
+	return sharedRefusal("computer-not-running", "the gateway's computer is not running and cannot install a release; wake it and deploy once it runs, use prewarm-guest-release while it is parked, or set desiredRelease back to the installed release if the wake is stuck")
 }
 
 func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
