@@ -55,6 +55,10 @@ func TestProductAgentLifecycle(t *testing.T) {
 		switch {
 		case r.URL.Path == "/api/v4/bots":
 			raw = `{"user_id":"` + bot + `"}`
+		case r.URL.Path == "/api/v4/bots/"+bot:
+			raw = `{"owner_id":"admin","description":"Project agent"}`
+		case r.URL.Path == "/api/v4/users/me":
+			raw = `{"id":"admin"}`
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens"):
 			raw = `[]`
 		case strings.HasSuffix(r.URL.Path, "/tokens"):

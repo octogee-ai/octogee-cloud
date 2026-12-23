@@ -29,6 +29,7 @@ describe("fleet operation alerts", () => {
     const doubt = rule("ErasedAccountAgentInDoubt");
 
     expect(doubt?.labels?.severity).toBe("warning");
-    expect(doubt?.expr).toContain('increase(glm_erasure_agents_in_doubt_total{namespace=~"__ENVIRONMENT_NAMESPACES__"}[1h])');
+    const cases = 'glm_erasure_agents_in_doubt_total{namespace=~"__ENVIRONMENT_NAMESPACES__"}';
+    expect(doubt?.expr).toBe(`sum by (namespace) (increase(${cases}[1h]) > 0 or (${cases} unless ${cases} offset 1h)) > 0`);
   });
 });

@@ -77,8 +77,13 @@ func ProjectAgentUsername(workspaceSlug, projectSlug string) string {
 
 const maxChatUsername = 64
 
-// ProjectAgentDescription marks the bots that an agent setup creates.
-const ProjectAgentDescription = "Project agent"
+// ProjectAgentDescription marks the bots that an agent setup creates. Setups
+// before December 13, 2026 wrote a longer one, which starts with
+// olderProjectAgentDescription and names the workspace and the project.
+const (
+	ProjectAgentDescription      = "Project agent"
+	olderProjectAgentDescription = "Octogee project agent for "
+)
 
 type ChatHostConfig struct {
 	BaseURL    string
@@ -636,8 +641,11 @@ func (c *MattermostChatHost) BotID(ctx context.Context, username string) (string
 // bot. A bot can have an agent's username by chance.
 func (c *MattermostChatHost) IsProjectAgent(ctx context.Context, botID string) (bool, error) {
 	bot, err := c.find(ctx, "/bots/"+url.PathEscape(botID)+"?include_deleted=true")
-	if err != nil || bot == nil || bot["description"] != ProjectAgentDescription {
+	if err != nil || bot == nil {
 		return false, err
+	}
+	if description, _ := bot["description"].(string); description != ProjectAgentDescription && !strings.HasPrefix(description, olderProjectAgentDescription) {
+		return false, nil
 	}
 	admin, err := c.callJSON(ctx, http.MethodGet, "/users/me", nil)
 	if admin, err = identified("admin", admin, err); err != nil {

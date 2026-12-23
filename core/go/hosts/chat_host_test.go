@@ -288,6 +288,8 @@ func TestIsProjectAgentNeedsTheCreatorAndTheDescription(t *testing.T) {
 			_, _ = io.WriteString(w, `{"id":"admin"}`)
 		case "bots/agent":
 			_, _ = io.WriteString(w, `{"owner_id":"admin","description":"Project agent"}`)
+		case "bots/older":
+			_, _ = io.WriteString(w, `{"owner_id":"admin","description":"Octogee project agent for alice/app"}`)
 		case "bots/coach":
 			_, _ = io.WriteString(w, `{"owner_id":"admin","description":"Coach for Alice"}`)
 		case "bots/imitation":
@@ -298,7 +300,7 @@ func TestIsProjectAgentNeedsTheCreatorAndTheDescription(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	})
-	for id, want := range map[string]bool{"agent": true, "coach": false, "imitation": false, "missing": false} {
+	for id, want := range map[string]bool{"agent": true, "older": true, "coach": false, "imitation": false, "missing": false} {
 		if ours, err := mm.IsProjectAgent(t.Context(), id); err != nil || ours != want {
 			t.Errorf("%s is ours: %t (%v), want %t", id, ours, err, want)
 		}

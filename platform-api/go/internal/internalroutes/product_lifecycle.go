@@ -317,6 +317,28 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platforms
 			slog.ErrorContext(ctx, "chat account of a closed owner's project agent remains", "chatUserId", id, "error", e)
 		}
 	}()
+	proven, err := d.provenAgentBot(ctx, uid, slug, name, id)
+	if err != nil {
+		return err
+	}
+	key := platformstate.ProjectAgentSecretPrefix + pid
+	tokenWorks := func() (bool, error) {
+		stored, err := d.Store.GetUserSecret(ctx, uid, key)
+		if err != nil || stored == nil || stored.MattermostUserID == nil || *stored.MattermostUserID != id || stored.PersonalToken == "" {
+			return false, err
+		}
+		return d.ChatHost.TokenWorks(ctx, id, stored.PersonalToken)
+	}
+	// Another workspace could use an unproven account. It joins no channel and
+	// gets no token, unless this project already has one that works.
+	if !proven {
+		if works, err := tokenWorks(); err != nil {
+			return err
+		} else if !works {
+			slog.ErrorContext(ctx, "agent setup refused a chat account that is not proven to belong to the project", "workspaceSlug", slug, "projectSlug", pid, "chatUserId", id)
+			return errProjectAgent
+		}
+	}
 	if _, _, err := d.ChatHost.Join(ctx, true, *ws.MattermostTeamID, id); err != nil {
 		return err
 	}
@@ -327,32 +349,20 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platforms
 			}
 		}
 	}
-	own, err := d.Store.OwnAgentNames(ctx, uid, slug, []string{name})
-	if err != nil {
-		return err
-	}
 	// Every setup claims a new revision. Only the newest may change tokens.
 	if current, err := d.Store.GetWorkspaceProject(ctx, slug, pid); err != nil || current == nil || current.Revision != p.Revision {
 		return errProjectAgent
 	}
-	key := platformstate.ProjectAgentSecretPrefix + pid
-	existing, err := d.Store.GetUserSecret(ctx, uid, key)
-	if err != nil {
+	if works, err := tokenWorks(); err != nil || works {
 		return err
 	}
-	if existing != nil && existing.MattermostUserID != nil && *existing.MattermostUserID == id && existing.PersonalToken != "" {
-		if works, err := d.ChatHost.TokenWorks(ctx, id, existing.PersonalToken); err != nil {
-			return errProjectAgent
-		} else if works {
-			return nil
-		}
+	if !proven {
+		return errProjectAgent
 	}
 	// Without a working stored token, every issued one is left from a failed
-	// setup, unless another workspace could use this chat account.
-	if len(own) > 0 {
-		if _, err := d.ChatHost.RevokeTokens(ctx, id, projectAgentToken); err != nil {
-			return errProjectAgent
-		}
+	// setup.
+	if _, err := d.ChatHost.RevokeTokens(ctx, id, projectAgentToken); err != nil {
+		return errProjectAgent
 	}
 	issued, err := d.ChatHost.IssueToken(ctx, id, projectAgentToken)
 	if err != nil {
@@ -370,6 +380,17 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platforms
 	return err
 }
 
+// provenAgentBot reports whether an agent setup created the chat account id and
+// no other workspace could own its name.
+func (d PlatformStateAPIDeps) provenAgentBot(ctx context.Context, uid, slug, name, id string) (bool, error) {
+	ours, err := d.ChatHost.IsProjectAgent(ctx, id)
+	if err != nil || !ours {
+		return false, err
+	}
+	own, err := d.Store.OwnAgentNames(ctx, uid, slug, []string{name})
+	return len(own) > 0, err
+}
+
 // removeClosedOwnersBot removes the chat account that a setup made after the
 // closing of its owner had already looked for one. A suspended or moving owner
 // keeps it, because they can repeat the setup.
@@ -381,15 +402,9 @@ func (d PlatformStateAPIDeps) removeClosedOwnersBot(ctx context.Context, uid, sl
 	if owner != nil && (owner.AccountLifecycle == nil || owner.AccountLifecycle.Status != "deletion_scheduled" && owner.AccountLifecycle.Status != "erasing") {
 		return nil
 	}
-	ours, err := d.ChatHost.IsProjectAgent(ctx, id)
-	if err != nil {
+	if proven, err := d.provenAgentBot(ctx, uid, slug, name, id); err != nil {
 		return err
-	}
-	own, err := d.Store.OwnAgentNames(ctx, uid, slug, []string{name})
-	if err != nil {
-		return err
-	}
-	if !ours || len(own) == 0 {
+	} else if !proven {
 		return errors.New("not proven to belong to the owner")
 	}
 	return d.ChatHost.Erase(ctx, hosts.ChannelEraseSpec{UserIDs: []string{id}})

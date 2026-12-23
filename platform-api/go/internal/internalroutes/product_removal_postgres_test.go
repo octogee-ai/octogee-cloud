@@ -344,7 +344,8 @@ type agentChat struct {
 	answer, creator                      string
 	revokeFails, checkFails, joinRefused bool
 	accountRemoved                       bool
-	onJoin, onIssue                      func()
+	joins                                int
+	onCreate, onJoin, onIssue            func()
 }
 
 func newAgentChat() *agentChat {
@@ -402,7 +403,10 @@ func (c *agentChat) reply(t *testing.T, r *http.Request) (int, string, func()) {
 			return 500, `{}`, nil
 		}
 		delete(c.live, body["token_id"])
+	case "POST /bots":
+		return 200, `{"user_id":"` + agentBot + `"}`, c.onCreate
 	case "POST /teams/team/members":
+		c.joins++
 		if c.joinRefused {
 			return 404, `{}`, c.onJoin
 		}
@@ -436,17 +440,13 @@ func agentToken(t *testing.T, db *platformstate.Store) string {
 
 func TestPostgresNextAgentSetupRepairsTheToken(t *testing.T) {
 	for _, tc := range []struct {
-		name, answer, neighbor string
-		left                   bool
+		name, answer string
 	}{
-		{"revocation fails", `{"id":"token-%d","token":"value-%d"}`, "alice-b", false},
-		{"token has no id", `{"token":"value-%[2]d"}`, "alice-b", false},
-		{"a neighbor could use the account", `{"id":"token-%d","token":"value-%d"}`, "alice-proj-app", true},
+		{"revocation fails", `{"id":"token-%d","token":"value-%d"}`},
+		{"token has no id", `{"token":"value-%[2]d"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, db, must := t.Context(), chatProjectStore(t), mustSucceed(t)
-			_, err := db.Pool().Exec(ctx, "INSERT INTO "+db.Schema()+".users(uid, slug) VALUES ('neighbor', $1)", tc.neighbor)
-			must(err)
 			lifecycle := func(status string) {
 				t.Helper()
 				must(db.Users.Patch(ctx, "u1", map[string]any{"accountLifecycle": map[string]any{"status": status}}, nil))
@@ -460,16 +460,14 @@ func TestPostgresNextAgentSetupRepairsTheToken(t *testing.T) {
 			}
 			chat.answer, chat.onIssue = working, nil
 			lifecycle("active")
-			if !tc.left {
-				if code := setup(); code == 200 || chat.issued != 1 {
-					t.Fatalf("a setup that could not revoke the left token returned %d and issued %d tokens", code, chat.issued)
-				}
+			if code := setup(); code == 200 || chat.issued != 1 {
+				t.Fatalf("a setup that could not revoke the left token returned %d and issued %d tokens", code, chat.issued)
 			}
 			chat.revokeFails = false
 			if code := setup(); code != 200 {
 				t.Fatalf("next setup returned %d", code)
 			}
-			if stored := agentToken(t, db); stored != "value-2" || (chat.live["token-1"] != "") != tc.left || chat.live["token-2"] == "" || chat.live["token-other"] == "" {
+			if stored := agentToken(t, db); stored != "value-2" || chat.live["token-1"] != "" || chat.live["token-2"] == "" || chat.live["token-other"] == "" {
 				t.Fatalf("stored %s, live tokens %v", stored, chat.live)
 			}
 			if code := setup(); code != 200 || chat.issued != 2 || chat.live["token-2"] == "" {
@@ -488,35 +486,71 @@ func TestPostgresNextAgentSetupRepairsTheToken(t *testing.T) {
 	}
 }
 
+func TestPostgresAgentSetupNeedsAnAccountOfItsOwn(t *testing.T) {
+	for _, tc := range []struct{ name, neighbor, creator string }{
+		{"another workspace could own the name", "alice-proj-app", "admin"},
+		{"no setup created the account", "alice-b", "someone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, db, must := t.Context(), chatProjectStore(t), mustSucceed(t)
+			_, err := db.Pool().Exec(ctx, "INSERT INTO "+db.Schema()+".users(uid, slug) VALUES ('neighbor', $1)", tc.neighbor)
+			must(err)
+			chat := newAgentChat()
+			chat.creator = tc.creator
+			setup := agentSetup(t, db, chat)
+			refused := func(token string) {
+				t.Helper()
+				if code := setup(); code == 200 || chat.issued != 0 || chat.joins != 0 || agentToken(t, db) != token {
+					t.Fatalf("setup returned %d, joined %d times, issued %d tokens and stored %q", code, chat.joins, chat.issued, agentToken(t, db))
+				}
+			}
+			refused("")
+			pid, bot := "app", agentBot
+			must(db.Secrets.Put(ctx, "u1", platformstate.UserSecret{SecretID: platformstate.ProjectAgentSecretPrefix + pid, Kind: "project-agent-mattermost", ProjectID: &pid, MattermostUserID: &bot, PersonalToken: "value-9"}))
+			refused("value-9")
+			chat.live["token-9"] = projectAgentToken
+			if code := setup(); code != 200 || chat.issued != 0 || agentToken(t, db) != "value-9" || chat.live["token-9"] == "" {
+				t.Fatalf("a setup with a working token returned %d, issued %d tokens and left %v", code, chat.issued, chat.live)
+			}
+		})
+	}
+}
+
 func TestPostgresOverlappingAgentSetupsKeepTheNewestToken(t *testing.T) {
 	db, chat := chatProjectStore(t), newAgentChat()
 	setup := agentSetup(t, db, chat)
-	older := make(chan int, 1)
-	joined, release := make(chan struct{}), make(chan struct{})
-	paused := false
+	joined, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	wait := func(c <-chan struct{}, problem string) {
+		select {
+		case <-c:
+		case <-time.After(10 * time.Second):
+			t.Error(problem)
+		}
+	}
+	paused, issued, olderCode := false, false, 0
 	chat.onJoin = func() {
 		if !paused {
 			paused = true
 			close(joined)
-			<-release
+			wait(release, "the newer setup issued no token while the older one waited")
 		}
 	}
-	go func() { older <- setup() }()
-	select {
-	case <-joined:
-	case code := <-older:
-		t.Fatalf("the older setup returned %d before it joined", code)
-	}
-	olderCode, released := 0, false
+	go func() { defer close(done); olderCode = setup() }()
+	defer func() { resume(); <-done }()
+	wait(joined, "the older setup never joined")
 	chat.onIssue = func() {
-		if !released {
-			released = true
-			close(release)
-			olderCode = <-older
+		if !issued {
+			issued = true
+			resume()
+			wait(done, "the older setup did not finish")
 		}
 	}
 	if code := setup(); code != 200 {
 		t.Fatalf("the newer setup returned %d", code)
+	}
+	if t.Failed() {
+		return
 	}
 	if olderCode == 200 || chat.issued != 1 || agentToken(t, db) != "value-1" || chat.live["token-1"] == "" {
 		t.Fatalf("the older setup returned %d; issued %d tokens, stored %s, live %v", olderCode, chat.issued, agentToken(t, db), chat.live)
@@ -532,13 +566,13 @@ func TestPostgresFailedAgentSetupRemovesAnErasedOwnersAccount(t *testing.T) {
 			if code := setup(); code == 200 || chat.accountRemoved {
 				t.Fatalf("a refused join returned %d, active owner's account removed %t", code, chat.accountRemoved)
 			}
-			chat.onJoin = func() {
-				if _, err := db.Pool().Exec(ctx, "DELETE FROM "+db.Schema()+".users WHERE uid = 'u1'"); err != nil {
-					t.Error(err)
-				}
+			erased := false
+			chat.onCreate = func() {
+				_, err := db.Pool().Exec(ctx, "DELETE FROM "+db.Schema()+".users WHERE uid = 'u1'")
+				erased = err == nil
 			}
-			if code := setup(); code == 200 || chat.accountRemoved != removed {
-				t.Fatalf("setup returned %d, account removed %t", code, chat.accountRemoved)
+			if code := setup(); code == 200 || !erased || chat.accountRemoved != removed {
+				t.Fatalf("setup returned %d, owner erased %t, account removed %t", code, erased, chat.accountRemoved)
 			}
 		})
 	}
@@ -566,6 +600,12 @@ func TestPostgresAgentSetupThatAMoveOvertakesKeepsTheRoster(t *testing.T) {
 			chat := hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: "https://chat.test", HTTPClient: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
 				if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/tokens") {
 					return projectResponse(200, `[]`), nil
+				}
+				if r.URL.Path == "/api/v4/bots/"+agentBot {
+					return projectResponse(200, `{"owner_id":"admin","description":"Project agent"}`), nil
+				}
+				if r.URL.Path == "/api/v4/users/me" {
+					return projectResponse(200, `{"id":"admin"}`), nil
 				}
 				status := 200
 				if r.URL.Path == tc.start {
@@ -783,9 +823,16 @@ func TestPostgresPutsThatRaceForOneProjectCheckTheOwnerTheyFind(t *testing.T) {
 	}
 	must(db.Users.SetFence(ctx, "u2", "migration", map[string]any{"operationId": "op", "state": "preparing", "startedAt": 100}, "absent"))
 	for _, tc := range []struct {
-		slug, late string
-	}{{"app", "u3"}, {"app", "u1"}, {"fresh", "u3"}} {
-		t.Run(tc.slug+" to "+tc.late, func(t *testing.T) {
+		slug, late, status string
+		refused            error
+	}{
+		{"app", "u3", "active", platformstate.ErrUserMoving},
+		{"app", "u1", "active", platformstate.ErrUserMoving},
+		{"app", "u1", "suspended", platformstate.ErrAccountInactive},
+		{"fresh", "u3", "active", platformstate.ErrUserMoving},
+	} {
+		t.Run(tc.slug+" to "+tc.status+" "+tc.late, func(t *testing.T) {
+			must(db.Users.Patch(ctx, tc.late, map[string]any{"accountLifecycle": map[string]any{"status": tc.status}}, nil))
 			if tc.slug == "app" {
 				_, err := db.Pool().Exec(ctx, "UPDATE "+db.Schema()+".workspace_projects SET owner_uid='u1' WHERE project_slug='app'")
 				must(err)
@@ -794,8 +841,8 @@ func TestPostgresPutsThatRaceForOneProjectCheckTheOwnerTheyFind(t *testing.T) {
 			overtake(t, db, tc.late, func() {
 				late = store.PutWorkspaceProject(ctx, map[string]any{"workspaceSlug": "alice", "projectSlug": tc.slug, "ownerUid": tc.late})
 			}, "INSERT INTO "+db.Schema()+".workspace_projects (workspace_slug, project_slug, owner_uid) VALUES ('alice', '"+tc.slug+"', 'u2') ON CONFLICT (workspace_slug, project_slug) DO UPDATE SET owner_uid = 'u2'")
-			if !errors.Is(late, platformstate.ErrUserMoving) {
-				t.Fatalf("the late put took a project from an owner who moves: %v", late)
+			if !errors.Is(late, tc.refused) {
+				t.Fatalf("the late put returned %v, want %v", late, tc.refused)
 			}
 			p, err := db.Workspaces.GetProject(ctx, "alice", tc.slug)
 			must(err)
@@ -829,6 +876,13 @@ func TestPostgresAgentSetupThatALifecycleChangeOvertakes(t *testing.T) {
 		_, err := db.Pool().Exec(ctx, "UPDATE "+db.Schema()+".users SET slug = 'alice' WHERE uid = 'neighbor'")
 		return err
 	}
+	closingShared := func(ctx context.Context, db *platformstate.Store) error {
+		if err := closing(ctx, db); err != nil {
+			return err
+		}
+		_, err := db.Pool().Exec(ctx, "UPDATE "+db.Schema()+".users SET slug = 'alice-proj-app' WHERE uid = 'neighbor'")
+		return err
+	}
 	for _, tc := range []struct {
 		name         string
 		change       func(context.Context, *platformstate.Store) error
@@ -840,7 +894,7 @@ func TestPostgresAgentSetupThatALifecycleChangeOvertakes(t *testing.T) {
 	}{
 		{"closing", closing, "alice-b", 200, 403, "account_inactive", true},
 		{"closing, revocation fails", closing, "alice-b", 500, 403, "account_inactive", true},
-		{"closing, a neighbor could own the name", closing, "alice-proj-app", 200, 403, "account_inactive", false},
+		{"closing, a neighbor could own the name", closingShared, "alice-b", 200, 403, "account_inactive", false},
 		{"erased", erased, "alice-b", 200, 403, "account_inactive", true},
 		{"erased, a new owner has the address", reassigned, "alice-b", 200, 403, "account_inactive", false},
 		{"suspension", suspension, "alice-b", 200, 403, "account_inactive", false},
