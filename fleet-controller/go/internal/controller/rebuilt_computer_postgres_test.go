@@ -23,6 +23,7 @@ type rebuiltGuest struct {
 type rebuiltFleet struct {
 	*closingVM
 	former []*rebuiltGuest
+	verify func(compute.VmDescription)
 	gone   []string
 	erased []string
 }
@@ -63,6 +64,9 @@ func (v *rebuiltFleet) Get(ctx context.Context, zone, name string) (*compute.VmD
 }
 
 func (v *rebuiltFleet) VerifiedGuestDisks(_ context.Context, vm compute.VmDescription, uid, id string) (compute.GuestDisks, error) {
+	if v.verify != nil {
+		v.verify(vm)
+	}
 	for _, guest := range v.guests() {
 		if guest.ID == vm.ID && guest.Metadata["octogee-owner-uid"] == uid && guest.Metadata["gateway-id"] == id {
 			return compute.GuestDisks{Home: guest.home, BootDiskID: "55", BootImageID: "77"}, nil
@@ -340,9 +344,13 @@ func TestPostgresClosingAccountKeepsAFormerComputerItCannotProve(t *testing.T) {
 			custody(f, "home", f.vm.disks.Home)
 			former.home = f.vm.disks.Home
 		},
-		"with another home":     func(_ *rebuiltAccount, former *rebuiltGuest) { former.home = rebuiltDisk("89", "home-89") },
-		"that serves the owner": func(f *rebuiltAccount, former *rebuiltGuest) { f.serving("gw-a-former", former) },
-		"that runs":             func(_ *rebuiltAccount, former *rebuiltGuest) { former.Status = "RUNNING" },
+		"with another home": func(_ *rebuiltAccount, former *rebuiltGuest) { former.home = rebuiltDisk("89", "home-89") },
+		"that serves the owner": func(f *rebuiltAccount, former *rebuiltGuest) {
+			f.off()
+			f.patchRoot(closingRow{"desiredStatus": "paused"})
+			f.serving("gw-a-former", former)
+		},
+		"that runs": func(_ *rebuiltAccount, former *rebuiltGuest) { former.Status = "RUNNING" },
 		"with another owner": func(_ *rebuiltAccount, former *rebuiltGuest) {
 			former.Labels = map[string]string{"octogee-owner-uid": "other"}
 		},
@@ -362,6 +370,27 @@ func TestPostgresClosingAccountKeepsAFormerComputerItCannotProve(t *testing.T) {
 	}
 }
 
+func TestPostgresFormerComputerOutlivesAReopenedAccount(t *testing.T) {
+	f := newRebuiltAccount(t)
+	f.replaced("gw-a-former", "122", "87", false)
+	reads := 0
+	f.fleet.verify = func(vm compute.VmDescription) {
+		if vm.ID != "122" {
+			return
+		}
+		if reads++; reads == 2 {
+			f.check(f.db.Users.Patch(t.Context(), f.uid, closingRow{"accountLifecycle": closingRow{"status": "active"}}, nil))
+		}
+	}
+	f.close()
+	_, err := f.until(f.plan.SuspensionOperationID, time.Hour)
+	rt, e := f.db.FleetRegistry.Get(t.Context(), "gw-a-former")
+	f.check(e)
+	if reads < 2 || rt == nil {
+		t.Fatalf("former record %v after %d reads: %v", rt != nil, reads, err)
+	}
+}
+
 func TestPostgresFormerComputerOutlivesAnOpenAccount(t *testing.T) {
 	f := newRebuiltAccount(t)
 	f.replaced("gw-a-former", "122", "87", false)
@@ -371,7 +400,6 @@ func TestPostgresFormerComputerOutlivesAnOpenAccount(t *testing.T) {
 	f.check(f.db.Transaction(ctx, platformstate.TransactionOptions{Label: "retire-former"}, func(tx *platformstate.Store) error {
 		return adminapi.ClaimRetirement(ctx, tx, root, "by-hand", "operator", f.now, closingRow{})
 	}))
-	f.runner.gateway = "gw-a-former"
 	if status, _ := f.until("by-hand", time.Hour); status != "failed" {
 		t.Fatalf("retirement %s", status)
 	}
