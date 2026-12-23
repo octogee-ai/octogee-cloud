@@ -332,3 +332,14 @@ class Receipts(unittest.TestCase):
 
         reconcile(bounded)
         self.assertEqual(api.checks[0]["conclusion"], "success")
+
+    def test_coalesced_case_variant_rechecks_live_state(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+        title = f"Recheck {HEAD} {HEAD}"
+        reconcile(api, title)
+        self.assertEqual(api.checks[0]["conclusion"], "success")
+        api.reviews[7] = [[dict(REVIEW, state="DISMISSED")]]
+        # Actions may replace a pending title with a case variant.
+        reconcile(api, title.upper())
+        self.assertEqual(api.checks[0]["conclusion"], "failure")
