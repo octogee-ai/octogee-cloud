@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
 func TestOwnerGitCredential(t *testing.T) {
@@ -23,6 +24,7 @@ func TestOwnerGitCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 	store, d := projectFixture(t, nil)
+	store.ws = map[string]*platformstate.WorkspaceRecord{"team": {Slug: "team", OwnerUID: "u1"}}
 	now := time.UnixMilli(1_700_000_000_000)
 	d.GitHost, d.Now = git, func() time.Time { return now }
 	h := NewPlatformStateAPIHandler(d)
@@ -41,6 +43,12 @@ func TestOwnerGitCredential(t *testing.T) {
 		call(body, 400, "invalid_git_credential_request")
 	}
 	call(`{"actorUid":"u2","access":"read"}`, 403, "project_owner_required")
+	store.projs["team/app"].OwnerUID = "u2"
+	for _, access := range []string{"read", "write"} {
+		// The credential also opens the workspace's other repositories.
+		call(`{"actorUid":"u2","access":"`+access+`"}`, 403, "project_owner_required")
+	}
+	store.projs["team/app"].OwnerUID = "u1"
 	if fake.mintCount() != 0 {
 		t.Fatal("a refused request reached the Git host")
 	}

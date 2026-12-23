@@ -28,6 +28,17 @@ func registerProjectGitCredential(mux *http.ServeMux, d PlatformStateAPIDeps) {
 			server.WriteError(w, 403, "project_owner_required")
 			return
 		}
+		// The Git identity reaches every repository of the workspace, so its
+		// credential is only for whoever owns the whole workspace.
+		workspace, err := d.Store.GetWorkspace(r.Context(), p.WorkspaceSlug)
+		if err != nil {
+			server.WriteError(w, 503, "store_unavailable")
+			return
+		}
+		if workspace == nil || workspace.OwnerUID != uid {
+			server.WriteError(w, 403, "project_owner_required")
+			return
+		}
 		if p.RepoSource["provider"] == "github" {
 			server.WriteError(w, 409, "external_repo_not_supported")
 			return
