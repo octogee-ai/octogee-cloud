@@ -189,7 +189,9 @@ node gateway/openclaw-tarball/publish.mjs --root="$ROOT_TGZ" --mattermost="$MATT
 
 `publish.mjs` refuses a dirty checkout, either archive whose `build-info.json`
 commit is not the checkout's `HEAD`, and a Mattermost archive whose package
-version differs from the root's. It names each object after the first eight
+version differs from the root's. With `--aot` it also refuses a compiled archive
+whose `manifest.json` does not record exactly the carry patches of this checkout,
+and pins that list, name and SHA-256, as `aotCarryPatches`. It names each object after the first eight
 characters of its full SHA-256, creates a missing object with
 `--if-generation-match=0`, reuses an existing object only after reading back
 its complete hash at its exact generation, and refuses a name collision instead
@@ -210,6 +212,13 @@ table and `modelCatalog` summary for the PR and this README. Review any
 (and run `pnpm run build:libs` so compiled `@octogee/shared` consumers pick up
 the refreshed catalog). Pass `--skip-model-catalog` only when diagnosing a
 publish issue offline. Never use retired `*-main.tgz` names.
+
+A changed carry patch takes effect only once an archive built with it is pinned,
+so its pull request builds the archive from its own branch and pins it too:
+`gh workflow run build-openclaw-aot.yml --repo octogee-ai/octogee-cloud --ref <branch> -f source_sha=<sourceSha>`.
+Merge main into that branch first, because an archive built without a patch that
+is on main has to be built again.
+
 Push the exact overlay branch; use `--force-with-lease` only when rewriting a
 previously published branch.
 
