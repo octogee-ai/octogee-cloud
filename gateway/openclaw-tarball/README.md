@@ -189,7 +189,9 @@ node gateway/openclaw-tarball/publish.mjs --root="$ROOT_TGZ" --mattermost="$MATT
 
 `publish.mjs` refuses a dirty checkout, either archive whose `build-info.json`
 commit is not the checkout's `HEAD`, and a Mattermost archive whose package
-version differs from the root's. It names each object after the first eight
+version differs from the root's. With `--aot` it also refuses a compiled archive
+whose `manifest.json` does not record exactly the carry patches of this checkout,
+and pins that list, name and SHA-256, as `aotCarryPatches`. It names each object after the first eight
 characters of its full SHA-256, creates a missing object with
 `--if-generation-match=0`, reuses an existing object only after reading back
 its complete hash at its exact generation, and refuses a name collision instead

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Apply ordered OpenClaw AOT carry patches idempotently: apply-carry-patches.mjs --checkout=<dir> [--patches-dir=<dir>] [--dry-run] [--json]
+// Apply ordered OpenClaw AOT carry patches idempotently: apply-carry-patches.mjs --checkout=<dir> [--patches-dir=<dir>] [--record=<file>] [--dry-run] [--json]
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -45,6 +46,16 @@ export function listCarryPatches(patchesDir = DEFAULT_PATCHES_DIR) {
     .filter(name => name.endsWith(".patch"))
     .sort(compareCodeUnits)
     .map(name => ({ name, path: join(resolvedDir, name) }));
+}
+
+export function carryPatchDigests(patchesDir) {
+  return Object.fromEntries(
+    listCarryPatches(patchesDir).map(({ name, path }) => [name, createHash("sha256").update(readFileSync(path)).digest("hex")]),
+  );
+}
+
+export function differingCarryPatches(recorded = {}, expected = carryPatchDigests()) {
+  return [...new Set([...Object.keys(expected), ...Object.keys(recorded)])].filter(name => recorded[name] !== expected[name]);
 }
 
 function applySinglePatch(patch, resolvedCheckout, dryRun, run) {
@@ -104,11 +115,15 @@ function parseArgs(argv) {
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const options = parseArgs(process.argv.slice(2));
   try {
+    const patchesDir = typeof options["patches-dir"] === "string" ? options["patches-dir"] : DEFAULT_PATCHES_DIR;
     const report = applyCarryPatches({
       checkout: options.checkout,
-      patchesDir: typeof options["patches-dir"] === "string" ? options["patches-dir"] : DEFAULT_PATCHES_DIR,
+      patchesDir,
       dryRun: options["dry-run"] === true,
     });
+    if (typeof options.record === "string") {
+      writeFileSync(options.record, `${JSON.stringify(carryPatchDigests(patchesDir), null, 2)}\n`);
+    }
     if (options.json === true) {
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     } else {
