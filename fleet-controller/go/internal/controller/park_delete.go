@@ -42,10 +42,15 @@ func (d *deploymentReconciler) closingComputer(ctx context.Context, id string) (
 		return nil, err
 	}
 	live, err := d.store.FleetRegistry.Get(ctx, id)
-	if err != nil || live == nil || value(live.Runtime) != "gce-vm" || live.VMHome["durableRebuildCandidate"] != nil {
+	if err != nil || !ownComputer(live) {
 		return nil, err
 	}
 	return &closingComputer{root: *root, live: live}, nil
+}
+
+func ownComputer(live *platformstate.FleetRegistryRecord) bool {
+	return live != nil && value(live.Runtime) == "gce-vm" &&
+		(live.VMHome["durableRebuildCandidate"] == nil || nestedMap(live.VMHome, "durableRebuildCandidate")["phase"] == "promoted")
 }
 
 func poweredOff(status any) bool {
@@ -88,7 +93,7 @@ func (d *deploymentReconciler) stopClosingComputer(ctx context.Context, op platf
 		return false, errWaitingForVMStop
 	}
 	request := requested == 0 && canCheckpoint(c, now)
-	if !request && !checkpointSettled(c.live, op, now) {
+	if !request && !checkpointSettled(c.live, vm, op, now) {
 		if requested == 0 {
 			return false, errClosingGuestNotReady
 		}
@@ -109,10 +114,14 @@ func (d *deploymentReconciler) stopClosingComputer(ctx context.Context, op platf
 		return false, d.changeClosingComputer(ctx, op, c, nil)
 	}
 	_, err = operateVM(ctx, d.vm, root, *c.live, "stop", func(ctx context.Context) error {
+		vm, err := operateVM(ctx, d.vm, root, *c.live, "observe", nil)
+		if err != nil {
+			return err
+		}
 		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.closing-computer-stop", ReadOnly: true}, func(tx *platformstate.Store) error {
 			now := d.now().UnixMilli()
 			_, live, err := checkClosingComputer(ctx, tx, op, c, now)
-			if err == nil && !checkpointSettled(live, op, now) {
+			if err == nil && !checkpointSettled(live, vm, op, now) {
 				err = deletionChanged("checkpoint")
 			}
 			return err
@@ -253,15 +262,16 @@ func canCheckpoint(c closingComputer, now int64) bool {
 		onlyParkOwner(live, value(root.BuilderSlug)) && at >= number(live.VM["startedAt"]) && at <= now+15000 && now-at <= 180000
 }
 
-func checkpointed(live *platformstate.FleetRegistryRecord, requested int64) bool {
+func checkpointed(live *platformstate.FleetRegistryRecord, vm *compute.VmDescription, requested int64) bool {
+	started, err := time.Parse(time.RFC3339Nano, vm.LastStartTimestamp)
 	last := nestedMap(live.VMHome, "lastCheckpoint")
-	return requested > 0 && number(live.VMHome["checkpointAcknowledgedAt"]) == requested && last["instanceId"] == live.VM["instanceId"] &&
+	return err == nil && started.UnixMilli() <= requested && requested > 0 && number(live.VMHome["checkpointAcknowledgedAt"]) == requested && last["instanceId"] == live.VM["instanceId"] &&
 		number(last["completedAt"]) >= requested && number(live.VM["startedAt"]) <= requested
 }
 
-func checkpointSettled(live *platformstate.FleetRegistryRecord, op platformstate.OperationRecord, now int64) bool {
+func checkpointSettled(live *platformstate.FleetRegistryRecord, vm *compute.VmDescription, op platformstate.OperationRecord, now int64) bool {
 	requested := number(live.VMHome["parkRequestedAt"])
-	return checkpointed(live, requested) || now-max(*op.StartedAt, requested) >= closingCheckpointWait
+	return checkpointed(live, vm, requested) || now-max(*op.StartedAt, requested) >= closingCheckpointWait
 }
 
 // checkClosingComputer confirms that the account is still closing, that the
@@ -285,7 +295,7 @@ func checkClosingComputer(ctx context.Context, tx *platformstate.Store, op platf
 	}
 	if root == nil || root.Revision != c.root.Revision || root.RuntimeRestartFence != nil ||
 		value(root.OwnerUID) != owner.UID || value(root.BuilderSlug) != value(j.Slug) ||
-		live == nil || live.VM["instanceId"] != c.live.VM["instanceId"] || live.VMHome["parkRequestedAt"] != c.live.VMHome["parkRequestedAt"] || live.VMInstance != nil && (live.VMInstance["ownerUid"] != owner.UID || live.VMInstance["builderSlug"] != value(j.Slug)) ||
+		!ownComputer(live) || live.VM["instanceId"] != c.live.VM["instanceId"] || live.VMHome["parkRequestedAt"] != c.live.VMHome["parkRequestedAt"] || live.VMInstance != nil && (live.VMInstance["ownerUid"] != owner.UID || live.VMInstance["builderSlug"] != value(j.Slug)) ||
 		live.VMHome["returnOperationId"] != nil || live.VMStopOnPark != nil || live.VMHome["durableRebuildRetiredHome"] != nil {
 		return nil, nil, deletionChanged("computer")
 	}

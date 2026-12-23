@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -200,6 +201,11 @@ func (f *closingFixture) close() {
 	f.plan = plan
 }
 
+func (f *closingFixture) rebuilding(phase string) {
+	f.t.Helper()
+	f.patchGuest(closingRow{"vmHome": closingRow{"durableRebuildCandidate": closingRow{"phase": phase, "uid": f.uid, "instanceId": f.vm.state.ID, "home": f.vm.disks.Home, "sourceGatewayId": f.shared}}})
+}
+
 // The Shared gateway of the owner retired, so it cannot answer an unmount.
 func (f *closingFixture) retireShared() {
 	f.t.Helper()
@@ -336,6 +342,10 @@ func TestPostgresClosingAccountStopsItsComputer(t *testing.T) {
 			f.off()
 			f.failedRetirement(false)
 		}},
+		"computer that was rebuilt": {events: "checkpoint,stop", before: func(f *closingFixture) {
+			f.vm.state.Labels["purpose"] = "octogee-rebuild-candidate"
+			f.rebuilding("promoted")
+		}},
 		"computer without an instance record": {after: func(f *closingFixture) {
 			f.vm.state.Status = "TERMINATED"
 			f.patchGuest(closingRow{"vmInstance": platformstate.Clear})
@@ -410,22 +420,50 @@ func TestPostgresClosingAccountWaitsForACheckpoint(t *testing.T) {
 }
 
 func TestPostgresClosingAccountIgnoresACheckpointFromBeforeARestart(t *testing.T) {
+	for name, restart := range map[string]func(*closingFixture){
+		"recorded": func(f *closingFixture) {
+			rt := f.guest()
+			rt.VM["startedAt"] = f.now
+			f.patchGuest(closingRow{"vm": rt.VM})
+		},
+		"seen by the provider only": func(f *closingFixture) {
+			f.vm.state.LastStartTimestamp = time.UnixMilli(f.now).UTC().Format(time.RFC3339Nano)
+		},
+	} {
+		for reads := 1; reads <= 3; reads++ {
+			t.Run(fmt.Sprintf("%s, read %d", name, reads), func(t *testing.T) {
+				f, left := newClosingFixture(t), reads
+				f.close()
+				f.vm.observed = func() {
+					root, err := f.db.Gateways.GetRoot(t.Context(), f.id)
+					f.check(err)
+					if f.guest().VMHome["checkpointAcknowledgedAt"] == nil || root.DesiredStatus != "paused" {
+						return
+					}
+					if left--; left == 0 {
+						f.vm.observed = nil
+						restart(f)
+					}
+				}
+				if _, err := f.run(14 * time.Minute); f.vm.observed != nil || f.vm.state.Status != "RUNNING" {
+					t.Fatalf("restarted computer %s, %v: %v", f.vm.state.Status, f.vm.events, err)
+				}
+				f.wantClosed("checkpoint,stop")
+			})
+		}
+	}
+}
+
+func TestPostgresClosingAccountLeavesAComputerThatARebuildTakes(t *testing.T) {
 	f := newClosingFixture(t)
 	f.close()
 	f.vm.observed = func() {
-		rt := f.guest()
-		root, err := f.db.Gateways.GetRoot(t.Context(), f.id)
-		f.check(err)
-		if rt.VMHome["checkpointAcknowledgedAt"] != nil && root.DesiredStatus == "paused" {
-			f.vm.observed = nil
-			rt.VM["startedAt"] = f.now
-			f.patchGuest(closingRow{"vm": rt.VM})
-		}
+		f.vm.observed = nil
+		f.rebuilding("preparing")
 	}
-	if _, err := f.run(14 * time.Minute); f.vm.observed != nil || f.vm.state.Status != "RUNNING" {
-		t.Fatalf("restarted computer %s, %v: %v", f.vm.state.Status, f.vm.events, err)
+	if status, err := f.run(time.Hour); status == "succeeded" || len(f.vm.events) > 0 {
+		t.Fatalf("suspension %s, %v: %v", status, f.vm.events, err)
 	}
-	f.wantClosed("checkpoint,stop")
 }
 
 func TestPostgresClosingAccountRetiresAGatewayWithoutAComputer(t *testing.T) {
