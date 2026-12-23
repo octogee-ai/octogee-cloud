@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -197,11 +198,11 @@ func TestProjectSaveReportsTheRealFailure(t *testing.T) {
 		failure                               *GitError
 	}{
 		{"private branch merge times out", "vera", "gh", "github_checkpoint_" + githubCheckpointFixtureID, "github_checkpoint_" + githubCheckpointFixtureID, checkpointBranch,
-			CheckoutRepository{Kind: "project-checkpoint"}, "from-github.md", "merge", "git push timed out", &GitError{Code: ErrTimeout}},
+			CheckoutRepository{Kind: "project-checkpoint"}, "from-github.md", "merge", "git timed out", &GitError{Code: ErrTimeout}},
 		{"conflict, then the push is not signed in", "timo", "demo", "demo@71", "demo", "main",
 			CheckoutRepository{Kind: "repository", ID: &id}, "README.md", "push", "git failed (status 128)", refused},
-		{"rebase fails without a conflict", "ruth", "demo", "demo@71", "demo", "main",
-			CheckoutRepository{Kind: "repository", ID: &id}, "from-laptop.md", "rebase", "git failed (status 1)", refused},
+		{"join fails without a conflict", "ruth", "demo", "demo@71", "demo", "main",
+			CheckoutRepository{Kind: "repository", ID: &id}, "from-laptop.md", "merge-tree", "git failed (status 128)", refused},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, _ := pushableCheckout(t, tc.slug)
@@ -220,7 +221,7 @@ func TestProjectSaveReportsTheRealFailure(t *testing.T) {
 
 			failed := false
 			runner := func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
-				if !failed && slices.Contains(args, tc.fails) && !slices.Contains(args, "--abort") {
+				if !failed && slices.Contains(args, tc.fails) {
 					failed = true
 					return "", tc.failure
 				}
@@ -240,90 +241,214 @@ func TestProjectSaveReportsTheRealFailure(t *testing.T) {
 	}
 }
 
-func TestProjectSaveLeavesNoConflictMarkersWhenTheRequestEnds(t *testing.T) {
+// The checkout is live: its owner or agent can be in the middle of a merge, or
+// change files while a save runs.
+func TestProjectSaveRespectsWorkInProgress(t *testing.T) {
 	const branch = "octogee-" + githubCheckpointFixtureID
-	f, _ := pushableCheckout(t, "iris")
-	remote := filepath.Join(f.root, "store", "iris", "github_checkpoint_"+githubCheckpointFixtureID+".git")
+	setup := func(t *testing.T, slug string, arrived map[string]string) (f guardFixture, work, remote string, save func(GitRunner) (CommitAndPushResult, *GitError)) {
+		f, _ = pushableCheckout(t, slug)
+		remote = filepath.Join(f.root, "store", slug, "github_checkpoint_"+githubCheckpointFixtureID+".git")
+		f.git(f.root, "init", "-q", "--bare", "-b", branch, remote)
+		f.git(remote, "config", "http.receivepack", "true")
+		work = f.projectCheckout(slug, "gh", "github_checkpoint_"+githubCheckpointFixtureID, branch)
+		f.git(work, "push", "-q", remote, branch)
+		other := filepath.Join(f.root, "other")
+		f.git(f.root, "clone", "-q", remote, other)
+		for name, content := range arrived {
+			f.write(filepath.Join(other, name), content)
+		}
+		f.git(other, "add", "-A", "-f")
+		f.git(other, "-c", "user.name=o", "-c", "user.email=o@example.invalid", "commit", "-qm", "arrived")
+		f.git(other, "push", "-q", "origin", branch)
+		return f, work, remote, func(runner GitRunner) (CommitAndPushResult, *GitError) {
+			return CommitAndPushWorkspace(t.Context(), runner, work, CommitAndPushOptions{Author: CommitAuthor{Name: "a", Email: "a@example.invalid"}, Message: "save", Repository: CheckoutRepository{Kind: "project-checkpoint"}})
+		}
+	}
+	duringFetch := func(change func()) GitRunner {
+		return func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
+			if args[0] == "fetch" {
+				change()
+			}
+			return DefaultGitRunner(ctx, cwd, args, stdin, timeout)
+		}
+	}
+
+	t.Run("an open merge is saved only once it is resolved", func(t *testing.T) {
+		f, work, remote, save := setup(t, "olga", map[string]string{"README.md": "from GitHub\n"})
+		if res, gerr := save(nil); gerr != nil || res.PushError != checkpointConflictMsg {
+			t.Fatalf("save: %+v %+v", res, gerr)
+		}
+		before := f.git(remote, "rev-parse", branch)
+		if _, gerr := DefaultGitRunner(t.Context(), work, []string{"merge", "refs/remotes/origin/" + branch}, "", 0); gerr == nil {
+			t.Fatal("the fixture must conflict")
+		}
+		if res, gerr := save(nil); gerr == nil || gerr.Code != ErrUnfinishedMerge {
+			t.Fatalf("an unresolved merge was saved: %+v %+v", res, gerr)
+		}
+		if f.git(remote, "rev-parse", branch) != before || f.git(work, "show", "HEAD:README.md") != "gh edited" {
+			t.Fatal("conflict markers were committed or pushed")
+		}
+		f.write(filepath.Join(work, "README.md"), "gh edited\n")
+		f.git(work, "add", "README.md")
+		if res, gerr := save(nil); gerr != nil || !res.Pushed {
+			t.Fatalf("a merge resolved in favour of this side must be saved: %+v %+v", res, gerr)
+		}
+		if got := f.git(remote, "show", branch+":README.md"); got != "gh edited" || f.git(remote, "merge-base", "--is-ancestor", before, branch) != "" {
+			t.Fatalf("the resolution was not pushed: %q", got)
+		}
+	})
+
+	t.Run("a resolved merge keeps the other side's project files", func(t *testing.T) {
+		f, work, remote, save := setup(t, "thea", map[string]string{"README.md": "from GitHub\n", ".octogee/avatar.svg": "<svg/>\n"})
+		if res, gerr := save(nil); gerr != nil || res.PushError != checkpointConflictMsg {
+			t.Fatalf("save: %+v %+v", res, gerr)
+		}
+		_, _ = DefaultGitRunner(t.Context(), work, []string{"merge", "refs/remotes/origin/" + branch}, "", 0)
+		f.write(filepath.Join(work, "README.md"), "both\n")
+		f.git(work, "add", "README.md")
+		if res, gerr := save(nil); gerr != nil || !res.Pushed {
+			t.Fatalf("save: %+v %+v", res, gerr)
+		}
+		if got := f.git(remote, "show", branch+":README.md") + f.git(remote, "show", branch+":.octogee/avatar.svg"); got != "both<svg/>" {
+			t.Fatalf("the merge dropped one side: %q", got)
+		}
+	})
+
+	// The save can end after Git moved to the newer commits but before it could
+	// clear its note.
+	t.Run("a finished join does not hold back later edits", func(t *testing.T) {
+		f, work, remote, save := setup(t, "ravi", map[string]string{"notes.md": "from GitHub\n"})
+		res, gerr := save(func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
+			out, gerr := DefaultGitRunner(ctx, cwd, args, stdin, timeout)
+			if args[0] == "merge" {
+				f.write(filepath.Join(work, "notes.md"), "edited here\n")
+				return "", &GitError{Code: ErrTimeout}
+			}
+			return out, gerr
+		})
+		if gerr != nil || res.PushError != "git timed out" {
+			t.Fatalf("save: %+v %+v", res, gerr)
+		}
+		if res, gerr = save(nil); gerr != nil || !res.Pushed || f.git(remote, "show", branch+":notes.md") != "edited here" {
+			t.Fatalf("the next save must work: %+v %+v", res, gerr)
+		}
+	})
+
+	t.Run("a conflict leaves files written during the save alone", func(t *testing.T) {
+		f, work, _, save := setup(t, "emil", map[string]string{"README.md": "from GitHub\n"})
+		res, gerr := save(duringFetch(func() {
+			f.write(filepath.Join(work, "README.md"), "typed meanwhile\n")
+			f.write(filepath.Join(work, "draft.md"), "mine\n")
+		}))
+		if gerr != nil || res.PushError != checkpointConflictMsg {
+			t.Fatalf("save: %+v %+v", res, gerr)
+		}
+		readme, _ := os.ReadFile(filepath.Join(work, "README.md"))
+		draft, _ := os.ReadFile(filepath.Join(work, "draft.md"))
+		if got := string(readme) + string(draft); got != "typed meanwhile\nmine\n" {
+			t.Fatalf("live edits were lost: %q", got)
+		}
+	})
+
+	t.Run("incoming files never replace unsaved ones", func(t *testing.T) {
+		f, work, remote, save := setup(t, "iris", map[string]string{"notes.md": "from GitHub\n"})
+		res, gerr := save(duringFetch(func() { f.write(filepath.Join(work, "notes.md"), "typed meanwhile\n") }))
+		if gerr != nil || res.Pushed || res.PushError != joinBlockedMsg+": notes.md" {
+			t.Fatalf("save: %+v %+v", res, gerr)
+		}
+		if raw, _ := os.ReadFile(filepath.Join(work, "notes.md")); string(raw) != "typed meanwhile\n" {
+			t.Fatalf("the unsaved file was replaced: %q", raw)
+		}
+		if res, gerr = save(nil); gerr != nil || res.PushError != checkpointConflictMsg || f.git(remote, "show", branch+":notes.md") != "from GitHub" {
+			t.Fatalf("the next save must report the conflict: %+v %+v", res, gerr)
+		}
+	})
+
+	t.Run("incoming files never replace ignored ones", func(t *testing.T) {
+		f, work, _, save := setup(t, "nils", map[string]string{".env": "from GitHub\n"})
+		f.write(filepath.Join(work, ".gitignore"), ".env\n")
+		f.write(filepath.Join(work, ".env"), "local\n")
+		res, gerr := save(nil)
+		raw, _ := os.ReadFile(filepath.Join(work, ".env"))
+		if gerr != nil || res.PushError != joinBlockedMsg+": .env" || string(raw) != "local\n" {
+			t.Fatalf("save: %+v %+v, .env %q", res, gerr, raw)
+		}
+	})
+}
+
+// A merge that is killed while Git writes the incoming files leaves some of
+// them behind with nothing to abort.
+func TestProjectSaveNeverSavesTheFilesOfAKilledMerge(t *testing.T) {
+	const branch, files = "octogee-" + githubCheckpointFixtureID, 3000
+	f, _ := pushableCheckout(t, "alma")
+	remote := filepath.Join(f.root, "store", "alma", "github_checkpoint_"+githubCheckpointFixtureID+".git")
 	f.git(f.root, "init", "-q", "--bare", "-b", branch, remote)
 	f.git(remote, "config", "http.receivepack", "true")
-	work := f.projectCheckout("iris", "gh", "github_checkpoint_"+githubCheckpointFixtureID, branch)
+	f.git(remote, "config", "receive.autogc", "false")
+	work := f.projectCheckout("alma", "gh", "github_checkpoint_"+githubCheckpointFixtureID, branch)
+	data := func(root string, i int) string { return filepath.Join(root, "data", fmt.Sprintf("%04d.txt", i)) }
+	for i := range files {
+		f.write(data(work, i), "base\n")
+	}
+	f.git(work, "add", "data")
+	f.git(work, "-c", "user.name=p", "-c", "user.email=p@example.invalid", "commit", "-qm", "data")
 	f.git(work, "push", "-q", remote, branch)
 	other := filepath.Join(f.root, "other")
 	f.git(f.root, "clone", "-q", remote, other)
-	f.write(filepath.Join(other, "README.md"), "from GitHub\n")
+	for i := range files {
+		f.write(data(other, i), "from elsewhere\n")
+	}
 	f.git(other, "-c", "user.name=o", "-c", "user.email=o@example.invalid", "commit", "-qam", "arrived")
 	f.git(other, "push", "-q", "origin", branch)
+	arrived := f.git(other, "rev-parse", "HEAD")
 
-	request, end := context.WithCancel(t.Context())
-	defer end()
-	runner := func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
-		out, gerr := DefaultGitRunner(ctx, cwd, args, stdin, timeout)
-		if gerr != nil && slices.Contains(args, "merge") {
-			end()
+	save := func(runner GitRunner) (CommitAndPushResult, *GitError) {
+		return CommitAndPushWorkspace(t.Context(), runner, work, CommitAndPushOptions{Author: CommitAuthor{Name: "a", Email: "a@example.invalid"}, Message: "save", Repository: CheckoutRepository{Kind: "project-checkpoint"}})
+	}
+	unsaved := filepath.Join(work, "typed-meanwhile.txt")
+	killer := func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
+		if args[0] == "fetch" {
+			f.write(unsaved, "mine\n")
 		}
-		return out, gerr
-	}
-	res, gerr := CommitAndPushWorkspace(request, runner, work, CommitAndPushOptions{Author: CommitAuthor{Name: "a", Email: "a@example.invalid"}, Message: "save", Repository: CheckoutRepository{Kind: "project-checkpoint"}})
-	if gerr != nil || request.Err() == nil || res.Pushed || res.PushError != checkpointConflictMsg {
-		t.Fatalf("save: %+v %+v", res, gerr)
-	}
-	if got := f.git(work, "show", "HEAD:README.md") + "|" + f.git(work, "status", "--porcelain=v1"); got != "gh edited|" {
-		t.Fatalf("the ended save left the checkout unsettled: %q", got)
-	}
-}
-
-// A conflict that could not be undone must never be saved as if it were
-// resolved, and the checkout must work again once the merge is gone.
-func TestProjectSaveRefusesAMergeThatCouldNotBeUndone(t *testing.T) {
-	const checkpointBranch = "octogee-" + githubCheckpointFixtureID
-	id := int64(71)
-	for _, tc := range []struct {
-		action, slug, repo, remote, branch string
-		kind                               CheckoutRepository
-	}{
-		{"merge", "olga", "github_checkpoint_" + githubCheckpointFixtureID, "github_checkpoint_" + githubCheckpointFixtureID, checkpointBranch, CheckoutRepository{Kind: "project-checkpoint"}},
-		{"rebase", "emil", "demo@71", "demo", "main", CheckoutRepository{Kind: "repository", ID: &id}},
-	} {
-		t.Run(tc.action, func(t *testing.T) {
-			f, _ := pushableCheckout(t, tc.slug)
-			remote := filepath.Join(f.root, "store", tc.slug, tc.remote+".git")
-			f.git(f.root, "init", "-q", "--bare", "-b", tc.branch, remote)
-			f.git(remote, "config", "http.receivepack", "true")
-			work := f.projectCheckout(tc.slug, tc.remote, tc.repo, tc.branch)
-			f.git(work, "push", "-q", remote, tc.branch)
-			other := filepath.Join(f.root, "other")
-			f.git(f.root, "clone", "-q", remote, other)
-			f.write(filepath.Join(other, "README.md"), "from elsewhere\n")
-			f.git(other, "-c", "user.name=o", "-c", "user.email=o@example.invalid", "commit", "-qam", "arrived")
-			f.git(other, "push", "-q", "origin", tc.branch)
-			arrived := f.git(other, "rev-parse", "HEAD")
-
-			save := func(runner GitRunner) (CommitAndPushResult, *GitError) {
-				return CommitAndPushWorkspace(t.Context(), runner, work, CommitAndPushOptions{Author: CommitAuthor{Name: "a", Email: "a@example.invalid"}, Message: "save", Repository: tc.kind})
-			}
-			stuck := func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
-				if slices.Contains(args, "--abort") {
-					return "", &GitError{Code: ErrTimeout}
+		if args[0] == "merge" {
+			running, kill := context.WithCancel(ctx)
+			defer kill()
+			go func() {
+				for running.Err() == nil {
+					if st, err := os.Stat(data(work, 0)); err == nil && st.Size() == int64(len("from elsewhere\n")) {
+						kill()
+					}
 				}
-				return DefaultGitRunner(ctx, cwd, args, stdin, timeout)
-			}
-			if res, gerr := save(stuck); gerr == nil || gerr.Code != ErrUnfinishedMerge {
-				t.Fatalf("a conflict that stayed in the checkout was reported as an ordinary result: %+v %+v", res, gerr)
-			}
-			head := f.git(work, "rev-parse", "HEAD")
-			if res, gerr := save(nil); gerr == nil || gerr.Code != ErrUnfinishedMerge {
-				t.Fatalf("the next save must be refused: %+v %+v", res, gerr)
-			}
-			if got := f.git(work, "rev-parse", "HEAD") + f.git(remote, "rev-parse", tc.branch); got != head+arrived {
-				t.Fatal("conflict markers were committed or pushed")
-			}
-			f.git(work, tc.action, "--abort")
-			if res, gerr := save(nil); gerr != nil || res.PushError != checkpointConflictMsg {
-				t.Fatalf("saving must work again after the merge was undone: %+v %+v", res, gerr)
-			}
-			if got := f.git(work, "status", "--porcelain=v1"); got != "" || strings.Contains(f.git(work, "show", "HEAD:README.md"), "<<<<") {
-				t.Fatalf("checkout left unsettled: %q", got)
-			}
-		})
+			}()
+			return DefaultGitRunner(running, cwd, args, stdin, timeout)
+		}
+		return DefaultGitRunner(ctx, cwd, args, stdin, timeout)
+	}
+	res, gerr := save(killer)
+	changed := strings.Count(f.git(work, "diff", "--name-only"), "data/")
+	if changed == 0 || changed == files {
+		t.Fatalf("the merge was not killed in the middle: %d files changed, %+v %+v", changed, res, gerr)
+	}
+	if gerr == nil || gerr.Code != ErrUnfinishedMerge {
+		t.Fatalf("files of a killed merge were reported as an ordinary result: %+v %+v", res, gerr)
+	}
+
+	head := f.git(work, "rev-parse", "HEAD")
+	if res, gerr := save(nil); gerr == nil || gerr.Code != ErrUnfinishedMerge {
+		t.Fatalf("the next save must be refused: %+v %+v", res, gerr)
+	}
+	if got := f.git(work, "rev-parse", "HEAD") + f.git(remote, "rev-parse", branch); got != head+arrived {
+		t.Fatal("files of a killed merge were committed or pushed")
+	}
+	if raw, err := os.ReadFile(unsaved); err != nil || string(raw) != "mine\n" {
+		t.Fatalf("the owner's unsaved file was thrown away: %q %v", raw, err)
+	}
+
+	f.git(work, "checkout", "-q", "HEAD", "--", "data")
+	if res, gerr := save(nil); gerr != nil || !res.Pushed {
+		t.Fatalf("saving must work again once the merge's files are restored: %+v %+v", res, gerr)
+	}
+	if got := f.git(remote, "show", branch+":data/2999.txt") + "|" + f.git(remote, "show", branch+":typed-meanwhile.txt") + "|" + f.git(remote, "show", branch+":README.md"); got != "from elsewhere|mine|gh edited" {
+		t.Fatalf("the project lost one side: %q", got)
 	}
 }

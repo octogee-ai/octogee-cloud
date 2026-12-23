@@ -267,7 +267,7 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 			case workspace.ErrRepoMismatch:
 				writeJSON(w, http.StatusConflict, map[string]any{"error": "The project checkout belongs to another repository; nothing was saved.", "code": gerr.Code})
 			case workspace.ErrUnfinishedMerge:
-				writeJSON(w, http.StatusConflict, map[string]any{"error": "A merge in the checkout could not be undone. Finish or abort it, then save again.", "code": gerr.Code})
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "The save stopped: " + gerr.Message + ".", "code": gerr.Code, "paths": gerr.Paths})
 			case workspace.ErrWorkspaceBusy:
 				writeJSON(w, http.StatusConflict, map[string]any{"error": "Workspace is busy; retry shortly.", "code": gerr.Code})
 			default:
@@ -277,7 +277,7 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 		}
 		if res.PushError != "" {
 			writeJSON(w, http.StatusBadGateway, map[string]any{
-				"error":           "Commit was created locally, but the remote rejected the push. Do not build or publish until a later commit succeeds.",
+				"error":           "The changes are not on the remote yet: " + res.PushError + ". Do not build or publish until a later commit succeeds.",
 				"code":            "PUSH_FAILED",
 				"committed":       res.Committed,
 				"pushed":          false,

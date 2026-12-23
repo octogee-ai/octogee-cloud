@@ -136,7 +136,8 @@ func TestPopulatedGitlinkIsRemovedBeforeEveryRunnerCommand(t *testing.T) {
 		{"merge-base", "--is-ancestor", "HEAD", "HEAD"},
 		{"merge", "--ff-only", "HEAD"},
 		{"-c", "user.name=a", "-c", "user.email=a@example.invalid", "commit", "--no-verify", "-am", "c"},
-		{"-c", "user.name=a", "-c", "user.email=a@example.invalid", "rebase", endOfOptions, "HEAD"},
+		{"-c", "user.name=a", "-c", "user.email=a@example.invalid", "commit-tree", "HEAD^{tree}", "-m", "c"},
+		{"merge-tree", "--write-tree", "HEAD", "HEAD"},
 	} {
 		f.stageGitlink("nested")
 		log.Reset()
