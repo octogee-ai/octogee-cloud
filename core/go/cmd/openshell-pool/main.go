@@ -137,7 +137,10 @@ func run(ctx context.Context, path string) error {
 	// Validate transport before initializing persistent state.
 	// The command is the private container's namespace init. Its exit
 	// tears down all workers, including after an unexpected CLI re-exec.
-	// Local qualification uses the library with disposable fixtures only.
+	// The Linux CLI launcher installs denyChildren before exec. It permits
+	// threads only (see TestProviderCannotDetach), so every process here
+	// is a direct child reaped by exec.Cmd.Wait. A separate wait(-1) loop
+	// would race those waits. Local proofs use the library outside service mode.
 	if runtime.GOOS != "linux" || os.Getpid() != 1 {
 		return errors.New("run the TEST controller as PID 1 in its own Linux container")
 	}

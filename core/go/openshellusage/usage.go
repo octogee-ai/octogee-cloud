@@ -142,8 +142,10 @@ func pairBoot(boot []*Event, q Query) (map[attempt]evidence, bool, error) {
 		return nil, false, nil
 	}
 	pairs := make(map[attempt]evidence, len(boot)/2)
-	var anchor, previous int64
-	var clockConflict, anchored bool
+	// For each possible UTC anchor, retain the earliest feasible last
+	// timestamp. A later candidate can never enable more future sequences.
+	previous, next := map[int64]int64{}, map[int64]int64{}
+	first := true
 	for len(boot) > 0 {
 		end := 1
 		collision := false
@@ -158,22 +160,17 @@ func pairBoot(boot []*Event, q Query) (map[attempt]evidence, bool, error) {
 		if !collision {
 			deliveries = deliveries[:1]
 		}
-		// Even disputed payloads may agree about the source clock.
-		// Keep a shared anchor and the earliest possible monotonic sample.
-		// A disagreement must not select a winner by delivery order.
-		var sharedAnchor, earliest, latest int64
-		agree := true
-		for i, e := range deliveries {
+		clear(next)
+		for _, e := range deliveries {
 			if err := Validate(*e); err != nil {
 				return nil, false, err
 			}
-			if i == 0 {
-				sharedAnchor = e.UnixMS - e.MonotonicMS
-				earliest = e.MonotonicMS
+			anchor := e.UnixMS - e.MonotonicMS
+			if lower, ok := previous[anchor]; first || ok && e.MonotonicMS >= lower {
+				if best, seen := next[anchor]; !seen || e.MonotonicMS < best {
+					next[anchor] = e.MonotonicMS
+				}
 			}
-			agree = agree && sharedAnchor == e.UnixMS-e.MonotonicMS
-			earliest = min(earliest, e.MonotonicMS)
-			latest = max(latest, e.MonotonicMS)
 			if e.TenantID != q.TenantID || e.BuilderID != q.BuilderID {
 				continue
 			}
@@ -190,18 +187,10 @@ func pairBoot(boot []*Event, q Query) (map[attempt]evidence, bool, error) {
 			*endpoint = e
 			pairs[key] = p
 		}
-		if agree {
-			if !anchored {
-				anchor = sharedAnchor
-				anchored = true
-			}
-			if anchor != sharedAnchor || latest < previous {
-				clockConflict = true
-			}
-			previous = max(previous, earliest)
-		}
+		first = false
+		previous, next = next, previous
 	}
-	return pairs, clockConflict, nil
+	return pairs, len(previous) == 0, nil
 }
 
 type projection struct {

@@ -431,6 +431,18 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.Header().Set("Content-Type", "application/json")
+		// Interrupt a blocked write on peer or parent cancellation.
+		// Join before relinquishing the writer or reusing the connection.
+		interrupted := make(chan struct{})
+		stop := context.AfterFunc(r.Context(), func() {
+			defer close(interrupted)
+			_ = controller.SetWriteDeadline(time.Now())
+		})
+		defer func() {
+			if !stop() {
+				<-interrupted
+			}
+		}()
 		_, _ = w.Write(append(response, '\n'))
 	}
 }

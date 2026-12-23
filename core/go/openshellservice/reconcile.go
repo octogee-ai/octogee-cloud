@@ -263,6 +263,8 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 	write := completedWrite{id: id}
 	var started, released bool
 	var leaseTx *lifecycleTransaction
+	var leaseEnd time.Time
+	expired := false
 	var result pool.Result
 	// Every read after a lock wait needs a fresh snapshot, regardless of
 	// the session's default isolation level.
@@ -299,6 +301,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 					return pool.ErrStale
 				}
 				if !now.Before(p.ExpiresAt) {
+					expired = true
 					return observeClock(ctx, tx, now, pool.ErrStale)
 				}
 			}
@@ -335,7 +338,8 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 		// can only shorten available time. Fenced cleanup has no lease limit.
 		lease := ctx
 		if p.Phase == "reserved" || p.Phase == "active" {
-			lease, endLease = context.WithDeadline(ctx, sampled.Add(p.ExpiresAt.Sub(now)))
+			leaseEnd = sampled.Add(p.ExpiresAt.Sub(now))
+			lease, endLease = context.WithDeadline(ctx, leaseEnd)
 			tx.commitCtx = lease
 			if lease.Err() != nil {
 				return pool.ErrStale
@@ -379,7 +383,10 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			// Nest the refreshed budget so it can never extend the first.
 			cancelFirst := endLease
 			var cancelRefresh context.CancelFunc
-			lease, cancelRefresh = context.WithDeadline(lease, sampled.Add(p.ExpiresAt.Sub(now)))
+			if refreshed := sampled.Add(p.ExpiresAt.Sub(now)); refreshed.Before(leaseEnd) {
+				leaseEnd = refreshed
+			}
+			lease, cancelRefresh = context.WithDeadline(lease, leaseEnd)
 			endLease = func() { cancelRefresh(); cancelFirst() }
 			tx.commitCtx = lease
 		}
@@ -465,7 +472,9 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 	// must be visible even when the provider also failed.
 	// Once COMMIT was sent, only its successful transaction can erase
 	// the intent. A lost rejection cannot reopen a lease after clock rollback.
-	write.uncertain = leaseTx != nil && leaseTx.commitAttempted
+	// Preserve expiry even when recording the clock floor failed, or the
+	// local monotonic lease ended while the database clock stood still.
+	write.uncertain = expired || (!leaseEnd.IsZero() && !time.Now().Before(leaseEnd)) || leaseTx != nil && leaseTx.commitAttempted
 	if token != "" && (!released || err != nil) {
 		if releaseErr := s.completeWrite(token, write); releaseErr != nil {
 			err = errors.Join(err, releaseErr)

@@ -286,6 +286,27 @@ func TestJournalIdentitySurvivesRetryAndReboot(t *testing.T) {
 	}
 }
 
+func TestNoFeasibleTimeline(t *testing.T) {
+	for _, caseName := range []string{"incompatible anchors", "monotonic gap"} {
+		t.Run(caseName, func(t *testing.T) {
+			rows := pair(1, 10, 15, "kept")
+			rows[1].Sequence = 3
+			left, right := pair(2, 5, 20, "disputed")[0], pair(2, 20, 30, "other")[0]
+			if caseName == "incompatible anchors" {
+				left.UnixMS++
+				right.UnixMS += 2
+			}
+			rows = append(rows, left, right)
+			for range 2 {
+				if r := report(t, rows, window); r.BuilderMS != 0 || r.SessionMS != 0 || r.Pending == 0 {
+					t.Fatal(r)
+				}
+				slices.Reverse(rows)
+			}
+		})
+	}
+}
+
 func TestCollisionsPreserveSharedClockDispute(t *testing.T) {
 	rows := pair(1, 0, 1000, "a")
 	shifted := pair(3, 1100, 1500, "other")[0]

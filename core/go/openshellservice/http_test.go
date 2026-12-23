@@ -140,8 +140,13 @@ func TestCollectBoundedBatch(t *testing.T) {
 		{"[" + event + "]{}", 400},
 		{"[]", 400},
 	} {
+		b.calls = nil
+		wantCalls := 0
+		if v.want == 204 {
+			wantCalls = 1
+		}
 		w := post(h, "worker", "collect", v.batch)
-		if w.Code != v.want || len(b.calls) != 1 {
+		if w.Code != v.want || len(b.calls) != wantCalls {
 			t.Fatalf("batch %d bytes status %d calls %v", len(v.batch), w.Code, b.calls)
 		}
 	}
@@ -320,32 +325,45 @@ func (p pipeResponse) SetReadDeadline(d time.Time) error  { return p.conn.SetRea
 func (p pipeResponse) SetWriteDeadline(d time.Time) error { return p.conn.SetWriteDeadline(d) }
 func (p pipeResponse) Write(data []byte) (int, error)     { return p.conn.Write(data) }
 
-func TestStalledReportReleasesTenantWriterOnDeadline(t *testing.T) {
-	h, err := service.NewHandler(&largeReport{}, []service.Principal{principal("reporter")})
-	requireOK(t, err)
-	body := `{"tenantId":"tenant-a","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`
-	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-	defer cancel()
-	req := httptest.NewRequestWithContext(ctx, "POST", "https://pool.test/v1/report", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req.TLS = clientState("reporter")
-	conn, peer := net.Pipe()
-	defer conn.Close()
-	defer peer.Close()
-	done := make(chan struct{})
-	go func() { defer close(done); h.ServeHTTP(pipeResponse{httptest.NewRecorder(), conn}, req) }()
-	first := make([]byte, 1)
-	peer.SetReadDeadline(time.Now().Add(time.Second))
-	if _, err := peer.Read(first); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("stalled write survived deadline")
-	}
-	if got := post(h, "reporter", "report", body); got.Code != 200 {
-		t.Fatal("tenant writer retained", got.Code)
+func TestStalledReportReleasesTenantWriter(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		t.Run(fmt.Sprintf("canceled=%t", early), func(t *testing.T) {
+			h, err := service.NewHandler(&largeReport{}, []service.Principal{principal("reporter")})
+			requireOK(t, err)
+			body := `{"tenantId":"tenant-a","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if early {
+				ctx, cancel = context.WithCancel(t.Context())
+			} else {
+				ctx, cancel = context.WithTimeout(t.Context(), 200*time.Millisecond)
+			}
+			defer cancel()
+			req := httptest.NewRequestWithContext(ctx, "POST", "https://pool.test/v1/report", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.TLS = clientState("reporter")
+			conn, peer := net.Pipe()
+			defer conn.Close()
+			defer peer.Close()
+			done := make(chan struct{})
+			go func() { defer close(done); h.ServeHTTP(pipeResponse{httptest.NewRecorder(), conn}, req) }()
+			first := make([]byte, 1)
+			peer.SetReadDeadline(time.Now().Add(time.Second))
+			if _, err := peer.Read(first); err != nil {
+				t.Fatal(err)
+			}
+			if early {
+				cancel()
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("stalled write survived deadline")
+			}
+			if got := post(h, "reporter", "report", body); got.Code != 200 {
+				t.Fatal("tenant writer retained", got.Code)
+			}
+		})
 	}
 }
 
@@ -675,6 +693,16 @@ func TestStalledUploadReleasesVerifierLane(t *testing.T) {
 	}
 }
 
+type shortBodyDeadline struct{ http.ResponseWriter }
+
+func (w shortBodyDeadline) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w shortBodyDeadline) SetReadDeadline(d time.Time) error {
+	if !d.IsZero() {
+		d = time.Now().Add(150 * time.Millisecond)
+	}
+	return http.NewResponseController(w.ResponseWriter).SetReadDeadline(d)
+}
+
 func TestHTTP1ReadDeadlineEndsWithBody(t *testing.T) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	requireOK(t, err)
@@ -689,7 +717,7 @@ func TestHTTP1ReadDeadlineEndsWithBody(t *testing.T) {
 	p.SHA256 = fmt.Sprintf("%x", sha256.Sum256(der))
 	h, err := service.NewHandler(&slowInspection{}, []service.Principal{p})
 	requireOK(t, err)
-	srv := httptest.NewUnstartedServer(h)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { h.ServeHTTP(shortBodyDeadline{w}, r) }))
 	srv.TLS = &tls.Config{ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13}
 	srv.Config.ReadTimeout = 150 * time.Millisecond
 	srv.Config.ReadHeaderTimeout = 2 * time.Second
@@ -771,7 +799,6 @@ func (w *watchedDeadline) SetWriteDeadline(d time.Time) error { w.write = d; ret
 
 func TestPerRequestDeadlines(t *testing.T) {
 	b := &busyInspector{busyProvider{started: make(chan struct{}, 1), done: make(chan struct{})}}
-	defer close(b.done)
 	h, err := service.NewHandler(b, []service.Principal{principal("controller")})
 	requireOK(t, err)
 	w := &watchedDeadline{deadlineWriter: deadlineWriter{httptest.NewRecorder()}}
@@ -783,7 +810,9 @@ func TestPerRequestDeadlines(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.TLS = clientState("controller")
 	w.ResponseWriter = httptest.NewRecorder()
-	go h.ServeHTTP(w, req)
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(w, req) }()
+	defer func() { close(b.done); <-done }()
 	select {
 	case <-b.started:
 		if !w.read.IsZero() {

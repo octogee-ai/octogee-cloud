@@ -616,6 +616,11 @@ func TestAmbiguousConfirmationCannotReviveReservation(t *testing.T) {
 	}
 	s.mustCommand(t, ctx, pool.Command{Op: "release", PlacementID: "p0", Epoch: 1, WorkerID: "node", Realm: "realm"})
 	requireOK(t, s.Reconcile(ctx, "p0"))
+	var count int
+	requireOK(t, s.db.QueryRow(ctx, "SELECT count(*) FROM openshell_test.lease_intents").Scan(&count))
+	if count != 0 {
+		t.Fatal("obsolete intent", count)
+	}
 }
 
 func TestAmbiguousRenewalCannotReviveRolledBackLease(t *testing.T) {
@@ -639,6 +644,11 @@ func TestAmbiguousRenewalCannotReviveRolledBackLease(t *testing.T) {
 	c.Op = "release"
 	s.mustCommand(t, ctx, c)
 	requireOK(t, s.Reconcile(ctx, c.PlacementID))
+	var count int
+	requireOK(t, s.db.QueryRow(ctx, "SELECT count(*) FROM openshell_test.lease_intents").Scan(&count))
+	if count != 0 {
+		t.Fatal("obsolete intent", count)
+	}
 }
 
 func TestClockRollbackAfterDeferredExpiry(t *testing.T) {
@@ -781,6 +791,31 @@ func TestCommittedStartCannotBeBackdated(t *testing.T) {
 	}
 }
 
+func TestExpiredObservationBlockedByControlLock(t *testing.T) {
+	s := processService(t)
+	ctx := t.Context()
+	c := confirmedLease(t, s)
+	ahead := shiftedClock(t, s, c.ExpiresAt.Add(time.Second))
+	tx, err := s.db.Begin(ctx)
+	requireOK(t, err)
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, "SELECT FROM openshell_test.control FOR UPDATE")
+	requireOK(t, err)
+	attempt, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, e := ahead.Command(attempt, c); done <- e }()
+	waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
+	cancel()
+	if err := <-done; err == nil {
+		t.Fatal("unrecorded observation")
+	}
+	requireOK(t, tx.Commit(ctx))
+	if _, err := s.Command(ctx, c); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("revived after rollback", err)
+	}
+}
+
 func TestLeaseDeadlineIncludesControlWait(t *testing.T) {
 	for _, op := range []string{"confirm", "renew"} {
 		t.Run(op, func(t *testing.T) {
@@ -826,6 +861,14 @@ func TestLeaseDeadlineIncludesControlWait(t *testing.T) {
 			st, err := s.Inspect(ctx, p.PlacementID)
 			if err != nil || !st.Placement.ExpiresAt.Equal(p.ExpiresAt) || (op == "confirm" && st.Placement.Phase != "reserved") {
 				t.Fatal("late transition committed", st, err)
+			}
+			if op == "renew" {
+				_, err = back.Command(ctx, pool.Command{Op: "renew", WorkerID: p.WorkerID, Realm: p.Realm, PlacementID: p.PlacementID, Epoch: p.Epoch, ExpiresAt: p.ExpiresAt})
+			} else {
+				err = back.Reconcile(ctx, p.PlacementID)
+			}
+			if !errors.Is(err, pool.ErrStale) {
+				t.Fatal("reset monotonic lease on retry", err)
 			}
 		})
 	}

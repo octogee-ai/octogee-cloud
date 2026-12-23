@@ -422,12 +422,17 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
             SELECT body FROM openshell_test.usage_events
             WHERE worker=s.worker AND boot=s.boot AND seq=(d.fact->>'sequence')::bigint
         )
-    ) SELECT
-        (SELECT count(*) FROM (SELECT 1 FROM evidence LIMIT $3) bounded),
+    ), budget AS MATERIALIZED (
+        SELECT count(*) AS n FROM (SELECT 1 FROM evidence LIMIT $3) bounded
+    )
+    SELECT n,'{}'::jsonb,false,false,false,'','' FROM budget WHERE n=$3
+    UNION ALL
+    SELECT (SELECT n FROM budget),
         e.body, s.conflict IS NOT NULL, s.recorded<>s.highest,
         e.late_start,coalesce(p.body->>'expiresAt',''),coalesce(p.body->>'fencedAt','')
         FROM evidence e JOIN openshell_test.usage_sources s USING(worker,boot)
         LEFT JOIN openshell_test.placements p ON e.body->>'kind'='session_stop' AND p.id=e.body->>'placementId'
+        WHERE (SELECT n FROM budget)<$3
         LIMIT $3`, q.TenantID, q.BuilderID, maxEvents+1)
 	if err != nil {
 		return empty, err

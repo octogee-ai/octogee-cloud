@@ -477,6 +477,10 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 		if r.Placement != nil && id != r.Placement.PlacementID {
 			continue
 		}
+		if p.Phase == "fenced" {
+			// No lease operation can commit once the fence wins.
+			batch.Queue("DELETE FROM openshell_test.lease_intents WHERE placement=$1", id)
+		}
 		batch.Queue(`INSERT INTO openshell_test.placements(id,body) VALUES($1,$2)
  ON CONFLICT(id) DO UPDATE SET body=excluded.body,retry_after='-infinity'`, id, p)
 	}
