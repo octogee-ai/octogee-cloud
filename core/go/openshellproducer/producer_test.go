@@ -299,6 +299,60 @@ func BenchmarkAppend256(b *testing.B) {
 	}
 }
 
+func TestInterruptedInitialCheckpoint(t *testing.T) {
+	for _, size := range []int64{0, 17, -1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			dir := privateDir(t)
+			j, err := Open(dir, "node", "boot")
+			if err != nil {
+				t.Fatal(err)
+			}
+			batch := []usage.Event{observation(1)}
+			j.persist = func(name string, body []byte) error {
+				if name != checkpoint {
+					t.Fatal(name)
+				}
+				// Stop the real writer just before its rename.
+				if err := j.writeAtomic(staging, body); err != nil {
+					t.Fatal(err)
+				}
+				return os.ErrClosed
+			}
+			if err := j.Append(batch); !errors.Is(err, errStorage) {
+				t.Fatal(err)
+			}
+			if err := j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 1 {
+				t.Fatal(entries, err)
+			}
+			if size >= 0 {
+				if err := os.Truncate(dir+"/"+entries[0].Name(), size); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if other, err := Open(dir, "node", "other"); err == nil {
+				other.Close()
+				t.Fatal("foreign boot claimed interrupted checkpoint")
+			}
+			j, err = Open(dir, "node", "boot")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer j.Close()
+			if err := j.Append(batch); err != nil {
+				t.Fatal(err)
+			}
+			sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+			if n, err := j.Flush(t.Context(), sender); n != 1 || err != nil {
+				t.Fatal(n, err)
+			}
+		})
+	}
+}
+
 func TestFirstAppendCrashBeforeTailCommit(t *testing.T) {
 	dir := privateDir(t)
 	j, err := Open(dir, "node", "boot")
@@ -306,12 +360,19 @@ func TestFirstAppendCrashBeforeTailCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	batch := []usage.Event{observation(1)}
-	body, err := json.Marshal(batch)
-	if err != nil {
-		t.Fatal(err)
+	c := cursor{First: 1}
+	saved := false
+	j.persist = func(name string, data []byte) error {
+		if name == checkpoint && saved {
+			return os.ErrClosed
+		}
+		err := j.writeAtomic(name, data)
+		if name == c.file() && err == nil {
+			saved = true
+		}
+		return err
 	}
-	c, err := j.describe(batch, body)
-	if err != nil || j.save(c.file(), body) != nil || j.Close() != nil {
+	if err := j.Append(batch); !errors.Is(err, errStorage) || !saved || j.Close() != nil {
 		t.Fatal("simulate first append interruption", err)
 	}
 	j, err = Open(dir, "node", "boot")
@@ -495,5 +556,45 @@ func TestReopenInterruptedStagingAndAcknowledgedDuplicate(t *testing.T) {
 	}
 	if len(sent) != 2 || <-sent != 1 || <-sent != 2 {
 		t.Fatal("lost pending batch or replayed acknowledged one")
+	}
+}
+
+func TestRejectedOpenPreservesStaging(t *testing.T) {
+	for _, scenario := range []string{"alone", "foreign", "identity", "unknown"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := privateDir(t)
+			boot := "boot"
+			if scenario == "identity" || scenario == "unknown" {
+				j, err := Open(dir, "node", boot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = j.Append([]usage.Event{observation(1)}); err != nil {
+					t.Fatal(err)
+				}
+				if err = j.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "identity" {
+					boot = "other"
+				}
+			}
+			if scenario == "foreign" || scenario == "unknown" {
+				if err := os.WriteFile(dir+"/foreign", []byte("mine"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			path := dir + "/" + staging
+			if err := os.WriteFile(path, []byte("retained"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if j, err := Open(dir, "node", boot); err == nil {
+				j.Close()
+				t.Fatal("opened unverified directory")
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != "retained" {
+				t.Fatal("lost staging", err)
+			}
+		})
 	}
 }

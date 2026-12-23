@@ -69,7 +69,12 @@ func (s *Sender) send(ctx context.Context, body []byte) error {
 		return errors.New("TEST meter delivery unconfirmed")
 	}
 	defer response.Body.Close()
+	// A response can win the transport race with cancellation. Only a
+	// definitive acknowledgment takes precedence over the caller's error.
 	if response.StatusCode != http.StatusNoContent {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return errors.New("TEST meter did not acknowledge the batch")
 	}
 	return nil

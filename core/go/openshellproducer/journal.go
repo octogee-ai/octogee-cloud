@@ -87,6 +87,7 @@ type Journal struct {
 	pending    []cursor
 	failed     bool
 	legacyTail bool
+	fresh      bool
 	staged     bool
 	persist    func(string, []byte) error
 }
@@ -155,6 +156,20 @@ func (j *Journal) failLocked() {
 	}
 }
 
+// Until the first rename there is no checkpoint to identify this journal.
+// Scope the temporary name to the expected worker and boot even if a crash
+// precedes the first byte written. Neither identifier can contain a NUL.
+func (j *Journal) initialStage() string {
+	return fmt.Sprintf(".openshell-meter.init-%x", sha256.Sum256([]byte(j.ack.Worker+"\x00"+j.ack.Boot)))
+}
+
+func (j *Journal) scratch() string {
+	if j.fresh {
+		return j.initialStage()
+	}
+	return staging
+}
+
 // Durability order is file sync, rename and directory sync. A crash can
 // leave a staging file but only a committed filename represents acceptance.
 func (j *Journal) save(name string, body []byte) error {
@@ -162,7 +177,7 @@ func (j *Journal) save(name string, body []byte) error {
 	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
 		// Only the private scratch files may be reclaimed. The previous
 		// checkpoint and every accepted batch remain intact until sync.
-		if e := j.root.Remove(staging); e != nil && !errors.Is(e, os.ErrNotExist) {
+		if e := j.root.Remove(j.scratch()); e != nil && !errors.Is(e, os.ErrNotExist) {
 			return errStorage
 		}
 		if name != checkpoint {
@@ -214,7 +229,8 @@ func (j *Journal) ensureReserve() error {
 }
 
 func (j *Journal) writeAtomic(name string, body []byte) error {
-	f, err := j.root.OpenFile(staging, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	tmp := j.scratch()
+	f, err := j.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
@@ -238,7 +254,7 @@ func (j *Journal) writeAtomic(name string, body []byte) error {
 		// This is a provisional checkpoint. Publish only after a 204.
 		return nil
 	}
-	if err = j.root.Rename(staging, name); err != nil {
+	if err = j.root.Rename(tmp, name); err != nil {
 		return err
 	}
 	return j.lock.Sync()
@@ -261,19 +277,23 @@ func (j *Journal) recover(syncCheckpoint func() error) error {
 	if err != nil && err != io.EOF || len(names) > maxBatches+3 {
 		return errStorage
 	}
-	if slices.Contains(names, staging) && j.root.Remove(staging) != nil {
-		return errStorage
-	}
-	if !slices.Contains(names, checkpoint) {
-		if len(names) != 0 && !(len(names) == 1 && names[0] == staging) {
+	if len(names) == 1 && names[0] == j.initialStage() {
+		// No committed entries can precede this write. A torn initial
+		// checkpoint is disposable only in this exact directory state.
+		st, err := j.root.Lstat(names[0])
+		if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() & ^os.FileMode(0600) != 0 || st.Size() > maxBody+sha256.Size ||
+			j.root.Remove(names[0]) != nil || syncCheckpoint() != nil {
 			return errStorage
 		}
-		// Nil identifies pre-tail journals only. A crash after the first
-		// batch rename must commit its tail before accepting a retry.
-		empty := j.ack.cursor
-		j.ack.Tail = &empty
-		raw, _ := json.Marshal(j.ack)
-		return j.save(checkpoint, raw)
+		names = nil
+	}
+	if len(names) == 0 {
+		// A drain or rejected input must not commit configuration.
+		j.fresh = true
+		return nil
+	}
+	if !slices.Contains(names, checkpoint) {
+		return errStorage
 	}
 	raw, err := j.load(checkpoint)
 	var ack acknowledgment
@@ -292,6 +312,7 @@ func (j *Journal) recover(syncCheckpoint func() error) error {
 		first = prior
 	}
 	j.ack = ack
+	var duplicate string
 	slices.Sort(names)
 	for _, name := range names {
 		if name == reserve {
@@ -311,9 +332,7 @@ func (j *Journal) recover(syncCheckpoint func() error) error {
 		// The prior writer may have died just after renaming the
 		// checkpoint. Make that rename durable before dropping its batch.
 		if name == ack.file() && sha256.Sum256(body) == ack.Digest {
-			if syncCheckpoint() != nil || j.root.Remove(name) != nil {
-				return errStorage
-			}
+			duplicate = name
 			continue
 		}
 		info, err := j.describe(events, body)
@@ -325,6 +344,20 @@ func (j *Journal) recover(syncCheckpoint func() error) error {
 	// A missing final batch is otherwise indistinguishable from a shorter
 	// queue. A crash may leave a complete batch just ahead of the checkpoint.
 	if ack.Tail != nil && *ack.Tail != ack.cursor && !slices.Contains(j.pending, *ack.Tail) {
+		return errStorage
+	}
+	// Never reclaim anything on the strength of a filename alone.
+	// Validate all committed entries before changing the directory.
+	if slices.Contains(names, staging) {
+		st, err := j.root.Lstat(staging)
+		if err != nil || !st.Mode().IsRegular() || st.Size() > maxBody+sha256.Size {
+			return errStorage
+		}
+	}
+	if duplicate != "" && (syncCheckpoint() != nil || j.root.Remove(duplicate) != nil) {
+		return errStorage
+	}
+	if slices.Contains(names, staging) && j.root.Remove(staging) != nil {
 		return errStorage
 	}
 	tail := j.tail()
@@ -442,6 +475,17 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 	}
 	if len(j.pending) >= maxBatches {
 		return ErrFull
+	}
+	if j.fresh {
+		// Only a validated, gap-free first append can bind this volume.
+		empty := j.ack.cursor
+		j.ack.Tail = &empty
+		initial, _ := json.Marshal(j.ack)
+		if err := j.save(checkpoint, initial); err != nil {
+			j.failLocked()
+			return err
+		}
+		j.fresh = false
 	}
 	err = j.ensureReserve()
 	if err == nil {
