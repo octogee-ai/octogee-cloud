@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
 const defaultCell = "agent_store_01"
@@ -157,7 +158,7 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 			return errors.New("gateway login has a different owner")
 		}
 	}
-	if err := lock("shared-catalog"); err != nil {
+	if err := migration.LockSharedCatalog(ctx, tx); err != nil {
 		return err
 	}
 	var db, admin string
@@ -483,6 +484,9 @@ func (s gatewayStore) revoke(ctx context.Context, tx pgx.Tx, check func() error)
 			return err
 		}
 		if exists {
+			if err := migration.LockSharedCatalog(ctx, tx); err != nil {
+				return err
+			}
 			if err := exec("REVOKE CREATE ON DATABASE " + pgx.Identifier{s.scope}.Sanitize() + " FROM " + pgx.Identifier{name}.Sanitize()); err != nil {
 				return err
 			}
