@@ -860,8 +860,16 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 	if len(reserved) > 0 {
 		args := append([]string{"reset", "-q", "HEAD", "--"}, reserved...)
 		_, _ = runner(ctx, dir, args, "", DefaultGitTimeout)
-		if merging {
-			// The reset also dropped what the other side changed in them.
+		fromRemote := false
+		if merging && cp != "" {
+			fromRemote, gerr = containsCommit(ctx, runner, dir, "MERGE_HEAD", "refs/remotes/origin/"+cp)
+			if gerr != nil && !unreadableCommit(gerr) {
+				return CommitResult{}, gerr
+			}
+		}
+		if fromRemote {
+			// The reset also dropped what the private branch changed in them.
+			// Another local branch is no source for these files.
 			args = append([]string{"diff", "--name-only", "--no-renames", "-z", "HEAD...MERGE_HEAD", "--"}, reserved...)
 			theirs, gerr := runner(ctx, dir, args, "", DefaultGitTimeout)
 			if gerr != nil {
@@ -1153,10 +1161,14 @@ func containsCommit(ctx context.Context, runner GitRunner, dir, commit, head str
 	return gerr == nil, gerr
 }
 
+func unreadableCommit(gerr *GitError) bool {
+	return gerr.Code == ErrGitFailed && gerr.Status == 128
+}
+
 // refuseUnfinishedJoin reads the note joinRemote keeps while it writes files:
 // the commit it moves to, then the files. The note is obsolete once HEAD holds
-// that commit or none of the files is unsaved. A note that cannot be read may
-// mean any file.
+// that commit or none of the files is unsaved. A note that cannot be read or
+// does not end with an empty name was cut off and may mean any file.
 func refuseUnfinishedJoin(ctx context.Context, runner GitRunner, dir string, repo CheckoutRepository) *GitError {
 	gitDir, ok := gitMetadataDir(dir)
 	if !ok {
@@ -1168,12 +1180,12 @@ func refuseUnfinishedJoin(ctx context.Context, runner GitRunner, dir string, rep
 		return nil
 	}
 	target, paths, complete := strings.Cut(string(note), "\x00")
-	complete = complete && err == nil && fullCommitHashRe.MatchString(target)
+	complete = complete && err == nil && strings.HasSuffix(paths, "\x00\x00") && fullCommitHashRe.MatchString(target)
 	if complete {
 		joined, gerr := containsCommit(ctx, runner, dir, target, "HEAD")
-		// Git cannot read a target that a crash lost or damaged. HEAD never moved
-		// to it then, and the files decide.
-		if gerr != nil && !(gerr.Code == ErrGitFailed && gerr.Status == 128) {
+		// A crash can lose or damage the target. HEAD never moved to it then, and
+		// the files decide.
+		if gerr != nil && !unreadableCommit(gerr) {
 			return gerr
 		}
 		if joined {
@@ -1324,7 +1336,7 @@ func joinRemote(ctx context.Context, runner GitRunner, dir, remoteRef string, au
 	if !ok {
 		return string(ErrNotARepo), nil
 	}
-	if err := atomicWriteFile(filepath.Join(gitDir, unfinishedJoinNote), []byte(target+"\x00"+paths), 0o600); err != nil {
+	if err := atomicWriteFile(filepath.Join(gitDir, unfinishedJoinNote), []byte(target+"\x00"+paths+"\x00"), 0o600); err != nil {
 		return "could not prepare the checkout for newer commits", nil
 	}
 	_, gerr = runner(ctx, dir, []string{"merge", "--ff-only", "--no-stat", "--no-overwrite-ignore", endOfOptions, target}, "", DefaultGitCommitTimeout)

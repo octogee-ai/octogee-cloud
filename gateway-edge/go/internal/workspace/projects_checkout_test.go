@@ -339,10 +339,15 @@ func TestProjectSaveRespectsWorkInProgress(t *testing.T) {
 	}{
 		{"empty", "maja", func(note string) error { return os.Truncate(note, 0) }},
 		{"cut off", "milo", func(note string) error { return os.Truncate(note, 20) }},
+		{"cut off after a file name", "maud", func(note string) error {
+			raw, err := os.ReadFile(note)
+			end := strings.Index(string(raw), "about.md\x00") + len("about.md\x00")
+			return errors.Join(err, os.Truncate(note, int64(end)))
+		}},
 		{"unreadable", "mira", func(note string) error { return errors.Join(os.Remove(note), os.Mkdir(note, 0o700)) }},
 	} {
 		t.Run("files of a cut-short join are not saved when its note is "+tc.note, func(t *testing.T) {
-			f, work, remote, save := setup(t, tc.slug, map[string]string{"notes.md": "from elsewhere\n"})
+			f, work, remote, save := setup(t, tc.slug, map[string]string{"about.md": "from elsewhere\n", "notes.md": "from elsewhere\n"})
 			res, gerr := save(func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
 				if args[0] == "merge" {
 					f.write(filepath.Join(work, "notes.md"), "from el")
@@ -514,6 +519,26 @@ func TestProjectSaveKeepsReservedFilesOutOfAPrivateBranch(t *testing.T) {
 	f.write(filepath.Join(gitDir, unfinishedJoinNote), "")
 	if res, gerr := save(); gerr != nil || !res.Pushed {
 		t.Fatalf("a damaged note must not wait for a file that is never saved: %+v %+v", res, gerr)
+	}
+
+	if err := os.RemoveAll(filepath.Join(work, ".files")); err != nil {
+		t.Fatal(err)
+	}
+	f.git(work, "switch", "-q", "-c", "side")
+	f.write(filepath.Join(work, ".files", "manifest.json"), "{\"side\":true}\n")
+	f.write(filepath.Join(work, ".octogee", "avatar.svg"), "<side/>\n")
+	f.write(filepath.Join(work, "side.md"), "side\n")
+	f.git(work, "add", "-A")
+	f.git(work, "commit", "-qm", "side")
+	f.git(work, "switch", "-q", branch)
+	f.git(work, "merge", "-q", "--no-ff", "--no-commit", "side")
+	f.git(work, "checkout", "-q", "HEAD", "--", ".octogee/avatar.svg")
+	f.git(work, "rm", "-q", "-f", ".files/manifest.json")
+	if res, gerr := save(); gerr != nil || !res.Pushed {
+		t.Fatalf("save: %+v %+v", res, gerr)
+	}
+	if got := f.git(remote, "show", branch+":side.md") + f.git(remote, "show", branch+":.octogee/avatar.svg") + f.git(remote, "ls-tree", "-r", "--name-only", branch, "--", ".files"); got != "side<svg/>" {
+		t.Fatalf("a merged local branch replaced reserved files: %q", got)
 	}
 }
 
