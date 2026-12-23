@@ -67,6 +67,8 @@ type MigrationHTTPState struct {
 	transferMuxes   map[netip.AddrPort]*transferMux
 	rsyncAttempts   map[transferScope]rsyncAttempt
 	verifiedExports map[string]sourceExportReceipt
+	chatMu          sync.Mutex
+	chatHolds       map[string]*chatHold
 	activeRelease   *activeSurgeRelease
 }
 
@@ -534,7 +536,7 @@ func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if qRes.Drained && stopMM {
-		if err := m.setUserChannels(r.Context(), env.Slug, false, nil); err != nil {
+		if err := m.drainUserChat(r.Context(), env.Slug, env.MigrationID); err != nil {
 			writeJSON(w, 500, map[string]string{"error": "channel quiescence not confirmed"})
 			return
 		}
@@ -934,6 +936,12 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+	chat := m.chatHold(env.Slug)
+	if err := chat.lock(r.Context()); err != nil {
+		busyImport(w)
+		return
+	}
+	defer chat.unlock()
 	if err := m.lockConfig(r.Context()); err != nil {
 		busyImport(w)
 		return
@@ -950,14 +958,22 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 			return
 		}
 	} else {
-		if _, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, env.Slug); !errors.Is(err, os.ErrNotExist) {
-			if err != nil || m.finalCandidate == nil || m.resumeDetached(r.Context(), transferScope{env.MigrationID, env.Slug, "final"}, m.finalCandidate.ops) != nil {
+		_, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, env.Slug)
+		switch {
+		case err == nil:
+			if m.finalCandidate == nil || chat.heldByOther(env.MigrationID) || m.resumeDetached(r.Context(), transferScope{env.MigrationID, env.Slug, "final"}, m.finalCandidate.ops, func() { chat.resumed(env.MigrationID) }) != nil {
 				busyImport(w)
 				return
 			}
-		} else if err := m.setUserChannels(r.Context(), env.Slug, true, nil); err != nil {
-			writeJSON(w, 500, map[string]string{"error": "channel resume failed"})
+		case !errors.Is(err, os.ErrNotExist):
+			busyImport(w)
 			return
+		case !chat.heldByOther(env.MigrationID):
+			chat.resumed(env.MigrationID)
+			if err := m.setUserChannels(r.Context(), env.Slug, true, nil); err != nil {
+				writeJSON(w, 500, map[string]string{"error": "channel resume failed"})
+				return
+			}
 		}
 	}
 	if _, err := m.voiceTransition(r.Context(), env.Slug, env.MigrationID, "resume"); err != nil {

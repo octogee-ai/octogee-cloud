@@ -321,6 +321,7 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 
 	var sharedAutosave *ProjectAutosaveLoop
 	if gwClass == "shared" {
+		go migHTTP.runDrainedChat(ctx)
 		sharedAutosave = StartProjectAutosave(ctx, func(callCtx context.Context) error {
 			PersistAssignedSharedUsers(callCtx, readinessGate, rt, broker.Base.ProvisionedUserSlugs, func(c context.Context, slug string) error {
 				return AutosaveSharedUserFiles(c, slug, lookup, nil)
