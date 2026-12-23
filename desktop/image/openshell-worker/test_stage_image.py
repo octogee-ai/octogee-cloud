@@ -97,6 +97,11 @@ class OfflineImage(unittest.TestCase):
         self.assertTrue((self.root / "srv/openshell").is_dir())
         self.assertTrue((self.worker / "worker.py").is_file())
 
+    def test_cancel_before_first_mutation(self):
+        with mock.patch.object(os, "mkdir") as mkdir, self.assertRaises(InterruptedError):
+            stage_image.install(self.root, lambda: True)
+        mkdir.assert_not_called()
+
     def test_cancel_staging(self):
         link = os.symlink
 

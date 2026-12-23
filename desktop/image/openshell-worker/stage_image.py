@@ -89,6 +89,10 @@ def stage(root):
 
 
 def install(root, interrupted):
+    def check():
+        if interrupted():
+            raise InterruptedError("staging canceled")
+
     expected = image_mount(root)
     # On failure undo only entries created by this invocation, in reverse
     # order, while their verified parent descriptors are still open.
@@ -116,6 +120,7 @@ def install(root, interrupted):
                     raise
                 if not create:
                     return None
+                check()
                 os.mkdir(name, 0o700, dir_fd=base)
                 rollback.callback(os.rmdir, name, dir_fd=base)
                 created = True
@@ -209,14 +214,17 @@ def install(root, interrupted):
                   for path, names in FILES.items() for name in names}
         require(all(inputs.values()))
         for path in (WORKER, "srv/openshell", WANTS):
+            check()
             directory(path, create=True)
         for (path, name), data in inputs.items():
+            check()
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             fd = os.open(name, flags, 0o600, dir_fd=dirs[path])
             rollback.callback(os.unlink, name, dir_fd=dirs[path])
             try:
                 pending = memoryview(data)
                 while pending:
+                    check()
                     written = os.write(fd, pending)
                     require(written > 0)
                     pending = pending[written:]
@@ -226,6 +234,7 @@ def install(root, interrupted):
                 os.close(fd)
 
         def link(path, name, target):
+            check()
             os.symlink(target, name, dir_fd=dirs[path])
             rollback.callback(os.unlink, name, dir_fd=dirs[path])
 
@@ -238,8 +247,7 @@ def install(root, interrupted):
             # atomic replacement. A failed rename leaves the alias intact.
             link(WORKER, SSH_ALIAS, "/dev/null")
             require(os.readlink(SSH_ALIAS, dir_fd=dirs[UNITS]) == SSH_VENDOR)
-        if interrupted():
-            raise InterruptedError("staging canceled")
+        check()
         if alias:
             os.replace(SSH_ALIAS, SSH_ALIAS, src_dir_fd=dirs[WORKER], dst_dir_fd=dirs[UNITS])
         rollback.pop_all()

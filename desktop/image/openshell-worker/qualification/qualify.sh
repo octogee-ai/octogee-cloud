@@ -11,6 +11,10 @@ cleanup() (
   # The parent records cancellation. Protect pg_ctl and removal against
   # signals sent to the foreground process group during teardown.
   trap '' TERM HUP INT
+  if [[ -e lifetime.lock ]] && ! python3 -I "$src/lifetime.py" lifetime.lock; then
+    echo "Proof descendants may still be active. Preserving $work" >&2
+    return 1
+  fi
   if [[ -e db/postmaster.pid ]]; then
     pg_ctl -D "$work/db" -m fast -w stop >/dev/null || return 1
   fi
@@ -69,6 +73,7 @@ trap 'interrupted=129' HUP
 )
 if (( interrupted )); then exit "$interrupted"; fi
 createdb -h "$PGHOST" -p "$PGPORT" openshell_pool_test
+if (( interrupted )); then exit "$interrupted"; fi
 # Only this private fixture owns the maintenance database.
 psql -X -h "$PGHOST" -p "$PGPORT" -v ON_ERROR_STOP=1 -d postgres -c 'REVOKE CONNECT ON DATABASE postgres FROM PUBLIC'
 # Test the client behavior separately from the bootstrap's own error policy.
@@ -76,10 +81,12 @@ psql -X -h "$PGHOST" -p "$PGPORT" -v ON_ERROR_STOP=1 -d postgres -c 'REVOKE CONN
 bootstrap() {
   psql -X -v ON_ERROR_STOP=1 -d openshell_pool_test -f "$1"
 }
+if (( interrupted )); then exit "$interrupted"; fi
 printf 'SELECT 1/0;\nSELECT 1;\n' > fail.sql
 status=0
 bootstrap fail.sql > fail.log 2>&1 || status=$?
 [[ "$status" == 3 ]] || { echo "Unexpected bootstrap error handling" >&2; exit 1; }
+if (( interrupted )); then exit "$interrupted"; fi
 bootstrap "$repo/terraform/openshell-test/bootstrap.sql"
 # The proof is the only background job. Signal the shell's job, never a
 # saved numeric PID that could have been reaped and recycled. A trapped

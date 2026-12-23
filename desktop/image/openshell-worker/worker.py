@@ -79,6 +79,7 @@ def payload(reply, vm):
 
 
 def certificate(value, ca):
+    value = value.replace("\r\n", "\n")
     cert = x509.load_pem_x509_certificate(value.encode("ascii"))
     # Do not validate one certificate and then hand a larger trust set to TLS.
     require(value.strip() == cert.public_bytes(serialization.Encoding.PEM).decode().strip())
@@ -300,7 +301,12 @@ def initialize(path, binding, uid):
             require_no_acl(data)
             require(info.st_uid in (0, uid) and not os.listdir(data))
             if "data" in names:
-                require(stat.S_IMODE(info.st_mode) == 0o700)
+                # An interrupted mkdir on a setgid volume inherits this bit
+                # before the binder has a chance to normalize permissions.
+                if info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o2700:
+                    os.fchmod(data, 0o700)
+                else:
+                    require(stat.S_IMODE(info.st_mode) == 0o700)
             else:
                 require(os.path.samestat(info, created))
                 os.fchmod(data, 0o700)

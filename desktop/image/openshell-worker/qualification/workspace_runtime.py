@@ -262,7 +262,7 @@ def prepare_store(database, provision, rollback=None, lifetime=None):
 
 
 @contextlib.contextmanager
-def gateway(binary, private, state, worker, *, provision=False, check=lambda: None):
+def gateway(binary, private, state, worker, *, provision=False, check=lambda: None, inherited=()):
     with contextlib.ExitStack() as stack:
         tls = private / "tls"
         socket = private / "driver.sock"
@@ -279,6 +279,7 @@ def gateway(binary, private, state, worker, *, provision=False, check=lambda: No
         subprocess.run(
             [binary, "generate-certs", "--output-dir", tls, "--server-san", "127.0.0.1"],
             env=env,
+            pass_fds=inherited,
             timeout=15,
             check=True,
             stdout=subprocess.DEVNULL,
@@ -311,6 +312,7 @@ def gateway(binary, private, state, worker, *, provision=False, check=lambda: No
                 f"sqlite:{quote(str(database), safe='/')}?mode=rw",
             ],
             env=env,
+            pass_fds=inherited,
         )
         stack.callback(stop_gateway, proc)
         rollback.pop_all()

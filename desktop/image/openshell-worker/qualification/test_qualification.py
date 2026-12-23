@@ -29,7 +29,7 @@ def active_proof(root, port, blocked=False):
     identity.roles = ["operator"]
     identity.identity_provider = "mtls"
     (root / "waiting").touch()
-    with prove.proof_guard() as check:
+    with prove.proof_guard() as check, prove.lease(root / "lifetime.lock") as inherited:
         with (
             mock.patch.object(worker, "start_driver"),
             mock.patch.object(worker, "local_credentials"),
@@ -45,8 +45,8 @@ def active_proof(root, port, blocked=False):
                     raise worker.grpc.FutureTimeoutError()
                 ready.return_value.result.side_effect = wait
             try:
-                with worker.gateway(root / "gateway", Path(private), root, "alpha", provision=True, check=check):
-                    prove.run_controller(root, "keep", check)
+                with worker.gateway(root / "gateway", Path(private), root, "alpha", provision=True, check=check, inherited=inherited):
+                    prove.run_controller(root, "keep", check, inherited)
             finally:
                 for child in (("gateway",) if blocked else ("cycle", "gateway")):
                     pid = int((root / (child + ".pid")).read_text())
@@ -107,6 +107,17 @@ class Proof(unittest.TestCase):
         self.assertTrue((starting / "reaped").exists(), blocked.stderr.read())
         self.assertFalse((starting / "cycle.pid").exists())
         self.assertTrue((starting / "gateway.db").exists())
+
+        killed, active = launch()
+        wait_for(killed, active, "gateway.pid", "cycle.pid")
+        active.kill()
+        active.wait(timeout=3)
+        try:
+            with self.assertRaises(BlockingIOError), prove.lease(killed / "lifetime.lock"):
+                self.fail("lost descendant lease")
+        finally:
+            for name in ("gateway", "cycle"):
+                os.kill(int((killed / (name + ".pid")).read_text()), signal.SIGTERM)
 
         first, one = launch()
         wait_for(first, one, "cycle.pid", "gateway.pid")
@@ -227,7 +238,7 @@ if [ "$STAGE" = bootstrap ]; then
 fi
 """)
         tool("initdb", "mkdir db")
-        tool("psql", 'case "$*" in *fail.sql*) exit 3;; esac')
+        tool("psql", 'if [ "$STAGE" = bootstrap ]; then touch "$SIGNALS/unexpected"; fi; case "$*" in *fail.sql*) exit 3;; esac')
         tool(
             "pg_ctl",
             """

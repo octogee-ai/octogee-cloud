@@ -10,6 +10,7 @@ import signal
 import socket
 import sqlite3
 import subprocess
+from lifetime import lease
 import tempfile
 import time
 import unittest
@@ -93,9 +94,9 @@ def stop_controller(proc):
             raise TimeoutError("controller survived shutdown") from exc
 
 
-def run_controller(root, stage, check):
+def run_controller(root, stage, check, inherited=()):
     check()
-    proc = subprocess.Popen([root / "cycle", stage], start_new_session=True)
+    proc = subprocess.Popen([root / "cycle", stage], start_new_session=True, pass_fds=inherited)
     try:
         deadline = time.monotonic() + 90
         # poll() and wait() reap the leader and can release its numeric ID.
@@ -119,10 +120,10 @@ def records(database):
 
 class Qualification(unittest.TestCase):
     def test_lifecycle(self):
-        with proof_guard() as check:
-            self.lifecycle(check)
+        with proof_guard() as check, lease("lifetime.lock") as inherited:
+            self.lifecycle(check, inherited)
 
-    def lifecycle(self, check):
+    def lifecycle(self, check, inherited):
         root = Path.cwd()
         binary = root / "openshell-gateway"
         state = root / "state"
@@ -136,6 +137,7 @@ class Qualification(unittest.TestCase):
                 check=True,
                 timeout=15,
                 env={"HOME": str(root)},
+                pass_fds=inherited,
                 stdout=subprocess.DEVNULL,
             )
         xdg = root / "xdg/openshell/gateways/openshell/mtls"
@@ -155,8 +157,9 @@ class Qualification(unittest.TestCase):
         )
         for stage in ("keep", "release"):
             check()
-            with tempfile.TemporaryDirectory(dir=root) as private, worker.gateway(
-                binary, Path(private), state, "alpha", provision=(stage == "keep"), check=check
+            private = tempfile.mkdtemp(dir=root)  # Removed by the shell only after every child exits.
+            with worker.gateway(
+                binary, Path(private), state, "alpha", provision=(stage == "keep"), check=check, inherited=inherited
             ) as (channel, proc, identity):
                 check()
                 if stage == "keep":
@@ -186,7 +189,7 @@ class Qualification(unittest.TestCase):
                 try:
                     self.denied(creds, "CreateSandbox", grpc.StatusCode.UNIMPLEMENTED)
                     self.denied(creds, "CreateWorkspace", grpc.StatusCode.PERMISSION_DENIED)
-                    run_controller(root, stage, check)
+                    run_controller(root, stage, check, inherited)
                     self.assertIsNone(proc.poll())
                     if stage == "keep":
                         active = records(state / "gateway.db")

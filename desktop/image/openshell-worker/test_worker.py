@@ -196,6 +196,12 @@ class Worker(unittest.TestCase):
                 vm | {"address": "10.128.0.42"}, self.identity, self.bundle | {"address": "10.128.0.42"}
             )
 
+    def test_crlf_is_still_one_certificate(self):
+        ca = self.bundle["serverCA"].replace("\n", "\r\n")
+        worker.certificate(ca, True)
+        with self.assertRaises(ValueError):
+            worker.certificate(ca + ca, True)
+
     def test_leaf_must_have_its_own_key(self):
         vm = worker.metadata(self.metadata.__getitem__)
         root, clients = certificate("server CA"), certificate("client CA")
@@ -453,7 +459,9 @@ class Worker(unittest.TestCase):
             self.initialize(path)
         self.assertEqual(foreign.read_text(), "keep")
         foreign.unlink()
+        data.chmod(0o2700)
         self.initialize(path)
+        self.assertEqual(data.stat().st_mode & 0o7777, 0o700)
         self.assertEqual(set(os.listdir(path)), {"identity.json", "data"})
         self.assertEqual(json.loads((path / "identity.json").read_text()), self.identity)
         with self.assertRaises(ValueError):
