@@ -46,6 +46,8 @@ def isolated(request, read):
 
 if __name__ == "__main__":
     request = json.load(sys.stdin)
+    if request["project"] == "example-test":
+        sys.exit("Fixture requires a mocked external provider")
 
     def read(*args):
         return json.loads(subprocess.check_output(
