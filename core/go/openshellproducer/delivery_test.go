@@ -728,3 +728,22 @@ func TestAcknowledgedRetryBypassesBlockedDelivery(t *testing.T) {
 		t.Fatal("accepted retry on closed handle", err)
 	}
 }
+
+func TestEachDeliveryChecksServerExpiry(t *testing.T) {
+	var calls atomic.Int32
+	s := deliverySender(t, func(w http.ResponseWriter, _ *http.Request) { calls.Add(1); w.WriteHeader(204) })
+	var expired atomic.Bool
+	s.transport.TLSClientConfig.Time = func() time.Time {
+		if expired.Load() {
+			return time.Now().Add(2 * time.Hour)
+		}
+		return time.Now()
+	}
+	if err := s.send(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	expired.Store(true)
+	if s.send(t.Context(), nil) == nil || calls.Load() != 1 {
+		t.Fatal("reused expired TLS session")
+	}
+}

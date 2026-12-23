@@ -89,11 +89,19 @@ locals {
   boot_images   = { for id, w in local.active_workers : id => w.boot_generation == null ? w.image_id : w.additional_boots[w.boot_generation].image_id }
   extra_boots   = merge({}, [for id, w in local.active_workers : { for generation, b in w.additional_boots : "${id}/${generation}" => merge(b, { worker = id, zone = w.zone, generation = generation }) }]...)
   worker_labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" }
+  selected_boot = { for id, w in local.active_workers : id => w.boot_generation == null ? "openshell-test-${id}-boot" : "os-generation-${id}-${w.boot_generation}" }
   worker_rules = {
-    ingress      = { direction = "INGRESS", range = local.pod_cidr, port = "17670" }
-    egress       = { direction = "EGRESS", range = "199.36.153.4/30", port = "443" }
-    deny-ingress = { direction = "INGRESS", range = "0.0.0.0/0", port = null }
-    deny-egress  = { direction = "EGRESS", range = "0.0.0.0/0", port = null }
+    ingress = { direction = "INGRESS", range = local.pod_cidr, port = "17670" }
+    egress  = { direction = "EGRESS", range = "199.36.153.4/30", port = "443" }
+  }
+  # One permanent pair per retained identity keeps each rule below the GCE target limit.
+  deny_rules = merge({}, [for id in keys(local.active_workers) : {
+    for direction in ["ingress", "egress"] : "deny-${direction}-${id}" => {
+      direction = upper(direction), range = "0.0.0.0/0", port = null, worker = id
+    }
+  }]...)
+  allow_rules = {
+    for name, rule in local.worker_rules : name => merge(rule, { worker = null }) if length(local.live_workers) > 0
   }
 }
 
@@ -115,9 +123,10 @@ data "google_compute_instance" "promoted" {
 
 # GCE starts newly created instances even with desired_status TERMINATED.
 # Stop only an observed worker on its current boot and state disks. Retire
-# only after the separate maintenance stop, before removing network rules.
+# only after the separate maintenance stop. Check the outgoing VM again
+# when clearing maintenance to switch generations, including rollback.
 data "google_compute_instance" "stopping" {
-  for_each = { for id, w in local.active_workers : id => w if w.maintenance || w.retired }
+  for_each = { for id, w in local.active_workers : id => w if w.maintenance || w.retired || length(w.additional_boots) > 0 }
   project  = local.project_id
   name     = "openshell-test-${each.key}"
   zone     = each.value.zone
@@ -127,8 +136,9 @@ data "google_compute_instance" "stopping" {
         (!each.value.retired || self.current_status == "TERMINATED") &&
         self.metadata["octogee-worker-id"] == each.key &&
         self.metadata["octogee-worker-realm"] == each.value.realm &&
-        self.metadata["octogee-boot-image-id"] == local.boot_images[each.key] &&
-        endswith(self.boot_disk[0].source, "/disks/openshell-test-${each.key}-boot${each.value.boot_generation == null ? "" : "-${each.value.boot_generation}"}") &&
+        ((self.metadata["octogee-boot-image-id"] == local.boot_images[each.key] &&
+          endswith(self.boot_disk[0].source, "/disks/${local.selected_boot[each.key]}")) ||
+        (!each.value.maintenance && !each.value.retired && self.current_status == "TERMINATED" && !self.deletion_protection)) &&
         length(self.attached_disk) == 1 &&
       endswith(self.attached_disk[0].source, "/disks/openshell-test-${each.key}-state"), false)
       error_message = "Stop the existing worker without replacing disks. Confirm termination before retiring it."
@@ -245,13 +255,13 @@ output "worker_addresses" {
 # do not filter local GCE metadata traffic. Keep the image credential surface
 # limited to its own bootstrap secret and never put user workloads here.
 resource "google_compute_firewall" "worker" {
-  for_each                = length(local.live_workers) > 0 ? local.worker_rules : {}
+  for_each                = merge(local.allow_rules, local.deny_rules)
   project                 = local.project_id
   network                 = local.network
   name                    = "openshell-test-worker-${each.key}"
   direction               = each.value.direction
   priority                = each.value.port == null ? 1 : 0
-  target_service_accounts = [for id in keys(local.live_workers) : google_service_account.worker[id].email]
+  target_service_accounts = each.value.worker == null ? [for id in keys(local.live_workers) : google_service_account.worker[id].email] : [google_service_account.worker[each.value.worker].email]
   source_ranges           = each.value.direction == "INGRESS" ? [each.value.range] : null
   destination_ranges      = each.value.direction == "EGRESS" ? [each.value.range] : null
   dynamic "allow" {
@@ -341,7 +351,7 @@ data "google_compute_disk" "retained_additional" {
   for_each = { for id, w in local.extra_boots : id => w if w.retained_boot_disk_id != null }
   project  = local.project_id
   zone     = each.value.zone
-  name     = "openshell-test-${each.value.worker}-boot-${each.value.generation}"
+  name     = "os-generation-${each.value.worker}-${each.value.generation}"
   lifecycle {
     postcondition {
       condition = (tostring(self.disk_id) == each.value.retained_boot_disk_id &&
@@ -361,7 +371,7 @@ resource "google_compute_disk" "additional" {
   for_each        = local.extra_boots
   project         = local.project_id
   zone            = each.value.zone
-  name            = "openshell-test-${each.value.worker}-boot-${each.value.generation}"
+  name            = "os-generation-${each.value.worker}-${each.value.generation}"
   image           = each.value.retained_boot_disk_id == null ? data.google_compute_image.additional[each.key].self_link : null
   type            = "pd-balanced"
   labels          = local.worker_labels
@@ -372,6 +382,39 @@ resource "google_compute_disk" "additional" {
     postcondition {
       condition     = tostring(self.source_image_id) == each.value.image_id && (each.value.retained_boot_disk_id == null ? true : tostring(self.disk_id) == tostring(data.google_compute_disk.retained_additional[each.key].disk_id))
       error_message = "Replacement boot disk origin changed."
+    }
+  }
+}
+
+# Allow the bootstrap to check its own attached numeric ID before accessing state.
+resource "google_project_iam_custom_role" "disk_reader" {
+  count       = length(local.active_workers) > 0 ? 1 : 0
+  project     = local.project_id
+  role_id     = "openshellTestDiskReader"
+  title       = "OpenShell TEST attached disk identity"
+  permissions = ["compute.disks.get"]
+}
+
+resource "google_compute_disk_iam_member" "identity" {
+  for_each = local.live_workers
+  project  = local.project_id
+  zone     = each.value.zone
+  name     = google_compute_disk.state[each.key].name
+  role     = google_project_iam_custom_role.disk_reader[0].name
+  member   = "serviceAccount:${google_service_account.worker[each.key].email}"
+}
+
+# Refresh after attachment even when a saved plan observed the original disk.
+data "google_compute_disk" "attached" {
+  for_each   = local.active_workers
+  project    = local.project_id
+  zone       = each.value.zone
+  name       = "openshell-test-${each.key}-state"
+  depends_on = [google_compute_instance.worker]
+  lifecycle {
+    postcondition {
+      condition     = tostring(self.disk_id) == each.value.state_disk_id
+      error_message = "Attached TEST disk was replaced after planning."
     }
   }
 }
@@ -419,6 +462,7 @@ resource "google_compute_instance" "worker" {
     octogee-worker-realm      = each.value.realm
     octogee-worker-mode       = "workspace-only"
     octogee-state-device      = "openshell-state"
+    octogee-state-disk-id     = each.value.state_disk_id
     octogee-boot-image-id     = local.boot_images[each.key]
     octogee-bootstrap-version = local.bootstrap_paths[each.key]
   }
@@ -431,5 +475,5 @@ resource "google_compute_instance" "worker" {
     }
     replace_triggered_by = [terraform_data.worker_identity[each.key]]
   }
-  depends_on = [data.google_compute_instance.stopping, google_compute_firewall.worker, google_secret_manager_secret_iam_member.bootstrap]
+  depends_on = [google_compute_disk_iam_member.identity, data.google_compute_instance.stopping, google_compute_firewall.worker, google_secret_manager_secret_iam_member.bootstrap]
 }

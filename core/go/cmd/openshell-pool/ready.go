@@ -71,7 +71,8 @@ func parseRoots(data []byte, now time.Time) (*x509.CertPool, error) {
 			return nil, errors.New("invalid CA prefix")
 		}
 		block, rest := pem.Decode(data)
-		if block == nil || block.Type != "CERTIFICATE" {
+		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 ||
+			bytes.Count(data[:len(data)-len(rest)], []byte("-----BEGIN ")) != 1 {
 			return nil, errors.New("invalid CA bundle")
 		}
 		ca, err := x509.ParseCertificate(block.Bytes)
@@ -175,6 +176,54 @@ func validateRouteFiles(dir string, pair tls.Certificate, now time.Time) error {
 	return errors.New("invalid worker admin chain")
 }
 
+// Kubernetes publishes a whole Secret via one ..data symlink. Open its
+// target once per attempt. Plain fixture directories must use regular files.
+func readBundle(src string) (map[string][]byte, error) {
+	dir := filepath.Join(src, "..data")
+	if _, err := os.Lstat(dir); os.IsNotExist(err) {
+		dir = src
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	files := map[string][]byte{}
+	for _, name := range []string{"tls.crt", "tls.key", "ca.crt", "admin-ca.crt"} {
+		st, err := root.Lstat(name)
+		if err != nil {
+			return nil, err
+		}
+		if !st.Mode().IsRegular() {
+			return nil, errors.New("invalid credential file")
+		}
+		files[name], err = root.ReadFile(name)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return files, nil
+}
+
+func copyBundle(src, dst string) error {
+	for range 3 {
+		files, err := readBundle(src)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for name, data := range files {
+			if err := os.WriteFile(filepath.Join(dst, name), data, 0400); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return os.ErrNotExist
+}
+
 // A mounted Secret may change between CLI calls. Snapshot it into a
 // private pod tmpfs and validate exactly the files the CLI will open.
 // New versions require a controller restart.
@@ -196,11 +245,8 @@ func (c config) snapshotRoutes(root string, now time.Time) error {
 		if os.MkdirAll(dir, 0700) != nil || os.MkdirAll(filepath.Join(base, "openshell", "known_hosts"), 0700) != nil {
 			return errors.New("cannot create worker identity directory")
 		}
-		for _, name := range []string{"tls.crt", "tls.key", "admin-ca.crt", "ca.crt"} {
-			data, err := os.ReadFile(filepath.Join(route.ClientTLSDir, sub, name))
-			if err != nil || os.WriteFile(filepath.Join(dir, name), data, 0400) != nil {
-				return errors.New("cannot snapshot worker credentials")
-			}
+		if err := copyBundle(filepath.Join(route.ClientTLSDir, sub), dir); err != nil {
+			return errors.New("cannot snapshot worker credentials")
 		}
 
 		pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"))
@@ -217,7 +263,7 @@ func (c config) snapshotRoutes(root string, now time.Time) error {
 		}
 		seen[pin] = true
 		route.ClientTLSDir = base
-		route.ValidateCredentials = func(at time.Time) error {
+		check := func(at time.Time) error {
 			if _, err := trustRoots(filepath.Join(dir, "ca.crt"), at); err != nil {
 				return err
 			}
@@ -231,6 +277,7 @@ func (c config) snapshotRoutes(root string, now time.Time) error {
 			}
 			return validatePair(current, issuers, "", x509.ExtKeyUsageClientAuth, at)
 		}
+		route.CredentialCheck = &check
 		if err := route.ValidateCredentials(now); err != nil {
 			slog.Warn("worker route unavailable", "worker", id)
 		}

@@ -172,6 +172,35 @@ func TestFreshSnapshotsDiscardOnlyAbandonedControllerFiles(t *testing.T) {
 	}
 }
 
+var _ = map[worker.Config]bool{}
+
+func TestReadOneSecretGeneration(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "v1"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"tls.crt", "tls.key", "ca.crt", "admin-ca.crt"} {
+		if err := os.WriteFile(filepath.Join(dir, "v1", name), []byte("v1"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("other"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("v1", filepath.Join(dir, "..data")); err != nil {
+		t.Fatal(err)
+	}
+	files, err := readBundle(dir)
+	if err != nil || len(files) != 4 {
+		t.Fatal(err)
+	}
+	for k, v := range files {
+		if string(v) != "v1" {
+			t.Fatal(k)
+		}
+	}
+}
+
 func TestPodCertificateReadiness(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -276,7 +305,7 @@ func TestPodCertificateReadiness(t *testing.T) {
 		}
 		ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw})
 		write("admin-ca.crt", ca)
-		write("ca.crt", []byte("broken"))
+		write("ca.crt", append([]byte("-----BEGIN CERTIFICATE-----\nbroken\n"), ca...))
 		if validateRouteFiles(dir, pair, now) == nil {
 			t.Fatal("accepted malformed CA")
 		}

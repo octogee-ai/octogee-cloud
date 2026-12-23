@@ -50,6 +50,7 @@ resource "google_project_iam_member" "proxy" {
 # Non-secret discovery only. Operators must supply the independent release gate,
 # verified marker IDs, certificate pins, image digest and existing Secret names.
 output "helm_values" {
+  depends_on  = [data.google_compute_disk.attached]
   description = "Private TEST endpoints for charts/openshell-pool."
   value = var.enabled ? {
     projectId         = local.project_id

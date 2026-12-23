@@ -42,7 +42,7 @@ func NewSender(workerID string, caPEM []byte, cert tls.Certificate, serverSHA256
 				return nil
 			},
 		},
-		DisableCompression: true, MaxResponseHeaderBytes: 8192, MaxConnsPerHost: 1, IdleConnTimeout: 30 * time.Second,
+		DisableCompression: true, MaxResponseHeaderBytes: 8192, MaxConnsPerHost: 1, DisableKeepAlives: true,
 	}
 	return &Sender{transport: tr, worker: workerID}, nil
 }

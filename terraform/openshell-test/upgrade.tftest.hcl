@@ -33,7 +33,8 @@ override_resource {
 override_data {
   target = data.google_compute_instance.stopping["alpha"]
   values = {
-    current_status = "TERMINATED"
+    current_status      = "TERMINATED"
+    deletion_protection = false
     metadata = {
       octogee-worker-id     = "alpha"
       octogee-worker-realm  = "test-alpha"
@@ -123,6 +124,33 @@ run "reject_boot_switch_while_stopping" {
   expect_failures = [data.google_compute_instance.stopping["alpha"]]
 }
 
+run "reject_running_outgoing_worker" {
+  command = plan
+  variables {
+    workers = {
+      alpha = merge(var.workers.alpha, {
+        maintenance      = false
+        boot_generation  = "v2"
+        additional_boots = { v2 = var.candidate }
+      })
+    }
+  }
+  override_data {
+    target = data.google_compute_instance.stopping["alpha"]
+    values = {
+      current_status = "RUNNING"
+      metadata = {
+        octogee-worker-id     = "alpha"
+        octogee-worker-realm  = "test-alpha"
+        octogee-boot-image-id = "1234567890123456789"
+      }
+      boot_disk     = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-boot" }]
+      attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state" }]
+    }
+  }
+  expect_failures = [data.google_compute_instance.stopping["alpha"]]
+}
+
 run "replace_boot" {
   command = apply
   variables {
@@ -159,7 +187,7 @@ run "drain_for_rollback" {
         octogee-worker-realm  = "test-alpha"
         octogee-boot-image-id = "2234567890123456789"
       }
-      boot_disk     = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-boot-v2" }]
+      boot_disk     = [{ source = "projects/example-test/zones/us-central1-a/disks/os-generation-alpha-v2" }]
       attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state" }]
     }
   }
@@ -195,7 +223,7 @@ run "retire_keep_disks" {
     }
   }
   assert {
-    condition     = (google_service_account.worker["alpha"].disabled && length(google_compute_firewall.worker) == 0 && length(google_secret_manager_secret_iam_member.bootstrap) == 0 && google_compute_instance.worker["alpha"].desired_status == "TERMINATED" && output.worker_state_disks.alpha.disk_id == "654321" && length(output.helm_values.workers) == 0)
+    condition     = (google_service_account.worker["alpha"].disabled && length(google_compute_firewall.worker) == 2 && alltrue([for rule in google_compute_firewall.worker : length(rule.deny) == 1 && one(rule.target_service_accounts) == google_service_account.worker["alpha"].email]) && length(google_secret_manager_secret_iam_member.bootstrap) == 0 && google_compute_instance.worker["alpha"].desired_status == "TERMINATED" && output.worker_state_disks.alpha.disk_id == "654321" && length(output.helm_values.workers) == 0)
     error_message = "Preserve initialized storage and keep routes withdrawn during changes."
   }
 }
@@ -215,7 +243,7 @@ run "retain_additional_after_source_removal" {
     values = { disk_id = "9888", source_image_id = "2234567890123456789", labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
   }
   assert {
-    condition     = (length(data.google_compute_image.additional) == 0 && output.worker_additional_boot_disk_ids["alpha/v2"] == "9888" && google_service_account.worker["alpha"].disabled && length(google_compute_firewall.worker) == 0 && length(google_secret_manager_secret_iam_member.bootstrap) == 0 && google_compute_instance.worker["alpha"].desired_status == "TERMINATED" && output.worker_state_disks.alpha.disk_id == "654321" && length(output.helm_values.workers) == 0)
+    condition     = (length(data.google_compute_image.additional) == 0 && output.worker_additional_boot_disk_ids["alpha/v2"] == "9888" && google_service_account.worker["alpha"].disabled && length(google_compute_firewall.worker) == 2 && alltrue([for rule in google_compute_firewall.worker : length(rule.deny) == 1 && one(rule.target_service_accounts) == google_service_account.worker["alpha"].email]) && length(google_secret_manager_secret_iam_member.bootstrap) == 0 && google_compute_instance.worker["alpha"].desired_status == "TERMINATED" && output.worker_state_disks.alpha.disk_id == "654321" && length(output.helm_values.workers) == 0)
     error_message = "Preserve initialized storage and keep routes withdrawn during changes."
   }
 }

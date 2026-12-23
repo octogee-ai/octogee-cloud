@@ -64,7 +64,7 @@ run "private_worker" {
       one(one(google_compute_firewall.worker["ingress"].allow).ports) == "17670" &&
       one(google_compute_firewall.worker["egress"].destination_ranges) == "199.36.153.4/30" &&
       one(one(google_compute_firewall.worker["egress"].allow).ports) == "443" &&
-    alltrue([for name in ["ingress", "egress"] : google_compute_firewall.worker[name].priority < google_compute_firewall.worker["deny-${name}"].priority && one(google_compute_firewall.worker["deny-${name}"].deny).protocol == "all"]))
+    alltrue([for name in ["ingress", "egress"] : google_compute_firewall.worker[name].priority < google_compute_firewall.worker["deny-${name}-alpha"].priority && one(google_compute_firewall.worker["deny-${name}-alpha"].deny).protocol == "all"]))
     error_message = "Both directions must default deny and allow only pod mTLS or restricted API access."
   }
 }

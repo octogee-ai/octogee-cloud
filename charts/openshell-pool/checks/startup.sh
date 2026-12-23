@@ -11,28 +11,37 @@ name="openshell-fixture-$(cat /proc/sys/kernel/random/uuid)"
 owner=$(cat /proc/sys/kernel/random/uuid)
 container_id=
 network_id=
-# shellcheck disable=SC2329 # Called by the EXIT trap
+# List by our independent UUID to recover IDs even if a signal interrupted
+# creation. Remove only immutable IDs and require a successful empty listing.
+# shellcheck disable=SC2329 # Called from EXIT cleanup
+remove_owned() {
+  local kind=$1 id=$2 ids
+  local -a args=() listing=()
+  if [[ "$kind" == container ]]; then args=(--force); listing=(--all); fi
+  for _ in 1 2 3 4; do
+    if [[ "$id" =~ ^[a-f0-9]{64}$ ]]; then
+      docker "$kind" rm "${args[@]}" "$id" >/dev/null 2>&1 || true
+    fi
+    if ids=$(docker "$kind" ls --no-trunc --quiet --filter "label=fixture-owner=$owner"       "${listing[@]}"); then
+      [[ -n "$ids" ]] || return 0
+      id=$ids
+    fi
+    sleep 0.2
+  done
+  echo "Could not confirm fixture $kind cleanup" >&2
+  return 1
+}
+# shellcheck disable=SC2329 # Registered by trap
 cleanup() {
-  # A name is only a lookup hint. Require our independent ownership
-  # label and remove by immutable ID even on the interrupted path.
-  if [[ -z "$container_id" ]]; then
-    container_id=$(docker container inspect --format '{{.Id}} {{index .Config.Labels "fixture-owner"}}' "$name" 2>/dev/null || true)
-    [[ "$container_id" == *" $owner" ]] || container_id=
-    container_id=${container_id%% *}
+  local status=$?
+  trap '' TERM INT HUP
+  remove_owned container "$container_id" || status=1
+  remove_owned network "$network_id" || status=1
+  if [[ -e "$work/db/postmaster.pid" ]]; then
+    pg_ctl -D "$work/db" -m fast -w stop >/dev/null || exit 1
   fi
-  if [[ -z "$network_id" ]]; then
-    network_id=$(docker network inspect --format '{{.Id}} {{index .Labels "fixture-owner"}}' "$name" 2>/dev/null || true)
-    [[ "$network_id" == *" $owner" ]] || network_id=
-    network_id=${network_id%% *}
-  fi
-  if [[ "$container_id" =~ ^[a-f0-9]{64}$ ]]; then
-    docker rm -f "$container_id" >/dev/null 2>&1 || true
-  fi
-  if [[ "$network_id" =~ ^[a-f0-9]{64}$ ]]; then
-    docker network rm "$network_id" >/dev/null 2>&1 || true
-  fi
-  pg_ctl -D "$work/db" -m immediate stop >/dev/null || true
-  rm -rf -- "$work"
+  rm -rf -- "$work" || status=1
+  exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 143' TERM
@@ -41,7 +50,10 @@ trap 'exit 129' HUP
 mkdir -p "$work"/{socket,pool/{config,clients,server,database}}
 unset PGSERVICE PGSERVICEFILE PGHOSTADDR PGOPTIONS PGDATABASE PGUSER PGPASSFILE PGPASSWORD
 initdb -D "$work/db" -A trust --no-locale -E UTF8 >/dev/null
-pg_ctl -D "$work/db" -o "-k $work/socket -h '' -p 5432" -l "$work/log" -w start
+(
+  trap '' TERM HUP INT
+  pg_ctl -D "$work/db" -o "-k $work/socket -h '' -p 5432" -l "$work/log" -w start
+)
 export PGHOST="$work/socket" PGPORT=5432
 createdb -h "$PGHOST" -p "$PGPORT" openshell_pool_test
 createuser -h "$PGHOST" -p "$PGPORT" --no-login cloudsqladmin

@@ -1,6 +1,6 @@
 # Shared OpenShell TEST infrastructure
 
-The [empty workspace service](openshell-pool.md) defaults off in Terraform and Helm. It adds no public listener, gateway credentials, deployment pipeline, customer routing, Shared exec, process tools or billing. Builder VMs are unchanged. **The [worker candidate](openshell-worker-image.md) cannot serve. Do not provision it.**
+The [empty workspace service](openshell-pool.md) defaults off in Terraform and Helm. It adds no public listener, gateway credentials, deployment pipeline, customer routing, Shared exec, process tools or billing. Builder VMs are unchanged. **The worker candidate cannot serve. Do not provision it.**
 
 ## Offline checks
 
@@ -42,7 +42,7 @@ workers = {
 }
 ```
 
-3. Inspect `worker_addresses` and `worker_state_disks` via `terraform -chdir=terraform/openshell-test output -json`. Verify name, zone and disk ID offline. Format only a verified new empty disk as ext4, bind UUID, worker and realm, then detach. Issue the reserved IP SAN.
+3. Inspect `worker_addresses` and `worker_state_disks` via `terraform -chdir=terraform/openshell-test output -json`. Verify name, zone and disk ID offline. Format only a verified new empty disk as ext4, bind UUID, worker and realm, then detach. Issue the reserved IP SAN. Bind the numeric disk ID into the marker, bootstrap secret and VM metadata. Terraform refreshes it after attachment. Require the worker to check [disk identity and sole attachment](https://docs.cloud.google.com/compute/docs/reference/rest/v1/disks/get) before opening data using its per-disk read grant. Never grant project-wide disk access.
 4. Outside Terraform create a distinct Secret Manager secret per generation, e.g. `openshell-test-alpha-bootstrap-g7` version 1 only. Never append credentials to a granted secret. The worker reads the exact `octogee-bootstrap-version` metadata path via restricted VIP DNS with bounded IAM retries. GCE metadata bypasses VPC filters. Keep untrusted code off workers.
 5. Pin `state_disk_id` and `expected_address`, set `provision = true` and omit `promotion`. Review VM, IAM, disks and firewall. Before listening, bootstrap must verify ID, realm, workspace-only mode, `/dev/disk/by-id/google-openshell-state`, credential version, roots and SAN. Require failure on mismatches or missing inputs. Allow only mTLS on reserved IP port 17670 from the pod range.
 6. Verify endpoint, denied access, admin identity, persistent memberless marker, restart and rotation. Pin the marker externally. Compare `worker_instance_ids` with the running VM. Only after independent qualification set e.g. `promotion = { instance_id = "456789012345", bootstrap_version = 7 }`. Discovery checks live metadata at refresh. Verify health separately. Withdraw promotion before rotation. Update metadata, restart, verify the loaded version, disable obsolete secrets and requalify before promotion.
@@ -53,7 +53,7 @@ workers = {
 - **Stop** in a separate apply with `maintenance = true` after withdrawal. Confirm termination and removal of VM deletion protection. Reject creation or replacement during shutdown, including forced replacement. Keep all disks protected.
 - **Upgrade** within a realm after verifying backups and storage compatibility. Preserve initial image fields and all disk entries. Add e.g. `v2 = { image_name = "octogee-openshell-worker-candidate", image_id = "2234567890123456789" }` to `additional_boots`. Select `boot_generation = "v2"` and clear maintenance. Expect only a new boot disk and replacement of the stopped VM. Confirm deletion protection and requalify the new instance. For rollback repeat the stop and select the prior generation, omitting the selector for the original.
 - **Retain** before deleting source images. Check disk ID, zone, numeric origin and labels against the qualified VM. Use `worker_boot_disk_ids` or `worker_additional_boot_disk_ids` (key `alpha/v2`). Set the verified string `retained_boot_disk_id` on the worker or corresponding generation. Require zero VM and disk changes. Missing or substituted disks block rotation. Omit retention on new disks.
-- **Replace** across realms with a fresh identity, disk, IP, credentials and sentinel. Qualify before handoff. Never transfer state or reuse identities. Withdraw and stop the old worker, then clear maintenance and set `retired = true`. Confirm disabled account, revoked bootstrap access and removed firewall membership. Retained identities, IPs and disks consume quota or incur costs. Review erasure separately after retention. Disabling the stack is unsafe for teardown.
+- **Replace** across realms with a fresh identity, disk, IP, credentials and sentinel. Qualify before handoff. Never transfer state or reuse identities. Withdraw and stop the old worker, then clear maintenance and set `retired = true`. Confirm disabled account, revoked bootstrap access and removed firewall allowances. Deny rules stay bound to every retained account. Retained identities, IPs and disks consume quota or incur costs. Review erasure separately after retention. Disabling the stack is unsafe for teardown.
 
 ## Controller
 

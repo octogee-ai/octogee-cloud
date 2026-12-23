@@ -32,6 +32,11 @@ override_resource {
   values = { disk_id = "654323", self_link = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-state" }
 }
 override_data {
+  target = data.google_compute_disk.attached["beta"]
+  values = { disk_id = "654323" }
+}
+
+override_data {
   target = data.google_compute_disk.initialized["beta"]
   values = { disk_id = "654323" }
 }
@@ -192,4 +197,14 @@ run "reject_original_state_disk_for_beta" {
     }
   }
   expect_failures = [data.google_compute_disk.initialized["beta"]]
+}
+
+run "reject_replaced_disk_after_attachment" {
+  command   = apply
+  state_key = "attach"
+  override_data {
+    target = data.google_compute_disk.attached["alpha"]
+    values = { disk_id = "99999" }
+  }
+  expect_failures = [data.google_compute_disk.attached["alpha"]]
 }
