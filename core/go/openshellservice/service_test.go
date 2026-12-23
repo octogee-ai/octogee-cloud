@@ -504,6 +504,53 @@ func TestGuardCleanupRecoveredWithoutReleasingNewOwner(t *testing.T) {
 	requireOK(t, s.releaseWrite("p0", replacement))
 }
 
+func TestGuardAdmissionWaitsForConfirmation(t *testing.T) {
+	s := queued(t, 0, 1)
+	ctx := t.Context()
+	token, _, err := s.guardWrite(ctx, "p0")
+	requireOK(t, err)
+	tx, err := s.db.Begin(ctx)
+	requireOK(t, err)
+	defer tx.Rollback(ctx)
+	_, err = transition(ctx, tx, pool.Command{Op: "confirm", WorkerID: "node", Realm: "realm", Epoch: 1, PlacementID: "p0", WorkspaceID: "uid"})
+	requireOK(t, err)
+	requireOK(t, releaseToken(ctx, tx, completedWrite{"p0", "uid"}, token))
+	result := make(chan error, 1)
+	go func() {
+		next, _, err := s.guardWrite(ctx, "p0")
+		if next != "" {
+			err = errors.New("admitted stale creation")
+		}
+		result <- err
+	}()
+	waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
+	requireOK(t, tx.Commit(ctx))
+	requireOK(t, <-result)
+}
+
+func TestAmbiguousRenewalCannotReviveRolledBackLease(t *testing.T) {
+	s := processService(t)
+	ctx := t.Context()
+	c := confirmedLease(t, s)
+	// Simulate an expired deferred check whose rejection detail never reaches
+	// the controller. The wall clock seen by the retry is before expiry.
+	s.mustExec(t, ctx, `CREATE OR REPLACE FUNCTION openshell_test.check_prior_lease() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN RAISE EXCEPTION 'lost commit outcome' USING ERRCODE='08007'; END $$`)
+	if _, err := s.Command(ctx, c); err == nil {
+		t.Fatal("accepted uncertain renewal")
+	}
+	s.mustExec(t, ctx, "DROP TRIGGER os_lease_commit ON openshell_test.placements")
+	other, err := New(ctx, s.db, testRoutes())
+	requireOK(t, err)
+	other.routes = s.routes
+	if _, err := other.Command(ctx, c); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("revived lease", err)
+	}
+	c.Op = "release"
+	s.mustCommand(t, ctx, c)
+	requireOK(t, s.Reconcile(ctx, c.PlacementID))
+}
+
 func TestClockRollbackAfterDeferredExpiry(t *testing.T) {
 	s := queued(t, 0, 1)
 	ctx := t.Context()

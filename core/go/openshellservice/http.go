@@ -10,6 +10,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"sync"
 	"time"
 
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
@@ -254,6 +255,19 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
+	// A parent can be canceled with no deadline change. Interrupt a blocked
+	// read, then join the callback before resetting the connection deadline.
+	interrupted := make(chan struct{})
+	stopRead := context.AfterFunc(ctx, func() {
+		defer close(interrupted)
+		_ = controller.SetReadDeadline(time.Now())
+	})
+	joinRead := sync.OnceFunc(func() {
+		if !stopRead() {
+			<-interrupted
+		}
+	})
+	defer joinRead()
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, size))
 	dec.DisallowUnknownFields()
 	// Bound header and body reads, then let the operation context govern
@@ -262,6 +276,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if dec.Decode(new(json.RawMessage)) != io.EOF {
 			return false
 		}
+		joinRead()
 		return controller.SetReadDeadline(time.Time{}) == nil
 	}
 	decode := func(v any) bool { return dec.Decode(v) == nil && finishBody() }

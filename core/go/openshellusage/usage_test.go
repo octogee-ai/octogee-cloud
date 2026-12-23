@@ -34,6 +34,20 @@ func report(t *testing.T, rows []usage.Event, q usage.Query) usage.Report {
 	return r
 }
 
+func TestMalformedUnrelatedBoot(t *testing.T) {
+	rows := pair(1, 0, 100, "good")
+	bad := rows[0]
+	bad.TenantID, bad.BootID, bad.Version = "another", "other", 0
+	rows = append(rows, bad)
+	if r := report(t, rows, window); r.SessionMS != 100 || r.Pending != 0 {
+		t.Fatal(r)
+	}
+	rows[2].BootID = "boot"
+	if _, err := usage.Project(rows, window); err == nil {
+		t.Fatal("ignored malformed event on shared boot")
+	}
+}
+
 func TestConcurrentWorkAndRetainedAllocation(t *testing.T) {
 	// One session overlaps its retry, another runs concurrently. Idle running
 	// time and a stopped but still allocated placement must stay separate.

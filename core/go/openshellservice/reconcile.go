@@ -31,7 +31,14 @@ func (s *Service) Reconcile(ctx context.Context, id string) error {
 }
 
 func (s *Service) reconcile(ctx context.Context, id string, renewal *pool.Command) (pool.Result, error) {
+	s.foreground.RLock()
+	defer s.foreground.RUnlock()
 	result, _, err := s.runProvider(ctx, ctx, id, renewal, nil)
+	// Callers may still use foreground reconciliation after Run exits.
+	// Without the periodic sweep a failed release needs its own retry.
+	if s.stopped && err != nil {
+		s.drainReleases(ctx)
+	}
 	return result, err
 }
 
@@ -55,7 +62,7 @@ func (s *Service) guardWriteUsing(ctx context.Context, id string, run func(conte
 	err := run(admission, token, func(tx pgx.Tx) error {
 		err := tx.QueryRow(admission, `INSERT INTO openshell_test.provider_writes(placement,realm,creating,token)
  SELECT id,body->>'realm',body->>'phase'='reserved',$2::text::uuid FROM openshell_test.placements
- WHERE id=$1 AND body->>'phase' IN ('reserved','fenced') AND removed_at IS NULL
+ WHERE id=$1 AND body->>'phase' IN ('reserved','fenced') AND removed_at IS NULL FOR UPDATE
  ON CONFLICT DO NOTHING RETURNING creating`, id, token).Scan(&creating)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
@@ -181,6 +188,23 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			return pool.Result{}, false, err
 		}
 	}
+	// Commit intent independently of the deferred expiry check. Only the
+	// successful transition may clear it once commit has become possible.
+	// If we lose the result, release and sweep still work, but no replica
+	// can renew the old lease even after a database clock rollback.
+	if renewal != nil {
+		tag, e := s.db.Exec(ctx, `UPDATE openshell_test.placements SET renewing=true
+  WHERE id=$1 AND NOT renewing AND body->>'phase'='active'
+  AND (body->>'expiresAt')::timestamptz=$2 AND body->>'workerId'=$3
+  AND body->>'realm'=$4 AND (body->>'epoch')::numeric=$5::numeric`,
+			id, renewal.ExpiresAt, renewal.WorkerID, renewal.Realm, renewal.Epoch)
+		if e != nil {
+			return pool.Result{}, false, e
+		}
+		if tag.RowsAffected() != 1 {
+			return pool.Result{}, false, pool.ErrStale
+		}
+	}
 	var endLease context.CancelFunc
 	defer func() {
 		if endLease != nil {
@@ -188,7 +212,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 		}
 	}()
 	write := completedWrite{id: id}
-	var started bool
+	var started, released, renewalPrepared bool
 	var result pool.Result
 	// Every read after a lock wait needs a fresh snapshot, regardless of
 	// the session's default isolation level.
@@ -340,6 +364,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			}
 			// Confirmation must never outlive its guard release, even if
 			// the controller exits as soon as PostgreSQL commits.
+			released = true
 			return releaseToken(lease, tx, completedWrite{id, uid}, token)
 		case "fenced":
 			if removed {
@@ -349,8 +374,11 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			if err := r.client.Remove(ctx, t); err != nil {
 				return err
 			}
-			_, err := tx.Exec(ctx, "UPDATE openshell_test.placements SET removed_at=clock_timestamp() WHERE id=$1", id)
-			return err
+			if _, err := tx.Exec(ctx, "UPDATE openshell_test.placements SET removed_at=clock_timestamp() WHERE id=$1", id); err != nil {
+				return err
+			}
+			released = true
+			return releaseToken(ctx, tx, write, token)
 		case "active":
 			started = true
 			if err := r.client.Check(lease, t); err != nil {
@@ -359,7 +387,14 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			// A concurrent release, drain or lease expiration wins, even when
 			// the worker returned a successful observation.
 			if renewal != nil {
-				return finishLease(*renewal)
+				if err := finishLease(*renewal); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(lease, "UPDATE openshell_test.placements SET renewing=false WHERE id=$1", id); err != nil {
+					return err
+				}
+				renewalPrepared = true
+				return nil
 			}
 			// Take a fresh snapshot after a concurrent fence commits.
 			if _, err := tx.Exec(lease, "SELECT FROM openshell_test.control WHERE singleton FOR UPDATE"); err != nil {
@@ -380,7 +415,15 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 	})
 	// The CLI has returned and the transaction has ended. A cleanup error
 	// must be visible even when the provider also failed.
-	if token != "" && (!creating || err != nil || result.Placement == nil) {
+	if renewal != nil && !renewalPrepared {
+		// No renewal could have committed. Permit another live grant check.
+		cleanup, cancel := context.WithTimeout(context.Background(), queueTimeout)
+		defer cancel()
+		if _, e := s.db.Exec(cleanup, "UPDATE openshell_test.placements SET renewing=false WHERE id=$1 AND renewing", id); e != nil {
+			err = errors.Join(err, e)
+		}
+	}
+	if token != "" && (!released || err != nil) {
 		if releaseErr := s.completeWrite(token, write); releaseErr != nil {
 			err = errors.Join(err, releaseErr)
 		}

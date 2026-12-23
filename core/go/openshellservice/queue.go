@@ -162,22 +162,12 @@ func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
 	var wg sync.WaitGroup
 	defer func() {
 		wg.Wait()
-		// In-flight calls can fail their first release after the periodic
-		// sweep has stopped. Give their tokens a separate, bounded drain.
-		drain, stop := context.WithTimeout(context.WithoutCancel(ctx), queueTimeout)
-		defer stop()
-		for drain.Err() == nil {
-			pending := false
-			s.releases.Range(func(_, _ any) bool { pending = true; return false })
-			if !pending {
-				return
-			}
-			s.retryReleases(drain)
-			select {
-			case <-drain.Done():
-			case <-time.After(50 * time.Millisecond):
-			}
-		}
+		// Join foreground calls through their last release attempt. Later calls
+		// handle retries independently.
+		s.foreground.Lock()
+		s.stopped = true
+		s.foreground.Unlock()
+		s.drainReleases(ctx)
 	}()
 	wg.Go(func() {
 		ticker := time.NewTicker(queuePoll)
@@ -260,5 +250,24 @@ func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
 func (s *Service) returnBatch(ctx context.Context, claims []queueClaim, wg *sync.WaitGroup, completed chan<- struct{}) {
 	for _, claim := range claims {
 		wg.Go(func() { s.returnClaim(ctx, claim); completed <- struct{}{} })
+	}
+}
+
+func (s *Service) drainReleases(ctx context.Context) {
+	// In-flight calls can fail their first release after the periodic
+	// sweep has stopped. Give their tokens a separate, bounded drain.
+	drain, stop := context.WithTimeout(context.WithoutCancel(ctx), queueTimeout)
+	defer stop()
+	for drain.Err() == nil {
+		pending := false
+		s.releases.Range(func(_, _ any) bool { pending = true; return false })
+		if !pending {
+			return
+		}
+		s.retryReleases(drain)
+		select {
+		case <-drain.Done():
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 }

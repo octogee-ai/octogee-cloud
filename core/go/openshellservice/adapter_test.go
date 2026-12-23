@@ -47,7 +47,7 @@ func TestRestartAfterConfirmation(t *testing.T) {
  OR NOT EXISTS(SELECT FROM openshell_test.provider_identity WHERE placement=NEW.id AND workspace_id=NEW.body->>'workspaceId')
  THEN RAISE EXCEPTION 'guard retained'; END IF; RETURN NULL; END $$;
  CREATE CONSTRAINT TRIGGER released AFTER UPDATE ON openshell_test.placements DEFERRABLE INITIALLY DEFERRED
- FOR EACH ROW WHEN (NEW.body->>'phase'='active') EXECUTE FUNCTION openshell_test.assert_released()`)
+ FOR EACH ROW WHEN (NEW.body->>'phase'='active' OR NEW.removed_at IS NOT NULL) EXECUTE FUNCTION openshell_test.assert_released()`)
 	s.mustCommand(t, ctx, request(0))
 	requireOK(t, s.Reconcile(ctx, "p0"))
 	restarted, err := New(ctx, s.db, testRoutes())
@@ -56,6 +56,9 @@ func TestRestartAfterConfirmation(t *testing.T) {
 	if err != nil || st.Placement.Phase != "active" {
 		t.Fatal(st, err)
 	}
+	s.mustCommand(t, ctx, pool.Command{Op: "release", PlacementID: "p0", WorkerID: "node", Realm: "realm", Epoch: 1})
+	requireOK(t, s.Reconcile(ctx, "p0"))
+	requireOK(t, s.Recheck(ctx, "p0", 0))
 }
 
 func roundTrip(t testing.TB, s *Service, i int, check bool) {

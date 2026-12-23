@@ -33,11 +33,13 @@ type route struct {
 	client backend
 }
 type Service struct {
-	releases sync.Map // token -> completedWrite, only after provider return or failed admission
-	db       *pgxpool.Pool
-	routes   map[string]route
-	provider chan struct{}
-	renewal  map[string]chan struct{}
+	foreground sync.RWMutex
+	stopped    bool
+	releases   sync.Map // token -> completedWrite, only after provider return or failed admission
+	db         *pgxpool.Pool
+	routes     map[string]route
+	provider   chan struct{}
+	renewal    map[string]chan struct{}
 }
 
 const controlSchema = `
@@ -57,6 +59,14 @@ CREATE TABLE IF NOT EXISTS openshell_test.placements (
  id text PRIMARY KEY, body jsonb NOT NULL, removed_at timestamptz,
  retry_after timestamptz NOT NULL DEFAULT '-infinity'
 );
+-- A deferred expiry rejection can lose its COMMIT response. Keep the
+-- prior lease closed to retries until success, fencing or expiration.
+DO $upgrade$
+BEGIN
+ IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='openshell_test.placements'::regclass AND attname='renewing' AND NOT attisdropped) THEN
+  ALTER TABLE openshell_test.placements ADD COLUMN IF NOT EXISTS renewing boolean NOT NULL DEFAULT false;
+ END IF;
+END $upgrade$;
 -- A transaction-scoped lock disappears on database disconnect, even
 -- while a provider is still running. Commit this guard independently.
 CREATE TABLE IF NOT EXISTS openshell_test.provider_writes (

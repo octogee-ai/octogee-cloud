@@ -408,35 +408,56 @@ func TestCancelledGuardAdmissionDoesNotOutliveRequest(t *testing.T) {
 }
 
 func TestShutdownDrainsReleaseAfterProviderReturns(t *testing.T) {
-	s := queued(t, 1, 0)
-	ctx := t.Context()
-	if _, err := s.db.Exec(ctx, `CREATE SEQUENCE openshell_test.release_attempt;
+	for _, foreground := range []bool{false, true} {
+		t.Run(fmt.Sprintf("foreground=%t", foreground), func(t *testing.T) {
+			s := queued(t, 1, 0)
+			ctx := t.Context()
+			if _, err := s.db.Exec(ctx, `CREATE SEQUENCE openshell_test.release_attempt;
  CREATE FUNCTION openshell_test.fail_once() RETURNS trigger LANGUAGE plpgsql AS $$
- BEGIN IF nextval('openshell_test.release_attempt')=1 THEN RAISE EXCEPTION 'retry'; END IF; RETURN OLD;END $$;
+ BEGIN IF nextval('openshell_test.release_attempt')<=2 THEN RAISE EXCEPTION 'retry'; END IF; RETURN OLD;END $$;
  CREATE TRIGGER fail_once BEFORE DELETE ON openshell_test.provider_writes FOR EACH ROW EXECUTE FUNCTION openshell_test.fail_once()`); err != nil {
-		t.Fatal(err)
-	}
-	b := &heldCleanup{started: make(chan string, 1), resume: make(chan struct{})}
-	s.routes["node"] = route{"realm", b}
-	stop, cancel := context.WithCancel(ctx)
-	defer cancel()
-	done := make(chan struct{})
-	go func() { defer close(done); s.Run(stop) }()
-	select {
-	case <-b.started:
-	case <-time.After(3 * time.Second):
-		t.Fatal("missing removal")
-	}
-	cancel()
-	close(b.resume)
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("shutdown stalled")
-	}
-	var recovered bool
-	if err := s.db.QueryRow(ctx, `SELECT last_value>=2 AND NOT EXISTS (SELECT FROM openshell_test.provider_writes) FROM openshell_test.release_attempt`).Scan(&recovered); err != nil || !recovered {
-		t.Fatal("release not retried", err)
+				t.Fatal(err)
+			}
+			b := &heldCleanup{started: make(chan string, 1), resume: make(chan struct{})}
+			s.routes["node"] = route{"realm", b}
+			stop, cancel := context.WithCancel(ctx)
+			defer cancel()
+			done := make(chan struct{})
+			var call sync.WaitGroup
+			if foreground {
+				s.mustExec(t, ctx, "UPDATE openshell_test.placements SET retry_after='infinity'")
+				call.Go(func() {
+					if s.Reconcile(ctx, "p0") == nil {
+						t.Error("lost release error")
+					}
+				})
+			}
+			go func() { defer close(done); s.Run(stop) }()
+			select {
+			case <-b.started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("missing removal")
+			}
+			cancel()
+			if foreground {
+				select {
+				case <-done:
+					t.Error("queue stopped before foreground cleanup")
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+			close(b.resume)
+			call.Wait()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("shutdown stalled")
+			}
+			var recovered bool
+			if err := s.db.QueryRow(ctx, `SELECT last_value>=3 AND NOT EXISTS (SELECT FROM openshell_test.provider_writes) FROM openshell_test.release_attempt`).Scan(&recovered); err != nil || !recovered {
+				t.Fatal("release not retried", err)
+			}
+		})
 	}
 }
 

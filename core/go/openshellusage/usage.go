@@ -138,6 +138,9 @@ func (p evidence) confirmed() bool {
 // cannot silently become a valid event. Quarantine contradictory clock
 // anchors across all owners without suppressing other boots.
 func pairBoot(boot []*Event, q Query) (map[attempt]evidence, bool, error) {
+	if !slices.ContainsFunc(boot, func(e *Event) bool { return e.TenantID == q.TenantID && e.BuilderID == q.BuilderID }) {
+		return nil, false, nil
+	}
 	pairs := make(map[attempt]evidence, len(boot)/2)
 	var anchor, previous int64
 	var clockConflict, anchored bool

@@ -638,6 +638,33 @@ func stalledInspection(t *testing.T, srv *httptest.Server, want int) {
 	resp.Body.Close()
 }
 
+type cancelRead struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (r cancelRead) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if n > 0 {
+		r.cancel()
+	}
+	return n, err
+}
+
+func TestCancelDuringUpload(t *testing.T) {
+	h, err := service.NewHandler(new(backend), []service.Principal{principal("verifier")})
+	requireOK(t, err)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		r.TLS = clientState("verifier")
+		r.Body = cancelRead{r.Body, cancel}
+		h.ServeHTTP(w, r.WithContext(ctx))
+	}))
+	defer srv.Close()
+	stalledInspection(t, srv, 400)
+}
+
 func TestStalledUploadReleasesVerifierLane(t *testing.T) {
 	h, err := service.NewHandler(new(backend), []service.Principal{principal("verifier")})
 	requireOK(t, err)
