@@ -191,6 +191,7 @@ func TestExternalCleanupConnector(t *testing.T) {
 }
 
 func TestPostgresExternalCleanup(t *testing.T) {
+	t.Parallel()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("requires disposable PostgreSQL")

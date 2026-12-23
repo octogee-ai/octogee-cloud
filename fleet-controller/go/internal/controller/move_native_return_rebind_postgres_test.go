@@ -233,6 +233,7 @@ func (c *committedGuestMove) nativeReturnAtFinalSync(t *testing.T, oldPod, vmPod
 }
 
 func TestPostgresNativeReturnRebindsReplacedSharedDestination(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		failFinish     bool
@@ -302,6 +303,7 @@ func TestPostgresNativeReturnRebindsReplacedSharedDestination(t *testing.T) {
 }
 
 func TestPostgresNativeReturnRebindRejectsUnsafeReplacements(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		mutate    func(t *testing.T, c *committedGuestMove, sm *migration.SharedMove, vmPod, oldShared, newShared surge.SurgePod)
