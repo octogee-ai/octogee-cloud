@@ -7,6 +7,7 @@ import re
 import os
 import stat
 import subprocess
+import time
 from urllib.parse import quote
 
 import grpc
@@ -173,10 +174,32 @@ def stop_gateway(proc):
     if proc.poll() is None:
         proc.terminate()
         try:
-            proc.wait(timeout=10)
+            proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             proc.kill()
-            proc.wait()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError("gateway failed to stop") from exc
+
+
+def wait_ready(channel, check):
+    ready = grpc.channel_ready_future(channel)
+    deadline = time.monotonic() + 15
+    try:
+        while True:
+            check()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("gateway failed to become ready")
+            try:
+                ready.result(timeout=min(0.1, remaining))
+                check()
+                return
+            except grpc.FutureTimeoutError:
+                continue
+    finally:
+        ready.cancel()
 
 
 def has_sidecar(database):
@@ -239,7 +262,7 @@ def prepare_store(database, provision, rollback=None, lifetime=None):
 
 
 @contextlib.contextmanager
-def gateway(binary, private, state, worker, *, provision=False):
+def gateway(binary, private, state, worker, *, provision=False, check=lambda: None):
     with contextlib.ExitStack() as stack:
         tls = private / "tls"
         socket = private / "driver.sock"
@@ -293,7 +316,7 @@ def gateway(binary, private, state, worker, *, provision=False):
         rollback.pop_all()
         channel = grpc.secure_channel("127.0.0.1:36546", credentials, options=OPTIONS)
         stack.callback(channel.close)
-        grpc.channel_ready_future(channel).result(timeout=15)
+        wait_ready(channel, check)
         identity = channel.unary_unary(
             PREFIX + "GetCurrentUser", response_deserializer=api.GetCurrentUserResponse.FromString
         )(b"", timeout=5)

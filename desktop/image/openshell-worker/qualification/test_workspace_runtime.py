@@ -16,6 +16,16 @@ from test_workspace_driver import SCHEMA
 
 
 class Filter(unittest.TestCase):
+    def test_stuck_gateway_has_bounded_shutdown(self):
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = runtime.subprocess.TimeoutExpired("gateway", 2)
+        with self.assertRaisesRegex(TimeoutError, "gateway failed to stop"):
+            runtime.stop_gateway(proc)
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
+        self.assertEqual(proc.wait.call_args_list, [mock.call(timeout=2)] * 2)
+
     def test_store_requires_explicit_provision_and_pins_before_launch(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         database = root / "gateway.db"

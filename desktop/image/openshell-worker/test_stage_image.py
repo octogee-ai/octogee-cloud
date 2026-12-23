@@ -57,6 +57,18 @@ class OfflineImage(unittest.TestCase):
         self.assertEqual([p.name for p in self.outside.iterdir()], ["sentinel"])
         self.assertEqual((self.outside / "sentinel").read_text(), "untouched")
 
+    def test_rejects_serial_console_instances(self):
+        for parent in (self.units, self.root / "usr/lib/systemd/system", self.root / "run/systemd/system"):
+            parent.mkdir(parents=True, exist_ok=True)
+            instance = parent / "serial-getty@ttyS0.service"
+            instance.touch()
+            self.reject()
+            instance.unlink()
+            dropin = parent / "serial-getty@ttyS0.service.d"
+            dropin.mkdir()
+            self.reject()
+            dropin.rmdir()
+
     def test_cancel_staging(self):
         link = os.symlink
 

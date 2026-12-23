@@ -101,7 +101,9 @@ class Worker(unittest.TestCase):
         vm_info = dict(id="345", disks=[dict(boot=True), state])
         with mock.patch.object(worker, "google_get") as get, mock.patch.object(worker, "gce", return_value="345"):
             get.side_effect = [disk, vm_info]
-            worker.check_attachment(vm)
+            with mock.patch.object(worker, "gce", side_effect=[TimeoutError(), "345"]) as lookup, mock.patch.object(worker.time, "sleep"):
+                worker.check_attachment(vm)
+                self.assertEqual(lookup.call_args_list, [mock.call("instance/id")] * 2)
             for other in (dict(id="1", users=users), dict(id="654321", users=users * 2),
                           dict(id="654321", users=[users[0] + "-other"])):
                 get.side_effect = [other]
@@ -127,17 +129,22 @@ class Worker(unittest.TestCase):
         self.enterContext(mock.patch.object(worker, "state_device", return_value=55))
         self.enterContext(mock.patch.object(worker, "read_identity", return_value=self.identity))
         self.enterContext(mock.patch.object(worker, "check_uuid"))
-        self.enterContext(mock.patch.object(worker, "checked_child", return_value=mock.Mock(st_uid=os.getuid(), st_mode=0o700)))
+        info = mock.Mock(st_uid=os.getuid(), st_mode=0o700)
+        self.enterContext(mock.patch.object(worker, "checked_child", return_value=info))
+        self.enterContext(mock.patch.object(worker, "require_no_acl"))
         self.enterContext(mock.patch.object(worker, "fetch", return_value=self.bundle))
         clock = self.enterContext(mock.patch.object(worker, "datetime", wraps=dt.datetime))
-        for expired in (False, True):
+        for failure in ("", "permissions", "expiry"):
+            info.st_mode = 0o700
             runtime.write_bytes(b"original")
 
             def rotate(*_):
                 temp = root / "new"
                 temp.write_bytes(b"replacement")
                 temp.replace(runtime)
-                if expired:
+                if failure == "permissions":
+                    info.st_mode = 0o705
+                if failure == "expiry":
                     clock.now.return_value = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=400)
 
             def launch(fd, *_):
@@ -146,7 +153,7 @@ class Worker(unittest.TestCase):
             calls = iter([lambda *_: None, rotate])
             with mock.patch.object(worker, "check_attachment", side_effect=lambda vm: next(calls)(vm)), \
                  mock.patch.object(worker, "launch", side_effect=launch) as start:
-                if expired:
+                if failure:
                     with self.assertRaises(ValueError):
                         worker.serve()
                     start.assert_not_called()
@@ -357,6 +364,21 @@ class Worker(unittest.TestCase):
         self.initialize(path)
         self.assertEqual(json.loads((path / "identity.json").read_text()), self.identity)
         self.assertEqual((path / "data").stat().st_mode & 0o777, 0o700)
+
+    def test_binding_interrupted_before_publish(self):
+        path, _ = self.volume()
+
+        def interrupt(binding, stream, **kwargs):
+            stream.write("{")
+            stream.flush()
+            self.assertFalse((path / worker.PENDING).exists())
+            raise KeyboardInterrupt
+
+        with mock.patch.object(json, "dump", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.initialize(path)
+        self.assertEqual(list(path.iterdir()), [])
+        self.initialize(path)
+        self.assertEqual(json.loads((path / worker.MARKER).read_text()), self.identity)
 
     def test_failed_directory_cleanup_retains_binding(self):
         path, _ = self.volume()

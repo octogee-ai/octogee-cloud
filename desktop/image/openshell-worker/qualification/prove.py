@@ -156,7 +156,7 @@ class Qualification(unittest.TestCase):
         for stage in ("keep", "release"):
             check()
             with tempfile.TemporaryDirectory(dir=root) as private, worker.gateway(
-                binary, Path(private), state, "alpha", provision=(stage == "keep")
+                binary, Path(private), state, "alpha", provision=(stage == "keep"), check=check
             ) as (channel, proc, identity):
                 check()
                 if stage == "keep":

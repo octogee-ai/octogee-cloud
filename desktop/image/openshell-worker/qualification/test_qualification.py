@@ -18,7 +18,7 @@ import prove
 from test_workspace_driver import SCHEMA
 
 
-def active_proof(root, port):
+def active_proof(root, port, blocked=False):
     # Real children and ExitStack, with RPC setup stubbed out. Neither helper
     # contacts a gateway. Keep the state in place until both have been reaped.
     worker = prove.worker
@@ -35,14 +35,20 @@ def active_proof(root, port):
             mock.patch.object(worker, "local_credentials"),
             mock.patch.object(worker.InventoryPin, "verify"),
             mock.patch.object(worker.grpc, "secure_channel", return_value=channel),
-            mock.patch.object(worker.grpc, "channel_ready_future"),
+            mock.patch.object(worker.grpc, "channel_ready_future") as ready,
             tempfile.TemporaryDirectory(dir=root) as private,
         ):
+            if blocked:
+                def wait(timeout):
+                    (root / "blocked").touch()
+                    time.sleep(timeout)
+                    raise worker.grpc.FutureTimeoutError()
+                ready.return_value.result.side_effect = wait
             try:
-                with worker.gateway(root / "gateway", Path(private), root, "alpha", provision=True):
+                with worker.gateway(root / "gateway", Path(private), root, "alpha", provision=True, check=check):
                     prove.run_controller(root, "keep", check)
             finally:
-                for child in ("cycle", "gateway"):
+                for child in (("gateway",) if blocked else ("cycle", "gateway")):
                     pid = int((root / (child + ".pid")).read_text())
                     try:
                         os.kill(pid, 0)
@@ -58,7 +64,7 @@ class Proof(unittest.TestCase):
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
 
-        def launch():
+        def launch(blocked=False):
             root = Path(self.enterContext(tempfile.TemporaryDirectory()))
             for name in ("gateway", "cycle"):
                 binary = root / name
@@ -72,9 +78,10 @@ class Proof(unittest.TestCase):
                     sys.executable,
                     "-B",
                     "-c",
-                    "from test_qualification import *; active_proof(Path(sys.argv[1]), int(sys.argv[2]))",
+                    "from test_qualification import *; active_proof(Path(sys.argv[1]), int(sys.argv[2]), bool(int(sys.argv[3])))",
                     root,
                     str(port),
+                    str(int(blocked)),
                 ],
                 cwd=Path(__file__).parent,
                 start_new_session=True,
@@ -92,6 +99,14 @@ class Proof(unittest.TestCase):
                     self.fail(proc.stderr.read())
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(0.02)
+
+        starting, blocked = launch(blocked=True)
+        wait_for(starting, blocked, "gateway.pid", "blocked")
+        blocked.terminate()
+        self.assertEqual(blocked.wait(timeout=5), 143)
+        self.assertTrue((starting / "reaped").exists(), blocked.stderr.read())
+        self.assertFalse((starting / "cycle.pid").exists())
+        self.assertTrue((starting / "gateway.db").exists())
 
         first, one = launch()
         wait_for(first, one, "cycle.pid", "gateway.pid")

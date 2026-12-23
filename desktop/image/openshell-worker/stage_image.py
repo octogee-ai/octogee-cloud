@@ -181,6 +181,13 @@ def install(root, interrupted):
         require(not any(name.startswith("ssh_host_") for name in entries("etc/ssh")))
         require("openshell-worker" not in entries("usr/lib"))
         require(not entries("srv/openshell"))
+        # Explicit instances take precedence over a masked template.
+        for path in (UNITS, "usr/lib/systemd/system", "usr/local/lib/systemd/system",
+                     "run/systemd/system", "run/systemd/transient", "etc/systemd/system.control",
+                     "run/systemd/system.control", "run/systemd/generator.early",
+                     "run/systemd/generator", "run/systemd/generator.late"):
+            require(not any(fnmatchcase(name, "serial-getty@?*.service") or
+                            fnmatchcase(name, "serial-getty@?*.service.d") for name in entries(path)))
         existing = set(entries(UNITS))
         alias = SSH_ALIAS in existing
         if alias:

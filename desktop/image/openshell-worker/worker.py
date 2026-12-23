@@ -271,17 +271,25 @@ def initialize(path, binding, uid):
                 require(f.read(4097) == raw)
                 os.fsync(fd)
         else:
-            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
-            fd = os.open(PENDING, flags, 0o600, dir_fd=root)
-            with os.fdopen(fd, "w") as f:
-                marker = os.fstat(fd)
-                rollback.callback(undo_created, root, PENDING, marker, os.unlink)
-                checked_child(root, fd, expected)
+            # Linux drops an unlinked intent on process death, even mid-write.
+            # Darwin offline tests use an exclusive scratch name instead.
+            with ExitStack() as scratch:
+                if sys.platform == "darwin":
+                    source = ".intent-" + os.urandom(16).hex()
+                    fd = os.open(source, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=root)
+                    scratch.callback(os.unlink, source, dir_fd=root)
+                else:
+                    fd = os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=root)
+                    source = f"/proc/self/fd/{fd}"
+                f = scratch.enter_context(os.fdopen(fd, "w"))
+                marker = checked_child(root, fd, expected)
                 require_no_acl(fd)
                 json.dump(binding, f, sort_keys=True)
                 f.flush()
                 os.fchmod(fd, 0o444)
                 os.fsync(fd)
+                os.link(source, PENDING, src_dir_fd=root, dst_dir_fd=root, follow_symlinks=True)
+                rollback.callback(undo_created, root, PENDING, marker, os.unlink)
         os.fsync(root)
         if "data" not in names:
             os.mkdir("data", 0o700, dir_fd=root)
@@ -406,7 +414,7 @@ def check_attachment(vm):
     require(disk["id"] == vm["stateDiskID"] and len(disk["users"]) == 1)
     require(disk["users"][0].endswith(f"{zone}/instances/{instance}"))
     actual = google_get("compute.googleapis.com", f"/compute/v1{zone}/instances/{instance}?fields=id,disks")
-    require(actual["id"] == gce("instance/id"))
+    require(actual["id"] == retry(lambda _: gce("instance/id")))
     state = [d for d in actual["disks"] if not d["boot"]]
     require(len(state) == 1 and state[0]["deviceName"] == "openshell-state")
     require(state[0]["source"].endswith(f"{zone}/disks/{instance}-state") and state[0]["mode"] == "READ_WRITE")
@@ -419,6 +427,12 @@ def serve():
         bootstrap(runtime)
 
 
+def check_private_data(root, data, expected):
+    info = checked_child(root, data, expected)
+    require(info.st_uid == UID and stat.S_IMODE(info.st_mode) == 0o700)
+    require_no_acl(data)
+
+
 def bootstrap(runtime):
     require(os.getuid() == UID)
     vm = retry(lambda _: metadata(gce))
@@ -429,8 +443,7 @@ def bootstrap(runtime):
         check_uuid(root, disk["stateUUID"])
         require(all(vm[k] == disk[k] for k in ("project", "worker", "realm", "stateDiskID")))
         with directory("data", root) as data:
-            info = checked_child(root, data, expected)
-            require(info.st_uid == UID and stat.S_IMODE(info.st_mode) == 0o700)
+            check_private_data(root, data, expected)
             bundle = fetch(vm)
             validate(vm, disk, bundle)
             require(vm == retry(lambda _: metadata(gce)))
@@ -438,7 +451,7 @@ def bootstrap(runtime):
             # The volume may have gone read-only during a prolonged IAM retry.
             require(state_device(STATE, root, serving=True) == expected)
             check_uuid(root, disk["stateUUID"])
-            checked_child(root, data, expected)
+            check_private_data(root, data, expected)
             runtime.seek(0)
             require(hashlib.file_digest(runtime, "sha256").hexdigest() == QUALIFIED_SHA256)
             validate(vm, disk, bundle)
