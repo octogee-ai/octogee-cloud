@@ -54,7 +54,7 @@ func (h *chatHold) drain(migration string) {
 }
 
 func (h *chatHold) resumed(migration string) {
-	if h.migration == "" || h.migration == migration {
+	if h.migration == migration {
 		h.drained.Store(false)
 	}
 }
@@ -74,57 +74,9 @@ func (m *MigrationHTTPState) chatHold(slug string) *chatHold {
 }
 
 func (m *MigrationHTTPState) runDrainedChat(ctx context.Context) {
-	recovered := false
 	for sleepCtx(ctx, drainedChatInterval) == nil {
-		if !recovered {
-			err := m.recoverDrainedChat(ctx)
-			recovered = err == nil
-			if err != nil {
-				m.Log(fmt.Sprintf("[fleet] cannot read which users are being moved out: %v", err))
-			}
-		}
 		m.checkDrainedChat(ctx, drainedChatLimit)
 	}
-}
-
-func (m *MigrationHTTPState) recoverDrainedChat(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, drainedChatLimit)
-	defer cancel()
-	broker := m.Lifecycle.Broker.Base
-	rows, err := broker.AssignmentRoster(ctx)
-	if err != nil {
-		return err
-	}
-	leaving := map[string]bool{}
-	for _, row := range rows {
-		if row.State == "quiescing" {
-			leaving[row.UID] = true
-		}
-	}
-	if len(leaving) == 0 {
-		return nil
-	}
-	for _, slug := range ListLocalUserDirs(m.Lifecycle.CustomersDir) {
-		if !HasMountedMarker(m.Lifecycle.CustomersDir, slug) {
-			continue
-		}
-		uid, err := broker.UIDForSlug(ctx, slug)
-		if err != nil {
-			return err
-		}
-		if !leaving[uid] {
-			continue
-		}
-		h := m.chatHold(slug)
-		if err := h.lock(ctx); err != nil {
-			return err
-		}
-		if !h.drained.Load() {
-			h.drain("")
-		}
-		h.unlock()
-	}
-	return nil
 }
 
 func (m *MigrationHTTPState) checkDrainedChat(ctx context.Context, limit time.Duration) {

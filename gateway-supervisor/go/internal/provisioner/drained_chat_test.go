@@ -21,6 +21,7 @@ type chatProcess struct {
 	manual     map[string]bool
 	keyed      bool
 	stuck      string
+	broken     string
 	hangs      bool
 }
 
@@ -41,10 +42,14 @@ func (c *chatProcess) connectAccounts() {
 	}
 }
 
-func (c *chatProcess) start(account string) {
+func (c *chatProcess) start(account string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if account == c.broken {
+		return errors.New("account did not start")
+	}
 	c.running[account], c.manual[account] = true, false
+	return nil
 }
 
 func (c *chatProcess) stop(ctx context.Context, account string) error {
@@ -227,23 +232,6 @@ func TestDrainedUsersChatStaysOffAcrossRestarts(t *testing.T) {
 		s.check()
 		s.wantOn("dana-coach")
 	})
-	t.Run("a restarted provisioner finds the users that are being moved out", func(t *testing.T) {
-		s := newChatSource(t)
-		s.drain("mig-a", "chris")
-		old := s.state
-		s.state = NewMigrationHTTPState("gw-a", old.PublicKey, s.dir, old.Lifecycle, s.rpc, old.Runtime, nil, nil, nil, nil, nil, old.LookupEnv, old.Log)
-		s.handler = NewHTTPHandler(ServerOptions{GatewayID: "gw-a", PublicKey: old.PublicKey, LookupEnv: old.LookupEnv, Migration: s.state})
-		if err := s.state.recoverDrainedChat(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		s.restartOpenClaw()
-		s.check()
-		s.wantOn("dana-coach")
-		s.request("resume", "mig-a", "chris", http.StatusOK)
-		s.restartOpenClaw()
-		s.check()
-		s.wantOn(chatAccounts...)
-	})
 	t.Run("a drain that broke off halfway is finished", func(t *testing.T) {
 		s := newChatSource(t)
 		s.rpc.chat.stuck = "chris-coach"
@@ -287,13 +275,33 @@ func TestDrainedUsersChatComesBack(t *testing.T) {
 		s.check()
 		s.wantOn(chatAccounts...)
 	})
-	t.Run("a resume that fails at its last step keeps the drain", func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail func(*chatSource)
+		on   []string
+	}{
+		{"the voice step", func(s *chatSource) { s.env["GATEWAY_EDGE_INTERNAL_URL"] = "http://127.0.0.1:1" }, chatAccounts},
+		{"one account", func(s *chatSource) { s.rpc.chat.broken = "chris-coach" }, chatAccounts[1:]},
+	} {
+		t.Run("a resume that fails at "+tc.name+" leaves the rest of the chat on", func(t *testing.T) {
+			s := newChatSource(t)
+			s.drain("mig-a", "chris")
+			tc.fail(s)
+			s.request("resume", "mig-a", "chris", http.StatusInternalServerError)
+			s.check()
+			s.wantOn(tc.on...)
+		})
+	}
+	t.Run("a cancelled move keeps chat on when the provisioner restarts", func(t *testing.T) {
 		s := newChatSource(t)
 		s.drain("mig-a", "chris")
-		s.env["GATEWAY_EDGE_INTERNAL_URL"] = "http://127.0.0.1:1"
-		s.request("resume", "mig-a", "chris", http.StatusInternalServerError)
-		s.check()
-		s.wantOn("dana-coach")
+		s.request("resume", "mig-a", "chris", http.StatusOK)
+		old := s.state
+		s.state = NewMigrationHTTPState("gw-a", old.PublicKey, s.dir, old.Lifecycle, s.rpc, old.Runtime, nil, nil, nil, nil, nil, old.LookupEnv, old.Log)
+		ctx, cancel := context.WithTimeout(t.Context(), drainedChatInterval+time.Second)
+		defer cancel()
+		s.state.runDrainedChat(ctx)
+		s.wantOn(chatAccounts...)
 	})
 	t.Run("a check during a resume does not turn chat off again", func(t *testing.T) {
 		s := newChatSource(t)

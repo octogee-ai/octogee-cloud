@@ -963,16 +963,19 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 				busyImport(w)
 				return
 			}
-		} else if err := m.setUserChannels(r.Context(), env.Slug, true, nil); err != nil {
-			writeJSON(w, 500, map[string]string{"error": "channel resume failed"})
-			return
+			chat.resumed(env.MigrationID)
+		} else {
+			chat.resumed(env.MigrationID)
+			if err := m.setUserChannels(r.Context(), env.Slug, true, nil); err != nil {
+				writeJSON(w, 500, map[string]string{"error": "channel resume failed"})
+				return
+			}
 		}
 	}
 	if _, err := m.voiceTransition(r.Context(), env.Slug, env.MigrationID, "resume"); err != nil {
 		writeJSON(w, 500, map[string]string{"error": "voice resume failed"})
 		return
 	}
-	chat.resumed(env.MigrationID)
 	writeJSON(w, http.StatusOK, map[string]any{"migrationId": env.MigrationID, "slug": env.Slug, "resumed": true})
 }
 

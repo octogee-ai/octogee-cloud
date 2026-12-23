@@ -74,7 +74,9 @@ func (r *controlRPC) ChannelsStop(ctx context.Context, channel, account string) 
 func (r *controlRPC) ChannelsStart(_ context.Context, channel, account string) (bool, error) {
 	r.record("start " + channel + ":" + account)
 	if r.chat != nil {
-		r.chat.start(account)
+		if err := r.chat.start(account); err != nil {
+			return false, err
+		}
 	}
 	return true, nil
 }
