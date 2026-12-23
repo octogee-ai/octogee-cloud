@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // Darwin is only for local qualification. Even if the CLI resolves an
@@ -50,6 +52,7 @@ func isolatedCLI(_ context.Context, binary string, args []string) *exec.Cmd {
 	// runCLI owns cancellation and reaping. CommandContext's WaitDelay
 	// could kill a stalled supervisor without killing its provider.
 	cmd := exec.Command(self, append([]string{strconv.Itoa(os.Getpid()), binary}, args...)...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Args[0] = guard
 	return cmd
 }
@@ -81,9 +84,8 @@ func runCLI(ctx context.Context, cmd *exec.Cmd) error {
 		return err
 	}
 	// Keep the guard PID reserved through the last possible group signal
-	// by joining cancellation before Wait. It may still be entering setsid.
+	// by joining cancellation before Wait. Start established the session.
 	killGroup := func() {
-		_ = cmd.Process.Kill()
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	stopped := make(chan struct{})
@@ -112,7 +114,7 @@ func runCLI(ctx context.Context, cmd *exec.Cmd) error {
 // must still be able to terminate the entire proof. Never signal a group
 // inherited from the caller or identified by an argument.
 func guardSession() int {
-	sid, err := syscall.Setsid()
+	sid, err := unix.Getsid(0)
 	if err != nil || sid <= 1 || sid != os.Getpid() || syscall.Getpgrp() != sid {
 		return 126
 	}

@@ -82,7 +82,9 @@ func (s *Service) claim(ctx context.Context, limit int, cleanupFirst bool) ([]qu
 }
 
 func (s *Service) returnClaim(work context.Context, claim queueClaim) {
-	s.rescheduleClaim(work, claim, 0)
+	// Grace bounds started provider work. Returning an unstarted claim
+	// has its own queueTimeout even when that grace has run out.
+	s.rescheduleClaim(context.WithoutCancel(work), claim, 0)
 }
 
 // Match the row version as well as the retry deadline so a concurrent
@@ -183,8 +185,10 @@ func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
 		for ctx.Err() == nil {
 			attempt, cancel := context.WithTimeout(ctx, queueTimeout)
 			_, err := s.Command(attempt, pool.Command{Op: "sweep"})
-			s.retryReleases(attempt)
 			cancel()
+			retry, stop := context.WithTimeout(ctx, queueTimeout)
+			s.retryReleases(retry)
+			stop()
 			if err != nil && ctx.Err() == nil {
 				slog.Warn("OpenShell lease sweep unavailable")
 			}

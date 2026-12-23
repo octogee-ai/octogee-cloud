@@ -50,10 +50,8 @@ func TestObservedExpirySurvivesDatabaseRollback(t *testing.T) {
 			ctx := t.Context()
 			// Advance the clock only for the observing session. A new
 			// controller continues on the original clock after this attempt.
-			if _, err := s.db.Exec(ctx, `CREATE FUNCTION openshell_test.clock_timestamp() RETURNS timestamptz LANGUAGE SQL VOLATILE
- AS $$ SELECT pg_catalog.clock_timestamp() + interval '5 minutes' $$`); err != nil {
-				t.Fatal(err)
-			}
+			s.mustExec(t, ctx, `CREATE FUNCTION openshell_test.clock_timestamp() RETURNS timestamptz LANGUAGE SQL VOLATILE
+ AS $$ SELECT pg_catalog.clock_timestamp() + interval '5 minutes' $$`)
 			cfg := s.db.Config()
 			cfg.ConnConfig.RuntimeParams["search_path"] = "openshell_test, pg_catalog"
 			db, err := pgxpool.NewWithConfig(ctx, cfg)

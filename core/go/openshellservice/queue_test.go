@@ -146,9 +146,7 @@ CREATE TRIGGER break_claim BEFORE UPDATE ON openshell_test.placements
 	if err == nil {
 		t.Fatal("accepted undecodable claim")
 	}
-	if _, err := s.db.Exec(ctx, "DROP TRIGGER break_claim ON openshell_test.placements"); err != nil {
-		t.Fatal(err)
-	}
+	s.mustExec(t, ctx, "DROP TRIGGER break_claim ON openshell_test.placements")
 	if claims, err := s.due(ctx, 2); err != nil || len(claims) != 2 {
 		t.Fatalf("failed batch stranded pending work: %v, %v", claims, err)
 	}
@@ -335,9 +333,7 @@ func holdProviderSlots(t *testing.T, s *Service) (*heldCleanup, func()) {
 	t.Helper()
 	ctx := t.Context()
 	// Saturate provider admission with foreground cleanup requests.
-	if _, err := s.db.Exec(ctx, "UPDATE openshell_test.placements SET retry_after=now()+interval '1 minute' WHERE id IN ('p0','p1')"); err != nil {
-		t.Fatal(err)
-	}
+	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET retry_after=now()+interval '1 minute' WHERE id IN ('p0','p1')")
 	b := &heldCleanup{started: make(chan string, 4), resume: make(chan struct{})}
 	s.routes["node"] = route{"realm", b}
 	var foreground sync.WaitGroup
@@ -483,9 +479,7 @@ func TestQueueLeavesWorkForIdleReplica(t *testing.T) {
 func TestQueueShutdownReturnsOnlyUnstartedOwnedClaims(t *testing.T) {
 	s := queued(t, 0, 4)
 	ctx := t.Context()
-	if _, err := s.db.Exec(ctx, "UPDATE openshell_test.placements SET retry_after=now()+interval '1 minute' WHERE id IN ('p0','p1')"); err != nil {
-		t.Fatal(err)
-	}
+	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET retry_after=now()+interval '1 minute' WHERE id IN ('p0','p1')")
 	batch, err := s.claimAvailable(ctx, 2, true)
 	if err != nil || len(batch) != 2 {
 		t.Fatal(batch, err)
@@ -499,10 +493,8 @@ func TestQueueShutdownReturnsOnlyUnstartedOwnedClaims(t *testing.T) {
 		t.Fatal("second dispatcher failed to claim cleanup", claims, err)
 	}
 	// Even equal deadlines are insufficient evidence of ownership.
-	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET retry_after=
- (SELECT retry_after FROM openshell_test.placements WHERE id='p2') WHERE id='p3'`); err != nil {
-		t.Fatal(err)
-	}
+	s.mustExec(t, ctx, `UPDATE openshell_test.placements SET retry_after=
+ (SELECT retry_after FROM openshell_test.placements WHERE id='p2') WHERE id='p3'`)
 	stop, cancel := context.WithCancel(ctx)
 	cancel()
 	for _, claim := range batch {
@@ -536,6 +528,12 @@ func holdRealm(t *testing.T, s *Service) pgx.Tx {
 }
 
 func TestQueueShutdownInterruptsRealmWait(t *testing.T) {
+	for _, grace := range []time.Duration{0, 4 * time.Second} {
+		t.Run(grace.String(), func(t *testing.T) { checkRealmShutdown(t, grace) })
+	}
+}
+
+func checkRealmShutdown(t *testing.T, grace time.Duration) {
 	s := queued(t, 0, 1)
 	ctx := t.Context()
 	tx := holdRealm(t, s)
@@ -544,7 +542,7 @@ func TestQueueShutdownInterruptsRealmWait(t *testing.T) {
 	stop, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
-		s.runQueue(stop, 4*time.Second)
+		s.runQueue(stop, grace)
 		close(done)
 	}()
 	defer func() { cancel(); <-done }()
@@ -717,9 +715,7 @@ func TestQueueRechecksClaimAfterRealmLock(t *testing.T) {
 	waitQueueState(t, s, "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))", tx.Conn().PgConn().PID())
 	// A replacement owns the same reservation and retry deadline but
 	// a different row version while the first dispatcher waits.
-	if _, err := s.db.Exec(ctx, "UPDATE openshell_test.placements SET retry_after=retry_after WHERE id='p0'"); err != nil {
-		t.Fatal(err)
-	}
+	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET retry_after=retry_after WHERE id='p0'")
 	if _, err := s.Command(ctx, request(1)); err != nil {
 		t.Fatal(err)
 	}
@@ -794,5 +790,43 @@ func TestQueueRetriesCleanupAfterCreateLockConflict(t *testing.T) {
 	status, err := second.Inspect(ctx, "p0")
 	if err != nil || status.RemovedAt == nil {
 		t.Fatal("cleanup never completed", status, err)
+	}
+}
+
+func TestReleaseRetrySurvivesSweepTimeout(t *testing.T) {
+	s := queued(t, 0, 1)
+	ctx := t.Context()
+	token, _, err := s.guardWrite(ctx, "p0")
+	if err != nil || token == "" {
+		t.Fatal(err)
+	}
+	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET retry_after=now()+interval '1 hour'")
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, "SELECT FROM openshell_test.control WHERE singleton FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+	s.releases.Store(token, completedWrite{id: "p0"})
+	stop, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); s.Run(stop) }()
+	defer func() { cancel(); <-done }()
+	waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
+	deadline := time.Now().Add(queueTimeout + 2*time.Second)
+	for {
+		if _, loaded := s.releases.Load(token); !loaded {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("completed guard stranded by stalled sweep")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var exists bool
+	if err := s.db.QueryRow(ctx, "SELECT EXISTS(SELECT FROM openshell_test.provider_writes WHERE placement='p0')").Scan(&exists); err != nil || exists {
+		t.Fatal(exists, err)
 	}
 }

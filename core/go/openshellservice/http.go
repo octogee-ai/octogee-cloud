@@ -39,7 +39,7 @@ type API interface {
 type handler struct {
 	api                                                                    API
 	parse, writing                                                         map[Principal]chan struct{}
-	decodeReport, decodeCollect                                            chan struct{}
+	decodeReport, decodeCollect, decodeInspect, decodeVerify               chan struct{}
 	clients                                                                map[[32]byte]Principal
 	decodeCommand, controller, renewal, cleanup, provider, report, collect chan struct{}
 }
@@ -103,6 +103,8 @@ func NewHandler(api API, clients []Principal) (http.Handler, error) {
 	return &handler{
 		api: api, clients: indexed, parse: parse, writing: writing, decodeReport: make(chan struct{}, 4), decodeCollect: make(chan struct{}, 4),
 		decodeCommand: make(chan struct{}, 4),
+		decodeInspect: make(chan struct{}, 2),
+		decodeVerify:  make(chan struct{}, 2),
 		controller:    make(chan struct{}, 3),
 		renewal:       make(chan struct{}, 4),
 		cleanup:       make(chan struct{}, 2),
@@ -131,6 +133,21 @@ chainsLoop:
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	// Bound body reads independently of server-wide deadlines. An HTTP/1
+	// background disconnect read must not time out during provider work.
+	readUntil := time.Now().Add(10 * time.Second)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(readUntil) {
+		readUntil = deadline
+	}
+	controller := http.NewResponseController(w)
+	deadline, _ := ctx.Deadline()
+	if controller.SetReadDeadline(readUntil) != nil {
+		w.Header().Set("Connection", "close")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	if r.Method != http.MethodPost || r.URL.RawQuery != "" || r.URL.RawPath != "" {
 		http.NotFound(w, r)
 		return
@@ -170,7 +187,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		lane = h.cleanup
+		lane, operation = h.decodeInspect, h.cleanup
+		if r.URL.Path == "/v1/verify" {
+			lane = h.decodeVerify
+		}
 	case "worker":
 		if r.URL.Path != "/v1/collect" {
 			w.WriteHeader(http.StatusForbidden)
@@ -196,6 +216,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}()
 		default:
+			if r.ProtoMajor == 1 {
+				w.Header().Set("Connection", "close")
+			}
 			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
@@ -209,23 +232,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 	default:
+		if r.ProtoMajor == 1 {
+			w.Header().Set("Connection", "close")
+		}
 		w.Header().Set("Retry-After", "1")
 		w.WriteHeader(http.StatusTooManyRequests)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
-	defer cancel()
-	// Bound body reads independently of server-wide deadlines. An HTTP/1
-	// background disconnect read must not time out during provider work.
-	readUntil := time.Now().Add(10 * time.Second)
-	if deadline, ok := ctx.Deadline(); ok && deadline.Before(readUntil) {
-		readUntil = deadline
-	}
-	controller := http.NewResponseController(w)
-	deadline, _ := ctx.Deadline()
-	if controller.SetReadDeadline(readUntil) != nil {
-		w.Header().Set("Connection", "close")
-		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, size))
@@ -350,7 +361,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if controller.SetWriteDeadline(deadline) != nil {
+	// A backend may run to its deadline. Reserve a bounded second to
+	// send its result, including a timeout response, before starting it.
+	if controller.SetWriteDeadline(deadline.Add(time.Second)) != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}

@@ -735,3 +735,31 @@ func TestNoAdoptionGrantOrRemovalWithAmbiguousLabels(t *testing.T) {
 		})
 	}
 }
+
+func TestSentinelReadFailureStillPinsRecoveredID(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		p := fixture(t)
+		a := target
+		p.lose = "create"
+		if _, err := p.client.Ensure(t.Context(), a); err == nil {
+			t.Fatal("expected lost reply")
+		}
+		a.ObserveWorkspace = func(id string) { a.WorkspaceID = id }
+		attempt := func() error {
+			if remove {
+				return p.client.Remove(t.Context(), a)
+			}
+			_, err := p.client.Ensure(t.Context(), a)
+			return err
+		}
+		p.sentinelMembers = ""
+		if err := attempt(); err == nil || a.WorkspaceID == "" || a.WorkspaceID != p.inventory[1].ID || len(p.mutations) != 1 {
+			t.Fatal(remove, err, a.WorkspaceID, p.mutations)
+		}
+		p.sentinelMembers = `{"members":[],"next_page_token":""}`
+		p.inventory[1].ID = "replacement"
+		if !errors.Is(attempt(), errIdentity) || len(p.mutations) != 1 {
+			t.Fatal("replacement accepted", remove, p.mutations)
+		}
+	}
+}

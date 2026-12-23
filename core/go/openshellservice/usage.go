@@ -162,10 +162,10 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 		}
 		// Placement locks precede the per-worker clock and boot row.
 		// Commit this bound with the journal, including quarantined facts.
-		// Skip the write on replays or out-of-order delivery.
+		// Even an older batch must lock the clock before the boot row.
+		// Statement triggers take that same clock lock on a gap fill.
 		if _, err := tx.Exec(ctx, `INSERT INTO openshell_test.usage_clock AS c (worker, observed_at)
-            SELECT $1::text,$2::timestamptz WHERE NOT EXISTS (
-                SELECT 1 FROM openshell_test.usage_clock WHERE worker=$1 AND observed_at >= $2)
+            VALUES ($1::text, $2::timestamptz)
             ON CONFLICT(worker) DO UPDATE SET observed_at=excluded.observed_at
             WHERE c.observed_at < excluded.observed_at`, workerID, time.UnixMilli(latest)); err != nil {
 			return err

@@ -18,9 +18,7 @@ func journal(t testing.TB) (*Service, usage.Query, []usage.Event) {
 	// A historical, already fenced placement may have delayed observations.
 	at := time.Now().UTC().Add(-90 * time.Second).Truncate(time.Millisecond)
 	p := pool.Placement{PlacementID: "lease", Epoch: 3, TenantID: "owner", BuilderID: "builder", WorkerID: "node", Phase: "fenced", WorkspaceID: "uid", ReservedAt: at.Add(-time.Second), ConfirmedAt: at, ExpiresAt: at.Add(119 * time.Second), FencedAt: at.Add(60 * time.Second)}
-	if _, err := s.db.Exec(t.Context(), "insert into openshell_test.placements(id,body) values ($1,$2)", p.PlacementID, p); err != nil {
-		t.Fatal(err)
-	}
+	s.mustExec(t, t.Context(), "insert into openshell_test.placements(id,body) values ($1,$2)", p.PlacementID, p)
 	q := usage.Query{TenantID: p.TenantID, BuilderID: p.BuilderID, Environment: "test", FromMS: at.UnixMilli(), ToMS: at.UnixMilli() + 60000}
 	a := usage.Event{Version: 1, Environment: "test", TenantID: q.TenantID, BuilderID: q.BuilderID, WorkerID: p.WorkerID, BootID: "boot", Sequence: 1, PlacementID: p.PlacementID, Epoch: 3, WorkloadID: "w", SessionID: "s", AttemptID: "attempt", Kind: usage.SessionStart, UnixMS: q.FromMS, MonotonicMS: 20000}
 	b := a
@@ -92,9 +90,7 @@ func TestUsageCutoffTruncatesFractionBeforeComparison(t *testing.T) {
 		} else {
 			p.ExpiresAt = cutoff
 		}
-		if _, err := s.db.Exec(ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id='lease'", p); err != nil {
-			t.Fatal(err)
-		}
+		s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id='lease'", p)
 		if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.BuilderMS != 0 || r.SessionMS != 0 {
 			t.Errorf("%s: %+v %v", field, r, err)
 		}
@@ -112,9 +108,7 @@ func TestUsageLateStartsKeepSharedBootContiguous(t *testing.T) {
 			}
 			other := st.Placement
 			other.PlacementID, other.TenantID, other.BuilderID = "second", "another", "another-builder"
-			if _, err := s.db.Exec(ctx, "INSERT INTO openshell_test.placements(id,body) VALUES($1,$2)", other.PlacementID, other); err != nil {
-				t.Fatal(err)
-			}
+			s.mustExec(t, ctx, "INSERT INTO openshell_test.placements(id,body) VALUES($1,$2)", other.PlacementID, other)
 			p := st.Placement
 			cutoff := time.UnixMilli(q.FromMS + 3).UTC()
 			if field == "fence" {
@@ -122,9 +116,7 @@ func TestUsageLateStartsKeepSharedBootContiguous(t *testing.T) {
 			} else {
 				p.ExpiresAt = cutoff
 			}
-			if _, err := s.db.Exec(ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id='lease'", p); err != nil {
-				t.Fatal(err)
-			}
+			s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id='lease'", p)
 			rows := observedSessions(q, base, 5)
 			// Keep one valid attempt, then starts on and beyond the boundary.
 			rows[2].Kind, rows[3].Kind = usage.WorkloadStart, usage.WorkloadStop
@@ -417,23 +409,17 @@ func TestUsageExcludesPostReceiptFactsFromEvidence(t *testing.T) {
 func TestLegacyCollectorAfterMigration(t *testing.T) {
 	s, q, events := journal(t)
 	ctx := t.Context()
-	if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest)
- VALUES ('node', 'boot', $1, 2, 2)`, events[0].UnixMS-events[0].MonotonicMS); err != nil {
-		t.Fatal(err)
-	}
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest)
+ VALUES ('node', 'boot', $1, 2, 2)`, events[0].UnixMS-events[0].MonotonicMS)
 	for _, e := range events {
-		if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
- VALUES('node','boot',$1,'owner','builder',$2,$3)`, e.Sequence, e.MonotonicMS, e); err != nil {
-			t.Fatal(err)
-		}
+		s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
+ VALUES('node','boot',$1,'owner','builder',$2,$3)`, e.Sequence, e.MonotonicMS, e)
 	}
 	var floor time.Time
 	if err := s.db.QueryRow(ctx, "SELECT "+usageFloor).Scan(&floor); err != nil || floor.UnixMilli() != events[1].UnixMS {
 		t.Fatal("legacy clock not maintained", floor, err)
 	}
-	if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.usage_post_receipt VALUES ('node','boot',1),('node','boot',2)`); err != nil {
-		t.Fatal(err)
-	}
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_post_receipt VALUES ('node','boot',1),('node','boot',2)`)
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.BuilderMS != 0 {
 		t.Fatal("legacy markers ignored", r, err)
 	}
@@ -445,13 +431,9 @@ func TestReportSkipsLargeExcludedHistory(t *testing.T) {
 	if err := s.Collect(ctx, "node", events); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body,excluded)
- SELECT 'node','boot',i,'owner','builder',$2,$1::jsonb||jsonb_build_object('sequence',i),true FROM generate_series(3,50003) i`, events[1], events[1].MonotonicMS); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.Exec(ctx, "ANALYZE openshell_test.usage_events"); err != nil {
-		t.Fatal(err)
-	}
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body,excluded)
+ SELECT 'node','boot',i,'owner','builder',$2,$1::jsonb||jsonb_build_object('sequence',i),true FROM generate_series(3,50003) i`, events[1], events[1].MonotonicMS)
+	s.mustExec(t, ctx, "ANALYZE openshell_test.usage_events")
 	var plan string
 	if err := s.db.QueryRow(ctx, `EXPLAIN (FORMAT JSON) SELECT body FROM openshell_test.usage_events WHERE tenant='owner' AND builder='builder' AND NOT excluded LIMIT 50001`).Scan(&plan); err != nil || !strings.Contains(plan, "os_usage_visible") {
 		t.Fatal("visible history not indexed", err, plan)
@@ -470,11 +452,9 @@ func TestReceiptExclusionBoundToPayloadAcrossDisputes(t *testing.T) {
 			rejected := valid
 			rejected.PlacementID, rejected.TenantID = "retired", "former"
 			receipt := pool.Receipt{VerifiedAt: time.UnixMilli(q.FromMS + 1).UTC()}
-			if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.placements(id,body)
+			s.mustExec(t, ctx, `INSERT INTO openshell_test.placements(id,body)
     SELECT 'retired',body||jsonb_build_object('placementId','retired','tenantId','former','receipt',$1::jsonb)
-    FROM openshell_test.placements WHERE id='lease'`, receipt); err != nil {
-				t.Fatal(err)
-			}
+    FROM openshell_test.placements WHERE id='lease'`, receipt)
 			first, second := valid, rejected
 			if reverse {
 				first, second = second, first
@@ -727,15 +707,11 @@ func TestReportBudgetCountsDistinctFacts(t *testing.T) {
 	// Seed the rest of the 50k replay budget without 196 round trips.
 	filler := events[0]
 	filler.BootID = "filler"
-	if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest)
- VALUES ('node', 'filler', $1, 49996, 49996)`, filler.UnixMS-filler.MonotonicMS); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest)
+ VALUES ('node', 'filler', $1, 49996, 49996)`, filler.UnixMS-filler.MonotonicMS)
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
  SELECT 'node','filler',i,'owner','builder',$2,$1::jsonb || jsonb_build_object('sequence',i,'attemptId',i::text)
- FROM generate_series(1,49996) i`, filler, filler.MonotonicMS); err != nil {
-		t.Fatal(err)
-	}
+ FROM generate_series(1,49996) i`, filler, filler.MonotonicMS)
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 49999 {
 		t.Fatal(r.Pending, err)
 	}
@@ -746,5 +722,43 @@ func TestReportBudgetCountsDistinctFacts(t *testing.T) {
 	}
 	if _, err := s.Report(ctx, q); !errors.Is(err, ErrReportLimit) {
 		t.Fatal("missing distinct losing fact", err)
+	}
+}
+
+func TestUsageGapFillsBeforeConcurrentNewerBatch(t *testing.T) {
+	s, _, events := journal(t)
+	ctx := t.Context()
+	if err := s.Collect(ctx, "node", events[1:]); err != nil {
+		t.Fatal(err)
+	}
+	newer := events[1]
+	newer.Sequence, newer.Kind, newer.SessionID, newer.WorkloadID = 3, usage.AllocationStop, "", ""
+	newer.UnixMS++
+	newer.MonotonicMS++
+	// Hold the boot row so the gap fill has to queue before a newer batch.
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, "SELECT FROM openshell_test.usage_sources WHERE worker='node' FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 2)
+	go func() { results <- s.Collect(ctx, "node", events[:1]) }()
+	waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
+	go func() { results <- s.Collect(ctx, "node", []usage.Event{newer}) }()
+	waitQueueState(t, s, "SELECT count(*)>=2 FROM pg_stat_activity WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid))>0")
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	var rows int
+	if err := s.db.QueryRow(ctx, "SELECT count(*) FROM openshell_test.usage_events WHERE worker='node'").Scan(&rows); err != nil || rows != 3 {
+		t.Fatal(rows, err)
 	}
 }

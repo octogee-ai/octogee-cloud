@@ -118,3 +118,12 @@ func TestControllerCrashWhileSupervisorSuspended(t *testing.T) {
 		signalSupervisor(t, controller, pid, unix.SIGSTOP)
 	})
 }
+
+func TestControllerCrashDuringSuspendedSupervisorCancellation(t *testing.T) {
+	crashController(t, func(controller, pid int) {
+		signalSupervisor(t, controller, pid, unix.SIGSTOP)
+		if err := unix.Kill(controller, unix.SIGUSR1); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

@@ -249,15 +249,20 @@ func (c *Client) inventory(ctx context.Context, t Target, creating bool) (*works
 	if !sentinel || found == nil && ids[t.WorkspaceID] {
 		return nil, nil, errScope
 	}
+	if found != nil && !matches(found, t) {
+		return nil, nil, errIdentity
+	}
+	// Preserve the first unambiguous ID even if the subsequent sentinel
+	// read fails. No grant or removal is authorized without that proof.
+	if found != nil && t.WorkspaceID == "" && t.ObserveWorkspace != nil {
+		t.ObserveWorkspace(found.ID)
+	}
 	proof, err := c.members(ctx, cfg.SentinelName)
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(proof) != 0 {
 		return nil, nil, errScope
-	}
-	if found != nil && !matches(found, t) {
-		return nil, nil, errIdentity
 	}
 	// Default workspace page size on v0.1.12 is 100, including the marker.
 	if creating && found == nil && len(rows) >= 100 {
@@ -427,9 +432,6 @@ func (c *Client) Ensure(ctx context.Context, t Target) (string, error) {
 			return "", errPending
 		}
 	}
-	if t.WorkspaceID == "" && t.ObserveWorkspace != nil {
-		t.ObserveWorkspace(w.ID)
-	}
 	t.WorkspaceID = w.ID
 	if err := c.empty(ctx, t); err != nil {
 		return "", err
@@ -452,9 +454,6 @@ func (c *Client) Remove(ctx context.Context, t Target) error {
 	w, _, err := c.inventory(ctx, t, false)
 	if err != nil || w == nil {
 		return err
-	}
-	if t.WorkspaceID == "" && t.ObserveWorkspace != nil {
-		t.ObserveWorkspace(w.ID)
 	}
 	t.WorkspaceID = w.ID
 	if err := c.setMember(ctx, t, false); err != nil {

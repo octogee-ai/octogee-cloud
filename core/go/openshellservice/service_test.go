@@ -19,6 +19,13 @@ import (
 
 // Claim a fresh schema on a disposable database. Never adopt or drop a
 // pre-existing schema. Core CI uses an unprivileged owner without CREATEDB.
+func (s *Service) mustExec(t testing.TB, ctx context.Context, sql string, args ...any) {
+	t.Helper()
+	if _, err := s.db.Exec(ctx, sql, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func fixture(t testing.TB) *Service {
 	t.Helper()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
@@ -259,9 +266,7 @@ func TestRouteAuthorityUniqueAcrossSpellingsAndRestarts(t *testing.T) {
 	}
 	// Include rows persisted by an older controller, even when the old
 	// route has been retired and omitted from the new configuration.
-	if _, err := s.db.Exec(t.Context(), "UPDATE openshell_test.routes SET endpoint=$1 WHERE worker='node'", c.Endpoint); err != nil {
-		t.Fatal(err)
-	}
+	s.mustExec(t, t.Context(), "UPDATE openshell_test.routes SET endpoint=$1 WHERE worker='node'", c.Endpoint)
 	d.Realm = "replacement"
 	if _, err := New(t.Context(), s.db, map[string]worker.Config{"replacement": d}); err == nil {
 		t.Fatal("reused historical authority")
@@ -450,9 +455,7 @@ func TestFenceWaitsForCollector(t *testing.T) {
 			}
 			if op == "sweep" {
 				p.ExpiresAt = p.ReservedAt.Add(time.Millisecond)
-				if _, err := s.db.Exec(ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id=$2", p, p.PlacementID); err != nil {
-					t.Fatal(err)
-				}
+				s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id=$2", p, p.PlacementID)
 				awaitDBTime(t, ctx, s, p.ExpiresAt)
 			}
 			e.Sequence, e.Kind = 2, usage.AllocationStop
@@ -476,10 +479,8 @@ func TestFenceWaitsForCollector(t *testing.T) {
 func shiftedClock(t *testing.T, s *Service, sample time.Time) *Service {
 	t.Helper()
 	ctx := t.Context()
-	if _, err := s.db.Exec(ctx, fmt.Sprintf(`CREATE FUNCTION openshell_test.clock_timestamp() RETURNS timestamptz LANGUAGE SQL VOLATILE
- AS $$ SELECT '%s'::timestamptz $$`, sample.UTC().Format(time.RFC3339Nano))); err != nil {
-		t.Fatal(err)
-	}
+	s.mustExec(t, ctx, fmt.Sprintf(`CREATE FUNCTION openshell_test.clock_timestamp() RETURNS timestamptz LANGUAGE SQL VOLATILE
+ AS $$ SELECT '%s'::timestamptz $$`, sample.UTC().Format(time.RFC3339Nano)))
 	cfg := s.db.Config()
 	cfg.ConnConfig.RuntimeParams["search_path"] = "openshell_test, pg_catalog"
 	db, err := pgxpool.NewWithConfig(ctx, cfg)
@@ -546,15 +547,11 @@ func TestGuardCleanupRecoveredWithoutReleasingNewOwner(t *testing.T) {
 		t.Fatal("missing guard", err)
 	}
 	// Simulate a transient database error after provider completion.
-	if _, err := s.db.Exec(ctx, `ALTER TABLE openshell_test.provider_writes RENAME TO offline_writes`); err != nil {
-		t.Fatal(err)
-	}
+	s.mustExec(t, ctx, `ALTER TABLE openshell_test.provider_writes RENAME TO offline_writes`)
 	if err := s.releaseWrite("p0", token); err == nil {
 		t.Fatal("expected cleanup failure")
 	}
-	if _, err := s.db.Exec(ctx, `ALTER TABLE openshell_test.offline_writes RENAME TO provider_writes`); err != nil {
-		t.Fatal(err)
-	}
+	s.mustExec(t, ctx, `ALTER TABLE openshell_test.offline_writes RENAME TO provider_writes`)
 	s.retryReleases(ctx)
 	replacement, _, err := s.guardWrite(ctx, "p0")
 	if err != nil || replacement == "" || replacement == token {
@@ -687,9 +684,7 @@ func TestCommittedStartCannotBeBackdated(t *testing.T) {
 			}
 			if op == "drain" {
 				// Simulate the first startup over an earlier TEST journal.
-				if _, err := s.db.Exec(ctx, "DROP TABLE openshell_test.usage_clock"); err != nil {
-					t.Fatal(err)
-				}
+				s.mustExec(t, ctx, "DROP TABLE openshell_test.usage_clock")
 				if _, err := New(ctx, s.db, testRoutes()); err != nil {
 					t.Fatal(err)
 				}

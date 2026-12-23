@@ -385,12 +385,16 @@ func TestBlockedCreateStopsAtReservationExpiry(t *testing.T) {
  WHERE id=$1`, c.PlacementID); err != nil {
 		t.Fatal(err)
 	}
-	st, err := s.Inspect(ctx, c.PlacementID)
-	if err != nil {
+	before := time.Now()
+	var remaining int64
+	if err := s.db.QueryRow(ctx, `SELECT (extract(epoch FROM
+ ((body->>'expiresAt')::timestamptz-clock_timestamp()))*1000000)::bigint
+ FROM openshell_test.placements WHERE id=$1`, c.PlacementID).Scan(&remaining); err != nil {
 		t.Fatal(err)
 	}
-	earliest := st.Placement.ExpiresAt.Add(-100 * time.Millisecond)
-	latest := time.Now().Add(500 * time.Millisecond)
+	budget := time.Duration(remaining) * time.Microsecond
+	earliest := before.Add(budget - 100*time.Millisecond)
+	latest := time.Now().Add(budget + time.Microsecond)
 	if err := s.Reconcile(ctx, c.PlacementID); !errors.Is(err, context.DeadlineExceeded) || provider.deadline.Before(earliest) || provider.deadline.After(latest) {
 		t.Fatalf("provider outlived remaining lease: deadline %v, latest %v, error %v", provider.deadline, latest, err)
 	}

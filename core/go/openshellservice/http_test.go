@@ -77,13 +77,17 @@ type deadlineWriter struct{ http.ResponseWriter }
 func (deadlineWriter) SetReadDeadline(time.Time) error  { return nil }
 func (deadlineWriter) SetWriteDeadline(time.Time) error { return nil }
 
+func clientState(role string) *tls.ConnectionState {
+	leaf := &x509.Certificate{Raw: []byte(role), NotAfter: time.Now().Add(time.Minute)}
+	return &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+}
+
 func post(h http.Handler, role, path, body string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest("POST", "https://pool.test/v1/"+path, strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("X-Forwarded-Client-Cert", "controller")
 	if role != "" {
-		leaf := &x509.Certificate{Raw: []byte(role), NotAfter: time.Now().Add(time.Minute)}
-		r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+		r.TLS = clientState(role)
 	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(deadlineWriter{w}, r)
@@ -310,8 +314,7 @@ func TestStalledReportReleasesTenantWriterOnDeadline(t *testing.T) {
 	defer cancel()
 	req := httptest.NewRequestWithContext(ctx, "POST", "https://pool.test/v1/report", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	leaf := &x509.Certificate{Raw: []byte("reporter"), NotAfter: time.Now().Add(time.Minute)}
-	req.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	req.TLS = clientState("reporter")
 	conn, peer := net.Pipe()
 	defer conn.Close()
 	defer peer.Close()
@@ -344,8 +347,7 @@ func TestStalledReportWriterDoesNotHoldReportSlot(t *testing.T) {
 	body := `{"tenantId":"tenant-a","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`
 	r := httptest.NewRequest("POST", "https://pool.test/v1/report", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
-	leaf := &x509.Certificate{Raw: []byte("reporter"), NotAfter: time.Now().Add(time.Minute)}
-	r.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	r.TLS = clientState("reporter")
 	w := stalledWriter{httptest.NewRecorder(), make(chan int, 1), make(chan struct{})}
 	done := make(chan struct{})
 	go func() { defer close(done); h.ServeHTTP(deadlineWriter{w}, r) }()
@@ -399,8 +401,7 @@ func TestSlowBodiesLeaveOtherOwnersAvailable(t *testing.T) {
 			b := stalledBody{make(chan struct{}), make(chan struct{})}
 			r := httptest.NewRequest("POST", "https://pool.test/v1/"+tc.path, b)
 			r.Header.Set("Content-Type", "application/json")
-			leaf := &x509.Certificate{Raw: []byte(tc.role), NotAfter: time.Now().Add(time.Minute)}
-			r.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf}}}
+			r.TLS = clientState(tc.role)
 			done := make(chan struct{})
 			go func() { defer close(done); h.ServeHTTP(deadlineWriter{httptest.NewRecorder()}, r) }()
 			defer func() { close(b.resume); <-done }()
@@ -591,8 +592,7 @@ func TestOpaqueWriterRefusesUploadBeforeRead(t *testing.T) {
 	defer close(resume)
 	req := httptest.NewRequest("POST", "https://pool.test/v1/inspect", stalledBody{started, resume})
 	req.Header.Set("Content-Type", "application/json")
-	leaf := &x509.Certificate{Raw: []byte("verifier"), NotAfter: time.Now().Add(time.Hour)}
-	req.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	req.TLS = clientState("verifier")
 	w := httptest.NewRecorder()
 	done := make(chan struct{})
 	go func() { defer close(done); h.ServeHTTP(struct{ http.ResponseWriter }{w}, req) }()
@@ -608,34 +608,42 @@ func TestOpaqueWriterRefusesUploadBeforeRead(t *testing.T) {
 	}
 }
 
+func inspectionServer(h http.Handler, role string) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 150*time.Millisecond)
+		defer cancel()
+		r.TLS = clientState(role)
+		h.ServeHTTP(w, r.WithContext(ctx))
+	}))
+}
+
+func stalledInspection(t *testing.T, srv *httptest.Server, want int) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(conn, "POST /v1/inspect HTTP/1.1\r\nHost: fixture\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil || resp.StatusCode != want || (want == 429 && !resp.Close) {
+		t.Fatal(resp, err)
+	}
+	resp.Body.Close()
+}
+
 func TestStalledUploadReleasesVerifierLane(t *testing.T) {
 	h, err := service.NewHandler(new(backend), []service.Principal{principal("verifier")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 150*time.Millisecond)
-		defer cancel()
-		leaf := &x509.Certificate{Raw: []byte("verifier"), NotAfter: time.Now().Add(time.Minute)}
-		r.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf}}}
-		h.ServeHTTP(w, r.WithContext(ctx))
-	}))
+	srv := inspectionServer(h, "verifier")
 	defer srv.Close()
 	for range 3 {
-		conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		conn.SetDeadline(time.Now().Add(2 * time.Second))
-		if _, err := io.WriteString(conn, "POST /v1/inspect HTTP/1.1\r\nHost: fixture\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{"); err != nil {
-			t.Fatal(err)
-		}
-		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-		if err != nil || resp.StatusCode != http.StatusBadRequest {
-			t.Fatal(resp, err)
-		}
-		resp.Body.Close()
+		stalledInspection(t, srv, 400)
 	}
 }
 
@@ -677,5 +685,58 @@ func TestHTTP1ReadDeadlineEndsWithBody(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.ProtoMajor != 1 || resp.StatusCode != 200 {
 		t.Fatalf("%s: %s", resp.Proto, resp.Status)
+	}
+}
+
+func TestVerifierReceiptDuringStalledInspections(t *testing.T) {
+	h, err := service.NewHandler(new(backend), []service.Principal{principal("verifier")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		b := stalledBody{make(chan struct{}), make(chan struct{})}
+		req := httptest.NewRequest("POST", "https://pool.test/v1/inspect", b)
+		req.Header.Set("Content-Type", "application/json")
+		req.TLS = clientState("verifier")
+		done := make(chan struct{})
+		go func() { defer close(done); h.ServeHTTP(deadlineWriter{httptest.NewRecorder()}, req) }()
+		defer func() { close(b.resume); <-done }()
+		select {
+		case <-b.started:
+		case <-time.After(time.Second):
+			t.Fatal("inspection not started")
+		}
+	}
+	if w := post(h, "verifier", "verify", `{"id":"proof"}`); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	srv := inspectionServer(h, "verifier")
+	defer srv.Close()
+	stalledInspection(t, srv, 429)
+}
+
+type timedOutInspection struct{ backend }
+
+func (*timedOutInspection) Inspect(ctx context.Context, _ string) (service.Status, error) {
+	<-ctx.Done()
+	return service.Status{}, ctx.Err()
+}
+
+func TestBackendDeadlineStillSendsResponse(t *testing.T) {
+	h, err := service.NewHandler(new(timedOutInspection), []service.Principal{principal("controller")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := inspectionServer(h, "controller")
+	defer srv.Close()
+	client := srv.Client()
+	client.Timeout = 2 * time.Second
+	resp, err := client.Post(srv.URL+"/v1/inspect", "application/json", strings.NewReader(`{"placementId":"a"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 503 {
+		t.Fatal(resp.Status)
 	}
 }

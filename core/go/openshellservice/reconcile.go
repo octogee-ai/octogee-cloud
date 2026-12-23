@@ -291,12 +291,20 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			if _, err := tx.Exec(lease, "SELECT set_config('lock_timeout',$1,true)", previous); err != nil {
 				return err
 			}
+			sampled = time.Now()
 			if err := readPlacement(lease); err != nil {
 				return err
 			}
 			if p.Phase != "reserved" || !now.Before(p.ExpiresAt) {
 				return pool.ErrStale
 			}
+			// A clock step during admission can reduce remaining time.
+			// Nest the refreshed budget so it can never extend the first.
+			cancelFirst := endLease
+			var cancelRefresh context.CancelFunc
+			lease, cancelRefresh = context.WithDeadline(lease, sampled.Add(p.ExpiresAt.Sub(now)))
+			endLease = func() { cancelRefresh(); cancelFirst() }
+			tx.commitCtx = lease
 		}
 		// Disarm shutdown cancellation only at the provider boundary.
 		// If cancellation won, do not begin work on the detached context.

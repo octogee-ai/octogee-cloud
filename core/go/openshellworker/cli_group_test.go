@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -215,7 +216,9 @@ func TestControllerCrashTerminatesCLI(t *testing.T) {
 	if dir := os.Getenv(crashDirKey); dir != "" {
 		c := processClientAt(t, dir)
 		c.config.Binary = filepath.Join(dir, "provider")
-		_, _ = c.command(t.Context(), "workspace", "list")
+		ctx, cancel := signal.NotifyContext(t.Context(), unix.SIGUSR1)
+		defer cancel()
+		_, _ = c.command(ctx, "workspace", "list")
 		return
 	}
 	crashController(t, nil)
