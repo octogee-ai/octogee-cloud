@@ -80,6 +80,37 @@ CREATE INDEX IF NOT EXISTS os_dispute_visible ON openshell_test.usage_disputes
     ((body->>'tenantId'),(body->>'builderId')) WHERE NOT excluded;
 CREATE INDEX IF NOT EXISTS os_dispute_placement_time ON openshell_test.usage_disputes
     ((body->>'placementId'),((body->>'unixMs')::bigint));
+-- Project the initial conflict through the same partial index as later
+-- disputes. Keep the source array for quarantine and exact older retries.
+CREATE OR REPLACE FUNCTION openshell_test.index_disputes(w text,b text,batch jsonb) RETURNS void
+LANGUAGE sql SET search_path=pg_catalog AS $$
+ INSERT INTO openshell_test.usage_disputes(worker,boot,digest,body,excluded)
+ SELECT w,b,digest,fact,EXISTS (
+     SELECT FROM openshell_test.usage_post_receipt_facts m
+     WHERE (m.worker,m.boot,m.digest)=(w,b,f.digest)
+ ) FROM (
+     SELECT DISTINCT fact,sha256(convert_to(fact::text,'UTF8')) AS digest
+     FROM jsonb_array_elements(batch) fact
+ ) f WHERE fact IS DISTINCT FROM (
+     SELECT body FROM openshell_test.usage_events
+     WHERE worker=w AND boot=b AND seq=(fact->>'sequence')::bigint
+ ) ON CONFLICT DO NOTHING
+$$;
+CREATE OR REPLACE FUNCTION openshell_test.index_conflict() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+ PERFORM openshell_test.index_disputes(NEW.worker,NEW.boot,NEW.conflict);
+ RETURN NULL;
+END $$;
+DO $initial$
+BEGIN
+ IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='openshell_test.usage_sources'::regclass AND tgname='index_conflict') THEN
+    CREATE TRIGGER index_conflict AFTER INSERT OR UPDATE OF conflict ON openshell_test.usage_sources
+    FOR EACH ROW WHEN (NEW.conflict IS NOT NULL) EXECUTE FUNCTION openshell_test.index_conflict();
+    PERFORM openshell_test.index_disputes(worker,boot,conflict)
+    FROM openshell_test.usage_sources WHERE conflict IS NOT NULL;
+ END IF;
+END $initial$;
 -- Seed once under New's schema lock, including prior disputed batches.
 DO $clock$
 BEGIN
@@ -128,6 +159,28 @@ CREATE OR REPLACE TRIGGER sync_conflict_clock AFTER INSERT OR UPDATE OF conflict
  FOR EACH ROW WHEN (NEW.conflict IS NOT NULL) EXECUTE FUNCTION openshell_test.sync_conflict_clock();
 `
 
+// Keep admission, writes and commit on the caller's budget. Rollback
+// alone gets its own bounded context so cancellation between statements
+// does not cause pgx to discard an otherwise reusable connection.
+func (s *Service) collectTx(ctx context.Context, fn func(pgx.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		_ = tx.Rollback(cleanup)
+	}()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // Collect appends authenticated TEST facts for one boot, numbered from one.
 // The caller derives workerID from the verified client identity. A missing
 // sequence holds the boot pending until late delivery. A contradictory
@@ -155,7 +208,7 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 		return err
 	}
 	var conflict bool
-	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+	err = s.collectTx(ctx, func(tx pgx.Tx) error {
 		markers, err := validateBindings(ctx, tx, placements, events)
 		if err != nil {
 			return err
@@ -391,9 +444,8 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	// Count on the same snapshot to reserve a single contiguous replay
 	// buffer. Bound the index scan even when the history is over budget.
 	// The losing owner of a sequence collision may have no primary event.
-	// Deduplicate each disputed batch (at most 256 facts) and exclude
-	// exact primary copies by sequence lookup. A global UNION would
-	// scan the entire history before enforcing the replay budget.
+	// Ingestion deduplicates each disputed batch and excludes primary
+	// copies. Both scans can stop at the visible replay budget.
 	rows, err := s.db.Query(ctx, `WITH evidence AS NOT MATERIALIZED (
         SELECT worker,boot,body,coalesce((
             SELECT true FROM openshell_test.usage_late_starts l
@@ -407,27 +459,17 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
         WHERE body->>'tenantId'=$1 AND body->>'builderId'=$2 AND NOT d.excluded AND NOT EXISTS (
             SELECT 1 FROM openshell_test.usage_post_receipt_facts m
             WHERE (m.worker,m.boot,m.digest)=(d.worker,d.boot,d.digest))
-        UNION ALL
-        SELECT s.worker,s.boot,d.fact,false FROM openshell_test.usage_sources s
-        CROSS JOIN LATERAL (
-            SELECT DISTINCT fact FROM jsonb_array_elements(s.conflict) fact
-            WHERE fact->>'tenantId'=$1 AND fact->>'builderId'=$2
-        ) d
-        WHERE s.conflict IS NOT NULL AND s.conflict @> jsonb_build_array(
-            jsonb_build_object('tenantId',$1::text,'builderId',$2::text))
-        AND NOT EXISTS (
-            SELECT 1 FROM openshell_test.usage_post_receipt_facts r
-            WHERE (r.worker,r.boot,r.digest)=(s.worker,s.boot,sha256(convert_to(d.fact::text,'UTF8'))))
-        AND d.fact IS DISTINCT FROM (
-            SELECT body FROM openshell_test.usage_events
-            WHERE worker=s.worker AND boot=s.boot AND seq=(d.fact->>'sequence')::bigint
-        )
-    ) SELECT
-        (SELECT count(*) FROM (SELECT 1 FROM evidence LIMIT $3) bounded),
+    ), budget AS MATERIALIZED (
+        SELECT count(*) AS n FROM (SELECT 1 FROM evidence LIMIT $3) bounded
+    )
+    SELECT n,'{}'::jsonb,false,false,false,'','' FROM budget WHERE n=$3
+    UNION ALL
+    SELECT (SELECT n FROM budget),
         e.body, s.conflict IS NOT NULL, s.recorded<>s.highest,
         e.late_start,coalesce(p.body->>'expiresAt',''),coalesce(p.body->>'fencedAt','')
         FROM evidence e JOIN openshell_test.usage_sources s USING(worker,boot)
         LEFT JOIN openshell_test.placements p ON e.body->>'kind'='session_stop' AND p.id=e.body->>'placementId'
+        WHERE (SELECT n FROM budget)<$3
         LIMIT $3`, q.TenantID, q.BuilderID, maxEvents+1)
 	if err != nil {
 		return empty, err

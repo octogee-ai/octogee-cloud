@@ -33,6 +33,40 @@ func queued(t *testing.T, fenced, reserved int) *Service {
 	return s
 }
 
+func TestConflictAfterGraceReturnsClaim(t *testing.T) {
+	s := queued(t, 0, 1)
+	claims, err := s.due(t.Context(), 1)
+	requireOK(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	s.rescheduleClaim(ctx, claims[0], time.Second)
+	var short bool
+	requireOK(t, s.db.QueryRow(t.Context(), "SELECT retry_after<=now()+interval '1 second' FROM openshell_test.placements WHERE id='p0'").Scan(&short))
+	if !short {
+		t.Fatal("unstarted work left on long backoff")
+	}
+}
+
+func TestOddBatchesAlternatePriority(t *testing.T) {
+	s := queued(t, 5, 5)
+	s.provider = make(chan struct{}, 3)
+	for _, first := range []bool{true, false} {
+		claims, err := s.claimAvailable(t.Context(), 3, first)
+		requireOK(t, err)
+		if len(claims) != 3 {
+			t.Fatal(claims)
+		}
+		for i, c := range claims {
+			<-s.provider
+			status, err := s.Inspect(t.Context(), c.id)
+			requireOK(t, err)
+			if (status.Placement.Phase == "fenced") != (first == (i%2 == 0)) {
+				t.Fatal(first, i, status.Placement.Phase)
+			}
+		}
+	}
+}
+
 func TestQueueFairClaimsAndRetry(t *testing.T) {
 	s := queued(t, 32, 2)
 	ctx := t.Context()
@@ -257,8 +291,9 @@ func TestQueueRefillAndShutdown(t *testing.T) {
 }
 
 type heldCleanup struct {
-	started chan string
-	resume  chan struct{}
+	unexpected *testing.T
+	started    chan string
+	resume     chan struct{}
 }
 
 func (b *heldCleanup) Ensure(context.Context, worker.Target) (string, error) {
@@ -266,7 +301,18 @@ func (b *heldCleanup) Ensure(context.Context, worker.Target) (string, error) {
 }
 func (b *heldCleanup) Check(context.Context, worker.Target) error { return nil }
 func (b *heldCleanup) Remove(ctx context.Context, t worker.Target) error {
-	b.started <- t.PlacementID
+	if b.started == nil {
+		err := fmt.Errorf("unexpected removal of %s", t.PlacementID)
+		if b.unexpected != nil {
+			b.unexpected.Error(err)
+		}
+		return err
+	}
+	select {
+	case b.started <- t.PlacementID:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	select {
 	case <-b.resume:
 		return nil
@@ -727,7 +773,7 @@ func TestQueueRetriesCleanupAfterCreateLockConflict(t *testing.T) {
 	created := make(chan struct{})
 	resume := make(chan struct{})
 	finish := sync.OnceFunc(func() { close(resume) })
-	first.routes["node"] = route{"realm", delayedConfirmation{backend: &heldCleanup{}, onCreated: func(ctx context.Context) error {
+	first.routes["node"] = route{"realm", delayedConfirmation{backend: &heldCleanup{unexpected: t}, onCreated: func(ctx context.Context) error {
 		close(created)
 		select {
 		case <-resume:

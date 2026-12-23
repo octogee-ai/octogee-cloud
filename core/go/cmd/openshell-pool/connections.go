@@ -52,7 +52,7 @@ type socketLease struct {
 type transportKey struct{}
 
 func connectionContext(ctx context.Context, conn net.Conn) context.Context {
-	return context.WithValue(ctx, transportKey{}, conn)
+	return context.WithValue(service.ConnectionContext(ctx, conn), transportKey{}, conn)
 }
 
 func closeTransport(conn net.Conn) {

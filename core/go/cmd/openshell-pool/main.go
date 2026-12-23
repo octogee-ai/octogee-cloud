@@ -1,6 +1,11 @@
 // Command openshell-pool serves TEST workspace control and usage only.
 // Supply one operator-owned JSON configuration path. No default environment,
 // implicit database, public listener or plaintext transport is provided.
+//
+// The Linux CLI launcher installs denyChildren before exec. It permits
+// threads only (see TestProviderCannotDetach), so the CLI processes are
+// direct children reaped by exec.Cmd.Wait. A separate wait(-1) loop
+// would race those waits.
 package main
 
 import (
@@ -70,6 +75,8 @@ func (c config) server(roots *x509.CertPool, h http.Handler) (*http.Server, erro
 	// completes (TestHTTP1ReadDeadlineEndsWithBody).
 	return &http.Server{
 		Addr: c.Listen, Handler: limits.handler(h), ConnContext: connectionContext,
+		// Handler.finishBody clears this deadline before dispatch.
+		// TestHTTP1ReadDeadlineEndsWithBody exercises the background read.
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 75 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
 		TLSConfig: security,
 		ConnState: limits.state,
@@ -246,7 +253,7 @@ func runController(ctx context.Context, path, tmp string) error {
 	if err != nil {
 		return errors.New("cannot open TEST database")
 	}
-	defer db.Close()
+	defer guardPoolClose(server, db, 25*time.Second)()
 	svc, err := service.New(initCtx, db, cfg.Routes)
 	if err != nil {
 		return errors.New("cannot initialize TEST pool routes or database")
@@ -330,17 +337,50 @@ func serve(ctx context.Context, server *http.Server, listener net.Listener, runQ
 	stopDispatch()
 	closeCtx, stop := context.WithTimeout(context.Background(), grace)
 	defer stop()
-	if shutdownErr := server.Shutdown(closeCtx); shutdownErr != nil {
+	// Shutdown closes idle TLS peers synchronously and can block before
+	// checking its deadline. Cancel active work independently at grace.
+	defer context.AfterFunc(closeCtx, cancel)()
+	if shutdownErr := server.Shutdown(closeCtx); shutdownErr != nil || closeCtx.Err() != nil {
+		cancel()
 		_ = server.Close()
 		err = errors.New("TEST shutdown exceeded grace period")
 	}
 	cancel()
 	// No handler can enter the application after cancel. Wait for those
 	// already inside before run's deferred database close.
+	awaitCleanup(&handlers, stopped)
+	return err
+}
+
+func awaitCleanup(handlers *sync.RWMutex, stopped <-chan struct{}) {
 	handlers.Lock()
 	handlers.Unlock()
 	<-stopped
-	return err
+}
+
+// The PID 1 deadline starts when HTTP shutdown begins. Only stop it
+// after every handler and the database pool have finished. A startup
+// error before Serve still needs bounded pool closure.
+func guardPoolClose(server *http.Server, db *pgxpool.Pool, limit time.Duration) func() {
+	arm := sync.OnceValue(func() func() { return forceExitAfter(limit) })
+	server.RegisterOnShutdown(func() { arm() })
+	return func() {
+		defer arm()()
+		db.Close()
+	}
+}
+
+func forceExitAfter(limit time.Duration) func() {
+	// Do not wait on logging during forced exit. Status 124 indicates timeout.
+	timer := time.AfterFunc(limit, func() { os.Exit(124) })
+	return func() { timer.Stop() }
+}
+
+func fatal(err error) {
+	// Pool cleanup disarms its watchdog before run returns. A blocked
+	// stderr must not leave PID 1 alive while reporting the final error.
+	forceExitAfter(time.Second)
+	log.Fatal(err)
 }
 
 func main() {
@@ -360,6 +400,6 @@ func main() {
 	// or provider ignores cancellation beyond the shutdown grace.
 	context.AfterFunc(ctx, cancel)
 	if err := run(ctx, os.Args[1]); err != nil {
-		log.Fatal(err)
+		fatal(err)
 	}
 }

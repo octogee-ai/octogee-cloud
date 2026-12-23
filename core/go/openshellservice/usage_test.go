@@ -1,6 +1,7 @@
 package openshellservice
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -8,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
@@ -171,9 +174,78 @@ func TestUsageOutOfOrderGapAndConcurrentReplay(t *testing.T) {
 	}
 }
 
+// Compare the source rows and clock in one snapshot. An empty report
+// alone would not reveal an orphan source or an advanced clock floor.
+func usageCheckpoint(t *testing.T, s *Service) string {
+	t.Helper()
+	var snapshot string
+	requireOK(t, s.db.QueryRow(t.Context(), `SELECT jsonb_build_array(
+		jsonb_agg(s ORDER BY worker,boot),`+usageFloor+`)::text
+		FROM openshell_test.usage_sources s`).Scan(&snapshot))
+	return snapshot
+}
+
+type cancelCollect struct {
+	prefix string
+	cancel context.CancelFunc
+}
+
+type collectQuery struct{}
+
+func (c cancelCollect) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if strings.HasPrefix(d.SQL, c.prefix) {
+		return context.WithValue(ctx, collectQuery{}, true)
+	}
+	return ctx
+}
+
+func (c cancelCollect) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryEndData) {
+	if d.Err == nil && ctx.Value(collectQuery{}) != nil {
+		c.cancel()
+	}
+}
+
+func TestCanceledCollectionReusesConnection(t *testing.T) {
+	s, _, events := journal(t)
+	before := usageCheckpoint(t, s)
+	for _, step := range []string{"INSERT INTO openshell_test.usage_clock AS c", "UPDATE openshell_test.usage_sources SET recorded"} {
+		t.Run(step, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cfg := s.db.Config()
+			cfg.MaxConns, cfg.MinConns, cfg.MinIdleConns = 1, 0, 0
+			cfg.ConnConfig.Tracer = cancelCollect{step, cancel}
+			db, err := pgxpool.NewWithConfig(ctx, cfg)
+			requireOK(t, err)
+			defer func() {
+				closed := make(chan struct{})
+				go func() { db.Close(); close(closed) }()
+				select {
+				case <-closed:
+				case <-time.After(2 * time.Second):
+					t.Errorf("collector pool close timed out with %d acquired connections", db.Stat().AcquiredConns())
+				}
+			}()
+			collector := &Service{db: db}
+			var first, next int
+			requireOK(t, db.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&first))
+			if err := collector.Collect(ctx, "node", events); !errors.Is(err, context.Canceled) {
+				t.Fatal("expected cancellation between statements", err)
+			}
+			resumed, stop := context.WithTimeout(t.Context(), 5*time.Second)
+			defer stop()
+			requireOK(t, db.QueryRow(resumed, "SELECT pg_backend_pid()").Scan(&next))
+			if first != next || usageCheckpoint(t, s) != before {
+				t.Fatal("canceled batch changed state or discarded connection", first, next)
+			}
+		})
+	}
+}
+
 func TestUsageInvalidBindingsRollbackEntireBatch(t *testing.T) {
 	s, q, events := journal(t)
 	ctx := t.Context()
+	before := usageCheckpoint(t, s)
 	for _, change := range []func(*usage.Event){
 		func(e *usage.Event) { e.TenantID = "another" }, func(e *usage.Event) { e.BuilderID = "other" }, func(e *usage.Event) { e.WorkerID = "another" }, func(e *usage.Event) { e.Epoch++ },
 		func(e *usage.Event) { e.PlacementID = "missing" }, func(e *usage.Event) { e.UnixMS = q.FromMS - 1 },
@@ -183,6 +255,9 @@ func TestUsageInvalidBindingsRollbackEntireBatch(t *testing.T) {
 		change(&bad)
 		if err := s.Collect(ctx, "node", []usage.Event{events[0], bad}); !errors.Is(err, pool.ErrStale) && !errors.Is(err, pool.ErrInvalid) {
 			t.Fatal(err)
+		}
+		if usageCheckpoint(t, s) != before {
+			t.Fatal("invalid batch modified sources or clock")
 		}
 	}
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.BuilderMS != 0 {
@@ -409,8 +484,23 @@ func TestReportSkipsLargeExcludedHistory(t *testing.T) {
 	requireOK(t, s.Collect(ctx, "node", events))
 	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body,excluded)
  SELECT 'node','boot',i,'owner','builder',$2,$1::jsonb||jsonb_build_object('sequence',i),true FROM generate_series(3,50003) i`, events[1], events[1].MonotonicMS)
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor)
+ SELECT 'node','retired-'||i,0 FROM generate_series(1,5001) i`)
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_post_receipt_facts
+ SELECT worker,boot,sha256(convert_to(($1::jsonb||jsonb_build_object('bootId',boot))::text,'UTF8'))
+ FROM openshell_test.usage_sources WHERE boot LIKE 'retired-%'`, events[1])
+	s.mustExec(t, ctx, `UPDATE openshell_test.usage_sources SET conflict=jsonb_build_array($1::jsonb||jsonb_build_object('bootId',boot)) WHERE boot LIKE 'retired-%'`, events[1])
+	var excluded int
+	requireOK(t, s.db.QueryRow(ctx, "SELECT count(*) FROM openshell_test.usage_disputes WHERE excluded").Scan(&excluded))
+	if excluded != 5001 {
+		t.Fatal("initial disputes missing visibility", excluded)
+	}
+	s.mustExec(t, ctx, "ANALYZE openshell_test.usage_disputes")
 	s.mustExec(t, ctx, "ANALYZE openshell_test.usage_events")
 	var plan string
+	if err := s.db.QueryRow(ctx, `EXPLAIN (FORMAT JSON) SELECT body FROM openshell_test.usage_disputes WHERE body->>'tenantId'='owner' AND body->>'builderId'='builder' AND NOT excluded LIMIT 50001`).Scan(&plan); err != nil || !strings.Contains(plan, "os_dispute_visible") {
+		t.Fatal("dispute visibility", plan, err)
+	}
 	if err := s.db.QueryRow(ctx, `EXPLAIN (FORMAT JSON) SELECT body FROM openshell_test.usage_events WHERE tenant='owner' AND builder='builder' AND NOT excluded LIMIT 50001`).Scan(&plan); err != nil || !strings.Contains(plan, "os_usage_visible") {
 		t.Fatal("visible history not indexed", err, plan)
 	}
@@ -616,11 +706,34 @@ func TestUsageSameMillisecondFenceDisputedReplay(t *testing.T) {
 	requireOK(t, s.Collect(ctx, "node", []usage.Event{primary}))
 	initial, additional := primary, primary
 	initial.AttemptID, additional.AttemptID = "initial", "additional"
-	for _, e := range []usage.Event{initial, additional} {
-		if err := s.Collect(ctx, "node", []usage.Event{e}); !errors.Is(err, pool.ErrConflict) {
+	for _, batch := range [][]usage.Event{{primary, initial}, {additional}} {
+		if err := s.Collect(ctx, "node", batch); !errors.Is(err, pool.ErrConflict) {
 			t.Fatal("expected dispute", err)
 		}
 	}
+	assertStored := func(events ...usage.Event) {
+		t.Helper()
+		var copies int
+		requireOK(t, s.db.QueryRow(ctx, "SELECT count(*) FROM openshell_test.usage_disputes WHERE body=$1::jsonb", primary).Scan(&copies))
+		if copies != 0 {
+			t.Fatal("primary copied into disputes", copies)
+		}
+		for _, e := range events {
+			var count int
+			requireOK(t, s.db.QueryRow(ctx, "SELECT count(*) FROM openshell_test.usage_disputes WHERE body=$1::jsonb AND NOT excluded", e).Scan(&count))
+			if count != 1 {
+				t.Fatalf("got %d copies of %v", count, e)
+			}
+		}
+	}
+	assertStored(initial, additional)
+	// Reopen a pre-index journal. The original dispute is still in
+	// the source array, and exact primary copies must stay out.
+	s.mustExec(t, ctx, "DROP TRIGGER index_conflict ON openshell_test.usage_sources")
+	s.mustExec(t, ctx, "DELETE FROM openshell_test.usage_disputes WHERE body=$1::jsonb", initial)
+	_, err := New(ctx, s.db, testRoutes())
+	requireOK(t, err)
+	assertStored(initial, additional)
 	fence := time.UnixMilli(primary.UnixMS).UTC().Add(900 * time.Microsecond)
 	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{fencedAt}',to_jsonb($1::timestamptz))`, fence); err != nil {
 		t.Fatal(err)
@@ -630,11 +743,13 @@ func TestUsageSameMillisecondFenceDisputedReplay(t *testing.T) {
 			t.Errorf("replay %s: %v", e.AttemptID, err)
 		}
 	}
+	assertStored(initial, additional)
 	changed := additional
 	changed.SessionID = "changed"
 	if err := s.Collect(ctx, "node", []usage.Event{initial, changed}); !errors.Is(err, pool.ErrConflict) {
 		t.Fatal("lost sequence conflict", err)
 	}
+	assertStored(initial, additional, changed)
 }
 
 func TestReportBudgetCountsDistinctFacts(t *testing.T) {
@@ -685,11 +800,15 @@ func TestLegacyConflictWhileCollecting(t *testing.T) {
 	requireOK(t, s.Collect(ctx, "node", events))
 	tx, err := s.db.Begin(ctx)
 	requireOK(t, err)
+	work, cancel := context.WithCancel(ctx)
+	var collectors sync.WaitGroup
+	defer collectors.Wait()
 	defer tx.Rollback(ctx)
+	defer cancel()
 	_, err = tx.Exec(ctx, "SELECT FROM openshell_test.usage_sources FOR UPDATE")
 	requireOK(t, err)
 	done := make(chan error, 1)
-	go func() { done <- s.Collect(ctx, "node", events) }()
+	collectors.Go(func() { done <- s.Collect(work, "node", events) })
 	waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
 	_, err = tx.Exec(ctx, "UPDATE openshell_test.usage_sources SET conflict=$1", events)
 	requireOK(t, err)
@@ -700,7 +819,7 @@ func TestLegacyConflictWhileCollecting(t *testing.T) {
 }
 
 func TestUsageGapFillsBeforeConcurrentNewerBatch(t *testing.T) {
-	s, _, events := journal(t)
+	s, q, events := journal(t)
 	ctx := t.Context()
 	requireOK(t, s.Collect(ctx, "node", events[1:]))
 	newer := events[1]
@@ -710,14 +829,18 @@ func TestUsageGapFillsBeforeConcurrentNewerBatch(t *testing.T) {
 	// Hold the boot row so the gap fill has to queue before a newer batch.
 	tx, err := s.db.Begin(ctx)
 	requireOK(t, err)
+	work, cancel := context.WithCancel(ctx)
+	var collectors sync.WaitGroup
+	defer collectors.Wait()
 	defer tx.Rollback(ctx)
+	defer cancel()
 	if _, err := tx.Exec(ctx, "SELECT FROM openshell_test.usage_sources WHERE worker='node' FOR UPDATE"); err != nil {
 		t.Fatal(err)
 	}
 	results := make(chan error, 2)
-	go func() { results <- s.Collect(ctx, "node", events[:1]) }()
+	collectors.Go(func() { results <- s.Collect(work, "node", events[:1]) })
 	first := waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
-	go func() { results <- s.Collect(ctx, "node", []usage.Event{newer}) }()
+	collectors.Go(func() { results <- s.Collect(work, "node", []usage.Event{newer}) })
 	waitingOn(t, ctx, s, first)
 	requireOK(t, tx.Commit(ctx))
 	for range 2 {
@@ -728,6 +851,11 @@ func TestUsageGapFillsBeforeConcurrentNewerBatch(t *testing.T) {
 	var rows int
 	if err := s.db.QueryRow(ctx, "SELECT count(*) FROM openshell_test.usage_events WHERE worker='node'").Scan(&rows); err != nil || rows != 3 {
 		t.Fatal(rows, err)
+	}
+	var recorded, highest int
+	requireOK(t, s.db.QueryRow(ctx, "SELECT recorded,highest FROM openshell_test.usage_sources WHERE worker='node' AND boot='boot'").Scan(&recorded, &highest))
+	if r, err := s.Report(ctx, q); err != nil || recorded != 3 || highest != 3 || r.SessionMS != 1250 {
+		t.Fatal(recorded, highest, r, err)
 	}
 }
 

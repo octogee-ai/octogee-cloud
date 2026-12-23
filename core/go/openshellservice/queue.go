@@ -84,13 +84,13 @@ func (s *Service) claim(ctx context.Context, limit int, cleanupFirst bool) ([]qu
 func (s *Service) returnClaim(work context.Context, claim queueClaim) {
 	// Grace bounds started provider work. Returning an unstarted claim
 	// has its own queueTimeout even when that grace has run out.
-	s.rescheduleClaim(context.WithoutCancel(work), claim, 0)
+	s.rescheduleClaim(work, claim, 0)
 }
 
 // Match the row version as well as the retry deadline so a concurrent
 // transition or replacement claim wins even on a timestamp collision.
 func (s *Service) rescheduleClaim(work context.Context, claim queueClaim, delay time.Duration) {
-	ctx, cancel := context.WithTimeout(work, queueTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(work), queueTimeout)
 	defer cancel()
 	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		// If COMMIT is still in flight, the previous row version won't
@@ -128,7 +128,7 @@ reserve:
 	if reserved == 0 {
 		return nil, nil
 	}
-	claims, err := s.claim(ctx, reserved, reserved > 1 || cleanupFirst)
+	claims, err := s.claim(ctx, reserved, cleanupFirst)
 	used := len(claims)
 	if err != nil {
 		used = 0
