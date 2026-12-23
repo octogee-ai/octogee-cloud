@@ -45,7 +45,7 @@ const (
 	DefaultGatewayPort                 = "18789"
 	DefaultConnectTimeout              = 30 * time.Second
 	DefaultCallTimeout                 = 30 * time.Second
-	channelStopSettleTimeout           = 30 * time.Second
+	channelStopSettleTimeout           = 15 * time.Second
 	channelStopSettlePoll              = 500 * time.Millisecond
 	FleetControllerMutationCallTimeout = 120 * time.Second
 	ConfigReloadDeadline               = 60 * time.Second
@@ -801,6 +801,7 @@ type wsGatewayRPCClient struct {
 	proxyErr       error
 	connectTimeout time.Duration
 	callTimeout    time.Duration
+	stopSettle     time.Duration
 	scopes         []string
 	dialFn         func(context.Context, string, string) (net.Conn, error)
 	logFn          func(string)
@@ -971,6 +972,7 @@ func newGatewayRPCClient(opts GatewayRPCOptions, address func() (string, error))
 		proxyErr:       proxyErr,
 		connectTimeout: connectTimeout,
 		callTimeout:    callTimeout,
+		stopSettle:     channelStopSettleTimeout,
 		scopes:         scopes,
 		dialFn:         opts.DialContext,
 		logFn:          logFn,
@@ -1420,14 +1422,14 @@ func (w *wsGatewayRPCClient) ChannelsStop(ctx context.Context, channel, accountI
 }
 
 func (w *wsGatewayRPCClient) ChannelsStart(ctx context.Context, channel, accountID string) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, channelStopSettleTimeout)
+	settle, cancel := context.WithTimeout(ctx, w.stopSettle)
 	defer cancel()
 	for {
 		started, stopping, err := w.startChannel(ctx, channel, accountID)
 		if err != nil || !stopping {
 			return started, err
 		}
-		if err := sleepCtx(ctx, channelStopSettlePoll); err != nil {
+		if err := sleepCtx(settle, channelStopSettlePoll); err != nil {
 			return false, fmt.Errorf("channel %s/%s is still stopping: %w", channel, accountID, err)
 		}
 	}

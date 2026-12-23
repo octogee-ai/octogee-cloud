@@ -10,7 +10,7 @@ import (
 )
 
 func TestChannelsStartOutlastsAStopThatIsStillRunning(t *testing.T) {
-	client := func(t *testing.T, busy int32, outcome map[string]any) (GatewayRPCClient, *atomic.Int32) {
+	client := func(t *testing.T, busy int32, outcome map[string]any, delay time.Duration) (*wsGatewayRPCClient, *atomic.Int32) {
 		id, err := LoadOrCreateDeviceIdentity(t.TempDir() + "/device.json")
 		if err != nil {
 			t.Fatal(err)
@@ -27,6 +27,8 @@ func TestChannelsStartOutlastsAStopThatIsStillRunning(t *testing.T) {
 					reply := map[string]any{"channel": "mattermost", "accountId": "alice-coach", "started": true, "outcome": outcome}
 					if starts.Add(1) <= busy {
 						reply["outcome"] = map[string]any{"status": "retry", "reason": "stop-in-flight"}
+					} else {
+						time.Sleep(delay)
 					}
 					return true, reply, ""
 				})
@@ -34,20 +36,26 @@ func TestChannelsStartOutlastsAStopThatIsStillRunning(t *testing.T) {
 			},
 		})
 		t.Cleanup(func() { _ = rpc.Close() })
-		return rpc, &starts
+		return rpc.(*wsGatewayRPCClient), &starts
 	}
 
 	t.Run("it asks again until the stop is over", func(t *testing.T) {
-		rpc, starts := client(t, 2, map[string]any{"status": "started"})
+		rpc, starts := client(t, 2, map[string]any{"status": "started"}, 0)
 		if started, err := rpc.ChannelsStart(t.Context(), "mattermost", "alice-coach"); err != nil || !started || starts.Load() != 3 {
 			t.Fatalf("started %v after %d calls: %v", started, starts.Load(), err)
 		}
 	})
 	t.Run("a stop that never ends is an error, not a started account", func(t *testing.T) {
-		rpc, _ := client(t, 1000, nil)
-		ctx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond)
-		defer cancel()
-		if started, err := rpc.ChannelsStart(ctx, "mattermost", "alice-coach"); started || err == nil || !strings.Contains(err.Error(), "still stopping") {
+		rpc, _ := client(t, 1000, nil, 0)
+		rpc.stopSettle = 700 * time.Millisecond
+		if started, err := rpc.ChannelsStart(t.Context(), "mattermost", "alice-coach"); started || err == nil || !strings.Contains(err.Error(), "still stopping") {
+			t.Fatalf("started %v: %v", started, err)
+		}
+	})
+	t.Run("a slow start after the stop is not cut off", func(t *testing.T) {
+		rpc, _ := client(t, 1, map[string]any{"status": "started"}, 500*time.Millisecond)
+		rpc.stopSettle = 700 * time.Millisecond
+		if started, err := rpc.ChannelsStart(t.Context(), "mattermost", "alice-coach"); err != nil || !started {
 			t.Fatalf("started %v: %v", started, err)
 		}
 	})
@@ -57,7 +65,7 @@ func TestChannelsStartOutlastsAStopThatIsStillRunning(t *testing.T) {
 		"a gateway without outcomes":   nil,
 	} {
 		t.Run(name+" is asked once", func(t *testing.T) {
-			rpc, starts := client(t, 0, outcome)
+			rpc, starts := client(t, 0, outcome, 0)
 			if _, err := rpc.ChannelsStart(t.Context(), "mattermost", "alice-coach"); err != nil || starts.Load() != 1 {
 				t.Fatalf("%d calls: %v", starts.Load(), err)
 			}
