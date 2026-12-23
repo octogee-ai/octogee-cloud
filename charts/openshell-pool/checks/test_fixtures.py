@@ -97,7 +97,7 @@ esac
                     end = time.monotonic() + 3
                     while not (root / "ready").exists() and time.monotonic() < end:
                         time.sleep(0.01)
-                    delayed = threading.Timer(4.3, (root / "ours").touch)
+                    delayed = threading.Timer(6.3, (root / "ours").touch)
                     delayed.start()
                     api["shutdown"]([job])
                     self.assertEqual(job.returncode, -9)
@@ -117,6 +117,47 @@ esac
                     api["recover"](work, "ours")
                 self.assertFalse((root / "ours").exists())
                 self.assertTrue(work.exists())
+
+    def test_smoke_without_cid_retries_slow_removal(self):
+        smoke = Path(__file__).resolve().parents[3] / "core/go/cmd/openshell-pool/smoke-image.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docker = root / "docker"
+            docker.write_text("""#!/bin/sh
+set -eu
+case "$1 $2" in
+  "image inspect") echo 65532:65532;;
+  "run --label") echo "$3" > owner; touch container network; exit 124;;
+  "container ls"|"network ls")
+    for arg; do
+      if [ "$arg" = "label=$(cat owner)" ] && [ -e "$1" ]; then printf '%064d' 1; fi
+    done;;
+  "container rm")
+    if [ ! -e retry ]; then touch retry; exec sleep 3; fi
+    rm container;;
+  "network rm") test -e container || rm network;;
+esac
+""")
+            docker.chmod(0o700)
+            proc = subprocess.run(["sh", smoke, "local"], cwd=root, timeout=14,
+                                  env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]))
+            self.assertEqual(proc.returncode, 124)
+            self.assertTrue((root / "retry").exists())
+            self.assertFalse((root / "network").exists())
+            self.assertFalse((root / "container").exists())
+
+    def test_recovery_runs_when_inspection_times_out(self):
+        from unittest import mock
+        recover = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))["recover"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db, docker = mock.Mock(), mock.Mock()
+            with mock.patch.dict(recover.__globals__, stop_database=db, reconcile_docker=docker,
+                                 shutdown=mock.Mock(side_effect=TimeoutError)), self.assertRaises(ExceptionGroup):
+                recover(root, "fixture", mock.Mock())
+            db.assert_called_once_with(root)
+            docker.assert_called_once_with("fixture")
+            self.assertTrue(root.exists())
 
     def test_leader_exit_does_not_abandon_child(self):
         api = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))

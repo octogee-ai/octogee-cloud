@@ -104,7 +104,7 @@ func Open(dir, workerID, bootID string) (*Journal, error) {
 	j := &Journal{mu: make(chan struct{}, 1), root: root, lock: lock, delivery: make(chan struct{}, 1), advanced: make(chan struct{}), ack: acknowledgment{cursor: cursor{Worker: workerID, Boot: bootID}}}
 	j.persist = j.writeAtomic
 	st, err := lock.Stat()
-	if err != nil || st.Mode().Perm() != 0700 || syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil || j.recover() != nil {
+	if err != nil || st.Mode().Perm() != 0700 || syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil || j.recover(lock.Sync) != nil {
 		j.Close()
 		return nil, errStorage
 	}
@@ -138,12 +138,16 @@ func (j *Journal) unlock() { <-j.mu }
 func (j *Journal) Close() error {
 	j.mu <- struct{}{}
 	defer j.unlock()
+	j.failLocked()
+	return errors.Join(j.root.Close(), j.lock.Close())
+}
+
+func (j *Journal) failLocked() {
 	j.failed = true
 	if j.advanced != nil {
 		close(j.advanced)
 		j.advanced = nil
 	}
-	return errors.Join(j.root.Close(), j.lock.Close())
 }
 
 // Durability order is file sync, rename and directory sync. A crash can
@@ -227,7 +231,7 @@ func (j *Journal) load(name string) ([]byte, error) {
 	return b[sha256.Size:], nil
 }
 
-func (j *Journal) recover() error {
+func (j *Journal) recover(syncCheckpoint func() error) error {
 	names, err := j.lock.Readdirnames(maxBatches + 4)
 	if err != nil && err != io.EOF || len(names) > maxBatches+3 {
 		return errStorage
@@ -275,9 +279,10 @@ func (j *Journal) recover() error {
 		if err != nil || json.Unmarshal(body, &events) != nil || len(events) == 0 {
 			return errStorage
 		}
-		// A lost unlink after checkpoint sync is safe to finish.
+		// The prior writer may have died just after renaming the
+		// checkpoint. Make that rename durable before dropping its batch.
 		if name == ack.file() && sha256.Sum256(body) == ack.Digest {
-			if j.root.Remove(name) != nil {
+			if syncCheckpoint() != nil || j.root.Remove(name) != nil {
 				return errStorage
 			}
 			continue
@@ -399,7 +404,9 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 		err = j.save(c.file(), raw)
 	}
 	if err != nil {
-		j.failed = !errors.Is(err, ErrFull)
+		if !errors.Is(err, ErrFull) {
+			j.failLocked()
+		}
 		return err
 	}
 	// Accept only after both the batch and the checkpoint naming its
@@ -407,7 +414,7 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 	j.ack.Tail = &c
 	committed, _ := json.Marshal(j.ack)
 	if err := j.save(checkpoint, committed); err != nil {
-		j.failed = true
+		j.failLocked()
 		return err
 	}
 	j.pending = append(j.pending, c)
@@ -464,7 +471,7 @@ func (j *Journal) Flush(ctx context.Context, s *Sender) (int, error) {
 func (j *Journal) pendingBody(c cursor) ([]byte, error) {
 	body, err := j.load(c.file())
 	if err != nil || sha256.Sum256(body) != c.Digest {
-		j.failed = true
+		j.failLocked()
 		return nil, errStorage
 	}
 	return body, nil
@@ -548,7 +555,7 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 		ack := j.ack.advance(c)
 		raw, _ := json.Marshal(ack)
 		if j.save(checkpoint, raw) != nil || j.root.Remove(c.file()) != nil || j.lock.Sync() != nil {
-			j.failed = true
+			j.failLocked()
 			return n, errStorage
 		}
 		j.ack = ack

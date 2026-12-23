@@ -387,6 +387,28 @@ func TestReopenInterruptedStagingAndAcknowledgedDuplicate(t *testing.T) {
 	if err := os.WriteFile(name, duplicate, 0600); err != nil {
 		t.Fatal(err)
 	}
+	// A visible but unsynced checkpoint must not authorize an unlink if
+	// recovery itself is interrupted before the directory barrier.
+	root, e := os.OpenRoot(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	disk, e := root.Open(".")
+	if e != nil {
+		t.Fatal(e)
+	}
+	retry := &Journal{mu: make(chan struct{}, 1), root: root, lock: disk, ack: j.ack}
+	barrier := false
+	e = retry.recover(func() error { barrier = true; return errStorage })
+	if !barrier || !errors.Is(e, errStorage) {
+		t.Fatal("missed checkpoint barrier", e)
+	}
+	if _, e = os.Stat(name); e != nil {
+		t.Fatal("removed original before checkpoint sync", e)
+	}
+	if e = retry.Close(); e != nil {
+		t.Fatal(e)
+	}
 	if err := os.WriteFile(dir+"/"+staging, []byte("partial"), 0600); err != nil {
 		t.Fatal(err)
 	}

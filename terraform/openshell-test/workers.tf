@@ -163,12 +163,14 @@ data "google_compute_instance" "stopping" {
         (!self.deletion_protection || try(self.metadata["octogee-retired"], "") == "true"))) &&
         (!each.value.maintenance || (try(self.metadata["octogee-route"], "") == "withdrawn" && self.instance_id == each.value.drained_instance_id)) &&
         (try(self.metadata["octogee-bootstrap-version"], "") == local.bootstrap_paths[each.key] ||
-        (!each.value.maintenance && !each.value.retired && self.current_status == "TERMINATED" && !self.deletion_protection && length(self.attached_disk) == 0)) &&
+          (!each.value.maintenance && !each.value.retired && self.current_status == "TERMINATED" && !self.deletion_protection && length(self.attached_disk) == 0 &&
+        try(self.metadata["octogee-maintenance"], "") == "true" && try(self.metadata["octogee-route"], "") == "withdrawn")) &&
         self.metadata["octogee-worker-id"] == each.key &&
         self.metadata["octogee-worker-realm"] == each.value.realm &&
         ((self.metadata["octogee-boot-image-id"] == local.boot_images[each.key] &&
           endswith(self.boot_disk[0].source, "/disks/${local.selected_boot[each.key]}")) ||
-        (!each.value.maintenance && !each.value.retired && self.current_status == "TERMINATED" && !self.deletion_protection && length(self.attached_disk) == 0)) &&
+          (!each.value.maintenance && !each.value.retired && self.current_status == "TERMINATED" && !self.deletion_protection && length(self.attached_disk) == 0 &&
+        try(self.metadata["octogee-maintenance"], "") == "true" && try(self.metadata["octogee-route"], "") == "withdrawn")) &&
         (length(self.attached_disk) == 0 || (length(self.attached_disk) == 1 &&
       endswith(self.attached_disk[0].source, "/disks/openshell-test-${each.key}-state"))), false)
       error_message = "Stop the existing worker without replacing disks. Confirm termination before retiring it."
@@ -221,11 +223,12 @@ data "google_compute_disk" "retained_boot" {
   name     = "openshell-test-${each.key}-boot"
   lifecycle {
     postcondition {
-      condition = ((!each.value.recover_missing || length(self.users) == 0) &&
+      condition = ((!each.value.recover_missing || length(self.users) == 0 ||
+        (each.value.boot_generation == null && !each.value.quarantine_missing && try(endswith(one(self.users), "/projects/${local.project_id}/zones/${each.value.zone}/instances/openshell-test-${each.key}"), false))) &&
         tostring(self.disk_id) == each.value.retained_boot_disk_id &&
         tostring(self.source_image_id) == each.value.image_id &&
       alltrue([for k, v in local.worker_labels : try(self.labels[k], null) == v]))
-      error_message = "Check retained boot ID, source and labels. Recovery also requires every boot disk to be detached."
+      error_message = "Check retained boot ID, source and labels. Only the selected recovery disk may already be attached to the expected replacement."
     }
   }
 }
@@ -394,11 +397,12 @@ data "google_compute_disk" "retained_additional" {
   name     = "os-generation-${each.value.worker}-${each.value.generation}"
   lifecycle {
     postcondition {
-      condition = ((!local.active_workers[each.value.worker].recover_missing || length(self.users) == 0) &&
+      condition = ((!local.active_workers[each.value.worker].recover_missing || length(self.users) == 0 ||
+        (local.active_workers[each.value.worker].boot_generation == each.value.generation && !local.active_workers[each.value.worker].quarantine_missing && try(endswith(one(self.users), "/projects/${local.project_id}/zones/${each.value.zone}/instances/openshell-test-${each.value.worker}"), false))) &&
         tostring(self.disk_id) == each.value.retained_boot_disk_id &&
         tostring(self.source_image_id) == each.value.image_id &&
       alltrue([for k, v in local.worker_labels : try(self.labels[k], null) == v]))
-      error_message = "Check retained generation ID, source and labels. Recovery also requires every boot disk to be detached."
+      error_message = "Check retained generation ID, source and labels. Only the selected recovery disk may already be attached to the expected replacement."
     }
   }
 }

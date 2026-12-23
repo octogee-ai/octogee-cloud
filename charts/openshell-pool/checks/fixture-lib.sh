@@ -7,7 +7,13 @@
 create_owned() (
   # GNU timeout establishes a separate process group. Even clients
   # that reset TERM handlers can finish before shell cleanup runs.
-  exec timeout --kill-after=1 2 docker "$@" > "$work/created"
+  # Keep the output inode locked through timeout and the Docker client.
+  # If this shell dies, the supervisor waits on that inode before listing.
+  exec python3 -I -c '
+import fcntl, os, sys
+fcntl.flock(1, fcntl.LOCK_EX)
+os.execvp("timeout", ["timeout", "--kill-after=1", "2", "docker", *sys.argv[1:]])
+' "$@" > "$work/created"
 )
 
 wait_container() {
@@ -23,9 +29,9 @@ remove_owned() {
   if [[ "$kind" == container ]]; then args=(--force); listing=(--all); fi
   for _ in 1 2 3 4; do
     if [[ "$id" =~ ^[a-f0-9]{64}$ ]]; then
-      docker "$kind" rm ${args[@]+"${args[@]}"} "$id" >/dev/null 2>&1 || true
+      timeout --foreground --kill-after=1 2 docker "$kind" rm ${args[@]+"${args[@]}"} "$id" >/dev/null 2>&1 || true
     fi
-    if ids=$(docker "$kind" ls --no-trunc --quiet --filter "label=fixture-owner=$owner" ${listing[@]+"${listing[@]}"}); then
+    if ids=$(timeout --foreground --kill-after=1 2 docker "$kind" ls --no-trunc --quiet --filter "label=fixture-owner=$owner" ${listing[@]+"${listing[@]}"}); then
       [[ -n "$ids" ]] || return 0
       id=$ids
     fi

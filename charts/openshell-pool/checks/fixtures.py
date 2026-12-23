@@ -1,5 +1,7 @@
 """Supervise disposable CI fixtures, including their foreground children."""
 
+import fcntl
+import sys
 import os
 import signal
 import subprocess
@@ -62,33 +64,69 @@ def stop_database(work):
             raise RuntimeError(f"Cannot confirm PostgreSQL shutdown in {work}")
 
 
+def settle_creator(work):
+    try:
+        stream = (work / "created").open("rb")
+    except FileNotFoundError:
+        return
+    deadline = time.monotonic() + 4
+    with stream:
+        while True:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("fixture create has not settled")
+                time.sleep(0.05)
+
+
 def reconcile_docker(owner):
-    # A killed client may still have a create in flight in the daemon.
-    # Reconcile labels for a full settle interval before declaring success.
-    deadline = time.monotonic() + 2
+    # Require a fresh empty listing of both resource kinds after settling.
+    settle = time.monotonic() + 3
+    deadline = settle + 5
     while True:
+        final = time.monotonic() >= settle
         empty = True
         for kind in ("container", "network"):
             extra = ["--all"] if kind == "container" else []
-            listing = subprocess.check_output(
-                ["docker", kind, "ls", "--quiet", "--no-trunc", "--filter",
-                 "label=fixture-owner=" + owner, *extra], timeout=1, text=True)
+            try:
+                listing = subprocess.check_output(
+                    ["docker", kind, "ls", "--quiet", "--no-trunc", "--filter",
+                     "label=fixture-owner=" + owner, *extra], timeout=1, text=True)
+            except (subprocess.SubprocessError, OSError):
+                empty = False
+                continue
             for resource in listing.splitlines():
                 if not re.fullmatch("[0-9a-f]{64}", resource):
                     raise RuntimeError("Invalid fixture ID")
                 empty = False
                 flags = ["--force"] if kind == "container" else []
-                subprocess.run(["docker", kind, "rm", *flags, resource], timeout=1)
+                try:
+                    subprocess.run(["docker", kind, "rm", *flags, resource], timeout=1)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+        if final and empty:
+            return
         if time.monotonic() >= deadline:
-            if not empty:
-                raise RuntimeError(f"Check Docker resources for fixture {owner}")
-            break
+            raise RuntimeError(f"Check Docker resources for fixture {owner}")
         time.sleep(0.15)
 
 
-def recover(work, owner):
+def recover(work, owner, job=None):
     failures = []
-    for fn, arg in ((stop_database, work), (reconcile_docker, owner)):
+    if job is not None:
+        try:
+            shutdown([job])
+        except Exception as exc:
+            failures.append(exc)
+            # Inspection may have failed after SIGKILL. Reap if possible
+            # but keep the directory without independent group confirmation.
+            try:
+                job.wait(timeout=1)
+            except subprocess.TimeoutExpired as timeout:
+                failures.append(timeout)
+    for fn, arg in ((stop_database, work), (settle_creator, work), (reconcile_docker, owner)):
         try:
             fn(arg)
         except Exception as exc:
@@ -118,20 +156,26 @@ def supervise(cmd):
                 owned.append((work, owner))
                 jobs.append(subprocess.Popen([*cmd, str(work), owner], env=os.environ | extra, umask=mask,
                                              start_new_session=True))
+        deadline = time.monotonic() + 240
         while not stopped and any(not exited(job) for job in jobs):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("fixture exceeded four minutes")
             time.sleep(0.1)
     finally:
-        shutdown(jobs)
         if owned:
             # Never remove a directory still owned by a running shell.
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-                futures = [executor.submit(recover, work, owner)
-                           for work, owner in owned]
-                for future in futures:
-                    future.result()
+                futures = [executor.submit(recover, work, owner, jobs[i] if i < len(jobs) else None)
+                           for i, (work, owner) in enumerate(owned)]
+                failures = [error for future in futures if (error := future.exception())]
+                if failures:
+                    raise ExceptionGroup("Fixture cleanup failed", failures)
     return int(stopped or any(job.returncode for job in jobs))
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--remove-smoke":
+        reconcile_docker(str(uuid.UUID(sys.argv[2])))
+        raise SystemExit(0)
     raise SystemExit(supervise(["bash", "charts/openshell-pool/checks/startup.sh",
                                 "pool:fixture", os.environ["RUNNER_TEMP"] + "/pool.json"]))

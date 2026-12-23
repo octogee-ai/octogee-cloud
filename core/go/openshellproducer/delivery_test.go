@@ -550,41 +550,51 @@ func TestRecoveryRejectsMissingTail(t *testing.T) {
 	}
 }
 
-func TestCloseWakesDeliveryWaiter(t *testing.T) {
-	started, release := make(chan struct{}), make(chan struct{})
-	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { close(started); <-release; w.WriteHeader(204) })
-	defer close(release)
-	j, err := Open(privateDir(t), "node", "boot")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	go j.Forward(ctx, sender, []usage.Event{observation(1)})
-	select {
-	case <-started:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	entered := make(chan struct{})
-	waiting := waitingContext{ctx, sync.OnceFunc(func() { close(entered) })}
-	done := make(chan error, 1)
-	go func() { _, err := j.Flush(waiting, sender); done <- err }()
-	select {
-	case <-entered:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	if err := j.Close(); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case err := <-done:
-		if !errors.Is(err, errStorage) {
-			t.Fatal(err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("close did not wake waiter")
+func TestFailureWakesDeliveryWaiter(t *testing.T) {
+	for _, cause := range []string{"close", "append"} {
+		t.Run(cause, func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { close(started); <-release; w.WriteHeader(204) })
+			defer close(release)
+			j, err := Open(privateDir(t), "node", "boot")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			go j.Forward(ctx, sender, []usage.Event{observation(1)})
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			entered := make(chan struct{})
+			waiting := waitingContext{ctx, sync.OnceFunc(func() { close(entered) })}
+			done := make(chan error, 1)
+			go func() { _, err := j.Flush(waiting, sender); done <- err }()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if cause == "append" {
+				defer j.Close()
+				j.persist = func(string, []byte) error { return syscall.EIO }
+				if err := j.Append([]usage.Event{observation(2)}); !errors.Is(err, errStorage) {
+					t.Fatal("append", err)
+				}
+			} else if err := j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, errStorage) {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("failure did not wake waiter")
+			}
+		})
 	}
 }
 
