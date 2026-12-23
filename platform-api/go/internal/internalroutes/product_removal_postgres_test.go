@@ -594,6 +594,13 @@ func TestPostgresAgentSetupThatALifecycleChangeOvertakes(t *testing.T) {
 		_, err := db.Pool().Exec(ctx, "DELETE FROM "+db.Schema()+".users WHERE uid = 'u1'")
 		return err
 	}
+	reassigned := func(ctx context.Context, db *platformstate.Store) error {
+		if err := erased(ctx, db); err != nil {
+			return err
+		}
+		_, err := db.Pool().Exec(ctx, "UPDATE "+db.Schema()+".users SET slug = 'alice' WHERE uid = 'neighbor'")
+		return err
+	}
 	for _, tc := range []struct {
 		name         string
 		change       func(context.Context, *platformstate.Store) error
@@ -607,6 +614,7 @@ func TestPostgresAgentSetupThatALifecycleChangeOvertakes(t *testing.T) {
 		{"closing, revocation fails", closing, "alice-b", 500, 403, "account_inactive", true},
 		{"closing, a neighbor could own the name", closing, "alice-proj-app", 200, 403, "account_inactive", false},
 		{"erased", erased, "alice-b", 200, 403, "account_inactive", true},
+		{"erased, a new owner has the address", reassigned, "alice-b", 200, 403, "account_inactive", false},
 		{"suspension", suspension, "alice-b", 200, 403, "account_inactive", false},
 		{"move", moving, "alice-b", 200, 409, "owner_moving", false},
 	} {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -269,7 +270,7 @@ func (d *deploymentReconciler) eraseUserExternal(ctx context.Context, job platfo
 	}
 	chat, chatErr := d.cleanupChat()
 	if chatErr == nil {
-		bots, e := d.projectBots(ctx, c)
+		bots, _, e := d.projectBots(ctx, c)
 		spec := hosts.ChannelEraseSpec{TeamID: c.Team, OwnerUserID: c.Owner, UserIDs: slices.Clone(c.Agents), Bots: bots}
 		if c.Coach != "" {
 			spec.UserIDs = append(spec.UserIDs, c.Coach)
@@ -312,7 +313,7 @@ func (d *deploymentReconciler) verifyUserExternal(ctx context.Context, job platf
 			return errors.New("Mattermost account remains after erasure")
 		}
 	}
-	bots, err := d.projectBots(ctx, c)
+	bots, doubt, err := d.projectBots(ctx, c)
 	if err != nil {
 		return err
 	}
@@ -323,6 +324,16 @@ func (d *deploymentReconciler) verifyUserExternal(ctx context.Context, job platf
 		}
 		if id != "" {
 			return errors.New("Mattermost project agent remains after erasure")
+		}
+	}
+	for _, name := range doubt {
+		id, err := chat.BotID(ctx, name)
+		if err != nil {
+			return err
+		}
+		if id != "" {
+			slog.ErrorContext(ctx, "erasure left a chat account that could belong to another workspace", "deletionId", job.DeletionID, "username", name, "chatUserId", id)
+			d.metrics.RecordErasureAgentInDoubt()
 		}
 	}
 	return nil

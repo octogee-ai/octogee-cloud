@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"regexp"
 	"slices"
 	"strings"
@@ -37,17 +36,18 @@ type userCleanup struct {
 }
 
 // projectBots names the chat accounts of the workspace's project agents. A
-// setup that a closing overtook leaves one without a stored credential.
-func (d *deploymentReconciler) projectBots(ctx context.Context, c userCleanup) ([]string, error) {
+// setup that a closing overtook leaves one without a stored credential. The
+// names in doubt could belong to another workspace and must not be deleted.
+func (d *deploymentReconciler) projectBots(ctx context.Context, c userCleanup) (own, doubt []string, err error) {
 	names := make([]string, 0, len(c.Projects))
 	for _, project := range c.Projects {
 		names = append(names, hosts.ProjectAgentUsername(c.Slug, project))
 	}
-	bots, err := d.store.OwnAgentNames(ctx, c.Slug, names)
-	if skipped := len(names) - len(bots); err == nil && skipped > 0 {
-		slog.WarnContext(ctx, "project agents were not removed by name, because another workspace could own the names", "uid", c.UID, "count", skipped)
+	own, err = d.store.OwnAgentNames(ctx, c.UID, c.Slug, names)
+	if err != nil {
+		return nil, nil, err
 	}
-	return bots, err
+	return own, slices.DeleteFunc(names, func(name string) bool { return slices.Contains(own, name) }), nil
 }
 
 func platformCredentialNames(uid, slug string) []string {

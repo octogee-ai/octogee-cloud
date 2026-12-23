@@ -353,12 +353,12 @@ func (d PlatformStateAPIDeps) removeClosedOwnersBot(ctx context.Context, uid, sl
 		return nil
 	}
 	store, ok := d.Store.(interface {
-		OwnAgentNames(context.Context, string, []string) ([]string, error)
+		OwnAgentNames(ctx context.Context, uid, slug string, names []string) ([]string, error)
 	})
 	if !ok {
 		return errProjectAgent
 	}
-	own, err := store.OwnAgentNames(ctx, slug, []string{name})
+	own, err := store.OwnAgentNames(ctx, uid, slug, []string{name})
 	if err != nil || len(own) == 0 {
 		return err
 	}

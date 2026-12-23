@@ -133,8 +133,8 @@ type FullPlatformStateAdapter struct {
 	Store *platformstate.Store
 }
 
-func (a *FullPlatformStateAdapter) OwnAgentNames(ctx context.Context, slug string, names []string) ([]string, error) {
-	return a.Store.OwnAgentNames(ctx, slug, names)
+func (a *FullPlatformStateAdapter) OwnAgentNames(ctx context.Context, uid, slug string, names []string) ([]string, error) {
+	return a.Store.OwnAgentNames(ctx, uid, slug, names)
 }
 
 func (a *FullPlatformStateAdapter) GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error) {

@@ -137,7 +137,7 @@ func (d *deploymentReconciler) revokeUserCredentials(ctx context.Context, job pl
 		chat, e := d.cleanupChat()
 		chatErr = e
 		if e == nil {
-			bots, e := d.projectBots(ctx, c)
+			bots, _, e := d.projectBots(ctx, c)
 			chatErr = errors.Join(e, chat.Erase(ctx, hosts.ChannelEraseSpec{UserIDs: c.Agents, Bots: bots}))
 		}
 	}

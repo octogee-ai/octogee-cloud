@@ -173,6 +173,14 @@ spec:
           annotations:
             summary: "Account closing {{ $labels.operation_id }} ({{ $labels.kind }}) failed or has not finished in time"
             description: "A suspend-user operation is over an hour old, so the owner's computer may still run and cost money, or an erase-user operation is over an hour past its deadline, so the owner's data still exists. It keeps retrying and never parks. With the reason account-closing-failed on glm_operation_stalled, the operation ended as failed and nothing retries it. Read its last error in the operations journal and check the owner's gateway, its computer and its retire-gateway operation."
+        - alert: ErasedAccountAgentInDoubt
+          expr: sum by (namespace) (increase(glm_erasure_agents_in_doubt_total{namespace=~"__ENVIRONMENT_NAMESPACES__"}[1h])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "An erased account may have left a project agent's chat account in {{ $labels.namespace }}"
+            description: "The erasure finished, but a chat account has a name that another workspace could also own, so it was not deleted. The fleet controller logs `erasure left a chat account that could belong to another workspace` with deletionId, username and chatUserId. Find out which workspace uses that account. Delete it by hand only if no workspace does."
         - alert: GlmControllerReconcileStalled
           # Only the elected controller reconciles. A standby can report zero indefinitely.
           # Allow ten missed 30s sweeps and a further two minutes for leader handoff.

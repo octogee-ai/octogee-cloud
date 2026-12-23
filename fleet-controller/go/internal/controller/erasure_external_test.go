@@ -17,6 +17,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 )
@@ -231,7 +232,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
-			case "/api/v1/repos/alice/workspace", "/api/v1/repos/alice/system_config", "/api/v1/repos/alice/custom", "/api/v1/repos/alice/half", "/api/v1/repos/alice/taken", "/api/v1/repos/alice/b-proj-c":
+			case "/api/v1/repos/alice/workspace", "/api/v1/repos/alice/system_config", "/api/v1/repos/alice/custom", "/api/v1/repos/alice/half", "/api/v1/repos/alice/taken", "/api/v1/repos/alice/b-proj-c", "/api/v1/repos/alice/unused":
 			default:
 				t.Errorf("unexpected repository deletion: %s", r.URL.Path)
 			}
@@ -299,7 +300,14 @@ func TestPostgresExternalCleanup(t *testing.T) {
 		w.WriteHeader(204)
 	}))
 	defer srv.Close()
-	d := deploymentReconciler{store: db, env: cleanupTestEnv(srv.URL)}
+	metrics := adminapi.NewMetricsRegistry()
+	inDoubt := func(want int) {
+		t.Helper()
+		if row := fmt.Sprintf("\nglm_erasure_agents_in_doubt_total %d\n", want); !strings.Contains(metrics.Render(), row) {
+			t.Fatalf("metrics do not have %q", row)
+		}
+	}
+	d := deploymentReconciler{store: db, env: cleanupTestEnv(srv.URL), metrics: metrics}
 	d.env["PROVISIONING_SERVICE_URL"] = srv.URL
 	d.env["PROVISIONING_SERVICE_TOKEN_PATH"] = t.TempDir() + "/token"
 	check(os.WriteFile(d.env["PROVISIONING_SERVICE_TOKEN_PATH"], []byte("fixture\n"), 0600))
@@ -312,7 +320,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
  VALUES ('d1',1,'u1','alice','suspending','operator',1,2,'erase','suspend','shared-old'),
  ('d2',1,'u2',null,'suspending','operator',1,2,'erase2','suspend2',null);
  INSERT INTO $schema.workspaces(slug,id,owner_uid,channel_host_team_id) VALUES ('alice','ws','u1','team');
- INSERT INTO $schema.workspace_projects(workspace_slug,project_slug,owner_uid,git_repo) VALUES ('alice','sample','u1','custom'),('alice','half','u1',null),('alice','taken','u1',null),('alice','b-proj-c','u1',null);
+ INSERT INTO $schema.workspace_projects(workspace_slug,project_slug,owner_uid,git_repo) VALUES ('alice','sample','u1','custom'),('alice','half','u1',null),('alice','taken','u1',null),('alice','b-proj-c','u1',null),('alice','unused','u1',null);
  INSERT INTO $schema.workspace_channels(workspace_slug,channel_id,kind,channel_host_channel_id) VALUES ('alice','admin','O','admin-channel');
  INSERT INTO $schema.user_agent_identities(uid) VALUES ('u1');
  INSERT INTO $schema.channel_identities(channel_provider,channel_installation,external_user_id,owner_kind,owner_id)
@@ -322,7 +330,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
  INSERT INTO $schema.agent_imports(uid,import_id,kind,status,created_at,updated_at,record) VALUES ('u1','imp','import','done',1,1,'{}');
  `)
 	exec(`
- INSERT INTO $schema.users(uid,slug) VALUES ('u3','alice-proj-taken'),('u4','alice-proj-b');
+ INSERT INTO $schema.users(uid,slug) VALUES ('u3','alice-proj-taken'),('u4','alice-proj-b'),('u5','alice-proj-unused');
  INSERT INTO $schema.workspaces(slug,id,owner_uid) VALUES ('alice-proj-b','ws4','u4');
  `)
 	load := func(id string) platformstate.UserDeletionJob {
@@ -435,7 +443,9 @@ func TestPostgresExternalCleanup(t *testing.T) {
 	mu.Lock()
 	userStillPresent = false
 	mu.Unlock()
+	inDoubt(0)
 	check(d.verifyUserExternal(ctx, job))
+	inDoubt(2)
 	t.Run("unclaimed signup through worker", func(t *testing.T) {
 		now := time.Now().Add(-time.Minute)
 		d.now = func() time.Time { return now }
