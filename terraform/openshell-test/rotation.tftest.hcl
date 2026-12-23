@@ -81,6 +81,11 @@ override_data {
   }
 }
 
+override_resource {
+  target = google_service_account.worker["beta"]
+  values = { email = "os-test-beta@example.iam.gserviceaccount.com", name = "projects/example-test/serviceAccounts/os-test-beta@example.iam.gserviceaccount.com" }
+}
+
 run "provision_without_bootstrap_proof" {
   command = apply
   variables {
@@ -158,6 +163,11 @@ run "promote_replacement" {
   }
   assert {
     condition = (length(output.helm_values.workers) == 2 &&
+      length(google_secret_manager_secret_iam_member.bootstrap) == 2 &&
+      alltrue([for id, version in { alpha = 7, beta = 1 } :
+        google_secret_manager_secret_iam_member.bootstrap[id].member == "serviceAccount:os-test-${id}@example.iam.gserviceaccount.com" &&
+        google_secret_manager_secret_iam_member.bootstrap[id].secret_id == "openshell-test-${id}-bootstrap-g${version}"
+      ]) &&
       output.worker_state_disks.beta.disk_id == "654323" &&
     google_compute_attached_disk.state["beta"].disk == google_compute_disk.state["beta"].self_link)
     error_message = "Both qualified workers must be available for handoff."

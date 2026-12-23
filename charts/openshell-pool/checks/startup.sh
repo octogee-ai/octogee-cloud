@@ -26,10 +26,12 @@ mkdir -p "$work"/{socket,pool/{config,clients,server,database}}
 chmod 0711 "$work/socket"
 unset PGSERVICE PGSERVICEFILE PGHOSTADDR PGOPTIONS PGDATABASE PGUSER PGPASSFILE PGPASSWORD
 initdb -D "$work/db" -A trust --no-locale -E UTF8 >/dev/null
+touch "$work/starting-db"
 (
   trap '' TERM HUP INT
   pg_ctl -D "$work/db" -o "-k $work/socket -h '' -p 5432" -l "$work/log" -w start
 )
+rm -f "$work/starting-db"
 export PGHOST="$work/socket" PGPORT=5432
 createdb -h "$PGHOST" -p "$PGPORT" openshell_pool_test
 createuser -h "$PGHOST" -p "$PGPORT" --no-login cloudsqladmin
@@ -123,9 +125,7 @@ create_owned create --label "fixture-owner=$owner" --pull=never --name "$name" -
 created_container=$(<"$work/created")
 [[ "$created_container" =~ ^[a-f0-9]{64}$ ]]
 container_id=$created_container
-docker start "$container_id"
-if [[ $(wait_container "$container_id") != 1 ]] ||
-    ! docker logs "$container_id" 2>&1 | grep -F 'invalid worker admin identity' >/dev/null; then
+if ! rejected_start "$container_id" 'invalid worker admin identity'; then
   echo 'Startup did not reject a mismatched admin key' >&2
   exit 1
 fi
@@ -136,9 +136,7 @@ swap_routes() {
   mv "$work/east" "$work/routes/west"
 }
 swap_routes
-docker start "$container_id"
-if [[ $(wait_container "$container_id") != 1 ]] ||
-    ! docker logs "$container_id" 2>&1 | grep -F 'worker admin pin mismatch' >/dev/null; then
+if ! rejected_start "$container_id" 'worker admin pin mismatch'; then
   echo 'Startup did not reject exchanged worker Secrets' >&2
   exit 1
 fi

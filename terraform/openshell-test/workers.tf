@@ -157,7 +157,7 @@ data "google_compute_instance" "stopping" {
   lifecycle {
     postcondition {
       condition = try(
-        (!each.value.detach_state || (self.current_status == "TERMINATED" && !self.deletion_protection && try(self.metadata["octogee-maintenance"], "") == "true")) &&
+        (!each.value.detach_state || (length(self.attached_disk) == 0 && self.current_status == "TERMINATED" && !self.deletion_protection && try(self.metadata["octogee-maintenance"], "") == "true")) &&
         (!each.value.retired || (self.current_status == "TERMINATED" && length(self.attached_disk) == 0 &&
           try(self.metadata["octogee-route"], "") == "withdrawn" && try(self.metadata["octogee-maintenance"], "") == "true" &&
         (!self.deletion_protection || try(self.metadata["octogee-retired"], "") == "true"))) &&
@@ -246,12 +246,14 @@ resource "terraform_data" "worker_identity" {
 }
 
 resource "google_service_account" "worker" {
-  depends_on      = [terraform_data.retirement, data.google_service_account.quarantined]
-  for_each        = local.active_workers
-  project         = local.project_id
-  account_id      = "os-test-${each.key}"
-  display_name    = "OpenShell TEST worker ${each.key}"
-  disabled        = each.value.retired || each.value.recover_missing
+  depends_on   = [terraform_data.retirement, terraform_data.recovery_attempt]
+  for_each     = local.active_workers
+  project      = local.project_id
+  account_id   = "os-test-${each.key}"
+  display_name = "OpenShell TEST worker ${each.key}"
+  # Boot-only recovery reenables the identity after an independent
+  # quarantine. It remains outside live_workers, including all grants.
+  disabled        = each.value.retired || each.value.quarantine_missing
   deletion_policy = "PREVENT"
   lifecycle { prevent_destroy = true }
 }
@@ -431,6 +433,14 @@ resource "google_compute_disk" "additional" {
   }
 }
 
+# Bind every generation at creation, even while its source image exists.
+# Refresh of a same-name disk cannot update the historical numeric ID.
+resource "terraform_data" "boot_identity" {
+  for_each         = merge(google_compute_disk.boot, google_compute_disk.additional)
+  triggers_replace = tostring(each.value.disk_id)
+  lifecycle { prevent_destroy = true }
+}
+
 # Allow the bootstrap to check its own attached numeric ID before accessing state.
 resource "google_project_iam_custom_role" "disk_reader" {
   count       = length(local.active_workers) > 0 ? 1 : 0
@@ -497,7 +507,11 @@ resource "google_compute_attached_disk" "state" {
   disk        = google_compute_disk.state[each.key].self_link
   device_name = "openshell-state"
   mode        = "READ_WRITE"
-  depends_on  = [data.google_compute_disk.boot_attached, terraform_data.established]
+  # A saved Terraform plan cannot hold a GCE shutdown interlock. Never
+  # issue detach through the provider, even on a replacement. Require
+  # independent offline detachment and refresh before dropping this row.
+  deletion_policy = "PREVENT"
+  depends_on      = [data.google_compute_disk.boot_attached, terraform_data.established]
   lifecycle { replace_triggered_by = [google_compute_instance.worker[each.key].instance_id] }
 }
 
@@ -523,9 +537,22 @@ data "google_service_account" "quarantined" {
   for_each   = { for id, w in local.present_workers : id => w if w.recover_missing }
   project    = local.project_id
   account_id = "os-test-${each.key}"
+}
+
+# Remember only this recovery attempt. A retry after account enablement
+# must match the same generation. Leaving recovery or re-quarantining
+# removes the observation so it cannot authorize a later incident.
+resource "terraform_data" "recovery_attempt" {
+  for_each = data.google_service_account.quarantined
+  input = {
+    disabled = each.value.disabled
+    boot     = local.selected_boot[each.key]
+    state    = local.active_workers[each.key].state_disk_id
+  }
   lifecycle {
+    ignore_changes = [input]
     postcondition {
-      condition     = self.disabled
+      condition     = self.input.disabled && self.input.boot == local.selected_boot[each.key] && self.input.state == local.active_workers[each.key].state_disk_id
       error_message = "Complete a separate missing-worker quarantine and confirm grant revocation first."
     }
   }
@@ -586,5 +613,5 @@ resource "google_compute_instance" "worker" {
     }
     replace_triggered_by = [terraform_data.worker_identity[each.key]]
   }
-  depends_on = [google_compute_disk_iam_member.identity, data.google_compute_instance.stopping, google_compute_firewall.worker, terraform_data.retirement]
+  depends_on = [terraform_data.boot_identity, google_compute_disk_iam_member.identity, data.google_compute_instance.stopping, google_compute_firewall.worker, terraform_data.retirement]
 }

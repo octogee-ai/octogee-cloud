@@ -297,6 +297,42 @@ func BenchmarkAppend256(b *testing.B) {
 	}
 }
 
+func TestFirstAppendCrashBeforeTailCommit(t *testing.T) {
+	dir := privateDir(t)
+	j, err := Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := []usage.Event{observation(1)}
+	body, err := json.Marshal(batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := j.describe(batch, body)
+	if err != nil || j.save(c.file(), body) != nil || j.Close() != nil {
+		t.Fatal("simulate first append interruption", err)
+	}
+	j, err = Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Append(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.root.Remove(c.file()); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := Open(dir, "node", "boot"); !errors.Is(err, errStorage) {
+		if reopened != nil {
+			reopened.Close()
+		}
+		t.Fatal("accepted loss after exact retry", err)
+	}
+}
+
 func TestPressureDoesNotOverwriteEvidence(t *testing.T) {
 	d := privateDir(t)
 	j, err := Open(d, "node", "boot")
@@ -324,6 +360,36 @@ func TestPressureDoesNotOverwriteEvidence(t *testing.T) {
 	}
 	if n, err := j.Flush(t.Context(), &Sender{worker: "another"}); n != 0 || err == nil {
 		t.Fatal("accepted alternate sender")
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j, err = Open(d, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	seen := make(chan int64, 129)
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
+		var batch []usage.Event
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil || len(batch) != 1 {
+			w.WriteHeader(400)
+			return
+		}
+		select {
+		case seen <- batch[0].Sequence:
+			w.WriteHeader(204)
+		default:
+			w.WriteHeader(409)
+		}
+	})
+	if n, err := j.Flush(t.Context(), sender); n != 128 || err != nil || len(seen) != 128 {
+		t.Fatal("incomplete pressure recovery", n, err, len(seen))
+	}
+	for i := range 128 {
+		if got := <-seen; got != int64(i+1) {
+			t.Fatal("out of order", i+1, got)
+		}
 	}
 }
 

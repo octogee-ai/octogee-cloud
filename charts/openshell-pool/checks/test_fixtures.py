@@ -8,6 +8,46 @@ import unittest
 
 
 class ShutdownTest(unittest.TestCase):
+    def test_detached_database_with_delayed_pid(self):
+        from unittest import mock
+        import threading
+        stop = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))["stop_database"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "starting-db").touch()
+            (root / "db").mkdir()
+            pid = root / "db/postmaster.pid"
+            tool = root / "pg_ctl"
+            tool.write_text('#!/bin/sh\ncase "$*" in *status*) exit 3;; *stop*) mv "$2/postmaster.pid" "$2/stopped";; esac\n')
+            tool.chmod(0o700)
+            with mock.patch.dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]):
+                timer = threading.Timer(0.4, pid.touch)
+                timer.start()
+                try:
+                    stop(root)
+                finally:
+                    timer.join()
+                self.assertTrue((root / "db/stopped").exists())
+
+    def test_only_current_startup_output_counts(self):
+        library = Path(__file__).with_name("fixture-lib.sh").resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = Path(tmp) / "docker"
+            docker.write_text("""#!/bin/sh
+case "$1" in
+ start)
+   if test -e ran; then echo unrelated; else touch ran; echo first; echo second; fi
+   exit 1;;
+ logs) echo second;;
+esac
+""")
+            docker.chmod(0o700)
+            script = 'source "$1"; rejected_start fixture first || exit 2; rejected_start fixture second'
+            job = subprocess.run(["bash", "-c", script, "_", library], cwd=tmp, timeout=4,
+                                 env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]))
+            self.assertEqual(job.returncode, 1)
+            self.assertTrue((Path(tmp) / "ran").exists())
+
     def test_cancel_fixture_operations(self):
         library = Path(__file__).with_name("fixture-lib.sh").resolve()
         shutdown = runpy.run_path(str(library.with_name("fixtures.py")))["shutdown"]
@@ -157,7 +197,7 @@ esac
 set -eu
 case "$1 $2" in
   "image inspect") echo 65532:65532;;
-  "run --label") echo "$3" > owner; touch container network; exit 124;;
+  "run --label") echo "$3" > owner; touch network; exit 124;;
   "container ls"|"network ls")
     for arg; do
       if [ "$arg" = "label=$(cat owner)" ] && [ -e "$1" ]; then printf '%064d' 1; fi
@@ -165,12 +205,18 @@ case "$1 $2" in
   "container rm")
     if [ ! -e retry ]; then touch retry; exec sleep 3; fi
     rm container;;
-  "network rm") test -e container || rm network;;
+  "network rm") rm network;;
 esac
 """)
             docker.chmod(0o700)
-            proc = subprocess.run(["sh", smoke, "local"], cwd=root, timeout=14,
-                                  env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]))
+            import threading
+            publish = threading.Timer(4, (root / "container").touch)
+            publish.start()
+            try:
+                proc = subprocess.run(["sh", smoke, "local"], cwd=root, timeout=16,
+                                      env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]))
+            finally:
+                publish.join()
             self.assertEqual(proc.returncode, 124)
             self.assertTrue((root / "retry").exists())
             self.assertFalse((root / "network").exists())

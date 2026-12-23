@@ -149,15 +149,26 @@ func readConfig(path string) (config, error) {
 }
 
 func run(ctx context.Context, path string) error {
-	cfg, err := readConfig(path)
-	if err != nil {
-		return err
-	}
 	// The command is the private container's namespace init. Its exit
 	// tears down all workers, including after an unexpected CLI re-exec.
 	// Local qualification uses the library with disposable fixtures only.
 	if runtime.GOOS != "linux" || os.Getpid() != 1 {
 		return errors.New("run the TEST controller as PID 1 in its own Linux container")
+	}
+	return runController(ctx, path, os.TempDir())
+}
+
+func runController(ctx context.Context, path, tmp string) error {
+	// PID 1 exclusively owns this private tmpfs, including on a restart
+	// with unreadable configuration or an expired serving certificate.
+	snapshots, err := freshSnapshots(tmp)
+	if err != nil {
+		return errors.New("cannot create private credential snapshot")
+	}
+	defer os.RemoveAll(snapshots)
+	cfg, err := readConfig(path)
+	if err != nil {
+		return err
 	}
 	roots := x509.NewCertPool()
 	pem, err := os.ReadFile(cfg.ClientCA)
@@ -177,11 +188,6 @@ func run(ctx context.Context, path string) error {
 		if err := cfg.validatePodTLS(cert, time.Now()); err != nil {
 			return err
 		}
-		snapshots, err := freshSnapshots(os.TempDir())
-		if err != nil {
-			return errors.New("cannot create private credential snapshot")
-		}
-		defer os.RemoveAll(snapshots)
 		if err := cfg.snapshotRoutes(snapshots, time.Now()); err != nil {
 			return err
 		}

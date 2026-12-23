@@ -243,6 +243,10 @@ func (j *Journal) recover(syncCheckpoint func() error) error {
 		if len(names) != 0 && !(len(names) == 1 && names[0] == staging) {
 			return errStorage
 		}
+		// Nil identifies pre-tail journals only. A crash after the first
+		// batch rename must commit its tail before accepting a retry.
+		empty := j.ack.cursor
+		j.ack.Tail = &empty
 		raw, _ := json.Marshal(j.ack)
 		return j.save(checkpoint, raw)
 	}

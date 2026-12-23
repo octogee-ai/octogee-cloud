@@ -29,6 +29,13 @@ os.execvp("timeout", ["timeout", "--kill-after=1", "2", "docker", *sys.argv[1:]]
   return "$status"
 }
 
+# Attach to this invocation alone. docker logs also includes older starts.
+rejected_start() {
+  local status=0 output
+  output=$(timeout --foreground --kill-after=1 20 docker start --attach "$1" 2>&1) || status=$?
+  [[ "$status" == 1 && "$output" == *"$2"* ]]
+}
+
 wait_container() {
   timeout --foreground --kill-after=1 20 docker wait "$1"
 }
@@ -71,6 +78,10 @@ cleanup() {
     if (( status == 0 )); then status=1; fi
   fi
   if ! remove_owned network "$network_id"; then
+    unconfirmed=true
+    if (( status == 0 )); then status=1; fi
+  fi
+  if [[ -e "$work/starting-db" && ! -e "$work/db/postmaster.pid" ]]; then
     unconfirmed=true
     if (( status == 0 )); then status=1; fi
   fi

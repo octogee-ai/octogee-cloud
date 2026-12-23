@@ -227,8 +227,8 @@ class PoolChart < Minitest::Test
     assert_equal [9443],service['ports'].map { |p| p.fetch('port') }
     policy = docs.fetch('NetworkPolicy').fetch('spec')
     assert_equal docs.fetch('Deployment').dig('spec','template','metadata','labels'), policy.dig('podSelector','matchLabels')
-    assert_equal [{'podSelector'=>{'matchLabels'=>{'openshell.octogee.ai/client'=>'true'}}}],policy.fetch('ingress').fetch(0).fetch('from')
-    assert_equal 1,policy.fetch('ingress').length
+    client = {'podSelector'=>{'matchLabels'=>{'openshell.octogee.ai/client'=>'true'}}}
+    assert_equal [{'from'=>[client], 'ports'=>[{'protocol'=>'TCP','port'=>9443}]}],policy.fetch('ingress')
     pairs = policy.fetch('egress').flat_map do |rule|
       rule.fetch('ports').product(rule.fetch('to')).map { |port,peer| [port.fetch('port'),peer.dig('ipBlock','cidr')] }
     end

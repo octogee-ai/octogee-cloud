@@ -89,6 +89,12 @@ func New(cfg Config) (*Client, error) {
 			return nil, errScope
 		}
 	}
+	// Capture the callback value at construction, independently of the
+	// caller's mutable variable. Config remains comparable.
+	if cfg.CredentialCheck != nil {
+		check := *cfg.CredentialCheck
+		cfg.CredentialCheck = &check
+	}
 	c := &Client{config: cfg}
 	c.run = c.command
 	return c, nil

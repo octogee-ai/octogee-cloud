@@ -85,6 +85,28 @@ func TestStartupFailsOnAmbiguousPinsBeforeOpeningResources(t *testing.T) {
 	}
 }
 
+func TestFailedStartupClearsKilledControllerSnapshots(t *testing.T) {
+	tmp := t.TempDir()
+	root, err := freshSnapshots(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "tls.key"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(tmp, "config")
+	cfg := `{"environment":"test","routes":{"node":{}},"clients":[{"role":"controller","sha256":"` + strings.Repeat("a", 64) + `"}],"listen":"` + podListen + `"}`
+	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runController(t.Context(), path, tmp); err == nil || err.Error() != "invalid client CA" {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatal("stale snapshot", err)
+	}
+}
+
 func TestPodModeCannotUseLiteralAddress(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	write := func(listen, fields string) error {
@@ -343,6 +365,11 @@ func TestPodCertificateReadiness(t *testing.T) {
 		if err := validateRouteFiles(dir, pair, now); err != nil {
 			t.Fatal("expired but structurally valid route", err)
 		}
+		write("admin-ca.crt", append(append([]byte{}, ca...), []byte("# invalid suffix")...))
+		if validateRouteFiles(dir, pair, now) == nil {
+			t.Fatal("accepted trailing admin CA text")
+		}
+		write("admin-ca.crt", ca)
 		future := *root
 		future.NotBefore = now.Add(time.Hour)
 		future.SerialNumber = big.NewInt(25)

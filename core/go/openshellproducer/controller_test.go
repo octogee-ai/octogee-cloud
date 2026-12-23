@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 
@@ -85,7 +86,9 @@ func TestRestartedMeterToController(t *testing.T) {
 		}
 		batch = append(batch, e)
 	}
-	for range 2 {
+	q := usage.Query{Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, FromMS: at.UnixMilli(), ToMS: at.UnixMilli() + 5000}
+	var first usage.Report
+	for delivery := range 2 {
 		dir := privateDir(t)
 		j, err := Open(dir, "node", "boot")
 		if err != nil {
@@ -105,11 +108,15 @@ func TestRestartedMeterToController(t *testing.T) {
 		if closeErr := j.Close(); err != nil || n != 4 || closeErr != nil {
 			t.Fatal(n, err, closeErr)
 		}
-	}
-	q := usage.Query{Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, FromMS: at.UnixMilli(), ToMS: at.UnixMilli() + 5000}
-	r, err := svc.Report(ctx, q)
-	if err != nil || r.SessionMS != 4000 || r.BuilderMS != 3250 || len(r.Sessions) != 2 || r.Pending != 0 || r.RunningMS != 0 || r.AllocatedMS != 0 {
-		t.Fatal(r, err)
+		r, err := svc.Report(ctx, q)
+		if err != nil || r.SessionMS != 4000 || r.BuilderMS != 3250 || len(r.Sessions) != 2 || r.Pending != 0 || r.RunningMS != 0 || r.AllocatedMS != 0 {
+			t.Fatal(r, err)
+		}
+		if delivery == 0 {
+			first = r
+		} else if !reflect.DeepEqual(first, r) {
+			t.Fatal("replay changed report", first, r)
+		}
 	}
 	q.BuilderID = "other"
 	if r, err := svc.Report(ctx, q); err != nil || r.BuilderMS != 0 || len(r.Sessions) != 0 {

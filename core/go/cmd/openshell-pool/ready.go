@@ -152,6 +152,9 @@ func validateRouteFiles(dir string, pair tls.Certificate, now time.Time) error {
 	}
 	for len(bytes.TrimSpace(bundle)) > 0 {
 		block, rest := pem.Decode(bundle)
+		if block == nil {
+			return errors.New("invalid admin CA bundle")
+		}
 		ca, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
 			return err

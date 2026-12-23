@@ -57,6 +57,14 @@ def stop_database(work):
     if not work.exists():
         return
     db = work / "db"
+    # pg_ctl may have detached the server before its PID is visible.
+    # Without positive evidence leave the directory for inspection.
+    pending = work / "starting-db"
+    deadline = time.monotonic() + 6
+    while pending.exists() and not (db / "postmaster.pid").exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"PostgreSQL startup unresolved in {work}")
+        time.sleep(0.05)
     if (db / "postmaster.pid").exists():
         ctl = ["pg_ctl", "-D", str(db)]
         subprocess.run(ctl + ["-m", "immediate", "-w", "-t", "1", "stop"], timeout=2)
@@ -81,10 +89,12 @@ def settle_creator(work):
                 time.sleep(0.05)
 
 
-def reconcile_docker(owner, work=None):
+def reconcile_docker(owner, work=None, *, pending_container=False):
     # Require a fresh empty listing of both resource kinds after settling.
     unresolved = {kind for kind in ("container", "network")
                   if work is not None and (work / ("creating-" + kind)).exists()}
+    if pending_container:
+        unresolved.add("container")
     settle = time.monotonic() + 3
     deadline = settle + 5
     while True:
@@ -177,8 +187,8 @@ def supervise(cmd):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--remove-smoke":
-        reconcile_docker(str(uuid.UUID(sys.argv[2])))
+    if len(sys.argv) == 4 and sys.argv[1] == "--remove-smoke":
+        reconcile_docker(str(uuid.UUID(sys.argv[2])), pending_container=sys.argv[3] != "settled")
         raise SystemExit(0)
     raise SystemExit(supervise(["bash", "charts/openshell-pool/checks/startup.sh",
                                 "pool:fixture", os.environ["RUNNER_TEMP"] + "/pool.json"]))
