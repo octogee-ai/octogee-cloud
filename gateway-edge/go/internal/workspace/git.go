@@ -1077,6 +1077,20 @@ func describeGitError(err *GitError) string {
 	}
 }
 
+// undoIntegration returns the checkout to its own commit after a merge or
+// rebase that failed, and reports whether files were left in conflict. It also
+// runs when the request is over, so no conflict markers stay behind.
+func undoIntegration(ctx context.Context, runner GitRunner, dir, action string) bool {
+	ctx = context.WithoutCancel(ctx)
+	unmerged, gerr := runner(ctx, dir, []string{"ls-files", "--unmerged", "-z"}, "", DefaultGitTimeout)
+	_, _ = runner(ctx, dir, []string{action, "--abort"}, "", DefaultGitTimeout)
+	return gerr == nil && unmerged != ""
+}
+
+func rejectedAsBehind(err *GitError) bool {
+	return err.Code == ErrGitFailed && (strings.Contains(err.Stderr, "(non-fast-forward)") || strings.Contains(err.Stderr, "(fetch first)"))
+}
+
 func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, opts CommitAndPushOptions) (CommitAndPushResult, *GitError) {
 	if runner == nil {
 		runner = DefaultGitRunner
@@ -1165,7 +1179,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 			PushError:       "cannot push a detached workspace HEAD",
 		}, nil
 	}
-	diverged := false
+	conflicted := false
 	if cp := checkpointBranchFromDir(dir); cp != "" {
 		branch = cp
 		remoteRef := "refs/remotes/origin/" + cp
@@ -1191,12 +1205,15 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 			// Join the two; never replace either side.
 			merge := []string{"-c", "user.name=" + opts.Author.Name, "-c", "user.email=" + opts.Author.Email, "merge", "--no-edit", "--no-overwrite-ignore", "--no-verify", endOfOptions, remoteRef}
 			if _, merr := runner(ctx, dir, merge, "", DefaultGitCommitTimeout); merr != nil {
-				_, _ = runner(ctx, dir, []string{"merge", "--abort"}, "", DefaultGitTimeout)
+				reason := describeGitError(merr)
+				if undoIntegration(ctx, runner, dir, "merge") {
+					reason = checkpointConflictMsg
+				}
 				return CommitAndPushResult{
 					Committed:       committed,
 					Pushed:          false,
 					NothingToCommit: !committed,
-					PushError:       checkpointConflictMsg,
+					PushError:       reason,
 				}, nil
 			}
 		}
@@ -1226,8 +1243,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 				args = append(args, "--no-edit", "--no-overwrite-ignore", "--no-verify")
 			}
 			if _, rerr := runner(ctx, dir, append(args, endOfOptions, remote), "", DefaultGitCommitTimeout); rerr != nil {
-				_, _ = runner(ctx, dir, []string{action, "--abort"}, "", DefaultGitTimeout)
-				diverged = true
+				conflicted = undoIntegration(ctx, runner, dir, action)
 			}
 		}
 	}
@@ -1248,7 +1264,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 	}
 	if pushErr := GitPush(ctx, runner, dir, branch, false, headCommit, opts.Repository); pushErr != nil {
 		reason := describeGitError(pushErr)
-		if diverged {
+		if conflicted && rejectedAsBehind(pushErr) {
 			reason = checkpointConflictMsg
 		}
 		return CommitAndPushResult{

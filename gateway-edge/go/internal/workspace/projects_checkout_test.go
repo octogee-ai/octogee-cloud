@@ -1,10 +1,13 @@
 package workspace
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const githubCheckpointFixtureID = "0123456789abcdef0123456789abcdef"
@@ -178,5 +181,93 @@ func TestProjectSaveKeepsCommitsTheOwnerPushedFromElsewhere(t *testing.T) {
 				t.Fatal("the owner's commit is not in the project's history")
 			}
 		})
+	}
+}
+
+// A save that could not be joined or pushed for another reason than a conflict
+// must say so: the next step is to retry or sign in, not to merge.
+func TestProjectSaveReportsTheRealFailure(t *testing.T) {
+	const checkpointBranch = "octogee-" + githubCheckpointFixtureID
+	id := int64(71)
+	refused := &GitError{Code: ErrGitFailed, Status: 128, Stderr: "fatal: Authentication failed"}
+	for _, tc := range []struct {
+		name, slug, dir, repo, remote, branch string
+		kind                                  CheckoutRepository
+		arrived, fails, want                  string
+		failure                               *GitError
+	}{
+		{"private branch merge times out", "vera", "gh", "github_checkpoint_" + githubCheckpointFixtureID, "github_checkpoint_" + githubCheckpointFixtureID, checkpointBranch,
+			CheckoutRepository{Kind: "project-checkpoint"}, "from-github.md", "merge", "git push timed out", &GitError{Code: ErrTimeout}},
+		{"conflict, then the push is not signed in", "timo", "demo", "demo@71", "demo", "main",
+			CheckoutRepository{Kind: "repository", ID: &id}, "README.md", "push", "git failed (status 128)", refused},
+		{"rebase fails without a conflict", "ruth", "demo", "demo@71", "demo", "main",
+			CheckoutRepository{Kind: "repository", ID: &id}, "from-laptop.md", "rebase", "git failed (status 1)", refused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := pushableCheckout(t, tc.slug)
+			remote := filepath.Join(f.root, "store", tc.slug, tc.remote+".git")
+			f.git(f.root, "init", "-q", "--bare", "-b", tc.branch, remote)
+			f.git(remote, "config", "http.receivepack", "true")
+			work := f.projectCheckout(tc.slug, tc.dir, tc.repo, tc.branch)
+			f.git(work, "push", "-q", remote, tc.branch)
+			other := filepath.Join(f.root, "other")
+			f.git(f.root, "clone", "-q", remote, other)
+			f.write(filepath.Join(other, tc.arrived), "from elsewhere\n")
+			f.git(other, "add", tc.arrived)
+			f.git(other, "-c", "user.name=o", "-c", "user.email=o@example.invalid", "commit", "-qm", "arrived")
+			f.git(other, "push", "-q", "origin", tc.branch)
+			arrived := f.git(other, "rev-parse", "HEAD")
+
+			failed := false
+			runner := func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
+				if !failed && slices.Contains(args, tc.fails) && !slices.Contains(args, "--abort") {
+					failed = true
+					return "", tc.failure
+				}
+				return DefaultGitRunner(ctx, cwd, args, stdin, timeout)
+			}
+			res, gerr := CommitAndPushWorkspace(t.Context(), runner, work, CommitAndPushOptions{Author: CommitAuthor{Name: "a", Email: "a@example.invalid"}, Message: "save", Repository: tc.kind})
+			if gerr != nil || !failed || !res.Committed || res.Pushed || res.PushError != tc.want {
+				t.Fatalf("save: %+v %+v", res, gerr)
+			}
+			if status := f.git(work, "status", "--porcelain=v1"); status != "" {
+				t.Fatalf("checkout left unsettled: %q", status)
+			}
+			if head := f.git(remote, "rev-parse", tc.branch); head != arrived {
+				t.Fatalf("a failed save moved the branch to %s", head)
+			}
+		})
+	}
+}
+
+func TestProjectSaveLeavesNoConflictMarkersWhenTheRequestEnds(t *testing.T) {
+	const branch = "octogee-" + githubCheckpointFixtureID
+	f, _ := pushableCheckout(t, "iris")
+	remote := filepath.Join(f.root, "store", "iris", "github_checkpoint_"+githubCheckpointFixtureID+".git")
+	f.git(f.root, "init", "-q", "--bare", "-b", branch, remote)
+	f.git(remote, "config", "http.receivepack", "true")
+	work := f.projectCheckout("iris", "gh", "github_checkpoint_"+githubCheckpointFixtureID, branch)
+	f.git(work, "push", "-q", remote, branch)
+	other := filepath.Join(f.root, "other")
+	f.git(f.root, "clone", "-q", remote, other)
+	f.write(filepath.Join(other, "README.md"), "from GitHub\n")
+	f.git(other, "-c", "user.name=o", "-c", "user.email=o@example.invalid", "commit", "-qam", "arrived")
+	f.git(other, "push", "-q", "origin", branch)
+
+	request, end := context.WithCancel(t.Context())
+	defer end()
+	runner := func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
+		out, gerr := DefaultGitRunner(ctx, cwd, args, stdin, timeout)
+		if gerr != nil && slices.Contains(args, "merge") {
+			end()
+		}
+		return out, gerr
+	}
+	res, gerr := CommitAndPushWorkspace(request, runner, work, CommitAndPushOptions{Author: CommitAuthor{Name: "a", Email: "a@example.invalid"}, Message: "save", Repository: CheckoutRepository{Kind: "project-checkpoint"}})
+	if gerr != nil || request.Err() == nil || res.Pushed || res.PushError != checkpointConflictMsg {
+		t.Fatalf("save: %+v %+v", res, gerr)
+	}
+	if got := f.git(work, "show", "HEAD:README.md") + "|" + f.git(work, "status", "--porcelain=v1"); got != "gh edited|" {
+		t.Fatalf("the ended save left the checkout unsettled: %q", got)
 	}
 }
