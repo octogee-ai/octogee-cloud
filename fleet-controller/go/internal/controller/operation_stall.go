@@ -273,6 +273,64 @@ func (d *deploymentReconciler) failedClosings(ctx context.Context) ([]adminapi.S
 	return samples, nil
 }
 
+// heldSharedDrains reports the last failed automatic move of each user still on
+// a draining Shared gateway. The placement pass skips those users, and the
+// gateway cannot retire until an operator moves them.
+func (d *deploymentReconciler) heldSharedDrains(ctx context.Context, active []platformstate.OperationRecord) ([]adminapi.StalledOperationSample, error) {
+	roots, err := d.store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{GatewayClass: "shared"})
+	if err != nil {
+		return nil, err
+	}
+	roots = slices.DeleteFunc(roots, func(root platformstate.GatewayRoot) bool { return root.DesiredStatus != "draining" })
+	if len(roots) == 0 {
+		return nil, nil
+	}
+	scaler, err := d.store.ControllerState.GetSharedPoolScaler(ctx)
+	if err != nil {
+		return nil, err
+	}
+	paired := map[string]string{}
+	if scaler != nil {
+		for _, pair := range scaler.Replacements {
+			paired[textField(pair, "sourceGatewayId")] = textField(pair, "targetGatewayId")
+		}
+	}
+	moving := map[string]bool{}
+	for _, op := range active {
+		if op.Kind == "migrate-user" {
+			moving[value(op.InputUID)] = true
+		}
+	}
+	var samples []adminapi.StalledOperationSample
+	for _, root := range roots {
+		target := paired[root.GatewayID]
+		rows, err := d.store.Gateways.ListAssignments(ctx, root.GatewayID, 0)
+		if err != nil {
+			return samples, err
+		}
+		for _, a := range rows {
+			if moving[a.UID] {
+				continue
+			}
+			ops, err := d.store.Journal.ListOperationsForUID(ctx, a.UID, "migrate-user", []string{"failed", "rolled-back", "cancelled"})
+			if err != nil {
+				return samples, err
+			}
+			var last *platformstate.OperationRecord
+			for i, op := range ops {
+				if value(op.Origin) == "automatic" && op.Input["source"] == "continuous-placement-policy" && op.Input["fromGatewayId"] == root.GatewayID &&
+					(target == "" || op.Input["toGatewayId"] == target) && op.CreatedAt >= a.CreatedAt && (last == nil || op.CreatedAt > last.CreatedAt) {
+					last = &ops[i]
+				}
+			}
+			if last != nil {
+				samples = append(samples, adminapi.StalledOperationSample{OperationID: last.ID, Kind: last.Kind, Reason: "shared-drain-held", State: "parked"})
+			}
+		}
+	}
+	return samples, nil
+}
+
 func queuedBehind(op platformstate.OperationRecord, active []platformstate.OperationRecord) []string {
 	keys := resources(op)
 	unstartedParked := parkedUnstartedSharedMove(op)
@@ -372,11 +430,19 @@ func (d *deploymentReconciler) observeStalls(ctx context.Context, metrics *admin
 		sample.QueuedOperations = len(queuedBehind(op, active))
 		samples = append(samples, sample)
 	}
-	failed, e := d.failedClosings(ctx)
-	if e != nil {
+	// A scan that could not finish keeps its last complete result, so a read
+	// error does not end an alert.
+	if failed, e := d.failedClosings(ctx); e != nil {
 		errs = append(errs, e)
+	} else {
+		d.failedClosingSamples = failed
 	}
-	metrics.RecordStalledOperations(append(samples, failed...))
+	if held, e := d.heldSharedDrains(ctx, active); e != nil {
+		errs = append(errs, e)
+	} else {
+		d.heldDrainSamples = held
+	}
+	metrics.RecordStalledOperations(slices.Concat(samples, d.failedClosingSamples, d.heldDrainSamples))
 	return errors.Join(errs...)
 }
 
