@@ -300,3 +300,35 @@ class Receipts(unittest.TestCase):
         api.pulls = [PR]
         with self.assertRaises(RuntimeError):
             reconcile(unavailable, "Recheck " + HEAD)
+
+    def test_outage_during_first_wait_keeps_the_check_pending(self):
+        for prefix in ("pulls?", "pulls/7/reviews"):
+            with self.subTest(prefix=prefix):
+                api = GitHub()
+                reconcile(api)
+
+                def unavailable(path, *args):
+                    if path.startswith(prefix):
+                        raise OSError("GitHub unavailable")
+                    return api(path, *args)
+
+                with self.assertRaises((RuntimeError, OSError)):
+                    reconcile(unavailable, "Recheck " + HEAD)
+                reconcile(api)
+                self.assertEqual(api.checks[0]["status"], "in_progress")
+                self.assertEqual(len(api.writes), 1)
+
+    def test_first_sweep_limits_history_and_still_discovers_all_ready_heads(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+
+        def bounded(path, *args):
+            if (
+                path.startswith("actions/workflows/cuttlecouncil-events")
+                and "created=" not in path
+            ):
+                raise RuntimeError("unbounded history")
+            return api(path, *args)
+
+        reconcile(bounded)
+        self.assertEqual(api.checks[0]["conclusion"], "success")

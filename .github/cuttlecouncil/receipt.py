@@ -1,5 +1,6 @@
 """Project submitted CuttleCouncil reviews onto GitHub's per-commit checks."""
 
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
@@ -74,9 +75,14 @@ def reconcile(api, title=None):
             last = api(
                 "actions/workflows/cuttlecouncil.yml/runs?event=schedule&status=success&per_page=1"
             )[0]["workflow_runs"]
-            window = (
-                "created=%3E%3D" + quote(last[0]["created_at"]) + "&" if last else ""
+            since = (
+                last[0]["created_at"]
+                if last
+                else (datetime.now(timezone.utc) - timedelta(hours=6)).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )
             )
+            window = "created=%3E%3D" + quote(since) + "&"
             for page in api(
                 f"actions/workflows/cuttlecouncil-events.yml/runs?{window}per_page=100"
             ):
@@ -106,7 +112,7 @@ def reconcile(api, title=None):
         raise
 
     failures = []
-    for sha, prs in groups.items():
+    for sha, prs in sorted(groups.items(), key=lambda item: not item[1]):
         try:
             update_check(api, sha, prs)
         except API_ERRORS as exc:
@@ -215,7 +221,8 @@ def invalidate(api, checks, reason, conclusion="failure"):
     active = [
         c
         for c in checks
-        if c["status"] != "completed" or c.get("conclusion") == "success"
+        if (conclusion == "cancelled" and c["status"] != "completed")
+        or c.get("conclusion") == "success"
     ]
     update_all(
         api,
