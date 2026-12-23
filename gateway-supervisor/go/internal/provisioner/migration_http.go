@@ -958,18 +958,15 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 			return
 		}
 	} else {
+		chat.resumed(env.MigrationID)
 		if _, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, env.Slug); !errors.Is(err, os.ErrNotExist) {
 			if err != nil || m.finalCandidate == nil || m.resumeDetached(r.Context(), transferScope{env.MigrationID, env.Slug, "final"}, m.finalCandidate.ops) != nil {
 				busyImport(w)
 				return
 			}
-			chat.resumed(env.MigrationID)
-		} else {
-			chat.resumed(env.MigrationID)
-			if err := m.setUserChannels(r.Context(), env.Slug, true, nil); err != nil {
-				writeJSON(w, 500, map[string]string{"error": "channel resume failed"})
-				return
-			}
+		} else if err := m.setUserChannels(r.Context(), env.Slug, true, nil); err != nil {
+			writeJSON(w, 500, map[string]string{"error": "channel resume failed"})
+			return
 		}
 	}
 	if _, err := m.voiceTransition(r.Context(), env.Slug, env.MigrationID, "resume"); err != nil {

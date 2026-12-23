@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -182,7 +183,12 @@ func (s *chatSource) drain(migration, slug string) {
 	s.request("quiesce", migration, slug, http.StatusOK)
 }
 
-func (s *chatSource) check() { s.state.checkDrainedChat(s.t.Context(), time.Second) }
+func (s *chatSource) check() {
+	s.t.Helper()
+	if err := s.state.checkDrainedChat(s.t.Context(), time.Second); err != nil {
+		s.t.Error(err)
+	}
+}
 
 func (s *chatSource) restartOpenClaw() {
 	s.rpc.chat.restart()
@@ -292,6 +298,15 @@ func TestDrainedUsersChatComesBack(t *testing.T) {
 			s.wantOn(tc.on...)
 		})
 	}
+	t.Run("a resume after the final copy that gives up while accounts connect leaves them on", func(t *testing.T) {
+		s := newChatSource(t)
+		s.drain("mig-a", "chris")
+		s.write(".octogee-migration-activation/chris/activation.json", `{"sourceWorkspaceIdentities":{"migrationId":"mig-a","uid":"u-chris","gatewayId":"gw-a","podUid":"pod","epoch":1}}`)
+		s.request("resume", "mig-a", "chris", http.StatusConflict)
+		s.restartOpenClaw()
+		s.check()
+		s.wantOn(chatAccounts...)
+	})
 	t.Run("a cancelled move keeps chat on when the provisioner restarts", func(t *testing.T) {
 		s := newChatSource(t)
 		s.drain("mig-a", "chris")
@@ -319,6 +334,16 @@ func TestDrainedUsersChatComesBack(t *testing.T) {
 		s.check()
 		s.wantOn("dana-coach")
 		s.request("resume", "mig-b", "chris", http.StatusOK)
+		s.check()
+		s.wantOn(chatAccounts...)
+	})
+	t.Run("a user who serves again after a resume of another move comes back", func(t *testing.T) {
+		s := newChatSource(t)
+		s.drain("mig-b", "chris")
+		s.request("resume", "mig-a", "chris", http.StatusOK)
+		s.check()
+		s.wantOn("dana-coach")
+		s.assignment.Store("serving")
 		s.check()
 		s.wantOn(chatAccounts...)
 	})
@@ -371,6 +396,40 @@ func TestDrainedUsersDoNotHoldUpOthers(t *testing.T) {
 			})
 		}
 	}
+	t.Run("an account that never stops is not asked in every round", func(t *testing.T) {
+		s := newChatSource(t)
+		s.drain("mig-a", "chris")
+		s.restartOpenClaw()
+		s.rpc.chat.stuck = "chris-coach"
+		for range 50 {
+			s.check()
+		}
+		stops := 0
+		for _, call := range s.rpc.recorded() {
+			if call == "stop mattermost:chris-coach" {
+				stops++
+			}
+		}
+		if stops > 25 {
+			t.Fatalf("%d stops in 50 rounds", stops)
+		}
+	})
+	t.Run("the pause after errors grows to 30 seconds and ends with a success", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h, failed := &chatHold{}, errors.New("failed")
+			for _, want := range []time.Duration{0, 2, 4, 8, 16, 30, 30} {
+				h.settled(failed)
+				if got := time.Until(h.retryAt); got != want*time.Second {
+					t.Fatalf("pause %v, want %v", got, want*time.Second)
+				}
+			}
+			h.settled(nil)
+			h.settled(failed)
+			if got := time.Until(h.retryAt); got != 0 {
+				t.Fatalf("pause %v after a success", got)
+			}
+		})
+	})
 	t.Run("a hanging user delays neither another user nor another user's config change", func(t *testing.T) {
 		s := newChatSource(t)
 		s.drain("mig-a", "chris")
@@ -380,7 +439,7 @@ func TestDrainedUsersDoNotHoldUpOthers(t *testing.T) {
 		s.rpc.chat.stuck, s.rpc.chat.hangs = "chris-coach", true
 		done := make(chan struct{})
 		ctx, cancel := context.WithCancel(t.Context())
-		go func() { defer close(done); s.state.checkDrainedChat(ctx, time.Minute) }()
+		go func() { defer close(done); _ = s.state.checkDrainedChat(ctx, time.Minute) }()
 		deadline := time.Now().Add(10 * time.Second)
 		for !slices.Equal(s.rpc.chat.on(), []string{"chris-coach"}) {
 			if time.Now().After(deadline) {

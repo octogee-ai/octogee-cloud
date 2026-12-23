@@ -220,6 +220,7 @@ type deliveryRPC struct {
 	started      int
 	delayRestart bool
 	stopBlocked  bool
+	connecting   bool
 	stops        int
 	tide         bool
 	GatewayRPCClient
@@ -295,14 +296,16 @@ func (r *deliveryRPC) ConfigPatch(_ context.Context, patch any, base string, pat
 func (r *deliveryRPC) SecretsReload(context.Context) (SecretsReloadResult, error) {
 	return SecretsReloadResult{OK: true}, nil
 }
+func (r *deliveryRPC) ChannelsStatusConnectionGeneration() int64 { return 1 }
+
 func (r *deliveryRPC) ChannelsStatus(context.Context) (any, error) {
 	start := r.started
 	if r.delayRestart {
 		start = 0
 	}
-	channels := []any{map[string]any{"lastStartAt": float64(start), "accountId": "alice-coach", "running": r.ready, "connected": r.ready}}
+	channels := []any{map[string]any{"lastStartAt": float64(start), "accountId": "alice-coach", "running": r.ready, "connected": r.ready && !r.connecting}}
 	if r.tide {
-		channels = append(channels, map[string]any{"lastStartAt": float64(start), "accountId": "alice-proj-tide", "running": r.ready, "connected": r.ready})
+		channels = append(channels, map[string]any{"lastStartAt": float64(start), "accountId": "alice-proj-tide", "running": r.ready, "connected": r.ready && !r.connecting})
 	}
 	return map[string]any{"channelAccounts": map[string]any{"mattermost": channels}}, nil
 }

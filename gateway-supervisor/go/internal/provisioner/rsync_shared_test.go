@@ -773,6 +773,18 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	}
 
 	// Retire the preceding source receipt before simulating the new assignment.
+	from.Log = func(string) {}
+	from.Lifecycle.CustomersDir = filepath.Join(src, "customers")
+	check(WriteMountedMarker(from.Lifecycle.CustomersDir, scope.slug))
+	check(from.drainUserChat(ctx, scope.slug, scope.migration))
+	sourceRPC.connecting = true
+	call(from, "resume", resume, 409)
+	stops := sourceRPC.stops
+	check(from.checkDrainedChat(ctx, time.Second))
+	if sourceRPC.started == 0 || sourceRPC.stops != stops {
+		t.Fatal("a resume waiting for its accounts to connect was undone")
+	}
+	sourceRPC.connecting = false
 	call(from, "resume", resume, 200)
 	if len(from.verifiedExports) != 0 {
 		t.Fatal("resumed owner retained export proof")

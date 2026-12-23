@@ -22,6 +22,8 @@ type chatHold struct {
 	migration  string
 	connection int64
 	checkedAt  time.Time
+	retryAt    time.Time
+	backoff    time.Duration
 }
 
 func (h *chatHold) lock(ctx context.Context) error {
@@ -50,7 +52,17 @@ func (h *chatHold) unlock() { <-h.busy }
 
 func (h *chatHold) drain(migration string) {
 	h.migration, h.connection, h.checkedAt = migration, 0, time.Time{}
+	h.retryAt, h.backoff = time.Time{}, 0
 	h.drained.Store(true)
+}
+
+func (h *chatHold) settled(err error) {
+	if err == nil {
+		h.retryAt, h.backoff = time.Time{}, 0
+		return
+	}
+	h.retryAt = time.Now().Add(h.backoff)
+	h.backoff = min(max(2*h.backoff, drainedChatInterval), drainedChatRecheck)
 }
 
 func (h *chatHold) resumed(migration string) {
@@ -74,24 +86,29 @@ func (m *MigrationHTTPState) chatHold(slug string) *chatHold {
 }
 
 func (m *MigrationHTTPState) runDrainedChat(ctx context.Context) {
+	failing := false
 	for sleepCtx(ctx, drainedChatInterval) == nil {
-		m.checkDrainedChat(ctx, drainedChatLimit)
+		err := m.checkDrainedChat(ctx, drainedChatLimit)
+		if err != nil && !failing {
+			m.Log(fmt.Sprintf("[fleet] cannot read the chat status for drained users: %v", err))
+		}
+		failing = err != nil
 	}
 }
 
-func (m *MigrationHTTPState) checkDrainedChat(ctx context.Context, limit time.Duration) {
+func (m *MigrationHTTPState) checkDrainedChat(ctx context.Context, limit time.Duration) error {
 	m.chatMu.Lock()
 	holds := maps.Clone(m.chatHolds)
 	m.chatMu.Unlock()
 	maps.DeleteFunc(holds, func(_ string, h *chatHold) bool { return !h.drained.Load() })
 	if len(holds) == 0 {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	status, err := m.RPC.ChannelsStatus(ctx)
 	if err != nil {
-		return
+		return err
 	}
 	connection := m.RPC.ChannelsStatusConnectionGeneration()
 	var wg sync.WaitGroup
@@ -101,12 +118,18 @@ func (m *MigrationHTTPState) checkDrainedChat(ctx context.Context, limit time.Du
 				return
 			}
 			defer h.unlock()
-			if err := m.settleDrainedChat(ctx, slug, h, connection, len(runningAccounts(status, slug))); err != nil {
+			if time.Now().Before(h.retryAt) {
+				return
+			}
+			err := m.settleDrainedChat(ctx, slug, h, connection, len(runningAccounts(status, slug)))
+			h.settled(err)
+			if err != nil {
 				m.Log(fmt.Sprintf("[fleet] cannot settle chat of drained user %s: %v", slug, err))
 			}
 		})
 	}
 	wg.Wait()
+	return nil
 }
 
 func (m *MigrationHTTPState) settleDrainedChat(ctx context.Context, slug string, h *chatHold, connection int64, running int) error {
