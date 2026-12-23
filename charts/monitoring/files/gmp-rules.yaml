@@ -164,7 +164,15 @@ spec:
             severity: critical
           annotations:
             summary: "Fleet operation {{ $labels.operation_id }} ({{ $labels.kind }}) is parked and needs an operator"
-            description: "Inspect the operations journal and glm_operation_stalled reason. Pending or running claims can remain locked, keeping conflicting work queued. For controller-incompatible claims, complete recovery with the compatible controller. For a resumable entry listed by `fleet op parked`, check its stall evidence and fix the cause before using `fleet op resume <operation-id> --reason=<text> --apply`."
+            description: "Inspect the operations journal and glm_operation_stalled reason. Pending or running claims can remain locked, keeping conflicting work queued. For controller-incompatible claims, complete recovery with the compatible controller. For a resumable entry listed by `fleet op parked`, check its stall evidence and fix the cause before using `fleet op resume <operation-id> --reason=<text> --apply`. With the reason shared-drain-held, the move ended as failed and its user is still on a draining Shared gateway, which cannot retire: fix the cause, then retry a rolled back move with POST /api/admin/operations/<operation-id>/retry-shared-rebuild or move the user. A user whose account is not active has the state account-inactive and does not page, because every move refuses them: retry once the account is active, or schedule its deletion, which takes them off the gateway."
+        - alert: AccountClosingOverdue
+          expr: max by (namespace, operation_id, kind) (glm_operation_stalled{namespace=~"__ENVIRONMENT_NAMESPACES__",state="overdue"}) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Account closing {{ $labels.operation_id }} ({{ $labels.kind }}) failed or has not finished in time"
+            description: "A suspend-user operation is over an hour old, so the owner's computer may still run and cost money, or an erase-user operation is over an hour past its deadline, so the owner's data still exists. It keeps retrying and never parks. With the reason account-closing-failed on glm_operation_stalled, the operation ended as failed and nothing retries it. Read its last error in the operations journal and check the owner's gateway, its computer and its retire-gateway operation."
         - alert: GlmControllerReconcileStalled
           # Only the elected controller reconciles. A standby can report zero indefinitely.
           # Allow ten missed 30s sweeps and a further two minutes for leader handoff.

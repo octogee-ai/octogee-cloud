@@ -4,14 +4,19 @@ import (
 	"context"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 )
 
-func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
+func removalStore(t *testing.T) *platformstate.Store {
+	t.Helper()
 	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
 	}
@@ -26,20 +31,33 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 	must(err)
 	pool, err := platformstate.NewPool(ctx, settings, "go-project-removal-move-test")
 	must(err)
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 	schema := randomPlatformID("removal_move_test_")
-	defer func() {
+	t.Cleanup(func() {
 		if _, err := pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {
 			t.Error(err)
 		}
-	}()
+	})
 	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "go-ci-target"})
 	must(err)
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	encryptor, err := secretstore.NewRootKeyEncryptor("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+	must(err)
+	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema, Encryptor: encryptor})
 	must(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u1", CreatedAt: 1}))
 	must(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", Persona: map[string]any{"name": "Fixture"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
 	must(db.Workspaces.Put(ctx, map[string]any{"slug": "alice", "id": "ws1", "ownerUid": "u1", "ownerActive": true, "giteaOrgName": "alice"}))
 	must(db.Workspaces.PutProject(ctx, map[string]any{"workspaceSlug": "alice", "projectSlug": "app", "ownerUid": "u1", "ownerActive": true, "giteaRepoName": "app", "visibility": "private", "provisioningState": "active", "agent": map[string]any{"enabled": true}}))
+	return db
+}
+
+func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
+	ctx, db := t.Context(), removalStore(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	agent := "octogee-alice-proj-app-coach"
 	gateway, epoch := "shared-a", 0
 	must(db.AgentStores.Put(ctx, "u1", platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &gateway, AssignmentEpoch: &epoch, StoreID: "fedcba98-1234-1234-1234-123456789012", Schema: "agent_alice_app", RecordedAt: 100}))
@@ -139,5 +157,221 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 	must(err)
 	if p != nil || stored() || !removed {
 		t.Fatalf("removal after the move left project %+v store %t repo removed %t", p, stored(), removed)
+	}
+}
+
+func TestPostgresProjectChangesRefusedWhileAMoveHoldsTheOwner(t *testing.T) {
+	ctx, db := t.Context(), removalStore(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	hold := func() {
+		must(db.Users.SetFence(ctx, "u1", "migration", map[string]any{"operationId": "parked-move", "state": "preparing", "startedAt": 100}, "absent"))
+	}
+	release := func() { must(db.Users.SetFence(ctx, "u1", "migration", platformstate.Clear, nil)) }
+	var calls []string
+	removed := false
+	transport := rtFunc(func(r *http.Request) (*http.Response, error) {
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		if r.Method == "DELETE" {
+			removed = true
+			hold()
+			return projectResponse(204, ""), nil
+		}
+		if removed {
+			return projectResponse(404, ""), nil
+		}
+		return projectResponse(200, `{"name":"app","id":8,"owner":{"login":"alice"},"full_name":"alice/app"}`), nil
+	})
+	git, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{APIBaseURL: "https://gitea.test/api/v1", HTTPClient: &http.Client{Transport: transport}, Token: func() string { return "fixture" }})
+	must(err)
+	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, GitHost: git})
+	call := func(method, path, body string, status int, code string) {
+		t.Helper()
+		if r := productCall(h, method, "/workspaces/alice/projects"+path, body); r.Code != status || !strings.Contains(r.Body.String(), code) {
+			t.Fatalf("%s %s returned %d %s; want %d %s", method, path, r.Code, r.Body, status, code)
+		}
+	}
+	const agent = "octogee-alice-proj-app-coach"
+	const added = `{"projectSlug":"new","ownerUid":"u1"}`
+
+	pid := "app"
+	must(db.Secrets.Put(ctx, "u1", platformstate.UserSecret{SecretID: platformstate.ProjectAgentSecretPrefix + pid, Kind: "project-agent-mattermost", ProjectID: &pid, PersonalToken: "fixture"}))
+	hold()
+	call("DELETE", "/app", "", 409, "owner_moving")
+	call("POST", "/app/archive", "", 409, "owner_moving")
+	call("POST", "/app/restore", "", 409, "owner_moving")
+	call("PATCH", "/app", `{"commercialLifecycleStatus":"archived"}`, 409, "owner_moving")
+	call("PATCH", "/app", `{"agent":{"status":"error"}}`, 409, "owner_moving")
+	call("PATCH", "/app", `{"ownerUid":"u2"}`, 409, "owner_moving")
+	call("PATCH", "/app", `{"recipe":"static","agent":{"status":"ready","voice":"Cora"}}`, 200, "Cora")
+	call("POST", "/app/agent/sync", `{"actorUid":"u1","provision":true}`, 409, "owner_moving")
+	call("POST", "", added, 409, "owner_moving")
+	rows, err := db.Workspaces.ListProjects(ctx, "alice")
+	must(err)
+	u, err := db.Users.Get(ctx, "u1")
+	must(err)
+	if len(rows) != 1 || rows[0].PendingDeletion != nil && *rows[0].PendingDeletion || slices.Contains(u.Agents.AgentIDs, agent) || len(calls) != 0 {
+		t.Fatalf("refused changes left projects %+v agents %v calls %v", rows, u.Agents.AgentIDs, calls)
+	}
+
+	must(db.Users.AddAgents(ctx, "u1", []string{agent}))
+	call("POST", "/app/agent/sync", `{"actorUid":"u1","name":"Rex","provision":true}`, 409, "owner_moving")
+	if p, err := db.Workspaces.GetProject(ctx, "alice", "app"); err != nil || p.Agent["status"] != "ready" || p.Agent["identity"] != nil {
+		t.Fatalf("refused setup of a registered agent left %+v, %v", p.Agent, err)
+	}
+	must(db.Workspaces.PutProject(ctx, map[string]any{"workspaceSlug": "alice", "projectSlug": "fresh", "ownerUid": "u1", "agent": map[string]any{"status": "provisioning"}}))
+	call("POST", "/fresh/agent/sync", `{"actorUid":"u1","provision":true}`, 409, "owner_moving")
+	if p, err := db.Workspaces.GetProject(ctx, "alice", "fresh"); err != nil || p.Agent["status"] != "error" {
+		t.Fatalf("refused first setup left %+v, %v; a user can only repeat a failed setup", p.Agent, err)
+	}
+
+	release()
+	call("POST", "", added, 201, `"new"`)
+	call("DELETE", "/app", "", 409, "owner_moving")
+	if p, err := db.Workspaces.GetProject(ctx, "alice", "app"); err != nil || p == nil {
+		t.Fatalf("move that began mid-removal lost the project: %v", err)
+	}
+	release()
+	call("DELETE", "/app", "", 204, "")
+}
+
+func TestPostgresAgentSetupThatAMoveOvertakesKeepsTheRoster(t *testing.T) {
+	for _, tc := range []struct {
+		name, start string
+		token       string
+		chat        int
+		status      int
+		code, agent string
+	}{
+		{"chat fails for a running agent", "/api/v4/bots", "fixture-old", 500, 502, "project_agent_failed", "provisioning"},
+		{"chat fails for a new agent", "/api/v4/bots", "", 500, 502, "project_agent_failed", "error"},
+		{"token is issued", "/api/v4/users/abcdefghijklmnopqrstuvwxyz/tokens", "", 200, 409, "owner_moving", "error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, db := t.Context(), removalStore(t)
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			ws, err := db.Workspaces.Get(ctx, "alice")
+			must(err)
+			must(db.Workspaces.Patch(ctx, "alice", map[string]any{"mattermostTeamId": "team"}, ws.Revision))
+			pid, channel := "app", "channel"
+			must(db.Workspaces.PutChannel(ctx, platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice", ProjectSlug: &pid}, map[string]any{"channelId": "general", "kind": "general", "mattermostChannelId": channel, "createdAt": 1}))
+			secretID := platformstate.ProjectAgentSecretPrefix + pid
+			if tc.token != "" {
+				must(db.Secrets.Put(ctx, "u1", platformstate.UserSecret{SecretID: secretID, Kind: "project-agent-mattermost", ProjectID: &pid, PersonalToken: tc.token}))
+			}
+			chat := hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: "https://chat.test", HTTPClient: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				status := 200
+				if r.URL.Path == tc.start {
+					must(db.Users.SetFence(ctx, "u1", "migration", map[string]any{"operationId": "move", "state": "preparing", "startedAt": 100}, "absent"))
+					status = tc.chat
+				} else if tc.chat != 200 {
+					status = tc.chat
+				}
+				return projectResponse(status, `{"user_id":"abcdefghijklmnopqrstuvwxyz","token":"fixture"}`), nil
+			})}})
+			h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, ChatHost: chat})
+			if r := productCall(h, "POST", "/workspaces/alice/projects/app/agent/sync", `{"actorUid":"u1","provision":true}`); r.Code != tc.status || !strings.Contains(r.Body.String(), tc.code) {
+				t.Fatalf("setup returned %d %s", r.Code, r.Body)
+			}
+			p, err := db.Workspaces.GetProject(ctx, "alice", "app")
+			must(err)
+			secret, err := db.Secrets.Get(ctx, "u1", secretID)
+			must(err)
+			if p.Agent["status"] != tc.agent || (secret != nil) != (tc.token != "") {
+				t.Fatalf("setup during the move left agent %v and a token %t", p.Agent, secret != nil)
+			}
+		})
+	}
+}
+
+func TestPostgresProjectChangesReportABusyOwner(t *testing.T) {
+	ctx, db := t.Context(), removalStore(t)
+	git, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{APIBaseURL: "https://gitea.test/api/v1", HTTPClient: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+		return projectResponse(200, `{"name":"app","id":8,"owner":{"login":"alice"},"full_name":"alice/app"}`), nil
+	})}, Token: func() string { return "fixture" }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, GitHost: git})
+	blocker, err := db.Pool().Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blocker.Rollback(ctx) }()
+	if _, err := blocker.Exec(ctx, "SELECT 1 FROM "+db.Schema()+".users FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+	var waiting sync.WaitGroup
+	for _, c := range []struct{ method, path, body string }{
+		{"POST", "", `{"projectSlug":"new","ownerUid":"u1"}`},
+		{"DELETE", "/app", ""},
+		{"POST", "/app/archive", ""},
+		{"POST", "/app/agent/sync", `{"actorUid":"u1","provision":true}`},
+	} {
+		waiting.Go(func() {
+			r := productCall(h, c.method, "/workspaces/alice/projects"+c.path, c.body)
+			if r.Code != 503 || !strings.Contains(r.Body.String(), "store_busy") || r.Header().Get("Retry-After") != "5" {
+				t.Errorf("%s %s behind a lock returned %d %s", c.method, c.path, r.Code, r.Body)
+			}
+		})
+	}
+	waiting.Wait()
+}
+
+func TestPostgresMoveWaitsForARemovalThatStarted(t *testing.T) {
+	ctx, db := t.Context(), removalStore(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	project := func() *platformstate.WorkspaceProject {
+		t.Helper()
+		p, err := db.Workspaces.GetProject(ctx, "alice", "app")
+		must(err)
+		return p
+	}
+	waitFor := func(waiting int, done chan error) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			var n int
+			must(db.Pool().QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%'||$1||'%'", db.Schema()).Scan(&n))
+			if n >= waiting || len(done) > 0 {
+				return
+			}
+		}
+		t.Fatal("transaction neither finished nor waited")
+	}
+	blocker, err := db.Pool().Begin(ctx)
+	must(err)
+	defer func() { _ = blocker.Rollback(ctx) }()
+	_, err = blocker.Exec(ctx, "SELECT 1 FROM "+db.Schema()+".workspace_projects FOR UPDATE")
+	must(err)
+
+	p, removal, move := project(), make(chan error, 1), make(chan error, 1)
+	go func() { removal <- (&FullPlatformStateAdapter{Store: db}).PrepareRemoval(ctx, p, nil) }()
+	waitFor(1, removal)
+	go func() {
+		move <- db.Users.SetFence(ctx, "u1", "migration", map[string]any{"operationId": "move", "state": "preparing", "startedAt": 100}, "absent")
+	}()
+	waitFor(2, move)
+	if len(move) > 0 {
+		t.Fatal("move held the owner while a removal was changing the project")
+	}
+	must(blocker.Rollback(ctx))
+	must(<-removal)
+	must(<-move)
+	if pending := project().PendingDeletion; pending == nil || !*pending {
+		t.Fatal("removal that started before the move was lost")
 	}
 }

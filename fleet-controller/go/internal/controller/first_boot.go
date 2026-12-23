@@ -432,6 +432,10 @@ func (d *deploymentReconciler) createFirstVM(ctx context.Context, root platforms
 	return vm, disks, nil
 }
 
+func vmState(vm compute.VmDescription, started, now int64) map[string]any {
+	return map[string]any{"instanceName": vm.Name, "zone": vm.Zone, "instanceId": vm.ID, "internalIp": vm.InternalIP, "status": vm.Status, "startedAt": started, "provisioningModel": vm.ProvisioningModel, "updatedAt": now, "stopReason": nil}
+}
+
 func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) error {
 	if d.vm == nil || d.beforeWrite == nil || d.chartFP == "" || d.chartFP == "unknown" {
 		return errors.New("VM provisioning unavailable")
@@ -530,7 +534,7 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 			if err != nil {
 				return errors.New("VM start time unavailable")
 			}
-			state := map[string]any{"instanceName": vm.Name, "zone": vm.Zone, "instanceId": vm.ID, "internalIp": vm.InternalIP, "status": vm.Status, "startedAt": started.UnixMilli(), "provisioningModel": vm.ProvisioningModel, "updatedAt": d.now().UnixMilli(), "stopReason": nil}
+			state := vmState(*vm, started.UnixMilli(), d.now().UnixMilli())
 			anchored := map[string]any{}
 			if owner.Home.HomeArchive == nil || owner.Home.Computer != nil {
 				maps.Copy(anchored, owner.Home.HomeDisk)
