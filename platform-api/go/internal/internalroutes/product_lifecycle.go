@@ -168,6 +168,15 @@ func (d PlatformStateAPIDeps) syncAgent(w http.ResponseWriter, r *http.Request, 
 		updated = true
 	}
 	ctx := r.Context()
+	provision := b["provision"] == true || (!updated && b["deliver"] != true)
+	if provision {
+		if err := d.refuseAgentSetup(ctx, p); writeOwnerBusy(w, err) {
+			return false
+		} else if err != nil {
+			server.WriteError(w, 503, "store_unavailable")
+			return false
+		}
+	}
 	if updated {
 		if identityUpdated || hadIdentity {
 			if _, ok := identity["emoji"].(string); !ok {
@@ -183,7 +192,9 @@ func (d PlatformStateAPIDeps) syncAgent(w http.ResponseWriter, r *http.Request, 
 			}
 			agent["identity"] = identity
 		}
-		if err := d.updateAgent(ctx, p, agent); err != nil {
+		if err := d.updateAgent(ctx, p, agent); writeOwnerBusy(w, err) {
+			return false
+		} else if err != nil {
 			server.WriteError(w, 409, "project_patch_conflict")
 			return false
 		}
@@ -206,9 +217,10 @@ func (d PlatformStateAPIDeps) syncAgent(w http.ResponseWriter, r *http.Request, 
 			}
 		}
 	}
-	provision := b["provision"] == true || (!updated && b["deliver"] != true)
 	if provision {
-		if err := d.ProvisionProjectAgent(ctx, p.OwnerUID, p.WorkspaceSlug, p.ProjectSlug); err != nil {
+		if err := d.ProvisionProjectAgent(ctx, p.OwnerUID, p.WorkspaceSlug, p.ProjectSlug); writeOwnerBusy(w, err) {
+			return false
+		} else if err != nil {
 			server.WriteError(w, 502, "project_agent_failed")
 			return false
 		}
@@ -220,10 +232,28 @@ func (d PlatformStateAPIDeps) syncAgent(w http.ResponseWriter, r *http.Request, 
 
 var errProjectAgent = errors.New("project agent not available")
 
+func (d PlatformStateAPIDeps) failAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject, agent map[string]any) {
+	agent["status"], agent["lastError"] = "error", "project_agent_failed"
+	_ = d.updateAgent(ctx, p, agent)
+}
+
+// refuseAgentSetup returns an error while a move holds the owner. It records a
+// refused first setup as failed, because products offer to repeat only those.
+func (d PlatformStateAPIDeps) refuseAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject) error {
+	err := d.Store.RefuseWhileMoving(ctx, p.OwnerUID)
+	if agent := agentObject(p.Agent); err != nil && agent["status"] == "provisioning" && agent["activationId"] == nil {
+		d.failAgentSetup(ctx, p, agent)
+	}
+	return err
+}
+
 func (d PlatformStateAPIDeps) ProvisionProjectAgent(ctx context.Context, uid, slug, pid string) error {
 	p, err := d.Store.GetWorkspaceProject(ctx, slug, pid)
 	if err != nil || p == nil || p.OwnerUID != uid || p.CommercialLifecycleStatus != nil && *p.CommercialLifecycleStatus == "archived" {
 		return errProjectAgent
+	}
+	if err := d.refuseAgentSetup(ctx, p); err != nil {
+		return err
 	}
 	agent := agentObject(p.Agent)
 	agent["status"], agent["lastError"], agent["activationId"] = "provisioning", nil, nil
@@ -236,8 +266,7 @@ func (d PlatformStateAPIDeps) ProvisionProjectAgent(ctx context.Context, uid, sl
 	}
 	agent = agentObject(p.Agent)
 	if err := d.prepareAgentChat(ctx, uid, slug, pid, agent); err != nil {
-		agent["status"], agent["lastError"] = "error", "project_agent_failed"
-		_ = d.updateAgent(ctx, p, agent)
+		d.failAgentSetup(ctx, p, agent)
 		return err
 	}
 	agent["activationId"] = randomPlatformID("activation-")

@@ -62,8 +62,16 @@ func (r *WorkspacesRepo) ReserveWorkspace(ctx context.Context, workspace map[str
 	return InsertRecord(ctx, r.session, "workspaces.records.reserve", workspacesTable, workspace, false)
 }
 
+// ReserveProject creates a project row. It returns ErrUserMoving while a move
+// holds the owner.
 func (r *WorkspacesRepo) ReserveProject(ctx context.Context, project map[string]any) error {
-	return InsertRecord(ctx, r.session, "workspaces.projects.reserve", workspaceProjectsTable, project, false)
+	owner, _ := project["ownerUid"].(string)
+	return r.session.Atomically(ctx, "workspaces.projects.reserve", func(session Session) error {
+		if err := refuseWhileMoving(ctx, session, owner); err != nil {
+			return err
+		}
+		return InsertRecord(ctx, session, "workspaces.projects.reserve", workspaceProjectsTable, project, false)
+	})
 }
 
 func (r *AccessRepo) DeleteSessionsByAttachment(ctx context.Context, id string) (int, error) {

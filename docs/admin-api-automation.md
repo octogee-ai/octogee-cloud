@@ -499,8 +499,8 @@ this table against them.
 
 | `reasonCode` | Cause | Verbs |
 |---|---|---|
-| `migration-terminal` | The migration operation ended and cannot be re-armed. | `placement-migrations` |
-| `user-held` | An operator holds the user. | `placement-migrations` |
+| `migration-terminal` | The migration operation ended and cannot be re-armed. The user stays on the source until an operator retries or moves them; other users can still move. | `placement-migrations` |
+| `user-held` | The user's own state blocks a continuous placement or drain move, such as an operator hold, a suspended account or an unconfirmed scheduler retirement. Other users can still move. | `placement-migrations` |
 | `shared-drain-superseded` | The shared drain no longer authorizes the migration. | `placement-migrations` |
 | `migration-authority` | Another placement authority check failed, such as another pending migration of the user or a slug mismatch. | `placement-migrations` |
 | `target-capacity` | The target has more users assigned or arriving than `expectedTargetUsersAtMost`. | `recover`, `placement-migrations` |

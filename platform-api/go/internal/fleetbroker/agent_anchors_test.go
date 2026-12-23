@@ -79,6 +79,15 @@ func TestAgentAnchorRoundtrip(t *testing.T) {
 	if !sameRecoveryValue(read["anchors"], body["anchors"]) || !sameInt(asObject(read["assignment"])["epoch"], 2) || len(f.rows) != 1 {
 		t.Fatal(read)
 	}
+	const added = "octogee-alice-proj-new-coach"
+	body["configuredAgentIds"] = []string{"octogee-alice-coach", added}
+	body["anchors"] = []any{row, recoveryObject{"agentId": added, "storeId": testAnchor("2", "new")["storeId"], "schema": "new"}}
+	f.assignments["gw1"][0].State, body["assignmentState"] = "quiescing", "quiescing"
+	call("report", 409)
+	if len(f.rows) != 1 {
+		t.Fatalf("quiescing gateway recorded a new agent store: %v", f.rows)
+	}
+	f.assignments["gw1"][0].State, body["assignmentState"] = "serving", "serving"
 	row["schema"] = "other"
 	call("report", 409)
 	row["agentId"] = "octogee-bob-coach"

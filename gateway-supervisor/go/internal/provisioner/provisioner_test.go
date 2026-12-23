@@ -295,6 +295,9 @@ func TestBrokerProfilesWithNetPipe(t *testing.T) {
 						if method == "secrets.reload" {
 							return true, map[string]any{"ok": true}, ""
 						}
+						if method == "config.get" {
+							return true, map[string]any{"config": map[string]any{}, "hash": "fixture"}, ""
+						}
 						ids, ok := p["agentIds"].([]any)
 						if method != "octogee.brokerProfiles.materialize" || len(p) != 1 || !ok {
 							t.Error("unexpected broker profile wire format")
@@ -320,7 +323,7 @@ func TestBrokerProfilesWithNetPipe(t *testing.T) {
 				}
 				return ""
 			}
-			sweep := NewBrokerProfileSweeper(root, WrapSystemConfigMutationGatedRPC(rpc, root), lookup, func(context.Context) ([]string, error) { return []string{"alice"}, nil }, func(msg string) {
+			sweep := NewBrokerProfileSweeper(root, WrapSystemConfigMutationGatedRPC(rpc, root), lookup, func(context.Context) ([]string, error) { return []string{"alice"}, nil }, nil, func(msg string) {
 				if strings.Contains(msg, "fixture refusal detail") {
 					t.Error("leaked remote refusal")
 				}

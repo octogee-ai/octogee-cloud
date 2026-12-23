@@ -27,6 +27,7 @@ type retiringGateway struct {
 	upsert            func()
 	gateway           string
 	attempts, removed int
+	broken            bool
 }
 
 func (r *retiringGateway) UpsertInstance(context.Context, helm.UpsertInstanceOpts) error {
@@ -39,7 +40,7 @@ func (r *retiringGateway) RemoveInstance(_ context.Context, ns, id string) error
 		return errors.New("incorrect retirement scope")
 	}
 	r.attempts++
-	if r.attempts == 1 {
+	if r.attempts == 1 || r.broken {
 		return errors.New("temporary uninstall interruption")
 	}
 	return nil

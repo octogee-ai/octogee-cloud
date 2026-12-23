@@ -18,8 +18,15 @@ type projectLifecycleStore interface {
 	RevokeProjectMember(context.Context, *platformstate.WorkspaceProject, string, func(platformstate.ProjectGrant) error) (bool, error)
 }
 
+func (a *FullPlatformStateAdapter) RefuseWhileMoving(ctx context.Context, uid string) error {
+	return a.Store.Users.RefuseWhileMoving(ctx, uid)
+}
+
 func (a *FullPlatformStateAdapter) ArchiveProject(ctx context.Context, p *platformstate.WorkspaceProject, channels []platformstate.WorkspaceChannel, patch map[string]any) error {
 	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.archive"}, func(tx *platformstate.Store) error {
+		if err := tx.Users.RefuseWhileMoving(ctx, p.OwnerUID); err != nil {
+			return err
+		}
 		scope := platformstate.WorkspaceChannelScope{WorkspaceSlug: p.WorkspaceSlug, ProjectSlug: &p.ProjectSlug}
 		for _, channel := range channels {
 			if err := tx.Workspaces.PatchProjectChannelArchive(ctx, scope, channel, patch["archivedAt"]); err != nil {
@@ -35,18 +42,18 @@ func (a *FullPlatformStateAdapter) ArchiveProject(ctx context.Context, p *platfo
 	})
 }
 
-var (
-	errOwnerMoving      = errors.New("project owner is moving between gateways")
-	errGatewayRepairing = errors.New("project owner's gateway is under source repair")
-)
+var errGatewayRepairing = errors.New("project owner's gateway is under source repair")
 
 func ownerBusy(ctx context.Context, s *platformstate.Store, uid string, statuses ...string) error {
+	if err := s.Users.RefuseWhileMoving(ctx, uid); err != nil {
+		return err
+	}
 	moves, err := s.Journal.ListOperationsForUID(ctx, uid, "migrate-user", statuses)
 	if err != nil {
 		return err
 	}
 	if len(moves) > 0 {
-		return errOwnerMoving
+		return platformstate.ErrUserMoving
 	}
 	repairs, err := s.Journal.ListOperationsByKind(ctx, "restart-gateway", "pending", "running")
 	if err != nil {
@@ -65,10 +72,12 @@ func ownerBusy(ctx context.Context, s *platformstate.Store, uid string, statuses
 }
 
 func (a *FullPlatformStateAdapter) PrepareRemoval(ctx context.Context, p *platformstate.WorkspaceProject, revoke func(platformstate.ProjectGrant) error) error {
-	if err := ownerBusy(ctx, a.Store, p.OwnerUID, "pending", "running"); err != nil {
-		return err
-	}
-	if err := a.Store.Workspaces.PatchProject(ctx, p.WorkspaceSlug, p.ProjectSlug, map[string]any{"pendingDeletion": true}, p.Revision); err != nil {
+	if err := a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.claimRemoval"}, func(tx *platformstate.Store) error {
+		if err := ownerBusy(ctx, tx, p.OwnerUID, "pending", "running"); err != nil {
+			return err
+		}
+		return tx.Workspaces.PatchProject(ctx, p.WorkspaceSlug, p.ProjectSlug, map[string]any{"pendingDeletion": true}, p.Revision)
+	}); err != nil {
 		return err
 	}
 	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.prepareRemoval", MaxAttempts: 1}, func(tx *platformstate.Store) error {
@@ -184,6 +193,12 @@ func archiveProductProject(w http.ResponseWriter, r *http.Request, d PlatformSta
 		return
 	}
 	ctx := r.Context()
+	if err := d.Store.RefuseWhileMoving(ctx, p.OwnerUID); writeOwnerBusy(w, err) {
+		return
+	} else if err != nil {
+		server.WriteError(w, 503, "store_unavailable")
+		return
+	}
 	repo := nativeProjectRepo(p)
 	now := d.millis()
 	patch := map[string]any{"archived": archive, "archivedAt": nil, "commercialLifecycleStatus": "active", "updatedAt": now}
@@ -204,7 +219,9 @@ func archiveProductProject(w http.ResponseWriter, r *http.Request, d PlatformSta
 		server.WriteError(w, 502, "project_channel_failed")
 		return
 	}
-	if err := store.ArchiveProject(ctx, p, channels, patch); err != nil {
+	if err := store.ArchiveProject(ctx, p, channels, patch); writeOwnerBusy(w, err) {
+		return
+	} else if err != nil {
 		server.WriteError(w, 409, "archive_conflict")
 		return
 	}
@@ -266,14 +283,15 @@ func removeProductProjectMember(w http.ResponseWriter, r *http.Request, d Platfo
 }
 
 func writeOwnerBusy(w http.ResponseWriter, err error) bool {
-	switch {
-	case errors.Is(err, errOwnerMoving):
-		server.WriteError(w, 409, "owner_moving")
-	case errors.Is(err, errGatewayRepairing):
+	if errors.Is(err, errGatewayRepairing) {
 		server.WriteError(w, 409, "gateway_repairing")
-	default:
+		return true
+	}
+	status, code := server.RetryLater(w, err)
+	if code == "" {
 		return false
 	}
+	server.WriteError(w, status, code)
 	return true
 }
 
