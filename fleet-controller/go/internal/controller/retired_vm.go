@@ -72,7 +72,7 @@ func (d *deploymentReconciler) readErasureCustody(ctx context.Context, op platfo
 		if proof["runtime"] == replacedVM {
 			replaced := nestedMap(retired.Output, "replacedComputer")
 			disk := nestedMap(replaced, "home")
-			if retired.Output["ownerUid"] != uid || !retiredComputer(replaced, disk, id, *retired.CompletedAt) || !otherHome(disk, home) || c["instanceId"] == replaced["instanceId"] {
+			if retired.Output["ownerUid"] != uid || !retiredComputer(replaced, disk, id, *retired.CompletedAt) || !otherHome(disk, home) || c["instanceId"] == replaced["instanceId"] || c["gatewayId"] == id {
 				return invalid
 			}
 			custody = erasureCustody{parked: replaced, home: disk, proof: proof}
@@ -131,6 +131,10 @@ func (d *deploymentReconciler) computerPurpose(vm compute.VmDescription, uid, id
 	return false
 }
 
+func (d *deploymentReconciler) computerLabels(vm compute.VmDescription, id string) bool {
+	return d.releaseEnvironment != "" && vm.Labels["octogee-environment"] == d.releaseEnvironment && vm.Labels["octogee-gateway-id"] == strings.ToLower(id)
+}
+
 func (d *deploymentReconciler) eraseRetiredVM(ctx context.Context, op platformstate.OperationRecord, uid, id string) (bool, error) {
 	expected, err := d.readErasureCustody(ctx, op, uid, id)
 	if err != nil {
@@ -180,7 +184,7 @@ func (d *deploymentReconciler) eraseRetiredVM(ctx context.Context, op platformst
 			return nil, invalid
 		}
 		for _, v := range []compute.VmDescription{*vm, byOwner[0], byGateway[0]} {
-			if v.Status != "SUSPENDED" && v.Status != "TERMINATED" && v.Status != "STOPPED" || v.Name != name || v.Zone != zone || v.ID != c["instanceId"] || v.Metadata["gateway-id"] != id || v.Metadata["octogee-owner-uid"] != uid || v.Labels["octogee-owner-uid"] != owner || v.Labels["octogee-environment"] != d.releaseEnvironment || v.Labels["octogee-gateway-id"] != strings.ToLower(id) || !d.computerPurpose(v, uid, id) {
+			if v.Status != "SUSPENDED" && v.Status != "TERMINATED" && v.Status != "STOPPED" || v.Name != name || v.Zone != zone || v.ID != c["instanceId"] || v.Metadata["gateway-id"] != id || v.Metadata["octogee-owner-uid"] != uid || v.Labels["octogee-owner-uid"] != owner || !d.computerLabels(v, id) || !d.computerPurpose(v, uid, id) {
 				return nil, invalid
 			}
 		}

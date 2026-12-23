@@ -298,6 +298,9 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 }
 
 func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (map[string]any, error) {
+	if replacedComputer(r.rt) && (value(r.rt.Runtime) != "gce-vm" || r.rt.VM == nil) {
+		return nil, errors.New("replaced computer has no record")
+	}
 	if r.rt == nil || value(r.rt.Runtime) != "gce-vm" {
 		return nil, nil
 	}
@@ -339,7 +342,7 @@ func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (
 	if vm == nil || vm.ID != id || vm.Name != name || vm.Zone != zone || vm.Metadata["gateway-id"] != root.GatewayID || vm.Metadata["octogee-owner-uid"] != uid || vm.Labels["octogee-owner-uid"] != strings.ToLower(uid) || vm.Status != "SUSPENDED" && vm.Status != "TERMINATED" && vm.Status != "STOPPED" {
 		return nil, invalid
 	}
-	if replaced && !d.computerPurpose(*vm, uid, root.GatewayID) {
+	if replaced && (!d.computerPurpose(*vm, uid, root.GatewayID) || !d.computerLabels(*vm, root.GatewayID)) {
 		return nil, invalid
 	}
 	proof, err := disks.VerifiedGuestDisks(ctx, *vm, uid, root.GatewayID)
@@ -530,6 +533,9 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		}
 		output := map[string]any{"gatewayId": id, "retirementClaimVersion": op.Input["retirementClaimVersion"], "ownerUid": value(r.root.OwnerUID), "parked": parked}
 		if replacedComputer(r.rt) {
+			if parked["home"] == nil {
+				return errors.New("replaced computer was not verified")
+			}
 			parked["parkedAt"] = at
 			output["parked"], output["replacedComputer"] = nil, parked
 		} else if parked != nil && r.user.Home.Computer == nil {

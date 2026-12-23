@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -133,7 +132,7 @@ func newClosingFixtureAt(t *testing.T, at time.Time) *closingFixture {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	t.Cleanup(srv.Close)
-	unique := strconv.FormatInt(time.Now().UnixNano(), 36)
+	unique := fixtureSuffix()
 	f := &closingFixture{t: t, db: db, now: at.UnixMilli(), uid: "ownerClosing" + unique, slug: "closing", id: "gw-closing-" + unique, shared: "shared-0123456789ab"}
 	ctx, boot := t.Context(), f.now-int64(time.Hour/time.Millisecond)
 	home := closingRow{"name": "home", "projectId": "project", "id": "1240", "sizeGb": 10, "zone": "zone", "source": "projects/project/zones/zone/disks/home"}
@@ -369,6 +368,7 @@ func TestPostgresClosingAccountStopsItsComputer(t *testing.T) {
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			f := newClosingFixture(t)
 			if tc.before != nil {
 				tc.before(f)
@@ -411,6 +411,7 @@ func TestPostgresClosingAccountLeavesAComputerItCannotProve(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			f := newClosingFixture(t)
 			f.close()
 			change(f)
@@ -444,6 +445,7 @@ func TestPostgresClosingAccountIgnoresACheckpointFromBeforeARestart(t *testing.T
 	} {
 		for reads := 1; reads <= 3; reads++ {
 			t.Run(fmt.Sprintf("%s, read %d", name, reads), func(t *testing.T) {
+				t.Parallel()
 				f, left := newClosingFixture(t), reads
 				f.close()
 				f.vm.observed = func() {
@@ -492,6 +494,7 @@ func TestPostgresClosingAccountRetiresAGatewayWithoutAComputer(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			f := newClosingFixture(t)
 			f.unpublished()
 			before(f)
@@ -530,6 +533,7 @@ func TestPostgresClosingAccountLeavesAnUnrecordedComputerItCannotProve(t *testin
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			f := newClosingFixture(t)
 			f.unpublished()
 			change(f)

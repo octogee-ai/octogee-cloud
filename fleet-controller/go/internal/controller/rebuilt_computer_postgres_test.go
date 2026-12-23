@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -180,7 +179,7 @@ func (f *rebuiltAccount) agentStore() func() bool {
 	ctx := context.Background()
 	db, err := pgx.Connect(ctx, f.d.env["OPENCLAW_AGENT_STORE_ADMIN_DSN"])
 	f.check(err)
-	schema, scope := fmt.Sprintf("agent_closing_%d", time.Now().UnixNano()), db.Config().Database
+	schema, scope := "agent_closing_"+fixtureSuffix(), db.Config().Database
 	owner := storeRole("builder", scope+":"+f.uid)
 	roles := []string{owner}
 	f.t.Cleanup(func() {
@@ -288,6 +287,7 @@ func TestPostgresClosingAccountErasesEveryRebuiltComputer(t *testing.T) {
 		}, gone: []string{"122", "123", "785480"}, erased: []string{"87", "88", "1240"}},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			f := newRebuiltAccount(t)
 			if tc.before != nil {
 				tc.before(f)
@@ -365,9 +365,17 @@ func TestPostgresErasureKeepsAComputerItCannotProve(t *testing.T) {
 			f.recordedHome(former, rebuiltDisk("87", "home"))
 			f.ownerHome(closingRow{"homeDisk": closingRow{"id": "1240", "zone": "zone"}})
 		}},
+		"former computer whose gateway serves the owner again during the erasure": {former: true, change: func(own, former *rebuiltGuest, f *rebuiltAccount) {
+			f.fleet.verify = func(vm compute.VmDescription) {
+				if vm.ID == former.ID {
+					f.serving(f.formerID(), own)
+				}
+			}
+		}},
 		"former computer that serves the owner": {former: true, change: func(_, former *rebuiltGuest, f *rebuiltAccount) { f.serving(f.id, former) }},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			f := newRebuiltAccount(t)
 			former := f.replaced("a", "122", "87", false)
 			f.suspended()
@@ -474,21 +482,33 @@ func TestPostgresClosingAccountKeepsAFormerComputerItCannotProve(t *testing.T) {
 		"rebuilt under another name": func(_ *rebuiltAccount, former *rebuiltGuest) {
 			former.Labels["purpose"] = "octogee-rebuild-candidate"
 		},
-		"with another purpose": func(_ *rebuiltAccount, former *rebuiltGuest) { former.Labels["purpose"] = "other" },
-		"that runs":            func(_ *rebuiltAccount, former *rebuiltGuest) { former.Status = "RUNNING" },
+		"with another purpose":         func(_ *rebuiltAccount, former *rebuiltGuest) { former.Labels["purpose"] = "other" },
+		"of another environment":       func(_ *rebuiltAccount, former *rebuiltGuest) { former.Labels["octogee-environment"] = "other" },
+		"labelled for another gateway": func(_ *rebuiltAccount, former *rebuiltGuest) { former.Labels["octogee-gateway-id"] = "gw-other" },
+		"that left no record": func(f *rebuiltAccount, _ *rebuiltGuest) {
+			custody(f, "instanceId", nil)
+			f.check(f.db.FleetRegistry.Patch(f.t.Context(), f.formerID(), closingRow{"vm": platformstate.Clear, "vmInstance": platformstate.Clear}, nil))
+			f.fleet.gone = []string{"122"}
+			f.off()
+			f.patchRoot(closingRow{"desiredStatus": "paused"})
+			f.serving(f.id, &rebuiltGuest{f.vm.state, f.vm.disks.Home})
+		},
+		"that runs": func(_ *rebuiltAccount, former *rebuiltGuest) { former.Status = "RUNNING" },
 		"with another owner": func(_ *rebuiltAccount, former *rebuiltGuest) {
 			former.Labels = map[string]string{"octogee-owner-uid": "other"}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			f := newRebuiltAccount(t)
 			former := f.replaced("a", "122", "87", false)
 			change(f, former)
+			gone := len(f.fleet.gone)
 			f.close()
 			status, err := f.until(f.plan.SuspensionOperationID, time.Hour)
 			rt, e := f.db.FleetRegistry.Get(t.Context(), f.formerID())
 			f.check(e)
-			if status == "succeeded" || err == nil || rt == nil || len(f.fleet.gone)+len(f.fleet.erased) > 0 {
+			if status == "succeeded" || err == nil || rt == nil || len(f.fleet.gone) > gone || len(f.fleet.erased) > 0 {
 				t.Fatalf("suspension %s, former record %v, removed %v: %v", status, rt != nil, f.fleet.gone, err)
 			}
 		})
