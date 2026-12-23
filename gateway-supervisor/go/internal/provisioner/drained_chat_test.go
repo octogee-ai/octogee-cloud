@@ -505,7 +505,14 @@ func TestDrainedUsersDoNotHoldUpOthers(t *testing.T) {
 				}
 				time.Sleep(5 * time.Millisecond)
 			}
-			s.rpc.chat.start("dana-coach")
+			dana := s.state.chatHold("dana")
+			if err := dana.lock(ctx); err != nil {
+				t.Fatal(err)
+			}
+			dana.unlock()
+			if err := s.rpc.chat.start("dana-coach"); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if !s.state.Lifecycle.configLock.tryLock() {
 			t.Fatal("a stop holds the config lock")
