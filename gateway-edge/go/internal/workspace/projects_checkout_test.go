@@ -298,19 +298,23 @@ func TestProjectSaveRespectsWorkInProgress(t *testing.T) {
 		}
 	})
 
-	t.Run("a resolved merge keeps the other side's project files", func(t *testing.T) {
+	t.Run("a resolved merge takes reserved files only from the other side", func(t *testing.T) {
 		f, work, remote, save := setup(t, "thea", map[string]string{"README.md": "from GitHub\n", ".octogee/avatar.svg": "<svg/>\n"})
 		if res, gerr := save(nil); gerr != nil || res.PushError != checkpointConflictMsg {
 			t.Fatalf("save: %+v %+v", res, gerr)
 		}
 		_, _ = DefaultGitRunner(t.Context(), work, []string{"merge", "refs/remotes/origin/" + branch}, "", 0)
 		f.write(filepath.Join(work, "README.md"), "both\n")
-		f.git(work, "add", "README.md")
+		f.write(filepath.Join(work, ".files", "manifest.json"), "{}\n")
+		f.git(work, "add", "-A")
 		if res, gerr := save(nil); gerr != nil || !res.Pushed {
 			t.Fatalf("save: %+v %+v", res, gerr)
 		}
 		if got := f.git(remote, "show", branch+":README.md") + f.git(remote, "show", branch+":.octogee/avatar.svg"); got != "both<svg/>" {
 			t.Fatalf("the merge dropped one side: %q", got)
+		}
+		if got := f.git(remote, "ls-tree", "-r", "--name-only", branch, "--", ".files"); got != "" {
+			t.Fatalf("the merge saved a reserved file of this checkout: %q", got)
 		}
 	})
 

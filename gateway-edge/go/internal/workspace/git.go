@@ -849,9 +849,23 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 			return CommitResult{}, gerr
 		}
 	}
-	if len(reserved) > 0 && !merging {
+	if len(reserved) > 0 {
 		args := append([]string{"reset", "-q", "HEAD", "--"}, reserved...)
 		_, _ = runner(ctx, dir, args, "", DefaultGitTimeout)
+		if merging {
+			// The reset also dropped what the other side changed in them.
+			args = append([]string{"diff", "--name-only", "--no-renames", "-z", "HEAD...MERGE_HEAD", "--"}, reserved...)
+			theirs, gerr := runner(ctx, dir, args, "", DefaultGitTimeout)
+			if gerr != nil {
+				return CommitResult{}, gerr
+			}
+			if theirs = strings.TrimSuffix(theirs, "\x00"); theirs != "" {
+				args = append([]string{"reset", "-q", "MERGE_HEAD", "--"}, strings.Split(theirs, "\x00")...)
+				if _, gerr := runner(ctx, dir, args, "", DefaultGitTimeout); gerr != nil {
+					return CommitResult{}, gerr
+				}
+			}
+		}
 	}
 	if len(excluded) > 0 {
 		// The supervisor keeps tracked legacy runtime markers out of the
