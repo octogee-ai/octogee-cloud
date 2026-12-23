@@ -67,6 +67,7 @@ type MigrationHTTPState struct {
 	transferMuxes   map[netip.AddrPort]*transferMux
 	rsyncAttempts   map[transferScope]rsyncAttempt
 	verifiedExports map[string]sourceExportReceipt
+	drained         map[string]bool
 	activeRelease   *activeSurgeRelease
 }
 
@@ -538,6 +539,7 @@ func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, 500, map[string]string{"error": "channel quiescence not confirmed"})
 			return
 		}
+		m.setDrained(env.Slug, true)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"migrationId":  env.MigrationID,
@@ -939,6 +941,7 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer m.unlockConfig()
+	m.setDrained(env.Slug, false)
 	if role == "target" {
 		uid, err := m.resumeAssigned(r.Context(), env.Slug, env.MigrationID, 0)
 		if err != nil {

@@ -27,6 +27,8 @@ type controlRPC struct {
 	activePolls  map[string]int
 	events       []string
 	scheduler    []map[string]any
+	running      map[string]bool
+	onStatus     func()
 }
 
 func (r *controlRPC) record(event string) {
@@ -64,12 +66,52 @@ func (r *controlRPC) ActiveSessions(_ context.Context, agentID string) ([]Gatewa
 
 func (r *controlRPC) ChannelsStop(_ context.Context, channel, account string) error {
 	r.record("stop " + channel + ":" + account)
+	r.setRunning(false, account)
 	return nil
 }
 
 func (r *controlRPC) ChannelsStart(_ context.Context, channel, account string) (bool, error) {
 	r.record("start " + channel + ":" + account)
+	r.setRunning(true, account)
 	return true, nil
+}
+
+func (r *controlRPC) setRunning(on bool, accounts ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.running == nil {
+		r.running = map[string]bool{}
+	}
+	for _, account := range accounts {
+		r.running[account] = on
+	}
+}
+
+func (r *controlRPC) runningAccounts() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	on := []string{}
+	for account, running := range r.running {
+		if running {
+			on = append(on, account)
+		}
+	}
+	slices.Sort(on)
+	return on
+}
+
+func (r *controlRPC) ChannelsStatus(context.Context) (any, error) {
+	r.record("status")
+	r.mu.Lock()
+	rows := []any{}
+	for account, running := range r.running {
+		rows = append(rows, map[string]any{"accountId": account, "running": running})
+	}
+	r.mu.Unlock()
+	if r.onStatus != nil {
+		r.onStatus()
+	}
+	return map[string]any{"channelAccounts": map[string]any{"mattermost": rows}}, nil
 }
 
 func (r *controlRPC) SchedulerMigration(_ context.Context, params map[string]any) (map[string]any, error) {
