@@ -453,6 +453,12 @@ const giteaCollaboratorResult = shape<Wire.GiteaCollaboratorResult>({
   username: text,
   permission: giteaCollaboratorPermission,
 });
+const repositoryWebhookResult = shape<Wire.RepositoryWebhookResult>({
+  ok: literal(true),
+  org: text,
+  repo: text,
+  repositoryId: numeric,
+});
 const conversationAuthorization = shape<Wire.ConversationAuthorization>({
   authorized: literal(true),
   ownerUid: text,
@@ -793,6 +799,8 @@ export const platformApiV1 = {
   lookupMattermost: endpoint("POST", "/internal/platform/mattermost/lookup", mattermostLookupResult),
   putGiteaCollaborator: endpoint("PUT", "/internal/platform/gitea/:org/:repo/collaborators/:username", giteaCollaboratorResult),
   deleteGiteaCollaborator: endpoint("DELETE", "/internal/platform/gitea/:org/:repo/collaborators/:username", empty),
+  putRepositoryWebhook: endpoint("PUT", "/internal/platform/gitea/:org/:repo/webhook", repositoryWebhookResult),
+  deleteRepositoryWebhook: endpoint("DELETE", "/internal/platform/gitea/:org/:repo/webhook", empty),
   authorizeConversation: endpoint("POST", "/internal/platform/conversations/authorize", conversationAuthorization),
   getAgentIdentity: endpoint("GET", "/internal/platform/agents/:agentId", agentIdentityRecord),
   getGateway: endpoint("GET", "/internal/platform/gateways/:gatewayId", gatewayRecord),

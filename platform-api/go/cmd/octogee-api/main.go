@@ -471,7 +471,7 @@ func main() {
 		CreateLimiter:     middleware.NewRateLimiter(30, time.Minute, nil, logger),
 		Logger:            logger,
 	}
-	platformDeps := internalroutes.PlatformStateAPIDeps{RevokeConnectorGrants: connectorReader.RevokeForDeletion, ReadFreshToken: connectorReader.ReadFreshToken, Github: projects.NewGithubClient(nil), Store: fullPlatformAdapter, ChatHost: chatHost, GitHost: gitHost, Secrets: secrets, Intents: projectsDeps.DeliveryIntents}
+	platformDeps := internalroutes.PlatformStateAPIDeps{RevokeConnectorGrants: connectorReader.RevokeForDeletion, ReadFreshToken: connectorReader.ReadFreshToken, Github: projects.NewGithubClient(nil), Store: fullPlatformAdapter, ChatHost: chatHost, GitHost: gitHost, WebhookOrigin: strings.TrimSpace(os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL")), Secrets: secrets, Intents: projectsDeps.DeliveryIntents}
 	var readRuntimePolicies func(context.Context, []string) (map[string]fleetbroker.RuntimePolicy, error)
 	if productModelAccess != nil {
 		readRuntimePolicies = productModelAccess.ReadRuntimePolicies

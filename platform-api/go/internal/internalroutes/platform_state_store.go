@@ -105,6 +105,7 @@ type PlatformStateAPIDeps struct {
 	GitHost               *hosts.GiteaGitHost
 	Secrets               secretstore.SecretStore
 	External              PlatformStateExternalDeps
+	WebhookOrigin         string
 	Now                   func() time.Time
 }
 
