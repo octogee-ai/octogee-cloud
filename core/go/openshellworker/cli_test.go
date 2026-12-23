@@ -42,6 +42,17 @@ func TestCLIProcess(t *testing.T) {
 	if data, err := os.ReadFile(path); err != nil || string(data) != original+"\n" {
 		t.Fatal("wrong deletion", err)
 	}
+	member := filepath.Join(c.config.ClientTLSDir, "fixture-member")
+	subject := MemberSubject(target)
+	record := `{"subject":"` + subject + `","role":"user"}` + "\n"
+	requireOK(t, os.WriteFile(member, []byte(record), 0600))
+	if _, err := c.command(t.Context(), "workspace", "member", "remove", "--workspace", target.Workspace, "--subject", subject); err == nil {
+		t.Fatal("wrong workspace")
+	}
+	if raw, err := os.ReadFile(member); err != nil || string(raw) != record {
+		t.Fatal("membership changed", err)
+	}
+	requireOK(t, os.Remove(member))
 	requireOK(t, os.Remove(path))
 	cycle(t, c)
 	for _, file := range []string{"fixture-workspace", "fixture-member"} {

@@ -480,6 +480,11 @@ func (c *Client) Remove(ctx context.Context, t Target) error {
 	if err != nil || w == nil {
 		return err
 	}
+	// A lost revoke response must leave the caller able to recognize
+	// this exact workspace on retry, even if its name is reused.
+	if t.WorkspaceID == "" && t.ObserveWorkspace == nil {
+		return errIdentity
+	}
 	t.WorkspaceID = w.ID
 	if err := c.setMember(ctx, t, false); err != nil {
 		return err

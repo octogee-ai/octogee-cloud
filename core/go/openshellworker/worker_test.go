@@ -435,13 +435,35 @@ func TestRemoveRefusesAmbiguousPlacementSubject(t *testing.T) {
 	}
 }
 
+func TestCleanupNeedsDurableIdentity(t *testing.T) {
+	p := fixture(t)
+	ctx := t.Context()
+	id, err := p.client.Ensure(ctx, target)
+	requireOK(t, err)
+	if !errors.Is(p.client.Remove(ctx, target), errIdentity) || len(p.mutations) != 2 {
+		t.Fatal("unpinned cleanup", p.mutations)
+	}
+	a := target
+	a.ObserveWorkspace = func(uid string) { a.WorkspaceID = uid }
+	p.lose = "remove"
+	if p.client.Remove(ctx, a) == nil || a.WorkspaceID != id || len(p.members) != 0 {
+		t.Fatal("lost revoke", a.WorkspaceID, p.members)
+	}
+	p.inventory[1].ID = "replacement"
+	if !errors.Is(p.client.Remove(ctx, a), errIdentity) || len(p.mutations) != 3 {
+		t.Fatal("adopted replacement", p.mutations)
+	}
+}
+
 func TestWorkloadBlocksDeletion(t *testing.T) {
 	p := fixture(t)
 	if _, err := p.client.Ensure(t.Context(), target); err != nil {
 		t.Fatal(err)
 	}
 	p.sandboxList = `{"sandboxes":[{"phase":"Stopped"}],"next_page_token":""}`
-	if err := p.client.Remove(t.Context(), target); err == nil || len(p.members) > 0 || len(p.inventory) != 2 {
+	a := target
+	a.WorkspaceID = p.inventory[1].ID
+	if err := p.client.Remove(t.Context(), a); err == nil || len(p.members) > 0 || len(p.inventory) != 2 {
 		t.Fatal(err, p.mutations)
 	}
 }
@@ -502,7 +524,9 @@ func TestBoundedInventory(t *testing.T) {
 			} else if err == nil || len(p.mutations) != 0 {
 				t.Fatal("admitted beyond inventory bound")
 			}
-			requireOK(t, p.client.Remove(t.Context(), target))
+			a := target
+			a.WorkspaceID = id
+			requireOK(t, p.client.Remove(t.Context(), a))
 		})
 	}
 }
@@ -552,7 +576,9 @@ func TestReplacementDuringCleanup(t *testing.T) {
 		}
 		return original(ctx, args...)
 	}
-	if p.client.Remove(t.Context(), target) == nil || len(p.inventory) != 2 {
+	a := target
+	a.WorkspaceID = p.inventory[1].ID
+	if p.client.Remove(t.Context(), a) == nil || len(p.inventory) != 2 {
 		t.Fatal("deleted replacement")
 	}
 }
