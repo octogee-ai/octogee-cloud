@@ -10,7 +10,7 @@ import signal
 import socket
 import sqlite3
 import subprocess
-from lifetime import lease
+from lifetime import lease, stop_group
 import sys
 import tempfile
 import time
@@ -78,15 +78,15 @@ def run_controller(root, stage, check, inherited=()):
     )
     try:
         deadline = time.monotonic() + 90
-        while proc.poll() is None:
+        while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
             check()
             if time.monotonic() >= deadline:
                 raise subprocess.TimeoutExpired(proc.args, 90)
             time.sleep(0.05)
     finally:
-        if proc.poll() is None:
-            proc.terminate()
-            proc.wait(timeout=9)
+        # The leader remains unreaped even after SIGKILL. Its group
+        # cannot be recycled while we clean up the controller and CLI.
+        stop_group(proc)
     if proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, proc.args)
 
@@ -113,14 +113,7 @@ class Qualification(unittest.TestCase):
         client = root / "client"
         for folder in (server, client):
             check()
-            subprocess.run(
-                [binary, "generate-certs", "--output-dir", folder, "--server-san", "127.0.0.1"],
-                check=True,
-                timeout=15,
-                env={"HOME": str(root)},
-                pass_fds=inherited,
-                stdout=subprocess.DEVNULL,
-            )
+            worker.generate_certs(binary, folder, {"HOME": str(root)}, inherited, check)
         xdg = root / "xdg/openshell/gateways/openshell/mtls"
         shutil.copytree(client / "client", xdg)
         shutil.copyfile(server / "ca.crt", xdg / "ca.crt")

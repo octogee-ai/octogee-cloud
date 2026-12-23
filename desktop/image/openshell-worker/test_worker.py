@@ -244,11 +244,21 @@ class Worker(unittest.TestCase):
                 return SimpleNamespace(st_dev=dev + 1)
             return original_stat(item, *args, **kwargs)
 
-        def fstat(fd):
-            st = list(original_fstat(fd))
-            st[4] = 0
-            return os.stat_result(st)
+        owners = {}
+        chown = os.fchown
 
+        def assign(fd, uid, gid):
+            chown(fd, uid, gid)
+            st = original_fstat(fd)
+            owners[st.st_dev, st.st_ino] = uid
+
+        def fstat(fd):
+            st = original_fstat(fd)
+            fields = list(st)
+            fields[4] = owners.get((st.st_dev, st.st_ino), 0)
+            return os.stat_result(fields)
+
+        self.enterContext(mock.patch.object(os, "fchown", assign))
         record = f"50 25 {os.major(dev)}:{os.minor(dev)} / {path} rw,nodev,nosuid,noexec - ext4 /dev/disk rw"
         self.enterContext(mock.patch.object(os, "stat", stat))
         self.enterContext(mock.patch.object(os, "fstat", fstat))
@@ -482,6 +492,22 @@ class Worker(unittest.TestCase):
         self.assertTrue(intent.exists())
         self.initialize(path)
         self.assertEqual(set(os.listdir(path)), {worker.MARKER, "data"})
+
+    def test_data_replaced_during_intent_claim(self):
+        path, _ = self.volume()
+        move = worker.rollback_ops["move"]
+
+        def replace(base, name, dest, target):
+            move(base, name, dest, target)
+            if target == "intent":
+                (path / "data").rename(path / "saved")
+                (path / "data").mkdir(mode=0o700)
+                (path / "data/foreign").touch()
+
+        with mock.patch.dict(worker.rollback_ops, move=replace), self.assertRaises(ValueError):
+            self.initialize(path)
+        self.assertFalse((path / worker.MARKER).exists())
+        self.assertTrue((path / "data/foreign").exists())
 
     def test_pending_substitution_at_publication(self):
         path, _ = self.volume()

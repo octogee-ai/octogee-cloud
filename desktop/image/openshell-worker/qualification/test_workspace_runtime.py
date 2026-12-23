@@ -59,6 +59,25 @@ class Filter(unittest.TestCase):
         with self.assertRaises(ValueError):
             runtime.prepare_store(database, False)
 
+    def test_cancel_certificate_process(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        marker = root / "started"
+        script = root / "generate"
+        script.write_text('#!/bin/sh\necho $$ > "$HOME/started"\nexec sleep 30\n')
+        script.chmod(0o700)
+
+        def check():
+            if marker.exists() and marker.stat().st_size:
+                raise InterruptedError
+
+        with self.assertRaises(InterruptedError):
+            runtime.generate_certs(script, root, {"HOME": str(root)}, (), check)
+        with self.assertRaises(ChildProcessError):
+            runtime.os.waitpid(int(marker.read_text()), runtime.os.WNOHANG)
+        with mock.patch.object(runtime.subprocess, "Popen") as spawn, self.assertRaises(InterruptedError):
+            runtime.generate_certs(script, root, {}, (), check)
+        spawn.assert_not_called()
+
     def test_cancel_during_gateway_setup(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for stage in ("generate", "bind"):
@@ -74,7 +93,7 @@ class Filter(unittest.TestCase):
                 return mock.Mock()
 
             with (
-                mock.patch.object(runtime.subprocess, "run", side_effect=cancel if stage == "generate" else None),
+                mock.patch.object(runtime, "generate_certs", side_effect=cancel if stage == "generate" else None),
                 mock.patch.object(runtime, "local_credentials"),
                 mock.patch.object(runtime, "start_driver", side_effect=cancel) as start,
                 mock.patch.object(runtime.subprocess, "Popen") as launch,
@@ -99,7 +118,7 @@ class Filter(unittest.TestCase):
             return runtime.api.GetCurrentUserResponse(subject="openshell-pool-alpha", roles=["operator"], identity_provider="mtls")
 
         with (
-            mock.patch.object(runtime.subprocess, "run"),
+            mock.patch.object(runtime, "generate_certs"),
             mock.patch.object(runtime, "local_credentials"),
             mock.patch.object(runtime, "start_driver") as driver,
             mock.patch.object(runtime.subprocess, "Popen") as launch,
@@ -121,7 +140,7 @@ class Filter(unittest.TestCase):
         root.mkdir()
         database = root / "gateway.db"
         with (
-            mock.patch.object(runtime.subprocess, "run"),
+            mock.patch.object(runtime, "generate_certs"),
             mock.patch.object(runtime, "local_credentials"),
             mock.patch.object(runtime, "start_driver", side_effect=[OSError("bind"), mock.Mock()]),
             mock.patch.object(runtime.subprocess, "Popen", side_effect=OSError("spawn")) as launch,

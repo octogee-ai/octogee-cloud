@@ -55,8 +55,9 @@ def stop_group(proc):
 
 
 def supervise(parent, descriptors, command, *, fixture=False):
-    # Only the owner of this unreaped child may signal its process group.
-    # Keep the supervisor outside it, including during a group hangup.
+    # The controller shares its supervisor's session. The proof retains
+    # that session leader until the whole group has stopped. If the proof
+    # itself disappears, the supervisor terminates its own group.
     canceled = 0
 
     def stop(signum, frame):
@@ -75,20 +76,27 @@ def supervise(parent, descriptors, command, *, fixture=False):
         try:
             result = subprocess.run(
                 ["pg_ctl", "-D", "db", "-o", f"-k {os.environ['PGHOST']} -h '' -p 54830",
-                 "-l", "pg.log", "-w", "-t", "20", "start"], timeout=25,
+                 "-l", "pg.log", "-w", "-t", "60", "start"], timeout=25,
+                env=dict(os.environ, LC_ALL="C"), stderr=subprocess.PIPE,
             )
         except OSError:
             Path("starting-db").unlink()
             raise
         # Signals and timeouts can leave a startup in flight. A normal
         # failure without a PID file needs no additional recovery delay.
-        if result.returncode >= 0:
+        # Make the outer timeout shorter than pg_ctl's internal wait.
+        # Retain uncertainty even for an early timeout reported as exit 1.
+        if result.stderr:
+            sys.stderr.buffer.write(result.stderr)
+        if result.returncode >= 0 and b"did not start in time" not in result.stderr:
             Path("starting-db").unlink()
         result.check_returncode()
         if canceled or os.getppid() != parent:
             return canceled or 1
     env = dict(os.environ, PROOF_SUPERVISOR=str(os.getpid())) if fixture else None
-    proc = subprocess.Popen(command, start_new_session=True, pass_fds=descriptors, env=env)
+    if not fixture and os.getpgrp() != os.getpid():
+        raise RuntimeError("controller supervisor needs a private group")
+    proc = subprocess.Popen(command, start_new_session=fixture, pass_fds=descriptors, env=env)
     deadline = None
     try:
         while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
@@ -107,7 +115,13 @@ def supervise(parent, descriptors, command, *, fixture=False):
                 break
             time.sleep(0.05)
     finally:
-        stop_group(proc)
+        if fixture:
+            stop_group(proc)
+        elif os.getppid() != parent:
+            os.killpg(os.getpid(), signal.SIGKILL)
+        elif proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
     return canceled or (proc.returncode if proc.returncode >= 0 else 128 - proc.returncode)
 
 

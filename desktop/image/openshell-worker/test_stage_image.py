@@ -364,6 +364,24 @@ class OfflineImage(unittest.TestCase):
         self.assertEqual(os.readlink(target), "other")
         self.assertFalse(self.worker.exists())
 
+    def test_worker_alias_with_drop_in(self):
+        alias = self.units / "alternate.service"
+        alias.symlink_to("/etc/systemd/system/openshell-worker.service")
+        override = self.units / "alternate.service.d"
+        override.mkdir()
+        (override / "override.conf").write_text("[Service]\nUser=root\n")
+        self.reject()
+
+    def test_late_directory_mode(self):
+        link = os.link
+        for mode in (0o777, 0o700):
+            def mutate(source, name, **kwargs):
+                link(source, name, **kwargs)
+                if name == "sshd.service":
+                    self.worker.chmod(mode)
+            with mock.patch.object(os, "link", mutate):
+                self.reject()
+
     def test_in_place_publication_change(self):
         publish = os.link
         for change in (lambda p: p.write_bytes(b""), lambda p: p.chmod(0o666)):

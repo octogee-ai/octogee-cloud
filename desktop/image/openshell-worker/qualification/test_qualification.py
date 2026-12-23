@@ -151,6 +151,16 @@ class Proof(unittest.TestCase):
             self.assertEqual(proc.wait(timeout=5), 128 + sig)
             self.assertTrue((root / "reaped").exists(), proc.stderr.read())
 
+    def test_supervisor_loss_reaps_blocked_controller(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cycle = root / "cycle"
+        cycle.write_text('#!/bin/sh\nkill -KILL "$PPID"\nexec sleep 20\n')
+        cycle.chmod(0o700)
+        with prove.lease(root / "lock") as fds, self.assertRaises(subprocess.CalledProcessError):
+            prove.run_controller(root, "keep", lambda: None, fds)
+        with prove.lease(root / "lock"):
+            pass
+
     def test_controller_exit_cannot_leave_a_running_descendant(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         cycle = root / "cycle"
@@ -240,6 +250,12 @@ exec(sys.argv[-1])
     def test_cancel_before_supervisor_acknowledges(self):
         self.check_shell_termination("handoff")
 
+    def test_failed_start_with_late_pid(self):
+        self.check_shell_termination("late-pid")
+
+    def test_supervisor_loss_interrupts_certificates(self):
+        self.check_shell_termination("certs")
+
     def test_start_failure_leaves_no_fixture(self):
         self.check_shell_termination("failed-start")
 
@@ -303,6 +319,12 @@ fi
             """
 case "$*" in
   *start*)
+    if [ "$STAGE" = late-pid ]; then
+      echo "$PWD" > "$SIGNALS/ready"
+      (sleep 0.4; touch db/postmaster.pid) </dev/null >/dev/null 2>&1 &
+      echo 'pg_ctl: server did not start in time' >&2
+      exit 1
+    fi
     if [ "$STAGE" = failed-start ]; then
       echo "$PWD" > "$SIGNALS/ready"
       exit 1
@@ -349,6 +371,14 @@ root = Path(os.environ["SIGNALS"])
 (root / "started").rename(root / "ready")
 time.sleep(20)
 """)
+        if stage == "certs":
+            tool("generator", 'echo "$PWD" > "$SIGNALS/ready"; exec sleep 20')
+            (root / "guard.py").write_text("""
+import os, prove
+from pathlib import Path
+with prove.proof_guard() as (check, guard):
+    prove.worker.generate_certs(Path(os.environ["SIGNALS"]) / "generator", ".", os.environ, (guard,), check)
+""")
         if stage == "guard":
             owner = self.enterContext(socket.socket())
             owner.bind(("127.0.0.1", 0))
@@ -373,7 +403,7 @@ case "$*" in
     if [ "$STAGE" = bootstrap ]; then touch "$SIGNALS/unexpected"; exit 1; fi
     if [ "$STAGE" = cleanup ]; then touch reaped; exit 0; fi
     echo $$ > "$SIGNALS/pid"
-    if [ "$STAGE" = guard ]; then
+    if [ "$STAGE" = guard ] || [ "$STAGE" = certs ]; then
       export PYTHONPATH="$PROOF_PATH:$PYTHONPATH"
       exec "$SYSTEM_PYTHON" "$SIGNALS/guard.py"
     fi
@@ -418,11 +448,11 @@ esac
             time.sleep(0.02)
         work = Path(ready.read_text().strip())
         self.assertTrue(work.is_absolute())
-        if stage in ("guard", "failed-start"):
-            if stage == "guard":
+        if stage in ("guard", "certs", "late-pid", "failed-start"):
+            if stage in ("guard", "certs"):
                 os.kill(int((root / "supervisor").read_text()), signal.SIGKILL)
             self.assertNotEqual(shell.wait(timeout=5), 0)
-            self.assertEqual((root / "stopped").exists(), stage == "guard")
+            self.assertEqual((root / "stopped").exists(), stage != "failed-start")
             self.assertFalse(work.exists())
             return
         if stage == "supervisor":

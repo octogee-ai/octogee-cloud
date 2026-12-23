@@ -108,6 +108,16 @@ def install(root, interrupted):
             rollback.callback(discard, base, name, info, remove, reserved, f"entry-{len(published)}")
             published.append((base, name, info))
 
+        def verify_directory(path, fd, created=False):
+            info = os.fstat(fd)
+            require(mount_id(fd) == expected and info.st_uid == os.geteuid() and not info.st_mode & 0o022)
+            if created:
+                os.fchmod(fd, 0o755)
+            if not path or path in ("usr", "srv", "srv/openshell", "usr/bin", "usr/lib", WORKER) or path.startswith("usr/lib/python3"):
+                require_worker_access(fd)
+            if path.startswith("usr/lib/python3"):
+                require_worker_access(fd, read=True)
+
         def directory(path, create=False):
             if path in dirs:
                 return dirs[path]
@@ -142,14 +152,7 @@ def install(root, interrupted):
                 created = True
             else:
                 handles.callback(os.close, fd)
-            info = os.fstat(fd)
-            require(mount_id(fd) == expected and info.st_uid == os.geteuid() and not info.st_mode & 0o022)
-            if created:
-                os.fchmod(fd, 0o755)
-            if not path or path in ("usr", "srv", "srv/openshell", "usr/bin", "usr/lib", WORKER) or path.startswith("usr/lib/python3"):
-                require_worker_access(fd)
-            if path.startswith("usr/lib/python3"):
-                require_worker_access(fd, read=True)
+            verify_directory(path, fd, created)
             dirs[path] = fd
             return fd
 
@@ -221,6 +224,15 @@ def install(root, interrupted):
                          "run/systemd/system.control", "run/systemd/generator.early",
                          "run/systemd/generator", "run/systemd/generator.late"):
                 names = set(entries(path))
+                # Aliases have independent drop-in directories. Refuse
+                # the final link to either staged unit, including chains.
+                for unit in names:
+                    if not unit.endswith((".service", ".mount")):
+                        continue
+                    base = dirs[path]
+                    if stat.S_ISLNK(os.stat(unit, dir_fd=base, follow_symlinks=False).st_mode):
+                        target = os.readlink(unit, dir_fd=base)
+                        require(os.path.basename(os.path.normpath(target)) not in FILES[UNITS])
                 if path in ("etc/systemd/system.control", "run/systemd/system.control",
                             "run/systemd/transient", "run/systemd/generator.early"):
                     require(names.isdisjoint(MASKS + FILES[UNITS]))
@@ -310,6 +322,7 @@ def install(root, interrupted):
         require(image_mount(root) == expected)
         for path, fd in dirs.items():
             parent, _, name = path.rpartition("/")
+            verify_directory(path, fd)
             visible = os.stat(name or root, dir_fd=dirs[parent] if path else None, follow_symlinks=False)
             require(os.path.samestat(os.fstat(fd), visible))
         for base, name, info in published:
@@ -317,6 +330,7 @@ def install(root, interrupted):
         check()
         for fd, data in outputs.items():
             info = os.fstat(fd)
+            require_worker_access(fd, read=True)
             require(stat.S_IMODE(info.st_mode) == 0o644 and info.st_nlink == 1)
             require(os.pread(fd, len(data) + 1, 0) == data)
         check()

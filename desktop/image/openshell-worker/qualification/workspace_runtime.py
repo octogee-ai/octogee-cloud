@@ -172,6 +172,28 @@ def local_credentials(tls, subject):
     )
 
 
+def generate_certs(binary, tls, env, inherited, check):
+    check()
+    deadline = time.monotonic() + 15
+    proc = subprocess.Popen(
+        [binary, "generate-certs", "--output-dir", tls, "--server-san", "127.0.0.1"],
+        env=env, pass_fds=inherited, stdout=subprocess.DEVNULL,
+    )
+    try:
+        while proc.poll() is None:
+            check()
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(proc.args, 15)
+            time.sleep(0.05)
+        check()
+        if proc.returncode:
+            raise subprocess.CalledProcessError(proc.returncode, proc.args)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+
+
 def stop_gateway(proc):
     if proc.poll() is None:
         proc.terminate()
@@ -283,14 +305,7 @@ def gateway(binary, private, state, worker, *, provision=False, check=lambda: No
             OPENSHELL_ENABLE_MTLS_AUTH="true",
             OPENSHELL_ENABLE_OPERATOR_AUTH="true",
         )
-        subprocess.run(
-            [binary, "generate-certs", "--output-dir", tls, "--server-san", "127.0.0.1"],
-            env=env,
-            pass_fds=inherited,
-            timeout=15,
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )
+        generate_certs(binary, tls, env, inherited, check)
         check()
         subject = "openshell-pool-" + worker
         credentials = local_credentials(tls, subject)

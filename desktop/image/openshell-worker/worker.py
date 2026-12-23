@@ -223,7 +223,7 @@ def check_commit(root, private, expected):
     require_no_acl(private)
 
 
-def publish(root, marker, expected):
+def publish(root, marker, expected, data, uid):
     # Claim the mutable name, then verify the pinned inode before committing
     # from a private directory. Its fixed name permits recovery after a crash.
     os.mkdir(COMMIT, 0o700, dir_fd=root)
@@ -233,6 +233,11 @@ def publish(root, marker, expected):
             rollback_ops["move"](root, PENDING, private, "intent")
             try:
                 require(os.path.samestat(marker, os.stat("intent", dir_fd=private, follow_symlinks=False)))
+                current = checked_child(root, data, expected)
+                require_no_acl(data)
+                require(current.st_uid == uid and stat.S_IMODE(current.st_mode) == 0o700)
+                require(not os.listdir(data))
+                require(os.path.samestat(current, os.stat("data", dir_fd=root, follow_symlinks=False)))
                 rollback_ops["move"](private, "intent", root, MARKER)
             except BaseException:
                 if "intent" in os.listdir(private):
@@ -356,28 +361,28 @@ def bind_volume(path, binding, uid):
             rollback.callback(undo_created, root, "data", created, os.rmdir, marker)
             require(os.path.samestat(os.fstat(private), os.stat(COMMIT, dir_fd=root, follow_symlinks=False)))
             os.rmdir(COMMIT, dir_fd=root)
-        with directory("data", root) as data:
-            info = checked_child(root, data, expected)
-            require_no_acl(data)
-            require(info.st_uid in (0, uid) and not os.listdir(data))
-            if "data" in names:
-                # An interrupted mkdir on a setgid volume inherits this bit
-                # before the binder has a chance to normalize permissions.
-                if info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o2700:
-                    os.fchmod(data, 0o700)
-                else:
-                    require(stat.S_IMODE(info.st_mode) == 0o700)
-            else:
-                require(os.path.samestat(info, created))
+        data = pins.enter_context(directory("data", root))
+        info = checked_child(root, data, expected)
+        require_no_acl(data)
+        require(info.st_uid in (0, uid) and not os.listdir(data))
+        if "data" in names:
+            # An interrupted mkdir on a setgid volume inherits this bit
+            # before the binder has a chance to normalize permissions.
+            if info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o2700:
                 os.fchmod(data, 0o700)
-            if "data" not in names or info.st_uid != uid:
-                os.fchown(data, uid, -1)
-            os.fsync(data)
-            require(not os.listdir(data))
+            else:
+                require(stat.S_IMODE(info.st_mode) == 0o700)
+        else:
+            require(os.path.samestat(info, created))
+            os.fchmod(data, 0o700)
+        if "data" not in names or info.st_uid != uid:
+            os.fchown(data, uid, -1)
+        os.fsync(data)
+        require(not os.listdir(data))
         os.fsync(root)
         require(os.path.samestat(info, os.stat("data", dir_fd=root, follow_symlinks=False)))
         require(os.path.samestat(marker, os.stat(PENDING, dir_fd=root, follow_symlinks=False)))
-        publish(root, marker, expected)
+        publish(root, marker, expected, data, uid)
         # Once visible, the binding must not be undone even if the final
         # directory sync reports an uncertain result.
         rollback.pop_all()
