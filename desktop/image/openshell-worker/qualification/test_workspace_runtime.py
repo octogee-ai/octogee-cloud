@@ -4,7 +4,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from pathlib import Path
 import os
+import signal
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -52,6 +55,7 @@ class Filter(unittest.TestCase):
         pin = runtime.prepare_store(database, False)
         self.assertEqual(pin.identity, original.identity)
         database.rename(root / "old")
+        database.touch(mode=0o600)
         with closing(sqlite3.connect(database)) as db:
             db.executescript(SCHEMA)
         with self.assertRaises(ValueError):
@@ -97,6 +101,41 @@ class Filter(unittest.TestCase):
             db.executescript("DELETE FROM objects")
         with self.assertRaises(FileExistsError):
             runtime.prepare_store(database, True)
+
+    def test_interrupted_bootstrap_recovers_hot_journal_in_place(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "gateway.db"
+        pin = runtime.prepare_store(database, True)
+        runtime.begin_bootstrap(database, pin.identity, None)
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(SCHEMA.split("INSERT INTO", 1)[0])
+        # Spill dirty pages before an abrupt exit that bypasses sqlite3_close.
+        writer = """
+import signal, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("PRAGMA journal_mode=DELETE")
+db.execute("PRAGMA synchronous=FULL")
+db.execute("PRAGMA cache_size=2")
+db.execute("BEGIN IMMEDIATE")
+db.execute("INSERT INTO objects(id,object_type,name,payload,created_at_ms,updated_at_ms) "
+           "VALUES ('id','workspace','default',zeroblob(1048576),0,0)")
+signal.raise_signal(signal.SIGKILL)
+"""
+        result = subprocess.run([sys.executable, "-IB", "-c", writer, database], timeout=10)
+        self.assertEqual(result.returncode, -signal.SIGKILL)
+        journal = root / "gateway.db-journal"
+        self.assertGreater(journal.stat().st_size, 512)
+        journal.chmod(0o644)
+        with self.assertRaises(FileExistsError):
+            runtime.prepare_store(database, True)
+        journal.chmod(0o600)
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            with self.assertRaises(sqlite3.OperationalError):
+                db.execute("SELECT count(*) FROM objects").fetchone()
+        self.assertEqual(runtime.prepare_store(database, True).identity, pin.identity)
+        self.assertFalse(journal.exists())
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM objects").fetchone(), (0,))
 
     def test_initialized_inventory_with_pending_marker_is_never_reprovisioned(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -176,7 +215,7 @@ class Filter(unittest.TestCase):
 
     def test_cancel_during_gateway_setup(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for stage in ("generate", "bind"):
+        for stage in ("generate", "bind", "sync"):
             canceled = False
 
             def check():
@@ -191,15 +230,17 @@ class Filter(unittest.TestCase):
             with (
                 mock.patch.object(runtime, "generate_certs", side_effect=cancel if stage == "generate" else None),
                 mock.patch.object(runtime, "local_credentials"),
-                mock.patch.object(runtime, "start_driver", side_effect=cancel) as start,
+                mock.patch.object(runtime, "start_driver", side_effect=cancel if stage == "bind" else None) as start,
+                mock.patch.object(runtime, "sync_parent", side_effect=cancel) as sync,
                 mock.patch.object(runtime.subprocess, "Popen") as launch,
                 self.assertRaises(InterruptedError),
             ):
                 with runtime.gateway("gateway", root, root, "alpha", provision=True, check=check):
                     self.fail("unexpected gateway")
             launch.assert_not_called()
-            self.assertEqual(start.call_count, int(stage == "bind"))
-            self.assertFalse((root / "gateway.db").exists())
+            self.assertEqual(start.call_count, int(stage != "generate"))
+            self.assertEqual(sync.call_count, int(stage == "sync"))
+            self.assertEqual(list(root.iterdir()), [])
 
     def test_cancel_during_identity(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -402,10 +443,12 @@ class Filter(unittest.TestCase):
     def test_replacement_before_exposure_rejected(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         database = root / "gateway.db"
+        database.touch(mode=0o600)
         with closing(sqlite3.connect(database)) as db:
             db.executescript(SCHEMA)
         identity = runtime.verify_inventory(database)
         database.rename(root / "original.db")
+        database.touch(mode=0o600)
         with closing(sqlite3.connect(database)) as db:
             db.executescript(SCHEMA)
         self.assertNotEqual(runtime.verify_inventory(database), identity)

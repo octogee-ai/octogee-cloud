@@ -122,7 +122,13 @@ def validate(vm, disk, bundle):
     require(list(san) == [x509.IPAddress(ip_address(vm["address"]))])
     eku = server.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
     require(list(eku) == [ExtendedKeyUsageOID.SERVER_AUTH])
-    key = serialization.load_pem_private_key(bundle["serverKey"].encode("ascii"), password=None)
+    # The runtime receives the entire field, even when the PEM loader
+    # would stop after the first key. Allow one unencrypted PEM only.
+    pem = bundle["serverKey"].replace("\r\n", "\n").strip()
+    require(re.fullmatch(
+        r"-----BEGIN ((?:RSA |EC |DSA )?PRIVATE KEY)-----\n[A-Za-z0-9+/=\n]+\n-----END \1-----", pem
+    ))
+    key = serialization.load_pem_private_key(pem.encode("ascii"), password=None)
     require(key.public_key() == server.public_key())
 
 
@@ -395,8 +401,9 @@ def bind_volume(path, binding, uid):
         os.fsync(root)
         require(os.path.samestat(info, os.stat("data", dir_fd=root, follow_symlinks=False)))
         require(os.path.samestat(marker, os.stat(PENDING, dir_fd=root, follow_symlinks=False)))
-        # The marker and its xattr move atomically. Never silently
-        # rebind an interrupted publication to another directory.
+        # Once a pin may exist, retain both entries for recovery. Unlinking
+        # either first creates a crash window with an unusable binding.
+        rollback.pop_all()
         try:
             os.setxattr(fd, DATA_INODE, inode, os.XATTR_CREATE)
         except FileExistsError:
@@ -404,9 +411,6 @@ def bind_volume(path, binding, uid):
         os.fsync(fd)
         publish(root, marker, expected, data, uid)
         require(os.path.samestat(info, os.stat("data", dir_fd=root, follow_symlinks=False)))
-        # Once visible, the binding must not be undone even if the final
-        # directory sync reports an uncertain result.
-        rollback.pop_all()
         os.fsync(root)
 
 

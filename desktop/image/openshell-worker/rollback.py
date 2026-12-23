@@ -20,31 +20,43 @@ def move(base, source, destination, name):
         raise OSError(number, os.strerror(number))
 
 
+class RestoreConflict(FileExistsError):
+    """The public name was reused. The retained entry needs recovery."""
+
+
 @contextmanager
 def workspace(base):
     scratch = ".rollback-" + os.urandom(16).hex()
     os.mkdir(scratch, 0o700, dir_fd=base)
-    removed = False
+    cleanup = True
 
     def finish(check=None):
-        nonlocal removed
-        if not os.path.samestat(os.fstat(private), os.stat(scratch,dir_fd=base,follow_symlinks=False)):
+        nonlocal cleanup
+        if not os.path.samestat(os.fstat(private), os.stat(scratch, dir_fd=base, follow_symlinks=False)):
             raise RuntimeError("rollback directory changed")
         if check is not None:
             check()
         os.rmdir(scratch, dir_fd=base)
-        removed = True
+        cleanup = False
 
     try:
+        # A caller's umask may have removed the owner's read or search bit.
+        os.chmod(scratch, 0o700, dir_fd=base, follow_symlinks=False)
         private = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base)
     except BaseException:
         os.rmdir(scratch, dir_fd=base)
         raise
     try:
         yield private, finish
+    except RestoreConflict as conflict:
+        # Retain the claimed entry and report its path relative to base.
+        # Removing the nonempty directory would mask the rename error.
+        cleanup = False
+        conflict.filename = os.path.join(scratch, conflict.filename)
+        raise
     finally:
         try:
-            if not removed:
+            if cleanup:
                 finish()
         finally:
             os.close(private)
@@ -53,21 +65,32 @@ def workspace(base):
 def discard(base, name, expected, remove, private=None, entry="entry"):
     if private is None:
         with workspace(base) as (fd, _):
-            return discard(base, name, expected, remove, fd)
-    # Claim the name before inspecting the candidate. Restore unrelated
-    # entries without replacing a concurrent writer's new public entry.
+            return discard(base, name, expected, remove, fd, entry)
+
+    def matches(directory, candidate):
+        current = os.stat(candidate, dir_fd=directory, follow_symlinks=False)
+        return expected(current) if callable(expected) else os.path.samestat(current, expected)
+
+    def restore():
+        try:
+            move(private, entry, base, name)
+        except FileExistsError as error:
+            raise RestoreConflict(error.errno, f"cannot restore {name!r}, recover retained entry", entry) from error
+
+    # Skip known replacements. Check again after claiming because a writer
+    # may replace the public entry between the first stat and the move.
     try:
+        if not matches(base, name):
+            return False
         move(base, name, private, entry)
     except FileNotFoundError:
         return False
     try:
-        current = os.stat(entry, dir_fd=private, follow_symlinks=False)
-        matches = expected(current) if callable(expected) else os.path.samestat(current, expected)
-        if matches:
+        if matches(private, entry):
             remove(entry, dir_fd=private)
             return True
     except BaseException:
-        move(private, entry, base, name)
+        restore()
         raise
-    move(private, entry, base, name)
+    restore()
     return False

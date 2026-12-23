@@ -184,6 +184,8 @@ class Worker(unittest.TestCase):
             ("realm", "other"),
             ("address", "10.128.0.43"),
             ("serverKey", "malformed"),
+            ("serverKey", self.bundle["serverKey"] * 2),
+            ("serverKey", self.bundle["serverKey"] + self.bundle["clientCA"]),
             ("controllerSHA256", "wrong"),
             ("clientCA", self.bundle["serverCert"]),
             ("serverCA", pem(certificate("other")[0])),
@@ -320,16 +322,17 @@ class Worker(unittest.TestCase):
     def test_marker_must_be_on_the_same_mount_and_not_a_link(self):
         path, mounted = self.volume()
         self.initialize(path)
-        with worker.directory(path, traverse=True) as root:
-            mounted.side_effect = lambda fd: 50 if fd == root else 51
+        with worker.directory(path, traverse=True) as root, worker.directory("data", root) as data:
+            self.assertEqual(worker.read_identity(root, data), self.identity)
+            mounted.side_effect = lambda fd: 50 if fd in (root, data) else 51
             with self.assertRaises(ValueError):
-                worker.read_identity(root, root)
+                worker.read_identity(root, data)
             mounted.side_effect = None
             marker = path / "identity.json"
             marker.rename(path / "other")
             marker.symlink_to("other")
             with self.assertRaises(OSError):
-                worker.read_identity(root, root)
+                worker.read_identity(root, data)
 
     def test_binding_private_creation_and_mask(self):
         path, _ = self.volume()
@@ -537,14 +540,15 @@ class Worker(unittest.TestCase):
         data = path / "data"
         with mock.patch.object(worker, "publish", side_effect=OSError), self.assertRaises(OSError):
             self.initialize(path)
-        data.rename(path / "pinned")
+        outside = Path(self.enterContext(tempfile.TemporaryDirectory(dir=path.parent)))
+        data.rename(outside / "pinned")
         data.mkdir(mode=0o700)
         with mock.patch.object(os, "fchown") as change_owner, mock.patch.object(os, "fchmod") as change_mode, self.assertRaises(ValueError):
             self.initialize(path)
         change_owner.assert_not_called()
         change_mode.assert_not_called()
         data.rmdir()
-        (path / "pinned").rename(data)
+        (outside / "pinned").rename(data)
         self.initialize(path)
         self.assertTrue((path / worker.MARKER).exists())
 
@@ -606,6 +610,23 @@ class Worker(unittest.TestCase):
             self.initialize(path)
         self.assertEqual(json.loads((path / worker.MARKER).read_text()), self.identity)
         self.assertTrue((path / "data").is_dir())
+        self.assertEqual((path / worker.PENDING).read_text(), "foreign")
+
+    def test_fresh_pin_survives_publication_failure(self):
+        path, _ = self.volume()
+        pending = path / worker.PENDING
+        data = path / "data"
+        with (
+            mock.patch.object(worker, "publish", side_effect=OSError("publication failed")),
+            mock.patch.object(worker, "undo_created", side_effect=KeyboardInterrupt) as undo,
+            self.assertRaisesRegex(OSError, "publication failed"),
+        ):
+            self.initialize(path)
+        undo.assert_not_called()
+        before = pending.stat(), data.stat()
+        self.initialize(path)
+        self.assertTrue(os.path.samestat(before[0], (path / worker.MARKER).stat()))
+        self.assertTrue(os.path.samestat(before[1], data.stat()))
 
     def test_binding_publication_never_replaces_an_existing_marker(self):
         path, _ = self.volume()
@@ -618,7 +639,7 @@ class Worker(unittest.TestCase):
 
         with mock.patch.object(worker, "publish", compete), self.assertRaises(FileExistsError):
             self.initialize(path)
-        self.assertEqual(list(path.iterdir()), [marker])
+        self.assertEqual(set(path.iterdir()), {marker, path / worker.PENDING, path / "data"})
         self.assertEqual(marker.read_text(), "keep")
 
     def test_binding_resumes_only_a_matching_empty_interruption(self):

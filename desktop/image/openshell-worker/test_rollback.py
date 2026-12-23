@@ -1,0 +1,62 @@
+import os
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+from unittest import mock
+
+import rollback
+
+
+class Rollback(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.base = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, self.base)
+        self.target = self.root / "candidate"
+        self.target.write_text("created")
+        self.expected = self.target.stat()
+
+    def discard(self):
+        return rollback.discard(self.base, self.target.name, self.expected, os.unlink)
+
+    def test_restrictive_umask_during_cleanup(self):
+        previous = os.umask(0o477)
+        try:
+            with rollback.workspace(self.base) as (private, _):
+                self.assertEqual(stat.S_IMODE(os.fstat(private).st_mode), 0o700)
+            self.assertTrue(self.discard())
+        finally:
+            os.umask(previous)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def substitute(self):
+        self.target.rename(self.root / "original")
+        self.target.write_text("first replacement")
+
+    def test_known_replacement_never_claimed(self):
+        self.substitute()
+        with mock.patch.object(rollback, "move") as move:
+            self.assertFalse(self.discard())
+            move.assert_not_called()
+        self.assertEqual(self.target.read_text(), "first replacement")
+        self.assertFalse(list(self.root.glob(".rollback-*")))
+
+    def test_replacement_during_restoration_reports_recovery_path(self):
+        move = rollback.move
+
+        def race(base, name, destination, entry):
+            if base == self.base:
+                self.substitute()
+            else:
+                self.target.write_text("second replacement")
+            move(base, name, destination, entry)
+
+        with mock.patch.object(rollback, "move", race), self.assertRaises(FileExistsError) as caught:
+            self.discard()
+        self.assertEqual(self.target.read_text(), "second replacement")
+        self.assertEqual((self.root / "original").read_text(), "created")
+        retained, = self.root.glob(".rollback-*/*")
+        self.assertEqual(retained.read_text(), "first replacement")
+        self.assertEqual(caught.exception.filename, str(retained.relative_to(self.root)))
+        self.assertIn(caught.exception.filename, str(caught.exception))

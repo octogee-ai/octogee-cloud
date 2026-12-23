@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -13,6 +14,7 @@ import time
 
 FIXTURE_SECONDS = 600
 START_SECONDS = 25
+CHECKPOINT_SECONDS = 15
 
 
 @contextmanager
@@ -77,13 +79,13 @@ def private_group(command, inherited, log=None):
             stop_group(proc)
 
 
-def request_stop(proc):
+def request_stop(proc, timeout=3):
     # The caller has not reaped the supervisor, even if it already exited.
     try:
         os.kill(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
         return
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + timeout
     while running(proc) and time.monotonic() < deadline:
         time.sleep(0.05)
 
@@ -105,6 +107,22 @@ def run_group(command, inherited, check):
         return exit_status(status)
 
 
+def postmaster(read, command):
+    # Detach before exec. A child in this same private group keeps its ID
+    # reserved even if the foreground server closes all inherited handles.
+    if os.getsid(0) != os.getpid():
+        raise RuntimeError("postmaster requires a private session")
+    if os.fork() == 0:
+        # The only writer lives in the database supervisor. On its loss
+        # stop our own group, never a PID read from a stale file.
+        try:
+            os.read(read, 1)
+        finally:
+            os.killpg(0, signal.SIGKILL)
+    os.close(read)
+    os.execvp(command[0], command)
+
+
 def supervise(parent, status, descriptors, command):
     if os.getpgrp() != os.getpid():
         raise RuntimeError("supervisor needs a private group")
@@ -118,16 +136,23 @@ def supervise(parent, status, descriptors, command):
         signal.signal(sig, stop)
     if canceled or os.getppid() != parent:
         return 1
+    database = command[0] == "postgres"
     try:
-        child = subprocess.Popen(command, pass_fds=descriptors,
+        if database:
+            read, watch = os.pipe()
+            descriptors += (read,)
+            command = [sys.executable, "-I", Path(__file__).resolve(), "--postmaster", str(read), *command]
+        child = subprocess.Popen(command, pass_fds=descriptors, start_new_session=database,
                                  env=dict(os.environ, PROOF_SUPERVISOR=str(os.getpid())))
+        if database:
+            os.close(read)
         while child.poll() is None:
             if canceled or os.getppid() != parent:
                 # SIGINT requests PostgreSQL fast shutdown, even with
                 # connected clients. Only ever signal our unreaped child.
-                child.send_signal(signal.SIGINT if command[0] == "postgres" else signal.SIGTERM)
+                child.send_signal(signal.SIGINT if database else signal.SIGTERM)
                 try:
-                    child.wait(timeout=2)
+                    child.wait(timeout=CHECKPOINT_SECONDS if database else 2)
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait(timeout=0.5)
@@ -135,6 +160,8 @@ def supervise(parent, status, descriptors, command):
             time.sleep(0.05)
         # Preserve the command status independently of the group shutdown.
         # Never leave cleanup to a parent that can be suspended or killed.
+        if database:
+            os.close(watch)
         rc = child.returncode
         os.write(status, bytes([rc if rc >= 0 else 128 - rc]))
     finally:
@@ -168,16 +195,16 @@ def with_database(check, command):
                 result = run_group(command, inherited, monitor)
             result = result or monitor()
         finally:
-            request_stop(db)
+            request_stop(db, CHECKPOINT_SECONDS + 1)
         if running(db):
             raise TimeoutError("database shutdown timed out")
         return result or exit_status(status)
 
 
-def drain_lease(name):
+def drain_lease(name, timeout=5):
     # A detached controller supervisor may still be unwinding after the
     # proof died. Never remove the fixture while a lease remains.
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + timeout
     while True:
         try:
             with lease(name):
@@ -189,8 +216,12 @@ def drain_lease(name):
 
 
 def validate_fixture(work):
-    if (work.resolve() != Path.cwd() or work.parent != Path("/tmp") or
-            not work.name.startswith("openshell-proof.") or not (work / "db").is_dir()):
+    # Recovery may resume after recursive deletion removed any entry,
+    # including db/. Bind removal to the caller's private cwd itself.
+    info = work.lstat()
+    if (work.parent != Path("/tmp") or not work.name.startswith("openshell-proof.") or
+            not stat.S_ISDIR(info.st_mode) or not os.path.samestat(info, os.stat(".")) or
+            info.st_uid != os.geteuid() or info.st_mode & 0o077):
         raise ValueError("invalid fixture root")
 
 
@@ -199,7 +230,7 @@ def cleanup_fixture(work):
         signal.signal(sig, signal.SIG_IGN)
     validate_fixture(work)
     # A stale postmaster.pid cannot establish process ownership.
-    drain_lease("database.lock")
+    drain_lease("database.lock", CHECKPOINT_SECONDS + 2)
     drain_lease("bootstrap.lock")
     drain_lease("lifetime.lock")
     shutil.rmtree(work)
@@ -209,6 +240,8 @@ def fixture_run(parent, work, repo, src):
     # Never join the shell process group once database startup begins.
     os.setsid()
     validate_fixture(work)
+    if not Path("db").is_dir():
+        raise ValueError("missing fixture database")
     canceled = 0
     expires = time.monotonic() + FIXTURE_SECONDS
 
@@ -233,6 +266,8 @@ def fixture_run(parent, work, repo, src):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--postmaster":
+        postmaster(int(sys.argv[2]), sys.argv[3:])
     if sys.argv[1] == "--recover":
         cleanup_fixture(Path(sys.argv[2]))
         sys.exit(0)

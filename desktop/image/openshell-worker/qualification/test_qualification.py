@@ -324,6 +324,39 @@ exec(sys.argv[-1])
     def test_normal_shutdown_after_success(self):
         self.check_shell_termination("stopped")
 
+    def test_checkpoint_may_take_three_seconds(self):
+        self.check_shell_termination("checkpoint")
+
+    def test_recovery_after_partial_fixture_removal(self):
+        self.check_shell_termination("partial-cleanup")
+
+    def test_database_owner_loss_after_detachment(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        server = root / "postgres"
+        server.write_text(f"""#!{sys.executable}
+import os, time
+from pathlib import Path
+if os.getsid(0) != os.getpid():
+    os.setsid()
+os.closerange(3, 65536)
+with Path(__file__).with_suffix(".hold").open("r+b", buffering=0):
+    time.sleep(20)
+""")
+        server.chmod(0o700)
+        fifo = server.with_suffix(".hold")
+        os.mkfifo(fifo)
+        with mock.patch.dict(os.environ, PATH=f"{root}:{os.environ['PATH']}"):
+            with lifetime.lease(root / "database.lock") as fds, lifetime.private_group(["postgres"], fds) as (db, _):
+                deadline = time.monotonic() + 4
+                while not live_reader(fifo):
+                    self.assertTrue(lifetime.running(db))
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                # The supervisor remains our unreaped session leader.
+                os.kill(db.pid, signal.SIGKILL)
+            lifetime.drain_lease(root / "database.lock", timeout=3)
+        self.assertFalse(live_reader(fifo))
+
     def test_recovery_ignores_stale_postmaster_pid(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="openshell-proof.")))
         (root / "db").mkdir()
@@ -358,7 +391,7 @@ sys.exit(lifetime.fixture_run(os.getppid(), pathlib.Path(sys.argv[1]), '.', '.')
         self.assertFalse(root.exists())
 
     def test_launcher_timeout_without_postmaster(self):
-        self.check_failed_launcher('trap "" TERM\nsleep 30', 124)
+        self.check_failed_launcher('trap "" INT TERM\nsleep 30', 124)
 
     def check_failed_launcher(self, body, expected):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="openshell-proof.")))
@@ -380,7 +413,8 @@ except subprocess.CalledProcessError as err:
         sys.exit(42)
     raise
 """
-        result = subprocess.run([sys.executable, "-B", "-c", cmd, str(root)], cwd=root, timeout=5,
+        result = subprocess.run([sys.executable, "-B", "-c", cmd, str(root)], cwd=root,
+                                timeout=lifetime.CHECKPOINT_SECONDS + 5,
                                 env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", PGHOST=str(root),
                                          PYTHONPATH=str(Path(__file__).resolve().parent)))
         # An uncaught Python exception also exits 1. Demand the explicit
@@ -444,7 +478,7 @@ if stage == "startup":
     block()
     Path("reaped").touch()
 if stage in ("late-pid", "detached-pid"):
-    if stage == "detached-pid":
+    if stage == "detached-pid" and os.getsid(0) != os.getpid():
         os.setsid()
     os.closerange(3, 65536)
     (signals / "ready").write_text(str(Path.cwd()))
@@ -463,6 +497,8 @@ while not stopping and time.monotonic() < deadline:
     time.sleep(0.02)
 if stage == "cleanup":
     block()
+if stage == "checkpoint":
+    time.sleep(3)
 if Path("reaped").exists():
     (signals / "safe").touch()
 if stopping:
@@ -514,10 +550,19 @@ case "$*" in
   *lifetime.py*--fixture*)
     if [ "$STAGE" = handoff ]; then echo "$PWD" > "$SIGNALS/ready"; exec sleep 30; fi
     case "$STAGE" in
-      supervisor|stalled-supervisor|guard|certs|late-pid|detached-pid)
+      supervisor|stalled-supervisor|guard|certs|late-pid|detached-pid|partial-cleanup)
         shift
         exec "$SYSTEM_PYTHON" -I -c '
-import os, runpy, signal, sys
+import os, pathlib, runpy, shutil, signal, sys
+if os.environ["STAGE"] == "partial-cleanup":
+    remove = shutil.rmtree
+    def partial(root):
+        remove(root / "db")
+        (root / "private.key").touch()
+        assert (root / "supervised").exists()
+        pathlib.Path(os.environ["SIGNALS"], "interrupted").touch()
+        os.kill(os.getpid(), signal.SIGKILL)
+    shutil.rmtree = partial
 def interrupt(*_):
     if os.path.exists(os.path.join(os.environ["SIGNALS"], "interrupt")):
         os.kill(os.getpid(), signal.SIGKILL)
@@ -553,7 +598,7 @@ case "$*" in
       test -d db && touch "$SIGNALS/retained"
       exit 1
     fi
-    if [ "$STAGE" = stopped ]; then echo "$PWD" > "$SIGNALS/ready"; exit 0; fi
+    if [ "$STAGE" = stopped ] || [ "$STAGE" = checkpoint ] || [ "$STAGE" = partial-cleanup ]; then echo "$PWD" > "$SIGNALS/ready"; exit 0; fi
     case "$STAGE" in
       orphan|stubborn|group)
         trap '' TERM
@@ -612,8 +657,10 @@ esac
             self.assertTrue((root / "retained").exists())
             self.assertFalse(work.exists())
             return
-        if stage == "stopped":
-            self.assertEqual(shell.wait(timeout=6), 0)
+        if stage in ("stopped", "checkpoint", "partial-cleanup"):
+            self.assertEqual(shell.wait(timeout=8) == 0, stage != "partial-cleanup")
+            if stage == "partial-cleanup":
+                self.assertTrue((root / "interrupted").exists())
             self.assertTrue((root / "stopped").exists())
             self.assertFalse(work.exists())
             return
@@ -683,6 +730,7 @@ esac
     def test_persisted_records_detect_leftover_workspace_or_member(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         database = root / "gateway.db"
+        database.touch(mode=0o600)
         with closing(sqlite3.connect(database, isolation_level=None)) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)

@@ -50,11 +50,26 @@ class OfflineImage(unittest.TestCase):
         self.enterContext(mock.patch.object(stage_image, "MOUNTINFO", self.table))
         self.mounted = self.enterContext(mock.patch.object(stage_image, "mount_id", return_value=55))
 
+    def snapshot(self):
+        result = {}
+        for path in (self.root, *self.root.rglob("*")):
+            st = path.lstat()
+            content = None
+            if stat.S_ISLNK(st.st_mode):
+                content = os.readlink(path)
+            elif stat.S_ISREG(st.st_mode):
+                # The sparse group fixture is 1 GiB. Never read it in full.
+                with path.open("rb") as stream:
+                    content = stream.read(65536)
+            result[path] = (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid, st.st_nlink,
+                            None if stat.S_ISDIR(st.st_mode) else (st.st_size, st.st_mtime_ns), content)
+        return result
+
     def reject(self):
-        before = set(self.root.rglob("*"))
+        before = self.snapshot()
         with self.assertRaises((ValueError, OSError)):
             stage_image.stage(self.root)
-        self.assertEqual(set(self.root.rglob("*")), before)
+        self.assertEqual(self.snapshot(), before)
         self.assertEqual([p.name for p in self.outside.iterdir()], ["sentinel"])
         self.assertEqual((self.outside / "sentinel").read_text(), "untouched")
 
@@ -138,11 +153,19 @@ class OfflineImage(unittest.TestCase):
 
     def test_late_python_mode(self):
         link = os.link
+        python = self.root / "usr/bin/python3.13"
+        expected = self.snapshot()
+        mode = list(expected[python])
+        mode[2] = stat.S_IFREG | 0o700
+        expected[python] = tuple(mode)
+
         def publish(source, name, **kwargs):
             link(source, name, **kwargs)
-            (self.root / "usr/bin/python3.13").chmod(0o700)
-        with mock.patch.object(os, "link", publish):
-            self.reject()
+            python.chmod(0o700)
+
+        with mock.patch.object(os, "link", publish), self.assertRaises(ValueError):
+            stage_image.stage(self.root)
+        self.assertEqual(self.snapshot(), expected)
 
     def test_cancel_at_rollback_commit(self):
         inspect = os.stat

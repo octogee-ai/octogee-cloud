@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 import openshell_pb2 as api
-from workspace_driver import InventoryPin, start_driver, verify_inventory
+from workspace_driver import InventoryPin, private_file, start_driver, verify_inventory
 
 METHODS = (
     "GetCurrentUser",
@@ -234,11 +234,6 @@ def sidecars(database):
             yield path
 
 
-def private_file(info):
-    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-            and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600)
-
-
 def pending_path(database, identity):
     return database.with_name(f".{database.name}.initializing-{identity[0]}-{identity[1]}")
 
@@ -258,9 +253,22 @@ def interrupted(database, identity):
     # in place only for our own unfinished bootstrap, never an inventory.
     if pending_identity(pending_path(database, identity)) is None:
         return False
-    if not all(private_file(path.lstat()) for path in sidecars(database)):
+    files = tuple(sidecars(database))
+    if not all(private_file(path.lstat()) for path in files):
+        return False
+    info = database.lstat()
+    if not private_file(info) or (info.st_dev, info.st_ino) != identity:
         return False
     try:
+        if Path(str(database) + "-journal") in files:
+            # A killed writer can leave pages needing SQLite's rollback.
+            # Allow that recovery only on the pinned existing file.
+            with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=0.25)) as db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("PRAGMA schema_version").fetchone()
+            after = database.lstat()
+            if not private_file(after) or not os.path.samestat(info, after):
+                return False
         with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA query_only=ON")
@@ -407,6 +415,7 @@ def gateway(binary, private, state, worker, *, provision=False, check=lambda: No
         check()
         if provision:
             begin_bootstrap(database, store.identity, rollback)
+            check()
         proc = subprocess.Popen(
             [
                 binary,

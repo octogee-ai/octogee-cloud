@@ -37,11 +37,16 @@ _POLICY = {
 }
 
 
+def private_file(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600)
+
+
 def verify_inventory(database: Path) -> tuple[int, int]:
     """Verify a single snapshot of the gateway's live, WAL-aware SQLite store."""
     try:
         before = database.lstat()
-        if not database.is_absolute() or not stat.S_ISREG(before.st_mode):
+        if not database.is_absolute() or not private_file(before):
             raise ValueError("invalid workspace store")
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
             db.execute("PRAGMA trusted_schema=OFF")
@@ -59,7 +64,8 @@ def verify_inventory(database: Path) -> tuple[int, int]:
                 OR object_type NOT IN ('workspace','workspace_member') LIMIT 1""").fetchone()
             if default != (1,) or extra is not None:
                 raise ValueError("unexpected workspace inventory")
-        if not os.path.samestat(before, database.lstat()):
+        after = database.lstat()
+        if not private_file(after) or not os.path.samestat(before, after):
             raise ValueError("workspace store changed")
         return before.st_dev, before.st_ino
     except (OSError, sqlite3.Error) as exc:

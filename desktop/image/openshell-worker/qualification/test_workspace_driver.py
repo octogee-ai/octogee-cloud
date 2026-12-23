@@ -54,6 +54,7 @@ class DriverTest(unittest.TestCase):
         self.stub = rpc.ComputeDriverStub(channel)
 
     def store(self):
+        self.db.touch(mode=0o600)
         db = sqlite3.connect(self.db, isolation_level=None)
         self.addCleanup(db.close)
         db.execute("PRAGMA journal_mode=WAL")
@@ -125,6 +126,7 @@ class DriverTest(unittest.TestCase):
     def test_missing_corrupt_replaced_and_extra_records(self):
         self.assert_unavailable()
         self.assertFalse(self.db.exists())
+        self.db.touch(mode=0o600)
         self.db.write_bytes(b"unreadable SQLite fixture")
         self.assert_unavailable()
         self.db.unlink()
@@ -176,6 +178,18 @@ class DriverTest(unittest.TestCase):
         with self.assertRaises(grpc.RpcError) as e:
             next(stream)
         self.assertEqual(e.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+    def test_live_store_must_remain_private(self):
+        self.store()
+        identity = self.pin.verify(self.db)
+        self.db.chmod(0o644)
+        self.assert_unavailable()
+        self.db.chmod(0o600)
+        self.assertEqual(self.pin.verify(self.db), identity)
+        with mock.patch.object(workspace_driver.os, "geteuid", return_value=self.db.stat().st_uid + 1):
+            self.assert_unavailable()
+        (self.path / "alias").hardlink_to(self.db)
+        self.assert_unavailable()
 
     def test_schema_drift(self):
         db = self.store()
