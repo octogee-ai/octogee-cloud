@@ -194,6 +194,7 @@ class PoolChart < Minitest::Test
   end
 
   def test_draining_worker_policy_survives_upgrade
+    original = JSON.parse(JSON.generate(fixture))
     before = render
     fixture['workers']['east']['address'] = '10.128.0.9'
     after = render(upgrade: true)
@@ -209,6 +210,14 @@ class PoolChart < Minitest::Test
     refute_equal before.dig('NetworkPolicy','metadata','name'),after.dig('NetworkPolicy','metadata','name')
     assert_equal %w[10.128.0.2/32 10.128.0.3/32],policies.first
     assert_equal %w[10.128.0.3/32 10.128.0.9/32],policies.last
+    # Deployment admission may fail after both policies have been applied.
+    # The previous release must still select exactly its retained policy.
+    retained = [before, after].map { |r| r.fetch('NetworkPolicy') }
+    target = render(original, upgrade: true)
+    labels = target.dig('Deployment','spec','template','metadata','labels')
+    selected = retained.select { |p| p.dig('spec','podSelector','matchLabels') <= labels }
+    assert_equal [target.fetch('NetworkPolicy')], selected
+    assert_equal before.fetch('ConfigMap'), target.fetch('ConfigMap')
   end
 
   def test_no_gateway_or_public_service

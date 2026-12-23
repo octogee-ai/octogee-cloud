@@ -9,15 +9,24 @@ create_owned() {
   # that reset TERM handlers can finish before shell cleanup runs.
   # Keep the output inode locked through timeout and the Docker client.
   # If this shell dies, the supervisor waits on that inode before listing.
-  local kind=container
+  local kind=container status=0
   if [[ "$1" == network ]]; then kind=network; fi
   : > "$work/creating-$kind" || return 1
   python3 -I -c '
 import fcntl, os, sys
 fcntl.flock(1, fcntl.LOCK_EX)
 os.execvp("timeout", ["timeout", "--kill-after=1", "2", "docker", *sys.argv[1:]])
-' "$@" > "$work/created" || return $?
-  rm -f "$work/creating-$kind"
+' "$@" > "$work/created" 2>"$work/create-error" || status=$?
+  # Clear only definitive daemon rejections. A disconnected client or a
+  # timeout still requires positive reconciliation of the late resource.
+  if (( status == 0 )) || {
+    (( status == 1 || status == 125 )) && [[ ! -s "$work/created" ]] &&
+      grep -Eiq '^(docker: )?Error response from daemon: (No such image: |invalid pool request: Pool overlaps with other one on this address space)' "$work/create-error"
+  }; then
+    rm -f "$work/creating-$kind" || return 1
+  fi
+  cat "$work/create-error" >&2
+  return "$status"
 }
 
 wait_container() {
@@ -39,7 +48,12 @@ remove_owned() {
       rm -f "$work/creating-$kind"
     done <<< "$id"
     if ids=$(timeout --foreground --kill-after=1 2 docker "$kind" ls --no-trunc --quiet --filter "label=fixture-owner=$owner" ${listing[@]+"${listing[@]}"}); then
-      if [[ -z "$ids" ]]; then [[ ! -e "$work/creating-$kind" ]]; return; fi
+      if [[ -z "$ids" ]]; then
+        # A bare return in an EXIT trap can inherit the failing command's
+        # status even though the empty listing was successful.
+        [[ ! -e "$work/creating-$kind" ]] || return 1
+        return 0
+      fi
       id=$ids
     fi
     sleep 0.2

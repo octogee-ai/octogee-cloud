@@ -66,6 +66,8 @@ func (c config) server(roots *x509.CertPool, h http.Handler) (*http.Server, erro
 	security := &tls.Config{MinVersion: tls.VersionTLS13, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, SessionTicketsDisabled: true}
 	limits := newConnectionLimits(c.Clients)
 	security.GetConfigForClient = limits.observeHandshake
+	// The service resets the HTTP/1 read deadline once JSON decoding
+	// completes (TestHTTP1ReadDeadlineEndsWithBody).
 	return &http.Server{
 		Addr: c.Listen, Handler: limits.handler(h), ConnContext: connectionContext,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 75 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
@@ -131,6 +133,9 @@ func readConfig(path string) (config, error) {
 	d.DisallowUnknownFields()
 	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF || cfg.Environment != "test" || len(cfg.Clients) == 0 || len(cfg.Routes) == 0 {
 		return cfg, errors.New("expected TEST configuration with worker routes")
+	}
+	if cfg.Listen != podListen && (cfg.AdminPins != nil || cfg.ProjectID != "" || cfg.ServerCA != "" || os.Getenv("POD_IP") != "" || os.Getenv("KUBERNETES_SERVICE_HOST") != "") {
+		return cfg, errors.New("pod configuration requires the downward API listener")
 	}
 	if err := service.ValidatePrincipals(cfg.Clients); err != nil {
 		return cfg, err

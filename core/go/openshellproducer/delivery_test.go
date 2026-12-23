@@ -466,6 +466,15 @@ func TestSingleAckCheckpointMigration(t *testing.T) {
 	if err := j.save(checkpoint, raw); err != nil {
 		t.Fatal(err)
 	}
+	pending := []usage.Event{observation(3)}
+	queued, err := json.Marshal(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := j.describe(pending, queued)
+	if err != nil || j.save(next.file(), queued) != nil {
+		t.Fatal("stage legacy pending batch", err)
+	}
 	if err := j.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -484,6 +493,9 @@ func TestSingleAckCheckpointMigration(t *testing.T) {
 	probe := &Journal{root: root, lock: lock, ack: j.ack, persist: func(string, []byte) error { return syscall.ENOSPC }}
 	if err := probe.recover(lock.Sync); err != nil || probe.ack.Last != legacy.Last {
 		t.Fatal("legacy recovery requires allocation", err)
+	}
+	if len(probe.pending) != 1 || probe.appendLocked(latest) != nil || probe.appendLocked(pending) != nil {
+		t.Fatal("lost legacy retries under disk pressure")
 	}
 	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	for i := range 2 {

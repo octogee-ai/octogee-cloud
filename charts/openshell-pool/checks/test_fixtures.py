@@ -66,6 +66,35 @@ exit 1
                         if job.poll() is None:
                             os.killpg(job.pid, 9)
 
+    def test_create_rejection_distinct_from_uncertain_delivery(self):
+        library = Path(__file__).with_name("fixture-lib.sh").resolve()
+        for msg, retained in (("Error response from daemon: No such image: missing:fixture", False),
+                              ("connection closed", True)):
+            with self.subTest(msg=msg), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                docker = root / "docker"
+                docker.write_text('#!/bin/sh\nif [ "$1" = create ]; then echo "$ERROR" >&2; exit 1; fi\n')
+                docker.chmod(0o700)
+                script = """
+set -eu
+source "$1"
+owner=fixture
+network_id=
+container_id=
+work=$PWD/work
+mkdir "$work"
+touch "$work/fixture.key"
+trap cleanup EXIT
+create_owned create --pull=never missing:fixture
+"""
+                result = subprocess.run(["bash", "-c", script, "_", library], cwd=root, timeout=6,
+                                        env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], ERROR=msg),
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(msg, result.stderr)
+                self.assertEqual((root / "work").exists(), retained)
+                self.assertEqual((root / "work/creating-container").exists(), retained)
+
     def test_forced_shutdown_reconciles_late_create(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

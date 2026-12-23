@@ -85,6 +85,36 @@ func TestStartupFailsOnAmbiguousPinsBeforeOpeningResources(t *testing.T) {
 	}
 }
 
+func TestPodModeCannotUseLiteralAddress(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	write := func(listen, fields string) error {
+		cfg := `{"environment":"test","routes":{"node":{}},"clients":[{"role":"controller","sha256":"` + strings.Repeat("a", 64) + `"}],"listen":"` + listen + `"` + fields + `}`
+		if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readConfig(path)
+		return err
+	}
+	const addr = "10.117.1.5:9443"
+	t.Setenv("POD_IP", "")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	if err := write(addr, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, fields := range []string{`,"adminPins":{}`, `,"projectId":"example-test"`, `,"serverCA":"root.pem"`} {
+		if write(addr, fields) == nil {
+			t.Fatal("accepted pod fields with literal listener", fields)
+		}
+	}
+	t.Setenv("POD_IP", "10.117.1.5")
+	if write(addr, "") == nil {
+		t.Fatal("accepted literal listener in pod")
+	}
+	if err := write(podListen, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPodListenerRequiresDownwardPrivateIPv4(t *testing.T) {
 	for _, ip := range []string{"", "127.0.0.1", "0.0.0.0", "169.254.169.254", "8.8.8.8", "[fd00::1]", "10.117.1.5:9443", "10.117.1.5"} {
 		t.Setenv("POD_IP", ip)

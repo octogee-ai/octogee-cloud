@@ -301,6 +301,12 @@ func (j *Journal) recover(syncCheckpoint func() error) error {
 	tail := j.tail()
 	if len(j.pending) > 0 && (ack.Tail == nil || *ack.Tail != tail) {
 		j.ack.Tail = &tail
+		if ack.Tail == nil {
+			// Legacy journals had no tail commitment or reserve. Keep
+			// replay available on full disks and migrate on the next
+			// append or acknowledgment that writes a checkpoint.
+			return j.lock.Sync()
+		}
 		encoded, _ := json.Marshal(j.ack)
 		return j.save(checkpoint, encoded)
 	}
