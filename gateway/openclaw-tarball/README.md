@@ -342,6 +342,90 @@ once the workflow qualifies it.
 
 ## Current Gateway overlay
 
+### December 23 refresh
+
+The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261223)
+ends at `4a30ed538942b84d48513c9b742a5887acab01da` on frozen OpenClaw 2026.12.17
+[`9908832d9726ec1b5a1e26b6f0bf6f63a880f59b`](https://github.com/openclaw/openclaw/commit/9908832d9726ec1b5a1e26b6f0bf6f63a880f59b),
+991 commits past December 21–22’s `5dbff79fdfa` base. [Tip CI](https://github.com/openclaw/openclaw/actions/runs/51356896953)
+was cancelled before running jobs; the latest green push run at `9c1e63196130`
+([51355695440](https://github.com/openclaw/openclaw/actions/runs/51355695440))
+ran 1 fast job and skipped 46. The last green full main run remains
+[49229261334](https://github.com/openclaw/openclaw/actions/runs/49229261334)
+(`a72246738ca0`) and scheduled run
+[49172538837](https://github.com/openclaw/openclaw/actions/runs/49172538837)
+(`8937ecff593c`).
+
+The series carries 26 commits: all 20 commits from Cloud main’s `6384859d890`
+plus the 5 upstream PR review fixes from `ceckert/gateway-refresh-20261222-pm`
+(`677ef2a11e5`, PR #1649: `#230523` close latch, `#230553` demand recovery,
+`#226727` drop of `derivedIndexCache`, `#186893` hydrated upload-file bytes,
+and `#207806` superseded `model-runtime-policy` drop) plus `4a30ed53894`
+regenerating SQLite catalogs, config doc baselines, database worker inventory,
+and `agent-config-application.ts` deferred-acknowledgement forwarding.
+`git range-diff` against `5dbff79fdfa..677ef2a11e5` paired all 25 commits
+(16 identical, 9 adapted to upstream `.last-good` health baseline, deferred
+config write acknowledgement, `startupRequiredAgentId` guard, Bun 1.5
+`readProcessClockNs()`, `pluginOwnerId` list filter, and native desktop
+`takeControl`/`assertComputerInputAllowed` arbitration).
+
+- [#226726](https://github.com/openclaw/openclaw/pull/226726) (closed fork-only)
+  matches `5b1d27e328a55b0ca891c0b76dce7faa7b4a21cb` and remains needed: native
+  `src/state/openclaw-agent-execution.ts` still lacks concurrent-creation
+  reconciliation.
+- [#226727](https://github.com/openclaw/openclaw/pull/226727) matches
+  `8ccbed3132647c6c2b4f6f1de0400505ecdad07d` (POSIX parent-path cache without
+  the regressing `derivedIndexCache`), alongside `#230560` per-workspace
+  metadata miss caching; both remain absent on native.
+
+All 11 SQLite catalog files matched byte-for-byte on both native and overlay
+under Node `v24.22.2` (SQLite `3.53.4`) and Node `v26.12.1` (SQLite `3.54.0`).
+Under Node `v24.22.2` (`pnpm@12.15.0`):
+
+- `pnpm tsgo:prod` (`tsgo:core`, `tsgo:ui`, `tsgo:extensions`), `oxlint`
+  (`0` warnings, `0` errors), `oxfmt --check`, `config:channels:check`,
+  `config:schema:check`, `config:docs:check`, `db:postgres:check` (282 tests +
+  `canonical`, `workboard`, `logbook` verification), and 216 focused overlay
+  regression tests passed (including `#226726`, `#226727`, `#230523`, `#230553`,
+  desktop arbitration + observer custody, reclamation deadline, WAL admission,
+  Mattermost actions, and OpenShell multi-tenant tests).
+- `ci/gateway-refresh.mjs build` passed: `pnpm build package` matched clean
+  HEAD `4a30ed538942b84d48513c9b742a5887acab01da` in `dist/build-info.json`,
+  and isolated `server-reload-hot.superseded-tail.test.ts` passed 17/17.
+- Root and Mattermost packers passed all three plugin SDK contracts, broker
+  runtime contract, bundled channel entry smoke, 25 staged `vendor/npm.tgz`
+  controls, and `scripts/check-openclaw-package-tarball.mjs`. Only `sourceSha`
+  (and `package.json` digest in `provenance.json`) changed in
+  `gateway/openclaw-plugin-types/`. Go Browser/Tool route tests passed (`0.307s`).
+- AOT carry patches `0001` and `0003` were trimmed to remove hunks already
+  landed upstream (`src/infra/update-launcher-repair.ts` size bound and
+  `src/plugins/native-module-require.ts` `file:` URL query/hash preservation;
+  `0002` is already applied via `#228203`).
+  [Linux x64 Bun 1.5 AOT](https://github.com/octogee-ai/octogee-cloud/actions/runs/51409785055)
+  succeeded on the first attempt in 40m57s with `apply_carry_patches=true`.
+
+All three write-once archives and their
+[mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-4a30ed538942-20261223)
+passed generation-specific and SHA-256 readback verification.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-8b23f0a5.tgz` | `1798063166826154` | `8b23f0a5c9d4012a55b91348658541c6f8d24ea0f518d6e65eae615c94d66531` |
+| `openclaw-mattermost-5c0fa91e.tgz` | `1798062826267752` | `5c0fa91e15de442ab24a3279ad728363c445bcbb42e4dd10f8e862a8ffd148c7` |
+| `openclaw-aot-f1d600a0.tgz` | `1798063120187286` | `f1d600a084b9d1a2af9f51b58e5ba3527abd22a27373184595b73c72f80d9bab` |
+
+The 2026-12-23 OpenRouter snapshot synchronized 299 models across TypeScript
+and all three Go mirrors (`prebootconfig` and `llm-broker` catalog tests passed).
+Three new bundled direct model candidates (`claude-opus-5-6`,
+`claude-sonnet-5-6`, `gpt-6.2-cyber`) alongside the ten existing candidates
+(`claude-fable-5`, `claude-mythos-5`, `gpt-5.5`, `gpt-5.5-pro`, `gpt-5.4`,
+`gpt-5.4-pro`, `gpt-5.4-nano`, `gpt-4.1`, `gemini-helium`, `gemini-4-argon`)
+remain deferred pending platform support and pricing verification.
+
+- [Installer (pre-publish)](https://console.cloud.google.com/cloud-build/builds;region=us-central1/c092627f-d080-47e3-be1b-d3c034d5a300?project=octogee) and [Installer (from-pin)](https://console.cloud.google.com/cloud-build/builds;region=us-central1/919d0326-1de5-4271-a3c0-4b63cbbcc09d?project=octogee): `SUCCESS` (first attempt).
+- [PostgreSQL 16](https://console.cloud.google.com/cloud-build/builds;region=us-central1/ef7a3c61-42ac-4ad8-b32a-e7350f7fd346?project=octogee): `SUCCESS` (first attempt) from `openclaw-fork-ff0f8c62.tgz#1794261747834210` (`e9c9cd30ff6d`), 5 passed / 1 skipped. Agent catalog generation `1798064524157547` (`definitionsUnchanged=true`, 15 routines / 19 triggers / 339 expressions); Builder state catalog generation `1798064524239987` (`definitionsUnchanged=false`, 850 expressions, committed and rebuilt).
+- Images qualification run: recorded on the Cloud PR.
+
 ### December 22 refresh (closed-database memory watch/session loop fix)
 
 The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261222)
@@ -1702,10 +1786,24 @@ verify preserved agent identity, history, and source write refusal.
 
 ### Upstream contributions
 
-#189036, #191463, #193596, #193875, #197425 and #216005 are in the frozen
-upstream tip. Open contributions include #186891 and #186893 for Mattermost
-parity and #167431 for reload custody. #189418 and #197010 closed without merge.
-The December 11 assessment records the other closed contributions.
+#189036, #191463, #193596, #193875, #197425, #207806, #216005, #217705 and
+#228203 are in upstream main (with #207806, #216005, #217705 and #228203
+superseding earlier fork/carry hunks, plus upstream launcher size bounds in
+`update-launcher-repair.ts` and `file:` URL query/hash preservation in
+`native-module-require.ts`).
+
+Active open `openclaw/openclaw` PRs (15):
+
+- **Gateway reload & lifecycle:** [#167431](https://github.com/openclaw/openclaw/pull/167431) (account-scoped channel removal), [#211130](https://github.com/openclaw/openclaw/pull/211130) (skip model rebuild on agent removal), [#230553](https://github.com/openclaw/openclaw/pull/230553) (skip draining agents during prepared model runtime reload, `Closes #230538`), [#230576](https://github.com/openclaw/openclaw/pull/230576) (settle superseded reload waiting roots, `Closes #219752`).
+- **Memory & storage:** [#230523](https://github.com/openclaw/openclaw/pull/230523) (stop memory watch/session recovery loops on database close), [#230591](https://github.com/openclaw/openclaw/pull/230591) (PostgreSQL pre-bootstrap engine selection and first-write health baseline, `Closes #230578`), [#219359](https://github.com/openclaw/openclaw/pull/219359) (stable FTS5 SQLite catalog fingerprints), [#211128](https://github.com/openclaw/openclaw/pull/211128) (persistent child for backup-engine SQLite reads).
+- **Plugin discovery & SDK:** [#211122](https://github.com/openclaw/openclaw/pull/211122) (reuse plugin metadata on agent-only reload), [#226727](https://github.com/openclaw/openclaw/pull/226727) (POSIX parent-path cache during discovery), [#230560](https://github.com/openclaw/openclaw/pull/230560) (cache per-workspace metadata inputs on miss), [#230582](https://github.com/openclaw/openclaw/pull/230582) (`isFinalReply` on `message_sent` hooks).
+- **Mattermost & Bun AOT carry patches:** [#186893](https://github.com/openclaw/openclaw/pull/186893) (Mattermost message actions and multi-file sends), [#228198](https://github.com/openclaw/openclaw/pull/228198) (skip large executables in legacy launcher repair, AOT carry `0001`), [#228206](https://github.com/openclaw/openclaw/pull/228206) (Bun bundled JS plugin scanner, AOT carry `0003`); plus [oven-sh/bun#51326](https://github.com/oven-sh/bun/pull/51326) (preserve query on `onResolve` file URL).
+
+Closed without merge: #186891 (dropped XL Mattermost bundle), #189418, #193636
+(replaced by zero-flag #230591), #197010, #217700 (replaced by #230582),
+#217709 (replaced by #230576), #226726 (fork-only exception), and #230685
+(standalone Bun node-host launcher, AOT carry `0004`). The December 11
+assessment records earlier closed contributions.
 
 ## Native CUA desktop discovery
 
