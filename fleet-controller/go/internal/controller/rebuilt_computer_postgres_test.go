@@ -24,6 +24,7 @@ type rebuiltFleet struct {
 	*closingVM
 	former []*rebuiltGuest
 	verify func(compute.VmDescription)
+	lost   string
 	gone   []string
 	erased []string
 }
@@ -97,6 +98,10 @@ func (v *rebuiltFleet) EraseDetachedOwnerHome(_ context.Context, home map[string
 	if !slices.Contains(v.erased, id) {
 		v.erased = append(v.erased, id)
 	}
+	if v.lost == id {
+		v.lost = ""
+		return errors.New("provider response lost")
+	}
 	return check()
 }
 
@@ -114,7 +119,7 @@ func (f *rebuiltAccount) candidateName(id string) string {
 }
 
 func newRebuiltAccount(t *testing.T) *rebuiltAccount {
-	f := &rebuiltAccount{closingFixture: newClosingFixture(t)}
+	f := &rebuiltAccount{closingFixture: newClosingFixtureAt(t, time.Now().AddDate(0, 0, -100))}
 	f.fleet = &rebuiltFleet{closingVM: f.vm}
 	f.d.vm = f.fleet
 	f.vm.disks.Home = rebuiltDisk("1240", "home")
@@ -209,6 +214,16 @@ func TestPostgresClosingAccountErasesEveryRebuiltComputer(t *testing.T) {
 			gone: []string{"122", "785480"}, erased: []string{"87", "1240"}},
 		"rebuilt from a computer whose gateway sorts last": {before: func(f *rebuiltAccount) { f.replaced("gw-z-former", "122", "87", false) },
 			gone: []string{"122", "785480"}, erased: []string{"87", "1240"}},
+		"provider response lost after the last disk": {before: func(f *rebuiltAccount) {
+			f.replaced("gw-a-former", "122", "87", false)
+			f.fleet.lost = "1240"
+		}, gone: []string{"122", "785480"}, erased: []string{"87", "1240"}},
+		"rebuilt from a computer without a stop time": {before: func(f *rebuiltAccount) { f.replaced("gw-a-former", "122", "87", false); f.stopTime(0) },
+			gone: []string{"122", "785480"}, erased: []string{"87", "1240"}},
+		"rebuilt from a computer with a future stop time": {before: func(f *rebuiltAccount) {
+			f.replaced("gw-a-former", "122", "87", false)
+			f.stopTime(f.now + int64(400*24*time.Hour/time.Millisecond))
+		}, gone: []string{"122", "785480"}, erased: []string{"87", "1240"}},
 		"rebuilt twice": {before: func(f *rebuiltAccount) {
 			f.replaced("gw-a-former", "122", "87", false)
 			f.replaced("gw-z-former", "123", "88", true)
@@ -224,7 +239,10 @@ func TestPostgresClosingAccountErasesEveryRebuiltComputer(t *testing.T) {
 				t.Fatalf("erased %v before the deadline: %v", f.fleet.gone, err)
 			}
 			f.now = f.plan.EraseAfter
-			_, err := f.until(f.plan.ErasureOperationID, time.Hour)
+			status, err := f.until(f.plan.ErasureOperationID, time.Hour)
+			if status != "succeeded" {
+				t.Errorf("erasure %s: %v", status, err)
+			}
 			for _, got := range []struct{ all, want []string }{{f.fleet.gone, tc.gone}, {f.fleet.erased, tc.erased}} {
 				own := len(got.want) - 1
 				if len(got.all) != len(got.want) || got.all[own] != got.want[own] || !slices.Equal(slices.Sorted(slices.Values(got.all)), slices.Sorted(slices.Values(got.want))) {
@@ -264,6 +282,10 @@ func TestPostgresErasureKeepsAComputerItCannotProve(t *testing.T) {
 		"former computer of an owner without a home": {former: true, change: func(_, _ *rebuiltGuest, f *rebuiltAccount) {
 			f.ownerHome(closingRow{"homeDisk": platformstate.Clear})
 		}},
+		"former computer of an owner whose disk has no source": {former: true, change: func(_, former *rebuiltGuest, f *rebuiltAccount) {
+			f.recordedHome(former, rebuiltDisk("87", "home"))
+			f.ownerHome(closingRow{"homeDisk": closingRow{"id": "1240", "zone": "zone"}})
+		}},
 		"former computer that serves the owner": {former: true, change: func(_, former *rebuiltGuest, f *rebuiltAccount) { f.serving(f.id, former) }},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -292,6 +314,14 @@ func (f *rebuiltAccount) rename(name string) {
 	owner.Home.Computer["instanceName"], f.vm.state.Name = name, name
 	f.ownerHome(closingRow{"computer": owner.Home.Computer})
 	f.patchRetirement(f.id, func(output closingRow) { nestedMap(output, "parked")["instanceName"] = name })
+}
+
+func (f *rebuiltAccount) stopTime(at int64) {
+	f.t.Helper()
+	rt, err := f.db.FleetRegistry.Get(f.t.Context(), "gw-a-former")
+	f.check(err)
+	rt.VM["updatedAt"] = at
+	f.check(f.db.FleetRegistry.Patch(f.t.Context(), "gw-a-former", closingRow{"vm": rt.VM}, nil))
 }
 
 func (f *rebuiltAccount) ownerHome(home closingRow) {
@@ -344,6 +374,13 @@ func TestPostgresClosingAccountKeepsAFormerComputerItCannotProve(t *testing.T) {
 			custody(f, "home", f.vm.disks.Home)
 			former.home = f.vm.disks.Home
 		},
+		"with the current disk of an owner whose record has no source": func(f *rebuiltAccount, former *rebuiltGuest) {
+			former.home = rebuiltDisk("87", "home")
+			custody(f, "home", former.home)
+			f.off()
+			f.patchRoot(closingRow{"desiredStatus": "paused"})
+			f.ownerHome(closingRow{"homeDisk": closingRow{"id": "1240", "zone": "zone"}})
+		},
 		"with another home": func(_ *rebuiltAccount, former *rebuiltGuest) { former.home = rebuiltDisk("89", "home-89") },
 		"that serves the owner": func(f *rebuiltAccount, former *rebuiltGuest) {
 			f.off()
@@ -386,8 +423,8 @@ func TestPostgresFormerComputerOutlivesAReopenedAccount(t *testing.T) {
 	_, err := f.until(f.plan.SuspensionOperationID, time.Hour)
 	rt, e := f.db.FleetRegistry.Get(t.Context(), "gw-a-former")
 	f.check(e)
-	if reads < 2 || rt == nil {
-		t.Fatalf("former record %v after %d reads: %v", rt != nil, reads, err)
+	if reads < 2 || rt == nil || len(f.fleet.gone)+len(f.fleet.erased) > 0 {
+		t.Fatalf("former record %v after %d reads, removed %v and disks %v: %v", rt != nil, reads, f.fleet.gone, f.fleet.erased, err)
 	}
 }
 

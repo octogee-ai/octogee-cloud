@@ -134,7 +134,7 @@ func closingReplacedHome(owner *platformstate.PlatformUserRecord, rt *platformst
 }
 
 func otherHome(home, current map[string]any) bool {
-	return adminapi.ValidRebuildDisk(home) && textField(current, "id") != "" && home["id"] != current["id"] && home["source"] != current["source"]
+	return adminapi.ValidRebuildDisk(home) && textField(current, "id") != "" && textField(current, "source") != "" && home["id"] != current["id"] && home["source"] != current["source"]
 }
 
 func matchesRetirement(root *platformstate.GatewayRoot, op platformstate.OperationRecord) bool {
@@ -347,7 +347,7 @@ func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (
 		return nil, invalid
 	}
 	if replaced {
-		return map[string]any{"instanceId": id, "instanceName": name, "zone": zone, "gatewayId": root.GatewayID, "parkedAt": rt.VM["updatedAt"], "home": home}, nil
+		return map[string]any{"instanceId": id, "instanceName": name, "zone": zone, "gatewayId": root.GatewayID, "home": home}, nil
 	}
 	last := nestedMap(rt.VMHome, "lastCheckpoint")
 	checkpoint := map[string]any{"outcome": "stale", "requestedAt": nil, "completedAt": nil}
@@ -527,6 +527,7 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		}
 		output := map[string]any{"gatewayId": id, "retirementClaimVersion": op.Input["retirementClaimVersion"], "ownerUid": value(r.root.OwnerUID), "parked": parked}
 		if replacedComputer(r.rt) {
+			parked["parkedAt"] = at
 			output["parked"], output["replacedComputer"] = nil, parked
 		} else if parked != nil && r.user.Home.Computer == nil {
 			if err := tx.Users.Patch(ctx, r.user.UID, map[string]any{"home": map[string]any{"computer": parked}}, &platformstate.UserFence{Revision: r.user.Revision}); err != nil {

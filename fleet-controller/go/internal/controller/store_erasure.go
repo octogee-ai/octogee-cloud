@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -418,7 +419,7 @@ func (d *deploymentReconciler) eraseAgentStores(ctx context.Context, op platform
 		}
 		return nil
 	}
-	catalog, err := migration.LoadCatalog("/app/fleet-controller/agent-store-routines.json")
+	catalog, err := migration.LoadCatalog(filepath.Join(d.routinesDir, "agent-store-routines.json"))
 	if err != nil {
 		return err
 	}
@@ -455,7 +456,7 @@ func (e *storeErasure) erase(ctx context.Context, catalog migration.TrustedCatal
 		defer conn.Close(ctx)
 		scope := conn.Config().Database
 		custody := migration.ErasureCustody{
-			BuilderStateCatalogPath: "/app/fleet-controller/builder-state-routines.json",
+			BuilderStateCatalogPath: filepath.Join(e.d.routinesDir, "builder-state-routines.json"),
 			UID:                     e.uid, Slug: e.slug, Owner: storeRole("builder", scope+":"+e.uid), AssertCurrent: check, AssertStopped: func(targets []migration.ErasureTarget) ([]string, error) { return e.stopped(ctx, scope, targets) }, Bind: func(targets []migration.ErasureTarget) ([]migration.ErasureTarget, error) {
 				return e.bind(ctx, targets)
 			}}

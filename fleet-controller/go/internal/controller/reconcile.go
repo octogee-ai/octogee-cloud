@@ -72,6 +72,7 @@ type deploymentReconciler struct {
 	routesMu                  sync.Mutex
 	operationsMu              sync.Mutex
 	inFlightOps               map[string]struct{}
+	routinesDir               string
 	failedClosingSamples      []adminapi.StalledOperationSample
 	heldDrainSamples          []adminapi.StalledOperationSample
 	wakeOperations            func()
