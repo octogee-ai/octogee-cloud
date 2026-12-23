@@ -78,3 +78,40 @@ func nextWorkspaceEvent(t *testing.T, ctx context.Context, sub *WatchSubscriptio
 	}
 	return WatchEvent{}
 }
+
+func TestPostgresWatchReportsAChangeAfterAnOlderTransactionEnds(t *testing.T) {
+	db, cleanup := openTestPool(t, "go_watch_older_transaction")
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(db.Workspaces.Put(ctx, map[string]any{"slug": "alice", "id": "ws1", "ownerUid": "owner", "ownerActive": true}))
+	sub, err := db.Watch(ctx, WatchRequest{Aggregate: "workspaceMembers"}, WatchOptions{PollInterval: 50 * time.Millisecond})
+	must(err)
+	defer sub.Close()
+	nextWorkspaceEvent(t, ctx, sub, WatchEventSnapshot)
+
+	older, err := db.Pool().Begin(ctx)
+	must(err)
+	defer func() { _ = older.Rollback(context.Background()) }()
+	_, err = older.Exec(ctx, "SELECT pg_current_xact_id()")
+	must(err)
+	must(db.Workspaces.PutMember(ctx, map[string]any{"workspaceSlug": "alice", "uid": "u2", "role": "member", "canonicalSource": "mattermost-general", "canonicalState": "active"}))
+	select {
+	case ev := <-sub.Events:
+		t.Fatalf("reported %+v while an older transaction could still commit", ev.Changes)
+	case err := <-sub.Errors:
+		t.Fatal(err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	must(older.Rollback(ctx))
+	ev := nextWorkspaceEvent(t, ctx, sub, WatchEventChanges)
+	if len(ev.Changes) != 1 || ev.Changes[0].Type != WatchChangeAdded || ev.Changes[0].Key != "alice/u2" {
+		t.Fatalf("expected the delayed member, got %+v", ev.Changes)
+	}
+}

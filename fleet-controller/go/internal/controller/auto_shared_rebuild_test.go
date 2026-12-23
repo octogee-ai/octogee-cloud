@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -167,7 +168,15 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 		check(json.NewEncoder(w).Encode(response))
 		return w.Result(), nil
 	})
+	owner, err := db.Users.Get(ctx, uid)
+	check(err)
+	returned := textField(owner.Fences.PendingNativeSchedulerRetirement, "returnOperationId")
 	for _, phase := range []string{"saved", "prepared", "excluding", "excluded", "holding"} {
+		check(db.Journal.PatchOperation(ctx, returned, map[string]any{"status": "failed"}, nil))
+		if err := d.durableRebuildStep(ctx, op); !errors.Is(err, errRebuildOwner) {
+			t.Fatalf("before %s: moved on without a confirmed receipt: %v", phase, err)
+		}
+		check(db.Journal.PatchOperation(ctx, returned, map[string]any{"status": "succeeded"}, nil))
 		if len(selectOperations([]platformstate.OperationRecord{op}, d.now().UnixMilli())) != 1 {
 			t.Fatal("worker not selected", phase)
 		}
@@ -203,7 +212,7 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 		t.Fatal("missing held scheduler")
 	}
 	before := op.Revision
-	_, err := loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: d.now().UnixMilli() + 1, Now: d.now})
+	_, err = loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: d.now().UnixMilli() + 1, Now: d.now})
 	check(err)
 	recovered, err := db.Journal.GetOperation(ctx, op.ID)
 	check(err)
