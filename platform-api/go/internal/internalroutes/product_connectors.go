@@ -209,7 +209,9 @@ func registerProductConnectors(mux *http.ServeMux, d PlatformStateAPIDeps) {
 			server.WriteError(w, 400, "invalid_secret_payload")
 			return
 		}
-		if err := d.Store.PutUserSecret(r.Context(), r.PathValue("uid"), s); err != nil {
+		if err := d.Store.PutUserSecret(r.Context(), r.PathValue("uid"), s); writeOwnerRefusal(w, err) {
+			return
+		} else if err != nil {
 			server.WriteError(w, 503, "secret_put_failed")
 			return
 		}

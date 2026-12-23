@@ -35,6 +35,40 @@ type userCleanup struct {
 	Artifacts  []string `json:"chatArtifactIds"`
 }
 
+// projectBots finds the chat accounts of the workspace's project agents whose
+// ids were not captured. A setup that a closing overtook leaves one. The
+// accounts in doubt, by name, must not be deleted: another workspace could own
+// the name, or no agent setup created the account. An error leaves the accounts
+// found so far usable.
+func (d *deploymentReconciler) projectBots(ctx context.Context, chat *hosts.MattermostChatHost, c userCleanup) (own []string, doubt map[string]string, err error) {
+	doubt = map[string]string{}
+	var created []string
+	var failures []error
+	for _, project := range c.Projects {
+		name := hosts.ProjectAgentUsername(c.Slug, project)
+		id, err := chat.BotID(ctx, name)
+		if err != nil || id == "" || slices.Contains(c.Agents, id) {
+			failures = append(failures, err)
+			continue
+		}
+		ours, err := chat.IsProjectAgent(ctx, id)
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		doubt[name] = id
+		if ours {
+			created = append(created, name)
+		}
+	}
+	names, err := d.store.OwnAgentNames(ctx, c.UID, c.Slug, created)
+	for _, name := range names {
+		own = append(own, doubt[name])
+		delete(doubt, name)
+	}
+	return own, doubt, errors.Join(append(failures, err)...)
+}
+
 func platformCredentialNames(uid, slug string) []string {
 	names := []string{}
 	if slug != "" {

@@ -692,6 +692,11 @@ export const platformApiV1 = {
   createProject: endpoint("POST", "/internal/platform/workspaces/:slug/projects", workspaceProject),
   patchProject: endpoint("PATCH", "/internal/platform/workspaces/:slug/projects/:projectSlug", workspaceProject),
   provisionProject: endpoint("POST", "/internal/platform/workspaces/:slug/projects/provision", object),
+  retryProjectProvisioning: endpoint(
+    "POST",
+    "/internal/platform/workspaces/:slug/projects/:projectSlug/retry-provisioning",
+    object,
+  ),
   deleteProject: endpoint("DELETE", "/internal/platform/workspaces/:slug/projects/:projectSlug", empty),
   archiveProject: endpoint("POST", "/internal/platform/workspaces/:slug/projects/:projectSlug/archive", workspaceProject),
   restoreProject: endpoint("POST", "/internal/platform/workspaces/:slug/projects/:projectSlug/restore", workspaceProject),

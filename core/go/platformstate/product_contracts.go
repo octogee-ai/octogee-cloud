@@ -63,11 +63,11 @@ func (r *WorkspacesRepo) ReserveWorkspace(ctx context.Context, workspace map[str
 }
 
 // ReserveProject creates a project row. It returns ErrUserMoving while a move
-// holds the owner.
+// holds the owner, and ErrAccountInactive if the owner's account is not active.
 func (r *WorkspacesRepo) ReserveProject(ctx context.Context, project map[string]any) error {
 	owner, _ := project["ownerUid"].(string)
 	return r.session.Atomically(ctx, "workspaces.projects.reserve", func(session Session) error {
-		if err := refuseWhileMoving(ctx, session, owner); err != nil {
+		if err := refuseSetup(ctx, session, owner); err != nil {
 			return err
 		}
 		return InsertRecord(ctx, session, "workspaces.projects.reserve", workspaceProjectsTable, project, false)

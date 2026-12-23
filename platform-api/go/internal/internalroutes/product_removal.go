@@ -18,6 +18,10 @@ type projectLifecycleStore interface {
 	RevokeProjectMember(context.Context, *platformstate.WorkspaceProject, string, func(platformstate.ProjectGrant) error) (bool, error)
 }
 
+func (a *FullPlatformStateAdapter) RefuseSetup(ctx context.Context, uid string) error {
+	return a.Store.Users.RefuseSetup(ctx, uid)
+}
+
 func (a *FullPlatformStateAdapter) RefuseWhileMoving(ctx context.Context, uid string) error {
 	return a.Store.Users.RefuseWhileMoving(ctx, uid)
 }
@@ -193,7 +197,7 @@ func archiveProductProject(w http.ResponseWriter, r *http.Request, d PlatformSta
 		return
 	}
 	ctx := r.Context()
-	if err := d.Store.RefuseWhileMoving(ctx, p.OwnerUID); writeOwnerBusy(w, err) {
+	if err := d.Store.RefuseWhileMoving(ctx, p.OwnerUID); writeOwnerRefusal(w, err) {
 		return
 	} else if err != nil {
 		server.WriteError(w, 503, "store_unavailable")
@@ -219,7 +223,7 @@ func archiveProductProject(w http.ResponseWriter, r *http.Request, d PlatformSta
 		server.WriteError(w, 502, "project_channel_failed")
 		return
 	}
-	if err := store.ArchiveProject(ctx, p, channels, patch); writeOwnerBusy(w, err) {
+	if err := store.ArchiveProject(ctx, p, channels, patch); writeOwnerRefusal(w, err) {
 		return
 	} else if err != nil {
 		server.WriteError(w, 409, "archive_conflict")
@@ -282,12 +286,12 @@ func removeProductProjectMember(w http.ResponseWriter, r *http.Request, d Platfo
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func writeOwnerBusy(w http.ResponseWriter, err error) bool {
+func writeOwnerRefusal(w http.ResponseWriter, err error) bool {
 	if errors.Is(err, errGatewayRepairing) {
 		server.WriteError(w, 409, "gateway_repairing")
 		return true
 	}
-	status, code := server.RetryLater(w, err)
+	status, code := server.OwnerRefusal(w, err)
 	if code == "" {
 		return false
 	}
@@ -306,7 +310,7 @@ func removeProductProject(w http.ResponseWriter, r *http.Request, d PlatformStat
 		return
 	}
 	ctx := r.Context()
-	if err := store.PrepareRemoval(ctx, p, func(g platformstate.ProjectGrant) error { return d.revokeProjectGrant(ctx, p, g) }); writeOwnerBusy(w, err) {
+	if err := store.PrepareRemoval(ctx, p, func(g platformstate.ProjectGrant) error { return d.revokeProjectGrant(ctx, p, g) }); writeOwnerRefusal(w, err) {
 		return
 	} else if err != nil {
 		server.WriteError(w, 409, "project_access_changed")
@@ -348,7 +352,7 @@ func removeProductProject(w http.ResponseWriter, r *http.Request, d PlatformStat
 			return
 		}
 	}
-	if err := store.FinalizeRemoval(ctx, current, channels); writeOwnerBusy(w, err) {
+	if err := store.FinalizeRemoval(ctx, current, channels); writeOwnerRefusal(w, err) {
 		return
 	} else if err != nil {
 		server.WriteError(w, 503, "project_delete_failed")

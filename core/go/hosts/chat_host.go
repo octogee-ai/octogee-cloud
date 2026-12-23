@@ -70,6 +70,21 @@ type ChannelEraseSpec struct {
 	UserIDs     []string
 }
 
+// ProjectAgentUsername names the chat account of a project's agent.
+func ProjectAgentUsername(workspaceSlug, projectSlug string) string {
+	return workspaceSlug + "-proj-" + projectSlug + "-coach"
+}
+
+const maxChatUsername = 64
+
+// ProjectAgentDescription marks the bots that an agent setup creates. Setups
+// before December 13, 2026 wrote a longer one, which starts with
+// olderProjectAgentDescription and names the workspace and the project.
+const (
+	ProjectAgentDescription      = "Project agent"
+	olderProjectAgentDescription = "Octogee project agent for "
+)
+
 type ChatHostConfig struct {
 	BaseURL    string
 	AdminToken string
@@ -514,19 +529,47 @@ func (c *MattermostChatHost) ArchiveChannelByID(ctx context.Context, channelID s
 	return channelID, err
 }
 
-func (c *MattermostChatHost) IssueToken(ctx context.Context, userID, description string) (string, error) {
+// ChatToken is an issued access token. ID names it for RevokeToken.
+type ChatToken struct{ ID, Token string }
+
+func (c *MattermostChatHost) IssueToken(ctx context.Context, userID, description string) (ChatToken, error) {
 	res, err := c.callJSON(ctx, http.MethodPost, "/users/"+url.PathEscape(userID)+"/tokens", map[string]any{"description": description})
 	if err != nil {
-		return "", err
+		return ChatToken{}, err
 	}
-	tok, _ := res["token"].(string)
-	if tok == "" {
-		return "", fmt.Errorf("mm token answer has no token")
+	var issued ChatToken
+	issued.ID, _ = res["id"].(string)
+	issued.Token, _ = res["token"].(string)
+	if issued.ID == "" || issued.Token == "" {
+		return ChatToken{}, fmt.Errorf("mm token answer has no id or no token")
 	}
-	return tok, nil
+	return issued, nil
 }
 
-func (c *MattermostChatHost) RevokeTokens(ctx context.Context, userID, description string) ([]string, error) {
+// TokenWorks reports whether the chat host still accepts this user's token.
+func (c *MattermostChatHost) TokenWorks(ctx context.Context, userID, token string) (bool, error) {
+	client := *c
+	client.adminToken = token
+	resp, data, err := client.rawFetch(ctx, http.MethodGet, "/users/me", nil)
+	if err != nil || resp.StatusCode == http.StatusUnauthorized {
+		return false, err
+	}
+	var user struct {
+		ID string `json:"id"`
+	}
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(data, &user) != nil {
+		return false, fmt.Errorf("mm token check failed: %d", resp.StatusCode)
+	}
+	return user.ID == userID, nil
+}
+
+func (c *MattermostChatHost) RevokeToken(ctx context.Context, tokenID string) error {
+	_, err := c.callJSON(ctx, http.MethodPost, "/users/tokens/revoke", map[string]any{"token_id": tokenID})
+	return err
+}
+
+// TokenIDs lists the live tokens of a user that have the description.
+func (c *MattermostChatHost) TokenIDs(ctx context.Context, userID, description string) ([]string, error) {
 	listed, err := c.strictJSON(ctx, http.MethodGet, "/users/"+url.PathEscape(userID)+"/tokens", nil)
 	if err != nil {
 		return nil, err
@@ -535,21 +578,14 @@ func (c *MattermostChatHost) RevokeTokens(ctx context.Context, userID, descripti
 	if !ok {
 		return nil, fmt.Errorf("mm list tokens returned an invalid token list")
 	}
-	var revoked []string
-	var failures []error
+	var ids []string
 	for _, item := range tokens {
 		t, _ := item.(map[string]any)
-		id, _ := t["id"].(string)
-		if t["description"] != description || id == "" {
-			continue
+		if id, _ := t["id"].(string); id != "" && t["description"] == description {
+			ids = append(ids, id)
 		}
-		if _, err := c.callJSON(ctx, http.MethodPost, "/users/tokens/revoke", map[string]any{"token_id": id}); err != nil {
-			failures = append(failures, err)
-			continue
-		}
-		revoked = append(revoked, id)
 	}
-	return revoked, errors.Join(failures...)
+	return ids, nil
 }
 
 func (c *MattermostChatHost) UserExists(ctx context.Context, userID string) (bool, error) {
@@ -564,6 +600,52 @@ func (c *MattermostChatHost) UserExists(ctx context.Context, userID string) (boo
 		return false, fmt.Errorf("mm user lookup %s failed: %d %s", userID, resp.StatusCode, string(data))
 	}
 	return true, nil
+}
+
+// BotID returns the id of the bot with this username, or "" if there is none.
+func (c *MattermostChatHost) BotID(ctx context.Context, username string) (string, error) {
+	// Mattermost answers 400, not 404, for a name longer than it allows.
+	if len(username) > maxChatUsername {
+		return "", nil
+	}
+	resp, data, err := c.rawFetch(ctx, http.MethodGet, "/users/username/"+url.PathEscape(username), nil)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return "", nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("mm bot lookup %s failed: %d %s", username, resp.StatusCode, string(data))
+	}
+	var user struct {
+		ID    string `json:"id"`
+		IsBot bool   `json:"is_bot"`
+	}
+	if err := json.Unmarshal(data, &user); err != nil || user.ID == "" {
+		return "", fmt.Errorf("mm bot lookup %s returned an invalid user", username)
+	}
+	if !user.IsBot {
+		return "", nil
+	}
+	return user.ID, nil
+}
+
+// IsProjectAgent reports whether an agent setup of this platform created the
+// bot. A bot can have an agent's username by chance.
+func (c *MattermostChatHost) IsProjectAgent(ctx context.Context, botID string) (bool, error) {
+	bot, err := c.find(ctx, "/bots/"+url.PathEscape(botID)+"?include_deleted=true")
+	if err != nil || bot == nil {
+		return false, err
+	}
+	if description, _ := bot["description"].(string); description != ProjectAgentDescription && !strings.HasPrefix(description, olderProjectAgentDescription) {
+		return false, nil
+	}
+	admin, err := c.callJSON(ctx, http.MethodGet, "/users/me", nil)
+	if admin, err = identified("admin", admin, err); err != nil {
+		return false, err
+	}
+	return bot["owner_id"] == admin["id"], nil
 }
 
 func (c *MattermostChatHost) tolerantDelete(ctx context.Context, path, label string) error {
@@ -629,17 +711,14 @@ func (c *MattermostChatHost) Erase(ctx context.Context, spec ChannelEraseSpec) e
 			return err
 		}
 	}
+	var failures []error
 	for _, uid := range spec.UserIDs {
-		if err := c.tolerantDelete(ctx, "/users/"+url.PathEscape(uid)+"?permanent=true", "user "+uid); err != nil {
-			return err
-		}
+		failures = append(failures, c.tolerantDelete(ctx, "/users/"+url.PathEscape(uid)+"?permanent=true", "user "+uid))
 	}
 	if spec.TeamID != "" {
-		if err := c.tolerantDelete(ctx, "/teams/"+url.PathEscape(spec.TeamID)+"?permanent=true", "team "+spec.TeamID); err != nil {
-			return err
-		}
+		failures = append(failures, c.tolerantDelete(ctx, "/teams/"+url.PathEscape(spec.TeamID)+"?permanent=true", "team "+spec.TeamID))
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 func (c *MattermostChatHost) ListTeamIDs(ctx context.Context) ([]string, error) {

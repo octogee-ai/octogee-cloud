@@ -42,8 +42,10 @@ type PlatformStateAPIStore interface {
 	PutUserAccount(ctx context.Context, acc platformstate.UserAccountRecord, create bool) error
 	GetUserSecret(ctx context.Context, uid, secretID string) (*platformstate.UserSecret, error)
 	PutUserSecret(ctx context.Context, uid string, secret platformstate.UserSecret) error
+	PutProjectAgentToken(ctx context.Context, p *platformstate.WorkspaceProject, secret platformstate.UserSecret) error
 	DeleteUserSecret(ctx context.Context, uid, secretID string) error
 	RefuseWhileMoving(ctx context.Context, uid string) error
+	RefuseSetup(ctx context.Context, uid string) error
 	ListUserConnectors(context.Context, string, string) ([]map[string]any, error)
 	PutConnector(context.Context, map[string]any) error
 	CreateConnectFlow(ctx context.Context, flow map[string]any) error
@@ -69,6 +71,7 @@ type PlatformStateAPIStore interface {
 	ListWorkspaceProjects(ctx context.Context, workspaceSlug string) ([]platformstate.WorkspaceProject, error)
 	ListAllProjectsByOwner(ctx context.Context, ownerUID string) ([]platformstate.WorkspaceProject, error)
 	PutWorkspaceProject(ctx context.Context, project map[string]any) error
+	OwnAgentNames(ctx context.Context, uid, slug string, names []string) ([]string, error)
 	PatchWorkspaceProject(ctx context.Context, workspaceSlug, projectSlug string, patch map[string]any, revision string) error
 	DeleteWorkspaceProject(ctx context.Context, workspaceSlug, projectSlug string) error
 	PutProjectMember(ctx context.Context, member map[string]any) error
@@ -99,6 +102,7 @@ type PlatformStateAPIDeps struct {
 	ReadFreshToken        func(context.Context, string, string) (string, string, error)
 	Github                *projects.GithubClient
 	ProjectCreator        http.Handler
+	ProjectRetrier        http.Handler
 	Intents               projects.DeliveryIntentsStore
 	Store                 PlatformStateAPIStore
 	ChatHost              *hosts.MattermostChatHost
@@ -130,6 +134,10 @@ func randomPlatformID(prefix string) string {
 
 type FullPlatformStateAdapter struct {
 	Store *platformstate.Store
+}
+
+func (a *FullPlatformStateAdapter) OwnAgentNames(ctx context.Context, uid, slug string, names []string) ([]string, error) {
+	return a.Store.OwnAgentNames(ctx, uid, slug, names)
 }
 
 func (a *FullPlatformStateAdapter) GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
@@ -177,21 +185,37 @@ func (a *FullPlatformStateAdapter) GetUserSecret(ctx context.Context, uid, secre
 }
 
 func (a *FullPlatformStateAdapter) PutUserSecret(ctx context.Context, uid string, secret platformstate.UserSecret) error {
-	return a.changeSecret(ctx, uid, secret.SecretID, func(tx *platformstate.Store) error { return tx.Secrets.Put(ctx, uid, secret) })
+	return a.changeSecret(ctx, uid, secret.SecretID, (*platformstate.UsersRepo).RefuseSetup, func(tx *platformstate.Store) error { return tx.Secrets.Put(ctx, uid, secret) })
+}
+
+// PutProjectAgentToken stores the token only while the project has the revision
+// of p, so that a setup never replaces the token of a newer one.
+func (a *FullPlatformStateAdapter) PutProjectAgentToken(ctx context.Context, p *platformstate.WorkspaceProject, secret platformstate.UserSecret) error {
+	return a.changeSecret(ctx, p.OwnerUID, secret.SecretID, (*platformstate.UsersRepo).RefuseSetup, func(tx *platformstate.Store) error {
+		current, err := tx.Workspaces.GetProject(ctx, p.WorkspaceSlug, p.ProjectSlug)
+		if err != nil {
+			return err
+		}
+		if current == nil || current.Revision != p.Revision {
+			return errProjectChanged
+		}
+		return tx.Secrets.Put(ctx, p.OwnerUID, secret)
+	})
 }
 
 func (a *FullPlatformStateAdapter) DeleteUserSecret(ctx context.Context, uid, secretID string) error {
-	return a.changeSecret(ctx, uid, secretID, func(tx *platformstate.Store) error { return tx.Secrets.Delete(ctx, uid, secretID) })
+	return a.changeSecret(ctx, uid, secretID, (*platformstate.UsersRepo).RefuseWhileMoving, func(tx *platformstate.Store) error { return tx.Secrets.Delete(ctx, uid, secretID) })
 }
 
 // changeSecret refuses to change a project agent's token during a move: the
-// token decides whether the agent is on the list that the move compares.
-func (a *FullPlatformStateAdapter) changeSecret(ctx context.Context, uid, secretID string, write func(*platformstate.Store) error) error {
+// token decides whether the agent is on the list that the move compares. A
+// closing revokes the tokens it finds once, so none may be stored after it.
+func (a *FullPlatformStateAdapter) changeSecret(ctx context.Context, uid, secretID string, refuse func(*platformstate.UsersRepo, context.Context, string) error, write func(*platformstate.Store) error) error {
 	if !strings.HasPrefix(secretID, platformstate.ProjectAgentSecretPrefix) {
 		return write(a.Store)
 	}
 	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.agentSecret"}, func(tx *platformstate.Store) error {
-		if err := tx.Users.RefuseWhileMoving(ctx, uid); err != nil {
+		if err := refuse(tx.Users, ctx, uid); err != nil {
 			return err
 		}
 		return write(tx)
@@ -289,10 +313,45 @@ func (a *FullPlatformStateAdapter) ListAllProjectsByOwner(ctx context.Context, u
 	return a.Store.Workspaces.ListProjectsByOwner(ctx, uid)
 }
 
+// refuseOwners refuses a project change while one of its owners moves. If the
+// owner changes, the new one must also have an active account. That refusal is
+// final, so it comes before a move, which callers retry. The owners are locked
+// in one order, so that two transfers cannot deadlock.
+func refuseOwners(ctx context.Context, tx *platformstate.Store, transfer bool, owner string, previous ...string) error {
+	owners := append(previous, owner)
+	slices.Sort(owners)
+	var moving error
+	for _, uid := range slices.Compact(owners) {
+		refuse := tx.Users.RefuseWhileMoving
+		if transfer && uid == owner {
+			refuse = tx.Users.RefuseSetup
+		}
+		if err := refuse(ctx, uid); errors.Is(err, platformstate.ErrUserMoving) {
+			moving = err
+		} else if err != nil {
+			return err
+		}
+	}
+	return moving
+}
+
 func (a *FullPlatformStateAdapter) PutWorkspaceProject(ctx context.Context, project map[string]any) error {
-	owner, _ := project["ownerUid"].(string)
+	workspaceSlug, _ := project["workspaceSlug"].(string)
+	projectSlug, _ := project["projectSlug"].(string)
 	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.put"}, func(tx *platformstate.Store) error {
-		if err := tx.Users.RefuseWhileMoving(ctx, owner); err != nil {
+		owner, _ := project["ownerUid"].(string)
+		stored, err := tx.Workspaces.GetProject(ctx, workspaceSlug, projectSlug)
+		if err != nil {
+			return err
+		}
+		var previous []string
+		if stored != nil {
+			previous = []string{stored.OwnerUID}
+			if project["ownerUid"] == nil {
+				owner = stored.OwnerUID
+			}
+		}
+		if err := refuseOwners(ctx, tx, stored == nil || stored.OwnerUID != owner, owner, previous...); err != nil {
 			return err
 		}
 		return tx.Workspaces.PutProject(ctx, project)
@@ -315,11 +374,10 @@ func (a *FullPlatformStateAdapter) PatchWorkspaceProject(ctx context.Context, wo
 				return err
 			}
 			after, token := patchedProject(*before, patch), secret != nil && secret.PersonalToken != ""
-			if usersnapshot.ProjectServes(*before, token) != usersnapshot.ProjectServes(after, token) || before.OwnerUID != after.OwnerUID {
-				for _, uid := range []string{before.OwnerUID, after.OwnerUID} {
-					if err := tx.Users.RefuseWhileMoving(ctx, uid); err != nil {
-						return err
-					}
+			transfer := before.OwnerUID != after.OwnerUID
+			if transfer || usersnapshot.ProjectServes(*before, token) != usersnapshot.ProjectServes(after, token) {
+				if err := refuseOwners(ctx, tx, transfer, after.OwnerUID, before.OwnerUID); err != nil {
+					return err
 				}
 			}
 		}
@@ -341,8 +399,8 @@ func patchedProject(p platformstate.WorkspaceProject, patch map[string]any) plat
 			}
 		}
 	}
-	if owner, ok := patch["ownerUid"].(string); ok {
-		p.OwnerUID = owner
+	if owner, ok := patch["ownerUid"]; ok {
+		p.OwnerUID, _ = owner.(string)
 	}
 	return p
 }
