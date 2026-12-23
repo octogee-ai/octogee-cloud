@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -285,26 +286,47 @@ func TestProjectSaveRespectsWorkInProgress(t *testing.T) {
 		}
 	}
 
-	t.Run("an open merge is saved only once it is resolved", func(t *testing.T) {
+	t.Run("a merge opened by hand is finished by hand", func(t *testing.T) {
 		f, work, remote, save := setup(t, "olga", map[string]string{"README.md": "from elsewhere\n"})
 		if res, gerr := save(nil); gerr != nil || res.PushError != checkpointConflictMsg {
 			t.Fatalf("save: %+v %+v", res, gerr)
 		}
 		before := f.git(remote, "rev-parse", branch)
 		openMerge(f, work)
-		if res, gerr := save(nil); gerr == nil || gerr.Code != ErrUnfinishedMerge {
-			t.Fatalf("an unresolved merge was saved: %+v %+v", res, gerr)
+		refused := func(state string) {
+			t.Helper()
+			f.write(filepath.Join(work, "draft.md"), "mine\n")
+			files := f.git(work, "ls-files", "--stage") + f.git(work, "status", "--porcelain=v1")
+			if res, gerr := save(nil); gerr == nil || gerr.Code != ErrUnfinishedMerge || gerr.Message != openMergeMsg {
+				t.Fatalf("the save touched a merge that is %s: %+v %+v", state, res, gerr)
+			}
+			if f.git(work, "ls-files", "--stage")+f.git(work, "status", "--porcelain=v1") != files || f.git(work, "show", "HEAD:README.md") != "demo edited" || f.git(remote, "rev-parse", branch) != before {
+				t.Fatalf("the refused save changed a merge that is %s", state)
+			}
 		}
-		if f.git(remote, "rev-parse", branch) != before || f.git(work, "show", "HEAD:README.md") != "demo edited" {
-			t.Fatal("conflict markers were committed or pushed")
-		}
+		refused("in conflict")
 		f.write(filepath.Join(work, "README.md"), "demo edited\n")
 		f.git(work, "add", "README.md")
+		refused("resolved")
+		f.git(work, "commit", "-q", "--no-edit")
 		if res, gerr := save(nil); gerr != nil || !res.Pushed {
-			t.Fatalf("a merge resolved in favour of this side must be saved: %+v %+v", res, gerr)
+			t.Fatalf("saving must work once the merge is committed: %+v %+v", res, gerr)
 		}
-		if got := f.git(remote, "show", branch+":README.md"); got != "demo edited" || f.git(remote, "merge-base", "--is-ancestor", before, branch) != "" {
-			t.Fatalf("the resolution was not pushed: %q", got)
+		if got := f.git(remote, "show", branch+":README.md") + "|" + f.git(remote, "show", branch+":draft.md"); got != "demo edited|mine" || f.git(remote, "merge-base", "--is-ancestor", before, branch) != "" {
+			t.Fatalf("the merge was not pushed: %q", got)
+		}
+	})
+
+	t.Run("conflict markers without an open merge are not saved", func(t *testing.T) {
+		f, work, _, save := setup(t, "oda", nil)
+		f.git(work, "stash", "-q")
+		f.write(filepath.Join(work, "README.md"), "another edit\n")
+		f.git(work, "commit", "-qam", "another edit")
+		if _, err := exec.Command("git", "-C", work, "stash", "pop").CombinedOutput(); err == nil || f.git(work, "ls-files", "--unmerged") == "" {
+			t.Fatalf("the fixture must leave a conflict: %v", err)
+		}
+		if res, gerr := save(nil); gerr == nil || gerr.Code != ErrUnfinishedMerge || gerr.Message != unresolvedFilesMsg {
+			t.Fatalf("save: %+v %+v", res, gerr)
 		}
 	})
 
@@ -411,20 +433,28 @@ func TestProjectSaveRespectsWorkInProgress(t *testing.T) {
 		}
 	})
 
-	// Git can fail to move a branch named index after it wrote the files.
-	t.Run("files are not saved when only the branch lock failed", func(t *testing.T) {
-		f, work, _, save := setup(t, "liv", map[string]string{"notes.md": "from elsewhere\n"})
-		res, gerr := save(func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
-			if args[0] == "merge" {
-				f.write(filepath.Join(work, "notes.md"), "from elsewhere\n")
-				return "", &GitError{Code: ErrGitFailed, Status: 128, Stderr: "fatal: Unable to create '/x/refs/heads/index.lock': File exists."}
+	// Git's messages name files, and a file can be called anything.
+	for slug, stderr := range map[string]string{
+		"liv":   "fatal: Unable to create '/x/refs/heads/index.lock': File exists.",
+		"livia": "error: unable to create file would be overwritten by merge/index.lock: Permission denied",
+	} {
+		t.Run("files stay unsaved after "+stderr, func(t *testing.T) {
+			f, work, _, save := setup(t, slug, map[string]string{"notes.md": "from elsewhere\n"})
+			res, gerr := save(func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
+				if args[0] == "merge" {
+					f.write(filepath.Join(work, "notes.md"), "from elsewhere\n")
+					return "", &GitError{Code: ErrGitFailed, Status: 1, Stderr: stderr}
+				}
+				return DefaultGitRunner(ctx, cwd, args, stdin, timeout)
+			})
+			if gerr == nil || gerr.Code != ErrUnfinishedMerge {
+				t.Fatalf("save: %+v %+v", res, gerr)
 			}
-			return DefaultGitRunner(ctx, cwd, args, stdin, timeout)
+			if res, gerr = save(nil); gerr == nil || gerr.Code != ErrUnfinishedMerge {
+				t.Fatalf("the next save must be refused: %+v %+v", res, gerr)
+			}
 		})
-		if gerr == nil || gerr.Code != ErrUnfinishedMerge {
-			t.Fatalf("save: %+v %+v", res, gerr)
-		}
-	})
+	}
 
 	t.Run("a file changed during the save stops the join", func(t *testing.T) {
 		f, work, _, save := setup(t, "ylva", map[string]string{"notes.md": "from elsewhere\n"})
@@ -497,6 +527,46 @@ func TestProjectSaveRespectsWorkInProgress(t *testing.T) {
 	})
 }
 
+// Someone can fetch while a save runs. The commit that was checked for runtime
+// markers must be the one that is joined.
+func TestWorkspaceSaveJoinsTheCommitItChecked(t *testing.T) {
+	const tracking = "refs/remotes/origin/main"
+	f, remote := pushableCheckout(t, "ella")
+	f.git(f.work, "add", "notes.md")
+	f.git(f.work, "commit", "-qm", "first")
+	f.git(f.work, "push", "-q", remote, "main")
+	other := filepath.Join(f.root, "other")
+	f.git(f.root, "clone", "-q", remote, other)
+	arrive := func(name string) string {
+		f.write(filepath.Join(other, name), "from elsewhere\n")
+		f.git(other, "add", "-f", name)
+		f.git(other, "-c", "user.name=o", "-c", "user.email=o@example.invalid", "commit", "-qm", name)
+		f.git(other, "push", "-q", "origin", "main")
+		return f.git(other, "rev-parse", "HEAD")
+	}
+	arrive("plan.md")
+	f.write(filepath.Join(f.work, "notes.md"), "edited\n")
+	fetched := false
+	_, gerr := CommitAndPushWorkspace(t.Context(), func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
+		out, gerr := DefaultGitRunner(ctx, cwd, args, stdin, timeout)
+		if !fetched && args[0] == "log" && slices.Contains(args, workspaceMounted) {
+			fetched = true
+			newer := arrive(workspaceMounted)
+			f.git(f.work, "fetch", "-q", remote, "+refs/heads/main:"+tracking)
+			if f.git(f.work, "rev-parse", tracking) != newer {
+				t.Fatal("the fixture must move the fetched branch")
+			}
+		}
+		return out, gerr
+	}, f.work, CommitAndPushOptions{Author: CommitAuthor{Name: "a", Email: "a@example.invalid"}, Message: "save", Repository: CheckoutRepository{Kind: "workspace"}})
+	if gerr != nil || !fetched || f.git(f.work, "show", "HEAD:plan.md") != "from elsewhere" {
+		t.Fatalf("save: fetched %v, %+v", fetched, gerr)
+	}
+	if _, err := os.Lstat(filepath.Join(f.work, workspaceMounted)); !os.IsNotExist(err) {
+		t.Fatalf("a runtime marker from the remote reached the live workspace: %v", err)
+	}
+}
+
 // The files the platform keeps in a GitHub-connected checkout are never saved
 // from it, and a damaged note must not wait for them.
 func TestProjectSaveKeepsReservedFilesOutOfAPrivateBranch(t *testing.T) {
@@ -526,8 +596,9 @@ func TestProjectSaveKeepsReservedFilesOutOfAPrivateBranch(t *testing.T) {
 		t.Fatalf("the fixture must leave a merge with conflicts open: %+v", gerr)
 	}
 	f.write(filepath.Join(work, "README.md"), "both\n")
+	f.git(work, "add", "README.md")
+	f.git(work, "commit", "-q", "--no-edit")
 	f.write(filepath.Join(work, ".files", "manifest.json"), "{}\n")
-	f.git(work, "add", "-A")
 	if res, gerr := save(); gerr != nil || !res.Pushed {
 		t.Fatalf("save: %+v %+v", res, gerr)
 	}
@@ -535,7 +606,7 @@ func TestProjectSaveKeepsReservedFilesOutOfAPrivateBranch(t *testing.T) {
 		t.Fatalf("the merge dropped one side: %q", got)
 	}
 	if got := f.git(remote, "ls-tree", "-r", "--name-only", branch, "--", ".files"); got != "" {
-		t.Fatalf("the merge saved a reserved file of this checkout: %q", got)
+		t.Fatalf("the save published a reserved file of this checkout: %q", got)
 	}
 
 	gitDir, _ := gitMetadataDir(work)
@@ -543,50 +614,19 @@ func TestProjectSaveKeepsReservedFilesOutOfAPrivateBranch(t *testing.T) {
 	if res, gerr := save(); gerr != nil || !res.Pushed {
 		t.Fatalf("a damaged note must not wait for a file that is never saved: %+v %+v", res, gerr)
 	}
-
-	if err := os.RemoveAll(filepath.Join(work, ".files")); err != nil {
-		t.Fatal(err)
-	}
-	f.git(work, "switch", "-q", "-c", "side")
-	f.write(filepath.Join(work, ".files", "manifest.json"), "{\"side\":true}\n")
-	f.write(filepath.Join(work, ".octogee", "avatar.svg"), "<side/>\n")
-	f.write(filepath.Join(work, "side.md"), "side\n")
-	f.git(work, "add", "-A")
-	f.git(work, "commit", "-qm", "side")
-	f.git(work, "switch", "-q", branch)
-	f.git(work, "merge", "-q", "--no-ff", "--no-commit", "side")
-	f.git(work, "checkout", "-q", "HEAD", "--", ".octogee/avatar.svg")
-	f.git(work, "rm", "-q", "-f", ".files/manifest.json")
-	if res, gerr := save(); gerr != nil || !res.Pushed {
-		t.Fatalf("save: %+v %+v", res, gerr)
-	}
-	if got := f.git(remote, "show", branch+":side.md") + f.git(remote, "show", branch+":.octogee/avatar.svg") + f.git(remote, "ls-tree", "-r", "--name-only", branch, "--", ".files"); got != "side<svg/>" {
-		t.Fatalf("a merged local branch replaced reserved files: %q", got)
-	}
-
-	saved := f.git(remote, "rev-parse", branch)
-	f.git(work, "switch", "-q", "-c", "reserved-only")
-	f.write(filepath.Join(work, ".octogee", "avatar.svg"), "<private/>\n")
-	f.git(work, "commit", "-qam", "reserved only")
-	f.git(work, "switch", "-q", branch)
-	f.git(work, "merge", "-q", "--no-ff", "--no-commit", "reserved-only")
-	if res, gerr := save(); res.Committed || f.git(remote, "rev-parse", branch) != saved {
-		t.Fatalf("a branch that differs only in reserved files was published: %+v %+v", res, gerr)
-	}
 }
 
 // A merge that is killed while Git writes the incoming files leaves some of
 // them behind with nothing to abort.
 func TestProjectSaveNeverSavesTheFilesOfAKilledMerge(t *testing.T) {
-	const branch, files = "main", 3000
+	const branch, files = "main", 3
 	id := int64(71)
 	f, _ := pushableCheckout(t, "alma")
 	remote := filepath.Join(f.root, "store", "alma", "demo.git")
 	f.git(f.root, "init", "-q", "--bare", "-b", branch, remote)
 	f.git(remote, "config", "http.receivepack", "true")
-	f.git(remote, "config", "receive.autogc", "false")
 	work := f.projectCheckout("alma", "demo", "demo@71", branch)
-	data := func(root string, i int) string { return filepath.Join(root, "data", fmt.Sprintf("%04d.txt", i)) }
+	data := func(root string, i int) string { return filepath.Join(root, "data", fmt.Sprintf("%d.txt", i)) }
 	for i := range files {
 		f.write(data(work, i), "base\n")
 	}
@@ -606,6 +646,19 @@ func TestProjectSaveNeverSavesTheFilesOfAKilledMerge(t *testing.T) {
 		return CommitAndPushWorkspace(t.Context(), runner, work, CommitAndPushOptions{Author: CommitAuthor{Name: "a", Email: "a@example.invalid"}, Message: "save", Repository: CheckoutRepository{Kind: "repository", ID: &id}})
 	}
 	unsaved := filepath.Join(work, "typed-meanwhile.txt")
+	gitDir, _ := gitMetadataDir(work)
+	attributes, paused := filepath.Join(gitDir, "info", "attributes"), filepath.Join(f.root, "paused")
+	f.write(attributes, "data/1.txt filter=pause\n")
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(f.root, "bin")
+	f.write(filepath.Join(bin, "git"), "#!/bin/sh\nexec '"+git+"' -c \"filter.pause.smudge=touch '"+paused+"'; while kill -0 \\$PPID 2>/dev/null; do sleep 0.05; done\" \"$@\"\n")
+	if err := os.Chmod(filepath.Join(bin, "git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	killer := func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
 		if args[0] == "fetch" {
 			f.write(unsaved, "mine\n")
@@ -614,9 +667,10 @@ func TestProjectSaveNeverSavesTheFilesOfAKilledMerge(t *testing.T) {
 			running, kill := context.WithCancel(ctx)
 			defer kill()
 			go func() {
-				for running.Err() == nil {
-					if st, err := os.Stat(data(work, 0)); err == nil && st.Size() == int64(len("from elsewhere\n")) {
-						kill()
+				defer kill()
+				for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+					if _, err := os.Stat(paused); err == nil {
+						return
 					}
 				}
 			}()
@@ -628,6 +682,9 @@ func TestProjectSaveNeverSavesTheFilesOfAKilledMerge(t *testing.T) {
 	changed := strings.Count(f.git(work, "diff", "--name-only"), "data/")
 	if changed == 0 || changed == files {
 		t.Fatalf("the merge was not killed in the middle: %d files changed, %+v %+v", changed, res, gerr)
+	}
+	if err := os.Remove(attributes); err != nil {
+		t.Fatal(err)
 	}
 	if gerr == nil || gerr.Code != ErrUnfinishedMerge {
 		t.Fatalf("files of a killed merge were reported as an ordinary result: %+v %+v", res, gerr)
@@ -648,7 +705,7 @@ func TestProjectSaveNeverSavesTheFilesOfAKilledMerge(t *testing.T) {
 	if res, gerr := save(nil); gerr != nil || !res.Pushed {
 		t.Fatalf("saving must work again once the merge's files are restored: %+v %+v", res, gerr)
 	}
-	if got := f.git(remote, "show", branch+":data/2999.txt") + "|" + f.git(remote, "show", branch+":typed-meanwhile.txt") + "|" + f.git(remote, "show", branch+":README.md"); got != "from elsewhere|mine|demo edited" {
+	if got := f.git(remote, "show", branch+":data/2.txt") + "|" + f.git(remote, "show", branch+":typed-meanwhile.txt") + "|" + f.git(remote, "show", branch+":README.md"); got != "from elsewhere|mine|demo edited" {
 		t.Fatalf("the project lost one side: %q", got)
 	}
 }
