@@ -37,6 +37,8 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 	row.UpdatedByOperationID = &id
 	i := maps.Clone(prior.Input)
 	i["uid"], i["userSlug"], i["expectedSourceEpoch"] = uid, slug, row.Epoch
+	delete(i, "sharedRebuildRetryOf")
+	delete(i, "sharedRebuildRetryAuditId")
 	check(db.Journal.CreateOperation(ctx, map[string]any{"id": id, "kind": "migrate-user", "origin": "automatic", "createdBy": "glm-controller-placement-policy", "gatewayId": to, "inputUid": uid, "createdAt": 1, "startedAt": now, "status": "running", "input": i, "output": map[string]any{"sharedRebuildVersion": "1", "phase": "quiescing"}, "steps": []any{}}))
 	check(db.Gateways.CreateAssignment(ctx, row))
 	check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 1}, "openclaw": map[string]any{"status": "complete"}}, nil))
