@@ -25,7 +25,7 @@ func TestSharedReleasePublication(t *testing.T) {
 		{"unknown", false, ""}, {"targeted unknown", false, "blocked"},
 		{"stale", false, ""}, {"missing runtime", false, ""}, {"wrong helm tag", false, ""},
 		{"fenced", false, ""}, {"scaler rollout", false, ""}, {"partial snapshot", false, ""}, {"rollout", false, "upgrading"}, {"wrong target", false, "pending"},
-		{"draining", false, "current"}, {"draining wrong target", false, "deferred"}, {"draining predecessor", false, "deferred"}, {"draining stale", false, "deferred"},
+		{"draining", false, "current"}, {"draining wrong target", false, "deferred"}, {"draining predecessor", false, "deferred"}, {"draining stale", false, "deferred"}, {"draining drifted", true, "blocked"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := platformstate.GatewayRoot{GatewayID: id, GatewayClass: "shared", DesiredStatus: "running", LiveRelease: new(1), DesiredRelease: 1, LatestRelease: 1}
@@ -45,6 +45,8 @@ func TestSharedReleasePublication(t *testing.T) {
 			switch tc.name {
 			case "unknown", "targeted unknown":
 				status = SharedInstallationUnknown
+			case "draining drifted":
+				status = SharedInstallationDrifted
 			case "stale", "draining stale":
 				rt.Heartbeat["lastHeartbeatAt"] = int64(1)
 			case "missing runtime":

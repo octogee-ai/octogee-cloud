@@ -116,7 +116,8 @@ func (s *fleetSnapshot) publishReleases(ctx context.Context, deps *ServerDeps) {
 				}
 			}
 		}
-		if s.target != nil && root.DesiredStatus == "running" && s.decisions[id].State == "current" && summary["installedPayloadHash"] != s.target.PayloadHash {
+		installed, known := summary["installedPayloadHash"]
+		if s.target != nil && s.decisions[id].State == "current" && (known || root.DesiredStatus == "running") && installed != s.target.PayloadHash {
 			s.decisions[id] = blocked("Shared installation is unverified or differs from the target")
 		}
 	}
