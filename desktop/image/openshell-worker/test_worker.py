@@ -421,6 +421,35 @@ class Worker(unittest.TestCase):
             self.initialize(path)
         self.assertEqual((path / worker.PENDING).read_text(), "keep")
 
+    def test_resume_claimed_intent(self):
+        path, _ = self.volume()
+        (path / "data").mkdir(mode=0o700)
+        private = path / worker.COMMIT
+        private.mkdir(mode=0o700)
+        intent = private / "intent"
+        intent.write_text(json.dumps(self.identity, sort_keys=True))
+        intent.chmod(0o444)
+        with self.assertRaises(ValueError):
+            worker.initialize(path, self.identity | {"realm": "different"}, os.getuid())
+        self.assertTrue(intent.exists())
+        self.initialize(path)
+        self.assertEqual(set(os.listdir(path)), {worker.MARKER, "data"})
+
+    def test_pending_substitution_at_publication(self):
+        path, _ = self.volume()
+        move = worker.rollback_ops["move"]
+
+        def substitute(base, name, dest, target):
+            if name == worker.PENDING:
+                (path / name).rename(path / "saved")
+                (path / name).write_text("replacement")
+            move(base, name, dest, target)
+
+        with mock.patch.dict(worker.rollback_ops, move=substitute), self.assertRaises(ValueError):
+            self.initialize(path)
+        self.assertFalse((path / worker.MARKER).exists())
+        self.assertEqual((path / worker.PENDING).read_text(), "replacement")
+
     def test_binding_rollback_preserves_substituted_directory(self):
         path, _ = self.volume()
 
@@ -439,8 +468,8 @@ class Worker(unittest.TestCase):
         path, _ = self.volume()
         publish = worker.publish
 
-        def interrupted(root):
-            publish(root)
+        def interrupted(*args):
+            publish(*args)
             raise KeyboardInterrupt
 
         with mock.patch.object(worker, "publish", interrupted), self.assertRaises(KeyboardInterrupt):
@@ -453,9 +482,9 @@ class Worker(unittest.TestCase):
         marker = path / "identity.json"
         publish = worker.publish
 
-        def compete(root):
+        def compete(*args):
             marker.write_text("keep")
-            publish(root)
+            publish(*args)
 
         with mock.patch.object(worker, "publish", compete), self.assertRaises(FileExistsError):
             self.initialize(path)

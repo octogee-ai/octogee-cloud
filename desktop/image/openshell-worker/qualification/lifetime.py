@@ -11,6 +11,9 @@ import sys
 import time
 
 
+FIXTURE_SECONDS = 600
+
+
 @contextmanager
 def lease(path):
     with open(path, "a") as guard:
@@ -64,7 +67,10 @@ def supervise(parent, descriptors, command, *, fixture=False):
         signal.signal(sig, stop)
     if canceled or os.getppid() != parent:
         return canceled or 1
+    expires = None
     if fixture:
+        expires = time.monotonic() + FIXTURE_SECONDS
+        Path("supervised").touch(exist_ok=False)
         subprocess.run(["pg_ctl", "-D", "db", "-o", f"-k {os.environ['PGHOST']} -h '' -p 54830",
                         "-l", "pg.log", "-w", "-t", "20", "start"], check=True, timeout=25)
         if canceled or os.getppid() != parent:
@@ -76,6 +82,8 @@ def supervise(parent, descriptors, command, *, fixture=False):
             if os.getppid() != parent:
                 canceled = canceled or 1
                 break
+            if expires is not None and time.monotonic() >= expires:
+                canceled = canceled or 124
             if canceled and deadline is None:
                 deadline = time.monotonic() + 2
                 try:

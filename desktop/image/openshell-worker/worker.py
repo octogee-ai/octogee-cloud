@@ -214,8 +214,34 @@ MARKER = "identity.json"
 rollback_ops = runpy.run_path(str(Path(__file__).with_name("rollback.py")))
 
 
-def publish(root):
-    rollback_ops["move"](root, PENDING, root, MARKER)
+COMMIT = ".identity.commit"
+
+
+def check_commit(root, private, expected):
+    info = checked_child(root, private, expected)
+    require(info.st_uid == 0 and stat.S_IMODE(info.st_mode) in (0o700, 0o2700))
+    require_no_acl(private)
+
+
+def publish(root, marker, expected):
+    # Claim the mutable name, then verify the pinned inode before committing
+    # from a private directory. Its fixed name permits recovery after a crash.
+    os.mkdir(COMMIT, 0o700, dir_fd=root)
+    with directory(COMMIT, root) as private:
+        check_commit(root, private, expected)
+        try:
+            rollback_ops["move"](root, PENDING, private, "intent")
+            try:
+                require(os.path.samestat(marker, os.stat("intent", dir_fd=private, follow_symlinks=False)))
+                rollback_ops["move"](private, "intent", root, MARKER)
+            except BaseException:
+                if "intent" in os.listdir(private):
+                    rollback_ops["move"](private, "intent", root, PENDING)
+                raise
+        finally:
+            if not os.listdir(private):
+                require(os.path.samestat(os.fstat(private), os.stat(COMMIT, dir_fd=root, follow_symlinks=False)))
+                os.rmdir(COMMIT, dir_fd=root)
 
 
 def undo_created(root, name, created, remove):
@@ -235,13 +261,22 @@ def undo_created(root, name, created, remove):
 def initialize(path, binding, uid):
     # Pin the mounted directory before checking it. No subsequent operation
     # may resolve the mount path again, even if the volume is detached.
-    with directory(path) as root, ExitStack() as rollback:
+    with directory(path) as root, ExitStack() as pins, ExitStack() as rollback:
         fcntl.flock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
         expected = state_device(path, root)
         check_uuid(root, binding["stateUUID"])
         names = set(os.listdir(root))
-        require(names <= {"lost+found", PENDING, "data"})
-        require("data" not in names or PENDING in names)
+        require(names <= {"lost+found", PENDING, "data", COMMIT})
+        source_dir, intent = root, PENDING
+        if COMMIT in names:
+            private = pins.enter_context(directory(COMMIT, root))
+            check_commit(root, private, expected)
+            contents = os.listdir(private)
+            require("data" in names)
+            if contents:
+                require(contents == ["intent"] and PENDING not in names)
+                source_dir, intent = private, "intent"
+        require("data" not in names or PENDING in names or source_dir != root)
         if "lost+found" in names:
             with directory("lost+found", root) as recovered:
                 checked_child(root, recovered, expected)
@@ -251,16 +286,22 @@ def initialize(path, binding, uid):
         # process death, only this exact binding can resume preparation.
         raw = json.dumps(binding, sort_keys=True).encode()
         require(len(raw) <= 4096)
-        if PENDING in names:
-            require(stat.S_ISREG(os.stat(PENDING, dir_fd=root, follow_symlinks=False).st_mode))
-            fd = os.open(PENDING, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
-            with os.fdopen(fd, "rb") as f:
+        if PENDING in names or source_dir != root:
+            require(stat.S_ISREG(os.stat(intent, dir_fd=source_dir, follow_symlinks=False).st_mode))
+            fd = os.open(intent, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source_dir)
+            pins.callback(os.close, fd)
+            with os.fdopen(fd, "rb", closefd=False) as f:
                 marker = checked_child(root, fd, expected)
                 require(stat.S_ISREG(marker.st_mode) and marker.st_uid == 0 and marker.st_nlink == 1)
                 require(stat.S_IMODE(marker.st_mode) == 0o444)
                 require_no_acl(fd)
                 require(f.read(4097) == raw)
                 os.fsync(fd)
+            if COMMIT in names:
+                if source_dir != root:
+                    rollback_ops["move"](private, intent, root, PENDING)
+                require(os.path.samestat(os.fstat(private), os.stat(COMMIT, dir_fd=root, follow_symlinks=False)))
+                os.rmdir(COMMIT, dir_fd=root)
         else:
             # Linux drops an unlinked intent on process death, even mid-write.
             # Darwin offline tests use an exclusive scratch name instead.
@@ -272,7 +313,8 @@ def initialize(path, binding, uid):
                 else:
                     fd = os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=root)
                     source = f"/proc/self/fd/{fd}"
-                f = scratch.enter_context(os.fdopen(fd, "w"))
+                pins.callback(os.close, fd)
+                f = scratch.enter_context(os.fdopen(fd, "w", closefd=False))
                 marker = checked_child(root, fd, expected)
                 require_no_acl(fd)
                 json.dump(binding, f, sort_keys=True)
@@ -307,7 +349,7 @@ def initialize(path, binding, uid):
         os.fsync(root)
         require(os.path.samestat(info, os.stat("data", dir_fd=root, follow_symlinks=False)))
         require(os.path.samestat(marker, os.stat(PENDING, dir_fd=root, follow_symlinks=False)))
-        publish(root)
+        publish(root, marker, expected)
         # Once visible, the binding must not be undone even if the final
         # directory sync reports an uncertain result.
         rollback.pop_all()

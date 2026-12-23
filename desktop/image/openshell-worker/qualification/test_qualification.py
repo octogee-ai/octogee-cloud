@@ -237,6 +237,27 @@ exec(sys.argv[-1])
     def test_shell_group_loss(self):
         self.check_shell_termination("group")
 
+    def test_cancel_before_supervisor_acknowledges(self):
+        self.check_shell_termination("handoff")
+
+    def test_fixture_deadline_requires_no_signal(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="openshell-proof.")))
+        (root / "db").mkdir()
+        for name, body in (("pg_ctl", 'case "$*" in *start*) touch db/postmaster.pid;; *stop*) touch done;; esac'),
+                           ("bootstrap.sh", 'trap "" TERM; exec sleep 30')):
+            path = root / name
+            path.write_text("#!/bin/sh\n" + body + "\n")
+            path.chmod(0o700)
+        cmd = """import lifetime, os, pathlib, sys
+lifetime.FIXTURE_SECONDS = 1
+sys.exit(lifetime.fixture_run(os.getppid(), pathlib.Path(sys.argv[1]), '.', '.'))
+"""
+        result = subprocess.run([sys.executable, "-c", cmd, str(root)], cwd=root, timeout=8,
+                                env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", PGHOST=str(root),
+                                         PYTHONPATH=str(Path(__file__).resolve().parent)))
+        self.assertEqual(result.returncode, 124)
+        self.assertFalse(root.exists())
+
     def test_stuck_bootstrap_is_bounded(self):
         self.check_shell_termination("stalled")
 
@@ -305,7 +326,7 @@ root = Path(os.environ["SIGNALS"])
 (root / "started").rename(root / "ready")
 time.sleep(20)
 """)
-        tool("python3", 'case "$*" in *lifetime.py*) exec "$SYSTEM_PYTHON" "$@";; esac; [ "$1" != -I ] || exit 0; mkdir -p venv/bin; cp "$SIGNALS/python" venv/bin/')
+        tool("python3", 'case "$*" in *lifetime.py*) if [ "$STAGE" = handoff ]; then echo "$PWD" > "$SIGNALS/ready"; exec sleep 30; fi; exec "$SYSTEM_PYTHON" "$@";; esac; [ "$1" != -I ] || exit 0; mkdir -p venv/bin; cp "$SIGNALS/python" venv/bin/')
         tool(
             "python",
             """
@@ -345,6 +366,12 @@ esac
             time.sleep(0.02)
         work = Path(ready.read_text().strip())
         self.assertTrue(work.is_absolute())
+        if stage == "handoff":
+            shell.terminate()
+            self.assertEqual(shell.wait(timeout=5), 143)
+            self.assertFalse(work.exists())
+            self.assertFalse((root / "stopped").exists())
+            return
         if stage == "stalled":
             shell.terminate()
             self.assertEqual(shell.wait(timeout=6), 143)

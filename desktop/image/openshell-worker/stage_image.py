@@ -13,7 +13,8 @@ import stat
 import sys
 
 
-discard = runpy.run_path(str(Path(__file__).with_name("rollback.py")))["discard"]
+ops = runpy.run_path(str(Path(__file__).with_name("rollback.py")))
+discard = ops["discard"]
 MOUNTINFO = Path("/proc/self/mountinfo")
 UNITS = "etc/systemd/system"
 WANTS = UNITS + "/multi-user.target.wants"
@@ -103,15 +104,8 @@ def install(root, interrupted):
         dirs = {}
 
         published = []
-        # Reserve a descriptor for the private rollback directory even
-        # if another output consumes the last available descriptor.
-        reserve = handles.enter_context(open(os.devnull, "rb"))
-
         def track(base, name, info, remove):
-            def undo():
-                reserve.close()
-                discard(base, name, info, remove)
-            rollback.callback(undo)
+            rollback.callback(discard, base, name, info, remove, reserved)
             published.append((base, name, info))
 
         def directory(path, create=False):
@@ -134,11 +128,20 @@ def install(root, interrupted):
                 if not create:
                     return None
                 check()
-                os.mkdir(name, 0o700, dir_fd=base)
-                track(base, name, os.stat(name, dir_fd=base, follow_symlinks=False), os.rmdir)
+                os.mkdir(name, 0o700, dir_fd=reserved)
+                try:
+                    fd = os.open(name, flags, dir_fd=reserved)
+                    handles.callback(os.close, fd)
+                    pinned = os.fstat(fd)
+                    ops["move"](reserved, name, base, name)
+                except BaseException:
+                    os.rmdir(name, dir_fd=reserved)
+                    raise
+                track(base, name, pinned, os.rmdir)
+                require(os.path.samestat(pinned, os.stat(name, dir_fd=base, follow_symlinks=False)))
                 created = True
-                fd = os.open(name, flags, dir_fd=base)
-            handles.callback(os.close, fd)
+            else:
+                handles.callback(os.close, fd)
             info = os.fstat(fd)
             require(mount_id(fd) == expected and info.st_uid == os.geteuid() and not info.st_mode & 0o022)
             if created:
@@ -233,6 +236,11 @@ def install(root, interrupted):
         inputs = {(path, name): Path(__file__).with_name(name).read_bytes()
                   for path, names in FILES.items() for name in names}
         require(all(inputs.values()))
+        # Reserve rollback space and the open directory before publication.
+        # The image is one filesystem, so every entry can be moved here.
+        check()
+        reserved = handles.enter_context(ops["workspace"](dirs[""]))
+        require(mount_id(reserved) == expected)
         for path in (WORKER, "srv/openshell", WANTS):
             check()
             directory(path, create=True)
@@ -283,6 +291,12 @@ def install(root, interrupted):
                 link(UNITS, unit, "/dev/null")
             link(WANTS, "openshell-worker.service", "../openshell-worker.service")
             check()
+        # Pins alone cannot prove the paths are still boot-visible.
+        require(image_mount(root) == expected)
+        for path, fd in dirs.items():
+            parent, _, name = path.rpartition("/")
+            visible = os.stat(name or root, dir_fd=dirs[parent] if path else None, follow_symlinks=False)
+            require(os.path.samestat(os.fstat(fd), visible))
         for base, name, info in published:
             require(os.path.samestat(info, os.stat(name, dir_fd=base, follow_symlinks=False)))
         check()

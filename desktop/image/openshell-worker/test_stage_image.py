@@ -393,6 +393,71 @@ class OfflineImage(unittest.TestCase):
             stage_image.stage(self.root)
         self.assertEqual(mount.read_text(), "keep")
 
+    def test_allocation_failure_throughout_rollback(self):
+        import errno
+        mkdir = os.mkdir
+        full = False
+
+        def allocate(*args, **kwargs):
+            if full:
+                raise OSError(errno.ENOSPC, "no inodes")
+            return mkdir(*args, **kwargs)
+
+        def exhaust(*args, **kwargs):
+            nonlocal full
+            full = True
+            raise OSError(errno.ENOSPC, "no space")
+
+        with mock.patch.object(os, "mkdir", allocate), mock.patch.object(os, "symlink", exhaust):
+            self.reject()
+        self.assertTrue(full)
+        stage_image.stage(self.root)
+
+    def test_real_descriptor_limit(self):
+        import errno
+        import resource
+
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        write = os.write
+        def limit(fd, data):
+            resource.setrlimit(resource.RLIMIT_NOFILE, (fd + 1, limits[1]))
+            return write(fd, data)
+        before = set(self.root.rglob("*"))
+        try:
+            with mock.patch.object(os, "write", limit), self.assertRaises(OSError) as failure:
+                stage_image.stage(self.root)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+        self.assertEqual(failure.exception.errno, errno.EMFILE)
+        self.assertEqual(set(self.root.rglob("*")), before)
+
+    def test_replaced_directory_is_never_chmodded_or_removed(self):
+        mkdir = os.mkdir
+        def replace(name, *args, **kwargs):
+            mkdir(name, *args, **kwargs)
+            if name == self.worker.name:
+                if self.worker.exists():
+                    self.worker.rename(self.base / "original")
+                mkdir(self.worker, 0o700)
+
+        with mock.patch.object(os, "mkdir", replace), self.assertRaises((OSError, ValueError)):
+            stage_image.stage(self.root)
+        self.assertEqual(stat.S_IMODE(self.worker.stat().st_mode), 0o700)
+        self.assertEqual(list(self.worker.iterdir()), [])
+
+    def test_pinned_units_no_longer_boot_visible(self):
+        link = os.link
+        def replace(source, name, **kwargs):
+            link(source, name, **kwargs)
+            if name == "ssh.service":
+                self.units.rename(self.base / "old")
+                self.units.mkdir()
+        with mock.patch.object(os, "link", replace), self.assertRaises(ValueError):
+            stage_image.stage(self.root)
+        self.assertFalse(self.worker.exists())
+        self.assertEqual(list(self.units.iterdir()), [])
+        self.assertEqual(list((self.base / "old").iterdir()), [self.base / "old" / self.wants.name])
+
     def test_descriptor_exhaustion_unwinds_output(self):
         import errno
 

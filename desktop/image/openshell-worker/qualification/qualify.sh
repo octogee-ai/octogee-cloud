@@ -61,9 +61,9 @@ trap 'forward 143' TERM
 trap 'forward 130' INT
 trap 'forward 129' HUP
 if (( interrupted )); then exit "$interrupted"; fi
-# Hand off database ownership before startup. The supervisor detaches
-# from this process group before creating anything that can outlive it.
-trap - EXIT
+# Keep the shell responsible through interpreter startup. Only inspect the
+# acknowledgment after wait, once the supervisor cannot start a database.
+trap 'if [[ ! -e "$work/supervised" && -d "$work" ]]; then rm -rf -- "$work"; fi' EXIT
 python3 -I "$src/lifetime.py" --fixture "$$" "$work" "$repo" "$src" &
 proof=$!
 if (( interrupted )); then forward "$interrupted"; fi
