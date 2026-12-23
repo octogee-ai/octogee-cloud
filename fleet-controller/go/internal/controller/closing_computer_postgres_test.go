@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -132,7 +133,8 @@ func newClosingFixtureAt(t *testing.T, at time.Time) *closingFixture {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	t.Cleanup(srv.Close)
-	f := &closingFixture{t: t, db: db, now: at.UnixMilli(), uid: "ownerClosing", slug: "closing", id: "gw-closing", shared: "shared-0123456789ab"}
+	unique := strconv.FormatInt(time.Now().UnixNano(), 36)
+	f := &closingFixture{t: t, db: db, now: at.UnixMilli(), uid: "ownerClosing" + unique, slug: "closing", id: "gw-closing-" + unique, shared: "shared-0123456789ab"}
 	ctx, boot := t.Context(), f.now-int64(time.Hour/time.Millisecond)
 	home := closingRow{"name": "home", "projectId": "project", "id": "1240", "sizeGb": 10, "zone": "zone", "source": "projects/project/zones/zone/disks/home"}
 	f.vm = &closingVM{warmVM: warmVM{disks: compute.GuestDisks{Home: home, BootDiskID: "55", BootImageID: "77"}}}

@@ -140,8 +140,13 @@ func rebuiltDisks(home string) []compute.AttachedGuestDisk {
 	return []compute.AttachedGuestDisk{{DeviceName: "boot", Boot: true, AutoDelete: true}, {DeviceName: "octogee-home", Source: "projects/project/zones/zone/disks/" + home}}
 }
 
-func (f *rebuiltAccount) replaced(id, instance, disk string, rebuilt bool) *rebuiltGuest {
+func (f *rebuiltAccount) formerID() string {
+	return f.fleet.former[0].Metadata["gateway-id"]
+}
+
+func (f *rebuiltAccount) replaced(order, instance, disk string, rebuilt bool) *rebuiltGuest {
 	f.t.Helper()
+	id := "gw-" + order + "-" + strings.TrimPrefix(f.id, "gw-")
 	ctx, stopped := f.t.Context(), f.now-60_000
 	name, purpose := "former-"+instance, "octogee-computer"
 	home := rebuiltDisk(disk, "home-"+disk)
@@ -257,12 +262,12 @@ func TestPostgresClosingAccountErasesEveryRebuiltComputer(t *testing.T) {
 		gone, erased []string
 	}{
 		"rebuilt from Shared": {gone: []string{"785480"}, erased: []string{"1240"}},
-		"rebuilt from an earlier computer": {before: func(f *rebuiltAccount) { f.replaced("gw-a-former", "122", "87", false) },
+		"rebuilt from an earlier computer": {before: func(f *rebuiltAccount) { f.replaced("a", "122", "87", false) },
 			gone: []string{"122", "785480"}, erased: []string{"87", "1240"}},
-		"rebuilt from a computer whose gateway sorts last": {before: func(f *rebuiltAccount) { f.replaced("gw-z-former", "122", "87", false) },
+		"rebuilt from a computer whose gateway sorts last": {before: func(f *rebuiltAccount) { f.replaced("z", "122", "87", false) },
 			gone: []string{"122", "785480"}, erased: []string{"87", "1240"}},
 		"provider response lost after the last disk": {before: func(f *rebuiltAccount) {
-			f.replaced("gw-a-former", "122", "87", false)
+			f.replaced("a", "122", "87", false)
 			f.fleet.after = func(id string) error {
 				if id != "1240" {
 					return nil
@@ -271,15 +276,15 @@ func TestPostgresClosingAccountErasesEveryRebuiltComputer(t *testing.T) {
 				return errors.New("provider response lost")
 			}
 		}, gone: []string{"122", "785480"}, erased: []string{"87", "1240"}},
-		"rebuilt from a computer without a stop time": {before: func(f *rebuiltAccount) { f.replaced("gw-a-former", "122", "87", false); f.stopTime(0) },
+		"rebuilt from a computer without a stop time": {before: func(f *rebuiltAccount) { f.replaced("a", "122", "87", false); f.stopTime(0) },
 			gone: []string{"122", "785480"}, erased: []string{"87", "1240"}},
 		"rebuilt from a computer with a future stop time": {before: func(f *rebuiltAccount) {
-			f.replaced("gw-a-former", "122", "87", false)
+			f.replaced("a", "122", "87", false)
 			f.stopTime(f.now + int64(400*24*time.Hour/time.Millisecond))
 		}, gone: []string{"122", "785480"}, erased: []string{"87", "1240"}},
 		"rebuilt twice": {before: func(f *rebuiltAccount) {
-			f.replaced("gw-a-former", "122", "87", false)
-			f.replaced("gw-z-former", "123", "88", true)
+			f.replaced("a", "122", "87", false)
+			f.replaced("z", "123", "88", true)
 		}, gone: []string{"122", "123", "785480"}, erased: []string{"87", "88", "1240"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -309,14 +314,14 @@ func TestPostgresClosingAccountErasesEveryRebuiltComputer(t *testing.T) {
 
 func TestPostgresErasureKeepsTheStoreOfAGatewayThatHasAComputer(t *testing.T) {
 	f := newRebuiltAccount(t)
-	f.replaced("gw-a-former", "122", "87", false)
+	f.replaced("a", "122", "87", false)
 	remains := f.agentStore()
 	f.suspended()
 	f.fleet.after = func(id string) error {
 		if id == "1240" {
 			f.unknown()
 			stray := f.fleet.former[len(f.fleet.former)-1]
-			stray.Labels["octogee-gateway-id"], stray.Labels["octogee-owner-uid"] = "gw-a-former", "other"
+			stray.Labels["octogee-gateway-id"], stray.Labels["octogee-owner-uid"] = f.formerID(), "other"
 		}
 		return nil
 	}
@@ -364,7 +369,7 @@ func TestPostgresErasureKeepsAComputerItCannotProve(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newRebuiltAccount(t)
-			former := f.replaced("gw-a-former", "122", "87", false)
+			former := f.replaced("a", "122", "87", false)
 			f.suspended()
 			own := &rebuiltGuest{f.vm.state, f.vm.disks.Home}
 			tc.change(own, former, f)
@@ -392,10 +397,10 @@ func (f *rebuiltAccount) rename(name string) {
 
 func (f *rebuiltAccount) stopTime(at int64) {
 	f.t.Helper()
-	rt, err := f.db.FleetRegistry.Get(f.t.Context(), "gw-a-former")
+	rt, err := f.db.FleetRegistry.Get(f.t.Context(), f.formerID())
 	f.check(err)
 	rt.VM["updatedAt"] = at
-	f.check(f.db.FleetRegistry.Patch(f.t.Context(), "gw-a-former", closingRow{"vm": rt.VM}, nil))
+	f.check(f.db.FleetRegistry.Patch(f.t.Context(), f.formerID(), closingRow{"vm": rt.VM}, nil))
 }
 
 func (f *rebuiltAccount) ownerHome(home closingRow) {
@@ -416,12 +421,12 @@ func (f *rebuiltAccount) unknown() {
 }
 
 func (f *rebuiltAccount) recorded(key string, value any) {
-	f.patchRetirement("gw-a-former", func(output closingRow) { output[key] = value })
+	f.patchRetirement(f.formerID(), func(output closingRow) { output[key] = value })
 }
 
 func (f *rebuiltAccount) recordedHome(former *rebuiltGuest, home closingRow) {
 	former.home = home
-	f.patchRetirement("gw-a-former", func(output closingRow) { nestedMap(output, "replacedComputer")["home"] = home })
+	f.patchRetirement(f.formerID(), func(output closingRow) { nestedMap(output, "replacedComputer")["home"] = home })
 }
 
 func (f *rebuiltAccount) patchRetirement(id string, change func(closingRow)) {
@@ -435,10 +440,10 @@ func (f *rebuiltAccount) patchRetirement(id string, change func(closingRow)) {
 
 func TestPostgresClosingAccountKeepsAFormerComputerItCannotProve(t *testing.T) {
 	custody := func(f *rebuiltAccount, key string, value any) {
-		rt, err := f.db.FleetRegistry.Get(f.t.Context(), "gw-a-former")
+		rt, err := f.db.FleetRegistry.Get(f.t.Context(), f.formerID())
 		f.check(err)
 		nestedMap(rt.VMHome, "durableRebuildRetiredHome")[key] = value
-		f.check(f.db.FleetRegistry.Patch(f.t.Context(), "gw-a-former", closingRow{"vmHome": rt.VMHome}, nil))
+		f.check(f.db.FleetRegistry.Patch(f.t.Context(), f.formerID(), closingRow{"vmHome": rt.VMHome}, nil))
 	}
 	for name, change := range map[string]func(*rebuiltAccount, *rebuiltGuest){
 		"left by another owner's rebuild": func(f *rebuiltAccount, _ *rebuiltGuest) { custody(f, "uid", "other") },
@@ -456,23 +461,32 @@ func TestPostgresClosingAccountKeepsAFormerComputerItCannotProve(t *testing.T) {
 			f.ownerHome(closingRow{"homeDisk": closingRow{"id": "1240", "zone": "zone"}})
 		},
 		"with another home": func(_ *rebuiltAccount, former *rebuiltGuest) { former.home = rebuiltDisk("89", "home-89") },
-		"that serves the owner": func(f *rebuiltAccount, former *rebuiltGuest) {
+		"that serves the owner on another gateway": func(f *rebuiltAccount, former *rebuiltGuest) {
 			f.off()
 			f.patchRoot(closingRow{"desiredStatus": "paused"})
-			f.serving("gw-a-former", former)
+			f.serving(f.id, former)
 		},
-		"that runs": func(_ *rebuiltAccount, former *rebuiltGuest) { former.Status = "RUNNING" },
+		"whose gateway has the owner's current computer": func(f *rebuiltAccount, _ *rebuiltGuest) {
+			f.off()
+			f.patchRoot(closingRow{"desiredStatus": "paused"})
+			f.serving(f.formerID(), &rebuiltGuest{f.vm.state, f.vm.disks.Home})
+		},
+		"rebuilt under another name": func(_ *rebuiltAccount, former *rebuiltGuest) {
+			former.Labels["purpose"] = "octogee-rebuild-candidate"
+		},
+		"with another purpose": func(_ *rebuiltAccount, former *rebuiltGuest) { former.Labels["purpose"] = "other" },
+		"that runs":            func(_ *rebuiltAccount, former *rebuiltGuest) { former.Status = "RUNNING" },
 		"with another owner": func(_ *rebuiltAccount, former *rebuiltGuest) {
 			former.Labels = map[string]string{"octogee-owner-uid": "other"}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newRebuiltAccount(t)
-			former := f.replaced("gw-a-former", "122", "87", false)
+			former := f.replaced("a", "122", "87", false)
 			change(f, former)
 			f.close()
 			status, err := f.until(f.plan.SuspensionOperationID, time.Hour)
-			rt, e := f.db.FleetRegistry.Get(t.Context(), "gw-a-former")
+			rt, e := f.db.FleetRegistry.Get(t.Context(), f.formerID())
 			f.check(e)
 			if status == "succeeded" || err == nil || rt == nil || len(f.fleet.gone)+len(f.fleet.erased) > 0 {
 				t.Fatalf("suspension %s, former record %v, removed %v: %v", status, rt != nil, f.fleet.gone, err)
@@ -483,7 +497,7 @@ func TestPostgresClosingAccountKeepsAFormerComputerItCannotProve(t *testing.T) {
 
 func TestPostgresFormerComputerOutlivesAReopenedAccount(t *testing.T) {
 	f := newRebuiltAccount(t)
-	f.replaced("gw-a-former", "122", "87", false)
+	f.replaced("a", "122", "87", false)
 	reads := 0
 	f.fleet.verify = func(vm compute.VmDescription) {
 		if vm.ID != "122" {
@@ -495,7 +509,7 @@ func TestPostgresFormerComputerOutlivesAReopenedAccount(t *testing.T) {
 	}
 	f.close()
 	_, err := f.until(f.plan.SuspensionOperationID, time.Hour)
-	rt, e := f.db.FleetRegistry.Get(t.Context(), "gw-a-former")
+	rt, e := f.db.FleetRegistry.Get(t.Context(), f.formerID())
 	f.check(e)
 	if reads < 2 || rt == nil || len(f.fleet.gone)+len(f.fleet.erased) > 0 {
 		t.Fatalf("former record %v after %d reads, removed %v and disks %v: %v", rt != nil, reads, f.fleet.gone, f.fleet.erased, err)
@@ -504,9 +518,9 @@ func TestPostgresFormerComputerOutlivesAReopenedAccount(t *testing.T) {
 
 func TestPostgresFormerComputerOutlivesAnOpenAccount(t *testing.T) {
 	f := newRebuiltAccount(t)
-	f.replaced("gw-a-former", "122", "87", false)
+	f.replaced("a", "122", "87", false)
 	ctx := t.Context()
-	root, err := f.db.Gateways.GetRoot(ctx, "gw-a-former")
+	root, err := f.db.Gateways.GetRoot(ctx, f.formerID())
 	f.check(err)
 	f.check(f.db.Transaction(ctx, platformstate.TransactionOptions{Label: "retire-former"}, func(tx *platformstate.Store) error {
 		return adminapi.ClaimRetirement(ctx, tx, root, "by-hand", "operator", f.now, closingRow{})
@@ -514,7 +528,7 @@ func TestPostgresFormerComputerOutlivesAnOpenAccount(t *testing.T) {
 	if status, _ := f.until("by-hand", time.Hour); status != "failed" {
 		t.Fatalf("retirement %s", status)
 	}
-	rt, err := f.db.FleetRegistry.Get(ctx, "gw-a-former")
+	rt, err := f.db.FleetRegistry.Get(ctx, f.formerID())
 	f.check(err)
 	if nestedMap(rt.VMHome, "durableRebuildRetiredHome")["instanceId"] != "122" {
 		t.Fatalf("lost the record of the former computer: %v", rt)

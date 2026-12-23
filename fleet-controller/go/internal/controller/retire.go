@@ -127,7 +127,7 @@ func closingReplacedHome(owner *platformstate.PlatformUserRecord, rt *platformst
 	}
 	record, current := nestedMap(rt.VMHome, "durableRebuildRetiredHome"), owner.Home.HomeDisk
 	home := nestedMap(record, "home")
-	if record["uid"] != owner.UID || record["instanceId"] != rt.VM["instanceId"] || !otherHome(home, current) || owner.Home.Computer["instanceId"] == rt.VM["instanceId"] {
+	if record["uid"] != owner.UID || record["instanceId"] != rt.VM["instanceId"] || !otherHome(home, current) || owner.Home.Computer["instanceId"] == rt.VM["instanceId"] || owner.Home.Computer["gatewayId"] == rt.GatewayID {
 		return nil
 	}
 	return home
@@ -337,6 +337,9 @@ func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (
 		return nil, err
 	}
 	if vm == nil || vm.ID != id || vm.Name != name || vm.Zone != zone || vm.Metadata["gateway-id"] != root.GatewayID || vm.Metadata["octogee-owner-uid"] != uid || vm.Labels["octogee-owner-uid"] != strings.ToLower(uid) || vm.Status != "SUSPENDED" && vm.Status != "TERMINATED" && vm.Status != "STOPPED" {
+		return nil, invalid
+	}
+	if replaced && !d.computerPurpose(*vm, uid, root.GatewayID) {
 		return nil, invalid
 	}
 	proof, err := disks.VerifiedGuestDisks(ctx, *vm, uid, root.GatewayID)
