@@ -19,6 +19,19 @@ import prove
 from test_workspace_driver import SCHEMA
 
 
+def live_reader(fifo):
+    # A zombie holds no descriptors. Probe the fixture's own pipe, even
+    # if another process has already been assigned the same numeric PID.
+    try:
+        writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            return False
+        raise
+    os.close(writer)
+    return True
+
+
 def active_proof(root, port, blocked=False):
     # Real children and ExitStack, with RPC setup stubbed out. Neither helper
     # contacts a gateway. Keep the state in place until both have been reaped.
@@ -51,12 +64,8 @@ def active_proof(root, port, blocked=False):
                     prove.run_controller(root, "keep", check, inherited)
             finally:
                 for child in (("gateway",) if blocked else ("cycle", "gateway")):
-                    pid = int((root / (child + ".pid")).read_text())
-                    try:
-                        os.kill(pid, 0)
-                    except ProcessLookupError:
-                        continue
-                    raise AssertionError(f"{child} survived shutdown")
+                    if live_reader(root / (child + ".hold")):
+                        raise AssertionError(f"{child} survived shutdown")
                 (root / "reaped").touch()
 
 
@@ -70,10 +79,20 @@ class Proof(unittest.TestCase):
             root = Path(self.enterContext(tempfile.TemporaryDirectory()))
             for name in ("gateway", "cycle"):
                 binary = root / name
-                binary.write_text(
-                    '#!/bin/sh\n[ "$1" = generate-certs ] && exit 0\n'
-                    'echo $$ > "$0.tmp"; mv "$0.tmp" "$0.pid"\nexec /bin/sleep 20\n'
-                )
+                os.mkfifo(root / (name + ".hold"))
+                binary.write_text(f"""#!{sys.executable}
+from pathlib import Path
+import sys, time
+if sys.argv[1] == "generate-certs":
+    sys.exit(0)
+binary = Path(__file__)
+with binary.with_suffix(".hold").open("r+b", buffering=0):
+    binary.with_suffix(".ready").touch()
+    for _ in range(400):
+        if binary.with_suffix(".stop").exists():
+            break
+        time.sleep(0.05)
+""")
                 binary.chmod(0o700)
             proc = subprocess.Popen(
                 [
@@ -103,15 +122,15 @@ class Proof(unittest.TestCase):
                 time.sleep(0.02)
 
         starting, blocked = launch(blocked=True)
-        wait_for(starting, blocked, "gateway.pid", "blocked")
+        wait_for(starting, blocked, "gateway.ready", "blocked")
         blocked.terminate()
         self.assertEqual(blocked.wait(timeout=5), 143)
         self.assertTrue((starting / "reaped").exists(), blocked.stderr.read())
-        self.assertFalse((starting / "cycle.pid").exists())
+        self.assertFalse((starting / "cycle.ready").exists())
         self.assertTrue((starting / "gateway.db").exists())
 
         killed, active = launch()
-        wait_for(killed, active, "gateway.pid", "cycle.pid")
+        wait_for(killed, active, "gateway.ready", "cycle.ready")
         active.kill()
         active.wait(timeout=3)
         try:
@@ -123,7 +142,7 @@ class Proof(unittest.TestCase):
         finally:
             # The direct unit fixture has no outer gateway supervisor.
             # Its independent controller supervisor must notice proof loss.
-            os.kill(int((killed / "gateway.pid").read_text()), signal.SIGTERM)
+            (killed / "gateway.stop").touch()
         deadline = time.monotonic() + 4
         while True:
             try:
@@ -134,14 +153,14 @@ class Proof(unittest.TestCase):
                 time.sleep(0.05)
 
         first, one = launch()
-        wait_for(first, one, "cycle.pid", "gateway.pid")
+        wait_for(first, one, "cycle.ready", "gateway.ready")
         second, two = launch()
         wait_for(second, two, "waiting")
         with self.assertRaises(subprocess.TimeoutExpired):
             two.wait(timeout=0.25)
-        self.assertFalse((second / "gateway.pid").exists())
+        self.assertFalse((second / "gateway.ready").exists())
         for root, proc, sig in ((first, one, signal.SIGTERM), (second, two, signal.SIGHUP)):
-            wait_for(root, proc, "cycle.pid", "gateway.pid")
+            wait_for(root, proc, "cycle.ready", "gateway.ready")
             if sig == signal.SIGHUP:
                 # Only this disposable proof and gateway share the group.
                 # Its controller has a separate session and needs explicit cleanup.
@@ -175,13 +194,44 @@ class Proof(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError) as result:
             prove.run_controller(root, "keep", lambda: None)
         self.assertEqual(result.exception.returncode, 17)
+        self.assertFalse(live_reader(fifo))
+
+    def test_paused_then_killed_proof_leaves_no_controller_descendant(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fifo = root / "hold"
+        os.mkfifo(fifo)
+        cycle = root / "cycle"
+        cycle.write_text("""#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+touch ready
+while [ ! -e proceed ]; do sleep 0.02; done
+exec 3<>hold
+/bin/sleep 15 &
+touch started
+exit 17
+""")
+        cycle.chmod(0o700)
+        proc = subprocess.Popen([
+            sys.executable, "-B", "-c",
+            "from test_qualification import *; prove.run_controller(Path(sys.argv[1]), 'keep', lambda: None)",
+            root,
+        ], cwd=Path(__file__).parent)
+        deadline = time.monotonic() + 5
         try:
-            writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
-        except OSError as exc:
-            self.assertEqual(exc.errno, errno.ENXIO)
-        else:
-            os.close(writer)
-            self.fail("a CLI descendant survived the controller")
+            while not (root / "ready").exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+            proc.send_signal(signal.SIGSTOP)
+            status = os.waitid(os.P_PID, proc.pid, os.WSTOPPED | os.WEXITED | os.WNOWAIT)
+            self.assertEqual(status.si_status, signal.SIGSTOP)
+            (root / "proceed").touch()
+            while not (root / "started").exists() or live_reader(fifo):
+                self.assertLess(time.monotonic(), deadline, "CLI survived controller exit with proof suspended")
+                time.sleep(0.02)
+        finally:
+            proc.kill()
+            proc.wait(timeout=2)
+        self.assertFalse(live_reader(fifo))
 
     def test_darwin_requires_waitid_before_downloads(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -253,6 +303,12 @@ exec(sys.argv[-1])
     def test_failed_start_with_late_pid(self):
         self.check_shell_termination("late-pid")
 
+    def test_failed_start_with_detached_late_pid(self):
+        self.check_shell_termination("detached-pid")
+
+    def test_supervisor_loss_during_stalled_bootstrap(self):
+        self.check_shell_termination("stalled-supervisor")
+
     def test_supervisor_loss_interrupts_certificates(self):
         self.check_shell_termination("certs")
 
@@ -286,6 +342,25 @@ sys.exit(lifetime.fixture_run(os.getppid(), pathlib.Path(sys.argv[1]), '.', '.')
         self.assertEqual(result.returncode, 124)
         self.assertFalse(root.exists())
 
+    def test_launcher_timeout_without_postmaster(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="openshell-proof.")))
+        (root / "db").mkdir()
+        ctl = root / "pg_ctl"
+        ctl.write_text('#!/bin/sh\ntrap "" TERM\nsleep 30\n')
+        ctl.chmod(0o700)
+        cmd = """import lifetime, os, pathlib, subprocess, sys
+lifetime.START_SECONDS = 0.25
+try:
+    lifetime.fixture_run(os.getppid(), pathlib.Path(sys.argv[1]), '.', '.')
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", cmd, str(root)], cwd=root, timeout=5,
+                                env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", PGHOST=str(root),
+                                         PYTHONPATH=str(Path(__file__).resolve().parent)))
+        self.assertEqual(result.returncode, 124)
+        self.assertFalse(root.exists())
+
     def test_stuck_bootstrap_is_bounded(self):
         self.check_shell_termination("stalled")
 
@@ -313,15 +388,23 @@ if [ "$STAGE" = bootstrap ]; then
 fi
 """)
         tool("initdb", "mkdir db")
-        tool("psql", 'if [ "$STAGE" = stalled ]; then echo "$PWD" > "$SIGNALS/ready"; trap "" TERM; exec sleep 30; fi; if [ "$STAGE" = bootstrap ]; then touch "$SIGNALS/unexpected"; fi; case "$*" in *fail.sql*) exit 3;; esac')
+        tool("psql", 'if [ "$STAGE" = stalled ] || [ "$STAGE" = stalled-supervisor ]; then trap "" TERM; echo "$PWD" > "$SIGNALS/ready"; exec sleep 30; fi; if [ "$STAGE" = bootstrap ]; then touch "$SIGNALS/unexpected"; fi; case "$*" in *fail.sql*) exit 3;; esac')
         tool(
             "pg_ctl",
             """
 case "$*" in
   *start*)
-    if [ "$STAGE" = late-pid ]; then
+    if [ "$STAGE" = late-pid ] || [ "$STAGE" = detached-pid ]; then
       echo "$PWD" > "$SIGNALS/ready"
-      (sleep 0.4; touch db/postmaster.pid) </dev/null >/dev/null 2>&1 &
+      "$SYSTEM_PYTHON" -I -c '
+import os, pathlib, time
+if os.environ["STAGE"] == "detached-pid":
+    os.setsid()
+else:
+    os.closerange(3, 65536)
+time.sleep(0.4)
+pathlib.Path("db/postmaster.pid").touch()
+' </dev/null >/dev/null 2>&1 &
       echo 'pg_ctl: server did not start in time' >&2
       exit 1
     fi
@@ -335,7 +418,6 @@ case "$*" in
       while [ ! -e "$SIGNALS/unblock" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
       touch reaped
     fi
-    echo "$PPID" > "$SIGNALS/supervisor"
     touch db/postmaster.pid
     ;;
   *status*) test -e db/postmaster.pid || exit 3 ;;
@@ -376,6 +458,7 @@ time.sleep(20)
             (root / "guard.py").write_text("""
 import os, prove
 from pathlib import Path
+prove.GUARD = ("127.0.0.1", 0)
 with prove.proof_guard() as (check, guard):
     prove.worker.generate_certs(Path(os.environ["SIGNALS"]) / "generator", ".", os.environ, (guard,), check)
 """)
@@ -394,7 +477,33 @@ prove.time.sleep = waiting
 with prove.proof_guard():
     raise AssertionError("entered occupied guard")
 """)
-        tool("python3", 'case "$*" in *lifetime.py*) if [ "$STAGE" = handoff ]; then echo "$PWD" > "$SIGNALS/ready"; exec sleep 30; fi; exec "$SYSTEM_PYTHON" "$@";; esac; [ "$1" != -I ] || exit 0; mkdir -p venv/bin; cp "$SIGNALS/python" venv/bin/')
+        # Interrupt the fixture from within the owning process. Never
+        # target a numeric PID retrieved from a possibly stale file.
+        tool("python3", """
+case "$*" in
+  *lifetime.py*--fixture*)
+    if [ "$STAGE" = handoff ]; then echo "$PWD" > "$SIGNALS/ready"; exec sleep 30; fi
+    case "$STAGE" in
+      supervisor|stalled-supervisor|guard|certs)
+        shift
+        exec "$SYSTEM_PYTHON" -I -c '
+import os, runpy, signal, sys
+def interrupt(*_):
+    if os.path.exists(os.path.join(os.environ["SIGNALS"], "interrupt")):
+        os.kill(os.getpid(), signal.SIGKILL)
+signal.signal(signal.SIGALRM, interrupt)
+signal.setitimer(signal.ITIMER_REAL, 0.02, 0.02)
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+' "$@" ;;
+    esac
+    exec "$SYSTEM_PYTHON" "$@" ;;
+  *lifetime.py*) exec "$SYSTEM_PYTHON" "$@" ;;
+esac
+[ "$1" != -I ] || exit 0
+mkdir -p venv/bin
+cp "$SIGNALS/python" venv/bin/
+""")
         tool(
             "python",
             """
@@ -402,12 +511,12 @@ case "$*" in
   *prove.py*)
     if [ "$STAGE" = bootstrap ]; then touch "$SIGNALS/unexpected"; exit 1; fi
     if [ "$STAGE" = cleanup ]; then touch reaped; exit 0; fi
-    echo $$ > "$SIGNALS/pid"
     if [ "$STAGE" = guard ] || [ "$STAGE" = certs ]; then
       export PYTHONPATH="$PROOF_PATH:$PYTHONPATH"
       exec "$SYSTEM_PYTHON" "$SIGNALS/guard.py"
     fi
     if [ "$STAGE" = supervisor ]; then
+      trap '' TERM
       echo "$PWD" > "$SIGNALS/ready"
       n=0
       while [ ! -e "$SIGNALS/unblock" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
@@ -419,6 +528,10 @@ case "$*" in
       orphan|stubborn|group)
         trap '' TERM
         "$SYSTEM_PYTHON" "$SIGNALS/listener.py" &
+        if [ "$STAGE" = orphan ]; then
+          while [ ! -e "$SIGNALS/interrupt" ]; do sleep 0.02; done
+          kill -KILL "$$"
+        fi
         wait
         exit 1 ;;
     esac
@@ -448,15 +561,15 @@ esac
             time.sleep(0.02)
         work = Path(ready.read_text().strip())
         self.assertTrue(work.is_absolute())
-        if stage in ("guard", "certs", "late-pid", "failed-start"):
-            if stage in ("guard", "certs"):
-                os.kill(int((root / "supervisor").read_text()), signal.SIGKILL)
+        if stage in ("guard", "certs", "stalled-supervisor", "late-pid", "detached-pid", "failed-start"):
+            if stage in ("guard", "certs", "stalled-supervisor"):
+                (root / "interrupt").touch()
             self.assertNotEqual(shell.wait(timeout=5), 0)
             self.assertEqual((root / "stopped").exists(), stage != "failed-start")
             self.assertFalse(work.exists())
             return
         if stage == "supervisor":
-            os.kill(int((root / "supervisor").read_text()), signal.SIGKILL)
+            (root / "interrupt").touch()
             end = time.monotonic() + 3
             try:
                 while not (root / "stopped").exists():
@@ -494,7 +607,7 @@ esac
                 while work.exists() and time.monotonic() < deadline:
                     time.sleep(0.05)
             elif stage == "orphan":
-                os.kill(int((root / "pid").read_text()), signal.SIGKILL)
+                (root / "interrupt").touch()
             else:
                 shell.terminate()
             _, errors = shell.communicate(timeout=7)

@@ -10,8 +10,7 @@ import signal
 import socket
 import sqlite3
 import subprocess
-from lifetime import lease, stop_group
-import sys
+from lifetime import lease, run_group
 import tempfile
 import time
 import unittest
@@ -68,27 +67,17 @@ def proof_guard():
 
 
 def run_controller(root, stage, check, inherited=()):
-    check()
-    # Place the controller supervisor outside the proof group so it can
-    # still reap the controller and CLI when the proof is killed.
-    proc = subprocess.Popen(
-        [sys.executable, "-I", Path(__file__).with_name("lifetime.py"),
-         str(os.getpid()), ",".join(map(str, inherited)), root / "cycle", stage],
-        start_new_session=True, pass_fds=inherited,
-    )
-    try:
-        deadline = time.monotonic() + 90
-        while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
-            check()
-            if time.monotonic() >= deadline:
-                raise subprocess.TimeoutExpired(proc.args, 90)
-            time.sleep(0.05)
-    finally:
-        # The leader remains unreaped even after SIGKILL. Its group
-        # cannot be recycled while we clean up the controller and CLI.
-        stop_group(proc)
-    if proc.returncode:
-        raise subprocess.CalledProcessError(proc.returncode, proc.args)
+    command = [root / "cycle", stage]
+    deadline = time.monotonic() + 90
+
+    def poll():
+        check()
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(command, 90)
+
+    result = run_group(command, inherited, poll)
+    if result:
+        raise subprocess.CalledProcessError(result, command)
 
 
 def records(database):

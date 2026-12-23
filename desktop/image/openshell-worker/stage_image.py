@@ -183,28 +183,31 @@ def install(root, interrupted):
 
         # Hold the verified root through the last rollback callback.
         fcntl.flock(directory(""), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        require(re.match(rb"^13([.]|\n|$)", check_file("etc", "debian_version")))
-        for name in ("passwd", "group"):
-            for line in check_file("etc", name).splitlines():
-                # A primary GID in passwd can exist without a group entry.
-                ids = line.split(b":")[2:4 if name == "passwd" else 3]
-                require(all(value.lstrip(b"0") != b"59243" for value in ids))
-        for module in ("usr/lib/python3.13/encodings", "usr/lib/python3/dist-packages/cryptography",
-                       "usr/lib/python3/dist-packages/cryptography/x509"):
-            check_file(module, "__init__.py", module=True)
-        check_file("usr/lib/python3.13", "ssl.py", module=True)
-        native = "usr/lib/python3.13/lib-dynload"
-        extensions = [name for name in entries(native) if fnmatchcase(name, "_ssl.cpython-313-*.so")]
-        require(len(extensions) == 1)
-        check_file(native, extensions[0], module=True)
-        binaries = directory("usr/bin")
-        require(binaries is not None)
-        python = "python3"
-        if stat.S_ISLNK(os.stat(python, dir_fd=binaries, follow_symlinks=False).st_mode):
-            python = os.readlink(python, dir_fd=binaries)
-            require(python == "python3.13")
-        check_file("usr/bin", python, executable=True)
+        def check_runtime():
+            require(re.match(rb"^13([.]|\n|$)", check_file("etc", "debian_version")))
+            for name in ("passwd", "group"):
+                for line in check_file("etc", name).splitlines():
+                    # A primary GID in passwd can exist without a group entry.
+                    ids = line.split(b":")[2:4 if name == "passwd" else 3]
+                    require(all(value.lstrip(b"0") != b"59243" for value in ids))
+            for module in ("usr/lib/python3.13/encodings", "usr/lib/python3/dist-packages/cryptography",
+                           "usr/lib/python3/dist-packages/cryptography/x509"):
+                check_file(module, "__init__.py", module=True)
+            check_file("usr/lib/python3.13", "ssl.py", module=True)
+            native = "usr/lib/python3.13/lib-dynload"
+            extensions = [name for name in entries(native) if fnmatchcase(name, "_ssl.cpython-313-*.so")]
+            require(extensions == ["_ssl.cpython-313-x86_64-linux-gnu.so"])
+            check_file(native, extensions[0], module=True)
+            check_file("usr/lib/python3/dist-packages/cryptography/hazmat/bindings", "_rust.abi3.so", module=True)
+            binaries = directory("usr/bin")
+            require(binaries is not None)
+            python = "python3"
+            if stat.S_ISLNK(os.stat(python, dir_fd=binaries, follow_symlinks=False).st_mode):
+                python = os.readlink(python, dir_fd=binaries)
+                require(python == "python3.13")
+            check_file("usr/bin", python, executable=True)
 
+        check_runtime()
         # Directory entries include dangling links. Validate every output
         # parent and refuse pre-existing leaves before making any changes.
         forbidden = ("docker", "dockerd", "containerd", "podman", "openshell*", "octo-*", "openclaw*")
@@ -216,6 +219,28 @@ def install(root, interrupted):
         require(not any(name.startswith("ssh_host_") for name in entries("etc/ssh")))
         require("openshell-worker" not in entries("usr/lib"))
         require(not entries("srv/openshell"))
+        def check_alias(path, unit):
+            # Walk link targets from the pinned root. Absolute paths
+            # refer to the image. Never follow an intermediate directory
+            # link into the host or trust a non-unit intermediate name.
+            for _ in range(40):
+                base = directory(path)
+                if base is None:
+                    return
+                try:
+                    info = os.stat(unit, dir_fd=base, follow_symlinks=False)
+                except FileNotFoundError:
+                    return
+                if not stat.S_ISLNK(info.st_mode):
+                    return
+                target = os.readlink(unit, dir_fd=base)
+                normalized = os.path.normpath(os.path.join("/", path, target)).lstrip("/")
+                path, _, unit = normalized.rpartition("/")
+                require(unit and unit not in FILES[UNITS])
+                if normalized == "dev/null":
+                    return
+            raise ValueError("unit alias chain too deep")
+
         def check_units():
             # Explicit instances take precedence over a masked template.
             for path in (UNITS, "usr/lib/systemd/system", "usr/local/lib/systemd/system",
@@ -229,10 +254,7 @@ def install(root, interrupted):
                 for unit in names:
                     if not unit.endswith((".service", ".mount")):
                         continue
-                    base = dirs[path]
-                    if stat.S_ISLNK(os.stat(unit, dir_fd=base, follow_symlinks=False).st_mode):
-                        target = os.readlink(unit, dir_fd=base)
-                        require(os.path.basename(os.path.normpath(target)) not in FILES[UNITS])
+                    check_alias(path, unit)
                 if path in ("etc/systemd/system.control", "run/systemd/system.control",
                             "run/systemd/transient", "run/systemd/generator.early"):
                     require(names.isdisjoint(MASKS + FILES[UNITS]))
@@ -319,6 +341,7 @@ def install(root, interrupted):
             check()
         # Pins alone cannot prove the paths are still boot-visible.
         check_units()
+        check_runtime()
         require(image_mount(root) == expected)
         for path, fd in dirs.items():
             parent, _, name = path.rpartition("/")
@@ -336,7 +359,7 @@ def install(root, interrupted):
         check()
         # Removal is the commit boundary. On failure the directory is
         # still pinned and writable by the armed rollback callbacks.
-        finish()
+        finish(check)
         rollback.pop_all()
 
 

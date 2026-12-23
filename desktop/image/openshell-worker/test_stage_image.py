@@ -27,6 +27,7 @@ class OfflineImage(unittest.TestCase):
         for name, value in (("debian_version", "13.1"), ("passwd", "root:x:0:0::/root:/bin/sh"), ("group", "root:x:0:")):
             (self.root / "etc" / name).write_text(value + "\n")
         for module in ("python3.13/lib-dynload/_ssl.cpython-313-x86_64-linux-gnu.so", "python3.13/encodings/__init__.py", "python3.13/ssl.py",
+                       "python3/dist-packages/cryptography/hazmat/bindings/_rust.abi3.so",
                        "python3/dist-packages/cryptography/__init__.py", "python3/dist-packages/cryptography/x509/__init__.py"):
             path = self.root / "usr/lib" / module
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -106,6 +107,45 @@ class OfflineImage(unittest.TestCase):
                 (parent / unit).touch()
                 self.reject()
                 (parent / unit).unlink()
+
+    def test_alias_through_nonunit(self):
+        (self.units / "alternate.service").symlink_to("redirect")
+        (self.units / "redirect").symlink_to("openshell-worker.service")
+        self.reject()
+
+    def test_native_bindings(self):
+        ssl = next((self.root / "usr/lib/python3.13/lib-dynload").iterdir())
+        other = ssl.with_name(ssl.name.replace("x86_64", "aarch64"))
+        ssl.rename(other)
+        self.reject()
+        other.rename(ssl)
+        rust = self.root / "usr/lib/python3/dist-packages/cryptography/hazmat/bindings/_rust.abi3.so"
+        rust.chmod(0o600)
+        self.reject()
+        rust.unlink()
+        self.reject()
+
+    def test_late_python_mode(self):
+        link = os.link
+        def publish(source, name, **kwargs):
+            link(source, name, **kwargs)
+            (self.root / "usr/bin/python3.13").chmod(0o700)
+        with mock.patch.object(os, "link", publish):
+            self.reject()
+
+    def test_cancel_at_rollback_commit(self):
+        inspect = os.stat
+        fired = False
+        def interrupt(name, *args, **kwargs):
+            nonlocal fired
+            result = inspect(name, *args, **kwargs)
+            if str(name).startswith(".rollback-") and not fired:
+                fired = True
+                signal.raise_signal(signal.SIGTERM)
+            return result
+        with mock.patch.object(os, "stat", interrupt):
+            self.reject()
+        self.assertTrue(fired)
 
     def test_native_ssl_and_bounded_metadata(self):
         native = self.root / "usr/lib/python3.13/lib-dynload"

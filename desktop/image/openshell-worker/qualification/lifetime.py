@@ -12,6 +12,7 @@ import time
 
 
 FIXTURE_SECONDS = 600
+START_SECONDS = 25
 
 
 @contextmanager
@@ -45,84 +46,106 @@ def stop_group(proc):
                 raise
         while group_running(proc.pid):
             if time.monotonic() >= deadline:
-                raise TimeoutError("controller group survived shutdown")
+                raise TimeoutError("process group survived shutdown")
             time.sleep(0.02)
     finally:
         try:
             proc.wait(timeout=max(0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired as exc:
-            raise TimeoutError("controller survived shutdown") from exc
+            raise TimeoutError("process survived shutdown") from exc
 
 
-def supervise(parent, descriptors, command, *, fixture=False):
-    # The controller shares its supervisor's session. The proof retains
-    # that session leader until the whole group has stopped. If the proof
-    # itself disappears, the supervisor terminates its own group.
-    canceled = 0
+def running(proc):
+    return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
+
+
+def run_group(command, inherited, check):
+    # Both owners can stop the whole group. Keep the leader unreaped
+    # even if it dies before it can clean up or return a status.
+    if canceled := check():
+        return canceled
+    read, write = os.pipe()
+    with os.fdopen(read, "rb") as status, os.fdopen(write, "wb") as sender:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", Path(__file__).resolve(), str(os.getpid()),
+             str(write), ",".join(map(str, inherited)), *command],
+            start_new_session=True, pass_fds=inherited + (write,),
+        )
+        try:
+            sender.close()
+            canceled = 0
+            while running(proc):
+                if not canceled:
+                    canceled = check()
+                    if canceled:
+                        try:
+                            os.kill(proc.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            break
+                        deadline = time.monotonic() + 2.5
+                elif time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+        finally:
+            stop_group(proc)
+        result = status.read(1)
+        return canceled or (result[0] if result else proc.returncode or 1)
+
+
+def supervise(parent, status, descriptors, command):
+    if os.getpgrp() != os.getpid():
+        raise RuntimeError("supervisor needs a private group")
+    canceled = False
 
     def stop(signum, frame):
         nonlocal canceled
-        canceled = 128 + signum
+        canceled = True
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, stop)
     if canceled or os.getppid() != parent:
-        return canceled or 1
-    expires = None
-    if fixture:
-        expires = time.monotonic() + FIXTURE_SECONDS
-        Path("supervised").touch(exist_ok=False)
-        Path("starting-db").touch(exist_ok=False)
-        try:
-            result = subprocess.run(
-                ["pg_ctl", "-D", "db", "-o", f"-k {os.environ['PGHOST']} -h '' -p 54830",
-                 "-l", "pg.log", "-w", "-t", "60", "start"], timeout=25,
-                env=dict(os.environ, LC_ALL="C"), stderr=subprocess.PIPE,
-            )
-        except OSError:
-            Path("starting-db").unlink()
-            raise
-        # Signals and timeouts can leave a startup in flight. A normal
-        # failure without a PID file needs no additional recovery delay.
-        # Make the outer timeout shorter than pg_ctl's internal wait.
-        # Retain uncertainty even for an early timeout reported as exit 1.
-        if result.stderr:
-            sys.stderr.buffer.write(result.stderr)
-        if result.returncode >= 0 and b"did not start in time" not in result.stderr:
-            Path("starting-db").unlink()
-        result.check_returncode()
-        if canceled or os.getppid() != parent:
-            return canceled or 1
-    env = dict(os.environ, PROOF_SUPERVISOR=str(os.getpid())) if fixture else None
-    if not fixture and os.getpgrp() != os.getpid():
-        raise RuntimeError("controller supervisor needs a private group")
-    proc = subprocess.Popen(command, start_new_session=fixture, pass_fds=descriptors, env=env)
-    deadline = None
+        return 1
     try:
-        while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
-            if os.getppid() != parent:
-                canceled = canceled or 1
-                break
-            if expires is not None and time.monotonic() >= expires:
-                canceled = canceled or 124
-            if canceled and deadline is None:
-                deadline = time.monotonic() + 2
+        child = subprocess.Popen(command, pass_fds=descriptors,
+                                 env=dict(os.environ, PROOF_SUPERVISOR=str(os.getpid())))
+        while child.poll() is None:
+            if canceled or os.getppid() != parent:
+                child.terminate()
                 try:
-                    os.kill(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    break
-            if deadline is not None and time.monotonic() >= deadline:
-                break
+                    child.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+                return 1
             time.sleep(0.05)
+        # Preserve the command status independently of the group shutdown.
+        # Never leave cleanup to a parent that can be suspended or killed.
+        rc = child.returncode
+        os.write(status, bytes([rc if rc >= 0 else 128 - rc]))
     finally:
-        if fixture:
+        os.killpg(os.getpid(), signal.SIGKILL)
+
+
+def start_database():
+    # Track both the private launcher group and a lease inherited across
+    # fork and exec, including a server that enters its own session.
+    with lease("starting-db") as inherited:
+        proc = subprocess.Popen(
+            ["pg_ctl", "-D", "db", "-o", f"-k {os.environ['PGHOST']} -h '' -p 54830",
+             "-l", "pg.log", "-w", "-t", "60", "start"],
+            start_new_session=True, pass_fds=inherited,
+        )
+        try:
+            Path("starting-db").write_text(str(proc.pid))
+            deadline = time.monotonic() + START_SECONDS
+            while running(proc):
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(proc.args, START_SECONDS)
+                time.sleep(0.05)
+        except BaseException:
             stop_group(proc)
-        elif os.getppid() != parent:
-            os.killpg(os.getpid(), signal.SIGKILL)
-        elif proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=2)
-    return canceled or (proc.returncode if proc.returncode >= 0 else 128 - proc.returncode)
+            raise
+        if proc.wait():
+            raise subprocess.CalledProcessError(proc.returncode, proc.args)
 
 
 def drain_lease(name):
@@ -152,7 +175,17 @@ def cleanup_fixture(work):
     pid = Path("db/postmaster.pid")
     # The launching supervisor may have died inside pg_ctl.
     deadline = time.monotonic() + 25
-    while Path("starting-db").exists() and not pid.exists():
+    startup = Path("starting-db")
+    while startup.exists() and not pid.exists():
+        try:
+            with lease(startup):
+                group = startup.read_text()
+                # Never signal a group found on disk. Its ID may have
+                # been recycled after the launcher exited.
+                if not group or not group_running(int(group)):
+                    break
+        except BlockingIOError:
+            pass
         if time.monotonic() >= deadline:
             raise TimeoutError("database startup uncertain")
         time.sleep(0.1)
@@ -176,11 +209,27 @@ def fixture_run(parent, work, repo, src):
     # Never join the shell process group once database startup begins.
     os.setsid()
     validate_fixture(work)
+    canceled = 0
+    expires = time.monotonic() + FIXTURE_SECONDS
+
+    def stop(signum, frame):
+        nonlocal canceled
+        canceled = 128 + signum
+
+    def check():
+        if canceled or os.getppid() != parent:
+            return canceled or 1
+        return 124 if time.monotonic() >= expires else 0
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, stop)
     try:
-        # Inherit this lease across exec into the proof. Even if this
-        # process dies, the shell can wait for the outstanding child.
+        Path("supervised").touch(exist_ok=False)
+        if reason := check():
+            return reason
+        start_database()
         with lease("bootstrap.lock") as inherited:
-            return supervise(parent, inherited, ["bash", str(Path(src) / "bootstrap.sh"), repo, src], fixture=True)
+            return run_group(["bash", str(Path(src) / "bootstrap.sh"), repo, src], inherited, check)
     finally:
         cleanup_fixture(work)
 
@@ -191,5 +240,5 @@ if __name__ == "__main__":
         sys.exit(0)
     if sys.argv[1] == "--fixture":
         sys.exit(fixture_run(int(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:]))
-    fds = tuple(int(fd) for fd in sys.argv[2].split(",") if fd)
-    sys.exit(supervise(int(sys.argv[1]), fds, sys.argv[3:]))
+    fds = tuple(int(fd) for fd in sys.argv[3].split(",") if fd)
+    sys.exit(supervise(int(sys.argv[1]), int(sys.argv[2]), fds, sys.argv[4:]))

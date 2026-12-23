@@ -209,6 +209,7 @@ def checked_child(root, fd, expected_mount):
 
 PENDING = ".identity.pending"
 MARKER = "identity.json"
+DATA_INODE = "user.octogee.data-inode"
 
 
 rollback_ops = runpy.run_path(str(Path(__file__).with_name("rollback.py")))
@@ -382,20 +383,31 @@ def bind_volume(path, binding, uid):
         os.fsync(root)
         require(os.path.samestat(info, os.stat("data", dir_fd=root, follow_symlinks=False)))
         require(os.path.samestat(marker, os.stat(PENDING, dir_fd=root, follow_symlinks=False)))
+        # The marker and its xattr move atomically. Never silently
+        # rebind an interrupted publication to another directory.
+        inode = str(info.st_ino).encode("ascii")
+        try:
+            os.setxattr(fd, DATA_INODE, inode, os.XATTR_CREATE)
+        except FileExistsError:
+            require(os.getxattr(fd, DATA_INODE) == inode)
+        os.fsync(fd)
         publish(root, marker, expected, data, uid)
+        require(os.path.samestat(info, os.stat("data", dir_fd=root, follow_symlinks=False)))
         # Once visible, the binding must not be undone even if the final
         # directory sync reports an uncertain result.
         rollback.pop_all()
         os.fsync(root)
 
 
-def read_identity(root):
+def read_identity(root, data):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     fd = os.open(MARKER, flags, dir_fd=root)
     with os.fdopen(fd, "rb") as marker:
         info = checked_child(root, fd, mount_id(root))
         require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o222)
         require(info.st_nlink == 1 and info.st_size <= 4096)
+        require_no_acl(fd)
+        require(os.getxattr(fd, DATA_INODE) == str(os.fstat(data).st_ino).encode("ascii"))
         return json.load(marker)
 
 
@@ -510,10 +522,10 @@ def bootstrap(runtime):
     check_attachment(vm)
     with directory(STATE, traverse=True) as root:
         expected = state_device(STATE, root, serving=True)
-        disk = read_identity(root)
-        check_uuid(root, disk["stateUUID"])
-        require(all(vm[k] == disk[k] for k in ("project", "worker", "realm", "stateDiskID")))
         with directory("data", root) as data:
+            disk = read_identity(root, data)
+            check_uuid(root, disk["stateUUID"])
+            require(all(vm[k] == disk[k] for k in ("project", "worker", "realm", "stateDiskID")))
             check_private_data(root, data, expected)
             bundle = fetch(vm)
             validate(vm, disk, bundle)

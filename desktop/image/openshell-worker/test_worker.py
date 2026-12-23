@@ -244,6 +244,18 @@ class Worker(unittest.TestCase):
                 return SimpleNamespace(st_dev=dev + 1)
             return original_stat(item, *args, **kwargs)
 
+        # Simulate the root-only write to the read-only marker inode on
+        # hosts without Linux user xattrs or bootstrap privileges.
+        attrs = {}
+        def pin(fd, key, value, flags):
+            ino = original_fstat(fd).st_ino
+            if (ino, key) in attrs:
+                raise FileExistsError()
+            attrs[ino, key] = value
+
+        self.enterContext(mock.patch.object(os, "setxattr", pin, create=True))
+        self.enterContext(mock.patch.object(os, "getxattr", lambda fd,key: attrs[original_fstat(fd).st_ino,key], create=True))
+        self.enterContext(mock.patch.object(os, "XATTR_CREATE", 1, create=True))
         owners = {}
         chown = os.fchown
 
@@ -297,7 +309,8 @@ class Worker(unittest.TestCase):
                 original.rename(Path(p) / "moved")
                 original.mkdir()
                 (original / "identity.json").write_text("{}")
-                self.assertEqual(worker.read_identity(root), self.identity)
+                with worker.directory("data", root) as data:
+                    self.assertEqual(worker.read_identity(root, data), self.identity)
 
     def test_marker_must_be_on_the_same_mount_and_not_a_link(self):
         path, mounted = self.volume()
@@ -305,13 +318,13 @@ class Worker(unittest.TestCase):
         with worker.directory(path, traverse=True) as root:
             mounted.side_effect = lambda fd: 50 if fd == root else 51
             with self.assertRaises(ValueError):
-                worker.read_identity(root)
+                worker.read_identity(root, root)
             mounted.side_effect = None
             marker = path / "identity.json"
             marker.rename(path / "other")
             marker.symlink_to("other")
             with self.assertRaises(OSError):
-                worker.read_identity(root)
+                worker.read_identity(root, root)
 
     def test_binding_private_creation_and_mask(self):
         path, _ = self.volume()
@@ -492,6 +505,24 @@ class Worker(unittest.TestCase):
         self.assertTrue(intent.exists())
         self.initialize(path)
         self.assertEqual(set(os.listdir(path)), {worker.MARKER, "data"})
+
+    def test_final_rename_substitution_cannot_start(self):
+        path, _ = self.volume()
+        move = worker.rollback_ops["move"]
+
+        def replace(base, name, dest, target):
+            if target == worker.MARKER:
+                (path / "data").rename(path / "saved")
+                (path / "data").mkdir(mode=0o700)
+                (path / "data/foreign").touch()
+            move(base, name, dest, target)
+
+        with mock.patch.dict(worker.rollback_ops, move=replace), self.assertRaises(ValueError):
+            self.initialize(path)
+        with worker.directory(path) as root, worker.directory("data", root) as data:
+            with self.assertRaises(ValueError):
+                worker.read_identity(root, data)
+        self.assertTrue((path / "data/foreign").exists())
 
     def test_data_replaced_during_intent_claim(self):
         path, _ = self.volume()

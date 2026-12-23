@@ -26,10 +26,12 @@ def workspace(base):
     os.mkdir(scratch, 0o700, dir_fd=base)
     removed = False
 
-    def finish():
+    def finish(check=None):
         nonlocal removed
         if not os.path.samestat(os.fstat(private), os.stat(scratch,dir_fd=base,follow_symlinks=False)):
             raise RuntimeError("rollback directory changed")
+        if check is not None:
+            check()
         os.rmdir(scratch, dir_fd=base)
         removed = True
 
