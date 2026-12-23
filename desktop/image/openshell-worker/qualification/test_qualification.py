@@ -1,0 +1,290 @@
+"""Host-local proof coordination and persistent cleanup checks."""
+
+from contextlib import closing
+import errno
+import os
+from pathlib import Path
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+import prove
+from test_workspace_driver import SCHEMA
+
+
+def active_proof(root, port):
+    # Real children and ExitStack, with RPC setup stubbed out. Neither helper
+    # contacts a gateway. Keep the state in place until both have been reaped.
+    worker = prove.worker
+    prove.GUARD = ("127.0.0.1", port)
+    channel = mock.Mock()
+    identity = channel.unary_unary.return_value.return_value
+    identity.subject = "openshell-pool-alpha"
+    identity.roles = ["operator"]
+    identity.identity_provider = "mtls"
+    (root / "waiting").touch()
+    with prove.proof_guard() as check:
+        with (
+            mock.patch.object(worker, "start_driver"),
+            mock.patch.object(worker, "local_credentials"),
+            mock.patch.object(worker.InventoryPin, "verify"),
+            mock.patch.object(worker.grpc, "secure_channel", return_value=channel),
+            mock.patch.object(worker.grpc, "channel_ready_future"),
+            tempfile.TemporaryDirectory(dir=root) as private,
+        ):
+            try:
+                with worker.gateway(root / "gateway", Path(private), root, "alpha", provision=True):
+                    prove.run_controller(root, "keep", check)
+            finally:
+                for child in ("cycle", "gateway"):
+                    pid = int((root / (child + ".pid")).read_text())
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        continue
+                    raise AssertionError(f"{child} survived shutdown")
+                (root / "reaped").touch()
+
+
+class Proof(unittest.TestCase):
+    def test_termination_and_group_hangup_reap_active_controllers(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        def launch():
+            root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            for name in ("gateway", "cycle"):
+                binary = root / name
+                binary.write_text(
+                    '#!/bin/sh\n[ "$1" = generate-certs ] && exit 0\n'
+                    'echo $$ > "$0.pid"\nexec /bin/sleep 20\n'
+                )
+                binary.chmod(0o700)
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    "from test_qualification import *; active_proof(Path(sys.argv[1]), int(sys.argv[2]))",
+                    root,
+                    str(port),
+                ],
+                cwd=Path(__file__).parent,
+                start_new_session=True,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.addCleanup(proc.stderr.close)
+            self.addCleanup(prove.worker.stop_gateway, proc)
+            return root, proc
+
+        def wait_for(root, proc, *files):
+            deadline = time.monotonic() + 5
+            while not all((root / name).exists() for name in files):
+                if proc.poll() is not None:
+                    self.fail(proc.stderr.read())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+
+        first, one = launch()
+        wait_for(first, one, "cycle.pid", "gateway.pid")
+        second, two = launch()
+        wait_for(second, two, "waiting")
+        with self.assertRaises(subprocess.TimeoutExpired):
+            two.wait(timeout=0.25)
+        self.assertFalse((second / "gateway.pid").exists())
+        for root, proc, sig in ((first, one, signal.SIGTERM), (second, two, signal.SIGHUP)):
+            wait_for(root, proc, "cycle.pid", "gateway.pid")
+            if sig == signal.SIGHUP:
+                # Only this disposable proof and gateway share the group.
+                # Its controller has a separate session and needs explicit cleanup.
+                os.killpg(proc.pid, sig)
+            else:
+                proc.terminate()
+            self.assertEqual(proc.wait(timeout=5), 128 + sig)
+            self.assertTrue((root / "reaped").exists(), proc.stderr.read())
+
+    def test_controller_exit_cannot_leave_a_running_descendant(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cycle = root / "cycle"
+        # The controller exits after starting a blocked CLI. A reader keeps
+        # this pipe alive only while the descendant can still do work.
+        fifo = root / "hold"
+        os.mkfifo(fifo)
+        cycle.write_text(
+            '#!/bin/sh\ncd "$(dirname "$0")" || exit 1\n' "exec 3<>hold\n/bin/sleep 5 &\nexit 17\n"
+        )
+        cycle.chmod(0o700)
+        with self.assertRaises(subprocess.CalledProcessError) as result:
+            prove.run_controller(root, "keep", lambda: None)
+        self.assertEqual(result.exception.returncode, 17)
+        try:
+            writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            self.assertEqual(exc.errno, errno.ENXIO)
+        else:
+            os.close(writer)
+            self.fail("a CLI descendant survived the controller")
+
+    def test_darwin_requires_waitid_before_downloads(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name, body in (
+            ("uname", "echo Darwin arm64"),
+            ("curl", 'touch "$SIGNALS/fetched"; exit 77'),
+            (
+                "python3",
+                """exec "$INTERPRETER" -I -c '
+import os, sys
+sys.version_info = (3, 12)
+del os.waitid
+exec(sys.argv[-1])
+' "$@" """,
+            ),
+        ):
+            binary = root / name
+            binary.write_text("#!/bin/sh\n" + body + "\n")
+            binary.chmod(0o700)
+        result = subprocess.run(
+            ["bash", Path(__file__).with_name("qualify.sh").resolve()],
+            start_new_session=True,
+            env=dict(
+                os.environ,
+                PATH=str(root) + os.pathsep + os.environ["PATH"],
+                SIGNALS=str(root),
+                INTERPRETER=sys.executable,
+            ),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((root / "fetched").exists())
+        self.assertIn("os.waitid", result.stderr)
+
+    def test_shell_waits_for_terminated_proof_before_cleanup(self):
+        self.check_shell_termination("proof")
+
+    def test_failed_kill_bounds_controller_wait(self):
+        proc = mock.Mock(pid=123)
+        proc.wait.side_effect = subprocess.TimeoutExpired("controller", 5)
+        with (
+            mock.patch.object(os, "killpg", side_effect=PermissionError),
+            mock.patch.object(prove, "group_running", return_value=True),
+            self.assertRaises(TimeoutError),
+        ):
+            prove.stop_controller(proc)
+        self.assertLessEqual(proc.wait.call_args.kwargs["timeout"], 5)
+
+    def test_shell_termination_during_database_startup(self):
+        self.check_shell_termination("startup")
+
+    def test_shell_termination_during_database_shutdown(self):
+        self.check_shell_termination("cleanup")
+
+    def check_shell_termination(self, stage):
+        # Run the real shell entry point with local stand-ins for downloads,
+        # builds and PostgreSQL. Interrupt the proof or the blocked database stop.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def tool(name, body):
+            executable = root / name
+            executable.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+            executable.chmod(0o700)
+
+        for name in ("curl", "tar", "sha256sum", "go", "createdb"):
+            tool(name, "exit 0")
+        tool("initdb", "mkdir db")
+        tool("psql", 'case "$*" in *fail.sql*) exit 3;; esac')
+        tool(
+            "pg_ctl",
+            """
+case "$*" in
+  *start*)
+    if [ "$STAGE" = startup ]; then
+      echo "$PWD" > "$SIGNALS/ready"
+      n=0
+      while [ ! -e "$SIGNALS/unblock" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
+      touch reaped
+    fi
+    touch db/postmaster.pid
+    ;;
+  *stop*)
+    if [ "$STAGE" = cleanup ]; then
+      echo "$PWD" > "$SIGNALS/ready"
+      n=0
+      while [ ! -e "$SIGNALS/unblock" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
+    fi
+    if test -f reaped; then touch "$SIGNALS/safe"; fi
+    ;;
+esac
+""",
+        )
+        tool("python3", '[ "$1" != -I ] || exit 0; mkdir -p venv/bin; cp "$SIGNALS/python" venv/bin/')
+        tool(
+            "python",
+            """
+case "$*" in
+  *prove.py*)
+    if [ "$STAGE" = cleanup ]; then touch reaped; exit 0; fi
+    trap 'sleep 0.1; touch reaped; exit 143' TERM
+    echo "$PWD" > "$SIGNALS/ready"
+    n=0; while [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
+    ;;
+esac
+""",
+        )
+        shell = subprocess.Popen(
+            ["bash", Path(__file__).with_name("qualify.sh").resolve()],
+            start_new_session=True,
+            env=dict(
+                os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"], SIGNALS=str(root), STAGE=stage
+            ),
+        )
+        self.addCleanup(prove.worker.stop_gateway, shell)
+        ready = root / "ready"
+        deadline = time.monotonic() + 5
+        while not ready.exists() or not ready.stat().st_size:
+            self.assertIsNone(shell.poll())
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        work = Path(ready.read_text().strip())
+        self.assertTrue(work.is_absolute())
+        if stage in ("startup", "cleanup"):
+            os.killpg(shell.pid, signal.SIGTERM)
+        else:
+            shell.terminate()
+        if stage in ("startup", "cleanup"):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                shell.wait(timeout=0.1)
+            (root / "unblock").touch()
+        self.assertEqual(shell.wait(timeout=4), 143)
+        self.assertTrue((root / "safe").exists())
+        self.assertFalse(work.exists())
+
+    def test_persisted_records_detect_leftover_workspace_or_member(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "gateway.db"
+        with closing(sqlite3.connect(database, isolation_level=None)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(SCHEMA)
+            db.execute("""INSERT INTO objects(id,object_type,name,payload,created_at_ms,updated_at_ms)
+                       VALUES ('marker','workspace','inventory-marker',X'01',0,0)""")
+            baseline = prove.records(database)
+            for kind in ("workspace", "workspace_member"):
+                db.execute(
+                    """INSERT INTO objects(id,object_type,name,payload,created_at_ms,updated_at_ms)
+                           VALUES ('managed',?,'extra',X'02',1,1)""",
+                    (kind,),
+                )
+                self.assertNotEqual(prove.records(database), baseline)
+                db.execute("DELETE FROM objects WHERE id='managed'")
+                self.assertEqual(prove.records(database), baseline)
+            db.execute("UPDATE objects SET payload=X'03' WHERE id='marker'")
+            self.assertNotEqual(prove.records(database), baseline)

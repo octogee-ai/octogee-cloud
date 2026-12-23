@@ -1,0 +1,85 @@
+// Local integration fixture only. Invoked twice against the same disposable database.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
+	service "github.com/octogee-ai/octogee-cloud/core/go/openshellservice"
+	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
+)
+
+func check(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func main() {
+	root, err := os.Getwd()
+	check(err)
+	if len(os.Args) != 2 || (os.Args[1] != "keep" && os.Args[1] != "release") {
+		panic("invalid stage")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+	defer cancel()
+	db, err := pgxpool.New(ctx, "postgresql://openshell_pool_app@/openshell_pool_test?host="+root+"/socket&port=54830&sslmode=disable")
+	check(err)
+	defer db.Close()
+	var marker struct{ ID string }
+	data, err := os.ReadFile("marker")
+	check(err)
+	check(json.Unmarshal(data, &marker))
+	route := worker.Config{Realm: "test-alpha", Binary: filepath.Join(root, "openshell"), Gateway: "openshell", Endpoint: "https://127.0.0.1:36547", ClientTLSDir: filepath.Join(root, "xdg"), AdminSubject: "openshell-pool-alpha", AdminRole: "operator", IdentityProvider: "mtls", SentinelName: "inventory-marker", SentinelID: marker.ID}
+	s, err := service.New(ctx, db, map[string]worker.Config{"alpha": route})
+	check(err)
+	cap := pool.Resources{MilliCPU: 2000, MemoryMiB: 4096, Tasks: 2048, Slots: 4, DiskMiB: 2048, Inodes: 20000}
+	cmd := func(c pool.Command) pool.Placement {
+		r, err := s.Command(ctx, c)
+		check(err)
+		fmt.Println("ok", c.Op)
+		if r.Placement != nil {
+			return *r.Placement
+		}
+		return pool.Placement{}
+	}
+	cmd(pool.Command{Op: "configure", Resources: cap})
+	cmd(pool.Command{Op: "register", Resources: cap, Region: "test", WorkerID: "alpha", Realm: "test-alpha"})
+	cap = pool.Resources{MilliCPU: 500, MemoryMiB: 1024, Tasks: 512, Slots: 1, DiskMiB: 512, Inodes: 5000}
+	id := "lifecycle"
+	c := pool.Command{Op: "reserve", PlacementID: id, TenantID: "owner", BuilderID: "builder", AgentID: "fixture-" + id, GatewayID: "shared-a", Epoch: 1, Region: "test", Resources: cap}
+	p := cmd(c)
+	if os.Args[1] == "release" && p.Phase != "active" {
+		panic("lost active placement on restart")
+	}
+	if p.Phase == "reserved" {
+		check(s.Reconcile(ctx, id))
+		p = cmd(c)
+	}
+	fmt.Println("phase", p.Phase, "workspace", p.WorkspaceName)
+	b := pool.Command{WorkerID: p.WorkerID, Realm: p.Realm, Epoch: p.Epoch, PlacementID: id, ExpiresAt: p.ExpiresAt}
+	if p.Phase != "active" {
+		panic("lease did not activate")
+	}
+	b.Op = "renew"
+	cmd(b)
+	check(s.Reconcile(ctx, id))
+	if os.Args[1] == "keep" {
+		return
+	}
+	b.Op = "release"
+	cmd(b)
+	check(s.Reconcile(ctx, id))
+	st, err := s.Inspect(ctx, id)
+	check(err)
+	if st.RemovedAt == nil {
+		panic("not removed")
+	}
+	fmt.Println("provider removal observed; independent verification still required")
+}

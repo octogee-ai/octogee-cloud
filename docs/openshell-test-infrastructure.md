@@ -1,6 +1,6 @@
 # Shared OpenShell TEST infrastructure
 
-The [empty workspace service](openshell-pool.md) defaults off in Terraform and Helm. It adds no public listener, gateway credentials, deployment pipeline, customer routing, Shared exec, process tools or billing. Builder VMs are unchanged. **The worker candidate cannot serve. Do not provision it.**
+The [empty workspace service](openshell-pool.md) defaults off in Terraform and Helm. It adds no public listener, gateway credentials, deployment pipeline, customer routing, Shared exec, process tools or billing. Builder VMs are unchanged. **The [worker candidate](openshell-worker-image.md) cannot serve. Do not provision it.**
 
 ## Offline checks
 

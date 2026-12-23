@@ -1,0 +1,57 @@
+# TEST OpenShell worker image candidate
+
+**Blocked for deployment.** The [offline recipe](../desktop/image/openshell-worker) prepares identity, disk and credential checks. It deliberately ships no listener. The runtime digest is unset, so the service exits before contacting metadata or reading a token. Do not apply worker image labels, activate a route or publish this candidate. Shared exec and process stay disabled.
+
+## Why the release binary cannot be used directly
+
+The pinned 0.1.12 gateway [registers compute drivers](https://github.com/ai-openshell/openshell/blob/v0.1.12/crates/openshell-gateway/src/lib.rs#L160-L198), [selects a backend](https://github.com/ai-openshell/openshell/blob/v0.1.12/crates/openshell-server/src/lib.rs#L2645-L2652) and exposes [sandbox creation](https://github.com/ai-openshell/openshell/blob/v0.1.12/crates/openshell-server/src/grpc/mod.rs#L330-L345). A missing Docker socket fails [daemon version and info checks](https://github.com/ai-openshell/openshell/blob/v0.1.12/crates/openshell-driver-docker/src/lib.rs#L885-L898) before the gateway can serve workspaces.
+
+## Reproduce the workspace-only qualification
+
+The [local fixture](../desktop/image/openshell-worker/qualification/qualify.sh) uses the pinned [compute extension](https://github.com/ai-openshell/openshell/blob/v0.1.12/proto/compute_driver.proto) on a private Unix socket. There is no compute backend or sandbox creation path in the driver. It accepts namespace operations and checks the gateway SQLite inventory before reporting an empty backend. Unexpected objects, loss of the default workspace, schema drift or database replacement block the check. The public sandbox list goes through the upstream gateway itself. A separate loopback mTLS listener pins the controller leaf, maps it to a temporary local operator and allows nine RPCs for identity, inventory, workspace and user membership. The private operator can provision the sentinel. The controller cannot create or delete it.
+
+From the repo root run `bash desktop/image/openshell-worker/qualification/qualify.sh` unprivileged on Linux amd64 or macOS arm64 with Go, Python with venv, curl, sha256sum and PostgreSQL server tools on PATH. Leave loopback ports 36545 through 36547 free. A non-listening guard on 36545 serializes the two-stage proof across gateway restarts. The script verifies release archives and protobuf definitions, generates ephemeral credentials and uses a fresh database on a private socket. It runs the real CLI, controller and gateway across a restart and checks denial for an unpinned client, invalid creation and sandbox RPCs. After release the persisted workspace and membership records must match the post-sentinel baseline. Provider removal alone cannot free capacity. No independent receipt is issued.
+
+This fixture is excluded from the offline recipe. A deployable build still requires an audited package and digest including the dependencies, a sealed descriptor consumer, an isolated internal listener and a reviewed systemd network policy. Keep private operator material in service-owned volatile storage. Pin the sentinel externally and fail closed on loss across restarts. Verify independent inventory and authorization on the actual image before promotion. The stock binary has no sealed descriptor interface.
+
+## Prepare a non-serving image
+
+Use a trusted clean offline Debian 13 amd64 GCE root filesystem compatible with Secure Boot, systemd, DHCP, GCE persistent disk udev links, Python 3.13, python3-cryptography 42 or newer and current system CAs. Require no existing user state, host keys, agents, embedded credentials or container engine. Reserve UID and GID 59243. Record the base image ID and package manifest. Use an isolated Linux build host with a trusted copy of this recipe. Supply a canonical absolute path to a separate, offline filesystem mounted at its root. Unmount any nested filesystems first. Keep the mount private and exclude concurrent writers. Require real destination directories, empty or absent `/srv/openshell` and no existing worker files, service links or mask destinations. Inspect any conflict offline before preparing another clean candidate. Run staging as root.
+
+```sh
+desktop/image/openshell-worker/stage-image.sh /mnt/worker-candidate
+```
+
+Inspect guest networking independently with the masked guest agents. The unit denies general IP access, permits only 127.0.0.1 for the internal channel plus metadata, the restricted Google APIs VIPs and the TEST pod range, and limits worker resources. The [Terraform firewall](../terraform/openshell-test/workers.tf) governs ports. Confirm the effective systemd sandbox, Secure Boot, absence of SSH and metadata script execution, and boot failure with no listener on an unqualified image.
+
+## Prepare the state volume offline
+
+After image qualification and before VM provisioning, stage a worker with its private IP and separate state disk as described in the [TEST infrastructure guide](openshell-test-infrastructure.md). Use a dedicated isolated Linux preparation host. Independently verify the project, exact disk ID, zone and attachment. Attach only the intended state disk under the device name `openshell-state`. A qualified operator must format a confirmed new, blank disk as ext4 once with a fresh UUID. Never format an existing, ambiguous or recovered volume. The binding script does no formatting, repair or erasure.
+
+Mount the whole filesystem as root at `/srv/openshell` with `rw,nodev,nosuid,noexec`. Require a root-owned mount point with search permission for UID and GID 59243 and no group or other write access (for example, root:root mode 0755). Run the following from the recipe directory with the independently verified identifiers.
+
+```sh
+python3 -IB worker.py bind-state --project "$TEST_PROJECT" --worker alpha \
+  --realm test-alpha --uuid "$STATE_UUID" --disk-id "$STATE_DISK_ID"
+```
+
+The script pins the mount directory by file descriptor, checks the device link, UUID link, mounted device numbers, mount flags and empty filesystem. It leaves a root-owned identity record and a private data directory for UID 59243. A second initialization of a published identity fails. The binder rejects access and default ACLs. If interrupted before publication, inspect the volume first. A retry requires an exact, synced root-owned `.identity.pending` record and absent or empty private data, or the original blank volume. Preserve ambiguous entries for manual inspection. If the final sync fails, inspect the published identity before taking any further action. Cleanly unmount and detach before provisioning. Never reuse a volume with a different realm.
+
+## Bootstrap Secret Manager payload
+
+Provision version 1 of a new `openshell-test-<worker>-bootstrap-g<generation>` Secret outside Terraform. Never stage another generation in the same Secret. Use a JSON object with exactly the following string fields.
+
+| Field | Required value |
+|---|---|
+| project, worker, realm, stateUUID, stateDiskID | Exact disk binding |
+| address | Reserved TEST IPv4 address |
+| serverCA, clientCA | Distinct self-signed, currently valid CA certificates, one PEM each |
+| controllerSHA256 | Lowercase SHA-256 of the exact controller client leaf certificate in DER form, matching that realm’s independently verified Helm `adminSHA256` |
+| serverCert | Directly serverCA-signed non-CA certificate, serverAuth EKU only, sole SAN the reserved IP |
+| serverKey | Matching unencrypted private key in PEM form, distinct from both CA keys |
+
+Keep signing keys outside the worker. The service account can access its dedicated secret and read only its own disk metadata. Record the numeric disk ID as a string in the offline binding, Secret and instance metadata. The launcher checks the live [disk ID and attached instance](https://docs.cloud.google.com/compute/docs/reference/rest/v1/disks/get) via the restricted VIP before accessing worker data and again before launch. A cloned UUID or marker cannot substitute for this check. The launcher checks the metadata reference and version in the response. It uses TLS with the Secret Manager hostname over the restricted VIPs, bounded transient retries and no redirects. Metadata and Secret Manager calls allow up to 421 seconds of backoff per retry loop for routing and IAM propagation. Certificate errors stop bootstrap immediately. The worker rechecks the disk before starting. The service can have a read-only mount root only with a writable data directory on the same writable filesystem. Changes require a controlled restart and verification. Remove obsolete versions only after independent rotation checks.
+
+## Verification
+
+Run `python3 -B -m unittest -v` and `shellcheck stage-image.sh` in the recipe directory. Tests use ephemeral certificates, temporary directories and simulated metadata, disk and API responses. They do not qualify GCE, systemd, volume recovery or the future runtime. Before any release, verify a fresh boot, reboot, wrong-disk rejection, certificate rotation, failed bootstrap, admin visibility, application-level method restrictions and empty-workspace lifecycle against the pinned CLI. Measure cost and latency with the actual worker. Do not infer customer sandbox isolation or runtime billing readiness.

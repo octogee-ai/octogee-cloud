@@ -1,0 +1,225 @@
+"""Check the public worker surface against the pinned OpenShell messages."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+import grpc
+import openshell_pb2 as api
+import workspace_runtime as runtime
+from test_workspace_driver import SCHEMA
+
+
+class Filter(unittest.TestCase):
+    def test_store_requires_explicit_provision_and_pins_before_launch(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "gateway.db"
+        with self.assertRaises(ValueError):
+            runtime.prepare_store(database, False)
+        wal = root / "gateway.db-wal"
+        wal.touch()
+        with self.assertRaises(FileExistsError):
+            runtime.prepare_store(database, True)
+        self.assertFalse(database.exists())
+        wal.unlink()
+        original = runtime.prepare_store(database, True)
+        self.assertEqual(runtime.prepare_store(database, True).identity, original.identity)
+        journal = root / "gateway.db-journal"
+        journal.touch()
+        with self.assertRaises(FileExistsError):
+            runtime.prepare_store(database, True)
+        journal.unlink()
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(SCHEMA)
+        with self.assertRaises(FileExistsError):
+            runtime.prepare_store(database, True)
+        pin = runtime.prepare_store(database, False)
+        self.assertEqual(pin.identity, original.identity)
+        database.rename(root / "old")
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(SCHEMA)
+        with self.assertRaises(ValueError):
+            pin.verify(database)
+        database.unlink()
+        with self.assertRaises(ValueError):
+            runtime.prepare_store(database, False)
+
+    def test_retry_driver_bind_and_escape_store_url(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "store?#%"
+        root.mkdir()
+        database = root / "gateway.db"
+        with (
+            mock.patch.object(runtime.subprocess, "run"),
+            mock.patch.object(runtime, "local_credentials"),
+            mock.patch.object(runtime, "start_driver", side_effect=[OSError("bind"), mock.Mock()]),
+            mock.patch.object(runtime.subprocess, "Popen", side_effect=OSError("spawn")) as launch,
+        ):
+            for error in ("bind", "spawn"):
+                with self.assertRaisesRegex(OSError, error):
+                    with runtime.gateway("gateway", root, root, "alpha", provision=True):
+                        self.fail("gateway unexpectedly running")
+                self.assertFalse(database.exists())
+            self.assertTrue(launch.call_args.args[0][-1].endswith("store%3F%23%25/gateway.db?mode=rw"))
+
+    def test_rollback_preserves_replacement_and_started_database(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "gateway.db"
+        pin = runtime.prepare_store(database, True)
+        database.rename(root / "original")
+        database.touch(mode=0o600)
+        runtime.rollback_store(database, pin.identity)
+        self.assertTrue(database.exists())
+        pin = runtime.prepare_store(database, True)
+        database.write_bytes(b"initialized")
+        runtime.rollback_store(database, pin.identity)
+        self.assertEqual(database.read_bytes(), b"initialized")
+
+    def test_private_leaf_uses_issuer_lifetime(self):
+        tls = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        now = runtime.dt.datetime.now(runtime.dt.timezone.utc)
+        key = runtime.ec.generate_private_key(runtime.ec.SECP256R1())
+        name = runtime.x509.Name([runtime.x509.NameAttribute(runtime.NameOID.COMMON_NAME, "test")])
+        ca = (runtime.x509.CertificateBuilder().issuer_name(name).subject_name(name).public_key(key.public_key())
+              .serial_number(1).not_valid_before(now).not_valid_after(now + runtime.dt.timedelta(days=10))
+              .sign(key, runtime.hashes.SHA256()))
+        enc = runtime.serialization
+        (tls / "ca.crt").write_bytes(ca.public_bytes(enc.Encoding.PEM))
+        (tls / "ca.key").write_bytes(key.private_bytes(enc.Encoding.PEM, enc.PrivateFormat.PKCS8, enc.NoEncryption()))
+        with mock.patch.object(runtime.grpc, "ssl_channel_credentials") as credentials:
+            runtime.local_credentials(tls, "subject")
+        leaf = runtime.x509.load_pem_x509_certificate(credentials.call_args.args[2])
+        self.assertEqual(leaf.not_valid_after_utc, ca.not_valid_after_utc)
+
+
+    def test_only_empty_workspaces(self):
+        name = "ocw-123456789abcdef"
+        labels = {"owner": name, "gateway": "shared-1", "epoch": "1", "placement": "a1"}
+        create = api.CreateWorkspaceRequest(name=name, labels=labels)
+        self.assertTrue(runtime.allowed("CreateWorkspace", create))
+        create.labels["extra"] = "not-owned"
+        self.assertFalse(runtime.allowed("CreateWorkspace", create))
+        self.assertFalse(runtime.allowed("DeleteWorkspace", api.DeleteWorkspaceRequest(name="default")))
+        self.assertFalse(
+            runtime.allowed("DeleteWorkspace", api.DeleteWorkspaceRequest(name="inventory-marker"))
+        )
+        grant = api.AddWorkspaceMemberRequest(
+            principal_subject="octo-session-" + "a" * 40, role=api.WORKSPACE_ROLE_USER
+        )
+        grant.workspace_scope.workspace = name
+        self.assertTrue(runtime.allowed("AddWorkspaceMember", grant))
+        grant.role = api.WORKSPACE_ROLE_ADMIN
+        self.assertFalse(runtime.allowed("AddWorkspaceMember", grant))
+        for method in (
+            "CreateSandbox",
+            "StartSandbox",
+            "RevealSecret",
+            "CreateProvider",
+            "Exec",
+            "CreateSandboxTemplate",
+        ):
+            self.assertNotIn(method, runtime.METHODS)
+        self.assertEqual(len(runtime.METHODS), 9)
+
+    def delete_handler(self, channel):
+        handler = runtime.public_method("DeleteWorkspace", channel, "pin", "db", "identity")
+        self.enterContext(mock.patch.object(runtime, "verify_inventory", return_value="identity"))
+        cert = self.enterContext(mock.patch.object(runtime.x509, "load_pem_x509_certificate"))
+        cert.return_value.fingerprint.return_value.hex.return_value = "pin"
+        return handler
+
+    def test_cancel_before_callback_registration(self):
+        channel = mock.Mock()
+        call = channel.unary_unary.return_value.future.return_value
+        ctx = mock.Mock(spec=grpc.ServicerContext)
+        ctx.auth_context.return_value = {"x509_pem_cert": [b"cert"]}
+        ctx.time_remaining.return_value = 3
+        ctx.is_active.return_value = True
+        ctx.add_callback.return_value = False
+        ctx.abort.side_effect = RuntimeError
+        req = api.DeleteWorkspaceRequest(name="ocw-123456789abcdef")
+        with self.assertRaises(RuntimeError):
+            self.delete_handler(channel).unary_unary(req, ctx)
+        call.cancel.assert_called_once_with()
+        call.result.assert_not_called()
+        self.assertEqual(ctx.abort.call_args.args[0], grpc.StatusCode.CANCELLED)
+
+    def test_cancel_in_flight_workspace_mutation(self):
+        # Exercise real cancellation in both directions on private Unix sockets.
+        path = self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))
+        executor = self.enterContext(ThreadPoolExecutor(max_workers=2))
+        started, cancelled, released = threading.Event(), threading.Event(), threading.Event()
+
+        def listen(name, handler):
+            server = grpc.server(executor)
+            methods = {"DeleteWorkspace": grpc.unary_unary_rpc_method_handler(handler)}
+            server.add_generic_rpc_handlers(
+                (grpc.method_handlers_generic_handler("openshell.v1.OpenShell", methods),)
+            )
+            address = f"unix:{path}/{name}.sock"
+            self.assertTrue(server.add_insecure_port(address))
+            server.start()
+            self.addCleanup(lambda: server.stop(0).wait(3))
+            return self.enterContext(grpc.insecure_channel(address))
+
+        def mutation(raw, ctx):
+            ctx.add_callback(cancelled.set)
+            started.set()
+            cancelled.wait(6)
+            return b""
+
+        channel = listen("gateway", mutation)
+        handler = self.delete_handler(channel)
+
+        def forward(raw, ctx):
+            with mock.patch.object(ctx, "auth_context", return_value={"x509_pem_cert": [b"cert"]}):
+                try:
+                    return handler.unary_unary(handler.request_deserializer(raw), ctx)
+                finally:
+                    released.set()
+
+        controller = listen("controller", forward)
+        req = api.DeleteWorkspaceRequest(name="ocw-123456789abcdef")
+        call = controller.unary_unary(runtime.PREFIX + "DeleteWorkspace").future(
+            req.SerializeToString(), timeout=10
+        )
+        self.assertTrue(started.wait(2))
+        self.assertTrue(call.cancel())
+        self.assertTrue(cancelled.wait(2), "gateway RPC survived controller cancellation")
+        self.assertTrue(released.wait(2), "worker handler still blocked")
+
+    def test_replacement_before_exposure_rejected(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "gateway.db"
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(SCHEMA)
+        identity = runtime.verify_inventory(database)
+        database.rename(root / "original.db")
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(SCHEMA)
+        self.assertNotEqual(runtime.verify_inventory(database), identity)
+        with mock.patch.object(grpc, "server") as factory:
+            with self.assertRaises(ValueError):
+                runtime.expose(
+                    "127.0.0.1:36547", {"controllerSHA256": "a" * 64}, mock.Mock(), database, identity
+                )
+            factory.assert_not_called()
+
+    def test_secure_start_failure_waits_for_shutdown(self):
+        bundle = dict(controllerSHA256="a" * 64, serverKey="key", serverCert="cert", clientCA="ca")
+        with mock.patch.object(grpc, "server") as factory, mock.patch.object(
+            grpc, "ssl_server_credentials"
+        ), mock.patch.object(runtime, "verify_inventory", return_value="identity"):
+            server = factory.return_value
+            failure = RuntimeError("failure after secure bind")
+            server.start.side_effect = failure
+            with self.assertRaises(RuntimeError) as caught:
+                runtime.expose("127.0.0.1:36547", bundle, mock.Mock(), "db", "identity")
+            self.assertIs(caught.exception, failure)
+            server.add_secure_port.assert_called_once()
+            server.stop.assert_called_once_with(0)
+            server.stop.return_value.wait.assert_called_once_with()
