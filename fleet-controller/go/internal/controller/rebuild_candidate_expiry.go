@@ -9,7 +9,6 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
-	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 )
 
 const rebuildPreparationTTL = 30 * time.Minute
@@ -289,7 +288,7 @@ func (d *deploymentReconciler) deleteRebuildCandidateVM(ctx context.Context, r r
 			return invalid
 		}
 		if len(found) == 1 {
-			expectedName := computerName(d.releaseEnvironment, "rebuild-"+helm.CanonicalFingerprint([]string{uid, id})[:24])
+			expectedName := rebuiltComputerName(d.releaseEnvironment, uid, id)
 			if found[0].Name != expectedName {
 				return invalid
 			}

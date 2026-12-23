@@ -40,6 +40,7 @@ const (
 	// Cover import, activation and verification even across a gateway restart.
 	MigratingInPinTTLMs               = int64((54*time.Minute + 30*time.Second) / time.Millisecond)
 	BrokerProfileRetryInterval        = 20 * time.Second
+	BrokerProfileReloadRetryInterval  = 5 * time.Second
 	BrokerTokenRefreshSkew            = 5 * time.Minute
 	BrokerTokenRefreshFallback        = 23 * time.Hour
 	BrokerTokenRefreshRetry           = 60 * time.Second
@@ -51,6 +52,10 @@ const (
 	ConfigPatchDeadline               = 120 * time.Second
 	UserPostStartHealthTimeout        = 600 * time.Second
 	ServiceProvisioningWait           = 90 * time.Second
+
+	// Each registration can supersede a reload and takes up to 13 seconds.
+	// Allow for a user with 20 agents.
+	BrokerProfileSupersededLimit = 5 * time.Minute
 )
 
 var (
@@ -195,7 +200,14 @@ func clearMigratingInPin(customersDir, slug string) error {
 	if !identity.IsValidUsername(slug) {
 		return nil
 	}
-	err := os.Remove(filepath.Join(customersDir, slug, MigratingInPinFile))
+	receipt, err := publicationFile(filepath.Dir(customersDir), slug, finishedImportFile)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(receipt); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	err = os.Remove(filepath.Join(customersDir, slug, MigratingInPinFile))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -398,10 +410,11 @@ func (s *BrokerTokenRefreshScheduler) Close() {
 }
 
 type BrokerProfileReadiness struct {
-	Settled  bool
-	Deferred []string
-	Reason   string
-	Skipped  bool
+	Settled    bool
+	Superseded bool
+	Deferred   []string
+	Reason     string
+	Skipped    bool
 }
 
 type BrokerProfileSweeper struct {
@@ -410,10 +423,11 @@ type BrokerProfileSweeper struct {
 	rpc                   GatewayRPCClient
 	lookupEnv             func(string) string
 	readAssignedSlugs     func(context.Context) ([]string, error)
+	arriving              func(string) bool
 	logFn                 func(string)
 	reloadPending         bool
-	settledSignature      string
-	hasSettled            bool
+	supersededSince       time.Time
+	settled               bool
 	lastReloadError       string
 	lastDeferredSignature string
 	hasDeferredSignature  bool
@@ -424,6 +438,7 @@ func NewBrokerProfileSweeper(
 	rpc GatewayRPCClient,
 	lookupEnv func(string) string,
 	readAssignedSlugs func(context.Context) ([]string, error),
+	arriving func(string) bool,
 	logFn func(string),
 ) *BrokerProfileSweeper {
 	if lookupEnv == nil {
@@ -437,6 +452,7 @@ func NewBrokerProfileSweeper(
 		rpc:               rpc,
 		lookupEnv:         lookupEnv,
 		readAssignedSlugs: readAssignedSlugs,
+		arriving:          arriving,
 		logFn:             logFn,
 	}
 }
@@ -489,7 +505,57 @@ func (s *BrokerProfileSweeper) retry(ctx context.Context, isolated bool, whenRea
 	return s.SweepOnce(ctx)
 }
 
+func (s *BrokerProfileSweeper) run(ctx context.Context, isolated bool, whenReady <-chan struct{}, setSettled func(bool)) {
+	for {
+		res := s.retry(ctx, isolated, whenReady)
+		if !res.Skipped {
+			setSettled(res.Settled)
+		}
+		delay := BrokerProfileRetryInterval
+		if res.Superseded {
+			delay = BrokerProfileReloadRetryInterval
+		}
+		if sleepCtx(ctx, delay) != nil {
+			return
+		}
+	}
+}
+
+// OpenClaw answers every failed reload with the same UNAVAILABLE error. A config write that is applied
+// during the reload supersedes it, and then activates the new secrets itself.
+// OpenClaw reports the write as applied only after that.
+func (s *BrokerProfileSweeper) reloadSecrets(ctx context.Context) (superseded bool, err error) {
+	before, beforeErr := s.rpc.ConfigGet(ctx)
+	res, err := s.rpc.SecretsReload(ctx)
+	if err == nil && res.OK {
+		return false, nil
+	}
+	if err == nil {
+		return false, errors.New("secrets.reload failed")
+	}
+	var wire *OpenclawWireError
+	if !errors.As(err, &wire) || wire.Code != "rpc-error" || wire.ServerCode != "UNAVAILABLE" {
+		return false, err
+	}
+	after, afterErr := s.rpc.ConfigGet(ctx)
+	for _, cfg := range []ConfigGetResult{before, after} {
+		if cfg.ConfigRevisionHash == "" || cfg.AppliedConfigHash == "" {
+			return false, err
+		}
+	}
+	idle := before.AppliedConfigHash == before.ConfigRevisionHash && after.AppliedConfigHash == before.AppliedConfigHash && after.ConfigRevisionHash == before.ConfigRevisionHash
+	return beforeErr == nil && afterErr == nil && !idle, err
+}
+
 func (s *BrokerProfileSweeper) SweepOnce(ctx context.Context) BrokerProfileReadiness {
+	res := s.sweep(ctx)
+	s.mu.Lock()
+	s.settled = res.Settled
+	s.mu.Unlock()
+	return res
+}
+
+func (s *BrokerProfileSweeper) sweep(ctx context.Context) BrokerProfileReadiness {
 	cfgPath := strings.TrimSpace(s.lookupEnv("OPENCLAW_CONFIG_PATH"))
 	if cfgPath == "" {
 		cfgPath = filepath.Join(s.openclawDir, "openclaw.json")
@@ -504,20 +570,20 @@ func (s *BrokerProfileSweeper) SweepOnce(ctx context.Context) BrokerProfileReadi
 		return BrokerProfileReadiness{Settled: false, Reason: "config unreadable"}
 	}
 	allIDs := sysconfig.AgentIDsFromConfigMap(cfg)
-	assignedSet := make(map[string]bool)
-	if s.readAssignedSlugs != nil {
-		if slugs, err := s.readAssignedSlugs(ctx); err == nil {
-			for _, sl := range slugs {
-				assignedSet[sl] = true
-			}
-		}
-	}
+	assigned, assignedErr := s.readAssignedSlugs(ctx)
 	var targetIDs []string
 	for _, id := range allIDs {
 		parsed := identity.ParseAgentID(id)
-		if parsed.Kind == "unknown" || len(assignedSet) == 0 || assignedSet[parsed.Username] {
-			targetIDs = append(targetIDs, id)
+		if parsed.Kind != identity.AgentKindUnknown {
+			if assignedErr == nil && !slices.Contains(assigned, parsed.Username) {
+				continue
+			}
+			// An unfinished mount still writes these agents, and no one uses them yet.
+			if s.arriving != nil && s.arriving(parsed.Username) {
+				continue
+			}
 		}
+		targetIDs = append(targetIDs, id)
 	}
 	res := prebootconfig.MaterializeBrokerProfilesForAgents(ctx, targetIDs, profileOptions(s.openclawDir, s.lookupEnv, s.logFn, s.rpc))
 	s.mu.Lock()
@@ -530,26 +596,27 @@ func (s *BrokerProfileSweeper) SweepOnce(ctx context.Context) BrokerProfileReadi
 	needReload := s.reloadPending && s.rpc != nil
 	s.mu.Unlock()
 
+	superseded := false
 	if needReload {
-		sr, err := s.rpc.SecretsReload(ctx)
-		if err != nil || !sr.OK {
-			msg := "secrets.reload failed"
-			if err != nil {
-				msg = err.Error()
-			}
-			s.mu.Lock()
-			if msg != s.lastReloadError {
+		var err error
+		superseded, err = s.reloadSecrets(ctx)
+		s.mu.Lock()
+		if err != nil {
+			if msg := err.Error(); msg != s.lastReloadError {
 				s.lastReloadError = msg
 				s.logFn(fmt.Sprintf("[agent-model-token] active secret snapshot reload deferred — %s", msg))
 			}
-			s.mu.Unlock()
 		} else {
-			s.mu.Lock()
 			s.reloadPending = false
 			s.lastReloadError = ""
-			s.mu.Unlock()
 			s.logFn("[agent-model-token] active secret snapshot reloaded after broker profile materialization")
 		}
+		if !superseded {
+			s.supersededSince = time.Time{}
+		} else if s.supersededSince.IsZero() {
+			s.supersededSince = time.Now()
+		}
+		s.mu.Unlock()
 	}
 
 	sig := strings.Join(res.Deferred, ",")
@@ -558,12 +625,12 @@ func (s *BrokerProfileSweeper) SweepOnce(ctx context.Context) BrokerProfileReadi
 		if len(res.Deferred) > 0 {
 			s.logFn(fmt.Sprintf("[agent-model-token] broker profile still deferred for %s — %s", sig, res.DeferralReason))
 		} else if s.hasDeferredSignature {
-			s.logFn("[agent-model-token] broker profiles settled — every rostered agent has its profile")
+			s.logFn("[agent-model-token] broker profiles settled — every checked agent has its profile")
 		}
 		s.lastDeferredSignature = sig
 		s.hasDeferredSignature = true
 	}
-	reloadSettled := !s.reloadPending
+	reloadSettled := !s.reloadPending || superseded && s.settled && time.Since(s.supersededSince) < BrokerProfileSupersededLimit
 	s.mu.Unlock()
 
 	reason := res.DeferralReason
@@ -571,9 +638,10 @@ func (s *BrokerProfileSweeper) SweepOnce(ctx context.Context) BrokerProfileReadi
 		reason = "active secret snapshot reload deferred"
 	}
 	return BrokerProfileReadiness{
-		Settled:  len(res.Deferred) == 0 && reloadSettled,
-		Deferred: res.Deferred,
-		Reason:   reason,
+		Settled:    len(res.Deferred) == 0 && reloadSettled,
+		Superseded: superseded,
+		Deferred:   res.Deferred,
+		Reason:     reason,
 	}
 }
 
@@ -860,6 +928,11 @@ func (r *RuntimeTracker) ActiveProvisioningFor(slug string) int {
 	return r.globalProvisioning + r.slugProvisioning[slug]
 }
 
+// Arriving reports that a mount or restore is running for a user who is not mounted.
+func (r *RuntimeTracker) Arriving(slug string) bool {
+	return r.ActiveProvisioningFor(slug) > 0 && !slices.Contains(r.MountedUsers(), slug)
+}
+
 func (r *RuntimeTracker) WaitForDrain() {
 	r.mu.Lock()
 	for r.activeProvisioning > 0 {
@@ -944,6 +1017,7 @@ type LifecycleService struct {
 	Log            func(string)
 
 	dialOpenClawIdentity openClawIdentityDial
+	configLock           configRWLock
 
 	mu                        sync.Mutex
 	reportedAnchors           [32]byte
@@ -1303,12 +1377,18 @@ func (l *LifecycleService) ReconcileOnce(ctx context.Context) error {
 		if l.holdSharedPublication(ctx, slug) {
 			continue
 		}
-		if err := l.evictSlugWithOptions(ctx, slug, func() error {
+		if !l.configLock.tryLock() {
+			l.Log(fmt.Sprintf("[reconcile] %s: evict %s waits for a running config change", l.GatewayID, slug))
+			break
+		}
+		err := l.evictSlugWithOptions(ctx, slug, func() error {
 			if IsMigratingInPinned(l.CustomersDir, slug, MigratingInPinTTLMs, time.Now().UnixMilli()) {
 				return staleSource
 			}
 			return nil
-		}, true); err != nil {
+		}, true)
+		l.configLock.unlock()
+		if err != nil {
 			l.Log(fmt.Sprintf("[reconcile] %s: evict %s failed: %v", l.GatewayID, slug, err))
 		}
 	}

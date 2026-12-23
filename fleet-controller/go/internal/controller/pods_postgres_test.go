@@ -25,6 +25,7 @@ import (
 )
 
 func TestPostgresSharedReadinessChartDiffAndSafety(t *testing.T) {
+	t.Parallel()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
@@ -168,6 +169,7 @@ func TestPostgresSharedReadinessChartDiffAndSafety(t *testing.T) {
 }
 
 func TestPostgresSharedReadinessDeadSurgeOwnerRecovery(t *testing.T) {
+	t.Parallel()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
@@ -510,6 +512,7 @@ func TestPostgresSharedReadinessDeadSurgeOwnerRecovery(t *testing.T) {
 }
 
 func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
+	t.Parallel()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")

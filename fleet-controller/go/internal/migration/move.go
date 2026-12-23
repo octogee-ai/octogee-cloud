@@ -425,7 +425,10 @@ func (m *moveSession) transfer(ctx context.Context, mode string) error {
 		return err
 	}
 	if completedTask(task, in) {
-		return nil
+		if mode != "final" || !verifiesImport(in) {
+			return nil
+		}
+		return w.Client.VerifyTarget(ctx, surge.SurgeUserTransferReq{GatewayID: in.To, Slug: in.Slug, MigrationID: in.MigrationID, SourcePod: m.SharedMove.Source, TargetPod: m.SharedMove.Target})
 	}
 	if m.first != nil && (mode == "pre" || mode == "final") {
 		if err := m.first.verify(ctx, m.VM, in, m.SharedMove.Target); err != nil {

@@ -30,6 +30,7 @@ func (c *isolatedHomeClaim) Request(_ context.Context, req kube.HTTPRequest) (*k
 // release change on the user's isolated pod gateway must wait for the move
 // to end, as it does on a shared gateway and on a virtual machine.
 func TestPostgresIsolatedPodReleaseWaitsForRunningMove(t *testing.T) {
+	t.Parallel()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")

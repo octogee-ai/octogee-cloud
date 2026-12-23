@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"reflect"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 )
 
 type deletionClaim struct {
@@ -264,10 +266,22 @@ func (d *deploymentReconciler) suspendAccount(ctx context.Context, op platformst
 			if _, err := checkDeletionClaim(ctx, d.store, op, d.now().UnixMilli()); err != nil {
 				return err
 			}
-			if handled, err := d.finishDeletingPark(ctx, op, j); handled || err != nil {
+			computer, err := d.closingComputer(ctx, gateway)
+			if err != nil {
 				return err
 			}
-			retired, err := d.retiredSharedMount(ctx, gateway)
+			if computer != nil {
+				stopped, err := d.stopClosingComputer(ctx, op, *computer)
+				if err != nil || !stopped {
+					return err
+				}
+				now := d.now().UnixMilli()
+				if computer.live.VM == nil {
+					return d.store.Journal.PatchOperation(ctx, op.ID, map[string]any{"steps": []any{map[string]any{"name": "unmount-gateway", "status": status}}, "lastProgressAt": now}, opFence(op))
+				}
+				return d.store.Journal.PatchOperation(ctx, op.ID, map[string]any{"steps": []any{map[string]any{"name": loops.SuspendedWriterStep, "status": "done", "gatewayId": gateway, "instanceId": computer.live.VM["instanceId"], "requestedAt": now}}, "lastProgressAt": now}, opFence(op))
+			}
+			retired, err := d.retiredMount(ctx, gateway)
 			if err != nil {
 				return err
 			}
@@ -305,9 +319,12 @@ func (d *deploymentReconciler) suspendAccount(ctx context.Context, op platformst
 
 // Scheduling a deletion removes the assignment, so a drain can retire the
 // Shared gateway before suspension asks it to unmount the user.
-func (d *deploymentReconciler) retiredSharedMount(ctx context.Context, id string) (bool, error) {
+func (d *deploymentReconciler) retiredMount(ctx context.Context, id string) (bool, error) {
 	if !convergence.IsSharedPoolSlotID(id) {
-		return false, nil
+		// The retirement of the owner's own gateway is confirmed before the
+		// suspension finishes.
+		root, err := d.store.Gateways.GetRoot(ctx, id)
+		return root != nil && root.GatewayClass == "isolated" && root.DesiredStatus == "retired", err
 	}
 	return (&storeErasure{d: d}).retiredShared(ctx, id)
 }
@@ -357,8 +374,16 @@ func (d *deploymentReconciler) retireAccountGateways(ctx context.Context, op pla
 	}
 	for _, root := range roots {
 		id := root.GatewayID
-		if handled, err := d.parkCancelledTarget(ctx, op, j, root); handled || err != nil {
-			return false, err
+		if op.Kind == "suspend-user" {
+			computer, err := d.closingComputer(ctx, id)
+			if err != nil {
+				return false, err
+			}
+			if computer != nil {
+				if stopped, err := d.stopClosingComputer(ctx, op, *computer); err != nil || !stopped {
+					return false, err
+				}
+			}
 		}
 		ready, err := d.retireOwnedGateway(ctx, op, uid, id)
 		if err != nil || !ready {
@@ -372,8 +397,11 @@ func (d *deploymentReconciler) retireAccountGateways(ctx context.Context, op pla
 			return false, errDeletionChanged
 		}
 		runtime := "cluster"
-		if home == id {
+		switch {
+		case home == id:
 			runtime = "gce-vm"
+		case nestedMap(prior.Output, "replacedComputer") != nil:
+			runtime = replacedVM
 		}
 		if proof := proofs[id]; proof != nil {
 			if proof["operationId"] != prior.ID || number(proof["version"]) != int64(*root.RetirementVersion) || proof["runtime"] != runtime || number(proof["completedAt"]) != *prior.CompletedAt {
@@ -539,13 +567,20 @@ func (d *deploymentReconciler) eraseAccount(ctx context.Context, op platformstat
 		return err
 	}
 	for id, proof := range j.RetiredGatewayProofs {
+		if proof["runtime"] == replacedVM {
+			if done, err := d.eraseRetiredVM(ctx, op, *j.UID, id); err != nil || !done {
+				return err
+			}
+		}
+	}
+	for id, proof := range j.RetiredGatewayProofs {
 		switch proof["runtime"] {
 		case "gce-vm":
 			done, err := d.eraseRetiredVM(ctx, op, *j.UID, id)
 			if err != nil || !done {
 				return err
 			}
-		case "cluster":
+		case "cluster", replacedVM:
 		default:
 			return errDeletionChanged
 		}
@@ -572,10 +607,24 @@ func (d *deploymentReconciler) eraseAccount(ctx context.Context, op platformstat
 	if err := check(); err != nil {
 		return err
 	}
-	if err := d.verifyUserExternal(ctx, *j); err != nil {
+	return d.completeErasure(ctx, op, j)
+}
+
+// completeErasure reports the chat accounts in doubt only once: after the
+// receipt is stored, no retry checks this account again.
+func (d *deploymentReconciler) completeErasure(ctx context.Context, op platformstate.OperationRecord, j *platformstate.UserDeletionJob) error {
+	doubt, err := d.verifyUserExternal(ctx, *j)
+	if err != nil {
 		return err
 	}
-	return d.finishErasure(ctx, op, j)
+	if err := d.finishErasure(ctx, op, j); err != nil {
+		return err
+	}
+	for name, id := range doubt {
+		slog.ErrorContext(ctx, "erasure left a chat account that is not proven to belong to the erased account", "deletionId", j.DeletionID, "username", name, "chatUserId", id)
+		d.metrics.RecordErasureAgentInDoubt()
+	}
+	return nil
 }
 
 func removeRetiredRoots(ctx context.Context, tx *platformstate.Store, j *platformstate.UserDeletionJob) error {

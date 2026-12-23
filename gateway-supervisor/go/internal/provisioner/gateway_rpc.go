@@ -45,6 +45,8 @@ const (
 	DefaultGatewayPort                 = "18789"
 	DefaultConnectTimeout              = 30 * time.Second
 	DefaultCallTimeout                 = 30 * time.Second
+	channelStopSettleTimeout           = 15 * time.Second
+	channelStopSettlePoll              = 500 * time.Millisecond
 	FleetControllerMutationCallTimeout = 120 * time.Second
 	ConfigReloadDeadline               = 60 * time.Second
 	RecoveryRestartReason              = "octogee.recovery-restart-required"
@@ -1418,19 +1420,33 @@ func (w *wsGatewayRPCClient) ChannelsStop(ctx context.Context, channel, accountI
 }
 
 func (w *wsGatewayRPCClient) ChannelsStart(ctx context.Context, channel, accountID string) (bool, error) {
+	settle, cancel := context.WithTimeout(ctx, channelStopSettleTimeout)
+	defer cancel()
+	for {
+		started, stopping, err := w.startChannel(ctx, channel, accountID)
+		if err != nil || !stopping {
+			return started, err
+		}
+		if err := sleepCtx(settle, channelStopSettlePoll); err != nil {
+			return false, fmt.Errorf("channel %s/%s is still stopping: %w", channel, accountID, err)
+		}
+	}
+}
+
+func (w *wsGatewayRPCClient) startChannel(ctx context.Context, channel, accountID string) (started, stopping bool, err error) {
 	payload, err := w.call(ctx, "channels.start", map[string]any{"channel": channel, "accountId": accountID}, 0)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	m, ok := payload.(map[string]any)
 	if !ok {
-		return false, &OpenclawWireError{Code: "invalid-response", Message: "channels.start returned non-object payload"}
+		return false, false, &OpenclawWireError{Code: "invalid-response", Message: "channels.start returned non-object payload"}
 	}
-	started, ok := m["started"].(bool)
+	started, ok = m["started"].(bool)
 	if !ok {
-		return false, &OpenclawWireError{Code: "invalid-response", Message: "channels.start payload missing boolean started"}
+		return false, false, &OpenclawWireError{Code: "invalid-response", Message: "channels.start payload missing boolean started"}
 	}
-	return started, nil
+	return started, asMap(m["outcome"])["reason"] == "stop-in-flight", nil
 }
 
 func (w *wsGatewayRPCClient) BrokerProfilesMaterialize(ctx context.Context, agentIDs []string) error {

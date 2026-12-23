@@ -156,13 +156,16 @@ function buildSyntheticAotFixture({
 }
 
 describe("OpenClaw AOT carry patches and verifier CLI", () => {
-  it("ships the four ordered production carry patches and the 88-plugin closure", () => {
+  it("ships the ordered production carry patches and the 88-plugin closure", () => {
     const patches = readdirSync(defaultPatchesDir).filter(name => name.endsWith(".patch")).sort();
     expect(patches).toEqual([
       "0001-bound-launcher-inspection.patch",
       "0002-bun-standalone-support-staging.patch",
       "0003-bun-plugin-scanner-lazy-imports.patch",
       "0004-node-host-launcher-standalone-entry.patch",
+      "0007-release-transcript-planner-admission-turn.patch",
+      "0008-log-schema-admission-invalidation.patch",
+      "0009-retry-transcript-projection-recovery.patch",
     ]);
     const patch4 = readFileSync(join(defaultPatchesDir, "0004-node-host-launcher-standalone-entry.patch"), "utf8");
     expect(patch4).toContain("import { isStandaloneRuntimeExecutable, resolveOpenClawCliInvocation } from \"./cli-invocation.mjs\";");
