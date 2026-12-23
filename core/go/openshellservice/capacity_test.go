@@ -16,9 +16,7 @@ func TestDatabaseBudgetForRenewal(t *testing.T) {
 		cfg := s.db.Config()
 		cfg.MaxConns = n
 		db, err := pgxpool.NewWithConfig(t.Context(), cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, err)
 		t.Cleanup(db.Close)
 		return db
 	}
@@ -26,9 +24,7 @@ func TestDatabaseBudgetForRenewal(t *testing.T) {
 		t.Fatal("admitted a pool with no renewal capacity", err)
 	}
 	controller, err := New(t.Context(), limit(4), testRoutes())
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	controller.routes["node"] = route{"realm", &heldCleanup{}}
 	lease := confirmedLease(t, controller)
 	_, release := holdProviderSlots(t, controller)
@@ -55,14 +51,10 @@ func TestObservedExpirySurvivesDatabaseRollback(t *testing.T) {
 			cfg := s.db.Config()
 			cfg.ConnConfig.RuntimeParams["search_path"] = "openshell_test, pg_catalog"
 			db, err := pgxpool.NewWithConfig(ctx, cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			defer db.Close()
 			fast, err := New(ctx, db, testRoutes())
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			fast.routes["node"] = s.routes["node"]
 			switch op {
 			case "renew":
@@ -98,23 +90,17 @@ func TestRenewalIsolatedByWorker(t *testing.T) {
 	cfg := s.db.Config()
 	cfg.MaxConns = 4
 	small, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer small.Close()
 	if _, err := New(ctx, small, routes); !errors.Is(err, pool.ErrInvalid) {
 		t.Fatal("two routes accepted without room for control operations", err)
 	}
 	cfg.MaxConns = 5
 	db, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer db.Close()
 	controller, err := New(ctx, db, routes)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	controller.routes["node"] = route{"realm", &heldCleanup{}}
 	controller.routes["second"] = route{"other", &heldCleanup{}}
 	a := confirmedLease(t, controller)
@@ -127,9 +113,7 @@ func TestRenewalIsolatedByWorker(t *testing.T) {
 	if err != nil || r.Placement.WorkerID != "second" {
 		t.Fatal("second worker unavailable", err)
 	}
-	if err := controller.Reconcile(ctx, reserve.PlacementID); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, controller.Reconcile(ctx, reserve.PlacementID))
 	b := pool.Command{Op: "renew", PlacementID: reserve.PlacementID, WorkerID: "second", Realm: "other", Epoch: 1, ExpiresAt: r.Placement.ExpiresAt}
 	entered := make(chan time.Time, 1)
 	controller.routes["node"] = route{"realm", delayedCheck{backend: &heldCleanup{}, after: func(ctx context.Context) error {

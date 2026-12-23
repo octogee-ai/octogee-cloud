@@ -14,9 +14,7 @@ func TestShutdownDrainsInFlightHandler(t *testing.T) {
 	certs := httptest.NewTLSServer(nil)
 	defer certs.Close()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer listener.Close()
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
@@ -71,9 +69,7 @@ func TestShutdownDrainsInFlightHandler(t *testing.T) {
 	}
 	select {
 	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, err)
 	case <-time.After(3 * time.Second):
 		t.Fatal("server did not finish draining")
 	}
@@ -83,9 +79,7 @@ func TestForcedShutdownWaitsForHandlerCleanup(t *testing.T) {
 	certs := httptest.NewTLSServer(nil)
 	defer certs.Close()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer listener.Close()
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()

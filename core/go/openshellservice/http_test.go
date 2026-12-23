@@ -97,9 +97,7 @@ func post(h http.Handler, role, path, body string) *httptest.ResponseRecorder {
 func TestAuthorizedPoolRoutes(t *testing.T) {
 	b := new(backend)
 	h, err := service.NewHandler(b, []service.Principal{principal("controller"), principal("worker"), principal("reporter"), principal("verifier")})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	for _, tc := range []struct {
 		role, path, body, called string
 		status                   int
@@ -130,9 +128,7 @@ func TestAuthorizedPoolRoutes(t *testing.T) {
 func TestCollectBoundedBatch(t *testing.T) {
 	b := new(backend)
 	h, err := service.NewHandler(b, []service.Principal{principal("worker")})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	const event = `{"workerId":"worker-a","environment":"test","version":1,"tenantId":"tenant-a","builderId":"b","bootId":"c","sequence":1,"placementId":"p1","epoch":1,"attemptId":"a","kind":"allocation_start"}`
 	for _, v := range []struct {
 		batch string
@@ -154,9 +150,7 @@ func TestCollectBoundedBatch(t *testing.T) {
 func TestRejectUnverifiedOrOutOfScopeClient(t *testing.T) {
 	b := new(backend)
 	h, err := service.NewHandler(b, []service.Principal{principal("controller"), principal("worker"), principal("reporter"), principal("verifier")})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	for _, tc := range []struct{ role, path, body string }{
 		{"", "command", `{"op":"sweep"}`},
 		{"unknown", "command", `{"op":"sweep"}`},
@@ -188,9 +182,7 @@ func TestRejectUnverifiedOrOutOfScopeClient(t *testing.T) {
 func TestReportScopeRequiresMatchingTenantAndEnvironment(t *testing.T) {
 	b := new(backend)
 	h, err := service.NewHandler(b, []service.Principal{principal("reporter")})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	for _, body := range []string{
 		`{"tenantId":"tenant-b","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`,
 		`{"tenantId":"tenant-a","builderId":"b","environment":"prod","fromMs":0,"toMs":3000}`,
@@ -216,9 +208,7 @@ func (d *delayedBody) Read(buf []byte) (int, error) {
 func TestControllerExpiresDuringBodyRead(t *testing.T) {
 	b := new(backend)
 	h, err := service.NewHandler(b, []service.Principal{principal("controller")})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	body := &delayedBody{Reader: strings.NewReader(`{"op":"drain","workerId":"worker-a","realm":"alpha"}`)}
 	r := httptest.NewRequest("POST", "https://pool.test/v1/command", body)
 	r.Header.Set("Content-Type", "application/json")
@@ -306,9 +296,7 @@ func (p pipeResponse) Write(data []byte) (int, error)     { return p.conn.Write(
 
 func TestStalledReportReleasesTenantWriterOnDeadline(t *testing.T) {
 	h, err := service.NewHandler(&largeReport{}, []service.Principal{principal("reporter")})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	body := `{"tenantId":"tenant-a","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
@@ -341,9 +329,7 @@ func TestStalledReportWriterDoesNotHoldReportSlot(t *testing.T) {
 	b.TenantID = "tenant-b"
 	b.SHA256 = principal("other").SHA256
 	h, err := service.NewHandler(&largeReport{}, []service.Principal{a, b})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	body := `{"tenantId":"tenant-a","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`
 	r := httptest.NewRequest("POST", "https://pool.test/v1/report", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
@@ -395,9 +381,7 @@ func TestSlowBodiesLeaveOtherOwnersAvailable(t *testing.T) {
 				other.TenantID = "tenant-b"
 			}
 			h, err := service.NewHandler(new(backend), []service.Principal{first, rotated, other})
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			b := stalledBody{make(chan struct{}), make(chan struct{})}
 			r := httptest.NewRequest("POST", "https://pool.test/v1/"+tc.path, b)
 			r.Header.Set("Content-Type", "application/json")
@@ -426,9 +410,7 @@ func TestIndependentRequestBudgets(t *testing.T) {
 	b := &busyProvider{started: make(chan struct{}, 1), done: make(chan struct{})}
 	defer close(b.done)
 	h, err := service.NewHandler(b, []service.Principal{principal("controller"), principal("verifier"), principal("worker"), principal("reporter")})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	completed := make(chan int, 8)
 	for _, v := range []struct {
 		role, path, body string
@@ -460,7 +442,7 @@ func TestIndependentRequestBudgets(t *testing.T) {
 	if w := post(h, "verifier", "verify", `{"id":"proof"}`); w.Code != 200 {
 		t.Fatal(w.Code)
 	}
-	if w := post(h, "controller", "recheck", `{"placementId":"id"}`); w.Code != 429 {
+	if w := post(h, "controller", "recheck", `{"placementId":"id","removalGeneration":0}`); w.Code != 429 {
 		t.Fatal(w.Code)
 	}
 }
@@ -472,9 +454,7 @@ func (*overBudget) Report(context.Context, usage.Query) (usage.Report, error) {
 }
 func TestExhaustedJournalDoesNotAdvertiseRetries(t *testing.T) {
 	h, err := service.NewHandler(new(overBudget), []service.Principal{principal("reporter")})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	w := post(h, "reporter", "report", `{"tenantId":"tenant-a","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`)
 	if w.Code != 422 || w.Header().Get("Retry-After") != "" {
 		t.Fatalf("status %d retry %s", w.Code, w.Header().Get("Retry-After"))
@@ -485,9 +465,7 @@ func TestSlowRenewalsLeaveReleaseDrainAndSweepAvailable(t *testing.T) {
 	b := &busyProvider{started: make(chan struct{}, 3), done: make(chan struct{})}
 	defer close(b.done)
 	h, err := service.NewHandler(b, []service.Principal{principal("controller")})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	completed := make(chan int, 5)
 	blocked := 0
 	for range 5 {
@@ -519,14 +497,16 @@ func (b *busyInspector) Inspect(ctx context.Context, _ string) (service.Status, 
 	return service.Status{}, b.wait(ctx)
 }
 func TestRenewWhileInspectionsSaturated(t *testing.T) {
-	b := &busyInspector{busyProvider{started: make(chan struct{}, 4), done: make(chan struct{})}}
+	b := &busyInspector{busyProvider{started: make(chan struct{}, 6), done: make(chan struct{})}}
 	defer close(b.done)
-	h, err := service.NewHandler(b, []service.Principal{principal("controller")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan int, 4)
-	for i := range 4 {
+	h, err := service.NewHandler(b, []service.Principal{principal("controller"), principal("verifier")})
+	requireOK(t, err)
+	done := make(chan int, 6)
+	for i := range 6 {
+		role := "controller"
+		if i > 3 {
+			role = "verifier"
+		}
 		path, body := "inspect", `{"placementId":"p"}`
 		if i == 3 {
 			if status := post(h, "controller", "command", `{"op":"release"}`).Code; status != 429 {
@@ -534,7 +514,7 @@ func TestRenewWhileInspectionsSaturated(t *testing.T) {
 			}
 			path, body = "command", `{"op":"renew"}`
 		}
-		go func() { done <- post(h, "controller", path, body).Code }()
+		go func() { done <- post(h, role, path, body).Code }()
 		select {
 		case <-b.started:
 		case status := <-done:
@@ -543,13 +523,14 @@ func TestRenewWhileInspectionsSaturated(t *testing.T) {
 			t.Fatal("operation blocked")
 		}
 	}
+	if w := post(h, "verifier", "verify", `{"id":"proof"}`); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
 }
 
 func TestVerifiedIssuerValidityPerRequest(t *testing.T) {
 	h, err := service.NewHandler(&backend{}, []service.Principal{principal("controller")})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	now := time.Now()
 	leaf := &x509.Certificate{Raw: []byte("controller"), NotAfter: now.Add(time.Hour)}
 	issuer := &x509.Certificate{NotAfter: now.Add(-time.Minute)}
@@ -585,9 +566,7 @@ func (*slowInspection) Inspect(ctx context.Context, _ string) (service.Status, e
 }
 func TestOpaqueWriterRefusesUploadBeforeRead(t *testing.T) {
 	h, err := service.NewHandler(new(backend), []service.Principal{principal("verifier")})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	started, resume := make(chan struct{}), make(chan struct{})
 	defer close(resume)
 	req := httptest.NewRequest("POST", "https://pool.test/v1/inspect", stalledBody{started, resume})
@@ -620,9 +599,7 @@ func inspectionServer(h http.Handler, role string) *httptest.Server {
 func stalledInspection(t *testing.T, srv *httptest.Server, want int) {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(2 * time.Second))
 	if _, err := io.WriteString(conn, "POST /v1/inspect HTTP/1.1\r\nHost: fixture\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{"); err != nil {
@@ -637,9 +614,7 @@ func stalledInspection(t *testing.T, srv *httptest.Server, want int) {
 
 func TestStalledUploadReleasesVerifierLane(t *testing.T) {
 	h, err := service.NewHandler(new(backend), []service.Principal{principal("verifier")})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	srv := inspectionServer(h, "verifier")
 	defer srv.Close()
 	for range 3 {
@@ -649,26 +624,18 @@ func TestStalledUploadReleasesVerifierLane(t *testing.T) {
 
 func TestHTTP1ReadDeadlineEndsWithBody(t *testing.T) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	cert := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	leaf, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	roots := x509.NewCertPool()
 	roots.AddCert(leaf)
 	p := principal("controller")
 	p.SHA256 = fmt.Sprintf("%x", sha256.Sum256(der))
 	h, err := service.NewHandler(&slowInspection{}, []service.Principal{p})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	srv := httptest.NewUnstartedServer(h)
 	srv.TLS = &tls.Config{ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13}
 	srv.Config.ReadTimeout = 150 * time.Millisecond
@@ -679,33 +646,37 @@ func TestHTTP1ReadDeadlineEndsWithBody(t *testing.T) {
 	client.Timeout = 3 * time.Second
 	client.Transport.(*http.Transport).TLSClientConfig.Certificates = []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}
 	resp, err := client.Post(srv.URL+"/v1/inspect", "application/json", strings.NewReader(`{"placementId":"a"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer resp.Body.Close()
 	if resp.ProtoMajor != 1 || resp.StatusCode != 200 {
 		t.Fatalf("%s: %s", resp.Proto, resp.Status)
 	}
 }
 
-func TestVerifierReceiptDuringStalledInspections(t *testing.T) {
-	h, err := service.NewHandler(new(backend), []service.Principal{principal("verifier")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		b := stalledBody{make(chan struct{}), make(chan struct{})}
-		req := httptest.NewRequest("POST", "https://pool.test/v1/inspect", b)
-		req.Header.Set("Content-Type", "application/json")
-		req.TLS = clientState("verifier")
-		done := make(chan struct{})
-		go func() { defer close(done); h.ServeHTTP(deadlineWriter{httptest.NewRecorder()}, req) }()
-		defer func() { close(b.resume); <-done }()
-		select {
-		case <-b.started:
-		case <-time.After(time.Second):
-			t.Fatal("inspection not started")
+func TestReceiptDuringStalledReads(t *testing.T) {
+	h, err := service.NewHandler(new(backend), []service.Principal{principal("verifier"), principal("controller")})
+	requireOK(t, err)
+	for _, tc := range []struct {
+		role, path string
+		n          int
+	}{{"verifier", "inspect", 2}, {"controller", "inspect", 3}, {"controller", "reconcile", 4}} {
+		for range tc.n {
+			b := stalledBody{make(chan struct{}), make(chan struct{})}
+			req := httptest.NewRequest("POST", "https://pool.test/v1/"+tc.path, b)
+			req.Header.Set("Content-Type", "application/json")
+			req.TLS = clientState(tc.role)
+			done := make(chan struct{})
+			go func() { defer close(done); h.ServeHTTP(deadlineWriter{httptest.NewRecorder()}, req) }()
+			defer func() { close(b.resume); <-done }()
+			select {
+			case <-b.started:
+			case <-time.After(time.Second):
+				t.Fatal("inspection not started")
+			}
 		}
+	}
+	if w := post(h, "controller", "command", `{"op":"sweep"}`); w.Code != 200 {
+		t.Fatal(w.Code)
 	}
 	if w := post(h, "verifier", "verify", `{"id":"proof"}`); w.Code != 200 {
 		t.Fatal(w.Code)
@@ -724,19 +695,55 @@ func (*timedOutInspection) Inspect(ctx context.Context, _ string) (service.Statu
 
 func TestBackendDeadlineStillSendsResponse(t *testing.T) {
 	h, err := service.NewHandler(new(timedOutInspection), []service.Principal{principal("controller")})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	srv := inspectionServer(h, "controller")
 	defer srv.Close()
 	client := srv.Client()
 	client.Timeout = 2 * time.Second
 	resp, err := client.Post(srv.URL+"/v1/inspect", "application/json", strings.NewReader(`{"placementId":"a"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer resp.Body.Close()
 	if resp.StatusCode != 503 {
 		t.Fatal(resp.Status)
+	}
+}
+
+type watchedDeadline struct {
+	deadlineWriter
+	read, write time.Time
+}
+
+func (w *watchedDeadline) SetReadDeadline(d time.Time) error  { w.read = d; return nil }
+func (w *watchedDeadline) SetWriteDeadline(d time.Time) error { w.write = d; return nil }
+
+func TestPerRequestDeadlines(t *testing.T) {
+	b := &busyInspector{busyProvider{started: make(chan struct{}, 1), done: make(chan struct{})}}
+	defer close(b.done)
+	h, err := service.NewHandler(b, []service.Principal{principal("controller")})
+	requireOK(t, err)
+	w := &watchedDeadline{deadlineWriter: deadlineWriter{httptest.NewRecorder()}}
+	req := httptest.NewRequest("POST", "https://pool.test/v1/inspect", strings.NewReader(`{"placementId":"a"}`))
+	h.ServeHTTP(w, req)
+	if !w.write.After(time.Now()) {
+		t.Fatal("missing rejection deadline")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.TLS = clientState("controller")
+	w.ResponseWriter = httptest.NewRecorder()
+	go h.ServeHTTP(w, req)
+	select {
+	case <-b.started:
+		if !w.read.IsZero() {
+			t.Fatal("read deadline at dispatch")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing dispatch")
+	}
+}
+
+func requireOK(t testing.TB, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
 	}
 }

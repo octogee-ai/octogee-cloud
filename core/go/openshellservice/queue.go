@@ -209,12 +209,9 @@ func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
 		if free > 0 {
 			claims, err := s.claimAvailable(ctx, free, cleanupFirst)
 			if err != nil {
-				// An interrupted COMMIT may have succeeded. Return any
-				// scanned tokens, including on shutdown. Rolled-back tokens
-				// cannot match the version guard.
-				for _, claim := range claims {
-					s.returnClaim(work, claim)
-				}
+				// Count uncertain commits against the same concurrency bound.
+				running += len(claims)
+				s.returnBatch(work, claims, &wg, completed)
 				if ctx.Err() == nil {
 					slog.Warn("OpenShell queue unavailable")
 				}
@@ -250,5 +247,11 @@ func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
 			running--
 		case <-ticker.C:
 		}
+	}
+}
+
+func (s *Service) returnBatch(ctx context.Context, claims []queueClaim, wg *sync.WaitGroup, completed chan<- struct{}) {
+	for _, claim := range claims {
+		wg.Go(func() { s.returnClaim(ctx, claim); completed <- struct{}{} })
 	}
 }

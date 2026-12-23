@@ -34,9 +34,7 @@ type provider struct {
 func fixture(t testing.TB) *provider {
 	t.Helper()
 	c, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	p := &provider{client: c, principal: `{"subject":"test-cleaner","identity_provider":"mtls","roles":["platform-admin"]}`,
 		inventory: []workspace{{Name: cfg.SentinelName, ID: cfg.SentinelID, Status: "Active"}}, members: []member{},
 		sentinelMembers: `{"members":[],"next_page_token":""}`, sandboxList: `{"sandboxes":[],"next_page_token":""}`}
@@ -153,9 +151,7 @@ func TestReplay(t *testing.T) {
 				}
 			}
 			for range 2 {
-				if err := p.client.Remove(ctx, a); err != nil {
-					t.Fatal(err)
-				}
+				requireOK(t, p.client.Remove(ctx, a))
 			}
 			if !slices.Equal(p.mutations, []string{"create", "add", "remove", "delete"}) {
 				t.Fatal(p.mutations)
@@ -246,9 +242,7 @@ func TestUnconfirmedMutation(t *testing.T) {
 			}
 			id, err := p.client.Ensure(t.Context(), a)
 			if op == "remove" || op == "delete" {
-				if err != nil {
-					t.Fatal(err)
-				}
+				requireOK(t, err)
 				a.WorkspaceID = id
 				err = p.client.Remove(t.Context(), a)
 			}
@@ -312,9 +306,7 @@ func TestPinnedWorkspaceWithDuplicateAttribution(t *testing.T) {
 	p := fixture(t)
 	ctx := t.Context()
 	id, err := p.client.Ensure(ctx, target)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	pinned := target
 	pinned.WorkspaceID = id
 	duplicate := p.inventory[1]
@@ -358,19 +350,13 @@ func TestPlacementAcrossInventoryOrder(t *testing.T) {
 	p := fixture(t)
 	a := target
 	id, err := p.client.Ensure(t.Context(), a)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	a.WorkspaceID = id
 	// Other placements on the same gateway and epoch remain independent.
 	p.inventory = append(p.inventory, workspace{Name: "other", ID: "other-id", Status: "Active",
 		Labels: map[string]string{"owner": "other", "gateway": a.Subject, "placement": "another", "epoch": "2"}})
-	if err := p.client.Check(t.Context(), a); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.client.Remove(t.Context(), a); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, p.client.Check(t.Context(), a))
+	requireOK(t, p.client.Remove(t.Context(), a))
 	if len(p.inventory) != 2 || p.inventory[1].ID != "other-id" {
 		t.Fatal("unrelated workspace removed")
 	}
@@ -380,9 +366,7 @@ func TestRemoveRevokesOnlyConfirmedPlacementWithForeignMember(t *testing.T) {
 	p := fixture(t)
 	a := target
 	id, err := p.client.Ensure(t.Context(), a)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	a.WorkspaceID = id
 	foreign := member{Subject: "unrelated", Role: "user"}
 	p.members = append([]member{foreign}, p.members...)
@@ -404,9 +388,7 @@ func TestRemoveRechecksPinBeforeRevokingWithForeignMember(t *testing.T) {
 	p := fixture(t)
 	a := target
 	id, err := p.client.Ensure(t.Context(), a)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	a.WorkspaceID = id
 	p.members = append(p.members, member{Subject: "foreign", Role: "user"})
 	p.client.run = func(ctx context.Context, args ...string) ([]byte, error) {
@@ -426,9 +408,7 @@ func TestRemoveRefusesAmbiguousPlacementSubject(t *testing.T) {
 			p := fixture(t)
 			a := target
 			id, err := p.client.Ensure(t.Context(), a)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			a.WorkspaceID = id
 			p.members = append(p.members, member{Subject: MemberSubject(a), Role: role})
 			if err := p.client.Remove(t.Context(), a); !errors.Is(err, errIdentity) || len(p.mutations) != 2 {
@@ -505,9 +485,7 @@ func TestBoundedInventory(t *testing.T) {
 			} else if err == nil || len(p.mutations) != 0 {
 				t.Fatal("admitted beyond inventory bound")
 			}
-			if err := p.client.Remove(t.Context(), target); err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, p.client.Remove(t.Context(), target))
 		})
 	}
 }
@@ -580,9 +558,7 @@ func TestContextErrorsAtEveryRead(t *testing.T) {
 					a := target
 					if op != "Ensure" {
 						id, err := p.client.Ensure(t.Context(), a)
-						if err != nil {
-							t.Fatal(err)
-						}
+						requireOK(t, err)
 						a.WorkspaceID = id
 					}
 					ctx, cancel := context.WithCancel(t.Context())
@@ -631,9 +607,7 @@ func TestCheckFinalWorkspaceRead(t *testing.T) {
 			p := fixture(t)
 			a := target
 			id, err := p.client.Ensure(t.Context(), a)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			a.WorkspaceID = id
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -689,9 +663,7 @@ func TestCheckRequiresCurrentProofWithoutRepair(t *testing.T) {
 			p := fixture(t)
 			a := target
 			id, err := p.client.Ensure(t.Context(), a)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			a.WorkspaceID = id
 			if err = p.client.Check(t.Context(), a); err != nil {
 				t.Fatal(err)
@@ -710,9 +682,7 @@ func TestNoAdoptionGrantOrRemovalWithAmbiguousLabels(t *testing.T) {
 			p := fixture(t)
 			a := target
 			id, err := p.client.Ensure(t.Context(), a)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			if cause == "extra label" {
 				p.inventory[1].Labels["foreign"] = "other"
 			} else {
@@ -736,30 +706,56 @@ func TestNoAdoptionGrantOrRemovalWithAmbiguousLabels(t *testing.T) {
 	}
 }
 
-func TestSentinelReadFailureStillPinsRecoveredID(t *testing.T) {
-	for _, remove := range []bool{false, true} {
-		p := fixture(t)
-		a := target
-		p.lose = "create"
-		if _, err := p.client.Ensure(t.Context(), a); err == nil {
-			t.Fatal("expected lost reply")
-		}
-		a.ObserveWorkspace = func(id string) { a.WorkspaceID = id }
-		attempt := func() error {
-			if remove {
-				return p.client.Remove(t.Context(), a)
+func TestPinBeforeReadiness(t *testing.T) {
+	for _, stage := range []string{"sentinel", "inactive", "create"} {
+		for _, remove := range []bool{false, true} {
+			p := fixture(t)
+			a := target
+			if stage == "create" {
+				p.client.run = func(ctx context.Context, args ...string) ([]byte, error) {
+					data, err := p.call(ctx, args...)
+					if len(args) > 1 && args[1] == "create" {
+						return []byte(strings.Replace(string(data), "Active", "Creating", 1)), err
+					}
+					return data, err
+				}
+			} else {
+				p.lose = "create"
+				if _, err := p.client.Ensure(t.Context(), a); err == nil {
+					t.Fatal("expected lost reply")
+				}
+				if stage == "inactive" {
+					p.inventory[1].Status = "Creating"
+				} else {
+					p.sentinelMembers = ""
+				}
 			}
-			_, err := p.client.Ensure(t.Context(), a)
-			return err
+			a.ObserveWorkspace = func(id string) { a.WorkspaceID = id }
+			attempt := func() error {
+				if remove {
+					return p.client.Remove(t.Context(), a)
+				}
+				_, err := p.client.Ensure(t.Context(), a)
+				return err
+			}
+			if stage == "create" && remove {
+				continue
+			}
+			if err := attempt(); err == nil || a.WorkspaceID == "" || a.WorkspaceID != p.inventory[1].ID || len(p.mutations) != 1 {
+				t.Fatal(remove, err, a.WorkspaceID, p.mutations)
+			}
+			p.sentinelMembers = `{"members":[],"next_page_token":""}`
+			p.inventory[1].ID, p.inventory[1].Status = "replacement", "Active"
+			if !errors.Is(attempt(), errIdentity) || len(p.mutations) != 1 {
+				t.Fatal("replacement accepted", remove, p.mutations)
+			}
 		}
-		p.sentinelMembers = ""
-		if err := attempt(); err == nil || a.WorkspaceID == "" || a.WorkspaceID != p.inventory[1].ID || len(p.mutations) != 1 {
-			t.Fatal(remove, err, a.WorkspaceID, p.mutations)
-		}
-		p.sentinelMembers = `{"members":[],"next_page_token":""}`
-		p.inventory[1].ID = "replacement"
-		if !errors.Is(attempt(), errIdentity) || len(p.mutations) != 1 {
-			t.Fatal("replacement accepted", remove, p.mutations)
-		}
+	}
+}
+
+func requireOK(t testing.TB, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
 	}
 }

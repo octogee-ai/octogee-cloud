@@ -57,7 +57,11 @@ case "$*" in
     ;;
   "workspace delete ocw-"*)
     [ -n "$workspace" ] && [ -z "$member" ] || exit 1
-    : > fixture-workspace
+    [ "$#" = 3 ] || exit 1
+    case "$workspace" in
+      "{\"name\":\"$3\","*) : > fixture-workspace ;;
+      *) exit 1 ;;
+    esac
     ;;
   *) exit 1 ;;
 esac

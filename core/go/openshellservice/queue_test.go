@@ -21,19 +21,13 @@ func queued(t *testing.T, fenced, reserved int) *Service {
 	ctx := t.Context()
 	capacity := pool.Resources{MilliCPU: 50000, MemoryMiB: 102400, Tasks: 51200, DiskMiB: 51200, Inodes: 500000, Slots: 98}
 	for _, c := range []pool.Command{{Op: "configure", Resources: capacity}, {Op: "register", WorkerID: "node", Realm: "realm", Region: "test", Resources: capacity}} {
-		if _, err := s.Command(ctx, c); err != nil {
-			t.Fatal(err)
-		}
+		s.mustCommand(t, ctx, c)
 	}
 	for i := range fenced + reserved {
 		c := request(i)
-		if _, err := s.Command(ctx, c); err != nil {
-			t.Fatal(err)
-		}
+		s.mustCommand(t, ctx, c)
 		if i < fenced {
-			if _, err := s.Command(ctx, pool.Command{Op: "release", Epoch: c.Epoch, PlacementID: c.PlacementID, Realm: "realm", WorkerID: "node"}); err != nil {
-				t.Fatal(err)
-			}
+			s.mustCommand(t, ctx, pool.Command{Op: "release", Epoch: c.Epoch, PlacementID: c.PlacementID, Realm: "realm", WorkerID: "node"})
 		}
 	}
 	return s
@@ -43,9 +37,7 @@ func TestQueueFairClaimsAndRetry(t *testing.T) {
 	s := queued(t, 32, 2)
 	ctx := t.Context()
 	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer tx.Rollback(ctx)
 	if _, err := tx.Exec(ctx, "SELECT id FROM openshell_test.placements WHERE id='p0' FOR UPDATE"); err != nil {
 		t.Fatal(err)
@@ -91,14 +83,10 @@ func TestQueueClaimsOnlyLocallyRoutablePlacements(t *testing.T) {
 	cfg := older.db.Config()
 	cfg.MaxConns = 5
 	db, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer db.Close()
 	newer, err := New(ctx, db, routes)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	if _, err := newer.Command(ctx, pool.Command{Op: "register", WorkerID: "second", Realm: "other", Region: "test", Resources: slot}); err != nil {
 		t.Fatal(err)
 	}
@@ -160,16 +148,12 @@ func TestQueueReturnClaimWhileCommitPending(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer tx.Rollback(context.Background())
 	var claim queueClaim
 	err = tx.QueryRow(ctx, `UPDATE openshell_test.placements SET retry_after=now()+interval '1 minute'
  WHERE id='p0' RETURNING id,retry_after,xmin`).Scan(&claim.id, &claim.retryAfter, &claim.version)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	// Simulate the controller losing the commit acknowledgment. The
 	// queue has the scanned token while the transaction is still open.
 	done := make(chan struct{})
@@ -178,9 +162,7 @@ func TestQueueReturnClaimWhileCommitPending(t *testing.T) {
 		close(done)
 	}()
 	waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, tx.Commit(ctx))
 	<-done
 	if claims, err := s.due(ctx, 1); err != nil || len(claims) != 1 || claims[0].id != claim.id {
 		t.Fatal("committed claim remained unavailable", claims, err)
@@ -319,9 +301,7 @@ func waitQueueState(t *testing.T, s *Service, query string, args ...any) {
 	defer cancel()
 	for {
 		var ready bool
-		if err := s.db.QueryRow(ctx, query, args...).Scan(&ready); err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, s.db.QueryRow(ctx, query, args...).Scan(&ready))
 		if ready {
 			return
 		}
@@ -362,9 +342,7 @@ func TestUnrelatedAdmissionDoesNotWaitForReleaseRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer tx.Rollback(ctx)
 	if _, err := tx.Exec(ctx, "SELECT FROM openshell_test.provider_writes WHERE placement='p0' FOR UPDATE"); err != nil {
 		t.Fatal(err)
@@ -376,9 +354,7 @@ func TestUnrelatedAdmissionDoesNotWaitForReleaseRetry(t *testing.T) {
 	if err != nil || other == "" {
 		t.Fatal("unrelated admission blocked", err)
 	}
-	if err := s.releaseWrite("p1", other); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.releaseWrite("p1", other))
 }
 
 func TestCancelledGuardAdmissionDoesNotOutliveRequest(t *testing.T) {
@@ -393,9 +369,7 @@ func TestCancelledGuardAdmissionDoesNotOutliveRequest(t *testing.T) {
 	}()
 	for range s.db.Config().MaxConns {
 		c, err := s.db.Acquire(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, err)
 		held = append(held, c)
 	}
 	entered, done := make(chan struct{}), make(chan error, 1)
@@ -460,9 +434,7 @@ func TestQueueLeavesWorkForIdleReplica(t *testing.T) {
 		t.Fatal("busy replica claimed work", claims, err)
 	}
 	other, err := New(ctx, s.db, testRoutes())
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	claims, err := other.claimAvailable(ctx, 2, true)
 	if err != nil || len(claims) != 2 || len(other.provider) != 2 {
 		t.Fatal("idle replica did not reserve both slots", claims, err)
@@ -486,9 +458,7 @@ func TestQueueShutdownReturnsOnlyUnstartedOwnedClaims(t *testing.T) {
 	}
 	// A concurrent release supersedes p3's reservation and a different
 	// dispatcher takes its cleanup before this queue stops.
-	if _, err := s.Command(ctx, pool.Command{Op: "release", PlacementID: "p3", WorkerID: "node", Realm: "realm", Epoch: 1}); err != nil {
-		t.Fatal(err)
-	}
+	s.mustCommand(t, ctx, pool.Command{Op: "release", PlacementID: "p3", WorkerID: "node", Realm: "realm", Epoch: 1})
 	if claims, err := s.due(ctx, 1); err != nil || len(claims) != 1 {
 		t.Fatal("second dispatcher failed to claim cleanup", claims, err)
 	}
@@ -517,9 +487,7 @@ func holdRealm(t *testing.T, s *Service) pgx.Tx {
 	t.Helper()
 	ctx := t.Context()
 	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	t.Cleanup(func() { tx.Rollback(context.Background()) })
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended('realm', $1))", realmLock); err != nil {
 		t.Fatal(err)
@@ -572,13 +540,9 @@ func TestQueueSupersededReservationDoesNotRetryFailedCleanup(t *testing.T) {
 		t.Fatal(batch, err)
 	}
 	defer func() { <-s.provider }()
-	if _, err := s.Command(ctx, pool.Command{Op: "release", PlacementID: "p0", WorkerID: "node", Realm: "realm", Epoch: 1}); err != nil {
-		t.Fatal(err)
-	}
+	s.mustCommand(t, ctx, pool.Command{Op: "release", PlacementID: "p0", WorkerID: "node", Realm: "realm", Epoch: 1})
 	other, err := New(ctx, s.db, testRoutes())
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	next, err := other.claimAvailable(ctx, 1, true)
 	if err != nil || len(next) != 1 {
 		t.Fatal(next, err)
@@ -610,14 +574,10 @@ func TestDisconnectedRealmWaiterReleasesPlacement(t *testing.T) {
 	cfg := s.db.Config()
 	cfg.MaxConns = 1
 	isolated, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer isolated.Close()
 	conn, err := isolated.Acquire(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	socket := conn.Conn().PgConn().Conn()
 	pid := conn.Conn().PgConn().PID()
 	conn.Release()
@@ -625,9 +585,7 @@ func TestDisconnectedRealmWaiterReleasesPlacement(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- other.Reconcile(ctx, "p0") }()
 	waitQueueState(t, s, "SELECT $1=ANY(pg_blocking_pids($2))", int32(holder.Conn().PgConn().PID()), int32(pid))
-	if err := socket.Close(); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, socket.Close())
 	select {
 	case err := <-done:
 		if err == nil {
@@ -636,9 +594,7 @@ func TestDisconnectedRealmWaiterReleasesPlacement(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("client still waiting")
 	}
-	if _, err := s.Command(ctx, pool.Command{Op: "release", PlacementID: "p0", WorkerID: "node", Realm: "realm", Epoch: 1}); err != nil {
-		t.Fatal(err)
-	}
+	s.mustCommand(t, ctx, pool.Command{Op: "release", PlacementID: "p0", WorkerID: "node", Realm: "realm", Epoch: 1})
 	waitQueueState(t, s, "SELECT pg_try_advisory_xact_lock(hashtextextended('p0', $1))", placementLock)
 }
 
@@ -647,9 +603,7 @@ func TestProviderGuardSurvivesDatabaseSessionLoss(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	replica, err := New(ctx, s.db, testRoutes())
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	created, resume := make(chan struct{}), make(chan struct{})
 	finish := sync.OnceFunc(func() { close(resume) })
 	defer finish()
@@ -716,12 +670,8 @@ func TestQueueRechecksClaimAfterRealmLock(t *testing.T) {
 	// A replacement owns the same reservation and retry deadline but
 	// a different row version while the first dispatcher waits.
 	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET retry_after=retry_after WHERE id='p0'")
-	if _, err := s.Command(ctx, request(1)); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatal(err)
-	}
+	s.mustCommand(t, ctx, request(1))
+	requireOK(t, tx.Commit(ctx))
 	select {
 	case id := <-q.running:
 		if id != "p1" {
@@ -737,9 +687,7 @@ func TestQueueRetriesCleanupAfterCreateLockConflict(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
 	second, err := New(ctx, first.db, testRoutes())
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	created := make(chan struct{})
 	resume := make(chan struct{})
 	finish := sync.OnceFunc(func() { close(resume) })
@@ -777,16 +725,12 @@ func TestQueueRetriesCleanupAfterCreateLockConflict(t *testing.T) {
 	halt()
 	dispatch.Wait()
 	var retry time.Time
-	if err := first.db.QueryRow(ctx, "SELECT retry_after FROM openshell_test.placements WHERE id='p0'").Scan(&retry); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, first.db.QueryRow(ctx, "SELECT retry_after FROM openshell_test.placements WHERE id='p0'").Scan(&retry))
 	awaitDBTime(t, ctx, first, retry)
 	if claims, err := second.due(ctx, 1); err != nil || len(claims) != 1 || claims[0].id != "p0" {
 		t.Fatal("cleanup still delayed", claims, err)
 	}
-	if err := second.Reconcile(ctx, "p0"); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, second.Reconcile(ctx, "p0"))
 	status, err := second.Inspect(ctx, "p0")
 	if err != nil || status.RemovedAt == nil {
 		t.Fatal("cleanup never completed", status, err)
@@ -802,9 +746,7 @@ func TestReleaseRetrySurvivesSweepTimeout(t *testing.T) {
 	}
 	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET retry_after=now()+interval '1 hour'")
 	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer tx.Rollback(ctx)
 	if _, err := tx.Exec(ctx, "SELECT FROM openshell_test.control WHERE singleton FOR UPDATE"); err != nil {
 		t.Fatal(err)
@@ -828,5 +770,34 @@ func TestReleaseRetrySurvivesSweepTimeout(t *testing.T) {
 	var exists bool
 	if err := s.db.QueryRow(ctx, "SELECT EXISTS(SELECT FROM openshell_test.provider_writes WHERE placement='p0')").Scan(&exists); err != nil || exists {
 		t.Fatal(exists, err)
+	}
+}
+
+func TestReturnBatchSkipsBlockedClaim(t *testing.T) {
+	s := queued(t, 0, 2)
+	ctx := t.Context()
+	batch, err := s.due(ctx, 2)
+	requireOK(t, err)
+	if len(batch) != 2 {
+		t.Fatal(batch)
+	}
+	tx, err := s.db.Begin(ctx)
+	requireOK(t, err)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, "SELECT FROM openshell_test.placements WHERE id=$1 FOR UPDATE", batch[0].id)
+	requireOK(t, err)
+	done := make(chan struct{}, 2)
+	s.returnBatch(ctx, batch, &wg, done)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("second claim blocked")
+	}
+	next, err := s.due(ctx, 1)
+	requireOK(t, err)
+	if len(next) != 1 || next[0].id != batch[1].id {
+		t.Fatal(next)
 	}
 }

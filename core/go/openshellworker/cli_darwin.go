@@ -60,6 +60,10 @@ func isolatedCLI(_ context.Context, binary string, args []string) *exec.Cmd {
 // EOF on the private pipe signals controller death. Explicit cancellation
 // kills the whole private process group even when its supervisor is stopped.
 func runCLI(ctx context.Context, cmd *exec.Cmd) error {
+	return supervise(ctx, cmd, syscall.Kill)
+}
+
+func supervise(ctx context.Context, cmd *exec.Cmd, signal func(int, syscall.Signal) error) error {
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		return err
@@ -86,7 +90,7 @@ func runCLI(ctx context.Context, cmd *exec.Cmd) error {
 	// Keep the guard PID reserved through the last possible group signal
 	// by joining cancellation before Wait. Start established the session.
 	killGroup := func() {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = signal(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	stopped := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {

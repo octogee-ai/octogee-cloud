@@ -249,13 +249,16 @@ func (c *Client) inventory(ctx context.Context, t Target, creating bool) (*works
 	if !sentinel || found == nil && ids[t.WorkspaceID] {
 		return nil, nil, errScope
 	}
-	if found != nil && !matches(found, t) {
+	if found != nil && !sameIdentity(found, t) {
 		return nil, nil, errIdentity
 	}
 	// Preserve the first unambiguous ID even if the subsequent sentinel
 	// read fails. No grant or removal is authorized without that proof.
 	if found != nil && t.WorkspaceID == "" && t.ObserveWorkspace != nil {
 		t.ObserveWorkspace(found.ID)
+	}
+	if found != nil && found.Status != "Active" {
+		return nil, nil, errIdentity
 	}
 	proof, err := c.members(ctx, cfg.SentinelName)
 	if err != nil {
@@ -276,8 +279,9 @@ func attributedTo(w *workspace, t Target) bool {
 		w.Labels["placement"] == t.PlacementID && w.Labels["epoch"] == strconv.FormatUint(t.Generation, 10)
 }
 
-func matches(w *workspace, t Target) bool {
-	return len(w.Labels) == 4 && attributedTo(w, t) && w.Name == t.Workspace && w.Status == "Active" &&
+func matches(w *workspace, t Target) bool { return w.Status == "Active" && sameIdentity(w, t) }
+func sameIdentity(w *workspace, t Target) bool {
+	return len(w.Labels) == 4 && attributedTo(w, t) && w.Name == t.Workspace &&
 		identifier.MatchString(w.ID) && (t.WorkspaceID == "" || w.ID == t.WorkspaceID)
 }
 
@@ -417,11 +421,14 @@ func (c *Client) Ensure(ctx context.Context, t Target) (string, error) {
 		w = new(workspace)
 		// A subsequent get could repeat a conflicting provider ID. Check it
 		// against the complete inventory before authorizing any grant.
-		if err != nil || decodeEvidence(raw, w) != nil || !matches(w, t) || observed[w.ID] {
+		if err != nil || decodeEvidence(raw, w) != nil || !sameIdentity(w, t) || observed[w.ID] {
 			return "", errPending
 		}
 		if t.ObserveWorkspace != nil {
 			t.ObserveWorkspace(w.ID)
+		}
+		if w.Status != "Active" {
+			return "", errPending
 		}
 		t.WorkspaceID = w.ID
 		pinned, _, err := c.inventory(ctx, t, false)

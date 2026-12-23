@@ -32,9 +32,7 @@ func TestUsageActivePlacementWithoutFence(t *testing.T) {
 	s := configured(t)
 	ctx := t.Context()
 	r, err := s.Command(ctx, request(1))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	p := r.Placement
 	if _, err := s.apply(ctx, pool.Command{Op: "confirm", WorkerID: p.WorkerID, Realm: p.Realm, PlacementID: p.PlacementID, Epoch: p.Epoch, WorkspaceID: "uid"}); err != nil {
 		t.Fatal(err)
@@ -49,9 +47,7 @@ func TestUsageActivePlacementWithoutFence(t *testing.T) {
 	start := usage.Event{Version: 1, Environment: q.Environment, TenantID: q.TenantID, BuilderID: q.BuilderID, WorkerID: p.WorkerID, BootID: "boot", Sequence: 1, PlacementID: p.PlacementID, Epoch: int64(p.Epoch), AttemptID: "attempt", SessionID: "s", WorkloadID: "w", Kind: usage.SessionStart, UnixMS: q.FromMS, MonotonicMS: 100}
 	stop := start
 	stop.Sequence, stop.Kind, stop.UnixMS, stop.MonotonicMS = 2, usage.SessionStop, q.ToMS, 105
-	if err := s.Collect(ctx, p.WorkerID, []usage.Event{start, stop}); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, p.WorkerID, []usage.Event{start, stop}))
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.SessionMS != 5 || r.BuilderMS != 5 {
 		t.Fatal("serialized placement", r, err)
 	}
@@ -73,13 +69,9 @@ func TestUsageActivePlacementWithoutFence(t *testing.T) {
 func TestUsageCutoffTruncatesFractionBeforeComparison(t *testing.T) {
 	s, q, events := journal(t)
 	ctx := t.Context()
-	if err := s.Collect(ctx, "node", events); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", events))
 	st, err := s.Inspect(ctx, "lease")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	// PostgreSQL rounds the native timestamp to the next millisecond.
 	// The journal uses Go UnixMilli, which truncates it instead.
 	cutoff := time.UnixMilli(events[1].UnixMS - 1).UTC().Add(999900 * time.Nanosecond)
@@ -103,9 +95,7 @@ func TestUsageLateStartsKeepSharedBootContiguous(t *testing.T) {
 			s, q, base := journal(t)
 			ctx := t.Context()
 			st, err := s.Inspect(ctx, "lease")
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			other := st.Placement
 			other.PlacementID, other.TenantID, other.BuilderID = "second", "another", "another-builder"
 			s.mustExec(t, ctx, "INSERT INTO openshell_test.placements(id,body) VALUES($1,$2)", other.PlacementID, other)
@@ -131,9 +121,7 @@ func TestUsageLateStartsKeepSharedBootContiguous(t *testing.T) {
 				rows[i].TenantID, rows[i].BuilderID, rows[i].PlacementID = other.TenantID, other.BuilderID, other.PlacementID
 			}
 			for range 2 {
-				if err := s.Collect(ctx, "node", rows); err != nil {
-					t.Fatal(err)
-				}
+				requireOK(t, s.Collect(ctx, "node", rows))
 			}
 			if r, err := s.Report(ctx, q); err != nil || r.Pending != 3 || r.SessionMS != 1 || r.BuilderMS != 1 || r.RunningMS != 0 || r.AllocatedMS != 0 {
 				t.Fatal(r, err)
@@ -150,9 +138,7 @@ func TestUsageOutOfOrderGapAndConcurrentReplay(t *testing.T) {
 	s, q, events := journal(t)
 	ctx := t.Context()
 	events[0].Sequence, events[1].Sequence = 2, 3
-	if err := s.Collect(ctx, "node", events); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", events))
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.BuilderMS != 0 {
 		t.Fatal(r, err)
 	}
@@ -202,9 +188,7 @@ func TestUsageInvalidBindingsRollbackEntireBatch(t *testing.T) {
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.BuilderMS != 0 {
 		t.Fatal(r, err)
 	}
-	if err := s.Collect(ctx, "node", events); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", events))
 	if r, err := s.Report(ctx, q); err != nil || r.BuilderMS != 1250 {
 		t.Fatal(r, err)
 	}
@@ -215,9 +199,7 @@ func TestUsageQuarantineSurvivesRetry(t *testing.T) {
 		t.Run(problem, func(t *testing.T) {
 			s, q, events := journal(t)
 			ctx := t.Context()
-			if err := s.Collect(ctx, "node", events); err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, s.Collect(ctx, "node", events))
 			bad := events[1]
 			switch problem {
 			case "collision":
@@ -362,16 +344,12 @@ func TestUsageLateStopPreservesOtherAttemptsAndResourceEvidence(t *testing.T) {
 	allocationStop.Kind, allocationStop.Sequence, allocationStop.WorkloadID = usage.AllocationStop, 8, ""
 	// Preserve the contiguous journal when the late stop fills the gap.
 	earlier := append(facts[:3:3], retained, allocation, retainedStop, allocationStop)
-	if err := s.Collect(ctx, "node", earlier); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", earlier))
 	if r, err := s.Report(ctx, q); err != nil || r.SessionMS != 0 {
 		t.Fatal(r, err)
 	}
 	for range 2 {
-		if err := s.Collect(ctx, "node", []usage.Event{late}); err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, s.Collect(ctx, "node", []usage.Event{late}))
 	}
 	q.ToMS += 10
 	if r, err := s.Report(ctx, q); err != nil || r.SessionMS != 1 || r.Pending != 1 || r.RunningMS != 59999 || r.AllocatedMS != 59999 {
@@ -428,9 +406,7 @@ func TestLegacyCollectorAfterMigration(t *testing.T) {
 func TestReportSkipsLargeExcludedHistory(t *testing.T) {
 	s, q, events := journal(t)
 	ctx := t.Context()
-	if err := s.Collect(ctx, "node", events); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", events))
 	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body,excluded)
  SELECT 'node','boot',i,'owner','builder',$2,$1::jsonb||jsonb_build_object('sequence',i),true FROM generate_series(3,50003) i`, events[1], events[1].MonotonicMS)
 	s.mustExec(t, ctx, "ANALYZE openshell_test.usage_events")
@@ -489,9 +465,7 @@ func TestPostReceiptSequencePreservesNextTenant(t *testing.T) {
 		t.Fatal("accepted wrong owner", err)
 	}
 	for range 2 {
-		if err := s.Collect(ctx, "node", []usage.Event{late}); err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, s.Collect(ctx, "node", []usage.Event{late}))
 	}
 	if _, err := s.Verify(ctx, proof); err != nil {
 		t.Fatal("receipt replay", err)
@@ -499,14 +473,10 @@ func TestPostReceiptSequencePreservesNextTenant(t *testing.T) {
 	c := request(905)
 	c.TenantID = "other"
 	r, err := s.Command(ctx, c)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	p := r.Placement
 	confirmed, err := s.apply(ctx, pool.Command{Op: "confirm", WorkerID: p.WorkerID, Realm: p.Realm, PlacementID: p.PlacementID, Epoch: p.Epoch, WorkspaceID: "next"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	start := late
 	start.Sequence++
 	start.PlacementID, start.TenantID, start.BuilderID, start.Epoch = p.PlacementID, p.TenantID, p.BuilderID, int64(p.Epoch)
@@ -519,9 +489,7 @@ func TestPostReceiptSequencePreservesNextTenant(t *testing.T) {
 	stop.UnixMS += 5
 	stop.MonotonicMS += 5
 	awaitDBTime(t, ctx, s, time.UnixMilli(stop.UnixMS))
-	if err := s.Collect(ctx, "node", []usage.Event{start, stop}); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", []usage.Event{start, stop}))
 	q := usage.Query{Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, FromMS: start.UnixMS, ToMS: stop.UnixMS}
 	if report, err := s.Report(ctx, q); err != nil || report.BuilderMS != 5 || report.Pending != 0 {
 		t.Fatal(report, err)
@@ -541,9 +509,7 @@ func TestConflictingSequenceQuarantinesAllOwners(t *testing.T) {
 			s, q, original := journal(t)
 			ctx := t.Context()
 			st, err := s.Inspect(ctx, "lease")
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			p := st.Placement
 			p.PlacementID, p.TenantID, p.BuilderID = "lease2", "owner2", "builder2"
 			if _, err = s.db.Exec(ctx, "INSERT INTO openshell_test.placements(id,body) VALUES($1,$2)", p.PlacementID, p); err != nil {
@@ -556,9 +522,7 @@ func TestConflictingSequenceQuarantinesAllOwners(t *testing.T) {
 			if reverse {
 				original, other = other, original
 			}
-			if err := s.Collect(ctx, "node", original); err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, s.Collect(ctx, "node", original))
 			if err := s.Collect(ctx, "node", other); !errors.Is(err, pool.ErrConflict) {
 				t.Fatal(err)
 			}
@@ -597,9 +561,7 @@ func TestUsageClockInversionAcrossMissingSequence(t *testing.T) {
 			if reverse {
 				events[0], events[1] = events[1], events[0]
 			}
-			if err := s.Collect(t.Context(), "node", events[:1]); err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, s.Collect(t.Context(), "node", events[:1]))
 			if err := s.Collect(t.Context(), "node", events[1:]); !errors.Is(err, pool.ErrConflict) {
 				t.Fatalf("undetected journal inversion: %v", err)
 			}
@@ -619,9 +581,7 @@ func TestUsageSameMillisecondFenceReplay(t *testing.T) {
 	e := events[0]
 	e.UnixMS = q.ToMS - 1
 	e.Kind, e.SessionID = usage.WorkloadStart, ""
-	if err := s.Collect(ctx, "node", []usage.Event{e}); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", []usage.Event{e}))
 	// A prior start and the later fence can have indistinguishable
 	// millisecond timestamps. Only the already committed start can count.
 	fence := time.UnixMilli(e.UnixMS).UTC().Add(900 * time.Microsecond)
@@ -641,9 +601,7 @@ func TestUsageSameMillisecondFenceReplay(t *testing.T) {
 	lateStop.Sequence, lateStop.AttemptID = 4, late.AttemptID
 	lateStop.MonotonicMS += 3
 	lateStop.UnixMS += 3
-	if err := s.Collect(ctx, "node", []usage.Event{late, stop, lateStop}); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", []usage.Event{late, stop, lateStop}))
 	q.ToMS += 5
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.RunningMS != 2 {
 		t.Fatal("wrong start eligibility on replay", r, err)
@@ -655,9 +613,7 @@ func TestUsageSameMillisecondFenceDisputedReplay(t *testing.T) {
 	ctx := t.Context()
 	primary := events[0]
 	primary.UnixMS = q.ToMS - 1
-	if err := s.Collect(ctx, "node", []usage.Event{primary}); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", []usage.Event{primary}))
 	initial, additional := primary, primary
 	initial.AttemptID, additional.AttemptID = "initial", "additional"
 	for _, e := range []usage.Event{initial, additional} {
@@ -684,9 +640,7 @@ func TestUsageSameMillisecondFenceDisputedReplay(t *testing.T) {
 func TestReportBudgetCountsDistinctFacts(t *testing.T) {
 	s, q, events := journal(t)
 	ctx := t.Context()
-	if err := s.Collect(ctx, "node", events[:1]); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", events[:1]))
 	losing := events[0]
 	losing.AttemptID = "other"
 	// This dispute contains both primary records, including a new stop,
@@ -728,30 +682,24 @@ func TestReportBudgetCountsDistinctFacts(t *testing.T) {
 func TestUsageGapFillsBeforeConcurrentNewerBatch(t *testing.T) {
 	s, _, events := journal(t)
 	ctx := t.Context()
-	if err := s.Collect(ctx, "node", events[1:]); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", events[1:]))
 	newer := events[1]
 	newer.Sequence, newer.Kind, newer.SessionID, newer.WorkloadID = 3, usage.AllocationStop, "", ""
 	newer.UnixMS++
 	newer.MonotonicMS++
 	// Hold the boot row so the gap fill has to queue before a newer batch.
 	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer tx.Rollback(ctx)
 	if _, err := tx.Exec(ctx, "SELECT FROM openshell_test.usage_sources WHERE worker='node' FOR UPDATE"); err != nil {
 		t.Fatal(err)
 	}
 	results := make(chan error, 2)
 	go func() { results <- s.Collect(ctx, "node", events[:1]) }()
-	waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
+	first := waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
 	go func() { results <- s.Collect(ctx, "node", []usage.Event{newer}) }()
-	waitQueueState(t, s, "SELECT count(*)>=2 FROM pg_stat_activity WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid))>0")
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatal(err)
-	}
+	waitingOn(t, ctx, s, first)
+	requireOK(t, tx.Commit(ctx))
 	for range 2 {
 		if err := <-results; err != nil {
 			t.Error(err)
@@ -760,5 +708,12 @@ func TestUsageGapFillsBeforeConcurrentNewerBatch(t *testing.T) {
 	var rows int
 	if err := s.db.QueryRow(ctx, "SELECT count(*) FROM openshell_test.usage_events WHERE worker='node'").Scan(&rows); err != nil || rows != 3 {
 		t.Fatal(rows, err)
+	}
+}
+
+func requireOK(t testing.TB, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
 	}
 }

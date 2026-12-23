@@ -353,6 +353,10 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			if renewal != nil {
 				return finishLease(*renewal)
 			}
+			// Take a fresh snapshot after a concurrent fence commits.
+			if _, err := tx.Exec(lease, "SELECT FROM openshell_test.control WHERE singleton FOR UPDATE"); err != nil {
+				return err
+			}
 			if err := readPlacement(lease); err != nil {
 				return err
 			}

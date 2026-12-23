@@ -2,8 +2,11 @@ package openshellworker
 
 import (
 	"context"
+	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -25,9 +28,7 @@ func TestDarwinQualificationRoutesOnly(t *testing.T) {
 	c := processClient(t)
 	c.config.Endpoint = "https://127.0.0.1:36547"
 	c.config.Binary = filepath.Join(c.config.ClientTLSDir, "local-fixture")
-	if err := os.WriteFile(c.config.Binary, []byte("#!/bin/sh\necho \"$4\"\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.WriteFile(c.config.Binary, []byte("#!/bin/sh\necho \"$4\"\n"), 0700))
 	if got, err := c.command(t.Context(), "workspace", "list"); err != nil || string(got) != c.config.Endpoint+"\n" {
 		t.Fatal("local qualification unavailable", err)
 	}
@@ -64,9 +65,7 @@ func signalSupervisor(t *testing.T, controller, pid int, sig unix.Signal) {
 	if err != nil || int(owner.Eproc.Ppid) != controller || owner.Eproc.Pgid != proc.Eproc.Pgid {
 		t.Fatal("expected our controller's private guard", err)
 	}
-	if err := unix.Kill(pid, sig); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, unix.Kill(pid, sig))
 	if sig == unix.SIGSTOP {
 		// If the test fails, allow our stopped supervisor to finish cleanup.
 		const stopped = 4 // SSTOP in Darwin sys/proc.h
@@ -119,11 +118,29 @@ func TestControllerCrashWhileSupervisorSuspended(t *testing.T) {
 	})
 }
 
-func TestControllerCrashDuringSuspendedSupervisorCancellation(t *testing.T) {
-	crashController(t, func(controller, pid int) {
+func TestCrashDuringCancellation(t *testing.T) {
+	if dir := os.Getenv(crashDirKey); dir != "" {
+		ctx, stop := signal.NotifyContext(t.Context(), unix.SIGUSR1)
+		defer stop()
+		cmd := isolatedCLI(ctx, filepath.Join(dir, "provider"), []string{"--gateway", "openshell", "--gateway-endpoint", "https://worker.invalid:17670", "workspace", "list"})
+		cmd.Env = []string{"XDG_CONFIG_HOME=" + dir}
+		cmd.Stdout = io.Discard
+		_ = supervise(ctx, cmd, func(int, syscall.Signal) error {
+			_ = os.WriteFile(filepath.Join(dir, "canceling"), nil, 0600)
+			select {}
+		})
+		return
+	}
+	crashDuring(t, "TestCrashDuringCancellation", func(controller, pid int, dir string) {
 		signalSupervisor(t, controller, pid, unix.SIGSTOP)
-		if err := unix.Kill(controller, unix.SIGUSR1); err != nil {
-			t.Fatal(err)
+		requireOK(t, unix.Kill(controller, unix.SIGUSR1))
+		for until := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+			if _, err := os.Stat(filepath.Join(dir, "canceling")); err == nil {
+				return
+			}
+			if time.Now().After(until) {
+				t.Fatal("cancellation did not start")
+			}
 		}
 	})
 }

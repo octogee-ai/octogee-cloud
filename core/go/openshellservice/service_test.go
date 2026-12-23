@@ -17,8 +17,12 @@ import (
 	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
 )
 
-// Claim a fresh schema on a disposable database. Never adopt or drop a
-// pre-existing schema. Core CI uses an unprivileged owner without CREATEDB.
+func (s *Service) mustCommand(t testing.TB, ctx context.Context, c pool.Command) {
+	t.Helper()
+	_, err := s.Command(ctx, c)
+	requireOK(t, err)
+}
+
 func (s *Service) mustExec(t testing.TB, ctx context.Context, sql string, args ...any) {
 	t.Helper()
 	if _, err := s.db.Exec(ctx, sql, args...); err != nil {
@@ -26,6 +30,8 @@ func (s *Service) mustExec(t testing.TB, ctx context.Context, sql string, args .
 	}
 }
 
+// Claim a fresh schema on a disposable database. Never adopt or drop a
+// pre-existing schema. Core CI uses an unprivileged owner without CREATEDB.
 func fixture(t testing.TB) *Service {
 	t.Helper()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
@@ -34,18 +40,14 @@ func fixture(t testing.TB) *Service {
 	}
 	ctx := context.Background()
 	db, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	t.Cleanup(db.Close)
 	// Hold fixture ownership through DROP, outside the four-connection
 	// pool whose capacity is part of the contract under test.
 	setup, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	owner, err := pgx.ConnectConfig(setup, db.Config().ConnConfig.Copy())
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	t.Cleanup(func() { owner.Close(ctx) })
 	if _, err = owner.Exec(setup, "SELECT pg_advisory_lock(1629, 1630)"); err != nil {
 		t.Fatal(err)
@@ -59,9 +61,7 @@ func fixture(t testing.TB) *Service {
 		}
 	})
 	s, err := New(ctx, db, testRoutes())
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	return s
 }
 
@@ -80,9 +80,7 @@ func configured(t testing.TB) *Service {
 	t.Helper()
 	s := fixture(t)
 	for _, cmd := range []pool.Command{{Op: "configure", Resources: slot}, {Op: "register", Resources: slot, Region: "test", WorkerID: "node", Realm: "realm"}} {
-		if _, err := s.Command(context.Background(), cmd); err != nil {
-			t.Fatal(err)
-		}
+		s.mustCommand(t, context.Background(), cmd)
 	}
 	return s
 }
@@ -111,9 +109,7 @@ func TestConcurrentReservationAndOfflineWorker(t *testing.T) {
 		t.Fatal("offline worker confirmed")
 	}
 	cmd := pool.Command{Op: "release", PlacementID: p.PlacementID, WorkerID: p.WorkerID, Realm: p.Realm, Epoch: p.Epoch}
-	if _, err := s.Command(ctx, cmd); err != nil {
-		t.Fatal(err)
-	}
+	s.mustCommand(t, ctx, cmd)
 	if err := s.Reconcile(ctx, p.PlacementID); err == nil {
 		t.Fatal("offline worker removed")
 	}
@@ -158,9 +154,7 @@ func TestRouteIdentitySurvivesRestart(t *testing.T) {
 func TestDrainKeepsQueueAndQuarantinesHistoricalLease(t *testing.T) {
 	s := configured(t)
 	ctx := t.Context()
-	if _, err := s.Command(ctx, request(1)); err != nil {
-		t.Fatal(err)
-	}
+	s.mustCommand(t, ctx, request(1))
 	ids, err := s.due(ctx, 2)
 	if err != nil || len(ids) != 1 {
 		t.Fatal(ids, err)
@@ -186,16 +180,10 @@ func removedPlacement(t *testing.T) (*Service, pool.Receipt, usage.Event) {
 	s := processService(t)
 	ctx := t.Context()
 	c := request(21)
-	if _, err := s.Command(ctx, c); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Reconcile(ctx, c.PlacementID); err != nil {
-		t.Fatal(err)
-	}
+	s.mustCommand(t, ctx, c)
+	requireOK(t, s.Reconcile(ctx, c.PlacementID))
 	r, err := s.Command(ctx, pool.Command{Op: "release", PlacementID: c.PlacementID, WorkerID: "node", Realm: "realm", Epoch: c.Epoch})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	p := r.Placement
 	if err = s.Reconcile(ctx, p.PlacementID); err != nil {
 		t.Fatal(err)
@@ -214,9 +202,7 @@ func awaitDBTime(t *testing.T, ctx context.Context, s *Service, target time.Time
 	t.Helper()
 	for {
 		var now time.Time
-		if err := s.db.QueryRow(ctx, "select clock_timestamp()").Scan(&now); err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, s.db.QueryRow(ctx, "select clock_timestamp()").Scan(&now))
 		if !now.Before(target) {
 			return now
 		}
@@ -227,9 +213,7 @@ func awaitDBTime(t *testing.T, ctx context.Context, s *Service, target time.Time
 func TestReceiptCannotInvalidateAcceptedHistory(t *testing.T) {
 	s, proof, e := removedPlacement(t)
 	ctx := t.Context()
-	if err := s.Collect(ctx, "node", []usage.Event{e}); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", []usage.Event{e}))
 	if _, err := s.Verify(ctx, proof); !errors.Is(err, pool.ErrConflict) {
 		t.Fatal("retroactive receipt accepted", err)
 	}
@@ -237,9 +221,7 @@ func TestReceiptCannotInvalidateAcceptedHistory(t *testing.T) {
 	if _, err := s.Verify(ctx, proof); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Collect(ctx, "node", []usage.Event{e}); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", []usage.Event{e}))
 }
 
 func TestRouteAuthorityUniqueAcrossSpellingsAndRestarts(t *testing.T) {
@@ -251,9 +233,7 @@ func TestRouteAuthorityUniqueAcrossSpellingsAndRestarts(t *testing.T) {
 	cfg := s.db.Config()
 	cfg.MaxConns = 5
 	db, err := pgxpool.NewWithConfig(t.Context(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer db.Close()
 	d := c
 	d.Realm, d.Endpoint = "other", "https://other.invalid:17670"
@@ -285,9 +265,7 @@ func TestReceiptCoversBothDisputedStops(t *testing.T) {
 			if reverse {
 				first, second = late, early
 			}
-			if err := s.Collect(ctx, "node", []usage.Event{first}); err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, s.Collect(ctx, "node", []usage.Event{first}))
 			if err := s.Collect(ctx, "node", []usage.Event{second}); !errors.Is(err, pool.ErrConflict) {
 				t.Fatal(err)
 			}
@@ -305,9 +283,7 @@ func TestReceiptCoversBothDisputedStops(t *testing.T) {
 func TestReceiptCoversSubsequentDisputesAfterRestart(t *testing.T) {
 	s, proof, stop := removedPlacement(t)
 	ctx := t.Context()
-	if err := s.Collect(ctx, "node", []usage.Event{stop}); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", []usage.Event{stop}))
 	var previous int64
 	for range 3 {
 		previous = stop.UnixMS
@@ -318,9 +294,7 @@ func TestReceiptCoversSubsequentDisputesAfterRestart(t *testing.T) {
 		}
 	}
 	restarted, err := New(ctx, s.db, testRoutes())
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	proof.VerifiedAt = time.UnixMilli(previous)
 	if _, err := restarted.Verify(ctx, proof); !errors.Is(err, pool.ErrConflict) {
 		t.Fatal("receipt excluded the final disputed stop", err)
@@ -338,18 +312,14 @@ func TestReceiptReadsCollectorCommitAfterLockWait(t *testing.T) {
 	cfg := s.db.Config()
 	cfg.ConnConfig.RuntimeParams["default_transaction_isolation"] = "repeatable read"
 	db, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer db.Close()
 	verifier := &Service{db: db}
 	seed := late
 	seed.UnixMS = proof.VerifiedAt.UnixMilli()
 	seed.MonotonicMS -= late.UnixMS - seed.UnixMS
 	seed.AttemptID = "seed"
-	if err := s.Collect(ctx, "node", []usage.Event{seed}); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", []usage.Event{seed}))
 	late.Sequence++
 	_, err = raceCollector(t, ctx, s, late, func() error {
 		_, err := verifier.Verify(ctx, proof)
@@ -365,14 +335,10 @@ func TestReceiptReadsCollectorCommitAfterLockWait(t *testing.T) {
 func raceCollector(t *testing.T, ctx context.Context, s *Service, e usage.Event, transition func() error) (time.Time, error) {
 	t.Helper()
 	block, err := s.db.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer block.Rollback(context.Background())
 	var pid int
-	if err := block.QueryRow(ctx, "SELECT pg_backend_pid() FROM openshell_test.usage_sources FOR UPDATE").Scan(&pid); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, block.QueryRow(ctx, "SELECT pg_backend_pid() FROM openshell_test.usage_sources FOR UPDATE").Scan(&pid))
 	collected := make(chan error, 1)
 	go func() { collected <- s.Collect(ctx, "node", []usage.Event{e}) }()
 	collector := waitingOn(t, ctx, s, pid)
@@ -380,25 +346,19 @@ func raceCollector(t *testing.T, ctx context.Context, s *Service, e usage.Event,
 	go func() { done <- transition() }()
 	waitingOn(t, ctx, s, collector)
 	var beforeCommit time.Time
-	if err := s.db.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&beforeCommit); err != nil {
-		t.Fatal(err)
-	}
-	if err := block.Commit(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-collected; err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.db.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&beforeCommit))
+	requireOK(t, block.Commit(ctx))
+	requireOK(t, <-collected)
 	return beforeCommit, <-done
 }
 
 func waitingOn(t *testing.T, ctx context.Context, s *Service, pid int) int {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	t.Helper()
 	for {
 		var waiter int
-		if err := s.db.QueryRow(ctx, `SELECT coalesce(max(pid),0) FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))`, pid).Scan(&waiter); err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, s.db.QueryRow(ctx, `SELECT coalesce(max(pid),0) FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))`, pid).Scan(&waiter))
 		if waiter != 0 {
 			return waiter
 		}
@@ -411,14 +371,10 @@ func TestStartupWhileReserving(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer tx.Rollback(context.Background())
 	var pid int
-	if err := tx.QueryRow(ctx, "SELECT pg_backend_pid() FROM openshell_test.control WHERE singleton FOR UPDATE").Scan(&pid); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, tx.QueryRow(ctx, "SELECT pg_backend_pid() FROM openshell_test.control WHERE singleton FOR UPDATE").Scan(&pid))
 	started := make(chan error, 1)
 	go func() {
 		_, err := New(ctx, s.db, testRoutes())
@@ -429,12 +385,8 @@ func TestStartupWhileReserving(t *testing.T) {
 	if _, err := transition(ctx, tx, request(1)); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-started; err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, tx.Commit(ctx))
+	requireOK(t, <-started)
 }
 
 func TestFenceWaitsForCollector(t *testing.T) {
@@ -445,14 +397,10 @@ func TestFenceWaitsForCollector(t *testing.T) {
 			defer cancel()
 			c := request(1)
 			r, err := s.Command(ctx, c)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			p := r.Placement
 			e := usage.Event{Version: 1, Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, WorkerID: p.WorkerID, BootID: "boot", Sequence: 1, PlacementID: p.PlacementID, Epoch: 1, AttemptID: "a", Kind: usage.AllocationStart, UnixMS: p.ReservedAt.UnixMilli(), MonotonicMS: 100}
-			if err := s.Collect(ctx, "node", []usage.Event{e}); err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, s.Collect(ctx, "node", []usage.Event{e}))
 			if op == "sweep" {
 				p.ExpiresAt = p.ReservedAt.Add(time.Millisecond)
 				s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id=$2", p, p.PlacementID)
@@ -463,9 +411,7 @@ func TestFenceWaitsForCollector(t *testing.T) {
 				_, err := s.Command(ctx, pool.Command{Op: op, WorkerID: "node", Realm: "realm", PlacementID: c.PlacementID, Epoch: 1})
 				return err
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			st, err := s.Inspect(ctx, c.PlacementID)
 			if err != nil || st.Placement.FencedAt.Before(beforeCommit) {
 				t.Fatalf("fence predates collection: %v, %v, %v", st.Placement.FencedAt, beforeCommit, err)
@@ -484,14 +430,10 @@ func shiftedClock(t *testing.T, s *Service, sample time.Time) *Service {
 	cfg := s.db.Config()
 	cfg.ConnConfig.RuntimeParams["search_path"] = "openshell_test, pg_catalog"
 	db, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	t.Cleanup(db.Close)
 	controller, err := New(ctx, db, testRoutes())
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	controller.routes["node"] = s.routes["node"]
 	return controller
 }
@@ -534,9 +476,7 @@ func TestGuardInsertCommitReplyLost(t *testing.T) {
 	if err != nil || token == "" {
 		t.Fatal("orphan blocked next creation", err)
 	}
-	if err := s.releaseWrite("p1", token); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.releaseWrite("p1", token))
 }
 
 func TestGuardCleanupRecoveredWithoutReleasingNewOwner(t *testing.T) {
@@ -557,15 +497,11 @@ func TestGuardCleanupRecoveredWithoutReleasingNewOwner(t *testing.T) {
 	if err != nil || replacement == "" || replacement == token {
 		t.Fatal("release was not retried", err)
 	}
-	if err := s.releaseWrite("p0", token); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.releaseWrite("p0", token))
 	if other, _, err := s.guardWrite(ctx, "p1"); err != nil || other != "" {
 		t.Fatal("stale release cleared new ownership", err)
 	}
-	if err := s.releaseWrite("p0", replacement); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.releaseWrite("p0", replacement))
 }
 
 func TestServerRejectsConfirmationWhenCommitArrivesAfterExpiry(t *testing.T) {
@@ -577,9 +513,7 @@ func TestServerRejectsConfirmationWhenCommitArrivesAfterExpiry(t *testing.T) {
 	// The server receives both commands together. Sleep after dispatch,
 	// before the deferred check, as if the client lost its COMMIT reply.
 	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer tx.Rollback(ctx)
 	if _, err := transition(ctx, tx, pool.Command{Op: "confirm", WorkerID: "node", Realm: "realm", Epoch: 1, PlacementID: "p0", WorkspaceID: "uid"}); err != nil {
 		t.Fatal(err)
@@ -601,9 +535,7 @@ func TestLeaseDeadlineFollowsConfirmationThroughCommit(t *testing.T) {
 	pause := &pauseCommit{armed: true}
 	cfg.ConnConfig.Tracer = pause
 	db, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer db.Close()
 	other := Service{db: db, provider: make(chan struct{}, 1), routes: map[string]route{"node": {"realm", &heldCleanup{}}}}
 	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{expiresAt}',to_jsonb(clock_timestamp()+interval '400 milliseconds')) WHERE id='p0'`); err != nil {
@@ -622,13 +554,9 @@ func TestRecheckRollbackWithdrawsOldProof(t *testing.T) {
 	s, proof, _ := removedPlacement(t)
 	ctx := t.Context()
 	st, err := s.Inspect(ctx, proof.PlacementID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	back := shiftedClock(t, s, st.Placement.FencedAt)
-	if err := back.Recheck(ctx, proof.PlacementID, 0); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, back.Recheck(ctx, proof.PlacementID, 0))
 	next, err := s.Inspect(ctx, proof.PlacementID)
 	if err != nil || next.RemovedAt == nil || next.RemovedAt.After(proof.VerifiedAt) {
 		t.Fatal("expected clock rollback during rescan", next, err)
@@ -673,15 +601,11 @@ func TestCommittedStartCannotBeBackdated(t *testing.T) {
 			s := configured(t)
 			ctx := t.Context()
 			r, err := s.Command(ctx, request(1))
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			p := r.Placement
 			at := awaitDBTime(t, ctx, s, time.UnixMilli(p.ReservedAt.UnixMilli()+2))
 			start := usage.Event{Version: 1, Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, WorkerID: p.WorkerID, BootID: "boot", Sequence: 1, PlacementID: p.PlacementID, Epoch: 1, AttemptID: "a", Kind: usage.AllocationStart, UnixMS: at.UnixMilli(), MonotonicMS: 100}
-			if err := s.Collect(ctx, p.WorkerID, []usage.Event{start}); err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, s.Collect(ctx, p.WorkerID, []usage.Event{start}))
 			if op == "drain" {
 				// Simulate the first startup over an earlier TEST journal.
 				s.mustExec(t, ctx, "DROP TABLE openshell_test.usage_clock")
@@ -712,22 +636,16 @@ func TestLeaseDeadlineIncludesControlWait(t *testing.T) {
 			defer cancel()
 			s.routes["node"] = route{"realm", &heldCleanup{}}
 			r, err := s.Command(ctx, request(1))
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			p := r.Placement
 			if op == "renew" {
-				if err := s.Reconcile(ctx, p.PlacementID); err != nil {
-					t.Fatal(err)
-				}
+				requireOK(t, s.Reconcile(ctx, p.PlacementID))
 			}
 			// The database clock stalls just short of expiry. Only the
 			// monotonic deadline can invalidate the pending transition.
 			back := shiftedClock(t, s, p.ExpiresAt.Add(-500*time.Millisecond))
 			tx, err := s.db.Begin(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			defer tx.Rollback(context.Background())
 			if _, err := tx.Exec(ctx, "SELECT 1 FROM openshell_test.control WHERE singleton FOR UPDATE"); err != nil {
 				t.Fatal(err)
@@ -748,18 +666,47 @@ func TestLeaseDeadlineIncludesControlWait(t *testing.T) {
 					t.Fatal("expected monotonic timeout", err)
 				}
 			case <-time.After(1500 * time.Millisecond):
-				if err := tx.Commit(ctx); err != nil {
-					t.Fatal(err)
-				}
+				requireOK(t, tx.Commit(ctx))
 				t.Fatalf("transition outlived the lease and returned %v", <-done)
 			}
-			if err := tx.Commit(ctx); err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, tx.Commit(ctx))
 			st, err := s.Inspect(ctx, p.PlacementID)
 			if err != nil || !st.Placement.ExpiresAt.Equal(p.ExpiresAt) || (op == "confirm" && st.Placement.Phase != "reserved") {
 				t.Fatal("late transition committed", st, err)
 			}
 		})
+	}
+}
+
+func TestCancellationRollsBackInPlace(t *testing.T) {
+	s := fixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	before := s.db.Stat().TotalConns()
+	err := s.lifecycleTx(ctx, func(*lifecycleTransaction) error { cancel(); return ctx.Err() })
+	if !errors.Is(err, context.Canceled) || s.db.Stat().IdleConns() != before || s.db.Ping(t.Context()) != nil {
+		t.Fatal(err, s.db.Stat())
+	}
+}
+
+func TestCheckWaitsForUncommittedFence(t *testing.T) {
+	s := processService(t)
+	c := confirmedLease(t, s)
+	ctx := t.Context()
+	tx, err := s.db.Begin(ctx)
+	requireOK(t, err)
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, "SELECT FROM openshell_test.control FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{phase}','"fenced"') WHERE id=$1`, c.PlacementID); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.Reconcile(ctx, c.PlacementID) }()
+	waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
+	requireOK(t, tx.Commit(ctx))
+	if err := <-done; !errors.Is(err, pool.ErrStale) {
+		t.Fatal(err)
 	}
 }

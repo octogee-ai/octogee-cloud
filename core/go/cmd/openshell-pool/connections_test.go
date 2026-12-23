@@ -43,19 +43,13 @@ func TestReportConnectionsLeaveRenewalCapacity(t *testing.T) {
 	certs := map[string]tls.Certificate{}
 	for i, role := range []string{"controller", "reporter", "reporter2", "controller2"} {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, err)
 		leaf := &x509.Certificate{SerialNumber: big.NewInt(int64(i + 1)), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
 		leaf.Subject.CommonName = role
 		der, err := x509.CreateCertificate(rand.Reader, leaf, leaf, &key.PublicKey, key)
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, err)
 		parsed, err := x509.ParseCertificate(der)
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, err)
 		roots.AddCert(parsed)
 		certs[role] = tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 		p := service.Principal{Role: strings.TrimSuffix(role, "2"), SHA256: fmt.Sprintf("%x", sha256.Sum256(der))}
@@ -65,13 +59,9 @@ func TestReportConnectionsLeaveRenewalCapacity(t *testing.T) {
 		cfg.Clients = append(cfg.Clients, p)
 	}
 	h, err := service.NewHandler(admissionBackend{}, cfg.Clients)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	server, err := cfg.server(roots, h)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	s := httptest.NewUnstartedServer(server.Handler)
 	s.TLS = server.TLSConfig
 	s.Config.ConnState = server.ConnState
@@ -106,9 +96,7 @@ func TestReportConnectionsLeaveRenewalCapacity(t *testing.T) {
 		return nil
 	}
 	for range maxPerReporter {
-		if err := request("reporter"); err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, request("reporter"))
 	}
 	if err := request("reporter"); err == nil {
 		t.Fatal("excess persistent reporting connection admitted")
@@ -122,9 +110,7 @@ func TestReportConnectionsLeaveRenewalCapacity(t *testing.T) {
 	idle.Certificates = []tls.Certificate{certs["reporter"]}
 	for range maxSockets {
 		c, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", s.Listener.Addr().String(), idle)
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, err)
 		c.SetReadDeadline(time.Now().Add(2 * time.Second))
 		_, err = c.Read(make([]byte, 1))
 		c.Close()
@@ -162,9 +148,7 @@ func TestRotationSharesRoleBudgetAndReleasesOnClose(t *testing.T) {
 	for _, pin := range []string{first, second} {
 		for range maxPerReporter {
 			previous = open()
-			if err := l.admit(previous, pin, time.Now().Add(time.Hour)); err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, l.admit(previous, pin, time.Now().Add(time.Hour)))
 		}
 	}
 	next := open()
@@ -213,16 +197,12 @@ func TestWorkerRotationPreservesOtherWorkers(t *testing.T) {
 		return l.admit(c, key, time.Now().Add(time.Hour))
 	}
 	for i := range maxPerPin {
-		if err := admit(keys[i%2]); err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, admit(keys[i%2]))
 	}
 	if admit(keys[1]) == nil {
 		t.Fatal("worker evaded cap during rotation")
 	}
-	if err := admit(keys[2]); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, admit(keys[2]))
 }
 
 func TestIdentityBudgetStartsAfterHandshakeAndExpires(t *testing.T) {
@@ -249,9 +229,7 @@ func TestIdentityBudgetStartsAfterHandshakeAndExpires(t *testing.T) {
 		if first == nil {
 			first, reader = conn, peer
 		}
-		if err := l.authenticate(conn, state); err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, l.authenticate(conn, state))
 	}
 	if err := l.admit(c, replacement, time.Now().Add(time.Hour)); err == nil {
 		t.Fatal("exceeded verifier budget")
@@ -267,5 +245,12 @@ func TestIdentityBudgetStartsAfterHandshakeAndExpires(t *testing.T) {
 	c, _ = open()
 	if err := l.admit(c, replacement, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal("replacement blocked after expiry", err)
+	}
+}
+
+func requireOK(t testing.TB, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
 	}
 }

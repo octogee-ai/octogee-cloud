@@ -37,11 +37,15 @@ type API interface {
 }
 
 type handler struct {
-	api                                                                    API
-	parse, writing                                                         map[Principal]chan struct{}
-	decodeReport, decodeCollect, decodeInspect, decodeVerify               chan struct{}
-	clients                                                                map[[32]byte]Principal
-	decodeCommand, controller, renewal, cleanup, provider, report, collect chan struct{}
+	api            API
+	clients        map[[32]byte]Principal
+	parse, writing map[Principal]chan struct{}
+
+	decodeReport, decodeCollect, decodeInspect, decodeVerify chan struct{}
+	decodeRead, decodeProvider, decodeCommand                chan struct{}
+
+	controller, renewal, provider, cleanup chan struct{}
+	verification, report, collect          chan struct{}
 }
 
 // ValidatePrincipals checks operator-provided roles and pins before starting
@@ -102,15 +106,18 @@ func NewHandler(api API, clients []Principal) (http.Handler, error) {
 	// event collection and memory-intensive reporting.
 	return &handler{
 		api: api, clients: indexed, parse: parse, writing: writing, decodeReport: make(chan struct{}, 4), decodeCollect: make(chan struct{}, 4),
-		decodeCommand: make(chan struct{}, 4),
-		decodeInspect: make(chan struct{}, 2),
-		decodeVerify:  make(chan struct{}, 2),
-		controller:    make(chan struct{}, 3),
-		renewal:       make(chan struct{}, 4),
-		cleanup:       make(chan struct{}, 2),
-		provider:      make(chan struct{}, 4),
-		collect:       make(chan struct{}, 2),
-		report:        make(chan struct{}, 1),
+		decodeCommand:  make(chan struct{}, 4),
+		decodeInspect:  make(chan struct{}, 2),
+		decodeVerify:   make(chan struct{}, 2),
+		decodeRead:     make(chan struct{}, 3),
+		decodeProvider: make(chan struct{}, 4),
+		verification:   make(chan struct{}, 2),
+		controller:     make(chan struct{}, 3),
+		renewal:        make(chan struct{}, 4),
+		cleanup:        make(chan struct{}, 2),
+		provider:       make(chan struct{}, 4),
+		collect:        make(chan struct{}, 2),
+		report:         make(chan struct{}, 1),
 	}, nil
 }
 
@@ -143,6 +150,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	controller := http.NewResponseController(w)
 	deadline, _ := ctx.Deadline()
+	// A backend may run to its deadline. Reserve a bounded second to
+	// send its result, including a timeout response, before starting it.
+	if controller.SetWriteDeadline(deadline.Add(time.Second)) != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	if controller.SetReadDeadline(readUntil) != nil {
 		w.Header().Set("Connection", "close")
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -176,8 +189,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "/v1/command":
 			lane = h.decodeCommand
 		case "/v1/inspect":
+			lane, operation = h.decodeRead, h.controller
 		case "/v1/reconcile", "/v1/recheck":
-			lane = h.provider
+			lane, operation = h.decodeProvider, h.provider
 		default:
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -189,7 +203,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		lane, operation = h.decodeInspect, h.cleanup
 		if r.URL.Path == "/v1/verify" {
-			lane = h.decodeVerify
+			lane, operation = h.decodeVerify, h.verification
 		}
 	case "worker":
 		if r.URL.Path != "/v1/collect" {
@@ -360,12 +374,6 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
-	}
-	// A backend may run to its deadline. Reserve a bounded second to
-	// send its result, including a timeout response, before starting it.
-	if controller.SetWriteDeadline(deadline.Add(time.Second)) != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
 	}
 	// Bound the number of buffered report responses across pin rotation.
 	if writers := h.writing[p]; writers != nil {

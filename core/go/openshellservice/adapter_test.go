@@ -30,14 +30,10 @@ func processServiceAt(t testing.TB, dir string) *Service {
 	}
 	s := configured(t)
 	path, err := filepath.Abs("../openshellworker/testdata/fixture.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	client, err := worker.New(worker.Config{Realm: "realm", Binary: path, Gateway: "openshell", Endpoint: "https://worker.invalid:17670",
 		ClientTLSDir: dir, AdminSubject: "admin", AdminRole: "admin", IdentityProvider: "mtls", SentinelName: "inventory-sentinel", SentinelID: "marker"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	s.routes["node"] = route{"realm", client}
 	return s
 }
@@ -134,20 +130,14 @@ func TestReplacementAfterCreateIsNeverAdoptedOrRemoved(t *testing.T) {
 	s := processServiceAt(t, dir)
 	ctx := t.Context()
 	c := request(29)
-	if _, err := s.Command(ctx, c); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "replace-on-create"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
+	s.mustCommand(t, ctx, c)
+	requireOK(t, os.WriteFile(filepath.Join(dir, "replace-on-create"), nil, 0600))
 	for range 2 {
 		if err := s.Reconcile(ctx, c.PlacementID); err == nil {
 			t.Fatal("adopted replacement")
 		}
 	}
-	if _, err := s.Command(ctx, pool.Command{Op: "release", PlacementID: c.PlacementID, Epoch: 1, Realm: "realm", WorkerID: "node"}); err != nil {
-		t.Fatal(err)
-	}
+	s.mustCommand(t, ctx, pool.Command{Op: "release", PlacementID: c.PlacementID, Epoch: 1, Realm: "realm", WorkerID: "node"})
 	if err := s.Reconcile(ctx, c.PlacementID); err == nil {
 		t.Fatal("removed replacement")
 	}
@@ -165,9 +155,7 @@ func TestLateCLIConfirmation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	r, err := s.Command(ctx, c)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	p := r.Placement
 	var fenced bool
 	s.routes["node"] = route{"realm", delayedConfirmation{
@@ -200,9 +188,7 @@ func TestLateProviderMaterialization(t *testing.T) {
 	ctx := t.Context()
 	c := request(14)
 	r, err := s.Command(ctx, c)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	p := r.Placement
 	if _, err = s.Command(ctx, pool.Command{Op: "release", PlacementID: p.PlacementID, WorkerID: p.WorkerID, Realm: p.Realm, Epoch: p.Epoch}); err != nil {
 		t.Fatal(err)
@@ -254,12 +240,8 @@ func TestLateProviderMaterialization(t *testing.T) {
 func confirmedLease(t *testing.T, s *Service) pool.Command {
 	t.Helper()
 	c := request(15)
-	if _, err := s.Command(t.Context(), c); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Reconcile(t.Context(), c.PlacementID); err != nil {
-		t.Fatal(err)
-	}
+	s.mustCommand(t, t.Context(), c)
+	requireOK(t, s.Reconcile(t.Context(), c.PlacementID))
 	status, err := s.Inspect(t.Context(), c.PlacementID)
 	if err != nil || status.Placement.Phase != "active" {
 		t.Fatal(status, err)
@@ -375,9 +357,7 @@ func TestBlockedCreateStopsAtReservationExpiry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	c := request(32)
-	if _, err := s.Command(ctx, c); err != nil {
-		t.Fatal(err)
-	}
+	s.mustCommand(t, ctx, c)
 	provider := &blockedCreate{backend: s.routes["node"].client}
 	s.routes["node"] = route{"realm", provider}
 	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements

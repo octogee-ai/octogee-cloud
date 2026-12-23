@@ -278,7 +278,11 @@ func (s *Service) lifecycleTx(ctx context.Context, fn func(*lifecycleTransaction
 	if err != nil {
 		return err
 	}
-	defer raw.Rollback(ctx)
+	defer func() {
+		rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		_ = raw.Rollback(rollback)
+	}()
 	tx := &lifecycleTransaction{raw, ctx}
 	err = fn(tx)
 	var rejection error
