@@ -27,6 +27,7 @@ mock_data "google_compute_instance" {
     current_status = "RUNNING"
     attached_disk  = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_WRITE" }]
     metadata = {
+      octogee-maintenance       = "false"
       octogee-offline           = "456789012345:654321"
       octogee-worker-id         = "alpha"
       octogee-boot-image-id     = "1234567890123456789"

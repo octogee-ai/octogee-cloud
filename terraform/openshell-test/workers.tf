@@ -458,10 +458,13 @@ data "google_compute_instance" "started" {
   lifecycle {
     postcondition {
       condition = try(self.instance_id == terraform_data.vm_identity[each.key].input && self.current_status == "RUNNING" &&
+        self.metadata["octogee-maintenance"] == "false" &&
+        self.metadata["octogee-state-disk-id"] == each.value.state_disk_id &&
+        self.metadata["octogee-offline"] == "${self.instance_id}:${each.value.state_disk_id}" &&
         length(self.tags) == 0 && endswith(one(self.boot_disk).source, "/disks/${local.selected_boot[each.key]}") &&
         one(self.attached_disk).mode == "READ_WRITE" && one(self.attached_disk).device_name == "openshell-state" &&
       endswith(one(self.attached_disk).source, "/disks/openshell-test-${each.key}-state"), false)
-      error_message = "Verify the running instance and device mapping before restoring access."
+      error_message = "Verify maintenance is cleared and the running instance, offline binding and writable device agree before restoring access."
     }
   }
 }

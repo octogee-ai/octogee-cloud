@@ -348,5 +348,5 @@ override_data {
 
 override_data {
   target = data.google_compute_instance.started["beta"]
-  values = { tags = [], boot_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-boot" }], current_status = "RUNNING", instance_id = "456789012346", metadata = { octogee-offline = "456789012346:654323", octogee-state-disk-id = "654323" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+  values = { tags = [], boot_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-boot" }], current_status = "RUNNING", instance_id = "456789012346", metadata = { octogee-maintenance = "false", octogee-offline = "456789012346:654323", octogee-state-disk-id = "654323" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
 }
