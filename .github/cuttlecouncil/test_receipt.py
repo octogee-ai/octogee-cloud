@@ -23,6 +23,8 @@ class GitHub:
 
     def __call__(self, path, method="GET", data=None):
         if method == "GET":
+            if path.startswith("actions/workflows/"):
+                return [{"workflow_runs": []}]
             if path.startswith("pulls?"):
                 return [self.pulls]
             if path.startswith("pulls/") and "/reviews?" in path:
@@ -172,7 +174,7 @@ class Receipts(unittest.TestCase):
         reconcile(api)
         api.pulls = []
         reconcile(api, "Recheck " + HEAD)
-        self.assertEqual(api.checks[0]["conclusion"], "failure")
+        self.assertEqual(api.checks[0]["conclusion"], "cancelled")
         api.pulls = [dict(PR, number=8)]
         api.reviews[8] = [[]]
         reconcile(api)
@@ -199,4 +201,45 @@ class Receipts(unittest.TestCase):
         api.pulls = [dict(PR, user={"id": 99})]
         api.reviews.clear()
         reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "failure")
+
+    def test_close_pending_then_reopen_and_recover_a_missed_departure(self):
+        api = GitHub()
+        reconcile(api)
+        api.pulls = []
+        reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["status"], "completed")
+        self.assertIn(api.checks[0]["conclusion"], ["failure", "cancelled"])
+        api.pulls = [PR]
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "success")
+        api.pulls = []
+
+        def history(path, *args):
+            if path.startswith("actions/workflows/"):
+                return [
+                    {
+                        "workflow_runs": [
+                            {"display_title": "Recheck " + HEAD + " " + HEAD}
+                        ]
+                    }
+                ]
+            return api(path, *args)
+
+        reconcile(history)
+        self.assertIn(api.checks[0]["conclusion"], ["failure", "cancelled"])
+
+    def test_known_success_is_blocked_during_a_membership_outage(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api)
+
+        def outage(path, *args):
+            if path.startswith("pulls?"):
+                raise OSError("unavailable")
+            return api(path, *args)
+
+        with self.assertRaises(OSError):
+            reconcile(outage, "Recheck " + HEAD)
         self.assertEqual(api.checks[0]["conclusion"], "failure")
