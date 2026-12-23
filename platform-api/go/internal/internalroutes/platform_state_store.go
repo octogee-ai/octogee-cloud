@@ -70,6 +70,7 @@ type PlatformStateAPIStore interface {
 	ListWorkspaceProjects(ctx context.Context, workspaceSlug string) ([]platformstate.WorkspaceProject, error)
 	ListAllProjectsByOwner(ctx context.Context, ownerUID string) ([]platformstate.WorkspaceProject, error)
 	PutWorkspaceProject(ctx context.Context, project map[string]any) error
+	OwnAgentNames(ctx context.Context, uid, slug string, names []string) ([]string, error)
 	PatchWorkspaceProject(ctx context.Context, workspaceSlug, projectSlug string, patch map[string]any, revision string) error
 	DeleteWorkspaceProject(ctx context.Context, workspaceSlug, projectSlug string) error
 	PutProjectMember(ctx context.Context, member map[string]any) error

@@ -238,6 +238,8 @@ func (d PlatformStateAPIDeps) syncAgent(w http.ResponseWriter, r *http.Request, 
 	return true
 }
 
+const projectAgentToken = "Octogee project agent"
+
 var errProjectAgent = errors.New("project agent not available")
 
 func (d PlatformStateAPIDeps) failAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject, agent map[string]any) {
@@ -322,7 +324,18 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, uid, slug, p
 	if existing != nil && existing.MattermostUserID != nil && *existing.MattermostUserID == id && existing.PersonalToken != "" {
 		return nil
 	}
-	issued, err := d.ChatHost.IssueToken(ctx, id, "Octogee project agent")
+	own, err := d.Store.OwnAgentNames(ctx, uid, slug, []string{name})
+	if err != nil {
+		return err
+	}
+	// Without a stored token, every issued one is left from a failed setup,
+	// unless another workspace could use this chat account.
+	if len(own) > 0 {
+		if _, err := d.ChatHost.RevokeTokens(ctx, id, projectAgentToken); err != nil {
+			return errProjectAgent
+		}
+	}
+	issued, err := d.ChatHost.IssueToken(ctx, id, projectAgentToken)
 	if err != nil {
 		return errProjectAgent
 	}
@@ -352,13 +365,7 @@ func (d PlatformStateAPIDeps) removeClosedOwnersBot(ctx context.Context, uid, sl
 	if owner != nil && (owner.AccountLifecycle == nil || owner.AccountLifecycle.Status != "deletion_scheduled" && owner.AccountLifecycle.Status != "erasing") {
 		return nil
 	}
-	store, ok := d.Store.(interface {
-		OwnAgentNames(ctx context.Context, uid, slug string, names []string) ([]string, error)
-	})
-	if !ok {
-		return errProjectAgent
-	}
-	own, err := store.OwnAgentNames(ctx, uid, slug, []string{name})
+	own, err := d.Store.OwnAgentNames(ctx, uid, slug, []string{name})
 	if err != nil || len(own) == 0 {
 		return err
 	}

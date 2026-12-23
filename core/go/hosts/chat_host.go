@@ -68,9 +68,6 @@ type ChannelEraseSpec struct {
 	OwnerUserID string
 	ChannelIDs  []string
 	UserIDs     []string
-	// Bots names bot accounts whose ids were never stored. The caller has
-	// checked that nobody else can own these names.
-	Bots []string
 }
 
 // ProjectAgentUsername names the chat account of a project's agent.
@@ -535,8 +532,8 @@ func (c *MattermostChatHost) IssueToken(ctx context.Context, userID, description
 	var issued ChatToken
 	issued.ID, _ = res["id"].(string)
 	issued.Token, _ = res["token"].(string)
-	if issued.Token == "" {
-		return ChatToken{}, fmt.Errorf("mm token answer has no token")
+	if issued.ID == "" || issued.Token == "" {
+		return ChatToken{}, fmt.Errorf("mm token answer has no id or no token")
 	}
 	return issued, nil
 }
@@ -678,28 +675,14 @@ func (c *MattermostChatHost) Erase(ctx context.Context, spec ChannelEraseSpec) e
 			return err
 		}
 	}
-	remove := func(uid string) error {
-		return c.tolerantDelete(ctx, "/users/"+url.PathEscape(uid)+"?permanent=true", "user "+uid)
-	}
+	var failures []error
 	for _, uid := range spec.UserIDs {
-		if err := remove(uid); err != nil {
-			return err
-		}
-	}
-	var botErr error
-	for _, name := range spec.Bots {
-		id, err := c.BotID(ctx, name)
-		if err == nil && id != "" {
-			err = remove(id)
-		}
-		botErr = errors.Join(botErr, err)
+		failures = append(failures, c.tolerantDelete(ctx, "/users/"+url.PathEscape(uid)+"?permanent=true", "user "+uid))
 	}
 	if spec.TeamID != "" {
-		if err := c.tolerantDelete(ctx, "/teams/"+url.PathEscape(spec.TeamID)+"?permanent=true", "team "+spec.TeamID); err != nil {
-			return err
-		}
+		failures = append(failures, c.tolerantDelete(ctx, "/teams/"+url.PathEscape(spec.TeamID)+"?permanent=true", "team "+spec.TeamID))
 	}
-	return botErr
+	return errors.Join(failures...)
 }
 
 func (c *MattermostChatHost) ListTeamIDs(ctx context.Context) ([]string, error) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -35,19 +36,27 @@ type userCleanup struct {
 	Artifacts  []string `json:"chatArtifactIds"`
 }
 
-// projectBots names the chat accounts of the workspace's project agents. A
-// setup that a closing overtook leaves one without a stored credential. The
-// names in doubt could belong to another workspace and must not be deleted.
-func (d *deploymentReconciler) projectBots(ctx context.Context, c userCleanup) (own, doubt []string, err error) {
-	names := make([]string, 0, len(c.Projects))
+// projectBots finds the chat accounts of the workspace's project agents whose
+// ids were not captured. A setup that a closing overtook leaves one. The
+// accounts in doubt, by name, could belong to another workspace and must not be
+// deleted. An error leaves the accounts found so far usable.
+func (d *deploymentReconciler) projectBots(ctx context.Context, chat *hosts.MattermostChatHost, c userCleanup) (own []string, doubt map[string]string, err error) {
+	doubt = map[string]string{}
+	var failures []error
 	for _, project := range c.Projects {
-		names = append(names, hosts.ProjectAgentUsername(c.Slug, project))
+		name := hosts.ProjectAgentUsername(c.Slug, project)
+		id, err := chat.BotID(ctx, name)
+		failures = append(failures, err)
+		if id != "" && !slices.Contains(c.Agents, id) {
+			doubt[name] = id
+		}
 	}
-	own, err = d.store.OwnAgentNames(ctx, c.UID, c.Slug, names)
-	if err != nil {
-		return nil, nil, err
+	names, err := d.store.OwnAgentNames(ctx, c.UID, c.Slug, slices.Sorted(maps.Keys(doubt)))
+	for _, name := range names {
+		own = append(own, doubt[name])
+		delete(doubt, name)
 	}
-	return own, slices.DeleteFunc(names, func(name string) bool { return slices.Contains(own, name) }), nil
+	return own, doubt, errors.Join(append(failures, err)...)
 }
 
 func platformCredentialNames(uid, slug string) []string {

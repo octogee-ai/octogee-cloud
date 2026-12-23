@@ -219,7 +219,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 	// project-coaches role remains. A missing repository is an idempotent 404.
 	coachesRemain := true
 	// A closing overtook the setup of this agent, so no credential is stored.
-	halfAgentRemains, halfAgentErasable := true, false
+	halfAgentRemains, halfAgentErasable, lookupFails := true, false, false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -232,7 +232,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
-			case "/api/v1/repos/alice/workspace", "/api/v1/repos/alice/system_config", "/api/v1/repos/alice/custom", "/api/v1/repos/alice/half", "/api/v1/repos/alice/taken", "/api/v1/repos/alice/b-proj-c", "/api/v1/repos/alice/unused":
+			case "/api/v1/repos/alice/workspace", "/api/v1/repos/alice/system_config", "/api/v1/repos/alice/custom", "/api/v1/repos/alice/half", "/api/v1/repos/alice/taken", "/api/v1/repos/alice/b-proj-c", "/api/v1/repos/alice/unused", "/api/v1/repos/alice/late":
 			default:
 				t.Errorf("unexpected repository deletion: %s", r.URL.Path)
 			}
@@ -265,9 +265,19 @@ func TestPostgresExternalCleanup(t *testing.T) {
 				return
 			}
 		case "GET /api/v4/users/username/alice-proj-sample-coach":
+			if lookupFails {
+				w.WriteHeader(503)
+				return
+			}
 			fmt.Fprint(w, `{"id":"person","is_bot":false}`)
 			return
 		case "GET /api/v4/users/username/alice-proj-taken-coach", "GET /api/v4/users/username/alice-proj-b-proj-c-coach":
+			fmt.Fprint(w, `{"id":"neighbor-agent","is_bot":true}`)
+			return
+		case "GET /api/v4/users/username/alice-proj-late-coach":
+			if _, err := pool.Exec(ctx, "INSERT INTO "+schema+".users(uid, slug) VALUES ('u6', 'alice-proj-late') ON CONFLICT DO NOTHING"); err != nil {
+				t.Error(err)
+			}
 			fmt.Fprint(w, `{"id":"neighbor-agent","is_bot":true}`)
 			return
 		case "DELETE /api/v4/users/neighbor-agent":
@@ -320,7 +330,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
  VALUES ('d1',1,'u1','alice','suspending','operator',1,2,'erase','suspend','shared-old'),
  ('d2',1,'u2',null,'suspending','operator',1,2,'erase2','suspend2',null);
  INSERT INTO $schema.workspaces(slug,id,owner_uid,channel_host_team_id) VALUES ('alice','ws','u1','team');
- INSERT INTO $schema.workspace_projects(workspace_slug,project_slug,owner_uid,git_repo) VALUES ('alice','sample','u1','custom'),('alice','half','u1',null),('alice','taken','u1',null),('alice','b-proj-c','u1',null),('alice','unused','u1',null);
+ INSERT INTO $schema.workspace_projects(workspace_slug,project_slug,owner_uid,git_repo) VALUES ('alice','sample','u1','custom'),('alice','half','u1',null),('alice','taken','u1',null),('alice','b-proj-c','u1',null),('alice','unused','u1',null),('alice','late','u1',null);
  INSERT INTO $schema.workspace_channels(workspace_slug,channel_id,kind,channel_host_channel_id) VALUES ('alice','admin','O','admin-channel');
  INSERT INTO $schema.user_agent_identities(uid) VALUES ('u1');
  INSERT INTO $schema.channel_identities(channel_provider,channel_installation,external_user_id,owner_kind,owner_id)
@@ -363,15 +373,19 @@ func TestPostgresExternalCleanup(t *testing.T) {
 		t.Fatal("remaining agent without a credential accepted")
 	}
 	mu.Lock()
-	halfAgentErasable = true
+	halfAgentErasable, lookupFails = true, true
 	mu.Unlock()
-	check(d.revokeUserCredentials(ctx, job))
-	check(d.revokeUserCredentials(ctx, job))
+	if err := d.revokeUserCredentials(ctx, job); err == nil {
+		t.Fatal("a failed lookup was not reported")
+	}
 	mu.Lock()
 	if halfAgentRemains {
-		t.Fatal("the agent without a credential remains")
+		t.Fatal("a failed lookup kept the agent without a credential")
 	}
+	lookupFails = false
 	mu.Unlock()
+	check(d.revokeUserCredentials(ctx, job))
+	check(d.revokeUserCredentials(ctx, job))
 	var names []string
 	check(pool.QueryRow(ctx, d.cleanupSQL(`SELECT ARRAY(SELECT name FROM $schema.runtime_secrets)`)).Scan(&names))
 	if !slices.Equal(names, []string{"byosub-u2-google"}) {
@@ -445,7 +459,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 	mu.Unlock()
 	inDoubt(0)
 	check(d.verifyUserExternal(ctx, job))
-	inDoubt(2)
+	inDoubt(3)
 	t.Run("unclaimed signup through worker", func(t *testing.T) {
 		now := time.Now().Add(-time.Minute)
 		d.now = func() time.Time { return now }

@@ -14,6 +14,7 @@ func TestPostgresOwnAgentNames(t *testing.T) {
 	for _, statement := range []string{
 		"INSERT INTO " + db.Schema() + ".users(uid, slug) VALUES ('a', 'alice'), ('b', 'alice-proj-taken'), ('c', NULL), ('d', 'dora')",
 		"INSERT INTO " + db.Schema() + ".workspaces(slug, id, owner_uid) VALUES ('alice', 'wa', 'a'), ('alice-proj-b', 'wc', 'c'), ('erin', 'we', 'c')",
+		"INSERT INTO " + db.Schema() + ".workspace_projects(workspace_slug, project_slug, owner_uid) VALUES ('alice', 'app', 'a'), ('alice', 'given', 'c')",
 	} {
 		if _, err := db.Pool().Exec(ctx, statement); err != nil {
 			t.Fatal(err)
@@ -27,6 +28,7 @@ func TestPostgresOwnAgentNames(t *testing.T) {
 		{"a", "alice", []string{"alice-proj-taken-coach", "alice-proj-app-coach"}, []string{"alice-proj-app-coach"}},
 		{"a", "alice", []string{"alice-proj-b-proj-c-coach"}, []string{}},
 		{"a", "alice", []string{"alice-coach", "bob-proj-app-coach"}, []string{}},
+		{"a", "alice", []string{"alice-proj-given-coach", "alice-proj-app-coach"}, []string{"alice-proj-app-coach"}},
 		{"c", "alice-proj-b", []string{"alice-proj-b-proj-c-coach"}, []string{}},
 		{"d", "carol-proj-b", []string{"carol-proj-b-proj-c-coach"}, []string{}},
 		{"a", "alice", nil, []string{}},

@@ -186,6 +186,10 @@ func (m *mockPlatformStore) ListWorkspaceProjects(_ context.Context, _ string) (
 func (m *mockPlatformStore) ListAllProjectsByOwner(_ context.Context, _ string) ([]platformstate.WorkspaceProject, error) {
 	return nil, nil
 }
+func (m *mockPlatformStore) OwnAgentNames(_ context.Context, _, _ string, names []string) ([]string, error) {
+	return names, nil
+}
+
 func (m *mockPlatformStore) PutWorkspaceProject(_ context.Context, proj map[string]any) error {
 	ws, _ := proj["workspaceSlug"].(string)
 	ps, _ := proj["projectSlug"].(string)

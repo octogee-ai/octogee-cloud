@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -312,6 +313,97 @@ func TestPostgresArchiveAndRestoreThatAMoveOvertakesFinishWhenRepeated(t *testin
 	}
 }
 
+func mustSucceed(t *testing.T) func(error) {
+	return func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// chatProjectStore has a project whose agent can be set up in a chat channel.
+func chatProjectStore(t *testing.T) *platformstate.Store {
+	t.Helper()
+	ctx, db, must := t.Context(), removalStore(t), mustSucceed(t)
+	ws, err := db.Workspaces.Get(ctx, "alice")
+	must(err)
+	must(db.Workspaces.Patch(ctx, "alice", map[string]any{"mattermostTeamId": "team"}, ws.Revision))
+	pid := "app"
+	must(db.Workspaces.PutChannel(ctx, platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice", ProjectSlug: &pid}, map[string]any{"channelId": "general", "kind": "general", "mattermostChannelId": "channel", "createdAt": 1}))
+	return db
+}
+
+func TestPostgresNextAgentSetupRevokesALeftToken(t *testing.T) {
+	const bot = "abcdefghijklmnopqrstuvwxyz"
+	for _, tc := range []struct {
+		name, answer, neighbor string
+		left                   bool
+	}{
+		{"revocation fails", `{"id":"token-%d","token":"value-%d"}`, "alice-b", false},
+		{"token has no id", `{"token":"value-%[2]d"}`, "alice-b", false},
+		{"a neighbor could use the account", `{"id":"token-%d","token":"value-%d"}`, "alice-proj-app", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, db, must := t.Context(), chatProjectStore(t), mustSucceed(t)
+			_, err := db.Pool().Exec(ctx, "INSERT INTO "+db.Schema()+".users(uid, slug) VALUES ('neighbor', $1)", tc.neighbor)
+			must(err)
+			live, issued := map[string]string{"token-other": "Another integration"}, 0
+			broken := true
+			chat := hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: "https://chat.test", HTTPClient: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				var body map[string]string
+				if r.Body != nil {
+					_ = json.NewDecoder(r.Body).Decode(&body)
+				}
+				switch r.Method + " " + r.URL.Path {
+				case "GET /api/v4/users/" + bot + "/tokens":
+					list := []map[string]string{}
+					for id, description := range live {
+						list = append(list, map[string]string{"id": id, "description": description})
+					}
+					raw, err := json.Marshal(list)
+					must(err)
+					return projectResponse(200, string(raw)), nil
+				case "POST /api/v4/users/" + bot + "/tokens":
+					issued++
+					live[fmt.Sprintf("token-%d", issued)] = body["description"]
+					if broken {
+						must(db.Users.Patch(ctx, "u1", map[string]any{"accountLifecycle": map[string]any{"status": "suspended"}}, nil))
+						return projectResponse(200, fmt.Sprintf(tc.answer, issued, issued)), nil
+					}
+					return projectResponse(200, fmt.Sprintf(`{"id":"token-%d","token":"value-%d"}`, issued, issued)), nil
+				case "POST /api/v4/users/tokens/revoke":
+					if broken {
+						return projectResponse(500, `{}`), nil
+					}
+					delete(live, body["token_id"])
+				}
+				return projectResponse(200, `{"user_id":"`+bot+`"}`), nil
+			})}})
+			h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, ChatHost: chat})
+			setup := func() int {
+				return productCall(h, "POST", "/workspaces/alice/projects/app/agent/sync", `{"actorUid":"u1","provision":true}`).Code
+			}
+			if code := setup(); code == 200 || len(live) != 2 {
+				t.Fatalf("overtaken setup returned %d and left %v", code, live)
+			}
+			broken = false
+			must(db.Users.Patch(ctx, "u1", map[string]any{"accountLifecycle": map[string]any{"status": "active"}}, nil))
+			if code := setup(); code != 200 {
+				t.Fatalf("next setup returned %d", code)
+			}
+			secret, err := db.Secrets.Get(ctx, "u1", platformstate.ProjectAgentSecretPrefix+"app")
+			must(err)
+			if secret == nil || secret.PersonalToken != "value-2" || (live["token-1"] != "") != tc.left || live["token-2"] == "" || live["token-other"] == "" {
+				t.Fatalf("stored %v, live tokens %v", secret != nil, live)
+			}
+			if code := setup(); code != 200 || issued != 2 || live["token-2"] == "" {
+				t.Fatalf("a repeated setup returned %d, issued %d tokens and left %v", code, issued, live)
+			}
+		})
+	}
+}
+
 func TestPostgresAgentSetupThatAMoveOvertakesKeepsTheRoster(t *testing.T) {
 	for _, tc := range []struct {
 		name, start string
@@ -325,23 +417,16 @@ func TestPostgresAgentSetupThatAMoveOvertakesKeepsTheRoster(t *testing.T) {
 		{"token is issued", "/api/v4/users/abcdefghijklmnopqrstuvwxyz/tokens", "", 200, 409, "owner_moving", "error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, db := t.Context(), removalStore(t)
-			must := func(err error) {
-				t.Helper()
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			ws, err := db.Workspaces.Get(ctx, "alice")
-			must(err)
-			must(db.Workspaces.Patch(ctx, "alice", map[string]any{"mattermostTeamId": "team"}, ws.Revision))
-			pid, channel := "app", "channel"
-			must(db.Workspaces.PutChannel(ctx, platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice", ProjectSlug: &pid}, map[string]any{"channelId": "general", "kind": "general", "mattermostChannelId": channel, "createdAt": 1}))
+			ctx, db, must := t.Context(), chatProjectStore(t), mustSucceed(t)
+			pid := "app"
 			secretID := platformstate.ProjectAgentSecretPrefix + pid
 			if tc.token != "" {
 				must(db.Secrets.Put(ctx, "u1", platformstate.UserSecret{SecretID: secretID, Kind: "project-agent-mattermost", ProjectID: &pid, PersonalToken: tc.token}))
 			}
 			chat := hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: "https://chat.test", HTTPClient: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/tokens") {
+					return projectResponse(200, `[]`), nil
+				}
 				status := 200
 				if r.URL.Path == tc.start {
 					must(db.Users.SetFence(ctx, "u1", "migration", map[string]any{"operationId": "move", "state": "preparing", "startedAt": 100}, "absent"))
@@ -349,7 +434,7 @@ func TestPostgresAgentSetupThatAMoveOvertakesKeepsTheRoster(t *testing.T) {
 				} else if tc.chat != 200 {
 					status = tc.chat
 				}
-				return projectResponse(status, `{"user_id":"abcdefghijklmnopqrstuvwxyz","token":"fixture"}`), nil
+				return projectResponse(status, `{"id":"token-1","user_id":"abcdefghijklmnopqrstuvwxyz","token":"fixture"}`), nil
 			})}})
 			h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, ChatHost: chat})
 			if r := productCall(h, "POST", "/workspaces/alice/projects/app/agent/sync", `{"actorUid":"u1","provision":true}`); r.Code != tc.status || !strings.Contains(r.Body.String(), tc.code) {
@@ -619,24 +704,16 @@ func TestPostgresAgentSetupThatALifecycleChangeOvertakes(t *testing.T) {
 		{"move", moving, "alice-b", 200, 409, "owner_moving", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, db := t.Context(), removalStore(t)
-			must := func(err error) {
-				t.Helper()
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			ws, err := db.Workspaces.Get(ctx, "alice")
-			must(err)
-			must(db.Workspaces.Patch(ctx, "alice", map[string]any{"mattermostTeamId": "team"}, ws.Revision))
+			ctx, db, must := t.Context(), chatProjectStore(t), mustSucceed(t)
 			pid := "app"
-			must(db.Workspaces.PutChannel(ctx, platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice", ProjectSlug: &pid}, map[string]any{"channelId": "general", "kind": "general", "mattermostChannelId": "channel", "createdAt": 1}))
 			must(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "neighbor", CreatedAt: 1}))
-			_, err = db.Pool().Exec(ctx, "UPDATE "+db.Schema()+".users SET slug = $1 WHERE uid = 'neighbor'", tc.neighbor)
+			_, err := db.Pool().Exec(ctx, "UPDATE "+db.Schema()+".users SET slug = $1 WHERE uid = 'neighbor'", tc.neighbor)
 			must(err)
 			var revoked, gone bool
 			chat := hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: "https://chat.test", HTTPClient: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
 				switch request := r.Method + " " + r.URL.Path; {
+				case request == "GET /api/v4/users/"+bot+"/tokens":
+					return projectResponse(200, `[]`), nil
 				case request == "POST /api/v4/users/"+bot+"/tokens":
 					must(tc.change(ctx, db))
 				case request == "POST /api/v4/users/tokens/revoke":
