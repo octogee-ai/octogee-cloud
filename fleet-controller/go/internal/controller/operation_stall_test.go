@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -282,6 +283,14 @@ func TestPostgresAccountClosingThatNeverEnds(t *testing.T) {
 	now = started + closingLimit
 	if !overdue(plan.SuspensionOperationID) || overdue(plan.ErasureOperationID) {
 		t.Fatal("a suspension that is an hour old must be reported without a single failed attempt, and only that one")
+	}
+
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+	erasure, err := db.Journal.GetOperation(ctx, plan.ErasureOperationID)
+	check(err)
+	if _, err := d.closingOverdue(stopped, *erasure, now); err != nil {
+		t.Fatalf("an erasure that waits for its deadline was looked up: %v", err)
 	}
 
 	first, polls := now, 0

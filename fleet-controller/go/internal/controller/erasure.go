@@ -275,6 +275,9 @@ func (d *deploymentReconciler) suspendAccount(ctx context.Context, op platformst
 					return err
 				}
 				now := d.now().UnixMilli()
+				if computer.live.VM == nil {
+					return d.store.Journal.PatchOperation(ctx, op.ID, map[string]any{"steps": []any{map[string]any{"name": "unmount-gateway", "status": status}}, "lastProgressAt": now}, opFence(op))
+				}
 				return d.store.Journal.PatchOperation(ctx, op.ID, map[string]any{"steps": []any{map[string]any{"name": loops.SuspendedWriterStep, "status": "done", "gatewayId": gateway, "instanceId": computer.live.VM["instanceId"], "requestedAt": now}}, "lastProgressAt": now}, opFence(op))
 			}
 			retired, err := d.retiredMount(ctx, gateway)

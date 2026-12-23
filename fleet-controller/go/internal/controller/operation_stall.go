@@ -228,6 +228,9 @@ func (d *deploymentReconciler) closingOverdue(ctx context.Context, op platformst
 	switch op.Kind {
 	case "suspend-user":
 	case "erase-user":
+		if op.NextAttemptAt != nil && *op.NextAttemptAt > now+closingLimit {
+			return false, nil
+		}
 		job, err := d.store.Jobs.GetDeletion(ctx, textField(op.Input, "deletionId"))
 		if err != nil || job == nil {
 			return false, err

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -79,6 +80,9 @@ func (d *deploymentReconciler) retireOwnedGateway(ctx context.Context, op platfo
 			if err != nil {
 				return err
 			}
+			if prior == nil && op.Kind == "suspend-user" {
+				return pauseClosingGateway(ctx, tx, root, op.ID, d.now().UnixMilli())
+			}
 			if prior == nil || prior.Kind != "retire-gateway" || prior.Input["gatewayId"] != gatewayID || !matchesRetirement(root, *prior) || !slices.Contains([]string{"succeeded", "pending", "running", "failed"}, prior.Status) {
 				return errors.New("owned gateway retirement proof missing")
 			}
@@ -89,7 +93,11 @@ func (d *deploymentReconciler) retireOwnedGateway(ctx context.Context, op platfo
 			done = prior.Status == "succeeded" && rt == nil
 			return nil
 		}
-		return adminapi.ClaimRetirement(ctx, tx, root, "retire-"+op.ID+"-"+gatewayID, "account-lifecycle", d.now().UnixMilli(), map[string]any{"source": "account-lifecycle", "parentOperationId": op.ID})
+		id := "retire-" + op.ID + "-" + gatewayID
+		if root.RetirementVersion != nil {
+			id += "-" + strconv.Itoa(*root.RetirementVersion)
+		}
+		return adminapi.ClaimRetirement(ctx, tx, root, id, "account-lifecycle", d.now().UnixMilli(), map[string]any{"source": "account-lifecycle", "parentOperationId": op.ID})
 	})
 	if err == nil && retried {
 		// Reporting the failure gives the next retirement the normal backoff.
@@ -244,7 +252,8 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 			if owner == nil || root.GatewayClass != "isolated" || claim["previousDesiredStatus"] != "paused" || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || (vmhealth.BootRecoveryBlocked(rt) && !closingOwnerPoweredOff(owner, rt) && (vmhealth.SuspendedCheckpointBlocked(rt) || !onlyParkOwner(rt, value(root.BuilderSlug)))) || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
 				return invalid("guest")
 			}
-			if rt.VM == nil {
+			absent := adminapi.ClosingWithoutComputer(owner, rt)
+			if rt.VM == nil && !absent {
 				if owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id || rt.VMInstance != nil {
 					return invalid("archive")
 				}
@@ -252,7 +261,7 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 					return err
 				}
 			}
-			if c := owner.Home.Computer; c != nil && (c["gatewayId"] != id || c["instanceId"] != rt.VM["instanceId"]) {
+			if c := owner.Home.Computer; c != nil && !absent && (c["gatewayId"] != id || c["instanceId"] != rt.VM["instanceId"]) {
 				return invalid("computer")
 			}
 		}
@@ -266,6 +275,13 @@ func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (
 		return nil, nil
 	}
 	rt, root := r.rt, r.root
+	if adminapi.ClosingWithoutComputer(r.user, rt) {
+		vm, err := d.unrecordedComputer(ctx, r.user.UID, root.GatewayID)
+		if err == nil && vm != nil {
+			err = errors.New("unrecorded computer still exists")
+		}
+		return nil, err
+	}
 	if rt.VM == nil && r.user != nil && r.user.Home.HomeArchive["phase"] == "archived" && r.user.Home.HomeArchive["gatewayId"] == root.GatewayID {
 		if e := adminapi.ArchivedHomeProof(ctx, d.store, r.user); e != nil {
 			return nil, e

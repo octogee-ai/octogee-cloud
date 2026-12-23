@@ -25,9 +25,27 @@ type closingVM struct {
 	warmVM
 	stopErr  error
 	stopping bool
+	hidden   int
+	observed func()
+}
+
+func (v *closingVM) List(_ context.Context, _ string, labels map[string]string) ([]compute.VmDescription, error) {
+	if v.hidden > 0 {
+		v.hidden--
+		return nil, nil
+	}
+	for key, want := range labels {
+		if v.state.Labels[key] != want {
+			return nil, nil
+		}
+	}
+	return []compute.VmDescription{v.state}, nil
 }
 
 func (v *closingVM) Get(ctx context.Context, zone, name string) (*compute.VmDescription, error) {
+	if v.observed != nil {
+		v.observed()
+	}
 	seen, err := v.warmVM.Get(ctx, zone, name)
 	if v.stopping {
 		v.stopping, v.state.Status = false, "TERMINATED"
@@ -108,12 +126,13 @@ func newClosingFixture(t *testing.T) *closingFixture {
 	home := closingRow{"name": "home", "projectId": "project", "id": "1240", "sizeGb": 10, "zone": "zone", "source": "projects/project/zones/zone/disks/home"}
 	f.vm = &closingVM{warmVM: warmVM{disks: compute.GuestDisks{Home: home, BootDiskID: "55", BootImageID: "77"}}}
 	f.vm.state = compute.VmDescription{ID: "785480", Name: "closing", Zone: "zone", Status: "RUNNING", InternalIP: "10.1.1.4", ProvisioningModel: compute.ProvisioningSpot,
-		Metadata: map[string]string{"gateway-id": f.id, "octogee-owner-uid": f.uid}, Labels: map[string]string{"octogee-owner-uid": strings.ToLower(f.uid)}}
+		Metadata: map[string]string{"gateway-id": f.id, "octogee-owner-uid": f.uid}, LastStartTimestamp: time.UnixMilli(boot).UTC().Format(time.RFC3339Nano),
+		Labels: map[string]string{"octogee-owner-uid": strings.ToLower(f.uid), "octogee-gateway-id": f.id, "octogee-environment": "test", "purpose": "octogee-computer"}}
 	f.runner = &retiringGateway{gateway: f.id, attempts: 1}
 	env := cleanupTestEnv(srv.URL)
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	maps.Copy(env, map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"})
-	f.d = deploymentReconciler{store: db, vm: f.vm, now: func() time.Time { return time.UnixMilli(f.now) }, namespace: "fixture", runner: f.runner, k8s: kube.NewClient("fixture", f.runner), env: env}
+	f.d = deploymentReconciler{store: db, vm: f.vm, now: func() time.Time { return time.UnixMilli(f.now) }, namespace: "fixture", releaseEnvironment: "test", runner: f.runner, k8s: kube.NewClient("fixture", f.runner), env: env}
 
 	f.check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: f.uid, CreatedAt: 1}))
 	f.check(db.Users.Admit(ctx, f.uid, platformstate.AdmitUserInput{Slug: f.slug, Persona: closingRow{"name": "Echo"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
@@ -151,6 +170,27 @@ func (f *closingFixture) neverLive() {
 	boot["ready"], boot["bundleVersion"] = false, "unavailable"
 	f.patchGuest(closingRow{"release": 0, "lifecycle": "provisioning", "vmBootRecovery": boot,
 		"heartbeat": initialRegistry(f.id, 1)["heartbeat"]})
+}
+
+func (f *closingFixture) unpublished() {
+	f.neverLive()
+	f.patchGuest(closingRow{"vm": platformstate.Clear, "vmInstance": platformstate.Clear, "vmHome": platformstate.Clear, "vmBootRecovery": platformstate.Clear})
+	f.check(f.db.Users.Patch(f.t.Context(), f.uid, closingRow{"home": closingRow{"homeDisk": platformstate.Clear}}, nil))
+}
+
+func (f *closingFixture) failedRetirement(kept bool) {
+	f.t.Helper()
+	f.patchRoot(closingRow{"desiredStatus": "retired", "retirementVersion": 1, "retirementClaim": closingRow{"operationId": "by-hand", "claimedAt": f.now, "phase": "claimed", "version": 1, "previousDesiredStatus": "paused"}})
+	if kept {
+		f.check(f.db.Journal.CreateOperation(f.t.Context(), closingRow{"id": "by-hand", "kind": "retire-gateway", "status": "failed", "error": "retirement authority changed: guest", "origin": "operator", "createdBy": "fixture", "createdAt": f.now, "completedAt": f.now + 1, "gatewayId": f.id, "input": closingRow{"gatewayId": f.id, "retirementClaimVersion": 1}, "steps": []any{}}))
+	}
+}
+
+func (f *closingFixture) off() {
+	f.vm.state.Status = "TERMINATED"
+	rt := f.guest()
+	rt.VM["status"] = "TERMINATED"
+	f.patchGuest(closingRow{"vm": rt.VM})
 }
 
 func (f *closingFixture) close() {
@@ -200,18 +240,20 @@ func (f *closingFixture) run(limit time.Duration) (string, error) {
 		if suspension.Status == "succeeded" {
 			return suspension.Status, nil
 		}
-		if err := f.d.advanceOperation(f.t.Context(), suspension); err != nil {
-			last = err
+		if suspension.NextAttemptAt == nil || *suspension.NextAttemptAt <= f.now {
+			if err := f.d.runOperation(f.t.Context(), suspension); err != nil {
+				last = err
+			}
 		}
 		if held := f.op(f.plan.SuspensionOperationID); loops.ClassifyOrphanedOperation(held, f.now+1) != loops.OrphanActionSkipStr {
 			f.t.Fatalf("a controller restart fails the suspension at %v", held.Steps)
 		}
 		root, err := f.db.Gateways.GetRoot(f.t.Context(), f.id)
 		f.check(err)
-		if id := textField(root.RetirementClaim, "operationId"); id != "" {
-			if child := f.op(id); child.Status == "pending" || child.Status == "running" {
-				f.check(f.d.advanceOperation(f.t.Context(), child))
-			}
+		child, err := f.db.Journal.GetOperation(f.t.Context(), textField(root.RetirementClaim, "operationId"))
+		f.check(err)
+		if child != nil && (child.Status == "pending" || child.Status == "running") {
+			f.check(f.d.advanceOperation(f.t.Context(), *child))
 		}
 	}
 	return f.op(f.plan.SuspensionOperationID).Status, last
@@ -281,12 +323,27 @@ func TestPostgresClosingAccountStopsItsComputer(t *testing.T) {
 		"retirement fails once": {events: "checkpoint,stop", before: func(f *closingFixture) { f.runner.attempts = 0 }},
 		"stopped by hand after a failed retirement": {before: (*closingFixture).neverLive, after: func(f *closingFixture) {
 			f.retireShared()
+			f.off()
+			f.failedRetirement(true)
+		}},
+		"failed retirement with an outstanding park request": {after: func(f *closingFixture) {
+			f.off()
+			f.patchGuest(closingRow{"vmHome": closingRow{"checkpointRequestedAt": f.now, "parkRequestedAt": f.now}})
+			f.failedRetirement(true)
+		}},
+		"failed retirement of a running computer": {events: "checkpoint,stop", after: func(f *closingFixture) { f.failedRetirement(true) }},
+		"failed retirement whose record expired": {after: func(f *closingFixture) {
+			f.off()
+			f.failedRetirement(false)
+		}},
+		"computer without an instance record": {after: func(f *closingFixture) {
 			f.vm.state.Status = "TERMINATED"
-			rt := f.guest()
-			rt.VM["status"] = "TERMINATED"
-			f.patchGuest(closingRow{"vm": rt.VM})
-			f.patchRoot(closingRow{"desiredStatus": "retired", "retirementVersion": 1, "retirementClaim": closingRow{"operationId": "by-hand", "claimedAt": f.now, "phase": "claimed", "version": 1, "previousDesiredStatus": "paused"}})
-			f.check(f.db.Journal.CreateOperation(f.t.Context(), closingRow{"id": "by-hand", "kind": "retire-gateway", "status": "failed", "error": "retirement authority changed: guest", "origin": "operator", "createdBy": "fixture", "createdAt": f.now, "completedAt": f.now + 1, "gatewayId": f.id, "input": closingRow{"gatewayId": f.id, "retirementClaimVersion": 1}, "steps": []any{}}))
+			f.patchGuest(closingRow{"vmInstance": platformstate.Clear})
+		}},
+		"computer that no record names": {events: "stop", before: (*closingFixture).unpublished, after: (*closingFixture).retireShared},
+		"computer that appears during the retirement": {events: "stop", before: (*closingFixture).unpublished, after: func(f *closingFixture) {
+			f.retireShared()
+			f.vm.hidden = 2
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -316,6 +373,10 @@ func TestPostgresClosingAccountLeavesAComputerItCannotProve(t *testing.T) {
 		"another home disk is attached": func(f *closingFixture) {
 			f.vm.disks.Home = closingRow{"id": "9123", "source": f.vm.disks.Home["source"]}
 		},
+		"no home disk is attached": func(f *closingFixture) { f.vm.disks.Home = nil },
+		"another operation of the owner runs": func(f *closingFixture) {
+			f.check(f.db.Journal.CreateOperation(f.t.Context(), closingRow{"id": "other", "kind": "deprovision-user", "status": "running", "createdBy": "fixture", "createdAt": f.now, "startedAt": f.now, "inputUid": f.uid, "input": closingRow{"uid": f.uid}, "steps": []any{}}))
+		},
 		"the computer has another owner": func(f *closingFixture) {
 			f.vm.state.Labels = map[string]string{"octogee-owner-uid": "other"}
 		},
@@ -331,8 +392,101 @@ func TestPostgresClosingAccountLeavesAComputerItCannotProve(t *testing.T) {
 			f := newClosingFixture(t)
 			f.close()
 			change(f)
-			if status, err := f.run(time.Hour); status == "succeeded" || err == nil || f.vm.state.Status != "RUNNING" {
+			if status, err := f.run(time.Hour); status == "succeeded" || err == nil || len(f.vm.events) > 0 {
 				t.Fatalf("suspension %s, computer %s, %v: %v", status, f.vm.state.Status, f.vm.events, err)
+			}
+		})
+	}
+}
+
+func TestPostgresClosingAccountWaitsForACheckpoint(t *testing.T) {
+	f := newClosingFixture(t)
+	f.mute = true
+	f.close()
+	if _, err := f.run(14 * time.Minute); f.vm.state.Status != "RUNNING" {
+		t.Fatalf("computer %s before its guest had time for a checkpoint: %v", f.vm.state.Status, err)
+	}
+	f.wantClosed("stop")
+}
+
+func TestPostgresClosingAccountIgnoresACheckpointFromBeforeARestart(t *testing.T) {
+	f := newClosingFixture(t)
+	f.close()
+	f.vm.observed = func() {
+		rt := f.guest()
+		root, err := f.db.Gateways.GetRoot(t.Context(), f.id)
+		f.check(err)
+		if rt.VMHome["checkpointAcknowledgedAt"] != nil && root.DesiredStatus == "paused" {
+			f.vm.observed = nil
+			rt.VM["startedAt"] = f.now
+			f.patchGuest(closingRow{"vm": rt.VM})
+		}
+	}
+	if _, err := f.run(14 * time.Minute); f.vm.observed != nil || f.vm.state.Status != "RUNNING" {
+		t.Fatalf("restarted computer %s, %v: %v", f.vm.state.Status, f.vm.events, err)
+	}
+	f.wantClosed("checkpoint,stop")
+}
+
+func TestPostgresClosingAccountRetiresAGatewayWithoutAComputer(t *testing.T) {
+	for name, before := range map[string]func(*closingFixture){
+		"the owner never had one": func(f *closingFixture) { f.vm.hidden = 1000 },
+		"the owner keeps the one of an earlier gateway": func(f *closingFixture) {
+			earlier := "gw-earlier"
+			f.vm.state.Status = "TERMINATED"
+			f.vm.state.Metadata["gateway-id"], f.vm.state.Labels["octogee-gateway-id"] = earlier, earlier
+			f.check(f.db.Journal.CreateOperation(f.t.Context(), closingRow{"id": "retire-earlier", "kind": "retire-gateway", "status": "succeeded", "createdBy": "fixture", "createdAt": 1, "completedAt": 2, "gatewayId": earlier, "inputUid": f.uid,
+				"input": closingRow{"gatewayId": earlier, "retirementClaimVersion": 1, "uid": f.uid, "userSlug": f.slug}, "steps": []any{}}))
+			f.check(f.db.Users.Patch(f.t.Context(), f.uid, closingRow{"home": closingRow{"homeDisk": f.vm.disks.Home,
+				"computer": closingRow{"gatewayId": earlier, "instanceId": f.vm.state.ID, "instanceName": f.vm.state.Name, "zone": "zone", "parkedAt": 1}}}, nil))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newClosingFixture(t)
+			f.unpublished()
+			before(f)
+			f.close()
+			f.retireShared()
+			if status, err := f.run(2 * time.Hour); status != "succeeded" || f.guest() != nil || len(f.vm.events) > 0 {
+				t.Fatalf("suspension %s, %v: %v", status, f.vm.events, err)
+			}
+		})
+	}
+}
+
+func TestPostgresClosingAccountSpacesFailedRetirements(t *testing.T) {
+	f := newClosingFixture(t)
+	f.close()
+	f.runner.broken = true
+	f.run(2 * time.Hour)
+	if f.runner.attempts < 3 || f.runner.attempts > 20 {
+		t.Fatalf("%d retirements of one gateway in two hours", f.runner.attempts)
+	}
+	f.runner.broken = false
+	f.wantClosed("checkpoint,stop")
+}
+
+func TestPostgresClosingAccountLeavesAnUnrecordedComputerItCannotProve(t *testing.T) {
+	for name, change := range map[string]func(*closingFixture){
+		"it serves another gateway": func(f *closingFixture) { f.vm.state.Metadata["gateway-id"] = "gw-other" },
+		"it is no ordinary computer": func(f *closingFixture) {
+			f.vm.state.Labels["purpose"] = "octogee-rebuild-candidate"
+		},
+		"the owner keeps another computer": func(f *closingFixture) {
+			f.check(f.db.Users.Patch(f.t.Context(), f.uid, closingRow{"home": closingRow{"computer": closingRow{"gatewayId": "gw-earlier", "instanceId": "9"}}}, nil))
+		},
+		"the owner's home is another disk": func(f *closingFixture) {
+			f.check(f.db.Users.Patch(f.t.Context(), f.uid, closingRow{"home": closingRow{"homeDisk": closingRow{"id": "9123", "source": "projects/project/zones/zone/disks/other"}}}, nil))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newClosingFixture(t)
+			f.unpublished()
+			change(f)
+			f.close()
+			f.retireShared()
+			if status, err := f.run(time.Hour); status == "succeeded" || err == nil || len(f.vm.events) > 0 || f.guest().VM != nil {
+				t.Fatalf("suspension %s, computer %v, %v: %v", status, f.guest().VM, f.vm.events, err)
 			}
 		})
 	}
