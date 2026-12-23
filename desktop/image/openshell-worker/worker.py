@@ -66,7 +66,10 @@ def metadata(get):
     resource = attr("bootstrap-version")
     prefix = f"projects/{project}/secrets/openshell-test-{worker}-bootstrap-g"
     require(resource.startswith(prefix) and re.fullmatch("[1-9][0-9]*/versions/1", resource[len(prefix) :]))
-    return dict(**vm, address=str(address), resource=resource, projectNumber=number)
+    disk_id = attr("state-disk-id")
+    zone = get("instance/zone").split("/")[-1]
+    require(re.fullmatch("[1-9][0-9]{0,19}", disk_id) and re.fullmatch("us-central1-[abcf]", zone))
+    return dict(**vm, address=str(address), resource=resource, projectNumber=number, stateDiskID=disk_id, zone=zone)
 
 
 def payload(reply, vm):
@@ -94,6 +97,7 @@ def validate(vm, disk, bundle):
             "worker",
             "realm",
             "stateUUID",
+            "stateDiskID",
             "address",
             "serverCA",
             "clientCA",
@@ -102,7 +106,7 @@ def validate(vm, disk, bundle):
             "serverKey",
         }
     )
-    for key in ("project", "worker", "realm"):
+    for key in ("project", "worker", "realm", "stateDiskID"):
         require(bundle[key] == disk[key] == vm[key])
     require(bundle["stateUUID"] == disk["stateUUID"] and bundle["address"] == vm["address"])
     require(re.fullmatch(r"[0-9a-f]{64}", bundle["controllerSHA256"]))
@@ -369,24 +373,38 @@ def retry(operation):
             time.sleep(delays[attempt])
 
 
-def fetch(vm):
+def google_get(host, path):
     # Connect to a restricted VIP directly, preserving the API hostname for
     # TLS and HTTP. No redirects, proxy environment or public DNS fallback.
     def access(attempt):
         token = json.loads(gce("instance/service-accounts/default/token"))
         require(token["token_type"] == "Bearer" and token["access_token"])
         tls = ssl.create_default_context()
-        conn = http.client.HTTPSConnection(API, context=tls, timeout=4)
+        conn = http.client.HTTPSConnection(host, context=tls, timeout=4)
         with socket.create_connection((f"199.36.153.{4 + attempt % 4}", 443), timeout=4) as tcp:
-            conn.sock = tls.wrap_socket(tcp, server_hostname=API)
+            conn.sock = tls.wrap_socket(tcp, server_hostname=host)
             value = request(
                 conn,
-                "/v1/" + vm["resource"] + ":access",
+                path,
                 {"Authorization": "Bearer " + token["access_token"]},
             )
-        return payload(json.loads(value), vm)
+        return json.loads(value)
 
     return retry(access)
+
+
+def fetch(vm):
+    return payload(google_get(API, "/v1/" + vm["resource"] + ":access"), vm)
+
+
+def check_attachment(vm):
+    # A clone can copy both the UUID and the marker. Compare the live GCE
+    # identity and sole attachment before opening data and after IAM retries.
+    zone = f"/projects/{vm['project']}/zones/{vm['zone']}"
+    instance = "openshell-test-" + vm["worker"]
+    disk = google_get("compute.googleapis.com", f"/compute/v1{zone}/disks/{instance}-state?fields=id,users")
+    require(disk["id"] == vm["stateDiskID"] and len(disk["users"]) == 1)
+    require(disk["users"][0].endswith(f"{zone}/instances/{instance}"))
 
 
 def serve():
@@ -395,17 +413,19 @@ def serve():
         require(hashlib.file_digest(runtime, "sha256").hexdigest() == QUALIFIED_SHA256)
     require(os.getuid() == UID)
     vm = retry(lambda _: metadata(gce))
+    check_attachment(vm)
     with directory(STATE, traverse=True) as root:
         expected = state_device(STATE, root, serving=True)
         disk = read_identity(root)
         check_uuid(root, disk["stateUUID"])
-        require(all(vm[k] == disk[k] for k in ("project", "worker", "realm")))
+        require(all(vm[k] == disk[k] for k in ("project", "worker", "realm", "stateDiskID")))
         with directory("data", root) as data:
             info = checked_child(root, data, expected)
             require(info.st_uid == UID and stat.S_IMODE(info.st_mode) == 0o700)
             bundle = fetch(vm)
             validate(vm, disk, bundle)
             require(vm == retry(lambda _: metadata(gce)))
+            check_attachment(vm)
             # The volume may have gone read-only during a prolonged IAM retry.
             require(state_device(STATE, root, serving=True) == expected)
             check_uuid(root, disk["stateUUID"])
@@ -443,12 +463,13 @@ def main():
         return
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["bind-state"])
-    for name in ("project", "worker", "realm", "uuid"):
+    for name in ("project", "worker", "realm", "uuid", "disk-id"):
         parser.add_argument("--" + name, required=True)
     args = parser.parse_args()
     require(os.getuid() == 0)
     binding = identity(args.project, args.worker, args.realm)
-    initialize(STATE, dict(**binding, stateUUID=args.uuid), UID)
+    require(re.fullmatch("[1-9][0-9]{0,19}", args.disk_id))
+    initialize(STATE, dict(**binding, stateUUID=args.uuid, stateDiskID=args.disk_id), UID)
 
 
 if __name__ == "__main__":

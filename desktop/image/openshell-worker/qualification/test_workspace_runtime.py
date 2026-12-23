@@ -21,6 +21,12 @@ class Filter(unittest.TestCase):
         database = root / "gateway.db"
         with self.assertRaises(ValueError):
             runtime.prepare_store(database, False)
+        wal = root / "gateway.db-wal"
+        wal.touch()
+        with self.assertRaises(FileExistsError):
+            runtime.prepare_store(database, True)
+        self.assertFalse(database.exists())
+        wal.unlink()
         original = runtime.prepare_store(database, True)
         self.assertEqual(runtime.prepare_store(database, True).identity, original.identity)
         journal = root / "gateway.db-journal"

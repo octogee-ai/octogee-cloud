@@ -32,7 +32,7 @@ Mount the whole filesystem as root at `/srv/openshell` with `rw,nodev,nosuid,noe
 
 ```sh
 python3 -IB worker.py bind-state --project "$TEST_PROJECT" --worker alpha \
-  --realm test-alpha --uuid "$STATE_UUID"
+  --realm test-alpha --uuid "$STATE_UUID" --disk-id "$STATE_DISK_ID"
 ```
 
 The script pins the mount directory by file descriptor, checks the device link, UUID link, mounted device numbers, mount flags and empty filesystem. It leaves a root-owned identity record and a private data directory for UID 59243. A second initialization of a published identity fails. The binder rejects access and default ACLs. If interrupted before publication, inspect the volume first. A retry requires an exact, synced root-owned `.identity.pending` record and absent or empty private data, or the original blank volume. Preserve ambiguous entries for manual inspection. If the final sync fails, inspect the published identity before taking any further action. Cleanly unmount and detach before provisioning. Never reuse a volume with a different realm.
@@ -43,14 +43,14 @@ Provision version 1 of a new `openshell-test-<worker>-bootstrap-g<generation>` S
 
 | Field | Required value |
 |---|---|
-| project, worker, realm, stateUUID | Exact disk binding |
+| project, worker, realm, stateUUID, stateDiskID | Exact disk binding |
 | address | Reserved TEST IPv4 address |
 | serverCA, clientCA | Distinct self-signed, currently valid CA certificates, one PEM each |
 | controllerSHA256 | Lowercase SHA-256 of the exact controller client leaf certificate in DER form, matching that realm’s independently verified Helm `adminSHA256` |
 | serverCert | Directly serverCA-signed non-CA certificate, serverAuth EKU only, sole SAN the reserved IP |
 | serverKey | Matching unencrypted private key in PEM form, distinct from both CA keys |
 
-Keep signing keys outside the worker. The service account can access its dedicated secret. The launcher checks the metadata reference and version in the response. It uses TLS with the Secret Manager hostname over the restricted VIPs, bounded transient retries and no redirects. Metadata and Secret Manager calls allow up to 421 seconds of backoff per retry loop for routing and IAM propagation. Certificate errors stop bootstrap immediately. The worker rechecks the disk before starting. The service can have a read-only mount root only with a writable data directory on the same writable filesystem. Changes require a controlled restart and verification. Remove obsolete versions only after independent rotation checks.
+Keep signing keys outside the worker. The service account can access its dedicated secret and read only its own disk metadata. Record the numeric disk ID as a string in the offline binding, Secret and instance metadata. The launcher checks the live [disk ID and attached instance](https://docs.cloud.google.com/compute/docs/reference/rest/v1/disks/get) via the restricted VIP before accessing worker data and again before launch. A cloned UUID or marker cannot substitute for this check. The launcher checks the metadata reference and version in the response. It uses TLS with the Secret Manager hostname over the restricted VIPs, bounded transient retries and no redirects. Metadata and Secret Manager calls allow up to 421 seconds of backoff per retry loop for routing and IAM propagation. Certificate errors stop bootstrap immediately. The worker rechecks the disk before starting. The service can have a read-only mount root only with a writable data directory on the same writable filesystem. Changes require a controlled restart and verification. Remove obsolete versions only after independent rotation checks.
 
 ## Verification
 

@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import signal
 import stat
 import tempfile
 import unittest
@@ -55,6 +56,21 @@ class OfflineImage(unittest.TestCase):
         self.assertEqual(set(self.root.rglob("*")), before)
         self.assertEqual([p.name for p in self.outside.iterdir()], ["sentinel"])
         self.assertEqual((self.outside / "sentinel").read_text(), "untouched")
+
+    def test_cancel_staging(self):
+        link = os.symlink
+
+        def interrupt(*args, **kwargs):
+            link(*args, **kwargs)
+            signal.raise_signal(signal.SIGTERM)
+
+        with mock.patch.object(os, "symlink", interrupt):
+            self.reject()
+        stage_image.stage(self.root)
+
+    def test_import_requires_directory_listing(self):
+        (self.root / "usr/lib/python3.13").chmod(0o711)
+        self.reject()
 
     def test_rejects_empty_interpreter(self):
         (self.root / "usr/bin/python3.13").write_bytes(b"")

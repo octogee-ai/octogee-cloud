@@ -54,6 +54,8 @@ class Worker(unittest.TestCase):
         self.metadata = {
             "project/project-id": "example-test",
             "project/numeric-project-id": "123456789",
+            "instance/zone": "projects/123456789/zones/us-central1-a",
+            "instance/attributes/octogee-state-disk-id": "654321",
             "instance/name": "openshell-test-alpha",
             "instance/network-interfaces/0/ip": "10.128.0.44",
             "instance/service-accounts/default/email": "os-test-alpha@example-test.iam.gserviceaccount.com",
@@ -63,7 +65,7 @@ class Worker(unittest.TestCase):
             "instance/attributes/octogee-state-device": "openshell-state",
             "instance/attributes/octogee-bootstrap-version": self.resource,
         }
-        self.identity = dict(project="example-test", worker="alpha", realm="test-alpha", stateUUID=self.disk)
+        self.identity = dict(project="example-test", worker="alpha", realm="test-alpha", stateUUID=self.disk, stateDiskID="654321")
         root = certificate("fixture authority")
         server, key = certificate("fixture worker", root)
         self.bundle = dict(
@@ -90,6 +92,19 @@ class Worker(unittest.TestCase):
             worker.payload(reply, vm)
         worker.validate(vm, self.identity, self.bundle)
 
+    def test_live_disk_identity_and_attachment(self):
+        vm = worker.metadata(self.metadata.__getitem__)
+        users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"]
+        with mock.patch.object(worker, "google_get", return_value=dict(id="654321", users=users)) as get:
+            worker.check_attachment(vm)
+            get.assert_called_once_with("compute.googleapis.com",
+                "/compute/v1/projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state?fields=id,users")
+            for other in (dict(id="1", users=users), dict(id="654321", users=users * 2),
+                          dict(id="654321", users=[users[0] + "-other"])):
+                get.return_value = other
+                with self.assertRaises(ValueError):
+                    worker.check_attachment(vm)
+
     def test_metadata_mismatch(self):
         for key, bad in [
             ("project/project-id", "prod"),
@@ -109,6 +124,7 @@ class Worker(unittest.TestCase):
         vm = worker.metadata(self.metadata.__getitem__)
         for key, value in [
             ("stateUUID", str(uuid.uuid4())),
+            ("stateDiskID", "999"),
             ("realm", "other"),
             ("address", "10.128.0.43"),
             ("serverKey", "malformed"),
@@ -227,9 +243,19 @@ class Worker(unittest.TestCase):
 
     def test_prepare_refuses_redirected_data_before_chown(self):
         path, mounted = self.volume()
-        mounted.side_effect = lambda fd: 50 if os.path.samestat(os.fstat(fd), path.stat()) else 51
+        checked = []
+
+        def mount(fd):
+            data = path / "data"
+            if data.exists() and os.path.samestat(os.fstat(fd), data.stat()):
+                checked.append(fd)
+                return 51
+            return 50
+
+        mounted.side_effect = mount
         with mock.patch.object(os, "fchown") as chown, self.assertRaises(ValueError):
             self.initialize(path)
+        self.assertTrue(checked)
         chown.assert_not_called()
         self.assertFalse((path / "identity.json").exists())
 

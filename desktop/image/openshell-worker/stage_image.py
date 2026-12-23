@@ -5,6 +5,7 @@ from fnmatch import fnmatchcase
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import sys
 
@@ -74,6 +75,19 @@ def image_mount(root):
 
 
 def stage(root):
+    interrupted = False
+
+    def cancel(*_):
+        nonlocal interrupted
+        interrupted = True
+
+    with ExitStack() as stack:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            stack.callback(signal.signal, sig, signal.signal(sig, cancel))
+        install(root, lambda: interrupted)
+
+
+def install(root, interrupted):
     expected = image_mount(root)
     # On failure undo only entries created by this invocation, in reverse
     # order, while their verified parent descriptors are still open.
@@ -112,6 +126,8 @@ def stage(root):
                 os.fchmod(fd, 0o755)
             if not path or path in ("usr", "srv", "srv/openshell", "usr/bin", "usr/lib", WORKER) or path.startswith("usr/lib/python3"):
                 require_worker_access(fd)
+            if path.startswith("usr/lib/python3"):
+                require_worker_access(fd, read=True)
             dirs[path] = fd
             return fd
 
@@ -204,6 +220,9 @@ def stage(root):
             if unit != SSH_ALIAS or not alias:
                 link(UNITS, unit, "/dev/null")
         link(WANTS, "openshell-worker.service", "../openshell-worker.service")
+        # Check after registering every undo, before atomic publication.
+        if interrupted():
+            raise InterruptedError("staging canceled")
         if alias:
             # The one pre-existing entry stays untouched until the final
             # atomic replacement. A failed rename leaves the alias intact.

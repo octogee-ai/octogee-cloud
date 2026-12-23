@@ -179,13 +179,17 @@ def stop_gateway(proc):
             proc.wait()
 
 
+def has_sidecar(database):
+    return any(os.path.lexists(str(database) + ext) for ext in ("-wal", "-shm", "-journal"))
+
+
 def pristine(database, info):
     # A private, exclusively held volume may contain an empty reservation
     # from an interrupted first boot. Never reset initialized SQLite state.
     return (
         stat.S_ISREG(info.st_mode) and info.st_size == 0 and info.st_nlink == 1
         and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600
-        and not any(os.path.lexists(str(database) + ext) for ext in ("-wal", "-shm", "-journal"))
+        and not has_sidecar(database)
     )
 
 
@@ -203,6 +207,8 @@ def prepare_store(database, provision, rollback=None):
     if not provision:
         pin.verify(database)
         return pin
+    if has_sidecar(database):
+        raise FileExistsError("existing SQLite sidecar")
     flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
     created = False
     try:
