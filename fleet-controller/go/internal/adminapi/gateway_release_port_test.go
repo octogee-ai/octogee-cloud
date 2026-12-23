@@ -159,7 +159,7 @@ func TestPostgresGatewayReleaseLocksRootUntilCommit(t *testing.T) {
 		return p.db.Pool().QueryRow(ctx, query, id).Scan(&one)
 	}
 	p.check(p.db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.gateway-release-lock"}, func(tx *platformstate.Store) error {
-		if err := checkGatewayReleaseAppend(ctx, tx, id); err != nil {
+		if err := checkGatewayReleaseAppend(ctx, tx, id, 0); err != nil {
 			return err
 		}
 		if err := probe(); platformstate.SQLState(err) != "55P03" {
@@ -208,5 +208,50 @@ func TestPostgresGatewayReleaseRechecksRestartAndRetirement(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPostgresGatewayReleaseWaitsForARunningComputer(t *testing.T) {
+	const id, uid = "builder-gamma", "uid-gamma"
+	deploy := `{"sourceSha":"` + strings.Repeat("a", 40) + `"}`
+	for _, tc := range []struct {
+		name, desired, power string
+		accepted             bool
+	}{
+		{"paused", "paused", "SUSPENDED", false},
+		{"waking", "running", "SUSPENDED", false},
+		{"running", "running", "RUNNING", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newGatewayReleasePort(t)
+			p.user(uid, "gamma", "", nil)
+			p.isolated(id, uid, "gamma", placementRow{"desiredStatus": tc.desired})
+			p.release(id, 1, "abc1234")
+			p.appendRelease(id, 1, "deadbee")
+			p.check(p.db.FleetRegistry.Create(t.Context(), placementRow{"gatewayId": id, "runtime": "gce-vm", "createdAt": 1, "release": 1, "lifecycle": "serving", "helm": placementRow{}, "lastError": placementRow{}, "heartbeat": p.ready(),
+				"vm": placementRow{"instanceName": "name", "zone": "zone", "instanceId": "123", "status": tc.power, "startedAt": 5}}))
+
+			for _, change := range []struct{ method, path, body string }{
+				{"POST", "/deploy", deploy},
+				{"POST", "/releases/2/rollback", "{}"},
+				{"PATCH", "", `{"desiredRelease":2}`},
+			} {
+				before, queued := p.gateway(id), p.rollouts(id)
+				status, body := p.call(change.method, "/gateways/"+id+change.path, change.body)
+				if tc.accepted {
+					if status != 202 {
+						t.Fatalf("%s %s: %d %v", change.method, change.path, status, body)
+					}
+					continue
+				}
+				after := p.gateway(id)
+				if status != 409 || body["reasonCode"] != "computer-not-running" || after.LatestRelease != before.LatestRelease || after.DesiredRelease != before.DesiredRelease || p.rollouts(id) != queued {
+					t.Fatalf("%s %s: %d %v, release %d/%d", change.method, change.path, status, body, after.DesiredRelease, after.LatestRelease)
+				}
+			}
+			if status, body := p.call("POST", "/gateways/"+id+"/releases/1/rollback", "{}"); status != 202 {
+				t.Fatalf("return to the installed release: %d %v", status, body)
+			}
+		})
 	}
 }
