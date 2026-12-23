@@ -15,9 +15,10 @@ import (
 
 // Separate advisory key spaces for provider writes and inventory admission.
 const (
-	placementLock int64 = 1627
-	realmLock     int64 = 1628
-	guardLock     int64 = 1631
+	placementLock   int64 = 1627
+	realmLock       int64 = 1628
+	guardLock       int64 = 1631
+	observationLock int64 = 1632
 )
 
 // Reconcile performs only empty-workspace operations. Workspace creation holds the
@@ -31,7 +32,14 @@ func (s *Service) Reconcile(ctx context.Context, id string) error {
 }
 
 func (s *Service) reconcile(ctx context.Context, id string, renewal *pool.Command) (pool.Result, error) {
-	s.foreground.RLock()
+	if err := ctx.Err(); err != nil {
+		return pool.Result{}, err
+	}
+	// Run's shutdown writer joins already admitted work. New calls
+	// must not wait behind a provider holding the drain open.
+	if !s.foreground.TryRLock() {
+		return pool.Result{}, pool.ErrCapacity
+	}
 	defer s.foreground.RUnlock()
 	result, _, err := s.runProvider(ctx, ctx, id, renewal, nil)
 	// Callers may still use foreground reconciliation after Run exits.
@@ -62,22 +70,30 @@ func (s *Service) guardLease(ctx context.Context, c *pool.Command, run admission
 	owned := false
 	err := run(ctx, token, func(tx pgx.Tx) error {
 		if c.Op == "check" {
-			// A fence may win the lock after this snapshot saw active.
-			// Return stale instead of turning the check into a removal.
 			var active bool
 			err := tx.QueryRow(ctx, `WITH claimed AS (
- INSERT INTO openshell_test.lease_intents(placement,token)
+ INSERT INTO openshell_test.check_intents(placement,token)
  SELECT id,$2::text::uuid FROM openshell_test.placements
  WHERE id=$1 AND body->>'phase'='active' FOR UPDATE ON CONFLICT DO NOTHING RETURNING 1)
  SELECT EXISTS(SELECT FROM claimed),EXISTS(SELECT FROM openshell_test.placements
  WHERE id=$1 AND body->>'phase'='active')`, c.PlacementID, token).Scan(&owned, &active)
 			if err == nil && active && !owned {
+				// A fence can win after the first snapshot saw active.
+				// A competing live observer is only a temporary conflict.
+				var live bool
+				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM openshell_test.check_intents
+ WHERE placement=$1 AND NOT pg_try_advisory_xact_lock_shared(hashtextextended(token::text,$2)))`, c.PlacementID, observationLock).Scan(&live); err != nil {
+					return err
+				}
+				if live {
+					return pool.ErrConflict
+				}
 				return pool.ErrStale
 			}
 			return err
 		}
-		tag, err := tx.Exec(ctx, `INSERT INTO openshell_test.lease_intents(placement,token)
- SELECT id,$6::text::uuid FROM openshell_test.placements
+		tag, err := tx.Exec(ctx, `INSERT INTO openshell_test.lease_intents(placement,token,blocked)
+ SELECT id,$6::text::uuid,false FROM openshell_test.placements
  WHERE id=$1 AND body->>'phase'='active'
  AND (body->>'expiresAt')::timestamptz=$2 AND body->>'workerId'=$3
  AND body->>'realm'=$4 AND (body->>'epoch')::numeric=$5::numeric FOR UPDATE
@@ -87,13 +103,29 @@ func (s *Service) guardLease(ctx context.Context, c *pool.Command, run admission
 		}
 		owned = tag.RowsAffected() == 1
 		if !owned {
+			// The binding may have changed during the lock wait. A
+			// healthy lease with a competing renewal is retryable.
+			var busy bool
+			err := tx.QueryRow(ctx, `SELECT EXISTS (
+ SELECT FROM openshell_test.placements p LEFT JOIN openshell_test.lease_intents i ON i.placement=p.id
+ WHERE p.id=$1 AND p.body->>'phase'='active' AND NOT coalesce(i.blocked,false)
+ AND (p.body->>'expiresAt')::timestamptz>clock_timestamp()
+ AND (p.body->>'expiresAt')::timestamptz=$2 AND p.body->>'workerId'=$3
+ AND p.body->>'realm'=$4 AND (p.body->>'epoch')::numeric=$5::numeric)`,
+				c.PlacementID, c.ExpiresAt, c.WorkerID, c.Realm, c.Epoch).Scan(&busy)
+			if err != nil {
+				return err
+			}
+			if busy {
+				return pool.ErrConflict
+			}
 			return pool.ErrStale
 		}
 		return nil
 	})
 	if err != nil {
 		if owned {
-			err = errors.Join(err, s.releaseWrite(c.PlacementID, token))
+			err = errors.Join(err, s.completeWrite(token, completedWrite{id: c.PlacementID, checking: c.Op == "check"}))
 		}
 		return "", err
 	}
@@ -120,7 +152,7 @@ func (s *Service) guardWriteUsing(ctx context.Context, id string, run admissionT
 			return nil
 		}
 		if err == nil && creating {
-			tag, e := tx.Exec(admission, "INSERT INTO openshell_test.lease_intents VALUES($1,$2::text::uuid) ON CONFLICT DO NOTHING", id, token)
+			tag, e := tx.Exec(admission, "INSERT INTO openshell_test.lease_intents(placement,token,blocked) VALUES($1,$2::text::uuid,false) ON CONFLICT DO NOTHING", id, token)
 			if e != nil {
 				return e
 			}
@@ -158,10 +190,11 @@ func (s *Service) withGuardLock(ctx context.Context, token string, fn func(pgx.T
 type completedWrite struct {
 	id, workspace string
 	uncertain     bool
+	checking      bool
 }
 
 func releaseIntent(ctx context.Context, tx pgx.Tx, id, token string) error {
-	_, err := tx.Exec(ctx, "DELETE FROM openshell_test.lease_intents WHERE placement=$1 AND token=$2::text::uuid", id, token)
+	_, err := tx.Exec(ctx, "DELETE FROM openshell_test.lease_intents WHERE placement=$1 AND token=$2::text::uuid AND NOT blocked", id, token)
 	return err
 }
 
@@ -193,7 +226,18 @@ func releaseToken(ctx context.Context, tx pgx.Tx, write completedWrite, token st
 			return err
 		}
 	}
-	if !write.uncertain {
+	if write.checking {
+		if write.uncertain {
+			return nil
+		}
+		_, err := tx.Exec(ctx, "DELETE FROM openshell_test.check_intents WHERE placement=$1 AND token=$2::text::uuid", write.id, token)
+		return err
+	}
+	if write.uncertain {
+		if _, err := tx.Exec(ctx, "UPDATE openshell_test.lease_intents SET blocked=true WHERE placement=$1 AND token=$2::text::uuid", write.id, token); err != nil {
+			return err
+		}
+	} else {
 		if err := releaseIntent(ctx, tx, write.id, token); err != nil {
 			return err
 		}
@@ -277,13 +321,14 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			return pool.Result{}, false, err
 		}
 	}
+	var observedExpiry time.Time
 	var endLease context.CancelFunc
 	defer func() {
 		if endLease != nil {
 			endLease()
 		}
 	}()
-	write := completedWrite{id: id}
+	write := completedWrite{id: id, checking: checking}
 	var started, released bool
 	var leaseTx *lifecycleTransaction
 	var leaseEnd time.Time
@@ -293,7 +338,13 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 	// the session's default isolation level.
 	err = s.lifecycleTx(ctx, func(tx *lifecycleTransaction) error {
 		var locked bool
-		if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtextextended($1, $2))", id, placementLock).Scan(&locked); err != nil {
+		lockSQL := "SELECT pg_try_advisory_xact_lock(hashtextextended($1, $2))"
+		if checking || renewal != nil {
+			// Both operations only read provider state. The renewal
+			// intent serializes writers, and removal remains exclusive.
+			lockSQL = "SELECT pg_try_advisory_xact_lock_shared(hashtextextended($1, $2))"
+		}
+		if err := tx.QueryRow(ctx, lockSQL, id, placementLock).Scan(&locked); err != nil {
 			return err
 		}
 		if !locked {
@@ -301,10 +352,11 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 		}
 		var p pool.Placement
 		var now time.Time
-		var removed bool
+		var removed, blocked bool
 		// A release or replacement claim can overtake a dispatcher during
 		// provider admission or a realm lock wait. Never inherit that work.
 		query := `SELECT body,clock_timestamp(),removed_at IS NOT NULL,
+ EXISTS (SELECT FROM openshell_test.lease_intents WHERE placement=$1 AND blocked),
  (SELECT GREATEST(` + clockFloor + `, ` + usageFloor + `) FROM openshell_test.control WHERE singleton)
  FROM openshell_test.placements WHERE id=$1`
 		args := []any{id}
@@ -315,13 +367,17 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 		}
 		readPlacement := func(ctx context.Context) error {
 			var floor time.Time
-			err := tx.QueryRow(ctx, query, args...).Scan(&p, &now, &removed, &floor)
+			err := tx.QueryRow(ctx, query, args...).Scan(&p, &now, &removed, &blocked, &floor)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return pool.ErrStale
 			}
-			// A read-only active check can observe irreversible expiry too.
-			// Never reuse its intent as a creation or removal guard.
-			if err == nil && renewal == nil && (p.Phase == "active" && (!checking || token == "") || checking && token != "" && p.Phase != "active") {
+			if err == nil && checking && p.Phase == "active" {
+				if token == "" || blocked || !observedExpiry.IsZero() && !p.ExpiresAt.Equal(observedExpiry) {
+					return pool.ErrStale
+				}
+				observedExpiry = p.ExpiresAt
+			}
+			if err == nil && renewal == nil && (!checking && p.Phase == "active" || checking && token != "" && p.Phase != "active") {
 				return pool.ErrStale
 			}
 			if err == nil && (p.Phase == "reserved" || p.Phase == "active") {
@@ -447,6 +503,12 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			if err != nil {
 				return err
 			}
+			if write.workspace == "" {
+				write.workspace = uid
+			}
+			if write.workspace != uid || t.WorkspaceID != "" && t.WorkspaceID != uid {
+				return pool.ErrConflict
+			}
 			if err := finishLease(pool.Command{Op: "confirm", WorkerID: p.WorkerID, Realm: p.Realm, Epoch: p.Epoch, PlacementID: id, WorkspaceID: uid}); err != nil {
 				return err
 			}
@@ -468,6 +530,14 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			released = true
 			return releaseToken(ctx, tx, write, token)
 		case "active":
+			if checking {
+				// Publish a live observer only after validating its lease.
+				// A lost connection releases this lock but leaves the
+				// committed intent to guard an unrecorded expiry.
+				if _, err := tx.Exec(lease, "SELECT pg_advisory_xact_lock(hashtextextended($1::text::uuid::text,$2))", token, observationLock); err != nil {
+					return err
+				}
+			}
 			started = true
 			if err := r.client.Check(lease, t); err != nil {
 				return err
@@ -478,8 +548,26 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 				if err := finishLease(*renewal); err != nil {
 					return err
 				}
+				// We hold control and the placement lock. A live observer
+				// has not yet sampled the final clock and must revalidate
+				// against the new expiry. A disconnected observer may
+				// have lost an expiry observation, so fail closed.
+				var abandoned bool
+				if err := tx.QueryRow(lease, `SELECT EXISTS(SELECT FROM openshell_test.check_intents
+ WHERE placement=$1 AND pg_try_advisory_xact_lock_shared(hashtextextended(token::text,$2)))`, id, observationLock).Scan(&abandoned); err != nil {
+					return err
+				}
+				if abandoned {
+					return pool.ErrStale
+				}
+				if _, err := tx.Exec(lease, "DELETE FROM openshell_test.check_intents WHERE placement=$1", id); err != nil {
+					return err
+				}
+				if err := releaseIntent(lease, tx, id, token); err != nil {
+					return err
+				}
 				released = true
-				return releaseIntent(lease, tx, id, token)
+				return nil
 			}
 			// Take a fresh snapshot after a concurrent fence commits.
 			if _, err := tx.Exec(lease, "SELECT FROM openshell_test.control WHERE singleton FOR UPDATE"); err != nil {
@@ -496,7 +584,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 				return err
 			}
 			released = true
-			return releaseIntent(lease, tx, id, token)
+			return releaseToken(lease, tx, write, token)
 		case "verified":
 			return nil
 		default:
@@ -505,11 +593,10 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 	})
 	// The CLI has returned and the transaction has ended. A cleanup error
 	// must be visible even when the provider also failed.
-	// Once COMMIT was sent, only its successful transaction can erase
-	// the intent. A lost rejection cannot reopen a lease after clock rollback.
+	// A lost rejection cannot reopen a lease after clock rollback.
 	// Preserve expiry even when recording the clock floor failed, or the
 	// local monotonic lease ended while the database clock stood still.
-	write.uncertain = expired || (!leaseEnd.IsZero() && !time.Now().Before(leaseEnd)) || leaseTx != nil && leaseTx.commitAttempted
+	write.uncertain = expired || (!leaseEnd.IsZero() && !time.Now().Before(leaseEnd)) || leaseTx != nil && leaseTx.uncertainCommit
 	if token != "" && (!released || err != nil) {
 		if releaseErr := s.completeWrite(token, write); releaseErr != nil {
 			err = errors.Join(err, releaseErr)

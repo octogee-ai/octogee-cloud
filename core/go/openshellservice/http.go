@@ -148,6 +148,25 @@ chainsLoop:
 	return false
 }
 
+// Record transport interruptions before the streaming JSON decoder can
+// consume a read error in More or return a syntax error on partial data.
+type uploadBody struct {
+	io.ReadCloser
+	interrupted error
+}
+
+func (b *uploadBody) Read(p []byte) (int, error) {
+	if b.interrupted != nil {
+		return 0, b.interrupted
+	}
+	n, err := b.ReadCloser.Read(p)
+	var timeout net.Error
+	if errors.Is(err, context.Canceled) || errors.As(err, &timeout) && timeout.Timeout() {
+		b.interrupted = err
+	}
+	return n, err
+}
+
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
@@ -293,7 +312,16 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	})
 	defer joinRead()
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, size))
+	upload := &uploadBody{ReadCloser: r.Body}
+	rejectBody := func() {
+		if ctx.Err() != nil || upload.interrupted != nil {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, upload, size))
 	dec.DisallowUnknownFields()
 	// Bound header and body reads, then let the operation context govern
 	// provider work. HTTP/1 may already be watching for a disconnect.
@@ -302,11 +330,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return false
 		}
 		joinRead()
-		bodyDone = controller.SetReadDeadline(time.Time{}) == nil
-		if bodyDone && closeOnError {
+		if err := controller.SetReadDeadline(time.Time{}); err != nil {
+			upload.interrupted = err
+			return false
+		}
+		bodyDone = true
+		if closeOnError {
 			w.Header().Del("Connection")
 		}
-		return bodyDone
+		return true
 	}
 	decode := func(v any) bool { return dec.Decode(v) == nil && finishBody() }
 	var dispatch func() (any, error)
@@ -314,7 +346,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/v1/command":
 		var c pool.Command
 		if !decode(&c) || c.Receipt != nil {
-			w.WriteHeader(http.StatusBadRequest)
+			rejectBody()
 			return
 		}
 		operation = h.controller
@@ -333,7 +365,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Expected    *uint64 `json:"removalGeneration"`
 		}
 		if !decode(&req) || req.PlacementID == "" || (req.Expected != nil) != (r.URL.Path == "/v1/recheck") {
-			w.WriteHeader(http.StatusBadRequest)
+			rejectBody()
 			return
 		}
 		switch r.URL.Path {
@@ -347,7 +379,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/v1/verify":
 		var receipt pool.Receipt
 		if !decode(&receipt) {
-			w.WriteHeader(http.StatusBadRequest)
+			rejectBody()
 			return
 		}
 		dispatch = func() (any, error) { return h.api.Verify(ctx, receipt) }
@@ -356,14 +388,14 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// thousands of empty objects must never allocate an unbounded event slice.
 		first, parseErr := dec.Token()
 		if parseErr != nil || first != json.Delim('[') {
-			w.WriteHeader(http.StatusBadRequest)
+			rejectBody()
 			return
 		}
 		var events []usage.Event
 		for dec.More() {
 			var e usage.Event
 			if len(events) >= 256 || dec.Decode(&e) != nil {
-				w.WriteHeader(http.StatusBadRequest)
+				rejectBody()
 				return
 			}
 			if e.WorkerID != p.WorkerID || e.Environment != "test" {
@@ -371,21 +403,21 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if usage.Validate(e) != nil {
-				w.WriteHeader(http.StatusBadRequest)
+				rejectBody()
 				return
 			}
 			events = append(events, e)
 		}
 		end, parseErr := dec.Token()
 		if parseErr != nil || end != json.Delim(']') || len(events) == 0 || !finishBody() {
-			w.WriteHeader(http.StatusBadRequest)
+			rejectBody()
 			return
 		}
 		dispatch = func() (any, error) { return nil, h.api.Collect(ctx, p.WorkerID, events) }
 	case "/v1/report":
 		var q usage.Query
 		if !decode(&q) || q.BuilderID == "" || q.FromMS < 0 || q.ToMS <= q.FromMS {
-			w.WriteHeader(http.StatusBadRequest)
+			rejectBody()
 			return
 		}
 		if p.TenantID != q.TenantID || q.Environment != "test" {
@@ -452,7 +484,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, pool.ErrCapacity):
 		w.Header().Set("Retry-After", "5")
 		w.WriteHeader(http.StatusTooManyRequests)
-	case errors.Is(err, pool.ErrStale), errors.Is(err, pool.ErrConflict):
+	case errors.Is(err, pool.ErrStale):
+		w.WriteHeader(http.StatusConflict)
+	case errors.Is(err, pool.ErrConflict):
+		// A concurrent renewal can finish before the next attempt.
+		if operation == h.renewal {
+			w.Header().Set("Retry-After", "1")
+		}
 		w.WriteHeader(http.StatusConflict)
 	case err != nil:
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -472,6 +510,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				<-interrupted
 			}
 		}()
-		_, _ = w.Write(append(response, '\n'))
+		if _, err := w.Write(append(response, '\n')); err == nil && p.Role == "reporter" {
+			// Even small reports can block on HTTP/2 flow control.
+			// Keep the tenant slot and cancellation hook until flushed.
+			if err := controller.Flush(); err != nil {
+				_ = controller.SetWriteDeadline(time.Now())
+			}
+		}
 	}
 }

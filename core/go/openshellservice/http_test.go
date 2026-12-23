@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
@@ -74,6 +75,7 @@ func principal(role string) service.Principal {
 // In-memory recorders never block on network I/O.
 type deadlineWriter struct{ http.ResponseWriter }
 
+func (w deadlineWriter) Unwrap() http.ResponseWriter    { return w.ResponseWriter }
 func (deadlineWriter) SetReadDeadline(time.Time) error  { return nil }
 func (deadlineWriter) SetWriteDeadline(time.Time) error { return nil }
 
@@ -122,6 +124,59 @@ func TestAuthorizedPoolRoutes(t *testing.T) {
 		if tc.path == "report" && !strings.Contains(w.Body.String(), `"builderMs":1250`) {
 			t.Fatal("missing report")
 		}
+	}
+}
+
+type rejectedCommand struct {
+	backend
+	err error
+}
+
+func (b *rejectedCommand) Command(context.Context, pool.Command) (pool.Result, error) {
+	return pool.Result{}, fmt.Errorf("rejected: %w", b.err)
+}
+
+func TestRetryOnlyContendedRenewal(t *testing.T) {
+	for _, tc := range []struct {
+		op    string
+		err   error
+		retry string
+	}{
+		{"renew", pool.ErrConflict, "1"},
+		{"renew", pool.ErrStale, ""},
+		{"reserve", pool.ErrConflict, ""},
+	} {
+		h, err := service.NewHandler(&rejectedCommand{err: tc.err}, []service.Principal{principal("controller")})
+		requireOK(t, err)
+		w := post(h, "controller", "command", fmt.Sprintf(`{"op":"%s"}`, tc.op))
+		if w.Code != 409 || w.Header().Get("Retry-After") != tc.retry {
+			t.Fatalf("%s %v: status %d retry %q", tc.op, tc.err, w.Code, w.Header().Get("Retry-After"))
+		}
+	}
+}
+
+func TestInterruptedCollectionRetries(t *testing.T) {
+	b := new(backend)
+	h, err := service.NewHandler(b, []service.Principal{principal("worker")})
+	requireOK(t, err)
+	const row = `{"workerId":"worker-a","environment":"test","version":1,"tenantId":"tenant-a","builderId":"b","bootId":"c","sequence":1,"placementId":"p1","epoch":1,"attemptId":"a","kind":"allocation_start"}`
+	for _, failure := range []error{context.DeadlineExceeded, context.Canceled} {
+		for _, prefix := range []string{"", "[", "[{", "[" + row, "[" + row + "]"} {
+			r := httptest.NewRequest("POST", "https://pool.test/v1/collect", io.MultiReader(strings.NewReader(prefix), iotest.ErrReader(failure)))
+			r.TLS = clientState("worker")
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(deadlineWriter{w}, r)
+			if w.Code != 503 || w.Header().Get("Retry-After") != "1" || len(b.calls) != 0 {
+				t.Fatalf("%v at byte %d: status %d, calls %v", failure, len(prefix), w.Code, b.calls)
+			}
+		}
+	}
+	if got := post(h, "worker", "collect", "[{!"); got.Code != 400 || len(b.calls) != 0 {
+		t.Fatal("accepted malformed batch", got.Code, b.calls)
+	}
+	if got := post(h, "worker", "collect", "["+row+"]"); got.Code != 204 || len(b.calls) != 1 {
+		t.Fatal("retry failed", got.Code, b.calls)
 	}
 }
 
@@ -343,6 +398,47 @@ type pipeResponse struct {
 func (p pipeResponse) SetReadDeadline(d time.Time) error  { return p.conn.SetReadDeadline(d) }
 func (p pipeResponse) SetWriteDeadline(d time.Time) error { return p.conn.SetWriteDeadline(d) }
 func (p pipeResponse) Write(data []byte) (int, error)     { return p.conn.Write(data) }
+
+func TestSmallReportWaitsForHTTP2Credit(t *testing.T) {
+	h, err := service.NewHandler(new(backend), []service.Principal{principal("reporter")})
+	requireOK(t, err)
+	const body = `{"tenantId":"tenant-a","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		r.TLS = clientState("reporter")
+		h.ServeHTTP(w, r.WithContext(ctx))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	defer cancel()
+	client := srv.Client()
+	client.Timeout = 5 * time.Second
+	// One byte reaches the peer, which withholds all subsequent window
+	// updates by leaving the body unread. The report fits in net/http's
+	// response buffer, so only an explicit flush waits for credit.
+	client.Transport.(*http.Transport).HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: 1}
+	resp, err := client.Post(srv.URL+"/v1/report", "application/json", strings.NewReader(body))
+	requireOK(t, err)
+	defer resp.Body.Close()
+	if resp.ProtoMajor != 2 || resp.StatusCode != 200 {
+		t.Fatal(resp.Proto, resp.Status)
+	}
+	if got := post(h, "reporter", "report", body); got.Code != 429 {
+		t.Fatal("report writer released before flush", got.Code)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancellation did not release buffered response")
+	}
+	if got := post(h, "reporter", "report", body); got.Code != 200 {
+		t.Fatal("tenant writer not released", got.Code)
+	}
+}
 
 func TestStalledReportReleasesTenantWriter(t *testing.T) {
 	for _, early := range []bool{false, true} {
@@ -718,7 +814,7 @@ func TestCancelDuringUpload(t *testing.T) {
 		h.ServeHTTP(w, r.WithContext(ctx))
 	}))
 	defer srv.Close()
-	stalledInspection(t, srv, 400)
+	stalledInspection(t, srv, http.StatusServiceUnavailable)
 }
 
 func TestStalledUploadReleasesVerifierLane(t *testing.T) {
@@ -727,7 +823,7 @@ func TestStalledUploadReleasesVerifierLane(t *testing.T) {
 	srv := inspectionServer(h, "verifier")
 	defer srv.Close()
 	for range 3 {
-		stalledInspection(t, srv, 400)
+		stalledInspection(t, srv, http.StatusServiceUnavailable)
 	}
 }
 

@@ -670,22 +670,26 @@ func TestClockRollbackAfterDeferredExpiry(t *testing.T) {
 func TestServerRejectsConfirmationWhenCommitArrivesAfterExpiry(t *testing.T) {
 	s := queued(t, 0, 1)
 	ctx := t.Context()
-	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{expiresAt}',to_jsonb(clock_timestamp()+interval '400 milliseconds')) WHERE id='p0'`); err != nil {
-		t.Fatal(err)
-	}
-	// The server receives both commands together. Sleep after dispatch,
-	// before the deferred check, as if the client lost its COMMIT reply.
-	tx, err := s.db.Begin(ctx)
+	// The transition uses a fixed, valid sample. The trigger uses
+	// pg_catalog's clock, which we wait to advance past expiry.
+	st, err := s.Inspect(ctx, "p0")
+	requireOK(t, err)
+	p := st.Placement
+	p.ExpiresAt = p.ReservedAt.Add(time.Millisecond)
+	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id=$2", p, p.PlacementID)
+	back := shiftedClock(t, s, p.ReservedAt.Add(time.Microsecond))
+	tx, err := back.db.Begin(ctx)
 	requireOK(t, err)
 	defer tx.Rollback(ctx)
 	if _, err := transition(ctx, tx, pool.Command{Op: "confirm", WorkerID: "node", Realm: "realm", Epoch: 1, PlacementID: "p0", WorkspaceID: "uid"}); err != nil {
 		t.Fatal(err)
 	}
+	awaitDBTime(t, ctx, s, p.ExpiresAt)
 	var pgErr *pgconn.PgError
-	if _, err := tx.Conn().Exec(ctx, "SELECT pg_sleep(0.5); COMMIT"); !errors.As(err, &pgErr) || pgErr.Code != "OS001" {
+	if err := tx.Commit(ctx); !errors.As(err, &pgErr) || pgErr.Code != "OS001" {
 		t.Fatal("deferred lease check", err)
 	}
-	st, err := s.Inspect(ctx, "p0")
+	st, err = s.Inspect(ctx, "p0")
 	if err != nil || st.Placement.Phase != "reserved" {
 		t.Fatal("expired confirmation committed", err, st)
 	}
@@ -694,16 +698,16 @@ func TestServerRejectsConfirmationWhenCommitArrivesAfterExpiry(t *testing.T) {
 func TestLeaseDeadlineFollowsConfirmationThroughCommit(t *testing.T) {
 	s := queued(t, 0, 1)
 	ctx := t.Context()
-	cfg := s.db.Config()
+	st, err := s.Inspect(ctx, "p0")
+	requireOK(t, err)
+	back := shiftedClock(t, s, st.Placement.ExpiresAt.Add(-400*time.Millisecond))
+	cfg := back.db.Config()
 	pause := &pauseCommit{armed: true}
 	cfg.ConnConfig.Tracer = pause
 	db, err := pgxpool.NewWithConfig(ctx, cfg)
 	requireOK(t, err)
 	defer db.Close()
 	other := Service{db: db, provider: make(chan struct{}, 1), routes: map[string]route{"node": {"realm", &heldCleanup{}}}}
-	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{expiresAt}',to_jsonb(clock_timestamp()+interval '400 milliseconds')) WHERE id='p0'`); err != nil {
-		t.Fatal(err)
-	}
 	if err := other.Reconcile(ctx, "p0"); err == nil || pause.armed {
 		t.Fatal("commit not bounded by lease", err)
 	}
@@ -934,5 +938,174 @@ func TestCheckWaitsForUncommittedFence(t *testing.T) {
 	requireOK(t, tx.Commit(ctx))
 	if err := <-done; !errors.Is(err, pool.ErrStale) {
 		t.Fatal(err)
+	}
+}
+
+func TestActiveObservationDoesNotExcludeRenewal(t *testing.T) {
+	s := configured(t)
+	s.routes["node"] = route{"realm", &heldCleanup{}}
+	c := confirmedLease(t, s)
+	observer, err := New(t.Context(), s.db, testRoutes())
+	requireOK(t, err)
+	started, resume := make(chan struct{}), make(chan struct{})
+	observer.routes["node"] = route{"realm", delayedCheck{backend: &heldCleanup{}, after: func(ctx context.Context) error {
+		close(started)
+		select {
+		case <-resume:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	done := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Go(func() { done <- observer.Reconcile(ctx, c.PlacementID) })
+	defer func() { cancel(); wg.Wait() }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("check did not start")
+	}
+	r, err := s.Command(ctx, c)
+	if err != nil || !r.Placement.ExpiresAt.After(c.ExpiresAt) {
+		t.Fatal("observation blocked renewal", err)
+	}
+	close(resume)
+	if err := <-done; !errors.Is(err, pool.ErrStale) {
+		t.Fatal("read result survived renewal", err)
+	}
+	c.ExpiresAt = r.Placement.ExpiresAt
+	token, err := s.guardLease(ctx, &c, s.withGuardLock)
+	requireOK(t, err)
+	if _, err := s.Command(ctx, c); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("live renewal contention is temporary", err)
+	}
+	requireOK(t, s.releaseWrite(c.PlacementID, token))
+	s.mustCommand(t, ctx, c)
+}
+
+func TestRenewalCannotQueueBehindShutdown(t *testing.T) {
+	s := queued(t, 1, 0)
+	b := &heldCleanup{started: make(chan string, 1), resume: make(chan struct{})}
+	s.routes["node"] = route{"realm", b}
+	c := confirmedLease(t, s)
+	s.mustExec(t, t.Context(), "UPDATE openshell_test.placements SET retry_after='infinity' WHERE id='p0'")
+	ctx, cancel := context.WithCancel(t.Context())
+	var group sync.WaitGroup
+	defer func() { cancel(); close(b.resume); group.Wait() }()
+	group.Go(func() {
+		if err := s.Reconcile(t.Context(), "p0"); err != nil {
+			t.Error(err)
+		}
+	})
+	select {
+	case <-b.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cleanup did not start")
+	}
+	cancel()
+	group.Go(func() { s.Run(ctx) })
+	// A drain writer is now waiting for the held Remove.
+	end := time.Now().Add(2 * time.Second)
+	for s.foreground.TryRLock() {
+		s.foreground.RUnlock()
+		if time.Now().After(end) {
+			t.Fatal("drain did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	limited, stop := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer stop()
+	got := make(chan error, 1)
+	group.Go(func() { _, err := s.Command(limited, c); got <- err })
+	select {
+	case err := <-got:
+		if !errors.Is(err, pool.ErrCapacity) && !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("renewal blocked behind shutdown")
+	}
+}
+
+type unreportedWorkspace struct {
+	*heldCleanup
+	after   func(context.Context) error
+	removed string
+}
+
+func (b *unreportedWorkspace) Ensure(ctx context.Context, _ worker.Target) (string, error) {
+	return "returned-uid", b.after(ctx)
+}
+
+func (b *unreportedWorkspace) Remove(_ context.Context, target worker.Target) error {
+	b.removed = target.WorkspaceID
+	return nil
+}
+
+func TestUnreportedWorkspacePinnedOnRejectedConfirmation(t *testing.T) {
+	s := queued(t, 0, 1)
+	b := &unreportedWorkspace{after: func(ctx context.Context) error {
+		_, err := s.Command(ctx, pool.Command{Op: "release", PlacementID: "p0", WorkerID: "node", Realm: "realm", Epoch: 1})
+		return err
+	}}
+	s.routes["node"] = route{"realm", b}
+	if err := s.Reconcile(t.Context(), "p0"); !errors.Is(err, pool.ErrStale) {
+		t.Fatal(err)
+	}
+	requireOK(t, s.Reconcile(t.Context(), "p0"))
+	if b.removed != "returned-uid" {
+		t.Fatalf("removed without pinned identity: %q", b.removed)
+	}
+}
+
+func TestDefiniteCommitRejectionAllowsRetry(t *testing.T) {
+	s := configured(t)
+	s.routes["node"] = route{"realm", &heldCleanup{}}
+	c := confirmedLease(t, s)
+	s.mustExec(t, t.Context(), `CREATE SEQUENCE openshell_test.reject_once;
+ CREATE FUNCTION openshell_test.reject_one_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN IF nextval('openshell_test.reject_once')=1 THEN RAISE EXCEPTION 'constraint' USING ERRCODE='23514'; END IF;RETURN NULL;END $$;
+ CREATE CONSTRAINT TRIGGER reject_one_commit AFTER UPDATE ON openshell_test.placements DEFERRABLE INITIALLY DEFERRED
+ FOR EACH ROW EXECUTE FUNCTION openshell_test.reject_one_commit()`)
+	var cause *pgconn.PgError
+	if _, err := s.Command(t.Context(), c); !errors.As(err, &cause) || cause.Code != "23514" {
+		t.Fatal("expected deferred constraint", err)
+	}
+	s.mustCommand(t, t.Context(), c)
+}
+
+func TestForegroundAdmissionDuringDrain(t *testing.T) {
+	s := &Service{}
+	s.foreground.Lock()
+	defer s.foreground.Unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := s.Reconcile(ctx, "p0"); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err := s.Reconcile(t.Context(), "p0"); !errors.Is(err, pool.ErrCapacity) {
+		t.Fatal(err)
+	}
+}
+
+func TestLostObservationDoesNotReopenLease(t *testing.T) {
+	s := configured(t)
+	s.routes["node"] = route{"realm", &heldCleanup{}}
+	c := confirmedLease(t, s)
+	// Simulate a controller lost after durable admission. No connection
+	// remains to prove it can revalidate an unrecorded expiry.
+	_, err := s.guardLease(t.Context(), &pool.Command{Op: "check", PlacementID: c.PlacementID}, s.withGuardLock)
+	requireOK(t, err)
+	if _, err := s.Command(t.Context(), c); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("revived uncertain lease", err)
+	}
+	c.Op = "release"
+	s.mustCommand(t, t.Context(), c)
+	var remaining int
+	requireOK(t, s.db.QueryRow(t.Context(), "SELECT count(*) FROM openshell_test.check_intents").Scan(&remaining))
+	if remaining != 0 {
+		t.Fatal("fence retained observation intent")
 	}
 }

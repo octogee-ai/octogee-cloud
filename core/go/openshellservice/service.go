@@ -62,6 +62,19 @@ CREATE TABLE IF NOT EXISTS openshell_test.placements (
 -- A deferred expiry rejection can lose its COMMIT response. Keep the
 -- prior lease closed to retries until success, fencing or expiration.
 CREATE TABLE IF NOT EXISTS openshell_test.lease_intents (
+ placement text PRIMARY KEY REFERENCES openshell_test.placements(id), token uuid NOT NULL,
+ blocked boolean NOT NULL DEFAULT true
+);
+-- Existing intents from an interrupted older deployment are ambiguous.
+DO $migration$
+BEGIN
+ IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='openshell_test.lease_intents'::regclass AND attname='blocked' AND NOT attisdropped) THEN
+  ALTER TABLE openshell_test.lease_intents ADD COLUMN blocked boolean NOT NULL DEFAULT true;
+ END IF;
+END $migration$;
+-- An active observation must survive a lost transaction, but a live
+-- observer need not serialize renewals behind a slow provider call.
+CREATE TABLE IF NOT EXISTS openshell_test.check_intents (
  placement text PRIMARY KEY REFERENCES openshell_test.placements(id), token uuid NOT NULL
 );
 -- A transaction-scoped lock disappears on database disconnect, even
@@ -279,7 +292,7 @@ type clockRejection struct{ error }
 type lifecycleTransaction struct {
 	pgx.Tx
 	commitCtx       context.Context
-	commitAttempted bool
+	uncertainCommit bool
 }
 
 func (s *Service) lifecycleTx(ctx context.Context, fn func(*lifecycleTransaction) error) error {
@@ -303,9 +316,16 @@ func (s *Service) lifecycleTx(ctx context.Context, fn func(*lifecycleTransaction
 	if err := tx.commitCtx.Err(); err != nil {
 		return err
 	}
-	tx.commitAttempted = true
 	if err := raw.Commit(tx.commitCtx); err != nil {
 		var dbErr *pgconn.PgError
+		// Only a definitive server rollback allows retry. Connection
+		// failures, statement_completion_unknown and deferred expiry
+		// must keep the old lease closed, even on clock rollback.
+		tx.uncertainCommit = !errors.Is(err, pgx.ErrTxCommitRollback)
+		if errors.As(err, &dbErr) && dbErr.Severity == "ERROR" &&
+			(strings.HasPrefix(dbErr.Code, "23") || dbErr.Code == "40001" || dbErr.Code == "40P01" || dbErr.Code == "P0001") {
+			tx.uncertainCommit = false
+		}
 		if errors.As(err, &dbErr) && dbErr.Code == "OS001" {
 			// The deferred rejection rolled back the observation too.
 			expiry, parseErr := time.Parse(time.RFC3339Nano, dbErr.Detail)
@@ -488,6 +508,7 @@ func transitionAt(ctx context.Context, tx pgx.Tx, c pool.Command, observe func(t
 		if p.Phase == "fenced" {
 			// No lease operation can commit once the fence wins.
 			batch.Queue("DELETE FROM openshell_test.lease_intents WHERE placement=$1", id)
+			batch.Queue("DELETE FROM openshell_test.check_intents WHERE placement=$1", id)
 		}
 		batch.Queue(`INSERT INTO openshell_test.placements(id,body) VALUES($1,$2)
  ON CONFLICT(id) DO UPDATE SET body=excluded.body,retry_after='-infinity'`, id, p)

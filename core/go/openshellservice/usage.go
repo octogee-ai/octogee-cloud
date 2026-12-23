@@ -159,6 +159,28 @@ CREATE OR REPLACE TRIGGER sync_conflict_clock AFTER INSERT OR UPDATE OF conflict
  FOR EACH ROW WHEN (NEW.conflict IS NOT NULL) EXECUTE FUNCTION openshell_test.sync_conflict_clock();
 `
 
+// Keep admission, writes and commit on the caller's budget. Rollback
+// alone gets its own bounded context so cancellation between statements
+// does not cause pgx to discard an otherwise reusable connection.
+func (s *Service) collectTx(ctx context.Context, fn func(pgx.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		_ = tx.Rollback(cleanup)
+	}()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // Collect appends authenticated TEST facts for one boot, numbered from one.
 // The caller derives workerID from the verified client identity. A missing
 // sequence holds the boot pending until late delivery. A contradictory
@@ -186,7 +208,7 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 		return err
 	}
 	var conflict bool
-	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+	err = s.collectTx(ctx, func(tx pgx.Tx) error {
 		markers, err := validateBindings(ctx, tx, placements, events)
 		if err != nil {
 			return err

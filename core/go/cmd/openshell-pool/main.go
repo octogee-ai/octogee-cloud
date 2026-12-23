@@ -216,6 +216,10 @@ func serve(ctx context.Context, server *http.Server, listener net.Listener, runQ
 		}
 	}
 	stopDispatch()
+	// The process is the container namespace init. If provider cleanup
+	// never returns, only process exit can stop it without concurrently
+	// tearing down shared database and credential state.
+	defer forceExitAfter(grace + 10*time.Second)()
 	closeCtx, stop := context.WithTimeout(context.Background(), grace)
 	defer stop()
 	if shutdownErr := server.Shutdown(closeCtx); shutdownErr != nil {
@@ -225,10 +229,19 @@ func serve(ctx context.Context, server *http.Server, listener net.Listener, runQ
 	cancel()
 	// No handler can enter the application after cancel. Wait for those
 	// already inside before run's deferred database close.
+	awaitCleanup(&handlers, stopped)
+	return err
+}
+
+func awaitCleanup(handlers *sync.RWMutex, stopped <-chan struct{}) {
 	handlers.Lock()
 	handlers.Unlock()
 	<-stopped
-	return err
+}
+
+func forceExitAfter(limit time.Duration) func() {
+	timer := time.AfterFunc(limit, func() { os.Exit(1) })
+	return func() { timer.Stop() }
 }
 
 func main() {
