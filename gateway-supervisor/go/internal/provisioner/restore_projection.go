@@ -54,7 +54,13 @@ func (l *LifecycleService) registerMountAgents(ctx context.Context, slug string,
 				return err
 			}
 		}
+		authored, readErr := readWorkspaceIdentity(workspace)
 		created, err := l.RPC.AgentsCreate(ctx, map[string]any{"name": id, "workspace": workspace})
+		if readErr == nil {
+			if err := restoreAuthoredIdentity(workspace, id, authored, func() error { return nil }); err != nil {
+				return err
+			}
+		}
 		if err != nil && !IsAgentAlreadyExistsRPCError(err) {
 			return err
 		}
