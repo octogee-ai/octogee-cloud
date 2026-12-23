@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,10 +51,12 @@ func (d *deploymentReconciler) unmountUser(ctx context.Context, gatewayID, opera
 	return d.surge.Unmount(ctx, pod, gatewayID, operationID, slug)
 }
 
+var errRetirementRetried = errors.New("owned gateway retirement failed and starts again")
+
 func (d *deploymentReconciler) retireOwnedGateway(ctx context.Context, op platformstate.OperationRecord, uid, gatewayID string) (bool, error) {
-	done := false
+	done, retried := false, false
 	err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.retire-owned"}, func(tx *platformstate.Store) error {
-		done = false
+		done, retried = false, false
 		current, err := tx.Journal.GetOperation(ctx, op.ID)
 		if err != nil {
 			return err
@@ -75,15 +80,38 @@ func (d *deploymentReconciler) retireOwnedGateway(ctx context.Context, op platfo
 			if err != nil {
 				return err
 			}
-			if prior == nil || prior.Kind != "retire-gateway" || prior.Input["gatewayId"] != gatewayID || !matchesRetirement(root, *prior) || (prior.Status != "succeeded" && prior.Status != "pending" && prior.Status != "running") {
-				return errors.New("owned gateway retirement proof missing or failed")
+			if prior == nil && op.Kind == "suspend-user" {
+				return pauseClosingGateway(ctx, tx, root, op.ID, d.now().UnixMilli())
+			}
+			if prior == nil || prior.Kind != "retire-gateway" || prior.Input["gatewayId"] != gatewayID || !matchesRetirement(root, *prior) || !slices.Contains([]string{"succeeded", "pending", "running", "failed"}, prior.Status) {
+				return errors.New("owned gateway retirement proof missing")
+			}
+			if prior.Status == "failed" {
+				retried = true
+				return tx.Journal.PatchOperation(ctx, prior.ID, convergence.RearmRetirementPatch(), &platformstate.OperationFence{Revision: prior.Revision, Statuses: []string{"failed"}})
 			}
 			done = prior.Status == "succeeded" && rt == nil
 			return nil
 		}
-		return adminapi.ClaimRetirement(ctx, tx, root, "retire-"+op.ID+"-"+gatewayID, "account-lifecycle", d.now().UnixMilli(), map[string]any{"source": "account-lifecycle", "parentOperationId": op.ID})
+		id := "retire-" + op.ID + "-" + gatewayID
+		if root.RetirementVersion != nil {
+			id += "-" + strconv.Itoa(*root.RetirementVersion)
+		}
+		return adminapi.ClaimRetirement(ctx, tx, root, id, "account-lifecycle", d.now().UnixMilli(), map[string]any{"source": "account-lifecycle", "parentOperationId": op.ID})
 	})
+	if err == nil && retried {
+		// Reporting the failure gives the next retirement the normal backoff.
+		err = errRetirementRetried
+	}
 	return done, err
+}
+
+// closingOwnerPoweredOff reports a computer that cannot run again: its owner is
+// closing their account. Its last health sample no longer matters. retirementVM
+// asks the provider whether it is really off.
+func closingOwnerPoweredOff(owner *platformstate.PlatformUserRecord, rt *platformstate.FleetRegistryRecord) bool {
+	l := owner.AccountLifecycle
+	return l != nil && (l.Status == "deletion_scheduled" || l.Status == "erasing") && poweredOff(rt.VM["status"])
 }
 
 func matchesRetirement(root *platformstate.GatewayRoot, op platformstate.OperationRecord) bool {
@@ -221,10 +249,11 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 				return invalid("guest")
 			}
 		} else {
-			if owner == nil || root.GatewayClass != "isolated" || claim["previousDesiredStatus"] != "paused" || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || (vmhealth.BootRecoveryBlocked(rt) && (vmhealth.SuspendedCheckpointBlocked(rt) || !onlyParkOwner(rt, value(root.BuilderSlug)))) || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
+			if owner == nil || root.GatewayClass != "isolated" || claim["previousDesiredStatus"] != "paused" || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || (vmhealth.BootRecoveryBlocked(rt) && !closingOwnerPoweredOff(owner, rt) && (vmhealth.SuspendedCheckpointBlocked(rt) || !onlyParkOwner(rt, value(root.BuilderSlug)))) || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
 				return invalid("guest")
 			}
-			if rt.VM == nil {
+			absent := adminapi.ClosingWithoutComputer(owner, rt)
+			if rt.VM == nil && !absent {
 				if owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id || rt.VMInstance != nil {
 					return invalid("archive")
 				}
@@ -232,7 +261,7 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 					return err
 				}
 			}
-			if c := owner.Home.Computer; c != nil && (c["gatewayId"] != id || c["instanceId"] != rt.VM["instanceId"]) {
+			if c := owner.Home.Computer; c != nil && !absent && (c["gatewayId"] != id || c["instanceId"] != rt.VM["instanceId"]) {
 				return invalid("computer")
 			}
 		}
@@ -246,6 +275,13 @@ func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (
 		return nil, nil
 	}
 	rt, root := r.rt, r.root
+	if adminapi.ClosingWithoutComputer(r.user, rt) {
+		vm, err := d.unrecordedComputer(ctx, r.user.UID, root.GatewayID)
+		if err == nil && vm != nil {
+			err = errors.New("unrecorded computer still exists")
+		}
+		return nil, err
+	}
 	if rt.VM == nil && r.user != nil && r.user.Home.HomeArchive["phase"] == "archived" && r.user.Home.HomeArchive["gatewayId"] == root.GatewayID {
 		if e := adminapi.ArchivedHomeProof(ctx, d.store, r.user); e != nil {
 			return nil, e

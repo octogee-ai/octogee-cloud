@@ -21,6 +21,7 @@ const (
 	retryLimit            = 3
 	retryHistoryLimit     = 20
 	stallInterval         = int64(30 * time.Minute / time.Millisecond)
+	closingLimit          = int64(time.Hour / time.Millisecond)
 	quickReadinessDelayMs = int64(5_000)
 )
 
@@ -133,12 +134,15 @@ func legacyReadinessDue(op platformstate.OperationRecord, now int64) bool {
 	return now-last >= quickReadinessDelayMs && *op.NextAttemptAt-last == delay
 }
 
-func quickReadinessPoll(op platformstate.OperationRecord, cause error) bool {
+func quickReadinessPoll(op platformstate.OperationRecord, cause error, now int64) bool {
 	if op.Kind == "prewarm-gateway" {
 		return op.Output["prewarmState"] == "booting" || isDependencyWait(cause)
 	}
-	if op.Kind == "erase-user" || op.Kind == "suspend-user" {
-		return isDependencyWait(cause)
+	if accountClosing(op) {
+		// These never park, so a wait that outlasts the stall interval must slow
+		// down here.
+		prior := repeatedFailures(op)
+		return isDependencyWait(cause) && (prior.cause != failureMessage(op.Kind, cause) || now-prior.stuck < stallInterval)
 	}
 	if op.Kind != "migrate-user" || op.Input["durableRebuild"] == true {
 		return false
@@ -168,12 +172,12 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 		classification, message = "terminal", errOpenShellCleanupScope.Error()
 	}
 	a := map[string]any{"attempt": attempts, "startedAt": start, "completedAt": now, "error": message, "classification": classification, "steps": []any{}}
-	fast := quickReadinessPoll(op, cause)
+	fast := quickReadinessPoll(op, cause, now)
 	history := append(slices.Clone(h), a)
-	// At 5s per poll, a sliding window of 20 loses the first three
-	// failures before the 30-minute park deadline. Preserve their timestamps
-	// on the newest attempt only while the entire window is one streak.
-	if fast && len(history) > retryHistoryLimit {
+	// A sliding window of 20 loses the first three failures, at 5s per poll
+	// before the 30-minute park deadline. Preserve their timestamps on the
+	// newest attempt only while the entire window is one streak.
+	if len(history) > retryHistoryLimit {
 		if prior := repeatedFailures(op); prior.streak == len(h) && prior.cause == message {
 			a["stuckSince"], a["stalledSince"] = prior.stuck, prior.stalled
 		}
@@ -210,6 +214,63 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 		return true, nil
 	}
 	return !failed, e
+}
+
+func accountClosing(op platformstate.OperationRecord) bool {
+	return op.Kind == "suspend-user" || op.Kind == "erase-user"
+}
+
+// closingOverdue reports an account closing that runs longer than expected,
+// whether or not its attempts fail: the owner's computer may still cost money,
+// or their data outlives its deadline.
+func (d *deploymentReconciler) closingOverdue(ctx context.Context, op platformstate.OperationRecord, now int64) (bool, error) {
+	due := op.CreatedAt
+	switch op.Kind {
+	case "suspend-user":
+	case "erase-user":
+		if op.NextAttemptAt != nil && *op.NextAttemptAt > now+closingLimit {
+			return false, nil
+		}
+		job, err := d.store.Jobs.GetDeletion(ctx, textField(op.Input, "deletionId"))
+		if err != nil || job == nil {
+			return false, err
+		}
+		due = job.EraseAfter
+	default:
+		return false, nil
+	}
+	return now-due >= closingLimit, nil
+}
+
+func closingOverdueSample(sample adminapi.StalledOperationSample, op platformstate.OperationRecord, active []platformstate.OperationRecord) adminapi.StalledOperationSample {
+	sample.Reason, sample.State = "account-closing", "overdue"
+	sample.QueuedOperations = len(queuedBehind(op, active))
+	return sample
+}
+
+// failedClosings reports the closings that ended as failed while their account
+// is not yet suspended or erased. Nothing retries those.
+func (d *deploymentReconciler) failedClosings(ctx context.Context) ([]adminapi.StalledOperationSample, error) {
+	var samples []adminapi.StalledOperationSample
+	for kind, unfinished := range map[string][]string{
+		"suspend-user": {"suspension_pending", "suspending"},
+		"erase-user":   {"suspension_pending", "suspending", "hibernating"},
+	} {
+		ops, err := d.store.Journal.ListOperationsByKind(ctx, kind, "failed", "rolled-back")
+		if err != nil {
+			return samples, err
+		}
+		for _, op := range ops {
+			job, err := d.store.Jobs.GetDeletion(ctx, textField(op.Input, "deletionId"))
+			if err != nil {
+				return samples, err
+			}
+			if job != nil && slices.Contains(unfinished, job.Status) {
+				samples = append(samples, adminapi.StalledOperationSample{OperationID: op.ID, Kind: op.Kind, Reason: "account-closing-failed", State: "overdue"})
+			}
+		}
+	}
+	return samples, nil
 }
 
 func queuedBehind(op platformstate.OperationRecord, active []platformstate.OperationRecord) []string {
@@ -251,6 +312,10 @@ func (d *deploymentReconciler) observeStalls(ctx context.Context, metrics *admin
 			continue
 		}
 		sample := adminapi.StalledOperationSample{OperationID: op.ID, Kind: op.Kind, State: "retrying"}
+		overdue, e := d.closingOverdue(ctx, op, now)
+		if e != nil {
+			errs = append(errs, e)
+		}
 		if op.StallPark != nil && op.StallPark["resumedAt"] == nil {
 			sample.Reason, sample.State = textField(op.StallPark, "reason"), "parked"
 		} else if (op.Kind == "migrate-user" || op.Kind == "prewarm-gateway") && op.Status == "running" && len(selectOperations([]platformstate.OperationRecord{op}, 1<<62)) == 0 {
@@ -282,13 +347,16 @@ func (d *deploymentReconciler) observeStalls(ctx context.Context, metrics *admin
 				}
 			}
 			if s.stalled <= 0 || s.stalled > now {
+				if overdue {
+					samples = append(samples, closingOverdueSample(sample, op, active))
+				}
 				continue
 			}
 			if s.queued == nil {
 				s.queued = queuedBehind(op, active)
 			}
 			sample.Reason = s.reason
-			park := now-s.stalled >= stallInterval && op.Kind != "erase-user" && op.Kind != "suspend-user"
+			park := now-s.stalled >= stallInterval && !accountClosing(op)
 			if !d.isOperationInFlight(op.ID) {
 				if err := d.journalStall(ctx, op, s, now, park); err != nil {
 					errs = append(errs, err)
@@ -297,10 +365,18 @@ func (d *deploymentReconciler) observeStalls(ctx context.Context, metrics *admin
 				}
 			}
 		}
+		if overdue {
+			samples = append(samples, closingOverdueSample(sample, op, active))
+			continue
+		}
 		sample.QueuedOperations = len(queuedBehind(op, active))
 		samples = append(samples, sample)
 	}
-	metrics.RecordStalledOperations(samples)
+	failed, e := d.failedClosings(ctx)
+	if e != nil {
+		errs = append(errs, e)
+	}
+	metrics.RecordStalledOperations(append(samples, failed...))
 	return errors.Join(errs...)
 }
 
