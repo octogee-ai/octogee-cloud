@@ -1,7 +1,10 @@
 package hosts
 
 import (
+	"context"
 	"errors"
+	"net/http/cgi"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -137,8 +140,8 @@ func TestSyncConflictWaitsForAnAnswer(t *testing.T) {
 		if f.file(resolved, "mine.txt") != "mine" || f.file(resolved, "notes.md") != "notes\nfrom GitHub" {
 			t.Errorf("%s dropped a change that did not conflict", prefer)
 		}
-		if !f.git.contains(t.Context(), project, resolved) || !f.git.contains(t.Context(), upstream, resolved) {
-			t.Errorf("%s rewrote history instead of merging", prefer)
+		if parents := f.work("rev-list", "--parents", "-n", "1", resolved); parents != resolved+" "+project+" "+upstream {
+			t.Errorf("%s rewrote history instead of merging: %s", prefer, parents)
 		}
 	}
 }
@@ -159,6 +162,101 @@ func TestSyncConflictBetweenAFileAndAFolderIsNotChosenForTheOwner(t *testing.T) 
 		if target, _, err := f.combine(project, upstream, prefer); !errors.Is(err, ErrUnresolvable) || target != "" {
 			t.Fatalf("%s: a side was chosen where neither can be kept whole: %q %v", prefer, target, err)
 		}
+	}
+}
+
+const syncLines = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n"
+
+func TestSyncConflictInARenamedFileKeepsTheChosenContent(t *testing.T) {
+	edited := func(line string) string { return strings.Replace(syncLines, "four", line, 1) }
+	for name, sides := range map[string]struct{ github, project map[string]string }{
+		"renamed on GitHub":      {map[string]string{"old.txt": "", "new.txt": edited("github")}, map[string]string{"old.txt": edited("project")}},
+		"renamed in the project": {map[string]string{"old.txt": edited("github")}, map[string]string{"old.txt": "", "new.txt": edited("project")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSyncFixture(t)
+			base := f.commit("main", map[string]string{"old.txt": syncLines, "app.js": "one\n"})
+			f.work("branch", "project", base)
+			upstream := f.commit("main", sides.github)
+			project := f.commit("project", sides.project)
+			if target, conflicts, err := f.combine(project, upstream, ""); err != nil || target != "" || !slices.Equal(conflicts, []string{"new.txt"}) {
+				t.Fatalf("the conflict must be reported: %q %v %v", target, conflicts, err)
+			}
+			for prefer, want := range map[string]string{PreferProject: edited("project"), PreferGithub: edited("github")} {
+				resolved, _, err := f.combine(project, upstream, prefer)
+				if err != nil {
+					t.Fatalf("%s: %v", prefer, err)
+				}
+				if got := f.file(resolved, "new.txt"); got != strings.TrimSpace(want) || f.file(resolved, "old.txt") != "" {
+					t.Errorf("%s lost the file or kept the wrong content: %q", prefer, got)
+				}
+			}
+		})
+	}
+}
+
+func TestSyncDoesNotOfferASideWhenNeitherHoldsAllItsWork(t *testing.T) {
+	f := newSyncFixture(t)
+	base := f.commit("main", map[string]string{"old.txt": syncLines})
+	f.work("branch", "project", base)
+	upstream := f.commit("main", map[string]string{"old.txt": "", "new.txt": syncLines})
+	project := f.commit("project", map[string]string{"old.txt": syncLines + "nine\n", "new.txt": "another file of the same name\n"})
+	for _, prefer := range []string{"", PreferProject, PreferGithub} {
+		target, conflicts, err := f.combine(project, upstream, prefer)
+		if !errors.Is(err, ErrUnresolvable) || target != "" || !slices.Contains(conflicts, "new.txt") {
+			t.Fatalf("%q: choosing a side would drop the edit to old.txt: %q %v %v", prefer, target, conflicts, err)
+		}
+	}
+}
+
+func TestSyncReportsAFailedGitCommandAsAFailure(t *testing.T) {
+	f := newSyncFixture(t)
+	project := f.commit("main", map[string]string{"app.js": "one\n"})
+	f.work("checkout", "-q", "--orphan", "replaced")
+	replaced := f.commit("replaced", map[string]string{"app.js": "two\n"})
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	in := GithubCheckpointSync{Workspace: "team", Branch: "main", Upstream: replaced}
+	_, _, stopped := f.git.combine(cancelled, in, project)
+	_, stoppedQuestion := f.git.ask(cancelled, "merge-base", project, replaced)
+	_, badEntry := f.git.resolve(t.Context(), project+"^{tree}", 2, []mergeConflict{{path: "app.js", stages: [4]string{2: "not an entry"}}})
+	for name, err := range map[string]error{"stopped sync": stopped, "stopped history question": stoppedQuestion, "failed update-index": badEntry} {
+		if err == nil || errors.Is(err, ErrUnrelated) || errors.Is(err, ErrUnresolvable) {
+			t.Errorf("%s must be an error the caller can retry, not an answer about the project: %v", name, err)
+		}
+	}
+}
+
+func TestSyncPushOnlyMovesTheBranchItRead(t *testing.T) {
+	f := newSyncFixture(t)
+	first := f.commit("main", map[string]string{"app.js": "one\n"})
+	head := f.commit("main", map[string]string{"app.js": "two\n"})
+	target := f.commit("main", map[string]string{"app.js": "three\n"})
+	store := t.TempDir()
+	remote := filepath.Join(store, "project.git")
+	f.work("init", "-q", "--bare", remote)
+	f.work("--git-dir="+remote, "config", "http.receivepack", "true")
+	server := httptest.NewServer(&cgi.Handler{Path: "/usr/bin/git", Args: []string{"http-backend"}, Env: []string{"GIT_PROJECT_ROOT=" + store, "GIT_HTTP_EXPORT_ALL=1"}})
+	t.Cleanup(server.Close)
+	f.work("push", "-q", remote, head+":refs/heads/private")
+	branch := func() string {
+		return f.work("--git-dir="+remote, "for-each-ref", "--format=%(objectname)", "refs/heads/private")
+	}
+	push := func() error {
+		return f.git.advance(t.Context(), server.URL+"/project.git", "user:fixture", "private", head, target)
+	}
+
+	f.work("--git-dir="+remote, "update-ref", "refs/heads/private", first)
+	if err := push(); !errors.Is(err, ErrCheckpointChanged) || branch() != first {
+		t.Fatalf("a rewound branch must stay rewound: %v, now at %s", err, branch())
+	}
+	f.work("--git-dir="+remote, "update-ref", "-d", "refs/heads/private")
+	if err := push(); !errors.Is(err, ErrCheckpointChanged) || branch() != "" {
+		t.Fatalf("a deleted branch must stay deleted: %v, now at %q", err, branch())
+	}
+	f.work("--git-dir="+remote, "update-ref", "refs/heads/private", head)
+	if err := push(); err != nil || branch() != target {
+		t.Fatalf("an unchanged branch must move: %v, now at %s", err, branch())
 	}
 }
 

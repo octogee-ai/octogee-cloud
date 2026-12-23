@@ -46,7 +46,7 @@ func (g checkpointGit) run(ctx context.Context, remote, auth string, args ...str
 	defer cancel()
 	out, err := g.command(bounded, remote, auth, args...).Output()
 	if err != nil {
-		if args[0] == "push" && (strings.Contains(string(out), "non-fast-forward") || strings.Contains(string(out), "fetch first")) {
+		if args[0] == "push" && (strings.Contains(string(out), "non-fast-forward") || strings.Contains(string(out), "fetch first") || strings.Contains(string(out), "stale info")) {
 			return "", ErrDiverged
 		}
 		return "", errors.New("checkpoint git " + args[0] + " failed")
