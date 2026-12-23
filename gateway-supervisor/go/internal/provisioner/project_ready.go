@@ -26,17 +26,6 @@ func validateMount(s *BrokerUserSnapshot, uid, slug, gw string) error {
 	return nil
 }
 
-func runningAccounts(raw any, slug string) []string {
-	var running []string
-	rows, _ := asMap(asMap(raw)["channelAccounts"])["mattermost"].([]any)
-	for _, row := range rows {
-		if id, _ := asMap(row)["accountId"].(string); ownedAccount(id, slug) && asMap(row)["running"] == true {
-			running = append(running, id)
-		}
-	}
-	return running
-}
-
 func mattermostAccount(raw any, id string) map[string]any {
 	status := asMap(raw)
 	data := asMap(status["channelAccounts"])["mattermost"]

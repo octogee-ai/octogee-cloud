@@ -67,7 +67,6 @@ type MigrationHTTPState struct {
 	transferMuxes   map[netip.AddrPort]*transferMux
 	rsyncAttempts   map[transferScope]rsyncAttempt
 	verifiedExports map[string]sourceExportReceipt
-	drainMu         sync.Mutex
 	activeRelease   *activeSurgeRelease
 }
 
@@ -539,12 +538,6 @@ func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, 500, map[string]string{"error": "channel quiescence not confirmed"})
 			return
 		}
-		if !m.isIsolatedGateway() {
-			if err := m.recordDrain(env.Slug, env.MigrationID); err != nil {
-				writeJSON(w, 500, map[string]string{"error": "source drain not recorded"})
-				return
-			}
-		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"migrationId":  env.MigrationID,
@@ -969,10 +962,6 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 	}
 	if _, err := m.voiceTransition(r.Context(), env.Slug, env.MigrationID, "resume"); err != nil {
 		writeJSON(w, 500, map[string]string{"error": "voice resume failed"})
-		return
-	}
-	if err := m.releaseDrain(env.Slug, nil); err != nil {
-		writeJSON(w, 500, map[string]string{"error": "source drain not released"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"migrationId": env.MigrationID, "slug": env.Slug, "resumed": true})
