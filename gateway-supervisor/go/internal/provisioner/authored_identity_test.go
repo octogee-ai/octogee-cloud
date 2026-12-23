@@ -159,6 +159,17 @@ func TestMoveKeepsAuthoredAgentIdentities(t *testing.T) {
 	}
 }
 
+func TestMoveLeavesTrackedFilesUnchanged(t *testing.T) {
+	m := newAuthoredMove(t)
+	if err := m.restore(t); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.register(t); err != nil {
+		t.Fatal(err)
+	}
+	m.wantAuthored(t)
+}
+
 func TestMoveContinuesAfterAnInterruptedRegistration(t *testing.T) {
 	m := newAuthoredMove(t)
 	if err := m.restore(t); err != nil {
@@ -174,10 +185,50 @@ func TestMoveContinuesAfterAnInterruptedRegistration(t *testing.T) {
 	if got := m.read(t, freshCoach, "IDENTITY.md"); got != authoredIdentities[freshCoach].registered {
 		t.Errorf("restore without authority changed the identity to %q", got)
 	}
+	edited := authoredIdentities[freshCoach].registered + "I also like boats.\n"
+	edit := func() error {
+		m.write(t, freshCoach, "IDENTITY.md", edited)
+		return nil
+	}
+	if err := m.restoreCheckout(t.Context(), "alice", "", "workspace", m.commits["workspace"], false, edit); !errors.Is(err, errRestoreDrift) {
+		t.Errorf("restore during an owner edit = %v, want it refused", err)
+	}
+	if got := m.read(t, freshCoach, "IDENTITY.md"); got != edited {
+		t.Errorf("restore replaced the owner's edit with %q", got)
+	}
+	m.write(t, freshCoach, "IDENTITY.md", authoredIdentities[freshCoach].registered)
+	m.git(m.workspaces[freshCoach], "checkout", "-q", "-b", "elsewhere")
+	if err := m.restore(t); err == nil {
+		t.Error("restored a checkout on another branch")
+	}
+	if got := m.read(t, freshCoach, "IDENTITY.md"); got != authoredIdentities[freshCoach].registered {
+		t.Errorf("refused restore changed the identity to %q", got)
+	}
+	m.git(m.workspaces[freshCoach], "checkout", "-q", "main")
 	if err := m.restore(t); err != nil {
 		t.Fatal(err)
 	}
 	m.wantAuthored(t)
+}
+
+func TestMoveDoesNotRegisterAnAgentWithAnUnreadableIdentity(t *testing.T) {
+	m := newAuthoredMove(t)
+	if err := m.restore(t); err != nil {
+		t.Fatal(err)
+	}
+	identity := filepath.Join(m.workspaces[freshCoach], "IDENTITY.md")
+	if err := os.Chmod(identity, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(identity); err == nil {
+		t.Skip("this user can read every file")
+	}
+	if err := m.register(t); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("registration = %v, want the read error", err)
+	}
+	if m.rpc.cfg != nil {
+		t.Errorf("registered %v without a copy of the identity", m.rpc.cfg)
+	}
 }
 
 func TestMoveRefusesOwnerEditsBesideARegisteredName(t *testing.T) {

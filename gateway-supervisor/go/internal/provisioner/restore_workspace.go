@@ -251,19 +251,18 @@ func (l *LifecycleService) restoreCheckoutWithLog(ctx context.Context, slug, pro
 	clean := func() bool {
 		return identityOK() && matches("", "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all")
 	}
+	atCommit := matches(commit, "rev-parse", "HEAD")
+	if !atCommit && (mounted || !identityOK() || !matches(commit, "rev-parse", "refs/remotes/origin/"+branch+"^{commit}") || !matches("", "merge-base", "--is-ancestor", "HEAD", commit)) {
+		return errRestoreDrift
+	}
 	if !mounted {
-		if content, err := readWorkspaceIdentity(dir); err == nil && registeredIdentity(content, agentID) {
-			if authored, err := outputAt("", "cat-file", "blob", "HEAD:"+identityFile); err == nil {
-				if err := restoreAuthoredIdentity(dir, agentID, authored, check); err != nil {
-					return err
-				}
-			}
+		if err := undoRegistration(dir, agentID, identityOK, check, func() (string, error) {
+			return outputAt("", "cat-file", "blob", "HEAD:"+identityFile)
+		}); err != nil {
+			return err
 		}
 	}
-	if !matches(commit, "rev-parse", "HEAD") {
-		if mounted || !identityOK() || !matches(commit, "rev-parse", "refs/remotes/origin/"+branch+"^{commit}") || !matches("", "merge-base", "--is-ancestor", "HEAD", commit) {
-			return errRestoreDrift
-		}
+	if !atCommit {
 		if project == "" && !matches("", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD", commit, "--", MigratingInPinFile, MountedMarkerFile) {
 			if err := retireMarkersAndAdvance(dir, metadata, commit, clean(), runAt, check, func() error { return verify(ctx) }); err != nil {
 				return err
