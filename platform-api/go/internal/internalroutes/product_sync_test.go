@@ -3,17 +3,29 @@ package internalroutes
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/projects"
 )
 
-type syncStore struct{ *mockPlatformStore }
+type syncStore struct {
+	*mockPlatformStore
+	reads, failAt int
+}
 
-func (s syncStore) PatchWorkspaceProject(_ context.Context, slug, pid string, patch map[string]any, _ string) error {
+func (s *syncStore) GetWorkspaceProject(ctx context.Context, slug, pid string) (*platformstate.WorkspaceProject, error) {
+	if s.reads++; s.reads == s.failAt {
+		return nil, errors.New("store unavailable")
+	}
+	return s.mockPlatformStore.GetWorkspaceProject(ctx, slug, pid)
+}
+
+func (s *syncStore) PatchWorkspaceProject(_ context.Context, slug, pid string, patch map[string]any, _ string) error {
 	s.projs[slug+"/"+pid].RepoSource = agentObject(patch["repoSource"])
 	return nil
 }
@@ -25,10 +37,14 @@ type testSyncer struct {
 	conflicts []string
 	calls     []hosts.GithubCheckpointSync
 	pushed    int
+	during    func()
 }
 
 func (s *testSyncer) SyncCheckpoint(_ context.Context, in hosts.GithubCheckpointSync, token string, check func() error) (hosts.GithubSyncResult, error) {
 	s.calls = append(s.calls, in)
+	if s.during != nil {
+		s.during()
+	}
 	if token != "fixture" {
 		return hosts.GithubSyncResult{}, hosts.ErrCheckpointChanged
 	}
@@ -68,7 +84,8 @@ func TestGithubSync(t *testing.T) {
 	p := store.projs["team/app"]
 	p.RepoSource = map[string]any{"provider": "github", "owner": "acme", "repo": "demo", "workingCopy": map[string]any{"ready": true, "repositoryId": 15, "id": id, "baseBranch": "main", "baseCommit": base, "pullRequestUrl": "https://github.com/acme/demo/pull/4"}}
 	syncer := &testSyncer{head: head}
-	d.Store, d.Syncer = syncStore{store}, syncer
+	reading := &syncStore{mockPlatformStore: store}
+	d.Store, d.Syncer = reading, syncer
 	d.ReadFreshToken = func(context.Context, string, string) (string, string, error) { return "fixture", "", nil }
 	d.Github = projects.NewGithubClient(&http.Client{Transport: transport})
 	h := NewPlatformStateAPIHandler(d)
@@ -125,6 +142,15 @@ func TestGithubSync(t *testing.T) {
 	if asked["state"] != "conflict" || asked["head"] != head || asked["fileCount"] != float64(2) || len(asked["files"].([]any)) != 1 || asked["resolvable"] != true || recorded() != next || syncer.pushed != 1 {
 		t.Fatalf("a conflict must ask and change nothing: %v", asked)
 	}
+	owner := p.OwnerUID
+	syncer.during = func() { p.OwnerUID = "u2" }
+	if out := call(request(next, ""), 409); out["files"] != nil {
+		t.Fatalf("a former owner must not see the project's files: %v", out)
+	}
+	p.OwnerUID, syncer.during = owner, nil
+	reading.reads, reading.failAt = 0, 2
+	call(request(next, ""), 503)
+	reading.failAt = 0
 	answer := func(seenHead, seenUpstream string) string {
 		return request(next, `,"resolve":{"prefer":"project","head":"`+seenHead+`","upstream":"`+seenUpstream+`"}`)
 	}

@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -143,7 +142,7 @@ func (g checkpointGit) describe(ctx context.Context, head, upstream string, conf
 			}
 		}
 	}
-	names, answerable := []string{}, true
+	names, seen, answerable := []string{}, map[string]bool{}, true
 	for _, c := range conflicts {
 		path, known := c.path, false
 		for _, stage := range []int{2, 3} {
@@ -159,7 +158,8 @@ func (g checkpointGit) describe(ctx context.Context, head, upstream string, conf
 				path = path[:at]
 			}
 		}
-		if !slices.Contains(names, path) {
+		if !seen[path] {
+			seen[path] = true
 			names = append(names, path)
 		}
 	}

@@ -16,6 +16,8 @@ import (
 
 const syncConflictNames = 50
 
+var errStore = errors.New("store unavailable")
+
 type githubSync struct {
 	d          PlatformStateAPIDeps
 	in         hosts.GithubCheckpointSync
@@ -28,7 +30,7 @@ type githubSync struct {
 func (x *githubSync) current(ctx context.Context) (*platformstate.WorkspaceProject, error) {
 	p, err := x.d.Store.GetWorkspaceProject(ctx, x.in.Workspace, x.slug)
 	if err != nil {
-		return nil, err
+		return nil, errStore
 	}
 	src := map[string]any{}
 	if p != nil {
@@ -104,17 +106,21 @@ func (x *githubSync) run(ctx context.Context, answer map[string]any) (map[string
 		_, err := x.current(ctx)
 		return err
 	})
-	switch {
-	case errors.Is(err, hosts.ErrUnrelated):
-		return map[string]any{"state": "unrelated", "upstream": x.in.Upstream}, nil
-	case err != nil && !errors.Is(err, hosts.ErrUnresolvable):
+	unrelated, unresolvable := errors.Is(err, hosts.ErrUnrelated), errors.Is(err, hosts.ErrUnresolvable)
+	if err != nil && !unrelated && !unresolvable {
 		return nil, err
-	case err != nil || len(result.Conflicts) > 0:
-		return map[string]any{"state": "conflict", "upstream": x.in.Upstream, "head": result.Head, "files": hosts.ConflictNames(result.Conflicts, syncConflictNames), "fileCount": len(result.Conflicts), "resolvable": err == nil}, nil
 	}
-	p, err := x.current(ctx)
-	if err != nil {
-		return nil, err
+	// The project can change hands while Git runs. Its file names are only for
+	// the owner.
+	p, gone := x.current(ctx)
+	if gone != nil {
+		return nil, gone
+	}
+	switch {
+	case unrelated:
+		return map[string]any{"state": "unrelated", "upstream": x.in.Upstream}, nil
+	case unresolvable || len(result.Conflicts) > 0:
+		return map[string]any{"state": "conflict", "upstream": x.in.Upstream, "head": result.Head, "files": hosts.ConflictNames(result.Conflicts, syncConflictNames), "fileCount": len(result.Conflicts), "resolvable": !unresolvable}, nil
 	}
 	source := maps.Clone(p.RepoSource)
 	copy := maps.Clone(agentObject(source["workingCopy"]))
@@ -169,18 +175,26 @@ func syncGithubProject(w http.ResponseWriter, r *http.Request, d PlatformStateAP
 		x.d.Github = projects.NewGithubClient(nil)
 	}
 	if _, err = x.current(r.Context()); err != nil {
-		server.WriteError(w, 409, "checkpoint_changed")
+		writeSyncError(w, err)
 		return
 	}
 	result, err := x.run(r.Context(), answer)
+	if err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	server.WriteJSON(w, 200, result)
+}
+
+func writeSyncError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errReconnect):
 		server.WriteError(w, 422, "needs_reconnect")
 	case errors.Is(err, hosts.ErrCheckpointChanged):
 		server.WriteError(w, 409, "checkpoint_changed")
-	case err != nil:
-		server.WriteError(w, 502, "github_sync_failed")
+	case errors.Is(err, errStore):
+		server.WriteError(w, 503, "store_unavailable")
 	default:
-		server.WriteJSON(w, 200, result)
+		server.WriteError(w, 502, "github_sync_failed")
 	}
 }
