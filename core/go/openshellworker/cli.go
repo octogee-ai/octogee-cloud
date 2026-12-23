@@ -20,6 +20,9 @@ func (c *Client) command(ctx context.Context, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cfg := c.config
+	if cfg.ValidateCredentials(time.Now()) != nil {
+		return nil, errCLI
+	}
 	argv := append([]string{"--gateway", cfg.Gateway, "--gateway-endpoint", cfg.Endpoint}, args...)
 	cmd := isolatedCLI(ctx, cfg.Binary, argv)
 	if cmd == nil {

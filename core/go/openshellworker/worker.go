@@ -28,9 +28,22 @@ import (
 // non-default workspace with no members. Pin its provider ID at bootstrap
 // outside this service. Do not learn either it or the role from live output.
 type Config struct {
+	CredentialCheck                                *func(time.Time) error `json:"-"`
 	Realm, Binary, Endpoint, Gateway, ClientTLSDir string
 	AdminSubject, AdminRole, IdentityProvider      string
 	SentinelName, SentinelID                       string
+}
+
+// The optional check is local to a startup snapshot. Keep Config comparable.
+func (cfg Config) ValidateCredentials(now time.Time) error {
+	if cfg.CredentialCheck == nil {
+		return nil
+	}
+	check := *cfg.CredentialCheck
+	if check == nil {
+		return errCLI
+	}
+	return check(now)
 }
 
 // Target comes from a durable reservation. Subject is the gateway attribution,

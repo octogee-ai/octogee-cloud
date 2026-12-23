@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# Linux CI only. Run the rendered controller against a private, disposable
+# PostgreSQL socket and synthetic TLS credentials without reaching any worker.
+set -euo pipefail
+image=${1:?expected local image}
+fixture=${2:?expected rendered pool.json}
+# The supervisor retains the private directory and UUID for fallback cleanup.
+if [[ $# == 4 ]]; then
+  work=$3
+  owner=$4
+  [[ "$owner" =~ ^[a-f0-9-]{36}$ && "$work" == /tmp/openshell-"$owner"-* && "${work##*/}" == "${work#/tmp/}" && -d "$work" && ! -L "$work" ]]
+else
+  work=$(mktemp -d)
+  owner=$(cat /proc/sys/kernel/random/uuid)
+fi
+name="openshell-fixture-$(cat /proc/sys/kernel/random/uuid)"
+container_id=
+network_id=
+# shellcheck source=charts/openshell-pool/checks/fixture-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/fixture-lib.sh"
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
+mkdir -p "$work"/{socket,pool/{config,clients,server,database}}
+chmod 0711 "$work/socket"
+unset PGSERVICE PGSERVICEFILE PGHOSTADDR PGOPTIONS PGDATABASE PGUSER PGPASSFILE PGPASSWORD
+initdb -D "$work/db" -A trust --no-locale -E UTF8 >/dev/null
+(
+  trap '' TERM HUP INT
+  pg_ctl -D "$work/db" -o "-k $work/socket -h '' -p 5432" -l "$work/log" -w start
+)
+export PGHOST="$work/socket" PGPORT=5432
+createdb -h "$PGHOST" -p "$PGPORT" openshell_pool_test
+createuser -h "$PGHOST" -p "$PGPORT" --no-login cloudsqladmin
+createdb -h "$PGHOST" -p "$PGPORT" -O cloudsqladmin cloudsqladmin
+if psql -X -h "$PGHOST" -p "$PGPORT" -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql; then
+  echo 'Bootstrap allowed cross-database PUBLIC access' >&2
+  exit 1
+fi
+# Only this private fixture owns the maintenance database.
+psql -X -h "$PGHOST" -p "$PGPORT" -v ON_ERROR_STOP=1 -d postgres -c 'REVOKE CONNECT ON DATABASE postgres FROM PUBLIC'
+if psql -X -h "$PGHOST" -p "$PGPORT" -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql; then
+  echo 'Bootstrap allowed template1 access' >&2
+  exit 1
+fi
+psql -X -h "$PGHOST" -p "$PGPORT" -v ON_ERROR_STOP=1 -d postgres -c 'REVOKE CONNECT ON DATABASE template1 FROM PUBLIC'
+if psql -h "$PGHOST" -p "$PGPORT" -X -d postgres -f terraform/openshell-test/bootstrap.sql; then
+  echo 'Bootstrap accepted the wrong database' >&2
+  exit 1
+fi
+psql -h "$PGHOST" -p "$PGPORT" -X -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql
+# The collector test owns a fresh schema and releases it before startup.
+(
+  cd core/go
+  export OCTOGEE_METER_TEST_POSTGRES_DSN="postgresql://openshell_pool_app@/openshell_pool_test?host=$PGHOST&sslmode=disable"
+  go test -race -count=1 ./openshellproducer ./cmd/openshell-meter
+)
+cp "$fixture" "$work/pool/config/pool.json"
+mkdir -p "$work/pool/serving-roots"
+create_root() {
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+    -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign \
+    -subj "/CN=$1" -keyout "$work/$1.key" -out "$work/$1.crt"
+}
+issue_pair() {
+  local dir=$1 issuer=$2 subject=$3 usage=$4
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -subj "/CN=$subject" -keyout "$dir/tls.key" -out "$work/leaf.csr"
+  printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=%s\nsubjectAltName=DNS:%s\n' "$usage" "$subject" > "$work/extensions"
+  openssl x509 -req -days 1 -CA "$work/$issuer.crt" -CAkey "$work/$issuer.key" -CAcreateserial \
+    -in "$work/leaf.csr" -extfile "$work/extensions" -out "$dir/tls.crt"
+}
+create_root serving
+create_root clients
+cp "$work/serving.crt" "$work/pool/serving-roots/ca.crt"
+cp "$work/clients.crt" "$work/pool/clients/ca.crt"
+issue_pair "$work/pool/server" serving openshell-pool.octogee-openshell-test.svc serverAuth
+for id in east west; do
+  route="$work/routes/$id/openshell/gateways/openshell/mtls"
+  mkdir -p "$route"
+  create_root "$id-server"
+  create_root "$id-admin"
+  cp "$work/$id-server.crt" "$route/ca.crt"
+  cp "$work/$id-admin.crt" "$route/admin-ca.crt"
+  issue_pair "$route" "$id-admin" "cleaner-$id" clientAuth
+  pin=$(openssl x509 -in "$route/tls.crt" -outform DER | sha256sum)
+  jq -e --arg id "$id" --arg pin "${pin%% *}" 'select(.adminPins[$id] != null) | .adminPins[$id]=$pin' \
+    "$work/pool/config/pool.json" > "$work/rendered"
+  mv "$work/rendered" "$work/pool/config/pool.json"
+done
+socket=/cloudsql/example-test:us-central1:octogee-platform-test
+echo "postgresql://openshell_pool_app@/openshell_pool_test?host=$socket&sslmode=disable" > "$work/pool/database/url"
+chmod -R a+rX "$work/pool" "$work/routes"
+admin_key="$work/routes/east/openshell/gateways/openshell/mtls/tls.key"
+cp "$admin_key" "$work/correct.key"
+cp "$work/pool/server/tls.key" "$admin_key"
+# Docker arbitrates concurrent allocations. Keep each fixture on an
+# internal RFC1918 /28 and retry only a collision with an existing pool.
+for _ in {1..12}; do
+  prefix="10.$((192 + RANDOM % 64)).$((RANDOM % 256))"
+  base=$((16 * (RANDOM % 16)))
+  if create_owned network create --label "fixture-owner=$owner" --internal \
+    --subnet "$prefix.$base/28" "$name" 2>"$work/network.log"; then
+    created_network=$(<"$work/created")
+    [[ "$created_network" =~ ^[a-f0-9]{64}$ ]]
+    network_id=$created_network
+    ip="$prefix.$((base+2))"
+    break
+  fi
+  grep -qi 'overlap' "$work/network.log" || break
+done
+if [[ -z "$network_id" ]]; then
+  cat "$work/network.log" >&2
+  exit 1
+fi
+create_owned create --label "fixture-owner=$owner" --pull=never --name "$name" --network "$network_id" --ip "$ip" \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777 --cap-drop=ALL --read-only --security-opt=no-new-privileges -e POD_IP="$ip" \
+  --mount "type=bind,src=$work/socket,dst=$socket,readonly" \
+  --mount "type=bind,src=$work/pool,dst=/etc/pool,readonly" \
+  --mount "type=bind,src=$work/routes,dst=/var/run/openshell,readonly" \
+  "$image" /etc/pool/config/pool.json
+created_container=$(<"$work/created")
+[[ "$created_container" =~ ^[a-f0-9]{64}$ ]]
+container_id=$created_container
+docker start "$container_id"
+if [[ $(wait_container "$container_id") != 1 ]] ||
+    ! docker logs "$container_id" 2>&1 | grep -F 'invalid worker admin identity' >/dev/null; then
+  echo 'Startup did not reject a mismatched admin key' >&2
+  exit 1
+fi
+cp "$work/correct.key" "$admin_key"
+swap_routes() {
+  mv "$work/routes/east" "$work/east"
+  mv "$work/routes/west" "$work/routes/east"
+  mv "$work/east" "$work/routes/west"
+}
+swap_routes
+docker start "$container_id"
+if [[ $(wait_container "$container_id") != 1 ]] ||
+    ! docker logs "$container_id" 2>&1 | grep -F 'worker admin pin mismatch' >/dev/null; then
+  echo 'Startup did not reject exchanged worker Secrets' >&2
+  exit 1
+fi
+swap_routes
+docker start "$container_id"
+for _ in {1..30}; do
+  if docker exec "$container_id" /usr/local/bin/openshell-pool ready; then
+    # A second controller started inside the running container cannot
+    # own the lifetime of that PID namespace and must refuse startup.
+    if output=$(docker exec "$container_id" /usr/local/bin/openshell-pool /etc/pool/config/pool.json 2>&1) ||
+        [[ "$output" != *"PID 1 in its own Linux container"* ]]; then
+      echo 'Controller did not enforce its PID namespace contract' >&2
+      exit 1
+    fi
+    routes=$(psql -h "$PGHOST" -p "$PGPORT" -XAt -d openshell_pool_test -c 'SELECT count(*) FROM openshell_test.routes')
+    if [[ "$routes" != 2 ]]; then
+      echo "Expected 2 fixture routes, found $routes" >&2
+      docker logs "$container_id" >&2
+      exit 1
+    fi
+    exit 0
+  fi
+  sleep 1
+done
+docker logs "$container_id"
+exit 1
