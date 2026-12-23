@@ -143,6 +143,13 @@ class Worker(unittest.TestCase):
             with self.subTest(ca=name), self.assertRaises(ValueError):
                 worker.validate(vm, self.identity, bundle)
 
+    def volume(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        return path, self.simulate_volume(path)
+
+    def initialize(self, path):
+        worker.initialize(path, self.identity, os.getuid())
+
     def simulate_volume(self, path):
         # Simulate Linux mount metadata and root ownership around real files.
         from types import SimpleNamespace
@@ -173,15 +180,13 @@ class Worker(unittest.TestCase):
         return self.enterContext(mock.patch.object(worker, "mount_id", return_value=50))
 
     def test_prepare_refuses_inaccessible_or_substituted_volume_before_writing(self):
-        with tempfile.TemporaryDirectory() as p:
-            path = Path(p)
-            mounted = self.simulate_volume(path)
-            for mode, identifier in ((0o700, 50), (0o755, 51)):
-                path.chmod(mode)
-                mounted.return_value = identifier
-                with self.subTest(mode=mode, identifier=identifier), self.assertRaises(ValueError):
-                    worker.initialize(path, self.identity, os.getuid())
-                self.assertEqual(list(path.iterdir()), [])
+        path, mounted = self.volume()
+        for mode, identifier in ((0o700, 50), (0o755, 51)):
+            path.chmod(mode)
+            mounted.return_value = identifier
+            with self.subTest(mode=mode, identifier=identifier), self.assertRaises(ValueError):
+                self.initialize(path)
+            self.assertEqual(list(path.iterdir()), [])
 
     def test_mount_replaced_after_validation_cannot_redirect_writes_or_reads(self):
         with tempfile.TemporaryDirectory() as p:
@@ -197,7 +202,7 @@ class Worker(unittest.TestCase):
                 return result
 
             with mock.patch.object(worker, "state_device", replace):
-                worker.initialize(path, self.identity, os.getuid())
+                self.initialize(path)
             self.assertEqual(list(path.iterdir()), [])
             self.assertTrue((original / "data").is_dir())
             with worker.directory(original) as root:
@@ -207,175 +212,155 @@ class Worker(unittest.TestCase):
                 self.assertEqual(worker.read_identity(root), self.identity)
 
     def test_marker_must_be_on_the_same_mount_and_not_a_link(self):
-        with tempfile.TemporaryDirectory() as p:
-            path = Path(p)
-            mounted = self.simulate_volume(path)
-            worker.initialize(path, self.identity, os.getuid())
-            with worker.directory(path, traverse=True) as root:
-                mounted.side_effect = lambda fd: 50 if fd == root else 51
-                with self.assertRaises(ValueError):
-                    worker.read_identity(root)
-                mounted.side_effect = None
-                marker = path / "identity.json"
-                marker.rename(path / "other")
-                marker.symlink_to("other")
-                with self.assertRaises(OSError):
-                    worker.read_identity(root)
+        path, mounted = self.volume()
+        self.initialize(path)
+        with worker.directory(path, traverse=True) as root:
+            mounted.side_effect = lambda fd: 50 if fd == root else 51
+            with self.assertRaises(ValueError):
+                worker.read_identity(root)
+            mounted.side_effect = None
+            marker = path / "identity.json"
+            marker.rename(path / "other")
+            marker.symlink_to("other")
+            with self.assertRaises(OSError):
+                worker.read_identity(root)
 
     def test_prepare_refuses_redirected_data_before_chown(self):
-        with tempfile.TemporaryDirectory() as p:
-            path = Path(p)
-            mounted = self.simulate_volume(path)
-            mounted.side_effect = lambda fd: 50 if os.path.samestat(os.fstat(fd), path.stat()) else 51
-            with mock.patch.object(os, "fchown") as chown, self.assertRaises(ValueError):
-                worker.initialize(path, self.identity, os.getuid())
-            chown.assert_not_called()
-            self.assertFalse((path / "identity.json").exists())
+        path, mounted = self.volume()
+        mounted.side_effect = lambda fd: 50 if os.path.samestat(os.fstat(fd), path.stat()) else 51
+        with mock.patch.object(os, "fchown") as chown, self.assertRaises(ValueError):
+            self.initialize(path)
+        chown.assert_not_called()
+        self.assertFalse((path / "identity.json").exists())
 
     def test_prepare_refuses_unrelated_or_already_bound_disk(self):
-        with tempfile.TemporaryDirectory() as p:
-            path = Path(p)
-            self.simulate_volume(path)
-            other = path / "foreign-data"
-            other.write_text("preserve")
-            with self.assertRaises(ValueError):
-                worker.initialize(path, self.identity, os.getuid())
-            self.assertEqual(other.read_text(), "preserve")
-            other.unlink()
-            recovered = path / "lost+found"
-            recovered.mkdir()
-            fragment = recovered / "record"
-            fragment.write_text("preserve")
-            with self.assertRaises(ValueError):
-                worker.initialize(path, self.identity, os.getuid())
-            fragment.unlink()
-            worker.initialize(path, self.identity, os.getuid())
-            with self.assertRaises(ValueError):
-                worker.initialize(path, self.identity | {"realm": "other"}, os.getuid())
-            self.assertEqual(json.loads((path / "identity.json").read_text()), self.identity)
+        path, _ = self.volume()
+        other = path / "foreign-data"
+        other.write_text("preserve")
+        with self.assertRaises(ValueError):
+            self.initialize(path)
+        self.assertEqual(other.read_text(), "preserve")
+        other.unlink()
+        recovered = path / "lost+found"
+        recovered.mkdir()
+        fragment = recovered / "record"
+        fragment.write_text("preserve")
+        with self.assertRaises(ValueError):
+            self.initialize(path)
+        fragment.unlink()
+        self.initialize(path)
+        with self.assertRaises(ValueError):
+            worker.initialize(path, self.identity | {"realm": "other"}, os.getuid())
+        self.assertEqual(json.loads((path / "identity.json").read_text()), self.identity)
 
     def test_binding_rejects_volume_acls_before_writing(self):
-        with tempfile.TemporaryDirectory() as p:
-            path = Path(p)
-            self.simulate_volume(path)
-            # A named UID entry can deny search even on a 0755 volume.
-            for acl in ("system.posix_acl_access", "system.posix_acl_default"):
-                with self.subTest(acl=acl):
-                    os.listxattr.return_value = [acl]
-                    with mock.patch.object(os, "mkdir", wraps=os.mkdir) as mkdir, self.assertRaises(ValueError):
-                        worker.initialize(path, self.identity, os.getuid())
-                    mkdir.assert_not_called()
-                    self.assertEqual(list(path.iterdir()), [])
+        path, _ = self.volume()
+        # A named UID entry can deny search even on a 0755 volume.
+        for acl in ("system.posix_acl_access", "system.posix_acl_default"):
+            with self.subTest(acl=acl):
+                os.listxattr.return_value = [acl]
+                with mock.patch.object(os, "mkdir", wraps=os.mkdir) as mkdir, self.assertRaises(ValueError):
+                    self.initialize(path)
+                mkdir.assert_not_called()
+                self.assertEqual(list(path.iterdir()), [])
 
     def test_binding_failed_chown_and_partial_write_are_retryable(self):
-        with tempfile.TemporaryDirectory() as p:
-            path = Path(p)
-            self.simulate_volume(path)
-            recovered = path / "lost+found"
-            recovered.mkdir()
+        path, _ = self.volume()
+        recovered = path / "lost+found"
+        recovered.mkdir()
 
-            def partial(binding, stream, **kwargs):
-                stream.write('{"project":')
-                raise OSError(errno.ENOSPC, "partial marker")
+        def partial(binding, stream, **kwargs):
+            stream.write('{"project":')
+            raise OSError(errno.ENOSPC, "partial marker")
 
-            for obj, method, failure in ((os, "fchown", PermissionError()), (json, "dump", partial)):
-                with self.subTest(method=method):
-                    with mock.patch.object(obj, method, side_effect=failure) as injected, self.assertRaises(OSError):
-                        worker.initialize(path, self.identity, os.getuid())
-                    self.assertTrue(injected.called)
-                    self.assertEqual(list(path.iterdir()), [recovered])
-            worker.initialize(path, self.identity, os.getuid())
-            self.assertEqual(json.loads((path / "identity.json").read_text()), self.identity)
-            self.assertEqual((path / "data").stat().st_mode & 0o777, 0o700)
+        for obj, method, failure in ((os, "fchown", PermissionError()), (json, "dump", partial)):
+            with self.subTest(method=method):
+                with mock.patch.object(obj, method, side_effect=failure) as injected, self.assertRaises(OSError):
+                    self.initialize(path)
+                self.assertTrue(injected.called)
+                self.assertEqual(list(path.iterdir()), [recovered])
+        self.initialize(path)
+        self.assertEqual(json.loads((path / "identity.json").read_text()), self.identity)
+        self.assertEqual((path / "data").stat().st_mode & 0o777, 0o700)
 
     def test_failed_directory_cleanup_retains_binding(self):
-        with tempfile.TemporaryDirectory() as p:
-            path = Path(p)
-            self.simulate_volume(path)
-            with (
-                mock.patch.object(os, "fchown", side_effect=PermissionError),
-                mock.patch.object(os, "rmdir", side_effect=OSError),
-                self.assertRaises(OSError),
-            ):
-                worker.initialize(path, self.identity, os.getuid())
-            self.assertTrue((path / "data").is_dir())
-            self.assertEqual(json.loads((path / worker.PENDING).read_text()), self.identity)
-            worker.initialize(path, self.identity, os.getuid())
-            self.assertTrue((path / worker.MARKER).exists())
+        path, _ = self.volume()
+        with (
+            mock.patch.object(os, "fchown", side_effect=PermissionError),
+            mock.patch.object(os, "rmdir", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.initialize(path)
+        self.assertTrue((path / "data").is_dir())
+        self.assertEqual(json.loads((path / worker.PENDING).read_text()), self.identity)
+        self.initialize(path)
+        self.assertTrue((path / worker.MARKER).exists())
 
     def test_binding_rollback_preserves_substituted_directory(self):
-        with tempfile.TemporaryDirectory() as p:
-            path = Path(p)
-            self.simulate_volume(path)
+        path, _ = self.volume()
 
-            def substitute(*args):
-                (path / "data").rename(path / "original")
-                (path / "data").mkdir()
-                raise PermissionError()
+        def substitute(*args):
+            (path / "data").rename(path / "original")
+            (path / "data").mkdir()
+            raise PermissionError()
 
-            with mock.patch.object(os, "fchown", side_effect=substitute), self.assertRaises(ValueError):
-                worker.initialize(path, self.identity, os.getuid())
-            self.assertTrue((path / "data").is_dir())
-            self.assertTrue((path / "original").is_dir())
-            self.assertFalse((path / "identity.json").exists())
+        with mock.patch.object(os, "fchown", side_effect=substitute), self.assertRaises(ValueError):
+            self.initialize(path)
+        self.assertTrue((path / "data").is_dir())
+        self.assertTrue((path / "original").is_dir())
+        self.assertFalse((path / "identity.json").exists())
 
     def test_interrupted_after_publication_preserves_data(self):
-        with tempfile.TemporaryDirectory() as p:
-            path = Path(p)
-            self.simulate_volume(path)
-            publish = worker.publish
+        path, _ = self.volume()
+        publish = worker.publish
 
-            def interrupted(root):
-                publish(root)
-                raise KeyboardInterrupt
+        def interrupted(root):
+            publish(root)
+            raise KeyboardInterrupt
 
-            with mock.patch.object(worker, "publish", interrupted), self.assertRaises(KeyboardInterrupt):
-                worker.initialize(path, self.identity, os.getuid())
-            self.assertEqual(json.loads((path / worker.MARKER).read_text()), self.identity)
-            self.assertTrue((path / "data").is_dir())
+        with mock.patch.object(worker, "publish", interrupted), self.assertRaises(KeyboardInterrupt):
+            self.initialize(path)
+        self.assertEqual(json.loads((path / worker.MARKER).read_text()), self.identity)
+        self.assertTrue((path / "data").is_dir())
 
     def test_binding_publication_never_replaces_an_existing_marker(self):
-        with tempfile.TemporaryDirectory() as p:
-            path = Path(p)
-            self.simulate_volume(path)
-            marker = path / "identity.json"
-            publish = worker.publish
+        path, _ = self.volume()
+        marker = path / "identity.json"
+        publish = worker.publish
 
-            def compete(root):
-                marker.write_text("keep")
-                publish(root)
+        def compete(root):
+            marker.write_text("keep")
+            publish(root)
 
-            with mock.patch.object(worker, "publish", compete), self.assertRaises(FileExistsError):
-                worker.initialize(path, self.identity, os.getuid())
-            self.assertEqual(list(path.iterdir()), [marker])
-            self.assertEqual(marker.read_text(), "keep")
+        with mock.patch.object(worker, "publish", compete), self.assertRaises(FileExistsError):
+            self.initialize(path)
+        self.assertEqual(list(path.iterdir()), [marker])
+        self.assertEqual(marker.read_text(), "keep")
 
     def test_binding_resumes_only_a_matching_empty_interruption(self):
-        with tempfile.TemporaryDirectory() as p:
-            path = Path(p)
-            self.simulate_volume(path)
-            pending = path / ".identity.pending"
-            data = path / "data"
-            data.mkdir(mode=0o700)
-            with self.assertRaises(ValueError):
-                worker.initialize(path, self.identity, os.getuid())
-            pending.write_text(json.dumps(self.identity, sort_keys=True))
-            with self.assertRaises(ValueError):
-                worker.initialize(path, self.identity, os.getuid())
-            pending.chmod(0o444)
-            with self.assertRaises(ValueError):
-                worker.initialize(path, self.identity | {"realm": "different"}, os.getuid())
-            foreign = data / "unexpected"
-            foreign.write_text("keep")
-            with self.assertRaises(ValueError):
-                worker.initialize(path, self.identity, os.getuid())
-            self.assertEqual(foreign.read_text(), "keep")
-            foreign.unlink()
-            worker.initialize(path, self.identity, os.getuid())
-            self.assertEqual(set(os.listdir(path)), {"identity.json", "data"})
-            self.assertEqual(json.loads((path / "identity.json").read_text()), self.identity)
-            with self.assertRaises(ValueError):
-                worker.initialize(path, self.identity, os.getuid())
+        path, _ = self.volume()
+        pending = path / ".identity.pending"
+        data = path / "data"
+        data.mkdir(mode=0o700)
+        with self.assertRaises(ValueError):
+            self.initialize(path)
+        pending.write_text(json.dumps(self.identity, sort_keys=True))
+        with self.assertRaises(ValueError):
+            self.initialize(path)
+        pending.chmod(0o444)
+        with self.assertRaises(ValueError):
+            worker.initialize(path, self.identity | {"realm": "different"}, os.getuid())
+        foreign = data / "unexpected"
+        foreign.write_text("keep")
+        with self.assertRaises(ValueError):
+            self.initialize(path)
+        self.assertEqual(foreign.read_text(), "keep")
+        foreign.unlink()
+        self.initialize(path)
+        self.assertEqual(set(os.listdir(path)), {"identity.json", "data"})
+        self.assertEqual(json.loads((path / "identity.json").read_text()), self.identity)
+        with self.assertRaises(ValueError):
+            self.initialize(path)
 
     def test_default_gate_never_fetches_credentials_or_launches(self):
         with mock.patch("worker.metadata") as metadata, mock.patch("os.execve") as start:
@@ -481,55 +466,51 @@ class Worker(unittest.TestCase):
     def test_preparation_rejects_wrong_disk_or_mount(self):
         from types import SimpleNamespace
 
-        with tempfile.TemporaryDirectory() as p:
-            path = Path(p)
-            self.simulate_volume(path)
-            mount = worker.MOUNTINFO.read_text.return_value
-            with worker.directory(path) as root:
-                worker.state_device(path, root)
-                worker.check_uuid(root, self.disk)
-                for wrong in (
-                    mount.replace("noexec", "exec"),
-                    mount.replace("rw,nodev", "ro,nodev"),
-                    mount.replace("/dev/disk rw", "/dev/disk ro"),
-                    mount.replace("ext4", "xfs"),
-                    mount.replace(" / /", " /subdir /"),
-                    mount.replace(mount.split()[2], "8:999"),
-                ):
-                    worker.MOUNTINFO.read_text.return_value = wrong
-                    with self.subTest(wrong=wrong), self.assertRaises(ValueError):
-                        worker.state_device(path, root)
-                worker.MOUNTINFO.read_text.return_value = mount
-                wrong_disk = SimpleNamespace(st_mode=worker.stat.S_IFBLK, st_rdev=path.stat().st_dev + 1)
-                with mock.patch.object(Path, "stat", return_value=wrong_disk):
-                    with self.assertRaises(ValueError):
-                        worker.check_uuid(root, self.disk)
-                    with self.assertRaises(ValueError):
-                        worker.state_device(path, root)
+        path, _ = self.volume()
+        mount = worker.MOUNTINFO.read_text.return_value
+        with worker.directory(path) as root:
+            worker.state_device(path, root)
+            worker.check_uuid(root, self.disk)
+            for wrong in (
+                mount.replace("noexec", "exec"),
+                mount.replace("rw,nodev", "ro,nodev"),
+                mount.replace("/dev/disk rw", "/dev/disk ro"),
+                mount.replace("ext4", "xfs"),
+                mount.replace(" / /", " /subdir /"),
+                mount.replace(mount.split()[2], "8:999"),
+            ):
+                worker.MOUNTINFO.read_text.return_value = wrong
+                with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                    worker.state_device(path, root)
+            worker.MOUNTINFO.read_text.return_value = mount
+            wrong_disk = SimpleNamespace(st_mode=worker.stat.S_IFBLK, st_rdev=path.stat().st_dev + 1)
+            with mock.patch.object(Path, "stat", return_value=wrong_disk):
+                with self.assertRaises(ValueError):
+                    worker.check_uuid(root, self.disk)
+                with self.assertRaises(ValueError):
+                    worker.state_device(path, root)
 
     def test_runtime_requires_rw_data_on_the_state_filesystem(self):
-        with tempfile.TemporaryDirectory() as p:
-            path = Path(p)
-            self.simulate_volume(path)
-            root = worker.MOUNTINFO.read_text.return_value.replace("rw,nodev", "ro,nodev")
-            device = root.split()[2]
-            data = f"51 50 {device} /data {path}/data rw,nodev,nosuid,noexec - ext4 /dev/disk rw"
-            with worker.directory(path, traverse=True) as fd:
-                for anchor, child, valid in (
-                    (root, data, True),
-                    (root, "", False),
-                    (root, data.replace("rw,nodev", "ro,nodev"), False),
-                    (root.replace("ro,nodev", "rw,nodev"), data.replace("rw,nodev", "ro,nodev"), False),
-                    (root, data.replace(device, "8:999"), False),
-                    (root, data.replace(" /data ", " /other "), False),
-                    (root, data.replace("noexec", "exec"), False),
-                    (root, data.replace("/dev/disk rw", "/dev/disk ro"), False),
-                    (root.replace("/dev/disk rw", "/dev/disk ro"), data, False),
-                ):
-                    with self.subTest(anchor=anchor, child=child):
-                        worker.MOUNTINFO.read_text.return_value = anchor + "\n" + child
-                        if valid:
-                            self.assertEqual(worker.state_device(path, fd, serving=True), 51)
-                        else:
-                            with self.assertRaises(ValueError):
-                                worker.state_device(path, fd, serving=True)
+        path, _ = self.volume()
+        root = worker.MOUNTINFO.read_text.return_value.replace("rw,nodev", "ro,nodev")
+        device = root.split()[2]
+        data = f"51 50 {device} /data {path}/data rw,nodev,nosuid,noexec - ext4 /dev/disk rw"
+        with worker.directory(path, traverse=True) as fd:
+            for anchor, child, valid in (
+                (root, data, True),
+                (root, "", False),
+                (root, data.replace("rw,nodev", "ro,nodev"), False),
+                (root.replace("ro,nodev", "rw,nodev"), data.replace("rw,nodev", "ro,nodev"), False),
+                (root, data.replace(device, "8:999"), False),
+                (root, data.replace(" /data ", " /other "), False),
+                (root, data.replace("noexec", "exec"), False),
+                (root, data.replace("/dev/disk rw", "/dev/disk ro"), False),
+                (root.replace("/dev/disk rw", "/dev/disk ro"), data, False),
+            ):
+                with self.subTest(anchor=anchor, child=child):
+                    worker.MOUNTINFO.read_text.return_value = anchor + "\n" + child
+                    if valid:
+                        self.assertEqual(worker.state_device(path, fd, serving=True), 51)
+                    else:
+                        with self.assertRaises(ValueError):
+                            worker.state_device(path, fd, serving=True)
