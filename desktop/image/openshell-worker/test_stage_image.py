@@ -69,6 +69,34 @@ class OfflineImage(unittest.TestCase):
             self.reject()
             dropin.rmdir()
 
+    def test_rejects_overrides(self):
+        for parent in (self.units, self.root / "usr/lib/systemd/system"):
+            for name in ("openshell-worker.service.d", "srv-openshell.mount.d", "openshell-.service.d"):
+                target = parent / name / "override.conf"
+                target.parent.mkdir(parents=True)
+                target.write_text("[Service]\nUser=root\n")
+                self.reject()
+                target.unlink()
+                target.parent.rmdir()
+
+    def test_staging_is_exclusive(self):
+        original = os.listdir
+        called = False
+
+        def overlap(fd):
+            nonlocal called
+            if not called:
+                called = True
+                with self.assertRaises(BlockingIOError):
+                    stage_image.install(self.root, lambda: False)
+            return original(fd)
+
+        with mock.patch.object(os, "listdir", overlap):
+            stage_image.stage(self.root)
+        self.assertTrue(called)
+        self.assertTrue((self.root / "srv/openshell").is_dir())
+        self.assertTrue((self.worker / "worker.py").is_file())
+
     def test_cancel_staging(self):
         link = os.symlink
 

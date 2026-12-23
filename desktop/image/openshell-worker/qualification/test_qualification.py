@@ -200,6 +200,9 @@ exec(sys.argv[-1])
     def test_shell_termination_during_database_startup(self):
         self.check_shell_termination("startup")
 
+    def test_shell_termination_between_startup_and_proof(self):
+        self.check_shell_termination("bootstrap")
+
     def test_shell_termination_during_database_shutdown(self):
         self.check_shell_termination("cleanup")
 
@@ -215,6 +218,14 @@ exec(sys.argv[-1])
 
         for name in ("curl", "tar", "sha256sum", "go", "createdb"):
             tool(name, "exit 0")
+        tool("createdb", """
+if [ "$STAGE" = bootstrap ]; then
+    echo "$PWD" > "$SIGNALS/ready"
+    n=0
+    while [ ! -e "$SIGNALS/unblock" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
+    touch reaped
+fi
+""")
         tool("initdb", "mkdir db")
         tool("psql", 'case "$*" in *fail.sql*) exit 3;; esac')
         tool(
@@ -247,6 +258,7 @@ esac
             """
 case "$*" in
   *prove.py*)
+    if [ "$STAGE" = bootstrap ]; then touch "$SIGNALS/unexpected"; exit 1; fi
     if [ "$STAGE" = cleanup ]; then touch reaped; exit 0; fi
     trap 'sleep 0.1; touch reaped; exit 143' TERM
     echo "$PWD" > "$SIGNALS/ready"
@@ -275,13 +287,14 @@ esac
             os.killpg(shell.pid, signal.SIGTERM)
         else:
             shell.terminate()
-        if stage in ("startup", "cleanup"):
+        if stage in ("startup", "cleanup", "bootstrap"):
             with self.assertRaises(subprocess.TimeoutExpired):
                 shell.wait(timeout=0.1)
             (root / "unblock").touch()
         self.assertEqual(shell.wait(timeout=4), 143)
         self.assertTrue((root / "safe").exists())
         self.assertFalse(work.exists())
+        self.assertFalse((root / "unexpected").exists())
 
     def test_persisted_records_detect_leftover_workspace_or_member(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

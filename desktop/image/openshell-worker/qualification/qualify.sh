@@ -68,7 +68,6 @@ trap 'interrupted=129' HUP
   pg_ctl -D db -o "-k $PGHOST -h '' -p $PGPORT" -l "$work/pg.log" -w start
 )
 if (( interrupted )); then exit "$interrupted"; fi
-trap - TERM INT HUP
 createdb -h "$PGHOST" -p "$PGPORT" openshell_pool_test
 # Only this private fixture owns the maintenance database.
 psql -X -h "$PGHOST" -p "$PGPORT" -v ON_ERROR_STOP=1 -d postgres -c 'REVOKE CONNECT ON DATABASE postgres FROM PUBLIC'
@@ -85,7 +84,6 @@ bootstrap "$repo/terraform/openshell-test/bootstrap.sql"
 # The proof is the only background job. Signal the shell's job, never a
 # saved numeric PID that could have been reaped and recycled. A trapped
 # signal interrupts wait, so wait again before EXIT cleans up its state.
-interrupted=0
 forward() {
   interrupted=$1
   kill -TERM %+ 2>/dev/null || true
@@ -93,6 +91,7 @@ forward() {
 trap 'forward 143' TERM
 trap 'forward 130' INT
 trap 'forward 129' HUP
+if (( interrupted )); then exit "$interrupted"; fi
 venv/bin/python -B "$src/prove.py" &
 proof=$!
 if (( interrupted )); then forward "$interrupted"; fi

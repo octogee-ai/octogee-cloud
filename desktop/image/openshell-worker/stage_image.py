@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from fnmatch import fnmatchcase
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -152,6 +153,8 @@ def install(root, interrupted):
                 else:
                     return f.read()
 
+        # Hold the verified root through the last rollback callback.
+        fcntl.flock(directory(""), fcntl.LOCK_EX | fcntl.LOCK_NB)
         require(re.match(rb"^13([.]|\n|$)", check_file("etc", "debian_version")))
         for name in ("passwd", "group"):
             for line in check_file("etc", name).splitlines():
@@ -186,8 +189,11 @@ def install(root, interrupted):
                      "run/systemd/system", "run/systemd/transient", "etc/systemd/system.control",
                      "run/systemd/system.control", "run/systemd/generator.early",
                      "run/systemd/generator", "run/systemd/generator.late"):
+            names = set(entries(path))
+            require(names.isdisjoint({"openshell-worker.service.d", "srv-openshell.mount.d",
+                                      "openshell-.service.d", "srv-.mount.d", "service.d", "mount.d"}))
             require(not any(fnmatchcase(name, "serial-getty@?*.service") or
-                            fnmatchcase(name, "serial-getty@?*.service.d") for name in entries(path)))
+                            fnmatchcase(name, "serial-getty@?*.service.d") for name in names))
         existing = set(entries(UNITS))
         alias = SSH_ALIAS in existing
         if alias:
