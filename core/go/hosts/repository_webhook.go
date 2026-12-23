@@ -41,7 +41,9 @@ func (h giteaWebhook) current(want RepositoryWebhook) bool {
 }
 
 // PutRepositoryWebhook leaves exactly one current webhook for the receiver. It
-// changes nothing when that is already so.
+// changes nothing when that is already so. An outdated webhook is replaced, not
+// edited, because Gitea keeps the old secret when a webhook is edited. The new
+// one is added first, so no event is missed.
 func (g *GiteaGitHost) PutRepositoryWebhook(ctx context.Context, org, repo string, want RepositoryWebhook) error {
 	path, found, err := g.receiverWebhooks(ctx, org, repo, want.RepositoryID, want.URL)
 	if err != nil {
@@ -49,15 +51,10 @@ func (g *GiteaGitHost) PutRepositoryWebhook(ctx context.Context, org, repo strin
 	}
 	keep := slices.IndexFunc(found, func(h giteaWebhook) bool { return h.current(want) })
 	if keep < 0 {
-		body := map[string]any{"active": true, "events": want.Events, "config": map[string]string{"url": want.URL, "content_type": "json", "secret": want.Secret}}
-		method, target := http.MethodPost, path
-		if len(found) > 0 {
-			keep = 0
-			method, target = http.MethodPatch, fmt.Sprintf("%s/%d", path, found[0].ID)
-		} else {
-			body["type"] = "gitea"
-		}
-		resp, err := g.send(ctx, method, target, body, nil)
+		resp, err := g.send(ctx, http.MethodPost, path, map[string]any{
+			"type": "gitea", "active": true, "events": want.Events,
+			"config": map[string]string{"url": want.URL, "content_type": "json", "secret": want.Secret},
+		}, nil)
 		if err != nil {
 			return err
 		}

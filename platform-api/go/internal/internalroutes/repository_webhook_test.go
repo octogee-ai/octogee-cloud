@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -21,23 +22,27 @@ const (
 	webhookSecret = "0123456789abcdef0123456789abcdef"
 )
 
-// webhookGitea holds the webhooks of team/app, which is repository 7.
+// webhookGitea holds the webhooks of team/app, which is repository 7. Like
+// Gitea, it never returns a secret and ignores one sent with an edit.
 type webhookGitea struct {
 	hooks  []map[string]any
 	nextID int
 	writes []string
-	refuse int
+	refuse map[string]int
 }
 
 func (g *webhookGitea) add(address string) {
 	g.nextID++
-	g.hooks = append(g.hooks, map[string]any{"id": g.nextID, "type": "gitea", "active": true, "events": []string{"push"}, "config": map[string]any{"url": address, "content_type": "json"}})
+	g.hooks = append(g.hooks, map[string]any{"secret": "old", "id": g.nextID, "type": "gitea", "active": true, "events": []string{"push"}, "config": map[string]any{"url": address, "content_type": "json"}})
 }
 
-func (g *webhookGitea) addresses() []string {
+// secrets lists the stored secret of every webhook with this address.
+func (g *webhookGitea) secrets(address string) []string {
 	out := []string{}
 	for _, hook := range g.hooks {
-		out = append(out, hook["config"].(map[string]any)["url"].(string))
+		if hook["config"].(map[string]any)["url"] == address {
+			out = append(out, hook["secret"].(string))
+		}
 	}
 	return out
 }
@@ -56,28 +61,37 @@ func (g *webhookGitea) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 		start := min((page-1)*limit, len(g.hooks))
-		_ = json.NewEncoder(w).Encode(g.hooks[start:min(start+limit, len(g.hooks))])
+		list := []map[string]any{}
+		for _, hook := range g.hooks[start:min(start+limit, len(g.hooks))] {
+			shown := maps.Clone(hook)
+			delete(shown, "secret")
+			list = append(list, shown)
+		}
+		_ = json.NewEncoder(w).Encode(list)
 		return
 	}
 	g.writes = append(g.writes, r.Method)
-	if g.refuse != 0 {
-		w.WriteHeader(g.refuse)
+	if status := g.refuse[r.Method]; status != 0 {
+		w.WriteHeader(status)
 		return
 	}
 	var body map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&body)
+	config, _ := body["config"].(map[string]any)
+	secret := config["secret"]
+	delete(config, "secret")
 	id, _ := strconv.Atoi(strings.TrimPrefix(path, "/hooks/"))
 	at := slices.IndexFunc(g.hooks, func(hook map[string]any) bool { return hook["id"] == id })
 	switch {
 	case r.Method == "POST":
 		g.nextID++
-		body["id"] = g.nextID
+		body["id"], body["secret"] = g.nextID, secret
 		g.hooks = append(g.hooks, body)
 		w.WriteHeader(201)
 	case at < 0:
 		w.WriteHeader(404)
 	case r.Method == "PATCH":
-		g.hooks[at]["active"], g.hooks[at]["events"], g.hooks[at]["config"] = body["active"], body["events"], body["config"]
+		g.hooks[at]["active"], g.hooks[at]["events"], g.hooks[at]["config"] = body["active"], body["events"], config
 	default:
 		g.hooks = slices.Delete(g.hooks, at, at+1)
 		w.WriteHeader(204)
@@ -86,7 +100,7 @@ func (g *webhookGitea) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func webhookFixture(t *testing.T) (*webhookGitea, http.Handler) {
 	t.Helper()
-	gitea := &webhookGitea{}
+	gitea := &webhookGitea{refuse: map[string]int{}}
 	upstream := httptest.NewServer(gitea)
 	t.Cleanup(upstream.Close)
 	git, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{APIBaseURL: upstream.URL + "/api/v1", HTTPClient: upstream.Client(), Token: func() string { return "test-git" }})
@@ -105,25 +119,32 @@ func TestRepositoryWebhookIsRegisteredRepairedAndRemoved(t *testing.T) {
 	for i := range 1000 {
 		gitea.add(fmt.Sprintf("https://ci.example/hook/%d", i))
 	}
-	put := func(name, path string, writes ...string) {
+	put := func(name, revision, secret string, code int, writes ...string) {
 		t.Helper()
 		gitea.writes = nil
-		if rec := productCall(h, "PUT", webhookRoute, webhookBody(7, path)); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"repositoryId":7`) {
-			t.Fatalf("%s answered %d %s", name, rec.Code, rec.Body)
+		path := "/api/deliveries/7?revision=" + revision
+		rec := productCall(h, "PUT", webhookRoute, strings.Replace(webhookBody(7, path), webhookSecret, secret, 1))
+		if rec.Code != code || !slices.Equal(gitea.writes, writes) {
+			t.Fatalf("%s answered %d %s after %v", name, rec.Code, rec.Body, gitea.writes)
 		}
-		if !slices.Equal(gitea.writes, writes) || len(gitea.hooks) != 1001 || !slices.Contains(gitea.addresses(), webhookOrigin+path) {
-			t.Fatalf("%s wrote %v and left %d webhooks", name, gitea.writes, len(gitea.hooks))
+		if stored := gitea.secrets(webhookOrigin + path); code == 200 && (len(gitea.hooks) != 1001 || !slices.Equal(stored, []string{secret})) {
+			t.Fatalf("%s left %d webhooks and the secrets %v", name, len(gitea.hooks), stored)
 		}
 	}
-	put("the first registration", "/api/deliveries/7?revision=a", "POST")
-	put("a repeat", "/api/deliveries/7?revision=a")
-	put("a new revision", "/api/deliveries/7?revision=b", "PATCH")
+	rotated, again := strings.Repeat("r", 32), strings.Repeat("s", 32)
+	put("the first registration", "a", webhookSecret, 200, "POST")
+	put("a repeat", "a", webhookSecret, 200)
+	put("a rotated secret", "b", rotated, 200, "POST", "DELETE")
 	gitea.hooks[1000]["active"] = false
-	put("a disabled webhook", "/api/deliveries/7?revision=b", "PATCH")
+	put("a disabled webhook", "b", rotated, 200, "POST", "DELETE")
 	gitea.hooks = gitea.hooks[:1000]
-	put("a webhook deleted by hand", "/api/deliveries/7?revision=b", "POST")
+	put("a webhook deleted by hand", "b", rotated, 200, "POST")
 	gitea.add(webhookOrigin + "/api/deliveries/7?revision=old")
-	put("a duplicate", "/api/deliveries/7?revision=b", "DELETE")
+	put("a duplicate", "b", rotated, 200, "DELETE")
+	gitea.refuse["DELETE"] = 500
+	put("a rotation that cannot remove the old webhook", "c", again, 502, "POST", "DELETE")
+	gitea.refuse["DELETE"] = 0
+	put("its retry", "c", again, 200, "DELETE")
 
 	for _, name := range []string{"the removal", "a repeated removal"} {
 		if rec := productCall(h, "DELETE", webhookRoute+"?repositoryId=7&path=/api/deliveries/7", ""); rec.Code != 204 || len(gitea.hooks) != 1000 {
@@ -167,7 +188,7 @@ func TestRepositoryWebhookRefusalsChangeNothing(t *testing.T) {
 		}
 	}
 
-	gitea.refuse = 500
+	gitea.refuse["POST"] = 500
 	if rec := productCall(h, "PUT", webhookRoute, webhookBody(7, "/api/deliveries/7?revision=b")); rec.Code != 502 || strings.Contains(rec.Body.String(), webhookSecret) {
 		t.Errorf("a Gitea failure answered %d %s", rec.Code, rec.Body)
 	}
