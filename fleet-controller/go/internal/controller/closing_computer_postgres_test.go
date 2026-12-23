@@ -301,6 +301,7 @@ func (f *closingFixture) wantClosed(events string) {
 }
 
 func TestPostgresClosingAccountStopsItsComputer(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		before, after func(*closingFixture)
 		events        string
@@ -383,6 +384,7 @@ func TestPostgresClosingAccountStopsItsComputer(t *testing.T) {
 }
 
 func TestPostgresClosingAccountLeavesAComputerItCannotProve(t *testing.T) {
+	t.Parallel()
 	for name, change := range map[string]func(*closingFixture){
 		"the owner is assigned again": func(f *closingFixture) {
 			f.check(f.db.Gateways.CreateAssignment(f.t.Context(), platformstate.GatewayAssignment{GatewayID: f.id, UID: f.uid, Slug: f.slug, Source: "migrate-user", State: "serving", Epoch: 2, CreatedAt: 1, UpdatedAt: 1}))
@@ -423,6 +425,7 @@ func TestPostgresClosingAccountLeavesAComputerItCannotProve(t *testing.T) {
 }
 
 func TestPostgresClosingAccountWaitsForACheckpoint(t *testing.T) {
+	t.Parallel()
 	f := newClosingFixture(t)
 	f.mute = true
 	f.close()
@@ -433,6 +436,7 @@ func TestPostgresClosingAccountWaitsForACheckpoint(t *testing.T) {
 }
 
 func TestPostgresClosingAccountIgnoresACheckpointFromBeforeARestart(t *testing.T) {
+	t.Parallel()
 	for name, restart := range map[string]func(*closingFixture){
 		"recorded": func(f *closingFixture) {
 			rt := f.guest()
@@ -469,6 +473,7 @@ func TestPostgresClosingAccountIgnoresACheckpointFromBeforeARestart(t *testing.T
 }
 
 func TestPostgresClosingAccountLeavesAComputerThatARebuildTakes(t *testing.T) {
+	t.Parallel()
 	f := newClosingFixture(t)
 	f.close()
 	f.vm.observed = func() {
@@ -481,6 +486,7 @@ func TestPostgresClosingAccountLeavesAComputerThatARebuildTakes(t *testing.T) {
 }
 
 func TestPostgresClosingAccountRetiresAGatewayWithoutAComputer(t *testing.T) {
+	t.Parallel()
 	for name, before := range map[string]func(*closingFixture){
 		"the owner never had one": func(f *closingFixture) { f.vm.hidden = 1000 },
 		"the owner keeps the one of an earlier gateway": func(f *closingFixture) {
@@ -508,6 +514,7 @@ func TestPostgresClosingAccountRetiresAGatewayWithoutAComputer(t *testing.T) {
 }
 
 func TestPostgresClosingAccountSpacesFailedRetirements(t *testing.T) {
+	t.Parallel()
 	f := newClosingFixture(t)
 	f.close()
 	f.runner.broken = true
@@ -520,6 +527,7 @@ func TestPostgresClosingAccountSpacesFailedRetirements(t *testing.T) {
 }
 
 func TestPostgresClosingAccountLeavesAnUnrecordedComputerItCannotProve(t *testing.T) {
+	t.Parallel()
 	for name, change := range map[string]func(*closingFixture){
 		"it serves another gateway": func(f *closingFixture) { f.vm.state.Metadata["gateway-id"] = "gw-other" },
 		"it is no ordinary computer": func(f *closingFixture) {

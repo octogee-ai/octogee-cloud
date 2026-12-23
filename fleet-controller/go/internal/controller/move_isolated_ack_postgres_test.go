@@ -362,6 +362,7 @@ func (a *isolatedActivation) onlyUnmountedSource(t *testing.T, before map[string
 }
 
 func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
+	t.Parallel()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")

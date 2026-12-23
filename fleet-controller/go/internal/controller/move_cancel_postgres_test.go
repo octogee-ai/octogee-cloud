@@ -146,6 +146,7 @@ func newSharedToShared(t *testing.T, db *platformstate.Store, n int) *isolatedAc
 }
 
 func TestPostgresCancelUncommittedMove(t *testing.T) {
+	t.Parallel()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
@@ -465,6 +466,7 @@ func TestPostgresCancelUncommittedMove(t *testing.T) {
 }
 
 func TestPostgresCancelUncommittedFinalHeldRetainedVMAndPark(t *testing.T) {
+	t.Parallel()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
