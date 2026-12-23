@@ -358,3 +358,85 @@ func TestPostgresAccountClosingThatFailedIsReported(t *testing.T) {
 		}
 	}
 }
+
+func TestPostgresFailedDrainMoveIsReportedUntilTheUserLeaves(t *testing.T) {
+	db, cleanup := openWakeTestStore(t)
+	defer cleanup()
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().UnixMilli()
+	d := deploymentReconciler{store: db, now: func() time.Time { return time.UnixMilli(now) }}
+	metrics := adminapi.NewMetricsRegistry()
+	const uid, from, to = "held", "shared-draining", "shared-replacement"
+	for _, id := range []string{from, to, "shared-other"} {
+		check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+	}
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
+	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: uid, CreatedAt: 1, ProvisioningStartedAt: 2}))
+	assign := func(gateway string, epoch int) {
+		check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: gateway, UID: uid, Slug: uid, Source: "onboarding", State: "serving", Epoch: epoch, CreatedAt: 1, UpdatedAt: 1}))
+		check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": gateway, "gatewayAssignedAt": 1}}, nil))
+	}
+	move := func(id, target, status string, at int64) {
+		check(db.Journal.CreateOperation(ctx, map[string]any{"id": id, "kind": "migrate-user", "status": status, "origin": "automatic", "createdBy": "glm-controller-placement-policy", "createdAt": at, "steps": []any{}, "gatewayId": target, "inputUid": uid,
+			"input": map[string]any{"uid": uid, "userSlug": uid, "fromGatewayId": from, "toGatewayId": target, "source": "continuous-placement-policy"}}))
+	}
+	pair := func(target string) {
+		scaler, err := db.ControllerState.GetSharedPoolScaler(ctx)
+		check(err)
+		created := scaler == nil
+		if created {
+			scaler = &platformstate.SharedPoolScalerState{SchemaVersion: 1, ActionSequence: 1}
+		}
+		scaler.Replacements = []map[string]any{{"sourceGatewayId": from, "targetGatewayId": target}}
+		check(db.ControllerState.PutSharedPoolScaler(ctx, *scaler, created, nil))
+	}
+	settle := func(id, status string) {
+		check(db.Journal.PatchOperation(ctx, id, map[string]any{"status": status, "completedAt": now}, nil))
+	}
+	unreadable := false
+	rename := func(table, name string) {
+		_, err := db.Pool().Exec(ctx, "ALTER TABLE "+db.Schema()+"."+table+" RENAME TO "+name)
+		check(err)
+		unreadable = name == "unreadable"
+	}
+	assign(from, 1)
+	move("first", to, "failed", 10)
+	for _, step := range []struct {
+		name, reported string
+		arrange        func()
+	}{
+		{"source still runs", "", func() {}},
+		{"source drains", "first", func() {
+			check(db.Gateways.PatchRoot(ctx, from, map[string]any{"desiredStatus": "draining"}, nil))
+			pair(to)
+		}},
+		{"retry is queued", "", func() { move("retry", to, "pending", 20) }},
+		{"retry failed", "retry", func() { settle("retry", "failed") }},
+		{"pairing cannot be read", "retry", func() { rename("shared_pool_scaler_state", "unreadable") }},
+		{"pairing can be read again", "retry", func() { rename("unreadable", "shared_pool_scaler_state") }},
+		{"another replacement takes the drain", "", func() { pair("shared-other") }},
+		{"the drain returns to the first replacement", "retry", func() { pair(to) }},
+		{"user left", "", func() {
+			assign(to, 2)
+			check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture.left"}, func(tx *platformstate.Store) error {
+				return tx.Gateways.DeleteAssignment(ctx, from, uid, nil)
+			}))
+		}},
+	} {
+		step.arrange()
+		if err := d.observeStalls(ctx, metrics); (err != nil) != unreadable {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		got := metrics.Render()
+		want := `glm_operation_stalled{operation_id="` + step.reported + `",kind="migrate-user",reason="shared-drain-held",state="parked"} 1`
+		if step.reported == "" && strings.Contains(got, "shared-drain-held") || step.reported != "" && (!strings.Contains(got, want) || strings.Count(got, "shared-drain-held") != 1) {
+			t.Fatalf("%s: want %q in\n%s", step.name, step.reported, got)
+		}
+	}
+}
