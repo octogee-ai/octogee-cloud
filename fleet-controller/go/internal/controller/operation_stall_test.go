@@ -378,9 +378,9 @@ func TestPostgresFailedDrainMoveIsReportedUntilTheUserLeaves(t *testing.T) {
 	}
 	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
 	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: uid, CreatedAt: 1, ProvisioningStartedAt: 2}))
-	assign := func(gateway string, epoch int) {
-		check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: gateway, UID: uid, Slug: uid, Source: "onboarding", State: "serving", Epoch: epoch, CreatedAt: 1, UpdatedAt: 1}))
-		check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": gateway, "gatewayAssignedAt": 1}}, nil))
+	assign := func(gateway string, at int) {
+		check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: gateway, UID: uid, Slug: uid, Source: "onboarding", State: "serving", Epoch: at, CreatedAt: int64(at), UpdatedAt: int64(at)}))
+		check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": gateway, "gatewayAssignedAt": at}}, nil))
 	}
 	move := func(id, target, status string, at int64) {
 		check(db.Journal.CreateOperation(ctx, map[string]any{"id": id, "kind": "migrate-user", "status": status, "origin": "automatic", "createdBy": "glm-controller-placement-policy", "createdAt": at, "steps": []any{}, "gatewayId": target, "inputUid": uid,
@@ -407,6 +407,9 @@ func TestPostgresFailedDrainMoveIsReportedUntilTheUserLeaves(t *testing.T) {
 	}
 	assign(from, 1)
 	move("first", to, "failed", 10)
+	account := func(status string) {
+		check(db.Users.Patch(ctx, uid, map[string]any{"accountLifecycle": map[string]any{"status": status}}, nil))
+	}
 	for _, step := range []struct {
 		name, reported string
 		arrange        func()
@@ -422,10 +425,18 @@ func TestPostgresFailedDrainMoveIsReportedUntilTheUserLeaves(t *testing.T) {
 		{"pairing can be read again", "retry", func() { rename("unreadable", "shared_pool_scaler_state") }},
 		{"another replacement takes the drain", "", func() { pair("shared-other") }},
 		{"the drain returns to the first replacement", "retry", func() { pair(to) }},
+		{"account is suspended", "retry", func() { account("suspended") }},
+		{"account is active again", "retry", func() { account("active") }},
 		{"user left", "", func() {
 			assign(to, 2)
 			check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture.left"}, func(tx *platformstate.Store) error {
 				return tx.Gateways.DeleteAssignment(ctx, from, uid, nil)
+			}))
+		}},
+		{"user came back after the failed moves", "", func() {
+			assign(from, 30)
+			check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture.back"}, func(tx *platformstate.Store) error {
+				return tx.Gateways.DeleteAssignment(ctx, to, uid, nil)
 			}))
 		}},
 	} {
@@ -433,8 +444,11 @@ func TestPostgresFailedDrainMoveIsReportedUntilTheUserLeaves(t *testing.T) {
 		if err := d.observeStalls(ctx, metrics); (err != nil) != unreadable {
 			t.Fatalf("%s: %v", step.name, err)
 		}
-		got := metrics.Render()
-		want := `glm_operation_stalled{operation_id="` + step.reported + `",kind="migrate-user",reason="shared-drain-held",state="parked"} 1`
+		got, state := metrics.Render(), "parked"
+		if step.name == "account is suspended" {
+			state = "account-inactive"
+		}
+		want := `glm_operation_stalled{operation_id="` + step.reported + `",kind="migrate-user",reason="shared-drain-held",state="` + state + `"} 1`
 		if step.reported == "" && strings.Contains(got, "shared-drain-held") || step.reported != "" && (!strings.Contains(got, want) || strings.Count(got, "shared-drain-held") != 1) {
 			t.Fatalf("%s: want %q in\n%s", step.name, step.reported, got)
 		}

@@ -617,7 +617,7 @@ func (m *MetricsRegistry) Render() string {
 	b.WriteString("# TYPE glm_disruption_pending_gateway_pods gauge\n")
 	fmt.Fprintf(&b, "glm_disruption_pending_gateway_pods %d\n", snap.PendingGatewayPods)
 
-	b.WriteString("# HELP glm_operation_stalled Fleet operation that has stopped making progress; state is parked once it stops retrying until an operator resumes it.\n")
+	b.WriteString("# HELP glm_operation_stalled Fleet operation that has stopped making progress; state is parked once it stops retrying until an operator resumes it, and account-inactive when its account must be active first.\n")
 	b.WriteString("# TYPE glm_operation_stalled gauge\n")
 	for _, s := range stalled {
 		fmt.Fprintf(&b, "glm_operation_stalled{operation_id=\"%s\",kind=\"%s\",reason=\"%s\",state=\"%s\"} 1\n",
