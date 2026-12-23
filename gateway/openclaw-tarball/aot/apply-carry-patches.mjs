@@ -54,7 +54,7 @@ export function carryPatchDigests(patchesDir) {
   );
 }
 
-export function differingCarryPatches(recorded = {}, expected = carryPatchDigests()) {
+export function differingCarryPatches(recorded, expected = carryPatchDigests()) {
   return [...new Set([...Object.keys(expected), ...Object.keys(recorded)])].filter(name => recorded[name] !== expected[name]);
 }
 
@@ -121,7 +121,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
       patchesDir,
       dryRun: options["dry-run"] === true,
     });
-    if (typeof options.record === "string") {
+    if (typeof options.record === "string" && !report.dryRun) {
       writeFileSync(options.record, `${JSON.stringify(carryPatchDigests(patchesDir), null, 2)}\n`);
     }
     if (options.json === true) {

@@ -271,8 +271,8 @@ describe("OpenClaw AOT carry patches and verifier CLI", () => {
     const record = join(createTempDir("aot-record-"), "carry-patches.json");
     const expectedRecord = { "0001-first.patch": sha256(patch1), "0002-second.patch": sha256(patch2) };
     const applied = runApplyCli([`--checkout=${scratchCheckout}`, `--patches-dir=${patchDir}`, `--record=${record}`, "--json"]);
-    expect(JSON.parse(readFileSync(record, "utf8"))).toEqual(expectedRecord);
     expect(applied.status, applied.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(record, "utf8"))).toEqual(expectedRecord);
     expect(JSON.parse(applied.stdout).results).toEqual([
       { patch: "0001-first.patch", status: "applied" },
       { patch: "0002-second.patch", status: "applied" },
@@ -282,8 +282,8 @@ describe("OpenClaw AOT carry patches and verifier CLI", () => {
 
     rmSync(record);
     const secondPass = runApplyCli([`--checkout=${scratchCheckout}`, `--patches-dir=${patchDir}`, `--record=${record}`, "--json"]);
-    expect(JSON.parse(readFileSync(record, "utf8"))).toEqual(expectedRecord);
     expect(secondPass.status, secondPass.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(record, "utf8"))).toEqual(expectedRecord);
     expect(JSON.parse(secondPass.stdout).results).toEqual([
       { patch: "0001-first.patch", status: "already-applied" },
       { patch: "0002-second.patch", status: "already-applied" },

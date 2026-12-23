@@ -362,7 +362,7 @@ describe("write-once package publication", () => {
       checkBuiltSource({ checkout, root, mattermost, aot, sourceSha: sha("a") }, tarStub({ mode: "aot", openclaw: { commit: sha("a"), version: "2026.12.20" }, carryPatches: patches }));
     const [first, ...others] = Object.keys(carryPatches);
     expect(builtWith(carryPatches)).not.toThrow();
-    expect(builtWith(undefined)).toThrow(`other carry patches than this checkout: ${[first, ...others].join(", ")}`);
+    expect(builtWith(undefined)).toThrow("aot.tgz does not record its carry patches");
     expect(builtWith(Object.fromEntries(others.map(name => [name, carryPatches[name]])))).toThrow(`than this checkout: ${first}`);
     expect(builtWith({ ...carryPatches, [first]: digest("older") })).toThrow(`than this checkout: ${first}`);
     expect(builtWith({ ...carryPatches, "9999-dropped.patch": digest("dropped") })).toThrow("than this checkout: 9999-dropped.patch");
