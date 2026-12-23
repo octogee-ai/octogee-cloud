@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 )
 
 const (
@@ -161,6 +164,9 @@ func (m *MigrationHTTPState) settleDrainedChat(ctx context.Context, slug string,
 		return err
 	}
 	if serving {
+		if _, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, slug); !errors.Is(err, os.ErrNotExist) {
+			return errors.Join(errors.New("the source is not restored yet"), err)
+		}
 		if _, _, err := m.servingUser(ctx, slug); err != nil {
 			return err
 		}

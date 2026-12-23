@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -325,6 +326,14 @@ func TestDrainedUsersChatComesBack(t *testing.T) {
 				s.restartOpenClaw()
 				s.check()
 				s.wantOn("dana-coach")
+				s.assignment.Store("serving")
+				s.check()
+				s.wantOn("dana-coach")
+				if err := os.RemoveAll(s.dir + "/.octogee-migration-activation"); err != nil {
+					t.Fatal(err)
+				}
+				s.check()
+				s.wantOn(chatAccounts...)
 			})
 		}
 	}
