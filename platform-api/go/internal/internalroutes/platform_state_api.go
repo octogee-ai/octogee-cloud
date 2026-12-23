@@ -149,7 +149,7 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 
 	registerProductConnectors(mux, deps)
 	mux.HandleFunc("DELETE /users/{uid}/secrets/{secretId}", func(w http.ResponseWriter, r *http.Request) {
-		if err := deps.Store.DeleteUserSecret(r.Context(), r.PathValue("uid"), r.PathValue("secretId")); writeOwnerBusy(w, err) {
+		if err := deps.Store.DeleteUserSecret(r.Context(), r.PathValue("uid"), r.PathValue("secretId")); writeOwnerRefusal(w, err) {
 			return
 		} else if err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "secret_delete_failed")
@@ -447,7 +447,7 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 			return
 		}
 		body["workspaceSlug"] = r.PathValue("slug")
-		if err := deps.Store.PutWorkspaceProject(r.Context(), body); writeOwnerBusy(w, err) {
+		if err := deps.Store.PutWorkspaceProject(r.Context(), body); writeOwnerRefusal(w, err) {
 			return
 		} else if err != nil {
 			server.WriteError(w, http.StatusConflict, "project_put_failed")
@@ -477,7 +477,7 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 			server.WriteError(w, http.StatusNotFound, "not_found")
 			return
 		}
-		if err := deps.Store.PatchWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"), body, proj.Revision); writeOwnerBusy(w, err) {
+		if err := deps.Store.PatchWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"), body, proj.Revision); writeOwnerRefusal(w, err) {
 			return
 		} else if err != nil {
 			server.WriteError(w, http.StatusConflict, "project_patch_conflict")
@@ -528,6 +528,7 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 
 func registerPlatformHostAndLedgerRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 	registerProductHostRoutes(mux, deps)
+	registerRepositoryWebhook(mux, deps)
 	registerMattermostEnsure(mux, deps)
 	mux.HandleFunc("POST /conversations/authorize", func(w http.ResponseWriter, r *http.Request) { authorizeConversation(w, r, deps) })
 	registerProductLedger(mux, deps)

@@ -118,11 +118,22 @@ func (f *closingFixture) patchRoot(patch closingRow) {
 
 // newClosingFixture seeds an owner whose own computer serves them.
 func newClosingFixture(t *testing.T) *closingFixture {
+	return newClosingFixtureAt(t, time.Now())
+}
+
+func newClosingFixtureAt(t *testing.T, at time.Time) *closingFixture {
 	db, cleanup := openWakeTestStore(t)
 	t.Cleanup(cleanup)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) }))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("versions") {
+			_, _ = w.Write([]byte(`<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
 	t.Cleanup(srv.Close)
-	f := &closingFixture{t: t, db: db, now: time.Now().UnixMilli(), uid: "ownerClosing", slug: "closing", id: "gw-closing", shared: "shared-0123456789ab"}
+	unique := fixtureSuffix()
+	f := &closingFixture{t: t, db: db, now: at.UnixMilli(), uid: "ownerClosing" + unique, slug: "closing", id: "gw-closing-" + unique, shared: "shared-0123456789ab"}
 	ctx, boot := t.Context(), f.now-int64(time.Hour/time.Millisecond)
 	home := closingRow{"name": "home", "projectId": "project", "id": "1240", "sizeGb": 10, "zone": "zone", "source": "projects/project/zones/zone/disks/home"}
 	f.vm = &closingVM{warmVM: warmVM{disks: compute.GuestDisks{Home: home, BootDiskID: "55", BootImageID: "77"}}}
@@ -133,7 +144,7 @@ func newClosingFixture(t *testing.T) *closingFixture {
 	env := cleanupTestEnv(srv.URL)
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	maps.Copy(env, map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"})
-	f.d = deploymentReconciler{store: db, vm: f.vm, now: func() time.Time { return time.UnixMilli(f.now) }, namespace: "fixture", releaseEnvironment: "test", runner: f.runner, k8s: kube.NewClient("fixture", f.runner), env: env}
+	f.d = deploymentReconciler{routinesDir: "../../../../core/src", store: db, vm: f.vm, now: func() time.Time { return time.UnixMilli(f.now) }, namespace: "fixture", releaseEnvironment: "test", runner: f.runner, k8s: kube.NewClient("fixture", f.runner), env: env}
 
 	f.check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: f.uid, CreatedAt: 1}))
 	f.check(db.Users.Admit(ctx, f.uid, platformstate.AdmitUserInput{Slug: f.slug, Persona: closingRow{"name": "Echo"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
@@ -357,6 +368,7 @@ func TestPostgresClosingAccountStopsItsComputer(t *testing.T) {
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			f := newClosingFixture(t)
 			if tc.before != nil {
 				tc.before(f)
@@ -399,6 +411,7 @@ func TestPostgresClosingAccountLeavesAComputerItCannotProve(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			f := newClosingFixture(t)
 			f.close()
 			change(f)
@@ -432,6 +445,7 @@ func TestPostgresClosingAccountIgnoresACheckpointFromBeforeARestart(t *testing.T
 	} {
 		for reads := 1; reads <= 3; reads++ {
 			t.Run(fmt.Sprintf("%s, read %d", name, reads), func(t *testing.T) {
+				t.Parallel()
 				f, left := newClosingFixture(t), reads
 				f.close()
 				f.vm.observed = func() {
@@ -480,6 +494,7 @@ func TestPostgresClosingAccountRetiresAGatewayWithoutAComputer(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			f := newClosingFixture(t)
 			f.unpublished()
 			before(f)
@@ -518,6 +533,7 @@ func TestPostgresClosingAccountLeavesAnUnrecordedComputerItCannotProve(t *testin
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			f := newClosingFixture(t)
 			f.unpublished()
 			change(f)

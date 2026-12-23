@@ -269,35 +269,38 @@ func (d *deploymentReconciler) eraseUserExternal(ctx context.Context, job platfo
 	}
 	chat, chatErr := d.cleanupChat()
 	if chatErr == nil {
-		spec := hosts.ChannelEraseSpec{TeamID: c.Team, OwnerUserID: c.Owner, UserIDs: slices.Clone(c.Agents)}
+		bots, _, e := d.projectBots(ctx, chat, c)
+		spec := hosts.ChannelEraseSpec{TeamID: c.Team, OwnerUserID: c.Owner, UserIDs: slices.Concat(c.Agents, bots)}
 		if c.Coach != "" {
 			spec.UserIDs = append(spec.UserIDs, c.Coach)
 		}
 		if c.Admin != "" {
 			spec.ChannelIDs = []string{c.Admin}
 		}
-		chatErr = chat.Erase(ctx, spec)
+		chatErr = errors.Join(e, chat.Erase(ctx, spec))
 	}
 	return errors.Join(gitErr, chatErr, d.purgeOpenShellWorkspaces(ctx, c), d.cleanupStorage(ctx, c, false), d.cleanupCredentials(ctx, c, false))
 }
 
-func (d *deploymentReconciler) verifyUserExternal(ctx context.Context, job platformstate.UserDeletionJob) error {
+// verifyUserExternal returns the project agents' chat accounts, by name, that
+// remain because they are not proven to belong to this account.
+func (d *deploymentReconciler) verifyUserExternal(ctx context.Context, job platformstate.UserDeletionJob) (map[string]string, error) {
 	c, err := d.externalCleanupScope(ctx, job)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := d.verifyOpenShellWorkspacesAbsent(ctx, c); err != nil {
-		return err
+		return nil, err
 	}
 	if err := d.cleanupStorage(ctx, c, true); err != nil {
-		return err
+		return nil, err
 	}
 	if err := d.cleanupCredentials(ctx, c, true); err != nil {
-		return err
+		return nil, err
 	}
 	chat, err := d.cleanupChat()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, id := range append(slices.Clone(c.Agents), c.Owner, c.Coach) {
 		if id == "" {
@@ -305,11 +308,18 @@ func (d *deploymentReconciler) verifyUserExternal(ctx context.Context, job platf
 		}
 		exists, err := chat.UserExists(ctx, id)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if exists {
-			return errors.New("Mattermost account remains after erasure")
+			return nil, errors.New("Mattermost account remains after erasure")
 		}
 	}
-	return nil
+	bots, doubt, err := d.projectBots(ctx, chat, c)
+	if err != nil {
+		return nil, err
+	}
+	if len(bots) > 0 {
+		return nil, errors.New("Mattermost project agent remains after erasure")
+	}
+	return doubt, nil
 }

@@ -453,6 +453,12 @@ const giteaCollaboratorResult = shape<Wire.GiteaCollaboratorResult>({
   username: text,
   permission: giteaCollaboratorPermission,
 });
+const repositoryWebhookResult = shape<Wire.RepositoryWebhookResult>({
+  ok: literal(true),
+  org: text,
+  repo: text,
+  repositoryId: numeric,
+});
 const conversationAuthorization = shape<Wire.ConversationAuthorization>({
   authorized: literal(true),
   ownerUid: text,
@@ -686,6 +692,11 @@ export const platformApiV1 = {
   createProject: endpoint("POST", "/internal/platform/workspaces/:slug/projects", workspaceProject),
   patchProject: endpoint("PATCH", "/internal/platform/workspaces/:slug/projects/:projectSlug", workspaceProject),
   provisionProject: endpoint("POST", "/internal/platform/workspaces/:slug/projects/provision", object),
+  retryProjectProvisioning: endpoint(
+    "POST",
+    "/internal/platform/workspaces/:slug/projects/:projectSlug/retry-provisioning",
+    object,
+  ),
   deleteProject: endpoint("DELETE", "/internal/platform/workspaces/:slug/projects/:projectSlug", empty),
   archiveProject: endpoint("POST", "/internal/platform/workspaces/:slug/projects/:projectSlug/archive", workspaceProject),
   restoreProject: endpoint("POST", "/internal/platform/workspaces/:slug/projects/:projectSlug/restore", workspaceProject),
@@ -793,6 +804,8 @@ export const platformApiV1 = {
   lookupMattermost: endpoint("POST", "/internal/platform/mattermost/lookup", mattermostLookupResult),
   putGiteaCollaborator: endpoint("PUT", "/internal/platform/gitea/:org/:repo/collaborators/:username", giteaCollaboratorResult),
   deleteGiteaCollaborator: endpoint("DELETE", "/internal/platform/gitea/:org/:repo/collaborators/:username", empty),
+  putRepositoryWebhook: endpoint("PUT", "/internal/platform/gitea/:org/:repo/webhook", repositoryWebhookResult),
+  deleteRepositoryWebhook: endpoint("DELETE", "/internal/platform/gitea/:org/:repo/webhook", empty),
   authorizeConversation: endpoint("POST", "/internal/platform/conversations/authorize", conversationAuthorization),
   getAgentIdentity: endpoint("GET", "/internal/platform/agents/:agentId", agentIdentityRecord),
   getGateway: endpoint("GET", "/internal/platform/gateways/:gatewayId", gatewayRecord),

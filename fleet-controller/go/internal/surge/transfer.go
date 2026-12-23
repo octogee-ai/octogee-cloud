@@ -88,6 +88,12 @@ func (c *SurgeRuntimeClient) transferMode(ctx context.Context, in SurgeUserTrans
 		}
 		return errors.Join(cause, call(in.TargetPod, "abort-rsync-import", map[string]any{}, &importReceipt{}))
 	}
+	if prepare.Finished {
+		if transfer == nil || mode != "final" || transfer.PreserveSource {
+			return errors.New("unexpected finished import receipt")
+		}
+		return nil
+	}
 	if prepare.Port < 1 || prepare.Port > 65535 || prepare.CertificatePEM == "" {
 		return abort(errors.New("invalid migration transport receipt"))
 	}

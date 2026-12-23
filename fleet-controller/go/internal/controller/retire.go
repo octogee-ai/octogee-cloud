@@ -110,8 +110,31 @@ func (d *deploymentReconciler) retireOwnedGateway(ctx context.Context, op platfo
 // closing their account. Its last health sample no longer matters. retirementVM
 // asks the provider whether it is really off.
 func closingOwnerPoweredOff(owner *platformstate.PlatformUserRecord, rt *platformstate.FleetRegistryRecord) bool {
-	l := owner.AccountLifecycle
-	return l != nil && (l.Status == "deletion_scheduled" || l.Status == "erasing") && poweredOff(rt.VM["status"])
+	return closingAccount(owner) && poweredOff(rt.VM["status"])
+}
+
+func closingAccount(owner *platformstate.PlatformUserRecord) bool {
+	return owner != nil && owner.AccountLifecycle != nil && (owner.AccountLifecycle.Status == "deletion_scheduled" || owner.AccountLifecycle.Status == "erasing")
+}
+
+func replacedComputer(rt *platformstate.FleetRegistryRecord) bool {
+	return rt != nil && rt.VMHome["durableRebuildRetiredHome"] != nil
+}
+
+func closingReplacedHome(owner *platformstate.PlatformUserRecord, rt *platformstate.FleetRegistryRecord) map[string]any {
+	if !replacedComputer(rt) || !closingAccount(owner) {
+		return nil
+	}
+	record, current := nestedMap(rt.VMHome, "durableRebuildRetiredHome"), owner.Home.HomeDisk
+	home := nestedMap(record, "home")
+	if record["uid"] != owner.UID || record["instanceId"] != rt.VM["instanceId"] || !otherHome(home, current) || owner.Home.Computer["instanceId"] == rt.VM["instanceId"] || owner.Home.Computer["gatewayId"] == rt.GatewayID {
+		return nil
+	}
+	return home
+}
+
+func otherHome(home, current map[string]any) bool {
+	return adminapi.ValidRebuildDisk(home) && textField(current, "id") != "" && textField(current, "source") != "" && home["id"] != current["id"] && home["source"] != current["source"]
 }
 
 func matchesRetirement(root *platformstate.GatewayRoot, op platformstate.OperationRecord) bool {
@@ -261,7 +284,11 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 					return err
 				}
 			}
-			if c := owner.Home.Computer; c != nil && !absent && (c["gatewayId"] != id || c["instanceId"] != rt.VM["instanceId"]) {
+			replaced := replacedComputer(rt)
+			if replaced && closingReplacedHome(owner, rt) == nil {
+				return invalid("replaced computer")
+			}
+			if c := owner.Home.Computer; c != nil && !absent && !replaced && (c["gatewayId"] != id || c["instanceId"] != rt.VM["instanceId"]) {
 				return invalid("computer")
 			}
 		}
@@ -271,6 +298,9 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 }
 
 func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (map[string]any, error) {
+	if replacedComputer(r.rt) && (value(r.rt.Runtime) != "gce-vm" || r.rt.VM == nil) {
+		return nil, errors.New("replaced computer has no record")
+	}
 	if r.rt == nil || value(r.rt.Runtime) != "gce-vm" {
 		return nil, nil
 	}
@@ -301,6 +331,10 @@ func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (
 	if !ok || name == "" || zone == "" || !guestID.MatchString(id) || uid == "" || r.user == nil || r.user.Home.HomeDisk == nil {
 		return nil, invalid
 	}
+	home, replaced := r.user.Home.HomeDisk, replacedComputer(rt)
+	if replaced {
+		home = closingReplacedHome(r.user, rt)
+	}
 	vm, err := d.vm.Get(ctx, zone, name)
 	if err != nil {
 		return nil, err
@@ -308,12 +342,18 @@ func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (
 	if vm == nil || vm.ID != id || vm.Name != name || vm.Zone != zone || vm.Metadata["gateway-id"] != root.GatewayID || vm.Metadata["octogee-owner-uid"] != uid || vm.Labels["octogee-owner-uid"] != strings.ToLower(uid) || vm.Status != "SUSPENDED" && vm.Status != "TERMINATED" && vm.Status != "STOPPED" {
 		return nil, invalid
 	}
+	if replaced && (!d.computerPurpose(*vm, uid, root.GatewayID) || !d.computerLabels(*vm, root.GatewayID)) {
+		return nil, invalid
+	}
 	proof, err := disks.VerifiedGuestDisks(ctx, *vm, uid, root.GatewayID)
 	if err != nil {
 		return nil, err
 	}
-	if proof.Home["id"] == nil || proof.Home["id"] != r.user.Home.HomeDisk["id"] || proof.Home["source"] != r.user.Home.HomeDisk["source"] {
+	if proof.Home["id"] == nil || proof.Home["id"] != home["id"] || proof.Home["source"] != home["source"] {
 		return nil, invalid
+	}
+	if replaced {
+		return map[string]any{"instanceId": id, "instanceName": name, "zone": zone, "gatewayId": root.GatewayID, "home": home}, nil
 	}
 	last := nestedMap(rt.VMHome, "lastCheckpoint")
 	checkpoint := map[string]any{"outcome": "stale", "requestedAt": nil, "completedAt": nil}
@@ -491,7 +531,14 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		if err := tx.Access.RetireGatewaySecrets(ctx, id, at); err != nil {
 			return err
 		}
-		if parked != nil && r.user.Home.Computer == nil {
+		output := map[string]any{"gatewayId": id, "retirementClaimVersion": op.Input["retirementClaimVersion"], "ownerUid": value(r.root.OwnerUID), "parked": parked}
+		if replacedComputer(r.rt) {
+			if parked["home"] == nil {
+				return errors.New("replaced computer was not verified")
+			}
+			parked["parkedAt"] = at
+			output["parked"], output["replacedComputer"] = nil, parked
+		} else if parked != nil && r.user.Home.Computer == nil {
 			if err := tx.Users.Patch(ctx, r.user.UID, map[string]any{"home": map[string]any{"computer": parked}}, &platformstate.UserFence{Revision: r.user.Revision}); err != nil {
 				return err
 			}
@@ -504,7 +551,7 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 				return err
 			}
 		}
-		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "succeeded", "completedAt": at, "lastProgressAt": at, "output": map[string]any{"gatewayId": id, "retirementClaimVersion": op.Input["retirementClaimVersion"], "ownerUid": value(r.root.OwnerUID), "parked": parked}}, opFence(op))
+		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "succeeded", "completedAt": at, "lastProgressAt": at, "output": output}, opFence(op))
 	})
 }
 

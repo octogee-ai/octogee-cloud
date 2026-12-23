@@ -85,18 +85,22 @@ func settingsFailure(w http.ResponseWriter, err error, msg string) {
 	server.WriteError(w, 500, msg)
 }
 
-// ownerBusy answers a change that a move of the owner's workspace or another
-// writer refused. Callers show the text to the user.
-func ownerBusy(w http.ResponseWriter, err error, next string) bool {
-	status, code := server.RetryLater(w, err)
-	if code == "" {
+// ownerRefused answers a change that a move of the owner's workspace, another
+// writer or a closed account refused. Callers show the text to the user.
+func ownerRefused(w http.ResponseWriter, err error, next string) bool {
+	status, code := server.OwnerRefusal(w, err)
+	text := ""
+	switch code {
+	case "":
 		return false
+	case "account_inactive":
+		text = "This account is not active."
+	case "owner_moving":
+		text = "Your workspace is being moved right now. " + next
+	default:
+		text = "Your workspace is busy right now. " + next
 	}
-	reason := "Your workspace is being moved right now. "
-	if code != "owner_moving" {
-		reason = "Your workspace is busy right now. "
-	}
-	server.WriteJSON(w, status, map[string]string{"error": reason + next, "code": code})
+	server.WriteJSON(w, status, map[string]string{"error": text, "code": code})
 	return true
 }
 
@@ -111,6 +115,36 @@ func agentPending(w http.ResponseWriter, err error, done string) bool {
 }
 
 type settingsHandler func(http.ResponseWriter, *http.Request, *platformstate.WorkspaceProject, map[string]any)
+
+// ownedProject loads a project for its owner and answers every other caller.
+func ownedProject(w http.ResponseWriter, r *http.Request, deps ProjectsDeps, uid, wid, pid, ownerMessage string, requireActive bool) *platformstate.WorkspaceProject {
+	if !settingsWorkspace.MatchString(wid) || !validProjectIDRe.MatchString(pid) {
+		server.WriteError(w, 404, "Project not found")
+		return nil
+	}
+	project, err := deps.Store.GetWorkspaceProject(r.Context(), wid, pid)
+	if err != nil {
+		server.WriteError(w, 500, "Operation failed")
+		return nil
+	}
+	if project == nil {
+		server.WriteError(w, 404, "Project not found")
+		return nil
+	}
+	if project.OwnerUID != uid {
+		server.WriteError(w, 403, ownerMessage)
+		return nil
+	}
+	if requireActive && project.OwnerActive != nil && !*project.OwnerActive {
+		ownerRefused(w, platformstate.ErrAccountInactive, "")
+		return nil
+	}
+	if requireActive && settingsArchived(project) {
+		rejectArchived(w)
+		return nil
+	}
+	return project
+}
 
 func mountSettings(mux *http.ServeMux, deps ProjectsDeps, now func() time.Time) {
 	const voiceRoute = "PUT /{wid}/{pid}/agent/voice"
@@ -161,24 +195,9 @@ func mountSettings(mux *http.ServeMux, deps ProjectsDeps, now func() time.Time) 
 					return
 				}
 			}
-			project, err := deps.Store.GetWorkspaceProject(r.Context(), wid, pid)
-			if err != nil {
-				server.WriteError(w, 500, "Operation failed")
-				return
+			if project := ownedProject(w, r, deps, user.UID, wid, pid, ownerMessage, requireActive); project != nil {
+				handler(w, r, project, body)
 			}
-			if project == nil {
-				server.WriteError(w, 404, "Project not found")
-				return
-			}
-			if project.OwnerUID != user.UID {
-				server.WriteError(w, 403, ownerMessage)
-				return
-			}
-			if requireActive && settingsArchived(project) {
-				rejectArchived(w)
-				return
-			}
-			handler(w, r, project, body)
 		})
 		if deps.CreateLimiter != nil {
 			route = deps.CreateLimiter.Middleware("user", route)
@@ -246,7 +265,7 @@ func mountSettings(mux *http.ServeMux, deps ProjectsDeps, now func() time.Time) 
 		if deps.ProvisionAgent != nil {
 			err = deps.ProvisionAgent(r.Context(), p.OwnerUID, p.WorkspaceSlug, p.ProjectSlug)
 		}
-		if ownerBusy(w, err, "Try setting up this agent again in a few minutes.") {
+		if ownerRefused(w, err, "Try setting up this agent again in a few minutes.") {
 			return
 		}
 		if err != nil {
@@ -255,5 +274,5 @@ func mountSettings(mux *http.ServeMux, deps ProjectsDeps, now func() time.Time) 
 		}
 		server.WriteJSON(w, 200, map[string]any{"success": true, "status": "provisioning", "provisioned": true})
 	})
-	mount("POST /{wid}/{pid}/retry-provisioning", "Only the project owner can retry provisioning", true, retryProvisioning(deps, now))
+	mount("POST /{wid}/{pid}/retry-provisioning", retryOwnerOnly, true, retryProvisioning(deps, now))
 }

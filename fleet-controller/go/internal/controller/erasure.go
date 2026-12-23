@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"reflect"
 	"strings"
@@ -396,8 +397,11 @@ func (d *deploymentReconciler) retireAccountGateways(ctx context.Context, op pla
 			return false, errDeletionChanged
 		}
 		runtime := "cluster"
-		if home == id {
+		switch {
+		case home == id:
 			runtime = "gce-vm"
+		case nestedMap(prior.Output, "replacedComputer") != nil:
+			runtime = replacedVM
 		}
 		if proof := proofs[id]; proof != nil {
 			if proof["operationId"] != prior.ID || number(proof["version"]) != int64(*root.RetirementVersion) || proof["runtime"] != runtime || number(proof["completedAt"]) != *prior.CompletedAt {
@@ -563,13 +567,20 @@ func (d *deploymentReconciler) eraseAccount(ctx context.Context, op platformstat
 		return err
 	}
 	for id, proof := range j.RetiredGatewayProofs {
+		if proof["runtime"] == replacedVM {
+			if done, err := d.eraseRetiredVM(ctx, op, *j.UID, id); err != nil || !done {
+				return err
+			}
+		}
+	}
+	for id, proof := range j.RetiredGatewayProofs {
 		switch proof["runtime"] {
 		case "gce-vm":
 			done, err := d.eraseRetiredVM(ctx, op, *j.UID, id)
 			if err != nil || !done {
 				return err
 			}
-		case "cluster":
+		case "cluster", replacedVM:
 		default:
 			return errDeletionChanged
 		}
@@ -596,10 +607,24 @@ func (d *deploymentReconciler) eraseAccount(ctx context.Context, op platformstat
 	if err := check(); err != nil {
 		return err
 	}
-	if err := d.verifyUserExternal(ctx, *j); err != nil {
+	return d.completeErasure(ctx, op, j)
+}
+
+// completeErasure reports the chat accounts in doubt only once: after the
+// receipt is stored, no retry checks this account again.
+func (d *deploymentReconciler) completeErasure(ctx context.Context, op platformstate.OperationRecord, j *platformstate.UserDeletionJob) error {
+	doubt, err := d.verifyUserExternal(ctx, *j)
+	if err != nil {
 		return err
 	}
-	return d.finishErasure(ctx, op, j)
+	if err := d.finishErasure(ctx, op, j); err != nil {
+		return err
+	}
+	for name, id := range doubt {
+		slog.ErrorContext(ctx, "erasure left a chat account that is not proven to belong to the erased account", "deletionId", j.DeletionID, "username", name, "chatUserId", id)
+		d.metrics.RecordErasureAgentInDoubt()
+	}
+	return nil
 }
 
 func removeRetiredRoots(ctx context.Context, tx *platformstate.Store, j *platformstate.UserDeletionJob) error {

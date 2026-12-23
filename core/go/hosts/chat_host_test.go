@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -52,10 +53,11 @@ func chatAdminOperations(mm *MattermostChatHost) map[string]func(context.Context
 			_, err := mm.IssueToken(ctx, "user-1", "agent")
 			return err
 		},
-		"revoke tokens": func(ctx context.Context) error {
-			_, err := mm.RevokeTokens(ctx, "user-1", "agent")
+		"list tokens": func(ctx context.Context) error {
+			_, err := mm.TokenIDs(ctx, "user-1", "agent")
 			return err
 		},
+		"revoke token": func(ctx context.Context) error { return mm.RevokeToken(ctx, "token-1") },
 	}
 }
 
@@ -216,21 +218,97 @@ func TestChatHostFindUserSeparatesAbsentFromRefused(t *testing.T) {
 	}
 }
 
-func TestChatHostRevokeTokensReportsEachRefusalAndKeepsGoing(t *testing.T) {
+func TestTokenIDsListsOnlyTheDescription(t *testing.T) {
+	answer := `[{"id":"token-1","description":"agent"},{"id":"token-2","description":"other"},{"id":"token-3","description":"agent"}]`
+	mm := chatHostAnswering(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, answer) })
+	if ids, err := mm.TokenIDs(t.Context(), "user-1", "agent"); err != nil || strings.Join(ids, " ") != "token-1 token-3" {
+		t.Fatalf("listed %v, %v", ids, err)
+	}
+	answer = `{"tokens":[]}`
+	if ids, err := mm.TokenIDs(t.Context(), "user-1", "agent"); err == nil {
+		t.Fatalf("accepted an invalid list as %v", ids)
+	}
+}
+
+func TestEraseReportsEveryRefusalAndKeepsGoing(t *testing.T) {
+	var removed []string
 	mm := chatHostAnswering(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet {
-			_, _ = io.WriteString(w, `[{"id":"token-1","description":"agent"},{"id":"token-2","description":"agent"},{"id":"token-3","description":"other"}]`)
+		id := strings.TrimPrefix(r.URL.Path, "/api/v4/")
+		if id == "users/refused" || id == "teams/team" {
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		body, _ := io.ReadAll(r.Body)
-		if strings.Contains(string(body), "token-1") {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		_, _ = io.WriteString(w, `{"status":"OK"}`)
+		removed = append(removed, id)
 	})
-	revoked, err := mm.RevokeTokens(t.Context(), "user-1", "agent")
-	if err == nil || len(revoked) != 1 || revoked[0] != "token-2" {
-		t.Fatalf("RevokeTokens: revoked=%v err=%v", revoked, err)
+	err := mm.Erase(t.Context(), ChannelEraseSpec{TeamID: "team", UserIDs: []string{"refused", "bot"}})
+	if err == nil || !strings.Contains(err.Error(), "user refused") || !strings.Contains(err.Error(), "team team") {
+		t.Fatalf("reported %v", err)
+	}
+	if !slices.Equal(removed, []string{"users/bot"}) {
+		t.Fatalf("removed %v", removed)
+	}
+}
+
+func TestBotIDFindsOnlyBots(t *testing.T) {
+	long := ProjectAgentUsername(strings.Repeat("w", 24), strings.Repeat("p", 40))
+	mm := chatHostAnswering(t, func(w http.ResponseWriter, r *http.Request) {
+		switch strings.TrimPrefix(r.URL.Path, "/api/v4/users/username/") {
+		case "broken":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "found":
+			_, _ = io.WriteString(w, `{"id":"bot-found","is_bot":true}`)
+		case "person":
+			_, _ = io.WriteString(w, `{"id":"person","is_bot":false}`)
+		case long:
+			w.WriteHeader(http.StatusBadRequest)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	for name, want := range map[string]string{"found": "bot-found", "person": "", "missing": "", long: ""} {
+		if id, err := mm.BotID(t.Context(), name); err != nil || id != want {
+			t.Errorf("%s is bot %q (%v), want %q", name, id, err, want)
+		}
+	}
+	if _, err := mm.BotID(t.Context(), "broken"); err == nil {
+		t.Error("a failed lookup was not reported")
+	}
+}
+
+func TestIsProjectAgentNeedsTheCreatorAndTheDescription(t *testing.T) {
+	mm := chatHostAnswering(t, func(w http.ResponseWriter, r *http.Request) {
+		switch strings.TrimPrefix(r.URL.Path, "/api/v4/") {
+		case "users/me":
+			_, _ = io.WriteString(w, `{"id":"admin"}`)
+		case "bots/agent":
+			_, _ = io.WriteString(w, `{"owner_id":"admin","description":"Project agent"}`)
+		case "bots/older":
+			_, _ = io.WriteString(w, `{"owner_id":"admin","description":"Octogee project agent for alice/app"}`)
+		case "bots/coach":
+			_, _ = io.WriteString(w, `{"owner_id":"admin","description":"Coach for Alice"}`)
+		case "bots/imitation":
+			_, _ = io.WriteString(w, `{"owner_id":"someone","description":"Project agent"}`)
+		case "bots/broken":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	for id, want := range map[string]bool{"agent": true, "older": true, "coach": false, "imitation": false, "missing": false} {
+		if ours, err := mm.IsProjectAgent(t.Context(), id); err != nil || ours != want {
+			t.Errorf("%s is ours: %t (%v), want %t", id, ours, err, want)
+		}
+	}
+	if _, err := mm.IsProjectAgent(t.Context(), "broken"); err == nil {
+		t.Error("a failed lookup was not reported")
+	}
+}
+
+func TestIssueTokenRefusesATokenThatCannotBeRevoked(t *testing.T) {
+	for _, answer := range []string{`{"token":"fixture"}`, `{"id":"","token":"fixture"}`, `{"id":"token-1"}`} {
+		mm := chatHostAnswering(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, answer) })
+		if issued, err := mm.IssueToken(t.Context(), "user-1", "agent"); err == nil {
+			t.Errorf("accepted %s as %v", answer, issued)
+		}
 	}
 }

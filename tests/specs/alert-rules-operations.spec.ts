@@ -24,4 +24,12 @@ describe("fleet operation alerts", () => {
     expect(overdue?.expr).toContain('glm_operation_stalled{namespace=~"__ENVIRONMENT_NAMESPACES__",state="overdue"}');
     expect(rule("FleetOperationStalled")?.expr).toContain('state="parked"');
   });
+
+  it("warns when a finished erasure left a chat account that could belong to someone else", () => {
+    const doubt = rule("ErasedAccountAgentInDoubt");
+
+    expect(doubt?.labels?.severity).toBe("warning");
+    const cases = 'glm_erasure_agents_in_doubt_total{namespace=~"__ENVIRONMENT_NAMESPACES__"}';
+    expect(doubt?.expr).toBe(`sum by (namespace) (increase(${cases}[1h]) > 0 or (${cases} unless ${cases} offset 1h)) > 0`);
+  });
 });

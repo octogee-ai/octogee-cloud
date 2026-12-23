@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -165,7 +166,7 @@ func (e *storeErasure) stopped(ctx context.Context, scope string, targets []migr
 func (e *storeErasure) retiredWriter(ctx context.Context, id string, proof map[string]any) error {
 	d := e.d
 	invalid := errors.New("retired gateway writer is not fenced")
-	if id == "" || id != proof["gatewayId"] || number(proof["completedAt"]) <= 0 || number(proof["version"]) <= 0 || textField(proof, "operationId") == "" || proof["runtime"] != "cluster" && proof["runtime"] != "gce-vm" {
+	if id == "" || id != proof["gatewayId"] || number(proof["completedAt"]) <= 0 || number(proof["version"]) <= 0 || textField(proof, "operationId") == "" || proof["runtime"] != "cluster" && proof["runtime"] != "gce-vm" && proof["runtime"] != replacedVM {
 		return invalid
 	}
 	root, err := d.store.Gateways.GetRoot(ctx, id)
@@ -199,7 +200,7 @@ func (e *storeErasure) retiredWriter(ctx context.Context, id string, proof map[s
 			return invalid
 		}
 	}
-	if proof["runtime"] == "gce-vm" {
+	if proof["runtime"] != "cluster" {
 		if d.releaseEnvironment == "" || d.vm == nil {
 			return invalid
 		}
@@ -418,7 +419,7 @@ func (d *deploymentReconciler) eraseAgentStores(ctx context.Context, op platform
 		}
 		return nil
 	}
-	catalog, err := migration.LoadCatalog("/app/fleet-controller/agent-store-routines.json")
+	catalog, err := migration.LoadCatalog(filepath.Join(d.routinesDir, "agent-store-routines.json"))
 	if err != nil {
 		return err
 	}
@@ -455,7 +456,7 @@ func (e *storeErasure) erase(ctx context.Context, catalog migration.TrustedCatal
 		defer conn.Close(ctx)
 		scope := conn.Config().Database
 		custody := migration.ErasureCustody{
-			BuilderStateCatalogPath: "/app/fleet-controller/builder-state-routines.json",
+			BuilderStateCatalogPath: filepath.Join(e.d.routinesDir, "builder-state-routines.json"),
 			UID:                     e.uid, Slug: e.slug, Owner: storeRole("builder", scope+":"+e.uid), AssertCurrent: check, AssertStopped: func(targets []migration.ErasureTarget) ([]string, error) { return e.stopped(ctx, scope, targets) }, Bind: func(targets []migration.ErasureTarget) ([]migration.ErasureTarget, error) {
 				return e.bind(ctx, targets)
 			}}

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"reflect"
 	"time"
 
@@ -82,7 +83,7 @@ func (d *deploymentReconciler) runStoreHandoff(ctx context.Context, in migration
 	if err != nil {
 		return nil, err
 	}
-	catalog, err := migration.LoadCatalog("/app/fleet-controller/agent-store-routines.json")
+	catalog, err := migration.LoadCatalog(filepath.Join(d.routinesDir, "agent-store-routines.json"))
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +188,7 @@ func (d *deploymentReconciler) revertStores(ctx context.Context, in migration.Ha
 	if err != nil {
 		return err
 	}
-	catalog, err := migration.LoadCatalog("/app/fleet-controller/agent-store-routines.json")
+	catalog, err := migration.LoadCatalog(filepath.Join(d.routinesDir, "agent-store-routines.json"))
 	if err != nil {
 		return err
 	}

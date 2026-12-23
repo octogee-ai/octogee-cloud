@@ -29,6 +29,10 @@ type diskVerifier interface {
 var imageName = regexp.MustCompile(`^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$`)
 var vmSegment = regexp.MustCompile(`[^a-z0-9]+`)
 
+func rebuiltComputerName(environment, uid, id string) string {
+	return computerName(environment, "rebuild-"+helm.CanonicalFingerprint([]string{uid, id})[:24])
+}
+
 func computerName(environment, uid string) string {
 	uid = strings.TrimSpace(uid)
 	prefix := "octogee-computer-" + environment + "-"
@@ -341,7 +345,7 @@ func (d *deploymentReconciler) createFirstVM(ctx context.Context, root platforms
 		if user.Home.HomeDisk != nil {
 			return nil, empty, errors.New("candidate cannot attach an existing home")
 		}
-		name = computerName(environment, "rebuild-"+helm.CanonicalFingerprint([]string{uid, id})[:24])
+		name = rebuiltComputerName(environment, uid, id)
 	}
 	spec := rt.VMSpec
 	zonesRaw, _ := spec["zones"].([]any)

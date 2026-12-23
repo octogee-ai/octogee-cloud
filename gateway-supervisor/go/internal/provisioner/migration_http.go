@@ -64,7 +64,6 @@ type MigrationHTTPState struct {
 	receiving       map[string]*rsyncImportSession
 	slugBusy        map[string]bool
 	podExclusive    bool
-	configLock      configRWLock
 	transferMuxes   map[netip.AddrPort]*transferMux
 	rsyncAttempts   map[transferScope]rsyncAttempt
 	verifiedExports map[string]sourceExportReceipt
@@ -264,6 +263,16 @@ func (l *configRWLock) lock(ctx context.Context) error {
 	}
 }
 
+func (l *configRWLock) tryLock() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.writerActive || l.readers != 0 || len(l.waiters) != 0 {
+		return false
+	}
+	l.writerActive = true
+	return true
+}
+
 func (l *configRWLock) unlock() {
 	l.mu.Lock()
 	l.unlockLocked()
@@ -308,19 +317,25 @@ func (l *configRWLock) wakeLocked() {
 }
 
 func (m *MigrationHTTPState) rlockConfig(ctx context.Context) error {
-	return m.configLock.rlock(ctx)
+	if m.Lifecycle == nil {
+		return errRefuseStage
+	}
+	return m.Lifecycle.configLock.rlock(ctx)
 }
 
 func (m *MigrationHTTPState) runlockConfig() {
-	m.configLock.runlock()
+	m.Lifecycle.configLock.runlock()
 }
 
 func (m *MigrationHTTPState) lockConfig(ctx context.Context) error {
-	return m.configLock.lock(ctx)
+	if m.Lifecycle == nil {
+		return errRefuseStage
+	}
+	return m.Lifecycle.configLock.lock(ctx)
 }
 
 func (m *MigrationHTTPState) unlockConfig() {
-	m.configLock.unlock()
+	m.Lifecycle.configLock.unlock()
 }
 
 func (m *MigrationHTTPState) getReceiving(slug string) *rsyncImportSession {

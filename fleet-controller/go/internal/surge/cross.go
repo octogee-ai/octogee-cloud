@@ -45,6 +45,7 @@ type importReceipt struct {
 	MigrationID, Slug, CertificatePEM string
 	Port                              int
 	Imported                          *bool
+	Finished                          bool
 }
 
 func (c *SurgeRuntimeClient) VerifyTarget(ctx context.Context, in SurgeUserTransferReq) error {

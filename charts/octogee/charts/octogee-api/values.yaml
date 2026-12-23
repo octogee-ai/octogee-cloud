@@ -46,6 +46,8 @@ productApiServiceAccount: ""
 internalUpstreamRoutes: []
 internalProxySigningKeySecretName: ""
 internalProxySigningKeySecretKey: "signing-key"
+# The product API's address. It receives product events, and it is the only host
+# the platform API registers repository webhooks for.
 productEventsWebhookUrl: ""
 productEventsTestNamespace: ""
 productEventsTestClusterIP: ""
