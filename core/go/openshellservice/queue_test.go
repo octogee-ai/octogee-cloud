@@ -547,6 +547,66 @@ func TestDisconnectedRealmWaiterReleasesPlacement(t *testing.T) {
 	waitQueueState(t, s, "SELECT pg_try_advisory_xact_lock(hashtextextended('p0', $1))", placementLock)
 }
 
+func TestProviderGuardSurvivesDatabaseSessionLoss(t *testing.T) {
+	s := queued(t, 0, 2)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	replica, err := New(ctx, s.db, testRoutes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, resume := make(chan struct{}), make(chan struct{})
+	finish := sync.OnceFunc(func() { close(resume) })
+	defer finish()
+	s.routes["node"] = route{"realm", delayedConfirmation{backend: &heldCleanup{}, onCreated: func(ctx context.Context) error {
+		close(created)
+		select {
+		case <-resume:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}}}
+	done := make(chan error, 1)
+	go func() { done <- s.Reconcile(ctx, "p0") }()
+	select {
+	case <-created:
+	case err := <-done:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// Only terminate our own disposable test session holding the exact
+	// placement advisory lock in this database.
+	var killed bool
+	if err := s.db.QueryRow(ctx, `SELECT pg_terminate_backend(pid) FROM pg_locks
+ WHERE locktype='advisory' AND granted AND objsubid=1 AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+ AND classid=(hashtextextended('p0',$1)>>32)::oid AND objid=(hashtextextended('p0',$1)&4294967295)::oid`, placementLock).Scan(&killed); err != nil || !killed {
+		t.Fatal("session not terminated", err)
+	}
+	waitQueueState(t, s, "SELECT pg_try_advisory_xact_lock(hashtextextended('p0',$1))", placementLock)
+	if _, err := replica.Command(ctx, pool.Command{Op: "release", PlacementID: "p0", Epoch: 1, Realm: "realm", WorkerID: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	q := observedQueue{make(chan string, 2)}
+	replica.routes["node"] = route{"realm", q}
+	for _, id := range []string{"p1", "p0"} {
+		if err := replica.Reconcile(ctx, id); !errors.Is(err, pool.ErrConflict) {
+			t.Fatal("write overlapped live create", id, err)
+		}
+	}
+	if len(q.running) != 0 {
+		t.Fatal("replica reached provider")
+	}
+	finish()
+	if err := <-done; err == nil {
+		t.Fatal("lost session confirmed create")
+	}
+	if err := replica.Reconcile(ctx, "p1"); err == nil || len(q.running) != 1 {
+		t.Fatal("guard retained after return", err)
+	}
+}
+
 func TestQueueRechecksClaimAfterRealmLock(t *testing.T) {
 	s := queued(t, 0, 1)
 	ctx := t.Context()

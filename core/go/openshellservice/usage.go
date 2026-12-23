@@ -47,6 +47,13 @@ CREATE TABLE IF NOT EXISTS openshell_test.usage_post_receipt (
     PRIMARY KEY(worker,boot,seq), FOREIGN KEY(worker,boot,seq)
         REFERENCES openshell_test.usage_events(worker,boot,seq)
 );
+-- Colliding payloads need individual decisions, including the boot's
+-- initial dispute and subsequent deliveries after quarantine.
+CREATE TABLE IF NOT EXISTS openshell_test.usage_post_receipt_facts (
+    worker text NOT NULL, boot text NOT NULL, digest bytea NOT NULL,
+    PRIMARY KEY(worker,boot,digest), FOREIGN KEY(worker,boot)
+        REFERENCES openshell_test.usage_sources(worker,boot)
+);
 CREATE TABLE IF NOT EXISTS openshell_test.usage_disputes (
     worker text NOT NULL, boot text NOT NULL, digest bytea NOT NULL,
     body jsonb NOT NULL, received_at timestamptz NOT NULL DEFAULT statement_timestamp(),
@@ -129,6 +136,13 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
             WHERE worker=$1 AND boot=$2 FOR UPDATE`, workerID, first.BootID).Scan(&anchor, &conflict); err != nil {
 			return err
 		}
+		if len(markers.postReceipt) > 0 {
+			if _, err = tx.Exec(ctx, `INSERT INTO openshell_test.usage_post_receipt_facts(worker,boot,digest)
+            SELECT $1,$2,sha256(convert_to(fact::text,'UTF8'))
+            FROM jsonb_array_elements($3::jsonb) fact ON CONFLICT DO NOTHING`, workerID, first.BootID, markers.postReceipt); err != nil {
+				return err
+			}
+		}
 		if conflict {
 			// Keep the first dispute (including older installations) intact.
 			// EXCEPT compares only two bounded batches. Exclude primary facts
@@ -160,13 +174,13 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
             INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
             SELECT $1,$2,(e->>'sequence')::bigint,e->>'tenantId',e->>'builderId',(e->>'monotonicMs')::bigint,e
             FROM jsonb_array_elements($3::jsonb) e ON CONFLICT DO NOTHING
-            RETURNING worker,boot,seq
+            RETURNING worker,boot,seq,body
         ), held AS (
             INSERT INTO openshell_test.usage_late_starts(worker,boot,seq)
-            SELECT worker,boot,seq FROM recorded WHERE seq=ANY($4::bigint[])
+            SELECT worker,boot,seq FROM recorded WHERE body IN (SELECT jsonb_array_elements($4::jsonb))
         ), rejected AS (
             INSERT INTO openshell_test.usage_post_receipt(worker,boot,seq)
-            SELECT worker,boot,seq FROM recorded WHERE seq=ANY($5::bigint[])
+            SELECT worker,boot,seq FROM recorded WHERE body IN (SELECT jsonb_array_elements($5::jsonb))
         ) SELECT count(*) FROM recorded`, workerID, first.BootID, batch, markers.lateStarts, markers.postReceipt).Scan(&inserted)
 		if err != nil {
 			return err
@@ -234,7 +248,7 @@ func lateSessionStop(observed int64, expiry, fence string) bool {
 	return observed > leaseCutoffMS(expires, fenced)
 }
 
-type sequenceMarkers struct{ lateStarts, postReceipt []int64 }
+type sequenceMarkers struct{ lateStarts, postReceipt []usage.Event }
 
 // Historical leases remain authoritative after a move or retirement. Use
 // the database clock and lock the relevant rows against concurrent fencing.
@@ -258,7 +272,7 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	var markers sequenceMarkers
+	markers := sequenceMarkers{lateStarts: []usage.Event{}, postReceipt: []usage.Event{}}
 	var future []usage.Event
 	for _, e := range events {
 		p, ok := placements[e.PlacementID]
@@ -278,12 +292,12 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
 		// the cutoff cannot contribute duration, even for retained resources.
 		// Cleanup stops remain useful until verification.
 		if p.Receipt != nil && e.UnixMS > p.Receipt.VerifiedAt.UnixMilli() {
-			markers.postReceipt = append(markers.postReceipt, e.Sequence)
+			markers.postReceipt = append(markers.postReceipt, e)
 		} else {
 			switch e.Kind {
 			case usage.AllocationStart, usage.SessionStart, usage.WorkloadStart:
 				if e.UnixMS >= leaseCutoffMS(p.ExpiresAt, p.FencedAt) {
-					markers.lateStarts = append(markers.lateStarts, e.Sequence)
+					markers.lateStarts = append(markers.lateStarts, e)
 				}
 			}
 		}
@@ -346,8 +360,10 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
             SELECT 1 FROM openshell_test.usage_post_receipt r
             WHERE (r.worker,r.boot,r.seq)=(u.worker,u.boot,u.seq))
         UNION ALL
-        SELECT worker,boot,body,false FROM openshell_test.usage_disputes
-        WHERE body->>'tenantId'=$1 AND body->>'builderId'=$2
+        SELECT worker,boot,body,false FROM openshell_test.usage_disputes d
+        WHERE body->>'tenantId'=$1 AND body->>'builderId'=$2 AND NOT EXISTS (
+            SELECT 1 FROM openshell_test.usage_post_receipt_facts r
+            WHERE (r.worker,r.boot,r.digest)=(d.worker,d.boot,d.digest))
         UNION ALL
         SELECT s.worker,s.boot,d.fact,false FROM openshell_test.usage_sources s
         CROSS JOIN LATERAL (
@@ -356,6 +372,9 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
         ) d
         WHERE s.conflict IS NOT NULL AND s.conflict @> jsonb_build_array(
             jsonb_build_object('tenantId',$1::text,'builderId',$2::text))
+        AND NOT EXISTS (
+            SELECT 1 FROM openshell_test.usage_post_receipt_facts r
+            WHERE (r.worker,r.boot,r.digest)=(s.worker,s.boot,sha256(convert_to(d.fact::text,'UTF8'))))
         AND d.fact IS DISTINCT FROM (
             SELECT body FROM openshell_test.usage_events
             WHERE worker=s.worker AND boot=s.boot AND seq=(d.fact->>'sequence')::bigint

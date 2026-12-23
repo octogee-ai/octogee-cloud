@@ -54,6 +54,13 @@ CREATE TABLE IF NOT EXISTS openshell_test.placements (
  id text PRIMARY KEY, body jsonb NOT NULL, removed_at timestamptz,
  retry_after timestamptz NOT NULL DEFAULT '-infinity'
 );
+-- A transaction-scoped lock disappears on database disconnect, even
+-- while a provider is still running. Commit this guard independently.
+CREATE TABLE IF NOT EXISTS openshell_test.provider_writes (
+ placement text PRIMARY KEY, realm text NOT NULL, creating boolean NOT NULL,
+ token uuid NOT NULL DEFAULT gen_random_uuid(), started_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS os_one_create ON openshell_test.provider_writes(realm) WHERE creating;
 CREATE INDEX IF NOT EXISTS os_workspace ON openshell_test.placements
  ((body->>'workspaceName'), ((body->>'epoch')::numeric) DESC);
 CREATE INDEX IF NOT EXISTS os_pending ON openshell_test.placements(retry_after,id)
@@ -232,17 +239,29 @@ func (s *Service) Verify(ctx context.Context, r pool.Receipt) (pool.Result, erro
 // completed transition.
 type clockRejection struct{ error }
 
-func (s *Service) lifecycleTx(ctx context.Context, fn func(pgx.Tx) error) error {
-	var rejection error
-	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		err := fn(tx)
-		if observed, ok := err.(clockRejection); ok {
-			rejection = observed.error
-			return nil
-		}
-		return err
-	})
+type lifecycleTransaction struct {
+	pgx.Tx
+	commitCtx context.Context
+}
+
+func (s *Service) lifecycleTx(ctx context.Context, fn func(*lifecycleTransaction) error) error {
+	raw, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
+		return err
+	}
+	defer raw.Rollback(ctx)
+	tx := &lifecycleTransaction{raw, ctx}
+	err = fn(tx)
+	var rejection error
+	if observed, ok := err.(clockRejection); ok {
+		rejection = observed.error
+	} else if err != nil {
+		return err
+	}
+	if err := tx.commitCtx.Err(); err != nil {
+		return err
+	}
+	if err := raw.Commit(tx.commitCtx); err != nil {
 		return err
 	}
 	return rejection
@@ -263,7 +282,7 @@ func observeClock(ctx context.Context, tx pgx.Tx, now time.Time, rejection error
 }
 
 func (s *Service) apply(ctx context.Context, c pool.Command) (result pool.Result, err error) {
-	err = s.lifecycleTx(ctx, func(tx pgx.Tx) error {
+	err = s.lifecycleTx(ctx, func(tx *lifecycleTransaction) error {
 		var e error
 		result, e = transition(ctx, tx, c)
 		if e == nil && c.Op == "reserve" && result.Placement != nil &&

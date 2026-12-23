@@ -174,6 +174,34 @@ func TestRotationSharesRoleBudgetAndReleasesOnClose(t *testing.T) {
 	}
 }
 
+func TestWorkerRotationPreservesOtherWorkers(t *testing.T) {
+	var clients []service.Principal
+	var keys []string
+	for i, id := range []string{"worker", "worker", "other"} {
+		key := strings.Repeat(string(rune('a'+i)), 32)
+		clients = append(clients, service.Principal{Role: "worker", WorkerID: id, SHA256: fmt.Sprintf("%x", key)})
+		keys = append(keys, key)
+	}
+	l := newConnectionLimits(clients)
+	admit := func(key string) error {
+		c, peer := net.Pipe()
+		t.Cleanup(func() { l.state(c, http.StateClosed); c.Close(); peer.Close() })
+		l.state(c, http.StateNew)
+		return l.admit(c, key, time.Now().Add(time.Hour))
+	}
+	for i := range maxPerPin {
+		if err := admit(keys[i%2]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if admit(keys[1]) == nil {
+		t.Fatal("worker evaded cap during rotation")
+	}
+	if err := admit(keys[2]); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestIdentityBudgetStartsAfterHandshakeAndExpires(t *testing.T) {
 	peer := &x509.Certificate{Raw: []byte("verifier"), NotAfter: time.Now().Add(time.Hour)}
 	issuer := &x509.Certificate{NotAfter: time.Now().Add(300 * time.Millisecond)}

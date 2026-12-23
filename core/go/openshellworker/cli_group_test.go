@@ -213,8 +213,7 @@ func TestControllerCrashTerminatesCLI(t *testing.T) {
 		return
 	}
 	if dir := os.Getenv(crashDirKey); dir != "" {
-		c := processClient(t)
-		c.config.ClientTLSDir = dir
+		c := processClientAt(t, dir)
 		c.config.Binary = filepath.Join(dir, "provider")
 		_, _ = c.command(t.Context(), "workspace", "list")
 		return

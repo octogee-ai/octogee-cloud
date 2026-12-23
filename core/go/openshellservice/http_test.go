@@ -45,7 +45,7 @@ func (b *backend) Reconcile(_ context.Context, id string) error {
 	b.calls = append(b.calls, "reconcile:"+id)
 	return fmt.Errorf("private worker detail")
 }
-func (b *backend) Recheck(_ context.Context, id string) error {
+func (b *backend) Recheck(_ context.Context, id string, _ uint64) error {
 	b.calls = append(b.calls, "recheck:"+id)
 	return nil
 }
@@ -94,7 +94,7 @@ func TestAuthorizedPoolRoutes(t *testing.T) {
 	}{
 		{"controller", "command", `{"op":"configure","resources":{"milliCPU":10,"memoryMiB":10,"diskMiB":10,"slots":1,"tasks":10,"inodes":10}}`, "configure", 200},
 		{"controller", "command", `{"op":"reserve","placementId":"p1","epoch":1,"tenantId":"tenant-a","builderId":"b1","agentId":"a1","gatewayId":"shared-a","region":"test","resources":{"milliCPU":10,"memoryMiB":10,"diskMiB":10,"slots":1,"tasks":10,"inodes":10}}`, "reserve", 429},
-		{"controller", "recheck", `{"placementId":"p2"}`, "recheck:p2", 204},
+		{"controller", "recheck", `{"placementId":"p2","removalGeneration":0}`, "recheck:p2", 204},
 		{"controller", "reconcile", `{"placementId":"p1"}`, "reconcile:p1", 503},
 		{"verifier", "inspect", `{"placementId":"p1"}`, "inspect:p1", 200},
 		{"verifier", "verify", `{"id":"proof"}`, "verify:proof", 200},
@@ -155,6 +155,7 @@ func TestRejectUnverifiedOrOutOfScopeClient(t *testing.T) {
 		{"controller", "command", `{"op":"sweep","secret":"x"}`},
 		{"controller", "command", `{"op":"sweep"}{}`},
 		{"controller", "command", `{"op":"sweep"}` + strings.Repeat(" ", 1048576)},
+		{"controller", "recheck", `{"placementId":"p2"}`},
 		{"controller", "recheck", `{"placementId":""}`},
 		{"verifier", "recheck", `{"placementId":"p2"}`},
 		{"worker", "recheck", `{"placementId":"p2"}`},
@@ -261,6 +262,58 @@ func (b *busyProvider) wait(ctx context.Context) error {
 		return ctx.Err()
 	case <-b.done:
 		return nil
+	}
+}
+
+type largeReport struct{ backend }
+
+func (*largeReport) Report(context.Context, usage.Query) (usage.Report, error) {
+	return usage.Report{Sessions: make([]usage.Session, 1024)}, nil
+}
+
+type stalledWriter struct {
+	*httptest.ResponseRecorder
+	started chan int
+	resume  chan struct{}
+}
+
+func (w stalledWriter) Write(data []byte) (int, error) {
+	w.started <- len(data)
+	<-w.resume
+	return len(data), nil
+}
+
+func TestStalledReportWriterDoesNotHoldReportSlot(t *testing.T) {
+	a := principal("reporter")
+	b := a
+	b.TenantID = "tenant-b"
+	b.SHA256 = principal("other").SHA256
+	h, err := service.NewHandler(&largeReport{}, []service.Principal{a, b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"tenantId":"tenant-a","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`
+	r := httptest.NewRequest("POST", "https://pool.test/v1/report", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	leaf := &x509.Certificate{Raw: []byte("reporter"), NotAfter: time.Now().Add(time.Minute)}
+	r.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	w := stalledWriter{httptest.NewRecorder(), make(chan int, 1), make(chan struct{})}
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(w, r) }()
+	defer func() { close(w.resume); <-done }()
+	select {
+	case n := <-w.started:
+		if n < 4096 {
+			t.Fatal("response too small")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing response")
+	}
+	if got := post(h, "reporter", "report", body); got.Code != 429 {
+		t.Fatal("extra writer admitted", got.Code)
+	}
+	if got := post(h, "other", "report", strings.Replace(body, "tenant-a", "tenant-b", 1)); got.Code != 200 {
+		t.Fatal("other owner blocked", got.Code)
 	}
 }
 

@@ -187,7 +187,7 @@ func TestLateProviderMaterialization(t *testing.T) {
 	if _, err = s.routes["node"].client.Ensure(ctx, target); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Recheck(ctx, p.PlacementID); err != nil {
+	if err = s.Recheck(ctx, p.PlacementID, first.Placement.RemovalGeneration); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.Verify(ctx, proof); !errors.Is(err, pool.ErrConflict) {
@@ -196,6 +196,9 @@ func TestLateProviderMaterialization(t *testing.T) {
 	st, err := s.Inspect(ctx, p.PlacementID)
 	if err != nil || st.RemovedAt == nil || !st.RemovedAt.After(*first.RemovedAt) {
 		t.Fatal(st, err)
+	}
+	if err = s.Recheck(ctx, p.PlacementID, first.Placement.RemovalGeneration); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("retried an already completed recheck", err)
 	}
 	proof.VerifiedAt = *st.RemovedAt
 	proof.RemovalGeneration = first.Placement.RemovalGeneration
@@ -206,7 +209,7 @@ func TestLateProviderMaterialization(t *testing.T) {
 	if _, err = s.Verify(ctx, proof); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Recheck(ctx, p.PlacementID); !errors.Is(err, pool.ErrStale) {
+	if err = s.Recheck(ctx, p.PlacementID, st.Placement.RemovalGeneration); !errors.Is(err, pool.ErrStale) {
 		t.Fatal("rechecked retired generation", err)
 	}
 }

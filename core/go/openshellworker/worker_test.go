@@ -259,6 +259,22 @@ func TestUnconfirmedMutation(t *testing.T) {
 	}
 }
 
+func TestCreateWithDuplicateAttributionCannotGrant(t *testing.T) {
+	p := fixture(t)
+	p.client.run = func(ctx context.Context, args ...string) ([]byte, error) {
+		raw, err := p.call(ctx, args...)
+		if len(args) > 1 && args[0] == "workspace" && args[1] == "create" && err == nil {
+			duplicate := p.inventory[1]
+			duplicate.Name, duplicate.ID = "other", "other-id"
+			p.inventory = append(p.inventory, duplicate)
+		}
+		return raw, err
+	}
+	if id, err := p.client.Ensure(t.Context(), target); id != "" || !errors.Is(err, errIdentity) || !slices.Equal(p.mutations, []string{"create"}) {
+		t.Fatal(id, err, p.mutations)
+	}
+}
+
 func TestUnconfirmedCreateWithConflictingName(t *testing.T) {
 	for _, kind := range []string{"renamed", "extra-label", "inactive"} {
 		t.Run(kind, func(t *testing.T) {
@@ -551,7 +567,7 @@ func TestContextErrorsAtEveryRead(t *testing.T) {
 	sandboxes := "--workspace " + target.Workspace + " sandbox list"
 	for op, reads := range map[string][]string{
 		"Check":  slices.Concat(inventory, []string{members, sandboxes, get}),
-		"Ensure": slices.Concat(inventory, []string{sandboxes, members, get, members, get}),
+		"Ensure": slices.Concat(inventory, inventory, []string{sandboxes, members, get, members, get}),
 		"Remove": slices.Concat(inventory, []string{members, get, members, sandboxes, get}, inventory),
 	} {
 		for i, stage := range reads {

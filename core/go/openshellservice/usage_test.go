@@ -413,6 +413,42 @@ func TestUsageExcludesPostReceiptFactsFromEvidence(t *testing.T) {
 	}
 }
 
+func TestReceiptExclusionBoundToPayloadAcrossDisputes(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		t.Run(fmt.Sprint(reverse), func(t *testing.T) {
+			s, q, base := journal(t)
+			ctx := t.Context()
+			valid := base[1]
+			rejected := valid
+			rejected.PlacementID, rejected.TenantID = "retired", "former"
+			receipt := pool.Receipt{VerifiedAt: time.UnixMilli(q.FromMS + 1).UTC()}
+			if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.placements(id,body)
+    SELECT 'retired',body||jsonb_build_object('placementId','retired','tenantId','former','receipt',$1::jsonb)
+    FROM openshell_test.placements WHERE id='lease'`, receipt); err != nil {
+				t.Fatal(err)
+			}
+			first, second := valid, rejected
+			if reverse {
+				first, second = second, first
+			}
+			if err := s.Collect(ctx, "node", []usage.Event{first, second}); !errors.Is(err, pool.ErrConflict) {
+				t.Fatal(err)
+			}
+			rejected.AttemptID = "changed"
+			if err := s.Collect(ctx, "node", []usage.Event{rejected}); !errors.Is(err, pool.ErrConflict) {
+				t.Fatal(err)
+			}
+			if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.BuilderMS != 0 {
+				t.Fatal("lost valid disputed payload", r, err)
+			}
+			q.TenantID = "former"
+			if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.BuilderMS != 0 {
+				t.Fatal("included rejected dispute", r, err)
+			}
+		})
+	}
+}
+
 func TestPostReceiptSequencePreservesNextTenant(t *testing.T) {
 	s, proof, late := removedPlacement(t)
 	ctx := t.Context()

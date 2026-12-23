@@ -8,13 +8,14 @@ import (
 	"testing"
 )
 
-func processClient(t testing.TB) *Client {
+func processClient(t testing.TB) *Client { return processClientAt(t, t.TempDir()) }
+func processClientAt(t testing.TB, dir string) *Client {
 	t.Helper()
 	executable, err := filepath.Abs("testdata/fixture.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := New(Config{Realm: "test-us", Binary: executable, Gateway: "openshell", Endpoint: "https://worker.invalid:17670", ClientTLSDir: t.TempDir(),
+	client, err := New(Config{Realm: "test-us", Binary: executable, Gateway: "openshell", Endpoint: "https://worker.invalid:17670", ClientTLSDir: dir,
 		AdminSubject: "admin", AdminRole: "admin", IdentityProvider: "mtls", SentinelName: "inventory-sentinel", SentinelID: "marker"})
 	if err != nil {
 		t.Fatal(err)

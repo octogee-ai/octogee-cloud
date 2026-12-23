@@ -32,6 +32,40 @@ func (s *Service) reconcile(ctx context.Context, id string, renewal *pool.Comman
 	return result, err
 }
 
+// Persist ownership before opening the lifecycle transaction. A second
+// replica cannot supersede a live write on session loss. Never expire a
+// guard by wall time. A crashed owner requires proof of quiescence.
+func (s *Service) guardWrite(ctx context.Context, id string) (string, bool, error) {
+	var token string
+	var creating bool
+	// Do not lose the token when a request is cancelled between the
+	// autocommit and the response. Dispatch still checks the caller's
+	// context, and releases any acquired token on that path.
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	admission, cancel := context.WithTimeout(context.WithoutCancel(ctx), queueTimeout)
+	defer cancel()
+	err := s.db.QueryRow(admission, `INSERT INTO openshell_test.provider_writes(placement,realm,creating)
+ SELECT id,body->>'realm',body->>'phase'='reserved' FROM openshell_test.placements
+ WHERE id=$1 AND body->>'phase' IN ('reserved','fenced') AND removed_at IS NULL
+ ON CONFLICT DO NOTHING RETURNING token::text,creating`, id).Scan(&token, &creating)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	return token, creating, err
+}
+
+func (s *Service) releaseWrite(id, token string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), queueTimeout)
+	defer cancel()
+	tag, err := s.db.Exec(ctx, "DELETE FROM openshell_test.provider_writes WHERE placement=$1 AND token=$2::uuid", id, token)
+	if err == nil && tag.RowsAffected() != 1 {
+		return pool.ErrConflict
+	}
+	return err
+}
+
 // stop prevents new work during queue shutdown. work gives provider calls
 // already in progress time to record their outcome before cancellation.
 // For queue claims the caller owns the provider slot through dispatch.
@@ -75,11 +109,26 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 	if claim == nil {
 		defer func() { <-lane }()
 	}
+	var token string
+	var creating bool
+	var err error
+	if renewal == nil {
+		token, creating, err = s.guardWrite(ctx, id)
+		if err != nil {
+			return pool.Result{}, false, err
+		}
+	}
+	var endLease context.CancelFunc
+	defer func() {
+		if endLease != nil {
+			endLease()
+		}
+	}()
 	var started bool
 	var result pool.Result
 	// Every read after a lock wait needs a fresh snapshot, regardless of
 	// the session's default isolation level.
-	err := s.lifecycleTx(ctx, func(tx pgx.Tx) error {
+	err = s.lifecycleTx(ctx, func(tx *lifecycleTransaction) error {
 		var locked bool
 		if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtextextended($1, $2))", id, placementLock).Scan(&locked); err != nil {
 			return err
@@ -135,11 +184,15 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 		// can only shorten available time. Fenced cleanup has no lease limit.
 		lease := ctx
 		if p.Phase == "reserved" || p.Phase == "active" {
-			var endLease context.CancelFunc
 			lease, endLease = context.WithDeadline(ctx, sampled.Add(p.ExpiresAt.Sub(now)))
-			defer endLease()
+			tx.commitCtx = lease
 			if lease.Err() != nil {
 				return pool.ErrStale
+			}
+		}
+		if p.Phase == "reserved" || (p.Phase == "fenced" && !removed) {
+			if token == "" || creating != (p.Phase == "reserved") {
+				return pool.ErrConflict
 			}
 		}
 		if p.Phase == "reserved" {
@@ -231,6 +284,13 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			return pool.ErrConflict
 		}
 	})
+	// The CLI has returned and the transaction has ended. A cleanup error
+	// must be visible even when the provider also failed.
+	if token != "" {
+		if releaseErr := s.releaseWrite(id, token); releaseErr != nil {
+			err = errors.Join(err, releaseErr)
+		}
+	}
 	if err != nil {
 		return pool.Result{}, started, err
 	}
@@ -241,8 +301,8 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 // provider. A failed or interrupted rescan stays eligible for background
 // cleanup. Verification locks the same row, so stale receipts cannot win
 // after this change commits. A verified name may already have been reused.
-func (s *Service) Recheck(ctx context.Context, id string) error {
-	if id == "" || len(id) > 63 {
+func (s *Service) Recheck(ctx context.Context, id string, expected uint64) error {
+	if id == "" || len(id) > 63 || expected > 1<<63-1 {
 		return pool.ErrInvalid
 	}
 	// Generation zero is the original observation. Advance even if the
@@ -250,7 +310,8 @@ func (s *Service) Recheck(ctx context.Context, id string) error {
 	tag, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET removed_at=NULL,retry_after='-infinity',
  body=jsonb_set(body,'{removalGeneration}',to_jsonb(coalesce((body->>'removalGeneration')::bigint,0)+1))
  WHERE id=$1 AND body->>'phase'='fenced' AND removed_at IS NOT NULL
- AND coalesce((body->>'removalGeneration')::numeric,0) BETWEEN 0 AND 9223372036854775806`, id)
+ AND coalesce((body->>'removalGeneration')::numeric,0)=$2::bigint
+ AND $2::bigint<9223372036854775807`, id, int64(expected))
 	if err != nil {
 		return err
 	}

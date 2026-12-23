@@ -31,14 +31,14 @@ type API interface {
 	Command(context.Context, pool.Command) (pool.Result, error)
 	Verify(context.Context, pool.Receipt) (pool.Result, error)
 	Reconcile(context.Context, string) error
-	Recheck(context.Context, string) error
+	Recheck(context.Context, string, uint64) error
 	Collect(context.Context, string, []usage.Event) error
 	Report(context.Context, usage.Query) (usage.Report, error)
 }
 
 type handler struct {
 	api                                                                    API
-	parse                                                                  map[Principal]chan struct{}
+	parse, writing                                                         map[Principal]chan struct{}
 	decodeReport, decodeCollect                                            chan struct{}
 	clients                                                                map[[32]byte]Principal
 	decodeCommand, controller, renewal, cleanup, provider, report, collect chan struct{}
@@ -88,16 +88,20 @@ func NewHandler(api API, clients []Principal) (http.Handler, error) {
 	}
 	// A rotating pin shares its owner's parsing budget.
 	parse := make(map[Principal]chan struct{})
+	writing := make(map[Principal]chan struct{})
 	for _, p := range clients {
 		if p.Role == "reporter" || p.Role == "worker" {
 			p.SHA256 = ""
 			parse[p] = make(chan struct{}, 1)
+			if p.Role == "reporter" {
+				writing[p] = make(chan struct{}, 1)
+			}
 		}
 	}
 	// Separate controller and verifier capacity from bounded provider work,
 	// event collection and memory-intensive reporting.
 	return &handler{
-		api: api, clients: indexed, parse: parse, decodeReport: make(chan struct{}, 4), decodeCollect: make(chan struct{}, 4),
+		api: api, clients: indexed, parse: parse, writing: writing, decodeReport: make(chan struct{}, 4), decodeCollect: make(chan struct{}, 4),
 		decodeCommand: make(chan struct{}, 4),
 		controller:    make(chan struct{}, 3),
 		renewal:       make(chan struct{}, 4),
@@ -199,7 +203,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	select {
 	case lane <- struct{}{}:
-		defer func() { <-lane }()
+		defer func() {
+			if lane != nil {
+				<-lane
+			}
+		}()
 	default:
 		w.Header().Set("Retry-After", "1")
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -239,9 +247,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		dispatch = func() (any, error) { return h.api.Command(ctx, c) }
 	case "/v1/reconcile", "/v1/recheck", "/v1/inspect":
 		var req struct {
-			PlacementID string `json:"placementId"`
+			PlacementID string  `json:"placementId"`
+			Expected    *uint64 `json:"removalGeneration"`
 		}
-		if !decode(&req) || req.PlacementID == "" {
+		if !decode(&req) || req.PlacementID == "" || (req.Expected != nil) != (r.URL.Path == "/v1/recheck") {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -249,7 +258,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "/v1/inspect":
 			dispatch = func() (any, error) { return h.api.Inspect(ctx, req.PlacementID) }
 		case "/v1/recheck":
-			dispatch = func() (any, error) { return nil, h.api.Recheck(ctx, req.PlacementID) }
+			dispatch = func() (any, error) { return nil, h.api.Recheck(ctx, req.PlacementID, *req.Expected) }
 		case "/v1/reconcile":
 			dispatch = func() (any, error) { return nil, h.api.Reconcile(ctx, req.PlacementID) }
 		}
@@ -329,7 +338,25 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Bound the number of buffered report responses across pin rotation.
+	if writers := h.writing[p]; writers != nil {
+		select {
+		case writers <- struct{}{}:
+			defer func() { <-writers }()
+		default:
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+	}
 	out, err := dispatch()
+	var response []byte
+	if err == nil && out != nil {
+		response, err = json.Marshal(out)
+	}
+	// Network backpressure must not consume an operation lane.
+	<-lane
+	lane = nil
 	// Never include worker CLI errors or database details on the wire.
 	switch {
 	case errors.Is(err, ErrReportLimit):
@@ -347,6 +374,6 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(out)
+		_, _ = w.Write(append(response, '\n'))
 	}
 }

@@ -494,6 +494,44 @@ func shiftedClock(t *testing.T, s *Service, sample time.Time) *Service {
 	return controller
 }
 
+type pauseCommit struct{ armed bool }
+
+func (p *pauseCommit) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if p.armed && data.SQL == "commit" {
+		p.armed = false
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+	}
+	return ctx
+}
+func (*pauseCommit) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestLeaseDeadlineFollowsConfirmationThroughCommit(t *testing.T) {
+	s := queued(t, 0, 1)
+	ctx := t.Context()
+	cfg := s.db.Config()
+	pause := &pauseCommit{armed: true}
+	cfg.ConnConfig.Tracer = pause
+	db, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	other := Service{db: db, provider: make(chan struct{}, 1), routes: map[string]route{"node": {"realm", &heldCleanup{}}}}
+	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{expiresAt}',to_jsonb(clock_timestamp()+interval '400 milliseconds')) WHERE id='p0'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Reconcile(ctx, "p0"); err == nil || pause.armed {
+		t.Fatal("commit not bounded by lease", err)
+	}
+	status, err := s.Inspect(ctx, "p0")
+	if err != nil || status.Placement.Phase != "reserved" {
+		t.Fatal(status, err)
+	}
+}
+
 func TestRecheckRollbackWithdrawsOldProof(t *testing.T) {
 	s, proof, _ := removedPlacement(t)
 	ctx := t.Context()
@@ -502,7 +540,7 @@ func TestRecheckRollbackWithdrawsOldProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	back := shiftedClock(t, s, st.Placement.FencedAt)
-	if err := back.Recheck(ctx, proof.PlacementID); err != nil {
+	if err := back.Recheck(ctx, proof.PlacementID, 0); err != nil {
 		t.Fatal(err)
 	}
 	next, err := s.Inspect(ctx, proof.PlacementID)
@@ -534,7 +572,7 @@ func TestRecheckGenerationExhaustion(t *testing.T) {
 	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{removalGeneration}','9223372036854775807') WHERE id=$1`, proof.PlacementID); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Recheck(ctx, proof.PlacementID); !errors.Is(err, pool.ErrStale) {
+	if err := s.Recheck(ctx, proof.PlacementID, 9223372036854775807); !errors.Is(err, pool.ErrStale) {
 		t.Fatal("generation overflow", err)
 	}
 	st, err := s.Inspect(ctx, proof.PlacementID)

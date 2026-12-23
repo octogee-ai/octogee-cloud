@@ -412,6 +412,14 @@ func (c *Client) Ensure(ctx context.Context, t Target) (string, error) {
 		if err != nil || decodeEvidence(raw, w) != nil || !matches(w, t) || observed[w.ID] {
 			return "", errPending
 		}
+		t.WorkspaceID = w.ID
+		pinned, _, err := c.inventory(ctx, t, false)
+		if err != nil {
+			return "", err
+		}
+		if pinned == nil {
+			return "", errPending
+		}
 	}
 	t.WorkspaceID = w.ID
 	if err := c.empty(ctx, t); err != nil {

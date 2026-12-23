@@ -24,16 +24,16 @@ const maxPerReporter = 4
 type connectionLimits struct {
 	mu      sync.Mutex
 	roles   map[string]string
-	tenants map[string]string
+	owners  map[string]string
 	sockets map[net.Conn]*socketLease
 }
 
 func newConnectionLimits(clients []service.Principal) *connectionLimits {
-	l := &connectionLimits{roles: make(map[string]string), tenants: make(map[string]string), sockets: make(map[net.Conn]*socketLease)}
+	l := &connectionLimits{roles: make(map[string]string), owners: make(map[string]string), sockets: make(map[net.Conn]*socketLease)}
 	for _, client := range clients {
 		if der, err := hex.DecodeString(client.SHA256); err == nil && len(der) == sha256.Size {
 			l.roles[string(der)] = client.Role
-			l.tenants[string(der)] = client.TenantID
+			l.owners[string(der)] = client.TenantID + client.WorkerID
 		}
 	}
 	return l
@@ -179,19 +179,19 @@ func (l *connectionLimits) admit(raw net.Conn, pin string, expiry time.Time) err
 	if current.pin != "" {
 		return errors.New("pool identity changed")
 	}
-	same, group, tenant := 0, 0, 0
+	same, group, owner := 0, 0, 0
 	for _, other := range l.sockets {
 		if pin == other.pin {
 			same++
 		}
 		if role == l.roles[other.pin] {
 			group++
-			if role == "reporter" && l.tenants[pin] == l.tenants[other.pin] {
-				tenant++
+			if l.owners[pin] == l.owners[other.pin] {
+				owner++
 			}
 		}
 	}
-	if same >= maxPerPin || group >= limit || tenant >= maxPerReporter {
+	if same >= maxPerPin || group >= limit || (role == "reporter" && owner >= maxPerReporter) || (role == "worker" && owner >= maxPerPin) {
 		return errors.New("pool connection quota exhausted")
 	}
 	current.pin = pin
