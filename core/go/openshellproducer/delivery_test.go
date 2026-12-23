@@ -834,3 +834,75 @@ func TestCancelFlushDuringAppendSync(t *testing.T) {
 		t.Fatal("uncancellable flush")
 	}
 }
+
+func TestForwardRetriesUnpublishedBatch(t *testing.T) {
+	for _, cause := range []error{syscall.ENOSPC, syscall.EDQUOT} {
+		j, err := Open(privateDir(t), "node", "boot")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer j.Close()
+		if err = j.Append([]usage.Event{observation(1)}); err != nil {
+			t.Fatal(err)
+		}
+		sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+		j.persist = func(name string, body []byte) error {
+			if name != checkpoint && j.ack.Last == 0 {
+				if err := j.root.WriteFile(staging, []byte("partial"), 0600); err != nil {
+					return err
+				}
+				return cause
+			}
+			return j.writeAtomic(name, body)
+		}
+		if n, err := j.Forward(t.Context(), sender, []usage.Event{observation(2)}); err != nil || n != 2 || j.ack.Last != 2 {
+			t.Fatal(n, err)
+		}
+	}
+}
+
+func TestFailedSendDoesNotWaitForAppend(t *testing.T) {
+	j, err := Open(privateDir(t), "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if err = j.Append([]usage.Event{observation(1)}); err != nil {
+		t.Fatal(err)
+	}
+	entered, blocked, resume := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { close(entered); <-resume; w.WriteHeader(503) })
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, e := j.Flush(ctx, sender); done <- e }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	once := sync.OnceFunc(func() { close(blocked); <-resume })
+	j.persist = func(name string, body []byte) error { once(); return j.writeAtomic(name, body) }
+	saved := make(chan error, 1)
+	go func() { saved <- j.Append([]usage.Event{observation(2)}) }()
+	select {
+	case <-blocked:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked on journal")
+	}
+	release()
+	if err := <-saved; err != nil {
+		t.Fatal(err)
+	}
+}

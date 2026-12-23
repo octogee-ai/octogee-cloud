@@ -4,11 +4,16 @@
 set -euo pipefail
 image=${1:?expected local image}
 fixture=${2:?expected rendered pool.json}
-work=$(mktemp -d)
+# The supervisor retains the private directory and UUID for fallback cleanup.
+if [[ $# == 4 ]]; then
+  work=$3
+  owner=$4
+  [[ "$owner" =~ ^[a-f0-9-]{36}$ && "$work" == /tmp/openshell-"$owner"-* && "${work##*/}" == "${work#/tmp/}" && -d "$work" && ! -L "$work" ]]
+else
+  work=$(mktemp -d)
+  owner=$(cat /proc/sys/kernel/random/uuid)
+fi
 name="openshell-fixture-$(cat /proc/sys/kernel/random/uuid)"
-# Register the generated names before creation. A signal can interrupt
-# command substitution after Docker has committed the new resource.
-owner=$(cat /proc/sys/kernel/random/uuid)
 container_id=
 network_id=
 # shellcheck source=charts/openshell-pool/checks/fixture-lib.sh

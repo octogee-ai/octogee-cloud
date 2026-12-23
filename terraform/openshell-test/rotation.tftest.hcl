@@ -106,14 +106,14 @@ run "stage_replacement_without_changing_active_identity" {
   command = apply
   variables {
     workers = {
-      alpha = merge(var.workers.alpha, { retained_boot_disk_id = "654321" })
+      alpha = merge(var.workers.alpha, { retained_boot_disk_id = "654320" })
       beta  = var.candidate
     }
   }
   assert {
     condition = (
       length(data.google_compute_image.worker) == 1 && !contains(keys(data.google_compute_image.worker), "alpha") &&
-      output.worker_boot_disk_ids.alpha == "654321" &&
+      output.worker_boot_disk_ids.alpha == "654320" &&
       length(output.helm_values.workers) == 1 &&
       output.helm_values.workers.alpha.address == "10.128.0.44" &&
       output.worker_addresses.beta == "10.128.0.45" &&
@@ -129,7 +129,7 @@ run "provision_replacement_before_qualification" {
   command = apply
   variables {
     workers = {
-      alpha = merge(var.workers.alpha, { retained_boot_disk_id = "654321" })
+      alpha = merge(var.workers.alpha, { retained_boot_disk_id = "654320" })
       beta = merge(var.candidate, {
         provision        = true
         state_disk_id    = "654323"
@@ -147,7 +147,7 @@ run "promote_replacement" {
   command = apply
   variables {
     workers = {
-      alpha = merge(var.workers.alpha, { retained_boot_disk_id = "654321" })
+      alpha = merge(var.workers.alpha, { retained_boot_disk_id = "654320" })
       beta = merge(var.candidate, {
         provision        = true
         state_disk_id    = "654323"
@@ -168,7 +168,7 @@ run "withdraw_retired_worker" {
   command = plan
   variables {
     workers = {
-      alpha = merge(var.workers.alpha, { promotion = null, retained_boot_disk_id = "654321" })
+      alpha = merge(var.workers.alpha, { promotion = null, retained_boot_disk_id = "654320" })
       beta = merge(var.candidate, {
         provision        = true
         state_disk_id    = "654323"
@@ -190,7 +190,7 @@ run "reject_original_state_disk_for_beta" {
   command   = plan
   variables {
     workers = {
-      alpha = merge(var.workers.alpha, { retained_boot_disk_id = "654321" })
+      alpha = merge(var.workers.alpha, { retained_boot_disk_id = "654320" })
       beta = merge(var.candidate, {
         provision        = true
         state_disk_id    = "654321"
@@ -237,5 +237,18 @@ override_data {
 }
 override_data {
   target = data.google_compute_instance.stopping["beta"]
-  values = { boot_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-boot" }], metadata = { octogee-worker-id = "beta", octogee-worker-realm = "test-beta", octogee-boot-image-id = "2234567890123456789" } }
+  values = { boot_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-boot" }], metadata = { octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-beta-bootstrap-g1/versions/1", octogee-worker-id = "beta", octogee-worker-realm = "test-beta", octogee-boot-image-id = "2234567890123456789" } }
+}
+
+override_resource {
+  target = google_compute_disk.boot["alpha"]
+  values = { disk_id = "654320", source_image_id = "1234567890123456789", self_link = "original" }
+}
+override_data {
+  target = data.google_compute_disk.boot_attached["alpha"]
+  values = { disk_id = "654320", source_image_id = "1234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
+}
+override_data {
+  target = data.google_compute_disk.retained_boot["alpha"]
+  values = { disk_id = "654320", source_image_id = "1234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"], labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
 }

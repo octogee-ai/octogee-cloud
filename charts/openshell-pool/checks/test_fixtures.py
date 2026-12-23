@@ -66,6 +66,47 @@ exit 1
                         if job.poll() is None:
                             os.killpg(job.pid, 9)
 
+    def test_forced_shutdown_reconciles_late_create(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, body in {
+                "pg_ctl": 'case "$*" in *status*) exit 3;; *) touch "$FAKE/stopped";; esac',
+                "docker": """
+case "$1 $2" in
+  "network ls")
+    for arg; do case "$arg" in label=fixture-owner=*) owner=${arg#*=fixture-owner=};; esac; done
+    if test -f "$FAKE/$owner"; then printf '%064d' 1; fi;;
+  "network rm") mv "$FAKE/$ONLY" "$FAKE/removed";;
+esac
+""",
+            }.items():
+                tool = root / name
+                tool.write_text("#!/bin/sh\nset -eu\n" + body)
+                tool.chmod(0o700)
+            from unittest import mock
+            import threading
+            with mock.patch.dict(os.environ, FAKE=tmp, PATH=tmp + os.pathsep + os.environ["PATH"]):
+                # Daemon commits after the fixture has already been killed.
+                work = root / "work"
+                (work / "db").mkdir(parents=True)
+                (work / "db/postmaster.pid").touch()
+                os.environ["ONLY"] = "ours"
+                api = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))
+                with subprocess.Popen(["bash", "-c", "trap '' TERM; touch ready; exec sleep 30"],
+                                      cwd=root, start_new_session=True) as job:
+                    end = time.monotonic() + 3
+                    while not (root / "ready").exists() and time.monotonic() < end:
+                        time.sleep(0.01)
+                    delayed = threading.Timer(4.3, (root / "ours").touch)
+                    delayed.start()
+                    api["shutdown"]([job])
+                    self.assertEqual(job.returncode, -9)
+                    api["recover"](work, "ours")
+                    delayed.join()
+                self.assertTrue((root / "removed").exists())
+                self.assertTrue((root / "stopped").exists())
+                self.assertFalse(work.exists())
+
     def test_foreground_command(self):
         shutdown = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))["shutdown"]
         with tempfile.TemporaryDirectory() as work:

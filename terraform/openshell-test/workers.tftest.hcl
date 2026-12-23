@@ -288,7 +288,7 @@ run "reject_simultaneous_rotation_and_promotion" {
       alpha = merge(var.workers.alpha, { bootstrap_version = 8, promotion = { instance_id = "456789012345", bootstrap_version = 8 } })
     }
   }
-  expect_failures = [data.google_compute_instance.promoted["alpha"]]
+  expect_failures = [data.google_compute_instance.promoted["alpha"], data.google_compute_instance.stopping["alpha"]]
 }
 
 run "reject_substituted_state_disk" {
@@ -335,4 +335,37 @@ run "reject_stale_promotion_after_state_restore" {
     values = { disk_id = "654333" }
   }
   expect_failures = [data.google_compute_instance.promoted["alpha"]]
+}
+
+override_resource {
+  target = google_compute_disk.boot["alpha"]
+  values = { disk_id = "654320", source_image_id = "1234567890123456789", self_link = "original" }
+}
+override_data {
+  target = data.google_compute_disk.boot_attached["alpha"]
+  values = { disk_id = "654320", source_image_id = "1234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
+}
+override_data {
+  target = data.google_compute_disk.retained_boot["alpha"]
+  values = { disk_id = "654320", source_image_id = "1234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"], labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
+}
+
+run "deny_running_rotation" {
+  command = plan
+  variables {
+    workers = { alpha = merge(var.workers.alpha, { promotion = null, bootstrap_version = 8 }) }
+  }
+  expect_failures = [data.google_compute_instance.stopping["alpha"]]
+}
+
+run "deny_simultaneous_withdrawal_and_maintenance" {
+  command = plan
+  variables {
+    workers = { alpha = merge(var.workers.alpha, { promotion = null, maintenance = true, drained_instance_id = "456789012345" }) }
+  }
+  override_data {
+    target = data.google_compute_instance.stopping["alpha"]
+    values = { instance_id = "456789012345", current_status = "RUNNING", attached_disk = [], boot_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-boot" }], metadata = { octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-route = "published", octogee-boot-image-id = "1234567890123456789", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" } }
+  }
+  expect_failures = [data.google_compute_instance.stopping["alpha"]]
 }

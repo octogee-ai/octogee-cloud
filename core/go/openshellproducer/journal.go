@@ -150,10 +150,18 @@ func (j *Journal) Close() error {
 // leave a staging file but only a committed filename represents acceptance.
 func (j *Journal) save(name string, body []byte) error {
 	err := j.persist(name, body)
-	if name == checkpoint && (errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)) {
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
 		// Only the private scratch files may be reclaimed. The previous
 		// checkpoint and every accepted batch remain intact until sync.
 		if e := j.root.Remove(staging); e != nil && !errors.Is(e, os.ErrNotExist) {
+			return errStorage
+		}
+		if name != checkpoint {
+			// A post-rename error is ambiguous. Only an unpublished
+			// append may free an older head and retry on this handle.
+			if _, e := j.root.Lstat(name); errors.Is(e, os.ErrNotExist) && j.lock.Sync() == nil {
+				return ErrFull
+			}
 			return errStorage
 		}
 		if j.root.Remove(reserve) == nil && j.lock.Sync() == nil {
@@ -337,7 +345,7 @@ func (j *Journal) appendWithHead(ctx context.Context, events []usage.Event) (int
 	}
 	defer j.unlock()
 	err := j.appendLocked(events)
-	if errors.Is(err, ErrFull) {
+	if errors.Is(err, ErrFull) && len(j.pending) > 0 {
 		return j.pending[0].Last, err
 	}
 	return 0, err
@@ -386,12 +394,12 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 	if len(j.pending) >= maxBatches {
 		return ErrFull
 	}
-	if j.ensureReserve() != nil {
-		j.failed = true
-		return errStorage
+	err = j.ensureReserve()
+	if err == nil {
+		err = j.save(c.file(), raw)
 	}
-	if err := j.save(c.file(), raw); err != nil {
-		j.failed = true
+	if err != nil {
+		j.failed = !errors.Is(err, ErrFull)
 		return err
 	}
 	// Accept only after both the batch and the checkpoint naming its
@@ -424,7 +432,7 @@ func (j *Journal) Forward(ctx context.Context, s *Sender, events []usage.Event) 
 	}
 	drained := 0
 	head, err := j.appendWithHead(ctx, events)
-	if errors.Is(err, ErrFull) {
+	if errors.Is(err, ErrFull) && head > 0 {
 		// Free one slot before retrying Append so a later delivery failure
 		// cannot strand new evidence outside the journal.
 		drained, err = j.flush(ctx, s, head)
@@ -502,7 +510,12 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 	if err := j.lockContext(ctx); err != nil {
 		return 0, err
 	}
-	defer j.unlock()
+	locked := true
+	defer func() {
+		if locked {
+			j.unlock()
+		}
+	}()
 	// Close or cancellation may have won while we waited.
 	if err := j.checkDeliveryLocked(ctx, s); err != nil {
 		return 0, err
@@ -522,14 +535,15 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 		}
 		// The delivery gate alone protects the head. Append may extend
 		// the tail and Close may release the directory to a new handle.
+		locked = false
 		j.unlock()
-		err = s.send(ctx, body)
+		if err = s.send(ctx, body); err != nil {
+			return n, err
+		}
 		j.mu <- struct{}{}
+		locked = true
 		if j.failed {
 			return n, errStorage
-		}
-		if err != nil {
-			return n, err
 		}
 		ack := j.ack.advance(c)
 		raw, _ := json.Marshal(ack)
