@@ -18,8 +18,8 @@ for phase in marker complete; do
   }' > "$work/partial"
     mv "$work/partial" "$work/revert.tftest.hcl"
   fi
-sed -n '/^run "rollback_boot"/,/^}/p' upgrade.tftest.hcl |
-  sed 's/"rollback_boot"/"reactivate"/; s/command = apply/command = plan/' >> "$work/revert.tftest.hcl"
+sed -n '/^run "activate_recovered_original"/,/^}/p' upgrade.tftest.hcl |
+  sed 's/"activate_recovered_original"/"reactivate"/; s/command = apply/command = plan/' >> "$work/revert.tftest.hcl"
 if terraform -chdir="$work" test -no-color > "$work/log" 2>&1; then
   echo "Reactivation unexpectedly succeeded" >&2
   exit 1

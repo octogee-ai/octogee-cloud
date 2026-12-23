@@ -341,13 +341,17 @@ run "reject_stale_promotion_after_state_restore" {
     target = data.google_compute_disk.initialized["alpha"]
     values = { disk_id = "654333" }
   }
+  override_data {
+    target = data.google_compute_disk.attached["alpha"]
+    values = { disk_id = "654333", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
+  }
   override_resource {
     target = google_compute_disk.state["alpha"]
     values = { disk_id = "654333" }
   }
   override_data {
     target = data.google_compute_instance.before_activation["alpha"]
-    values = { metadata = { octogee-state-disk-id = "654333" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state" }] }
+    values = { instance_id = "456789012345", metadata = { octogee-offline = "456789012345:654333", octogee-state-disk-id = "654333" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
   }
   expect_failures = [data.google_compute_instance.promoted["alpha"]]
 }
@@ -404,7 +408,7 @@ run "no_live_attach" {
   command = plan
   override_data {
     target = data.google_compute_instance.before_activation["alpha"]
-    values = { metadata = { octogee-state-disk-id = "654321" }, attached_disk = [] }
+    values = { instance_id = "456789012345", metadata = { octogee-offline = "456789012345:654321", octogee-state-disk-id = "654321" }, attached_disk = [] }
   }
   expect_failures = [data.google_compute_instance.before_activation["alpha"]]
 }
@@ -412,4 +416,19 @@ run "no_live_attach" {
 override_data {
   target = data.google_compute_instance.isolated["alpha"]
   values = { current_status = "TERMINATED", instance_id = "456789012345", attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+}
+
+run "deny_read_only" {
+  command = plan
+  override_data {
+    target = data.google_compute_instance.before_activation["alpha"]
+    values = { instance_id = "456789012345", metadata = { octogee-offline = "456789012345:654321", octogee-state-disk-id = "654321" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_ONLY" }] }
+  }
+  expect_failures = [data.google_compute_instance.before_activation["alpha"]]
+}
+
+run "deny_skip_retirement" {
+  command = plan
+  variables { workers = { alpha = merge(var.workers.alpha, { promotion = null, retired = true, retired_removed = true }) } }
+  expect_failures = [data.google_compute_disk.absent["alpha"]]
 }

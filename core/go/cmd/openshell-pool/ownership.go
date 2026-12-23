@@ -23,6 +23,15 @@ func ownSnapshots(tmp string) (*os.File, error) {
 	return dir, nil
 }
 
+type ownershipKey struct{}
+
+func ownership(ctx context.Context) context.Context {
+	if owner, ok := ctx.Value(ownershipKey{}).(context.Context); ok {
+		return owner
+	}
+	return context.Background()
+}
+
 var errOwnershipLost = errors.New("controller ownership heartbeat failed")
 
 // The session stays open through the last handler and queue cleanup.
@@ -43,7 +52,8 @@ func ownController(init, parent context.Context, cfg *pgx.ConnConfig) (context.C
 		closeSession()
 		return nil, nil, errors.New("controller ownership unavailable")
 	}
-	ctx, stop := context.WithCancelCause(parent)
+	owner, lost := context.WithCancelCause(context.Background())
+	ctx, stop := context.WithCancelCause(context.WithValue(parent, ownershipKey{}, owner))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -51,7 +61,7 @@ func ownController(init, parent context.Context, cfg *pgx.ConnConfig) (context.C
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-owner.Done():
 				return
 			case <-ticker.C:
 				// Parent cancellation requests a drain. Never interrupt a ping
@@ -60,11 +70,12 @@ func ownController(init, parent context.Context, cfg *pgx.ConnConfig) (context.C
 				err := session.Ping(probe)
 				cancel()
 				if err != nil {
+					lost(errOwnershipLost)
 					stop(errOwnershipLost)
 					return
 				}
 			}
 		}
 	}()
-	return ctx, func() { stop(nil); <-done; closeSession() }, nil
+	return ctx, func() { lost(nil); stop(nil); <-done; closeSession() }, nil
 }

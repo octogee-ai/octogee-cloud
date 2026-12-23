@@ -19,11 +19,12 @@ def isolated(request, read):
         if targets and account not in targets:
             continue
         direction = rule["direction"]
-        if rule.get("allowed") and (account in targets or int(rule["priority"]) <= 1):
+        if rule.get("allowed") and (account in targets or int(rule["priority"]) < 1):
             return False
         ranges = "sourceRanges" if direction == "INGRESS" else "destinationRanges"
         if (targets == [account] and int(rule["priority"]) == 1
                 and rule.get(ranges) == ["0.0.0.0/0"]
+                and (direction != "INGRESS" or rule.get("destinationRanges", ["0.0.0.0/0"]) == ["0.0.0.0/0"])
                 and rule["name"] == "openshell-test-worker-deny-" + direction.lower() + "-" + worker
                 and any(d["IPProtocol"] == "all" for d in rule.get("denied", []))):
             required.discard(direction)

@@ -15,10 +15,14 @@ class Recovery(unittest.TestCase):
         deny = [dict(common, direction=d, priority=1, denied=[{"IPProtocol": "all"}],
                      name="openshell-test-worker-deny-" + d.lower() + "-alpha",
                      **{key: ["0.0.0.0/0"]}) for d, key in (("INGRESS", "sourceRanges"), ("EGRESS", "destinationRanges"))]
-        for stale in ("none", "ingress", "egress", "allow", "disk", "g6", "g7"):
+        for stale in ("none","equal","higher","partial", "ingress", "egress", "allow", "disk", "g6", "g7"):
             def read(*args):
                 if args[1] == "firewall-rules":
                     rules = [r for r in deny if r["direction"].lower() != stale]
+                    if stale == "partial":
+                        rules[0] = rules[0] | {"destinationRanges": ["192.0.2.0/24"]}
+                    if stale in ("equal","higher"):
+                        rules.append(dict(network=common["network"], priority=int(stale=="equal"), direction="INGRESS", allowed=[{"IPProtocol":"tcp"}]))
                     if stale == "allow":
                         rules.append(dict(common, direction="EGRESS", allowed=[{"IPProtocol": "tcp"}]))
                     return rules
@@ -26,7 +30,7 @@ class Recovery(unittest.TestCase):
                     return [dict(name="openshell-test-alpha-bootstrap-g" + n) for n in "67"]
                 target = "disk" if args[1] == "disks" else args[-1].split("-")[-1]
                 return dict(bindings=[dict(members=["serviceAccount:" + email])] if stale == target else [])
-            self.assertEqual(isolated(query, read), stale == "none", stale)
+            self.assertEqual(isolated(query, read), stale in ("none","equal"), stale)
 
 
 if __name__ == "__main__":

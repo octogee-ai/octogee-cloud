@@ -184,15 +184,29 @@ data "google_compute_instance" "stopping" {
 
 # Retirement is monotonic. Reverting to an older tfvars file would destroy
 # the marker and must fail before IAM, firewall or power state can change.
-resource "terraform_data" "removed" {
+data "google_compute_disk" "absent" {
   for_each = { for id, w in local.active_workers : id => w if w.retired_removed }
-  input    = each.key
+  project  = local.project_id
+  name     = local.selected_boot[each.key]
+  zone     = each.value.zone
+  lifecycle {
+    postcondition {
+      condition     = length(self.users) == 0 && tostring(self.disk_id) == tostring(local.boot_disk_ids[each.key]) && length(data.google_compute_disk.initialized[each.key].users) == 0
+      error_message = "Verify both disks are detached before recording a removed VM."
+    }
+  }
+}
+
+resource "terraform_data" "removed" {
+  depends_on = [data.google_compute_disk.absent]
+  for_each   = { for id, w in local.active_workers : id => w if w.retired_removed }
+  input      = each.key
   lifecycle { prevent_destroy = true }
 }
 
 resource "terraform_data" "retirement" {
   for_each   = { for id, w in local.active_workers : id => w if w.retired }
-  depends_on = [data.google_compute_instance.stopping]
+  depends_on = [data.google_compute_instance.stopping, terraform_data.removed]
   input      = each.key
   lifecycle { prevent_destroy = true }
 }
@@ -305,7 +319,7 @@ resource "google_secret_manager_secret_iam_member" "bootstrap" {
     title      = "only-first-version"
     expression = "resource.name == 'projects/${data.google_project.bootstrap[0].number}/secrets/${each.value.bootstrap_secret_id}-g${each.value.bootstrap_version}/versions/1'"
   }
-  depends_on = [data.google_secret_manager_secret_version.bootstrap, google_compute_address.worker, data.google_compute_disk.attached, terraform_data.retirement]
+  depends_on = [data.google_compute_instance.isolated, data.google_compute_disk.boot_attached, terraform_data.established, data.google_secret_manager_secret_version.bootstrap, google_compute_address.worker, data.google_compute_disk.attached, terraform_data.retirement]
 }
 
 # Start with provision=false. Use the reserved address as the server IP SAN.
@@ -361,7 +375,7 @@ resource "google_compute_firewall" "worker" {
     for_each = each.value.port == null ? [true] : []
     content { protocol = "all" }
   }
-  depends_on = [data.google_compute_instance.stopping, terraform_data.retirement]
+  depends_on = [terraform_data.vm_identity, data.google_compute_instance.before_activation, data.google_compute_disk.attached, terraform_data.retirement]
 }
 
 # Check the actual boot disk's immutable source before attaching it. The image
@@ -492,12 +506,13 @@ resource "google_project_iam_custom_role" "disk_reader" {
 }
 
 resource "google_compute_disk_iam_member" "identity" {
-  for_each = local.live_workers
-  project  = local.project_id
-  zone     = each.value.zone
-  name     = google_compute_disk.state[each.key].name
-  role     = google_project_iam_custom_role.disk_reader[0].name
-  member   = "serviceAccount:${google_service_account.worker[each.key].email}"
+  depends_on = [terraform_data.vm_identity, data.google_compute_instance.before_activation, data.google_compute_disk.attached]
+  for_each   = local.live_workers
+  project    = local.project_id
+  zone       = each.value.zone
+  name       = google_compute_disk.state[each.key].name
+  role       = google_project_iam_custom_role.disk_reader[0].name
+  member     = "serviceAccount:${google_service_account.worker[each.key].email}"
 }
 
 # The disk's users field identifies the VM, not its device slot. Permit
@@ -545,16 +560,33 @@ data "google_compute_disk" "boot_attached" {
 # with no bootstrap grant or firewall allowances. No guest runs against
 # the disk until its post-attach ID and sole user have been verified.
 data "google_compute_instance" "before_activation" {
-  for_each = local.live_workers
+  for_each = local.attached_workers
   project  = local.project_id
   name     = "openshell-test-${each.key}"
   zone     = each.value.zone
   lifecycle {
     postcondition {
       condition = try(self.metadata["octogee-state-disk-id"] == each.value.state_disk_id &&
+        (try(self.metadata["octogee-offline"], "") == "${self.instance_id}:${each.value.state_disk_id}" ||
+        (each.value.maintenance && self.instance_id == each.value.drained_instance_id && self.current_status == "TERMINATED" && self.metadata["octogee-maintenance"] == "true" && self.metadata["octogee-route"] == "withdrawn")) &&
+        one(self.attached_disk).mode == "READ_WRITE" &&
         one(self.attached_disk).device_name == "openshell-state" &&
       endswith(one(self.attached_disk).source, "/disks/openshell-test-${each.key}-state"), false)
       error_message = "Verify attachment in stopped, isolated maintenance before activation."
+    }
+  }
+}
+
+# A refresh must not adopt a same-name replacement, even if its
+# metadata was rewritten. Only recovery can reset the established ID.
+resource "terraform_data" "vm_identity" {
+  for_each = data.google_compute_instance.stopping
+  input    = each.value.instance_id
+  lifecycle {
+    ignore_changes = [input]
+    postcondition {
+      condition     = self.input == each.value.instance_id
+      error_message = "Worker instance changed. Quarantine and recover first."
     }
   }
 }
@@ -578,11 +610,10 @@ data "google_compute_instance" "isolated" {
 # No provider action can attach or detach writable state, including
 # after a concurrent restart between planning and applying.
 data "google_compute_disk" "attached" {
-  for_each   = local.attached_workers
-  project    = local.project_id
-  zone       = each.value.zone
-  name       = "openshell-test-${each.key}-state"
-  depends_on = [data.google_compute_instance.isolated, data.google_compute_disk.boot_attached, terraform_data.established]
+  for_each = local.attached_workers
+  project  = local.project_id
+  zone     = each.value.zone
+  name     = "openshell-test-${each.key}-state"
   lifecycle {
     postcondition {
       condition = try(tostring(self.disk_id) == each.value.state_disk_id && length(self.users) == 1 &&
@@ -671,6 +702,7 @@ resource "google_compute_instance" "worker" {
     enable-oslogin            = "true"
     serial-port-enable        = "false"
     disable-legacy-endpoints  = "true"
+    octogee-offline           = try("${data.google_compute_instance.before_activation[each.key].instance_id}:${each.value.state_disk_id}", "")
     octogee-worker-id         = each.key
     octogee-worker-realm      = each.value.realm
     octogee-maintenance       = tostring(each.value.maintenance || each.value.retired)
@@ -692,5 +724,5 @@ resource "google_compute_instance" "worker" {
     }
     replace_triggered_by = [terraform_data.worker_identity[each.key]]
   }
-  depends_on = [data.google_compute_instance.before_activation, terraform_data.boot_identity, google_compute_disk_iam_member.identity, data.google_compute_instance.stopping, google_compute_firewall.worker, terraform_data.retirement]
+  depends_on = [data.google_compute_disk.attached, terraform_data.vm_identity, data.google_compute_instance.before_activation, terraform_data.boot_identity, google_compute_disk_iam_member.identity, data.google_compute_instance.stopping, google_compute_firewall.worker, terraform_data.retirement]
 }

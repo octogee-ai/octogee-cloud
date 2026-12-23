@@ -520,6 +520,12 @@ func TestSingleAckCheckpointMigration(t *testing.T) {
 	if len(probe.pending) != 1 || probe.appendLocked(latest) != nil || probe.appendLocked(pending) == nil || probe.failed {
 		t.Fatal("must retain acknowledged retries and refuse uncommitted legacy tail under disk pressure")
 	}
+	probe.mu, probe.delivery, probe.advanced = make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{})
+	var posts atomic.Int32
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { posts.Add(1); w.WriteHeader(204) })
+	if n, err := probe.Flush(t.Context(), sender); n != 0 || !errors.Is(err, ErrFull) || posts.Load() != 0 || probe.failed {
+		t.Fatal("legacy delivery without checkpoint capacity", n, err, posts.Load())
+	}
 	probe.persist = probe.writeAtomic
 	if err := probe.appendLocked(pending); err != nil {
 		t.Fatal(err)
@@ -529,7 +535,6 @@ func TestSingleAckCheckpointMigration(t *testing.T) {
 	if err != nil || json.Unmarshal(stored, &migrated) != nil || migrated.Tail == nil || *migrated.Tail != next {
 		t.Fatal("legacy retry did not pin tail", err)
 	}
-	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	for i := range 2 {
 		reopened, err := Open(dir, "node", "boot")
 		if err != nil {
@@ -542,7 +547,7 @@ func TestSingleAckCheckpointMigration(t *testing.T) {
 			t.Fatal("lost legacy acknowledgment", err)
 		}
 		if i == 0 {
-			if n, err := reopened.Forward(t.Context(), sender, []usage.Event{observation(3)}); err != nil || n != 1 {
+			if n, err := reopened.Forward(t.Context(), sender, []usage.Event{observation(3)}); err != nil || n != 1 || posts.Load() != 1 {
 				t.Fatal("checkpoint upgrade", n, err)
 			}
 		}

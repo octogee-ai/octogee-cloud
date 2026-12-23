@@ -263,7 +263,7 @@ func runController(ctx context.Context, path, tmp string) error {
 	if err := context.Cause(initCtx); err != nil {
 		return err
 	}
-	return serve(ctx, server, listener, svc.Run, 15*time.Second, probe, func(ctx context.Context) error {
+	return serve(ctx, server, listener, func(dispatch context.Context) { svc.RunOwned(dispatch, ownership(ctx)) }, 15*time.Second, probe, func(ctx context.Context) error {
 		if err := cfg.validatePodTLS(cert, time.Now()); err != nil {
 			return err
 		}
@@ -288,19 +288,19 @@ func trackHandlers(work context.Context, handlers *sync.RWMutex, next http.Handl
 
 func serve(ctx context.Context, server *http.Server, listener net.Listener, runQueue func(context.Context), grace time.Duration, probe net.Listener, ping func(context.Context) error) (err error) {
 	if ctx.Err() != nil {
-		if errors.Is(context.Cause(ctx), errOwnershipLost) {
+		if errors.Is(context.Cause(ownership(ctx)), errOwnershipLost) {
 			return errOwnershipLost
 		}
 		return nil
 	}
 	defer func() {
-		if errors.Is(context.Cause(ctx), errOwnershipLost) {
+		if errors.Is(context.Cause(ownership(ctx)), errOwnershipLost) {
 			err = errors.Join(err, errOwnershipLost)
 		}
 	}()
 	// The signal requests a drain. Propagating it to BaseContext would
 	// abort in-flight provider calls and database transactions immediately.
-	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	work, cancel := context.WithCancel(ownership(ctx))
 	defer cancel()
 	var handlers sync.RWMutex
 	server.Handler = trackHandlers(work, &handlers, server.Handler)

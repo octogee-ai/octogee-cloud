@@ -210,13 +210,13 @@ run "reject_original_state_disk_for_beta" {
   }
   override_data {
     target = data.google_compute_instance.before_activation["beta"]
-    values = { metadata = { octogee-state-disk-id = "654321" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-state", device_name = "openshell-state" }] }
+    values = { instance_id = "456789012346", metadata = { octogee-offline = "456789012346:654321", octogee-state-disk-id = "654321" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
   }
-  expect_failures = [data.google_compute_disk.initialized["beta"]]
+  expect_failures = [data.google_compute_disk.initialized["beta"], data.google_compute_disk.attached["beta"]]
 }
 
 run "reject_replaced_disk_after_attachment" {
-  command   = apply
+  command   = plan
   state_key = "attach"
   override_data {
     target = data.google_compute_disk.attached["alpha"]
@@ -226,7 +226,7 @@ run "reject_replaced_disk_after_attachment" {
 }
 
 run "reject_missing_attachment" {
-  command   = apply
+  command   = plan
   state_key = "missing"
   override_data {
     target = data.google_compute_disk.attached["alpha"]
@@ -236,7 +236,7 @@ run "reject_missing_attachment" {
 }
 
 run "reject_incorrect_attachment" {
-  command   = apply
+  command   = plan
   state_key = "incorrect"
   override_data {
     target = data.google_compute_disk.attached["alpha"]
@@ -251,7 +251,7 @@ override_data {
 }
 override_data {
   target = data.google_compute_instance.stopping["beta"]
-  values = { boot_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-boot" }], metadata = { octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-beta-bootstrap-g1/versions/1", octogee-worker-id = "beta", octogee-worker-realm = "test-beta", octogee-boot-image-id = "2234567890123456789" } }
+  values = { instance_id = "456789012346", boot_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-boot" }], metadata = { octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-beta-bootstrap-g1/versions/1", octogee-worker-id = "beta", octogee-worker-realm = "test-beta", octogee-boot-image-id = "2234567890123456789" } }
 }
 
 override_resource {
@@ -278,6 +278,14 @@ run "reserve_before_discard" {
 }
 
 run "retired_missing_beside_live" {
+  override_data {
+    target = data.google_compute_disk.absent["beta"]
+    values = { disk_id = "654322", users = [] }
+  }
+  override_data {
+    target = data.google_compute_disk.initialized["beta"]
+    values = { disk_id = "654323", users = [] }
+  }
   state_key = "gone"
   command   = apply
   variables {
@@ -308,5 +316,5 @@ run "reject_provisioned_discard" {
 
 override_data {
   target = data.google_compute_instance.before_activation["beta"]
-  values = { metadata = { octogee-state-disk-id = "654323" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-state", device_name = "openshell-state" }] }
+  values = { instance_id = "456789012346", metadata = { octogee-offline = "456789012346:654323", octogee-state-disk-id = "654323" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
 }

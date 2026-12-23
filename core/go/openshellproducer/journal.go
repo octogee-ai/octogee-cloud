@@ -180,14 +180,18 @@ func (j *Journal) save(name string, body []byte) error {
 }
 
 // One synced block of incompressible data leaves room for the bounded
-// 128-entry checkpoint and directory updates. No reserve is needed to
-// open an old journal or to finish draining after an interrupted retry.
+// 128-entry checkpoint and directory updates. Old journals can open
+// without it, but delivery needs room to record the acknowledgment.
 func (j *Journal) ensureReserve() error {
 	st, err := j.root.Lstat(reserve)
 	if errors.Is(err, os.ErrNotExist) {
 		b := make([]byte, reserveSize)
 		rand.Read(b)
-		return j.save(reserve, b)
+		err = j.save(reserve, b)
+		if errors.Is(err, ErrFull) {
+			return fmt.Errorf("%w: free space for checkpoint reserve", err)
+		}
+		return err
 	}
 	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Size() != reserveSize+sha256.Size {
 		return errStorage
@@ -406,9 +410,10 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 	if slices.Contains(j.pending, c) {
 		_, err := j.pendingBody(c)
 		if err == nil && j.legacyTail {
+			if err := j.ensureReserve(); err != nil {
+				return err
+			}
 			body, _ := json.Marshal(j.ack)
-			// Legacy acknowledgments and flushing remain available even
-			// when a pending retry cannot yet persist its tail.
 			err = j.save(checkpoint, body)
 			j.legacyTail = err != nil
 		}
@@ -560,6 +565,10 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 		c := j.pending[0]
 		body, err := j.pendingBody(c)
 		if err != nil {
+			return n, err
+		}
+		// A prior sync may have consumed the reserve. Check every head.
+		if err := j.ensureReserve(); err != nil {
 			return n, err
 		}
 		// The delivery gate alone protects the head. Append may extend

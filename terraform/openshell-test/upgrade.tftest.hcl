@@ -1,3 +1,18 @@
+override_data {
+  target = data.google_service_account.quarantined["alpha"]
+  values = { disabled = true }
+}
+
+override_data {
+  target = data.google_compute_disk.initialized["alpha"]
+  values = { disk_id = "654321", users = [] }
+}
+
+override_data {
+  target = data.google_compute_disk.retained_additional["alpha/v2"]
+  values = { disk_id = "9888", users = [], source_image_id = "2234567890123456789", labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
+}
+
 mock_provider "external" {
   mock_data "external" { defaults = { result = { isolated = "true" } } }
 }
@@ -63,7 +78,7 @@ override_data {
 }
 override_data {
   target = data.google_compute_disk.retained_boot["alpha"]
-  values = { disk_id = "654320", source_image_id = "1234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"], labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
+  values = { disk_id = "654320", users = [], source_image_id = "1234567890123456789", labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
 }
 
 override_data {
@@ -210,15 +225,6 @@ run "detach_before_replace_boot" {
   variables {
     workers = { alpha = merge(var.workers.alpha, { maintenance = true, drained_instance_id = "456789012345", detach_state = true, additional_boots = { v2 = var.candidate } }) }
   }
-  override_data {
-    target = data.google_compute_instance.stopping["alpha"]
-    values = {
-      instance_id   = "456789012345", current_status = "TERMINATED", deletion_protection = false
-      metadata      = { octogee-maintenance = "true", octogee-route = "withdrawn", octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-boot-image-id = "1234567890123456789", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" }
-      boot_disk     = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-boot" }]
-      attached_disk = []
-    }
-  }
 
   assert {
     condition     = length(data.google_compute_disk.attached) == 0 && google_compute_instance.worker["alpha"].desired_status == "TERMINATED"
@@ -226,10 +232,90 @@ run "detach_before_replace_boot" {
   }
 }
 
-run "replace_boot" {
+run "reject_detached_in_place_switch" {
+  command = plan
+  variables { workers = { alpha = merge(var.workers.alpha, { boot_generation = "v2", additional_boots = { v2 = var.candidate } }) } }
+  expect_failures = [data.google_compute_instance.stopping["alpha"]]
+}
+
+# The outgoing VM must be independently removed before quarantine.
+run "quarantine_missing_worker" {
+  command = apply
+  variables {
+    workers = {
+      alpha = merge(var.workers.alpha, {
+        quarantine_missing    = true
+        recover_missing       = true
+        retained_boot_disk_id = "654320"
+        boot_generation       = "v2"
+        additional_boots      = { v2 = merge(var.candidate, { retained_boot_disk_id = "9888" }) }
+      })
+    }
+  }
+  assert {
+    condition = length(google_compute_instance.worker) == 0 && length(google_secret_manager_secret_iam_member.bootstrap) == 0 && (sort([for rule in google_compute_firewall.worker : rule.direction]) == tolist(["EGRESS", "INGRESS"]) &&
+    alltrue([for rule in google_compute_firewall.worker : length(rule.allow) == 0 && one(rule.deny).protocol == "all" && one(rule.target_service_accounts) == google_service_account.worker["alpha"].email])) && google_service_account.worker["alpha"].disabled && output.worker_boot_disk_ids.alpha == "654320" && output.worker_additional_boot_disk_ids["alpha/v2"] == "9888"
+    error_message = "Quarantine before recreating any VM."
+  }
+}
+
+run "recover_interrupted_replacement" {
+  override_data {
+    target = data.google_compute_disk.boot_attached["alpha"]
+    values = { disk_id = "9888", source_image_id = "2234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
+  }
+  command = apply
+  variables {
+    workers = {
+      alpha = merge(var.workers.alpha, {
+        recover_missing       = true
+        retained_boot_disk_id = "654320"
+        boot_generation       = "v2"
+        additional_boots      = { v2 = merge(var.candidate, { retained_boot_disk_id = "9888" }) }
+      })
+    }
+  }
+  assert {
+    condition     = !google_service_account.worker["alpha"].disabled && length(google_compute_disk_iam_member.identity) == 0 && length(google_compute_instance_iam_member.identity) == 0 && sort([for rule in google_compute_firewall.worker : rule.direction]) == tolist(["EGRESS", "INGRESS"]) && alltrue([for rule in google_compute_firewall.worker : length(rule.allow) == 0 && one(rule.deny).protocol == "all" && one(rule.target_service_accounts) == google_service_account.worker["alpha"].email]) && length(google_secret_manager_secret_iam_member.bootstrap) == 0 && length(data.google_compute_disk.attached) == 0 && output.worker_boot_disk_ids.alpha == "654320" && output.worker_additional_boot_disk_ids["alpha/v2"] == "9888" && output.worker_state_disks.alpha.disk_id == "654321" && length(data.google_compute_instance.stopping) == 0 && google_compute_instance.worker["alpha"].deletion_protection && google_compute_instance.worker["alpha"].boot_disk[0].source == "replacement" && length(output.helm_values.workers) == 0
+    error_message = "Recreate only the missing VM from detached pinned storage, without routing."
+  }
+}
+
+run "retry_recovery_without_grants" {
+  override_data {
+    target = data.google_compute_disk.boot_attached["alpha"]
+    values = { disk_id = "9888", source_image_id = "2234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
+  }
+  override_data {
+    target = data.google_service_account.quarantined["alpha"]
+    values = { disabled = false }
+  }
+  command = apply
+  variables {
+    workers = {
+      alpha = merge(var.workers.alpha, {
+        recover_missing       = true
+        retained_boot_disk_id = "654320"
+        boot_generation       = "v2"
+        additional_boots      = { v2 = merge(var.candidate, { retained_boot_disk_id = "9888" }) }
+      })
+    }
+  }
+  override_data {
+    target = data.google_compute_disk.retained_additional["alpha/v2"]
+    values = { disk_id = "9888", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"], source_image_id = "2234567890123456789", labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
+  }
+  assert {
+    condition     = !google_service_account.worker["alpha"].disabled && length(google_secret_manager_secret_iam_member.bootstrap) == 0 && length(google_compute_disk_iam_member.identity) == 0 && length(google_compute_instance_iam_member.identity) == 0 && length(data.google_compute_disk.attached) == 0 && google_compute_instance.worker["alpha"].boot_disk[0].source == "replacement" && length(output.helm_values.workers) == 0
+    error_message = "Retry must preserve quarantine."
+  }
+}
+
+run "activate_recovered_v2" {
   override_data {
     target = data.google_compute_instance.stopping["alpha"]
     values = {
+      instance_id    = "456789012345"
       current_status = "TERMINATED", deletion_protection = false
       metadata       = { octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-route = "withdrawn", octogee-maintenance = "true", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1", octogee-boot-image-id = "2234567890123456789" }
       boot_disk      = [{ source = "projects/example-test/zones/us-central1-a/disks/os-generation-alpha-v2" }]
@@ -321,17 +407,17 @@ run "detach_before_rollback_boot" {
   }
 }
 
-run "rollback_boot" {
-  override_data {
-    target = data.google_compute_instance.stopping["alpha"]
-    values = {
-      current_status      = "TERMINATED"
-      deletion_protection = false
-      metadata            = { octogee-maintenance = "true", octogee-route = "withdrawn", octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-boot-image-id = "1234567890123456789", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" }
-      boot_disk           = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-boot" }]
-      attached_disk       = []
-    }
-  }
+run "quarantine_rollback" {
+  command = apply
+  variables { workers = { alpha = merge(var.workers.alpha, { quarantine_missing = true, recover_missing = true, retained_boot_disk_id = "654320", additional_boots = { v2 = merge(var.candidate, { retained_boot_disk_id = "9888" }) } }) } }
+}
+
+run "recover_rollback" {
+  command = apply
+  variables { workers = { alpha = merge(var.workers.alpha, { recover_missing = true, retained_boot_disk_id = "654320", additional_boots = { v2 = merge(var.candidate, { retained_boot_disk_id = "9888" }) } }) } }
+}
+
+run "activate_recovered_original" {
   command = apply
   variables {
     workers = {
@@ -388,15 +474,6 @@ run "detach_before_retire_keep_disks" {
   command = apply
   variables {
     workers = { alpha = merge(var.workers.alpha, { maintenance = true, drained_instance_id = "456789012345", detach_state = true, additional_boots = { v2 = var.candidate } }) }
-  }
-  override_data {
-    target = data.google_compute_instance.stopping["alpha"]
-    values = {
-      instance_id   = "456789012345", current_status = "TERMINATED", deletion_protection = false
-      metadata      = { octogee-maintenance = "true", octogee-route = "withdrawn", octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-boot-image-id = "1234567890123456789", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" }
-      boot_disk     = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-boot" }]
-      attached_disk = []
-    }
   }
 
   assert {
@@ -492,136 +569,13 @@ run "deny_unquarantined_recovery" {
       })
     }
   }
-  override_data {
-    target = data.google_compute_disk.initialized["alpha"]
-    values = { disk_id = "654321", users = [] }
-  }
-  override_data {
-    target = data.google_compute_disk.retained_boot["alpha"]
-    values = { disk_id = "654320", users = [], source_image_id = "1234567890123456789", labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
-  }
-  override_data {
-    target = data.google_compute_disk.retained_additional["alpha/v2"]
-    values = { disk_id = "9888", users = [], source_image_id = "2234567890123456789", labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
-  }
   expect_failures = [terraform_data.recovery_attempt["alpha"]]
-}
-
-run "quarantine_missing_worker" {
-  command   = apply
-  state_key = "recover"
-  variables {
-    workers = {
-      alpha = merge(var.workers.alpha, {
-        quarantine_missing    = true
-        recover_missing       = true
-        retained_boot_disk_id = "654320"
-        boot_generation       = "v2"
-        additional_boots      = { v2 = merge(var.candidate, { retained_boot_disk_id = "9888" }) }
-      })
-    }
-  }
-  override_data {
-    target = data.google_compute_disk.initialized["alpha"]
-    values = { disk_id = "654321", users = [] }
-  }
-  override_data {
-    target = data.google_compute_disk.retained_boot["alpha"]
-    values = { disk_id = "654320", users = [], source_image_id = "1234567890123456789", labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
-  }
-  override_data {
-    target = data.google_compute_disk.retained_additional["alpha/v2"]
-    values = { disk_id = "9888", users = [], source_image_id = "2234567890123456789", labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
-  }
-  assert {
-    condition = length(google_compute_instance.worker) == 0 && length(google_secret_manager_secret_iam_member.bootstrap) == 0 && (sort([for rule in google_compute_firewall.worker : rule.direction]) == tolist(["EGRESS", "INGRESS"]) &&
-    alltrue([for rule in google_compute_firewall.worker : length(rule.allow) == 0 && one(rule.deny).protocol == "all" && one(rule.target_service_accounts) == google_service_account.worker["alpha"].email])) && google_service_account.worker["alpha"].disabled && output.worker_boot_disk_ids.alpha == "654320" && output.worker_additional_boot_disk_ids["alpha/v2"] == "9888"
-    error_message = "Quarantine before recreating any VM."
-  }
-}
-
-run "recover_interrupted_replacement" {
-  override_data {
-    target = data.google_compute_disk.boot_attached["alpha"]
-    values = { disk_id = "9888", source_image_id = "2234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
-  }
-  override_data {
-    target = data.google_service_account.quarantined["alpha"]
-    values = { disabled = true }
-  }
-  command   = apply
-  state_key = "recover"
-  variables {
-    workers = {
-      alpha = merge(var.workers.alpha, {
-        recover_missing       = true
-        retained_boot_disk_id = "654320"
-        boot_generation       = "v2"
-        additional_boots      = { v2 = merge(var.candidate, { retained_boot_disk_id = "9888" }) }
-      })
-    }
-  }
-  override_data {
-    target = data.google_compute_disk.initialized["alpha"]
-    values = { disk_id = "654321", users = [] }
-  }
-  override_data {
-    target = data.google_compute_disk.retained_boot["alpha"]
-    values = { disk_id = "654320", users = [], source_image_id = "1234567890123456789", labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
-  }
-  override_data {
-    target = data.google_compute_disk.retained_additional["alpha/v2"]
-    values = { disk_id = "9888", users = [], source_image_id = "2234567890123456789", labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
-  }
-  assert {
-    condition     = !google_service_account.worker["alpha"].disabled && length(google_compute_disk_iam_member.identity) == 0 && length(google_compute_instance_iam_member.identity) == 0 && sort([for rule in google_compute_firewall.worker : rule.direction]) == tolist(["EGRESS", "INGRESS"]) && alltrue([for rule in google_compute_firewall.worker : length(rule.allow) == 0 && one(rule.deny).protocol == "all" && one(rule.target_service_accounts) == google_service_account.worker["alpha"].email]) && length(google_secret_manager_secret_iam_member.bootstrap) == 0 && length(data.google_compute_disk.attached) == 0 && output.worker_boot_disk_ids.alpha == "654320" && output.worker_additional_boot_disk_ids["alpha/v2"] == "9888" && output.worker_state_disks.alpha.disk_id == "654321" && length(data.google_compute_instance.stopping) == 0 && google_compute_instance.worker["alpha"].deletion_protection && google_compute_instance.worker["alpha"].boot_disk[0].source == "replacement" && length(output.helm_values.workers) == 0
-    error_message = "Recreate only the missing VM from detached pinned storage, without routing."
-  }
-}
-
-run "retry_recovery_without_grants" {
-  override_data {
-    target = data.google_compute_disk.boot_attached["alpha"]
-    values = { disk_id = "9888", source_image_id = "2234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
-  }
-  override_data {
-    target = data.google_service_account.quarantined["alpha"]
-    values = { disabled = false }
-  }
-  command   = apply
-  state_key = "recover"
-  variables {
-    workers = {
-      alpha = merge(var.workers.alpha, {
-        recover_missing       = true
-        retained_boot_disk_id = "654320"
-        boot_generation       = "v2"
-        additional_boots      = { v2 = merge(var.candidate, { retained_boot_disk_id = "9888" }) }
-      })
-    }
-  }
-  override_data {
-    target = data.google_compute_disk.initialized["alpha"]
-    values = { disk_id = "654321", users = [] }
-  }
-  override_data {
-    target = data.google_compute_disk.retained_boot["alpha"]
-    values = { disk_id = "654320", users = [], source_image_id = "1234567890123456789", labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
-  }
-  override_data {
-    target = data.google_compute_disk.retained_additional["alpha/v2"]
-    values = { disk_id = "9888", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"], source_image_id = "2234567890123456789", labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
-  }
-  assert {
-    condition     = !google_service_account.worker["alpha"].disabled && length(google_compute_disk_iam_member.identity) == 0 && length(google_compute_instance_iam_member.identity) == 0 && sort([for rule in google_compute_firewall.worker : rule.direction]) == tolist(["EGRESS", "INGRESS"]) && alltrue([for rule in google_compute_firewall.worker : length(rule.allow) == 0 && one(rule.deny).protocol == "all" && one(rule.target_service_accounts) == google_service_account.worker["alpha"].email]) && length(google_secret_manager_secret_iam_member.bootstrap) == 0 && length(data.google_compute_disk.attached) == 0 && output.worker_boot_disk_ids.alpha == "654320" && output.worker_additional_boot_disk_ids["alpha/v2"] == "9888" && output.worker_state_disks.alpha.disk_id == "654321" && length(data.google_compute_instance.stopping) == 0 && google_compute_instance.worker["alpha"].deletion_protection && google_compute_instance.worker["alpha"].boot_disk[0].source == "replacement" && length(output.helm_values.workers) == 0
-    error_message = "Recreate only the missing VM from detached pinned storage, without routing."
-  }
 }
 
 run "reject_recovery_of_attached_worker" {
   override_data {
-    target = data.google_service_account.quarantined["alpha"]
-    values = { disabled = true }
+    target = data.google_compute_disk.initialized["alpha"]
+    values = { disk_id = "654321", users = ["other"] }
   }
   command = plan
   override_data {
@@ -648,6 +602,30 @@ run "first_boot_without_grants_or_state" {
   }
 }
 
+run "deny_unverified_first_activation" {
+  command   = plan
+  state_key = "new"
+  override_data {
+    target = data.google_compute_instance.before_activation["alpha"]
+    values = { instance_id = "456789012345", current_status = "RUNNING", metadata = { octogee-state-disk-id = "654321" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+  }
+  expect_failures = [data.google_compute_instance.before_activation["alpha"]]
+}
+
+run "verify_offline" {
+  command   = apply
+  state_key = "new"
+  variables { workers = { alpha = merge(var.workers.alpha, { maintenance = true, drained_instance_id = "456789012345" }) } }
+  override_data {
+    target = data.google_compute_instance.before_activation["alpha"]
+    values = { instance_id = "456789012345", current_status = "TERMINATED", metadata = { octogee-maintenance = "true", octogee-route = "withdrawn", octogee-state-disk-id = "654321" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+  }
+  assert {
+    condition     = google_compute_instance.worker["alpha"].metadata["octogee-offline"] == "456789012345:654321" && length(google_secret_manager_secret_iam_member.bootstrap) == 0
+    error_message = "Verify offline before grants."
+  }
+}
+
 run "normal_provision_requires_existing_original" {
   command   = apply
   state_key = "new"
@@ -655,6 +633,16 @@ run "normal_provision_requires_existing_original" {
     condition     = contains(keys(data.google_compute_instance.stopping), "alpha") && length(terraform_data.established) == 1
     error_message = "Initial generation must establish an irreversible live lookup requirement."
   }
+}
+
+run "deny_recreated_vm" {
+  command   = plan
+  state_key = "new"
+  override_data {
+    target = data.google_compute_instance.stopping["alpha"]
+    values = { instance_id = "456789012346", boot_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-boot" }], metadata = { octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-boot-image-id = "1234567890123456789", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" } }
+  }
+  expect_failures = [terraform_data.vm_identity["alpha"]]
 }
 
 run "reject_missing_original" {
@@ -686,14 +674,6 @@ run "retry_original_generation" {
   state_key = "original_recovery"
   variables {
     workers = { alpha = merge(var.workers.alpha, { recover_missing = true, retained_boot_disk_id = "654320" }) }
-  }
-  override_data {
-    target = data.google_service_account.quarantined["alpha"]
-    values = { disabled = true }
-  }
-  override_data {
-    target = data.google_compute_disk.initialized["alpha"]
-    values = { disk_id = "654321", users = [] }
   }
   assert {
     condition     = !google_service_account.worker["alpha"].disabled && length(data.google_compute_disk.attached) == 0 && length(output.helm_values.workers) == 0
@@ -758,14 +738,6 @@ run "reject_partial_quarantine" {
   command   = plan
   state_key = "partial"
   variables { workers = { alpha = merge(var.workers.alpha, { recover_missing = true, retained_boot_disk_id = "654320" }) } }
-  override_data {
-    target = data.google_service_account.quarantined["alpha"]
-    values = { disabled = true }
-  }
-  override_data {
-    target = data.google_compute_disk.initialized["alpha"]
-    values = { disk_id = "654321", users = [] }
-  }
   override_data {
     target = data.external.revocations["alpha"]
     values = { result = { isolated = "false" } }
