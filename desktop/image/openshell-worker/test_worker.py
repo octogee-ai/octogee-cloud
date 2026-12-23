@@ -282,6 +282,7 @@ class Worker(unittest.TestCase):
         record = f"50 25 {os.major(dev)}:{os.minor(dev)} / {mountpoint} rw,nodev,nosuid,noexec - ext4 /dev/disk rw"
         self.enterContext(mock.patch.object(os, "stat", stat))
         self.enterContext(mock.patch.object(os, "fstat", fstat))
+        self.enterContext(mock.patch.object(os, "geteuid", return_value=0))
         self.enterContext(mock.patch.object(os, "listxattr", return_value=[], create=True))
         table = self.enterContext(mock.patch.object(worker, "MOUNTINFO"))
         table.read_text.return_value = record

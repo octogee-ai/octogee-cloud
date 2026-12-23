@@ -27,7 +27,13 @@ class RestoreConflict(FileExistsError):
 @contextmanager
 def workspace(base):
     scratch = ".rollback-" + os.urandom(16).hex()
-    os.mkdir(scratch, 0o700, dir_fd=base)
+    # Both callers are single-threaded bootstrap tools. Set the mode at
+    # creation so no path-based chmod is needed, even on older Linux.
+    previous = os.umask(0o077)
+    try:
+        os.mkdir(scratch, 0o700, dir_fd=base)
+    finally:
+        os.umask(previous)
     cleanup = True
 
     def finish(check=None):
@@ -40,13 +46,14 @@ def workspace(base):
         cleanup = False
 
     try:
-        # A caller's umask may have removed the owner's read or search bit.
-        os.chmod(scratch, 0o700, dir_fd=base, follow_symlinks=False)
         private = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base)
     except BaseException:
         os.rmdir(scratch, dir_fd=base)
         raise
     try:
+        info = os.fstat(private)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o700:
+            raise PermissionError("rollback directory is not private")
         yield private, finish
     except RestoreConflict as conflict:
         # Retain the claimed entry and report its path relative to base.

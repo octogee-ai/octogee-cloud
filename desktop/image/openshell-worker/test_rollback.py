@@ -20,15 +20,27 @@ class Rollback(unittest.TestCase):
     def discard(self):
         return rollback.discard(self.base, self.target.name, self.expected, os.unlink)
 
-    def test_restrictive_umask_during_cleanup(self):
-        previous = os.umask(0o477)
+    @mock.patch.object(os, "chmod", side_effect=NotImplementedError)
+    def test_restrictive_umask_during_cleanup(self, _chmod):
+        previous = os.umask(0o777)
         try:
             with rollback.workspace(self.base) as (private, _):
                 self.assertEqual(stat.S_IMODE(os.fstat(private).st_mode), 0o700)
             self.assertTrue(self.discard())
         finally:
-            os.umask(previous)
+            observed = os.umask(previous)
+        self.assertEqual(observed, 0o777)
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_failed_workspace_restores_umask(self):
+        previous = os.umask(0o717)
+        try:
+            with mock.patch.object(os, "mkdir", side_effect=FileExistsError), self.assertRaises(FileExistsError):
+                self.discard()
+        finally:
+            observed = os.umask(previous)
+        self.assertEqual(observed, 0o717)
+        self.assertEqual(self.target.read_text(), "created")
 
     def substitute(self):
         self.target.rename(self.root / "original")
