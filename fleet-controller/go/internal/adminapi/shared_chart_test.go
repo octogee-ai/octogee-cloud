@@ -9,7 +9,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 )
 
-func TestSharedChartDriftPublication(t *testing.T) {
+func TestSharedReleasePublication(t *testing.T) {
 	const id = "shared-a"
 	tag := "abcdef0@sha256:" + strings.Repeat("a", 64)
 	payload := map[string]any{"imageRepository": "registry/octogee-gateway", "imageTag": tag, "openclawSourceSha": strings.Repeat("b", 40),
@@ -25,6 +25,7 @@ func TestSharedChartDriftPublication(t *testing.T) {
 		{"unknown", false, ""}, {"targeted unknown", false, "blocked"},
 		{"stale", false, ""}, {"missing runtime", false, ""}, {"wrong helm tag", false, ""},
 		{"fenced", false, ""}, {"scaler rollout", false, ""}, {"partial snapshot", false, ""}, {"rollout", false, "upgrading"}, {"wrong target", false, "pending"},
+		{"draining", false, "current"}, {"draining wrong target", false, "deferred"}, {"draining predecessor", false, "deferred"}, {"draining stale", false, "deferred"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := platformstate.GatewayRoot{GatewayID: id, GatewayClass: "shared", DesiredStatus: "running", LiveRelease: new(1), DesiredRelease: 1, LatestRelease: 1}
@@ -37,10 +38,14 @@ func TestSharedChartDriftPublication(t *testing.T) {
 			if tc.assessment != "" {
 				s.target = &ResolvedGatewayRelease{Payload: payload, PayloadHash: hash}
 			}
+			if strings.HasPrefix(tc.name, "draining") {
+				root.DesiredStatus = "draining"
+				status = SharedInstallationUnknown
+			}
 			switch tc.name {
 			case "unknown", "targeted unknown":
 				status = SharedInstallationUnknown
-			case "stale":
+			case "stale", "draining stale":
 				rt.Heartbeat["lastHeartbeatAt"] = int64(1)
 			case "missing runtime":
 				rt = nil
@@ -54,7 +59,9 @@ func TestSharedChartDriftPublication(t *testing.T) {
 				s.sections = []string{"releases", "runtimes"}
 			case "rollout":
 				work.byGateway = map[string]platformstate.OperationRecord{id: {Kind: "rollout", Status: "running"}}
-			case "wrong target":
+			case "draining predecessor":
+				work.replacing = map[string]bool{id: true}
+			case "wrong target", "draining wrong target":
 				s.target.PayloadHash = strings.Repeat("d", 64)
 			}
 			s.roots = []platformstate.GatewayRoot{root}

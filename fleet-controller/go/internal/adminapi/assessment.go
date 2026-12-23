@@ -116,7 +116,7 @@ func (s *fleetSnapshot) publishReleases(ctx context.Context, deps *ServerDeps) {
 				}
 			}
 		}
-		if s.target != nil && s.decisions[id].State == "current" && summary["installedPayloadHash"] != s.target.PayloadHash {
+		if s.target != nil && root.DesiredStatus == "running" && s.decisions[id].State == "current" && summary["installedPayloadHash"] != s.target.PayloadHash {
 			s.decisions[id] = blocked("Shared installation is unverified or differs from the target")
 		}
 	}
@@ -241,6 +241,14 @@ func (s *fleetSnapshot) sharedServingRelease(root platformstate.GatewayRoot, pay
 	return ReadyForPlacement(&root, rt, s.now) && (rt.Heartbeat["version"] == tag || rt.Heartbeat["version"] == ref) && rt.Helm["imageTag"] == tag
 }
 
+func (s *fleetSnapshot) drainingServingRelease(root platformstate.GatewayRoot, payload map[string]any) bool {
+	if root.DesiredStatus != "draining" || !sharedMember(&root) || root.LatestRelease != root.DesiredRelease {
+		return false
+	}
+	root.DesiredStatus = "running"
+	return s.sharedServingRelease(root, payload)
+}
+
 func (s *fleetSnapshot) assessment(root platformstate.GatewayRoot, w releaseWork) releaseDecision {
 	id := root.GatewayID
 	if root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
@@ -258,6 +266,9 @@ func (s *fleetSnapshot) assessment(root platformstate.GatewayRoot, w releaseWork
 			return activeDecision(active, s.target)
 		}
 		if root.DesiredStatus != "running" {
+			if live != nil && live.PayloadHash == s.target.PayloadHash && !w.replacing[id] && s.drainingServingRelease(root, live.Payload) {
+				return observe("current", "Draining Shared gateway serves the target release")
+			}
 			return observe("deferred", "Shared gateway is not running")
 		}
 		if !sharedMember(&root) || live == nil || latest == nil {
