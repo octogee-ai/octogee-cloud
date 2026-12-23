@@ -11,6 +11,7 @@ import socket
 import sqlite3
 import subprocess
 from lifetime import lease
+import sys
 import tempfile
 import time
 import unittest
@@ -62,51 +63,26 @@ def proof_guard():
             signal.signal(sig, handler)
 
 
-def group_running(pgid):
-    # A zombie cannot issue requests, but Unix still reserves its group ID.
-    # Read only group IDs and status flags, never arguments or environment.
-    rows = subprocess.check_output(["/bin/ps", "-axo", "pgid=,stat="], timeout=3)
-    return any(
-        int(group) == pgid and not state.startswith(b"Z")
-        for group, state in (row.split() for row in rows.splitlines())
-    )
-
-
-def stop_controller(proc):
-    deadline = time.monotonic() + 5
-    # The session leader is still our unreaped child. Keep its ID reserved
-    # through the last group signal and until all descendants have stopped.
-    try:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (PermissionError, ProcessLookupError):
-            # Darwin returns EPERM for a group containing only a zombie.
-            if group_running(proc.pid):
-                raise
-        while group_running(proc.pid):
-            if time.monotonic() >= deadline:
-                raise TimeoutError("controller group survived shutdown")
-            time.sleep(0.02)
-    finally:
-        try:
-            proc.wait(timeout=max(0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired as exc:
-            raise TimeoutError("controller survived shutdown") from exc
-
-
 def run_controller(root, stage, check, inherited=()):
     check()
-    proc = subprocess.Popen([root / "cycle", stage], start_new_session=True, pass_fds=inherited)
+    # Place the controller supervisor outside the proof group so it can
+    # still reap the controller and CLI when the proof is killed.
+    proc = subprocess.Popen(
+        [sys.executable, "-I", Path(__file__).with_name("lifetime.py"),
+         str(os.getpid()), ",".join(map(str, inherited)), root / "cycle", stage],
+        start_new_session=True, pass_fds=inherited,
+    )
     try:
         deadline = time.monotonic() + 90
-        # poll() and wait() reap the leader and can release its numeric ID.
-        while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+        while proc.poll() is None:
             check()
             if time.monotonic() >= deadline:
                 raise subprocess.TimeoutExpired(proc.args, 90)
-            time.sleep(0.1)
+            time.sleep(0.05)
     finally:
-        stop_controller(proc)
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=9)
     if proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, proc.args)
 

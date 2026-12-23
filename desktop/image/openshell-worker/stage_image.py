@@ -6,6 +6,7 @@ import fcntl
 import os
 from pathlib import Path
 import re
+import secrets
 import signal
 import stat
 import sys
@@ -15,8 +16,6 @@ MOUNTINFO = Path("/proc/self/mountinfo")
 UNITS = "etc/systemd/system"
 WANTS = UNITS + "/multi-user.target.wants"
 WORKER = "usr/lib/openshell-worker"
-SSH_ALIAS = "sshd.service"
-SSH_VENDOR = "/usr/lib/systemd/system/ssh.service"
 MASKS = (
     "ssh.service", "sshd.service", "ssh.socket", "sshd.socket", "serial-getty@.service",
     "google-startup-scripts.service", "google-shutdown-scripts.service", "google-osconfig-agent.service",
@@ -149,7 +148,7 @@ def install(root, interrupted):
             fd = directory(path)
             return os.listdir(fd) if fd is not None else []
 
-        def check_file(path, name, executable=False, module=False, metadata_only=False):
+        def check_file(path, name, executable=False, module=False):
             base = directory(path)
             require(base is not None)
             info = os.stat(name, dir_fd=base, follow_symlinks=False)
@@ -163,7 +162,7 @@ def install(root, interrupted):
                 elif executable:
                     require_worker_access(fd)
                     require(os.fstat(fd).st_size > 0)
-                elif not metadata_only:
+                else:
                     limit = 1 << 20
                     require(os.fstat(fd).st_size <= limit)
                     content = f.read(limit + 1)
@@ -207,6 +206,7 @@ def install(root, interrupted):
         require(not entries("srv/openshell"))
         # Explicit instances take precedence over a masked template.
         for path in (UNITS, "usr/lib/systemd/system", "usr/local/lib/systemd/system",
+                     "etc/systemd/system.attached", "run/systemd/system.attached",
                      "run/systemd/system", "run/systemd/transient", "etc/systemd/system.control",
                      "run/systemd/system.control", "run/systemd/generator.early",
                      "run/systemd/generator", "run/systemd/generator.late"):
@@ -219,13 +219,8 @@ def install(root, interrupted):
             require(not any(fnmatchcase(name, "serial-getty@?*.service") or
                             fnmatchcase(name, "serial-getty@?*.service.d") for name in names))
         existing = set(entries(UNITS))
-        alias = SSH_ALIAS in existing
-        if alias:
-            # Debian enables ssh.service with an absolute sshd.service
-            # alias. Read its literal target, never resolve it on the host.
-            require(os.readlink(SSH_ALIAS, dir_fd=dirs[UNITS]) == SSH_VENDOR)
-            check_file("usr/lib/systemd/system", "ssh.service", metadata_only=True)
-            existing.remove(SSH_ALIAS)
+        # Refuse even the Debian sshd alias. No conditional rename can
+        # atomically replace only the alias we inspected.
         require(existing.isdisjoint(MASKS + FILES[UNITS]))
         require("openshell-worker.service" not in entries(WANTS))
 
@@ -239,41 +234,45 @@ def install(root, interrupted):
             check()
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             fd = os.open(name, flags, 0o600, dir_fd=dirs[path])
-            try:
-                # Keep the inode allocated even if a concurrent updater
-                # unlinks its last name before rollback.
-                handles.callback(os.close, os.dup(fd))
-                rollback.callback(undo, dirs[path], name, os.fstat(fd), os.unlink)
-                pending = memoryview(data)
-                while pending:
-                    check()
-                    written = os.write(fd, pending)
-                    require(written > 0)
-                    pending = pending[written:]
-                os.fchmod(fd, 0o644)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            # The original descriptor pins the inode even under EMFILE.
+            handles.callback(os.close, fd)
+            rollback.callback(undo, dirs[path], name, os.fstat(fd), os.unlink)
+            pending = memoryview(data)
+            while pending:
+                check()
+                written = os.write(fd, pending)
+                require(written > 0)
+                pending = pending[written:]
+            os.fchmod(fd, 0o644)
+            os.fsync(fd)
+
+        # Keep private hard links to our symlink inodes through rollback.
+        # Publish with exclusive creation, including the sshd mask.
+        check()
+        base = dirs[""]
+        scratch = ".openshell-" + secrets.token_hex(16)
+        os.mkdir(scratch, 0o700, dir_fd=base)
+        handles.callback(os.rmdir, scratch, dir_fd=base)
+        private = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base)
+        handles.callback(os.close, private)
+        require(mount_id(private) == expected)
 
         def link(path, name, target):
             check()
-            os.symlink(target, name, dir_fd=dirs[path])
-            info = os.stat(name, dir_fd=dirs[path], follow_symlinks=False)
-            require(stat.S_ISLNK(info.st_mode))
+            os.symlink(target, name, dir_fd=private)
+            handles.callback(os.unlink, name, dir_fd=private)
+            info = os.stat(name, dir_fd=private, follow_symlinks=False)
+            require(stat.S_ISLNK(info.st_mode) and os.readlink(name, dir_fd=private) == target)
+            check()
+            os.link(name, name, src_dir_fd=private, dst_dir_fd=dirs[path], follow_symlinks=False)
             rollback.callback(undo, dirs[path], name, info, os.unlink)
+            check()
+            require(os.path.samestat(info, os.stat(name, dir_fd=dirs[path], follow_symlinks=False)))
 
         for unit in MASKS:
-            if unit != SSH_ALIAS or not alias:
-                link(UNITS, unit, "/dev/null")
+            link(UNITS, unit, "/dev/null")
         link(WANTS, "openshell-worker.service", "../openshell-worker.service")
-        if alias:
-            # The one pre-existing entry stays untouched until the final
-            # atomic replacement. A failed rename leaves the alias intact.
-            link(WORKER, SSH_ALIAS, "/dev/null")
-            require(os.readlink(SSH_ALIAS, dir_fd=dirs[UNITS]) == SSH_VENDOR)
         check()
-        if alias:
-            os.replace(SSH_ALIAS, SSH_ALIAS, src_dir_fd=dirs[WORKER], dst_dir_fd=dirs[UNITS])
         rollback.pop_all()
 
 

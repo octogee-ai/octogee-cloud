@@ -100,7 +100,7 @@ trap 'forward 143' TERM
 trap 'forward 130' INT
 trap 'forward 129' HUP
 if (( interrupted )); then exit "$interrupted"; fi
-venv/bin/python -B "$src/prove.py" &
+python3 -I "$src/lifetime.py" "$$" "" venv/bin/python -B "$src/prove.py" &
 proof=$!
 if (( interrupted )); then forward "$interrupted"; fi
 status=0

@@ -284,6 +284,7 @@ def gateway(binary, private, state, worker, *, provision=False, check=lambda: No
             check=True,
             stdout=subprocess.DEVNULL,
         )
+        check()
         subject = "openshell-pool-" + worker
         credentials = local_credentials(tls, subject)
         # Hold the inode even if its name disappears. Close after rollback
@@ -293,6 +294,7 @@ def gateway(binary, private, state, worker, *, provision=False, check=lambda: No
         store = prepare_store(database, provision, rollback, lifetime)
         driver = start_driver(socket, database, pin=store)
         stack.callback(lambda: driver.stop(0).wait())
+        check()
         proc = subprocess.Popen(
             [
                 binary,

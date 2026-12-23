@@ -14,6 +14,7 @@ import time
 import unittest
 from unittest import mock
 
+import lifetime
 import prove
 from test_workspace_driver import SCHEMA
 
@@ -70,7 +71,7 @@ class Proof(unittest.TestCase):
                 binary = root / name
                 binary.write_text(
                     '#!/bin/sh\n[ "$1" = generate-certs ] && exit 0\n'
-                    'echo $$ > "$0.pid"\nexec /bin/sleep 20\n'
+                    'echo $$ > "$0.tmp"; mv "$0.tmp" "$0.pid"\nexec /bin/sleep 20\n'
                 )
                 binary.chmod(0o700)
             proc = subprocess.Popen(
@@ -116,8 +117,17 @@ class Proof(unittest.TestCase):
             with self.assertRaises(BlockingIOError), prove.lease(killed / "lifetime.lock"):
                 self.fail("lost descendant lease")
         finally:
-            for name in ("gateway", "cycle"):
-                os.kill(int((killed / (name + ".pid")).read_text()), signal.SIGTERM)
+            # The direct unit fixture has no outer gateway supervisor.
+            # Its independent controller supervisor must notice proof loss.
+            os.kill(int((killed / "gateway.pid").read_text()), signal.SIGTERM)
+        deadline = time.monotonic() + 4
+        while True:
+            try:
+                with prove.lease(killed / "lifetime.lock"):
+                    break
+            except BlockingIOError:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
 
         first, one = launch()
         wait_for(first, one, "cycle.pid", "gateway.pid")
@@ -202,14 +212,17 @@ exec(sys.argv[-1])
         proc.wait.side_effect = subprocess.TimeoutExpired("controller", 5)
         with (
             mock.patch.object(os, "killpg", side_effect=PermissionError),
-            mock.patch.object(prove, "group_running", return_value=True),
+            mock.patch.object(lifetime, "group_running", return_value=True),
             self.assertRaises(TimeoutError),
         ):
-            prove.stop_controller(proc)
+            lifetime.stop_group(proc)
         self.assertLessEqual(proc.wait.call_args.kwargs["timeout"], 5)
 
-    def test_proof_loss_stops_database_but_retains_leased_directory(self):
+    def test_proof_loss_stops_gateway_and_database(self):
         self.check_shell_termination("orphan")
+
+    def test_ignoring_termination_cannot_stall_cleanup(self):
+        self.check_shell_termination("stubborn")
 
     def test_shell_termination_during_database_startup(self):
         self.check_shell_termination("startup")
@@ -267,6 +280,21 @@ case "$*" in
 esac
 """,
         )
+        (root / "listener.py").write_text("""
+import fcntl, os, signal, socket, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+guard = open("lifetime.lock", "a")
+fcntl.flock(guard, fcntl.LOCK_EX)
+sock = socket.socket()
+sock.bind(("127.0.0.1", 0))
+sock.listen()
+root = Path(os.environ["SIGNALS"])
+(root / "port").write_text(str(sock.getsockname()[1]))
+(root / "started").write_text(str(Path.cwd()))
+(root / "started").rename(root / "ready")
+time.sleep(20)
+""")
         tool("python3", 'case "$*" in *lifetime.py*) exec "$SYSTEM_PYTHON" "$@";; esac; [ "$1" != -I ] || exit 0; mkdir -p venv/bin; cp "$SIGNALS/python" venv/bin/')
         tool(
             "python",
@@ -276,6 +304,13 @@ case "$*" in
     if [ "$STAGE" = bootstrap ]; then touch "$SIGNALS/unexpected"; exit 1; fi
     if [ "$STAGE" = cleanup ]; then touch reaped; exit 0; fi
     echo $$ > "$SIGNALS/pid"
+    case "$STAGE" in
+      orphan|stubborn)
+        trap '' TERM
+        "$SYSTEM_PYTHON" "$SIGNALS/listener.py" &
+        wait
+        exit 1 ;;
+    esac
     trap 'sleep 0.1; touch reaped; exit 143' TERM
     echo "$PWD" > "$SIGNALS/ready"
     n=0; while [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
@@ -300,16 +335,17 @@ esac
             time.sleep(0.02)
         work = Path(ready.read_text().strip())
         self.assertTrue(work.is_absolute())
-        if stage == "orphan":
-            import shutil
-            with prove.lease(work / "lifetime.lock"):
+        if stage in ("orphan", "stubborn"):
+            if stage == "orphan":
                 os.kill(int((root / "pid").read_text()), signal.SIGKILL)
-                _, errors = shell.communicate(timeout=4)
-                self.assertNotEqual(shell.returncode, 0)
-                self.assertIn(b"Preserving", errors)
-                self.assertTrue((root / "stopped").exists())
-                self.assertTrue((work / "db").is_dir())
-            shutil.rmtree(work)
+            else:
+                shell.terminate()
+            _, errors = shell.communicate(timeout=7)
+            self.assertNotEqual(shell.returncode, 0, errors)
+            self.assertTrue((root / "stopped").exists())
+            self.assertFalse(work.exists())
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", int((root / "port").read_text())))
             return
         if stage in ("startup", "cleanup"):
             os.killpg(shell.pid, signal.SIGTERM)

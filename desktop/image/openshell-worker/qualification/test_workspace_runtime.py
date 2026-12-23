@@ -59,6 +59,33 @@ class Filter(unittest.TestCase):
         with self.assertRaises(ValueError):
             runtime.prepare_store(database, False)
 
+    def test_cancel_during_gateway_setup(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for stage in ("generate", "bind"):
+            canceled = False
+
+            def check():
+                if canceled:
+                    raise InterruptedError()
+
+            def cancel(*args, **kwargs):
+                nonlocal canceled
+                canceled = True
+                return mock.Mock()
+
+            with (
+                mock.patch.object(runtime.subprocess, "run", side_effect=cancel if stage == "generate" else None),
+                mock.patch.object(runtime, "local_credentials"),
+                mock.patch.object(runtime, "start_driver", side_effect=cancel) as start,
+                mock.patch.object(runtime.subprocess, "Popen") as launch,
+                self.assertRaises(InterruptedError),
+            ):
+                with runtime.gateway("gateway", root, root, "alpha", provision=True, check=check):
+                    self.fail("unexpected gateway")
+            launch.assert_not_called()
+            self.assertEqual(start.call_count, int(stage == "bind"))
+            self.assertFalse((root / "gateway.db").exists())
+
     def test_retry_driver_bind_and_escape_store_url(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "store?#%"
         root.mkdir()

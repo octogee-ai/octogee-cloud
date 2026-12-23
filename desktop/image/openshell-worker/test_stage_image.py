@@ -70,7 +70,8 @@ class OfflineImage(unittest.TestCase):
             dropin.rmdir()
 
     def test_rejects_overrides(self):
-        for parent in (self.units, self.root / "usr/lib/systemd/system"):
+        for parent in (self.units, self.root / "usr/lib/systemd/system",
+                       self.root / "etc/systemd/system.attached", self.root / "run/systemd/system.attached"):
             for name in ("openshell-worker.service.d", "srv-openshell.mount.d", "openshell-.service.d"):
                 target = parent / name / "override.conf"
                 target.parent.mkdir(parents=True)
@@ -280,7 +281,7 @@ class OfflineImage(unittest.TestCase):
                 self.reject()
                 directory.chmod(0o755)
 
-    def test_masks_only_the_debian_sshd_alias(self):
+    def test_refuses_preexisting_sshd_aliases(self):
         alias = self.units / "sshd.service"
         for target in ("ssh.service", "/tmp/ssh.service", "/usr/lib/systemd/system/../system/ssh.service"):
             alias.symlink_to(target)
@@ -291,10 +292,9 @@ class OfflineImage(unittest.TestCase):
         vendor.parent.mkdir(parents=True)
         vendor.write_text("untouched")
         alias.symlink_to("/usr/lib/systemd/system/ssh.service")
-        stage_image.stage(self.root)
+        self.reject()
         self.assertEqual(vendor.read_text(), "untouched")
-        self.assertEqual(os.readlink(alias), "/dev/null")
-        self.assertEqual(os.readlink(self.units / "ssh.service"), "/dev/null")
+        self.assertEqual(os.readlink(alias), "/usr/lib/systemd/system/ssh.service")
 
     def test_missing_late_input_never_mutates_image(self):
         source = self.base / "recipe"
@@ -319,28 +319,40 @@ class OfflineImage(unittest.TestCase):
             self.assertTrue(broken.called)
         stage_image.stage(self.root)
 
-    def test_alias_failure_preserves_original_and_unwinds_staging(self):
+    def test_late_alias_is_never_replaced(self):
+        publish = os.link
         alias = self.units / "sshd.service"
-        vendor = self.root / "usr/lib/systemd/system/ssh.service"
-        vendor.parent.mkdir(parents=True)
-        vendor.write_text("untouched")
-        alias.symlink_to("/usr/lib/systemd/system/ssh.service")
-        original = alias.lstat()
-        read = os.readlink
 
-        def cancel(name, **kwargs):
-            result = read(name, **kwargs)
-            if name == stage_image.SSH_ALIAS and self.worker.exists():
+        def insert(source, name, **kwargs):
+            if name == alias.name:
+                alias.symlink_to("concurrent")
+            publish(source, name, **kwargs)
+
+        with mock.patch.object(os, "link", insert), self.assertRaises(FileExistsError):
+            stage_image.stage(self.root)
+        self.assertEqual(os.readlink(alias), "concurrent")
+        self.assertFalse(self.worker.exists())
+
+    def test_rollback_preserves_substituted_mask(self):
+        publish = os.link
+        target = self.units / "ssh.service"
+
+        def substitute(source, name, **kwargs):
+            publish(source, name, **kwargs)
+            if name == target.name:
+                target.unlink()
+                target.symlink_to("concurrent")
                 signal.raise_signal(signal.SIGTERM)
-            return result
 
-        with mock.patch.object(os, "readlink", cancel):
+        with mock.patch.object(os, "link", substitute), self.assertRaises((ValueError, InterruptedError)):
+            stage_image.stage(self.root)
+        self.assertEqual(os.readlink(target), "concurrent")
+        self.assertFalse(self.worker.exists())
+
+    def test_descriptor_exhaustion_unwinds_output(self):
+        import errno
+
+        with mock.patch.object(os, "dup", side_effect=OSError(errno.EMFILE, "full")), \
+             mock.patch.object(os, "write", side_effect=OSError(errno.EMFILE, "full")) as write:
             self.reject()
-        self.assertTrue(os.path.samestat(alias.lstat(), original))
-        with mock.patch.object(os, "replace", side_effect=OSError("cannot replace alias")) as broken:
-            self.reject()
-            self.assertTrue(broken.called)
-        self.assertTrue(os.path.samestat(alias.lstat(), original))
-        self.assertEqual(os.readlink(alias), "/usr/lib/systemd/system/ssh.service")
-        self.assertEqual(vendor.read_text(), "untouched")
-        stage_image.stage(self.root)
+            write.assert_called_once()

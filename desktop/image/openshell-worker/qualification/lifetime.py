@@ -2,7 +2,11 @@
 
 from contextlib import contextmanager
 import fcntl
+import os
+import signal
+import subprocess
 import sys
+import time
 
 
 @contextmanager
@@ -13,9 +17,84 @@ def lease(path):
         yield (guard.fileno(),)
 
 
-if __name__ == "__main__":
+def group_running(pgid):
+    # A zombie cannot issue requests, but Unix still reserves its group ID.
+    # Read only group IDs and status flags, never arguments or environment.
+    rows = subprocess.check_output(["/bin/ps", "-axo", "pgid=,stat="], timeout=3)
+    return any(
+        int(group) == pgid and not state.startswith(b"Z")
+        for group, state in (row.split() for row in rows.splitlines())
+    )
+
+
+def stop_group(proc):
+    deadline = time.monotonic() + 5
+    # The session leader is still our unreaped child. Keep its ID reserved
+    # through the last group signal and until all descendants have stopped.
     try:
-        with lease(sys.argv[1]):
-            pass
-    except BlockingIOError:
-        sys.exit(1)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (PermissionError, ProcessLookupError):
+            # Darwin returns EPERM for a group containing only a zombie.
+            if group_running(proc.pid):
+                raise
+        while group_running(proc.pid):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("controller group survived shutdown")
+            time.sleep(0.02)
+    finally:
+        try:
+            proc.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError("controller survived shutdown") from exc
+
+
+def supervise(parent, descriptors, command):
+    # Only the owner of this unreaped child may signal its process group.
+    # Keep the supervisor outside it, including during a group hangup.
+    canceled = 0
+
+    def stop(signum, frame):
+        nonlocal canceled
+        canceled = 128 + signum
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, stop)
+    if canceled or os.getppid() != parent:
+        return canceled or 1
+    proc = subprocess.Popen(command, start_new_session=True, pass_fds=descriptors)
+    deadline = None
+    try:
+        while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+            if os.getppid() != parent:
+                canceled = canceled or 1
+                break
+            if canceled and deadline is None:
+                deadline = time.monotonic() + 2
+                try:
+                    os.kill(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    break
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+    finally:
+        stop_group(proc)
+    return canceled or (proc.returncode if proc.returncode >= 0 else 128 - proc.returncode)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 2:
+        fds = tuple(int(fd) for fd in sys.argv[2].split(",") if fd)
+        sys.exit(supervise(int(sys.argv[1]), fds, sys.argv[3:]))
+    # A detached controller supervisor may still be unwinding after the
+    # proof died. Never remove the fixture while a lease remains.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            with lease(sys.argv[1]):
+                break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                sys.exit(1)
+            time.sleep(0.05)
