@@ -209,6 +209,20 @@ func TestSyncDoesNotOfferASideWhenNeitherHoldsAllItsWork(t *testing.T) {
 	}
 }
 
+func TestSyncIsNotMisledByACopyOfTheMixedVersion(t *testing.T) {
+	f := newSyncFixture(t)
+	edited := syncLines + "nine\n"
+	base := f.commit("main", map[string]string{"old.txt": syncLines})
+	f.work("branch", "project", base)
+	upstream := f.commit("main", map[string]string{"old.txt": "", "new.txt": syncLines, "copy.txt": edited})
+	project := f.commit("project", map[string]string{"old.txt": edited, "new.txt": "another file of the same name\n"})
+	for _, prefer := range []string{"", PreferProject, PreferGithub} {
+		if target, _, err := f.combine(project, upstream, prefer); !errors.Is(err, ErrUnresolvable) || target != "" {
+			t.Fatalf("%q: an unrelated copy of the project's edit does not keep that edit: %q %v", prefer, target, err)
+		}
+	}
+}
+
 func TestSyncReportsAFailedGitCommandAsAFailure(t *testing.T) {
 	f := newSyncFixture(t)
 	project := f.commit("main", map[string]string{"app.js": "one\n"})

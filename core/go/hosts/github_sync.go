@@ -123,32 +123,37 @@ func (g checkpointGit) resolve(ctx context.Context, tree string, stage int, conf
 
 // describe returns the conflicting paths as both sides know them, and whether
 // choosing a side answers them. It does not when a path is a name neither side
-// has, which Git gives a file that is a folder on the other side, or when a
-// version is one neither side wrote, because then no side holds all its work.
+// has, which Git gives a file that is a folder on the other side. Nor does it
+// when a side has the path but the conflict holds another version for it: Git
+// mixed in a file renamed onto that path, and no side holds all of its work.
 func (g checkpointGit) describe(ctx context.Context, head, upstream string, conflicts []mergeConflict) ([]string, bool, error) {
-	known := map[string]bool{}
+	var files [4]map[string]string
 	var versions [4]map[string]bool
 	for stage, commit := range map[int]string{2: head, 3: upstream} {
 		listing, err := g.run(ctx, "", "", "ls-tree", "-r", "-z", commit)
 		if err != nil {
 			return nil, false, err
 		}
-		versions[stage] = map[string]bool{"": true}
+		files[stage], versions[stage] = map[string]string{}, map[string]bool{"": true}
 		for _, row := range strings.Split(listing, "\x00") {
 			meta, path, ok := strings.Cut(row, "\t")
 			if fields := strings.Fields(meta); ok && len(fields) == 3 {
-				known[path] = true
-				versions[stage][fields[0]+" "+fields[2]] = true
+				files[stage][path] = fields[0] + " " + fields[2]
+				versions[stage][files[stage][path]] = true
 			}
 		}
 	}
 	names, answerable := []string{}, true
 	for _, c := range conflicts {
-		path := c.path
-		if !versions[2][c.stages[2]] || !versions[3][c.stages[3]] {
-			answerable = false
+		path, known := c.path, false
+		for _, stage := range []int{2, 3} {
+			own, has := files[stage][path]
+			known = known || has
+			if has && own != c.stages[stage] || !versions[stage][c.stages[stage]] {
+				answerable = false
+			}
 		}
-		if !known[path] {
+		if !known {
 			answerable = false
 			if at := strings.LastIndex(path, "~"); at > 0 {
 				path = path[:at]
