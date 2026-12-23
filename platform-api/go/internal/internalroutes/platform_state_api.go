@@ -528,6 +528,7 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 
 func registerPlatformHostAndLedgerRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 	registerProductHostRoutes(mux, deps)
+	registerRepositoryWebhook(mux, deps)
 	registerMattermostEnsure(mux, deps)
 	mux.HandleFunc("POST /conversations/authorize", func(w http.ResponseWriter, r *http.Request) { authorizeConversation(w, r, deps) })
 	registerProductLedger(mux, deps)
