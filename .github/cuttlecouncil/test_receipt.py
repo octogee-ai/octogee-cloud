@@ -4,9 +4,9 @@ from receipt import reconcile
 
 HEAD = "a1b2" * 10
 OLD = "d4e5" * 10
-PR = {"number": 7, "user": {"id": 81}, "head": {"sha": HEAD}}
+PR = {"number": 7, "user": {"id": 779559}, "head": {"sha": HEAD}}
 REVIEW = {
-    "user": {"id": 81},
+    "user": {"id": 779559},
     "author_association": "MEMBER",
     "commit_id": HEAD,
     "state": "COMMENTED",
@@ -32,11 +32,11 @@ class GitHub:
         elif (method, path) == ("POST", "check-runs"):
             self.checks.append({"id": 42, "app": {"id": 15368}, **data})
             self.writes.append(data)
-            return
+            return self.checks[-1]
         elif (method, path) == ("PATCH", "check-runs/42"):
             self.checks[0].update(data)
             self.writes.append(data)
-            return
+            return self.checks[0]
         raise AssertionError((method, path))
 
 
@@ -46,6 +46,7 @@ class Receipts(unittest.TestCase):
         api.reviews[7] = [
             [
                 dict(REVIEW, author_association="NONE"),
+                dict(REVIEW, body=f"<!-- pr-supervisor:v1:{HEAD} -->"),
                 dict(REVIEW, state="APPROVED"),
                 dict(REVIEW, state="DISMISSED"),
                 dict(REVIEW, user={"id": 99}),
@@ -54,25 +55,38 @@ class Receipts(unittest.TestCase):
                 dict(REVIEW, body=None),
             ]
         ]
-        reconcile(api, 7)
+        reconcile(api)
         self.assertEqual(api.checks[0]["name"], "CuttleCouncil receipt")
         self.assertEqual(api.checks[0]["head_sha"], HEAD)
         self.assertEqual(api.checks[0]["status"], "in_progress")
         api.reviews[7] = [[dict(REVIEW, commit_id=OLD)] * 100, [REVIEW]]
-        reconcile(api, 7)
-        reconcile(api, None)
+        reconcile(api)
+        reconcile(api)
         self.assertEqual(len(api.writes), 2)
         self.assertEqual(api.checks[0]["conclusion"], "success")
         api.reviews[7] = [[dict(REVIEW, body="marker removed")]]
-        reconcile(api, 7)
+        reconcile(api)
         self.assertEqual(api.checks[0]["conclusion"], "failure")
+
+    def test_pre_rename_receipt_from_the_same_publisher(self):
+        api = GitHub()
+        api.reviews[7] = [
+            [
+                dict(
+                    REVIEW,
+                    body=f"Automated review · codex · {HEAD[:12]}\n\n<!-- pr-supervisor:v1:{HEAD} -->",
+                )
+            ]
+        ]
+        reconcile(api)
+        self.assertEqual(api.checks[0]["conclusion"], "success")
 
     def test_same_commit_needs_both_receipts(self):
         api = GitHub()
         api.pulls.append(dict(PR, number=8))
         api.reviews[7] = [[REVIEW]]
         api.reviews[8] = [[]]
-        reconcile(api, 7)
+        reconcile(api)
         self.assertEqual(api.checks[0]["status"], "in_progress")
         api.reviews[8] = [
             [
@@ -85,15 +99,57 @@ class Receipts(unittest.TestCase):
                 )
             ]
         ]
-        reconcile(api, 8)
+        reconcile(api)
         self.assertEqual(api.checks[0]["conclusion"], "success")
 
     def test_no_success_on_missing_identity_or_closed_pr(self):
         api = GitHub()
         api.pulls = [dict(PR, user=None)]
         api.reviews[7] = [[dict(REVIEW, user=None)]]
-        reconcile(api, 7)
+        reconcile(api)
         self.assertEqual(api.checks[0]["status"], "in_progress")
         api.pulls = []
-        reconcile(api, 7)
+        reconcile(api)
         self.assertEqual(len(api.writes), 1)
+
+    def test_collaborator_copying_the_entire_review_is_not_the_publisher(self):
+        api = GitHub()
+        api.pulls = [dict(PR, user={"id": 99})]
+        api.reviews[7] = [
+            [dict(REVIEW, user={"id": 99}, author_association="COLLABORATOR")]
+        ]
+        reconcile(api)
+        self.assertEqual(api.checks[0]["status"], "in_progress")
+
+    def test_refresh_all_siblings_after_close_or_move(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+        api.pulls.extend(
+            [
+                dict(PR, number=8),
+                dict(PR, number=9, draft=True),
+                dict(PR, number=10, user={"id": 99}),
+            ]
+        )
+        api.reviews.update({8: [[]], 9: [[]], 10: [[]]})
+        reconcile(api)
+        self.assertEqual(api.checks[0]["status"], "in_progress")
+        api.pulls.pop(1)
+        reconcile(api)
+        self.assertEqual(api.checks[0]["conclusion"], "success")
+
+    def test_failed_first_lookup_does_not_hide_a_later_revocation(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api)
+        api.pulls.insert(0, dict(PR, number=6, head={"sha": OLD}))
+        api.reviews[7] = [[]]
+
+        def outage(path, *args):
+            if path.startswith(f"commits/{OLD}/"):
+                raise OSError("GitHub unavailable")
+            return api(path, *args)
+
+        with self.assertRaises(RuntimeError):
+            reconcile(outage)
+        self.assertEqual(api.checks[0]["conclusion"], "failure")
