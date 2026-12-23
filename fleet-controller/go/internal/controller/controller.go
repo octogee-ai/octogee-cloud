@@ -492,7 +492,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Logger:    logger,
 		Now:       nowFn,
 	})
-	deployments := &deploymentReconciler{emit: logFn, releaseEnvironment: releaseEnv, runner: helmRunner, cache: informerCache, store: store, env: env, namespace: namespace, chart: chartPath, chartFP: chartFP, metrics: metrics, logger: logger, now: nowFn}
+	deployments := &deploymentReconciler{routinesDir: "/app/fleet-controller", emit: logFn, releaseEnvironment: releaseEnv, runner: helmRunner, cache: informerCache, store: store, env: env, namespace: namespace, chart: chartPath, chartFP: chartFP, metrics: metrics, logger: logger, now: nowFn}
 	if project := env["GATEWAY_COMPUTE_PROJECT_ID"]; project != "" {
 		deployments.vm = compute.NewGCEVmClient(compute.NewComputeHTTPClient(project, &compute.MetadataTokenProvider{}, nil))
 	}
