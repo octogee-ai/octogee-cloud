@@ -231,17 +231,87 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 func TestReadinessPollingScope(t *testing.T) {
 	op := platformstate.OperationRecord{Kind: "migrate-user", Status: "pending"}
 	for _, cause := range []error{errMovePodNotReady, errMoveRosterMounting, errPrivateCoachPending} {
-		if !quickReadinessPoll(op, cause) || quickReadinessPoll(op, errors.New(cause.Error())) {
+		if !quickReadinessPoll(op, cause, 1) || quickReadinessPoll(op, errors.New(cause.Error()), 1) {
 			t.Fatal("expected sentinel classification")
 		}
 		started := op
 		started.Steps = []any{"work"}
-		if quickReadinessPoll(started, cause) {
+		if quickReadinessPoll(started, cause, 1) {
 			t.Fatal("started poll")
 		}
 	}
 	rows := []platformstate.GatewayAssignment{{State: "serving", Slug: "a"}, {State: "serving", Slug: "b"}, {State: "serving", Slug: "c"}}
 	if !remountingRoster(rows, []string{"b"}) || remountingRoster(rows, []string{"x"}) || remountingRoster(rows, []string{"a", "a"}) || remountingRoster(rows, nil) {
 		t.Fatal("unexpected roster accepted")
+	}
+}
+
+func TestPostgresAccountClosingThatNeverEnds(t *testing.T) {
+	db, cleanup := openWakeTestStore(t)
+	defer cleanup()
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	started := time.Now().UnixMilli()
+	now := started
+	d := deploymentReconciler{store: db, now: func() time.Time { return time.UnixMilli(now) }}
+	metrics := adminapi.NewMetricsRegistry()
+	overdue := func(id string) bool {
+		t.Helper()
+		check(d.observeStalls(ctx, metrics))
+		return strings.Contains(metrics.Render(), `glm_operation_stalled{operation_id="`+id+`"`) && strings.Contains(metrics.Render(), `reason="account-closing",state="overdue"} 1`)
+	}
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "closing", CreatedAt: 1}))
+	plan, err := db.ScheduleCustomerDeletion(ctx, platformstate.DeletionRequest{UID: "closing", Actor: "fixture", Now: now})
+	check(err)
+	read := func() platformstate.OperationRecord {
+		t.Helper()
+		op, err := db.Journal.GetOperation(ctx, plan.SuspensionOperationID)
+		check(err)
+		return *op
+	}
+
+	now = started + closingLimit - 1
+	if overdue(plan.SuspensionOperationID) {
+		t.Fatal("a suspension younger than an hour is not late")
+	}
+	now = started + closingLimit
+	if !overdue(plan.SuspensionOperationID) || overdue(plan.ErasureOperationID) {
+		t.Fatal("a suspension that is an hour old must be reported without a single failed attempt, and only that one")
+	}
+
+	first, polls := now, 0
+	for ; now < first+2*stallInterval; polls++ {
+		check(failureErr(d.recordFailure(ctx, read(), now, errIsolatedGuestNotCurrent)))
+		if now += 5000; *read().NextAttemptAt > now {
+			break
+		}
+	}
+	if slowed := now - first; slowed < stallInterval || slowed > stallInterval+60_000 {
+		t.Fatalf("fast retries ended after %d minutes and %d attempts", slowed/60_000, polls)
+	}
+	for range 25 {
+		now = *read().NextAttemptAt
+		check(failureErr(d.recordFailure(ctx, read(), now, errIsolatedGuestNotCurrent)))
+		if wait := *read().NextAttemptAt - now; wait != 480_000 {
+			t.Fatalf("a stalled closing retries after %d ms", wait)
+		}
+	}
+	if !overdue(plan.SuspensionOperationID) || read().StallPark != nil {
+		t.Fatal("a stalled closing must stay visible and keep trying")
+	}
+
+	check(db.Journal.PatchOperation(ctx, plan.SuspensionOperationID, map[string]any{"status": "succeeded", "completedAt": now}, nil))
+	now = plan.EraseAfter + closingLimit - 1
+	if overdue(plan.ErasureOperationID) {
+		t.Fatal("an erasure is not late before its deadline has passed by an hour")
+	}
+	now++
+	if !overdue(plan.ErasureOperationID) {
+		t.Fatal("an erasure an hour past its deadline must be reported")
 	}
 }
