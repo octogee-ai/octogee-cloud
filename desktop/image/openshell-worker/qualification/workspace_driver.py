@@ -167,8 +167,9 @@ def start_driver(socket_path: Path, database: Path, *, pin=None) -> grpc.Server:
     ):
         raise ValueError("expected an unused socket in a private runtime directory")
     server = grpc.server(
-        ThreadPoolExecutor(max_workers=3),
-        maximum_concurrent_rpcs=3,
+        # One permanent watch, three public requests and background inventory.
+        ThreadPoolExecutor(max_workers=5),
+        maximum_concurrent_rpcs=5,
         options=(("grpc.max_receive_message_length", 65536),),
     )
     try:

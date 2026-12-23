@@ -1,6 +1,7 @@
 """Exercise actual generated v0.1.12 RPCs over an isolated Unix socket."""
 
 import sqlite3
+import threading
 import stat
 import tempfile
 import unittest
@@ -143,6 +144,26 @@ class DriverTest(unittest.TestCase):
         self.db.rename(self.path / "old.db")
         self.store()
         self.assert_unavailable()
+
+    def test_watch_leaves_three_workspace_slots(self):
+        self.store()
+        stream = self.stub.WatchSandboxes(pb.WatchSandboxesRequest(), timeout=5)
+        self.addCleanup(stream.cancel)
+        stream.initial_metadata()
+        barrier = threading.Barrier(3)
+        original = self.pin.verify
+
+        def simultaneous(path):
+            if threading.current_thread().name != "MainThread":
+                barrier.wait(timeout=2)
+            return original(path)
+
+        with mock.patch.object(self.pin, "verify", side_effect=simultaneous):
+            calls = [self.stub.EnsureWorkspace.future(pb.EnsureWorkspaceRequest(workspace=f"ws{i}"), timeout=3)
+                     for i in range(3)]
+            for call in calls:
+                call.result()
+        self.assertTrue(stream.is_active())
 
     def test_watch_reports_wal_drift(self):
         db = self.store()

@@ -33,13 +33,13 @@ def active_proof(root, port):
         with (
             mock.patch.object(worker, "start_driver"),
             mock.patch.object(worker, "local_credentials"),
-            mock.patch("workspace_driver.verify_inventory"),
+            mock.patch.object(worker.InventoryPin, "verify"),
             mock.patch.object(worker.grpc, "secure_channel", return_value=channel),
             mock.patch.object(worker.grpc, "channel_ready_future"),
             tempfile.TemporaryDirectory(dir=root) as private,
         ):
             try:
-                with worker.gateway(root / "gateway", Path(private), root, "alpha"):
+                with worker.gateway(root / "gateway", Path(private), root, "alpha", provision=True):
                     prove.run_controller(root, "keep", check)
             finally:
                 for child in ("cycle", "gateway"):
@@ -153,6 +153,7 @@ exec(sys.argv[-1])
             binary.chmod(0o700)
         result = subprocess.run(
             ["bash", Path(__file__).with_name("qualify.sh").resolve()],
+            start_new_session=True,
             env=dict(
                 os.environ,
                 PATH=str(root) + os.pathsep + os.environ["PATH"],
@@ -218,6 +219,7 @@ esac
         )
         shell = subprocess.Popen(
             ["bash", Path(__file__).with_name("qualify.sh").resolve()],
+            start_new_session=True,
             env=dict(
                 os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"], SIGNALS=str(root), STAGE=stage
             ),
@@ -231,7 +233,10 @@ esac
             time.sleep(0.02)
         work = Path(ready.read_text().strip())
         self.assertTrue(work.is_absolute())
-        shell.terminate()
+        if stage == "cleanup":
+            os.killpg(shell.pid, signal.SIGTERM)
+        else:
+            shell.terminate()
         if stage == "cleanup":
             with self.assertRaises(subprocess.TimeoutExpired):
                 shell.wait(timeout=0.1)

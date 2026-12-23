@@ -50,7 +50,7 @@ def pem(cert):
 class Worker(unittest.TestCase):
     def setUp(self):
         self.disk = str(uuid.uuid4())
-        self.resource = "projects/example-test/secrets/openshell-test-alpha-bootstrap/versions/7"
+        self.resource = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
         self.metadata = {
             "project/project-id": "example-test",
             "project/numeric-project-id": "123456789",
@@ -85,7 +85,7 @@ class Worker(unittest.TestCase):
             payload=dict(data=base64.b64encode(json.dumps(self.bundle).encode()).decode()),
         )
         self.assertEqual(worker.payload(reply, vm), self.bundle)
-        reply["name"] = reply["name"].replace("versions/7", "versions/8")
+        reply["name"] = reply["name"].replace("versions/1", "versions/2")
         with self.assertRaises(ValueError):
             worker.payload(reply, vm)
         worker.validate(vm, self.identity, self.bundle)
@@ -97,6 +97,7 @@ class Worker(unittest.TestCase):
             ("instance/network-interfaces/0/ip", "10.128.16.4"),
             ("instance/attributes/octogee-worker-mode", "builder"),
             ("instance/attributes/octogee-bootstrap-version", self.resource.replace("7", "latest")),
+            ("instance/attributes/octogee-bootstrap-version", self.resource.replace("versions/1","versions/2")),
             ("instance/attributes/octogee-bootstrap-version", self.resource.replace("alpha", "other")),
             ("instance/attributes/octogee-state-device", "boot"),
             ("instance/service-accounts/default/email", "other"),
@@ -302,6 +303,21 @@ class Worker(unittest.TestCase):
             self.assertTrue((path / "data").is_dir())
             self.assertTrue((path / "original").is_dir())
             self.assertFalse((path / "identity.json").exists())
+
+    def test_interrupted_after_publication_preserves_data(self):
+        with tempfile.TemporaryDirectory() as p:
+            path = Path(p)
+            self.simulate_volume(path)
+            publish = worker.publish
+
+            def interrupted(root):
+                publish(root)
+                raise KeyboardInterrupt
+
+            with mock.patch.object(worker, "publish", interrupted), self.assertRaises(KeyboardInterrupt):
+                worker.initialize(path, self.identity, os.getuid())
+            self.assertEqual(json.loads((path / worker.MARKER).read_text()), self.identity)
+            self.assertTrue((path / "data").is_dir())
 
     def test_binding_publication_never_replaces_an_existing_marker(self):
         with tempfile.TemporaryDirectory() as p:

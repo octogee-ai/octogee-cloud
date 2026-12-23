@@ -25,6 +25,12 @@ class OfflineImage(unittest.TestCase):
             (self.root / directory).mkdir(parents=True)
         for name, value in (("debian_version", "13.1"), ("passwd", "root:x:0:0::/root:/bin/sh"), ("group", "root:x:0:")):
             (self.root / "etc" / name).write_text(value + "\n")
+        for module in ("python3.13/encodings/__init__.py", "python3.13/ssl.py",
+                       "python3/dist-packages/cryptography/__init__.py", "python3/dist-packages/cryptography/x509/__init__.py"):
+            path = self.root / "usr/lib" / module
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("# fixture")
+            path.chmod(0o644)
         python = self.root / "usr/bin/python3.13"
         python.touch()
         python.chmod(0o755)
@@ -66,6 +72,9 @@ class OfflineImage(unittest.TestCase):
             self.assertGreater(path.stat().st_size, 0)
         self.assertTrue((self.root / "srv/openshell").is_dir())
         self.assertEqual(os.readlink(self.units / "ssh.service"), "/dev/null")
+        unit = (self.units / "openshell-worker.service").read_text()
+        self.assertIn("IPAddressDeny=any", unit)
+        self.assertIn("127.0.0.1/32", next(line for line in unit.splitlines() if line.startswith("IPAddressAllow=")).split("=", 1)[1].split())
         self.assertEqual(os.readlink(self.wants / "openshell-worker.service"), "../openshell-worker.service")
         with self.assertRaises((ValueError, OSError)):
             stage_image.stage(self.root)
@@ -149,12 +158,22 @@ class OfflineImage(unittest.TestCase):
             users.write("existing:x:1001:059243::/home/existing:/bin/bash\n")
         self.reject()
 
+    def test_rejects_empty_cryptography_and_unreadable_stdlib(self):
+        module = self.root / "usr/lib/python3.13/ssl.py"
+        module.chmod(0o600)
+        self.reject()
+        module.chmod(0o644)
+        package = self.root / "usr/lib/python3/dist-packages/cryptography"
+        package.rename(self.base / "saved")
+        package.mkdir(mode=0o755)
+        self.reject()
+
     def test_worker_must_be_able_to_execute_python(self):
         (self.root / "usr/bin/python3.13").chmod(0o750)
         self.reject()
 
     def test_worker_must_be_able_to_traverse_runtime_paths(self):
-        for name in ("usr", "usr/bin", "usr/lib", "usr/lib/python3/dist-packages/cryptography", "srv"):
+        for name in ("usr", "usr/bin", "usr/lib", "usr/lib/python3.13", "usr/lib/python3/dist-packages/cryptography", "srv"):
             with self.subTest(name=name):
                 directory = self.root / name
                 directory.chmod(0o750)

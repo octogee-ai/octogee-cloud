@@ -64,8 +64,8 @@ def metadata(get):
     number = get("project/numeric-project-id")
     require(re.fullmatch("[1-9][0-9]*", number))
     resource = attr("bootstrap-version")
-    prefix = f"projects/{project}/secrets/openshell-test-{worker}-bootstrap/versions/"
-    require(resource.startswith(prefix) and re.fullmatch("[1-9][0-9]*", resource[len(prefix) :]))
+    prefix = f"projects/{project}/secrets/openshell-test-{worker}-bootstrap-g"
+    require(resource.startswith(prefix) and re.fullmatch("[1-9][0-9]*/versions/1", resource[len(prefix) :]))
     return dict(**vm, address=str(address), resource=resource, projectNumber=number)
 
 
@@ -224,6 +224,10 @@ def publish(root):
 def undo_created(root, name, created, remove):
     # Never follow or delete a substituted entry. rmdir refuses nonempty
     # data, preserving it for inspection even if another writer appeared.
+    if PENDING not in os.listdir(root) and MARKER in os.listdir(root):
+        # The exclusive rename committed even if interrupted before
+        # ExitStack was disarmed. Preserve the published directory.
+        return
     current = os.stat(name, dir_fd=root, follow_symlinks=False)
     require(os.path.samestat(current, created))
     remove(name, dir_fd=root)

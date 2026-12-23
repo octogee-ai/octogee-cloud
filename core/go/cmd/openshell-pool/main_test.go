@@ -5,9 +5,13 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
+	"fmt"
+	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -167,6 +171,60 @@ func TestPodCertificateReadiness(t *testing.T) {
 		return leaf
 	}
 	root = issue(root, root, key, key)
+	t.Run("snapshot rotation and route expiry", func(t *testing.T) {
+		cfg := config{Routes: map[string]worker.Config{}, AdminPins: map[string]string{}}
+		encodedKey, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mount := t.TempDir()
+		for i, id := range []string{"first", "second"} {
+			route := worker.Config{Gateway: "openshell", ClientTLSDir: filepath.Join(mount, id)}
+			cfg.Routes[id] = route
+			dir := filepath.Join(route.ClientTLSDir, "openshell/gateways/openshell/mtls")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			leaf := issue(&x509.Certificate{SerialNumber: big.NewInt(int64(10 + i)), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Duration(i+1) * time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}, root, key, key)
+			cfg.AdminPins[id] = fmt.Sprintf("%x", sha256.Sum256(leaf.Raw))
+			for name, raw := range map[string][]byte{"tls.crt": leaf.Raw, "ca.crt": root.Raw, "admin-ca.crt": root.Raw, "tls.key": encodedKey} {
+				kind := "CERTIFICATE"
+				if name == "tls.key" {
+					kind = "EC PRIVATE KEY"
+				}
+				if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: raw}), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := cfg.snapshotRoutes(t.TempDir(), now); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate Secret rotation between queuing and the first invocation.
+		leaf := "openshell/gateways/openshell/mtls/tls.crt"
+		replacement, err := os.ReadFile(filepath.Join(mount, "second", leaf))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(mount, "first", leaf), replacement, 0600); err != nil {
+			t.Fatal(err)
+		}
+		first := cfg.Routes["first"]
+		snap, err := os.ReadFile(filepath.Join(first.ClientTLSDir, leaf))
+		if err != nil || string(snap) == string(replacement) || first.ValidateCredentials(now) != nil {
+			t.Fatal("queued route followed new Secret", err)
+		}
+		later := now.Add(90 * time.Minute)
+		if first.ValidateCredentials(later) == nil || cfg.Routes["second"].ValidateCredentials(later) != nil {
+			t.Fatal("expiry was not isolated")
+		}
+		cfg.ServerCA = filepath.Join(first.ClientTLSDir, "openshell/gateways/openshell/mtls/ca.crt")
+		cfg.ClientCA = cfg.ServerCA
+		server := issue(&x509.Certificate{SerialNumber: big.NewInt(15), NotBefore: now, NotAfter: now.Add(3 * time.Hour), DNSNames: []string{serviceDNS}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, root, key, key)
+		if err := cfg.validatePodTLS(tls.Certificate{Certificate: [][]byte{server.Raw}}, later); err != nil {
+			t.Fatal(err)
+		}
+	})
 	roots := x509.NewCertPool()
 	roots.AddCert(root)
 	issuer := *root

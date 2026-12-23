@@ -33,12 +33,15 @@ def require(condition):
         raise ValueError("Unsafe or unexpected offline image content")
 
 
-def require_worker_access(fd):
+def require_worker_access(fd, *, read=False):
     # systemd runs with UID and GID 59243. An owner execute bit on a
     # root-owned file does not imply the service can execute it.
     info = os.fstat(fd)
     require(info.st_uid == os.geteuid() and not info.st_mode & 0o022)
-    require(info.st_mode & (stat.S_IXGRP if info.st_gid == 59243 else stat.S_IXOTH))
+    if read:
+        require(info.st_mode & (stat.S_IRGRP if info.st_gid == 59243 else stat.S_IROTH))
+    else:
+        require(info.st_mode & (stat.S_IXGRP if info.st_gid == 59243 else stat.S_IXOTH))
     if sys.platform == "linux":
         # Named ACL entries override the group/other mode bits.
         require("system.posix_acl_access" not in os.listxattr(fd))
@@ -116,7 +119,7 @@ def stage(root):
             fd = directory(path)
             return os.listdir(fd) if fd is not None else []
 
-        def check_file(path, name, executable=False):
+        def check_file(path, name, executable=False, module=False):
             base = directory(path)
             require(base is not None)
             info = os.stat(name, dir_fd=base, follow_symlinks=False)
@@ -124,7 +127,10 @@ def stage(root):
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=base)
             with os.fdopen(fd, "rb") as f:
                 require(mount_id(fd) == expected and stat.S_ISREG(os.fstat(fd).st_mode))
-                if executable:
+                if module:
+                    require_worker_access(fd, read=True)
+                    require(os.fstat(fd).st_size > 0)
+                elif executable:
                     require_worker_access(fd)
                 else:
                     return f.read()
@@ -135,7 +141,10 @@ def stage(root):
                 # A primary GID in passwd can exist without a group entry.
                 ids = line.split(b":")[2:4 if name == "passwd" else 3]
                 require(all(value.lstrip(b"0") != b"59243" for value in ids))
-        require(directory("usr/lib/python3/dist-packages/cryptography") is not None)
+        for module in ("usr/lib/python3.13/encodings", "usr/lib/python3/dist-packages/cryptography",
+                       "usr/lib/python3/dist-packages/cryptography/x509"):
+            check_file(module, "__init__.py", module=True)
+        check_file("usr/lib/python3.13", "ssl.py", module=True)
         binaries = directory("usr/bin")
         require(binaries is not None)
         python = "python3"

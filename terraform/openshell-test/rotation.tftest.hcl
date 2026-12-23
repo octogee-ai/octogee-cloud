@@ -29,7 +29,7 @@ mock_provider "google" {
         octogee-worker-id         = "alpha"
         octogee-worker-realm      = "test-alpha"
         octogee-worker-mode       = "workspace-only"
-        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap/versions/7"
+        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
       }
       network_interface = [{ network_ip = "10.128.0.44" }]
     }
@@ -61,6 +61,7 @@ variables {
   workers = {
     alpha = {
       provision           = true
+      state_disk_id       = "654321"
       promotion           = { instance_id = "456789012345", bootstrap_version = 7 }
       expected_address    = "10.128.0.44"
       realm               = "test-alpha"
@@ -78,6 +79,7 @@ run "provision_without_bootstrap_proof" {
     workers = {
       alpha = {
         provision           = true
+        state_disk_id       = "654321"
         expected_address    = "10.128.0.44"
         realm               = "test-alpha"
         image_name          = "octogee-openshell-worker-abc123"
@@ -108,6 +110,7 @@ run "stage_replacement_without_changing_active_identity" {
       alpha = {
         promotion             = { instance_id = "456789012345", bootstrap_version = 7 }
         provision             = true
+        state_disk_id         = "654321"
         retained_boot_disk_id = "654321"
         expected_address      = "10.128.0.44"
         realm                 = "test-alpha"
@@ -158,6 +161,7 @@ run "provision_replacement_before_qualification" {
       alpha = {
         promotion             = { instance_id = "456789012345", bootstrap_version = 7 }
         provision             = true
+        state_disk_id         = "654321"
         retained_boot_disk_id = "654321"
         expected_address      = "10.128.0.44"
         realm                 = "test-alpha"
@@ -168,6 +172,7 @@ run "provision_replacement_before_qualification" {
       }
       beta = {
         provision           = true
+        state_disk_id       = "654321"
         expected_address    = "10.128.0.45"
         realm               = "test-beta"
         image_name          = "octogee-openshell-worker-def456"
@@ -209,6 +214,7 @@ run "promote_replacement" {
       alpha = {
         promotion             = { instance_id = "456789012345", bootstrap_version = 7 }
         provision             = true
+        state_disk_id         = "654321"
         retained_boot_disk_id = "654321"
         expected_address      = "10.128.0.44"
         realm                 = "test-alpha"
@@ -219,6 +225,7 @@ run "promote_replacement" {
       }
       beta = {
         provision           = true
+        state_disk_id       = "654321"
         expected_address    = "10.128.0.45"
         promotion           = { instance_id = "456789012346", bootstrap_version = 1 }
         realm               = "test-beta"
@@ -249,7 +256,7 @@ run "promote_replacement" {
         octogee-worker-id         = "beta"
         octogee-worker-realm      = "test-beta"
         octogee-worker-mode       = "workspace-only"
-        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-beta-bootstrap/versions/1"
+        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-beta-bootstrap-g1/versions/1"
       }
       network_interface = [{ network_ip = "10.128.0.45" }]
     }
@@ -274,6 +281,7 @@ run "withdraw_retired_worker" {
     workers = {
       alpha = {
         provision             = true
+        state_disk_id         = "654321"
         retained_boot_disk_id = "654321"
         expected_address      = "10.128.0.44"
         realm                 = "test-alpha"
@@ -284,6 +292,7 @@ run "withdraw_retired_worker" {
       }
       beta = {
         provision           = true
+        state_disk_id       = "654321"
         expected_address    = "10.128.0.45"
         promotion           = { instance_id = "456789012346", bootstrap_version = 1 }
         realm               = "test-beta"
@@ -314,7 +323,7 @@ run "withdraw_retired_worker" {
         octogee-worker-id         = "beta"
         octogee-worker-realm      = "test-beta"
         octogee-worker-mode       = "workspace-only"
-        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-beta-bootstrap/versions/1"
+        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-beta-bootstrap-g1/versions/1"
       }
       network_interface = [{ network_ip = "10.128.0.45" }]
     }

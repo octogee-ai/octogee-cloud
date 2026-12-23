@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -104,8 +105,7 @@ func validatePair(pair tls.Certificate, roots *x509.CertPool, host string, usage
 	return nil
 }
 
-// Validate the loaded serving identity and the same versioned route files
-// that each CLI invocation will open. Keep probes local to the pod.
+// Readiness covers the shared serving identity only.
 func (c config) validatePodTLS(server tls.Certificate, now time.Time) error {
 	roots, err := trustRoots(c.ServerCA, now)
 	if err != nil || validatePair(server, roots, serviceDNS, x509.ExtKeyUsageServerAuth, now) != nil {
@@ -114,21 +114,39 @@ func (c config) validatePodTLS(server tls.Certificate, now time.Time) error {
 	if _, err := trustRoots(c.ClientCA, now); err != nil {
 		return errors.New("invalid controller client CA")
 	}
+	return nil
+}
+
+// A mounted Secret may change between CLI calls. Snapshot it into a
+// private pod tmpfs and validate exactly the files the CLI will open.
+// New versions require a controller restart.
+func (c config) snapshotRoutes(root string, now time.Time) error {
 	if len(c.AdminPins) != len(c.Routes) {
 		return errors.New("missing worker admin pins")
 	}
 	seen := make(map[string]bool, len(c.Routes))
 	for id, route := range c.Routes {
-		dir := filepath.Join(route.ClientTLSDir, "openshell", "gateways", route.Gateway, "mtls")
-		if _, err := trustRoots(filepath.Join(dir, "ca.crt"), now); err != nil {
-			return errors.New("invalid worker server CA")
+		if route.Gateway != "openshell" {
+			return errors.New("invalid worker gateway")
 		}
-		issuers, err := trustRoots(filepath.Join(dir, "admin-ca.crt"), now)
+		base, err := os.MkdirTemp(root, "route-")
 		if err != nil {
-			return errors.New("invalid worker admin CA")
+			return errors.New("cannot isolate worker identity")
 		}
+		sub := filepath.Join("openshell", "gateways", route.Gateway, "mtls")
+		dir := filepath.Join(base, sub)
+		if os.MkdirAll(dir, 0700) != nil || os.MkdirAll(filepath.Join(base, "openshell", "known_hosts"), 0700) != nil {
+			return errors.New("cannot create worker identity directory")
+		}
+		for _, name := range []string{"tls.crt", "tls.key", "admin-ca.crt", "ca.crt"} {
+			data, err := os.ReadFile(filepath.Join(route.ClientTLSDir, sub, name))
+			if err != nil || os.WriteFile(filepath.Join(dir, name), data, 0400) != nil {
+				return errors.New("cannot snapshot worker credentials")
+			}
+		}
+
 		pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"))
-		if err != nil || validatePair(pair, issuers, "", x509.ExtKeyUsageClientAuth, now) != nil {
+		if err != nil || len(pair.Certificate) == 0 {
 			return errors.New("invalid worker admin identity")
 		}
 		sum := sha256.Sum256(pair.Certificate[0])
@@ -137,6 +155,25 @@ func (c config) validatePodTLS(server tls.Certificate, now time.Time) error {
 			return errors.New("worker admin pin mismatch")
 		}
 		seen[pin] = true
+		route.ClientTLSDir = base
+		route.ValidateCredentials = func(at time.Time) error {
+			if _, err := trustRoots(filepath.Join(dir, "ca.crt"), at); err != nil {
+				return err
+			}
+			issuers, err := trustRoots(filepath.Join(dir, "admin-ca.crt"), at)
+			if err != nil {
+				return err
+			}
+			current, err := tls.LoadX509KeyPair(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"))
+			if err != nil || len(current.Certificate) == 0 || !bytes.Equal(pair.Certificate[0], current.Certificate[0]) {
+				return errors.New("worker identity changed")
+			}
+			return validatePair(current, issuers, "", x509.ExtKeyUsageClientAuth, at)
+		}
+		if err := route.ValidateCredentials(now); err != nil {
+			slog.Warn("worker route unavailable", "worker", id)
+		}
+		c.Routes[id] = route
 	}
 	return nil
 }

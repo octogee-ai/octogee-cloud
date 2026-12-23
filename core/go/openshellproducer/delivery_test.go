@@ -523,6 +523,93 @@ func TestCanceledRoundTripPreservesPendingEvidence(t *testing.T) {
 	}
 }
 
+func TestForwardRejectsSenderBeforeAppendAndFailsClosedOnLostBatch(t *testing.T) {
+	j, err := Open(privateDir(t), "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	first := []usage.Event{observation(1)}
+	for _, s := range []*Sender{nil, {worker: "other"}} {
+		if _, err := j.Forward(t.Context(), s, first); !errors.Is(err, errInvalid) || j.tail().Last != 0 {
+			t.Fatal(err, j.tail())
+		}
+	}
+	if err := j.Append(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.root.WriteFile(j.tail().file(), []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.Flush(t.Context(), &Sender{worker: "node"}); !errors.Is(err, errStorage) {
+		t.Fatal(err)
+	}
+	for _, n := range []int64{1, 2} {
+		if err := j.Append([]usage.Event{observation(n)}); !errors.Is(err, errStorage) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRetryWakesOnOwnCheckpoint(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	j, err := Open(privateDir(t), "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	for _, n := range []int64{1, 2} {
+		if err := j.Append([]usage.Event{observation(n)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started, release := make(chan int, 2), make(chan struct{}, 2)
+	var posts atomic.Int64
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
+		started <- int(posts.Add(1))
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	defer cancel()
+	done, retried := make(chan error, 1), make(chan error, 1)
+	go func() { _, err := j.Flush(ctx, sender); done <- err }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	entered := make(chan struct{})
+	waiting := waitingContext{ctx, sync.OnceFunc(func() { close(entered) })}
+	go func() { _, err := j.Forward(waiting, sender, []usage.Event{observation(1)}); retried <- err }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	release <- struct{}{}
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case err := <-retried:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("retry blocked on later POST")
+	}
+	release <- struct{}{}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAcknowledgedRetryBypassesBlockedDelivery(t *testing.T) {
 	var requests atomic.Int64
 	blocked, release := make(chan struct{}), make(chan struct{})

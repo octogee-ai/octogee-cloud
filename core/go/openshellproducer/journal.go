@@ -73,6 +73,7 @@ func (a acknowledgment) advance(c cursor) acknowledgment {
 type Journal struct {
 	mu       sync.Mutex
 	delivery chan struct{}
+	advanced chan struct{}
 	root     *os.Root
 	lock     *os.File
 	ack      acknowledgment
@@ -95,7 +96,7 @@ func Open(dir, workerID, bootID string) (*Journal, error) {
 		root.Close()
 		return nil, errStorage
 	}
-	j := &Journal{root: root, lock: lock, delivery: make(chan struct{}, 1), ack: acknowledgment{cursor: cursor{Worker: workerID, Boot: bootID}}}
+	j := &Journal{root: root, lock: lock, delivery: make(chan struct{}, 1), advanced: make(chan struct{}), ack: acknowledgment{cursor: cursor{Worker: workerID, Boot: bootID}}}
 	st, err := lock.Stat()
 	if err != nil || st.Mode().Perm() != 0700 || syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil || j.recover() != nil {
 		j.Close()
@@ -279,8 +280,12 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 		}
 		return nil
 	}
-	if c == j.ack.cursor || slices.Contains(j.pending, c) {
+	if c == j.ack.cursor {
 		return nil
+	}
+	if slices.Contains(j.pending, c) {
+		_, err := j.pendingBody(c)
+		return err
 	}
 	if c.First != j.tail().Last+1 {
 		return errInvalid
@@ -303,6 +308,12 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 func (j *Journal) Forward(ctx context.Context, s *Sender, events []usage.Event) (int, error) {
 	if len(events) == 0 {
 		return j.Flush(ctx, s)
+	}
+	j.mu.Lock()
+	valid := s != nil && s.worker == j.ack.Worker
+	j.mu.Unlock()
+	if !valid {
+		return 0, errInvalid
 	}
 	drained := 0
 	head, err := j.appendWithHead(events)
@@ -333,6 +344,15 @@ func (j *Journal) Flush(ctx context.Context, s *Sender) (int, error) {
 	return j.flush(ctx, s, through)
 }
 
+func (j *Journal) pendingBody(c cursor) ([]byte, error) {
+	body, err := j.load(c.file())
+	if err != nil || sha256.Sum256(body) != c.Digest {
+		j.failed = true
+		return nil, errStorage
+	}
+	return body, nil
+}
+
 func (j *Journal) checkDeliveryLocked(ctx context.Context, s *Sender) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -349,18 +369,24 @@ func (j *Journal) checkDeliveryLocked(ctx context.Context, s *Sender) error {
 func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, error) {
 	// Append has already verified the exact payload and retry history.
 	// A later in-flight POST cannot change a durable acknowledgment.
-	j.mu.Lock()
-	err := j.checkDeliveryLocked(ctx, s)
-	acknowledged := j.ack.Last >= through
-	j.mu.Unlock()
-	if err != nil || acknowledged {
-		return 0, err
-	}
-	select {
-	case j.delivery <- struct{}{}:
-		defer func() { <-j.delivery }()
-	case <-ctx.Done():
-		return 0, ctx.Err()
+	for {
+		j.mu.Lock()
+		err := j.checkDeliveryLocked(ctx, s)
+		acknowledged := j.ack.Last >= through
+		advanced := j.advanced
+		j.mu.Unlock()
+		if err != nil || acknowledged {
+			return 0, err
+		}
+		select {
+		case j.delivery <- struct{}{}:
+			defer func() { <-j.delivery }()
+		case <-advanced:
+			continue
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+		break
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -377,9 +403,9 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 			return n, err
 		}
 		c := j.pending[0]
-		body, err := j.load(c.file())
-		if err != nil || sha256.Sum256(body) != c.Digest {
-			return n, errStorage
+		body, err := j.pendingBody(c)
+		if err != nil {
+			return n, err
 		}
 		// The delivery gate alone protects the head. Append may extend
 		// the tail and Close may release the directory to a new handle.
@@ -399,6 +425,8 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 			return n, errStorage
 		}
 		j.ack = ack
+		close(j.advanced)
+		j.advanced = make(chan struct{})
 		j.pending = j.pending[1:]
 		n += int(c.Last - c.First + 1)
 	}

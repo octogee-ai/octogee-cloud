@@ -39,15 +39,22 @@ trap 'exit 143' TERM
 trap 'exit 130' INT
 trap 'exit 129' HUP
 mkdir -p "$work"/{socket,pool/{config,clients,server,database}}
+unset PGSERVICE PGSERVICEFILE PGHOSTADDR PGOPTIONS PGDATABASE PGUSER PGPASSFILE PGPASSWORD
 initdb -D "$work/db" -A trust --no-locale -E UTF8 >/dev/null
 pg_ctl -D "$work/db" -o "-k $work/socket -h '' -p 5432" -l "$work/log" -w start
 export PGHOST="$work/socket" PGPORT=5432
-createdb openshell_pool_test
-if psql -X -d postgres -f terraform/openshell-test/bootstrap.sql; then
+createdb -h "$PGHOST" -p "$PGPORT" openshell_pool_test
+if psql -X -h "$PGHOST" -p "$PGPORT" -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql; then
+  echo 'Bootstrap allowed cross-database PUBLIC access' >&2
+  exit 1
+fi
+# Only this private fixture owns the maintenance database.
+psql -X -h "$PGHOST" -p "$PGPORT" -v ON_ERROR_STOP=1 -d postgres -c 'REVOKE CONNECT ON DATABASE postgres FROM PUBLIC'
+if psql -h "$PGHOST" -p "$PGPORT" -X -d postgres -f terraform/openshell-test/bootstrap.sql; then
   echo 'Bootstrap accepted the wrong database' >&2
   exit 1
 fi
-psql -X -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql
+psql -h "$PGHOST" -p "$PGPORT" -X -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql
 # The collector test owns a fresh schema and releases it before startup.
 (
   cd core/go
@@ -112,7 +119,7 @@ if [[ -z "$network_id" ]]; then
   exit 1
 fi
 created_container=$(docker create --label "fixture-owner=$owner" --pull=never --name "$name" --network "$network_id" --ip "$ip" \
-  --cap-drop=ALL --read-only --security-opt=no-new-privileges -e POD_IP="$ip" \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777 --cap-drop=ALL --read-only --security-opt=no-new-privileges -e POD_IP="$ip" \
   --mount "type=bind,src=$work/socket,dst=$socket,readonly" \
   --mount "type=bind,src=$work/pool,dst=/etc/pool,readonly" \
   --mount "type=bind,src=$work/routes,dst=/var/run/openshell,readonly" \
@@ -149,7 +156,7 @@ for _ in {1..30}; do
       echo 'Controller did not enforce its PID namespace contract' >&2
       exit 1
     fi
-    routes=$(psql -XAt -d openshell_pool_test -c 'SELECT count(*) FROM openshell_test.routes')
+    routes=$(psql -h "$PGHOST" -p "$PGPORT" -XAt -d openshell_pool_test -c 'SELECT count(*) FROM openshell_test.routes')
     if [[ "$routes" != 2 ]]; then
       echo "Expected 2 fixture routes, found $routes" >&2
       docker logs "$container_id" >&2

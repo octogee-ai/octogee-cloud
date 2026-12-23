@@ -159,6 +159,14 @@ func run(ctx context.Context, path string) error {
 		if err := cfg.validatePodTLS(cert, time.Now()); err != nil {
 			return err
 		}
+		snapshots, err := os.MkdirTemp("", "pool-admin-")
+		if err != nil {
+			return errors.New("cannot create private credential snapshot")
+		}
+		defer os.RemoveAll(snapshots)
+		if err := cfg.snapshotRoutes(snapshots, time.Now()); err != nil {
+			return err
+		}
 	}
 	url, err := os.ReadFile(cfg.DatabaseURLFile)
 	if err != nil {

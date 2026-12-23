@@ -76,7 +76,7 @@ jobs:
           sh core/go/cmd/openshell-pool/smoke-image.sh pool:fixture
           export PATH="/usr/lib/postgresql/16/bin:$PATH"
           # Exercise independent fixture networks on the same daemon.
-          bash charts/openshell-pool/checks/startup.sh pool:fixture "$RUNNER_TEMP/pool.json" &
+          PGHOSTADDR=192.0.2.1 PGSERVICE=nonexistent bash charts/openshell-pool/checks/startup.sh pool:fixture "$RUNNER_TEMP/pool.json" &
           first=$!
           result=0
           bash charts/openshell-pool/checks/startup.sh pool:fixture "$RUNNER_TEMP/pool.json" || result=$?

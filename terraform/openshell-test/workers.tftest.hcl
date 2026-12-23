@@ -30,7 +30,7 @@ mock_provider "google" {
         octogee-worker-id         = "alpha"
         octogee-worker-realm      = "test-alpha"
         octogee-worker-mode       = "workspace-only"
-        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap/versions/7"
+        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
       }
       network_interface = [{ network_ip = "10.128.0.44" }]
     }
@@ -62,6 +62,7 @@ variables {
   workers = {
     alpha = {
       provision           = true
+      state_disk_id       = "654321"
       promotion           = { instance_id = "456789012345", bootstrap_version = 7 }
       expected_address    = "10.128.0.44"
       realm               = "test-alpha"
@@ -95,7 +96,7 @@ run "private_worker" {
       vm.network_interface[0].stack_type == "IPV4_ONLY" && !vm.can_ip_forward &&
       vm.shielded_instance_config[0].enable_secure_boot && vm.shielded_instance_config[0].enable_vtpm &&
       vm.metadata["octogee-worker-mode"] == "workspace-only" &&
-      vm.metadata["octogee-bootstrap-version"] == "projects/example-test/secrets/openshell-test-alpha-bootstrap/versions/7" &&
+      vm.metadata["octogee-bootstrap-version"] == "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" &&
       vm.metadata["block-project-ssh-keys"] == "true" && !contains(keys(vm.metadata), "startup-script") &&
       length(vm.attached_disk) == 1 && vm.attached_disk[0].device_name == "openshell-state" &&
     !vm.boot_disk[0].auto_delete])
@@ -103,7 +104,7 @@ run "private_worker" {
   }
   assert {
     condition = (google_compute_disk.state["alpha"].deletion_policy == "PREVENT" && google_compute_disk.boot["alpha"].deletion_policy == "PREVENT" &&
-      google_secret_manager_secret_iam_member.bootstrap["alpha"].secret_id == "openshell-test-alpha-bootstrap" &&
+      google_secret_manager_secret_iam_member.bootstrap["alpha"].secret_id == "openshell-test-alpha-bootstrap-g7" &&
       google_secret_manager_secret_iam_member.bootstrap["alpha"].role == "roles/secretmanager.secretAccessor" &&
     google_secret_manager_secret_iam_member.bootstrap["alpha"].member == "serviceAccount:${google_service_account.worker["alpha"].email}")
     error_message = "Preserve disks and grant only worker-specific secret access."
@@ -238,6 +239,7 @@ run "reject_swapped_retained_disk" {
     workers = {
       alpha = {
         provision             = true
+        state_disk_id         = "654321"
         retained_boot_disk_id = "777777"
         expected_address      = "10.128.0.44"
         realm                 = "test-alpha"
@@ -270,6 +272,7 @@ run "reject_stale_bootstrap_promotion" {
     workers = {
       alpha = {
         provision           = true
+        state_disk_id       = "654321"
         expected_address    = "10.128.0.44"
         realm               = "test-alpha"
         image_name          = "octogee-openshell-worker-abc123"
@@ -294,7 +297,7 @@ run "reject_live_realm_drift" {
         octogee-worker-id         = "alpha"
         octogee-worker-realm      = "changed"
         octogee-worker-mode       = "workspace-only"
-        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap/versions/7"
+        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
       }
       network_interface = [{ network_ip = "10.128.0.44" }]
     }
@@ -316,7 +319,7 @@ run "reject_live_address_drift" {
         octogee-worker-id         = "alpha"
         octogee-worker-realm      = "test-alpha"
         octogee-worker-mode       = "workspace-only"
-        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap/versions/7"
+        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
       }
       network_interface = [{ network_ip = "10.128.0.53" }]
     }
@@ -338,7 +341,7 @@ run "reject_live_instance_id_drift" {
         octogee-worker-id         = "alpha"
         octogee-worker-realm      = "test-alpha"
         octogee-worker-mode       = "workspace-only"
-        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap/versions/7"
+        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
       }
       network_interface = [{ network_ip = "10.128.0.44" }]
     }
@@ -354,6 +357,7 @@ run "reject_simultaneous_rotation_and_promotion" {
     workers = {
       alpha = {
         provision           = true
+        state_disk_id       = "654321"
         expected_address    = "10.128.0.44"
         realm               = "test-alpha"
         image_name          = "octogee-openshell-worker-abc123"
@@ -365,4 +369,14 @@ run "reject_simultaneous_rotation_and_promotion" {
     }
   }
   expect_failures = [data.google_compute_instance.promoted["alpha"]]
+}
+
+
+run "reject_substituted_state_disk" {
+  command = plan
+  override_data {
+    target = data.google_compute_disk.initialized["alpha"]
+    values = { disk_id = "654320" }
+  }
+  expect_failures = [data.google_compute_disk.initialized["alpha"]]
 }

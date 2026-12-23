@@ -4,6 +4,7 @@ import concurrent.futures
 import contextlib
 import datetime as dt
 import re
+import os
 import subprocess
 
 import grpc
@@ -152,7 +153,7 @@ def local_credentials(tls, subject):
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - dt.timedelta(minutes=1))
-        .not_valid_after(min(issuer.not_valid_after_utc, now + dt.timedelta(days=1)))
+        .not_valid_after(issuer.not_valid_after_utc)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
         .sign(signing, hashes.SHA256())
@@ -176,8 +177,21 @@ def stop_gateway(proc):
             proc.wait()
 
 
+def prepare_store(database, provision):
+    pin = InventoryPin()
+    if provision:
+        # Create exactly once, before starting any gateway or driver.
+        # Never silently recreate missing state on normal restarts.
+        with database.open("xb") as stream:
+            info = os.fstat(stream.fileno())
+            pin.identity = info.st_dev, info.st_ino
+    else:
+        pin.verify(database)
+    return pin
+
+
 @contextlib.contextmanager
-def gateway(binary, private, state, worker):
+def gateway(binary, private, state, worker, *, provision=False):
     with contextlib.ExitStack() as stack:
         tls = private / "tls"
         socket = private / "driver.sock"
@@ -200,9 +214,7 @@ def gateway(binary, private, state, worker):
         )
         subject = "openshell-pool-" + worker
         credentials = local_credentials(tls, subject)
-        # The driver may verify inventory during startup, before the public
-        # gateway is ready. Whichever checks first pins the shared identity.
-        store = InventoryPin()
+        store = prepare_store(database, provision)
         driver = start_driver(socket, database, pin=store)
         stack.callback(lambda: driver.stop(0).wait())
         proc = subprocess.Popen(
@@ -221,7 +233,7 @@ def gateway(binary, private, state, worker):
                 "--compute-driver-socket",
                 socket,
                 "--db-url",
-                f"sqlite:{database}?mode=rwc",
+                f"sqlite:{database}?mode=rw",
             ],
             env=env,
         )

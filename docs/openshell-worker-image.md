@@ -22,7 +22,7 @@ Use a trusted clean offline Debian 13 amd64 GCE root filesystem compatible with 
 desktop/image/openshell-worker/stage-image.sh /mnt/worker-candidate
 ```
 
-Inspect guest networking independently with the masked guest agents. The unit denies general IP access, permits metadata, the restricted Google APIs VIPs and the TEST pod range, and limits worker resources. The [Terraform firewall](../terraform/openshell-test/workers.tf) governs ports. Confirm the effective systemd sandbox, Secure Boot, absence of SSH and metadata script execution, and boot failure with no listener on an unqualified image.
+Inspect guest networking independently with the masked guest agents. The unit denies general IP access, permits only 127.0.0.1 for the internal channel plus metadata, the restricted Google APIs VIPs and the TEST pod range, and limits worker resources. The [Terraform firewall](../terraform/openshell-test/workers.tf) governs ports. Confirm the effective systemd sandbox, Secure Boot, absence of SSH and metadata script execution, and boot failure with no listener on an unqualified image.
 
 ## Prepare the state volume offline
 
@@ -39,7 +39,7 @@ The script pins the mount directory by file descriptor, checks the device link, 
 
 ## Bootstrap Secret Manager payload
 
-Provision a numbered version of `openshell-test-<worker>-bootstrap` outside Terraform. Use a JSON object with exactly the following string fields.
+Provision version 1 of a new `openshell-test-<worker>-bootstrap-g<generation>` Secret outside Terraform. Never stage another generation in the same Secret. Use a JSON object with exactly the following string fields.
 
 | Field | Required value |
 |---|---|

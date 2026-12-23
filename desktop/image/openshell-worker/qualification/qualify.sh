@@ -7,12 +7,15 @@ repo=$(cd "$src/../../../.." && pwd -P)
 work=$(mktemp -d /tmp/openshell-proof.XXXXXXXX)
 cd "$work"
 work=$PWD
-cleanup() {
+cleanup() (
+  # The parent records cancellation. Protect pg_ctl and removal against
+  # signals sent to the foreground process group during teardown.
+  trap '' TERM HUP INT
   if [[ -e db/postmaster.pid ]]; then
     pg_ctl -D "$work/db" -m fast -w stop >/dev/null || return 1
   fi
   rm -rf -- "$work"
-}
+)
 trap cleanup EXIT
 case "$(uname -sm)" in
   'Linux x86_64')
@@ -56,7 +59,9 @@ unset PGSERVICE PGHOSTADDR PGOPTIONS PGDATABASE PGUSER
 export PGHOST="$work/socket" PGPORT=54830
 initdb -D db -A trust --no-locale -E UTF8 >/dev/null
 pg_ctl -D db -o "-k $PGHOST -h '' -p $PGPORT" -l "$work/pg.log" -w start
-createdb openshell_pool_test
+createdb -h "$PGHOST" -p "$PGPORT" openshell_pool_test
+# Only this private fixture owns the maintenance database.
+psql -X -h "$PGHOST" -p "$PGPORT" -v ON_ERROR_STOP=1 -d postgres -c 'REVOKE CONNECT ON DATABASE postgres FROM PUBLIC'
 # Test the client behavior separately from the bootstrap's own error policy.
 # A failed statement must terminate the script before the lifecycle runs.
 bootstrap() {

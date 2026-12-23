@@ -16,6 +16,44 @@ from test_workspace_driver import SCHEMA
 
 
 class Filter(unittest.TestCase):
+    def test_store_requires_explicit_provision_and_pins_before_launch(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "gateway.db"
+        with self.assertRaises(ValueError):
+            runtime.prepare_store(database, False)
+        original = runtime.prepare_store(database, True)
+        with self.assertRaises(FileExistsError):
+            runtime.prepare_store(database, True)
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(SCHEMA)
+        pin = runtime.prepare_store(database, False)
+        self.assertEqual(pin.identity, original.identity)
+        database.rename(root / "old")
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(SCHEMA)
+        with self.assertRaises(ValueError):
+            pin.verify(database)
+        database.unlink()
+        with self.assertRaises(ValueError):
+            runtime.prepare_store(database, False)
+
+    def test_private_leaf_uses_issuer_lifetime(self):
+        tls = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        now = runtime.dt.datetime.now(runtime.dt.timezone.utc)
+        key = runtime.ec.generate_private_key(runtime.ec.SECP256R1())
+        name = runtime.x509.Name([runtime.x509.NameAttribute(runtime.NameOID.COMMON_NAME, "test")])
+        ca = (runtime.x509.CertificateBuilder().issuer_name(name).subject_name(name).public_key(key.public_key())
+              .serial_number(1).not_valid_before(now).not_valid_after(now + runtime.dt.timedelta(days=10))
+              .sign(key, runtime.hashes.SHA256()))
+        enc = runtime.serialization
+        (tls / "ca.crt").write_bytes(ca.public_bytes(enc.Encoding.PEM))
+        (tls / "ca.key").write_bytes(key.private_bytes(enc.Encoding.PEM, enc.PrivateFormat.PKCS8, enc.NoEncryption()))
+        with mock.patch.object(runtime.grpc, "ssl_channel_credentials") as credentials:
+            runtime.local_credentials(tls, "subject")
+        leaf = runtime.x509.load_pem_x509_certificate(credentials.call_args.args[2])
+        self.assertEqual(leaf.not_valid_after_utc, ca.not_valid_after_utc)
+
+
     def test_only_empty_workspaces(self):
         name = "ocw-123456789abcdef"
         labels = {"owner": name, "gateway": "shared-1", "epoch": "1", "placement": "a1"}
