@@ -245,6 +245,31 @@ func closingOverdueSample(sample adminapi.StalledOperationSample, op platformsta
 	return sample
 }
 
+// failedClosings reports the closings that ended as failed while their account
+// is not yet suspended or erased. Nothing retries those.
+func (d *deploymentReconciler) failedClosings(ctx context.Context) ([]adminapi.StalledOperationSample, error) {
+	var samples []adminapi.StalledOperationSample
+	for kind, unfinished := range map[string][]string{
+		"suspend-user": {"suspension_pending", "suspending"},
+		"erase-user":   {"suspension_pending", "suspending", "hibernating"},
+	} {
+		ops, err := d.store.Journal.ListOperationsByKind(ctx, kind, "failed", "rolled-back")
+		if err != nil {
+			return samples, err
+		}
+		for _, op := range ops {
+			job, err := d.store.Jobs.GetDeletion(ctx, textField(op.Input, "deletionId"))
+			if err != nil {
+				return samples, err
+			}
+			if job != nil && slices.Contains(unfinished, job.Status) {
+				samples = append(samples, adminapi.StalledOperationSample{OperationID: op.ID, Kind: op.Kind, Reason: "account-closing-failed", State: "overdue"})
+			}
+		}
+	}
+	return samples, nil
+}
+
 func queuedBehind(op platformstate.OperationRecord, active []platformstate.OperationRecord) []string {
 	keys := resources(op)
 	unstartedParked := parkedUnstartedSharedMove(op)
@@ -344,7 +369,11 @@ func (d *deploymentReconciler) observeStalls(ctx context.Context, metrics *admin
 		sample.QueuedOperations = len(queuedBehind(op, active))
 		samples = append(samples, sample)
 	}
-	metrics.RecordStalledOperations(samples)
+	failed, e := d.failedClosings(ctx)
+	if e != nil {
+		errs = append(errs, e)
+	}
+	metrics.RecordStalledOperations(append(samples, failed...))
 	return errors.Join(errs...)
 }
 

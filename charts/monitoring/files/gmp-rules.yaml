@@ -171,8 +171,8 @@ spec:
           labels:
             severity: critical
           annotations:
-            summary: "Account closing {{ $labels.operation_id }} ({{ $labels.kind }}) has not finished in over an hour"
-            description: "A suspend-user operation is over an hour old, so the owner's computer may still run and cost money, or an erase-user operation is over an hour past its deadline, so the owner's data still exists. The operation keeps retrying and never parks. Read its last error in the operations journal and check the owner's gateway, its computer and its retire-gateway operation."
+            summary: "Account closing {{ $labels.operation_id }} ({{ $labels.kind }}) failed or has not finished in time"
+            description: "A suspend-user operation is over an hour old, so the owner's computer may still run and cost money, or an erase-user operation is over an hour past its deadline, so the owner's data still exists. It keeps retrying and never parks. With the reason account-closing-failed on glm_operation_stalled, the operation ended as failed and nothing retries it. Read its last error in the operations journal and check the owner's gateway, its computer and its retire-gateway operation."
         - alert: GlmControllerReconcileStalled
           # Only the elected controller reconciles. A standby can report zero indefinitely.
           # Allow ten missed 30s sweeps and a further two minutes for leader handoff.

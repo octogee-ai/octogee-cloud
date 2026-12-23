@@ -315,3 +315,37 @@ func TestPostgresAccountClosingThatNeverEnds(t *testing.T) {
 		t.Fatal("an erasure an hour past its deadline must be reported")
 	}
 }
+
+func TestPostgresAccountClosingThatFailedIsReported(t *testing.T) {
+	db, cleanup := openWakeTestStore(t)
+	defer cleanup()
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().UnixMilli()
+	d := deploymentReconciler{store: db, now: func() time.Time { return time.UnixMilli(now) }}
+	metrics := adminapi.NewMetricsRegistry()
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "closing", CreatedAt: 1}))
+	plan, err := db.ScheduleCustomerDeletion(ctx, platformstate.DeletionRequest{UID: "closing", Actor: "fixture", Now: now, EraseNow: true})
+	check(err)
+	for _, step := range []struct {
+		name, operation, status, job string
+		reported                     bool
+	}{
+		{"suspension just failed", plan.SuspensionOperationID, "failed", "suspending", true},
+		{"suspension finished", plan.SuspensionOperationID, "succeeded", "hibernating", false},
+		{"erasure just failed", plan.ErasureOperationID, "failed", "hibernating", true},
+		{"failed erasure settled another way", plan.ErasureOperationID, "failed", "verified", false},
+	} {
+		check(db.Journal.PatchOperation(ctx, step.operation, map[string]any{"status": step.status, "completedAt": now}, nil))
+		check(db.Jobs.PatchDeletion(ctx, plan.DeletionID, map[string]any{"status": step.job}, nil))
+		check(d.observeStalls(ctx, metrics))
+		if got := strings.Contains(metrics.Render(), `glm_operation_stalled{operation_id="`+step.operation+`"`) && strings.Contains(metrics.Render(), `reason="account-closing-failed",state="overdue"} 1`); got != step.reported {
+			t.Fatalf("%s: reported %t", step.name, got)
+		}
+	}
+}
