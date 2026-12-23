@@ -166,7 +166,7 @@ func (e *storeErasure) stopped(ctx context.Context, scope string, targets []migr
 func (e *storeErasure) retiredWriter(ctx context.Context, id string, proof map[string]any) error {
 	d := e.d
 	invalid := errors.New("retired gateway writer is not fenced")
-	if id == "" || id != proof["gatewayId"] || number(proof["completedAt"]) <= 0 || number(proof["version"]) <= 0 || textField(proof, "operationId") == "" || proof["runtime"] != "cluster" && proof["runtime"] != "gce-vm" {
+	if id == "" || id != proof["gatewayId"] || number(proof["completedAt"]) <= 0 || number(proof["version"]) <= 0 || textField(proof, "operationId") == "" || proof["runtime"] != "cluster" && proof["runtime"] != "gce-vm" && proof["runtime"] != replacedVM {
 		return invalid
 	}
 	root, err := d.store.Gateways.GetRoot(ctx, id)
@@ -200,7 +200,7 @@ func (e *storeErasure) retiredWriter(ctx context.Context, id string, proof map[s
 			return invalid
 		}
 	}
-	if proof["runtime"] == "gce-vm" {
+	if proof["runtime"] != "cluster" {
 		if d.releaseEnvironment == "" || d.vm == nil {
 			return invalid
 		}

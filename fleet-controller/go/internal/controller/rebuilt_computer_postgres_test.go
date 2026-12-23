@@ -3,12 +3,14 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
@@ -24,7 +26,7 @@ type rebuiltFleet struct {
 	*closingVM
 	former []*rebuiltGuest
 	verify func(compute.VmDescription)
-	lost   string
+	after  func(string) error
 	gone   []string
 	erased []string
 }
@@ -98,9 +100,10 @@ func (v *rebuiltFleet) EraseDetachedOwnerHome(_ context.Context, home map[string
 	if !slices.Contains(v.erased, id) {
 		v.erased = append(v.erased, id)
 	}
-	if v.lost == id {
-		v.lost = ""
-		return errors.New("provider response lost")
+	if v.after != nil {
+		if err := v.after(id); err != nil {
+			return err
+		}
 	}
 	return check()
 }
@@ -161,6 +164,50 @@ func (f *rebuiltAccount) replaced(id, instance, disk string, rebuilt bool) *rebu
 	return guest
 }
 
+// agentStore gives the owner a store that every gateway of the owner can open.
+// The result tells whether the store remains.
+func (f *rebuiltAccount) agentStore() func() bool {
+	f.t.Helper()
+	gateways := []string{f.id}
+	for _, former := range f.fleet.former {
+		gateways = append(gateways, former.Metadata["gateway-id"])
+	}
+	ctx := context.Background()
+	db, err := pgx.Connect(ctx, f.d.env["OPENCLAW_AGENT_STORE_ADMIN_DSN"])
+	f.check(err)
+	schema, scope := fmt.Sprintf("agent_closing_%d", time.Now().UnixNano()), db.Config().Database
+	owner := storeRole("builder", scope+":"+f.uid)
+	roles := []string{owner}
+	f.t.Cleanup(func() {
+		_, _ = db.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+		_, _ = db.Exec(ctx, "REVOKE CREATE ON DATABASE "+pgx.Identifier{scope}.Sanitize()+" FROM "+owner)
+		for _, role := range roles {
+			_, _ = db.Exec(ctx, "DROP ROLE IF EXISTS "+role)
+		}
+		_ = db.Close(ctx)
+	})
+	f.check(pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		for _, id := range gateways {
+			s := gatewayStore{id: id, uid: f.uid, scope: scope, owner: "builder:" + f.uid}
+			roles = append(roles, s.login())
+			if err := s.issue(ctx, tx, "fixture", func() error { return nil }); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(ctx, "SET LOCAL ROLE "+owner+"; CREATE SCHEMA "+schema+"; SET LOCAL search_path="+schema+`;
+			CREATE TABLE schema_meta (meta_key text,role text,agent_id text);
+			INSERT INTO schema_meta VALUES ('primary','agent','octogee-`+f.slug+`-coach');
+			CREATE TABLE openclaw_schema_meta (store text,store_id text);
+			INSERT INTO openclaw_schema_meta VALUES ('agent','11111111-2222-3333-4444-555555555555')`)
+		return err
+	}))
+	return func() (remains bool) {
+		f.t.Helper()
+		f.check(db.QueryRow(ctx, "SELECT to_regnamespace($1) IS NOT NULL", schema).Scan(&remains))
+		return remains
+	}
+}
+
 func (f *rebuiltAccount) until(id string, limit time.Duration) (string, error) {
 	f.t.Helper()
 	ctx := f.t.Context()
@@ -216,7 +263,13 @@ func TestPostgresClosingAccountErasesEveryRebuiltComputer(t *testing.T) {
 			gone: []string{"122", "785480"}, erased: []string{"87", "1240"}},
 		"provider response lost after the last disk": {before: func(f *rebuiltAccount) {
 			f.replaced("gw-a-former", "122", "87", false)
-			f.fleet.lost = "1240"
+			f.fleet.after = func(id string) error {
+				if id != "1240" {
+					return nil
+				}
+				f.fleet.after = nil
+				return errors.New("provider response lost")
+			}
 		}, gone: []string{"122", "785480"}, erased: []string{"87", "1240"}},
 		"rebuilt from a computer without a stop time": {before: func(f *rebuiltAccount) { f.replaced("gw-a-former", "122", "87", false); f.stopTime(0) },
 			gone: []string{"122", "785480"}, erased: []string{"87", "1240"}},
@@ -234,14 +287,15 @@ func TestPostgresClosingAccountErasesEveryRebuiltComputer(t *testing.T) {
 			if tc.before != nil {
 				tc.before(f)
 			}
+			remains := f.agentStore()
 			f.suspended()
-			if _, err := f.until(f.plan.ErasureOperationID, time.Hour); len(f.fleet.gone) > 0 {
+			if _, err := f.until(f.plan.ErasureOperationID, time.Hour); len(f.fleet.gone) > 0 || !remains() {
 				t.Fatalf("erased %v before the deadline: %v", f.fleet.gone, err)
 			}
 			f.now = f.plan.EraseAfter
 			status, err := f.until(f.plan.ErasureOperationID, time.Hour)
-			if status != "succeeded" {
-				t.Errorf("erasure %s: %v", status, err)
+			if status != "succeeded" || remains() {
+				t.Errorf("erasure %s, agent store remains %v: %v", status, remains(), err)
 			}
 			for _, got := range []struct{ all, want []string }{{f.fleet.gone, tc.gone}, {f.fleet.erased, tc.erased}} {
 				own := len(got.want) - 1
@@ -250,6 +304,26 @@ func TestPostgresClosingAccountErasesEveryRebuiltComputer(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPostgresErasureKeepsTheStoreOfAGatewayThatHasAComputer(t *testing.T) {
+	f := newRebuiltAccount(t)
+	f.replaced("gw-a-former", "122", "87", false)
+	remains := f.agentStore()
+	f.suspended()
+	f.fleet.after = func(id string) error {
+		if id == "1240" {
+			f.unknown()
+			stray := f.fleet.former[len(f.fleet.former)-1]
+			stray.Labels["octogee-gateway-id"], stray.Labels["octogee-owner-uid"] = "gw-a-former", "other"
+		}
+		return nil
+	}
+	f.now = f.plan.EraseAfter
+	status, err := f.until(f.plan.ErasureOperationID, time.Hour)
+	if !slices.Contains(f.fleet.erased, "1240") || status == "succeeded" || !remains() {
+		t.Fatalf("erasure %s after disks %v, agent store remains %v: %v", status, f.fleet.erased, remains(), err)
 	}
 }
 
