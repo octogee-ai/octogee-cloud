@@ -170,6 +170,10 @@ and a `Retry-After` header. The refusal does not expire. The
 `FleetOperationStalled` alert reports a move that stopped making progress, and an
 operator settles it.
 
+An account that is suspended, being deleted or gone gets no new project, agent
+or agent token. Those requests answer HTTP 403 with the code `account_inactive`
+and no `Retry-After`, because repeating them cannot succeed.
+
 ## Services
 
 | Service | Directory | Runs as | What it does |
