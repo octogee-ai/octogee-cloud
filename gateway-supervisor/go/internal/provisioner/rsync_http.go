@@ -242,6 +242,10 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 		prev.close()
 	}
 	if finished {
+		if err := WriteMigratingInPin(filepath.Join(m.OpenClawDir, "customers"), p.slug, time.Now().UnixMilli()); err != nil {
+			busyImport(w)
+			return
+		}
 		writeJSON(w, 200, map[string]any{"migrationId": p.migration, "slug": p.slug, "imported": true, "finished": true})
 		return
 	}

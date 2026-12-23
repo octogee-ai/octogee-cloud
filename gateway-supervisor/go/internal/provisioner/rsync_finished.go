@@ -28,6 +28,22 @@ func (d *sharedDelivery) recordFinishedImport() error {
 	return writeReceipt(file, finishedImport{Custody: d.tx.Custody, Authority: d.tx.Authority})
 }
 
+func readFinishedImport(openClawDir, slug string) (finishedImport, bool) {
+	var done finishedImport
+	file, err := publicationFile(openClawDir, slug, finishedImportFile)
+	return done, err == nil && readReceipt(file, &done) == nil && done.Custody.Valid() && done.Authority != [32]byte{}
+}
+
+func finishedImports(openClawDir string, pinned []string) map[string]string {
+	out := map[string]string{}
+	for _, slug := range pinned {
+		if done, ok := readFinishedImport(openClawDir, slug); ok && HasMountedMarker(filepath.Join(openClawDir, "customers"), slug) {
+			out[slug] = done.Custody.MigrationID
+		}
+	}
+	return out
+}
+
 func (m *MigrationHTTPState) importFinished(ctx context.Context, p transferRequest) bool {
 	if p.mode != "final" || m.configuredSurgeRequest(p) || m.finalCandidate == nil || m.Lifecycle == nil || m.Lifecycle.Isolated || m.Runtime == nil || m.ReadImportPermit == nil {
 		return false
@@ -39,15 +55,15 @@ func (m *MigrationHTTPState) importFinished(ctx context.Context, p transferReque
 	if permit, err := m.ReadImportPermit(ctx, p.slug); err != nil || permit != "permitted" {
 		return false
 	}
-	file, err := publicationFile(m.OpenClawDir, p.slug, finishedImportFile)
+	done, ok := readFinishedImport(m.OpenClawDir, p.slug)
+	if !ok {
+		return false
+	}
+	slot, err := publicationFile(m.OpenClawDir, p.slug, "publishing")
 	if err != nil {
 		return false
 	}
-	var done finishedImport
-	if readReceipt(file, &done) != nil || !done.Custody.Valid() || done.Authority == [32]byte{} {
-		return false
-	}
-	if _, err := os.Lstat(filepath.Join(filepath.Dir(file), "publishing")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(slot); !errors.Is(err, os.ErrNotExist) {
 		return false
 	}
 	if _, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, p.slug); !errors.Is(err, os.ErrNotExist) {

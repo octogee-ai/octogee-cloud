@@ -15,7 +15,7 @@ var errImportPending = errors.New("Shared import pin lacks a completed handoff")
 // A successful restore leaves a long-lived eviction pin. During a serial
 // drain keep that pin in place, and prove it belongs to a previous owner on
 // this exact recipient. An active transfer never counts as a completed import.
-func (d *deploymentReconciler) checkCompletedImports(ctx context.Context, id, pod string, rows []platformstate.GatewayAssignment, pins []string, incoming, from string) error {
+func (d *deploymentReconciler) checkCompletedImports(ctx context.Context, id, pod string, rows []platformstate.GatewayAssignment, pins []string, finished map[string]string, incoming, from string) error {
 	return d.store.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "migration.confirm-completed-shared-imports"}, func(tx *platformstate.Store) error {
 		current, err := tx.Gateways.ListAssignments(ctx, id, 0)
 		if err != nil {
@@ -34,7 +34,7 @@ func (d *deploymentReconciler) checkCompletedImports(ctx context.Context, id, po
 				return errImportPending
 			}
 		}
-		return confirmImportPins(ctx, tx, id, pod, current, pins, from, incoming, nil)
+		return confirmImportPins(ctx, tx, id, pod, current, pins, finished, from, incoming, nil)
 	})
 }
 
@@ -140,18 +140,10 @@ func collectConcurrentPeers(ops []platformstate.OperationRecord, from, to, targe
 	return byUID, bySlug, byOpID, true
 }
 
-func finalImportAttempted(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, slug, from, to string) (bool, error) {
-	task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+op.ID, "final"))
-	if err != nil || task == nil {
-		return false, err
-	}
-	return task.MigrationID == "mig-"+op.ID && task.Slug == slug && task.SourceGatewayID == from && task.TargetGatewayID == to && task.Attempt > 0, nil
-}
-
 // For a Builder move or Shared-to-Shared departure there is no common drain
 // source for existing pins. Each peer must name its own completed operation,
 // including the exact original source and epoch.
-func confirmImportPins(ctx context.Context, tx *platformstate.Store, id, pod string, current []platformstate.GatewayAssignment, pins []string, from, incoming string, departure *migration.MoveState) error {
+func confirmImportPins(ctx context.Context, tx *platformstate.Store, id, pod string, current []platformstate.GatewayAssignment, pins []string, finished map[string]string, from, incoming string, departure *migration.MoveState) error {
 	ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"running", "pending"})
 	if err != nil {
 		return err
@@ -215,7 +207,6 @@ func confirmImportPins(ctx context.Context, tx *platformstate.Store, id, pod str
 	}
 	owners := map[string]bool{}
 	seenPins := map[string]bool{}
-	betweenAttempts := ""
 	for _, slug := range pins {
 		if slug == "" || seenPins[slug] {
 			return errImportPending
@@ -228,15 +219,8 @@ func confirmImportPins(ctx context.Context, tx *platformstate.Store, id, pod str
 					if peer.Input["durableRebuild"] != nil {
 						return errImportPending
 					}
-					if !activeLiveTaskBySlug[slug] {
-						attempted, err := finalImportAttempted(ctx, tx, peer, slug, from, id)
-						if err != nil {
-							return err
-						}
-						if !attempted || betweenAttempts != "" {
-							return errImportPending
-						}
-						betweenAttempts = slug
+					if imported := finished[slug]; imported != "" && imported != "mig-"+peer.ID || imported == "" && !activeLiveTaskBySlug[slug] {
+						return errImportPending
 					}
 					continue
 				}

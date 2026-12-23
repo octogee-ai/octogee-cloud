@@ -255,8 +255,14 @@ func testConcurrentSharedDrainAdmission(t *testing.T, d *deploymentReconciler, f
 	check(d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming))
 
 	check(db.MigrationTasks.Finish(ctx, liveTaskID, platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "att-1", LeaseOwner: leaseOwner}, 12, nil))
-	check(d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming))
+	if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {
+		t.Fatal("accepted a pin without a transfer or an import")
+	}
 	dstGate.customers = []string{completedSlug, peerSlug, livePeerSlug}
+	if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {
+		t.Fatal("accepted a mounted user whose move the target does not name")
+	}
+	dstGate.finished = map[string]string{livePeerSlug: "mig-" + livePeerOpID}
 	check(d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming))
 	dstGate.pins = []string{completedSlug, peerSlug}
 	if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {
@@ -270,11 +276,15 @@ func testConcurrentSharedDrainAdmission(t *testing.T, d *deploymentReconciler, f
 		"output":   rec{"sharedMoveVersion": "1"},
 	}))
 	dstGate.pins = []string{completedSlug, peerSlug, livePeerSlug, secondSlug}
-	for _, mounted := range [][]string{{completedSlug, peerSlug, livePeerSlug}, {completedSlug, peerSlug, livePeerSlug, secondSlug}} {
-		dstGate.customers = mounted
-		if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {
-			t.Fatal("accepted two users between transfer attempts")
-		}
+	dstGate.finished[secondSlug] = "mig-concurrent-second-move"
+	dstGate.customers = []string{completedSlug, peerSlug, livePeerSlug, secondSlug}
+	if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {
+		t.Fatal("accepted two mounted users without an assignment")
+	}
+	delete(dstGate.finished, secondSlug)
+	dstGate.customers = []string{completedSlug, peerSlug, livePeerSlug}
+	if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {
+		t.Fatal("accepted a second pin without a transfer or an import")
 	}
 	check(db.Journal.DeleteOperation(ctx, "concurrent-second-move"))
 	dstGate.customers = []string{completedSlug, peerSlug, livePeerSlug}
@@ -290,9 +300,26 @@ func testConcurrentSharedDrainAdmission(t *testing.T, d *deploymentReconciler, f
 		"input":    rec{"source": "continuous-placement-policy", "uid": livePeerUID, "userSlug": livePeerSlug, "fromGatewayId": from, "toGatewayId": to},
 		"output":   rec{"sharedMoveVersion": "1"},
 	}))
-	if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {
-		t.Fatal("accepted the mounted user of a failed move for a new move that transferred nothing")
+	rejectStale := func(state string) {
+		t.Helper()
+		if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {
+			t.Fatal("accepted the mounted user of a failed move for a new move:", state)
+		}
 	}
+	rejectStale("no transfer")
+	freshTaskID := "mig-" + freshOpID + "__final"
+	check(db.MigrationTasks.Claim(ctx, platformstate.MigrationTransferTask{
+		ID: freshTaskID, Kind: "rsync-import", MigrationID: "mig-" + freshOpID, Slug: livePeerSlug, Mode: "final",
+		SourceGatewayID: from, TargetGatewayID: to, Status: "running", Attempt: 1, AttemptID: "att-1", LeaseOwner: &leaseOwner, CreatedAt: 13, UpdatedAt: 13, StartedAt: 13,
+	}, "", true))
+	rejectStale("transfer running")
+	stale := dstGate.finished
+	dstGate.finished = nil
+	rejectStale("transfer running, import not named")
+	dstGate.finished = stale
+	unreached := "target unreachable"
+	check(db.MigrationTasks.Finish(ctx, freshTaskID, platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "att-1", LeaseOwner: leaseOwner}, 14, &unreached))
+	rejectStale("transfer failed before it reached the target")
 	check(db.Journal.DeleteOperation(ctx, freshOpID))
 	check(db.Journal.PatchOperation(ctx, livePeerOpID, rec{"status": "running"}, nil))
 	dstGate.customers = []string{completedSlug, peerSlug}

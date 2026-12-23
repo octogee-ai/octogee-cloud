@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -498,6 +499,26 @@ func TestSharedFinishPreservesMigratingInPinUntilCutover(t *testing.T) {
 			"transferAttemptId": fmt.Sprintf("attempt-%d", attempt), "transferAttempt": attempt,
 		}, status)
 	}
+	handler := NewHTTPHandler(ServerOptions{GatewayID: "dst", PublicKey: pub, OpenClawDir: dstRoot, LookupEnv: env, Lifecycle: l})
+	reported := func() any {
+		t.Helper()
+		raw := `{"requestId":"id","gatewayId":"dst"}`
+		req := httptest.NewRequest(http.MethodPost, "/fleet-state/dst", strings.NewReader(raw))
+		req.Header.Set(SignatureHeader, SignFleetHTTPRequest(key, FleetHTTPRequest{Method: req.Method, Path: req.URL.Path, JobID: "id", RawBody: raw}, time.Now().UnixMilli()))
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, req)
+		var state map[string]any
+		check(json.Unmarshal(out.Body.Bytes(), &state))
+		return state["finishedImports"].(map[string]any)["alice"]
+	}
+	if got := reported(); got != "mig-pin" {
+		t.Fatalf("mounted import does not name its move: %v", got)
+	}
+	ClearMountedMarker(l.CustomersDir, "alice")
+	if got := reported(); got != nil {
+		t.Fatalf("reported an import that is not mounted: %v", got)
+	}
+	check(WriteMountedMarker(l.CustomersDir, "alice"))
 	check(os.WriteFile(activationPath, activationReceipt, 0600))
 	retry("mig-pin", 1, http.StatusConflict)
 	check(os.Mkdir(slot, 0700))
@@ -514,12 +535,23 @@ func TestSharedFinishPreservesMigratingInPinUntilCutover(t *testing.T) {
 	retry("mig-pin", 3, http.StatusConflict)
 	started.Store(100)
 	pin := filepath.Join(l.CustomersDir, "alice", MigratingInPinFile)
-	pinned, err := os.Stat(pin)
-	check(err)
-	expiring := time.Now().Add(time.Minute - time.Duration(MigratingInPinTTLMs)*time.Millisecond)
-	check(os.Chtimes(pin, expiring, expiring))
+	expiresIn := func(left time.Duration) {
+		t.Helper()
+		at := time.Now().Add(left - time.Duration(MigratingInPinTTLMs)*time.Millisecond)
+		check(os.Chtimes(pin, at, at))
+	}
+	expiresIn(time.Minute)
 	retry("mig-pin", 3, http.StatusConflict)
-	check(os.Chtimes(pin, pinned.ModTime(), pinned.ModTime()))
+	expiresIn(10 * time.Minute)
+	check(os.Chmod(filepath.Dir(pin), 0500))
+	retry("mig-pin", 3, http.StatusConflict)
+	check(os.Chmod(filepath.Dir(pin), 0700))
+	if got := retry("mig-pin", 4, http.StatusOK); got["finished"] != true {
+		t.Fatalf("retry of a finished import was not recognised: %v", got)
+	}
+	if !IsMigratingInPinned(l.CustomersDir, "alice", MigratingInPinTTLMs, time.Now().Add(50*time.Minute).UnixMilli()) {
+		t.Fatal("a recognised import kept its old pin")
+	}
 	if len(rpc.patches) != 0 || len(rpc.detached) != 0 || !HasMountedMarker(l.CustomersDir, "alice") {
 		t.Fatal("retry of a finished import changed the mounted user")
 	}
@@ -535,10 +567,10 @@ func TestSharedFinishPreservesMigratingInPinUntilCutover(t *testing.T) {
 	if _, pending := accountVerifyPendingFingerprint(l.appliedFP["alice"]); pending {
 		t.Fatalf("expected pending account-verify suffix cleared after cutover, got %q", l.appliedFP["alice"])
 	}
-	retry("mig-pin", 4, http.StatusConflict)
+	retry("mig-pin", 5, http.StatusConflict)
 	receipt, err := publicationFile(dstRoot, "alice", finishedImportFile)
 	check(err)
-	if _, err := os.Lstat(receipt); !os.IsNotExist(err) {
+	if _, err := os.Lstat(receipt); !os.IsNotExist(err) || reported() != nil {
 		t.Fatalf("finished import record outlived the move: %v", err)
 	}
 }
