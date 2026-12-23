@@ -1,9 +1,12 @@
+//go:build darwin || linux
+
 // Package openshellproducer durably forwards confirmed TEST observations.
 // A trusted observer supplies all identity, sequence and timing evidence.
 // The journal never infers usage or manufactures transitions.
 package openshellproducer
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -15,7 +18,6 @@ import (
 	"os"
 	"regexp"
 	"slices"
-
 	"syscall"
 
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
@@ -66,7 +68,8 @@ type batchDigest struct {
 func (a acknowledgment) advance(c cursor) acknowledgment {
 	history := a.History
 	if len(history) == maxBatches-1 {
-		history = slices.Delete(history, 0, 1)
+		// Preparing an uncommitted checkpoint must not alter live history.
+		history = history[1:]
 	}
 	if a.Last > 0 {
 		history = append(history, batchDigest{a.First, a.Digest})
@@ -84,6 +87,7 @@ type Journal struct {
 	pending    []cursor
 	failed     bool
 	legacyTail bool
+	staged     bool
 	persist    func(string, []byte) error
 }
 
@@ -183,6 +187,16 @@ func (j *Journal) save(name string, body []byte) error {
 // 128-entry checkpoint and directory updates. Old journals can open
 // without it, but delivery needs room to record the acknowledgment.
 func (j *Journal) ensureReserve() error {
+	// Low-space delivery pins the staging file and tail through the POST.
+	// Once that sender has exited, its uncommitted file can be discarded.
+	if j.staged {
+		if len(j.delivery) != 0 {
+			return ErrFull
+		}
+		if err := j.dropStaged(); err != nil {
+			return err
+		}
+	}
 	st, err := j.root.Lstat(reserve)
 	if errors.Is(err, os.ErrNotExist) {
 		b := make([]byte, reserveSize)
@@ -219,6 +233,10 @@ func (j *Journal) writeAtomic(name string, body []byte) error {
 	}
 	if err != nil {
 		return err
+	}
+	if name == staging {
+		// This is a provisional checkpoint. Publish only after a 204.
+		return nil
 	}
 	if err = j.root.Rename(staging, name); err != nil {
 		return err
@@ -517,6 +535,55 @@ func (j *Journal) checkDeliveryLocked(ctx context.Context, s *Sender) error {
 	return nil
 }
 
+func (j *Journal) dropStaged() error {
+	if j.staged {
+		if j.root.Remove(staging) != nil {
+			return errStorage
+		}
+		j.staged = false
+	}
+	return nil
+}
+
+// Under the delivery gate, a staged checkpoint from an interrupted POST
+// is never authoritative. Recovery also discards it on reopen.
+func (j *Journal) prepareDelivery(c cursor) error {
+	if err := j.dropStaged(); err != nil {
+		return err
+	}
+	err := j.ensureReserve()
+	if !errors.Is(err, ErrFull) {
+		return err
+	}
+	// A legacy journal or an interrupted checkpoint retry may have room
+	// for the exact acknowledgment but not another full emergency reserve.
+	raw, _ := json.Marshal(j.ack.advance(c))
+	if err := j.save(staging, raw); err != nil {
+		if errors.Is(err, ErrFull) {
+			return fmt.Errorf("%w: free space for the next checkpoint", err)
+		}
+		return err
+	}
+	j.staged = true
+	return nil
+}
+
+func (j *Journal) commitDelivery(ack acknowledgment) error {
+	// Concurrent appends may have extended the tail during normal delivery.
+	raw, _ := json.Marshal(ack)
+	if !j.staged {
+		return j.save(checkpoint, raw)
+	}
+	// The provisional file was on disk while we waited for the collector.
+	// Never unlink evidence unless the exact acknowledgment is durable.
+	stored, err := j.load(staging)
+	if err != nil || !bytes.Equal(stored, raw) || j.root.Rename(staging, checkpoint) != nil || j.lock.Sync() != nil {
+		return errStorage
+	}
+	j.staged = false
+	return nil
+}
+
 func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, error) {
 	// Append has already verified the exact payload and retry history.
 	// A later in-flight POST cannot change a durable acknowledgment.
@@ -567,12 +634,11 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 		if err != nil {
 			return n, err
 		}
-		// A prior sync may have consumed the reserve. Check every head.
-		if err := j.ensureReserve(); err != nil {
+		if err := j.prepareDelivery(c); err != nil {
 			return n, err
 		}
-		// The delivery gate alone protects the head. Append may extend
-		// the tail and Close may release the directory to a new handle.
+		// The gate protects the head. Close can release the directory
+		// to another handle while we send.
 		locked = false
 		j.unlock()
 		if err = s.send(ctx, body); err != nil {
@@ -584,8 +650,7 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 			return n, errStorage
 		}
 		ack := j.ack.advance(c)
-		raw, _ := json.Marshal(ack)
-		if j.save(checkpoint, raw) != nil || j.root.Remove(c.file()) != nil || j.lock.Sync() != nil {
+		if j.commitDelivery(ack) != nil || j.root.Remove(c.file()) != nil || j.lock.Sync() != nil {
 			j.failLocked()
 			return n, errStorage
 		}

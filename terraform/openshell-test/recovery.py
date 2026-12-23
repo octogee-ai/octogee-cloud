@@ -24,7 +24,8 @@ def isolated(request, read):
         ranges = "sourceRanges" if direction == "INGRESS" else "destinationRanges"
         if (targets == [account] and int(rule["priority"]) == 1
                 and rule.get(ranges) == ["0.0.0.0/0"]
-                and (direction != "INGRESS" or rule.get("destinationRanges", ["0.0.0.0/0"]) == ["0.0.0.0/0"])
+                and all(rule.get(key, ["0.0.0.0/0"]) == ["0.0.0.0/0"]
+                        for key in ("sourceRanges", "destinationRanges"))
                 and rule["name"] == "openshell-test-worker-deny-" + direction.lower() + "-" + worker
                 and any(d["IPProtocol"] == "all" for d in rule.get("denied", []))):
             required.discard(direction)
@@ -39,8 +40,12 @@ def isolated(request, read):
     # A failed rotation may have left access to an earlier generation.
     base = prefix + "-bootstrap-g"
     secrets = {row["name"].split("/")[-1] for row in read("secrets", "list")}
-    return base + request["generation"] in secrets and all(
-        revoked(read("secrets", "get-iam-policy", name)) for name in secrets if name.startswith(base)
+    # List is eventually consistent. The append-only generation ledger
+    # is authoritative even if a recently granted secret is not listed.
+    required = {base + str(n) for n in json.loads(request["generations"])}
+    return bool(required) and all(
+        revoked(read("secrets", "get-iam-policy", name))
+        for name in sorted(required | {s for s in secrets if s.startswith(base)})
     )
 
 

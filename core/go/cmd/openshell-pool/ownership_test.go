@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"github.com/jackc/pgx/v5"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +10,12 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
+	service "github.com/octogee-ai/octogee-cloud/core/go/openshellservice"
+	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
 )
 
 func TestSharedVolumeCannotRemoveActiveSnapshots(t *testing.T) {
@@ -32,14 +37,36 @@ func TestSharedVolumeCannotRemoveActiveSnapshots(t *testing.T) {
 	}
 }
 
-func TestControllerOwnershipThroughDrain(t *testing.T) {
+func ownershipFixture(t *testing.T) (*pgxpool.Config, *pgx.Conn) {
+	t.Helper()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("requires isolated PostgreSQL")
 	}
-	opts, err := pgx.ParseConfig(dsn)
+	opts, err := pgxpool.ParseConfig(dsn)
 	requireOK(t, err)
-	delete(opts.RuntimeParams, "pool_max_conns")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	admin, err := pgx.ConnectConfig(ctx, opts.ConnConfig.Copy())
+	requireOK(t, err)
+	t.Cleanup(func() { _ = admin.Close(context.Background()) })
+	// Match the service package's exclusive disposable schema lease.
+	_, err = admin.Exec(ctx, "SELECT pg_advisory_lock(1629,1630)")
+	requireOK(t, err)
+	_, err = admin.Exec(ctx, "CREATE SCHEMA openshell_test")
+	requireOK(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := admin.Exec(ctx, "DROP SCHEMA openshell_test CASCADE"); err != nil {
+			t.Error(err)
+		}
+	})
+	return opts, admin
+}
+
+func TestControllerOwnershipThroughDrain(t *testing.T) {
+	opts, _ := ownershipFixture(t)
 	ctx := t.Context()
 	parent, stop := context.WithCancel(ctx)
 	defer stop()
@@ -67,19 +94,10 @@ func TestControllerOwnershipThroughDrain(t *testing.T) {
 }
 
 func TestOwnershipLossStopsController(t *testing.T) {
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("requires isolated PostgreSQL")
-	}
-	opts, err := pgx.ParseConfig(dsn)
-	requireOK(t, err)
-	delete(opts.RuntimeParams, "pool_max_conns")
+	opts, admin := ownershipFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	admin, err := pgx.ConnectConfig(ctx, opts.Copy())
-	requireOK(t, err)
-	defer admin.Close(context.Background())
-	opts.RuntimeParams["application_name"] = "ownership-" + time.Now().Format("150405.000000000")
+	opts.ConnConfig.RuntimeParams["application_name"] = "ownership-" + time.Now().Format("150405.000000000")
 	for _, drain := range []bool{false, true} {
 		parent, stop := context.WithCancel(ctx)
 		defer stop()
@@ -118,7 +136,7 @@ func TestOwnershipLossStopsController(t *testing.T) {
 			<-owner.Done()
 		}
 		var ok bool
-		requireOK(t, admin.QueryRow(ctx, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name=$1 AND datname=current_database() AND usename=current_user", opts.RuntimeParams["application_name"]).Scan(&ok))
+		requireOK(t, admin.QueryRow(ctx, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name=$1 AND datname=current_database() AND usename=current_user", opts.ConnConfig.RuntimeParams["application_name"]).Scan(&ok))
 		if !ok {
 			t.Fatal("session stayed alive")
 		}
@@ -148,4 +166,96 @@ func TestOwnershipLossStopsController(t *testing.T) {
 			t.Fatal("startup missed ownership loss")
 		}
 	}
+}
+
+func TestTakeoverBeforeHeartbeatFencesOldController(t *testing.T) {
+	opts, admin := ownershipFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	next := opts.Copy()
+	owner, release, err := ownControllerWithHeartbeat(ctx, ctx, opts, time.Hour)
+	requireOK(t, err)
+	defer release()
+	// Observe both the queue claim and the periodic sweep without sleeping
+	// through a polling interval.
+	type dispatchKey struct{}
+	rejected := make(chan struct{}, 2)
+	check := opts.PrepareConn
+	opts.PrepareConn = func(ctx context.Context, conn *pgx.Conn) (bool, error) {
+		ok, err := check(ctx, conn)
+		if ctx.Value(dispatchKey{}) != nil && errors.Is(err, errOwnershipLost) {
+			select {
+			case rejected <- struct{}{}:
+			default:
+			}
+		}
+		return ok, err
+	}
+	db, err := pgxpool.NewWithConfig(ctx, opts)
+	requireOK(t, err)
+	defer db.Close()
+	routes := map[string]worker.Config{"node": {Realm: "realm", Binary: "/bin/false", Gateway: "openshell", Endpoint: "https://worker.invalid:17670", ClientTLSDir: "/unused", AdminSubject: "admin", AdminRole: "admin", IdentityProvider: "mtls", SentinelName: "inventory-sentinel", SentinelID: "marker"}}
+	old, err := service.New(ctx, db, routes)
+	requireOK(t, err)
+	slot := pool.Resources{MilliCPU: 500, MemoryMiB: 1024, Tasks: 512, Slots: 1, DiskMiB: 512, Inodes: 5000}
+	for _, cmd := range []pool.Command{
+		{Op: "configure", Resources: slot},
+		{Op: "register", WorkerID: "node", Realm: "realm", Region: "test", Resources: slot},
+		{Op: "reserve", PlacementID: "p0", TenantID: "owner", BuilderID: "builder", AgentID: "agent", GatewayID: "shared-a", Epoch: 1, Region: "test", Resources: slot},
+	} {
+		_, err := old.Command(ctx, cmd)
+		requireOK(t, err)
+	}
+	// Hold an in-flight operation while only the ownership session dies.
+	tx, err := db.Begin(ctx)
+	requireOK(t, err)
+	defer tx.Rollback(context.Background())
+	var killed, free bool
+	requireOK(t, admin.QueryRow(ctx, "SELECT pg_terminate_backend(pid,3000) FROM openshell_test.controller_owner").Scan(&killed))
+	requireOK(t, admin.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(1627,3)").Scan(&free))
+	if !killed || free {
+		t.Fatal("operation did not retain ownership through commit")
+	}
+	if err := db.Ping(ctx); !errors.Is(err, errOwnershipLost) {
+		t.Fatal("ready without live owner", err)
+	}
+	requireOK(t, tx.Commit(ctx))
+	_, releaseNext, err := ownController(ctx, ctx, next)
+	requireOK(t, err)
+	defer releaseNext()
+	replacement, err := pgxpool.NewWithConfig(ctx, next)
+	requireOK(t, err)
+	defer replacement.Close()
+	requireOK(t, replacement.Ping(ctx))
+	if owner.Err() != nil {
+		t.Fatal("heartbeat already observed loss")
+	}
+	if _, err := old.Command(owner, pool.Command{Op: "drain", WorkerID: "node", Realm: "realm"}); !errors.Is(err, errOwnershipLost) {
+		t.Fatal("stale command", err)
+	}
+	if err := old.Reconcile(owner, "p0"); !errors.Is(err, errOwnershipLost) {
+		t.Fatal("stale provider admission", err)
+	}
+	if _, err := old.Inspect(owner, "p0"); !errors.Is(err, errOwnershipLost) {
+		t.Fatal("stale read", err)
+	}
+	dispatch, halt := context.WithCancel(context.WithValue(owner, dispatchKey{}, true))
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); old.RunOwned(dispatch, ownership(owner)) }()
+	defer func() { halt(); <-stopped }()
+	for range 2 {
+		select {
+		case <-rejected:
+		case <-ctx.Done():
+			t.Fatal("stale dispatcher was not fenced")
+		}
+	}
+	var untouched bool
+	requireOK(t, replacement.QueryRow(ctx, `SELECT body->>'phase'='reserved' AND retry_after='-infinity'
+ AND NOT EXISTS(SELECT FROM openshell_test.provider_writes)
+ FROM openshell_test.placements WHERE id='p0'`).Scan(&untouched))
+	if !untouched {
+		t.Fatal("stale dispatcher changed placement")
+	}
+
 }

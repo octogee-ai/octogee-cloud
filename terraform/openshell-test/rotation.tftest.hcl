@@ -279,6 +279,10 @@ run "reserve_before_discard" {
 
 run "retired_missing_beside_live" {
   override_data {
+    target = data.google_service_account.retired["beta"]
+    values = { disabled = true, display_name = "Retired OpenShell worker beta" }
+  }
+  override_data {
     target = data.google_compute_disk.absent["beta"]
     values = { disk_id = "654322", users = [] }
   }
@@ -316,5 +320,20 @@ run "reject_provisioned_discard" {
 
 override_data {
   target = data.google_compute_instance.before_activation["beta"]
+  values = { instance_id = "456789012346", metadata = { octogee-offline = "456789012346:654323", octogee-state-disk-id = "654323" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+}
+
+override_data {
+  target = data.google_compute_disk.handoff["beta"]
+  values = { disk_id = "654323", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-beta"] }
+}
+
+override_data {
+  target = data.google_compute_disk.started["beta"]
+  values = { disk_id = "654323", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-beta"] }
+}
+
+override_data {
+  target = data.google_compute_instance.handoff["beta"]
   values = { instance_id = "456789012346", metadata = { octogee-offline = "456789012346:654323", octogee-state-disk-id = "654323" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
 }

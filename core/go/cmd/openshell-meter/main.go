@@ -1,3 +1,5 @@
+//go:build darwin || linux
+
 // Command openshell-meter journals a trusted batch and drains acknowledged
 // TEST observations. Empty stdin retries an interrupted delivery.
 package main

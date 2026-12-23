@@ -75,6 +75,57 @@ mock_provider "google" {
     target = data.google_compute_disk.boot_attached["alpha"]
     values = { disk_id = "9888", source_image_id = "2234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
   }
+  override_resource {
+    target = google_compute_instance.worker["alpha"]
+    values = { instance_id = "456789012346" }
+  }
+  override_data {
+    target = data.google_compute_instance.handoff["alpha"]
+    values = { current_status = "TERMINATED", instance_id = "456789012346", metadata = { octogee-maintenance = "true", octogee-offline = "456789012346:654321", octogee-state-disk-id = "654321" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+  }
+  override_data {
+    target = data.google_compute_instance.before_activation["alpha"]
+    values = { current_status = "TERMINATED", instance_id = "456789012346", metadata = { octogee-maintenance = "true", octogee-offline = "456789012346:654321", octogee-state-disk-id = "654321" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+  }
+}
+
+mock_provider "google" {
+  alias  = "rollback"
+  source = "./fixtures"
+  override_data {
+    target = data.google_compute_instance.stopping["alpha"]
+    values = {
+      instance_id         = "456789012347"
+      current_status      = "TERMINATED"
+      deletion_protection = false
+      metadata = {
+        octogee-maintenance       = "true"
+        octogee-route             = "withdrawn"
+        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
+        octogee-worker-id         = "alpha"
+        octogee-worker-realm      = "test-alpha"
+        octogee-boot-image-id     = "1234567890123456789"
+      }
+      boot_disk     = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-boot" }]
+      attached_disk = []
+    }
+  }
+  override_data {
+    target = data.google_compute_disk.boot_attached["alpha"]
+    values = { disk_id = "654320", source_image_id = "1234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
+  }
+  override_resource {
+    target = google_compute_instance.worker["alpha"]
+    values = { instance_id = "456789012347" }
+  }
+  override_data {
+    target = data.google_compute_instance.handoff["alpha"]
+    values = { current_status = "TERMINATED", instance_id = "456789012347", metadata = { octogee-maintenance = "true", octogee-offline = "456789012347:654321", octogee-state-disk-id = "654321" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+  }
+  override_data {
+    target = data.google_compute_instance.before_activation["alpha"]
+    values = { current_status = "TERMINATED", instance_id = "456789012347", metadata = { octogee-maintenance = "true", octogee-offline = "456789012347:654321", octogee-state-disk-id = "654321" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+  }
 }
 
 mock_provider "google" {
@@ -154,7 +205,8 @@ run "rotate_bootstrap_grant" {
   variables {
     workers = {
       alpha = merge(var.workers.alpha, {
-        bootstrap_version = 8
+        previous_bootstrap_versions = [7]
+        bootstrap_version           = 8
       })
     }
   }
@@ -266,11 +318,38 @@ run "retry_recovery_without_grants" {
   }
 }
 
+run "reject_stale_proof_v2" {
+  override_data {
+    target = data.google_compute_instance.stopping["alpha"]
+    values = {
+      instance_id    = "456789012346"
+      current_status = "TERMINATED", deletion_protection = false
+      metadata       = { octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-route = "withdrawn", octogee-maintenance = "true", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1", octogee-boot-image-id = "2234567890123456789" }
+      boot_disk      = [{ source = "projects/example-test/zones/us-central1-a/disks/os-generation-alpha-v2" }]
+    }
+  }
+  providers = { external = external, google = google.v2 }
+  command   = plan
+  variables {
+    workers = {
+      alpha = merge(var.workers.alpha, {
+        boot_generation  = "v2"
+        additional_boots = { v2 = var.candidate }
+      })
+    }
+  }
+  override_data {
+    target = data.google_compute_instance.before_activation["alpha"]
+    values = { current_status = "TERMINATED", instance_id = "456789012346", metadata = { octogee-maintenance = "true", octogee-offline = "456789012345:654321", octogee-state-disk-id = "654321" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+  }
+  expect_failures = [data.google_compute_instance.before_activation["alpha"]]
+}
+
 run "activate_recovered_v2" {
   override_data {
     target = data.google_compute_instance.stopping["alpha"]
     values = {
-      instance_id    = "456789012345"
+      instance_id    = "456789012346"
       current_status = "TERMINATED", deletion_protection = false
       metadata       = { octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-route = "withdrawn", octogee-maintenance = "true", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1", octogee-boot-image-id = "2234567890123456789" }
       boot_disk      = [{ source = "projects/example-test/zones/us-central1-a/disks/os-generation-alpha-v2" }]
@@ -298,13 +377,17 @@ run "activate_recovered_v2" {
 }
 
 run "drain_for_rollback" {
+  override_data {
+    target = data.google_compute_instance.isolated["alpha"]
+    values = { current_status = "TERMINATED", instance_id = "456789012346", attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+  }
   providers = { external = external, google = google.v2 }
   command   = apply
-  variables { workers = { alpha = merge(var.workers.alpha, var.drain, { additional_boots = { v2 = var.candidate } }, { boot_generation = "v2" }) } }
+  variables { workers = { alpha = merge(var.workers.alpha, var.drain, { drained_instance_id = "456789012346" }, { additional_boots = { v2 = var.candidate } }, { boot_generation = "v2" }) } }
   override_data {
     target = data.google_compute_instance.stopping["alpha"]
     values = {
-      instance_id    = "456789012345"
+      instance_id    = "456789012346"
       current_status = "RUNNING"
       metadata = {
         octogee-route             = "withdrawn"
@@ -325,11 +408,11 @@ run "drain_for_rollback" {
 
 run "detach_before_rollback_boot" {
   command = apply
-  variables { workers = { alpha = merge(var.workers.alpha, var.drain, { additional_boots = { v2 = var.candidate } }, { boot_generation = "v2" }, { detach_state = true }) } }
+  variables { workers = { alpha = merge(var.workers.alpha, var.drain, { drained_instance_id = "456789012346" }, { additional_boots = { v2 = var.candidate } }, { boot_generation = "v2" }, { detach_state = true }) } }
   override_data {
     target = data.google_compute_instance.stopping["alpha"]
     values = {
-      instance_id   = "456789012345", current_status = "TERMINATED", deletion_protection = false
+      instance_id   = "456789012346", current_status = "TERMINATED", deletion_protection = false
       metadata      = { octogee-maintenance = "true", octogee-route = "withdrawn", octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-boot-image-id = "2234567890123456789", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" }
       boot_disk     = [{ source = "projects/example-test/zones/us-central1-a/disks/os-generation-alpha-v2" }]
       attached_disk = []
@@ -348,12 +431,31 @@ run "quarantine_rollback" {
 }
 
 run "recover_rollback" {
-  command = apply
+  providers = { external = external, google = google.rollback }
+  command   = apply
   variables { workers = { alpha = merge(var.workers.alpha, var.recovery) } }
 }
 
+run "reject_stale_proof_original" {
+  providers = { external = external, google = google.rollback }
+  command   = plan
+  variables {
+    workers = {
+      alpha = merge(var.workers.alpha, {
+        additional_boots = { v2 = var.candidate }
+      })
+    }
+  }
+  override_data {
+    target = data.google_compute_instance.before_activation["alpha"]
+    values = { current_status = "TERMINATED", instance_id = "456789012347", metadata = { octogee-maintenance = "true", octogee-offline = "456789012346:654321", octogee-state-disk-id = "654321" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+  }
+  expect_failures = [data.google_compute_instance.before_activation["alpha"]]
+}
+
 run "activate_recovered_original" {
-  command = apply
+  providers = { external = external, google = google.rollback }
+  command   = apply
   variables {
     workers = {
       alpha = merge(var.workers.alpha, {
@@ -373,9 +475,13 @@ run "activate_recovered_original" {
 }
 
 run "stop_before_retirement" {
-  command = apply
-  variables { workers = { alpha = merge(var.workers.alpha, var.drain, { additional_boots = { v2 = var.candidate } }) } }
-  providers = { external = external, google = google.running }
+  override_data {
+    target = data.google_compute_instance.isolated["alpha"]
+    values = { current_status = "TERMINATED", instance_id = "456789012347", attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+  }
+  providers = { external = external, google = google.rollback }
+  command   = apply
+  variables { workers = { alpha = merge(var.workers.alpha, var.drain, { drained_instance_id = "456789012347" }, { additional_boots = { v2 = var.candidate } }) } }
   assert {
     condition     = (length(data.google_compute_disk.attached) == 1 && data.google_compute_instance.isolated["alpha"].current_status == "TERMINATED" && !google_compute_instance.worker["alpha"].deletion_protection && google_compute_instance.worker["alpha"].desired_status == "TERMINATED" && output.worker_state_disks.alpha.disk_id == "654321" && length(output.helm_values.workers) == 0)
     error_message = "Preserve initialized storage and keep routes withdrawn during changes."
@@ -383,8 +489,9 @@ run "stop_before_retirement" {
 }
 
 run "detach_before_retire_keep_disks" {
-  command = apply
-  variables { workers = { alpha = merge(var.workers.alpha, var.drain, { additional_boots = { v2 = var.candidate } }, { detach_state = true }) } }
+  providers = { external = external, google = google.rollback }
+  command   = apply
+  variables { workers = { alpha = merge(var.workers.alpha, var.drain, { drained_instance_id = "456789012347" }, { additional_boots = { v2 = var.candidate } }, { detach_state = true }) } }
 
   assert {
     condition     = length(data.google_compute_disk.attached) == 0 && google_compute_instance.worker["alpha"].desired_status == "TERMINATED"
@@ -393,7 +500,8 @@ run "detach_before_retire_keep_disks" {
 }
 
 run "retire_keep_disks" {
-  command = apply
+  providers = { external = external, google = google.rollback }
+  command   = apply
   variables {
     workers = {
       alpha = merge(var.workers.alpha, {
@@ -410,7 +518,8 @@ run "retire_keep_disks" {
 }
 
 run "retain_additional_after_source_removal" {
-  command = apply
+  providers = { external = external, google = google.rollback }
+  command   = apply
   variables {
     workers = {
       alpha = merge(var.workers.alpha, {
@@ -431,7 +540,8 @@ run "retain_additional_after_source_removal" {
 }
 
 run "reject_replaced_retained_additional" {
-  command = plan
+  providers = { external = external, google = google.rollback }
+  command   = plan
   variables {
     workers = {
       alpha = merge(var.workers.alpha, {
@@ -623,4 +733,59 @@ run "reject_partial_quarantine" {
     values = { result = { isolated = "false" } }
   }
   expect_failures = [data.external.revocations["alpha"]]
+}
+
+run "reject_detached_skip_retirement" {
+  command   = plan
+  state_key = "new"
+  variables { workers = { alpha = merge(var.workers.alpha, { retired = true, retired_removed = true }) } }
+  override_data {
+    target = data.google_compute_disk.absent["alpha"]
+    values = { users = [], disk_id = "654320" }
+  }
+  override_data {
+    target = data.google_service_account.retired["alpha"]
+    values = { disabled = true, display_name = "OpenShell TEST worker alpha" }
+  }
+  expect_failures = [data.google_service_account.retired["alpha"]]
+}
+
+run "reject_disk_changed_at_handoff" {
+  command   = apply
+  state_key = "handoff"
+  override_data {
+    target = data.google_compute_disk.handoff["alpha"]
+    values = { disk_id = "654999", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
+  }
+  expect_failures = [data.google_compute_disk.handoff["alpha"]]
+}
+
+run "reject_disk_changed_at_started" {
+  command   = apply
+  state_key = "started"
+  override_data {
+    target = data.google_compute_disk.started["alpha"]
+    values = { disk_id = "654999", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
+  }
+  expect_failures = [data.google_compute_disk.started["alpha"]]
+}
+
+run "reject_restart_during_handoff" {
+  command   = apply
+  state_key = "restart"
+  override_data {
+    target = data.google_compute_instance.handoff["alpha"]
+    values = { current_status = "RUNNING", instance_id = "456789012345", metadata = { octogee-maintenance = "true", octogee-offline = "456789012345:654321", octogee-state-disk-id = "654321" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+  }
+  expect_failures = [data.google_compute_instance.handoff["alpha"]]
+}
+
+run "reject_remap_during_handoff" {
+  command   = apply
+  state_key = "remap"
+  override_data {
+    target = data.google_compute_instance.handoff["alpha"]
+    values = { current_status = "TERMINATED", instance_id = "456789012345", metadata = { octogee-maintenance = "true", octogee-offline = "456789012345:654321", octogee-state-disk-id = "654321" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_ONLY" }] }
+  }
+  expect_failures = [data.google_compute_instance.handoff["alpha"]]
 }

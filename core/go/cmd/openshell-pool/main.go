@@ -180,16 +180,12 @@ func runController(ctx context.Context, path, tmp string) error {
 	if err != nil || !roots.AppendCertsFromPEM(pem) {
 		return errors.New("invalid client CA")
 	}
-	cert, err := tls.LoadX509KeyPair(cfg.ServerCert, cfg.ServerKey)
+	cert, err := cfg.loadServingTLS(os.Open)
 	if err != nil {
-		return errors.New("invalid server key pair")
+		return err
 	}
 	if cfg.Listen == podListen {
 		cfg.clientRoots = pem
-		cfg.serverRoots, err = os.ReadFile(cfg.ServerCA)
-		if err != nil {
-			return errors.New("missing serving trust roots")
-		}
 		if err := cfg.validatePodTLS(cert, time.Now()); err != nil {
 			return err
 		}
@@ -236,7 +232,7 @@ func runController(ctx context.Context, path, tmp string) error {
 	defer stopInit()
 	if cfg.Listen == podListen {
 		var release func()
-		ctx, release, err = ownController(initCtx, ctx, opts.ConnConfig)
+		ctx, release, err = ownController(initCtx, ctx, opts)
 		if err != nil {
 			return err
 		}

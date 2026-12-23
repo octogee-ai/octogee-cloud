@@ -1,3 +1,5 @@
+//go:build darwin || linux
+
 package openshellproducer
 
 import (
@@ -979,5 +981,81 @@ func TestFailedSendDoesNotWaitForAppend(t *testing.T) {
 	release()
 	if err := <-saved; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCheckpointFitsWithoutFullReserve(t *testing.T) {
+	for _, cause := range []error{syscall.ENOSPC, syscall.EDQUOT} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			dir := privateDir(t)
+			open := func() *Journal {
+				j, err := Open(dir, "node", "boot")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if !j.failed {
+						j.Close()
+					}
+				})
+				return j
+			}
+			j := open()
+			for i := int64(1); i <= 2; i++ {
+				if err := j.Append([]usage.Event{observation(i)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// An interrupted checkpoint retry consumed the emergency reserve.
+			if err := j.root.Remove(reserve); err != nil {
+				t.Fatal(err)
+			}
+			first := j
+			var posts atomic.Int32
+			sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
+				if posts.Add(1) == 1 {
+					if err := first.Append([]usage.Event{observation(3)}); !errors.Is(err, ErrFull) {
+						t.Error("active checkpoint overwritten", err)
+					}
+					w.WriteHeader(503)
+					return
+				}
+				w.WriteHeader(204)
+			})
+			constrain := func(j *Journal, limit int) {
+				j.persist = func(name string, body []byte) error {
+					if len(body) > limit {
+						if err := j.root.WriteFile(staging, []byte("partial"), 0600); err != nil {
+							return err
+						}
+						return cause
+					}
+					return j.writeAtomic(name, body)
+				}
+			}
+			constrain(j, 0)
+			if n, err := j.Flush(t.Context(), sender); !errors.Is(err, ErrFull) || n != 0 || posts.Load() != 0 || j.failed {
+				t.Fatal("full device", n, err, posts.Load())
+			}
+			constrain(j, 4096)
+			if n, err := j.Flush(t.Context(), sender); err == nil || n != 0 || posts.Load() != 1 || j.ack.Last != 0 {
+				t.Fatal("interrupted delivery", n, err, posts.Load())
+			}
+			if err := j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			j = open()
+			constrain(j, 4096)
+			if n, err := j.Flush(t.Context(), sender); err != nil || n != 2 || posts.Load() != 3 {
+				t.Fatal("reopened drain", n, err, posts.Load())
+			}
+			if err := j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			j = open()
+			if n, err := j.Flush(t.Context(), sender); err != nil || n != 0 || posts.Load() != 3 || j.ack.Last != 2 {
+				t.Fatal("duplicate delivery", n, err, posts.Load())
+			}
+		})
 	}
 }

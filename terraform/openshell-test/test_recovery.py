@@ -9,16 +9,18 @@ isolated = runpy.run_path(str(Path(__file__).with_name("recovery.py")))["isolate
 
 class Recovery(unittest.TestCase):
     def test_each_revocation_is_required(self):
-        query = dict(worker="alpha", project="example-test", generation="7", zone="us-central1-a")
+        query = dict(worker="alpha", project="example-test", generations="[7,8]", zone="us-central1-a")
         email = "os-test-alpha@example-test.iam.gserviceaccount.com"
         common = dict(network="/projects/example-test/global/networks/default", targetServiceAccounts=[email])
         deny = [dict(common, direction=d, priority=1, denied=[{"IPProtocol": "all"}],
                      name="openshell-test-worker-deny-" + d.lower() + "-alpha",
                      **{key: ["0.0.0.0/0"]}) for d, key in (("INGRESS", "sourceRanges"), ("EGRESS", "destinationRanges"))]
-        for stale in ("none","equal","higher","partial", "ingress", "egress", "allow", "disk", "g6", "g7"):
+        for stale in ("none","equal","higher","partial", "outbound", "g8", "ingress", "egress", "allow", "disk", "g6", "g7"):
             def read(*args):
                 if args[1] == "firewall-rules":
                     rules = [r for r in deny if r["direction"].lower() != stale]
+                    if stale == "outbound":
+                        rules[1] = rules[1] | {"sourceRanges": ["192.0.2.0/24"]}
                     if stale == "partial":
                         rules[0] = rules[0] | {"destinationRanges": ["192.0.2.0/24"]}
                     if stale in ("equal","higher"):
