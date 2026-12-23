@@ -113,6 +113,21 @@ class Filter(unittest.TestCase):
             self.assertNotEqual(pin.identity, (db.stat().st_dev, db.stat().st_ino))
         self.assertTrue(db.exists())
 
+    def test_database_replaced_at_rollback_claim(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "gateway.db"
+        pin = runtime.prepare_store(database, True)
+        ops = runtime.rollback_ops["discard"].__globals__
+        move = ops["move"]
+        def replace(base, name, dest, target):
+            if name == database.name:
+                database.rename(root / "original")
+                database.write_bytes(b"initialized")
+            move(base, name, dest, target)
+        with mock.patch.dict(ops, move=replace):
+            runtime.rollback_store(database,pin.identity)
+        self.assertEqual(database.read_bytes(), b"initialized")
+
     def test_rollback_preserves_replacement_and_started_database(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         database = root / "gateway.db"

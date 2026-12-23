@@ -248,6 +248,10 @@ def undo_created(root, name, created, remove):
     # Never follow or delete a substituted entry. rmdir refuses nonempty
     # data, preserving it for inspection even if another writer appeared.
     names = os.listdir(root)
+    # A crash can leave either the public pending intent or its claimed
+    # copy in COMMIT. Preserve the corresponding data in both cases.
+    if COMMIT in names:
+        return
     if name == PENDING and "data" in names:
         # Failed directory rollback must leave the binding for recovery.
         return

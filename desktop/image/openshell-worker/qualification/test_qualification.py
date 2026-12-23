@@ -240,6 +240,12 @@ exec(sys.argv[-1])
     def test_cancel_before_supervisor_acknowledges(self):
         self.check_shell_termination("handoff")
 
+    def test_fixture_supervisor_loss(self):
+        self.check_shell_termination("supervisor")
+
+    def test_shutdown_completes_between_attempts(self):
+        self.check_shell_termination("stopped")
+
     def test_fixture_deadline_requires_no_signal(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="openshell-proof.")))
         (root / "db").mkdir()
@@ -297,9 +303,16 @@ case "$*" in
       while [ ! -e "$SIGNALS/unblock" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
       touch reaped
     fi
+    echo "$PPID" > "$SIGNALS/supervisor"
     touch db/postmaster.pid
     ;;
+  *status*) test -e db/postmaster.pid || exit 3 ;;
   *stop*)
+    if [ "$STAGE" = stopped ]; then
+      rm -f db/postmaster.pid
+      touch "$SIGNALS/stopped"
+      exit 1
+    fi
     if [ "$STAGE" = cleanup ]; then
       echo "$PWD" > "$SIGNALS/ready"
       n=0
@@ -335,6 +348,14 @@ case "$*" in
     if [ "$STAGE" = bootstrap ]; then touch "$SIGNALS/unexpected"; exit 1; fi
     if [ "$STAGE" = cleanup ]; then touch reaped; exit 0; fi
     echo $$ > "$SIGNALS/pid"
+    if [ "$STAGE" = supervisor ]; then
+      echo "$PWD" > "$SIGNALS/ready"
+      n=0
+      while [ ! -e "$SIGNALS/unblock" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
+      test -d db && touch "$SIGNALS/retained"
+      exit 1
+    fi
+    if [ "$STAGE" = stopped ]; then echo "$PWD" > "$SIGNALS/ready"; exit 0; fi
     case "$STAGE" in
       orphan|stubborn|group)
         trap '' TERM
@@ -366,6 +387,26 @@ esac
             time.sleep(0.02)
         work = Path(ready.read_text().strip())
         self.assertTrue(work.is_absolute())
+        if stage == "supervisor":
+            os.kill(int((root / "supervisor").read_text()), signal.SIGKILL)
+            end = time.monotonic() + 3
+            try:
+                while not (root / "stopped").exists():
+                    self.assertIsNone(shell.poll())
+                    self.assertLess(time.monotonic(), end)
+                    time.sleep(0.02)
+                self.assertTrue(work.exists())
+            finally:
+                (root / "unblock").touch()
+            self.assertNotEqual(shell.wait(timeout=6), 0)
+            self.assertTrue((root / "retained").exists())
+            self.assertFalse(work.exists())
+            return
+        if stage == "stopped":
+            self.assertEqual(shell.wait(timeout=6), 0)
+            self.assertTrue((root / "stopped").exists())
+            self.assertFalse(work.exists())
+            return
         if stage == "handoff":
             shell.terminate()
             self.assertEqual(shell.wait(timeout=5), 143)

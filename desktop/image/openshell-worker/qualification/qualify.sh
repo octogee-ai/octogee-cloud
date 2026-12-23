@@ -63,7 +63,16 @@ trap 'forward 129' HUP
 if (( interrupted )); then exit "$interrupted"; fi
 # Keep the shell responsible through interpreter startup. Only inspect the
 # acknowledgment after wait, once the supervisor cannot start a database.
-trap 'if [[ ! -e "$work/supervised" && -d "$work" ]]; then rm -rf -- "$work"; fi' EXIT
+# shellcheck disable=SC2329 # EXIT trap after handoff
+recover() {
+  trap '' TERM INT HUP
+  if [[ -e "$work/supervised" ]]; then
+    python3 -I "$src/lifetime.py" --recover "$work"
+  elif [[ -d "$work" ]]; then
+    rm -rf -- "$work"
+  fi
+}
+trap recover EXIT
 python3 -I "$src/lifetime.py" --fixture "$$" "$work" "$repo" "$src" &
 proof=$!
 if (( interrupted )); then forward "$interrupted"; fi

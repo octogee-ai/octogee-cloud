@@ -421,6 +421,27 @@ class Worker(unittest.TestCase):
             self.initialize(path)
         self.assertEqual((path / worker.PENDING).read_text(), "keep")
 
+    def test_commit_interruption_boundaries(self):
+        for point in ("mkdir","move","restore"):
+            with self.subTest(point=point):
+                path, _ = self.volume()
+                move = worker.rollback_ops["move"]
+                mkdir = os.mkdir
+                def interrupted(name, *args, **kwargs):
+                    mkdir(name, *args, **kwargs)
+                    if name == worker.COMMIT and point == "mkdir":
+                        raise KeyboardInterrupt
+                def transfer(base, name, dest, target):
+                    if point == "restore" and name == "intent":
+                        raise OSError("rename failed")
+                    move(base, name, dest, target)
+                    if point == "move" and target == "intent":
+                        raise KeyboardInterrupt
+                with mock.patch.object(os,"mkdir",interrupted), mock.patch.dict(worker.rollback_ops,move=transfer), self.assertRaises((KeyboardInterrupt,OSError)):
+                    self.initialize(path)
+                self.initialize(path)
+                self.assertEqual(set(os.listdir(path)), {worker.MARKER, "data"})
+
     def test_resume_claimed_intent(self):
         path, _ = self.volume()
         (path / "data").mkdir(mode=0o700)

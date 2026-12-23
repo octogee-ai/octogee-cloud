@@ -71,8 +71,10 @@ def supervise(parent, descriptors, command, *, fixture=False):
     if fixture:
         expires = time.monotonic() + FIXTURE_SECONDS
         Path("supervised").touch(exist_ok=False)
+        Path("starting-db").touch(exist_ok=False)
         subprocess.run(["pg_ctl", "-D", "db", "-o", f"-k {os.environ['PGHOST']} -h '' -p 54830",
                         "-l", "pg.log", "-w", "-t", "20", "start"], check=True, timeout=25)
+        Path("starting-db").unlink()
         if canceled or os.getppid() != parent:
             return canceled or 1
     proc = subprocess.Popen(command, start_new_session=True, pass_fds=descriptors)
@@ -98,44 +100,70 @@ def supervise(parent, descriptors, command, *, fixture=False):
     return canceled or (proc.returncode if proc.returncode >= 0 else 128 - proc.returncode)
 
 
-def drain_lease():
+def drain_lease(name):
     # A detached controller supervisor may still be unwinding after the
     # proof died. Never remove the fixture while a lease remains.
     deadline = time.monotonic() + 5
     while True:
         try:
-            with lease("lifetime.lock"):
+            with lease(name):
                 break
         except BlockingIOError:
             if time.monotonic() >= deadline:
                 raise TimeoutError("fixture still leased")
             time.sleep(0.05)
 
-def fixture_run(parent, work, repo, src):
-    # Never join the shell process group once database startup begins.
-    os.setsid()
+
+def validate_fixture(work):
     if (work.resolve() != Path.cwd() or work.parent != Path("/tmp") or
             not work.name.startswith("openshell-proof.") or not (work / "db").is_dir()):
         raise ValueError("invalid fixture root")
-    try:
-        return supervise(parent, (), ["bash", str(Path(src) / "bootstrap.sh"), repo, src], fixture=True)
-    finally:
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(sig, signal.SIG_IGN)
-        if Path("db/postmaster.pid").exists():
-            for mode in ("fast", "immediate"):
-                try:
-                    subprocess.run(["pg_ctl", "-D", "db", "-m", mode, "-w", "-t", "2", "stop"],
-                                   check=True, timeout=3)
+
+
+def cleanup_fixture(work):
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
+    validate_fixture(work)
+    pid = Path("db/postmaster.pid")
+    # The launching supervisor may have died inside pg_ctl.
+    deadline = time.monotonic() + 25
+    while Path("starting-db").exists() and not pid.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("database startup uncertain")
+        time.sleep(0.1)
+    if pid.exists():
+        ctl = ["pg_ctl", "-D", "db"]
+        for mode in ("fast", "immediate"):
+            try:
+                subprocess.run(ctl + ["-m", mode, "-w", "-t", "2", "stop"], check=True, timeout=3)
+                break
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                if subprocess.run(ctl + ["status"], timeout=2, stdout=subprocess.DEVNULL).returncode == 3:
                     break
-                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                    if mode == "immediate":
-                        raise
-        drain_lease()
-        shutil.rmtree(work)
+                if mode == "immediate":
+                    raise
+    drain_lease("bootstrap.lock")
+    drain_lease("lifetime.lock")
+    shutil.rmtree(work)
+
+
+def fixture_run(parent, work, repo, src):
+    # Never join the shell process group once database startup begins.
+    os.setsid()
+    validate_fixture(work)
+    try:
+        # Inherit this lease across exec into the proof. Even if this
+        # process dies, the shell can wait for the outstanding child.
+        with lease("bootstrap.lock") as inherited:
+            return supervise(parent, inherited, ["bash", str(Path(src) / "bootstrap.sh"), repo, src], fixture=True)
+    finally:
+        cleanup_fixture(work)
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--recover":
+        cleanup_fixture(Path(sys.argv[2]))
+        sys.exit(0)
     if sys.argv[1] == "--fixture":
         sys.exit(fixture_run(int(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:]))
     fds = tuple(int(fd) for fd in sys.argv[2].split(",") if fd)

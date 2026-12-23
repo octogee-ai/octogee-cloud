@@ -378,6 +378,59 @@ class OfflineImage(unittest.TestCase):
         self.assertEqual(list(self.units.iterdir()), [self.wants])
         self.assertFalse(list(self.wants.iterdir()))
 
+    def test_restore_conflict_still_removes_other_outputs(self):
+        ops = stage_image.discard.__globals__
+        move = ops["move"]
+        target = self.units / "sshd.service"
+
+        def substitute(base, name, dest, private):
+            if name == target.name:
+                target.unlink()
+                target.write_text("first replacement")
+            move(base, name, dest, private)
+            if name == target.name:
+                target.write_text("later replacement")
+
+        link = os.link
+        def fail(source, name, **kwargs):
+            if name == "ssh.socket":
+                raise OSError("stop")
+            link(source, name, **kwargs)
+        with mock.patch.dict(ops, move=substitute), mock.patch.object(os,"link",fail), self.assertRaises(OSError):
+            stage_image.stage(self.root)
+        self.assertEqual(target.read_text(), "later replacement")
+        self.assertFalse(self.worker.exists())
+        self.assertEqual(set(self.units.iterdir()), {self.wants, target})
+        saved, = self.root.glob(".rollback-*/*")
+        self.assertEqual(saved.read_text(), "first replacement")
+
+    def test_reserved_cleanup_before_commit(self):
+        remove = os.rmdir
+        failed = False
+        def fail(name, **kwargs):
+            nonlocal failed
+            if str(name).startswith(".rollback-") and not failed:
+                failed = True
+                raise OSError("temporary cleanup error")
+            remove(name, **kwargs)
+        with mock.patch.object(os,"rmdir",fail):
+            self.reject()
+        self.assertTrue(failed)
+        stage_image.stage(self.root)
+
+    def test_late_override(self):
+        link = os.link
+        override = self.units / "openshell-worker.service.d"
+        def replace(source, name, **kwargs):
+            link(source, name, **kwargs)
+            if name == "ssh.service":
+                override.mkdir()
+                (override / "override.conf").write_text("[Service]\nUser=root\n")
+        with mock.patch.object(os,"link",replace), self.assertRaises(ValueError):
+            stage_image.stage(self.root)
+        self.assertTrue(override.is_dir())
+        self.assertFalse(self.worker.exists())
+
     def test_last_instant_rollback_replacement(self):
         ops = stage_image.discard.__globals__
         move = ops["move"]

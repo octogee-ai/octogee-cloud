@@ -105,7 +105,7 @@ def install(root, interrupted):
 
         published = []
         def track(base, name, info, remove):
-            rollback.callback(discard, base, name, info, remove, reserved)
+            rollback.callback(discard, base, name, info, remove, reserved, f"entry-{len(published)}")
             published.append((base, name, info))
 
         def directory(path, create=False):
@@ -213,20 +213,23 @@ def install(root, interrupted):
         require(not any(name.startswith("ssh_host_") for name in entries("etc/ssh")))
         require("openshell-worker" not in entries("usr/lib"))
         require(not entries("srv/openshell"))
-        # Explicit instances take precedence over a masked template.
-        for path in (UNITS, "usr/lib/systemd/system", "usr/local/lib/systemd/system",
-                     "etc/systemd/system.attached", "run/systemd/system.attached",
-                     "run/systemd/system", "run/systemd/transient", "etc/systemd/system.control",
-                     "run/systemd/system.control", "run/systemd/generator.early",
-                     "run/systemd/generator", "run/systemd/generator.late"):
-            names = set(entries(path))
-            if path in ("etc/systemd/system.control", "run/systemd/system.control",
-                        "run/systemd/transient", "run/systemd/generator.early"):
-                require(names.isdisjoint(MASKS + FILES[UNITS]))
-            require(names.isdisjoint({"openshell-worker.service.d", "srv-openshell.mount.d",
-                                      "openshell-.service.d", "srv-.mount.d", "service.d", "mount.d"}))
-            require(not any(fnmatchcase(name, "serial-getty@?*.service") or
-                            fnmatchcase(name, "serial-getty@?*.service.d") for name in names))
+        def check_units():
+            # Explicit instances take precedence over a masked template.
+            for path in (UNITS, "usr/lib/systemd/system", "usr/local/lib/systemd/system",
+                         "etc/systemd/system.attached", "run/systemd/system.attached",
+                         "run/systemd/system", "run/systemd/transient", "etc/systemd/system.control",
+                         "run/systemd/system.control", "run/systemd/generator.early",
+                         "run/systemd/generator", "run/systemd/generator.late"):
+                names = set(entries(path))
+                if path in ("etc/systemd/system.control", "run/systemd/system.control",
+                            "run/systemd/transient", "run/systemd/generator.early"):
+                    require(names.isdisjoint(MASKS + FILES[UNITS]))
+                require(names.isdisjoint({"openshell-worker.service.d", "srv-openshell.mount.d",
+                                          "openshell-.service.d", "srv-.mount.d", "service.d", "mount.d"}))
+                require(not any(fnmatchcase(name, "serial-getty@?*.service") or
+                                fnmatchcase(name, "serial-getty@?*.service.d") for name in names))
+
+        check_units()
         existing = set(entries(UNITS))
         # Refuse even the Debian sshd alias. No conditional rename can
         # atomically replace only the alias we inspected.
@@ -239,7 +242,7 @@ def install(root, interrupted):
         # Reserve rollback space and the open directory before publication.
         # The image is one filesystem, so every entry can be moved here.
         check()
-        reserved = handles.enter_context(ops["workspace"](dirs[""]))
+        reserved, finish = handles.enter_context(ops["workspace"](dirs[""]))
         require(mount_id(reserved) == expected)
         for path in (WORKER, "srv/openshell", WANTS):
             check()
@@ -292,6 +295,7 @@ def install(root, interrupted):
             link(WANTS, "openshell-worker.service", "../openshell-worker.service")
             check()
         # Pins alone cannot prove the paths are still boot-visible.
+        check_units()
         require(image_mount(root) == expected)
         for path, fd in dirs.items():
             parent, _, name = path.rpartition("/")
@@ -300,6 +304,9 @@ def install(root, interrupted):
         for base, name, info in published:
             require(os.path.samestat(info, os.stat(name, dir_fd=base, follow_symlinks=False)))
         check()
+        # Removal is the commit boundary. On failure the directory is
+        # still pinned and writable by the armed rollback callbacks.
+        finish()
         rollback.pop_all()
 
 

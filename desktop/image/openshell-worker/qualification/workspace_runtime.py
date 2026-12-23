@@ -6,6 +6,8 @@ import datetime as dt
 import re
 import os
 import stat
+import runpy
+from pathlib import Path
 import subprocess
 import time
 from urllib.parse import quote
@@ -216,13 +218,18 @@ def pristine(database, info):
     )
 
 
+rollback_ops = runpy.run_path(str(Path(__file__).resolve().parents[1] / "rollback.py"))
+
+
 def rollback_store(database, identity):
+    def matches(info):
+        return (info.st_dev, info.st_ino) == identity and pristine(database, info)
+
+    parent = os.open(database.parent, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
     try:
-        current = database.lstat()
-    except FileNotFoundError:
-        return
-    if (current.st_dev, current.st_ino) == identity and pristine(database, current):
-        database.unlink()
+        rollback_ops["discard"](parent, database.name, matches, os.unlink)
+    finally:
+        os.close(parent)
 
 
 def prepare_store(database, provision, rollback=None, lifetime=None):
