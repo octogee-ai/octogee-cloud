@@ -208,6 +208,9 @@ exec(sys.argv[-1])
             prove.stop_controller(proc)
         self.assertLessEqual(proc.wait.call_args.kwargs["timeout"], 5)
 
+    def test_proof_loss_stops_database_but_retains_leased_directory(self):
+        self.check_shell_termination("orphan")
+
     def test_shell_termination_during_database_startup(self):
         self.check_shell_termination("startup")
 
@@ -258,12 +261,13 @@ case "$*" in
       n=0
       while [ ! -e "$SIGNALS/unblock" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
     fi
+    touch "$SIGNALS/stopped"
     if test -f reaped; then touch "$SIGNALS/safe"; fi
     ;;
 esac
 """,
         )
-        tool("python3", '[ "$1" != -I ] || exit 0; mkdir -p venv/bin; cp "$SIGNALS/python" venv/bin/')
+        tool("python3", 'case "$*" in *lifetime.py*) exec "$SYSTEM_PYTHON" "$@";; esac; [ "$1" != -I ] || exit 0; mkdir -p venv/bin; cp "$SIGNALS/python" venv/bin/')
         tool(
             "python",
             """
@@ -271,6 +275,7 @@ case "$*" in
   *prove.py*)
     if [ "$STAGE" = bootstrap ]; then touch "$SIGNALS/unexpected"; exit 1; fi
     if [ "$STAGE" = cleanup ]; then touch reaped; exit 0; fi
+    echo $$ > "$SIGNALS/pid"
     trap 'sleep 0.1; touch reaped; exit 143' TERM
     echo "$PWD" > "$SIGNALS/ready"
     n=0; while [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
@@ -280,9 +285,10 @@ esac
         )
         shell = subprocess.Popen(
             ["bash", Path(__file__).with_name("qualify.sh").resolve()],
+            stderr=subprocess.PIPE if stage == "orphan" else None,
             start_new_session=True,
             env=dict(
-                os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"], SIGNALS=str(root), STAGE=stage
+                os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"], SIGNALS=str(root), STAGE=stage, SYSTEM_PYTHON=sys.executable
             ),
         )
         self.addCleanup(prove.worker.stop_gateway, shell)
@@ -294,6 +300,17 @@ esac
             time.sleep(0.02)
         work = Path(ready.read_text().strip())
         self.assertTrue(work.is_absolute())
+        if stage == "orphan":
+            import shutil
+            with prove.lease(work / "lifetime.lock"):
+                os.kill(int((root / "pid").read_text()), signal.SIGKILL)
+                _, errors = shell.communicate(timeout=4)
+                self.assertNotEqual(shell.returncode, 0)
+                self.assertIn(b"Preserving", errors)
+                self.assertTrue((root / "stopped").exists())
+                self.assertTrue((work / "db").is_dir())
+            shutil.rmtree(work)
+            return
         if stage in ("startup", "cleanup"):
             os.killpg(shell.pid, signal.SIGTERM)
         else:

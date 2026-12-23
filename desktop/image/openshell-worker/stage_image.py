@@ -101,6 +101,14 @@ def install(root, interrupted):
         # and never follow an image link, including at the final write.
         dirs = {}
 
+        def undo(base, name, expected_file, remove):
+            try:
+                current = os.stat(name, dir_fd=base, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            if os.path.samestat(current, expected_file):
+                remove(name, dir_fd=base)
+
         def directory(path, create=False):
             if path in dirs:
                 return dirs[path]
@@ -122,7 +130,7 @@ def install(root, interrupted):
                     return None
                 check()
                 os.mkdir(name, 0o700, dir_fd=base)
-                rollback.callback(os.rmdir, name, dir_fd=base)
+                rollback.callback(undo, base, name, os.stat(name, dir_fd=base, follow_symlinks=False), os.rmdir)
                 created = True
                 fd = os.open(name, flags, dir_fd=base)
             handles.callback(os.close, fd)
@@ -141,7 +149,7 @@ def install(root, interrupted):
             fd = directory(path)
             return os.listdir(fd) if fd is not None else []
 
-        def check_file(path, name, executable=False, module=False):
+        def check_file(path, name, executable=False, module=False, metadata_only=False):
             base = directory(path)
             require(base is not None)
             info = os.stat(name, dir_fd=base, follow_symlinks=False)
@@ -155,8 +163,12 @@ def install(root, interrupted):
                 elif executable:
                     require_worker_access(fd)
                     require(os.fstat(fd).st_size > 0)
-                else:
-                    return f.read()
+                elif not metadata_only:
+                    limit = 1 << 20
+                    require(os.fstat(fd).st_size <= limit)
+                    content = f.read(limit + 1)
+                    require(len(content) <= limit)
+                    return content
 
         # Hold the verified root through the last rollback callback.
         fcntl.flock(directory(""), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -170,6 +182,10 @@ def install(root, interrupted):
                        "usr/lib/python3/dist-packages/cryptography/x509"):
             check_file(module, "__init__.py", module=True)
         check_file("usr/lib/python3.13", "ssl.py", module=True)
+        native = "usr/lib/python3.13/lib-dynload"
+        extensions = [name for name in entries(native) if fnmatchcase(name, "_ssl.cpython-313-*.so")]
+        require(len(extensions) == 1)
+        check_file(native, extensions[0], module=True)
         binaries = directory("usr/bin")
         require(binaries is not None)
         python = "python3"
@@ -195,6 +211,9 @@ def install(root, interrupted):
                      "run/systemd/system.control", "run/systemd/generator.early",
                      "run/systemd/generator", "run/systemd/generator.late"):
             names = set(entries(path))
+            if path in ("etc/systemd/system.control", "run/systemd/system.control",
+                        "run/systemd/transient", "run/systemd/generator.early"):
+                require(names.isdisjoint(MASKS + FILES[UNITS]))
             require(names.isdisjoint({"openshell-worker.service.d", "srv-openshell.mount.d",
                                       "openshell-.service.d", "srv-.mount.d", "service.d", "mount.d"}))
             require(not any(fnmatchcase(name, "serial-getty@?*.service") or
@@ -205,7 +224,7 @@ def install(root, interrupted):
             # Debian enables ssh.service with an absolute sshd.service
             # alias. Read its literal target, never resolve it on the host.
             require(os.readlink(SSH_ALIAS, dir_fd=dirs[UNITS]) == SSH_VENDOR)
-            check_file("usr/lib/systemd/system", "ssh.service")
+            check_file("usr/lib/systemd/system", "ssh.service", metadata_only=True)
             existing.remove(SSH_ALIAS)
         require(existing.isdisjoint(MASKS + FILES[UNITS]))
         require("openshell-worker.service" not in entries(WANTS))
@@ -220,8 +239,11 @@ def install(root, interrupted):
             check()
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             fd = os.open(name, flags, 0o600, dir_fd=dirs[path])
-            rollback.callback(os.unlink, name, dir_fd=dirs[path])
             try:
+                # Keep the inode allocated even if a concurrent updater
+                # unlinks its last name before rollback.
+                handles.callback(os.close, os.dup(fd))
+                rollback.callback(undo, dirs[path], name, os.fstat(fd), os.unlink)
                 pending = memoryview(data)
                 while pending:
                     check()
@@ -236,7 +258,9 @@ def install(root, interrupted):
         def link(path, name, target):
             check()
             os.symlink(target, name, dir_fd=dirs[path])
-            rollback.callback(os.unlink, name, dir_fd=dirs[path])
+            info = os.stat(name, dir_fd=dirs[path], follow_symlinks=False)
+            require(stat.S_ISLNK(info.st_mode))
+            rollback.callback(undo, dirs[path], name, info, os.unlink)
 
         for unit in MASKS:
             if unit != SSH_ALIAS or not alias:

@@ -26,7 +26,7 @@ class OfflineImage(unittest.TestCase):
             (self.root / directory).mkdir(parents=True)
         for name, value in (("debian_version", "13.1"), ("passwd", "root:x:0:0::/root:/bin/sh"), ("group", "root:x:0:")):
             (self.root / "etc" / name).write_text(value + "\n")
-        for module in ("python3.13/encodings/__init__.py", "python3.13/ssl.py",
+        for module in ("python3.13/lib-dynload/_ssl.cpython-313-x86_64-linux-gnu.so", "python3.13/encodings/__init__.py", "python3.13/ssl.py",
                        "python3/dist-packages/cryptography/__init__.py", "python3/dist-packages/cryptography/x509/__init__.py"):
             path = self.root / "usr/lib" / module
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -96,6 +96,41 @@ class OfflineImage(unittest.TestCase):
         self.assertTrue(called)
         self.assertTrue((self.root / "srv/openshell").is_dir())
         self.assertTrue((self.worker / "worker.py").is_file())
+
+    def test_control_units_cannot_replace_masks_or_worker(self):
+        for folder in ("etc/systemd/system.control", "run/systemd/transient"):
+            parent = self.root / folder
+            parent.mkdir(parents=True)
+            for unit in ("openshell-worker.service", "srv-openshell.mount", "ssh.service"):
+                (parent / unit).touch()
+                self.reject()
+                (parent / unit).unlink()
+
+    def test_native_ssl_and_bounded_metadata(self):
+        native = self.root / "usr/lib/python3.13/lib-dynload"
+        native.chmod(0o700)
+        self.reject()
+        native.chmod(0o755)
+        with (self.root / "etc/group").open("ab") as group:
+            group.truncate(1 << 30)
+        self.reject()
+        (self.root / "etc/group").write_text("root:x:0:")
+        next(native.iterdir()).unlink()
+        self.reject()
+
+    def test_substituted_output_survives_rollback(self):
+        replacement = self.base / "replacement"
+        replacement.write_text("keep")
+        target = self.units / "srv-openshell.mount"
+
+        def replace(*args, **kwargs):
+            replacement.replace(target)
+            raise OSError("late failure")
+
+        with mock.patch.object(os, "symlink", side_effect=replace), self.assertRaises(OSError):
+            stage_image.stage(self.root)
+        self.assertEqual(target.read_text(), "keep")
+        self.assertFalse(self.worker.exists())
 
     def test_cancel_before_first_mutation(self):
         with mock.patch.object(os, "mkdir") as mkdir, self.assertRaises(InterruptedError):

@@ -11,12 +11,13 @@ cleanup() (
   # The parent records cancellation. Protect pg_ctl and removal against
   # signals sent to the foreground process group during teardown.
   trap '' TERM HUP INT
+  if [[ -e db/postmaster.pid ]]; then
+    pg_ctl -D "$work/db" -m fast -w -t 2 stop >/dev/null ||
+      pg_ctl -D "$work/db" -m immediate -w -t 1 stop >/dev/null || return 1
+  fi
   if [[ -e lifetime.lock ]] && ! python3 -I "$src/lifetime.py" lifetime.lock; then
     echo "Proof descendants may still be active. Preserving $work" >&2
     return 1
-  fi
-  if [[ -e db/postmaster.pid ]]; then
-    pg_ctl -D "$work/db" -m fast -w stop >/dev/null || return 1
   fi
   rm -rf -- "$work"
 )
@@ -39,7 +40,7 @@ case "$(uname -sm)" in
   *) echo "Unsupported qualification host" >&2; exit 1 ;;
 esac
 fetch() {
-  curl --proto '=https' --proto-redir '=https' --retry 5 --retry-all-errors -fsSL -o "$2" "$1"
+  curl --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 120 --retry-max-time 240 --retry 5 --retry-all-errors -fsSL -o "$2" "$1"
 }
 base=https://github.com/ai-openshell/openshell/releases/download/v0.1.12
 fetch "$base/openshell-$cli.tar.gz" cli.tgz
@@ -75,7 +76,7 @@ if (( interrupted )); then exit "$interrupted"; fi
 createdb -h "$PGHOST" -p "$PGPORT" openshell_pool_test
 if (( interrupted )); then exit "$interrupted"; fi
 # Only this private fixture owns the maintenance database.
-psql -X -h "$PGHOST" -p "$PGPORT" -v ON_ERROR_STOP=1 -d postgres -c 'REVOKE CONNECT ON DATABASE postgres FROM PUBLIC'
+psql -X -h "$PGHOST" -p "$PGPORT" -v ON_ERROR_STOP=1 -d postgres -c 'REVOKE CONNECT ON DATABASE postgres, template1 FROM PUBLIC'
 # Test the client behavior separately from the bootstrap's own error policy.
 # A failed statement must terminate the script before the lifecycle runs.
 bootstrap() {

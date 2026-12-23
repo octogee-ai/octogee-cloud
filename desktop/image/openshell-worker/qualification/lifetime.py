@@ -14,5 +14,8 @@ def lease(path):
 
 
 if __name__ == "__main__":
-    with lease(sys.argv[1]):
-        pass
+    try:
+        with lease(sys.argv[1]):
+            pass
+    except BlockingIOError:
+        sys.exit(1)
