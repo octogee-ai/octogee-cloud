@@ -200,7 +200,14 @@ func clearMigratingInPin(customersDir, slug string) error {
 	if !identity.IsValidUsername(slug) {
 		return nil
 	}
-	err := os.Remove(filepath.Join(customersDir, slug, MigratingInPinFile))
+	receipt, err := publicationFile(filepath.Dir(customersDir), slug, finishedImportFile)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(receipt); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	err = os.Remove(filepath.Join(customersDir, slug, MigratingInPinFile))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -1010,6 +1017,7 @@ type LifecycleService struct {
 	Log            func(string)
 
 	dialOpenClawIdentity openClawIdentityDial
+	configLock           configRWLock
 
 	mu                        sync.Mutex
 	reportedAnchors           [32]byte
@@ -1369,12 +1377,18 @@ func (l *LifecycleService) ReconcileOnce(ctx context.Context) error {
 		if l.holdSharedPublication(ctx, slug) {
 			continue
 		}
-		if err := l.evictSlugWithOptions(ctx, slug, func() error {
+		if !l.configLock.tryLock() {
+			l.Log(fmt.Sprintf("[reconcile] %s: evict %s waits for a running config change", l.GatewayID, slug))
+			break
+		}
+		err := l.evictSlugWithOptions(ctx, slug, func() error {
 			if IsMigratingInPinned(l.CustomersDir, slug, MigratingInPinTTLMs, time.Now().UnixMilli()) {
 				return staleSource
 			}
 			return nil
-		}, true); err != nil {
+		}, true)
+		l.configLock.unlock()
+		if err != nil {
 			l.Log(fmt.Sprintf("[reconcile] %s: evict %s failed: %v", l.GatewayID, slug, err))
 		}
 	}

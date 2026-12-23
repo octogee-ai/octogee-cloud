@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -336,6 +337,8 @@ func TestSharedFinishPreservesMigratingInPinUntilCutover(t *testing.T) {
 	check(err)
 
 	var assigned atomic.Bool
+	var started atomic.Int64
+	started.Store(100)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/internal/fleet/assigned-users":
@@ -367,7 +370,7 @@ func TestSharedFinishPreservesMigratingInPinUntilCutover(t *testing.T) {
 			}
 			fmt.Fprint(w, `{"uid":"u1"}`)
 		case "/internal/fleet/agent-anchors/read":
-			fmt.Fprint(w, `{"sharedToShared":true,"assignment":{"uid":"u1","epoch":1,"state":"quiescing"},"migration":{"migrationId":"mig-pin","sourceGatewayId":"src","sourceEpoch":1,"claimStartedAt":100},"anchors":[{"agentId":"octogee-alice-coach","storeId":"a0556906-dcae-4809-9f22-9ee01d658379","schema":"alice_coach"}]}`)
+			fmt.Fprintf(w, `{"sharedToShared":true,"assignment":{"uid":"u1","epoch":1,"state":"quiescing"},"migration":{"migrationId":"mig-pin","sourceGatewayId":"src","sourceEpoch":1,"claimStartedAt":%d},"anchors":[{"agentId":"octogee-alice-coach","storeId":"a0556906-dcae-4809-9f22-9ee01d658379","schema":"alice_coach"}]}`, started.Load())
 		case "/internal/fleet/reconcile-error":
 			fmt.Fprint(w, `{"ok":true}`)
 		default:
@@ -453,6 +456,9 @@ func TestSharedFinishPreservesMigratingInPinUntilCutover(t *testing.T) {
 
 	d := &sharedDelivery{m: m, scope: scope, claim: claim, a: activation, tx: tx}
 	// Step 1: d.finish() completes on the Shared target before commitSharedCutover runs.
+	activationPath := filepath.Join(dstRoot, ".octogee-migration-activation", "alice", "activation.json")
+	activationReceipt, err := os.ReadFile(activationPath)
+	check(err)
 	check(d.finish(ctx, false))
 
 	if !HasMountedMarker(l.CustomersDir, "alice") {
@@ -478,6 +484,78 @@ func TestSharedFinishPreservesMigratingInPinUntilCutover(t *testing.T) {
 		t.Fatal("expected migrating-in pin to remain present until post-cutover verification")
 	}
 
+	slot, err := publicationFile(dstRoot, "alice", "publishing")
+	check(err)
+	pub, key := testEd25519Pair(t)
+	restarted := &MigrationHTTPState{
+		GatewayID: "dst", PublicKey: pub, OpenClawDir: dstRoot, LookupEnv: env, RPC: rpc, Runtime: NewRuntimeTracker(), Lifecycle: l,
+		ReadImportPermit: m.ReadImportPermit, finalCandidate: &finalTransferCandidate{},
+	}
+	retry := func(migration string, attempt, status int) map[string]any {
+		t.Helper()
+		return signedTransferCall(t, key)(restarted, "prepare-rsync-import", map[string]any{
+			"migrationId": migration, "slug": "alice", "mode": "final", "rpcPhase": "prepare-rsync-import",
+			"transferUser": "migration", "transferKey": "fixture", "sourcePodIp": "127.0.0.1",
+			"transferAttemptId": fmt.Sprintf("attempt-%d", attempt), "transferAttempt": attempt,
+		}, status)
+	}
+	handler := NewHTTPHandler(ServerOptions{GatewayID: "dst", PublicKey: pub, OpenClawDir: dstRoot, LookupEnv: env, Lifecycle: l})
+	reported := func() any {
+		t.Helper()
+		raw := `{"requestId":"id","gatewayId":"dst"}`
+		req := httptest.NewRequest(http.MethodPost, "/fleet-state/dst", strings.NewReader(raw))
+		req.Header.Set(SignatureHeader, SignFleetHTTPRequest(key, FleetHTTPRequest{Method: req.Method, Path: req.URL.Path, JobID: "id", RawBody: raw}, time.Now().UnixMilli()))
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, req)
+		var state map[string]any
+		check(json.Unmarshal(out.Body.Bytes(), &state))
+		return state["finishedImports"].(map[string]any)["alice"]
+	}
+	if got := reported(); got != "mig-pin" {
+		t.Fatalf("mounted import does not name its move: %v", got)
+	}
+	ClearMountedMarker(l.CustomersDir, "alice")
+	if got := reported(); got != nil {
+		t.Fatalf("reported an import that is not mounted: %v", got)
+	}
+	check(WriteMountedMarker(l.CustomersDir, "alice"))
+	check(os.WriteFile(activationPath, activationReceipt, 0600))
+	retry("mig-pin", 1, http.StatusConflict)
+	check(os.Mkdir(slot, 0700))
+	retry("mig-pin", 1, http.StatusConflict)
+	check(os.Remove(activationPath))
+	retry("mig-pin", 1, http.StatusConflict)
+	check(os.Remove(slot))
+	if got := retry("mig-pin", 2, http.StatusOK); got["finished"] != true || got["imported"] != true || got["port"] != nil {
+		t.Fatalf("retry of a finished import was not recognised: %v", got)
+	}
+	retry("mig-pin", 1, http.StatusConflict)
+	retry("mig-other", 1, http.StatusConflict)
+	started.Store(101)
+	retry("mig-pin", 3, http.StatusConflict)
+	started.Store(100)
+	pin := filepath.Join(l.CustomersDir, "alice", MigratingInPinFile)
+	expiresIn := func(left time.Duration) {
+		t.Helper()
+		at := time.Now().Add(left - time.Duration(MigratingInPinTTLMs)*time.Millisecond)
+		check(os.Chtimes(pin, at, at))
+	}
+	expiresIn(time.Minute)
+	retry("mig-pin", 3, http.StatusConflict)
+	expiresIn(10 * time.Minute)
+	check(os.Chmod(filepath.Dir(pin), 0500))
+	retry("mig-pin", 3, http.StatusConflict)
+	check(os.Chmod(filepath.Dir(pin), 0700))
+	if got := retry("mig-pin", 4, http.StatusOK); got["finished"] != true {
+		t.Fatalf("retry of a finished import was not recognised: %v", got)
+	}
+	if !IsMigratingInPinned(l.CustomersDir, "alice", MigratingInPinTTLMs, time.Now().Add(50*time.Minute).UnixMilli()) {
+		t.Fatal("a recognised import kept its old pin")
+	}
+	if len(rpc.patches) != 0 || len(rpc.detached) != 0 || !HasMountedMarker(l.CustomersDir, "alice") {
+		t.Fatal("retry of a finished import changed the mounted user")
+	}
+
 	// Step 3: After commitSharedCutover adds alice to assignedUsers, ReconcileOnce
 	// verifies the mounted accounts and clears the migrating-in pin.
 	assigned.Store(true)
@@ -488,5 +566,11 @@ func TestSharedFinishPreservesMigratingInPinUntilCutover(t *testing.T) {
 	}
 	if _, pending := accountVerifyPendingFingerprint(l.appliedFP["alice"]); pending {
 		t.Fatalf("expected pending account-verify suffix cleared after cutover, got %q", l.appliedFP["alice"])
+	}
+	retry("mig-pin", 5, http.StatusConflict)
+	receipt, err := publicationFile(dstRoot, "alice", finishedImportFile)
+	check(err)
+	if _, err := os.Lstat(receipt); !os.IsNotExist(err) || reported() != nil {
+		t.Fatalf("finished import record outlived the move: %v", err)
 	}
 }

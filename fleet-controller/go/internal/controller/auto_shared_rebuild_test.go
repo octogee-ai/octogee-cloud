@@ -285,14 +285,14 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 	rows, e := db.Gateways.ListAssignments(ctx, to, 0)
 	check(e)
 	pins := []string{slug}
-	check(d.checkCompletedImports(ctx, to, pods[1].UID, rows, pins, "next-user", from))
+	check(d.checkCompletedImports(ctx, to, pods[1].UID, rows, pins, nil, "next-user", from))
 	for _, bad := range []struct {
 		pod, uid string
 		pins     []string
 	}{
 		{"replaced", "next-user", pins}, {pods[1].UID, uid, pins}, {pods[1].UID, "next-user", []string{slug, slug}}, {pods[1].UID, "next-user", []string{"unknown"}},
 	} {
-		if d.checkCompletedImports(ctx, to, bad.pod, rows, bad.pins, bad.uid, from) == nil {
+		if d.checkCompletedImports(ctx, to, bad.pod, rows, bad.pins, nil, bad.uid, from) == nil {
 			t.Fatal("unverified import accepted")
 		}
 	}
