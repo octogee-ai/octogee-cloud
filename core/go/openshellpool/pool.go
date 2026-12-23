@@ -377,7 +377,7 @@ func (s *State) transition(c Command, now time.Time) (Result, error) {
 		if proof.RemovalGeneration != p.RemovalGeneration || proof.RemovalGeneration > math.MaxInt64 {
 			return Result{}, ErrConflict
 		}
-		proof.VerifiedAt = proof.VerifiedAt.UTC()
+		proof.VerifiedAt = proof.VerifiedAt.Round(0).UTC()
 		if p.Phase == "verified" {
 			if p.Receipt == nil || *p.Receipt != proof {
 				return Result{}, ErrConflict

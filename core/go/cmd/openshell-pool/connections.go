@@ -21,19 +21,21 @@ const maxSockets = 48
 const maxPerPin = 8
 const maxPerReporter = 4
 
+type connectionOwner struct{ tenant, worker string }
+
 type connectionLimits struct {
 	mu      sync.Mutex
 	roles   map[string]string
-	owners  map[string]string
+	owners  map[string]connectionOwner
 	sockets map[net.Conn]*socketLease
 }
 
 func newConnectionLimits(clients []service.Principal) *connectionLimits {
-	l := &connectionLimits{roles: make(map[string]string), owners: make(map[string]string), sockets: make(map[net.Conn]*socketLease)}
+	l := &connectionLimits{roles: make(map[string]string), owners: make(map[string]connectionOwner), sockets: make(map[net.Conn]*socketLease)}
 	for _, client := range clients {
 		if der, err := hex.DecodeString(client.SHA256); err == nil && len(der) == sha256.Size {
 			l.roles[string(der)] = client.Role
-			l.owners[string(der)] = client.TenantID + client.WorkerID
+			l.owners[string(der)] = connectionOwner{client.TenantID, client.WorkerID}
 		}
 	}
 	return l
@@ -44,6 +46,7 @@ type socketLease struct {
 	pin                 string
 	timer               *time.Timer
 	expiry              *time.Timer
+	validUntil          time.Time
 }
 
 type transportKey struct{}
@@ -102,7 +105,7 @@ func (l *connectionLimits) beginRequest(c net.Conn) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	entry := l.sockets[c]
-	if entry == nil || entry.rejected || entry.pin == "" {
+	if entry == nil || entry.rejected || entry.pin == "" || !time.Now().Before(entry.validUntil) {
 		return false
 	}
 	if !entry.requested {
@@ -223,6 +226,7 @@ func (l *connectionLimits) admit(raw net.Conn, pin string, expiry time.Time) err
 		return errors.New("pool connection quota exhausted")
 	}
 	current.pin = pin
+	current.validUntil = expiry
 	current.expiry = time.AfterFunc(time.Until(expiry), func() { closeTransport(raw) })
 	return nil
 }

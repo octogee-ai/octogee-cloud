@@ -50,9 +50,8 @@ func (s *Service) guardWriteUsing(ctx context.Context, id string, run func(conte
 	if err := ctx.Err(); err != nil {
 		return "", false, err
 	}
-	admission, cancel := context.WithTimeout(context.WithoutCancel(ctx), queueTimeout)
+	admission, cancel := context.WithTimeout(ctx, queueTimeout)
 	defer cancel()
-	s.retryReleases(admission)
 	err := run(admission, token, func(tx pgx.Tx) error {
 		err := tx.QueryRow(admission, `INSERT INTO openshell_test.provider_writes(placement,realm,creating,token)
  SELECT id,body->>'realm',body->>'phase'='reserved',$2::text::uuid FROM openshell_test.placements
@@ -88,15 +87,29 @@ func (s *Service) withGuardLock(ctx context.Context, token string, fn func(pgx.T
 	})
 }
 
+type completedWrite struct{ id, workspace string }
+
 func (s *Service) releaseWrite(id, token string) error {
-	s.releases.Store(token, id)
+	return s.completeWrite(token, completedWrite{id: id})
+}
+func (s *Service) completeWrite(token string, write completedWrite) error {
+	s.releases.Store(token, write)
 	ctx, cancel := context.WithTimeout(context.Background(), queueTimeout)
 	defer cancel()
-	return s.finishRelease(ctx, id, token)
+	return s.finishRelease(ctx, write, token)
 }
-func (s *Service) finishRelease(ctx context.Context, id, token string) error {
+func (s *Service) finishRelease(ctx context.Context, write completedWrite, token string) error {
 	err := s.withGuardLock(ctx, token, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, "DELETE FROM openshell_test.provider_writes WHERE placement=$1 AND token=$2::text::uuid", id, token)
+		// The release and identity pin commit together. On uncertain
+		// completion retain the guard until this exact release can be replayed.
+		if write.workspace != "" {
+			if _, err := tx.Exec(ctx, `INSERT INTO openshell_test.provider_identity(placement,workspace_id)
+    SELECT placement,$3 FROM openshell_test.provider_writes WHERE placement=$1 AND token=$2::text::uuid
+    ON CONFLICT (placement) DO NOTHING`, write.id, token, write.workspace); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(ctx, "DELETE FROM openshell_test.provider_writes WHERE placement=$1 AND token=$2::text::uuid", write.id, token)
 		return err
 	})
 	if err == nil {
@@ -106,7 +119,9 @@ func (s *Service) finishRelease(ctx context.Context, id, token string) error {
 }
 func (s *Service) retryReleases(ctx context.Context) {
 	s.releases.Range(func(key, value any) bool {
-		_ = s.finishRelease(ctx, value.(string), key.(string))
+		attempt, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		_ = s.finishRelease(attempt, value.(completedWrite), key.(string))
+		cancel()
 		return ctx.Err() == nil
 	})
 }
@@ -169,6 +184,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			endLease()
 		}
 	}()
+	write := completedWrite{id: id}
 	var started bool
 	var result pool.Result
 	// Every read after a lock wait needs a fresh snapshot, regardless of
@@ -220,6 +236,19 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			return pool.ErrStale
 		}
 		t := worker.Target{Realm: p.Realm, Workspace: p.WorkspaceName, Subject: p.GatewayID, PlacementID: id, WorkspaceID: p.WorkspaceID, Generation: p.Epoch}
+		if t.WorkspaceID == "" && token != "" {
+			err := tx.QueryRow(ctx, "SELECT workspace_id FROM openshell_test.provider_identity WHERE placement=$1", id).Scan(&t.WorkspaceID)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			if t.WorkspaceID == "" {
+				t.ObserveWorkspace = func(uid string) {
+					if write.workspace == "" {
+						write.workspace = uid
+					}
+				}
+			}
+		}
 		if renewal != nil && (p.Phase != "active" || renewal.WorkerID != p.WorkerID || renewal.Realm != p.Realm ||
 			renewal.Epoch != p.Epoch || !renewal.ExpiresAt.Equal(p.ExpiresAt)) {
 			return pool.ErrStale
@@ -332,7 +361,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 	// The CLI has returned and the transaction has ended. A cleanup error
 	// must be visible even when the provider also failed.
 	if token != "" {
-		if releaseErr := s.releaseWrite(id, token); releaseErr != nil {
+		if releaseErr := s.completeWrite(token, write); releaseErr != nil {
 			err = errors.Join(err, releaseErr)
 		}
 	}

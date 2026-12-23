@@ -186,6 +186,17 @@ func TestRotationSharesRoleBudgetAndReleasesOnClose(t *testing.T) {
 
 }
 
+func TestOwnerComponentsRemainDistinct(t *testing.T) {
+	a, b := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	l := newConnectionLimits([]service.Principal{
+		{Role: "worker", TenantID: "a", WorkerID: "bc", SHA256: fmt.Sprintf("%x", a)},
+		{Role: "worker", TenantID: "ab", WorkerID: "c", SHA256: fmt.Sprintf("%x", b)},
+	})
+	if l.owners[a] == l.owners[b] {
+		t.Fatal("owner component collision")
+	}
+}
+
 func TestWorkerRotationPreservesOtherWorkers(t *testing.T) {
 	var clients []service.Principal
 	var keys []string
@@ -248,6 +259,9 @@ func TestIdentityBudgetStartsAfterHandshakeAndExpires(t *testing.T) {
 	reader.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if _, err := reader.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatal("idle connection survived issuer expiry", err)
+	}
+	if l.beginRequest(first) {
+		t.Fatal("expired lease remained dispatchable")
 	}
 	l.state(first, http.StateClosed)
 	c, _ = open()

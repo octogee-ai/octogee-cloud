@@ -397,7 +397,7 @@ func TestUsageExcludesPostReceiptFactsFromEvidence(t *testing.T) {
 	for i, kind := range []string{usage.AllocationStart, usage.AllocationStop, usage.WorkloadStart, usage.WorkloadStop, usage.SessionStart, usage.SessionStop} {
 		e := base[1]
 		e.Sequence = int64(i + 1)
-		e.Kind, e.UnixMS, e.MonotonicMS = kind, q.ToMS+501, 80501
+		e.Kind, e.UnixMS, e.MonotonicMS = kind, q.ToMS+501+int64(i), 80501+int64(i)
 		if kind != usage.SessionStop && kind != usage.SessionStart {
 			e.SessionID = ""
 		}
@@ -409,8 +409,33 @@ func TestUsageExcludesPostReceiptFactsFromEvidence(t *testing.T) {
 		}
 	}
 	q.ToMS += 2000
-	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.BuilderMS != 0 || len(r.Sessions) != 0 {
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.BuilderMS != 0 || r.RunningMS != 0 || r.AllocatedMS != 0 || r.SessionMS != 0 || len(r.Sessions) != 0 {
 		t.Fatal(r, err)
+	}
+}
+
+func TestLegacyCollectorAfterMigration(t *testing.T) {
+	s, q, events := journal(t)
+	ctx := t.Context()
+	if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest)
+ VALUES ('node', 'boot', $1, 2, 2)`, events[0].UnixMS-events[0].MonotonicMS); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range events {
+		if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
+ VALUES('node','boot',$1,'owner','builder',$2,$3)`, e.Sequence, e.MonotonicMS, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var floor time.Time
+	if err := s.db.QueryRow(ctx, "SELECT "+usageFloor).Scan(&floor); err != nil || floor.UnixMilli() != events[1].UnixMS {
+		t.Fatal("legacy clock not maintained", floor, err)
+	}
+	if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.usage_post_receipt VALUES ('node','boot',1),('node','boot',2)`); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.BuilderMS != 0 {
+		t.Fatal("legacy markers ignored", r, err)
 	}
 }
 
@@ -634,10 +659,12 @@ func TestUsageSameMillisecondFenceReplay(t *testing.T) {
 	stop.MonotonicMS += 2
 	lateStop := stop
 	lateStop.Sequence, lateStop.AttemptID = 4, late.AttemptID
+	lateStop.MonotonicMS += 3
+	lateStop.UnixMS += 3
 	if err := s.Collect(ctx, "node", []usage.Event{late, stop, lateStop}); err != nil {
 		t.Fatal(err)
 	}
-	q.ToMS += 2
+	q.ToMS += 5
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.RunningMS != 2 {
 		t.Fatal("wrong start eligibility on replay", r, err)
 	}

@@ -27,6 +27,9 @@ case "$*" in
     printf '{"name":"%s","id":"opaque-id","status":"Active","labels":{"owner":"%s","gateway":"%s","placement":"%s","epoch":"%s"}}\n' \
       "$4" "$4" "${8#gateway=}" "${10#placement=}" "${12#epoch=}" > fixture-workspace
     read -r workspace < fixture-workspace
+    if [ -e replace-on-create ]; then
+      printf '%s%s%s\n' "${workspace%%opaque-id*}" replacement-id "${workspace#*opaque-id}" > fixture-workspace
+    fi
     printf '%s\n' "$workspace"
     ;;
   "workspace get ocw-"*" -o json")

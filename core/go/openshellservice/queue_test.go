@@ -358,6 +358,103 @@ func holdProviderSlots(t *testing.T, s *Service) (*heldCleanup, func()) {
 	return b, resume
 }
 
+func TestUnrelatedAdmissionDoesNotWaitForReleaseRetry(t *testing.T) {
+	s := queued(t, 2, 0)
+	ctx := t.Context()
+	token, _, err := s.guardWrite(ctx, "p0")
+	if err != nil || token == "" {
+		t.Fatal(err)
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, "SELECT FROM openshell_test.provider_writes WHERE placement='p0' FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+	s.releases.Store(token, completedWrite{id: "p0"})
+	deadline, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	other, _, err := s.guardWrite(deadline, "p1")
+	if err != nil || other == "" {
+		t.Fatal("unrelated admission blocked", err)
+	}
+	if err := s.releaseWrite("p1", other); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCancelledGuardAdmissionDoesNotOutliveRequest(t *testing.T) {
+	s := queued(t, 0, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var held []*pgxpool.Conn
+	defer func() {
+		for _, c := range held {
+			c.Release()
+		}
+	}()
+	for range s.db.Config().MaxConns {
+		c, err := s.db.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	entered, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		_, _, err := s.guardWriteUsing(ctx, "p0", func(ctx context.Context, token string, fn func(pgx.Tx) error) error {
+			close(entered)
+			return s.withGuardLock(ctx, token, fn)
+		})
+		done <- err
+	}()
+	<-entered
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("guard waited after cancellation")
+	}
+}
+
+func TestShutdownDrainsReleaseAfterProviderReturns(t *testing.T) {
+	s := queued(t, 1, 0)
+	ctx := t.Context()
+	if _, err := s.db.Exec(ctx, `CREATE SEQUENCE openshell_test.release_attempt;
+ CREATE FUNCTION openshell_test.fail_once() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN IF nextval('openshell_test.release_attempt')=1 THEN RAISE EXCEPTION 'retry'; END IF; RETURN OLD;END $$;
+ CREATE TRIGGER fail_once BEFORE DELETE ON openshell_test.provider_writes FOR EACH ROW EXECUTE FUNCTION openshell_test.fail_once()`); err != nil {
+		t.Fatal(err)
+	}
+	b := &heldCleanup{started: make(chan string, 1), resume: make(chan struct{})}
+	s.routes["node"] = route{"realm", b}
+	stop, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); s.Run(stop) }()
+	select {
+	case <-b.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing removal")
+	}
+	cancel()
+	close(b.resume)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown stalled")
+	}
+	var recovered bool
+	if err := s.db.QueryRow(ctx, `SELECT last_value>=2 AND NOT EXISTS (SELECT FROM openshell_test.provider_writes) FROM openshell_test.release_attempt`).Scan(&recovered); err != nil || !recovered {
+		t.Fatal("release not retried", err)
+	}
+}
+
 func TestQueueLeavesWorkForIdleReplica(t *testing.T) {
 	s := queued(t, 2, 2)
 	_, resume := holdProviderSlots(t, s)

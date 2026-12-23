@@ -98,6 +98,34 @@ BEGIN
     CREATE INDEX os_usage_clock ON openshell_test.usage_clock(observed_at);
  END IF;
 END $clock$;
+-- Older collectors may still finish a write during a rollout. A statement
+-- trigger also advances the clock for their batches, including disputes.
+CREATE OR REPLACE FUNCTION openshell_test.sync_usage_clock() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+ INSERT INTO openshell_test.usage_clock AS c(worker,observed_at)
+ SELECT worker,timestamptz 'epoch'+max((body->>'unixMs')::bigint)*interval '1 millisecond'
+ FROM new_facts GROUP BY worker ORDER BY worker
+ ON CONFLICT(worker) DO UPDATE SET observed_at=excluded.observed_at
+ WHERE c.observed_at<excluded.observed_at;
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER sync_usage_clock AFTER INSERT ON openshell_test.usage_events
+ REFERENCING NEW TABLE AS new_facts FOR EACH STATEMENT EXECUTE FUNCTION openshell_test.sync_usage_clock();
+CREATE OR REPLACE TRIGGER sync_usage_clock AFTER INSERT ON openshell_test.usage_disputes
+ REFERENCING NEW TABLE AS new_facts FOR EACH STATEMENT EXECUTE FUNCTION openshell_test.sync_usage_clock();
+CREATE OR REPLACE FUNCTION openshell_test.sync_conflict_clock() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+ INSERT INTO openshell_test.usage_clock AS c(worker,observed_at)
+ SELECT NEW.worker,timestamptz 'epoch'+max((fact->>'unixMs')::bigint)*interval '1 millisecond'
+ FROM jsonb_array_elements(NEW.conflict) fact HAVING count(*)>0
+ ON CONFLICT(worker) DO UPDATE SET observed_at=excluded.observed_at
+ WHERE c.observed_at<excluded.observed_at;
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER sync_conflict_clock AFTER INSERT OR UPDATE OF conflict ON openshell_test.usage_sources
+ FOR EACH ROW WHEN (NEW.conflict IS NOT NULL) EXECUTE FUNCTION openshell_test.sync_conflict_clock();
 `
 
 // Collect appends authenticated TEST facts for one boot, numbered from one.
@@ -373,10 +401,14 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
             SELECT true FROM openshell_test.usage_late_starts l
             WHERE (l.worker,l.boot,l.seq)=(u.worker,u.boot,u.seq)
         ),false) AS late_start FROM openshell_test.usage_events u
-        WHERE tenant=$1 AND builder=$2 AND NOT u.excluded
+        WHERE tenant=$1 AND builder=$2 AND NOT u.excluded AND NOT EXISTS (
+            SELECT 1 FROM openshell_test.usage_post_receipt m
+            WHERE (m.worker,m.boot,m.seq)=(u.worker,u.boot,u.seq))
         UNION ALL
         SELECT worker,boot,body,false FROM openshell_test.usage_disputes d
-        WHERE body->>'tenantId'=$1 AND body->>'builderId'=$2 AND NOT d.excluded
+        WHERE body->>'tenantId'=$1 AND body->>'builderId'=$2 AND NOT d.excluded AND NOT EXISTS (
+            SELECT 1 FROM openshell_test.usage_post_receipt_facts m
+            WHERE (m.worker,m.boot,m.digest)=(d.worker,d.boot,d.digest))
         UNION ALL
         SELECT s.worker,s.boot,d.fact,false FROM openshell_test.usage_sources s
         CROSS JOIN LATERAL (

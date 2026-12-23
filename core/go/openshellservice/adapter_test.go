@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -128,6 +129,36 @@ func (c delayedConfirmation) Ensure(ctx context.Context, t worker.Target) (strin
 	return id, c.onCreated(ctx)
 }
 
+func TestReplacementAfterCreateIsNeverAdoptedOrRemoved(t *testing.T) {
+	dir := t.TempDir()
+	s := processServiceAt(t, dir)
+	ctx := t.Context()
+	c := request(29)
+	if _, err := s.Command(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "replace-on-create"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := s.Reconcile(ctx, c.PlacementID); err == nil {
+			t.Fatal("adopted replacement")
+		}
+	}
+	if _, err := s.Command(ctx, pool.Command{Op: "release", PlacementID: c.PlacementID, Epoch: 1, Realm: "realm", WorkerID: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reconcile(ctx, c.PlacementID); err == nil {
+		t.Fatal("removed replacement")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "fixture-member")); !os.IsNotExist(err) {
+		t.Fatal("replacement received a grant", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "fixture-workspace")); err != nil || !strings.Contains(string(data), "replacement-id") {
+		t.Fatal("replacement missing", err)
+	}
+}
+
 func TestLateCLIConfirmation(t *testing.T) {
 	s := processService(t)
 	c := request(3)
@@ -164,7 +195,8 @@ func TestLateCLIConfirmation(t *testing.T) {
 // A provider can finish creating a workspace after an initial inventory
 // already showed absence. A new scan must invalidate the previous evidence.
 func TestLateProviderMaterialization(t *testing.T) {
-	s := processService(t)
+	dir := t.TempDir()
+	s := processServiceAt(t, dir)
 	ctx := t.Context()
 	c := request(14)
 	r, err := s.Command(ctx, c)
@@ -192,6 +224,11 @@ func TestLateProviderMaterialization(t *testing.T) {
 	}
 	if _, err = s.Verify(ctx, proof); !errors.Is(err, pool.ErrConflict) {
 		t.Fatal("accepted stale observation", err)
+	}
+	for _, name := range []string{"fixture-workspace", "fixture-member"} {
+		if data, err := os.ReadFile(filepath.Join(dir, name)); err != nil || len(data) > 0 {
+			t.Fatal("provider evidence survived recheck", name, err)
+		}
 	}
 	st, err := s.Inspect(ctx, p.PlacementID)
 	if err != nil || st.RemovedAt == nil || !st.RemovedAt.After(*first.RemovedAt) {
@@ -348,8 +385,13 @@ func TestBlockedCreateStopsAtReservationExpiry(t *testing.T) {
  WHERE id=$1`, c.PlacementID); err != nil {
 		t.Fatal(err)
 	}
+	st, err := s.Inspect(ctx, c.PlacementID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	earliest := st.Placement.ExpiresAt.Add(-100 * time.Millisecond)
 	latest := time.Now().Add(500 * time.Millisecond)
-	if err := s.Reconcile(ctx, c.PlacementID); !errors.Is(err, context.DeadlineExceeded) || provider.deadline.IsZero() || provider.deadline.After(latest) {
+	if err := s.Reconcile(ctx, c.PlacementID); !errors.Is(err, context.DeadlineExceeded) || provider.deadline.Before(earliest) || provider.deadline.After(latest) {
 		t.Fatalf("provider outlived remaining lease: deadline %v, latest %v, error %v", provider.deadline, latest, err)
 	}
 	state, err := s.Inspect(t.Context(), c.PlacementID)

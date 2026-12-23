@@ -177,8 +177,19 @@ func TestDrainRequiresCompleteCleanupBeforeRetireOrMove(t *testing.T) {
 		reject(t, s, invalid, now, pool.ErrInvalid)
 	}
 	receipt := verify(&pending)
+	// Persisting a receipt loses any process-local monotonic clock.
+	wall := time.Now()
+	receipt.Receipt.VerifiedAt = wall.Add(now.Sub(wall))
 	apply(t, s, receipt, now)
-	apply(t, s, receipt, now)
+	raw, err := json.Marshal(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replay pool.Command
+	if err := json.Unmarshal(raw, &replay); err != nil {
+		t.Fatal(err)
+	}
+	apply(t, s, replay, now)
 	apply(t, s, retire, now)
 	reject(t, s, register("worker-a", job), now, pool.ErrConflict)
 	apply(t, s, register("worker-b", job), now)

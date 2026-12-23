@@ -33,7 +33,7 @@ type route struct {
 	client backend
 }
 type Service struct {
-	releases sync.Map // token -> placement, only after provider return or failed admission
+	releases sync.Map // token -> completedWrite, only after provider return or failed admission
 	db       *pgxpool.Pool
 	routes   map[string]route
 	provider chan struct{}
@@ -62,6 +62,9 @@ CREATE TABLE IF NOT EXISTS openshell_test.placements (
 CREATE TABLE IF NOT EXISTS openshell_test.provider_writes (
  placement text PRIMARY KEY, realm text NOT NULL, creating boolean NOT NULL,
  token uuid NOT NULL DEFAULT gen_random_uuid(), started_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS openshell_test.provider_identity (
+ placement text PRIMARY KEY REFERENCES openshell_test.placements(id), workspace_id text NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS os_one_create ON openshell_test.provider_writes(realm) WHERE creating;
 -- Client cancellation cannot retract a COMMIT already sent. Recheck

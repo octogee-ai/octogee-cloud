@@ -158,7 +158,25 @@ func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
 	})
 	defer stopTimer()
 	var wg sync.WaitGroup
-	defer wg.Wait()
+	defer func() {
+		wg.Wait()
+		// In-flight calls can fail their first release after the periodic
+		// sweep has stopped. Give their tokens a separate, bounded drain.
+		drain, stop := context.WithTimeout(context.WithoutCancel(ctx), queueTimeout)
+		defer stop()
+		for drain.Err() == nil {
+			pending := false
+			s.releases.Range(func(_, _ any) bool { pending = true; return false })
+			if !pending {
+				return
+			}
+			s.retryReleases(drain)
+			select {
+			case <-drain.Done():
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}()
 	wg.Go(func() {
 		ticker := time.NewTicker(queuePoll)
 		defer ticker.Stop()

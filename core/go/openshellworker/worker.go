@@ -36,6 +36,9 @@ type Config struct {
 // Target comes from a durable reservation. Subject is the gateway attribution,
 // never the principal granted access. Pin WorkspaceID once Ensure succeeds.
 type Target struct {
+	// Remember the first observed ID even when a later inventory read
+	// fails. The controller persists it before allowing a retry.
+	ObserveWorkspace                                    func(string) `json:"-"`
 	Realm, Workspace, Subject, PlacementID, WorkspaceID string
 	Generation                                          uint64
 }
@@ -412,6 +415,9 @@ func (c *Client) Ensure(ctx context.Context, t Target) (string, error) {
 		if err != nil || decodeEvidence(raw, w) != nil || !matches(w, t) || observed[w.ID] {
 			return "", errPending
 		}
+		if t.ObserveWorkspace != nil {
+			t.ObserveWorkspace(w.ID)
+		}
 		t.WorkspaceID = w.ID
 		pinned, _, err := c.inventory(ctx, t, false)
 		if err != nil {
@@ -420,6 +426,9 @@ func (c *Client) Ensure(ctx context.Context, t Target) (string, error) {
 		if pinned == nil {
 			return "", errPending
 		}
+	}
+	if t.WorkspaceID == "" && t.ObserveWorkspace != nil {
+		t.ObserveWorkspace(w.ID)
 	}
 	t.WorkspaceID = w.ID
 	if err := c.empty(ctx, t); err != nil {
@@ -443,6 +452,9 @@ func (c *Client) Remove(ctx context.Context, t Target) error {
 	w, _, err := c.inventory(ctx, t, false)
 	if err != nil || w == nil {
 		return err
+	}
+	if t.WorkspaceID == "" && t.ObserveWorkspace != nil {
+		t.ObserveWorkspace(w.ID)
 	}
 	t.WorkspaceID = w.ID
 	if err := c.setMember(ctx, t, false); err != nil {

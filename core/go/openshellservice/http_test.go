@@ -71,6 +71,12 @@ func principal(role string) service.Principal {
 	return p
 }
 
+// In-memory recorders never block on network I/O.
+type deadlineWriter struct{ http.ResponseWriter }
+
+func (deadlineWriter) SetReadDeadline(time.Time) error  { return nil }
+func (deadlineWriter) SetWriteDeadline(time.Time) error { return nil }
+
 func post(h http.Handler, role, path, body string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest("POST", "https://pool.test/v1/"+path, strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
@@ -80,7 +86,7 @@ func post(h http.Handler, role, path, body string) *httptest.ResponseRecorder {
 		r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
 	}
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
+	h.ServeHTTP(deadlineWriter{w}, r)
 	return w
 }
 
@@ -216,7 +222,7 @@ func TestControllerExpiresDuringBodyRead(t *testing.T) {
 	body.until = time.Now().Add(250 * time.Millisecond)
 	leaf := &x509.Certificate{Raw: []byte("controller"), NotAfter: body.until}
 	r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
-	h.ServeHTTP(w, r)
+	h.ServeHTTP(deadlineWriter{w}, r)
 	if !body.read || w.Code != http.StatusForbidden || len(b.calls) != 0 {
 		t.Fatalf("read %v status %d calls %v", body.read, w.Code, b.calls)
 	}
@@ -285,6 +291,47 @@ func (w stalledWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
+type pipeResponse struct {
+	*httptest.ResponseRecorder
+	conn net.Conn
+}
+
+func (p pipeResponse) SetReadDeadline(d time.Time) error  { return p.conn.SetReadDeadline(d) }
+func (p pipeResponse) SetWriteDeadline(d time.Time) error { return p.conn.SetWriteDeadline(d) }
+func (p pipeResponse) Write(data []byte) (int, error)     { return p.conn.Write(data) }
+
+func TestStalledReportReleasesTenantWriterOnDeadline(t *testing.T) {
+	h, err := service.NewHandler(&largeReport{}, []service.Principal{principal("reporter")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"tenantId":"tenant-a","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, "POST", "https://pool.test/v1/report", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	leaf := &x509.Certificate{Raw: []byte("reporter"), NotAfter: time.Now().Add(time.Minute)}
+	req.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(pipeResponse{httptest.NewRecorder(), conn}, req) }()
+	first := make([]byte, 1)
+	peer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := peer.Read(first); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled write survived deadline")
+	}
+	if got := post(h, "reporter", "report", body); got.Code != 200 {
+		t.Fatal("tenant writer retained", got.Code)
+	}
+}
+
 func TestStalledReportWriterDoesNotHoldReportSlot(t *testing.T) {
 	a := principal("reporter")
 	b := a
@@ -301,7 +348,7 @@ func TestStalledReportWriterDoesNotHoldReportSlot(t *testing.T) {
 	r.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf}}}
 	w := stalledWriter{httptest.NewRecorder(), make(chan int, 1), make(chan struct{})}
 	done := make(chan struct{})
-	go func() { defer close(done); h.ServeHTTP(w, r) }()
+	go func() { defer close(done); h.ServeHTTP(deadlineWriter{w}, r) }()
 	defer func() { close(w.resume); <-done }()
 	select {
 	case n := <-w.started:
@@ -355,7 +402,7 @@ func TestSlowBodiesLeaveOtherOwnersAvailable(t *testing.T) {
 			leaf := &x509.Certificate{Raw: []byte(tc.role), NotAfter: time.Now().Add(time.Minute)}
 			r.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf}}}
 			done := make(chan struct{})
-			go func() { defer close(done); h.ServeHTTP(httptest.NewRecorder(), r) }()
+			go func() { defer close(done); h.ServeHTTP(deadlineWriter{httptest.NewRecorder()}, r) }()
 			defer func() { close(b.resume); <-done }()
 			select {
 			case <-b.started:
@@ -512,7 +559,7 @@ func TestVerifiedIssuerValidityPerRequest(t *testing.T) {
 		r.Header.Set("Content-Type", "application/json")
 		r.TLS = state
 		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
+		h.ServeHTTP(deadlineWriter{w}, r)
 		if w.Code != want {
 			t.Fatalf("got %d, want %d", w.Code, want)
 		}
@@ -535,6 +582,32 @@ func (*slowInspection) Inspect(ctx context.Context, _ string) (service.Status, e
 		return service.Status{}, nil
 	}
 }
+func TestOpaqueWriterRefusesUploadBeforeRead(t *testing.T) {
+	h, err := service.NewHandler(new(backend), []service.Principal{principal("verifier")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, resume := make(chan struct{}), make(chan struct{})
+	defer close(resume)
+	req := httptest.NewRequest("POST", "https://pool.test/v1/inspect", stalledBody{started, resume})
+	req.Header.Set("Content-Type", "application/json")
+	leaf := &x509.Certificate{Raw: []byte("verifier"), NotAfter: time.Now().Add(time.Hour)}
+	req.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(struct{ http.ResponseWriter }{w}, req) }()
+	select {
+	case <-started:
+		t.Fatal("unbounded read")
+	case <-done:
+		if w.Code != 503 {
+			t.Fatal(w.Code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("unbounded handler")
+	}
+}
+
 func TestStalledUploadReleasesVerifierLane(t *testing.T) {
 	h, err := service.NewHandler(new(backend), []service.Principal{principal("verifier")})
 	if err != nil {

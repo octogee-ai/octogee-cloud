@@ -555,6 +555,7 @@ func TestGuardCleanupRecoveredWithoutReleasingNewOwner(t *testing.T) {
 	if _, err := s.db.Exec(ctx, `ALTER TABLE openshell_test.offline_writes RENAME TO provider_writes`); err != nil {
 		t.Fatal(err)
 	}
+	s.retryReleases(ctx)
 	replacement, _, err := s.guardWrite(ctx, "p0")
 	if err != nil || replacement == "" || replacement == token {
 		t.Fatal("release was not retried", err)

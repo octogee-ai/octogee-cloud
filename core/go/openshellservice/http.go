@@ -221,7 +221,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if deadline, ok := ctx.Deadline(); ok && deadline.Before(readUntil) {
 		readUntil = deadline
 	}
-	if err := http.NewResponseController(w).SetReadDeadline(readUntil); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	controller := http.NewResponseController(w)
+	deadline, _ := ctx.Deadline()
+	if controller.SetReadDeadline(readUntil) != nil {
+		w.Header().Set("Connection", "close")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -233,8 +236,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if dec.Decode(new(json.RawMessage)) != io.EOF {
 			return false
 		}
-		err := http.NewResponseController(w).SetReadDeadline(time.Time{})
-		return err == nil || errors.Is(err, http.ErrNotSupported)
+		return controller.SetReadDeadline(time.Time{}) == nil
 	}
 	decode := func(v any) bool { return dec.Decode(v) == nil && finishBody() }
 	var dispatch func() (any, error)
@@ -347,6 +349,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
+	}
+	if controller.SetWriteDeadline(deadline) != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
 	}
 	// Bound the number of buffered report responses across pin rotation.
 	if writers := h.writing[p]; writers != nil {
