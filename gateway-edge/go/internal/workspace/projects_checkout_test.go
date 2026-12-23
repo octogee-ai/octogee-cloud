@@ -113,6 +113,8 @@ func newSharedCheckout(t *testing.T, kind, slug string) sharedCheckout {
 		f.git(c.remote, "config", "http.receivepack", "true")
 		c.checkout = f.projectCheckout(slug, name, repo, c.branch)
 	}
+	// Upkeep after a push would run on while the test's folders are removed.
+	f.git(c.remote, "config", "receive.autogc", "false")
 	f.git(c.checkout, "config", "user.name", "a")
 	f.git(c.checkout, "config", "user.email", "a@example.invalid")
 	f.git(c.checkout, "push", "-q", c.remote, c.branch)
@@ -411,27 +413,51 @@ func TestSaveAfterAnAbandonedPatchOrRebase(t *testing.T) {
 
 // Retired runtime markers switch the join from a rebase to a merge.
 func TestWorkspaceSaveThatMergesKeepsLocalFiles(t *testing.T) {
-	c := newSharedCheckout(t, "workspace", "stine")
-	c.edit(".gitignore", ".env\n"+workspaceMounted)
-	c.edit(workspaceMounted, "live")
-	c.git(c.checkout, "add", "-f", ".gitignore", workspaceMounted)
-	c.git(c.checkout, "commit", "-qm", "old marker")
-	c.git(c.checkout, "push", "-q", c.remote, "main")
-	c.git(c.checkout, "rm", "-q", "--cached", workspaceMounted)
-	c.git(c.checkout, "commit", "-qm", "retire marker")
-	c.arrive(".env", "theirs")
-	c.edit(".env", "local")
-	c.notPushed(nil, joinBlockedMsg+": .env")
-	if got := c.read(".env") + "|" + c.read(workspaceMounted); got != "local|live" {
-		t.Fatalf("local files were replaced: %q", got)
+	setup := func(t *testing.T, slug string) sharedCheckout {
+		c := newSharedCheckout(t, "workspace", slug)
+		c.edit(".gitignore", ".env\n"+workspaceMounted)
+		c.edit(workspaceMounted, "live")
+		c.edit("settings.env", "old")
+		c.git(c.checkout, "add", "-f", ".gitignore", workspaceMounted, "settings.env")
+		c.git(c.checkout, "commit", "-qm", "old marker")
+		c.git(c.checkout, "push", "-q", c.remote, "main")
+		c.git(c.checkout, "rm", "-q", "--cached", workspaceMounted)
+		c.git(c.checkout, "commit", "-qm", "retire marker")
+		return c
 	}
-	if err := os.Remove(filepath.Join(c.checkout, ".env")); err != nil {
-		t.Fatal(err)
-	}
-	c.saved()
-	if got := c.read(".env") + "|" + c.read(workspaceMounted) + "|" + c.published(workspaceMounted); got != "theirs|live|missing" {
-		t.Fatalf("got %q", got)
-	}
+	t.Run("a new file on the remote", func(t *testing.T) {
+		c := setup(t, "stine")
+		c.arrive(".env", "theirs")
+		c.edit(".env", "local")
+		c.notPushed(nil, joinBlockedMsg+": .env")
+		if got := c.read(".env") + "|" + c.read(workspaceMounted); got != "local|live" {
+			t.Fatalf("local files were replaced: %q", got)
+		}
+		if err := os.Remove(filepath.Join(c.checkout, ".env")); err != nil {
+			t.Fatal(err)
+		}
+		c.saved()
+		if got := c.read(".env") + "|" + c.read(workspaceMounted) + "|" + c.published(workspaceMounted); got != "theirs|live|missing" {
+			t.Fatalf("got %q", got)
+		}
+	})
+	t.Run("a file taken out of Git here and changed there", func(t *testing.T) {
+		c := setup(t, "synne")
+		c.arrive("settings.env", "theirs")
+		c.git(c.checkout, "rm", "-q", "--cached", "settings.env")
+		c.edit(".gitignore", "*.env\n"+workspaceMounted)
+		c.edit("settings.env", "local")
+		c.notPushed(nil, joinBlockedMsg+": settings.env")
+		if got := c.read("settings.env"); got != "local" {
+			t.Fatalf("the local file was lost: %q", got)
+		}
+	})
+	t.Run("the same new file on both sides", func(t *testing.T) {
+		c := setup(t, "siren")
+		c.arrive("plan.md", "same")
+		c.edit("plan.md", "same")
+		c.saved()
+	})
 }
 
 // A sync can move the private branch while the checkout has its own commits.

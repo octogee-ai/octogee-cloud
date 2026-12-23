@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1124,23 +1125,30 @@ func refuseUnsettledCheckout(ctx context.Context, runner GitRunner, dir string) 
 	return nil
 }
 
-// filesInTheWay names files on disk that HEAD does not have and that a join
-// adds, as listed by revs. Git would replace the ignored ones without a word.
-func filesInTheWay(ctx context.Context, runner GitRunner, dir, revs string) ([]string, *GitError) {
-	added, gerr := runner(ctx, dir, []string{"diff", "--name-only", "--no-ext-diff", "--no-renames", "--diff-filter=A", "-z", endOfOptions, revs}, "", DefaultGitCommitTimeout)
-	if gerr != nil && gerr.Code == ErrOutputTooLarge {
-		return nil, nil // Too many files to name must not stop every save.
+// filesInTheWay names files on disk that HEAD does not have and that joining
+// remote would replace, the ignored ones without a word from Git. A rebase
+// starts from all files of remote, a merge takes only what changed there.
+func filesInTheWay(ctx context.Context, runner GitRunner, dir, action, remote string) ([]string, *GitError) {
+	list := func(filter, revs string) ([]string, *GitError) {
+		out, gerr := runner(ctx, dir, []string{"diff", "--name-only", "--no-ext-diff", "--no-renames", "--diff-filter=" + filter, "-z", endOfOptions, revs}, "", DefaultGitCommitTimeout)
+		if gerr != nil && gerr.Code == ErrOutputTooLarge {
+			return nil, nil // Too many files to name must not stop every save.
+		}
+		return strings.Split(strings.TrimSuffix(out, "\x00"), "\x00"), gerr
 	}
+	names, gerr := list("A", "HEAD.."+remote)
 	if gerr != nil {
 		return nil, gerr
 	}
-	var names []string
-	for _, name := range strings.Split(strings.TrimSuffix(added, "\x00"), "\x00") {
-		if name != "" && holdsFile(dir, name) {
-			names = append(names, name)
-		}
+	names = slices.DeleteFunc(names, func(name string) bool { return name == "" || !holdsFile(dir, name) })
+	if len(names) == 0 || action != "merge" {
+		return names, nil
 	}
-	return names, nil
+	changed, gerr := list("AM", "HEAD..."+remote)
+	if gerr != nil {
+		return nil, gerr
+	}
+	return slices.DeleteFunc(names, func(name string) bool { return !slices.Contains(changed, name) }), nil
 }
 
 // holdsFile tells whether name is a file in dir itself. Behind a linked folder
@@ -1178,7 +1186,7 @@ func joinPushedCommits(ctx context.Context, runner GitRunner, dir, branch string
 	if _, gerr := runner(ctx, dir, []string{"merge-base", "--is-ancestor", remote, "HEAD"}, "", DefaultGitTimeout); gerr == nil {
 		return "" // A rebase would only take a merge made by hand apart again.
 	}
-	action, added := "rebase", "HEAD.."+remote
+	action := "rebase"
 	if kind == "workspace" {
 		// Never replay remote marker changes onto live runtime state. If
 		// only our side retired markers, rebase would first check out the
@@ -1194,11 +1202,10 @@ func joinPushedCommits(ctx context.Context, runner GitRunner, dir, branch string
 			} else if incoming != "" {
 				return runtimeMarkerMsg
 			}
-			// A merge adds only what is new on the remote.
-			action, added = "merge", "HEAD..."+remote
+			action = "merge"
 		}
 	}
-	if names, gerr := filesInTheWay(ctx, runner, dir, added); gerr != nil {
+	if names, gerr := filesInTheWay(ctx, runner, dir, action, remote); gerr != nil {
 		return describeGitError(gerr)
 	} else if len(names) > 0 {
 		return joinBlocked(names)
@@ -1333,7 +1340,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 		if _, berr := runner(ctx, dir, []string{"merge-base", "--is-ancestor", "HEAD", remoteRef}, "", DefaultGitTimeout); berr == nil {
 			if _, merr := runner(ctx, dir, []string{"merge", "--ff-only", "--no-overwrite-ignore", remoteRef}, "", DefaultGitCommitTimeout); merr != nil {
 				reason := describeGitError(merr)
-				if names, e := filesInTheWay(ctx, runner, dir, "HEAD.."+remoteRef); e == nil && len(names) > 0 {
+				if names, e := filesInTheWay(ctx, runner, dir, "merge", remoteRef); e == nil && len(names) > 0 {
 					reason = joinBlocked(names)
 				}
 				return CommitAndPushResult{
