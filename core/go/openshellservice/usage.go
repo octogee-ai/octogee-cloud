@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS openshell_test.usage_events (
     PRIMARY KEY(worker,boot,seq), FOREIGN KEY(worker,boot)
         REFERENCES openshell_test.usage_sources(worker,boot)
 );
-CREATE INDEX IF NOT EXISTS os_usage_scope ON openshell_test.usage_events(tenant,builder);
+
 -- Absence preserves the original eligibility of pre-upgrade starts.
 CREATE TABLE IF NOT EXISTS openshell_test.usage_late_starts (
     worker text NOT NULL, boot text NOT NULL, seq bigint NOT NULL,
@@ -60,8 +60,24 @@ CREATE TABLE IF NOT EXISTS openshell_test.usage_disputes (
     PRIMARY KEY(worker,boot,digest), FOREIGN KEY(worker,boot)
         REFERENCES openshell_test.usage_sources(worker,boot)
 );
-CREATE INDEX IF NOT EXISTS os_dispute_scope ON openshell_test.usage_disputes
-    ((body->>'tenantId'),(body->>'builderId'));
+-- Migrate once under the schema lock. Excluded rows stay available for
+-- idempotency and clock checks without occupying either owner index.
+DO $scope$
+BEGIN
+ IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='openshell_test.usage_events'::regclass AND attname='excluded' AND NOT attisdropped) THEN
+    ALTER TABLE openshell_test.usage_events ADD COLUMN excluded boolean NOT NULL DEFAULT false;
+    ALTER TABLE openshell_test.usage_disputes ADD COLUMN excluded boolean NOT NULL DEFAULT false;
+    UPDATE openshell_test.usage_events u SET excluded=true FROM openshell_test.usage_post_receipt r
+       WHERE (u.worker,u.boot,u.seq)=(r.worker,r.boot,r.seq);
+    UPDATE openshell_test.usage_disputes d SET excluded=true FROM openshell_test.usage_post_receipt_facts r
+       WHERE (d.worker,d.boot,d.digest)=(r.worker,r.boot,r.digest);
+    DROP INDEX IF EXISTS openshell_test.os_usage_scope;
+    DROP INDEX IF EXISTS openshell_test.os_dispute_scope;
+ END IF;
+END $scope$;
+CREATE INDEX IF NOT EXISTS os_usage_visible ON openshell_test.usage_events(tenant,builder) WHERE NOT excluded;
+CREATE INDEX IF NOT EXISTS os_dispute_visible ON openshell_test.usage_disputes
+    ((body->>'tenantId'),(body->>'builderId')) WHERE NOT excluded;
 CREATE INDEX IF NOT EXISTS os_dispute_placement_time ON openshell_test.usage_disputes
     ((body->>'placementId'),((body->>'unixMs')::bigint));
 -- Seed once under New's schema lock, including prior disputed batches.
@@ -148,8 +164,9 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 			// EXCEPT compares only two bounded batches. Exclude primary facts
 			// by sequence and index later disputes by the full JSONB payload,
 			// since several distinct observations may share one sequence.
-			_, err = tx.Exec(ctx, `INSERT INTO openshell_test.usage_disputes(worker,boot,digest,body)
-                SELECT $1,$2,sha256(convert_to(fact::text,'UTF8')),fact FROM (
+			_, err = tx.Exec(ctx, `INSERT INTO openshell_test.usage_disputes(worker,boot,digest,body,excluded)
+                SELECT $1,$2,sha256(convert_to(fact::text,'UTF8')),fact,
+                    fact IN (SELECT jsonb_array_elements($4::jsonb)) FROM (
                     SELECT jsonb_array_elements($3::jsonb)
                     EXCEPT
                     SELECT jsonb_array_elements(conflict) FROM openshell_test.usage_sources
@@ -158,7 +175,7 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
                 WHERE fact IS DISTINCT FROM (
                     SELECT body FROM openshell_test.usage_events
                     WHERE worker=$1 AND boot=$2 AND seq=(fact->>'sequence')::bigint
-                ) ON CONFLICT DO NOTHING`, workerID, first.BootID, batch)
+                ) ON CONFLICT DO NOTHING`, workerID, first.BootID, batch, markers.postReceipt)
 			// Commit the additional evidence before returning ErrConflict.
 			return err
 		}
@@ -171,16 +188,16 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 		// exact retry after a same-millisecond fence keeps its original status.
 		var inserted int64
 		err = tx.QueryRow(ctx, `WITH recorded AS (
-            INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
-            SELECT $1,$2,(e->>'sequence')::bigint,e->>'tenantId',e->>'builderId',(e->>'monotonicMs')::bigint,e
+            INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body,excluded)
+            SELECT $1,$2,(e->>'sequence')::bigint,e->>'tenantId',e->>'builderId',(e->>'monotonicMs')::bigint,e, e IN (SELECT jsonb_array_elements($5::jsonb))
             FROM jsonb_array_elements($3::jsonb) e ON CONFLICT DO NOTHING
-            RETURNING worker,boot,seq,body
+            RETURNING worker,boot,seq,body,excluded
         ), held AS (
             INSERT INTO openshell_test.usage_late_starts(worker,boot,seq)
             SELECT worker,boot,seq FROM recorded WHERE body IN (SELECT jsonb_array_elements($4::jsonb))
         ), rejected AS (
             INSERT INTO openshell_test.usage_post_receipt(worker,boot,seq)
-            SELECT worker,boot,seq FROM recorded WHERE body IN (SELECT jsonb_array_elements($5::jsonb))
+            SELECT worker,boot,seq FROM recorded WHERE excluded
         ) SELECT count(*) FROM recorded`, workerID, first.BootID, batch, markers.lateStarts, markers.postReceipt).Scan(&inserted)
 		if err != nil {
 			return err
@@ -356,14 +373,10 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
             SELECT true FROM openshell_test.usage_late_starts l
             WHERE (l.worker,l.boot,l.seq)=(u.worker,u.boot,u.seq)
         ),false) AS late_start FROM openshell_test.usage_events u
-        WHERE tenant=$1 AND builder=$2 AND NOT EXISTS (
-            SELECT 1 FROM openshell_test.usage_post_receipt r
-            WHERE (r.worker,r.boot,r.seq)=(u.worker,u.boot,u.seq))
+        WHERE tenant=$1 AND builder=$2 AND NOT u.excluded
         UNION ALL
         SELECT worker,boot,body,false FROM openshell_test.usage_disputes d
-        WHERE body->>'tenantId'=$1 AND body->>'builderId'=$2 AND NOT EXISTS (
-            SELECT 1 FROM openshell_test.usage_post_receipt_facts r
-            WHERE (r.worker,r.boot,r.digest)=(d.worker,d.boot,d.digest))
+        WHERE body->>'tenantId'=$1 AND body->>'builderId'=$2 AND NOT d.excluded
         UNION ALL
         SELECT s.worker,s.boot,d.fact,false FROM openshell_test.usage_sources s
         CROSS JOIN LATERAL (

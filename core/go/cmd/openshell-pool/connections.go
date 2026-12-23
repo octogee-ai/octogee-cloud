@@ -40,9 +40,10 @@ func newConnectionLimits(clients []service.Principal) *connectionLimits {
 }
 
 type socketLease struct {
-	pin    string
-	timer  *time.Timer
-	expiry *time.Timer
+	rejected, requested bool
+	pin                 string
+	timer               *time.Timer
+	expiry              *time.Timer
 }
 
 type transportKey struct{}
@@ -69,7 +70,9 @@ func (l *connectionLimits) state(c net.Conn, state http.ConnState) {
 		}
 		// Include TLS peers that keep a connection alive without ever
 		// sending a complete HTTP request (including HTTP/2 pings).
-		l.sockets[c] = &socketLease{timer: time.AfterFunc(15*time.Second, func() { closeTransport(c) })}
+		entry := new(socketLease)
+		l.sockets[c] = entry
+		entry.timer = time.AfterFunc(15*time.Second, func() { l.expireFirst(c, entry) })
 		l.mu.Unlock()
 	case http.StateClosed, http.StateHijacked:
 		l.mu.Lock()
@@ -82,6 +85,31 @@ func (l *connectionLimits) state(c net.Conn, state http.ConnState) {
 		}
 		l.mu.Unlock()
 	}
+}
+
+func (l *connectionLimits) expireFirst(c net.Conn, entry *socketLease) {
+	l.mu.Lock()
+	if l.sockets[c] != entry || entry.requested {
+		l.mu.Unlock()
+		return
+	}
+	entry.rejected = true
+	l.mu.Unlock()
+	closeTransport(c)
+}
+
+func (l *connectionLimits) beginRequest(c net.Conn) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry := l.sockets[c]
+	if entry == nil || entry.rejected || entry.pin == "" {
+		return false
+	}
+	if !entry.requested {
+		entry.requested = true
+		entry.timer.Stop()
+	}
+	return true
 }
 
 // ClientHelloInfo.Context ends when HandshakeContext returns. Only at
@@ -114,11 +142,10 @@ func (l *connectionLimits) handler(next http.Handler) http.Handler {
 			closeTransport(conn)
 			return
 		}
-		l.mu.Lock()
-		if entry := l.sockets[conn]; entry != nil {
-			entry.timer.Stop()
+		if !l.beginRequest(conn) {
+			closeTransport(conn)
+			return
 		}
-		l.mu.Unlock()
 		next.ServeHTTP(w, r)
 	})
 }
@@ -170,7 +197,7 @@ func (l *connectionLimits) admit(raw net.Conn, pin string, expiry time.Time) err
 		limit = 8
 	}
 	current, ok := l.sockets[raw]
-	if !ok || limit == 0 {
+	if !ok || limit == 0 || current.rejected {
 		return errors.New("unknown pool identity")
 	}
 	if current.pin == pin {
@@ -192,6 +219,7 @@ func (l *connectionLimits) admit(raw net.Conn, pin string, expiry time.Time) err
 		}
 	}
 	if same >= maxPerPin || group >= limit || (role == "reporter" && owner >= maxPerReporter) || (role == "worker" && owner >= maxPerPin) {
+		current.rejected = true
 		return errors.New("pool connection quota exhausted")
 	}
 	current.pin = pin

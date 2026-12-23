@@ -13,9 +13,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
 	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
@@ -31,6 +33,7 @@ type route struct {
 	client backend
 }
 type Service struct {
+	releases sync.Map // token -> placement, only after provider return or failed admission
 	db       *pgxpool.Pool
 	routes   map[string]route
 	provider chan struct{}
@@ -61,6 +64,26 @@ CREATE TABLE IF NOT EXISTS openshell_test.provider_writes (
  token uuid NOT NULL DEFAULT gen_random_uuid(), started_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS os_one_create ON openshell_test.provider_writes(realm) WHERE creating;
+-- Client cancellation cannot retract a COMMIT already sent. Recheck
+-- the previous lease when the server processes a confirmation or renewal.
+CREATE OR REPLACE FUNCTION openshell_test.check_prior_lease() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+ IF clock_timestamp() >= (OLD.body->>'expiresAt')::timestamptz THEN
+  RAISE EXCEPTION 'OpenShell lease expired at commit' USING ERRCODE='OS001';
+ END IF;
+ RETURN NULL;
+END $$;
+DO $constraint$
+BEGIN
+ IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='openshell_test.placements'::regclass AND tgname='os_lease_commit') THEN
+ CREATE CONSTRAINT TRIGGER os_lease_commit AFTER UPDATE ON openshell_test.placements
+ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+ WHEN (NEW.body->>'phase'='active' AND (OLD.body->>'phase'='reserved' OR
+  (OLD.body->>'phase'='active' AND (NEW.body->>'expiresAt')::timestamptz>(OLD.body->>'expiresAt')::timestamptz)))
+ EXECUTE FUNCTION openshell_test.check_prior_lease();
+ END IF;
+END $constraint$;
 CREATE INDEX IF NOT EXISTS os_workspace ON openshell_test.placements
  ((body->>'workspaceName'), ((body->>'epoch')::numeric) DESC);
 CREATE INDEX IF NOT EXISTS os_pending ON openshell_test.placements(retry_after,id)
@@ -155,9 +178,12 @@ func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config)
 		if err != nil {
 			return nil, err
 		}
-		c.Endpoint = endpoint
-		routes[id] = c
-		if !pool.ValidWorkerID(id) || realms[c.Realm] || endpoints[c.Endpoint] {
+		// Normalize only for ownership. Preserve absolute DNS resolution
+		// and the configured authority on the CLI transport.
+		stored := c
+		stored.Endpoint = endpoint
+		routes[id] = stored
+		if !pool.ValidWorkerID(id) || realms[c.Realm] || endpoints[endpoint] {
 			return nil, pool.ErrInvalid
 		}
 		client, err := worker.New(c)
@@ -167,7 +193,7 @@ func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config)
 		s.routes[id] = route{c.Realm, client}
 		s.renewal[id] = make(chan struct{}, 1)
 		realms[c.Realm] = true
-		endpoints[c.Endpoint] = true
+		endpoints[endpoint] = true
 	}
 	err := pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(1627,1)"); err != nil {
@@ -262,6 +288,10 @@ func (s *Service) lifecycleTx(ctx context.Context, fn func(*lifecycleTransaction
 		return err
 	}
 	if err := raw.Commit(tx.commitCtx); err != nil {
+		var dbErr *pgconn.PgError
+		if errors.As(err, &dbErr) && dbErr.Code == "OS001" {
+			return pool.ErrStale
+		}
 		return err
 	}
 	return rejection

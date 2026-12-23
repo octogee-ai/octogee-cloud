@@ -165,6 +165,7 @@ func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
 		for ctx.Err() == nil {
 			attempt, cancel := context.WithTimeout(ctx, queueTimeout)
 			_, err := s.Command(attempt, pool.Command{Op: "sweep"})
+			s.retryReleases(attempt)
 			cancel()
 			if err != nil && ctx.Err() == nil {
 				slog.Warn("OpenShell lease sweep unavailable")

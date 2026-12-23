@@ -1,6 +1,7 @@
 package openshellservice_test
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -533,6 +535,37 @@ func (*slowInspection) Inspect(ctx context.Context, _ string) (service.Status, e
 		return service.Status{}, nil
 	}
 }
+func TestStalledUploadReleasesVerifierLane(t *testing.T) {
+	h, err := service.NewHandler(new(backend), []service.Principal{principal("verifier")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 150*time.Millisecond)
+		defer cancel()
+		leaf := &x509.Certificate{Raw: []byte("verifier"), NotAfter: time.Now().Add(time.Minute)}
+		r.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf}}}
+		h.ServeHTTP(w, r.WithContext(ctx))
+	}))
+	defer srv.Close()
+	for range 3 {
+		conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := io.WriteString(conn, "POST /v1/inspect HTTP/1.1\r\nHost: fixture\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{"); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil || resp.StatusCode != http.StatusBadRequest {
+			t.Fatal(resp, err)
+		}
+		resp.Body.Close()
+	}
+}
+
 func TestHTTP1ReadDeadlineEndsWithBody(t *testing.T) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

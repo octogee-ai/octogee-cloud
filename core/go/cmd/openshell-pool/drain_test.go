@@ -25,7 +25,12 @@ func TestShutdownDrainsInFlightHandler(t *testing.T) {
 	draining := make(chan struct{})
 	server := &http.Server{TLSConfig: certs.TLS.Clone(), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(started)
-		<-draining
+		select {
+		case <-draining:
+		case <-time.After(2 * time.Second):
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
 		select {
 		case <-queueStopped:
 		case <-time.After(time.Second):
@@ -64,8 +69,13 @@ func TestShutdownDrainsInFlightHandler(t *testing.T) {
 	if code := <-status; code != http.StatusNoContent {
 		t.Errorf("active request cancelled during drain: %d", code)
 	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("server did not finish draining")
 	}
 }
 

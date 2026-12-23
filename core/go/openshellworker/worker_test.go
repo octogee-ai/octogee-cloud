@@ -109,6 +109,7 @@ func (p *provider) call(_ context.Context, args ...string) ([]byte, error) {
 			p.members = []member{}
 		}
 	default:
+		p.mutations = append(p.mutations, "unexpected:"+cmd)
 		return nil, fmt.Errorf("unexpected CLI invocation %s", cmd)
 	}
 	p.mutations = append(p.mutations, op)
@@ -141,7 +142,9 @@ func TestReplay(t *testing.T) {
 				}
 				a.WorkspaceID = id
 			}
-			if len(p.members) != 1 || p.members[0].Subject == a.Subject {
+			other := a
+			other.PlacementID = "other-placement"
+			if len(p.members) != 1 || p.members[0].Subject == a.Subject || p.members[0].Subject == MemberSubject(other) {
 				t.Fatal("expected placement-specific grant")
 			}
 			if op == "remove" || op == "delete" {

@@ -215,6 +215,16 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
+	// Bound body reads independently of server-wide deadlines. An HTTP/1
+	// background disconnect read must not time out during provider work.
+	readUntil := time.Now().Add(10 * time.Second)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(readUntil) {
+		readUntil = deadline
+	}
+	if err := http.NewResponseController(w).SetReadDeadline(readUntil); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, size))
 	dec.DisallowUnknownFields()
 	// Bound header and body reads, then let the operation context govern

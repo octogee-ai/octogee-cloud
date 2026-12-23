@@ -146,10 +146,11 @@ func TestReportConnectionsLeaveRenewalCapacity(t *testing.T) {
 }
 
 func TestRotationSharesRoleBudgetAndReleasesOnClose(t *testing.T) {
-	first, second := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	first, second, third := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32)
 	l := newConnectionLimits([]service.Principal{
-		{Role: "reporter", SHA256: fmt.Sprintf("%x", first)},
-		{Role: "reporter", SHA256: fmt.Sprintf("%x", second)},
+		{Role: "reporter", TenantID: "a", SHA256: fmt.Sprintf("%x", first)},
+		{Role: "reporter", TenantID: "b", SHA256: fmt.Sprintf("%x", second)},
+		{Role: "reporter", TenantID: "c", SHA256: fmt.Sprintf("%x", third)},
 	})
 	open := func() net.Conn {
 		c, peer := net.Pipe()
@@ -158,20 +159,31 @@ func TestRotationSharesRoleBudgetAndReleasesOnClose(t *testing.T) {
 		return c
 	}
 	var previous net.Conn
-	for range maxPerReporter {
-		previous = open()
-		if err := l.admit(previous, first, time.Now().Add(time.Hour)); err != nil {
-			t.Fatal(err)
+	for _, pin := range []string{first, second} {
+		for range maxPerReporter {
+			previous = open()
+			if err := l.admit(previous, pin, time.Now().Add(time.Hour)); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	next := open()
-	if l.admit(next, second, time.Now().Add(time.Hour)) == nil {
+	if l.admit(next, third, time.Now().Add(time.Hour)) == nil {
 		t.Fatal("rotation bypassed role budget")
 	}
 	l.state(previous, http.StateClosed)
-	if err := l.admit(next, second, time.Now().Add(time.Hour)); err != nil {
+	if l.admit(next, third, time.Now().Add(time.Hour)) == nil {
+		t.Fatal("rejected session acquired released slot")
+	}
+	next = open()
+	if err := l.admit(next, third, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal("closed connection kept a slot", err)
 	}
+	l.expireFirst(next, l.sockets[next])
+	if l.beginRequest(next) {
+		t.Fatal("expired first request dispatched")
+	}
+
 }
 
 func TestWorkerRotationPreservesOtherWorkers(t *testing.T) {
@@ -238,6 +250,7 @@ func TestIdentityBudgetStartsAfterHandshakeAndExpires(t *testing.T) {
 		t.Fatal("idle connection survived issuer expiry", err)
 	}
 	l.state(first, http.StateClosed)
+	c, _ = open()
 	if err := l.admit(c, replacement, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal("replacement blocked after expiry", err)
 	}

@@ -2,6 +2,8 @@ package openshellservice
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 const (
 	placementLock int64 = 1627
 	realmLock     int64 = 1628
+	guardLock     int64 = 1631
 )
 
 // Reconcile performs only empty-workspace operations. Workspace creation holds the
@@ -36,34 +39,76 @@ func (s *Service) reconcile(ctx context.Context, id string, renewal *pool.Comman
 // replica cannot supersede a live write on session loss. Never expire a
 // guard by wall time. A crashed owner requires proof of quiescence.
 func (s *Service) guardWrite(ctx context.Context, id string) (string, bool, error) {
-	var token string
-	var creating bool
-	// Do not lose the token when a request is cancelled between the
-	// autocommit and the response. Dispatch still checks the caller's
-	// context, and releases any acquired token on that path.
+	return s.guardWriteUsing(ctx, id, s.withGuardLock)
+}
+
+func (s *Service) guardWriteUsing(ctx context.Context, id string, run func(context.Context, string, func(pgx.Tx) error) error) (string, bool, error) {
+	var nonce [16]byte
+	rand.Read(nonce[:])
+	token := hex.EncodeToString(nonce[:])
+	var creating, owned bool
 	if err := ctx.Err(); err != nil {
 		return "", false, err
 	}
 	admission, cancel := context.WithTimeout(context.WithoutCancel(ctx), queueTimeout)
 	defer cancel()
-	err := s.db.QueryRow(admission, `INSERT INTO openshell_test.provider_writes(placement,realm,creating)
- SELECT id,body->>'realm',body->>'phase'='reserved' FROM openshell_test.placements
+	s.retryReleases(admission)
+	err := run(admission, token, func(tx pgx.Tx) error {
+		err := tx.QueryRow(admission, `INSERT INTO openshell_test.provider_writes(placement,realm,creating,token)
+ SELECT id,body->>'realm',body->>'phase'='reserved',$2::text::uuid FROM openshell_test.placements
  WHERE id=$1 AND body->>'phase' IN ('reserved','fenced') AND removed_at IS NULL
- ON CONFLICT DO NOTHING RETURNING token::text,creating`, id).Scan(&token, &creating)
-	if errors.Is(err, pgx.ErrNoRows) {
+ ON CONFLICT DO NOTHING RETURNING creating`, id, token).Scan(&creating)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		owned = err == nil
+		return err
+	})
+	if err != nil {
+		// Resolve a lost COMMIT response by the token generated before INSERT.
+		if owned {
+			err = errors.Join(err, s.releaseWrite(id, token))
+		}
+		return "", false, err
+	}
+	if !owned {
 		return "", false, nil
 	}
-	return token, creating, err
+	return token, creating, nil
+}
+
+// A new read-committed snapshot after the advisory wait sees the outcome
+// even if the first connection disappeared during commit.
+func (s *Service) withGuardLock(ctx context.Context, token string, fn func(pgx.Tx) error) error {
+	return pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))", token, guardLock); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
 }
 
 func (s *Service) releaseWrite(id, token string) error {
+	s.releases.Store(token, id)
 	ctx, cancel := context.WithTimeout(context.Background(), queueTimeout)
 	defer cancel()
-	tag, err := s.db.Exec(ctx, "DELETE FROM openshell_test.provider_writes WHERE placement=$1 AND token=$2::uuid", id, token)
-	if err == nil && tag.RowsAffected() != 1 {
-		return pool.ErrConflict
+	return s.finishRelease(ctx, id, token)
+}
+func (s *Service) finishRelease(ctx context.Context, id, token string) error {
+	err := s.withGuardLock(ctx, token, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, "DELETE FROM openshell_test.provider_writes WHERE placement=$1 AND token=$2::text::uuid", id, token)
+		return err
+	})
+	if err == nil {
+		s.releases.Delete(token)
 	}
 	return err
+}
+func (s *Service) retryReleases(ctx context.Context) {
+	s.releases.Range(func(key, value any) bool {
+		_ = s.finishRelease(ctx, value.(string), key.(string))
+		return ctx.Err() == nil
+	})
 }
 
 // stop prevents new work during queue shutdown. work gives provider calls

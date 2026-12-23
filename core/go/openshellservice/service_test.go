@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
@@ -494,10 +495,13 @@ func shiftedClock(t *testing.T, s *Service, sample time.Time) *Service {
 	return controller
 }
 
-type pauseCommit struct{ armed bool }
+type pauseCommit struct{ armed, provider bool }
 
 func (p *pauseCommit) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	if p.armed && data.SQL == "commit" {
+	if data.SQL == "SELECT pg_try_advisory_xact_lock(hashtextextended($1, $2))" {
+		p.provider = true
+	}
+	if p.armed && p.provider && data.SQL == "commit" {
 		p.armed = false
 		select {
 		case <-ctx.Done():
@@ -507,6 +511,90 @@ func (p *pauseCommit) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx
 	return ctx
 }
 func (*pauseCommit) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestGuardInsertCommitReplyLost(t *testing.T) {
+	s := queued(t, 0, 2)
+	ctx := t.Context()
+	lost := errors.New("lost commit response")
+	_, _, err := s.guardWriteUsing(ctx, "p0", func(ctx context.Context, token string, fn func(pgx.Tx) error) error {
+		if err := s.withGuardLock(ctx, token, fn); err != nil {
+			return err
+		}
+		var exists bool
+		if err := s.db.QueryRow(ctx, "SELECT EXISTS(SELECT FROM openshell_test.provider_writes WHERE token=$1::text::uuid)", token).Scan(&exists); err != nil || !exists {
+			t.Fatal("guard not committed", err)
+		}
+		return lost
+	})
+	if !errors.Is(err, lost) {
+		t.Fatal(err)
+	}
+	token, _, err := s.guardWrite(ctx, "p1")
+	if err != nil || token == "" {
+		t.Fatal("orphan blocked next creation", err)
+	}
+	if err := s.releaseWrite("p1", token); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGuardCleanupRecoveredWithoutReleasingNewOwner(t *testing.T) {
+	s := queued(t, 0, 2)
+	ctx := t.Context()
+	token, _, err := s.guardWrite(ctx, "p0")
+	if err != nil || token == "" {
+		t.Fatal("missing guard", err)
+	}
+	// Simulate a transient database error after provider completion.
+	if _, err := s.db.Exec(ctx, `ALTER TABLE openshell_test.provider_writes RENAME TO offline_writes`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.releaseWrite("p0", token); err == nil {
+		t.Fatal("expected cleanup failure")
+	}
+	if _, err := s.db.Exec(ctx, `ALTER TABLE openshell_test.offline_writes RENAME TO provider_writes`); err != nil {
+		t.Fatal(err)
+	}
+	replacement, _, err := s.guardWrite(ctx, "p0")
+	if err != nil || replacement == "" || replacement == token {
+		t.Fatal("release was not retried", err)
+	}
+	if err := s.releaseWrite("p0", token); err != nil {
+		t.Fatal(err)
+	}
+	if other, _, err := s.guardWrite(ctx, "p1"); err != nil || other != "" {
+		t.Fatal("stale release cleared new ownership", err)
+	}
+	if err := s.releaseWrite("p0", replacement); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestServerRejectsConfirmationWhenCommitArrivesAfterExpiry(t *testing.T) {
+	s := queued(t, 0, 1)
+	ctx := t.Context()
+	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{expiresAt}',to_jsonb(clock_timestamp()+interval '400 milliseconds')) WHERE id='p0'`); err != nil {
+		t.Fatal(err)
+	}
+	// The server receives both commands together. Sleep after dispatch,
+	// before the deferred check, as if the client lost its COMMIT reply.
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := transition(ctx, tx, pool.Command{Op: "confirm", WorkerID: "node", Realm: "realm", Epoch: 1, PlacementID: "p0", WorkspaceID: "uid"}); err != nil {
+		t.Fatal(err)
+	}
+	var pgErr *pgconn.PgError
+	if _, err := tx.Conn().Exec(ctx, "SELECT pg_sleep(0.5); COMMIT"); !errors.As(err, &pgErr) || pgErr.Code != "OS001" {
+		t.Fatal("deferred lease check", err)
+	}
+	st, err := s.Inspect(ctx, "p0")
+	if err != nil || st.Placement.Phase != "reserved" {
+		t.Fatal("expired confirmation committed", err, st)
+	}
+}
 
 func TestLeaseDeadlineFollowsConfirmationThroughCommit(t *testing.T) {
 	s := queued(t, 0, 1)

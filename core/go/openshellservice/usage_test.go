@@ -3,6 +3,7 @@ package openshellservice
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -409,6 +410,28 @@ func TestUsageExcludesPostReceiptFactsFromEvidence(t *testing.T) {
 	}
 	q.ToMS += 2000
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.BuilderMS != 0 || len(r.Sessions) != 0 {
+		t.Fatal(r, err)
+	}
+}
+
+func TestReportSkipsLargeExcludedHistory(t *testing.T) {
+	s, q, events := journal(t)
+	ctx := t.Context()
+	if err := s.Collect(ctx, "node", events); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body,excluded)
+ SELECT 'node','boot',i,'owner','builder',$2,$1::jsonb||jsonb_build_object('sequence',i),true FROM generate_series(3,50003) i`, events[1], events[1].MonotonicMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(ctx, "ANALYZE openshell_test.usage_events"); err != nil {
+		t.Fatal(err)
+	}
+	var plan string
+	if err := s.db.QueryRow(ctx, `EXPLAIN (FORMAT JSON) SELECT body FROM openshell_test.usage_events WHERE tenant='owner' AND builder='builder' AND NOT excluded LIMIT 50001`).Scan(&plan); err != nil || !strings.Contains(plan, "os_usage_visible") {
+		t.Fatal("visible history not indexed", err, plan)
+	}
+	if r, err := s.Report(ctx, q); err != nil || r.BuilderMS != 1250 || r.Pending != 0 {
 		t.Fatal(r, err)
 	}
 }
