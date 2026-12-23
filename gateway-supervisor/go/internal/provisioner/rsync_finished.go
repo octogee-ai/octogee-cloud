@@ -29,15 +29,34 @@ func (d *sharedDelivery) recordFinishedImport() error {
 }
 
 func readFinishedImport(openClawDir, slug string) (finishedImport, bool) {
-	var done finishedImport
+	if !HasMountedMarker(filepath.Join(openClawDir, "customers"), slug) {
+		return finishedImport{}, false
+	}
+	slot, err := publicationFile(openClawDir, slug, "publishing")
+	if err != nil {
+		return finishedImport{}, false
+	}
+	if _, err := os.Lstat(slot); !errors.Is(err, os.ErrNotExist) {
+		return finishedImport{}, false
+	}
+	if _, err := sourcetransferstage.SourceReceipt(openClawDir, slug); !errors.Is(err, os.ErrNotExist) {
+		return finishedImport{}, false
+	}
 	file, err := publicationFile(openClawDir, slug, finishedImportFile)
-	return done, err == nil && readReceipt(file, &done) == nil && done.Custody.Valid() && done.Authority != [32]byte{}
+	if err != nil {
+		return finishedImport{}, false
+	}
+	var done finishedImport
+	if err := readReceipt(file, &done); err != nil {
+		return finishedImport{}, false
+	}
+	return done, done.Custody.Valid() && done.Authority != [32]byte{}
 }
 
 func finishedImports(openClawDir string, pinned []string) map[string]string {
 	out := map[string]string{}
 	for _, slug := range pinned {
-		if done, ok := readFinishedImport(openClawDir, slug); ok && HasMountedMarker(filepath.Join(openClawDir, "customers"), slug) {
+		if done, ok := readFinishedImport(openClawDir, slug); ok {
 			out[slug] = done.Custody.MigrationID
 		}
 	}
@@ -49,7 +68,7 @@ func (m *MigrationHTTPState) importFinished(ctx context.Context, p transferReque
 		return false
 	}
 	users := filepath.Join(m.OpenClawDir, "customers")
-	if !HasMountedMarker(users, p.slug) || !IsMigratingInPinned(users, p.slug, MigratingInPinTTLMs-finishedImportMarginMs, time.Now().UnixMilli()) || m.Runtime.ActiveProvisioningFor(p.slug) != 0 {
+	if !IsMigratingInPinned(users, p.slug, MigratingInPinTTLMs-finishedImportMarginMs, time.Now().UnixMilli()) || m.Runtime.ActiveProvisioningFor(p.slug) != 0 {
 		return false
 	}
 	if permit, err := m.ReadImportPermit(ctx, p.slug); err != nil || permit != "permitted" {
@@ -57,16 +76,6 @@ func (m *MigrationHTTPState) importFinished(ctx context.Context, p transferReque
 	}
 	done, ok := readFinishedImport(m.OpenClawDir, p.slug)
 	if !ok {
-		return false
-	}
-	slot, err := publicationFile(m.OpenClawDir, p.slug, "publishing")
-	if err != nil {
-		return false
-	}
-	if _, err := os.Lstat(slot); !errors.Is(err, os.ErrNotExist) {
-		return false
-	}
-	if _, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, p.slug); !errors.Is(err, os.ErrNotExist) {
 		return false
 	}
 	claim, err := m.transferClaim(ctx, p.transferScope, false)
