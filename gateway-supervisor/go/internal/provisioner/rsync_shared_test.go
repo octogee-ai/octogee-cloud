@@ -781,12 +781,22 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	sourceRPC.connecting = true
 	call(from, "resume", resume, 409)
 	stops := sourceRPC.stops
-	check(from.checkDrainedChat(ctx, time.Second))
+	wait, err := from.checkDrainedChat(ctx, time.Second)
+	check(err)
+	wait()
 	if sourceRPC.started == 0 || sourceRPC.stops != stops {
 		t.Fatal("a resume waiting for its accounts to connect was undone")
 	}
 	sourceRPC.connecting = false
+	check(from.drainUserChat(ctx, scope.slug, "mig-next"))
+	starts := sourceRPC.started
+	call(from, "resume", resume, 409)
+	if sourceRPC.started != starts {
+		t.Fatal("a late resume started chat during the drain of the next move")
+	}
+	check(from.drainUserChat(ctx, scope.slug, scope.migration))
 	call(from, "resume", resume, 200)
+	sourceRPC.stops = 0
 	if len(from.verifiedExports) != 0 {
 		t.Fatal("resumed owner retained export proof")
 	}

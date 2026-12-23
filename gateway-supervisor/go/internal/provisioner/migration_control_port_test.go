@@ -28,6 +28,7 @@ type controlRPC struct {
 	events       []string
 	scheduler    []map[string]any
 	chat         *chatProcess
+	unconfigured string
 }
 
 func (r *controlRPC) record(event string) {
@@ -47,6 +48,7 @@ func (r *controlRPC) ConfigGet(context.Context) (ConfigGetResult, error) {
 		return ConfigGetResult{}, r.configErr
 	}
 	accounts := map[string]any{"chris-coach": map[string]any{}, "chris-proj-web": map[string]any{}, "dana-coach": map[string]any{}}
+	delete(accounts, r.unconfigured)
 	return ConfigGetResult{ConfigRevisionHash: "r1", AppliedConfigHash: "r1", Config: map[string]any{"channels": map[string]any{"mattermost": map[string]any{"accounts": accounts}}}}, nil
 }
 

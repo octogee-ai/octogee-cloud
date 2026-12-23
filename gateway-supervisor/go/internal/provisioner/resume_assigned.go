@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -73,13 +74,25 @@ func (m *MigrationHTTPState) setUserChannels(ctx context.Context, slug string, s
 }
 
 func (m *MigrationHTTPState) applyUserChannels(ctx context.Context, slug string, start bool, cfg ConfigGetResult) error {
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var failed error
+	return m.switchAccounts(ctx, configuredAccounts(cfg, slug), start)
+}
+
+func configuredAccounts(cfg ConfigGetResult, slug string) []string {
+	var ids []string
 	for id := range mattermostAccounts(cfg.Config) {
-		if !ownedAccount(id, slug) {
-			continue
+		if ownedAccount(id, slug) {
+			ids = append(ids, id)
 		}
+	}
+	return ids
+}
+
+func (m *MigrationHTTPState) switchAccounts(ctx context.Context, ids []string, start bool) error {
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	failed := make([]error, len(ids))
+	var wg sync.WaitGroup
+	for i, id := range ids {
 		wg.Go(func() {
 			var err error
 			if start {
@@ -88,14 +101,12 @@ func (m *MigrationHTTPState) applyUserChannels(ctx context.Context, slug string,
 				err = m.RPC.ChannelsStop(ctx, "mattermost", id)
 			}
 			if err != nil {
-				mu.Lock()
-				defer mu.Unlock()
-				failed = errors.Join(failed, fmt.Errorf("%s: %w", id, err))
+				failed[i] = fmt.Errorf("%s: %w", id, err)
 			}
 		})
 	}
 	wg.Wait()
-	return failed
+	return errors.Join(failed...)
 }
 
 func restoreEnabled(raw any) any {

@@ -961,7 +961,7 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 		_, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, env.Slug)
 		switch {
 		case err == nil:
-			if m.finalCandidate == nil || m.resumeDetached(r.Context(), transferScope{env.MigrationID, env.Slug, "final"}, m.finalCandidate.ops, func() { chat.resumed(env.MigrationID) }) != nil {
+			if m.finalCandidate == nil || chat.heldByOther(env.MigrationID) || m.resumeDetached(r.Context(), transferScope{env.MigrationID, env.Slug, "final"}, m.finalCandidate.ops, func() { chat.resumed(env.MigrationID) }) != nil {
 				busyImport(w)
 				return
 			}

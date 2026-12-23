@@ -185,9 +185,11 @@ func (s *chatSource) drain(migration, slug string) {
 
 func (s *chatSource) check() {
 	s.t.Helper()
-	if err := s.state.checkDrainedChat(s.t.Context(), time.Second); err != nil {
+	wait, err := s.state.checkDrainedChat(s.t.Context(), time.Second)
+	if err != nil {
 		s.t.Error(err)
 	}
+	wait()
 }
 
 func (s *chatSource) restartOpenClaw() {
@@ -244,6 +246,14 @@ func TestDrainedUsersChatStaysOffAcrossRestarts(t *testing.T) {
 		s.request("quiesce", "mig-a", "chris", http.StatusInternalServerError)
 		s.wantOn("chris-coach", "dana-coach")
 		s.rpc.chat.stuck = ""
+		s.check()
+		s.wantOn("dana-coach")
+	})
+	t.Run("an account that runs without being configured is stopped", func(t *testing.T) {
+		s := newChatSource(t)
+		s.drain("mig-a", "chris")
+		s.restartOpenClaw()
+		s.rpc.unconfigured = "chris-proj-web"
 		s.check()
 		s.wantOn("dana-coach")
 	})
@@ -471,22 +481,31 @@ func TestDrainedUsersDoNotHoldUpOthers(t *testing.T) {
 		s.drain("mig-b", "dana")
 		s.restartOpenClaw()
 		s.rpc.chat.stuck, s.rpc.chat.hangs = "chris-coach", true
-		done := make(chan struct{})
 		ctx, cancel := context.WithCancel(t.Context())
-		go func() { defer close(done); _ = s.state.checkDrainedChat(ctx, time.Minute) }()
-		deadline := time.Now().Add(10 * time.Second)
-		for !slices.Equal(s.rpc.chat.on(), []string{"chris-coach"}) {
-			if time.Now().After(deadline) {
-				t.Fatalf("still on: %v", s.rpc.chat.on())
+		var waits []func()
+		for range 2 {
+			wait, err := s.state.checkDrainedChat(ctx, time.Minute)
+			if err != nil {
+				t.Fatal(err)
 			}
-			time.Sleep(5 * time.Millisecond)
+			waits = append(waits, wait)
+			deadline := time.Now().Add(10 * time.Second)
+			for slices.Contains(s.rpc.chat.on(), "dana-coach") {
+				if time.Now().After(deadline) {
+					t.Fatalf("still on: %v", s.rpc.chat.on())
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			s.rpc.chat.start("dana-coach")
 		}
 		if !s.state.Lifecycle.configLock.tryLock() {
 			t.Fatal("a stop holds the config lock")
 		}
 		s.state.Lifecycle.configLock.unlock()
 		cancel()
-		<-done
+		for _, wait := range waits {
+			wait()
+		}
 	})
 	t.Run("a hanging assignment lookup delays only its own user", func(t *testing.T) {
 		s := newChatSource(t)
