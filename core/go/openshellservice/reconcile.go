@@ -61,6 +61,21 @@ func (s *Service) guardLease(ctx context.Context, c *pool.Command, run admission
 	token := newToken()
 	owned := false
 	err := run(ctx, token, func(tx pgx.Tx) error {
+		if c.Op == "check" {
+			// A fence may win the lock after this snapshot saw active.
+			// Return stale instead of turning the check into a removal.
+			var active bool
+			err := tx.QueryRow(ctx, `WITH claimed AS (
+ INSERT INTO openshell_test.lease_intents(placement,token)
+ SELECT id,$2::text::uuid FROM openshell_test.placements
+ WHERE id=$1 AND body->>'phase'='active' FOR UPDATE ON CONFLICT DO NOTHING RETURNING 1)
+ SELECT EXISTS(SELECT FROM claimed),EXISTS(SELECT FROM openshell_test.placements
+ WHERE id=$1 AND body->>'phase'='active')`, c.PlacementID, token).Scan(&owned, &active)
+			if err == nil && active && !owned {
+				return pool.ErrStale
+			}
+			return err
+		}
 		tag, err := tx.Exec(ctx, `INSERT INTO openshell_test.lease_intents(placement,token)
  SELECT id,$6::text::uuid FROM openshell_test.placements
  WHERE id=$1 AND body->>'phase'='active'
@@ -81,6 +96,9 @@ func (s *Service) guardLease(ctx context.Context, c *pool.Command, run admission
 			err = errors.Join(err, s.releaseWrite(c.PlacementID, token))
 		}
 		return "", err
+	}
+	if !owned {
+		return "", nil
 	}
 	return token, nil
 }
@@ -248,8 +266,13 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 	// successful transition may clear it once commit has become possible.
 	// If we lose the result, release and sweep still work, but no replica
 	// can renew the old lease even after a database clock rollback.
-	if renewal != nil {
-		token, err = s.guardLease(ctx, renewal, s.withGuardLock)
+	checking := renewal == nil && token == "" && claim == nil
+	if renewal != nil || checking {
+		intent := renewal
+		if checking {
+			intent = &pool.Command{Op: "check", PlacementID: id}
+		}
+		token, err = s.guardLease(ctx, intent, s.withGuardLock)
 		if err != nil {
 			return pool.Result{}, false, err
 		}
@@ -294,6 +317,11 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			var floor time.Time
 			err := tx.QueryRow(ctx, query, args...).Scan(&p, &now, &removed, &floor)
 			if errors.Is(err, pgx.ErrNoRows) {
+				return pool.ErrStale
+			}
+			// A read-only active check can observe irreversible expiry too.
+			// Never reuse its intent as a creation or removal guard.
+			if err == nil && renewal == nil && (p.Phase == "active" && (!checking || token == "") || checking && token != "" && p.Phase != "active") {
 				return pool.ErrStale
 			}
 			if err == nil && (p.Phase == "reserved" || p.Phase == "active") {
@@ -402,12 +430,14 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 		// control and placement lock waits inside the monotonic deadline
 		// even if PostgreSQL's wall clock stalls before expiry.
 		finishLease := func(c pool.Command) error {
-			r, err := transition(lease, tx, c)
+			leaseTx = tx
+			r, err := transitionAt(lease, tx, c, func(now time.Time) {
+				expired = expired || !now.Before(p.ExpiresAt)
+			})
 			if err != nil {
 				return err
 			}
 			result = r
-			leaseTx = tx
 			return lease.Err()
 		}
 		switch p.Phase {
@@ -461,7 +491,12 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			if p.Phase != "active" {
 				return pool.ErrStale
 			}
-			return observeClock(lease, tx, now, nil)
+			leaseTx = tx
+			if err := observeClock(lease, tx, now, nil); err != nil {
+				return err
+			}
+			released = true
+			return releaseIntent(lease, tx, id, token)
 		case "verified":
 			return nil
 		default:

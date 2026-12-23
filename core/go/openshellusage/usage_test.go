@@ -313,7 +313,9 @@ func TestCollisionsPreserveSharedClockDispute(t *testing.T) {
 	shifted.UnixMS++
 	rows = append(rows, shifted)
 	shifted.AttemptID = "another"
-	for _, input := range [][]usage.Event{rows, append(slices.Clone(rows), shifted)} {
+	sameClock := shifted
+	sameClock.UnixMS--
+	for _, input := range [][]usage.Event{rows, append(slices.Clone(rows), shifted), append(slices.Clone(rows), sameClock)} {
 		for range 2 {
 			if r := report(t, input, window); r.SessionMS != 0 || r.Pending == 0 {
 				t.Fatal("revived disputed session", r)

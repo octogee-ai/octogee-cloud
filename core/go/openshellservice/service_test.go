@@ -816,8 +816,38 @@ func TestExpiredObservationBlockedByControlLock(t *testing.T) {
 	}
 }
 
+func TestExpiredDuringCheckLosesObservation(t *testing.T) {
+	for _, timing := range []string{"BEFORE", "DEFERRED"} {
+		t.Run(timing, func(t *testing.T) {
+			s := processService(t)
+			ctx := t.Context()
+			c := confirmedLease(t, s)
+			ahead := shiftedClock(t, s, c.ExpiresAt.Add(-10*time.Second))
+			advanced := false
+			ahead.routes["node"] = route{"realm", delayedCheck{backend: s.routes["node"].client, after: func(context.Context) error {
+				s.mustExec(t, ctx, fmt.Sprintf(`CREATE OR REPLACE FUNCTION openshell_test.clock_timestamp() RETURNS timestamptz LANGUAGE SQL VOLATILE AS $$ SELECT '%s'::timestamptz $$`, c.ExpiresAt.Add(time.Second).UTC().Format(time.RFC3339Nano)))
+				advanced = true
+				return nil
+			}}}
+			s.mustExec(t, ctx, `CREATE FUNCTION openshell_test.fail_observation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'lost observation'; END $$`)
+			trigger := "TRIGGER fail_observation BEFORE UPDATE ON openshell_test.control"
+			if timing == "DEFERRED" {
+				trigger = "CONSTRAINT TRIGGER fail_observation AFTER UPDATE ON openshell_test.control DEFERRABLE INITIALLY DEFERRED"
+			}
+			s.mustExec(t, ctx, "CREATE "+trigger+" FOR EACH ROW EXECUTE FUNCTION openshell_test.fail_observation()")
+			if _, err := ahead.Command(ctx, c); !advanced || err == nil || !strings.Contains(err.Error(), "lost observation") {
+				t.Fatal("expected failed observation", err)
+			}
+			s.mustExec(t, ctx, "DROP TRIGGER fail_observation ON openshell_test.control")
+			if _, err := s.Command(ctx, c); !errors.Is(err, pool.ErrStale) {
+				t.Fatal("lease revived", err)
+			}
+		})
+	}
+}
+
 func TestLeaseDeadlineIncludesControlWait(t *testing.T) {
-	for _, op := range []string{"confirm", "renew"} {
+	for _, op := range []string{"confirm", "renew", "check"} {
 		t.Run(op, func(t *testing.T) {
 			s := configured(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
@@ -826,7 +856,7 @@ func TestLeaseDeadlineIncludesControlWait(t *testing.T) {
 			r, err := s.Command(ctx, request(1))
 			requireOK(t, err)
 			p := r.Placement
-			if op == "renew" {
+			if op != "confirm" {
 				requireOK(t, s.Reconcile(ctx, p.PlacementID))
 			}
 			// The database clock stalls just short of expiry. Only the
@@ -862,7 +892,7 @@ func TestLeaseDeadlineIncludesControlWait(t *testing.T) {
 			if err != nil || !st.Placement.ExpiresAt.Equal(p.ExpiresAt) || (op == "confirm" && st.Placement.Phase != "reserved") {
 				t.Fatal("late transition committed", st, err)
 			}
-			if op == "renew" {
+			if op != "confirm" {
 				_, err = back.Command(ctx, pool.Command{Op: "renew", WorkerID: p.WorkerID, Realm: p.Realm, PlacementID: p.PlacementID, Epoch: p.Epoch, ExpiresAt: p.ExpiresAt})
 			} else {
 				err = back.Reconcile(ctx, p.PlacementID)

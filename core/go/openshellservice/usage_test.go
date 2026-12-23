@@ -409,8 +409,23 @@ func TestReportSkipsLargeExcludedHistory(t *testing.T) {
 	requireOK(t, s.Collect(ctx, "node", events))
 	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body,excluded)
  SELECT 'node','boot',i,'owner','builder',$2,$1::jsonb||jsonb_build_object('sequence',i),true FROM generate_series(3,50003) i`, events[1], events[1].MonotonicMS)
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor)
+ SELECT 'node','retired-'||i,0 FROM generate_series(1,5001) i`)
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_post_receipt_facts
+ SELECT worker,boot,sha256(convert_to(($1::jsonb||jsonb_build_object('bootId',boot))::text,'UTF8'))
+ FROM openshell_test.usage_sources WHERE boot LIKE 'retired-%'`, events[1])
+	s.mustExec(t, ctx, `UPDATE openshell_test.usage_sources SET conflict=jsonb_build_array($1::jsonb||jsonb_build_object('bootId',boot)) WHERE boot LIKE 'retired-%'`, events[1])
+	var excluded int
+	requireOK(t, s.db.QueryRow(ctx, "SELECT count(*) FROM openshell_test.usage_disputes WHERE excluded").Scan(&excluded))
+	if excluded != 5001 {
+		t.Fatal("initial disputes missing visibility", excluded)
+	}
+	s.mustExec(t, ctx, "ANALYZE openshell_test.usage_disputes")
 	s.mustExec(t, ctx, "ANALYZE openshell_test.usage_events")
 	var plan string
+	if err := s.db.QueryRow(ctx, `EXPLAIN (FORMAT JSON) SELECT body FROM openshell_test.usage_disputes WHERE body->>'tenantId'='owner' AND body->>'builderId'='builder' AND NOT excluded LIMIT 50001`).Scan(&plan); err != nil || !strings.Contains(plan, "os_dispute_visible") {
+		t.Fatal("dispute visibility", plan, err)
+	}
 	if err := s.db.QueryRow(ctx, `EXPLAIN (FORMAT JSON) SELECT body FROM openshell_test.usage_events WHERE tenant='owner' AND builder='builder' AND NOT excluded LIMIT 50001`).Scan(&plan); err != nil || !strings.Contains(plan, "os_usage_visible") {
 		t.Fatal("visible history not indexed", err, plan)
 	}
@@ -631,7 +646,14 @@ func TestUsageSameMillisecondFenceDisputedReplay(t *testing.T) {
 			}
 		}
 	}
-	assertStored(additional)
+	assertStored(initial, additional)
+	// Reopen a pre-index journal. The original dispute is still in
+	// the source array, and exact primary copies must stay out.
+	s.mustExec(t, ctx, "DROP TRIGGER index_conflict ON openshell_test.usage_sources")
+	s.mustExec(t, ctx, "DELETE FROM openshell_test.usage_disputes WHERE body=$1::jsonb", initial)
+	_, err := New(ctx, s.db, testRoutes())
+	requireOK(t, err)
+	assertStored(initial, additional)
 	fence := time.UnixMilli(primary.UnixMS).UTC().Add(900 * time.Microsecond)
 	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{fencedAt}',to_jsonb($1::timestamptz))`, fence); err != nil {
 		t.Fatal(err)

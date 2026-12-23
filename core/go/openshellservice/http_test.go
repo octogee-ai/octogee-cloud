@@ -218,11 +218,30 @@ func TestUnsupportedDeadlinesAndCancelledUpload(t *testing.T) {
 	b := new(backend)
 	h, err := service.NewHandler(b, []service.Principal{principal("controller")})
 	requireOK(t, err)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.ServeHTTP(struct{ http.ResponseWriter }{w}, r)
 	}))
+	srv.Config.ConnContext = service.ConnectionContext
+	srv.Start()
 	defer srv.Close()
-	stalledInspection(t, srv, 503)
+	conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
+	requireOK(t, err)
+	defer conn.Close()
+	requireOK(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+	_, err = io.WriteString(conn, "POST /v1/inspect HTTP/1.1\r\nHost: fixture\r\nContent-Length: 10\r\n\r\n{")
+	requireOK(t, err)
+	buf := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(buf, nil)
+	requireOK(t, err)
+	defer resp.Body.Close()
+	if resp.StatusCode != 503 || !resp.Close {
+		t.Fatal(resp)
+	}
+	_, err = io.Copy(io.Discard, resp.Body)
+	requireOK(t, err)
+	if _, err := buf.ReadByte(); err != io.EOF {
+		t.Fatal("opaque connection not released", err)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	body := &delayedBody{Reader: strings.NewReader(`{"op":"sweep"}`), cancel: cancel}
@@ -642,11 +661,16 @@ func inspectionServer(h http.Handler, role string) *httptest.Server {
 
 func stalledInspection(t *testing.T, srv *httptest.Server, want int) {
 	t.Helper()
+	partialInspection(t, srv, want, "{")
+}
+
+func partialInspection(t *testing.T, srv *httptest.Server, want int, first string) {
+	t.Helper()
 	conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
 	requireOK(t, err)
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(2 * time.Second))
-	if _, err := io.WriteString(conn, "POST /v1/inspect HTTP/1.1\r\nHost: fixture\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{"); err != nil {
+	if _, err := io.WriteString(conn, "POST /v1/inspect HTTP/1.1\r\nHost: fixture\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n"+first); err != nil {
 		t.Fatal(err)
 	}
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
@@ -654,6 +678,20 @@ func stalledInspection(t *testing.T, srv *httptest.Server, want int) {
 		t.Fatal(resp, err)
 	}
 	resp.Body.Close()
+	if first == "!" && !resp.Close {
+		t.Fatal("reused malformed upload")
+	}
+}
+
+func TestMalformedStalledUpload(t *testing.T) {
+	h, err := service.NewHandler(new(backend), []service.Principal{principal("verifier")})
+	requireOK(t, err)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.TLS = clientState("verifier")
+		h.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	partialInspection(t, srv, 400, "!")
 }
 
 type cancelRead struct {

@@ -359,6 +359,10 @@ func (s *Service) apply(ctx context.Context, c pool.Command) (result pool.Result
 // Serialize the small worker/tenant counters. Load only the placements
 // affected by this command, keeping receipt history out of the hot row.
 func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, error) {
+	return transitionAt(ctx, tx, c, nil)
+}
+
+func transitionAt(ctx context.Context, tx pgx.Tx, c pool.Command, observe func(time.Time)) (pool.Result, error) {
 	var state pool.State
 	var now time.Time
 	var empty pool.Result
@@ -458,6 +462,10 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 	var usageAt *time.Time
 	if err := tx.QueryRow(ctx, "SELECT clock_timestamp(), "+usageFloor).Scan(&now, &usageAt); err != nil {
 		return empty, err
+	}
+	// Preserve an observed expiry even if the clock write or commit fails.
+	if observe != nil {
+		observe(now)
 	}
 	if usageAt != nil && now.Before(*usageAt) {
 		return empty, pool.ErrStale

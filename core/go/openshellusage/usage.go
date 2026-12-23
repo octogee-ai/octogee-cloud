@@ -142,10 +142,11 @@ func pairBoot(boot []*Event, q Query) (map[attempt]evidence, bool, error) {
 		return nil, false, nil
 	}
 	pairs := make(map[attempt]evidence, len(boot)/2)
-	// For each possible UTC anchor, retain the earliest feasible last
-	// timestamp. A later candidate can never enable more future sequences.
-	previous, next := map[int64]int64{}, map[int64]int64{}
-	first := true
+	// An additional delivery may add uncertainty, never erase a
+	// contradiction already observed on this boot.
+	anchor := boot[0].UnixMS - boot[0].MonotonicMS
+	var previous int64
+	conflict := false
 	for len(boot) > 0 {
 		end := 1
 		collision := false
@@ -160,17 +161,15 @@ func pairBoot(boot []*Event, q Query) (map[attempt]evidence, bool, error) {
 		if !collision {
 			deliveries = deliveries[:1]
 		}
-		clear(next)
+		latest := previous
 		for _, e := range deliveries {
 			if err := Validate(*e); err != nil {
 				return nil, false, err
 			}
-			anchor := e.UnixMS - e.MonotonicMS
-			if lower, ok := previous[anchor]; first || ok && e.MonotonicMS >= lower {
-				if best, seen := next[anchor]; !seen || e.MonotonicMS < best {
-					next[anchor] = e.MonotonicMS
-				}
+			if e.UnixMS-e.MonotonicMS != anchor || e.MonotonicMS < previous {
+				conflict = true
 			}
+			latest = max(latest, e.MonotonicMS)
 			if e.TenantID != q.TenantID || e.BuilderID != q.BuilderID {
 				continue
 			}
@@ -187,10 +186,9 @@ func pairBoot(boot []*Event, q Query) (map[attempt]evidence, bool, error) {
 			*endpoint = e
 			pairs[key] = p
 		}
-		first = false
-		previous, next = next, previous
+		previous = latest
 	}
-	return pairs, len(previous) == 0, nil
+	return pairs, conflict, nil
 }
 
 type projection struct {

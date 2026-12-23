@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -83,6 +84,14 @@ func indexPrincipals(clients []Principal) (map[[32]byte]Principal, error) {
 	return indexed, nil
 }
 
+type transportKey struct{}
+
+// ConnectionContext preserves the HTTP/1 read deadline fallback through
+// opaque middleware. Configure a finite Server.ReadTimeout as a backstop.
+func ConnectionContext(ctx context.Context, conn net.Conn) context.Context {
+	return context.WithValue(ctx, transportKey{}, conn)
+}
+
 func NewHandler(api API, clients []Principal) (http.Handler, error) {
 	if api == nil {
 		return nil, errors.New("missing service")
@@ -153,16 +162,32 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	deadline, _ := ctx.Deadline()
 	// A backend may run to its deadline. Reserve a bounded second to
 	// send its result, including a timeout response, before starting it.
-	if controller.SetWriteDeadline(deadline.Add(time.Second)) != nil {
-		w.Header().Set("Connection", "close")
+	if controller.SetWriteDeadline(deadline.Add(time.Second)) != nil || controller.SetReadDeadline(readUntil) != nil {
+		// Even ErrAbortHandler drains unread HTTP/1 bodies. Expire the
+		// underlying read without affecting other HTTP/2 streams.
+		if r.ProtoMajor == 1 {
+			if conn, ok := r.Context().Value(transportKey{}).(net.Conn); ok {
+				if conn.SetReadDeadline(time.Now()) != nil {
+					_ = conn.Close()
+				}
+			}
+			w.Header().Set("Connection", "close")
+		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	if controller.SetReadDeadline(readUntil) != nil {
+	// Until EOF is verified, all early exits must terminate HTTP/1
+	// without draining a stalled or malformed upload.
+	bodyDone := false
+	closeOnError := r.ProtoMajor == 1 && w.Header().Get("Connection") == ""
+	if closeOnError {
 		w.Header().Set("Connection", "close")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
 	}
+	defer func() {
+		if !bodyDone {
+			_ = controller.SetReadDeadline(time.Now())
+		}
+	}()
 	if r.Method != http.MethodPost || r.URL.RawQuery != "" || r.URL.RawPath != "" {
 		http.NotFound(w, r)
 		return
@@ -277,7 +302,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return false
 		}
 		joinRead()
-		return controller.SetReadDeadline(time.Time{}) == nil
+		bodyDone = controller.SetReadDeadline(time.Time{}) == nil
+		if bodyDone && closeOnError {
+			w.Header().Del("Connection")
+		}
+		return bodyDone
 	}
 	decode := func(v any) bool { return dec.Decode(v) == nil && finishBody() }
 	var dispatch func() (any, error)
