@@ -218,10 +218,8 @@ func TestPostgresWorkspaceAccess(t *testing.T) {
 	// ended, including those of other test packages.
 	reportable := func() {
 		t.Helper()
-		var after string
-		must(pool.QueryRow(ctx, "SELECT pg_current_xact_id()::text").Scan(&after))
 		for passed := false; !passed; {
-			must(pool.QueryRow(ctx, "SELECT pg_snapshot_xmin(pg_current_snapshot()) > $1::text::xid8", after).Scan(&passed))
+			must(pool.QueryRow(ctx, "SELECT pg_snapshot_xmin(pg_current_snapshot()) > (SELECT txid FROM "+schema+".change_log ORDER BY txid DESC LIMIT 1)").Scan(&passed))
 			if !passed {
 				time.Sleep(50 * time.Millisecond)
 			}

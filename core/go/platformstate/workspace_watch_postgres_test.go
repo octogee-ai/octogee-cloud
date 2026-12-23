@@ -2,8 +2,12 @@ package platformstate
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestPostgresWorkspaceAccessWatches(t *testing.T) {
@@ -79,6 +83,20 @@ func nextWorkspaceEvent(t *testing.T, ctx context.Context, sub *WatchSubscriptio
 	return WatchEvent{}
 }
 
+type watchPollTracer chan struct{}
+
+func (polls watchPollTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(q.SQL, "AS regressed") {
+		select {
+		case polls <- struct{}{}:
+		default:
+		}
+	}
+	return ctx
+}
+
+func (watchPollTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
 func TestPostgresWatchReportsAChangeAfterAnOlderTransactionEnds(t *testing.T) {
 	db, cleanup := openTestPool(t, "go_watch_older_transaction")
 	defer cleanup()
@@ -91,7 +109,13 @@ func TestPostgresWatchReportsAChangeAfterAnOlderTransactionEnds(t *testing.T) {
 		}
 	}
 	must(db.Workspaces.Put(ctx, map[string]any{"slug": "alice", "id": "ws1", "ownerUid": "owner", "ownerActive": true}))
-	sub, err := db.Watch(ctx, WatchRequest{Aggregate: "workspaceMembers"}, WatchOptions{PollInterval: 50 * time.Millisecond})
+	polls := make(watchPollTracer)
+	cfg := db.Pool().Config()
+	cfg.ConnConfig.Tracer = polls
+	watchPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	must(err)
+	defer watchPool.Close()
+	sub, err := NewStore(StoreOptions{Pool: watchPool, Schema: db.Schema()}).Watch(ctx, WatchRequest{Aggregate: "workspaceMembers"}, WatchOptions{PollInterval: 50 * time.Millisecond})
 	must(err)
 	defer sub.Close()
 	nextWorkspaceEvent(t, ctx, sub, WatchEventSnapshot)
@@ -102,12 +126,20 @@ func TestPostgresWatchReportsAChangeAfterAnOlderTransactionEnds(t *testing.T) {
 	_, err = older.Exec(ctx, "SELECT pg_current_xact_id()")
 	must(err)
 	must(db.Workspaces.PutMember(ctx, map[string]any{"workspaceSlug": "alice", "uid": "u2", "role": "member", "canonicalSource": "mattermost-general", "canonicalState": "active"}))
+	// The second poll to start proves that the first one finished.
+	for range 2 {
+		select {
+		case <-polls:
+		case err := <-sub.Errors:
+			t.Fatal(err)
+		case <-ctx.Done():
+			t.Fatal("watch stopped polling")
+		}
+	}
 	select {
 	case ev := <-sub.Events:
 		t.Fatalf("reported %+v while an older transaction could still commit", ev.Changes)
-	case err := <-sub.Errors:
-		t.Fatal(err)
-	case <-time.After(500 * time.Millisecond):
+	default:
 	}
 	must(older.Rollback(ctx))
 	ev := nextWorkspaceEvent(t, ctx, sub, WatchEventChanges)
