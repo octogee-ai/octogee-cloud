@@ -207,6 +207,7 @@ func confirmImportPins(ctx context.Context, tx *platformstate.Store, id, pod str
 	}
 	owners := map[string]bool{}
 	seenPins := map[string]bool{}
+	betweenAttempts := ""
 	for _, slug := range pins {
 		if slug == "" || seenPins[slug] {
 			return errImportPending
@@ -216,10 +217,16 @@ func confirmImportPins(ctx context.Context, tx *platformstate.Store, id, pod str
 		if allowConcurrentTarget {
 			if peer, active := activePeersBySlug[slug]; active {
 				if !ok {
-					if peer.Input["durableRebuild"] == nil && activeLiveTaskBySlug[slug] {
-						continue
+					if peer.Input["durableRebuild"] != nil {
+						return errImportPending
 					}
-					return errImportPending
+					if !activeLiveTaskBySlug[slug] {
+						if betweenAttempts != "" {
+							return errImportPending
+						}
+						betweenAttempts = slug
+					}
+					continue
 				}
 				if a.UID == textField(peer.Input, "uid") && value(a.UpdatedByOperationID) == peer.ID && a.Source == "migrate-user" && a.Epoch >= 1 && a.SharedSurgeForwardRecovery == nil &&
 					(a.State == "migrating" || a.State == "serving" && peer.CutoverCommittedAt != nil) {

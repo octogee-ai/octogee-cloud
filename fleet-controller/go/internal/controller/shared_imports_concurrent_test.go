@@ -255,9 +255,36 @@ func testConcurrentSharedDrainAdmission(t *testing.T, d *deploymentReconciler, f
 	check(d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming))
 
 	check(db.MigrationTasks.Finish(ctx, liveTaskID, platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "att-1", LeaseOwner: leaseOwner}, 12, nil))
+	check(d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming))
+	dstGate.customers = []string{completedSlug, peerSlug, livePeerSlug}
+	check(d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming))
+	dstGate.pins = []string{completedSlug, peerSlug}
 	if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {
-		t.Fatal("accepted live peer pin without active migration task")
+		t.Fatal("accepted an unassigned mounted user without an import pin")
 	}
+	const secondSlug = "concurrentsecond"
+	check(db.Journal.CreateOperation(ctx, rec{
+		"id": "concurrent-second-move", "kind": "migrate-user", "status": "running", "origin": "automatic", "createdAt": 12, "createdBy": "glm-controller-placement-policy", "steps": []any{},
+		"inputUid": "concurrent-second-uid",
+		"input":    rec{"source": "continuous-placement-policy", "uid": "concurrent-second-uid", "userSlug": secondSlug, "fromGatewayId": from, "toGatewayId": to},
+		"output":   rec{"sharedMoveVersion": "1"},
+	}))
+	dstGate.pins = []string{completedSlug, peerSlug, livePeerSlug, secondSlug}
+	for _, mounted := range [][]string{{completedSlug, peerSlug, livePeerSlug}, {completedSlug, peerSlug, livePeerSlug, secondSlug}} {
+		dstGate.customers = mounted
+		if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {
+			t.Fatal("accepted two users between transfer attempts")
+		}
+	}
+	check(db.Journal.DeleteOperation(ctx, "concurrent-second-move"))
+	dstGate.customers = []string{completedSlug, peerSlug, livePeerSlug}
+	dstGate.pins = []string{completedSlug, peerSlug, livePeerSlug}
+	check(db.Journal.PatchOperation(ctx, livePeerOpID, rec{"status": "failed"}, nil))
+	if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {
+		t.Fatal("accepted a mounted user whose move is no longer open")
+	}
+	check(db.Journal.PatchOperation(ctx, livePeerOpID, rec{"status": "running"}, nil))
+	dstGate.customers = []string{completedSlug, peerSlug}
 	check(db.MigrationTasks.Claim(ctx, platformstate.MigrationTransferTask{
 		ID: wrongSrcTaskID, Kind: "rsync-import", MigrationID: "mig-" + livePeerOpID, Slug: livePeerSlug, Mode: "pre",
 		SourceGatewayID: "other-shared", TargetGatewayID: to, Status: "running", Attempt: 1, AttemptID: "att-1", LeaseOwner: &leaseOwner, CreatedAt: 11, UpdatedAt: 11, StartedAt: 11,

@@ -619,6 +619,11 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 			return err
 		}
 	}
+	if d.builder == nil {
+		if err := d.recordFinishedImport(); err != nil {
+			return err
+		}
+	}
 	if err := d.tx.finishFiles(ctx); err != nil {
 		return err
 	}

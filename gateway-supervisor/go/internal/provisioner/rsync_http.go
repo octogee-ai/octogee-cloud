@@ -219,7 +219,8 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 		return
 	}
 	defer m.unlockOperation(p.slug, podWide)
-	if !m.untouchedTarget(r.Context(), p.slug) && !m.resumableFinalPublication(r.Context(), p) {
+	finished := m.importFinished(r.Context(), p)
+	if !finished && !m.untouchedTarget(r.Context(), p.slug) && !m.resumableFinalPublication(r.Context(), p) {
 		busyImport(w)
 		return
 	}
@@ -239,6 +240,10 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 	if prev != nil {
 		m.clearReceivingIf(p.slug, prev)
 		prev.close()
+	}
+	if finished {
+		writeJSON(w, 200, map[string]any{"migrationId": p.migration, "slug": p.slug, "imported": true, "finished": true})
+		return
 	}
 	var final *transferClaim
 	var surge *configuredSurge
