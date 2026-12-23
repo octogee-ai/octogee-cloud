@@ -162,7 +162,7 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 	}
 	if err := p.eligible(u); err != nil {
 		var refusal *HTTPRefusalError
-		if m.Source == placementSource && errors.As(err, &refusal) {
+		if m.Drain && errors.As(err, &refusal) {
 			return hold(asString(refusal.Body["reason"]))
 		}
 		return "", err

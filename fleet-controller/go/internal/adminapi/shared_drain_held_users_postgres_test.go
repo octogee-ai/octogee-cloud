@@ -173,6 +173,9 @@ func TestPostgresSharedDrainRefusalScope(t *testing.T) {
 		{"account is suspended", "user-held", func(f sharedDrainFixture) {
 			patch(f, placementRow{"accountLifecycle": placementRow{"status": "suspended"}})
 		}},
+		{"runtime reset is not acknowledged", "user-held", func(f sharedDrainFixture) {
+			f.check(f.db.Users.SetFence(f.t.Context(), uid, "runtimeReset", placementRow{"operationId": "reset", "status": "pending", "generation": 1}, "absent"))
+		}},
 		{"user setup failed", "user-held", func(f sharedDrainFixture) {
 			patch(f, placementRow{"openclaw": placementRow{"status": "failed"}})
 		}},
