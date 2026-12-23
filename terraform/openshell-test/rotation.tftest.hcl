@@ -250,6 +250,10 @@ override_data {
   values = { disk_id = "654322", source_image_id = "2234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-beta"] }
 }
 override_data {
+  target = data.google_compute_disk.boot_handoff["beta"]
+  values = { disk_id = "654322", source_image_id = "2234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-beta"] }
+}
+override_data {
   target = data.google_compute_instance.stopping["beta"]
   values = { instance_id = "456789012346", boot_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-boot" }], metadata = { octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-beta-bootstrap-g1/versions/1", octogee-worker-id = "beta", octogee-worker-realm = "test-beta", octogee-boot-image-id = "2234567890123456789" } }
 }
@@ -260,6 +264,10 @@ override_resource {
 }
 override_data {
   target = data.google_compute_disk.boot_attached["alpha"]
+  values = { disk_id = "654320", source_image_id = "1234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
+}
+override_data {
+  target = data.google_compute_disk.boot_handoff["alpha"]
   values = { disk_id = "654320", source_image_id = "1234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
 }
 override_data {
@@ -335,5 +343,10 @@ override_data {
 
 override_data {
   target = data.google_compute_instance.handoff["beta"]
-  values = { instance_id = "456789012346", metadata = { octogee-offline = "456789012346:654323", octogee-state-disk-id = "654323" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+  values = { tags = [], boot_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-boot" }], current_status = "RUNNING", instance_id = "456789012346", metadata = { octogee-offline = "456789012346:654323", octogee-state-disk-id = "654323" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+}
+
+override_data {
+  target = data.google_compute_instance.started["beta"]
+  values = { tags = [], boot_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-boot" }], current_status = "RUNNING", instance_id = "456789012346", metadata = { octogee-offline = "456789012346:654323", octogee-state-disk-id = "654323" }, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
 }

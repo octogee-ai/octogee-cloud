@@ -7,6 +7,9 @@ import sys
 
 def isolated(request, read):
     project, worker = request["project"], request["worker"]
+    tags = json.loads(request["tags"])
+    if not isinstance(tags, list) or not all(isinstance(tag, str) and tag for tag in tags):
+        return False
     account = f"os-test-{worker}@{project}.iam.gserviceaccount.com"
     principal = "serviceAccount:" + account
     prefix = f"openshell-test-{worker}"
@@ -18,11 +21,19 @@ def isolated(request, read):
         targets = rule.get("targetServiceAccounts", [])
         if targets and account not in targets:
             continue
+        # A target tag selects VMs, unlike a source tag which only
+        # narrows possible peers and cannot exclude this worker.
+        target_tags = rule.get("targetTags", [])
+        if not isinstance(target_tags, list) or not all(isinstance(tag, str) and tag for tag in target_tags):
+            return False
+        if target_tags and not targets and not any(tag in tags for tag in target_tags):
+            continue
         direction = rule["direction"]
         if rule.get("allowed") and (account in targets or int(rule["priority"]) < 1):
             return False
         ranges = "sourceRanges" if direction == "INGRESS" else "destinationRanges"
-        if (targets == [account] and int(rule["priority"]) == 1
+        if (targets == [account] and not target_tags and not rule.get("sourceTags")
+                and int(rule["priority"]) == 1
                 and rule.get(ranges) == ["0.0.0.0/0"]
                 and all(rule.get(key, ["0.0.0.0/0"]) == ["0.0.0.0/0"]
                         for key in ("sourceRanges", "destinationRanges"))

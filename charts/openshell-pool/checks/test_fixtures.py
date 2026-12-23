@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -28,6 +29,101 @@ class ShutdownTest(unittest.TestCase):
                 finally:
                     timer.join()
                 self.assertTrue((root / "db/stopped").exists())
+
+    def test_successful_fallback_preserves_fixture_result(self):
+        library = Path(__file__).with_name("fixture-lib.sh").resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, body in {
+                "docker": "exit 0",
+                "pg_ctl": """
+case "$*" in
+  *"-m fast -t 3"*) touch fast; exit 1;;
+  *"-m immediate"*) touch stopped;;
+  *status*) if test -e stopped; then exit 3; fi;;
+  *) exit 4;;
+esac
+""",
+            }.items():
+                tool = root / name
+                tool.write_text("#!/bin/sh\nset -eu\n" + body)
+                tool.chmod(0o700)
+            script = """
+set -eu
+source "$1"
+owner=fixture
+network_id=
+container_id=
+work=$PWD/work
+mkdir -p "$work/db"
+touch "$work/db/postmaster.pid"
+trap cleanup EXIT
+exit 0
+"""
+            subprocess.run(["bash", "-c", script, "_", library], cwd=root, timeout=5, check=True,
+                           env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]))
+            self.assertTrue((root / "fast").exists())
+            self.assertTrue((root / "stopped").exists())
+            self.assertFalse((root / "work").exists())
+
+    def test_meter_smoke_reconciles_only_its_container(self):
+        checks = Path(__file__).with_name("fixtures.py").resolve()
+        owners = set()
+        for stage, expected in (("normal", 0), ("cancel", 143), ("timeout", 124), ("unexpected", 1)):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                docker = root / "docker"
+                docker.write_text("""#!/bin/sh
+set -eu
+id=$(printf '%064d' 1)
+case "$1 $2" in
+  "run --label")
+    test "$*" = "run --label $3 --pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges meter:fixture"
+    echo "$3" > owner
+    touch ready
+    case "$STAGE" in
+      cancel|timeout) exec sleep 30;;
+      unexpected) echo unexpected; exit 1;;
+      *) echo 'invalid TEST meter configuration or input' >&2; exit 1;;
+    esac;;
+  "container ls")
+    # An unfiltered query includes an unrelated container.
+    if [ "$*" != "container ls --quiet --no-trunc --filter label=$(cat owner) --all" ]; then
+      printf '%064d' 2
+    elif [ ! -e first ]; then touch first
+    elif [ ! -e removed ]; then echo "$id"
+    else touch confirmed; fi;;
+  "container rm")
+    if [ "$*" = "container rm --force $id" ]; then touch removed; else touch wrong; fi;;
+  *) touch wrong; exit 1;;
+esac
+""")
+                docker.chmod(0o700)
+                cmd = [sys.executable, "-I", checks, "--meter-smoke"]
+                if stage == "timeout":
+                    cmd = [sys.executable, "-I", "-c",
+                           'import runpy,sys;sys.exit(runpy.run_path(sys.argv[1])["meter_smoke"](0.5))', checks]
+                env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], STAGE=stage)
+                with subprocess.Popen(cmd, cwd=root, env=env) as job:
+                    try:
+                        if stage == "cancel":
+                            deadline = time.monotonic() + 4
+                            while not (root / "ready").exists():
+                                self.assertIsNone(job.poll())
+                                self.assertLess(time.monotonic(), deadline)
+                                time.sleep(0.02)
+                            job.terminate()
+                        self.assertEqual(job.wait(timeout=10), expected)
+                    finally:
+                        if job.poll() is None:
+                            job.kill()
+                owner = (root / "owner").read_text().strip()
+                self.assertRegex(owner, "^fixture-owner=[a-f0-9-]{36}$")
+                self.assertNotIn(owner, owners)
+                owners.add(owner)
+                self.assertTrue((root / "removed").exists())
+                self.assertTrue((root / "confirmed").exists())
+                self.assertFalse((root / "wrong").exists())
 
     def test_only_current_startup_output_counts(self):
         library = Path(__file__).with_name("fixture-lib.sh").resolve()

@@ -21,6 +21,7 @@ mock_data "google_compute_image" {
 }
 mock_data "google_compute_instance" {
   defaults = {
+    tags           = []
     boot_disk      = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-boot" }]
     instance_id    = "456789012345"
     current_status = "RUNNING"

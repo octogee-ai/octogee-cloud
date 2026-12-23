@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -471,6 +472,40 @@ func TestPodCertificateReadiness(t *testing.T) {
 	}
 	issuer.SubjectKeyId = nil
 	intermediate := issue(&issuer, root, key, intermediateKey)
+	t.Run("repeated intermediates exceed TLS message limit", func(t *testing.T) {
+		leaf := issue(&x509.Certificate{SerialNumber: big.NewInt(51), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+			DNSNames: []string{serviceDNS}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}, intermediate, intermediateKey, key)
+		encode := func(der []byte) []byte { return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}) }
+		ca := encode(root.Raw)
+		dir := t.TempDir()
+		cfg := config{Listen: podListen, ServerCert: filepath.Join(dir, "tls.crt"), ServerKey: filepath.Join(dir, "tls.key"), ServerCA: filepath.Join(dir, "ca.crt"), clientRoots: ca}
+		private, err := x509.MarshalECPrivateKey(key)
+		requireOK(t, err)
+		requireOK(t, os.WriteFile(cfg.ServerKey, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: private}), 0600))
+		requireOK(t, os.WriteFile(cfg.ServerCA, ca, 0600))
+		requireOK(t, os.WriteFile(filepath.Join(dir, "admin-ca.crt"), ca, 0600))
+		// Both chains verify to the same issuer. The extra copy crosses the
+		// wire limit only when the per-certificate framing is included.
+		copies := ((256 << 10) - 4 - 5 - len(leaf.Raw)) / (len(intermediate.Raw) + 5)
+		chain := append(encode(leaf.Raw), bytes.Repeat(encode(intermediate.Raw), copies)...)
+		requireOK(t, os.WriteFile(cfg.ServerCert, chain, 0600))
+		pair, err := cfg.loadServingTLS(os.Open)
+		requireOK(t, err)
+		requireOK(t, cfg.validatePodTLS(pair, now))
+		requireOK(t, validateRouteFiles(dir, pair, now))
+		requireOK(t, os.WriteFile(cfg.ServerCert, append(chain, encode(intermediate.Raw)...), 0600))
+		pair, err = tls.LoadX509KeyPair(cfg.ServerCert, cfg.ServerKey)
+		requireOK(t, err)
+		if cfg.validatePodTLS(pair, now) == nil {
+			t.Error("oversized serving chain passed readiness")
+		}
+		if _, err := cfg.loadServingTLS(os.Open); err == nil {
+			t.Error("loaded oversized serving chain")
+		}
+		if validateRouteFiles(dir, pair, now) == nil {
+			t.Error("accepted oversized worker client chain")
+		}
+	})
 	t.Run("unsupported TLS curve", func(t *testing.T) {
 		unsupported, err := ecdsa.GenerateKey(elliptic.P224(), rand.Reader)
 		if err != nil {

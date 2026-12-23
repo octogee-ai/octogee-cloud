@@ -222,9 +222,25 @@ resource "terraform_data" "removed" {
   lifecycle { prevent_destroy = true }
 }
 
+# Do not persist a one-way retirement decision from stale power evidence.
+data "google_compute_instance" "retiring" {
+  for_each = { for id, w in local.present_workers : id => w if w.retired }
+  project  = local.project_id
+  zone     = local.apply_zone[each.key]
+  name     = "openshell-test-${each.key}"
+  lifecycle {
+    postcondition {
+      condition = try(self.instance_id == terraform_data.vm_identity[each.key].input &&
+        self.current_status == "TERMINATED" && length(self.attached_disk) == 0 &&
+      self.metadata["octogee-maintenance"] == "true" && self.metadata["octogee-route"] == "withdrawn", false)
+      error_message = "Recheck that retirement is still safe at apply."
+    }
+  }
+}
+
 resource "terraform_data" "retirement" {
   for_each   = { for id, w in local.active_workers : id => w if w.retired }
-  depends_on = [data.google_compute_instance.stopping, terraform_data.removed]
+  depends_on = [data.google_compute_instance.stopping, data.google_compute_instance.retiring, terraform_data.removed]
   input      = each.key
   lifecycle { prevent_destroy = true }
 }
@@ -345,7 +361,7 @@ resource "google_secret_manager_secret_iam_member" "bootstrap" {
     title      = "only-first-version"
     expression = "resource.name == 'projects/${data.google_project.bootstrap[0].number}/secrets/${each.value.bootstrap_secret_id}-g${each.value.bootstrap_version}/versions/1'"
   }
-  depends_on = [terraform_data.bootstrap_generation, data.google_compute_disk.started, data.google_compute_instance.isolated, data.google_compute_disk.boot_attached, terraform_data.established, data.google_secret_manager_secret_version.bootstrap, google_compute_address.worker, data.google_compute_disk.attached, terraform_data.retirement]
+  depends_on = [terraform_data.bootstrap_generation, data.google_compute_instance.started, data.google_compute_disk.started, data.google_compute_instance.isolated, data.google_compute_disk.boot_attached, terraform_data.established, data.google_secret_manager_secret_version.bootstrap, google_compute_address.worker, data.google_compute_disk.attached, terraform_data.retirement]
 }
 
 # Start with provision=false. Use the reserved address as the server IP SAN.
@@ -380,7 +396,7 @@ output "worker_addresses" {
 # Keep the plan-time checks above. timestamp() stays unknown until apply,
 # so a saved plan cannot reuse its own disk and device observations.
 locals {
-  apply_zone = { for id, w in local.live_workers : id => timestamp() != "" ? w.zone : null }
+  apply_zone = { for id, w in local.active_workers : id => timestamp() != "" ? w.zone : null }
 }
 
 data "google_compute_disk" "handoff" {
@@ -396,6 +412,22 @@ data "google_compute_disk" "handoff" {
   }
 }
 
+# Check the immutable source and sole attachment before power or IAM.
+data "google_compute_disk" "boot_handoff" {
+  for_each = local.live_workers
+  project  = local.project_id
+  zone     = local.apply_zone[each.key]
+  name     = local.selected_boot[each.key]
+  lifecycle {
+    postcondition {
+      condition = try(tostring(self.disk_id) == tostring(local.boot_disk_ids[each.key]) &&
+        tostring(self.source_image_id) == local.boot_images[each.key] &&
+      endswith(one(self.users), "/projects/${local.project_id}/zones/${each.value.zone}/instances/openshell-test-${each.key}"), false)
+      error_message = "Recheck the boot disk before starting the worker."
+    }
+  }
+}
+
 data "google_compute_instance" "handoff" {
   for_each = local.live_workers
   project  = local.project_id
@@ -405,10 +437,31 @@ data "google_compute_instance" "handoff" {
     postcondition {
       condition = try(self.instance_id == terraform_data.vm_identity[each.key].input &&
         self.metadata["octogee-offline"] == "${self.instance_id}:${each.value.state_disk_id}" &&
-        (try(self.metadata["octogee-maintenance"], "") != "true" || self.current_status == "TERMINATED") &&
+        length(self.tags) == 0 &&
+        endswith(one(self.boot_disk).source, "/disks/${local.selected_boot[each.key]}") &&
+        (self.current_status == "TERMINATED" || (try(self.metadata["octogee-maintenance"], "") != "true" &&
+          try(data.google_compute_instance.stopping[each.key].metadata["octogee-maintenance"], "") != "true" &&
+        try(data.google_compute_instance.before_activation[each.key].metadata["octogee-maintenance"], "") != "true")) &&
         one(self.attached_disk).mode == "READ_WRITE" && one(self.attached_disk).device_name == "openshell-state" &&
       endswith(one(self.attached_disk).source, "/disks/openshell-test-${each.key}-state"), false)
       error_message = "Recheck stopped handoff and writable device before restoring access."
+    }
+  }
+}
+
+data "google_compute_instance" "started" {
+  for_each   = local.live_workers
+  project    = local.project_id
+  zone       = local.apply_zone[each.key]
+  name       = "openshell-test-${each.key}"
+  depends_on = [google_compute_instance.worker]
+  lifecycle {
+    postcondition {
+      condition = try(self.instance_id == terraform_data.vm_identity[each.key].input && self.current_status == "RUNNING" &&
+        length(self.tags) == 0 && endswith(one(self.boot_disk).source, "/disks/${local.selected_boot[each.key]}") &&
+        one(self.attached_disk).mode == "READ_WRITE" && one(self.attached_disk).device_name == "openshell-state" &&
+      endswith(one(self.attached_disk).source, "/disks/openshell-test-${each.key}-state"), false)
+      error_message = "Verify the running instance and device mapping before restoring access."
     }
   }
 }
@@ -451,7 +504,7 @@ resource "google_compute_firewall" "worker" {
     for_each = each.value.port == null ? [true] : []
     content { protocol = "all" }
   }
-  depends_on = [data.google_compute_disk.handoff, data.google_compute_instance.handoff, terraform_data.vm_identity, data.google_compute_instance.before_activation, data.google_compute_disk.attached, terraform_data.retirement]
+  depends_on = [data.google_compute_disk.boot_handoff, data.google_compute_disk.handoff, data.google_compute_instance.handoff, terraform_data.vm_identity, data.google_compute_instance.before_activation, data.google_compute_disk.attached, terraform_data.retirement]
 }
 
 # Check the actual boot disk's immutable source before attaching it. The image
@@ -582,7 +635,7 @@ resource "google_project_iam_custom_role" "disk_reader" {
 }
 
 resource "google_compute_disk_iam_member" "identity" {
-  depends_on = [data.google_compute_disk.handoff, data.google_compute_instance.handoff, terraform_data.vm_identity, data.google_compute_instance.before_activation, data.google_compute_disk.attached]
+  depends_on = [data.google_compute_disk.boot_handoff, data.google_compute_disk.handoff, data.google_compute_instance.handoff, terraform_data.vm_identity, data.google_compute_instance.before_activation, data.google_compute_disk.attached]
   for_each   = local.live_workers
   project    = local.project_id
   zone       = each.value.zone
@@ -602,6 +655,7 @@ resource "google_project_iam_custom_role" "instance_reader" {
 }
 
 resource "google_compute_instance_iam_member" "identity" {
+  depends_on    = [data.google_compute_instance.started, data.google_compute_disk.started]
   for_each      = local.live_workers
   project       = local.project_id
   zone          = each.value.zone
@@ -668,6 +722,20 @@ resource "terraform_data" "vm_identity" {
   }
 }
 
+data "google_compute_instance" "detached" {
+  for_each   = { for id, w in local.present_workers : id => w if w.retired || w.detach_state }
+  project    = local.project_id
+  zone       = local.apply_zone[each.key]
+  name       = "openshell-test-${each.key}"
+  depends_on = [google_compute_instance.worker]
+  lifecycle {
+    postcondition {
+      condition     = self.current_status == "TERMINATED" && length(self.attached_disk) == 0 && self.instance_id == terraform_data.vm_identity[each.key].input
+      error_message = "Confirm termination and detachment after the VM update."
+    }
+  }
+}
+
 data "google_compute_instance" "isolated" {
   for_each   = { for id, w in local.attached_workers : id => w if w.maintenance }
   project    = local.project_id
@@ -713,7 +781,7 @@ data "google_service_account" "quarantined" {
 data "external" "revocations" {
   for_each = data.google_service_account.quarantined
   program  = ["python3", "-I", "${path.module}/recovery.py"]
-  query    = { project = local.project_id, worker = each.key, zone = local.active_workers[each.key].zone, generations = jsonencode(local.generations[each.key]) }
+  query    = { project = local.project_id, worker = each.key, zone = local.active_workers[each.key].zone, generations = jsonencode(local.generations[each.key]), tags = jsonencode([]) }
   lifecycle {
     postcondition {
       condition     = try(self.result.isolated == "true", false)
@@ -722,11 +790,25 @@ data "external" "revocations" {
   }
 }
 
+# Preserve the plan check, then independently repeat it with an
+# apply-time input. Retries must refresh revocations too.
+data "external" "apply_revocations" {
+  for_each = data.external.revocations
+  program  = each.value.program
+  query    = merge(each.value.query, { checked_at = timestamp() })
+  lifecycle {
+    postcondition {
+      condition     = try(self.result.isolated == "true", false)
+      error_message = "Recovery isolation changed after planning."
+    }
+  }
+}
+
 # Remember only this recovery attempt. A retry after account enablement
 # must match the same generation. Leaving recovery or re-quarantining
 # removes the observation so it cannot authorize a later incident.
 resource "terraform_data" "recovery_attempt" {
-  depends_on = [data.external.revocations]
+  depends_on = [data.external.revocations, data.external.apply_revocations]
   for_each   = data.google_service_account.quarantined
   input = {
     disabled = each.value.disabled
@@ -748,6 +830,7 @@ resource "google_compute_instance" "worker" {
   zone         = each.value.zone
   name         = "openshell-test-${each.key}"
   machine_type = "e2-medium"
+  tags         = []
   labels       = merge(local.worker_labels, { realm = each.value.realm })
   # No saved plan can delete or replace a restarted guest. Even a
   # withdrawn generation requires independent stopped-VM removal.

@@ -85,14 +85,18 @@ cleanup() {
     unconfirmed=true
     if (( status == 0 )); then status=1; fi
   fi
-  if [[ -e "$work/db/postmaster.pid" ]] && ! pg_ctl -D "$work/db" -m fast -t 1 -w stop >/dev/null; then
-    if (( status == 0 )); then status=1; fi
+  # A checkpoint may outlast the first wait. Preserve the fixture result
+  # when either shutdown completed and the server is confirmed stopped.
+  if [[ -e "$work/db/postmaster.pid" ]] && ! pg_ctl -D "$work/db" -m fast -t 3 -w stop >/dev/null; then
     pg_ctl -D "$work/db" status >/dev/null || state=$?
     if (( state != 3 )); then
       pg_ctl -D "$work/db" -m immediate -t 1 -w stop >/dev/null || true
       state=0
       pg_ctl -D "$work/db" status >/dev/null || state=$?
-      if (( state != 3 )); then alive=true; fi
+      if (( state != 3 )); then
+        alive=true
+        if (( status == 0 )); then status=1; fi
+      fi
     fi
   fi
   if [[ $alive == false && $unconfirmed == false ]] && ! rm -rf -- "$work"; then

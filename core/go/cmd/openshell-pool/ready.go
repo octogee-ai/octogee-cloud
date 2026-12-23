@@ -68,9 +68,24 @@ func trustRoots(path string, now time.Time) (*x509.CertPool, error) {
 	return trust.ParseRoots(data, now)
 }
 
+// Go limits Certificate message bodies to 256 KiB. These TLS 1.3
+// handshakes use an empty request context and no TLS entry extensions.
+// Count every DER entry as sent, including duplicates ignored by Verify.
+func fitsPEMChain(chain [][]byte) bool {
+	remaining := (256 << 10) - 1 - 3 // context length and certificate list length
+	for _, der := range chain {
+		remaining -= 3 + 2 // certificate length and empty extension list length
+		if len(der) > remaining {
+			return false
+		}
+		remaining -= len(der)
+	}
+	return len(chain) > 0
+}
+
 func validatePair(pair tls.Certificate, roots *x509.CertPool, host string, usage x509.ExtKeyUsage, now time.Time) error {
 	invalid := errors.New("invalid TEST certificate chain")
-	if len(pair.Certificate) == 0 || roots == nil {
+	if !fitsPEMChain(pair.Certificate) || roots == nil {
 		return invalid
 	}
 	leaf, err := x509.ParseCertificate(pair.Certificate[0])
@@ -147,7 +162,7 @@ func (c *config) loadServingTLS(open func(string) (*os.File, error)) (tls.Certif
 			break
 		}
 		pair, err := tls.X509KeyPair(files[0], files[1])
-		if err != nil {
+		if err != nil || !fitsPEMChain(pair.Certificate) {
 			return tls.Certificate{}, errors.New("invalid server key pair")
 		}
 		if c.Listen == podListen {
@@ -189,6 +204,10 @@ func freshSnapshots(tmp string) (string, error) {
 // A staged or expired route still needs a chain with overlapping validity.
 // Each invocation independently verifies the current time.
 func validateRouteFiles(dir string, pair tls.Certificate, now time.Time) error {
+	// This constraint cannot change across staged validity windows.
+	if !fitsPEMChain(pair.Certificate) {
+		return errors.New("invalid worker admin certificate message size")
+	}
 	if _, err := trustRoots(filepath.Join(dir, "ca.crt"), time.Time{}); err != nil {
 		return err
 	}

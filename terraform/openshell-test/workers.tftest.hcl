@@ -4,6 +4,11 @@ mock_provider "google" {
   source = "./fixtures"
 }
 
+mock_provider "google" {
+  alias  = "actual"
+  source = "./fixtures"
+}
+
 variables {
   project_id = "example-test"
   enabled    = true
@@ -32,13 +37,18 @@ run "disabled_remains_inert" {
 }
 
 run "private_worker" {
-  command = plan
+  providers = { google = google.actual }
+  state_key = "private"
+  command   = apply
   assert {
     condition = (one(google_project_iam_custom_role.instance_reader[0].permissions) == "compute.instances.get" &&
       one(google_project_iam_custom_role.disk_reader[0].permissions) == "compute.disks.get" &&
       google_compute_disk_iam_member.identity["alpha"].name == "openshell-test-alpha-state" &&
       google_compute_instance_iam_member.identity["alpha"].instance_name == "openshell-test-alpha" &&
-    google_compute_instance_iam_member.identity["alpha"].member == google_compute_disk_iam_member.identity["alpha"].member)
+      google_compute_instance_iam_member.identity["alpha"].member == "serviceAccount:${google_service_account.worker["alpha"].email}" &&
+      google_compute_disk_iam_member.identity["alpha"].member == "serviceAccount:${google_service_account.worker["alpha"].email}" &&
+      google_compute_instance_iam_member.identity["alpha"].role == google_project_iam_custom_role.instance_reader[0].name &&
+    google_compute_disk_iam_member.identity["alpha"].role == google_project_iam_custom_role.disk_reader[0].name)
     error_message = "Scope identity checks to each worker's own instance and state disk."
   }
   assert {
@@ -74,7 +84,9 @@ run "private_worker" {
       one(one(google_compute_firewall.worker["ingress"].allow).ports) == "17670" &&
       one(google_compute_firewall.worker["egress"].destination_ranges) == "199.36.153.4/30" &&
       one(one(google_compute_firewall.worker["egress"].allow).ports) == "443" &&
-    alltrue([for name in ["ingress", "egress"] : google_compute_firewall.worker[name].priority < google_compute_firewall.worker["deny-${name}-alpha"].priority && one(google_compute_firewall.worker["deny-${name}-alpha"].deny).protocol == "all"]))
+      one(google_compute_firewall.worker["deny-ingress-alpha"].source_ranges) == "0.0.0.0/0" &&
+      one(google_compute_firewall.worker["deny-egress-alpha"].destination_ranges) == "0.0.0.0/0" &&
+    alltrue([for name in ["ingress", "egress"] : one(google_compute_firewall.worker[name].allow).protocol == "tcp" && google_compute_firewall.worker[name].direction == upper(name) && google_compute_firewall.worker["deny-${name}-alpha"].direction == upper(name) && google_compute_firewall.worker[name].priority < google_compute_firewall.worker["deny-${name}-alpha"].priority && one(google_compute_firewall.worker["deny-${name}-alpha"].deny).protocol == "all"]))
     error_message = "Both directions must default deny and allow only pod mTLS or restricted API access."
   }
 }
@@ -362,6 +374,10 @@ override_resource {
 }
 override_data {
   target = data.google_compute_disk.boot_attached["alpha"]
+  values = { disk_id = "654320", source_image_id = "1234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
+}
+override_data {
+  target = data.google_compute_disk.boot_handoff["alpha"]
   values = { disk_id = "654320", source_image_id = "1234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
 }
 override_data {
