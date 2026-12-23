@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 
@@ -214,6 +215,7 @@ func TestImportPreparesRestoredRosterBeforeSubscriptions(t *testing.T) {
 }
 
 type deliveryRPC struct {
+	channelMu    sync.Mutex
 	profiled     []string
 	started      int
 	delayRestart bool
@@ -308,6 +310,8 @@ func (r *deliveryRPC) ChannelsStart(_ context.Context, channel, account string) 
 	if channel != "mattermost" || account != "alice-coach" && !(r.tide && account == "alice-proj-tide") {
 		return false, errRefuseStage
 	}
+	r.channelMu.Lock()
+	defer r.channelMu.Unlock()
 	r.started++
 	return true, nil
 }
@@ -325,6 +329,8 @@ func (r *deliveryRPC) ChannelsStop(ctx context.Context, channel, id string) erro
 	if r.stopBlocked || channel != "mattermost" || !ownedAccount(id, "alice") {
 		return errRefuseStage
 	}
+	r.channelMu.Lock()
+	defer r.channelMu.Unlock()
 	r.stops++
 	return nil
 }

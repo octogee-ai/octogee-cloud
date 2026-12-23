@@ -5,7 +5,6 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -28,10 +27,7 @@ type controlRPC struct {
 	activePolls  map[string]int
 	events       []string
 	scheduler    []map[string]any
-	running      map[string]bool
-	onStatus     func()
-	stuck        string
-	hangs        bool
+	chat         *chatProcess
 }
 
 func (r *controlRPC) record(event string) {
@@ -69,61 +65,18 @@ func (r *controlRPC) ActiveSessions(_ context.Context, agentID string) ([]Gatewa
 
 func (r *controlRPC) ChannelsStop(ctx context.Context, channel, account string) error {
 	r.record("stop " + channel + ":" + account)
-	if account == r.stuck {
-		if r.hangs {
-			<-ctx.Done()
-		}
-		return errors.New("account did not stop")
+	if r.chat != nil {
+		return r.chat.stop(ctx, account)
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	r.setRunning(false, account)
 	return nil
 }
 
 func (r *controlRPC) ChannelsStart(_ context.Context, channel, account string) (bool, error) {
 	r.record("start " + channel + ":" + account)
-	r.setRunning(true, account)
+	if r.chat != nil {
+		r.chat.start(account)
+	}
 	return true, nil
-}
-
-func (r *controlRPC) setRunning(on bool, accounts ...string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.running == nil {
-		r.running = map[string]bool{}
-	}
-	for _, account := range accounts {
-		r.running[account] = on
-	}
-}
-
-func (r *controlRPC) runningAccounts() []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	on := []string{}
-	for account, running := range r.running {
-		if running {
-			on = append(on, account)
-		}
-	}
-	slices.Sort(on)
-	return on
-}
-
-func (r *controlRPC) ChannelsStatus(context.Context) (any, error) {
-	r.record("status")
-	r.mu.Lock()
-	rows := []any{}
-	for _, account := range slices.Sorted(maps.Keys(r.running)) {
-		rows = append(rows, map[string]any{"accountId": account, "running": r.running[account]})
-	}
-	r.mu.Unlock()
-	if r.onStatus != nil {
-		r.onStatus()
-	}
-	return map[string]any{"channelAccounts": map[string]any{"mattermost": rows}}, nil
 }
 
 func (r *controlRPC) SchedulerMigration(_ context.Context, params map[string]any) (map[string]any, error) {
@@ -147,6 +100,7 @@ type controlHarness struct {
 	handler http.Handler
 	mu      sync.Mutex
 	voice   []map[string]string
+	onVoice func()
 	logs    []string
 }
 
@@ -161,6 +115,9 @@ func newControlHarness(t *testing.T) *controlHarness {
 		h.voice = append(h.voice, body)
 		h.mu.Unlock()
 		h.rpc.record("voice " + body["phase"])
+		if h.onVoice != nil {
+			h.onVoice()
+		}
 		_, _ = w.Write([]byte(`{"activeCalls":0}`))
 	}))
 	t.Cleanup(voice.Close)

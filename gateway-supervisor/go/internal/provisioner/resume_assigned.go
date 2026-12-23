@@ -2,8 +2,11 @@ package provisioner
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/mmsecrets"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
@@ -70,21 +73,29 @@ func (m *MigrationHTTPState) setUserChannels(ctx context.Context, slug string, s
 }
 
 func (m *MigrationHTTPState) applyUserChannels(ctx context.Context, slug string, start bool, cfg ConfigGetResult) error {
-	var err error
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var failed error
 	for id := range mattermostAccounts(cfg.Config) {
 		if !ownedAccount(id, slug) {
 			continue
 		}
-		if start {
-			_, err = m.RPC.ChannelsStart(ctx, "mattermost", id)
-		} else {
-			err = m.RPC.ChannelsStop(ctx, "mattermost", id)
-		}
-		if err != nil {
-			return err
-		}
+		wg.Go(func() {
+			var err error
+			if start {
+				_, err = m.RPC.ChannelsStart(ctx, "mattermost", id)
+			} else {
+				err = m.RPC.ChannelsStop(ctx, "mattermost", id)
+			}
+			if err != nil {
+				mu.Lock()
+				defer mu.Unlock()
+				failed = errors.Join(failed, fmt.Errorf("%s: %w", id, err))
+			}
+		})
 	}
-	return nil
+	wg.Wait()
+	return failed
 }
 
 func restoreEnabled(raw any) any {

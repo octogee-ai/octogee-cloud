@@ -67,7 +67,8 @@ type MigrationHTTPState struct {
 	transferMuxes   map[netip.AddrPort]*transferMux
 	rsyncAttempts   map[transferScope]rsyncAttempt
 	verifiedExports map[string]sourceExportReceipt
-	drainMu         sync.Mutex
+	chatMu          sync.Mutex
+	chatHolds       map[string]*chatHold
 	activeRelease   *activeSurgeRelease
 }
 
@@ -535,15 +536,9 @@ func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if qRes.Drained && stopMM {
-		if err := m.setUserChannels(r.Context(), env.Slug, false, nil); err != nil {
+		if err := m.drainUserChat(r.Context(), env.Slug, env.MigrationID); err != nil {
 			writeJSON(w, 500, map[string]string{"error": "channel quiescence not confirmed"})
 			return
-		}
-		if !m.isIsolatedGateway() {
-			if err := m.recordDrain(env.Slug, env.MigrationID); err != nil {
-				writeJSON(w, 500, map[string]string{"error": "source drain not recorded"})
-				return
-			}
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -941,6 +936,12 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+	chat := m.chatHold(env.Slug)
+	if err := chat.lock(r.Context()); err != nil {
+		busyImport(w)
+		return
+	}
+	defer chat.unlock()
 	if err := m.lockConfig(r.Context()); err != nil {
 		busyImport(w)
 		return
@@ -971,10 +972,7 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 		writeJSON(w, 500, map[string]string{"error": "voice resume failed"})
 		return
 	}
-	if err := m.releaseDrain(env.Slug, nil); err != nil {
-		writeJSON(w, 500, map[string]string{"error": "source drain not released"})
-		return
-	}
+	chat.resumed(env.MigrationID)
 	writeJSON(w, http.StatusOK, map[string]any{"migrationId": env.MigrationID, "slug": env.Slug, "resumed": true})
 }
 
