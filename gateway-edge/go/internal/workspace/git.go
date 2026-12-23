@@ -12,11 +12,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
@@ -33,14 +31,12 @@ const (
 	OpenClawScratchPath      = ".openclaw/tmp"
 	endOfOptions             = "--end-of-options"
 	githubPublishRequiredMsg = "GitHub project changes must be published through a pull request"
-	checkpointConflictMsg    = "the project has newer commits that change the same files; merge the fetched branch, resolve the conflicts, git add only those files, run git commit and save again"
-	unfinishedJoinNote       = "octogee-unfinished-join"
-	joinBlockedMsg           = "newer commits replace files that are not saved in this checkout; save again, and move away the ones that stay unsaved"
+	joinConflictMsg          = "the project has newer commits that change the same files; run git merge %s, resolve the conflicts, git add only those files, run git commit and save again"
 	mergeByHandMsg           = "the project has newer commits and this checkout has its own; run git merge %s; if it stops at conflicts, resolve them, git add only those files and run git commit; then save again"
-	changedDuringSaveMsg     = "the checkout changed during the save; save again"
+	joinBlockedMsg           = "newer commits bring files that exist here without being saved; move them away and save again"
+	joinFailedMsg            = "newer commits could not be added to this checkout; save again"
 	openMergeMsg             = "a merge or rebase is open in this checkout; finish a merge with git commit or cancel it with git merge --abort, finish or abort a rebase, then save again"
 	unresolvedFilesMsg       = "files in this checkout have unresolved conflicts; resolve them and git add them, then save again"
-	unfinishedMergeMsg       = "newer commits were only partly written to this checkout; compare these files with git diff HEAD, restore only what you did not write (for a new file git rm --cached, then delete it) or commit it, then save again"
 )
 
 var (
@@ -360,9 +356,9 @@ func DefaultGitRunner(ctx context.Context, cwd string, args []string, stdin stri
 		return "", &GitError{Code: ErrInternal, Message: "missing git subcommand"}
 	}
 	switch args[0] {
-	case "status", "diff", "diff-tree", "log", "branch", "switch", "add", "reset", "rm", "rev-parse", "ls-files", "ls-remote", "push", "ls-tree", "cat-file", "fetch", "merge-base", "merge", "merge-tree":
+	case "status", "diff", "diff-tree", "log", "branch", "switch", "add", "reset", "rm", "rev-parse", "ls-files", "ls-remote", "push", "ls-tree", "cat-file", "fetch", "merge-base", "merge", "rebase":
 	case "-c":
-		if len(args) < 5 || !strings.HasPrefix(args[1], "user.name=") || args[2] != "-c" || !strings.HasPrefix(args[3], "user.email=") || (args[4] != "commit" && args[4] != "commit-tree") {
+		if len(args) < 5 || !strings.HasPrefix(args[1], "user.name=") || args[2] != "-c" || !strings.HasPrefix(args[3], "user.email=") || (args[4] != "commit" && args[4] != "rebase" && args[4] != "merge") {
 			return "", &GitError{Code: ErrInternal, Message: "invalid git identity options"}
 		}
 	default:
@@ -370,9 +366,6 @@ func DefaultGitRunner(ctx context.Context, cwd string, args []string, stdin stri
 	}
 	cmd := exec.CommandContext(runCtx, "git", append(WorkspaceGitHardeningPins(), CheckoutGitDirArgs(cwd)...)...)
 	cmd.Args = append(cmd.Args, args...)
-	// Git removes its lock files when it is asked to stop, not when it is killed.
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	cmd.WaitDelay = 5 * time.Second
 	cmd.Dir = cwd
 	env, accessErr := workspaceCommandEnv(runCtx, cwd, args[0], WorkspaceGitEnv(envSliceFromOS(), cwd))
 	if accessErr != nil {
@@ -661,14 +654,6 @@ func (repo CheckoutRepository) requiresPullRequest(dir string) bool {
 	return repo.Kind == "github-checkout" || IsTrustedGithubUserCheckout(dir)
 }
 
-// reservedPaths are the files that saves of this checkout never commit.
-func (repo CheckoutRepository) reservedPaths(dir string) []string {
-	if checkpointBranchFromDir(dir) != "" || repo.requiresPullRequest(dir) {
-		return githubProjectMetaPaths
-	}
-	return nil
-}
-
 func IsTrustedGithubUserCheckout(dir string) bool {
 	cfg, ok := readGitMetadataText(dir, "config")
 	if !ok {
@@ -821,7 +806,10 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 	for k := range excludedSet {
 		excluded = append(excluded, k)
 	}
-	reserved := repo.reservedPaths(dir)
+	var reserved []string
+	if cp != "" || repo.requiresPullRequest(dir) {
+		reserved = append(reserved, githubProjectMetaPaths...)
+	}
 
 	lsArgs := []string{"ls-files", "--modified", "--deleted", "--others", "--exclude-standard", "-z", "--", "."}
 	for _, p := range excluded {
@@ -843,7 +831,7 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 		}
 	}
 	// Staging would mark conflicted files as resolved.
-	if gerr := refuseUnsettledCheckout(ctx, runner, dir, repo); gerr != nil {
+	if gerr := refuseUnsettledCheckout(ctx, runner, dir); gerr != nil {
 		return CommitResult{}, gerr
 	}
 	if len(paths) > 0 {
@@ -1107,10 +1095,9 @@ func describeGitError(err *GitError) string {
 	}
 }
 
-// refuseUnsettledCheckout stops a save while a merge or rebase is open, or while
-// files hold conflict markers or belong to an interrupted join. Whoever opened
-// a merge finishes it; a save never does.
-func refuseUnsettledCheckout(ctx context.Context, runner GitRunner, dir string, repo CheckoutRepository) *GitError {
+// refuseUnsettledCheckout stops a save while a merge or rebase is open or files
+// hold conflict markers. Whoever opened a merge finishes it; a save never does.
+func refuseUnsettledCheckout(ctx context.Context, runner GitRunner, dir string) *GitError {
 	if gitDir, ok := gitMetadataDir(dir); ok {
 		for _, name := range []string{"MERGE_HEAD", "rebase-merge", "rebase-apply"} {
 			if _, err := os.Lstat(filepath.Join(gitDir, name)); err == nil {
@@ -1125,209 +1112,86 @@ func refuseUnsettledCheckout(ctx context.Context, runner GitRunner, dir string, 
 	if unmerged != "" {
 		return &GitError{Code: ErrUnfinishedMerge, Cwd: dir, Message: unresolvedFilesMsg}
 	}
-	return refuseUnfinishedJoin(ctx, runner, dir, repo)
+	return nil
 }
 
-// containsCommit tells whether HEAD contains commit. A Git call that failed is
-// an error, never a "no".
-func containsCommit(ctx context.Context, runner GitRunner, dir, commit, head string) (bool, *GitError) {
-	_, gerr := runner(ctx, dir, []string{"merge-base", "--is-ancestor", commit, head}, "", DefaultGitTimeout)
-	if gerr != nil && gerr.Code == ErrGitFailed && gerr.Status == 1 {
-		return false, nil
-	}
-	return gerr == nil, gerr
-}
-
-// refuseUnfinishedJoin reads the note joinRemote keeps while it writes files:
-// the commit it moves to, then the files. The note is obsolete once HEAD holds
-// that commit or none of the files is unsaved. A note that cannot be read or
-// does not end with an empty name was cut off and may mean any file.
-func refuseUnfinishedJoin(ctx context.Context, runner GitRunner, dir string, repo CheckoutRepository) *GitError {
-	gitDir, ok := gitMetadataDir(dir)
-	if !ok {
-		return nil
-	}
-	notePath := filepath.Join(gitDir, unfinishedJoinNote)
-	note, err := os.ReadFile(notePath)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	target, paths, complete := strings.Cut(string(note), "\x00")
-	complete = complete && err == nil && strings.HasSuffix(string(note), "\x00\x00") && fullCommitHashRe.MatchString(target)
-	if complete {
-		joined, gerr := containsCommit(ctx, runner, dir, target, "HEAD")
-		// A crash can lose or damage the target. HEAD never moved to it then, and
-		// the files decide.
-		if gerr != nil && (gerr.Code != ErrGitFailed || gerr.Status != 128) {
-			return gerr
-		}
-		if joined {
-			_ = os.Remove(notePath)
-			return nil
-		}
-	}
-	args := append([]string{"status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--", "."}, excludedPathspecs(dir)...)
-	for _, path := range repo.reservedPaths(dir) {
-		args = append(args, ":(exclude,literal)"+path)
-	}
-	status, gerr := runner(ctx, dir, args, "", DefaultGitCommitTimeout)
+// filesInTheWay names files on disk that HEAD does not have and remote would
+// write. Git refuses to replace them, except ignored ones in a rebase.
+func filesInTheWay(ctx context.Context, runner GitRunner, dir, remote string) ([]string, *GitError) {
+	added, gerr := runner(ctx, dir, []string{"diff-tree", "-r", "--name-only", "--no-renames", "--diff-filter=A", "-z", "HEAD", remote}, "", DefaultGitTimeout)
 	if gerr != nil {
-		return gerr
-	}
-	written := map[string]bool{}
-	for _, path := range strings.Split(paths, "\x00") {
-		written[path] = true
-	}
-	var unsaved []string
-	for _, row := range strings.Split(status, "\x00") {
-		if len(row) > 3 && (!complete || written[row[3:]]) {
-			unsaved = append(unsaved, row[3:])
-		}
-	}
-	if len(unsaved) == 0 {
-		_ = os.Remove(notePath)
-		return nil
-	}
-	return &GitError{Code: ErrUnfinishedMerge, Cwd: dir, Message: unfinishedMergeMsg + ": " + firstPaths(unsaved), Paths: unsaved}
-}
-
-func firstPaths(paths []string) string {
-	const shown = 5
-	if len(paths) <= shown {
-		return strings.Join(paths, ", ")
-	}
-	return fmt.Sprintf("%s and %d more", strings.Join(paths[:shown], ", "), len(paths)-shown)
-}
-
-// filesBlockingJoin names the files for which Git refused a fast-forward before
-// it wrote any. Git says so in its first line. Every other failure can follow
-// partial writes.
-func filesBlockingJoin(gerr *GitError) []string {
-	header, rest, _ := strings.Cut(gerr.Stderr, "\n")
-	switch header {
-	case "error: Your local changes to the following files would be overwritten by merge:",
-		"error: The following untracked working tree files would be overwritten by merge:",
-		"error: The following untracked working tree files would be removed by merge:",
-		"error: Updating the following directories would lose untracked files in them:":
-	default:
-		return nil
+		return nil, gerr
 	}
 	var names []string
-	for _, line := range strings.Split(rest, "\n") {
-		if name, ok := strings.CutPrefix(line, "\t"); ok {
+	for _, name := range strings.Split(strings.TrimSuffix(added, "\x00"), "\x00") {
+		if name == "" {
+			continue
+		}
+		if st, err := os.Lstat(filepath.Join(dir, name)); err == nil && !st.IsDir() {
 			names = append(names, name)
 		}
 	}
-	return names
+	return names, nil
 }
 
-// joinRemote brings the commits of remoteRef into the checkout. The result is
-// made outside the working tree, so a conflict never reaches the files people
-// work on and there is nothing to abort. Only the fast-forward to the finished
-// result writes files, and Git refuses it before the first write when it would
-// replace unsaved or ignored ones. An edit saved between that check and the
-// write of the same file can still be lost.
-//
-// A GitHub-connected project is only fast-forwarded. When both sides have
-// commits, whoever works in the checkout merges them.
-//
-// A fast-forward that is killed leaves some of its files behind. They are not
-// restored, because new work may be among them; the note written beforehand
-// makes the next save stop instead.
-func joinRemote(ctx context.Context, runner GitRunner, dir, remoteRef string, author CommitAuthor, repo CheckoutRepository, private bool) (string, *GitError) {
-	out, gerr := runner(ctx, dir, []string{"rev-parse", "--verify", "--quiet", remoteRef + "^{commit}"}, "", DefaultGitTimeout)
+func joinBlocked(names []string) string {
+	const shown = 5
+	list := strings.Join(names[:min(shown, len(names))], ", ")
+	if len(names) > shown {
+		list += fmt.Sprintf(" and %d more", len(names)-shown)
+	}
+	return joinBlockedMsg + ": " + list
+}
+
+// joinPushedCommits rebases onto newer commits of the hosted branch. It returns
+// why that was not possible, for the case that the push is then refused.
+func joinPushedCommits(ctx context.Context, runner GitRunner, dir, branch string, author CommitAuthor, kind string) string {
+	out, gerr := runner(ctx, dir, []string{"rev-parse", "--verify", "--quiet", "refs/remotes/origin/" + branch + "^{commit}"}, "", DefaultGitTimeout)
 	if gerr != nil {
-		if gerr.Code == ErrGitFailed && gerr.Status == 1 {
-			return "", nil // The branch has not been pushed yet.
+		return "" // The branch has not been pushed yet.
+	}
+	remote := strings.TrimSpace(out)
+	if _, gerr := runner(ctx, dir, []string{"merge-base", "--is-ancestor", remote, "HEAD"}, "", DefaultGitTimeout); gerr == nil {
+		return "" // A rebase would only take a merge made by hand apart again.
+	}
+	action := "rebase"
+	if kind == "workspace" {
+		// Never replay remote marker changes onto live runtime state. If
+		// only our side retired markers, rebase would first check out the
+		// old tree over the live files. Merge from the cleaned side instead.
+		changes := func(revs string) (string, *GitError) {
+			return runner(ctx, dir, []string{"log", "-1", "--full-history", "--format=%H", revs, "--", workspaceMounted, workspaceMigratingIn}, "", DefaultGitTimeout)
 		}
-		return describeGitError(gerr), nil
-	}
-	target := strings.TrimSpace(out)
-	head, gerr := GitHeadCommit(ctx, runner, dir)
-	if gerr != nil {
-		return describeGitError(gerr), nil
-	}
-	joined, gerr := containsCommit(ctx, runner, dir, target, head)
-	if gerr != nil {
-		return describeGitError(gerr), nil
-	}
-	if joined {
-		return "", nil
-	}
-	if repo.Kind == "workspace" {
-		// Never bring remote marker changes onto live runtime state.
-		incoming, gerr := runner(ctx, dir, []string{"log", "-1", "--full-history", "--format=%H", head + ".." + target, "--", workspaceMounted, workspaceMigratingIn}, "", DefaultGitTimeout)
-		if gerr != nil || incoming != "" {
-			return "", nil
-		}
-	}
-	forward, gerr := containsCommit(ctx, runner, dir, head, target)
-	if gerr != nil {
-		return describeGitError(gerr), nil
-	}
-	if !forward && private {
-		return fmt.Sprintf(mergeByHandMsg, strings.TrimPrefix(remoteRef, "refs/remotes/")), nil
-	}
-	if !forward {
-		tree, gerr := runner(ctx, dir, []string{"merge-tree", "--write-tree", "--no-messages", head, target}, "", DefaultGitCommitTimeout)
-		if gerr != nil {
-			if gerr.Code == ErrGitFailed && gerr.Status == 1 {
-				return checkpointConflictMsg, nil
+		if touched, err := changes(remote + "...HEAD"); err != nil {
+			return joinFailedMsg
+		} else if touched != "" {
+			if incoming, e := changes("HEAD.." + remote); e != nil || incoming != "" {
+				return joinFailedMsg
 			}
-			return describeGitError(gerr), nil
-		}
-		message := "Merge newer commits from " + strings.TrimPrefix(remoteRef, "refs/remotes/")
-		out, gerr = runner(ctx, dir, []string{"-c", "user.name=" + author.Name, "-c", "user.email=" + author.Email, "commit-tree", strings.TrimSpace(tree), "-p", head, "-p", target, "-m", message}, "", DefaultGitTimeout)
-		if gerr != nil {
-			return describeGitError(gerr), nil
-		}
-		target = strings.TrimSpace(out)
-	}
-	paths, gerr := runner(ctx, dir, []string{"diff-tree", "-r", "--name-only", "--no-renames", "-z", head, target}, "", DefaultGitTimeout)
-	if gerr != nil {
-		if gerr.Code == ErrOutputTooLarge {
-			return "newer commits change too many files to join them here; merge the fetched branch and save again", nil
-		}
-		return describeGitError(gerr), nil
-	}
-	// Tracked files that changed since the commit mean someone is working here.
-	// A private branch still moves unless its commits touch those files, where
-	// Git itself would bring a deleted one back.
-	status, gerr := runner(ctx, dir, []string{"status", "--porcelain=v1", "-z", "--untracked-files=no", "--no-renames"}, "", DefaultGitCommitTimeout)
-	if gerr != nil {
-		return describeGitError(gerr), nil
-	}
-	incoming := map[string]bool{}
-	for _, path := range strings.Split(paths, "\x00") {
-		incoming[path] = !slices.Contains(githubProjectMetaPaths, path)
-	}
-	var changed []string
-	for _, row := range strings.Split(status, "\x00") {
-		if len(row) > 3 && (!private || incoming[row[3:]]) {
-			changed = append(changed, row[3:])
+			action = "merge"
 		}
 	}
-	if len(changed) > 0 {
-		return changedDuringSaveMsg + ": " + firstPaths(changed), nil
+	args := []string{"-c", "user.name=" + author.Name, "-c", "user.email=" + author.Email, action}
+	if action == "merge" {
+		args = append(args, "--no-edit", "--no-overwrite-ignore", "--no-verify")
+	} else if names, gerr := filesInTheWay(ctx, runner, dir, remote); gerr != nil {
+		return describeGitError(gerr)
+	} else if len(names) > 0 {
+		return joinBlocked(names)
 	}
-	gitDir, ok := gitMetadataDir(dir)
-	if !ok {
-		return string(ErrNotARepo), nil
-	}
-	if err := atomicWriteFile(filepath.Join(gitDir, unfinishedJoinNote), []byte(target+"\x00"+paths+"\x00"), 0o600); err != nil {
-		return "could not prepare the checkout for newer commits", nil
-	}
-	_, gerr = runner(ctx, dir, []string{"merge", "--ff-only", "--no-stat", "--no-overwrite-ignore", endOfOptions, target}, "", DefaultGitCommitTimeout)
+	_, gerr = runner(ctx, dir, append(args, endOfOptions, remote), "", DefaultGitCommitTimeout)
 	if gerr == nil {
-		_ = os.Remove(filepath.Join(gitDir, unfinishedJoinNote))
-		return "", nil
+		return ""
 	}
-	if names := filesBlockingJoin(gerr); len(names) > 0 {
-		_ = os.Remove(filepath.Join(gitDir, unfinishedJoinNote))
-		return joinBlockedMsg + ": " + firstPaths(names), nil
+	reason := joinFailedMsg
+	if unmerged, e := runner(ctx, dir, []string{"ls-files", "--unmerged", "-z"}, "", DefaultGitTimeout); e == nil && unmerged != "" {
+		reason = fmt.Sprintf(joinConflictMsg, "origin/"+branch)
+	} else if gerr.Code != ErrGitFailed {
+		reason = describeGitError(gerr)
 	}
-	// This also runs when the request is over, so the answer is never missing.
-	return describeGitError(gerr), refuseUnfinishedJoin(context.WithoutCancel(ctx), runner, dir, repo)
+	// Also when the request has ended: later saves refuse what stays open.
+	_, _ = runner(context.WithoutCancel(ctx), dir, []string{action, "--abort"}, "", DefaultGitTimeout)
+	return reason
 }
 
 func rejectedAsBehind(err *GitError) bool {
@@ -1370,7 +1234,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 		return CommitAndPushResult{}, gerr
 	}
 	// Checked again by GitCommit; BeforeCommit already stores files elsewhere.
-	if gerr := refuseUnsettledCheckout(ctx, runner, dir, opts.Repository); gerr != nil {
+	if gerr := refuseUnsettledCheckout(ctx, runner, dir); gerr != nil {
 		return CommitAndPushResult{}, gerr
 	}
 	var excludePaths []string
@@ -1430,26 +1294,33 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 	if cp := checkpointBranchFromDir(dir); cp != "" {
 		branch = cp
 		remoteRef := "refs/remotes/origin/" + cp
-		_, ferr := runner(ctx, dir, []string{"fetch", "--no-tags", "--no-recurse-submodules", "origin", "+refs/heads/" + cp + ":" + remoteRef}, "", DefaultGitPushTimeout)
-		if ferr != nil {
-			joinFailure = describeGitError(ferr)
-		} else if joinFailure, gerr = joinRemote(ctx, runner, dir, remoteRef, opts.Author, opts.Repository, true); gerr != nil {
-			return CommitAndPushResult{}, gerr
-		}
-		if joinFailure != "" {
+		if _, ferr := runner(ctx, dir, []string{"fetch", "--no-tags", "--no-recurse-submodules", "origin", "+refs/heads/" + cp + ":" + remoteRef}, "", DefaultGitPushTimeout); ferr != nil {
 			return CommitAndPushResult{
 				Committed:       committed,
 				Pushed:          false,
 				NothingToCommit: !committed,
-				PushError:       joinFailure,
+				PushError:       describeGitError(ferr),
 			}, nil
 		}
+		if _, berr := runner(ctx, dir, []string{"merge-base", "--is-ancestor", "HEAD", remoteRef}, "", DefaultGitTimeout); berr == nil {
+			if _, merr := runner(ctx, dir, []string{"merge", "--ff-only", "--no-overwrite-ignore", remoteRef}, "", DefaultGitCommitTimeout); merr != nil {
+				reason := describeGitError(merr)
+				if names, e := filesInTheWay(ctx, runner, dir, remoteRef); e == nil && len(names) > 0 {
+					reason = joinBlocked(names)
+				}
+				return CommitAndPushResult{
+					Committed:       committed,
+					Pushed:          false,
+					NothingToCommit: !committed,
+					PushError:       reason,
+				}, nil
+			}
+		}
+		joinFailure = fmt.Sprintf(mergeByHandMsg, "origin/"+cp)
 	} else {
 		remote := "refs/remotes/origin/" + branch
 		_, _ = runner(ctx, dir, []string{"fetch", "--no-tags", "--no-recurse-submodules", endOfOptions, "origin", "+refs/heads/" + branch + ":" + remote}, "", DefaultGitPushTimeout)
-		if joinFailure, gerr = joinRemote(ctx, runner, dir, remote, opts.Author, opts.Repository, false); gerr != nil {
-			return CommitAndPushResult{}, gerr
-		}
+		joinFailure = joinPushedCommits(ctx, runner, dir, branch, opts.Author, opts.Repository.Kind)
 	}
 
 	if opts.AssertCurrent != nil {
