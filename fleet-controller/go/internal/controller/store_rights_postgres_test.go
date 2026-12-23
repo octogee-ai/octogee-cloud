@@ -93,8 +93,10 @@ func TestPostgresStoreRightsChangesWaitForEachOther(t *testing.T) {
 			check(err)
 			defer open.Rollback(context.Background())
 			check(tc.first.run(ctx, open, first))
-			done := make(chan error, 1)
+			done, finished := make(chan error, 1), make(chan struct{})
+			defer func() { cancel(); <-finished }()
 			go func() {
+				defer close(finished)
 				done <- pgx.BeginFunc(ctx, two, func(tx pgx.Tx) error { return tc.second.run(ctx, tx, second) })
 			}()
 			for waiting := false; !waiting; {
