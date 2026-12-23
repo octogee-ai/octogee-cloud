@@ -61,6 +61,7 @@ func (c config) server(roots *x509.CertPool, h http.Handler) (*http.Server, erro
 		// TestHTTP1ReadDeadlineEndsWithBody exercises the background read.
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 75 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
 		TLSConfig: security,
+		ErrorLog:  log.New(transportLog{}, "", 0),
 		ConnState: limits.state,
 	}, nil
 }

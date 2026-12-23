@@ -172,11 +172,28 @@ func (b *uploadBody) Read(p []byte) (int, error) {
 		return 0, b.interrupted
 	}
 	n, err := b.ReadCloser.Read(p)
-	var timeout net.Error
-	if errors.Is(err, context.Canceled) || errors.As(err, &timeout) && timeout.Timeout() {
+	// A syntax error with clean EOF is a bad request. A failure from the
+	// underlying transport, including truncation, is safe to retry.
+	if err != nil && err != io.EOF {
 		b.interrupted = err
 	}
 	return n, err
+}
+
+// Match ResponseController.Flush without committing a success status.
+// A buffering wrapper must expose Flush or forward through Unwrap.
+func supportsFlush(w http.ResponseWriter) bool {
+	for range 32 {
+		switch x := w.(type) {
+		case interface{ FlushError() error }, http.Flusher:
+			return true
+		case interface{ Unwrap() http.ResponseWriter }:
+			w = x.Unwrap()
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -468,6 +485,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Reserve space before dispatch so a busy writer never drops the
 	// result of a mutation. Hold it through the final flush.
 	if writers != nil {
+		if !supportsFlush(w) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		select {
 		case writers <- struct{}{}:
 			defer func() { <-writers }()

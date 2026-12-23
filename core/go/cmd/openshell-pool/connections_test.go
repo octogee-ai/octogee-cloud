@@ -64,6 +64,7 @@ func TestReportConnectionsLeaveRenewalCapacity(t *testing.T) {
 	requireOK(t, err)
 	s := httptest.NewUnstartedServer(server.Handler)
 	s.TLS = server.TLSConfig
+	s.Config.ErrorLog = server.ErrorLog
 	s.Config.ConnState = server.ConnState
 	s.Config.ConnContext = server.ConnContext
 	// httptest clones its config and supplies a default certificate there.
@@ -72,6 +73,19 @@ func TestReportConnectionsLeaveRenewalCapacity(t *testing.T) {
 	fixture.Close()
 	s.StartTLS()
 	defer s.Close()
+	if os.Getenv("OPENSHELL_TEST_STUCK_CLEANUP") == "handshake" {
+		for range maxSockets + 2 {
+			raw, err := net.DialTimeout("tcp", s.Listener.Addr().String(), time.Second)
+			requireOK(t, err)
+			requireOK(t, raw.SetDeadline(time.Now().Add(time.Second)))
+			_, _ = raw.Write([]byte("bad TLS"))
+			_, err = raw.Read(make([]byte, 1))
+			raw.Close()
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal("failed handshake retained socket")
+			}
+		}
+	}
 	request := func(role string) error {
 		tr := s.Client().Transport.(*http.Transport).Clone()
 		tr.TLSClientConfig.Certificates = []tls.Certificate{certs[role]}

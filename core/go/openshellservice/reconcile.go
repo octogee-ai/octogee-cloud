@@ -16,10 +16,9 @@ import (
 
 // Separate advisory key spaces for provider writes and inventory admission.
 const (
-	placementLock   int64 = 1627
-	realmLock       int64 = 1628
-	guardLock       int64 = 1631
-	observationLock int64 = 1632
+	placementLock int64 = 1627
+	realmLock     int64 = 1628
+	guardLock     int64 = 1631
 )
 
 // Reconcile performs only empty-workspace operations. Workspace creation holds the
@@ -65,6 +64,24 @@ func newToken() string {
 }
 
 type admissionTx func(context.Context, string, func(pgx.Tx) error) error
+
+// While holding the placement row, use a fresh snapshot of observer
+// admission. A live database session cannot prove that the observer's
+// monotonic lease still holds while a canceled provider call unwinds.
+func checkObserver(ctx context.Context, tx pgx.Tx, id string) error {
+	var blocked bool
+	err := tx.QueryRow(ctx, "SELECT blocked FROM openshell_test.check_intents WHERE placement=$1", id).Scan(&blocked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if blocked {
+		return pool.ErrStale
+	}
+	return pool.ErrConflict
+}
 
 func (s *Service) guardLease(ctx context.Context, c *pool.Command, run admissionTx) (string, error) {
 	token := newToken()
@@ -124,7 +141,7 @@ func (s *Service) guardLease(ctx context.Context, c *pool.Command, run admission
 			}
 			return pool.ErrStale
 		}
-		return nil
+		return checkObserver(ctx, tx, c.PlacementID)
 	})
 	if err != nil {
 		if owned {
@@ -572,14 +589,6 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			released = true
 			return releaseToken(ctx, tx, write, token)
 		case "active":
-			if checking {
-				// Publish a live observer only after validating its lease.
-				// A lost connection releases this lock but leaves the
-				// committed intent to guard an unrecorded expiry.
-				if _, err := tx.Exec(lease, "SELECT pg_advisory_xact_lock(hashtextextended($1::text::uuid::text,$2))", token, observationLock); err != nil {
-					return err
-				}
-			}
 			started = true
 			if err := r.client.Check(lease, t); err != nil {
 				return err
@@ -590,24 +599,9 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 				if err := finishLease(*renewal); err != nil {
 					return err
 				}
-				// We hold control and the placement lock. A live observer
-				// has not yet sampled the final clock and must revalidate
-				// against the new expiry. Without a live marker, admission
-				// or cleanup may still be pending. A crash leaves this
-				// retryable barrier in place until fencing.
-				var blocked bool
-				err := tx.QueryRow(lease, `SELECT blocked FROM openshell_test.check_intents
- WHERE placement=$1 AND (blocked OR pg_try_advisory_xact_lock_shared(hashtextextended(token::text,$2)))`, id, observationLock).Scan(&blocked)
-				if err == nil {
-					if blocked {
-						return pool.ErrStale
-					}
-					return pool.ErrConflict
-				}
-				if !errors.Is(err, pgx.ErrNoRows) {
-					return err
-				}
-				if _, err := tx.Exec(lease, "DELETE FROM openshell_test.check_intents WHERE placement=$1", id); err != nil {
+				// A check may have started during our provider call. Only
+				// the observer or a fence may clear its durable intent.
+				if err := checkObserver(lease, tx, id); err != nil {
 					return err
 				}
 				if err := releaseIntent(lease, tx, id, token); err != nil {
