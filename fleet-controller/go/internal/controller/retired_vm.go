@@ -5,12 +5,15 @@ import (
 	"errors"
 	"path"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 )
+
+const replacedVM = "replaced-gce-vm"
 
 type retiredHomeEraser interface {
 	diskVerifier
@@ -38,7 +41,7 @@ func (d *deploymentReconciler) readErasureCustody(ctx context.Context, op platfo
 			return invalid
 		}
 		proof := job.RetiredGatewayProofs[id]
-		if proof["gatewayId"] != id || proof["runtime"] != "gce-vm" || number(proof["completedAt"]) <= 0 || number(proof["completedAt"]) > now || number(proof["version"]) < 1 || textField(proof, "operationId") == "" {
+		if proof["gatewayId"] != id || proof["runtime"] != "gce-vm" && proof["runtime"] != replacedVM || number(proof["completedAt"]) <= 0 || number(proof["completedAt"]) > now || number(proof["version"]) < 1 || textField(proof, "operationId") == "" {
 			return invalid
 		}
 		retired, err := tx.Journal.GetOperation(ctx, textField(proof, "operationId"))
@@ -66,6 +69,15 @@ func (d *deploymentReconciler) readErasureCustody(ctx context.Context, op platfo
 			return err
 		}
 		c, home := owner.Home.Computer, owner.Home.HomeDisk
+		if proof["runtime"] == replacedVM {
+			replaced := nestedMap(retired.Output, "replacedComputer")
+			disk := nestedMap(replaced, "home")
+			if retired.Output["ownerUid"] != uid || !retiredComputer(replaced, disk, id, *retired.CompletedAt) || !otherHome(disk, home) || c["instanceId"] == replaced["instanceId"] {
+				return invalid
+			}
+			custody = erasureCustody{parked: replaced, home: disk, proof: proof}
+			return nil
+		}
 		archive := owner.Home.HomeArchive
 		if archive != nil {
 			if owner.AccountLifecycle.Status != "erasing" || value(job.ArchiveID) == "" || owner.AccountLifecycle.EraseAfter == nil || *owner.AccountLifecycle.EraseAfter != job.EraseAfter || owner.Home.HomeStorage != nil {
@@ -89,7 +101,7 @@ func (d *deploymentReconciler) readErasureCustody(ctx context.Context, op platfo
 				return invalid
 			}
 		}
-		if c["gatewayId"] != id || textField(c, "zone") == "" || textField(c, "instanceName") == "" || !guestID.MatchString(textField(c, "instanceId")) || number(c["parkedAt"]) <= 0 || number(c["parkedAt"]) > *retired.CompletedAt || textField(home, "source") == "" || textField(home, "id") == "" || home["zone"] != c["zone"] {
+		if !retiredComputer(c, home, id, *retired.CompletedAt) {
 			return invalid
 		}
 		if actor := textField(retired.Output, "ownerUid"); actor != "" && actor != uid {
@@ -102,6 +114,21 @@ func (d *deploymentReconciler) readErasureCustody(ctx context.Context, op platfo
 		return nil
 	})
 	return custody, err
+}
+
+func retiredComputer(c, home map[string]any, id string, completedAt int64) bool {
+	return c["gatewayId"] == id && textField(c, "zone") != "" && textField(c, "instanceName") != "" && guestID.MatchString(textField(c, "instanceId")) &&
+		number(c["parkedAt"]) > 0 && number(c["parkedAt"]) <= completedAt && textField(home, "source") != "" && textField(home, "id") != "" && home["zone"] == c["zone"]
+}
+
+func (d *deploymentReconciler) computerPurpose(vm compute.VmDescription, uid, id string) bool {
+	switch vm.Labels["purpose"] {
+	case "octogee-computer":
+		return true
+	case "octogee-rebuild-candidate":
+		return vm.Name == rebuiltComputerName(d.releaseEnvironment, uid, id)
+	}
+	return false
 }
 
 func (d *deploymentReconciler) eraseRetiredVM(ctx context.Context, op platformstate.OperationRecord, uid, id string) (bool, error) {
@@ -139,6 +166,9 @@ func (d *deploymentReconciler) eraseRetiredVM(ctx context.Context, op platformst
 		if err != nil {
 			return nil, err
 		}
+		if expected.proof["runtime"] == replacedVM {
+			byOwner = slices.DeleteFunc(byOwner, func(v compute.VmDescription) bool { return v.ID != c["instanceId"] })
+		}
 		vm, err := d.vm.Get(ctx, zone, name)
 		if err != nil {
 			return nil, err
@@ -150,7 +180,7 @@ func (d *deploymentReconciler) eraseRetiredVM(ctx context.Context, op platformst
 			return nil, invalid
 		}
 		for _, v := range []compute.VmDescription{*vm, byOwner[0], byGateway[0]} {
-			if v.Status != "SUSPENDED" && v.Status != "TERMINATED" && v.Status != "STOPPED" || v.Name != name || v.Zone != zone || v.ID != c["instanceId"] || v.Metadata["gateway-id"] != id || v.Metadata["octogee-owner-uid"] != uid || v.Labels["octogee-owner-uid"] != owner || v.Labels["octogee-environment"] != d.releaseEnvironment || v.Labels["octogee-gateway-id"] != strings.ToLower(id) || v.Labels["purpose"] != "octogee-computer" {
+			if v.Status != "SUSPENDED" && v.Status != "TERMINATED" && v.Status != "STOPPED" || v.Name != name || v.Zone != zone || v.ID != c["instanceId"] || v.Metadata["gateway-id"] != id || v.Metadata["octogee-owner-uid"] != uid || v.Labels["octogee-owner-uid"] != owner || v.Labels["octogee-environment"] != d.releaseEnvironment || v.Labels["octogee-gateway-id"] != strings.ToLower(id) || !d.computerPurpose(v, uid, id) {
 				return nil, invalid
 			}
 		}
