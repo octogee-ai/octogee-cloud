@@ -256,7 +256,6 @@ func (f *rebuiltAccount) suspended() {
 }
 
 func TestPostgresClosingAccountErasesEveryRebuiltComputer(t *testing.T) {
-	t.Parallel()
 	for name, tc := range map[string]struct {
 		before       func(*rebuiltAccount)
 		gone, erased []string
@@ -288,7 +287,6 @@ func TestPostgresClosingAccountErasesEveryRebuiltComputer(t *testing.T) {
 		}, gone: []string{"122", "123", "785480"}, erased: []string{"87", "88", "1240"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			f := newRebuiltAccount(t)
 			if tc.before != nil {
 				tc.before(f)
@@ -314,7 +312,6 @@ func TestPostgresClosingAccountErasesEveryRebuiltComputer(t *testing.T) {
 }
 
 func TestPostgresErasureKeepsTheStoreOfAGatewayThatHasAComputer(t *testing.T) {
-	t.Parallel()
 	f := newRebuiltAccount(t)
 	f.replaced("a", "122", "87", false)
 	remains := f.agentStore()
