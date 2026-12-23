@@ -59,7 +59,9 @@ API_ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeErr
 
 
 def candidates(title):
-    hint = re.fullmatch(r"Recheck ([0-9a-f]{40})(?: ([0-9a-f]{40}))?", title)
+    # Concurrency keys ignore case. Equivalent titles must refresh the
+    # same commits regardless of which signal survives coalescing.
+    hint = re.fullmatch(r"recheck ([0-9a-f]{40})(?: ([0-9a-f]{40}))?", title.lower())
     return {sha for sha in hint.groups() if sha} if hint else set()
 
 

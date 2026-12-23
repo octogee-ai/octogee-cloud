@@ -11,13 +11,22 @@ on:
 
 permissions: {}
 
+# Retain one pending refresh per complete current/previous SHA pair.
+# Different departures and explicit sweeps must not replace one another.
 concurrency:
-  # Serialize writers and retain queued departure events.
-  group: cuttlecouncil-receipt-writer
-  queue: max
+  group: receipt-event-${{ github.event_name }}-${{ github.event.workflow_run.display_title || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   verify:
+    # Skip unrelated submissions before entering the serialized writer queue.
+    # Always process scheduled/manual sweeps and legacy Recheck titles.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.display_title != 'Unrelated review'
+    concurrency:
+      group: cuttlecouncil-receipt-writer
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
