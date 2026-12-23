@@ -1,10 +1,12 @@
 package hosts
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -66,7 +68,8 @@ type mergeConflict struct {
 }
 
 // A merge result is a tree. Exit status 1 with a tree means conflicts, and
-// their versions follow the tree, each ended by a NUL byte.
+// their versions follow the tree, each ended by a NUL byte. Without versions
+// Git could not place a moved folder, which no choice of a side settles.
 func (g checkpointGit) mergeTree(ctx context.Context, head, upstream string) (string, []mergeConflict, error) {
 	bounded, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
@@ -77,8 +80,11 @@ func (g checkpointGit) mergeTree(ctx context.Context, head, upstream string) (st
 		return "", nil, failed
 	}
 	rows := strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
-	if !gitSHA.MatchString(rows[0]) || err == nil && len(rows) != 1 || err != nil && len(rows) == 1 {
+	if !gitSHA.MatchString(rows[0]) || err == nil && len(rows) != 1 {
 		return "", nil, failed
+	}
+	if err != nil && len(rows) == 1 {
+		return "", nil, ErrUnresolvable
 	}
 	var conflicts []mergeConflict
 	for _, row := range rows[1:] {
@@ -120,6 +126,33 @@ func (g checkpointGit) resolve(ctx context.Context, tree string, stage int, conf
 	return g.run(ctx, "", "", "write-tree")
 }
 
+// eachFile reads the files of a commit one by one. A listing can be far larger
+// than what is needed from it.
+func (g checkpointGit) eachFile(ctx context.Context, commit string, visit func(path, version string)) error {
+	bounded, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	failed := errors.New("checkpoint git ls-tree failed")
+	list := g.command(bounded, "", "", "ls-tree", "-r", "-z", commit)
+	out, err := list.StdoutPipe()
+	if err != nil || list.Start() != nil {
+		return failed
+	}
+	rows := bufio.NewReader(out)
+	for {
+		row, err := rows.ReadString(0)
+		meta, path, ok := strings.Cut(strings.TrimSuffix(row, "\x00"), "\t")
+		if fields := strings.Fields(meta); ok && len(fields) == 3 {
+			visit(path, fields[0]+" "+fields[2])
+		}
+		if err != nil {
+			if waited := list.Wait(); err != io.EOF || waited != nil {
+				return failed
+			}
+			return nil
+		}
+	}
+}
+
 // describe returns the conflicting paths as both sides know them, and whether
 // choosing a side answers them. It does not when a path is a name neither side
 // has, which Git gives a file that is a folder on the other side. Nor does it
@@ -128,18 +161,22 @@ func (g checkpointGit) resolve(ctx context.Context, tree string, stage int, conf
 func (g checkpointGit) describe(ctx context.Context, head, upstream string, conflicts []mergeConflict) ([]string, bool, error) {
 	var files [4]map[string]string
 	var versions [4]map[string]bool
+	paths, wanted := map[string]bool{}, map[string]bool{}
+	for _, c := range conflicts {
+		paths[c.path], wanted[c.stages[2]], wanted[c.stages[3]] = true, true, true
+	}
 	for stage, commit := range map[int]string{2: head, 3: upstream} {
-		listing, err := g.run(ctx, "", "", "ls-tree", "-r", "-z", commit)
+		files[stage], versions[stage] = map[string]string{}, map[string]bool{"": true}
+		err := g.eachFile(ctx, commit, func(path, version string) {
+			if paths[path] {
+				files[stage][path] = version
+			}
+			if wanted[version] {
+				versions[stage][version] = true
+			}
+		})
 		if err != nil {
 			return nil, false, err
-		}
-		files[stage], versions[stage] = map[string]string{}, map[string]bool{"": true}
-		for _, row := range strings.Split(listing, "\x00") {
-			meta, path, ok := strings.Cut(row, "\t")
-			if fields := strings.Fields(meta); ok && len(fields) == 3 {
-				files[stage][path] = fields[0] + " " + fields[2]
-				versions[stage][files[stage][path]] = true
-			}
 		}
 	}
 	names, seen, answerable := []string{}, map[string]bool{}, true
@@ -218,7 +255,8 @@ func (g checkpointGit) combine(ctx context.Context, in GithubCheckpointSync, hea
 
 // advance moves the private branch from the commit that was read to target. The
 // lease refuses a branch that was moved, rewound or deleted in the meantime,
-// which a fast-forward check alone would recreate or undo.
+// which a fast-forward check alone would recreate or undo. With target equal to
+// head it only confirms that the branch is still there.
 func (g checkpointGit) advance(ctx context.Context, private, auth, branch, head, target string) error {
 	ref := "refs/heads/" + branch
 	_, err := g.run(ctx, private, auth, "push", "--porcelain", "--no-follow-tags", "--no-recurse-submodules", "--force-with-lease="+ref+":"+head, "--", private, target+":"+ref)
@@ -312,14 +350,11 @@ func (g *GiteaGitHost) SyncCheckpoint(ctx context.Context, in GithubCheckpointSy
 	if err != nil || len(conflicts) > 0 {
 		return GithubSyncResult{Head: head, Conflicts: conflicts}, err
 	}
-	if target == head {
-		return GithubSyncResult{Head: head}, nil
-	}
 	if err = beforePush(); err != nil {
 		return none, err
 	}
 	if err = git.advance(ctx, private, auth, branch, head, target); err != nil {
 		return none, err
 	}
-	return GithubSyncResult{Head: target, Merged: target != in.Upstream}, nil
+	return GithubSyncResult{Head: target, Merged: target != head && target != in.Upstream}, nil
 }

@@ -223,6 +223,20 @@ func TestSyncIsNotMisledByACopyOfTheMixedVersion(t *testing.T) {
 	}
 }
 
+// Git can call a merge unfinished without naming a file.
+func TestSyncAsksForAManualMergeWhenAFolderWasSplit(t *testing.T) {
+	f := newSyncFixture(t)
+	base := f.commit("main", map[string]string{"z/b": "b\n" + syncLines, "z/c": syncLines + "c\n"})
+	f.work("branch", "project", base)
+	upstream := f.commit("main", map[string]string{"z/d": "added on GitHub\n"})
+	project := f.commit("project", map[string]string{"z/b": "", "z/c": "", "y/b": "b\n" + syncLines, "w/c": syncLines + "c\n"})
+	for _, prefer := range []string{"", PreferProject, PreferGithub} {
+		if target, conflicts, err := f.combine(project, upstream, prefer); !errors.Is(err, ErrUnresolvable) || target != "" || len(conflicts) != 0 {
+			t.Fatalf("%q: the owner must be told to merge by hand: %q %v %v", prefer, target, conflicts, err)
+		}
+	}
+}
+
 func TestSyncReportsAFailedGitCommandAsAFailure(t *testing.T) {
 	f := newSyncFixture(t)
 	project := f.commit("main", map[string]string{"app.js": "one\n"})
@@ -259,10 +273,19 @@ func TestSyncPushOnlyMovesTheBranchItRead(t *testing.T) {
 	push := func() error {
 		return f.git.advance(t.Context(), server.URL+"/project.git", "user:fixture", "private", head, target)
 	}
+	confirm := func() error {
+		return f.git.advance(t.Context(), server.URL+"/project.git", "user:fixture", "private", head, head)
+	}
+	if err := confirm(); err != nil || branch() != head {
+		t.Fatalf("a branch that already holds everything must be confirmed: %v, now at %s", err, branch())
+	}
 
 	f.work("--git-dir="+remote, "update-ref", "refs/heads/private", first)
 	if err := push(); !errors.Is(err, ErrCheckpointChanged) || branch() != first {
 		t.Fatalf("a rewound branch must stay rewound: %v, now at %s", err, branch())
+	}
+	if err := confirm(); !errors.Is(err, ErrCheckpointChanged) || branch() != first {
+		t.Fatalf("a branch rewound after it was read must not be confirmed: %v, now at %s", err, branch())
 	}
 	f.work("--git-dir="+remote, "update-ref", "-d", "refs/heads/private")
 	if err := push(); !errors.Is(err, ErrCheckpointChanged) || branch() != "" {
