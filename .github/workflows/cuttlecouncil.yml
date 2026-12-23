@@ -11,13 +11,16 @@ on:
 
 permissions: {}
 
-concurrency:
-  # Serialize writers and retain queued departure events.
-  group: cuttlecouncil-receipt-writer
-  queue: max
-
 jobs:
   verify:
+    # Skip unrelated submissions before entering the serialized writer queue.
+    # Always process scheduled/manual sweeps and legacy Recheck titles.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.display_title != 'Unrelated review'
+    concurrency:
+      group: cuttlecouncil-receipt-writer
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
