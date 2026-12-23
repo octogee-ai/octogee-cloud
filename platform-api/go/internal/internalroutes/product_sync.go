@@ -43,6 +43,10 @@ func (x *githubSync) current(ctx context.Context) (*platformstate.WorkspaceProje
 
 func (x *githubSync) github(ctx context.Context, token, suffix string) (map[string]any, error) {
 	raw, status, err := x.d.Github.ProjectRequest(ctx, x.in.Owner, x.in.Repo, token, "GET", suffix, nil)
+	if status == 404 && suffix != "" {
+		// The repository itself was just read, so access is not the problem.
+		return nil, hosts.ErrCheckpointChanged
+	}
 	if status == 401 || status == 403 || status == 404 {
 		return nil, errReconnect
 	}
@@ -53,6 +57,25 @@ func (x *githubSync) github(ctx context.Context, token, suffix string) (map[stri
 	return row, nil
 }
 
+// branchCommit reads the tracked branch by its full name, because a short name
+// also matches a tag when the branch is gone.
+func (x *githubSync) branchCommit(ctx context.Context, token string) (string, error) {
+	segments := strings.Split(x.in.Branch, "/")
+	for i, segment := range segments {
+		segments[i] = url.PathEscape(segment)
+	}
+	row, err := x.github(ctx, token, "/git/ref/heads/"+strings.Join(segments, "/"))
+	if err != nil {
+		return "", err
+	}
+	target := agentObject(row["object"])
+	sha := bodyString(target, "sha")
+	if row["ref"] != "refs/heads/"+x.in.Branch || target["type"] != "commit" || !exportSHA.MatchString(sha) {
+		return "", errExport
+	}
+	return sha, nil
+}
+
 func (x *githubSync) run(ctx context.Context, answer map[string]any) (map[string]any, error) {
 	token, _, err := x.d.ReadFreshToken(ctx, x.uid, "github")
 	if err != nil {
@@ -61,23 +84,18 @@ func (x *githubSync) run(ctx context.Context, answer map[string]any) (map[string
 	if token == "" {
 		return nil, errReconnect
 	}
-	commit, err := x.github(ctx, token, "/commits/"+url.PathEscape(x.in.Branch))
-	if err != nil {
-		return nil, err
-	}
-	x.in.Upstream = bodyString(commit, "sha")
-	if !exportSHA.MatchString(x.in.Upstream) {
-		return nil, errExport
-	}
-	if x.in.Upstream == x.in.BaseCommit {
-		return map[string]any{"state": "current", "upstream": x.in.Upstream}, nil
-	}
 	repo, err := x.github(ctx, token, "")
 	if err != nil {
 		return nil, err
 	}
 	if agentNumber(repo["id"]) != x.repository {
 		return nil, hosts.ErrCheckpointChanged
+	}
+	if x.in.Upstream, err = x.branchCommit(ctx, token); err != nil {
+		return nil, err
+	}
+	if x.in.Upstream == x.in.BaseCommit {
+		return map[string]any{"state": "current", "upstream": x.in.Upstream}, nil
 	}
 	if bodyString(answer, "upstream") == x.in.Upstream {
 		x.in.Prefer, x.in.Head = bodyString(answer, "prefer"), bodyString(answer, "head")

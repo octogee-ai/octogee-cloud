@@ -46,12 +46,19 @@ func TestGithubSync(t *testing.T) {
 	id := strings.Repeat("a", 32)
 	base, next, head := strings.Repeat("b", 40), strings.Repeat("c", 40), strings.Repeat("d", 40)
 	upstream, repository, access := base, "15", 200
+	branch, reads := "main", 0
 	transport := rtFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /repos/acme/demo":
 			return projectResponse(access, `{"id":`+repository+`,"default_branch":"main"}`), nil
+		case "GET /repos/acme/demo/git/ref/heads/" + branch:
+			reads++
+			return projectResponse(access, `{"ref":"refs/heads/`+branch+`","object":{"type":"commit","sha":"`+upstream+`"}}`), nil
+		case "GET /repos/acme/demo/git/ref/heads/main":
+			return projectResponse(404, `{"message":"Not Found"}`), nil
 		case "GET /repos/acme/demo/commits/main":
-			return projectResponse(access, `{"sha":"`+upstream+`"}`), nil
+			t.Error("a short name also matches a tag")
+			return projectResponse(200, `{"sha":"`+upstream+`"}`), nil
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL)
 			return projectResponse(404, ""), nil
@@ -92,7 +99,18 @@ func TestGithubSync(t *testing.T) {
 		t.Fatalf("an unchanged upstream must not touch the project: %v", out)
 	}
 
-	upstream = next
+	repository = "16"
+	call(request(base, ""), 409)
+	if reads != 1 {
+		t.Fatal("a replaced repository must be refused before its branch is read, even at the recorded commit")
+	}
+	repository, branch, upstream = "15", "other", next
+	call(request(base, ""), 409)
+	if len(syncer.calls) != 0 || recorded() != base {
+		t.Fatal("a deleted branch must not be replaced by a tag of the same name")
+	}
+	branch = "main"
+
 	if out := call(request(base, ""), 200); out["state"] != "updated" || out["head"] != next || recorded() != next || syncer.pushed != 1 {
 		t.Fatalf("a new upstream commit must move the project and its recorded base: %v base=%v", out, recorded())
 	}
