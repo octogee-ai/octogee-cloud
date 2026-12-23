@@ -514,16 +514,26 @@ func (c *MattermostChatHost) ArchiveChannelByID(ctx context.Context, channelID s
 	return channelID, err
 }
 
-func (c *MattermostChatHost) IssueToken(ctx context.Context, userID, description string) (string, error) {
+// ChatToken is an issued access token. ID names it for RevokeToken.
+type ChatToken struct{ ID, Token string }
+
+func (c *MattermostChatHost) IssueToken(ctx context.Context, userID, description string) (ChatToken, error) {
 	res, err := c.callJSON(ctx, http.MethodPost, "/users/"+url.PathEscape(userID)+"/tokens", map[string]any{"description": description})
 	if err != nil {
-		return "", err
+		return ChatToken{}, err
 	}
-	tok, _ := res["token"].(string)
-	if tok == "" {
-		return "", fmt.Errorf("mm token answer has no token")
+	var issued ChatToken
+	issued.ID, _ = res["id"].(string)
+	issued.Token, _ = res["token"].(string)
+	if issued.Token == "" {
+		return ChatToken{}, fmt.Errorf("mm token answer has no token")
 	}
-	return tok, nil
+	return issued, nil
+}
+
+func (c *MattermostChatHost) RevokeToken(ctx context.Context, tokenID string) error {
+	_, err := c.callJSON(ctx, http.MethodPost, "/users/tokens/revoke", map[string]any{"token_id": tokenID})
+	return err
 }
 
 func (c *MattermostChatHost) RevokeTokens(ctx context.Context, userID, description string) ([]string, error) {
@@ -543,7 +553,7 @@ func (c *MattermostChatHost) RevokeTokens(ctx context.Context, userID, descripti
 		if t["description"] != description || id == "" {
 			continue
 		}
-		if _, err := c.callJSON(ctx, http.MethodPost, "/users/tokens/revoke", map[string]any{"token_id": id}); err != nil {
+		if err := c.RevokeToken(ctx, id); err != nil {
 			failures = append(failures, err)
 			continue
 		}

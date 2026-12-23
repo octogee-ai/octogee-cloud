@@ -291,40 +291,45 @@ func (a *FullPlatformStateAdapter) ListAllProjectsByOwner(ctx context.Context, u
 	return a.Store.Workspaces.ListProjectsByOwner(ctx, uid)
 }
 
-// refuseOwners refuses a project change while one of its owners moves, or if
-// the account that receives the project is not active. Both owners are locked
+// refuseOwners refuses a project change while one of its owners moves. If the
+// owner changes, the new one must also have an active account. That refusal is
+// final, so it comes before a move, which callers retry. The owners are locked
 // in one order, so that two transfers cannot deadlock.
-func refuseOwners(ctx context.Context, tx *platformstate.Store, receiver string, owners ...string) error {
+func refuseOwners(ctx context.Context, tx *platformstate.Store, transfer bool, owner string, previous ...string) error {
+	owners := append(previous, owner)
 	slices.Sort(owners)
+	var moving error
 	for _, uid := range slices.Compact(owners) {
 		refuse := tx.Users.RefuseWhileMoving
-		if uid == receiver && receiver != "" {
+		if transfer && uid == owner {
 			refuse = tx.Users.RefuseSetup
 		}
-		if err := refuse(ctx, uid); err != nil {
+		if err := refuse(ctx, uid); errors.Is(err, platformstate.ErrUserMoving) {
+			moving = err
+		} else if err != nil {
 			return err
 		}
 	}
-	return nil
+	return moving
 }
 
 func (a *FullPlatformStateAdapter) PutWorkspaceProject(ctx context.Context, project map[string]any) error {
-	owner, _ := project["ownerUid"].(string)
 	workspaceSlug, _ := project["workspaceSlug"].(string)
 	projectSlug, _ := project["projectSlug"].(string)
 	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.put"}, func(tx *platformstate.Store) error {
-		receiver, owners := owner, []string{owner}
+		owner, _ := project["ownerUid"].(string)
 		stored, err := tx.Workspaces.GetProject(ctx, workspaceSlug, projectSlug)
 		if err != nil {
 			return err
 		}
+		var previous []string
 		if stored != nil {
-			owners = append(owners, stored.OwnerUID)
-			if stored.OwnerUID == owner {
-				receiver = ""
+			previous = []string{stored.OwnerUID}
+			if project["ownerUid"] == nil {
+				owner = stored.OwnerUID
 			}
 		}
-		if err := refuseOwners(ctx, tx, receiver, owners...); err != nil {
+		if err := refuseOwners(ctx, tx, stored == nil || stored.OwnerUID != owner, owner, previous...); err != nil {
 			return err
 		}
 		return tx.Workspaces.PutProject(ctx, project)
@@ -347,12 +352,9 @@ func (a *FullPlatformStateAdapter) PatchWorkspaceProject(ctx context.Context, wo
 				return err
 			}
 			after, token := patchedProject(*before, patch), secret != nil && secret.PersonalToken != ""
-			receiver := ""
-			if before.OwnerUID != after.OwnerUID {
-				receiver = after.OwnerUID
-			}
-			if usersnapshot.ProjectServes(*before, token) != usersnapshot.ProjectServes(after, token) || receiver != "" {
-				if err := refuseOwners(ctx, tx, receiver, before.OwnerUID, after.OwnerUID); err != nil {
+			transfer := before.OwnerUID != after.OwnerUID
+			if transfer || usersnapshot.ProjectServes(*before, token) != usersnapshot.ProjectServes(after, token) {
+				if err := refuseOwners(ctx, tx, transfer, after.OwnerUID, before.OwnerUID); err != nil {
 					return err
 				}
 			}
@@ -375,8 +377,8 @@ func patchedProject(p platformstate.WorkspaceProject, patch map[string]any) plat
 			}
 		}
 	}
-	if owner, ok := patch["ownerUid"].(string); ok {
-		p.OwnerUID = owner
+	if owner, ok := patch["ownerUid"]; ok {
+		p.OwnerUID, _ = owner.(string)
 	}
 	return p
 }

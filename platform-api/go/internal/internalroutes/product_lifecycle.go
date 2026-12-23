@@ -304,6 +304,24 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, uid, slug, p
 	if err != nil || !mmID.MatchString(id) {
 		return errProjectAgent
 	}
+	key := platformstate.ProjectAgentSecretPrefix + pid
+	existing, err := d.Store.GetUserSecret(ctx, uid, key)
+	if err != nil {
+		return err
+	}
+	now := d.millis()
+	secret := platformstate.UserSecret{SecretID: key, Kind: "project-agent-mattermost", ProjectID: &pid, MattermostUserID: &id, CreatedAt: &now}
+	recorded := existing != nil && existing.MattermostUserID != nil && *existing.MattermostUserID == id
+	if !recorded {
+		// A closing removes the chat accounts it finds here, so this one is
+		// recorded before it can join a channel or get a token.
+		if err := d.Store.PutUserSecret(ctx, uid, secret); err != nil {
+			if errors.Is(err, platformstate.ErrAccountInactive) {
+				d.removeUnrecordedBot(ctx, uid, id)
+			}
+			return err
+		}
+	}
 	if _, _, err := d.ChatHost.Join(ctx, true, *ws.MattermostTeamID, id); err != nil {
 		return err
 	}
@@ -314,29 +332,40 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, uid, slug, p
 			}
 		}
 	}
-	key := platformstate.ProjectAgentSecretPrefix + pid
-	existing, err := d.Store.GetUserSecret(ctx, uid, key)
-	if err != nil {
-		return err
-	}
-	if existing != nil && existing.MattermostUserID != nil && *existing.MattermostUserID == id && existing.PersonalToken != "" {
+	if recorded && existing.PersonalToken != "" {
 		return nil
 	}
-	token, err := d.ChatHost.IssueToken(ctx, id, "Octogee project agent")
-	if err != nil || token == "" {
+	issued, err := d.ChatHost.IssueToken(ctx, id, "Octogee project agent")
+	if err != nil {
 		return errProjectAgent
 	}
-	now := d.millis()
-	err = d.Store.PutUserSecret(ctx, uid, platformstate.UserSecret{SecretID: key, Kind: "project-agent-mattermost", ProjectID: &pid, MattermostUserID: &id, PersonalToken: token, CreatedAt: &now})
-	if errors.Is(err, platformstate.ErrAccountInactive) {
-		// The closing did not see this chat account, so nothing else removes it.
+	secret.PersonalToken = issued.Token
+	err = d.Store.PutUserSecret(ctx, uid, secret)
+	if errors.Is(err, platformstate.ErrAccountInactive) || errors.Is(err, platformstate.ErrUserMoving) {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		if e := d.ChatHost.Erase(cleanup, hosts.ChannelEraseSpec{UserIDs: []string{id}}); e != nil {
-			slog.ErrorContext(ctx, "chat account of a closed owner's project agent remains", "chatUserId", id, "error", e)
+		if e := d.ChatHost.RevokeToken(cleanup, issued.ID); e != nil {
+			slog.ErrorContext(ctx, "unstored chat token of a project agent was not revoked", "chatUserId", id, "error", e)
 		}
 	}
 	return err
+}
+
+// removeUnrecordedBot removes the chat account of an agent whose owner's
+// account is closing or gone. A suspended owner can return, so theirs stays.
+func (d PlatformStateAPIDeps) removeUnrecordedBot(ctx context.Context, uid, id string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	owner, err := d.Store.GetUser(ctx, uid)
+	if err == nil && owner != nil && (owner.AccountLifecycle == nil || owner.AccountLifecycle.Status == "active" || owner.AccountLifecycle.Status == "suspended") {
+		return
+	}
+	if err == nil {
+		err = d.ChatHost.Erase(ctx, hosts.ChannelEraseSpec{UserIDs: []string{id}})
+	}
+	if err != nil {
+		slog.ErrorContext(ctx, "chat account of a closed owner's project agent remains", "chatUserId", id, "error", err)
+	}
 }
 
 func (d PlatformStateAPIDeps) queueHandoff(ctx context.Context, p *platformstate.WorkspaceProject, input map[string]any) error {
