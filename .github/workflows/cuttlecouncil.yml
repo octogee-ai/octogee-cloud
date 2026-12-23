@@ -1,0 +1,36 @@
+name: Verify CuttleCouncil receipts
+on:
+  # The upstream run supplies only a numeric hint. No PR ref, artifacts or cache
+  # are used by the writer. Only trusted main and live GitHub metadata are read.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [CuttleCouncil events]
+    types: [completed]
+  workflow_dispatch:
+  schedule:
+    - cron: '37 * * * *'
+
+permissions: {}
+
+concurrency:
+  group: receipts-${{ github.event.workflow_run.display_title || 'sweep' }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: write
+    steps:
+      # Never run PR code or consume artifacts from the event workflow.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          sparse-checkout: .github/cuttlecouncil
+      - run: python3 -I .github/cuttlecouncil/receipt.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_TITLE: ${{ github.event.workflow_run.display_title }}
