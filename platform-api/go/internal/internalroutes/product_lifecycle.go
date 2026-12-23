@@ -292,14 +292,14 @@ func (d PlatformStateAPIDeps) ProvisionProjectAgent(ctx context.Context, uid, sl
 	return nil
 }
 
-// unlessOvertaken returns err, or nil if another setup has claimed the project
-// since the setup last. That one records its own outcome.
+// unlessOvertaken returns err, or the result so far of another setup that has
+// claimed the project since the setup last. One that still runs has not failed.
 func (d PlatformStateAPIDeps) unlessOvertaken(ctx context.Context, p *platformstate.WorkspaceProject, last any, err error) error {
 	if err == nil || errors.Is(err, platformstate.ErrAccountInactive) || errors.Is(err, platformstate.ErrUserMoving) {
 		return err
 	}
 	current, readErr := d.Store.GetWorkspaceProject(ctx, p.WorkspaceSlug, p.ProjectSlug)
-	if readErr == nil && current != nil && current.OwnerUID == p.OwnerUID && agentObject(current.Agent)["setupId"] != last {
+	if readErr == nil && current != nil && current.OwnerUID == p.OwnerUID && agentObject(current.Agent)["setupId"] != last && agentObject(current.Agent)["status"] != "error" {
 		return nil
 	}
 	return err
@@ -423,7 +423,7 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platforms
 // provenAgentBot reports whether an agent setup created the chat account id and
 // no other workspace could own its name.
 func (d PlatformStateAPIDeps) provenAgentBot(ctx context.Context, uid, slug, name, id string) (bool, error) {
-	_, ours, err := d.ChatHost.ProjectAgent(ctx, id)
+	_, ours, err := d.ChatHost.ProjectAgent(ctx, id, slug)
 	if err != nil || !ours {
 		return false, err
 	}

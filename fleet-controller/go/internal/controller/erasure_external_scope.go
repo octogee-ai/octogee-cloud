@@ -59,7 +59,7 @@ func (d *deploymentReconciler) projectBots(ctx context.Context, chat *hosts.Matt
 		}
 	}
 	for _, id := range ids {
-		name, ours, err := chat.ProjectAgent(ctx, id)
+		name, ours, err := chat.ProjectAgent(ctx, id, c.Slug)
 		if err != nil {
 			failures = append(failures, err)
 			continue

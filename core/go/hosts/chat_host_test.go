@@ -283,7 +283,11 @@ func TestProjectAgentNeedsTheCreatorAndTheDescription(t *testing.T) {
 		case "bots/agent":
 			_, _ = io.WriteString(w, `{"username":"alice-proj-app-coach","owner_id":"admin","description":"Project agent"}`)
 		case "bots/older":
-			_, _ = io.WriteString(w, `{"owner_id":"admin","description":"Octogee project agent for alice/app"}`)
+			_, _ = io.WriteString(w, `{"username":"alice-proj-app-coach","owner_id":"admin","description":"Octogee project agent for alice/app"}`)
+		case "bots/older-neighbor":
+			_, _ = io.WriteString(w, `{"username":"alice-proj-b-proj-c-coach","owner_id":"admin","description":"Octogee project agent for alice-proj-b/c"}`)
+		case "bots/older-other-project":
+			_, _ = io.WriteString(w, `{"username":"alice-proj-app-coach","owner_id":"admin","description":"Octogee project agent for alice/shop"}`)
 		case "bots/coach":
 			_, _ = io.WriteString(w, `{"owner_id":"admin","description":"Coach for Alice"}`)
 		case "bots/imitation":
@@ -294,15 +298,15 @@ func TestProjectAgentNeedsTheCreatorAndTheDescription(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	})
-	for id, want := range map[string]bool{"agent": true, "older": true, "coach": false, "imitation": false, "missing": false} {
-		if _, ours, err := mm.ProjectAgent(t.Context(), id); err != nil || ours != want {
+	for id, want := range map[string]bool{"agent": true, "older": true, "older-neighbor": false, "older-other-project": false, "coach": false, "imitation": false, "missing": false} {
+		if _, ours, err := mm.ProjectAgent(t.Context(), id, "alice"); err != nil || ours != want {
 			t.Errorf("%s is ours: %t (%v), want %t", id, ours, err, want)
 		}
 	}
-	if name, _, err := mm.ProjectAgent(t.Context(), "agent"); err != nil || name != "alice-proj-app-coach" {
+	if name, _, err := mm.ProjectAgent(t.Context(), "agent", "alice"); err != nil || name != "alice-proj-app-coach" {
 		t.Errorf("username %q, %v", name, err)
 	}
-	if _, _, err := mm.ProjectAgent(t.Context(), "broken"); err == nil {
+	if _, _, err := mm.ProjectAgent(t.Context(), "broken", "alice"); err == nil {
 		t.Error("a failed lookup was not reported")
 	}
 }

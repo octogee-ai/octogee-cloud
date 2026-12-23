@@ -634,15 +634,20 @@ func (c *MattermostChatHost) BotID(ctx context.Context, username string) (string
 }
 
 // ProjectAgent returns the username of a bot, and whether an agent setup of
-// this platform created it. A bot can have an agent's username by chance.
-func (c *MattermostChatHost) ProjectAgent(ctx context.Context, botID string) (username string, ours bool, err error) {
+// this platform created it for the workspace. A bot can have an agent's username
+// by chance, and two workspaces can have agents with the same one. Only the
+// older description tells them apart.
+func (c *MattermostChatHost) ProjectAgent(ctx context.Context, botID, workspaceSlug string) (username string, ours bool, err error) {
 	bot, err := c.find(ctx, "/bots/"+url.PathEscape(botID)+"?include_deleted=true")
 	if err != nil || bot == nil {
 		return "", false, err
 	}
 	username, _ = bot["username"].(string)
-	if description, _ := bot["description"].(string); description != ProjectAgentDescription && !strings.HasPrefix(description, olderProjectAgentDescription) {
-		return username, false, nil
+	if description, _ := bot["description"].(string); description != ProjectAgentDescription {
+		project, older := strings.CutPrefix(description, olderProjectAgentDescription+workspaceSlug+"/")
+		if !older || username != ProjectAgentUsername(workspaceSlug, project) {
+			return username, false, nil
+		}
 	}
 	admin, err := c.callJSON(ctx, http.MethodGet, "/users/me", nil)
 	if admin, err = identified("admin", admin, err); err != nil {

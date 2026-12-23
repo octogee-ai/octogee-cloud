@@ -598,13 +598,8 @@ type claimHooks struct {
 	beforeClaim, afterClaim func()
 }
 
-func (h *claimHooks) RefuseSetup(ctx context.Context, uid string) error {
-	err := h.FullPlatformStateAdapter.RefuseSetup(ctx, uid)
-	h.beforeClaim()
-	return err
-}
-
 func (h *claimHooks) PatchWorkspaceProject(ctx context.Context, slug, pid string, patch map[string]any, revision string) error {
+	h.beforeClaim()
 	err := h.FullPlatformStateAdapter.PatchWorkspaceProject(ctx, slug, pid, patch, revision)
 	h.afterClaim()
 	return err
@@ -615,7 +610,7 @@ func checkOneAgentToken(t *testing.T, db *platformstate.Store, chat *agentChat, 
 	p, err := db.Workspaces.GetProject(t.Context(), "alice", "app")
 	mustSucceed(t)(err)
 	stored := strings.Replace(agentToken(t, db), "value", "token", 1)
-	if older != 200 || newer != 200 || chat.live[stored] == "" || len(chat.live) != 2 {
+	if older != 200 || newer != 200 || chat.live[stored] == "" || chat.live["token-other"] == "" || len(chat.live) != 2 {
 		t.Errorf("the older setup returned %d and the newer one %d; stored %s, live %v", older, newer, stored, chat.live)
 	}
 	if p.Agent["status"] != "provisioning" || p.Agent["activationId"] == nil || p.Agent["lastError"] != nil {
@@ -642,6 +637,33 @@ func TestPostgresNewerAgentSetupFinishesDuringAnOlderOne(t *testing.T) {
 			setup = agentSetupOn(t, store, chat)
 			older := setup()
 			checkOneAgentToken(t, db, chat, older, newer)
+		})
+	}
+}
+
+func TestPostgresOvertakenAgentSetupReportsTheFailureOfTheNewerOne(t *testing.T) {
+	for _, step := range []string{"before the claim", "after the claim", "issue"} {
+		t.Run(step, func(t *testing.T) {
+			db, chat := chatProjectStore(t), newAgentChat()
+			newer, started := 0, false
+			var setup func() int
+			during := func(at string) func() {
+				return func() {
+					if at == step && !started {
+						started, chat.joinRefused = true, true
+						newer = setup()
+						chat.joinRefused = false
+					}
+				}
+			}
+			chat.onIssue = during("issue")
+			setup = agentSetupOn(t, &claimHooks{&FullPlatformStateAdapter{Store: db}, during("before the claim"), during("after the claim")}, chat)
+			older := setup()
+			p, err := db.Workspaces.GetProject(t.Context(), "alice", "app")
+			mustSucceed(t)(err)
+			if older != 502 || newer != 502 || p.Agent["status"] != "error" || agentToken(t, db) != "" || len(chat.live) != 1 {
+				t.Fatalf("the older setup returned %d and the newer one %d; agent %v, live %v", older, newer, p.Agent, chat.live)
+			}
 		})
 	}
 }
@@ -846,6 +868,7 @@ func TestPostgresProjectTransfersLockTheirOwnersInOneOrder(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			must := mustSucceed(t)
 			_, err := db.Pool().Exec(ctx, "UPDATE "+db.Schema()+".workspace_projects SET owner_uid = $1 WHERE project_slug = 'app'", tc.from)
 			must(err)
 			p, err := db.Workspaces.GetProject(ctx, "alice", "app")
@@ -857,12 +880,7 @@ func TestPostgresProjectTransfersLockTheirOwnersInOneOrder(t *testing.T) {
 			must(err)
 			done := make(chan error, 1)
 			go func() { done <- tc.transfer(p.Revision) }()
-			for deadline, waiting := time.Now().Add(10*time.Second), 0; waiting == 0; time.Sleep(5 * time.Millisecond) {
-				must(db.Pool().QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%'||$1||'%'", db.Schema()).Scan(&waiting))
-				if time.Now().After(deadline) {
-					t.Fatal("the transfer never waited for the first owner")
-				}
-			}
+			waitForLock(t, db, 1, func() bool { return false })
 			if _, err := blocker.Exec(ctx, "SELECT 1 FROM "+db.Schema()+".users WHERE uid = 'u2' FOR UPDATE NOWAIT"); err != nil {
 				t.Fatalf("the transfer holds the second owner while it waits for the first: %v", err)
 			}
@@ -874,6 +892,19 @@ func TestPostgresProjectTransfersLockTheirOwnersInOneOrder(t *testing.T) {
 				t.Fatalf("project went to %s", p.OwnerUID)
 			}
 		})
+	}
+}
+
+// waitForLock returns once so many transactions wait for a lock, or finished
+// reports true. The timeout also covers a pool without a free connection.
+func waitForLock(t *testing.T, db *platformstate.Store, want int, finished func() bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for waiting := 0; waiting < want && !finished(); time.Sleep(5 * time.Millisecond) {
+		if err := db.Pool().QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%'||$1||'%'", db.Schema()).Scan(&waiting); err != nil {
+			t.Fatalf("no transaction waited for a lock: %v", err)
+		}
 	}
 }
 
@@ -899,12 +930,7 @@ func overtake(t *testing.T, db *platformstate.Store, uid string, late func(), ch
 		_ = blocker.Rollback(ctx)
 		<-done
 	}()
-	for deadline, waiting := time.Now().Add(10*time.Second), 0; waiting == 0; time.Sleep(5 * time.Millisecond) {
-		must(db.Pool().QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%'||$1||'%'", db.Schema()).Scan(&waiting))
-		if time.Now().After(deadline) {
-			t.Fatal("the late change never waited for its owner")
-		}
-	}
+	waitForLock(t, db, 1, func() bool { return false })
 	bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	_, err = db.Pool().Exec(bounded, change)
@@ -1127,14 +1153,7 @@ func TestPostgresMoveWaitsForARemovalThatStarted(t *testing.T) {
 	}
 	waitFor := func(waiting int, done chan error) {
 		t.Helper()
-		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-			var n int
-			must(db.Pool().QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%'||$1||'%'", db.Schema()).Scan(&n))
-			if n >= waiting || len(done) > 0 {
-				return
-			}
-		}
-		t.Fatal("transaction neither finished nor waited")
+		waitForLock(t, db, waiting, func() bool { return len(done) > 0 })
 	}
 	blocker, err := db.Pool().Begin(ctx)
 	must(err)

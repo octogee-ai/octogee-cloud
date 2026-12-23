@@ -235,7 +235,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
-			case "/api/v1/repos/alice/workspace", "/api/v1/repos/alice/system_config", "/api/v1/repos/alice/custom", "/api/v1/repos/alice/half", "/api/v1/repos/alice/taken", "/api/v1/repos/alice/b-proj-c", "/api/v1/repos/alice/unused", "/api/v1/repos/alice/late", "/api/v1/repos/alice/foreign":
+			case "/api/v1/repos/alice/workspace", "/api/v1/repos/alice/system_config", "/api/v1/repos/alice/custom", "/api/v1/repos/alice/half", "/api/v1/repos/alice/taken", "/api/v1/repos/alice/b-proj-c", "/api/v1/repos/alice/unused", "/api/v1/repos/alice/late", "/api/v1/repos/alice/foreign", "/api/v1/repos/alice/x-proj-y":
 			default:
 				t.Errorf("unexpected repository deletion: %s", r.URL.Path)
 			}
@@ -312,12 +312,18 @@ func TestPostgresExternalCleanup(t *testing.T) {
 		case "GET /api/v4/bots/late-agent":
 			fmt.Fprint(w, `{"username":"alice-proj-late-coach","owner_id":"admin","description":"Project agent"}`)
 			return
+		case "GET /api/v4/users/username/alice-proj-x-proj-y-coach":
+			fmt.Fprint(w, `{"id":"older-agent","is_bot":true}`)
+			return
+		case "GET /api/v4/bots/older-agent":
+			fmt.Fprint(w, `{"username":"alice-proj-x-proj-y-coach","owner_id":"admin","description":"Octogee project agent for alice-proj-x/y"}`)
+			return
 		case "GET /api/v4/bots/stored-foreign":
 			fmt.Fprint(w, `{"username":"reminders","owner_id":"someone","description":"Reminders"}`)
 			return
 		case "DELETE /api/v4/users/agent":
 			storedAgentRemains = false
-		case "DELETE /api/v4/users/stored-foreign", "DELETE /api/v4/users/stored-shared", "DELETE /api/v4/users/late-agent":
+		case "DELETE /api/v4/users/stored-foreign", "DELETE /api/v4/users/stored-shared", "DELETE /api/v4/users/late-agent", "DELETE /api/v4/users/older-agent":
 			t.Errorf("deleted an account that is not proven to be the customer's: %s", r.URL.Path)
 		case "GET /api/v4/bots/foreign-bot":
 			if proofFails {
@@ -381,7 +387,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
  VALUES ('d1',1,'u1','alice','suspending','operator',1,2,'erase','suspend','shared-old'),
  ('d2',1,'u2',null,'suspending','operator',1,2,'erase2','suspend2',null);
  INSERT INTO $schema.workspaces(slug,id,owner_uid,channel_host_team_id) VALUES ('alice','ws','u1','team');
- INSERT INTO $schema.workspace_projects(workspace_slug,project_slug,owner_uid,git_repo) VALUES ('alice','sample','u1','custom'),('alice','half','u1',null),('alice','taken','u1',null),('alice','b-proj-c','u1',null),('alice','unused','u1',null),('alice','late','u1',null),('alice','foreign','u1',null);
+ INSERT INTO $schema.workspace_projects(workspace_slug,project_slug,owner_uid,git_repo) VALUES ('alice','sample','u1','custom'),('alice','half','u1',null),('alice','taken','u1',null),('alice','b-proj-c','u1',null),('alice','unused','u1',null),('alice','late','u1',null),('alice','foreign','u1',null),('alice','x-proj-y','u1',null);
  INSERT INTO $schema.workspace_channels(workspace_slug,channel_id,kind,channel_host_channel_id) VALUES ('alice','admin','O','admin-channel');
  INSERT INTO $schema.user_agent_identities(uid) VALUES ('u1');
  INSERT INTO $schema.channel_identities(channel_provider,channel_installation,external_user_id,owner_kind,owner_id)
@@ -547,7 +553,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 	if receipt := load("d1"); receipt.ReceiptFor("u1") != "verified" {
 		t.Fatal("missing verified completion")
 	}
-	inDoubt(5)
+	inDoubt(6)
 	t.Run("unclaimed signup through worker", func(t *testing.T) {
 		now := time.Now().Add(-time.Minute)
 		d.now = func() time.Time { return now }
