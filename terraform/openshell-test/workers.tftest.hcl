@@ -54,7 +54,7 @@ run "private_worker" {
       vm.metadata["octogee-worker-mode"] == "workspace-only" &&
       vm.metadata["octogee-bootstrap-version"] == "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" &&
       vm.metadata["block-project-ssh-keys"] == "true" && !contains(keys(vm.metadata), "startup-script") &&
-      length(vm.attached_disk) == 1 && vm.attached_disk[0].device_name == "openshell-state" &&
+      google_compute_attached_disk.state["alpha"].device_name == "openshell-state" &&
     !vm.boot_disk[0].auto_delete])
     error_message = "Worker must be private and shielded, with durable state and no embedded bootstrap script."
   }
@@ -221,6 +221,7 @@ run "reject_live_realm_drift" {
         octogee-boot-image-id     = "1234567890123456789"
         octogee-worker-realm      = "changed"
         octogee-worker-mode       = "workspace-only"
+        octogee-state-disk-id     = "654321"
         octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
       }
       network_interface = [{ network_ip = "10.128.0.44" }]
@@ -244,6 +245,7 @@ run "reject_live_address_drift" {
         octogee-boot-image-id     = "1234567890123456789"
         octogee-worker-realm      = "test-alpha"
         octogee-worker-mode       = "workspace-only"
+        octogee-state-disk-id     = "654321"
         octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
       }
       network_interface = [{ network_ip = "10.128.0.53" }]
@@ -267,6 +269,7 @@ run "reject_live_instance_id_drift" {
         octogee-boot-image-id     = "1234567890123456789"
         octogee-worker-realm      = "test-alpha"
         octogee-worker-mode       = "workspace-only"
+        octogee-state-disk-id     = "654321"
         octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
       }
       network_interface = [{ network_ip = "10.128.0.44" }]
@@ -308,10 +311,28 @@ run "reject_missing_live_image" {
         octogee-worker-id         = "alpha"
         octogee-worker-realm      = "test-alpha"
         octogee-worker-mode       = "workspace-only"
+        octogee-state-disk-id     = "654321"
         octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
       }
       network_interface = [{ network_ip = "10.128.0.44" }]
     }
+  }
+  expect_failures = [data.google_compute_instance.promoted["alpha"]]
+}
+
+run "reject_stale_promotion_after_state_restore" {
+  command   = plan
+  state_key = "restore"
+  variables {
+    workers = { alpha = merge(var.workers.alpha, { state_disk_id = "654333" }) }
+  }
+  override_data {
+    target = data.google_compute_disk.initialized["alpha"]
+    values = { disk_id = "654333" }
+  }
+  override_resource {
+    target = google_compute_disk.state["alpha"]
+    values = { disk_id = "654333" }
   }
   expect_failures = [data.google_compute_instance.promoted["alpha"]]
 }

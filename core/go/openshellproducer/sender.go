@@ -5,9 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/hex"
 	"errors"
+	trust "github.com/octogee-ai/octogee-cloud/core/go/openshelltrust"
 	"net"
 	"net/http"
 	"time"
@@ -23,9 +23,9 @@ type Sender struct {
 // NewSender admits one worker credential and one pinned TEST service.
 // Leaf pinning complements normal private CA, SAN and validity checks.
 func NewSender(workerID string, caPEM []byte, cert tls.Certificate, serverSHA256 string) (*Sender, error) {
-	pool := x509.NewCertPool()
+	pool, trustErr := trust.ParseRoots(caPEM, time.Now())
 	pin, err := hex.DecodeString(serverSHA256)
-	if !workerIDPattern.MatchString(workerID) || !pool.AppendCertsFromPEM(caPEM) || len(cert.Certificate) == 0 || cert.PrivateKey == nil || err != nil || len(pin) != sha256.Size || hex.EncodeToString(pin) != serverSHA256 {
+	if !workerIDPattern.MatchString(workerID) || trustErr != nil || len(cert.Certificate) == 0 || cert.PrivateKey == nil || err != nil || len(pin) != sha256.Size || hex.EncodeToString(pin) != serverSHA256 {
 		return nil, errors.New("invalid TEST meter identity or trust")
 	}
 	// A canceled request can leave a dial completing in the background.

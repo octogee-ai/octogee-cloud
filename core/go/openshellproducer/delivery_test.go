@@ -798,3 +798,39 @@ func TestCheckpointOnExhaustedVolume(t *testing.T) {
 		})
 	}
 }
+
+func TestCancelFlushDuringAppendSync(t *testing.T) {
+	j, err := Open(privateDir(t), "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	started, resume := make(chan struct{}), make(chan struct{})
+	once := sync.OnceFunc(func() { close(started); <-resume })
+	j.persist = func(name string, body []byte) error { once(); return j.writeAtomic(name, body) }
+	done := make(chan error, 1)
+	go func() { done <- j.Append([]usage.Event{observation(1)}) }()
+	defer func() {
+		close(resume)
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("append stalled")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { _, err := j.Flush(ctx, nil); result <- err }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("uncancellable flush")
+	}
+}

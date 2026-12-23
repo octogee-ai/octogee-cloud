@@ -41,7 +41,7 @@ override_data {
       octogee-boot-image-id = "1234567890123456789"
     }
     boot_disk     = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-boot" }]
-    attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state" }]
+    attached_disk = []
   }
 }
 
@@ -152,6 +152,10 @@ run "reject_running_outgoing_worker" {
 }
 
 run "replace_boot" {
+  override_data {
+    target = data.google_compute_disk.boot_attached["alpha"]
+    values = { disk_id = "9888", source_image_id = "2234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
+  }
   command = apply
   variables {
     workers = {
@@ -168,6 +172,10 @@ run "replace_boot" {
 }
 
 run "drain_for_rollback" {
+  override_data {
+    target = data.google_compute_disk.boot_attached["alpha"]
+    values = { disk_id = "9888", source_image_id = "2234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
+  }
   command = apply
   variables {
     workers = {
@@ -266,6 +274,10 @@ run "reject_replaced_retained_additional" {
 }
 
 run "recover_interrupted_replacement" {
+  override_data {
+    target = data.google_compute_disk.boot_attached["alpha"]
+    values = { disk_id = "9888", source_image_id = "2234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
+  }
   command   = apply
   state_key = "recover"
   variables {
@@ -303,4 +315,48 @@ run "reject_recovery_of_attached_worker" {
     workers = { alpha = merge(var.workers.alpha, { recover_missing = true, retained_boot_disk_id = "654321" }) }
   }
   expect_failures = [data.google_compute_disk.initialized["alpha"], data.google_compute_disk.retained_boot["alpha"]]
+}
+
+run "first_boot_without_grants_or_state" {
+  command   = apply
+  state_key = "new"
+  variables {
+    workers = { alpha = merge(var.workers.alpha, { initial_boot = true }) }
+  }
+  assert {
+    condition     = length(google_compute_attached_disk.state) == 0 && length(google_secret_manager_secret_iam_member.bootstrap) == 0 && length(data.google_compute_instance.stopping) == 0 && length(google_compute_disk_iam_member.identity) == 0 && length(google_compute_instance_iam_member.identity) == 0 && length(google_compute_firewall.worker) == 2
+    error_message = "Initial boot must have no state, API grants or network allow rules."
+  }
+}
+
+run "normal_provision_requires_existing_original" {
+  command   = apply
+  state_key = "new"
+  assert {
+    condition     = contains(keys(data.google_compute_instance.stopping), "alpha") && length(terraform_data.established) == 1
+    error_message = "Initial generation must establish an irreversible live lookup requirement."
+  }
+}
+
+run "reject_missing_original" {
+  command   = plan
+  state_key = "new"
+  override_data {
+    target = data.google_compute_instance.stopping["alpha"]
+    values = { metadata = {}, boot_disk = [] }
+  }
+  expect_failures = [data.google_compute_instance.stopping["alpha"]]
+}
+
+run "reject_substitution_during_rollback" {
+  command   = apply
+  state_key = "rollback"
+  variables {
+    workers = { alpha = merge(var.workers.alpha, { retained_boot_disk_id = "654321", additional_boots = { v2 = var.candidate } }) }
+  }
+  override_data {
+    target = data.google_compute_disk.boot_attached["alpha"]
+    values = { disk_id = "654322", source_image_id = "1234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
+  }
+  expect_failures = [data.google_compute_disk.boot_attached["alpha"]]
 }

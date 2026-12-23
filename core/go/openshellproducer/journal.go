@@ -15,7 +15,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
-	"sync"
+
 	"syscall"
 
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
@@ -75,7 +75,7 @@ func (a acknowledgment) advance(c cursor) acknowledgment {
 }
 
 type Journal struct {
-	mu       sync.Mutex
+	mu       chan struct{}
 	delivery chan struct{}
 	advanced chan struct{}
 	root     *os.Root
@@ -101,7 +101,7 @@ func Open(dir, workerID, bootID string) (*Journal, error) {
 		root.Close()
 		return nil, errStorage
 	}
-	j := &Journal{root: root, lock: lock, delivery: make(chan struct{}, 1), advanced: make(chan struct{}), ack: acknowledgment{cursor: cursor{Worker: workerID, Boot: bootID}}}
+	j := &Journal{mu: make(chan struct{}, 1), root: root, lock: lock, delivery: make(chan struct{}, 1), advanced: make(chan struct{}), ack: acknowledgment{cursor: cursor{Worker: workerID, Boot: bootID}}}
 	j.persist = j.writeAtomic
 	st, err := lock.Stat()
 	if err != nil || st.Mode().Perm() != 0700 || syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil || j.recover() != nil {
@@ -111,9 +111,33 @@ func Open(dir, workerID, bootID string) (*Journal, error) {
 	return j, nil
 }
 
+// Waiting for another caller's disk sync must respect the caller's
+// budget. Once a POST succeeds, finish checkpointing even on cancellation.
+func (j *Journal) lockContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case j.mu <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case j.mu <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			j.unlock()
+			return err
+		}
+		return nil
+	}
+}
+func (j *Journal) unlock() { <-j.mu }
+
 func (j *Journal) Close() error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
+	j.mu <- struct{}{}
+	defer j.unlock()
 	j.failed = true
 	if j.advanced != nil {
 		close(j.advanced)
@@ -301,15 +325,17 @@ func (j *Journal) describe(events []usage.Event, body []byte) (cursor, error) {
 // Append accepts one ordered batch. An exact retry of a pending batch or
 // one of the last 128 acknowledged batches needs no additional write.
 func (j *Journal) Append(events []usage.Event) error {
-	_, err := j.appendWithHead(events)
+	_, err := j.appendWithHead(context.Background(), events)
 	return err
 }
 
 // Snapshot the original head under the same lock as the capacity check.
 // Recovery may free that slot only. A replacement head belongs to a later call.
-func (j *Journal) appendWithHead(events []usage.Event) (int64, error) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
+func (j *Journal) appendWithHead(ctx context.Context, events []usage.Event) (int64, error) {
+	if err := j.lockContext(ctx); err != nil {
+		return 0, err
+	}
+	defer j.unlock()
 	err := j.appendLocked(events)
 	if errors.Is(err, ErrFull) {
 		return j.pending[0].Last, err
@@ -388,20 +414,22 @@ func (j *Journal) Forward(ctx context.Context, s *Sender, events []usage.Event) 
 	if len(events) == 0 {
 		return j.Flush(ctx, s)
 	}
-	j.mu.Lock()
+	if err := j.lockContext(ctx); err != nil {
+		return 0, err
+	}
 	valid := s != nil && s.worker == j.ack.Worker
-	j.mu.Unlock()
+	j.unlock()
 	if !valid {
 		return 0, errInvalid
 	}
 	drained := 0
-	head, err := j.appendWithHead(events)
+	head, err := j.appendWithHead(ctx, events)
 	if errors.Is(err, ErrFull) {
 		// Free one slot before retrying Append so a later delivery failure
 		// cannot strand new evidence outside the journal.
 		drained, err = j.flush(ctx, s, head)
 		if err == nil {
-			err = j.Append(events)
+			_, err = j.appendWithHead(ctx, events)
 		}
 	}
 	if err != nil {
@@ -417,9 +445,11 @@ func (j *Journal) Forward(ctx context.Context, s *Sender, events []usage.Event) 
 func (j *Journal) Flush(ctx context.Context, s *Sender) (int, error) {
 	// Bound this call before waiting. Other deliveries may advance the
 	// checkpoint while we wait, but appends cannot extend this snapshot.
-	j.mu.Lock()
+	if err := j.lockContext(ctx); err != nil {
+		return 0, err
+	}
 	through := j.tail().Last
-	j.mu.Unlock()
+	j.unlock()
 	return j.flush(ctx, s, through)
 }
 
@@ -449,11 +479,13 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 	// Append has already verified the exact payload and retry history.
 	// A later in-flight POST cannot change a durable acknowledgment.
 	for {
-		j.mu.Lock()
+		if err := j.lockContext(ctx); err != nil {
+			return 0, err
+		}
 		err := j.checkDeliveryLocked(ctx, s)
 		acknowledged := j.ack.Last >= through
 		advanced := j.advanced
-		j.mu.Unlock()
+		j.unlock()
 		if err != nil || acknowledged {
 			return 0, err
 		}
@@ -467,8 +499,10 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 		}
 		break
 	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
+	if err := j.lockContext(ctx); err != nil {
+		return 0, err
+	}
+	defer j.unlock()
 	// Close or cancellation may have won while we waited.
 	if err := j.checkDeliveryLocked(ctx, s); err != nil {
 		return 0, err
@@ -488,9 +522,9 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 		}
 		// The delivery gate alone protects the head. Append may extend
 		// the tail and Close may release the directory to a new handle.
-		j.mu.Unlock()
+		j.unlock()
 		err = s.send(ctx, body)
-		j.mu.Lock()
+		j.mu <- struct{}{}
 		if j.failed {
 			return n, errStorage
 		}

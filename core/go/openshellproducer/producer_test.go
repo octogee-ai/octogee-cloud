@@ -24,6 +24,15 @@ import (
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
 
+func TestLeafInTrustBundle(t *testing.T) {
+	_, server, cert, pin := testCredentials(t)
+	other, _, _, _ := testCredentials(t)
+	bundle := append(other, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Leaf.Raw})...)
+	if _, err := NewSender("node", bundle, cert, pin); err == nil {
+		t.Fatal("trusted leaf as CA")
+	}
+}
+
 func testCredentials(t testing.TB) ([]byte, tls.Certificate, tls.Certificate, string) {
 	t.Helper()
 	issue := func(serial int64, parent *tls.Certificate, kind x509.ExtKeyUsage) tls.Certificate {

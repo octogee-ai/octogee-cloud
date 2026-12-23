@@ -74,6 +74,7 @@ override_data {
       octogee-boot-image-id     = "2234567890123456789"
       octogee-worker-realm      = "test-beta"
       octogee-worker-mode       = "workspace-only"
+      octogee-state-disk-id     = "654323"
       octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-beta-bootstrap-g1/versions/1"
     }
     network_interface = [{ network_ip = "10.128.0.45" }]
@@ -158,7 +159,7 @@ run "promote_replacement" {
   assert {
     condition = (length(output.helm_values.workers) == 2 &&
       output.worker_state_disks.beta.disk_id == "654323" &&
-    google_compute_instance.worker["beta"].attached_disk[0].source == google_compute_disk.state["beta"].self_link)
+    google_compute_attached_disk.state["beta"].disk == google_compute_disk.state["beta"].self_link)
     error_message = "Both qualified workers must be available for handoff."
   }
 }
@@ -185,7 +186,8 @@ run "withdraw_retired_worker" {
 }
 
 run "reject_original_state_disk_for_beta" {
-  command = plan
+  state_key = "substituted"
+  command   = plan
   variables {
     workers = {
       alpha = merge(var.workers.alpha, { retained_boot_disk_id = "654321" })
@@ -227,4 +229,13 @@ run "reject_incorrect_attachment" {
     values = { disk_id = "654321", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-beta"] }
   }
   expect_failures = [data.google_compute_disk.attached["alpha"]]
+}
+
+override_data {
+  target = data.google_compute_disk.boot_attached["beta"]
+  values = { disk_id = "654322", source_image_id = "2234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-beta"] }
+}
+override_data {
+  target = data.google_compute_instance.stopping["beta"]
+  values = { boot_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-boot" }], metadata = { octogee-worker-id = "beta", octogee-worker-realm = "test-beta", octogee-boot-image-id = "2234567890123456789" } }
 }

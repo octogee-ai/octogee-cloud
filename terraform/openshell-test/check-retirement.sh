@@ -6,10 +6,20 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cp ./*.tf .terraform.lock.hcl "$work/"
 cp -R fixtures "$work/"
-sed '/^run "retain_additional_after_source_removal"/,$d' upgrade.tftest.hcl > "$work/revert.tftest.hcl"
+export TF_DATA_DIR="${TF_DATA_DIR:-$PWD/.terraform}"
+for phase in marker complete; do
+  sed '/^run "retain_additional_after_source_removal"/,$d' upgrade.tftest.hcl > "$work/revert.tftest.hcl"
+  if [[ $phase == marker ]]; then
+    # Simulate interruption after persisting only the retirement decision.
+    sed '/^run "retire_keep_disks" {/a\
+  plan_options { target = [terraform_data.retirement] }
+' "$work/revert.tftest.hcl" | sed '/^run "retire_keep_disks"/,$ {
+    /^  assert {/,/^  }/d
+  }' > "$work/partial"
+    mv "$work/partial" "$work/revert.tftest.hcl"
+  fi
 sed -n '/^run "rollback_boot"/,/^}/p' upgrade.tftest.hcl |
   sed 's/"rollback_boot"/"reactivate"/; s/command = apply/command = plan/' >> "$work/revert.tftest.hcl"
-export TF_DATA_DIR="${TF_DATA_DIR:-$PWD/.terraform}"
 if terraform -chdir="$work" test -no-color > "$work/log" 2>&1; then
   echo "Reactivation unexpectedly succeeded" >&2
   exit 1
@@ -21,3 +31,4 @@ if ! grep -Fq 'terraform_data.retirement["alpha"]' "$work/log" ||
   cat "$work/log" >&2
   exit 1
 fi
+done

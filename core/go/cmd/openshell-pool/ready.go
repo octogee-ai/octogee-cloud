@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	trust "github.com/octogee-ai/octogee-cloud/core/go/openshelltrust"
 	"log/slog"
 	"net/http"
 	"os"
@@ -61,33 +62,7 @@ func trustRoots(path string, now time.Time) (*x509.CertPool, error) {
 	if err != nil {
 		return nil, errors.New("missing trust bundle")
 	}
-	return parseRoots(data, now)
-}
-
-func parseRoots(data []byte, now time.Time) (*x509.CertPool, error) {
-	pool := x509.NewCertPool()
-	for len(bytes.TrimSpace(data)) > 0 {
-		if !bytes.HasPrefix(bytes.TrimSpace(data), []byte("-----BEGIN CERTIFICATE-----")) {
-			return nil, errors.New("invalid CA prefix")
-		}
-		block, rest := pem.Decode(data)
-		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 ||
-			bytes.Count(data[:len(data)-len(rest)], []byte("-----BEGIN ")) != 1 {
-			return nil, errors.New("invalid CA bundle")
-		}
-		ca, err := x509.ParseCertificate(block.Bytes)
-		if err != nil || !ca.IsCA || (ca.KeyUsage != 0 && ca.KeyUsage&x509.KeyUsageCertSign == 0) {
-			return nil, errors.New("invalid trust anchor")
-		}
-		if now.IsZero() || (!now.Before(ca.NotBefore) && now.Before(ca.NotAfter)) {
-			pool.AddCert(ca)
-		}
-		data = rest
-	}
-	if len(pool.Subjects()) == 0 {
-		return nil, errors.New("no current trust anchor")
-	}
-	return pool, nil
+	return trust.ParseRoots(data, now)
 }
 
 func validatePair(pair tls.Certificate, roots *x509.CertPool, host string, usage x509.ExtKeyUsage, now time.Time) error {
@@ -115,11 +90,11 @@ func validatePair(pair tls.Certificate, roots *x509.CertPool, host string, usage
 
 // Readiness covers the shared serving identity only.
 func (c config) validatePodTLS(server tls.Certificate, now time.Time) error {
-	roots, err := parseRoots(c.serverRoots, now)
+	roots, err := trust.ParseRoots(c.serverRoots, now)
 	if err != nil || validatePair(server, roots, serviceDNS, x509.ExtKeyUsageServerAuth, now) != nil {
 		return errors.New("invalid pod serving identity")
 	}
-	if _, err := parseRoots(c.clientRoots, now); err != nil {
+	if _, err := trust.ParseRoots(c.clientRoots, now); err != nil {
 		return errors.New("invalid controller client CA")
 	}
 	return nil
@@ -145,7 +120,7 @@ func validateRouteFiles(dir string, pair tls.Certificate, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	roots, err := parseRoots(bundle, time.Time{})
+	roots, err := trust.ParseRoots(bundle, time.Time{})
 	if err != nil {
 		return err
 	}
@@ -154,18 +129,16 @@ func validateRouteFiles(dir string, pair tls.Certificate, now time.Time) error {
 	if validatePair(pair, roots, "", x509.ExtKeyUsageClientAuth, now) == nil {
 		return nil
 	}
-	var at time.Time
+	// A path first becomes valid at one of its members' start times.
+	// Alternative intermediates do not constrain that path.
 	for _, der := range pair.Certificate {
 		cert, err := x509.ParseCertificate(der)
 		if err != nil {
 			return err
 		}
-		if cert.NotBefore.After(at) {
-			at = cert.NotBefore
+		if !cert.NotBefore.After(now) && validatePair(pair, roots, "", x509.ExtKeyUsageClientAuth, cert.NotBefore) == nil {
+			return nil
 		}
-	}
-	if !at.After(now) && validatePair(pair, roots, "", x509.ExtKeyUsageClientAuth, at) == nil {
-		return nil
 	}
 	for len(bytes.TrimSpace(bundle)) > 0 {
 		block, rest := pem.Decode(bundle)

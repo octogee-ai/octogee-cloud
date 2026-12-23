@@ -19,6 +19,7 @@ RUN set -eu; \
     /out/openshell --version | grep -F '0.1.12'
 
 WORKDIR /src
+COPY core/go/openshelltrust/*.go ./openshelltrust/
 COPY core/go/go.mod core/go/go.sum ./
 RUN go mod download
 COPY core/go/openshellpool/*.go ./openshellpool/

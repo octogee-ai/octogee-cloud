@@ -11,46 +11,8 @@ name="openshell-fixture-$(cat /proc/sys/kernel/random/uuid)"
 owner=$(cat /proc/sys/kernel/random/uuid)
 container_id=
 network_id=
-# List by our independent UUID to recover IDs even if a signal interrupted
-# creation. Remove only immutable IDs and require a successful empty listing.
-# shellcheck disable=SC2329 # Called from EXIT cleanup
-remove_owned() {
-  local kind=$1 id=$2 ids
-  local -a args=() listing=()
-  if [[ "$kind" == container ]]; then args=(--force); listing=(--all); fi
-  for _ in 1 2 3 4; do
-    if [[ "$id" =~ ^[a-f0-9]{64}$ ]]; then
-      docker "$kind" rm "${args[@]}" "$id" >/dev/null 2>&1 || true
-    fi
-    if ids=$(docker "$kind" ls --no-trunc --quiet --filter "label=fixture-owner=$owner"       "${listing[@]}"); then
-      [[ -n "$ids" ]] || return 0
-      id=$ids
-    fi
-    sleep 0.2
-  done
-  echo "Could not confirm fixture $kind cleanup" >&2
-  return 1
-}
-# shellcheck disable=SC2329 # Registered by trap
-cleanup() {
-  local status=$?
-  trap '' TERM INT HUP
-  local alive=false
-  if ! remove_owned container "$container_id"; then
-    if (( status == 0 )); then status=1; fi
-  fi
-  if ! remove_owned network "$network_id"; then
-    if (( status == 0 )); then status=1; fi
-  fi
-  if [[ -e "$work/db/postmaster.pid" ]] && ! pg_ctl -D "$work/db" -m fast -t 2 -w stop >/dev/null; then
-    if (( status == 0 )); then status=1; fi
-    if pg_ctl -D "$work/db" status >/dev/null; then alive=true; fi
-  fi
-  if [[ $alive == false ]] && ! rm -rf -- "$work"; then
-    if (( status == 0 )); then status=1; fi
-  fi
-  exit "$status"
-}
+# shellcheck source=charts/openshell-pool/checks/fixture-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/fixture-lib.sh"
 trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
@@ -128,8 +90,9 @@ cp "$work/pool/server/tls.key" "$admin_key"
 for _ in {1..12}; do
   prefix="10.$((192 + RANDOM % 64)).$((RANDOM % 256))"
   base=$((16 * (RANDOM % 16)))
-  if created_network=$(docker network create --label "fixture-owner=$owner" --internal \
-    --subnet "$prefix.$base/28" "$name" 2>"$work/network.log"); then
+  if create_owned network create --label "fixture-owner=$owner" --internal \
+    --subnet "$prefix.$base/28" "$name" 2>"$work/network.log"; then
+    created_network=$(<"$work/created")
     [[ "$created_network" =~ ^[a-f0-9]{64}$ ]]
     network_id=$created_network
     ip="$prefix.$((base+2))"
@@ -141,16 +104,17 @@ if [[ -z "$network_id" ]]; then
   cat "$work/network.log" >&2
   exit 1
 fi
-created_container=$(docker create --label "fixture-owner=$owner" --pull=never --name "$name" --network "$network_id" --ip "$ip" \
+create_owned create --label "fixture-owner=$owner" --pull=never --name "$name" --network "$network_id" --ip "$ip" \
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777 --cap-drop=ALL --read-only --security-opt=no-new-privileges -e POD_IP="$ip" \
   --mount "type=bind,src=$work/socket,dst=$socket,readonly" \
   --mount "type=bind,src=$work/pool,dst=/etc/pool,readonly" \
   --mount "type=bind,src=$work/routes,dst=/var/run/openshell,readonly" \
-  "$image" /etc/pool/config/pool.json)
+  "$image" /etc/pool/config/pool.json
+created_container=$(<"$work/created")
 [[ "$created_container" =~ ^[a-f0-9]{64}$ ]]
 container_id=$created_container
 docker start "$container_id"
-if [[ $(timeout 20 docker wait "$container_id") != 1 ]] ||
+if [[ $(wait_container "$container_id") != 1 ]] ||
     ! docker logs "$container_id" 2>&1 | grep -F 'invalid worker admin identity' >/dev/null; then
   echo 'Startup did not reject a mismatched admin key' >&2
   exit 1
@@ -163,7 +127,7 @@ swap_routes() {
 }
 swap_routes
 docker start "$container_id"
-if [[ $(timeout 20 docker wait "$container_id") != 1 ]] ||
+if [[ $(wait_container "$container_id") != 1 ]] ||
     ! docker logs "$container_id" 2>&1 | grep -F 'worker admin pin mismatch' >/dev/null; then
   echo 'Startup did not reject exchanged worker Secrets' >&2
   exit 1
