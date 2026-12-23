@@ -559,6 +559,49 @@ func TestSingleAckCheckpointMigration(t *testing.T) {
 	}
 }
 
+// Return a complete HTTP response in the same turn as cancellation. The
+// real transport can select either result when the read loop wins the race.
+type cancelResponse struct {
+	cancel context.CancelFunc
+	status int
+}
+
+func (r cancelResponse) RoundTrip(req *http.Request) (*http.Response, error) {
+	req.Body.Close()
+	r.cancel()
+	return &http.Response{StatusCode: r.status, Body: http.NoBody, Request: req}, nil
+}
+
+func TestResponseRacingCancellation(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusNoContent} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			tr := &http.Transport{}
+			tr.RegisterProtocol("https", cancelResponse{cancel, status})
+			sender := &Sender{transport: tr, worker: "node"}
+			defer sender.Close()
+			j, err := Open(privateDir(t), "node", "boot")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer j.Close()
+			n, err := j.Forward(ctx, sender, []usage.Event{observation(1)})
+			if status == http.StatusNoContent {
+				if n != 1 || err != nil {
+					t.Fatal(n, err)
+				}
+			} else if n != 0 || !errors.Is(err, context.Canceled) {
+				t.Fatal(n, err)
+			}
+			retry := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+			if replayed, err := j.Flush(t.Context(), retry); err != nil || replayed != 1-n {
+				t.Fatal(replayed, err)
+			}
+		})
+	}
+}
+
 func TestCanceledRoundTripPreservesPendingEvidence(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
