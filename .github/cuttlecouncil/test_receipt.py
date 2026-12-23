@@ -1,3 +1,4 @@
+import subprocess
 import unittest
 
 from receipt import reconcile
@@ -35,10 +36,11 @@ class GitHub:
             self.checks.append({"id": 42, "app": {"id": 15368}, **data})
             self.writes.append(data)
             return self.checks[-1]
-        elif (method, path) == ("PATCH", "check-runs/42"):
-            self.checks[0].update(data)
+        elif method == "PATCH":
+            check = next(c for c in self.checks if path == f"check-runs/{c['id']}")
+            check.update(data)
             self.writes.append(data)
-            return self.checks[0]
+            return check
         raise AssertionError((method, path))
 
 
@@ -217,7 +219,7 @@ class Receipts(unittest.TestCase):
         api.pulls = []
 
         def history(path, *args):
-            if path.startswith("actions/workflows/"):
+            if path.startswith("actions/workflows/cuttlecouncil-events"):
                 return [
                     {
                         "workflow_runs": [
@@ -243,3 +245,90 @@ class Receipts(unittest.TestCase):
         with self.assertRaises(OSError):
             reconcile(outage, "Recheck " + HEAD)
         self.assertEqual(api.checks[0]["conclusion"], "failure")
+
+    def test_older_missed_closure_replays_from_last_successful_sweep(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api)
+        api.pulls = []
+
+        def history(path, *args):
+            if path.startswith("actions/workflows/cuttlecouncil.yml/runs"):
+                return [{"workflow_runs": [{"created_at": "2026-11-08T01:00:00Z"}]}]
+            if path.startswith("actions/workflows/cuttlecouncil-events.yml/runs"):
+                runs = (
+                    [{"display_title": "Recheck " + HEAD}]
+                    if "2026-11-08" in path
+                    else []
+                )
+                return [{"workflow_runs": runs}]
+            return api(path, *args)
+
+        reconcile(history)
+        self.assertEqual(api.checks[0]["conclusion"], "cancelled")
+
+    def test_revocation_covers_every_published_copy(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api)
+        api.checks.append(dict(api.checks[0], id=43))
+        api.reviews[7] = [[]]
+        reconcile(api)
+        self.assertEqual([c["conclusion"] for c in api.checks], ["failure", "failure"])
+
+    def test_windows_line_endings(self):
+        api = GitHub()
+        api.reviews[7] = [[dict(REVIEW, body=REVIEW["body"].replace("\n", "\r\n"))]]
+        reconcile(api)
+        self.assertEqual(api.checks[0].get("conclusion"), "success")
+
+    def test_missing_departure_hint_does_not_poison_history(self):
+        api = GitHub()
+        api.pulls = []
+
+        def unavailable(path, *args):
+            if path.startswith("commits/"):
+                raise subprocess.CalledProcessError(
+                    1,
+                    "gh",
+                    output=f'[{{"message":"No commit found for SHA: {HEAD}","status":"422"}}]'.encode(),
+                )
+            return api(path, *args)
+
+        reconcile(unavailable, "Recheck " + HEAD)
+        self.assertFalse(api.writes)
+        api.pulls = [PR]
+        with self.assertRaises(RuntimeError):
+            reconcile(unavailable, "Recheck " + HEAD)
+
+    def test_outage_during_first_wait_keeps_the_check_pending(self):
+        for prefix in ("pulls?", "pulls/7/reviews"):
+            with self.subTest(prefix=prefix):
+                api = GitHub()
+                reconcile(api)
+
+                def unavailable(path, *args):
+                    if path.startswith(prefix):
+                        raise OSError("GitHub unavailable")
+                    return api(path, *args)
+
+                with self.assertRaises((RuntimeError, OSError)):
+                    reconcile(unavailable, "Recheck " + HEAD)
+                reconcile(api)
+                self.assertEqual(api.checks[0]["status"], "in_progress")
+                self.assertEqual(len(api.writes), 1)
+
+    def test_first_sweep_limits_history_and_still_discovers_all_ready_heads(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+
+        def bounded(path, *args):
+            if (
+                path.startswith("actions/workflows/cuttlecouncil-events")
+                and "created=" not in path
+            ):
+                raise RuntimeError("unbounded history")
+            return api(path, *args)
+
+        reconcile(bounded)
+        self.assertEqual(api.checks[0]["conclusion"], "success")
