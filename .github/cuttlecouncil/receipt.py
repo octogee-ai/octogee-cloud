@@ -1,6 +1,5 @@
 """Project submitted CuttleCouncil reviews onto GitHub's per-commit checks."""
 
-from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
@@ -16,6 +15,8 @@ PUBLISHER = 779559
 
 def github(path, method="GET", data=None):
     args = ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}"]
+    if path.startswith("actions/workflows/cuttlecouncil.yml/runs?"):
+        return [json.loads(subprocess.check_output(args, timeout=90))]
     if method == "GET":
         args += ["--paginate", "--slurp"]
     else:
@@ -44,7 +45,10 @@ def received(api, pr):
                 "Automated review · ",
             )
         )
-        and review["body"].rstrip().endswith(f"\n\n<!-- pr-supervisor:v1:{sha} -->")
+        and review["body"]
+        .replace("\r\n", "\n")
+        .rstrip()
+        .endswith(f"\n\n<!-- pr-supervisor:v1:{sha} -->")
         for page in pages
         for review in page
     )
@@ -64,12 +68,17 @@ def reconcile(api, title=None):
     groups = {}
     history_error = None
     if title is None:
-        since = (datetime.now(timezone.utc) - timedelta(hours=6)).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
         try:
+            # A failed/late sweep must not advance the replay window. Use
+            # the start of the last successful scheduled run, not wall time.
+            last = api(
+                "actions/workflows/cuttlecouncil.yml/runs?event=schedule&status=success&per_page=1"
+            )[0]["workflow_runs"]
+            window = (
+                "created=%3E%3D" + quote(last[0]["created_at"]) + "&" if last else ""
+            )
             for page in api(
-                f"actions/workflows/cuttlecouncil-events.yml/runs?created=%3E%3D{since}&per_page=100"
+                f"actions/workflows/cuttlecouncil-events.yml/runs?{window}per_page=100"
             ):
                 for run in page["workflow_runs"]:
                     for sha in candidates(run["display_title"]):
@@ -89,9 +98,9 @@ def reconcile(api, title=None):
     except API_ERRORS:
         for sha in groups:
             try:
-                check = existing(api, sha)
-                if check and check.get("conclusion") == "success":
-                    invalidate(api, check, "Unable to verify current pull requests.")
+                invalidate(
+                    api, existing(api, sha), "Unable to verify current pull requests."
+                )
             except API_ERRORS:
                 print(f"Could not revoke {sha}")
         raise
@@ -116,17 +125,23 @@ def update_check(api, sha, prs):
     # PRs. Outside contributions go through a maintainer-owned PR. A review
     # submitted on behalf of another author is not a supervisor receipt.
     owned = [pr for pr in prs if (pr["user"] or {}).get("id") == PUBLISHER]
-    check = existing(api, sha)
-    if not prs:
-        if check and (
-            check["status"] != "completed" or check.get("conclusion") == "success"
+    try:
+        checks = existing(api, sha)
+    except subprocess.CalledProcessError as exc:
+        # A stale or fabricated event can point to an absent commit. Only
+        # ignore GitHub's explicit missing-SHA response for a departed head.
+        if not prs and f"No commit found for SHA: {sha}".encode() in (
+            exc.output or b""
         ):
-            invalidate(
-                api,
-                check,
-                "Archived because this commit has no ready PR on main.",
-                "cancelled",
-            )
+            return
+        raise
+    if not prs:
+        invalidate(
+            api,
+            checks,
+            "Archived because this commit has no ready PR on main.",
+            "cancelled",
+        )
         return
     try:
         missing = [
@@ -135,10 +150,9 @@ def update_check(api, sha, prs):
             if not owned or not received(api, pr)
         ]
     except API_ERRORS:
-        if check and check.get("conclusion") == "success":
-            invalidate(
-                api, check, "GitHub reviews could not be verified. Reconcile again."
-            )
+        invalidate(
+            api, checks, "GitHub reviews could not be verified. Reconcile again."
+        )
         raise
     result = {"status": "completed", "conclusion": "success"}
     title = "Receipt verified for this commit"
@@ -150,13 +164,13 @@ def update_check(api, sha, prs):
             + ", #".join(missing)
             + ". Check the local supervisor. Do not request a duplicate review."
         )
-        if check and check["status"] == "completed":
+        if any(check["status"] == "completed" for check in checks):
             result["conclusion"] = "failure"
         else:
             result = {"status": "in_progress"}
     result["output"] = {"title": title, "summary": summary}
     print(sha, title, summary)
-    if not check:
+    if not checks:
         api(
             "check-runs",
             "POST",
@@ -164,10 +178,8 @@ def update_check(api, sha, prs):
                 result, name=NAME, head_sha=sha, external_id=f"cuttlecouncil:v1:{sha}"
             ),
         )
-    elif any(check.get(k) != v for k, v in result.items() if k != "output") or (
-        check["output"]["summary"] != summary
-    ):
-        api(f"check-runs/{check['id']}", "PATCH", result)
+    else:
+        update_all(api, checks, result)
 
 
 def existing(api, sha):
@@ -175,22 +187,39 @@ def existing(api, sha):
     runs = api(
         f"commits/{sha}/check-runs?check_name={quote(NAME)}&filter=all&per_page=100"
     )
-    return max(
-        (
-            run
-            for page in runs
-            for run in page["check_runs"]
-            if run["app"]["id"] == ACTIONS and run.get("external_id") == key
-        ),
-        key=lambda run: run["id"],
-        default=None,
-    )
+    return [
+        run
+        for page in runs
+        for run in page["check_runs"]
+        if run["app"]["id"] == ACTIONS and run.get("external_id") == key
+    ]
 
 
-def invalidate(api, check, reason, conclusion="failure"):
-    api(
-        f"check-runs/{check['id']}",
-        "PATCH",
+def update_all(api, checks, result):
+    failure = None
+    for check in checks:
+        if (
+            all(check.get(k) == v for k, v in result.items() if k != "output")
+            and check["output"]["summary"] == result["output"]["summary"]
+        ):
+            continue
+        try:
+            api(f"check-runs/{check['id']}", "PATCH", result)
+        except API_ERRORS as exc:
+            failure = exc
+    if failure:
+        raise failure
+
+
+def invalidate(api, checks, reason, conclusion="failure"):
+    active = [
+        c
+        for c in checks
+        if c["status"] != "completed" or c.get("conclusion") == "success"
+    ]
+    update_all(
+        api,
+        active,
         {
             "status": "completed",
             "conclusion": conclusion,
