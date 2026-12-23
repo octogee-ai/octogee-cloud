@@ -1,0 +1,37 @@
+name: Council line evidence
+
+# The local reader verifies this workflow's Git blob, push SHA and artifact digest.
+# Re-audit the pin after any edit. Keep this separate from required test lanes.
+on:
+  push:
+    branches-ignore: [main, 'dependabot/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: council-coverage-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    if: github.repository == 'octogee-ai/octogee-cloud'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - uses: ceckert/cuttlecouncil/actions/coverage@f964b94bc15a54372e8d9a002b46ec37d472a6cb
+        with:
+          smoke-file: core/go/internal/jstext/jstext.go
+          vitest-workspaces: core shared scripts provisioning-service tests
