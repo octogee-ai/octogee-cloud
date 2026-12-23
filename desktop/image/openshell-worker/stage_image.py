@@ -6,12 +6,14 @@ import fcntl
 import os
 from pathlib import Path
 import re
+import runpy
 import secrets
 import signal
 import stat
 import sys
 
 
+discard = runpy.run_path(str(Path(__file__).with_name("rollback.py")))["discard"]
 MOUNTINFO = Path("/proc/self/mountinfo")
 UNITS = "etc/systemd/system"
 WANTS = UNITS + "/multi-user.target.wants"
@@ -24,7 +26,7 @@ MASKS = (
     "cloud-final.service",
 )
 FILES = {
-    WORKER: ("worker.py",),
+    WORKER: ("worker.py", "rollback.py"),
     UNITS: ("srv-openshell.mount", "openshell-worker.service"),
 }
 
@@ -100,13 +102,17 @@ def install(root, interrupted):
         # and never follow an image link, including at the final write.
         dirs = {}
 
-        def undo(base, name, expected_file, remove):
-            try:
-                current = os.stat(name, dir_fd=base, follow_symlinks=False)
-            except FileNotFoundError:
-                return
-            if os.path.samestat(current, expected_file):
-                remove(name, dir_fd=base)
+        published = []
+        # Reserve a descriptor for the private rollback directory even
+        # if another output consumes the last available descriptor.
+        reserve = handles.enter_context(open(os.devnull, "rb"))
+
+        def track(base, name, info, remove):
+            def undo():
+                reserve.close()
+                discard(base, name, info, remove)
+            rollback.callback(undo)
+            published.append((base, name, info))
 
         def directory(path, create=False):
             if path in dirs:
@@ -129,7 +135,7 @@ def install(root, interrupted):
                     return None
                 check()
                 os.mkdir(name, 0o700, dir_fd=base)
-                rollback.callback(undo, base, name, os.stat(name, dir_fd=base, follow_symlinks=False), os.rmdir)
+                track(base, name, os.stat(name, dir_fd=base, follow_symlinks=False), os.rmdir)
                 created = True
                 fd = os.open(name, flags, dir_fd=base)
             handles.callback(os.close, fd)
@@ -236,7 +242,7 @@ def install(root, interrupted):
             fd = os.open(name, flags, 0o600, dir_fd=dirs[path])
             # The original descriptor pins the inode even under EMFILE.
             handles.callback(os.close, fd)
-            rollback.callback(undo, dirs[path], name, os.fstat(fd), os.unlink)
+            track(dirs[path], name, os.fstat(fd), os.unlink)
             pending = memoryview(data)
             while pending:
                 check()
@@ -246,32 +252,39 @@ def install(root, interrupted):
             os.fchmod(fd, 0o644)
             os.fsync(fd)
 
-        # Keep private hard links to our symlink inodes through rollback.
-        # Publish with exclusive creation, including the sshd mask.
+        # Pin the links independently of their private names so all
+        # scratch cleanup finishes while rollback is still armed.
         check()
-        base = dirs[""]
-        scratch = ".openshell-" + secrets.token_hex(16)
-        os.mkdir(scratch, 0o700, dir_fd=base)
-        handles.callback(os.rmdir, scratch, dir_fd=base)
-        private = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base)
-        handles.callback(os.close, private)
-        require(mount_id(private) == expected)
+        with ExitStack() as cleanup:
+            base = dirs[""]
+            scratch = ".openshell-" + secrets.token_hex(16)
+            os.mkdir(scratch, 0o700, dir_fd=base)
+            cleanup.callback(os.rmdir, scratch, dir_fd=base)
+            private = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base)
+            cleanup.callback(os.close, private)
+            require(mount_id(private) == expected)
 
-        def link(path, name, target):
-            check()
-            os.symlink(target, name, dir_fd=private)
-            handles.callback(os.unlink, name, dir_fd=private)
-            info = os.stat(name, dir_fd=private, follow_symlinks=False)
-            require(stat.S_ISLNK(info.st_mode) and os.readlink(name, dir_fd=private) == target)
-            check()
-            os.link(name, name, src_dir_fd=private, dst_dir_fd=dirs[path], follow_symlinks=False)
-            rollback.callback(undo, dirs[path], name, info, os.unlink)
-            check()
-            require(os.path.samestat(info, os.stat(name, dir_fd=dirs[path], follow_symlinks=False)))
+            def link(path, name, target):
+                check()
+                os.symlink(target, name, dir_fd=private)
+                cleanup.callback(os.unlink, name, dir_fd=private)
+                flags = os.O_SYMLINK if sys.platform == "darwin" else os.O_PATH | os.O_NOFOLLOW
+                pin = os.open(name, flags, dir_fd=private)
+                handles.callback(os.close, pin)
+                info = os.fstat(pin)
+                require(stat.S_ISLNK(info.st_mode) and os.readlink(name, dir_fd=private) == target)
+                check()
+                os.link(name, name, src_dir_fd=private, dst_dir_fd=dirs[path], follow_symlinks=False)
+                track(dirs[path], name, info, os.unlink)
+                check()
+                require(os.path.samestat(info, os.stat(name, dir_fd=dirs[path], follow_symlinks=False)))
 
-        for unit in MASKS:
-            link(UNITS, unit, "/dev/null")
-        link(WANTS, "openshell-worker.service", "../openshell-worker.service")
+            for unit in MASKS:
+                link(UNITS, unit, "/dev/null")
+            link(WANTS, "openshell-worker.service", "../openshell-worker.service")
+            check()
+        for base, name, info in published:
+            require(os.path.samestat(info, os.stat(name, dir_fd=base, follow_symlinks=False)))
         check()
         rollback.pop_all()
 

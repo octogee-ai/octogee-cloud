@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import socket
 import ssl
 import stat
@@ -210,20 +211,11 @@ PENDING = ".identity.pending"
 MARKER = "identity.json"
 
 
-def publish(root):
-    # Python's os.rename replaces existing targets. Even a competing
-    # binder must never overwrite an existing identity. Use the native
-    # exclusive rename on Debian and on Darwin for offline tests.
-    import ctypes
+rollback_ops = runpy.run_path(str(Path(__file__).with_name("rollback.py")))
 
-    libc = ctypes.CDLL(None, use_errno=True)
-    if sys.platform == "darwin":
-        rename, exclusive = libc.renameatx_np, 4  # RENAME_EXCL
-    else:
-        rename, exclusive = libc.renameat2, 1  # RENAME_NOREPLACE
-    if rename(root, os.fsencode(PENDING), root, os.fsencode(MARKER), exclusive):
-        number = ctypes.get_errno()
-        raise OSError(number, os.strerror(number))
+
+def publish(root):
+    rollback_ops["move"](root, PENDING, root, MARKER)
 
 
 def undo_created(root, name, created, remove):
@@ -237,9 +229,7 @@ def undo_created(root, name, created, remove):
         # The exclusive rename committed even if interrupted before
         # ExitStack was disarmed. Preserve the published directory.
         return
-    current = os.stat(name, dir_fd=root, follow_symlinks=False)
-    require(os.path.samestat(current, created))
-    remove(name, dir_fd=root)
+    require(rollback_ops["discard"](root, name, created, remove))
 
 
 def initialize(path, binding, uid):

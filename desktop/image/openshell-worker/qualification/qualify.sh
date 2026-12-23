@@ -7,21 +7,7 @@ repo=$(cd "$src/../../../.." && pwd -P)
 work=$(mktemp -d /tmp/openshell-proof.XXXXXXXX)
 cd "$work"
 work=$PWD
-cleanup() (
-  # The parent records cancellation. Protect pg_ctl and removal against
-  # signals sent to the foreground process group during teardown.
-  trap '' TERM HUP INT
-  if [[ -e db/postmaster.pid ]]; then
-    pg_ctl -D "$work/db" -m fast -w -t 2 stop >/dev/null ||
-      pg_ctl -D "$work/db" -m immediate -w -t 1 stop >/dev/null || return 1
-  fi
-  if [[ -e lifetime.lock ]] && ! python3 -I "$src/lifetime.py" lifetime.lock; then
-    echo "Proof descendants may still be active. Preserving $work" >&2
-    return 1
-  fi
-  rm -rf -- "$work"
-)
-trap cleanup EXIT
+trap 'rm -rf -- "$work"' EXIT
 case "$(uname -sm)" in
   'Linux x86_64')
     cli=x86_64-unknown-linux-musl
@@ -63,32 +49,7 @@ venv/bin/python -B -m unittest test_workspace_driver test_workspace_runtime test
 unset PGSERVICE PGHOSTADDR PGOPTIONS PGDATABASE PGUSER
 export PGHOST="$work/socket" PGPORT=54830
 initdb -D db -A trust --no-locale -E UTF8 >/dev/null
-# Defer cancellation through creation of the postmaster PID file.
 interrupted=0
-trap 'interrupted=143' TERM
-trap 'interrupted=130' INT
-trap 'interrupted=129' HUP
-(
-  trap '' TERM HUP INT
-  pg_ctl -D db -o "-k $PGHOST -h '' -p $PGPORT" -l "$work/pg.log" -w start
-)
-if (( interrupted )); then exit "$interrupted"; fi
-createdb -h "$PGHOST" -p "$PGPORT" openshell_pool_test
-if (( interrupted )); then exit "$interrupted"; fi
-# Only this private fixture owns the maintenance database.
-psql -X -h "$PGHOST" -p "$PGPORT" -v ON_ERROR_STOP=1 -d postgres -c 'REVOKE CONNECT ON DATABASE postgres, template1 FROM PUBLIC'
-# Test the client behavior separately from the bootstrap's own error policy.
-# A failed statement must terminate the script before the lifecycle runs.
-bootstrap() {
-  psql -X -v ON_ERROR_STOP=1 -d openshell_pool_test -f "$1"
-}
-if (( interrupted )); then exit "$interrupted"; fi
-printf 'SELECT 1/0;\nSELECT 1;\n' > fail.sql
-status=0
-bootstrap fail.sql > fail.log 2>&1 || status=$?
-[[ "$status" == 3 ]] || { echo "Unexpected bootstrap error handling" >&2; exit 1; }
-if (( interrupted )); then exit "$interrupted"; fi
-bootstrap "$repo/terraform/openshell-test/bootstrap.sql"
 # The proof is the only background job. Signal the shell's job, never a
 # saved numeric PID that could have been reaped and recycled. A trapped
 # signal interrupts wait, so wait again before EXIT cleans up its state.
@@ -100,7 +61,10 @@ trap 'forward 143' TERM
 trap 'forward 130' INT
 trap 'forward 129' HUP
 if (( interrupted )); then exit "$interrupted"; fi
-python3 -I "$src/lifetime.py" "$$" "" venv/bin/python -B "$src/prove.py" &
+# Hand off database ownership before startup. The supervisor detaches
+# from this process group before creating anything that can outlive it.
+trap - EXIT
+python3 -I "$src/lifetime.py" --fixture "$$" "$work" "$repo" "$src" &
 proof=$!
 if (( interrupted )); then forward "$interrupted"; fi
 status=0
@@ -110,15 +74,4 @@ if (( interrupted )); then
   wait "$proof" 2>/dev/null || true
   exit "$interrupted"
 fi
-# Propagate cleanup failures on the normal path too. The EXIT trap
-# handles signals and setup failures before this point.
-trap - EXIT
-# The proof has been reaped. A cancellation while pg_ctl is stopping must
-# still fail qualification, but must not interrupt removal of temporary state.
-trap 'interrupted=143' TERM
-trap 'interrupted=130' INT
-trap 'interrupted=129' HUP
-cleanup
-trap - TERM INT HUP
-if (( interrupted )); then exit "$interrupted"; fi
 exit "$status"

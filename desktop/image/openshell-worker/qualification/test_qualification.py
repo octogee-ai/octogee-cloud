@@ -30,7 +30,8 @@ def active_proof(root, port, blocked=False):
     identity.roles = ["operator"]
     identity.identity_provider = "mtls"
     (root / "waiting").touch()
-    with prove.proof_guard() as check, prove.lease(root / "lifetime.lock") as inherited:
+    with prove.proof_guard() as (check, guard), prove.lease(root / "lifetime.lock") as inherited:
+        inherited += (guard,)
         with (
             mock.patch.object(worker, "start_driver"),
             mock.patch.object(worker, "local_credentials"),
@@ -114,6 +115,9 @@ class Proof(unittest.TestCase):
         active.kill()
         active.wait(timeout=3)
         try:
+            with socket.socket() as contender, self.assertRaises(OSError) as blocked:
+                contender.bind(("127.0.0.1", port))
+            self.assertEqual(blocked.exception.errno, errno.EADDRINUSE)
             with self.assertRaises(BlockingIOError), prove.lease(killed / "lifetime.lock"):
                 self.fail("lost descendant lease")
         finally:
@@ -230,6 +234,12 @@ exec(sys.argv[-1])
     def test_shell_termination_between_startup_and_proof(self):
         self.check_shell_termination("bootstrap")
 
+    def test_shell_group_loss(self):
+        self.check_shell_termination("group")
+
+    def test_stuck_bootstrap_is_bounded(self):
+        self.check_shell_termination("stalled")
+
     def test_shell_termination_during_database_shutdown(self):
         self.check_shell_termination("cleanup")
 
@@ -254,7 +264,7 @@ if [ "$STAGE" = bootstrap ]; then
 fi
 """)
         tool("initdb", "mkdir db")
-        tool("psql", 'if [ "$STAGE" = bootstrap ]; then touch "$SIGNALS/unexpected"; fi; case "$*" in *fail.sql*) exit 3;; esac')
+        tool("psql", 'if [ "$STAGE" = stalled ]; then echo "$PWD" > "$SIGNALS/ready"; trap "" TERM; exec sleep 30; fi; if [ "$STAGE" = bootstrap ]; then touch "$SIGNALS/unexpected"; fi; case "$*" in *fail.sql*) exit 3;; esac')
         tool(
             "pg_ctl",
             """
@@ -305,7 +315,7 @@ case "$*" in
     if [ "$STAGE" = cleanup ]; then touch reaped; exit 0; fi
     echo $$ > "$SIGNALS/pid"
     case "$STAGE" in
-      orphan|stubborn)
+      orphan|stubborn|group)
         trap '' TERM
         "$SYSTEM_PYTHON" "$SIGNALS/listener.py" &
         wait
@@ -335,8 +345,19 @@ esac
             time.sleep(0.02)
         work = Path(ready.read_text().strip())
         self.assertTrue(work.is_absolute())
-        if stage in ("orphan", "stubborn"):
-            if stage == "orphan":
+        if stage == "stalled":
+            shell.terminate()
+            self.assertEqual(shell.wait(timeout=6), 143)
+            self.assertTrue((root / "stopped").exists())
+            self.assertFalse(work.exists())
+            return
+        if stage in ("orphan", "stubborn", "group"):
+            if stage == "group":
+                os.killpg(shell.pid, signal.SIGKILL)
+                deadline = time.monotonic() + 6
+                while work.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+            elif stage == "orphan":
                 os.kill(int((root / "pid").read_text()), signal.SIGKILL)
             else:
                 shell.terminate()

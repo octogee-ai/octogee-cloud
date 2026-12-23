@@ -388,9 +388,16 @@ class Worker(unittest.TestCase):
 
     def test_failed_directory_cleanup_retains_binding(self):
         path, _ = self.volume()
+        rmdir = os.rmdir
+
+        def fail_data(name, **kwargs):
+            if name == "entry":
+                raise OSError()
+            rmdir(name, **kwargs)
+
         with (
             mock.patch.object(os, "fchown", side_effect=PermissionError),
-            mock.patch.object(os, "rmdir", side_effect=OSError),
+            mock.patch.object(os, "rmdir", side_effect=fail_data),
             self.assertRaises(OSError),
         ):
             self.initialize(path)
@@ -398,6 +405,21 @@ class Worker(unittest.TestCase):
         self.assertEqual(json.loads((path / worker.PENDING).read_text()), self.identity)
         self.initialize(path)
         self.assertTrue((path / worker.MARKER).exists())
+
+    def test_pending_replaced_immediately_before_rollback(self):
+        path, _ = self.volume()
+        ops = worker.rollback_ops["discard"].__globals__
+        move = ops["move"]
+
+        def substitute(base, name, dest, target):
+            if name == worker.PENDING:
+                (path / name).rename(path / "original")
+                (path / name).write_text("keep")
+            move(base, name, dest, target)
+
+        with mock.patch.dict(ops, move=substitute), mock.patch.object(os, "fchown", side_effect=PermissionError), self.assertRaises(ValueError):
+            self.initialize(path)
+        self.assertEqual((path / worker.PENDING).read_text(), "keep")
 
     def test_binding_rollback_preserves_substituted_directory(self):
         path, _ = self.volume()

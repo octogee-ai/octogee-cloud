@@ -38,7 +38,7 @@ jobs:
       - name: Qualify workspace-only lifecycle on loopback
         run: |
           export PATH="/usr/lib/postgresql/16/bin:$PATH"
-          shellcheck desktop/image/openshell-worker/qualification/qualify.sh
+          shellcheck desktop/image/openshell-worker/qualification/*.sh
           bash desktop/image/openshell-worker/qualification/qualify.sh
       - name: Install verified local tools
         working-directory: ${{ runner.temp }}

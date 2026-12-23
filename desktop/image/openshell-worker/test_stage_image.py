@@ -166,7 +166,7 @@ class OfflineImage(unittest.TestCase):
             os.umask(mask)
         for directory in (self.worker, self.wants, self.root / "srv/openshell"):
             self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
-        self.assertEqual([p.name for p in self.worker.iterdir()], ["worker.py"])
+        self.assertEqual(sorted(p.name for p in self.worker.iterdir()), ["rollback.py", "worker.py"])
         for path in (self.worker / "worker.py", self.units / "openshell-worker.service", self.units / "srv-openshell.mount"):
             self.assertTrue(stat.S_ISREG(path.lstat().st_mode))
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
@@ -299,7 +299,7 @@ class OfflineImage(unittest.TestCase):
     def test_missing_late_input_never_mutates_image(self):
         source = self.base / "recipe"
         source.mkdir()
-        for name in ("worker.py", "srv-openshell.mount"):
+        for name in ("worker.py", "rollback.py", "srv-openshell.mount"):
             (source / name).write_bytes(b"sample")
         with mock.patch.object(stage_image, "__file__", str(source / "stage_image.py")), \
              mock.patch.object(os, "mkdir", wraps=os.mkdir) as mkdir:
@@ -348,6 +348,50 @@ class OfflineImage(unittest.TestCase):
             stage_image.stage(self.root)
         self.assertEqual(os.readlink(target), "concurrent")
         self.assertFalse(self.worker.exists())
+
+    def test_final_check_detects_earlier_mask_change(self):
+        publish = os.link
+        target = self.units / "ssh.service"
+
+        def replace(source, name, **kwargs):
+            publish(source, name, **kwargs)
+            if name == "sshd.service":
+                target.unlink()
+                target.symlink_to("other")
+
+        with mock.patch.object(os, "link", replace), self.assertRaises(ValueError):
+            stage_image.stage(self.root)
+        self.assertEqual(os.readlink(target), "other")
+        self.assertFalse(self.worker.exists())
+
+    def test_private_cleanup_failure_unwinds_outputs(self):
+        unlink = os.unlink
+
+        def fail(name, **kwargs):
+            if name == "sshd.service":
+                raise OSError("private cleanup failed")
+            unlink(name, **kwargs)
+
+        with mock.patch.object(os, "unlink", fail), self.assertRaises(OSError):
+            stage_image.stage(self.root)
+        self.assertFalse(self.worker.exists())
+        self.assertEqual(list(self.units.iterdir()), [self.wants])
+        self.assertFalse(list(self.wants.iterdir()))
+
+    def test_last_instant_rollback_replacement(self):
+        ops = stage_image.discard.__globals__
+        move = ops["move"]
+        mount = self.units / "srv-openshell.mount"
+
+        def substitute(base, name, dest, target):
+            if name == mount.name:
+                mount.unlink()
+                mount.write_text("keep")
+            move(base, name, dest, target)
+
+        with mock.patch.dict(ops, move=substitute), mock.patch.object(os, "symlink", side_effect=OSError), self.assertRaises(OSError):
+            stage_image.stage(self.root)
+        self.assertEqual(mount.read_text(), "keep")
 
     def test_descriptor_exhaustion_unwinds_output(self):
         import errno

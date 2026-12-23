@@ -56,7 +56,7 @@ def proof_guard():
                     if exc.errno != errno.EADDRINUSE or time.monotonic() >= deadline:
                         raise
                     time.sleep(0.1)
-            yield check
+            yield check, guard.fileno()
             check()
     finally:
         for sig, handler in previous.items():
@@ -96,8 +96,8 @@ def records(database):
 
 class Qualification(unittest.TestCase):
     def test_lifecycle(self):
-        with proof_guard() as check, lease("lifetime.lock") as inherited:
-            self.lifecycle(check, inherited)
+        with proof_guard() as (check, guard), lease("lifetime.lock") as inherited:
+            self.lifecycle(check, inherited + (guard,))
 
     def lifecycle(self, check, inherited):
         root = Path.cwd()

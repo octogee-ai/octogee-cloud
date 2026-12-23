@@ -3,6 +3,8 @@
 from contextlib import contextmanager
 import fcntl
 import os
+from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -49,7 +51,7 @@ def stop_group(proc):
             raise TimeoutError("controller survived shutdown") from exc
 
 
-def supervise(parent, descriptors, command):
+def supervise(parent, descriptors, command, *, fixture=False):
     # Only the owner of this unreaped child may signal its process group.
     # Keep the supervisor outside it, including during a group hangup.
     canceled = 0
@@ -62,6 +64,11 @@ def supervise(parent, descriptors, command):
         signal.signal(sig, stop)
     if canceled or os.getppid() != parent:
         return canceled or 1
+    if fixture:
+        subprocess.run(["pg_ctl", "-D", "db", "-o", f"-k {os.environ['PGHOST']} -h '' -p 54830",
+                        "-l", "pg.log", "-w", "-t", "20", "start"], check=True, timeout=25)
+        if canceled or os.getppid() != parent:
+            return canceled or 1
     proc = subprocess.Popen(command, start_new_session=True, pass_fds=descriptors)
     deadline = None
     try:
@@ -83,18 +90,45 @@ def supervise(parent, descriptors, command):
     return canceled or (proc.returncode if proc.returncode >= 0 else 128 - proc.returncode)
 
 
-if __name__ == "__main__":
-    if len(sys.argv) > 2:
-        fds = tuple(int(fd) for fd in sys.argv[2].split(",") if fd)
-        sys.exit(supervise(int(sys.argv[1]), fds, sys.argv[3:]))
+def drain_lease():
     # A detached controller supervisor may still be unwinding after the
     # proof died. Never remove the fixture while a lease remains.
     deadline = time.monotonic() + 5
     while True:
         try:
-            with lease(sys.argv[1]):
+            with lease("lifetime.lock"):
                 break
         except BlockingIOError:
             if time.monotonic() >= deadline:
-                sys.exit(1)
+                raise TimeoutError("fixture still leased")
             time.sleep(0.05)
+
+def fixture_run(parent, work, repo, src):
+    # Never join the shell process group once database startup begins.
+    os.setsid()
+    if (work.resolve() != Path.cwd() or work.parent != Path("/tmp") or
+            not work.name.startswith("openshell-proof.") or not (work / "db").is_dir()):
+        raise ValueError("invalid fixture root")
+    try:
+        return supervise(parent, (), ["bash", str(Path(src) / "bootstrap.sh"), repo, src], fixture=True)
+    finally:
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        if Path("db/postmaster.pid").exists():
+            for mode in ("fast", "immediate"):
+                try:
+                    subprocess.run(["pg_ctl", "-D", "db", "-m", mode, "-w", "-t", "2", "stop"],
+                                   check=True, timeout=3)
+                    break
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    if mode == "immediate":
+                        raise
+        drain_lease()
+        shutil.rmtree(work)
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--fixture":
+        sys.exit(fixture_run(int(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:]))
+    fds = tuple(int(fd) for fd in sys.argv[2].split(",") if fd)
+    sys.exit(supervise(int(sys.argv[1]), fds, sys.argv[3:]))
