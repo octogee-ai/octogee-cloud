@@ -15,6 +15,8 @@ import time
 FIXTURE_SECONDS = 600
 START_SECONDS = 25
 CHECKPOINT_SECONDS = 15
+# The slowest test can be awaiting an uncooperative database.
+SUITE_STOP_SECONDS = CHECKPOINT_SECONDS + 10
 
 
 @contextmanager
@@ -95,13 +97,21 @@ def exit_status(status):
     return result[0] if result else 1
 
 
+def stop_grace(command):
+    if command[0] == "postgres":
+        return CHECKPOINT_SECONDS
+    if command[1:4] == ["-B", "-m", "unittest"]:
+        return SUITE_STOP_SECONDS
+    return 2
+
+
 def run_group(command, inherited, check):
     if canceled := check():
         return canceled
     with private_group(command, inherited) as (proc, status):
         while running(proc):
             if canceled := check():
-                request_stop(proc)
+                request_stop(proc, stop_grace(command) + 1)
                 return canceled
             time.sleep(0.05)
         return exit_status(status)
@@ -137,22 +147,29 @@ def supervise(parent, status, descriptors, command):
     if canceled or os.getppid() != parent:
         return 1
     database = command[0] == "postgres"
+    suite = command[1:4] == ["-B", "-m", "unittest"]
+    grace = stop_grace(command)
+    env = dict(os.environ, PROOF_SUPERVISOR=str(os.getpid()))
+    if suite:
+        # Test fixtures launch their own proof supervisors.
+        del env["PROOF_SUPERVISOR"]
     try:
         if database:
             read, watch = os.pipe()
             descriptors += (read,)
             command = [sys.executable, "-I", Path(__file__).resolve(), "--postmaster", str(read), *command]
-        child = subprocess.Popen(command, pass_fds=descriptors, start_new_session=database,
-                                 env=dict(os.environ, PROOF_SUPERVISOR=str(os.getpid())))
+        child = subprocess.Popen(command, pass_fds=descriptors, start_new_session=database, env=env)
         if database:
             os.close(read)
         while child.poll() is None:
             if canceled or os.getppid() != parent:
                 # SIGINT requests PostgreSQL fast shutdown, even with
                 # connected clients. Only ever signal our unreaped child.
-                child.send_signal(signal.SIGINT if database else signal.SIGTERM)
+                # With unittest --catch, SIGINT finishes the current test's
+                # cleanup and prevents the next one from being launched.
+                child.send_signal(signal.SIGINT if database or suite else signal.SIGTERM)
                 try:
-                    child.wait(timeout=CHECKPOINT_SECONDS if database else 2)
+                    child.wait(timeout=grace)
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait(timeout=0.5)
@@ -230,18 +247,17 @@ def cleanup_fixture(work):
         signal.signal(sig, signal.SIG_IGN)
     validate_fixture(work)
     # A stale postmaster.pid cannot establish process ownership.
+    drain_lease("setup.lock", SUITE_STOP_SECONDS + 2)
     drain_lease("database.lock", CHECKPOINT_SECONDS + 2)
     drain_lease("bootstrap.lock")
     drain_lease("lifetime.lock")
     shutil.rmtree(work)
 
 
-def fixture_run(parent, work, repo, src):
+def fixture_run(parent, work, repo, src, *, setup=False):
     # Never join the shell process group once database startup begins.
     os.setsid()
     validate_fixture(work)
-    if not Path("db").is_dir():
-        raise ValueError("missing fixture database")
     canceled = 0
     expires = time.monotonic() + FIXTURE_SECONDS
 
@@ -258,8 +274,20 @@ def fixture_run(parent, work, repo, src):
         signal.signal(sig, stop)
     try:
         Path("supervised").touch(exist_ok=False)
+        if setup:
+            script = str(Path(src) / "qualify.sh")
+            with lease("setup.lock") as inherited:
+                for command in (["bash", script, "--prepare"],
+                                ["venv/bin/python", "-B", "-m", "unittest", "--catch",
+                                 "test_workspace_driver", "test_workspace_runtime", "test_qualification"],
+                                ["bash", script, "--build"]):
+                    if result := run_group(command, inherited, check):
+                        return result
+            expires = time.monotonic() + FIXTURE_SECONDS
         if reason := check():
             return reason
+        if not Path("db").is_dir():
+            raise ValueError("missing fixture database")
         return with_database(check, ["bash", str(Path(src) / "bootstrap.sh"), repo, src])
     finally:
         cleanup_fixture(work)
@@ -272,6 +300,6 @@ if __name__ == "__main__":
         cleanup_fixture(Path(sys.argv[2]))
         sys.exit(0)
     if sys.argv[1] == "--fixture":
-        sys.exit(fixture_run(int(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:]))
+        sys.exit(fixture_run(int(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:6], setup=sys.argv[6:] == ["--setup"]))
     fds = tuple(int(fd) for fd in sys.argv[3].split(",") if fd)
     sys.exit(supervise(int(sys.argv[1]), int(sys.argv[2]), fds, sys.argv[4:]))

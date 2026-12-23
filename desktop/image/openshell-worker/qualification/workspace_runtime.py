@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 import openshell_pb2 as api
-from workspace_driver import InventoryPin, private_file, start_driver, verify_inventory
+from workspace_driver import InventoryPin, private_file, private_store, sidecars, start_driver, verify_inventory
 
 METHODS = (
     "GetCurrentUser",
@@ -208,67 +208,69 @@ def stop_gateway(proc):
                 raise TimeoutError("gateway failed to stop") from exc
 
 
-def wait_ready(channel, check):
-    ready = grpc.channel_ready_future(channel)
-    deadline = time.monotonic() + 15
+def wait_checked(future, check, timeout, failure):
+    deadline = time.monotonic() + timeout
     try:
         while True:
             check()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("gateway failed to become ready")
+                raise TimeoutError(failure)
             try:
-                ready.result(timeout=min(0.1, remaining))
-                check()
-                return
+                result = future.result(timeout=min(0.1, remaining))
             except grpc.FutureTimeoutError:
                 continue
+            check()
+            return result
     finally:
-        ready.cancel()
+        future.cancel()
 
 
-def sidecars(database):
-    for ext in ("-wal", "-shm", "-journal"):
-        path = Path(str(database) + ext)
-        if os.path.lexists(path):
-            yield path
+def wait_ready(channel, check):
+    wait_checked(grpc.channel_ready_future(channel), check, 15, "gateway failed to become ready")
 
 
 def pending_path(database, identity):
-    return database.with_name(f".{database.name}.initializing-{identity[0]}-{identity[1]}")
+    # The device number can change on reattachment. The marker shares
+    # the database directory and must be on the same current filesystem.
+    return database.with_name(f".{database.name}.initializing-{identity[1]}")
 
 
-def pending_identity(marker):
+def pending_identity(marker, device):
     try:
         info = marker.lstat()
     except FileNotFoundError:
         return None
-    if not private_file(info) or info.st_size:
+    if info.st_dev != device or not private_file(info) or info.st_size:
         raise FileExistsError("invalid provisioning marker")
     return info.st_dev, info.st_ino
 
 
+def recover_store(database, identity):
+    # Recover hot rollback journals under the exclusive volume lease before
+    # opening a read-only snapshot. Never create a missing store.
+    info, files = private_store(database)
+    if (info.st_dev, info.st_ino) != identity:
+        raise ValueError("gateway store changed before recovery")
+    if "-journal" not in files:
+        return
+    try:
+        with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=0.25)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA schema_version").fetchone()
+    except sqlite3.Error as exc:
+        raise ValueError("gateway recovery failed") from exc
+    after, _ = private_store(database)
+    if not os.path.samestat(info, after):
+        raise ValueError("gateway store changed during recovery")
+
+
 def interrupted(database, identity):
-    # The private volume lease excludes a live gateway. Resume migrations
-    # in place only for our own unfinished bootstrap, never an inventory.
-    if pending_identity(pending_path(database, identity)) is None:
-        return False
-    files = tuple(sidecars(database))
-    if not all(private_file(path.lstat()) for path in files):
-        return False
-    info = database.lstat()
-    if not private_file(info) or (info.st_dev, info.st_ino) != identity:
+    # Resume migrations only for our own unfinished bootstrap, never an inventory.
+    if pending_identity(pending_path(database, identity), identity[0]) is None:
         return False
     try:
-        if Path(str(database) + "-journal") in files:
-            # A killed writer can leave pages needing SQLite's rollback.
-            # Allow that recovery only on the pinned existing file.
-            with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=0.25)) as db:
-                db.execute("PRAGMA trusted_schema=OFF")
-                db.execute("PRAGMA schema_version").fetchone()
-            after = database.lstat()
-            if not private_file(after) or not os.path.samestat(info, after):
-                return False
+        recover_store(database, identity)
         with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA query_only=ON")
@@ -281,7 +283,7 @@ def interrupted(database, identity):
             columns = {row[1] for row in db.execute("PRAGMA table_xinfo(objects)")}
             return (objects == ("table",) and {"id", "object_type", "name", "payload"} <= columns
                     and not db.execute("SELECT 1 FROM objects LIMIT 1").fetchone())
-    except sqlite3.Error:
+    except (ValueError, sqlite3.Error):
         return False
 
 
@@ -351,6 +353,7 @@ def prepare_store(database, provision, rollback=None, lifetime=None):
             raise ValueError("invalid private gateway store")
         pin.identity = info.st_dev, info.st_ino
         if not provision:
+            recover_store(database, pin.identity)
             pin.verify(database)
         elif info.st_size or any(sidecars(database)):
             if created or not interrupted(database, pin.identity):
@@ -363,23 +366,26 @@ def prepare_store(database, provision, rollback=None, lifetime=None):
             lifetime.callback(os.close, fd)
 
 
-def begin_bootstrap(database, identity, rollback):
+def begin_bootstrap(database, identity, rollback, lifetime=None):
     info = database.lstat()
     if (info.st_dev, info.st_ino) != identity or not private_file(info):
         raise ValueError("gateway store changed during bootstrap")
     marker = pending_path(database, identity)
-    if pending_identity(marker) is None:
-        fd = reserve(marker, rollback)
+    if pending_identity(marker, identity[0]) is None:
+        fd = reserve(marker, rollback, lifetime)
         try:
             os.fsync(fd)
         finally:
-            os.close(fd)
+            if lifetime is None:
+                os.close(fd)
+            else:
+                lifetime.callback(os.close, fd)
     sync_parent(marker)
 
 
 def finish_bootstrap(database, identity):
     marker = pending_path(database, identity)
-    current = pending_identity(marker)
+    current = pending_identity(marker, identity[0])
     if current is not None:
         if not rollback_store(marker, current):
             raise ValueError("provisioning marker changed")
@@ -414,7 +420,7 @@ def gateway(binary, private, state, worker, *, provision=False, check=lambda: No
         stack.callback(lambda: driver.stop(0).wait())
         check()
         if provision:
-            begin_bootstrap(database, store.identity, rollback)
+            begin_bootstrap(database, store.identity, rollback, lifetime)
             check()
         proc = subprocess.Popen(
             [
@@ -442,9 +448,11 @@ def gateway(binary, private, state, worker, *, provision=False, check=lambda: No
         channel = grpc.secure_channel("127.0.0.1:36546", credentials, options=OPTIONS)
         stack.callback(channel.close)
         wait_ready(channel, check)
-        identity = channel.unary_unary(
+        identify = channel.unary_unary(
             PREFIX + "GetCurrentUser", response_deserializer=api.GetCurrentUserResponse.FromString
-        )(b"", timeout=5)
+        )
+        check()
+        identity = wait_checked(identify.future(b"", timeout=5), check, 5, "gateway identity timed out")
         if (
             identity.subject != subject
             or "operator" not in identity.roles

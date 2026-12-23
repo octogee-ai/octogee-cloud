@@ -189,8 +189,10 @@ def state_device(path, root, *, serving=False):
     # flistxattr cannot operate directly on a Linux O_PATH descriptor.
     require_no_acl(f"/proc/self/fd/{root}" if serving else root)
     mounts = [line.split() for line in MOUNTINFO.read_text().splitlines()]
-    anchors = [m for m in mounts if m[4] == str(path)]
-    children = [m for m in mounts if m[4].startswith(str(path) + "/")]
+    # mountinfo fields use octal escapes even for literal backslashes.
+    mountpoint = re.sub(r"[ \t\n\\]", lambda m: "\\%03o" % ord(m[0]), str(path))
+    anchors = [m for m in mounts if m[4] == mountpoint]
+    children = [m for m in mounts if m[4].startswith(mountpoint + "/")]
     require(len(anchors) == 1)
     anchor = anchors[0]
     require(int(anchor[0]) == mount_id(root))
@@ -201,7 +203,7 @@ def state_device(path, root, *, serving=False):
     if children:
         require(serving and len(children) == 1)
         child = children[0]
-        require(child[4] == str(path / "data") and child[1] == anchor[0] and child[2] == anchor[2])
+        require(child[4] == mountpoint + "/data" and child[1] == anchor[0] and child[2] == anchor[2])
         check_mount(child, "/data", writable=True)
         return int(child[0])
     return int(anchor[0])

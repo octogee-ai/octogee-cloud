@@ -313,7 +313,8 @@ class OfflineImage(unittest.TestCase):
             with self.subTest(name=name):
                 path = self.root / "etc" / name
                 original = path.read_text()
-                path.write_text(original + "assigned:x:59243:\n")
+                record = "assigned:x:59243:45678:Fixture:/srv/fixture:/usr/sbin/nologin" if name == "passwd" else "assigned:x:59243:"
+                path.write_text(original + record + "\n")
                 self.reject()
                 path.write_text(original)
 

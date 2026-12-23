@@ -83,7 +83,7 @@ class Filter(unittest.TestCase):
             mock.patch.object(runtime.grpc, "secure_channel") as channel,
             mock.patch.object(runtime, "wait_ready", side_effect=[InterruptedError, None]),
         ):
-            channel.return_value.unary_unary.return_value.return_value = api.GetCurrentUserResponse(
+            channel.return_value.unary_unary.return_value.future.return_value.result.return_value = api.GetCurrentUserResponse(
                 subject="openshell-pool-alpha", roles=["operator"], identity_provider="mtls"
             )
             with self.assertRaises(InterruptedError):
@@ -103,12 +103,19 @@ class Filter(unittest.TestCase):
             runtime.prepare_store(database, True)
 
     def test_interrupted_bootstrap_recovers_hot_journal_in_place(self):
+        self.check_hot_journal(provision=True)
+
+    def test_established_store_recovers_hot_journal_in_place(self):
+        self.check_hot_journal(provision=False)
+
+    def check_hot_journal(self, provision):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         database = root / "gateway.db"
         pin = runtime.prepare_store(database, True)
-        runtime.begin_bootstrap(database, pin.identity, None)
+        if provision:
+            runtime.begin_bootstrap(database, pin.identity, None)
         with closing(sqlite3.connect(database)) as db:
-            db.executescript(SCHEMA.split("INSERT INTO", 1)[0])
+            db.executescript(SCHEMA.split("INSERT INTO", 1)[0] if provision else SCHEMA)
         # Spill dirty pages before an abrupt exit that bypasses sqlite3_close.
         writer = """
 import signal, sqlite3, sys
@@ -117,6 +124,7 @@ db.execute("PRAGMA journal_mode=DELETE")
 db.execute("PRAGMA synchronous=FULL")
 db.execute("PRAGMA cache_size=2")
 db.execute("BEGIN IMMEDIATE")
+db.execute("DELETE FROM objects")
 db.execute("INSERT INTO objects(id,object_type,name,payload,created_at_ms,updated_at_ms) "
            "VALUES ('id','workspace','default',zeroblob(1048576),0,0)")
 signal.raise_signal(signal.SIGKILL)
@@ -126,16 +134,65 @@ signal.raise_signal(signal.SIGKILL)
         journal = root / "gateway.db-journal"
         self.assertGreater(journal.stat().st_size, 512)
         journal.chmod(0o644)
-        with self.assertRaises(FileExistsError):
-            runtime.prepare_store(database, True)
+        with self.assertRaises(FileExistsError if provision else ValueError):
+            runtime.prepare_store(database, provision)
         journal.chmod(0o600)
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
             with self.assertRaises(sqlite3.OperationalError):
                 db.execute("SELECT count(*) FROM objects").fetchone()
-        self.assertEqual(runtime.prepare_store(database, True).identity, pin.identity)
+        self.assertEqual(runtime.prepare_store(database, provision).identity, pin.identity)
         self.assertFalse(journal.exists())
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM objects").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT id FROM objects").fetchall(), [] if provision else [("default-id",)])
+
+    def test_bootstrap_marker_survives_new_device_number(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "gateway.db"
+        pin = runtime.prepare_store(database, True)
+        previous = pin.identity[0] + 1, pin.identity[1]
+        marker = runtime.pending_path(database, previous)
+        marker.touch(mode=0o600)
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(SCHEMA.split("INSERT INTO", 1)[0])
+        self.assertEqual(runtime.prepare_store(database, True).identity, pin.identity)
+        runtime.finish_bootstrap(database, pin.identity)
+        self.assertFalse(marker.exists())
+
+    def test_marker_is_pinned_through_rollback(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "gateway.db"
+        pin = runtime.prepare_store(database, True)
+        marker = runtime.pending_path(database, pin.identity)
+        reserve = runtime.reserve
+        held = []
+
+        def capture(*args):
+            held.append(reserve(*args))
+            return held[-1]
+
+        with ExitStack() as lifetime, ExitStack() as rollback:
+            with mock.patch.object(runtime, "reserve", side_effect=capture):
+                runtime.begin_bootstrap(database, pin.identity, rollback, lifetime)
+            marker.unlink()
+            marker.touch(mode=0o600)
+            self.assertFalse(os.path.samestat(os.fstat(held[0]), marker.stat()))
+        with self.assertRaises(OSError):
+            os.fstat(held[0])
+        self.assertTrue(marker.exists())
+
+    def test_public_wal_blocks_normal_startup(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "gateway.db"
+        pin = runtime.prepare_store(database, True)
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(SCHEMA)
+            wal = root / "gateway.db-wal"
+            wal.chmod(0o644)
+            with self.assertRaises(ValueError):
+                runtime.prepare_store(database, False)
+            wal.chmod(0o600)
+            self.assertEqual(runtime.prepare_store(database, False).identity, pin.identity)
 
     def test_initialized_inventory_with_pending_marker_is_never_reprovisioned(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -243,6 +300,11 @@ signal.raise_signal(signal.SIGKILL)
             self.assertEqual(list(root.iterdir()), [])
 
     def test_cancel_during_identity(self):
+        for stalled in (False, True):
+            with self.subTest(stalled=stalled):
+                self.check_cancel_identity(stalled)
+
+    def check_cancel_identity(self, stalled):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         canceled = threading.Event()
 
@@ -250,8 +312,11 @@ signal.raise_signal(signal.SIGKILL)
             if canceled.is_set():
                 raise InterruptedError
 
-        def identify(*args, **kwargs):
+        def identify(timeout):
+            self.assertLessEqual(timeout, 0.1)
             canceled.set()
+            if stalled:
+                raise grpc.FutureTimeoutError()
             return runtime.api.GetCurrentUserResponse(subject="openshell-pool-alpha", roles=["operator"], identity_provider="mtls")
 
         with (
@@ -265,9 +330,12 @@ signal.raise_signal(signal.SIGKILL)
             mock.patch.object(runtime.InventoryPin, "verify"),
             self.assertRaises(InterruptedError),
         ):
-            channel.return_value.unary_unary.return_value.side_effect = identify
+            call = channel.return_value.unary_unary.return_value.future.return_value
+            call.result.side_effect = identify
             with runtime.gateway("gateway", root, root, "alpha", provision=True, check=check):
                 self.fail("canceled gateway was yielded")
+        call.cancel.assert_called_once_with()
+        call.result.assert_called_once()
         channel.return_value.close.assert_called_once()
         stop.assert_called_once_with(launch.return_value)
         driver.return_value.stop.assert_called_once_with(0)

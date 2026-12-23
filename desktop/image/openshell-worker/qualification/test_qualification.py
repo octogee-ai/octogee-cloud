@@ -38,7 +38,7 @@ def active_proof(root, port, blocked=False):
     worker = prove.worker
     prove.GUARD = ("127.0.0.1", port)
     channel = mock.Mock()
-    identity = channel.unary_unary.return_value.return_value
+    identity = channel.unary_unary.return_value.future.return_value.result.return_value
     identity.subject = "openshell-pool-alpha"
     identity.roles = ["operator"]
     identity.identity_provider = "mtls"
@@ -268,6 +268,12 @@ exec(sys.argv[-1])
         self.assertFalse((root / "fetched").exists())
         self.assertIn("os.waitid", result.stderr)
 
+    def test_darwin_runner_cancellation_before_build(self):
+        self.check_shell_termination("runner")
+
+    def test_setup_cancellation_before_tests(self):
+        self.check_shell_termination("setup")
+
     def test_shell_waits_for_terminated_proof_before_cleanup(self):
         self.check_shell_termination("proof")
 
@@ -401,7 +407,8 @@ sys.exit(lifetime.fixture_run(os.getppid(), pathlib.Path(sys.argv[1]), '.', '.')
             path.write_text("#!/bin/sh\n" + script + "\n")
             path.chmod(0o700)
         cmd = """import lifetime, os, pathlib, subprocess, sys
-lifetime.START_SECONDS = 0.25
+if sys.argv[2] == "124":
+    lifetime.START_SECONDS = 0.25
 try:
     lifetime.fixture_run(os.getppid(), pathlib.Path(sys.argv[1]), '.', '.')
 except subprocess.TimeoutExpired as err:
@@ -413,7 +420,7 @@ except subprocess.CalledProcessError as err:
         sys.exit(42)
     raise
 """
-        result = subprocess.run([sys.executable, "-B", "-c", cmd, str(root)], cwd=root,
+        result = subprocess.run([sys.executable, "-B", "-c", cmd, str(root), str(expected)], cwd=root,
                                 timeout=lifetime.CHECKPOINT_SECONDS + 5,
                                 env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", PGHOST=str(root),
                                          PYTHONPATH=str(Path(__file__).resolve().parent)))
@@ -438,8 +445,39 @@ except subprocess.CalledProcessError as err:
             executable.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
             executable.chmod(0o700)
 
-        for name in ("curl", "tar", "sha256sum", "go", "createdb"):
+        for name in ("curl", "tar", "sha256sum", "shasum", "go"):
             tool(name, "exit 0")
+        if stage == "setup":
+            tool("curl", 'echo "$PWD" > "$SIGNALS/ready"; exec sleep 30')
+        if stage == "runner":
+            tool("uname", "echo Darwin arm64")
+            tool("sha256sum", "exit 2")
+            tool("shasum", 'echo "$*" >> "$SIGNALS/sums"; if [ "$4" = - ]; then cat >/dev/null; fi')
+            (root / "runner.py").write_text("""
+import os, signal, subprocess, sys, time
+from pathlib import Path
+signals = Path(os.environ["SIGNALS"])
+assert "--catch" in sys.argv
+stopped = False
+def cancel(*_):
+    global stopped
+    stopped = True
+signal.signal(signal.SIGINT, cancel)
+# This child has a separate session like the real test fixtures.
+child = subprocess.Popen(["/bin/sleep", "10"], start_new_session=True)
+try:
+    (signals / "ready").write_text(str(Path.cwd()))
+    deadline = time.monotonic() + 8
+    while not stopped and time.monotonic() < deadline:
+        time.sleep(0.02)
+finally:
+    child.terminate()
+    child.wait(timeout=1)
+    if stopped and Path("venv/bin/python").exists():
+        (signals / "reaped").touch()
+""")
+        if stage in ("setup", "runner"):
+            tool("go", 'touch "$SIGNALS/unexpected"; exit 1')
         tool("createdb", """
 if [ "$STAGE" = bootstrap ]; then
     echo "$PWD" > "$SIGNALS/ready"
@@ -583,6 +621,10 @@ cp "$SIGNALS/python" venv/bin/
             "python",
             """
 case "$*" in
+  *unittest*)
+    if [ "$STAGE" = runner ]; then exec "$SYSTEM_PYTHON" -I "$SIGNALS/runner.py" "$@"; fi
+    if [ "$STAGE" = setup ]; then touch "$SIGNALS/unexpected"; exit 1; fi
+    exit 0 ;;
   *prove.py*)
     if [ "$STAGE" = bootstrap ]; then touch "$SIGNALS/unexpected"; exit 1; fi
     if [ "$STAGE" = cleanup ]; then touch reaped; exit 0; fi
@@ -635,6 +677,17 @@ esac
             time.sleep(0.02)
         work = Path(ready.read_text().strip())
         self.assertTrue(work.is_absolute())
+        if stage in ("setup", "runner"):
+            shell.terminate()
+            self.assertEqual(shell.wait(timeout=5), 143)
+            if stage == "runner":
+                self.assertTrue((root / "reaped").exists())
+                self.assertEqual((root / "sums").read_text().splitlines(), [
+                    "-a 256 -c -", f"-a 256 -c {Path(__file__).resolve().with_name('proto.sha256')}",
+                ])
+            self.assertFalse((root / "unexpected").exists())
+            self.assertFalse(work.exists())
+            return
         if stage in ("guard", "certs", "stalled-supervisor", "late-pid", "detached-pid"):
             (root / "interrupt").touch()
             self.assertNotEqual(shell.wait(timeout=5), 0)

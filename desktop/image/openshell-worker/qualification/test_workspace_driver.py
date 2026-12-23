@@ -191,6 +191,22 @@ class DriverTest(unittest.TestCase):
         (self.path / "alias").hardlink_to(self.db)
         self.assert_unavailable()
 
+    def test_live_sidecars_must_remain_private(self):
+        self.store()
+        self.pin.verify(self.db)
+        for suffix in ("-wal", "-shm"):
+            path = Path(str(self.db) + suffix)
+            path.chmod(0o644)
+            self.assert_unavailable()
+            path.chmod(0o600)
+            alias = self.path / "alias"
+            alias.hardlink_to(path)
+            self.assert_unavailable()
+            alias.unlink()
+            self.pin.verify(self.db)
+        Path(str(self.db) + "-journal").symlink_to(self.db)
+        self.assert_unavailable()
+
     def test_schema_drift(self):
         db = self.store()
         verify_inventory(self.db)

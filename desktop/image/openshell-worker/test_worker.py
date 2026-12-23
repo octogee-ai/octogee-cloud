@@ -224,7 +224,7 @@ class Worker(unittest.TestCase):
                 worker.validate(vm, self.identity, bundle)
 
     def volume(self):
-        path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="worker volume ")))
         return path, self.simulate_volume(path)
 
     def initialize(self, path):
@@ -278,7 +278,8 @@ class Worker(unittest.TestCase):
             return os.stat_result(fields)
 
         self.enterContext(mock.patch.object(os, "fchown", assign))
-        record = f"50 25 {os.major(dev)}:{os.minor(dev)} / {path} rw,nodev,nosuid,noexec - ext4 /dev/disk rw"
+        mountpoint = str(path).replace("\\", r"\134").replace(" ", r"\040").replace("\t", r"\011").replace("\n", r"\012")
+        record = f"50 25 {os.major(dev)}:{os.minor(dev)} / {mountpoint} rw,nodev,nosuid,noexec - ext4 /dev/disk rw"
         self.enterContext(mock.patch.object(os, "stat", stat))
         self.enterContext(mock.patch.object(os, "fstat", fstat))
         self.enterContext(mock.patch.object(os, "listxattr", return_value=[], create=True))
@@ -816,7 +817,7 @@ class Worker(unittest.TestCase):
         path, _ = self.volume()
         root = worker.MOUNTINFO.read_text.return_value.replace("rw,nodev", "ro,nodev")
         device = root.split()[2]
-        data = f"51 50 {device} /data {path}/data rw,nodev,nosuid,noexec - ext4 /dev/disk rw"
+        data = f"51 50 {device} /data {root.split()[4]}/data rw,nodev,nosuid,noexec - ext4 /dev/disk rw"
         with worker.directory(path, traverse=True) as fd:
             for anchor, child, valid in (
                 (root, data, True),
