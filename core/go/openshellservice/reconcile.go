@@ -205,7 +205,6 @@ func (s *Service) releaseWrite(id, token string) error {
 	return s.completeWrite(token, completedWrite{id: id})
 }
 func (s *Service) completeWrite(token string, write completedWrite) error {
-	s.releases.Store(token, write)
 	ctx, cancel := context.WithTimeout(context.Background(), queueTimeout)
 	defer cancel()
 	return s.finishRelease(ctx, write, token)
@@ -214,7 +213,11 @@ func (s *Service) finishRelease(ctx context.Context, write completedWrite, token
 	err := s.withGuardLock(ctx, token, func(tx pgx.Tx) error {
 		return releaseToken(ctx, tx, write, token)
 	})
-	if err == nil {
+	// Only failed releases are eligible for retry. Publishing earlier
+	// lets a sweep consume a second connection waiting on our own lock.
+	if err != nil {
+		s.releases.Store(token, write)
+	} else {
 		s.releases.Delete(token)
 	}
 	return err
@@ -263,7 +266,10 @@ func (s *Service) retryReleases(ctx context.Context) {
 		case slots <- struct{}{}:
 			wg.Go(func() {
 				defer func() { <-slots }()
-				_ = s.finishRelease(ctx, value.(completedWrite), key.(string))
+				// Concurrent drains must also skip already claimed tokens.
+				if value != nil && s.releases.CompareAndSwap(key, value, nil) {
+					_ = s.finishRelease(ctx, value.(completedWrite), key.(string))
+				}
 			})
 			return ctx.Err() == nil
 		}

@@ -1037,6 +1037,39 @@ type watchedDeadline struct {
 func (w *watchedDeadline) SetReadDeadline(d time.Time) error  { w.read = d; return nil }
 func (w *watchedDeadline) SetWriteDeadline(d time.Time) error { w.write = d; return nil }
 
+func TestVerifyRejectsNull(t *testing.T) {
+	b := new(backend)
+	h, err := service.NewHandler(b, []service.Principal{principal("verifier")})
+	requireOK(t, err)
+	if w := post(h, "verifier", "verify", "null"); w.Code != 400 || len(b.calls) != 0 {
+		t.Fatalf("status %d, dispatches %v", w.Code, b.calls)
+	}
+}
+
+// A deadline-aware middleware may leave final flushing to net/http.
+type bufferedWriter struct {
+	http.ResponseWriter
+	deadline time.Time
+}
+
+func (*bufferedWriter) SetReadDeadline(time.Time) error      { return nil }
+func (w *bufferedWriter) SetWriteDeadline(d time.Time) error { w.deadline = d; return nil }
+
+func TestBufferedVerificationResponse(t *testing.T) {
+	b := new(backend)
+	h, err := service.NewHandler(b, []service.Principal{principal("verifier")})
+	requireOK(t, err)
+	rec := httptest.NewRecorder()
+	w := &bufferedWriter{ResponseWriter: rec}
+	req := httptest.NewRequest("POST", "https://pool.test/v1/verify", strings.NewReader(`{"id":"proof"}`))
+	req.TLS = clientState("verifier")
+	req.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(w, req)
+	if !slices.Equal(b.calls, []string{"verify:proof"}) || !w.deadline.After(time.Now()) || rec.Code != 200 || !json.Valid(rec.Body.Bytes()) {
+		t.Fatalf("dispatches %v, response %d, deadline %v", b.calls, rec.Code, w.deadline)
+	}
+}
+
 func TestPerRequestDeadlines(t *testing.T) {
 	b := &busyInspector{busyProvider{started: make(chan struct{}, 1), done: make(chan struct{})}}
 	h, err := service.NewHandler(b, []service.Principal{principal("controller")})

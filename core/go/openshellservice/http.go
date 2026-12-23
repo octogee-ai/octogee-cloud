@@ -389,12 +389,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			dispatch = func() (any, error) { return nil, h.api.Reconcile(ctx, req.PlacementID) }
 		}
 	case "/v1/verify":
-		var receipt pool.Receipt
-		if !decode(&receipt) {
+		var receipt *pool.Receipt
+		if !decode(&receipt) || receipt == nil {
 			rejectBody()
 			return
 		}
-		dispatch = func() (any, error) { return h.api.Verify(ctx, receipt) }
+		dispatch = func() (any, error) { return h.api.Verify(ctx, *receipt) }
 	case "/v1/collect":
 		// Stream and cap entries before appending. A small request containing
 		// thousands of empty objects must never allocate an unbounded event slice.
@@ -527,7 +527,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if _, err := w.Write(append(response, '\n')); err == nil {
 			// Even small JSON responses can block on HTTP/2 flow control.
 			// Keep the cancellation hook and writer slot until flushed.
-			if err := controller.Flush(); err != nil {
+			// Buffered middleware without Flush still needs the original
+			// deadline for net/http to finish writing the response.
+			if err := controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
 				_ = controller.SetWriteDeadline(time.Now())
 			}
 		}

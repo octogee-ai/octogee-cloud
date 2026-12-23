@@ -15,6 +15,18 @@ import (
 
 func TestBoundedFinalCleanup(t *testing.T) {
 	if mode := os.Getenv("OPENSHELL_TEST_STUCK_CLEANUP"); mode != "" {
+		if mode == "fatal" {
+			// Exercise the final log after the forced drain and deferred
+			// pool cleanup. The empty pool opens no connections.
+			opts, err := databaseConfig("postgresql:///test?host=/unused&sslmode=disable")
+			requireOK(t, err)
+			db, err := pgxpool.NewWithConfig(t.Context(), opts)
+			requireOK(t, err)
+			fatal(forcedShutdown(t, true, func(s *http.Server) func() {
+				return guardPoolClose(s, db, 25*time.Second)
+			}))
+			os.Exit(3)
+		}
 		if mode == "database" {
 			db, err := pgxpool.New(t.Context(), os.Getenv("OCTOGEE_TEST_POSTGRES_DSN"))
 			requireOK(t, err)
@@ -37,7 +49,7 @@ func TestBoundedFinalCleanup(t *testing.T) {
 		awaitCleanup(&handlers, stopped)
 		os.Exit(3)
 	}
-	for _, mode := range []string{"handler", "queue", "database"} {
+	for _, mode := range []string{"handler", "queue", "database", "fatal"} {
 		t.Run(mode, func(t *testing.T) {
 			if mode == "database" && os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
 				t.Skip("requires isolated PostgreSQL")

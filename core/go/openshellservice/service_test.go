@@ -573,6 +573,54 @@ func TestReservedRealmConflictDoesNotObserveExpiry(t *testing.T) {
 	requireOK(t, s.Reconcile(ctx, "p1"))
 }
 
+// Hold the guard outside the controller's connection budget.
+func blockRelease(t *testing.T, s *Service, id string) (string, pgx.Tx) {
+	t.Helper()
+	ctx := t.Context()
+	token, _, err := s.guardWrite(ctx, id)
+	if err != nil || token == "" {
+		t.Fatal("guard", id, err)
+	}
+	conn, err := pgx.ConnectConfig(ctx, s.db.Config().ConnConfig.Copy())
+	requireOK(t, err)
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	tx, err := conn.Begin(ctx)
+	requireOK(t, err)
+	_, err = tx.Exec(ctx, "SELECT FROM openshell_test.provider_writes WHERE placement=$1 FOR UPDATE", id)
+	requireOK(t, err)
+	return token, tx
+}
+
+func TestRenewDuringBlockedInitialReleases(t *testing.T) {
+	s := queued(t, 2, 0)
+	ctx := t.Context()
+	cfg := s.db.Config()
+	cfg.MaxConns = 4
+	db, err := pgxpool.NewWithConfig(ctx, cfg)
+	requireOK(t, err)
+	defer db.Close()
+	s.db = db
+	s.routes["node"] = route{"realm", &heldCleanup{}}
+	lease := confirmedLease(t, s)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for _, id := range []string{"p0", "p1"} {
+		token, tx := blockRelease(t, s, id)
+		defer tx.Rollback(ctx)
+		wg.Go(func() {
+			if err := s.releaseWrite(id, token); err != nil {
+				t.Error(err)
+			}
+		})
+		waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
+	}
+	// The sweep and renewal must finish before either deletion resumes.
+	budget, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	s.retryReleases(budget)
+	s.mustCommand(t, budget, lease)
+}
+
 func TestSlowReleaseRetryDoesNotBlockUnrelatedCleanup(t *testing.T) {
 	s := queued(t, 2, 1)
 	ctx := t.Context()
@@ -582,24 +630,26 @@ func TestSlowReleaseRetryDoesNotBlockUnrelatedCleanup(t *testing.T) {
  BEGIN PERFORM pg_sleep(0.4); RETURN OLD; END $$;
  CREATE TRIGGER delay_release BEFORE DELETE ON openshell_test.provider_writes FOR EACH ROW
  WHEN (OLD.creating) EXECUTE FUNCTION openshell_test.delay_release()`)
-	for _, id := range []string{"p0", "p2"} {
-		token, _, err := s.guardWrite(ctx, id)
-		if err != nil || token == "" {
-			t.Fatal("guard", id, err)
-		}
-		s.releases.Store(token, completedWrite{id: id})
-	}
-	tx, err := s.db.Begin(ctx)
-	requireOK(t, err)
 	stop, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
-	defer func() { cancel(); _ = tx.Rollback(ctx); wg.Wait() }()
-	_, err = tx.Exec(ctx, "SELECT FROM openshell_test.provider_writes WHERE placement='p0' FOR UPDATE")
-	requireOK(t, err)
+	defer wg.Wait()
+	defer cancel()
+	var locks []pgx.Tx
+	for _, id := range []string{"p0", "p2"} {
+		token, tx := blockRelease(t, s, id)
+		defer tx.Rollback(ctx)
+		locks = append(locks, tx)
+		s.releases.Store(token, completedWrite{id: id})
+	}
 	wg.Go(func() { s.retryReleases(stop) })
-	waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
+	// Neither release can complete until both are waiting, independently
+	// of sync.Map iteration order.
+	for _, tx := range locks {
+		waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
+	}
+	requireOK(t, locks[1].Commit(ctx))
 	waitQueueState(t, s, "SELECT NOT EXISTS(SELECT FROM openshell_test.provider_writes WHERE placement='p2')")
-	requireOK(t, tx.Commit(ctx))
+	requireOK(t, locks[0].Commit(ctx))
 	wg.Wait()
 }
 

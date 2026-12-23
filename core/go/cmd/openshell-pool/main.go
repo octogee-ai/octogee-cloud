@@ -220,9 +220,10 @@ func serve(ctx context.Context, server *http.Server, listener net.Listener, runQ
 	stopDispatch()
 	closeCtx, stop := context.WithTimeout(context.Background(), grace)
 	defer stop()
-	if shutdownErr := server.Shutdown(closeCtx); shutdownErr != nil {
-		// A TLS close notification can block. Let every handler
-		// observe cancellation before waiting on any transport.
+	// Shutdown closes idle TLS peers synchronously and can block before
+	// checking its deadline. Cancel active work independently at grace.
+	defer context.AfterFunc(closeCtx, cancel)()
+	if shutdownErr := server.Shutdown(closeCtx); shutdownErr != nil || closeCtx.Err() != nil {
 		cancel()
 		_ = server.Close()
 		err = errors.New("TEST shutdown exceeded grace period")
@@ -258,6 +259,13 @@ func forceExitAfter(limit time.Duration) func() {
 	return func() { timer.Stop() }
 }
 
+func fatal(err error) {
+	// Pool cleanup disarms its watchdog before run returns. A blocked
+	// stderr must not leave PID 1 alive while reporting the final error.
+	forceExitAfter(time.Second)
+	log.Fatal(err)
+}
+
 func main() {
 	if len(os.Args) != 2 {
 		fmt.Fprintln(os.Stderr, "usage: openshell-pool <config.json>")
@@ -269,6 +277,6 @@ func main() {
 	// or provider ignores cancellation beyond the shutdown grace.
 	context.AfterFunc(ctx, cancel)
 	if err := run(ctx, os.Args[1]); err != nil {
-		log.Fatal(err)
+		fatal(err)
 	}
 }

@@ -135,8 +135,8 @@ func (p evidence) confirmed() bool {
 
 // pairBoot processes one source in journal order. Apply the owner filter
 // after detecting collisions so a retried sequence with a different tenant
-// cannot silently become a valid event. Quarantine contradictory clock
-// anchors across all owners without suppressing other boots.
+// cannot silently become a valid event. Sequence collisions and inconsistent
+// clocks quarantine the entire boot across all owners.
 func pairBoot(boot []*Event, q Query) (map[attempt]evidence, bool, error) {
 	if !slices.ContainsFunc(boot, func(e *Event) bool { return e.TenantID == q.TenantID && e.BuilderID == q.BuilderID }) {
 		return nil, false, nil
@@ -152,7 +152,7 @@ func pairBoot(boot []*Event, q Query) (map[attempt]evidence, bool, error) {
 		collision := false
 		for end < len(boot) && boot[end].Sequence == boot[0].Sequence {
 			if *boot[end] != *boot[0] {
-				collision = true
+				collision, conflict = true, true
 			}
 			end++
 		}
@@ -180,7 +180,7 @@ func pairBoot(boot []*Event, q Query) (map[attempt]evidence, bool, error) {
 			if transition == "stop" {
 				endpoint = &p.stop
 			}
-			if collision || *endpoint != nil {
+			if *endpoint != nil {
 				p.ambiguous = true
 			}
 			*endpoint = e
@@ -197,12 +197,12 @@ type projection struct {
 	active []interval
 }
 
-func (r *projection) collect(k attempt, p evidence, clockConflict, gap bool, pending Quarantine) {
-	if clockConflict || !p.confirmed() {
+func (r *projection) collect(k attempt, p evidence, sourceConflict, gap bool, pending Quarantine) {
+	if sourceConflict || !p.confirmed() {
 		// An unmatched start can affect every subsequent window. The
 		// converse holds for an unmatched stop. Contradictory clocks and
 		// conflicting observations cannot establish a time bound.
-		if clockConflict || p.ambiguous || (p.start != nil && p.stop != nil) ||
+		if sourceConflict || p.ambiguous || (p.start != nil && p.stop != nil) ||
 			(p.start != nil && p.start.UnixMS < r.ToMS) || (p.stop != nil && p.stop.UnixMS > r.FromMS) {
 			r.Pending++
 		}
@@ -279,14 +279,14 @@ func ProjectWithQuarantine(events []Event, q Query, pending Quarantine) (Report,
 		for end < len(rows) && rows[0].WorkerID == rows[end].WorkerID && rows[0].BootID == rows[end].BootID {
 			end++
 		}
-		pairs, clockConflict, err := pairBoot(rows[:end], q)
+		pairs, sourceConflict, err := pairBoot(rows[:end], q)
 		if err != nil {
 			return Report{}, err
 		}
 		source := Source{rows[0].WorkerID, rows[0].BootID}
 		blocked, gap := pending.Sources[source], pending.Gaps[source]
 		for k, p := range pairs {
-			r.collect(k, p, clockConflict || blocked, gap, pending)
+			r.collect(k, p, sourceConflict || blocked, gap, pending)
 		}
 		rows = rows[end:]
 	}

@@ -268,7 +268,8 @@ func TestConflictingSourceAcrossTenants(t *testing.T) {
 	forged := rows[1]
 	forged.TenantID = "second"
 	rows = append(rows, forged)
-	if r := report(t, rows, window); r.Pending != 1 || r.BuilderMS != 0 {
+	rows = append(rows, pair(3, 1500, 1900, "later")...)
+	if r := report(t, rows, window); r.Pending != 2 || r.BuilderMS != 0 {
 		t.Fatalf("source key collision: %+v", r)
 	}
 }
@@ -325,15 +326,21 @@ func TestCollisionsPreserveSharedClockDispute(t *testing.T) {
 	}
 }
 
-func TestConflictingTimestampDoesNotInvalidateUnrelatedPair(t *testing.T) {
-	rows := slices.Concat(pair(1, 0, 50, "bad"), pair(3, 100, 150, "good"))
+func TestSequenceCollisionQuarantinesOnlyDisputedBoot(t *testing.T) {
+	healthy := pair(1, 200, 280, "healthy")
+	for i := range healthy {
+		healthy[i].BootID = "restarted"
+	}
+	rows := slices.Concat(pair(1, 0, 50, "bad"), pair(3, 100, 150, "later"), healthy, healthy)
 	conflicting := rows[1]
 	conflicting.UnixMS += 5
 	conflicting.MonotonicMS += 5
 	rows = append(rows, conflicting)
 	a := report(t, rows, window)
 	slices.Reverse(rows)
-	if b := report(t, rows, window); a.Pending != 1 || a.BuilderMS != 50 || !reflect.DeepEqual(a, b) {
+	want := []usage.Session{{SessionID: "healthy", ActiveMS: 80}}
+	if b := report(t, rows, window); a.Pending != 2 || a.BuilderMS != 80 || a.SessionMS != 80 ||
+		!slices.Equal(a.Sessions, want) || !reflect.DeepEqual(a, b) {
 		t.Fatalf("collision order: %+v %+v", a, b)
 	}
 }

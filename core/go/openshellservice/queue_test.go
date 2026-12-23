@@ -291,8 +291,9 @@ func TestQueueRefillAndShutdown(t *testing.T) {
 }
 
 type heldCleanup struct {
-	started chan string
-	resume  chan struct{}
+	unexpected *testing.T
+	started    chan string
+	resume     chan struct{}
 }
 
 func (b *heldCleanup) Ensure(context.Context, worker.Target) (string, error) {
@@ -300,7 +301,18 @@ func (b *heldCleanup) Ensure(context.Context, worker.Target) (string, error) {
 }
 func (b *heldCleanup) Check(context.Context, worker.Target) error { return nil }
 func (b *heldCleanup) Remove(ctx context.Context, t worker.Target) error {
-	b.started <- t.PlacementID
+	if b.started == nil {
+		err := fmt.Errorf("unexpected removal of %s", t.PlacementID)
+		if b.unexpected != nil {
+			b.unexpected.Error(err)
+		}
+		return err
+	}
+	select {
+	case b.started <- t.PlacementID:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	select {
 	case <-b.resume:
 		return nil
@@ -761,7 +773,7 @@ func TestQueueRetriesCleanupAfterCreateLockConflict(t *testing.T) {
 	created := make(chan struct{})
 	resume := make(chan struct{})
 	finish := sync.OnceFunc(func() { close(resume) })
-	first.routes["node"] = route{"realm", delayedConfirmation{backend: &heldCleanup{}, onCreated: func(ctx context.Context) error {
+	first.routes["node"] = route{"realm", delayedConfirmation{backend: &heldCleanup{unexpected: t}, onCreated: func(ctx context.Context) error {
 		close(created)
 		select {
 		case <-resume:
