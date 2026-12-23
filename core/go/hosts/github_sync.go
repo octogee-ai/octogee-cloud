@@ -200,6 +200,9 @@ func (g checkpointGit) describe(ctx context.Context, head, upstream string, conf
 	}
 	names, seen, answerable := []string{}, map[string]bool{}, true
 	for _, c := range conflicts {
+		if c.stages[2] == "" && c.stages[3] == "" {
+			continue // The old name of a file that each side renamed.
+		}
 		path, known := c.path, false
 		for _, stage := range []int{2, 3} {
 			own, has := files[stage][path]
@@ -220,6 +223,36 @@ func (g checkpointGit) describe(ctx context.Context, head, upstream string, conf
 		}
 	}
 	return names, answerable, nil
+}
+
+// renamedOnto tells whether one side renamed a file to a name that the other
+// side gave to another file. A choice for that name would drop one of the two.
+func (g checkpointGit) renamedOnto(ctx context.Context, head, upstream string, conflicts []mergeConflict) (bool, error) {
+	added := map[string]bool{}
+	for _, c := range conflicts {
+		if c.stages[1] == "" && c.stages[2] != "" && c.stages[3] != "" {
+			added[c.path] = true
+		}
+	}
+	if len(added) == 0 {
+		return false, nil
+	}
+	base, err := g.run(ctx, "", "", "merge-base", head, upstream)
+	if err != nil {
+		return false, err
+	}
+	for _, side := range []string{head, upstream} {
+		names, err := g.run(ctx, "", "", "diff-tree", "-r", "-M", "-l7000", "--diff-filter=R", "--name-only", "-z", base, side)
+		if err != nil {
+			return false, err
+		}
+		for _, name := range strings.Split(names, "\x00") {
+			if added[name] {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // combine returns the commit the private branch should move to. It returns
@@ -249,7 +282,11 @@ func (g checkpointGit) combine(ctx context.Context, in GithubCheckpointSync, hea
 		if err != nil {
 			return "", nil, err
 		}
-		if !answerable || !settles {
+		renamed, err := g.renamedOnto(ctx, head, in.Upstream, unmerged)
+		if err != nil {
+			return "", nil, err
+		}
+		if !answerable || !settles || renamed {
 			return "", conflicts, ErrUnresolvable
 		}
 		stage, kept := 2, "the project's"

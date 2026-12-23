@@ -209,6 +209,48 @@ func TestSyncDoesNotOfferASideWhenNeitherHoldsAllItsWork(t *testing.T) {
 	}
 }
 
+// GitHub renamed a file to a name the project gave to another one. Keeping the
+// project's version of that name would drop the renamed file altogether.
+func TestSyncAsksForAManualMergeWhenARenameMeetsAnotherFile(t *testing.T) {
+	for name, edited := range map[string]string{"not edited": syncLines, "edited alike": syncLines + "same edit\n"} {
+		for _, renamedIn := range []string{"main", "project"} {
+			t.Run(name+", renamed in "+renamedIn, func(t *testing.T) {
+				f := newSyncFixture(t)
+				f.work("branch", "project", f.commit("main", map[string]string{"old.md": syncLines}))
+				renamed := map[string]string{"old.md": "", "new.md": edited}
+				added := map[string]string{"old.md": edited, "new.md": "another file\n"}
+				if renamedIn == "project" {
+					renamed, added = added, renamed
+				}
+				upstream, project := f.commit("main", renamed), f.commit("project", added)
+				for _, prefer := range []string{"", PreferProject, PreferGithub} {
+					if target, conflicts, err := f.combine(project, upstream, prefer); !errors.Is(err, ErrUnresolvable) || target != "" || !slices.Equal(conflicts, []string{"new.md"}) {
+						t.Errorf("%q: the owner must be told to merge by hand: %q %v %v", prefer, target, conflicts, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestSyncOffersASideWhenBothRenamedAFile(t *testing.T) {
+	f := newSyncFixture(t)
+	f.work("branch", "project", f.commit("main", map[string]string{"old.md": syncLines}))
+	upstream := f.commit("main", map[string]string{"old.md": "", "github.md": syncLines})
+	project := f.commit("project", map[string]string{"old.md": "", "project.md": syncLines})
+	_, conflicts, err := f.combine(project, upstream, "")
+	slices.Sort(conflicts)
+	if err != nil || !slices.Equal(conflicts, []string{"github.md", "project.md"}) {
+		t.Fatalf("conflicts: %v %v", conflicts, err)
+	}
+	for prefer, want := range map[string]string{PreferProject: "project.md", PreferGithub: "github.md"} {
+		target, _, err := f.combine(project, upstream, prefer)
+		if err != nil || f.work("ls-tree", "--name-only", target) != want {
+			t.Errorf("%s: %q %v", prefer, target, err)
+		}
+	}
+}
+
 func TestSyncIsNotMisledByACopyOfTheMixedVersion(t *testing.T) {
 	f := newSyncFixture(t)
 	edited := syncLines + "nine\n"
