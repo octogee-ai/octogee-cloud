@@ -34,6 +34,7 @@ const (
 	githubPublishRequiredMsg = "GitHub project changes must be published through a pull request"
 	joinConflictMsg          = "the project has newer commits that change the same files; run git merge %s, resolve the conflicts, git add only those files, run git commit and save again"
 	mergeByHandMsg           = "the project has newer commits and this checkout has its own; run git merge %s; if it stops at conflicts, resolve them, git add only those files and run git commit; then save again"
+	mergeBlockedMsg          = "merging newer commits would replace files here that are not in Git; move them out of this checkout, keep them out until the merge is done, and save again"
 	joinBlockedMsg           = "joining newer commits would replace files here that are not in Git; move them out of this checkout, save, and move back what you still need"
 	joinFailedMsg            = "newer commits could not be joined with this checkout; save again, and if that does not help run git merge %s and save again"
 	runtimeMarkerMsg         = "newer commits change runtime files of this workspace, which a save cannot join"
@@ -1166,13 +1167,13 @@ func holdsFile(dir, name string) bool {
 	return true
 }
 
-func joinBlocked(names []string) string {
+func joinBlocked(message string, names []string) string {
 	const shown = 5
 	list := strings.Join(names[:min(shown, len(names))], ", ")
 	if len(names) > shown {
 		list += fmt.Sprintf(" and %d more", len(names)-shown)
 	}
-	return joinBlockedMsg + ": " + list
+	return message + ": " + list
 }
 
 // joinPushedCommits rebases onto newer commits of the hosted branch. It returns
@@ -1208,7 +1209,7 @@ func joinPushedCommits(ctx context.Context, runner GitRunner, dir, branch string
 	if names, gerr := filesInTheWay(ctx, runner, dir, action, remote); gerr != nil {
 		return describeGitError(gerr)
 	} else if len(names) > 0 {
-		return joinBlocked(names)
+		return joinBlocked(joinBlockedMsg, names)
 	}
 	args := []string{"-c", "user.name=" + author.Name, "-c", "user.email=" + author.Email, action}
 	if action == "merge" {
@@ -1341,7 +1342,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 			if _, merr := runner(ctx, dir, []string{"merge", "--ff-only", "--no-overwrite-ignore", remoteRef}, "", DefaultGitCommitTimeout); merr != nil {
 				reason := describeGitError(merr)
 				if names, e := filesInTheWay(ctx, runner, dir, "merge", remoteRef); e == nil && len(names) > 0 {
-					reason = joinBlocked(names)
+					reason = joinBlocked(joinBlockedMsg, names)
 				}
 				return CommitAndPushResult{
 					Committed:       committed,
@@ -1356,6 +1357,22 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 		remote := "refs/remotes/origin/" + branch
 		_, _ = runner(ctx, dir, []string{"fetch", "--no-tags", "--no-recurse-submodules", endOfOptions, "origin", "+refs/heads/" + branch + ":" + remote}, "", DefaultGitPushTimeout)
 		joinFailure = joinPushedCommits(ctx, runner, dir, branch, opts.Author, opts.Repository.Kind)
+		if joinFailure != "" {
+			// A join that could not be aborted leaves only a part of the local
+			// commits checked out.
+			if gerr := refuseUnsettledCheckout(ctx, runner, dir); gerr != nil {
+				reason := describeGitError(gerr)
+				if gerr.Code == ErrUnfinishedMerge {
+					reason = gerr.Message
+				}
+				return CommitAndPushResult{
+					Committed:       committed,
+					Pushed:          false,
+					NothingToCommit: !committed,
+					PushError:       reason,
+				}, nil
+			}
+		}
 	}
 
 	if opts.AssertCurrent != nil {
@@ -1376,6 +1393,11 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 		reason := describeGitError(pushErr)
 		if joinFailure != "" && rejectedAsBehind(pushErr) {
 			reason = joinFailure
+			if checkpointBranchFromDir(dir) != "" {
+				if names, e := filesInTheWay(ctx, runner, dir, "merge", "refs/remotes/origin/"+branch); e == nil && len(names) > 0 {
+					reason = joinBlocked(mergeBlockedMsg, names)
+				}
+			}
 		}
 		return CommitAndPushResult{
 			Committed:       committed,
