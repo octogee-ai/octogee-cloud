@@ -774,6 +774,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 
 	// Retire the preceding source receipt before simulating the new assignment.
 	from.Log = func(string) {}
+	from.Lifecycle.GatewayClass = "shared"
 	from.Lifecycle.CustomersDir = filepath.Join(src, "customers")
 	check(WriteMountedMarker(from.Lifecycle.CustomersDir, scope.slug))
 	check(from.drainUserChat(ctx, scope.slug, scope.migration))

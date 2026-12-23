@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +20,7 @@ type chatHold struct {
 	drained    atomic.Bool
 	migration  string
 	connection int64
+	tried      int64
 	checkedAt  time.Time
 	retryAt    time.Time
 	backoff    time.Duration
@@ -65,8 +65,12 @@ func (h *chatHold) settled(err error) {
 	h.backoff = min(max(2*h.backoff, drainedChatInterval), drainedChatRecheck)
 }
 
+func (h *chatHold) heldByOther(migration string) bool {
+	return h.drained.Load() && h.migration != migration
+}
+
 func (h *chatHold) resumed(migration string) {
-	if h.migration == migration {
+	if !h.heldByOther(migration) {
 		h.drained.Store(false)
 	}
 }
@@ -98,9 +102,13 @@ func (m *MigrationHTTPState) runDrainedChat(ctx context.Context) {
 
 func (m *MigrationHTTPState) checkDrainedChat(ctx context.Context, limit time.Duration) error {
 	m.chatMu.Lock()
-	holds := maps.Clone(m.chatHolds)
+	holds := map[string]*chatHold{}
+	for slug, h := range m.chatHolds {
+		if h.drained.Load() {
+			holds[slug] = h
+		}
+	}
 	m.chatMu.Unlock()
-	maps.DeleteFunc(holds, func(_ string, h *chatHold) bool { return !h.drained.Load() })
 	if len(holds) == 0 {
 		return nil
 	}
@@ -118,9 +126,10 @@ func (m *MigrationHTTPState) checkDrainedChat(ctx context.Context, limit time.Du
 				return
 			}
 			defer h.unlock()
-			if time.Now().Before(h.retryAt) {
+			if connection == h.tried && time.Now().Before(h.retryAt) {
 				return
 			}
+			h.tried = connection
 			err := m.settleDrainedChat(ctx, slug, h, connection, len(runningAccounts(status, slug)))
 			h.settled(err)
 			if err != nil {
@@ -198,6 +207,8 @@ func (m *MigrationHTTPState) drainUserChat(ctx context.Context, slug, migration 
 		return errors.Join(errUnconfirmed, err)
 	}
 	defer h.unlock()
-	h.drain(migration)
+	if m.Lifecycle.GatewayClass == "shared" {
+		h.drain(migration)
+	}
 	return m.setUserChannels(ctx, slug, false, nil)
 }

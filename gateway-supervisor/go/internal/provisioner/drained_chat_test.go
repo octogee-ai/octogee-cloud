@@ -298,13 +298,30 @@ func TestDrainedUsersChatComesBack(t *testing.T) {
 			s.wantOn(tc.on...)
 		})
 	}
-	t.Run("a resume after the final copy that gives up while accounts connect leaves them on", func(t *testing.T) {
+	for name, receipt := range map[string]string{
+		"an unreadable receipt":      `{`,
+		"a receipt it cannot act on": `{"sourceWorkspaceIdentities":{"migrationId":"mig-a","uid":"u-chris","gatewayId":"gw-a","podUid":"pod","epoch":1}}`,
+	} {
+		for _, candidate := range []*finalTransferCandidate{nil, {}} {
+			t.Run(fmt.Sprintf("a resume refused for %s keeps the drain, final copies enabled %v", name, candidate != nil), func(t *testing.T) {
+				s := newChatSource(t)
+				s.drain("mig-a", "chris")
+				s.state.finalCandidate = candidate
+				s.write(".octogee-migration-activation/chris/activation.json", receipt)
+				s.request("resume", "mig-a", "chris", http.StatusConflict)
+				s.restartOpenClaw()
+				s.check()
+				s.wantOn("dana-coach")
+			})
+		}
+	}
+	t.Run("a gateway without the check does not hold a user back", func(t *testing.T) {
 		s := newChatSource(t)
+		old := s.state.Lifecycle
+		s.state.Lifecycle = NewLifecycleService("gw-a", "isolated", s.dir, true, "chris", old.Broker, s.rpc, old.Runtime, s.state.LookupEnv, func(string) {})
 		s.drain("mig-a", "chris")
-		s.write(".octogee-migration-activation/chris/activation.json", `{"sourceWorkspaceIdentities":{"migrationId":"mig-a","uid":"u-chris","gatewayId":"gw-a","podUid":"pod","epoch":1}}`)
-		s.request("resume", "mig-a", "chris", http.StatusConflict)
-		s.restartOpenClaw()
-		s.check()
+		s.wantOn("dana-coach")
+		s.request("resume", "mig-b", "chris", http.StatusOK)
 		s.wantOn(chatAccounts...)
 	})
 	t.Run("a cancelled move keeps chat on when the provisioner restarts", func(t *testing.T) {
@@ -331,6 +348,7 @@ func TestDrainedUsersChatComesBack(t *testing.T) {
 		s.request("resume", "mig-a", "chris", http.StatusOK)
 		s.drain("mig-b", "chris")
 		s.request("resume", "mig-a", "chris", http.StatusOK)
+		s.wantOn("dana-coach")
 		s.check()
 		s.wantOn("dana-coach")
 		s.request("resume", "mig-b", "chris", http.StatusOK)
@@ -341,6 +359,7 @@ func TestDrainedUsersChatComesBack(t *testing.T) {
 		s := newChatSource(t)
 		s.drain("mig-b", "chris")
 		s.request("resume", "mig-a", "chris", http.StatusOK)
+		s.wantOn("dana-coach")
 		s.check()
 		s.wantOn("dana-coach")
 		s.assignment.Store("serving")
@@ -413,6 +432,18 @@ func TestDrainedUsersDoNotHoldUpOthers(t *testing.T) {
 		if stops > 25 {
 			t.Fatalf("%d stops in 50 rounds", stops)
 		}
+	})
+	t.Run("a restart during the pause after errors is still undone", func(t *testing.T) {
+		s := newChatSource(t)
+		s.drain("mig-a", "chris")
+		s.restartOpenClaw()
+		s.rpc.chat.stuck = "chris-coach"
+		for range 10 {
+			s.check()
+		}
+		s.restartOpenClaw()
+		s.check()
+		s.wantOn("chris-coach", "dana-coach")
 	})
 	t.Run("the pause after errors grows to 30 seconds and ends with a success", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
