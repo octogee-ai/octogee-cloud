@@ -5,12 +5,18 @@ export const DEFAULT_CONTROL_URL = "http://127.0.0.1:3001";
 export const COMMIT_PATH = "/internal/workspace/commit";
 export const DEFAULT_COMMIT_TIMEOUT_MS = 20_000;
 
+export interface DeletedPath {
+  path: string;
+  files: number;
+}
+
 export interface CommitResult {
   committed: boolean;
   pushed: boolean;
   nothingToCommit: boolean;
   commit: string;
   divertedBlobs: number;
+  deleted?: DeletedPath[];
 }
 
 const FULL_COMMIT_HASH = /^[0-9a-f]{40}$/u;
@@ -34,8 +40,15 @@ export interface CommitClientOptions {
   timeoutMs?: number;
 }
 
+export interface CommitRequest {
+  message?: string;
+  project?: string;
+  completeOnboarding?: boolean;
+  deletePaths?: string[];
+}
+
 export interface CommitClient {
-  commit(agentId: string, slug: string, message?: string, project?: string, completeOnboarding?: boolean): Promise<CommitResult>;
+  commit(agentId: string, slug: string, request?: CommitRequest): Promise<CommitResult>;
 }
 
 const CONTROL_ERROR = "control-error" as const;
@@ -82,12 +95,8 @@ export function createCommitClient(opts: CommitClientOptions = {}): CommitClient
   const base = (opts.controlUrl ?? DEFAULT_CONTROL_URL).replace(/\/$/, "");
   const doFetch: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
 
-  async function commit(agentId: string, slug: string, message?: string, project?: string, completeOnboarding?: boolean): Promise<CommitResult> {
-    const body: Record<string, unknown> = { agentId, slug };
-    if (message && message.trim()) body.message = message.trim();
-    if (project) body.project = project;
-    if (completeOnboarding) body.completeOnboarding = true;
-    const serializedBody = JSON.stringify(body);
+  async function commit(agentId: string, slug: string, request: CommitRequest = {}): Promise<CommitResult> {
+    const serializedBody = JSON.stringify(commitBody(agentId, slug, request));
     const proofHeaders = await agentProofHeaders(agentId, serializedBody, opts);
 
     let resp: Awaited<ReturnType<FetchLike>>;
@@ -118,14 +127,34 @@ export function createCommitClient(opts: CommitClientOptions = {}): CommitClient
       );
     }
 
-    const result = pushedCommitResult(parsed);
-    if (completeOnboarding && boolField(parsed, "onboardingComplete") !== true) {
-      throw new WorkspaceToolError("bad-response", "Checkpoint pushed, but onboarding completion was not confirmed");
-    }
-    return result;
+    return confirmedResult(parsed, request);
   }
 
   return { commit };
+}
+
+function commitBody(agentId: string, slug: string, request: CommitRequest): Record<string, unknown> {
+  const body: Record<string, unknown> = { agentId, slug };
+  const message = request.message?.trim();
+  if (message) body.message = message;
+  if (request.project) body.project = request.project;
+  if (request.completeOnboarding) body.completeOnboarding = true;
+  if (request.deletePaths !== undefined && !(Array.isArray(request.deletePaths) && request.deletePaths.length === 0)) body.deletePaths = request.deletePaths;
+  return body;
+}
+
+function confirmedResult(parsed: unknown, request: CommitRequest): CommitResult {
+  const result = pushedCommitResult(parsed);
+  if (request.deletePaths?.length) {
+    const deleted = deletedPathsField(parsed);
+    const confirmed = new Set(deleted?.map((entry) => entry.path));
+    if (!deleted || !request.deletePaths.every((path) => confirmed.has(path.replace(/\/$/u, "")))) throw new WorkspaceToolError("bad-response", "Other changes were saved, but the delete was not confirmed");
+    result.deleted = deleted;
+  }
+  if (request.completeOnboarding && boolField(parsed, "onboardingComplete") !== true) {
+    throw new WorkspaceToolError("bad-response", "Checkpoint pushed, but onboarding completion was not confirmed");
+  }
+  return result;
 }
 
 function pushedCommitResult(parsed: unknown): CommitResult {
@@ -144,6 +173,19 @@ function pushedCommitResult(parsed: unknown): CommitResult {
     throw new WorkspaceToolError("bad-response", "commit endpoint did not name the pushed commit");
   }
   return { committed, pushed, nothingToCommit, commit: pushedCommit, divertedBlobs };
+}
+
+function deletedPathsField(source: unknown): DeletedPath[] | undefined {
+  const value = (source as Record<string, unknown> | null | undefined)?.deleted;
+  if (!Array.isArray(value)) return undefined;
+  const deleted: DeletedPath[] = [];
+  for (const item of value) {
+    const path = strField(item, "path");
+    const files = nonNegativeIntegerField(item, "files");
+    if (path === undefined || files === undefined) return undefined;
+    deleted.push({ path, files });
+  }
+  return deleted;
 }
 
 function strField(source: unknown, key: string): string | undefined {
