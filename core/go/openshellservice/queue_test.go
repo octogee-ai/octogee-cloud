@@ -121,8 +121,10 @@ func TestQueuePartialClaimScanRollsBack(t *testing.T) {
 	// The database can commit both UPDATEs before the client discovers
 	// that the second timestamp cannot be scanned into a time.Time.
 	if _, err := s.db.Exec(ctx, `
+CREATE SEQUENCE openshell_test.scans;
 CREATE FUNCTION openshell_test.break_claim() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+ PERFORM nextval('openshell_test.scans');
  NEW.retry_after := 'infinity';
  RETURN NEW;
 END $$;
@@ -133,6 +135,19 @@ CREATE TRIGGER break_claim BEFORE UPDATE ON openshell_test.placements
 	partial, err := s.due(ctx, 2)
 	if err == nil {
 		t.Fatal("accepted undecodable claim")
+	}
+	stop, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); s.Run(stop) }()
+	waitQueueState(t, s, "SELECT last_value>=2 FROM openshell_test.scans")
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+	<-done
+	var count int
+	requireOK(t, s.db.QueryRow(ctx, "SELECT last_value FROM openshell_test.scans").Scan(&count))
+	if count != 2 {
+		t.Fatal("unbounded retries", count)
 	}
 	s.mustExec(t, ctx, "DROP TRIGGER break_claim ON openshell_test.placements")
 	if claims, err := s.due(ctx, 2); err != nil || len(claims) != 2 {

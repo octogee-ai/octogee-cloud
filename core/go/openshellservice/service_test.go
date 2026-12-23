@@ -504,6 +504,22 @@ func TestGuardCleanupRecoveredWithoutReleasingNewOwner(t *testing.T) {
 	requireOK(t, s.releaseWrite("p0", replacement))
 }
 
+func TestClockRollbackAfterDeferredExpiry(t *testing.T) {
+	s := queued(t, 0, 1)
+	ctx := t.Context()
+	// Simulate the server crossing the expiry at commit only.
+	s.mustExec(t, ctx, `CREATE OR REPLACE FUNCTION openshell_test.check_prior_lease() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN RAISE EXCEPTION 'expired' USING ERRCODE='OS001', DETAIL=OLD.body->>'expiresAt'; END $$`)
+	c := pool.Command{Op: "confirm", WorkerID: "node", Realm: "realm", Epoch: 1, PlacementID: "p0", WorkspaceID: "uid"}
+	if _, err := s.apply(ctx, c); !errors.Is(err, pool.ErrStale) {
+		t.Fatal(err)
+	}
+	s.mustExec(t, ctx, "DROP TRIGGER os_lease_commit ON openshell_test.placements")
+	if _, err := s.apply(ctx, c); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("revived lease", err)
+	}
+}
+
 func TestServerRejectsConfirmationWhenCommitArrivesAfterExpiry(t *testing.T) {
 	s := queued(t, 0, 1)
 	ctx := t.Context()

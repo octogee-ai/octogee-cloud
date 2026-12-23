@@ -160,16 +160,8 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 		if err != nil {
 			return err
 		}
-		// Placement locks precede the per-worker clock and boot row.
-		// Commit this bound with the journal, including quarantined facts.
-		// Even an older batch must lock the clock before the boot row.
-		// Statement triggers take that same clock lock on a gap fill.
-		if _, err := tx.Exec(ctx, `INSERT INTO openshell_test.usage_clock AS c (worker, observed_at)
-            VALUES ($1::text, $2::timestamptz)
-            ON CONFLICT(worker) DO UPDATE SET observed_at=excluded.observed_at
-            WHERE c.observed_at < excluded.observed_at`, workerID, time.UnixMilli(latest)); err != nil {
-			return err
-		}
+		// Legacy conflict triggers already hold the boot row before
+		// updating the worker clock. All writers must follow that order.
 		_, err = tx.Exec(ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor)
             VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, workerID, first.BootID, first.UnixMS-first.MonotonicMS)
 		if err != nil {
@@ -178,6 +170,12 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 		var anchor int64
 		if err := tx.QueryRow(ctx, `SELECT anchor,conflict IS NOT NULL FROM openshell_test.usage_sources
             WHERE worker=$1 AND boot=$2 FOR UPDATE`, workerID, first.BootID).Scan(&anchor, &conflict); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO openshell_test.usage_clock AS c (worker, observed_at)
+            VALUES ($1::text, $2::timestamptz)
+            ON CONFLICT(worker) DO UPDATE SET observed_at=excluded.observed_at
+            WHERE c.observed_at < excluded.observed_at`, workerID, time.UnixMilli(latest)); err != nil {
 			return err
 		}
 		if len(markers.postReceipt) > 0 {

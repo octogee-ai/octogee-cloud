@@ -195,14 +195,40 @@ func TestReportScopeRequiresMatchingTenantAndEnvironment(t *testing.T) {
 
 type delayedBody struct {
 	io.Reader
-	until time.Time
-	read  bool
+	until  time.Time
+	read   bool
+	cancel context.CancelFunc
 }
 
 func (d *delayedBody) Read(buf []byte) (int, error) {
 	d.read = true
+	if d.cancel != nil {
+		d.cancel()
+	}
 	time.Sleep(time.Until(d.until))
 	return d.Reader.Read(buf)
+}
+
+func TestUnsupportedDeadlinesAndCancelledUpload(t *testing.T) {
+	b := new(backend)
+	h, err := service.NewHandler(b, []service.Principal{principal("controller")})
+	requireOK(t, err)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(struct{ http.ResponseWriter }{w}, r)
+	}))
+	defer srv.Close()
+	stalledInspection(t, srv, 503)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	body := &delayedBody{Reader: strings.NewReader(`{"op":"sweep"}`), cancel: cancel}
+	r := httptest.NewRequestWithContext(ctx, "POST", "https://pool.test/v1/command", body)
+	r.TLS = clientState("controller")
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(deadlineWriter{w}, r)
+	if !body.read || w.Code != 503 || len(b.calls) != 0 {
+		t.Fatal(w.Code, b.calls)
+	}
 }
 
 func TestControllerExpiresDuringBodyRead(t *testing.T) {

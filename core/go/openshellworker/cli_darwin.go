@@ -90,6 +90,7 @@ func supervise(ctx context.Context, cmd *exec.Cmd, signal func(int, syscall.Sign
 	// Keep the guard PID reserved through the last possible group signal
 	// by joining cancellation before Wait. Start established the session.
 	killGroup := func() {
+		_ = writer.Close() // Independent EOF fallback if signaling fails.
 		_ = signal(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	stopped := make(chan struct{})

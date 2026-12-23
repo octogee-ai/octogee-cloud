@@ -679,6 +679,26 @@ func TestReportBudgetCountsDistinctFacts(t *testing.T) {
 	}
 }
 
+func TestLegacyConflictWhileCollecting(t *testing.T) {
+	s, _, events := journal(t)
+	ctx := t.Context()
+	requireOK(t, s.Collect(ctx, "node", events))
+	tx, err := s.db.Begin(ctx)
+	requireOK(t, err)
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, "SELECT FROM openshell_test.usage_sources FOR UPDATE")
+	requireOK(t, err)
+	done := make(chan error, 1)
+	go func() { done <- s.Collect(ctx, "node", events) }()
+	waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
+	_, err = tx.Exec(ctx, "UPDATE openshell_test.usage_sources SET conflict=$1", events)
+	requireOK(t, err)
+	requireOK(t, tx.Commit(ctx))
+	if err := <-done; !errors.Is(err, pool.ErrConflict) {
+		t.Fatal(err)
+	}
+}
+
 func TestUsageGapFillsBeforeConcurrentNewerBatch(t *testing.T) {
 	s, _, events := journal(t)
 	ctx := t.Context()

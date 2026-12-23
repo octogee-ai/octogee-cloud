@@ -215,6 +215,13 @@ func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
 				if ctx.Err() == nil {
 					slog.Warn("OpenShell queue unavailable")
 				}
+				// Returned partial claims immediately signal completion.
+				// Keep the next database attempt on the failure backoff.
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(queuePoll):
+				}
 			} else {
 				if len(claims)%2 != 0 {
 					cleanupFirst = !cleanupFirst

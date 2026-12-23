@@ -267,13 +267,28 @@ func TestCreateWithDuplicateAttributionCannotGrant(t *testing.T) {
 		}
 		return raw, err
 	}
-	if id, err := p.client.Ensure(t.Context(), target); id != "" || !errors.Is(err, errIdentity) || !slices.Equal(p.mutations, []string{"create"}) {
+	if id, err := p.client.Ensure(t.Context(), target); id == "" || !errors.Is(err, errIdentity) || !slices.Equal(p.mutations, []string{"create"}) {
 		t.Fatal(id, err, p.mutations)
 	}
 }
 
+func TestPinAfterLostGrant(t *testing.T) {
+	p := fixture(t)
+	p.lose = "add"
+	a := target
+	id, err := p.client.Ensure(t.Context(), a)
+	if err == nil || id == "" || id != p.inventory[1].ID {
+		t.Fatal(id, err)
+	}
+	a.WorkspaceID = id
+	p.inventory[1].ID = "replacement"
+	if _, err = p.client.Ensure(t.Context(), a); !errors.Is(err, errIdentity) || !errors.Is(p.client.Remove(t.Context(), a), errIdentity) || len(p.mutations) != 2 {
+		t.Fatal(err, p.mutations)
+	}
+}
+
 func TestUnconfirmedCreateWithConflictingName(t *testing.T) {
-	for _, kind := range []string{"renamed", "extra-label", "inactive"} {
+	for _, kind := range []string{"renamed", "changed-owner", "extra-label", "inactive"} {
 		t.Run(kind, func(t *testing.T) {
 			p := fixture(t)
 			p.lose = "create"
@@ -284,6 +299,8 @@ func TestUnconfirmedCreateWithConflictingName(t *testing.T) {
 			renamed := &p.inventory[1]
 			renamed.Name = "ocw-abcdef123456789"
 			switch kind {
+			case "changed-owner":
+				renamed.Labels["owner"] = "other"
 			case "extra-label":
 				renamed.Labels["foreign"] = "other"
 			case "inactive":

@@ -239,7 +239,7 @@ func (c *Client) inventory(ctx context.Context, t Target, creating bool) (*works
 		}
 		if w.Name == t.Workspace {
 			found = w
-		} else if attributedTo(w, t) {
+		} else if w.Labels["placement"] == t.PlacementID {
 			// A lost create reply leaves no provider ID to pin. Contradictory
 			// names defeat both absence and uniqueness, even on inactive rows
 			// or rows with extra labels that could never be adopted.
@@ -405,7 +405,25 @@ func (c *Client) setMember(ctx context.Context, t Target, want bool) error {
 
 // Ensure reconciles an empty, uniquely attributed workspace and user grant.
 // After an ambiguous create only the same placement and epoch may adopt it.
-func (c *Client) Ensure(ctx context.Context, t Target) (string, error) {
+// Retain a nonempty ID even on error and pin it on every retry.
+func (c *Client) Ensure(ctx context.Context, t Target) (id string, err error) {
+	if t.WorkspaceID == "" {
+		observe := t.ObserveWorkspace
+		var observedID string
+		t.ObserveWorkspace = func(uid string) {
+			if observedID == "" {
+				observedID = uid
+				if observe != nil {
+					observe(uid)
+				}
+			}
+		}
+		defer func() {
+			if err != nil {
+				id = observedID
+			}
+		}()
+	}
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	w, observed, err := c.inventory(ctx, t, true)

@@ -100,21 +100,24 @@ func (s *Service) completeWrite(token string, write completedWrite) error {
 }
 func (s *Service) finishRelease(ctx context.Context, write completedWrite, token string) error {
 	err := s.withGuardLock(ctx, token, func(tx pgx.Tx) error {
-		// The release and identity pin commit together. On uncertain
-		// completion retain the guard until this exact release can be replayed.
-		if write.workspace != "" {
-			if _, err := tx.Exec(ctx, `INSERT INTO openshell_test.provider_identity(placement,workspace_id)
-    SELECT placement,$3 FROM openshell_test.provider_writes WHERE placement=$1 AND token=$2::text::uuid
-    ON CONFLICT (placement) DO NOTHING`, write.id, token, write.workspace); err != nil {
-				return err
-			}
-		}
-		_, err := tx.Exec(ctx, "DELETE FROM openshell_test.provider_writes WHERE placement=$1 AND token=$2::text::uuid", write.id, token)
-		return err
+		return releaseToken(ctx, tx, write, token)
 	})
 	if err == nil {
 		s.releases.Delete(token)
 	}
+	return err
+}
+func releaseToken(ctx context.Context, tx pgx.Tx, write completedWrite, token string) error {
+	// The release and identity pin commit together. On uncertain
+	// completion retain the guard until this exact release can be replayed.
+	if write.workspace != "" {
+		if _, err := tx.Exec(ctx, `INSERT INTO openshell_test.provider_identity(placement,workspace_id)
+    SELECT placement,$3 FROM openshell_test.provider_writes WHERE placement=$1 AND token=$2::text::uuid
+    ON CONFLICT (placement) DO NOTHING`, write.id, token, write.workspace); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(ctx, "DELETE FROM openshell_test.provider_writes WHERE placement=$1 AND token=$2::text::uuid", write.id, token)
 	return err
 }
 func (s *Service) retryReleases(ctx context.Context) {
@@ -332,7 +335,12 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			if err != nil {
 				return err
 			}
-			return finishLease(pool.Command{Op: "confirm", WorkerID: p.WorkerID, Realm: p.Realm, Epoch: p.Epoch, PlacementID: id, WorkspaceID: uid})
+			if err := finishLease(pool.Command{Op: "confirm", WorkerID: p.WorkerID, Realm: p.Realm, Epoch: p.Epoch, PlacementID: id, WorkspaceID: uid}); err != nil {
+				return err
+			}
+			// Confirmation must never outlive its guard release, even if
+			// the controller exits as soon as PostgreSQL commits.
+			return releaseToken(lease, tx, completedWrite{id, uid}, token)
 		case "fenced":
 			if removed {
 				return nil
@@ -372,7 +380,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 	})
 	// The CLI has returned and the transaction has ended. A cleanup error
 	// must be visible even when the provider also failed.
-	if token != "" {
+	if token != "" && (!creating || err != nil || result.Placement == nil) {
 		if releaseErr := s.completeWrite(token, write); releaseErr != nil {
 			err = errors.Join(err, releaseErr)
 		}

@@ -118,6 +118,34 @@ func TestControllerCrashWhileSupervisorSuspended(t *testing.T) {
 	})
 }
 
+func TestFailedGroupSignal(t *testing.T) {
+	dir := t.TempDir()
+	fifo := blockedProvider(t, dir)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	cmd := isolatedCLI(ctx, filepath.Join(dir, "provider"), []string{"--gateway", "openshell", "--gateway-endpoint", "https://worker.invalid:17670", "workspace", "list"})
+	cmd.Env = []string{"XDG_CONFIG_HOME=" + dir}
+	cmd.Stdout = io.Discard
+	done := make(chan error, 1)
+	go func() { done <- supervise(ctx, cmd, func(int, syscall.Signal) error { return syscall.EPERM }) }()
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "ready")); err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal(ctx.Err())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled guard")
+	}
+	assertProviderStopped(t, fifo)
+}
+
 func TestCrashDuringCancellation(t *testing.T) {
 	if dir := os.Getenv(crashDirKey); dir != "" {
 		ctx, stop := signal.NotifyContext(t.Context(), unix.SIGUSR1)

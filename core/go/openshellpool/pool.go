@@ -54,20 +54,21 @@ func (r Resources) add(q Resources, sign int64) Resources {
 }
 
 type Command struct {
-	Op          string    `json:"op"`
-	WorkerID    string    `json:"workerId,omitempty"`
-	Realm       string    `json:"realm,omitempty"`
-	Region      string    `json:"region,omitempty"`
-	PlacementID string    `json:"placementId,omitempty"`
-	TenantID    string    `json:"tenantId,omitempty"`
-	BuilderID   string    `json:"builderId,omitempty"`
-	GatewayID   string    `json:"gatewayId,omitempty"`
-	AgentID     string    `json:"agentId,omitempty"`
-	Epoch       uint64    `json:"epoch,omitempty"`
-	Resources   Resources `json:"resources"`
-	WorkspaceID string    `json:"workspaceId,omitempty"`
-	ExpiresAt   time.Time `json:"expiresAt,omitzero"`
-	Receipt     *Receipt  `json:"receipt,omitempty"`
+	ExpectedConfig uint64    `json:"expectedConfig,omitempty"`
+	Op             string    `json:"op"`
+	WorkerID       string    `json:"workerId,omitempty"`
+	Realm          string    `json:"realm,omitempty"`
+	Region         string    `json:"region,omitempty"`
+	PlacementID    string    `json:"placementId,omitempty"`
+	TenantID       string    `json:"tenantId,omitempty"`
+	BuilderID      string    `json:"builderId,omitempty"`
+	GatewayID      string    `json:"gatewayId,omitempty"`
+	AgentID        string    `json:"agentId,omitempty"`
+	Epoch          uint64    `json:"epoch,omitempty"`
+	Resources      Resources `json:"resources"`
+	WorkspaceID    string    `json:"workspaceId,omitempty"`
+	ExpiresAt      time.Time `json:"expiresAt,omitzero"`
+	Receipt        *Receipt  `json:"receipt,omitempty"`
 }
 
 type Worker struct {
@@ -122,24 +123,26 @@ type Receipt struct {
 }
 
 type Result struct {
-	Placement *Placement `json:"placement,omitempty"`
-	Worker    *Worker    `json:"worker,omitempty"`
-	Fenced    int        `json:"fenced"`
+	ConfigRevision uint64     `json:"configRevision,omitempty"`
+	Placement      *Placement `json:"placement,omitempty"`
+	Worker         *Worker    `json:"worker,omitempty"`
+	Fenced         int        `json:"fenced"`
 }
 
 // State is a single transactional unit. The placement history and latest
 // generation index must survive restarts, moves, and backend retirement.
 // Only leased placements participate in expiry sweeps.
 type State struct {
-	Revision    uint64               `json:"revision"`
-	ObservedAt  time.Time            `json:"observedAt,omitzero"`
-	UpdatedAt   time.Time            `json:"updatedAt,omitzero"`
-	TenantLimit Resources            `json:"tenantLimit"`
-	TenantUsed  map[string]Resources `json:"tenantUsed"`
-	Workers     map[string]Worker    `json:"workers"`
-	Placements  map[string]Placement `json:"placements"`
-	Latest      map[string]string    `json:"latest"`
-	Leased      map[string]bool      `json:"leased"`
+	ConfigRevision uint64               `json:"configRevision,omitempty"`
+	Revision       uint64               `json:"revision"`
+	ObservedAt     time.Time            `json:"observedAt,omitzero"`
+	UpdatedAt      time.Time            `json:"updatedAt,omitzero"`
+	TenantLimit    Resources            `json:"tenantLimit"`
+	TenantUsed     map[string]Resources `json:"tenantUsed"`
+	Workers        map[string]Worker    `json:"workers"`
+	Placements     map[string]Placement `json:"placements"`
+	Latest         map[string]string    `json:"latest"`
+	Leased         map[string]bool      `json:"leased"`
 }
 
 // Apply processes an authenticated controller command at the supplied UTC time.
@@ -157,6 +160,9 @@ func (s *State) Apply(c Command, now time.Time) (Result, error) {
 			return Result{}, ErrInvalid
 		}
 		if s.TenantLimit != c.Resources {
+			if c.ExpectedConfig != s.ConfigRevision {
+				return Result{}, ErrStale
+			}
 			if s.Revision == 0 {
 				s.Workers = make(map[string]Worker)
 				s.Placements = make(map[string]Placement)
@@ -164,10 +170,11 @@ func (s *State) Apply(c Command, now time.Time) (Result, error) {
 				s.Latest = make(map[string]string)
 				s.Leased = make(map[string]bool)
 			}
+			s.ConfigRevision++
 			s.TenantLimit = c.Resources
 			s.changed(now)
 		}
-		return Result{}, nil
+		return Result{ConfigRevision: s.ConfigRevision}, nil
 	case "register", "drain", "retire":
 		return s.worker(c, now)
 	case "reserve":

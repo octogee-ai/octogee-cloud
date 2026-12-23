@@ -67,6 +67,14 @@ func setup(t testing.TB, cap pool.Resources) *pool.State {
 	return s
 }
 
+func TestDelayedConfigure(t *testing.T) {
+	s := new(pool.State)
+	c := pool.Command{Op: "configure", Resources: twoJobs}
+	r := apply(t, s, c, start)
+	apply(t, s, pool.Command{Op: "configure", ExpectedConfig: r.ConfigRevision, Resources: job}, start)
+	reject(t, s, c, start, pool.ErrStale)
+}
+
 func TestRecoveryDoesNotReissueAnExpiredPlacement(t *testing.T) {
 	s := setup(t, job)
 	c := request("first")
@@ -233,7 +241,7 @@ func TestSmallestResourceLimitsAdmissions(t *testing.T) {
 	huge := twoJobs
 	huge.MemoryMiB = math.MaxInt64
 	s := setup(t, huge)
-	apply(t, s, pool.Command{Op: "configure", Resources: huge}, start)
+	apply(t, s, pool.Command{Op: "configure", ExpectedConfig: s.ConfigRevision, Resources: huge}, start)
 	apply(t, s, request("first"), start)
 	c := request("next")
 	c.Resources.MemoryMiB = math.MaxInt64

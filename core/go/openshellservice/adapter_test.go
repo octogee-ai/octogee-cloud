@@ -38,6 +38,26 @@ func processServiceAt(t testing.TB, dir string) *Service {
 	return s
 }
 
+func TestRestartAfterConfirmation(t *testing.T) {
+	s := processService(t)
+	ctx := t.Context()
+	// Check at commit, before any independent release can run.
+	s.mustExec(t, ctx, `CREATE FUNCTION openshell_test.assert_released() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN IF EXISTS(SELECT FROM openshell_test.provider_writes WHERE placement=NEW.id)
+ OR NOT EXISTS(SELECT FROM openshell_test.provider_identity WHERE placement=NEW.id AND workspace_id=NEW.body->>'workspaceId')
+ THEN RAISE EXCEPTION 'guard retained'; END IF; RETURN NULL; END $$;
+ CREATE CONSTRAINT TRIGGER released AFTER UPDATE ON openshell_test.placements DEFERRABLE INITIALLY DEFERRED
+ FOR EACH ROW WHEN (NEW.body->>'phase'='active') EXECUTE FUNCTION openshell_test.assert_released()`)
+	s.mustCommand(t, ctx, request(0))
+	requireOK(t, s.Reconcile(ctx, "p0"))
+	restarted, err := New(ctx, s.db, testRoutes())
+	requireOK(t, err)
+	st, err := restarted.Inspect(ctx, "p0")
+	if err != nil || st.Placement.Phase != "active" {
+		t.Fatal(st, err)
+	}
+}
+
 func roundTrip(t testing.TB, s *Service, i int, check bool) {
 	t.Helper()
 	ctx := t.Context()

@@ -73,7 +73,7 @@ CREATE OR REPLACE FUNCTION openshell_test.check_prior_lease() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
  IF clock_timestamp() >= (OLD.body->>'expiresAt')::timestamptz THEN
-  RAISE EXCEPTION 'OpenShell lease expired at commit' USING ERRCODE='OS001';
+  RAISE EXCEPTION 'OpenShell lease expired at commit' USING ERRCODE='OS001', DETAIL=OLD.body->>'expiresAt';
  END IF;
  RETURN NULL;
 END $$;
@@ -297,6 +297,16 @@ func (s *Service) lifecycleTx(ctx context.Context, fn func(*lifecycleTransaction
 	if err := raw.Commit(tx.commitCtx); err != nil {
 		var dbErr *pgconn.PgError
 		if errors.As(err, &dbErr) && dbErr.Code == "OS001" {
+			// The deferred rejection rolled back the observation too.
+			expiry, parseErr := time.Parse(time.RFC3339Nano, dbErr.Detail)
+			if parseErr != nil {
+				return err
+			}
+			record, cancel := context.WithTimeout(context.WithoutCancel(ctx), queueTimeout)
+			defer cancel()
+			if e := observeClock(record, s.db, expiry, nil); e != nil {
+				return e
+			}
 			return pool.ErrStale
 		}
 		return err
@@ -306,7 +316,9 @@ func (s *Service) lifecycleTx(ctx context.Context, fn func(*lifecycleTransaction
 
 const clockFloor = `GREATEST((body->>'updatedAt')::timestamptz, (body->>'observedAt')::timestamptz, '-infinity'::timestamptz)`
 
-func observeClock(ctx context.Context, tx pgx.Tx, now time.Time, rejection error) error {
+func observeClock(ctx context.Context, tx interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, now time.Time, rejection error) error {
 	// Keep the maximum across concurrent observations, without taking
 	// the control lock across a provider call or using another connection.
 	_, err := tx.Exec(ctx, `UPDATE openshell_test.control

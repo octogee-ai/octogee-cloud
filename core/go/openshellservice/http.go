@@ -153,6 +153,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// A backend may run to its deadline. Reserve a bounded second to
 	// send its result, including a timeout response, before starting it.
 	if controller.SetWriteDeadline(deadline.Add(time.Second)) != nil {
+		w.Header().Set("Connection", "close")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -385,6 +386,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
+	}
+	if ctx.Err() != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
 	}
 	out, err := dispatch()
 	var response []byte
