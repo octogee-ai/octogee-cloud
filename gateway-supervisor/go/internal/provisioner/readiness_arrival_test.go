@@ -164,7 +164,14 @@ func TestUserCountsForReadinessOnceMounted(t *testing.T) {
 }
 
 func TestSupersededSecretsReloadKeepsTheGatewayReady(t *testing.T) {
-	for name, writtenBefore := range map[string]bool{"written during the reload": false, "only applied during the reload": true} {
+	for name, write := range map[string]struct {
+		before  bool
+		applied string
+	}{
+		"written during the reload":        {false, "two"},
+		"only applied during the reload":   {true, "two"},
+		"not yet applied after the reload": {true, "one"},
+	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				g := newArrivalGateway(t)
@@ -172,13 +179,13 @@ func TestSupersededSecretsReloadKeepsTheGatewayReady(t *testing.T) {
 				g.runtime.MarkMounted("bob")
 				g.runtime.BeginSlugProvisioning("alice")
 				g.rpc.reloading = func(attempt int) error {
-					if attempt == 1 && writtenBefore {
+					if attempt == 1 && write.before {
 						g.rpc.written = "two"
 					}
 					if attempt != 2 {
 						return nil
 					}
-					g.rpc.written, g.rpc.applied = "two", "two"
+					g.rpc.written, g.rpc.applied = "two", write.applied
 					return &OpenclawWireError{Code: "rpc-error", ServerCode: "UNAVAILABLE", Message: "secrets.reload failed"}
 				}
 				ctx, stop := context.WithCancel(t.Context())
@@ -233,6 +240,16 @@ func TestFailingSecretsReloadMakesTheGatewayUnready(t *testing.T) {
 		g.sweep(t)
 		g.wantReady(t, false, "at the limit")
 	})
+}
+
+func TestFailingReloadWithoutAnAppliedRevisionMakesTheGatewayUnready(t *testing.T) {
+	g := newArrivalGateway(t)
+	g.users = []string{"bob"}
+	g.sweep(t)
+	g.rpc.applied = ""
+	g.rpc.reloading = func(int) error { return errors.New("secrets.reload failed") }
+	g.sweep(t)
+	g.wantReady(t, false, "when OpenClaw reports no applied configuration")
 }
 
 func TestStartingGatewayWaitsForASupersededReload(t *testing.T) {

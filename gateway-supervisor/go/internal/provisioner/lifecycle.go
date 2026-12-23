@@ -514,8 +514,9 @@ func (s *BrokerProfileSweeper) run(ctx context.Context, isolated bool, whenReady
 	}
 }
 
-// OpenClaw answers every failed reload alike. A config write that was applied
+// OpenClaw answers every failed reload alike. A config write that is applied
 // during the reload supersedes it, and then activates the new secrets itself.
+// OpenClaw reports the write as applied only after that.
 func (s *BrokerProfileSweeper) reloadSecrets(ctx context.Context) (superseded bool, err error) {
 	before, beforeErr := s.rpc.ConfigGet(ctx)
 	res, err := s.rpc.SecretsReload(ctx)
@@ -526,10 +527,13 @@ func (s *BrokerProfileSweeper) reloadSecrets(ctx context.Context) (superseded bo
 		err = errors.New("secrets.reload failed")
 	}
 	after, afterErr := s.rpc.ConfigGet(ctx)
-	if beforeErr != nil || afterErr != nil || before.ConfigRevisionHash == "" || after.ConfigRevisionHash == "" {
-		return false, err
+	for _, cfg := range []ConfigGetResult{before, after} {
+		if cfg.ConfigRevisionHash == "" || cfg.AppliedConfigHash == "" {
+			return false, err
+		}
 	}
-	return before.AppliedConfigHash != before.ConfigRevisionHash || after.AppliedConfigHash != before.AppliedConfigHash || after.ConfigRevisionHash != before.ConfigRevisionHash, err
+	idle := before.AppliedConfigHash == before.ConfigRevisionHash && after.AppliedConfigHash == before.AppliedConfigHash && after.ConfigRevisionHash == before.ConfigRevisionHash
+	return beforeErr == nil && afterErr == nil && !idle, err
 }
 
 func (s *BrokerProfileSweeper) SweepOnce(ctx context.Context) BrokerProfileReadiness {
