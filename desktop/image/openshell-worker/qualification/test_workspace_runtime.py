@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from pathlib import Path
+import os
 import sqlite3
 import tempfile
 import threading
@@ -58,6 +59,101 @@ class Filter(unittest.TestCase):
         database.unlink()
         with self.assertRaises(ValueError):
             runtime.prepare_store(database, False)
+
+    def test_restart_between_migration_and_default_workspace(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "gateway.db"
+        schema, default = SCHEMA.split("INSERT INTO", 1)
+
+        def launch(*args, **kwargs):
+            with closing(sqlite3.connect(database)) as db:
+                db.executescript(schema if not database.stat().st_size else "INSERT INTO" + default)
+            return mock.Mock()
+
+        with (
+            mock.patch.object(runtime, "generate_certs"),
+            mock.patch.object(runtime, "local_credentials"),
+            mock.patch.object(runtime, "start_driver"),
+            mock.patch.object(runtime.subprocess, "Popen", side_effect=launch),
+            mock.patch.object(runtime, "stop_gateway"),
+            mock.patch.object(runtime.grpc, "secure_channel") as channel,
+            mock.patch.object(runtime, "wait_ready", side_effect=[InterruptedError, None]),
+        ):
+            channel.return_value.unary_unary.return_value.return_value = api.GetCurrentUserResponse(
+                subject="openshell-pool-alpha", roles=["operator"], identity_provider="mtls"
+            )
+            with self.assertRaises(InterruptedError):
+                with runtime.gateway("gateway", root, root, "alpha", provision=True):
+                    self.fail("unfinished gateway exposed")
+            before = database.stat()
+            with self.assertRaises(ValueError):
+                runtime.prepare_store(database, False)
+            with runtime.gateway("gateway", root, root, "alpha", provision=True):
+                self.assertTrue(os.path.samestat(before, database.stat()))
+        self.assertEqual(runtime.prepare_store(database, False).identity, (before.st_dev, before.st_ino))
+        with self.assertRaises(FileExistsError):
+            runtime.prepare_store(database, True)
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript("DELETE FROM objects")
+        with self.assertRaises(FileExistsError):
+            runtime.prepare_store(database, True)
+
+    def test_initialized_inventory_with_pending_marker_is_never_reprovisioned(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "gateway.db"
+        pin = runtime.prepare_store(database, True)
+        runtime.begin_bootstrap(database, pin.identity, None)
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(SCHEMA)
+        with self.assertRaises(FileExistsError):
+            runtime.prepare_store(database, True)
+        self.assertEqual(runtime.prepare_store(database, False).identity, pin.identity)
+
+    def test_bootstrap_marker_does_not_authorize_a_replacement(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "gateway.db"
+        pin = runtime.prepare_store(database, True)
+        runtime.begin_bootstrap(database, pin.identity, None)
+        database.rename(root / "original")
+        database.touch(mode=0o600)
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(SCHEMA.split("INSERT INTO", 1)[0])
+        with self.assertRaises(FileExistsError):
+            runtime.prepare_store(database, True)
+
+    def test_private_store_checks_on_normal_start(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "gateway.db"
+        database.touch(mode=0o600)
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(SCHEMA)
+        database.chmod(0o644)
+        with self.assertRaises(ValueError):
+            runtime.prepare_store(database, False)
+        database.chmod(0o600)
+        with mock.patch.object(runtime.os, "geteuid", return_value=os.geteuid() + 1), self.assertRaises(ValueError):
+            runtime.prepare_store(database, False)
+        os.link(database, root / "alias")
+        with self.assertRaises(ValueError):
+            runtime.prepare_store(database, False)
+
+    def test_reservation_repairs_restrictive_umask_before_validation(self):
+        database = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gateway.db"
+        with ExitStack() as lifetime, ExitStack() as rollback:
+            previous = os.umask(0o477)
+            try:
+                runtime.prepare_store(database, True, rollback, lifetime)
+                self.assertEqual(database.stat().st_mode & 0o777, 0o600)
+            finally:
+                os.umask(previous)
+        self.assertFalse(database.exists())
+
+    def test_failed_reservation_mode_change_rolls_back(self):
+        database = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gateway.db"
+        with self.assertRaises(OSError), ExitStack() as lifetime, ExitStack() as rollback:
+            with mock.patch.object(runtime.os, "fchmod", side_effect=OSError):
+                runtime.prepare_store(database, True, rollback, lifetime)
+        self.assertFalse(database.exists())
 
     def test_cancel_certificate_process(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

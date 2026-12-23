@@ -210,13 +210,16 @@ def install(root, interrupted):
         check_runtime()
         # Directory entries include dangling links. Validate every output
         # parent and refuse pre-existing leaves before making any changes.
-        forbidden = ("docker", "dockerd", "containerd", "podman", "openshell*", "octo-*", "openclaw*")
-        for path in ("usr/bin", "usr/sbin", "usr/local/bin"):
-            require(not any(fnmatchcase(name, pattern) for name in entries(path) for pattern in forbidden))
-        for path in ("etc", "var/lib"):
-            require("octogee" not in entries(path))
-        require(not entries("home"))
-        require(not any(name.startswith("ssh_host_") for name in entries("etc/ssh")))
+        def check_forbidden():
+            forbidden = ("docker", "dockerd", "containerd", "podman", "openshell*", "octo-*", "openclaw*")
+            for path in ("usr/bin", "usr/sbin", "usr/local/bin"):
+                require(not any(fnmatchcase(name, pattern) for name in entries(path) for pattern in forbidden))
+            for path in ("etc", "var/lib"):
+                require("octogee" not in entries(path))
+            require(not entries("home"))
+            require(not any(name.startswith("ssh_host_") for name in entries("etc/ssh")))
+
+        check_forbidden()
         require("openshell-worker" not in entries("usr/lib"))
         require(not entries("srv/openshell"))
         def check_alias(path, unit):
@@ -341,6 +344,7 @@ def install(root, interrupted):
             check()
         # Pins alone cannot prove the paths are still boot-visible.
         check_units()
+        check_forbidden()
         check_runtime()
         require(image_mount(root) == expected)
         for path, fd in dirs.items():

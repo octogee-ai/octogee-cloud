@@ -344,7 +344,14 @@ def bind_volume(path, binding, uid):
                 os.link(source, PENDING, src_dir_fd=root, dst_dir_fd=root, follow_symlinks=True)
                 rollback.callback(undo_created, root, PENDING, marker, os.unlink, marker)
         os.fsync(root)
+        try:
+            previous_inode = os.getxattr(fd, DATA_INODE)
+        except OSError as exc:
+            if exc.errno != errno.ENODATA:
+                raise
+            previous_inode = None
         if "data" not in names:
+            require(previous_inode is None)
             # Keep a crash-recoverable, root-only staging directory. Pin
             # the child before exposing it at the public name.
             if COMMIT not in names:
@@ -359,13 +366,18 @@ def bind_volume(path, binding, uid):
             require(not os.listdir(staged))
             created = os.fstat(staged)
             rollback_ops["move"](private, "data", root, "data")
-            rollback.callback(undo_created, root, "data", created, os.rmdir, marker)
+            # A resumed intent may acquire a durable inode pin even if
+            # fsync fails. Keep its matching directory through retries.
+            if PENDING not in names:
+                rollback.callback(undo_created, root, "data", created, os.rmdir, marker)
             require(os.path.samestat(os.fstat(private), os.stat(COMMIT, dir_fd=root, follow_symlinks=False)))
             os.rmdir(COMMIT, dir_fd=root)
         data = pins.enter_context(directory("data", root))
         info = checked_child(root, data, expected)
         require_no_acl(data)
         require(info.st_uid in (0, uid) and not os.listdir(data))
+        inode = str(info.st_ino).encode("ascii")
+        require(previous_inode is None or previous_inode == inode)
         if "data" in names:
             # An interrupted mkdir on a setgid volume inherits this bit
             # before the binder has a chance to normalize permissions.
@@ -385,7 +397,6 @@ def bind_volume(path, binding, uid):
         require(os.path.samestat(marker, os.stat(PENDING, dir_fd=root, follow_symlinks=False)))
         # The marker and its xattr move atomically. Never silently
         # rebind an interrupted publication to another directory.
-        inode = str(info.st_ino).encode("ascii")
         try:
             os.setxattr(fd, DATA_INODE, inode, os.XATTR_CREATE)
         except FileExistsError:
@@ -450,10 +461,10 @@ def retry(operation):
     for attempt in range(len(delays) + 1):
         try:
             return operation(attempt)
-        except ssl.SSLError:
-            raise
         except OSError as exc:
-            transient = isinstance(exc, (TimeoutError, ConnectionError)) or exc.errno in (
+            if isinstance(exc, ssl.SSLError) and not isinstance(exc, ssl.SSLEOFError):
+                raise
+            transient = isinstance(exc, (TimeoutError, ConnectionError, ssl.SSLEOFError)) or exc.errno in (
                 errno.ENETUNREACH,
                 errno.ENETDOWN,
                 errno.EHOSTUNREACH,

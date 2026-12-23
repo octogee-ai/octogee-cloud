@@ -254,7 +254,12 @@ class Worker(unittest.TestCase):
             attrs[ino, key] = value
 
         self.enterContext(mock.patch.object(os, "setxattr", pin, create=True))
-        self.enterContext(mock.patch.object(os, "getxattr", lambda fd,key: attrs[original_fstat(fd).st_ino,key], create=True))
+        def attr(fd, key):
+            try:
+                return attrs[original_fstat(fd).st_ino, key]
+            except KeyError:
+                raise OSError(errno.ENODATA, "no pin") from None
+        self.enterContext(mock.patch.object(os, "getxattr", attr, create=True))
         self.enterContext(mock.patch.object(os, "XATTR_CREATE", 1, create=True))
         owners = {}
         chown = os.fchown
@@ -524,6 +529,25 @@ class Worker(unittest.TestCase):
                 worker.read_identity(root, data)
         self.assertTrue((path / "data/foreign").exists())
 
+    def test_resume_pending_preserves_directory_after_pin(self):
+        path, _ = self.volume()
+        intent = path / worker.PENDING
+        intent.write_text(json.dumps(self.identity, sort_keys=True))
+        intent.chmod(0o444)
+        data = path / "data"
+        with mock.patch.object(worker, "publish", side_effect=OSError), self.assertRaises(OSError):
+            self.initialize(path)
+        data.rename(path / "pinned")
+        data.mkdir(mode=0o700)
+        with mock.patch.object(os, "fchown") as change_owner, mock.patch.object(os, "fchmod") as change_mode, self.assertRaises(ValueError):
+            self.initialize(path)
+        change_owner.assert_not_called()
+        change_mode.assert_not_called()
+        data.rmdir()
+        (path / "pinned").rename(data)
+        self.initialize(path)
+        self.assertTrue((path / worker.MARKER).exists())
+
     def test_data_replaced_during_intent_claim(self):
         path, _ = self.volume()
         move = worker.rollback_ops["move"]
@@ -666,6 +690,21 @@ class Worker(unittest.TestCase):
         delays = [1, 2, 4, 8, 16] + [30] * 13
         self.assertEqual(gce.call_count, len(delays) + 1)
         self.assertEqual(wait.call_args_list, [mock.call(delay) for delay in delays])
+
+    def test_transient_tls_eof(self):
+        response = mock.Mock(status=200)
+        response.getheader.return_value = None
+        response.read.return_value = b"{}"
+        token = json.dumps({"token_type":"Bearer", "access_token":"test"})
+        with mock.patch("worker.gce", return_value=token), mock.patch("worker.time.sleep") as wait, \
+                mock.patch("worker.ssl.create_default_context") as context, \
+                mock.patch("worker.socket.create_connection") as connect, \
+                mock.patch("worker.http.client.HTTPSConnection") as conn:
+            context.return_value.wrap_socket.side_effect = [ssl.SSLEOFError(), mock.Mock()]
+            conn.return_value.getresponse.return_value = response
+            worker.google_get(worker.API, "/v1/test")
+            wait.assert_called_once_with(1)
+            self.assertEqual([c.args[0][0] for c in connect.call_args_list], ["199.36.153.4", "199.36.153.5"])
 
     def test_transient_route_and_extended_iam_delay_then_recovery(self):
         vm = worker.metadata(self.metadata.__getitem__)

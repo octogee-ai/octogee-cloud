@@ -6,6 +6,7 @@ import datetime as dt
 import re
 import os
 import stat
+import sqlite3
 import runpy
 from pathlib import Path
 import subprocess
@@ -226,18 +227,54 @@ def wait_ready(channel, check):
         ready.cancel()
 
 
-def has_sidecar(database):
-    return any(os.path.lexists(str(database) + ext) for ext in ("-wal", "-shm", "-journal"))
+def sidecars(database):
+    for ext in ("-wal", "-shm", "-journal"):
+        path = Path(str(database) + ext)
+        if os.path.lexists(path):
+            yield path
 
 
-def pristine(database, info):
-    # A private, exclusively held volume may contain an empty reservation
-    # from an interrupted first boot. Never reset initialized SQLite state.
-    return (
-        stat.S_ISREG(info.st_mode) and info.st_size == 0 and info.st_nlink == 1
-        and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600
-        and not has_sidecar(database)
-    )
+def private_file(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600)
+
+
+def pending_path(database, identity):
+    return database.with_name(f".{database.name}.initializing-{identity[0]}-{identity[1]}")
+
+
+def pending_identity(marker):
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        return None
+    if not private_file(info) or info.st_size:
+        raise FileExistsError("invalid provisioning marker")
+    return info.st_dev, info.st_ino
+
+
+def interrupted(database, identity):
+    # The private volume lease excludes a live gateway. Resume migrations
+    # in place only for our own unfinished bootstrap, never an inventory.
+    if pending_identity(pending_path(database, identity)) is None:
+        return False
+    if not all(private_file(path.lstat()) for path in sidecars(database)):
+        return False
+    try:
+        with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            objects = db.execute("SELECT type FROM sqlite_schema WHERE name='objects' COLLATE NOCASE").fetchone()
+            if objects is None:
+                # SQLite may have created only the header or migration ledger.
+                return not db.execute("""SELECT 1 FROM sqlite_schema WHERE name NOT IN
+                    ('_sqlx_migrations','sqlite_sequence','sqlite_autoindex__sqlx_migrations_1') LIMIT 1""").fetchone()
+            columns = {row[1] for row in db.execute("PRAGMA table_xinfo(objects)")}
+            return (objects == ("table",) and {"id", "object_type", "name", "payload"} <= columns
+                    and not db.execute("SELECT 1 FROM objects LIMIT 1").fetchone())
+    except sqlite3.Error:
+        return False
 
 
 rollback_ops = runpy.run_path(str(Path(__file__).resolve().parents[1] / "rollback.py"))
@@ -245,49 +282,100 @@ rollback_ops = runpy.run_path(str(Path(__file__).resolve().parents[1] / "rollbac
 
 def rollback_store(database, identity):
     def matches(info):
-        return (info.st_dev, info.st_ino) == identity and pristine(database, info)
+        # A failed fchmod can leave a newly created reservation with
+        # owner bits masked. Never discard data or a replacement inode.
+        return ((info.st_dev, info.st_ino) == identity and stat.S_ISREG(info.st_mode)
+                and info.st_size == 0 and info.st_nlink == 1 and info.st_uid == os.geteuid()
+                and not stat.S_IMODE(info.st_mode) & ~0o600 and not any(sidecars(database)))
 
     parent = os.open(database.parent, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
     try:
-        rollback_ops["discard"](parent, database.name, matches, os.unlink)
+        return rollback_ops["discard"](parent, database.name, matches, os.unlink)
     finally:
         os.close(parent)
 
 
-def prepare_store(database, provision, rollback=None, lifetime=None):
-    pin = InventoryPin()
-    if not provision:
-        if lifetime is not None:
-            fd = os.open(database, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            lifetime.callback(os.close, fd)
-            info = os.fstat(fd)
-            pin.identity = info.st_dev, info.st_ino
-        pin.verify(database)
-        return pin
-    if has_sidecar(database):
-        raise FileExistsError("existing SQLite sidecar")
-    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
-    created = False
+def sync_parent(path):
+    fd = os.open(path.parent, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
     try:
-        fd = os.open(database, flags | os.O_CREAT | os.O_EXCL, 0o600)
-        created = True
-    except FileExistsError:
-        if not pristine(database, database.lstat()):
-            raise
-        fd = os.open(database, flags)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def reserve(database, rollback, lifetime=None):
+    fd = os.open(database, os.O_RDWR | os.O_NOFOLLOW | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         info = os.fstat(fd)
-        if not pristine(database, info) or not os.path.samestat(info, database.lstat()):
-            raise FileExistsError("not an empty private gateway store")
+        if rollback is not None:
+            rollback.callback(rollback_store, database, (info.st_dev, info.st_ino))
+        os.fchmod(fd, 0o600)
+        return fd
+    except BaseException:
+        if lifetime is None:
+            os.close(fd)
+        else:
+            lifetime.callback(os.close, fd)
+        raise
+
+
+def prepare_store(database, provision, rollback=None, lifetime=None):
+    pin = InventoryPin()
+    created = False
+    if provision:
+        if not os.path.lexists(database) and any(sidecars(database)):
+            raise FileExistsError("existing SQLite sidecar")
+        try:
+            fd = reserve(database, rollback, lifetime)
+            created = True
+        except FileExistsError:
+            if not private_file(database.lstat()):
+                raise
+            fd = os.open(database, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    else:
+        try:
+            fd = os.open(database, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as exc:
+            raise ValueError("workspace inventory unavailable") from exc
+    try:
+        info = os.fstat(fd)
+        if not private_file(info) or not os.path.samestat(info, database.lstat()):
+            raise ValueError("invalid private gateway store")
         pin.identity = info.st_dev, info.st_ino
-        if created and rollback is not None:
-            rollback.callback(rollback_store, database, pin.identity)
+        if not provision:
+            pin.verify(database)
+        elif info.st_size or any(sidecars(database)):
+            if created or not interrupted(database, pin.identity):
+                raise FileExistsError("gateway store is not an interrupted bootstrap")
+        return pin
     finally:
         if lifetime is None:
             os.close(fd)
         else:
             lifetime.callback(os.close, fd)
-    return pin
+
+
+def begin_bootstrap(database, identity, rollback):
+    info = database.lstat()
+    if (info.st_dev, info.st_ino) != identity or not private_file(info):
+        raise ValueError("gateway store changed during bootstrap")
+    marker = pending_path(database, identity)
+    if pending_identity(marker) is None:
+        fd = reserve(marker, rollback)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    sync_parent(marker)
+
+
+def finish_bootstrap(database, identity):
+    marker = pending_path(database, identity)
+    current = pending_identity(marker)
+    if current is not None:
+        if not rollback_store(marker, current):
+            raise ValueError("provisioning marker changed")
+        sync_parent(marker)
 
 
 @contextlib.contextmanager
@@ -317,6 +405,8 @@ def gateway(binary, private, state, worker, *, provision=False, check=lambda: No
         driver = start_driver(socket, database, pin=store)
         stack.callback(lambda: driver.stop(0).wait())
         check()
+        if provision:
+            begin_bootstrap(database, store.identity, rollback)
         proc = subprocess.Popen(
             [
                 binary,
@@ -353,5 +443,6 @@ def gateway(binary, private, state, worker, *, provision=False, check=lambda: No
         ):
             raise ValueError("incorrect local operator")
         store_identity = store.verify(database)
+        finish_bootstrap(database, store.identity)
         check()
         yield channel, proc, store_identity

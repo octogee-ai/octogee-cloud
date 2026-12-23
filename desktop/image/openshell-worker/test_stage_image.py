@@ -125,6 +125,17 @@ class OfflineImage(unittest.TestCase):
         rust.unlink()
         self.reject()
 
+    def test_late_host_key(self):
+        key = self.root / "etc/ssh/ssh_host_ed25519_key"
+        link = os.link
+        def publish(source, name, **kwargs):
+            link(source, name, **kwargs)
+            key.touch()
+        with mock.patch.object(os, "link", publish), self.assertRaises(ValueError):
+            stage_image.stage(self.root)
+        self.assertTrue(key.exists())
+        self.assertFalse(self.worker.exists())
+
     def test_late_python_mode(self):
         link = os.link
         def publish(source, name, **kwargs):

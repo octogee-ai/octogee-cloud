@@ -300,10 +300,10 @@ exec(sys.argv[-1])
     def test_cancel_before_supervisor_acknowledges(self):
         self.check_shell_termination("handoff")
 
-    def test_failed_start_with_late_pid(self):
+    def test_supervisor_loss_before_late_pid(self):
         self.check_shell_termination("late-pid")
 
-    def test_failed_start_with_detached_late_pid(self):
+    def test_supervisor_loss_before_detached_late_pid(self):
         self.check_shell_termination("detached-pid")
 
     def test_supervisor_loss_during_stalled_bootstrap(self):
@@ -313,7 +313,7 @@ exec(sys.argv[-1])
         self.check_shell_termination("certs")
 
     def test_start_failure_leaves_no_fixture(self):
-        self.check_shell_termination("failed-start")
+        self.check_failed_launcher("exit 1", 1)
 
     def test_guard_waiter_exits_when_supervisor_dies(self):
         self.check_shell_termination("guard")
@@ -321,13 +321,28 @@ exec(sys.argv[-1])
     def test_fixture_supervisor_loss(self):
         self.check_shell_termination("supervisor")
 
-    def test_shutdown_completes_between_attempts(self):
+    def test_normal_shutdown_after_success(self):
         self.check_shell_termination("stopped")
+
+    def test_recovery_ignores_stale_postmaster_pid(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="openshell-proof.")))
+        (root / "db").mkdir()
+        unrelated = subprocess.Popen(["/bin/sleep", "20"], start_new_session=True)
+        self.addCleanup(prove.worker.stop_gateway, unrelated)
+        (root / "db/postmaster.pid").write_text(f"{unrelated.pid}\n{root}/db\n")
+        # An obsolete recovery path must never reach a real pg_ctl.
+        ctl = root / "pg_ctl"
+        ctl.write_text("#!/bin/sh\nexit 42\n")
+        ctl.chmod(0o700)
+        subprocess.run([sys.executable, "-I", Path(lifetime.__file__).resolve(), "--recover", root],
+                       cwd=root, timeout=5, check=True, env=dict(os.environ, PATH=str(root)))
+        self.assertIsNone(unrelated.poll())
+        self.assertFalse(root.exists())
 
     def test_fixture_deadline_requires_no_signal(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="openshell-proof.")))
         (root / "db").mkdir()
-        for name, body in (("pg_ctl", 'case "$*" in *start*) touch db/postmaster.pid;; *stop*) touch done;; esac'),
+        for name, body in (("postgres", "exec sleep 30"), ("pg_isready", "exit 0"),
                            ("bootstrap.sh", 'trap "" TERM; exec sleep 30')):
             path = root / name
             path.write_text("#!/bin/sh\n" + body + "\n")
@@ -343,22 +358,34 @@ sys.exit(lifetime.fixture_run(os.getppid(), pathlib.Path(sys.argv[1]), '.', '.')
         self.assertFalse(root.exists())
 
     def test_launcher_timeout_without_postmaster(self):
+        self.check_failed_launcher('trap "" TERM\nsleep 30', 124)
+
+    def check_failed_launcher(self, body, expected):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="openshell-proof.")))
         (root / "db").mkdir()
-        ctl = root / "pg_ctl"
-        ctl.write_text('#!/bin/sh\ntrap "" TERM\nsleep 30\n')
-        ctl.chmod(0o700)
+        for name, script in (("postgres", body), ("pg_isready", "exit 2")):
+            path = root / name
+            path.write_text("#!/bin/sh\n" + script + "\n")
+            path.chmod(0o700)
         cmd = """import lifetime, os, pathlib, subprocess, sys
 lifetime.START_SECONDS = 0.25
 try:
     lifetime.fixture_run(os.getppid(), pathlib.Path(sys.argv[1]), '.', '.')
-except subprocess.TimeoutExpired:
-    sys.exit(124)
+except subprocess.TimeoutExpired as err:
+    if err.cmd[0] == "postgres":
+        sys.exit(124)
+    raise
+except subprocess.CalledProcessError as err:
+    if err.cmd[0] == "postgres" and err.returncode == 1:
+        sys.exit(42)
+    raise
 """
         result = subprocess.run([sys.executable, "-B", "-c", cmd, str(root)], cwd=root, timeout=5,
                                 env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", PGHOST=str(root),
                                          PYTHONPATH=str(Path(__file__).resolve().parent)))
-        self.assertEqual(result.returncode, 124)
+        # An uncaught Python exception also exits 1. Demand the explicit
+        # receipt from the failed postgres launch instead.
+        self.assertEqual(result.returncode, 42 if expected == 1 else 124)
         self.assertFalse(root.exists())
 
     def test_stuck_bootstrap_is_bounded(self):
@@ -389,55 +416,58 @@ fi
 """)
         tool("initdb", "mkdir db")
         tool("psql", 'if [ "$STAGE" = stalled ] || [ "$STAGE" = stalled-supervisor ]; then trap "" TERM; echo "$PWD" > "$SIGNALS/ready"; exec sleep 30; fi; if [ "$STAGE" = bootstrap ]; then touch "$SIGNALS/unexpected"; fi; case "$*" in *fail.sql*) exit 3;; esac')
-        tool(
-            "pg_ctl",
-            """
-case "$*" in
-  *start*)
-    if [ "$STAGE" = late-pid ] || [ "$STAGE" = detached-pid ]; then
-      echo "$PWD" > "$SIGNALS/ready"
-      "$SYSTEM_PYTHON" -I -c '
-import os, pathlib, time
-if os.environ["STAGE"] == "detached-pid":
-    os.setsid()
-else:
+        tool("pg_isready", """
+[ "$*" = "-q -h $PGHOST -p $PGPORT -d postgres -t 1" ] || exit 3
+[ -f accepting ] || exit 2
+""")
+        tool("postgres", """
+[ "$*" = "-D db -k $PGHOST -h  -p $PGPORT" ] || exit 1
+exec "$SYSTEM_PYTHON" -I "$SIGNALS/server.py"
+""")
+        (root / "server.py").write_text("""
+import os, signal, time
+from pathlib import Path
+stage = os.environ["STAGE"]
+signals = Path(os.environ["SIGNALS"])
+stopping = False
+def shutdown(*_):
+    global stopping
+    stopping = True
+signal.signal(signal.SIGINT, shutdown)
+def block():
+    (signals / "ready").write_text(str(Path.cwd()))
+    for _ in range(100):
+        if (signals / "unblock").exists():
+            break
+        time.sleep(0.05)
+if stage == "startup":
+    block()
+    Path("reaped").touch()
+if stage in ("late-pid", "detached-pid"):
+    if stage == "detached-pid":
+        os.setsid()
     os.closerange(3, 65536)
-time.sleep(0.4)
-pathlib.Path("db/postmaster.pid").touch()
-' </dev/null >/dev/null 2>&1 &
-      echo 'pg_ctl: server did not start in time' >&2
-      exit 1
-    fi
-    if [ "$STAGE" = failed-start ]; then
-      echo "$PWD" > "$SIGNALS/ready"
-      exit 1
-    fi
-    if [ "$STAGE" = startup ]; then
-      echo "$PWD" > "$SIGNALS/ready"
-      n=0
-      while [ ! -e "$SIGNALS/unblock" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
-      touch reaped
-    fi
-    touch db/postmaster.pid
-    ;;
-  *status*) test -e db/postmaster.pid || exit 3 ;;
-  *stop*)
-    if [ "$STAGE" = stopped ]; then
-      rm -f db/postmaster.pid
-      touch "$SIGNALS/stopped"
-      exit 1
-    fi
-    if [ "$STAGE" = cleanup ]; then
-      echo "$PWD" > "$SIGNALS/ready"
-      n=0
-      while [ ! -e "$SIGNALS/unblock" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
-    fi
-    touch "$SIGNALS/stopped"
-    if test -f reaped; then touch "$SIGNALS/safe"; fi
-    ;;
-esac
-""",
-        )
+    (signals / "ready").write_text(str(Path.cwd()))
+    # Delayed beyond both old pg_ctl and recovery deadlines. A lost
+    # supervisor must stop this server before it publishes a PID.
+    deadline = time.monotonic() + 65
+    while not stopping and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if not stopping:
+        (signals / "orphaned").touch()
+        Path("db/postmaster.pid").touch()
+else:
+    Path("accepting").touch()
+deadline = time.monotonic() + 20
+while not stopping and time.monotonic() < deadline:
+    time.sleep(0.02)
+if stage == "cleanup":
+    block()
+if Path("reaped").exists():
+    (signals / "safe").touch()
+if stopping:
+    (signals / "stopped").touch()
+""")
         (root / "listener.py").write_text("""
 import fcntl, os, signal, socket, time
 from pathlib import Path
@@ -484,7 +514,7 @@ case "$*" in
   *lifetime.py*--fixture*)
     if [ "$STAGE" = handoff ]; then echo "$PWD" > "$SIGNALS/ready"; exec sleep 30; fi
     case "$STAGE" in
-      supervisor|stalled-supervisor|guard|certs)
+      supervisor|stalled-supervisor|guard|certs|late-pid|detached-pid)
         shift
         exec "$SYSTEM_PYTHON" -I -c '
 import os, runpy, signal, sys
@@ -555,17 +585,16 @@ esac
         ready = root / "ready"
         deadline = time.monotonic() + 5
         while not ready.exists() or not ready.stat().st_size:
-            if stage != "failed-start":
-                self.assertIsNone(shell.poll())
+            self.assertIsNone(shell.poll())
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.02)
         work = Path(ready.read_text().strip())
         self.assertTrue(work.is_absolute())
-        if stage in ("guard", "certs", "stalled-supervisor", "late-pid", "detached-pid", "failed-start"):
-            if stage in ("guard", "certs", "stalled-supervisor"):
-                (root / "interrupt").touch()
+        if stage in ("guard", "certs", "stalled-supervisor", "late-pid", "detached-pid"):
+            (root / "interrupt").touch()
             self.assertNotEqual(shell.wait(timeout=5), 0)
-            self.assertEqual((root / "stopped").exists(), stage != "failed-start")
+            self.assertTrue((root / "stopped").exists())
+            self.assertFalse((root / "orphaned").exists())
             self.assertFalse(work.exists())
             return
         if stage == "supervisor":
