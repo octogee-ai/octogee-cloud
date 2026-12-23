@@ -299,6 +299,60 @@ func BenchmarkAppend256(b *testing.B) {
 	}
 }
 
+func TestInterruptedInitialCheckpoint(t *testing.T) {
+	for _, size := range []int64{0, 17, -1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			dir := privateDir(t)
+			j, err := Open(dir, "node", "boot")
+			if err != nil {
+				t.Fatal(err)
+			}
+			batch := []usage.Event{observation(1)}
+			j.persist = func(name string, body []byte) error {
+				if name != checkpoint {
+					t.Fatal(name)
+				}
+				// Stop the real writer just before its rename.
+				if err := j.writeAtomic(staging, body); err != nil {
+					t.Fatal(err)
+				}
+				return os.ErrClosed
+			}
+			if err := j.Append(batch); !errors.Is(err, errStorage) {
+				t.Fatal(err)
+			}
+			if err := j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 1 {
+				t.Fatal(entries, err)
+			}
+			if size >= 0 {
+				if err := os.Truncate(dir+"/"+entries[0].Name(), size); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if other, err := Open(dir, "node", "other"); err == nil {
+				other.Close()
+				t.Fatal("foreign boot claimed interrupted checkpoint")
+			}
+			j, err = Open(dir, "node", "boot")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer j.Close()
+			if err := j.Append(batch); err != nil {
+				t.Fatal(err)
+			}
+			sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+			if n, err := j.Flush(t.Context(), sender); n != 1 || err != nil {
+				t.Fatal(n, err)
+			}
+		})
+	}
+}
+
 func TestFirstAppendCrashBeforeTailCommit(t *testing.T) {
 	dir := privateDir(t)
 	j, err := Open(dir, "node", "boot")
