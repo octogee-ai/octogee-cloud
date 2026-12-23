@@ -153,3 +153,50 @@ class Receipts(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             reconcile(outage)
         self.assertEqual(api.checks[0]["conclusion"], "failure")
+
+    def test_unreadable_reviews_revoke_previous_success(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api)
+        del api.reviews[7]
+        with self.assertRaises(RuntimeError):
+            reconcile(api)
+        self.assertEqual(api.checks[0]["conclusion"], "failure")
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api)
+        self.assertEqual(api.checks[0]["conclusion"], "success")
+
+    def test_departure_invalidates_receipt_before_reuse(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api)
+        api.pulls = []
+        reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "failure")
+        api.pulls = [dict(PR, number=8)]
+        api.reviews[8] = [[]]
+        reconcile(api)
+        self.assertEqual(api.checks[0]["conclusion"], "failure")
+        api.reviews[8] = [[REVIEW]]
+        reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "success")
+
+    def test_an_untrusted_hint_cannot_create_or_confirm_a_check(self):
+        api = GitHub()
+        api.pulls = []
+        reconcile(api, "Recheck " + HEAD)
+        reconcile(api, "Recheck ../../actions")
+        self.assertFalse(api.writes)
+
+    def test_event_ignores_unrelated_heads_and_untrusted_authors(self):
+        api = GitHub()
+        api.pulls.extend(
+            [dict(PR, number=n, head={"sha": f"{n:040x}"}) for n in range(100, 350)]
+        )
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "success")
+        api.pulls = [dict(PR, user={"id": 99})]
+        api.reviews.clear()
+        reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "failure")

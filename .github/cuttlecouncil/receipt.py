@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 from urllib.parse import quote
 
@@ -48,26 +49,29 @@ def received(api, pr):
     )
 
 
-def reconcile(api):
-    # Coalesced events and sweeps all rebuild live state, including siblings left
-    # behind when a PR closes, changes base or moves to a different commit.
+API_ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError)
+
+
+def reconcile(api, title=None):
+    # Only scheduled/manual runs sweep the whole repository. Event data can
+    # select two commits (current and previous), never authorize a success.
     groups = {}
+    if title is not None:
+        hint = re.fullmatch(r"Recheck ([0-9a-f]{40})(?: ([0-9a-f]{40}))?", title)
+        if not hint:
+            return
+        groups = {sha: [] for sha in hint.groups() if sha}
     for page in api("pulls?base=main&state=open&per_page=100"):
         for pr in page:
-            if not pr.get("draft"):
-                groups.setdefault(pr["head"]["sha"], []).append(pr)
+            sha = pr["head"]["sha"]
+            if not pr.get("draft") and (title is None or sha in groups):
+                groups.setdefault(sha, []).append(pr)
 
     failures = []
     for sha, prs in groups.items():
         try:
             update_check(api, sha, prs)
-        except (
-            OSError,
-            subprocess.SubprocessError,
-            ValueError,
-            KeyError,
-            TypeError,
-        ) as exc:
+        except API_ERRORS as exc:
             print(f"Could not reconcile {sha}: {type(exc).__name__}")
             failures.append(sha)
     if failures:
@@ -77,6 +81,9 @@ def reconcile(api):
 def update_check(api, sha, prs):
     # GitHub checks belong to commits. An outsider copying a reviewed head
     # cannot issue a receipt or veto the operator's review of that commit.
+    # Policy: the local service only publishes reviews on its operator's own
+    # PRs. Outside contributions go through a maintainer-owned PR. A review
+    # submitted on behalf of another author is not a supervisor receipt.
     owned = [pr for pr in prs if (pr["user"] or {}).get("id") == PUBLISHER]
     key = f"cuttlecouncil:v1:{sha}"
     runs = api(
@@ -92,7 +99,22 @@ def update_check(api, sha, prs):
         key=lambda run: run["id"],
         default=None,
     )
-    missing = [str(pr["number"]) for pr in (owned or prs) if not received(api, pr)]
+    if not prs:
+        if check and check.get("conclusion") == "success":
+            invalidate(api, check, "No ready PR remains for this commit.")
+        return
+    try:
+        missing = [
+            str(pr["number"])
+            for pr in (owned or prs)
+            if not owned or not received(api, pr)
+        ]
+    except API_ERRORS:
+        if check and check.get("conclusion") == "success":
+            invalidate(
+                api, check, "GitHub reviews could not be verified. Reconcile again."
+            )
+        raise
     result = {"status": "completed", "conclusion": "success"}
     title = "Receipt verified for this commit"
     summary = "Review complete. Check findings, CI and approvals separately."
@@ -121,5 +143,22 @@ def update_check(api, sha, prs):
         api(f"check-runs/{check['id']}", "PATCH", result)
 
 
+def invalidate(api, check, reason):
+    api(
+        f"check-runs/{check['id']}",
+        "PATCH",
+        {
+            "status": "completed",
+            "conclusion": "failure",
+            "output": {"title": "Receipt no longer verified", "summary": reason},
+        },
+    )
+
+
 if __name__ == "__main__":
-    reconcile(github)
+    title = (
+        os.getenv("EVENT_TITLE", "")
+        if os.environ["GITHUB_EVENT_NAME"] == "workflow_run"
+        else None
+    )
+    reconcile(github, title)

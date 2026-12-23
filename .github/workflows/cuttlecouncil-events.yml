@@ -1,9 +1,11 @@
 name: CuttleCouncil events
-run-name: PR ${{ github.event.pull_request.number }}
+run-name: >-
+  ${{ (github.event.action == 'closed' && github.event.pull_request.merged && 'Merged') ||
+      format('Recheck {0} {1}', github.event.pull_request.head.sha,
+             github.event.before || github.event.pull_request.head.sha) }}
 on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review, edited, closed, converted_to_draft]
-    branches: [main]
   pull_request_review:
     types: [submitted, edited, dismissed]
 

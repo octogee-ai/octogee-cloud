@@ -1,7 +1,7 @@
 name: Verify CuttleCouncil receipts
 on:
-  # The upstream run is only a wake-up signal. No PR ref, artifacts or cache
-  # are used by the writer. Only trusted main and live GitHub metadata are read.
+  # The upstream title only selects candidate SHAs. No code or artifacts
+  # from the PR are used. Only trusted main and live GitHub metadata are read.
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [CuttleCouncil events]
     types: [completed]
@@ -12,9 +12,9 @@ on:
 permissions: {}
 
 concurrency:
-  # Pending events may coalesce. Every writer reconciles all ready heads.
+  # Serialize writers and retain queued departure events.
   group: cuttlecouncil-receipt-writer
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   verify:
@@ -34,3 +34,4 @@ jobs:
       - run: python3 -I .github/cuttlecouncil/receipt.py
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_TITLE: ${{ github.event.workflow_run.display_title }}
