@@ -801,7 +801,6 @@ type wsGatewayRPCClient struct {
 	proxyErr       error
 	connectTimeout time.Duration
 	callTimeout    time.Duration
-	stopSettle     time.Duration
 	scopes         []string
 	dialFn         func(context.Context, string, string) (net.Conn, error)
 	logFn          func(string)
@@ -972,7 +971,6 @@ func newGatewayRPCClient(opts GatewayRPCOptions, address func() (string, error))
 		proxyErr:       proxyErr,
 		connectTimeout: connectTimeout,
 		callTimeout:    callTimeout,
-		stopSettle:     channelStopSettleTimeout,
 		scopes:         scopes,
 		dialFn:         opts.DialContext,
 		logFn:          logFn,
@@ -1422,7 +1420,7 @@ func (w *wsGatewayRPCClient) ChannelsStop(ctx context.Context, channel, accountI
 }
 
 func (w *wsGatewayRPCClient) ChannelsStart(ctx context.Context, channel, accountID string) (bool, error) {
-	settle, cancel := context.WithTimeout(ctx, w.stopSettle)
+	settle, cancel := context.WithTimeout(ctx, channelStopSettleTimeout)
 	defer cancel()
 	for {
 		started, stopping, err := w.startChannel(ctx, channel, accountID)
