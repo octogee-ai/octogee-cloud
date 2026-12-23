@@ -405,12 +405,21 @@ def check_attachment(vm):
     disk = google_get("compute.googleapis.com", f"/compute/v1{zone}/disks/{instance}-state?fields=id,users")
     require(disk["id"] == vm["stateDiskID"] and len(disk["users"]) == 1)
     require(disk["users"][0].endswith(f"{zone}/instances/{instance}"))
+    actual = google_get("compute.googleapis.com", f"/compute/v1{zone}/instances/{instance}?fields=id,disks")
+    require(actual["id"] == gce("instance/id"))
+    state = [d for d in actual["disks"] if not d["boot"]]
+    require(len(state) == 1 and state[0]["deviceName"] == "openshell-state")
+    require(state[0]["source"].endswith(f"{zone}/disks/{instance}-state") and state[0]["mode"] == "READ_WRITE")
 
 
 def serve():
     require(QUALIFIED_SHA256)
     with RUNTIME.open("rb") as runtime:
         require(hashlib.file_digest(runtime, "sha256").hexdigest() == QUALIFIED_SHA256)
+        bootstrap(runtime)
+
+
+def bootstrap(runtime):
     require(os.getuid() == UID)
     vm = retry(lambda _: metadata(gce))
     check_attachment(vm)
@@ -430,10 +439,13 @@ def serve():
             require(state_device(STATE, root, serving=True) == expected)
             check_uuid(root, disk["stateUUID"])
             checked_child(root, data, expected)
-            launch(vm, bundle, data)
+            runtime.seek(0)
+            require(hashlib.file_digest(runtime, "sha256").hexdigest() == QUALIFIED_SHA256)
+            validate(vm, disk, bundle)
+            launch(runtime.fileno(), vm, bundle, data)
 
 
-def launch(vm, bundle, data):
+def launch(runtime_fd, vm, bundle, data):
     # Runtime interface reserved for a reviewed, allowlisted upstream build.
     # Keep credentials out of argv, inherited environment and persistent files.
     fd = os.memfd_create("bootstrap", os.MFD_ALLOW_SEALING)
@@ -448,7 +460,7 @@ def launch(vm, bundle, data):
     os.set_inheritable(fd, True)
     os.set_inheritable(data, True)
     os.execve(
-        RUNTIME,
+        runtime_fd,
         [
             str(RUNTIME), "--bootstrap-fd", str(fd), "--listen", vm["address"] + ":17670",
             "--state", f"/proc/self/fd/{data}",

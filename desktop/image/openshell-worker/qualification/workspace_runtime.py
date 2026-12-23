@@ -202,9 +202,14 @@ def rollback_store(database, identity):
         database.unlink()
 
 
-def prepare_store(database, provision, rollback=None):
+def prepare_store(database, provision, rollback=None, lifetime=None):
     pin = InventoryPin()
     if not provision:
+        if lifetime is not None:
+            fd = os.open(database, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            lifetime.callback(os.close, fd)
+            info = os.fstat(fd)
+            pin.identity = info.st_dev, info.st_ino
         pin.verify(database)
         return pin
     if has_sidecar(database):
@@ -218,13 +223,18 @@ def prepare_store(database, provision, rollback=None):
         if not pristine(database, database.lstat()):
             raise
         fd = os.open(database, flags)
-    with os.fdopen(fd, "rb+") as stream:
-        info = os.fstat(stream.fileno())
+    try:
+        info = os.fstat(fd)
         if not pristine(database, info) or not os.path.samestat(info, database.lstat()):
             raise FileExistsError("not an empty private gateway store")
         pin.identity = info.st_dev, info.st_ino
         if created and rollback is not None:
             rollback.callback(rollback_store, database, pin.identity)
+    finally:
+        if lifetime is None:
+            os.close(fd)
+        else:
+            lifetime.callback(os.close, fd)
     return pin
 
 
@@ -252,8 +262,11 @@ def gateway(binary, private, state, worker, *, provision=False):
         )
         subject = "openshell-pool-" + worker
         credentials = local_credentials(tls, subject)
+        # Hold the inode even if its name disappears. Close after rollback
+        # or, once launched, after the driver and gateway have exited.
+        lifetime = stack.enter_context(contextlib.ExitStack())
         rollback = stack.enter_context(contextlib.ExitStack())
-        store = prepare_store(database, provision, rollback)
+        store = prepare_store(database, provision, rollback, lifetime)
         driver = start_driver(socket, database, pin=store)
         stack.callback(lambda: driver.stop(0).wait())
         proc = subprocess.Popen(

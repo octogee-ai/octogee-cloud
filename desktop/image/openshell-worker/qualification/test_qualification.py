@@ -283,8 +283,10 @@ esac
                            VALUES ('managed',?,'extra',X'02',1,1)""",
                     (kind,),
                 )
-                self.assertNotEqual(prove.records(database), baseline)
+                active = prove.records(database)
+                self.assertNotEqual(active, baseline)
                 db.execute("DELETE FROM objects WHERE id='managed'")
+                self.assertNotEqual(prove.records(database), active)
                 self.assertEqual(prove.records(database), baseline)
             db.execute("UPDATE objects SET payload=X'03' WHERE id='marker'")
             self.assertNotEqual(prove.records(database), baseline)

@@ -1,7 +1,7 @@
 """Check the public worker surface against the pinned OpenShell messages."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -65,6 +65,16 @@ class Filter(unittest.TestCase):
                         self.fail("gateway unexpectedly running")
                 self.assertFalse(database.exists())
             self.assertTrue(launch.call_args.args[0][-1].endswith("store%3F%23%25/gateway.db?mode=rw"))
+
+    def test_reservation_prevents_inode_reuse_through_rollback(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        db = root / "gateway.db"
+        with ExitStack() as lifetime, ExitStack() as rollback:
+            pin = runtime.prepare_store(db, True, rollback, lifetime)
+            db.unlink()
+            db.touch(mode=0o600)
+            self.assertNotEqual(pin.identity, (db.stat().st_dev, db.stat().st_ino))
+        self.assertTrue(db.exists())
 
     def test_rollback_preserves_replacement_and_started_database(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

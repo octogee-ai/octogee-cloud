@@ -95,15 +95,64 @@ class Worker(unittest.TestCase):
     def test_live_disk_identity_and_attachment(self):
         vm = worker.metadata(self.metadata.__getitem__)
         users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"]
-        with mock.patch.object(worker, "google_get", return_value=dict(id="654321", users=users)) as get:
+        disk = dict(id="654321", users=users)
+        source = users[0].replace("/instances/", "/disks/") + "-state"
+        state = dict(boot=False, deviceName="openshell-state", source=source, mode="READ_WRITE")
+        vm_info = dict(id="345", disks=[dict(boot=True), state])
+        with mock.patch.object(worker, "google_get") as get, mock.patch.object(worker, "gce", return_value="345"):
+            get.side_effect = [disk, vm_info]
             worker.check_attachment(vm)
-            get.assert_called_once_with("compute.googleapis.com",
-                "/compute/v1/projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state?fields=id,users")
             for other in (dict(id="1", users=users), dict(id="654321", users=users * 2),
                           dict(id="654321", users=[users[0] + "-other"])):
-                get.return_value = other
+                get.side_effect = [other]
                 with self.assertRaises(ValueError):
                     worker.check_attachment(vm)
+            clone = state | dict(source=source + "-clone")
+            for disks in ([clone], [clone, state | dict(deviceName="extra")]):
+                get.side_effect = [disk, dict(id="345", disks=disks)]
+                with self.assertRaises(ValueError):
+                    worker.check_attachment(vm)
+
+    def test_runtime_descriptor_and_late_expiry(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = root / "runtime"
+        runtime.write_bytes(b"original")
+        vm = worker.metadata(self.metadata.__getitem__)
+        self.enterContext(mock.patch.object(worker, "RUNTIME", runtime))
+        digest = worker.hashlib.sha256(b"original").hexdigest()
+        self.enterContext(mock.patch.object(worker, "QUALIFIED_SHA256", digest))
+        self.enterContext(mock.patch.object(worker, "UID", os.getuid()))
+        self.enterContext(mock.patch.object(worker, "metadata", return_value=vm))
+        self.enterContext(mock.patch.object(worker, "directory", return_value=worker.ExitStack()))
+        self.enterContext(mock.patch.object(worker, "state_device", return_value=55))
+        self.enterContext(mock.patch.object(worker, "read_identity", return_value=self.identity))
+        self.enterContext(mock.patch.object(worker, "check_uuid"))
+        self.enterContext(mock.patch.object(worker, "checked_child", return_value=mock.Mock(st_uid=os.getuid(), st_mode=0o700)))
+        self.enterContext(mock.patch.object(worker, "fetch", return_value=self.bundle))
+        clock = self.enterContext(mock.patch.object(worker, "datetime", wraps=dt.datetime))
+        for expired in (False, True):
+            runtime.write_bytes(b"original")
+
+            def rotate(*_):
+                temp = root / "new"
+                temp.write_bytes(b"replacement")
+                temp.replace(runtime)
+                if expired:
+                    clock.now.return_value = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=400)
+
+            def launch(fd, *_):
+                self.assertEqual(os.pread(fd, 16, 0), b"original")
+
+            calls = iter([lambda *_: None, rotate])
+            with mock.patch.object(worker, "check_attachment", side_effect=lambda vm: next(calls)(vm)), \
+                 mock.patch.object(worker, "launch", side_effect=launch) as start:
+                if expired:
+                    with self.assertRaises(ValueError):
+                        worker.serve()
+                    start.assert_not_called()
+                else:
+                    worker.serve()
+                    start.assert_called_once()
 
     def test_metadata_mismatch(self):
         for key, bad in [

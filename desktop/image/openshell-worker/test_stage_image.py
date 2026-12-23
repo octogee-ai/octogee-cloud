@@ -246,6 +246,17 @@ class OfflineImage(unittest.TestCase):
         vendor.write_text("untouched")
         alias.symlink_to("/usr/lib/systemd/system/ssh.service")
         original = alias.lstat()
+        read = os.readlink
+
+        def cancel(name, **kwargs):
+            result = read(name, **kwargs)
+            if name == stage_image.SSH_ALIAS and self.worker.exists():
+                signal.raise_signal(signal.SIGTERM)
+            return result
+
+        with mock.patch.object(os, "readlink", cancel):
+            self.reject()
+        self.assertTrue(os.path.samestat(alias.lstat(), original))
         with mock.patch.object(os, "replace", side_effect=OSError("cannot replace alias")) as broken:
             self.reject()
             self.assertTrue(broken.called)

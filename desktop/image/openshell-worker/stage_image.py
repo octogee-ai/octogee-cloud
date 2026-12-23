@@ -220,14 +220,14 @@ def install(root, interrupted):
             if unit != SSH_ALIAS or not alias:
                 link(UNITS, unit, "/dev/null")
         link(WANTS, "openshell-worker.service", "../openshell-worker.service")
-        # Check after registering every undo, before atomic publication.
-        if interrupted():
-            raise InterruptedError("staging canceled")
         if alias:
             # The one pre-existing entry stays untouched until the final
             # atomic replacement. A failed rename leaves the alias intact.
             link(WORKER, SSH_ALIAS, "/dev/null")
             require(os.readlink(SSH_ALIAS, dir_fd=dirs[UNITS]) == SSH_VENDOR)
+        if interrupted():
+            raise InterruptedError("staging canceled")
+        if alias:
             os.replace(SSH_ALIAS, SSH_ALIAS, src_dir_fd=dirs[WORKER], dst_dir_fd=dirs[UNITS])
         rollback.pop_all()
 

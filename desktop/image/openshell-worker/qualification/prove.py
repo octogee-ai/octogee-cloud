@@ -178,6 +178,9 @@ class Qualification(unittest.TestCase):
                         self.denied(creds, "GetCurrentUser", grpc.StatusCode.PERMISSION_DENIED)
                     finally:
                         listener.stop(0).wait()
+                else:
+                    # Compare persisted IDs, payloads and grants before any repair.
+                    self.assertTrue(records(state / "gateway.db") == active, "restart changed the active inventory")
                 self.assertEqual(identity, startup)
                 listener = worker.expose(ADDRESS, bundle, channel, state / "gateway.db", startup)
                 try:
@@ -185,6 +188,9 @@ class Qualification(unittest.TestCase):
                     self.denied(creds, "CreateWorkspace", grpc.StatusCode.PERMISSION_DENIED)
                     run_controller(root, stage, check)
                     self.assertIsNone(proc.poll())
+                    if stage == "keep":
+                        active = records(state / "gateway.db")
+                        self.assertEqual(len(active), len(baseline) + 2)
                 finally:
                     listener.stop(0).wait()
         self.assertEqual(worker.verify_inventory(state / "gateway.db"), startup)
