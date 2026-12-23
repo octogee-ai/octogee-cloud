@@ -283,6 +283,17 @@ func testConcurrentSharedDrainAdmission(t *testing.T, d *deploymentReconciler, f
 	if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {
 		t.Fatal("accepted a mounted user whose move is no longer open")
 	}
+	const freshOpID = "concurrent-fresh-move"
+	check(db.Journal.CreateOperation(ctx, rec{
+		"id": freshOpID, "kind": "migrate-user", "status": "running", "origin": "automatic", "createdAt": 13, "createdBy": "glm-controller-placement-policy", "steps": []any{},
+		"inputUid": livePeerUID,
+		"input":    rec{"source": "continuous-placement-policy", "uid": livePeerUID, "userSlug": livePeerSlug, "fromGatewayId": from, "toGatewayId": to},
+		"output":   rec{"sharedMoveVersion": "1"},
+	}))
+	if d.checkMoveEndpoint(ctx, to, dstPod, nil, &incoming) == nil {
+		t.Fatal("accepted the mounted user of a failed move for a new move that transferred nothing")
+	}
+	check(db.Journal.DeleteOperation(ctx, freshOpID))
 	check(db.Journal.PatchOperation(ctx, livePeerOpID, rec{"status": "running"}, nil))
 	dstGate.customers = []string{completedSlug, peerSlug}
 	check(db.MigrationTasks.Claim(ctx, platformstate.MigrationTransferTask{

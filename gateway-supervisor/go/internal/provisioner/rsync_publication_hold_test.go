@@ -455,6 +455,9 @@ func TestSharedFinishPreservesMigratingInPinUntilCutover(t *testing.T) {
 
 	d := &sharedDelivery{m: m, scope: scope, claim: claim, a: activation, tx: tx}
 	// Step 1: d.finish() completes on the Shared target before commitSharedCutover runs.
+	activationPath := filepath.Join(dstRoot, ".octogee-migration-activation", "alice", "activation.json")
+	activationReceipt, err := os.ReadFile(activationPath)
+	check(err)
 	check(d.finish(ctx, false))
 
 	if !HasMountedMarker(l.CustomersDir, "alice") {
@@ -480,6 +483,8 @@ func TestSharedFinishPreservesMigratingInPinUntilCutover(t *testing.T) {
 		t.Fatal("expected migrating-in pin to remain present until post-cutover verification")
 	}
 
+	slot, err := publicationFile(dstRoot, "alice", "publishing")
+	check(err)
 	pub, key := testEd25519Pair(t)
 	restarted := &MigrationHTTPState{
 		GatewayID: "dst", PublicKey: pub, OpenClawDir: dstRoot, LookupEnv: env, RPC: rpc, Runtime: NewRuntimeTracker(), Lifecycle: l,
@@ -493,6 +498,13 @@ func TestSharedFinishPreservesMigratingInPinUntilCutover(t *testing.T) {
 			"transferAttemptId": fmt.Sprintf("attempt-%d", attempt), "transferAttempt": attempt,
 		}, status)
 	}
+	check(os.WriteFile(activationPath, activationReceipt, 0600))
+	retry("mig-pin", 1, http.StatusConflict)
+	check(os.Mkdir(slot, 0700))
+	retry("mig-pin", 1, http.StatusConflict)
+	check(os.Remove(activationPath))
+	retry("mig-pin", 1, http.StatusConflict)
+	check(os.Remove(slot))
 	if got := retry("mig-pin", 2, http.StatusOK); got["finished"] != true || got["imported"] != true || got["port"] != nil {
 		t.Fatalf("retry of a finished import was not recognised: %v", got)
 	}

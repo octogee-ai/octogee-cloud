@@ -140,6 +140,14 @@ func collectConcurrentPeers(ops []platformstate.OperationRecord, from, to, targe
 	return byUID, bySlug, byOpID, true
 }
 
+func finalImportAttempted(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, slug, from, to string) (bool, error) {
+	task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+op.ID, "final"))
+	if err != nil || task == nil {
+		return false, err
+	}
+	return task.MigrationID == "mig-"+op.ID && task.Slug == slug && task.SourceGatewayID == from && task.TargetGatewayID == to && task.Attempt > 0, nil
+}
+
 // For a Builder move or Shared-to-Shared departure there is no common drain
 // source for existing pins. Each peer must name its own completed operation,
 // including the exact original source and epoch.
@@ -221,7 +229,11 @@ func confirmImportPins(ctx context.Context, tx *platformstate.Store, id, pod str
 						return errImportPending
 					}
 					if !activeLiveTaskBySlug[slug] {
-						if betweenAttempts != "" {
+						attempted, err := finalImportAttempted(ctx, tx, peer, slug, from, id)
+						if err != nil {
+							return err
+						}
+						if !attempted || betweenAttempts != "" {
 							return errImportPending
 						}
 						betweenAttempts = slug
