@@ -217,6 +217,8 @@ func TestPostgresExternalCleanup(t *testing.T) {
 	// Retry after a partial cleanup. Only the reserved repo provisioned for the
 	// project-coaches role remains. A missing repository is an idempotent 404.
 	coachesRemain := true
+	// A closing overtook the setup of this agent, so no credential is stored.
+	halfAgentRemains, halfAgentErasable := true, false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -229,7 +231,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
-			case "/api/v1/repos/alice/workspace", "/api/v1/repos/alice/system_config", "/api/v1/repos/alice/custom":
+			case "/api/v1/repos/alice/workspace", "/api/v1/repos/alice/system_config", "/api/v1/repos/alice/custom", "/api/v1/repos/alice/half":
 			default:
 				t.Errorf("unexpected repository deletion: %s", r.URL.Path)
 			}
@@ -254,6 +256,24 @@ func TestPostgresExternalCleanup(t *testing.T) {
 			}
 			w.WriteHeader(404)
 			return
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v4/users/username/alice-proj-half-coach":
+			if halfAgentRemains {
+				fmt.Fprint(w, `{"id":"half-agent","is_bot":true}`)
+				return
+			}
+		case "GET /api/v4/users/username/alice-proj-sample-coach":
+			fmt.Fprint(w, `{"id":"person","is_bot":false}`)
+			return
+		case "DELETE /api/v4/users/person":
+			t.Error("deleted a person who has the name of an agent")
+		case "DELETE /api/v4/users/half-agent":
+			if !halfAgentErasable {
+				w.WriteHeader(500)
+				return
+			}
+			halfAgentRemains = false
 		}
 		if r.URL.Query().Has("versions") {
 			fmt.Fprint(w, "<ListVersionsResult/>")
@@ -287,7 +307,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
  VALUES ('d1',1,'u1','alice','suspending','operator',1,2,'erase','suspend','shared-old'),
  ('d2',1,'u2',null,'suspending','operator',1,2,'erase2','suspend2',null);
  INSERT INTO $schema.workspaces(slug,id,owner_uid,channel_host_team_id) VALUES ('alice','ws','u1','team');
- INSERT INTO $schema.workspace_projects(workspace_slug,project_slug,owner_uid,git_repo) VALUES ('alice','sample','u1','custom');
+ INSERT INTO $schema.workspace_projects(workspace_slug,project_slug,owner_uid,git_repo) VALUES ('alice','sample','u1','custom'),('alice','half','u1',null);
  INSERT INTO $schema.workspace_channels(workspace_slug,channel_id,kind,channel_host_channel_id) VALUES ('alice','admin','O','admin-channel');
  INSERT INTO $schema.user_agent_identities(uid) VALUES ('u1');
  INSERT INTO $schema.channel_identities(channel_provider,channel_installation,external_user_id,owner_kind,owner_id)
@@ -319,8 +339,22 @@ func TestPostgresExternalCleanup(t *testing.T) {
 	check(db.Jobs.PatchDeletion(ctx, job.DeletionID, map[string]any{"cleanupContext": data}, nil))
 	job = load("d1")
 	check(d.blockUserSignIn(ctx, job))
+	if err := d.revokeUserCredentials(ctx, job); err == nil {
+		t.Fatal("a failed removal of an agent without a credential was not reported")
+	}
+	if err := d.verifyUserExternal(ctx, job); err == nil {
+		t.Fatal("remaining agent without a credential accepted")
+	}
+	mu.Lock()
+	halfAgentErasable = true
+	mu.Unlock()
 	check(d.revokeUserCredentials(ctx, job))
 	check(d.revokeUserCredentials(ctx, job))
+	mu.Lock()
+	if halfAgentRemains {
+		t.Fatal("the agent without a credential remains")
+	}
+	mu.Unlock()
 	var names []string
 	check(pool.QueryRow(ctx, d.cleanupSQL(`SELECT ARRAY(SELECT name FROM $schema.runtime_secrets)`)).Scan(&names))
 	if !slices.Equal(names, []string{"byosub-u2-google"}) {

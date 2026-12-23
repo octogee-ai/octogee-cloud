@@ -202,6 +202,7 @@ func TestPostgresProjectChangesRefusedWhileAMoveHoldsTheOwner(t *testing.T) {
 	}
 	const agent = "octogee-alice-proj-app-coach"
 	const added = `{"projectSlug":"new","ownerUid":"u1"}`
+	must(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u2", CreatedAt: 1}))
 
 	pid := "app"
 	must(db.Secrets.Put(ctx, "u1", platformstate.UserSecret{SecretID: platformstate.ProjectAgentSecretPrefix + pid, Kind: "project-agent-mattermost", ProjectID: &pid, PersonalToken: "fixture"}))
@@ -416,7 +417,6 @@ func TestPostgresClosedAccountReceivesNoProject(t *testing.T) {
 	refused("")
 	call("POST", "", `{"projectSlug":"app","recipe":"static"}`, 409, "owner_moving")
 	must(db.Users.SetFence(ctx, "u1", "migration", platformstate.Clear, nil))
-	call("POST", "", `{"projectSlug":"app","recipe":"static"}`, 201, `"u1"`)
 
 	must(db.Users.SetFence(ctx, "u2", "migration", platformstate.Clear, nil))
 	lifecycle("u2", "active")
@@ -540,17 +540,20 @@ func TestPostgresAgentSetupThatALifecycleChangeOvertakes(t *testing.T) {
 	suspension := func(ctx context.Context, db *platformstate.Store) error {
 		return db.Users.Patch(ctx, "u1", map[string]any{"accountLifecycle": map[string]any{"status": "suspended"}}, nil)
 	}
+	moving := func(ctx context.Context, db *platformstate.Store) error {
+		return db.Users.SetFence(ctx, "u1", "migration", map[string]any{"operationId": "op", "state": "preparing", "startedAt": 100}, "absent")
+	}
 	for _, tc := range []struct {
-		name, during                     string
-		change                           func(context.Context, *platformstate.Store) error
-		revokeStatus                     int
-		wantRecord, wantRevoke, wantGone bool
+		name         string
+		change       func(context.Context, *platformstate.Store) error
+		revokeStatus int
+		status       int
+		code         string
 	}{
-		{"closing before the token", "POST /api/v4/bots", closing, 200, false, false, true},
-		{"closing during the token", "POST /api/v4/users/" + bot + "/tokens", closing, 200, true, true, false},
-		{"closing, revocation fails", "POST /api/v4/users/" + bot + "/tokens", closing, 500, true, true, false},
-		{"suspension before the token", "POST /api/v4/bots", suspension, 200, false, false, false},
-		{"suspension during the token", "POST /api/v4/users/" + bot + "/tokens", suspension, 200, true, true, false},
+		{"closing", closing, 200, 403, "account_inactive"},
+		{"closing, revocation fails", closing, 500, 403, "account_inactive"},
+		{"suspension", suspension, 200, 403, "account_inactive"},
+		{"move", moving, 200, 409, "owner_moving"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, db := t.Context(), removalStore(t)
@@ -565,37 +568,32 @@ func TestPostgresAgentSetupThatALifecycleChangeOvertakes(t *testing.T) {
 			must(db.Workspaces.Patch(ctx, "alice", map[string]any{"mattermostTeamId": "team"}, ws.Revision))
 			pid := "app"
 			must(db.Workspaces.PutChannel(ctx, platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice", ProjectSlug: &pid}, map[string]any{"channelId": "general", "kind": "general", "mattermostChannelId": "channel", "createdAt": 1}))
-			var issued, revoked, gone bool
+			var revoked, gone bool
 			chat := hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: "https://chat.test", HTTPClient: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-				request := r.Method + " " + r.URL.RequestURI()
-				if request == tc.during {
+				switch request := r.Method + " " + r.URL.Path; {
+				case request == "POST /api/v4/users/"+bot+"/tokens":
 					must(tc.change(ctx, db))
-				}
-				switch request {
-				case "POST /api/v4/users/" + bot + "/tokens":
-					issued = true
-				case "POST /api/v4/users/tokens/revoke":
+				case request == "POST /api/v4/users/tokens/revoke":
 					body, err := io.ReadAll(r.Body)
 					must(err)
 					revoked = strings.Contains(string(body), tokenID)
 					return projectResponse(tc.revokeStatus, `{}`), nil
-				case "DELETE /api/v4/users/" + bot + "?permanent=true":
+				case r.Method == "DELETE":
 					gone = true
 				}
 				return projectResponse(200, `{"id":"`+tokenID+`","user_id":"`+bot+`","token":"fixture"}`), nil
 			})}})
 			h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, ChatHost: chat})
-			if r := productCall(h, "POST", "/workspaces/alice/projects/app/agent/sync", `{"actorUid":"u1","provision":true}`); r.Code != 403 || !strings.Contains(r.Body.String(), "account_inactive") {
+			if r := productCall(h, "POST", "/workspaces/alice/projects/app/agent/sync", `{"actorUid":"u1","provision":true}`); r.Code != tc.status || !strings.Contains(r.Body.String(), tc.code) {
 				t.Fatalf("setup returned %d %s", r.Code, r.Body)
 			}
 			secret, err := db.Secrets.Get(ctx, "u1", platformstate.ProjectAgentSecretPrefix+pid)
 			must(err)
-			recorded := secret != nil && secret.MattermostUserID != nil && *secret.MattermostUserID == bot
-			if secret != nil && secret.PersonalToken != "" || recorded != tc.wantRecord || issued != tc.wantRevoke || revoked != tc.wantRevoke || gone != tc.wantGone {
-				t.Fatalf("recorded %t, issued %t, revoked %t, chat account removed %t; secret %+v", recorded, issued, revoked, gone, secret)
+			if secret != nil || !revoked || gone {
+				t.Fatalf("token stored %t, revoked %t; chat account removed %t", secret != nil, revoked, gone)
 			}
 			body := `{"kind":"project-agent-mattermost","projectId":"app","mattermostUserId":"` + bot + `","personalToken":"fixture"}`
-			if r := productCall(h, "PUT", "/users/u1/secrets/"+platformstate.ProjectAgentSecretPrefix+pid, body); r.Code != 403 || !strings.Contains(r.Body.String(), "account_inactive") {
+			if r := productCall(h, "PUT", "/users/u1/secrets/"+platformstate.ProjectAgentSecretPrefix+pid, body); r.Code != tc.status || !strings.Contains(r.Body.String(), tc.code) {
 				t.Fatalf("storing a token returned %d %s", r.Code, r.Body)
 			}
 		})

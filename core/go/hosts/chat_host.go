@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -68,6 +69,13 @@ type ChannelEraseSpec struct {
 	OwnerUserID string
 	ChannelIDs  []string
 	UserIDs     []string
+	// Bots names bot accounts whose ids were never stored.
+	Bots []string
+}
+
+// ProjectAgentUsername names the chat account of a project's agent.
+func ProjectAgentUsername(workspaceSlug, projectSlug string) string {
+	return workspaceSlug + "-proj-" + projectSlug + "-coach"
 }
 
 type ChatHostConfig struct {
@@ -576,6 +584,31 @@ func (c *MattermostChatHost) UserExists(ctx context.Context, userID string) (boo
 	return true, nil
 }
 
+// BotID returns the id of the bot with this username, or "" if there is none.
+func (c *MattermostChatHost) BotID(ctx context.Context, username string) (string, error) {
+	resp, data, err := c.rawFetch(ctx, http.MethodGet, "/users/username/"+url.PathEscape(username), nil)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return "", nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("mm bot lookup %s failed: %d %s", username, resp.StatusCode, string(data))
+	}
+	var user struct {
+		ID    string `json:"id"`
+		IsBot bool   `json:"is_bot"`
+	}
+	if err := json.Unmarshal(data, &user); err != nil || user.ID == "" {
+		return "", fmt.Errorf("mm bot lookup %s returned an invalid user", username)
+	}
+	if !user.IsBot {
+		return "", nil
+	}
+	return user.ID, nil
+}
+
 func (c *MattermostChatHost) tolerantDelete(ctx context.Context, path, label string) error {
 	resp, data, err := c.rawFetch(ctx, http.MethodDelete, path, nil)
 	if err != nil {
@@ -639,7 +672,17 @@ func (c *MattermostChatHost) Erase(ctx context.Context, spec ChannelEraseSpec) e
 			return err
 		}
 	}
-	for _, uid := range spec.UserIDs {
+	users := slices.Clone(spec.UserIDs)
+	for _, name := range spec.Bots {
+		id, err := c.BotID(ctx, name)
+		if err != nil {
+			return err
+		}
+		if id != "" && !slices.Contains(users, id) {
+			users = append(users, id)
+		}
+	}
+	for _, uid := range users {
 		if err := c.tolerantDelete(ctx, "/users/"+url.PathEscape(uid)+"?permanent=true", "user "+uid); err != nil {
 			return err
 		}

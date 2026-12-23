@@ -35,6 +35,16 @@ type userCleanup struct {
 	Artifacts  []string `json:"chatArtifactIds"`
 }
 
+// projectBots names the chat accounts of the workspace's project agents. A
+// setup that a closing overtook leaves one without a stored credential.
+func (c userCleanup) projectBots() []string {
+	bots := make([]string, 0, len(c.Projects))
+	for _, project := range c.Projects {
+		bots = append(bots, hosts.ProjectAgentUsername(c.Slug, project))
+	}
+	return bots
+}
+
 func platformCredentialNames(uid, slug string) []string {
 	names := []string{}
 	if slug != "" {
