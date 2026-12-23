@@ -139,28 +139,48 @@ func testRepairedSharedRetry(t *testing.T, d *deploymentReconciler, parent platf
 	if verifyRepairedRetry(ctx, db, s, pods[0], dst, at) == nil || verifyRepairedRetry(ctx, db, s, src, changed, at) == nil {
 		t.Fatal("old source image or replacement destination accepted")
 	}
-	probe := errors.New("rollback negative fixture")
-	for _, field := range []string{"receipt", "assignment", "transfer", "pending demand", "missing lease"} {
-		err := db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.retry-proof"}, func(tx *platformstate.Store) error {
-			switch field {
-			case "assignment":
-				check(tx.Gateways.PatchAssignment(ctx, gw, s.Request.UID, recoveryMap{"epoch": s.Request.Epoch + 1}, nil))
-			case "transfer":
-				check(tx.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: s.Request.UID, MigrationID: s.Request.MigrationID, Slug: s.Request.Slug, SourceGatewayID: gw, TargetGatewayID: to, SnapshotAt: at, Records: []any{}, Skipped: []any{}}))
-			case "receipt":
-				check(tx.Users.SetFence(ctx, s.Request.UID, "pendingNativeSchedulerRetirement", recoveryMap{"uid": s.Request.UID}, before.Fences.PendingNativeSchedulerRetirement))
-			case "pending demand":
-				check(tx.Users.SetActivationLease(ctx, uid, recoveryMap{"status": "parked", "generation": 1, "leaseId": "repaired-lease", "targetGatewayId": "gw-parked-" + slug, "pendingDemand": recoveryMap{"requestedAt": at}}, platformstate.ActivationLeaseFence{}))
-			case "missing lease":
-				check(tx.Users.SetActivationLease(ctx, uid, platformstate.Clear, platformstate.ActivationLeaseFence{}))
-			}
-			if err := verifyRepairedRetry(ctx, tx, s, src, dst, at); err == nil {
-				t.Fatalf("accepted changed %s", field)
-			}
-			return probe
-		})
-		if !errors.Is(err, probe) {
-			t.Fatal(err)
+	lease := func(l any) {
+		t.Helper()
+		check(db.Users.SetActivationLease(ctx, uid, l, platformstate.ActivationLeaseFence{}))
+	}
+	custody := before.Fences.PendingNativeSchedulerRetirement
+	unsigned := recoveryMap{"uid": uid}
+	parentTransfer := "mig-" + parent.ID
+	for _, tc := range []struct {
+		name         string
+		change, undo func()
+	}{
+		{"receipt", func() {
+			check(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", unsigned, custody))
+		}, func() {
+			check(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", custody, unsigned))
+		}},
+		{"assignment", func() {
+			check(db.Gateways.PatchAssignment(ctx, gw, uid, recoveryMap{"epoch": s.Request.Epoch + 1}, nil))
+		}, func() {
+			check(db.Gateways.PatchAssignment(ctx, gw, uid, recoveryMap{"epoch": s.Request.Epoch}, nil))
+		}},
+		{"transfer", func() {
+			check(db.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: uid, MigrationID: parentTransfer, Slug: slug, SourceGatewayID: gw, TargetGatewayID: to, SnapshotAt: at, Records: []any{}, Skipped: []any{}}))
+		}, func() {
+			_, err := db.Pool().Exec(ctx, "DELETE FROM "+db.Schema()+".schedule_transfers WHERE uid=$1", uid)
+			check(err)
+		}},
+		{"pending demand", func() {
+			lease(recoveryMap{"status": "parked", "generation": 1, "leaseId": "repaired-lease", "targetGatewayId": "gw-parked-" + slug, "pendingDemand": recoveryMap{"requestedAt": at}})
+		}, func() { lease(before.ActivationLease) }},
+		{"Builder request", func() {
+			lease(recoveryMap{"status": "requested", "generation": 2, "leaseId": "next-lease", "sourceGatewayId": gw, "sourceAssignmentEpoch": s.Request.Epoch})
+		}, func() { lease(before.ActivationLease) }},
+		{"missing lease", func() { lease(platformstate.Clear) }, func() { lease(before.ActivationLease) }},
+	} {
+		tc.change()
+		if err := verifyRepairedRetry(ctx, db, s, src, dst, at); err == nil {
+			t.Errorf("accepted changed %s", tc.name)
+		}
+		tc.undo()
+		if err := verifyRepairedRetry(ctx, db, s, src, dst, at); err != nil {
+			t.Fatalf("%s: still refused after it was restored: %v", tc.name, err)
 		}
 	}
 	if _, err := sharedPlanProof(ctx, db, s, src, dst, at); err == nil {

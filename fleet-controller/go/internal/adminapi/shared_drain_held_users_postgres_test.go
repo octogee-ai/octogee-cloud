@@ -85,11 +85,20 @@ func (f sharedDrainFixture) arrive(uid string) {
 
 func (f sharedDrainFixture) enqueue(uid string) (int, placementRow) {
 	f.t.Helper()
+	return f.request(uid, placementSource, true)
+}
+
+func (f sharedDrainFixture) request(uid, source string, drain bool) (int, placementRow) {
+	f.t.Helper()
 	m := f.move(uid)
-	body, err := json.Marshal(placementRow{
-		"slug": m.Slug, "fromGatewayId": m.From, "toGatewayId": m.To, "source": m.Source, "operationId": m.ID,
-		"expectedTargetUsersAtMost": 5, "sharedDrain": placementRow{"pairedTargetGatewayId": drainTarget},
-	})
+	fields := placementRow{
+		"slug": m.Slug, "fromGatewayId": m.From, "toGatewayId": m.To, "source": source, "operationId": m.ID,
+		"expectedTargetUsersAtMost": 5,
+	}
+	if drain {
+		fields["sharedDrain"] = placementRow{"pairedTargetGatewayId": drainTarget}
+	}
+	body, err := json.Marshal(fields)
 	f.check(err)
 	server := NewServer(ServerDeps{Store: f.db, Now: func() time.Time { return time.UnixMilli(f.now) },
 		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
@@ -234,5 +243,53 @@ func TestPostgresSharedDrainRefusalScope(t *testing.T) {
 				t.Fatalf("got %d %v, want 409 %s", status, reply, tc.reason)
 			}
 		})
+	}
+}
+
+func TestPostgresHeldUserCodesBelongToTheirRequest(t *testing.T) {
+	const uid = "first"
+	patch := func(f sharedDrainFixture, row placementRow) {
+		f.check(f.db.Users.Patch(f.t.Context(), uid, row, nil))
+	}
+	for _, tc := range []struct {
+		name                    string
+		drain, placement, lease string
+		arrange                 func(f sharedDrainFixture, source string)
+	}{
+		{"operator manages the user", "user-held", "user-held", "assignment-changed", func(f sharedDrainFixture, _ string) {
+			patch(f, placementRow{"openclaw": placementRow{"status": "complete", "managedBy": "operator"}})
+		}},
+		{"earlier move failed", "migration-terminal", "migration-terminal", "assignment-changed", func(f sharedDrainFixture, source string) {
+			f.priorMove(uid, nil, placementRow{"source": source})
+		}},
+		{"account is suspended", "user-held", "account-not-interactive", "account-not-interactive", func(f sharedDrainFixture, _ string) {
+			patch(f, placementRow{"accountLifecycle": placementRow{"status": "suspended"}})
+		}},
+		{"user setup is not complete", "user-held", "user-held", "assignment-changed", func(f sharedDrainFixture, _ string) {
+			patch(f, placementRow{"openclaw": placementRow{"status": "provisioning"}})
+		}},
+	} {
+		for _, request := range []struct {
+			name, source, reason string
+			drain                bool
+		}{
+			{"drain", placementSource, tc.drain, true},
+			{"placement", placementSource, tc.placement, false},
+			{"lease", leaseSource, tc.lease, false},
+		} {
+			t.Run(tc.name+"/"+request.name, func(t *testing.T) {
+				f := newSharedDrainFixture(t)
+				f.settled(uid, "ada")
+				tc.arrange(f, request.source)
+				status, reply := f.request(uid, request.source, request.drain)
+				if status != 409 || reply["reasonCode"] != request.reason {
+					t.Fatalf("got %d %v, want 409 %s", status, reply, request.reason)
+				}
+				// The placement client retries a lease move on this exact text.
+				if tc.name == "user setup is not complete" && request.source == leaseSource && reply["reason"] != "migration endpoints not settled" {
+					t.Fatalf("lost the text of the timed retry: %v", reply)
+				}
+			})
+		}
 	}
 }
