@@ -44,6 +44,8 @@ initdb -D "$work/db" -A trust --no-locale -E UTF8 >/dev/null
 pg_ctl -D "$work/db" -o "-k $work/socket -h '' -p 5432" -l "$work/log" -w start
 export PGHOST="$work/socket" PGPORT=5432
 createdb -h "$PGHOST" -p "$PGPORT" openshell_pool_test
+createuser -h "$PGHOST" -p "$PGPORT" --no-login cloudsqladmin
+createdb -h "$PGHOST" -p "$PGPORT" -O cloudsqladmin cloudsqladmin
 if psql -X -h "$PGHOST" -p "$PGPORT" -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql; then
   echo 'Bootstrap allowed cross-database PUBLIC access' >&2
   exit 1

@@ -34,17 +34,18 @@ import (
 const podListen = "${POD_IP}:9443"
 
 type config struct {
-	AdminPins       map[string]string        `json:"adminPins,omitempty"`
-	ProjectID       string                   `json:"projectId,omitempty"`
-	Environment     string                   `json:"environment"`
-	Listen          string                   `json:"listen"`
-	ClientCA        string                   `json:"clientCA"`
-	ServerCA        string                   `json:"serverCA,omitempty"`
-	ServerCert      string                   `json:"serverCert"`
-	ServerKey       string                   `json:"serverKey"`
-	DatabaseURLFile string                   `json:"databaseURLFile"`
-	Clients         []service.Principal      `json:"clients"`
-	Routes          map[string]worker.Config `json:"routes"`
+	serverRoots, clientRoots []byte
+	AdminPins                map[string]string        `json:"adminPins,omitempty"`
+	ProjectID                string                   `json:"projectId,omitempty"`
+	Environment              string                   `json:"environment"`
+	Listen                   string                   `json:"listen"`
+	ClientCA                 string                   `json:"clientCA"`
+	ServerCA                 string                   `json:"serverCA,omitempty"`
+	ServerCert               string                   `json:"serverCert"`
+	ServerKey                string                   `json:"serverKey"`
+	DatabaseURLFile          string                   `json:"databaseURLFile"`
+	Clients                  []service.Principal      `json:"clients"`
+	Routes                   map[string]worker.Config `json:"routes"`
 }
 
 func (c config) server(roots *x509.CertPool, h http.Handler) (*http.Server, error) {
@@ -146,6 +147,12 @@ func run(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
+	// The command is the private container's namespace init. Its exit
+	// tears down all workers, including after an unexpected CLI re-exec.
+	// Local qualification uses the library with disposable fixtures only.
+	if runtime.GOOS != "linux" || os.Getpid() != 1 {
+		return errors.New("run the TEST controller as PID 1 in its own Linux container")
+	}
 	roots := x509.NewCertPool()
 	pem, err := os.ReadFile(cfg.ClientCA)
 	if err != nil || !roots.AppendCertsFromPEM(pem) {
@@ -156,10 +163,15 @@ func run(ctx context.Context, path string) error {
 		return errors.New("invalid server key pair")
 	}
 	if cfg.Listen == podListen {
+		cfg.clientRoots = pem
+		cfg.serverRoots, err = os.ReadFile(cfg.ServerCA)
+		if err != nil {
+			return errors.New("missing serving trust roots")
+		}
 		if err := cfg.validatePodTLS(cert, time.Now()); err != nil {
 			return err
 		}
-		snapshots, err := os.MkdirTemp("", "pool-admin-")
+		snapshots, err := freshSnapshots(os.TempDir())
 		if err != nil {
 			return errors.New("cannot create private credential snapshot")
 		}
@@ -178,12 +190,6 @@ func run(ctx context.Context, path string) error {
 	}
 
 	// Validate transport before initializing persistent state.
-	// The command is the private container's namespace init. Its exit
-	// tears down all workers, including after an unexpected CLI re-exec.
-	// Local qualification uses the library with disposable fixtures only.
-	if runtime.GOOS != "linux" || os.Getpid() != 1 {
-		return errors.New("run the TEST controller as PID 1 in its own Linux container")
-	}
 	var api http.Handler
 	server, err := cfg.server(roots, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { api.ServeHTTP(w, r) }))
 	if err != nil {

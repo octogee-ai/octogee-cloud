@@ -5,7 +5,9 @@ import contextlib
 import datetime as dt
 import re
 import os
+import stat
 import subprocess
+from urllib.parse import quote
 
 import grpc
 from cryptography import x509
@@ -177,16 +179,46 @@ def stop_gateway(proc):
             proc.wait()
 
 
-def prepare_store(database, provision):
+def pristine(database, info):
+    # A private, exclusively held volume may contain an empty reservation
+    # from an interrupted first boot. Never reset initialized SQLite state.
+    return (
+        stat.S_ISREG(info.st_mode) and info.st_size == 0 and info.st_nlink == 1
+        and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600
+        and not any(os.path.lexists(str(database) + ext) for ext in ("-wal", "-shm", "-journal"))
+    )
+
+
+def rollback_store(database, identity):
+    try:
+        current = database.lstat()
+    except FileNotFoundError:
+        return
+    if (current.st_dev, current.st_ino) == identity and pristine(database, current):
+        database.unlink()
+
+
+def prepare_store(database, provision, rollback=None):
     pin = InventoryPin()
-    if provision:
-        # Create exactly once, before starting any gateway or driver.
-        # Never silently recreate missing state on normal restarts.
-        with database.open("xb") as stream:
-            info = os.fstat(stream.fileno())
-            pin.identity = info.st_dev, info.st_ino
-    else:
+    if not provision:
         pin.verify(database)
+        return pin
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    created = False
+    try:
+        fd = os.open(database, flags | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True
+    except FileExistsError:
+        if not pristine(database, database.lstat()):
+            raise
+        fd = os.open(database, flags)
+    with os.fdopen(fd, "rb+") as stream:
+        info = os.fstat(stream.fileno())
+        if not pristine(database, info) or not os.path.samestat(info, database.lstat()):
+            raise FileExistsError("not an empty private gateway store")
+        pin.identity = info.st_dev, info.st_ino
+        if created and rollback is not None:
+            rollback.callback(rollback_store, database, pin.identity)
     return pin
 
 
@@ -214,7 +246,8 @@ def gateway(binary, private, state, worker, *, provision=False):
         )
         subject = "openshell-pool-" + worker
         credentials = local_credentials(tls, subject)
-        store = prepare_store(database, provision)
+        rollback = stack.enter_context(contextlib.ExitStack())
+        store = prepare_store(database, provision, rollback)
         driver = start_driver(socket, database, pin=store)
         stack.callback(lambda: driver.stop(0).wait())
         proc = subprocess.Popen(
@@ -233,11 +266,12 @@ def gateway(binary, private, state, worker, *, provision=False):
                 "--compute-driver-socket",
                 socket,
                 "--db-url",
-                f"sqlite:{database}?mode=rw",
+                f"sqlite:{quote(str(database), safe='/')}?mode=rw",
             ],
             env=env,
         )
         stack.callback(stop_gateway, proc)
+        rollback.pop_all()
         channel = grpc.secure_channel("127.0.0.1:36546", credentials, options=OPTIONS)
         stack.callback(channel.close)
         grpc.channel_ready_future(channel).result(timeout=15)

@@ -132,6 +132,7 @@ def stage(root):
                     require(os.fstat(fd).st_size > 0)
                 elif executable:
                     require_worker_access(fd)
+                    require(os.fstat(fd).st_size > 0)
                 else:
                     return f.read()
 

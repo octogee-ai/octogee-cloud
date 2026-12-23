@@ -32,7 +32,7 @@ class OfflineImage(unittest.TestCase):
             path.write_text("# fixture")
             path.chmod(0o644)
         python = self.root / "usr/bin/python3.13"
-        python.touch()
+        python.write_bytes(b"fixture")
         python.chmod(0o755)
         for directory in (self.root, *self.root.rglob("*")):
             if directory.is_dir():
@@ -55,6 +55,10 @@ class OfflineImage(unittest.TestCase):
         self.assertEqual(set(self.root.rglob("*")), before)
         self.assertEqual([p.name for p in self.outside.iterdir()], ["sentinel"])
         self.assertEqual((self.outside / "sentinel").read_text(), "untouched")
+
+    def test_rejects_empty_interpreter(self):
+        (self.root / "usr/bin/python3.13").write_bytes(b"")
+        self.reject()
 
     def test_stages_only_bootstrap_on_clean_image(self):
         self.wants.rmdir()

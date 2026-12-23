@@ -61,8 +61,15 @@ func trustRoots(path string, now time.Time) (*x509.CertPool, error) {
 	if err != nil {
 		return nil, errors.New("missing trust bundle")
 	}
+	return parseRoots(data, now)
+}
+
+func parseRoots(data []byte, now time.Time) (*x509.CertPool, error) {
 	pool := x509.NewCertPool()
 	for len(bytes.TrimSpace(data)) > 0 {
+		if !bytes.HasPrefix(bytes.TrimSpace(data), []byte("-----BEGIN CERTIFICATE-----")) {
+			return nil, errors.New("invalid CA prefix")
+		}
 		block, rest := pem.Decode(data)
 		if block == nil || block.Type != "CERTIFICATE" {
 			return nil, errors.New("invalid CA bundle")
@@ -71,7 +78,7 @@ func trustRoots(path string, now time.Time) (*x509.CertPool, error) {
 		if err != nil || !ca.IsCA || (ca.KeyUsage != 0 && ca.KeyUsage&x509.KeyUsageCertSign == 0) {
 			return nil, errors.New("invalid trust anchor")
 		}
-		if !now.Before(ca.NotBefore) && now.Before(ca.NotAfter) {
+		if now.IsZero() || (!now.Before(ca.NotBefore) && now.Before(ca.NotAfter)) {
 			pool.AddCert(ca)
 		}
 		data = rest
@@ -107,14 +114,65 @@ func validatePair(pair tls.Certificate, roots *x509.CertPool, host string, usage
 
 // Readiness covers the shared serving identity only.
 func (c config) validatePodTLS(server tls.Certificate, now time.Time) error {
-	roots, err := trustRoots(c.ServerCA, now)
+	roots, err := parseRoots(c.serverRoots, now)
 	if err != nil || validatePair(server, roots, serviceDNS, x509.ExtKeyUsageServerAuth, now) != nil {
 		return errors.New("invalid pod serving identity")
 	}
-	if _, err := trustRoots(c.ClientCA, now); err != nil {
+	if _, err := parseRoots(c.clientRoots, now); err != nil {
 		return errors.New("invalid controller client CA")
 	}
 	return nil
+}
+
+// Only PID 1 calls this on the controller's private tmpfs. A container
+// restart keeps the pod volume, including files left by SIGKILL.
+func freshSnapshots(tmp string) (string, error) {
+	root := filepath.Join(tmp, "openshell-controller-credentials")
+	if err := os.RemoveAll(root); err != nil {
+		return "", err
+	}
+	return root, os.Mkdir(root, 0700)
+}
+
+// Verify structural trust even for an expired route. Accept only chains
+// that were valid at some point, never mismatched issuers or key usages.
+func validateRouteFiles(dir string, pair tls.Certificate, now time.Time) error {
+	if _, err := trustRoots(filepath.Join(dir, "ca.crt"), time.Time{}); err != nil {
+		return err
+	}
+	bundle, err := os.ReadFile(filepath.Join(dir, "admin-ca.crt"))
+	if err != nil {
+		return err
+	}
+	roots, err := parseRoots(bundle, time.Time{})
+	if err != nil {
+		return err
+	}
+	var at time.Time
+	for _, der := range pair.Certificate {
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			return err
+		}
+		if cert.NotBefore.After(at) {
+			at = cert.NotBefore
+		}
+	}
+	if !at.After(now) && validatePair(pair, roots, "", x509.ExtKeyUsageClientAuth, at) == nil {
+		return nil
+	}
+	for len(bytes.TrimSpace(bundle)) > 0 {
+		block, rest := pem.Decode(bundle)
+		ca, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return err
+		}
+		if !ca.NotBefore.After(now) && validatePair(pair, roots, "", x509.ExtKeyUsageClientAuth, ca.NotBefore) == nil {
+			return nil
+		}
+		bundle = rest
+	}
+	return errors.New("invalid worker admin chain")
 }
 
 // A mounted Secret may change between CLI calls. Snapshot it into a
@@ -153,6 +211,9 @@ func (c config) snapshotRoutes(root string, now time.Time) error {
 		pin := hex.EncodeToString(sum[:])
 		if pin != c.AdminPins[id] || seen[pin] {
 			return errors.New("worker admin pin mismatch")
+		}
+		if err := validateRouteFiles(dir, pair, now); err != nil {
+			return err
 		}
 		seen[pin] = true
 		route.ClientTLSDir = base

@@ -28,6 +28,7 @@ mock_provider "google" {
       current_status = "RUNNING"
       metadata = {
         octogee-worker-id         = "alpha"
+        octogee-boot-image-id     = "1234567890123456789"
         octogee-worker-realm      = "test-alpha"
         octogee-worker-mode       = "workspace-only"
         octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
@@ -295,6 +296,7 @@ run "reject_live_realm_drift" {
       current_status = "RUNNING"
       metadata = {
         octogee-worker-id         = "alpha"
+        octogee-boot-image-id     = "1234567890123456789"
         octogee-worker-realm      = "changed"
         octogee-worker-mode       = "workspace-only"
         octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
@@ -317,6 +319,7 @@ run "reject_live_address_drift" {
       current_status = "RUNNING"
       metadata = {
         octogee-worker-id         = "alpha"
+        octogee-boot-image-id     = "1234567890123456789"
         octogee-worker-realm      = "test-alpha"
         octogee-worker-mode       = "workspace-only"
         octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
@@ -339,6 +342,7 @@ run "reject_live_instance_id_drift" {
       current_status = "RUNNING"
       metadata = {
         octogee-worker-id         = "alpha"
+        octogee-boot-image-id     = "1234567890123456789"
         octogee-worker-realm      = "test-alpha"
         octogee-worker-mode       = "workspace-only"
         octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
@@ -379,4 +383,23 @@ run "reject_substituted_state_disk" {
     values = { disk_id = "654320" }
   }
   expect_failures = [data.google_compute_disk.initialized["alpha"]]
+}
+
+run "reject_missing_live_image" {
+  command = plan
+  override_data {
+    target = data.google_compute_instance.promoted["alpha"]
+    values = {
+      instance_id    = "456789012345"
+      current_status = "RUNNING"
+      metadata = {
+        octogee-worker-id         = "alpha"
+        octogee-worker-realm      = "test-alpha"
+        octogee-worker-mode       = "workspace-only"
+        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
+      }
+      network_interface = [{ network_ip = "10.128.0.44" }]
+    }
+  }
+  expect_failures = [data.google_compute_instance.promoted["alpha"]]
 }

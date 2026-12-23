@@ -51,6 +51,7 @@ func (c cursor) file() string { return fmt.Sprintf("batch-%019d", c.First) }
 // have no History, so only their latest acknowledgment can be proven.
 type acknowledgment struct {
 	cursor
+	Tail    *cursor       `json:"tail,omitempty"`
 	History []batchDigest `json:"history,omitempty"`
 }
 
@@ -67,7 +68,7 @@ func (a acknowledgment) advance(c cursor) acknowledgment {
 	if a.Last > 0 {
 		history = append(history, batchDigest{a.First, a.Digest})
 	}
-	return acknowledgment{c, history}
+	return acknowledgment{cursor: c, History: history, Tail: a.Tail}
 }
 
 type Journal struct {
@@ -109,6 +110,10 @@ func (j *Journal) Close() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.failed = true
+	if j.advanced != nil {
+		close(j.advanced)
+		j.advanced = nil
+	}
 	return errors.Join(j.root.Close(), j.lock.Close())
 }
 
@@ -199,6 +204,17 @@ func (j *Journal) recover() error {
 			return errStorage
 		}
 		j.pending = append(j.pending, info)
+	}
+	// A missing final batch is otherwise indistinguishable from a shorter
+	// queue. A crash may leave a complete batch just ahead of the checkpoint.
+	if ack.Tail != nil && *ack.Tail != ack.cursor && !slices.Contains(j.pending, *ack.Tail) {
+		return errStorage
+	}
+	tail := j.tail()
+	if ack.Tail == nil || *ack.Tail != tail {
+		j.ack.Tail = &tail
+		encoded, _ := json.Marshal(j.ack)
+		return j.save(checkpoint, encoded)
 	}
 	return j.lock.Sync()
 }
@@ -294,6 +310,14 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 		return ErrFull
 	}
 	if err := j.save(c.file(), raw); err != nil {
+		j.failed = true
+		return err
+	}
+	// Accept only after both the batch and the checkpoint naming its
+	// digest are durable. Never advance this commitment on an exact replay.
+	j.ack.Tail = &c
+	committed, _ := json.Marshal(j.ack)
+	if err := j.save(checkpoint, committed); err != nil {
 		j.failed = true
 		return err
 	}

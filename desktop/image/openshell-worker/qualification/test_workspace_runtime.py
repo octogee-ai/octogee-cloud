@@ -22,10 +22,16 @@ class Filter(unittest.TestCase):
         with self.assertRaises(ValueError):
             runtime.prepare_store(database, False)
         original = runtime.prepare_store(database, True)
+        self.assertEqual(runtime.prepare_store(database, True).identity, original.identity)
+        journal = root / "gateway.db-journal"
+        journal.touch()
         with self.assertRaises(FileExistsError):
             runtime.prepare_store(database, True)
+        journal.unlink()
         with closing(sqlite3.connect(database)) as db:
             db.executescript(SCHEMA)
+        with self.assertRaises(FileExistsError):
+            runtime.prepare_store(database, True)
         pin = runtime.prepare_store(database, False)
         self.assertEqual(pin.identity, original.identity)
         database.rename(root / "old")
@@ -36,6 +42,36 @@ class Filter(unittest.TestCase):
         database.unlink()
         with self.assertRaises(ValueError):
             runtime.prepare_store(database, False)
+
+    def test_retry_driver_bind_and_escape_store_url(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "store?#%"
+        root.mkdir()
+        database = root / "gateway.db"
+        with (
+            mock.patch.object(runtime.subprocess, "run"),
+            mock.patch.object(runtime, "local_credentials"),
+            mock.patch.object(runtime, "start_driver", side_effect=[OSError("bind"), mock.Mock()]),
+            mock.patch.object(runtime.subprocess, "Popen", side_effect=OSError("spawn")) as launch,
+        ):
+            for error in ("bind", "spawn"):
+                with self.assertRaisesRegex(OSError, error):
+                    with runtime.gateway("gateway", root, root, "alpha", provision=True):
+                        self.fail("gateway unexpectedly running")
+                self.assertFalse(database.exists())
+            self.assertTrue(launch.call_args.args[0][-1].endswith("store%3F%23%25/gateway.db?mode=rw"))
+
+    def test_rollback_preserves_replacement_and_started_database(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "gateway.db"
+        pin = runtime.prepare_store(database, True)
+        database.rename(root / "original")
+        database.touch(mode=0o600)
+        runtime.rollback_store(database, pin.identity)
+        self.assertTrue(database.exists())
+        pin = runtime.prepare_store(database, True)
+        database.write_bytes(b"initialized")
+        runtime.rollback_store(database, pin.identity)
+        self.assertEqual(database.read_bytes(), b"initialized")
 
     def test_private_leaf_uses_issuer_lifetime(self):
         tls = Path(self.enterContext(tempfile.TemporaryDirectory()))

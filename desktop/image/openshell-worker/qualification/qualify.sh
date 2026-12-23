@@ -58,7 +58,17 @@ venv/bin/python -B -m unittest test_workspace_driver test_workspace_runtime test
 unset PGSERVICE PGHOSTADDR PGOPTIONS PGDATABASE PGUSER
 export PGHOST="$work/socket" PGPORT=54830
 initdb -D db -A trust --no-locale -E UTF8 >/dev/null
-pg_ctl -D db -o "-k $PGHOST -h '' -p $PGPORT" -l "$work/pg.log" -w start
+# Defer cancellation through creation of the postmaster PID file.
+interrupted=0
+trap 'interrupted=143' TERM
+trap 'interrupted=130' INT
+trap 'interrupted=129' HUP
+(
+  trap '' TERM HUP INT
+  pg_ctl -D db -o "-k $PGHOST -h '' -p $PGPORT" -l "$work/pg.log" -w start
+)
+if (( interrupted )); then exit "$interrupted"; fi
+trap - TERM INT HUP
 createdb -h "$PGHOST" -p "$PGPORT" openshell_pool_test
 # Only this private fixture owns the maintenance database.
 psql -X -h "$PGHOST" -p "$PGPORT" -v ON_ERROR_STOP=1 -d postgres -c 'REVOKE CONNECT ON DATABASE postgres FROM PUBLIC'

@@ -288,6 +288,21 @@ class Worker(unittest.TestCase):
             self.assertEqual(json.loads((path / "identity.json").read_text()), self.identity)
             self.assertEqual((path / "data").stat().st_mode & 0o777, 0o700)
 
+    def test_failed_directory_cleanup_retains_binding(self):
+        with tempfile.TemporaryDirectory() as p:
+            path = Path(p)
+            self.simulate_volume(path)
+            with (
+                mock.patch.object(os, "fchown", side_effect=PermissionError),
+                mock.patch.object(os, "rmdir", side_effect=OSError),
+                self.assertRaises(OSError),
+            ):
+                worker.initialize(path, self.identity, os.getuid())
+            self.assertTrue((path / "data").is_dir())
+            self.assertEqual(json.loads((path / worker.PENDING).read_text()), self.identity)
+            worker.initialize(path, self.identity, os.getuid())
+            self.assertTrue((path / worker.MARKER).exists())
+
     def test_binding_rollback_preserves_substituted_directory(self):
         with tempfile.TemporaryDirectory() as p:
             path = Path(p)

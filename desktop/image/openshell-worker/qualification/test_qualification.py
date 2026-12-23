@@ -171,6 +171,20 @@ exec(sys.argv[-1])
     def test_shell_waits_for_terminated_proof_before_cleanup(self):
         self.check_shell_termination("proof")
 
+    def test_failed_kill_bounds_controller_wait(self):
+        proc = mock.Mock(pid=123)
+        proc.wait.side_effect = subprocess.TimeoutExpired("controller", 5)
+        with (
+            mock.patch.object(os, "killpg", side_effect=PermissionError),
+            mock.patch.object(prove, "group_running", return_value=True),
+            self.assertRaises(TimeoutError),
+        ):
+            prove.stop_controller(proc)
+        self.assertLessEqual(proc.wait.call_args.kwargs["timeout"], 5)
+
+    def test_shell_termination_during_database_startup(self):
+        self.check_shell_termination("startup")
+
     def test_shell_termination_during_database_shutdown(self):
         self.check_shell_termination("cleanup")
 
@@ -186,12 +200,21 @@ exec(sys.argv[-1])
 
         for name in ("curl", "tar", "sha256sum", "go", "createdb"):
             tool(name, "exit 0")
-        tool("initdb", "mkdir db; touch db/postmaster.pid")
+        tool("initdb", "mkdir db")
         tool("psql", 'case "$*" in *fail.sql*) exit 3;; esac')
         tool(
             "pg_ctl",
             """
 case "$*" in
+  *start*)
+    if [ "$STAGE" = startup ]; then
+      echo "$PWD" > "$SIGNALS/ready"
+      n=0
+      while [ ! -e "$SIGNALS/unblock" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
+      touch reaped
+    fi
+    touch db/postmaster.pid
+    ;;
   *stop*)
     if [ "$STAGE" = cleanup ]; then
       echo "$PWD" > "$SIGNALS/ready"
@@ -233,11 +256,11 @@ esac
             time.sleep(0.02)
         work = Path(ready.read_text().strip())
         self.assertTrue(work.is_absolute())
-        if stage == "cleanup":
+        if stage in ("startup", "cleanup"):
             os.killpg(shell.pid, signal.SIGTERM)
         else:
             shell.terminate()
-        if stage == "cleanup":
+        if stage in ("startup", "cleanup"):
             with self.assertRaises(subprocess.TimeoutExpired):
                 shell.wait(timeout=0.1)
             (root / "unblock").touch()

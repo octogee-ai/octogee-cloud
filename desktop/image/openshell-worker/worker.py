@@ -224,7 +224,11 @@ def publish(root):
 def undo_created(root, name, created, remove):
     # Never follow or delete a substituted entry. rmdir refuses nonempty
     # data, preserving it for inspection even if another writer appeared.
-    if PENDING not in os.listdir(root) and MARKER in os.listdir(root):
+    names = os.listdir(root)
+    if name == PENDING and "data" in names:
+        # Failed directory rollback must leave the binding for recovery.
+        return
+    if PENDING not in names and MARKER in names:
         # The exclusive rename committed even if interrupted before
         # ExitStack was disarmed. Preserve the published directory.
         return

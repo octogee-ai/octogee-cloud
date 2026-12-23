@@ -27,6 +27,7 @@ mock_provider "google" {
       current_status = "RUNNING"
       metadata = {
         octogee-worker-id         = "alpha"
+        octogee-boot-image-id     = "1234567890123456789"
         octogee-worker-realm      = "test-alpha"
         octogee-worker-mode       = "workspace-only"
         octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
@@ -71,6 +72,15 @@ variables {
       bootstrap_version   = 7
     }
   }
+}
+
+override_resource {
+  target = google_compute_disk.state["beta"]
+  values = { disk_id = "654323", self_link = "projects/example-test/zones/us-central1-a/disks/openshell-test-beta-state" }
+}
+override_data {
+  target = data.google_compute_disk.initialized["beta"]
+  values = { disk_id = "654323" }
 }
 
 run "provision_without_bootstrap_proof" {
@@ -172,7 +182,7 @@ run "provision_replacement_before_qualification" {
       }
       beta = {
         provision           = true
-        state_disk_id       = "654321"
+        state_disk_id       = "654323"
         expected_address    = "10.128.0.45"
         realm               = "test-beta"
         image_name          = "octogee-openshell-worker-def456"
@@ -225,7 +235,7 @@ run "promote_replacement" {
       }
       beta = {
         provision           = true
-        state_disk_id       = "654321"
+        state_disk_id       = "654323"
         expected_address    = "10.128.0.45"
         promotion           = { instance_id = "456789012346", bootstrap_version = 1 }
         realm               = "test-beta"
@@ -254,6 +264,7 @@ run "promote_replacement" {
       current_status = "RUNNING"
       metadata = {
         octogee-worker-id         = "beta"
+        octogee-boot-image-id     = "2234567890123456789"
         octogee-worker-realm      = "test-beta"
         octogee-worker-mode       = "workspace-only"
         octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-beta-bootstrap-g1/versions/1"
@@ -270,7 +281,9 @@ run "promote_replacement" {
     values = { source_image_id = "2234567890123456789", disk_id = "654322" }
   }
   assert {
-    condition     = length(output.helm_values.workers) == 2
+    condition = (length(output.helm_values.workers) == 2 &&
+      output.worker_state_disks.beta.disk_id == "654323" &&
+    google_compute_instance.worker["beta"].attached_disk[0].source == google_compute_disk.state["beta"].self_link)
     error_message = "Both qualified workers must be available for handoff."
   }
 }
@@ -292,7 +305,7 @@ run "withdraw_retired_worker" {
       }
       beta = {
         provision           = true
-        state_disk_id       = "654321"
+        state_disk_id       = "654323"
         expected_address    = "10.128.0.45"
         promotion           = { instance_id = "456789012346", bootstrap_version = 1 }
         realm               = "test-beta"
@@ -321,6 +334,7 @@ run "withdraw_retired_worker" {
       current_status = "RUNNING"
       metadata = {
         octogee-worker-id         = "beta"
+        octogee-boot-image-id     = "2234567890123456789"
         octogee-worker-realm      = "test-beta"
         octogee-worker-mode       = "workspace-only"
         octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-beta-bootstrap-g1/versions/1"
@@ -342,4 +356,54 @@ run "withdraw_retired_worker" {
     length(google_compute_disk.boot) == 2 && length(google_service_account.worker) == 2)
     error_message = "Withdrawing a route must preserve both workers' identities and disks."
   }
+}
+
+run "reject_original_state_disk_for_beta" {
+  command = plan
+  variables {
+    workers = {
+      alpha = {
+        promotion             = { instance_id = "456789012345", bootstrap_version = 7 }
+        provision             = true
+        state_disk_id         = "654321"
+        retained_boot_disk_id = "654321"
+        expected_address      = "10.128.0.44"
+        realm                 = "test-alpha"
+        image_name            = "octogee-openshell-worker-abc123"
+        image_id              = "1234567890123456789"
+        bootstrap_secret_id   = "openshell-test-alpha-bootstrap"
+        bootstrap_version     = 7
+      }
+      beta = {
+        provision           = true
+        state_disk_id       = "654321"
+        expected_address    = "10.128.0.45"
+        realm               = "test-beta"
+        image_name          = "octogee-openshell-worker-def456"
+        image_id            = "2234567890123456789"
+        bootstrap_secret_id = "openshell-test-beta-bootstrap"
+        bootstrap_version   = 1
+      }
+    }
+  }
+  override_data {
+    target = data.google_compute_image.worker["beta"]
+    values = {
+      image_id = "2234567890123456789"
+      labels   = { role = "openshell-worker", environment = "test", openshell = "0-1-12", mode = "workspace-only" }
+    }
+  }
+  override_resource {
+    target = google_compute_address.worker["beta"]
+    values = { address = "10.128.0.45" }
+  }
+  override_resource {
+    target = google_compute_instance.worker["beta"]
+    values = { instance_id = "456789012346", current_status = "RUNNING" }
+  }
+  override_resource {
+    target = google_compute_disk.boot["beta"]
+    values = { source_image_id = "2234567890123456789", disk_id = "654322" }
+  }
+  expect_failures = [data.google_compute_disk.initialized["beta"]]
 }

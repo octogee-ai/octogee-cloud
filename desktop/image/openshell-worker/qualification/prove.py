@@ -72,6 +72,7 @@ def group_running(pgid):
 
 
 def stop_controller(proc):
+    deadline = time.monotonic() + 5
     # The session leader is still our unreaped child. Keep its ID reserved
     # through the last group signal and until all descendants have stopped.
     try:
@@ -81,13 +82,15 @@ def stop_controller(proc):
             # Darwin returns EPERM for a group containing only a zombie.
             if group_running(proc.pid):
                 raise
-        deadline = time.monotonic() + 5
         while group_running(proc.pid):
             if time.monotonic() >= deadline:
                 raise TimeoutError("controller group survived shutdown")
             time.sleep(0.02)
     finally:
-        proc.wait()
+        try:
+            proc.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError("controller survived shutdown") from exc
 
 
 def run_controller(root, stage, check):

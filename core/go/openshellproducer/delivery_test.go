@@ -523,6 +523,69 @@ func TestCanceledRoundTripPreservesPendingEvidence(t *testing.T) {
 	}
 }
 
+func TestRecoveryRejectsMissingTail(t *testing.T) {
+	dir := privateDir(t)
+	j, err := Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seq := range []int64{1, 2} {
+		if err := j.Append([]usage.Event{observation(seq)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := j.root.Remove(j.tail().file()); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := Open(dir, "node", "boot"); !errors.Is(err, errStorage) {
+		if reopened != nil {
+			reopened.Close()
+		}
+		t.Fatal("accepted shortened queue", err)
+	}
+}
+
+func TestCloseWakesDeliveryWaiter(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { close(started); <-release; w.WriteHeader(204) })
+	defer close(release)
+	j, err := Open(privateDir(t), "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	go j.Forward(ctx, sender, []usage.Event{observation(1)})
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	entered := make(chan struct{})
+	waiting := waitingContext{ctx, sync.OnceFunc(func() { close(entered) })}
+	done := make(chan error, 1)
+	go func() { _, err := j.Flush(waiting, sender); done <- err }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, errStorage) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("close did not wake waiter")
+	}
+}
+
 func TestForwardRejectsSenderBeforeAppendAndFailsClosedOnLostBatch(t *testing.T) {
 	j, err := Open(privateDir(t), "node", "boot")
 	if err != nil {

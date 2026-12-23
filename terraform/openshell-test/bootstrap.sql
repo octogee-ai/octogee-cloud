@@ -18,6 +18,9 @@ DO $$
 BEGIN
  IF EXISTS (SELECT 1 FROM pg_database WHERE datallowconn AND NOT datistemplate
     AND datname <> current_database()
+    -- Cloud SQL reserves this database for its internal administrator.
+    -- Do not exempt customer databases based on the name alone.
+    AND NOT (datname = 'cloudsqladmin' AND pg_get_userbyid(datdba) = 'cloudsqladmin')
     AND has_database_privilege('openshell_pool_app', oid, 'CONNECT')) THEN
     RAISE EXCEPTION 'Restrict PUBLIC connectivity to other databases before enabling the OpenShell login';
  END IF;

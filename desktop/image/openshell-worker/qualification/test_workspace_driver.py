@@ -14,6 +14,7 @@ import compute_driver_pb2 as pb
 import compute_driver_pb2_grpc as rpc
 import extension_pb2 as ext
 
+import workspace_driver
 from workspace_driver import InventoryPin, start_driver, verify_inventory
 
 SCHEMA = """
@@ -151,14 +152,13 @@ class DriverTest(unittest.TestCase):
         self.addCleanup(stream.cancel)
         stream.initial_metadata()
         barrier = threading.Barrier(3)
-        original = self.pin.verify
+        original = workspace_driver._Driver._namespace
 
-        def simultaneous(path):
-            if threading.current_thread().name != "MainThread":
-                barrier.wait(timeout=2)
-            return original(path)
+        def simultaneous(driver, request, context):
+            barrier.wait(timeout=2)
+            return original(driver, request, context)
 
-        with mock.patch.object(self.pin, "verify", side_effect=simultaneous):
+        with mock.patch.object(workspace_driver._Driver, "_namespace", simultaneous):
             calls = [self.stub.EnsureWorkspace.future(pb.EnsureWorkspaceRequest(workspace=f"ws{i}"), timeout=3)
                      for i in range(3)]
             for call in calls:

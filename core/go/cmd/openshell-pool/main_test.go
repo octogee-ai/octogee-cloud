@@ -150,6 +150,28 @@ func TestPodDatabaseScope(t *testing.T) {
 	}
 }
 
+func TestFreshSnapshotsDiscardOnlyAbandonedControllerFiles(t *testing.T) {
+	tmp := t.TempDir()
+	root, err := freshSnapshots(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(root, "stale"), filepath.Join(tmp, "other")} {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := freshSnapshots(tmp); err != nil {
+		t.Fatal(err)
+	}
+	if files, err := os.ReadDir(root); err != nil || len(files) > 0 {
+		t.Fatal(files, err)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "other")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPodCertificateReadiness(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -218,11 +240,56 @@ func TestPodCertificateReadiness(t *testing.T) {
 		if first.ValidateCredentials(later) == nil || cfg.Routes["second"].ValidateCredentials(later) != nil {
 			t.Fatal("expiry was not isolated")
 		}
-		cfg.ServerCA = filepath.Join(first.ClientTLSDir, "openshell/gateways/openshell/mtls/ca.crt")
-		cfg.ClientCA = cfg.ServerCA
+		cfg.ServerCA = filepath.Join(mount, "first", "openshell/gateways/openshell/mtls/ca.crt")
+		cfg.ClientCA = filepath.Join(mount, "client.crt")
+		cfg.serverRoots, err = os.ReadFile(cfg.ServerCA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		short := *root
+		short.NotAfter = now.Add(2 * time.Hour)
+		shortRoot := issue(&short, &short, key, key)
+		cfg.clientRoots = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: shortRoot.Raw})
+		if err := os.WriteFile(cfg.ClientCA, cfg.serverRoots, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfg.ServerCA, []byte("rotated"), 0600); err != nil {
+			t.Fatal(err)
+		}
 		server := issue(&x509.Certificate{SerialNumber: big.NewInt(15), NotBefore: now, NotAfter: now.Add(3 * time.Hour), DNSNames: []string{serviceDNS}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, root, key, key)
+		if err := cfg.validatePodTLS(tls.Certificate{Certificate: [][]byte{server.Raw}}, now.Add(150*time.Minute)); err == nil {
+			t.Fatal("expired loaded roots accepted")
+		}
 		if err := cfg.validatePodTLS(tls.Certificate{Certificate: [][]byte{server.Raw}}, later); err != nil {
 			t.Fatal(err)
+		}
+	})
+	t.Run("invalid route trust", func(t *testing.T) {
+		dir := t.TempDir()
+		client := issue(&x509.Certificate{SerialNumber: big.NewInt(23), NotBefore: now.Add(-2 * time.Hour), NotAfter: now.Add(-time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}, root, key, key)
+		pair := tls.Certificate{Certificate: [][]byte{client.Raw}}
+		write := func(file string, data []byte) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(dir, file), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw})
+		write("admin-ca.crt", ca)
+		write("ca.crt", []byte("broken"))
+		if validateRouteFiles(dir, pair, now) == nil {
+			t.Fatal("accepted malformed CA")
+		}
+		write("ca.crt", ca)
+		if err := validateRouteFiles(dir, pair, now); err != nil {
+			t.Fatal("expired but structurally valid route", err)
+		}
+		other := *root
+		other.RawSubject = nil
+		other.Subject.CommonName = "other"
+		write("admin-ca.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issue(&other, &other, key, key).Raw}))
+		if validateRouteFiles(dir, pair, now) == nil {
+			t.Fatal("accepted unrelated admin CA")
 		}
 	})
 	roots := x509.NewCertPool()
