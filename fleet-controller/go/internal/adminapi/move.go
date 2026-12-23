@@ -81,6 +81,19 @@ func SharedDrainMove(a platformstate.GatewayAssignment, to string, limit int64) 
 	id := "placement-" + helm.CanonicalFingerprint([]any{a.UID, a.Slug, a.GatewayID, to, a.Epoch})[:32]
 	return PlacementMove{UID: a.UID, Slug: a.Slug, From: a.GatewayID, To: to, ID: id, Source: placementSource, Expected: limit, Drain: true, Pair: to}
 }
+
+// owns reports whether prior is this automatic move. The controller adds its
+// rebuild plan to the input of a started move, so only the enqueued fields count.
+func (m PlacementMove) owns(prior *platformstate.OperationRecord, input map[string]any) bool {
+	for key, want := range input {
+		if prior.Input[key] != want {
+			return false
+		}
+	}
+	return prior.Kind == "migrate-user" && ptrStringValue(prior.CreatedBy) == placementActor && ptrStringValue(prior.Origin) == "automatic" &&
+		ptrStringValue(prior.GatewayID) == m.To && ptrStringValue(prior.InputUID) == m.UID
+}
+
 func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now int64, dry bool) (string, error) {
 	p := placementRequest{uid: m.UID, slug: m.Slug, id: m.To, first: true, expected: m.Expected}
 	refuse := func(msg string) (string, error) { return "", p.refuse("assignment-changed", msg) }
@@ -151,11 +164,16 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 		prior.CompletedAt != nil && *prior.RetryRequestedAt >= *prior.CompletedAt && *prior.RetryRequestedAt <= now &&
 		rearmableReturn(prior, m.UID, m.From) && u.ActivationLease["status"] == "returning" && u.ActivationLease["returnOperationId"] == m.ID
 	if prior != nil && !rearm && !retryDiskless {
-		ended := !slices.Contains([]string{"pending", "running", "succeeded"}, prior.Status)
-		if prior.Kind != "migrate-user" || ptrStringValue(prior.CreatedBy) != placementActor || ptrStringValue(prior.Origin) != "automatic" || ptrStringValue(prior.GatewayID) != m.To || ptrStringValue(prior.InputUID) != m.UID || !reflect.DeepEqual(input, prior.Input) || prior.CancellationRequestedAt != nil || prior.SupersededBy != nil || ended {
-			if ended && m.Source == placementSource {
+		if !m.owns(prior, input) {
+			return refuse("existing migration requires recovery")
+		}
+		if !slices.Contains([]string{"pending", "running", "succeeded"}, prior.Status) {
+			if m.Source == placementSource {
 				return "", p.refuse("migration-terminal", "existing migration requires recovery")
 			}
+			return refuse("existing migration requires recovery")
+		}
+		if !reflect.DeepEqual(input, prior.Input) || prior.CancellationRequestedAt != nil || prior.SupersededBy != nil {
 			return hold("existing migration requires recovery")
 		}
 		return "already-enqueued", nil

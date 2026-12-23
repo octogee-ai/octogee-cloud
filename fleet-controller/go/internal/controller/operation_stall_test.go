@@ -399,6 +399,12 @@ func TestPostgresFailedDrainMoveIsReportedUntilTheUserLeaves(t *testing.T) {
 	settle := func(id, status string) {
 		check(db.Journal.PatchOperation(ctx, id, map[string]any{"status": status, "completedAt": now}, nil))
 	}
+	unreadable := false
+	rename := func(table, name string) {
+		_, err := db.Pool().Exec(ctx, "ALTER TABLE "+db.Schema()+"."+table+" RENAME TO "+name)
+		check(err)
+		unreadable = name == "unreadable"
+	}
 	assign(from, 1)
 	move("first", to, "failed", 10)
 	for _, step := range []struct {
@@ -412,6 +418,8 @@ func TestPostgresFailedDrainMoveIsReportedUntilTheUserLeaves(t *testing.T) {
 		}},
 		{"retry is queued", "", func() { move("retry", to, "pending", 20) }},
 		{"retry failed", "retry", func() { settle("retry", "failed") }},
+		{"pairing cannot be read", "retry", func() { rename("shared_pool_scaler_state", "unreadable") }},
+		{"pairing can be read again", "retry", func() { rename("unreadable", "shared_pool_scaler_state") }},
 		{"another replacement takes the drain", "", func() { pair("shared-other") }},
 		{"the drain returns to the first replacement", "retry", func() { pair(to) }},
 		{"user left", "", func() {
@@ -422,7 +430,9 @@ func TestPostgresFailedDrainMoveIsReportedUntilTheUserLeaves(t *testing.T) {
 		}},
 	} {
 		step.arrange()
-		check(d.observeStalls(ctx, metrics))
+		if err := d.observeStalls(ctx, metrics); (err != nil) != unreadable {
+			t.Fatalf("%s: %v", step.name, err)
+		}
 		got := metrics.Render()
 		want := `glm_operation_stalled{operation_id="` + step.reported + `",kind="migrate-user",reason="shared-drain-held",state="parked"} 1`
 		if step.reported == "" && strings.Contains(got, "shared-drain-held") || step.reported != "" && (!strings.Contains(got, want) || strings.Count(got, "shared-drain-held") != 1) {

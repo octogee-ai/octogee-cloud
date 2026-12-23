@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -53,12 +54,20 @@ func (f sharedDrainFixture) move(uid string) PlacementMove {
 
 func (f sharedDrainFixture) failedMove(uid string) string {
 	f.t.Helper()
+	return f.priorMove(uid, nil, nil)
+}
+
+func (f sharedDrainFixture) priorMove(uid string, change, input placementRow) string {
+	f.t.Helper()
 	m := f.move(uid)
-	f.operation(m.ID, placementRow{
+	row := placementRow{
 		"kind": "migrate-user", "status": "failed", "origin": "automatic", "createdBy": placementActor, "createdAt": 2000,
 		"startedAt": 2100, "completedAt": 2200, "rolledBack": true, "gatewayId": drainTarget, "inputUid": uid,
 		"input": placementRow{"uid": uid, "userSlug": m.Slug, "fromGatewayId": drainSource, "toGatewayId": drainTarget, "source": placementSource, "durableRebuild": true},
-	})
+	}
+	maps.Copy(row, change)
+	maps.Copy(row["input"].(placementRow), input)
+	f.operation(m.ID, row)
 	return m.ID
 }
 
@@ -192,6 +201,22 @@ func TestPostgresSharedDrainRefusalScope(t *testing.T) {
 		}},
 		{"Builder wake is queued on a parked lease", "user-held", func(f sharedDrainFixture) {
 			f.lease(uid, placementRow{"status": "parked", "leaseId": "lease", "generation": 1, "pendingDemand": placementRow{"requestedAt": 1}})
+		}},
+		{"earlier move was superseded", "user-held", func(f sharedDrainFixture) {
+			f.priorMove(uid, placementRow{"status": "running", "supersededBy": "later"}, nil)
+		}},
+		{"operation id holds another user's failed move", "assignment-changed", func(f sharedDrainFixture) {
+			f.settled("second", "ben")
+			f.priorMove(uid, placementRow{"inputUid": "second"}, placementRow{"uid": "second", "userSlug": "ben"})
+		}},
+		{"operation id holds a failed operation of another kind", "assignment-changed", func(f sharedDrainFixture) {
+			f.priorMove(uid, placementRow{"kind": "prewarm-gateway"}, nil)
+		}},
+		{"operation id holds a running operator move", "assignment-changed", func(f sharedDrainFixture) {
+			f.priorMove(uid, placementRow{"status": "running", "origin": "operator", "createdBy": "operator"}, nil)
+		}},
+		{"operation id holds a move from another gateway", "assignment-changed", func(f sharedDrainFixture) {
+			f.priorMove(uid, nil, placementRow{"fromGatewayId": "shared-third"})
 		}},
 		{"another operation of the user is running", "assignment-changed", func(f sharedDrainFixture) {
 			f.operation("other", placementRow{"kind": "prewarm-gateway", "status": "running", "inputUid": uid, "createdAt": 1})

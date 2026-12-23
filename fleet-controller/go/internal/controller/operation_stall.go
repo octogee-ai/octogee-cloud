@@ -430,15 +430,19 @@ func (d *deploymentReconciler) observeStalls(ctx context.Context, metrics *admin
 		sample.QueuedOperations = len(queuedBehind(op, active))
 		samples = append(samples, sample)
 	}
-	failed, e := d.failedClosings(ctx)
-	if e != nil {
+	// A scan that could not finish keeps its last complete result, so a read
+	// error does not end an alert.
+	if failed, e := d.failedClosings(ctx); e != nil {
 		errs = append(errs, e)
+	} else {
+		d.failedClosingSamples = failed
 	}
-	held, e := d.heldSharedDrains(ctx, active)
-	if e != nil {
+	if held, e := d.heldSharedDrains(ctx, active); e != nil {
 		errs = append(errs, e)
+	} else {
+		d.heldDrainSamples = held
 	}
-	metrics.RecordStalledOperations(slices.Concat(samples, failed, held))
+	metrics.RecordStalledOperations(slices.Concat(samples, d.failedClosingSamples, d.heldDrainSamples))
 	return errors.Join(errs...)
 }
 
