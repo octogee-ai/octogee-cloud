@@ -184,9 +184,8 @@ func (f *rebuiltAccount) agentStore() func() bool {
 	roles := []string{owner}
 	f.t.Cleanup(func() {
 		_, _ = db.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
-		_, _ = db.Exec(ctx, "REVOKE CREATE ON DATABASE "+pgx.Identifier{scope}.Sanitize()+" FROM "+owner)
-		for _, role := range roles {
-			_, _ = db.Exec(ctx, "DROP ROLE IF EXISTS "+role)
+		if err := dropStoreRoles(ctx, db, roles...); err != nil {
+			f.t.Error(err)
 		}
 		_ = db.Close(ctx)
 	})
