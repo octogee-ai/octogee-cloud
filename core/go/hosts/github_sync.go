@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -67,38 +69,55 @@ type mergeConflict struct {
 	stages [4]string
 }
 
-// A merge result is a tree. Exit status 1 with a tree means conflicts, and
-// their versions follow the tree, each ended by a NUL byte. Without versions
-// Git could not place a moved folder, which no choice of a side settles.
-func (g checkpointGit) mergeTree(ctx context.Context, head, upstream string) (string, []mergeConflict, error) {
+// fileConflicts are the kinds of conflict that a choice between two versions of
+// a file can settle, by the fixed names Git gives them.
+var fileConflicts = []string{"CONFLICT (contents)", "CONFLICT (binary)", "CONFLICT (modify/delete)", "CONFLICT (rename/delete)", "CONFLICT (rename/rename)"}
+
+// A merge result is a tree. Exit status 1 with a tree means conflicts. Their
+// versions follow the tree, each ended by a NUL byte, then an empty row and the
+// messages: a number of paths, the paths, the kind and the text. It also tells
+// whether every conflict is of a kind that a choice can settle.
+func (g checkpointGit) mergeTree(ctx context.Context, head, upstream string) (string, []mergeConflict, bool, error) {
 	bounded, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	failed := errors.New("checkpoint git merge-tree failed")
-	out, err := g.command(bounded, "", "", "merge-tree", "--write-tree", "--no-messages", "-z", head, upstream).Output()
+	out, err := g.command(bounded, "", "", "merge-tree", "--write-tree", "--messages", "-z", head, upstream).Output()
 	var exit *exec.ExitError
 	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1) {
-		return "", nil, failed
+		return "", nil, false, failed
 	}
 	rows := strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
-	if !gitSHA.MatchString(rows[0]) || err == nil && len(rows) != 1 {
-		return "", nil, failed
+	tree := rows[0]
+	if !gitSHA.MatchString(tree) {
+		return "", nil, false, failed
 	}
-	if err != nil && len(rows) == 1 {
-		return "", nil, ErrUnresolvable
+	if err == nil {
+		return tree, nil, true, nil
 	}
 	var conflicts []mergeConflict
-	for _, row := range rows[1:] {
-		meta, path, ok := strings.Cut(row, "\t")
+	for rows = rows[1:]; len(rows) > 0 && rows[0] != ""; rows = rows[1:] {
+		meta, path, ok := strings.Cut(rows[0], "\t")
 		fields := strings.Fields(meta)
 		if !ok || len(fields) != 3 || len(fields[2]) != 1 || !strings.Contains("123", fields[2]) {
-			return "", nil, failed
+			return "", nil, false, failed
 		}
 		if len(conflicts) == 0 || conflicts[len(conflicts)-1].path != path {
 			conflicts = append(conflicts, mergeConflict{path: path})
 		}
 		conflicts[len(conflicts)-1].stages[fields[2][0]-'0'] = fields[0] + " " + fields[1]
 	}
-	return rows[0], conflicts, nil
+	settles := len(conflicts) > 0
+	for rows = rows[min(1, len(rows)):]; len(rows) > 0; {
+		paths, err := strconv.Atoi(rows[0])
+		if err != nil || paths < 0 || paths > len(rows)-3 {
+			return "", nil, false, failed
+		}
+		if kind := rows[1+paths]; strings.HasPrefix(kind, "CONFLICT") && !slices.Contains(fileConflicts, kind) {
+			settles = false
+		}
+		rows = rows[3+paths:]
+	}
+	return tree, conflicts, settles, nil
 }
 
 // resolve gives each conflicting path the preferred side's whole file, or its
@@ -220,17 +239,17 @@ func (g checkpointGit) combine(ctx context.Context, in GithubCheckpointSync, hea
 	} else if !related {
 		return "", nil, ErrUnrelated
 	}
-	tree, unmerged, err := g.mergeTree(ctx, head, in.Upstream)
+	tree, unmerged, settles, err := g.mergeTree(ctx, head, in.Upstream)
 	if err != nil {
 		return "", nil, err
 	}
 	message := "Merge " + in.Branch + " from GitHub"
-	if len(unmerged) > 0 {
+	if len(unmerged) > 0 || !settles {
 		conflicts, answerable, err := g.describe(ctx, head, in.Upstream, unmerged)
 		if err != nil {
 			return "", nil, err
 		}
-		if !answerable {
+		if !answerable || !settles {
 			return "", conflicts, ErrUnresolvable
 		}
 		stage, kept := 2, "the project's"
@@ -263,7 +282,19 @@ func (g checkpointGit) advance(ctx context.Context, private, auth, branch, head,
 	if errors.Is(err, ErrDiverged) {
 		return ErrCheckpointChanged
 	}
-	return err
+	if err == nil {
+		return nil
+	}
+	// The remote can also refuse the push after it named its tip, or apply it
+	// and lose the answer. Where the branch stands now tells which.
+	tip, unread := g.run(ctx, private, auth, "ls-remote", "--", private, ref)
+	switch {
+	case unread != nil || tip == head+"\t"+ref && head != target:
+		return err
+	case tip == target+"\t"+ref:
+		return nil
+	}
+	return ErrCheckpointChanged
 }
 
 // ConflictNames keeps the names that are safe to show, capped for a response.

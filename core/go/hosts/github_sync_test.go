@@ -226,15 +226,23 @@ func TestSyncIsNotMisledByACopyOfTheMixedVersion(t *testing.T) {
 // Git can call a merge unfinished without naming a file.
 func TestSyncAsksForAManualMergeWhenAFolderWasSplit(t *testing.T) {
 	f := newSyncFixture(t)
-	base := f.commit("main", map[string]string{"z/b": "b\n" + syncLines, "z/c": syncLines + "c\n"})
+	base := f.commit("main", map[string]string{"z/b": "b\n" + syncLines, "z/c": syncLines + "c\n", "app.js": "one\n"})
 	f.work("branch", "project", base)
 	upstream := f.commit("main", map[string]string{"z/d": "added on GitHub\n"})
 	project := f.commit("project", map[string]string{"z/b": "", "z/c": "", "y/b": "b\n" + syncLines, "w/c": syncLines + "c\n"})
-	for _, prefer := range []string{"", PreferProject, PreferGithub} {
-		if target, conflicts, err := f.combine(project, upstream, prefer); !errors.Is(err, ErrUnresolvable) || target != "" || len(conflicts) != 0 {
-			t.Fatalf("%q: the owner must be told to merge by hand: %q %v %v", prefer, target, conflicts, err)
+	refused := func(want ...string) {
+		t.Helper()
+		for _, prefer := range []string{"", PreferProject, PreferGithub} {
+			if target, conflicts, err := f.combine(project, upstream, prefer); !errors.Is(err, ErrUnresolvable) || target != "" || !slices.Equal(conflicts, want) {
+				t.Fatalf("%q: the owner must be told to merge by hand: %q %v %v", prefer, target, conflicts, err)
+			}
 		}
 	}
+	refused()
+	// An ordinary conflict in the same merge does not hide the split.
+	upstream = f.commit("main", map[string]string{"app.js": "github\n"})
+	project = f.commit("project", map[string]string{"app.js": "project\n"})
+	refused("app.js")
 }
 
 func TestSyncReportsAFailedGitCommandAsAFailure(t *testing.T) {
@@ -286,6 +294,34 @@ func TestSyncPushOnlyMovesTheBranchItRead(t *testing.T) {
 	}
 	if err := confirm(); !errors.Is(err, ErrCheckpointChanged) || branch() != first {
 		t.Fatalf("a branch rewound after it was read must not be confirmed: %v, now at %s", err, branch())
+	}
+	// The remote can also refuse, or apply, a push after it named its tip.
+	for name, tc := range map[string]struct {
+		hook, tip string
+		want      error
+	}{
+		"another writer was faster": {"git update-ref refs/heads/private " + first + "; exit 1", first, ErrCheckpointChanged},
+		"the branch was deleted":    {"git update-ref -d refs/heads/private; exit 1", "", ErrCheckpointChanged},
+		"the answer was lost":       {"git update-ref refs/heads/private " + target + "; exit 1", target, nil},
+	} {
+		f.work("--git-dir="+remote, "update-ref", "refs/heads/private", head)
+		hook := filepath.Join(remote, "hooks", "update")
+		if err := os.WriteFile(hook, []byte("#!/bin/sh\nunset GIT_QUARANTINE_PATH\n"+tc.hook+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := push(); !errors.Is(err, tc.want) || branch() != tc.tip {
+			t.Errorf("%s: got %v, now at %q", name, err, branch())
+		}
+		if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		f.work("--git-dir="+remote, "update-ref", "refs/heads/private", head)
+		if err := push(); err == nil || errors.Is(err, ErrCheckpointChanged) || branch() != head {
+			t.Errorf("a refusal without a change must stay a failure: %v, now at %q", err, branch())
+		}
+		if err := os.Remove(hook); err != nil {
+			t.Fatal(err)
+		}
 	}
 	f.work("--git-dir="+remote, "update-ref", "-d", "refs/heads/private")
 	if err := push(); !errors.Is(err, ErrCheckpointChanged) || branch() != "" {
