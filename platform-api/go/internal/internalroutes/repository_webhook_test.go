@@ -19,8 +19,9 @@ import (
 const (
 	webhookOrigin = "http://product.test:3002"
 	webhookRoute  = "/gitea/team/app/webhook"
-	webhookSecret = "0123456789abcdef0123456789abcdef"
 )
+
+var webhookSecret = strings.Repeat("w", 32)
 
 // webhookGitea holds the webhooks of team/app, which is repository 7. Like
 // Gitea, it never returns a secret and ignores one sent with an edit.
