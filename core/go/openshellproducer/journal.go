@@ -87,6 +87,7 @@ type Journal struct {
 	pending    []cursor
 	failed     bool
 	legacyTail bool
+	fresh      bool
 	staged     bool
 	persist    func(string, []byte) error
 }
@@ -261,19 +262,13 @@ func (j *Journal) recover(syncCheckpoint func() error) error {
 	if err != nil && err != io.EOF || len(names) > maxBatches+3 {
 		return errStorage
 	}
-	if slices.Contains(names, staging) && j.root.Remove(staging) != nil {
-		return errStorage
+	if len(names) == 0 {
+		// A drain or rejected input must not commit configuration.
+		j.fresh = true
+		return nil
 	}
 	if !slices.Contains(names, checkpoint) {
-		if len(names) != 0 && !(len(names) == 1 && names[0] == staging) {
-			return errStorage
-		}
-		// Nil identifies pre-tail journals only. A crash after the first
-		// batch rename must commit its tail before accepting a retry.
-		empty := j.ack.cursor
-		j.ack.Tail = &empty
-		raw, _ := json.Marshal(j.ack)
-		return j.save(checkpoint, raw)
+		return errStorage
 	}
 	raw, err := j.load(checkpoint)
 	var ack acknowledgment
@@ -292,6 +287,7 @@ func (j *Journal) recover(syncCheckpoint func() error) error {
 		first = prior
 	}
 	j.ack = ack
+	var duplicate string
 	slices.Sort(names)
 	for _, name := range names {
 		if name == reserve {
@@ -311,9 +307,7 @@ func (j *Journal) recover(syncCheckpoint func() error) error {
 		// The prior writer may have died just after renaming the
 		// checkpoint. Make that rename durable before dropping its batch.
 		if name == ack.file() && sha256.Sum256(body) == ack.Digest {
-			if syncCheckpoint() != nil || j.root.Remove(name) != nil {
-				return errStorage
-			}
+			duplicate = name
 			continue
 		}
 		info, err := j.describe(events, body)
@@ -325,6 +319,20 @@ func (j *Journal) recover(syncCheckpoint func() error) error {
 	// A missing final batch is otherwise indistinguishable from a shorter
 	// queue. A crash may leave a complete batch just ahead of the checkpoint.
 	if ack.Tail != nil && *ack.Tail != ack.cursor && !slices.Contains(j.pending, *ack.Tail) {
+		return errStorage
+	}
+	// Never reclaim anything on the strength of a filename alone.
+	// Validate all committed entries before changing the directory.
+	if slices.Contains(names, staging) {
+		st, err := j.root.Lstat(staging)
+		if err != nil || !st.Mode().IsRegular() || st.Size() > maxBody+sha256.Size {
+			return errStorage
+		}
+	}
+	if duplicate != "" && (syncCheckpoint() != nil || j.root.Remove(duplicate) != nil) {
+		return errStorage
+	}
+	if slices.Contains(names, staging) && j.root.Remove(staging) != nil {
 		return errStorage
 	}
 	tail := j.tail()
@@ -442,6 +450,17 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 	}
 	if len(j.pending) >= maxBatches {
 		return ErrFull
+	}
+	if j.fresh {
+		// Only a validated, gap-free first append can bind this volume.
+		empty := j.ack.cursor
+		j.ack.Tail = &empty
+		initial, _ := json.Marshal(j.ack)
+		if err := j.save(checkpoint, initial); err != nil {
+			j.failLocked()
+			return err
+		}
+		j.fresh = false
 	}
 	err = j.ensureReserve()
 	if err == nil {

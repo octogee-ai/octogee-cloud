@@ -59,7 +59,9 @@ func readBatch(r io.Reader) ([]usage.Event, error) {
 	return rows, nil
 }
 
-func run(path string) error {
+func run(path string) error { return runInput(path, os.Stdin) }
+
+func runInput(path string, input io.Reader) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return invalid
@@ -76,7 +78,7 @@ func run(path string) error {
 			return invalid
 		}
 	}
-	rows, err := readBatch(os.Stdin)
+	rows, err := readBatch(input)
 	if err != nil {
 		return err
 	}
