@@ -63,7 +63,7 @@ trap 'forward 129' HUP
 if (( interrupted )); then exit "$interrupted"; fi
 # Keep the shell responsible through interpreter startup. Only inspect the
 # acknowledgment after wait, once the supervisor cannot start a database.
-# shellcheck disable=SC2329 # EXIT trap after handoff
+# shellcheck disable=SC2317,SC2329 # EXIT trap after handoff (ShellCheck 0.9 and 0.11)
 recover() {
   trap '' TERM INT HUP
   if [[ -e "$work/supervised" ]]; then

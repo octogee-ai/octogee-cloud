@@ -72,12 +72,23 @@ def supervise(parent, descriptors, command, *, fixture=False):
         expires = time.monotonic() + FIXTURE_SECONDS
         Path("supervised").touch(exist_ok=False)
         Path("starting-db").touch(exist_ok=False)
-        subprocess.run(["pg_ctl", "-D", "db", "-o", f"-k {os.environ['PGHOST']} -h '' -p 54830",
-                        "-l", "pg.log", "-w", "-t", "20", "start"], check=True, timeout=25)
-        Path("starting-db").unlink()
+        try:
+            result = subprocess.run(
+                ["pg_ctl", "-D", "db", "-o", f"-k {os.environ['PGHOST']} -h '' -p 54830",
+                 "-l", "pg.log", "-w", "-t", "20", "start"], timeout=25,
+            )
+        except OSError:
+            Path("starting-db").unlink()
+            raise
+        # Signals and timeouts can leave a startup in flight. A normal
+        # failure without a PID file needs no additional recovery delay.
+        if result.returncode >= 0:
+            Path("starting-db").unlink()
+        result.check_returncode()
         if canceled or os.getppid() != parent:
             return canceled or 1
-    proc = subprocess.Popen(command, start_new_session=True, pass_fds=descriptors)
+    env = dict(os.environ, PROOF_SUPERVISOR=str(os.getpid())) if fixture else None
+    proc = subprocess.Popen(command, start_new_session=True, pass_fds=descriptors, env=env)
     deadline = None
     try:
         while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:

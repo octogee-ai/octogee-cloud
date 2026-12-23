@@ -86,6 +86,36 @@ class Filter(unittest.TestCase):
             self.assertEqual(start.call_count, int(stage == "bind"))
             self.assertFalse((root / "gateway.db").exists())
 
+    def test_cancel_during_identity(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        canceled = threading.Event()
+
+        def check():
+            if canceled.is_set():
+                raise InterruptedError
+
+        def identify(*args, **kwargs):
+            canceled.set()
+            return runtime.api.GetCurrentUserResponse(subject="openshell-pool-alpha", roles=["operator"], identity_provider="mtls")
+
+        with (
+            mock.patch.object(runtime.subprocess, "run"),
+            mock.patch.object(runtime, "local_credentials"),
+            mock.patch.object(runtime, "start_driver") as driver,
+            mock.patch.object(runtime.subprocess, "Popen") as launch,
+            mock.patch.object(runtime, "stop_gateway") as stop,
+            mock.patch.object(runtime.grpc, "secure_channel") as channel,
+            mock.patch.object(runtime, "wait_ready"),
+            mock.patch.object(runtime.InventoryPin, "verify"),
+            self.assertRaises(InterruptedError),
+        ):
+            channel.return_value.unary_unary.return_value.side_effect = identify
+            with runtime.gateway("gateway", root, root, "alpha", provision=True, check=check):
+                self.fail("canceled gateway was yielded")
+        channel.return_value.close.assert_called_once()
+        stop.assert_called_once_with(launch.return_value)
+        driver.return_value.stop.assert_called_once_with(0)
+
     def test_retry_driver_bind_and_escape_store_url(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "store?#%"
         root.mkdir()

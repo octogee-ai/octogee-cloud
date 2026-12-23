@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 
+import datamodel_pb2 as model
 import grpc
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
@@ -32,12 +33,15 @@ def proof_guard():
     # Never raise from a signal handler during Popen, cleanup registration
     # or reaping. Exit at safe points and keep the guard through shutdown.
     interrupted = None
+    supervisor = int(os.environ.get("PROOF_SUPERVISOR", os.getppid()))
 
     def stop(signum, frame):
         nonlocal interrupted
         interrupted = signum
 
     def check():
+        if os.getppid() != supervisor:
+            raise SystemExit("fixture supervisor exited")
         if interrupted is not None:
             raise SystemExit(128 + interrupted)
 
@@ -90,6 +94,7 @@ def run_controller(root, stage, check, inherited=()):
 def records(database):
     worker.verify_inventory(database)
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+        db.row_factory = sqlite3.Row
         db.execute("PRAGMA trusted_schema=OFF")
         return db.execute("SELECT * FROM objects ORDER BY id").fetchall()
 
@@ -169,11 +174,30 @@ class Qualification(unittest.TestCase):
                     self.assertIsNone(proc.poll())
                     if stage == "keep":
                         active = records(state / "gateway.db")
-                        self.assertEqual(len(active), len(baseline) + 2)
+                        expected = json.loads((root / "expected.json").read_text())
+                        self.assert_inventory(baseline, active, **expected)
                 finally:
                     listener.stop(0).wait()
         self.assertEqual(worker.verify_inventory(state / "gateway.db"), startup)
         self.assertTrue(records(state / "gateway.db") == baseline, "persisted workspace inventory diverged")
+
+    def assert_inventory(self, baseline, active, uid, name, subject):
+        self.assertTrue(all(row in active for row in baseline), "baseline inventory changed")
+        added = [row for row in active if row not in baseline]
+        self.assertEqual(len(added), 2)
+        by_type = {row["object_type"]: row for row in added}
+        self.assertEqual(set(by_type), {"workspace", "workspace_member"})
+        ws = by_type["workspace"]
+        meta = model.Workspace.FromString(ws["payload"]).metadata
+        self.assertEqual((ws["id"], ws["name"], ws["workspace"]), (uid, name, ""))
+        self.assertEqual((meta.id, meta.name, meta.workspace), (uid, name, ""))
+        grant = by_type["workspace_member"]
+        member = api.WorkspaceMember.FromString(grant["payload"])
+        self.assertTrue(grant["id"])
+        self.assertEqual((grant["name"], grant["workspace"]), (subject, name))
+        self.assertEqual((member.metadata.id, member.metadata.name, member.metadata.workspace),
+                         (grant["id"], subject, name))
+        self.assertEqual((member.principal_subject, member.role), (subject, api.WORKSPACE_ROLE_USER))
 
     def denied(self, creds, method, code):
         with grpc.secure_channel(ADDRESS, creds) as channel:

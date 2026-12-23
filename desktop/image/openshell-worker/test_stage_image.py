@@ -364,11 +364,26 @@ class OfflineImage(unittest.TestCase):
         self.assertEqual(os.readlink(target), "other")
         self.assertFalse(self.worker.exists())
 
+    def test_in_place_publication_change(self):
+        publish = os.link
+        for change in (lambda p: p.write_bytes(b""), lambda p: p.chmod(0o666)):
+            def mutate(source, name, **kwargs):
+                publish(source, name, **kwargs)
+                if name == "sshd.service":
+                    change(self.worker / "worker.py")
+
+            with mock.patch.object(os, "link", mutate):
+                self.reject()
+
     def test_private_cleanup_failure_unwinds_outputs(self):
+        before = set(self.root.rglob("*"))
         unlink = os.unlink
+        failed = False
 
         def fail(name, **kwargs):
-            if name == "sshd.service":
+            nonlocal failed
+            if name == "sshd.service" and not failed:
+                failed = True
                 raise OSError("private cleanup failed")
             unlink(name, **kwargs)
 
@@ -377,6 +392,9 @@ class OfflineImage(unittest.TestCase):
         self.assertFalse(self.worker.exists())
         self.assertEqual(list(self.units.iterdir()), [self.wants])
         self.assertFalse(list(self.wants.iterdir()))
+
+        self.assertTrue(failed)
+        self.assertEqual(set(self.root.rglob("*")), before)
 
     def test_restore_conflict_still_removes_other_outputs(self):
         ops = stage_image.discard.__globals__

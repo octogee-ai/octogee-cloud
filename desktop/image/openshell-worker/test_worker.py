@@ -167,7 +167,7 @@ class Worker(unittest.TestCase):
             ("instance/name", "other"),
             ("instance/network-interfaces/0/ip", "10.128.16.4"),
             ("instance/attributes/octogee-worker-mode", "builder"),
-            ("instance/attributes/octogee-bootstrap-version", self.resource.replace("7", "latest")),
+            ("instance/attributes/octogee-bootstrap-version", self.resource.replace("versions/1", "versions/latest")),
             ("instance/attributes/octogee-bootstrap-version", self.resource.replace("versions/1","versions/2")),
             ("instance/attributes/octogee-bootstrap-version", self.resource.replace("alpha", "other")),
             ("instance/attributes/octogee-state-device", "boot"),
@@ -302,6 +302,33 @@ class Worker(unittest.TestCase):
             marker.symlink_to("other")
             with self.assertRaises(OSError):
                 worker.read_identity(root)
+
+    def test_binding_private_creation_and_mask(self):
+        path, _ = self.volume()
+        previous = os.umask(0o777)
+        try:
+            self.initialize(path)
+        finally:
+            observed = os.umask(previous)
+        self.assertEqual(observed, 0o777)
+        self.assertTrue((path / worker.MARKER).exists())
+
+    def test_data_changed_at_publication(self):
+        path, _ = self.volume()
+        move = worker.rollback_ops["move"]
+
+        def replace(base, name, dest, target):
+            move(base, name, dest, target)
+            if target == "data":
+                (path / target).rename(path / "original")
+                (path / target).mkdir(mode=0o755)
+                (path / target).chmod(0o755)
+
+        with mock.patch.dict(worker.rollback_ops, move=replace), mock.patch.object(os, "fchown") as chown, self.assertRaises(ValueError):
+            self.initialize(path)
+        chown.assert_not_called()
+        self.assertEqual((path / "data").stat().st_mode & 0o777, 0o755)
+        self.assertFalse((path / worker.MARKER).exists())
 
     def test_prepare_refuses_redirected_data_before_chown(self):
         path, mounted = self.volume()
@@ -491,6 +518,7 @@ class Worker(unittest.TestCase):
 
         def interrupted(*args):
             publish(*args)
+            (path / worker.PENDING).write_text("foreign")
             raise KeyboardInterrupt
 
         with mock.patch.object(worker, "publish", interrupted), self.assertRaises(KeyboardInterrupt):

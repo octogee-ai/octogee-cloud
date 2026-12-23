@@ -338,4 +338,5 @@ def gateway(binary, private, state, worker, *, provision=False, check=lambda: No
         ):
             raise ValueError("incorrect local operator")
         store_identity = store.verify(database)
+        check()
         yield channel, proc, store_identity

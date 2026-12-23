@@ -68,9 +68,24 @@ func main() {
 		panic("lease did not activate")
 	}
 	b.Op = "renew"
-	cmd(b)
+	renewed := cmd(b)
+	status, err := s.Inspect(ctx, id)
+	check(err)
+	active := status.Placement
+	if active.Phase != "active" || !active.ExpiresAt.After(p.ExpiresAt) ||
+		!active.ExpiresAt.Equal(renewed.ExpiresAt) || active.WorkspaceID != p.WorkspaceID ||
+		active.WorkspaceName != p.WorkspaceName || active.Epoch != p.Epoch ||
+		active.WorkerID != p.WorkerID || active.Realm != p.Realm || active.GatewayID != p.GatewayID {
+		panic("renewal did not extend the persisted placement")
+	}
+	b.ExpiresAt = active.ExpiresAt
 	check(s.Reconcile(ctx, id))
 	if os.Args[1] == "keep" {
+		subject := worker.MemberSubject(worker.Target{Realm: active.Realm, Workspace: active.WorkspaceName,
+			Subject: active.GatewayID, PlacementID: id, Generation: active.Epoch})
+		expected, err := json.Marshal(map[string]string{"uid": active.WorkspaceID, "name": active.WorkspaceName, "subject": subject})
+		check(err)
+		check(os.WriteFile("expected.json", expected, 0600))
 		return
 	}
 	b.Op = "release"

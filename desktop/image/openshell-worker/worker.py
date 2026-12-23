@@ -244,7 +244,7 @@ def publish(root, marker, expected):
                 os.rmdir(COMMIT, dir_fd=root)
 
 
-def undo_created(root, name, created, remove):
+def undo_created(root, name, created, remove, marker):
     # Never follow or delete a substituted entry. rmdir refuses nonempty
     # data, preserving it for inspection even if another writer appeared.
     names = os.listdir(root)
@@ -255,7 +255,7 @@ def undo_created(root, name, created, remove):
     if name == PENDING and "data" in names:
         # Failed directory rollback must leave the binding for recovery.
         return
-    if PENDING not in names and MARKER in names:
+    if MARKER in names and os.path.samestat(marker, os.stat(MARKER, dir_fd=root, follow_symlinks=False)):
         # The exclusive rename committed even if interrupted before
         # ExitStack was disarmed. Preserve the published directory.
         return
@@ -263,6 +263,15 @@ def undo_created(root, name, created, remove):
 
 
 def initialize(path, binding, uid):
+    # Binding is a single-threaded bootstrap operation.
+    previous = os.umask(0o077)
+    try:
+        bind_volume(path, binding, uid)
+    finally:
+        os.umask(previous)
+
+
+def bind_volume(path, binding, uid):
     # Pin the mounted directory before checking it. No subsequent operation
     # may resolve the mount path again, even if the volume is detached.
     with directory(path) as root, ExitStack() as pins, ExitStack() as rollback:
@@ -276,8 +285,9 @@ def initialize(path, binding, uid):
             private = pins.enter_context(directory(COMMIT, root))
             check_commit(root, private, expected)
             contents = os.listdir(private)
-            require("data" in names)
-            if contents:
+            if "data" not in names:
+                require(PENDING in names and contents in ([], ["data"]))
+            elif contents:
                 require(contents == ["intent"] and PENDING not in names)
                 source_dir, intent = private, "intent"
         require("data" not in names or PENDING in names or source_dir != root)
@@ -301,7 +311,7 @@ def initialize(path, binding, uid):
                 require_no_acl(fd)
                 require(f.read(4097) == raw)
                 os.fsync(fd)
-            if COMMIT in names:
+            if COMMIT in names and "data" in names:
                 if source_dir != root:
                     rollback_ops["move"](private, intent, root, PENDING)
                 require(os.path.samestat(os.fstat(private), os.stat(COMMIT, dir_fd=root, follow_symlinks=False)))
@@ -326,12 +336,26 @@ def initialize(path, binding, uid):
                 os.fchmod(fd, 0o444)
                 os.fsync(fd)
                 os.link(source, PENDING, src_dir_fd=root, dst_dir_fd=root, follow_symlinks=True)
-                rollback.callback(undo_created, root, PENDING, marker, os.unlink)
+                rollback.callback(undo_created, root, PENDING, marker, os.unlink, marker)
         os.fsync(root)
         if "data" not in names:
-            os.mkdir("data", 0o700, dir_fd=root)
-            created = os.stat("data", dir_fd=root, follow_symlinks=False)
-            rollback.callback(undo_created, root, "data", created, os.rmdir)
+            # Keep a crash-recoverable, root-only staging directory. Pin
+            # the child before exposing it at the public name.
+            if COMMIT not in names:
+                os.mkdir(COMMIT, 0o700, dir_fd=root)
+                private = pins.enter_context(directory(COMMIT, root))
+                check_commit(root, private, expected)
+                contents = []
+            if not contents:
+                os.mkdir("data", 0o700, dir_fd=private)
+            staged = pins.enter_context(directory("data", private))
+            check_commit(root, staged, expected)
+            require(not os.listdir(staged))
+            created = os.fstat(staged)
+            rollback_ops["move"](private, "data", root, "data")
+            rollback.callback(undo_created, root, "data", created, os.rmdir, marker)
+            require(os.path.samestat(os.fstat(private), os.stat(COMMIT, dir_fd=root, follow_symlinks=False)))
+            os.rmdir(COMMIT, dir_fd=root)
         with directory("data", root) as data:
             info = checked_child(root, data, expected)
             require_no_acl(data)

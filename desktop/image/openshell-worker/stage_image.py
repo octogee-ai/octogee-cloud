@@ -247,12 +247,14 @@ def install(root, interrupted):
         for path in (WORKER, "srv/openshell", WANTS):
             check()
             directory(path, create=True)
+        outputs = {}
         for (path, name), data in inputs.items():
             check()
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             fd = os.open(name, flags, 0o600, dir_fd=dirs[path])
             # The original descriptor pins the inode even under EMFILE.
             handles.callback(os.close, fd)
+            outputs[fd] = data
             track(dirs[path], name, os.fstat(fd), os.unlink)
             pending = memoryview(data)
             while pending:
@@ -275,10 +277,19 @@ def install(root, interrupted):
             cleanup.callback(os.close, private)
             require(mount_id(private) == expected)
 
+            def unlink_private(name):
+                try:
+                    os.unlink(name, dir_fd=private)
+                except OSError:
+                    # Retry while the scratch descriptor is pinned. Even
+                    # a transient failure must abort publication.
+                    os.unlink(name, dir_fd=private)
+                    raise
+
             def link(path, name, target):
                 check()
                 os.symlink(target, name, dir_fd=private)
-                cleanup.callback(os.unlink, name, dir_fd=private)
+                cleanup.callback(unlink_private, name)
                 flags = os.O_SYMLINK if sys.platform == "darwin" else os.O_PATH | os.O_NOFOLLOW
                 pin = os.open(name, flags, dir_fd=private)
                 handles.callback(os.close, pin)
@@ -303,6 +314,11 @@ def install(root, interrupted):
             require(os.path.samestat(os.fstat(fd), visible))
         for base, name, info in published:
             require(os.path.samestat(info, os.stat(name, dir_fd=base, follow_symlinks=False)))
+        check()
+        for fd, data in outputs.items():
+            info = os.fstat(fd)
+            require(stat.S_IMODE(info.st_mode) == 0o644 and info.st_nlink == 1)
+            require(os.pread(fd, len(data) + 1, 0) == data)
         check()
         # Removal is the commit boundary. On failure the directory is
         # still pinned and writable by the armed rollback callbacks.

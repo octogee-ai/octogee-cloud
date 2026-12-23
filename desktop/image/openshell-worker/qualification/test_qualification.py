@@ -240,6 +240,12 @@ exec(sys.argv[-1])
     def test_cancel_before_supervisor_acknowledges(self):
         self.check_shell_termination("handoff")
 
+    def test_start_failure_leaves_no_fixture(self):
+        self.check_shell_termination("failed-start")
+
+    def test_guard_waiter_exits_when_supervisor_dies(self):
+        self.check_shell_termination("guard")
+
     def test_fixture_supervisor_loss(self):
         self.check_shell_termination("supervisor")
 
@@ -297,6 +303,10 @@ fi
             """
 case "$*" in
   *start*)
+    if [ "$STAGE" = failed-start ]; then
+      echo "$PWD" > "$SIGNALS/ready"
+      exit 1
+    fi
     if [ "$STAGE" = startup ]; then
       echo "$PWD" > "$SIGNALS/ready"
       n=0
@@ -339,6 +349,21 @@ root = Path(os.environ["SIGNALS"])
 (root / "started").rename(root / "ready")
 time.sleep(20)
 """)
+        if stage == "guard":
+            owner = self.enterContext(socket.socket())
+            owner.bind(("127.0.0.1", 0))
+            (root / "guard.py").write_text(f"""
+import prove, time
+from pathlib import Path
+prove.GUARD = {owner.getsockname()!r}
+sleep = time.sleep
+def waiting(seconds):
+    Path({str(root / 'ready')!r}).write_text(str(Path.cwd()))
+    sleep(seconds)
+prove.time.sleep = waiting
+with prove.proof_guard():
+    raise AssertionError("entered occupied guard")
+""")
         tool("python3", 'case "$*" in *lifetime.py*) if [ "$STAGE" = handoff ]; then echo "$PWD" > "$SIGNALS/ready"; exec sleep 30; fi; exec "$SYSTEM_PYTHON" "$@";; esac; [ "$1" != -I ] || exit 0; mkdir -p venv/bin; cp "$SIGNALS/python" venv/bin/')
         tool(
             "python",
@@ -348,6 +373,10 @@ case "$*" in
     if [ "$STAGE" = bootstrap ]; then touch "$SIGNALS/unexpected"; exit 1; fi
     if [ "$STAGE" = cleanup ]; then touch reaped; exit 0; fi
     echo $$ > "$SIGNALS/pid"
+    if [ "$STAGE" = guard ]; then
+      export PYTHONPATH="$PROOF_PATH:$PYTHONPATH"
+      exec "$SYSTEM_PYTHON" "$SIGNALS/guard.py"
+    fi
     if [ "$STAGE" = supervisor ]; then
       echo "$PWD" > "$SIGNALS/ready"
       n=0
@@ -375,18 +404,27 @@ esac
             stderr=subprocess.PIPE if stage == "orphan" else None,
             start_new_session=True,
             env=dict(
-                os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"], SIGNALS=str(root), STAGE=stage, SYSTEM_PYTHON=sys.executable
+                os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"], SIGNALS=str(root), STAGE=stage, SYSTEM_PYTHON=sys.executable,
+                PROOF_PATH=os.pathsep.join(sys.path)
             ),
         )
         self.addCleanup(prove.worker.stop_gateway, shell)
         ready = root / "ready"
         deadline = time.monotonic() + 5
         while not ready.exists() or not ready.stat().st_size:
-            self.assertIsNone(shell.poll())
+            if stage != "failed-start":
+                self.assertIsNone(shell.poll())
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.02)
         work = Path(ready.read_text().strip())
         self.assertTrue(work.is_absolute())
+        if stage in ("guard", "failed-start"):
+            if stage == "guard":
+                os.kill(int((root / "supervisor").read_text()), signal.SIGKILL)
+            self.assertNotEqual(shell.wait(timeout=5), 0)
+            self.assertEqual((root / "stopped").exists(), stage == "guard")
+            self.assertFalse(work.exists())
+            return
         if stage == "supervisor":
             os.kill(int((root / "supervisor").read_text()), signal.SIGKILL)
             end = time.monotonic() + 3
@@ -448,6 +486,27 @@ esac
         self.assertTrue((root / "safe").exists())
         self.assertFalse(work.exists())
         self.assertFalse((root / "unexpected").exists())
+
+    def test_active_inventory_binds_member_and_workspace(self):
+        baseline = [{"id": "marker"}]
+        workspace = prove.model.Workspace()
+        workspace.metadata.id = "id"
+        workspace.metadata.name = "managed"
+        member = prove.api.WorkspaceMember(principal_subject="principal", role=prove.api.WORKSPACE_ROLE_USER)
+        member.metadata.id = "mid"
+        member.metadata.name = member.principal_subject
+        member.metadata.workspace = workspace.metadata.name
+        ws = dict(id="id", name="managed", object_type="workspace", workspace="", payload=workspace.SerializeToString())
+        grant = dict(id="mid", name="principal", object_type="workspace_member", workspace="managed", payload=member.SerializeToString())
+        def verify(rows):
+            prove.Qualification().assert_inventory(baseline, rows, "id", "managed", "principal")
+
+        verify([grant, *baseline, ws])
+        member.principal_subject = "wrong"
+        for rows in ([ws, grant], [*baseline, ws, ws], [*baseline, ws, grant | {"workspace": "wrong"}],
+                     [*baseline, ws, grant | {"payload": member.SerializeToString()}]):
+            with self.assertRaises(AssertionError):
+                verify(rows)
 
     def test_persisted_records_detect_leftover_workspace_or_member(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
