@@ -166,6 +166,7 @@ class Worker(unittest.TestCase):
         record = f"50 25 {os.major(dev)}:{os.minor(dev)} / {path} rw,nodev,nosuid,noexec - ext4 /dev/disk rw"
         self.enterContext(mock.patch.object(os, "stat", stat))
         self.enterContext(mock.patch.object(os, "fstat", fstat))
+        self.enterContext(mock.patch.object(os, "listxattr", return_value=[], create=True))
         table = self.enterContext(mock.patch.object(worker, "MOUNTINFO"))
         table.read_text.return_value = record
         return self.enterContext(mock.patch.object(worker, "mount_id", return_value=50))
@@ -251,6 +252,99 @@ class Worker(unittest.TestCase):
             with self.assertRaises(ValueError):
                 worker.initialize(path, self.identity | {"realm": "other"}, os.getuid())
             self.assertEqual(json.loads((path / "identity.json").read_text()), self.identity)
+
+    def test_binding_rejects_volume_acls_before_writing(self):
+        with tempfile.TemporaryDirectory() as p:
+            path = Path(p)
+            self.simulate_volume(path)
+            # A named UID entry can deny search even on a 0755 volume.
+            for acl in ("system.posix_acl_access", "system.posix_acl_default"):
+                with self.subTest(acl=acl):
+                    os.listxattr.return_value = [acl]
+                    with mock.patch.object(os, "mkdir", wraps=os.mkdir) as mkdir, self.assertRaises(ValueError):
+                        worker.initialize(path, self.identity, os.getuid())
+                    mkdir.assert_not_called()
+                    self.assertEqual(list(path.iterdir()), [])
+
+    def test_binding_failed_chown_and_partial_write_are_retryable(self):
+        with tempfile.TemporaryDirectory() as p:
+            path = Path(p)
+            self.simulate_volume(path)
+            recovered = path / "lost+found"
+            recovered.mkdir()
+
+            def partial(binding, stream, **kwargs):
+                stream.write('{"project":')
+                raise OSError(errno.ENOSPC, "partial marker")
+
+            for obj, method, failure in ((os, "fchown", PermissionError()), (json, "dump", partial)):
+                with self.subTest(method=method):
+                    with mock.patch.object(obj, method, side_effect=failure) as injected, self.assertRaises(OSError):
+                        worker.initialize(path, self.identity, os.getuid())
+                    self.assertTrue(injected.called)
+                    self.assertEqual(list(path.iterdir()), [recovered])
+            worker.initialize(path, self.identity, os.getuid())
+            self.assertEqual(json.loads((path / "identity.json").read_text()), self.identity)
+            self.assertEqual((path / "data").stat().st_mode & 0o777, 0o700)
+
+    def test_binding_rollback_preserves_substituted_directory(self):
+        with tempfile.TemporaryDirectory() as p:
+            path = Path(p)
+            self.simulate_volume(path)
+
+            def substitute(*args):
+                (path / "data").rename(path / "original")
+                (path / "data").mkdir()
+                raise PermissionError()
+
+            with mock.patch.object(os, "fchown", side_effect=substitute), self.assertRaises(ValueError):
+                worker.initialize(path, self.identity, os.getuid())
+            self.assertTrue((path / "data").is_dir())
+            self.assertTrue((path / "original").is_dir())
+            self.assertFalse((path / "identity.json").exists())
+
+    def test_binding_publication_never_replaces_an_existing_marker(self):
+        with tempfile.TemporaryDirectory() as p:
+            path = Path(p)
+            self.simulate_volume(path)
+            marker = path / "identity.json"
+            publish = worker.publish
+
+            def compete(root):
+                marker.write_text("keep")
+                publish(root)
+
+            with mock.patch.object(worker, "publish", compete), self.assertRaises(FileExistsError):
+                worker.initialize(path, self.identity, os.getuid())
+            self.assertEqual(list(path.iterdir()), [marker])
+            self.assertEqual(marker.read_text(), "keep")
+
+    def test_binding_resumes_only_a_matching_empty_interruption(self):
+        with tempfile.TemporaryDirectory() as p:
+            path = Path(p)
+            self.simulate_volume(path)
+            pending = path / ".identity.pending"
+            data = path / "data"
+            data.mkdir(mode=0o700)
+            with self.assertRaises(ValueError):
+                worker.initialize(path, self.identity, os.getuid())
+            pending.write_text(json.dumps(self.identity, sort_keys=True))
+            with self.assertRaises(ValueError):
+                worker.initialize(path, self.identity, os.getuid())
+            pending.chmod(0o444)
+            with self.assertRaises(ValueError):
+                worker.initialize(path, self.identity | {"realm": "different"}, os.getuid())
+            foreign = data / "unexpected"
+            foreign.write_text("keep")
+            with self.assertRaises(ValueError):
+                worker.initialize(path, self.identity, os.getuid())
+            self.assertEqual(foreign.read_text(), "keep")
+            foreign.unlink()
+            worker.initialize(path, self.identity, os.getuid())
+            self.assertEqual(set(os.listdir(path)), {"identity.json", "data"})
+            self.assertEqual(json.loads((path / "identity.json").read_text()), self.identity)
+            with self.assertRaises(ValueError):
+                worker.initialize(path, self.identity, os.getuid())
 
     def test_default_gate_never_fetches_credentials_or_launches(self):
         with mock.patch("worker.metadata") as metadata, mock.patch("os.execve") as start:

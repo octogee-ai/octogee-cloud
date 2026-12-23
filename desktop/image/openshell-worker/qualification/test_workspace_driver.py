@@ -4,6 +4,7 @@ import sqlite3
 import stat
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import grpc
@@ -12,7 +13,7 @@ import compute_driver_pb2 as pb
 import compute_driver_pb2_grpc as rpc
 import extension_pb2 as ext
 
-from workspace_driver import start_driver, verify_inventory
+from workspace_driver import InventoryPin, start_driver, verify_inventory
 
 SCHEMA = """
 CREATE TABLE objects (
@@ -43,7 +44,8 @@ class DriverTest(unittest.TestCase):
         self.path = Path(tmp.name)
         self.db = self.path / "worker #1.db"
         self.sock = self.path / "driver.sock"
-        server = start_driver(self.sock, self.db)
+        self.pin = InventoryPin()
+        server = start_driver(self.sock, self.db, pin=self.pin)
         self.addCleanup(lambda: self.assertTrue(server.stop(0).wait(3)))
         channel = grpc.insecure_channel("unix:" + str(self.sock))
         self.addCleanup(channel.close)
@@ -160,3 +162,26 @@ class DriverTest(unittest.TestCase):
         db.execute("ALTER TABLE objects ADD COLUMN unknown text")
         with self.assertRaises(ValueError):
             verify_inventory(self.db)
+
+    def test_startup_errors_wait_for_shutdown(self):
+        for step in ("chmod", "start"):
+            with self.subTest(step=step), mock.patch(
+                "workspace_driver.grpc.server"
+            ) as factory, mock.patch.object(Path, "chmod") as chmod:
+                server = factory.return_value
+                fail = chmod if step == "chmod" else server.start
+                failure = OSError(step)
+                fail.side_effect = failure
+                with self.assertRaises(OSError) as caught:
+                    start_driver(self.path / "other.sock", self.db)
+                self.assertIs(caught.exception, failure)
+                server.add_insecure_port.assert_called_once()
+                server.stop.assert_called_once_with(0)
+                server.stop.return_value.wait.assert_called_once_with()
+
+    def test_startup_identity_applies_before_first_driver_read(self):
+        self.store().close()
+        self.pin.verify(self.db)
+        self.db.rename(self.path / "old.db")
+        self.store()
+        self.assert_unavailable()

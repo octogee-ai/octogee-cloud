@@ -91,6 +91,10 @@ spec:
         app.kubernetes.io/name: openshell-pool
     spec:
       serviceAccountName: openshell-pool
+      # The controller is PID 1. Losing the namespace init tears down
+      # the entire provider tree, independent of its thread lifecycle.
+      hostPID: false
+      shareProcessNamespace: false
       automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: 40

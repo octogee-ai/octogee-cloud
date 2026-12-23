@@ -333,7 +333,29 @@ func (j *Journal) Flush(ctx context.Context, s *Sender) (int, error) {
 	return j.flush(ctx, s, through)
 }
 
+func (j *Journal) checkDeliveryLocked(ctx context.Context, s *Sender) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if j.failed {
+		return errStorage
+	}
+	if s == nil || s.worker != j.ack.Worker {
+		return errInvalid
+	}
+	return nil
+}
+
 func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, error) {
+	// Append has already verified the exact payload and retry history.
+	// A later in-flight POST cannot change a durable acknowledgment.
+	j.mu.Lock()
+	err := j.checkDeliveryLocked(ctx, s)
+	acknowledged := j.ack.Last >= through
+	j.mu.Unlock()
+	if err != nil || acknowledged {
+		return 0, err
+	}
 	select {
 	case j.delivery <- struct{}{}:
 		defer func() { <-j.delivery }()
@@ -342,14 +364,9 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	// Close or cancellation may have won while we waited.
+	if err := j.checkDeliveryLocked(ctx, s); err != nil {
 		return 0, err
-	}
-	if j.failed {
-		return 0, errStorage
-	}
-	if s == nil || s.worker != j.ack.Worker {
-		return 0, errInvalid
 	}
 	n := 0
 	for range len(j.pending) {

@@ -66,23 +66,34 @@ def verify_inventory(database: Path) -> tuple[int, int]:
         raise ValueError("workspace inventory unavailable") from exc
 
 
-class _Driver(rpc.ComputeDriverServicer):
-    def __init__(self, database):
-        self.database = database
+class InventoryPin:
+    """Keep gateway startup and every driver check on the same live store."""
+
+    def __init__(self):
         self.identity = None
         self.lock = threading.Lock()
-        self.watch = threading.Lock()
 
-    def _verify(self, context):
+    def verify(self, database):
         with self.lock:
-            try:
-                current = verify_inventory(self.database)
-            except ValueError:
-                context.abort(grpc.StatusCode.FAILED_PRECONDITION, "workspace inventory unavailable")
+            current = verify_inventory(database)
             if self.identity is None:
                 self.identity = current
             elif current != self.identity:
-                context.abort(grpc.StatusCode.FAILED_PRECONDITION, "workspace store replaced")
+                raise ValueError("workspace store replaced")
+            return self.identity
+
+
+class _Driver(rpc.ComputeDriverServicer):
+    def __init__(self, database, pin):
+        self.database = database
+        self.pin = pin
+        self.watch = threading.Lock()
+
+    def _verify(self, context):
+        try:
+            self.pin.verify(self.database)
+        except ValueError:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, "workspace inventory unavailable")
 
     def GetCapabilities(self, request, context):
         # Initial negotiation precedes gateway database initialization.
@@ -142,7 +153,7 @@ class _Driver(rpc.ComputeDriverServicer):
             self.watch.release()
 
 
-def start_driver(socket_path: Path, database: Path) -> grpc.Server:
+def start_driver(socket_path: Path, database: Path, *, pin=None) -> grpc.Server:
     """Bind one fresh, owner-only Unix socket. Caller owns server.stop()."""
     parent = socket_path.parent.lstat()
     if (
@@ -160,13 +171,15 @@ def start_driver(socket_path: Path, database: Path) -> grpc.Server:
         maximum_concurrent_rpcs=3,
         options=(("grpc.max_receive_message_length", 65536),),
     )
-    rpc.add_ComputeDriverServicer_to_server(_Driver(database), server)
     try:
+        rpc.add_ComputeDriverServicer_to_server(
+            _Driver(database, pin if pin is not None else InventoryPin()), server
+        )
         if not server.add_insecure_port("unix:" + str(socket_path)):
             raise ValueError("failed to bind driver")
         socket_path.chmod(0o600)
         server.start()
-    except Exception:
-        server.stop(0)
+    except BaseException:
+        server.stop(0).wait()
         raise
     return server

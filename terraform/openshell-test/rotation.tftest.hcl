@@ -21,6 +21,19 @@ mock_provider "google" {
       }
     }
   }
+  mock_data "google_compute_instance" {
+    defaults = {
+      instance_id    = "456789012345"
+      current_status = "RUNNING"
+      metadata = {
+        octogee-worker-id         = "alpha"
+        octogee-worker-realm      = "test-alpha"
+        octogee-worker-mode       = "workspace-only"
+        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap/versions/7"
+      }
+      network_interface = [{ network_ip = "10.128.0.44" }]
+    }
+  }
   mock_resource "google_compute_instance" {
     defaults = { instance_id = "456789012345", current_status = "RUNNING" }
   }
@@ -138,6 +151,57 @@ run "stage_replacement_without_changing_active_identity" {
   }
 }
 
+run "provision_replacement_before_qualification" {
+  command = apply
+  variables {
+    workers = {
+      alpha = {
+        promotion             = { instance_id = "456789012345", bootstrap_version = 7 }
+        provision             = true
+        retained_boot_disk_id = "654321"
+        expected_address      = "10.128.0.44"
+        realm                 = "test-alpha"
+        image_name            = "octogee-openshell-worker-abc123"
+        image_id              = "1234567890123456789"
+        bootstrap_secret_id   = "openshell-test-alpha-bootstrap"
+        bootstrap_version     = 7
+      }
+      beta = {
+        provision           = true
+        expected_address    = "10.128.0.45"
+        realm               = "test-beta"
+        image_name          = "octogee-openshell-worker-def456"
+        image_id            = "2234567890123456789"
+        bootstrap_secret_id = "openshell-test-beta-bootstrap"
+        bootstrap_version   = 1
+      }
+    }
+  }
+  override_data {
+    target = data.google_compute_image.worker["beta"]
+    values = {
+      image_id = "2234567890123456789"
+      labels   = { role = "openshell-worker", environment = "test", openshell = "0-1-12", mode = "workspace-only" }
+    }
+  }
+  override_resource {
+    target = google_compute_address.worker["beta"]
+    values = { address = "10.128.0.45" }
+  }
+  override_resource {
+    target = google_compute_instance.worker["beta"]
+    values = { instance_id = "456789012346", current_status = "RUNNING" }
+  }
+  override_resource {
+    target = google_compute_disk.boot["beta"]
+    values = { source_image_id = "2234567890123456789", disk_id = "654322" }
+  }
+  assert {
+    condition     = length(output.helm_values.workers) == 1 && !contains(keys(output.helm_values.workers), "beta")
+    error_message = "Only the original worker should be discoverable before promotion."
+  }
+}
+
 run "promote_replacement" {
   command = apply
   variables {
@@ -175,6 +239,20 @@ run "promote_replacement" {
   override_resource {
     target = google_compute_address.worker["beta"]
     values = { address = "10.128.0.45" }
+  }
+  override_data {
+    target = data.google_compute_instance.promoted["beta"]
+    values = {
+      instance_id    = "456789012346"
+      current_status = "RUNNING"
+      metadata = {
+        octogee-worker-id         = "beta"
+        octogee-worker-realm      = "test-beta"
+        octogee-worker-mode       = "workspace-only"
+        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-beta-bootstrap/versions/1"
+      }
+      network_interface = [{ network_ip = "10.128.0.45" }]
+    }
   }
   override_resource {
     target = google_compute_instance.worker["beta"]
@@ -226,6 +304,20 @@ run "withdraw_retired_worker" {
   override_resource {
     target = google_compute_address.worker["beta"]
     values = { address = "10.128.0.45" }
+  }
+  override_data {
+    target = data.google_compute_instance.promoted["beta"]
+    values = {
+      instance_id    = "456789012346"
+      current_status = "RUNNING"
+      metadata = {
+        octogee-worker-id         = "beta"
+        octogee-worker-realm      = "test-beta"
+        octogee-worker-mode       = "workspace-only"
+        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-beta-bootstrap/versions/1"
+      }
+      network_interface = [{ network_ip = "10.128.0.45" }]
+    }
   }
   override_resource {
     target = google_compute_instance.worker["beta"]

@@ -522,3 +522,59 @@ func TestCanceledRoundTripPreservesPendingEvidence(t *testing.T) {
 		t.Fatal(n, err, requests.Load())
 	}
 }
+
+func TestAcknowledgedRetryBypassesBlockedDelivery(t *testing.T) {
+	var requests atomic.Int64
+	blocked, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 3 {
+			close(blocked)
+			<-release
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	j, err := Open(privateDir(t), "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := []usage.Event{observation(1)}, []usage.Event{observation(2)}
+	for _, batch := range [][]usage.Event{first, second} {
+		if n, err := j.Forward(t.Context(), sender, batch); err != nil || n != 1 {
+			t.Fatal(n, err)
+		}
+	}
+	done := make(chan error, 1)
+	go func() { _, err := j.Forward(t.Context(), sender, []usage.Event{observation(3)}); done <- err }()
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("later POST did not start")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	for _, batch := range [][]usage.Event{first, second} {
+		if n, err := j.Forward(ctx, sender, batch); err != nil || n != 0 {
+			t.Fatal("durable acknowledgment waited for unrelated POST", n, err)
+		}
+	}
+	if _, err := j.Forward(ctx, &Sender{worker: "other"}, first); !errors.Is(err, errInvalid) {
+		t.Fatal("wrong sender", err)
+	}
+	changed := first[0]
+	changed.AttemptID = "changed"
+	if _, err := j.Forward(ctx, sender, []usage.Event{changed}); !errors.Is(err, errInvalid) {
+		t.Fatal("changed evidence", err)
+	}
+	resume()
+	if err := <-done; err != nil || requests.Load() != 3 {
+		t.Fatal(err, requests.Load())
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.Forward(t.Context(), sender, first); !errors.Is(err, errStorage) {
+		t.Fatal("accepted retry on closed handle", err)
+	}
+}

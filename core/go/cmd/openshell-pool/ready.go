@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"net/http"
@@ -112,7 +114,11 @@ func (c config) validatePodTLS(server tls.Certificate, now time.Time) error {
 	if _, err := trustRoots(c.ClientCA, now); err != nil {
 		return errors.New("invalid controller client CA")
 	}
-	for _, route := range c.Routes {
+	if len(c.AdminPins) != len(c.Routes) {
+		return errors.New("missing worker admin pins")
+	}
+	seen := make(map[string]bool, len(c.Routes))
+	for id, route := range c.Routes {
 		dir := filepath.Join(route.ClientTLSDir, "openshell", "gateways", route.Gateway, "mtls")
 		if _, err := trustRoots(filepath.Join(dir, "ca.crt"), now); err != nil {
 			return errors.New("invalid worker server CA")
@@ -125,6 +131,12 @@ func (c config) validatePodTLS(server tls.Certificate, now time.Time) error {
 		if err != nil || validatePair(pair, issuers, "", x509.ExtKeyUsageClientAuth, now) != nil {
 			return errors.New("invalid worker admin identity")
 		}
+		sum := sha256.Sum256(pair.Certificate[0])
+		pin := hex.EncodeToString(sum[:])
+		if pin != c.AdminPins[id] || seen[pin] {
+			return errors.New("worker admin pin mismatch")
+		}
+		seen[pin] = true
 	}
 	return nil
 }

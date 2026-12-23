@@ -27,6 +27,8 @@
 {{- $secrets := dict .Values.databaseSecret true .Values.serverTLSSecret true .Values.serverCASecret true .Values.clientCASecret true -}}
 {{- if ne (len $secrets) 4 -}}{{ fail "provide dedicated database and TLS Secrets" }}{{- end -}}
 {{- $routes := dict -}}
+{{- $adminPins := dict -}}
+{{- $pins := dict -}}
 {{- range $id, $worker := .Values.workers -}}
   {{- $a := required "worker needs a matching routeAuth entry" (index $.Values.routeAuth $id) -}}
   {{- include "openshell-pool.validateIP" $worker.address -}}
@@ -42,6 +44,9 @@
   {{- $_ := set $seenIPs $worker.address true -}}
   {{- $_ := set $realms $worker.realm true -}}
   {{- $_ := set $secrets $a.secretName true -}}
+  {{- if hasKey $pins $a.adminSHA256 -}}{{ fail "duplicate admin identity" }}{{- end -}}
+  {{- $_ := set $pins $a.adminSHA256 true -}}
+  {{- $_ := set $adminPins $id $a.adminSHA256 -}}
   {{- $_ := set $routes $id (dict
     "Endpoint" (printf "https://%s:17670" $worker.address)
     "Binary" "/usr/local/bin/openshell" "Gateway" "openshell"
@@ -49,7 +54,6 @@
     "Realm" $worker.realm "AdminSubject" $a.adminSubject "AdminRole" $a.adminRole
     "IdentityProvider" $a.identityProvider "SentinelName" $a.sentinelName "SentinelID" $a.sentinelId) -}}
 {{- end -}}
-{{- $pins := dict -}}
 {{- $roles := dict -}}
 {{- range $p := .Values.clients -}}
   {{- if or (hasKey $pins $p.sha256) (ne (eq $p.role "worker") (hasKey $p "workerId")) (ne (eq $p.role "reporter") (hasKey $p "tenantId")) -}}
@@ -65,6 +69,6 @@
 {{- dict
   "environment" "test" "projectId" .Values.projectId "listen" "${POD_IP}:9443" "serverCert" "/etc/pool/server/tls.crt"
   "serverKey" "/etc/pool/server/tls.key" "serverCA" "/etc/pool/serving-roots/ca.crt" "clientCA" "/etc/pool/clients/ca.crt"
-  "databaseURLFile" "/etc/pool/database/url" "routes" $routes "clients" .Values.clients
+  "databaseURLFile" "/etc/pool/database/url" "routes" $routes "adminPins" $adminPins "clients" .Values.clients
    | mustToJson -}}
 {{- end -}}

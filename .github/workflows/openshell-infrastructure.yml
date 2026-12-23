@@ -75,4 +75,10 @@ jobs:
           docker build -f core/go/cmd/openshell-pool/Dockerfile -t pool:fixture .
           sh core/go/cmd/openshell-pool/smoke-image.sh pool:fixture
           export PATH="/usr/lib/postgresql/16/bin:$PATH"
-          bash charts/openshell-pool/checks/startup.sh pool:fixture "$RUNNER_TEMP/pool.json"
+          # Exercise independent fixture networks on the same daemon.
+          bash charts/openshell-pool/checks/startup.sh pool:fixture "$RUNNER_TEMP/pool.json" &
+          first=$!
+          result=0
+          bash charts/openshell-pool/checks/startup.sh pool:fixture "$RUNNER_TEMP/pool.json" || result=$?
+          wait "$first" || result=$?
+          exit "$result"

@@ -35,7 +35,7 @@ python3 -IB worker.py bind-state --project "$TEST_PROJECT" --worker alpha \
   --realm test-alpha --uuid "$STATE_UUID"
 ```
 
-The script pins the mount directory by file descriptor, checks the device link, UUID link, mounted device numbers, mount flags and empty filesystem. It leaves a root-owned identity record and a private data directory for UID 59243. A second initialization fails. Inspect and preserve any partially initialized volume. Cleanly unmount and detach before provisioning. Never reuse a volume with a different realm.
+The script pins the mount directory by file descriptor, checks the device link, UUID link, mounted device numbers, mount flags and empty filesystem. It leaves a root-owned identity record and a private data directory for UID 59243. A second initialization of a published identity fails. The binder rejects access and default ACLs. If interrupted before publication, inspect the volume first. A retry requires an exact, synced root-owned `.identity.pending` record and absent or empty private data, or the original blank volume. Preserve ambiguous entries for manual inspection. If the final sync fails, inspect the published identity before taking any further action. Cleanly unmount and detach before provisioning. Never reuse a volume with a different realm.
 
 ## Bootstrap Secret Manager payload
 
@@ -46,7 +46,7 @@ Provision a numbered version of `openshell-test-<worker>-bootstrap` outside Terr
 | project, worker, realm, stateUUID | Exact disk binding |
 | address | Reserved TEST IPv4 address |
 | serverCA, clientCA | Distinct self-signed, currently valid CA certificates, one PEM each |
-| controllerSHA256 | Lowercase SHA-256 of the exact controller client leaf certificate in DER form |
+| controllerSHA256 | Lowercase SHA-256 of the exact controller client leaf certificate in DER form, matching that realm’s independently verified Helm `adminSHA256` |
 | serverCert | Directly serverCA-signed non-CA certificate, serverAuth EKU only, sole SAN the reserved IP |
 | serverKey | Matching unencrypted private key in PEM form, distinct from both CA keys |
 

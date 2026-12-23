@@ -1,6 +1,9 @@
 """Check the public worker surface against the pinned OpenShell messages."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -9,6 +12,7 @@ from unittest import mock
 import grpc
 import openshell_pb2 as api
 import workspace_runtime as runtime
+from test_workspace_driver import SCHEMA
 
 
 class Filter(unittest.TestCase):
@@ -107,3 +111,35 @@ class Filter(unittest.TestCase):
         self.assertTrue(call.cancel())
         self.assertTrue(cancelled.wait(2), "gateway RPC survived controller cancellation")
         self.assertTrue(released.wait(2), "worker handler still blocked")
+
+    def test_replacement_before_exposure_rejected(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "gateway.db"
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(SCHEMA)
+        identity = runtime.verify_inventory(database)
+        database.rename(root / "original.db")
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(SCHEMA)
+        self.assertNotEqual(runtime.verify_inventory(database), identity)
+        with mock.patch.object(grpc, "server") as factory:
+            with self.assertRaises(ValueError):
+                runtime.expose(
+                    "127.0.0.1:36547", {"controllerSHA256": "a" * 64}, mock.Mock(), database, identity
+                )
+            factory.assert_not_called()
+
+    def test_secure_start_failure_waits_for_shutdown(self):
+        bundle = dict(controllerSHA256="a" * 64, serverKey="key", serverCert="cert", clientCA="ca")
+        with mock.patch.object(grpc, "server") as factory, mock.patch.object(
+            grpc, "ssl_server_credentials"
+        ), mock.patch.object(runtime, "verify_inventory", return_value="identity"):
+            server = factory.return_value
+            failure = RuntimeError("failure after secure bind")
+            server.start.side_effect = failure
+            with self.assertRaises(RuntimeError) as caught:
+                runtime.expose("127.0.0.1:36547", bundle, mock.Mock(), "db", "identity")
+            self.assertIs(caught.exception, failure)
+            server.add_secure_port.assert_called_once()
+            server.stop.assert_called_once_with(0)
+            server.stop.return_value.wait.assert_called_once_with()

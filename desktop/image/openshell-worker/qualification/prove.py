@@ -154,9 +154,10 @@ class Qualification(unittest.TestCase):
             check()
             with tempfile.TemporaryDirectory(dir=root) as private, worker.gateway(
                 binary, Path(private), state, "alpha"
-            ) as (channel, proc):
+            ) as (channel, proc, identity):
                 check()
                 if stage == "keep":
+                    startup = identity
                     # Provision the memberless sentinel once via private bootstrap.
                     create = channel.unary_unary(
                         worker.PREFIX + "CreateWorkspace",
@@ -169,12 +170,13 @@ class Qualification(unittest.TestCase):
                     baseline = records(state / "gateway.db")
                     (root / "marker").write_text(json.dumps({"id": marker}))
                     wrong = bundle | {"controllerSHA256": "0" * 64}
-                    listener = worker.expose(ADDRESS, wrong, channel, state / "gateway.db")
+                    listener = worker.expose(ADDRESS, wrong, channel, state / "gateway.db", startup)
                     try:
                         self.denied(creds, "GetCurrentUser", grpc.StatusCode.PERMISSION_DENIED)
                     finally:
                         listener.stop(0).wait()
-                listener = worker.expose(ADDRESS, bundle, channel, state / "gateway.db")
+                self.assertEqual(identity, startup)
+                listener = worker.expose(ADDRESS, bundle, channel, state / "gateway.db", startup)
                 try:
                     self.denied(creds, "CreateSandbox", grpc.StatusCode.UNIMPLEMENTED)
                     self.denied(creds, "CreateWorkspace", grpc.StatusCode.PERMISSION_DENIED)
@@ -182,6 +184,7 @@ class Qualification(unittest.TestCase):
                     self.assertIsNone(proc.poll())
                 finally:
                     listener.stop(0).wait()
+        self.assertEqual(worker.verify_inventory(state / "gateway.db"), startup)
         self.assertTrue(records(state / "gateway.db") == baseline, "persisted workspace inventory diverged")
 
     def denied(self, creds, method, code):

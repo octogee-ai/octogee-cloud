@@ -22,6 +22,19 @@ mock_provider "google" {
       }
     }
   }
+  mock_data "google_compute_instance" {
+    defaults = {
+      instance_id    = "456789012345"
+      current_status = "RUNNING"
+      metadata = {
+        octogee-worker-id         = "alpha"
+        octogee-worker-realm      = "test-alpha"
+        octogee-worker-mode       = "workspace-only"
+        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap/versions/7"
+      }
+      network_interface = [{ network_ip = "10.128.0.44" }]
+    }
+  }
   mock_resource "google_compute_instance" {
     defaults = { instance_id = "456789012345", current_status = "RUNNING" }
   }
@@ -120,7 +133,7 @@ run "reject_replaced_image" {
   command = plan
   override_data {
     target = data.google_compute_image.worker["alpha"]
-    values = { image_id = "3333333333333333333" }
+    values = { image_id = "3333333333333333333", labels = { role = "openshell-worker", environment = "test", openshell = "0-1-12", mode = "workspace-only" } }
   }
   expect_failures = [data.google_compute_image.worker["alpha"]]
 }
@@ -139,7 +152,7 @@ run "private_google_access_required" {
   command = plan
   override_data {
     target = data.google_compute_subnetwork.worker[0]
-    values = { private_ip_google_access = false }
+    values = { private_ip_google_access = false, network = "projects/example-test/global/networks/default", ip_cidr_range = "10.128.0.0/20" }
   }
   expect_failures = [data.google_compute_subnetwork.worker[0]]
 }
@@ -201,7 +214,7 @@ run "reject_subnet_drift" {
   command = plan
   override_data {
     target = data.google_compute_subnetwork.worker[0]
-    values = { ip_cidr_range = "10.129.0.0/20" }
+    values = { ip_cidr_range = "10.129.0.0/20", private_ip_google_access = true, network = "projects/example-test/global/networks/default" }
   }
   expect_failures = [data.google_compute_subnetwork.worker[0]]
 }
@@ -211,7 +224,7 @@ run "incomplete_activation_after_reservation" {
   override_resource {
     target          = google_compute_instance.worker["alpha"]
     override_during = plan
-    values          = { instance_id = "" }
+    values          = { instance_id = "", current_status = "RUNNING" }
   }
   assert {
     condition     = output.worker_addresses["alpha"] == "10.128.0.44" && length(output.helm_values.workers) == 0
@@ -268,4 +281,88 @@ run "reject_stale_bootstrap_promotion" {
     }
   }
   expect_failures = [var.workers]
+}
+
+run "reject_live_realm_drift" {
+  command = plan
+  override_data {
+    target = data.google_compute_instance.promoted["alpha"]
+    values = {
+      instance_id    = "456789012345"
+      current_status = "RUNNING"
+      metadata = {
+        octogee-worker-id         = "alpha"
+        octogee-worker-realm      = "changed"
+        octogee-worker-mode       = "workspace-only"
+        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap/versions/7"
+      }
+      network_interface = [{ network_ip = "10.128.0.44" }]
+    }
+  }
+  assert {
+    condition     = length(output.helm_values.workers) == 0
+    error_message = "Do not publish a worker whose live identity drifted."
+  }
+}
+
+run "reject_live_address_drift" {
+  command = plan
+  override_data {
+    target = data.google_compute_instance.promoted["alpha"]
+    values = {
+      instance_id    = "456789012345"
+      current_status = "RUNNING"
+      metadata = {
+        octogee-worker-id         = "alpha"
+        octogee-worker-realm      = "test-alpha"
+        octogee-worker-mode       = "workspace-only"
+        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap/versions/7"
+      }
+      network_interface = [{ network_ip = "10.128.0.53" }]
+    }
+  }
+  assert {
+    condition     = length(output.helm_values.workers) == 0
+    error_message = "Do not publish a worker whose live identity drifted."
+  }
+}
+
+run "reject_live_instance_id_drift" {
+  command = plan
+  override_data {
+    target = data.google_compute_instance.promoted["alpha"]
+    values = {
+      instance_id    = "456789012349"
+      current_status = "RUNNING"
+      metadata = {
+        octogee-worker-id         = "alpha"
+        octogee-worker-realm      = "test-alpha"
+        octogee-worker-mode       = "workspace-only"
+        octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap/versions/7"
+      }
+      network_interface = [{ network_ip = "10.128.0.44" }]
+    }
+  }
+  assert {
+    condition     = length(output.helm_values.workers) == 0
+    error_message = "Do not publish a worker whose live identity drifted."
+  }
+}
+run "reject_simultaneous_rotation_and_promotion" {
+  command = plan
+  variables {
+    workers = {
+      alpha = {
+        provision           = true
+        expected_address    = "10.128.0.44"
+        realm               = "test-alpha"
+        image_name          = "octogee-openshell-worker-abc123"
+        image_id            = "1234567890123456789"
+        bootstrap_secret_id = "openshell-test-alpha-bootstrap"
+        bootstrap_version   = 8
+        promotion           = { instance_id = "456789012345", bootstrap_version = 8 }
+      }
+    }
+  }
+  expect_failures = [data.google_compute_instance.promoted["alpha"]]
 }

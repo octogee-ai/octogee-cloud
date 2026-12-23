@@ -44,17 +44,26 @@ variable "workers" {
 }
 
 locals {
-  staged_workers = var.enabled ? var.workers : {}
-  active_workers = { for id, w in local.staged_workers : id => w if w.provision }
+  staged_workers   = var.enabled ? var.workers : {}
+  active_workers   = { for id, w in local.staged_workers : id => w if w.provision }
+  promoted_workers = { for id, w in local.active_workers : id => w if w.promotion != null }
+  bootstrap_paths  = { for id, w in local.active_workers : id => "projects/${local.project_id}/secrets/${w.bootstrap_secret_id}/versions/${w.bootstrap_version}" }
   worker_routes = {
     # Promotion follows external qualification of this exact instance and
     # bootstrap version. Withdrawing it leaves all protected resources intact.
     for id, vm in google_compute_instance.worker : id => {
       address = vm.network_interface[0].network_ip
       realm   = vm.metadata["octogee-worker-realm"]
-      } if try(vm.instance_id == local.active_workers[id].promotion.instance_id &&
-      vm.metadata["octogee-bootstrap-version"] == "projects/${local.project_id}/secrets/${local.active_workers[id].bootstrap_secret_id}/versions/${local.active_workers[id].promotion.bootstrap_version}" &&
-    vm.current_status == "RUNNING", false)
+      } if try(alltrue([for observed in [vm, data.google_compute_instance.promoted[id]] :
+        observed.instance_id == local.promoted_workers[id].promotion.instance_id &&
+        observed.current_status == "RUNNING" &&
+        observed.metadata["octogee-worker-id"] == id &&
+        observed.metadata["octogee-worker-realm"] == local.promoted_workers[id].realm &&
+        observed.metadata["octogee-worker-mode"] == "workspace-only" &&
+        observed.metadata["octogee-bootstrap-version"] == local.bootstrap_paths[id] &&
+        observed.network_interface[0].network_ip == local.promoted_workers[id].expected_address &&
+        observed.network_interface[0].network_ip == google_compute_address.worker[id].address
+    ]), false)
   }
   worker_labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" }
   worker_rules = {
@@ -62,6 +71,21 @@ locals {
     egress       = { direction = "EGRESS", range = "199.36.153.4/30", port = "443" }
     deny-ingress = { direction = "INGRESS", range = "0.0.0.0/0", port = null }
     deny-egress  = { direction = "EGRESS", range = "0.0.0.0/0", port = null }
+  }
+}
+
+# Observe the existing VM by name, independently of changes to the managed
+# resource. The planned metadata must never stand in for a live bootstrap.
+data "google_compute_instance" "promoted" {
+  for_each = local.promoted_workers
+  project  = local.project_id
+  name     = "openshell-test-${each.key}"
+  zone     = each.value.zone
+  lifecycle {
+    postcondition {
+      condition     = try(self.metadata["octogee-bootstrap-version"] == local.bootstrap_paths[each.key], false)
+      error_message = "Withdraw promotion before rotating credentials. Restart and qualify the live version before promoting again."
+    }
   }
 }
 
@@ -279,7 +303,7 @@ resource "google_compute_instance" "worker" {
     octogee-worker-realm      = each.value.realm
     octogee-worker-mode       = "workspace-only"
     octogee-state-device      = "openshell-state"
-    octogee-bootstrap-version = "projects/${local.project_id}/secrets/${each.value.bootstrap_secret_id}/versions/${each.value.bootstrap_version}"
+    octogee-bootstrap-version = local.bootstrap_paths[each.key]
   }
   lifecycle {
     prevent_destroy      = true

@@ -91,5 +91,12 @@ fi
 # Propagate cleanup failures on the normal path too. The EXIT trap
 # handles signals and setup failures before this point.
 trap - EXIT
+# The proof has been reaped. A cancellation while pg_ctl is stopping must
+# still fail qualification, but must not interrupt removal of temporary state.
+trap 'interrupted=143' TERM
+trap 'interrupted=130' INT
+trap 'interrupted=129' HUP
 cleanup
+trap - TERM INT HUP
+if (( interrupted )); then exit "$interrupted"; fi
 exit "$status"

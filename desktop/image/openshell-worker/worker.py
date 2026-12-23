@@ -2,7 +2,7 @@
 
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -158,6 +158,13 @@ def check_uuid(root, state_uuid):
     require(stat.S_ISBLK(device.st_mode) and device.st_rdev == os.fstat(root).st_dev)
 
 
+def require_no_acl(fd):
+    # Named entries can override the mode bits for UID 59243, and a
+    # default ACL can affect permissions on newly created children.
+    names = os.listxattr(fd)
+    require(not {"system.posix_acl_access", "system.posix_acl_default"}.intersection(names))
+
+
 def state_device(path, root, *, serving=False):
     device = Path("/dev/disk/by-id/google-openshell-state").stat()
     fs = os.fstat(root)
@@ -167,6 +174,8 @@ def state_device(path, root, *, serving=False):
     # The service runs as UID:GID 59243:59243. Check its applicable search
     # permission before creating anything on a previously blank volume.
     require(fs.st_mode & (0o010 if fs.st_gid == UID else 0o001))
+    # flistxattr cannot operate directly on a Linux O_PATH descriptor.
+    require_no_acl(f"/proc/self/fd/{root}" if serving else root)
     mounts = [line.split() for line in MOUNTINFO.read_text().splitlines()]
     anchors = [m for m in mounts if m[4] == str(path)]
     children = [m for m in mounts if m[4].startswith(str(path) + "/")]
@@ -192,39 +201,106 @@ def checked_child(root, fd, expected_mount):
     return info
 
 
+PENDING = ".identity.pending"
+MARKER = "identity.json"
+
+
+def publish(root):
+    # Python's os.rename replaces existing targets. Even a competing
+    # binder must never overwrite an existing identity. Use the native
+    # exclusive rename on Debian and on Darwin for offline tests.
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        rename, exclusive = libc.renameatx_np, 4  # RENAME_EXCL
+    else:
+        rename, exclusive = libc.renameat2, 1  # RENAME_NOREPLACE
+    if rename(root, os.fsencode(PENDING), root, os.fsencode(MARKER), exclusive):
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+
+
+def undo_created(root, name, created, remove):
+    # Never follow or delete a substituted entry. rmdir refuses nonempty
+    # data, preserving it for inspection even if another writer appeared.
+    current = os.stat(name, dir_fd=root, follow_symlinks=False)
+    require(os.path.samestat(current, created))
+    remove(name, dir_fd=root)
+
+
 def initialize(path, binding, uid):
     # Pin the mounted directory before checking it. No subsequent operation
     # may resolve the mount path again, even if the volume is detached.
-    with directory(path) as root:
+    with directory(path) as root, ExitStack() as rollback:
+        fcntl.flock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
         expected = state_device(path, root)
         check_uuid(root, binding["stateUUID"])
-        with os.scandir(root) as entries:
-            for entry in entries:
-                require(entry.name == "lost+found")
-                with directory(entry.name, root) as recovered:
-                    checked_child(root, recovered, expected)
-                    with os.scandir(recovered) as fragments:
-                        require(not any(fragments))
-        os.mkdir("data", 0o700, dir_fd=root)
+        names = set(os.listdir(root))
+        require(names <= {"lost+found", PENDING, "data"})
+        require("data" not in names or PENDING in names)
+        if "lost+found" in names:
+            with directory("lost+found", root) as recovered:
+                checked_child(root, recovered, expected)
+                require(not os.listdir(recovered))
+
+        # Sync a complete immutable intent before creating data. After
+        # process death, only this exact binding can resume preparation.
+        raw = json.dumps(binding, sort_keys=True).encode()
+        require(len(raw) <= 4096)
+        if PENDING in names:
+            require(stat.S_ISREG(os.stat(PENDING, dir_fd=root, follow_symlinks=False).st_mode))
+            fd = os.open(PENDING, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+            with os.fdopen(fd, "rb") as f:
+                marker = checked_child(root, fd, expected)
+                require(stat.S_ISREG(marker.st_mode) and marker.st_uid == 0 and marker.st_nlink == 1)
+                require(stat.S_IMODE(marker.st_mode) == 0o444)
+                require_no_acl(fd)
+                require(f.read(4097) == raw)
+                os.fsync(fd)
+        else:
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+            fd = os.open(PENDING, flags, 0o600, dir_fd=root)
+            with os.fdopen(fd, "w") as f:
+                marker = os.fstat(fd)
+                rollback.callback(undo_created, root, PENDING, marker, os.unlink)
+                checked_child(root, fd, expected)
+                require_no_acl(fd)
+                json.dump(binding, f, sort_keys=True)
+                f.flush()
+                os.fchmod(fd, 0o444)
+                os.fsync(fd)
+        os.fsync(root)
+        if "data" not in names:
+            os.mkdir("data", 0o700, dir_fd=root)
+            created = os.stat("data", dir_fd=root, follow_symlinks=False)
+            rollback.callback(undo_created, root, "data", created, os.rmdir)
         with directory("data", root) as data:
-            checked_child(root, data, expected)
-            os.fchmod(data, 0o700)
-            os.fchown(data, uid, -1)
+            info = checked_child(root, data, expected)
+            require_no_acl(data)
+            require(info.st_uid in (0, uid) and not os.listdir(data))
+            if "data" in names:
+                require(stat.S_IMODE(info.st_mode) == 0o700)
+            else:
+                require(os.path.samestat(info, created))
+                os.fchmod(data, 0o700)
+            if "data" not in names or info.st_uid != uid:
+                os.fchown(data, uid, -1)
             os.fsync(data)
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
-        fd = os.open("identity.json", flags, 0o600, dir_fd=root)
-        with os.fdopen(fd, "w") as f:
-            checked_child(root, fd, expected)
-            json.dump(binding, f)
-            f.flush()
-            os.fchmod(fd, 0o444)
-            os.fsync(fd)
+            require(not os.listdir(data))
+        os.fsync(root)
+        require(os.path.samestat(info, os.stat("data", dir_fd=root, follow_symlinks=False)))
+        require(os.path.samestat(marker, os.stat(PENDING, dir_fd=root, follow_symlinks=False)))
+        publish(root)
+        # Once visible, the binding must not be undone even if the final
+        # directory sync reports an uncertain result.
+        rollback.pop_all()
         os.fsync(root)
 
 
 def read_identity(root):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    fd = os.open("identity.json", flags, dir_fd=root)
+    fd = os.open(MARKER, flags, dir_fd=root)
     with os.fdopen(fd, "rb") as marker:
         info = checked_child(root, fd, mount_id(root))
         require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o222)

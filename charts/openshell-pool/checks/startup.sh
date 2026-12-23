@@ -82,6 +82,10 @@ for id in east west; do
   cp "$work/$id-server.crt" "$route/ca.crt"
   cp "$work/$id-admin.crt" "$route/admin-ca.crt"
   issue_pair "$route" "$id-admin" "cleaner-$id" clientAuth
+  pin=$(openssl x509 -in "$route/tls.crt" -outform DER | sha256sum)
+  jq -e --arg id "$id" --arg pin "${pin%% *}" 'select(.adminPins[$id] != null) | .adminPins[$id]=$pin' \
+    "$work/pool/config/pool.json" > "$work/rendered"
+  mv "$work/rendered" "$work/pool/config/pool.json"
 done
 socket=/cloudsql/example-test:us-central1:octogee-platform-test
 echo "postgresql://openshell_pool_app@/openshell_pool_test?host=$socket&sslmode=disable" > "$work/pool/database/url"
@@ -89,10 +93,24 @@ chmod -R a+rX "$work/pool" "$work/routes"
 admin_key="$work/routes/east/openshell/gateways/openshell/mtls/tls.key"
 cp "$admin_key" "$work/correct.key"
 cp "$work/pool/server/tls.key" "$admin_key"
-created_network=$(docker network create --label "fixture-owner=$owner" --internal --subnet 10.255.240.0/28 "$name")
-[[ "$created_network" =~ ^[a-f0-9]{64}$ ]]
-network_id=$created_network
-ip=10.255.240.2
+# Docker arbitrates concurrent allocations. Keep each fixture on an
+# internal RFC1918 /28 and retry only a collision with an existing pool.
+for _ in {1..12}; do
+  prefix="10.$((192 + RANDOM % 64)).$((RANDOM % 256))"
+  base=$((16 * (RANDOM % 16)))
+  if created_network=$(docker network create --label "fixture-owner=$owner" --internal \
+    --subnet "$prefix.$base/28" "$name" 2>"$work/network.log"); then
+    [[ "$created_network" =~ ^[a-f0-9]{64}$ ]]
+    network_id=$created_network
+    ip="$prefix.$((base+2))"
+    break
+  fi
+  grep -qi 'overlap' "$work/network.log" || break
+done
+if [[ -z "$network_id" ]]; then
+  cat "$work/network.log" >&2
+  exit 1
+fi
 created_container=$(docker create --label "fixture-owner=$owner" --pull=never --name "$name" --network "$network_id" --ip "$ip" \
   --cap-drop=ALL --read-only --security-opt=no-new-privileges -e POD_IP="$ip" \
   --mount "type=bind,src=$work/socket,dst=$socket,readonly" \
@@ -108,9 +126,29 @@ if [[ $(timeout 20 docker wait "$container_id") != 1 ]] ||
   exit 1
 fi
 cp "$work/correct.key" "$admin_key"
+swap_routes() {
+  mv "$work/routes/east" "$work/east"
+  mv "$work/routes/west" "$work/routes/east"
+  mv "$work/east" "$work/routes/west"
+}
+swap_routes
+docker start "$container_id"
+if [[ $(timeout 20 docker wait "$container_id") != 1 ]] ||
+    ! docker logs "$container_id" 2>&1 | grep -F 'worker admin pin mismatch' >/dev/null; then
+  echo 'Startup did not reject exchanged worker Secrets' >&2
+  exit 1
+fi
+swap_routes
 docker start "$container_id"
 for _ in {1..30}; do
   if docker exec "$container_id" /usr/local/bin/openshell-pool ready; then
+    # A second controller started inside the running container cannot
+    # own the lifetime of that PID namespace and must refuse startup.
+    if output=$(docker exec "$container_id" /usr/local/bin/openshell-pool /etc/pool/config/pool.json 2>&1) ||
+        [[ "$output" != *"PID 1 in its own Linux container"* ]]; then
+      echo 'Controller did not enforce its PID namespace contract' >&2
+      exit 1
+    fi
     routes=$(psql -XAt -d openshell_pool_test -c 'SELECT count(*) FROM openshell_test.routes')
     if [[ "$routes" != 2 ]]; then
       echo "Expected 2 fixture routes, found $routes" >&2

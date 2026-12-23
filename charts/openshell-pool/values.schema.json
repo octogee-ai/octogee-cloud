@@ -34,9 +34,10 @@
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["secretName", "adminSubject", "adminRole", "identityProvider", "sentinelName", "sentinelId"],
+        "required": ["secretName", "adminSHA256", "adminSubject", "adminRole", "identityProvider", "sentinelName", "sentinelId"],
         "properties": {
           "secretName": {"$ref": "#/definitions/name"},
+          "adminSHA256": {"type":"string","pattern":"^[0-9a-f]{64}$"},
           "adminSubject": {"$ref": "#/definitions/principal"},
           "adminRole": {"$ref": "#/definitions/principal"},
           "identityProvider": {"$ref": "#/definitions/principal"},

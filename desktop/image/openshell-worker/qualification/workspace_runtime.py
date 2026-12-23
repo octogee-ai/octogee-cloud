@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 import openshell_pb2 as api
-from workspace_driver import start_driver, verify_inventory
+from workspace_driver import InventoryPin, start_driver, verify_inventory
 
 METHODS = (
     "GetCurrentUser",
@@ -101,28 +101,33 @@ def public_method(method, channel, pin, database, identity):
     return grpc.unary_unary_rpc_method_handler(invoke, request_deserializer=message.FromString)
 
 
-def expose(address, bundle, channel, database):
+def expose(address, bundle, channel, database, identity):
     pin = bundle["controllerSHA256"]
     if not re.fullmatch("[a-f0-9]{64}", pin):
         raise ValueError("invalid controller pin")
     if address != "127.0.0.1:36547":
         raise ValueError("qualification is loopback only")
-    identity = verify_inventory(database)
+    if verify_inventory(database) != identity:
+        raise ValueError("workspace store replaced before exposure")
     methods = {k: public_method(k, channel, pin, database, identity) for k in METHODS}
     server = grpc.server(
         concurrent.futures.ThreadPoolExecutor(max_workers=3), options=OPTIONS, maximum_concurrent_rpcs=3
     )
-    server.add_generic_rpc_handlers(
-        (grpc.method_handlers_generic_handler("openshell.v1.OpenShell", methods),)
-    )
-    creds = grpc.ssl_server_credentials(
-        ((bundle["serverKey"].encode(), bundle["serverCert"].encode()),),
-        root_certificates=bundle["clientCA"].encode(),
-        require_client_auth=True,
-    )
-    if not server.add_secure_port(address, creds):
-        raise RuntimeError("listener unavailable")
-    server.start()
+    try:
+        server.add_generic_rpc_handlers(
+            (grpc.method_handlers_generic_handler("openshell.v1.OpenShell", methods),)
+        )
+        creds = grpc.ssl_server_credentials(
+            ((bundle["serverKey"].encode(), bundle["serverCert"].encode()),),
+            root_certificates=bundle["clientCA"].encode(),
+            require_client_auth=True,
+        )
+        if not server.add_secure_port(address, creds):
+            raise RuntimeError("listener unavailable")
+        server.start()
+    except BaseException:
+        server.stop(0).wait()
+        raise
     return server
 
 
@@ -195,7 +200,10 @@ def gateway(binary, private, state, worker):
         )
         subject = "openshell-pool-" + worker
         credentials = local_credentials(tls, subject)
-        driver = start_driver(socket, database)
+        # The driver may verify inventory during startup, before the public
+        # gateway is ready. Whichever checks first pins the shared identity.
+        store = InventoryPin()
+        driver = start_driver(socket, database, pin=store)
         stack.callback(lambda: driver.stop(0).wait())
         proc = subprocess.Popen(
             [
@@ -230,5 +238,5 @@ def gateway(binary, private, state, worker):
             or identity.identity_provider != "mtls"
         ):
             raise ValueError("incorrect local operator")
-        verify_inventory(database)
-        yield channel, proc
+        store_identity = store.verify(database)
+        yield channel, proc, store_identity

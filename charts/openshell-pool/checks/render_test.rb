@@ -26,6 +26,7 @@ class PoolChart < Minitest::Test
     %w[east west].each_with_index do |id,i|
       fixture['workers'][id] = {'realm' => "test-#{id}", 'address' => "10.128.0.#{i+2}"}
       fixture['routeAuth'][id] = {'secretName' => "admin-#{id}", 'adminSubject' => "cleaner-#{id}",
+        'adminSHA256' => (i+1).to_s*64,
         'identityProvider' => 'mtls', 'adminRole' => 'admin', 'sentinelName' => 'inventory-marker', 'sentinelId' => "marker-#{i}"}
     end
   end
@@ -76,7 +77,8 @@ class PoolChart < Minitest::Test
       ['workers','east','address','10.128.0.256'], ['workers','east','address','10.128.0.3'],
       ['workers','east','address','10.89.1.8'], ['workers','east','realm','test-west'],
       ['routeAuth','east','sentinelName','default'], ['routeAuth','west','sentinelId',''],
-      ['routeAuth','east','secretName','admin-west'], ['clients',1,'sha256','b' * 64],
+      ['routeAuth','east','secretName','admin-west'], ['routeAuth','east','adminSHA256','2'*64],
+      ['routeAuth','west','adminSHA256','b'*64], ['routeAuth','west','adminSHA256','invalid'], ['clients',1,'sha256','b' * 64],
       ['clients',0,'role','gateway'], ['clients',2,'workerId','missing'],
       ['clients',3,'tenantId',''], ['routeAuth','east','tls.key','forbidden'], ['exec',true]
     ].each do |*keys, field, value|
@@ -94,6 +96,9 @@ class PoolChart < Minitest::Test
     assert_equal "openshell-pool@#{fixture.fetch('projectId')}.iam.gserviceaccount.com", docs.fetch('ServiceAccount').dig('metadata','annotations','iam.gke.io/gcp-service-account')
     assert_equal 'openshell-pool', pod.fetch('serviceAccountName')
     assert_equal false, pod.fetch('automountServiceAccountToken')
+    assert_equal false, pod.fetch('hostPID')
+    assert_equal false, pod.fetch('shareProcessNamespace')
+    refute pod.fetch('containers').first.key?('command')
     assert_equal 1, pod.fetch('containers').size
     app = pod.fetch('containers').first
     sidecar = pod.fetch('initContainers').fetch(0)
@@ -141,6 +146,7 @@ class PoolChart < Minitest::Test
       assert_includes source['items'].map { |entry| entry.fetch('path') },File.basename(path)
     end
     fixture['workers'].each do |id,w|
+      assert_equal fixture['routeAuth'][id]['adminSHA256'], cfg.fetch('adminPins').fetch(id)
       c = cfg.fetch('routes').fetch(id)
       assert_equal "https://#{w['address']}:17670",c.fetch('Endpoint')
       assert_equal w['realm'],c['Realm']

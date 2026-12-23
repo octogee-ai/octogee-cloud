@@ -33,7 +33,7 @@ def active_proof(root, port):
         with (
             mock.patch.object(worker, "start_driver"),
             mock.patch.object(worker, "local_credentials"),
-            mock.patch.object(worker, "verify_inventory"),
+            mock.patch("workspace_driver.verify_inventory"),
             mock.patch.object(worker.grpc, "secure_channel", return_value=channel),
             mock.patch.object(worker.grpc, "channel_ready_future"),
             tempfile.TemporaryDirectory(dir=root) as private,
@@ -168,8 +168,14 @@ exec(sys.argv[-1])
         self.assertIn("os.waitid", result.stderr)
 
     def test_shell_waits_for_terminated_proof_before_cleanup(self):
+        self.check_shell_termination("proof")
+
+    def test_shell_termination_during_database_shutdown(self):
+        self.check_shell_termination("cleanup")
+
+    def check_shell_termination(self, stage):
         # Run the real shell entry point with local stand-ins for downloads,
-        # builds and PostgreSQL. Only the proof needs to observe termination.
+        # builds and PostgreSQL. Interrupt the proof or the blocked database stop.
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
         def tool(name, body):
@@ -181,13 +187,28 @@ exec(sys.argv[-1])
             tool(name, "exit 0")
         tool("initdb", "mkdir db; touch db/postmaster.pid")
         tool("psql", 'case "$*" in *fail.sql*) exit 3;; esac')
-        tool("pg_ctl", 'case "$*" in *stop*) if test -f reaped; then touch "$SIGNALS/safe"; fi;; esac')
+        tool(
+            "pg_ctl",
+            """
+case "$*" in
+  *stop*)
+    if [ "$STAGE" = cleanup ]; then
+      echo "$PWD" > "$SIGNALS/ready"
+      n=0
+      while [ ! -e "$SIGNALS/unblock" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
+    fi
+    if test -f reaped; then touch "$SIGNALS/safe"; fi
+    ;;
+esac
+""",
+        )
         tool("python3", '[ "$1" != -I ] || exit 0; mkdir -p venv/bin; cp "$SIGNALS/python" venv/bin/')
         tool(
             "python",
             """
 case "$*" in
   *prove.py*)
+    if [ "$STAGE" = cleanup ]; then touch reaped; exit 0; fi
     trap 'sleep 0.1; touch reaped; exit 143' TERM
     echo "$PWD" > "$SIGNALS/ready"
     n=0; while [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
@@ -197,17 +218,24 @@ esac
         )
         shell = subprocess.Popen(
             ["bash", Path(__file__).with_name("qualify.sh").resolve()],
-            env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"], SIGNALS=str(root)),
+            env=dict(
+                os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"], SIGNALS=str(root), STAGE=stage
+            ),
         )
         self.addCleanup(prove.worker.stop_gateway, shell)
         ready = root / "ready"
         deadline = time.monotonic() + 5
-        while not ready.exists():
+        while not ready.exists() or not ready.stat().st_size:
             self.assertIsNone(shell.poll())
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.02)
         work = Path(ready.read_text().strip())
+        self.assertTrue(work.is_absolute())
         shell.terminate()
+        if stage == "cleanup":
+            with self.assertRaises(subprocess.TimeoutExpired):
+                shell.wait(timeout=0.1)
+            (root / "unblock").touch()
         self.assertEqual(shell.wait(timeout=4), 143)
         self.assertTrue((root / "safe").exists())
         self.assertFalse(work.exists())

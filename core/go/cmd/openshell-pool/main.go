@@ -34,6 +34,7 @@ import (
 const podListen = "${POD_IP}:9443"
 
 type config struct {
+	AdminPins       map[string]string        `json:"adminPins,omitempty"`
 	ProjectID       string                   `json:"projectId,omitempty"`
 	Environment     string                   `json:"environment"`
 	Listen          string                   `json:"listen"`
