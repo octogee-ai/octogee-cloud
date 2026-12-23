@@ -537,6 +537,62 @@ func TestSaveLeavesNothingOpenWhenItsRequestEnds(t *testing.T) {
 	}
 }
 
+// A rebase that stopped halfway and stays open has replayed only some of the
+// local commits. They must not be pushed as if they were all.
+func TestSaveDoesNotPushHalfARebase(t *testing.T) {
+	c := newSharedCheckout(t, "repository", "alva")
+	arrived := c.arrive("README.md", "theirs")
+	c.git(c.checkout, "stash", "-q")
+	c.edit("first.md", "mine")
+	c.git(c.checkout, "add", "first.md")
+	c.git(c.checkout, "commit", "-qm", "first")
+	c.edit("README.md", "mine")
+	c.notPushed(func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
+		if slices.Contains(args, "--abort") {
+			return "", &GitError{Code: ErrGitFailed, Status: 128, Stderr: "fatal: Unable to create 'index.lock': File exists."}
+		}
+		return DefaultGitRunner(ctx, cwd, args, stdin, timeout)
+	}, openMergeMsg)
+	if got := c.git(c.remote, "rev-parse", "main"); got != arrived {
+		t.Fatalf("the remote moved to %s", got)
+	}
+	c.git(c.checkout, "rebase", "--abort")
+	c.notPushed(nil, fmt.Sprintf(joinConflictMsg, "origin/main"))
+	if got := c.read("first.md") + "|" + c.read("README.md"); got != "mine|mine" {
+		t.Fatalf("local work was lost: %q", got)
+	}
+}
+
+// Git replaces ignored files in a merge without asking. The merge is asked for
+// only when every such file, also those not named at first, is out of the way.
+func TestSaveNamesLocalFilesBeforeItAsksForAMerge(t *testing.T) {
+	c := newSharedCheckout(t, "project-checkpoint", "asta")
+	c.edit(".gitignore", "*.csv")
+	names := []string{"0.csv", "1.csv", "2.csv", "3.csv", "4.csv", "5.csv", "6.csv"}
+	for _, name := range names {
+		c.arrive(name, "from GitHub")
+		c.edit(name, "local")
+	}
+	aside := t.TempDir()
+	moveAside := func(names []string) {
+		for _, name := range names {
+			if err := os.Rename(filepath.Join(c.checkout, name), filepath.Join(aside, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	c.notPushed(nil, mergeBlockedMsg+": 0.csv, 1.csv, 2.csv, 3.csv, 4.csv and 2 more")
+	moveAside(names[:5])
+	c.notPushed(nil, mergeBlockedMsg+": 5.csv, 6.csv")
+	moveAside(names[5:])
+	c.notPushed(nil, fmt.Sprintf(mergeByHandMsg, "origin/"+c.branch))
+	c.git(c.checkout, "merge", "-q", "--no-edit", "refs/remotes/origin/"+c.branch)
+	c.saved()
+	if got := c.published("6.csv") + "|" + c.published("README.md"); got != "from GitHub|gh edited" {
+		t.Fatalf("private branch content: %q", got)
+	}
+}
+
 // Someone can fetch while a save runs. The commit that was checked for runtime
 // markers must be the one that is joined.
 func TestWorkspaceSaveJoinsTheCommitItChecked(t *testing.T) {
