@@ -344,6 +344,19 @@ func TestPodCertificateReadiness(t *testing.T) {
 	}
 	issuer.SubjectKeyId = nil
 	intermediate := issue(&issuer, root, key, intermediateKey)
+	t.Run("unsupported TLS curve", func(t *testing.T) {
+		unsupported, err := ecdsa.GenerateKey(elliptic.P224(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf := issue(&x509.Certificate{SerialNumber: big.NewInt(5), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), DNSNames: []string{serviceDNS}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, root, key, unsupported)
+		if _, err = leaf.Verify(x509.VerifyOptions{Roots: roots, DNSName: serviceDNS, CurrentTime: now}); err != nil {
+			t.Fatal(err)
+		}
+		if validatePair(tls.Certificate{Certificate: [][]byte{leaf.Raw}, PrivateKey: unsupported}, roots, serviceDNS, x509.ExtKeyUsageServerAuth, now) == nil {
+			t.Fatal("accepted unsupported TLS signing key")
+		}
+	})
 	for _, tc := range []struct {
 		name, host string
 		usage      x509.ExtKeyUsage

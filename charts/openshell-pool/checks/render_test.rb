@@ -193,13 +193,31 @@ class PoolChart < Minitest::Test
     assert_equal after.fetch('Service'),before.fetch('Service')
   end
 
+  def test_draining_worker_policy_survives_upgrade
+    before = render
+    fixture['workers']['east']['address'] = '10.128.0.9'
+    after = render(upgrade: true)
+    policies = [before,after].map do |docs|
+      policy = docs.fetch('NetworkPolicy')
+      assert_equal 'keep',policy.dig('metadata','annotations','helm.sh/resource-policy')
+      labels = docs.fetch('Deployment').dig('spec','template','metadata','labels')
+      assert_equal labels,policy.dig('spec','podSelector','matchLabels')
+      assert_equal policy.dig('metadata','name'),labels.fetch('openshell.octogee.ai/network')
+      rule = policy.dig('spec','egress').find { |r| r.dig('ports',0,'port') == 17670 }
+      rule.fetch('to').map { |peer| peer.dig('ipBlock','cidr') }.sort
+    end
+    refute_equal before.dig('NetworkPolicy','metadata','name'),after.dig('NetworkPolicy','metadata','name')
+    assert_equal %w[10.128.0.2/32 10.128.0.3/32],policies.first
+    assert_equal %w[10.128.0.3/32 10.128.0.9/32],policies.last
+  end
+
   def test_no_gateway_or_public_service
     docs = render
     service = docs.fetch('Service').fetch('spec')
     assert_equal 'ClusterIP',service['type']
     assert_equal [9443],service['ports'].map { |p| p.fetch('port') }
     policy = docs.fetch('NetworkPolicy').fetch('spec')
-    assert_equal service['selector'], policy.dig('podSelector','matchLabels')
+    assert_equal docs.fetch('Deployment').dig('spec','template','metadata','labels'), policy.dig('podSelector','matchLabels')
     assert_equal [{'podSelector'=>{'matchLabels'=>{'openshell.octogee.ai/client'=>'true'}}}],policy.fetch('ingress').fetch(0).fetch('from')
     assert_equal 1,policy.fetch('ingress').length
     pairs = policy.fetch('egress').flat_map do |rule|

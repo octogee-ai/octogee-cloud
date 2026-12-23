@@ -27,7 +27,7 @@ esac
 case "$*" in
   *fast*) exit 1;;
   *immediate*) touch stopped;;
-  *status*) test ! -e stopped;;
+  *status*) if test -e stopped; then exit 3; fi;;
 esac
 """,
                 }.items():
@@ -97,7 +97,8 @@ esac
                     end = time.monotonic() + 3
                     while not (root / "ready").exists() and time.monotonic() < end:
                         time.sleep(0.01)
-                    delayed = threading.Timer(6.3, (root / "ours").touch)
+                    (work / "creating-network").touch()
+                    delayed = threading.Timer(8.2, (root / "ours").touch)
                     delayed.start()
                     api["shutdown"]([job])
                     self.assertEqual(job.returncode, -9)
@@ -146,6 +147,39 @@ esac
             self.assertFalse((root / "network").exists())
             self.assertFalse((root / "container").exists())
 
+    def test_multiple_owned_ids_and_uncertain_database_status(self):
+        library = Path(__file__).with_name("fixture-lib.sh").resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, body in {
+                "docker": """
+case "$1 $2" in
+ "network ls") if [ ! -e removed ]; then printf '%064d\\n' 1 2; fi;;
+ "network rm") echo "$3" >> removed;;
+esac
+""",
+                "pg_ctl": "exit 4",
+            }.items():
+                tool = root / name
+                tool.write_text("#!/bin/sh\nset -eu\n" + body)
+                tool.chmod(0o700)
+            script = """
+set -eu
+source "$1"
+owner=fixture
+network_id=
+container_id=
+work=$PWD/work
+mkdir -p "$work/db"
+touch "$work/db/postmaster.pid"
+trap cleanup EXIT
+"""
+            result = subprocess.run(["bash", "-c", script, "_", library], cwd=root,
+                                    env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]), timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue((root / "work/db/postmaster.pid").exists())
+            self.assertEqual((root / "removed").read_text().splitlines(), [f"{i:064d}" for i in (1, 2)])
+
     def test_recovery_runs_when_inspection_times_out(self):
         from unittest import mock
         recover = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))["recover"]
@@ -156,7 +190,7 @@ esac
                                  shutdown=mock.Mock(side_effect=TimeoutError)), self.assertRaises(ExceptionGroup):
                 recover(root, "fixture", mock.Mock())
             db.assert_called_once_with(root)
-            docker.assert_called_once_with("fixture")
+            docker.assert_called_once_with("fixture",root)
             self.assertTrue(root.exists())
 
     def test_leader_exit_does_not_abandon_child(self):

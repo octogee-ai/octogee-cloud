@@ -469,6 +469,22 @@ func TestSingleAckCheckpointMigration(t *testing.T) {
 	if err := j.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// No free blocks or inodes during recovery. An acknowledged retry
+	// must remain available without writing a migrated checkpoint.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	lock, err := root.Open(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	probe := &Journal{root: root, lock: lock, ack: j.ack, persist: func(string, []byte) error { return syscall.ENOSPC }}
+	if err := probe.recover(lock.Sync); err != nil || probe.ack.Last != legacy.Last {
+		t.Fatal("legacy recovery requires allocation", err)
+	}
 	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	for i := range 2 {
 		reopened, err := Open(dir, "node", "boot")

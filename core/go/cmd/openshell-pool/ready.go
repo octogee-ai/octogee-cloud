@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -73,6 +75,14 @@ func validatePair(pair tls.Certificate, roots *x509.CertPool, host string, usage
 	leaf, err := x509.ParseCertificate(pair.Certificate[0])
 	if err != nil || leaf.IsCA || (leaf.KeyUsage != 0 && leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0) {
 		return invalid
+	}
+	// X.509 validation alone accepts curves unavailable for TLS 1.3.
+	if pub, ok := leaf.PublicKey.(*ecdsa.PublicKey); ok {
+		switch pub.Curve {
+		case elliptic.P256(), elliptic.P384(), elliptic.P521():
+		default:
+			return invalid
+		}
 	}
 	opts := x509.VerifyOptions{DNSName: host, CurrentTime: now, Roots: roots, Intermediates: x509.NewCertPool(), KeyUsages: []x509.ExtKeyUsage{usage}}
 	for _, der := range pair.Certificate[1:] {

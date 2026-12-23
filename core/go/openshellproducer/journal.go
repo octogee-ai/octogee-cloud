@@ -299,7 +299,7 @@ func (j *Journal) recover(syncCheckpoint func() error) error {
 		return errStorage
 	}
 	tail := j.tail()
-	if ack.Tail == nil || *ack.Tail != tail {
+	if len(j.pending) > 0 && (ack.Tail == nil || *ack.Tail != tail) {
 		j.ack.Tail = &tail
 		encoded, _ := json.Marshal(j.ack)
 		return j.save(checkpoint, encoded)

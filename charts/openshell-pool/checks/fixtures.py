@@ -81,8 +81,10 @@ def settle_creator(work):
                 time.sleep(0.05)
 
 
-def reconcile_docker(owner):
+def reconcile_docker(owner, work=None):
     # Require a fresh empty listing of both resource kinds after settling.
+    unresolved = {kind for kind in ("container", "network")
+                  if work is not None and (work / ("creating-" + kind)).exists()}
     settle = time.monotonic() + 3
     deadline = settle + 5
     while True:
@@ -101,12 +103,13 @@ def reconcile_docker(owner):
                 if not re.fullmatch("[0-9a-f]{64}", resource):
                     raise RuntimeError("Invalid fixture ID")
                 empty = False
+                unresolved.discard(kind)
                 flags = ["--force"] if kind == "container" else []
                 try:
                     subprocess.run(["docker", kind, "rm", *flags, resource], timeout=1)
                 except (subprocess.TimeoutExpired, OSError):
                     pass
-        if final and empty:
+        if final and empty and not unresolved:
             return
         if time.monotonic() >= deadline:
             raise RuntimeError(f"Check Docker resources for fixture {owner}")
@@ -126,7 +129,7 @@ def recover(work, owner, job=None):
                 job.wait(timeout=1)
             except subprocess.TimeoutExpired as timeout:
                 failures.append(timeout)
-    for fn, arg in ((stop_database, work), (settle_creator, work), (reconcile_docker, owner)):
+    for fn, arg in ((stop_database, work), (settle_creator, work), (lambda key: reconcile_docker(key, work), owner)):
         try:
             fn(arg)
         except Exception as exc:
