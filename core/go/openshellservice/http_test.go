@@ -264,6 +264,61 @@ func (b *busyProvider) wait(ctx context.Context) error {
 	}
 }
 
+type stalledBody struct{ started, resume chan struct{} }
+
+func (b stalledBody) Read([]byte) (int, error) {
+	close(b.started)
+	<-b.resume
+	return 0, io.EOF
+}
+func TestSlowBodiesLeaveOtherOwnersAvailable(t *testing.T) {
+	for _, tc := range []struct {
+		role, path, body string
+		want             int
+	}{
+		{"reporter", "report", `{"tenantId":"tenant-a","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`, 200},
+		{"worker", "collect", `[{"workerId":"worker-a","environment":"test","version":1,"tenantId":"tenant-a","builderId":"b","bootId":"c","sequence":1,"placementId":"p1","epoch":1,"attemptId":"a","kind":"allocation_start"}]`, 204},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			first := principal(tc.role)
+			rotated := first
+			rotated.SHA256 = principal("rotation").SHA256
+			other := first
+			other.SHA256 = principal("other").SHA256
+			if tc.role == "worker" {
+				other.WorkerID = "worker-b"
+			} else {
+				other.TenantID = "tenant-b"
+			}
+			h, err := service.NewHandler(new(backend), []service.Principal{first, rotated, other})
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := stalledBody{make(chan struct{}), make(chan struct{})}
+			r := httptest.NewRequest("POST", "https://pool.test/v1/"+tc.path, b)
+			r.Header.Set("Content-Type", "application/json")
+			leaf := &x509.Certificate{Raw: []byte(tc.role), NotAfter: time.Now().Add(time.Minute)}
+			r.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf}}}
+			done := make(chan struct{})
+			go func() { defer close(done); h.ServeHTTP(httptest.NewRecorder(), r) }()
+			defer func() { close(b.resume); <-done }()
+			select {
+			case <-b.started:
+			case <-done:
+				t.Fatal("request never read body")
+			case <-time.After(time.Second):
+				t.Fatal("reader stalled")
+			}
+			if w := post(h, "rotation", tc.path, tc.body); w.Code != 429 {
+				t.Fatal("rotation bypassed parsing quota", w.Code)
+			}
+			if w := post(h, "other", tc.path, strings.ReplaceAll(tc.body, "-a", "-b")); w.Code != tc.want {
+				t.Fatal("other owner blocked", w.Code)
+			}
+		})
+	}
+}
+
 func TestIndependentRequestBudgets(t *testing.T) {
 	b := &busyProvider{started: make(chan struct{}, 1), done: make(chan struct{})}
 	defer close(b.done)

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
@@ -29,6 +30,18 @@ func fixture(t testing.TB) *Service {
 		t.Fatal(err)
 	}
 	t.Cleanup(db.Close)
+	// Hold fixture ownership through DROP, outside the four-connection
+	// pool whose capacity is part of the contract under test.
+	setup, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	owner, err := pgx.ConnectConfig(setup, db.Config().ConnConfig.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { owner.Close(ctx) })
+	if _, err = owner.Exec(setup, "SELECT pg_advisory_lock(1629, 1630)"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = db.Exec(ctx, "CREATE SCHEMA openshell_test"); err != nil {
 		t.Fatal(err)
 	}

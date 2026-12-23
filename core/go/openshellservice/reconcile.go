@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
 	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
 )
@@ -33,6 +34,7 @@ func (s *Service) reconcile(ctx context.Context, id string, renewal *pool.Comman
 
 // stop prevents new work during queue shutdown. work gives provider calls
 // already in progress time to record their outcome before cancellation.
+// For queue claims the caller owns the provider slot through dispatch.
 func (s *Service) runProvider(stop, work context.Context, id string, renewal *pool.Command, claim *queueClaim) (pool.Result, bool, error) {
 	if id == "" || len(id) > 63 {
 		return pool.Result{}, false, pool.ErrInvalid
@@ -63,14 +65,16 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 		default:
 			return pool.Result{}, false, pool.ErrCapacity
 		}
-	} else {
+	} else if claim == nil {
 		select {
 		case lane <- struct{}{}:
 		case <-ctx.Done():
 			return pool.Result{}, false, ctx.Err()
 		}
 	}
-	defer func() { <-lane }()
+	if claim == nil {
+		defer func() { <-lane }()
+	}
 	var started bool
 	var result pool.Result
 	// Every read after a lock wait needs a fresh snapshot, regardless of
@@ -141,7 +145,23 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 		if p.Phase == "reserved" {
 			// Serialize inventory and admission per realm across replicas. Two
 			// concurrent creates must not both take the last inventory slot.
+			// Bound the server-side wait even if the client disconnects.
+			// Restore the previous timeout before touching any other locks.
+			var previous string
+			if err := tx.QueryRow(lease, "SHOW lock_timeout").Scan(&previous); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(lease, "SET LOCAL lock_timeout = '750ms'"); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(lease, "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))", p.Realm, realmLock); err != nil {
+				var pgErr *pgconn.PgError
+				if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+					return pool.ErrConflict
+				}
+				return err
+			}
+			if _, err := tx.Exec(lease, "SELECT set_config('lock_timeout',$1,true)", previous); err != nil {
 				return err
 			}
 			if err := readPlacement(lease); err != nil {

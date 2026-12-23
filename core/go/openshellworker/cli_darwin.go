@@ -130,6 +130,9 @@ func guardSession() int {
 		_ = syscall.Kill(-sid, syscall.SIGKILL)
 	}()
 	if err := cmd.Run(); err != nil {
+		// A provider may still hold stdout open. Terminate the private
+		// group while we own its ID, without waiting for controller EOF.
+		_ = syscall.Kill(-sid, syscall.SIGKILL)
 		return 126
 	}
 	return 0

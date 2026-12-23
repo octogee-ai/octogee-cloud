@@ -358,16 +358,41 @@ func holdProviderSlots(t *testing.T, s *Service) (*heldCleanup, func()) {
 	return b, resume
 }
 
-func TestQueueShutdownReturnsOnlyUnstartedOwnedClaims(t *testing.T) {
+func TestQueueLeavesWorkForIdleReplica(t *testing.T) {
 	s := queued(t, 2, 2)
 	_, resume := holdProviderSlots(t, s)
 	defer resume()
 	ctx := t.Context()
-	stop, cancel := context.WithCancel(ctx)
-	var wg sync.WaitGroup
-	wg.Go(func() { s.Run(stop) })
-	defer func() { cancel(); wg.Wait() }()
-	waitQueueState(t, s, "SELECT count(*)=2 FROM openshell_test.placements WHERE retry_after>now() AND id IN ('p2','p3')")
+	if claims, err := s.claimAvailable(ctx, 2, true); err != nil || len(claims) != 0 {
+		t.Fatal("busy replica claimed work", claims, err)
+	}
+	other, err := New(ctx, s.db, testRoutes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, err := other.claimAvailable(ctx, 2, true)
+	if err != nil || len(claims) != 2 || len(other.provider) != 2 {
+		t.Fatal("idle replica did not reserve both slots", claims, err)
+	}
+	for range claims {
+		<-other.provider
+	}
+	resume()
+	if empty, err := s.claimAvailable(ctx, 2, true); err != nil || len(empty) != 0 || len(s.provider) != 0 {
+		t.Fatal("unused slots retained", empty, err)
+	}
+}
+
+func TestQueueShutdownReturnsOnlyUnstartedOwnedClaims(t *testing.T) {
+	s := queued(t, 0, 4)
+	ctx := t.Context()
+	if _, err := s.db.Exec(ctx, "UPDATE openshell_test.placements SET retry_after=now()+interval '1 minute' WHERE id IN ('p0','p1')"); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := s.claimAvailable(ctx, 2, true)
+	if err != nil || len(batch) != 2 {
+		t.Fatal(batch, err)
+	}
 	// A concurrent release supersedes p3's reservation and a different
 	// dispatcher takes its cleanup before this queue stops.
 	if _, err := s.Command(ctx, pool.Command{Op: "release", PlacementID: "p3", WorkerID: "node", Realm: "realm", Epoch: 1}); err != nil {
@@ -381,8 +406,16 @@ func TestQueueShutdownReturnsOnlyUnstartedOwnedClaims(t *testing.T) {
  (SELECT retry_after FROM openshell_test.placements WHERE id='p2') WHERE id='p3'`); err != nil {
 		t.Fatal(err)
 	}
+	stop, cancel := context.WithCancel(ctx)
 	cancel()
-	wg.Wait()
+	for _, claim := range batch {
+		_, started, err := s.runProvider(stop, ctx, claim.id, nil, &claim)
+		<-s.provider
+		if started || !errors.Is(err, context.Canceled) {
+			t.Fatal("started after shutdown", err)
+		}
+		s.returnClaim(ctx, claim)
+	}
 	var returned, retained bool
 	if err := s.db.QueryRow(ctx, `SELECT
   (SELECT retry_after<=now() FROM openshell_test.placements WHERE id='p2'),
@@ -437,66 +470,81 @@ func TestQueueShutdownInterruptsRealmWait(t *testing.T) {
 }
 
 func TestQueueSupersededReservationDoesNotRetryFailedCleanup(t *testing.T) {
-	s := queued(t, 2, 2)
-	b, resume := holdProviderSlots(t, s)
-	defer resume()
+	s := queued(t, 0, 1)
 	ctx := t.Context()
-	release := func(id string) {
-		t.Helper()
-		if _, err := s.Command(ctx, pool.Command{Op: "release", PlacementID: id, WorkerID: "node", Realm: "realm", Epoch: 1}); err != nil {
-			t.Fatal(err)
-		}
+	batch, err := s.claimAvailable(ctx, 1, true)
+	if err != nil || len(batch) != 1 {
+		t.Fatal(batch, err)
 	}
-	release("p3")
-	stop, cancel := context.WithCancel(ctx)
-	var wg sync.WaitGroup
-	wg.Go(func() { s.Run(stop) })
-	defer func() { cancel(); wg.Wait() }()
-	waitQueueState(t, s, "SELECT count(*)=2 FROM openshell_test.placements WHERE retry_after>now() AND id IN ('p2','p3')")
-	release("p2")
-
-	// A second dispatcher owns the new cleanup. Its provider fails and
-	// it exits while the original reservation still waits for admission.
+	defer func() { <-s.provider }()
+	if _, err := s.Command(ctx, pool.Command{Op: "release", PlacementID: "p0", WorkerID: "node", Realm: "realm", Epoch: 1}); err != nil {
+		t.Fatal(err)
+	}
+	other, err := New(ctx, s.db, testRoutes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := other.claimAvailable(ctx, 1, true)
+	if err != nil || len(next) != 1 {
+		t.Fatal(next, err)
+	}
+	defer func() { <-other.provider }()
 	q := observedQueue{make(chan string, 2)}
-	other := Service{db: s.db, provider: make(chan struct{}, 2), routes: map[string]route{"node": {"realm", q}}}
-	replica, halt := context.WithCancel(ctx)
-	var active sync.WaitGroup
-	active.Go(func() { other.runQueue(replica, 50*time.Millisecond) })
-	defer func() { halt(); active.Wait() }()
-	select {
-	case id := <-q.running:
-		if id != "p2" {
-			t.Fatal(id)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("replacement cleanup did not start")
+	other.routes["node"] = route{"realm", q}
+	s.routes["node"] = route{"realm", q}
+	attempt, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	if _, started, err := other.runProvider(attempt, attempt, "p0", nil, &next[0]); !started || err == nil {
+		t.Fatal("expected replacement cleanup failure", err)
 	}
-	halt()
-	active.Wait()
-	// Hold two new reservations at the realm lock. Both can be waiting
-	// only after both original dispatches have completed in either order.
-	tx := holdRealm(t, s)
-	for _, i := range []int{4, 5} {
-		if _, err := s.Command(ctx, request(i)); err != nil {
-			t.Fatal(err)
-		}
+	if _, started, err := s.runProvider(ctx, ctx, "p0", nil, &batch[0]); started || !errors.Is(err, pool.ErrStale) {
+		t.Fatal("old claim retried cleanup", err)
 	}
-	resume()
-	waitQueueState(t, s, "SELECT count(*)=2 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))", tx.Conn().PgConn().PID())
-	cancel()
-	wg.Wait()
-	close(b.started)
-	var attempts []string
-	for id := range b.started {
-		attempts = append(attempts, id)
-	}
-	if !slices.Equal(attempts, []string{"p3"}) {
-		t.Fatal("expected only current cleanup during replacement backoff", attempts)
-	}
+	s.returnClaim(ctx, batch[0])
 	var retained bool
-	if err := s.db.QueryRow(ctx, "SELECT removed_at IS NULL AND retry_after>now() FROM openshell_test.placements WHERE id='p2'").Scan(&retained); err != nil || !retained {
-		t.Fatal("replacement cleanup backoff lost", err)
+	if err := s.db.QueryRow(ctx, "SELECT removed_at IS NULL AND retry_after>now() FROM openshell_test.placements WHERE id='p0'").Scan(&retained); err != nil || !retained || len(q.running) != 1 {
+		t.Fatal("replacement backoff lost", err)
 	}
+}
+
+func TestDisconnectedRealmWaiterReleasesPlacement(t *testing.T) {
+	s := queued(t, 0, 1)
+	ctx := t.Context()
+	holder := holdRealm(t, s)
+	// Close the waiting client's socket without sending a cancel request.
+	cfg := s.db.Config()
+	cfg.MaxConns = 1
+	isolated, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer isolated.Close()
+	conn, err := isolated.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket := conn.Conn().PgConn().Conn()
+	pid := conn.Conn().PgConn().PID()
+	conn.Release()
+	other := Service{db: isolated, provider: make(chan struct{}, 2), routes: s.routes}
+	done := make(chan error, 1)
+	go func() { done <- other.Reconcile(ctx, "p0") }()
+	waitQueueState(t, s, "SELECT $1=ANY(pg_blocking_pids($2))", int32(holder.Conn().PgConn().PID()), int32(pid))
+	if err := socket.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("disconnected client succeeded")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("client still waiting")
+	}
+	if _, err := s.Command(ctx, pool.Command{Op: "release", PlacementID: "p0", WorkerID: "node", Realm: "realm", Epoch: 1}); err != nil {
+		t.Fatal(err)
+	}
+	waitQueueState(t, s, "SELECT pg_try_advisory_xact_lock(hashtextextended('p0', $1))", placementLock)
 }
 
 func TestQueueRechecksClaimAfterRealmLock(t *testing.T) {

@@ -99,6 +99,12 @@ func TestCancelSuspendedSupervisorTerminatesProvider(t *testing.T) {
 	})
 }
 
+func TestSupervisorCrashWithProviderHoldingStdout(t *testing.T) {
+	assertBlockedProviderStops(t, false, errCLI, func(pid int, _ context.CancelFunc) {
+		signalSupervisor(t, os.Getpid(), pid, unix.SIGKILL)
+	})
+}
+
 // Redirected stdout reaches EOF when the supervisor dies, even with a live
 // provider. No cancellation deadline should be needed to remove that reader.
 func TestSupervisorCrashTerminatesRedirectedProvider(t *testing.T) {

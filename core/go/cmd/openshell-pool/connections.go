@@ -19,26 +19,30 @@ import (
 // The role budgets also hold across overlapping pins during rotation.
 const maxSockets = 48
 const maxPerPin = 8
+const maxPerReporter = 4
 
 type connectionLimits struct {
 	mu      sync.Mutex
 	roles   map[string]string
+	tenants map[string]string
 	sockets map[net.Conn]*socketLease
 }
 
 func newConnectionLimits(clients []service.Principal) *connectionLimits {
-	l := &connectionLimits{roles: make(map[string]string), sockets: make(map[net.Conn]*socketLease)}
+	l := &connectionLimits{roles: make(map[string]string), tenants: make(map[string]string), sockets: make(map[net.Conn]*socketLease)}
 	for _, client := range clients {
 		if der, err := hex.DecodeString(client.SHA256); err == nil && len(der) == sha256.Size {
 			l.roles[string(der)] = client.Role
+			l.tenants[string(der)] = client.TenantID
 		}
 	}
 	return l
 }
 
 type socketLease struct {
-	pin   string
-	timer *time.Timer
+	pin    string
+	timer  *time.Timer
+	expiry *time.Timer
 }
 
 type transportKey struct{}
@@ -71,14 +75,34 @@ func (l *connectionLimits) state(c net.Conn, state http.ConnState) {
 		l.mu.Lock()
 		if entry := l.sockets[c]; entry != nil {
 			entry.timer.Stop()
+			if entry.expiry != nil {
+				entry.expiry.Stop()
+			}
 			delete(l.sockets, c)
 		}
 		l.mu.Unlock()
 	}
 }
 
-// Charge the first HTTP request only after TLS has verified possession
-// of the private key. TLS 1.3 VerifyConnection is too early for this.
+// ClientHelloInfo.Context ends when HandshakeContext returns. Only at
+// that point has TLS 1.3 checked key possession (VerifyConnection is too
+// early). Charge even clients that never send an HTTP request.
+func (l *connectionLimits) observeHandshake(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+	ctx := hello.Context()
+	conn, ok := ctx.Value(transportKey{}).(*tls.Conn)
+	if !ok {
+		return nil, errors.New("missing pool transport")
+	}
+	context.AfterFunc(ctx, func() {
+		state := conn.ConnectionState()
+		if l.authenticate(conn, &state) != nil {
+			closeTransport(conn)
+		}
+	})
+	return nil, nil
+}
+
+// A request can race the handshake callback. Admission is idempotent.
 func (l *connectionLimits) handler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, ok := r.Context().Value(transportKey{}).(net.Conn)
@@ -90,6 +114,11 @@ func (l *connectionLimits) handler(next http.Handler) http.Handler {
 			closeTransport(conn)
 			return
 		}
+		l.mu.Lock()
+		if entry := l.sockets[conn]; entry != nil {
+			entry.timer.Stop()
+		}
+		l.mu.Unlock()
 		next.ServeHTTP(w, r)
 	})
 }
@@ -150,22 +179,22 @@ func (l *connectionLimits) admit(raw net.Conn, pin string, expiry time.Time) err
 	if current.pin != "" {
 		return errors.New("pool identity changed")
 	}
-	same, group := 0, 0
+	same, group, tenant := 0, 0, 0
 	for _, other := range l.sockets {
 		if pin == other.pin {
 			same++
 		}
 		if role == l.roles[other.pin] {
 			group++
+			if role == "reporter" && l.tenants[pin] == l.tenants[other.pin] {
+				tenant++
+			}
 		}
 	}
-	if same >= maxPerPin || group >= limit {
+	if same >= maxPerPin || group >= limit || tenant >= maxPerReporter {
 		return errors.New("pool connection quota exhausted")
 	}
-	if !current.timer.Stop() {
-		return errors.New("first request timed out")
-	}
 	current.pin = pin
-	current.timer = time.AfterFunc(time.Until(expiry), func() { closeTransport(raw) })
+	current.expiry = time.AfterFunc(time.Until(expiry), func() { closeTransport(raw) })
 	return nil
 }

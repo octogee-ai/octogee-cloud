@@ -38,6 +38,8 @@ type API interface {
 
 type handler struct {
 	api                                                                    API
+	parse                                                                  map[Principal]chan struct{}
+	decodeReport, decodeCollect                                            chan struct{}
 	clients                                                                map[[32]byte]Principal
 	decodeCommand, controller, renewal, cleanup, provider, report, collect chan struct{}
 }
@@ -84,10 +86,18 @@ func NewHandler(api API, clients []Principal) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A rotating pin shares its owner's parsing budget.
+	parse := make(map[Principal]chan struct{})
+	for _, p := range clients {
+		if p.Role == "reporter" || p.Role == "worker" {
+			p.SHA256 = ""
+			parse[p] = make(chan struct{}, 1)
+		}
+	}
 	// Separate controller and verifier capacity from bounded provider work,
 	// event collection and memory-intensive reporting.
 	return &handler{
-		api: api, clients: indexed,
+		api: api, clients: indexed, parse: parse, decodeReport: make(chan struct{}, 4), decodeCollect: make(chan struct{}, 4),
 		decodeCommand: make(chan struct{}, 4),
 		controller:    make(chan struct{}, 3),
 		renewal:       make(chan struct{}, 4),
@@ -137,6 +147,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	lane := h.controller
+	var operation chan struct{}
 	size := int64(16 << 10)
 	switch p.Role {
 	case "controller":
@@ -161,12 +172,28 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		lane = h.collect
+		lane, operation = h.decodeCollect, h.collect
 		size = 512 << 10
 	case "reporter":
-		lane = h.report
+		lane, operation = h.decodeReport, h.report
 		if r.URL.Path != "/v1/report" {
 			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+	}
+	p.SHA256 = ""
+	scope := h.parse[p]
+	if scope != nil {
+		select {
+		case scope <- struct{}{}:
+			defer func() {
+				if scope != nil {
+					<-scope
+				}
+			}()
+		default:
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
 	}
@@ -200,24 +227,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		operation := h.controller
+		operation = h.controller
 		switch c.Op {
 		case "renew":
 			operation = h.renewal
 		case "configure", "register", "reserve", "release", "drain", "retire", "sweep":
 		default:
 			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		// Release the parsing slot immediately. Neither operation class
-		// waits on the other, and the service limits checks per worker.
-		select {
-		case operation <- struct{}{}:
-			<-lane
-			lane = operation
-		default:
-			w.Header().Set("Retry-After", "1")
-			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
 		dispatch = func() (any, error) { return h.api.Command(ctx, c) }
@@ -295,6 +311,23 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !validChain(r.TLS.VerifiedChains, time.Now()) {
 		w.WriteHeader(http.StatusForbidden)
 		return
+	}
+	// Slow readers never hold an operation slot. Release both parsing
+	// budgets before entering the backend, including on a busy response.
+	if operation != nil {
+		if scope != nil {
+			<-scope
+			scope = nil
+		}
+		select {
+		case operation <- struct{}{}:
+			<-lane
+			lane = operation
+		default:
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
 	}
 	out, err := dispatch()
 	// Never include worker CLI errors or database details on the wire.

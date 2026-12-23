@@ -311,7 +311,8 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 		query += ` ORDER BY id COLLATE "C" FOR UPDATE`
 	case "verify":
 		var removed *time.Time
-		err := tx.QueryRow(ctx, "SELECT removed_at FROM openshell_test.placements WHERE id=$1 FOR UPDATE", c.PlacementID).Scan(&removed)
+		var verified bool
+		err := tx.QueryRow(ctx, "SELECT removed_at,body->>'phase'='verified' FROM openshell_test.placements WHERE id=$1 FOR UPDATE", c.PlacementID).Scan(&removed, &verified)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return empty, pool.ErrStale
 		}
@@ -320,6 +321,11 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 		}
 		if removed == nil || c.Receipt.VerifiedAt.Before(*removed) {
 			return empty, pool.ErrConflict
+		}
+		// A committed receipt is immutable. The state machine below requires
+		// an exact replay. Quarantined later facts cannot revoke it.
+		if verified {
+			break
 		}
 		// Collect holds a shared placement lock. Read committed gives this
 		// statement a fresh snapshot after the exclusive lock wait. Include

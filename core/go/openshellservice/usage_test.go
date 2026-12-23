@@ -386,15 +386,16 @@ func TestUsageLateStopPreservesOtherAttemptsAndResourceEvidence(t *testing.T) {
 	}
 }
 
-func TestUsageRejectsResourceFactsOutsidePlacementEvidence(t *testing.T) {
+func TestUsageExcludesPostReceiptFactsFromEvidence(t *testing.T) {
 	s, q, base := journal(t)
 	ctx := t.Context()
 	receipt := pool.Receipt{VerifiedAt: time.UnixMilli(q.ToMS + 500).UTC()}
 	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{receipt}',$1::jsonb)`, receipt); err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []string{usage.AllocationStart, usage.AllocationStop, usage.WorkloadStart, usage.WorkloadStop, usage.SessionStart, usage.SessionStop} {
+	for i, kind := range []string{usage.AllocationStart, usage.AllocationStop, usage.WorkloadStart, usage.WorkloadStop, usage.SessionStart, usage.SessionStop} {
 		e := base[1]
+		e.Sequence = int64(i + 1)
 		e.Kind, e.UnixMS, e.MonotonicMS = kind, q.ToMS+501, 80501
 		if kind != usage.SessionStop && kind != usage.SessionStart {
 			e.SessionID = ""
@@ -402,9 +403,71 @@ func TestUsageRejectsResourceFactsOutsidePlacementEvidence(t *testing.T) {
 		if kind == usage.AllocationStop || kind == usage.AllocationStart {
 			e.WorkloadID = ""
 		}
-		if err := s.Collect(ctx, "node", []usage.Event{e}); !errors.Is(err, pool.ErrStale) {
+		if err := s.Collect(ctx, "node", []usage.Event{e}); err != nil {
 			t.Fatal(kind, err)
 		}
+	}
+	q.ToMS += 2000
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.BuilderMS != 0 || len(r.Sessions) != 0 {
+		t.Fatal(r, err)
+	}
+}
+
+func TestPostReceiptSequencePreservesNextTenant(t *testing.T) {
+	s, proof, late := removedPlacement(t)
+	ctx := t.Context()
+	if _, err := s.Verify(ctx, proof); err != nil {
+		t.Fatal(err)
+	}
+	forged := late
+	forged.TenantID = "wrong"
+	if err := s.Collect(ctx, "node", []usage.Event{forged}); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("accepted wrong owner", err)
+	}
+	for range 2 {
+		if err := s.Collect(ctx, "node", []usage.Event{late}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Verify(ctx, proof); err != nil {
+		t.Fatal("receipt replay", err)
+	}
+	c := request(905)
+	c.TenantID = "other"
+	r, err := s.Command(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := r.Placement
+	confirmed, err := s.apply(ctx, pool.Command{Op: "confirm", WorkerID: p.WorkerID, Realm: p.Realm, PlacementID: p.PlacementID, Epoch: p.Epoch, WorkspaceID: "next"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := late
+	start.Sequence++
+	start.PlacementID, start.TenantID, start.BuilderID, start.Epoch = p.PlacementID, p.TenantID, p.BuilderID, int64(p.Epoch)
+	start.Kind, start.WorkloadID, start.SessionID = usage.SessionStart, "work", "session"
+	start.UnixMS = confirmed.Placement.ConfirmedAt.UnixMilli()
+	start.MonotonicMS += start.UnixMS - late.UnixMS
+	stop := start
+	stop.Sequence++
+	stop.Kind = usage.SessionStop
+	stop.UnixMS += 5
+	stop.MonotonicMS += 5
+	awaitDBTime(t, ctx, s, time.UnixMilli(stop.UnixMS))
+	if err := s.Collect(ctx, "node", []usage.Event{start, stop}); err != nil {
+		t.Fatal(err)
+	}
+	q := usage.Query{Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, FromMS: start.UnixMS, ToMS: stop.UnixMS}
+	if report, err := s.Report(ctx, q); err != nil || report.BuilderMS != 5 || report.Pending != 0 {
+		t.Fatal(report, err)
+	}
+	late.AttemptID = "changed"
+	if err := s.Collect(ctx, "node", []usage.Event{late}); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("changed replay", err)
+	}
+	if _, err := s.Verify(ctx, proof); err != nil {
+		t.Fatal("receipt replay after dispute", err)
 	}
 }
 

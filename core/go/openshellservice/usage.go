@@ -41,6 +41,12 @@ CREATE TABLE IF NOT EXISTS openshell_test.usage_late_starts (
     PRIMARY KEY(worker,boot,seq), FOREIGN KEY(worker,boot,seq)
         REFERENCES openshell_test.usage_events(worker,boot,seq)
 );
+-- Keep the primary key and clock for continuity, never project these facts.
+CREATE TABLE IF NOT EXISTS openshell_test.usage_post_receipt (
+    worker text NOT NULL, boot text NOT NULL, seq bigint NOT NULL,
+    PRIMARY KEY(worker,boot,seq), FOREIGN KEY(worker,boot,seq)
+        REFERENCES openshell_test.usage_events(worker,boot,seq)
+);
 CREATE TABLE IF NOT EXISTS openshell_test.usage_disputes (
     worker text NOT NULL, boot text NOT NULL, digest bytea NOT NULL,
     body jsonb NOT NULL, received_at timestamptz NOT NULL DEFAULT statement_timestamp(),
@@ -99,7 +105,7 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
 	}
 	var conflict bool
 	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		lateStarts, err := validateBindings(ctx, tx, placements, events)
+		markers, err := validateBindings(ctx, tx, placements, events)
 		if err != nil {
 			return err
 		}
@@ -158,7 +164,10 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
         ), held AS (
             INSERT INTO openshell_test.usage_late_starts(worker,boot,seq)
             SELECT worker,boot,seq FROM recorded WHERE seq=ANY($4::bigint[])
-        ) SELECT count(*) FROM recorded`, workerID, first.BootID, batch, lateStarts).Scan(&inserted)
+        ), rejected AS (
+            INSERT INTO openshell_test.usage_post_receipt(worker,boot,seq)
+            SELECT worker,boot,seq FROM recorded WHERE seq=ANY($5::bigint[])
+        ) SELECT count(*) FROM recorded`, workerID, first.BootID, batch, markers.lateStarts, markers.postReceipt).Scan(&inserted)
 		if err != nil {
 			return err
 		}
@@ -225,9 +234,11 @@ func lateSessionStop(observed int64, expiry, fence string) bool {
 	return observed > leaseCutoffMS(expires, fenced)
 }
 
+type sequenceMarkers struct{ lateStarts, postReceipt []int64 }
+
 // Historical leases remain authoritative after a move or retirement. Use
 // the database clock and lock the relevant rows against concurrent fencing.
-func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usage.Event) ([]int64, error) {
+func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usage.Event) (*sequenceMarkers, error) {
 	rows, err := tx.Query(ctx, `SELECT id,body,statement_timestamp() FROM openshell_test.placements
         WHERE id=ANY($1) ORDER BY id COLLATE "C" FOR SHARE`, ids)
 	if err != nil {
@@ -247,14 +258,13 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	var lateStarts []int64
+	var markers sequenceMarkers
 	var future []usage.Event
 	for _, e := range events {
 		p, ok := placements[e.PlacementID]
 		if !ok || p.PlacementID != e.PlacementID || p.WorkerID != e.WorkerID || p.TenantID != e.TenantID ||
 			p.BuilderID != e.BuilderID || p.Epoch != uint64(e.Epoch) || p.ReservedAt.IsZero() ||
-			e.UnixMS < p.ReservedAt.UnixMilli() ||
-			p.Receipt != nil && e.UnixMS > p.Receipt.VerifiedAt.UnixMilli() {
+			e.UnixMS < p.ReservedAt.UnixMilli() {
 			return nil, pool.ErrStale
 		}
 		switch e.Kind {
@@ -267,10 +277,14 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
 		// Preserve the boot sequence across owners. Starts at or after
 		// the cutoff cannot contribute duration, even for retained resources.
 		// Cleanup stops remain useful until verification.
-		switch e.Kind {
-		case usage.AllocationStart, usage.SessionStart, usage.WorkloadStart:
-			if e.UnixMS >= leaseCutoffMS(p.ExpiresAt, p.FencedAt) {
-				lateStarts = append(lateStarts, e.Sequence)
+		if p.Receipt != nil && e.UnixMS > p.Receipt.VerifiedAt.UnixMilli() {
+			markers.postReceipt = append(markers.postReceipt, e.Sequence)
+		} else {
+			switch e.Kind {
+			case usage.AllocationStart, usage.SessionStart, usage.WorkloadStart:
+				if e.UnixMS >= leaseCutoffMS(p.ExpiresAt, p.FencedAt) {
+					markers.lateStarts = append(markers.lateStarts, e.Sequence)
+				}
 			}
 		}
 		if e.UnixMS > now.UnixMilli() {
@@ -302,7 +316,7 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
 			return nil, pool.ErrStale
 		}
 	}
-	return lateStarts, nil
+	return &markers, nil
 }
 
 // Report reads one consistent snapshot of the owner-scoped journal. Late
@@ -328,7 +342,9 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
             SELECT true FROM openshell_test.usage_late_starts l
             WHERE (l.worker,l.boot,l.seq)=(u.worker,u.boot,u.seq)
         ),false) AS late_start FROM openshell_test.usage_events u
-        WHERE tenant=$1 AND builder=$2
+        WHERE tenant=$1 AND builder=$2 AND NOT EXISTS (
+            SELECT 1 FROM openshell_test.usage_post_receipt r
+            WHERE (r.worker,r.boot,r.seq)=(u.worker,u.boot,u.seq))
         UNION ALL
         SELECT worker,boot,body,false FROM openshell_test.usage_disputes
         WHERE body->>'tenantId'=$1 AND body->>'builderId'=$2

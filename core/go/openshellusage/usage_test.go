@@ -126,6 +126,8 @@ func TestSeparateOwnersBootsAndEnvironments(t *testing.T) {
 		e.Epoch = 2
 		rows = append(rows, e)
 		e.Sequence += 2
+		e.UnixMS += 10
+		e.MonotonicMS += 10
 		e.TenantID = "owner"
 		e.BuilderID = "different"
 		rows = append(rows, e)
@@ -212,6 +214,20 @@ func BenchmarkConcurrentSessions(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestOtherTenantClockConflictQuarantinesSharedBoot(t *testing.T) {
+	for _, other := range []usage.Event{pair(2, 500, 510, "second")[0], pair(2, 1100, 1110, "second")[0]} {
+		rows := pair(1, 0, 1000, "first")
+		rows[1].Sequence = 3
+		other.TenantID = "other"
+		if other.UnixMS < rows[1].UnixMS {
+			other.UnixMS++
+		}
+		if r := report(t, append(rows, other), window); r.Pending != 1 || r.BuilderMS != 0 || len(r.Sessions) != 0 {
+			t.Fatal(r)
+		}
 	}
 }
 

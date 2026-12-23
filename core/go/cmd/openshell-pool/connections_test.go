@@ -8,12 +8,14 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -39,7 +41,7 @@ func TestReportConnectionsLeaveRenewalCapacity(t *testing.T) {
 	roots := x509.NewCertPool()
 	cfg := config{Environment: "test", Listen: "127.0.0.1:9443"}
 	certs := map[string]tls.Certificate{}
-	for i, role := range []string{"controller", "reporter"} {
+	for i, role := range []string{"controller", "reporter", "reporter2", "controller2"} {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			t.Fatal(err)
@@ -56,9 +58,9 @@ func TestReportConnectionsLeaveRenewalCapacity(t *testing.T) {
 		}
 		roots.AddCert(parsed)
 		certs[role] = tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
-		p := service.Principal{Role: role, SHA256: fmt.Sprintf("%x", sha256.Sum256(der))}
-		if role == "reporter" {
-			p.TenantID = "owner"
+		p := service.Principal{Role: strings.TrimSuffix(role, "2"), SHA256: fmt.Sprintf("%x", sha256.Sum256(der))}
+		if p.Role == "reporter" {
+			p.TenantID = role
 		}
 		cfg.Clients = append(cfg.Clients, p)
 	}
@@ -86,7 +88,8 @@ func TestReportConnectionsLeaveRenewalCapacity(t *testing.T) {
 		t.Cleanup(tr.CloseIdleConnections)
 		client := http.Client{Transport: tr, Timeout: 3 * time.Second}
 		path, body := "report", `{"tenantId":"owner","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`
-		if role == "controller" {
+		body = strings.Replace(body, "owner", role, 1)
+		if strings.HasPrefix(role, "controller") {
 			path, body = "command", `{"op":"renew"}`
 		}
 		res, err := client.Post(s.URL+"/v1/"+path, "application/json", strings.NewReader(body))
@@ -102,7 +105,7 @@ func TestReportConnectionsLeaveRenewalCapacity(t *testing.T) {
 		}
 		return nil
 	}
-	for range maxPerPin {
+	for range maxPerReporter {
 		if err := request("reporter"); err != nil {
 			t.Fatal(err)
 		}
@@ -110,8 +113,35 @@ func TestReportConnectionsLeaveRenewalCapacity(t *testing.T) {
 	if err := request("reporter"); err == nil {
 		t.Fatal("excess persistent reporting connection admitted")
 	}
-	if err := request("controller"); err != nil {
-		t.Fatal("renewal rejected", err)
+	if err := request("reporter2"); err != nil {
+		t.Fatal("unrelated tenant rejected", err)
+	}
+	// An idle TLS client sends no HTTP bytes. With the reporter budget
+	// full, the server must close it before the first-request timeout.
+	idle := s.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	idle.Certificates = []tls.Certificate{certs["reporter"]}
+	for range maxSockets {
+		c, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", s.Listener.Addr().String(), idle)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, err = c.Read(make([]byte, 1))
+		c.Close()
+		if err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatal("idle TLS connection kept a slot", err)
+		}
+	}
+	for range maxPerPin {
+		if err := request("controller"); err != nil {
+			t.Fatal("renewal rejected", err)
+		}
+	}
+	if err := request("controller"); err == nil {
+		t.Fatal("excess controller connection admitted")
+	}
+	if err := request("controller2"); err != nil {
+		t.Fatal("second controller rejected", err)
 	}
 }
 
@@ -128,7 +158,7 @@ func TestRotationSharesRoleBudgetAndReleasesOnClose(t *testing.T) {
 		return c
 	}
 	var previous net.Conn
-	for range maxPerPin {
+	for range maxPerReporter {
 		previous = open()
 		if err := l.admit(previous, first, time.Now().Add(time.Hour)); err != nil {
 			t.Fatal(err)
