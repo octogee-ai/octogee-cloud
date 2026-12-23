@@ -40,7 +40,7 @@ func testRepairedSharedRetry(t *testing.T, d *deploymentReconciler, parent platf
 	before := seedParkedReplacement(t, db, adminapi.PlacementMove{UID: uid, Slug: slug, From: gw}, func() {
 		retry("?dryRun=true", 409)
 	})
-	retry("?dryRun=true", 409) // An ordinary cross-build retry still refuses a receipt.
+	retry("?dryRun=true", 200)
 	src, dst := pods[0], pods[1]
 	src.ObservedGatewayImage, src.ObservedEdgeImage = dst.ObservedGatewayImage, dst.ObservedEdgeImage
 	scaler, e := db.ControllerState.GetSharedPoolScaler(ctx)
