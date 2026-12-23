@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
@@ -408,6 +409,7 @@ func TestPostgresClosedAccountReceivesNoProject(t *testing.T) {
 	refused("u2")
 	refused("erased")
 	refused("")
+	call("PATCH", "/app", `{"ownerUid":null}`, 403, "account_inactive")
 
 	must(db.Users.SetFence(ctx, "u1", "migration", map[string]any{"operationId": "op", "state": "preparing", "startedAt": 100}, "absent"))
 	must(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u0", CreatedAt: 1}))
@@ -480,6 +482,65 @@ func TestPostgresProjectTransfersLockTheirOwnersInOneOrder(t *testing.T) {
 	}
 }
 
+// overtake starts late, waits until it needs the locked user, and commits change
+// before it lets late go on.
+func overtake(t *testing.T, db *platformstate.Store, uid string, late func(), change string) {
+	t.Helper()
+	ctx := t.Context()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	blocker, err := db.Pool().Begin(ctx)
+	must(err)
+	defer func() { _ = blocker.Rollback(ctx) }()
+	_, err = blocker.Exec(ctx, "SELECT 1 FROM "+db.Schema()+".users WHERE uid = $1 FOR UPDATE", uid)
+	must(err)
+	done := make(chan struct{})
+	go func() { defer close(done); late() }()
+	for deadline, waiting := time.Now().Add(10*time.Second), 0; waiting == 0; time.Sleep(5 * time.Millisecond) {
+		must(db.Pool().QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%'||$1||'%'", db.Schema()).Scan(&waiting))
+		if time.Now().After(deadline) {
+			t.Fatal("the late change never waited for its owner")
+		}
+	}
+	_, err = db.Pool().Exec(ctx, change)
+	must(err)
+	must(blocker.Rollback(ctx))
+	<-done
+}
+
+func TestPostgresSetupAgainLeavesAProjectThatChangedMeanwhile(t *testing.T) {
+	for _, change := range []string{"tagline = 'New'", "owner_uid = 'u2'"} {
+		t.Run(change, func(t *testing.T) {
+			ctx, db := t.Context(), removalStore(t)
+			update := func(set string) string {
+				return "UPDATE " + db.Schema() + ".workspace_projects SET " + set + " WHERE project_slug = 'app'"
+			}
+			if _, err := db.Pool().Exec(ctx, update("provisioning_state = 'failed'")); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u2", CreatedAt: 1}); err != nil {
+				t.Fatal(err)
+			}
+			retrier := projects.NewProductProjectRetryHandler(projects.ProjectsDeps{Store: &projects.PlatformStateProjectsStore{Store: db}})
+			h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, ProjectRetrier: retrier})
+			var answer *httptest.ResponseRecorder
+			overtake(t, db, "u1", func() {
+				answer = productCall(h, "POST", "/workspaces/alice/projects/app/retry-provisioning", `{"actorUid":"u1"}`)
+			}, update(change))
+			if answer.Code != 409 || !strings.Contains(answer.Body.String(), "project_not_retryable") {
+				t.Fatalf("returned %d %s", answer.Code, answer.Body)
+			}
+			if p, err := db.Workspaces.GetProject(ctx, "alice", "app"); err != nil || *p.ProvisioningState != "failed" || p.ProvisioningError != nil {
+				t.Fatalf("the late setup changed the project: %+v, %v", p, err)
+			}
+		})
+	}
+}
+
 func TestPostgresPutsThatRaceForOneProjectCheckTheOwnerTheyFind(t *testing.T) {
 	ctx, db := t.Context(), removalStore(t)
 	store := &FullPlatformStateAdapter{Store: db}
@@ -501,26 +562,12 @@ func TestPostgresPutsThatRaceForOneProjectCheckTheOwnerTheyFind(t *testing.T) {
 				_, err := db.Pool().Exec(ctx, "UPDATE "+db.Schema()+".workspace_projects SET owner_uid='u1' WHERE project_slug='app'")
 				must(err)
 			}
-			blocker, err := db.Pool().Begin(ctx)
-			must(err)
-			defer func() { _ = blocker.Rollback(ctx) }()
-			_, err = blocker.Exec(ctx, "SELECT 1 FROM "+db.Schema()+".users WHERE uid = $1 FOR UPDATE", tc.late)
-			must(err)
-			done := make(chan error, 1)
-			go func() {
-				done <- store.PutWorkspaceProject(ctx, map[string]any{"workspaceSlug": "alice", "projectSlug": tc.slug, "ownerUid": tc.late})
-			}()
-			for deadline, waiting := time.Now().Add(10*time.Second), 0; waiting == 0; time.Sleep(5 * time.Millisecond) {
-				must(db.Pool().QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%'||$1||'%'", db.Schema()).Scan(&waiting))
-				if time.Now().After(deadline) {
-					t.Fatal("the late put never waited for its owner")
-				}
-			}
-			_, err = db.Pool().Exec(ctx, "INSERT INTO "+db.Schema()+".workspace_projects (workspace_slug, project_slug, owner_uid) VALUES ('alice', $1, 'u2') ON CONFLICT (workspace_slug, project_slug) DO UPDATE SET owner_uid = 'u2'", tc.slug)
-			must(err)
-			must(blocker.Rollback(ctx))
-			if err := <-done; !errors.Is(err, platformstate.ErrUserMoving) {
-				t.Fatalf("the late put took a project from an owner who moves: %v", err)
+			var late error
+			overtake(t, db, tc.late, func() {
+				late = store.PutWorkspaceProject(ctx, map[string]any{"workspaceSlug": "alice", "projectSlug": tc.slug, "ownerUid": tc.late})
+			}, "INSERT INTO "+db.Schema()+".workspace_projects (workspace_slug, project_slug, owner_uid) VALUES ('alice', '"+tc.slug+"', 'u2') ON CONFLICT (workspace_slug, project_slug) DO UPDATE SET owner_uid = 'u2'")
+			if !errors.Is(late, platformstate.ErrUserMoving) {
+				t.Fatalf("the late put took a project from an owner who moves: %v", late)
 			}
 			p, err := db.Workspaces.GetProject(ctx, "alice", tc.slug)
 			must(err)
@@ -543,17 +590,25 @@ func TestPostgresAgentSetupThatALifecycleChangeOvertakes(t *testing.T) {
 	moving := func(ctx context.Context, db *platformstate.Store) error {
 		return db.Users.SetFence(ctx, "u1", "migration", map[string]any{"operationId": "op", "state": "preparing", "startedAt": 100}, "absent")
 	}
+	erased := func(ctx context.Context, db *platformstate.Store) error {
+		_, err := db.Pool().Exec(ctx, "DELETE FROM "+db.Schema()+".users WHERE uid = 'u1'")
+		return err
+	}
 	for _, tc := range []struct {
 		name         string
 		change       func(context.Context, *platformstate.Store) error
+		neighbor     string
 		revokeStatus int
 		status       int
 		code         string
+		botRemoved   bool
 	}{
-		{"closing", closing, 200, 403, "account_inactive"},
-		{"closing, revocation fails", closing, 500, 403, "account_inactive"},
-		{"suspension", suspension, 200, 403, "account_inactive"},
-		{"move", moving, 200, 409, "owner_moving"},
+		{"closing", closing, "alice-b", 200, 403, "account_inactive", true},
+		{"closing, revocation fails", closing, "alice-b", 500, 403, "account_inactive", true},
+		{"closing, a neighbor could own the name", closing, "alice-proj-app", 200, 403, "account_inactive", false},
+		{"erased", erased, "alice-b", 200, 403, "account_inactive", true},
+		{"suspension", suspension, "alice-b", 200, 403, "account_inactive", false},
+		{"move", moving, "alice-b", 200, 409, "owner_moving", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, db := t.Context(), removalStore(t)
@@ -568,6 +623,9 @@ func TestPostgresAgentSetupThatALifecycleChangeOvertakes(t *testing.T) {
 			must(db.Workspaces.Patch(ctx, "alice", map[string]any{"mattermostTeamId": "team"}, ws.Revision))
 			pid := "app"
 			must(db.Workspaces.PutChannel(ctx, platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice", ProjectSlug: &pid}, map[string]any{"channelId": "general", "kind": "general", "mattermostChannelId": "channel", "createdAt": 1}))
+			must(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "neighbor", CreatedAt: 1}))
+			_, err = db.Pool().Exec(ctx, "UPDATE "+db.Schema()+".users SET slug = $1 WHERE uid = 'neighbor'", tc.neighbor)
+			must(err)
 			var revoked, gone bool
 			chat := hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: "https://chat.test", HTTPClient: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
 				switch request := r.Method + " " + r.URL.Path; {
@@ -589,7 +647,7 @@ func TestPostgresAgentSetupThatALifecycleChangeOvertakes(t *testing.T) {
 			}
 			secret, err := db.Secrets.Get(ctx, "u1", platformstate.ProjectAgentSecretPrefix+pid)
 			must(err)
-			if secret != nil || !revoked || gone {
+			if secret != nil || !revoked || gone != tc.botRemoved {
 				t.Fatalf("token stored %t, revoked %t; chat account removed %t", secret != nil, revoked, gone)
 			}
 			body := `{"kind":"project-agent-mattermost","projectId":"app","mattermostUserId":"` + bot + `","personalToken":"fixture"}`

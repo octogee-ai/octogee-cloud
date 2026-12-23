@@ -329,15 +329,40 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, uid, slug, p
 	now := d.millis()
 	err = d.Store.PutUserSecret(ctx, uid, platformstate.UserSecret{SecretID: key, Kind: "project-agent-mattermost", ProjectID: &pid, MattermostUserID: &id, PersonalToken: issued.Token, CreatedAt: &now})
 	if errors.Is(err, platformstate.ErrAccountInactive) || errors.Is(err, platformstate.ErrUserMoving) {
-		// The chat account stays: a suspended or moving owner can repeat the
-		// setup, and a closing removes the account by its name.
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 		if e := d.ChatHost.RevokeToken(cleanup, issued.ID); e != nil {
-			slog.ErrorContext(ctx, "unstored chat token of a project agent was not revoked", "chatUserId", id, "error", e)
+			slog.ErrorContext(ctx, "unstored chat token of a project agent was not revoked", "chatUserId", id, "tokenId", issued.ID, "error", e)
+		}
+		if e := d.removeClosedOwnersBot(cleanup, uid, slug, name, id); e != nil {
+			slog.ErrorContext(ctx, "chat account of a closed owner's project agent remains", "chatUserId", id, "error", e)
 		}
 	}
 	return err
+}
+
+// removeClosedOwnersBot removes the chat account that a setup made after the
+// closing of its owner had already looked for one. A suspended or moving owner
+// keeps it, because they can repeat the setup.
+func (d PlatformStateAPIDeps) removeClosedOwnersBot(ctx context.Context, uid, slug, name, id string) error {
+	owner, err := d.Store.GetUser(ctx, uid)
+	if err != nil {
+		return err
+	}
+	if owner != nil && (owner.AccountLifecycle == nil || owner.AccountLifecycle.Status != "deletion_scheduled" && owner.AccountLifecycle.Status != "erasing") {
+		return nil
+	}
+	store, ok := d.Store.(interface {
+		OwnAgentNames(context.Context, string, []string) ([]string, error)
+	})
+	if !ok {
+		return errProjectAgent
+	}
+	own, err := store.OwnAgentNames(ctx, slug, []string{name})
+	if err != nil || len(own) == 0 {
+		return err
+	}
+	return d.ChatHost.Erase(ctx, hosts.ChannelEraseSpec{UserIDs: []string{id}})
 }
 
 func (d PlatformStateAPIDeps) queueHandoff(ctx context.Context, p *platformstate.WorkspaceProject, input map[string]any) error {

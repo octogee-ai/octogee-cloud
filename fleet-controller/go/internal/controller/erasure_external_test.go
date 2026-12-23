@@ -231,7 +231,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
-			case "/api/v1/repos/alice/workspace", "/api/v1/repos/alice/system_config", "/api/v1/repos/alice/custom", "/api/v1/repos/alice/half":
+			case "/api/v1/repos/alice/workspace", "/api/v1/repos/alice/system_config", "/api/v1/repos/alice/custom", "/api/v1/repos/alice/half", "/api/v1/repos/alice/taken", "/api/v1/repos/alice/b-proj-c":
 			default:
 				t.Errorf("unexpected repository deletion: %s", r.URL.Path)
 			}
@@ -266,6 +266,11 @@ func TestPostgresExternalCleanup(t *testing.T) {
 		case "GET /api/v4/users/username/alice-proj-sample-coach":
 			fmt.Fprint(w, `{"id":"person","is_bot":false}`)
 			return
+		case "GET /api/v4/users/username/alice-proj-taken-coach", "GET /api/v4/users/username/alice-proj-b-proj-c-coach":
+			fmt.Fprint(w, `{"id":"neighbor-agent","is_bot":true}`)
+			return
+		case "DELETE /api/v4/users/neighbor-agent":
+			t.Error("deleted the agent of another customer")
 		case "DELETE /api/v4/users/person":
 			t.Error("deleted a person who has the name of an agent")
 		case "DELETE /api/v4/users/half-agent":
@@ -307,7 +312,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
  VALUES ('d1',1,'u1','alice','suspending','operator',1,2,'erase','suspend','shared-old'),
  ('d2',1,'u2',null,'suspending','operator',1,2,'erase2','suspend2',null);
  INSERT INTO $schema.workspaces(slug,id,owner_uid,channel_host_team_id) VALUES ('alice','ws','u1','team');
- INSERT INTO $schema.workspace_projects(workspace_slug,project_slug,owner_uid,git_repo) VALUES ('alice','sample','u1','custom'),('alice','half','u1',null);
+ INSERT INTO $schema.workspace_projects(workspace_slug,project_slug,owner_uid,git_repo) VALUES ('alice','sample','u1','custom'),('alice','half','u1',null),('alice','taken','u1',null),('alice','b-proj-c','u1',null);
  INSERT INTO $schema.workspace_channels(workspace_slug,channel_id,kind,channel_host_channel_id) VALUES ('alice','admin','O','admin-channel');
  INSERT INTO $schema.user_agent_identities(uid) VALUES ('u1');
  INSERT INTO $schema.channel_identities(channel_provider,channel_installation,external_user_id,owner_kind,owner_id)
@@ -315,6 +320,10 @@ func TestPostgresExternalCleanup(t *testing.T) {
  INSERT INTO $schema.user_secrets(uid,secret_id,channel_host_user_id,personal_token) VALUES ('u1','projectAgentMattermost-sample','agent','synthetic');
  INSERT INTO $schema.runtime_secrets(name) VALUES ('byok-alice-openai'),('byosub-u1-google'),('byosub-u2-google');
  INSERT INTO $schema.agent_imports(uid,import_id,kind,status,created_at,updated_at,record) VALUES ('u1','imp','import','done',1,1,'{}');
+ `)
+	exec(`
+ INSERT INTO $schema.users(uid,slug) VALUES ('u3','alice-proj-taken'),('u4','alice-proj-b');
+ INSERT INTO $schema.workspaces(slug,id,owner_uid) VALUES ('alice-proj-b','ws4','u4');
  `)
 	load := func(id string) platformstate.UserDeletionJob {
 		t.Helper()
@@ -408,8 +417,14 @@ func TestPostgresExternalCleanup(t *testing.T) {
 	if len(calls) != before {
 		t.Fatal("external actions on a reassigned workspace")
 	}
+	halfAgentRemains = true
 	mu.Unlock()
 	check(d.eraseUserExternal(ctx, job))
+	mu.Lock()
+	if halfAgentRemains {
+		t.Fatal("the final erasure left an agent that a late setup made")
+	}
+	mu.Unlock()
 	check(d.eraseUserExternal(ctx, job))
 	mu.Lock()
 	userStillPresent = true

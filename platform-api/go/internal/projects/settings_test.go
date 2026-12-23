@@ -2,6 +2,7 @@ package projects
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -265,6 +266,14 @@ func TestPostgresProjectSettings(t *testing.T) {
 	must(err)
 	if retryState(p) != "active" {
 		t.Fatalf("setup refused only for its agent left the project %s", retryState(p))
+	}
+	must(db.Workspaces.PatchProject(ctx, "alice", "app", map[string]any{"provisioningState": "failed"}, p.Revision))
+	provisionErr = errors.New("chat is down")
+	retry(502, `"code":"project_agent_failed"`)
+	p, err = db.Workspaces.GetProject(ctx, "alice", "app")
+	must(err)
+	if retryState(p) != "active" || n != 2 {
+		t.Fatalf("a failed agent left the project %s after %d agent setups", retryState(p), n)
 	}
 	must(db.Workspaces.PatchProject(ctx, "alice", "app", map[string]any{"provisioningState": "failed"}, p.Revision))
 	restoreCount.Store(0)

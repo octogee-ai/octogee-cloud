@@ -37,7 +37,7 @@ func claimProjectRetry(ctx context.Context, s *platformstate.Store, p *platforms
 		if err != nil {
 			return err
 		}
-		if row == nil || row.Revision != p.Revision || row.OwnerUID != p.OwnerUID || row.ProvisioningCleanup["status"] == "in_progress" || settingsArchived(row) || row.PendingDeletion != nil && *row.PendingDeletion {
+		if row == nil || row.Revision != p.Revision || row.ProvisioningCleanup["status"] == "in_progress" || settingsArchived(row) || row.PendingDeletion != nil && *row.PendingDeletion {
 			return errCannotRetry
 		}
 		ch, err := tx.Workspaces.GetChannel(ctx, retryChannelScope(row), "general")
@@ -198,6 +198,9 @@ func retryProvisioning(deps ProjectsDeps, now func() time.Time) settingsHandler 
 		}
 		if deps.ProvisionAgent != nil {
 			if err := deps.ProvisionAgent(ctx, row.OwnerUID, wid, pid); agentPending(w, err, "Your project is set up, but its agent is not.") {
+				return
+			} else if err != nil {
+				server.WriteJSON(w, 502, map[string]string{"error": "Your project is set up, but its agent is not. Set up the agent from project settings.", "code": "project_agent_failed"})
 				return
 			}
 		}

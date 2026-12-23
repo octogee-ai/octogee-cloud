@@ -12,7 +12,6 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -69,7 +68,8 @@ type ChannelEraseSpec struct {
 	OwnerUserID string
 	ChannelIDs  []string
 	UserIDs     []string
-	// Bots names bot accounts whose ids were never stored.
+	// Bots names bot accounts whose ids were never stored. The caller has
+	// checked that nobody else can own these names.
 	Bots []string
 }
 
@@ -77,6 +77,8 @@ type ChannelEraseSpec struct {
 func ProjectAgentUsername(workspaceSlug, projectSlug string) string {
 	return workspaceSlug + "-proj-" + projectSlug + "-coach"
 }
+
+const maxChatUsername = 64
 
 type ChatHostConfig struct {
 	BaseURL    string
@@ -586,6 +588,10 @@ func (c *MattermostChatHost) UserExists(ctx context.Context, userID string) (boo
 
 // BotID returns the id of the bot with this username, or "" if there is none.
 func (c *MattermostChatHost) BotID(ctx context.Context, username string) (string, error) {
+	// Mattermost answers 400, not 404, for a name longer than it allows.
+	if len(username) > maxChatUsername {
+		return "", nil
+	}
 	resp, data, err := c.rawFetch(ctx, http.MethodGet, "/users/username/"+url.PathEscape(username), nil)
 	if err != nil {
 		return "", err
@@ -672,27 +678,28 @@ func (c *MattermostChatHost) Erase(ctx context.Context, spec ChannelEraseSpec) e
 			return err
 		}
 	}
-	users := slices.Clone(spec.UserIDs)
-	for _, name := range spec.Bots {
-		id, err := c.BotID(ctx, name)
-		if err != nil {
+	remove := func(uid string) error {
+		return c.tolerantDelete(ctx, "/users/"+url.PathEscape(uid)+"?permanent=true", "user "+uid)
+	}
+	for _, uid := range spec.UserIDs {
+		if err := remove(uid); err != nil {
 			return err
-		}
-		if id != "" && !slices.Contains(users, id) {
-			users = append(users, id)
 		}
 	}
-	for _, uid := range users {
-		if err := c.tolerantDelete(ctx, "/users/"+url.PathEscape(uid)+"?permanent=true", "user "+uid); err != nil {
-			return err
+	var botErr error
+	for _, name := range spec.Bots {
+		id, err := c.BotID(ctx, name)
+		if err == nil && id != "" {
+			err = remove(id)
 		}
+		botErr = errors.Join(botErr, err)
 	}
 	if spec.TeamID != "" {
 		if err := c.tolerantDelete(ctx, "/teams/"+url.PathEscape(spec.TeamID)+"?permanent=true", "team "+spec.TeamID); err != nil {
 			return err
 		}
 	}
-	return nil
+	return botErr
 }
 
 func (c *MattermostChatHost) ListTeamIDs(ctx context.Context) ([]string, error) {

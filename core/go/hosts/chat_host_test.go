@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -232,5 +233,37 @@ func TestChatHostRevokeTokensReportsEachRefusalAndKeepsGoing(t *testing.T) {
 	revoked, err := mm.RevokeTokens(t.Context(), "user-1", "agent")
 	if err == nil || len(revoked) != 1 || revoked[0] != "token-2" {
 		t.Fatalf("RevokeTokens: revoked=%v err=%v", revoked, err)
+	}
+}
+
+func TestEraseRemovesEveryAccountItCanFind(t *testing.T) {
+	long := ProjectAgentUsername(strings.Repeat("w", 24), strings.Repeat("p", 40))
+	var removed []string
+	mm := chatHostAnswering(t, func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/api/v4/users/")
+		switch {
+		case r.Method == http.MethodDelete:
+			removed = append(removed, id)
+		case id == "username/broken":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case id == "username/found":
+			_, _ = io.WriteString(w, `{"id":"bot-found","is_bot":true}`)
+		case id == "username/person":
+			_, _ = io.WriteString(w, `{"id":"person","is_bot":false}`)
+		case id == "username/"+long:
+			w.WriteHeader(http.StatusBadRequest)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	err := mm.Erase(t.Context(), ChannelEraseSpec{UserIDs: []string{"known"}, Bots: []string{"broken", "missing", long, "person", "found"}})
+	if err == nil || !strings.Contains(err.Error(), "broken") || strings.Contains(err.Error(), long) {
+		t.Fatalf("reported %v", err)
+	}
+	if !slices.Equal(removed, []string{"known", "bot-found"}) {
+		t.Fatalf("removed %v", removed)
+	}
+	if err := mm.Erase(t.Context(), ChannelEraseSpec{Bots: []string{"missing", long}}); err != nil {
+		t.Fatalf("accounts that cannot exist blocked the removal: %v", err)
 	}
 }

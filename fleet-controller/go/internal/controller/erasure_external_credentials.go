@@ -137,7 +137,8 @@ func (d *deploymentReconciler) revokeUserCredentials(ctx context.Context, job pl
 		chat, e := d.cleanupChat()
 		chatErr = e
 		if e == nil {
-			chatErr = chat.Erase(ctx, hosts.ChannelEraseSpec{UserIDs: c.Agents, Bots: c.projectBots()})
+			bots, e := d.projectBots(ctx, c)
+			chatErr = errors.Join(e, chat.Erase(ctx, hosts.ChannelEraseSpec{UserIDs: c.Agents, Bots: bots}))
 		}
 	}
 	docsErr := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "suspension.delete-project-agent-secrets"}, func(tx *platformstate.Store) error {

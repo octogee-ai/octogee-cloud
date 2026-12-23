@@ -492,8 +492,6 @@ func main() {
 	} else {
 		projectsDeps.Seeds = projects.BuiltInSeedCatalog()
 	}
-	platformDeps.ProjectCreator = projects.NewProductProjectHandler(projectsDeps)
-	platformDeps.ProjectRetrier = projects.NewProductProjectRetryHandler(projectsDeps)
 	projectsHandler := projects.NewProjectsHandler(projectsDeps)
 	githubWorkspaceHandler := projects.NewGithubWorkspaceRoutesHandler(projectsDeps)
 	projectHomeUIHandler := projects.NewProjectHomeUIHandler(projects.ProjectHomeUIDeps{
@@ -656,7 +654,7 @@ func main() {
 		Store:   fleetStore,
 	})))
 
-	routesMux.Handle("/internal/platform/", stripMount("/internal/platform", internalroutes.NewPlatformStateAPIHandler(platformDeps)))
+	routesMux.Handle("/internal/platform/", stripMount("/internal/platform", newInternalPlatformHandler(platformDeps, projectsDeps)))
 
 	routesMux.Handle("/internal/computer/", stripMount("/internal/computer", internalroutes.NewGatewayVmContextHandler(internalroutes.GatewayVmContextDeps{
 		Store: fullPlatformAdapter,
@@ -1024,4 +1022,10 @@ func mountImportReaper(mux *http.ServeMux, deps internalroutes.AgentImportReaper
 	handler := internalroutes.NewAgentImportReaperHandler(deps)
 	mux.Handle("/api/agent-import-reaper", handler)
 	mux.Handle("/api/agent-import-reaper/{$}", handler)
+}
+
+func newInternalPlatformHandler(platform internalroutes.PlatformStateAPIDeps, project projects.ProjectsDeps) http.Handler {
+	platform.ProjectCreator = projects.NewProductProjectHandler(project)
+	platform.ProjectRetrier = projects.NewProductProjectRetryHandler(project)
+	return internalroutes.NewPlatformStateAPIHandler(platform)
 }

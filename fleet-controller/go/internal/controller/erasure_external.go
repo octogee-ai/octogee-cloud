@@ -269,14 +269,15 @@ func (d *deploymentReconciler) eraseUserExternal(ctx context.Context, job platfo
 	}
 	chat, chatErr := d.cleanupChat()
 	if chatErr == nil {
-		spec := hosts.ChannelEraseSpec{TeamID: c.Team, OwnerUserID: c.Owner, UserIDs: slices.Clone(c.Agents), Bots: c.projectBots()}
+		bots, e := d.projectBots(ctx, c)
+		spec := hosts.ChannelEraseSpec{TeamID: c.Team, OwnerUserID: c.Owner, UserIDs: slices.Clone(c.Agents), Bots: bots}
 		if c.Coach != "" {
 			spec.UserIDs = append(spec.UserIDs, c.Coach)
 		}
 		if c.Admin != "" {
 			spec.ChannelIDs = []string{c.Admin}
 		}
-		chatErr = chat.Erase(ctx, spec)
+		chatErr = errors.Join(e, chat.Erase(ctx, spec))
 	}
 	return errors.Join(gitErr, chatErr, d.purgeOpenShellWorkspaces(ctx, c), d.cleanupStorage(ctx, c, false), d.cleanupCredentials(ctx, c, false))
 }
@@ -311,7 +312,11 @@ func (d *deploymentReconciler) verifyUserExternal(ctx context.Context, job platf
 			return errors.New("Mattermost account remains after erasure")
 		}
 	}
-	for _, name := range c.projectBots() {
+	bots, err := d.projectBots(ctx, c)
+	if err != nil {
+		return err
+	}
+	for _, name := range bots {
 		id, err := chat.BotID(ctx, name)
 		if err != nil {
 			return err
