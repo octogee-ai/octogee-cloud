@@ -635,6 +635,63 @@ func TestPostgresAgentSetupThatLosesItsClaimIsRecordedAsFailed(t *testing.T) {
 	}
 }
 
+func TestPostgresRepeatThatFailsToClaimKeepsTheResultOfTheFinishedSetup(t *testing.T) {
+	for name, refuse := range map[string]bool{"claim fails": false, "move refuses the repeat": true} {
+		t.Run(name, func(t *testing.T) {
+			db, chat := chatProjectStore(t), newAgentChat()
+			setAgent(t, db, `{"enabled":true,"status":"provisioning","setupId":"setup-1"}`)
+			finish := func() {
+				setAgent(t, db, `{"enabled":true,"status":"provisioning","setupId":"setup-1","activationId":"activation-1"}`)
+			}
+			agentSetupOn(t, finishedMeanwhile{&FullPlatformStateAdapter{Store: db}, refuse, finish}, chat)()
+			if agent := projectAgent(t, db); agent["status"] != "provisioning" || agent["activationId"] != "activation-1" || agent["lastError"] != nil {
+				t.Fatalf("the repeat left the agent %v", agent)
+			}
+		})
+	}
+}
+
+// finishedMeanwhile lets another setup finish right before a repeat fails.
+type finishedMeanwhile struct {
+	*FullPlatformStateAdapter
+	refuse bool
+	finish func()
+}
+
+func (f finishedMeanwhile) RefuseSetup(ctx context.Context, uid string) error {
+	if !f.refuse {
+		return f.FullPlatformStateAdapter.RefuseSetup(ctx, uid)
+	}
+	f.finish()
+	return platformstate.ErrUserMoving
+}
+
+func (f finishedMeanwhile) RecordAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject, setup any, agent map[string]any, secret *platformstate.UserSecret) error {
+	if agent["setupId"] == nil {
+		return f.FullPlatformStateAdapter.RecordAgentSetup(ctx, p, setup, agent, secret)
+	}
+	f.finish()
+	return errors.New("connection lost")
+}
+
+func TestPostgresAgentSetupKeepsATokenThatAnotherWriterStoresMeanwhile(t *testing.T) {
+	ctx, db, chat, must := t.Context(), chatProjectStore(t), newAgentChat(), mustSucceed(t)
+	setup := agentSetup(t, db, chat)
+	if code := setup(); code != 200 {
+		t.Fatalf("the first setup returned %d", code)
+	}
+	chat.onJoin = func() {
+		pid, bot, now := "app", agentBot, time.Now().UnixMilli()
+		chat.mu.Lock()
+		chat.live["token-9"] = projectAgentToken
+		chat.mu.Unlock()
+		must(db.Secrets.Put(ctx, "u1", platformstate.UserSecret{SecretID: platformstate.ProjectAgentSecretPrefix + pid, Kind: "project-agent-mattermost", ProjectID: &pid, MattermostUserID: &bot, PersonalToken: "value-9", CreatedAt: &now}))
+	}
+	if code := setup(); code != 200 || agentToken(t, db) != "value-9" || chat.live["token-9"] == "" {
+		t.Fatalf("setup returned %d, stored %s and left %v", code, agentToken(t, db), chat.live)
+	}
+}
+
 func TestPostgresAgentSetupKeepsAnEditRightBeforeItsClaim(t *testing.T) {
 	db, chat := chatProjectStore(t), newAgentChat()
 	edit := func() {

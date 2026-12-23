@@ -398,19 +398,20 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platforms
 	now := d.millis()
 	// A refused repeat can have recorded this setup as failed while it ran.
 	outcome := map[string]any{"status": "provisioning", "lastError": nil, "activationId": randomPlatformID("activation-"), "updatedAt": now}
-	inUse := ""
+	inUse, token := "", ""
 	var secret *platformstate.UserSecret
 	if works {
+		token = stored.PersonalToken
 		// The id belongs to the stored token only if both have the same date.
-		if token := agentObject(agent["chatToken"]); stored.CreatedAt != nil && agentNumber(token["createdAt"]) == *stored.CreatedAt {
-			inUse = bodyString(token, "id")
+		if known := agentObject(agent["chatToken"]); stored.CreatedAt != nil && agentNumber(known["createdAt"]) == *stored.CreatedAt {
+			inUse = bodyString(known, "id")
 		}
 	} else {
 		issued, err := d.ChatHost.IssueToken(ctx, id, projectAgentToken)
 		if err != nil {
 			return errProjectAgent
 		}
-		inUse = issued.ID
+		inUse, token = issued.ID, issued.Token
 		outcome["chatToken"] = map[string]any{"id": issued.ID, "createdAt": now}
 		secret = &platformstate.UserSecret{SecretID: key, Kind: "project-agent-mattermost", ProjectID: &pid, MattermostUserID: &id, PersonalToken: issued.Token, CreatedAt: &now}
 	}
@@ -430,12 +431,19 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platforms
 	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	for _, token := range left {
-		if token == inUse {
+	if err == nil {
+		// Another writer can have stored a token that is on the list.
+		if now, e := d.Store.GetUserSecret(cleanup, uid, key); e != nil || now == nil || now.PersonalToken != token {
+			slog.WarnContext(ctx, "stored chat token of a project agent changed or could not be read, so none was revoked", "chatUserId", id, "error", e)
+			return nil
+		}
+	}
+	for _, unused := range left {
+		if unused == inUse {
 			continue
 		}
-		if e := d.ChatHost.RevokeToken(cleanup, token); e != nil {
-			slog.ErrorContext(ctx, "unused chat token of a project agent was not revoked", "chatUserId", id, "tokenId", token, "error", e)
+		if e := d.ChatHost.RevokeToken(cleanup, unused); e != nil {
+			slog.ErrorContext(ctx, "unused chat token of a project agent was not revoked", "chatUserId", id, "tokenId", unused, "error", e)
 		}
 	}
 	return err

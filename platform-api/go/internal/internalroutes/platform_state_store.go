@@ -211,6 +211,10 @@ func (a *FullPlatformStateAdapter) RecordAgentSetup(ctx context.Context, p *plat
 		if current.OwnerUID != p.OwnerUID && agent["status"] != "error" {
 			return errProjectChanged
 		}
+		// A setup that has finished since the caller read the project did not fail.
+		if agent["status"] == "error" && (current.Agent["status"] != "provisioning" || current.Agent["activationId"] != nil) {
+			return errProjectChanged
+		}
 		if secret != nil && current.CommercialLifecycleStatus != nil && *current.CommercialLifecycleStatus == "archived" {
 			return errProjectChanged
 		}
