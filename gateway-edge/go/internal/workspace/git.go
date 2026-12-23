@@ -1130,41 +1130,77 @@ func refuseUnsettledCheckout(ctx context.Context, runner GitRunner, dir string) 
 // remote would replace, the ignored ones without a word from Git. A rebase
 // starts from all files of remote, a merge takes only what changed there.
 func filesInTheWay(ctx context.Context, runner GitRunner, dir, action, remote string) ([]string, *GitError) {
-	list := func(filter, revs string) ([]string, *GitError) {
-		out, gerr := runner(ctx, dir, []string{"diff", "--name-only", "--no-ext-diff", "--no-renames", "--diff-filter=" + filter, "-z", endOfOptions, revs}, "", DefaultGitCommitTimeout)
+	list := func(filter, revs string, options ...string) ([]string, *GitError) {
+		args := append([]string{"diff", "--name-only", "--no-ext-diff", "--no-renames", "--diff-filter=" + filter, "-z"}, options...)
+		out, gerr := runner(ctx, dir, append(args, endOfOptions, revs), "", DefaultGitCommitTimeout)
 		if gerr != nil && gerr.Code == ErrOutputTooLarge {
 			return nil, nil // Too many files to name must not stop every save.
 		}
-		return strings.Split(strings.TrimSuffix(out, "\x00"), "\x00"), gerr
+		return splitNames(out), gerr
 	}
 	names, gerr := list("A", "HEAD.."+remote)
 	if gerr != nil {
 		return nil, gerr
 	}
-	names = slices.DeleteFunc(names, func(name string) bool { return name == "" || !holdsFile(dir, name) })
-	if len(names) == 0 || action != "merge" {
-		return names, nil
+	names = slices.DeleteFunc(names, func(name string) bool { return replacedBy(dir, name) == "" })
+	if len(names) > 0 && action == "merge" {
+		changed, gerr := list("AM", "HEAD..."+remote)
+		if gerr != nil {
+			return nil, gerr
+		}
+		names = slices.DeleteFunc(names, func(name string) bool { return !slices.Contains(changed, name) })
 	}
-	changed, gerr := list("AM", "HEAD..."+remote)
-	if gerr != nil {
-		return nil, gerr
-	}
-	return slices.DeleteFunc(names, func(name string) bool { return !slices.Contains(changed, name) }), nil
-}
-
-// holdsFile tells whether name is a file in dir itself. Behind a linked folder
-// it is another file, which Git does not touch.
-func holdsFile(dir, name string) bool {
-	st, err := os.Lstat(filepath.Join(dir, name))
-	if err != nil || st.IsDir() {
-		return false
-	}
-	for parent := filepath.Dir(name); parent != "."; parent = filepath.Dir(parent) {
-		if st, err := os.Lstat(filepath.Join(dir, parent)); err != nil || !st.IsDir() {
-			return false
+	var blockers, folders, unsure []string
+	for _, name := range names {
+		path := replacedBy(dir, name)
+		if st, err := os.Lstat(filepath.Join(dir, path)); err == nil && st.IsDir() {
+			folders = append(folders, path)
+		} else if path == name {
+			blockers = append(blockers, name)
+		} else if !slices.Contains(unsure, path) {
+			unsure = append(unsure, path)
 		}
 	}
-	return true
+	if len(folders) > 0 {
+		// Where a submodule arrives, Git leaves the folder as it is.
+		files, gerr := list("A", "HEAD.."+remote, "--ignore-submodules=all")
+		if gerr != nil {
+			return nil, gerr
+		}
+		unsure = append(unsure, slices.DeleteFunc(folders, func(name string) bool { return !slices.Contains(files, name) })...)
+	}
+	if len(unsure) > 0 {
+		// Git keeps what it has of these, so only the rest is in the way.
+		args := []string{"ls-files", "--others", "--directory", "--no-empty-directory", "-z", "--"}
+		for _, path := range unsure {
+			args = append(args, ":(literal)"+path)
+		}
+		out, gerr := runner(ctx, dir, args, "", DefaultGitTimeout)
+		if gerr != nil {
+			return nil, gerr
+		}
+		blockers = append(blockers, splitNames(out)...)
+	}
+	return blockers, nil
+}
+
+func splitNames(out string) []string {
+	return strings.FieldsFunc(out, func(r rune) bool { return r == 0 })
+}
+
+// replacedBy is what Git removes from dir to write the file name: what has
+// that name, or a file or link where name needs a folder.
+func replacedBy(dir, name string) string {
+	path := ""
+	for part := range strings.SplitSeq(name, "/") {
+		path = filepath.Join(path, part)
+		if st, err := os.Lstat(filepath.Join(dir, path)); err != nil {
+			return ""
+		} else if !st.IsDir() {
+			break
+		}
+	}
+	return path
 }
 
 func joinBlocked(message string, names []string) string {
