@@ -57,12 +57,20 @@ func (g checkpointGit) verify(ctx context.Context, base, head string) error {
 	if _, err := g.run(ctx, "", "", "merge-base", "--is-ancestor", base, head); err != nil {
 		return ErrDiverged
 	}
-	reserved, err := g.run(ctx, "", "", "log", "--format=%H", "--full-history", "-m", "-1", base+".."+head, "--", ".files/manifest.json", ".octogee/avatar.svg")
-	if err != nil {
-		return err
-	}
-	if reserved != "" {
-		return ErrDiverged
+	// A merge counts only when it differs from every parent; a file taken from
+	// one of them is judged at the commit that changed it. The second question
+	// catches a merge that brings back a version older than its base.
+	for _, question := range [][]string{
+		{"log", "--format=", "--name-only", "--full-history", "-c", base + ".." + head},
+		{"diff", "--name-only", base, head},
+	} {
+		reserved, err := g.run(ctx, "", "", append(question, "--", ".files/manifest.json", ".octogee/avatar.svg")...)
+		if err != nil {
+			return err
+		}
+		if reserved != "" {
+			return ErrDiverged
+		}
 	}
 	return nil
 }
