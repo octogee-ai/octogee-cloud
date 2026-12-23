@@ -33,9 +33,11 @@ const (
 	githubPublishRequiredMsg = "GitHub project changes must be published through a pull request"
 	joinConflictMsg          = "the project has newer commits that change the same files; run git merge %s, resolve the conflicts, git add only those files, run git commit and save again"
 	mergeByHandMsg           = "the project has newer commits and this checkout has its own; run git merge %s; if it stops at conflicts, resolve them, git add only those files and run git commit; then save again"
-	joinBlockedMsg           = "newer commits bring files that exist here without being saved; move them away and save again"
-	joinFailedMsg            = "newer commits could not be added to this checkout; save again"
+	joinBlockedMsg           = "joining newer commits would replace files here that are not in Git; move them out of this checkout, save, and move back what you still need"
+	joinFailedMsg            = "newer commits could not be joined with this checkout; save again, and if that does not help run git merge %s and save again"
+	runtimeMarkerMsg         = "newer commits change runtime files of this workspace, which a save cannot join"
 	openMergeMsg             = "a merge or rebase is open in this checkout; finish a merge with git commit or cancel it with git merge --abort, finish or abort a rebase, then save again"
+	leftoverRebaseMsg        = "an old rebase was left open in this checkout; run git rebase --quit, which keeps your files and commits, then save again"
 	unresolvedFilesMsg       = "files in this checkout have unresolved conflicts; resolve them and git add them, then save again"
 )
 
@@ -1099,10 +1101,17 @@ func describeGitError(err *GitError) string {
 // hold conflict markers. Whoever opened a merge finishes it; a save never does.
 func refuseUnsettledCheckout(ctx context.Context, runner GitRunner, dir string) *GitError {
 	if gitDir, ok := gitMetadataDir(dir); ok {
-		for _, name := range []string{"MERGE_HEAD", "rebase-merge", "rebase-apply"} {
-			if _, err := os.Lstat(filepath.Join(gitDir, name)); err == nil {
-				return &GitError{Code: ErrUnfinishedMerge, Cwd: dir, Message: openMergeMsg}
+		for _, name := range []string{"MERGE_HEAD", "rebase-merge", "rebase-apply/rebasing"} {
+			if _, err := os.Lstat(filepath.Join(gitDir, name)); err != nil {
+				continue
 			}
+			message := openMergeMsg
+			// A running rebase has no branch checked out. Aborting an old one
+			// would throw away what was done since.
+			if head, _ := readGitMetadataText(dir, "HEAD"); name != "MERGE_HEAD" && strings.HasPrefix(head, "ref:") {
+				message = leftoverRebaseMsg
+			}
+			return &GitError{Code: ErrUnfinishedMerge, Cwd: dir, Message: message}
 		}
 	}
 	unmerged, gerr := runner(ctx, dir, []string{"ls-files", "--unmerged", "-z"}, "", DefaultGitTimeout)
@@ -1115,23 +1124,38 @@ func refuseUnsettledCheckout(ctx context.Context, runner GitRunner, dir string) 
 	return nil
 }
 
-// filesInTheWay names files on disk that HEAD does not have and remote would
-// write. Git refuses to replace them, except ignored ones in a rebase.
-func filesInTheWay(ctx context.Context, runner GitRunner, dir, remote string) ([]string, *GitError) {
-	added, gerr := runner(ctx, dir, []string{"diff-tree", "-r", "--name-only", "--no-renames", "--diff-filter=A", "-z", "HEAD", remote}, "", DefaultGitTimeout)
+// filesInTheWay names files on disk that HEAD does not have and that a join
+// adds, as listed by revs. Git would replace the ignored ones without a word.
+func filesInTheWay(ctx context.Context, runner GitRunner, dir, revs string) ([]string, *GitError) {
+	added, gerr := runner(ctx, dir, []string{"diff", "--name-only", "--no-ext-diff", "--no-renames", "--diff-filter=A", "-z", endOfOptions, revs}, "", DefaultGitCommitTimeout)
+	if gerr != nil && gerr.Code == ErrOutputTooLarge {
+		return nil, nil // Too many files to name must not stop every save.
+	}
 	if gerr != nil {
 		return nil, gerr
 	}
 	var names []string
 	for _, name := range strings.Split(strings.TrimSuffix(added, "\x00"), "\x00") {
-		if name == "" {
-			continue
-		}
-		if st, err := os.Lstat(filepath.Join(dir, name)); err == nil && !st.IsDir() {
+		if name != "" && holdsFile(dir, name) {
 			names = append(names, name)
 		}
 	}
 	return names, nil
+}
+
+// holdsFile tells whether name is a file in dir itself. Behind a linked folder
+// it is another file, which Git does not touch.
+func holdsFile(dir, name string) bool {
+	st, err := os.Lstat(filepath.Join(dir, name))
+	if err != nil || st.IsDir() {
+		return false
+	}
+	for parent := filepath.Dir(name); parent != "."; parent = filepath.Dir(parent) {
+		if st, err := os.Lstat(filepath.Join(dir, parent)); err != nil || !st.IsDir() {
+			return false
+		}
+	}
+	return true
 }
 
 func joinBlocked(names []string) string {
@@ -1154,7 +1178,7 @@ func joinPushedCommits(ctx context.Context, runner GitRunner, dir, branch string
 	if _, gerr := runner(ctx, dir, []string{"merge-base", "--is-ancestor", remote, "HEAD"}, "", DefaultGitTimeout); gerr == nil {
 		return "" // A rebase would only take a merge made by hand apart again.
 	}
-	action := "rebase"
+	action, added := "rebase", "HEAD.."+remote
 	if kind == "workspace" {
 		// Never replay remote marker changes onto live runtime state. If
 		// only our side retired markers, rebase would first check out the
@@ -1163,27 +1187,31 @@ func joinPushedCommits(ctx context.Context, runner GitRunner, dir, branch string
 			return runner(ctx, dir, []string{"log", "-1", "--full-history", "--format=%H", revs, "--", workspaceMounted, workspaceMigratingIn}, "", DefaultGitTimeout)
 		}
 		if touched, err := changes(remote + "...HEAD"); err != nil {
-			return joinFailedMsg
+			return describeGitError(err)
 		} else if touched != "" {
-			if incoming, e := changes("HEAD.." + remote); e != nil || incoming != "" {
-				return joinFailedMsg
+			if incoming, e := changes("HEAD.." + remote); e != nil {
+				return describeGitError(e)
+			} else if incoming != "" {
+				return runtimeMarkerMsg
 			}
-			action = "merge"
+			// A merge adds only what is new on the remote.
+			action, added = "merge", "HEAD..."+remote
 		}
+	}
+	if names, gerr := filesInTheWay(ctx, runner, dir, added); gerr != nil {
+		return describeGitError(gerr)
+	} else if len(names) > 0 {
+		return joinBlocked(names)
 	}
 	args := []string{"-c", "user.name=" + author.Name, "-c", "user.email=" + author.Email, action}
 	if action == "merge" {
 		args = append(args, "--no-edit", "--no-overwrite-ignore", "--no-verify")
-	} else if names, gerr := filesInTheWay(ctx, runner, dir, remote); gerr != nil {
-		return describeGitError(gerr)
-	} else if len(names) > 0 {
-		return joinBlocked(names)
 	}
 	_, gerr = runner(ctx, dir, append(args, endOfOptions, remote), "", DefaultGitCommitTimeout)
 	if gerr == nil {
 		return ""
 	}
-	reason := joinFailedMsg
+	reason := fmt.Sprintf(joinFailedMsg, "origin/"+branch)
 	if unmerged, e := runner(ctx, dir, []string{"ls-files", "--unmerged", "-z"}, "", DefaultGitTimeout); e == nil && unmerged != "" {
 		reason = fmt.Sprintf(joinConflictMsg, "origin/"+branch)
 	} else if gerr.Code != ErrGitFailed {
@@ -1305,7 +1333,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 		if _, berr := runner(ctx, dir, []string{"merge-base", "--is-ancestor", "HEAD", remoteRef}, "", DefaultGitTimeout); berr == nil {
 			if _, merr := runner(ctx, dir, []string{"merge", "--ff-only", "--no-overwrite-ignore", remoteRef}, "", DefaultGitCommitTimeout); merr != nil {
 				reason := describeGitError(merr)
-				if names, e := filesInTheWay(ctx, runner, dir, remoteRef); e == nil && len(names) > 0 {
+				if names, e := filesInTheWay(ctx, runner, dir, "HEAD.."+remoteRef); e == nil && len(names) > 0 {
 					reason = joinBlocked(names)
 				}
 				return CommitAndPushResult{

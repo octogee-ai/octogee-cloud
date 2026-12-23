@@ -294,6 +294,146 @@ func TestSaveKeepsLocalFilesThatNewerCommitsBring(t *testing.T) {
 	}
 }
 
+// Only a local file that a join would replace is in its way.
+func TestSaveJoinsPastFilesThatAreNotInTheWay(t *testing.T) {
+	t.Run("a folder became a link", func(t *testing.T) {
+		c := newSharedCheckout(t, "repository", "silje")
+		c.edit("docs/a.md", "a")
+		c.git(c.checkout, "add", "docs")
+		c.git(c.checkout, "commit", "-qm", "docs")
+		c.saved()
+		c.arrive("other.txt", "theirs")
+		if err := errors.Join(os.Mkdir(filepath.Join(c.checkout, "site"), 0o700), os.Rename(filepath.Join(c.checkout, "docs"), filepath.Join(c.checkout, "site", "docs")), os.Symlink("site/docs", filepath.Join(c.checkout, "docs"))); err != nil {
+			t.Fatal(err)
+		}
+		c.saved()
+		if got := c.published("site/docs/a.md") + "|" + c.published("docs") + "|" + c.published("other.txt") + "|" + c.read("site/docs/a.md"); got != "a|site/docs|theirs|a" {
+			t.Fatalf("the project is incomplete: %q", got)
+		}
+	})
+	t.Run("too many files arrive to list", func(t *testing.T) {
+		c := newSharedCheckout(t, "repository", "sanna")
+		c.arrive("other.txt", "theirs")
+		listed := false
+		res, gerr := c.saveWith(t.Context(), func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
+			if slices.Contains(args, "--diff-filter=A") {
+				listed = true
+				return "", &GitError{Code: ErrOutputTooLarge}
+			}
+			return DefaultGitRunner(ctx, cwd, args, stdin, timeout)
+		})
+		if gerr != nil || !listed || !res.Pushed || c.read("other.txt") != "theirs" {
+			t.Fatalf("save: listed %v, %+v %+v", listed, res, gerr)
+		}
+	})
+}
+
+// Joining works from the remote's files, so an unsaved local copy of one of
+// them would be replaced even if no newer commit touches it.
+func TestSaveKeepsAFileThatWasTakenOutOfGit(t *testing.T) {
+	c := newSharedCheckout(t, "repository", "sofie")
+	c.edit(".env", "local")
+	c.git(c.checkout, "add", "-f", ".env")
+	c.git(c.checkout, "commit", "-qm", "env")
+	c.saved()
+	c.arrive("other.txt", "theirs")
+	c.git(c.checkout, "rm", "-q", "--cached", ".env")
+	c.edit(".gitignore", ".env")
+	c.notPushed(nil, joinBlockedMsg+": .env")
+	aside := filepath.Join(c.root, "aside")
+	if err := os.Rename(filepath.Join(c.checkout, ".env"), aside); err != nil {
+		t.Fatal(err)
+	}
+	c.saved()
+	if err := os.Rename(aside, filepath.Join(c.checkout, ".env")); err != nil {
+		t.Fatal(err)
+	}
+	c.saved()
+	if got := c.read(".env") + "|" + c.published(".env") + "|" + c.published("other.txt"); got != "local|missing|theirs" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// A rebase replays every commit, so it can fail each time although the two
+// sides fit together.
+func TestSaveSaysHowToJoinWhatARebaseCannot(t *testing.T) {
+	c := newSharedCheckout(t, "repository", "sigrid")
+	c.edit("data.db", "local")
+	c.git(c.checkout, "add", "data.db")
+	c.git(c.checkout, "commit", "-qm", "add")
+	c.git(c.checkout, "rm", "-q", "--cached", "data.db")
+	c.edit(".gitignore", "data.db")
+	c.git(c.checkout, "add", ".gitignore")
+	c.git(c.checkout, "commit", "-qm", "take out")
+	c.arrive("other.txt", "theirs")
+	c.notPushed(nil, fmt.Sprintf(joinFailedMsg, "origin/main"))
+	c.git(c.checkout, "merge", "-q", "--no-edit", "refs/remotes/origin/main")
+	c.saved()
+	if got := c.read("data.db") + "|" + c.published("data.db") + "|" + c.published("other.txt"); got != "local|missing|theirs" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestSaveAfterAnAbandonedPatchOrRebase(t *testing.T) {
+	t.Run("patch", func(t *testing.T) {
+		c := newSharedCheckout(t, "repository", "solveig")
+		c.saved()
+		patch := filepath.Join(c.root, "p.patch")
+		c.write(patch, "From 0 Mon Sep 17 00:00:00 2001\nFrom: o <o@example.invalid>\nDate: Thu, 1 Jan 2026 00:00:00 +0000\nSubject: p\n\n---\ndiff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-something else\n+patched\n")
+		if out, err := exec.Command("git", "-C", c.checkout, "am", patch).CombinedOutput(); err == nil {
+			t.Fatalf("the fixture must leave the patch open: %s", out)
+		}
+		c.edit("README.md", "patched by hand")
+		c.saved()
+		if got := c.published("README.md"); got != "patched by hand" {
+			t.Fatalf("README.md: %q", got)
+		}
+	})
+	t.Run("rebase", func(t *testing.T) {
+		c := newSharedCheckout(t, "repository", "sunniva")
+		c.arrive("README.md", "theirs")
+		c.notPushed(nil, fmt.Sprintf(joinConflictMsg, "origin/main"))
+		if out, err := exec.Command("git", "-C", c.checkout, "rebase", "refs/remotes/origin/main").CombinedOutput(); err == nil {
+			t.Fatalf("the fixture must leave the rebase open: %s", out)
+		}
+		c.git(c.checkout, "checkout", "-q", "-f", "main")
+		c.edit("draft.md", "draft")
+		if res, gerr := c.saveWith(t.Context(), nil); gerr == nil || gerr.Code != ErrUnfinishedMerge || gerr.Message != leftoverRebaseMsg {
+			t.Fatalf("save: %+v %+v", res, gerr)
+		}
+		c.git(c.checkout, "rebase", "--quit")
+		c.notPushed(nil, fmt.Sprintf(joinConflictMsg, "origin/main"))
+		if got := c.read("draft.md") + "|" + c.git(c.checkout, "show", "HEAD:draft.md"); got != "draft|draft" {
+			t.Fatalf("the work after the rebase was lost: %q", got)
+		}
+	})
+}
+
+// Retired runtime markers switch the join from a rebase to a merge.
+func TestWorkspaceSaveThatMergesKeepsLocalFiles(t *testing.T) {
+	c := newSharedCheckout(t, "workspace", "stine")
+	c.edit(".gitignore", ".env\n"+workspaceMounted)
+	c.edit(workspaceMounted, "live")
+	c.git(c.checkout, "add", "-f", ".gitignore", workspaceMounted)
+	c.git(c.checkout, "commit", "-qm", "old marker")
+	c.git(c.checkout, "push", "-q", c.remote, "main")
+	c.git(c.checkout, "rm", "-q", "--cached", workspaceMounted)
+	c.git(c.checkout, "commit", "-qm", "retire marker")
+	c.arrive(".env", "theirs")
+	c.edit(".env", "local")
+	c.notPushed(nil, joinBlockedMsg+": .env")
+	if got := c.read(".env") + "|" + c.read(workspaceMounted); got != "local|live" {
+		t.Fatalf("local files were replaced: %q", got)
+	}
+	if err := os.Remove(filepath.Join(c.checkout, ".env")); err != nil {
+		t.Fatal(err)
+	}
+	c.saved()
+	if got := c.read(".env") + "|" + c.read(workspaceMounted) + "|" + c.published(workspaceMounted); got != "theirs|live|missing" {
+		t.Fatalf("got %q", got)
+	}
+}
+
 // A sync can move the private branch while the checkout has its own commits.
 func TestSaveLeavesTheMergeOfAPrivateBranchToItsCheckout(t *testing.T) {
 	c := newSharedCheckout(t, "project-checkpoint", "ines")
@@ -329,7 +469,7 @@ func TestSaveReportsTheRealFailure(t *testing.T) {
 		failure                    *GitError
 	}{
 		{"vera", "from-laptop.md", "rebase", "git timed out", &GitError{Code: ErrTimeout}},
-		{"ruth", "from-laptop.md", "rebase", joinFailedMsg, refused},
+		{"ruth", "from-laptop.md", "rebase", fmt.Sprintf(joinFailedMsg, "origin/main"), refused},
 		{"timo", "README.md", "push", "git failed (status 128)", refused},
 	} {
 		t.Run(tc.fails+" "+string(tc.failure.Code), func(t *testing.T) {
