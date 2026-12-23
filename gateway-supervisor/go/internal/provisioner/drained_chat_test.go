@@ -280,6 +280,9 @@ func TestDrainedUsersChatComesBack(t *testing.T) {
 		s.restartOpenClaw()
 		s.check()
 		s.wantOn(chatAccounts...)
+		if slices.Contains(s.rpc.recorded(), "status") {
+			t.Fatal("polled the gateway after the drain ended")
+		}
 	})
 	for _, tc := range []struct {
 		name string

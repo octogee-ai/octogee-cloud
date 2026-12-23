@@ -207,7 +207,7 @@ func (m *MigrationHTTPState) drainUserChat(ctx context.Context, slug, migration 
 		return errors.Join(errUnconfirmed, err)
 	}
 	defer h.unlock()
-	if m.Lifecycle.GatewayClass == "shared" {
+	if m.Lifecycle != nil && m.Lifecycle.GatewayClass == "shared" {
 		h.drain(migration)
 	}
 	return m.setUserChannels(ctx, slug, false, nil)
