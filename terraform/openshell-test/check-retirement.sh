@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Terraform expect_failures cannot match a lifecycle prevent_destroy error.
+# Replay the retired mock state and require that exact plan failure.
+set -euo pipefail
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cp ./*.tf .terraform.lock.hcl "$work/"
+cp -R fixtures "$work/"
+sed '/^run "retain_additional_after_source_removal"/,$d' upgrade.tftest.hcl > "$work/revert.tftest.hcl"
+sed -n '/^run "rollback_boot"/,/^}/p' upgrade.tftest.hcl |
+  sed 's/"rollback_boot"/"reactivate"/; s/command = apply/command = plan/' >> "$work/revert.tftest.hcl"
+export TF_DATA_DIR="${TF_DATA_DIR:-$PWD/.terraform}"
+if terraform -chdir="$work" test -no-color > "$work/log" 2>&1; then
+  echo "Reactivation unexpectedly succeeded" >&2
+  exit 1
+fi
+if ! grep -Fq 'terraform_data.retirement["alpha"]' "$work/log" ||
+   ! grep -Fq 'Instance cannot be destroyed' "$work/log" ||
+   ! grep -Fq 'run "reactivate"... fail' "$work/log" ||
+   [[ $(grep -c '^Error:' "$work/log") != 1 ]]; then
+  cat "$work/log" >&2
+  exit 1
+fi

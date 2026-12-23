@@ -9,8 +9,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -745,5 +747,54 @@ func TestEachDeliveryChecksServerExpiry(t *testing.T) {
 	expired.Store(true)
 	if s.send(t.Context(), nil) == nil || calls.Load() != 1 {
 		t.Fatal("reused expired TLS session")
+	}
+}
+
+func TestCheckpointOnExhaustedVolume(t *testing.T) {
+	for _, cause := range []error{syscall.ENOSPC, syscall.EDQUOT} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			var deliveries atomic.Int32
+			sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { deliveries.Add(1); w.WriteHeader(204) })
+			dir := privateDir(t)
+			open := func() *Journal {
+				j, err := Open(dir, "node", "boot")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return j
+			}
+			j := open()
+			if err := j.Append([]usage.Event{observation(1)}); err != nil {
+				t.Fatal(err)
+			}
+			exhausted := false
+			j.persist = func(name string, body []byte) error {
+				if _, err := j.root.Lstat(reserve); err == nil {
+					exhausted = true
+					if err := j.root.WriteFile(staging, []byte("partial"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					return &os.PathError{Op: "sync", Path: staging, Err: cause}
+				}
+				return j.writeAtomic(name, body)
+			}
+			if n, err := j.Flush(t.Context(), sender); err != nil || n != 1 || !exhausted {
+				t.Fatal("drain", n, err, exhausted)
+			}
+			if err := j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			j = open()
+			defer j.Close()
+			if n, err := j.Flush(t.Context(), sender); err != nil || n != 0 || deliveries.Load() != 1 {
+				t.Fatal("duplicate", n, err)
+			}
+			if err := j.Append([]usage.Event{observation(2)}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := j.root.Lstat(reserve); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

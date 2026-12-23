@@ -35,12 +35,20 @@ remove_owned() {
 cleanup() {
   local status=$?
   trap '' TERM INT HUP
-  remove_owned container "$container_id" || status=1
-  remove_owned network "$network_id" || status=1
-  if [[ -e "$work/db/postmaster.pid" ]]; then
-    pg_ctl -D "$work/db" -m fast -w stop >/dev/null || exit 1
+  local alive=false
+  if ! remove_owned container "$container_id"; then
+    if (( status == 0 )); then status=1; fi
   fi
-  rm -rf -- "$work" || status=1
+  if ! remove_owned network "$network_id"; then
+    if (( status == 0 )); then status=1; fi
+  fi
+  if [[ -e "$work/db/postmaster.pid" ]] && ! pg_ctl -D "$work/db" -m fast -t 2 -w stop >/dev/null; then
+    if (( status == 0 )); then status=1; fi
+    if pg_ctl -D "$work/db" status >/dev/null; then alive=true; fi
+  fi
+  if [[ $alive == false ]] && ! rm -rf -- "$work"; then
+    if (( status == 0 )); then status=1; fi
+  fi
   exit "$status"
 }
 trap cleanup EXIT
@@ -48,6 +56,7 @@ trap 'exit 143' TERM
 trap 'exit 130' INT
 trap 'exit 129' HUP
 mkdir -p "$work"/{socket,pool/{config,clients,server,database}}
+chmod 0711 "$work/socket"
 unset PGSERVICE PGSERVICEFILE PGHOSTADDR PGOPTIONS PGDATABASE PGUSER PGPASSFILE PGPASSWORD
 initdb -D "$work/db" -A trust --no-locale -E UTF8 >/dev/null
 (

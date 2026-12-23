@@ -313,6 +313,14 @@ func TestPodCertificateReadiness(t *testing.T) {
 		if err := validateRouteFiles(dir, pair, now); err != nil {
 			t.Fatal("expired but structurally valid route", err)
 		}
+		future := *root
+		future.NotBefore = now.Add(time.Hour)
+		future.SerialNumber = big.NewInt(25)
+		staged := issue(&future, &future, key, key)
+		current := issue(&x509.Certificate{SerialNumber: big.NewInt(24), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}, root, key, key)
+		if err := validateRouteFiles(dir, tls.Certificate{Certificate: [][]byte{current.Raw, staged.Raw}}, now); err != nil {
+			t.Fatal("staged issuer prevented current route", err)
+		}
 		other := *root
 		other.RawSubject = nil
 		other.Subject.CommonName = "other"

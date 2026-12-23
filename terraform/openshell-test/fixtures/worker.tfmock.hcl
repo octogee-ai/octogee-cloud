@@ -38,6 +38,7 @@ mock_resource "google_compute_instance" {
 }
 mock_data "google_compute_disk" {
   defaults = {
+    users           = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"]
     disk_id         = "654321"
     source_image_id = "1234567890123456789"
     labels          = { role = "openshell-worker", environment = "test", openshell = "0-1-12", mode = "workspace-only" }

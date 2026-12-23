@@ -34,6 +34,14 @@ run "disabled_remains_inert" {
 run "private_worker" {
   command = plan
   assert {
+    condition = (one(google_project_iam_custom_role.instance_reader[0].permissions) == "compute.instances.get" &&
+      one(google_project_iam_custom_role.disk_reader[0].permissions) == "compute.disks.get" &&
+      google_compute_disk_iam_member.identity["alpha"].name == "openshell-test-alpha-state" &&
+      google_compute_instance_iam_member.identity["alpha"].instance_name == "openshell-test-alpha" &&
+    google_compute_instance_iam_member.identity["alpha"].member == google_compute_disk_iam_member.identity["alpha"].member)
+    error_message = "Scope identity checks to each worker's own instance and state disk."
+  }
+  assert {
     condition     = local.worker_routes["alpha"].realm == "test-alpha" && local.worker_routes["alpha"].address == "10.128.0.44"
     error_message = "Must publish the reserved private route."
   }

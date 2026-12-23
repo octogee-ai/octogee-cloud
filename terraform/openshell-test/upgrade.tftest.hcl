@@ -264,3 +264,43 @@ run "reject_replaced_retained_additional" {
   }
   expect_failures = [data.google_compute_disk.retained_additional["alpha/v2"]]
 }
+
+run "recover_interrupted_replacement" {
+  command   = apply
+  state_key = "recover"
+  variables {
+    workers = {
+      alpha = merge(var.workers.alpha, {
+        recover_missing       = true
+        retained_boot_disk_id = "654321"
+        boot_generation       = "v2"
+        additional_boots      = { v2 = merge(var.candidate, { retained_boot_disk_id = "9888" }) }
+      })
+    }
+  }
+  override_data {
+    target = data.google_compute_disk.initialized["alpha"]
+    values = { disk_id = "654321", users = [] }
+  }
+  override_data {
+    target = data.google_compute_disk.retained_boot["alpha"]
+    values = { disk_id = "654321", users = [], source_image_id = "1234567890123456789", labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
+  }
+  override_data {
+    target = data.google_compute_disk.retained_additional["alpha/v2"]
+    values = { disk_id = "9888", users = [], source_image_id = "2234567890123456789", labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
+  }
+  assert {
+    condition     = length(data.google_compute_instance.stopping) == 0 && google_compute_instance.worker["alpha"].deletion_protection && google_compute_instance.worker["alpha"].boot_disk[0].source == "replacement" && length(output.helm_values.workers) == 0
+    error_message = "Recreate only the missing VM from detached pinned storage, without routing."
+  }
+}
+
+run "reject_recovery_of_attached_worker" {
+  command   = plan
+  state_key = "busy"
+  variables {
+    workers = { alpha = merge(var.workers.alpha, { recover_missing = true, retained_boot_disk_id = "654321" }) }
+  }
+  expect_failures = [data.google_compute_disk.initialized["alpha"], data.google_compute_disk.retained_boot["alpha"]]
+}

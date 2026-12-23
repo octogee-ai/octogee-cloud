@@ -44,6 +44,7 @@ jobs:
           terraform init -input=false -backend=false -lockfile=readonly
           terraform validate
           terraform test
+          bash check-retirement.sh
       - name: Exercise disabled and enabled chart
         run: |
           helm lint --strict charts/openshell-pool
@@ -63,30 +64,5 @@ jobs:
           sh core/go/cmd/openshell-pool/smoke-image.sh pool:fixture
           export PATH="/usr/lib/postgresql/16/bin:$PATH"
           # Exercise independent fixture networks on the same daemon.
-          exec python3 -I - <<'PY'
-          import os, signal, subprocess, time
-
-          stopped = False
-          def stop(*_):
-              global stopped
-              stopped = True
-
-          for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-              signal.signal(sig, stop)
-          jobs = []
-          try:
-              cmd = ["bash", "charts/openshell-pool/checks/startup.sh",
-                     "pool:fixture", os.environ["RUNNER_TEMP"] + "/pool.json"]
-              for extra in (dict(PGHOSTADDR="192.0.2.1", PGSERVICE="nonexistent"), {}):
-                  if not stopped:
-                      jobs.append(subprocess.Popen(cmd, env=os.environ | extra, start_new_session=True))
-              while not stopped and any(job.poll() is None for job in jobs):
-                  time.sleep(0.1)
-          finally:
-              for job in jobs:
-                  if job.poll() is None:
-                      job.terminate()
-              for job in jobs:
-                  job.wait()
-          raise SystemExit(int(stopped or any(job.returncode for job in jobs)))
-          PY
+          python3 -I charts/openshell-pool/checks/test_fixtures.py
+          exec python3 -I charts/openshell-pool/checks/fixtures.py

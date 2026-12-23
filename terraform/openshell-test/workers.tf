@@ -7,6 +7,7 @@ variable "workers" {
   type = map(object({
     provision       = optional(bool, false)
     state_disk_id   = optional(string)
+    recover_missing = optional(bool, false)
     maintenance     = optional(bool, false)
     retired         = optional(bool, false)
     boot_generation = optional(string)
@@ -40,6 +41,8 @@ variable "workers" {
         (w.provision ? can(regex("^[1-9][0-9]{0,19}$", w.state_disk_id)) : w.state_disk_id == null) &&
         (!(w.maintenance || w.retired) || (w.provision && w.promotion == null)) &&
         !(w.maintenance && w.retired) &&
+        (!w.recover_missing || (w.provision && !w.retired && !w.maintenance && w.promotion == null &&
+        w.retained_boot_disk_id != null && alltrue([for b in w.additional_boots : b.retained_boot_disk_id != null]))) &&
         (w.boot_generation == null ? true : w.provision && contains(keys(w.additional_boots), w.boot_generation)) &&
         alltrue([for generation, b in w.additional_boots :
           can(regex("^[a-z][a-z0-9]{0,11}$", generation)) &&
@@ -126,7 +129,7 @@ data "google_compute_instance" "promoted" {
 # only after the separate maintenance stop. Check the outgoing VM again
 # when clearing maintenance to switch generations, including rollback.
 data "google_compute_instance" "stopping" {
-  for_each = { for id, w in local.active_workers : id => w if w.maintenance || w.retired || length(w.additional_boots) > 0 }
+  for_each = { for id, w in local.active_workers : id => w if !w.recover_missing && (w.maintenance || w.retired || length(w.additional_boots) > 0) }
   project  = local.project_id
   name     = "openshell-test-${each.key}"
   zone     = each.value.zone
@@ -144,6 +147,14 @@ data "google_compute_instance" "stopping" {
       error_message = "Stop the existing worker without replacing disks. Confirm termination before retiring it."
     }
   }
+}
+
+# Retirement is monotonic. Reverting to an older tfvars file would destroy
+# the marker and must fail before IAM, firewall or power state can change.
+resource "terraform_data" "retirement" {
+  for_each = { for id, w in local.active_workers : id => w if w.retired }
+  input    = each.key
+  lifecycle { prevent_destroy = true }
 }
 
 data "google_compute_subnetwork" "worker" {
@@ -182,10 +193,11 @@ data "google_compute_disk" "retained_boot" {
   name     = "openshell-test-${each.key}-boot"
   lifecycle {
     postcondition {
-      condition = (tostring(self.disk_id) == each.value.retained_boot_disk_id &&
+      condition = ((!each.value.recover_missing || length(self.users) == 0) &&
+        tostring(self.disk_id) == each.value.retained_boot_disk_id &&
         tostring(self.source_image_id) == each.value.image_id &&
       alltrue([for k, v in local.worker_labels : try(self.labels[k], null) == v]))
-      error_message = "Retained TEST boot disk identity, source image or workspace labels changed."
+      error_message = "Check retained boot ID, source and labels. Recovery also requires every boot disk to be detached."
     }
   }
 }
@@ -328,8 +340,8 @@ data "google_compute_disk" "initialized" {
   name     = "openshell-test-${each.key}-state"
   lifecycle {
     postcondition {
-      condition     = tostring(self.disk_id) == each.value.state_disk_id
-      error_message = "The offline-initialized state disk was replaced."
+      condition     = tostring(self.disk_id) == each.value.state_disk_id && (!each.value.recover_missing || length(self.users) == 0)
+      error_message = "Recovery requires an unattached, offline-verified state disk with the recorded ID."
     }
   }
 }
@@ -354,10 +366,11 @@ data "google_compute_disk" "retained_additional" {
   name     = "os-generation-${each.value.worker}-${each.value.generation}"
   lifecycle {
     postcondition {
-      condition = (tostring(self.disk_id) == each.value.retained_boot_disk_id &&
+      condition = ((!local.active_workers[each.value.worker].recover_missing || length(self.users) == 0) &&
+        tostring(self.disk_id) == each.value.retained_boot_disk_id &&
         tostring(self.source_image_id) == each.value.image_id &&
       alltrue([for k, v in local.worker_labels : try(self.labels[k], null) == v]))
-      error_message = "Retained TEST boot disk identity, source image or workspace labels changed."
+      error_message = "Check retained generation ID, source and labels. Recovery also requires every boot disk to be detached."
     }
   }
 }
@@ -404,6 +417,28 @@ resource "google_compute_disk_iam_member" "identity" {
   member   = "serviceAccount:${google_service_account.worker[each.key].email}"
 }
 
+# The disk's users field identifies the VM, not its device slot. Permit
+# only this VM's service account to check its own attachment inventory.
+resource "google_project_iam_custom_role" "instance_reader" {
+  count       = length(local.active_workers) > 0 ? 1 : 0
+  project     = local.project_id
+  role_id     = "openshellTestInstanceReader"
+  title       = "OpenShell TEST device mapping"
+  permissions = ["compute.instances.get"]
+}
+
+resource "google_compute_instance_iam_member" "identity" {
+  for_each      = local.live_workers
+  project       = local.project_id
+  zone          = each.value.zone
+  instance_name = google_compute_instance.worker[each.key].name
+  role          = google_project_iam_custom_role.instance_reader[0].name
+  member        = "serviceAccount:${google_service_account.worker[each.key].email}"
+  lifecycle {
+    replace_triggered_by = [google_compute_instance.worker[each.key].instance_id]
+  }
+}
+
 # Refresh after attachment even when a saved plan observed the original disk.
 data "google_compute_disk" "attached" {
   for_each   = local.active_workers
@@ -413,7 +448,8 @@ data "google_compute_disk" "attached" {
   depends_on = [google_compute_instance.worker]
   lifecycle {
     postcondition {
-      condition     = tostring(self.disk_id) == each.value.state_disk_id
+      condition = try(tostring(self.disk_id) == each.value.state_disk_id && length(self.users) == 1 &&
+      endswith(one(self.users), "/projects/${local.project_id}/zones/${each.value.zone}/instances/openshell-test-${each.key}"), false)
       error_message = "Attached TEST disk was replaced after planning."
     }
   }

@@ -33,7 +33,7 @@ override_resource {
 }
 override_data {
   target = data.google_compute_disk.attached["beta"]
-  values = { disk_id = "654323" }
+  values = { disk_id = "654323", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-beta"] }
 }
 
 override_data {
@@ -205,6 +205,26 @@ run "reject_replaced_disk_after_attachment" {
   override_data {
     target = data.google_compute_disk.attached["alpha"]
     values = { disk_id = "99999" }
+  }
+  expect_failures = [data.google_compute_disk.attached["alpha"]]
+}
+
+run "reject_missing_attachment" {
+  command   = apply
+  state_key = "missing"
+  override_data {
+    target = data.google_compute_disk.attached["alpha"]
+    values = { disk_id = "654321", users = [] }
+  }
+  expect_failures = [data.google_compute_disk.attached["alpha"]]
+}
+
+run "reject_incorrect_attachment" {
+  command   = apply
+  state_key = "incorrect"
+  override_data {
+    target = data.google_compute_disk.attached["alpha"]
+    values = { disk_id = "654321", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-beta"] }
   }
   expect_failures = [data.google_compute_disk.attached["alpha"]]
 }

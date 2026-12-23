@@ -5,6 +5,7 @@ package openshellproducer
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -21,10 +22,12 @@ import (
 )
 
 const (
-	maxBody    = 512 << 10
-	maxBatches = 128
-	checkpoint = "ack"
-	staging    = ".openshell-meter.new"
+	maxBody     = 512 << 10
+	maxBatches  = 128
+	checkpoint  = "ack"
+	reserve     = ".openshell-meter.reserve"
+	reserveSize = 64 << 10
+	staging     = ".openshell-meter.new"
 )
 
 var (
@@ -80,6 +83,7 @@ type Journal struct {
 	ack      acknowledgment
 	pending  []cursor
 	failed   bool
+	persist  func(string, []byte) error
 }
 
 // Open takes an exclusive non-blocking directory lock. Use a private,
@@ -98,6 +102,7 @@ func Open(dir, workerID, bootID string) (*Journal, error) {
 		return nil, errStorage
 	}
 	j := &Journal{root: root, lock: lock, delivery: make(chan struct{}, 1), advanced: make(chan struct{}), ack: acknowledgment{cursor: cursor{Worker: workerID, Boot: bootID}}}
+	j.persist = j.writeAtomic
 	st, err := lock.Stat()
 	if err != nil || st.Mode().Perm() != 0700 || syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil || j.recover() != nil {
 		j.Close()
@@ -120,9 +125,43 @@ func (j *Journal) Close() error {
 // Durability order is file sync, rename and directory sync. A crash can
 // leave a staging file but only a committed filename represents acceptance.
 func (j *Journal) save(name string, body []byte) error {
-	f, err := j.root.OpenFile(staging, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	err := j.persist(name, body)
+	if name == checkpoint && (errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)) {
+		// Only the private scratch files may be reclaimed. The previous
+		// checkpoint and every accepted batch remain intact until sync.
+		if e := j.root.Remove(staging); e != nil && !errors.Is(e, os.ErrNotExist) {
+			return errStorage
+		}
+		if j.root.Remove(reserve) == nil && j.lock.Sync() == nil {
+			err = j.persist(name, body)
+		}
+	}
 	if err != nil {
 		return errStorage
+	}
+	return nil
+}
+
+// One synced block of incompressible data leaves room for the bounded
+// 128-entry checkpoint and directory updates. No reserve is needed to
+// open an old journal or to finish draining after an interrupted retry.
+func (j *Journal) ensureReserve() error {
+	st, err := j.root.Lstat(reserve)
+	if errors.Is(err, os.ErrNotExist) {
+		b := make([]byte, reserveSize)
+		rand.Read(b)
+		return j.save(reserve, b)
+	}
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Size() != reserveSize+sha256.Size {
+		return errStorage
+	}
+	return nil
+}
+
+func (j *Journal) writeAtomic(name string, body []byte) error {
+	f, err := j.root.OpenFile(staging, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
 	}
 	digest := sha256.Sum256(body)
 	_, err = f.Write(digest[:])
@@ -132,10 +171,16 @@ func (j *Journal) save(name string, body []byte) error {
 	if err == nil {
 		err = f.Sync()
 	}
-	if f.Close() != nil || err != nil || j.root.Rename(staging, name) != nil || j.lock.Sync() != nil {
-		return errStorage
+	if e := f.Close(); err == nil {
+		err = e
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	if err = j.root.Rename(staging, name); err != nil {
+		return err
+	}
+	return j.lock.Sync()
 }
 
 func (j *Journal) load(name string) ([]byte, error) {
@@ -151,8 +196,8 @@ func (j *Journal) load(name string) ([]byte, error) {
 }
 
 func (j *Journal) recover() error {
-	names, err := j.lock.Readdirnames(maxBatches + 3)
-	if err != nil && err != io.EOF || len(names) > maxBatches+2 {
+	names, err := j.lock.Readdirnames(maxBatches + 4)
+	if err != nil && err != io.EOF || len(names) > maxBatches+3 {
 		return errStorage
 	}
 	if slices.Contains(names, staging) && j.root.Remove(staging) != nil {
@@ -184,6 +229,12 @@ func (j *Journal) recover() error {
 	j.ack = ack
 	slices.Sort(names)
 	for _, name := range names {
+		if name == reserve {
+			if j.ensureReserve() != nil {
+				return errStorage
+			}
+			continue
+		}
 		if name == checkpoint || name == staging {
 			continue
 		}
@@ -308,6 +359,10 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 	}
 	if len(j.pending) >= maxBatches {
 		return ErrFull
+	}
+	if j.ensureReserve() != nil {
+		j.failed = true
+		return errStorage
 	}
 	if err := j.save(c.file(), raw); err != nil {
 		j.failed = true

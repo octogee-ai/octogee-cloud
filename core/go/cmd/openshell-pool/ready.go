@@ -149,6 +149,11 @@ func validateRouteFiles(dir string, pair tls.Certificate, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	// A staged issuer may not be valid yet. Prefer a working current
+	// path before testing whether an expired route was once trusted.
+	if validatePair(pair, roots, "", x509.ExtKeyUsageClientAuth, now) == nil {
+		return nil
+	}
 	var at time.Time
 	for _, der := range pair.Certificate {
 		cert, err := x509.ParseCertificate(der)
