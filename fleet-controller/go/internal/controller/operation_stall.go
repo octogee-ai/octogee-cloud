@@ -275,7 +275,8 @@ func (d *deploymentReconciler) failedClosings(ctx context.Context) ([]adminapi.S
 
 // heldSharedDrains reports the last failed automatic move of each user still on
 // a draining Shared gateway. The placement pass skips those users, and the
-// gateway cannot retire until an operator moves them.
+// gateway cannot retire until an operator moves them. Every move refuses an
+// inactive account, so its state does not page.
 func (d *deploymentReconciler) heldSharedDrains(ctx context.Context, active []platformstate.OperationRecord) ([]adminapi.StalledOperationSample, error) {
 	roots, err := d.store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{GatewayClass: "shared"})
 	if err != nil {
@@ -323,9 +324,18 @@ func (d *deploymentReconciler) heldSharedDrains(ctx context.Context, active []pl
 					last = &ops[i]
 				}
 			}
-			if last != nil {
-				samples = append(samples, adminapi.StalledOperationSample{OperationID: last.ID, Kind: last.Kind, Reason: "shared-drain-held", State: "parked"})
+			if last == nil {
+				continue
 			}
+			owner, err := d.store.Users.Get(ctx, a.UID)
+			if err != nil {
+				return samples, err
+			}
+			state := "parked"
+			if !adminapi.AccountAllowsInteractiveAccess(owner) {
+				state = "account-inactive"
+			}
+			samples = append(samples, adminapi.StalledOperationSample{OperationID: last.ID, Kind: last.Kind, Reason: "shared-drain-held", State: state})
 		}
 	}
 	return samples, nil

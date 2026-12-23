@@ -126,6 +126,12 @@ func testAutomaticShared(t *testing.T, db *platformstate.Store, retried bool) {
 	if d.armSharedPlan(ctx, initial, pods[0], pods[1], func() error { return context.Canceled }) == nil {
 		t.Fatal("lost pod accepted")
 	}
+	returned := textField(before.Fences.PendingNativeSchedulerRetirement, "returnOperationId")
+	check(db.Journal.PatchOperation(ctx, returned, map[string]any{"status": "failed"}, nil))
+	if err := attempt(); !errors.Is(err, errSharedSelection) {
+		t.Fatalf("claimed without a confirmed receipt: %v", err)
+	}
+	check(db.Journal.PatchOperation(ctx, returned, map[string]any{"status": "succeeded"}, nil))
 	check(attempt())
 	if attempt() == nil {
 		t.Fatal("old operation claim reused")
