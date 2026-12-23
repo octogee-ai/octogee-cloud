@@ -266,6 +266,8 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Binary files could not be stored; no commit was created.", "code": gerr.Code, "paths": gerr.Paths})
 			case workspace.ErrRepoMismatch:
 				writeJSON(w, http.StatusConflict, map[string]any{"error": "The project checkout belongs to another repository; nothing was saved.", "code": gerr.Code})
+			case workspace.ErrUnfinishedMerge:
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "A merge in the checkout could not be undone. Finish or abort it, then save again.", "code": gerr.Code})
 			case workspace.ErrWorkspaceBusy:
 				writeJSON(w, http.StatusConflict, map[string]any{"error": "Workspace is busy; retry shortly.", "code": gerr.Code})
 			default:

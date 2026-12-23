@@ -32,6 +32,8 @@ const (
 	endOfOptions             = "--end-of-options"
 	githubPublishRequiredMsg = "GitHub project changes must be published through a pull request"
 	checkpointConflictMsg    = "the project has newer commits that change the same files; merge the fetched branch, resolve the conflicts and save again"
+	unfinishedMergeNote      = "octogee-unfinished-merge"
+	unfinishedMergeMsg       = "a merge in this checkout could not be undone; finish or abort it, then save again"
 )
 
 var (
@@ -60,6 +62,7 @@ const (
 	ErrBlobDiversion      GitErrorCode = "BLOB_DIVERSION_FAILED"
 	ErrRepoMismatch       GitErrorCode = "REPOSITORY_MISMATCH"
 	ErrInternal           GitErrorCode = "INTERNAL"
+	ErrUnfinishedMerge    GitErrorCode = "UNFINISHED_MERGE"
 )
 
 type GitError struct {
@@ -584,7 +587,7 @@ func GitCheckout(ctx context.Context, runner GitRunner, dir, branch string, crea
 	return gerr
 }
 
-func readGitMetadataText(dir, rel string) (string, bool) {
+func gitMetadataDir(dir string) (string, bool) {
 	gitPath := filepath.Join(dir, ".git")
 	st, err := os.Lstat(gitPath)
 	if err != nil {
@@ -607,6 +610,14 @@ func readGitMetadataText(dir, rel string) (string, bool) {
 			target = filepath.Join(dir, target)
 		}
 		gitDir = target
+	}
+	return gitDir, true
+}
+
+func readGitMetadataText(dir, rel string) (string, bool) {
+	gitDir, ok := gitMetadataDir(dir)
+	if !ok {
+		return "", false
 	}
 	data, err := os.ReadFile(filepath.Join(gitDir, rel))
 	if err != nil {
@@ -766,6 +777,9 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 		return CommitResult{}, &GitError{Code: ErrInternal, Message: "commit message empty or too long"}
 	}
 
+	if gerr := refuseUnfinishedMerge(dir); gerr != nil {
+		return CommitResult{}, gerr
+	}
 	cp := checkpointBranchFromDir(dir)
 	if cp != "" {
 		cur, gerr := runner(ctx, dir, []string{"branch", "--show-current"}, "", DefaultGitTimeout)
@@ -1077,14 +1091,51 @@ func describeGitError(err *GitError) string {
 	}
 }
 
+func mergeInProgress(gitDir string) bool {
+	for _, name := range []string{"MERGE_HEAD", "rebase-merge", "rebase-apply"} {
+		if _, err := os.Lstat(filepath.Join(gitDir, name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // undoIntegration returns the checkout to its own commit after a merge or
 // rebase that failed, and reports whether files were left in conflict. It also
-// runs when the request is over, so no conflict markers stay behind.
-func undoIntegration(ctx context.Context, runner GitRunner, dir, action string) bool {
+// runs when the request is over, so no conflict markers stay behind. When the
+// merge cannot be undone it leaves a note, and commits are refused until the
+// merge is finished or undone, because a commit would stage its markers.
+func undoIntegration(ctx context.Context, runner GitRunner, dir, action string) (bool, *GitError) {
 	ctx = context.WithoutCancel(ctx)
 	unmerged, gerr := runner(ctx, dir, []string{"ls-files", "--unmerged", "-z"}, "", DefaultGitTimeout)
-	_, _ = runner(ctx, dir, []string{action, "--abort"}, "", DefaultGitTimeout)
-	return gerr == nil && unmerged != ""
+	conflicted := gerr == nil && unmerged != ""
+	gitDir, found := gitMetadataDir(dir)
+	for attempt := range 3 {
+		if attempt > 0 {
+			time.Sleep(time.Second)
+		}
+		_, _ = runner(ctx, dir, []string{action, "--abort"}, "", DefaultGitCommitTimeout)
+		if !found || !mergeInProgress(gitDir) {
+			return conflicted, nil
+		}
+	}
+	unfinished := &GitError{Code: ErrUnfinishedMerge, Cwd: dir, Message: unfinishedMergeMsg}
+	if err := os.WriteFile(filepath.Join(gitDir, unfinishedMergeNote), []byte(action+"\n"), 0o600); err != nil {
+		unfinished.Message += ": " + err.Error()
+	}
+	return conflicted, unfinished
+}
+
+func refuseUnfinishedMerge(dir string) *GitError {
+	if _, noted := readGitMetadataText(dir, unfinishedMergeNote); !noted {
+		return nil
+	}
+	gitDir, _ := gitMetadataDir(dir)
+	if mergeInProgress(gitDir) {
+		return &GitError{Code: ErrUnfinishedMerge, Cwd: dir, Message: unfinishedMergeMsg}
+	}
+	_ = os.Remove(filepath.Join(gitDir, unfinishedMergeNote))
+	return nil
 }
 
 func rejectedAsBehind(err *GitError) bool {
@@ -1206,7 +1257,11 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 			merge := []string{"-c", "user.name=" + opts.Author.Name, "-c", "user.email=" + opts.Author.Email, "merge", "--no-edit", "--no-overwrite-ignore", "--no-verify", endOfOptions, remoteRef}
 			if _, merr := runner(ctx, dir, merge, "", DefaultGitCommitTimeout); merr != nil {
 				reason := describeGitError(merr)
-				if undoIntegration(ctx, runner, dir, "merge") {
+				conflicted, unfinished := undoIntegration(ctx, runner, dir, "merge")
+				if unfinished != nil {
+					return CommitAndPushResult{}, unfinished
+				}
+				if conflicted {
 					reason = checkpointConflictMsg
 				}
 				return CommitAndPushResult{
@@ -1243,7 +1298,9 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 				args = append(args, "--no-edit", "--no-overwrite-ignore", "--no-verify")
 			}
 			if _, rerr := runner(ctx, dir, append(args, endOfOptions, remote), "", DefaultGitCommitTimeout); rerr != nil {
-				conflicted = undoIntegration(ctx, runner, dir, action)
+				if conflicted, gerr = undoIntegration(ctx, runner, dir, action); gerr != nil {
+					return CommitAndPushResult{}, gerr
+				}
 			}
 		}
 	}

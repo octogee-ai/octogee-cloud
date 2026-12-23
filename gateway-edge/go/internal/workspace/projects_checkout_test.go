@@ -271,3 +271,59 @@ func TestProjectSaveLeavesNoConflictMarkersWhenTheRequestEnds(t *testing.T) {
 		t.Fatalf("the ended save left the checkout unsettled: %q", got)
 	}
 }
+
+// A conflict that could not be undone must never be saved as if it were
+// resolved, and the checkout must work again once the merge is gone.
+func TestProjectSaveRefusesAMergeThatCouldNotBeUndone(t *testing.T) {
+	const checkpointBranch = "octogee-" + githubCheckpointFixtureID
+	id := int64(71)
+	for _, tc := range []struct {
+		action, slug, repo, remote, branch string
+		kind                               CheckoutRepository
+	}{
+		{"merge", "olga", "github_checkpoint_" + githubCheckpointFixtureID, "github_checkpoint_" + githubCheckpointFixtureID, checkpointBranch, CheckoutRepository{Kind: "project-checkpoint"}},
+		{"rebase", "emil", "demo@71", "demo", "main", CheckoutRepository{Kind: "repository", ID: &id}},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			f, _ := pushableCheckout(t, tc.slug)
+			remote := filepath.Join(f.root, "store", tc.slug, tc.remote+".git")
+			f.git(f.root, "init", "-q", "--bare", "-b", tc.branch, remote)
+			f.git(remote, "config", "http.receivepack", "true")
+			work := f.projectCheckout(tc.slug, tc.remote, tc.repo, tc.branch)
+			f.git(work, "push", "-q", remote, tc.branch)
+			other := filepath.Join(f.root, "other")
+			f.git(f.root, "clone", "-q", remote, other)
+			f.write(filepath.Join(other, "README.md"), "from elsewhere\n")
+			f.git(other, "-c", "user.name=o", "-c", "user.email=o@example.invalid", "commit", "-qam", "arrived")
+			f.git(other, "push", "-q", "origin", tc.branch)
+			arrived := f.git(other, "rev-parse", "HEAD")
+
+			save := func(runner GitRunner) (CommitAndPushResult, *GitError) {
+				return CommitAndPushWorkspace(t.Context(), runner, work, CommitAndPushOptions{Author: CommitAuthor{Name: "a", Email: "a@example.invalid"}, Message: "save", Repository: tc.kind})
+			}
+			stuck := func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
+				if slices.Contains(args, "--abort") {
+					return "", &GitError{Code: ErrTimeout}
+				}
+				return DefaultGitRunner(ctx, cwd, args, stdin, timeout)
+			}
+			if res, gerr := save(stuck); gerr == nil || gerr.Code != ErrUnfinishedMerge {
+				t.Fatalf("a conflict that stayed in the checkout was reported as an ordinary result: %+v %+v", res, gerr)
+			}
+			head := f.git(work, "rev-parse", "HEAD")
+			if res, gerr := save(nil); gerr == nil || gerr.Code != ErrUnfinishedMerge {
+				t.Fatalf("the next save must be refused: %+v %+v", res, gerr)
+			}
+			if got := f.git(work, "rev-parse", "HEAD") + f.git(remote, "rev-parse", tc.branch); got != head+arrived {
+				t.Fatal("conflict markers were committed or pushed")
+			}
+			f.git(work, tc.action, "--abort")
+			if res, gerr := save(nil); gerr != nil || res.PushError != checkpointConflictMsg {
+				t.Fatalf("saving must work again after the merge was undone: %+v %+v", res, gerr)
+			}
+			if got := f.git(work, "status", "--porcelain=v1"); got != "" || strings.Contains(f.git(work, "show", "HEAD:README.md"), "<<<<") {
+				t.Fatalf("checkout left unsettled: %q", got)
+			}
+		})
+	}
+}
