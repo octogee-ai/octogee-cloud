@@ -25,9 +25,7 @@ echo started > ready
 while [ ! -f finish ]; do :; done
 echo complete
 `
-	if err := os.WriteFile(c.config.Binary, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.WriteFile(c.config.Binary, []byte(script), 0700))
 	done := make(chan error, 1)
 	go func() {
 		raw, err := c.command(t.Context(), "workspace", "list")
@@ -54,9 +52,7 @@ echo complete
 		}()
 		<-retired
 	}
-	if err := os.WriteFile(filepath.Join(dir, "finish"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.WriteFile(filepath.Join(dir, "finish"), nil, 0600))
 	if err := <-done; err != nil {
 		t.Fatal("provider stopped while controller remained healthy", err)
 	}

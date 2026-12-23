@@ -13,9 +13,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
 	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
@@ -31,10 +33,13 @@ type route struct {
 	client backend
 }
 type Service struct {
-	db       *pgxpool.Pool
-	routes   map[string]route
-	provider chan struct{}
-	renewal  map[string]chan struct{}
+	foreground sync.RWMutex
+	stopped    bool
+	releases   sync.Map // token -> completedWrite, only after provider return or failed admission
+	db         *pgxpool.Pool
+	routes     map[string]route
+	provider   chan struct{}
+	renewal    map[string]chan struct{}
 }
 
 const controlSchema = `
@@ -54,6 +59,44 @@ CREATE TABLE IF NOT EXISTS openshell_test.placements (
  id text PRIMARY KEY, body jsonb NOT NULL, removed_at timestamptz,
  retry_after timestamptz NOT NULL DEFAULT '-infinity'
 );
+-- A deferred expiry rejection can lose its COMMIT response. Keep the
+-- prior lease closed to retries until success, fencing or expiration.
+DO $upgrade$
+BEGIN
+ IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='openshell_test.placements'::regclass AND attname='renewing' AND NOT attisdropped) THEN
+  ALTER TABLE openshell_test.placements ADD COLUMN IF NOT EXISTS renewing boolean NOT NULL DEFAULT false;
+ END IF;
+END $upgrade$;
+-- A transaction-scoped lock disappears on database disconnect, even
+-- while a provider is still running. Commit this guard independently.
+CREATE TABLE IF NOT EXISTS openshell_test.provider_writes (
+ placement text PRIMARY KEY, realm text NOT NULL, creating boolean NOT NULL,
+ token uuid NOT NULL DEFAULT gen_random_uuid(), started_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS openshell_test.provider_identity (
+ placement text PRIMARY KEY REFERENCES openshell_test.placements(id), workspace_id text NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS os_one_create ON openshell_test.provider_writes(realm) WHERE creating;
+-- Client cancellation cannot retract a COMMIT already sent. Recheck
+-- the previous lease when the server processes a confirmation or renewal.
+CREATE OR REPLACE FUNCTION openshell_test.check_prior_lease() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+ IF clock_timestamp() >= (OLD.body->>'expiresAt')::timestamptz THEN
+  RAISE EXCEPTION 'OpenShell lease expired at commit' USING ERRCODE='OS001', DETAIL=OLD.body->>'expiresAt';
+ END IF;
+ RETURN NULL;
+END $$;
+DO $constraint$
+BEGIN
+ IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='openshell_test.placements'::regclass AND tgname='os_lease_commit') THEN
+ CREATE CONSTRAINT TRIGGER os_lease_commit AFTER UPDATE ON openshell_test.placements
+ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+ WHEN (NEW.body->>'phase'='active' AND (OLD.body->>'phase'='reserved' OR
+  (OLD.body->>'phase'='active' AND (NEW.body->>'expiresAt')::timestamptz>(OLD.body->>'expiresAt')::timestamptz)))
+ EXECUTE FUNCTION openshell_test.check_prior_lease();
+ END IF;
+END $constraint$;
 CREATE INDEX IF NOT EXISTS os_workspace ON openshell_test.placements
  ((body->>'workspaceName'), ((body->>'epoch')::numeric) DESC);
 CREATE INDEX IF NOT EXISTS os_pending ON openshell_test.placements(retry_after,id)
@@ -148,9 +191,12 @@ func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config)
 		if err != nil {
 			return nil, err
 		}
-		c.Endpoint = endpoint
-		routes[id] = c
-		if !pool.ValidWorkerID(id) || realms[c.Realm] || endpoints[c.Endpoint] {
+		// Normalize only for ownership. Preserve absolute DNS resolution
+		// and the configured authority on the CLI transport.
+		stored := c
+		stored.Endpoint = endpoint
+		routes[id] = stored
+		if !pool.ValidWorkerID(id) || realms[c.Realm] || endpoints[endpoint] {
 			return nil, pool.ErrInvalid
 		}
 		client, err := worker.New(c)
@@ -160,7 +206,7 @@ func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config)
 		s.routes[id] = route{c.Realm, client}
 		s.renewal[id] = make(chan struct{}, 1)
 		realms[c.Realm] = true
-		endpoints[c.Endpoint] = true
+		endpoints[endpoint] = true
 	}
 	err := pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(1627,1)"); err != nil {
@@ -232,17 +278,47 @@ func (s *Service) Verify(ctx context.Context, r pool.Receipt) (pool.Result, erro
 // completed transition.
 type clockRejection struct{ error }
 
-func (s *Service) lifecycleTx(ctx context.Context, fn func(pgx.Tx) error) error {
-	var rejection error
-	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		err := fn(tx)
-		if observed, ok := err.(clockRejection); ok {
-			rejection = observed.error
-			return nil
-		}
-		return err
-	})
+type lifecycleTransaction struct {
+	pgx.Tx
+	commitCtx context.Context
+}
+
+func (s *Service) lifecycleTx(ctx context.Context, fn func(*lifecycleTransaction) error) error {
+	raw, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
+		return err
+	}
+	defer func() {
+		rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		_ = raw.Rollback(rollback)
+	}()
+	tx := &lifecycleTransaction{raw, ctx}
+	err = fn(tx)
+	var rejection error
+	if observed, ok := err.(clockRejection); ok {
+		rejection = observed.error
+	} else if err != nil {
+		return err
+	}
+	if err := tx.commitCtx.Err(); err != nil {
+		return err
+	}
+	if err := raw.Commit(tx.commitCtx); err != nil {
+		var dbErr *pgconn.PgError
+		if errors.As(err, &dbErr) && dbErr.Code == "OS001" {
+			// The deferred rejection rolled back the observation too.
+			expiry, parseErr := time.Parse(time.RFC3339Nano, dbErr.Detail)
+			if parseErr != nil {
+				return err
+			}
+			record, cancel := context.WithTimeout(context.WithoutCancel(ctx), queueTimeout)
+			defer cancel()
+			if e := observeClock(record, s.db, expiry, nil); e != nil {
+				return e
+			}
+			return pool.ErrStale
+		}
 		return err
 	}
 	return rejection
@@ -250,7 +326,9 @@ func (s *Service) lifecycleTx(ctx context.Context, fn func(pgx.Tx) error) error 
 
 const clockFloor = `GREATEST((body->>'updatedAt')::timestamptz, (body->>'observedAt')::timestamptz, '-infinity'::timestamptz)`
 
-func observeClock(ctx context.Context, tx pgx.Tx, now time.Time, rejection error) error {
+func observeClock(ctx context.Context, tx interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, now time.Time, rejection error) error {
 	// Keep the maximum across concurrent observations, without taking
 	// the control lock across a provider call or using another connection.
 	_, err := tx.Exec(ctx, `UPDATE openshell_test.control
@@ -263,7 +341,7 @@ func observeClock(ctx context.Context, tx pgx.Tx, now time.Time, rejection error
 }
 
 func (s *Service) apply(ctx context.Context, c pool.Command) (result pool.Result, err error) {
-	err = s.lifecycleTx(ctx, func(tx pgx.Tx) error {
+	err = s.lifecycleTx(ctx, func(tx *lifecycleTransaction) error {
 		var e error
 		result, e = transition(ctx, tx, c)
 		if e == nil && c.Op == "reserve" && result.Placement != nil &&
@@ -311,7 +389,8 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 		query += ` ORDER BY id COLLATE "C" FOR UPDATE`
 	case "verify":
 		var removed *time.Time
-		err := tx.QueryRow(ctx, "SELECT removed_at FROM openshell_test.placements WHERE id=$1 FOR UPDATE", c.PlacementID).Scan(&removed)
+		var verified bool
+		err := tx.QueryRow(ctx, "SELECT removed_at,body->>'phase'='verified' FROM openshell_test.placements WHERE id=$1 FOR UPDATE", c.PlacementID).Scan(&removed, &verified)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return empty, pool.ErrStale
 		}
@@ -320,6 +399,11 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 		}
 		if removed == nil || c.Receipt.VerifiedAt.Before(*removed) {
 			return empty, pool.ErrConflict
+		}
+		// A committed receipt is immutable. The state machine below requires
+		// an exact replay. Quarantined later facts cannot revoke it.
+		if verified {
+			break
 		}
 		// Collect holds a shared placement lock. Read committed gives this
 		// statement a fresh snapshot after the exclusive lock wait. Include

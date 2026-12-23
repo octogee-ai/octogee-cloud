@@ -5,6 +5,7 @@ package openshellproducer
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -14,17 +15,19 @@ import (
 	"os"
 	"regexp"
 	"slices"
-	"sync"
+
 	"syscall"
 
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
 
 const (
-	maxBody    = 512 << 10
-	maxBatches = 128
-	checkpoint = "ack"
-	staging    = ".openshell-meter.new"
+	maxBody     = 512 << 10
+	maxBatches  = 128
+	checkpoint  = "ack"
+	reserve     = ".openshell-meter.reserve"
+	reserveSize = 64 << 10
+	staging     = ".openshell-meter.new"
 )
 
 var (
@@ -72,7 +75,7 @@ func (a acknowledgment) advance(c cursor) acknowledgment {
 }
 
 type Journal struct {
-	mu       sync.Mutex
+	mu       chan struct{}
 	delivery chan struct{}
 	advanced chan struct{}
 	root     *os.Root
@@ -80,6 +83,7 @@ type Journal struct {
 	ack      acknowledgment
 	pending  []cursor
 	failed   bool
+	persist  func(string, []byte) error
 }
 
 // Open takes an exclusive non-blocking directory lock. Use a private,
@@ -97,32 +101,103 @@ func Open(dir, workerID, bootID string) (*Journal, error) {
 		root.Close()
 		return nil, errStorage
 	}
-	j := &Journal{root: root, lock: lock, delivery: make(chan struct{}, 1), advanced: make(chan struct{}), ack: acknowledgment{cursor: cursor{Worker: workerID, Boot: bootID}}}
+	j := &Journal{mu: make(chan struct{}, 1), root: root, lock: lock, delivery: make(chan struct{}, 1), advanced: make(chan struct{}), ack: acknowledgment{cursor: cursor{Worker: workerID, Boot: bootID}}}
+	j.persist = j.writeAtomic
 	st, err := lock.Stat()
-	if err != nil || st.Mode().Perm() != 0700 || syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil || j.recover() != nil {
+	if err != nil || st.Mode().Perm() != 0700 || syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil || j.recover(lock.Sync) != nil {
 		j.Close()
 		return nil, errStorage
 	}
 	return j, nil
 }
 
+// Waiting for another caller's disk sync must respect the caller's
+// budget. Once a POST succeeds, finish checkpointing even on cancellation.
+func (j *Journal) lockContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case j.mu <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case j.mu <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			j.unlock()
+			return err
+		}
+		return nil
+	}
+}
+func (j *Journal) unlock() { <-j.mu }
+
 func (j *Journal) Close() error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
+	j.mu <- struct{}{}
+	defer j.unlock()
+	j.failLocked()
+	return errors.Join(j.root.Close(), j.lock.Close())
+}
+
+func (j *Journal) failLocked() {
 	j.failed = true
 	if j.advanced != nil {
 		close(j.advanced)
 		j.advanced = nil
 	}
-	return errors.Join(j.root.Close(), j.lock.Close())
 }
 
 // Durability order is file sync, rename and directory sync. A crash can
 // leave a staging file but only a committed filename represents acceptance.
 func (j *Journal) save(name string, body []byte) error {
-	f, err := j.root.OpenFile(staging, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	err := j.persist(name, body)
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		// Only the private scratch files may be reclaimed. The previous
+		// checkpoint and every accepted batch remain intact until sync.
+		if e := j.root.Remove(staging); e != nil && !errors.Is(e, os.ErrNotExist) {
+			return errStorage
+		}
+		if name != checkpoint {
+			// A post-rename error is ambiguous. Only an unpublished
+			// append may free an older head and retry on this handle.
+			if _, e := j.root.Lstat(name); errors.Is(e, os.ErrNotExist) && j.lock.Sync() == nil {
+				return ErrFull
+			}
+			return errStorage
+		}
+		if j.root.Remove(reserve) == nil && j.lock.Sync() == nil {
+			err = j.persist(name, body)
+		}
+	}
 	if err != nil {
 		return errStorage
+	}
+	return nil
+}
+
+// One synced block of incompressible data leaves room for the bounded
+// 128-entry checkpoint and directory updates. No reserve is needed to
+// open an old journal or to finish draining after an interrupted retry.
+func (j *Journal) ensureReserve() error {
+	st, err := j.root.Lstat(reserve)
+	if errors.Is(err, os.ErrNotExist) {
+		b := make([]byte, reserveSize)
+		rand.Read(b)
+		return j.save(reserve, b)
+	}
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Size() != reserveSize+sha256.Size {
+		return errStorage
+	}
+	return nil
+}
+
+func (j *Journal) writeAtomic(name string, body []byte) error {
+	f, err := j.root.OpenFile(staging, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
 	}
 	digest := sha256.Sum256(body)
 	_, err = f.Write(digest[:])
@@ -132,10 +207,16 @@ func (j *Journal) save(name string, body []byte) error {
 	if err == nil {
 		err = f.Sync()
 	}
-	if f.Close() != nil || err != nil || j.root.Rename(staging, name) != nil || j.lock.Sync() != nil {
-		return errStorage
+	if e := f.Close(); err == nil {
+		err = e
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	if err = j.root.Rename(staging, name); err != nil {
+		return err
+	}
+	return j.lock.Sync()
 }
 
 func (j *Journal) load(name string) ([]byte, error) {
@@ -150,9 +231,9 @@ func (j *Journal) load(name string) ([]byte, error) {
 	return b[sha256.Size:], nil
 }
 
-func (j *Journal) recover() error {
-	names, err := j.lock.Readdirnames(maxBatches + 3)
-	if err != nil && err != io.EOF || len(names) > maxBatches+2 {
+func (j *Journal) recover(syncCheckpoint func() error) error {
+	names, err := j.lock.Readdirnames(maxBatches + 4)
+	if err != nil && err != io.EOF || len(names) > maxBatches+3 {
 		return errStorage
 	}
 	if slices.Contains(names, staging) && j.root.Remove(staging) != nil {
@@ -184,6 +265,12 @@ func (j *Journal) recover() error {
 	j.ack = ack
 	slices.Sort(names)
 	for _, name := range names {
+		if name == reserve {
+			if j.ensureReserve() != nil {
+				return errStorage
+			}
+			continue
+		}
 		if name == checkpoint || name == staging {
 			continue
 		}
@@ -192,9 +279,10 @@ func (j *Journal) recover() error {
 		if err != nil || json.Unmarshal(body, &events) != nil || len(events) == 0 {
 			return errStorage
 		}
-		// A lost unlink after checkpoint sync is safe to finish.
+		// The prior writer may have died just after renaming the
+		// checkpoint. Make that rename durable before dropping its batch.
 		if name == ack.file() && sha256.Sum256(body) == ack.Digest {
-			if j.root.Remove(name) != nil {
+			if syncCheckpoint() != nil || j.root.Remove(name) != nil {
 				return errStorage
 			}
 			continue
@@ -250,17 +338,19 @@ func (j *Journal) describe(events []usage.Event, body []byte) (cursor, error) {
 // Append accepts one ordered batch. An exact retry of a pending batch or
 // one of the last 128 acknowledged batches needs no additional write.
 func (j *Journal) Append(events []usage.Event) error {
-	_, err := j.appendWithHead(events)
+	_, err := j.appendWithHead(context.Background(), events)
 	return err
 }
 
 // Snapshot the original head under the same lock as the capacity check.
 // Recovery may free that slot only. A replacement head belongs to a later call.
-func (j *Journal) appendWithHead(events []usage.Event) (int64, error) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
+func (j *Journal) appendWithHead(ctx context.Context, events []usage.Event) (int64, error) {
+	if err := j.lockContext(ctx); err != nil {
+		return 0, err
+	}
+	defer j.unlock()
 	err := j.appendLocked(events)
-	if errors.Is(err, ErrFull) {
+	if errors.Is(err, ErrFull) && len(j.pending) > 0 {
 		return j.pending[0].Last, err
 	}
 	return 0, err
@@ -309,8 +399,14 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 	if len(j.pending) >= maxBatches {
 		return ErrFull
 	}
-	if err := j.save(c.file(), raw); err != nil {
-		j.failed = true
+	err = j.ensureReserve()
+	if err == nil {
+		err = j.save(c.file(), raw)
+	}
+	if err != nil {
+		if !errors.Is(err, ErrFull) {
+			j.failLocked()
+		}
 		return err
 	}
 	// Accept only after both the batch and the checkpoint naming its
@@ -318,7 +414,7 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 	j.ack.Tail = &c
 	committed, _ := json.Marshal(j.ack)
 	if err := j.save(checkpoint, committed); err != nil {
-		j.failed = true
+		j.failLocked()
 		return err
 	}
 	j.pending = append(j.pending, c)
@@ -333,20 +429,22 @@ func (j *Journal) Forward(ctx context.Context, s *Sender, events []usage.Event) 
 	if len(events) == 0 {
 		return j.Flush(ctx, s)
 	}
-	j.mu.Lock()
+	if err := j.lockContext(ctx); err != nil {
+		return 0, err
+	}
 	valid := s != nil && s.worker == j.ack.Worker
-	j.mu.Unlock()
+	j.unlock()
 	if !valid {
 		return 0, errInvalid
 	}
 	drained := 0
-	head, err := j.appendWithHead(events)
-	if errors.Is(err, ErrFull) {
+	head, err := j.appendWithHead(ctx, events)
+	if errors.Is(err, ErrFull) && head > 0 {
 		// Free one slot before retrying Append so a later delivery failure
 		// cannot strand new evidence outside the journal.
 		drained, err = j.flush(ctx, s, head)
 		if err == nil {
-			err = j.Append(events)
+			_, err = j.appendWithHead(ctx, events)
 		}
 	}
 	if err != nil {
@@ -362,16 +460,18 @@ func (j *Journal) Forward(ctx context.Context, s *Sender, events []usage.Event) 
 func (j *Journal) Flush(ctx context.Context, s *Sender) (int, error) {
 	// Bound this call before waiting. Other deliveries may advance the
 	// checkpoint while we wait, but appends cannot extend this snapshot.
-	j.mu.Lock()
+	if err := j.lockContext(ctx); err != nil {
+		return 0, err
+	}
 	through := j.tail().Last
-	j.mu.Unlock()
+	j.unlock()
 	return j.flush(ctx, s, through)
 }
 
 func (j *Journal) pendingBody(c cursor) ([]byte, error) {
 	body, err := j.load(c.file())
 	if err != nil || sha256.Sum256(body) != c.Digest {
-		j.failed = true
+		j.failLocked()
 		return nil, errStorage
 	}
 	return body, nil
@@ -394,11 +494,13 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 	// Append has already verified the exact payload and retry history.
 	// A later in-flight POST cannot change a durable acknowledgment.
 	for {
-		j.mu.Lock()
+		if err := j.lockContext(ctx); err != nil {
+			return 0, err
+		}
 		err := j.checkDeliveryLocked(ctx, s)
 		acknowledged := j.ack.Last >= through
 		advanced := j.advanced
-		j.mu.Unlock()
+		j.unlock()
 		if err != nil || acknowledged {
 			return 0, err
 		}
@@ -412,8 +514,15 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 		}
 		break
 	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
+	if err := j.lockContext(ctx); err != nil {
+		return 0, err
+	}
+	locked := true
+	defer func() {
+		if locked {
+			j.unlock()
+		}
+	}()
 	// Close or cancellation may have won while we waited.
 	if err := j.checkDeliveryLocked(ctx, s); err != nil {
 		return 0, err
@@ -433,19 +542,20 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 		}
 		// The delivery gate alone protects the head. Append may extend
 		// the tail and Close may release the directory to a new handle.
-		j.mu.Unlock()
-		err = s.send(ctx, body)
-		j.mu.Lock()
+		locked = false
+		j.unlock()
+		if err = s.send(ctx, body); err != nil {
+			return n, err
+		}
+		j.mu <- struct{}{}
+		locked = true
 		if j.failed {
 			return n, errStorage
-		}
-		if err != nil {
-			return n, err
 		}
 		ack := j.ack.advance(c)
 		raw, _ := json.Marshal(ack)
 		if j.save(checkpoint, raw) != nil || j.root.Remove(c.file()) != nil || j.lock.Sync() != nil {
-			j.failed = true
+			j.failLocked()
 			return n, errStorage
 		}
 		j.ack = ack

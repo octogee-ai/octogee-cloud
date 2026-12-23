@@ -34,6 +34,20 @@ func report(t *testing.T, rows []usage.Event, q usage.Query) usage.Report {
 	return r
 }
 
+func TestMalformedUnrelatedBoot(t *testing.T) {
+	rows := pair(1, 0, 100, "good")
+	bad := rows[0]
+	bad.TenantID, bad.BootID, bad.Version = "another", "other", 0
+	rows = append(rows, bad)
+	if r := report(t, rows, window); r.SessionMS != 100 || r.Pending != 0 {
+		t.Fatal(r)
+	}
+	rows[2].BootID = "boot"
+	if _, err := usage.Project(rows, window); err == nil {
+		t.Fatal("ignored malformed event on shared boot")
+	}
+}
+
 func TestConcurrentWorkAndRetainedAllocation(t *testing.T) {
 	// One session overlaps its retry, another runs concurrently. Idle running
 	// time and a stopped but still allocated placement must stay separate.
@@ -126,6 +140,8 @@ func TestSeparateOwnersBootsAndEnvironments(t *testing.T) {
 		e.Epoch = 2
 		rows = append(rows, e)
 		e.Sequence += 2
+		e.UnixMS += 10
+		e.MonotonicMS += 10
 		e.TenantID = "owner"
 		e.BuilderID = "different"
 		rows = append(rows, e)
@@ -212,6 +228,20 @@ func BenchmarkConcurrentSessions(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestOtherTenantClockConflictQuarantinesSharedBoot(t *testing.T) {
+	for _, other := range []usage.Event{pair(2, 500, 510, "second")[0], pair(2, 1100, 1110, "second")[0]} {
+		rows := pair(1, 0, 1000, "first")
+		rows[1].Sequence = 3
+		other.TenantID = "other"
+		if other.UnixMS < rows[1].UnixMS {
+			other.UnixMS++
+		}
+		if r := report(t, append(rows, other), window); r.Pending != 1 || r.BuilderMS != 0 || len(r.Sessions) != 0 {
+			t.Fatal(r)
+		}
 	}
 }
 

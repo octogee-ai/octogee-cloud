@@ -136,8 +136,11 @@ func (p evidence) confirmed() bool {
 // pairBoot processes one source in journal order. Apply the owner filter
 // after detecting collisions so a retried sequence with a different tenant
 // cannot silently become a valid event. Quarantine contradictory clock
-// anchors for this tenant and Builder without suppressing other boots.
+// anchors across all owners without suppressing other boots.
 func pairBoot(boot []*Event, q Query) (map[attempt]evidence, bool, error) {
+	if !slices.ContainsFunc(boot, func(e *Event) bool { return e.TenantID == q.TenantID && e.BuilderID == q.BuilderID }) {
+		return nil, false, nil
+	}
 	pairs := make(map[attempt]evidence, len(boot)/2)
 	var anchor, previous int64
 	var clockConflict, anchored bool
@@ -156,9 +159,6 @@ func pairBoot(boot []*Event, q Query) (map[attempt]evidence, bool, error) {
 			deliveries = deliveries[:1]
 		}
 		for _, e := range deliveries {
-			if e.TenantID != q.TenantID || e.BuilderID != q.BuilderID {
-				continue
-			}
 			if err := Validate(*e); err != nil {
 				return nil, false, err
 			}
@@ -173,6 +173,9 @@ func pairBoot(boot []*Event, q Query) (map[attempt]evidence, bool, error) {
 					clockConflict = true
 				}
 				previous = e.MonotonicMS
+			}
+			if e.TenantID != q.TenantID || e.BuilderID != q.BuilderID {
+				continue
 			}
 			activity, transition, _ := strings.Cut(e.Kind, "_")
 			key := attempt{e.PlacementID, e.AttemptID, activity, e.Epoch}

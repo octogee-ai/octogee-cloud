@@ -65,6 +65,7 @@ func (c config) server(roots *x509.CertPool, h http.Handler) (*http.Server, erro
 	}
 	security := &tls.Config{MinVersion: tls.VersionTLS13, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, SessionTicketsDisabled: true}
 	limits := newConnectionLimits(c.Clients)
+	security.GetConfigForClient = limits.observeHandshake
 	return &http.Server{
 		Addr: c.Listen, Handler: limits.handler(h), ConnContext: connectionContext,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 75 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,

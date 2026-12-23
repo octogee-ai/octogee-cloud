@@ -95,7 +95,8 @@ func TestShutdownDuringForward(t *testing.T) {
 	}
 	defer j.Close()
 	entries, err := os.ReadDir(cfg.JournalDir)
-	if err != nil || len(entries) != 2 {
+	if err != nil || len(entries) != 3 || entries[0].Name() != ".openshell-meter.reserve" ||
+		entries[1].Name() != "ack" || entries[2].Name() != "batch-0000000000000000001" {
 		t.Fatal("lost pending input", entries, err)
 	}
 }

@@ -82,7 +82,9 @@ func (s *Service) claim(ctx context.Context, limit int, cleanupFirst bool) ([]qu
 }
 
 func (s *Service) returnClaim(work context.Context, claim queueClaim) {
-	s.rescheduleClaim(work, claim, 0)
+	// Grace bounds started provider work. Returning an unstarted claim
+	// has its own queueTimeout even when that grace has run out.
+	s.rescheduleClaim(context.WithoutCancel(work), claim, 0)
 }
 
 // Match the row version as well as the retry deadline so a concurrent
@@ -109,6 +111,34 @@ func (s *Service) rescheduleClaim(work context.Context, claim queueClaim, delay 
 	}
 }
 
+// Reserve provider slots before taking durable claims. An idle replica
+// can immediately pick up work that this process has no capacity to run.
+// The caller releases one slot per successful claim.
+func (s *Service) claimAvailable(ctx context.Context, free int, cleanupFirst bool) ([]queueClaim, error) {
+	reserved := 0
+reserve:
+	for reserved < free {
+		select {
+		case s.provider <- struct{}{}:
+			reserved++
+		default:
+			break reserve
+		}
+	}
+	if reserved == 0 {
+		return nil, nil
+	}
+	claims, err := s.claim(ctx, reserved, reserved > 1 || cleanupFirst)
+	used := len(claims)
+	if err != nil {
+		used = 0
+	}
+	for range reserved - used {
+		<-s.provider
+	}
+	return claims, err
+}
+
 // Run sweeps independently of dispatch. Refill a slot on completion instead
 // of waiting another poll interval. Never reserve more background work than
 // the local provider can handle. Reconcile bounds each attempt separately.
@@ -130,7 +160,15 @@ func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
 	})
 	defer stopTimer()
 	var wg sync.WaitGroup
-	defer wg.Wait()
+	defer func() {
+		wg.Wait()
+		// Join foreground calls through their last release attempt. Later calls
+		// handle retries independently.
+		s.foreground.Lock()
+		s.stopped = true
+		s.foreground.Unlock()
+		s.drainReleases(ctx)
+	}()
 	wg.Go(func() {
 		ticker := time.NewTicker(queuePoll)
 		defer ticker.Stop()
@@ -138,6 +176,9 @@ func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
 			attempt, cancel := context.WithTimeout(ctx, queueTimeout)
 			_, err := s.Command(attempt, pool.Command{Op: "sweep"})
 			cancel()
+			retry, stop := context.WithTimeout(ctx, queueTimeout)
+			s.retryReleases(retry)
+			stop()
 			if err != nil && ctx.Err() == nil {
 				slog.Warn("OpenShell lease sweep unavailable")
 			}
@@ -156,22 +197,20 @@ func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
 	for ctx.Err() == nil {
 		free := cap(completed) - running
 		if free > 0 {
-			var claims []queueClaim
-			var err error
-			if free >= 2 || cleanupFirst {
-				claims, err = s.due(ctx, free)
-			} else {
-				claims, err = s.claim(ctx, free, false)
-			}
+			claims, err := s.claimAvailable(ctx, free, cleanupFirst)
 			if err != nil {
-				// An interrupted COMMIT may have succeeded. Return any
-				// scanned tokens, including on shutdown. Rolled-back tokens
-				// cannot match the version guard.
-				for _, claim := range claims {
-					s.returnClaim(work, claim)
-				}
+				// Count uncertain commits against the same concurrency bound.
+				running += len(claims)
+				s.returnBatch(work, claims, &wg, completed)
 				if ctx.Err() == nil {
 					slog.Warn("OpenShell queue unavailable")
+				}
+				// Returned partial claims immediately signal completion.
+				// Keep the next database attempt on the failure backoff.
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(queuePoll):
 				}
 			} else {
 				if len(claims)%2 != 0 {
@@ -183,6 +222,7 @@ func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
 					wg.Go(func() {
 						defer func() { completed <- struct{}{} }()
 						_, started, err := s.runProvider(ctx, work, claim.id, nil, &claim)
+						<-s.provider
 						if !started && ctx.Err() != nil {
 							s.returnClaim(work, claim)
 						} else if !started && errors.Is(err, pool.ErrConflict) {
@@ -203,6 +243,31 @@ func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
 		case <-completed:
 			running--
 		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Service) returnBatch(ctx context.Context, claims []queueClaim, wg *sync.WaitGroup, completed chan<- struct{}) {
+	for _, claim := range claims {
+		wg.Go(func() { s.returnClaim(ctx, claim); completed <- struct{}{} })
+	}
+}
+
+func (s *Service) drainReleases(ctx context.Context) {
+	// In-flight calls can fail their first release after the periodic
+	// sweep has stopped. Give their tokens a separate, bounded drain.
+	drain, stop := context.WithTimeout(context.WithoutCancel(ctx), queueTimeout)
+	defer stop()
+	for drain.Err() == nil {
+		pending := false
+		s.releases.Range(func(_, _ any) bool { pending = true; return false })
+		if !pending {
+			return
+		}
+		s.retryReleases(drain)
+		select {
+		case <-drain.Done():
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
 }

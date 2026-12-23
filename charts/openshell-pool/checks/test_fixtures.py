@@ -1,0 +1,200 @@
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import time
+import unittest
+
+
+class ShutdownTest(unittest.TestCase):
+    def test_cancel_fixture_operations(self):
+        library = Path(__file__).with_name("fixture-lib.sh").resolve()
+        shutdown = runpy.run_path(str(library.with_name("fixtures.py")))["shutdown"]
+        for stage in ("create", "wait"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for name, body in {
+                    "docker": """
+case "$1 $2" in
+  "network create") trap - TERM; touch ready; sleep 0.25; touch committed; printf '%064d' 1;;
+  "wait fixture") touch ready; exec sleep 30;;
+  "network ls") if test -e committed; then printf '%064d' 1; fi;;
+  "network rm") mv committed removed;;
+esac
+""",
+                    "pg_ctl": """
+case "$*" in
+  *fast*) exit 1;;
+  *immediate*) touch stopped;;
+  *status*) test ! -e stopped;;
+esac
+""",
+                }.items():
+                    tool = root / name
+                    tool.write_text("#!/bin/sh\nset -eu\n" + body)
+                    tool.chmod(0o700)
+                script = """
+set -eu
+source "$1"
+owner=fixture
+network_id=
+container_id=
+work=$PWD/work
+mkdir -p "$work/db"
+touch "$work/db/postmaster.pid"
+trap cleanup EXIT
+trap 'exit 143' TERM
+if [[ $2 == create ]]; then create_owned network create; else result=$(wait_container fixture); fi
+exit 1
+"""
+                env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
+                with subprocess.Popen(["bash", "-c", script, "_", library, stage], cwd=root,
+                                      env=env, start_new_session=True) as job:
+                    try:
+                        end = time.monotonic() + 3
+                        while not (root / "ready").exists() and time.monotonic() < end:
+                            time.sleep(0.01)
+                        self.assertTrue((root / "ready").exists())
+                        shutdown([job])
+                        self.assertEqual(job.returncode, 143)
+                        self.assertTrue((root / "stopped").exists())
+                        self.assertFalse((root / "work").exists())
+                        if stage == "create":
+                            self.assertTrue((root / "removed").exists())
+                    finally:
+                        if job.poll() is None:
+                            os.killpg(job.pid, 9)
+
+    def test_forced_shutdown_reconciles_late_create(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, body in {
+                "pg_ctl": 'case "$*" in *status*) exit 3;; *) touch "$FAKE/stopped";; esac',
+                "docker": """
+case "$1 $2" in
+  "network ls")
+    for arg; do case "$arg" in label=fixture-owner=*) owner=${arg#*=fixture-owner=};; esac; done
+    if test -f "$FAKE/$owner"; then printf '%064d' 1; fi;;
+  "network rm") mv "$FAKE/$ONLY" "$FAKE/removed";;
+esac
+""",
+            }.items():
+                tool = root / name
+                tool.write_text("#!/bin/sh\nset -eu\n" + body)
+                tool.chmod(0o700)
+            from unittest import mock
+            import threading
+            with mock.patch.dict(os.environ, FAKE=tmp, PATH=tmp + os.pathsep + os.environ["PATH"]):
+                # Daemon commits after the fixture has already been killed.
+                work = root / "work"
+                (work / "db").mkdir(parents=True)
+                (work / "db/postmaster.pid").touch()
+                os.environ["ONLY"] = "ours"
+                api = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))
+                with subprocess.Popen(["bash", "-c", "trap '' TERM; touch ready; exec sleep 30"],
+                                      cwd=root, start_new_session=True) as job:
+                    end = time.monotonic() + 3
+                    while not (root / "ready").exists() and time.monotonic() < end:
+                        time.sleep(0.01)
+                    delayed = threading.Timer(6.3, (root / "ours").touch)
+                    delayed.start()
+                    api["shutdown"]([job])
+                    self.assertEqual(job.returncode, -9)
+                    api["recover"](work, "ours")
+                    delayed.join()
+                self.assertTrue((root / "removed").exists())
+                self.assertTrue((root / "stopped").exists())
+                self.assertFalse(work.exists())
+
+                (root / "ours").touch()
+                api["recover"](work, "ours")
+                self.assertFalse((root / "ours").exists())
+                (work / "db").mkdir(parents=True)
+                (work / "db/postmaster.pid").touch()
+                (root / "ours").touch()
+                with mock.patch.dict(api["recover"].__globals__, stop_database=mock.Mock(side_effect=RuntimeError)), self.assertRaises(ExceptionGroup):
+                    api["recover"](work, "ours")
+                self.assertFalse((root / "ours").exists())
+                self.assertTrue(work.exists())
+
+    def test_smoke_without_cid_retries_slow_removal(self):
+        smoke = Path(__file__).resolve().parents[3] / "core/go/cmd/openshell-pool/smoke-image.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docker = root / "docker"
+            docker.write_text("""#!/bin/sh
+set -eu
+case "$1 $2" in
+  "image inspect") echo 65532:65532;;
+  "run --label") echo "$3" > owner; touch container network; exit 124;;
+  "container ls"|"network ls")
+    for arg; do
+      if [ "$arg" = "label=$(cat owner)" ] && [ -e "$1" ]; then printf '%064d' 1; fi
+    done;;
+  "container rm")
+    if [ ! -e retry ]; then touch retry; exec sleep 3; fi
+    rm container;;
+  "network rm") test -e container || rm network;;
+esac
+""")
+            docker.chmod(0o700)
+            proc = subprocess.run(["sh", smoke, "local"], cwd=root, timeout=14,
+                                  env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]))
+            self.assertEqual(proc.returncode, 124)
+            self.assertTrue((root / "retry").exists())
+            self.assertFalse((root / "network").exists())
+            self.assertFalse((root / "container").exists())
+
+    def test_recovery_runs_when_inspection_times_out(self):
+        from unittest import mock
+        recover = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))["recover"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db, docker = mock.Mock(), mock.Mock()
+            with mock.patch.dict(recover.__globals__, stop_database=db, reconcile_docker=docker,
+                                 shutdown=mock.Mock(side_effect=TimeoutError)), self.assertRaises(ExceptionGroup):
+                recover(root, "fixture", mock.Mock())
+            db.assert_called_once_with(root)
+            docker.assert_called_once_with("fixture")
+            self.assertTrue(root.exists())
+
+    def test_leader_exit_does_not_abandon_child(self):
+        api = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))
+        with tempfile.TemporaryDirectory() as work:
+            script = "sleep 30 & echo $! > ready; wait"
+            with subprocess.Popen(["bash", "-c", script], cwd=work, start_new_session=True) as job:
+                end = time.monotonic() + 3
+                while not (Path(work) / "ready").exists() and time.monotonic() < end:
+                    time.sleep(0.01)
+                os.kill(job.pid, 9)
+                while not api["exited"](job) and time.monotonic() < end:
+                    time.sleep(0.01)
+                self.assertTrue(api["exited"](job))
+                api["shutdown"]([job])
+                self.assertEqual(job.returncode, -9)
+
+    def test_foreground_command(self):
+        shutdown = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))["shutdown"]
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            script = """trap 'touch cleaned; exit 143' TERM
+bash -c 'touch ready; exec sleep 30'
+exit 1
+"""
+            with subprocess.Popen(["bash", "-c", script], cwd=root, start_new_session=True) as job:
+                try:
+                    end = time.monotonic() + 3
+                    while not (root / "ready").exists() and time.monotonic() < end:
+                        time.sleep(0.01)
+                    self.assertTrue((root / "ready").exists())
+                    shutdown([job])
+                    self.assertEqual(job.returncode, 143)
+                    self.assertTrue((root / "cleaned").exists())
+                finally:
+                    if job.poll() is None:
+                        os.killpg(job.pid, 9)
+
+
+if __name__ == "__main__":
+    unittest.main()

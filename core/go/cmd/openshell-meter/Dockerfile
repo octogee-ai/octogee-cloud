@@ -2,6 +2,7 @@
 FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 ARG TARGETARCH
 WORKDIR /src
+COPY core/go/openshelltrust/*.go ./openshelltrust/
 COPY core/go/go.mod core/go/go.sum ./
 COPY core/go/openshellusage/*.go ./openshellusage/
 COPY core/go/openshellproducer/*.go ./openshellproducer/

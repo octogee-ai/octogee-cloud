@@ -4,50 +4,26 @@
 set -euo pipefail
 image=${1:?expected local image}
 fixture=${2:?expected rendered pool.json}
-work=$(mktemp -d)
+# The supervisor retains the private directory and UUID for fallback cleanup.
+if [[ $# == 4 ]]; then
+  work=$3
+  owner=$4
+  [[ "$owner" =~ ^[a-f0-9-]{36}$ && "$work" == /tmp/openshell-"$owner"-* && "${work##*/}" == "${work#/tmp/}" && -d "$work" && ! -L "$work" ]]
+else
+  work=$(mktemp -d)
+  owner=$(cat /proc/sys/kernel/random/uuid)
+fi
 name="openshell-fixture-$(cat /proc/sys/kernel/random/uuid)"
-# Register the generated names before creation. A signal can interrupt
-# command substitution after Docker has committed the new resource.
-owner=$(cat /proc/sys/kernel/random/uuid)
 container_id=
 network_id=
-# List by our independent UUID to recover IDs even if a signal interrupted
-# creation. Remove only immutable IDs and require a successful empty listing.
-# shellcheck disable=SC2329 # Called from EXIT cleanup
-remove_owned() {
-  local kind=$1 id=$2 ids
-  local -a args=() listing=()
-  if [[ "$kind" == container ]]; then args=(--force); listing=(--all); fi
-  for _ in 1 2 3 4; do
-    if [[ "$id" =~ ^[a-f0-9]{64}$ ]]; then
-      docker "$kind" rm "${args[@]}" "$id" >/dev/null 2>&1 || true
-    fi
-    if ids=$(docker "$kind" ls --no-trunc --quiet --filter "label=fixture-owner=$owner"       "${listing[@]}"); then
-      [[ -n "$ids" ]] || return 0
-      id=$ids
-    fi
-    sleep 0.2
-  done
-  echo "Could not confirm fixture $kind cleanup" >&2
-  return 1
-}
-# shellcheck disable=SC2329 # Registered by trap
-cleanup() {
-  local status=$?
-  trap '' TERM INT HUP
-  remove_owned container "$container_id" || status=1
-  remove_owned network "$network_id" || status=1
-  if [[ -e "$work/db/postmaster.pid" ]]; then
-    pg_ctl -D "$work/db" -m fast -w stop >/dev/null || exit 1
-  fi
-  rm -rf -- "$work" || status=1
-  exit "$status"
-}
+# shellcheck source=charts/openshell-pool/checks/fixture-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/fixture-lib.sh"
 trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 trap 'exit 129' HUP
 mkdir -p "$work"/{socket,pool/{config,clients,server,database}}
+chmod 0711 "$work/socket"
 unset PGSERVICE PGSERVICEFILE PGHOSTADDR PGOPTIONS PGDATABASE PGUSER PGPASSFILE PGPASSWORD
 initdb -D "$work/db" -A trust --no-locale -E UTF8 >/dev/null
 (
@@ -64,6 +40,11 @@ if psql -X -h "$PGHOST" -p "$PGPORT" -d openshell_pool_test -f terraform/openshe
 fi
 # Only this private fixture owns the maintenance database.
 psql -X -h "$PGHOST" -p "$PGPORT" -v ON_ERROR_STOP=1 -d postgres -c 'REVOKE CONNECT ON DATABASE postgres FROM PUBLIC'
+if psql -X -h "$PGHOST" -p "$PGPORT" -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql; then
+  echo 'Bootstrap allowed template1 access' >&2
+  exit 1
+fi
+psql -X -h "$PGHOST" -p "$PGPORT" -v ON_ERROR_STOP=1 -d postgres -c 'REVOKE CONNECT ON DATABASE template1 FROM PUBLIC'
 if psql -h "$PGHOST" -p "$PGPORT" -X -d postgres -f terraform/openshell-test/bootstrap.sql; then
   echo 'Bootstrap accepted the wrong database' >&2
   exit 1
@@ -119,8 +100,9 @@ cp "$work/pool/server/tls.key" "$admin_key"
 for _ in {1..12}; do
   prefix="10.$((192 + RANDOM % 64)).$((RANDOM % 256))"
   base=$((16 * (RANDOM % 16)))
-  if created_network=$(docker network create --label "fixture-owner=$owner" --internal \
-    --subnet "$prefix.$base/28" "$name" 2>"$work/network.log"); then
+  if create_owned network create --label "fixture-owner=$owner" --internal \
+    --subnet "$prefix.$base/28" "$name" 2>"$work/network.log"; then
+    created_network=$(<"$work/created")
     [[ "$created_network" =~ ^[a-f0-9]{64}$ ]]
     network_id=$created_network
     ip="$prefix.$((base+2))"
@@ -132,16 +114,17 @@ if [[ -z "$network_id" ]]; then
   cat "$work/network.log" >&2
   exit 1
 fi
-created_container=$(docker create --label "fixture-owner=$owner" --pull=never --name "$name" --network "$network_id" --ip "$ip" \
+create_owned create --label "fixture-owner=$owner" --pull=never --name "$name" --network "$network_id" --ip "$ip" \
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777 --cap-drop=ALL --read-only --security-opt=no-new-privileges -e POD_IP="$ip" \
   --mount "type=bind,src=$work/socket,dst=$socket,readonly" \
   --mount "type=bind,src=$work/pool,dst=/etc/pool,readonly" \
   --mount "type=bind,src=$work/routes,dst=/var/run/openshell,readonly" \
-  "$image" /etc/pool/config/pool.json)
+  "$image" /etc/pool/config/pool.json
+created_container=$(<"$work/created")
 [[ "$created_container" =~ ^[a-f0-9]{64}$ ]]
 container_id=$created_container
 docker start "$container_id"
-if [[ $(timeout 20 docker wait "$container_id") != 1 ]] ||
+if [[ $(wait_container "$container_id") != 1 ]] ||
     ! docker logs "$container_id" 2>&1 | grep -F 'invalid worker admin identity' >/dev/null; then
   echo 'Startup did not reject a mismatched admin key' >&2
   exit 1
@@ -154,7 +137,7 @@ swap_routes() {
 }
 swap_routes
 docker start "$container_id"
-if [[ $(timeout 20 docker wait "$container_id") != 1 ]] ||
+if [[ $(wait_container "$container_id") != 1 ]] ||
     ! docker logs "$container_id" 2>&1 | grep -F 'worker admin pin mismatch' >/dev/null; then
   echo 'Startup did not reject exchanged worker Secrets' >&2
   exit 1

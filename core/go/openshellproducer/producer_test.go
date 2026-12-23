@@ -24,6 +24,54 @@ import (
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
 
+func TestStagedRootRotation(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := &x509.Certificate{SerialNumber: big.NewInt(1), BasicConstraintsValid: true, IsCA: true, KeyUsage: x509.KeyUsageCertSign, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(2 * time.Minute)}
+	issue := func(c *x509.Certificate) []byte {
+		der, err := x509.CreateCertificate(rand.Reader, c, root, pub, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return der
+	}
+	encode := func() []byte { return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issue(root)}) }
+	roots := encode()
+	root.SerialNumber = big.NewInt(2)
+	root.NotBefore, root.NotAfter = now.Add(time.Minute), now.Add(time.Hour)
+	roots = append(roots, encode()...)
+	der := issue(&x509.Certificate{SerialNumber: big.NewInt(3), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), DNSNames: []string{poolHost}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}})
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, client, _ := testCredentials(t)
+	sender, err := NewSender("node", roots, client, fmt.Sprintf("%x", sha256.Sum256(der)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	cfg := sender.transport.TLSClientConfig
+	for _, at := range []time.Time{now, now.Add(3 * time.Minute)} {
+		chains, err := leaf.Verify(x509.VerifyOptions{Roots: cfg.RootCAs, CurrentTime: at, DNSName: cfg.ServerName})
+		if err != nil || cfg.VerifyConnection(tls.ConnectionState{VerifiedChains: chains, PeerCertificates: []*x509.Certificate{leaf}}) != nil {
+			t.Fatal(at, err)
+		}
+	}
+}
+
+func TestLeafInTrustBundle(t *testing.T) {
+	_, server, cert, pin := testCredentials(t)
+	other, _, _, _ := testCredentials(t)
+	bundle := append(other, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Leaf.Raw})...)
+	if _, err := NewSender("node", bundle, cert, pin); err == nil {
+		t.Fatal("trusted leaf as CA")
+	}
+}
+
 func testCredentials(t testing.TB) ([]byte, tls.Certificate, tls.Certificate, string) {
 	t.Helper()
 	issue := func(serial int64, parent *tls.Certificate, kind x509.ExtKeyUsage) tls.Certificate {
@@ -338,6 +386,28 @@ func TestReopenInterruptedStagingAndAcknowledgedDuplicate(t *testing.T) {
 	// Simulate an interrupted write and the last acknowledged unlink lost on crash.
 	if err := os.WriteFile(name, duplicate, 0600); err != nil {
 		t.Fatal(err)
+	}
+	// A visible but unsynced checkpoint must not authorize an unlink if
+	// recovery itself is interrupted before the directory barrier.
+	root, e := os.OpenRoot(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	disk, e := root.Open(".")
+	if e != nil {
+		t.Fatal(e)
+	}
+	retry := &Journal{mu: make(chan struct{}, 1), root: root, lock: disk, ack: j.ack}
+	barrier := false
+	e = retry.recover(func() error { barrier = true; return errStorage })
+	if !barrier || !errors.Is(e, errStorage) {
+		t.Fatal("missed checkpoint barrier", e)
+	}
+	if _, e = os.Stat(name); e != nil {
+		t.Fatal("removed original before checkpoint sync", e)
+	}
+	if e = retry.Close(); e != nil {
+		t.Fatal(e)
 	}
 	if err := os.WriteFile(dir+"/"+staging, []byte("partial"), 0600); err != nil {
 		t.Fatal(err)

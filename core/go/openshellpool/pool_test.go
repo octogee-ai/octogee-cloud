@@ -51,9 +51,7 @@ func reject(t *testing.T, s *pool.State, c pool.Command, now time.Time, want err
 		expected.ObservedAt = now.UTC()
 	}
 	before, err := json.Marshal(expected)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	if _, err = s.Apply(c, now); !errors.Is(err, want) {
 		t.Fatalf("%s got %v, want %v", c.Op, err, want)
 	}
@@ -69,6 +67,14 @@ func setup(t testing.TB, cap pool.Resources) *pool.State {
 	return s
 }
 
+func TestDelayedConfigure(t *testing.T) {
+	s := new(pool.State)
+	c := pool.Command{Op: "configure", Resources: twoJobs}
+	r := apply(t, s, c, start)
+	apply(t, s, pool.Command{Op: "configure", ExpectedConfig: r.ConfigRevision, Resources: job}, start)
+	reject(t, s, c, start, pool.ErrStale)
+}
+
 func TestRecoveryDoesNotReissueAnExpiredPlacement(t *testing.T) {
 	s := setup(t, job)
 	c := request("first")
@@ -81,9 +87,7 @@ func TestRecoveryDoesNotReissueAnExpiredPlacement(t *testing.T) {
 	conflict.BuilderID = "builder-b"
 	reject(t, s, conflict, start.Add(time.Second), pool.ErrConflict)
 	data, err := json.Marshal(s)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	var restored pool.State
 	if err = json.Unmarshal(data, &restored); err != nil {
 		t.Fatal(err)
@@ -177,8 +181,15 @@ func TestDrainRequiresCompleteCleanupBeforeRetireOrMove(t *testing.T) {
 		reject(t, s, invalid, now, pool.ErrInvalid)
 	}
 	receipt := verify(&pending)
+	// Persisting a receipt loses any process-local monotonic clock.
+	wall := time.Now()
+	receipt.Receipt.VerifiedAt = wall.Add(now.Sub(wall))
 	apply(t, s, receipt, now)
-	apply(t, s, receipt, now)
+	raw, err := json.Marshal(receipt)
+	requireOK(t, err)
+	var replay pool.Command
+	requireOK(t, json.Unmarshal(raw, &replay))
+	apply(t, s, replay, now)
 	apply(t, s, retire, now)
 	reject(t, s, register("worker-a", job), now, pool.ErrConflict)
 	apply(t, s, register("worker-b", job), now)
@@ -230,7 +241,7 @@ func TestSmallestResourceLimitsAdmissions(t *testing.T) {
 	huge := twoJobs
 	huge.MemoryMiB = math.MaxInt64
 	s := setup(t, huge)
-	apply(t, s, pool.Command{Op: "configure", Resources: huge}, start)
+	apply(t, s, pool.Command{Op: "configure", ExpectedConfig: s.ConfigRevision, Resources: huge}, start)
 	apply(t, s, request("first"), start)
 	c := request("next")
 	c.Resources.MemoryMiB = math.MaxInt64
@@ -324,13 +335,9 @@ func TestRejectedExpirationSurvivesClockRollback(t *testing.T) {
 		t.Fatal("accepted expired renewal", err)
 	}
 	data, err := json.Marshal(s)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	var restored pool.State
-	if err := json.Unmarshal(data, &restored); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, json.Unmarshal(data, &restored))
 	for _, cmd := range []pool.Command{renew, confirm, c} {
 		if _, err := restored.Apply(cmd, start.Add(time.Second)); !errors.Is(err, pool.ErrStale) {
 			t.Fatal("clock rollback revived expired lease", cmd.Op, err)
@@ -338,5 +345,12 @@ func TestRejectedExpirationSurvivesClockRollback(t *testing.T) {
 	}
 	if restored.Revision != rev || apply(t, &restored, pool.Command{Op: "sweep"}, p.ExpiresAt).Fenced != 1 {
 		t.Fatal("expiration changed revision or prevented later fencing")
+	}
+}
+
+func requireOK(t testing.TB, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
 	}
 }

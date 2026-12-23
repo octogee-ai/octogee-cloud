@@ -21,6 +21,7 @@ mock_data "google_compute_image" {
 }
 mock_data "google_compute_instance" {
   defaults = {
+    boot_disk      = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-boot" }]
     instance_id    = "456789012345"
     current_status = "RUNNING"
     metadata = {
@@ -28,6 +29,7 @@ mock_data "google_compute_instance" {
       octogee-boot-image-id     = "1234567890123456789"
       octogee-worker-realm      = "test-alpha"
       octogee-worker-mode       = "workspace-only"
+      octogee-state-disk-id     = "654321"
       octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
     }
     network_interface = [{ network_ip = "10.128.0.44" }]
@@ -38,6 +40,7 @@ mock_resource "google_compute_instance" {
 }
 mock_data "google_compute_disk" {
   defaults = {
+    users           = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"]
     disk_id         = "654321"
     source_image_id = "1234567890123456789"
     labels          = { role = "openshell-worker", environment = "test", openshell = "0-1-12", mode = "workspace-only" }

@@ -24,25 +24,17 @@ func TestCancelTerminatesProvider(t *testing.T) {
 func blockedProvider(t *testing.T, dir string) string {
 	t.Helper()
 	fifo := filepath.Join(dir, "hold")
-	if err := unix.Mkfifo(fifo, 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, unix.Mkfifo(fifo, 0600))
 	t.Cleanup(func() { releaseProvider(fifo) })
 	bin, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(bin, filepath.Join(dir, "probe")); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
+	requireOK(t, os.Symlink(bin, filepath.Join(dir, "probe")))
 	script := `#!/bin/sh
 cd "$XDG_CONFIG_HOME" || exit 1
 if [ -f redirect ]; then exec >/dev/null; fi
 exec ./probe -test.run=^TestControllerCrashTerminatesCLI$ blocked-provider
 `
-	if err := os.WriteFile(filepath.Join(dir, "provider"), []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.WriteFile(filepath.Join(dir, "provider"), []byte(script), 0700))
 	return fifo
 }
 
@@ -53,20 +45,14 @@ func runBlockedProvider(t *testing.T) {
 	}
 	checkProviderRestrictions(t)
 	reader, err := os.OpenFile("hold", os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer reader.Close()
-	if err := os.WriteFile("ready", []byte(strconv.Itoa(os.Getppid())), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.WriteFile("ready", []byte(strconv.Itoa(os.Getppid())), 0600))
 	var token [1]byte
 	if _, err := reader.Read(token[:]); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile("mutation", nil, 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.WriteFile("mutation", nil, 0600))
 }
 
 func assertBlockedProviderStops(t *testing.T, redirect bool, want error, interrupt func(int, context.CancelFunc)) {
@@ -76,9 +62,7 @@ func assertBlockedProviderStops(t *testing.T, redirect bool, want error, interru
 	c.config.Binary = filepath.Join(dir, "provider")
 	fifo := blockedProvider(t, dir)
 	if redirect {
-		if err := os.WriteFile(filepath.Join(dir, "redirect"), nil, 0600); err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, os.WriteFile(filepath.Join(dir, "redirect"), nil, 0600))
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -87,9 +71,7 @@ func assertBlockedProviderStops(t *testing.T, redirect bool, want error, interru
 	for {
 		if ready, err := os.ReadFile(filepath.Join(dir, "ready")); err == nil && len(ready) != 0 {
 			pid, err := strconv.Atoi(string(ready))
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			interrupt(pid, cancel)
 			break
 		}
@@ -140,9 +122,7 @@ echo attempting > attempt
 echo response
 exit 0
 `
-			if err := os.WriteFile(c.config.Binary, []byte(script), 0700); err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, os.WriteFile(c.config.Binary, []byte(script), 0700))
 			_, err := c.command(t.Context(), "workspace", "list")
 			if _, statErr := os.Stat(filepath.Join(dir, "attempt")); statErr != nil {
 				t.Fatal("fixture never attempted the background launch", statErr)
@@ -165,9 +145,7 @@ func TestProviderCannotDetach(t *testing.T) {
 	if errors.Is(err, exec.ErrNotFound) {
 		t.Skip("detached-helper fixture requires python3")
 	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	c.config.Binary = filepath.Join(dir, "detach")
 	// Redirect all inherited descriptors before the leader reports success.
 	// Process-group cancellation alone cannot reach the new session.
@@ -186,9 +164,7 @@ if os.fork() == 0:
 while not os.path.exists("ready"):
     time.sleep(.005)
 `
-	if err := os.WriteFile(c.config.Binary, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.WriteFile(c.config.Binary, []byte(script), 0700))
 	if _, err := c.command(t.Context(), "workspace", "list"); err == nil {
 		t.Error("accepted detached helper")
 	}
@@ -213,8 +189,7 @@ func TestControllerCrashTerminatesCLI(t *testing.T) {
 		return
 	}
 	if dir := os.Getenv(crashDirKey); dir != "" {
-		c := processClient(t)
-		c.config.ClientTLSDir = dir
+		c := processClientAt(t, dir)
 		c.config.Binary = filepath.Join(dir, "provider")
 		_, _ = c.command(t.Context(), "workspace", "list")
 		return
@@ -223,18 +198,21 @@ func TestControllerCrashTerminatesCLI(t *testing.T) {
 }
 
 func crashController(t *testing.T, beforeCrash func(controller, supervisor int)) {
+	crashDuring(t, "TestControllerCrashTerminatesCLI", func(pid, supervisor int, _ string) {
+		if beforeCrash != nil {
+			beforeCrash(pid, supervisor)
+		}
+	})
+}
+func crashDuring(t *testing.T, name string, beforeCrash func(int, int, string)) {
 	t.Helper()
 	dir := t.TempDir()
 	fifo := blockedProvider(t, dir)
 	bin, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	proc := exec.Command(bin, "-test.run=^TestControllerCrashTerminatesCLI$")
+	requireOK(t, err)
+	proc := exec.Command(bin, "-test.run=^"+name+"$")
 	proc.Env = append(os.Environ(), crashDirKey+"="+dir)
-	if err := proc.Start(); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, proc.Start())
 	defer func() {
 		if proc.ProcessState == nil {
 			_ = proc.Process.Kill()
@@ -245,12 +223,8 @@ func crashController(t *testing.T, beforeCrash func(controller, supervisor int))
 	for {
 		if ready, err := os.ReadFile(filepath.Join(dir, "ready")); err == nil && len(ready) != 0 {
 			pid, err := strconv.Atoi(string(ready))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if beforeCrash != nil {
-				beforeCrash(proc.Process.Pid, pid)
-			}
+			requireOK(t, err)
+			beforeCrash(proc.Process.Pid, pid, dir)
 			break
 		}
 		if time.Now().After(deadline) {
@@ -258,9 +232,7 @@ func crashController(t *testing.T, beforeCrash func(controller, supervisor int))
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if err := proc.Process.Kill(); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, proc.Process.Kill())
 	_ = proc.Wait()
 	assertProviderStopped(t, fifo)
 	if _, err := os.Stat(filepath.Join(dir, "mutation")); !os.IsNotExist(err) {
@@ -276,9 +248,7 @@ func assertProviderStopped(t *testing.T, fifo string) {
 		if errors.Is(err, unix.ENXIO) {
 			return
 		}
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, err)
 		if time.Now().After(deadline) {
 			_, _ = writer.WriteString("finish\n")
 			writer.Close()

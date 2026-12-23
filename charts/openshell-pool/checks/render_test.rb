@@ -60,7 +60,7 @@ class PoolChart < Minitest::Test
   end
 
   def test_digest_pinned_image_components
-    %w[repo/pool/ repo/a//pool repo/./pool repo/pool. repo/-pool repo-/pool repo/a___b repo/a..b].each do |path|
+    %w[repo/pool/ repo/a//pool repo/./pool repo/pool. repo/-pool invalid_repo/pool repo-/pool repo/a___b repo/a..b].each do |path|
       render(fixture.merge('image' => fixture['image'].sub('octogee/pool',path)), reject: true)
     end
     render(fixture.merge('image' => fixture['image'].sub('octogee/pool','repo/' + 'a'*256)), reject: true)

@@ -39,12 +39,19 @@ func (cfg Config) ValidateCredentials(now time.Time) error {
 	if cfg.CredentialCheck == nil {
 		return nil
 	}
-	return (*cfg.CredentialCheck)(now)
+	check := *cfg.CredentialCheck
+	if check == nil {
+		return errCLI
+	}
+	return check(now)
 }
 
 // Target comes from a durable reservation. Subject is the gateway attribution,
 // never the principal granted access. Pin WorkspaceID once Ensure succeeds.
 type Target struct {
+	// Remember the first observed ID even when a later inventory read
+	// fails. The controller persists it before allowing a retry.
+	ObserveWorkspace                                    func(string) `json:"-"`
 	Realm, Workspace, Subject, PlacementID, WorkspaceID string
 	Generation                                          uint64
 }
@@ -245,7 +252,7 @@ func (c *Client) inventory(ctx context.Context, t Target, creating bool) (*works
 		}
 		if w.Name == t.Workspace {
 			found = w
-		} else if attributedTo(w, t) {
+		} else if w.Labels["placement"] == t.PlacementID {
 			// A lost create reply leaves no provider ID to pin. Contradictory
 			// names defeat both absence and uniqueness, even on inactive rows
 			// or rows with extra labels that could never be adopted.
@@ -255,15 +262,23 @@ func (c *Client) inventory(ctx context.Context, t Target, creating bool) (*works
 	if !sentinel || found == nil && ids[t.WorkspaceID] {
 		return nil, nil, errScope
 	}
+	if found != nil && !sameIdentity(found, t) {
+		return nil, nil, errIdentity
+	}
+	// Preserve the first unambiguous ID even if the subsequent sentinel
+	// read fails. No grant or removal is authorized without that proof.
+	if found != nil && t.WorkspaceID == "" && t.ObserveWorkspace != nil {
+		t.ObserveWorkspace(found.ID)
+	}
+	if found != nil && found.Status != "Active" {
+		return nil, nil, errIdentity
+	}
 	proof, err := c.members(ctx, cfg.SentinelName)
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(proof) != 0 {
 		return nil, nil, errScope
-	}
-	if found != nil && !matches(found, t) {
-		return nil, nil, errIdentity
 	}
 	// Default workspace page size on v0.1.12 is 100, including the marker.
 	if creating && found == nil && len(rows) >= 100 {
@@ -277,8 +292,9 @@ func attributedTo(w *workspace, t Target) bool {
 		w.Labels["placement"] == t.PlacementID && w.Labels["epoch"] == strconv.FormatUint(t.Generation, 10)
 }
 
-func matches(w *workspace, t Target) bool {
-	return len(w.Labels) == 4 && attributedTo(w, t) && w.Name == t.Workspace && w.Status == "Active" &&
+func matches(w *workspace, t Target) bool { return w.Status == "Active" && sameIdentity(w, t) }
+func sameIdentity(w *workspace, t Target) bool {
+	return len(w.Labels) == 4 && attributedTo(w, t) && w.Name == t.Workspace &&
 		identifier.MatchString(w.ID) && (t.WorkspaceID == "" || w.ID == t.WorkspaceID)
 }
 
@@ -402,7 +418,25 @@ func (c *Client) setMember(ctx context.Context, t Target, want bool) error {
 
 // Ensure reconciles an empty, uniquely attributed workspace and user grant.
 // After an ambiguous create only the same placement and epoch may adopt it.
-func (c *Client) Ensure(ctx context.Context, t Target) (string, error) {
+// Retain a nonempty ID even on error and pin it on every retry.
+func (c *Client) Ensure(ctx context.Context, t Target) (id string, err error) {
+	if t.WorkspaceID == "" {
+		observe := t.ObserveWorkspace
+		var observedID string
+		t.ObserveWorkspace = func(uid string) {
+			if observedID == "" {
+				observedID = uid
+				if observe != nil {
+					observe(uid)
+				}
+			}
+		}
+		defer func() {
+			if err != nil {
+				id = observedID
+			}
+		}()
+	}
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	w, observed, err := c.inventory(ctx, t, true)
@@ -418,7 +452,21 @@ func (c *Client) Ensure(ctx context.Context, t Target) (string, error) {
 		w = new(workspace)
 		// A subsequent get could repeat a conflicting provider ID. Check it
 		// against the complete inventory before authorizing any grant.
-		if err != nil || decodeEvidence(raw, w) != nil || !matches(w, t) || observed[w.ID] {
+		if err != nil || decodeEvidence(raw, w) != nil || !sameIdentity(w, t) || observed[w.ID] {
+			return "", errPending
+		}
+		if t.ObserveWorkspace != nil {
+			t.ObserveWorkspace(w.ID)
+		}
+		if w.Status != "Active" {
+			return "", errPending
+		}
+		t.WorkspaceID = w.ID
+		pinned, _, err := c.inventory(ctx, t, false)
+		if err != nil {
+			return "", err
+		}
+		if pinned == nil {
 			return "", errPending
 		}
 	}
@@ -444,6 +492,11 @@ func (c *Client) Remove(ctx context.Context, t Target) error {
 	w, _, err := c.inventory(ctx, t, false)
 	if err != nil || w == nil {
 		return err
+	}
+	// A lost revoke response must leave the caller able to recognize
+	// this exact workspace on retry, even if its name is reused.
+	if t.WorkspaceID == "" && t.ObserveWorkspace == nil {
+		return errIdentity
 	}
 	t.WorkspaceID = w.ID
 	if err := c.setMember(ctx, t, false); err != nil {

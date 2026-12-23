@@ -34,6 +34,14 @@ run "disabled_remains_inert" {
 run "private_worker" {
   command = plan
   assert {
+    condition = (one(google_project_iam_custom_role.instance_reader[0].permissions) == "compute.instances.get" &&
+      one(google_project_iam_custom_role.disk_reader[0].permissions) == "compute.disks.get" &&
+      google_compute_disk_iam_member.identity["alpha"].name == "openshell-test-alpha-state" &&
+      google_compute_instance_iam_member.identity["alpha"].instance_name == "openshell-test-alpha" &&
+    google_compute_instance_iam_member.identity["alpha"].member == google_compute_disk_iam_member.identity["alpha"].member)
+    error_message = "Scope identity checks to each worker's own instance and state disk."
+  }
+  assert {
     condition     = local.worker_routes["alpha"].realm == "test-alpha" && local.worker_routes["alpha"].address == "10.128.0.44"
     error_message = "Must publish the reserved private route."
   }
@@ -46,7 +54,7 @@ run "private_worker" {
       vm.metadata["octogee-worker-mode"] == "workspace-only" &&
       vm.metadata["octogee-bootstrap-version"] == "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" &&
       vm.metadata["block-project-ssh-keys"] == "true" && !contains(keys(vm.metadata), "startup-script") &&
-      length(vm.attached_disk) == 1 && vm.attached_disk[0].device_name == "openshell-state" &&
+      google_compute_attached_disk.state["alpha"].device_name == "openshell-state" &&
     !vm.boot_disk[0].auto_delete])
     error_message = "Worker must be private and shielded, with durable state and no embedded bootstrap script."
   }
@@ -213,6 +221,7 @@ run "reject_live_realm_drift" {
         octogee-boot-image-id     = "1234567890123456789"
         octogee-worker-realm      = "changed"
         octogee-worker-mode       = "workspace-only"
+        octogee-state-disk-id     = "654321"
         octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
       }
       network_interface = [{ network_ip = "10.128.0.44" }]
@@ -236,6 +245,7 @@ run "reject_live_address_drift" {
         octogee-boot-image-id     = "1234567890123456789"
         octogee-worker-realm      = "test-alpha"
         octogee-worker-mode       = "workspace-only"
+        octogee-state-disk-id     = "654321"
         octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
       }
       network_interface = [{ network_ip = "10.128.0.53" }]
@@ -259,6 +269,7 @@ run "reject_live_instance_id_drift" {
         octogee-boot-image-id     = "1234567890123456789"
         octogee-worker-realm      = "test-alpha"
         octogee-worker-mode       = "workspace-only"
+        octogee-state-disk-id     = "654321"
         octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
       }
       network_interface = [{ network_ip = "10.128.0.44" }]
@@ -277,7 +288,7 @@ run "reject_simultaneous_rotation_and_promotion" {
       alpha = merge(var.workers.alpha, { bootstrap_version = 8, promotion = { instance_id = "456789012345", bootstrap_version = 8 } })
     }
   }
-  expect_failures = [data.google_compute_instance.promoted["alpha"]]
+  expect_failures = [data.google_compute_instance.promoted["alpha"], data.google_compute_instance.stopping["alpha"]]
 }
 
 run "reject_substituted_state_disk" {
@@ -300,10 +311,76 @@ run "reject_missing_live_image" {
         octogee-worker-id         = "alpha"
         octogee-worker-realm      = "test-alpha"
         octogee-worker-mode       = "workspace-only"
+        octogee-state-disk-id     = "654321"
         octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1"
       }
       network_interface = [{ network_ip = "10.128.0.44" }]
     }
   }
   expect_failures = [data.google_compute_instance.promoted["alpha"]]
+}
+
+run "reject_stale_promotion_after_state_restore" {
+  command   = plan
+  state_key = "restore"
+  variables {
+    workers = { alpha = merge(var.workers.alpha, { state_disk_id = "654333" }) }
+  }
+  override_data {
+    target = data.google_compute_disk.initialized["alpha"]
+    values = { disk_id = "654333" }
+  }
+  override_resource {
+    target = google_compute_disk.state["alpha"]
+    values = { disk_id = "654333" }
+  }
+  expect_failures = [data.google_compute_instance.promoted["alpha"]]
+}
+
+override_resource {
+  target = google_compute_disk.boot["alpha"]
+  values = { disk_id = "654320", source_image_id = "1234567890123456789", self_link = "original" }
+}
+override_data {
+  target = data.google_compute_disk.boot_attached["alpha"]
+  values = { disk_id = "654320", source_image_id = "1234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"] }
+}
+override_data {
+  target = data.google_compute_disk.retained_boot["alpha"]
+  values = { disk_id = "654320", source_image_id = "1234567890123456789", users = ["https://www.googleapis.com/compute/v1/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"], labels = { role = "openshell-worker", environment = "test", mode = "workspace-only", openshell = "0-1-12" } }
+}
+
+run "deny_running_rotation" {
+  command = plan
+  variables {
+    workers = { alpha = merge(var.workers.alpha, { promotion = null, bootstrap_version = 8 }) }
+  }
+  expect_failures = [data.google_compute_instance.stopping["alpha"]]
+}
+
+run "deny_simultaneous_withdrawal_and_maintenance" {
+  command = plan
+  variables {
+    workers = { alpha = merge(var.workers.alpha, { promotion = null, maintenance = true, drained_instance_id = "456789012345" }) }
+  }
+  override_data {
+    target = data.google_compute_instance.stopping["alpha"]
+    values = { instance_id = "456789012345", current_status = "RUNNING", attached_disk = [], boot_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-boot" }], metadata = { octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-route = "published", octogee-boot-image-id = "1234567890123456789", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" } }
+  }
+  expect_failures = [data.google_compute_instance.stopping["alpha"]]
+}
+
+run "deny_direct_retirement" {
+  command = plan
+  variables { workers = { alpha = merge(var.workers.alpha, { promotion = null, retired = true }) } }
+  override_data {
+    target = data.google_compute_instance.stopping["alpha"]
+    values = { current_status = "TERMINATED", deletion_protection = true, attached_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-state" }], boot_disk = [{ source = "projects/example-test/zones/us-central1-a/disks/openshell-test-alpha-boot" }], metadata = { octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-route = "published", octogee-boot-image-id = "1234567890123456789", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" } }
+  }
+  expect_failures = [data.google_compute_instance.stopping["alpha"]]
+}
+run "reject_detaching_running_vm" {
+  command = plan
+  variables { workers = { alpha = merge(var.workers.alpha, { promotion = null, maintenance = true, detach_state = true, drained_instance_id = "456789012345" }) } }
+  expect_failures = [data.google_compute_instance.stopping["alpha"]]
 }

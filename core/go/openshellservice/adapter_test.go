@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,16 +30,35 @@ func processServiceAt(t testing.TB, dir string) *Service {
 	}
 	s := configured(t)
 	path, err := filepath.Abs("../openshellworker/testdata/fixture.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	client, err := worker.New(worker.Config{Realm: "realm", Binary: path, Gateway: "openshell", Endpoint: "https://worker.invalid:17670",
 		ClientTLSDir: dir, AdminSubject: "admin", AdminRole: "admin", IdentityProvider: "mtls", SentinelName: "inventory-sentinel", SentinelID: "marker"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	s.routes["node"] = route{"realm", client}
 	return s
+}
+
+func TestRestartAfterConfirmation(t *testing.T) {
+	s := processService(t)
+	ctx := t.Context()
+	// Check at commit, before any independent release can run.
+	s.mustExec(t, ctx, `CREATE FUNCTION openshell_test.assert_released() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN IF EXISTS(SELECT FROM openshell_test.provider_writes WHERE placement=NEW.id)
+ OR NOT EXISTS(SELECT FROM openshell_test.provider_identity WHERE placement=NEW.id AND workspace_id=NEW.body->>'workspaceId')
+ THEN RAISE EXCEPTION 'guard retained'; END IF; RETURN NULL; END $$;
+ CREATE CONSTRAINT TRIGGER released AFTER UPDATE ON openshell_test.placements DEFERRABLE INITIALLY DEFERRED
+ FOR EACH ROW WHEN (NEW.body->>'phase'='active' OR NEW.removed_at IS NOT NULL) EXECUTE FUNCTION openshell_test.assert_released()`)
+	s.mustCommand(t, ctx, request(0))
+	requireOK(t, s.Reconcile(ctx, "p0"))
+	restarted, err := New(ctx, s.db, testRoutes())
+	requireOK(t, err)
+	st, err := restarted.Inspect(ctx, "p0")
+	if err != nil || st.Placement.Phase != "active" {
+		t.Fatal(st, err)
+	}
+	s.mustCommand(t, ctx, pool.Command{Op: "release", PlacementID: "p0", WorkerID: "node", Realm: "realm", Epoch: 1})
+	requireOK(t, s.Reconcile(ctx, "p0"))
+	requireOK(t, s.Recheck(ctx, "p0", 0))
 }
 
 func roundTrip(t testing.TB, s *Service, i int, check bool) {
@@ -128,15 +148,37 @@ func (c delayedConfirmation) Ensure(ctx context.Context, t worker.Target) (strin
 	return id, c.onCreated(ctx)
 }
 
+func TestReplacementAfterCreateIsNeverAdoptedOrRemoved(t *testing.T) {
+	dir := t.TempDir()
+	s := processServiceAt(t, dir)
+	ctx := t.Context()
+	c := request(29)
+	s.mustCommand(t, ctx, c)
+	requireOK(t, os.WriteFile(filepath.Join(dir, "replace-on-create"), nil, 0600))
+	for range 2 {
+		if err := s.Reconcile(ctx, c.PlacementID); err == nil {
+			t.Fatal("adopted replacement")
+		}
+	}
+	s.mustCommand(t, ctx, pool.Command{Op: "release", PlacementID: c.PlacementID, Epoch: 1, Realm: "realm", WorkerID: "node"})
+	if err := s.Reconcile(ctx, c.PlacementID); err == nil {
+		t.Fatal("removed replacement")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "fixture-member")); !os.IsNotExist(err) {
+		t.Fatal("replacement received a grant", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "fixture-workspace")); err != nil || !strings.Contains(string(data), "replacement-id") {
+		t.Fatal("replacement missing", err)
+	}
+}
+
 func TestLateCLIConfirmation(t *testing.T) {
 	s := processService(t)
 	c := request(3)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	r, err := s.Command(ctx, c)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	p := r.Placement
 	var fenced bool
 	s.routes["node"] = route{"realm", delayedConfirmation{
@@ -164,13 +206,12 @@ func TestLateCLIConfirmation(t *testing.T) {
 // A provider can finish creating a workspace after an initial inventory
 // already showed absence. A new scan must invalidate the previous evidence.
 func TestLateProviderMaterialization(t *testing.T) {
-	s := processService(t)
+	dir := t.TempDir()
+	s := processServiceAt(t, dir)
 	ctx := t.Context()
 	c := request(14)
 	r, err := s.Command(ctx, c)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	p := r.Placement
 	if _, err = s.Command(ctx, pool.Command{Op: "release", PlacementID: p.PlacementID, WorkerID: p.WorkerID, Realm: p.Realm, Epoch: p.Epoch}); err != nil {
 		t.Fatal(err)
@@ -187,22 +228,34 @@ func TestLateProviderMaterialization(t *testing.T) {
 	if _, err = s.routes["node"].client.Ensure(ctx, target); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Recheck(ctx, p.PlacementID); err != nil {
+	if err = s.Recheck(ctx, p.PlacementID, first.Placement.RemovalGeneration); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.Verify(ctx, proof); !errors.Is(err, pool.ErrConflict) {
 		t.Fatal("accepted stale observation", err)
 	}
+	for _, name := range []string{"fixture-workspace", "fixture-member"} {
+		if data, err := os.ReadFile(filepath.Join(dir, name)); err != nil || len(data) > 0 {
+			t.Fatal("provider evidence survived recheck", name, err)
+		}
+	}
 	st, err := s.Inspect(ctx, p.PlacementID)
 	if err != nil || st.RemovedAt == nil || !st.RemovedAt.After(*first.RemovedAt) {
 		t.Fatal(st, err)
 	}
-	proof.RemovalGeneration = st.Placement.RemovalGeneration
+	if err = s.Recheck(ctx, p.PlacementID, first.Placement.RemovalGeneration); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("retried an already completed recheck", err)
+	}
 	proof.VerifiedAt = *st.RemovedAt
+	proof.RemovalGeneration = first.Placement.RemovalGeneration
+	if _, err = s.Verify(ctx, proof); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("accepted stale removal generation at current timestamp", err)
+	}
+	proof.RemovalGeneration = st.Placement.RemovalGeneration
 	if _, err = s.Verify(ctx, proof); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Recheck(ctx, p.PlacementID); !errors.Is(err, pool.ErrStale) {
+	if err = s.Recheck(ctx, p.PlacementID, st.Placement.RemovalGeneration); !errors.Is(err, pool.ErrStale) {
 		t.Fatal("rechecked retired generation", err)
 	}
 }
@@ -210,12 +263,8 @@ func TestLateProviderMaterialization(t *testing.T) {
 func confirmedLease(t *testing.T, s *Service) pool.Command {
 	t.Helper()
 	c := request(15)
-	if _, err := s.Command(t.Context(), c); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Reconcile(t.Context(), c.PlacementID); err != nil {
-		t.Fatal(err)
-	}
+	s.mustCommand(t, t.Context(), c)
+	requireOK(t, s.Reconcile(t.Context(), c.PlacementID))
 	status, err := s.Inspect(t.Context(), c.PlacementID)
 	if err != nil || status.Placement.Phase != "active" {
 		t.Fatal(status, err)
@@ -331,9 +380,7 @@ func TestBlockedCreateStopsAtReservationExpiry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	c := request(32)
-	if _, err := s.Command(ctx, c); err != nil {
-		t.Fatal(err)
-	}
+	s.mustCommand(t, ctx, c)
 	provider := &blockedCreate{backend: s.routes["node"].client}
 	s.routes["node"] = route{"realm", provider}
 	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements
@@ -341,8 +388,17 @@ func TestBlockedCreateStopsAtReservationExpiry(t *testing.T) {
  WHERE id=$1`, c.PlacementID); err != nil {
 		t.Fatal(err)
 	}
-	latest := time.Now().Add(500 * time.Millisecond)
-	if err := s.Reconcile(ctx, c.PlacementID); !errors.Is(err, context.DeadlineExceeded) || provider.deadline.IsZero() || provider.deadline.After(latest) {
+	before := time.Now()
+	var remaining int64
+	if err := s.db.QueryRow(ctx, `SELECT (extract(epoch FROM
+ ((body->>'expiresAt')::timestamptz-clock_timestamp()))*1000000)::bigint
+ FROM openshell_test.placements WHERE id=$1`, c.PlacementID).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	budget := time.Duration(remaining) * time.Microsecond
+	earliest := before.Add(budget - 100*time.Millisecond)
+	latest := time.Now().Add(budget + time.Microsecond)
+	if err := s.Reconcile(ctx, c.PlacementID); !errors.Is(err, context.DeadlineExceeded) || provider.deadline.Before(earliest) || provider.deadline.After(latest) {
 		t.Fatalf("provider outlived remaining lease: deadline %v, latest %v, error %v", provider.deadline, latest, err)
 	}
 	state, err := s.Inspect(t.Context(), c.PlacementID)

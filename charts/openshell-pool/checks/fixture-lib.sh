@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154,SC2329 # sourced by startup.sh
+
+# Keep the create client alive until the daemon answers. Bash defers the
+# parent's trap through this foreground operation so the label is visible
+# before cleanup. Avoid command substitution around the protected section.
+create_owned() (
+  # GNU timeout establishes a separate process group. Even clients
+  # that reset TERM handlers can finish before shell cleanup runs.
+  # Keep the output inode locked through timeout and the Docker client.
+  # If this shell dies, the supervisor waits on that inode before listing.
+  exec python3 -I -c '
+import fcntl, os, sys
+fcntl.flock(1, fcntl.LOCK_EX)
+os.execvp("timeout", ["timeout", "--kill-after=1", "2", "docker", *sys.argv[1:]])
+' "$@" > "$work/created"
+)
+
+wait_container() {
+  timeout --foreground --kill-after=1 20 docker wait "$1"
+}
+
+# List by our independent UUID to recover IDs even if a signal interrupted
+# creation. Remove only immutable IDs and require a successful empty listing.
+# shellcheck disable=SC2329 # Called from EXIT cleanup
+remove_owned() {
+  local kind=$1 id=$2 ids
+  local -a args=() listing=()
+  if [[ "$kind" == container ]]; then args=(--force); listing=(--all); fi
+  for _ in 1 2 3 4; do
+    if [[ "$id" =~ ^[a-f0-9]{64}$ ]]; then
+      timeout --foreground --kill-after=1 2 docker "$kind" rm ${args[@]+"${args[@]}"} "$id" >/dev/null 2>&1 || true
+    fi
+    if ids=$(timeout --foreground --kill-after=1 2 docker "$kind" ls --no-trunc --quiet --filter "label=fixture-owner=$owner" ${listing[@]+"${listing[@]}"}); then
+      [[ -n "$ids" ]] || return 0
+      id=$ids
+    fi
+    sleep 0.2
+  done
+  echo "Could not confirm fixture $kind cleanup" >&2
+  return 1
+}
+# shellcheck disable=SC2329 # Registered by trap
+cleanup() {
+  local status=$?
+  trap '' TERM INT HUP
+  local alive=false unconfirmed=false
+  if ! remove_owned container "$container_id"; then
+    unconfirmed=true
+    if (( status == 0 )); then status=1; fi
+  fi
+  if ! remove_owned network "$network_id"; then
+    unconfirmed=true
+    if (( status == 0 )); then status=1; fi
+  fi
+  if [[ -e "$work/db/postmaster.pid" ]] && ! pg_ctl -D "$work/db" -m fast -t 1 -w stop >/dev/null; then
+    if (( status == 0 )); then status=1; fi
+    if pg_ctl -D "$work/db" status >/dev/null; then
+      pg_ctl -D "$work/db" -m immediate -t 1 -w stop >/dev/null || true
+      if pg_ctl -D "$work/db" status >/dev/null; then alive=true; fi
+    fi
+  fi
+  if [[ $alive == false && $unconfirmed == false ]] && ! rm -rf -- "$work"; then
+    if (( status == 0 )); then status=1; fi
+  fi
+  exit "$status"
+}

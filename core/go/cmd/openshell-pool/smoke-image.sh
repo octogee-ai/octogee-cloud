@@ -12,8 +12,21 @@ if [ "$(docker image inspect --format '{{.Config.User}}' "$image")" != '65532:65
     exit 1
 fi
 
+fixtures=$(dirname "$0")/../../../../charts/openshell-pool/checks/fixtures.py
+owner=$(python3 -I -c 'import uuid; print(uuid.uuid4())')
+cleanup() {
+    status=$?
+    trap '' HUP INT TERM
+    python3 -I "$fixtures" --remove-smoke "$owner" || status=1
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+trap 'exit 130' INT
+
 run_isolated() {
-    docker run --pull=never --rm --read-only --network=none --cap-drop=ALL \
+    timeout --foreground --kill-after=2 15 docker run --label "fixture-owner=$owner" --pull=never --rm --read-only --network=none --cap-drop=ALL \
         --security-opt=no-new-privileges --pids-limit=128 --memory=384m "$@"
 }
 

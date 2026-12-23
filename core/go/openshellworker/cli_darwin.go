@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // Darwin is only for local qualification. Even if the CLI resolves an
@@ -50,6 +52,7 @@ func isolatedCLI(_ context.Context, binary string, args []string) *exec.Cmd {
 	// runCLI owns cancellation and reaping. CommandContext's WaitDelay
 	// could kill a stalled supervisor without killing its provider.
 	cmd := exec.Command(self, append([]string{strconv.Itoa(os.Getpid()), binary}, args...)...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Args[0] = guard
 	return cmd
 }
@@ -57,6 +60,10 @@ func isolatedCLI(_ context.Context, binary string, args []string) *exec.Cmd {
 // EOF on the private pipe signals controller death. Explicit cancellation
 // kills the whole private process group even when its supervisor is stopped.
 func runCLI(ctx context.Context, cmd *exec.Cmd) error {
+	return supervise(ctx, cmd, syscall.Kill)
+}
+
+func supervise(ctx context.Context, cmd *exec.Cmd, signal func(int, syscall.Signal) error) error {
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		return err
@@ -81,10 +88,10 @@ func runCLI(ctx context.Context, cmd *exec.Cmd) error {
 		return err
 	}
 	// Keep the guard PID reserved through the last possible group signal
-	// by joining cancellation before Wait. It may still be entering setsid.
+	// by joining cancellation before Wait. Start established the session.
 	killGroup := func() {
-		_ = cmd.Process.Kill()
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = writer.Close() // Independent EOF fallback if signaling fails.
+		_ = signal(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	stopped := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
@@ -112,7 +119,7 @@ func runCLI(ctx context.Context, cmd *exec.Cmd) error {
 // must still be able to terminate the entire proof. Never signal a group
 // inherited from the caller or identified by an argument.
 func guardSession() int {
-	sid, err := syscall.Setsid()
+	sid, err := unix.Getsid(0)
 	if err != nil || sid <= 1 || sid != os.Getpid() || syscall.Getpgrp() != sid {
 		return 126
 	}
@@ -130,6 +137,9 @@ func guardSession() int {
 		_ = syscall.Kill(-sid, syscall.SIGKILL)
 	}()
 	if err := cmd.Run(); err != nil {
+		// A provider may still hold stdout open. Terminate the private
+		// group while we own its ID, without waiting for controller EOF.
+		_ = syscall.Kill(-sid, syscall.SIGKILL)
 		return 126
 	}
 	return 0

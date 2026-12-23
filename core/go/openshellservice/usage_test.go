@@ -3,6 +3,7 @@ package openshellservice
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,9 +18,7 @@ func journal(t testing.TB) (*Service, usage.Query, []usage.Event) {
 	// A historical, already fenced placement may have delayed observations.
 	at := time.Now().UTC().Add(-90 * time.Second).Truncate(time.Millisecond)
 	p := pool.Placement{PlacementID: "lease", Epoch: 3, TenantID: "owner", BuilderID: "builder", WorkerID: "node", Phase: "fenced", WorkspaceID: "uid", ReservedAt: at.Add(-time.Second), ConfirmedAt: at, ExpiresAt: at.Add(119 * time.Second), FencedAt: at.Add(60 * time.Second)}
-	if _, err := s.db.Exec(t.Context(), "insert into openshell_test.placements(id,body) values ($1,$2)", p.PlacementID, p); err != nil {
-		t.Fatal(err)
-	}
+	s.mustExec(t, t.Context(), "insert into openshell_test.placements(id,body) values ($1,$2)", p.PlacementID, p)
 	q := usage.Query{TenantID: p.TenantID, BuilderID: p.BuilderID, Environment: "test", FromMS: at.UnixMilli(), ToMS: at.UnixMilli() + 60000}
 	a := usage.Event{Version: 1, Environment: "test", TenantID: q.TenantID, BuilderID: q.BuilderID, WorkerID: p.WorkerID, BootID: "boot", Sequence: 1, PlacementID: p.PlacementID, Epoch: 3, WorkloadID: "w", SessionID: "s", AttemptID: "attempt", Kind: usage.SessionStart, UnixMS: q.FromMS, MonotonicMS: 20000}
 	b := a
@@ -33,9 +32,7 @@ func TestUsageActivePlacementWithoutFence(t *testing.T) {
 	s := configured(t)
 	ctx := t.Context()
 	r, err := s.Command(ctx, request(1))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	p := r.Placement
 	if _, err := s.apply(ctx, pool.Command{Op: "confirm", WorkerID: p.WorkerID, Realm: p.Realm, PlacementID: p.PlacementID, Epoch: p.Epoch, WorkspaceID: "uid"}); err != nil {
 		t.Fatal(err)
@@ -50,9 +47,7 @@ func TestUsageActivePlacementWithoutFence(t *testing.T) {
 	start := usage.Event{Version: 1, Environment: q.Environment, TenantID: q.TenantID, BuilderID: q.BuilderID, WorkerID: p.WorkerID, BootID: "boot", Sequence: 1, PlacementID: p.PlacementID, Epoch: int64(p.Epoch), AttemptID: "attempt", SessionID: "s", WorkloadID: "w", Kind: usage.SessionStart, UnixMS: q.FromMS, MonotonicMS: 100}
 	stop := start
 	stop.Sequence, stop.Kind, stop.UnixMS, stop.MonotonicMS = 2, usage.SessionStop, q.ToMS, 105
-	if err := s.Collect(ctx, p.WorkerID, []usage.Event{start, stop}); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, p.WorkerID, []usage.Event{start, stop}))
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.SessionMS != 5 || r.BuilderMS != 5 {
 		t.Fatal("serialized placement", r, err)
 	}
@@ -74,13 +69,9 @@ func TestUsageActivePlacementWithoutFence(t *testing.T) {
 func TestUsageCutoffTruncatesFractionBeforeComparison(t *testing.T) {
 	s, q, events := journal(t)
 	ctx := t.Context()
-	if err := s.Collect(ctx, "node", events); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", events))
 	st, err := s.Inspect(ctx, "lease")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	// PostgreSQL rounds the native timestamp to the next millisecond.
 	// The journal uses Go UnixMilli, which truncates it instead.
 	cutoff := time.UnixMilli(events[1].UnixMS - 1).UTC().Add(999900 * time.Nanosecond)
@@ -91,9 +82,7 @@ func TestUsageCutoffTruncatesFractionBeforeComparison(t *testing.T) {
 		} else {
 			p.ExpiresAt = cutoff
 		}
-		if _, err := s.db.Exec(ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id='lease'", p); err != nil {
-			t.Fatal(err)
-		}
+		s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id='lease'", p)
 		if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.BuilderMS != 0 || r.SessionMS != 0 {
 			t.Errorf("%s: %+v %v", field, r, err)
 		}
@@ -106,14 +95,10 @@ func TestUsageLateStartsKeepSharedBootContiguous(t *testing.T) {
 			s, q, base := journal(t)
 			ctx := t.Context()
 			st, err := s.Inspect(ctx, "lease")
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			other := st.Placement
 			other.PlacementID, other.TenantID, other.BuilderID = "second", "another", "another-builder"
-			if _, err := s.db.Exec(ctx, "INSERT INTO openshell_test.placements(id,body) VALUES($1,$2)", other.PlacementID, other); err != nil {
-				t.Fatal(err)
-			}
+			s.mustExec(t, ctx, "INSERT INTO openshell_test.placements(id,body) VALUES($1,$2)", other.PlacementID, other)
 			p := st.Placement
 			cutoff := time.UnixMilli(q.FromMS + 3).UTC()
 			if field == "fence" {
@@ -121,9 +106,7 @@ func TestUsageLateStartsKeepSharedBootContiguous(t *testing.T) {
 			} else {
 				p.ExpiresAt = cutoff
 			}
-			if _, err := s.db.Exec(ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id='lease'", p); err != nil {
-				t.Fatal(err)
-			}
+			s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id='lease'", p)
 			rows := observedSessions(q, base, 5)
 			// Keep one valid attempt, then starts on and beyond the boundary.
 			rows[2].Kind, rows[3].Kind = usage.WorkloadStart, usage.WorkloadStop
@@ -138,9 +121,7 @@ func TestUsageLateStartsKeepSharedBootContiguous(t *testing.T) {
 				rows[i].TenantID, rows[i].BuilderID, rows[i].PlacementID = other.TenantID, other.BuilderID, other.PlacementID
 			}
 			for range 2 {
-				if err := s.Collect(ctx, "node", rows); err != nil {
-					t.Fatal(err)
-				}
+				requireOK(t, s.Collect(ctx, "node", rows))
 			}
 			if r, err := s.Report(ctx, q); err != nil || r.Pending != 3 || r.SessionMS != 1 || r.BuilderMS != 1 || r.RunningMS != 0 || r.AllocatedMS != 0 {
 				t.Fatal(r, err)
@@ -157,9 +138,7 @@ func TestUsageOutOfOrderGapAndConcurrentReplay(t *testing.T) {
 	s, q, events := journal(t)
 	ctx := t.Context()
 	events[0].Sequence, events[1].Sequence = 2, 3
-	if err := s.Collect(ctx, "node", events); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", events))
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.BuilderMS != 0 {
 		t.Fatal(r, err)
 	}
@@ -209,9 +188,7 @@ func TestUsageInvalidBindingsRollbackEntireBatch(t *testing.T) {
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.BuilderMS != 0 {
 		t.Fatal(r, err)
 	}
-	if err := s.Collect(ctx, "node", events); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", events))
 	if r, err := s.Report(ctx, q); err != nil || r.BuilderMS != 1250 {
 		t.Fatal(r, err)
 	}
@@ -222,9 +199,7 @@ func TestUsageQuarantineSurvivesRetry(t *testing.T) {
 		t.Run(problem, func(t *testing.T) {
 			s, q, events := journal(t)
 			ctx := t.Context()
-			if err := s.Collect(ctx, "node", events); err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, s.Collect(ctx, "node", events))
 			bad := events[1]
 			switch problem {
 			case "collision":
@@ -369,16 +344,12 @@ func TestUsageLateStopPreservesOtherAttemptsAndResourceEvidence(t *testing.T) {
 	allocationStop.Kind, allocationStop.Sequence, allocationStop.WorkloadID = usage.AllocationStop, 8, ""
 	// Preserve the contiguous journal when the late stop fills the gap.
 	earlier := append(facts[:3:3], retained, allocation, retainedStop, allocationStop)
-	if err := s.Collect(ctx, "node", earlier); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", earlier))
 	if r, err := s.Report(ctx, q); err != nil || r.SessionMS != 0 {
 		t.Fatal(r, err)
 	}
 	for range 2 {
-		if err := s.Collect(ctx, "node", []usage.Event{late}); err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, s.Collect(ctx, "node", []usage.Event{late}))
 	}
 	q.ToMS += 10
 	if r, err := s.Report(ctx, q); err != nil || r.SessionMS != 1 || r.Pending != 1 || r.RunningMS != 59999 || r.AllocatedMS != 59999 {
@@ -386,25 +357,149 @@ func TestUsageLateStopPreservesOtherAttemptsAndResourceEvidence(t *testing.T) {
 	}
 }
 
-func TestUsageRejectsResourceFactsOutsidePlacementEvidence(t *testing.T) {
+func TestUsageExcludesPostReceiptFactsFromEvidence(t *testing.T) {
 	s, q, base := journal(t)
 	ctx := t.Context()
 	receipt := pool.Receipt{VerifiedAt: time.UnixMilli(q.ToMS + 500).UTC()}
 	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{receipt}',$1::jsonb)`, receipt); err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []string{usage.AllocationStart, usage.AllocationStop, usage.WorkloadStart, usage.WorkloadStop, usage.SessionStart, usage.SessionStop} {
+	for i, kind := range []string{usage.AllocationStart, usage.AllocationStop, usage.WorkloadStart, usage.WorkloadStop, usage.SessionStart, usage.SessionStop} {
 		e := base[1]
-		e.Kind, e.UnixMS, e.MonotonicMS = kind, q.ToMS+501, 80501
+		e.Sequence = int64(i + 1)
+		e.Kind, e.UnixMS, e.MonotonicMS = kind, q.ToMS+501+int64(i), 80501+int64(i)
 		if kind != usage.SessionStop && kind != usage.SessionStart {
 			e.SessionID = ""
 		}
 		if kind == usage.AllocationStop || kind == usage.AllocationStart {
 			e.WorkloadID = ""
 		}
-		if err := s.Collect(ctx, "node", []usage.Event{e}); !errors.Is(err, pool.ErrStale) {
+		if err := s.Collect(ctx, "node", []usage.Event{e}); err != nil {
 			t.Fatal(kind, err)
 		}
+	}
+	q.ToMS += 2000
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.BuilderMS != 0 || r.RunningMS != 0 || r.AllocatedMS != 0 || r.SessionMS != 0 || len(r.Sessions) != 0 {
+		t.Fatal(r, err)
+	}
+}
+
+func TestLegacyCollectorAfterMigration(t *testing.T) {
+	s, q, events := journal(t)
+	ctx := t.Context()
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest)
+ VALUES ('node', 'boot', $1, 2, 2)`, events[0].UnixMS-events[0].MonotonicMS)
+	for _, e := range events {
+		s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
+ VALUES('node','boot',$1,'owner','builder',$2,$3)`, e.Sequence, e.MonotonicMS, e)
+	}
+	var floor time.Time
+	if err := s.db.QueryRow(ctx, "SELECT "+usageFloor).Scan(&floor); err != nil || floor.UnixMilli() != events[1].UnixMS {
+		t.Fatal("legacy clock not maintained", floor, err)
+	}
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_post_receipt VALUES ('node','boot',1),('node','boot',2)`)
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.BuilderMS != 0 {
+		t.Fatal("legacy markers ignored", r, err)
+	}
+}
+
+func TestReportSkipsLargeExcludedHistory(t *testing.T) {
+	s, q, events := journal(t)
+	ctx := t.Context()
+	requireOK(t, s.Collect(ctx, "node", events))
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body,excluded)
+ SELECT 'node','boot',i,'owner','builder',$2,$1::jsonb||jsonb_build_object('sequence',i),true FROM generate_series(3,50003) i`, events[1], events[1].MonotonicMS)
+	s.mustExec(t, ctx, "ANALYZE openshell_test.usage_events")
+	var plan string
+	if err := s.db.QueryRow(ctx, `EXPLAIN (FORMAT JSON) SELECT body FROM openshell_test.usage_events WHERE tenant='owner' AND builder='builder' AND NOT excluded LIMIT 50001`).Scan(&plan); err != nil || !strings.Contains(plan, "os_usage_visible") {
+		t.Fatal("visible history not indexed", err, plan)
+	}
+	if r, err := s.Report(ctx, q); err != nil || r.BuilderMS != 1250 || r.Pending != 0 {
+		t.Fatal(r, err)
+	}
+}
+
+func TestReceiptExclusionBoundToPayloadAcrossDisputes(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		t.Run(fmt.Sprint(reverse), func(t *testing.T) {
+			s, q, base := journal(t)
+			ctx := t.Context()
+			valid := base[1]
+			rejected := valid
+			rejected.PlacementID, rejected.TenantID = "retired", "former"
+			receipt := pool.Receipt{VerifiedAt: time.UnixMilli(q.FromMS + 1).UTC()}
+			s.mustExec(t, ctx, `INSERT INTO openshell_test.placements(id,body)
+    SELECT 'retired',body||jsonb_build_object('placementId','retired','tenantId','former','receipt',$1::jsonb)
+    FROM openshell_test.placements WHERE id='lease'`, receipt)
+			first, second := valid, rejected
+			if reverse {
+				first, second = second, first
+			}
+			if err := s.Collect(ctx, "node", []usage.Event{first, second}); !errors.Is(err, pool.ErrConflict) {
+				t.Fatal(err)
+			}
+			rejected.AttemptID = "changed"
+			if err := s.Collect(ctx, "node", []usage.Event{rejected}); !errors.Is(err, pool.ErrConflict) {
+				t.Fatal(err)
+			}
+			if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.BuilderMS != 0 {
+				t.Fatal("lost valid disputed payload", r, err)
+			}
+			q.TenantID = "former"
+			if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.BuilderMS != 0 {
+				t.Fatal("included rejected dispute", r, err)
+			}
+		})
+	}
+}
+
+func TestPostReceiptSequencePreservesNextTenant(t *testing.T) {
+	s, proof, late := removedPlacement(t)
+	ctx := t.Context()
+	if _, err := s.Verify(ctx, proof); err != nil {
+		t.Fatal(err)
+	}
+	forged := late
+	forged.TenantID = "wrong"
+	if err := s.Collect(ctx, "node", []usage.Event{forged}); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("accepted wrong owner", err)
+	}
+	for range 2 {
+		requireOK(t, s.Collect(ctx, "node", []usage.Event{late}))
+	}
+	if _, err := s.Verify(ctx, proof); err != nil {
+		t.Fatal("receipt replay", err)
+	}
+	c := request(905)
+	c.TenantID = "other"
+	r, err := s.Command(ctx, c)
+	requireOK(t, err)
+	p := r.Placement
+	confirmed, err := s.apply(ctx, pool.Command{Op: "confirm", WorkerID: p.WorkerID, Realm: p.Realm, PlacementID: p.PlacementID, Epoch: p.Epoch, WorkspaceID: "next"})
+	requireOK(t, err)
+	start := late
+	start.Sequence++
+	start.PlacementID, start.TenantID, start.BuilderID, start.Epoch = p.PlacementID, p.TenantID, p.BuilderID, int64(p.Epoch)
+	start.Kind, start.WorkloadID, start.SessionID = usage.SessionStart, "work", "session"
+	start.UnixMS = confirmed.Placement.ConfirmedAt.UnixMilli()
+	start.MonotonicMS += start.UnixMS - late.UnixMS
+	stop := start
+	stop.Sequence++
+	stop.Kind = usage.SessionStop
+	stop.UnixMS += 5
+	stop.MonotonicMS += 5
+	awaitDBTime(t, ctx, s, time.UnixMilli(stop.UnixMS))
+	requireOK(t, s.Collect(ctx, "node", []usage.Event{start, stop}))
+	q := usage.Query{Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, FromMS: start.UnixMS, ToMS: stop.UnixMS}
+	if report, err := s.Report(ctx, q); err != nil || report.BuilderMS != 5 || report.Pending != 0 {
+		t.Fatal(report, err)
+	}
+	late.AttemptID = "changed"
+	if err := s.Collect(ctx, "node", []usage.Event{late}); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("changed replay", err)
+	}
+	if _, err := s.Verify(ctx, proof); err != nil {
+		t.Fatal("receipt replay after dispute", err)
 	}
 }
 
@@ -414,9 +509,7 @@ func TestConflictingSequenceQuarantinesAllOwners(t *testing.T) {
 			s, q, original := journal(t)
 			ctx := t.Context()
 			st, err := s.Inspect(ctx, "lease")
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			p := st.Placement
 			p.PlacementID, p.TenantID, p.BuilderID = "lease2", "owner2", "builder2"
 			if _, err = s.db.Exec(ctx, "INSERT INTO openshell_test.placements(id,body) VALUES($1,$2)", p.PlacementID, p); err != nil {
@@ -429,9 +522,7 @@ func TestConflictingSequenceQuarantinesAllOwners(t *testing.T) {
 			if reverse {
 				original, other = other, original
 			}
-			if err := s.Collect(ctx, "node", original); err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, s.Collect(ctx, "node", original))
 			if err := s.Collect(ctx, "node", other); !errors.Is(err, pool.ErrConflict) {
 				t.Fatal(err)
 			}
@@ -470,9 +561,7 @@ func TestUsageClockInversionAcrossMissingSequence(t *testing.T) {
 			if reverse {
 				events[0], events[1] = events[1], events[0]
 			}
-			if err := s.Collect(t.Context(), "node", events[:1]); err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, s.Collect(t.Context(), "node", events[:1]))
 			if err := s.Collect(t.Context(), "node", events[1:]); !errors.Is(err, pool.ErrConflict) {
 				t.Fatalf("undetected journal inversion: %v", err)
 			}
@@ -492,9 +581,7 @@ func TestUsageSameMillisecondFenceReplay(t *testing.T) {
 	e := events[0]
 	e.UnixMS = q.ToMS - 1
 	e.Kind, e.SessionID = usage.WorkloadStart, ""
-	if err := s.Collect(ctx, "node", []usage.Event{e}); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", []usage.Event{e}))
 	// A prior start and the later fence can have indistinguishable
 	// millisecond timestamps. Only the already committed start can count.
 	fence := time.UnixMilli(e.UnixMS).UTC().Add(900 * time.Microsecond)
@@ -512,10 +599,10 @@ func TestUsageSameMillisecondFenceReplay(t *testing.T) {
 	stop.MonotonicMS += 2
 	lateStop := stop
 	lateStop.Sequence, lateStop.AttemptID = 4, late.AttemptID
-	if err := s.Collect(ctx, "node", []usage.Event{late, stop, lateStop}); err != nil {
-		t.Fatal(err)
-	}
-	q.ToMS += 2
+	lateStop.MonotonicMS += 3
+	lateStop.UnixMS += 3
+	requireOK(t, s.Collect(ctx, "node", []usage.Event{late, stop, lateStop}))
+	q.ToMS += 5
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.RunningMS != 2 {
 		t.Fatal("wrong start eligibility on replay", r, err)
 	}
@@ -526,9 +613,7 @@ func TestUsageSameMillisecondFenceDisputedReplay(t *testing.T) {
 	ctx := t.Context()
 	primary := events[0]
 	primary.UnixMS = q.ToMS - 1
-	if err := s.Collect(ctx, "node", []usage.Event{primary}); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", []usage.Event{primary}))
 	initial, additional := primary, primary
 	initial.AttemptID, additional.AttemptID = "initial", "additional"
 	for _, e := range []usage.Event{initial, additional} {
@@ -555,9 +640,7 @@ func TestUsageSameMillisecondFenceDisputedReplay(t *testing.T) {
 func TestReportBudgetCountsDistinctFacts(t *testing.T) {
 	s, q, events := journal(t)
 	ctx := t.Context()
-	if err := s.Collect(ctx, "node", events[:1]); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, s.Collect(ctx, "node", events[:1]))
 	losing := events[0]
 	losing.AttemptID = "other"
 	// This dispute contains both primary records, including a new stop,
@@ -578,15 +661,11 @@ func TestReportBudgetCountsDistinctFacts(t *testing.T) {
 	// Seed the rest of the 50k replay budget without 196 round trips.
 	filler := events[0]
 	filler.BootID = "filler"
-	if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest)
- VALUES ('node', 'filler', $1, 49996, 49996)`, filler.UnixMS-filler.MonotonicMS); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.Exec(ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest)
+ VALUES ('node', 'filler', $1, 49996, 49996)`, filler.UnixMS-filler.MonotonicMS)
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
  SELECT 'node','filler',i,'owner','builder',$2,$1::jsonb || jsonb_build_object('sequence',i,'attemptId',i::text)
- FROM generate_series(1,49996) i`, filler, filler.MonotonicMS); err != nil {
-		t.Fatal(err)
-	}
+ FROM generate_series(1,49996) i`, filler, filler.MonotonicMS)
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 49999 {
 		t.Fatal(r.Pending, err)
 	}
@@ -597,5 +676,64 @@ func TestReportBudgetCountsDistinctFacts(t *testing.T) {
 	}
 	if _, err := s.Report(ctx, q); !errors.Is(err, ErrReportLimit) {
 		t.Fatal("missing distinct losing fact", err)
+	}
+}
+
+func TestLegacyConflictWhileCollecting(t *testing.T) {
+	s, _, events := journal(t)
+	ctx := t.Context()
+	requireOK(t, s.Collect(ctx, "node", events))
+	tx, err := s.db.Begin(ctx)
+	requireOK(t, err)
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, "SELECT FROM openshell_test.usage_sources FOR UPDATE")
+	requireOK(t, err)
+	done := make(chan error, 1)
+	go func() { done <- s.Collect(ctx, "node", events) }()
+	waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
+	_, err = tx.Exec(ctx, "UPDATE openshell_test.usage_sources SET conflict=$1", events)
+	requireOK(t, err)
+	requireOK(t, tx.Commit(ctx))
+	if err := <-done; !errors.Is(err, pool.ErrConflict) {
+		t.Fatal(err)
+	}
+}
+
+func TestUsageGapFillsBeforeConcurrentNewerBatch(t *testing.T) {
+	s, _, events := journal(t)
+	ctx := t.Context()
+	requireOK(t, s.Collect(ctx, "node", events[1:]))
+	newer := events[1]
+	newer.Sequence, newer.Kind, newer.SessionID, newer.WorkloadID = 3, usage.AllocationStop, "", ""
+	newer.UnixMS++
+	newer.MonotonicMS++
+	// Hold the boot row so the gap fill has to queue before a newer batch.
+	tx, err := s.db.Begin(ctx)
+	requireOK(t, err)
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, "SELECT FROM openshell_test.usage_sources WHERE worker='node' FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 2)
+	go func() { results <- s.Collect(ctx, "node", events[:1]) }()
+	first := waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
+	go func() { results <- s.Collect(ctx, "node", []usage.Event{newer}) }()
+	waitingOn(t, ctx, s, first)
+	requireOK(t, tx.Commit(ctx))
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	var rows int
+	if err := s.db.QueryRow(ctx, "SELECT count(*) FROM openshell_test.usage_events WHERE worker='node'").Scan(&rows); err != nil || rows != 3 {
+		t.Fatal(rows, err)
+	}
+}
+
+func requireOK(t testing.TB, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
 	}
 }

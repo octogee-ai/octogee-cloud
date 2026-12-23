@@ -9,8 +9,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -548,41 +550,51 @@ func TestRecoveryRejectsMissingTail(t *testing.T) {
 	}
 }
 
-func TestCloseWakesDeliveryWaiter(t *testing.T) {
-	started, release := make(chan struct{}), make(chan struct{})
-	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { close(started); <-release; w.WriteHeader(204) })
-	defer close(release)
-	j, err := Open(privateDir(t), "node", "boot")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	go j.Forward(ctx, sender, []usage.Event{observation(1)})
-	select {
-	case <-started:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	entered := make(chan struct{})
-	waiting := waitingContext{ctx, sync.OnceFunc(func() { close(entered) })}
-	done := make(chan error, 1)
-	go func() { _, err := j.Flush(waiting, sender); done <- err }()
-	select {
-	case <-entered:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	if err := j.Close(); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case err := <-done:
-		if !errors.Is(err, errStorage) {
-			t.Fatal(err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("close did not wake waiter")
+func TestFailureWakesDeliveryWaiter(t *testing.T) {
+	for _, cause := range []string{"close", "append"} {
+		t.Run(cause, func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { close(started); <-release; w.WriteHeader(204) })
+			defer close(release)
+			j, err := Open(privateDir(t), "node", "boot")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			go j.Forward(ctx, sender, []usage.Event{observation(1)})
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			entered := make(chan struct{})
+			waiting := waitingContext{ctx, sync.OnceFunc(func() { close(entered) })}
+			done := make(chan error, 1)
+			go func() { _, err := j.Flush(waiting, sender); done <- err }()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if cause == "append" {
+				defer j.Close()
+				j.persist = func(string, []byte) error { return syscall.EIO }
+				if err := j.Append([]usage.Event{observation(2)}); !errors.Is(err, errStorage) {
+					t.Fatal("append", err)
+				}
+			} else if err := j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, errStorage) {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("failure did not wake waiter")
+			}
+		})
 	}
 }
 
@@ -745,5 +757,162 @@ func TestEachDeliveryChecksServerExpiry(t *testing.T) {
 	expired.Store(true)
 	if s.send(t.Context(), nil) == nil || calls.Load() != 1 {
 		t.Fatal("reused expired TLS session")
+	}
+}
+
+func TestCheckpointOnExhaustedVolume(t *testing.T) {
+	for _, cause := range []error{syscall.ENOSPC, syscall.EDQUOT} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			var deliveries atomic.Int32
+			sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { deliveries.Add(1); w.WriteHeader(204) })
+			dir := privateDir(t)
+			open := func() *Journal {
+				j, err := Open(dir, "node", "boot")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return j
+			}
+			j := open()
+			if err := j.Append([]usage.Event{observation(1)}); err != nil {
+				t.Fatal(err)
+			}
+			exhausted := false
+			j.persist = func(name string, body []byte) error {
+				if _, err := j.root.Lstat(reserve); err == nil {
+					exhausted = true
+					if err := j.root.WriteFile(staging, []byte("partial"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					return &os.PathError{Op: "sync", Path: staging, Err: cause}
+				}
+				return j.writeAtomic(name, body)
+			}
+			if n, err := j.Flush(t.Context(), sender); err != nil || n != 1 || !exhausted {
+				t.Fatal("drain", n, err, exhausted)
+			}
+			if err := j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			j = open()
+			defer j.Close()
+			if n, err := j.Flush(t.Context(), sender); err != nil || n != 0 || deliveries.Load() != 1 {
+				t.Fatal("duplicate", n, err)
+			}
+			if err := j.Append([]usage.Event{observation(2)}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := j.root.Lstat(reserve); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestCancelFlushDuringAppendSync(t *testing.T) {
+	j, err := Open(privateDir(t), "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	started, resume := make(chan struct{}), make(chan struct{})
+	once := sync.OnceFunc(func() { close(started); <-resume })
+	j.persist = func(name string, body []byte) error { once(); return j.writeAtomic(name, body) }
+	done := make(chan error, 1)
+	go func() { done <- j.Append([]usage.Event{observation(1)}) }()
+	defer func() {
+		close(resume)
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("append stalled")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { _, err := j.Flush(ctx, nil); result <- err }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("uncancellable flush")
+	}
+}
+
+func TestForwardRetriesUnpublishedBatch(t *testing.T) {
+	for _, cause := range []error{syscall.ENOSPC, syscall.EDQUOT} {
+		j, err := Open(privateDir(t), "node", "boot")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer j.Close()
+		if err = j.Append([]usage.Event{observation(1)}); err != nil {
+			t.Fatal(err)
+		}
+		sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+		j.persist = func(name string, body []byte) error {
+			if name != checkpoint && j.ack.Last == 0 {
+				if err := j.root.WriteFile(staging, []byte("partial"), 0600); err != nil {
+					return err
+				}
+				return cause
+			}
+			return j.writeAtomic(name, body)
+		}
+		if n, err := j.Forward(t.Context(), sender, []usage.Event{observation(2)}); err != nil || n != 2 || j.ack.Last != 2 {
+			t.Fatal(n, err)
+		}
+	}
+}
+
+func TestFailedSendDoesNotWaitForAppend(t *testing.T) {
+	j, err := Open(privateDir(t), "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if err = j.Append([]usage.Event{observation(1)}); err != nil {
+		t.Fatal(err)
+	}
+	entered, blocked, resume := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { close(entered); <-resume; w.WriteHeader(503) })
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, e := j.Flush(ctx, sender); done <- e }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	once := sync.OnceFunc(func() { close(blocked); <-resume })
+	j.persist = func(name string, body []byte) error { once(); return j.writeAtomic(name, body) }
+	saved := make(chan error, 1)
+	go func() { saved <- j.Append([]usage.Event{observation(2)}) }()
+	select {
+	case <-blocked:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked on journal")
+	}
+	release()
+	if err := <-saved; err != nil {
+		t.Fatal(err)
 	}
 }

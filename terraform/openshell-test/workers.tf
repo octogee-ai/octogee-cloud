@@ -5,11 +5,16 @@
 variable "workers" {
   description = "Dedicated TEST worker realms. Pin a reviewed GCE image and a numbered version of a pre-existing, per-worker bootstrap secret. No secret payload enters Terraform."
   type = map(object({
-    provision       = optional(bool, false)
-    state_disk_id   = optional(string)
-    maintenance     = optional(bool, false)
-    retired         = optional(bool, false)
-    boot_generation = optional(string)
+    provision           = optional(bool, false)
+    state_disk_id       = optional(string)
+    initial_boot        = optional(bool, false)
+    recover_missing     = optional(bool, false)
+    detach_state        = optional(bool, false)
+    quarantine_missing  = optional(bool, false)
+    drained_instance_id = optional(string)
+    maintenance         = optional(bool, false)
+    retired             = optional(bool, false)
+    boot_generation     = optional(string)
     additional_boots = optional(map(object({
       image_name            = string
       image_id              = string
@@ -40,6 +45,12 @@ variable "workers" {
         (w.provision ? can(regex("^[1-9][0-9]{0,19}$", w.state_disk_id)) : w.state_disk_id == null) &&
         (!(w.maintenance || w.retired) || (w.provision && w.promotion == null)) &&
         !(w.maintenance && w.retired) &&
+        (!w.initial_boot || (w.provision && !w.recover_missing && !w.maintenance && !w.retired && w.promotion == null && length(w.additional_boots) == 0)) &&
+        (!w.detach_state || w.maintenance) &&
+        (!w.quarantine_missing || w.recover_missing) &&
+        (!w.maintenance || can(regex("^[1-9][0-9]{0,19}$", w.drained_instance_id))) &&
+        (!w.recover_missing || (w.provision && !w.retired && !w.maintenance && w.promotion == null &&
+        w.retained_boot_disk_id != null && alltrue([for b in w.additional_boots : b.retained_boot_disk_id != null]))) &&
         (w.boot_generation == null ? true : w.provision && contains(keys(w.additional_boots), w.boot_generation)) &&
         alltrue([for generation, b in w.additional_boots :
           can(regex("^[a-z][a-z0-9]{0,11}$", generation)) &&
@@ -65,7 +76,11 @@ variable "workers" {
 locals {
   staged_workers   = var.enabled ? var.workers : {}
   active_workers   = { for id, w in local.staged_workers : id => w if w.provision }
-  live_workers     = { for id, w in local.active_workers : id => w if !w.retired }
+  established      = { for id, w in local.active_workers : id => w if !w.initial_boot }
+  present_workers  = { for id, w in local.active_workers : id => w if !w.quarantine_missing }
+  live_workers     = { for id, w in local.established : id => w if !w.retired && !w.maintenance && !w.recover_missing }
+  boot_disk_ids    = { for id, w in local.active_workers : id => w.boot_generation == null ? google_compute_disk.boot[id].disk_id : google_compute_disk.additional["${id}/${w.boot_generation}"].disk_id }
+  attached_workers = { for id, w in local.established : id => w if !w.retired && !w.recover_missing && !w.detach_state }
   promoted_workers = { for id, w in local.active_workers : id => w if w.promotion != null }
   bootstrap_paths  = { for id, w in local.active_workers : id => "projects/${local.project_id}/secrets/${w.bootstrap_secret_id}-g${w.bootstrap_version}/versions/1" }
   worker_routes = {
@@ -79,6 +94,7 @@ locals {
         observed.current_status == "RUNNING" &&
         observed.metadata["octogee-worker-id"] == id &&
         observed.metadata["octogee-worker-realm"] == local.promoted_workers[id].realm &&
+        observed.metadata["octogee-state-disk-id"] == local.promoted_workers[id].state_disk_id &&
         observed.metadata["octogee-worker-mode"] == "workspace-only" &&
         observed.metadata["octogee-boot-image-id"] == local.boot_images[id] &&
         observed.metadata["octogee-bootstrap-version"] == local.bootstrap_paths[id] &&
@@ -114,7 +130,7 @@ data "google_compute_instance" "promoted" {
   zone     = each.value.zone
   lifecycle {
     postcondition {
-      condition = try(self.metadata["octogee-bootstrap-version"] == local.bootstrap_paths[each.key] &&
+      condition = try(self.metadata["octogee-state-disk-id"] == each.value.state_disk_id && self.metadata["octogee-bootstrap-version"] == local.bootstrap_paths[each.key] &&
       self.metadata["octogee-boot-image-id"] == local.boot_images[each.key], false)
       error_message = "Withdraw promotion before changing boot images or rotating credentials. Restart and qualify the live version before promoting again."
     }
@@ -125,25 +141,50 @@ data "google_compute_instance" "promoted" {
 # Stop only an observed worker on its current boot and state disks. Retire
 # only after the separate maintenance stop. Check the outgoing VM again
 # when clearing maintenance to switch generations, including rollback.
+# First boot is a separate, unprivileged phase. Once access has been
+# established an old initial_boot configuration cannot bypass recovery.
+resource "terraform_data" "established" {
+  for_each         = local.established
+  triggers_replace = each.value.state_disk_id
+  lifecycle { prevent_destroy = true }
+}
+
 data "google_compute_instance" "stopping" {
-  for_each = { for id, w in local.active_workers : id => w if w.maintenance || w.retired || length(w.additional_boots) > 0 }
+  for_each = { for id, w in local.established : id => w if !w.recover_missing }
   project  = local.project_id
   name     = "openshell-test-${each.key}"
   zone     = each.value.zone
   lifecycle {
     postcondition {
       condition = try(
-        (!each.value.retired || self.current_status == "TERMINATED") &&
+        (!each.value.detach_state || (self.current_status == "TERMINATED" && !self.deletion_protection && try(self.metadata["octogee-maintenance"], "") == "true")) &&
+        (!each.value.retired || (self.current_status == "TERMINATED" && length(self.attached_disk) == 0 &&
+          try(self.metadata["octogee-route"], "") == "withdrawn" && try(self.metadata["octogee-maintenance"], "") == "true" &&
+        (!self.deletion_protection || try(self.metadata["octogee-retired"], "") == "true"))) &&
+        (!each.value.maintenance || (try(self.metadata["octogee-route"], "") == "withdrawn" && self.instance_id == each.value.drained_instance_id)) &&
+        (try(self.metadata["octogee-bootstrap-version"], "") == local.bootstrap_paths[each.key] ||
+          (!each.value.maintenance && !each.value.retired && self.current_status == "TERMINATED" && !self.deletion_protection && length(self.attached_disk) == 0 &&
+        try(self.metadata["octogee-maintenance"], "") == "true" && try(self.metadata["octogee-route"], "") == "withdrawn")) &&
         self.metadata["octogee-worker-id"] == each.key &&
         self.metadata["octogee-worker-realm"] == each.value.realm &&
         ((self.metadata["octogee-boot-image-id"] == local.boot_images[each.key] &&
           endswith(self.boot_disk[0].source, "/disks/${local.selected_boot[each.key]}")) ||
-        (!each.value.maintenance && !each.value.retired && self.current_status == "TERMINATED" && !self.deletion_protection)) &&
-        length(self.attached_disk) == 1 &&
-      endswith(self.attached_disk[0].source, "/disks/openshell-test-${each.key}-state"), false)
+          (!each.value.maintenance && !each.value.retired && self.current_status == "TERMINATED" && !self.deletion_protection && length(self.attached_disk) == 0 &&
+        try(self.metadata["octogee-maintenance"], "") == "true" && try(self.metadata["octogee-route"], "") == "withdrawn")) &&
+        (length(self.attached_disk) == 0 || (length(self.attached_disk) == 1 &&
+      endswith(self.attached_disk[0].source, "/disks/openshell-test-${each.key}-state"))), false)
       error_message = "Stop the existing worker without replacing disks. Confirm termination before retiring it."
     }
   }
+}
+
+# Retirement is monotonic. Reverting to an older tfvars file would destroy
+# the marker and must fail before IAM, firewall or power state can change.
+resource "terraform_data" "retirement" {
+  for_each   = { for id, w in local.active_workers : id => w if w.retired }
+  depends_on = [data.google_compute_instance.stopping]
+  input      = each.key
+  lifecycle { prevent_destroy = true }
 }
 
 data "google_compute_subnetwork" "worker" {
@@ -182,10 +223,12 @@ data "google_compute_disk" "retained_boot" {
   name     = "openshell-test-${each.key}-boot"
   lifecycle {
     postcondition {
-      condition = (tostring(self.disk_id) == each.value.retained_boot_disk_id &&
+      condition = ((!each.value.recover_missing || length(self.users) == 0 ||
+        (each.value.boot_generation == null && !each.value.quarantine_missing && try(endswith(one(self.users), "/projects/${local.project_id}/zones/${each.value.zone}/instances/openshell-test-${each.key}"), false))) &&
+        tostring(self.disk_id) == each.value.retained_boot_disk_id &&
         tostring(self.source_image_id) == each.value.image_id &&
       alltrue([for k, v in local.worker_labels : try(self.labels[k], null) == v]))
-      error_message = "Retained TEST boot disk identity, source image or workspace labels changed."
+      error_message = "Check retained boot ID, source and labels. Only the selected recovery disk may already be attached to the expected replacement."
     }
   }
 }
@@ -203,11 +246,12 @@ resource "terraform_data" "worker_identity" {
 }
 
 resource "google_service_account" "worker" {
+  depends_on      = [terraform_data.retirement, data.google_service_account.quarantined]
   for_each        = local.active_workers
   project         = local.project_id
   account_id      = "os-test-${each.key}"
   display_name    = "OpenShell TEST worker ${each.key}"
-  disabled        = each.value.retired
+  disabled        = each.value.retired || each.value.recover_missing
   deletion_policy = "PREVENT"
   lifecycle { prevent_destroy = true }
 }
@@ -218,8 +262,7 @@ resource "google_secret_manager_secret_iam_member" "bootstrap" {
   secret_id  = "${each.value.bootstrap_secret_id}-g${each.value.bootstrap_version}"
   role       = "roles/secretmanager.secretAccessor"
   member     = "serviceAccount:${google_service_account.worker[each.key].email}"
-  depends_on = [google_compute_address.worker]
-  lifecycle { create_before_destroy = true }
+  depends_on = [google_compute_address.worker, data.google_compute_disk.attached, terraform_data.retirement]
 }
 
 # Start with provision=false. Use the reserved address as the server IP SAN.
@@ -275,7 +318,7 @@ resource "google_compute_firewall" "worker" {
     for_each = each.value.port == null ? [true] : []
     content { protocol = "all" }
   }
-  depends_on = [data.google_compute_instance.stopping]
+  depends_on = [data.google_compute_instance.stopping, terraform_data.retirement]
 }
 
 # Check the actual boot disk's immutable source before attaching it. The image
@@ -328,8 +371,8 @@ data "google_compute_disk" "initialized" {
   name     = "openshell-test-${each.key}-state"
   lifecycle {
     postcondition {
-      condition     = tostring(self.disk_id) == each.value.state_disk_id
-      error_message = "The offline-initialized state disk was replaced."
+      condition     = tostring(self.disk_id) == each.value.state_disk_id && (!each.value.recover_missing || length(self.users) == 0)
+      error_message = "Recovery requires an unattached, offline-verified state disk with the recorded ID."
     }
   }
 }
@@ -354,10 +397,12 @@ data "google_compute_disk" "retained_additional" {
   name     = "os-generation-${each.value.worker}-${each.value.generation}"
   lifecycle {
     postcondition {
-      condition = (tostring(self.disk_id) == each.value.retained_boot_disk_id &&
+      condition = ((!local.active_workers[each.value.worker].recover_missing || length(self.users) == 0 ||
+        (local.active_workers[each.value.worker].boot_generation == each.value.generation && !local.active_workers[each.value.worker].quarantine_missing && try(endswith(one(self.users), "/projects/${local.project_id}/zones/${each.value.zone}/instances/openshell-test-${each.value.worker}"), false))) &&
+        tostring(self.disk_id) == each.value.retained_boot_disk_id &&
         tostring(self.source_image_id) == each.value.image_id &&
       alltrue([for k, v in local.worker_labels : try(self.labels[k], null) == v]))
-      error_message = "Retained TEST boot disk identity, source image or workspace labels changed."
+      error_message = "Check retained generation ID, source and labels. Only the selected recovery disk may already be attached to the expected replacement."
     }
   }
 }
@@ -404,23 +449,90 @@ resource "google_compute_disk_iam_member" "identity" {
   member   = "serviceAccount:${google_service_account.worker[each.key].email}"
 }
 
-# Refresh after attachment even when a saved plan observed the original disk.
-data "google_compute_disk" "attached" {
-  for_each   = local.active_workers
+# The disk's users field identifies the VM, not its device slot. Permit
+# only this VM's service account to check its own attachment inventory.
+resource "google_project_iam_custom_role" "instance_reader" {
+  count       = length(local.active_workers) > 0 ? 1 : 0
+  project     = local.project_id
+  role_id     = "openshellTestInstanceReader"
+  title       = "OpenShell TEST device mapping"
+  permissions = ["compute.instances.get"]
+}
+
+resource "google_compute_instance_iam_member" "identity" {
+  for_each      = local.live_workers
+  project       = local.project_id
+  zone          = each.value.zone
+  instance_name = google_compute_instance.worker[each.key].name
+  role          = google_project_iam_custom_role.instance_reader[0].name
+  member        = "serviceAccount:${google_service_account.worker[each.key].email}"
+  lifecycle {
+    replace_triggered_by = [google_compute_instance.worker[each.key].instance_id]
+  }
+}
+
+# Start with boot storage alone. Verify the numeric ID and sole user
+# again after VM creation, before attaching state or granting bootstrap.
+data "google_compute_disk" "boot_attached" {
+  for_each   = local.present_workers
   project    = local.project_id
   zone       = each.value.zone
-  name       = "openshell-test-${each.key}-state"
+  name       = local.selected_boot[each.key]
   depends_on = [google_compute_instance.worker]
   lifecycle {
     postcondition {
-      condition     = tostring(self.disk_id) == each.value.state_disk_id
+      condition = try(tostring(self.disk_id) == tostring(local.boot_disk_ids[each.key]) &&
+        tostring(self.source_image_id) == local.boot_images[each.key] &&
+      endswith(one(self.users), "/projects/${local.project_id}/zones/${each.value.zone}/instances/openshell-test-${each.key}"), false)
+      error_message = "Verify the attached boot generation, numeric disk ID, source image and sole VM before granting access."
+    }
+  }
+}
+
+resource "google_compute_attached_disk" "state" {
+  for_each    = local.attached_workers
+  project     = local.project_id
+  zone        = each.value.zone
+  instance    = google_compute_instance.worker[each.key].self_link
+  disk        = google_compute_disk.state[each.key].self_link
+  device_name = "openshell-state"
+  mode        = "READ_WRITE"
+  depends_on  = [data.google_compute_disk.boot_attached, terraform_data.established]
+  lifecycle { replace_triggered_by = [google_compute_instance.worker[each.key].instance_id] }
+}
+
+# Refresh after attachment even when a saved plan observed the original disk.
+data "google_compute_disk" "attached" {
+  for_each   = local.attached_workers
+  project    = local.project_id
+  zone       = each.value.zone
+  name       = "openshell-test-${each.key}-state"
+  depends_on = [google_compute_attached_disk.state]
+  lifecycle {
+    postcondition {
+      condition = try(tostring(self.disk_id) == each.value.state_disk_id && length(self.users) == 1 &&
+      endswith(one(self.users), "/projects/${local.project_id}/zones/${each.value.zone}/instances/openshell-test-${each.key}"), false)
       error_message = "Attached TEST disk was replaced after planning."
     }
   }
 }
 
+# Read independently of planned IAM changes. The preceding quarantine
+# apply must have disabled the account before recreating a missing VM.
+data "google_service_account" "quarantined" {
+  for_each   = { for id, w in local.present_workers : id => w if w.recover_missing }
+  project    = local.project_id
+  account_id = "os-test-${each.key}"
+  lifecycle {
+    postcondition {
+      condition     = self.disabled
+      error_message = "Complete a separate missing-worker quarantine and confirm grant revocation first."
+    }
+  }
+}
+
 resource "google_compute_instance" "worker" {
-  for_each            = local.active_workers
+  for_each            = local.present_workers
   project             = local.project_id
   zone                = each.value.zone
   name                = "openshell-test-${each.key}"
@@ -433,11 +545,6 @@ resource "google_compute_instance" "worker" {
   boot_disk {
     source      = each.value.boot_generation == null ? google_compute_disk.boot[each.key].self_link : google_compute_disk.additional["${each.key}/${each.value.boot_generation}"].self_link
     auto_delete = false
-  }
-  attached_disk {
-    source      = google_compute_disk.state[each.key].self_link
-    device_name = "openshell-state"
-    mode        = "READ_WRITE"
   }
   network_interface {
     subnetwork = data.google_compute_subnetwork.worker[0].self_link
@@ -460,6 +567,9 @@ resource "google_compute_instance" "worker" {
     disable-legacy-endpoints  = "true"
     octogee-worker-id         = each.key
     octogee-worker-realm      = each.value.realm
+    octogee-maintenance       = tostring(each.value.maintenance || each.value.retired)
+    octogee-retired           = tostring(each.value.retired)
+    octogee-route             = each.value.promotion == null ? "withdrawn" : "published"
     octogee-worker-mode       = "workspace-only"
     octogee-state-device      = "openshell-state"
     octogee-state-disk-id     = each.value.state_disk_id
@@ -467,6 +577,7 @@ resource "google_compute_instance" "worker" {
     octogee-bootstrap-version = local.bootstrap_paths[each.key]
   }
   lifecycle {
+    ignore_changes = [attached_disk] # Managed by google_compute_attached_disk.state.
     # GCE deletion protection must first be withdrawn in a separate
     # drained maintenance apply. All durable resources remain protected.
     precondition {
@@ -475,5 +586,5 @@ resource "google_compute_instance" "worker" {
     }
     replace_triggered_by = [terraform_data.worker_identity[each.key]]
   }
-  depends_on = [google_compute_disk_iam_member.identity, data.google_compute_instance.stopping, google_compute_firewall.worker, google_secret_manager_secret_iam_member.bootstrap]
+  depends_on = [google_compute_disk_iam_member.identity, data.google_compute_instance.stopping, google_compute_firewall.worker, terraform_data.retirement]
 }

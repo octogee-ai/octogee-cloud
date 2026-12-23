@@ -8,12 +8,14 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -39,37 +41,27 @@ func TestReportConnectionsLeaveRenewalCapacity(t *testing.T) {
 	roots := x509.NewCertPool()
 	cfg := config{Environment: "test", Listen: "127.0.0.1:9443"}
 	certs := map[string]tls.Certificate{}
-	for i, role := range []string{"controller", "reporter"} {
+	for i, role := range []string{"controller", "reporter", "reporter2", "controller2"} {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, err)
 		leaf := &x509.Certificate{SerialNumber: big.NewInt(int64(i + 1)), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
 		leaf.Subject.CommonName = role
 		der, err := x509.CreateCertificate(rand.Reader, leaf, leaf, &key.PublicKey, key)
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, err)
 		parsed, err := x509.ParseCertificate(der)
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, err)
 		roots.AddCert(parsed)
 		certs[role] = tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
-		p := service.Principal{Role: role, SHA256: fmt.Sprintf("%x", sha256.Sum256(der))}
-		if role == "reporter" {
-			p.TenantID = "owner"
+		p := service.Principal{Role: strings.TrimSuffix(role, "2"), SHA256: fmt.Sprintf("%x", sha256.Sum256(der))}
+		if p.Role == "reporter" {
+			p.TenantID = role
 		}
 		cfg.Clients = append(cfg.Clients, p)
 	}
 	h, err := service.NewHandler(admissionBackend{}, cfg.Clients)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	server, err := cfg.server(roots, h)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	s := httptest.NewUnstartedServer(server.Handler)
 	s.TLS = server.TLSConfig
 	s.Config.ConnState = server.ConnState
@@ -86,7 +78,8 @@ func TestReportConnectionsLeaveRenewalCapacity(t *testing.T) {
 		t.Cleanup(tr.CloseIdleConnections)
 		client := http.Client{Transport: tr, Timeout: 3 * time.Second}
 		path, body := "report", `{"tenantId":"owner","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`
-		if role == "controller" {
+		body = strings.Replace(body, "owner", role, 1)
+		if strings.HasPrefix(role, "controller") {
 			path, body = "command", `{"op":"renew"}`
 		}
 		res, err := client.Post(s.URL+"/v1/"+path, "application/json", strings.NewReader(body))
@@ -102,24 +95,48 @@ func TestReportConnectionsLeaveRenewalCapacity(t *testing.T) {
 		}
 		return nil
 	}
-	for range maxPerPin {
-		if err := request("reporter"); err != nil {
-			t.Fatal(err)
-		}
+	for range maxPerReporter {
+		requireOK(t, request("reporter"))
 	}
 	if err := request("reporter"); err == nil {
 		t.Fatal("excess persistent reporting connection admitted")
 	}
-	if err := request("controller"); err != nil {
-		t.Fatal("renewal rejected", err)
+	if err := request("reporter2"); err != nil {
+		t.Fatal("unrelated tenant rejected", err)
+	}
+	// An idle TLS client sends no HTTP bytes. With the reporter budget
+	// full, the server must close it before the first-request timeout.
+	idle := s.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	idle.Certificates = []tls.Certificate{certs["reporter"]}
+	for range maxSockets {
+		c, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", s.Listener.Addr().String(), idle)
+		requireOK(t, err)
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, err = c.Read(make([]byte, 1))
+		c.Close()
+		if err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatal("idle TLS connection kept a slot", err)
+		}
+	}
+	for range maxPerPin {
+		if err := request("controller"); err != nil {
+			t.Fatal("renewal rejected", err)
+		}
+	}
+	if err := request("controller"); err == nil {
+		t.Fatal("excess controller connection admitted")
+	}
+	if err := request("controller2"); err != nil {
+		t.Fatal("second controller rejected", err)
 	}
 }
 
 func TestRotationSharesRoleBudgetAndReleasesOnClose(t *testing.T) {
-	first, second := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	first, second, third := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32)
 	l := newConnectionLimits([]service.Principal{
-		{Role: "reporter", SHA256: fmt.Sprintf("%x", first)},
-		{Role: "reporter", SHA256: fmt.Sprintf("%x", second)},
+		{Role: "reporter", TenantID: "a", SHA256: fmt.Sprintf("%x", first)},
+		{Role: "reporter", TenantID: "b", SHA256: fmt.Sprintf("%x", second)},
+		{Role: "reporter", TenantID: "c", SHA256: fmt.Sprintf("%x", third)},
 	})
 	open := func() net.Conn {
 		c, peer := net.Pipe()
@@ -128,20 +145,64 @@ func TestRotationSharesRoleBudgetAndReleasesOnClose(t *testing.T) {
 		return c
 	}
 	var previous net.Conn
-	for range maxPerPin {
-		previous = open()
-		if err := l.admit(previous, first, time.Now().Add(time.Hour)); err != nil {
-			t.Fatal(err)
+	for _, pin := range []string{first, second} {
+		for range maxPerReporter {
+			previous = open()
+			requireOK(t, l.admit(previous, pin, time.Now().Add(time.Hour)))
 		}
 	}
 	next := open()
-	if l.admit(next, second, time.Now().Add(time.Hour)) == nil {
+	if l.admit(next, third, time.Now().Add(time.Hour)) == nil {
 		t.Fatal("rotation bypassed role budget")
 	}
 	l.state(previous, http.StateClosed)
-	if err := l.admit(next, second, time.Now().Add(time.Hour)); err != nil {
+	if l.admit(next, third, time.Now().Add(time.Hour)) == nil {
+		t.Fatal("rejected session acquired released slot")
+	}
+	next = open()
+	if err := l.admit(next, third, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal("closed connection kept a slot", err)
 	}
+	l.expireFirst(next, l.sockets[next])
+	if l.beginRequest(next) {
+		t.Fatal("expired first request dispatched")
+	}
+
+}
+
+func TestOwnerComponentsRemainDistinct(t *testing.T) {
+	a, b := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	l := newConnectionLimits([]service.Principal{
+		{Role: "worker", TenantID: "a", WorkerID: "bc", SHA256: fmt.Sprintf("%x", a)},
+		{Role: "worker", TenantID: "ab", WorkerID: "c", SHA256: fmt.Sprintf("%x", b)},
+	})
+	if l.owners[a] == l.owners[b] {
+		t.Fatal("owner component collision")
+	}
+}
+
+func TestWorkerRotationPreservesOtherWorkers(t *testing.T) {
+	var clients []service.Principal
+	var keys []string
+	for i, id := range []string{"worker", "worker", "other"} {
+		key := strings.Repeat(string(rune('a'+i)), 32)
+		clients = append(clients, service.Principal{Role: "worker", WorkerID: id, SHA256: fmt.Sprintf("%x", key)})
+		keys = append(keys, key)
+	}
+	l := newConnectionLimits(clients)
+	admit := func(key string) error {
+		c, peer := net.Pipe()
+		t.Cleanup(func() { l.state(c, http.StateClosed); c.Close(); peer.Close() })
+		l.state(c, http.StateNew)
+		return l.admit(c, key, time.Now().Add(time.Hour))
+	}
+	for i := range maxPerPin {
+		requireOK(t, admit(keys[i%2]))
+	}
+	if admit(keys[1]) == nil {
+		t.Fatal("worker evaded cap during rotation")
+	}
+	requireOK(t, admit(keys[2]))
 }
 
 func TestIdentityBudgetStartsAfterHandshakeAndExpires(t *testing.T) {
@@ -168,9 +229,7 @@ func TestIdentityBudgetStartsAfterHandshakeAndExpires(t *testing.T) {
 		if first == nil {
 			first, reader = conn, peer
 		}
-		if err := l.authenticate(conn, state); err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, l.authenticate(conn, state))
 	}
 	if err := l.admit(c, replacement, time.Now().Add(time.Hour)); err == nil {
 		t.Fatal("exceeded verifier budget")
@@ -179,8 +238,19 @@ func TestIdentityBudgetStartsAfterHandshakeAndExpires(t *testing.T) {
 	if _, err := reader.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatal("idle connection survived issuer expiry", err)
 	}
+	if l.beginRequest(first) {
+		t.Fatal("expired lease remained dispatchable")
+	}
 	l.state(first, http.StateClosed)
+	c, _ = open()
 	if err := l.admit(c, replacement, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal("replacement blocked after expiry", err)
+	}
+}
+
+func requireOK(t testing.TB, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
 	}
 }
