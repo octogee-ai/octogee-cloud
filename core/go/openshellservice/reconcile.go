@@ -72,20 +72,22 @@ func (s *Service) guardLease(ctx context.Context, c *pool.Command, run admission
 		if c.Op == "check" {
 			var active bool
 			err := tx.QueryRow(ctx, `WITH claimed AS (
- INSERT INTO openshell_test.check_intents(placement,token)
- SELECT id,$2::text::uuid FROM openshell_test.placements
+ INSERT INTO openshell_test.check_intents(placement,token,blocked)
+ SELECT id,$2::text::uuid,false FROM openshell_test.placements
  WHERE id=$1 AND body->>'phase'='active' FOR UPDATE ON CONFLICT DO NOTHING RETURNING 1)
  SELECT EXISTS(SELECT FROM claimed),EXISTS(SELECT FROM openshell_test.placements
  WHERE id=$1 AND body->>'phase'='active')`, c.PlacementID, token).Scan(&owned, &active)
 			if err == nil && active && !owned {
 				// A fence can win after the first snapshot saw active.
-				// A competing live observer is only a temporary conflict.
-				var live bool
-				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM openshell_test.check_intents
- WHERE placement=$1 AND NOT pg_try_advisory_xact_lock_shared(hashtextextended(token::text,$2)))`, c.PlacementID, observationLock).Scan(&live); err != nil {
+				// Pending observers, including those between transactions,
+				// are retryable until a terminal observation is recorded.
+				var busy bool
+				if err := tx.QueryRow(ctx, `SELECT EXISTS (
+ SELECT FROM openshell_test.placements p LEFT JOIN openshell_test.check_intents i ON i.placement=p.id
+ WHERE p.id=$1 AND p.body->>'phase'='active' AND NOT coalesce(i.blocked,false))`, c.PlacementID).Scan(&busy); err != nil {
 					return err
 				}
-				if live {
+				if busy {
 					return pool.ErrConflict
 				}
 				return pool.ErrStale
@@ -104,12 +106,12 @@ func (s *Service) guardLease(ctx context.Context, c *pool.Command, run admission
 		owned = tag.RowsAffected() == 1
 		if !owned {
 			// The binding may have changed during the lock wait. A
-			// healthy lease with a competing renewal is retryable.
+			// competing renewal is retryable. Only the intent owner
+			// may sample expiry, as it can preserve the observation.
 			var busy bool
 			err := tx.QueryRow(ctx, `SELECT EXISTS (
  SELECT FROM openshell_test.placements p LEFT JOIN openshell_test.lease_intents i ON i.placement=p.id
  WHERE p.id=$1 AND p.body->>'phase'='active' AND NOT coalesce(i.blocked,false)
- AND (p.body->>'expiresAt')::timestamptz>clock_timestamp()
  AND (p.body->>'expiresAt')::timestamptz=$2 AND p.body->>'workerId'=$3
  AND p.body->>'realm'=$4 AND (p.body->>'epoch')::numeric=$5::numeric)`,
 				c.PlacementID, c.ExpiresAt, c.WorkerID, c.Realm, c.Epoch).Scan(&busy)
@@ -227,10 +229,11 @@ func releaseToken(ctx context.Context, tx pgx.Tx, write completedWrite, token st
 		}
 	}
 	if write.checking {
+		sql := "DELETE FROM openshell_test.check_intents WHERE placement=$1 AND token=$2::text::uuid AND NOT blocked"
 		if write.uncertain {
-			return nil
+			sql = "UPDATE openshell_test.check_intents SET blocked=true WHERE placement=$1 AND token=$2::text::uuid"
 		}
-		_, err := tx.Exec(ctx, "DELETE FROM openshell_test.check_intents WHERE placement=$1 AND token=$2::text::uuid", write.id, token)
+		_, err := tx.Exec(ctx, sql, write.id, token)
 		return err
 	}
 	if write.uncertain {
@@ -550,15 +553,20 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 				}
 				// We hold control and the placement lock. A live observer
 				// has not yet sampled the final clock and must revalidate
-				// against the new expiry. A disconnected observer may
-				// have lost an expiry observation, so fail closed.
-				var abandoned bool
-				if err := tx.QueryRow(lease, `SELECT EXISTS(SELECT FROM openshell_test.check_intents
- WHERE placement=$1 AND pg_try_advisory_xact_lock_shared(hashtextextended(token::text,$2)))`, id, observationLock).Scan(&abandoned); err != nil {
-					return err
+				// against the new expiry. Without a live marker, admission
+				// or cleanup may still be pending. A crash leaves this
+				// retryable barrier in place until fencing.
+				var blocked bool
+				err := tx.QueryRow(lease, `SELECT blocked FROM openshell_test.check_intents
+ WHERE placement=$1 AND (blocked OR pg_try_advisory_xact_lock_shared(hashtextextended(token::text,$2)))`, id, observationLock).Scan(&blocked)
+				if err == nil {
+					if blocked {
+						return pool.ErrStale
+					}
+					return pool.ErrConflict
 				}
-				if abandoned {
-					return pool.ErrStale
+				if !errors.Is(err, pgx.ErrNoRows) {
+					return err
 				}
 				if _, err := tx.Exec(lease, "DELETE FROM openshell_test.check_intents WHERE placement=$1", id); err != nil {
 					return err

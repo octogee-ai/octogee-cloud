@@ -9,12 +9,14 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -28,8 +30,9 @@ import (
 // A real pool state receives commands here. Only the database-backed
 // interfaces record the dispatch rather than touching a worker or ledger.
 type backend struct {
-	state pool.State
-	calls []string
+	state     pool.State
+	calls     []string
+	collected []usage.Event
 }
 
 func (b *backend) Command(_ context.Context, c pool.Command) (pool.Result, error) {
@@ -52,7 +55,8 @@ func (b *backend) Recheck(_ context.Context, id string, _ uint64) error {
 	b.calls = append(b.calls, "recheck:"+id)
 	return nil
 }
-func (b *backend) Collect(_ context.Context, id string, _ []usage.Event) error {
+func (b *backend) Collect(_ context.Context, id string, events []usage.Event) error {
+	b.collected = slices.Clone(events)
 	b.calls = append(b.calls, "collect:"+id)
 	return nil
 }
@@ -184,24 +188,34 @@ func TestCollectBoundedBatch(t *testing.T) {
 	b := new(backend)
 	h, err := service.NewHandler(b, []service.Principal{principal("worker")})
 	requireOK(t, err)
-	const event = `{"workerId":"worker-a","environment":"test","version":1,"tenantId":"tenant-a","builderId":"b","bootId":"c","sequence":1,"placementId":"p1","epoch":1,"attemptId":"a","kind":"allocation_start"}`
+	events := make([]usage.Event, 257)
+	for i := range events {
+		events[i] = usage.Event{WorkerID: "worker-a", Environment: "test", Version: 1, TenantID: "tenant-a", BuilderID: "b", BootID: "c", Sequence: int64(i + 1), PlacementID: "p1", Epoch: 1, AttemptID: "a", Kind: usage.AllocationStart}
+	}
+	batch := func(rows []usage.Event) string {
+		t.Helper()
+		data, err := json.Marshal(rows)
+		requireOK(t, err)
+		return string(data)
+	}
+	w := post(h, "worker", "collect", batch(events[:256]))
+	if w.Code != 204 || !slices.Equal(b.calls, []string{"collect:worker-a"}) || !slices.Equal(b.collected, events[:256]) {
+		t.Fatalf("status %d calls %v, expected all 256 events in order, received %d", w.Code, b.calls, len(b.collected))
+	}
+	b.calls, b.collected = nil, nil
+	mixed := slices.Clone(events[:2])
+	mixed[1].WorkerID = "worker-b"
 	for _, v := range []struct {
 		batch string
 		want  int
 	}{
-		{"[" + strings.Repeat(event+",", 255) + event + "]", 204},
-		{"[" + strings.Repeat(event+",", 256) + event + "]", 400},
-		{"[" + event + "," + strings.Replace(event, "worker-a", "worker-b", 1) + "]", 403},
-		{"[" + event + "]{}", 400},
+		{batch(events), 400},
+		{batch(mixed), 403},
+		{batch(events[:1]) + "{}", 400},
 		{"[]", 400},
 	} {
-		b.calls = nil
-		wantCalls := 0
-		if v.want == 204 {
-			wantCalls = 1
-		}
 		w := post(h, "worker", "collect", v.batch)
-		if w.Code != v.want || len(b.calls) != wantCalls {
+		if w.Code != v.want || len(b.calls) != 0 || len(b.collected) != 0 {
 			t.Fatalf("batch %d bytes status %d calls %v", len(v.batch), w.Code, b.calls)
 		}
 	}
@@ -211,6 +225,12 @@ func TestRejectUnverifiedOrOutOfScopeClient(t *testing.T) {
 	b := new(backend)
 	h, err := service.NewHandler(b, []service.Principal{principal("controller"), principal("worker"), principal("reporter"), principal("verifier")})
 	requireOK(t, err)
+	for _, role := range []string{"verifier", "worker", "reporter"} {
+		w := post(h, role, "recheck", `{"placementId":"p2","removalGeneration":0}`)
+		if w.Code != http.StatusForbidden || len(b.calls) != 0 {
+			t.Fatalf("%s recheck status %d calls %v", role, w.Code, b.calls)
+		}
+	}
 	for _, tc := range []struct{ role, path, body string }{
 		{"", "command", `{"op":"sweep"}`},
 		{"unknown", "command", `{"op":"sweep"}`},
@@ -223,9 +243,6 @@ func TestRejectUnverifiedOrOutOfScopeClient(t *testing.T) {
 		{"controller", "command", `{"op":"sweep"}` + strings.Repeat(" ", 1048576)},
 		{"controller", "recheck", `{"placementId":"p2"}`},
 		{"controller", "recheck", `{"placementId":""}`},
-		{"verifier", "recheck", `{"placementId":"p2"}`},
-		{"worker", "recheck", `{"placementId":"p2"}`},
-		{"reporter", "recheck", `{"placementId":"p2"}`},
 		{"reporter", "inspect", `{"placementId":"p1"}`},
 		{"verifier", "command", `{"op":"drain"}`},
 		{"worker", "collect", `[{"workerId":"worker-a","environment":"test"},{"workerId":"worker-b","environment":"test"}]`},
@@ -399,44 +416,58 @@ func (p pipeResponse) SetReadDeadline(d time.Time) error  { return p.conn.SetRea
 func (p pipeResponse) SetWriteDeadline(d time.Time) error { return p.conn.SetWriteDeadline(d) }
 func (p pipeResponse) Write(data []byte) (int, error)     { return p.conn.Write(data) }
 
-func TestSmallReportWaitsForHTTP2Credit(t *testing.T) {
-	h, err := service.NewHandler(new(backend), []service.Principal{principal("reporter")})
-	requireOK(t, err)
-	const body = `{"tenantId":"tenant-a","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer close(done)
-		r.TLS = clientState("reporter")
-		h.ServeHTTP(w, r.WithContext(ctx))
-	}))
-	srv.EnableHTTP2 = true
-	srv.StartTLS()
-	defer srv.Close()
-	defer cancel()
-	client := srv.Client()
-	client.Timeout = 5 * time.Second
-	// One byte reaches the peer, which withholds all subsequent window
-	// updates by leaving the body unread. The report fits in net/http's
-	// response buffer, so only an explicit flush waits for credit.
-	client.Transport.(*http.Transport).HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: 1}
-	resp, err := client.Post(srv.URL+"/v1/report", "application/json", strings.NewReader(body))
-	requireOK(t, err)
-	defer resp.Body.Close()
-	if resp.ProtoMajor != 2 || resp.StatusCode != 200 {
-		t.Fatal(resp.Proto, resp.Status)
-	}
-	if got := post(h, "reporter", "report", body); got.Code != 429 {
-		t.Fatal("report writer released before flush", got.Code)
-	}
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("cancellation did not release buffered response")
-	}
-	if got := post(h, "reporter", "report", body); got.Code != 200 {
-		t.Fatal("tenant writer not released", got.Code)
+func TestSmallResponsesWaitForHTTP2Credit(t *testing.T) {
+	for _, tc := range []struct{ role, path, body string }{
+		{"reporter", "report", `{"tenantId":"tenant-a","builderId":"b","environment":"test","fromMs":0,"toMs":3000}`},
+		{"verifier", "inspect", `{"placementId":"p1"}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			h, err := service.NewHandler(new(backend), []service.Principal{principal(tc.role)})
+			requireOK(t, err)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				r.TLS = clientState(tc.role)
+				h.ServeHTTP(w, r.WithContext(ctx))
+			}))
+			srv.EnableHTTP2 = true
+			srv.StartTLS()
+			defer srv.Close()
+			defer cancel()
+			client := srv.Client()
+			client.Timeout = 5 * time.Second
+			// One byte reaches the peer, which withholds all subsequent window
+			// updates by leaving the body unread. The JSON fits in net/http's
+			// response buffer, so only an explicit flush waits for credit.
+			client.Transport.(*http.Transport).HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: 1}
+			resp, err := client.Post(srv.URL+"/v1/"+tc.path, "application/json", strings.NewReader(tc.body))
+			requireOK(t, err)
+			defer resp.Body.Close()
+			if resp.ProtoMajor != 2 || resp.StatusCode != 200 {
+				t.Fatal(resp.Proto, resp.Status)
+			}
+			select {
+			case <-done:
+				t.Fatal("handler returned before flush")
+			default:
+			}
+			if tc.role == "reporter" {
+				if got := post(h, tc.role, tc.path, tc.body); got.Code != 429 {
+					t.Fatal("report writer released before flush", got.Code)
+				}
+			}
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("cancellation did not release buffered response")
+			}
+			if got := post(h, tc.role, tc.path, tc.body); got.Code != 200 {
+				t.Fatal("request after cancellation", got.Code)
+			}
+		})
 	}
 }
 

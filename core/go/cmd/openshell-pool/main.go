@@ -57,6 +57,8 @@ func (c config) server(roots *x509.CertPool, h http.Handler) (*http.Server, erro
 	security.GetConfigForClient = limits.observeHandshake
 	return &http.Server{
 		Addr: c.Listen, Handler: limits.handler(h), ConnContext: connectionContext,
+		// Handler.finishBody clears this deadline before dispatch.
+		// TestHTTP1ReadDeadlineEndsWithBody exercises the background read.
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 75 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
 		TLSConfig: security,
 		ConnState: limits.state,
@@ -163,7 +165,7 @@ func run(ctx context.Context, path string) error {
 	if err != nil {
 		return errors.New("cannot open TEST database")
 	}
-	defer db.Close()
+	defer guardPoolClose(server, db, 25*time.Second)()
 	svc, err := service.New(initCtx, db, cfg.Routes)
 	if err != nil {
 		return errors.New("cannot initialize TEST pool routes or database")
@@ -216,10 +218,6 @@ func serve(ctx context.Context, server *http.Server, listener net.Listener, runQ
 		}
 	}
 	stopDispatch()
-	// The process is the container namespace init. If provider cleanup
-	// never returns, only process exit can stop it without concurrently
-	// tearing down shared database and credential state.
-	defer forceExitAfter(grace + 10*time.Second)()
 	closeCtx, stop := context.WithTimeout(context.Background(), grace)
 	defer stop()
 	if shutdownErr := server.Shutdown(closeCtx); shutdownErr != nil {
@@ -239,8 +237,20 @@ func awaitCleanup(handlers *sync.RWMutex, stopped <-chan struct{}) {
 	<-stopped
 }
 
+// The PID 1 deadline starts when HTTP shutdown begins. Only stop it
+// after every handler and the database pool have finished. A startup
+// error before Serve still needs bounded pool closure.
+func guardPoolClose(server *http.Server, db *pgxpool.Pool, limit time.Duration) func() {
+	arm := sync.OnceValue(func() func() { return forceExitAfter(limit) })
+	server.RegisterOnShutdown(func() { arm() })
+	return func() {
+		defer arm()()
+		db.Close()
+	}
+}
+
 func forceExitAfter(limit time.Duration) func() {
-	timer := time.AfterFunc(limit, func() { os.Exit(1) })
+	timer := time.AfterFunc(limit, func() { fmt.Fprintln(os.Stderr, "TEST shutdown timed out"); os.Exit(1) })
 	return func() { timer.Stop() }
 }
 

@@ -65,18 +65,22 @@ CREATE TABLE IF NOT EXISTS openshell_test.lease_intents (
  placement text PRIMARY KEY REFERENCES openshell_test.placements(id), token uuid NOT NULL,
  blocked boolean NOT NULL DEFAULT true
 );
+-- An active observation must survive a lost transaction, but a live
+-- observer need not serialize renewals behind a slow provider call.
+CREATE TABLE IF NOT EXISTS openshell_test.check_intents (
+ placement text PRIMARY KEY REFERENCES openshell_test.placements(id), token uuid NOT NULL,
+ blocked boolean NOT NULL DEFAULT true
+);
 -- Existing intents from an interrupted older deployment are ambiguous.
 DO $migration$
 BEGIN
  IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='openshell_test.lease_intents'::regclass AND attname='blocked' AND NOT attisdropped) THEN
   ALTER TABLE openshell_test.lease_intents ADD COLUMN blocked boolean NOT NULL DEFAULT true;
  END IF;
+ IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='openshell_test.check_intents'::regclass AND attname='blocked' AND NOT attisdropped) THEN
+  ALTER TABLE openshell_test.check_intents ADD COLUMN blocked boolean NOT NULL DEFAULT true;
+ END IF;
 END $migration$;
--- An active observation must survive a lost transaction, but a live
--- observer need not serialize renewals behind a slow provider call.
-CREATE TABLE IF NOT EXISTS openshell_test.check_intents (
- placement text PRIMARY KEY REFERENCES openshell_test.placements(id), token uuid NOT NULL
-);
 -- A transaction-scoped lock disappears on database disconnect, even
 -- while a provider is still running. Commit this guard independently.
 CREATE TABLE IF NOT EXISTS openshell_test.provider_writes (

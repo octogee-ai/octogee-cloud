@@ -510,9 +510,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				<-interrupted
 			}
 		}()
-		if _, err := w.Write(append(response, '\n')); err == nil && p.Role == "reporter" {
-			// Even small reports can block on HTTP/2 flow control.
-			// Keep the tenant slot and cancellation hook until flushed.
+		if _, err := w.Write(append(response, '\n')); err == nil {
+			// Even small JSON responses can block on HTTP/2 flow control.
+			// Keep the cancellation hook and any tenant slot until flushed.
 			if err := controller.Flush(); err != nil {
 				_ = controller.SetWriteDeadline(time.Now())
 			}

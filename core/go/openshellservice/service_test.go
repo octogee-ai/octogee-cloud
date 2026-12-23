@@ -802,17 +802,23 @@ func TestExpiredObservationBlockedByControlLock(t *testing.T) {
 	ahead := shiftedClock(t, s, c.ExpiresAt.Add(time.Second))
 	tx, err := s.db.Begin(ctx)
 	requireOK(t, err)
-	defer tx.Rollback(ctx)
+	var wg sync.WaitGroup
+	defer func() { _ = tx.Rollback(ctx); wg.Wait() }()
 	_, err = tx.Exec(ctx, "SELECT FROM openshell_test.control FOR UPDATE")
 	requireOK(t, err)
 	attempt, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { _, e := ahead.Command(attempt, c); done <- e }()
+	wg.Go(func() { _, e := ahead.Command(attempt, c); done <- e })
 	waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
 	cancel()
-	if err := <-done; err == nil {
-		t.Fatal("unrecorded observation")
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("unrecorded observation")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled expiry observation still waiting on control lock")
 	}
 	requireOK(t, tx.Commit(ctx))
 	if _, err := s.Command(ctx, c); !errors.Is(err, pool.ErrStale) {
@@ -975,10 +981,19 @@ func TestActiveObservationDoesNotExcludeRenewal(t *testing.T) {
 	if err := <-done; !errors.Is(err, pool.ErrStale) {
 		t.Fatal("read result survived renewal", err)
 	}
-	c.ExpiresAt = r.Placement.ExpiresAt
+}
+
+func TestCompetingRenewalDoesNotSampleExpiry(t *testing.T) {
+	s := configured(t)
+	s.routes["node"] = route{"realm", &heldCleanup{}}
+	c := confirmedLease(t, s)
+	ctx := t.Context()
+	// A competing replica with a forward clock must not report a
+	// terminal expiry it cannot persist. The owner sees the original clock.
+	ahead := shiftedClock(t, s, c.ExpiresAt.Add(time.Second))
 	token, err := s.guardLease(ctx, &c, s.withGuardLock)
 	requireOK(t, err)
-	if _, err := s.Command(ctx, c); !errors.Is(err, pool.ErrConflict) {
+	if _, err := ahead.Command(ctx, c); !errors.Is(err, pool.ErrConflict) {
 		t.Fatal("live renewal contention is temporary", err)
 	}
 	requireOK(t, s.releaseWrite(c.PlacementID, token))
@@ -1090,14 +1105,39 @@ func TestForegroundAdmissionDuringDrain(t *testing.T) {
 	}
 }
 
+func TestRenewalDuringObservationAdmission(t *testing.T) {
+	s := configured(t)
+	s.routes["node"] = route{"realm", &heldCleanup{}}
+	c := confirmedLease(t, s)
+	observer, err := New(t.Context(), s.db, testRoutes())
+	requireOK(t, err)
+	// Pause after the durable check intent commits, before the provider
+	// transaction can publish its advisory lock.
+	token, err := observer.guardLease(t.Context(), &pool.Command{Op: "check", PlacementID: c.PlacementID}, observer.withGuardLock)
+	requireOK(t, err)
+	if _, err := s.Command(t.Context(), c); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("renewal during admission", err)
+	}
+	if err := s.Reconcile(t.Context(), c.PlacementID); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("check during admission", err)
+	}
+	requireOK(t, observer.completeWrite(token, completedWrite{id: c.PlacementID, checking: true}))
+	s.mustCommand(t, t.Context(), c)
+}
+
 func TestLostObservationDoesNotReopenLease(t *testing.T) {
 	s := configured(t)
 	s.routes["node"] = route{"realm", &heldCleanup{}}
 	c := confirmedLease(t, s)
 	// Simulate a controller lost after durable admission. No connection
 	// remains to prove it can revalidate an unrecorded expiry.
-	_, err := s.guardLease(t.Context(), &pool.Command{Op: "check", PlacementID: c.PlacementID}, s.withGuardLock)
+	token, err := s.guardLease(t.Context(), &pool.Command{Op: "check", PlacementID: c.PlacementID}, s.withGuardLock)
 	requireOK(t, err)
+	if _, err := s.Command(t.Context(), c); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("revived abandoned lease", err)
+	}
+	// If cleanup resumes with a terminal observation, retries are stale.
+	requireOK(t, s.completeWrite(token, completedWrite{id: c.PlacementID, checking: true, uncertain: true}))
 	if _, err := s.Command(t.Context(), c); !errors.Is(err, pool.ErrStale) {
 		t.Fatal("revived uncertain lease", err)
 	}

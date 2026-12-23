@@ -217,7 +217,15 @@ func TestCanceledCollectionReusesConnection(t *testing.T) {
 			cfg.ConnConfig.Tracer = cancelCollect{step, cancel}
 			db, err := pgxpool.NewWithConfig(ctx, cfg)
 			requireOK(t, err)
-			defer db.Close()
+			defer func() {
+				closed := make(chan struct{})
+				go func() { db.Close(); close(closed) }()
+				select {
+				case <-closed:
+				case <-time.After(2 * time.Second):
+					t.Errorf("collector pool close timed out with %d acquired connections", db.Stat().AcquiredConns())
+				}
+			}()
 			collector := &Service{db: db}
 			var first, next int
 			requireOK(t, db.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&first))

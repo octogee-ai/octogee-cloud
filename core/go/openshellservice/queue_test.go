@@ -47,6 +47,26 @@ func TestConflictAfterGraceReturnsClaim(t *testing.T) {
 	}
 }
 
+func TestOddBatchesAlternatePriority(t *testing.T) {
+	s := queued(t, 5, 5)
+	s.provider = make(chan struct{}, 3)
+	for _, first := range []bool{true, false} {
+		claims, err := s.claimAvailable(t.Context(), 3, first)
+		requireOK(t, err)
+		if len(claims) != 3 {
+			t.Fatal(claims)
+		}
+		for i, c := range claims {
+			<-s.provider
+			status, err := s.Inspect(t.Context(), c.id)
+			requireOK(t, err)
+			if (status.Placement.Phase == "fenced") != (first == (i%2 == 0)) {
+				t.Fatal(first, i, status.Placement.Phase)
+			}
+		}
+	}
+}
+
 func TestQueueFairClaimsAndRetry(t *testing.T) {
 	s := queued(t, 32, 2)
 	ctx := t.Context()

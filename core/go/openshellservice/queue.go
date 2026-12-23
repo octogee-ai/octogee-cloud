@@ -128,7 +128,7 @@ reserve:
 	if reserved == 0 {
 		return nil, nil
 	}
-	claims, err := s.claim(ctx, reserved, reserved > 1 || cleanupFirst)
+	claims, err := s.claim(ctx, reserved, cleanupFirst)
 	used := len(claims)
 	if err != nil {
 		used = 0
