@@ -271,3 +271,27 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 		TaintClass:            taint,
 	})
 }
+
+func (w *activityWriter) touchAttestedTurn(reg *turncap.Registry) {
+	if reg == nil {
+		return
+	}
+	agentID := field(w.ref, "agentId")
+	turnID := field(w.ref, "turnId")
+	if agentID == "" || turnID == "" {
+		return
+	}
+	reg.TouchTurn(agentID, turnID)
+}
+
+func (w *activityWriter) removeAttestedTurn(reg *turncap.Registry) {
+	if reg == nil || field(w.ref, "origin") == "subagent" {
+		return
+	}
+	agentID := field(w.ref, "agentId")
+	turnID := field(w.ref, "turnId")
+	if agentID == "" || turnID == "" {
+		return
+	}
+	reg.RemoveTurn(agentID, turnID)
+}

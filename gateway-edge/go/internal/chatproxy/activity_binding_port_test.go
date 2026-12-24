@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	coreturncap "github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/turncap"
@@ -221,8 +222,11 @@ func TestActivityBindingRecordsAttestedTurnInRegistry(t *testing.T) {
 	f := &countingActivityFixture{activityFixture: &activityFixture{
 		t:        t,
 		receipts: fields{},
-		posts:    fields{mainID: fields{"id": mainID, "channel_id": ch, "user_id": ownerID, "root_id": ""}},
-		order:    []string{mainID},
+		posts: fields{
+			mainID:   fields{"id": mainID, "channel_id": ch, "user_id": ownerID, "root_id": ""},
+			answerID: fields{"id": answerID, "channel_id": ch, "user_id": coachID, "root_id": mainID, "create_at": 1, "edit_at": 0, "delete_at": 0},
+		},
+		order: []string{mainID, answerID},
 	}}
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/internal/openclaw/activity/agent-identity" {
@@ -271,5 +275,104 @@ func TestActivityBindingRecordsAttestedTurnInRegistry(t *testing.T) {
 	}
 	if claims.WorkspaceID != "alice" || claims.ActorUID != "u-owner" || !claims.IsOwner || claims.TaintClass != coreturncap.TaintTrustedOwner {
 		t.Fatalf("unexpected recorded turn claims: %+v", claims)
+	}
+}
+
+func TestActivityLifecycleRenewsTurnPast16mAndRemovesOnFinalized(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	signer, err := coreturncap.NewSigner(priv, coreturncap.WithSignerClock(clock), coreturncap.WithTTL(5*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := coreturncap.NewVerifier(map[string]ed25519.PublicKey{"": pub}, coreturncap.WithVerifierClock(clock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := turncap.NewRegistry(turncap.RegistryConfig{GatewayID: "gw", Signer: signer, Now: clock})
+
+	f := &countingActivityFixture{activityFixture: &activityFixture{
+		t:        t,
+		receipts: fields{},
+		posts: fields{
+			mainID:   fields{"id": mainID, "channel_id": ch, "user_id": ownerID, "root_id": ""},
+			answerID: fields{"id": answerID, "channel_id": ch, "user_id": coachID, "root_id": mainID, "create_at": 1, "edit_at": 0, "delete_at": 0},
+		},
+		order: []string{mainID, answerID},
+	}}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/openclaw/activity/agent-identity" {
+			_ = json.NewEncoder(w).Encode(fields{"identity": fields{
+				"agentId":       activityAgent,
+				"uid":           "u-owner",
+				"ownerMmUserId": ownerID,
+				"workspaceSlug": "alice",
+				"coachMmUserId": coachID,
+				"coachToken":    "test",
+			}})
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(s.Close)
+
+	sidecar := sidecarBrokerTokenFile(t)
+	env := func(k string) string {
+		switch k {
+		case "OPENCLAW_GATEWAY_TOKEN":
+			return "test-token"
+		case "OCTOGEE_SIDECAR_BROKER_TOKEN_PATH":
+			return sidecar
+		}
+		return ""
+	}
+	proxy := NewChatProxy(ProxyConfig{
+		GatewayID:     "gw",
+		MMInternalURL: s.URL,
+		Getenv:        env,
+		RuntimeBroker: NewHTTPRuntimeBroker(s.URL, "gw", nil, "", env),
+		TurnRegistry:  reg,
+	})
+
+	// T0: turn started
+	if status, body := postActivity(t, proxy, startWith(fields{})); status != http.StatusCreated {
+		t.Fatalf("start expected 201, got %d: %v", status, body)
+	}
+
+	// T0+10m: intermediate verified activity renews turn expiry.
+	now = now.Add(10 * time.Minute)
+	progress := testEvent(completed, "step", 1)
+	progress["item"] = fields{"status": "completed", "kind": "tool", "summary": "working"}
+	if status, body := postActivity(t, proxy, progress); status != http.StatusCreated {
+		t.Fatalf("item expected 201, got %d: %v", status, body)
+	}
+
+	// T0+17m: past 15m from T0, minting still succeeds.
+	now = now.Add(7 * time.Minute)
+	tok, _, err := reg.MintForTurn(activityAgent, ch, mainID)
+	if err != nil {
+		t.Fatalf("MintForTurn at T0+17m failed: %v", err)
+	}
+	if _, err := verifier.Verify(tok, "gw"); err != nil {
+		t.Fatalf("Verify at T0+17m failed: %v", err)
+	}
+
+	// Commit answer then send terminal finalized event, which removes the turn from the registry.
+	marker := testEvent(committed, answerItem, 2)
+	marker["answer"] = fields{"terminalOutcome": "completed", "deliveryOutcome": "delivered", "postIds": []string{answerID}, "parts": []fields{{"index": 0, "kind": "text", "postId": answerID}}}
+	if status, body := postActivity(t, proxy, marker); status != http.StatusCreated {
+		t.Fatalf("committed expected 201, got %d: %v", status, body)
+	}
+	end := testEvent(finalized, finalizedItem, 3)
+	end["outcome"] = "completed"
+	if status, body := postActivity(t, proxy, end); status != http.StatusCreated {
+		t.Fatalf("finalized expected 201, got %d: %v", status, body)
+	}
+	if _, _, err := reg.MintForTurn(activityAgent, ch, mainID); err != turncap.ErrTurnNotFound {
+		t.Fatalf("expected ErrTurnNotFound after finalized event, got %v", err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net"
 	"os"
@@ -30,7 +31,7 @@ func (d *deploymentReconciler) runtimeSecrets() func(context.Context, string, st
 				return "", err
 			}
 			if !exists {
-				return "", errors.New("runtime dependency unavailable")
+				return "", fmt.Errorf("runtime dependency unavailable: %w", helm.ErrSecretNotFound)
 			}
 			data, _ = item["data"].(map[string]any)
 			cache[name] = data

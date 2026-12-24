@@ -132,6 +132,11 @@ describe("Ed25519 turn capability secret isolation in Helm charts", () => {
         },
       },
     });
+    const enforceEnv = (container.env ?? []).find((e) => e.name === "TURN_CAPABILITY_ENFORCE");
+    expect(enforceEnv).toEqual({
+      name: "TURN_CAPABILITY_ENFORCE",
+      value: "false",
+    });
     expect((container.env ?? []).map((e) => e.name)).not.toContain("TURN_CAPABILITY_SIGNING_KEY");
   });
 });

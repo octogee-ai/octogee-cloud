@@ -183,7 +183,7 @@ func ParsePublicKeysPEM(pemBundle string) (map[string]ed25519.PublicKey, error) 
 		var block *pem.Block
 		block, rest = pem.Decode(rest)
 		if block == nil {
-			break
+			return nil, ErrInvalidKey
 		}
 		if block.Type != "PUBLIC KEY" {
 			return nil, ErrInvalidKey
@@ -412,7 +412,7 @@ func (v *Verifier) VerifyAt(token, expectedGatewayID string, now time.Time) (*Cl
 	if claims.IssuedAt <= 0 || claims.ExpiresAt <= claims.IssuedAt {
 		return nil, ErrInvalidClaims
 	}
-	if time.Duration(claims.ExpiresAt-claims.IssuedAt)*time.Second > MaxTTL {
+	if claims.ExpiresAt-claims.IssuedAt > int64(MaxTTL/time.Second) {
 		return nil, ErrInvalidClaims
 	}
 	nowSec := now.UTC().Unix()

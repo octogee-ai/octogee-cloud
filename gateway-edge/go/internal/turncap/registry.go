@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	defaultRegistryTTL        = 15 * time.Minute
+	defaultTurnIdleTTL        = 15 * time.Minute
 	defaultRegistryMaxEntries = 1024
 	maxLoopbackBodyBytes      = 16 << 10
 )
@@ -69,13 +69,12 @@ type Registry struct {
 }
 
 // NewRegistry constructs a bounded thread-safe TurnRegistry.
+// cfg.TTL configures the idle turn entry expiration window independently of
+// the minted token lifetime (coreturncap.MaxTTL).
 func NewRegistry(cfg RegistryConfig) *Registry {
 	ttl := cfg.TTL
 	if ttl <= 0 {
-		ttl = defaultRegistryTTL
-	}
-	if ttl > coreturncap.MaxTTL {
-		ttl = coreturncap.MaxTTL
+		ttl = defaultTurnIdleTTL
 	}
 	maxEntries := cfg.MaxEntries
 	if maxEntries <= 0 {
@@ -174,6 +173,9 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 		if existing.record.ActorMattermostUserID == "" && rec.ActorMattermostUserID != "" {
 			existing.record.ActorMattermostUserID = rec.ActorMattermostUserID
 		}
+		existing.expiresAt = now.Add(r.ttl)
+		r.seq++
+		existing.seq = r.seq
 		return nil
 	}
 
@@ -187,6 +189,53 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 		seq:       r.seq,
 	}
 	return nil
+}
+
+// TouchTurn renews the idle expiration of an active attested turn on verified activity.
+func (r *Registry) TouchTurn(agentID, turnID string) bool {
+	if r == nil {
+		return false
+	}
+	agentID = strings.TrimSpace(agentID)
+	turnID = strings.TrimSpace(turnID)
+	if agentID == "" || turnID == "" {
+		return false
+	}
+	now := r.now().UTC()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pruneLocked(now)
+
+	entry, ok := r.entries[turnKey(agentID, turnID)]
+	if !ok {
+		return false
+	}
+	entry.expiresAt = now.Add(r.ttl)
+	r.seq++
+	entry.seq = r.seq
+	return true
+}
+
+// RemoveTurn removes a turn entry when its terminal event is processed.
+func (r *Registry) RemoveTurn(agentID, turnID string) bool {
+	if r == nil {
+		return false
+	}
+	agentID = strings.TrimSpace(agentID)
+	turnID = strings.TrimSpace(turnID)
+	if agentID == "" || turnID == "" {
+		return false
+	}
+	key := turnKey(agentID, turnID)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.entries[key]; !ok {
+		return false
+	}
+	delete(r.entries, key)
+	return true
 }
 
 // EscalateTaint monotonically upgrades the taint class of an active turn.
@@ -218,10 +267,14 @@ func (r *Registry) EscalateTaint(agentID, turnID string, next coreturncap.TaintC
 		return "", err
 	}
 	entry.record.TaintClass = escalated
+	entry.expiresAt = now.Add(r.ttl)
+	r.seq++
+	entry.seq = r.seq
 	return escalated, nil
 }
 
-// MintForTurn signs a fresh Ed25519 capability token for an attested active turn.
+// MintForTurn signs a fresh Ed25519 capability token for an attested active turn
+// and renews the active turn's idle expiration.
 func (r *Registry) MintForTurn(agentID, channelID, turnID string) (string, coreturncap.Claims, error) {
 	if r == nil || r.signer == nil || r.gatewayID == "" {
 		return "", coreturncap.Claims{}, ErrSignerConfigured
@@ -238,15 +291,22 @@ func (r *Registry) MintForTurn(agentID, channelID, turnID string) (string, coret
 	r.pruneLocked(now)
 	entry, ok := r.entries[turnKey(agentID, turnID)]
 	var rec TurnRecord
+	var channelMatch bool
 	if ok {
 		rec = entry.record
+		channelMatch = rec.ChannelID == channelID
+		if channelMatch {
+			entry.expiresAt = now.Add(r.ttl)
+			r.seq++
+			entry.seq = r.seq
+		}
 	}
 	r.mu.Unlock()
 
 	if !ok {
 		return "", coreturncap.Claims{}, ErrTurnNotFound
 	}
-	if rec.ChannelID != channelID {
+	if !channelMatch {
 		return "", coreturncap.Claims{}, ErrTurnMismatch
 	}
 	return r.signer.Mint(coreturncap.Claims{

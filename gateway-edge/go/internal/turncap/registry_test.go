@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -208,5 +209,87 @@ func TestRegistryMintAndMonotonicTaintEscalation(t *testing.T) {
 	}
 	if collabClaims.IsOwner || collabClaims.ActorUID != "u-collab" || collabClaims.TaintClass != coreturncap.TaintCollaborator || collabClaims.WorkspaceID != "alice" {
 		t.Fatalf("caller-supplied claims leaked into minted token: %+v", collabClaims)
+	}
+}
+
+func TestRegistryActiveTurnSurvivesPastTokenMaxTTLAndExpiresWhenIdleOrRemoved(t *testing.T) {
+	pubPEM, privPEM := testKeyPairPEM(t)
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	signer, err := coreturncap.NewSignerFromPEM(privPEM, coreturncap.WithSignerClock(clock), coreturncap.WithTTL(5*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := coreturncap.NewVerifierFromPEM(pubPEM, coreturncap.WithVerifierClock(clock))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg := NewRegistry(RegistryConfig{
+		GatewayID: "gw-long-1",
+		Signer:    signer,
+		Now:       clock,
+	})
+	ch := strings.Repeat("d", 26)
+	rec := TurnRecord{
+		WorkspaceID: "alice",
+		AgentID:     "octogee-alice-coach",
+		ActorUID:    "u-owner",
+		IsOwner:     true,
+		ChannelID:   ch,
+		TurnID:      "turn-long-1",
+		TaintClass:  coreturncap.TaintTrustedOwner,
+	}
+	if err := reg.RecordTurn(rec); err != nil {
+		t.Fatalf("RecordTurn at T0: %v", err)
+	}
+
+	// T0+8m: verified activity renews idle expiration.
+	now = now.Add(8 * time.Minute)
+	if !reg.TouchTurn(rec.AgentID, rec.TurnID) {
+		t.Fatal("expected TouchTurn at T0+8m to renew active turn")
+	}
+
+	// T0+16m (past 15m coreturncap.MaxTTL from T0): minting MUST still succeed with a fresh short-lived token.
+	now = now.Add(8 * time.Minute)
+	tok16, claims16, err := reg.MintForTurn(rec.AgentID, ch, rec.TurnID)
+	if err != nil {
+		t.Fatalf("MintForTurn at T0+16m failed: %v", err)
+	}
+	if claims16.ExpiresAt-claims16.IssuedAt > int64(coreturncap.MaxTTL/time.Second) {
+		t.Fatalf("minted token lifetime exceeded MaxTTL: %d", claims16.ExpiresAt-claims16.IssuedAt)
+	}
+	if _, err := verifier.Verify(tok16, "gw-long-1"); err != nil {
+		t.Fatalf("Verify token minted at T0+16m failed: %v", err)
+	}
+
+	// T0+25m: re-recording the active turn also renews idle expiration; T0+33m minting succeeds.
+	now = now.Add(9 * time.Minute)
+	if err := reg.RecordTurn(rec); err != nil {
+		t.Fatalf("re-RecordTurn at T0+25m failed: %v", err)
+	}
+	now = now.Add(8 * time.Minute)
+	if _, _, err := reg.MintForTurn(rec.AgentID, ch, rec.TurnID); err != nil {
+		t.Fatalf("MintForTurn at T0+33m failed: %v", err)
+	}
+
+	// Terminal event removes the turn immediately.
+	if !reg.RemoveTurn(rec.AgentID, rec.TurnID) {
+		t.Fatal("expected RemoveTurn to remove active turn")
+	}
+	if _, _, err := reg.MintForTurn(rec.AgentID, ch, rec.TurnID); !errors.Is(err, ErrTurnNotFound) {
+		t.Fatalf("expected ErrTurnNotFound after RemoveTurn, got %v", err)
+	}
+
+	// An idle turn with no activity expires after the idle TTL.
+	idleRec := rec
+	idleRec.TurnID = "turn-idle-1"
+	if err := reg.RecordTurn(idleRec); err != nil {
+		t.Fatalf("RecordTurn idle: %v", err)
+	}
+	now = now.Add(16 * time.Minute)
+	if _, _, err := reg.MintForTurn(idleRec.AgentID, ch, idleRec.TurnID); !errors.Is(err, ErrTurnNotFound) {
+		t.Fatalf("expected ErrTurnNotFound for idle expired turn, got %v", err)
 	}
 }

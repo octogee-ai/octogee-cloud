@@ -194,6 +194,38 @@ func TestVerifyRejectsTamperingExpiryGatewayMismatchAndOversizedTTL(t *testing.T
 	if _, err := verifier.VerifyAt(overTok, "gw-iso-1", now); !errors.Is(err, ErrInvalidClaims) {
 		t.Fatalf("expected ErrInvalidClaims for oversized TTL, got %v", err)
 	}
+
+	// Huge TTL (292-584 years, where seconds*time.Second overflows int64 ns to negative) MUST still be rejected.
+	for _, deltaSec := range []int64{10_000_000_000, 1 << 34} {
+		overflow := validOwnerClaims()
+		overflow.Version = TokenVersion
+		overflow.KeyID = KeyIDFromPublicKey(priv.Public().(ed25519.PublicKey))
+		overflow.IssuedAt = now.Unix()
+		overflow.ExpiresAt = now.Unix() + deltaSec
+		overflow.JTI = "0123456789abcdef0123456789abcdef"
+		rawOverflow, _ := json.Marshal(overflow)
+		pOverflow := base64.RawURLEncoding.EncodeToString(rawOverflow)
+		sOverflow := base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte(SigningDomain+"\n"+pOverflow)))
+		overflowTok := TokenPrefix + pOverflow + "." + sOverflow
+		if _, err := verifier.VerifyAt(overflowTok, "gw-iso-1", now); !errors.Is(err, ErrInvalidClaims) {
+			t.Fatalf("delta=%d: expected ErrInvalidClaims for int64-overflow TTL, got %v", deltaSec, err)
+		}
+	}
+}
+
+func TestParsePublicKeysPEMRejectsTrailingCorruptedInput(t *testing.T) {
+	pub1, _ := generatePEMPair(t)
+	for name, bundle := range map[string]string{
+		"trailing garbage":     pub1 + "\ngarbage-not-a-pem-block",
+		"truncated second key": pub1 + "\n-----BEGIN PUBLIC KEY-----\ntruncated",
+	} {
+		if _, err := ParsePublicKeysPEM(bundle); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("%s: expected ErrInvalidKey, got %v", name, err)
+		}
+		if _, err := NewVerifierFromPEM(bundle); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("%s: NewVerifierFromPEM expected ErrInvalidKey, got %v", name, err)
+		}
+	}
 }
 
 func TestClaimsValidationAndTaintEscalation(t *testing.T) {

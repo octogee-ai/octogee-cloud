@@ -31,12 +31,14 @@ func (d OpenClawRuntimeDeps) VerifyAgentOwner(ctx context.Context, r *http.Reque
 	if !ok || slug != val(u.Slug) || !d.ownerWorkspace(ctx, u, "octogee-"+slug+"-coach") {
 		return false
 	}
-	claims, err := d.TurnVerifier.VerifyRequest(r, nil, gw)
-	if err != nil {
-		return false
-	}
-	if claims.WorkspaceID != slug || (claims.AgentID != "" && claims.AgentID != agent) || !claims.IsOwner || claims.ActorUID != uid || claims.TaintClass == turncap.TaintUntrustedExternal {
-		return false
+	if !d.TurnVerifier.AllowLegacyFallback(r, nil) {
+		claims, err := d.TurnVerifier.VerifyRequest(r, nil, gw)
+		if err != nil {
+			return false
+		}
+		if claims.WorkspaceID != slug || claims.AgentID == "" || claims.AgentID != agent || !claims.IsOwner || claims.ActorUID != uid || claims.TaintClass != turncap.TaintTrustedOwner {
+			return false
+		}
 	}
 	if pid == "" {
 		return true
@@ -48,9 +50,33 @@ func (d OpenClawRuntimeDeps) VerifyAgentOwner(ctx context.Context, r *http.Reque
 	return err == nil && p != nil && p.OwnerUID == uid && p.OwnerActive != nil && *p.OwnerActive && slices.Contains([]string{"idea", "building", "launched", "paused"}, val(p.Status)) && val(p.ProvisioningState) == "active" && (p.CommercialLifecycleStatus == nil || *p.CommercialLifecycleStatus == "active")
 }
 
+func (d OpenClawRuntimeDeps) verifyLegacyOwnerAutomation(ctx context.Context, agent, uid string, u *platformstate.PlatformUserRecord, input any) (string, string, bool) {
+	rc, _ := input.(record)
+	if len(rc) != 5 || u == nil || u.UID != uid || !d.ownerWorkspace(ctx, u, agent) {
+		return "", "", false
+	}
+	mm, slug := val(u.MattermostUserID), val(u.Slug)
+	ch := stringValue(rc["nativeChannelId"])
+	if !mmPostIDRe.MatchString(mm) || !mmPostIDRe.MatchString(ch) || rc["channel"] != "mattermost" || rc["accountId"] != agentAccount(slug, "") || rc["requesterSenderId"] != mm || rc["to"] != "user:"+mm && rc["to"] != "channel:"+ch {
+		return "", "", false
+	}
+	row, err := d.Store.GetWorkspaceChannel(ctx, platformstate.WorkspaceChannelScope{WorkspaceSlug: slug}, "coach-dm")
+	if err != nil || row == nil || row.ArchivedAt != nil || val(row.MattermostChannelID) != ch {
+		return "", "", false
+	}
+	return mm, ch, true
+}
+
 func (d OpenClawRuntimeDeps) VerifyOwnerAutomation(ctx context.Context, r *http.Request, gw, agent, uid string, u *platformstate.PlatformUserRecord, body map[string]any) (string, string, bool) {
 	if u == nil || u.UID != uid || !d.ownerWorkspace(ctx, u, agent) {
 		return "", "", false
+	}
+	if d.TurnVerifier.AllowLegacyFallback(r, body) {
+		var reqCtx any
+		if body != nil {
+			reqCtx = body["requestContext"]
+		}
+		return d.verifyLegacyOwnerAutomation(ctx, agent, uid, u, reqCtx)
 	}
 	claims, err := d.TurnVerifier.VerifyRequest(r, body, gw)
 	if err != nil {
@@ -60,7 +86,7 @@ func (d OpenClawRuntimeDeps) VerifyOwnerAutomation(ctx context.Context, r *http.
 	if !mmPostIDRe.MatchString(mm) || !mmPostIDRe.MatchString(claims.ChannelID) {
 		return "", "", false
 	}
-	if claims.WorkspaceID != slug || (claims.AgentID != "" && claims.AgentID != agent) || !claims.IsOwner || claims.ActorUID != uid || claims.TaintClass != turncap.TaintTrustedOwner {
+	if claims.WorkspaceID != slug || claims.AgentID == "" || claims.AgentID != agent || !claims.IsOwner || claims.ActorUID != uid || claims.TaintClass != turncap.TaintTrustedOwner {
 		return "", "", false
 	}
 	if claims.ActorMattermostUserID != "" && claims.ActorMattermostUserID != mm {
@@ -79,6 +105,58 @@ type AgentChat struct {
 	Host         *hosts.MattermostChatHost
 	RenderAvatar func([]byte) ([]byte, error)
 	Limiter      *middleware.RateLimiter
+}
+
+type agentChatRequestContext struct {
+	present           bool
+	requesterSenderID string
+	nativeChannelID   string
+	accountID         string
+}
+
+func parseAgentChatRequestContext(body record, slug, pid string) (agentChatRequestContext, int) {
+	raw, exists := body["requestContext"]
+	if !exists {
+		return agentChatRequestContext{}, 0
+	}
+	rc, ok := raw.(map[string]any)
+	if !ok || rc == nil {
+		return agentChatRequestContext{}, http.StatusForbidden
+	}
+	rawSender, hasSender := rc["requesterSenderId"]
+	senderStr, senderOK := rawSender.(string)
+	reqSender := strings.TrimSpace(senderStr)
+	if !hasSender || !senderOK || !mmPostIDRe.MatchString(reqSender) {
+		return agentChatRequestContext{}, http.StatusForbidden
+	}
+	var nativeCh string
+	if rawCh, hasCh := rc["nativeChannelId"]; hasCh && rawCh != nil {
+		chStr, chOK := rawCh.(string)
+		if !chOK {
+			return agentChatRequestContext{}, http.StatusForbidden
+		}
+		nativeCh = strings.TrimSpace(chStr)
+		if nativeCh != "" && !mmPostIDRe.MatchString(nativeCh) {
+			return agentChatRequestContext{}, http.StatusForbidden
+		}
+	}
+	var accID string
+	if rawAcc, hasAcc := rc["accountId"]; hasAcc && rawAcc != nil {
+		accStr, accOK := rawAcc.(string)
+		if !accOK {
+			return agentChatRequestContext{}, http.StatusForbidden
+		}
+		accID = strings.TrimSpace(accStr)
+		if accID != "" && accID != agentAccount(slug, pid) {
+			return agentChatRequestContext{}, http.StatusForbidden
+		}
+	}
+	return agentChatRequestContext{
+		present:           true,
+		requesterSenderID: reqSender,
+		nativeChannelID:   nativeCh,
+		accountID:         accID,
+	}, 0
 }
 
 func (h AgentChat) effectiveTurnVerifier() *TurnVerifier {
@@ -119,79 +197,148 @@ func (h AgentChat) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	claims, err := h.effectiveTurnVerifier().VerifyRequest(r, body, b.GatewayID)
-	if err != nil {
-		server.WriteError(w, 403, "forbidden")
-		return
-	}
-	if claims.WorkspaceID != slug || (claims.AgentID != "" && claims.AgentID != agent) {
-		server.WriteError(w, 403, "forbidden")
-		return
-	}
-
-	// Shared gateways (b.OwnerUID == "") host owner-only sessions; never allow non-owner or mismatched actors.
-	if b.OwnerUID == "" && (!claims.IsOwner || claims.ActorUID != u.UID) {
-		server.WriteError(w, 403, "forbidden")
-		return
-	}
-	if r.URL.Path == "/agent/set-coach-identity" {
-		if pid != "" || !claims.IsOwner || claims.ActorUID != u.UID || claims.TaintClass != turncap.TaintTrustedOwner {
-			server.WriteError(w, 403, "forbidden")
-			return
-		}
-	}
-	if pid != "" {
-		p, perr := d.Store.GetWorkspaceProject(ctx, slug, pid)
-		if perr != nil || p == nil || p.OwnerUID != u.UID || p.OwnerActive == nil || !*p.OwnerActive || p.ArchivedAt != nil || val(p.CommercialLifecycleStatus) == "archived" {
-			server.WriteError(w, 403, "forbidden")
-			return
-		}
-		originLane, lerr := d.lane(ctx, claims.ChannelID)
-		if lerr != nil || originLane == nil || originLane.slug != slug || originLane.pid != pid || !originLane.usable() {
-			server.WriteError(w, 403, "forbidden")
-			return
-		}
-	}
-
 	ownerMM := val(u.MattermostUserID)
-	isNonOwner := !claims.IsOwner
+	var isNonOwner bool
 	var requester *platformstate.PlatformUserRecord
 	var requesterMMID string
-	if claims.IsOwner {
-		if claims.ActorUID != u.UID {
+	var checkMMChannelID string
+
+	tv := h.effectiveTurnVerifier()
+	if tv.AllowLegacyFallback(r, body) {
+		reqCtx, status := parseAgentChatRequestContext(body, slug, pid)
+		if status == http.StatusBadRequest {
+			server.WriteError(w, 400, "invalid_request")
+			return
+		}
+		if status != 0 {
 			server.WriteError(w, 403, "forbidden")
 			return
 		}
-		if claims.ActorMattermostUserID != "" && ownerMM != "" && claims.ActorMattermostUserID != ownerMM {
+
+		// Shared gateways (b.OwnerUID == "") and project-scoped agents (pid != "")
+		// must always supply attested requestContext; dedicated gateways (b.OwnerUID != "")
+		// without requestContext remain allowed during staged rollout.
+		if b.OwnerUID == "" && (!reqCtx.present || reqCtx.requesterSenderID == "") {
 			server.WriteError(w, 403, "forbidden")
 			return
 		}
-		requesterMMID = ownerMM
+		if pid != "" {
+			if r.URL.Path == "/agent/set-coach-identity" || !reqCtx.present || reqCtx.requesterSenderID == "" || reqCtx.nativeChannelID == "" {
+				server.WriteError(w, 403, "forbidden")
+				return
+			}
+			p, perr := d.Store.GetWorkspaceProject(ctx, slug, pid)
+			if perr != nil || p == nil || p.OwnerUID != u.UID || p.OwnerActive == nil || !*p.OwnerActive || p.ArchivedAt != nil || val(p.CommercialLifecycleStatus) == "archived" {
+				server.WriteError(w, 403, "forbidden")
+				return
+			}
+			originLane, lerr := d.lane(ctx, reqCtx.nativeChannelID)
+			if lerr != nil || originLane == nil || originLane.slug != slug || originLane.pid != pid || !originLane.usable() {
+				server.WriteError(w, 403, "forbidden")
+				return
+			}
+		}
+
+		isNonOwner = reqCtx.requesterSenderID != "" && reqCtx.requesterSenderID != ownerMM
+		requesterMMID = reqCtx.requesterSenderID
+		checkMMChannelID = reqCtx.nativeChannelID
+		if isNonOwner {
+			// Shared gateways do not host collaborative non-owner sessions; set-coach-identity is owner-only everywhere.
+			if b.OwnerUID == "" || r.URL.Path == "/agent/set-coach-identity" {
+				server.WriteError(w, 403, "forbidden")
+				return
+			}
+			requester, err = d.Store.FindUserByMattermostUserID(ctx, reqCtx.requesterSenderID)
+			if err != nil || !userAllowsInteractive(requester) {
+				server.WriteError(w, 403, "forbidden")
+				return
+			}
+			if reqCtx.nativeChannelID != "" {
+				originLane, lerr := d.lane(ctx, reqCtx.nativeChannelID)
+				if lerr != nil || originLane == nil || originLane.slug != slug || (originLane.pid == "" && originLane.channel.ChannelID == "coach-dm") || val(originLane.channel.Kind) == "coach-dm" {
+					server.WriteError(w, 403, "forbidden")
+					return
+				}
+				role, rerr := d.role(ctx, originLane, requester.UID, reqCtx.requesterSenderID)
+				if rerr != nil || role == "" {
+					server.WriteError(w, 403, "forbidden")
+					return
+				}
+			}
+		}
 	} else {
-		// Shared gateways do not host collaborative non-owner sessions; set-coach-identity is owner-only everywhere.
-		if b.OwnerUID == "" || r.URL.Path == "/agent/set-coach-identity" {
+		claims, err := tv.VerifyRequest(r, body, b.GatewayID)
+		if err != nil {
 			server.WriteError(w, 403, "forbidden")
 			return
 		}
-		requester, err = d.Store.GetUser(ctx, claims.ActorUID)
-		if err != nil || !userAllowsInteractive(requester) {
+		if claims.WorkspaceID != slug || claims.AgentID == "" || claims.AgentID != agent {
 			server.WriteError(w, 403, "forbidden")
 			return
 		}
-		requesterMMID = val(requester.MattermostUserID)
-		if !mmPostIDRe.MatchString(requesterMMID) || (claims.ActorMattermostUserID != "" && claims.ActorMattermostUserID != requesterMMID) {
+
+		// Shared gateways (b.OwnerUID == "") host owner-only sessions; never allow non-owner or mismatched actors.
+		if b.OwnerUID == "" && (!claims.IsOwner || claims.ActorUID != u.UID) {
 			server.WriteError(w, 403, "forbidden")
 			return
 		}
-		originLane, lerr := d.lane(ctx, claims.ChannelID)
-		if lerr != nil || originLane == nil || originLane.slug != slug || (originLane.pid == "" && originLane.channel.ChannelID == "coach-dm") || val(originLane.channel.Kind) == "coach-dm" {
-			server.WriteError(w, 403, "forbidden")
-			return
+		if r.URL.Path == "/agent/set-coach-identity" {
+			if pid != "" || !claims.IsOwner || claims.ActorUID != u.UID || claims.TaintClass != turncap.TaintTrustedOwner {
+				server.WriteError(w, 403, "forbidden")
+				return
+			}
 		}
-		role, rerr := d.role(ctx, originLane, requester.UID, requesterMMID)
-		if rerr != nil || role == "" {
-			server.WriteError(w, 403, "forbidden")
-			return
+		if pid != "" {
+			p, perr := d.Store.GetWorkspaceProject(ctx, slug, pid)
+			if perr != nil || p == nil || p.OwnerUID != u.UID || p.OwnerActive == nil || !*p.OwnerActive || p.ArchivedAt != nil || val(p.CommercialLifecycleStatus) == "archived" {
+				server.WriteError(w, 403, "forbidden")
+				return
+			}
+			originLane, lerr := d.lane(ctx, claims.ChannelID)
+			if lerr != nil || originLane == nil || originLane.slug != slug || originLane.pid != pid || !originLane.usable() {
+				server.WriteError(w, 403, "forbidden")
+				return
+			}
+		}
+
+		isNonOwner = !claims.IsOwner
+		checkMMChannelID = claims.ChannelID
+		if claims.IsOwner {
+			if claims.ActorUID != u.UID {
+				server.WriteError(w, 403, "forbidden")
+				return
+			}
+			if claims.ActorMattermostUserID != "" && ownerMM != "" && claims.ActorMattermostUserID != ownerMM {
+				server.WriteError(w, 403, "forbidden")
+				return
+			}
+			requesterMMID = ownerMM
+		} else {
+			// Shared gateways do not host collaborative non-owner sessions; set-coach-identity is owner-only everywhere.
+			if b.OwnerUID == "" || r.URL.Path == "/agent/set-coach-identity" {
+				server.WriteError(w, 403, "forbidden")
+				return
+			}
+			requester, err = d.Store.GetUser(ctx, claims.ActorUID)
+			if err != nil || !userAllowsInteractive(requester) {
+				server.WriteError(w, 403, "forbidden")
+				return
+			}
+			requesterMMID = val(requester.MattermostUserID)
+			if !mmPostIDRe.MatchString(requesterMMID) || (claims.ActorMattermostUserID != "" && claims.ActorMattermostUserID != requesterMMID) {
+				server.WriteError(w, 403, "forbidden")
+				return
+			}
+			originLane, lerr := d.lane(ctx, claims.ChannelID)
+			if lerr != nil || originLane == nil || originLane.slug != slug || (originLane.pid == "" && originLane.channel.ChannelID == "coach-dm") || val(originLane.channel.Kind) == "coach-dm" {
+				server.WriteError(w, 403, "forbidden")
+				return
+			}
+			role, rerr := d.role(ctx, originLane, requester.UID, requesterMMID)
+			if rerr != nil || role == "" {
+				server.WriteError(w, 403, "forbidden")
+				return
+			}
 		}
 	}
 
@@ -224,8 +371,8 @@ func (h AgentChat) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		server.WriteError(w, 403, "no-coach-identity")
 		return
 	}
-	if isNonOwner {
-		if d.mmMember(ctx, human.PersonalToken, claims.ChannelID, requesterMMID) != nil {
+	if isNonOwner && checkMMChannelID != "" {
+		if d.mmMember(ctx, human.PersonalToken, checkMMChannelID, requesterMMID) != nil {
 			server.WriteError(w, 403, "forbidden")
 			return
 		}

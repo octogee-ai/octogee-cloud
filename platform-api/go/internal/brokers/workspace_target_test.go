@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -192,5 +193,122 @@ func TestWorkspaceCommitProjects(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest("POST", "/internal/workspace-commit/verify-proof", strings.NewReader(string(data))))
 	if w.Code != http.StatusForbidden {
 		t.Errorf("missing turn token got %d, want 403", w.Code)
+	}
+
+	// Empty agentId in signed turn token MUST be rejected (403).
+	emptyAgentTok := mint("", "owner", true, turncap.TaintTrustedOwner)
+	reqEmptyAgent := httptest.NewRequest("POST", "/internal/workspace-commit/verify-proof", strings.NewReader(string(data)))
+	reqEmptyAgent.Header.Set(turncap.HeaderName, emptyAgentTok)
+	wEmptyAgent := httptest.NewRecorder()
+	h.ServeHTTP(wEmptyAgent, reqEmptyAgent)
+	if wEmptyAgent.Code != http.StatusForbidden {
+		t.Errorf("empty agentId token got %d, want 403", wEmptyAgent.Code)
+	}
+}
+
+func TestWorkspaceCommitRejectsCollaboratorOnMismatchedIsolatedGatewayAndSupportsRolloutFallback(t *testing.T) {
+	store, _, _ := workspaceBrokerFixture(t)
+	now := time.UnixMilli(1700000000000)
+	pubPEM, privPEM := generateTestTurnKeyPair(t)
+	signer, err := turncap.NewSignerFromPEM(privPEM, turncap.WithSignerClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	strictVerifier, err := NewTurnVerifierFromPEM(pubPEM, turncap.WithVerifierClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chID := strings.Repeat("c", 26)
+
+	// 1. Collaborator token on a mismatched isolated gateway (bound.OwnerUID != ws.OwnerUID) MUST return 403.
+	strictHandler := NewWorkspaceCommitProofBrokerHandler(AuthBrokersDeps{
+		Store:        store,
+		TurnVerifier: strictVerifier,
+		Now:          func() time.Time { return now },
+	})
+	collabMismatchedTok, _, err := signer.Mint(turncap.Claims{
+		GatewayID:   "gw-other",
+		WorkspaceID: "alice",
+		AgentID:     "octogee-alice-proj-demo-coach",
+		ActorUID:    "member",
+		IsOwner:     false,
+		ChannelID:   chID,
+		TurnID:      "turn-wc-mismatch",
+		TaintClass:  turncap.TaintCollaborator,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyMismatch, _ := json.Marshal(map[string]any{
+		"gatewayId": "gw-other",
+		"target":    map[string]any{"agentId": "octogee-alice-proj-demo-coach", "slug": "alice", "project": "demo"},
+	})
+	reqMismatch := httptest.NewRequest(http.MethodPost, "/verify-proof", strings.NewReader(string(bodyMismatch)))
+	reqMismatch.Header.Set(turncap.HeaderName, collabMismatchedTok)
+	reqMismatch = reqMismatch.WithContext(middleware.WithBoundTenant(reqMismatch.Context(), middleware.BoundTenant{
+		Kind:      "gateway",
+		GatewayID: "gw-other",
+		OwnerUID:  "other-owner",
+	}))
+	recMismatch := httptest.NewRecorder()
+	strictHandler.ServeHTTP(recMismatch, reqMismatch)
+	if recMismatch.Code != http.StatusForbidden {
+		t.Fatalf("collaborator on mismatched isolated gateway expected 403, got %d: %s", recMismatch.Code, recMismatch.Body.String())
+	}
+
+	// 2. Legacy HMAC proof succeeds during rollout (nil verifier and enforce=false),
+	//    while invalid turn token or strict enforcement returns 403.
+	ts := strconv.FormatInt(now.UnixMilli(), 10)
+	signedBody, _ := json.Marshal(map[string]any{
+		"agentId": "octogee-alice-coach",
+		"slug":    "alice",
+		"project": "demo",
+	})
+	sig := ComputeProofSignature("octogee-workspace-commit-v1", "fixture-coach", ts, WorkspaceCommitProofPath, string(signedBody))
+	legacyPayload, _ := json.Marshal(map[string]any{
+		"gatewayId": "gw1",
+		"target":    map[string]any{"agentId": "octogee-alice-coach", "slug": "alice", "project": "demo"},
+		"proof": map[string]any{
+			"timestamp": ts,
+			"signature": sig,
+			"body":      string(signedBody),
+		},
+	})
+	ownerBoundCtx := middleware.WithBoundTenant(t.Context(), middleware.BoundTenant{
+		Kind:      "gateway",
+		GatewayID: "gw1",
+		OwnerUID:  "owner",
+	})
+
+	for name, tv := range map[string]*TurnVerifier{
+		"unconfigured": nil,
+		"rollout":      strictVerifier.WithEnforce(false),
+	} {
+		h := NewWorkspaceCommitProofBrokerHandler(AuthBrokersDeps{
+			Store:        store,
+			TurnVerifier: tv,
+			Now:          func() time.Time { return now },
+		})
+		recOK := httptest.NewRecorder()
+		h.ServeHTTP(recOK, httptest.NewRequest(http.MethodPost, "/verify-proof", strings.NewReader(string(legacyPayload))).WithContext(ownerBoundCtx))
+		if recOK.Code != http.StatusOK {
+			t.Fatalf("%s: legacy HMAC proof expected 200, got %d: %s", name, recOK.Code, recOK.Body.String())
+		}
+
+		// Invalid turn token presented alongside legacy proof MUST still fail closed with 403.
+		reqBadTok := httptest.NewRequest(http.MethodPost, "/verify-proof", strings.NewReader(string(legacyPayload))).WithContext(ownerBoundCtx)
+		reqBadTok.Header.Set(turncap.HeaderName, "v1.invalid.sig")
+		recBadTok := httptest.NewRecorder()
+		h.ServeHTTP(recBadTok, reqBadTok)
+		if recBadTok.Code != http.StatusForbidden {
+			t.Fatalf("%s: invalid turn token with legacy proof expected 403, got %d", name, recBadTok.Code)
+		}
+	}
+
+	// Under strict enforcement, legacy HMAC proof is rejected with 403.
+	recStrictLegacy := httptest.NewRecorder()
+	strictHandler.ServeHTTP(recStrictLegacy, httptest.NewRequest(http.MethodPost, "/verify-proof", strings.NewReader(string(legacyPayload))).WithContext(ownerBoundCtx))
+	if recStrictLegacy.Code != http.StatusForbidden {
+		t.Fatalf("strict enforcement legacy HMAC proof expected 403, got %d", recStrictLegacy.Code)
 	}
 }

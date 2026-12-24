@@ -504,4 +504,107 @@ func TestAgentChatIsolatesOwnerCoachDMAndEnforcesRequesterMembership(t *testing.
 			t.Fatalf("isolated coach %s without signed turn token got %d, want 403: %s", ep.path, rec.Code, rec.Body.String())
 		}
 	}
+
+	// 9. Empty agentId in signed turn token MUST be rejected (403) across chat-search, chat-history, and set-coach-identity.
+	emptyAgentTok := mint(turncap.Claims{
+		GatewayID:             "gw-iso",
+		WorkspaceID:           "alice",
+		AgentID:               "",
+		ActorUID:              "u-owner",
+		ActorMattermostUserID: ownerMM,
+		IsOwner:               true,
+		ChannelID:             coachDMCh,
+		TurnID:                "turn-empty-agent",
+		TaintClass:            turncap.TaintTrustedOwner,
+	})
+	for _, ep := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/agent/chat-search", map[string]any{"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "siteUrl": "https://chat.example", "query": "NOTE"}},
+		{"/agent/chat-history", map[string]any{"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "siteUrl": "https://chat.example", "channel": coachDMCh}},
+		{"/agent/set-coach-identity", map[string]any{"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "vibe": "hello"}},
+	} {
+		rec := call(isoBound, ep.path, emptyAgentTok, ep.body)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("empty agentId token on %s got %d, want 403: %s", ep.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 10. Staged rollout fallback (unconfigured nil verifier and enforce=false verifier):
+	//     dedicated-gateway requests from previous clients (no turn token, no requestContext) succeed,
+	//     shared-gateway requests without requestContext still fail closed, and invalid presented tokens fail closed.
+	for name, tv := range map[string]*TurnVerifier{
+		"unconfigured": nil,
+		"rollout":      turnVerifier.WithEnforce(false),
+	} {
+		rolloutHandler := AgentChat{
+			Runtime: OpenClawRuntimeDeps{
+				Store:         store,
+				MMInternalURL: "http://mm.internal",
+				MMHTTPClient:  mmClient,
+				TurnVerifier:  tv,
+			},
+		}
+		callRollout := func(bound middleware.BoundTenant, path string, token string, payload map[string]any) *httptest.ResponseRecorder {
+			raw, _ := json.Marshal(payload)
+			req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+			if token != "" {
+				req.Header.Set(turncap.HeaderName, token)
+			}
+			req = req.WithContext(middleware.WithBoundTenant(req.Context(), bound))
+			rec := httptest.NewRecorder()
+			rolloutHandler.ServeHTTP(rec, req)
+			return rec
+		}
+
+		ownerRec.Gateway = &platformstate.IsolatedGatewayMirror{GatewayID: "gw-iso"}
+		// Dedicated gateway without requestContext and without turn token succeeds on chat-search & chat-history
+		// (and reaches syncIdentity on set-coach-identity — 503 identity_unavailable because DB is nil, NOT 403).
+		recLegacySearch := callRollout(isoBound, "/agent/chat-search", "", map[string]any{
+			"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "siteUrl": "https://chat.example", "query": "NOTE",
+		})
+		if recLegacySearch.Code != http.StatusOK {
+			t.Fatalf("%s dedicated legacy chat-search got %d, want 200: %s", name, recLegacySearch.Code, recLegacySearch.Body.String())
+		}
+		recLegacyHist := callRollout(isoBound, "/agent/chat-history", "", map[string]any{
+			"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "siteUrl": "https://chat.example", "channel": coachDMCh,
+		})
+		if recLegacyHist.Code != http.StatusOK {
+			t.Fatalf("%s dedicated legacy chat-history got %d, want 200: %s", name, recLegacyHist.Code, recLegacyHist.Body.String())
+		}
+		recLegacyIdent := callRollout(isoBound, "/agent/set-coach-identity", "", map[string]any{
+			"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "vibe": "calm",
+		})
+		if recLegacyIdent.Code == http.StatusForbidden {
+			t.Fatalf("%s dedicated legacy set-coach-identity must not return 403, got %d: %s", name, recLegacyIdent.Code, recLegacyIdent.Body.String())
+		}
+
+		// Invalid turn token presented during rollout MUST still return 403.
+		recBadTok := callRollout(isoBound, "/agent/chat-search", "v1.bad.sig", map[string]any{
+			"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "siteUrl": "https://chat.example", "query": "NOTE",
+		})
+		if recBadTok.Code != http.StatusForbidden {
+			t.Fatalf("%s invalid turn token on chat-search got %d, want 403", name, recBadTok.Code)
+		}
+
+		// Shared gateway without requestContext MUST still fail closed during rollout; with valid owner requestContext succeeds.
+		ownerRec.Gateway = &platformstate.IsolatedGatewayMirror{GatewayID: "shared-a"}
+		recSharedNoCtx := callRollout(sharedBound, "/agent/chat-search", "", map[string]any{
+			"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "siteUrl": "https://chat.example", "query": "NOTE",
+		})
+		if recSharedNoCtx.Code != http.StatusForbidden {
+			t.Fatalf("%s shared legacy chat-search without requestContext got %d, want 403", name, recSharedNoCtx.Code)
+		}
+		recSharedLegacy := callRollout(sharedBound, "/agent/chat-search", "", map[string]any{
+			"workspaceSlug":  "alice",
+			"agentId":        "octogee-alice-coach",
+			"siteUrl":        "https://chat.example",
+			"query":          "NOTE",
+			"requestContext": map[string]any{"requesterSenderId": ownerMM, "nativeChannelId": coachDMCh},
+		})
+		if recSharedLegacy.Code != http.StatusOK {
+			t.Fatalf("%s shared legacy chat-search with owner requestContext got %d, want 200: %s", name, recSharedLegacy.Code, recSharedLegacy.Body.String())
+		}
+	}
 }

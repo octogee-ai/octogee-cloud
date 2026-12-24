@@ -7,11 +7,20 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"regexp"
 	"strings"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"gopkg.in/yaml.v3"
 )
+
+// ErrSecretNotFound indicates that a referenced runtime secret or key does not exist.
+var ErrSecretNotFound = errors.New("runtime secret not found")
+
+func isSecretNotFoundError(err error) bool {
+	return errors.Is(err, ErrSecretNotFound) || secretstore.IsSecretNotFound(err) || errors.Is(err, os.ErrNotExist)
+}
 
 type RuntimeBundleInput struct {
 	Options                                                          UpsertInstanceOpts
@@ -118,7 +127,13 @@ func (in RuntimeBundleInput) environment(ctx context.Context, c vmContainer) (ma
 				return nil, fmt.Errorf("VM environment reference refused for %s", v.Name)
 			}
 			value, err := in.ReadSecret(ctx, ref.Name, ref.Key)
-			if err != nil || value == "" {
+			if err != nil {
+				if ref.Optional && isSecretNotFoundError(err) {
+					continue
+				}
+				return nil, fmt.Errorf("VM environment reference unavailable for %s: %w", v.Name, err)
+			}
+			if value == "" {
 				if ref.Optional {
 					continue
 				}

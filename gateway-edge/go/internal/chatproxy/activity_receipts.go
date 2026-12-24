@@ -261,6 +261,8 @@ func (w *activityWriter) append(proxy *ChatProxy, digest string) (fields, error)
 	}
 	if w.envelope["type"] == started {
 		w.recordAttestedTurn(proxy.cfg.TurnRegistry)
+	} else if w.envelope["type"] != finalized {
+		w.touchAttestedTurn(proxy.cfg.TurnRegistry)
 	}
 	claim, err := w.claim(digest)
 	if err != nil {
@@ -283,6 +285,7 @@ func (w *activityWriter) append(proxy *ChatProxy, digest string) (fields, error)
 	}
 	if w.envelope["type"] == finalized {
 		proxy.activityRuns.release(field(w.ref, "runId"), w.activityBinding)
+		w.removeAttestedTurn(proxy.cfg.TurnRegistry)
 	}
 	return fields{"outcome": outcome, "postIds": ids, "activityRootPostId": w.root}, nil
 }

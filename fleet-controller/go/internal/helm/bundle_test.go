@@ -2,9 +2,13 @@ package helm
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os/exec"
 	"strings"
 	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 )
 
 func bundleFixture(t *testing.T) RuntimeBundleInput {
@@ -189,6 +193,44 @@ func TestRuntimeBundleTurnCapabilityKeyIsolation(t *testing.T) {
 	edge := bundle["containers"].([]any)[1].(map[string]any)
 	if _, present := edge["env"].(map[string]any)["TURN_CAPABILITY_SIGNING_KEY"]; present {
 		t.Fatal("expected missing optional TURN_CAPABILITY_SIGNING_KEY to be omitted")
+	}
+
+	// Optional secret with typed not-found errors is cleanly omitted.
+	for name, nfErr := range map[string]error{
+		"helm ErrSecretNotFound": fmt.Errorf("missing: %w", ErrSecretNotFound),
+		"secretstore not found":  &secretstore.SecretNotFoundError{},
+	} {
+		in.ReadSecret = func(_ context.Context, secName, key string) (string, error) {
+			if secName == "gateway-turn-capability" && key == "private-key" {
+				return "", nfErr
+			}
+			return "fixture-" + key, nil
+		}
+		bundle, err := RenderRuntimeBundle(t.Context(), in, optManifest)
+		if err != nil {
+			t.Fatalf("%s: expected optional not-found secret to be omitted cleanly, got %v", name, err)
+		}
+		edge := bundle["containers"].([]any)[1].(map[string]any)
+		if _, present := edge["env"].(map[string]any)["TURN_CAPABILITY_SIGNING_KEY"]; present {
+			t.Fatalf("%s: expected omitted TURN_CAPABILITY_SIGNING_KEY", name)
+		}
+	}
+
+	// Optional secret read failures other than not-found (timeout, RBAC 403, 500) MUST fail render.
+	for name, readErr := range map[string]error{
+		"timeout": context.DeadlineExceeded,
+		"rbac":    errors.New("forbidden: cannot read secret"),
+		"500":     errors.New("internal server error"),
+	} {
+		in.ReadSecret = func(_ context.Context, secName, key string) (string, error) {
+			if secName == "gateway-turn-capability" && key == "private-key" {
+				return "", readErr
+			}
+			return "fixture-" + key, nil
+		}
+		if _, err := RenderRuntimeBundle(t.Context(), in, optManifest); err == nil || !errors.Is(err, readErr) {
+			t.Fatalf("%s: expected optional secret non-not-found error to propagate, got %v", name, err)
+		}
 	}
 
 	// Untrusted gateway container MUST NEVER be allowed to reference gateway-turn-capability/private-key.
