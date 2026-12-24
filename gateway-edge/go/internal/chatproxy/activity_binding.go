@@ -243,16 +243,17 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 		return
 	}
 	origin := field(w.ref, "origin")
+	senderMM := strings.TrimSpace(w.senderMM)
 	if origin == "subagent" {
-		// Subagents link to their validated parentRunId (supporting multi-level nesting)
-		// and never mint a new turn entry.
-		if parentRunID := field(w.ref, "parentRunId"); parentRunID != "" {
-			reg.RegisterSubagentRun(agentID, turnID, runID, parentRunID)
-			reg.TouchTurnForRun(agentID, turnID, parentRunID)
+		// Subagents link to their validated parentRunId only when sender attribution matches
+		// the registered root run (never binding a collaborator reply to an owner parent run).
+		if parentRunID := field(w.ref, "parentRunId"); parentRunID != "" && nativeID.MatchString(senderMM) {
+			if reg.RegisterSubagentRun(agentID, turnID, runID, parentRunID, senderMM) {
+				reg.TouchTurnForRun(agentID, turnID, runID)
+			}
 		}
 		return
 	}
-	senderMM := strings.TrimSpace(w.senderMM)
 	if origin == "scheduled" {
 		if w.ownerUID == "" {
 			return
@@ -339,16 +340,9 @@ func (w *activityWriter) touchAttestedTurn(reg *turncap.Registry) {
 	if agentID == "" || turnID == "" {
 		return
 	}
-	runID := field(w.ref, "runId")
-	if field(w.ref, "origin") == "subagent" {
-		parentRunID := field(w.ref, "parentRunId")
-		if parentRunID == "" {
-			return
-		}
-		reg.RegisterSubagentRun(agentID, turnID, runID, parentRunID)
-		runID = parentRunID
-	}
-	reg.TouchTurnForRun(agentID, turnID, runID)
+	// Subagent runs only renew their parent turn if they were sender-verified and
+	// registered under parentRunId during started (recordAttestedTurn).
+	reg.TouchTurnForRun(agentID, turnID, field(w.ref, "runId"))
 }
 
 func (w *activityWriter) removeAttestedTurn(reg *turncap.Registry) {

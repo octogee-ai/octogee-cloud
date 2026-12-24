@@ -182,6 +182,43 @@ describe("identity-client", () => {
     ).rejects.toMatchObject({ code: "auth-unavailable" });
     expect(calls).toHaveLength(0);
   });
+
+  it("fails closed for non-owner identity mutations and partial channel lookups when no turn token is minted", async () => {
+    const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: { updated: ["name"] } });
+    const client = createIdentityClient({
+      brokerUrl: "http://octogee-api:3001",
+      fetchImpl: impl,
+      tokenProvider: async () => "gateway-sa-token",
+      turnTokenProvider: async () => null,
+    });
+
+    await expect(
+      client.setDefaultAgentIdentity({
+        workspaceSlug: "alice",
+        agentId: "octogee-alice-coach",
+        name: "Hijack",
+        senderIsOwner: false,
+        channelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        turnId: "turn-nonowner-1",
+        requestContext: {
+          requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
+          nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+          accountId: "alice-coach",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "auth-unavailable" });
+
+    await expect(
+      client.setDefaultAgentIdentity({
+        workspaceSlug: "alice",
+        agentId: "octogee-alice-coach",
+        name: "Partial",
+        senderIsOwner: true,
+        channelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+      }),
+    ).rejects.toMatchObject({ code: "auth-unavailable" });
+    expect(calls).toHaveLength(0);
+  });
 });
 
 describe("resolveAvatarPath", () => {

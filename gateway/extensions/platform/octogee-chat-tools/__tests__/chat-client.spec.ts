@@ -173,7 +173,7 @@ describe("chat client — thin broker calls (ZERO PAT handling in the extension)
     ).rejects.toMatchObject({ code: "control-error" });
   });
 
-  it("preserves requestContext for non-owner turns when token fetch fails and fails closed if sender cannot be attributed", async () => {
+  it("fails closed for non-owner callers and partial channel lookups when no turn token is returned", async () => {
     const fetchImpl = vi.fn(async () => okJson({ results: [], total_returned: 0 }));
     const c = createChatClient({
       brokerUrl: "http://broker.test:3001",
@@ -182,12 +182,14 @@ describe("chat client — thin broker calls (ZERO PAT handling in the extension)
       turnTokenProvider: async () => null,
     });
 
+    // Verified owner with valid turnId and 503/null fallback preserves requestContext.
     await c.search({
       agentId: "octogee-alice-coach",
       siteUrl: "https://chat.example",
       query: "roadmap",
       currentChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
-      senderIsOwner: false,
+      turnId: "turn-owner-1",
+      senderIsOwner: true,
       requestContext: {
         requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
         nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -202,7 +204,7 @@ describe("chat client — thin broker calls (ZERO PAT handling in the extension)
       accountId: "alice-coach",
     });
 
-    // Non-owner turn WITHOUT requesterSenderId when token fetch fails MUST fail closed before calling broker.
+    // Non-owner turn WITH a valid-shaped requesterSenderId MUST STILL fail closed when no token is returned.
     fetchImpl.mockClear();
     await expect(
       c.search({
@@ -210,14 +212,26 @@ describe("chat client — thin broker calls (ZERO PAT handling in the extension)
         siteUrl: "https://chat.example",
         query: "secret",
         currentChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        turnId: "turn-nonowner-1",
         senderIsOwner: false,
         requestContext: {
+          requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
           nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
           accountId: "alice-coach",
         },
       }),
     ).rejects.toMatchObject({ code: "auth-unavailable" });
-    expect(fetchImpl).not.toHaveBeenCalled();
+
+    // Partial channel lookup (channelId set without turnId) MUST fail closed even for owner.
+    await expect(
+      c.search({
+        agentId: "octogee-alice-coach",
+        siteUrl: "https://chat.example",
+        query: "secret",
+        currentChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        senderIsOwner: true,
+      }),
+    ).rejects.toMatchObject({ code: "auth-unavailable" });
 
     // Missing BOTH senderIsOwner and requestContext when token is unavailable MUST also fail closed.
     await expect(

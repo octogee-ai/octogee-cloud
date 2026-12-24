@@ -438,3 +438,128 @@ func TestRegistryPreservesIdentityConflictAcrossCapacityEviction(t *testing.T) {
 		t.Fatalf("expected ErrTurnConflict after capacity eviction during conflict, got %v", err)
 	}
 }
+
+func TestRegistryPreservesEscalatedTaintAcrossNewRunsAndFinalization(t *testing.T) {
+	pubPEM, privPEM := testKeyPairPEM(t)
+	signer, err := coreturncap.NewSignerFromPEM(privPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := coreturncap.NewVerifierFromPEM(pubPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry(RegistryConfig{GatewayID: "gw-taint", Signer: signer})
+	ch := strings.Repeat("c", 26)
+
+	if err := reg.RecordTurn(TurnRecord{
+		WorkspaceID:           "alice",
+		AgentID:               "octogee-alice-coach",
+		ActorUID:              "u-owner",
+		ActorMattermostUserID: strings.Repeat("a", 26),
+		IsOwner:               true,
+		ChannelID:             ch,
+		TurnID:                "turn-taint",
+		RunID:                 "run-1",
+		TaintClass:            coreturncap.TaintTrustedOwner,
+	}); err != nil {
+		t.Fatalf("RecordTurn run-1: %v", err)
+	}
+	if _, err := reg.EscalateTaint("octogee-alice-coach", "turn-taint", coreturncap.TaintUntrustedExternal); err != nil {
+		t.Fatalf("EscalateTaint: %v", err)
+	}
+	if err := reg.RecordTurn(TurnRecord{
+		WorkspaceID:           "alice",
+		AgentID:               "octogee-alice-coach",
+		ActorUID:              "u-owner",
+		ActorMattermostUserID: strings.Repeat("a", 26),
+		IsOwner:               true,
+		ChannelID:             ch,
+		TurnID:                "turn-taint",
+		RunID:                 "run-2",
+		TaintClass:            coreturncap.TaintTrustedOwner,
+	}); err != nil {
+		t.Fatalf("RecordTurn run-2: %v", err)
+	}
+
+	// Keyed mint for run-2 MUST inherit the escalated taint class.
+	tok2, _, err := reg.MintForTurnRun("octogee-alice-coach", ch, "turn-taint", "run-2")
+	if err != nil {
+		t.Fatalf("MintForTurnRun(run-2): %v", err)
+	}
+	claims2, err := verifier.Verify(tok2, "gw-taint")
+	if err != nil || claims2.TaintClass != coreturncap.TaintUntrustedExternal {
+		t.Fatalf("expected run-2 to inherit untrusted_external, got %+v err=%v", claims2, err)
+	}
+
+	// Unkeyed mint after run-1 finalizes MUST still preserve the escalated taint class.
+	if !reg.RemoveTurnForRun("octogee-alice-coach", "turn-taint", "run-1") {
+		t.Fatal("expected RemoveTurnForRun(run-1) to succeed")
+	}
+	tokUnkeyed, _, err := reg.MintForTurn("octogee-alice-coach", ch, "turn-taint")
+	if err != nil {
+		t.Fatalf("MintForTurn after run-1 finalized: %v", err)
+	}
+	claimsUnkeyed, err := verifier.Verify(tokUnkeyed, "gw-taint")
+	if err != nil || claimsUnkeyed.TaintClass != coreturncap.TaintUntrustedExternal {
+		t.Fatalf("expected unkeyed mint to preserve untrusted_external, got %+v err=%v", claimsUnkeyed, err)
+	}
+}
+
+func TestRegistryRefusesRebindingSubagentToDifferentRoot(t *testing.T) {
+	pubPEM, privPEM := testKeyPairPEM(t)
+	signer, err := coreturncap.NewSignerFromPEM(privPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := coreturncap.NewVerifierFromPEM(pubPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry(RegistryConfig{GatewayID: "gw-rebind", Signer: signer})
+	ch := strings.Repeat("c", 26)
+	ownerMM := strings.Repeat("a", 26)
+	collabMM := strings.Repeat("b", 26)
+
+	if err := reg.RecordTurn(TurnRecord{
+		WorkspaceID:           "alice",
+		AgentID:               "octogee-alice-coach",
+		ActorUID:              "u-collab",
+		ActorMattermostUserID: collabMM,
+		IsOwner:               false,
+		ChannelID:             ch,
+		TurnID:                "turn-rebind",
+		RunID:                 "run-collab",
+		TaintClass:            coreturncap.TaintCollaborator,
+	}); err != nil {
+		t.Fatalf("RecordTurn collab: %v", err)
+	}
+	if err := reg.RecordTurn(TurnRecord{
+		WorkspaceID:           "alice",
+		AgentID:               "octogee-alice-coach",
+		ActorUID:              "u-owner",
+		ActorMattermostUserID: ownerMM,
+		IsOwner:               true,
+		ChannelID:             ch,
+		TurnID:                "turn-rebind",
+		RunID:                 "run-owner",
+		TaintClass:            coreturncap.TaintTrustedOwner,
+	}); err != nil {
+		t.Fatalf("RecordTurn owner: %v", err)
+	}
+	if !reg.RegisterSubagentRun("octogee-alice-coach", "turn-rebind", "child-1", "run-collab", collabMM) {
+		t.Fatal("expected initial RegisterSubagentRun for collab child to succeed")
+	}
+	// Attempting to rebind child-1 onto run-owner MUST be refused.
+	if reg.RegisterSubagentRun("octogee-alice-coach", "turn-rebind", "child-1", "run-owner", ownerMM) {
+		t.Fatal("expected rebinding existing child-1 to run-owner to be refused")
+	}
+	tok, _, err := reg.MintForTurnRun("octogee-alice-coach", ch, "turn-rebind", "child-1")
+	if err != nil {
+		t.Fatalf("MintForTurnRun(child-1): %v", err)
+	}
+	claims, err := verifier.Verify(tok, "gw-rebind")
+	if err != nil || claims.IsOwner || claims.ActorUID != "u-collab" {
+		t.Fatalf("expected child-1 to remain bound to u-collab, got %+v err=%v", claims, err)
+	}
+}

@@ -155,23 +155,13 @@ function resolveTokenlessRequestContext(
   requestContext: ChatRequestContext | undefined,
   senderIsOwner: boolean | undefined,
 ): ChatRequestContext | undefined {
-  const hasValidSender = hasSafeFallbackSender(requestContext);
-  if (senderIsOwner === true) {
-    return hasValidSender ? requestContext : undefined;
-  }
-  if (requestContext !== undefined && !hasValidSender) {
+  if (senderIsOwner !== true) {
     throw new ChatToolError(
       "auth-unavailable",
-      "turn capability token unavailable and requestContext lacks a valid requesterSenderId",
+      "turn capability token unavailable and caller is not a verified owner",
     );
   }
-  if (!hasValidSender) {
-    throw new ChatToolError(
-      "auth-unavailable",
-      "turn capability token unavailable and caller lacks verified owner or requesterSenderId attribution",
-    );
-  }
-  return requestContext;
+  return hasSafeFallbackSender(requestContext) ? requestContext : undefined;
 }
 
 async function resolveOptionalTurnToken(
@@ -182,6 +172,12 @@ async function resolveOptionalTurnToken(
   const direct = lookup.turnToken?.trim();
   if (direct) return direct;
   if (!provider) return null;
+  if (lookup.channelId && !lookup.turnId?.trim()) {
+    throw new ChatToolError(
+      "auth-unavailable",
+      "turn capability lookup requires both channelId and turnId",
+    );
+  }
   try {
     const fetched = await provider({
       agentId,

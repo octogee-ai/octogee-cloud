@@ -1132,3 +1132,107 @@ func TestActivityConcurrentCollaboratorAndOwnerRunsInSameThreadNeverMintOwnerTok
 		t.Fatalf("expected ErrTurnConflict while collaborator and owner runs overlap, got %v", err)
 	}
 }
+
+func TestActivityCollaboratorSubagentCannotBindOrRenewActiveOwnerParentRun(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 24, 17, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	signer, err := coreturncap.NewSigner(priv, coreturncap.WithSignerClock(clock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := turncap.NewRegistry(turncap.RegistryConfig{GatewayID: "gw", Signer: signer, Now: clock})
+	collabReplyID := "rrrrrrrrrrrrrrrrrrrrrrrrrr"
+
+	f := &countingActivityFixture{activityFixture: &activityFixture{
+		t:        t,
+		receipts: fields{},
+		posts: fields{
+			mainID:        fields{"id": mainID, "channel_id": ch, "user_id": ownerID, "root_id": ""},
+			collabReplyID: fields{"id": collabReplyID, "channel_id": ch, "user_id": foreignID, "root_id": mainID},
+		},
+		order: []string{mainID, collabReplyID},
+	}}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/openclaw/activity/agent-identity":
+			_ = json.NewEncoder(w).Encode(fields{"identity": fields{
+				"agentId":       activityAgent,
+				"uid":           "u-owner",
+				"ownerMmUserId": ownerID,
+				"workspaceSlug": "alice",
+				"coachMmUserId": coachID,
+				"coachToken":    "test",
+			}})
+			return
+		case "/internal/openclaw/activity/user-by-mm":
+			_ = json.NewEncoder(w).Encode(fields{"uid": "u-collab"})
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(s.Close)
+
+	sidecar := sidecarBrokerTokenFile(t)
+	env := func(k string) string {
+		switch k {
+		case "OPENCLAW_GATEWAY_TOKEN":
+			return "test-token"
+		case "OCTOGEE_SIDECAR_BROKER_TOKEN_PATH":
+			return sidecar
+		}
+		return ""
+	}
+	proxy := NewChatProxy(ProxyConfig{
+		GatewayID:     "gw",
+		MMInternalURL: s.URL,
+		Getenv:        env,
+		RuntimeBroker: NewHTTPRuntimeBroker(s.URL, "gw", nil, "", env),
+		TurnRegistry:  reg,
+	})
+
+	// T0: active owner parent-run starts.
+	if status, body := postActivity(t, proxy, startWith(fields{"runId": "parent-run"})); status != http.StatusCreated {
+		t.Fatalf("owner start expected 201, got %d: %v", status, body)
+	}
+
+	// T0+10m: collaborator-reply subagent starts AND emits an intermediate item claiming parentRunId="parent-run".
+	now = now.Add(10 * time.Minute)
+	collabSubStart := startWith(fields{
+		"origin":      "subagent",
+		"runId":       "collab-sub",
+		"parentRunId": "parent-run",
+		"sessionKey":  "agent:" + activityAgent + ":subagent:collab-sub",
+		"inputPostId": collabReplyID,
+	})
+	if status, body := postActivity(t, proxy, collabSubStart); status != http.StatusCreated {
+		t.Fatalf("collab subagent start expected 201, got %d: %v", status, body)
+	}
+	collabSubItem := testEvent(completed, "collab-step", 1)
+	cr := object(collabSubItem, "ref")
+	cr["origin"] = "subagent"
+	cr["runId"] = "collab-sub"
+	cr["parentRunId"] = "parent-run"
+	cr["sessionKey"] = "agent:" + activityAgent + ":subagent:collab-sub"
+	cr["inputPostId"] = collabReplyID
+	collabSubItem["eventKey"] = eventKey(cr, "collab-step", 1)
+	collabSubItem["item"] = fields{"status": "completed", "kind": "tool", "summary": "collab step"}
+	if status, body := postActivity(t, proxy, collabSubItem); status != http.StatusCreated {
+		t.Fatalf("collab subagent item expected 201, got %d: %v", status, body)
+	}
+
+	// Collaborator subagent MUST NOT bind to parent-run or mint owner tokens.
+	if _, _, err := reg.MintForTurnRun(activityAgent, ch, mainID, "collab-sub"); err != turncap.ErrTurnNotFound {
+		t.Fatalf("expected ErrTurnNotFound for collaborator subagent claiming owner parent-run, got %v", err)
+	}
+
+	// T0+16m (past 15m TTL from T0): parent-run MUST have expired because collaborator subagent
+	// activity at T0+10m was refused from renewing it.
+	now = now.Add(6 * time.Minute)
+	if _, _, err := reg.MintForTurnRun(activityAgent, ch, mainID, "parent-run"); err != turncap.ErrTurnNotFound {
+		t.Fatalf("expected parent-run to expire unrenewed at T0+16m, got %v", err)
+	}
+}

@@ -464,7 +464,7 @@ describe("plugin contract", () => {
     }
   });
 
-  it("preserves non-owner requestContext or fails closed when turn token fetch returns 503", async () => {
+  it("allows verified owner fallback and fails closed for non-owners when turn token fetch returns 503", async () => {
     const root = mkdtempSync(join(tmpdir(), "chat-turn-fallback-"));
     const tokenPath = join(root, "token");
     writeFileSync(tokenPath, "gateway-test-token");
@@ -486,14 +486,14 @@ describe("plugin contract", () => {
       api.pluginConfig = { ...config, brokerUrl: "http://broker", edgeUrl: "http://127.0.0.1:3001", tokenPath, customersRoot: root };
       plugin.register(api);
 
-      // 1. Non-owner with valid requesterSenderId + nativeChannelId: requestContext MUST be preserved.
-      const attributedNonOwnerCtx = {
+      // 1. Verified owner with valid requesterSenderId + nativeChannelId on 503: requestContext is preserved.
+      const ownerTurnCtx = {
         agentId: "octogee-alice-coach",
         agentAccountId: "alice-coach",
         messageChannel: "mattermost",
-        requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
+        requesterSenderId: "aaaaaaaaaaaaaaaaaaaaaaaaaa",
         nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
-        senderIsOwner: false,
+        senderIsOwner: true,
         turnId: "turn-503-1",
         deliveryContext: {
           accountId: "alice-coach",
@@ -501,23 +501,24 @@ describe("plugin contract", () => {
           to: "channel:bbbbbbbbbbbbbbbbbbbbbbbbbb",
         },
       };
-      await registered.find((r) => r.name === "octogee_chat_search")!.factory(attributedNonOwnerCtx).execute("c1", { query: "notes" });
+      await registered.find((r) => r.name === "octogee_chat_search")!.factory(ownerTurnCtx).execute("c1", { query: "notes" });
       const brokerCalls = fetchSpy.mock.calls.filter(([u]) => String(u).startsWith("http://broker"));
       expect(brokerCalls).toHaveLength(1);
       const body = JSON.parse(String(brokerCalls[0]![1]?.body));
       expect(body.requestContext).toEqual({
-        requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
+        requesterSenderId: "aaaaaaaaaaaaaaaaaaaaaaaaaa",
         nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
         accountId: "alice-coach",
       });
       expect((brokerCalls[0]![1]?.headers as Record<string, string>)["X-Octogee-Turn-Token"]).toBeUndefined();
 
-      // 2. Non-owner WITHOUT requesterSenderId when token fetch returns 503: MUST fail closed without calling broker.
+      // 2. Non-owner (even WITH a valid-shaped requesterSenderId) when token fetch returns 503: MUST fail closed.
       fetchSpy.mockClear();
-      const unattributedNonOwnerCtx = {
+      const nonOwnerCtx = {
         agentId: "octogee-alice-coach",
         agentAccountId: "alice-coach",
         messageChannel: "mattermost",
+        requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
         nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
         senderIsOwner: false,
         turnId: "turn-503-2",
@@ -527,8 +528,8 @@ describe("plugin contract", () => {
           to: "channel:bbbbbbbbbbbbbbbbbbbbbbbbbb",
         },
       };
-      const searchOut = await registered.find((r) => r.name === "octogee_chat_search")!.factory(unattributedNonOwnerCtx).execute("c2", { query: "secret" });
-      const identOut = await registered.find((r) => r.name === "octogee_chat_set_identity")!.factory(unattributedNonOwnerCtx).execute("c3", { name: "Hijack" });
+      const searchOut = await registered.find((r) => r.name === "octogee_chat_search")!.factory(nonOwnerCtx).execute("c2", { query: "secret" });
+      const identOut = await registered.find((r) => r.name === "octogee_chat_set_identity")!.factory(nonOwnerCtx).execute("c3", { name: "Hijack" });
       expect(searchOut.result.code).toBe("auth-unavailable");
       expect(identOut.result.code).toBe("auth-unavailable");
       expect(fetchSpy.mock.calls.filter(([u]) => String(u).startsWith("http://broker"))).toHaveLength(0);

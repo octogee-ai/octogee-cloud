@@ -130,24 +130,14 @@ function validMattermostChannelId(value: string | undefined): string | undefined
 function resolveTokenlessIdentityContext(
   input: SetDefaultAgentIdentityInput,
 ): IdentityRequestContext | undefined {
+  if (input.senderIsOwner !== true) {
+    throw new IdentityToolError(
+      AUTH_UNAVAILABLE,
+      "turn capability token unavailable and caller is not a verified owner",
+    );
+  }
   const sender = input.requestContext?.requesterSenderId?.trim() ?? "";
-  const hasValidSender = MM_ID_RE.test(sender);
-  if (input.senderIsOwner === true) {
-    return hasValidSender ? input.requestContext : undefined;
-  }
-  if (input.requestContext !== undefined && !hasValidSender) {
-    throw new IdentityToolError(
-      AUTH_UNAVAILABLE,
-      "turn capability token unavailable and requestContext lacks a valid requesterSenderId",
-    );
-  }
-  if (!hasValidSender) {
-    throw new IdentityToolError(
-      AUTH_UNAVAILABLE,
-      "turn capability token unavailable and caller lacks verified owner or requesterSenderId attribution",
-    );
-  }
-  return input.requestContext;
+  return MM_ID_RE.test(sender) ? input.requestContext : undefined;
 }
 
 async function resolveIdentityTurnToken(
@@ -157,12 +147,19 @@ async function resolveIdentityTurnToken(
   const direct = input.turnToken?.trim();
   if (direct) return direct;
   if (!provider) return null;
+  const channelId =
+    validMattermostChannelId(input.channelId) ??
+    validMattermostChannelId(input.requestContext?.nativeChannelId);
+  if (channelId && !input.turnId?.trim()) {
+    throw new IdentityToolError(
+      AUTH_UNAVAILABLE,
+      "turn capability lookup requires both channelId and turnId",
+    );
+  }
   try {
     const fetched = await provider({
       agentId: input.agentId,
-      channelId:
-        validMattermostChannelId(input.channelId) ??
-        validMattermostChannelId(input.requestContext?.nativeChannelId),
+      channelId,
       turnId: input.turnId,
       runId: input.runId,
     });

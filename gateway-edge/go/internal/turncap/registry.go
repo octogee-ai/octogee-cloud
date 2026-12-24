@@ -60,6 +60,7 @@ type turnEntry struct {
 type turnSlot struct {
 	runs                map[string]*turnEntry
 	hadIdentityConflict bool
+	escalatedTaint      coreturncap.TaintClass
 }
 
 // Registry stores gateway-edge-attested active turns and mints short-lived
@@ -214,9 +215,11 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 	}
 
 	hadConflict := false
+	var inheritedTaint coreturncap.TaintClass
 	slot := r.entries[key]
 	if slot != nil {
 		hadConflict = slot.hadIdentityConflict
+		inheritedTaint = slot.escalatedTaint
 		if existing, ok := slot.runs[rec.RunID]; ok {
 			if existing.record.WorkspaceID != rec.WorkspaceID ||
 				existing.record.ActorUID != rec.ActorUID ||
@@ -227,6 +230,11 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 			escalated, err := coreturncap.EscalateTaint(existing.record.TaintClass, rec.TaintClass)
 			if err != nil {
 				return err
+			}
+			if inheritedTaint != "" {
+				if merged, err := coreturncap.EscalateTaint(escalated, inheritedTaint); err == nil {
+					escalated = merged
+				}
 			}
 			existing.record.TaintClass = escalated
 			if existing.record.ActorMattermostUserID == "" && rec.ActorMattermostUserID != "" {
@@ -247,6 +255,12 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 		}
 	}
 
+	if inheritedTaint != "" {
+		if merged, err := coreturncap.EscalateTaint(rec.TaintClass, inheritedTaint); err == nil {
+			rec.TaintClass = merged
+		}
+	}
+
 	for r.activeRunCountLocked() >= r.maxEntries {
 		r.evictOldestLocked()
 	}
@@ -257,6 +271,13 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 	}
 	if hadConflict {
 		slot.hadIdentityConflict = true
+	}
+	if inheritedTaint != "" {
+		if slot.escalatedTaint == "" {
+			slot.escalatedTaint = inheritedTaint
+		} else if merged, err := coreturncap.EscalateTaint(slot.escalatedTaint, inheritedTaint); err == nil {
+			slot.escalatedTaint = merged
+		}
 	}
 	r.seq++
 	slot.runs[rec.RunID] = &turnEntry{
@@ -283,29 +304,46 @@ func (r *Registry) resolveRootRunLocked(agentID, turnID, runID string) string {
 }
 
 // RegisterSubagentRun maps a verified child or nested subagent runId to its
-// root runId in (agentId, turnId) so subagent activity renews the root run and
-// run-scoped token lookups resolve to the parent turn.
-func (r *Registry) RegisterSubagentRun(agentID, turnID, childRunID, parentRunID string) {
+// root runId in (agentId, turnId) only when the root run is active, matches the
+// verified sender attribution, and childRunID is not already bound to another root.
+func (r *Registry) RegisterSubagentRun(agentID, turnID, childRunID, parentRunID, senderMM string) bool {
 	if r == nil {
-		return
+		return false
 	}
 	agentID = strings.TrimSpace(agentID)
 	turnID = strings.TrimSpace(turnID)
 	childRunID = strings.TrimSpace(childRunID)
 	parentRunID = strings.TrimSpace(parentRunID)
+	senderMM = strings.TrimSpace(senderMM)
 	if agentID == "" || turnID == "" || childRunID == "" || parentRunID == "" || childRunID == parentRunID {
-		return
+		return false
 	}
+	now := r.now().UTC()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.pruneLocked(now)
 	if r.subagentRoot == nil {
 		r.subagentRoot = make(map[string]string)
 	}
 	root := r.resolveRootRunLocked(agentID, turnID, parentRunID)
 	k := finalizedKey(agentID, turnID, childRunID)
-	if _, exists := r.subagentRoot[k]; exists {
-		r.subagentRoot[k] = root
-		return
+	if existing, exists := r.subagentRoot[k]; exists {
+		return existing == root
+	}
+	slot := r.entries[turnKey(agentID, turnID)]
+	if slot == nil {
+		return false
+	}
+	rootEntry, ok := slot.runs[root]
+	if !ok {
+		return false
+	}
+	if rootEntry.record.ActorMattermostUserID != "" {
+		if senderMM == "" || senderMM != rootEntry.record.ActorMattermostUserID {
+			return false
+		}
+	} else if rootEntry.record.IsOwner && senderMM != "" {
+		return false
 	}
 	maxLinks := r.maxEntries * 4
 	if maxLinks <= 0 {
@@ -322,6 +360,7 @@ func (r *Registry) RegisterSubagentRun(agentID, turnID, childRunID, parentRunID 
 	}
 	r.subagentRoot[k] = root
 	r.subagentOrder = append(r.subagentOrder, k)
+	return true
 }
 
 // TouchTurn renews the idle expiration of an active attested turn on verified activity.
@@ -486,8 +525,13 @@ func (r *Registry) EscalateTaint(agentID, turnID string, next coreturncap.TaintC
 		return "", ErrTurnNotFound
 	}
 	var highest coreturncap.TaintClass
+	if slot.escalatedTaint == "" {
+		slot.escalatedTaint = next
+	} else if merged, err := coreturncap.EscalateTaint(slot.escalatedTaint, next); err == nil {
+		slot.escalatedTaint = merged
+	}
 	for _, entry := range slot.runs {
-		escalated, err := coreturncap.EscalateTaint(entry.record.TaintClass, next)
+		escalated, err := coreturncap.EscalateTaint(entry.record.TaintClass, slot.escalatedTaint)
 		if err != nil {
 			return "", err
 		}
