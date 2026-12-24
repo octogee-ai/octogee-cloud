@@ -355,10 +355,7 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platforms
 			slog.ErrorContext(ctx, "chat account of a closed owner's project agent remains", "chatUserId", id, "error", e)
 		}
 	}()
-	proven, err := d.provenAgentBot(ctx, uid, slug, name, id)
-	if err != nil {
-		return err
-	}
+	proven, proofErr := d.provenAgentBot(ctx, uid, slug, name, id)
 	key := platformstate.ProjectAgentSecretPrefix + pid
 	stored, err := d.Store.GetUserSecret(ctx, uid, key)
 	if err != nil {
@@ -369,6 +366,12 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platforms
 		if works, err = d.ChatHost.TokenWorks(ctx, id, stored.PersonalToken); err != nil {
 			return err
 		}
+	}
+	if proofErr != nil {
+		if !works {
+			return proofErr
+		}
+		slog.WarnContext(ctx, "chat account of a working project agent could not be checked, so no token was revoked", "chatUserId", id, "error", proofErr)
 	}
 	// Another workspace could use an unproven account. It joins no channel and
 	// gets no token, unless this project already has one that works.
@@ -391,7 +394,15 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platforms
 	// no token of a newer setup.
 	var left []string
 	if proven {
-		if left, err = d.ChatHost.TokenIDs(ctx, id, projectAgentToken, olderProjectAgentToken); err != nil && !works {
+		// With a working token the list only serves the cleanup, so a slow answer
+		// must leave time to record the outcome.
+		listing, cancel := ctx, context.CancelFunc(func() {})
+		if works {
+			listing, cancel = context.WithTimeout(ctx, 3*time.Second)
+		}
+		left, err = d.ChatHost.TokenIDs(listing, id, projectAgentToken, olderProjectAgentToken)
+		cancel()
+		if err != nil && !works {
 			return errProjectAgent
 		} else if err != nil {
 			slog.WarnContext(ctx, "chat tokens of a project agent could not be listed, so none was revoked", "chatUserId", id, "error", err)

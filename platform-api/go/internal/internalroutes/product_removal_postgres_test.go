@@ -17,8 +17,8 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
-	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/projects"
 )
 
@@ -344,7 +344,7 @@ type agentChat struct {
 	issued                               int
 	answer, creator                      string
 	revokeFails, checkFails, joinRefused bool
-	listFails                            bool
+	listFails, listHangs, proofFails     bool
 	accountRemoved                       bool
 	joins                                int
 	onCreate, onJoin, onList, onIssue    func()
@@ -385,9 +385,15 @@ func (c *agentChat) reply(t *testing.T, r *http.Request) (int, string, func()) {
 		}
 		return 200, `{"id":"` + agentBot + `"}`, nil
 	case "GET /bots/" + agentBot:
+		if c.proofFails {
+			return 503, `{}`, nil
+		}
 		return 200, `{"owner_id":"` + c.creator + `","description":"` + hosts.ProjectAgentDescription + `"}`, nil
 	case "GET /users/" + agentBot + "/tokens":
-		if c.listFails {
+		if c.listHangs {
+			<-r.Context().Done()
+		}
+		if c.listFails || c.listHangs {
 			return 503, `{}`, nil
 		}
 		list := []map[string]string{}
@@ -679,21 +685,33 @@ func (f finishedMeanwhile) RecordAgentSetup(ctx context.Context, p *platformstat
 	return errors.New("connection lost")
 }
 
-func TestPostgresAgentSetupNeedsTheTokenListOnlyWithoutAWorkingToken(t *testing.T) {
-	db, chat := chatProjectStore(t), newAgentChat()
-	setup := agentSetup(t, db, chat)
-	chat.listFails = true
-	if code := setup(); code != 502 || projectAgent(t, db)["status"] != "error" || chat.issued != 0 {
-		t.Fatalf("a first setup without the list returned %d, issued %d tokens and left the agent %v", code, chat.issued, projectAgent(t, db))
-	}
-	chat.listFails = false
-	if code := setup(); code != 200 {
-		t.Fatalf("the setup returned %d", code)
-	}
-	chat.listFails, chat.live["token-old"] = true, projectAgentToken
-	code := setup()
-	if agent := projectAgent(t, db); code != 200 || agent["status"] != "provisioning" || agent["activationId"] == nil || agent["lastError"] != nil || chat.issued != 1 || len(chat.live) != 3 {
-		t.Fatalf("a repeat without the list returned %d and left the agent %v, live %v", code, agent, chat.live)
+func TestPostgresAgentSetupNeedsCleanupLookupsOnlyWithoutAWorkingToken(t *testing.T) {
+	for name, fail := range map[string]func(*agentChat, bool){
+		"list fails":  func(c *agentChat, on bool) { c.listFails = on },
+		"list hangs":  func(c *agentChat, on bool) { c.listHangs = on },
+		"proof fails": func(c *agentChat, on bool) { c.proofFails = on },
+	} {
+		t.Run(name, func(t *testing.T) {
+			db, chat := chatProjectStore(t), newAgentChat()
+			d := PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, ChatHost: chat.host(t)}
+			setup := func(limit time.Duration) error {
+				ctx, cancel := context.WithTimeout(t.Context(), limit)
+				defer cancel()
+				return d.ProvisionProjectAgent(ctx, "u1", "alice", "app")
+			}
+			fail(chat, true)
+			if err := setup(time.Second); err == nil || projectAgent(t, db)["status"] != "error" || chat.issued != 0 {
+				t.Fatalf("the first setup: %v, issued %d tokens and left the agent %v", err, chat.issued, projectAgent(t, db))
+			}
+			fail(chat, false)
+			mustSucceed(t)(setup(10 * time.Second))
+			fail(chat, true)
+			chat.live["token-old"] = projectAgentToken
+			err := setup(10 * time.Second)
+			if agent := projectAgent(t, db); err != nil || agent["status"] != "provisioning" || agent["activationId"] == nil || agent["lastError"] != nil || chat.issued != 1 || len(chat.live) != 3 {
+				t.Fatalf("the repeat: %v, left the agent %v, live %v", err, agent, chat.live)
+			}
+		})
 	}
 }
 
