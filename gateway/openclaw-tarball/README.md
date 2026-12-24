@@ -409,21 +409,29 @@ Under Node `v24.22.2` (`pnpm@12.15.0`):
 - AOT carry patches `0001` and `0003` were trimmed to remove hunks already
   landed upstream (`src/infra/update-launcher-repair.ts` size bound and
   `src/plugins/native-module-require.ts` `file:` URL query/hash preservation;
-  `0002` is already applied via `#228203`).
-  [Linux x64 Bun 1.5 AOT](https://github.com/octogee-ai/octogee-cloud/actions/runs/51409785055)
-  succeeded on the first attempt in 40m57s with `apply_carry_patches=true`.
+  `0002` is already applied via `#228203`). After merging `#1683` (carry
+  patches `0007`–`0009` for post-restart transcript index admission/recovery)
+  and `#1693` (manifest `carryPatches` / `aotCarryPatches` recording),
+  [Linux x64 Bun 1.5 AOT](https://github.com/octogee-ai/octogee-cloud/actions/runs/51454355904)
+  succeeded in 42m46s with all seven carry patches (`0001`–`0004`, `0007`–`0009`;
+  `manifest.json` lists all 7 hashes, `"Schema admission invalidated"` count is
+  `15` vs `0` in the superseded archive). It supersedes
+  [run 51409785055](https://github.com/octogee-ai/octogee-cloud/actions/runs/51409785055)
+  (unpinned `openclaw-aot-f1d600a0.tgz#1798063120187286`, SHA-256
+  `f1d600a084b9d1a2af9f51b58e5ba3527abd22a27373184595b73c72f80d9bab`, tag
+  `gateway-4a30ed538942-20261223`) and cancelled run `51454152140`.
 
 All three write-once archives and their
-[mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-4a30ed538942-20261223)
+[mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-4a30ed538942-20261223-carry)
 passed generation-specific and SHA-256 readback verification.
 
 | Object | Generation | SHA-256 |
 | --- | --- | --- |
 | `openclaw-fork-8b23f0a5.tgz` | `1798063166826154` | `8b23f0a5c9d4012a55b91348658541c6f8d24ea0f518d6e65eae615c94d66531` |
 | `openclaw-mattermost-5c0fa91e.tgz` | `1798062826267752` | `5c0fa91e15de442ab24a3279ad728363c445bcbb42e4dd10f8e862a8ffd148c7` |
-| `openclaw-aot-f1d600a0.tgz` | `1798063120187286` | `f1d600a084b9d1a2af9f51b58e5ba3527abd22a27373184595b73c72f80d9bab` |
+| `openclaw-aot-dfd79701.tgz` | `1798070740455191` | `dfd7970105cfebc8e620a84c29620fc8d09cd23273001743f4fa820336e232d0` |
 
-The 2026-12-23 OpenRouter snapshot synchronized 299 models across TypeScript
+The 2026-12-24 UTC OpenRouter snapshot synchronized 298 models across TypeScript
 and all three Go mirrors (`prebootconfig` and `llm-broker` catalog tests passed).
 Three new bundled direct model candidates (`claude-opus-5-6`,
 `claude-sonnet-5-6`, `gpt-6.2-cyber`) alongside the ten existing candidates
@@ -433,7 +441,7 @@ remain deferred pending platform support and pricing verification.
 
 - [Installer (pre-publish)](https://console.cloud.google.com/cloud-build/builds;region=us-central1/c092627f-d080-47e3-be1b-d3c034d5a300?project=octogee) and [Installer (from-pin)](https://console.cloud.google.com/cloud-build/builds;region=us-central1/919d0326-1de5-4271-a3c0-4b63cbbcc09d?project=octogee): `SUCCESS` (first attempt).
 - [PostgreSQL 16](https://console.cloud.google.com/cloud-build/builds;region=us-central1/ef7a3c61-42ac-4ad8-b32a-e7350f7fd346?project=octogee): `SUCCESS` (first attempt) from `openclaw-fork-ff0f8c62.tgz#1794261747834210` (`e9c9cd30ff6d`), 5 passed / 1 skipped. Agent catalog generation `1798064524157547` (`definitionsUnchanged=true`, 15 routines / 19 triggers / 339 expressions); Builder state catalog generation `1798064524239987` (`definitionsUnchanged=false`, 850 expressions, committed and rebuilt).
-- Images qualification run: recorded on the Cloud PR.
+- Superseded [Images (pre-carry-patch rebuild)](https://console.cloud.google.com/cloud-build/builds;region=us-central1/6cd0d1a5-f455-4f0c-9325-9c6eb0b8df6c?project=octogee): `SUCCESS` (5m27s). Final images qualification run with `openclaw-aot-dfd79701.tgz`: recorded on the Cloud PR.
 
 ### December 22 refresh (closed-database memory watch/session loop fix)
 
