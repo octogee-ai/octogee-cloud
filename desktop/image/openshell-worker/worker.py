@@ -488,6 +488,7 @@ def google_get(host, path):
         token = json.loads(gce("instance/service-accounts/default/token"))
         require(token["token_type"] == "Bearer" and token["access_token"])
         tls = ssl.create_default_context()
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
         conn = http.client.HTTPSConnection(host, context=tls, timeout=4)
         with socket.create_connection((f"199.36.153.{4 + attempt % 4}", 443), timeout=4) as tcp:
             conn.sock = tls.wrap_socket(tcp, server_hostname=host)
