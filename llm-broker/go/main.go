@@ -11,7 +11,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -144,48 +143,29 @@ func NewHTTPServer(handler http.Handler) *http.Server {
 	}
 }
 
-func run(ctx context.Context, getenv func(string) string, logger *Logger, onListen func(net.Addr)) error {
+func openBrokerStores(
+	ctx context.Context,
+	getenv func(string) string,
+	outboundClient *http.Client,
+) (*pgxpool.Pool, *pgstore.PostgresStateStore, *pgstore.PostgresUsageLedger, *pgstore.LazyRuntimeSecretReader, error) {
 	dbSettings, err := pgstore.DatabaseSettingsFromEnvironment(getenv)
 	if err != nil {
-		return err
+		return nil, nil, nil, nil, err
 	}
-	statePool, err := pgstore.NewPool(ctx, dbSettings, "llm-broker")
+	pool, err := pgstore.NewPool(ctx, dbSettings, "llm-broker")
 	if err != nil {
-		return err
+		return nil, nil, nil, nil, err
 	}
-	defer statePool.Close()
-
-	usagePool, err := pgstore.NewPool(ctx, dbSettings, "llm-broker-usage")
-	if err != nil {
-		return err
+	secretPoolFn := func(context.Context) (pgstore.DBQuerier, error) {
+		return pool, nil
 	}
-	defer usagePool.Close()
+	stateStore := pgstore.NewPostgresStateStore(pool, pgstore.DefaultPlatformStateSchema)
+	usageLedger := pgstore.NewPostgresUsageLedger(pool, pgstore.DefaultPlatformStateSchema)
+	secretReader := pgstore.NewLazyRuntimeSecretReader(getenv, secretPoolFn, outboundClient, pgstore.DefaultPlatformStateSchema)
+	return pool, stateStore, usageLedger, secretReader, nil
+}
 
-	var secretPoolMu sync.Mutex
-	var secretPool *pgxpool.Pool
-	defer func() {
-		secretPoolMu.Lock()
-		p := secretPool
-		secretPoolMu.Unlock()
-		if p != nil {
-			p.Close()
-		}
-	}()
-
-	secretPoolFn := func(poolCtx context.Context) (pgstore.DBQuerier, error) {
-		secretPoolMu.Lock()
-		defer secretPoolMu.Unlock()
-		if secretPool != nil {
-			return secretPool, nil
-		}
-		p, poolErr := pgstore.NewPool(poolCtx, dbSettings, "runtime-secret-store")
-		if poolErr != nil {
-			return nil, poolErr
-		}
-		secretPool = p
-		return p, nil
-	}
-
+func run(ctx context.Context, getenv func(string) string, logger *Logger, onListen func(net.Addr)) error {
 	outboundClient := &http.Client{
 		Transport: broker.DefaultOutboundTransport(),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -194,9 +174,11 @@ func run(ctx context.Context, getenv func(string) string, logger *Logger, onList
 	}
 	defer outboundClient.CloseIdleConnections()
 
-	stateStore := pgstore.NewPostgresStateStore(statePool, pgstore.DefaultPlatformStateSchema)
-	usageLedger := pgstore.NewPostgresUsageLedger(usagePool, pgstore.DefaultPlatformStateSchema)
-	secretReader := pgstore.NewLazyRuntimeSecretReader(getenv, secretPoolFn, outboundClient, pgstore.DefaultPlatformStateSchema)
+	pool, stateStore, usageLedger, secretReader, err := openBrokerStores(ctx, getenv, outboundClient)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
 
 	nowFn := func() int64 { return time.Now().UnixMilli() }
 	deps, err := buildAppDeps(

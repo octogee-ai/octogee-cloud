@@ -304,6 +304,7 @@ func Handler(registries ...*Registry) http.HandlerFunc {
 		out.WriteString("# HELP go_memstats_alloc_bytes Number of bytes allocated and still in use\n# TYPE go_memstats_alloc_bytes gauge\n")
 		fmt.Fprintf(&out, "go_memstats_alloc_bytes %d\n", samples[1].Value.Uint64())
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(out.String()))
 	}

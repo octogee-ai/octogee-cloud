@@ -63,13 +63,41 @@ func authenticatedUserBroker(prefix string, verify middleware.TokenVerifier, h h
 	return stripMount(prefix, middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(verify, h)))
 }
 
-func firstNonEmptyEnv(keys ...string) string {
+func firstNonEmptyFrom(getenv func(string) string, keys ...string) string {
 	for _, k := range keys {
-		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		if v := strings.TrimSpace(getenv(k)); v != "" {
 			return v
 		}
 	}
 	return ""
+}
+
+func firstNonEmptyEnv(keys ...string) string {
+	return firstNonEmptyFrom(os.Getenv, keys...)
+}
+
+func newSecretStoreFromEnv(pool *pgxpool.Pool, getenv func(string) string) (secretstore.SecretStore, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	switch firstNonEmptyFrom(getenv, "SECRET_STORE_BACKEND") {
+	case "secret-manager":
+		return secretstore.NewGCPSecretManagerStore(secretstore.GCPSecretManagerOptions{
+			Location: strings.TrimSpace(getenv("GCP_REGION")),
+			Getenv:   getenv,
+		}), nil
+	case "", "postgres":
+		if key := firstNonEmptyFrom(getenv, "SECRET_STORE_ROOT_KEY", "ENCRYPTION_ROOT_KEY"); key != "" {
+			keyRing, err := secretstore.NewKeyRing(key, firstNonEmptyFrom(getenv, "SECRET_STORE_PREVIOUS_ROOT_KEY", "SECRET_STORE_ROOT_KEY_PREVIOUS"))
+			if err != nil {
+				return nil, err
+			}
+			return secretstore.NewPostgresSecretStore(pool, keyRing), nil
+		}
+		return nil, nil
+	default:
+		return nil, errors.New("invalid SECRET_STORE_BACKEND")
+	}
 }
 
 // The API chart leaves GITEA_URL empty to follow the pod namespace.
@@ -183,21 +211,9 @@ func main() {
 		Pool:      pool,
 		Encryptor: encryptor,
 	})
-	var secrets secretstore.SecretStore
-	switch firstNonEmptyEnv("SECRET_STORE_BACKEND") {
-	case "secret-manager":
-		secrets = secretstore.NewGCPSecretManagerStore(secretstore.GCPSecretManagerOptions{})
-	case "", "postgres":
-		if key := firstNonEmptyEnv("SECRET_STORE_ROOT_KEY", "ENCRYPTION_ROOT_KEY"); key != "" {
-			keyRing, err := secretstore.NewKeyRing(key, firstNonEmptyEnv("SECRET_STORE_PREVIOUS_ROOT_KEY", "SECRET_STORE_ROOT_KEY_PREVIOUS"))
-			if err != nil {
-				logger.Error("Failed to initialize secret keyring", servicelogger.Fields{"error": err.Error()})
-				os.Exit(1)
-			}
-			secrets = secretstore.NewPostgresSecretStore(pool, keyRing)
-		}
-	default:
-		logger.Error("Invalid SECRET_STORE_BACKEND", nil)
+	secrets, err := newSecretStoreFromEnv(pool, os.Getenv)
+	if err != nil {
+		logger.Error("Failed to initialize secret store", servicelogger.Fields{"error": err.Error()})
 		os.Exit(1)
 	}
 	ledger := usageledger.NewPostgresUsageLedger(pool)
