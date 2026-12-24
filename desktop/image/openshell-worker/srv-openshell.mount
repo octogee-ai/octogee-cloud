@@ -1,0 +1,10 @@
+[Unit]
+Description=Private TEST OpenShell worker state
+Before=openshell-worker.service
+
+[Mount]
+What=/dev/disk/by-id/google-openshell-state
+Where=/srv/openshell
+Type=ext4
+Options=rw,nodev,nosuid,noexec
+TimeoutSec=30s
