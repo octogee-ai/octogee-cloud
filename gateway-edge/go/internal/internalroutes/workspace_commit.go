@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
@@ -20,8 +21,6 @@ import (
 const (
 	defaultCommitMessage = "agent: workspace commit"
 	maxCommitMessageLen  = 5000
-	proofTimestampHeader = "x-octogee-agent-proof-timestamp"
-	proofSignatureHeader = "x-octogee-agent-proof-signature"
 )
 
 var deleteRefusals = map[workspace.GitErrorCode]string{
@@ -42,7 +41,7 @@ type WorkspaceCommitDeps struct {
 	Logger      *logging.Logger
 	Client      *http.Client
 	Runner      workspace.GitRunner
-	VerifyProof func(ctx context.Context, target CommitProofTarget, ts, sig, rawBody string) (workspace.CheckoutRepository, bool, error)
+	VerifyProof func(ctx context.Context, target CommitProofTarget, turnToken string) (workspace.CheckoutRepository, bool, error)
 	Divert      func(ctx context.Context, dir string, target workspace.BlobTarget, retainLocal bool, excludePaths []string) workspace.DivertResult
 }
 
@@ -52,11 +51,34 @@ type CommitProofTarget struct {
 	Project *string `json:"project"`
 }
 
-func DefaultVerifyCommitProof(client *http.Client, getenv func(string) string) func(context.Context, CommitProofTarget, string, string, string) (workspace.CheckoutRepository, bool, error) {
+func extractTurnToken(r *http.Request, body map[string]any) (string, bool) {
+	hdrToken := strings.TrimSpace(r.Header.Get(turncap.HeaderName))
+	bodyToken := ""
+	if raw, exists := body["turnToken"]; exists && raw != nil {
+		s, ok := raw.(string)
+		if !ok {
+			return "", false
+		}
+		bodyToken = strings.TrimSpace(s)
+	}
+	if hdrToken != "" && bodyToken != "" && hdrToken != bodyToken {
+		return "", false
+	}
+	if hdrToken != "" {
+		return hdrToken, true
+	}
+	return bodyToken, true
+}
+
+func DefaultVerifyCommitProof(client *http.Client, getenv func(string) string) func(context.Context, CommitProofTarget, string) (workspace.CheckoutRepository, bool, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	return func(ctx context.Context, target CommitProofTarget, ts, sig, rawBody string) (workspace.CheckoutRepository, bool, error) {
+	return func(ctx context.Context, target CommitProofTarget, turnToken string) (workspace.CheckoutRepository, bool, error) {
+		turnToken = strings.TrimSpace(turnToken)
+		if turnToken == "" {
+			return workspace.CheckoutRepository{}, false, nil
+		}
 		baseURL := strings.TrimRight(strings.TrimSpace(getenv("WORKSPACE_COMMIT_PROOF_BROKER_URL")), "/")
 		gwID := strings.TrimSpace(getenv("GATEWAY_ID"))
 		if baseURL == "" || gwID == "" {
@@ -69,14 +91,10 @@ func DefaultVerifyCommitProof(client *http.Client, getenv func(string) string) f
 		payload, _ := json.Marshal(map[string]any{
 			"gatewayId": gwID,
 			"target":    target,
-			"proof": map[string]string{
-				"timestamp": ts,
-				"signature": sig,
-				"body":      rawBody,
-			},
 		})
 		hdr := make(http.Header)
 		hdr.Set("Content-Type", "application/json")
+		hdr.Set(turncap.HeaderName, turnToken)
 		for k, vals := range sidecarHdrs {
 			for _, v := range vals {
 				hdr.Add(k, v)
@@ -200,12 +218,16 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 			return
 		}
 
+		turnToken, okToken := extractTurnToken(r, body)
+		if !okToken {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Agent identity proof rejected.", "code": "PROOF_REJECTED"})
+			return
+		}
+
 		repo, allowed, err := verifyProof(
 			r.Context(),
 			CommitProofTarget{AgentID: agentID, Slug: slug, Project: projPtr},
-			r.Header.Get(proofTimestampHeader),
-			r.Header.Get(proofSignatureHeader),
-			string(rawBytes),
+			turnToken,
 		)
 		if err != nil {
 			if deps.Logger != nil {

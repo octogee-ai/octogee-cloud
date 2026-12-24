@@ -79,6 +79,7 @@ func (w *activityWriter) verifyMain() error {
 	if post["root_id"] != "" || !required(post, "user_id") || post["user_id"] == w.coach {
 		return integrity
 	}
+	w.senderMM = field(post, "user_id")
 	if input := field(w.ref, "inputPostId"); w.requiresAnswer() && input != w.main {
 		post, err = w.getPost(input)
 		if err != nil {
@@ -87,6 +88,7 @@ func (w *activityWriter) verifyMain() error {
 		if post["root_id"] != w.main || !required(post, "user_id") || post["user_id"] == w.coach {
 			return integrity
 		}
+		w.senderMM = field(post, "user_id")
 	}
 	return nil
 }

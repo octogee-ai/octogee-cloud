@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	coreturncap "github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/chatproxy"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/edgeroutes"
@@ -24,6 +25,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawcontrol"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/rollroster"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/turncap"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/vmroutes"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/voice"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/webauthn"
@@ -95,6 +97,8 @@ type Config struct {
 	ProjectPersistHandler   http.Handler
 	WorkspaceCommitHandler  http.Handler
 	OwnerAutomationsHandler http.Handler
+	TurnRegistry            *turncap.Registry
+	TurnCapabilityHandler   http.Handler
 	ConnectorsHandler       http.Handler
 	ConnectorApprovals      http.Handler
 	ByotSyncHandler         http.Handler
@@ -265,6 +269,29 @@ func New(cfg Config) (*Server, error) {
 		controlSurface = cs
 	}
 
+	turnReg := cfg.TurnRegistry
+	if turnReg == nil {
+		var turnSigner *coreturncap.Signer
+		if keyPEM := strings.TrimSpace(getenv("TURN_CAPABILITY_SIGNING_KEY")); keyPEM != "" {
+			var serr error
+			turnSigner, serr = coreturncap.NewSignerFromPEM(keyPEM)
+			if serr != nil {
+				return nil, fmt.Errorf("invalid TURN_CAPABILITY_SIGNING_KEY: %w", serr)
+			}
+		}
+		turnReg = turncap.NewRegistry(turncap.RegistryConfig{
+			GatewayID: gatewayID,
+			Signer:    turnSigner,
+		})
+	}
+	turnCapH := cfg.TurnCapabilityHandler
+	if turnCapH == nil {
+		turnCapH = turncap.NewLoopbackHandler(turncap.HandlerDeps{
+			Registry:     turnReg,
+			GatewayToken: strings.TrimSpace(getenv("OPENCLAW_GATEWAY_TOKEN")),
+		})
+	}
+
 	cp := cfg.ChatProxy
 	if cp == nil {
 		mmURL := strings.TrimSpace(getenv("MM_INTERNAL_URL"))
@@ -296,6 +323,7 @@ func New(cfg Config) (*Server, error) {
 			Metrics:            edgeMetrics,
 			Logger:             logger,
 			InteractionHandler: interactionHandler,
+			TurnRegistry:       turnReg,
 			Getenv:             getenv,
 		})
 	}
@@ -791,6 +819,9 @@ func New(cfg Config) (*Server, error) {
 			case p == "/internal/owner-automations" || strings.HasPrefix(p, "/internal/owner-automations/"):
 				dispatchSubpath(ownerAutoH, w, r, "/internal/owner-automations")
 				return
+			case p == "/internal/turn-capability" || strings.HasPrefix(p, "/internal/turn-capability/"):
+				dispatchSubpath(turnCapH, w, r, "/internal/turn-capability")
+				return
 			case p == "/internal/projects" || strings.HasPrefix(p, "/internal/projects/"):
 				dispatchSubpath(projPersistH, w, r, "/internal/projects")
 				return
@@ -1022,6 +1053,8 @@ func New(cfg Config) (*Server, error) {
 	srv.cfg.VoiceEventRelay = voiceRelay
 	srv.cfg.VoiceMigrationRegistry = voiceMigReg
 	srv.cfg.VoiceMigrationHandler = voiceMigH
+	srv.cfg.TurnRegistry = turnReg
+	srv.cfg.TurnCapabilityHandler = turnCapH
 	return srv, nil
 }
 
@@ -1213,7 +1246,7 @@ func metricRoute(path string) string {
 	if strings.HasPrefix(path, "/internal/") {
 		mount, _, _ := strings.Cut(strings.TrimPrefix(path, "/internal/"), "/")
 		switch mount {
-		case "workspace", "owner-automations", "projects", "connectors", "computer":
+		case "workspace", "owner-automations", "turn-capability", "projects", "connectors", "computer":
 			return "/internal/" + mount
 		}
 		return "unmatched"

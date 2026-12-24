@@ -41,6 +41,7 @@ type OpenClawRuntimeDeps struct {
 	ResolveGatewayURL func(ctx context.Context, gatewayID string, root *platformstate.GatewayRoot) (string, error)
 	NotifyFinalReply  func(ctx context.Context, gatewayID, uid string, payload map[string]any) error
 	ReadModelAccess   func(ctx context.Context, uid string) (string, error)
+	TurnVerifier      *TurnVerifier
 	Now               func() time.Time
 }
 

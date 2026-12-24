@@ -182,3 +182,21 @@ it('routes a project agent identity update to its scoped endpoint', async () => 
   await client.setDefaultAgentIdentity({ workspaceSlug: 'alice', agentId: 'octogee-alice-proj-orbit-coach', name: 'Chip', emoji: '⛳' });
   expect(calls[0].url).toBe('http://broker/internal/agent-projects/identity');
 });
+
+it("forwards X-Octogee-Turn-Token header on set-coach-identity and omits it from JSON body", async () => {
+  const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: { updated: ["name"] } });
+  const client = createIdentityClient({
+    brokerUrl: "http://octogee-api:3001",
+    fetchImpl: impl,
+    tokenProvider: async () => "gateway-sa-token",
+  });
+  await client.setDefaultAgentIdentity({
+    workspaceSlug: "alice",
+    agentId: "octogee-alice-coach",
+    name: "Scout",
+    turnToken: "v1.signed.sig",
+  });
+  expect(calls[0].headers["X-Octogee-Turn-Token"]).toBe("v1.signed.sig");
+  expect(calls[0].body).not.toHaveProperty("turnToken");
+  expect(calls[0].body).not.toHaveProperty("requestContext");
+});

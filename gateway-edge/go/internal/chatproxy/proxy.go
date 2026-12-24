@@ -24,6 +24,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/metrics"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/rollroster"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/turncap"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
 
@@ -1298,6 +1299,7 @@ type ProxyConfig struct {
 	Metrics                 *metrics.EdgeMetrics
 	Logger                  *logging.Logger
 	InteractionHandler      http.HandlerFunc
+	TurnRegistry            *turncap.Registry
 	GatewayWatchInterval    time.Duration
 	ActivityRecheckInterval time.Duration
 	Getenv                  func(string) string

@@ -794,6 +794,17 @@ spec:
                 secretKeyRef:
                   name: byot-sync-internal
                   key: public-key
+            {{- with (.Values.turnCapability).secretName }}
+            # Ed25519 signing key for per-turn capability tokens. Mounted ONLY in
+            # gateway-edge — strictly absent from the prompt-injection-reachable
+            # OpenClaw gateway container and init containers.
+            - name: TURN_CAPABILITY_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: private-key
+                  optional: {{ $.Values.turnCapability.optional | default false }}
+            {{- end }}
             # Same per-gateway K8s secret as init + gateway container (see
             # init container env block for the rationale). chat-proxy is
             # folded into this container and needs the same token openclaw

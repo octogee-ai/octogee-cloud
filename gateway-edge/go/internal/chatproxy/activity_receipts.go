@@ -259,6 +259,9 @@ func (w *activityWriter) append(proxy *ChatProxy, digest string) (fields, error)
 	if err := w.verifyTurn(); err != nil {
 		return nil, err
 	}
+	if w.envelope["type"] == started {
+		w.recordAttestedTurn(proxy.cfg.TurnRegistry)
+	}
 	claim, err := w.claim(digest)
 	if err != nil {
 		return nil, err

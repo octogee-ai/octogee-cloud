@@ -95,7 +95,7 @@ func (c *nativeCron) call(_ context.Context, method string, params map[string]an
 
 func (c *nativeCron) handler() http.Handler {
 	return NewInternalOwnerAutomationsHandler(OwnerAutomationDeps{
-		Authorize: func(_ context.Context, _, _, _, agentID string) (OwnerAutomationAuthOutcome, error) {
+		Authorize: func(_ context.Context, _, agentID, _ string) (OwnerAutomationAuthOutcome, error) {
 			c.mu.Lock()
 			c.authCalls++
 			c.mu.Unlock()
@@ -109,9 +109,11 @@ func (c *nativeCron) handler() http.Handler {
 }
 
 func deputyCall(h http.Handler, action, params string) (int, map[string]any) {
-	body := `{"agentId":"octogee-alice-coach","requestContext":{},"action":"` + action + `","params":` + params + `}`
+	body := `{"agentId":"octogee-alice-coach","action":"` + action + `","params":` + params + `}`
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)))
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("X-Octogee-Turn-Token", "v1.test.sig")
+	h.ServeHTTP(rec, req)
 	var out map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &out)
 	return rec.Code, out
@@ -209,13 +211,13 @@ func TestOwnerAutomationDeputyRemovesOnlyTheTenantsJobGuardedByItsRevision(t *te
 
 func TestOwnerAutomationDeputyRejectsMalformedRequestsBeforeAuthorization(t *testing.T) {
 	for _, body := range []string{
-		`{"agentId":"octogee-alice-coach","requestContext":{},"action":"run","params":{}}`,
-		`{"agentId":"octogee-alice-coach","requestContext":{},"action":"list","params":{},"tenant":"bob"}`,
-		`{"agentId":"octogee-alice-coach","requestContext":{},"action":"list","params":{"agentId":"octogee-bob-coach"}}`,
-		`{"agentId":"octogee-alice-coach","requestContext":{},"action":"remove","params":{"key":"../daily"}}`,
-		`{"agentId":"octogee-alice-coach","requestContext":{},"action":"save","params":{"key":"daily","name":"Daily","schedule":{"expr":"0 9 * * *","tz":"UTC"},"prompt":"x","owner":"bob"}}`,
-		`{"agentId":"octogee-alice-coach","requestContext":{},"action":"save","params":{"key":"daily","name":"Daily","schedule":{"expr":"* * * * * *","tz":"UTC"},"prompt":"x"}}`,
-		`{"agentId":"octogee-alice-coach","requestContext":{},"action":"save","params":{"key":"daily","name":"Daily","schedule":{"expr":"0 9 * * *","tz":"Mars/Base"},"prompt":"x"}}`,
+		`{"agentId":"octogee-alice-coach","action":"run","params":{}}`,
+		`{"agentId":"octogee-alice-coach","action":"list","params":{},"tenant":"bob"}`,
+		`{"agentId":"octogee-alice-coach","action":"list","params":{"agentId":"octogee-bob-coach"}}`,
+		`{"agentId":"octogee-alice-coach","action":"remove","params":{"key":"../daily"}}`,
+		`{"agentId":"octogee-alice-coach","action":"save","params":{"key":"daily","name":"Daily","schedule":{"expr":"0 9 * * *","tz":"UTC"},"prompt":"x","owner":"bob"}}`,
+		`{"agentId":"octogee-alice-coach","action":"save","params":{"key":"daily","name":"Daily","schedule":{"expr":"* * * * * *","tz":"UTC"},"prompt":"x"}}`,
+		`{"agentId":"octogee-alice-coach","action":"save","params":{"key":"daily","name":"Daily","schedule":{"expr":"0 9 * * *","tz":"Mars/Base"},"prompt":"x"}}`,
 		`[]`,
 	} {
 		c := &nativeCron{}
@@ -227,7 +229,7 @@ func TestOwnerAutomationDeputyRejectsMalformedRequestsBeforeAuthorization(t *tes
 	}
 	c := &nativeCron{}
 	rec := httptest.NewRecorder()
-	c.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"agentId":"octogee-bob-coach","requestContext":{},"action":"list","params":{}}`)))
+	c.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"agentId":"octogee-bob-coach","action":"list","params":{}}`)))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("another tenant's agent: %d", rec.Code)
 	}

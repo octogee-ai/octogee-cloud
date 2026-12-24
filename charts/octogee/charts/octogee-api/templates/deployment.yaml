@@ -245,6 +245,14 @@ spec:
             - name: LLM_BROKER_URL
               value: {{ . | quote }}
             {{- end }}
+            {{- with (.Values.turnCapability).secretName }}
+            - name: TURN_CAPABILITY_PUBLIC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: public-key
+                  optional: {{ $.Values.turnCapability.optional | default false }}
+            {{- end }}
             {{- $secretEnv := .Values.secrets }}
             {{- range $path, $_ := .Files.Glob "**/secret-env.yaml" }}
             {{- $secretEnv = concat $secretEnv ($.Files.Get $path | fromYamlArray) }}

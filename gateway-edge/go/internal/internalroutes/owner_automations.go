@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
@@ -61,15 +62,19 @@ type OwnerAutomationDeps struct {
 	Getenv    func(string) string
 	Logger    *logging.Logger
 	Client    *http.Client
-	Authorize func(ctx context.Context, ts, sig, rawBody, agentID string) (OwnerAutomationAuthOutcome, error)
+	Authorize func(ctx context.Context, turnToken, agentID, action string) (OwnerAutomationAuthOutcome, error)
 	CallRPC   openclawrpc.LocalRPCCaller
 }
 
-func DefaultAuthorizeOwnerAutomation(client *http.Client, getenv func(string) string) func(context.Context, string, string, string, string) (OwnerAutomationAuthOutcome, error) {
+func DefaultAuthorizeOwnerAutomation(client *http.Client, getenv func(string) string) func(context.Context, string, string, string) (OwnerAutomationAuthOutcome, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	return func(ctx context.Context, ts, sig, rawBody, agentID string) (OwnerAutomationAuthOutcome, error) {
+	return func(ctx context.Context, turnToken, agentID, action string) (OwnerAutomationAuthOutcome, error) {
+		turnToken = strings.TrimSpace(turnToken)
+		if turnToken == "" {
+			return OwnerAutomationAuthOutcome{Kind: "forbidden"}, nil
+		}
 		gwID := strings.TrimSpace(getenv("GATEWAY_ID"))
 		if gwID == "" {
 			return OwnerAutomationAuthOutcome{}, errors.New("GATEWAY_ID is required")
@@ -90,13 +95,11 @@ func DefaultAuthorizeOwnerAutomation(client *http.Client, getenv func(string) st
 			return OwnerAutomationAuthOutcome{}, err
 		}
 		hdrs.Set("Content-Type", "application/json")
+		hdrs.Set(turncap.HeaderName, turnToken)
 		payload, _ := json.Marshal(map[string]any{
 			"gatewayId": gwID,
-			"proof": map[string]string{
-				"timestamp": ts,
-				"signature": sig,
-				"body":      rawBody,
-			},
+			"agentId":   agentID,
+			"action":    action,
 		})
 		resp, err := auth.InternalFetch(ctx, http.MethodPost, base+"/internal/owner-automations/authorize", hdrs, payload, auth.InternalFetchOptions{
 			Client:  client,
@@ -150,6 +153,22 @@ func exactKeysMap(m map[string]any, allowed []string) bool {
 	}
 	for _, k := range allowed {
 		if _, ok := m[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func ownerAutomationBodyKeysAllowed(m map[string]any) bool {
+	for _, req := range []string{"agentId", "action", "params"} {
+		if _, ok := m[req]; !ok {
+			return false
+		}
+	}
+	for k := range m {
+		switch k {
+		case "agentId", "action", "params", "turnToken":
+		default:
 			return false
 		}
 	}
@@ -421,7 +440,7 @@ func NewInternalOwnerAutomationsHandler(deps OwnerAutomationDeps) http.Handler {
 			return
 		}
 		var body map[string]any
-		if json.Unmarshal(raw, &body) != nil || body == nil || !exactKeysMap(body, []string{"agentId", "requestContext", "action", "params"}) {
+		if json.Unmarshal(raw, &body) != nil || body == nil || !ownerAutomationBodyKeysAllowed(body) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_owner_automation"})
 			return
 		}
@@ -481,12 +500,17 @@ func NewInternalOwnerAutomationsHandler(deps OwnerAutomationDeps) http.Handler {
 			return
 		}
 
+		turnToken, okToken := extractTurnToken(r, body)
+		if !okToken {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "owner_automation_forbidden"})
+			return
+		}
+
 		outcome, err := authorize(
 			r.Context(),
-			r.Header.Get(proofTimestampHeader),
-			r.Header.Get(proofSignatureHeader),
-			string(raw),
+			turnToken,
 			agentID,
+			action,
 		)
 		if err != nil {
 			var abErr *AutomationBrokerError

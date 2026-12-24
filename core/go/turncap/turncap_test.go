@@ -1,0 +1,250 @@
+package turncap
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+func generatePEMPair(t *testing.T) (pubPEM, privPEM string) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	pubDER, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatalf("marshal pub: %v", err)
+	}
+	privDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal priv: %v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})),
+		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER}))
+}
+
+func validOwnerClaims() Claims {
+	return Claims{
+		GatewayID:             "gw-iso-1",
+		WorkspaceID:           "alice",
+		AgentID:               "octogee-alice-coach",
+		ActorUID:              "u-owner",
+		ActorMattermostUserID: strings.Repeat("a", 26),
+		IsOwner:               true,
+		ChannelID:             strings.Repeat("d", 26),
+		TurnID:                "turn-001",
+		TaintClass:            TaintTrustedOwner,
+	}
+}
+
+func TestMintAndVerifyRoundTrip(t *testing.T) {
+	pubPEM, privPEM := generatePEMPair(t)
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+
+	signer, err := NewSignerFromPEM(privPEM, WithSignerClock(func() time.Time { return now }), WithTTL(3*time.Minute))
+	if err != nil {
+		t.Fatalf("NewSignerFromPEM: %v", err)
+	}
+	verifier, err := NewVerifierFromPEM(pubPEM, WithVerifierClock(func() time.Time { return now.Add(time.Minute) }))
+	if err != nil {
+		t.Fatalf("NewVerifierFromPEM: %v", err)
+	}
+
+	tok, minted, err := signer.Mint(validOwnerClaims())
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	if !strings.HasPrefix(tok, TokenPrefix) {
+		t.Fatalf("expected prefix %q, got %q", TokenPrefix, tok)
+	}
+	if minted.Version != TokenVersion || minted.KeyID == "" || minted.JTI == "" {
+		t.Fatalf("expected version, kid, and jti populated: %+v", minted)
+	}
+
+	verified, err := verifier.Verify(tok, "gw-iso-1")
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if verified.WorkspaceID != "alice" || verified.ActorUID != "u-owner" || !verified.IsOwner ||
+		verified.ChannelID != strings.Repeat("d", 26) || verified.TurnID != "turn-001" ||
+		verified.TaintClass != TaintTrustedOwner || verified.GatewayID != "gw-iso-1" {
+		t.Fatalf("verified claims mismatch: %+v", verified)
+	}
+}
+
+func TestKeyRotationMultiKeyVerifier(t *testing.T) {
+	pub1, priv1 := generatePEMPair(t)
+	pub2, priv2 := generatePEMPair(t)
+	_, privUnknown := generatePEMPair(t)
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+
+	s1, err := NewSignerFromPEM(priv1, WithSignerClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := NewSignerFromPEM(priv2, WithSignerClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sUnknown, err := NewSignerFromPEM(privUnknown, WithSignerClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	verifier, err := NewVerifierFromPEM(pub1+"\n"+pub2, WithVerifierClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatalf("NewVerifierFromPEM multi: %v", err)
+	}
+
+	for name, s := range map[string]*Signer{"key1": s1, "key2": s2} {
+		tok, _, err := s.Mint(validOwnerClaims())
+		if err != nil {
+			t.Fatalf("%s Mint: %v", name, err)
+		}
+		if _, err := verifier.Verify(tok, "gw-iso-1"); err != nil {
+			t.Fatalf("%s Verify failed: %v", name, err)
+		}
+	}
+
+	badTok, _, err := sUnknown.Mint(validOwnerClaims())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifier.Verify(badTok, "gw-iso-1"); !errors.Is(err, ErrKeyNotFound) {
+		t.Fatalf("expected ErrKeyNotFound for unknown key, got %v", err)
+	}
+}
+
+func TestVerifyRejectsTamperingExpiryGatewayMismatchAndOversizedTTL(t *testing.T) {
+	pubPEM, privPEM := generatePEMPair(t)
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+
+	signer, err := NewSignerFromPEM(privPEM, WithSignerClock(func() time.Time { return now }), WithTTL(2*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := signer.Mint(validOwnerClaims())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	verifier, err := NewVerifierFromPEM(pubPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wrong gatewayId
+	if _, err := verifier.VerifyAt(tok, "gw-other", now); !errors.Is(err, ErrGatewayMismatch) {
+		t.Fatalf("expected ErrGatewayMismatch, got %v", err)
+	}
+
+	// Expired token (past exp + skew)
+	if _, err := verifier.VerifyAt(tok, "gw-iso-1", now.Add(3*time.Minute)); !errors.Is(err, ErrExpiredToken) {
+		t.Fatalf("expected ErrExpiredToken, got %v", err)
+	}
+
+	// Future iat beyond clock skew
+	if _, err := verifier.VerifyAt(tok, "gw-iso-1", now.Add(-2*time.Minute)); !errors.Is(err, ErrExpiredToken) {
+		t.Fatalf("expected ErrExpiredToken for future iat, got %v", err)
+	}
+
+	// Tampered payload
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 dot-separated parts, got %d", len(parts))
+	}
+	rawPayload, _ := base64.RawURLEncoding.DecodeString(parts[1])
+	var mutated map[string]any
+	_ = json.Unmarshal(rawPayload, &mutated)
+	mutated["workspaceId"] = "mallory"
+	tamperedPayload, _ := json.Marshal(mutated)
+	tamperedTok := parts[0] + "." + base64.RawURLEncoding.EncodeToString(tamperedPayload) + "." + parts[2]
+	if _, err := verifier.VerifyAt(tamperedTok, "gw-iso-1", now); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature for tampered payload, got %v", err)
+	}
+
+	// Tampered signature
+	sigBytes, _ := base64.RawURLEncoding.DecodeString(parts[2])
+	sigBytes[0] ^= 0xff
+	badSigTok := parts[0] + "." + parts[1] + "." + base64.RawURLEncoding.EncodeToString(sigBytes)
+	if _, err := verifier.VerifyAt(badSigTok, "gw-iso-1", now); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature for flipped sig byte, got %v", err)
+	}
+
+	// Oversized TTL forged with valid private key must still be rejected by verifier
+	priv, _ := ParsePrivateKeyPEM(privPEM)
+	oversized := validOwnerClaims()
+	oversized.Version = TokenVersion
+	oversized.KeyID = KeyIDFromPublicKey(priv.Public().(ed25519.PublicKey))
+	oversized.IssuedAt = now.Unix()
+	oversized.ExpiresAt = now.Add(2 * time.Hour).Unix()
+	oversized.JTI = "0123456789abcdef0123456789abcdef"
+	rawOver, _ := json.Marshal(oversized)
+	pOver := base64.RawURLEncoding.EncodeToString(rawOver)
+	sOver := base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte(SigningDomain+"\n"+pOver)))
+	overTok := TokenPrefix + pOver + "." + sOver
+	if _, err := verifier.VerifyAt(overTok, "gw-iso-1", now); !errors.Is(err, ErrInvalidClaims) {
+		t.Fatalf("expected ErrInvalidClaims for oversized TTL, got %v", err)
+	}
+}
+
+func TestClaimsValidationAndTaintEscalation(t *testing.T) {
+	_, privPEM := generatePEMPair(t)
+	signer, err := NewSignerFromPEM(privPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Impossible combination: owner with collaborator taint
+	badOwner := validOwnerClaims()
+	badOwner.TaintClass = TaintCollaborator
+	if _, _, err := signer.Mint(badOwner); !errors.Is(err, ErrInvalidClaims) {
+		t.Fatalf("expected ErrInvalidClaims for owner+collaborator, got %v", err)
+	}
+
+	// Impossible combination: non-owner with trusted_owner taint
+	badNonOwner := validOwnerClaims()
+	badNonOwner.IsOwner = false
+	badNonOwner.TaintClass = TaintTrustedOwner
+	if _, _, err := signer.Mint(badNonOwner); !errors.Is(err, ErrInvalidClaims) {
+		t.Fatalf("expected ErrInvalidClaims for non-owner+trusted_owner, got %v", err)
+	}
+
+	// Missing required fields
+	for name, mutate := range map[string]func(*Claims){
+		"workspaceId": func(c *Claims) { c.WorkspaceID = "" },
+		"actorUid":    func(c *Claims) { c.ActorUID = "" },
+		"channelId":   func(c *Claims) { c.ChannelID = "" },
+		"turnId":      func(c *Claims) { c.TurnID = "" },
+		"gatewayId":   func(c *Claims) { c.GatewayID = "" },
+		"taintClass":  func(c *Claims) { c.TaintClass = "arbitrary" },
+	} {
+		c := validOwnerClaims()
+		mutate(&c)
+		if _, _, err := signer.Mint(c); !errors.Is(err, ErrInvalidClaims) {
+			t.Fatalf("missing/invalid %s: expected ErrInvalidClaims, got %v", name, err)
+		}
+	}
+
+	// Monotonic taint escalation
+	got, err := EscalateTaint(TaintTrustedOwner, TaintUntrustedExternal)
+	if err != nil || got != TaintUntrustedExternal {
+		t.Fatalf("expected trusted_owner -> untrusted_external, got %q err=%v", got, err)
+	}
+	// Never downgrade untrusted_external back to trusted_owner
+	got, err = EscalateTaint(TaintUntrustedExternal, TaintTrustedOwner)
+	if err != nil || got != TaintUntrustedExternal {
+		t.Fatalf("expected untrusted_external to stay untrusted_external, got %q err=%v", got, err)
+	}
+	if _, err := EscalateTaint(TaintTrustedOwner, TaintClass("bogus")); !errors.Is(err, ErrInvalidClaims) {
+		t.Fatalf("expected ErrInvalidClaims for invalid taint class, got %v", err)
+	}
+}

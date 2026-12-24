@@ -19,7 +19,7 @@ import { jsonResult } from "openclaw/plugin-sdk/tool-results";
 import { Type } from "typebox";
 
 import { registerChannelRunOrigin } from "./channel-run-origin.js";
-import { ChatToolError, createChatClient, type ChatRequestContext } from "./chat-client.js";
+import { ChatToolError, createChatClient } from "./chat-client.js";
 import {
   createIdentityClient,
   IdentityToolError,
@@ -32,11 +32,13 @@ import {
   SessionContextError,
   type SessionContextReadInput,
 } from "./session-context-client.js";
+import { fetchTurnCapabilityToken } from "./turn-token.js";
 
 // ── Plugin config ──────────────────────────────────────────────────────────
 interface PluginConfig {
   siteUrl: string;
   brokerUrl?: string;
+  edgeUrl?: string;
   tokenPath?: string;
   customersRoot?: string;
 }
@@ -48,6 +50,9 @@ interface ToolCtx {
   agentAccountId?: unknown;
   requesterSenderId?: unknown;
   nativeChannelId?: unknown;
+  turnToken?: unknown;
+  turnId?: unknown;
+  runId?: unknown;
   deliveryContext?: {
     channel?: unknown;
     accountId?: unknown;
@@ -444,13 +449,17 @@ export default definePluginEntry({
           ")",
       );
     }
+    const turnTokenProvider = (lookup: { agentId: string; channelId?: string; turnId?: string }) =>
+      fetchTurnCapabilityToken(lookup, { edgeUrl: config.edgeUrl });
     const chatClient = createChatClient({
       brokerUrl: config.brokerUrl,
       tokenPath: config.tokenPath,
+      turnTokenProvider,
     });
     const identityClient = createIdentityClient({
       brokerUrl: config.brokerUrl,
       tokenPath: config.tokenPath,
+      turnTokenProvider,
     });
     const sessionContextClient = createSessionContextClient({
       brokerUrl: config.brokerUrl,
@@ -498,7 +507,8 @@ export default definePluginEntry({
               scope: typeof rawParams.scope === "string" ? rawParams.scope : undefined,
               limit: toInt(rawParams.limit),
               currentChannelId: currentChannelIdFromCtx(ctx),
-              requestContext: requestContextFromCtx(ctx),
+              turnToken: turnTokenFromCtx(ctx),
+              turnId: turnIdFromCtx(ctx),
             });
             return jsonResult(payload);
           } catch (err) {
@@ -548,7 +558,8 @@ export default definePluginEntry({
               limit: toInt(rawParams.limit),
               fromUsername: typeof rawParams.from_user === "string" ? rawParams.from_user : undefined,
               currentChannelId: currentChannelIdFromCtx(ctx),
-              requestContext: requestContextFromCtx(ctx),
+              turnToken: turnTokenFromCtx(ctx),
+              turnId: turnIdFromCtx(ctx),
             });
             return jsonResult(payload);
           } catch (err) {
@@ -641,7 +652,6 @@ async function executeIdentityTool(
     );
   }
 
-  const requestContext = requestContextFromCtx(ctx);
   const result = await identityClient.setDefaultAgentIdentity({
     workspaceSlug: slug,
     agentId,
@@ -649,7 +659,9 @@ async function executeIdentityTool(
     vibe,
     emoji: optionalTrimmedString(rawParams.emoji),
     avatarBase64,
-    ...(requestContext !== undefined ? { requestContext } : {}),
+    turnToken: turnTokenFromCtx(ctx),
+    channelId: currentChannelIdFromCtx(ctx),
+    turnId: turnIdFromCtx(ctx),
   });
   return jsonResult({
     updated: result.updated,
@@ -689,20 +701,12 @@ function currentChannelIdFromCtx(ctx: ToolCtx): string | undefined {
   return typeof id === "string" && /^[a-z0-9]{26}$/.test(id) ? id : undefined;
 }
 
-function requestContextFromCtx(ctx: ToolCtx): ChatRequestContext | undefined {
-  const requesterSenderId = optionalTrimmedString(ctx.requesterSenderId);
-  const nativeChannelId = optionalTrimmedString(ctx.nativeChannelId);
-  const accountId =
-    optionalTrimmedString(ctx.deliveryContext?.accountId) ??
-    optionalTrimmedString(ctx.agentAccountId);
-  if (requesterSenderId === undefined && nativeChannelId === undefined && accountId === undefined) {
-    return undefined;
-  }
-  return {
-    ...(requesterSenderId !== undefined ? { requesterSenderId } : {}),
-    ...(nativeChannelId !== undefined ? { nativeChannelId } : {}),
-    ...(accountId !== undefined ? { accountId } : {}),
-  };
+function turnTokenFromCtx(ctx: ToolCtx): string | undefined {
+  return optionalTrimmedString(ctx.turnToken);
+}
+
+function turnIdFromCtx(ctx: ToolCtx): string | undefined {
+  return optionalTrimmedString(ctx.turnId) ?? optionalTrimmedString(ctx.runId);
 }
 
 /**

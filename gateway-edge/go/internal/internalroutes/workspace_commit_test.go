@@ -58,9 +58,9 @@ func TestWorkspaceCommitGroupsIPv6CallersByFiftySixBitPrefix(t *testing.T) {
 }
 
 func TestOnboardingRequiresTheWorkspaceCoachAndSignedIntent(t *testing.T) {
-	verified := ""
-	h := NewWorkspaceCommitHandler(WorkspaceCommitDeps{VerifyProof: func(_ context.Context, _ CommitProofTarget, _, _, raw string) (workspace.CheckoutRepository, bool, error) {
-		verified = raw
+	verifiedToken := ""
+	h := NewWorkspaceCommitHandler(WorkspaceCommitDeps{VerifyProof: func(_ context.Context, _ CommitProofTarget, turnToken string) (workspace.CheckoutRepository, bool, error) {
+		verifiedToken = turnToken
 		return workspace.CheckoutRepository{}, false, nil
 	}})
 	for _, body := range []string{
@@ -71,14 +71,26 @@ func TestOnboardingRequiresTheWorkspaceCoachAndSignedIntent(t *testing.T) {
 	} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/commit", strings.NewReader(body)))
-		if w.Code != 400 || verified != "" {
+		if w.Code != 400 || verifiedToken != "" {
 			t.Fatal("unexpected completion scope", w.Code)
 		}
 	}
 	body := `{"slug":"alice","agentId":"octogee-alice-coach","completeOnboarding":true}`
+	req := httptest.NewRequest(http.MethodPost, "/commit", strings.NewReader(body))
+	req.Header.Set("X-Octogee-Turn-Token", "v1.signed.token")
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/commit", strings.NewReader(body)))
-	if w.Code != 403 || verified != body {
-		t.Fatal("completion bypassed signed body verification")
+	h.ServeHTTP(w, req)
+	if w.Code != 403 || verifiedToken != "v1.signed.token" {
+		t.Fatal("completion bypassed turn token verification", w.Code, verifiedToken)
+	}
+
+	// Conflicting header and body turnToken MUST be rejected before broker lookup.
+	verifiedToken = ""
+	conflictReq := httptest.NewRequest(http.MethodPost, "/commit", strings.NewReader(`{"slug":"alice","agentId":"octogee-alice-coach","turnToken":"v1.body.tok"}`))
+	conflictReq.Header.Set("X-Octogee-Turn-Token", "v1.header.tok")
+	cw := httptest.NewRecorder()
+	h.ServeHTTP(cw, conflictReq)
+	if cw.Code != http.StatusForbidden || verifiedToken != "" {
+		t.Fatalf("expected 403 on conflicting header/body turnToken, got %d verified=%q", cw.Code, verifiedToken)
 	}
 }

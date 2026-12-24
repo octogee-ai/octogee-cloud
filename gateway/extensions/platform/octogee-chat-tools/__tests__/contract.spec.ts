@@ -400,12 +400,17 @@ describe("plugin contract", () => {
     }
   });
 
-  it("forwards requestContext (requesterSenderId, nativeChannelId, accountId) from tool context to search, history, and set-coach-identity", async () => {
-    const root = mkdtempSync(join(tmpdir(), "chat-req-ctx-"));
+  it("fetches and forwards X-Octogee-Turn-Token from gateway-edge on search, history, and set-coach-identity without unsigned requestContext", async () => {
+    const root = mkdtempSync(join(tmpdir(), "chat-turn-tok-"));
     const tokenPath = join(root, "token");
     writeFileSync(tokenPath, "gateway-test-token");
+    const prevGwToken = process.env.OPENCLAW_GATEWAY_TOKEN;
+    process.env.OPENCLAW_GATEWAY_TOKEN = "gw-loopback-secret";
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
+      if (url.endsWith("/internal/turn-capability/token")) {
+        return new Response(JSON.stringify({ token: "v1.edge-minted.sig", expiresAt: 1_900_000_000 }), { status: 200 });
+      }
       if (url.endsWith("/set-coach-identity")) {
         return new Response(JSON.stringify({ updated: ["name"] }), { status: 200 });
       }
@@ -417,7 +422,7 @@ describe("plugin contract", () => {
     try {
       const { default: plugin } = await import("../index.js");
       const { api, registered } = buildFakeApi();
-      api.pluginConfig = { ...config, brokerUrl: "http://broker", tokenPath, customersRoot: root };
+      api.pluginConfig = { ...config, brokerUrl: "http://broker", edgeUrl: "http://127.0.0.1:3001", tokenPath, customersRoot: root };
       plugin.register(api);
 
       const memberCtx = {
@@ -426,6 +431,7 @@ describe("plugin contract", () => {
         messageChannel: "mattermost",
         requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
         nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        turnId: "turn-abc-123",
         deliveryContext: {
           accountId: "alice-coach",
           channel: "mattermost",
@@ -437,16 +443,17 @@ describe("plugin contract", () => {
       await registered.find((r) => r.name === "octogee_chat_history")!.factory(memberCtx).execute("c2", { channel: "alice-coach" });
       await registered.find((r) => r.name === "octogee_chat_set_identity")!.factory(memberCtx).execute("c3", { name: "Hijack" });
 
-      expect(fetchSpy).toHaveBeenCalledTimes(3);
-      for (const [, init] of fetchSpy.mock.calls) {
+      const brokerCalls = fetchSpy.mock.calls.filter(([u]) => String(u).startsWith("http://broker"));
+      expect(brokerCalls).toHaveLength(3);
+      for (const [, init] of brokerCalls) {
+        const headers = init?.headers as Record<string, string>;
+        expect(headers["X-Octogee-Turn-Token"]).toBe("v1.edge-minted.sig");
         const parsed = JSON.parse(String(init?.body));
-        expect(parsed.requestContext).toEqual({
-          requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
-          nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
-          accountId: "alice-coach",
-        });
+        expect(parsed).not.toHaveProperty("requestContext");
       }
     } finally {
+      if (prevGwToken === undefined) delete process.env.OPENCLAW_GATEWAY_TOKEN;
+      else process.env.OPENCLAW_GATEWAY_TOKEN = prevGwToken;
       fetchSpy.mockRestore();
       rmSync(root, { recursive: true, force: true });
     }

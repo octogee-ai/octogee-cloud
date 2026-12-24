@@ -1,6 +1,7 @@
 import { constants, type Stats } from "node:fs";
 import { lstat, open, readFile, realpath, stat, type FileHandle } from "node:fs/promises";
 import * as path from "node:path";
+import { TURN_TOKEN_HEADER } from "./turn-token.js";
 
 export const IDENTITY_PATH = "/internal/fleet/agent/set-coach-identity";
 export const DEFAULT_TOKEN_PATH = "/var/run/secrets/octogee-gateway-broker/token";
@@ -28,12 +29,6 @@ export class IdentityToolError extends Error {
   }
 }
 
-export interface IdentityRequestContext {
-  requesterSenderId?: string;
-  nativeChannelId?: string;
-  accountId?: string;
-}
-
 export interface SetDefaultAgentIdentityInput {
   workspaceSlug: string;
   agentId: string;
@@ -41,7 +36,9 @@ export interface SetDefaultAgentIdentityInput {
   vibe?: string;
   emoji?: string;
   avatarBase64?: string;
-  requestContext?: IdentityRequestContext;
+  turnToken?: string;
+  channelId?: string;
+  turnId?: string;
 }
 
 export interface SetDefaultAgentIdentityResult {
@@ -68,6 +65,7 @@ export interface IdentityClientOptions {
   fetchImpl?: FetchLike;
   tokenPath?: string;
   tokenProvider?: () => Promise<string | null>;
+  turnTokenProvider?: (lookup: { agentId: string; channelId?: string; turnId?: string }) => Promise<string | null>;
 }
 
 export interface IdentityClient {
@@ -128,15 +126,30 @@ export function createIdentityClient(opts: IdentityClientOptions = {}): Identity
       );
     }
 
+    const { turnToken, channelId, turnId, ...payload } = input;
+    let resolvedTurnToken = turnToken?.trim() || null;
+    if (!resolvedTurnToken && opts.turnTokenProvider) {
+      resolvedTurnToken = (await opts.turnTokenProvider({
+        agentId: input.agentId,
+        channelId,
+        turnId,
+      }))?.trim() || null;
+    }
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-K8s-Sa-Token": token,
+    };
+    if (resolvedTurnToken) {
+      headers[TURN_TOKEN_HEADER] = resolvedTurnToken;
+    }
+
     let resp: Awaited<ReturnType<FetchLike>>;
     try {
       resp = await doFetch(`${base}${resolveIdentityLane(input.agentId).project ? "/internal/agent-projects/identity" : IDENTITY_PATH}`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-K8s-Sa-Token": token,
-        },
-        body: JSON.stringify(input),
+        headers,
+        body: JSON.stringify(payload),
       });
     } catch (err) {
       throw new IdentityToolError(

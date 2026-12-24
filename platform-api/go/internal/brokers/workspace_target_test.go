@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 )
 
@@ -22,7 +23,8 @@ func (*workspaceFixture) ListProjectMembers(_ context.Context, slug, project, ui
 	return nil, nil
 }
 
-func workspaceBrokerFixture() (*workspaceFixture, http.Handler) {
+func workspaceBrokerFixture(t *testing.T) (*workspaceFixture, http.Handler, *turncap.Signer) {
+	t.Helper()
 	id, bad := int64(71), int64(1<<53)
 	gh := func(ready bool) map[string]any {
 		return map[string]any{"provider": "github", "owner": "org", "repo": "demo", "workingCopy": map[string]any{"id": strings.Repeat("a", 32), "repositoryId": float64(100), "ready": ready, "baseCommit": strings.Repeat("f", 40), "baseBranch": "main"}}
@@ -45,12 +47,22 @@ func workspaceBrokerFixture() (*workspaceFixture, http.Handler) {
 		project.OwnerActive = &active
 		project.ProvisioningState = strPtr("active")
 	}
-	deps := AuthBrokersDeps{Store: store, ResolveFileTarget: NewWorkspaceFileResolver(store), Now: func() time.Time { return time.UnixMilli(1700000000000) }}
+	now := time.UnixMilli(1700000000000)
+	pubPEM, privPEM := generateTestTurnKeyPair(t)
+	signer, err := turncap.NewSignerFromPEM(privPEM, turncap.WithSignerClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := NewTurnVerifierFromPEM(pubPEM, turncap.WithVerifierClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps := AuthBrokersDeps{Store: store, TurnVerifier: verifier, ResolveFileTarget: NewWorkspaceFileResolver(store), Now: func() time.Time { return now }}
 	mux := http.NewServeMux()
 	mux.Handle("/internal/workspace-commit/", http.StripPrefix("/internal/workspace-commit", NewWorkspaceCommitProofBrokerHandler(deps)))
 	mux.Handle("/internal/workspace-git/", http.StripPrefix("/internal/workspace-git", NewWorkspaceGitAuthorizationBrokerHandler(deps)))
 	return store, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx := middleware.WithBoundTenant(r.Context(), middleware.BoundTenant{Kind: "gateway", GatewayID: "gw1"})
+		ctx := middleware.WithBoundTenant(r.Context(), middleware.BoundTenant{Kind: "gateway", GatewayID: "gw1", OwnerUID: "owner"})
 		uid := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if uid != "" {
 			slug := "other"
@@ -60,11 +72,11 @@ func workspaceBrokerFixture() (*workspaceFixture, http.Handler) {
 			ctx = middleware.WithAuthUser(ctx, middleware.AuthUser{UID: uid, WorkspaceSlug: slug})
 		}
 		mux.ServeHTTP(w, r.WithContext(ctx))
-	})
+	}), signer
 }
 
 func TestWorkspaceGitLanes(t *testing.T) {
-	store, h := workspaceBrokerFixture()
+	store, h, _ := workspaceBrokerFixture(t)
 	for _, tc := range []struct {
 		uid, project, access string
 		resolve              bool
@@ -118,28 +130,49 @@ func TestWorkspaceGitLanes(t *testing.T) {
 }
 
 func TestWorkspaceCommitProjects(t *testing.T) {
-	store, h := workspaceBrokerFixture()
+	_, h, signer := workspaceBrokerFixture(t)
+	chID := strings.Repeat("c", 26)
+	mint := func(agent, actor string, isOwner bool, taint turncap.TaintClass) string {
+		t.Helper()
+		tok, _, err := signer.Mint(turncap.Claims{
+			GatewayID:   "gw1",
+			WorkspaceID: "alice",
+			AgentID:     agent,
+			ActorUID:    actor,
+			IsOwner:     isOwner,
+			ChannelID:   chID,
+			TurnID:      "turn-wc-1",
+			TaintClass:  taint,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
 	for _, tc := range []struct {
-		agent, project, fixture string
-		status                  int
-		kind                    string
+		agent, project, actor string
+		isOwner               bool
+		taint                 turncap.TaintClass
+		status                int
+		kind                  string
 	}{
-		{"octogee-alice-coach", "demo", "fixture-coach", 200, "repository"},
-		{"octogee-alice-coach", "checkpoint", "fixture-coach", 200, "project-checkpoint"},
-		{"octogee-alice-coach", "github", "fixture-coach", 200, "github-checkout"},
-		{"octogee-alice-coach", "blank", "fixture-coach", 200, "unrecorded-project"},
-		{"octogee-alice-proj-demo-coach", "demo", "fixture-agent", 200, "repository"},
-		{"octogee-alice-proj-demo-coach", "blank", "fixture-agent", 403, ""},
-		{"octogee-alice-proj-blank-coach", "blank", "fixture-agent", 403, ""},
-		{"octogee-alice-coach", "missing", "fixture-coach", 404, ""},
-		{"octogee-alice-coach", "invalid", "fixture-coach", 503, ""},
+		{"octogee-alice-coach", "demo", "owner", true, turncap.TaintTrustedOwner, 200, "repository"},
+		{"octogee-alice-coach", "checkpoint", "owner", true, turncap.TaintTrustedOwner, 200, "project-checkpoint"},
+		{"octogee-alice-coach", "github", "owner", true, turncap.TaintTrustedOwner, 200, "github-checkout"},
+		{"octogee-alice-coach", "blank", "owner", true, turncap.TaintTrustedOwner, 200, "unrecorded-project"},
+		{"octogee-alice-proj-demo-coach", "demo", "owner", true, turncap.TaintTrustedOwner, 200, "repository"},
+		{"octogee-alice-proj-demo-coach", "demo", "member", false, turncap.TaintCollaborator, 200, "repository"},
+		{"octogee-alice-proj-demo-coach", "demo", "other", false, turncap.TaintCollaborator, 403, ""},
+		{"octogee-alice-coach", "demo", "owner", true, turncap.TaintUntrustedExternal, 403, ""},
+		{"octogee-alice-proj-demo-coach", "blank", "owner", true, turncap.TaintTrustedOwner, 403, ""},
+		{"octogee-alice-proj-blank-coach", "blank", "owner", true, turncap.TaintTrustedOwner, 403, ""},
+		{"octogee-alice-coach", "missing", "owner", true, turncap.TaintTrustedOwner, 404, ""},
+		{"octogee-alice-coach", "invalid", "owner", true, turncap.TaintTrustedOwner, 503, ""},
 	} {
 		target := map[string]any{"agentId": tc.agent, "slug": "alice", "project": tc.project}
-		raw, _ := json.Marshal(target)
-		const ts = "1700000000000"
-		sig := ComputeProofSignature("octogee-workspace-commit-v1", tc.fixture, ts, WorkspaceCommitProofPath, string(raw))
-		data, _ := json.Marshal(map[string]any{"target": target, "gatewayId": "gw1", "proof": map[string]string{"timestamp": ts, "signature": sig, "body": string(raw)}})
+		data, _ := json.Marshal(map[string]any{"target": target, "gatewayId": "gw1"})
 		req := httptest.NewRequest("POST", "/internal/workspace-commit/verify-proof", strings.NewReader(string(data)))
+		req.Header.Set(turncap.HeaderName, mint(tc.agent, tc.actor, tc.isOwner, tc.taint))
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
 		var reply struct {
@@ -151,15 +184,13 @@ func TestWorkspaceCommitProjects(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil || w.Code != tc.status || reply.Repository.Kind != tc.kind || (tc.kind == "repository" && reply.Repository.ID != 71) {
 			t.Errorf("%+v got %d %s", tc, w.Code, w.Body.String())
 		}
-		if tc.kind == "repository" && tc.agent == "octogee-alice-coach" {
-			secret := store.secrets["owner:coachMattermost"]
-			secret.Kind = "connector"
-			w = httptest.NewRecorder()
-			h.ServeHTTP(w, httptest.NewRequest("POST", req.URL.Path, strings.NewReader(string(data))))
-			if w.Code != 403 {
-				t.Errorf("connector proof got %d", w.Code)
-			}
-			secret.Kind = ""
-		}
+	}
+
+	// Missing turn token MUST be rejected (403).
+	data, _ := json.Marshal(map[string]any{"target": map[string]any{"agentId": "octogee-alice-coach", "slug": "alice", "project": "demo"}, "gatewayId": "gw1"})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/internal/workspace-commit/verify-proof", strings.NewReader(string(data))))
+	if w.Code != http.StatusForbidden {
+		t.Errorf("missing turn token got %d, want 403", w.Code)
 	}
 }

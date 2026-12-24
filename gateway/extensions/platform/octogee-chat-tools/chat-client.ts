@@ -10,6 +10,7 @@
 
 import { readFile } from "node:fs/promises";
 import { defaultBrokerUrl, DEFAULT_TOKEN_PATH, type FetchLike } from "./identity-client.js";
+import { TURN_TOKEN_HEADER } from "./turn-token.js";
 
 const SLUG_RE = /^octogee-(.+)-coach$/;
 // `proj` is a reserved username segment (shared/types/identity), so `-proj-`
@@ -58,12 +59,6 @@ export class ChatToolError extends Error {
   }
 }
 
-export interface ChatRequestContext {
-  requesterSenderId?: string;
-  nativeChannelId?: string;
-  accountId?: string;
-}
-
 export interface ChatSearchInput {
   agentId: unknown;
   siteUrl: string;
@@ -71,7 +66,8 @@ export interface ChatSearchInput {
   scope?: string;
   limit?: number;
   currentChannelId?: string;
-  requestContext?: ChatRequestContext;
+  turnToken?: string;
+  turnId?: string;
 }
 
 export interface ChatHistoryInput {
@@ -83,7 +79,8 @@ export interface ChatHistoryInput {
   limit?: number;
   fromUsername?: string;
   currentChannelId?: string;
-  requestContext?: ChatRequestContext;
+  turnToken?: string;
+  turnId?: string;
 }
 
 export interface ChatClient {
@@ -96,6 +93,7 @@ export interface ChatClientOptions {
   fetchImpl?: FetchLike;
   tokenPath?: string;
   tokenProvider?: () => Promise<string | null>;
+  turnTokenProvider?: (lookup: { agentId: string; channelId?: string; turnId?: string }) => Promise<string | null>;
 }
 
 async function readProjectedToken(tokenPath: string): Promise<string | null> {
@@ -123,6 +121,7 @@ export function createChatClient(opts: ChatClientOptions = {}): ChatClient {
     path: string,
     agentId: unknown,
     fields: Record<string, unknown>,
+    turnLookup: { turnToken?: string; channelId?: string; turnId?: string },
   ): Promise<Record<string, unknown>> {
     if (typeof agentId !== "string" || agentId.length === 0) {
       throw new ChatToolError("no-agent", `no agentId in tool context (got ${typeof agentId})`);
@@ -148,14 +147,28 @@ export function createChatClient(opts: ChatClientOptions = {}): ChatClient {
       );
     }
 
+    let resolvedTurnToken = turnLookup.turnToken?.trim() || null;
+    if (!resolvedTurnToken && opts.turnTokenProvider) {
+      resolvedTurnToken = (await opts.turnTokenProvider({
+        agentId,
+        channelId: turnLookup.channelId,
+        turnId: turnLookup.turnId,
+      }))?.trim() || null;
+    }
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-K8s-Sa-Token": token,
+    };
+    if (resolvedTurnToken) {
+      headers[TURN_TOKEN_HEADER] = resolvedTurnToken;
+    }
+
     let resp: Awaited<ReturnType<FetchLike>>;
     try {
       resp = await doFetch(`${base}${path}`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-K8s-Sa-Token": token,
-        },
+        headers,
         body: JSON.stringify({
           workspaceSlug: identity.slug,
           agentId,
@@ -186,32 +199,36 @@ export function createChatClient(opts: ChatClientOptions = {}): ChatClient {
 
   return {
     search: (input) =>
-      post("/internal/fleet/agent/chat-search", input.agentId, {
-        siteUrl: input.siteUrl,
-        query: input.query,
-        ...(input.scope !== undefined ? { scope: input.scope } : {}),
-        ...(input.limit !== undefined ? { limit: input.limit } : {}),
-        ...(input.currentChannelId !== undefined
-          ? { currentChannelId: input.currentChannelId }
-          : {}),
-        ...(input.requestContext !== undefined
-          ? { requestContext: input.requestContext }
-          : {}),
-      }),
+      post(
+        "/internal/fleet/agent/chat-search",
+        input.agentId,
+        {
+          siteUrl: input.siteUrl,
+          query: input.query,
+          ...(input.scope !== undefined ? { scope: input.scope } : {}),
+          ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          ...(input.currentChannelId !== undefined
+            ? { currentChannelId: input.currentChannelId }
+            : {}),
+        },
+        { turnToken: input.turnToken, channelId: input.currentChannelId, turnId: input.turnId },
+      ),
     history: (input) =>
-      post("/internal/fleet/agent/chat-history", input.agentId, {
-        siteUrl: input.siteUrl,
-        ...(input.channel !== undefined ? { channel: input.channel } : {}),
-        ...(input.direction !== undefined ? { direction: input.direction } : {}),
-        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
-        ...(input.limit !== undefined ? { limit: input.limit } : {}),
-        ...(input.fromUsername !== undefined ? { fromUsername: input.fromUsername } : {}),
-        ...(input.currentChannelId !== undefined
-          ? { currentChannelId: input.currentChannelId }
-          : {}),
-        ...(input.requestContext !== undefined
-          ? { requestContext: input.requestContext }
-          : {}),
-      }),
+      post(
+        "/internal/fleet/agent/chat-history",
+        input.agentId,
+        {
+          siteUrl: input.siteUrl,
+          ...(input.channel !== undefined ? { channel: input.channel } : {}),
+          ...(input.direction !== undefined ? { direction: input.direction } : {}),
+          ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+          ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          ...(input.fromUsername !== undefined ? { fromUsername: input.fromUsername } : {}),
+          ...(input.currentChannelId !== undefined
+            ? { currentChannelId: input.currentChannelId }
+            : {}),
+        },
+        { turnToken: input.turnToken, channelId: input.currentChannelId, turnId: input.turnId },
+      ),
   };
 }
