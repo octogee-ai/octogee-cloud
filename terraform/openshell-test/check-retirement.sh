@@ -6,7 +6,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cp ./*.tf .terraform.lock.hcl "$work/"
 cp -R fixtures worker "$work/"
-src_data="${TF_DATA_DIR:-$PWD/.terraform}"
+src_data=$(cd "${TF_DATA_DIR:-$PWD/.terraform}" && pwd -P)
 unset TF_DATA_DIR
 for phase in marker complete; do
   sed '/^run "retain_additional_after_source_removal"/,$d' upgrade.tftest.hcl > "$work/revert.tftest.hcl"

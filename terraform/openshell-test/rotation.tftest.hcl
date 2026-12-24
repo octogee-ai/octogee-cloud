@@ -410,6 +410,7 @@ run "revoke_alpha_allow_despite_own_and_peer_attachment_failure" {
   state_key = "isolate"
   command   = apply
   variables { workers = { alpha = var.alpha_maint, beta = var.beta_live } }
+  # Sub-resource -target defers child-module outputs; the next run verifies the resulting state before broader isolation.
   plan_options { target = [module.worker["alpha"].google_compute_firewall.deny, module.worker["alpha"].module.allow[0]] }
   override_data {
     target = module.worker["alpha"].data.google_compute_disk.attached[0]
@@ -426,6 +427,17 @@ run "revoke_alpha_allow_despite_own_and_peer_attachment_failure" {
   override_data {
     target = module.worker["beta"].data.google_compute_instance.started[0]
     values = { current_status = "TERMINATED" }
+  }
+}
+
+run "confirm_alpha_allow_revoked_after_targeted_apply" {
+  state_key = "isolate"
+  command   = plan
+  plan_options { refresh = false }
+  variables { workers = { alpha = var.alpha_maint, beta = var.beta_live } }
+  assert {
+    condition     = length(module.worker["alpha"].deny_rules) == 2 && length(module.worker["alpha"].allow_rules) == 0 && module.worker["alpha"].disk_iam == null && length(module.worker["beta"].allow_rules) == 2 && module.worker["beta"].bootstrap != null
+    error_message = "Targeted deny+allow apply must retain alpha denies, destroy alpha allow rules and disk IAM, and leave beta untouched."
   }
 }
 

@@ -98,8 +98,8 @@ resource "google_compute_firewall" "allow" {
   }
   lifecycle {
     precondition {
-      condition     = length(distinct(compact(var.deny_rule_ids))) == 2
-      error_message = "Two distinct permanent deny rules must exist before enabling traffic."
+      condition     = length(var.deny_rule_ids) == 2 && length(distinct(compact(var.deny_rule_ids))) == 2
+      error_message = "Exactly two distinct non-empty permanent deny rules must exist before enabling traffic."
     }
   }
   depends_on = [data.google_compute_disk.boot_handoff, data.google_compute_disk.handoff, data.google_compute_instance.handoff]
@@ -109,10 +109,14 @@ resource "google_compute_disk_iam_member" "identity" {
   depends_on = [data.google_compute_disk.boot_handoff, data.google_compute_disk.handoff, data.google_compute_instance.handoff]
   project    = var.project_id
   zone       = var.zone
-  name       = data.google_compute_disk.handoff.name
+  name       = var.state_disk_name
   role       = var.disk_reader_role
   member     = "serviceAccount:${var.service_account_email}"
   lifecycle {
+    precondition {
+      condition     = var.state_disk_name == "openshell-test-${var.worker_id}-state"
+      error_message = "Disk IAM binding must target the worker's own state disk."
+    }
     precondition {
       condition     = var.state_disk_name == data.google_compute_disk.handoff.name
       error_message = "Disk IAM binding must target the verified handoff state disk."

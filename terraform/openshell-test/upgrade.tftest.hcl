@@ -1071,3 +1071,12 @@ run "reject_empty_deny_rule_ids" {
   variables { deny_rule_ids = ["", ""] }
   expect_failures = [google_compute_firewall.allow]
 }
+
+run "reject_extra_deny_rule_ids" {
+  module { source = "./worker/allow" }
+  providers = { google = google.allow }
+  command   = plan
+  state_key = "allow_extra_deny"
+  variables { deny_rule_ids = ["deny-ingress-alpha", "deny-egress-alpha", ""] }
+  expect_failures = [google_compute_firewall.allow]
+}
