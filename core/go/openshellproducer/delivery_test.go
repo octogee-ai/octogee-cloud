@@ -469,6 +469,58 @@ func TestRestrictiveJournalUmask(t *testing.T) {
 	}
 }
 
+func TestLegacyMigrationFailureStopsDelivery(t *testing.T) {
+	dir := privateDir(t)
+	j, err := Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := []usage.Event{observation(1)}
+	if err := j.Append(batch); err != nil {
+		t.Fatal(err)
+	}
+	legacy, _ := json.Marshal(j.ack.cursor)
+	if err := j.save(checkpoint, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j, err = Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	j.persist = func(name string, body []byte) error {
+		if name != checkpoint {
+			t.Fatal(name)
+		}
+		if err := j.root.WriteFile(staging, body[:8], 0600); err != nil {
+			t.Fatal(err)
+		}
+		return syscall.EIO
+	}
+	if err := j.Append(batch); !errors.Is(err, errStorage) {
+		t.Fatal(err)
+	}
+	j.persist = j.writeAtomic
+	var posts atomic.Int32
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { posts.Add(1); w.WriteHeader(204) })
+	if n, err := j.Flush(t.Context(), sender); n != 0 || !errors.Is(err, errStorage) || posts.Load() != 0 {
+		t.Fatal(n, err, posts.Load())
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	if n, err := fresh.Flush(t.Context(), sender); n != 1 || err != nil || posts.Load() != 1 {
+		t.Fatal(n, err, posts.Load())
+	}
+}
+
 func TestSingleAckCheckpointMigration(t *testing.T) {
 	dir := privateDir(t)
 	j, err := Open(dir, "node", "boot")

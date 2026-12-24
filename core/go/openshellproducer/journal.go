@@ -461,11 +461,15 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 	if slices.Contains(j.pending, c) {
 		_, err := j.pendingBody(c)
 		if err == nil && j.legacyTail {
-			if err := j.ensureReserve(); err != nil {
-				return err
+			if err = j.ensureReserve(); err == nil {
+				body, _ := json.Marshal(j.ack)
+				err = j.save(checkpoint, body)
 			}
-			body, _ := json.Marshal(j.ack)
-			err = j.save(checkpoint, body)
+			if errors.Is(err, errStorage) {
+				// An interrupted migration may leave staging behind. Only
+				// recovery can authorize another delivery from this volume.
+				j.failLocked()
+			}
 			j.legacyTail = err != nil
 		}
 		return err
@@ -679,6 +683,9 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 			return n, err
 		}
 		if err := j.prepareDelivery(c); err != nil {
+			if errors.Is(err, errStorage) {
+				j.failLocked()
+			}
 			return n, err
 		}
 		// The gate protects the head. Close can release the directory
