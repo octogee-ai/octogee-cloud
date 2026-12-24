@@ -629,3 +629,29 @@ class OfflineImage(unittest.TestCase):
              mock.patch.object(os, "write", side_effect=OSError(errno.EMFILE, "full")) as write:
             self.reject()
             write.assert_called_once()
+
+    def test_replaced_scratch_directory_is_never_removed(self):
+        publish = os.link
+        swapped = []
+
+        def swap(source, name, **kwargs):
+            publish(source, name, **kwargs)
+            if name == "sshd.service":
+                scratch, = self.root.glob(".openshell-*")
+                scratch.rename(self.base / "original-scratch")
+                scratch.mkdir(mode=0o700)
+                swapped.append((scratch, scratch.stat()))
+
+        with mock.patch.object(os, "link", swap), self.assertRaises(ValueError):
+            stage_image.stage(self.root)
+        self.assertEqual(len(swapped), 1)
+        scratch, replacement = swapped[0]
+        self.assertTrue(scratch.is_dir())
+        self.assertTrue(os.path.samestat(replacement, scratch.stat()))
+        self.assertEqual(list((self.base / "original-scratch").iterdir()), [])
+        self.assertFalse(self.worker.exists())
+        self.assertEqual(list(self.units.iterdir()), [self.wants])
+        self.assertFalse(list(self.wants.iterdir()))
+        scratch.rmdir()
+        stage_image.stage(self.root)
+        self.assertEqual(list(self.root.glob(".openshell-*")), [])

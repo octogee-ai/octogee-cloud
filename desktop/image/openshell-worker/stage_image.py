@@ -308,10 +308,18 @@ def install(root, interrupted):
         with ExitStack() as cleanup:
             base = dirs[""]
             scratch = ".openshell-" + secrets.token_hex(16)
-            os.mkdir(scratch, 0o700, dir_fd=base)
-            cleanup.callback(os.rmdir, scratch, dir_fd=base)
-            private = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base)
-            cleanup.callback(os.close, private)
+            os.mkdir(scratch, 0o700, dir_fd=reserved)
+            try:
+                private = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=reserved)
+                cleanup.callback(os.close, private)
+                scratch_info = os.fstat(private)
+                ops["move"](reserved, scratch, base, scratch)
+            except BaseException:
+                os.rmdir(scratch, dir_fd=reserved)
+                raise
+            cleanup.callback(
+                lambda: require(discard(base, scratch, scratch_info, os.rmdir, reserved, "scratch"))
+            )
             require(mount_id(private) == expected)
 
             def unlink_private(name):
