@@ -58,6 +58,11 @@ function fakeCloud(initial: Record<string, Stored> = {}, releaseTarget?: string,
   return { bucket, calls, run, created: () => created };
 }
 
+it("pins an OpenClaw archive built with exactly the carry patches in the repository", () => {
+  const pin = JSON.parse(readFileSync(new URL("../../gateway/openclaw-tarball/current.json", import.meta.url), "utf8"));
+  expect(pin.aotCarryPatches, "Build and pin an archive with these patches, see gateway/openclaw-tarball/README.md").toEqual(carryPatches);
+});
+
 describe("write-once package publication", () => {
   it("derives the object name from the first eight characters of the full hash", () => {
     expect(objectName("root", digest("root"))).toBe(`openclaw-fork-${digest("root").slice(0, 8)}.tgz`);
