@@ -23,7 +23,7 @@
 {{- if ne $effectiveGlmGatewayNs $gatewayNamespace -}}
 {{- fail (printf "gatewayFleet.isolatedNamespace.enabled requires glm-controller.gatewayNamespace, global.gatewayNamespace, or global.gatewayFleet.isolatedNamespace.enabled to resolve to %q (got %q) so glm-controller receives GATEWAY_NAMESPACE" $gatewayNamespace $effectiveGlmGatewayNs) -}}
 {{- end -}}
-{{- $apiServerCidrs := required "projectRunner.apiServerEgressCidrs is required" .Values.projectRunner.apiServerEgressCidrs -}}
+{{- $apiServerCidrs := required "projectRunner.apiServerEgressCidrs is required" (.Values.projectRunner | default dict).apiServerEgressCidrs -}}
 {{- range $cidr := $apiServerCidrs }}
 {{- if not (hasSuffix "/32" $cidr) }}{{ fail (printf "projectRunner.apiServerEgressCidrs must contain /32 endpoint CIDRs only (got %q)" $cidr) }}{{ end -}}
 {{- if hasPrefix "169.254." $cidr }}{{ fail (printf "projectRunner.apiServerEgressCidrs must not contain link-local CIDRs (got %q)" $cidr) }}{{ end -}}
@@ -47,6 +47,8 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
   labels:
     octogee.io/gateway-fleet: "true"
     octogee.io/control-namespace: {{ .Release.Namespace | quote }}

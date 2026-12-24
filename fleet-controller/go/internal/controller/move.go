@@ -83,21 +83,34 @@ func (d *deploymentReconciler) readMovePod(ctx context.Context, id string, allow
 }
 
 func (d *deploymentReconciler) podsHoldNothing(ctx context.Context, id string) (bool, error) {
-	list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.gatewayNS(), "app=octogee-gateway,gateway-id="+id)
-	if err != nil {
-		return false, err
+	if d.k8s == nil {
+		return false, errors.New("gateway namespace unavailable")
 	}
-	if list.Items == nil || list.Metadata.Continue != "" {
-		return false, errors.New("incomplete gateway pod observation")
-	}
-	for _, p := range list.Items {
-		if p.Metadata.Labels["gateway-id"] != id {
-			return false, errors.New("ambiguous gateway pod identity")
+	namespaces := d.gatewayNamespaces()
+	if len(namespaces) == 0 {
+		if ns := strings.TrimSpace(d.k8s.Namespace); ns != "" {
+			namespaces = []string{ns}
+		} else {
+			return false, errors.New("gateway namespace unavailable")
 		}
-		switch p.Status["phase"] {
-		case "Pending", "Failed", "Succeeded":
-		default:
-			return false, nil
+	}
+	for _, ns := range namespaces {
+		list, err := d.k8s.ListResources(ctx, "v1", "Pod", ns, "app=octogee-gateway,gateway-id="+id)
+		if err != nil {
+			return false, err
+		}
+		if list.Items == nil || list.Metadata.Continue != "" {
+			return false, errors.New("incomplete gateway pod observation")
+		}
+		for _, p := range list.Items {
+			if p.Metadata.Labels["gateway-id"] != id {
+				return false, errors.New("ambiguous gateway pod identity")
+			}
+			switch p.Status["phase"] {
+			case "Pending", "Failed", "Succeeded":
+			default:
+				return false, nil
+			}
 		}
 	}
 	return true, nil
@@ -644,25 +657,79 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	sm := migration.SharedMove{VM: d.vm, VerifyRetry: func(ctx context.Context, tx *platformstate.Store, s migration.MoveState, now int64) error {
 		return verifyRepairedRetry(ctx, tx, s, src, dst, now)
 	}, ProveReplacement: func(ctx context.Context, state migration.MoveState, prior surge.SurgePod) error {
-		if state.Request.To != to || state.Target.GatewayClass != "shared" || !controllerName.MatchString(prior.Name) {
+		if state.Request.To != to || state.Target.GatewayClass != "shared" {
 			return errors.New("invalid old destination")
 		}
-		obj, found, err := d.k8s.GetResource(ctx, "v1", "Pod", d.gatewayNS(), prior.Name)
-		if err != nil {
+		if err := d.provePriorDestinationPodGone(ctx, prior); err != nil {
 			return err
-		}
-		if found {
-			meta, _ := obj["metadata"].(map[string]any)
-			uid := textField(meta, "uid")
-			if meta["name"] != prior.Name || uid == "" || uid == prior.UID {
-				return errOldDestinationPodPresent
-			}
 		}
 		return d.checkMoveRoster(ctx, to, dst, nil)
 	}, Worker: w, Park: d.parkReturnedVM, Source: src, Target: dst, TargetGone: targetGone, TargetHeld: func() bool { return held }, CheckPair: check, Preflight: d.rehearseStores, RevertStores: d.revertStores, OnPhase: func(phase, status string, durationMs int64) {
 		d.recordMigrationPhase(phaseOp, normalizeSharedMovePhase(phase), status, durationMs)
 	}}
 	return sm.Run(ctx, op)
+}
+
+func (d *deploymentReconciler) provePriorDestinationPodGone(ctx context.Context, prior surge.SurgePod) error {
+	if !controllerName.MatchString(prior.Name) || strings.TrimSpace(prior.UID) == "" {
+		return errors.New("invalid old destination")
+	}
+	if d.k8s == nil {
+		return errors.New("gateway namespace unavailable")
+	}
+	namespaces := d.gatewayNamespaces()
+	if len(namespaces) == 0 {
+		if ns := strings.TrimSpace(d.k8s.Namespace); ns != "" {
+			namespaces = []string{ns}
+		} else {
+			return errors.New("gateway namespace unavailable")
+		}
+	}
+	for _, ns := range namespaces {
+		obj, found, err := d.k8s.GetResource(ctx, "v1", "Pod", ns, prior.Name)
+		if err != nil {
+			return err
+		}
+		if !found {
+			continue
+		}
+		meta, _ := obj["metadata"].(map[string]any)
+		uid := textField(meta, "uid")
+		if meta["name"] != prior.Name || uid == "" {
+			return errOldDestinationPodPresent
+		}
+		if uid == prior.UID && !priorPodVerifiedTerminal(obj) {
+			return errOldDestinationPodPresent
+		}
+	}
+	return nil
+}
+
+func priorPodVerifiedTerminal(obj map[string]any) bool {
+	status, _ := obj["status"].(map[string]any)
+	phase := textField(status, "phase")
+	if phase != "Failed" && phase != "Succeeded" {
+		return false
+	}
+	statuses, _ := status["containerStatuses"].([]any)
+	finished := map[string]bool{}
+	for _, raw := range statuses {
+		c, _ := raw.(map[string]any)
+		name := textField(c, "name")
+		if name != "gateway" && name != "gateway-edge" {
+			continue
+		}
+		state, _ := c["state"].(map[string]any)
+		term, _ := state["terminated"].(map[string]any)
+		if finished[name] || len(state) != 1 || strings.TrimSpace(textField(term, "containerID")) == "" {
+			return false
+		}
+		if _, err := time.Parse(time.RFC3339Nano, textField(term, "finishedAt")); err != nil {
+			return false
+		}
+		finished[name] = true
+	}
+	return len(finished) == 2
 }
 
 var controllerName = regexp.MustCompile("^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")

@@ -336,13 +336,14 @@ func (d *deploymentReconciler) prepareGateway(ctx context.Context, root platform
 		}
 		return nil
 	}
+	ns := d.effectiveGatewayNS(ctx)
 	auth := kube.AuthSecretEnsurer{Client: d.k8s}
-	token, err := auth.EnsureGatewayAuthSecret(ctx, d.gatewayNS(), s.id, "", "")
+	token, err := auth.EnsureGatewayAuthSecret(ctx, ns, s.id, "", "")
 	if err != nil {
 		return errors.New("gateway authentication unavailable")
 	}
 	name := kube.DefaultGatewayAuthSecretName(s.id)
-	obj, ok, err := d.k8s.GetResource(ctx, "v1", "Secret", d.gatewayNS(), name)
+	obj, ok, err := d.k8s.GetResource(ctx, "v1", "Secret", ns, name)
 	if err != nil || !ok {
 		return errors.New("gateway secret unavailable")
 	}
@@ -363,7 +364,7 @@ func (d *deploymentReconciler) prepareGateway(ctx context.Context, root platform
 	if err := check(); err != nil {
 		return err
 	}
-	path, err := kube.ResourcePath("v1", "Secret", d.gatewayNS(), name)
+	path, err := kube.ResourcePath("v1", "Secret", ns, name)
 	if err != nil {
 		return err
 	}

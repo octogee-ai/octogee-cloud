@@ -544,9 +544,20 @@ func (d *deploymentReconciler) removeRetiredInstances(ctx context.Context, id st
 	return nil
 }
 
+type retirementCustodyError struct {
+	err error
+}
+
+func (e *retirementCustodyError) Error() string { return e.err.Error() }
+func (e *retirementCustodyError) Unwrap() error { return e.err }
+
 func (d *deploymentReconciler) cleanupRetiredResourcesAndSA(ctx context.Context, id string, isolated bool, resources [][2]string, retainSA bool, check func() error, stage *string) error {
 	var cleanupErrs []error
 	if err := d.deleteRetiredResources(ctx, id, isolated, resources, check, stage); err != nil {
+		var custodyErr *retirementCustodyError
+		if errors.As(err, &custodyErr) {
+			return custodyErr.err
+		}
 		cleanupErrs = append(cleanupErrs, err)
 	}
 	if !retainSA && d.env["GKE_WORKLOAD_IDENTITY_PROJECT"] != "none" {
@@ -559,11 +570,12 @@ func (d *deploymentReconciler) cleanupRetiredResourcesAndSA(ctx context.Context,
 
 func (d *deploymentReconciler) deleteRetiredResources(ctx context.Context, id string, isolated bool, resources [][2]string, check func() error, stage *string) error {
 	var errs []error
+	homeDeleteFailed := false
 	for _, ns := range d.gatewayNamespaces() {
 		for _, resource := range resources {
 			if check != nil {
 				if err := check(); err != nil {
-					return err
+					return &retirementCustodyError{err: err}
 				}
 			}
 			if resource[0] == "PersistentVolumeClaim" && isolated {
@@ -571,8 +583,9 @@ func (d *deploymentReconciler) deleteRetiredResources(ctx context.Context, id st
 					*stage = "home-delete"
 				}
 				if err := d.k8s.DeleteOwnedPodHome(ctx, ns, id); err != nil {
+					homeDeleteFailed = true
 					errs = append(errs, err)
-				} else if stage != nil {
+				} else if stage != nil && !homeDeleteFailed {
 					*stage = "resources"
 				}
 				continue
@@ -582,7 +595,23 @@ func (d *deploymentReconciler) deleteRetiredResources(ctx context.Context, id st
 			}
 		}
 	}
+	if homeDeleteFailed && stage != nil {
+		*stage = "home-delete"
+	}
 	return errors.Join(errs...)
+}
+
+func retirementPodStatusSeverity(status kube.GatewayPodDiagnosticsStatus) int {
+	switch status {
+	case kube.PodStatusMissing:
+		return 0
+	case kube.PodStatusReady:
+		return 1
+	case kube.PodStatusNotReady:
+		return 2
+	default:
+		return 3
+	}
 }
 
 func (d *deploymentReconciler) observeRetirementPods(ctx context.Context, id string) (kube.GatewayPodDiagnostics, error) {
@@ -612,11 +641,12 @@ func (d *deploymentReconciler) observeRetirementPods(ctx context.Context, id str
 		merged.TotalPods += obs.TotalPods
 		merged.ReadyPods += obs.ReadyPods
 		merged.Pods = append(merged.Pods, obs.Pods...)
-		if obs.Status == kube.PodStatusReady {
-			merged.Status = kube.PodStatusReady
-		} else if merged.Status != kube.PodStatusReady {
+		if retirementPodStatusSeverity(obs.Status) > retirementPodStatusSeverity(merged.Status) {
 			merged.Status = obs.Status
 		}
+	}
+	if merged.TotalPods > 0 && merged.ReadyPods < merged.TotalPods && merged.Status == kube.PodStatusReady {
+		merged.Status = kube.PodStatusNotReady
 	}
 	return merged, nil
 }

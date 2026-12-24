@@ -125,6 +125,9 @@ describe("upstream runtime security primitives", () => {
 
       const ns = findParsed(docs, "Namespace", gwNs);
       expect(ns).toBeDefined();
+      expect(ns!.metadata.annotations).toMatchObject({
+        "helm.sh/resource-policy": "keep",
+      });
       expect(ns!.metadata.labels).toMatchObject({
         "octogee.io/gateway-fleet": "true",
         "octogee.io/control-namespace": "octogee-local",
@@ -187,6 +190,19 @@ describe("upstream runtime security primitives", () => {
           sets: unalignedSets,
         }),
       ).toThrow(/GATEWAY_NAMESPACE/);
+    });
+
+    it("fails with required-value error when projectRunner is omitted under isolatedNamespace", () => {
+      const noProjectRunnerSets = Object.fromEntries(
+        Object.entries(BASE_ISO_SETS).filter(([key]) => !key.startsWith("projectRunner.")),
+      );
+      expect(() =>
+        chart.helmTemplate({
+          namespace: "octogee-local",
+          extraValues: "projectRunner: null\n",
+          sets: noProjectRunnerSets,
+        }),
+      ).toThrow(/projectRunner\.apiServerEgressCidrs is required/);
     });
 
     it("supports generic extraIngressPeerApps without hardcoding closed-product names", () => {
@@ -298,9 +314,15 @@ describe("upstream runtime security primitives", () => {
             "example:us-central1:platform-db",
           ]),
         );
-        expect(sidecar.startupProbe?.httpGet?.host).toBeUndefined();
-        expect(sidecar.readinessProbe?.httpGet?.host).toBeUndefined();
-        expect(sidecar.livenessProbe?.httpGet?.host).toBeUndefined();
+        expect(sidecar.ports).toEqual(
+          expect.arrayContaining([{ name: "sql-health", containerPort: 9090 }]),
+        );
+        expect(sidecar.startupProbe?.httpGet).toEqual({ path: "/startup", port: "sql-health" });
+        expect(sidecar.startupProbe.httpGet.host).toBeUndefined();
+        expect(sidecar.readinessProbe?.httpGet).toEqual({ path: "/readiness", port: "sql-health" });
+        expect(sidecar.readinessProbe.httpGet.host).toBeUndefined();
+        expect(sidecar.livenessProbe?.httpGet).toEqual({ path: "/liveness", port: "sql-health" });
+        expect(sidecar.livenessProbe.httpGet.host).toBeUndefined();
         expect(sidecar.securityContext).toMatchObject({
           runAsNonRoot: true,
           runAsUser: 65532,

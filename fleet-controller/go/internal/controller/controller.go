@@ -385,10 +385,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if k8sClient == nil {
 		if cfg, cfgErr := kube.InClusterConfigFromEnv(""); cfgErr == nil {
 			if tr, trErr := kube.NewInClusterTransport(cfg); trErr == nil {
-				ns := strings.TrimSpace(env["GATEWAY_NAMESPACE"])
-				if ns == "" {
-					ns = cfg.Namespace
-				}
+				ns := cfg.Namespace
 				if ns == "" {
 					ns = namespace
 				}
@@ -397,9 +394,14 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		}
 	}
 
+	gatewayK8sClient := k8sClient
+	if k8sClient != nil && gatewayNamespace != "" && gatewayNamespace != namespace && k8sClient.Namespace != gatewayNamespace {
+		gatewayK8sClient = kube.NewClient(gatewayNamespace, k8sClient.Transport)
+	}
+
 	var informerCache *kube.FleetInformerCache
-	if k8sClient != nil {
-		informerCache = kube.NewFleetInformerCache(k8sClient, nowFn)
+	if gatewayK8sClient != nil {
+		informerCache = kube.NewFleetInformerCache(gatewayK8sClient, nowFn)
 	}
 
 	metrics := adminapi.NewMetricsRegistry()
@@ -719,7 +721,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			ControllerStartedAt:            startedAtMs,
 			PlatformArtifact:               platformArtifact,
 			InstalledSharedRelease:         deployments.installedSharedRelease,
-			ObserveGatewayPods:             k8sClient.ObserveGatewayPods,
+			ObserveGatewayPods:             gatewayK8sClient.ObserveGatewayPods,
 			ReadGatewayPodDiagnosticsBatch: diagBatch,
 			ReviewBuilderOwnerProduct:      reviewProduct,
 			ReviewBuilderOwnerOpenShell:    reviewOpenShellProduct,

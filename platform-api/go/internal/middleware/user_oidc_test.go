@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -416,58 +417,53 @@ func TestGoogleIdentityToolkitRevocationCheckerAndBoundedCache(t *testing.T) {
 func TestCachedRevocationCheckerPreventsStaleOverwriteAndCoalesces(t *testing.T) {
 	// 1. Concurrent cache misses for the same (subject, token) coalesce deterministically.
 	t.Run("coalesces concurrent cache misses deterministically", func(t *testing.T) {
-		var calls atomic.Int32
-		release := make(chan struct{})
-		leaderInUpstream := make(chan struct{})
-		cached := NewCachedRevocationChecker(
-			RevocationCheckerFunc(func(_ context.Context, _, _ string) (RevocationStatus, error) {
-				if calls.Add(1) == 1 {
-					close(leaderInUpstream)
-				}
-				<-release
-				return RevocationStatus{ValidSince: 1_700_000_050}, nil
-			}),
-			CachedRevocationOptions{TTL: 15 * time.Second, MaxEntries: 8},
-		)
+		synctest.Test(t, func(t *testing.T) {
+			var calls atomic.Int32
+			release := make(chan struct{})
+			leaderInUpstream := make(chan struct{})
+			cached := NewCachedRevocationChecker(
+				RevocationCheckerFunc(func(_ context.Context, _, _ string) (RevocationStatus, error) {
+					if calls.Add(1) == 1 {
+						close(leaderInUpstream)
+					}
+					<-release
+					return RevocationStatus{ValidSince: 1_700_000_050}, nil
+				}),
+				CachedRevocationOptions{TTL: 15 * time.Second, MaxEntries: 8},
+			)
 
-		var wg sync.WaitGroup
-		results := make([]RevocationStatus, 4)
-		errs := make([]error, 4)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			results[0], errs[0] = cached.Check(t.Context(), "tok-same", "uid-coalesce")
-		}()
-		// Deterministic barrier: leader has registered in-flight and entered upstream check.
-		<-leaderInUpstream
-
-		for i := 1; i < 4; i++ {
+			var wg sync.WaitGroup
+			results := make([]RevocationStatus, 4)
+			errs := make([]error, 4)
 			wg.Add(1)
-			go func(idx int) {
+			go func() {
 				defer wg.Done()
-				results[idx], errs[idx] = cached.Check(t.Context(), "tok-same", "uid-coalesce")
-			}(i)
-		}
-		// Spin briefly until all 3 followers have entered Check (or release right after yield).
-		for range 100 {
-			cached.mu.Lock()
-			inFlight := len(cached.inflight)
-			cached.mu.Unlock()
-			if inFlight == 1 {
-				break
-			}
-		}
-		close(release)
-		wg.Wait()
+				results[0], errs[0] = cached.Check(t.Context(), "tok-same", "uid-coalesce")
+			}()
+			// Deterministic barrier: leader has registered in-flight and entered upstream check.
+			<-leaderInUpstream
 
-		if calls.Load() != 1 {
-			t.Fatalf("expected 1 coalesced upstream call, got %d", calls.Load())
-		}
-		for i := range 4 {
-			if errs[i] != nil || results[i].ValidSince != 1_700_000_050 {
-				t.Fatalf("caller %d got status=%+v err=%v", i, results[i], errs[i])
+			for i := 1; i < 4; i++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					results[idx], errs[idx] = cached.Check(t.Context(), "tok-same", "uid-coalesce")
+				}(i)
 			}
-		}
+			// Wait until all 3 followers are durably blocked on the shared in-flight call.
+			synctest.Wait()
+			close(release)
+			wg.Wait()
+
+			if calls.Load() != 1 {
+				t.Fatalf("expected 1 coalesced upstream call, got %d", calls.Load())
+			}
+			for i := range 4 {
+				if errs[i] != nil || results[i].ValidSince != 1_700_000_050 {
+					t.Fatalf("caller %d got status=%+v err=%v", i, results[i], errs[i])
+				}
+			}
+		})
 	})
 
 	// 2. Distinct tokens for the same subject do NOT share token-specific errors.
@@ -505,77 +501,115 @@ func TestCachedRevocationCheckerPreventsStaleOverwriteAndCoalesces(t *testing.T)
 
 	// 3. Canceled leader does NOT abort a healthy follower sharing the same in-flight lookup.
 	t.Run("canceled leader does not abort follower", func(t *testing.T) {
-		inUpstream := make(chan struct{})
-		releaseUpstream := make(chan struct{})
-		cached := NewCachedRevocationChecker(
-			RevocationCheckerFunc(func(ctx context.Context, _, _ string) (RevocationStatus, error) {
-				close(inUpstream)
-				select {
-				case <-releaseUpstream:
-					return RevocationStatus{ValidSince: 1_700_000_077}, nil
-				case <-ctx.Done():
-					return RevocationStatus{}, ctx.Err()
-				}
-			}),
-			CachedRevocationOptions{TTL: 15 * time.Second, MaxEntries: 8},
-		)
+		synctest.Test(t, func(t *testing.T) {
+			inUpstream := make(chan struct{})
+			releaseUpstream := make(chan struct{})
+			cached := NewCachedRevocationChecker(
+				RevocationCheckerFunc(func(ctx context.Context, _, _ string) (RevocationStatus, error) {
+					close(inUpstream)
+					select {
+					case <-releaseUpstream:
+						return RevocationStatus{ValidSince: 1_700_000_077}, nil
+					case <-ctx.Done():
+						return RevocationStatus{}, ctx.Err()
+					}
+				}),
+				CachedRevocationOptions{TTL: 15 * time.Second, MaxEntries: 8},
+			)
 
-		leaderCtx, cancelLeader := context.WithCancel(t.Context())
-		leaderErrCh := make(chan error, 1)
-		go func() {
-			_, err := cached.Check(leaderCtx, "tok-shared", "uid-cancel-leader")
-			leaderErrCh <- err
-		}()
-		<-inUpstream
+			leaderCtx, cancelLeader := context.WithCancel(t.Context())
+			leaderErrCh := make(chan error, 1)
+			go func() {
+				_, err := cached.Check(leaderCtx, "tok-shared", "uid-cancel-leader")
+				leaderErrCh <- err
+			}()
+			<-inUpstream
 
-		followerResCh := make(chan RevocationStatus, 1)
-		followerErrCh := make(chan error, 1)
-		go func() {
-			st, err := cached.Check(t.Context(), "tok-shared", "uid-cancel-leader")
-			followerResCh <- st
-			followerErrCh <- err
-		}()
+			followerResCh := make(chan RevocationStatus, 1)
+			followerErrCh := make(chan error, 1)
+			go func() {
+				st, err := cached.Check(t.Context(), "tok-shared", "uid-cancel-leader")
+				followerResCh <- st
+				followerErrCh <- err
+			}()
+			// Wait until follower is durably blocked on the shared in-flight call.
+			synctest.Wait()
 
-		// Cancel the leader while upstream is still blocked; upstream must NOT be canceled.
-		cancelLeader()
-		if lErr := <-leaderErrCh; !errors.Is(lErr, ErrIdentityService) {
-			t.Fatalf("expected canceled leader to get ErrIdentityService, got %v", lErr)
-		}
-		close(releaseUpstream)
-		if fErr := <-followerErrCh; fErr != nil {
-			t.Fatalf("expected healthy follower to succeed despite leader cancel, got %v", fErr)
-		}
-		if fRes := <-followerResCh; fRes.ValidSince != 1_700_000_077 {
-			t.Fatalf("unexpected follower result %+v", fRes)
-		}
+			// Cancel the leader while upstream is still blocked; upstream must NOT be canceled.
+			cancelLeader()
+			if lErr := <-leaderErrCh; !errors.Is(lErr, ErrIdentityService) {
+				t.Fatalf("expected canceled leader to get ErrIdentityService, got %v", lErr)
+			}
+			close(releaseUpstream)
+			if fErr := <-followerErrCh; fErr != nil {
+				t.Fatalf("expected healthy follower to succeed despite leader cancel, got %v", fErr)
+			}
+			if fRes := <-followerResCh; fRes.ValidSince != 1_700_000_077 {
+				t.Fatalf("unexpected follower result %+v", fRes)
+			}
+		})
 	})
 
 	// 4. Canceled waiter returns ErrIdentityService (fail closed as 503).
 	t.Run("canceled waiter returns ErrIdentityService", func(t *testing.T) {
-		inUpstream := make(chan struct{})
-		releaseUpstream := make(chan struct{})
-		defer close(releaseUpstream)
-		cached := NewCachedRevocationChecker(
-			RevocationCheckerFunc(func(_ context.Context, _, _ string) (RevocationStatus, error) {
-				close(inUpstream)
-				<-releaseUpstream
-				return RevocationStatus{}, nil
-			}),
-			CachedRevocationOptions{TTL: 15 * time.Second, MaxEntries: 8},
-		)
+		synctest.Test(t, func(t *testing.T) {
+			inUpstream := make(chan struct{})
+			releaseUpstream := make(chan struct{})
+			cached := NewCachedRevocationChecker(
+				RevocationCheckerFunc(func(_ context.Context, _, _ string) (RevocationStatus, error) {
+					close(inUpstream)
+					<-releaseUpstream
+					return RevocationStatus{}, nil
+				}),
+				CachedRevocationOptions{TTL: 15 * time.Second, MaxEntries: 8},
+			)
 
-		leaderDone := make(chan struct{})
-		go func() {
-			_, _ = cached.Check(t.Context(), "tok-waiter", "uid-waiter")
-			close(leaderDone)
-		}()
-		<-inUpstream
+			leaderDone := make(chan struct{})
+			go func() {
+				_, _ = cached.Check(t.Context(), "tok-waiter", "uid-waiter")
+				close(leaderDone)
+			}()
+			<-inUpstream
 
-		waiterCtx, cancelWaiter := context.WithCancel(t.Context())
-		cancelWaiter()
-		if _, err := cached.Check(waiterCtx, "tok-waiter", "uid-waiter"); !errors.Is(err, ErrIdentityService) {
-			t.Fatalf("expected ErrIdentityService on canceled waiter, got %v", err)
-		}
+			waiterCtx, cancelWaiter := context.WithCancel(t.Context())
+			waiterErrCh := make(chan error, 1)
+			go func() {
+				_, err := cached.Check(waiterCtx, "tok-waiter", "uid-waiter")
+				waiterErrCh <- err
+			}()
+			// Wait until waiter is durably blocked on the in-flight call, then cancel it.
+			synctest.Wait()
+			cancelWaiter()
+			if err := <-waiterErrCh; !errors.Is(err, ErrIdentityService) {
+				t.Fatalf("expected ErrIdentityService on canceled waiter, got %v", err)
+			}
+			close(releaseUpstream)
+			<-leaderDone
+		})
+	})
+
+	// 4b. Pre-canceled context on a cache miss returns ErrIdentityService without invoking inner.Check.
+	t.Run("pre-canceled context skips upstream call", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var calls atomic.Int32
+			cached := NewCachedRevocationChecker(
+				RevocationCheckerFunc(func(_ context.Context, _, _ string) (RevocationStatus, error) {
+					calls.Add(1)
+					return RevocationStatus{}, nil
+				}),
+				CachedRevocationOptions{TTL: 15 * time.Second, MaxEntries: 8},
+			)
+
+			canceledCtx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if _, err := cached.Check(canceledCtx, "tok-canceled", "uid-canceled"); !errors.Is(err, ErrIdentityService) {
+				t.Fatalf("expected ErrIdentityService on pre-canceled context, got %v", err)
+			}
+			synctest.Wait()
+			if calls.Load() != 0 {
+				t.Fatalf("expected inner.Check not to be invoked for pre-canceled context, got %d calls", calls.Load())
+			}
+		})
 	})
 
 	// 5. Slower pre-revocation lookup finishing after a newer post-revocation lookup
@@ -650,6 +684,15 @@ func TestUserVerifierFromEnvRevocationConfiguration(t *testing.T) {
 	t.Setenv("USER_OIDC_JWKS_URI", "https://jwks.example.test/keys")
 	t.Setenv("USER_OIDC_CHECK_REVOKED", "")
 	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "")
+	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "")
+
+	// Non-Google issuer without revocation provider is unaffected by FIREBASE_AUTH_EMULATOR_HOST.
+	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "127.0.0.1:9099")
+	t.Setenv("USER_OIDC_REVOCATION_URL", "")
+	if v, err := newUserVerifierFromEnv(nil); err != nil || v.revocationChecker != nil {
+		t.Fatalf("expected non-Google issuer with no revocation provider to pass despite emulator env, v=%+v err=%v", v, err)
+	}
+	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "")
 
 	// Explicit URL without provider must fail closed at startup to prevent protocol mismatch on upgrade.
 	t.Setenv("USER_OIDC_REVOCATION_URL", "https://identity.example.test/v1/revocation")
@@ -694,14 +737,30 @@ func TestUserVerifierFromEnvRevocationConfiguration(t *testing.T) {
 		t.Fatal("expected unknown USER_OIDC_REVOCATION_PROVIDER to fail")
 	}
 
-	// Google Secure Token issuer without explicit revocation provider or opt-out must fail closed at startup
-	// (preventing silent revocation drop on upgrade, and ignoring FIREBASE_AUTH_EMULATOR_HOST).
+	// Legacy Google Secure Token issuer without USER_OIDC_REVOCATION_PROVIDER defaults to
+	// google-identity-toolkit to preserve backwards compatibility during rolling upgrades.
 	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "")
 	t.Setenv("USER_OIDC_REVOCATION_URL", "")
+	t.Setenv("USER_OIDC_CHECK_REVOKED", "")
 	t.Setenv("USER_OIDC_ISSUER", "https://securetoken.google.com/example-project")
+	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "")
+	legacyV, err := newUserVerifierFromEnv(nil)
+	if err != nil {
+		t.Fatalf("expected legacy securetoken issuer without USER_OIDC_REVOCATION_PROVIDER to default to google-identity-toolkit, got %v", err)
+	}
+	legacyCached, ok := legacyV.revocationChecker.(*CachedRevocationChecker)
+	if !ok {
+		t.Fatalf("expected CachedRevocationChecker for legacy securetoken issuer, got %T", legacyV.revocationChecker)
+	}
+	if _, ok := legacyCached.inner.(*GoogleIdentityToolkitRevocationChecker); !ok {
+		t.Fatalf("expected GoogleIdentityToolkitRevocationChecker for legacy securetoken issuer, got %T", legacyCached.inner)
+	}
+
+	// Google Secure Token issuer with FIREBASE_AUTH_EMULATOR_HOST and no explicit URL must fail closed
+	// (never silently hit production Google Identity Toolkit).
 	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "127.0.0.1:9099")
 	if _, err := UserVerifierFromEnv(nil); err == nil {
-		t.Fatal("expected securetoken issuer without explicit USER_OIDC_REVOCATION_PROVIDER or USER_OIDC_CHECK_REVOKED=false to fail closed")
+		t.Fatal("expected securetoken issuer with FIREBASE_AUTH_EMULATOR_HOST and no explicit URL to fail closed")
 	}
 
 	// Explicit USER_OIDC_CHECK_REVOKED=false allows opt-out cleanly with nil revocation checker.

@@ -150,6 +150,10 @@ func (c *CachedRevocationChecker) Check(ctx context.Context, rawToken, subject s
 			return RevocationStatus{}, fmt.Errorf("%w: %v", ErrIdentityService, ctx.Err())
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return RevocationStatus{}, fmt.Errorf("%w: %v", ErrIdentityService, err)
+	}
 	if c.inflight == nil {
 		c.inflight = make(map[string]*inflightRevocation)
 	}
@@ -763,14 +767,11 @@ func newUserVerifierFromEnv(db *platformstate.Store) (*userVerifier, error) {
 		provider := strings.ToLower(strings.TrimSpace(os.Getenv("USER_OIDC_REVOCATION_PROVIDER")))
 		explicitURL := strings.TrimSpace(os.Getenv("USER_OIDC_REVOCATION_URL"))
 
-		if strings.TrimSpace(os.Getenv("FIREBASE_AUTH_EMULATOR_HOST")) != "" && explicitURL == "" {
-			return nil, errors.New("FIREBASE_AUTH_EMULATOR_HOST is set without USER_OIDC_REVOCATION_URL (set USER_OIDC_CHECK_REVOKED=false or an explicit USER_OIDC_REVOCATION_URL)")
-		}
 		if explicitURL != "" && provider == "" {
 			return nil, errors.New("USER_OIDC_REVOCATION_PROVIDER is required when USER_OIDC_REVOCATION_URL is set")
 		}
 		if provider == "" && strings.HasPrefix(issuer, googleSecureTokenIssuerPrefix) {
-			return nil, errors.New("USER_OIDC_REVOCATION_PROVIDER must be set explicitly for Google Secure Token issuers (set USER_OIDC_REVOCATION_PROVIDER=google-identity-toolkit or USER_OIDC_CHECK_REVOKED=false)")
+			provider = "google-identity-toolkit"
 		}
 
 		var rawChecker RevocationChecker
@@ -786,6 +787,9 @@ func newUserVerifierFromEnv(db *platformstate.Store) (*userVerifier, error) {
 				return nil, errors.New("invalid USER_OIDC_REVOCATION_URL")
 			}
 		case "google-identity-toolkit":
+			if strings.TrimSpace(os.Getenv("FIREBASE_AUTH_EMULATOR_HOST")) != "" && explicitURL == "" {
+				return nil, errors.New("FIREBASE_AUTH_EMULATOR_HOST is not supported for Google Identity Toolkit revocation checks (set USER_OIDC_CHECK_REVOKED=false or an explicit HTTPS USER_OIDC_REVOCATION_URL)")
+			}
 			var tokenSrc BearerTokenSource
 			if explicitURL == "" || explicitURL == defaultGoogleIdentityToolkitRevocationURL {
 				tokenSrc = (&gceMetadataTokenSource{client: client}).Token
