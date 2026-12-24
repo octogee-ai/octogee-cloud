@@ -22,8 +22,10 @@ type activityBinding struct {
 	mm                      activityMM
 }
 type activityCache struct {
-	mu      sync.Mutex
-	entries map[string]*activityBinding
+	mu             sync.Mutex
+	entries        map[string]*activityBinding
+	finalizedRuns  map[string]struct{}
+	finalizedOrder []string
 }
 type activityWriter struct {
 	ctx                                   context.Context
@@ -71,6 +73,43 @@ func (c *activityCache) release(run string, b *activityBinding) {
 	if c.entries[run] == b {
 		delete(c.entries, run)
 	}
+}
+
+const maxFinalizedRunEntries = 4096
+
+func (c *activityCache) markFinalized(conversationID, runID string) {
+	if conversationID == "" || runID == "" {
+		return
+	}
+	key := conversationID + "\x00" + runID
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.finalizedRuns == nil {
+		c.finalizedRuns = make(map[string]struct{})
+	}
+	if _, exists := c.finalizedRuns[key]; exists {
+		return
+	}
+	for len(c.finalizedRuns) >= maxFinalizedRunEntries && len(c.finalizedOrder) > 0 {
+		oldest := c.finalizedOrder[0]
+		c.finalizedOrder[0] = ""
+		c.finalizedOrder = c.finalizedOrder[1:]
+		delete(c.finalizedRuns, oldest)
+	}
+	if len(c.finalizedOrder) == 0 && cap(c.finalizedOrder) > maxFinalizedRunEntries {
+		c.finalizedOrder = nil
+	}
+	c.finalizedRuns[key] = struct{}{}
+	c.finalizedOrder = append(c.finalizedOrder, key)
+}
+func (c *activityCache) isFinalized(conversationID, runID string) bool {
+	if conversationID == "" || runID == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.finalizedRuns[conversationID+"\x00"+runID]
+	return ok
 }
 func activityRoute(r fields) (agent, peer string, err error) {
 	agent = field(r, "agentId")
@@ -199,11 +238,22 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 	}
 	agentID := field(w.ref, "agentId")
 	turnID := field(w.ref, "turnId")
+	runID := field(w.ref, "runId")
 	if agentID == "" || turnID == "" {
 		return
 	}
 	origin := field(w.ref, "origin")
 	senderMM := strings.TrimSpace(w.senderMM)
+	if origin == "subagent" {
+		// Subagents link to their validated parentRunId only when sender attribution matches
+		// the registered root run (never binding a collaborator reply to an owner parent run).
+		if parentRunID := field(w.ref, "parentRunId"); parentRunID != "" && nativeID.MatchString(senderMM) {
+			if reg.RegisterSubagentRun(agentID, turnID, runID, parentRunID, senderMM) {
+				reg.TouchTurnForRun(agentID, turnID, runID)
+			}
+		}
+		return
+	}
 	if origin == "scheduled" {
 		if w.ownerUID == "" {
 			return
@@ -221,6 +271,7 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 			IsOwner:               true,
 			ChannelID:             w.channel,
 			TurnID:                turnID,
+			RunID:                 runID,
 			TaintClass:            coreturncap.TaintScheduled,
 		})
 		return
@@ -237,6 +288,7 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 			IsOwner:               true,
 			ChannelID:             w.channel,
 			TurnID:                turnID,
+			RunID:                 runID,
 			TaintClass:            coreturncap.TaintTrustedOwner,
 		})
 		return
@@ -256,6 +308,7 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 			IsOwner:               true,
 			ChannelID:             w.channel,
 			TurnID:                turnID,
+			RunID:                 runID,
 			TaintClass:            coreturncap.TaintTrustedOwner,
 		})
 		return
@@ -273,6 +326,7 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 		IsOwner:               false,
 		ChannelID:             w.channel,
 		TurnID:                turnID,
+		RunID:                 runID,
 		TaintClass:            taint,
 	})
 }
@@ -286,7 +340,9 @@ func (w *activityWriter) touchAttestedTurn(reg *turncap.Registry) {
 	if agentID == "" || turnID == "" {
 		return
 	}
-	reg.TouchTurn(agentID, turnID)
+	// Subagent runs only renew their parent turn if they were sender-verified and
+	// registered under parentRunId during started (recordAttestedTurn).
+	reg.TouchTurnForRun(agentID, turnID, field(w.ref, "runId"))
 }
 
 func (w *activityWriter) removeAttestedTurn(reg *turncap.Registry) {
@@ -298,5 +354,5 @@ func (w *activityWriter) removeAttestedTurn(reg *turncap.Registry) {
 	if agentID == "" || turnID == "" {
 		return
 	}
-	reg.RemoveTurn(agentID, turnID)
+	reg.RemoveTurnForRun(agentID, turnID, field(w.ref, "runId"))
 }

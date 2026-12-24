@@ -24,6 +24,7 @@ var (
 	ErrTurnNotFound     = errors.New("attested turn not found")
 	ErrTurnMismatch     = errors.New("turn capability lookup mismatch")
 	ErrTurnConflict     = errors.New("turn identity conflict")
+	ErrTurnFinalized    = errors.New("attested turn already finalized")
 	ErrSignerConfigured = errors.New("turn capability signer not configured")
 )
 
@@ -37,6 +38,7 @@ type TurnRecord struct {
 	IsOwner               bool
 	ChannelID             string
 	TurnID                string
+	RunID                 string
 	TaintClass            coreturncap.TaintClass
 }
 
@@ -55,17 +57,27 @@ type turnEntry struct {
 	seq       uint64
 }
 
+type turnSlot struct {
+	runs                map[string]*turnEntry
+	hadIdentityConflict bool
+	escalatedTaint      coreturncap.TaintClass
+}
+
 // Registry stores gateway-edge-attested active turns and mints short-lived
 // Ed25519 capability tokens on demand.
 type Registry struct {
-	mu         sync.Mutex
-	gatewayID  string
-	signer     *coreturncap.Signer
-	ttl        time.Duration
-	maxEntries int
-	now        func() time.Time
-	seq        uint64
-	entries    map[string]*turnEntry
+	mu             sync.Mutex
+	gatewayID      string
+	signer         *coreturncap.Signer
+	ttl            time.Duration
+	maxEntries     int
+	now            func() time.Time
+	seq            uint64
+	entries        map[string]*turnSlot
+	finalized      map[string]struct{}
+	finalizedOrder []string
+	subagentRoot   map[string]string
+	subagentOrder  []string
 }
 
 // NewRegistry constructs a bounded thread-safe TurnRegistry.
@@ -85,12 +97,14 @@ func NewRegistry(cfg RegistryConfig) *Registry {
 		now = time.Now
 	}
 	return &Registry{
-		gatewayID:  strings.TrimSpace(cfg.GatewayID),
-		signer:     cfg.Signer,
-		ttl:        ttl,
-		maxEntries: maxEntries,
-		now:        now,
-		entries:    make(map[string]*turnEntry),
+		gatewayID:    strings.TrimSpace(cfg.GatewayID),
+		signer:       cfg.Signer,
+		ttl:          ttl,
+		maxEntries:   maxEntries,
+		now:          now,
+		entries:      make(map[string]*turnSlot),
+		finalized:    make(map[string]struct{}),
+		subagentRoot: make(map[string]string),
 	}
 }
 
@@ -101,6 +115,13 @@ func (r *Registry) HasSigner() bool {
 
 func turnKey(agentID, turnID string) string {
 	return agentID + "\x00" + turnID
+}
+
+func finalizedKey(agentID, turnID, runID string) string {
+	if runID == "" {
+		return agentID + "\x00" + turnID
+	}
+	return agentID + "\x00" + turnID + "\x00" + runID
 }
 
 func validateRecord(rec TurnRecord) error {
@@ -124,31 +145,55 @@ func validateRecord(rec TurnRecord) error {
 }
 
 func (r *Registry) pruneLocked(now time.Time) {
-	for k, e := range r.entries {
-		if !e.expiresAt.After(now) {
+	for k, slot := range r.entries {
+		for runID, e := range slot.runs {
+			if !e.expiresAt.After(now) {
+				delete(slot.runs, runID)
+			}
+		}
+		if len(slot.runs) == 0 {
 			delete(r.entries, k)
 		}
 	}
 }
 
+func (r *Registry) activeRunCountLocked() int {
+	total := 0
+	for _, slot := range r.entries {
+		total += len(slot.runs)
+	}
+	return total
+}
+
 func (r *Registry) evictOldestLocked() {
 	var oldestKey string
+	var oldestRun string
 	var oldestSeq uint64
 	first := true
-	for k, e := range r.entries {
-		if first || e.seq < oldestSeq {
-			first = false
-			oldestKey = k
-			oldestSeq = e.seq
+	for k, slot := range r.entries {
+		for runID, e := range slot.runs {
+			if first || e.seq < oldestSeq {
+				first = false
+				oldestKey = k
+				oldestRun = runID
+				oldestSeq = e.seq
+			}
 		}
 	}
 	if !first {
-		delete(r.entries, oldestKey)
+		if slot := r.entries[oldestKey]; slot != nil {
+			delete(slot.runs, oldestRun)
+			if len(slot.runs) == 0 {
+				delete(r.entries, oldestKey)
+			}
+		}
 	}
 }
 
-// RecordTurn registers an attested active turn. Re-recording the same (agentId, turnId)
-// requires identical core identity and preserves monotonic taint escalation.
+// RecordTurn registers an attested active turn run. Re-recording the same (agentId, turnId, runId)
+// requires identical core identity and preserves monotonic taint escalation. Distinct active runs
+// in the same (agentId, turnId) thread are tracked independently so overlapping runs cannot
+// overwrite one another or downgrade taint.
 func (r *Registry) RecordTurn(rec TurnRecord) error {
 	if r == nil {
 		return ErrSignerConfigured
@@ -156,39 +201,86 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 	if err := validateRecord(rec); err != nil {
 		return err
 	}
+	rec.RunID = strings.TrimSpace(rec.RunID)
 	now := r.now().UTC()
 	key := turnKey(rec.AgentID, rec.TurnID)
+	finKey := finalizedKey(rec.AgentID, rec.TurnID, rec.RunID)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.pruneLocked(now)
 
-	if existing, ok := r.entries[key]; ok {
-		if existing.record.WorkspaceID != rec.WorkspaceID ||
-			existing.record.ActorUID != rec.ActorUID ||
-			existing.record.ChannelID != rec.ChannelID ||
-			existing.record.IsOwner != rec.IsOwner {
-			return ErrTurnConflict
-		}
-		escalated, err := coreturncap.EscalateTaint(existing.record.TaintClass, rec.TaintClass)
-		if err != nil {
-			return err
-		}
-		existing.record.TaintClass = escalated
-		if existing.record.ActorMattermostUserID == "" && rec.ActorMattermostUserID != "" {
-			existing.record.ActorMattermostUserID = rec.ActorMattermostUserID
-		}
-		existing.expiresAt = now.Add(r.ttl)
-		r.seq++
-		existing.seq = r.seq
-		return nil
+	if _, done := r.finalized[finKey]; done {
+		return ErrTurnFinalized
 	}
 
-	for len(r.entries) >= r.maxEntries {
+	hadConflict := false
+	var inheritedTaint coreturncap.TaintClass
+	slot := r.entries[key]
+	if slot != nil {
+		hadConflict = slot.hadIdentityConflict
+		inheritedTaint = slot.escalatedTaint
+		if existing, ok := slot.runs[rec.RunID]; ok {
+			if existing.record.WorkspaceID != rec.WorkspaceID ||
+				existing.record.ActorUID != rec.ActorUID ||
+				existing.record.ChannelID != rec.ChannelID ||
+				existing.record.IsOwner != rec.IsOwner {
+				return ErrTurnConflict
+			}
+			escalated, err := coreturncap.EscalateTaint(existing.record.TaintClass, rec.TaintClass)
+			if err != nil {
+				return err
+			}
+			if inheritedTaint != "" {
+				if merged, err := coreturncap.EscalateTaint(escalated, inheritedTaint); err == nil {
+					escalated = merged
+				}
+			}
+			existing.record.TaintClass = escalated
+			if existing.record.ActorMattermostUserID == "" && rec.ActorMattermostUserID != "" {
+				existing.record.ActorMattermostUserID = rec.ActorMattermostUserID
+			}
+			existing.expiresAt = now.Add(r.ttl)
+			r.seq++
+			existing.seq = r.seq
+			return nil
+		}
+		for _, other := range slot.runs {
+			if other.record.WorkspaceID != rec.WorkspaceID || other.record.ChannelID != rec.ChannelID {
+				return ErrTurnConflict
+			}
+			if other.record.ActorUID != rec.ActorUID || other.record.IsOwner != rec.IsOwner {
+				hadConflict = true
+			}
+		}
+	}
+
+	if inheritedTaint != "" {
+		if merged, err := coreturncap.EscalateTaint(rec.TaintClass, inheritedTaint); err == nil {
+			rec.TaintClass = merged
+		}
+	}
+
+	for r.activeRunCountLocked() >= r.maxEntries {
 		r.evictOldestLocked()
 	}
+	slot = r.entries[key]
+	if slot == nil {
+		slot = &turnSlot{runs: make(map[string]*turnEntry)}
+		r.entries[key] = slot
+	}
+	if hadConflict {
+		slot.hadIdentityConflict = true
+	}
+	if inheritedTaint != "" {
+		if slot.escalatedTaint == "" {
+			slot.escalatedTaint = inheritedTaint
+		} else if merged, err := coreturncap.EscalateTaint(slot.escalatedTaint, inheritedTaint); err == nil {
+			slot.escalatedTaint = merged
+		}
+	}
 	r.seq++
-	r.entries[key] = &turnEntry{
+	slot.runs[rec.RunID] = &turnEntry{
 		record:    rec,
 		expiresAt: now.Add(r.ttl),
 		seq:       r.seq,
@@ -196,13 +288,95 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 	return nil
 }
 
-// TouchTurn renews the idle expiration of an active attested turn on verified activity.
-func (r *Registry) TouchTurn(agentID, turnID string) bool {
+func (r *Registry) resolveRootRunLocked(agentID, turnID, runID string) string {
+	if runID == "" || len(r.subagentRoot) == 0 {
+		return runID
+	}
+	cur := runID
+	for range 16 {
+		next, ok := r.subagentRoot[finalizedKey(agentID, turnID, cur)]
+		if !ok || next == "" || next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
+}
+
+// RegisterSubagentRun maps a verified child or nested subagent runId to its
+// root runId in (agentId, turnId) only when the root run is active, matches the
+// verified sender attribution, and childRunID is not already bound to another root.
+func (r *Registry) RegisterSubagentRun(agentID, turnID, childRunID, parentRunID, senderMM string) bool {
 	if r == nil {
 		return false
 	}
 	agentID = strings.TrimSpace(agentID)
 	turnID = strings.TrimSpace(turnID)
+	childRunID = strings.TrimSpace(childRunID)
+	parentRunID = strings.TrimSpace(parentRunID)
+	senderMM = strings.TrimSpace(senderMM)
+	if agentID == "" || turnID == "" || childRunID == "" || parentRunID == "" || childRunID == parentRunID {
+		return false
+	}
+	now := r.now().UTC()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pruneLocked(now)
+	if r.subagentRoot == nil {
+		r.subagentRoot = make(map[string]string)
+	}
+	root := r.resolveRootRunLocked(agentID, turnID, parentRunID)
+	k := finalizedKey(agentID, turnID, childRunID)
+	if existing, exists := r.subagentRoot[k]; exists {
+		return existing == root
+	}
+	slot := r.entries[turnKey(agentID, turnID)]
+	if slot == nil {
+		return false
+	}
+	rootEntry, ok := slot.runs[root]
+	if !ok {
+		return false
+	}
+	if rootEntry.record.ActorMattermostUserID != "" {
+		if senderMM == "" || senderMM != rootEntry.record.ActorMattermostUserID {
+			return false
+		}
+	} else if rootEntry.record.IsOwner && senderMM != "" {
+		return false
+	}
+	maxLinks := r.maxEntries * 4
+	if maxLinks <= 0 {
+		maxLinks = defaultRegistryMaxEntries * 4
+	}
+	for len(r.subagentRoot) >= maxLinks && len(r.subagentOrder) > 0 {
+		oldest := r.subagentOrder[0]
+		r.subagentOrder[0] = ""
+		r.subagentOrder = r.subagentOrder[1:]
+		delete(r.subagentRoot, oldest)
+	}
+	if len(r.subagentOrder) == 0 && cap(r.subagentOrder) > maxLinks {
+		r.subagentOrder = nil
+	}
+	r.subagentRoot[k] = root
+	r.subagentOrder = append(r.subagentOrder, k)
+	return true
+}
+
+// TouchTurn renews the idle expiration of an active attested turn on verified activity.
+func (r *Registry) TouchTurn(agentID, turnID string) bool {
+	return r.TouchTurnForRun(agentID, turnID, "")
+}
+
+// TouchTurnForRun renews the idle expiration of an active attested turn for a specific run
+// (resolving nested subagent runs to their registered root run).
+func (r *Registry) TouchTurnForRun(agentID, turnID, runID string) bool {
+	if r == nil {
+		return false
+	}
+	agentID = strings.TrimSpace(agentID)
+	turnID = strings.TrimSpace(turnID)
+	runID = strings.TrimSpace(runID)
 	if agentID == "" || turnID == "" {
 		return false
 	}
@@ -212,7 +386,24 @@ func (r *Registry) TouchTurn(agentID, turnID string) bool {
 	defer r.mu.Unlock()
 	r.pruneLocked(now)
 
-	entry, ok := r.entries[turnKey(agentID, turnID)]
+	effectiveRunID := r.resolveRootRunLocked(agentID, turnID, runID)
+	if _, done := r.finalized[finalizedKey(agentID, turnID, effectiveRunID)]; done {
+		return false
+	}
+
+	slot, ok := r.entries[turnKey(agentID, turnID)]
+	if !ok || len(slot.runs) == 0 {
+		return false
+	}
+	if effectiveRunID == "" {
+		for _, entry := range slot.runs {
+			entry.expiresAt = now.Add(r.ttl)
+			r.seq++
+			entry.seq = r.seq
+		}
+		return true
+	}
+	entry, ok := slot.runs[effectiveRunID]
 	if !ok {
 		return false
 	}
@@ -222,13 +413,67 @@ func (r *Registry) TouchTurn(agentID, turnID string) bool {
 	return true
 }
 
-// RemoveTurn removes a turn entry when its terminal event is processed.
-func (r *Registry) RemoveTurn(agentID, turnID string) bool {
+func (r *Registry) markFinalizedLocked(key string) {
+	if r.finalized == nil {
+		r.finalized = make(map[string]struct{})
+	}
+	if _, exists := r.finalized[key]; exists {
+		return
+	}
+	maxFinalized := r.maxEntries * 4
+	if maxFinalized <= 0 {
+		maxFinalized = defaultRegistryMaxEntries * 4
+	}
+	for len(r.finalized) >= maxFinalized && len(r.finalizedOrder) > 0 {
+		oldest := r.finalizedOrder[0]
+		r.finalizedOrder[0] = ""
+		r.finalizedOrder = r.finalizedOrder[1:]
+		delete(r.finalized, oldest)
+	}
+	if len(r.finalizedOrder) == 0 && cap(r.finalizedOrder) > maxFinalized {
+		r.finalizedOrder = nil
+	}
+	r.finalized[key] = struct{}{}
+	r.finalizedOrder = append(r.finalizedOrder, key)
+}
+
+// IsFinalized reports whether the turn has already received its terminal event.
+func (r *Registry) IsFinalized(agentID, turnID string) bool {
+	return r.IsFinalizedRun(agentID, turnID, "")
+}
+
+// IsFinalizedRun reports whether a specific run in the turn has already finalized.
+func (r *Registry) IsFinalizedRun(agentID, turnID, runID string) bool {
 	if r == nil {
 		return false
 	}
 	agentID = strings.TrimSpace(agentID)
 	turnID = strings.TrimSpace(turnID)
+	runID = strings.TrimSpace(runID)
+	if agentID == "" || turnID == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, done := r.finalized[finalizedKey(agentID, turnID, runID)]
+	return done
+}
+
+// RemoveTurn removes a turn entry when its terminal event is processed and
+// records a tombstone preventing subsequent re-recording of that turn.
+func (r *Registry) RemoveTurn(agentID, turnID string) bool {
+	return r.RemoveTurnForRun(agentID, turnID, "")
+}
+
+// RemoveTurnForRun removes an active turn entry if it belongs to runID and records
+// a run-scoped tombstone so later or concurrent runs in the same thread are unaffected.
+func (r *Registry) RemoveTurnForRun(agentID, turnID, runID string) bool {
+	if r == nil {
+		return false
+	}
+	agentID = strings.TrimSpace(agentID)
+	turnID = strings.TrimSpace(turnID)
+	runID = strings.TrimSpace(runID)
 	if agentID == "" || turnID == "" {
 		return false
 	}
@@ -236,10 +481,22 @@ func (r *Registry) RemoveTurn(agentID, turnID string) bool {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.entries[key]; !ok {
+	r.markFinalizedLocked(finalizedKey(agentID, turnID, runID))
+	slot, existed := r.entries[key]
+	if !existed {
 		return false
 	}
-	delete(r.entries, key)
+	if runID == "" {
+		delete(r.entries, key)
+		return len(slot.runs) > 0
+	}
+	if _, ok := slot.runs[runID]; !ok {
+		return false
+	}
+	delete(slot.runs, runID)
+	if len(slot.runs) == 0 {
+		delete(r.entries, key)
+	}
 	return true
 }
 
@@ -263,30 +520,52 @@ func (r *Registry) EscalateTaint(agentID, turnID string, next coreturncap.TaintC
 	defer r.mu.Unlock()
 	r.pruneLocked(now)
 
-	entry, ok := r.entries[turnKey(agentID, turnID)]
-	if !ok {
+	slot, ok := r.entries[turnKey(agentID, turnID)]
+	if !ok || len(slot.runs) == 0 {
 		return "", ErrTurnNotFound
 	}
-	escalated, err := coreturncap.EscalateTaint(entry.record.TaintClass, next)
-	if err != nil {
-		return "", err
+	var highest coreturncap.TaintClass
+	if slot.escalatedTaint == "" {
+		slot.escalatedTaint = next
+	} else if merged, err := coreturncap.EscalateTaint(slot.escalatedTaint, next); err == nil {
+		slot.escalatedTaint = merged
 	}
-	entry.record.TaintClass = escalated
-	entry.expiresAt = now.Add(r.ttl)
-	r.seq++
-	entry.seq = r.seq
-	return escalated, nil
+	for _, entry := range slot.runs {
+		escalated, err := coreturncap.EscalateTaint(entry.record.TaintClass, slot.escalatedTaint)
+		if err != nil {
+			return "", err
+		}
+		entry.record.TaintClass = escalated
+		entry.expiresAt = now.Add(r.ttl)
+		r.seq++
+		entry.seq = r.seq
+		if highest == "" {
+			highest = escalated
+		} else if merged, err := coreturncap.EscalateTaint(highest, escalated); err == nil {
+			highest = merged
+		}
+	}
+	return highest, nil
 }
 
 // MintForTurn signs a fresh Ed25519 capability token for an attested active turn
-// and renews the active turn's idle expiration.
+// without an explicit runId. When runs with differing identities overlap (or overlapped
+// in the active slot), unkeyed minting fails closed with ErrTurnConflict.
 func (r *Registry) MintForTurn(agentID, channelID, turnID string) (string, coreturncap.Claims, error) {
+	return r.MintForTurnRun(agentID, channelID, turnID, "")
+}
+
+// MintForTurnRun signs a fresh Ed25519 capability token for an attested active turn.
+// When runID is provided, it resolves subagent chains to the registered root run and
+// mints strictly from that run's record (refusing with ErrTurnNotFound if absent).
+func (r *Registry) MintForTurnRun(agentID, channelID, turnID, runID string) (string, coreturncap.Claims, error) {
 	if r == nil || r.signer == nil || r.gatewayID == "" {
 		return "", coreturncap.Claims{}, ErrSignerConfigured
 	}
 	agentID = strings.TrimSpace(agentID)
 	channelID = strings.TrimSpace(channelID)
 	turnID = strings.TrimSpace(turnID)
+	runID = strings.TrimSpace(runID)
 	if agentID == "" || channelID == "" || turnID == "" {
 		return "", coreturncap.Claims{}, ErrTurnNotFound
 	}
@@ -294,13 +573,73 @@ func (r *Registry) MintForTurn(agentID, channelID, turnID string) (string, coret
 
 	r.mu.Lock()
 	r.pruneLocked(now)
-	entry, ok := r.entries[turnKey(agentID, turnID)]
-	var rec TurnRecord
-	var channelMatch bool
-	if ok {
-		rec = entry.record
-		channelMatch = rec.ChannelID == channelID
-		if channelMatch {
+	if runID != "" {
+		rootRunID := r.resolveRootRunLocked(agentID, turnID, runID)
+		if _, done := r.finalized[finalizedKey(agentID, turnID, rootRunID)]; done {
+			r.mu.Unlock()
+			return "", coreturncap.Claims{}, ErrTurnFinalized
+		}
+	} else if _, done := r.finalized[finalizedKey(agentID, turnID, "")]; done {
+		r.mu.Unlock()
+		return "", coreturncap.Claims{}, ErrTurnFinalized
+	}
+	slot, ok := r.entries[turnKey(agentID, turnID)]
+	if !ok || len(slot.runs) == 0 {
+		r.mu.Unlock()
+		return "", coreturncap.Claims{}, ErrTurnNotFound
+	}
+
+	var merged TurnRecord
+	if runID != "" {
+		rootRunID := r.resolveRootRunLocked(agentID, turnID, runID)
+		entry, exists := slot.runs[rootRunID]
+		if !exists {
+			r.mu.Unlock()
+			return "", coreturncap.Claims{}, ErrTurnNotFound
+		}
+		if entry.record.ChannelID != channelID {
+			r.mu.Unlock()
+			return "", coreturncap.Claims{}, ErrTurnMismatch
+		}
+		merged = entry.record
+		entry.expiresAt = now.Add(r.ttl)
+		r.seq++
+		entry.seq = r.seq
+	} else {
+		if slot.hadIdentityConflict {
+			r.mu.Unlock()
+			return "", coreturncap.Claims{}, ErrTurnConflict
+		}
+		first := true
+		for _, entry := range slot.runs {
+			if first {
+				merged = entry.record
+				first = false
+				continue
+			}
+			if entry.record.WorkspaceID != merged.WorkspaceID ||
+				entry.record.ActorUID != merged.ActorUID ||
+				entry.record.ChannelID != merged.ChannelID ||
+				entry.record.IsOwner != merged.IsOwner {
+				slot.hadIdentityConflict = true
+				r.mu.Unlock()
+				return "", coreturncap.Claims{}, ErrTurnConflict
+			}
+			escalated, err := coreturncap.EscalateTaint(merged.TaintClass, entry.record.TaintClass)
+			if err != nil {
+				r.mu.Unlock()
+				return "", coreturncap.Claims{}, err
+			}
+			merged.TaintClass = escalated
+			if merged.ActorMattermostUserID == "" && entry.record.ActorMattermostUserID != "" {
+				merged.ActorMattermostUserID = entry.record.ActorMattermostUserID
+			}
+		}
+		if merged.ChannelID != channelID {
+			r.mu.Unlock()
+			return "", coreturncap.Claims{}, ErrTurnMismatch
+		}
+		for _, entry := range slot.runs {
 			entry.expiresAt = now.Add(r.ttl)
 			r.seq++
 			entry.seq = r.seq
@@ -308,22 +647,16 @@ func (r *Registry) MintForTurn(agentID, channelID, turnID string) (string, coret
 	}
 	r.mu.Unlock()
 
-	if !ok {
-		return "", coreturncap.Claims{}, ErrTurnNotFound
-	}
-	if !channelMatch {
-		return "", coreturncap.Claims{}, ErrTurnMismatch
-	}
 	return r.signer.Mint(coreturncap.Claims{
 		GatewayID:             r.gatewayID,
-		WorkspaceID:           rec.WorkspaceID,
-		AgentID:               rec.AgentID,
-		ActorUID:              rec.ActorUID,
-		ActorMattermostUserID: rec.ActorMattermostUserID,
-		IsOwner:               rec.IsOwner,
-		ChannelID:             rec.ChannelID,
-		TurnID:                rec.TurnID,
-		TaintClass:            rec.TaintClass,
+		WorkspaceID:           merged.WorkspaceID,
+		AgentID:               merged.AgentID,
+		ActorUID:              merged.ActorUID,
+		ActorMattermostUserID: merged.ActorMattermostUserID,
+		IsOwner:               merged.IsOwner,
+		ChannelID:             merged.ChannelID,
+		TurnID:                merged.TurnID,
+		TaintClass:            merged.TaintClass,
 	})
 }
 
@@ -398,14 +731,22 @@ func NewLoopbackHandler(deps HandlerDeps) http.Handler {
 				AgentID   string `json:"agentId"`
 				ChannelID string `json:"channelId"`
 				TurnID    string `json:"turnId"`
+				RunID     string `json:"runId"`
 			}
 			if err := json.Unmarshal(raw, &req); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request"})
 				return
 			}
-			token, claims, err := deps.Registry.MintForTurn(req.AgentID, req.ChannelID, req.TurnID)
+			token, claims, err := deps.Registry.MintForTurnRun(req.AgentID, req.ChannelID, req.TurnID, req.RunID)
 			if err != nil {
-				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+				switch {
+				case errors.Is(err, ErrSignerConfigured):
+					writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "turn_capability_unavailable"})
+				case errors.Is(err, ErrTurnNotFound):
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "turn_not_found"})
+				default:
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+				}
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{

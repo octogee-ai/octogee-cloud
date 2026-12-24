@@ -5,12 +5,13 @@ import * as path from "node:path";
 export const IDENTITY_PATH = "/internal/fleet/agent/set-coach-identity";
 export const DEFAULT_TOKEN_PATH = "/var/run/secrets/octogee-gateway-broker/token";
 export const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
+const AUTH_UNAVAILABLE = "auth-unavailable" as const;
 const BAD_AVATAR_PATH = "bad-avatar-path" as const;
 
 type IdentityToolErrorCode =
   | "no-agent"
   | "not-coach"
-  | "auth-unavailable"
+  | typeof AUTH_UNAVAILABLE
   | typeof BAD_AVATAR_PATH
   | "avatar-too-large"
   | "avatar-unreadable"
@@ -28,6 +29,12 @@ export class IdentityToolError extends Error {
   }
 }
 
+export interface IdentityRequestContext {
+  requesterSenderId?: string;
+  nativeChannelId?: string;
+  accountId?: string;
+}
+
 export interface SetDefaultAgentIdentityInput {
   workspaceSlug: string;
   agentId: string;
@@ -35,9 +42,12 @@ export interface SetDefaultAgentIdentityInput {
   vibe?: string;
   emoji?: string;
   avatarBase64?: string;
+  requestContext?: IdentityRequestContext;
+  senderIsOwner?: boolean;
   turnToken?: string;
   channelId?: string;
   turnId?: string;
+  runId?: string;
 }
 
 export interface SetDefaultAgentIdentityResult {
@@ -64,7 +74,7 @@ export interface IdentityClientOptions {
   fetchImpl?: FetchLike;
   tokenPath?: string;
   tokenProvider?: () => Promise<string | null>;
-  turnTokenProvider?: (lookup: { agentId: string; channelId?: string; turnId?: string }) => Promise<string | null>;
+  turnTokenProvider?: (lookup: { agentId: string; channelId?: string; turnId?: string; runId?: string }) => Promise<string | null>;
 }
 
 export interface IdentityClient {
@@ -110,6 +120,26 @@ async function readProjectedToken(tokenPath: string): Promise<string | null> {
   }
 }
 
+const MM_ID_RE = /^[a-z0-9]{26}$/;
+
+function validMattermostChannelId(value: string | undefined): string | undefined {
+  const trimmed = value?.trim() ?? "";
+  return MM_ID_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function resolveTokenlessIdentityContext(
+  input: SetDefaultAgentIdentityInput,
+): IdentityRequestContext | undefined {
+  if (input.senderIsOwner !== true) {
+    throw new IdentityToolError(
+      AUTH_UNAVAILABLE,
+      "turn capability token unavailable and caller is not a verified owner",
+    );
+  }
+  const sender = input.requestContext?.requesterSenderId?.trim() ?? "";
+  return MM_ID_RE.test(sender) ? input.requestContext : undefined;
+}
+
 async function resolveIdentityTurnToken(
   provider: IdentityClientOptions["turnTokenProvider"],
   input: SetDefaultAgentIdentityInput,
@@ -117,12 +147,29 @@ async function resolveIdentityTurnToken(
   const direct = input.turnToken?.trim();
   if (direct) return direct;
   if (!provider) return null;
-  const fetched = await provider({
-    agentId: input.agentId,
-    channelId: input.channelId,
-    turnId: input.turnId,
-  });
-  return fetched?.trim() || null;
+  const channelId =
+    validMattermostChannelId(input.channelId) ??
+    validMattermostChannelId(input.requestContext?.nativeChannelId);
+  if (channelId && !input.turnId?.trim()) {
+    throw new IdentityToolError(
+      AUTH_UNAVAILABLE,
+      "turn capability lookup requires both channelId and turnId",
+    );
+  }
+  try {
+    const fetched = await provider({
+      agentId: input.agentId,
+      channelId,
+      turnId: input.turnId,
+      runId: input.runId,
+    });
+    return fetched?.trim() || null;
+  } catch (err) {
+    throw new IdentityToolError(
+      AUTH_UNAVAILABLE,
+      `turn capability token lookup failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 }
 
 function sendIdentityPost(
@@ -182,14 +229,30 @@ export function createIdentityClient(opts: IdentityClientOptions = {}): Identity
     const token = await tokenProvider();
     if (!token) {
       throw new IdentityToolError(
-        "auth-unavailable",
+        AUTH_UNAVAILABLE,
         `projected gateway service-account token unavailable at ${tokenPath}`,
       );
     }
 
-    const { turnToken: _turnToken, channelId: _channelId, turnId: _turnId, ...payload } = input;
+    const {
+      turnToken: _turnToken,
+      channelId: _channelId,
+      turnId: _turnId,
+      runId: _runId,
+      senderIsOwner: _senderIsOwner,
+      ...payload
+    } = input;
+    const lane = resolveIdentityLane(input.agentId);
     const resolvedTurnToken = await resolveIdentityTurnToken(opts.turnTokenProvider, input);
-    const endpoint = resolveIdentityLane(input.agentId).project
+    if (!resolvedTurnToken) {
+      const safeContext = resolveTokenlessIdentityContext(input);
+      if (safeContext !== undefined) {
+        payload.requestContext = safeContext;
+      } else {
+        delete payload.requestContext;
+      }
+    }
+    const endpoint = lane.project
       ? "/internal/agent-projects/identity"
       : IDENTITY_PATH;
 

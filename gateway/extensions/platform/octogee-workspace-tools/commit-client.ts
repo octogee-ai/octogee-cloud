@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { WorkspaceToolError } from "./errors.js";
 
 export const DEFAULT_CONTROL_URL = "http://127.0.0.1:3001";
@@ -37,6 +38,7 @@ export interface CommitTurnLookup {
   agentId: string;
   channelId?: string;
   turnId?: string;
+  runId?: string;
 }
 
 export interface CommitClientOptions {
@@ -44,6 +46,8 @@ export interface CommitClientOptions {
   fetchImpl?: FetchLike;
   gatewayToken?: string;
   turnTokenProvider?: (lookup: CommitTurnLookup) => Promise<string | null>;
+  agentProofSecretProvider?: (agentId: string) => Promise<string | null>;
+  now?: () => number;
   timeoutMs?: number;
 }
 
@@ -55,6 +59,8 @@ export interface CommitRequest {
   turnToken?: string;
   channelId?: string;
   turnId?: string;
+  runId?: string;
+  senderIsOwner?: boolean;
 }
 
 export interface CommitClient {
@@ -63,64 +69,193 @@ export interface CommitClient {
 
 const CONTROL_ERROR = "control-error" as const;
 
+export function createWorkspaceCommitProofSignature(
+  secret: string,
+  timestamp: string,
+  path: string,
+  body: string,
+): string {
+  return createHmac("sha256", secret)
+    .update(`octogee-workspace-commit-v1\n${timestamp}\n${path}\n${body}`)
+    .digest("hex");
+}
+
+function extractTrimmedToken(payload: unknown): string | null {
+  const token = (payload as Record<string, unknown> | undefined)?.token;
+  if (typeof token !== "string") return null;
+  const trimmed = token.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function buildTurnTokenBody(lookup: CommitTurnLookup): string | null {
+  const agentId = lookup.agentId?.trim() ?? "";
+  const channelId = lookup.channelId?.trim() ?? "";
+  const turnId = lookup.turnId?.trim() ?? "";
+  if (!agentId || !channelId || !turnId) return null;
+  const runId = lookup.runId?.trim() ?? "";
+  return JSON.stringify({ agentId, channelId, turnId, ...(runId ? { runId } : {}) });
+}
+
+type TurnTokenFetchResult =
+  | { kind: "token"; token: string }
+  | { kind: "fallback" }
+  | { kind: "denied"; message: string };
+
+function classifyTurnLookup(lookup: CommitTurnLookup): "none" | "partial" | "complete" {
+  const hasChannel = Boolean(lookup.channelId?.trim());
+  const hasTurn = Boolean(lookup.turnId?.trim());
+  if (!hasChannel) return "none";
+  if (hasTurn) return "complete";
+  return "partial";
+}
+
 async function defaultFetchTurnToken(
   base: string,
   doFetch: FetchLike,
   lookup: CommitTurnLookup,
   gatewayTokenOverride?: string,
-): Promise<string | null> {
-  const gatewayToken = (gatewayTokenOverride ?? process.env.OPENCLAW_GATEWAY_TOKEN ?? "").trim();
-  const channelId = lookup.channelId?.trim() ?? "";
-  const turnId = lookup.turnId?.trim() ?? "";
-  if (!gatewayToken || !lookup.agentId || !channelId || !turnId) {
-    return null;
+): Promise<TurnTokenFetchResult> {
+  const scope = classifyTurnLookup(lookup);
+  if (scope === "partial") {
+    return { kind: "denied", message: "turn capability lookup requires both channelId and turnId" };
   }
-  const resp = await doFetch(`${base}${TURN_CAPABILITY_TOKEN_PATH}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${gatewayToken}`,
-    },
-    body: JSON.stringify({ agentId: lookup.agentId, channelId, turnId }),
-  });
-  if (!resp.ok) return null;
-  const parsed = (await resp.json().catch(() => undefined)) as Record<string, unknown> | undefined;
-  const tok = typeof parsed?.token === "string" ? parsed.token.trim() : "";
-  return tok.length > 0 ? tok : null;
+  if (scope === "none") return { kind: "fallback" };
+  const body = buildTurnTokenBody(lookup);
+  if (!body) {
+    return { kind: "denied", message: "turn capability lookup requires agentId" };
+  }
+  const gatewayToken = (gatewayTokenOverride ?? process.env.OPENCLAW_GATEWAY_TOKEN ?? "").trim();
+  if (!gatewayToken) {
+    return { kind: "denied", message: "turn capability token request missing gateway token" };
+  }
+  let resp: Awaited<ReturnType<FetchLike>>;
+  try {
+    resp = await doFetch(`${base}${TURN_CAPABILITY_TOKEN_PATH}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${gatewayToken}`,
+      },
+      body,
+    });
+  } catch (error) {
+    return {
+      kind: "denied",
+      message: `could not obtain turn capability token: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  if (resp.status === 404 || resp.status === 503) {
+    return { kind: "fallback" };
+  }
+  if (!resp.ok) {
+    return { kind: "denied", message: `turn capability token denied (${resp.status})` };
+  }
+  const token = extractTrimmedToken(await resp.json().catch(() => undefined));
+  if (!token) {
+    return { kind: "denied", message: "turn capability token response was empty" };
+  }
+  return { kind: "token", token };
 }
 
-async function resolveTurnTokenHeader(
-  base: string,
-  doFetch: FetchLike,
+async function legacyAgentProofHeaders(
   agentId: string,
-  request: CommitRequest,
+  serializedBody: string,
   opts: CommitClientOptions,
-): Promise<Record<string, string>> {
+): Promise<Record<string, string> | null> {
+  if (!opts.agentProofSecretProvider) return null;
+  let secret: string | null;
+  try {
+    secret = (await opts.agentProofSecretProvider(agentId)) ?? null;
+  } catch (error) {
+    throw new WorkspaceToolError(
+      CONTROL_ERROR,
+      `could not read agent identity proof: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!secret) return null;
+  const timestamp = Math.trunc((opts.now ?? Date.now)()).toString();
+  return {
+    "x-octogee-agent-proof-timestamp": timestamp,
+    "x-octogee-agent-proof-signature": createWorkspaceCommitProofSignature(
+      secret,
+      timestamp,
+      COMMIT_PATH,
+      serializedBody,
+    ),
+  };
+}
+
+interface AuthResolveContext {
+  base: string;
+  doFetch: FetchLike;
+  agentId: string;
+  serializedBody: string;
+  request: CommitRequest;
+  opts: CommitClientOptions;
+}
+
+function assertLegacyFallbackAllowed(senderIsOwner: boolean | undefined): void {
+  if (senderIsOwner !== true) {
+    throw new WorkspaceToolError(
+      CONTROL_ERROR,
+      "turn capability token is unavailable and caller is not a verified owner",
+    );
+  }
+}
+
+async function resolveTurnOrLegacyHeaders(ctx: AuthResolveContext): Promise<Record<string, string>> {
+  const { base, doFetch, agentId, serializedBody, request, opts } = ctx;
   const direct = request.turnToken?.trim();
   if (direct) {
     return { [TURN_TOKEN_HEADER]: direct };
   }
-  const provider =
-    opts.turnTokenProvider ??
-    ((lookup: CommitTurnLookup) => defaultFetchTurnToken(base, doFetch, lookup, opts.gatewayToken));
-  let token: string | null;
-  try {
-    token = await provider({
-      agentId,
-      channelId: request.channelId,
-      turnId: request.turnId,
-    });
-  } catch (error) {
+  const lookup: CommitTurnLookup = {
+    agentId,
+    channelId: request.channelId,
+    turnId: request.turnId,
+    runId: request.runId,
+  };
+  const scope = classifyTurnLookup(lookup);
+  if (scope === "partial") {
     throw new WorkspaceToolError(
       CONTROL_ERROR,
-      `could not obtain turn capability token: ${error instanceof Error ? error.message : String(error)}`,
+      "turn capability lookup requires both channelId and turnId",
     );
   }
-  const trimmed = token?.trim() ?? "";
-  if (!trimmed) {
-    throw new WorkspaceToolError(CONTROL_ERROR, "turn capability token is unavailable");
+
+  if (opts.turnTokenProvider) {
+    let token: string | null = null;
+    try {
+      token = await opts.turnTokenProvider(lookup);
+    } catch (error) {
+      throw new WorkspaceToolError(
+        CONTROL_ERROR,
+        `could not obtain turn capability token: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const trimmed = token?.trim() ?? "";
+    if (trimmed) {
+      return { [TURN_TOKEN_HEADER]: trimmed };
+    }
+    if (scope === "complete") {
+      throw new WorkspaceToolError(CONTROL_ERROR, "turn capability token is unavailable");
+    }
+  } else {
+    const fetched = await defaultFetchTurnToken(base, doFetch, lookup, opts.gatewayToken);
+    if (fetched.kind === "token") {
+      return { [TURN_TOKEN_HEADER]: fetched.token };
+    }
+    if (fetched.kind === "denied") {
+      throw new WorkspaceToolError(CONTROL_ERROR, fetched.message);
+    }
   }
-  return { [TURN_TOKEN_HEADER]: trimmed };
+
+  assertLegacyFallbackAllowed(request.senderIsOwner);
+  const legacyHeaders = await legacyAgentProofHeaders(agentId, serializedBody, opts);
+  if (legacyHeaders) {
+    return legacyHeaders;
+  }
+  throw new WorkspaceToolError(CONTROL_ERROR, "turn capability token is unavailable");
 }
 
 export function createCommitClient(opts: CommitClientOptions = {}): CommitClient {
@@ -129,7 +264,14 @@ export function createCommitClient(opts: CommitClientOptions = {}): CommitClient
 
   async function commit(agentId: string, slug: string, request: CommitRequest = {}): Promise<CommitResult> {
     const serializedBody = JSON.stringify(commitBody(agentId, slug, request));
-    const turnHeaders = await resolveTurnTokenHeader(base, doFetch, agentId, request, opts);
+    const authHeaders = await resolveTurnOrLegacyHeaders({
+      base,
+      doFetch,
+      agentId,
+      serializedBody,
+      request,
+      opts,
+    });
 
     let resp: Awaited<ReturnType<FetchLike>>;
     try {
@@ -137,7 +279,7 @@ export function createCommitClient(opts: CommitClientOptions = {}): CommitClient
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          ...turnHeaders,
+          ...authHeaders,
         },
         body: serializedBody,
         signal: AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_COMMIT_TIMEOUT_MS),

@@ -9,6 +9,7 @@ export interface TurnTokenLookup {
   agentId?: string;
   channelId?: string;
   turnId?: string;
+  runId?: string;
 }
 
 export interface TurnTokenClientOptions {
@@ -32,12 +33,15 @@ function parseTokenPayload(payload: unknown): string | null {
   return token || null;
 }
 
-function resolveLookupParams(lookup: TurnTokenLookup): { agentId: string; channelId: string; turnId: string } | null {
+function resolveLookupParams(
+  lookup: TurnTokenLookup,
+): { agentId: string; channelId: string; turnId: string; runId?: string } | null {
   const agentId = nonEmptyTrimmed(lookup.agentId);
   const channelId = nonEmptyTrimmed(lookup.channelId);
   const turnId = nonEmptyTrimmed(lookup.turnId);
   if (!agentId || !channelId || !turnId) return null;
-  return { agentId, channelId, turnId };
+  const runId = nonEmptyTrimmed(lookup.runId);
+  return { agentId, channelId, turnId, ...(runId ? { runId } : {}) };
 }
 
 export function defaultEdgeUrl(env: NodeJS.ProcessEnv = process.env): string {
@@ -62,18 +66,22 @@ export async function fetchTurnCapabilityToken(
 
   const base = stripTrailingSlashes(opts.edgeUrl || defaultEdgeUrl());
   const doFetch: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
-  try {
-    const resp = await doFetch(`${base}${TURN_CAPABILITY_TOKEN_PATH}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${gatewayToken}`,
-      },
-      body: JSON.stringify(params),
-    });
-    if (!resp.ok) return null;
-    return parseTokenPayload(await resp.json().catch(() => undefined));
-  } catch {
-    return null;
+  const resp = await doFetch(`${base}${TURN_CAPABILITY_TOKEN_PATH}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${gatewayToken}`,
+    },
+    body: JSON.stringify(params),
+  });
+  if (resp.status === 404 || resp.status === 503) return null;
+  const payload = await resp.json().catch(() => undefined);
+  if (!resp.ok) {
+    throw new Error(`turn capability token denied (${resp.status})`);
   }
+  const token = parseTokenPayload(payload);
+  if (!token) {
+    throw new Error("turn capability token response was empty");
+  }
+  return token;
 }

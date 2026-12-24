@@ -56,4 +56,25 @@ describe("workspace_commit", () => {
     await tools[0]!({ agentId: "octogee-acme-coach" }).execute("call-2", { delete_paths: "drafts" });
     expect(commit).toHaveBeenLastCalledWith("octogee-acme-coach", "acme", expect.objectContaining({ deletePaths: "drafts" }));
   });
+
+  it("omits channelId and turnId for local owner sessions that have runId without nativeChannelId", async () => {
+    commit.mockClear().mockResolvedValueOnce({ committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 });
+    const { default: plugin } = await import("../index.js");
+    const tools: Array<(ctx: unknown) => { execute(id: string, params: Record<string, unknown>): Promise<unknown> }> = [];
+    plugin.register({ pluginConfig: {}, registerTool: (factory: (typeof tools)[number]) => tools.push(factory) } as never);
+
+    await tools[0]!({
+      agentId: "octogee-acme-coach",
+      runId: "local-control-ui-run",
+      senderIsOwner: true,
+    }).execute("call-3", { message: "control ui commit" });
+
+    expect(commit).toHaveBeenCalledWith("octogee-acme-coach", "acme", {
+      message: "control ui commit",
+      project: undefined,
+      completeOnboarding: false,
+      deletePaths: undefined,
+      senderIsOwner: true,
+    });
+  });
 });

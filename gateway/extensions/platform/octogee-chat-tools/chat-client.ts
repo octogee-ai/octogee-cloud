@@ -58,6 +58,12 @@ export class ChatToolError extends Error {
   }
 }
 
+export interface ChatRequestContext {
+  requesterSenderId?: string;
+  nativeChannelId?: string;
+  accountId?: string;
+}
+
 export interface ChatSearchInput {
   agentId: unknown;
   siteUrl: string;
@@ -65,8 +71,11 @@ export interface ChatSearchInput {
   scope?: string;
   limit?: number;
   currentChannelId?: string;
+  requestContext?: ChatRequestContext;
+  senderIsOwner?: boolean;
   turnToken?: string;
   turnId?: string;
+  runId?: string;
 }
 
 export interface ChatHistoryInput {
@@ -78,8 +87,11 @@ export interface ChatHistoryInput {
   limit?: number;
   fromUsername?: string;
   currentChannelId?: string;
+  requestContext?: ChatRequestContext;
+  senderIsOwner?: boolean;
   turnToken?: string;
   turnId?: string;
+  runId?: string;
 }
 
 export interface ChatClient {
@@ -92,7 +104,7 @@ export interface ChatClientOptions {
   fetchImpl?: FetchLike;
   tokenPath?: string;
   tokenProvider?: () => Promise<string | null>;
-  turnTokenProvider?: (lookup: { agentId: string; channelId?: string; turnId?: string }) => Promise<string | null>;
+  turnTokenProvider?: (lookup: { agentId: string; channelId?: string; turnId?: string; runId?: string }) => Promise<string | null>;
 }
 
 async function readProjectedToken(tokenPath: string): Promise<string | null> {
@@ -127,16 +139,59 @@ function requireWorkspaceCoachIdentity(agentId: unknown): { agentId: string; slu
   return { agentId, slug: identity.slug };
 }
 
+const MM_ID_RE = /^[a-z0-9]{26}$/;
+
+function validMattermostChannelId(value: string | undefined): string | undefined {
+  const trimmed = value?.trim() ?? "";
+  return MM_ID_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function hasSafeFallbackSender(requestContext: ChatRequestContext | undefined): boolean {
+  const sender = requestContext?.requesterSenderId?.trim() ?? "";
+  return MM_ID_RE.test(sender);
+}
+
+function resolveTokenlessRequestContext(
+  requestContext: ChatRequestContext | undefined,
+  senderIsOwner: boolean | undefined,
+): ChatRequestContext | undefined {
+  if (senderIsOwner !== true) {
+    throw new ChatToolError(
+      "auth-unavailable",
+      "turn capability token unavailable and caller is not a verified owner",
+    );
+  }
+  return hasSafeFallbackSender(requestContext) ? requestContext : undefined;
+}
+
 async function resolveOptionalTurnToken(
   provider: ChatClientOptions["turnTokenProvider"],
   agentId: string,
-  lookup: { turnToken?: string; channelId?: string; turnId?: string },
+  lookup: { turnToken?: string; channelId?: string; turnId?: string; runId?: string },
 ): Promise<string | null> {
   const direct = lookup.turnToken?.trim();
   if (direct) return direct;
   if (!provider) return null;
-  const fetched = await provider({ agentId, channelId: lookup.channelId, turnId: lookup.turnId });
-  return fetched?.trim() || null;
+  if (lookup.channelId && !lookup.turnId?.trim()) {
+    throw new ChatToolError(
+      "auth-unavailable",
+      "turn capability lookup requires both channelId and turnId",
+    );
+  }
+  try {
+    const fetched = await provider({
+      agentId,
+      channelId: lookup.channelId,
+      turnId: lookup.turnId,
+      runId: lookup.runId,
+    });
+    return fetched?.trim() || null;
+  } catch (err) {
+    throw new ChatToolError(
+      "auth-unavailable",
+      `turn capability token lookup failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 }
 
 function sendBrokerPost(
@@ -195,7 +250,14 @@ export function createChatClient(opts: ChatClientOptions = {}): ChatClient {
     path: string,
     rawAgentId: unknown,
     fields: Record<string, unknown>,
-    turnLookup: { turnToken?: string; channelId?: string; turnId?: string },
+    turnLookup: {
+      turnToken?: string;
+      channelId?: string;
+      turnId?: string;
+      runId?: string;
+      requestContext?: ChatRequestContext;
+      senderIsOwner?: boolean;
+    },
   ): Promise<Record<string, unknown>> {
     const { agentId, slug } = requireWorkspaceCoachIdentity(rawAgentId);
     const token = await tokenProvider();
@@ -206,7 +268,19 @@ export function createChatClient(opts: ChatClientOptions = {}): ChatClient {
       );
     }
     const turnToken = await resolveOptionalTurnToken(opts.turnTokenProvider, agentId, turnLookup);
-    const body = JSON.stringify({ workspaceSlug: slug, agentId, ...fields });
+    const outgoingFields = { ...fields };
+    if (!turnToken) {
+      const safeContext = resolveTokenlessRequestContext(
+        turnLookup.requestContext,
+        turnLookup.senderIsOwner,
+      );
+      if (safeContext !== undefined) {
+        outgoingFields.requestContext = safeContext;
+      } else {
+        delete outgoingFields.requestContext;
+      }
+    }
+    const body = JSON.stringify({ workspaceSlug: slug, agentId, ...outgoingFields });
 
     let resp: Awaited<ReturnType<FetchLike>>;
     try {
@@ -233,8 +307,20 @@ export function createChatClient(opts: ChatClientOptions = {}): ChatClient {
           ...(input.currentChannelId !== undefined
             ? { currentChannelId: input.currentChannelId }
             : {}),
+          ...(input.requestContext !== undefined
+            ? { requestContext: input.requestContext }
+            : {}),
         },
-        { turnToken: input.turnToken, channelId: input.currentChannelId, turnId: input.turnId },
+        {
+          turnToken: input.turnToken,
+          channelId:
+            validMattermostChannelId(input.currentChannelId) ??
+            validMattermostChannelId(input.requestContext?.nativeChannelId),
+          turnId: input.turnId,
+          runId: input.runId,
+          requestContext: input.requestContext,
+          senderIsOwner: input.senderIsOwner,
+        },
       ),
     history: (input) =>
       post(
@@ -250,8 +336,20 @@ export function createChatClient(opts: ChatClientOptions = {}): ChatClient {
           ...(input.currentChannelId !== undefined
             ? { currentChannelId: input.currentChannelId }
             : {}),
+          ...(input.requestContext !== undefined
+            ? { requestContext: input.requestContext }
+            : {}),
         },
-        { turnToken: input.turnToken, channelId: input.currentChannelId, turnId: input.turnId },
+        {
+          turnToken: input.turnToken,
+          channelId:
+            validMattermostChannelId(input.currentChannelId) ??
+            validMattermostChannelId(input.requestContext?.nativeChannelId),
+          turnId: input.turnId,
+          runId: input.runId,
+          requestContext: input.requestContext,
+          senderIsOwner: input.senderIsOwner,
+        },
       ),
   };
 }

@@ -21,6 +21,7 @@ import { Type } from "typebox";
 import { resolveLane, type WorkspaceToolContext } from "./slug.js";
 import { WorkspaceToolError } from "./errors.js";
 import { createCommitClient, DEFAULT_CONTROL_URL } from "./commit-client.js";
+import { readMattermostAgentProofSecret } from "./mattermost-agent-proof.js";
 
 interface PluginConfig {
   controlUrl?: string;
@@ -32,6 +33,7 @@ interface ToolCtx extends WorkspaceToolContext {
   nativeChannelId?: unknown;
   turnId?: unknown;
   runId?: unknown;
+  senderIsOwner?: unknown;
 }
 
 interface PluginRegisterApi {
@@ -55,14 +57,23 @@ function optionalTrimmed(value: unknown): string | undefined {
   return trimmed || undefined;
 }
 
-function turnAuthFields(ctx: ToolCtx): { turnToken?: string; channelId?: string; turnId?: string } {
+function turnAuthFields(ctx: ToolCtx): {
+  turnToken?: string;
+  channelId?: string;
+  turnId?: string;
+  runId?: string;
+  senderIsOwner?: boolean;
+} {
   const turnToken = optionalTrimmed(ctx.turnToken);
   const channelId = optionalTrimmed(ctx.nativeChannelId);
-  const turnId = optionalTrimmed(ctx.turnId) ?? optionalTrimmed(ctx.runId);
+  const runId = optionalTrimmed(ctx.runId);
+  const turnId = channelId ? (optionalTrimmed(ctx.turnId) ?? runId) : undefined;
   return {
     ...(turnToken ? { turnToken } : {}),
     ...(channelId ? { channelId } : {}),
     ...(turnId ? { turnId } : {}),
+    ...(channelId && runId ? { runId } : {}),
+    ...(typeof ctx.senderIsOwner === "boolean" ? { senderIsOwner: ctx.senderIsOwner } : {}),
   };
 }
 
@@ -88,7 +99,14 @@ export default definePluginEntry({
   register(api: PluginRegisterApi) {
     const config = (api.pluginConfig ?? {}) as PluginConfig;
     const controlUrl = config.controlUrl || DEFAULT_CONTROL_URL;
-    const client = createCommitClient({ controlUrl });
+    const client = createCommitClient({
+      controlUrl,
+      agentProofSecretProvider: async (agentId) => {
+        const lane = resolveLane({ agentId });
+        const accountId = lane.project ? `${lane.slug}-proj-${lane.project}` : `${lane.slug}-coach`;
+        return readMattermostAgentProofSecret(accountId);
+      },
+    });
 
     api.registerTool(
       (ctx: ToolCtx) => ({

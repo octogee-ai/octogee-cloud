@@ -1,10 +1,15 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it, expect, vi } from "vitest";
 import {
   createCommitClient,
+  createWorkspaceCommitProofSignature,
   COMMIT_PATH,
   TURN_CAPABILITY_TOKEN_PATH,
   TURN_TOKEN_HEADER,
 } from "../commit-client.js";
+import { readMattermostAgentProofSecret } from "../mattermost-agent-proof.js";
 
 interface FakeCall { url: string; method: string; headers: Record<string, string>; body: unknown }
 
@@ -241,6 +246,252 @@ describe("commit-client.commit", () => {
     });
     await expect(client.commit(AGENT_ID, "acme")).rejects.toMatchObject({ code: "control-error" });
     expect(calls).toEqual([]);
+  });
+
+  it("falls back to legacy HMAC proof headers when channelId is absent (Control UI / local owner session)", async () => {
+    const { impl, calls } = fakeFetch({
+      ok: true,
+      status: 200,
+      payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 },
+    });
+    const fixedNow = 1_700_000_000_000;
+    const secret = "legacy-agent-proof-secret";
+    const client = createCommitClient({
+      controlUrl: CONTROL,
+      fetchImpl: impl,
+      gatewayToken: "gw-loopback-token",
+      agentProofSecretProvider: async () => secret,
+      now: () => fixedNow,
+    });
+
+    const result = await client.commit(AGENT_ID, "acme", {
+      message: "control-ui save",
+      turnId: "local-run-id",
+      senderIsOwner: true,
+    });
+
+    expect(result.pushed).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(`${CONTROL}${COMMIT_PATH}`);
+    expect(calls[0]!.headers[TURN_TOKEN_HEADER]).toBeUndefined();
+    const expectedBody = JSON.stringify({ agentId: AGENT_ID, slug: "acme", message: "control-ui save" });
+    expect(calls[0]!.headers["x-octogee-agent-proof-timestamp"]).toBe(String(fixedNow));
+    expect(calls[0]!.headers["x-octogee-agent-proof-signature"]).toBe(
+      createWorkspaceCommitProofSignature(secret, String(fixedNow), COMMIT_PATH, expectedBody),
+    );
+  });
+
+  it.each([404, 503] as const)(
+    "falls back to legacy HMAC proof headers when edge token minting returns %d during rollout",
+    async (mintStatus) => {
+      const calls: FakeCall[] = [];
+      const fixedNow = 1_700_000_000_123;
+      const secret = "legacy-rollout-secret";
+      const fetchImpl = async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
+        calls.push({ url, method: init?.method ?? "GET", headers: init?.headers ?? {}, body: init?.body ? JSON.parse(init.body) : undefined });
+        if (url.endsWith(TURN_CAPABILITY_TOKEN_PATH)) {
+          return {
+            ok: false,
+            status: mintStatus,
+            json: async () => ({ error: "unavailable" }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 }),
+        };
+      };
+      const client = createCommitClient({
+        controlUrl: CONTROL,
+        fetchImpl,
+        gatewayToken: "gw-loopback-token",
+        agentProofSecretProvider: async () => secret,
+        now: () => fixedNow,
+      });
+
+      const result = await client.commit(AGENT_ID, "acme", {
+        message: "rollout save",
+        channelId: "cccccccccccccccccccccccccc",
+        turnId: "turn-rollout-1",
+        senderIsOwner: true,
+      });
+
+      expect(result.pushed).toBe(true);
+      expect(calls).toHaveLength(2);
+      expect(calls[0]!.url).toBe(`${CONTROL}${TURN_CAPABILITY_TOKEN_PATH}`);
+      expect(calls[1]!.url).toBe(`${CONTROL}${COMMIT_PATH}`);
+      expect(calls[1]!.headers[TURN_TOKEN_HEADER]).toBeUndefined();
+      const expectedBody = JSON.stringify({ agentId: AGENT_ID, slug: "acme", message: "rollout save" });
+      expect(calls[1]!.headers["x-octogee-agent-proof-timestamp"]).toBe(String(fixedNow));
+      expect(calls[1]!.headers["x-octogee-agent-proof-signature"]).toBe(
+        createWorkspaceCommitProofSignature(secret, String(fixedNow), COMMIT_PATH, expectedBody),
+      );
+    },
+  );
+
+  it("fails closed without falling back to legacy HMAC when edge explicitly denies turn token with 403", async () => {
+    const calls: FakeCall[] = [];
+    const fetchImpl = async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
+      calls.push({ url, method: init?.method ?? "GET", headers: init?.headers ?? {}, body: init?.body ? JSON.parse(init.body) : undefined });
+      return {
+        ok: false,
+        status: 403,
+        json: async () => ({ error: "forbidden" }),
+      };
+    };
+    const client = createCommitClient({
+      controlUrl: CONTROL,
+      fetchImpl,
+      gatewayToken: "gw-loopback-token",
+      agentProofSecretProvider: async () => "legacy-rollout-secret",
+    });
+
+    await expect(
+      client.commit(AGENT_ID, "acme", {
+        message: "denied turn",
+        channelId: "cccccccccccccccccccccccccc",
+        turnId: "turn-denied-1",
+      }),
+    ).rejects.toMatchObject({ code: "control-error" });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(`${CONTROL}${TURN_CAPABILITY_TOKEN_PATH}`);
+  });
+
+  it("fails closed without falling back to legacy HMAC when turnTokenProvider throws", async () => {
+    const { impl, calls } = fakeFetch({
+      ok: true,
+      status: 200,
+      payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 },
+    });
+    const client = createCommitClient({
+      controlUrl: CONTROL,
+      fetchImpl: impl,
+      turnTokenProvider: async () => {
+        throw new Error("turn mint denied");
+      },
+      agentProofSecretProvider: async () => "legacy-rollout-secret",
+    });
+
+    await expect(
+      client.commit(AGENT_ID, "acme", {
+        message: "provider error",
+        channelId: "cccccccccccccccccccccccccc",
+        turnId: "turn-err-1",
+      }),
+    ).rejects.toMatchObject({ code: "control-error" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("fails closed when channelId is set and turnId is absent without sending a commit request", async () => {
+    const { impl, calls } = fakeFetch({
+      ok: true,
+      status: 200,
+      payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 },
+    });
+    const client = createCommitClient({
+      controlUrl: CONTROL,
+      fetchImpl: impl,
+      gatewayToken: "gw-loopback-token",
+      agentProofSecretProvider: async () => "legacy-rollout-secret",
+    });
+
+    await expect(
+      client.commit(AGENT_ID, "acme", {
+        message: "partial lookup",
+        channelId: "cccccccccccccccccccccccccc",
+      }),
+    ).rejects.toMatchObject({ code: "control-error" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([false, undefined] as const)(
+    "fails closed on 503 rollout fallback when channelId+turnId are set and senderIsOwner is %s",
+    async (senderIsOwner) => {
+      const calls: FakeCall[] = [];
+      const fetchImpl = async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
+        calls.push({ url, method: init?.method ?? "GET", headers: init?.headers ?? {}, body: init?.body ? JSON.parse(init.body) : undefined });
+        return {
+          ok: false,
+          status: 503,
+          json: async () => ({ error: "unavailable" }),
+        };
+      };
+      const client = createCommitClient({
+        controlUrl: CONTROL,
+        fetchImpl,
+        gatewayToken: "gw-loopback-token",
+        agentProofSecretProvider: async () => "legacy-rollout-secret",
+      });
+
+      await expect(
+        client.commit(AGENT_ID, "acme", {
+          message: "non-owner 503",
+          channelId: "cccccccccccccccccccccccccc",
+          turnId: "turn-rollout-2",
+          senderIsOwner,
+        }),
+      ).rejects.toMatchObject({ code: "control-error" });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.url).toBe(`${CONTROL}${TURN_CAPABILITY_TOKEN_PATH}`);
+    },
+  );
+
+  it("rejects undefined senderIsOwner when turn metadata is absent without falling back to legacy HMAC", async () => {
+    const { impl, calls } = fakeFetch({
+      ok: true,
+      status: 200,
+      payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 },
+    });
+    const client = createCommitClient({
+      controlUrl: CONTROL,
+      fetchImpl: impl,
+      gatewayToken: "gw-loopback-token",
+      agentProofSecretProvider: async () => "legacy-agent-proof-secret",
+    });
+
+    await expect(client.commit(AGENT_ID, "acme", { message: "unverified caller" })).rejects.toMatchObject({
+      code: "control-error",
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("fails closed when agentId is empty even if channelId and turnId are both present", async () => {
+    const { impl, calls } = fakeFetch({
+      ok: true,
+      status: 200,
+      payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 },
+    });
+    const client = createCommitClient({
+      controlUrl: CONTROL,
+      fetchImpl: impl,
+      gatewayToken: "gw-loopback-token",
+      agentProofSecretProvider: async () => "legacy-agent-proof-secret",
+    });
+
+    await expect(
+      client.commit("", "acme", {
+        message: "missing agent",
+        channelId: "cccccccccccccccccccccccccc",
+        turnId: "turn-1",
+        senderIsOwner: true,
+      }),
+    ).rejects.toMatchObject({ code: "control-error" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("redacts malformed Mattermost account secrets JSON so sentinel secrets never leak into errors", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mm-proof-malformed-"));
+    const secretsFile = join(dir, "mattermost-accounts.json");
+    const sentinel = "SUPER_SECRET_SENTINEL_99887766";
+    writeFileSync(secretsFile, `{"acme-coach": ${sentinel}}`);
+    try {
+      const err = await readMattermostAgentProofSecret("acme-coach", secretsFile).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).not.toContain(sentinel);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
