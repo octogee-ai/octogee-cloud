@@ -147,9 +147,18 @@ func (s *Service) Run(ctx context.Context) {
 }
 
 func (s *Service) runQueue(ctx context.Context, grace time.Duration) {
+	s.dispatch(ctx, context.WithoutCancel(ctx), grace)
+}
+
+// RunOwned drains on ordinary shutdown but never outlives ownership.
+func (s *Service) RunOwned(ctx, owner context.Context) {
+	s.dispatch(ctx, owner, 15*time.Second)
+}
+
+func (s *Service) dispatch(ctx, owner context.Context, grace time.Duration) {
 	// Stop admission and sweeps immediately. Start the provider grace
 	// period on the stop signal, even if a claim batch is in flight.
-	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	work, cancel := context.WithCancel(owner)
 	defer cancel()
 	stopTimer := context.AfterFunc(ctx, func() {
 		select {

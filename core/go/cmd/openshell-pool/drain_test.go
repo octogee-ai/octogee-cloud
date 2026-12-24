@@ -44,7 +44,7 @@ func TestShutdownDrainsInFlightHandler(t *testing.T) {
 	server.RegisterOnShutdown(func() { close(draining) })
 	done := make(chan error, 1)
 	go func() {
-		done <- serve(ctx, server, listener, func(work context.Context) { <-work.Done(); close(queueStopped) }, time.Second)
+		done <- serve(ctx, server, listener, func(work context.Context) { <-work.Done(); close(queueStopped) }, time.Second, nil, nil)
 	}()
 	status := make(chan int, 1)
 	client := certs.Client()
@@ -155,7 +155,7 @@ func forcedShutdown(t *testing.T, idle bool, guard func(*http.Server) func()) er
 	}
 	done := make(chan error, 1)
 	go func() {
-		done <- serve(ctx, server, listener, func(work context.Context) { <-work.Done() }, 50*time.Millisecond)
+		done <- serve(ctx, server, listener, func(work context.Context) { <-work.Done() }, 50*time.Millisecond, nil, nil)
 	}()
 	client := certs.Client()
 	client.Timeout = 5 * time.Second

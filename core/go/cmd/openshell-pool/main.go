@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -35,18 +36,33 @@ import (
 	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
 )
 
+const podListen = "${POD_IP}:9443"
+
 type config struct {
-	Environment     string                   `json:"environment"`
-	Listen          string                   `json:"listen"`
-	ClientCA        string                   `json:"clientCA"`
-	ServerCert      string                   `json:"serverCert"`
-	ServerKey       string                   `json:"serverKey"`
-	DatabaseURLFile string                   `json:"databaseURLFile"`
-	Clients         []service.Principal      `json:"clients"`
-	Routes          map[string]worker.Config `json:"routes"`
+	serverRoots, clientRoots []byte
+	AdminPins                map[string]string        `json:"adminPins,omitempty"`
+	ProjectID                string                   `json:"projectId,omitempty"`
+	Environment              string                   `json:"environment"`
+	Listen                   string                   `json:"listen"`
+	ClientCA                 string                   `json:"clientCA"`
+	ServerCA                 string                   `json:"serverCA,omitempty"`
+	ServerCert               string                   `json:"serverCert"`
+	ServerKey                string                   `json:"serverKey"`
+	DatabaseURLFile          string                   `json:"databaseURLFile"`
+	Clients                  []service.Principal      `json:"clients"`
+	Routes                   map[string]worker.Config `json:"routes"`
 }
 
 func (c config) server(roots *x509.CertPool, h http.Handler) (*http.Server, error) {
+	// Only the chart's exact downward-API token permits substitution.
+	// Never fall back to an unspecified interface when the pod IP is missing.
+	if c.Listen == podListen {
+		ip, err := netip.ParseAddr(os.Getenv("POD_IP"))
+		if err != nil || !ip.Is4() || !ip.IsPrivate() {
+			return nil, errors.New("expected a private IPv4 pod address")
+		}
+		c.Listen = netip.AddrPortFrom(ip, 9443).String()
+	}
 	addr, err := netip.ParseAddrPort(c.Listen)
 	if err != nil || addr.Port() == 0 || (!addr.Addr().IsLoopback() && !addr.Addr().IsPrivate()) ||
 		c.Environment != "test" || roots == nil || h == nil {
@@ -55,6 +71,8 @@ func (c config) server(roots *x509.CertPool, h http.Handler) (*http.Server, erro
 	security := &tls.Config{MinVersion: tls.VersionTLS13, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, SessionTicketsDisabled: true}
 	limits := newConnectionLimits(c.Clients)
 	security.GetConfigForClient = limits.observeHandshake
+	// The service resets the HTTP/1 read deadline once JSON decoding
+	// completes (TestHTTP1ReadDeadlineEndsWithBody).
 	return &http.Server{
 		Addr: c.Listen, Handler: limits.handler(h), ConnContext: connectionContext,
 		// Handler.finishBody clears this deadline before dispatch.
@@ -96,6 +114,22 @@ func databaseConfig(dsn string) (*pgxpool.Config, error) {
 	return db, nil
 }
 
+// The proxy reaches a shared instance. Check the resolved database and
+// role before service.New runs any schema initialization.
+func (c config) database(dsn string) (*pgxpool.Config, error) {
+	opts, err := databaseConfig(dsn)
+	if err != nil || c.Listen != podListen {
+		return opts, err
+	}
+	conn := opts.ConnConfig
+	if ok, _ := regexp.MatchString(`^[a-z][a-z0-9-]{0,24}-test$`, c.ProjectID); !ok || conn.Database != "openshell_pool_test" || conn.User != "openshell_pool_app" ||
+		conn.Host != "/cloudsql/"+c.ProjectID+":us-central1:octogee-platform-test" ||
+		conn.Port != 5432 || conn.TLSConfig != nil || len(conn.RuntimeParams) != 0 {
+		return nil, errors.New("expected dedicated TEST database, role and proxy socket")
+	}
+	return opts, nil
+}
+
 func readConfig(path string) (config, error) {
 	var cfg config
 	f, err := os.Open(path)
@@ -107,6 +141,9 @@ func readConfig(path string) (config, error) {
 	d.DisallowUnknownFields()
 	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF || cfg.Environment != "test" || len(cfg.Clients) == 0 || len(cfg.Routes) == 0 {
 		return cfg, errors.New("expected TEST configuration with worker routes")
+	}
+	if cfg.Listen != podListen && (cfg.AdminPins != nil || cfg.ProjectID != "" || cfg.ServerCA != "" || os.Getenv("POD_IP") != "" || os.Getenv("KUBERNETES_SERVICE_HOST") != "") {
+		return cfg, errors.New("pod configuration requires the downward API listener")
 	}
 	if err := service.ValidatePrincipals(cfg.Clients); err != nil {
 		return cfg, err
@@ -120,35 +157,65 @@ func readConfig(path string) (config, error) {
 }
 
 func run(ctx context.Context, path string) error {
-	cfg, err := readConfig(path)
-	if err != nil {
-		return err
-	}
-	roots := x509.NewCertPool()
-	pem, err := os.ReadFile(cfg.ClientCA)
-	if err != nil || !roots.AppendCertsFromPEM(pem) {
-		return errors.New("invalid client CA")
-	}
-	cert, err := tls.LoadX509KeyPair(cfg.ServerCert, cfg.ServerKey)
-	if err != nil {
-		return errors.New("invalid server key pair")
-	}
-	url, err := os.ReadFile(cfg.DatabaseURLFile)
-	if err != nil {
-		return errors.New("cannot read TEST database configuration")
-	}
-	opts, err := databaseConfig(strings.TrimSpace(string(url)))
-	if err != nil {
-		return err
-	}
-
-	// Validate transport before initializing persistent state.
 	// The command is the private container's namespace init. Its exit
 	// tears down all workers, including after an unexpected CLI re-exec.
 	// Local qualification uses the library with disposable fixtures only.
 	if runtime.GOOS != "linux" || os.Getpid() != 1 {
 		return errors.New("run the TEST controller as PID 1 in its own Linux container")
 	}
+	return runController(ctx, path, os.TempDir())
+}
+
+func runController(ctx context.Context, path, tmp string) error {
+	// PID 1 exclusively owns this private tmpfs, including on a restart
+	// with unreadable configuration or an expired serving certificate.
+	cfg, configErr := readConfig(path)
+	if cfg.Listen == podListen || os.Getenv("POD_IP") != "" {
+		volume, err := ownSnapshots(tmp)
+		if err != nil {
+			return err
+		}
+		defer volume.Close()
+		if err := clearSnapshots(tmp); err != nil {
+			return errors.New("cannot clear private credential snapshot")
+		}
+	}
+	if configErr != nil {
+		return configErr
+	}
+	roots := x509.NewCertPool()
+	pem, err := os.ReadFile(cfg.ClientCA)
+	if err != nil || !roots.AppendCertsFromPEM(pem) {
+		return errors.New("invalid client CA")
+	}
+	cert, err := cfg.loadServingTLS(os.Open)
+	if err != nil {
+		return err
+	}
+	if cfg.Listen == podListen {
+		cfg.clientRoots = pem
+		if err := cfg.validatePodTLS(cert, time.Now()); err != nil {
+			return err
+		}
+		snapshots, err := freshSnapshots(tmp)
+		if err != nil {
+			return errors.New("cannot create private credential snapshot")
+		}
+		defer os.RemoveAll(snapshots)
+		if err := cfg.snapshotRoutes(snapshots, time.Now()); err != nil {
+			return err
+		}
+	}
+	url, err := os.ReadFile(cfg.DatabaseURLFile)
+	if err != nil {
+		return errors.New("cannot read TEST database configuration")
+	}
+	opts, err := cfg.database(strings.TrimSpace(string(url)))
+	if err != nil {
+		return err
+	}
+
+	// Validate transport before initializing persistent state.
 	var api http.Handler
 	server, err := cfg.server(roots, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { api.ServeHTTP(w, r) }))
 	if err != nil {
@@ -160,8 +227,29 @@ func run(ctx context.Context, path string) error {
 		return errors.New("cannot bind TEST listener")
 	}
 	defer listener.Close()
-	initCtx, stopInit := context.WithTimeout(ctx, 20*time.Second)
+	var probe net.Listener
+	if cfg.Listen == podListen {
+		probe, err = net.Listen("tcp4", readinessAddr)
+		if err != nil {
+			return errors.New("cannot bind loopback readiness listener")
+		}
+		defer probe.Close()
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	initCtx, stopInit := context.WithDeadline(ctx, deadline)
 	defer stopInit()
+	if cfg.Listen == podListen {
+		var release func()
+		ctx, release, err = ownController(initCtx, ctx, opts)
+		if err != nil {
+			return err
+		}
+		defer release()
+		stopInit()
+		initCtx, stopInit = context.WithDeadline(ctx, deadline)
+		defer stopInit()
+		opts.MaxConns--
+	}
 	db, err := pgxpool.NewWithConfig(initCtx, opts)
 	if err != nil {
 		return errors.New("cannot open TEST database")
@@ -176,7 +264,15 @@ func run(ctx context.Context, path string) error {
 		return err
 	}
 
-	return serve(ctx, server, listener, svc.Run, 15*time.Second)
+	if err := context.Cause(initCtx); err != nil {
+		return err
+	}
+	return serve(ctx, server, listener, func(dispatch context.Context) { svc.RunOwned(dispatch, ownership(ctx)) }, 15*time.Second, probe, func(ctx context.Context) error {
+		if err := cfg.validatePodTLS(cert, time.Now()); err != nil {
+			return err
+		}
+		return db.Ping(ctx)
+	})
 }
 
 // A forced http.Server.Close can return before its handlers unwind. Hold
@@ -194,21 +290,39 @@ func trackHandlers(work context.Context, handlers *sync.RWMutex, next http.Handl
 	})
 }
 
-func serve(ctx context.Context, server *http.Server, listener net.Listener, runQueue func(context.Context), grace time.Duration) error {
-	var err error
+func serve(ctx context.Context, server *http.Server, listener net.Listener, runQueue func(context.Context), grace time.Duration, probe net.Listener, ping func(context.Context) error) (err error) {
+	if ctx.Err() != nil {
+		if errors.Is(context.Cause(ownership(ctx)), errOwnershipLost) {
+			return errOwnershipLost
+		}
+		return nil
+	}
+	defer func() {
+		if errors.Is(context.Cause(ownership(ctx)), errOwnershipLost) {
+			err = errors.Join(err, errOwnershipLost)
+		}
+	}()
 	// The signal requests a drain. Propagating it to BaseContext would
 	// abort in-flight provider calls and database transactions immediately.
-	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	work, cancel := context.WithCancel(ownership(ctx))
 	defer cancel()
 	var handlers sync.RWMutex
 	server.Handler = trackHandlers(work, &handlers, server.Handler)
 	server.BaseContext = func(net.Listener) context.Context { return work }
+	served := make(chan error, 2)
+	var health *http.Server
+	if probe != nil {
+		health = &http.Server{
+			Handler: trackHandlers(work, &handlers, readyHandler(ping)), ReadHeaderTimeout: 2 * time.Second,
+			WriteTimeout: 3 * time.Second, IdleTimeout: 5 * time.Second, BaseContext: server.BaseContext,
+		}
+		go func() { served <- health.Serve(probe) }()
+	}
 	// Stop dispatch immediately, independently of the HTTP drain.
 	dispatch, stopDispatch := context.WithCancel(ctx)
 	defer stopDispatch()
 	stopped := make(chan struct{})
 	go func() { defer close(stopped); runQueue(dispatch) }()
-	served := make(chan error, 1)
 	go func() { served <- server.ServeTLS(listener, "", "") }()
 	select {
 	case <-ctx.Done():
@@ -217,6 +331,9 @@ func serve(ctx context.Context, server *http.Server, listener net.Listener, runQ
 		if err != nil {
 			err = errors.New("TEST listener failed")
 		}
+	}
+	if health != nil {
+		_ = health.Close()
 	}
 	stopDispatch()
 	closeCtx, stop := context.WithTimeout(context.Background(), grace)
@@ -269,8 +386,14 @@ func fatal(err error) {
 
 func main() {
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: openshell-pool <config.json>")
+		fmt.Fprintln(os.Stderr, "usage: openshell-pool <config.json> | ready")
 		os.Exit(2)
+	}
+	if os.Args[1] == "ready" {
+		if checkReady("http://"+readinessAddr+"/ready") != nil {
+			os.Exit(1)
+		}
+		return
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
