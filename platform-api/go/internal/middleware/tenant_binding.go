@@ -137,6 +137,24 @@ var OwnGitKeyReleaseRoutes = map[string]struct{}{
 	"/internal/gitea/release-user-key": {},
 }
 
+// QuiescingSharedGatewayRoutes lists the exact non-self-scoped migration-handoff,
+// flush-source, and rollback routes a quiescing source shared gateway must reach
+// before cutover completes. All other tenant-bound routes require a serving assignment.
+var QuiescingSharedGatewayRoutes = map[string]struct{}{
+	"/internal/gitea/http-token":                {},
+	"/internal/gitea/ensure-org":                {},
+	"/internal/gitea/ensure-project-coach-repo": {},
+	"/internal/gitea/ensure-system-config-repo": {},
+	"/internal/gitea/repo-exists":               {},
+	"/internal/gitea/release-user-key":          {},
+	"/internal/fleet/git-key/release":           {},
+	"/internal/fleet/blob/upload-url":           {},
+	"/internal/fleet/blob/manifest/write-url":   {},
+	"/internal/fleet/blob/manifest/read-url":    {},
+	"/internal/fleet/blob/project/upload-url":   {},
+	"/internal/fleet/prestop-flush":             {},
+}
+
 var CorePlatformOnlyRoutes = map[string]struct{}{
 	"/internal/model-keys/issue":          {},
 	"/internal/model-keys/revoke":         {},
@@ -552,7 +570,15 @@ func requestedSlugs(r *http.Request, body map[string]any) []string {
 	return out
 }
 
-func sharedGatewayAssignmentActive(ctx context.Context, store TenantEnforcementStore, bound BoundTenant, uid string) (bool, error) {
+func allowsQuiescingSharedAssignment(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	_, ok := QuiescingSharedGatewayRoutes[NormalizeTenantPolicyPath(r.URL.Path)]
+	return ok
+}
+
+func sharedGatewayAssignmentAllowed(ctx context.Context, store TenantEnforcementStore, bound BoundTenant, uid string, r *http.Request) (bool, error) {
 	if bound.OwnerUID != "" || store == nil {
 		return true, nil
 	}
@@ -563,19 +589,22 @@ func sharedGatewayAssignmentActive(ctx context.Context, store TenantEnforcementS
 	if assignment == nil {
 		return true, nil
 	}
-	// A quiescing source shared gateway must finish flush-source (git/workspace push,
-	// final checkpoints, and rollback token refresh) before handoff completes; individual
-	// route handlers enforce stricter serving-only guards where required.
-	return assignment.State == "serving" || assignment.State == "quiescing", nil
+	if assignment.State == "serving" {
+		return true, nil
+	}
+	if assignment.State == "quiescing" && allowsQuiescingSharedAssignment(r) {
+		return true, nil
+	}
+	return false, nil
 }
 
-func uidBelongsToGateway(ctx context.Context, store TenantEnforcementStore, uid string, bound BoundTenant) (bool, error) {
+func uidBelongsToGateway(ctx context.Context, store TenantEnforcementStore, uid string, bound BoundTenant, r *http.Request) (bool, error) {
 	u, err := store.GetUser(ctx, uid)
 	if err != nil {
 		return false, err
 	}
 	if u != nil && u.Gateway != nil && u.Gateway.GatewayID == bound.GatewayID {
-		return sharedGatewayAssignmentActive(ctx, store, bound, uid)
+		return sharedGatewayAssignmentAllowed(ctx, store, bound, uid, r)
 	}
 	root, err := store.GetGatewayRoot(ctx, bound.GatewayID)
 	if err != nil {
@@ -629,7 +658,7 @@ func slugAllowedForRequest(ctx context.Context, store TenantEnforcementStore, sl
 	}
 	for _, u := range assigned {
 		if u.Slug != nil && *u.Slug == slug {
-			ok, err := sharedGatewayAssignmentActive(ctx, store, bound, u.UID)
+			ok, err := sharedGatewayAssignmentAllowed(ctx, store, bound, u.UID, r)
 			if err != nil {
 				return false, err
 			}
@@ -817,7 +846,7 @@ func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Han
 			return
 		}
 		for _, uid := range uids {
-			ok, err := uidBelongsToGateway(r.Context(), opts.Store, uid, bound)
+			ok, err := uidBelongsToGateway(r.Context(), opts.Store, uid, bound, r)
 			if err != nil {
 				deny("authorization check failed: " + err.Error())
 				return
