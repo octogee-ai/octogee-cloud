@@ -217,7 +217,8 @@ A changed carry patch takes effect only once an archive built with it is pinned,
 so its pull request builds the archive from its own branch and pins it too:
 `gh workflow run build-openclaw-aot.yml --repo octogee-ai/octogee-cloud --ref <branch> -f source_sha=<sourceSha>`.
 Merge main into that branch first, because an archive built without a patch that
-is on main has to be built again.
+is on main has to be built again. The `scripts` check fails while
+`aotCarryPatches` in `current.json` differs from the patches in `aot/patches`.
 
 Push the exact overlay branch; use `--force-with-lease` only when rewriting a
 previously published branch.
