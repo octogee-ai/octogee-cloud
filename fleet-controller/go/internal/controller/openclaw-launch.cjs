@@ -16,6 +16,11 @@ const isAotWorker = (args, executable) =>
   path.posix.isAbsolute(args[2]) &&
   path.posix.normalize(args[2]) === args[2] &&
   args[2].startsWith(aotRuntimeDist);
+const localCredentials = new Set(["OPENCLAW_AGENT_STORE_DSN", "OPENCLAW_GATEWAY_TOKEN", "NODE_CHANNEL_FD"]);
+const filterRuntimeEnv = env => env.filter(value => {
+  const key = value.split("=", 1)[0];
+  return /^(OPENCLAW_|NODE_|BUN_|GIGACAGE_|LD_|PATH$|HOME$)/.test(key) && !localCredentials.has(key);
+}).sort();
 const candidates = [];
 const aotWorkers = [];
 for (const pid of fs.readdirSync("/proc").filter(value => /^[1-9]\d*$/.test(value))) {
@@ -25,7 +30,8 @@ for (const pid of fs.readdirSync("/proc").filter(value => /^[1-9]\d*$/.test(valu
     if (!args.includes(launcher) && !args.includes(aotExecutable) && !(args[0] === "openclaw" && args[1] === "gateway")) continue;
     const executable = fs.readlinkSync(proc + "/exe");
     if (isAotWorker(args, executable)) {
-      aotWorkers.push(pid);
+      const workerEnv = fs.readFileSync(proc + "/environ", "utf8").split("\0").filter(Boolean);
+      aotWorkers.push({ script: args[2], runtimeEnv: filterRuntimeEnv(workerEnv) });
       continue;
     }
     const isNode = executable === nodeExecutable && JSON.stringify(args.slice(1)) === JSON.stringify(expectedArgs);
@@ -40,9 +46,6 @@ for (const pid of fs.readdirSync("/proc").filter(value => /^[1-9]\d*$/.test(valu
 if (candidates.length !== 1) process.exit(4);
 const { env, executable, isAot } = candidates[0];
 if (!isAot && aotWorkers.length > 0) process.exit(5);
-const localCredentials = new Set(["OPENCLAW_AGENT_STORE_DSN", "OPENCLAW_GATEWAY_TOKEN"]);
-const runtimeEnv = env.filter(value => {
-  const key = value.split("=", 1)[0];
-  return /^(OPENCLAW_|NODE_|BUN_|GIGACAGE_|LD_|PATH$|HOME$)/.test(key) && !localCredentials.has(key);
-}).sort();
-process.stdout.write(createHash("sha256").update(JSON.stringify({ executable, args: expectedArgs, runtimeEnv })).digest("hex"));
+const runtimeEnv = filterRuntimeEnv(env);
+const workers = aotWorkers.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+process.stdout.write(createHash("sha256").update(JSON.stringify({ executable, args: expectedArgs, runtimeEnv, workers })).digest("hex"));

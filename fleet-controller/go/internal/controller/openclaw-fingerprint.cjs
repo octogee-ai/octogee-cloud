@@ -61,7 +61,15 @@ function openClawProcess() {
   }
   assert.equal(candidates.length, 1);
   if (candidates[0].executable !== aotExecutable) assert.equal(aotWorkers.length, 0);
-  return candidates[0];
+  return { ...candidates[0], workers: aotWorkers.sort() };
+}
+
+function allExecutableMappings({ proc, executable, workers }) {
+  const files = new Set(executableMappings(proc, executable));
+  for (const workerProc of workers) {
+    for (const file of executableMappings(workerProc, aotExecutable)) files.add(file);
+  }
+  return [...files].sort();
 }
 
 function executableMappings(proc, expectedExe) {
@@ -84,9 +92,11 @@ function executableMappings(proc, expectedExe) {
   return [...files].sort();
 }
 
-function fingerprint(proc, executable, mappings) {
+function fingerprint(processInfo, mappings) {
+  const { executable } = processInfo;
   const digest = createHash("sha256");
   const chunk = Buffer.allocUnsafe(256 * 1024);
+  const visited = new Set();
   let files = 0;
   let bytes = 0;
   const append = value => digest.update(JSON.stringify(value) + "\0");
@@ -125,7 +135,8 @@ function fingerprint(proc, executable, mappings) {
       return;
     }
     assert.ok(allowedImageFile(real));
-    if (coveredByRoots(real) || mappings.includes(real)) return;
+    if (coveredByRoots(real) || visited.has(real)) return;
+    visited.add(real);
     const stat = fs.lstatSync(real);
     assert.ok(stat.isFile());
     append([real, stat.mode, stat.uid, stat.gid]);
@@ -133,6 +144,8 @@ function fingerprint(proc, executable, mappings) {
   }
 
   function visit(name, optional = false) {
+    if (visited.has(name)) return;
+    visited.add(name);
     let stat;
     try { stat = fs.lstatSync(name); }
     catch (error) {
@@ -166,17 +179,17 @@ function fingerprint(proc, executable, mappings) {
   for (const mapped of mappings) {
     if (!coveredByRoots(mapped)) visit(mapped);
   }
-  assert.deepEqual(openClawProcess(), { proc, executable });
-  assert.deepEqual(executableMappings(proc, executable), mappings);
+  assert.deepEqual(openClawProcess(), processInfo);
+  assert.deepEqual(allExecutableMappings(processInfo), mappings);
   return digest.digest("hex");
 }
 
 try {
   assert.equal(process.env.POD_UID, process.argv[1]);
   assert.equal(process.env.GATEWAY_CLASS, "shared");
-  const { proc, executable } = openClawProcess();
-  const mappings = executableMappings(proc, executable);
-  process.stdout.write(fingerprint(proc, executable, mappings));
+  const processInfo = openClawProcess();
+  const mappings = allExecutableMappings(processInfo);
+  process.stdout.write(fingerprint(processInfo, mappings));
 } catch {
   process.exitCode = 2;
 }
