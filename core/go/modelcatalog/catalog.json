@@ -282,6 +282,7 @@
   {"ref":"platform-openrouter/subquadratic/subq-savant-1.5","provider":"openrouter","id":"subquadratic/subq-savant-1.5","label":"SubQ Savant 1.5","billing":"platform","contextTokens":4194304,"reasoningEfforts":["high","xhigh"]},
   {"ref":"platform-openrouter/tencent/hy4","provider":"openrouter","id":"tencent/hy4","label":"Hy4","billing":"platform","contextTokens":1048576,"reasoningEfforts":["high"]},
   {"ref":"platform-openrouter/tencent/hy4-flash","provider":"openrouter","id":"tencent/hy4-flash","label":"Hy4 flash","billing":"platform","contextTokens":1048576,"reasoningEfforts":[]},
+  {"ref":"platform-openrouter/tencent/hy4.1-flash","provider":"openrouter","id":"tencent/hy4.1-flash","label":"Hy4.1 flash","billing":"platform","contextTokens":1048576,"reasoningEfforts":["high"]},
   {"ref":"platform-openrouter/thinkingmachines/inkling","provider":"openrouter","id":"thinkingmachines/inkling","label":"Inkling","billing":"platform","contextTokens":1048576,"reasoningEfforts":["high"]},
   {"ref":"platform-openrouter/thinkingmachines/inkling-2-mini","provider":"openrouter","id":"thinkingmachines/inkling-2-mini","label":"Inkling 2 Mini","billing":"platform","contextTokens":1048576,"reasoningEfforts":["high"]},
   {"ref":"platform-openrouter/thinkingmachines/inkling-2-mini:tee","provider":"openrouter","id":"thinkingmachines/inkling-2-mini:tee","label":"Inkling 2 Mini (TEE)","billing":"platform","contextTokens":1048576,"reasoningEfforts":["high"]},
