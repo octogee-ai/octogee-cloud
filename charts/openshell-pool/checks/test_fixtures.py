@@ -301,10 +301,10 @@ esac
                     while not (root / "ready").exists() and time.monotonic() < end:
                         time.sleep(0.01)
                     (work / "creating-network").touch()
-                    delayed = threading.Timer(8.2, (root / "ours").touch)
-                    delayed.start()
                     api["shutdown"]([job])
                     self.assertEqual(job.returncode, -9)
+                    delayed = threading.Timer(3.2, (root / "ours").touch)
+                    delayed.start()
                     api["recover"](work, "ours")
                     delayed.join()
                 self.assertTrue((root / "removed").exists())
@@ -453,6 +453,62 @@ exit 1
                     shutdown([job])
                     self.assertEqual(job.returncode, 143)
                     self.assertTrue((root / "cleaned").exists())
+                finally:
+                    if job.poll() is None:
+                        os.killpg(job.pid, 9)
+
+    def test_slow_docker_cleanup_completes_before_pg_ctl(self):
+        library = Path(__file__).with_name("fixture-lib.sh").resolve()
+        shutdown = runpy.run_path(str(library.with_name("fixtures.py")))["shutdown"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, body in {
+                "docker": """
+kind=$1 op=$2
+if [ "$op" = ls ]; then
+  f="$PWD/seen-$kind"
+  now=$(python3 -c 'import time; print(time.monotonic())')
+  if [ ! -e "$f" ]; then echo "$now" > "$f"; fi
+  started=$(cat "$f")
+  if python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) - float(sys.argv[2]) < 2.8 else 1)" "$now" "$started"; then
+    printf '%064d\\n' 1
+  fi
+fi
+""",
+                "pg_ctl": 'case "$*" in *stop*) touch "$PWD/stopped";; *status*) exit 3;; esac',
+            }.items():
+                tool = root / name
+                tool.write_text("#!/bin/sh\nset -eu\n" + body)
+                tool.chmod(0o700)
+            script = """
+set -eu
+source "$1"
+owner=fixture
+container_id=$(printf '%064d' 1)
+network_id=$(printf '%064d' 2)
+work=$PWD/work
+mkdir -p "$work/db"
+touch "$work/db/postmaster.pid"
+trap cleanup EXIT
+trap 'exit 143' TERM
+touch "$PWD/ready"
+sleep 30
+"""
+            with subprocess.Popen(["bash", "-c", script, "_", library], cwd=root,
+                                  env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]),
+                                  start_new_session=True) as job:
+                try:
+                    end = time.monotonic() + 3
+                    while not (root / "ready").exists() and time.monotonic() < end:
+                        time.sleep(0.01)
+                    self.assertTrue((root / "ready").exists())
+                    started = time.monotonic()
+                    shutdown([job])
+                    elapsed = time.monotonic() - started
+                    self.assertGreater(elapsed, 5.0)
+                    self.assertEqual(job.returncode, 143)
+                    self.assertTrue((root / "stopped").exists())
+                    self.assertFalse((root / "work").exists())
                 finally:
                     if job.poll() is None:
                         os.killpg(job.pid, 9)

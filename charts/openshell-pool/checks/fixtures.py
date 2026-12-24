@@ -32,8 +32,9 @@ def shutdown(jobs):
 
     for job in jobs:
         send(job, signal.SIGTERM)
-    # Allow the shell's three-second fast stop and one-second fallback.
-    deadline = time.monotonic() + 5
+    # Allow both five-second Docker removal loops (with per-call timeouts)
+    # and the four-second fast/immediate database stop sequence in fixture-lib.sh.
+    deadline = time.monotonic() + 22
     while time.monotonic() < deadline and not all(exited(job) for job in jobs):
         time.sleep(0.02)
     for job in jobs:

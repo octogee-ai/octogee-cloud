@@ -31,7 +31,7 @@ mock_provider "google" {
   }
   override_data {
     target = data.google_compute_instance.stopping[0]
-    values = { instance_id = "456789012346", boot_disk = [{ source = "/disks/openshell-test-beta-boot" }], metadata = { octogee-route = "withdrawn", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-beta-bootstrap-g1/versions/1", octogee-worker-id = "beta", octogee-worker-realm = "test-beta", octogee-boot-image-id = "2234567890123456789" } }
+    values = { instance_id = "456789012346", boot_disk = [{ source = "/disks/openshell-test-beta-boot" }], metadata = { octogee-maintenance = "false", octogee-route = "withdrawn", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-beta-bootstrap-g1/versions/1", octogee-worker-id = "beta", octogee-worker-realm = "test-beta", octogee-boot-image-id = "2234567890123456789" } }
   }
   override_data {
     target = data.google_compute_instance.before_activation[0]
@@ -130,7 +130,7 @@ override_data {
 }
 override_data {
   target = module.worker["beta"].data.google_compute_instance.stopping[0]
-  values = { instance_id = "456789012346", boot_disk = [{ source = "/disks/openshell-test-beta-boot" }], metadata = { octogee-route = "withdrawn", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-beta-bootstrap-g1/versions/1", octogee-worker-id = "beta", octogee-worker-realm = "test-beta", octogee-boot-image-id = "2234567890123456789" } }
+  values = { instance_id = "456789012346", boot_disk = [{ source = "/disks/openshell-test-beta-boot" }], metadata = { octogee-maintenance = "false", octogee-route = "withdrawn", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-beta-bootstrap-g1/versions/1", octogee-worker-id = "beta", octogee-worker-realm = "test-beta", octogee-boot-image-id = "2234567890123456789" } }
 }
 override_resource {
   target = module.worker["alpha"].google_compute_disk.boot[0]
@@ -166,7 +166,7 @@ override_data {
 }
 override_data {
   target = module.worker["beta"].module.allow[0].data.google_compute_instance.handoff
-  values = { tags = [], boot_disk = [{ source = "/disks/openshell-test-beta-boot" }], current_status = "RUNNING", instance_id = "456789012346", metadata = { octogee-offline = "456789012346:654323", octogee-state-disk-id = "654323" }, attached_disk = [{ source = "/disks/openshell-test-beta-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+  values = { tags = [], boot_disk = [{ source = "/disks/openshell-test-beta-boot" }], current_status = "RUNNING", instance_id = "456789012346", metadata = { octogee-maintenance = "false", octogee-offline = "456789012346:654323", octogee-state-disk-id = "654323" }, attached_disk = [{ source = "/disks/openshell-test-beta-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
 }
 override_data {
   target = module.worker["beta"].data.google_compute_instance.started[0]
@@ -382,7 +382,7 @@ run "revoke_allow_despite_own_attachment_failure" {
   }
   override_data {
     target = data.google_compute_instance.stopping[0]
-    values = { instance_id = "456789012345", boot_disk = [{ source = "/disks/openshell-test-alpha-boot" }], attached_disk = [], metadata = { octogee-route = "withdrawn", octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-boot-image-id = "1234567890123456789", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" } }
+    values = { instance_id = "456789012345", boot_disk = [{ source = "/disks/openshell-test-alpha-boot" }], attached_disk = [], metadata = { octogee-maintenance = "false", octogee-route = "withdrawn", octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-boot-image-id = "1234567890123456789", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" } }
   }
   assert {
     condition     = length(google_compute_firewall.deny) == 2 && length(module.allow) == 0
@@ -392,7 +392,7 @@ run "revoke_allow_despite_own_attachment_failure" {
 
 override_data {
   target = module.worker["alpha"].data.google_compute_instance.stopping[0]
-  values = { instance_id = "456789012345", boot_disk = [{ source = "/disks/openshell-test-alpha-boot" }], attached_disk = [], metadata = { octogee-route = "withdrawn", octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-boot-image-id = "1234567890123456789", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" } }
+  values = { instance_id = "456789012345", boot_disk = [{ source = "/disks/openshell-test-alpha-boot" }], attached_disk = [], metadata = { octogee-maintenance = "false", octogee-route = "withdrawn", octogee-worker-id = "alpha", octogee-worker-realm = "test-alpha", octogee-boot-image-id = "1234567890123456789", octogee-bootstrap-version = "projects/example-test/secrets/openshell-test-alpha-bootstrap-g7/versions/1" } }
 }
 
 # Revoke alpha's allow rules (even when alpha's own attachment fails) and bootstrap/IAM grants despite peer failure.

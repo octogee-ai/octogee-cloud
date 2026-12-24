@@ -1018,3 +1018,56 @@ run "reject_unsafe_handoff" {
   }
   expect_failures = [data.google_compute_instance.handoff]
 }
+
+run "reject_mismatched_state_disk_name" {
+  module { source = "./worker/allow" }
+  providers = { google = google.allow }
+  command   = plan
+  state_key = "allow_disk_name"
+  variables { state_disk_name = "openshell-test-other-state" }
+  expect_failures = [google_compute_disk_iam_member.identity]
+}
+
+run "reject_missing_maintenance_at_handoff" {
+  module { source = "./worker/allow" }
+  providers = { google = google.allow }
+  command   = apply
+  state_key = "allow_missing_maint"
+  variables { stopping_maintenance = "false" }
+  override_data {
+    target = data.google_compute_instance.handoff
+    values = { tags = [], boot_disk = [{ source = "/disks/openshell-test-alpha-boot" }], current_status = "RUNNING", instance_id = "456789012345", metadata = { octogee-offline = "456789012345:654321", octogee-state-disk-id = "654321" }, attached_disk = [{ source = "/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+  }
+  expect_failures = [data.google_compute_instance.handoff]
+}
+
+run "reject_empty_stopping_maintenance_at_handoff" {
+  module { source = "./worker/allow" }
+  providers = { google = google.allow }
+  command   = apply
+  state_key = "allow_empty_stopping"
+  variables { stopping_maintenance = "" }
+  override_data {
+    target = data.google_compute_instance.handoff
+    values = { tags = [], boot_disk = [{ source = "/disks/openshell-test-alpha-boot" }], current_status = "RUNNING", instance_id = "456789012345", metadata = { octogee-maintenance = "false", octogee-offline = "456789012345:654321", octogee-state-disk-id = "654321" }, attached_disk = [{ source = "/disks/openshell-test-alpha-state", device_name = "openshell-state", mode = "READ_WRITE" }] }
+  }
+  expect_failures = [data.google_compute_instance.handoff]
+}
+
+run "reject_duplicate_deny_rule_ids" {
+  module { source = "./worker/allow" }
+  providers = { google = google.allow }
+  command   = plan
+  state_key = "allow_dup_deny"
+  variables { deny_rule_ids = ["deny-ingress-alpha", "deny-ingress-alpha"] }
+  expect_failures = [google_compute_firewall.allow]
+}
+
+run "reject_empty_deny_rule_ids" {
+  module { source = "./worker/allow" }
+  providers = { google = google.allow }
+  command   = plan
+  state_key = "allow_empty_deny"
+  variables { deny_rule_ids = ["", ""] }
+  expect_failures = [google_compute_firewall.allow]
+}

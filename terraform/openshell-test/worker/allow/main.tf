@@ -70,8 +70,9 @@ data "google_compute_instance" "handoff" {
         self.metadata["octogee-offline"] == "${self.instance_id}:${var.state_disk_id}" &&
         length(self.tags) == 0 &&
         endswith(one(self.boot_disk).source, "/disks/${var.selected_boot}") &&
-        (self.current_status == "TERMINATED" || (try(self.metadata["octogee-maintenance"], "") != "true" &&
-        var.stopping_maintenance != "true")) &&
+        (self.current_status == "TERMINATED" || (self.current_status == "RUNNING" &&
+          try(self.metadata["octogee-maintenance"], "") == "false" &&
+        var.stopping_maintenance == "false")) &&
         one(self.attached_disk).mode == "READ_WRITE" && one(self.attached_disk).device_name == "openshell-state" &&
       endswith(one(self.attached_disk).source, "/disks/openshell-test-${var.worker_id}-state"), false)
       error_message = "Recheck stopped handoff and writable device before restoring access."
@@ -97,8 +98,8 @@ resource "google_compute_firewall" "allow" {
   }
   lifecycle {
     precondition {
-      condition     = length(var.deny_rule_ids) == 2
-      error_message = "Permanent deny rules must exist before enabling traffic."
+      condition     = length(distinct(compact(var.deny_rule_ids))) == 2
+      error_message = "Two distinct permanent deny rules must exist before enabling traffic."
     }
   }
   depends_on = [data.google_compute_disk.boot_handoff, data.google_compute_disk.handoff, data.google_compute_instance.handoff]
@@ -108,9 +109,15 @@ resource "google_compute_disk_iam_member" "identity" {
   depends_on = [data.google_compute_disk.boot_handoff, data.google_compute_disk.handoff, data.google_compute_instance.handoff]
   project    = var.project_id
   zone       = var.zone
-  name       = var.state_disk_name
+  name       = data.google_compute_disk.handoff.name
   role       = var.disk_reader_role
   member     = "serviceAccount:${var.service_account_email}"
+  lifecycle {
+    precondition {
+      condition     = var.state_disk_name == data.google_compute_disk.handoff.name
+      error_message = "Disk IAM binding must target the verified handoff state disk."
+    }
+  }
 }
 
 output "allow_rules" { value = { for k, r in google_compute_firewall.allow : k => { name = r.name, direction = r.direction, priority = r.priority, target_service_accounts = r.target_service_accounts, source_ranges = r.source_ranges, destination_ranges = r.destination_ranges, allow = r.allow } } }
