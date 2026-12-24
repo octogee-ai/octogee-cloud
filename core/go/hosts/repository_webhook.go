@@ -101,29 +101,36 @@ func (g *GiteaGitHost) deleteWebhook(ctx context.Context, path string, id int64)
 	return nil
 }
 
-func (g *GiteaGitHost) receiverWebhooks(ctx context.Context, org, repo string, repositoryID int64, address string) (string, []giteaWebhook, error) {
-	receiver, err := url.Parse(address)
-	if err != nil || receiver.Host == "" || !safeGiteaSegments(org, repo) {
-		return "", nil, errors.New("invalid repository webhook")
-	}
-	base := "/repos/" + url.PathEscape(org) + "/" + url.PathEscape(repo)
-	resp, err := g.send(ctx, http.MethodGet, base, nil, nil)
+// expectRepository refuses when another repository has taken over the name.
+func (g *GiteaGitHost) expectRepository(ctx context.Context, org, repo string, repositoryID int64) error {
+	resp, err := g.send(ctx, http.MethodGet, "/repos/"+url.PathEscape(org)+"/"+url.PathEscape(repo), nil, nil)
 	if err != nil {
-		return "", nil, err
+		return err
 	}
 	if resp.status == http.StatusNotFound {
-		return "", nil, ErrRepoNotFound
+		return ErrRepoNotFound
 	}
 	var repository struct {
 		ID int64 `json:"id"`
 	}
 	if !isStatusOK(resp.status) || json.Unmarshal(resp.raw, &repository) != nil {
-		return "", nil, giteaFail("repository webhook", resp)
+		return giteaFail("repository", resp)
 	}
 	if repositoryID < 1 || repository.ID != repositoryID {
-		return "", nil, ErrRepoChanged
+		return ErrRepoChanged
 	}
-	path := base + "/hooks"
+	return nil
+}
+
+func (g *GiteaGitHost) receiverWebhooks(ctx context.Context, org, repo string, repositoryID int64, address string) (string, []giteaWebhook, error) {
+	receiver, err := url.Parse(address)
+	if err != nil || receiver.Host == "" || !safeGiteaSegments(org, repo) {
+		return "", nil, errors.New("invalid repository webhook")
+	}
+	if err := g.expectRepository(ctx, org, repo, repositoryID); err != nil {
+		return "", nil, err
+	}
+	path := "/repos/" + url.PathEscape(org) + "/" + url.PathEscape(repo) + "/hooks"
 	var found []giteaWebhook
 	for page := 1; page <= giteaWebhookPages; page++ {
 		resp, err := g.send(ctx, http.MethodGet, fmt.Sprintf("%s?limit=%d&page=%d", path, giteaPageSize, page), nil, nil)
