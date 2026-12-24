@@ -417,7 +417,7 @@ trap cleanup EXIT
 
                 child = None
                 try:
-                    while (not ready.exists() or not ready.stat().st_size) and time.monotonic() < end:
+                    while (not ready.exists() or b"\n" not in ready.read_bytes()) and time.monotonic() < end:
                         time.sleep(0.01)
                     child = int(ready.read_text())
                     self.assertTrue(child_running())
@@ -425,6 +425,7 @@ trap cleanup EXIT
                     while not api["exited"](job) and time.monotonic() < end:
                         time.sleep(0.01)
                     self.assertTrue(api["exited"](job))
+                    self.assertTrue(child_running())
                     api["shutdown"]([job])
                     self.assertFalse(child_running())
                     self.assertEqual(job.returncode, -9)

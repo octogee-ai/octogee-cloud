@@ -65,15 +65,15 @@ if psql -h "$PGHOST" -p "$PGPORT" -X -d postgres -f terraform/openshell-test/boo
 fi
 # Hold a real client open until the nested attempt has returned.
 psql -X -v ON_ERROR_STOP=1 -d openshell_pool_test <<'SQL'
-\! psql -X -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql >"$PGHOST/nested.log" 2>&1; echo "$?" >"$PGHOST/nested.status"
+\! psql -X -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql >"$PGHOST/../nested.log" 2>&1; echo "$?" >"$PGHOST/../nested.status"
 DO $$ BEGIN
   IF EXISTS (SELECT FROM pg_roles WHERE rolname='openshell_pool_app') THEN
     RAISE EXCEPTION 'Enabled login with an existing session';
   END IF;
 END $$;
 SQL
-[[ "$(<"$PGHOST/nested.status")" == 3 ]]
-grep -Fq 'ERROR:  Drain all other sessions before enabling the OpenShell login' "$PGHOST/nested.log"
+[[ "$(<"$PGHOST/../nested.status")" == 3 ]]
+grep -Fq 'ERROR:  Drain all other sessions before enabling the OpenShell login' "$PGHOST/../nested.log"
 psql -h "$PGHOST" -p "$PGPORT" -X -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql
 # The collector test owns a fresh schema and releases it before startup.
 (
