@@ -57,6 +57,7 @@ type GatewayConvergencePlanInput struct {
 	Helm                               *ObservedHelmInstance
 	DesiredChartFingerprint            string
 	DesiredDeploymentIntentFingerprint string
+	NonReplicaIntentMatches            bool
 	DeploymentReady                    bool
 	RetirementPolicy                   RetirementUninstallPolicy
 }
@@ -174,8 +175,16 @@ func PlanGatewayConvergence(input GatewayConvergencePlanInput) (ConvergenceActio
 		*input.Helm.Replicas != replicas ||
 		(input.DesiredDeploymentIntentFingerprint != "" && input.Helm.DeploymentIntentFingerprint != input.DesiredDeploymentIntentFingerprint)
 
+	replicasOnlyIsolated := gw.GatewayClass == "isolated" &&
+		input.Helm != nil &&
+		input.Helm.ImageRepository == img.ImageRepository &&
+		input.Helm.ImageTag == img.ImageTag &&
+		input.Helm.Replicas != nil &&
+		*input.Helm.Replicas != replicas &&
+		input.NonReplicaIntentMatches
 	if drifted {
 		if !GatewayReleaseAuthorizesChartDrift(gw) &&
+			!replicasOnlyIsolated &&
 			input.Helm != nil &&
 			input.Helm.ChartFingerprint != "" &&
 			input.DesiredChartFingerprint != "" &&

@@ -689,4 +689,34 @@ func TestSharedGatewayTenantEnforcementRequiresServingAssignment(t *testing.T) {
 	check("serving", true, http.StatusOK)
 	check("quiescing", true, http.StatusForbidden)
 	check("migrating", true, http.StatusForbidden)
+
+	// Flush-source and migration-handoff routes must remain reachable while a
+	// source shared assignment is quiescing, while still denying migrating targets.
+	for _, route := range []string{
+		"/internal/gitea/http-token",
+		"/internal/gitea/ensure-project-coach-repo",
+		"/internal/fleet/blob/upload-url",
+		"/internal/fleet/blob/manifest/write-url",
+		"/internal/fleet/prestop-flush",
+	} {
+		for _, tc := range []struct {
+			state string
+			want  int
+		}{
+			{"serving", http.StatusOK},
+			{"quiescing", http.StatusOK},
+			{"migrating", http.StatusForbidden},
+		} {
+			store.assignments["shared-a:u1"] = &platformstate.GatewayAssignment{GatewayID: "shared-a", UID: "u1", Slug: "alice", State: tc.state}
+			for _, body := range []string{`{"uid":"u1"}`, `{"slug":"alice"}`} {
+				req := httptest.NewRequest(http.MethodPost, route, strings.NewReader(body)).WithContext(sharedCtx)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != tc.want {
+					t.Fatalf("route=%s state=%q body=%s: got %d, want %d: %s", route, tc.state, body, rec.Code, tc.want, rec.Body.String())
+				}
+			}
+		}
+	}
 }
