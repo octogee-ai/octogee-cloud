@@ -59,6 +59,7 @@ describe("chat client — thin broker calls (ZERO PAT handling in the extension)
       scope: "all_visible",
       limit: 5,
       currentChannelId: "abcdefghijklmnopqrstuvwxyz",
+      senderIsOwner: true,
     });
 
     expect(out).toEqual({ results: [], total_returned: 0 });
@@ -93,6 +94,7 @@ describe("chat client — thin broker calls (ZERO PAT handling in the extension)
       cursor: "post-1",
       limit: 10,
       fromUsername: "taylor",
+      senderIsOwner: true,
     });
 
     const [url, init] = fetchImpl.mock.calls[0] as [string, { body: string }];
@@ -167,7 +169,7 @@ describe("chat client — thin broker calls (ZERO PAT handling in the extension)
     });
     const c = client(fetchImpl);
     await expect(
-      c.history({ agentId: "octogee-alice-coach", siteUrl: "https://x", channel: "c" }),
+      c.history({ agentId: "octogee-alice-coach", siteUrl: "https://x", channel: "c", senderIsOwner: true }),
     ).rejects.toMatchObject({ code: "control-error" });
   });
 
@@ -213,6 +215,23 @@ describe("chat client — thin broker calls (ZERO PAT handling in the extension)
           nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
           accountId: "alice-coach",
         },
+      }),
+    ).rejects.toMatchObject({ code: "auth-unavailable" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    // Missing BOTH senderIsOwner and requestContext when token is unavailable MUST also fail closed.
+    await expect(
+      c.search({
+        agentId: "octogee-alice-coach",
+        siteUrl: "https://chat.example",
+        query: "secret",
+      }),
+    ).rejects.toMatchObject({ code: "auth-unavailable" });
+    await expect(
+      c.history({
+        agentId: "octogee-alice-coach",
+        siteUrl: "https://chat.example",
+        channel: "alice-general",
       }),
     ).rejects.toMatchObject({ code: "auth-unavailable" });
     expect(fetchImpl).not.toHaveBeenCalled();

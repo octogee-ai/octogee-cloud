@@ -120,19 +120,28 @@ async function readProjectedToken(tokenPath: string): Promise<string | null> {
 
 const MM_ID_RE = /^[a-z0-9]{26}$/;
 
-function assertSafeIdentityFallback(input: SetDefaultAgentIdentityInput): void {
+function assertSafeIdentityFallback(
+  input: SetDefaultAgentIdentityInput,
+  isProjectAgent: boolean,
+): void {
   const sender = input.requestContext?.requesterSenderId?.trim() ?? "";
   const hasValidSender = MM_ID_RE.test(sender);
-  if (input.senderIsOwner === false && !hasValidSender) {
-    throw new IdentityToolError(
-      "auth-unavailable",
-      "turn capability token unavailable and non-owner sender could not be safely attributed",
-    );
-  }
   if (input.requestContext !== undefined && !hasValidSender) {
     throw new IdentityToolError(
       "auth-unavailable",
       "turn capability token unavailable and requestContext lacks a valid requesterSenderId",
+    );
+  }
+  if (!isProjectAgent && !hasValidSender && input.senderIsOwner !== true) {
+    throw new IdentityToolError(
+      "auth-unavailable",
+      "turn capability token unavailable and caller lacks verified owner or requesterSenderId attribution",
+    );
+  }
+  if (isProjectAgent && input.senderIsOwner === false && !hasValidSender) {
+    throw new IdentityToolError(
+      "auth-unavailable",
+      "turn capability token unavailable and non-owner sender could not be safely attributed",
     );
   }
 }
@@ -225,11 +234,12 @@ export function createIdentityClient(opts: IdentityClientOptions = {}): Identity
       senderIsOwner: _senderIsOwner,
       ...payload
     } = input;
+    const lane = resolveIdentityLane(input.agentId);
     const resolvedTurnToken = await resolveIdentityTurnToken(opts.turnTokenProvider, input);
     if (!resolvedTurnToken) {
-      assertSafeIdentityFallback(input);
+      assertSafeIdentityFallback(input, lane.project !== null);
     }
-    const endpoint = resolveIdentityLane(input.agentId).project
+    const endpoint = lane.project
       ? "/internal/agent-projects/identity"
       : IDENTITY_PATH;
 

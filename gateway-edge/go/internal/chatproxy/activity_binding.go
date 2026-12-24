@@ -22,9 +22,10 @@ type activityBinding struct {
 	mm                      activityMM
 }
 type activityCache struct {
-	mu            sync.Mutex
-	entries       map[string]*activityBinding
-	finalizedRuns map[string]struct{}
+	mu             sync.Mutex
+	entries        map[string]*activityBinding
+	finalizedRuns  map[string]struct{}
+	finalizedOrder []string
 }
 type activityWriter struct {
 	ctx                                   context.Context
@@ -73,22 +74,33 @@ func (c *activityCache) release(run string, b *activityBinding) {
 		delete(c.entries, run)
 	}
 }
+
+const maxFinalizedRunEntries = 4096
+
 func (c *activityCache) markFinalized(conversationID, runID string) {
 	if conversationID == "" || runID == "" {
 		return
 	}
+	key := conversationID + "\x00" + runID
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.finalizedRuns == nil {
 		c.finalizedRuns = make(map[string]struct{})
 	}
-	if len(c.finalizedRuns) >= 4096 {
-		for k := range c.finalizedRuns {
-			delete(c.finalizedRuns, k)
-			break
-		}
+	if _, exists := c.finalizedRuns[key]; exists {
+		return
 	}
-	c.finalizedRuns[conversationID+"\x00"+runID] = struct{}{}
+	for len(c.finalizedRuns) >= maxFinalizedRunEntries && len(c.finalizedOrder) > 0 {
+		oldest := c.finalizedOrder[0]
+		c.finalizedOrder[0] = ""
+		c.finalizedOrder = c.finalizedOrder[1:]
+		delete(c.finalizedRuns, oldest)
+	}
+	if len(c.finalizedOrder) == 0 && cap(c.finalizedOrder) > maxFinalizedRunEntries {
+		c.finalizedOrder = nil
+	}
+	c.finalizedRuns[key] = struct{}{}
+	c.finalizedOrder = append(c.finalizedOrder, key)
 }
 func (c *activityCache) isFinalized(conversationID, runID string) bool {
 	if conversationID == "" || runID == "" {
@@ -226,6 +238,7 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 	}
 	agentID := field(w.ref, "agentId")
 	turnID := field(w.ref, "turnId")
+	runID := field(w.ref, "runId")
 	if agentID == "" || turnID == "" {
 		return
 	}
@@ -252,6 +265,7 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 			IsOwner:               true,
 			ChannelID:             w.channel,
 			TurnID:                turnID,
+			RunID:                 runID,
 			TaintClass:            coreturncap.TaintScheduled,
 		})
 		return
@@ -268,6 +282,7 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 			IsOwner:               true,
 			ChannelID:             w.channel,
 			TurnID:                turnID,
+			RunID:                 runID,
 			TaintClass:            coreturncap.TaintTrustedOwner,
 		})
 		return
@@ -287,6 +302,7 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 			IsOwner:               true,
 			ChannelID:             w.channel,
 			TurnID:                turnID,
+			RunID:                 runID,
 			TaintClass:            coreturncap.TaintTrustedOwner,
 		})
 		return
@@ -304,6 +320,7 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 		IsOwner:               false,
 		ChannelID:             w.channel,
 		TurnID:                turnID,
+		RunID:                 runID,
 		TaintClass:            taint,
 	})
 }
@@ -317,7 +334,7 @@ func (w *activityWriter) touchAttestedTurn(reg *turncap.Registry) {
 	if agentID == "" || turnID == "" {
 		return
 	}
-	reg.TouchTurn(agentID, turnID)
+	reg.TouchTurnForRun(agentID, turnID, field(w.ref, "runId"))
 }
 
 func (w *activityWriter) removeAttestedTurn(reg *turncap.Registry) {
@@ -329,5 +346,5 @@ func (w *activityWriter) removeAttestedTurn(reg *turncap.Registry) {
 	if agentID == "" || turnID == "" {
 		return
 	}
-	reg.RemoveTurn(agentID, turnID)
+	reg.RemoveTurnForRun(agentID, turnID, field(w.ref, "runId"))
 }

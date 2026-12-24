@@ -293,3 +293,20 @@ func TestRegistryActiveTurnSurvivesPastTokenMaxTTLAndExpiresWhenIdleOrRemoved(t 
 		t.Fatalf("expected ErrTurnNotFound for idle expired turn, got %v", err)
 	}
 }
+
+func TestLoopbackHandlerReturns503WhenSignerUnconfigured(t *testing.T) {
+	reg := NewRegistry(RegistryConfig{GatewayID: "gw-no-signer"})
+	handler := NewLoopbackHandler(HandlerDeps{
+		Registry:     reg,
+		GatewayToken: "gw-secret-token",
+	})
+	body := `{"agentId":"octogee-alice-coach","channelId":"` + strings.Repeat("d", 26) + `","turnId":"turn-1"}`
+	req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:4444"
+	req.Header.Set("Authorization", "Bearer gw-secret-token")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when signer is not configured, got %d: %s", rec.Code, rec.Body.String())
+	}
+}

@@ -273,8 +273,8 @@ describe("commit-client.commit", () => {
     );
   });
 
-  it.each([403, 503] as const)(
-    "falls back to legacy HMAC proof headers when edge token minting returns %d",
+  it.each([404, 503] as const)(
+    "falls back to legacy HMAC proof headers when edge token minting returns %d during rollout",
     async (mintStatus) => {
       const calls: FakeCall[] = [];
       const fixedNow = 1_700_000_000_123;
@@ -320,6 +320,59 @@ describe("commit-client.commit", () => {
       );
     },
   );
+
+  it("fails closed without falling back to legacy HMAC when edge explicitly denies turn token with 403", async () => {
+    const calls: FakeCall[] = [];
+    const fetchImpl = async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
+      calls.push({ url, method: init?.method ?? "GET", headers: init?.headers ?? {}, body: init?.body ? JSON.parse(init.body) : undefined });
+      return {
+        ok: false,
+        status: 403,
+        json: async () => ({ error: "forbidden" }),
+      };
+    };
+    const client = createCommitClient({
+      controlUrl: CONTROL,
+      fetchImpl,
+      gatewayToken: "gw-loopback-token",
+      agentProofSecretProvider: async () => "legacy-rollout-secret",
+    });
+
+    await expect(
+      client.commit(AGENT_ID, "acme", {
+        message: "denied turn",
+        channelId: "cccccccccccccccccccccccccc",
+        turnId: "turn-denied-1",
+      }),
+    ).rejects.toMatchObject({ code: "control-error" });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(`${CONTROL}${TURN_CAPABILITY_TOKEN_PATH}`);
+  });
+
+  it("fails closed without falling back to legacy HMAC when turnTokenProvider throws", async () => {
+    const { impl, calls } = fakeFetch({
+      ok: true,
+      status: 200,
+      payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 },
+    });
+    const client = createCommitClient({
+      controlUrl: CONTROL,
+      fetchImpl: impl,
+      turnTokenProvider: async () => {
+        throw new Error("turn mint denied");
+      },
+      agentProofSecretProvider: async () => "legacy-rollout-secret",
+    });
+
+    await expect(
+      client.commit(AGENT_ID, "acme", {
+        message: "provider error",
+        channelId: "cccccccccccccccccccccccccc",
+        turnId: "turn-err-1",
+      }),
+    ).rejects.toMatchObject({ code: "control-error" });
+    expect(calls).toHaveLength(0);
+  });
 });
 
 describe("commit-client — multi-agent project lane", () => {

@@ -253,28 +253,22 @@ func (w *activityWriter) deliver(claim fields) (string, bool, error) {
 	return id, recovered, w.update("commit", nil)
 }
 func (w *activityWriter) hasFinalizedReceipt(proxy *ChatProxy) bool {
+	runID := field(w.ref, "runId")
 	if proxy != nil {
-		if proxy.activityRuns.isFinalized(field(w.ref, "conversationId"), field(w.ref, "runId")) {
+		if proxy.activityRuns.isFinalized(field(w.ref, "conversationId"), runID) {
 			return true
 		}
-		if proxy.cfg.TurnRegistry != nil && proxy.cfg.TurnRegistry.IsFinalized(field(w.ref, "agentId"), field(w.ref, "turnId")) {
-			return true
-		}
-	}
-	versions := []int64{1}
-	if v := num(w.ref, "semanticVersion"); v > 1 {
-		versions = append(versions, v)
-	}
-	for _, v := range versions {
-		receipt, err := w.read(eventKey(w.ref, finalizedItem, v))
-		if err != nil {
-			return true
-		}
-		if receipt != nil && receipt["state"] == "committed" {
+		if proxy.cfg.TurnRegistry != nil && proxy.cfg.TurnRegistry.IsFinalizedRun(field(w.ref, "agentId"), field(w.ref, "turnId"), runID) {
 			return true
 		}
 	}
-	return false
+	// validateActivity enforces semanticVersion == 1 for finalized events, so
+	// eventKey(w.ref, finalizedItem, 1) is the sole canonical finalized receipt key.
+	receipt, err := w.read(eventKey(w.ref, finalizedItem, 1))
+	if err != nil {
+		return true
+	}
+	return receipt != nil && receipt["state"] == "committed"
 }
 
 func (w *activityWriter) append(proxy *ChatProxy, digest string) (fields, error) {

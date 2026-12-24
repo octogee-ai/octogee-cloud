@@ -702,21 +702,27 @@ func TestActivityFinalizedAtHigherSequenceBlocksNonDuplicateResurrection(t *test
 		TurnRegistry:  reg,
 	})
 
-	// 1. Normal start -> step (seq 1) -> committed (seq 2) -> finalized at sequence/ordinal 3.
-	if status, body := postActivity(t, proxy, startWith(fields{})); status != http.StatusCreated {
+	// 1. Complete a full lifecycle for run-1: started -> step (1) -> committed (2) -> finalized (3).
+	if status, body := postActivity(t, proxy, startWith(fields{"runId": "run-1"})); status != http.StatusCreated {
 		t.Fatalf("start expected 201, got %d: %v", status, body)
 	}
 	step := testEvent(completed, "step", 1)
+	object(step, "ref")["runId"] = "run-1"
+	step["eventKey"] = eventKey(object(step, "ref"), "step", 1)
 	step["item"] = fields{"status": "completed", "kind": "tool", "summary": "ran tool"}
 	if status, body := postActivity(t, proxy, step); status != http.StatusCreated {
 		t.Fatalf("step expected 201, got %d: %v", status, body)
 	}
 	marker := testEvent(committed, answerItem, 2)
+	object(marker, "ref")["runId"] = "run-1"
+	marker["eventKey"] = eventKey(object(marker, "ref"), answerItem, 1)
 	marker["answer"] = fields{"terminalOutcome": "completed", "deliveryOutcome": "delivered", "postIds": []string{answerID}, "parts": []fields{{"index": 0, "kind": "text", "postId": answerID}}}
 	if status, body := postActivity(t, proxy, marker); status != http.StatusCreated {
 		t.Fatalf("committed expected 201, got %d: %v", status, body)
 	}
 	end := testEvent(finalized, finalizedItem, 3)
+	object(end, "ref")["runId"] = "run-1"
+	end["eventKey"] = eventKey(object(end, "ref"), finalizedItem, 1)
 	end["outcome"] = "completed"
 	if status, body := postActivity(t, proxy, end); status != http.StatusCreated {
 		t.Fatalf("finalized expected 201, got %d: %v", status, body)
@@ -725,22 +731,172 @@ func TestActivityFinalizedAtHigherSequenceBlocksNonDuplicateResurrection(t *test
 		t.Fatalf("expected ErrTurnNotFound after finalized at sequence 3, got %v", err)
 	}
 
-	// 2. Subsequent non-duplicate started (fresh runId for the same turnId) MUST NOT resurrect the finalized turn.
-	freshStart := startWith(fields{"runId": "run-late-replay"})
-	if status, body := postActivity(t, proxy, freshStart); status != http.StatusCreated {
-		t.Fatalf("non-duplicate start intake expected 201, got %d: %v", status, body)
+	// 2. Simulate process restart by clearing in-memory caches and swapping to a fresh TurnRegistry.
+	// Replaying started or sending a brand-new non-duplicate intermediate item for run-1 MUST still
+	// be blocked by the persisted finalized receipt.
+	restartedReg := turncap.NewRegistry(turncap.RegistryConfig{GatewayID: "gw", Signer: signer})
+	proxy.cfg.TurnRegistry = restartedReg
+	proxy.activityRuns = activityCache{}
+
+	lateStart := startWith(fields{"runId": "run-1"})
+	if status, body := postActivity(t, proxy, lateStart); status != http.StatusOK {
+		t.Fatalf("replayed start after restart expected 200 duplicate, got %d: %v", status, body)
 	}
-	if _, _, err := reg.MintForTurn(activityAgent, ch, mainID); err != turncap.ErrTurnNotFound {
-		t.Fatalf("non-duplicate started after finalized at sequence 3 resurrected turn: err=%v", err)
+	if _, _, err := restartedReg.MintForTurn(activityAgent, ch, mainID); err != turncap.ErrTurnNotFound {
+		t.Fatalf("replayed started after restart resurrected finalized run: err=%v", err)
 	}
 
-	// 3. Subsequent non-duplicate intermediate item MUST NOT touch/resurrect the finalized turn.
+	// 3. Subsequent non-duplicate intermediate item (semanticVersion 2) for run-1 MUST NOT touch/resurrect it.
 	lateStep := testEvent(completed, "step-after-finalized", 4)
+	object(lateStep, "ref")["runId"] = "run-1"
+	object(lateStep, "ref")["semanticVersion"] = 2
+	lateStep["eventKey"] = eventKey(object(lateStep, "ref"), "step-after-finalized", 2)
 	lateStep["item"] = fields{"status": "completed", "kind": "tool", "summary": "late"}
 	if status, body := postActivity(t, proxy, lateStep); status != http.StatusCreated {
 		t.Fatalf("non-duplicate late item expected 201, got %d: %v", status, body)
 	}
+	if _, _, err := restartedReg.MintForTurn(activityAgent, ch, mainID); err != turncap.ErrTurnNotFound {
+		t.Fatalf("non-duplicate late item resurrected finalized run: err=%v", err)
+	}
+}
+
+func TestActivityFollowUpReplyInSameThreadSucceedsAfterFinalizedAndDuringConcurrentRun(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := coreturncap.NewSigner(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := coreturncap.NewVerifier(map[string]ed25519.PublicKey{"": pub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := turncap.NewRegistry(turncap.RegistryConfig{GatewayID: "gw", Signer: signer})
+	reply1ID := "pppppppppppppppppppppppppp"
+	reply2ID := "qqqqqqqqqqqqqqqqqqqqqqqqqq"
+
+	f := &countingActivityFixture{activityFixture: &activityFixture{
+		t:        t,
+		receipts: fields{},
+		posts: fields{
+			mainID:   fields{"id": mainID, "channel_id": ch, "user_id": ownerID, "root_id": ""},
+			answerID: fields{"id": answerID, "channel_id": ch, "user_id": coachID, "root_id": mainID, "create_at": 1, "edit_at": 0, "delete_at": 0},
+			reply1ID: fields{"id": reply1ID, "channel_id": ch, "user_id": ownerID, "root_id": mainID},
+			reply2ID: fields{"id": reply2ID, "channel_id": ch, "user_id": ownerID, "root_id": mainID},
+		},
+		order: []string{mainID, answerID, reply1ID, reply2ID},
+	}}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/openclaw/activity/agent-identity" {
+			_ = json.NewEncoder(w).Encode(fields{"identity": fields{
+				"agentId":       activityAgent,
+				"uid":           "u-owner",
+				"ownerMmUserId": ownerID,
+				"workspaceSlug": "alice",
+				"coachMmUserId": coachID,
+				"coachToken":    "test",
+			}})
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(s.Close)
+
+	sidecar := sidecarBrokerTokenFile(t)
+	env := func(k string) string {
+		switch k {
+		case "OPENCLAW_GATEWAY_TOKEN":
+			return "test-token"
+		case "OCTOGEE_SIDECAR_BROKER_TOKEN_PATH":
+			return sidecar
+		}
+		return ""
+	}
+	proxy := NewChatProxy(ProxyConfig{
+		GatewayID:     "gw",
+		MMInternalURL: s.URL,
+		Getenv:        env,
+		RuntimeBroker: NewHTTPRuntimeBroker(s.URL, "gw", nil, "", env),
+		TurnRegistry:  reg,
+	})
+
+	// 1. Run 1 starts on mainID, commits answer, and finalizes.
+	if status, body := postActivity(t, proxy, startWith(fields{"runId": "run-1"})); status != http.StatusCreated {
+		t.Fatalf("run-1 start expected 201, got %d: %v", status, body)
+	}
+	marker1 := testEvent(committed, answerItem, 1)
+	object(marker1, "ref")["runId"] = "run-1"
+	marker1["eventKey"] = eventKey(object(marker1, "ref"), answerItem, 1)
+	marker1["answer"] = fields{"terminalOutcome": "completed", "deliveryOutcome": "delivered", "postIds": []string{answerID}, "parts": []fields{{"index": 0, "kind": "text", "postId": answerID}}}
+	if status, body := postActivity(t, proxy, marker1); status != http.StatusCreated {
+		t.Fatalf("run-1 committed expected 201, got %d: %v", status, body)
+	}
+	end1 := testEvent(finalized, finalizedItem, 2)
+	object(end1, "ref")["runId"] = "run-1"
+	end1["eventKey"] = eventKey(object(end1, "ref"), finalizedItem, 1)
+	end1["outcome"] = "completed"
+	if status, body := postActivity(t, proxy, end1); status != http.StatusCreated {
+		t.Fatalf("run-1 finalized expected 201, got %d: %v", status, body)
+	}
 	if _, _, err := reg.MintForTurn(activityAgent, ch, mainID); err != turncap.ErrTurnNotFound {
-		t.Fatalf("non-duplicate late item resurrected finalized turn: err=%v", err)
+		t.Fatalf("expected ErrTurnNotFound after run-1 finalized, got %v", err)
+	}
+
+	// 2. Follow-up human reply in the SAME thread (new runId, new inputPostId, same turnId=mainID) MUST mint cleanly.
+	if status, body := postActivity(t, proxy, startWith(fields{"runId": "run-2", "inputPostId": reply1ID})); status != http.StatusCreated {
+		t.Fatalf("run-2 start expected 201, got %d: %v", status, body)
+	}
+	tok2, _, err := reg.MintForTurn(activityAgent, ch, mainID)
+	if err != nil {
+		t.Fatalf("MintForTurn for follow-up run-2 in same thread failed: %v", err)
+	}
+	if claims, err := verifier.Verify(tok2, "gw"); err != nil || !claims.IsOwner {
+		t.Fatalf("Verify follow-up run-2 token failed: claims=%+v err=%v", claims, err)
+	}
+
+	// 3. Run 3 starts in the same thread while run 2 is still active; finalizing run 2 MUST NOT kill run 3.
+	if status, body := postActivity(t, proxy, startWith(fields{"runId": "run-3", "inputPostId": reply2ID})); status != http.StatusCreated {
+		t.Fatalf("run-3 start expected 201, got %d: %v", status, body)
+	}
+	marker2 := testEvent(committed, answerItem, 1)
+	object(marker2, "ref")["runId"] = "run-2"
+	object(marker2, "ref")["inputPostId"] = reply1ID
+	marker2["eventKey"] = eventKey(object(marker2, "ref"), answerItem, 1)
+	marker2["answer"] = fields{"terminalOutcome": "completed", "deliveryOutcome": "delivered", "postIds": []string{answerID}, "parts": []fields{{"index": 0, "kind": "text", "postId": answerID}}}
+	if status, body := postActivity(t, proxy, marker2); status != http.StatusCreated {
+		t.Fatalf("run-2 committed expected 201, got %d: %v", status, body)
+	}
+	end2 := testEvent(finalized, finalizedItem, 2)
+	object(end2, "ref")["runId"] = "run-2"
+	object(end2, "ref")["inputPostId"] = reply1ID
+	end2["eventKey"] = eventKey(object(end2, "ref"), finalizedItem, 1)
+	end2["outcome"] = "completed"
+	if status, body := postActivity(t, proxy, end2); status != http.StatusCreated {
+		t.Fatalf("run-2 finalized expected 201, got %d: %v", status, body)
+	}
+	if _, _, err := reg.MintForTurn(activityAgent, ch, mainID); err != nil {
+		t.Fatalf("finalizing run-2 unexpectedly killed active run-3 in same thread: %v", err)
+	}
+}
+
+func TestActivityCacheFinalizedRunsUsesFIFOAndSkipsExistingKey(t *testing.T) {
+	var cache activityCache
+	for i := range maxFinalizedRunEntries {
+		cache.markFinalized("conv", fmt.Sprintf("run-%d", i))
+	}
+	// Re-marking an existing entry at capacity MUST NOT evict run-0.
+	cache.markFinalized("conv", "run-10")
+	if !cache.isFinalized("conv", "run-0") {
+		t.Fatal("re-marking existing key unexpectedly evicted oldest entry run-0")
+	}
+	// Marking a brand-new key at capacity MUST evict oldest entry run-0 and retain newest entries.
+	cache.markFinalized("conv", "run-overflow")
+	if cache.isFinalized("conv", "run-0") {
+		t.Fatal("expected oldest entry run-0 to be evicted on overflow")
+	}
+	if !cache.isFinalized("conv", "run-1") || !cache.isFinalized("conv", "run-overflow") {
+		t.Fatal("expected run-1 and run-overflow to remain in FIFO finalizedRuns cache")
 	}
 }

@@ -38,6 +38,7 @@ type TurnRecord struct {
 	IsOwner               bool
 	ChannelID             string
 	TurnID                string
+	RunID                 string
 	TaintClass            coreturncap.TaintClass
 }
 
@@ -59,15 +60,16 @@ type turnEntry struct {
 // Registry stores gateway-edge-attested active turns and mints short-lived
 // Ed25519 capability tokens on demand.
 type Registry struct {
-	mu         sync.Mutex
-	gatewayID  string
-	signer     *coreturncap.Signer
-	ttl        time.Duration
-	maxEntries int
-	now        func() time.Time
-	seq        uint64
-	entries    map[string]*turnEntry
-	finalized  map[string]time.Time
+	mu             sync.Mutex
+	gatewayID      string
+	signer         *coreturncap.Signer
+	ttl            time.Duration
+	maxEntries     int
+	now            func() time.Time
+	seq            uint64
+	entries        map[string]*turnEntry
+	finalized      map[string]struct{}
+	finalizedOrder []string
 }
 
 // NewRegistry constructs a bounded thread-safe TurnRegistry.
@@ -93,7 +95,7 @@ func NewRegistry(cfg RegistryConfig) *Registry {
 		maxEntries: maxEntries,
 		now:        now,
 		entries:    make(map[string]*turnEntry),
-		finalized:  make(map[string]time.Time),
+		finalized:  make(map[string]struct{}),
 	}
 }
 
@@ -104,6 +106,13 @@ func (r *Registry) HasSigner() bool {
 
 func turnKey(agentID, turnID string) string {
 	return agentID + "\x00" + turnID
+}
+
+func finalizedKey(agentID, turnID, runID string) string {
+	if runID == "" {
+		return agentID + "\x00" + turnID
+	}
+	return agentID + "\x00" + turnID + "\x00" + runID
 }
 
 func validateRecord(rec TurnRecord) error {
@@ -150,8 +159,9 @@ func (r *Registry) evictOldestLocked() {
 	}
 }
 
-// RecordTurn registers an attested active turn. Re-recording the same (agentId, turnId)
-// requires identical core identity and preserves monotonic taint escalation.
+// RecordTurn registers an attested active turn. Re-recording the same (agentId, turnId, runId)
+// requires identical core identity and preserves monotonic taint escalation. Starting a new runId
+// in the same thread supersedes the prior run entry without inheriting its taint or tombstone.
 func (r *Registry) RecordTurn(rec TurnRecord) error {
 	if r == nil {
 		return ErrSignerConfigured
@@ -159,18 +169,29 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 	if err := validateRecord(rec); err != nil {
 		return err
 	}
+	rec.RunID = strings.TrimSpace(rec.RunID)
 	now := r.now().UTC()
 	key := turnKey(rec.AgentID, rec.TurnID)
+	finKey := finalizedKey(rec.AgentID, rec.TurnID, rec.RunID)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.pruneLocked(now)
 
-	if _, done := r.finalized[key]; done {
+	if _, done := r.finalized[finKey]; done {
 		return ErrTurnFinalized
 	}
 
 	if existing, ok := r.entries[key]; ok {
+		if rec.RunID != "" && existing.record.RunID != "" && existing.record.RunID != rec.RunID {
+			r.seq++
+			r.entries[key] = &turnEntry{
+				record:    rec,
+				expiresAt: now.Add(r.ttl),
+				seq:       r.seq,
+			}
+			return nil
+		}
 		if existing.record.WorkspaceID != rec.WorkspaceID ||
 			existing.record.ActorUID != rec.ActorUID ||
 			existing.record.ChannelID != rec.ChannelID ||
@@ -184,6 +205,9 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 		existing.record.TaintClass = escalated
 		if existing.record.ActorMattermostUserID == "" && rec.ActorMattermostUserID != "" {
 			existing.record.ActorMattermostUserID = rec.ActorMattermostUserID
+		}
+		if existing.record.RunID == "" && rec.RunID != "" {
+			existing.record.RunID = rec.RunID
 		}
 		existing.expiresAt = now.Add(r.ttl)
 		r.seq++
@@ -205,11 +229,17 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 
 // TouchTurn renews the idle expiration of an active attested turn on verified activity.
 func (r *Registry) TouchTurn(agentID, turnID string) bool {
+	return r.TouchTurnForRun(agentID, turnID, "")
+}
+
+// TouchTurnForRun renews the idle expiration of an active attested turn for a specific run.
+func (r *Registry) TouchTurnForRun(agentID, turnID, runID string) bool {
 	if r == nil {
 		return false
 	}
 	agentID = strings.TrimSpace(agentID)
 	turnID = strings.TrimSpace(turnID)
+	runID = strings.TrimSpace(runID)
 	if agentID == "" || turnID == "" {
 		return false
 	}
@@ -219,13 +249,15 @@ func (r *Registry) TouchTurn(agentID, turnID string) bool {
 	defer r.mu.Unlock()
 	r.pruneLocked(now)
 
-	key := turnKey(agentID, turnID)
-	if _, done := r.finalized[key]; done {
+	if _, done := r.finalized[finalizedKey(agentID, turnID, runID)]; done {
 		return false
 	}
 
-	entry, ok := r.entries[key]
+	entry, ok := r.entries[turnKey(agentID, turnID)]
 	if !ok {
+		return false
+	}
+	if runID != "" && entry.record.RunID != "" && entry.record.RunID != runID {
 		return false
 	}
 	entry.expiresAt = now.Add(r.ttl)
@@ -234,70 +266,84 @@ func (r *Registry) TouchTurn(agentID, turnID string) bool {
 	return true
 }
 
-func (r *Registry) markFinalizedLocked(key string, now time.Time) {
+func (r *Registry) markFinalizedLocked(key string) {
 	if r.finalized == nil {
-		r.finalized = make(map[string]time.Time)
+		r.finalized = make(map[string]struct{})
+	}
+	if _, exists := r.finalized[key]; exists {
+		return
 	}
 	maxFinalized := r.maxEntries * 4
 	if maxFinalized <= 0 {
 		maxFinalized = defaultRegistryMaxEntries * 4
 	}
-	if _, exists := r.finalized[key]; !exists && len(r.finalized) >= maxFinalized {
-		var oldestKey string
-		var oldestAt time.Time
-		first := true
-		for k, at := range r.finalized {
-			if first || at.Before(oldestAt) {
-				first = false
-				oldestKey = k
-				oldestAt = at
-			}
-		}
-		if !first {
-			delete(r.finalized, oldestKey)
-		}
+	for len(r.finalized) >= maxFinalized && len(r.finalizedOrder) > 0 {
+		oldest := r.finalizedOrder[0]
+		r.finalizedOrder[0] = ""
+		r.finalizedOrder = r.finalizedOrder[1:]
+		delete(r.finalized, oldest)
 	}
-	r.finalized[key] = now
+	if len(r.finalizedOrder) == 0 && cap(r.finalizedOrder) > maxFinalized {
+		r.finalizedOrder = nil
+	}
+	r.finalized[key] = struct{}{}
+	r.finalizedOrder = append(r.finalizedOrder, key)
 }
 
 // IsFinalized reports whether the turn has already received its terminal event.
 func (r *Registry) IsFinalized(agentID, turnID string) bool {
+	return r.IsFinalizedRun(agentID, turnID, "")
+}
+
+// IsFinalizedRun reports whether a specific run in the turn has already finalized.
+func (r *Registry) IsFinalizedRun(agentID, turnID, runID string) bool {
 	if r == nil {
 		return false
 	}
 	agentID = strings.TrimSpace(agentID)
 	turnID = strings.TrimSpace(turnID)
+	runID = strings.TrimSpace(runID)
 	if agentID == "" || turnID == "" {
 		return false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	_, done := r.finalized[turnKey(agentID, turnID)]
+	_, done := r.finalized[finalizedKey(agentID, turnID, runID)]
 	return done
 }
 
 // RemoveTurn removes a turn entry when its terminal event is processed and
 // records a tombstone preventing subsequent re-recording of that turn.
 func (r *Registry) RemoveTurn(agentID, turnID string) bool {
+	return r.RemoveTurnForRun(agentID, turnID, "")
+}
+
+// RemoveTurnForRun removes an active turn entry if it belongs to runID and records
+// a run-scoped tombstone so later runs in the same thread are unaffected.
+func (r *Registry) RemoveTurnForRun(agentID, turnID, runID string) bool {
 	if r == nil {
 		return false
 	}
 	agentID = strings.TrimSpace(agentID)
 	turnID = strings.TrimSpace(turnID)
+	runID = strings.TrimSpace(runID)
 	if agentID == "" || turnID == "" {
 		return false
 	}
 	key := turnKey(agentID, turnID)
-	now := r.now().UTC()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	_, existed := r.entries[key]
-	if existed {
-		delete(r.entries, key)
+	r.markFinalizedLocked(finalizedKey(agentID, turnID, runID))
+	existing, existed := r.entries[key]
+	if !existed {
+		return false
 	}
-	r.markFinalizedLocked(key, now)
-	return existed
+	if runID != "" && existing.record.RunID != "" && existing.record.RunID != runID {
+		return false
+	}
+	delete(r.entries, key)
+	return true
 }
 
 // EscalateTaint monotonically upgrades the taint class of an active turn.
@@ -462,6 +508,10 @@ func NewLoopbackHandler(deps HandlerDeps) http.Handler {
 			}
 			token, claims, err := deps.Registry.MintForTurn(req.AgentID, req.ChannelID, req.TurnID)
 			if err != nil {
+				if errors.Is(err, ErrSignerConfigured) {
+					writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "turn_capability_unavailable"})
+					return
+				}
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 				return
 			}

@@ -148,16 +148,17 @@ function assertSafeTokenlessFallback(
   requestContext: ChatRequestContext | undefined,
   senderIsOwner: boolean | undefined,
 ): void {
-  if (senderIsOwner === false && !hasSafeFallbackSender(requestContext)) {
-    throw new ChatToolError(
-      "auth-unavailable",
-      "turn capability token unavailable and non-owner sender could not be safely attributed",
-    );
-  }
-  if (requestContext !== undefined && !hasSafeFallbackSender(requestContext)) {
+  const hasValidSender = hasSafeFallbackSender(requestContext);
+  if (requestContext !== undefined && !hasValidSender) {
     throw new ChatToolError(
       "auth-unavailable",
       "turn capability token unavailable and requestContext lacks a valid requesterSenderId",
+    );
+  }
+  if (!hasValidSender && senderIsOwner !== true) {
+    throw new ChatToolError(
+      "auth-unavailable",
+      "turn capability token unavailable and caller lacks verified owner or requesterSenderId attribution",
     );
   }
 }
