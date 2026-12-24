@@ -135,6 +135,18 @@ func TestSharedProjectionSecretWarnings(t *testing.T) {
 	profile := func(agent string) DegradedSecretOwner {
 		return DegradedSecretOwner{OwnerKind: "account", OwnerID: `["/home/node/.openclaw/agents/` + agent + `/agent/openclaw-agent.sqlite","anthropic:default"]`, State: "unavailable"}
 	}
+	memoryCapability := func(agent string, paths ...string) DegradedSecretOwner {
+		if len(paths) == 0 {
+			paths = []string{"agents.entries." + agent + ".memory.search.remote.apiKey"}
+		}
+		return DegradedSecretOwner{OwnerKind: "capability", OwnerID: "memory-provider:" + agent, State: "unavailable", Paths: paths}
+	}
+	sandboxCapability := func(agent string, paths ...string) DegradedSecretOwner {
+		if len(paths) == 0 {
+			paths = []string{"agents.entries." + agent + ".sandbox.ssh.identityData"}
+		}
+		return DegradedSecretOwner{OwnerKind: "capability", OwnerID: "agent-sandbox:" + agent, State: "unavailable", Paths: paths}
+	}
 	for name, tc := range map[string]struct {
 		owners       []DegradedSecretOwner
 		recoverAfter int
@@ -144,9 +156,20 @@ func TestSharedProjectionSecretWarnings(t *testing.T) {
 		"inactive surfaces only":     {},
 		"a key refused twice":        {owners: []DegradedSecretOwner{profile("octogee-alice-proj-tide-coach")}, recoverAfter: 2},
 		"another user's agents":      {owners: []DegradedSecretOwner{profile("octogee-bob-coach"), profile("octogee-bob-proj-tide-coach")}},
-		"similarly named user":       {owners: []DegradedSecretOwner{profile("octogee-alice2-coach")}},
+		"another user's memory":      {owners: []DegradedSecretOwner{memoryCapability("octogee-bob-coach"), memoryCapability("octogee-bob-proj-tide-coach")}},
+		"another user's sandbox":     {owners: []DegradedSecretOwner{sandboxCapability("octogee-bob-proj-tide-coach")}},
+		"similarly named user":       {owners: []DegradedSecretOwner{profile("octogee-alice2-coach"), memoryCapability("octogee-alice2-coach")}},
 		"moving user's coach":        {owners: []DegradedSecretOwner{profile("octogee-alice-coach")}, want: errUnconfirmed},
 		"moving user's project":      {owners: []DegradedSecretOwner{profile("octogee-bob-coach"), profile("octogee-alice-proj-tide-coach")}, want: errUnconfirmed},
+		"moving user's memory":       {owners: []DegradedSecretOwner{memoryCapability("octogee-alice-proj-tide-coach")}, want: errUnconfirmed},
+		"inherited default memory":   {owners: []DegradedSecretOwner{memoryCapability("octogee-bob-coach", "memory.search.remote.apiKey")}, want: errUnconfirmed},
+		"inherited default sandbox":  {owners: []DegradedSecretOwner{sandboxCapability("octogee-bob-coach", "agents.defaults.sandbox.ssh.identityData")}, want: errUnconfirmed},
+		"mixed agent and global mem": {owners: []DegradedSecretOwner{memoryCapability("octogee-bob-coach", "agents.entries.octogee-bob-coach.memory.search.remote.apiKey", "memory.search.remote.headers.Authorization")}, want: errUnconfirmed},
+		"mismatched capability path": {owners: []DegradedSecretOwner{memoryCapability("octogee-bob-coach", "agents.entries.octogee-bob-coach.sandbox.ssh.identityData")}, want: errUnconfirmed},
+		"empty capability paths":     {owners: []DegradedSecretOwner{{OwnerKind: "capability", OwnerID: "memory-provider:octogee-bob-coach", State: "unavailable"}}, want: errUnconfirmed},
+		"cross-user capability path": {owners: []DegradedSecretOwner{memoryCapability("octogee-bob-coach", "agents.entries.octogee-alice-coach.memory.search.remote.apiKey")}, want: errUnconfirmed},
+		"unrecognized memory agent":  {owners: []DegradedSecretOwner{memoryCapability("main")}, want: errUnconfirmed},
+		"slot-wide capability":       {owners: []DegradedSecretOwner{{OwnerKind: "capability", OwnerID: "web-search:perplexity", State: "unavailable", Paths: []string{"tools.web.search.perplexity.apiKey"}}}, want: errUnconfirmed},
 		"unrecognized agent":         {owners: []DegradedSecretOwner{profile("main")}, want: errUnconfirmed},
 		"slot-wide owner":            {owners: []DegradedSecretOwner{{OwnerKind: "provider", OwnerID: "openai", State: "unavailable"}}, want: errUnconfirmed},
 		"unattributable account":     {owners: []DegradedSecretOwner{{OwnerKind: "account", OwnerID: "mattermost:default", State: "unavailable"}}, want: errUnconfirmed},
