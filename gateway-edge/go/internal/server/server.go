@@ -505,15 +505,17 @@ func New(cfg Config) (*Server, error) {
 	wsCommitH := cfg.WorkspaceCommitHandler
 	if wsCommitH == nil {
 		wsCommitH = internalroutes.NewWorkspaceCommitHandler(internalroutes.WorkspaceCommitDeps{
-			Getenv: getenv,
-			Logger: logger,
+			Getenv:               getenv,
+			Logger:               logger,
+			TurnSignerConfigured: turnReg.HasSigner,
 		})
 	}
 	ownerAutoH := cfg.OwnerAutomationsHandler
 	if ownerAutoH == nil {
 		ownerAutoH = internalroutes.NewInternalOwnerAutomationsHandler(internalroutes.OwnerAutomationDeps{
-			Getenv: getenv,
-			Logger: logger,
+			Getenv:               getenv,
+			Logger:               logger,
+			TurnSignerConfigured: turnReg.HasSigner,
 		})
 	}
 	connectorsH := cfg.ConnectorsHandler

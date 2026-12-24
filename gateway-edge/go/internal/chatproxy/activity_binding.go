@@ -203,8 +203,14 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 		return
 	}
 	origin := field(w.ref, "origin")
+	senderMM := strings.TrimSpace(w.senderMM)
 	if origin == "scheduled" {
 		if w.ownerUID == "" {
+			return
+		}
+		// Never grant owner attribution to a claimed scheduled turn when the verified
+		// post author does not match the workspace owner (or ownerMmUserId is unknown).
+		if senderMM != "" && (w.ownerMM == "" || senderMM != w.ownerMM) {
 			return
 		}
 		_ = reg.RecordTurn(turncap.TurnRecord{
@@ -219,7 +225,6 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 		})
 		return
 	}
-	senderMM := strings.TrimSpace(w.senderMM)
 	if !nativeID.MatchString(senderMM) {
 		return
 	}

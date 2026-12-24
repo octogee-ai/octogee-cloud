@@ -94,6 +94,11 @@ func NewRegistry(cfg RegistryConfig) *Registry {
 	}
 }
 
+// HasSigner reports whether an Ed25519 turn capability signing key is configured.
+func (r *Registry) HasSigner() bool {
+	return r != nil && r.signer != nil
+}
+
 func turnKey(agentID, turnID string) string {
 	return agentID + "\x00" + turnID
 }

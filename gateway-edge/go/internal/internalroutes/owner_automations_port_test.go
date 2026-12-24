@@ -7,10 +7,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/turncap"
 )
 
 var deputyTenant = OwnerAutomationTenant{Slug: "alice", AgentID: "octogee-alice-coach", OwnerMattermostUserID: "aaaaaaaaaaaaaaaaaaaaaaaaaa", CoachChannelID: "bbbbbbbbbbbbbbbbbbbbbbbbbb"}
@@ -232,5 +236,87 @@ func TestOwnerAutomationDeputyRejectsMalformedRequestsBeforeAuthorization(t *tes
 	c.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"agentId":"octogee-bob-coach","action":"list","params":{}}`)))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("another tenant's agent: %d", rec.Code)
+	}
+}
+
+func TestOwnerAutomationsLegacyProofFallbackWhenNoTurnSignerConfigured(t *testing.T) {
+	sidecarTokenFile := filepath.Join(t.TempDir(), "sidecar-token")
+	if err := os.WriteFile(sidecarTokenFile, []byte("sidecar-jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawProof map[string]any
+	var sawTurnHeader string
+	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawTurnHeader = r.Header.Get(turncap.HeaderName)
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if sawTurnHeader != "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		proof, _ := payload["proof"].(map[string]any)
+		sawProof = proof
+		if proof == nil || proof["timestamp"] != "1700000000000" || proof["signature"] != "legacy-oa-sig" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"gatewayId":             "gw-legacy-1",
+			"slug":                  "alice",
+			"agentId":               "octogee-alice-coach",
+			"ownerMattermostUserId": deputyTenant.OwnerMattermostUserID,
+			"coachChannelId":        deputyTenant.CoachChannelID,
+		})
+	}))
+	t.Cleanup(broker.Close)
+
+	env := map[string]string{
+		"GATEWAY_ID":                        "gw-legacy-1",
+		"AUTOMATIONS_BROKER_URL":            broker.URL,
+		"OCTOGEE_SIDECAR_BROKER_TOKEN_PATH": sidecarTokenFile,
+	}
+	cron := &nativeCron{}
+	h := NewInternalOwnerAutomationsHandler(OwnerAutomationDeps{
+		Getenv:               func(k string) string { return env[k] },
+		Client:               broker.Client(),
+		TurnSignerConfigured: func() bool { return false },
+		CallRPC:              cron.call,
+	})
+
+	legacyBody := `{"agentId":"octogee-alice-coach","requestContext":{"channel":"mattermost","accountId":"alice-coach","requesterSenderId":"aaaaaaaaaaaaaaaaaaaaaaaaaa","nativeChannelId":"bbbbbbbbbbbbbbbbbbbbbbbbbb","to":"channel:bbbbbbbbbbbbbbbbbbbbbbbbbb"},"action":"list","params":{}}`
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(legacyBody))
+	req.Header.Set(proofTimestampHeader, "1700000000000")
+	req.Header.Set(proofSignatureHeader, "legacy-oa-sig")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on legacy owner-automation fallback with nil signer, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if sawTurnHeader != "" || sawProof == nil || sawProof["body"] != legacyBody {
+		t.Fatalf("expected legacy proof forwarded without turn token, got hdr=%q proof=%v", sawTurnHeader, sawProof)
+	}
+
+	// Invalid turn token MUST fail closed with 403 even when signer == nil.
+	sawProof = nil
+	badTokReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"agentId":"octogee-alice-coach","action":"list","params":{}}`))
+	badTokReq.Header.Set(proofTimestampHeader, "1700000000000")
+	badTokReq.Header.Set(proofSignatureHeader, "legacy-oa-sig")
+	badTokReq.Header.Set(turncap.HeaderName, "v1.invalid.tok")
+	badTokRec := httptest.NewRecorder()
+	h.ServeHTTP(badTokRec, badTokReq)
+	if badTokRec.Code != http.StatusForbidden || sawTurnHeader != "v1.invalid.tok" || sawProof != nil {
+		t.Fatalf("invalid turn token must fail closed (403), got code=%d hdr=%q proof=%v", badTokRec.Code, sawTurnHeader, sawProof)
+	}
+
+	// When TURN_CAPABILITY_ENFORCE=true, legacy requestContext + proof headers are rejected.
+	env["TURN_CAPABILITY_ENFORCE"] = "true"
+	enforcedReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(legacyBody))
+	enforcedReq.Header.Set(proofTimestampHeader, "1700000000000")
+	enforcedReq.Header.Set(proofSignatureHeader, "legacy-oa-sig")
+	enforcedRec := httptest.NewRecorder()
+	h.ServeHTTP(enforcedRec, enforcedReq)
+	if enforcedRec.Code != http.StatusBadRequest && enforcedRec.Code != http.StatusForbidden {
+		t.Fatalf("enforced mode must reject legacy owner-automation payload, got %d: %s", enforcedRec.Code, enforcedRec.Body.String())
 	}
 }

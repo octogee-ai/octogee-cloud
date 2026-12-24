@@ -15,7 +15,10 @@ import (
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 )
 
-type workspaceFixture struct{ *mockBrokerAllStore }
+type workspaceFixture struct {
+	*mockBrokerAllStore
+	channelsByMMID map[string]*platformstate.WorkspaceChannel
+}
 
 func (*workspaceFixture) ListProjectMembers(_ context.Context, slug, project, uid string) ([]platformstate.WorkspaceProjectMember, error) {
 	if slug == "alice" && uid == "member" {
@@ -24,25 +27,47 @@ func (*workspaceFixture) ListProjectMembers(_ context.Context, slug, project, ui
 	return nil, nil
 }
 
+func (f *workspaceFixture) FindChannelByMattermostID(_ context.Context, id string) (*platformstate.WorkspaceChannel, error) {
+	if f.channelsByMMID == nil {
+		return nil, nil
+	}
+	return f.channelsByMMID[id], nil
+}
+
 func workspaceBrokerFixture(t *testing.T) (*workspaceFixture, http.Handler, *turncap.Signer) {
 	t.Helper()
 	id, bad := int64(71), int64(1<<53)
 	gh := func(ready bool) map[string]any {
 		return map[string]any{"provider": "github", "owner": "org", "repo": "demo", "workingCopy": map[string]any{"id": strings.Repeat("a", 32), "repositoryId": float64(100), "ready": ready, "baseCommit": strings.Repeat("f", 40), "baseBranch": "main"}}
 	}
-	store := &workspaceFixture{&mockBrokerAllStore{
-		users:   map[string]*platformstate.PlatformUserRecord{"owner": {UID: "owner", Slug: strPtr("alice"), Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw1"}}, "member": {UID: "member"}, "other": {UID: "other"}},
-		ws:      map[string]*platformstate.WorkspaceRecord{"alice": {Slug: "alice", OwnerUID: "owner"}},
-		secrets: map[string]*platformstate.UserSecret{"owner:coachMattermost": {PersonalToken: "fixture-coach"}, "owner:projectAgentMattermost-demo": {PersonalToken: "fixture-agent"}, "owner:projectAgentMattermost-blank": {PersonalToken: "fixture-agent"}},
-		projs: map[string]*platformstate.WorkspaceProject{
-			"alice/demo":       {OwnerUID: "owner", GiteaRepoID: &id, Agent: map[string]any{}},
-			"alice/checkpoint": {OwnerUID: "owner", RepoSource: gh(true)},
-			"alice/github":     {OwnerUID: "owner", RepoSource: gh(false)},
-			"alice/blank":      {OwnerUID: "owner"},
-			"alice/invalid":    {OwnerUID: "owner", GiteaRepoID: &bad},
-			"alice/archive":    {OwnerUID: "owner", CommercialLifecycleStatus: strPtr("archived")},
+	demoSlug := "demo"
+	otherSlug := "other"
+	archivedAt := int64(1700000000000)
+	demoCh := strings.Repeat("c", 26)
+	generalCh := strings.Repeat("g", 26)
+	otherProjCh := strings.Repeat("o", 26)
+	archivedDemoCh := strings.Repeat("x", 26)
+	store := &workspaceFixture{
+		mockBrokerAllStore: &mockBrokerAllStore{
+			users:   map[string]*platformstate.PlatformUserRecord{"owner": {UID: "owner", Slug: strPtr("alice"), Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw1"}}, "member": {UID: "member"}, "other": {UID: "other"}},
+			ws:      map[string]*platformstate.WorkspaceRecord{"alice": {Slug: "alice", OwnerUID: "owner"}},
+			secrets: map[string]*platformstate.UserSecret{"owner:coachMattermost": {PersonalToken: "fixture-coach"}, "owner:projectAgentMattermost-demo": {PersonalToken: "fixture-agent"}, "owner:projectAgentMattermost-blank": {PersonalToken: "fixture-agent"}},
+			projs: map[string]*platformstate.WorkspaceProject{
+				"alice/demo":       {OwnerUID: "owner", GiteaRepoID: &id, Agent: map[string]any{}},
+				"alice/checkpoint": {OwnerUID: "owner", RepoSource: gh(true)},
+				"alice/github":     {OwnerUID: "owner", RepoSource: gh(false)},
+				"alice/blank":      {OwnerUID: "owner"},
+				"alice/invalid":    {OwnerUID: "owner", GiteaRepoID: &bad},
+				"alice/archive":    {OwnerUID: "owner", CommercialLifecycleStatus: strPtr("archived")},
+			},
 		},
-	}}
+		channelsByMMID: map[string]*platformstate.WorkspaceChannel{
+			demoCh:         {Scope: platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice", ProjectSlug: &demoSlug}, ChannelID: "general", MattermostChannelID: &demoCh},
+			generalCh:      {Scope: platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice"}, ChannelID: "general", MattermostChannelID: &generalCh},
+			otherProjCh:    {Scope: platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice", ProjectSlug: &otherSlug}, ChannelID: "general", MattermostChannelID: &otherProjCh},
+			archivedDemoCh: {Scope: platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice", ProjectSlug: &demoSlug}, ChannelID: "old", MattermostChannelID: &archivedDemoCh, ArchivedAt: &archivedAt},
+		},
+	}
 	for _, project := range store.projs {
 		active := true
 		project.OwnerActive = &active
@@ -203,6 +228,43 @@ func TestWorkspaceCommitProjects(t *testing.T) {
 	h.ServeHTTP(wEmptyAgent, reqEmptyAgent)
 	if wEmptyAgent.Code != http.StatusForbidden {
 		t.Errorf("empty agentId token got %d, want 403", wEmptyAgent.Code)
+	}
+
+	// Non-owner collaborator turn from #general, another project's channel, an archived project channel,
+	// or workspace coach agent MUST NOT mint commit proof for project "demo" (403).
+	for name, tc := range map[string]struct {
+		agent string
+		ch    string
+	}{
+		"workspace general channel": {"octogee-alice-proj-demo-coach", strings.Repeat("g", 26)},
+		"other project channel":     {"octogee-alice-proj-demo-coach", strings.Repeat("o", 26)},
+		"archived demo channel":     {"octogee-alice-proj-demo-coach", strings.Repeat("x", 26)},
+		"workspace coach agent":     {"octogee-alice-coach", strings.Repeat("c", 26)},
+	} {
+		tok, _, err := signer.Mint(turncap.Claims{
+			GatewayID:   "gw1",
+			WorkspaceID: "alice",
+			AgentID:     tc.agent,
+			ActorUID:    "member",
+			IsOwner:     false,
+			ChannelID:   tc.ch,
+			TurnID:      "turn-wc-origin-mismatch",
+			TaintClass:  turncap.TaintCollaborator,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"gatewayId": "gw1",
+			"target":    map[string]any{"agentId": tc.agent, "slug": "alice", "project": "demo"},
+		})
+		req := httptest.NewRequest("POST", "/internal/workspace-commit/verify-proof", strings.NewReader(string(payload)))
+		req.Header.Set(turncap.HeaderName, tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s: expected 403, got %d: %s", name, rec.Code, rec.Body.String())
+		}
 	}
 }
 

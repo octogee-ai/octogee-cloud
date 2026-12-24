@@ -217,7 +217,25 @@ func NewWorkspaceCommitProofBrokerHandler(deps AuthBrokersDeps) http.Handler {
 					return
 				}
 			} else {
-				if bound.OwnerUID == "" || reqProj == "" {
+				if bound.OwnerUID == "" || reqProj == "" || parsedProj != reqProj {
+					server.WriteError(w, http.StatusForbidden, "forbidden")
+					return
+				}
+				channelFinder, hasFinder := deps.Store.(interface {
+					FindChannelByMattermostID(context.Context, string) (*platformstate.WorkspaceChannel, error)
+				})
+				if !hasFinder {
+					server.WriteError(w, http.StatusForbidden, "forbidden")
+					return
+				}
+				originCh, cerr := channelFinder.FindChannelByMattermostID(r.Context(), claims.ChannelID)
+				if cerr != nil {
+					server.WriteError(w, 503, "proof_unavailable")
+					return
+				}
+				if originCh == nil || originCh.ArchivedAt != nil ||
+					originCh.Scope.WorkspaceSlug != reqSlug ||
+					originCh.Scope.ProjectSlug == nil || *originCh.Scope.ProjectSlug != reqProj {
 					server.WriteError(w, http.StatusForbidden, "forbidden")
 					return
 				}

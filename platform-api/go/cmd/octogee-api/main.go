@@ -1011,6 +1011,14 @@ func (a *authBrokersStoreAdapter) GetWorkspaceChannel(ctx context.Context, scope
 	return a.store.Workspaces.GetChannel(ctx, scope, channelID)
 }
 
+func (a *authBrokersStoreAdapter) FindChannelByMattermostID(ctx context.Context, id string) (*platformstate.WorkspaceChannel, error) {
+	return a.store.Workspaces.FindChannelByMattermostID(ctx, id)
+}
+
+func (a *authBrokersStoreAdapter) ListProjectMembers(ctx context.Context, workspaceSlug, projectSlug, uid string) ([]platformstate.WorkspaceProjectMember, error) {
+	return a.store.Workspaces.ListProjectMembers(ctx, workspaceSlug, projectSlug, uid)
+}
+
 type agentImportStoreAdapter struct {
 	store *platformstate.Store
 }
