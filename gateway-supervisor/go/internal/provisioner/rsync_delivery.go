@@ -487,13 +487,41 @@ func waitAppliedConfig(ctx context.Context, rpc GatewayRPCClient, followLatest b
 
 const importSecretAttempts = 3
 
-func otherUsersAuthProfile(owner DegradedSecretOwner, slug string) bool {
-	var id []string
-	if owner.OwnerKind != "account" || json.Unmarshal([]byte(owner.OwnerID), &id) != nil || len(id) != 2 {
+func otherUsersAgent(agentID, slug string) bool {
+	if slug == "" {
 		return false
 	}
-	agent := identity.ParseAgentID(filepath.Base(filepath.Dir(filepath.Dir(id[0]))))
+	agent := identity.ParseAgentID(agentID)
 	return agent.Kind != identity.AgentKindUnknown && agent.Username != slug
+}
+
+func otherUsersDegradedSecret(owner DegradedSecretOwner, slug string) bool {
+	switch owner.OwnerKind {
+	case "account":
+		var id []string
+		if json.Unmarshal([]byte(owner.OwnerID), &id) != nil || len(id) != 2 {
+			return false
+		}
+		return otherUsersAgent(filepath.Base(filepath.Dir(filepath.Dir(id[0]))), slug)
+	case "capability":
+		var agentID, pathSuffix string
+		if rest, ok := strings.CutPrefix(owner.OwnerID, "memory-provider:"); ok {
+			agentID, pathSuffix = rest, ".memory.search."
+		} else if rest, ok := strings.CutPrefix(owner.OwnerID, "agent-sandbox:"); ok {
+			agentID, pathSuffix = rest, ".sandbox.ssh."
+		} else {
+			return false
+		}
+		if !otherUsersAgent(agentID, slug) || len(owner.Paths) == 0 {
+			return false
+		}
+		prefix := "agents.entries." + agentID + pathSuffix
+		return !slices.ContainsFunc(owner.Paths, func(path string) bool {
+			return len(path) <= len(prefix) || !strings.HasPrefix(path, prefix)
+		})
+	default:
+		return false
+	}
 }
 
 // confirmSecrets reloads the gateway's secrets and proves the moved user's own
@@ -516,7 +544,7 @@ func (d *sharedDelivery) confirmSecrets(ctx context.Context) error {
 			return errUnconfirmed
 		}
 		if !slices.ContainsFunc(owners, func(owner DegradedSecretOwner) bool {
-			return !otherUsersAuthProfile(owner, d.scope.slug)
+			return !otherUsersDegradedSecret(owner, d.scope.slug)
 		}) {
 			return nil
 		}
