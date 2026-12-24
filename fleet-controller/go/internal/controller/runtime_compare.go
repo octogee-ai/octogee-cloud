@@ -16,11 +16,19 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
+//go:embed openclaw-gateway-process.cjs
+var gatewayProcess string
+
 //go:embed openclaw-launch.cjs
-var launchProbe string
+var launchScript string
 
 //go:embed openclaw-fingerprint.cjs
-var runtimeProbe string
+var runtimeScript string
+
+var (
+	launchProbe  = gatewayProcess + launchScript
+	runtimeProbe = gatewayProcess + runtimeScript
+)
 
 var runtimeProof = regexp.MustCompile("^[0-9a-f]{64}$")
 
