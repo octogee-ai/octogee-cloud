@@ -123,3 +123,5 @@ security workflows run recurring scans.
 ## License
 
 [MIT](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for adapted and bundled work.
+
+Built in public by [@ceckert](https://x.com/ceckert) · Follow the build on [X](https://x.com/ceckert) or [LinkedIn](https://www.linkedin.com/in/christophereckert).
