@@ -230,6 +230,30 @@ class DriverTest(unittest.TestCase):
                 server.stop.assert_called_once_with(0)
                 server.stop.return_value.wait.assert_called_once_with()
 
+    def test_start_failure_unlinks_socket_for_retry(self):
+        sock = self.path / "retry.sock"
+        real_server = workspace_driver.grpc.server
+        fail_once = True
+
+        def make_server(*args, **kwargs):
+            nonlocal fail_once
+            srv = real_server(*args, **kwargs)
+            if fail_once:
+                fail_once = False
+                srv.start = mock.Mock(side_effect=RuntimeError("start failed"))
+            return srv
+
+        with mock.patch("workspace_driver.grpc.server", side_effect=make_server):
+            with self.assertRaisesRegex(RuntimeError, "start failed"):
+                start_driver(sock, self.db)
+        self.assertFalse(workspace_driver.os.path.lexists(sock))
+        retried = start_driver(sock, self.db)
+        try:
+            self.assertTrue(sock.is_socket())
+        finally:
+            retried.stop(0).wait()
+            sock.unlink(missing_ok=True)
+
     def test_startup_identity_applies_before_first_driver_read(self):
         self.store().close()
         self.pin.verify(self.db)

@@ -2,6 +2,7 @@
 
 import ctypes
 from contextlib import contextmanager
+import errno
 import os
 import stat
 import sys
@@ -91,6 +92,7 @@ def workspace(base, *, adjust_mask=True):
         except OSError:
             pass
         raise
+    active_exc = None
     try:
         info = os.fstat(private)
         if expected is not None and not os.path.samestat(expected, info):
@@ -108,9 +110,9 @@ def workspace(base, *, adjust_mask=True):
                 raise PermissionError("rollback directory is not private")
         yield private, finish
     except BaseException as exc:
-        # Retain any claimed entry, annotate any RestoreError in the exception
-        # chain with its scratch-relative path, and skip rmdir whenever entries
-        # remain so ENOTEMPTY never masks the active failure or recovery path.
+        active_exc = exc
+        # Annotate any RestoreError in the exception chain with its
+        # scratch-relative path and keep the directory when retained.
         seen = set()
         pending = [exc]
         retained = False
@@ -127,17 +129,17 @@ def workspace(base, *, adjust_mask=True):
             pending.append(current.__context__)
             if isinstance(current, BaseExceptionGroup):
                 pending.extend(current.exceptions)
-        try:
-            has_entries = bool(os.listdir(private))
-        except OSError:
-            has_entries = True
-        if retained or has_entries:
+        if retained:
             cleanup = False
         raise
     finally:
         try:
             if cleanup:
-                finish()
+                try:
+                    finish()
+                except OSError as error:
+                    if active_exc is None or error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                        raise
         finally:
             os.close(private)
 

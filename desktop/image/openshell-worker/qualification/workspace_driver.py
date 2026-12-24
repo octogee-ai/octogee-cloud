@@ -209,15 +209,22 @@ def start_driver(socket_path: Path, database: Path, *, pin=None) -> grpc.Server:
         maximum_concurrent_rpcs=5,
         options=(("grpc.max_receive_message_length", 65536),),
     )
+    bound = False
     try:
         rpc.add_ComputeDriverServicer_to_server(
             _Driver(database, pin if pin is not None else InventoryPin()), server
         )
         if not server.add_insecure_port("unix:" + str(socket_path)):
             raise ValueError("failed to bind driver")
+        bound = True
         socket_path.chmod(0o600)
         server.start()
     except BaseException:
         server.stop(0).wait()
+        if bound:
+            try:
+                socket_path.unlink()
+            except FileNotFoundError:
+                pass
         raise
     return server
