@@ -344,6 +344,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 
 	namespace := namespaceFor(env)
+	gatewayNamespace := GatewayNamespaceFor(env)
 	target, authority, err := deploymentAuthority(env, namespace)
 	if err != nil {
 		return nil, err
@@ -393,9 +394,14 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		}
 	}
 
+	gatewayK8sClient := k8sClient
+	if k8sClient != nil && gatewayNamespace != "" && gatewayNamespace != namespace && k8sClient.Namespace != gatewayNamespace {
+		gatewayK8sClient = kube.NewClient(gatewayNamespace, k8sClient.Transport)
+	}
+
 	var informerCache *kube.FleetInformerCache
-	if k8sClient != nil {
-		informerCache = kube.NewFleetInformerCache(k8sClient, nowFn)
+	if gatewayK8sClient != nil {
+		informerCache = kube.NewFleetInformerCache(gatewayK8sClient, nowFn)
 	}
 
 	metrics := adminapi.NewMetricsRegistry()
@@ -463,10 +469,17 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 
 	var diagBatch func(context.Context, []string) (map[string]kube.GatewayPodDiagnostics, error)
 	if informerCache != nil {
-		diagBatch = func(_ context.Context, ids []string) (map[string]kube.GatewayPodDiagnostics, error) {
+		diagBatch = func(ctx context.Context, ids []string) (map[string]kube.GatewayPodDiagnostics, error) {
 			out := make(map[string]kube.GatewayPodDiagnostics, len(ids))
+			multiNS := gatewayNamespace != "" && gatewayNamespace != namespace
 			for _, id := range ids {
 				if diag, ok := informerCache.ReadGatewayPodDiagnostics(id); ok && diag != nil {
+					if multiNS && diag.TotalPods == 0 && diag.Status == kube.PodStatusMissing && k8sClient != nil {
+						if legacy, err := k8sClient.ObserveGatewayPodsInNamespace(ctx, namespace, id); err == nil && (legacy.TotalPods > 0 || legacy.Status != kube.PodStatusMissing) {
+							out[id] = legacy
+							continue
+						}
+					}
 					out[id] = *diag
 				}
 			}
@@ -492,7 +505,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Logger:    logger,
 		Now:       nowFn,
 	})
-	deployments := &deploymentReconciler{routinesDir: "/app/fleet-controller", emit: logFn, releaseEnvironment: releaseEnv, runner: helmRunner, cache: informerCache, store: store, env: env, namespace: namespace, chart: chartPath, chartFP: chartFP, metrics: metrics, logger: logger, now: nowFn}
+	deployments := &deploymentReconciler{routinesDir: "/app/fleet-controller", emit: logFn, releaseEnvironment: releaseEnv, runner: helmRunner, cache: informerCache, store: store, env: env, namespace: namespace, gatewayNamespace: gatewayNamespace, chart: chartPath, chartFP: chartFP, metrics: metrics, logger: logger, now: nowFn}
 	if project := env["GATEWAY_COMPUTE_PROJECT_ID"]; project != "" {
 		deployments.vm = compute.NewGCEVmClient(compute.NewComputeHTTPClient(project, &compute.MetadataTokenProvider{}, nil))
 	}
@@ -715,7 +728,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			ControllerStartedAt:            startedAtMs,
 			PlatformArtifact:               platformArtifact,
 			InstalledSharedRelease:         deployments.installedSharedRelease,
-			ObserveGatewayPods:             k8sClient.ObserveGatewayPods,
+			ObserveGatewayPods:             deployments.observeGatewayPods,
 			ReadGatewayPodDiagnosticsBatch: diagBatch,
 			ReviewBuilderOwnerProduct:      reviewProduct,
 			ReviewBuilderOwnerOpenShell:    reviewOpenShellProduct,
@@ -730,7 +743,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			ReadSizingKey: readSizingKey,
 			VerifyHome:    deployments.verifyHome,
 			ProvisionGatewayAuthSecret: func(ctx context.Context, id, sa string) error {
-				_, err := authEnsurer.EnsureGatewayAuthSecret(ctx, namespace, id, "", "")
+				_, err := authEnsurer.EnsureGatewayAuthSecret(ctx, gatewayNamespace, id, "", "")
 				return err
 			},
 			Log:      logFn,
@@ -743,10 +756,11 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if len(shortFP) > 12 {
 		shortFP = shortFP[:12]
 	}
-	logFn(fmt.Sprintf("[glm-controller] boot sha=%s oc=%s namespace=%s gatewayChart=%s chartFingerprint=%s",
+	logFn(fmt.Sprintf("[glm-controller] boot sha=%s oc=%s namespace=%s gatewayNamespace=%s gatewayChart=%s chartFingerprint=%s",
 		valueOr(env["BUILD_SHA"], "unknown"),
 		valueOr(env["OPENCLAW_VERSION"], "n/a"),
 		namespace,
+		gatewayNamespace,
 		filepath.Base(chartPath),
 		shortFP,
 	))
@@ -855,12 +869,67 @@ func (rt *Runtime) drain() {
 	}
 }
 
+func (d *deploymentReconciler) discoverGatewayNamespaces(ctx context.Context) map[string]string {
+	namespaces := d.gatewayNamespaces()
+	if len(namespaces) <= 1 {
+		return nil
+	}
+	out := map[string]string{}
+	if d.runner != nil {
+		if deployed, conflicts, err := d.readDeployedInstances(ctx); err == nil {
+			for id, inst := range deployed {
+				if conflicts[id] == nil {
+					out[id] = d.targetNamespaceFor(&inst)
+				}
+			}
+		}
+	}
+	if d.k8s != nil {
+		podNS := map[string]string{}
+		ambiguous := map[string]bool{}
+		for _, ns := range namespaces {
+			list, err := d.k8s.ListResources(ctx, "v1", "Pod", ns, "app=octogee-gateway")
+			if err != nil || list == nil {
+				continue
+			}
+			for _, p := range list.Items {
+				id := valueOr(p.Metadata.Labels["gateway-id"], p.Metadata.Labels["octogee.io/gateway-id"])
+				if id == "" {
+					continue
+				}
+				if prev, ok := podNS[id]; ok && prev != ns {
+					ambiguous[id] = true
+				} else {
+					podNS[id] = ns
+				}
+			}
+		}
+		for id, ns := range podNS {
+			if !ambiguous[id] && out[id] == "" {
+				out[id] = ns
+			}
+		}
+	}
+	return out
+}
+
 func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heartbeat.PollerDeps {
-	store, namespace, nowFn := d.store, d.namespace, d.now
+	store, nowFn := d.store, d.now
 	port := valueOr(d.env["FLEET_CONTROLLER_PORT"], "3003")
 	var records map[string]platformstate.FleetRegistryRecord
 	var isolated map[string]bool
-	client := &heartbeat.FleetStateClient{PrivateKey: d.env["FLEET_CONTROLLER_PRIVATE_KEY"], ResolveBaseURL: func(id string) string { return fleetURL(records[id], namespace, port) }, Logger: logger, Now: nowFn}
+	var nsMu sync.RWMutex
+	var gatewayNSByID map[string]string
+	resolveNS := func(id string) string {
+		nsMu.RLock()
+		ns := gatewayNSByID[id]
+		nsMu.RUnlock()
+		if ns != "" {
+			return ns
+		}
+		return d.gatewayNS()
+	}
+	client := &heartbeat.FleetStateClient{PrivateKey: d.env["FLEET_CONTROLLER_PRIVATE_KEY"], ResolveBaseURL: func(id string) string { return fleetURL(records[id], resolveNS(id), port) }, Logger: logger, Now: nowFn}
 	return heartbeat.PollerDeps{
 		ListGatewayIDs: func(ctx context.Context) ([]string, error) {
 			roots, err := store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
@@ -877,6 +946,10 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			for _, rec := range runtimes {
 				records[rec.GatewayID] = rec
 			}
+			discoveredNS := d.discoverGatewayNamespaces(ctx)
+			nsMu.Lock()
+			gatewayNSByID = discoveredNS
+			nsMu.Unlock()
 			for _, root := range roots {
 				if rec, ok := records[root.GatewayID]; ok && rec.Lifecycle != "retired" && (root.DesiredStatus == "running" || root.DesiredStatus == "draining") {
 					isolated[root.GatewayID] = root.GatewayClass == "isolated"
@@ -889,9 +962,10 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 		OwnsEviction:    func(_ context.Context, id string) (bool, error) { return isolated[id], nil },
 		EvictSlug:       d.evictDeparted,
 		WriteHeartbeat: func(ctx context.Context, id string, rec heartbeat.GatewayHeartbeatRecord) error {
-			report := heartbeatReport(id, namespace, rec)
+			ns := resolveNS(id)
+			report := heartbeatReport(id, ns, rec)
 			if runtime := records[id]; value(runtime.Runtime) == "gce-vm" {
-				report["internalUrl"] = fleetURL(runtime, namespace, "18789")
+				report["internalUrl"] = fleetURL(runtime, ns, "18789")
 			}
 			if sameHeartbeat(records[id].Heartbeat, report, nowFn().UnixMilli()) {
 				return nil

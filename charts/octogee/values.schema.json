@@ -2,10 +2,106 @@
   "$schema": "https://json-schema.org/draft-07/schema",
   "title": "octogee values",
   "type": "object",
+  "definitions": {
+    "isolatedNamespace": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "name": { "type": "string" },
+        "extraIngressPeerApps": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "cloudSqlProxySidecar": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "connectionName": { "type": "string" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "healthPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "usePrivateIp": { "type": "boolean" },
+        "autoIamAuthn": { "type": "boolean" },
+        "image": {
+          "type": "object",
+          "properties": {
+            "repository": { "type": "string" },
+            "tag": { "type": "string" },
+            "digest": { "type": "string" }
+          }
+        },
+        "resources": { "type": "object" }
+      }
+    }
+  },
   "properties": {
     "global": {
       "type": "object",
-      "properties": { "requireOwnerGrants": { "type": "boolean" } }
+      "properties": {
+        "requireOwnerGrants": { "type": "boolean" },
+        "gatewayNamespace": { "type": "string" },
+        "gatewayFleet": {
+          "type": "object",
+          "properties": {
+            "isolatedNamespace": { "$ref": "#/definitions/isolatedNamespace" }
+          }
+        }
+      }
+    },
+    "gatewayFleet": {
+      "type": "object",
+      "properties": {
+        "isolatedNamespace": { "$ref": "#/definitions/isolatedNamespace" }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {
+        "enforceDefaultDeny": { "type": "boolean" },
+        "nodeLocalDnsCidr": { "type": "string" },
+        "controlPlaneCidr": { "type": "string" },
+        "privateServicesCidr": { "type": "string" },
+        "serviceCidr": { "type": "string" },
+        "agentStorePostgresCidr": { "type": "string" },
+        "platformStatePostgresCidr": { "type": "string" }
+      }
+    },
+    "cloud-sql-proxy": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicas": { "type": "integer", "minimum": 0 },
+        "minAvailable": { "type": "integer", "minimum": 0 },
+        "connectionName": { "type": "string" },
+        "usePrivateIp": { "type": "boolean" },
+        "autoIamAuthn": { "type": "boolean" },
+        "extraInstances": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["connectionName", "port"],
+            "properties": {
+              "name": { "type": "string" },
+              "connectionName": { "type": "string", "minLength": 1 },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+            }
+          }
+        }
+      }
+    },
+    "octogee-api": {
+      "type": "object",
+      "properties": {
+        "cloudSqlProxySidecar": { "$ref": "#/definitions/cloudSqlProxySidecar" }
+      }
+    },
+    "glm-controller": {
+      "type": "object",
+      "properties": {
+        "gatewayNamespace": { "type": "string" },
+        "cloudSqlProxySidecar": { "$ref": "#/definitions/cloudSqlProxySidecar" }
+      }
     },
     "previewGateway": {
       "type": "object",

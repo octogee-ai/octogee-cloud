@@ -40,6 +40,10 @@ func (d *deploymentReconciler) checkMoveWrite(ctx context.Context, id string, re
 }
 
 func (d *deploymentReconciler) holdPending(ctx context.Context, root platformstate.GatewayRoot, rel *kube.DecodedHelmRelease, pending pendingReleases) (bool, error) {
+	return d.holdPendingInNamespace(ctx, root, d.gatewayNS(), rel, pending)
+}
+
+func (d *deploymentReconciler) holdPendingInNamespace(ctx context.Context, root platformstate.GatewayRoot, targetNS string, rel *kube.DecodedHelmRelease, pending pendingReleases) (bool, error) {
 	id := root.GatewayID
 	if rel == nil || !helm.PendingStatus(rel.Status) {
 		delete(pending, id)
@@ -73,7 +77,10 @@ func (d *deploymentReconciler) holdPending(ctx context.Context, root platformsta
 	if err := d.checkWrite(ctx, root); err != nil {
 		return true, err
 	}
-	if _, err := d.runner.RecoverRelease(ctx, d.namespace, id); err != nil {
+	if targetNS == "" {
+		targetNS = d.gatewayNS()
+	}
+	if _, err := d.runner.RecoverRelease(ctx, targetNS, id); err != nil {
 		return true, err
 	}
 	delete(pending, id)

@@ -6,11 +6,34 @@
 {{- fail "glm-controller.platformRelease.sourceSha must be the selected full 40-character immutable build SHA" -}}
 {{- end -}}
 {{- $sizingKeysUrl := .Values.productSizingKeysUrl -}}
+{{- $gatewayNamespace := .Values.gatewayNamespace | default ((.Values.global).gatewayNamespace | default "") -}}
+{{- if not $gatewayNamespace -}}
+{{- $globalIso := (((.Values.global | default dict).gatewayFleet | default dict).isolatedNamespace | default dict) -}}
+{{- $localIso := ((.Values.gatewayFleet | default dict).isolatedNamespace | default dict) -}}
+{{- if $globalIso.enabled -}}
+{{- $gatewayNamespace = $globalIso.name | default (printf "%s-gateways" .Release.Namespace) -}}
+{{- else if $localIso.enabled -}}
+{{- $gatewayNamespace = $localIso.name | default (printf "%s-gateways" .Release.Namespace) -}}
+{{- end -}}
+{{- end -}}
 {{- $productPod := dict -}}
 {{- with .Files.Get "product/pod.yaml" -}}
 {{- $productPod = tpl . $ | fromYaml -}}
 {{- with $productPod.Error }}{{ fail (printf "product/pod.yaml: %s" .) }}{{ end -}}
 {{- end }}
+{{- $productHasGatewayNamespace := false -}}
+{{- range ($productPod.env | default list) -}}
+{{- if eq .name "GATEWAY_NAMESPACE" -}}
+{{- $productHasGatewayNamespace = true -}}
+{{- end -}}
+{{- end -}}
+{{- $sidecar := .Values.cloudSqlProxySidecar | default dict -}}
+{{- $productHasSqlProxy := false -}}
+{{- range ($productPod.initContainers | default list) -}}
+{{- if eq .name "cloud-sql-proxy" -}}
+{{- $productHasSqlProxy = true -}}
+{{- end -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -62,6 +85,15 @@ spec:
         {{- end }}
         seccompProfile:
           type: RuntimeDefault
+      {{- if or (and $sidecar.enabled (not $productHasSqlProxy)) $productPod.initContainers }}
+      initContainers:
+        {{- with $productPod.initContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if and $sidecar.enabled (not $productHasSqlProxy) }}
+        {{- include "octogee.cloudSqlProxySidecar" $sidecar | nindent 8 }}
+        {{- end }}
+      {{- end }}
       containers:
         - name: glm-controller
           image: "{{ required "glm-controller.image.repository is required" .Values.image.repository }}:{{ required "glm-controller.image.tag is required" .Values.image.tag }}@{{ required "glm-controller.image.digest is required" .Values.image.digest }}"
@@ -134,6 +166,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            {{- if and $gatewayNamespace (not $productHasGatewayNamespace) }}
+            - name: GATEWAY_NAMESPACE
+              value: {{ $gatewayNamespace | quote }}
+            {{- end }}
             - name: LEADER_ELECTION_ENABLED
               value: {{ if hasKey (.Values.leaderElection | default dict) "enabled" }}{{ .Values.leaderElection.enabled | quote }}{{ else }}"true"{{ end }}
             - name: LEADER_ELECTION_LEASE_NAME

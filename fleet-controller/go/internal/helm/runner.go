@@ -53,6 +53,7 @@ type HelmInstance struct {
 	Enabled                         bool                            `json:"enabled"`
 	Image                           ImageSpec                       `json:"image"`
 	GatewayID                       string                          `json:"gatewayId"`
+	Namespace                       string                          `json:"namespace,omitempty"`
 	ChartFingerprint                string                          `json:"chartFingerprint,omitempty"`
 	DeploymentIntentFingerprint     string                          `json:"deploymentIntentFingerprint,omitempty"`
 	SharedRuntimeIntent             *SharedRuntimeIntentReceipt     `json:"sharedRuntimeIntent,omitempty"`

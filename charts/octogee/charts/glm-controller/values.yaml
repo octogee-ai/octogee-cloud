@@ -1,5 +1,25 @@
 replicaCount: 2
 
+# Optional isolated namespace where per-gateway Helm releases and pods run.
+# Leave empty to reconcile gateways in the control-plane release namespace, or
+# set global.gatewayNamespace / global.gatewayFleet.isolatedNamespace.enabled.
+gatewayNamespace: ""
+
+# Optional native Kubernetes sidecar (initContainer with restartPolicy: Always)
+# running Cloud SQL Auth Proxy v2 on 127.0.0.1.
+cloudSqlProxySidecar:
+  enabled: false
+  connectionName: ""
+  port: 5432
+  healthPort: 9090
+  usePrivateIp: true
+  autoIamAuthn: true
+  image:
+    repository: gcr.io/cloud-sql-connectors/cloud-sql-proxy
+    tag: "2.27.0"
+    digest: "sha256:7d156a5c466e31596afd6c8ed134f19c207a297418392fdad2686524ca4e7a3c"
+  resources: {}
+
 # Optional accepted Compute image for new, empty Builder VMs only.
 # See desktop/image/README.md. Keep the GCE image ID a quoted decimal string.
 freshBuilderImage: {}

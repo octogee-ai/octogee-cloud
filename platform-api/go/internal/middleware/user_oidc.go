@@ -9,8 +9,10 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -25,45 +27,400 @@ import (
 )
 
 const (
-	firebaseIssuerPrefix          = "https://securetoken.google.com/"
-	defaultFirebaseRevocationURL  = "https://identitytoolkit.googleapis.com/v1/accounts:lookup"
-	defaultRevocationCacheTTL     = 15 * time.Second
-	defaultRevocationCacheEntries = 10000
-	gceMetadataAccessTokenURL     = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+	defaultGoogleIdentityToolkitRevocationURL = "https://identitytoolkit.googleapis.com/v1/accounts:lookup"
+	googleSecureTokenIssuerPrefix             = "https://securetoken.google.com/"
+	defaultRevocationCacheTTL                 = 15 * time.Second
+	defaultRevocationCacheEntries             = 10000
+	defaultRevocationUpstreamTimeout          = 10 * time.Second
+	gceMetadataAccessTokenURL                 = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
 )
 
 var errUserCredential = errors.New("invalid user identity")
 var ErrIdentityService = errors.New("identity verification unavailable")
 
-type revocationState struct {
-	disabled   bool
-	validSince int64
-	expiresAt  time.Time
+// RevocationStatus describes whether a subject's previously issued tokens are revoked.
+type RevocationStatus struct {
+	Disabled   bool  `json:"disabled"`
+	ValidSince int64 `json:"validSince"`
 }
 
-type userVerifier struct {
-	issuer, audience, jwks, mm string
-	db                         *platformstate.Store
-	client                     *http.Client
-	now                        func() time.Time
-	mu                         sync.Mutex
-	keys                       []identityKey
-	fetched, expires           time.Time
-
-	revocationURL        string
-	revocationTTL        time.Duration
-	revocationMaxEntries int
-	tokenSource          func(ctx context.Context) (string, error)
-	revMu                sync.Mutex
-	revCache             map[string]revocationState
-	revOrder             []string
+// RevocationChecker checks whether a verified OIDC token or subject has been revoked.
+type RevocationChecker interface {
+	Check(ctx context.Context, rawToken string, subject string) (RevocationStatus, error)
 }
 
-func (v *userVerifier) clock() time.Time {
-	if v.now != nil {
-		return v.now()
+// RevocationCheckerFunc adapts a function to the RevocationChecker interface.
+type RevocationCheckerFunc func(ctx context.Context, rawToken string, subject string) (RevocationStatus, error)
+
+func (f RevocationCheckerFunc) Check(ctx context.Context, rawToken string, subject string) (RevocationStatus, error) {
+	return f(ctx, rawToken, subject)
+}
+
+// BearerTokenSource produces a bearer token for authenticated revocation lookups.
+type BearerTokenSource func(ctx context.Context) (string, error)
+
+// CachedRevocationOptions configures CachedRevocationChecker.
+type CachedRevocationOptions struct {
+	TTL        time.Duration
+	MaxEntries int
+	Now        func() time.Time
+}
+
+type cachedRevocationEntry struct {
+	status    RevocationStatus
+	seq       uint64
+	expiresAt time.Time
+}
+
+type inflightRevocation struct {
+	done      chan struct{}
+	seq       uint64
+	startedAt time.Time
+	status    RevocationStatus
+	err       error
+}
+
+// CachedRevocationChecker caches revocation statuses per subject with bounded
+// TTL, FIFO eviction, per-subject in-flight coalescing, and monotonic ordering
+// so slower pre-revocation lookups cannot overwrite newer cached state.
+type CachedRevocationChecker struct {
+	inner      RevocationChecker
+	ttl        time.Duration
+	maxEntries int
+	now        func() time.Time
+
+	mu       sync.Mutex
+	seq      uint64
+	entries  map[string]cachedRevocationEntry
+	order    []string
+	inflight map[string]*inflightRevocation
+}
+
+func NewCachedRevocationChecker(inner RevocationChecker, opts CachedRevocationOptions) *CachedRevocationChecker {
+	ttl := opts.TTL
+	if ttl <= 0 {
+		ttl = defaultRevocationCacheTTL
+	}
+	maxEntries := opts.MaxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultRevocationCacheEntries
+	}
+	return &CachedRevocationChecker{
+		inner:      inner,
+		ttl:        ttl,
+		maxEntries: maxEntries,
+		now:        opts.Now,
+		entries:    make(map[string]cachedRevocationEntry),
+		inflight:   make(map[string]*inflightRevocation),
+	}
+}
+
+func (c *CachedRevocationChecker) clock() time.Time {
+	if c.now != nil {
+		return c.now()
 	}
 	return time.Now()
+}
+
+func (c *CachedRevocationChecker) Len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries)
+}
+
+func (c *CachedRevocationChecker) Check(ctx context.Context, rawToken, subject string) (RevocationStatus, error) {
+	if c.inner == nil {
+		return RevocationStatus{}, nil
+	}
+	now := c.clock()
+	tokenSum := sha256.Sum256([]byte(rawToken))
+	inflightKey := subject + "\x00" + hex.EncodeToString(tokenSum[:])
+
+	c.mu.Lock()
+	if cached, ok := c.entries[subject]; ok && cached.expiresAt.After(now) {
+		c.mu.Unlock()
+		return cached.status, nil
+	}
+	if active, ok := c.inflight[inflightKey]; ok && active.startedAt.Add(c.ttl).After(now) {
+		c.mu.Unlock()
+		select {
+		case <-active.done:
+			return active.status, active.err
+		case <-ctx.Done():
+			return RevocationStatus{}, fmt.Errorf("%w: %v", ErrIdentityService, ctx.Err())
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return RevocationStatus{}, fmt.Errorf("%w: %v", ErrIdentityService, err)
+	}
+	if c.inflight == nil {
+		c.inflight = make(map[string]*inflightRevocation)
+	}
+	c.seq++
+	call := &inflightRevocation{
+		done:      make(chan struct{}),
+		seq:       c.seq,
+		startedAt: now,
+	}
+	c.inflight[inflightKey] = call
+	c.mu.Unlock()
+
+	go func() {
+		upstreamCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultRevocationUpstreamTimeout)
+		defer cancel()
+		status, err := c.inner.Check(upstreamCtx, rawToken, subject)
+
+		c.mu.Lock()
+		if c.inflight[inflightKey] == call {
+			delete(c.inflight, inflightKey)
+		}
+		if err == nil {
+			if c.entries == nil {
+				c.entries = make(map[string]cachedRevocationEntry)
+			}
+			finishedAt := c.clock()
+			prev, exists := c.entries[subject]
+			if exists && prev.seq > call.seq {
+				if prev.expiresAt.After(finishedAt) {
+					status = prev.status
+				}
+			} else {
+				if !exists {
+					c.order = append(c.order, subject)
+				}
+				c.entries[subject] = cachedRevocationEntry{
+					status:    status,
+					seq:       call.seq,
+					expiresAt: finishedAt.Add(c.ttl),
+				}
+				for len(c.entries) > c.maxEntries && len(c.order) > 0 {
+					oldest := c.order[0]
+					c.order[0] = ""
+					c.order = c.order[1:]
+					delete(c.entries, oldest)
+				}
+				if cap(c.order) > c.maxEntries*2 && len(c.order) <= c.maxEntries {
+					compacted := make([]string, len(c.order))
+					copy(compacted, c.order)
+					c.order = compacted
+				}
+			}
+		}
+		call.status = status
+		call.err = err
+		close(call.done)
+		c.mu.Unlock()
+	}()
+
+	select {
+	case <-call.done:
+		return call.status, call.err
+	case <-ctx.Done():
+		return RevocationStatus{}, fmt.Errorf("%w: %v", ErrIdentityService, ctx.Err())
+	}
+}
+
+func validateHTTPSURL(raw, fieldName string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		return "", errors.New("invalid " + fieldName)
+	}
+	return trimmed, nil
+}
+
+func defaultIdentityHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout:       5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+func parseFlexibleUnixSeconds(raw json.RawMessage) (int64, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return 0, err
+		}
+		if strings.TrimSpace(s) == "" {
+			return 0, nil
+		}
+		return strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	}
+	var n int64
+	if err := json.Unmarshal(trimmed, &n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// HTTPRevocationChecker performs generic JSON revocation checks against an HTTPS endpoint.
+// Request JSON: {"token": "<rawToken>", "subject": "<subject>"}.
+// Response JSON: {"subject": "<optional>", "disabled": <bool>, "validSince": <unixSeconds|string>}.
+type HTTPRevocationChecker struct {
+	endpoint    string
+	client      *http.Client
+	tokenSource BearerTokenSource
+}
+
+func NewHTTPRevocationChecker(endpoint string, client *http.Client, tokenSource BearerTokenSource) (*HTTPRevocationChecker, error) {
+	validated, err := validateHTTPSURL(endpoint, "revocation URL")
+	if err != nil {
+		return nil, err
+	}
+	if client == nil {
+		client = defaultIdentityHTTPClient()
+	}
+	return &HTTPRevocationChecker{
+		endpoint:    validated,
+		client:      client,
+		tokenSource: tokenSource,
+	}, nil
+}
+
+func (h *HTTPRevocationChecker) Check(ctx context.Context, rawToken, subject string) (RevocationStatus, error) {
+	payload, _ := json.Marshal(map[string]string{
+		"token":   rawToken,
+		"subject": subject,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return RevocationStatus{}, ErrIdentityService
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if h.tokenSource != nil {
+		tok, tErr := h.tokenSource(ctx)
+		if tErr != nil {
+			return RevocationStatus{}, ErrIdentityService
+		}
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	}
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return RevocationStatus{}, ErrIdentityService
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound {
+		return RevocationStatus{}, errUserCredential
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return RevocationStatus{}, ErrIdentityService
+	}
+	var out struct {
+		Subject    string          `json:"subject"`
+		Disabled   *bool           `json:"disabled"`
+		ValidSince json.RawMessage `json:"validSince"`
+	}
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&out); err != nil || out.Disabled == nil {
+		return RevocationStatus{}, ErrIdentityService
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return RevocationStatus{}, ErrIdentityService
+	}
+	if out.Subject != "" && out.Subject != subject {
+		return RevocationStatus{}, ErrIdentityService
+	}
+	validSince, err := parseFlexibleUnixSeconds(out.ValidSince)
+	if err != nil {
+		return RevocationStatus{}, ErrIdentityService
+	}
+	return RevocationStatus{
+		Disabled:   *out.Disabled,
+		ValidSince: validSince,
+	}, nil
+}
+
+// GoogleIdentityToolkitRevocationChecker is an opt-in adapter for the Google
+// Identity Toolkit v1 accounts:lookup API.
+type GoogleIdentityToolkitRevocationChecker struct {
+	endpoint    string
+	client      *http.Client
+	tokenSource BearerTokenSource
+}
+
+func NewGoogleIdentityToolkitRevocationChecker(endpoint string, client *http.Client, tokenSource BearerTokenSource) (*GoogleIdentityToolkitRevocationChecker, error) {
+	if strings.TrimSpace(endpoint) == "" {
+		endpoint = defaultGoogleIdentityToolkitRevocationURL
+	}
+	validated, err := validateHTTPSURL(endpoint, "Google Identity Toolkit revocation URL")
+	if err != nil {
+		return nil, err
+	}
+	if client == nil {
+		client = defaultIdentityHTTPClient()
+	}
+	return &GoogleIdentityToolkitRevocationChecker{
+		endpoint:    validated,
+		client:      client,
+		tokenSource: tokenSource,
+	}, nil
+}
+
+func (g *GoogleIdentityToolkitRevocationChecker) Check(ctx context.Context, rawToken, subject string) (RevocationStatus, error) {
+	payload, _ := json.Marshal(map[string]string{"idToken": rawToken})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return RevocationStatus{}, ErrIdentityService
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if g.tokenSource != nil {
+		tok, tErr := g.tokenSource(ctx)
+		if tErr != nil {
+			return RevocationStatus{}, ErrIdentityService
+		}
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	}
+	resp, err := g.client.Do(req)
+	if err != nil {
+		return RevocationStatus{}, ErrIdentityService
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound {
+		return RevocationStatus{}, errUserCredential
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return RevocationStatus{}, ErrIdentityService
+	}
+	var out struct {
+		Users []struct {
+			LocalID    string `json:"localId"`
+			Disabled   bool   `json:"disabled"`
+			ValidSince string `json:"validSince"`
+		} `json:"users"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+		return RevocationStatus{}, ErrIdentityService
+	}
+	if len(out.Users) == 0 {
+		return RevocationStatus{}, errUserCredential
+	}
+	u := out.Users[0]
+	if u.LocalID != "" && u.LocalID != subject {
+		return RevocationStatus{}, ErrIdentityService
+	}
+	var validSince int64
+	if u.ValidSince != "" {
+		parsed, pErr := strconv.ParseInt(u.ValidSince, 10, 64)
+		if pErr != nil {
+			return RevocationStatus{}, ErrIdentityService
+		}
+		validSince = parsed
+	}
+	return RevocationStatus{
+		Disabled:   u.Disabled,
+		ValidSince: validSince,
+	}, nil
 }
 
 type gceMetadataTokenSource struct {
@@ -112,6 +469,38 @@ func (g *gceMetadataTokenSource) Token(ctx context.Context) (string, error) {
 	g.expiry = time.Now().Add(ttl)
 	g.mu.Unlock()
 	return out.AccessToken, nil
+}
+
+// UserVerifierOptions configures NewUserVerifier.
+type UserVerifierOptions struct {
+	Issuer            string
+	Audience          string
+	JWKSURI           string
+	ChatBaseURL       string
+	Store             *platformstate.Store
+	LookupUser        func(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
+	HTTPClient        *http.Client
+	Clock             func() time.Time
+	RevocationChecker RevocationChecker
+}
+
+type userVerifier struct {
+	issuer, audience, jwks, mm string
+	db                         *platformstate.Store
+	lookupUser                 func(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
+	client                     *http.Client
+	now                        func() time.Time
+	mu                         sync.Mutex
+	keys                       []identityKey
+	fetched, expires           time.Time
+	revocationChecker          RevocationChecker
+}
+
+func (v *userVerifier) clock() time.Time {
+	if v.now != nil {
+		return v.now()
+	}
+	return time.Now()
 }
 
 type identityKey struct {
@@ -172,9 +561,10 @@ func (v *userVerifier) signingKeys(ctx context.Context, alg, kid string) ([]iden
 		}
 		return keys
 	}
-	if time.Now().Before(v.expires) {
+	now := v.clock()
+	if now.Before(v.expires) {
 		cached := selectKeys()
-		if len(cached) > 0 || time.Since(v.fetched) < 30*time.Second {
+		if len(cached) > 0 || now.Sub(v.fetched) < 30*time.Second {
 			return cached, nil
 		}
 	}
@@ -188,7 +578,7 @@ func (v *userVerifier) signingKeys(ctx context.Context, alg, kid string) ([]iden
 	}
 	defer resp.Body.Close()
 	var body struct{ Keys []jwk }
-	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body) != nil {
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body) != nil {
 		return nil, ErrIdentityService
 	}
 	var keys []identityKey
@@ -201,7 +591,7 @@ func (v *userVerifier) signingKeys(ctx context.Context, alg, kid string) ([]iden
 		return nil, ErrIdentityService
 	}
 	v.keys = keys
-	v.fetched = time.Now()
+	v.fetched = v.clock()
 	v.expires = v.fetched.Add(cacheDuration(resp.Header.Get("Cache-Control")))
 	return selectKeys(), nil
 }
@@ -221,6 +611,7 @@ func matchesAudience(aud any, expected string) bool {
 	}
 	return found
 }
+
 func (v *userVerifier) verifyOIDC(ctx context.Context, parts []string) (AuthUser, error) {
 	var h struct{ Alg, Kid string }
 	header, e1 := base64.RawURLEncoding.DecodeString(parts[0])
@@ -255,125 +646,24 @@ func (v *userVerifier) verifyOIDC(ctx context.Context, parts []string) (AuthUser
 	if !verified || json.Unmarshal(body, &c) != nil || c.Iss != v.issuer || !matchesAudience(c.Aud, v.audience) || c.Exp <= now || c.Iat > now+300 || c.Nbf != nil && *c.Nbf > now || strings.TrimSpace(c.Sub) == "" || len(c.Sub) > 128 || strings.Contains(c.Sub, "/") {
 		return AuthUser{}, errUserCredential
 	}
-	if v.revocationURL != "" {
-		if err := v.checkRevocation(ctx, strings.Join(parts, "."), c.Sub, c.Iat, c.AuthTime); err != nil {
-			return AuthUser{}, err
+	if v.revocationChecker != nil {
+		status, rErr := v.revocationChecker.Check(ctx, strings.Join(parts, "."), c.Sub)
+		if rErr != nil {
+			return AuthUser{}, rErr
+		}
+		if status.Disabled {
+			return AuthUser{}, errUserCredential
+		}
+		if status.ValidSince > 0 {
+			if (c.Iat > 0 && c.Iat < status.ValidSince) || (c.AuthTime != nil && *c.AuthTime < status.ValidSince) {
+				return AuthUser{}, errUserCredential
+			}
 		}
 	}
 	if !c.EmailVerified {
 		c.Email = ""
 	}
 	return AuthUser{UID: c.Sub, Email: strings.ToLower(strings.TrimSpace(c.Email)), Name: c.Name, AuthTime: c.AuthTime}, nil
-}
-
-func (v *userVerifier) checkRevocation(ctx context.Context, rawToken, uid string, iat int64, authTime *int64) error {
-	eval := func(state revocationState) error {
-		if state.disabled {
-			return errUserCredential
-		}
-		if state.validSince > 0 {
-			if (iat > 0 && iat < state.validSince) || (authTime != nil && *authTime < state.validSince) {
-				return errUserCredential
-			}
-		}
-		return nil
-	}
-
-	now := v.clock()
-	ttl := v.revocationTTL
-	if ttl <= 0 {
-		ttl = defaultRevocationCacheTTL
-	}
-	v.revMu.Lock()
-	if v.revCache != nil {
-		if cached, ok := v.revCache[uid]; ok && cached.expiresAt.After(now) {
-			v.revMu.Unlock()
-			return eval(cached)
-		}
-	}
-	v.revMu.Unlock()
-
-	payload, _ := json.Marshal(map[string]string{"idToken": rawToken})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, v.revocationURL, bytes.NewReader(payload))
-	if err != nil {
-		return ErrIdentityService
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if v.tokenSource != nil {
-		tok, tErr := v.tokenSource(ctx)
-		if tErr != nil {
-			return ErrIdentityService
-		}
-		if tok != "" {
-			req.Header.Set("Authorization", "Bearer "+tok)
-		}
-	}
-	resp, err := v.client.Do(req)
-	if err != nil {
-		return ErrIdentityService
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound {
-		return errUserCredential
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ErrIdentityService
-	}
-	var out struct {
-		Users []struct {
-			LocalID    string `json:"localId"`
-			Disabled   bool   `json:"disabled"`
-			ValidSince string `json:"validSince"`
-		} `json:"users"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
-		return ErrIdentityService
-	}
-	if len(out.Users) == 0 {
-		return errUserCredential
-	}
-	u := out.Users[0]
-	if u.LocalID != "" && u.LocalID != uid {
-		return ErrIdentityService
-	}
-	var validSince int64
-	if u.ValidSince != "" {
-		parsed, pErr := strconv.ParseInt(u.ValidSince, 10, 64)
-		if pErr != nil {
-			return ErrIdentityService
-		}
-		validSince = parsed
-	}
-	state := revocationState{
-		disabled:   u.Disabled,
-		validSince: validSince,
-		expiresAt:  v.clock().Add(ttl),
-	}
-	maxEntries := v.revocationMaxEntries
-	if maxEntries <= 0 {
-		maxEntries = defaultRevocationCacheEntries
-	}
-	v.revMu.Lock()
-	if v.revCache == nil {
-		v.revCache = make(map[string]revocationState)
-	}
-	if _, exists := v.revCache[uid]; !exists {
-		v.revOrder = append(v.revOrder, uid)
-	}
-	v.revCache[uid] = state
-	for len(v.revCache) > maxEntries && len(v.revOrder) > 0 {
-		oldest := v.revOrder[0]
-		v.revOrder[0] = ""
-		v.revOrder = v.revOrder[1:]
-		delete(v.revCache, oldest)
-	}
-	if cap(v.revOrder) > maxEntries*2 && len(v.revOrder) <= maxEntries {
-		compacted := make([]string, len(v.revOrder))
-		copy(compacted, v.revOrder)
-		v.revOrder = compacted
-	}
-	v.revMu.Unlock()
-	return eval(state)
 }
 
 func (v *userVerifier) verify(ctx context.Context, token string) (AuthUser, error) {
@@ -389,9 +679,16 @@ func (v *userVerifier) verify(ctx context.Context, token string) (AuthUser, erro
 		if err != nil {
 			return AuthUser{}, err
 		}
-		record, err = v.db.Users.Get(ctx, user.UID)
+		switch {
+		case v.lookupUser != nil:
+			record, err = v.lookupUser(ctx, user.UID)
+		case v.db != nil:
+			record, err = v.db.Users.Get(ctx, user.UID)
+		default:
+			return AuthUser{}, ErrIdentityService
+		}
 	} else if v.mm != "" {
-		req, e := http.NewRequestWithContext(ctx, "GET", v.mm+"/api/v4/users/me", nil)
+		req, e := http.NewRequestWithContext(ctx, http.MethodGet, v.mm+"/api/v4/users/me", nil)
 		if e != nil {
 			return user, ErrIdentityService
 		}
@@ -405,8 +702,11 @@ func (v *userVerifier) verify(ctx context.Context, token string) (AuthUser, erro
 			ID      string
 			Deleted int64 `json:"delete_at"`
 		}
-		if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&me) != nil || me.ID == "" || me.Deleted != 0 {
+		if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&me) != nil || me.ID == "" || me.Deleted != 0 {
 			return user, errUserCredential
+		}
+		if v.db == nil {
+			return AuthUser{}, ErrIdentityService
 		}
 		record, err = v.db.Users.FindByMattermostUserID(ctx, me.ID)
 	} else {
@@ -426,40 +726,116 @@ func (v *userVerifier) verify(ctx context.Context, token string) (AuthUser, erro
 	return user, nil
 }
 
+func newUserVerifier(opts UserVerifierOptions) (*userVerifier, error) {
+	client := opts.HTTPClient
+	if client == nil {
+		client = defaultIdentityHTTPClient()
+	}
+	v := &userVerifier{
+		issuer:            strings.TrimSpace(opts.Issuer),
+		audience:          strings.TrimSpace(opts.Audience),
+		jwks:              strings.TrimSpace(opts.JWKSURI),
+		mm:                strings.TrimRight(strings.TrimSpace(opts.ChatBaseURL), "/"),
+		db:                opts.Store,
+		lookupUser:        opts.LookupUser,
+		client:            client,
+		now:               opts.Clock,
+		revocationChecker: opts.RevocationChecker,
+	}
+	if v.issuer != "" || v.audience != "" || v.jwks != "" {
+		if _, err := validateHTTPSURL(v.jwks, "USER_OIDC_JWKS_URI"); err != nil || v.issuer == "" || v.audience == "" {
+			return nil, errors.New("incomplete user OIDC configuration")
+		}
+	}
+	return v, nil
+}
+
+// NewUserVerifier constructs a generic OIDC user TokenVerifier with optional pluggable revocation checking.
+func NewUserVerifier(opts UserVerifierOptions) (TokenVerifier, error) {
+	v, err := newUserVerifier(opts)
+	if err != nil {
+		return nil, err
+	}
+	return v.verify, nil
+}
+
+func newUserVerifierFromEnv(db *platformstate.Store) (*userVerifier, error) {
+	client := defaultIdentityHTTPClient()
+	issuer := strings.TrimSpace(os.Getenv("USER_OIDC_ISSUER"))
+	var checker RevocationChecker
+	if strings.TrimSpace(os.Getenv("USER_OIDC_CHECK_REVOKED")) != "false" {
+		provider := strings.ToLower(strings.TrimSpace(os.Getenv("USER_OIDC_REVOCATION_PROVIDER")))
+		explicitURL := strings.TrimSpace(os.Getenv("USER_OIDC_REVOCATION_URL"))
+
+		if provider == "" && (explicitURL != "" || strings.HasPrefix(issuer, googleSecureTokenIssuerPrefix)) {
+			provider = "google-identity-toolkit"
+		}
+
+		var rawChecker RevocationChecker
+		var err error
+		switch provider {
+		case "":
+		case "http":
+			if explicitURL == "" {
+				return nil, errors.New("USER_OIDC_REVOCATION_URL is required when USER_OIDC_REVOCATION_PROVIDER=http")
+			}
+			rawChecker, err = NewHTTPRevocationChecker(explicitURL, client, nil)
+			if err != nil {
+				return nil, errors.New("invalid USER_OIDC_REVOCATION_URL")
+			}
+		case "google-identity-toolkit":
+			if strings.TrimSpace(os.Getenv("FIREBASE_AUTH_EMULATOR_HOST")) != "" && explicitURL == "" {
+				return nil, errors.New("FIREBASE_AUTH_EMULATOR_HOST is not supported for Google Identity Toolkit revocation checks (set USER_OIDC_CHECK_REVOKED=false or an explicit HTTPS USER_OIDC_REVOCATION_URL)")
+			}
+			var tokenSrc BearerTokenSource
+			if explicitURL == "" || explicitURL == defaultGoogleIdentityToolkitRevocationURL {
+				tokenSrc = (&gceMetadataTokenSource{client: client}).Token
+			}
+			rawChecker, err = NewGoogleIdentityToolkitRevocationChecker(explicitURL, client, tokenSrc)
+			if err != nil {
+				return nil, errors.New("invalid USER_OIDC_REVOCATION_URL")
+			}
+		default:
+			return nil, errors.New("unsupported USER_OIDC_REVOCATION_PROVIDER")
+		}
+
+		if rawChecker != nil {
+			cacheOpts := CachedRevocationOptions{
+				TTL:        defaultRevocationCacheTTL,
+				MaxEntries: defaultRevocationCacheEntries,
+			}
+			if rawTTL := strings.TrimSpace(os.Getenv("USER_OIDC_REVOCATION_CACHE_TTL_MS")); rawTTL != "" {
+				if ms, err := strconv.Atoi(rawTTL); err == nil && ms > 0 {
+					cacheOpts.TTL = time.Duration(ms) * time.Millisecond
+				}
+			}
+			if rawMax := strings.TrimSpace(os.Getenv("USER_OIDC_REVOCATION_CACHE_MAX_ENTRIES")); rawMax != "" {
+				if n, err := strconv.Atoi(rawMax); err == nil && n > 0 {
+					cacheOpts.MaxEntries = n
+				}
+			}
+			checker = NewCachedRevocationChecker(rawChecker, cacheOpts)
+		}
+	}
+
+	return newUserVerifier(UserVerifierOptions{
+		Issuer:            issuer,
+		Audience:          os.Getenv("USER_OIDC_AUDIENCE"),
+		JWKSURI:           os.Getenv("USER_OIDC_JWKS_URI"),
+		ChatBaseURL:       os.Getenv("MM_INTERNAL_URL"),
+		Store:             db,
+		HTTPClient:        client,
+		RevocationChecker: checker,
+	})
+}
+
 func UserVerifierFromEnv(db *platformstate.Store) (TokenVerifier, error) {
 	if remote := DefaultTokenVerifierFromEnv(nil); remote != nil {
 		return remote, nil
 	}
-	v := &userVerifier{
-		issuer: strings.TrimSpace(os.Getenv("USER_OIDC_ISSUER")), audience: strings.TrimSpace(os.Getenv("USER_OIDC_AUDIENCE")), jwks: strings.TrimSpace(os.Getenv("USER_OIDC_JWKS_URI")), mm: strings.TrimRight(strings.TrimSpace(os.Getenv("MM_INTERNAL_URL")), "/"),
-		db: db, client: &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-	}
-	if v.issuer != "" || v.audience != "" || v.jwks != "" {
-		u, err := url.Parse(v.jwks)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || v.issuer == "" || v.audience == "" {
-			return nil, errors.New("incomplete user OIDC configuration")
-		}
-	}
-	if strings.TrimSpace(os.Getenv("USER_OIDC_CHECK_REVOKED")) != "false" {
-		if explicitURL := strings.TrimSpace(os.Getenv("USER_OIDC_REVOCATION_URL")); explicitURL != "" {
-			u, err := url.Parse(explicitURL)
-			if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
-				return nil, errors.New("invalid USER_OIDC_REVOCATION_URL")
-			}
-			v.revocationURL = explicitURL
-		} else if strings.HasPrefix(v.issuer, firebaseIssuerPrefix) {
-			if emu := strings.TrimSpace(os.Getenv("FIREBASE_AUTH_EMULATOR_HOST")); emu != "" {
-				v.revocationURL = "http://" + strings.TrimRight(emu, "/") + "/identitytoolkit.googleapis.com/v1/accounts:lookup"
-			} else {
-				v.revocationURL = defaultFirebaseRevocationURL
-				v.tokenSource = (&gceMetadataTokenSource{client: v.client}).Token
-			}
-		}
-	}
-	if rawTTL := strings.TrimSpace(os.Getenv("USER_OIDC_REVOCATION_CACHE_TTL_MS")); rawTTL != "" {
-		if ms, err := strconv.Atoi(rawTTL); err == nil && ms > 0 {
-			v.revocationTTL = time.Duration(ms) * time.Millisecond
-		}
+	v, err := newUserVerifierFromEnv(db)
+	if err != nil {
+		return nil, err
 	}
 	return v.verify, nil
 }
@@ -478,11 +854,16 @@ func UserIdentityDocument(db *platformstate.Store) UserDocumentLoader {
 		if agents == nil {
 			agents = []string{}
 		}
-		openclaw := map[string]any{"agentIds": agents, "slug": rec.Slug}
+		runtimeProvisioning := map[string]any{"agentIds": agents, "slug": rec.Slug}
 		if rec.Gateway != nil {
-			openclaw["gatewayId"] = rec.Gateway.GatewayID
+			runtimeProvisioning["gatewayId"] = rec.Gateway.GatewayID
 		}
-		out := map[string]any{"workspaceId": rec.WorkspaceID, "accountLifecycle": rec.AccountLifecycle, "mattermost": map[string]any{"userId": rec.MattermostUserID}, "provisioning": map[string]any{"openclaw": openclaw}}
+		out := map[string]any{
+			"workspaceId":      rec.WorkspaceID,
+			"accountLifecycle": rec.AccountLifecycle,
+			"mattermost":       map[string]any{"userId": rec.MattermostUserID},
+			"provisioning":     map[string]any{"openclaw": runtimeProvisioning},
+		}
 		if account != nil {
 			out["username"] = account.Name
 			out["email"] = account.Email

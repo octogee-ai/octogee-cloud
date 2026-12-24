@@ -218,15 +218,18 @@ func (e *storeErasure) retiredWriter(ctx context.Context, id string, proof map[s
 	return e.noPods(ctx, id)
 }
 func (e *storeErasure) noPods(ctx context.Context, id string) error {
-	if e.d.k8s == nil || e.d.namespace == "" {
+	namespaces := e.d.gatewayNamespaces()
+	if e.d.k8s == nil || len(namespaces) == 0 {
 		return errors.New("missing pod inventory")
 	}
-	pods, err := e.d.k8s.ListResources(ctx, "v1", "Pod", e.d.namespace, "app=octogee-gateway,gateway-id="+id)
-	if err != nil {
-		return err
-	}
-	if len(pods.Items) > 0 {
-		return errors.New("retired gateway still has pods")
+	for _, ns := range namespaces {
+		pods, err := e.d.k8s.ListResources(ctx, "v1", "Pod", ns, "app=octogee-gateway,gateway-id="+id)
+		if err != nil {
+			return err
+		}
+		if len(pods.Items) > 0 {
+			return errors.New("retired gateway still has pods")
+		}
 	}
 	return nil
 }

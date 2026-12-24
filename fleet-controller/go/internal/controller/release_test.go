@@ -64,3 +64,37 @@ func TestNamespaceRespectsChart(t *testing.T) {
 		t.Fatal("chart namespace ignored")
 	}
 }
+
+func TestGatewayNamespaceForPrefersExplicitAndFallsBack(t *testing.T) {
+	if got := GatewayNamespaceFor(map[string]string{
+		"K8S_NAMESPACE":     "control-ns",
+		"GATEWAY_NAMESPACE": "  control-ns-gateways  ",
+	}); got != "control-ns-gateways" {
+		t.Fatalf("expected GATEWAY_NAMESPACE override, got %q", got)
+	}
+
+	if got := GatewayNamespaceFor(map[string]string{
+		"K8S_NAMESPACE":     "control-ns",
+		"GATEWAY_NAMESPACE": "   ",
+	}); got != "control-ns" {
+		t.Fatalf("expected fallback to K8S_NAMESPACE when GATEWAY_NAMESPACE blank, got %q", got)
+	}
+
+	if got := GatewayNamespaceFor(map[string]string{
+		"NAMESPACE": "fallback-ns",
+	}); got != "fallback-ns" {
+		t.Fatalf("expected fallback to NAMESPACE, got %q", got)
+	}
+}
+
+func TestDeploymentReconcilerGatewayNS(t *testing.T) {
+	isolated := deploymentReconciler{namespace: "control-ns", gatewayNamespace: "control-ns-gateways"}
+	if got := isolated.gatewayNS(); got != "control-ns-gateways" {
+		t.Fatalf("expected isolated gateway namespace, got %q", got)
+	}
+
+	shared := deploymentReconciler{namespace: "control-ns"}
+	if got := shared.gatewayNS(); got != "control-ns" {
+		t.Fatalf("expected fallback to control-plane namespace, got %q", got)
+	}
+}
