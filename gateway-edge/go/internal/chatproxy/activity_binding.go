@@ -15,11 +15,11 @@ var channelDoc = regexp.MustCompile("^workspaces/[a-z0-9][a-z0-9-]{0,62}/(projec
 var mmRoute = regexp.MustCompile("^agent:(octogee-[a-z0-9-]+-coach):mattermost:(direct|group|channel):([a-z0-9]{26})(:thread:([a-z0-9]{26}))?$")
 
 type activityBinding struct {
-	identity                   string
-	coach, mention, doc        string
-	slug, ownerUID, ownerMM    string
-	created                    int64
-	mm                         activityMM
+	identity                string
+	coach, mention, doc     string
+	slug, ownerUID, ownerMM string
+	created                 int64
+	mm                      activityMM
 }
 type activityCache struct {
 	mu      sync.Mutex

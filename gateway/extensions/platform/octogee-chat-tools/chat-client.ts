@@ -10,7 +10,6 @@
 
 import { readFile } from "node:fs/promises";
 import { defaultBrokerUrl, DEFAULT_TOKEN_PATH, type FetchLike } from "./identity-client.js";
-import { TURN_TOKEN_HEADER } from "./turn-token.js";
 
 const SLUG_RE = /^octogee-(.+)-coach$/;
 // `proj` is a reserved username segment (shared/types/identity), so `-proj-`
@@ -111,6 +110,81 @@ function stripTrailingSlashes(value: string): string {
   return value.slice(0, end);
 }
 
+function requireWorkspaceCoachIdentity(agentId: unknown): { agentId: string; slug: string } {
+  if (typeof agentId !== "string" || agentId.length === 0) {
+    throw new ChatToolError("no-agent", `no agentId in tool context (got ${typeof agentId})`);
+  }
+  const identity = parseAgentIdentity(agentId);
+  if (!identity) {
+    throw new ChatToolError(
+      "not-coach",
+      `agentId ${agentId} is not a managed agent (expected octogee-<slug>[-proj-<pid>]-coach)`,
+    );
+  }
+  if (identity.project !== null) {
+    throw new ChatToolError("not-coach", `agentId ${agentId} is not the workspace agent`);
+  }
+  return { agentId, slug: identity.slug };
+}
+
+async function resolveOptionalTurnToken(
+  provider: ChatClientOptions["turnTokenProvider"],
+  agentId: string,
+  lookup: { turnToken?: string; channelId?: string; turnId?: string },
+): Promise<string | null> {
+  const direct = lookup.turnToken?.trim();
+  if (direct) return direct;
+  if (!provider) return null;
+  const fetched = await provider({ agentId, channelId: lookup.channelId, turnId: lookup.turnId });
+  return fetched?.trim() || null;
+}
+
+function sendBrokerPost(
+  doFetch: FetchLike,
+  url: string,
+  token: string,
+  turnToken: string | null,
+  body: string,
+): ReturnType<FetchLike> {
+  if (turnToken) {
+    return doFetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-K8s-Sa-Token": token,
+        "X-Octogee-Turn-Token": turnToken,
+      },
+      body,
+    });
+  }
+  return doFetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-K8s-Sa-Token": token,
+    },
+    body,
+  });
+}
+
+async function parseBrokerResponse(
+  resp: Awaited<ReturnType<FetchLike>>,
+): Promise<Record<string, unknown>> {
+  const parsed = (await resp.json().catch(() => undefined)) as
+    | Record<string, unknown>
+    | undefined;
+  if (!resp.ok) {
+    const code = typeof parsed?.code === "string" ? parsed.code : "control-error";
+    const message =
+      typeof parsed?.error === "string" ? parsed.error : `chat broker call failed (${resp.status})`;
+    throw new ChatToolError(code, message);
+  }
+  if (!parsed || typeof parsed !== "object") {
+    throw new ChatToolError("control-error", "chat broker returned a non-JSON response");
+  }
+  return parsed;
+}
+
 export function createChatClient(opts: ChatClientOptions = {}): ChatClient {
   const base = stripTrailingSlashes(opts.brokerUrl || defaultBrokerUrl());
   const doFetch: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
@@ -119,26 +193,11 @@ export function createChatClient(opts: ChatClientOptions = {}): ChatClient {
 
   async function post(
     path: string,
-    agentId: unknown,
+    rawAgentId: unknown,
     fields: Record<string, unknown>,
     turnLookup: { turnToken?: string; channelId?: string; turnId?: string },
   ): Promise<Record<string, unknown>> {
-    if (typeof agentId !== "string" || agentId.length === 0) {
-      throw new ChatToolError("no-agent", `no agentId in tool context (got ${typeof agentId})`);
-    }
-    const identity = parseAgentIdentity(agentId);
-    if (!identity) {
-      throw new ChatToolError(
-        "not-coach",
-        `agentId ${agentId} is not a managed agent (expected octogee-<slug>[-proj-<pid>]-coach)`,
-      );
-    }
-    if (identity.project !== null) {
-      throw new ChatToolError(
-        "not-coach",
-        `agentId ${agentId} is not the workspace agent`,
-      );
-    }
+    const { agentId, slug } = requireWorkspaceCoachIdentity(rawAgentId);
     const token = await tokenProvider();
     if (!token) {
       throw new ChatToolError(
@@ -146,55 +205,19 @@ export function createChatClient(opts: ChatClientOptions = {}): ChatClient {
         `projected gateway service-account token unavailable at ${tokenPath}`,
       );
     }
-
-    let resolvedTurnToken = turnLookup.turnToken?.trim() || null;
-    if (!resolvedTurnToken && opts.turnTokenProvider) {
-      resolvedTurnToken = (await opts.turnTokenProvider({
-        agentId,
-        channelId: turnLookup.channelId,
-        turnId: turnLookup.turnId,
-      }))?.trim() || null;
-    }
-
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      "X-K8s-Sa-Token": token,
-    };
-    if (resolvedTurnToken) {
-      headers[TURN_TOKEN_HEADER] = resolvedTurnToken;
-    }
+    const turnToken = await resolveOptionalTurnToken(opts.turnTokenProvider, agentId, turnLookup);
+    const body = JSON.stringify({ workspaceSlug: slug, agentId, ...fields });
 
     let resp: Awaited<ReturnType<FetchLike>>;
     try {
-      resp = await doFetch(`${base}${path}`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          workspaceSlug: identity.slug,
-          agentId,
-          ...fields,
-        }),
-      });
+      resp = await sendBrokerPost(doFetch, `${base}${path}`, token, turnToken, body);
     } catch (err) {
       throw new ChatToolError(
         "control-error",
         `fleet broker unreachable at ${base}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
-
-    const parsed = (await resp.json().catch(() => undefined)) as
-      | Record<string, unknown>
-      | undefined;
-    if (!resp.ok) {
-      const code = typeof parsed?.code === "string" ? parsed.code : "control-error";
-      const message =
-        typeof parsed?.error === "string" ? parsed.error : `chat broker call failed (${resp.status})`;
-      throw new ChatToolError(code, message);
-    }
-    if (!parsed || typeof parsed !== "object") {
-      throw new ChatToolError("control-error", "chat broker returned a non-JSON response");
-    }
-    return parsed;
+    return parseBrokerResponse(resp);
   }
 
   return {

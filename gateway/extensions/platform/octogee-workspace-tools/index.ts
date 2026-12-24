@@ -49,6 +49,38 @@ const COMMIT_DESCRIPTION = [
   "Returns whether anything was committed and pushed; a clean no-op if there were no changes.",
 ].join(" ");
 
+function optionalTrimmed(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+function turnAuthFields(ctx: ToolCtx): { turnToken?: string; channelId?: string; turnId?: string } {
+  const turnToken = optionalTrimmed(ctx.turnToken);
+  const channelId = optionalTrimmed(ctx.nativeChannelId);
+  const turnId = optionalTrimmed(ctx.turnId) ?? optionalTrimmed(ctx.runId);
+  return {
+    ...(turnToken ? { turnToken } : {}),
+    ...(channelId ? { channelId } : {}),
+    ...(turnId ? { turnId } : {}),
+  };
+}
+
+function formatCommitResponse(
+  result: Awaited<ReturnType<ReturnType<typeof createCommitClient>["commit"]>>,
+  complete: boolean,
+): Record<string, unknown> {
+  return {
+    committed: result.committed,
+    pushed: result.pushed,
+    nothing_to_commit: result.nothingToCommit,
+    commit: result.commit,
+    diverted_blobs: result.divertedBlobs,
+    ...(result.deleted ? { deleted: result.deleted } : {}),
+    ...(complete ? { onboarding_complete: true } : {}),
+  };
+}
+
 export default definePluginEntry({
   id: "octogee-workspace-tools",
   name: "Octogee Workspace Tools",
@@ -88,29 +120,14 @@ export default definePluginEntry({
               throw new WorkspaceToolError("not-coach", "Only a workspace coach can complete onboarding.");
             }
             const deletePaths = (rawParams.delete_paths ?? undefined) as string[] | undefined;
-            const turnToken = typeof ctx.turnToken === "string" && ctx.turnToken.trim() ? ctx.turnToken.trim() : undefined;
-            const channelId = typeof ctx.nativeChannelId === "string" && ctx.nativeChannelId.trim() ? ctx.nativeChannelId.trim() : undefined;
-            const turnId =
-              (typeof ctx.turnId === "string" && ctx.turnId.trim() ? ctx.turnId.trim() : undefined) ??
-              (typeof ctx.runId === "string" && ctx.runId.trim() ? ctx.runId.trim() : undefined);
             const result = await client.commit(ctx.agentId as string, lane.slug, {
               message,
               project: lane.project ?? undefined,
               completeOnboarding: complete,
               deletePaths,
-              ...(turnToken ? { turnToken } : {}),
-              ...(channelId ? { channelId } : {}),
-              ...(turnId ? { turnId } : {}),
+              ...turnAuthFields(ctx),
             });
-            return jsonResult({
-              committed: result.committed,
-              pushed: result.pushed,
-              nothing_to_commit: result.nothingToCommit,
-              commit: result.commit,
-              diverted_blobs: result.divertedBlobs,
-              ...(result.deleted ? { deleted: result.deleted } : {}),
-              ...(complete ? { onboarding_complete: true } : {}),
-            });
+            return jsonResult(formatCommitResponse(result, complete));
           } catch (err) {
             return errorResult(err);
           }

@@ -23,6 +23,23 @@ function stripTrailingSlashes(value: string): string {
   return value.slice(0, end);
 }
 
+function nonEmptyTrimmed(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function parseTokenPayload(payload: unknown): string | null {
+  const token = nonEmptyTrimmed((payload as Record<string, unknown> | null | undefined)?.token);
+  return token || null;
+}
+
+function resolveLookupParams(lookup: TurnTokenLookup): { agentId: string; channelId: string; turnId: string } | null {
+  const agentId = nonEmptyTrimmed(lookup.agentId);
+  const channelId = nonEmptyTrimmed(lookup.channelId);
+  const turnId = nonEmptyTrimmed(lookup.turnId);
+  if (!agentId || !channelId || !turnId) return null;
+  return { agentId, channelId, turnId };
+}
+
 export function defaultEdgeUrl(env: NodeJS.ProcessEnv = process.env): string {
   return stripTrailingSlashes(env.GATEWAY_EDGE_INTERNAL_URL || DEFAULT_EDGE_URL);
 }
@@ -36,16 +53,12 @@ export async function fetchTurnCapabilityToken(
   lookup: TurnTokenLookup,
   opts: TurnTokenClientOptions = {},
 ): Promise<string | null> {
-  const direct = typeof lookup.turnToken === "string" ? lookup.turnToken.trim() : "";
-  if (direct.length > 0) return direct;
+  const direct = nonEmptyTrimmed(lookup.turnToken);
+  if (direct) return direct;
 
-  const agentId = typeof lookup.agentId === "string" ? lookup.agentId.trim() : "";
-  const channelId = typeof lookup.channelId === "string" ? lookup.channelId.trim() : "";
-  const turnId = typeof lookup.turnId === "string" ? lookup.turnId.trim() : "";
-  if (!agentId || !channelId || !turnId) return null;
-
-  const gatewayToken = (opts.gatewayToken ?? process.env.OPENCLAW_GATEWAY_TOKEN ?? "").trim();
-  if (!gatewayToken) return null;
+  const params = resolveLookupParams(lookup);
+  const gatewayToken = nonEmptyTrimmed(opts.gatewayToken ?? process.env.OPENCLAW_GATEWAY_TOKEN);
+  if (!params || !gatewayToken) return null;
 
   const base = stripTrailingSlashes(opts.edgeUrl || defaultEdgeUrl());
   const doFetch: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
@@ -56,12 +69,10 @@ export async function fetchTurnCapabilityToken(
         "Content-Type": "application/json",
         Authorization: `Bearer ${gatewayToken}`,
       },
-      body: JSON.stringify({ agentId, channelId, turnId }),
+      body: JSON.stringify(params),
     });
     if (!resp.ok) return null;
-    const parsed = (await resp.json().catch(() => undefined)) as Record<string, unknown> | undefined;
-    const tok = typeof parsed?.token === "string" ? parsed.token.trim() : "";
-    return tok.length > 0 ? tok : null;
+    return parseTokenPayload(await resp.json().catch(() => undefined));
   } catch {
     return null;
   }
