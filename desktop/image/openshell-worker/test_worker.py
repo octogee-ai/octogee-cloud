@@ -1,6 +1,7 @@
 import base64
 import datetime as dt
 import errno
+import fcntl
 import http.client
 import io
 import json
@@ -838,3 +839,139 @@ class Worker(unittest.TestCase):
                     else:
                         with self.assertRaises(ValueError):
                             worker.state_device(path, fd, serving=True)
+
+    def test_launch_handles_partial_writes_and_rejects_zero_write(self):
+        vm = worker.metadata(self.metadata.__getitem__)
+        expected = json.dumps(self.bundle).encode()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        data_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, data_fd)
+        runtime_fd = 99
+        seals_op = getattr(fcntl, "F_ADD_SEALS", 1033)
+        seal_seal = getattr(fcntl, "F_SEAL_SEAL", 1)
+        seal_shrink = getattr(fcntl, "F_SEAL_SHRINK", 2)
+        seal_grow = getattr(fcntl, "F_SEAL_GROW", 4)
+        seal_write = getattr(fcntl, "F_SEAL_WRITE", 8)
+        expected_seals = seal_write | seal_grow | seal_shrink | seal_seal
+        mfd_allow_sealing = getattr(os, "MFD_ALLOW_SEALING", 2)
+
+        def open_memfd(name, flags):
+            self.assertEqual(name, "bootstrap")
+            self.assertEqual(flags, mfd_allow_sealing)
+            path = root / f"memfd-{uuid.uuid4().hex}"
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            path.unlink()
+            return fd
+
+        real_write = os.write
+
+        with (
+            mock.patch.object(os, "MFD_ALLOW_SEALING", mfd_allow_sealing, create=True),
+            mock.patch.object(os, "memfd_create", side_effect=open_memfd, create=True),
+            mock.patch.object(fcntl, "F_ADD_SEALS", seals_op, create=True),
+            mock.patch.object(fcntl, "F_SEAL_SEAL", seal_seal, create=True),
+            mock.patch.object(fcntl, "F_SEAL_SHRINK", seal_shrink, create=True),
+            mock.patch.object(fcntl, "F_SEAL_GROW", seal_grow, create=True),
+            mock.patch.object(fcntl, "F_SEAL_WRITE", seal_write, create=True),
+        ):
+            memfd = None
+            sealed = []
+            launched = []
+            steps = iter([10, "eintr", 17])
+
+            def partial_write(fd, buf):
+                nonlocal memfd
+                memfd = fd
+                step = next(steps, None)
+                if step == "eintr":
+                    raise InterruptedError(errno.EINTR, "interrupted")
+                if step is not None:
+                    return real_write(fd, buf[:step])
+                return real_write(fd, buf)
+
+            def add_seals(fd, op, arg):
+                self.assertEqual((fd, op, arg), (memfd, seals_op, expected_seals))
+                self.assertEqual(os.lseek(fd, 0, os.SEEK_CUR), len(expected))
+                sealed.append((fd, op, arg))
+                return 0
+
+            def execve(exe_fd, argv, env):
+                self.assertEqual(exe_fd, runtime_fd)
+                self.assertEqual(
+                    argv,
+                    [
+                        str(worker.RUNTIME),
+                        "--bootstrap-fd",
+                        str(memfd),
+                        "--listen",
+                        vm["address"] + ":17670",
+                        "--state",
+                        f"/proc/self/fd/{data_fd}",
+                    ],
+                )
+                self.assertEqual(env, {})
+                self.assertEqual(len(sealed), 1)
+                self.assertTrue(os.get_inheritable(memfd))
+                self.assertTrue(os.get_inheritable(data_fd))
+                self.assertEqual(os.lseek(memfd, 0, os.SEEK_CUR), 0)
+                parts = []
+                while chunk := os.read(memfd, 4096):
+                    parts.append(chunk)
+                payload = b"".join(parts)
+                self.assertEqual(payload, expected)
+                self.assertEqual(json.loads(payload), self.bundle)
+                launched.append(argv)
+
+            self.assertFalse(os.get_inheritable(data_fd))
+            try:
+                with (
+                    mock.patch.object(os, "write", side_effect=partial_write) as write_mock,
+                    mock.patch.object(fcntl, "fcntl", side_effect=add_seals),
+                    mock.patch.object(os, "execve", side_effect=execve),
+                ):
+                    worker.launch(runtime_fd, vm, self.bundle, data_fd)
+            finally:
+                if memfd is not None:
+                    try:
+                        os.close(memfd)
+                    except OSError as exc:
+                        if exc.errno != errno.EBADF:
+                            raise
+            self.assertEqual(write_mock.call_count, 4)
+            self.assertEqual(len(launched), 1)
+
+            zero_fd = None
+            write_calls = 0
+
+            def zero_write(fd, buf):
+                nonlocal zero_fd, write_calls
+                zero_fd = fd
+                write_calls += 1
+                if write_calls == 1:
+                    return real_write(fd, buf[:10])
+                if write_calls == 2:
+                    return 0
+                raise AssertionError("launch looped after zero-byte write")
+
+            try:
+                with (
+                    mock.patch.object(os, "write", side_effect=zero_write),
+                    mock.patch.object(fcntl, "fcntl") as fcntl_mock,
+                    mock.patch.object(os, "execve") as execve_mock,
+                    self.assertRaises(ValueError),
+                ):
+                    worker.launch(runtime_fd, vm, self.bundle, data_fd)
+                self.assertEqual(write_calls, 2)
+                fcntl_mock.assert_not_called()
+                execve_mock.assert_not_called()
+                self.assertIsNotNone(zero_fd)
+                with self.assertRaises(OSError) as err:
+                    os.fstat(zero_fd)
+                self.assertEqual(err.exception.errno, errno.EBADF)
+            finally:
+                if zero_fd is not None:
+                    try:
+                        os.close(zero_fd)
+                    except OSError as exc:
+                        if exc.errno != errno.EBADF:
+                            raise

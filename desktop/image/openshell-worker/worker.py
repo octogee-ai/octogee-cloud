@@ -562,24 +562,36 @@ def launch(runtime_fd, vm, bundle, data):
     # Runtime interface reserved for a reviewed, allowlisted upstream build.
     # Keep credentials out of argv, inherited environment and persistent files.
     fd = os.memfd_create("bootstrap", os.MFD_ALLOW_SEALING)
-    raw = json.dumps(bundle).encode()
-    require(os.write(fd, raw) == len(raw))
-    fcntl.fcntl(
-        fd,
-        fcntl.F_ADD_SEALS,
-        fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL,
-    )
-    os.lseek(fd, 0, os.SEEK_SET)
-    os.set_inheritable(fd, True)
-    os.set_inheritable(data, True)
-    os.execve(
-        runtime_fd,
-        [
-            str(RUNTIME), "--bootstrap-fd", str(fd), "--listen", vm["address"] + ":17670",
-            "--state", f"/proc/self/fd/{data}",
-        ],
-        {},
-    )
+    try:
+        raw = json.dumps(bundle).encode()
+        with memoryview(raw) as view:
+            written = 0
+            while written < len(view):
+                try:
+                    count = os.write(fd, view[written:])
+                except InterruptedError:
+                    continue
+                require(0 < count <= len(view) - written)
+                written += count
+        fcntl.fcntl(
+            fd,
+            fcntl.F_ADD_SEALS,
+            fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL,
+        )
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.set_inheritable(fd, True)
+        os.set_inheritable(data, True)
+        os.execve(
+            runtime_fd,
+            [
+                str(RUNTIME), "--bootstrap-fd", str(fd), "--listen", vm["address"] + ":17670",
+                "--state", f"/proc/self/fd/{data}",
+            ],
+            {},
+        )
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def main():
