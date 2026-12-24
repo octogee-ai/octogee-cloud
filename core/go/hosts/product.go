@@ -164,6 +164,21 @@ func (g *GiteaGitHost) AddGiteaCollaborator(ctx context.Context, org, repo, user
 func (g *GiteaGitHost) RemoveGiteaCollaborator(ctx context.Context, org, repo, username string) error {
 	return g.collaborator(ctx, "DELETE", org, repo, username, nil)
 }
+
+// RemoveRepositoryCollaborator removes an account only while the repository has
+// the expected id. A repository that is gone has no collaborators.
+func (g *GiteaGitHost) RemoveRepositoryCollaborator(ctx context.Context, org, repo, username string, repositoryID int64) error {
+	if !safeGiteaSegments(org, repo, username) {
+		return errors.New("invalid Gitea identifier")
+	}
+	if err := g.expectRepository(ctx, org, repo, repositoryID); errors.Is(err, ErrRepoNotFound) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return g.RemoveGiteaCollaborator(ctx, org, repo, username)
+}
+
 func safeGiteaSegments(segments ...string) bool {
 	return !slices.ContainsFunc(segments, func(s string) bool {
 		return s == "" || s == "." || s == ".." || strings.ContainsAny(s, "/\\")

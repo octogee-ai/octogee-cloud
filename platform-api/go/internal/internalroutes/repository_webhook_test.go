@@ -198,3 +198,28 @@ func TestRepositoryWebhookRefusalsChangeNothing(t *testing.T) {
 		t.Errorf("a platform without a receiver answered %d", rec.Code)
 	}
 }
+
+func TestCollaboratorRemovalChecksTheExpectedRepository(t *testing.T) {
+	gitea, h := webhookFixture(t)
+	const member = "/collaborators/build-account"
+	for _, tc := range []struct {
+		name, path string
+		code       int
+		writes     []string
+	}{
+		{"the expected repository", "/gitea/team/app" + member + "?repositoryId=7", 204, []string{"DELETE"}},
+		{"another repository at this name", "/gitea/team/app" + member + "?repositoryId=8", 409, nil},
+		{"an unreadable id", "/gitea/team/app" + member + "?repositoryId=x", 400, nil},
+		{"a deleted repository", "/gitea/team/gone" + member + "?repositoryId=7", 204, nil},
+		{"no expected id", "/gitea/team/app" + member, 204, []string{"DELETE"}},
+	} {
+		gitea.writes = nil
+		if rec := productCall(h, "DELETE", tc.path, ""); rec.Code != tc.code || !slices.Equal(gitea.writes, tc.writes) {
+			t.Errorf("%s answered %d %s after %v", tc.name, rec.Code, rec.Body, gitea.writes)
+		}
+	}
+	gitea.refuse["DELETE"] = 500
+	if rec := productCall(h, "DELETE", "/gitea/team/app"+member+"?repositoryId=7", ""); rec.Code != 502 {
+		t.Errorf("a Gitea failure answered %d", rec.Code)
+	}
+}
