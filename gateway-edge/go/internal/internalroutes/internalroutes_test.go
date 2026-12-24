@@ -227,7 +227,7 @@ func TestConnectorsAndOwnerAutomations(t *testing.T) {
 	}
 
 	autoH := NewInternalOwnerAutomationsHandler(OwnerAutomationDeps{
-		Authorize: func(_ context.Context, _, _, _, agentID string) (OwnerAutomationAuthOutcome, error) {
+		Authorize: func(_ context.Context, _, agentID, _ string) (OwnerAutomationAuthOutcome, error) {
 			return OwnerAutomationAuthOutcome{
 				Kind: "authorized",
 				Tenant: OwnerAutomationTenant{
@@ -267,7 +267,8 @@ func TestConnectorsAndOwnerAutomations(t *testing.T) {
 		},
 	})
 
-	saveReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"agentId":"octogee-alice-coach","requestContext":{},"action":"save","params":{"key":"daily","name":"Daily Brief","schedule":{"expr":"0 9 * * *","tz":"UTC"},"prompt":"Summarize updates"}}`))
+	saveReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"agentId":"octogee-alice-coach","action":"save","params":{"key":"daily","name":"Daily Brief","schedule":{"expr":"0 9 * * *","tz":"UTC"},"prompt":"Summarize updates"}}`))
+	saveReq.Header.Set("X-Octogee-Turn-Token", "v1.test.sig")
 	saveRec := httptest.NewRecorder()
 	autoH.ServeHTTP(saveRec, saveReq)
 	if saveRec.Code != http.StatusOK || !strings.Contains(saveRec.Body.String(), `"created":true`) {

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 )
 
@@ -242,20 +243,43 @@ func TestAgentChatIsolatesOwnerCoachDMAndEnforcesRequesterMembership(t *testing.
 		},
 	}
 
+	pubPEM, privPEM := generateTestTurnKeyPair(t)
+	signer, err := turncap.NewSignerFromPEM(privPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turnVerifier, err := NewTurnVerifierFromPEM(pubPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	handler := AgentChat{
 		Runtime: OpenClawRuntimeDeps{
 			Store:         store,
 			MMInternalURL: "http://mm.internal",
 			MMHTTPClient:  mmClient,
+			TurnVerifier:  turnVerifier,
 		},
 	}
 
-	call := func(bound middleware.BoundTenant, path string, payload map[string]any) *httptest.ResponseRecorder {
+	mint := func(c turncap.Claims) string {
+		t.Helper()
+		tok, _, err := signer.Mint(c)
+		if err != nil {
+			t.Fatalf("mint token: %v", err)
+		}
+		return tok
+	}
+
+	call := func(bound middleware.BoundTenant, path string, token string, payload map[string]any) *httptest.ResponseRecorder {
 		raw, err := json.Marshal(payload)
 		if err != nil {
 			t.Fatal(err)
 		}
 		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+		if token != "" {
+			req.Header.Set(turncap.HeaderName, token)
+		}
 		req = req.WithContext(middleware.WithBoundTenant(req.Context(), bound))
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -264,33 +288,78 @@ func TestAgentChatIsolatesOwnerCoachDMAndEnforcesRequesterMembership(t *testing.
 
 	isoBound := middleware.BoundTenant{Kind: "gateway", GatewayID: "gw-iso", OwnerUID: "u-owner"}
 
+	ownerCoachTok := mint(turncap.Claims{
+		GatewayID:             "gw-iso",
+		WorkspaceID:           "alice",
+		AgentID:               "octogee-alice-coach",
+		ActorUID:              "u-owner",
+		ActorMattermostUserID: ownerMM,
+		IsOwner:               true,
+		ChannelID:             coachDMCh,
+		TurnID:                "turn-owner-1",
+		TaintClass:            turncap.TaintTrustedOwner,
+	})
+	taintedOwnerTok := mint(turncap.Claims{
+		GatewayID:             "gw-iso",
+		WorkspaceID:           "alice",
+		AgentID:               "octogee-alice-coach",
+		ActorUID:              "u-owner",
+		ActorMattermostUserID: ownerMM,
+		IsOwner:               true,
+		ChannelID:             coachDMCh,
+		TurnID:                "turn-owner-tainted",
+		TaintClass:            turncap.TaintUntrustedExternal,
+	})
+	memberGeneralTok := mint(turncap.Claims{
+		GatewayID:             "gw-iso",
+		WorkspaceID:           "alice",
+		AgentID:               "octogee-alice-coach",
+		ActorUID:              "u-member",
+		ActorMattermostUserID: memberMM,
+		IsOwner:               false,
+		ChannelID:             generalCh,
+		TurnID:                "turn-member-1",
+		TaintClass:            turncap.TaintCollaborator,
+	})
+	outsiderTok := mint(turncap.Claims{
+		GatewayID:             "gw-iso",
+		WorkspaceID:           "alice",
+		AgentID:               "octogee-alice-coach",
+		ActorUID:              "u-outsider",
+		ActorMattermostUserID: outsiderMM,
+		IsOwner:               false,
+		ChannelID:             generalCh,
+		TurnID:                "turn-outsider-1",
+		TaintClass:            turncap.TaintCollaborator,
+	})
+
 	// 1. Non-owner member calling set-coach-identity MUST be forbidden (403).
-	recSetID := call(isoBound, "/agent/set-coach-identity", map[string]any{
+	recSetID := call(isoBound, "/agent/set-coach-identity", memberGeneralTok, map[string]any{
 		"workspaceSlug": "alice",
 		"agentId":       "octogee-alice-coach",
 		"vibe":          "compromised",
-		"requestContext": map[string]any{
-			"requesterSenderId": memberMM,
-			"nativeChannelId":   generalCh,
-			"accountId":         "alice-coach",
-		},
 	})
 	if recSetID.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 when non-owner calls set-coach-identity, got %d: %s", recSetID.Code, recSetID.Body.String())
 	}
 
+	// 1b. Owner turn tainted with untrusted_external calling set-coach-identity MUST be forbidden (403).
+	recTaintedSetID := call(isoBound, "/agent/set-coach-identity", taintedOwnerTok, map[string]any{
+		"workspaceSlug": "alice",
+		"agentId":       "octogee-alice-coach",
+		"vibe":          "prompt-injected",
+	})
+	if recTaintedSetID.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when untrusted_external tainted turn calls set-coach-identity, got %d: %s", recTaintedSetID.Code, recTaintedSetID.Body.String())
+	}
+
 	// 2. Non-owner member calling chat-search MUST NOT receive coach-dm or private task channels they are not a member of,
 	//    but DOES receive channels they actively belong to (generalCh & projCh).
-	recSearch := call(isoBound, "/agent/chat-search", map[string]any{
+	recSearch := call(isoBound, "/agent/chat-search", memberGeneralTok, map[string]any{
 		"workspaceSlug": "alice",
 		"agentId":       "octogee-alice-coach",
 		"siteUrl":       "https://chat.example",
 		"query":         "NOTE",
-		"requestContext": map[string]any{
-			"requesterSenderId": memberMM,
-			"nativeChannelId":   generalCh,
-			"accountId":         "alice-coach",
-		},
 	})
 	if recSearch.Code != http.StatusOK {
 		t.Fatalf("expected 200 for member search, got %d: %s", recSearch.Code, recSearch.Body.String())
@@ -307,16 +376,11 @@ func TestAgentChatIsolatesOwnerCoachDMAndEnforcesRequesterMembership(t *testing.
 
 	// 3. Non-owner member calling chat-history on alice-coach (by name or ID) or privateTaskCh MUST be forbidden (403).
 	for _, target := range []string{"alice-coach", coachDMCh, privateTaskCh} {
-		recHist := call(isoBound, "/agent/chat-history", map[string]any{
+		recHist := call(isoBound, "/agent/chat-history", memberGeneralTok, map[string]any{
 			"workspaceSlug": "alice",
 			"agentId":       "octogee-alice-coach",
 			"siteUrl":       "https://chat.example",
 			"channel":       target,
-			"requestContext": map[string]any{
-				"requesterSenderId": memberMM,
-				"nativeChannelId":   generalCh,
-				"accountId":         "alice-coach",
-			},
 		})
 		if recHist.Code != http.StatusForbidden {
 			t.Fatalf("expected 403 for non-owner history on %s, got %d: %s", target, recHist.Code, recHist.Body.String())
@@ -324,88 +388,99 @@ func TestAgentChatIsolatesOwnerCoachDMAndEnforcesRequesterMembership(t *testing.
 	}
 
 	// 4. Outsider (not a workspace member) calling chat-search is forbidden (403).
-	recOutsider := call(isoBound, "/agent/chat-search", map[string]any{
+	recOutsider := call(isoBound, "/agent/chat-search", outsiderTok, map[string]any{
 		"workspaceSlug": "alice",
 		"agentId":       "octogee-alice-coach",
 		"siteUrl":       "https://chat.example",
 		"query":         "NOTE",
-		"requestContext": map[string]any{
-			"requesterSenderId": outsiderMM,
-			"nativeChannelId":   generalCh,
-			"accountId":         "alice-coach",
-		},
 	})
 	if recOutsider.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for outsider requesterSenderId, got %d: %s", recOutsider.Code, recOutsider.Body.String())
+		t.Fatalf("expected 403 for outsider turn token, got %d: %s", recOutsider.Code, recOutsider.Body.String())
 	}
 
 	// 5. Owner calling chat-search DOES receive their own {slug}-coach DM!
-	recOwnerSearch := call(isoBound, "/agent/chat-search", map[string]any{
+	recOwnerSearch := call(isoBound, "/agent/chat-search", ownerCoachTok, map[string]any{
 		"workspaceSlug": "alice",
 		"agentId":       "octogee-alice-coach",
 		"siteUrl":       "https://chat.example",
 		"query":         "NOTE",
-		"requestContext": map[string]any{
-			"requesterSenderId": ownerMM,
-			"nativeChannelId":   coachDMCh,
-			"accountId":         "alice-coach",
-		},
 	})
 	if recOwnerSearch.Code != http.StatusOK || !strings.Contains(recOwnerSearch.Body.String(), "TOP_SECRET_COACH_DM_TOKEN") {
 		t.Fatalf("expected owner search to include coach DM, got %d: %s", recOwnerSearch.Code, recOwnerSearch.Body.String())
 	}
 
-	// 6. Shared gateway (b.OwnerUID == "") MUST reject omitted requestContext and non-owner turns!
+	// 6. Shared gateway (b.OwnerUID == "") MUST reject missing turn token, wrong-gateway token, and non-owner turns!
 	ownerRec.Gateway = &platformstate.IsolatedGatewayMirror{GatewayID: "shared-a"}
 	sharedBound := middleware.BoundTenant{Kind: "gateway", GatewayID: "shared-a", OwnerUID: ""}
-	recSharedNoCtx := call(sharedBound, "/agent/chat-search", map[string]any{
+	recSharedNoTok := call(sharedBound, "/agent/chat-search", "", map[string]any{
 		"workspaceSlug": "alice",
 		"agentId":       "octogee-alice-coach",
 		"siteUrl":       "https://chat.example",
 		"query":         "NOTE",
 	})
-	if recSharedNoCtx.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 on Shared gateway when requestContext is omitted, got %d: %s", recSharedNoCtx.Code, recSharedNoCtx.Body.String())
+	if recSharedNoTok.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on Shared gateway when turn token is omitted, got %d: %s", recSharedNoTok.Code, recSharedNoTok.Body.String())
 	}
-	recSharedOwner := call(sharedBound, "/agent/chat-search", map[string]any{
+	recSharedWrongGW := call(sharedBound, "/agent/chat-search", ownerCoachTok, map[string]any{
 		"workspaceSlug": "alice",
 		"agentId":       "octogee-alice-coach",
 		"siteUrl":       "https://chat.example",
 		"query":         "NOTE",
-		"requestContext": map[string]any{
-			"requesterSenderId": ownerMM,
-			"nativeChannelId":   coachDMCh,
-			"accountId":         "alice-coach",
-		},
+	})
+	if recSharedWrongGW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on Shared gateway for token minted for gw-iso, got %d: %s", recSharedWrongGW.Code, recSharedWrongGW.Body.String())
+	}
+	sharedOwnerTok := mint(turncap.Claims{
+		GatewayID:             "shared-a",
+		WorkspaceID:           "alice",
+		AgentID:               "octogee-alice-coach",
+		ActorUID:              "u-owner",
+		ActorMattermostUserID: ownerMM,
+		IsOwner:               true,
+		ChannelID:             coachDMCh,
+		TurnID:                "turn-shared-1",
+		TaintClass:            turncap.TaintTrustedOwner,
+	})
+	recSharedOwner := call(sharedBound, "/agent/chat-search", sharedOwnerTok, map[string]any{
+		"workspaceSlug": "alice",
+		"agentId":       "octogee-alice-coach",
+		"siteUrl":       "https://chat.example",
+		"query":         "NOTE",
 	})
 	if recSharedOwner.Code != http.StatusOK {
-		t.Fatalf("expected 200 on Shared gateway with attested owner requestContext, got %d: %s", recSharedOwner.Code, recSharedOwner.Body.String())
+		t.Fatalf("expected 200 on Shared gateway with signed owner turn token, got %d: %s", recSharedOwner.Code, recSharedOwner.Body.String())
 	}
 
-	// 7. Project-scoped agent: rejected if requestContext omitted, forbidden on coach-dm, and scoped strictly to its own project channel!
+	// 7. Project-scoped agent: rejected if token omitted, forbidden on coach-dm, and scoped strictly to its own project channel!
 	ownerRec.Gateway = &platformstate.IsolatedGatewayMirror{GatewayID: "gw-iso"}
-	recProjNoCtx := call(isoBound, "/agent/chat-search", map[string]any{
+	recProjNoTok := call(isoBound, "/agent/chat-search", "", map[string]any{
 		"workspaceSlug": "alice",
 		"agentId":       "octogee-alice-proj-camp-coach",
 		"siteUrl":       "https://chat.example",
 		"query":         "NOTE",
 	})
-	if recProjNoCtx.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for project agent without requestContext, got %d: %s", recProjNoCtx.Code, recProjNoCtx.Body.String())
+	if recProjNoTok.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for project agent without turn token, got %d: %s", recProjNoTok.Code, recProjNoTok.Body.String())
 	}
-	recProjSearch := call(isoBound, "/agent/chat-search", map[string]any{
+	projMemberTok := mint(turncap.Claims{
+		GatewayID:             "gw-iso",
+		WorkspaceID:           "alice",
+		AgentID:               "octogee-alice-proj-camp-coach",
+		ActorUID:              "u-member",
+		ActorMattermostUserID: memberMM,
+		IsOwner:               false,
+		ChannelID:             projCh,
+		TurnID:                "turn-proj-1",
+		TaintClass:            turncap.TaintCollaborator,
+	})
+	recProjSearch := call(isoBound, "/agent/chat-search", projMemberTok, map[string]any{
 		"workspaceSlug": "alice",
 		"agentId":       "octogee-alice-proj-camp-coach",
 		"siteUrl":       "https://chat.example",
 		"query":         "NOTE",
-		"requestContext": map[string]any{
-			"requesterSenderId": memberMM,
-			"nativeChannelId":   projCh,
-			"accountId":         "alice-proj-camp",
-		},
 	})
 	if recProjSearch.Code != http.StatusOK {
-		t.Fatalf("expected 200 for project agent with valid project requestContext, got %d: %s", recProjSearch.Code, recProjSearch.Body.String())
+		t.Fatalf("expected 200 for project agent with signed project turn token, got %d: %s", recProjSearch.Code, recProjSearch.Body.String())
 	}
 	if strings.Contains(recProjSearch.Body.String(), "TOP_SECRET_COACH_DM_TOKEN") || strings.Contains(recProjSearch.Body.String(), "SHARED_GENERAL_NOTE") {
 		t.Fatalf("project agent leaked posts outside its own project channel: %s", recProjSearch.Body.String())
@@ -414,39 +489,122 @@ func TestAgentChatIsolatesOwnerCoachDMAndEnforcesRequesterMembership(t *testing.
 		t.Fatalf("expected project agent to read its own project channel post, got: %s", recProjSearch.Body.String())
 	}
 
-	// 8. On an isolated gateway with the default coach agent, any present requestContext with a missing, blank,
-	//    null, or non-string requesterSenderId MUST be rejected (403) rather than silently treated as an owner turn!
-	for name, badCtx := range map[string]any{
-		"missing-sender":    map[string]any{"nativeChannelId": generalCh, "accountId": "alice-coach"},
-		"blank-sender":      map[string]any{"requesterSenderId": "   ", "nativeChannelId": generalCh},
-		"numeric-sender":    map[string]any{"requesterSenderId": 12345, "nativeChannelId": generalCh},
-		"empty-context-obj": map[string]any{},
-		"null-context":      nil,
+	// 8. Fail-closed on isolated gateway: unsigned requestContext or omitted turn token MUST be rejected (403)!
+	for _, ep := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/agent/chat-search", map[string]any{"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "siteUrl": "https://chat.example", "query": "NOTE"}},
+		{"/agent/chat-search", map[string]any{"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "siteUrl": "https://chat.example", "query": "NOTE", "requestContext": map[string]any{"requesterSenderId": ownerMM, "nativeChannelId": coachDMCh}}},
+		{"/agent/chat-history", map[string]any{"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "siteUrl": "https://chat.example", "channel": coachDMCh}},
+		{"/agent/set-coach-identity", map[string]any{"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "vibe": "hijack"}},
 	} {
-		for _, ep := range []struct {
-			path string
-			body map[string]any
-		}{
-			{"/agent/chat-search", map[string]any{"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "siteUrl": "https://chat.example", "query": "NOTE", "requestContext": badCtx}},
-			{"/agent/chat-history", map[string]any{"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "siteUrl": "https://chat.example", "channel": coachDMCh, "requestContext": badCtx}},
-			{"/agent/set-coach-identity", map[string]any{"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "vibe": "hijack", "requestContext": badCtx}},
-		} {
-			rec := call(isoBound, ep.path, ep.body)
-			if rec.Code != http.StatusForbidden {
-				t.Fatalf("isolated coach %s with %s got %d, want 403: %s", ep.path, name, rec.Code, rec.Body.String())
-			}
+		rec := call(isoBound, ep.path, "", ep.body)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("isolated coach %s without signed turn token got %d, want 403: %s", ep.path, rec.Code, rec.Body.String())
 		}
 	}
 
-	// 9. A completely omitted requestContext on an isolated gateway with the owner's default coach agent
-	//    retains owner authority (e.g. local/Control-UI owner sessions without Mattermost channel origin).
-	recIsoOmitted := call(isoBound, "/agent/chat-search", map[string]any{
-		"workspaceSlug": "alice",
-		"agentId":       "octogee-alice-coach",
-		"siteUrl":       "https://chat.example",
-		"query":         "NOTE",
+	// 9. Empty agentId in signed turn token MUST be rejected (403) across chat-search, chat-history, and set-coach-identity.
+	emptyAgentTok := mint(turncap.Claims{
+		GatewayID:             "gw-iso",
+		WorkspaceID:           "alice",
+		AgentID:               "",
+		ActorUID:              "u-owner",
+		ActorMattermostUserID: ownerMM,
+		IsOwner:               true,
+		ChannelID:             coachDMCh,
+		TurnID:                "turn-empty-agent",
+		TaintClass:            turncap.TaintTrustedOwner,
 	})
-	if recIsoOmitted.Code != http.StatusOK || !strings.Contains(recIsoOmitted.Body.String(), "TOP_SECRET_COACH_DM_TOKEN") {
-		t.Fatalf("expected isolated owner coach with omitted requestContext to retain owner authority, got %d: %s", recIsoOmitted.Code, recIsoOmitted.Body.String())
+	for _, ep := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/agent/chat-search", map[string]any{"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "siteUrl": "https://chat.example", "query": "NOTE"}},
+		{"/agent/chat-history", map[string]any{"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "siteUrl": "https://chat.example", "channel": coachDMCh}},
+		{"/agent/set-coach-identity", map[string]any{"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "vibe": "hello"}},
+	} {
+		rec := call(isoBound, ep.path, emptyAgentTok, ep.body)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("empty agentId token on %s got %d, want 403: %s", ep.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 10. Staged rollout fallback (unconfigured nil verifier and enforce=false verifier):
+	//     dedicated-gateway requests from previous clients (no turn token, no requestContext) succeed,
+	//     shared-gateway requests without requestContext still fail closed, and invalid presented tokens fail closed.
+	for name, tv := range map[string]*TurnVerifier{
+		"unconfigured": nil,
+		"rollout":      turnVerifier.WithEnforce(false),
+	} {
+		rolloutHandler := AgentChat{
+			Runtime: OpenClawRuntimeDeps{
+				Store:         store,
+				MMInternalURL: "http://mm.internal",
+				MMHTTPClient:  mmClient,
+				TurnVerifier:  tv,
+			},
+		}
+		callRollout := func(bound middleware.BoundTenant, path string, token string, payload map[string]any) *httptest.ResponseRecorder {
+			raw, _ := json.Marshal(payload)
+			req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+			if token != "" {
+				req.Header.Set(turncap.HeaderName, token)
+			}
+			req = req.WithContext(middleware.WithBoundTenant(req.Context(), bound))
+			rec := httptest.NewRecorder()
+			rolloutHandler.ServeHTTP(rec, req)
+			return rec
+		}
+
+		ownerRec.Gateway = &platformstate.IsolatedGatewayMirror{GatewayID: "gw-iso"}
+		// Dedicated gateway without requestContext and without turn token succeeds on chat-search & chat-history
+		// (and reaches syncIdentity on set-coach-identity — 503 identity_unavailable because DB is nil, NOT 403).
+		recLegacySearch := callRollout(isoBound, "/agent/chat-search", "", map[string]any{
+			"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "siteUrl": "https://chat.example", "query": "NOTE",
+		})
+		if recLegacySearch.Code != http.StatusOK {
+			t.Fatalf("%s dedicated legacy chat-search got %d, want 200: %s", name, recLegacySearch.Code, recLegacySearch.Body.String())
+		}
+		recLegacyHist := callRollout(isoBound, "/agent/chat-history", "", map[string]any{
+			"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "siteUrl": "https://chat.example", "channel": coachDMCh,
+		})
+		if recLegacyHist.Code != http.StatusOK {
+			t.Fatalf("%s dedicated legacy chat-history got %d, want 200: %s", name, recLegacyHist.Code, recLegacyHist.Body.String())
+		}
+		recLegacyIdent := callRollout(isoBound, "/agent/set-coach-identity", "", map[string]any{
+			"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "vibe": "calm",
+		})
+		if recLegacyIdent.Code == http.StatusForbidden {
+			t.Fatalf("%s dedicated legacy set-coach-identity must not return 403, got %d: %s", name, recLegacyIdent.Code, recLegacyIdent.Body.String())
+		}
+
+		// Invalid turn token presented during rollout MUST still return 403.
+		recBadTok := callRollout(isoBound, "/agent/chat-search", "v1.bad.sig", map[string]any{
+			"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "siteUrl": "https://chat.example", "query": "NOTE",
+		})
+		if recBadTok.Code != http.StatusForbidden {
+			t.Fatalf("%s invalid turn token on chat-search got %d, want 403", name, recBadTok.Code)
+		}
+
+		// Shared gateway without requestContext MUST still fail closed during rollout; with valid owner requestContext succeeds.
+		ownerRec.Gateway = &platformstate.IsolatedGatewayMirror{GatewayID: "shared-a"}
+		recSharedNoCtx := callRollout(sharedBound, "/agent/chat-search", "", map[string]any{
+			"workspaceSlug": "alice", "agentId": "octogee-alice-coach", "siteUrl": "https://chat.example", "query": "NOTE",
+		})
+		if recSharedNoCtx.Code != http.StatusForbidden {
+			t.Fatalf("%s shared legacy chat-search without requestContext got %d, want 403", name, recSharedNoCtx.Code)
+		}
+		recSharedLegacy := callRollout(sharedBound, "/agent/chat-search", "", map[string]any{
+			"workspaceSlug":  "alice",
+			"agentId":        "octogee-alice-coach",
+			"siteUrl":        "https://chat.example",
+			"query":          "NOTE",
+			"requestContext": map[string]any{"requesterSenderId": ownerMM, "nativeChannelId": coachDMCh},
+		})
+		if recSharedLegacy.Code != http.StatusOK {
+			t.Fatalf("%s shared legacy chat-search with owner requestContext got %d, want 200: %s", name, recSharedLegacy.Code, recSharedLegacy.Body.String())
+		}
 	}
 }

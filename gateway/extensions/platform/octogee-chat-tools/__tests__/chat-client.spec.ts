@@ -107,30 +107,29 @@ describe("chat client — thin broker calls (ZERO PAT handling in the extension)
     });
   });
 
-  it("forwards requestContext on search and history when provided", async () => {
+  it("forwards X-Octogee-Turn-Token header on search and history and omits unsigned requestContext", async () => {
     const fetchImpl = vi.fn(async () => okJson({ results: [], messages: [], total_returned: 0, has_more: false }));
     const c = client(fetchImpl);
-    const requestContext = {
-      requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
-      nativeChannelId: "cccccccccccccccccccccccccc",
-      accountId: "alice-coach",
-    };
+    const turnToken = "v1.signed-payload.signed-sig";
 
     await c.search({
       agentId: "octogee-alice-coach",
       siteUrl: "https://chat.example",
       query: "roadmap",
-      requestContext,
+      turnToken,
     });
     await c.history({
       agentId: "octogee-alice-coach",
       siteUrl: "https://chat.example",
       channel: "alice-general",
-      requestContext,
+      turnToken,
     });
 
-    expect(JSON.parse((fetchImpl.mock.calls[0][1] as { body: string }).body).requestContext).toEqual(requestContext);
-    expect(JSON.parse((fetchImpl.mock.calls[1][1] as { body: string }).body).requestContext).toEqual(requestContext);
+    for (const call of fetchImpl.mock.calls) {
+      const init = call[1] as { headers: Record<string, string>; body: string };
+      expect(init.headers["X-Octogee-Turn-Token"]).toBe(turnToken);
+      expect(JSON.parse(init.body)).not.toHaveProperty("requestContext");
+    }
   });
 
   it("throws not-coach before any network call for an unparseable agent id", async () => {

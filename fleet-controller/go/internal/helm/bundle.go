@@ -7,11 +7,20 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"regexp"
 	"strings"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"gopkg.in/yaml.v3"
 )
+
+// ErrSecretNotFound indicates that a referenced runtime secret or key does not exist.
+var ErrSecretNotFound = errors.New("runtime secret not found")
+
+func isSecretNotFoundError(err error) bool {
+	return errors.Is(err, ErrSecretNotFound) || secretstore.IsSecretNotFound(err) || errors.Is(err, os.ErrNotExist)
+}
 
 type RuntimeBundleInput struct {
 	Options                                                          UpsertInstanceOpts
@@ -30,8 +39,12 @@ type vmEnv struct {
 	Name      string
 	Value     *string
 	ValueFrom struct {
-		Secret *struct{ Name, Key string } `yaml:"secretKeyRef"`
-		Field  *struct {
+		Secret *struct {
+			Name     string
+			Key      string
+			Optional bool
+		} `yaml:"secretKeyRef"`
+		Field *struct {
 			Path string `yaml:"fieldPath"`
 		} `yaml:"fieldRef"`
 	} `yaml:"valueFrom"`
@@ -108,12 +121,22 @@ func (in RuntimeBundleInput) environment(ctx context.Context, c vmContainer) (ma
 		}
 		if ref := v.ValueFrom.Secret; ref != nil {
 			allowed := ref.Name == "gateway-auth-token-"+in.Options.GatewayID && (ref.Key == "token" || ref.Key == "agent-store-dsn") ||
-				(ref.Name == "octogee-fleet-controller" || ref.Name == "agent-control-router" || ref.Name == "byot-sync-internal") && ref.Key == "public-key"
+				(ref.Name == "octogee-fleet-controller" || ref.Name == "agent-control-router" || ref.Name == "byot-sync-internal") && ref.Key == "public-key" ||
+				c.Name == "gateway-edge" && ref.Name == "gateway-turn-capability" && ref.Key == "private-key"
 			if !allowed || in.ReadSecret == nil {
 				return nil, fmt.Errorf("VM environment reference refused for %s", v.Name)
 			}
 			value, err := in.ReadSecret(ctx, ref.Name, ref.Key)
-			if err != nil || value == "" {
+			if err != nil {
+				if ref.Optional && isSecretNotFoundError(err) {
+					continue
+				}
+				return nil, fmt.Errorf("VM environment reference unavailable for %s: %w", v.Name, err)
+			}
+			if value == "" {
+				if ref.Optional {
+					continue
+				}
 				return nil, fmt.Errorf("VM environment reference unavailable for %s", v.Name)
 			}
 			env[v.Name] = value

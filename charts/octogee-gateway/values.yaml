@@ -328,6 +328,12 @@ gatewayEdge:
 networkPolicy:
   enabled: true
 
+# Ed25519 per-turn capability token signing key. Mounted ONLY into gateway-edge
+# (strictly absent from the prompt-injection-reachable OpenClaw gateway and init containers).
+turnCapability:
+  secretName: "gateway-turn-capability"
+  optional: true
+
 # Opt-in NVIDIA OpenShell workspace staging for Shared Barn gateways. Exec stays denied.
 # Locked OFF by default; when enabled: false, helm template output is 100%
 # unchanged. Allowed on shared gateways only (isolated/builder gateways

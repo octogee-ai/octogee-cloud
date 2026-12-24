@@ -218,6 +218,15 @@
       "type": "object",
       "additionalProperties": true
     },
+    "turnCapability": {
+      "type": "object",
+      "description": "Ed25519 per-turn capability token signing key mounted ONLY in gateway-edge.",
+      "properties": {
+        "secretName": { "type": "string" },
+        "optional": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
     "openshell": {
       "type": "object",
       "description": "Opt-in NVIDIA OpenShell workspace staging for Shared Barn gateways. Exec stays denied (default disabled).",

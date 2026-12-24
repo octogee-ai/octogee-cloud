@@ -68,7 +68,11 @@ func (d OpenClawRuntimeDeps) agentIdentity(ctx context.Context, user *platformst
 	if sec == nil || sec.PersonalToken == "" || !mmPostIDRe.MatchString(val(sec.MattermostUserID)) {
 		return nil, errMissing
 	}
-	return record{"agentId": id, "uid": user.UID, "workspaceSlug": slug, "projectSlug": scope, "coachToken": sec.PersonalToken, "coachMmUserId": *sec.MattermostUserID}, nil
+	out := record{"agentId": id, "uid": user.UID, "workspaceSlug": slug, "projectSlug": scope, "coachToken": sec.PersonalToken, "coachMmUserId": *sec.MattermostUserID}
+	if ownerMM := val(user.MattermostUserID); mmPostIDRe.MatchString(ownerMM) {
+		out["ownerMmUserId"] = ownerMM
+	}
+	return out, nil
 }
 
 type chatLane struct {

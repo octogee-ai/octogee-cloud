@@ -352,11 +352,17 @@ func main() {
 	if events == nil && os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL") != "" {
 		logger.Warn("Product notifications disabled for unverified service configuration")
 	}
+	turnVerifier, err := brokers.TurnVerifierFromEnv(os.Getenv)
+	if err != nil {
+		logger.Error("Invalid turn capability public key configuration", servicelogger.Fields{"error": err.Error()})
+		os.Exit(1)
+	}
 	runtimeDeps := brokers.OpenClawRuntimeDeps{
 		NotifyFinalReply: events.finalReply,
 		ReadSizingKey:    readSizingKey,
 		DB:               store, Store: &brokers.RuntimeStore{DB: store}, MMInternalURL: mmURL,
-		ModelLabels: modelcatalog.Labels,
+		ModelLabels:  modelcatalog.Labels,
+		TurnVerifier: turnVerifier,
 		ReadModelAccess: func(ctx context.Context, uid string) (string, error) {
 			if productModelAccess != nil {
 				return productModelAccess.ReadModelAccess(ctx, uid)
@@ -715,6 +721,7 @@ func main() {
 
 	authDeps := brokers.AuthBrokersDeps{
 		ResolveFileTarget:  brokers.NewWorkspaceFileResolver(fullPlatformAdapter),
+		TurnVerifier:       turnVerifier,
 		VerifyOwnerTurn:    runtimeDeps.VerifyOwnerAutomation,
 		Store:              &authBrokersStoreAdapter{store: store},
 		VerifyChannelReady: runtimeDeps.ChannelReadiness,
@@ -1002,6 +1009,14 @@ func (a *authBrokersStoreAdapter) GetWorkspaceProject(ctx context.Context, works
 
 func (a *authBrokersStoreAdapter) GetWorkspaceChannel(ctx context.Context, scope platformstate.WorkspaceChannelScope, channelID string) (*platformstate.WorkspaceChannel, error) {
 	return a.store.Workspaces.GetChannel(ctx, scope, channelID)
+}
+
+func (a *authBrokersStoreAdapter) FindChannelByMattermostID(ctx context.Context, id string) (*platformstate.WorkspaceChannel, error) {
+	return a.store.Workspaces.FindChannelByMattermostID(ctx, id)
+}
+
+func (a *authBrokersStoreAdapter) ListProjectMembers(ctx context.Context, workspaceSlug, projectSlug, uid string) ([]platformstate.WorkspaceProjectMember, error) {
+	return a.store.Workspaces.ListProjectMembers(ctx, workspaceSlug, projectSlug, uid)
 }
 
 type agentImportStoreAdapter struct {

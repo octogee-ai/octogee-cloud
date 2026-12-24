@@ -3,6 +3,8 @@ package internalroutes
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/brokers"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
@@ -207,8 +210,17 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 		json.NewEncoder(w).Encode(v)
 	}))
 	defer mm.Close()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	must(err)
+	turnSigner, err := turncap.NewSigner(priv)
+	must(err)
+	coreTurnVerifier, err := turncap.NewVerifier(map[string]ed25519.PublicKey{"": pub})
+	must(err)
+	turnVerifier := brokers.NewTurnVerifier(coreTurnVerifier)
+
 	sent := 0
 	deps := brokers.OpenClawRuntimeDeps{Store: &brokers.RuntimeStore{DB: db}, DB: db, MMInternalURL: mm.URL,
+		TurnVerifier:    turnVerifier,
 		ReadModelAccess: func(context.Context, string) (string, error) { return "house_only", nil },
 		NotifyFinalReply: func(_ context.Context, gw, uid string, signal obj) error {
 			if uid != "u1" || gw != "gw1" || signal["message"] != "fixture" || signal["postId"] != post || signal["channelId"] != ch || signal["defaultAgentMmUserId"] != agent {
@@ -218,12 +230,15 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 			return nil
 		}}
 	var h http.Handler = brokers.NewOpenClawRuntimeHandler(deps)
-	call := func(path string, body obj, code int, want string) obj {
+	callWithToken := func(path string, body obj, turnToken string, code int, want string) obj {
 		t.Helper()
 		raw, err := json.Marshal(body)
 		must(err)
 		req := httptest.NewRequest("POST", path, bytes.NewReader(raw))
 		req.Header.Set("Content-Type", "application/json")
+		if turnToken != "" {
+			req.Header.Set(turncap.HeaderName, turnToken)
+		}
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req.WithContext(middleware.WithBoundTenant(ctx, middleware.BoundTenant{Kind: "gateway", GatewayID: "gw1", OwnerUID: "u1"})))
 		if rec.Code != code || !strings.Contains(rec.Body.String(), want) {
@@ -233,23 +248,41 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 		must(json.Unmarshal(rec.Body.Bytes(), &data))
 		return data
 	}
+	call := func(path string, body obj, code int, want string) obj {
+		t.Helper()
+		return callWithToken(path, body, "", code, want)
+	}
 	agentID := "octogee-alice-coach"
+	ownerTurnTok, _, err := turnSigner.Mint(turncap.Claims{
+		GatewayID:             "gw1",
+		WorkspaceID:           "alice",
+		AgentID:               agentID,
+		ActorUID:              "u1",
+		ActorMattermostUserID: caller,
+		IsOwner:               true,
+		ChannelID:             ch,
+		TurnID:                "turn-ledger-1",
+		TaintClass:            turncap.TaintTrustedOwner,
+	})
+	must(err)
 	oldHandler := h
 	h = fleetbroker.NewHandler(fleetbroker.FleetDeps{Store: &fleetbroker.PlatformStateFleetStore{Store: db}, AgentChat: brokers.AgentChat{Runtime: deps}})
 	chat := obj{"workspaceSlug": "alice", "agentId": agentID, "siteUrl": "https://chat.example", "query": "canonical", "currentChannelId": ch}
-	result := call("/agent/chat-search", chat, 200, "canonical")
+	// Missing turn token MUST fail closed with 403.
+	call("/agent/chat-search", chat, 403, "forbidden")
+	result := callWithToken("/agent/chat-search", chat, ownerTurnTok, 200, "canonical")
 	if len(result["results"].([]any)) != 1 {
 		t.Fatal("unresolved channel escaped authorization")
 	}
-	call("/agent/chat-history", chat, 200, `"self":true`)
+	callWithToken("/agent/chat-history", chat, ownerTurnTok, 200, `"self":true`)
 	chat["direction"] = "unread"
-	call("/agent/chat-history", chat, 200, `"author":{"display_name":"alice-coach"`)
+	callWithToken("/agent/chat-history", chat, ownerTurnTok, 200, `"author":{"display_name":"alice-coach"`)
 	chat["currentChannelId"] = thread
-	call("/agent/chat-history", chat, 403, "channel-forbidden")
+	callWithToken("/agent/chat-history", chat, ownerTurnTok, 403, "channel-forbidden")
 	chat["workspaceSlug"] = "bob"
-	call("/agent/chat-search", chat, 403, "forbidden")
-	call("/agent/set-coach-identity", obj{"workspaceSlug": "alice", "agentId": agentID, "vibe": "warm"}, 200, `"updated":["persona"]`)
-	call("/agent/set-coach-identity", obj{"workspaceSlug": "alice", "agentId": agentID, "emoji": ""}, 400, "invalid_emoji")
+	callWithToken("/agent/chat-search", chat, ownerTurnTok, 403, "forbidden")
+	callWithToken("/agent/set-coach-identity", obj{"workspaceSlug": "alice", "agentId": agentID, "vibe": "warm"}, ownerTurnTok, 200, `"updated":["persona"]`)
+	callWithToken("/agent/set-coach-identity", obj{"workspaceSlug": "alice", "agentId": agentID, "emoji": ""}, ownerTurnTok, 400, "invalid_emoji")
 	h = oldHandler
 	key := "agent:" + agentID + ":mattermost:group:" + ch
 	call("/activity/agent-identity", obj{"agentId": agentID}, 200, agent)

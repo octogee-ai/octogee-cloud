@@ -142,7 +142,7 @@ func (c *commitCheckout) commit(deletePaths any) (int, map[string]any) {
 			}
 			return out, gerr
 		},
-		VerifyProof: func(context.Context, CommitProofTarget, string, string, string) (workspace.CheckoutRepository, bool, error) {
+		VerifyProof: func(context.Context, CommitProofTarget, string) (workspace.CheckoutRepository, bool, error) {
 			return repo, !c.refuseProof, nil
 		},
 		Divert: func(ctx context.Context, dir string, target workspace.BlobTarget, retain bool, exclude []string) workspace.DivertResult {

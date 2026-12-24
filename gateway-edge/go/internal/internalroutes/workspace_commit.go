@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
@@ -38,12 +39,14 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 }
 
 type WorkspaceCommitDeps struct {
-	Getenv      func(string) string
-	Logger      *logging.Logger
-	Client      *http.Client
-	Runner      workspace.GitRunner
-	VerifyProof func(ctx context.Context, target CommitProofTarget, ts, sig, rawBody string) (workspace.CheckoutRepository, bool, error)
-	Divert      func(ctx context.Context, dir string, target workspace.BlobTarget, retainLocal bool, excludePaths []string) workspace.DivertResult
+	Getenv               func(string) string
+	Logger               *logging.Logger
+	Client               *http.Client
+	Runner               workspace.GitRunner
+	VerifyProof          func(ctx context.Context, target CommitProofTarget, turnToken string) (workspace.CheckoutRepository, bool, error)
+	VerifyLegacyProof    func(ctx context.Context, target CommitProofTarget, ts, sig, rawBody string) (workspace.CheckoutRepository, bool, error)
+	TurnSignerConfigured func() bool
+	Divert               func(ctx context.Context, dir string, target workspace.BlobTarget, retainLocal bool, excludePaths []string) workspace.DivertResult
 }
 
 type CommitProofTarget struct {
@@ -52,62 +55,120 @@ type CommitProofTarget struct {
 	Project *string `json:"project"`
 }
 
-func DefaultVerifyCommitProof(client *http.Client, getenv func(string) string) func(context.Context, CommitProofTarget, string, string, string) (workspace.CheckoutRepository, bool, error) {
+func turnCapabilityEnforced(getenv func(string) string) bool {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	return func(ctx context.Context, target CommitProofTarget, ts, sig, rawBody string) (workspace.CheckoutRepository, bool, error) {
-		baseURL := strings.TrimRight(strings.TrimSpace(getenv("WORKSPACE_COMMIT_PROOF_BROKER_URL")), "/")
-		gwID := strings.TrimSpace(getenv("GATEWAY_ID"))
-		if baseURL == "" || gwID == "" {
-			return workspace.CheckoutRepository{}, false, errors.New("WORKSPACE_COMMIT_PROOF_BROKER_URL and GATEWAY_ID are required")
+	v := strings.ToLower(strings.TrimSpace(getenv("TURN_CAPABILITY_ENFORCE")))
+	return v == "true" || v == "1"
+}
+
+func extractTurnToken(r *http.Request, body map[string]any) (string, bool, bool) {
+	hdrToken := strings.TrimSpace(r.Header.Get(turncap.HeaderName))
+	present := hdrToken != ""
+	bodyToken := ""
+	if raw, exists := body["turnToken"]; exists && raw != nil {
+		present = true
+		s, ok := raw.(string)
+		if !ok {
+			return "", true, false
 		}
-		sidecarHdrs, err := auth.SidecarBrokerHeaders("", getenv)
-		if err != nil {
-			return workspace.CheckoutRepository{}, false, err
+		bodyToken = strings.TrimSpace(s)
+	}
+	if hdrToken != "" && bodyToken != "" && hdrToken != bodyToken {
+		return "", true, false
+	}
+	tok := hdrToken
+	if tok == "" {
+		tok = bodyToken
+	}
+	if present && tok == "" {
+		return "", true, false
+	}
+	return tok, present, true
+}
+
+func verifyCommitProofRequest(ctx context.Context, client *http.Client, getenv func(string) string, target CommitProofTarget, turnToken string, legacyProof map[string]string) (workspace.CheckoutRepository, bool, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(getenv("WORKSPACE_COMMIT_PROOF_BROKER_URL")), "/")
+	gwID := strings.TrimSpace(getenv("GATEWAY_ID"))
+	if baseURL == "" || gwID == "" {
+		return workspace.CheckoutRepository{}, false, errors.New("WORKSPACE_COMMIT_PROOF_BROKER_URL and GATEWAY_ID are required")
+	}
+	sidecarHdrs, err := auth.SidecarBrokerHeaders("", getenv)
+	if err != nil {
+		return workspace.CheckoutRepository{}, false, err
+	}
+	reqBody := map[string]any{
+		"gatewayId": gwID,
+		"target":    target,
+	}
+	if legacyProof != nil {
+		reqBody["proof"] = legacyProof
+	}
+	payload, _ := json.Marshal(reqBody)
+	hdr := make(http.Header)
+	hdr.Set("Content-Type", "application/json")
+	if turnToken != "" {
+		hdr.Set(turncap.HeaderName, turnToken)
+	}
+	for k, vals := range sidecarHdrs {
+		for _, v := range vals {
+			hdr.Add(k, v)
 		}
-		payload, _ := json.Marshal(map[string]any{
-			"gatewayId": gwID,
-			"target":    target,
-			"proof": map[string]string{
-				"timestamp": ts,
-				"signature": sig,
-				"body":      rawBody,
-			},
-		})
-		hdr := make(http.Header)
-		hdr.Set("Content-Type", "application/json")
-		for k, vals := range sidecarHdrs {
-			for _, v := range vals {
-				hdr.Add(k, v)
-			}
-		}
-		resp, err := auth.InternalFetch(ctx, http.MethodPost, baseURL+"/internal/workspace-commit/verify-proof", hdr, payload, auth.InternalFetchOptions{
-			Client:  client,
-			Timeout: 10 * time.Second,
-			Getenv:  getenv,
-		})
-		if err != nil {
-			return workspace.CheckoutRepository{}, false, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusForbidden {
+	}
+	resp, err := auth.InternalFetch(ctx, http.MethodPost, baseURL+"/internal/workspace-commit/verify-proof", hdr, payload, auth.InternalFetchOptions{
+		Client:  client,
+		Timeout: 10 * time.Second,
+		Getenv:  getenv,
+	})
+	if err != nil {
+		return workspace.CheckoutRepository{}, false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden {
+		return workspace.CheckoutRepository{}, false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return workspace.CheckoutRepository{}, false, fmt.Errorf("proof broker HTTP %d", resp.StatusCode)
+	}
+	var body struct {
+		Repository map[string]any `json:"repository"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
+		return workspace.CheckoutRepository{}, false, errors.New("proof broker returned invalid JSON")
+	}
+	repo, ok := workspace.ParseCheckoutRepository(body.Repository)
+	if !ok || (repo.Kind == "workspace") != (target.Project == nil) {
+		return workspace.CheckoutRepository{}, false, errors.New("proof broker returned no checkout repository")
+	}
+	return repo, true, nil
+}
+
+func DefaultVerifyCommitProof(client *http.Client, getenv func(string) string) func(context.Context, CommitProofTarget, string) (workspace.CheckoutRepository, bool, error) {
+	return func(ctx context.Context, target CommitProofTarget, turnToken string) (workspace.CheckoutRepository, bool, error) {
+		turnToken = strings.TrimSpace(turnToken)
+		if turnToken == "" {
 			return workspace.CheckoutRepository{}, false, nil
 		}
-		if resp.StatusCode != http.StatusOK {
-			return workspace.CheckoutRepository{}, false, fmt.Errorf("proof broker HTTP %d", resp.StatusCode)
+		return verifyCommitProofRequest(ctx, client, getenv, target, turnToken, nil)
+	}
+}
+
+func DefaultVerifyLegacyCommitProof(client *http.Client, getenv func(string) string) func(context.Context, CommitProofTarget, string, string, string) (workspace.CheckoutRepository, bool, error) {
+	return func(ctx context.Context, target CommitProofTarget, ts, sig, rawBody string) (workspace.CheckoutRepository, bool, error) {
+		ts = strings.TrimSpace(ts)
+		sig = strings.TrimSpace(sig)
+		if ts == "" || sig == "" {
+			return workspace.CheckoutRepository{}, false, nil
 		}
-		var body struct {
-			Repository map[string]any `json:"repository"`
-		}
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
-			return workspace.CheckoutRepository{}, false, errors.New("proof broker returned invalid JSON")
-		}
-		repo, ok := workspace.ParseCheckoutRepository(body.Repository)
-		if !ok || (repo.Kind == "workspace") != (target.Project == nil) {
-			return workspace.CheckoutRepository{}, false, errors.New("proof broker returned no checkout repository")
-		}
-		return repo, true, nil
+		return verifyCommitProofRequest(ctx, client, getenv, target, "", map[string]string{
+			"timestamp": ts,
+			"signature": sig,
+			"body":      rawBody,
+		})
 	}
 }
 
@@ -121,8 +182,12 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 		runner = workspace.DefaultGitRunner
 	}
 	verifyProof := deps.VerifyProof
+	verifyLegacyProof := deps.VerifyLegacyProof
 	if verifyProof == nil {
 		verifyProof = DefaultVerifyCommitProof(deps.Client, getenv)
+		if verifyLegacyProof == nil {
+			verifyLegacyProof = DefaultVerifyLegacyCommitProof(deps.Client, getenv)
+		}
 	}
 	divert := deps.Divert
 	if divert == nil {
@@ -200,13 +265,24 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 			return
 		}
 
-		repo, allowed, err := verifyProof(
-			r.Context(),
-			CommitProofTarget{AgentID: agentID, Slug: slug, Project: projPtr},
-			r.Header.Get(proofTimestampHeader),
-			r.Header.Get(proofSignatureHeader),
-			string(rawBytes),
+		turnToken, hasTurnToken, okToken := extractTurnToken(r, body)
+		if !okToken {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Agent identity proof rejected.", "code": "PROOF_REJECTED"})
+			return
+		}
+
+		target := CommitProofTarget{AgentID: agentID, Slug: slug, Project: projPtr}
+		legacyTS := strings.TrimSpace(r.Header.Get(proofTimestampHeader))
+		legacySig := strings.TrimSpace(r.Header.Get(proofSignatureHeader))
+		var (
+			repo    workspace.CheckoutRepository
+			allowed bool
 		)
+		if !hasTurnToken && !turnCapabilityEnforced(getenv) && legacyTS != "" && legacySig != "" && verifyLegacyProof != nil {
+			repo, allowed, err = verifyLegacyProof(r.Context(), target, legacyTS, legacySig, string(rawBytes))
+		} else {
+			repo, allowed, err = verifyProof(r.Context(), target, turnToken)
+		}
 		if err != nil {
 			if deps.Logger != nil {
 				deps.Logger.Warn("internal/workspace/commit: identity proof lookup failed", map[string]any{"slug": slug, "error": err.Error()})

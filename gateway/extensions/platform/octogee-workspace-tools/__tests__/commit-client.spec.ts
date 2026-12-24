@@ -1,6 +1,10 @@
-import { createHmac } from "node:crypto";
 import { describe, it, expect, vi } from "vitest";
-import { createCommitClient, COMMIT_PATH } from "../commit-client.js";
+import {
+  createCommitClient,
+  COMMIT_PATH,
+  TURN_CAPABILITY_TOKEN_PATH,
+  TURN_TOKEN_HEADER,
+} from "../commit-client.js";
 
 interface FakeCall { url: string; method: string; headers: Record<string, string>; body: unknown }
 
@@ -22,19 +26,18 @@ function fakeFetch(res: { ok: boolean; status: number; payload: unknown } | (() 
 const CONTROL = "http://127.0.0.1:3001";
 const PUSHED = "0123456789abcdef0123456789abcdef01234567";
 const AGENT_ID = "octogee-acme-coach";
-const SECRET = "coach-mattermost-pat";
+const TURN_TOKEN = "v1.signed-turn-payload.signed-ed25519-sig";
 
 function clientOptions(fetchImpl: ReturnType<typeof fakeFetch>["impl"]) {
   return {
     controlUrl: CONTROL,
     fetchImpl,
-    agentProofSecretProvider: async () => SECRET,
-    now: () => 1_785_000_000_000,
+    turnTokenProvider: async () => TURN_TOKEN,
   };
 }
 
 describe("commit-client.commit", () => {
-  it("POSTs slug + message to the internal commit path and returns the result", async () => {
+  it("POSTs slug + message to the internal commit path with X-Octogee-Turn-Token and returns the result", async () => {
     const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 } });
     const client = createCommitClient(clientOptions(impl));
 
@@ -46,32 +49,70 @@ describe("commit-client.commit", () => {
       method: "POST",
       body: { agentId: AGENT_ID, slug: "acme", message: "agent: finished onboarding" },
     });
-    const timestamp = calls[0].headers["x-octogee-agent-proof-timestamp"];
-    expect(timestamp).toBe("1785000000000");
-    expect(calls[0].headers["x-octogee-agent-proof-signature"]).toBe(
-      createHmac("sha256", SECRET)
-        .update(`octogee-workspace-commit-v1\n${timestamp}\n${COMMIT_PATH}\n${JSON.stringify(calls[0].body)}`)
-        .digest("hex"),
-    );
+    expect(calls[0].headers[TURN_TOKEN_HEADER]).toBe(TURN_TOKEN);
+    expect(calls[0].headers["x-octogee-agent-proof-signature"]).toBeUndefined();
   });
 
-  it("signs explicit completion and requires a confirmation from the edge", async () => {
+  it("fetches a turn capability token from gateway-edge when turnToken is not passed directly", async () => {
+    const calls: FakeCall[] = [];
+    const fetchImpl = async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
+      calls.push({ url, method: init?.method ?? "GET", headers: init?.headers ?? {}, body: init?.body ? JSON.parse(init.body) : undefined });
+      if (url.endsWith(TURN_CAPABILITY_TOKEN_PATH)) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ token: TURN_TOKEN, expiresAt: 1_900_000_000 }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 }),
+      };
+    };
+    const client = createCommitClient({
+      controlUrl: CONTROL,
+      fetchImpl,
+      gatewayToken: "gw-loopback-token",
+    });
+
+    await client.commit(AGENT_ID, "acme", {
+      message: "checkpoint",
+      channelId: "cccccccccccccccccccccccccc",
+      turnId: "turn-99",
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toEqual({
+      url: `${CONTROL}${TURN_CAPABILITY_TOKEN_PATH}`,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer gw-loopback-token",
+      },
+      body: {
+        agentId: AGENT_ID,
+        channelId: "cccccccccccccccccccccccccc",
+        turnId: "turn-99",
+      },
+    });
+    expect(calls[1].headers[TURN_TOKEN_HEADER]).toBe(TURN_TOKEN);
+    expect(calls[1].body).toEqual({ agentId: AGENT_ID, slug: "acme", message: "checkpoint" });
+  });
+
+  it("sends explicit completion and requires a confirmation from the edge", async () => {
     const pushed = { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 };
     const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: pushed });
     const client = createCommitClient(clientOptions(impl));
     await expect(client.commit(AGENT_ID, "acme", { completeOnboarding: true })).rejects.toMatchObject({ code: "bad-response" });
     const call = calls[0]!;
     expect(call.body).toEqual({ agentId: AGENT_ID, slug: "acme", completeOnboarding: true });
-    expect(call.headers["x-octogee-agent-proof-signature"]).toBe(
-      createHmac("sha256", SECRET)
-        .update(`octogee-workspace-commit-v1\n1785000000000\n${COMMIT_PATH}\n${JSON.stringify(call.body)}`)
-        .digest("hex"),
-    );
+    expect(call.headers[TURN_TOKEN_HEADER]).toBe(TURN_TOKEN);
     const confirmed = fakeFetch({ ok: true, status: 200, payload: { ...pushed, onboardingComplete: true } });
     await expect(createCommitClient(clientOptions(confirmed.impl)).commit(AGENT_ID, "acme", { completeOnboarding: true })).resolves.toEqual(pushed);
   });
 
-  it("signs the paths to delete and returns what the edge deleted", async () => {
+  it("sends the paths to delete and returns what the edge deleted", async () => {
     const pushed = { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 };
     const deleted = [{ path: "drafts", files: 3 }];
     const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: { ...pushed, deleted } });
@@ -80,16 +121,12 @@ describe("commit-client.commit", () => {
 
     expect(result).toEqual({ ...pushed, deleted });
     expect(calls[0]!.body).toEqual({ agentId: AGENT_ID, slug: "acme", deletePaths: ["drafts/"] });
-    expect(calls[0]!.headers["x-octogee-agent-proof-signature"]).toBe(
-      createHmac("sha256", SECRET)
-        .update(`octogee-workspace-commit-v1\n1785000000000\n${COMMIT_PATH}\n${JSON.stringify(calls[0]!.body)}`)
-        .digest("hex"),
-    );
+    expect(calls[0]!.headers[TURN_TOKEN_HEADER]).toBe(TURN_TOKEN);
   });
 
   it("lets the edge refuse a delete that is not a list", async () => {
     const { impl, calls } = fakeFetch({ ok: false, status: 400, payload: { error: "bad deletePaths", code: "BAD_DELETE_PATHS" } });
-    const client = createCommitClient({ fetchImpl: impl, agentProofSecretProvider: async () => "secret" });
+    const client = createCommitClient({ fetchImpl: impl, turnTokenProvider: async () => TURN_TOKEN });
 
     for (const deletePaths of ["drafts", "", 7, 0, false, {}, { length: 0 }]) {
       await expect(client.commit("octogee-acme-coach", "acme", { deletePaths: deletePaths as never })).rejects.toMatchObject({ edgeCode: "BAD_DELETE_PATHS" });
@@ -181,7 +218,7 @@ describe("commit-client.commit", () => {
     const client = createCommitClient({
       controlUrl: CONTROL,
       fetchImpl,
-      agentProofSecretProvider: async () => SECRET,
+      turnTokenProvider: async () => TURN_TOKEN,
       timeoutMs: 1,
     });
 
@@ -195,12 +232,12 @@ describe("commit-client.commit", () => {
     await expect(client.commit(AGENT_ID, "acme")).rejects.toMatchObject({ code: "bad-response" });
   });
 
-  it("fails closed before the request when the selected agent secret is unavailable", async () => {
+  it("fails closed before the request when the turn capability token is unavailable", async () => {
     const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: {} });
     const client = createCommitClient({
       controlUrl: CONTROL,
       fetchImpl: impl,
-      agentProofSecretProvider: async () => null,
+      turnTokenProvider: async () => null,
     });
     await expect(client.commit(AGENT_ID, "acme")).rejects.toMatchObject({ code: "control-error" });
     expect(calls).toEqual([]);
@@ -215,7 +252,7 @@ describe("commit-client — multi-agent project lane", () => {
         calls.push({ url, body: init?.body ?? "" });
         return { ok: true, status: 200, json: async () => ({ committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 }) };
       },
-      agentProofSecretProvider: async () => SECRET,
+      turnTokenProvider: async () => TURN_TOKEN,
     });
 
     await client.commit("octogee-alice-proj-orbit-coach", "alice", { message: "checkpoint", project: "orbit" });

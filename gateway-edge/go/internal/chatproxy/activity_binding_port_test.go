@@ -2,6 +2,8 @@ package chatproxy
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +13,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	coreturncap "github.com/octogee-ai/octogee-cloud/core/go/turncap"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/turncap"
 )
 
 const (
@@ -196,4 +202,367 @@ func createdJournalPosts(f *countingActivityFixture) int {
 		}
 	}
 	return n
+}
+
+func TestActivityBindingRecordsAttestedTurnInRegistry(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := coreturncap.NewSigner(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := coreturncap.NewVerifier(map[string]ed25519.PublicKey{"": pub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := turncap.NewRegistry(turncap.RegistryConfig{GatewayID: "gw", Signer: signer})
+
+	f := &countingActivityFixture{activityFixture: &activityFixture{
+		t:        t,
+		receipts: fields{},
+		posts: fields{
+			mainID:   fields{"id": mainID, "channel_id": ch, "user_id": ownerID, "root_id": ""},
+			answerID: fields{"id": answerID, "channel_id": ch, "user_id": coachID, "root_id": mainID, "create_at": 1, "edit_at": 0, "delete_at": 0},
+		},
+		order: []string{mainID, answerID},
+	}}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/openclaw/activity/agent-identity" {
+			_ = json.NewEncoder(w).Encode(fields{"identity": fields{
+				"agentId":       activityAgent,
+				"uid":           "u-owner",
+				"ownerMmUserId": ownerID,
+				"workspaceSlug": "alice",
+				"coachMmUserId": coachID,
+				"coachToken":    "test",
+			}})
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(s.Close)
+
+	sidecar := sidecarBrokerTokenFile(t)
+	env := func(k string) string {
+		switch k {
+		case "OPENCLAW_GATEWAY_TOKEN":
+			return "test-token"
+		case "OCTOGEE_SIDECAR_BROKER_TOKEN_PATH":
+			return sidecar
+		}
+		return ""
+	}
+	proxy := NewChatProxy(ProxyConfig{
+		GatewayID:     "gw",
+		MMInternalURL: s.URL,
+		Getenv:        env,
+		RuntimeBroker: NewHTTPRuntimeBroker(s.URL, "gw", nil, "", env),
+		TurnRegistry:  reg,
+	})
+	status, body := postActivity(t, proxy, startWith(fields{}))
+	if status != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %v", status, body)
+	}
+	token, _, err := reg.MintForTurn(activityAgent, ch, mainID)
+	if err != nil {
+		t.Fatalf("MintForTurn after activity binding: %v", err)
+	}
+	claims, err := verifier.Verify(token, "gw")
+	if err != nil {
+		t.Fatalf("Verify minted token: %v", err)
+	}
+	if claims.WorkspaceID != "alice" || claims.ActorUID != "u-owner" || !claims.IsOwner || claims.TaintClass != coreturncap.TaintTrustedOwner {
+		t.Fatalf("unexpected recorded turn claims: %+v", claims)
+	}
+}
+
+func TestActivityLifecycleRenewsTurnPast16mAndRemovesOnFinalized(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	signer, err := coreturncap.NewSigner(priv, coreturncap.WithSignerClock(clock), coreturncap.WithTTL(5*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := coreturncap.NewVerifier(map[string]ed25519.PublicKey{"": pub}, coreturncap.WithVerifierClock(clock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := turncap.NewRegistry(turncap.RegistryConfig{GatewayID: "gw", Signer: signer, Now: clock})
+
+	f := &countingActivityFixture{activityFixture: &activityFixture{
+		t:        t,
+		receipts: fields{},
+		posts: fields{
+			mainID:   fields{"id": mainID, "channel_id": ch, "user_id": ownerID, "root_id": ""},
+			answerID: fields{"id": answerID, "channel_id": ch, "user_id": coachID, "root_id": mainID, "create_at": 1, "edit_at": 0, "delete_at": 0},
+		},
+		order: []string{mainID, answerID},
+	}}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/openclaw/activity/agent-identity" {
+			_ = json.NewEncoder(w).Encode(fields{"identity": fields{
+				"agentId":       activityAgent,
+				"uid":           "u-owner",
+				"ownerMmUserId": ownerID,
+				"workspaceSlug": "alice",
+				"coachMmUserId": coachID,
+				"coachToken":    "test",
+			}})
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(s.Close)
+
+	sidecar := sidecarBrokerTokenFile(t)
+	env := func(k string) string {
+		switch k {
+		case "OPENCLAW_GATEWAY_TOKEN":
+			return "test-token"
+		case "OCTOGEE_SIDECAR_BROKER_TOKEN_PATH":
+			return sidecar
+		}
+		return ""
+	}
+	proxy := NewChatProxy(ProxyConfig{
+		GatewayID:     "gw",
+		MMInternalURL: s.URL,
+		Getenv:        env,
+		RuntimeBroker: NewHTTPRuntimeBroker(s.URL, "gw", nil, "", env),
+		TurnRegistry:  reg,
+	})
+
+	// T0: turn started
+	if status, body := postActivity(t, proxy, startWith(fields{})); status != http.StatusCreated {
+		t.Fatalf("start expected 201, got %d: %v", status, body)
+	}
+
+	// T0+10m: intermediate verified activity renews turn expiry.
+	now = now.Add(10 * time.Minute)
+	progress := testEvent(completed, "step", 1)
+	progress["item"] = fields{"status": "completed", "kind": "tool", "summary": "working"}
+	if status, body := postActivity(t, proxy, progress); status != http.StatusCreated {
+		t.Fatalf("item expected 201, got %d: %v", status, body)
+	}
+
+	// T0+17m: past 15m from T0, minting still succeeds.
+	now = now.Add(7 * time.Minute)
+	tok, _, err := reg.MintForTurn(activityAgent, ch, mainID)
+	if err != nil {
+		t.Fatalf("MintForTurn at T0+17m failed: %v", err)
+	}
+	if _, err := verifier.Verify(tok, "gw"); err != nil {
+		t.Fatalf("Verify at T0+17m failed: %v", err)
+	}
+
+	// Commit answer then send terminal finalized event, which removes the turn from the registry.
+	marker := testEvent(committed, answerItem, 2)
+	marker["answer"] = fields{"terminalOutcome": "completed", "deliveryOutcome": "delivered", "postIds": []string{answerID}, "parts": []fields{{"index": 0, "kind": "text", "postId": answerID}}}
+	if status, body := postActivity(t, proxy, marker); status != http.StatusCreated {
+		t.Fatalf("committed expected 201, got %d: %v", status, body)
+	}
+	end := testEvent(finalized, finalizedItem, 3)
+	end["outcome"] = "completed"
+	if status, body := postActivity(t, proxy, end); status != http.StatusCreated {
+		t.Fatalf("finalized expected 201, got %d: %v", status, body)
+	}
+	if _, _, err := reg.MintForTurn(activityAgent, ch, mainID); err != turncap.ErrTurnNotFound {
+		t.Fatalf("expected ErrTurnNotFound after finalized event, got %v", err)
+	}
+}
+
+func TestActivityBindingRefusesSpoofedScheduledOriginForCollaboratorPost(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := coreturncap.NewSigner(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := coreturncap.NewVerifier(map[string]ed25519.PublicKey{"": pub})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newProxyWithPostAuthor := func(postAuthor string) (*ChatProxy, *turncap.Registry) {
+		reg := turncap.NewRegistry(turncap.RegistryConfig{GatewayID: "gw", Signer: signer})
+		f := &countingActivityFixture{activityFixture: &activityFixture{
+			t:        t,
+			receipts: fields{},
+			posts:    fields{mainID: fields{"id": mainID, "channel_id": ch, "user_id": postAuthor, "root_id": ""}},
+			order:    []string{mainID},
+		}}
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/internal/openclaw/activity/agent-identity" {
+				_ = json.NewEncoder(w).Encode(fields{"identity": fields{
+					"agentId":       activityAgent,
+					"uid":           "u-owner",
+					"ownerMmUserId": ownerID,
+					"workspaceSlug": "alice",
+					"coachMmUserId": coachID,
+					"coachToken":    "test",
+				}})
+				return
+			}
+			f.ServeHTTP(w, r)
+		}))
+		t.Cleanup(s.Close)
+		sidecar := sidecarBrokerTokenFile(t)
+		env := func(k string) string {
+			switch k {
+			case "OPENCLAW_GATEWAY_TOKEN":
+				return "test-token"
+			case "OCTOGEE_SIDECAR_BROKER_TOKEN_PATH":
+				return sidecar
+			}
+			return ""
+		}
+		return NewChatProxy(ProxyConfig{
+			GatewayID:     "gw",
+			MMInternalURL: s.URL,
+			Getenv:        env,
+			RuntimeBroker: NewHTTPRuntimeBroker(s.URL, "gw", nil, "", env),
+			TurnRegistry:  reg,
+		}), reg
+	}
+
+	// Spoofed origin="scheduled" on a collaborator-authored post MUST NOT record an owner turn.
+	collabProxy, collabReg := newProxyWithPostAuthor(foreignID)
+	spoofed := startWith(fields{
+		"origin":     "scheduled",
+		"sessionKey": "agent:" + activityAgent + ":cron:spoofed",
+	})
+	if status, body := postActivity(t, collabProxy, spoofed); status != http.StatusCreated {
+		t.Fatalf("expected 201 for activity intake, got %d: %v", status, body)
+	}
+	if _, _, err := collabReg.MintForTurn(activityAgent, ch, mainID); err != turncap.ErrTurnNotFound {
+		t.Fatalf("expected ErrTurnNotFound when scheduled origin spoofs collaborator post, got %v", err)
+	}
+
+	// Legitimate scheduled turn whose post is authored by the workspace owner records IsOwner=true with TaintScheduled.
+	ownerProxy, ownerReg := newProxyWithPostAuthor(ownerID)
+	legit := startWith(fields{
+		"origin":     "scheduled",
+		"sessionKey": "agent:" + activityAgent + ":cron:daily",
+	})
+	if status, body := postActivity(t, ownerProxy, legit); status != http.StatusCreated {
+		t.Fatalf("expected 201 for owner scheduled intake, got %d: %v", status, body)
+	}
+	tok, _, err := ownerReg.MintForTurn(activityAgent, ch, mainID)
+	if err != nil {
+		t.Fatalf("MintForTurn for owner scheduled turn failed: %v", err)
+	}
+	claims, err := verifier.Verify(tok, "gw")
+	if err != nil || !claims.IsOwner || claims.TaintClass != coreturncap.TaintScheduled {
+		t.Fatalf("unexpected scheduled turn claims: %+v err=%v", claims, err)
+	}
+}
+
+func TestActivityReplayOfStartedAfterFinalizedDoesNotResurrectTurn(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := coreturncap.NewSigner(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := turncap.NewRegistry(turncap.RegistryConfig{GatewayID: "gw", Signer: signer})
+
+	f := &countingActivityFixture{activityFixture: &activityFixture{
+		t:        t,
+		receipts: fields{},
+		posts: fields{
+			mainID:   fields{"id": mainID, "channel_id": ch, "user_id": ownerID, "root_id": ""},
+			answerID: fields{"id": answerID, "channel_id": ch, "user_id": coachID, "root_id": mainID, "create_at": 1, "edit_at": 0, "delete_at": 0},
+		},
+		order: []string{mainID, answerID},
+	}}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/openclaw/activity/agent-identity" {
+			_ = json.NewEncoder(w).Encode(fields{"identity": fields{
+				"agentId":       activityAgent,
+				"uid":           "u-owner",
+				"ownerMmUserId": ownerID,
+				"workspaceSlug": "alice",
+				"coachMmUserId": coachID,
+				"coachToken":    "test",
+			}})
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(s.Close)
+
+	sidecar := sidecarBrokerTokenFile(t)
+	env := func(k string) string {
+		switch k {
+		case "OPENCLAW_GATEWAY_TOKEN":
+			return "test-token"
+		case "OCTOGEE_SIDECAR_BROKER_TOKEN_PATH":
+			return sidecar
+		}
+		return ""
+	}
+	proxy := NewChatProxy(ProxyConfig{
+		GatewayID:     "gw",
+		MMInternalURL: s.URL,
+		Getenv:        env,
+		RuntimeBroker: NewHTTPRuntimeBroker(s.URL, "gw", nil, "", env),
+		TurnRegistry:  reg,
+	})
+	loopback := turncap.NewLoopbackHandler(turncap.HandlerDeps{
+		Registry:     reg,
+		GatewayToken: "test-token",
+	})
+
+	startEvt := startWith(fields{})
+	if status, body := postActivity(t, proxy, startEvt); status != http.StatusCreated {
+		t.Fatalf("start expected 201, got %d: %v", status, body)
+	}
+	if _, _, err := reg.MintForTurn(activityAgent, ch, mainID); err != nil {
+		t.Fatalf("expected active turn before finalized, got %v", err)
+	}
+
+	marker := testEvent(committed, answerItem, 1)
+	marker["answer"] = fields{"terminalOutcome": "completed", "deliveryOutcome": "delivered", "postIds": []string{answerID}, "parts": []fields{{"index": 0, "kind": "text", "postId": answerID}}}
+	if status, body := postActivity(t, proxy, marker); status != http.StatusCreated {
+		t.Fatalf("committed expected 201, got %d: %v", status, body)
+	}
+	end := testEvent(finalized, finalizedItem, 2)
+	end["outcome"] = "completed"
+	if status, body := postActivity(t, proxy, end); status != http.StatusCreated {
+		t.Fatalf("finalized expected 201, got %d: %v", status, body)
+	}
+
+	// Replay started after finalized (duplicate 200) MUST NOT resurrect the turn.
+	if status, body := postActivity(t, proxy, startEvt); status != http.StatusOK {
+		t.Fatalf("replayed start expected 200 duplicate, got %d: %v", status, body)
+	}
+	if _, _, err := reg.MintForTurn(activityAgent, ch, mainID); err != turncap.ErrTurnNotFound {
+		t.Fatalf("replayed start resurrected finalized turn: err=%v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(`{"agentId":"`+activityAgent+`","channelId":"`+ch+`","turnId":"`+mainID+`"}`))
+	req.RemoteAddr = "127.0.0.1:4444"
+	req.Header.Set("Authorization", "Bearer test-token")
+	rec := httptest.NewRecorder()
+	loopback.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("loopback /token after replayed start expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Late intermediate event after finalized MUST NOT revive or touch the turn.
+	lateItem := testEvent(completed, "late-step", 3)
+	lateItem["item"] = fields{"status": "completed", "kind": "tool", "summary": "late"}
+	_, _ = postActivity(t, proxy, lateItem)
+	if _, _, err := reg.MintForTurn(activityAgent, ch, mainID); err != turncap.ErrTurnNotFound {
+		t.Fatalf("late item after finalized resurrected turn: err=%v", err)
+	}
 }

@@ -58,12 +58,6 @@ export class ChatToolError extends Error {
   }
 }
 
-export interface ChatRequestContext {
-  requesterSenderId?: string;
-  nativeChannelId?: string;
-  accountId?: string;
-}
-
 export interface ChatSearchInput {
   agentId: unknown;
   siteUrl: string;
@@ -71,7 +65,8 @@ export interface ChatSearchInput {
   scope?: string;
   limit?: number;
   currentChannelId?: string;
-  requestContext?: ChatRequestContext;
+  turnToken?: string;
+  turnId?: string;
 }
 
 export interface ChatHistoryInput {
@@ -83,7 +78,8 @@ export interface ChatHistoryInput {
   limit?: number;
   fromUsername?: string;
   currentChannelId?: string;
-  requestContext?: ChatRequestContext;
+  turnToken?: string;
+  turnId?: string;
 }
 
 export interface ChatClient {
@@ -96,6 +92,7 @@ export interface ChatClientOptions {
   fetchImpl?: FetchLike;
   tokenPath?: string;
   tokenProvider?: () => Promise<string | null>;
+  turnTokenProvider?: (lookup: { agentId: string; channelId?: string; turnId?: string }) => Promise<string | null>;
 }
 
 async function readProjectedToken(tokenPath: string): Promise<string | null> {
@@ -113,6 +110,81 @@ function stripTrailingSlashes(value: string): string {
   return value.slice(0, end);
 }
 
+function requireWorkspaceCoachIdentity(agentId: unknown): { agentId: string; slug: string } {
+  if (typeof agentId !== "string" || agentId.length === 0) {
+    throw new ChatToolError("no-agent", `no agentId in tool context (got ${typeof agentId})`);
+  }
+  const identity = parseAgentIdentity(agentId);
+  if (!identity) {
+    throw new ChatToolError(
+      "not-coach",
+      `agentId ${agentId} is not a managed agent (expected octogee-<slug>[-proj-<pid>]-coach)`,
+    );
+  }
+  if (identity.project !== null) {
+    throw new ChatToolError("not-coach", `agentId ${agentId} is not the workspace agent`);
+  }
+  return { agentId, slug: identity.slug };
+}
+
+async function resolveOptionalTurnToken(
+  provider: ChatClientOptions["turnTokenProvider"],
+  agentId: string,
+  lookup: { turnToken?: string; channelId?: string; turnId?: string },
+): Promise<string | null> {
+  const direct = lookup.turnToken?.trim();
+  if (direct) return direct;
+  if (!provider) return null;
+  const fetched = await provider({ agentId, channelId: lookup.channelId, turnId: lookup.turnId });
+  return fetched?.trim() || null;
+}
+
+function sendBrokerPost(
+  doFetch: FetchLike,
+  url: string,
+  token: string,
+  turnToken: string | null,
+  body: string,
+): ReturnType<FetchLike> {
+  if (turnToken) {
+    return doFetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-K8s-Sa-Token": token,
+        "X-Octogee-Turn-Token": turnToken,
+      },
+      body,
+    });
+  }
+  return doFetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-K8s-Sa-Token": token,
+    },
+    body,
+  });
+}
+
+async function parseBrokerResponse(
+  resp: Awaited<ReturnType<FetchLike>>,
+): Promise<Record<string, unknown>> {
+  const parsed = (await resp.json().catch(() => undefined)) as
+    | Record<string, unknown>
+    | undefined;
+  if (!resp.ok) {
+    const code = typeof parsed?.code === "string" ? parsed.code : "control-error";
+    const message =
+      typeof parsed?.error === "string" ? parsed.error : `chat broker call failed (${resp.status})`;
+    throw new ChatToolError(code, message);
+  }
+  if (!parsed || typeof parsed !== "object") {
+    throw new ChatToolError("control-error", "chat broker returned a non-JSON response");
+  }
+  return parsed;
+}
+
 export function createChatClient(opts: ChatClientOptions = {}): ChatClient {
   const base = stripTrailingSlashes(opts.brokerUrl || defaultBrokerUrl());
   const doFetch: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
@@ -121,25 +193,11 @@ export function createChatClient(opts: ChatClientOptions = {}): ChatClient {
 
   async function post(
     path: string,
-    agentId: unknown,
+    rawAgentId: unknown,
     fields: Record<string, unknown>,
+    turnLookup: { turnToken?: string; channelId?: string; turnId?: string },
   ): Promise<Record<string, unknown>> {
-    if (typeof agentId !== "string" || agentId.length === 0) {
-      throw new ChatToolError("no-agent", `no agentId in tool context (got ${typeof agentId})`);
-    }
-    const identity = parseAgentIdentity(agentId);
-    if (!identity) {
-      throw new ChatToolError(
-        "not-coach",
-        `agentId ${agentId} is not a managed agent (expected octogee-<slug>[-proj-<pid>]-coach)`,
-      );
-    }
-    if (identity.project !== null) {
-      throw new ChatToolError(
-        "not-coach",
-        `agentId ${agentId} is not the workspace agent`,
-      );
-    }
+    const { agentId, slug } = requireWorkspaceCoachIdentity(rawAgentId);
     const token = await tokenProvider();
     if (!token) {
       throw new ChatToolError(
@@ -147,71 +205,53 @@ export function createChatClient(opts: ChatClientOptions = {}): ChatClient {
         `projected gateway service-account token unavailable at ${tokenPath}`,
       );
     }
+    const turnToken = await resolveOptionalTurnToken(opts.turnTokenProvider, agentId, turnLookup);
+    const body = JSON.stringify({ workspaceSlug: slug, agentId, ...fields });
 
     let resp: Awaited<ReturnType<FetchLike>>;
     try {
-      resp = await doFetch(`${base}${path}`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-K8s-Sa-Token": token,
-        },
-        body: JSON.stringify({
-          workspaceSlug: identity.slug,
-          agentId,
-          ...fields,
-        }),
-      });
+      resp = await sendBrokerPost(doFetch, `${base}${path}`, token, turnToken, body);
     } catch (err) {
       throw new ChatToolError(
         "control-error",
         `fleet broker unreachable at ${base}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
-
-    const parsed = (await resp.json().catch(() => undefined)) as
-      | Record<string, unknown>
-      | undefined;
-    if (!resp.ok) {
-      const code = typeof parsed?.code === "string" ? parsed.code : "control-error";
-      const message =
-        typeof parsed?.error === "string" ? parsed.error : `chat broker call failed (${resp.status})`;
-      throw new ChatToolError(code, message);
-    }
-    if (!parsed || typeof parsed !== "object") {
-      throw new ChatToolError("control-error", "chat broker returned a non-JSON response");
-    }
-    return parsed;
+    return parseBrokerResponse(resp);
   }
 
   return {
     search: (input) =>
-      post("/internal/fleet/agent/chat-search", input.agentId, {
-        siteUrl: input.siteUrl,
-        query: input.query,
-        ...(input.scope !== undefined ? { scope: input.scope } : {}),
-        ...(input.limit !== undefined ? { limit: input.limit } : {}),
-        ...(input.currentChannelId !== undefined
-          ? { currentChannelId: input.currentChannelId }
-          : {}),
-        ...(input.requestContext !== undefined
-          ? { requestContext: input.requestContext }
-          : {}),
-      }),
+      post(
+        "/internal/fleet/agent/chat-search",
+        input.agentId,
+        {
+          siteUrl: input.siteUrl,
+          query: input.query,
+          ...(input.scope !== undefined ? { scope: input.scope } : {}),
+          ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          ...(input.currentChannelId !== undefined
+            ? { currentChannelId: input.currentChannelId }
+            : {}),
+        },
+        { turnToken: input.turnToken, channelId: input.currentChannelId, turnId: input.turnId },
+      ),
     history: (input) =>
-      post("/internal/fleet/agent/chat-history", input.agentId, {
-        siteUrl: input.siteUrl,
-        ...(input.channel !== undefined ? { channel: input.channel } : {}),
-        ...(input.direction !== undefined ? { direction: input.direction } : {}),
-        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
-        ...(input.limit !== undefined ? { limit: input.limit } : {}),
-        ...(input.fromUsername !== undefined ? { fromUsername: input.fromUsername } : {}),
-        ...(input.currentChannelId !== undefined
-          ? { currentChannelId: input.currentChannelId }
-          : {}),
-        ...(input.requestContext !== undefined
-          ? { requestContext: input.requestContext }
-          : {}),
-      }),
+      post(
+        "/internal/fleet/agent/chat-history",
+        input.agentId,
+        {
+          siteUrl: input.siteUrl,
+          ...(input.channel !== undefined ? { channel: input.channel } : {}),
+          ...(input.direction !== undefined ? { direction: input.direction } : {}),
+          ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+          ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          ...(input.fromUsername !== undefined ? { fromUsername: input.fromUsername } : {}),
+          ...(input.currentChannelId !== undefined
+            ? { currentChannelId: input.currentChannelId }
+            : {}),
+        },
+        { turnToken: input.turnToken, channelId: input.currentChannelId, turnId: input.turnId },
+      ),
   };
 }

@@ -28,12 +28,6 @@ export class IdentityToolError extends Error {
   }
 }
 
-export interface IdentityRequestContext {
-  requesterSenderId?: string;
-  nativeChannelId?: string;
-  accountId?: string;
-}
-
 export interface SetDefaultAgentIdentityInput {
   workspaceSlug: string;
   agentId: string;
@@ -41,7 +35,9 @@ export interface SetDefaultAgentIdentityInput {
   vibe?: string;
   emoji?: string;
   avatarBase64?: string;
-  requestContext?: IdentityRequestContext;
+  turnToken?: string;
+  channelId?: string;
+  turnId?: string;
 }
 
 export interface SetDefaultAgentIdentityResult {
@@ -68,6 +64,7 @@ export interface IdentityClientOptions {
   fetchImpl?: FetchLike;
   tokenPath?: string;
   tokenProvider?: () => Promise<string | null>;
+  turnTokenProvider?: (lookup: { agentId: string; channelId?: string; turnId?: string }) => Promise<string | null>;
 }
 
 export interface IdentityClient {
@@ -113,6 +110,68 @@ async function readProjectedToken(tokenPath: string): Promise<string | null> {
   }
 }
 
+async function resolveIdentityTurnToken(
+  provider: IdentityClientOptions["turnTokenProvider"],
+  input: SetDefaultAgentIdentityInput,
+): Promise<string | null> {
+  const direct = input.turnToken?.trim();
+  if (direct) return direct;
+  if (!provider) return null;
+  const fetched = await provider({
+    agentId: input.agentId,
+    channelId: input.channelId,
+    turnId: input.turnId,
+  });
+  return fetched?.trim() || null;
+}
+
+function sendIdentityPost(
+  doFetch: FetchLike,
+  url: string,
+  token: string,
+  turnToken: string | null,
+  body: string,
+): ReturnType<FetchLike> {
+  if (turnToken) {
+    return doFetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-K8s-Sa-Token": token,
+        "X-Octogee-Turn-Token": turnToken,
+      },
+      body,
+    });
+  }
+  return doFetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-K8s-Sa-Token": token,
+    },
+    body,
+  });
+}
+
+async function parseIdentityResponse(
+  resp: Awaited<ReturnType<FetchLike>>,
+): Promise<SetDefaultAgentIdentityResult> {
+  const parsed = await resp.json().catch(() => undefined);
+  if (!resp.ok) {
+    const fallback = resp.text ? (await resp.text().catch(() => "")).slice(0, 300) : "";
+    const message = strField(parsed, "error") ?? fallback;
+    throw new IdentityToolError(
+      "control-error",
+      message || `set-coach-identity failed (${resp.status})`,
+    );
+  }
+  const updated = stringArrayField(parsed, "updated");
+  if (!updated) {
+    throw new IdentityToolError("bad-response", "set-coach-identity returned an incomplete response");
+  }
+  return { updated };
+}
+
 export function createIdentityClient(opts: IdentityClientOptions = {}): IdentityClient {
   const base = stripTrailingSlashes(opts.brokerUrl || defaultBrokerUrl());
   const doFetch: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
@@ -128,16 +187,15 @@ export function createIdentityClient(opts: IdentityClientOptions = {}): Identity
       );
     }
 
+    const { turnToken: _turnToken, channelId: _channelId, turnId: _turnId, ...payload } = input;
+    const resolvedTurnToken = await resolveIdentityTurnToken(opts.turnTokenProvider, input);
+    const endpoint = resolveIdentityLane(input.agentId).project
+      ? "/internal/agent-projects/identity"
+      : IDENTITY_PATH;
+
     let resp: Awaited<ReturnType<FetchLike>>;
     try {
-      resp = await doFetch(`${base}${resolveIdentityLane(input.agentId).project ? "/internal/agent-projects/identity" : IDENTITY_PATH}`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-K8s-Sa-Token": token,
-        },
-        body: JSON.stringify(input),
-      });
+      resp = await sendIdentityPost(doFetch, `${base}${endpoint}`, token, resolvedTurnToken, JSON.stringify(payload));
     } catch (err) {
       throw new IdentityToolError(
         "control-error",
@@ -145,21 +203,7 @@ export function createIdentityClient(opts: IdentityClientOptions = {}): Identity
       );
     }
 
-    const parsed = await resp.json().catch(() => undefined);
-    if (!resp.ok) {
-      const fallback = resp.text ? (await resp.text().catch(() => "")).slice(0, 300) : "";
-      const message = strField(parsed, "error") ?? fallback;
-      throw new IdentityToolError(
-        "control-error",
-        message || `set-coach-identity failed (${resp.status})`,
-      );
-    }
-
-    const updated = stringArrayField(parsed, "updated");
-    if (!updated) {
-      throw new IdentityToolError("bad-response", "set-coach-identity returned an incomplete response");
-    }
-    return { updated };
+    return parseIdentityResponse(resp);
   }
 
   return { setDefaultAgentIdentity };

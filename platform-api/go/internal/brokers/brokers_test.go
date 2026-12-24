@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
@@ -398,29 +399,53 @@ func TestModelKeyIssuerAndByokAndConnectorsAndAuthBrokers(t *testing.T) {
 		t.Fatalf("openclaw-control/authorize failed: %d %s", recCtrlAuth.Code, recCtrlAuth.Body.String())
 	}
 
-	ts := "1700000000000"
-	commitPayload := `{"agentId":"octogee-alice-coach","slug":"alice","project":null}`
-	commitSig := ComputeProofSignature("octogee-workspace-commit-v1", "coach-secret-token", ts, WorkspaceCommitProofPath, commitPayload)
-	wcH := NewWorkspaceCommitProofBrokerHandler(AuthBrokersDeps{Store: store, Now: func() time.Time { return now }})
+	pubPEM, privPEM := generateTestTurnKeyPair(t)
+	turnSigner, err := turncap.NewSignerFromPEM(privPEM, turncap.WithSignerClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	turnVerifier, err := NewTurnVerifierFromPEM(pubPEM, turncap.WithVerifierClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerTok, _, err := turnSigner.Mint(turncap.Claims{
+		GatewayID:             "gw1",
+		WorkspaceID:           "alice",
+		AgentID:               "octogee-alice-coach",
+		ActorUID:              "u1",
+		ActorMattermostUserID: mmID,
+		IsOwner:               true,
+		ChannelID:             chID,
+		TurnID:                "turn-owner-1",
+		TaintClass:            turncap.TaintTrustedOwner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wcH := NewWorkspaceCommitProofBrokerHandler(AuthBrokersDeps{Store: store, TurnVerifier: turnVerifier, Now: func() time.Time { return now }})
 	wcReqBody, _ := json.Marshal(map[string]any{
-		"target": map[string]any{"agentId": "octogee-alice-coach", "slug": "alice", "project": nil},
-		"proof":  map[string]any{"timestamp": ts, "signature": commitSig, "body": commitPayload},
+		"gatewayId": "gw1",
+		"target":    map[string]any{"agentId": "octogee-alice-coach", "slug": "alice", "project": nil},
 	})
 	recWC := httptest.NewRecorder()
-	wcH.ServeHTTP(recWC, httptest.NewRequest(http.MethodPost, "/verify-proof", strings.NewReader(string(wcReqBody))).WithContext(gwCtx))
+	wcReq := httptest.NewRequest(http.MethodPost, "/verify-proof", strings.NewReader(string(wcReqBody))).WithContext(gwCtx)
+	wcReq.Header.Set(turncap.HeaderName, ownerTok)
+	wcH.ServeHTTP(recWC, wcReq)
 	if recWC.Code != http.StatusOK || !strings.Contains(recWC.Body.String(), `"workspace"`) {
 		t.Fatalf("workspace-commit verify-proof failed: %d %s", recWC.Code, recWC.Body.String())
 	}
 
-	oaPayload := `{"agentId":"octogee-alice-coach","action":"list"}`
-	oaSig := ComputeProofSignature("octogee-owner-automation-v1", "coach-secret-token", ts, OwnerAutomationsProofPath, oaPayload)
-	oaH := NewOwnerAutomationAuthorizationBrokerHandler(AuthBrokersDeps{Store: store, Now: func() time.Time { return now }})
+	oaH := NewOwnerAutomationAuthorizationBrokerHandler(AuthBrokersDeps{Store: store, TurnVerifier: turnVerifier, Now: func() time.Time { return now }})
 	oaReqBody, _ := json.Marshal(map[string]any{
 		"gatewayId": "gw1",
-		"proof":     map[string]any{"timestamp": ts, "signature": oaSig, "body": oaPayload},
+		"agentId":   "octogee-alice-coach",
+		"action":    "list",
 	})
 	recOA := httptest.NewRecorder()
-	oaH.ServeHTTP(recOA, httptest.NewRequest(http.MethodPost, "/authorize", strings.NewReader(string(oaReqBody))).WithContext(gwCtx))
+	oaReq := httptest.NewRequest(http.MethodPost, "/authorize", strings.NewReader(string(oaReqBody))).WithContext(gwCtx)
+	oaReq.Header.Set(turncap.HeaderName, ownerTok)
+	oaH.ServeHTTP(recOA, oaReq)
 	if recOA.Code != http.StatusOK || !strings.Contains(recOA.Body.String(), `"coachChannelId"`) {
 		t.Fatalf("owner-automations authorize failed: %d %s", recOA.Code, recOA.Body.String())
 	}
