@@ -58,6 +58,7 @@ export interface CommitRequest {
   turnToken?: string;
   channelId?: string;
   turnId?: string;
+  senderIsOwner?: boolean;
 }
 
 export interface CommitClient {
@@ -93,11 +94,15 @@ function buildTurnTokenBody(lookup: CommitTurnLookup): string | null {
 
 type TurnTokenFetchResult =
   | { kind: "token"; token: string }
-  | { kind: "fallback" }
+  | { kind: "fallback"; scoped: boolean }
   | { kind: "denied"; message: string };
 
-function hasTurnLookup(lookup: CommitTurnLookup): boolean {
-  return Boolean(lookup.agentId && lookup.channelId?.trim() && lookup.turnId?.trim());
+function classifyTurnLookup(lookup: CommitTurnLookup): "none" | "partial" | "complete" {
+  const hasChannel = Boolean(lookup.channelId?.trim());
+  const hasTurn = Boolean(lookup.turnId?.trim());
+  if (!hasChannel && !hasTurn) return "none";
+  if (hasChannel && hasTurn) return "complete";
+  return "partial";
 }
 
 async function defaultFetchTurnToken(
@@ -106,8 +111,12 @@ async function defaultFetchTurnToken(
   lookup: CommitTurnLookup,
   gatewayTokenOverride?: string,
 ): Promise<TurnTokenFetchResult> {
+  const scope = classifyTurnLookup(lookup);
+  if (scope === "partial") {
+    return { kind: "denied", message: "turn capability lookup requires both channelId and turnId" };
+  }
   const body = buildTurnTokenBody(lookup);
-  if (!body) return { kind: "fallback" };
+  if (!body) return { kind: "fallback", scoped: false };
   const gatewayToken = (gatewayTokenOverride ?? process.env.OPENCLAW_GATEWAY_TOKEN ?? "").trim();
   if (!gatewayToken) {
     return { kind: "denied", message: "turn capability token request missing gateway token" };
@@ -129,7 +138,7 @@ async function defaultFetchTurnToken(
     };
   }
   if (resp.status === 404 || resp.status === 503) {
-    return { kind: "fallback" };
+    return { kind: "fallback", scoped: true };
   }
   if (!resp.ok) {
     return { kind: "denied", message: `turn capability token denied (${resp.status})` };
@@ -178,6 +187,21 @@ interface AuthResolveContext {
   opts: CommitClientOptions;
 }
 
+function assertLegacyFallbackAllowed(scoped: boolean, senderIsOwner: boolean | undefined): void {
+  if (scoped && senderIsOwner !== true) {
+    throw new WorkspaceToolError(
+      CONTROL_ERROR,
+      "turn capability token is unavailable and caller is not a verified owner",
+    );
+  }
+  if (!scoped && senderIsOwner === false) {
+    throw new WorkspaceToolError(
+      CONTROL_ERROR,
+      "turn capability token is required for non-owner turns",
+    );
+  }
+}
+
 async function resolveTurnOrLegacyHeaders(ctx: AuthResolveContext): Promise<Record<string, string>> {
   const { base, doFetch, agentId, serializedBody, request, opts } = ctx;
   const direct = request.turnToken?.trim();
@@ -189,9 +213,15 @@ async function resolveTurnOrLegacyHeaders(ctx: AuthResolveContext): Promise<Reco
     channelId: request.channelId,
     turnId: request.turnId,
   };
-  const scopedTurn = hasTurnLookup(lookup);
+  const scope = classifyTurnLookup(lookup);
+  if (scope === "partial") {
+    throw new WorkspaceToolError(
+      CONTROL_ERROR,
+      "turn capability lookup requires both channelId and turnId",
+    );
+  }
 
-  let allowLegacyFallback = false;
+  let scopedFallback = false;
   if (opts.turnTokenProvider) {
     let token: string | null = null;
     try {
@@ -206,10 +236,9 @@ async function resolveTurnOrLegacyHeaders(ctx: AuthResolveContext): Promise<Reco
     if (trimmed) {
       return { [TURN_TOKEN_HEADER]: trimmed };
     }
-    if (scopedTurn) {
+    if (scope === "complete") {
       throw new WorkspaceToolError(CONTROL_ERROR, "turn capability token is unavailable");
     }
-    allowLegacyFallback = true;
   } else {
     const fetched = await defaultFetchTurnToken(base, doFetch, lookup, opts.gatewayToken);
     if (fetched.kind === "token") {
@@ -218,14 +247,13 @@ async function resolveTurnOrLegacyHeaders(ctx: AuthResolveContext): Promise<Reco
     if (fetched.kind === "denied") {
       throw new WorkspaceToolError(CONTROL_ERROR, fetched.message);
     }
-    allowLegacyFallback = true;
+    scopedFallback = fetched.scoped;
   }
 
-  if (allowLegacyFallback) {
-    const legacyHeaders = await legacyAgentProofHeaders(agentId, serializedBody, opts);
-    if (legacyHeaders) {
-      return legacyHeaders;
-    }
+  assertLegacyFallbackAllowed(scopedFallback, request.senderIsOwner);
+  const legacyHeaders = await legacyAgentProofHeaders(agentId, serializedBody, opts);
+  if (legacyHeaders) {
+    return legacyHeaders;
   }
   throw new WorkspaceToolError(CONTROL_ERROR, "turn capability token is unavailable");
 }

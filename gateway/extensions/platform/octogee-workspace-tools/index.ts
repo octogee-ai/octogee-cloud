@@ -33,6 +33,7 @@ interface ToolCtx extends WorkspaceToolContext {
   nativeChannelId?: unknown;
   turnId?: unknown;
   runId?: unknown;
+  senderIsOwner?: unknown;
 }
 
 interface PluginRegisterApi {
@@ -56,7 +57,12 @@ function optionalTrimmed(value: unknown): string | undefined {
   return trimmed || undefined;
 }
 
-function turnAuthFields(ctx: ToolCtx): { turnToken?: string; channelId?: string; turnId?: string } {
+function turnAuthFields(ctx: ToolCtx): {
+  turnToken?: string;
+  channelId?: string;
+  turnId?: string;
+  senderIsOwner?: boolean;
+} {
   const turnToken = optionalTrimmed(ctx.turnToken);
   const channelId = optionalTrimmed(ctx.nativeChannelId);
   const turnId = optionalTrimmed(ctx.turnId) ?? optionalTrimmed(ctx.runId);
@@ -64,6 +70,7 @@ function turnAuthFields(ctx: ToolCtx): { turnToken?: string; channelId?: string;
     ...(turnToken ? { turnToken } : {}),
     ...(channelId ? { channelId } : {}),
     ...(turnId ? { turnId } : {}),
+    ...(typeof ctx.senderIsOwner === "boolean" ? { senderIsOwner: ctx.senderIsOwner } : {}),
   };
 }
 

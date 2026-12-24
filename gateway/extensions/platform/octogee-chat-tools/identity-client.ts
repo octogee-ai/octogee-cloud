@@ -5,12 +5,13 @@ import * as path from "node:path";
 export const IDENTITY_PATH = "/internal/fleet/agent/set-coach-identity";
 export const DEFAULT_TOKEN_PATH = "/var/run/secrets/octogee-gateway-broker/token";
 export const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
+const AUTH_UNAVAILABLE = "auth-unavailable" as const;
 const BAD_AVATAR_PATH = "bad-avatar-path" as const;
 
 type IdentityToolErrorCode =
   | "no-agent"
   | "not-coach"
-  | "auth-unavailable"
+  | typeof AUTH_UNAVAILABLE
   | typeof BAD_AVATAR_PATH
   | "avatar-too-large"
   | "avatar-unreadable"
@@ -120,30 +121,34 @@ async function readProjectedToken(tokenPath: string): Promise<string | null> {
 
 const MM_ID_RE = /^[a-z0-9]{26}$/;
 
-function assertSafeIdentityFallback(
+function resolveTokenlessIdentityContext(
   input: SetDefaultAgentIdentityInput,
   isProjectAgent: boolean,
-): void {
+): IdentityRequestContext | undefined {
   const sender = input.requestContext?.requesterSenderId?.trim() ?? "";
   const hasValidSender = MM_ID_RE.test(sender);
+  if (input.senderIsOwner === true) {
+    return hasValidSender ? input.requestContext : undefined;
+  }
   if (input.requestContext !== undefined && !hasValidSender) {
     throw new IdentityToolError(
-      "auth-unavailable",
+      AUTH_UNAVAILABLE,
       "turn capability token unavailable and requestContext lacks a valid requesterSenderId",
     );
   }
-  if (!isProjectAgent && !hasValidSender && input.senderIsOwner !== true) {
+  if (!isProjectAgent && !hasValidSender) {
     throw new IdentityToolError(
-      "auth-unavailable",
+      AUTH_UNAVAILABLE,
       "turn capability token unavailable and caller lacks verified owner or requesterSenderId attribution",
     );
   }
   if (isProjectAgent && input.senderIsOwner === false && !hasValidSender) {
     throw new IdentityToolError(
-      "auth-unavailable",
+      AUTH_UNAVAILABLE,
       "turn capability token unavailable and non-owner sender could not be safely attributed",
     );
   }
+  return input.requestContext;
 }
 
 async function resolveIdentityTurnToken(
@@ -160,8 +165,11 @@ async function resolveIdentityTurnToken(
       turnId: input.turnId,
     });
     return fetched?.trim() || null;
-  } catch {
-    return null;
+  } catch (err) {
+    throw new IdentityToolError(
+      AUTH_UNAVAILABLE,
+      `turn capability token lookup failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 }
 
@@ -222,7 +230,7 @@ export function createIdentityClient(opts: IdentityClientOptions = {}): Identity
     const token = await tokenProvider();
     if (!token) {
       throw new IdentityToolError(
-        "auth-unavailable",
+        AUTH_UNAVAILABLE,
         `projected gateway service-account token unavailable at ${tokenPath}`,
       );
     }
@@ -237,7 +245,12 @@ export function createIdentityClient(opts: IdentityClientOptions = {}): Identity
     const lane = resolveIdentityLane(input.agentId);
     const resolvedTurnToken = await resolveIdentityTurnToken(opts.turnTokenProvider, input);
     if (!resolvedTurnToken) {
-      assertSafeIdentityFallback(input, lane.project !== null);
+      const safeContext = resolveTokenlessIdentityContext(input, lane.project !== null);
+      if (safeContext !== undefined) {
+        payload.requestContext = safeContext;
+      } else {
+        delete payload.requestContext;
+      }
     }
     const endpoint = lane.project
       ? "/internal/agent-projects/identity"

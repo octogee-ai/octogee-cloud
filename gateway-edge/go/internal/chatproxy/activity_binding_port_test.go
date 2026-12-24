@@ -229,7 +229,8 @@ func TestActivityBindingRecordsAttestedTurnInRegistry(t *testing.T) {
 		order: []string{mainID, answerID},
 	}}
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/internal/openclaw/activity/agent-identity" {
+		switch r.URL.Path {
+		case "/internal/openclaw/activity/agent-identity":
 			_ = json.NewEncoder(w).Encode(fields{"identity": fields{
 				"agentId":       activityAgent,
 				"uid":           "u-owner",
@@ -238,6 +239,9 @@ func TestActivityBindingRecordsAttestedTurnInRegistry(t *testing.T) {
 				"coachMmUserId": coachID,
 				"coachToken":    "test",
 			}})
+			return
+		case "/internal/openclaw/activity/user-by-mm":
+			_ = json.NewEncoder(w).Encode(fields{"uid": "u-collab"})
 			return
 		}
 		f.ServeHTTP(w, r)
@@ -305,7 +309,8 @@ func TestActivityLifecycleRenewsTurnPast16mAndRemovesOnFinalized(t *testing.T) {
 		order: []string{mainID, answerID},
 	}}
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/internal/openclaw/activity/agent-identity" {
+		switch r.URL.Path {
+		case "/internal/openclaw/activity/agent-identity":
 			_ = json.NewEncoder(w).Encode(fields{"identity": fields{
 				"agentId":       activityAgent,
 				"uid":           "u-owner",
@@ -314,6 +319,9 @@ func TestActivityLifecycleRenewsTurnPast16mAndRemovesOnFinalized(t *testing.T) {
 				"coachMmUserId": coachID,
 				"coachToken":    "test",
 			}})
+			return
+		case "/internal/openclaw/activity/user-by-mm":
+			_ = json.NewEncoder(w).Encode(fields{"uid": "u-collab"})
 			return
 		}
 		f.ServeHTTP(w, r)
@@ -486,7 +494,8 @@ func TestActivityReplayOfStartedAfterFinalizedDoesNotResurrectTurn(t *testing.T)
 		order: []string{mainID, answerID},
 	}}
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/internal/openclaw/activity/agent-identity" {
+		switch r.URL.Path {
+		case "/internal/openclaw/activity/agent-identity":
 			_ = json.NewEncoder(w).Encode(fields{"identity": fields{
 				"agentId":       activityAgent,
 				"uid":           "u-owner",
@@ -495,6 +504,9 @@ func TestActivityReplayOfStartedAfterFinalizedDoesNotResurrectTurn(t *testing.T)
 				"coachMmUserId": coachID,
 				"coachToken":    "test",
 			}})
+			return
+		case "/internal/openclaw/activity/user-by-mm":
+			_ = json.NewEncoder(w).Encode(fields{"uid": "u-collab"})
 			return
 		}
 		f.ServeHTTP(w, r)
@@ -669,7 +681,8 @@ func TestActivityFinalizedAtHigherSequenceBlocksNonDuplicateResurrection(t *test
 		order: []string{mainID, answerID},
 	}}
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/internal/openclaw/activity/agent-identity" {
+		switch r.URL.Path {
+		case "/internal/openclaw/activity/agent-identity":
 			_ = json.NewEncoder(w).Encode(fields{"identity": fields{
 				"agentId":       activityAgent,
 				"uid":           "u-owner",
@@ -678,6 +691,9 @@ func TestActivityFinalizedAtHigherSequenceBlocksNonDuplicateResurrection(t *test
 				"coachMmUserId": coachID,
 				"coachToken":    "test",
 			}})
+			return
+		case "/internal/openclaw/activity/user-by-mm":
+			_ = json.NewEncoder(w).Encode(fields{"uid": "u-collab"})
 			return
 		}
 		f.ServeHTTP(w, r)
@@ -789,7 +805,8 @@ func TestActivityFollowUpReplyInSameThreadSucceedsAfterFinalizedAndDuringConcurr
 		order: []string{mainID, answerID, reply1ID, reply2ID},
 	}}
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/internal/openclaw/activity/agent-identity" {
+		switch r.URL.Path {
+		case "/internal/openclaw/activity/agent-identity":
 			_ = json.NewEncoder(w).Encode(fields{"identity": fields{
 				"agentId":       activityAgent,
 				"uid":           "u-owner",
@@ -798,6 +815,9 @@ func TestActivityFollowUpReplyInSameThreadSucceedsAfterFinalizedAndDuringConcurr
 				"coachMmUserId": coachID,
 				"coachToken":    "test",
 			}})
+			return
+		case "/internal/openclaw/activity/user-by-mm":
+			_ = json.NewEncoder(w).Encode(fields{"uid": "u-collab"})
 			return
 		}
 		f.ServeHTTP(w, r)
@@ -898,5 +918,182 @@ func TestActivityCacheFinalizedRunsUsesFIFOAndSkipsExistingKey(t *testing.T) {
 	}
 	if !cache.isFinalized("conv", "run-1") || !cache.isFinalized("conv", "run-overflow") {
 		t.Fatal("expected run-1 and run-overflow to remain in FIFO finalizedRuns cache")
+	}
+}
+
+func TestActivitySubagentItemsRenewParentTurnPastIdleTTL(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 24, 16, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	signer, err := coreturncap.NewSigner(priv, coreturncap.WithSignerClock(clock), coreturncap.WithTTL(5*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := coreturncap.NewVerifier(map[string]ed25519.PublicKey{"": pub}, coreturncap.WithVerifierClock(clock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := turncap.NewRegistry(turncap.RegistryConfig{GatewayID: "gw", Signer: signer, Now: clock})
+
+	f := &countingActivityFixture{activityFixture: &activityFixture{
+		t:        t,
+		receipts: fields{},
+		posts: fields{
+			mainID: fields{"id": mainID, "channel_id": ch, "user_id": ownerID, "root_id": ""},
+		},
+		order: []string{mainID},
+	}}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/openclaw/activity/agent-identity":
+			_ = json.NewEncoder(w).Encode(fields{"identity": fields{
+				"agentId":       activityAgent,
+				"uid":           "u-owner",
+				"ownerMmUserId": ownerID,
+				"workspaceSlug": "alice",
+				"coachMmUserId": coachID,
+				"coachToken":    "test",
+			}})
+			return
+		case "/internal/openclaw/activity/user-by-mm":
+			_ = json.NewEncoder(w).Encode(fields{"uid": "u-collab"})
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(s.Close)
+
+	sidecar := sidecarBrokerTokenFile(t)
+	env := func(k string) string {
+		switch k {
+		case "OPENCLAW_GATEWAY_TOKEN":
+			return "test-token"
+		case "OCTOGEE_SIDECAR_BROKER_TOKEN_PATH":
+			return sidecar
+		}
+		return ""
+	}
+	proxy := NewChatProxy(ProxyConfig{
+		GatewayID:     "gw",
+		MMInternalURL: s.URL,
+		Getenv:        env,
+		RuntimeBroker: NewHTTPRuntimeBroker(s.URL, "gw", nil, "", env),
+		TurnRegistry:  reg,
+	})
+
+	// T0: parent run starts.
+	if status, body := postActivity(t, proxy, startWith(fields{"runId": "parent-run"})); status != http.StatusCreated {
+		t.Fatalf("parent start expected 201, got %d: %v", status, body)
+	}
+	// T0+2m: subagent starts under parent-run.
+	now = now.Add(2 * time.Minute)
+	subStart := startWith(fields{
+		"origin":      "subagent",
+		"runId":       "sub-run",
+		"parentRunId": "parent-run",
+		"sessionKey":  "agent:" + activityAgent + ":subagent:sub-run",
+	})
+	if status, body := postActivity(t, proxy, subStart); status != http.StatusCreated {
+		t.Fatalf("subagent start expected 201, got %d: %v", status, body)
+	}
+
+	// T0+11m: only subagent intermediate item arrives, renewing parent-run's idle TTL via parentRunId.
+	now = now.Add(9 * time.Minute)
+	subStep := testEvent(completed, "sub-step", 1)
+	r := object(subStep, "ref")
+	r["origin"] = "subagent"
+	r["runId"] = "sub-run"
+	r["parentRunId"] = "parent-run"
+	r["sessionKey"] = "agent:" + activityAgent + ":subagent:sub-run"
+	subStep["eventKey"] = eventKey(r, "sub-step", 1)
+	subStep["item"] = fields{"status": "completed", "kind": "tool", "summary": "subagent work"}
+	if status, body := postActivity(t, proxy, subStep); status != http.StatusCreated {
+		t.Fatalf("subagent item expected 201, got %d: %v", status, body)
+	}
+
+	// T0+18m (past 15m TTL from T0): parent turn MUST still mint because subagent activity renewed it.
+	now = now.Add(7 * time.Minute)
+	tok, _, err := reg.MintForTurn(activityAgent, ch, mainID)
+	if err != nil {
+		t.Fatalf("MintForTurn at T0+18m after subagent renewal failed: %v", err)
+	}
+	if _, err := verifier.Verify(tok, "gw"); err != nil {
+		t.Fatalf("Verify minted token after subagent renewal failed: %v", err)
+	}
+}
+
+func TestActivityConcurrentCollaboratorAndOwnerRunsInSameThreadNeverMintOwnerToken(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := coreturncap.NewSigner(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := turncap.NewRegistry(turncap.RegistryConfig{GatewayID: "gw", Signer: signer})
+	collabReplyID := "rrrrrrrrrrrrrrrrrrrrrrrrrr"
+
+	f := &countingActivityFixture{activityFixture: &activityFixture{
+		t:        t,
+		receipts: fields{},
+		posts: fields{
+			mainID:        fields{"id": mainID, "channel_id": ch, "user_id": ownerID, "root_id": ""},
+			collabReplyID: fields{"id": collabReplyID, "channel_id": ch, "user_id": foreignID, "root_id": mainID},
+		},
+		order: []string{mainID, collabReplyID},
+	}}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/openclaw/activity/agent-identity":
+			_ = json.NewEncoder(w).Encode(fields{"identity": fields{
+				"agentId":       activityAgent,
+				"uid":           "u-owner",
+				"ownerMmUserId": ownerID,
+				"workspaceSlug": "alice",
+				"coachMmUserId": coachID,
+				"coachToken":    "test",
+			}})
+			return
+		case "/internal/openclaw/activity/user-by-mm":
+			_ = json.NewEncoder(w).Encode(fields{"uid": "u-collab"})
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(s.Close)
+
+	sidecar := sidecarBrokerTokenFile(t)
+	env := func(k string) string {
+		switch k {
+		case "OPENCLAW_GATEWAY_TOKEN":
+			return "test-token"
+		case "OCTOGEE_SIDECAR_BROKER_TOKEN_PATH":
+			return sidecar
+		}
+		return ""
+	}
+	proxy := NewChatProxy(ProxyConfig{
+		GatewayID:     "gw",
+		MMInternalURL: s.URL,
+		Getenv:        env,
+		RuntimeBroker: NewHTTPRuntimeBroker(s.URL, "gw", nil, "", env),
+		TurnRegistry:  reg,
+	})
+
+	// 1. Collaborator reply run starts in thread mainID.
+	if status, body := postActivity(t, proxy, startWith(fields{"runId": "collab-run", "inputPostId": collabReplyID})); status != http.StatusCreated {
+		t.Fatalf("collab start expected 201, got %d: %v", status, body)
+	}
+	// 2. Owner run starts concurrently in the same thread mainID.
+	if status, body := postActivity(t, proxy, startWith(fields{"runId": "owner-run"})); status != http.StatusCreated {
+		t.Fatalf("owner start expected 201, got %d: %v", status, body)
+	}
+	// 3. Overlapping collaborator + owner runs MUST refuse minting (ErrTurnConflict) so collaborator never gets owner claims.
+	if _, _, err := reg.MintForTurn(activityAgent, ch, mainID); err != turncap.ErrTurnConflict {
+		t.Fatalf("expected ErrTurnConflict while collaborator and owner runs overlap, got %v", err)
 	}
 }

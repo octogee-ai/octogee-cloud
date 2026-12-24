@@ -57,6 +57,10 @@ type turnEntry struct {
 	seq       uint64
 }
 
+type turnSlot struct {
+	runs map[string]*turnEntry
+}
+
 // Registry stores gateway-edge-attested active turns and mints short-lived
 // Ed25519 capability tokens on demand.
 type Registry struct {
@@ -67,7 +71,7 @@ type Registry struct {
 	maxEntries     int
 	now            func() time.Time
 	seq            uint64
-	entries        map[string]*turnEntry
+	entries        map[string]*turnSlot
 	finalized      map[string]struct{}
 	finalizedOrder []string
 }
@@ -94,7 +98,7 @@ func NewRegistry(cfg RegistryConfig) *Registry {
 		ttl:        ttl,
 		maxEntries: maxEntries,
 		now:        now,
-		entries:    make(map[string]*turnEntry),
+		entries:    make(map[string]*turnSlot),
 		finalized:  make(map[string]struct{}),
 	}
 }
@@ -136,32 +140,55 @@ func validateRecord(rec TurnRecord) error {
 }
 
 func (r *Registry) pruneLocked(now time.Time) {
-	for k, e := range r.entries {
-		if !e.expiresAt.After(now) {
+	for k, slot := range r.entries {
+		for runID, e := range slot.runs {
+			if !e.expiresAt.After(now) {
+				delete(slot.runs, runID)
+			}
+		}
+		if len(slot.runs) == 0 {
 			delete(r.entries, k)
 		}
 	}
 }
 
+func (r *Registry) activeRunCountLocked() int {
+	total := 0
+	for _, slot := range r.entries {
+		total += len(slot.runs)
+	}
+	return total
+}
+
 func (r *Registry) evictOldestLocked() {
 	var oldestKey string
+	var oldestRun string
 	var oldestSeq uint64
 	first := true
-	for k, e := range r.entries {
-		if first || e.seq < oldestSeq {
-			first = false
-			oldestKey = k
-			oldestSeq = e.seq
+	for k, slot := range r.entries {
+		for runID, e := range slot.runs {
+			if first || e.seq < oldestSeq {
+				first = false
+				oldestKey = k
+				oldestRun = runID
+				oldestSeq = e.seq
+			}
 		}
 	}
 	if !first {
-		delete(r.entries, oldestKey)
+		if slot := r.entries[oldestKey]; slot != nil {
+			delete(slot.runs, oldestRun)
+			if len(slot.runs) == 0 {
+				delete(r.entries, oldestKey)
+			}
+		}
 	}
 }
 
-// RecordTurn registers an attested active turn. Re-recording the same (agentId, turnId, runId)
-// requires identical core identity and preserves monotonic taint escalation. Starting a new runId
-// in the same thread supersedes the prior run entry without inheriting its taint or tombstone.
+// RecordTurn registers an attested active turn run. Re-recording the same (agentId, turnId, runId)
+// requires identical core identity and preserves monotonic taint escalation. Distinct active runs
+// in the same (agentId, turnId) thread are tracked independently so overlapping runs cannot
+// overwrite one another or downgrade taint.
 func (r *Registry) RecordTurn(rec TurnRecord) error {
 	if r == nil {
 		return ErrSignerConfigured
@@ -182,44 +209,45 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 		return ErrTurnFinalized
 	}
 
-	if existing, ok := r.entries[key]; ok {
-		if rec.RunID != "" && existing.record.RunID != "" && existing.record.RunID != rec.RunID {
-			r.seq++
-			r.entries[key] = &turnEntry{
-				record:    rec,
-				expiresAt: now.Add(r.ttl),
-				seq:       r.seq,
+	slot := r.entries[key]
+	if slot != nil {
+		if existing, ok := slot.runs[rec.RunID]; ok {
+			if existing.record.WorkspaceID != rec.WorkspaceID ||
+				existing.record.ActorUID != rec.ActorUID ||
+				existing.record.ChannelID != rec.ChannelID ||
+				existing.record.IsOwner != rec.IsOwner {
+				return ErrTurnConflict
 			}
+			escalated, err := coreturncap.EscalateTaint(existing.record.TaintClass, rec.TaintClass)
+			if err != nil {
+				return err
+			}
+			existing.record.TaintClass = escalated
+			if existing.record.ActorMattermostUserID == "" && rec.ActorMattermostUserID != "" {
+				existing.record.ActorMattermostUserID = rec.ActorMattermostUserID
+			}
+			existing.expiresAt = now.Add(r.ttl)
+			r.seq++
+			existing.seq = r.seq
 			return nil
 		}
-		if existing.record.WorkspaceID != rec.WorkspaceID ||
-			existing.record.ActorUID != rec.ActorUID ||
-			existing.record.ChannelID != rec.ChannelID ||
-			existing.record.IsOwner != rec.IsOwner {
-			return ErrTurnConflict
+		for _, other := range slot.runs {
+			if other.record.WorkspaceID != rec.WorkspaceID || other.record.ChannelID != rec.ChannelID {
+				return ErrTurnConflict
+			}
 		}
-		escalated, err := coreturncap.EscalateTaint(existing.record.TaintClass, rec.TaintClass)
-		if err != nil {
-			return err
-		}
-		existing.record.TaintClass = escalated
-		if existing.record.ActorMattermostUserID == "" && rec.ActorMattermostUserID != "" {
-			existing.record.ActorMattermostUserID = rec.ActorMattermostUserID
-		}
-		if existing.record.RunID == "" && rec.RunID != "" {
-			existing.record.RunID = rec.RunID
-		}
-		existing.expiresAt = now.Add(r.ttl)
-		r.seq++
-		existing.seq = r.seq
-		return nil
 	}
 
-	for len(r.entries) >= r.maxEntries {
+	for r.activeRunCountLocked() >= r.maxEntries {
 		r.evictOldestLocked()
 	}
+	slot = r.entries[key]
+	if slot == nil {
+		slot = &turnSlot{runs: make(map[string]*turnEntry)}
+		r.entries[key] = slot
+	}
 	r.seq++
-	r.entries[key] = &turnEntry{
+	slot.runs[rec.RunID] = &turnEntry{
 		record:    rec,
 		expiresAt: now.Add(r.ttl),
 		seq:       r.seq,
@@ -253,11 +281,20 @@ func (r *Registry) TouchTurnForRun(agentID, turnID, runID string) bool {
 		return false
 	}
 
-	entry, ok := r.entries[turnKey(agentID, turnID)]
-	if !ok {
+	slot, ok := r.entries[turnKey(agentID, turnID)]
+	if !ok || len(slot.runs) == 0 {
 		return false
 	}
-	if runID != "" && entry.record.RunID != "" && entry.record.RunID != runID {
+	if runID == "" {
+		for _, entry := range slot.runs {
+			entry.expiresAt = now.Add(r.ttl)
+			r.seq++
+			entry.seq = r.seq
+		}
+		return true
+	}
+	entry, ok := slot.runs[runID]
+	if !ok {
 		return false
 	}
 	entry.expiresAt = now.Add(r.ttl)
@@ -319,7 +356,7 @@ func (r *Registry) RemoveTurn(agentID, turnID string) bool {
 }
 
 // RemoveTurnForRun removes an active turn entry if it belongs to runID and records
-// a run-scoped tombstone so later runs in the same thread are unaffected.
+// a run-scoped tombstone so later or concurrent runs in the same thread are unaffected.
 func (r *Registry) RemoveTurnForRun(agentID, turnID, runID string) bool {
 	if r == nil {
 		return false
@@ -335,14 +372,21 @@ func (r *Registry) RemoveTurnForRun(agentID, turnID, runID string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.markFinalizedLocked(finalizedKey(agentID, turnID, runID))
-	existing, existed := r.entries[key]
+	slot, existed := r.entries[key]
 	if !existed {
 		return false
 	}
-	if runID != "" && existing.record.RunID != "" && existing.record.RunID != runID {
+	if runID == "" {
+		delete(r.entries, key)
+		return len(slot.runs) > 0
+	}
+	if _, ok := slot.runs[runID]; !ok {
 		return false
 	}
-	delete(r.entries, key)
+	delete(slot.runs, runID)
+	if len(slot.runs) == 0 {
+		delete(r.entries, key)
+	}
 	return true
 }
 
@@ -366,23 +410,33 @@ func (r *Registry) EscalateTaint(agentID, turnID string, next coreturncap.TaintC
 	defer r.mu.Unlock()
 	r.pruneLocked(now)
 
-	entry, ok := r.entries[turnKey(agentID, turnID)]
-	if !ok {
+	slot, ok := r.entries[turnKey(agentID, turnID)]
+	if !ok || len(slot.runs) == 0 {
 		return "", ErrTurnNotFound
 	}
-	escalated, err := coreturncap.EscalateTaint(entry.record.TaintClass, next)
-	if err != nil {
-		return "", err
+	var highest coreturncap.TaintClass
+	for _, entry := range slot.runs {
+		escalated, err := coreturncap.EscalateTaint(entry.record.TaintClass, next)
+		if err != nil {
+			return "", err
+		}
+		entry.record.TaintClass = escalated
+		entry.expiresAt = now.Add(r.ttl)
+		r.seq++
+		entry.seq = r.seq
+		if highest == "" {
+			highest = escalated
+		} else if merged, err := coreturncap.EscalateTaint(highest, escalated); err == nil {
+			highest = merged
+		}
 	}
-	entry.record.TaintClass = escalated
-	entry.expiresAt = now.Add(r.ttl)
-	r.seq++
-	entry.seq = r.seq
-	return escalated, nil
+	return highest, nil
 }
 
 // MintForTurn signs a fresh Ed25519 capability token for an attested active turn
-// and renews the active turn's idle expiration.
+// and renews the active turn's idle expiration. When multiple runs are simultaneously
+// active in the same thread with conflicting identities (e.g. a collaborator run and an
+// owner run overlapping), MintForTurn fails closed with ErrTurnConflict.
 func (r *Registry) MintForTurn(agentID, channelID, turnID string) (string, coreturncap.Claims, error) {
 	if r == nil || r.signer == nil || r.gatewayID == "" {
 		return "", coreturncap.Claims{}, ErrSignerConfigured
@@ -397,36 +451,57 @@ func (r *Registry) MintForTurn(agentID, channelID, turnID string) (string, coret
 
 	r.mu.Lock()
 	r.pruneLocked(now)
-	entry, ok := r.entries[turnKey(agentID, turnID)]
-	var rec TurnRecord
-	var channelMatch bool
-	if ok {
-		rec = entry.record
-		channelMatch = rec.ChannelID == channelID
-		if channelMatch {
-			entry.expiresAt = now.Add(r.ttl)
-			r.seq++
-			entry.seq = r.seq
+	slot, ok := r.entries[turnKey(agentID, turnID)]
+	if !ok || len(slot.runs) == 0 {
+		r.mu.Unlock()
+		return "", coreturncap.Claims{}, ErrTurnNotFound
+	}
+	var merged TurnRecord
+	first := true
+	for _, entry := range slot.runs {
+		if first {
+			merged = entry.record
+			first = false
+			continue
 		}
+		if entry.record.WorkspaceID != merged.WorkspaceID ||
+			entry.record.ActorUID != merged.ActorUID ||
+			entry.record.ChannelID != merged.ChannelID ||
+			entry.record.IsOwner != merged.IsOwner {
+			r.mu.Unlock()
+			return "", coreturncap.Claims{}, ErrTurnConflict
+		}
+		escalated, err := coreturncap.EscalateTaint(merged.TaintClass, entry.record.TaintClass)
+		if err != nil {
+			r.mu.Unlock()
+			return "", coreturncap.Claims{}, err
+		}
+		merged.TaintClass = escalated
+		if merged.ActorMattermostUserID == "" && entry.record.ActorMattermostUserID != "" {
+			merged.ActorMattermostUserID = entry.record.ActorMattermostUserID
+		}
+	}
+	if merged.ChannelID != channelID {
+		r.mu.Unlock()
+		return "", coreturncap.Claims{}, ErrTurnMismatch
+	}
+	for _, entry := range slot.runs {
+		entry.expiresAt = now.Add(r.ttl)
+		r.seq++
+		entry.seq = r.seq
 	}
 	r.mu.Unlock()
 
-	if !ok {
-		return "", coreturncap.Claims{}, ErrTurnNotFound
-	}
-	if !channelMatch {
-		return "", coreturncap.Claims{}, ErrTurnMismatch
-	}
 	return r.signer.Mint(coreturncap.Claims{
 		GatewayID:             r.gatewayID,
-		WorkspaceID:           rec.WorkspaceID,
-		AgentID:               rec.AgentID,
-		ActorUID:              rec.ActorUID,
-		ActorMattermostUserID: rec.ActorMattermostUserID,
-		IsOwner:               rec.IsOwner,
-		ChannelID:             rec.ChannelID,
-		TurnID:                rec.TurnID,
-		TaintClass:            rec.TaintClass,
+		WorkspaceID:           merged.WorkspaceID,
+		AgentID:               merged.AgentID,
+		ActorUID:              merged.ActorUID,
+		ActorMattermostUserID: merged.ActorMattermostUserID,
+		IsOwner:               merged.IsOwner,
+		ChannelID:             merged.ChannelID,
+		TurnID:                merged.TurnID,
+		TaintClass:            merged.TaintClass,
 	})
 }
 

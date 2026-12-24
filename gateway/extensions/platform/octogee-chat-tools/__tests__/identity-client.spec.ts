@@ -136,6 +136,33 @@ describe("identity-client", () => {
     ).rejects.toMatchObject({ code: "auth-unavailable" });
     expect(calls).toHaveLength(0);
   });
+
+  it("propagates turnTokenProvider errors without falling back to tokenless identity mutations", async () => {
+    const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: { updated: ["name"] } });
+    const client = createIdentityClient({
+      brokerUrl: "http://octogee-api:3001",
+      fetchImpl: impl,
+      tokenProvider: async () => "gateway-sa-token",
+      turnTokenProvider: async () => {
+        throw new Error("turn capability token denied (403)");
+      },
+    });
+
+    await expect(
+      client.setDefaultAgentIdentity({
+        workspaceSlug: "alice",
+        agentId: "octogee-alice-coach",
+        name: "Scout",
+        senderIsOwner: true,
+        requestContext: {
+          requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
+          nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+          accountId: "alice-coach",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "auth-unavailable" });
+    expect(calls).toHaveLength(0);
+  });
 });
 
 describe("resolveAvatarPath", () => {

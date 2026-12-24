@@ -532,6 +532,21 @@ describe("plugin contract", () => {
       expect(searchOut.result.code).toBe("auth-unavailable");
       expect(identOut.result.code).toBe("auth-unavailable");
       expect(fetchSpy.mock.calls.filter(([u]) => String(u).startsWith("http://broker"))).toHaveLength(0);
+
+      // 3. Verified owner with only an accountId (no requesterSenderId) and unavailable token (503)
+      // MUST still reach the broker cleanly with the unattributed partial requestContext omitted.
+      fetchSpy.mockClear();
+      const ownerAccountOnlyCtx = {
+        agentId: "octogee-alice-coach",
+        agentAccountId: "alice-coach",
+        senderIsOwner: true,
+      };
+      const ownerSearch = await registered.find((r) => r.name === "octogee_chat_search")!.factory(ownerAccountOnlyCtx).execute("c4", { query: "notes" });
+      expect(ownerSearch.result.code).toBeUndefined();
+      const ownerBrokerCalls = fetchSpy.mock.calls.filter(([u]) => String(u).startsWith("http://broker"));
+      expect(ownerBrokerCalls).toHaveLength(1);
+      const ownerBody = JSON.parse(String(ownerBrokerCalls[0]![1]?.body));
+      expect(ownerBody).not.toHaveProperty("requestContext");
     } finally {
       if (prevGwToken === undefined) delete process.env.OPENCLAW_GATEWAY_TOKEN;
       else process.env.OPENCLAW_GATEWAY_TOKEN = prevGwToken;

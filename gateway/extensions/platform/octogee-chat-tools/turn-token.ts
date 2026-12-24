@@ -62,18 +62,21 @@ export async function fetchTurnCapabilityToken(
 
   const base = stripTrailingSlashes(opts.edgeUrl || defaultEdgeUrl());
   const doFetch: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
-  try {
-    const resp = await doFetch(`${base}${TURN_CAPABILITY_TOKEN_PATH}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${gatewayToken}`,
-      },
-      body: JSON.stringify(params),
-    });
-    if (!resp.ok) return null;
-    return parseTokenPayload(await resp.json().catch(() => undefined));
-  } catch {
-    return null;
+  const resp = await doFetch(`${base}${TURN_CAPABILITY_TOKEN_PATH}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${gatewayToken}`,
+    },
+    body: JSON.stringify(params),
+  });
+  if (resp.status === 404 || resp.status === 503) return null;
+  if (!resp.ok) {
+    throw new Error(`turn capability token denied (${resp.status})`);
   }
+  const token = parseTokenPayload(await resp.json().catch(() => undefined));
+  if (!token) {
+    throw new Error("turn capability token response was empty");
+  }
+  return token;
 }

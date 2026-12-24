@@ -310,3 +310,64 @@ func TestLoopbackHandlerReturns503WhenSignerUnconfigured(t *testing.T) {
 		t.Fatalf("expected 503 when signer is not configured, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestRegistryConcurrentCollaboratorAndOwnerRunsRefuseOwnerMintUntilDisambiguated(t *testing.T) {
+	pubPEM, privPEM := testKeyPairPEM(t)
+	signer, err := coreturncap.NewSignerFromPEM(privPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := coreturncap.NewVerifierFromPEM(pubPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry(RegistryConfig{GatewayID: "gw-overlap", Signer: signer})
+	ch := strings.Repeat("c", 26)
+
+	// Collaborator run is active in thread turn-shared.
+	if err := reg.RecordTurn(TurnRecord{
+		WorkspaceID: "alice",
+		AgentID:     "octogee-alice-coach",
+		ActorUID:    "u-collab",
+		IsOwner:     false,
+		ChannelID:   ch,
+		TurnID:      "turn-shared",
+		RunID:       "run-collab",
+		TaintClass:  coreturncap.TaintCollaborator,
+	}); err != nil {
+		t.Fatalf("RecordTurn collab: %v", err)
+	}
+
+	// Owner run starts concurrently in the same thread while collaborator run is still active.
+	if err := reg.RecordTurn(TurnRecord{
+		WorkspaceID: "alice",
+		AgentID:     "octogee-alice-coach",
+		ActorUID:    "u-owner",
+		IsOwner:     true,
+		ChannelID:   ch,
+		TurnID:      "turn-shared",
+		RunID:       "run-owner",
+		TaintClass:  coreturncap.TaintTrustedOwner,
+	}); err != nil {
+		t.Fatalf("RecordTurn owner: %v", err)
+	}
+
+	// While both runs overlap, MintForTurn MUST fail closed with ErrTurnConflict so the
+	// collaborator run can never mint an owner capability token.
+	if _, _, err := reg.MintForTurn("octogee-alice-coach", ch, "turn-shared"); !errors.Is(err, ErrTurnConflict) {
+		t.Fatalf("expected ErrTurnConflict during overlapping collaborator+owner runs, got %v", err)
+	}
+
+	// Once the collaborator run finalizes, the remaining owner run can mint cleanly.
+	if !reg.RemoveTurnForRun("octogee-alice-coach", "turn-shared", "run-collab") {
+		t.Fatal("expected RemoveTurnForRun(run-collab) to succeed")
+	}
+	tok, _, err := reg.MintForTurn("octogee-alice-coach", ch, "turn-shared")
+	if err != nil {
+		t.Fatalf("MintForTurn after collaborator finalized failed: %v", err)
+	}
+	claims, err := verifier.Verify(tok, "gw-overlap")
+	if err != nil || !claims.IsOwner || claims.ActorUID != "u-owner" {
+		t.Fatalf("unexpected owner claims after disambiguation: claims=%+v err=%v", claims, err)
+	}
+}

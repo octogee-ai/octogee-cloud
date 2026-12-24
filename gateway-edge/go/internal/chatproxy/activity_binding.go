@@ -334,7 +334,14 @@ func (w *activityWriter) touchAttestedTurn(reg *turncap.Registry) {
 	if agentID == "" || turnID == "" {
 		return
 	}
-	reg.TouchTurnForRun(agentID, turnID, field(w.ref, "runId"))
+	runID := field(w.ref, "runId")
+	if field(w.ref, "origin") == "subagent" {
+		runID = field(w.ref, "parentRunId")
+		if runID == "" {
+			return
+		}
+	}
+	reg.TouchTurnForRun(agentID, turnID, runID)
 }
 
 func (w *activityWriter) removeAttestedTurn(reg *turncap.Registry) {

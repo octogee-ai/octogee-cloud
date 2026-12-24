@@ -144,23 +144,27 @@ function hasSafeFallbackSender(requestContext: ChatRequestContext | undefined): 
   return MM_ID_RE.test(sender);
 }
 
-function assertSafeTokenlessFallback(
+function resolveTokenlessRequestContext(
   requestContext: ChatRequestContext | undefined,
   senderIsOwner: boolean | undefined,
-): void {
+): ChatRequestContext | undefined {
   const hasValidSender = hasSafeFallbackSender(requestContext);
+  if (senderIsOwner === true) {
+    return hasValidSender ? requestContext : undefined;
+  }
   if (requestContext !== undefined && !hasValidSender) {
     throw new ChatToolError(
       "auth-unavailable",
       "turn capability token unavailable and requestContext lacks a valid requesterSenderId",
     );
   }
-  if (!hasValidSender && senderIsOwner !== true) {
+  if (!hasValidSender) {
     throw new ChatToolError(
       "auth-unavailable",
       "turn capability token unavailable and caller lacks verified owner or requesterSenderId attribution",
     );
   }
+  return requestContext;
 }
 
 async function resolveOptionalTurnToken(
@@ -174,8 +178,11 @@ async function resolveOptionalTurnToken(
   try {
     const fetched = await provider({ agentId, channelId: lookup.channelId, turnId: lookup.turnId });
     return fetched?.trim() || null;
-  } catch {
-    return null;
+  } catch (err) {
+    throw new ChatToolError(
+      "auth-unavailable",
+      `turn capability token lookup failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 }
 
@@ -252,10 +259,19 @@ export function createChatClient(opts: ChatClientOptions = {}): ChatClient {
       );
     }
     const turnToken = await resolveOptionalTurnToken(opts.turnTokenProvider, agentId, turnLookup);
+    const outgoingFields = { ...fields };
     if (!turnToken) {
-      assertSafeTokenlessFallback(turnLookup.requestContext, turnLookup.senderIsOwner);
+      const safeContext = resolveTokenlessRequestContext(
+        turnLookup.requestContext,
+        turnLookup.senderIsOwner,
+      );
+      if (safeContext !== undefined) {
+        outgoingFields.requestContext = safeContext;
+      } else {
+        delete outgoingFields.requestContext;
+      }
     }
-    const body = JSON.stringify({ workspaceSlug: slug, agentId, ...fields });
+    const body = JSON.stringify({ workspaceSlug: slug, agentId, ...outgoingFields });
 
     let resp: Awaited<ReturnType<FetchLike>>;
     try {

@@ -306,6 +306,7 @@ describe("commit-client.commit", () => {
         message: "rollout save",
         channelId: "cccccccccccccccccccccccccc",
         turnId: "turn-rollout-1",
+        senderIsOwner: true,
       });
 
       expect(result.pushed).toBe(true);
@@ -373,6 +374,60 @@ describe("commit-client.commit", () => {
     ).rejects.toMatchObject({ code: "control-error" });
     expect(calls).toHaveLength(0);
   });
+
+  it("fails closed when channelId is set and turnId is absent without sending a commit request", async () => {
+    const { impl, calls } = fakeFetch({
+      ok: true,
+      status: 200,
+      payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 },
+    });
+    const client = createCommitClient({
+      controlUrl: CONTROL,
+      fetchImpl: impl,
+      gatewayToken: "gw-loopback-token",
+      agentProofSecretProvider: async () => "legacy-rollout-secret",
+    });
+
+    await expect(
+      client.commit(AGENT_ID, "acme", {
+        message: "partial lookup",
+        channelId: "cccccccccccccccccccccccccc",
+      }),
+    ).rejects.toMatchObject({ code: "control-error" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([false, undefined] as const)(
+    "fails closed on 503 rollout fallback when channelId+turnId are set and senderIsOwner is %s",
+    async (senderIsOwner) => {
+      const calls: FakeCall[] = [];
+      const fetchImpl = async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
+        calls.push({ url, method: init?.method ?? "GET", headers: init?.headers ?? {}, body: init?.body ? JSON.parse(init.body) : undefined });
+        return {
+          ok: false,
+          status: 503,
+          json: async () => ({ error: "unavailable" }),
+        };
+      };
+      const client = createCommitClient({
+        controlUrl: CONTROL,
+        fetchImpl,
+        gatewayToken: "gw-loopback-token",
+        agentProofSecretProvider: async () => "legacy-rollout-secret",
+      });
+
+      await expect(
+        client.commit(AGENT_ID, "acme", {
+          message: "non-owner 503",
+          channelId: "cccccccccccccccccccccccccc",
+          turnId: "turn-rollout-2",
+          senderIsOwner,
+        }),
+      ).rejects.toMatchObject({ code: "control-error" });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.url).toBe(`${CONTROL}${TURN_CAPABILITY_TOKEN_PATH}`);
+    },
+  );
 });
 
 describe("commit-client — multi-agent project lane", () => {

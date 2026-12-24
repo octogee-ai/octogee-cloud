@@ -236,4 +236,31 @@ describe("chat client — thin broker calls (ZERO PAT handling in the extension)
     ).rejects.toMatchObject({ code: "auth-unavailable" });
     expect(fetchImpl).not.toHaveBeenCalled();
   });
+
+  it("propagates turnTokenProvider errors without falling back to tokenless broker calls", async () => {
+    const fetchImpl = vi.fn(async () => okJson({ results: [], total_returned: 0 }));
+    const c = createChatClient({
+      brokerUrl: "http://broker.test:3001",
+      fetchImpl,
+      tokenProvider: async () => "sa-token",
+      turnTokenProvider: async () => {
+        throw new Error("turn capability token denied (403)");
+      },
+    });
+
+    await expect(
+      c.search({
+        agentId: "octogee-alice-coach",
+        siteUrl: "https://chat.example",
+        query: "secret",
+        senderIsOwner: true,
+        requestContext: {
+          requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
+          nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+          accountId: "alice-coach",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "auth-unavailable" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
 });
