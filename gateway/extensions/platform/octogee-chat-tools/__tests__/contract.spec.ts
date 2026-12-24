@@ -563,27 +563,32 @@ describe("plugin contract", () => {
       expect(fetchSpy.mock.calls.filter(([u]) => String(u).includes("/internal/turn-capability/token"))).toHaveLength(0);
       expect(fetchSpy.mock.calls.filter(([u]) => String(u).startsWith("http://broker"))).toHaveLength(1);
 
-      // 5. Edge restart mid-turn (403 {"error":"turn_not_found"}) routes through guarded tokenless fallback.
-      fetchSpy.mockImplementation(async (input) => {
-        const url = String(input);
-        if (url.endsWith("/internal/turn-capability/token")) {
-          return new Response(JSON.stringify({ error: "turn_not_found" }), { status: 403 });
-        }
-        return new Response(JSON.stringify({ results: [], total_returned: 0 }), { status: 200 });
-      });
-      fetchSpy.mockClear();
-      const postRestartCtx = {
-        agentId: "octogee-alice-coach",
-        agentAccountId: "alice-coach",
-        requesterSenderId: "aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
-        turnId: "turn-restarted-1",
-        runId: "run-restarted-1",
-        senderIsOwner: true,
-      };
-      const restartOut = await registered.find((r) => r.name === "octogee_chat_search")!.factory(postRestartCtx).execute("c6", { query: "notes" });
-      expect(restartOut.result.code).toBeUndefined();
-      expect(fetchSpy.mock.calls.filter(([u]) => String(u).startsWith("http://broker"))).toHaveLength(1);
+      // 5. Explicit HTTP 403 denials (including turn_not_found / forbidden) MUST fail closed
+      // and never trigger tokenless broker fallback.
+      for (const errorBody of [{ error: "turn_not_found" }, { error: "forbidden" }]) {
+        fetchSpy.mockImplementation(async (input) => {
+          const url = String(input);
+          if (url.endsWith("/internal/turn-capability/token")) {
+            return new Response(JSON.stringify(errorBody), { status: 403 });
+          }
+          return new Response(JSON.stringify({ results: [], total_returned: 0 }), { status: 200 });
+        });
+        fetchSpy.mockClear();
+        const deniedCtx = {
+          agentId: "octogee-alice-coach",
+          agentAccountId: "alice-coach",
+          requesterSenderId: "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+          turnId: "turn-denied-403",
+          runId: "run-denied-403",
+          senderIsOwner: true,
+        };
+        const deniedSearch = await registered.find((r) => r.name === "octogee_chat_search")!.factory(deniedCtx).execute("c6", { query: "notes" });
+        const deniedIdent = await registered.find((r) => r.name === "octogee_chat_set_identity")!.factory(deniedCtx).execute("c7", { name: "Scout" });
+        expect(deniedSearch.result.code).toBe("auth-unavailable");
+        expect(deniedIdent.result.code).toBe("auth-unavailable");
+        expect(fetchSpy.mock.calls.filter(([u]) => String(u).startsWith("http://broker"))).toHaveLength(0);
+      }
     } finally {
       if (prevGwToken === undefined) delete process.env.OPENCLAW_GATEWAY_TOKEN;
       else process.env.OPENCLAW_GATEWAY_TOKEN = prevGwToken;

@@ -213,8 +213,10 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 		return ErrTurnFinalized
 	}
 
+	hadConflict := false
 	slot := r.entries[key]
 	if slot != nil {
+		hadConflict = slot.hadIdentityConflict
 		if existing, ok := slot.runs[rec.RunID]; ok {
 			if existing.record.WorkspaceID != rec.WorkspaceID ||
 				existing.record.ActorUID != rec.ActorUID ||
@@ -240,7 +242,7 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 				return ErrTurnConflict
 			}
 			if other.record.ActorUID != rec.ActorUID || other.record.IsOwner != rec.IsOwner {
-				slot.hadIdentityConflict = true
+				hadConflict = true
 			}
 		}
 	}
@@ -252,6 +254,9 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 	if slot == nil {
 		slot = &turnSlot{runs: make(map[string]*turnEntry)}
 		r.entries[key] = slot
+	}
+	if hadConflict {
+		slot.hadIdentityConflict = true
 	}
 	r.seq++
 	slot.runs[rec.RunID] = &turnEntry{
@@ -524,6 +529,16 @@ func (r *Registry) MintForTurnRun(agentID, channelID, turnID, runID string) (str
 
 	r.mu.Lock()
 	r.pruneLocked(now)
+	if runID != "" {
+		rootRunID := r.resolveRootRunLocked(agentID, turnID, runID)
+		if _, done := r.finalized[finalizedKey(agentID, turnID, rootRunID)]; done {
+			r.mu.Unlock()
+			return "", coreturncap.Claims{}, ErrTurnFinalized
+		}
+	} else if _, done := r.finalized[finalizedKey(agentID, turnID, "")]; done {
+		r.mu.Unlock()
+		return "", coreturncap.Claims{}, ErrTurnFinalized
+	}
 	slot, ok := r.entries[turnKey(agentID, turnID)]
 	if !ok || len(slot.runs) == 0 {
 		r.mu.Unlock()
@@ -533,10 +548,6 @@ func (r *Registry) MintForTurnRun(agentID, channelID, turnID, runID string) (str
 	var merged TurnRecord
 	if runID != "" {
 		rootRunID := r.resolveRootRunLocked(agentID, turnID, runID)
-		if _, done := r.finalized[finalizedKey(agentID, turnID, rootRunID)]; done {
-			r.mu.Unlock()
-			return "", coreturncap.Claims{}, ErrTurnNotFound
-		}
 		entry, exists := slot.runs[rootRunID]
 		if !exists {
 			r.mu.Unlock()

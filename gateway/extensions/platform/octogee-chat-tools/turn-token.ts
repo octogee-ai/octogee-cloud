@@ -77,10 +77,6 @@ export async function fetchTurnCapabilityToken(
   if (resp.status === 404 || resp.status === 503) return null;
   const payload = await resp.json().catch(() => undefined);
   if (!resp.ok) {
-    const errorCode = nonEmptyTrimmed((payload as Record<string, unknown> | null | undefined)?.error);
-    if (resp.status === 403 && errorCode === "turn_not_found") {
-      return null;
-    }
     throw new Error(`turn capability token denied (${resp.status})`);
   }
   const token = parseTokenPayload(payload);

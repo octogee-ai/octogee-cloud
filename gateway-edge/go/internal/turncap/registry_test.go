@@ -274,12 +274,12 @@ func TestRegistryActiveTurnSurvivesPastTokenMaxTTLAndExpiresWhenIdleOrRemoved(t 
 		t.Fatalf("MintForTurn at T0+33m failed: %v", err)
 	}
 
-	// Terminal event removes the turn immediately.
+	// Terminal event removes the turn immediately and records a finalized tombstone.
 	if !reg.RemoveTurn(rec.AgentID, rec.TurnID) {
 		t.Fatal("expected RemoveTurn to remove active turn")
 	}
-	if _, _, err := reg.MintForTurn(rec.AgentID, ch, rec.TurnID); !errors.Is(err, ErrTurnNotFound) {
-		t.Fatalf("expected ErrTurnNotFound after RemoveTurn, got %v", err)
+	if _, _, err := reg.MintForTurn(rec.AgentID, ch, rec.TurnID); !errors.Is(err, ErrTurnFinalized) {
+		t.Fatalf("expected ErrTurnFinalized after RemoveTurn, got %v", err)
 	}
 
 	// An idle turn with no activity expires after the idle TTL.
@@ -369,13 +369,22 @@ func TestRegistryConcurrentCollaboratorAndOwnerRunsRefuseOwnerMintUntilDisambigu
 	}
 
 	// Once the collaborator run finalizes during overlap, its run-scoped mint MUST be refused
-	// (ErrTurnNotFound) and MUST NOT inherit the remaining active owner run; unkeyed mint also
+	// (ErrTurnFinalized) and MUST NOT inherit the remaining active owner run; unkeyed mint also
 	// stays blocked until the conflicted slot clears.
 	if !reg.RemoveTurnForRun("octogee-alice-coach", "turn-shared", "run-collab") {
 		t.Fatal("expected RemoveTurnForRun(run-collab) to succeed")
 	}
-	if _, _, err := reg.MintForTurnRun("octogee-alice-coach", ch, "turn-shared", "run-collab"); !errors.Is(err, ErrTurnNotFound) {
-		t.Fatalf("expected ErrTurnNotFound for finalized collaborator run during overlap, got %v", err)
+	if _, _, err := reg.MintForTurnRun("octogee-alice-coach", ch, "turn-shared", "run-collab"); !errors.Is(err, ErrTurnFinalized) {
+		t.Fatalf("expected ErrTurnFinalized for finalized collaborator run during overlap, got %v", err)
+	}
+	handler := NewLoopbackHandler(HandlerDeps{Registry: reg, GatewayToken: "gw-secret"})
+	reqFin := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(`{"agentId":"octogee-alice-coach","channelId":"`+ch+`","turnId":"turn-shared","runId":"run-collab"}`))
+	reqFin.RemoteAddr = "127.0.0.1:4444"
+	reqFin.Header.Set("Authorization", "Bearer gw-secret")
+	recFin := httptest.NewRecorder()
+	handler.ServeHTTP(recFin, reqFin)
+	if recFin.Code != http.StatusForbidden || !strings.Contains(recFin.Body.String(), `"forbidden"`) {
+		t.Fatalf("expected 403 forbidden for finalized run on loopback /token, got %d: %s", recFin.Code, recFin.Body.String())
 	}
 	if _, _, err := reg.MintForTurn("octogee-alice-coach", ch, "turn-shared"); !errors.Is(err, ErrTurnConflict) {
 		t.Fatalf("expected unkeyed MintForTurn to stay ErrTurnConflict on conflicted slot, got %v", err)
@@ -387,5 +396,45 @@ func TestRegistryConcurrentCollaboratorAndOwnerRunsRefuseOwnerMintUntilDisambigu
 	claims, err := verifier.Verify(tok, "gw-overlap")
 	if err != nil || !claims.IsOwner || claims.ActorUID != "u-owner" {
 		t.Fatalf("unexpected owner claims after disambiguation: claims=%+v err=%v", claims, err)
+	}
+}
+
+func TestRegistryPreservesIdentityConflictAcrossCapacityEviction(t *testing.T) {
+	_, privPEM := testKeyPairPEM(t)
+	signer, err := coreturncap.NewSignerFromPEM(privPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry(RegistryConfig{GatewayID: "gw-cap1", Signer: signer, MaxEntries: 1})
+	ch := strings.Repeat("c", 26)
+
+	if err := reg.RecordTurn(TurnRecord{
+		WorkspaceID: "alice",
+		AgentID:     "octogee-alice-coach",
+		ActorUID:    "u-collab",
+		IsOwner:     false,
+		ChannelID:   ch,
+		TurnID:      "turn-evict",
+		RunID:       "run-collab",
+		TaintClass:  coreturncap.TaintCollaborator,
+	}); err != nil {
+		t.Fatalf("RecordTurn collab: %v", err)
+	}
+	// Recording an owner run in the same thread evicts the collaborator run (MaxEntries=1),
+	// yet MUST preserve hadIdentityConflict so unkeyed MintForTurn still fails closed.
+	if err := reg.RecordTurn(TurnRecord{
+		WorkspaceID: "alice",
+		AgentID:     "octogee-alice-coach",
+		ActorUID:    "u-owner",
+		IsOwner:     true,
+		ChannelID:   ch,
+		TurnID:      "turn-evict",
+		RunID:       "run-owner",
+		TaintClass:  coreturncap.TaintTrustedOwner,
+	}); err != nil {
+		t.Fatalf("RecordTurn owner: %v", err)
+	}
+	if _, _, err := reg.MintForTurn("octogee-alice-coach", ch, "turn-evict"); !errors.Is(err, ErrTurnConflict) {
+		t.Fatalf("expected ErrTurnConflict after capacity eviction during conflict, got %v", err)
 	}
 }

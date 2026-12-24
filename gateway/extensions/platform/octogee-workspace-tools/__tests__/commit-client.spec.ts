@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it, expect, vi } from "vitest";
 import {
   createCommitClient,
@@ -6,6 +9,7 @@ import {
   TURN_CAPABILITY_TOKEN_PATH,
   TURN_TOKEN_HEADER,
 } from "../commit-client.js";
+import { readMattermostAgentProofSecret } from "../mattermost-agent-proof.js";
 
 interface FakeCall { url: string; method: string; headers: Record<string, string>; body: unknown }
 
@@ -474,6 +478,20 @@ describe("commit-client.commit", () => {
       }),
     ).rejects.toMatchObject({ code: "control-error" });
     expect(calls).toHaveLength(0);
+  });
+
+  it("redacts malformed Mattermost account secrets JSON so sentinel secrets never leak into errors", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mm-proof-malformed-"));
+    const secretsFile = join(dir, "mattermost-accounts.json");
+    const sentinel = "SUPER_SECRET_SENTINEL_99887766";
+    writeFileSync(secretsFile, `{"acme-coach": ${sentinel}}`);
+    try {
+      const err = await readMattermostAgentProofSecret("acme-coach", secretsFile).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).not.toContain(sentinel);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
