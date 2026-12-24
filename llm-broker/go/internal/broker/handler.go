@@ -1369,6 +1369,16 @@ func validateChatCompletionsCompletionsCount(body []byte) (string, bool) {
 	return "", true
 }
 
+func maxOmittedOutputTokens(provider model.ModelBrokerProvider, modelID string) int64 {
+	ceiling := int64(maxReservedOutputTokens)
+	if entry := ModelCatalogEntryFor(string(provider), strings.TrimSpace(modelID)); entry != nil && entry.MaxOutputTokens != nil && *entry.MaxOutputTokens > 0 {
+		if modelMax := int64(*entry.MaxOutputTokens); modelMax < ceiling {
+			ceiling = modelMax
+		}
+	}
+	return ceiling
+}
+
 func (h *BrokerHandler) computeAffordableOmittedMaxTokens(
 	ctx context.Context,
 	method string,
@@ -1381,7 +1391,7 @@ func (h *BrokerHandler) computeAffordableOmittedMaxTokens(
 	gate GateDecision,
 	ownerKey string,
 ) (int64, float64, bool) {
-	if method != http.MethodPost || meta.MaxOutputTokens != nil || record.Purpose == model.PurposeEmbeddings || providerKey.Source == KeySourceOwnerModelCredential || h.deps.UsageStore == nil {
+	if method != http.MethodPost || gate.Degrade || meta.MaxOutputTokens != nil || record.Purpose == model.PurposeEmbeddings || providerKey.Source == KeySourceOwnerModelCredential || h.deps.UsageStore == nil {
 		return 0, 0, false
 	}
 	if pathname != "/v1/messages" && pathname != chatCompletionsPath && pathname != "/v1/responses" {
@@ -1442,33 +1452,23 @@ func (h *BrokerHandler) computeAffordableOmittedMaxTokens(
 		return 0, 0, false
 	}
 
-	effModel := meta.Model
-	if gate.Degrade {
-		effModel = h.houseModels[record.Provider]
-		if record.Provider == model.ProviderVertex && pathname == chatCompletionsPath {
-			effModel = h.vertexGeminiHouseModel
-		}
-	}
 	var vPrices *VertexModelPriceTable
 	if h.deps.Vertex != nil {
 		vPrices = &h.deps.Vertex.Prices
 	}
-	inCost, perOutTok, ok := EstimateOutputTokenCostBounds(record.Provider, effModel, meta.BodyBytes, meta.CacheWriteTTL, vPrices)
+	inCost, perOutTok, ok := EstimateOutputTokenCostBounds(record.Provider, meta.Model, meta.BodyBytes, meta.CacheWriteTTL, vPrices)
 	if !ok || perOutTok <= 0 {
 		return 0, 0, false
 	}
 	affordable := int64(math.Floor(math.Max(0, remainingCostUsd-inCost) / perOutTok))
 	if affordable < 1 {
-		affordable = 1
+		return 0, 0, false
 	}
-	capped := affordable
-	if capped > defaultOmittedMaxOutputTokens {
-		capped = defaultOmittedMaxOutputTokens
-	}
+	capped := min(affordable, maxOmittedOutputTokens(record.Provider, meta.Model))
 	cappedFloat := float64(capped)
 	proj := EstimateRequestReservationUsd(EstimateRequestReservationInput{
 		Provider:        record.Provider,
-		Model:           effModel,
+		Model:           meta.Model,
 		BodyBytes:       meta.BodyBytes,
 		MaxOutputTokens: &cappedFloat,
 		CacheWriteTTL:   meta.CacheWriteTTL,

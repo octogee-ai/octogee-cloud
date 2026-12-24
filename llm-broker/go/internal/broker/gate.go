@@ -10,11 +10,10 @@ import (
 )
 
 const (
-	defaultReservedOutputTokens   = 1024.0
-	defaultOmittedMaxOutputTokens = 4096
-	maxReservedOutputTokens       = 65536.0
-	charsPerTokenEstimate         = 4.0
-	fallbackReservationUsd        = 0.01
+	defaultReservedOutputTokens = 1024.0
+	maxReservedOutputTokens     = 65536.0
+	charsPerTokenEstimate       = 4.0
+	fallbackReservationUsd      = 0.01
 )
 
 type GateDecision struct {

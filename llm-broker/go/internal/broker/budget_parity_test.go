@@ -271,6 +271,13 @@ func TestOmittedMaxTokensCappedToAffordableBudgetAndMultiCompletionRejected(t *t
 			OwnerUID:   &owner,
 			SecretName: "agent-model-token",
 		})
+		tokens.PutToken("ogk_gw1_or", model.ModelBrokerTokenRecord{
+			GatewayID:  "gw1",
+			Provider:   model.ProviderOpenRouter,
+			Purpose:    model.PurposeModel,
+			OwnerUID:   &owner,
+			SecretName: "agent-or-token",
+		})
 	})
 	defer cleanup()
 
@@ -347,5 +354,195 @@ func TestOmittedMaxTokensCappedToAffordableBudgetAndMultiCompletionRejected(t *t
 	}
 	if totalCappedTokens > 8900 {
 		t.Fatalf("sum of injected max_tokens across concurrent streams (%v) exceeds 0.05 balance capacity (~8888 tokens)", totalCappedTokens)
+	}
+}
+
+func TestOmittedMaxTokensUsesModelOrReservationCeilingAndSkipsDegradedFallback(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		lastModel     string
+		lastMaxTokens *float64
+		inFlightHold  float64
+		checkHoldFn   func() float64
+	)
+
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		mu.Lock()
+		lastModel, _ = payload["model"].(string)
+		if mt, ok := payload["max_tokens"].(float64); ok {
+			v := mt
+			lastMaxTokens = &v
+		} else {
+			lastMaxTokens = nil
+		}
+		if checkHoldFn != nil {
+			inFlightHold = checkHoldFn()
+		}
+		respModel := lastModel
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":"chat-ok","model":%q,"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}}`, respModel)
+	})
+
+	h, ledger, _, cleanup := testBrokerEnv(t, upstream, func(_ *pgstore.InMemoryStateStore, tokens *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
+		owner := "u1"
+		deps.RequireOwnerGrants = true
+		deps.ProviderHouseModels = map[model.ModelBrokerProvider]string{
+			model.ProviderOpenAI: "gpt-6-luna",
+		}
+		tokens.PutToken("ogk_gw1_oai", model.ModelBrokerTokenRecord{
+			GatewayID:  "gw1",
+			Provider:   model.ProviderOpenAI,
+			Purpose:    model.PurposeModel,
+			OwnerUID:   &owner,
+			SecretName: "agent-model-token",
+		})
+		tokens.PutToken("ogk_gw1_or", model.ModelBrokerTokenRecord{
+			GatewayID:  "gw1",
+			Provider:   model.ProviderOpenRouter,
+			Purpose:    model.PurposeModel,
+			OwnerUID:   &owner,
+			SecretName: "agent-or-token",
+		})
+	})
+	defer cleanup()
+
+	checkHoldFn = func() float64 {
+		return h.reservations.ReservedBalanceUsd(PlatformBalanceLedger("u1"))
+	}
+
+	ctx, now := t.Context(), h.now()
+
+	// 1. Well-funded owner omitting max_tokens must NOT be reduced to 4096; it should receive the 65536 reservation ceiling
+	// (or model MaxOutputTokens when lower) and reserve that exact bounded amount while in flight.
+	if _, err := ledger.AdjustBalance(ctx, model.AdjustBalanceInput{
+		OwnerUID: "u1", DeltaUsd: 25.0, IdempotencyKey: "ample-bal", NowMs: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.PutOwnerGrant(ctx, "u1", model.OwnerModelBrokerGrant{
+		Rail:            PrepaidBalanceRailID,
+		PriceMultiplier: new(1.25),
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+
+	reqAmple := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"write a thorough analysis"}]}`))
+	reqAmple.Header.Set("Authorization", "Bearer ogk_gw1_oai")
+	reqAmple.Header.Set("Content-Type", "application/json")
+	recAmple := httptest.NewRecorder()
+	h.ServeHTTP(recAmple, reqAmple)
+	if recAmple.Code != http.StatusOK {
+		t.Fatalf("well-funded request failed: status=%d body=%s", recAmple.Code, recAmple.Body.String())
+	}
+	mu.Lock()
+	gotAmpleMax := lastMaxTokens
+	gotAmpleHold := inFlightHold
+	mu.Unlock()
+	if gotAmpleMax == nil || *gotAmpleMax != 65536 {
+		var v any
+		if gotAmpleMax != nil {
+			v = *gotAmpleMax
+		}
+		t.Fatalf("expected well-funded omitted max_tokens to use 65536 ceiling (not 4096), got %v", v)
+	}
+	// 65536 tokens on gpt-6.3-astra (40/MTok output) * 1.25 multiplier > 3.20 reserved while in flight (whereas 4096 would only reserve ~0.20).
+	if gotAmpleHold < 3.2 {
+		t.Fatalf("expected in-flight reservation to match 65536 bounded ceiling (>3.20), got %v", gotAmpleHold)
+	}
+
+	// 1b. Well-funded owner calling a model whose catalog MaxOutputTokens (32768) is below 65536 is bounded at 32768.
+	reqOR := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"aion-labs/aion-3.5","messages":[{"role":"user","content":"long answer"}]}`))
+	reqOR.Header.Set("Authorization", "Bearer ogk_gw1_or")
+	reqOR.Header.Set("Content-Type", "application/json")
+	recOR := httptest.NewRecorder()
+	h.ServeHTTP(recOR, reqOR)
+	if recOR.Code != http.StatusOK {
+		t.Fatalf("well-funded OpenRouter request failed: status=%d body=%s", recOR.Code, recOR.Body.String())
+	}
+	mu.Lock()
+	gotORMax := lastMaxTokens
+	mu.Unlock()
+	if gotORMax == nil || *gotORMax != 32768 {
+		var v any
+		if gotORMax != nil {
+			v = *gotORMax
+		}
+		t.Fatalf("expected omitted max_tokens on 32768-max model to be bounded at 32768, got %v", v)
+	}
+
+	// 2. Exhausted spend window with HouseFallback enabled and house model configured (and omitted max_tokens)
+	// must degrade cleanly to gpt-6-luna without injecting a 1-token or truncated affordability cap.
+	if err := h.deps.UsageStore.RecordUsage(ctx, ModelBrokerUsageRecordInput{
+		EventID:                 "exhaust-win",
+		RequestID:               "req-exhaust",
+		Provider:                model.ProviderOpenAI,
+		GatewayID:               "gw1",
+		OwnerUID:                new("u1"),
+		Model:                   "gpt-6.3-astra",
+		Usage:                   model.AnthropicTokenUsage{InputTokens: 100000, OutputTokens: 25000},
+		CacheWriteTTL:           model.CacheWrite5m,
+		Method:                  http.MethodPost,
+		Path:                    "/v1/chat/completions",
+		UpstreamStatus:          http.StatusOK,
+		Now:                     now,
+		CountsTowardSpendWindow: true,
+		PriceMultiplier:         1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.PutOwnerGrant(ctx, "u1", model.OwnerModelBrokerGrant{
+		Rail:   SpendWindowRailID,
+		Limits: model.ModelBrokerTokenLimits{SpendWindowUsd: new(1.0)},
+		Policy: model.ModelBrokerTokenPolicy{HouseFallback: true},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	h.deps.GrantResolver.InvalidateOwner("u1")
+
+	reqDeg := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"fallback turn"}]}`))
+	reqDeg.Header.Set("Authorization", "Bearer ogk_gw1_oai")
+	reqDeg.Header.Set("Content-Type", "application/json")
+	recDeg := httptest.NewRecorder()
+	h.ServeHTTP(recDeg, reqDeg)
+	if recDeg.Code != http.StatusOK {
+		t.Fatalf("expected exhausted window with HouseFallback to degrade and succeed, got %d (%s)", recDeg.Code, recDeg.Body.String())
+	}
+	mu.Lock()
+	gotDegModel := lastModel
+	gotDegMax := lastMaxTokens
+	mu.Unlock()
+	if gotDegModel != "gpt-6-luna" {
+		t.Fatalf("expected degraded request to rewrite model to configured house model gpt-6-luna, got %q", gotDegModel)
+	}
+	if gotDegMax != nil {
+		t.Fatalf("expected degraded house-model request with omitted max_tokens not to inject an affordability cap, got %v", *gotDegMax)
+	}
+
+	// 3. House-only degraded request (FreeTier with house SpendWindowUsd) omitting max_tokens also skips affordability capping.
+	reqHouseOnly := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6-luna","messages":[{"role":"user","content":"free tier turn"}]}`))
+	if _, err := ledger.PutOwnerGrant(ctx, "u1", model.OwnerModelBrokerGrant{
+		Rail:   SpendWindowRailID,
+		Limits: model.ModelBrokerTokenLimits{SpendWindowUsd: new(2.0)},
+		Policy: model.ModelBrokerTokenPolicy{FreeTier: true},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	h.deps.GrantResolver.InvalidateOwner("u1")
+	reqHouseOnly.Header.Set("Authorization", "Bearer ogk_gw1_oai")
+	reqHouseOnly.Header.Set("Content-Type", "application/json")
+	recHouseOnly := httptest.NewRecorder()
+	h.ServeHTTP(recHouseOnly, reqHouseOnly)
+	if recHouseOnly.Code != http.StatusOK {
+		t.Fatalf("expected FreeTier house-only request to succeed, got %d (%s)", recHouseOnly.Code, recHouseOnly.Body.String())
+	}
+	mu.Lock()
+	gotHouseOnlyMax := lastMaxTokens
+	mu.Unlock()
+	if gotHouseOnlyMax != nil {
+		t.Fatalf("expected degraded FreeTier house-only request not to inject affordability cap, got %v", *gotHouseOnlyMax)
 	}
 }
