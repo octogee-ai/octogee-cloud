@@ -12,6 +12,7 @@ import {
 import {
   BUCKET, checkBuiltSource, evidenceTable, objectName, pinFor, publishBuild, publishObject,
 } from "../../gateway/openclaw-tarball/publish.mjs";
+import { carryPatchDigests } from "../../gateway/openclaw-tarball/aot/apply-carry-patches.mjs";
 
 const sha = (fill: string) => fill.repeat(40);
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -60,7 +61,7 @@ function fakeCloud(initial: Record<string, Stored> = {}, releaseTarget?: string,
 
 it("pins an OpenClaw archive built with exactly the carry patches in the repository", () => {
   const pin = JSON.parse(readFileSync(new URL("../../gateway/openclaw-tarball/current.json", import.meta.url), "utf8"));
-  expect(pin.aotCarryPatches, "Build and pin an archive with these patches, see gateway/openclaw-tarball/README.md").toEqual(carryPatches);
+  expect(pin.aotCarryPatches, "Build and pin an archive with these patches, see gateway/openclaw-tarball/README.md").toEqual(carryPatchDigests());
 });
 
 describe("write-once package publication", () => {
