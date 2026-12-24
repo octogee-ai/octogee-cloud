@@ -687,6 +687,6 @@ func TestSharedGatewayTenantEnforcementRequiresServingAssignment(t *testing.T) {
 
 	check("", false, http.StatusOK)
 	check("serving", true, http.StatusOK)
-	check("quiescing", true, http.StatusForbidden)
+	check("quiescing", true, http.StatusOK)
 	check("migrating", true, http.StatusForbidden)
 }

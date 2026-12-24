@@ -291,12 +291,18 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 		}
 	}
 	desiredFingerprint := opts.DeploymentIntentFingerprint
+	nonReplicaIntentMatches := false
 	if observed != nil && !convergence.GatewayReleaseAuthorizesChartDrift(root) && observed.ChartFingerprint != "" {
 		comparison := opts
 		comparison.ChartFingerprint = observed.ChartFingerprint
 		desiredFingerprint = convergence.GatewayDeploymentIntentFingerprint(comparison)
+		if observed.Replicas != nil && *observed.Replicas != replicas && observed.DeploymentIntentFingerprint != "" {
+			sameReplicas := *observed.Replicas
+			comparison.Replicas = &sameReplicas
+			nonReplicaIntentMatches = observed.DeploymentIntentFingerprint == convergence.GatewayDeploymentIntentFingerprint(comparison)
+		}
 	}
-	action, err := convergence.PlanGatewayConvergence(convergence.GatewayConvergencePlanInput{Gateway: root, Artifact: &payload, Helm: observed, DesiredChartFingerprint: d.chartFP, DesiredDeploymentIntentFingerprint: desiredFingerprint, DeploymentReady: ready})
+	action, err := convergence.PlanGatewayConvergence(convergence.GatewayConvergencePlanInput{Gateway: root, Artifact: &payload, Helm: observed, DesiredChartFingerprint: d.chartFP, DesiredDeploymentIntentFingerprint: desiredFingerprint, NonReplicaIntentMatches: nonReplicaIntentMatches, DeploymentReady: ready})
 	if err != nil {
 		return err
 	}

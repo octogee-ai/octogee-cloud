@@ -552,7 +552,7 @@ func requestedSlugs(r *http.Request, body map[string]any) []string {
 	return out
 }
 
-func sharedGatewayAssignmentServing(ctx context.Context, store TenantEnforcementStore, bound BoundTenant, uid string) (bool, error) {
+func sharedGatewayAssignmentActive(ctx context.Context, store TenantEnforcementStore, bound BoundTenant, uid string) (bool, error) {
 	if bound.OwnerUID != "" || store == nil {
 		return true, nil
 	}
@@ -563,7 +563,10 @@ func sharedGatewayAssignmentServing(ctx context.Context, store TenantEnforcement
 	if assignment == nil {
 		return true, nil
 	}
-	return assignment.State == "serving", nil
+	// A quiescing source shared gateway must finish flush-source (git/workspace push,
+	// final checkpoints, and rollback token refresh) before handoff completes; individual
+	// route handlers enforce stricter serving-only guards where required.
+	return assignment.State == "serving" || assignment.State == "quiescing", nil
 }
 
 func uidBelongsToGateway(ctx context.Context, store TenantEnforcementStore, uid string, bound BoundTenant) (bool, error) {
@@ -572,7 +575,7 @@ func uidBelongsToGateway(ctx context.Context, store TenantEnforcementStore, uid 
 		return false, err
 	}
 	if u != nil && u.Gateway != nil && u.Gateway.GatewayID == bound.GatewayID {
-		return sharedGatewayAssignmentServing(ctx, store, bound, uid)
+		return sharedGatewayAssignmentActive(ctx, store, bound, uid)
 	}
 	root, err := store.GetGatewayRoot(ctx, bound.GatewayID)
 	if err != nil {
@@ -626,7 +629,7 @@ func slugAllowedForRequest(ctx context.Context, store TenantEnforcementStore, sl
 	}
 	for _, u := range assigned {
 		if u.Slug != nil && *u.Slug == slug {
-			ok, err := sharedGatewayAssignmentServing(ctx, store, bound, u.UID)
+			ok, err := sharedGatewayAssignmentActive(ctx, store, bound, u.UID)
 			if err != nil {
 				return false, err
 			}
