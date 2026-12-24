@@ -268,7 +268,7 @@ spec:
             {{- end }}
             {{- if and (hasKey $oidc "revocationCacheTtlMs") (not (kindIs "invalid" $oidc.revocationCacheTtlMs)) (ne (toString $oidc.revocationCacheTtlMs) "") }}
             - name: USER_OIDC_REVOCATION_CACHE_TTL_MS
-              value: {{ $oidc.revocationCacheTtlMs | toString | quote }}
+              value: {{ $oidc.revocationCacheTtlMs | int64 | toString | quote }}
             {{- end }}
             {{- with .Values.agentChannelPurposeTemplate }}
             - name: AGENT_CHANNEL_PURPOSE_TEMPLATE

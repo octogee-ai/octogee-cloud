@@ -523,6 +523,21 @@ describe("upstream runtime security primitives", () => {
       expect(env.USER_OIDC_REVOCATION_URL).toBe("https://revocation.example.test/check");
       expect(env.USER_OIDC_CHECK_REVOKED).toBe("false");
       expect(env.USER_OIDC_REVOCATION_CACHE_TTL_MS).toBe("0");
+
+      const largeTtlDocs = parseAll(
+        chart.helmTemplate({
+          extraValues: [
+            "octogee-api:",
+            "  oidc:",
+            "    revocationCacheTtlMs: 3600000",
+          ].join("\n"),
+        }),
+      );
+      const largeTtlDep = findParsed(largeTtlDocs, "Deployment", "octogee-api");
+      const largeTtlEnv = Object.fromEntries(
+        largeTtlDep!.spec.template.spec.containers[0].env.map((e: { name: string; value?: string }) => [e.name, e.value]),
+      );
+      expect(largeTtlEnv.USER_OIDC_REVOCATION_CACHE_TTL_MS).toBe("3600000");
     });
   });
 });

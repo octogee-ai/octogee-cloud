@@ -474,12 +474,27 @@ func (d *deploymentReconciler) tryGatewayMutation(id string) func() {
 	return func() { d.mutatingGateways.Delete(id) }
 }
 
+func (d *deploymentReconciler) readHelmReleaseForNamespace(ctx context.Context, targetNS, releaseName string) (*kube.DecodedHelmRelease, bool, error) {
+	if d.cache != nil && d.cache.NamespaceName() == targetNS {
+		return d.cache.ReadHelmRelease(releaseName)
+	}
+	if d.k8s == nil {
+		return nil, false, errors.New("helm release observation unavailable for namespace " + targetNS)
+	}
+	return d.k8s.ReadHelmReleaseInNamespace(ctx, targetNS, releaseName)
+}
+
 func (d *deploymentReconciler) convergeRoot(ctx context.Context, root platformstate.GatewayRoot, current map[string]helm.HelmInstance, conflicts map[string]error, pending pendingReleases, keys *kube.ModelKeySecretEnsurer) (string, error) {
 	if conflictErr := conflicts[root.GatewayID]; conflictErr != nil {
 		delete(pending, root.GatewayID)
 		return "helm-observation", conflictErr
 	}
-	release, _, err := d.cache.ReadHelmRelease(helm.ReleaseNameForGateway(root.GatewayID))
+	var currentInst *helm.HelmInstance
+	if inst, ok := current[root.GatewayID]; ok {
+		currentInst = &inst
+	}
+	targetNS := d.targetNamespaceFor(currentInst)
+	release, _, err := d.readHelmReleaseForNamespace(ctx, targetNS, helm.ReleaseNameForGateway(root.GatewayID))
 	if err != nil {
 		delete(pending, root.GatewayID)
 		return "helm-observation", err
@@ -546,12 +561,13 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	if item, ok := current[id]; ok {
 		observed = &item
 	}
-	if err := d.recordClusterObservation(ctx, rt, pods); err != nil {
+	targetNS := d.targetNamespaceFor(observed)
+	if err := d.recordClusterObservation(withGatewayNamespace(ctx, targetNS), rt, pods); err != nil {
 		return err
 	}
 	if root.EphemeralWriter != nil && *rt.Runtime == "cluster" {
 		gce, _ := d.vm.(writerCompute)
-		nextRoot, proceed, observeErr := observeAndReloadWriter(ctx, root, pods, d.now().UnixMilli(), d.env["GATEWAY_COMPUTE_PROJECT_ID"], d.k8sForNamespace(d.targetNamespaceFor(observed)), gce, d.store.Gateways, d.store.Gateways.GetRoot)
+		nextRoot, proceed, observeErr := observeAndReloadWriter(ctx, root, pods, d.now().UnixMilli(), d.env["GATEWAY_COMPUTE_PROJECT_ID"], d.k8sForNamespace(targetNS), gce, d.store.Gateways, d.store.Gateways.GetRoot)
 		if observeErr != nil {
 			if !proceed {
 				return observeErr
@@ -649,8 +665,9 @@ func (d *deploymentReconciler) recordPodPlacements(ctx context.Context, rt *plat
 		return err
 	}
 	if d.emit != nil {
+		eventNS := d.effectiveGatewayNS(ctx)
 		for _, lost := range losses {
-			raw, _ := json.Marshal(map[string]any{"schema": "octogee.gateway-pod-replacement.v1", "recordType": "gateway_pod_replacement", "gatewayId": rt.GatewayID, "observedAt": time.UnixMilli(now).UTC().Format(time.RFC3339Nano), "namespace": d.gatewayNS(), "podName": lost.Name, "vacatedPodUid": lost.UID, "replicaSetUid": value(lost.ReplicaSetUID), "nodeName": valueOr(value(lost.NodeName), "unknown"), "instanceId": valueOr(value(lost.InstanceID), "unknown"), "nodePool": valueOr(value(lost.NodePool), "unknown"), "total": next.Total})
+			raw, _ := json.Marshal(map[string]any{"schema": "octogee.gateway-pod-replacement.v1", "recordType": "gateway_pod_replacement", "gatewayId": rt.GatewayID, "observedAt": time.UnixMilli(now).UTC().Format(time.RFC3339Nano), "namespace": eventNS, "podName": lost.Name, "vacatedPodUid": lost.UID, "replicaSetUid": value(lost.ReplicaSetUID), "nodeName": valueOr(value(lost.NodeName), "unknown"), "instanceId": valueOr(value(lost.InstanceID), "unknown"), "nodePool": valueOr(value(lost.NodePool), "unknown"), "total": next.Total})
 			d.emit(string(raw))
 		}
 	}

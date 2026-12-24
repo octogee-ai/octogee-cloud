@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -1528,5 +1529,137 @@ func TestHeartbeatPollerResolvesPerGatewayNamespace(t *testing.T) {
 	podDiscovered := dPodsOnly.discoverGatewayNamespaces(t.Context())
 	if podDiscovered["gw-legacy"] != "ctrl-ns" || podDiscovered["gw-iso"] != "ctrl-ns-gateways" {
 		t.Fatalf("unexpected discovered namespaces from pod fallback: %v", podDiscovered)
+	}
+}
+
+func TestConvergeRootReadsFailedAndPendingLegacyHelmReleaseDirectly(t *testing.T) {
+	const id = "gw-legacy-failed"
+	releaseName := helm.ReleaseNameForGateway(id)
+	tag := "aaaaaaa-oc2026.12.13@sha256:" + strings.Repeat("1", 64)
+	payload := map[string]any{
+		"imageRepository":  "reg/octogee-gateway",
+		"imageTag":         tag,
+		"gatewayEdgeImage": map[string]any{"imageRepository": "reg/gateway-edge", "imageTag": tag},
+	}
+
+	encodeRelease := func(status string, version int) string {
+		raw, _ := json.Marshal(map[string]any{
+			"name":    releaseName,
+			"version": version,
+			"info":    map[string]any{"status": status},
+		})
+		var gzBuf bytes.Buffer
+		gz := gzip.NewWriter(&gzBuf)
+		_, _ = gz.Write(raw)
+		_ = gz.Close()
+		inner := base64.StdEncoding.EncodeToString(gzBuf.Bytes())
+		return base64.StdEncoding.EncodeToString([]byte(inner))
+	}
+
+	legacySecretPayload := encodeRelease("failed", 3)
+	tr := &nsRoutingTransport{
+		handler: func(req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+			if req.Path == "/api/v1/namespaces/ctrl-ns/secrets" {
+				body, _ := json.Marshal(kube.K8sList[kube.K8sObject]{
+					Items: []kube.K8sObject{
+						{
+							Metadata: kube.ObjectMeta{
+								Name:      "sh.helm.release.v1." + releaseName + ".v3",
+								Namespace: "ctrl-ns",
+								Labels:    map[string]string{"owner": "helm", "status": "failed", "name": releaseName, "version": "3"},
+							},
+							Data: map[string]any{"release": legacySecretPayload},
+						},
+					},
+				})
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: body}, nil
+			}
+			return &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(`{"metadata":{},"items":[]}`)}, nil
+		},
+	}
+
+	k8s := kube.NewClient("ctrl-ns-gateways", tr)
+	// Informer cache is bound to ctrl-ns-gateways and has no release for gw-legacy-failed.
+	cache := kube.NewFleetInformerCache(k8s, time.Now)
+	cache.ApplyWatchEvent("Pod", kube.WatchEvent[kube.K8sObject]{Type: "DELETED", Object: kube.K8sObject{Metadata: kube.ObjectMeta{Name: "dummy"}}})
+
+	runner := &multiNSInventoryRunner{byNamespace: map[string]map[string]helm.HelmInstance{}}
+	d := deploymentReconciler{
+		namespace:        "ctrl-ns",
+		gatewayNamespace: "ctrl-ns-gateways",
+		k8s:              k8s,
+		cache:            cache,
+		runner:           runner,
+		chart:            "/test",
+		chartFP:          "fp-1",
+		now:              time.Now,
+		beforeWrite:      func(context.Context, platformstate.GatewayRoot) error { return nil },
+		record:           func(context.Context, platformstate.GatewayRoot, helm.UpsertInstanceOpts, bool) error { return nil },
+	}
+
+	live := 1
+	replicas := 1
+	root := platformstate.GatewayRoot{
+		GatewayID:      id,
+		GatewayClass:   "shared",
+		ImageProfile:   "standard",
+		DesiredStatus:  "running",
+		DesiredRelease: 1,
+		LatestRelease:  1,
+		LiveRelease:    &live,
+		Revision:       "rev-1",
+	}
+	rel := &platformstate.GatewayRelease{
+		GatewayID:   id,
+		Release:     1,
+		Payload:     payload,
+		PayloadHash: helm.CanonicalFingerprint(payload),
+	}
+	legacyOpts, _, err := d.releaseOptionsInNamespace(t.Context(), root, rel, "ctrl-ns")
+	if err != nil {
+		t.Fatalf("releaseOptionsInNamespace failed: %v", err)
+	}
+	inst := helm.HelmInstance{
+		Enabled:                     true,
+		GatewayID:                   id,
+		Namespace:                   "ctrl-ns",
+		Image:                       helm.ImageSpec{Repository: legacyOpts.ImageRepository, Tag: legacyOpts.ImageTag},
+		GatewayEdgeImage:            &helm.GatewayEdgeImageSpec{ImageRepository: legacyOpts.GatewayEdgeImageRepository, ImageTag: legacyOpts.GatewayEdgeImageTag},
+		Replicas:                    &replicas,
+		ChartFingerprint:            "fp-1",
+		DeploymentIntentFingerprint: legacyOpts.DeploymentIntentFingerprint,
+	}
+
+	// 1. Direct fallback reads the failed release in ctrl-ns (bypassing the ctrl-ns-gateways cache).
+	decoded, found, err := d.readHelmReleaseForNamespace(t.Context(), "ctrl-ns", releaseName)
+	if err != nil || !found || decoded == nil || decoded.Status != "failed" || decoded.Version != 3 {
+		t.Fatalf("expected failed release v3 from ctrl-ns, got decoded=%+v found=%v err=%v", decoded, found, err)
+	}
+	if !slices.Contains(tr.paths, "GET /api/v1/namespaces/ctrl-ns/secrets") {
+		t.Fatalf("expected direct Secret list in ctrl-ns, got %v", tr.paths)
+	}
+
+	// Clearing inst.Image.Tag on failed status forces reconcilePod to retry UpsertInstance in ctrl-ns
+	// even when values already match the desired image.
+	if decoded.Status == "failed" {
+		inst.Image.Tag = ""
+	}
+	rt := &platformstate.FleetRegistryRecord{GatewayID: id, Lifecycle: "serving", Release: 1}
+	if err := d.reconcilePod(t.Context(), root, rel, &inst, rt, true); err != nil {
+		t.Fatalf("reconcilePod failed-release retry failed: %v", err)
+	}
+	if len(runner.writes) != 1 || runner.writes[0].Namespace != "ctrl-ns" || runner.writes[0].GatewayID != id {
+		t.Fatalf("expected failed legacy release to retry upsert in ctrl-ns, got %+v", runner.writes)
+	}
+
+	// 2. Pending release in ctrl-ns is observed by convergeRoot and held as pending-helm.
+	legacySecretPayload = encodeRelease("pending-upgrade", 3)
+	current := map[string]helm.HelmInstance{id: inst}
+	rootPaused := root
+	rootPaused.DesiredStatus = "paused"
+	pending := pendingReleases{}
+	stage, err := d.convergeRoot(t.Context(), rootPaused, current, nil, pending, nil)
+	if stage != "pending-helm" || err != nil {
+		t.Fatalf("expected convergeRoot to hold pending-upgrade legacy release, got stage=%q err=%v", stage, err)
 	}
 }
