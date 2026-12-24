@@ -324,6 +324,9 @@ func (c TrustedCatalog) EraseBoundSchemas(ctx context.Context, tx pgx.Tx, e Eras
 			return err
 		}
 		if exists {
+			if err := LockSharedCatalog(ctx, tx); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(ctx, "REVOKE CREATE ON DATABASE "+schemaIdentifier(db)+" FROM "+schemaIdentifier(e.Owner)); err != nil {
 				return err
 			}

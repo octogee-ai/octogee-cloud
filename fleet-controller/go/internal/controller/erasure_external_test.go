@@ -1,10 +1,12 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 )
@@ -190,6 +193,7 @@ func TestExternalCleanupConnector(t *testing.T) {
 }
 
 func TestPostgresExternalCleanup(t *testing.T) {
+	t.Parallel()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("requires disposable PostgreSQL")
@@ -217,6 +221,9 @@ func TestPostgresExternalCleanup(t *testing.T) {
 	// Retry after a partial cleanup. Only the reserved repo provisioned for the
 	// project-coaches role remains. A missing repository is an idempotent 404.
 	coachesRemain := true
+	// A closing overtook the setup of this agent, so no credential is stored.
+	halfAgentRemains, halfAgentErasable, lookupFails, proofFails := true, false, false, false
+	storedAgentRemains := true
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -229,7 +236,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
-			case "/api/v1/repos/alice/workspace", "/api/v1/repos/alice/system_config", "/api/v1/repos/alice/custom":
+			case "/api/v1/repos/alice/workspace", "/api/v1/repos/alice/system_config", "/api/v1/repos/alice/custom", "/api/v1/repos/alice/half", "/api/v1/repos/alice/taken", "/api/v1/repos/alice/b-proj-c", "/api/v1/repos/alice/unused", "/api/v1/repos/alice/late", "/api/v1/repos/alice/foreign", "/api/v1/repos/alice/x-proj-y":
 			default:
 				t.Errorf("unexpected repository deletion: %s", r.URL.Path)
 			}
@@ -255,6 +262,96 @@ func TestPostgresExternalCleanup(t *testing.T) {
 			w.WriteHeader(404)
 			return
 		}
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v4/users/username/alice-proj-half-coach":
+			if halfAgentRemains {
+				fmt.Fprint(w, `{"id":"half-agent","is_bot":true}`)
+				return
+			}
+		case "GET /api/v4/users/username/alice-proj-sample-coach":
+			if lookupFails {
+				w.WriteHeader(503)
+				return
+			}
+			fmt.Fprint(w, `{"id":"person","is_bot":false}`)
+			return
+		case "GET /api/v4/users/username/alice-proj-b-proj-c-coach":
+			fmt.Fprint(w, `{"id":"stored-shared","is_bot":true}`)
+			return
+		case "GET /api/v4/users/username/alice-proj-taken-coach":
+			fmt.Fprint(w, `{"id":"neighbor-agent","is_bot":true}`)
+			return
+		case "GET /api/v4/users/username/alice-proj-late-coach":
+			if _, err := pool.Exec(ctx, "INSERT INTO "+schema+".users(uid, slug) VALUES ('u6', 'alice-proj-late') ON CONFLICT DO NOTHING"); err != nil {
+				t.Error(err)
+			}
+			fmt.Fprint(w, `{"id":"late-agent","is_bot":true}`)
+			return
+		case "GET /api/v4/users/username/alice-proj-foreign-coach":
+			fmt.Fprint(w, `{"id":"foreign-bot","is_bot":true}`)
+			return
+		case "GET /api/v4/users/agent":
+			if storedAgentRemains {
+				fmt.Fprint(w, `{"id":"agent","is_bot":true}`)
+				return
+			}
+		case "GET /api/v4/users/stored-foreign", "GET /api/v4/users/stored-shared", "GET /api/v4/users/stored-twin":
+			fmt.Fprint(w, `{"id":"bot","is_bot":true}`)
+			return
+		case "GET /api/v4/bots/agent":
+			fmt.Fprint(w, `{"username":"alice-proj-sample-coach","owner_id":"admin","description":"Octogee project agent for alice/sample"}`)
+			return
+		case "GET /api/v4/bots/stored-twin":
+			fmt.Fprint(w, `{"username":"alice-proj-sample-coach","owner_id":"someone","description":"Project agent"}`)
+			return
+		case "GET /api/v4/bots/half-agent":
+			fmt.Fprint(w, `{"username":"alice-proj-half-coach","owner_id":"admin","description":"Project agent"}`)
+			return
+		case "GET /api/v4/bots/neighbor-agent":
+			fmt.Fprint(w, `{"username":"alice-proj-taken-coach","owner_id":"admin","description":"Project agent"}`)
+			return
+		case "GET /api/v4/bots/stored-shared":
+			fmt.Fprint(w, `{"username":"alice-proj-b-proj-c-coach","owner_id":"admin","description":"Project agent"}`)
+			return
+		case "GET /api/v4/bots/late-agent":
+			fmt.Fprint(w, `{"username":"alice-proj-late-coach","owner_id":"admin","description":"Project agent"}`)
+			return
+		case "GET /api/v4/users/username/alice-proj-x-proj-y-coach":
+			fmt.Fprint(w, `{"id":"older-agent","is_bot":true}`)
+			return
+		case "GET /api/v4/bots/older-agent":
+			fmt.Fprint(w, `{"username":"alice-proj-x-proj-y-coach","owner_id":"admin","description":"Octogee project agent for alice-proj-x/y"}`)
+			return
+		case "GET /api/v4/bots/stored-foreign":
+			fmt.Fprint(w, `{"username":"reminders","owner_id":"someone","description":"Reminders"}`)
+			return
+		case "DELETE /api/v4/users/agent":
+			storedAgentRemains = false
+		case "DELETE /api/v4/users/stored-foreign", "DELETE /api/v4/users/stored-twin", "DELETE /api/v4/users/stored-shared", "DELETE /api/v4/users/late-agent", "DELETE /api/v4/users/older-agent":
+			t.Errorf("deleted an account that is not proven to be the customer's: %s", r.URL.Path)
+		case "GET /api/v4/bots/foreign-bot":
+			if proofFails {
+				w.WriteHeader(503)
+				return
+			}
+			fmt.Fprint(w, `{"owner_id":"someone","description":"Reminders"}`)
+			return
+		case "GET /api/v4/users/me":
+			fmt.Fprint(w, `{"id":"admin"}`)
+			return
+		case "DELETE /api/v4/users/foreign-bot":
+			t.Error("deleted a bot that no agent setup created")
+		case "DELETE /api/v4/users/neighbor-agent":
+			t.Error("deleted the agent of another customer")
+		case "DELETE /api/v4/users/person":
+			t.Error("deleted a person who has the name of an agent")
+		case "DELETE /api/v4/users/half-agent":
+			if !halfAgentErasable {
+				w.WriteHeader(500)
+				return
+			}
+			halfAgentRemains = false
+		}
 		if r.URL.Query().Has("versions") {
 			fmt.Fprint(w, "<ListVersionsResult/>")
 			return
@@ -274,7 +371,14 @@ func TestPostgresExternalCleanup(t *testing.T) {
 		w.WriteHeader(204)
 	}))
 	defer srv.Close()
-	d := deploymentReconciler{store: db, env: cleanupTestEnv(srv.URL)}
+	metrics := adminapi.NewMetricsRegistry()
+	inDoubt := func(want int) {
+		t.Helper()
+		if row := fmt.Sprintf("\nglm_erasure_agents_in_doubt_total %d\n", want); !strings.Contains(metrics.Render(), row) {
+			t.Fatalf("metrics do not have %q", row)
+		}
+	}
+	d := deploymentReconciler{store: db, env: cleanupTestEnv(srv.URL), metrics: metrics}
 	d.env["PROVISIONING_SERVICE_URL"] = srv.URL
 	d.env["PROVISIONING_SERVICE_TOKEN_PATH"] = t.TempDir() + "/token"
 	check(os.WriteFile(d.env["PROVISIONING_SERVICE_TOKEN_PATH"], []byte("fixture\n"), 0600))
@@ -287,14 +391,18 @@ func TestPostgresExternalCleanup(t *testing.T) {
  VALUES ('d1',1,'u1','alice','suspending','operator',1,2,'erase','suspend','shared-old'),
  ('d2',1,'u2',null,'suspending','operator',1,2,'erase2','suspend2',null);
  INSERT INTO $schema.workspaces(slug,id,owner_uid,channel_host_team_id) VALUES ('alice','ws','u1','team');
- INSERT INTO $schema.workspace_projects(workspace_slug,project_slug,owner_uid,git_repo) VALUES ('alice','sample','u1','custom');
+ INSERT INTO $schema.workspace_projects(workspace_slug,project_slug,owner_uid,git_repo) VALUES ('alice','sample','u1','custom'),('alice','half','u1',null),('alice','taken','u1',null),('alice','b-proj-c','u1',null),('alice','unused','u1',null),('alice','late','u1',null),('alice','foreign','u1',null),('alice','x-proj-y','u1',null);
  INSERT INTO $schema.workspace_channels(workspace_slug,channel_id,kind,channel_host_channel_id) VALUES ('alice','admin','O','admin-channel');
  INSERT INTO $schema.user_agent_identities(uid) VALUES ('u1');
  INSERT INTO $schema.channel_identities(channel_provider,channel_installation,external_user_id,owner_kind,owner_id)
  VALUES ('managed','default','coach','agent','u1'),('managed','default','owner','user','u1');
- INSERT INTO $schema.user_secrets(uid,secret_id,channel_host_user_id,personal_token) VALUES ('u1','projectAgentMattermost-sample','agent','synthetic');
+ INSERT INTO $schema.user_secrets(uid,secret_id,channel_host_user_id,personal_token) VALUES ('u1','projectAgentMattermost-sample','agent','synthetic'),('u1','projectAgentMattermost-b-proj-c','stored-shared','synthetic'),('u1','projectAgentMattermost-unused','stored-foreign','synthetic'),('u1','projectAgentMattermost-twin','stored-twin','synthetic');
  INSERT INTO $schema.runtime_secrets(name) VALUES ('byok-alice-openai'),('byosub-u1-google'),('byosub-u2-google');
  INSERT INTO $schema.agent_imports(uid,import_id,kind,status,created_at,updated_at,record) VALUES ('u1','imp','import','done',1,1,'{}');
+ `)
+	exec(`
+ INSERT INTO $schema.users(uid,slug) VALUES ('u3','alice-proj-taken'),('u4','alice-proj-b'),('u5','alice-proj-unused');
+ INSERT INTO $schema.workspaces(slug,id,owner_uid) VALUES ('alice-proj-b','ws4','u4');
  `)
 	load := func(id string) platformstate.UserDeletionJob {
 		t.Helper()
@@ -319,6 +427,24 @@ func TestPostgresExternalCleanup(t *testing.T) {
 	check(db.Jobs.PatchDeletion(ctx, job.DeletionID, map[string]any{"cleanupContext": data}, nil))
 	job = load("d1")
 	check(d.blockUserSignIn(ctx, job))
+	if err := d.revokeUserCredentials(ctx, job); err == nil {
+		t.Fatal("a failed removal of an agent without a credential was not reported")
+	}
+	if _, err := d.verifyUserExternal(ctx, job); err == nil {
+		t.Fatal("remaining agent without a credential accepted")
+	}
+	mu.Lock()
+	halfAgentErasable, lookupFails = true, true
+	mu.Unlock()
+	if err := d.revokeUserCredentials(ctx, job); err == nil {
+		t.Fatal("a failed lookup was not reported")
+	}
+	mu.Lock()
+	if halfAgentRemains || storedAgentRemains {
+		t.Fatal("a failed lookup kept an agent of the customer")
+	}
+	lookupFails = false
+	mu.Unlock()
 	check(d.revokeUserCredentials(ctx, job))
 	check(d.revokeUserCredentials(ctx, job))
 	var names []string
@@ -374,19 +500,64 @@ func TestPostgresExternalCleanup(t *testing.T) {
 	if len(calls) != before {
 		t.Fatal("external actions on a reassigned workspace")
 	}
+	halfAgentRemains = true
 	mu.Unlock()
 	check(d.eraseUserExternal(ctx, job))
+	mu.Lock()
+	if halfAgentRemains {
+		t.Fatal("the final erasure left an agent that a late setup made")
+	}
+	mu.Unlock()
 	check(d.eraseUserExternal(ctx, job))
 	mu.Lock()
 	userStillPresent = true
 	mu.Unlock()
-	if err := d.verifyUserExternal(ctx, job); err == nil {
+	if _, err := d.verifyUserExternal(ctx, job); err == nil {
 		t.Fatal("remaining chat user accepted")
 	}
 	mu.Lock()
-	userStillPresent = false
+	userStillPresent, lookupFails = false, true
 	mu.Unlock()
-	check(d.verifyUserExternal(ctx, job))
+	if _, err := d.verifyUserExternal(ctx, job); err == nil {
+		t.Fatal("the final check ignored a failed lookup")
+	}
+	mu.Lock()
+	lookupFails, proofFails = false, true
+	mu.Unlock()
+	if _, err := d.verifyUserExternal(ctx, job); err == nil {
+		t.Fatal("the final check ignored a bot whose creator it could not read")
+	}
+	mu.Lock()
+	proofFails = false
+	mu.Unlock()
+	d.now = time.Now
+	claim := map[string]any{"uid": "u1", "deletionId": "d1"}
+	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "suspend", "kind": "suspend-user", "status": "succeeded", "createdAt": 1, "completedAt": 2, "input": claim}))
+	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "erase", "kind": "erase-user", "status": "running", "createdAt": 1, "startedAt": 2, "input": claim}))
+	erase, err := db.Journal.GetOperation(ctx, "erase")
+	check(err)
+	check(db.Jobs.PatchDeletion(ctx, "d1", map[string]any{"suspendedAt": 2, "archiveId": "archive"}, nil))
+	exec(`UPDATE $schema.chat_artifact_jobs SET status='processing' WHERE owner_uid='u1';
+ UPDATE $schema.users SET lifecycle_suspended_at=2, lifecycle_erase_after=2 WHERE uid='u1'`)
+	job = load("d1")
+	var logged bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	err = d.completeErasure(ctx, *erase, &job)
+	slog.SetDefault(previous)
+	if err == nil {
+		t.Fatal("finished during an active artifact lease")
+	}
+	if !strings.Contains(logged.String(), "chatUserId=stored-foreign") {
+		t.Fatal("a crash after the receipt would lose the accounts in doubt")
+	}
+	inDoubt(0)
+	exec(`UPDATE $schema.chat_artifact_jobs SET status='ready' WHERE owner_uid='u1'`)
+	check(d.completeErasure(ctx, *erase, &job))
+	if receipt := load("d1"); receipt.ReceiptFor("u1") != "verified" {
+		t.Fatal("missing verified completion")
+	}
+	inDoubt(7)
 	t.Run("unclaimed signup through worker", func(t *testing.T) {
 		now := time.Now().Add(-time.Minute)
 		d.now = func() time.Time { return now }

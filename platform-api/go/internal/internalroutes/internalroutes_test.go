@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -47,6 +48,8 @@ type mockPlatformStore struct {
 func (m *mockPlatformStore) GetUser(_ context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
 	return m.users[uid], nil
 }
+func (m *mockPlatformStore) RefuseWhileMoving(context.Context, string) error { return nil }
+func (m *mockPlatformStore) RefuseSetup(context.Context, string) error       { return nil }
 func (m *mockPlatformStore) GetManyUsers(_ context.Context, uids []string) (map[string]platformstate.PlatformUserRecord, error) {
 	out := map[string]platformstate.PlatformUserRecord{}
 	for _, id := range uids {
@@ -93,6 +96,15 @@ func (m *mockPlatformStore) GetUserSecret(_ context.Context, uid, sid string) (*
 func (m *mockPlatformStore) PutUserSecret(_ context.Context, uid string, s platformstate.UserSecret) error {
 	m.secrets[uid+":"+s.SecretID] = &s
 	return nil
+}
+func (m *mockPlatformStore) RecordAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject, _ any, agent map[string]any, s *platformstate.UserSecret) error {
+	project := m.projs[p.WorkspaceSlug+"/"+p.ProjectSlug]
+	project.Agent = agentObject(project.Agent)
+	maps.Copy(project.Agent, agent)
+	if s == nil {
+		return nil
+	}
+	return m.PutUserSecret(ctx, p.OwnerUID, *s)
 }
 func (m *mockPlatformStore) DeleteUserSecret(_ context.Context, uid, sid string) error {
 	delete(m.secrets, uid+":"+sid)
@@ -184,6 +196,10 @@ func (m *mockPlatformStore) ListWorkspaceProjects(_ context.Context, _ string) (
 func (m *mockPlatformStore) ListAllProjectsByOwner(_ context.Context, _ string) ([]platformstate.WorkspaceProject, error) {
 	return nil, nil
 }
+func (m *mockPlatformStore) OwnAgentNames(_ context.Context, _, _ string, names []string) ([]string, error) {
+	return names, nil
+}
+
 func (m *mockPlatformStore) PutWorkspaceProject(_ context.Context, proj map[string]any) error {
 	ws, _ := proj["workspaceSlug"].(string)
 	ps, _ := proj["projectSlug"].(string)

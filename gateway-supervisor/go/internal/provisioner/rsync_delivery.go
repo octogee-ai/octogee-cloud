@@ -619,6 +619,11 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 			return err
 		}
 	}
+	if d.builder == nil {
+		if err := d.recordFinishedImport(); err != nil {
+			return err
+		}
+	}
 	if err := d.tx.finishFiles(ctx); err != nil {
 		return err
 	}
@@ -747,7 +752,7 @@ func (d *sharedDelivery) publish(ctx context.Context, landing string, expedited 
 
 // A shared source never borrows the target's identity capture. Only
 // restore agents removed by our detach, then reapply the original witness.
-func (m *MigrationHTTPState) resumeDetached(ctx context.Context, scope transferScope, ops runtimerestore.AnchorOps) error {
+func (m *MigrationHTTPState) resumeDetached(ctx context.Context, scope transferScope, ops runtimerestore.AnchorOps, ready func()) error {
 	if m.Lifecycle == nil || m.RPC == nil {
 		return errRefuseStage
 	}
@@ -790,6 +795,7 @@ func (m *MigrationHTTPState) resumeDetached(ctx context.Context, scope transferS
 	if err := d.verifyAnchors(ctx, m.OpenClawDir, true); err != nil {
 		return err
 	}
+	ready()
 	if err := d.apply(ctx); err != nil {
 		return err
 	}

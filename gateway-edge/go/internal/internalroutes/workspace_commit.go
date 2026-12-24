@@ -24,6 +24,13 @@ const (
 	proofSignatureHeader = "x-octogee-agent-proof-signature"
 )
 
+var deleteRefusals = map[workspace.GitErrorCode]string{
+	workspace.ErrDeleteProtected:    "The platform manages this path, so it cannot be deleted here: ",
+	workspace.ErrDeletePathNotFound: "This path is not in the last saved commit: ",
+	workspace.ErrDeleteNotSaved:     "This path has content that is not saved yet, so a delete could not be undone. Commit without a delete first, then delete it: ",
+	workspace.ErrDeleteUnsafePath:   "This path is a nested repository or runs through a symbolic link: ",
+}
+
 func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -184,6 +191,15 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 			msg = defaultCommitMessage
 		}
 
+		deletePaths, valid := workspace.ParseDeletePaths(body["deletePaths"])
+		if !valid {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": fmt.Sprintf("A delete takes up to %d exact paths inside the checkout, without \"..\", \".git\" or a leading slash. Nothing was deleted or committed.", workspace.MaxDeletePaths),
+				"code":  workspace.ErrBadDeletePaths,
+			})
+			return
+		}
+
 		repo, allowed, err := verifyProof(
 			r.Context(),
 			CommitProofTarget{AgentID: agentID, Slug: slug, Project: projPtr},
@@ -219,22 +235,32 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 		}
 
 		ghProject := workspace.IsTrustedGithubUserCheckout(dir) || workspace.IsGithubProjectCheckpoint(dir)
+		gcsPrefix := "customers/" + slug
+		assetPrefix := ""
+		if projPtr != nil {
+			gcsPrefix = fmt.Sprintf("customers/%s/projects/%s", slug, *projPtr)
+			if !ghProject {
+				assetPrefix = gcsPrefix
+			}
+		}
 		divertedBlobs := 0
+		var deleted []workspace.DeletedPath
 		res, gerr := workspace.CommitAndPushWorkspace(r.Context(), runner, dir, workspace.CommitAndPushOptions{
 			Message:            msg,
 			CompleteOnboarding: complete,
 			Author:             workspace.CommitAuthor{Name: fmt.Sprintf("Octo (%s)", slug), Email: slug + "@octogee.com"},
 			Repository:         repo,
 			BeforeCommit: func() workspace.CommitPreparation {
+				if len(deletePaths) > 0 {
+					var derr *workspace.GitError
+					if deleted, derr = workspace.DeleteSavedPaths(r.Context(), runner, dir, repo, assetPrefix, deletePaths); derr != nil {
+						return workspace.CommitPreparation{Err: derr}
+					}
+				}
 				if ghProject {
 					return workspace.CommitPreparation{}
 				}
-				gcsPrefix := "customers/" + slug
-				retain := false
-				if projPtr != nil {
-					gcsPrefix = fmt.Sprintf("customers/%s/projects/%s", slug, *projPtr)
-					retain = true
-				}
+				retain := projPtr != nil
 				var exclude []string
 				if complete {
 					// A custom first-run file must remain untouched, even if binary.
@@ -259,28 +285,41 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 			},
 		})
 		if gerr != nil {
+			retry := ""
+			if len(deleted) > 0 {
+				retry = " Files named for deletion may already be gone from the checkout; send the same request again to finish. It also deletes files added to those folders since, so check them first."
+			}
 			switch gerr.Code {
+			case workspace.ErrDeleteProtected, workspace.ErrDeletePathNotFound, workspace.ErrDeleteNotSaved, workspace.ErrDeleteUnsafePath:
+				writeJSON(w, http.StatusConflict, map[string]any{"error": deleteRefusals[gerr.Code] + strings.Join(gerr.Paths, ", ") + ". Nothing was deleted or committed.", "code": gerr.Code, "paths": gerr.Paths})
 			case workspace.ErrOnboardingConflict:
 				writeJSON(w, http.StatusConflict, map[string]any{"error": "Onboarding could not be verified. Preserve customized BOOTSTRAP.md files.", "code": gerr.Code})
 			case workspace.ErrBlobDiversion:
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Binary files could not be stored; no commit was created.", "code": gerr.Code, "paths": gerr.Paths})
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Binary files could not be stored; no commit was created." + retry, "code": gerr.Code, "paths": gerr.Paths})
 			case workspace.ErrRepoMismatch:
 				writeJSON(w, http.StatusConflict, map[string]any{"error": "The project checkout belongs to another repository; nothing was saved.", "code": gerr.Code})
+			case workspace.ErrUnfinishedMerge:
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "The save stopped: " + gerr.Message + "." + retry, "code": gerr.Code, "paths": gerr.Paths})
 			case workspace.ErrWorkspaceBusy:
 				writeJSON(w, http.StatusConflict, map[string]any{"error": "Workspace is busy; retry shortly.", "code": gerr.Code})
 			default:
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "git command failed", "code": gerr.Code})
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "git command failed" + retry, "code": gerr.Code})
 			}
 			return
 		}
 		if res.PushError != "" {
-			writeJSON(w, http.StatusBadGateway, map[string]any{
-				"error":           "Commit was created locally, but the remote rejected the push. Do not build or publish until a later commit succeeds.",
+			failure := map[string]any{
+				"error":           "The changes are not on the remote yet: " + res.PushError + ". Do not build or publish until a later commit succeeds.",
 				"code":            "PUSH_FAILED",
 				"committed":       res.Committed,
 				"pushed":          false,
 				"nothingToCommit": res.NothingToCommit,
-			})
+			}
+			if len(deleted) > 0 {
+				failure["deleted"] = deleted
+				failure["error"] = failure["error"].(string) + " The delete is part of the local commit; commit again without naming those paths."
+			}
+			writeJSON(w, http.StatusBadGateway, failure)
 			return
 		}
 		response := map[string]any{
@@ -289,6 +328,9 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 			"nothingToCommit": res.NothingToCommit,
 			"commit":          res.Commit,
 			"divertedBlobs":   divertedBlobs,
+		}
+		if len(deleted) > 0 {
+			response["deleted"] = deleted
 		}
 		if complete {
 			response["onboardingComplete"] = true

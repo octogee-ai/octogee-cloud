@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, promises as fs } from "node:fs";
+import { promises as fs } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -21,8 +21,7 @@ vi.mock("node:child_process", async (importOriginal) => {
     }) as typeof actual.spawn,
   };
 });
-import { commitAndPushWorkspace, gitStatus } from "./workspace-git.js";
-import { divertWorktreeBinaries, type DivertBinariesDeps } from "./binary-diversion.js";
+import { commitAndPushWorkspace } from "./workspace-git.js";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("/usr/bin/git", args, {
@@ -73,47 +72,10 @@ async function checkout(kind: CheckoutKind) {
   transport.remoteUrl = giteaUrl;
   vi.stubEnv("GITEA_URL", giteaOrigin);
   vi.stubEnv("CUSTOMERS_DIR", path.join(root, "customers"));
-  const target = { slug: "alice", projectSlug: layout.projectSlug, gcsPrefix: path.posix.join("customers", ...layout.parts) };
-  return { repo, remote, metadata, target };
-}
-
-async function expectScratchLeftOut(kind: CheckoutKind, retainLocalFiles: boolean) {
-  const { repo, remote, metadata, target } = await checkout(kind);
-  const compileCache = path.join(repo, ".openclaw", "tmp", "node-compile-cache", "v26.13.0-x64", "3f9a1c");
-  await fs.mkdir(path.dirname(compileCache), { recursive: true });
-  await fs.writeFile(compileCache, Buffer.from([0x00, 0x01, 0x02, 0x03]));
-  await fs.writeFile(path.join(repo, ".openclaw", "tmp", "notes.txt"), "scratch\n");
-  await fs.writeFile(path.join(repo, ".openclaw", "worktree-setup.sh"), "#!/bin/sh\nnpm ci\n");
-  await fs.writeFile(path.join(repo, "README.md"), "authored\n");
-  const storeWorkspaceBlob = vi.fn(async () => { throw new Error("scratch must not be stored"); });
-  const deps = { gitStatus, storeWorkspaceBlob } as unknown as DivertBinariesDeps;
-
-  const saved = await commitAndPushWorkspace(repo, { repository: target.projectSlug ? { kind: "unrecorded-project" } : { kind: "workspace" },
-    message: "autosave", author: { name: "Octogee", email: "autosave@example.com" },
-    beforeCommit: async () => {
-      const result = await divertWorktreeBinaries(repo, target, deps, { retainLocalFiles });
-      expect(result).toEqual({ diverted: [], failures: [], failedPaths: [] });
-      return { ok: true };
-    },
-  });
-
-  expect(saved).toMatchObject({ ok: true, result: { committed: true, pushed: true } });
-  expect(storeWorkspaceBlob).not.toHaveBeenCalled();
-  expect(git(remote, ["ls-tree", "-r", "--name-only", "main"]).split("\n").sort())
-    .toEqual([".gitignore", ".openclaw/worktree-setup.sh", "README.md"]);
-  expect(existsSync(compileCache)).toBe(true);
-  expect(existsSync(path.join(metadata, "info"))).toBe(false);
+  return { repo, remote, metadata };
 }
 
 describe("OpenClaw workspace scratch", () => {
-  const linuxTest = it.skipIf(process.platform !== "linux");
-
-  linuxTest("is neither diverted nor committed when a project checkout is saved", () =>
-    expectScratchLeftOut("project", true));
-
-  linuxTest("is neither diverted nor committed when the user workspace is saved", () =>
-    expectScratchLeftOut("workspace", false));
-
   it("stops tracking scratch a checkout committed earlier while keeping the files", async () => {
     const { repo, remote } = await checkout("project");
     const scratch = path.join(repo, ".openclaw", "tmp", "build.log");

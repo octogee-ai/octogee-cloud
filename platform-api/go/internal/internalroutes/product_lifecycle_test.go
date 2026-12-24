@@ -55,11 +55,17 @@ func TestProductAgentLifecycle(t *testing.T) {
 		switch {
 		case r.URL.Path == "/api/v4/bots":
 			raw = `{"user_id":"` + bot + `"}`
+		case r.URL.Path == "/api/v4/bots/"+bot:
+			raw = `{"owner_id":"admin","description":"Project agent"}`
+		case r.URL.Path == "/api/v4/users/me":
+			raw = `{"id":"admin"}`
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens"):
+			raw = `[]`
 		case strings.HasSuffix(r.URL.Path, "/tokens"):
 			if len(store.roster) == 0 {
 				t.Fatal("agent not rostered before provisioning")
 			}
-			raw = `{"token":"fixture-project"}`
+			raw = `{"id":"token1","token":"fixture-project"}`
 		case r.URL.Path == "/api/v4/posts":
 			posts++
 			b, _ := io.ReadAll(r.Body)

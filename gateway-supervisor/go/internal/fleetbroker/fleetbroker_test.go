@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type pipeListener struct {
@@ -495,5 +496,53 @@ func TestFleetBrokerWave4Methods(t *testing.T) {
 	}
 	if err := client.SignalSubscriptionNeedsReauth(ctx, "gw-alice", "octogee-alice-coach", "anthropic", 12345); err != nil {
 		t.Fatalf("SignalSubscriptionNeedsReauth: %v", err)
+	}
+}
+
+func TestDefaultHTTPClientAllowsSlowHeadersWithinCallerTimeout(t *testing.T) {
+	if defaultHTTPClient.Timeout != 0 {
+		t.Fatalf("defaultHTTPClient.Timeout = %v, want 0 so caller context controls long RPCs", defaultHTTPClient.Timeout)
+	}
+	transport, ok := defaultHTTPClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("defaultHTTPClient.Transport = %T, want *http.Transport", defaultHTTPClient.Transport)
+	}
+	if transport.ResponseHeaderTimeout != 0 {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 0 so multi-minute RPCs are not cut off", transport.ResponseHeaderTimeout)
+	}
+	if transport.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("IdleConnTimeout = %v, want 90s", transport.IdleConnTimeout)
+	}
+
+	pl := newPipeListener()
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(40 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}),
+	}
+	go func() { _ = srv.Serve(pl) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = pl.Close()
+	})
+	clonedTransport := transport.Clone()
+	clonedTransport.DialContext = pl.DialContext
+	client := &http.Client{
+		Timeout:   defaultHTTPClient.Timeout,
+		Transport: clonedTransport,
+	}
+	resp, err := InternalFetch(context.Background(), FetchOptions{
+		URL:        "http://broker.local/slow-headers",
+		Timeout:    250 * time.Millisecond,
+		HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatalf("InternalFetch slow headers failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
 }

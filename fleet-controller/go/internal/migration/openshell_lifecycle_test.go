@@ -198,6 +198,152 @@ func TestOpenShellPurgeWithRetry(t *testing.T) {
 	}
 }
 
+func TestOpenShellPurgeTransitionalAndFailurePhases(t *testing.T) {
+	t.Run("waits through startup phases before stopping and deleting", func(t *testing.T) {
+		phases := []string{"Pending", "Provisioning", "Creating", "Starting", "Ready"}
+		step := 0
+		f := cleanupCLI{
+			workspaces: fixtureWorkspaces,
+			members:    `{"members":[]}`,
+			sandboxes:  strings.Replace(fixtureSandboxes, "Ready", phases[0], 1),
+		}
+		f.onMutation = func(cmd string) error {
+			switch cmd {
+			case stop:
+				f.sandboxes = strings.Replace(f.sandboxes, "Ready", "Stopped", 1)
+			case deleteSandbox:
+				f.sandboxes = `{"sandboxes":[]}`
+			case deleteWorkspace:
+				f.workspaces = `{"workspaces":[{"name":"default"}]}`
+			default:
+				t.Fatalf("unexpected mutation %s", cmd)
+			}
+			return nil
+		}
+		c := f.cleaner(t)
+		c.sleep = func(context.Context, time.Duration) error { return nil }
+		origRun := c.Run
+		c.Run = func(ctx context.Context, bin string, args, env []string) ([]byte, []byte, error) {
+			out, stderr, err := origRun(ctx, bin, args, env)
+			if strings.HasSuffix(strings.Join(args, " "), "sandbox list -o json") && step < len(phases)-1 {
+				step++
+				f.sandboxes = strings.Replace(fixtureSandboxes, "Ready", phases[step], 1)
+			}
+			return out, stderr, err
+		}
+		if err := c.PurgeWorkspace(t.Context(), fixtureWorkspace); err != nil {
+			t.Fatalf("expected purge to handle transitional startup phases, got %v", err)
+		}
+		if !slices.Equal(f.mutations, []string{stop, deleteSandbox, deleteWorkspace}) {
+			t.Fatalf("unexpected mutations %v", f.mutations)
+		}
+	})
+
+	for _, phase := range []string{"Failed", "Error"} {
+		t.Run("deletes "+phase+" sandbox directly", func(t *testing.T) {
+			f := cleanupCLI{
+				workspaces: fixtureWorkspaces,
+				members:    `{"members":[]}`,
+				sandboxes:  strings.Replace(fixtureSandboxes, "Ready", phase, 1),
+			}
+			f.onMutation = func(cmd string) error {
+				switch cmd {
+				case deleteSandbox:
+					f.sandboxes = `{"sandboxes":[]}`
+				case deleteWorkspace:
+					f.workspaces = `{"workspaces":[{"name":"default"}]}`
+				default:
+					t.Fatalf("unexpected mutation %s", cmd)
+				}
+				return nil
+			}
+			if err := f.cleaner(t).PurgeWorkspace(t.Context(), fixtureWorkspace); err != nil {
+				t.Fatalf("expected purge to delete %s sandbox, got %v", phase, err)
+			}
+			if !slices.Equal(f.mutations, []string{deleteSandbox, deleteWorkspace}) {
+				t.Fatalf("unexpected mutations %v", f.mutations)
+			}
+		})
+	}
+}
+
+func TestOpenShellPurgePollsTerminatingWorkspace(t *testing.T) {
+	f := cleanupCLI{
+		workspaces: fixtureWorkspaces,
+		members:    `{"members":[]}`,
+		sandboxes:  `{"sandboxes":[]}`,
+	}
+	remainingPolls := 0
+	f.onMutation = func(cmd string) error {
+		if cmd != deleteWorkspace {
+			t.Fatalf("unexpected mutation %s", cmd)
+		}
+		remainingPolls = 2
+		return nil
+	}
+	c := f.cleaner(t)
+	var slept []time.Duration
+	c.sleep = func(_ context.Context, d time.Duration) error {
+		slept = append(slept, d)
+		return nil
+	}
+	origRun := c.Run
+	c.Run = func(ctx context.Context, bin string, args, env []string) ([]byte, []byte, error) {
+		if strings.HasSuffix(strings.Join(args, " "), "workspace list -o json") && remainingPolls > 0 {
+			remainingPolls--
+			if remainingPolls == 0 {
+				f.workspaces = `{"workspaces":[{"name":"default"}]}`
+			}
+		}
+		return origRun(ctx, bin, args, env)
+	}
+	if err := c.PurgeWorkspace(t.Context(), fixtureWorkspace); err != nil {
+		t.Fatalf("expected purge to wait for terminating workspace, got %v", err)
+	}
+	if !slices.Equal(f.mutations, []string{deleteWorkspace}) {
+		t.Fatalf("expected single workspace delete mutation, got %v", f.mutations)
+	}
+	if len(slept) != 1 || slept[0] != 100*time.Millisecond {
+		t.Fatalf("expected bounded backoff sleep of 100ms, got %v", slept)
+	}
+}
+
+func TestOpenShellPurgeAllowsRotatedSharedGatewayWhenUnpinned(t *testing.T) {
+	f := cleanupCLI{
+		workspaces: strings.Replace(fixtureWorkspaces, "shared-os6593", "shared-prev01", 1),
+		members:    strings.Replace(fixtureMembers, "shared-os6593", "shared-prev01", 1),
+		sandboxes:  `{"sandboxes":[]}`,
+	}
+	f.onMutation = func(cmd string) error {
+		switch cmd {
+		case "workspace member remove --workspace " + fixtureWorkspace + " --subject shared-prev01":
+			f.members = `{"members":[]}`
+		case deleteWorkspace:
+			f.workspaces = `{"workspaces":[{"name":"default"}]}`
+		default:
+			t.Fatalf("unexpected mutation %s", cmd)
+		}
+		return nil
+	}
+	c := f.cleaner(t)
+	c.GatewayID = ""
+	if err := c.PurgeWorkspace(t.Context(), fixtureWorkspace); err != nil {
+		t.Fatalf("expected unpinned cleaner to purge previous shared gateway workspace, got %v", err)
+	}
+
+	// Owner label mismatch must still fail closed even when GatewayID is empty.
+	bad := cleanupCLI{
+		workspaces: strings.Replace(fixtureWorkspaces, `"owner":"`+fixtureWorkspace, `"owner":"ocw-000000000000000`, 1),
+		members:    fixtureMembers,
+		sandboxes:  `{"sandboxes":[]}`,
+	}
+	badCleaner := bad.cleaner(t)
+	badCleaner.GatewayID = ""
+	if err := badCleaner.PurgeWorkspace(t.Context(), fixtureWorkspace); err == nil {
+		t.Fatal("expected owner mismatch to fail closed when GatewayID is empty")
+	}
+}
+
 func TestOpenShellIncompleteInventory(t *testing.T) {
 	for _, out := range []string{"", "null", "Warning: session expired", "{}", `{"workspaces":null}`, `{"workspaces":[{}]}`, `{"workspaces":[null]}`, `{"workspaces":[{"name":" default "}]}`, `{"workspaces":[],"next_page_token":"page2"}`, `{"workspaces":[],"nextPageToken":"page2"}`, `{"workspaces":[],"next_page_token":true}`, `{"workspaces":[]}`} {
 		f := cleanupCLI{workspaces: out}

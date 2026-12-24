@@ -1827,6 +1827,7 @@ func callProcessSupervisorSocket(ctx context.Context, openclawDir string, req an
 	}
 	client := &http.Client{
 		Transport: &http.Transport{
+			DisableKeepAlives: true,
 			DialContext: func(c context.Context, _, _ string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(c, "unix", socketPath)
 			},

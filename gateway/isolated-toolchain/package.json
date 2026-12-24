@@ -29,7 +29,7 @@
     "firebase-tools": {
       "csv-parse": "^7.0.2"
     },
-    "hono": "^4.13.7",
+    "hono": "^4.13.26",
     "basic-ftp": "^6.2.1",
     "glob": "14.0.6",
     "node-gyp": "^13.2.0",

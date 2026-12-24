@@ -13,17 +13,12 @@
     "conformance": "npm run build && vitest run --config vitest.conformance.config.ts"
   },
   "dependencies": {
-    "@octogee/core": "workspace:*",
     "@octogee/shared": "workspace:*",
-    "express": "^5.3.0",
-    "express-rate-limit": "^8.7.6",
     "pg": "^8.23.1"
   },
   "devDependencies": {
-    "@types/express": "^5.0.6",
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
-    "tsx": "^4.23.16",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   }

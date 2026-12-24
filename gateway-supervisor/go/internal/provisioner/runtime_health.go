@@ -89,6 +89,8 @@ func ObserveDashboardControl(openclawDir, gatewayID string, nowMs int64) (Dashbo
 	}, nil
 }
 
+var defaultHealthClient = &http.Client{Timeout: 30 * time.Second}
+
 func ProbeOpenClawHealth(ctx context.Context, client *http.Client, healthURL string, timeout time.Duration) bool {
 	if strings.TrimSpace(healthURL) == "" {
 		healthURL = "http://127.0.0.1:18789/healthz"
@@ -97,7 +99,7 @@ func ProbeOpenClawHealth(ctx context.Context, client *http.Client, healthURL str
 		timeout = 2 * time.Second
 	}
 	if client == nil {
-		client = &http.Client{}
+		client = defaultHealthClient
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

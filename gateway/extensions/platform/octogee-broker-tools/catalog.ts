@@ -4,12 +4,13 @@ import { resolveApiKeyForProvider } from "openclaw/plugin-sdk/provider-auth-runt
 import { brokerOrigin, BrokerMetadataUnavailable, readBrokerJson, record } from "./http.js";
 
 export const BROKER_PROVIDER_ID = "octogee-broker";
+export const VERTEX_PROVIDER_ID = "platform-vertex";
 const PROVIDERS = [
   { id: "platform-meta", provider: "meta", api: "openai-responses", route: "/v1/responses", env: "PLATFORM_META_BASE_URL" },
   { id: "anthropic", provider: "anthropic", api: "anthropic-messages", route: "/v1/messages", env: "ANTHROPIC_BASE_URL" },
   { id: "platform-openai", provider: "openai", api: "openai-responses", route: "/v1/responses", env: "PLATFORM_OPENAI_BASE_URL" },
   { id: "platform-openrouter", provider: "openrouter", api: "openai-completions", route: "/v1/chat/completions", env: "OPENROUTER_BASE_URL" },
-  { id: "platform-vertex", provider: "vertex", api: "anthropic-messages", route: "/v1/messages", env: "PLATFORM_VERTEX_BASE_URL" },
+  { id: VERTEX_PROVIDER_ID, provider: "vertex", api: "anthropic-messages", route: "/v1/messages", env: "PLATFORM_VERTEX_BASE_URL" },
 ] as const;
 
 const BARE_ID_PROVIDERS: ReadonlySet<string> = new Set(["anthropic", "vertex"]);
@@ -114,11 +115,12 @@ function trimTrailingSlashes(value: string): string {
   return out;
 }
 
-function modelBaseUrl(provider: Provider, providerBaseUrl: string, modelApi: Api): string | undefined {
-  if (provider.id !== "platform-vertex" || modelApi !== "openai-completions") return undefined;
-  const url = brokerOrigin(providerBaseUrl);
-  url.pathname = `${trimTrailingSlashes(url.pathname)}/v1`;
-  return url.toString();
+export function vertexTransport(transport: { provider: string; api?: string | null; baseUrl?: string }): { api: "openai-completions"; baseUrl: string } | undefined {
+  if (transport.provider !== VERTEX_PROVIDER_ID || transport.api !== "openai-completions" || !transport.baseUrl || !URL.canParse(transport.baseUrl)) return undefined;
+  const url = new URL(transport.baseUrl);
+  const path = trimTrailingSlashes(url.pathname);
+  url.pathname = path.endsWith("/v1") ? path : `${path}/v1`;
+  return { api: transport.api, baseUrl: url.toString() };
 }
 
 function runtimeModel(
@@ -128,7 +130,7 @@ function runtimeModel(
 ): RuntimeModel | null {
   if (!model.pricing || !model.contextTokens || !model.maxOutputTokens || !model.input || model.reasoning === undefined) return null;
   const api = model.api ?? declared.api;
-  const baseUrl = modelBaseUrl(provider, declared.baseUrl, api);
+  const baseUrl = vertexTransport({ provider: provider.id, api, baseUrl: declared.baseUrl })?.baseUrl;
   return { id: providerModelId(model, provider),
     name: model.label, api, ...(baseUrl ? { baseUrl } : {}), reasoning: model.reasoning, input: model.input,
     contextWindow: model.contextTokens, maxTokens: model.maxOutputTokens,

@@ -8,9 +8,27 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
+
+const (
+	handoffLockWait = 30 * time.Second
+	// RehearsalLockWait is longer than the transfer's own limit: several moves
+	// between the same gateways rehearse at once, and one with many agents holds
+	// the gateway locks for about 30 seconds.
+	RehearsalLockWait = time.Minute
+)
+
+// storeLockWaitError reports that other work held a gateway or user lock for
+// the whole wait. Its text does not name the PostgreSQL limit that ended the
+// wait, so repeated waits count as one repeated failure.
+type storeLockWaitError struct{ cause error }
+
+func (e *storeLockWaitError) Error() string { return "agent store locks are held by other work" }
+func (e *storeLockWaitError) Unwrap() error { return e.cause }
 
 type OwnerBinding struct {
 	Gateway, Login, Owner string
@@ -117,14 +135,22 @@ func verifyStoreOwner(ctx context.Context, tx pgx.Tx, b OwnerBinding) error {
 	return nil
 }
 
-func (h StoreHandoff) lock(ctx context.Context, tx pgx.Tx, assertCurrent func() error) error {
+// LockSharedCatalog serializes changes to the rights on the agent store
+// database. Take it last: after the gateway and user locks, and never lock a
+// store's tables while holding it.
+func LockSharedCatalog(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:shared-catalog")
+	return err
+}
+
+func (h StoreHandoff) lock(ctx context.Context, tx pgx.Tx, wait time.Duration, assertCurrent func() error) error {
 	if assertCurrent == nil {
 		return errors.New("missing handoff claim")
 	}
 	if err := h.Validate(); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, "SET LOCAL search_path=pg_catalog; SET LOCAL row_security=off; SET LOCAL lock_timeout='60s'; SET LOCAL statement_timeout='30s'"); err != nil {
+	if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL search_path=pg_catalog; SET LOCAL row_security=off; SET LOCAL lock_timeout=%d; SET LOCAL statement_timeout=0", wait.Milliseconds())); err != nil {
 		return err
 	}
 	var db string
@@ -138,8 +164,15 @@ func (h StoreHandoff) lock(ctx context.Context, tx pgx.Tx, assertCurrent func() 
 	slices.Sort(keys)
 	for _, key := range keys {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:"+key); err != nil {
+			// lock_timeout ended the wait, or the database cancelled it.
+			if state := platformstate.SQLState(err); state == "55P03" || state == "57014" {
+				return &storeLockWaitError{err}
+			}
 			return err
 		}
+	}
+	if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout='30s'"); err != nil {
+		return err
 	}
 	if err := assertCurrent(); err != nil {
 		return err
@@ -162,10 +195,20 @@ func (h StoreHandoff) lock(ctx context.Context, tx pgx.Tx, assertCurrent func() 
 }
 
 func (h StoreHandoff) Transfer(ctx context.Context, tx pgx.Tx, c TrustedCatalog, assertCurrent func() error) error {
+	return h.transfer(ctx, tx, c, handoffLockWait, assertCurrent)
+}
+
+// Rehearse runs the whole transfer for a caller that rolls it back. It waits up
+// to lockWait for each lock.
+func (h StoreHandoff) Rehearse(ctx context.Context, tx pgx.Tx, c TrustedCatalog, lockWait time.Duration, assertCurrent func() error) error {
+	return h.transfer(ctx, tx, c, lockWait, assertCurrent)
+}
+
+func (h StoreHandoff) transfer(ctx context.Context, tx pgx.Tx, c TrustedCatalog, lockWait time.Duration, assertCurrent func() error) error {
 	if !commitSHA.MatchString(c.SourceSHA) || len(c.Expressions) == 0 {
 		return errors.New("missing handoff claim")
 	}
-	if err := h.lock(ctx, tx, assertCurrent); err != nil {
+	if err := h.lock(ctx, tx, lockWait, assertCurrent); err != nil {
 		return err
 	}
 	stores := slices.Clone(h.Anchors)

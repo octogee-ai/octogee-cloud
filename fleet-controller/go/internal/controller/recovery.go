@@ -73,25 +73,68 @@ func (r *sourceRepair) verifyRegistry(ctx context.Context, registry adminapi.Rel
 	return nil
 }
 
+// claimed returns the operation and its gateway while this worker still holds
+// the claim that it started with.
+func (r *sourceRepair) claimed(ctx context.Context, tx *platformstate.Store) (*platformstate.OperationRecord, *platformstate.GatewayRoot, error) {
+	cur, e := tx.Journal.GetOperation(ctx, r.op.ID)
+	if e != nil {
+		return nil, nil, e
+	}
+	if cur == nil || cur.Status != "running" || cur.Kind != "restart-gateway" || cur.StartedAt == nil || *cur.StartedAt != *r.op.StartedAt || cur.CompletedAt != nil || cur.CancellationRequestedAt != nil || cur.Revision != r.op.Revision || !sourcerecovery.Same(cur.Input, r.op.Input) {
+		return nil, nil, sourcerecovery.ErrConflict
+	}
+	root, e := tx.Gateways.GetRoot(ctx, r.gw)
+	if e != nil {
+		return nil, nil, e
+	}
+	if root == nil || root.RetirementClaim != nil || root.GatewayClass != "shared" || root.DesiredStatus != "running" && root.DesiredStatus != "draining" {
+		return nil, nil, sourcerecovery.ErrConflict
+	}
+	return cur, root, nil
+}
+
+func (r *sourceRepair) fail(ctx context.Context, tx *platformstate.Store, reason string) error {
+	now := r.d.now().UnixMilli()
+	return tx.Journal.PatchOperation(ctx, r.op.ID, recoveryMap{"status": "failed", "completedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear, "error": reason}, opFence(r.op))
+}
+
+// endOutdated fails a recovery that changed nothing and whose captured
+// authority can no longer match. Every retry would refuse it, and it would
+// hold the gateway for ever. Any workload patch needs a dispatched fence, and
+// the fence clears only with a receipt or with the end of the operation.
+func (r *sourceRepair) endOutdated(ctx context.Context, w recoveryWorkload) (bool, error) {
+	if w.dep.Spec["paused"] == true {
+		return false, nil
+	}
+	ended := false
+	e := r.d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "shared-source.outdated"}, func(tx *platformstate.Store) error {
+		ended = false
+		cur, root, e := r.claimed(ctx, tx)
+		if e != nil {
+			return e
+		}
+		if cur.SourceRuntimeRecovery != nil || root.RuntimeRestartFence != nil {
+			return nil
+		}
+		reason, e := sourcerecovery.Outdated(ctx, tx, root, r.input)
+		if e != nil || reason == "" {
+			return e
+		}
+		ended = true
+		return r.fail(ctx, tx, reason)
+	})
+	return ended && e == nil, e
+}
+
 func (r *sourceRepair) check(ctx context.Context) error { return r.transaction(ctx, nil) }
 
 type repairAction func(tx *platformstate.Store, root *platformstate.GatewayRoot) error
 
 func (r *sourceRepair) transaction(ctx context.Context, action repairAction) error {
 	return r.d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "shared-source.recovery", ReadOnly: action == nil}, func(tx *platformstate.Store) error {
-		cur, e := tx.Journal.GetOperation(ctx, r.op.ID)
+		cur, root, e := r.claimed(ctx, tx)
 		if e != nil {
 			return e
-		}
-		if cur == nil || cur.Status != "running" || cur.Kind != "restart-gateway" || cur.StartedAt == nil || *cur.StartedAt != *r.op.StartedAt || cur.CompletedAt != nil || cur.CancellationRequestedAt != nil || cur.Revision != r.op.Revision || !sourcerecovery.Same(cur.Input, r.op.Input) {
-			return sourcerecovery.ErrConflict
-		}
-		root, e := tx.Gateways.GetRoot(ctx, r.gw)
-		if e != nil {
-			return e
-		}
-		if root == nil || root.RetirementClaim != nil || root.GatewayClass != "shared" || root.DesiredStatus != "running" && root.DesiredStatus != "draining" {
-			return sourcerecovery.ErrConflict
 		}
 		if receipt := cur.SourceRuntimeRecovery; receipt != nil {
 			if root.RuntimeRestartFence != nil || receipt["gatewayId"] != r.gw || receipt["sourceSha"] != r.input["sourceSha"] || number(nestedMap(receipt, "release")["release"]) != int64(root.DesiredRelease) || !sourcerecovery.Same(receipt["images"], r.images) || receipt["completedAt"] == nil {
@@ -153,6 +196,8 @@ func (r *sourceRepair) transaction(ctx context.Context, action repairAction) err
 	})
 }
 
+var errUnregisteredAgent = errors.New("source recovery found an unregistered agent directory before restart; reconcile the roster before retrying")
+
 func (r *sourceRepair) advance(ctx context.Context) error {
 	if receipt := r.op.SourceRuntimeRecovery; receipt != nil {
 		return r.resume(ctx, receipt)
@@ -162,6 +207,9 @@ func (r *sourceRepair) advance(ctx context.Context) error {
 		return e
 	}
 	if released, e := r.releaseUntouchedReplacedPod(ctx, w); released || e != nil {
+		return e
+	}
+	if ended, e := r.endOutdated(ctx, w); ended || e != nil {
 		return e
 	}
 	r.pod = w.pod.Metadata
@@ -179,8 +227,9 @@ func (r *sourceRepair) advance(ctx context.Context) error {
 		if e != nil {
 			return e
 		}
-		if _, e = r.probe(ctx, false); e != nil {
-			return e
+		_, discoveryErr := r.probe(ctx, false)
+		if discoveryErr != nil && !errors.Is(discoveryErr, errUnregisteredAgent) {
+			return discoveryErr
 		}
 		current, e := r.workload(ctx)
 		if e != nil {
@@ -193,6 +242,11 @@ func (r *sourceRepair) advance(ctx context.Context) error {
 		return r.transaction(ctx, func(tx *platformstate.Store, root *platformstate.GatewayRoot) error {
 			if root.RuntimeRestartFence != nil {
 				return sourcerecovery.ErrConflict
+			}
+			// Ownership, operation revision and workload were rechecked after
+			// discovery. Never release a restart fence or touch a foreign store.
+			if discoveryErr != nil {
+				return r.fail(ctx, tx, discoveryErr.Error())
 			}
 			f := recoveryMap{"gatewayId": r.gw, "kind": "source-recovery", "phase": "dispatched", "startedAt": r.d.now().UnixMilli(), "attemptId": r.op.ID, "auditId": r.op.ID, "doctor": recoveryMap{"requestId": r.op.ID}, "target": target}
 			return tx.Gateways.CompareAndSetRuntimeRestartFence(ctx, r.gw, nil, f)
@@ -531,8 +585,7 @@ func (r *sourceRepair) releaseUntouchedReplacedPod(ctx context.Context, w recove
 		if e := tx.Gateways.CompareAndSetRuntimeRestartFence(ctx, r.gw, f, nil); e != nil {
 			return e
 		}
-		now := r.d.now().UnixMilli()
-		return tx.Journal.PatchOperation(ctx, r.op.ID, recoveryMap{"status": "failed", "completedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear, "error": errSourcePodReplaced}, opFence(r.op))
+		return r.fail(ctx, tx, errSourcePodReplaced)
 	})
 	return true, e
 }

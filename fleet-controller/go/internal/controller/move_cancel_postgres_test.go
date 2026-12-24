@@ -90,12 +90,12 @@ func (a *isolatedActivation) hook(fn func(*http.Request)) {
 	})}
 }
 
-func (a *isolatedActivation) parkWithoutResume(t *testing.T, d *deploymentReconciler, target surge.SurgePod) error {
+func (a *isolatedActivation) parkWithoutResume(t *testing.T, d *deploymentReconciler, sm migration.SharedMove) error {
 	t.Helper()
 	metrics := adminapi.NewMetricsRegistry()
 	var last error
 	for deadline := a.clock.Add(6 * time.Hour); a.clock.Before(deadline); a.clock = a.clock.Add(time.Minute) {
-		if err := a.tick(d, a.move("fleet", target)); err != nil {
+		if err := a.tick(d, sm); err != nil {
 			last = err
 		}
 		a.check(d.observeStalls(t.Context(), metrics))
@@ -129,8 +129,12 @@ func (a *isolatedActivation) assertRolledBack(t *testing.T, message string) {
 }
 
 func newSharedToShared(t *testing.T, db *platformstate.Store, n int) *isolatedActivation {
+	return newMoveBetween(t, db, n, "shared-a", "shared-b")
+}
+
+func newMoveBetween(t *testing.T, db *platformstate.Store, n int, from, to string) *isolatedActivation {
 	ctx := t.Context()
-	a := &isolatedActivation{t: t, db: db, slug: fmt.Sprintf("cancel-%d", n), from: "shared-a", to: "shared-b", epoch: n, sends: map[string]int{}, pods: map[string]string{"10.0.0.1": "src", "10.0.0.2": "dst"}, clock: time.Now()}
+	a := &isolatedActivation{t: t, db: db, slug: fmt.Sprintf("cancel-%d", n), from: from, to: to, epoch: n, sends: map[string]int{}, pods: map[string]string{"10.0.0.1": "src", "10.0.0.2": "dst"}, clock: time.Now()}
 	a.uid = "user-" + a.slug
 	agent := "octogee-" + a.slug + "-coach"
 	a.check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: a.uid, CreatedAt: 1}))
@@ -146,6 +150,7 @@ func newSharedToShared(t *testing.T, db *platformstate.Store, n int) *isolatedAc
 }
 
 func TestPostgresCancelUncommittedMove(t *testing.T) {
+	t.Parallel()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
@@ -192,7 +197,7 @@ func TestPostgresCancelUncommittedMove(t *testing.T) {
 		if err := a.tick(d, a.move("fleet", target)); !errors.Is(err, errStopMove) {
 			t.Fatal("the move did not reach the source drain", err)
 		}
-		last := a.parkWithoutResume(t, d, replacement)
+		last := a.parkWithoutResume(t, d, a.move("fleet", replacement))
 		if op := a.load(); op.Status != "running" || last == nil || last.Error() != "migration checkpoint mismatch" {
 			t.Fatal("expected the stuck activation", op.Status, last)
 		}
@@ -465,6 +470,7 @@ func TestPostgresCancelUncommittedMove(t *testing.T) {
 }
 
 func TestPostgresCancelUncommittedFinalHeldRetainedVMAndPark(t *testing.T) {
+	t.Parallel()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")

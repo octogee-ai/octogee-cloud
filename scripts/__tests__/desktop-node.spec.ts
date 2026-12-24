@@ -196,10 +196,10 @@ it("leaves an empty runtime directory in place so a mount there cannot stop star
   expect(result.savedRuntimeEntries).toEqual([]);
 });
 
-it.skipIf(process.getuid?.() === 0)("reports a saved runtime it cannot remove and still starts the node", () => {
+it.skipIf(process.getuid?.() === 0)("fails startup when a saved runtime cannot be removed", () => {
   const result = launch({ savedRuntime: "undeletable" });
-  expect(result.status).toBe(0);
+  expect(result.status).toBe(1);
   expect(result.savedRuntimeEntries).toContain("current");
-  expect(result.stderr).toContain("desktop-node: could not remove the saved OpenClaw runtime");
-  expect(result.stdout).toContain("node run --host 127.0.0.1");
+  expect(result.stderr).toContain("desktop-node: failed to remove the saved OpenClaw runtime");
+  expect(result.stdout).not.toContain("node run");
 });

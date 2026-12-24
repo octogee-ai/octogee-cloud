@@ -77,6 +77,8 @@ func parseAnswer(text string) map[string]any {
 	return map[string]any{"error": snippet}
 }
 
+var defaultHTTPClient = &http.Client{Timeout: requestTimeout}
+
 func RunDeskCLI(ctx context.Context, name string, args []string, opts Options) int {
 	lookup := opts.LookupEnv
 	if lookup == nil {
@@ -96,7 +98,7 @@ func RunDeskCLI(ctx context.Context, name string, args []string, opts Options) i
 	}
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{}
+		httpClient = defaultHTTPClient
 	}
 
 	var cmd DeskCommand

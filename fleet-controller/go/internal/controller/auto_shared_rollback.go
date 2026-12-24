@@ -119,7 +119,7 @@ func (r *rebuildRun) resumeAutomaticSource(ctx context.Context) error {
 		return err
 	}
 	if ack["resumed"] != true {
-		return errRebuildAck
+		return rebuildAck("source resume")
 	}
 	if err = r.mountedOriginal(ctx); err != nil {
 		return err

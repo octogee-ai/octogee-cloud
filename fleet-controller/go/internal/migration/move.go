@@ -425,7 +425,10 @@ func (m *moveSession) transfer(ctx context.Context, mode string) error {
 		return err
 	}
 	if completedTask(task, in) {
-		return nil
+		if mode != "final" || !verifiesImport(in) {
+			return nil
+		}
+		return w.Client.VerifyTarget(ctx, surge.SurgeUserTransferReq{GatewayID: in.To, Slug: in.Slug, MigrationID: in.MigrationID, SourcePod: m.SharedMove.Source, TargetPod: m.SharedMove.Target})
 	}
 	if m.first != nil && (mode == "pre" || mode == "final") {
 		if err := m.first.verify(ctx, m.VM, in, m.SharedMove.Target); err != nil {
@@ -537,6 +540,12 @@ func (m *moveSession) do(ctx context.Context) error {
 		}
 		if err = client.RemoveJobs(ctx, src, ids); err == nil {
 			err = m.Preflight(ctx, in, m.check)
+			// Another move between these gateways is still working. Keep this
+			// step running: the controller repeats it and counts the failure.
+			var busy *storeLockWaitError
+			if errors.As(err, &busy) {
+				return err
+			}
 		}
 		next = flushStep
 	case flushStep:
