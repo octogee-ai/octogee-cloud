@@ -11,7 +11,9 @@ metadata:
   labels:
     app: octogee-api
 spec:
+  {{- if not ((.Values.autoscaling).enabled | default false) }}
   replicas: {{ .Values.replicas }}
+  {{- end }}
   minReadySeconds: 5
   strategy:
     type: RollingUpdate
@@ -30,7 +32,14 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: octogee-api
+      terminationGracePeriodSeconds: 45
       serviceAccountName: {{ .Values.serviceAccountName }}
       automountServiceAccountToken: false
       securityContext:

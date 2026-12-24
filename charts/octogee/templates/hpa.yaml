@@ -1,0 +1,73 @@
+{{- if and .Values.llmBroker.enabled ((.Values.llmBroker.autoscaling).enabled | default false) }}
+{{- $hpa := .Values.llmBroker.autoscaling }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: llm-broker
+  labels:
+    app: llm-broker
+    {{- include "octogee.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: llm-broker
+  minReplicas: {{ $hpa.minReplicas | default 2 }}
+  maxReplicas: {{ $hpa.maxReplicas | default 10 }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $hpa.targetCPUUtilizationPercentage | default 70 }}
+    {{- with $hpa.targetMemoryUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ . }}
+    {{- end }}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: {{ $hpa.scaleDownStabilizationWindowSeconds | default 300 }}
+{{- end }}
+{{- $computer := (.Values.global).computer | default dict }}
+{{- $vmBridgeHpa := (.Values.vmBridge).autoscaling | default dict }}
+{{- if and $computer.enabled ($vmBridgeHpa.enabled | default false) }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: octogee-vm-bridge
+  labels:
+    app: octogee-vm-bridge
+    {{- include "octogee.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: octogee-vm-bridge
+  minReplicas: {{ $vmBridgeHpa.minReplicas | default 2 }}
+  maxReplicas: {{ $vmBridgeHpa.maxReplicas | default 6 }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $vmBridgeHpa.targetCPUUtilizationPercentage | default 70 }}
+    {{- with $vmBridgeHpa.targetMemoryUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ . }}
+    {{- end }}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: {{ $vmBridgeHpa.scaleDownStabilizationWindowSeconds | default 300 }}
+{{- end }}
