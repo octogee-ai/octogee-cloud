@@ -134,6 +134,22 @@ data "google_compute_disk" "absent" {
   }
 }
 
+data "google_compute_disk" "absent_unselected" {
+  for_each = local.is_active && local.w.retired_removed ? merge(
+    local.w.boot_generation != null ? { base = "openshell-test-${local.id}-boot" } : {},
+    { for g, _ in local.extra_boots : g => "os-generation-${local.id}-${g}" if local.w.boot_generation != g }
+  ) : {}
+  project = var.project_id
+  name    = each.value
+  zone    = local.w.zone
+  lifecycle {
+    postcondition {
+      condition     = length(self.users) == 0 && tostring(self.disk_id) == tostring(each.key == "base" ? google_compute_disk.boot[0].disk_id : google_compute_disk.additional[each.key].disk_id)
+      error_message = "Verify every managed boot disk is detached before recording a removed VM."
+    }
+  }
+}
+
 data "google_service_account" "retired" {
   count      = length(data.google_compute_disk.absent)
   project    = var.project_id
@@ -147,7 +163,7 @@ data "google_service_account" "retired" {
 }
 
 resource "terraform_data" "removed" {
-  depends_on = [data.google_compute_disk.absent, data.google_service_account.retired]
+  depends_on = [data.google_compute_disk.absent, data.google_compute_disk.absent_unselected, data.google_service_account.retired]
   count      = local.is_active && local.w.retired_removed ? 1 : 0
   input      = local.id
   lifecycle { prevent_destroy = true }

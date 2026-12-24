@@ -16,7 +16,7 @@ RUN set -eu; \
     echo "${sha}  /tmp/openshell.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/openshell.tar.gz -C /tmp/openshell-cli; \
     install -m 0755 "$(find /tmp/openshell-cli -type f -name openshell -print -quit)" /out/openshell; \
-    /out/openshell --version | grep -F '0.1.12'
+    /out/openshell --version | grep -Eq '(^|[[:space:]])0\.1\.12([[:space:]]|$)'
 
 WORKDIR /src
 COPY core/go/openshelltrust/*.go ./openshelltrust/

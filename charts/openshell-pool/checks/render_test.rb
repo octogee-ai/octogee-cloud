@@ -99,6 +99,9 @@ class PoolChart < Minitest::Test
       keys.reduce(config) { |obj,key| obj.fetch(key) }[field] = value
       render(config, reject: true)
     end
+    ['1west', 'a' * 21].each do |invalid_worker_id|
+      render({'enabled' => false, 'clients' => [{'role' => 'worker', 'workerId' => invalid_worker_id, 'sha256' => 'd' * 64}]}, reject: true)
+    end
   end
 
   def test_controller_uses_only_scoped_secrets_and_unix_socket
