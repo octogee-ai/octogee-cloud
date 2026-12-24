@@ -73,6 +73,7 @@ type deploymentReconciler struct {
 	operationsMu              sync.Mutex
 	inFlightOps               map[string]struct{}
 	routinesDir               string
+	rehearsalLockWait         time.Duration
 	failedClosingSamples      []adminapi.StalledOperationSample
 	heldDrainSamples          []adminapi.StalledOperationSample
 	wakeOperations            func()
