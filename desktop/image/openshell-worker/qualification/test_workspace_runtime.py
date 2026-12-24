@@ -237,15 +237,69 @@ signal.raise_signal(signal.SIGKILL)
             runtime.prepare_store(database, False)
 
     def test_reservation_repairs_restrictive_umask_before_validation(self):
-        database = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gateway.db"
-        with ExitStack() as lifetime, ExitStack() as rollback:
-            previous = os.umask(0o477)
-            try:
-                runtime.prepare_store(database, True, partial(rollback.callback, runtime.rollback_store), lifetime)
-                self.assertEqual(database.stat().st_mode & 0o777, 0o600)
-            finally:
-                os.umask(previous)
-        self.assertFalse(database.exists())
+        for mask in (0o177, 0o477, 0o777):
+            with self.subTest(mask=oct(mask)):
+                root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                database = root / "gateway.db"
+                previous = os.umask(mask)
+                try:
+                    with mock.patch.object(os, "umask", side_effect=AssertionError("umask mutated")):
+                        with ExitStack() as lifetime, ExitStack() as rollback:
+                            runtime.prepare_store(
+                                database, True, partial(rollback.callback, runtime.rollback_store), lifetime
+                            )
+                            self.assertEqual(database.stat().st_mode & 0o777, 0o600)
+                finally:
+                    observed = os.umask(previous)
+                self.assertEqual(observed, mask)
+                self.assertEqual(list(root.iterdir()), [])
+
+    def test_gateway_provisioning_and_rollback_under_restrictive_umask(self):
+        for mask in (0o177, 0o477, 0o777):
+            with self.subTest(mask=oct(mask)):
+                root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                database = root / "gateway.db"
+
+                def launch(*args, **kwargs):
+                    with closing(sqlite3.connect(database)) as db:
+                        db.executescript(SCHEMA)
+                    return mock.Mock()
+
+                previous = os.umask(mask)
+                try:
+                    with (
+                        mock.patch.object(os, "umask", side_effect=AssertionError("umask mutated")),
+                        mock.patch.object(runtime, "generate_certs"),
+                        mock.patch.object(runtime, "local_credentials"),
+                        mock.patch.object(runtime, "start_driver"),
+                        mock.patch.object(runtime, "stop_gateway"),
+                        mock.patch.object(runtime.grpc, "secure_channel") as channel,
+                        mock.patch.object(runtime, "wait_ready"),
+                    ):
+                        channel.return_value.unary_unary.return_value.future.return_value.result.return_value = (
+                            api.GetCurrentUserResponse(
+                                subject="openshell-pool-alpha", roles=["operator"], identity_provider="mtls"
+                            )
+                        )
+                        with (
+                            mock.patch.object(runtime.subprocess, "Popen", side_effect=OSError("spawn")),
+                            self.assertRaisesRegex(OSError, "spawn"),
+                            runtime.gateway("gateway", root, root, "alpha", provision=True),
+                        ):
+                            self.fail("failed gateway should not yield")
+                        self.assertEqual(list(root.iterdir()), [])
+
+                        with (
+                            mock.patch.object(runtime.subprocess, "Popen", side_effect=launch),
+                            runtime.gateway("gateway", root, root, "alpha", provision=True) as (_, _, identity),
+                        ):
+                            self.assertEqual(database.stat().st_mode & 0o777, 0o600)
+                            self.assertEqual(list(root.iterdir()), [database])
+                            self.assertEqual(identity, (database.stat().st_dev, database.stat().st_ino))
+                finally:
+                    observed = os.umask(previous)
+                self.assertEqual(observed, mask)
+                self.assertEqual(list(root.iterdir()), [database])
 
     def test_failed_reservation_mode_change_rolls_back(self):
         database = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gateway.db"

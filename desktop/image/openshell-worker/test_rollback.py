@@ -33,6 +33,45 @@ class Rollback(unittest.TestCase):
         self.assertEqual(observed, 0o777)
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_unmasked_workspace_repairs_restrictive_umask_without_mutating_umask(self):
+        for mask in (0o177, 0o477, 0o777):
+            with self.subTest(mask=oct(mask)):
+                target = self.root / f"candidate-{mask:o}"
+                target.write_text("created")
+                expected = target.stat()
+                previous = os.umask(mask)
+                try:
+                    with mock.patch.object(os, "umask", side_effect=AssertionError("umask mutated")):
+                        with rollback.workspace(self.base, adjust_mask=False) as (private, _):
+                            self.assertEqual(stat.S_IMODE(os.fstat(private).st_mode), 0o700)
+                            self.assertTrue(
+                                rollback.discard(self.base, target.name, expected, os.unlink, private)
+                            )
+                finally:
+                    observed = os.umask(previous)
+                self.assertEqual(observed, mask)
+                self.assertFalse(target.exists())
+                self.assertFalse(list(self.root.glob(".rollback-*")))
+
+    def test_unmasked_workspace_rejects_group_or_world_accessible_substitution(self):
+        mkdir = os.mkdir
+        for bad_mode in (0o755, 0o055):
+            with self.subTest(bad_mode=oct(bad_mode)):
+                def substitute(name, mode, *, dir_fd):
+                    mkdir(name, 0o700, dir_fd=dir_fd)
+                    os.chmod(name, bad_mode, dir_fd=dir_fd)
+
+                with (
+                    mock.patch.object(os, "mkdir", side_effect=substitute),
+                    self.assertRaises(PermissionError),
+                ):
+                    with rollback.workspace(self.base, adjust_mask=False):
+                        self.fail("non-private workspace should be rejected")
+                retained = list(self.root.glob(".rollback-*"))
+                self.assertEqual(len(retained), 1)
+                self.assertEqual(stat.S_IMODE(retained[0].stat().st_mode), bad_mode)
+                retained[0].rmdir()
+
     def test_failed_workspace_restores_umask(self):
         previous = os.umask(0o717)
         try:

@@ -3,6 +3,7 @@
 import ctypes
 from contextlib import contextmanager
 import os
+import stat
 import sys
 
 
@@ -28,11 +29,41 @@ class RestoreConflict(RestoreError, FileExistsError):
     """The public name was reused. The retained entry needs recovery."""
 
 
+def _private_dir(info):
+    return info.st_uid == os.geteuid() and stat.S_ISDIR(info.st_mode) and not info.st_mode & 0o077
+
+
+def _open_workspace(base, scratch, *, repair_owner):
+    try:
+        return os.open(scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base), None
+    except PermissionError:
+        if not repair_owner:
+            raise
+        if hasattr(os, "O_PATH"):
+            pinned = os.open(scratch, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base)
+            try:
+                expected = os.fstat(pinned)
+                if not _private_dir(expected):
+                    raise PermissionError("rollback directory is not private")
+                os.chmod(f"/proc/self/fd/{pinned}", 0o700)
+                return os.open(scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base), expected
+            finally:
+                os.close(pinned)
+        elif os.chmod in os.supports_follow_symlinks and os.chmod in os.supports_dir_fd:
+            expected = os.stat(scratch, dir_fd=base, follow_symlinks=False)
+            if not _private_dir(expected):
+                raise PermissionError("rollback directory is not private")
+            os.chmod(scratch, 0o700, dir_fd=base, follow_symlinks=False)
+            return os.open(scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base), expected
+        else:
+            raise
+
+
 @contextmanager
 def workspace(base, *, adjust_mask=True):
     scratch = ".rollback-" + os.urandom(16).hex()
     # Single-threaded bootstrap tools can set the mask at creation.
-    # Threaded qualification already runs under a private mask.
+    # Threaded callers avoid mutating process umask and repair owner bits.
     previous = os.umask(0o077) if adjust_mask else None
     try:
         os.mkdir(scratch, 0o700, dir_fd=base)
@@ -51,14 +82,30 @@ def workspace(base, *, adjust_mask=True):
         cleanup = False
 
     try:
-        private = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base)
+        private, expected = _open_workspace(base, scratch, repair_owner=not adjust_mask)
     except BaseException:
-        os.rmdir(scratch, dir_fd=base)
+        try:
+            current = os.stat(scratch, dir_fd=base, follow_symlinks=False)
+            if _private_dir(current):
+                os.rmdir(scratch, dir_fd=base)
+        except OSError:
+            pass
         raise
     try:
         info = os.fstat(private)
-        if info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o700:
+        if expected is not None and not os.path.samestat(expected, info):
+            cleanup = False
+            raise PermissionError("rollback directory changed")
+        if not _private_dir(info):
+            cleanup = False
             raise PermissionError("rollback directory is not private")
+        if info.st_mode & 0o777 != 0o700:
+            if adjust_mask:
+                raise PermissionError("rollback directory is not private")
+            os.fchmod(private, 0o700)
+            info = os.fstat(private)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o700:
+                raise PermissionError("rollback directory is not private")
         yield private, finish
     except RestoreError as conflict:
         # Retain the claimed entry and report its path relative to base.
