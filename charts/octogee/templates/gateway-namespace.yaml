@@ -14,6 +14,15 @@
 {{- if ne $gatewayNamespace $expectedGatewayNamespace -}}
 {{- fail (printf "gatewayFleet.isolatedNamespace.name (%q) must match %q to stay aligned with release manifest namespace boundaries" $gatewayNamespace $expectedGatewayNamespace) -}}
 {{- end -}}
+{{- $glmValues := index .Values "glm-controller" | default dict -}}
+{{- $globalIsoCheck := (((.Values.global | default dict).gatewayFleet | default dict).isolatedNamespace | default dict) -}}
+{{- $effectiveGlmGatewayNs := $glmValues.gatewayNamespace | default ((.Values.global | default dict).gatewayNamespace | default "") -}}
+{{- if and (not $effectiveGlmGatewayNs) $globalIsoCheck.enabled -}}
+{{- $effectiveGlmGatewayNs = $globalIsoCheck.name | default $expectedGatewayNamespace -}}
+{{- end -}}
+{{- if ne $effectiveGlmGatewayNs $gatewayNamespace -}}
+{{- fail (printf "gatewayFleet.isolatedNamespace.enabled requires glm-controller.gatewayNamespace, global.gatewayNamespace, or global.gatewayFleet.isolatedNamespace.enabled to resolve to %q (got %q) so glm-controller receives GATEWAY_NAMESPACE" $gatewayNamespace $effectiveGlmGatewayNs) -}}
+{{- end -}}
 {{- $apiServerCidrs := required "projectRunner.apiServerEgressCidrs is required" .Values.projectRunner.apiServerEgressCidrs -}}
 {{- range $cidr := $apiServerCidrs }}
 {{- if not (hasSuffix "/32" $cidr) }}{{ fail (printf "projectRunner.apiServerEgressCidrs must contain /32 endpoint CIDRs only (got %q)" $cidr) }}{{ end -}}

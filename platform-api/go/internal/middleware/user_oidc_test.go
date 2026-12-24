@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -265,6 +266,24 @@ func TestHTTPRevocationCheckerGenericJSON(t *testing.T) {
 		t.Fatalf("unexpected string-validSince status=%+v err=%v", st, err)
 	}
 
+	// Empty JSON object {} must fail closed (missing required disabled field)
+	responseBody.Store(`{}`)
+	if _, err := checker.Check(t.Context(), "raw.jwt.token", "uid-42"); !errors.Is(err, ErrIdentityService) {
+		t.Fatalf("expected ErrIdentityService on empty JSON {}, got %v", err)
+	}
+
+	// Unknown fields (e.g. legacy Identity Toolkit {users:[...]}) must fail closed
+	responseBody.Store(`{"users":[{"localId":"uid-42","disabled":false}]}`)
+	if _, err := checker.Check(t.Context(), "raw.jwt.token", "uid-42"); !errors.Is(err, ErrIdentityService) {
+		t.Fatalf("expected ErrIdentityService on unknown fields, got %v", err)
+	}
+
+	// Trailing garbage after first JSON object must fail closed
+	responseBody.Store(`{"disabled":false}{"extra":1}`)
+	if _, err := checker.Check(t.Context(), "raw.jwt.token", "uid-42"); !errors.Is(err, ErrIdentityService) {
+		t.Fatalf("expected ErrIdentityService on trailing JSON, got %v", err)
+	}
+
 	// Mismatched subject fails closed with ErrIdentityService
 	responseBody.Store(`{"subject":"other-user","disabled":false}`)
 	if _, err := checker.Check(t.Context(), "raw.jwt.token", "uid-42"); !errors.Is(err, ErrIdentityService) {
@@ -365,6 +384,113 @@ func TestGoogleIdentityToolkitRevocationCheckerAndBoundedCache(t *testing.T) {
 	}
 }
 
+func TestCachedRevocationCheckerPreventsStaleOverwriteAndCoalesces(t *testing.T) {
+	// 1. Concurrent cache misses coalesce into a single upstream lookup.
+	t.Run("coalesces concurrent cache misses", func(t *testing.T) {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		started := make(chan struct{})
+		cached := NewCachedRevocationChecker(
+			RevocationCheckerFunc(func(_ context.Context, _, _ string) (RevocationStatus, error) {
+				if calls.Add(1) == 1 {
+					close(started)
+				}
+				<-release
+				return RevocationStatus{ValidSince: 1_700_000_050}, nil
+			}),
+			CachedRevocationOptions{TTL: 15 * time.Second, MaxEntries: 8},
+		)
+
+		var wg sync.WaitGroup
+		results := make([]RevocationStatus, 4)
+		errs := make([]error, 4)
+		for i := range 4 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				results[idx], errs[idx] = cached.Check(t.Context(), "tok", "uid-coalesce")
+			}(i)
+		}
+		<-started
+		time.Sleep(10 * time.Millisecond)
+		close(release)
+		wg.Wait()
+
+		if calls.Load() != 1 {
+			t.Fatalf("expected 1 coalesced upstream call, got %d", calls.Load())
+		}
+		for i := range 4 {
+			if errs[i] != nil || results[i].ValidSince != 1_700_000_050 {
+				t.Fatalf("caller %d got status=%+v err=%v", i, results[i], errs[i])
+			}
+		}
+	})
+
+	// 2. Slower pre-revocation lookup finishing after a newer post-revocation lookup
+	// must NOT overwrite the newer cached revocation state.
+	t.Run("stale slow lookup never overwrites newer revocation", func(t *testing.T) {
+		var clockMu sync.Mutex
+		now := time.Unix(1_700_000_100, 0)
+		getNow := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			now = now.Add(d)
+			clockMu.Unlock()
+		}
+
+		var calls atomic.Int32
+		slowStarted := make(chan struct{})
+		releaseSlow := make(chan struct{})
+
+		cached := NewCachedRevocationChecker(
+			RevocationCheckerFunc(func(_ context.Context, _, _ string) (RevocationStatus, error) {
+				n := calls.Add(1)
+				if n == 1 {
+					close(slowStarted)
+					<-releaseSlow
+					return RevocationStatus{Disabled: false}, nil
+				}
+				return RevocationStatus{Disabled: true, ValidSince: 1_700_000_120}, nil
+			}),
+			CachedRevocationOptions{TTL: 15 * time.Second, MaxEntries: 8, Now: getNow},
+		)
+
+		slowDone := make(chan RevocationStatus, 1)
+		go func() {
+			st, err := cached.Check(t.Context(), "tok-1", "uid-race")
+			if err != nil {
+				t.Errorf("slow check error: %v", err)
+			}
+			slowDone <- st
+		}()
+		<-slowStarted
+
+		// Advance clock past TTL so a newer lookup starts concurrently and completes first.
+		advance(20 * time.Second)
+		fastStatus, err := cached.Check(t.Context(), "tok-2", "uid-race")
+		if err != nil || !fastStatus.Disabled {
+			t.Fatalf("expected fast post-revocation check to return disabled=true, got %+v err=%v", fastStatus, err)
+		}
+
+		// Now release the stale slow pre-revocation lookup.
+		close(releaseSlow)
+		slowStatus := <-slowDone
+		if !slowStatus.Disabled {
+			t.Fatalf("expected stale slow lookup to observe newer cached disabled=true, got %+v", slowStatus)
+		}
+
+		// Subsequent cache hit must STILL return disabled=true.
+		subsequent, err := cached.Check(t.Context(), "tok-3", "uid-race")
+		if err != nil || !subsequent.Disabled || subsequent.ValidSince != 1_700_000_120 {
+			t.Fatalf("expected cached revocation to remain intact, got %+v err=%v", subsequent, err)
+		}
+	})
+}
+
 func TestUserVerifierFromEnvRevocationConfiguration(t *testing.T) {
 	t.Setenv("USER_IDENTITY_VERIFY_URL", "")
 	t.Setenv("USER_OIDC_ISSUER", "https://issuer.example.test")
@@ -372,6 +498,19 @@ func TestUserVerifierFromEnvRevocationConfiguration(t *testing.T) {
 	t.Setenv("USER_OIDC_JWKS_URI", "https://jwks.example.test/keys")
 	t.Setenv("USER_OIDC_CHECK_REVOKED", "")
 	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "")
+
+	// Explicit URL without provider must fail closed at startup to prevent protocol mismatch on upgrade.
+	t.Setenv("USER_OIDC_REVOCATION_URL", "https://identity.example.test/v1/revocation")
+	if _, err := UserVerifierFromEnv(nil); err == nil {
+		t.Fatal("expected USER_OIDC_REVOCATION_URL without USER_OIDC_REVOCATION_PROVIDER to be rejected")
+	}
+
+	// Provider=http without URL must fail closed.
+	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "http")
+	t.Setenv("USER_OIDC_REVOCATION_URL", "")
+	if _, err := UserVerifierFromEnv(nil); err == nil {
+		t.Fatal("expected USER_OIDC_REVOCATION_PROVIDER=http without USER_OIDC_REVOCATION_URL to be rejected")
+	}
 
 	for _, bad := range []string{
 		"http://insecure.example.test/revocation",
@@ -387,7 +526,7 @@ func TestUserVerifierFromEnvRevocationConfiguration(t *testing.T) {
 
 	t.Setenv("USER_OIDC_REVOCATION_URL", "https://identity.example.test/v1/revocation")
 	if _, err := UserVerifierFromEnv(nil); err != nil {
-		t.Fatalf("expected valid https USER_OIDC_REVOCATION_URL to pass, got %v", err)
+		t.Fatalf("expected valid https USER_OIDC_REVOCATION_URL with provider=http to pass, got %v", err)
 	}
 
 	// Opt-in Google Identity Toolkit provider works with default or explicit URL.
@@ -403,17 +542,32 @@ func TestUserVerifierFromEnvRevocationConfiguration(t *testing.T) {
 		t.Fatal("expected unknown USER_OIDC_REVOCATION_PROVIDER to fail")
 	}
 
-	// No automatic Firebase revocation magic when issuer is securetoken.google.com without explicit provider/URL.
+	// Google Secure Token issuer without explicit revocation provider or opt-out must fail closed at startup
+	// (preventing silent revocation drop on upgrade, and ignoring FIREBASE_AUTH_EMULATOR_HOST).
 	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "")
 	t.Setenv("USER_OIDC_REVOCATION_URL", "")
 	t.Setenv("USER_OIDC_ISSUER", "https://securetoken.google.com/example-project")
 	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "127.0.0.1:9099")
+	if _, err := UserVerifierFromEnv(nil); err == nil {
+		t.Fatal("expected securetoken issuer without explicit USER_OIDC_REVOCATION_PROVIDER or USER_OIDC_CHECK_REVOKED=false to fail closed")
+	}
+
+	// Explicit USER_OIDC_CHECK_REVOKED=false allows opt-out cleanly with nil revocation checker.
+	t.Setenv("USER_OIDC_CHECK_REVOKED", "false")
 	v, err := newUserVerifierFromEnv(nil)
 	if err != nil {
-		t.Fatalf("expected securetoken issuer without explicit revocation config to construct cleanly, got %v", err)
+		t.Fatalf("expected securetoken issuer with USER_OIDC_CHECK_REVOKED=false to pass, got %v", err)
 	}
 	if v.revocationChecker != nil {
-		t.Fatal("expected no implicit revocation checker without explicit USER_OIDC_REVOCATION_PROVIDER or USER_OIDC_REVOCATION_URL")
+		t.Fatal("expected nil revocation checker when USER_OIDC_CHECK_REVOKED=false")
+	}
+
+	// Explicit USER_OIDC_REVOCATION_PROVIDER=google-identity-toolkit enables revocation cleanly.
+	t.Setenv("USER_OIDC_CHECK_REVOKED", "")
+	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "google-identity-toolkit")
+	v, err = newUserVerifierFromEnv(nil)
+	if err != nil || v.revocationChecker == nil {
+		t.Fatalf("expected google-identity-toolkit revocation checker, v=%+v err=%v", v, err)
 	}
 }
 

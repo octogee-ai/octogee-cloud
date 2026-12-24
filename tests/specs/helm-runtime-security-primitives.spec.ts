@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { parse, parseAllDocuments } from "yaml";
+import { parseAllDocuments } from "yaml";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { INSTALLATION_SETS, useUmbrellaChart } from "./helpers/umbrella-chart";
@@ -99,6 +99,7 @@ describe("upstream runtime security primitives", () => {
   describe("gatewayFleet.isolatedNamespace", () => {
     const BASE_ISO_SETS: Record<string, string> = {
       "gatewayFleet.isolatedNamespace.enabled": "true",
+      "global.gatewayNamespace": "octogee-local-gateways",
       "projectRunner.apiServerEgressCidrs[0]": "172.16.0.1/32",
       "networkPolicy.serviceCidr": "10.96.0.0/12",
       "networkPolicy.enforceDefaultDeny": "true",
@@ -167,6 +168,25 @@ describe("upstream runtime security primitives", () => {
       expect(findParsed(docs, "NetworkPolicy", "octogee-api-from-gateway-namespace-ingress", "octogee-local")).toBeDefined();
       expect(findParsed(docs, "NetworkPolicy", "llm-broker-from-gateway-namespace-ingress", "octogee-local")).toBeDefined();
       expect(findParsed(docs, "NetworkPolicy", "glm-controller-to-gateway-namespace-egress", "octogee-local")).toBeDefined();
+
+      const glmDep = findParsed(docs, "Deployment", "glm-controller");
+      expect(glmDep).toBeDefined();
+      const glmEnv = Object.fromEntries(
+        glmDep!.spec.template.spec.containers[0].env.map((e: { name: string; value?: string }) => [e.name, e.value]),
+      );
+      expect(glmEnv.GATEWAY_NAMESPACE).toBe(gwNs);
+    });
+
+    it("fails render when gatewayFleet.isolatedNamespace is enabled without aligning glm-controller GATEWAY_NAMESPACE", () => {
+      const unalignedSets = Object.fromEntries(
+        Object.entries(BASE_ISO_SETS).filter(([key]) => key !== "global.gatewayNamespace"),
+      );
+      expect(() =>
+        chart.helmTemplate({
+          namespace: "octogee-local",
+          sets: unalignedSets,
+        }),
+      ).toThrow(/GATEWAY_NAMESPACE/);
     });
 
     it("supports generic extraIngressPeerApps without hardcoding closed-product names", () => {
@@ -278,6 +298,9 @@ describe("upstream runtime security primitives", () => {
             "example:us-central1:platform-db",
           ]),
         );
+        expect(sidecar.startupProbe?.httpGet?.host).toBe("127.0.0.1");
+        expect(sidecar.readinessProbe?.httpGet?.host).toBe("127.0.0.1");
+        expect(sidecar.livenessProbe?.httpGet?.host).toBe("127.0.0.1");
         expect(sidecar.securityContext).toMatchObject({
           runAsNonRoot: true,
           runAsUser: 65532,
@@ -355,6 +378,36 @@ describe("upstream runtime security primitives", () => {
       expect(dep!.spec.template.spec.topologySpreadConstraints).toBeUndefined();
       expect(dep!.spec.template.spec.affinity).toBeUndefined();
       expect(findParsed(docs, "PodDisruptionBudget", "cloud-sql-proxy")).toBeUndefined();
+    });
+
+    it("preserves explicit zero values for replicas and minAvailable", () => {
+      const zeroReplicasDocs = parseAll(
+        chart.helmTemplate({
+          sets: {
+            "cloud-sql-proxy.enabled": "true",
+            "cloud-sql-proxy.connectionName": "example:us-central1:shared-db",
+            "cloud-sql-proxy.replicas": "0",
+          },
+        }),
+      );
+      const zeroDep = findParsed(zeroReplicasDocs, "Deployment", "cloud-sql-proxy");
+      expect(zeroDep!.spec.replicas).toBe(0);
+      expect(zeroDep!.spec.template.spec.topologySpreadConstraints).toBeUndefined();
+      expect(findParsed(zeroReplicasDocs, "PodDisruptionBudget", "cloud-sql-proxy")).toBeUndefined();
+
+      const zeroPdbDocs = parseAll(
+        chart.helmTemplate({
+          sets: {
+            "cloud-sql-proxy.enabled": "true",
+            "cloud-sql-proxy.connectionName": "example:us-central1:shared-db",
+            "cloud-sql-proxy.replicas": "2",
+            "cloud-sql-proxy.minAvailable": "0",
+          },
+        }),
+      );
+      const zeroPdb = findParsed(zeroPdbDocs, "PodDisruptionBudget", "cloud-sql-proxy");
+      expect(zeroPdb).toBeDefined();
+      expect(zeroPdb!.spec.minAvailable).toBe(0);
     });
   });
 });

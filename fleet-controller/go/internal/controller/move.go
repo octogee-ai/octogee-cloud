@@ -37,7 +37,7 @@ func (d *deploymentReconciler) migrationWorker(ctx context.Context) (migration.T
 	if d.k8s == nil || w.Client == nil || w.Client.PrivateKey == "" || w.Pod.Name == "" || w.Pod.UID == "" {
 		return w, errors.New("controller identity unavailable")
 	}
-	obj, ok, err := d.k8s.GetResource(ctx, "v1", "Pod", d.gatewayNS(), w.Pod.Name)
+	obj, ok, err := d.k8s.GetResource(ctx, "v1", "Pod", d.namespace, w.Pod.Name)
 	if err != nil {
 		return w, err
 	}
@@ -672,7 +672,7 @@ func (d *deploymentReconciler) priorControllerGone(ctx context.Context, task pla
 	if old == nil || !controllerName.MatchString(old.Name) || old.UID == "" {
 		return false, errors.New("controller lease identity missing")
 	}
-	obj, ok, err := d.k8s.GetResource(ctx, "v1", "Pod", d.gatewayNS(), old.Name)
+	obj, ok, err := d.k8s.GetResource(ctx, "v1", "Pod", d.namespace, old.Name)
 	if err != nil || !ok {
 		return !ok && err == nil, err
 	}

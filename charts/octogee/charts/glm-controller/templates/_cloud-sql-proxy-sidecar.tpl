@@ -33,12 +33,14 @@
       containerPort: {{ $healthPort }}
   startupProbe:
     httpGet:
+      host: 127.0.0.1
       path: /startup
       port: sql-health
     periodSeconds: 5
     failureThreshold: 24
   readinessProbe:
     httpGet:
+      host: 127.0.0.1
       path: /readiness
       port: sql-health
     initialDelaySeconds: 2
@@ -46,6 +48,7 @@
     failureThreshold: 3
   livenessProbe:
     httpGet:
+      host: 127.0.0.1
       path: /liveness
       port: sql-health
     initialDelaySeconds: 15

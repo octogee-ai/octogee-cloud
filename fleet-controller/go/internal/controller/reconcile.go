@@ -60,41 +60,41 @@ func sameHeartbeat(stored, next map[string]any, now int64) bool {
 }
 
 type deploymentReconciler struct {
-	transcriptRead            func(context.Context, transcriptScope, bool, func() error) error
-	storeHandoff              func(context.Context, migration.HandoffRequest, func(context.Context) error, bool) ([]migration.SourceAnchor, error)
-	revertStoreHandoff        func(context.Context, migration.HandoffRequest, func(context.Context) error) error
-	emit                      func(string)
-	apiEgress                 func(context.Context) ([]string, error)
-	openshellCleaner          migration.OpenShellWorkspaceCleaner
-	initializeSharedConfig    func(context.Context, string, string, int64, int64) (string, error)
-	registry                  *registryAuthority
-	releaseEnvironment        string
-	routesMu                  sync.Mutex
-	operationsMu              sync.Mutex
-	inFlightOps               map[string]struct{}
-	routinesDir               string
-	rehearsalLockWait         time.Duration
-	failedClosingSamples      []adminapi.StalledOperationSample
-	heldDrainSamples          []adminapi.StalledOperationSample
-	wakeOperations            func()
-	sharedPairMu              sync.Mutex
-	sharedPairCache           map[string]sharedPairCacheEntry
-	sharedPairOrder           []string
-	probeRunner               kube.CommandRunner
-	mutatingGateways          sync.Map
-	k8s                       *kube.Client
-	surge                     *surge.SurgeRuntimeClient
-	vm                        compute.VmClient
-	runner                                     helm.Runner
+	transcriptRead                              func(context.Context, transcriptScope, bool, func() error) error
+	storeHandoff                                func(context.Context, migration.HandoffRequest, func(context.Context) error, bool) ([]migration.SourceAnchor, error)
+	revertStoreHandoff                          func(context.Context, migration.HandoffRequest, func(context.Context) error) error
+	emit                                        func(string)
+	apiEgress                                   func(context.Context) ([]string, error)
+	openshellCleaner                            migration.OpenShellWorkspaceCleaner
+	initializeSharedConfig                      func(context.Context, string, string, int64, int64) (string, error)
+	registry                                    *registryAuthority
+	releaseEnvironment                          string
+	routesMu                                    sync.Mutex
+	operationsMu                                sync.Mutex
+	inFlightOps                                 map[string]struct{}
+	routinesDir                                 string
+	rehearsalLockWait                           time.Duration
+	failedClosingSamples                        []adminapi.StalledOperationSample
+	heldDrainSamples                            []adminapi.StalledOperationSample
+	wakeOperations                              func()
+	sharedPairMu                                sync.Mutex
+	sharedPairCache                             map[string]sharedPairCacheEntry
+	sharedPairOrder                             []string
+	probeRunner                                 kube.CommandRunner
+	mutatingGateways                            sync.Map
+	k8s                                         *kube.Client
+	surge                                       *surge.SurgeRuntimeClient
+	vm                                          compute.VmClient
+	runner                                      helm.Runner
 	namespace, gatewayNamespace, chart, chartFP string
-	env                                        map[string]string
-	beforeWrite               func(context.Context, platformstate.GatewayRoot) error
-	record                    func(context.Context, platformstate.GatewayRoot, helm.UpsertInstanceOpts, bool) error
-	cache                     *kube.FleetInformerCache
-	store                     *platformstate.Store
-	metrics                   *adminapi.MetricsRegistry
-	logger                    *servicelogger.Logger
-	now                       func() time.Time
+	env                                         map[string]string
+	beforeWrite                                 func(context.Context, platformstate.GatewayRoot) error
+	record                                      func(context.Context, platformstate.GatewayRoot, helm.UpsertInstanceOpts, bool) error
+	cache                                       *kube.FleetInformerCache
+	store                                       *platformstate.Store
+	metrics                                     *adminapi.MetricsRegistry
+	logger                                      *servicelogger.Logger
+	now                                         func() time.Time
 }
 
 func (d *deploymentReconciler) gatewayNS() string {
@@ -102,6 +102,21 @@ func (d *deploymentReconciler) gatewayNS() string {
 		return ns
 	}
 	return d.namespace
+}
+
+func (d *deploymentReconciler) gatewayNamespaces() []string {
+	gw := strings.TrimSpace(d.gatewayNS())
+	ctrl := strings.TrimSpace(d.namespace)
+	if gw == "" {
+		if ctrl == "" {
+			return nil
+		}
+		return []string{ctrl}
+	}
+	if ctrl == "" || ctrl == gw {
+		return []string{gw}
+	}
+	return []string{gw, ctrl}
 }
 
 func value(p *string) string {

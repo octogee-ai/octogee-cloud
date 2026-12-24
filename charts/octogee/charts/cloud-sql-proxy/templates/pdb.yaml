@@ -1,4 +1,11 @@
-{{- $replicas := int (.Values.replicas | default 2) -}}
+{{- $replicas := 2 -}}
+{{- if not (kindIs "invalid" .Values.replicas) -}}
+{{- $replicas = int .Values.replicas -}}
+{{- end -}}
+{{- $minAvailable := 1 -}}
+{{- if not (kindIs "invalid" .Values.minAvailable) -}}
+{{- $minAvailable = int .Values.minAvailable -}}
+{{- end -}}
 {{- if gt $replicas 1 }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -8,7 +15,7 @@ metadata:
     app: cloud-sql-proxy
     {{- include "cloud-sql-proxy.labels" . | nindent 4 }}
 spec:
-  minAvailable: {{ .Values.minAvailable | default 1 }}
+  minAvailable: {{ $minAvailable }}
   unhealthyPodEvictionPolicy: AlwaysAllow
   selector:
     matchLabels:

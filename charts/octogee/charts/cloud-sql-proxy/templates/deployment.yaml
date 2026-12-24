@@ -1,4 +1,7 @@
-{{- $replicas := int (.Values.replicas | default 2) -}}
+{{- $replicas := 2 -}}
+{{- if not (kindIs "invalid" .Values.replicas) -}}
+{{- $replicas = int .Values.replicas -}}
+{{- end -}}
 {{- $usePrivateIp := ternary .Values.usePrivateIp true (hasKey .Values "usePrivateIp") -}}
 {{- $autoIamAuthn := ternary .Values.autoIamAuthn false (hasKey .Values "autoIamAuthn") -}}
 apiVersion: apps/v1

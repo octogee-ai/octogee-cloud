@@ -388,7 +388,8 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		return finish(err)
 	}
 	id := r.root.GatewayID
-	if d.k8s == nil || d.runner == nil || d.gatewayNS() == "" {
+	namespaces := d.gatewayNamespaces()
+	if d.k8s == nil || d.runner == nil || len(namespaces) == 0 {
 		return finish(errors.New("retirement services unavailable"))
 	}
 	var external *kube.ModelKeySecretEnsurer
@@ -425,7 +426,7 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		return finish(err)
 	}
 	stage = "pod-observation"
-	obs, err := d.k8s.ObserveGatewayPods(ctx, id)
+	obs, err := d.observeRetirementPods(ctx, id)
 	if err != nil {
 		return finish(err)
 	}
@@ -441,7 +442,7 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		return finish(err)
 	}
 	stage = "helm-uninstall"
-	if err := d.runner.RemoveInstance(ctx, d.gatewayNS(), id); err != nil {
+	if err := d.removeRetiredInstances(ctx, id); err != nil {
 		return finish(fmt.Errorf("helm uninstall failed: %w", err))
 	}
 	stage = "pod-observation"
@@ -475,8 +476,10 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		}
 		// Sync(false) revokes the issuer grant and removes the model source
 		// and Kubernetes projection, checking custody before each mutation.
-		if _, err := external.Sync(ctx, d.gatewayNS(), id, value(source.OwnerUID), false, check); err != nil {
-			return finish(err)
+		for _, ns := range namespaces {
+			if _, err := external.Sync(ctx, ns, id, value(source.OwnerUID), false, check); err != nil {
+				return finish(err)
+			}
 		}
 	} else {
 		resources = append(resources, [2]string{"Secret", kube.DefaultModelKeySecretName(id)})
@@ -486,31 +489,13 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		resources = append(resources, [2]string{"PersistentVolumeClaim", "octogee-gateway-" + id + "-data"})
 	}
 	stage = "resources"
-	var errs []error
-	for _, resource := range resources {
-		if err := check(); err != nil {
-			return finish(err)
-		}
-		if resource[0] == "PersistentVolumeClaim" && source.GatewayClass == "isolated" {
-			stage = "home-delete"
-			if err := d.k8s.DeleteOwnedPodHome(ctx, d.gatewayNS(), id); err != nil {
-				errs = append(errs, err)
-			} else {
-				stage = "resources"
-			}
-			continue
-		}
-		if err := d.k8s.DeleteObservedResource(ctx, resource[0], d.gatewayNS(), resource[1]); err != nil {
-			errs = append(errs, err)
-		}
+	if err := d.deleteRetiredResources(ctx, id, source.GatewayClass == "isolated", resources, check, &stage); err != nil {
+		return finish(err)
 	}
 	if op.Input["retainServiceAccount"] != true && d.env["GKE_WORKLOAD_IDENTITY_PROJECT"] != "none" {
 		if err := d.teardownGSA(ctx, id, check); err != nil {
-			errs = append(errs, err)
+			return finish(err)
 		}
-	}
-	if err := errors.Join(errs...); err != nil {
-		return finish(err)
 	}
 	var parked map[string]any
 	if !r.rebuildCandidate {
@@ -555,6 +540,70 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	})
 }
 
+func (d *deploymentReconciler) removeRetiredInstances(ctx context.Context, id string) error {
+	for _, ns := range d.gatewayNamespaces() {
+		if err := d.runner.RemoveInstance(ctx, ns, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *deploymentReconciler) deleteRetiredResources(ctx context.Context, id string, isolated bool, resources [][2]string, check func() error, stage *string) error {
+	var errs []error
+	for _, ns := range d.gatewayNamespaces() {
+		for _, resource := range resources {
+			if check != nil {
+				if err := check(); err != nil {
+					return err
+				}
+			}
+			if resource[0] == "PersistentVolumeClaim" && isolated {
+				if stage != nil {
+					*stage = "home-delete"
+				}
+				if err := d.k8s.DeleteOwnedPodHome(ctx, ns, id); err != nil {
+					errs = append(errs, err)
+				} else if stage != nil {
+					*stage = "resources"
+				}
+				continue
+			}
+			if err := d.k8s.DeleteObservedResource(ctx, resource[0], ns, resource[1]); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (d *deploymentReconciler) observeRetirementPods(ctx context.Context, id string) (kube.GatewayPodDiagnostics, error) {
+	namespaces := d.gatewayNamespaces()
+	if len(namespaces) <= 1 {
+		return d.k8s.ObserveGatewayPods(ctx, id)
+	}
+	var merged kube.GatewayPodDiagnostics
+	merged.Status = kube.PodStatusMissing
+	for _, ns := range namespaces {
+		obs, err := d.k8s.ObserveGatewayPodsInNamespace(ctx, ns, id)
+		if err != nil {
+			return kube.GatewayPodDiagnostics{Status: kube.PodStatusUnknown}, err
+		}
+		if obs.TotalPods == 0 && obs.Status == kube.PodStatusMissing {
+			continue
+		}
+		merged.TotalPods += obs.TotalPods
+		merged.ReadyPods += obs.ReadyPods
+		merged.Pods = append(merged.Pods, obs.Pods...)
+		if obs.Status == kube.PodStatusReady {
+			merged.Status = kube.PodStatusReady
+		} else if merged.Status != kube.PodStatusReady {
+			merged.Status = obs.Status
+		}
+	}
+	return merged, nil
+}
+
 // A foreground Helm uninstall can return while a terminating pod is
 // still visible. Recheck custody on each poll. Never wait out an active
 // or replacement workload, and never infer absence from a partial list.
@@ -563,7 +612,7 @@ func (d *deploymentReconciler) awaitRetirementPods(ctx context.Context, id, reti
 	defer cancel()
 	waiting := false
 	for {
-		obs, err := d.k8s.ObserveGatewayPods(ctx, id)
+		obs, err := d.observeRetirementPods(ctx, id)
 		if err != nil {
 			return err
 		}

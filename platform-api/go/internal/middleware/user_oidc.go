@@ -26,6 +26,7 @@ import (
 
 const (
 	defaultGoogleIdentityToolkitRevocationURL = "https://identitytoolkit.googleapis.com/v1/accounts:lookup"
+	googleSecureTokenIssuerPrefix             = "https://securetoken.google.com/"
 	defaultRevocationCacheTTL                 = 15 * time.Second
 	defaultRevocationCacheEntries             = 10000
 	gceMetadataAccessTokenURL                 = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
@@ -64,19 +65,32 @@ type CachedRevocationOptions struct {
 
 type cachedRevocationEntry struct {
 	status    RevocationStatus
+	seq       uint64
 	expiresAt time.Time
 }
 
-// CachedRevocationChecker caches revocation statuses per subject with bounded TTL and FIFO eviction.
+type inflightRevocation struct {
+	done      chan struct{}
+	seq       uint64
+	startedAt time.Time
+	status    RevocationStatus
+	err       error
+}
+
+// CachedRevocationChecker caches revocation statuses per subject with bounded
+// TTL, FIFO eviction, per-subject in-flight coalescing, and monotonic ordering
+// so slower pre-revocation lookups cannot overwrite newer cached state.
 type CachedRevocationChecker struct {
 	inner      RevocationChecker
 	ttl        time.Duration
 	maxEntries int
 	now        func() time.Time
 
-	mu      sync.Mutex
-	entries map[string]cachedRevocationEntry
-	order   []string
+	mu       sync.Mutex
+	seq      uint64
+	entries  map[string]cachedRevocationEntry
+	order    []string
+	inflight map[string]*inflightRevocation
 }
 
 func NewCachedRevocationChecker(inner RevocationChecker, opts CachedRevocationOptions) *CachedRevocationChecker {
@@ -94,6 +108,7 @@ func NewCachedRevocationChecker(inner RevocationChecker, opts CachedRevocationOp
 		maxEntries: maxEntries,
 		now:        opts.Now,
 		entries:    make(map[string]cachedRevocationEntry),
+		inflight:   make(map[string]*inflightRevocation),
 	}
 }
 
@@ -120,37 +135,70 @@ func (c *CachedRevocationChecker) Check(ctx context.Context, rawToken, subject s
 		c.mu.Unlock()
 		return cached.status, nil
 	}
+	if active, ok := c.inflight[subject]; ok && active.startedAt.Add(c.ttl).After(now) {
+		c.mu.Unlock()
+		select {
+		case <-active.done:
+			return active.status, active.err
+		case <-ctx.Done():
+			return RevocationStatus{}, ctx.Err()
+		}
+	}
+	if c.inflight == nil {
+		c.inflight = make(map[string]*inflightRevocation)
+	}
+	c.seq++
+	call := &inflightRevocation{
+		done:      make(chan struct{}),
+		seq:       c.seq,
+		startedAt: now,
+	}
+	c.inflight[subject] = call
 	c.mu.Unlock()
 
 	status, err := c.inner.Check(ctx, rawToken, subject)
-	if err != nil {
-		return RevocationStatus{}, err
-	}
 
 	c.mu.Lock()
-	if c.entries == nil {
-		c.entries = make(map[string]cachedRevocationEntry)
+	if c.inflight[subject] == call {
+		delete(c.inflight, subject)
 	}
-	if _, exists := c.entries[subject]; !exists {
-		c.order = append(c.order, subject)
+	if err == nil {
+		if c.entries == nil {
+			c.entries = make(map[string]cachedRevocationEntry)
+		}
+		finishedAt := c.clock()
+		prev, exists := c.entries[subject]
+		if exists && prev.seq > call.seq {
+			if prev.expiresAt.After(finishedAt) {
+				status = prev.status
+			}
+		} else {
+			if !exists {
+				c.order = append(c.order, subject)
+			}
+			c.entries[subject] = cachedRevocationEntry{
+				status:    status,
+				seq:       call.seq,
+				expiresAt: finishedAt.Add(c.ttl),
+			}
+			for len(c.entries) > c.maxEntries && len(c.order) > 0 {
+				oldest := c.order[0]
+				c.order[0] = ""
+				c.order = c.order[1:]
+				delete(c.entries, oldest)
+			}
+			if cap(c.order) > c.maxEntries*2 && len(c.order) <= c.maxEntries {
+				compacted := make([]string, len(c.order))
+				copy(compacted, c.order)
+				c.order = compacted
+			}
+		}
 	}
-	c.entries[subject] = cachedRevocationEntry{
-		status:    status,
-		expiresAt: c.clock().Add(c.ttl),
-	}
-	for len(c.entries) > c.maxEntries && len(c.order) > 0 {
-		oldest := c.order[0]
-		c.order[0] = ""
-		c.order = c.order[1:]
-		delete(c.entries, oldest)
-	}
-	if cap(c.order) > c.maxEntries*2 && len(c.order) <= c.maxEntries {
-		compacted := make([]string, len(c.order))
-		copy(compacted, c.order)
-		c.order = compacted
-	}
+	call.status = status
+	call.err = err
+	close(call.done)
 	c.mu.Unlock()
-	return status, nil
+	return status, err
 }
 
 func validateHTTPSURL(raw, fieldName string) (string, error) {
@@ -247,10 +295,15 @@ func (h *HTTPRevocationChecker) Check(ctx context.Context, rawToken, subject str
 	}
 	var out struct {
 		Subject    string          `json:"subject"`
-		Disabled   bool            `json:"disabled"`
+		Disabled   *bool           `json:"disabled"`
 		ValidSince json.RawMessage `json:"validSince"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&out); err != nil || out.Disabled == nil {
+		return RevocationStatus{}, ErrIdentityService
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return RevocationStatus{}, ErrIdentityService
 	}
 	if out.Subject != "" && out.Subject != subject {
@@ -261,7 +314,7 @@ func (h *HTTPRevocationChecker) Check(ctx context.Context, rawToken, subject str
 		return RevocationStatus{}, ErrIdentityService
 	}
 	return RevocationStatus{
-		Disabled:   out.Disabled,
+		Disabled:   *out.Disabled,
 		ValidSince: validSince,
 	}, nil
 }
@@ -688,20 +741,30 @@ func NewUserVerifier(opts UserVerifierOptions) (TokenVerifier, error) {
 
 func newUserVerifierFromEnv(db *platformstate.Store) (*userVerifier, error) {
 	client := defaultIdentityHTTPClient()
+	issuer := strings.TrimSpace(os.Getenv("USER_OIDC_ISSUER"))
 	var checker RevocationChecker
 	if strings.TrimSpace(os.Getenv("USER_OIDC_CHECK_REVOKED")) != "false" {
 		provider := strings.ToLower(strings.TrimSpace(os.Getenv("USER_OIDC_REVOCATION_PROVIDER")))
 		explicitURL := strings.TrimSpace(os.Getenv("USER_OIDC_REVOCATION_URL"))
 
+		if explicitURL != "" && provider == "" {
+			return nil, errors.New("USER_OIDC_REVOCATION_PROVIDER is required when USER_OIDC_REVOCATION_URL is set")
+		}
+		if provider == "" && strings.HasPrefix(issuer, googleSecureTokenIssuerPrefix) {
+			return nil, errors.New("USER_OIDC_REVOCATION_PROVIDER must be set explicitly for Google Secure Token issuers (set USER_OIDC_REVOCATION_PROVIDER=google-identity-toolkit or USER_OIDC_CHECK_REVOKED=false)")
+		}
+
 		var rawChecker RevocationChecker
 		var err error
 		switch provider {
-		case "", "http":
-			if explicitURL != "" {
-				rawChecker, err = NewHTTPRevocationChecker(explicitURL, client, nil)
-				if err != nil {
-					return nil, errors.New("invalid USER_OIDC_REVOCATION_URL")
-				}
+		case "":
+		case "http":
+			if explicitURL == "" {
+				return nil, errors.New("USER_OIDC_REVOCATION_URL is required when USER_OIDC_REVOCATION_PROVIDER=http")
+			}
+			rawChecker, err = NewHTTPRevocationChecker(explicitURL, client, nil)
+			if err != nil {
+				return nil, errors.New("invalid USER_OIDC_REVOCATION_URL")
 			}
 		case "google-identity-toolkit":
 			tokenSrc := (&gceMetadataTokenSource{client: client}).Token
@@ -733,7 +796,7 @@ func newUserVerifierFromEnv(db *platformstate.Store) (*userVerifier, error) {
 	}
 
 	return newUserVerifier(UserVerifierOptions{
-		Issuer:            os.Getenv("USER_OIDC_ISSUER"),
+		Issuer:            issuer,
 		Audience:          os.Getenv("USER_OIDC_AUDIENCE"),
 		JWKSURI:           os.Getenv("USER_OIDC_JWKS_URI"),
 		ChatBaseURL:       os.Getenv("MM_INTERNAL_URL"),
