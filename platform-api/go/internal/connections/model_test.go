@@ -3,6 +3,7 @@ package connections
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -164,10 +165,11 @@ func TestPostgresModelRoutes(t *testing.T) {
 		if out["purpose"] != "model" || out["expiresAt"] != float64(86400500) {
 			t.Fatalf("incorrect token contract for %s", provider)
 		}
-		ptr, err := s.Access.GetModelBrokerGatewayToken(ctx, "agent-model-token:"+gateway+":"+uid+":"+provider+":model")
+		value, _ := out["value"].(string)
+		grant, err := s.Access.GetModelBrokerToken(ctx, fmt.Sprintf("%x", sha256.Sum256([]byte(value))))
 		check(err)
-		if ptr == nil || ptr.TokenHash == "" {
-			t.Fatalf("missing token pointer for %s", provider)
+		if grant == nil || grant.Revoked || grant.GatewayID != gateway || grant.Provider != provider {
+			t.Fatalf("the %s key does not work: %+v", provider, grant)
 		}
 	}
 	request("DELETE", modelCredentials+"/", "", nil, 200)

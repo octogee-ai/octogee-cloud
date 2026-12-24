@@ -279,6 +279,10 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 		session, err = m.startReceive(p, addr, source)
 	}
 	if err != nil {
+		// These errors name only the pod's own address and temporary files.
+		if m.Log != nil {
+			m.Log("[native-sync] prepare-listener failed: " + err.Error())
+		}
 		writeJSON(w, 500, map[string]string{"error": "prepare-rsync-import failed"})
 		return
 	}

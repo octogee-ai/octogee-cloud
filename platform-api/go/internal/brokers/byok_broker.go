@@ -3,6 +3,7 @@ package brokers
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"slices"
@@ -381,16 +382,14 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 				slug = *user.Slug
 			}
 			issued, err := deps.TokenStore.IssueToken(r.Context(), IssueModelTokenInput{
-				GatewayID:                 bound.GatewayID,
-				OwnerUID:                  user.UID,
-				Provider:                  provider,
-				Purpose:                   purpose,
-				SecretName:                agentCredentialSecretName(bound.GatewayID, user.UID, provider, purpose),
-				PointerKey:                "agent-model-token:" + bound.GatewayID + ":" + user.UID + ":" + provider + ":" + purpose,
-				PreservePreviousOnReissue: true,
-				TTLSeconds:                &ttlSec,
-				Limits:                    grant.Limits,
-				Policy:                    grant.Policy,
+				GatewayID:  bound.GatewayID,
+				OwnerUID:   user.UID,
+				Provider:   provider,
+				Purpose:    purpose,
+				SecretName: agentCredentialSecretName(bound.GatewayID, user.UID, provider, purpose),
+				TTLSeconds: &ttlSec,
+				Limits:     grant.Limits,
+				Policy:     grant.Policy,
 				Trace: map[string]any{
 					"source":    "shared_agent_model_token",
 					"ownerSlug": slug,
@@ -417,6 +416,7 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			}, nil
 		})
 		if err != nil {
+			slog.ErrorContext(r.Context(), "agent model token was not issued", "gatewayId", bound.GatewayID, "provider", provider, "purpose", purpose, "err", err)
 			server.WriteError(w, http.StatusServiceUnavailable, "token_issue_failed")
 			return
 		}

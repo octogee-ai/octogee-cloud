@@ -119,11 +119,15 @@ func TestBuilderProjectionVerification(t *testing.T) {
 
 type sharedProjectionRPC struct {
 	projectionRPC
-	owners    []DegradedSecretOwner
-	statusErr error
+	owners       []DegradedSecretOwner
+	statusErr    error
+	recoverAfter int
 }
 
 func (r *sharedProjectionRPC) DegradedSecretsStatus(context.Context) ([]DegradedSecretOwner, error) {
+	if r.recoverAfter > 0 && r.reloads > r.recoverAfter {
+		return nil, r.statusErr
+	}
 	return r.owners, r.statusErr
 }
 
@@ -132,11 +136,13 @@ func TestSharedProjectionSecretWarnings(t *testing.T) {
 		return DegradedSecretOwner{OwnerKind: "account", OwnerID: `["/home/node/.openclaw/agents/` + agent + `/agent/openclaw-agent.sqlite","anthropic:default"]`, State: "unavailable"}
 	}
 	for name, tc := range map[string]struct {
-		owners []DegradedSecretOwner
-		err    error
-		want   error
+		owners       []DegradedSecretOwner
+		recoverAfter int
+		err          error
+		want         error
 	}{
 		"inactive surfaces only":     {},
+		"a key refused twice":        {owners: []DegradedSecretOwner{profile("octogee-alice-proj-tide-coach")}, recoverAfter: 2},
 		"another user's agents":      {owners: []DegradedSecretOwner{profile("octogee-bob-coach"), profile("octogee-bob-proj-tide-coach")}},
 		"similarly named user":       {owners: []DegradedSecretOwner{profile("octogee-alice2-coach")}},
 		"moving user's coach":        {owners: []DegradedSecretOwner{profile("octogee-alice-coach")}, want: errUnconfirmed},
@@ -147,16 +153,18 @@ func TestSharedProjectionSecretWarnings(t *testing.T) {
 		"degraded status unreadable": {err: errRefuseStage, want: errUnconfirmed},
 	} {
 		t.Run(name, func(t *testing.T) {
-			rpc := &sharedProjectionRPC{owners: tc.owners, statusErr: tc.err}
-			rpc.cfg = map[string]any{"agents": map[string]any{"entries": map[string]any{"octogee-alice-coach": map[string]any{"workspace": "/state/customers/alice"}}}}
-			d := &sharedDelivery{
-				m:     &MigrationHTTPState{RPC: rpc, OpenClawDir: "/state"},
-				scope: transferScope{slug: "alice"},
-				specs: []GatewayRetainedAgentSpec{{AgentID: "octogee-alice-coach", Workspace: "/state/customers/alice"}},
-			}
-			if err := d.verifyProjection(t.Context(), &sourcetransferstage.SharedProjection{Slug: "alice"}); !errors.Is(err, tc.want) {
-				t.Fatalf("got %v, want %v", err, tc.want)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				rpc := &sharedProjectionRPC{owners: tc.owners, statusErr: tc.err, recoverAfter: tc.recoverAfter}
+				rpc.cfg = map[string]any{"agents": map[string]any{"entries": map[string]any{"octogee-alice-coach": map[string]any{"workspace": "/state/customers/alice"}}}}
+				d := &sharedDelivery{
+					m:     &MigrationHTTPState{RPC: rpc, OpenClawDir: "/state"},
+					scope: transferScope{slug: "alice"},
+					specs: []GatewayRetainedAgentSpec{{AgentID: "octogee-alice-coach", Workspace: "/state/customers/alice"}},
+				}
+				if err := d.verifyProjection(t.Context(), &sourcetransferstage.SharedProjection{Slug: "alice"}); !errors.Is(err, tc.want) {
+					t.Fatalf("got %v, want %v", err, tc.want)
+				}
+			})
 		})
 	}
 }
