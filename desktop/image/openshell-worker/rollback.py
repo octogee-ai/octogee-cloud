@@ -107,11 +107,32 @@ def workspace(base, *, adjust_mask=True):
             if info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o700:
                 raise PermissionError("rollback directory is not private")
         yield private, finish
-    except RestoreError as conflict:
-        # Retain the claimed entry and report its path relative to base.
-        # Removing the nonempty directory would mask the rename error.
-        cleanup = False
-        conflict.filename = os.path.join(scratch, conflict.filename)
+    except BaseException as exc:
+        # Retain any claimed entry, annotate any RestoreError in the exception
+        # chain with its scratch-relative path, and skip rmdir whenever entries
+        # remain so ENOTEMPTY never masks the active failure or recovery path.
+        seen = set()
+        pending = [exc]
+        retained = False
+        while pending:
+            current = pending.pop()
+            if current is None or id(current) in seen:
+                continue
+            seen.add(id(current))
+            if isinstance(current, RestoreError):
+                retained = True
+                if current.filename and not current.filename.startswith(scratch + os.sep):
+                    current.filename = os.path.join(scratch, current.filename)
+            pending.append(current.__cause__)
+            pending.append(current.__context__)
+            if isinstance(current, BaseExceptionGroup):
+                pending.extend(current.exceptions)
+        try:
+            has_entries = bool(os.listdir(private))
+        except OSError:
+            has_entries = True
+        if retained or has_entries:
+            cleanup = False
         raise
     finally:
         try:

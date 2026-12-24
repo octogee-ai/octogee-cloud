@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 import errno
 import os
 from pathlib import Path
@@ -128,3 +129,38 @@ class Rollback(unittest.TestCase):
         self.assertEqual(retained.read_text(), "first replacement")
         self.assertEqual(caught.exception.filename, str(retained.relative_to(self.root)))
         self.assertIn(caught.exception.filename, str(caught.exception))
+
+    def test_shared_workspace_preserves_restore_conflict_when_second_callback_raises_oserror(self):
+        move = rollback.move
+
+        def race(base, name, destination, entry):
+            if base == self.base:
+                self.substitute()
+            else:
+                self.target.write_text("second replacement")
+            move(base, name, destination, entry)
+
+        def fail_second():
+            raise OSError(errno.EIO, "second cleanup failed")
+
+        with mock.patch.object(rollback, "move", race), self.assertRaises(OSError) as caught:
+            with rollback.workspace(self.base, adjust_mask=False) as (private, _):
+                with ExitStack() as stack:
+                    stack.callback(fail_second)
+                    stack.callback(
+                        rollback.discard,
+                        self.base,
+                        self.target.name,
+                        self.expected,
+                        os.unlink,
+                        private,
+                        "first",
+                    )
+                    raise RuntimeError("provisioning failed")
+
+        self.assertEqual(caught.exception.errno, errno.EIO)
+        conflict = caught.exception.__context__
+        self.assertIsInstance(conflict, rollback.RestoreConflict)
+        retained, = self.root.glob(".rollback-*/*")
+        self.assertEqual(retained.read_text(), "first replacement")
+        self.assertEqual(conflict.filename, str(retained.relative_to(self.root)))
