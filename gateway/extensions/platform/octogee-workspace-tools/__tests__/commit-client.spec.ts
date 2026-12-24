@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import {
   createCommitClient,
+  createWorkspaceCommitProofSignature,
   COMMIT_PATH,
   TURN_CAPABILITY_TOKEN_PATH,
   TURN_TOKEN_HEADER,
@@ -242,6 +243,83 @@ describe("commit-client.commit", () => {
     await expect(client.commit(AGENT_ID, "acme")).rejects.toMatchObject({ code: "control-error" });
     expect(calls).toEqual([]);
   });
+
+  it("falls back to legacy HMAC proof headers when channelId is absent (Control UI / local owner session)", async () => {
+    const { impl, calls } = fakeFetch({
+      ok: true,
+      status: 200,
+      payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 },
+    });
+    const fixedNow = 1_700_000_000_000;
+    const secret = "legacy-agent-proof-secret";
+    const client = createCommitClient({
+      controlUrl: CONTROL,
+      fetchImpl: impl,
+      gatewayToken: "gw-loopback-token",
+      agentProofSecretProvider: async () => secret,
+      now: () => fixedNow,
+    });
+
+    const result = await client.commit(AGENT_ID, "acme", { message: "control-ui save" });
+
+    expect(result.pushed).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(`${CONTROL}${COMMIT_PATH}`);
+    expect(calls[0]!.headers[TURN_TOKEN_HEADER]).toBeUndefined();
+    const expectedBody = JSON.stringify({ agentId: AGENT_ID, slug: "acme", message: "control-ui save" });
+    expect(calls[0]!.headers["x-octogee-agent-proof-timestamp"]).toBe(String(fixedNow));
+    expect(calls[0]!.headers["x-octogee-agent-proof-signature"]).toBe(
+      createWorkspaceCommitProofSignature(secret, String(fixedNow), COMMIT_PATH, expectedBody),
+    );
+  });
+
+  it.each([403, 503] as const)(
+    "falls back to legacy HMAC proof headers when edge token minting returns %d",
+    async (mintStatus) => {
+      const calls: FakeCall[] = [];
+      const fixedNow = 1_700_000_000_123;
+      const secret = "legacy-rollout-secret";
+      const fetchImpl = async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
+        calls.push({ url, method: init?.method ?? "GET", headers: init?.headers ?? {}, body: init?.body ? JSON.parse(init.body) : undefined });
+        if (url.endsWith(TURN_CAPABILITY_TOKEN_PATH)) {
+          return {
+            ok: false,
+            status: mintStatus,
+            json: async () => ({ error: "unavailable" }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 }),
+        };
+      };
+      const client = createCommitClient({
+        controlUrl: CONTROL,
+        fetchImpl,
+        gatewayToken: "gw-loopback-token",
+        agentProofSecretProvider: async () => secret,
+        now: () => fixedNow,
+      });
+
+      const result = await client.commit(AGENT_ID, "acme", {
+        message: "rollout save",
+        channelId: "cccccccccccccccccccccccccc",
+        turnId: "turn-rollout-1",
+      });
+
+      expect(result.pushed).toBe(true);
+      expect(calls).toHaveLength(2);
+      expect(calls[0]!.url).toBe(`${CONTROL}${TURN_CAPABILITY_TOKEN_PATH}`);
+      expect(calls[1]!.url).toBe(`${CONTROL}${COMMIT_PATH}`);
+      expect(calls[1]!.headers[TURN_TOKEN_HEADER]).toBeUndefined();
+      const expectedBody = JSON.stringify({ agentId: AGENT_ID, slug: "acme", message: "rollout save" });
+      expect(calls[1]!.headers["x-octogee-agent-proof-timestamp"]).toBe(String(fixedNow));
+      expect(calls[1]!.headers["x-octogee-agent-proof-signature"]).toBe(
+        createWorkspaceCommitProofSignature(secret, String(fixedNow), COMMIT_PATH, expectedBody),
+      );
+    },
+  );
 });
 
 describe("commit-client — multi-agent project lane", () => {

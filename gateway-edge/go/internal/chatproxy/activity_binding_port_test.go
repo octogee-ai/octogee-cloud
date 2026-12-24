@@ -566,3 +566,181 @@ func TestActivityReplayOfStartedAfterFinalizedDoesNotResurrectTurn(t *testing.T)
 		t.Fatalf("late item after finalized resurrected turn: err=%v", err)
 	}
 }
+
+func TestActivityBindingRefusesOwnerAttributionOnCollaboratorReplyInOwnerThread(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := coreturncap.NewSigner(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replyID := "rrrrrrrrrrrrrrrrrrrrrrrrrr"
+
+	for name, change := range map[string]fields{
+		"subagent on collaborator reply": {
+			"origin":      "subagent",
+			"runId":       "sub-run",
+			"parentRunId": "parent-run",
+			"sessionKey":  "agent:" + activityAgent + ":subagent:sub-run",
+			"inputPostId": replyID,
+		},
+		"scheduled on collaborator reply": {
+			"origin":      "scheduled",
+			"runId":       "sched-run",
+			"sessionKey":  "agent:" + activityAgent + ":cron:spoofed",
+			"inputPostId": replyID,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reg := turncap.NewRegistry(turncap.RegistryConfig{GatewayID: "gw", Signer: signer})
+			f := &countingActivityFixture{activityFixture: &activityFixture{
+				t:        t,
+				receipts: fields{},
+				posts: fields{
+					mainID:  fields{"id": mainID, "channel_id": ch, "user_id": ownerID, "root_id": ""},
+					replyID: fields{"id": replyID, "channel_id": ch, "user_id": foreignID, "root_id": mainID},
+				},
+				order: []string{mainID, replyID},
+			}}
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/internal/openclaw/activity/agent-identity" {
+					_ = json.NewEncoder(w).Encode(fields{"identity": fields{
+						"agentId":       activityAgent,
+						"uid":           "u-owner",
+						"ownerMmUserId": ownerID,
+						"workspaceSlug": "alice",
+						"coachMmUserId": coachID,
+						"coachToken":    "test",
+					}})
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
+			t.Cleanup(s.Close)
+
+			sidecar := sidecarBrokerTokenFile(t)
+			env := func(k string) string {
+				switch k {
+				case "OPENCLAW_GATEWAY_TOKEN":
+					return "test-token"
+				case "OCTOGEE_SIDECAR_BROKER_TOKEN_PATH":
+					return sidecar
+				}
+				return ""
+			}
+			proxy := NewChatProxy(ProxyConfig{
+				GatewayID:     "gw",
+				MMInternalURL: s.URL,
+				Getenv:        env,
+				RuntimeBroker: NewHTTPRuntimeBroker(s.URL, "gw", nil, "", env),
+				TurnRegistry:  reg,
+			})
+
+			if status, body := postActivity(t, proxy, startWith(change)); status != http.StatusCreated {
+				t.Fatalf("expected 201 for activity intake, got %d: %v", status, body)
+			}
+			if _, _, err := reg.MintForTurn(activityAgent, ch, mainID); err != turncap.ErrTurnNotFound {
+				t.Fatalf("%s: expected ErrTurnNotFound (no owner attribution recorded), got %v", name, err)
+			}
+		})
+	}
+}
+
+func TestActivityFinalizedAtHigherSequenceBlocksNonDuplicateResurrection(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := coreturncap.NewSigner(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := turncap.NewRegistry(turncap.RegistryConfig{GatewayID: "gw", Signer: signer})
+
+	f := &countingActivityFixture{activityFixture: &activityFixture{
+		t:        t,
+		receipts: fields{},
+		posts: fields{
+			mainID:   fields{"id": mainID, "channel_id": ch, "user_id": ownerID, "root_id": ""},
+			answerID: fields{"id": answerID, "channel_id": ch, "user_id": coachID, "root_id": mainID, "create_at": 1, "edit_at": 0, "delete_at": 0},
+		},
+		order: []string{mainID, answerID},
+	}}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/openclaw/activity/agent-identity" {
+			_ = json.NewEncoder(w).Encode(fields{"identity": fields{
+				"agentId":       activityAgent,
+				"uid":           "u-owner",
+				"ownerMmUserId": ownerID,
+				"workspaceSlug": "alice",
+				"coachMmUserId": coachID,
+				"coachToken":    "test",
+			}})
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(s.Close)
+
+	sidecar := sidecarBrokerTokenFile(t)
+	env := func(k string) string {
+		switch k {
+		case "OPENCLAW_GATEWAY_TOKEN":
+			return "test-token"
+		case "OCTOGEE_SIDECAR_BROKER_TOKEN_PATH":
+			return sidecar
+		}
+		return ""
+	}
+	proxy := NewChatProxy(ProxyConfig{
+		GatewayID:     "gw",
+		MMInternalURL: s.URL,
+		Getenv:        env,
+		RuntimeBroker: NewHTTPRuntimeBroker(s.URL, "gw", nil, "", env),
+		TurnRegistry:  reg,
+	})
+
+	// 1. Normal start -> step (seq 1) -> committed (seq 2) -> finalized at sequence/ordinal 3.
+	if status, body := postActivity(t, proxy, startWith(fields{})); status != http.StatusCreated {
+		t.Fatalf("start expected 201, got %d: %v", status, body)
+	}
+	step := testEvent(completed, "step", 1)
+	step["item"] = fields{"status": "completed", "kind": "tool", "summary": "ran tool"}
+	if status, body := postActivity(t, proxy, step); status != http.StatusCreated {
+		t.Fatalf("step expected 201, got %d: %v", status, body)
+	}
+	marker := testEvent(committed, answerItem, 2)
+	marker["answer"] = fields{"terminalOutcome": "completed", "deliveryOutcome": "delivered", "postIds": []string{answerID}, "parts": []fields{{"index": 0, "kind": "text", "postId": answerID}}}
+	if status, body := postActivity(t, proxy, marker); status != http.StatusCreated {
+		t.Fatalf("committed expected 201, got %d: %v", status, body)
+	}
+	end := testEvent(finalized, finalizedItem, 3)
+	end["outcome"] = "completed"
+	if status, body := postActivity(t, proxy, end); status != http.StatusCreated {
+		t.Fatalf("finalized expected 201, got %d: %v", status, body)
+	}
+	if _, _, err := reg.MintForTurn(activityAgent, ch, mainID); err != turncap.ErrTurnNotFound {
+		t.Fatalf("expected ErrTurnNotFound after finalized at sequence 3, got %v", err)
+	}
+
+	// 2. Subsequent non-duplicate started (fresh runId for the same turnId) MUST NOT resurrect the finalized turn.
+	freshStart := startWith(fields{"runId": "run-late-replay"})
+	if status, body := postActivity(t, proxy, freshStart); status != http.StatusCreated {
+		t.Fatalf("non-duplicate start intake expected 201, got %d: %v", status, body)
+	}
+	if _, _, err := reg.MintForTurn(activityAgent, ch, mainID); err != turncap.ErrTurnNotFound {
+		t.Fatalf("non-duplicate started after finalized at sequence 3 resurrected turn: err=%v", err)
+	}
+
+	// 3. Subsequent non-duplicate intermediate item MUST NOT touch/resurrect the finalized turn.
+	lateStep := testEvent(completed, "step-after-finalized", 4)
+	lateStep["item"] = fields{"status": "completed", "kind": "tool", "summary": "late"}
+	if status, body := postActivity(t, proxy, lateStep); status != http.StatusCreated {
+		t.Fatalf("non-duplicate late item expected 201, got %d: %v", status, body)
+	}
+	if _, _, err := reg.MintForTurn(activityAgent, ch, mainID); err != turncap.ErrTurnNotFound {
+		t.Fatalf("non-duplicate late item resurrected finalized turn: err=%v", err)
+	}
+}

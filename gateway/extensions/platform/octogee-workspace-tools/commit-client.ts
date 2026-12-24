@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { WorkspaceToolError } from "./errors.js";
 
 export const DEFAULT_CONTROL_URL = "http://127.0.0.1:3001";
@@ -44,6 +45,8 @@ export interface CommitClientOptions {
   fetchImpl?: FetchLike;
   gatewayToken?: string;
   turnTokenProvider?: (lookup: CommitTurnLookup) => Promise<string | null>;
+  agentProofSecretProvider?: (agentId: string) => Promise<string | null>;
+  now?: () => number;
   timeoutMs?: number;
 }
 
@@ -63,6 +66,31 @@ export interface CommitClient {
 
 const CONTROL_ERROR = "control-error" as const;
 
+export function createWorkspaceCommitProofSignature(
+  secret: string,
+  timestamp: string,
+  path: string,
+  body: string,
+): string {
+  return createHmac("sha256", secret)
+    .update(`octogee-workspace-commit-v1\n${timestamp}\n${path}\n${body}`)
+    .digest("hex");
+}
+
+function extractTrimmedToken(payload: unknown): string | null {
+  const token = (payload as Record<string, unknown> | undefined)?.token;
+  if (typeof token !== "string") return null;
+  const trimmed = token.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function buildTurnTokenBody(lookup: CommitTurnLookup): string | null {
+  const channelId = lookup.channelId?.trim() ?? "";
+  const turnId = lookup.turnId?.trim() ?? "";
+  if (!lookup.agentId || !channelId || !turnId) return null;
+  return JSON.stringify({ agentId: lookup.agentId, channelId, turnId });
+}
+
 async function defaultFetchTurnToken(
   base: string,
   doFetch: FetchLike,
@@ -70,32 +98,63 @@ async function defaultFetchTurnToken(
   gatewayTokenOverride?: string,
 ): Promise<string | null> {
   const gatewayToken = (gatewayTokenOverride ?? process.env.OPENCLAW_GATEWAY_TOKEN ?? "").trim();
-  const channelId = lookup.channelId?.trim() ?? "";
-  const turnId = lookup.turnId?.trim() ?? "";
-  if (!gatewayToken || !lookup.agentId || !channelId || !turnId) {
+  const body = buildTurnTokenBody(lookup);
+  if (!gatewayToken || !body) return null;
+  try {
+    const resp = await doFetch(`${base}${TURN_CAPABILITY_TOKEN_PATH}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${gatewayToken}`,
+      },
+      body,
+    });
+    if (!resp.ok) return null;
+    return extractTrimmedToken(await resp.json().catch(() => undefined));
+  } catch {
     return null;
   }
-  const resp = await doFetch(`${base}${TURN_CAPABILITY_TOKEN_PATH}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${gatewayToken}`,
-    },
-    body: JSON.stringify({ agentId: lookup.agentId, channelId, turnId }),
-  });
-  if (!resp.ok) return null;
-  const parsed = (await resp.json().catch(() => undefined)) as Record<string, unknown> | undefined;
-  const tok = typeof parsed?.token === "string" ? parsed.token.trim() : "";
-  return tok.length > 0 ? tok : null;
 }
 
-async function resolveTurnTokenHeader(
-  base: string,
-  doFetch: FetchLike,
+async function legacyAgentProofHeaders(
   agentId: string,
-  request: CommitRequest,
+  serializedBody: string,
   opts: CommitClientOptions,
-): Promise<Record<string, string>> {
+): Promise<Record<string, string> | null> {
+  if (!opts.agentProofSecretProvider) return null;
+  let secret: string | null;
+  try {
+    secret = (await opts.agentProofSecretProvider(agentId)) ?? null;
+  } catch (error) {
+    throw new WorkspaceToolError(
+      CONTROL_ERROR,
+      `could not read agent identity proof: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!secret) return null;
+  const timestamp = Math.trunc((opts.now ?? Date.now)()).toString();
+  return {
+    "x-octogee-agent-proof-timestamp": timestamp,
+    "x-octogee-agent-proof-signature": createWorkspaceCommitProofSignature(
+      secret,
+      timestamp,
+      COMMIT_PATH,
+      serializedBody,
+    ),
+  };
+}
+
+interface AuthResolveContext {
+  base: string;
+  doFetch: FetchLike;
+  agentId: string;
+  serializedBody: string;
+  request: CommitRequest;
+  opts: CommitClientOptions;
+}
+
+async function resolveTurnOrLegacyHeaders(ctx: AuthResolveContext): Promise<Record<string, string>> {
+  const { base, doFetch, agentId, serializedBody, request, opts } = ctx;
   const direct = request.turnToken?.trim();
   if (direct) {
     return { [TURN_TOKEN_HEADER]: direct };
@@ -103,7 +162,7 @@ async function resolveTurnTokenHeader(
   const provider =
     opts.turnTokenProvider ??
     ((lookup: CommitTurnLookup) => defaultFetchTurnToken(base, doFetch, lookup, opts.gatewayToken));
-  let token: string | null;
+  let token: string | null = null;
   try {
     token = await provider({
       agentId,
@@ -111,16 +170,22 @@ async function resolveTurnTokenHeader(
       turnId: request.turnId,
     });
   } catch (error) {
-    throw new WorkspaceToolError(
-      CONTROL_ERROR,
-      `could not obtain turn capability token: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    if (!opts.agentProofSecretProvider) {
+      throw new WorkspaceToolError(
+        CONTROL_ERROR,
+        `could not obtain turn capability token: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
   const trimmed = token?.trim() ?? "";
-  if (!trimmed) {
-    throw new WorkspaceToolError(CONTROL_ERROR, "turn capability token is unavailable");
+  if (trimmed) {
+    return { [TURN_TOKEN_HEADER]: trimmed };
   }
-  return { [TURN_TOKEN_HEADER]: trimmed };
+  const legacyHeaders = await legacyAgentProofHeaders(agentId, serializedBody, opts);
+  if (legacyHeaders) {
+    return legacyHeaders;
+  }
+  throw new WorkspaceToolError(CONTROL_ERROR, "turn capability token is unavailable");
 }
 
 export function createCommitClient(opts: CommitClientOptions = {}): CommitClient {
@@ -129,7 +194,14 @@ export function createCommitClient(opts: CommitClientOptions = {}): CommitClient
 
   async function commit(agentId: string, slug: string, request: CommitRequest = {}): Promise<CommitResult> {
     const serializedBody = JSON.stringify(commitBody(agentId, slug, request));
-    const turnHeaders = await resolveTurnTokenHeader(base, doFetch, agentId, request, opts);
+    const authHeaders = await resolveTurnOrLegacyHeaders({
+      base,
+      doFetch,
+      agentId,
+      serializedBody,
+      request,
+      opts,
+    });
 
     let resp: Awaited<ReturnType<FetchLike>>;
     try {
@@ -137,7 +209,7 @@ export function createCommitClient(opts: CommitClientOptions = {}): CommitClient
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          ...turnHeaders,
+          ...authHeaders,
         },
         body: serializedBody,
         signal: AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_COMMIT_TIMEOUT_MS),

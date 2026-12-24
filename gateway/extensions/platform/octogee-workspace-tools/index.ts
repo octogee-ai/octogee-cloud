@@ -21,6 +21,7 @@ import { Type } from "typebox";
 import { resolveLane, type WorkspaceToolContext } from "./slug.js";
 import { WorkspaceToolError } from "./errors.js";
 import { createCommitClient, DEFAULT_CONTROL_URL } from "./commit-client.js";
+import { readMattermostAgentProofSecret } from "./mattermost-agent-proof.js";
 
 interface PluginConfig {
   controlUrl?: string;
@@ -88,7 +89,14 @@ export default definePluginEntry({
   register(api: PluginRegisterApi) {
     const config = (api.pluginConfig ?? {}) as PluginConfig;
     const controlUrl = config.controlUrl || DEFAULT_CONTROL_URL;
-    const client = createCommitClient({ controlUrl });
+    const client = createCommitClient({
+      controlUrl,
+      agentProofSecretProvider: async (agentId) => {
+        const lane = resolveLane({ agentId });
+        const accountId = lane.project ? `${lane.slug}-proj-${lane.project}` : `${lane.slug}-coach`;
+        return readMattermostAgentProofSecret(accountId);
+      },
+    });
 
     api.registerTool(
       (ctx: ToolCtx) => ({

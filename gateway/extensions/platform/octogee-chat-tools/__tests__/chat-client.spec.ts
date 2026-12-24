@@ -170,4 +170,51 @@ describe("chat client — thin broker calls (ZERO PAT handling in the extension)
       c.history({ agentId: "octogee-alice-coach", siteUrl: "https://x", channel: "c" }),
     ).rejects.toMatchObject({ code: "control-error" });
   });
+
+  it("preserves requestContext for non-owner turns when token fetch fails and fails closed if sender cannot be attributed", async () => {
+    const fetchImpl = vi.fn(async () => okJson({ results: [], total_returned: 0 }));
+    const c = createChatClient({
+      brokerUrl: "http://broker.test:3001",
+      fetchImpl,
+      tokenProvider: async () => "sa-token",
+      turnTokenProvider: async () => null,
+    });
+
+    await c.search({
+      agentId: "octogee-alice-coach",
+      siteUrl: "https://chat.example",
+      query: "roadmap",
+      currentChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+      senderIsOwner: false,
+      requestContext: {
+        requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
+        nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        accountId: "alice-coach",
+      },
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const body = JSON.parse((fetchImpl.mock.calls[0][1] as { body: string }).body);
+    expect(body.requestContext).toEqual({
+      requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
+      nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+      accountId: "alice-coach",
+    });
+
+    // Non-owner turn WITHOUT requesterSenderId when token fetch fails MUST fail closed before calling broker.
+    fetchImpl.mockClear();
+    await expect(
+      c.search({
+        agentId: "octogee-alice-coach",
+        siteUrl: "https://chat.example",
+        query: "secret",
+        currentChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        senderIsOwner: false,
+        requestContext: {
+          nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+          accountId: "alice-coach",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "auth-unavailable" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
 });

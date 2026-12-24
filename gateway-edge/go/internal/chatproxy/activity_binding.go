@@ -22,8 +22,9 @@ type activityBinding struct {
 	mm                      activityMM
 }
 type activityCache struct {
-	mu      sync.Mutex
-	entries map[string]*activityBinding
+	mu            sync.Mutex
+	entries       map[string]*activityBinding
+	finalizedRuns map[string]struct{}
 }
 type activityWriter struct {
 	ctx                                   context.Context
@@ -71,6 +72,32 @@ func (c *activityCache) release(run string, b *activityBinding) {
 	if c.entries[run] == b {
 		delete(c.entries, run)
 	}
+}
+func (c *activityCache) markFinalized(conversationID, runID string) {
+	if conversationID == "" || runID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.finalizedRuns == nil {
+		c.finalizedRuns = make(map[string]struct{})
+	}
+	if len(c.finalizedRuns) >= 4096 {
+		for k := range c.finalizedRuns {
+			delete(c.finalizedRuns, k)
+			break
+		}
+	}
+	c.finalizedRuns[conversationID+"\x00"+runID] = struct{}{}
+}
+func (c *activityCache) isFinalized(conversationID, runID string) bool {
+	if conversationID == "" || runID == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.finalizedRuns[conversationID+"\x00"+runID]
+	return ok
 }
 func activityRoute(r fields) (agent, peer string, err error) {
 	agent = field(r, "agentId")
@@ -203,6 +230,10 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 		return
 	}
 	origin := field(w.ref, "origin")
+	if origin == "subagent" {
+		// Subagents must reuse an existing live parent turn entry and never mint a new turn.
+		return
+	}
 	senderMM := strings.TrimSpace(w.senderMM)
 	if origin == "scheduled" {
 		if w.ownerUID == "" {

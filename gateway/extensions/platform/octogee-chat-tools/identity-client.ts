@@ -28,6 +28,12 @@ export class IdentityToolError extends Error {
   }
 }
 
+export interface IdentityRequestContext {
+  requesterSenderId?: string;
+  nativeChannelId?: string;
+  accountId?: string;
+}
+
 export interface SetDefaultAgentIdentityInput {
   workspaceSlug: string;
   agentId: string;
@@ -35,6 +41,8 @@ export interface SetDefaultAgentIdentityInput {
   vibe?: string;
   emoji?: string;
   avatarBase64?: string;
+  requestContext?: IdentityRequestContext;
+  senderIsOwner?: boolean;
   turnToken?: string;
   channelId?: string;
   turnId?: string;
@@ -110,6 +118,25 @@ async function readProjectedToken(tokenPath: string): Promise<string | null> {
   }
 }
 
+const MM_ID_RE = /^[a-z0-9]{26}$/;
+
+function assertSafeIdentityFallback(input: SetDefaultAgentIdentityInput): void {
+  const sender = input.requestContext?.requesterSenderId?.trim() ?? "";
+  const hasValidSender = MM_ID_RE.test(sender);
+  if (input.senderIsOwner === false && !hasValidSender) {
+    throw new IdentityToolError(
+      "auth-unavailable",
+      "turn capability token unavailable and non-owner sender could not be safely attributed",
+    );
+  }
+  if (input.requestContext !== undefined && !hasValidSender) {
+    throw new IdentityToolError(
+      "auth-unavailable",
+      "turn capability token unavailable and requestContext lacks a valid requesterSenderId",
+    );
+  }
+}
+
 async function resolveIdentityTurnToken(
   provider: IdentityClientOptions["turnTokenProvider"],
   input: SetDefaultAgentIdentityInput,
@@ -117,12 +144,16 @@ async function resolveIdentityTurnToken(
   const direct = input.turnToken?.trim();
   if (direct) return direct;
   if (!provider) return null;
-  const fetched = await provider({
-    agentId: input.agentId,
-    channelId: input.channelId,
-    turnId: input.turnId,
-  });
-  return fetched?.trim() || null;
+  try {
+    const fetched = await provider({
+      agentId: input.agentId,
+      channelId: input.channelId ?? input.requestContext?.nativeChannelId,
+      turnId: input.turnId,
+    });
+    return fetched?.trim() || null;
+  } catch {
+    return null;
+  }
 }
 
 function sendIdentityPost(
@@ -187,8 +218,17 @@ export function createIdentityClient(opts: IdentityClientOptions = {}): Identity
       );
     }
 
-    const { turnToken: _turnToken, channelId: _channelId, turnId: _turnId, ...payload } = input;
+    const {
+      turnToken: _turnToken,
+      channelId: _channelId,
+      turnId: _turnId,
+      senderIsOwner: _senderIsOwner,
+      ...payload
+    } = input;
     const resolvedTurnToken = await resolveIdentityTurnToken(opts.turnTokenProvider, input);
+    if (!resolvedTurnToken) {
+      assertSafeIdentityFallback(input);
+    }
     const endpoint = resolveIdentityLane(input.agentId).project
       ? "/internal/agent-projects/identity"
       : IDENTITY_PATH;

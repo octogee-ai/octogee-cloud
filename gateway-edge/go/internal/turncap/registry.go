@@ -24,6 +24,7 @@ var (
 	ErrTurnNotFound     = errors.New("attested turn not found")
 	ErrTurnMismatch     = errors.New("turn capability lookup mismatch")
 	ErrTurnConflict     = errors.New("turn identity conflict")
+	ErrTurnFinalized    = errors.New("attested turn already finalized")
 	ErrSignerConfigured = errors.New("turn capability signer not configured")
 )
 
@@ -66,6 +67,7 @@ type Registry struct {
 	now        func() time.Time
 	seq        uint64
 	entries    map[string]*turnEntry
+	finalized  map[string]time.Time
 }
 
 // NewRegistry constructs a bounded thread-safe TurnRegistry.
@@ -91,6 +93,7 @@ func NewRegistry(cfg RegistryConfig) *Registry {
 		maxEntries: maxEntries,
 		now:        now,
 		entries:    make(map[string]*turnEntry),
+		finalized:  make(map[string]time.Time),
 	}
 }
 
@@ -163,6 +166,10 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 	defer r.mu.Unlock()
 	r.pruneLocked(now)
 
+	if _, done := r.finalized[key]; done {
+		return ErrTurnFinalized
+	}
+
 	if existing, ok := r.entries[key]; ok {
 		if existing.record.WorkspaceID != rec.WorkspaceID ||
 			existing.record.ActorUID != rec.ActorUID ||
@@ -212,7 +219,12 @@ func (r *Registry) TouchTurn(agentID, turnID string) bool {
 	defer r.mu.Unlock()
 	r.pruneLocked(now)
 
-	entry, ok := r.entries[turnKey(agentID, turnID)]
+	key := turnKey(agentID, turnID)
+	if _, done := r.finalized[key]; done {
+		return false
+	}
+
+	entry, ok := r.entries[key]
 	if !ok {
 		return false
 	}
@@ -222,7 +234,50 @@ func (r *Registry) TouchTurn(agentID, turnID string) bool {
 	return true
 }
 
-// RemoveTurn removes a turn entry when its terminal event is processed.
+func (r *Registry) markFinalizedLocked(key string, now time.Time) {
+	if r.finalized == nil {
+		r.finalized = make(map[string]time.Time)
+	}
+	maxFinalized := r.maxEntries * 4
+	if maxFinalized <= 0 {
+		maxFinalized = defaultRegistryMaxEntries * 4
+	}
+	if _, exists := r.finalized[key]; !exists && len(r.finalized) >= maxFinalized {
+		var oldestKey string
+		var oldestAt time.Time
+		first := true
+		for k, at := range r.finalized {
+			if first || at.Before(oldestAt) {
+				first = false
+				oldestKey = k
+				oldestAt = at
+			}
+		}
+		if !first {
+			delete(r.finalized, oldestKey)
+		}
+	}
+	r.finalized[key] = now
+}
+
+// IsFinalized reports whether the turn has already received its terminal event.
+func (r *Registry) IsFinalized(agentID, turnID string) bool {
+	if r == nil {
+		return false
+	}
+	agentID = strings.TrimSpace(agentID)
+	turnID = strings.TrimSpace(turnID)
+	if agentID == "" || turnID == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, done := r.finalized[turnKey(agentID, turnID)]
+	return done
+}
+
+// RemoveTurn removes a turn entry when its terminal event is processed and
+// records a tombstone preventing subsequent re-recording of that turn.
 func (r *Registry) RemoveTurn(agentID, turnID string) bool {
 	if r == nil {
 		return false
@@ -233,14 +288,16 @@ func (r *Registry) RemoveTurn(agentID, turnID string) bool {
 		return false
 	}
 	key := turnKey(agentID, turnID)
+	now := r.now().UTC()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.entries[key]; !ok {
-		return false
+	_, existed := r.entries[key]
+	if existed {
+		delete(r.entries, key)
 	}
-	delete(r.entries, key)
-	return true
+	r.markFinalizedLocked(key, now)
+	return existed
 }
 
 // EscalateTaint monotonically upgrades the taint class of an active turn.
