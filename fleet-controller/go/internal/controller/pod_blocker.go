@@ -137,15 +137,36 @@ func (d *deploymentReconciler) podBlocker(ctx context.Context, root platformstat
 		}
 	}
 	var pods []kube.K8sObject
-	if d.cache != nil && (claimNS == "" || d.cache.NamespaceName() == claimNS) {
-		pods = d.cache.ListGatewayPods(id)
-	}
-	if len(pods) == 0 && claimNS != "" && (d.cache == nil || d.cache.NamespaceName() != claimNS) && d.k8s != nil {
-		list, err := d.k8s.ListResources(ctx, "v1", "Pod", claimNS, "app=octogee-gateway,gateway-id="+id)
-		if err != nil {
-			return "", err
+	var listNamespaces []string
+	if claimNS != "" {
+		if d.cache != nil && d.cache.NamespaceName() == claimNS {
+			pods = d.cache.ListGatewayPods(id)
+		} else {
+			listNamespaces = []string{claimNS}
 		}
-		pods = list.Items
+	} else {
+		cacheNS := ""
+		if d.cache != nil {
+			cacheNS = d.cache.NamespaceName()
+			pods = append(pods, d.cache.ListGatewayPods(id)...)
+		}
+		for _, ns := range d.podBlockerNamespaces(ctx) {
+			if ns != "" && ns != cacheNS {
+				listNamespaces = append(listNamespaces, ns)
+			}
+		}
+	}
+	if len(listNamespaces) > 0 && d.k8s != nil {
+		for _, ns := range listNamespaces {
+			list, err := d.k8s.ListResources(ctx, "v1", "Pod", ns, "app=octogee-gateway,gateway-id="+id)
+			if err != nil {
+				return "", err
+			}
+			if list == nil || list.Items == nil || list.Metadata.Continue != "" {
+				return "", errors.New("incomplete gateway pod observation")
+			}
+			pods = append(pods, list.Items...)
+		}
 	}
 	for _, pod := range pods {
 		if revision := pod.Metadata.Labels["gateway-instance"]; revision != "" && revision != id {

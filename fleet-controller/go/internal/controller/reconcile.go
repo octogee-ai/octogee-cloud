@@ -157,20 +157,28 @@ func (d *deploymentReconciler) k8sForNamespace(ns string) *kube.Client {
 	return kube.NewClient(ns, d.k8s.Transport)
 }
 
-func (d *deploymentReconciler) readDeployedInstances(ctx context.Context) (map[string]helm.HelmInstance, error) {
+func (d *deploymentReconciler) readDeployedInstances(ctx context.Context) (map[string]helm.HelmInstance, map[string]error, error) {
 	namespaces := d.gatewayNamespaces()
 	if len(namespaces) == 0 {
-		return d.runner.ReadDeployedInstances(ctx, d.gatewayNS())
+		instances, err := d.runner.ReadDeployedInstances(ctx, d.gatewayNS())
+		return instances, nil, err
 	}
 	merged := map[string]helm.HelmInstance{}
+	conflicts := map[string]error{}
 	for _, ns := range namespaces {
 		instances, err := d.runner.ReadDeployedInstances(ctx, ns)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for id, inst := range instances {
+			if conflictErr, conflicted := conflicts[id]; conflicted {
+				conflicts[id] = fmt.Errorf("%w; also present in %s", conflictErr, ns)
+				continue
+			}
 			if existing, exists := merged[id]; exists {
-				return nil, fmt.Errorf("gateway %s exists in multiple namespaces (%s and %s)", id, existing.Namespace, ns)
+				delete(merged, id)
+				conflicts[id] = fmt.Errorf("gateway %s exists in multiple namespaces (%s and %s)", id, existing.Namespace, ns)
+				continue
 			}
 			if inst.Namespace == "" {
 				inst.Namespace = ns
@@ -178,7 +186,7 @@ func (d *deploymentReconciler) readDeployedInstances(ctx context.Context) (map[s
 			merged[id] = inst
 		}
 	}
-	return merged, nil
+	return merged, conflicts, nil
 }
 
 func value(p *string) string {
@@ -417,7 +425,7 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 	if err != nil {
 		return err
 	}
-	current, err := d.readDeployedInstances(ctx)
+	current, conflicts, err := d.readDeployedInstances(ctx)
 	if err != nil {
 		return err
 	}
@@ -438,13 +446,7 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		release, _, err := d.cache.ReadHelmRelease(helm.ReleaseNameForGateway(root.GatewayID))
-		if err != nil {
-			delete(pending, root.GatewayID)
-			report(root.GatewayID, "helm-observation", err)
-			continue
-		}
-		if stage, err := d.convergeGateway(ctx, root, current, release, pending, keys); err != nil {
+		if stage, err := d.convergeRoot(ctx, root, current, conflicts, pending, keys); err != nil {
 			report(root.GatewayID, stage, err)
 		}
 	}
@@ -470,6 +472,19 @@ func (d *deploymentReconciler) tryGatewayMutation(id string) func() {
 		return nil
 	}
 	return func() { d.mutatingGateways.Delete(id) }
+}
+
+func (d *deploymentReconciler) convergeRoot(ctx context.Context, root platformstate.GatewayRoot, current map[string]helm.HelmInstance, conflicts map[string]error, pending pendingReleases, keys *kube.ModelKeySecretEnsurer) (string, error) {
+	if conflictErr := conflicts[root.GatewayID]; conflictErr != nil {
+		delete(pending, root.GatewayID)
+		return "helm-observation", conflictErr
+	}
+	release, _, err := d.cache.ReadHelmRelease(helm.ReleaseNameForGateway(root.GatewayID))
+	if err != nil {
+		delete(pending, root.GatewayID)
+		return "helm-observation", err
+	}
+	return d.convergeGateway(ctx, root, current, release, pending, keys)
 }
 
 func (d *deploymentReconciler) convergeGateway(ctx context.Context, root platformstate.GatewayRoot, current map[string]helm.HelmInstance, release *kube.DecodedHelmRelease, pending pendingReleases, keys *kube.ModelKeySecretEnsurer) (string, error) {

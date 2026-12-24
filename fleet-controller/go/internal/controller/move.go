@@ -120,9 +120,12 @@ func (d *deploymentReconciler) resolveGatewayNamespaceForMove(ctx context.Contex
 		}
 	}
 	if d.runner != nil {
-		current, err := d.readDeployedInstances(ctx)
+		current, conflicts, err := d.readDeployedInstances(ctx)
 		if err != nil {
 			return "", err
+		}
+		if conflictErr := conflicts[id]; conflictErr != nil {
+			return "", conflictErr
 		}
 		if inst, ok := current[id]; ok {
 			return d.targetNamespaceFor(&inst), nil
@@ -775,6 +778,24 @@ func (d *deploymentReconciler) provePriorDestinationPodGone(ctx context.Context,
 	return nil
 }
 
+func containerStatusVerifiedTerminal(raw any) (string, bool) {
+	c, _ := raw.(map[string]any)
+	name := textField(c, "name")
+	if name == "" {
+		return "", false
+	}
+	state, _ := c["state"].(map[string]any)
+	term, _ := state["terminated"].(map[string]any)
+	if len(state) != 1 || strings.TrimSpace(textField(term, "containerID")) == "" {
+		return "", false
+	}
+	finishedAt, err := time.Parse(time.RFC3339Nano, textField(term, "finishedAt"))
+	if err != nil || finishedAt.IsZero() {
+		return "", false
+	}
+	return name, true
+}
+
 func priorPodVerifiedTerminal(obj map[string]any) bool {
 	status, _ := obj["status"].(map[string]any)
 	phase := textField(status, "phase")
@@ -782,24 +803,27 @@ func priorPodVerifiedTerminal(obj map[string]any) bool {
 		return false
 	}
 	statuses, _ := status["containerStatuses"].([]any)
-	finished := map[string]bool{}
+	seen := map[string]bool{}
 	for _, raw := range statuses {
-		c, _ := raw.(map[string]any)
-		name := textField(c, "name")
-		if name != "gateway" && name != "gateway-edge" {
-			continue
-		}
-		state, _ := c["state"].(map[string]any)
-		term, _ := state["terminated"].(map[string]any)
-		if finished[name] || len(state) != 1 || strings.TrimSpace(textField(term, "containerID")) == "" {
+		name, ok := containerStatusVerifiedTerminal(raw)
+		if !ok || seen[name] {
 			return false
 		}
-		if _, err := time.Parse(time.RFC3339Nano, textField(term, "finishedAt")); err != nil {
-			return false
-		}
-		finished[name] = true
+		seen[name] = true
 	}
-	return len(finished) == 2
+	if !seen["gateway"] || !seen["gateway-edge"] {
+		return false
+	}
+	initStatuses, _ := status["initContainerStatuses"].([]any)
+	seenInit := map[string]bool{}
+	for _, raw := range initStatuses {
+		name, ok := containerStatusVerifiedTerminal(raw)
+		if !ok || seenInit[name] {
+			return false
+		}
+		seenInit[name] = true
+	}
+	return true
 }
 
 var controllerName = regexp.MustCompile("^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")

@@ -466,9 +466,9 @@ func TestReconcileInventoriesAndTargetsLegacyControlPlaneRelease(t *testing.T) {
 		DeploymentIntentFingerprint: legacyOpts.DeploymentIntentFingerprint,
 	}
 
-	current, err := d.readDeployedInstances(t.Context())
-	if err != nil {
-		t.Fatalf("readDeployedInstances failed: %v", err)
+	current, conflicts, err := d.readDeployedInstances(t.Context())
+	if err != nil || len(conflicts) != 0 {
+		t.Fatalf("readDeployedInstances failed: err=%v conflicts=%v", err, conflicts)
 	}
 	if !slices.Equal(runner.readNSs, []string{"ctrl-ns-gateways", "ctrl-ns"}) {
 		t.Fatalf("expected inventory across both namespaces, got %v", runner.readNSs)
@@ -532,7 +532,7 @@ func TestReconcileInventoriesAndTargetsLegacyControlPlaneRelease(t *testing.T) {
 
 	// 4. Inventory fails closed if listing the legacy namespace fails.
 	runner.failNS = "ctrl-ns"
-	if _, err := d.readDeployedInstances(t.Context()); err == nil {
+	if _, _, err := d.readDeployedInstances(t.Context()); err == nil {
 		t.Fatal("expected readDeployedInstances to fail closed when ctrl-ns list fails")
 	}
 }
@@ -633,10 +633,28 @@ func TestProvePriorDestinationPodGoneChecksLegacyControlPlaneNamespace(t *testin
 	}
 	legacyErr = nil
 
-	// Verified terminal prior pod in ctrl-ns is accepted.
-	legacyBody = `{"metadata":{"name":"octogee-gateway-shared-b-old","uid":"old-pod-uid"},"status":{"phase":"Failed","containerStatuses":[{"name":"gateway","state":{"terminated":{"containerID":"containerd://gw","finishedAt":"2026-12-24T10:00:00Z"}}},{"name":"gateway-edge","state":{"terminated":{"containerID":"containerd://edge","finishedAt":"2026-12-24T10:00:01Z"}}}]}}`
+	// Verified terminal prior pod in ctrl-ns (including terminated initContainer) is accepted.
+	legacyBody = `{"metadata":{"name":"octogee-gateway-shared-b-old","uid":"old-pod-uid"},"status":{"phase":"Failed","initContainerStatuses":[{"name":"init-home","state":{"terminated":{"containerID":"containerd://init","finishedAt":"2026-12-24T09:59:59Z"}}}],"containerStatuses":[{"name":"gateway","state":{"terminated":{"containerID":"containerd://gw","finishedAt":"2026-12-24T10:00:00Z"}}},{"name":"gateway-edge","state":{"terminated":{"containerID":"containerd://edge","finishedAt":"2026-12-24T10:00:01Z"}}}]}}`
 	if err := d.provePriorDestinationPodGone(t.Context(), prior); err != nil {
 		t.Fatalf("expected verified terminal legacy pod to pass, got %v", err)
+	}
+
+	// Extra non-terminated container alongside terminated gateway/gateway-edge must be rejected.
+	legacyBody = `{"metadata":{"name":"octogee-gateway-shared-b-old","uid":"old-pod-uid"},"status":{"phase":"Failed","containerStatuses":[{"name":"gateway","state":{"terminated":{"containerID":"containerd://gw","finishedAt":"2026-12-24T10:00:00Z"}}},{"name":"gateway-edge","state":{"terminated":{"containerID":"containerd://edge","finishedAt":"2026-12-24T10:00:01Z"}}},{"name":"sidecar","state":{"running":{}}}]}}`
+	if err := d.provePriorDestinationPodGone(t.Context(), prior); !errors.Is(err, errOldDestinationPodPresent) {
+		t.Fatalf("expected non-terminated extra container to be rejected, got %v", err)
+	}
+
+	// Non-terminated initContainer must be rejected.
+	legacyBody = `{"metadata":{"name":"octogee-gateway-shared-b-old","uid":"old-pod-uid"},"status":{"phase":"Failed","initContainerStatuses":[{"name":"init-home","state":{"running":{}}}],"containerStatuses":[{"name":"gateway","state":{"terminated":{"containerID":"containerd://gw","finishedAt":"2026-12-24T10:00:00Z"}}},{"name":"gateway-edge","state":{"terminated":{"containerID":"containerd://edge","finishedAt":"2026-12-24T10:00:01Z"}}}]}}`
+	if err := d.provePriorDestinationPodGone(t.Context(), prior); !errors.Is(err, errOldDestinationPodPresent) {
+		t.Fatalf("expected non-terminated initContainer to be rejected, got %v", err)
+	}
+
+	// Unset zero timestamp (0001-01-01T00:00:00Z) must be rejected.
+	legacyBody = `{"metadata":{"name":"octogee-gateway-shared-b-old","uid":"old-pod-uid"},"status":{"phase":"Failed","containerStatuses":[{"name":"gateway","state":{"terminated":{"containerID":"containerd://gw","finishedAt":"0001-01-01T00:00:00Z"}}},{"name":"gateway-edge","state":{"terminated":{"containerID":"containerd://edge","finishedAt":"2026-12-24T10:00:01Z"}}}]}}`
+	if err := d.provePriorDestinationPodGone(t.Context(), prior); !errors.Is(err, errOldDestinationPodPresent) {
+		t.Fatalf("expected zero finishedAt timestamp to be rejected, got %v", err)
 	}
 
 	// Absent in both namespaces is accepted.
@@ -821,7 +839,15 @@ func TestDisruptionObserverAcceptsLegacyNamespaceEventsAndRejectsUnrelated(t *te
 	}
 }
 
-func TestReadDeployedInstancesFailsClosedOnDuplicateGatewayIDAcrossNamespaces(t *testing.T) {
+func TestReadDeployedInstancesIsolatesDuplicateGatewayConflictFromHealthyGateways(t *testing.T) {
+	tagV1 := "aaaaaaa-oc2026.12.13@sha256:" + strings.Repeat("1", 64)
+	tagV2 := "bbbbbbb-oc2026.12.14@sha256:" + strings.Repeat("2", 64)
+	payloadV2 := map[string]any{
+		"imageRepository":  "reg/octogee-gateway",
+		"imageTag":         tagV2,
+		"gatewayEdgeImage": map[string]any{"imageRepository": "reg/gateway-edge", "imageTag": tagV2},
+	}
+	replicas := 1
 	runner := &multiNSInventoryRunner{
 		byNamespace: map[string]map[string]helm.HelmInstance{
 			"ctrl-ns-gateways": {
@@ -829,6 +855,13 @@ func TestReadDeployedInstancesFailsClosedOnDuplicateGatewayIDAcrossNamespaces(t 
 			},
 			"ctrl-ns": {
 				"gw-dup": {Enabled: true, GatewayID: "gw-dup"},
+				"gw-ok": {
+					Enabled:          true,
+					GatewayID:        "gw-ok",
+					Image:            helm.ImageSpec{Repository: "reg/octogee-gateway", Tag: tagV1},
+					GatewayEdgeImage: &helm.GatewayEdgeImageSpec{ImageRepository: "reg/gateway-edge", ImageTag: tagV1},
+					Replicas:         &replicas,
+				},
 			},
 		},
 	}
@@ -836,9 +869,57 @@ func TestReadDeployedInstancesFailsClosedOnDuplicateGatewayIDAcrossNamespaces(t 
 		runner:           runner,
 		namespace:        "ctrl-ns",
 		gatewayNamespace: "ctrl-ns-gateways",
+		chart:            "/test",
+		chartFP:          "fp-1",
+		beforeWrite:      func(context.Context, platformstate.GatewayRoot) error { return nil },
+		record:           func(context.Context, platformstate.GatewayRoot, helm.UpsertInstanceOpts, bool) error { return nil },
 	}
-	if _, err := d.readDeployedInstances(t.Context()); err == nil || !strings.Contains(err.Error(), "multiple namespaces") {
-		t.Fatalf("expected cross-namespace duplicate gateway error, got %v", err)
+	current, conflicts, err := d.readDeployedInstances(t.Context())
+	if err != nil {
+		t.Fatalf("expected per-ID conflict rather than aborting fleet inventory, got err=%v", err)
+	}
+	if conflicts["gw-dup"] == nil || !strings.Contains(conflicts["gw-dup"].Error(), "multiple namespaces") {
+		t.Fatalf("expected conflict error for gw-dup, got %v", conflicts)
+	}
+	if _, exists := current["gw-dup"]; exists {
+		t.Fatalf("expected duplicated gw-dup to be omitted from current map, got %+v", current["gw-dup"])
+	}
+	okInst, exists := current["gw-ok"]
+	if !exists || okInst.Namespace != "ctrl-ns" {
+		t.Fatalf("expected healthy gw-ok in ctrl-ns to remain available, got %+v (exists=%v)", okInst, exists)
+	}
+
+	// convergeRoot holds ONLY gw-dup with helm-observation error and never upserts it.
+	pending := pendingReleases{"gw-dup": {version: 1}}
+	stage, convErr := d.convergeRoot(t.Context(), platformstate.GatewayRoot{GatewayID: "gw-dup"}, current, conflicts, pending, nil)
+	if stage != "helm-observation" || convErr == nil || !strings.Contains(convErr.Error(), "multiple namespaces") {
+		t.Fatalf("expected convergeRoot to hold duplicated gw-dup, got stage=%q err=%v", stage, convErr)
+	}
+	if _, stillPending := pending["gw-dup"]; stillPending {
+		t.Fatal("expected pending entry for conflicted gw-dup to be cleared")
+	}
+
+	// Healthy gw-ok still reconciles and upserts into ctrl-ns.
+	rootOK := platformstate.GatewayRoot{
+		GatewayID:      "gw-ok",
+		GatewayClass:   "shared",
+		ImageProfile:   "standard",
+		DesiredStatus:  "running",
+		DesiredRelease: 2,
+		LatestRelease:  2,
+		Revision:       "rev-2",
+	}
+	relOK := &platformstate.GatewayRelease{
+		GatewayID:   "gw-ok",
+		Release:     2,
+		Payload:     payloadV2,
+		PayloadHash: helm.CanonicalFingerprint(payloadV2),
+	}
+	if err := d.reconcilePod(t.Context(), rootOK, relOK, &okInst, nil, false); err != nil {
+		t.Fatalf("expected healthy gw-ok to reconcile despite gw-dup conflict, got %v", err)
+	}
+	if len(runner.writes) != 1 || runner.writes[0].GatewayID != "gw-ok" || runner.writes[0].Namespace != "ctrl-ns" {
+		t.Fatalf("expected only healthy gw-ok upsert in ctrl-ns, got %+v", runner.writes)
 	}
 }
 
@@ -1211,6 +1292,52 @@ func TestPodBlockerFindsLegacyPVCAndEventsInControlPlaneNamespace(t *testing.T) 
 	}
 	if !slices.Contains(tr.paths, "GET /api/v1/namespaces/ctrl-ns/events") {
 		t.Fatalf("expected PVC events query in ctrl-ns, got %v", tr.paths)
+	}
+}
+
+func TestPodBlockerEphemeralHomeChecksLegacyNamespaceAndFailsClosedOnContinue(t *testing.T) {
+	const id = "iso-ephemeral-legacy"
+	ephemeralGiB := 10
+	legacyPodsBody := `{"metadata":{},"items":[{"metadata":{"name":"octogee-gateway-` + id + `-0","namespace":"ctrl-ns","labels":{"gateway-id":"` + id + `","gateway-instance":"` + id + `"}},"status":{"conditions":[{"type":"PodScheduled","status":"False","reason":"Unschedulable","message":"insufficient cpu"}]}}]}`
+	tr := &nsRoutingTransport{
+		handler: func(req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+			switch req.Path {
+			case "/api/v1/namespaces/ctrl-ns/pods":
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(legacyPodsBody)}, nil
+			case "/api/v1/nodes":
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(`{"items":[{"metadata":{"name":"amd64-node"}}]}`)}, nil
+			default:
+				return &kube.HTTPResponse{Status: http.StatusNotFound, Body: []byte(`{"message":"not found"}`)}, nil
+			}
+		},
+	}
+
+	k8s := kube.NewClient("ctrl-ns-gateways", tr)
+	d := deploymentReconciler{
+		namespace:        "ctrl-ns",
+		gatewayNamespace: "ctrl-ns-gateways",
+		k8s:              k8s,
+		cache:            kube.NewFleetInformerCache(k8s, time.Now),
+		now:              time.Now,
+	}
+	root := platformstate.GatewayRoot{
+		GatewayID:     id,
+		GatewayClass:  "isolated",
+		DesiredStatus: "running",
+		Allocation:    &platformstate.IsolatedGatewayAllocation{EphemeralHomeGiB: &ephemeralGiB},
+	}
+	msg, err := d.podBlocker(t.Context(), root)
+	if err != nil {
+		t.Fatalf("podBlocker failed for ephemeral-home legacy pod: %v", err)
+	}
+	if !strings.Contains(msg, "insufficient cpu") {
+		t.Fatalf("expected Unschedulable message from legacy ctrl-ns pod, got %q (paths=%v)", msg, tr.paths)
+	}
+
+	// Non-empty continue token on direct pod list must fail closed.
+	legacyPodsBody = `{"metadata":{"continue":"page-2"},"items":[]}`
+	if _, err := d.podBlocker(t.Context(), root); err == nil {
+		t.Fatal("expected podBlocker to fail closed on non-empty continue token")
 	}
 }
 

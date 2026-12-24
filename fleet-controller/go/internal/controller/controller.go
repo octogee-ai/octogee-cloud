@@ -869,9 +869,11 @@ func (d *deploymentReconciler) discoverGatewayNamespaces(ctx context.Context) ma
 	}
 	out := map[string]string{}
 	if d.runner != nil {
-		if deployed, err := d.readDeployedInstances(ctx); err == nil {
+		if deployed, conflicts, err := d.readDeployedInstances(ctx); err == nil {
 			for id, inst := range deployed {
-				out[id] = d.targetNamespaceFor(&inst)
+				if conflicts[id] == nil {
+					out[id] = d.targetNamespaceFor(&inst)
+				}
 			}
 		}
 	}
