@@ -767,10 +767,7 @@ func newUserVerifierFromEnv(db *platformstate.Store) (*userVerifier, error) {
 		provider := strings.ToLower(strings.TrimSpace(os.Getenv("USER_OIDC_REVOCATION_PROVIDER")))
 		explicitURL := strings.TrimSpace(os.Getenv("USER_OIDC_REVOCATION_URL"))
 
-		if explicitURL != "" && provider == "" {
-			return nil, errors.New("USER_OIDC_REVOCATION_PROVIDER is required when USER_OIDC_REVOCATION_URL is set")
-		}
-		if provider == "" && strings.HasPrefix(issuer, googleSecureTokenIssuerPrefix) {
+		if provider == "" && (explicitURL != "" || strings.HasPrefix(issuer, googleSecureTokenIssuerPrefix)) {
 			provider = "google-identity-toolkit"
 		}
 

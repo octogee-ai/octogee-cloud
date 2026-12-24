@@ -24,6 +24,9 @@
 {{- fail (printf "gatewayFleet.isolatedNamespace.enabled requires glm-controller.gatewayNamespace, global.gatewayNamespace, or global.gatewayFleet.isolatedNamespace.enabled to resolve to %q (got %q) so glm-controller receives GATEWAY_NAMESPACE" $gatewayNamespace $effectiveGlmGatewayNs) -}}
 {{- end -}}
 {{- $apiServerCidrs := required "projectRunner.apiServerEgressCidrs is required" (.Values.projectRunner | default dict).apiServerEgressCidrs -}}
+{{- if eq (len $apiServerCidrs) 0 -}}
+{{- fail "projectRunner.apiServerEgressCidrs must contain at least one /32 CIDR when gatewayFleet.isolatedNamespace.enabled is true" -}}
+{{- end -}}
 {{- range $cidr := $apiServerCidrs }}
 {{- if not (hasSuffix "/32" $cidr) }}{{ fail (printf "projectRunner.apiServerEgressCidrs must contain /32 endpoint CIDRs only (got %q)" $cidr) }}{{ end -}}
 {{- if hasPrefix "169.254." $cidr }}{{ fail (printf "projectRunner.apiServerEgressCidrs must not contain link-local CIDRs (got %q)" $cidr) }}{{ end -}}
@@ -358,8 +361,6 @@ kind: NetworkPolicy
 metadata:
   name: octogee-api-from-gateway-namespace-ingress
   namespace: {{ .Release.Namespace }}
-  annotations:
-    "helm.sh/resource-policy": keep
 spec:
   podSelector:
     matchLabels:
@@ -382,8 +383,6 @@ kind: NetworkPolicy
 metadata:
   name: llm-broker-from-gateway-namespace-ingress
   namespace: {{ .Release.Namespace }}
-  annotations:
-    "helm.sh/resource-policy": keep
 spec:
   podSelector:
     matchLabels:
@@ -407,8 +406,6 @@ kind: NetworkPolicy
 metadata:
   name: npm-cache-proxy-from-gateway-namespace-ingress
   namespace: {{ .Release.Namespace }}
-  annotations:
-    "helm.sh/resource-policy": keep
 spec:
   podSelector:
     matchLabels:
@@ -436,8 +433,6 @@ kind: NetworkPolicy
 metadata:
   name: control-plane-to-gateway-namespace-egress
   namespace: {{ .Release.Namespace }}
-  annotations:
-    "helm.sh/resource-policy": keep
 spec:
   podSelector:
     matchExpressions:
@@ -465,8 +460,6 @@ kind: NetworkPolicy
 metadata:
   name: glm-controller-to-gateway-namespace-egress
   namespace: {{ .Release.Namespace }}
-  annotations:
-    "helm.sh/resource-policy": keep
 spec:
   podSelector:
     matchLabels:

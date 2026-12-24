@@ -1164,3 +1164,242 @@ func TestMoveAndMeasureSharedPairAcrossLegacyAndIsolatedNamespaces(t *testing.T)
 		t.Fatalf("expected per-gateway namespaces in probe execs (src=%v dst=%v), got %v", sawSrcProbe, sawDstProbe, probes.invoked)
 	}
 }
+
+func TestPodBlockerFindsLegacyPVCAndEventsInControlPlaneNamespace(t *testing.T) {
+	const id = "iso-legacy-pvc"
+	const pvcName = "octogee-gateway-" + id + "-data"
+	now := time.Date(2026, 12, 24, 12, 10, 0, 0, time.UTC)
+
+	tr := &nsRoutingTransport{
+		handler: func(req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+			switch req.Path {
+			case "/api/v1/namespaces/ctrl-ns-gateways/persistentvolumeclaims/" + pvcName:
+				return &kube.HTTPResponse{Status: http.StatusNotFound, Body: []byte(`{"message":"not found"}`)}, nil
+			case "/api/v1/namespaces/ctrl-ns/persistentvolumeclaims/" + pvcName:
+				return &kube.HTTPResponse{
+					Status: http.StatusOK,
+					Body:   []byte(`{"metadata":{"name":"` + pvcName + `","namespace":"ctrl-ns","uid":"pvc-legacy-uid","creationTimestamp":"2026-12-24T12:00:00Z"},"status":{"phase":"Pending"}}`),
+				}, nil
+			case "/api/v1/namespaces/ctrl-ns/events":
+				return &kube.HTTPResponse{
+					Status: http.StatusOK,
+					Body:   []byte(`{"items":[{"type":"Warning","reason":"ProvisioningFailed","message":"zone quota exceeded","involvedObject":{"uid":"pvc-legacy-uid"}}]}`),
+				}, nil
+			case "/api/v1/namespaces/ctrl-ns/pods":
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(`{"items":[]}`)}, nil
+			default:
+				return &kube.HTTPResponse{Status: http.StatusNotFound, Body: []byte(`{"message":"not found"}`)}, nil
+			}
+		},
+	}
+
+	k8s := kube.NewClient("ctrl-ns-gateways", tr)
+	d := deploymentReconciler{
+		namespace:        "ctrl-ns",
+		gatewayNamespace: "ctrl-ns-gateways",
+		k8s:              k8s,
+		cache:            kube.NewFleetInformerCache(k8s, func() time.Time { return now }),
+		now:              func() time.Time { return now },
+	}
+	root := platformstate.GatewayRoot{GatewayID: id, GatewayClass: "isolated", DesiredStatus: "running"}
+	msg, err := d.podBlocker(t.Context(), root)
+	if err != nil {
+		t.Fatalf("podBlocker failed for legacy control-plane PVC: %v", err)
+	}
+	if !strings.Contains(msg, "ProvisioningFailed: zone quota exceeded") {
+		t.Fatalf("expected legacy Pending PVC warning message, got %q (paths=%v)", msg, tr.paths)
+	}
+	if !slices.Contains(tr.paths, "GET /api/v1/namespaces/ctrl-ns/events") {
+		t.Fatalf("expected PVC events query in ctrl-ns, got %v", tr.paths)
+	}
+}
+
+func TestProcessRestartResolvesLegacyControlPlaneNamespacePod(t *testing.T) {
+	const id = "gw-restart-legacy"
+	tr := &nsRoutingTransport{
+		handler: func(req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+			switch req.Path {
+			case "/api/v1/namespaces/ctrl-ns-gateways/pods":
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(`{"metadata":{},"items":[]}`)}, nil
+			case "/api/v1/namespaces/ctrl-ns/pods":
+				return &kube.HTTPResponse{
+					Status: http.StatusOK,
+					Body:   []byte(`{"metadata":{},"items":[{"metadata":{"name":"octogee-gateway-` + id + `-0","namespace":"ctrl-ns","uid":"restart-pod-uid","labels":{"app":"octogee-gateway","gateway-id":"` + id + `"}},"status":{"phase":"Running"}}]}`),
+				}, nil
+			default:
+				return &kube.HTTPResponse{Status: http.StatusNotFound}, nil
+			}
+		},
+	}
+
+	d := &deploymentReconciler{
+		namespace:        "ctrl-ns",
+		gatewayNamespace: "ctrl-ns-gateways",
+		k8s:              kube.NewClient("ctrl-ns-gateways", tr),
+	}
+	r := processRestart{d: d, op: platformstate.OperationRecord{ID: "op-restart-1"}, id: id, audit: "audit-1"}
+	pod, err := r.pod(t.Context())
+	if err != nil {
+		t.Fatalf("processRestart.pod failed for legacy control-plane pod: %v", err)
+	}
+	if pod.Name != "octogee-gateway-"+id+"-0" || pod.UID != "restart-pod-uid" || pod.Namespace != "ctrl-ns" {
+		t.Fatalf("unexpected resolved pod metadata: %+v", pod)
+	}
+	args := r.sendArgs(pod, "boot-1", 123456789)
+	if len(args) < 4 || args[0] != "-n" || args[1] != "ctrl-ns" || args[2] != "exec" || args[3] != pod.Name {
+		t.Fatalf("expected restart exec args to target ctrl-ns, got %v", args)
+	}
+}
+
+func TestSourceRepairResolvesLegacyControlPlaneNamespace(t *testing.T) {
+	const gw = "shared-repair-legacy"
+	tag := "abcdef0-oc2026.12.16@sha256:" + strings.Repeat("1", 64)
+	edgeTag := "abcdef0@sha256:" + strings.Repeat("2", 64)
+	gwImage := "reg/octogee-gateway:" + tag
+	edgeImage := "reg/gateway-edge:" + edgeTag
+	ctrlTrue := true
+
+	dep := kube.K8sObject{
+		Metadata: kube.ObjectMeta{Name: "octogee-gateway-" + gw, Namespace: "ctrl-ns", UID: "dep-uid", ResourceVersion: "10"},
+		Spec: map[string]any{
+			"replicas": float64(1),
+			"strategy": map[string]any{
+				"type":          "RollingUpdate",
+				"rollingUpdate": map[string]any{"maxSurge": float64(1), "maxUnavailable": float64(0)},
+			},
+			"template": map[string]any{
+				"spec": map[string]any{
+					"containers": []any{
+						map[string]any{"name": "gateway", "image": gwImage},
+						map[string]any{"name": "gateway-edge", "image": edgeImage},
+					},
+				},
+			},
+		},
+	}
+	rs := kube.K8sObject{
+		Metadata: kube.ObjectMeta{
+			Name:            "octogee-gateway-" + gw + "-rs1",
+			Namespace:       "ctrl-ns",
+			UID:             "rs-uid",
+			ResourceVersion: "11",
+			OwnerReferences: []kube.OwnerReference{{Kind: "Deployment", Name: dep.Metadata.Name, UID: dep.Metadata.UID, Controller: &ctrlTrue}},
+		},
+		Spec: map[string]any{"replicas": float64(1)},
+	}
+	pod := kube.K8sObject{
+		Metadata: kube.ObjectMeta{
+			Name:            "octogee-gateway-" + gw + "-rs1-pod",
+			Namespace:       "ctrl-ns",
+			UID:             "pod-uid",
+			ResourceVersion: "12",
+			Labels:          map[string]string{"app": "octogee-gateway", "gateway-id": gw},
+			OwnerReferences: []kube.OwnerReference{{Kind: "ReplicaSet", Name: rs.Metadata.Name, UID: rs.Metadata.UID, Controller: &ctrlTrue}},
+		},
+		Status: map[string]any{"phase": "Running"},
+	}
+
+	tr := &nsRoutingTransport{
+		handler: func(req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+			switch req.Path {
+			case "/api/v1/namespaces/ctrl-ns-gateways/pods":
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(`{"metadata":{},"items":[]}`)}, nil
+			case "/api/v1/namespaces/ctrl-ns/pods":
+				b, _ := json.Marshal(kube.K8sList[kube.K8sObject]{Items: []kube.K8sObject{pod}})
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: b}, nil
+			case "/apis/apps/v1/namespaces/ctrl-ns/replicasets/" + rs.Metadata.Name:
+				b, _ := json.Marshal(rs)
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: b}, nil
+			case "/apis/apps/v1/namespaces/ctrl-ns/deployments/" + dep.Metadata.Name:
+				b, _ := json.Marshal(dep)
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: b}, nil
+			default:
+				return &kube.HTTPResponse{Status: http.StatusNotFound, Body: []byte(`{"message":"not found"}`)}, nil
+			}
+		},
+	}
+
+	patchRunner := &recordingProbeRunner{proof: "deployment.apps/" + dep.Metadata.Name}
+	d := &deploymentReconciler{
+		namespace:        "ctrl-ns",
+		gatewayNamespace: "ctrl-ns-gateways",
+		k8s:              kube.NewClient("ctrl-ns-gateways", tr),
+	}
+	r := &sourceRepair{
+		d:      d,
+		gw:     gw,
+		images: recoveryMap{"gateway": gwImage, "gateway-edge": edgeImage},
+		run:    patchRunner,
+	}
+
+	w, err := r.workload(t.Context())
+	if err != nil {
+		t.Fatalf("sourceRepair.workload failed for legacy control-plane gateway: %v", err)
+	}
+	if r.ns != "ctrl-ns" || w.dep.Metadata.Namespace != "ctrl-ns" || w.rs.Metadata.Namespace != "ctrl-ns" || w.pod.Metadata.Namespace != "ctrl-ns" {
+		t.Fatalf("expected sourceRepair to pin ctrl-ns, got r.ns=%q workload=%+v", r.ns, w)
+	}
+	if err := r.patchObject(t.Context(), "deployment", w.dep, []recoveryMap{{"op": "add", "path": "/spec/paused", "value": true}}); err != nil {
+		t.Fatalf("sourceRepair.patchObject failed: %v", err)
+	}
+	if len(patchRunner.invoked) != 1 || len(patchRunner.invoked[0]) < 3 || patchRunner.invoked[0][0] != "-n" || patchRunner.invoked[0][1] != "ctrl-ns" || patchRunner.invoked[0][2] != "patch" {
+		t.Fatalf("expected kubectl patch in ctrl-ns, got %v", patchRunner.invoked)
+	}
+	receipt := recoveryMap{"workload": w.identity()}
+	if err := r.checkResumed(w.dep, receipt); err != nil {
+		t.Fatalf("expected checkResumed to accept unpaused legacy deployment in ctrl-ns, got %v", err)
+	}
+}
+
+func TestHeartbeatPollerResolvesPerGatewayNamespace(t *testing.T) {
+	runner := &multiNSInventoryRunner{
+		byNamespace: map[string]map[string]helm.HelmInstance{
+			"ctrl-ns-gateways": {
+				"gw-iso": {Enabled: true, GatewayID: "gw-iso"},
+			},
+			"ctrl-ns": {
+				"gw-legacy": {Enabled: true, GatewayID: "gw-legacy"},
+			},
+		},
+	}
+	d := &deploymentReconciler{
+		namespace:        "ctrl-ns",
+		gatewayNamespace: "ctrl-ns-gateways",
+		runner:           runner,
+	}
+	discovered := d.discoverGatewayNamespaces(t.Context())
+	if discovered["gw-legacy"] != "ctrl-ns" || discovered["gw-iso"] != "ctrl-ns-gateways" {
+		t.Fatalf("unexpected discovered namespaces from Helm inventory: %v", discovered)
+	}
+	legacyURL := fleetURL(platformstate.FleetRegistryRecord{GatewayID: "gw-legacy"}, discovered["gw-legacy"], "3003")
+	isoURL := fleetURL(platformstate.FleetRegistryRecord{GatewayID: "gw-iso"}, discovered["gw-iso"], "3003")
+	if legacyURL != "http://octogee-gateway-gw-legacy.ctrl-ns.svc.cluster.local:3003" {
+		t.Fatalf("unexpected legacy heartbeat URL: %s", legacyURL)
+	}
+	if isoURL != "http://octogee-gateway-gw-iso.ctrl-ns-gateways.svc.cluster.local:3003" {
+		t.Fatalf("unexpected isolated heartbeat URL: %s", isoURL)
+	}
+
+	// Also verify pod-based fallback discovery when Helm runner is absent.
+	tr := &nsRoutingTransport{
+		handler: func(req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+			switch req.Path {
+			case "/api/v1/namespaces/ctrl-ns-gateways/pods":
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(`{"items":[{"metadata":{"name":"octogee-gateway-gw-iso-0","labels":{"gateway-id":"gw-iso"}}}]}`)}, nil
+			case "/api/v1/namespaces/ctrl-ns/pods":
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(`{"items":[{"metadata":{"name":"octogee-gateway-gw-legacy-0","labels":{"gateway-id":"gw-legacy"}}}]}`)}, nil
+			default:
+				return &kube.HTTPResponse{Status: http.StatusNotFound}, nil
+			}
+		},
+	}
+	dPodsOnly := &deploymentReconciler{
+		namespace:        "ctrl-ns",
+		gatewayNamespace: "ctrl-ns-gateways",
+		k8s:              kube.NewClient("ctrl-ns-gateways", tr),
+	}
+	podDiscovered := dPodsOnly.discoverGatewayNamespaces(t.Context())
+	if podDiscovered["gw-legacy"] != "ctrl-ns" || podDiscovered["gw-iso"] != "ctrl-ns-gateways" {
+		t.Fatalf("unexpected discovered namespaces from pod fallback: %v", podDiscovered)
+	}
+}

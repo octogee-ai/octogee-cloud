@@ -862,12 +862,65 @@ func (rt *Runtime) drain() {
 	}
 }
 
+func (d *deploymentReconciler) discoverGatewayNamespaces(ctx context.Context) map[string]string {
+	namespaces := d.gatewayNamespaces()
+	if len(namespaces) <= 1 {
+		return nil
+	}
+	out := map[string]string{}
+	if d.runner != nil {
+		if deployed, err := d.readDeployedInstances(ctx); err == nil {
+			for id, inst := range deployed {
+				out[id] = d.targetNamespaceFor(&inst)
+			}
+		}
+	}
+	if d.k8s != nil {
+		podNS := map[string]string{}
+		ambiguous := map[string]bool{}
+		for _, ns := range namespaces {
+			list, err := d.k8s.ListResources(ctx, "v1", "Pod", ns, "app=octogee-gateway")
+			if err != nil || list == nil {
+				continue
+			}
+			for _, p := range list.Items {
+				id := valueOr(p.Metadata.Labels["gateway-id"], p.Metadata.Labels["octogee.io/gateway-id"])
+				if id == "" {
+					continue
+				}
+				if prev, ok := podNS[id]; ok && prev != ns {
+					ambiguous[id] = true
+				} else {
+					podNS[id] = ns
+				}
+			}
+		}
+		for id, ns := range podNS {
+			if !ambiguous[id] && out[id] == "" {
+				out[id] = ns
+			}
+		}
+	}
+	return out
+}
+
 func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heartbeat.PollerDeps {
-	store, namespace, nowFn := d.store, d.gatewayNS(), d.now
+	store, nowFn := d.store, d.now
 	port := valueOr(d.env["FLEET_CONTROLLER_PORT"], "3003")
 	var records map[string]platformstate.FleetRegistryRecord
 	var isolated map[string]bool
-	client := &heartbeat.FleetStateClient{PrivateKey: d.env["FLEET_CONTROLLER_PRIVATE_KEY"], ResolveBaseURL: func(id string) string { return fleetURL(records[id], namespace, port) }, Logger: logger, Now: nowFn}
+	var nsMu sync.RWMutex
+	var gatewayNSByID map[string]string
+	resolveNS := func(id string) string {
+		nsMu.RLock()
+		ns := gatewayNSByID[id]
+		nsMu.RUnlock()
+		if ns != "" {
+			return ns
+		}
+		return d.gatewayNS()
+	}
+	client := &heartbeat.FleetStateClient{PrivateKey: d.env["FLEET_CONTROLLER_PRIVATE_KEY"], ResolveBaseURL: func(id string) string { return fleetURL(records[id], resolveNS(id), port) }, Logger: logger, Now: nowFn}
 	return heartbeat.PollerDeps{
 		ListGatewayIDs: func(ctx context.Context) ([]string, error) {
 			roots, err := store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
@@ -884,6 +937,10 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			for _, rec := range runtimes {
 				records[rec.GatewayID] = rec
 			}
+			discoveredNS := d.discoverGatewayNamespaces(ctx)
+			nsMu.Lock()
+			gatewayNSByID = discoveredNS
+			nsMu.Unlock()
 			for _, root := range roots {
 				if rec, ok := records[root.GatewayID]; ok && rec.Lifecycle != "retired" && (root.DesiredStatus == "running" || root.DesiredStatus == "draining") {
 					isolated[root.GatewayID] = root.GatewayClass == "isolated"
@@ -896,9 +953,10 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 		OwnsEviction:    func(_ context.Context, id string) (bool, error) { return isolated[id], nil },
 		EvictSlug:       d.evictDeparted,
 		WriteHeartbeat: func(ctx context.Context, id string, rec heartbeat.GatewayHeartbeatRecord) error {
-			report := heartbeatReport(id, namespace, rec)
+			ns := resolveNS(id)
+			report := heartbeatReport(id, ns, rec)
 			if runtime := records[id]; value(runtime.Runtime) == "gce-vm" {
-				report["internalUrl"] = fleetURL(runtime, namespace, "18789")
+				report["internalUrl"] = fleetURL(runtime, ns, "18789")
 			}
 			if sameHeartbeat(records[id].Heartbeat, report, nowFn().UnixMilli()) {
 				return nil

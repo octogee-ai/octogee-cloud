@@ -694,10 +694,19 @@ func TestUserVerifierFromEnvRevocationConfiguration(t *testing.T) {
 	}
 	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "")
 
-	// Explicit URL without provider must fail closed at startup to prevent protocol mismatch on upgrade.
+	// Legacy explicit USER_OIDC_REVOCATION_URL with empty USER_OIDC_REVOCATION_PROVIDER defaults
+	// to google-identity-toolkit for backwards compatibility during rolling upgrades.
 	t.Setenv("USER_OIDC_REVOCATION_URL", "https://identity.example.test/v1/revocation")
-	if _, err := UserVerifierFromEnv(nil); err == nil {
-		t.Fatal("expected USER_OIDC_REVOCATION_URL without USER_OIDC_REVOCATION_PROVIDER to be rejected")
+	legacyURLV, err := newUserVerifierFromEnv(nil)
+	if err != nil {
+		t.Fatalf("expected legacy USER_OIDC_REVOCATION_URL with empty provider to default to google-identity-toolkit, got %v", err)
+	}
+	legacyURLCached, ok := legacyURLV.revocationChecker.(*CachedRevocationChecker)
+	if !ok {
+		t.Fatalf("expected CachedRevocationChecker for legacy revocation URL, got %T", legacyURLV.revocationChecker)
+	}
+	if _, ok := legacyURLCached.inner.(*GoogleIdentityToolkitRevocationChecker); !ok {
+		t.Fatalf("expected GoogleIdentityToolkitRevocationChecker for legacy revocation URL, got %T", legacyURLCached.inner)
 	}
 
 	// Provider=http without URL must fail closed.

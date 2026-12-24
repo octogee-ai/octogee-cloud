@@ -162,14 +162,21 @@ describe("upstream runtime security primitives", () => {
         ["gateway-namespace-workload-identity-egress", gwNs],
         ["gateway-namespace-egress", gwNs],
         ["gateway-namespace-ingress", gwNs],
-        ["octogee-api-from-gateway-namespace-ingress", "octogee-local"],
-        ["llm-broker-from-gateway-namespace-ingress", "octogee-local"],
-        ["control-plane-to-gateway-namespace-egress", "octogee-local"],
-        ["glm-controller-to-gateway-namespace-egress", "octogee-local"],
       ] as const) {
         const np = findParsed(docs, "NetworkPolicy", policyName, policyNs);
         expect(np, `missing NetworkPolicy ${policyName} in ${policyNs}`).toBeDefined();
         expect(np!.metadata.annotations?.["helm.sh/resource-policy"]).toBe("keep");
+      }
+
+      for (const policyName of [
+        "octogee-api-from-gateway-namespace-ingress",
+        "llm-broker-from-gateway-namespace-ingress",
+        "control-plane-to-gateway-namespace-egress",
+        "glm-controller-to-gateway-namespace-egress",
+      ] as const) {
+        const np = findParsed(docs, "NetworkPolicy", policyName, "octogee-local");
+        expect(np, `missing release-namespace NetworkPolicy ${policyName}`).toBeDefined();
+        expect(np!.metadata.annotations?.["helm.sh/resource-policy"]).toBeUndefined();
       }
 
       const ingress = findParsed(docs, "NetworkPolicy", "gateway-namespace-ingress", gwNs);
@@ -205,7 +212,7 @@ describe("upstream runtime security primitives", () => {
       ).toThrow(/GATEWAY_NAMESPACE/);
     });
 
-    it("fails with required-value error when projectRunner is omitted under isolatedNamespace", () => {
+    it("fails with required-value error when projectRunner is omitted or apiServerEgressCidrs is empty under isolatedNamespace", () => {
       const noProjectRunnerSets = Object.fromEntries(
         Object.entries(BASE_ISO_SETS).filter(([key]) => !key.startsWith("projectRunner.")),
       );
@@ -216,6 +223,14 @@ describe("upstream runtime security primitives", () => {
           sets: noProjectRunnerSets,
         }),
       ).toThrow(/projectRunner\.apiServerEgressCidrs is required/);
+
+      expect(() =>
+        chart.helmTemplate({
+          namespace: "octogee-local",
+          extraValues: "projectRunner:\n  apiServerEgressCidrs: []\n",
+          sets: noProjectRunnerSets,
+        }),
+      ).toThrow(/projectRunner\.apiServerEgressCidrs must contain at least one \/32 CIDR/);
     });
 
     it("supports generic extraIngressPeerApps without hardcoding closed-product names", () => {
