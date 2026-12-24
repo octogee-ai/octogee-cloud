@@ -614,7 +614,7 @@ func retirementPodStatusSeverity(status kube.GatewayPodDiagnosticsStatus) int {
 	}
 }
 
-func (d *deploymentReconciler) observeRetirementPods(ctx context.Context, id string) (kube.GatewayPodDiagnostics, error) {
+func (d *deploymentReconciler) observeGatewayPods(ctx context.Context, id string) (kube.GatewayPodDiagnostics, error) {
 	if d.k8s == nil {
 		return kube.GatewayPodDiagnostics{Status: kube.PodStatusUnknown}, errors.New("gateway namespace unavailable")
 	}
@@ -640,7 +640,12 @@ func (d *deploymentReconciler) observeRetirementPods(ctx context.Context, id str
 		}
 		merged.TotalPods += obs.TotalPods
 		merged.ReadyPods += obs.ReadyPods
+		merged.TotalRestarts += obs.TotalRestarts
+		merged.SpotPods += obs.SpotPods
+		merged.OnDemandPods += obs.OnDemandPods
+		merged.UnknownCapacityPods += obs.UnknownCapacityPods
 		merged.Pods = append(merged.Pods, obs.Pods...)
+		merged.ReplicaSets = append(merged.ReplicaSets, obs.ReplicaSets...)
 		if retirementPodStatusSeverity(obs.Status) > retirementPodStatusSeverity(merged.Status) {
 			merged.Status = obs.Status
 		}
@@ -649,6 +654,10 @@ func (d *deploymentReconciler) observeRetirementPods(ctx context.Context, id str
 		merged.Status = kube.PodStatusNotReady
 	}
 	return merged, nil
+}
+
+func (d *deploymentReconciler) observeRetirementPods(ctx context.Context, id string) (kube.GatewayPodDiagnostics, error) {
+	return d.observeGatewayPods(ctx, id)
 }
 
 // A foreground Helm uninstall can return while a terminating pod is

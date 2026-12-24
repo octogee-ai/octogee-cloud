@@ -1663,3 +1663,100 @@ func TestConvergeRootReadsFailedAndPendingLegacyHelmReleaseDirectly(t *testing.T
 		t.Fatalf("expected convergeRoot to hold pending-upgrade legacy release, got stage=%q err=%v", stage, err)
 	}
 }
+
+func TestObserveGatewayPodsAggregatesLegacyAndIsolatedNamespaces(t *testing.T) {
+	tr := &nsRoutingTransport{
+		handler: func(req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+			switch req.Path {
+			case "/api/v1/namespaces/ctrl-ns-gateways/pods":
+				return &kube.HTTPResponse{
+					Status: http.StatusOK,
+					Body:   []byte(`{"metadata":{"resourceVersion":"31"},"items":[{"metadata":{"name":"octogee-gateway-gw-dual-iso","namespace":"ctrl-ns-gateways","uid":"uid-iso","labels":{"app":"octogee-gateway","gateway-id":"gw-dual"}},"spec":{"containers":[{"name":"gateway"}]},"status":{"phase":"Running","containerStatuses":[{"name":"gateway","ready":true,"restartCount":2}]}}]}`),
+				}, nil
+			case "/api/v1/namespaces/ctrl-ns/pods":
+				return &kube.HTTPResponse{
+					Status: http.StatusOK,
+					Body:   []byte(`{"metadata":{"resourceVersion":"32"},"items":[{"metadata":{"name":"octogee-gateway-gw-dual-legacy","namespace":"ctrl-ns","uid":"uid-legacy","labels":{"app":"octogee-gateway","gateway-id":"gw-dual"}},"spec":{"containers":[{"name":"gateway"}]},"status":{"phase":"Running","containerStatuses":[{"name":"gateway","ready":true,"restartCount":1}]}}]}`),
+				}, nil
+			default:
+				return &kube.HTTPResponse{Status: http.StatusNotFound}, nil
+			}
+		},
+	}
+
+	d := deploymentReconciler{
+		namespace:        "ctrl-ns",
+		gatewayNamespace: "ctrl-ns-gateways",
+		k8s:              kube.NewClient("ctrl-ns-gateways", tr),
+	}
+	obs, err := d.observeGatewayPods(t.Context(), "gw-dual")
+	if err != nil {
+		t.Fatalf("observeGatewayPods failed: %v", err)
+	}
+	if obs.TotalPods != 2 || obs.ReadyPods != 2 || obs.TotalRestarts != 3 || obs.Status != kube.PodStatusReady {
+		t.Fatalf("expected aggregated observation of both pods, got %+v", obs)
+	}
+	names := []string{obs.Pods[0].Name, obs.Pods[1].Name}
+	if !slices.Contains(names, "octogee-gateway-gw-dual-iso") || !slices.Contains(names, "octogee-gateway-gw-dual-legacy") {
+		t.Fatalf("expected pods from both namespaces, got %v", names)
+	}
+}
+
+func TestObserveReconcilePodsAndReplicasFallBackToLegacyControlPlaneNamespace(t *testing.T) {
+	const id = "gw-legacy-live"
+	legacyPodsBody := `{"metadata":{"resourceVersion":"41"},"items":[{"metadata":{"name":"octogee-gateway-` + id + `-0","namespace":"ctrl-ns","uid":"legacy-live-uid","labels":{"app":"octogee-gateway","gateway-id":"` + id + `"}},"status":{"phase":"Running"}}]}`
+	tr := &nsRoutingTransport{
+		handler: func(req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+			switch req.Path {
+			case "/api/v1/namespaces/ctrl-ns/pods":
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(legacyPodsBody)}, nil
+			case "/apis/apps/v1/namespaces/ctrl-ns/deployments/octogee-gateway-" + id:
+				return &kube.HTTPResponse{
+					Status: http.StatusOK,
+					Body:   []byte(`{"metadata":{"name":"octogee-gateway-` + id + `","namespace":"ctrl-ns"},"spec":{"replicas":1},"status":{"availableReplicas":1}}`),
+				}, nil
+			default:
+				return &kube.HTTPResponse{Status: http.StatusNotFound, Body: []byte(`{"message":"not found"}`)}, nil
+			}
+		},
+	}
+
+	k8s := kube.NewClient("ctrl-ns-gateways", tr)
+	// Informer cache watches ctrl-ns-gateways and has no entries for gw-legacy-live.
+	cache := kube.NewFleetInformerCache(k8s, time.Now)
+	cache.ApplyWatchEvent("Pod", kube.WatchEvent[kube.K8sObject]{Type: "DELETED", Object: kube.K8sObject{Metadata: kube.ObjectMeta{Name: "dummy"}}})
+
+	d := deploymentReconciler{
+		namespace:        "ctrl-ns",
+		gatewayNamespace: "ctrl-ns-gateways",
+		k8s:              k8s,
+		cache:            cache,
+	}
+
+	// Legacy release resolves targetNS=ctrl-ns, bypassing the ctrl-ns-gateways cache and reading live pods + deployment.
+	current := map[string]helm.HelmInstance{
+		id: {Enabled: true, GatewayID: id, Namespace: "ctrl-ns"},
+	}
+	inst := current[id]
+	targetNS := d.targetNamespaceFor(&inst)
+	if targetNS != "ctrl-ns" {
+		t.Fatalf("expected targetNS=ctrl-ns, got %q", targetNS)
+	}
+	pods, err := d.observeReconcilePods(t.Context(), targetNS, id)
+	if err != nil {
+		t.Fatalf("observeReconcilePods failed for legacy ctrl-ns: %v", err)
+	}
+	if len(pods) != 1 || pods[0].Metadata.UID != "legacy-live-uid" {
+		t.Fatalf("expected live pod from ctrl-ns, got %+v", pods)
+	}
+	desired, available, ready, ok, err := d.readDeploymentReplicasForNamespace(t.Context(), targetNS, "octogee-gateway-"+id)
+	if err != nil || !ok || desired != 1 || available != 1 || !ready {
+		t.Fatalf("expected ready 1/1 legacy deployment in ctrl-ns, got desired=%d available=%d ready=%v ok=%v err=%v", desired, available, ready, ok, err)
+	}
+
+	// Non-empty continue token on live pod fallback must fail closed.
+	legacyPodsBody = `{"metadata":{"continue":"page-2"},"items":[]}`
+	if _, err := d.observeReconcilePods(t.Context(), targetNS, id); err == nil {
+		t.Fatal("expected observeReconcilePods to fail closed on non-empty continue token")
+	}
+}

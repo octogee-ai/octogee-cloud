@@ -469,10 +469,17 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 
 	var diagBatch func(context.Context, []string) (map[string]kube.GatewayPodDiagnostics, error)
 	if informerCache != nil {
-		diagBatch = func(_ context.Context, ids []string) (map[string]kube.GatewayPodDiagnostics, error) {
+		diagBatch = func(ctx context.Context, ids []string) (map[string]kube.GatewayPodDiagnostics, error) {
 			out := make(map[string]kube.GatewayPodDiagnostics, len(ids))
+			multiNS := gatewayNamespace != "" && gatewayNamespace != namespace
 			for _, id := range ids {
 				if diag, ok := informerCache.ReadGatewayPodDiagnostics(id); ok && diag != nil {
+					if multiNS && diag.TotalPods == 0 && diag.Status == kube.PodStatusMissing && k8sClient != nil {
+						if legacy, err := k8sClient.ObserveGatewayPodsInNamespace(ctx, namespace, id); err == nil && (legacy.TotalPods > 0 || legacy.Status != kube.PodStatusMissing) {
+							out[id] = legacy
+							continue
+						}
+					}
 					out[id] = *diag
 				}
 			}
@@ -721,7 +728,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			ControllerStartedAt:            startedAtMs,
 			PlatformArtifact:               platformArtifact,
 			InstalledSharedRelease:         deployments.installedSharedRelease,
-			ObserveGatewayPods:             gatewayK8sClient.ObserveGatewayPods,
+			ObserveGatewayPods:             deployments.observeGatewayPods,
 			ReadGatewayPodDiagnosticsBatch: diagBatch,
 			ReviewBuilderOwnerProduct:      reviewProduct,
 			ReviewBuilderOwnerOpenShell:    reviewOpenShellProduct,

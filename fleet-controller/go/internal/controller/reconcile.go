@@ -536,10 +536,67 @@ func (d *deploymentReconciler) convergeGateway(ctx context.Context, root platfor
 	return "gateway", d.reconcile(ctx, root, current)
 }
 
+func (d *deploymentReconciler) observeReconcilePods(ctx context.Context, targetNS, id string) ([]kube.K8sObject, error) {
+	if d.cache != nil && d.cache.NamespaceName() == targetNS {
+		return d.cache.ListGatewayPods(id), nil
+	}
+	if d.k8s == nil {
+		return nil, errors.New("gateway pod observation unavailable for namespace " + targetNS)
+	}
+	list, err := d.k8s.ListResources(ctx, "v1", "Pod", targetNS, "app=octogee-gateway,gateway-id="+id)
+	if err != nil {
+		return nil, err
+	}
+	if list == nil || list.Items == nil || list.Metadata.Continue != "" {
+		return nil, errors.New("incomplete gateway pod observation")
+	}
+	return list.Items, nil
+}
+
+func deploymentReplicas(dep kube.K8sObject) (desired int, available int, ready bool) {
+	desired = 1
+	if dep.Spec["replicas"] != nil {
+		desired = int(number(dep.Spec["replicas"]))
+	}
+	available = int(number(dep.Status["availableReplicas"]))
+	ready = available >= desired && desired > 0
+	return desired, available, ready
+}
+
+func (d *deploymentReconciler) readDeploymentReplicasForNamespace(ctx context.Context, targetNS, name string) (desired int, available int, ready bool, ok bool, err error) {
+	if d.cache != nil && d.cache.NamespaceName() == targetNS {
+		desired, available, ready, ok = d.cache.ReadDeploymentReplicas(name)
+		return desired, available, ready, ok, nil
+	}
+	if d.k8s == nil {
+		return 0, 0, false, false, errors.New("deployment observation unavailable for namespace " + targetNS)
+	}
+	path, err := kube.ResourcePath("apps/v1", "Deployment", targetNS, name)
+	if err != nil {
+		return 0, 0, false, false, err
+	}
+	var dep kube.K8sObject
+	found, err := d.k8s.Get(ctx, path, &dep)
+	if err != nil || !found {
+		return 0, 0, false, false, err
+	}
+	desired, available, ready = deploymentReplicas(dep)
+	return desired, available, ready, true, nil
+}
+
 func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate.GatewayRoot, current map[string]helm.HelmInstance) error {
 	id := root.GatewayID
-	_, installed := current[id]
-	pods := d.cache.ListGatewayPods(id)
+	var observed *helm.HelmInstance
+	installed := false
+	if item, ok := current[id]; ok {
+		observed = &item
+		installed = true
+	}
+	targetNS := d.targetNamespaceFor(observed)
+	pods, err := d.observeReconcilePods(ctx, targetNS, id)
+	if err != nil {
+		return err
+	}
 	rt, err := d.stampRuntime(ctx, root, installed || len(pods) > 0)
 	if err != nil {
 		return err
@@ -557,11 +614,6 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	if rel == nil {
 		return convergence.ErrMissingReleasePayload
 	}
-	var observed *helm.HelmInstance
-	if item, ok := current[id]; ok {
-		observed = &item
-	}
-	targetNS := d.targetNamespaceFor(observed)
 	if err := d.recordClusterObservation(withGatewayNamespace(ctx, targetNS), rt, pods); err != nil {
 		return err
 	}
@@ -584,7 +636,10 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	if held, err := d.holdDrainingRepair(ctx, root, rel); held || err != nil {
 		return err
 	}
-	desired, available, ready, ok := d.cache.ReadDeploymentReplicas("octogee-gateway-" + id)
+	desired, available, ready, ok, err := d.readDeploymentReplicasForNamespace(ctx, targetNS, "octogee-gateway-"+id)
+	if err != nil {
+		return err
+	}
 	if root.DesiredStatus == "paused" && observed != nil && observed.Replicas != nil && *observed.Replicas == 0 && (!ok || desired != 0 || available != 0 || len(pods) != 0) {
 		return errors.New("waiting for paused deployment to drain")
 	}
@@ -623,8 +678,9 @@ func (d *deploymentReconciler) recordClusterObservation(ctx context.Context, rt 
 	if ready > 0 {
 		status = "ready"
 	}
+	targetNS := d.effectiveGatewayNS(ctx)
 	diag := kube.GatewayPodDiagnostics{}
-	if d.cache != nil {
+	if d.cache != nil && d.cache.NamespaceName() == targetNS {
 		snapshot, ok := d.cache.ReadGatewayPodDiagnostics(rt.GatewayID)
 		if !ok {
 			return nil
