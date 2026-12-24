@@ -327,7 +327,27 @@ func (c TrustedCatalog) EraseBoundSchemas(ctx context.Context, tx pgx.Tx, e Eras
 			if err := LockSharedCatalog(ctx, tx); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, "REVOKE CREATE ON DATABASE "+schemaIdentifier(db)+" FROM "+schemaIdentifier(e.Owner)); err != nil {
+			var hasRemainingObjects bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (
+				SELECT 1 FROM pg_roles r
+				WHERE r.rolname = $1
+				  AND (
+				      EXISTS (SELECT 1 FROM pg_namespace n WHERE n.nspowner = r.oid)
+				   OR EXISTS (SELECT 1 FROM pg_class c WHERE c.relowner = r.oid)
+				   OR EXISTS (SELECT 1 FROM pg_proc p WHERE p.proowner = r.oid)
+				   OR EXISTS (SELECT 1 FROM pg_ts_config t WHERE t.cfgowner = r.oid)
+				  )
+			)`, e.Owner).Scan(&hasRemainingObjects); err != nil {
+				return err
+			}
+			if hasRemainingObjects {
+				return errors.New("unexpected database objects still owned by builder role")
+			}
+			ownerIdent := schemaIdentifier(e.Owner)
+			if _, err := tx.Exec(ctx, "REVOKE ALL ON DATABASE "+schemaIdentifier(db)+" FROM "+ownerIdent); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, "DROP ROLE IF EXISTS "+ownerIdent); err != nil {
 				return err
 			}
 		}

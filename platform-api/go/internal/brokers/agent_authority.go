@@ -64,6 +64,58 @@ type AgentChat struct {
 	Limiter      *middleware.RateLimiter
 }
 
+type agentChatRequestContext struct {
+	present           bool
+	requesterSenderID string
+	nativeChannelID   string
+	accountID         string
+}
+
+func parseAgentChatRequestContext(body record, slug, pid string) (agentChatRequestContext, int) {
+	raw, exists := body["requestContext"]
+	if !exists {
+		return agentChatRequestContext{}, 0
+	}
+	rc, ok := raw.(map[string]any)
+	if !ok || rc == nil {
+		return agentChatRequestContext{}, http.StatusForbidden
+	}
+	rawSender, hasSender := rc["requesterSenderId"]
+	senderStr, senderOK := rawSender.(string)
+	reqSender := strings.TrimSpace(senderStr)
+	if !hasSender || !senderOK || !mmPostIDRe.MatchString(reqSender) {
+		return agentChatRequestContext{}, http.StatusForbidden
+	}
+	var nativeCh string
+	if rawCh, hasCh := rc["nativeChannelId"]; hasCh && rawCh != nil {
+		chStr, chOK := rawCh.(string)
+		if !chOK {
+			return agentChatRequestContext{}, http.StatusForbidden
+		}
+		nativeCh = strings.TrimSpace(chStr)
+		if nativeCh != "" && !mmPostIDRe.MatchString(nativeCh) {
+			return agentChatRequestContext{}, http.StatusForbidden
+		}
+	}
+	var accID string
+	if rawAcc, hasAcc := rc["accountId"]; hasAcc && rawAcc != nil {
+		accStr, accOK := rawAcc.(string)
+		if !accOK {
+			return agentChatRequestContext{}, http.StatusForbidden
+		}
+		accID = strings.TrimSpace(accStr)
+		if accID != "" && accID != agentAccount(slug, pid) {
+			return agentChatRequestContext{}, http.StatusForbidden
+		}
+	}
+	return agentChatRequestContext{
+		present:           true,
+		requesterSenderID: reqSender,
+		nativeChannelID:   nativeCh,
+		accountID:         accID,
+	}, 0
+}
+
 func (h AgentChat) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	b, ok := middleware.BoundTenantFromContext(r.Context())
@@ -82,13 +134,80 @@ func (h AgentChat) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	agent := stringValue(body["agentId"])
-	d := h.Runtime
-	ctx := r.Context()
-	u, err := d.agentOwner(ctx, b.GatewayID, slug)
-	if err != nil || u == nil || b.OwnerUID != "" && b.OwnerUID != u.UID || body["gatewayId"] != nil && body["gatewayId"] != b.GatewayID || u.OpenClaw.AgentID != agent && !slices.Contains(u.Agents.AgentIDs, agent) || !d.ownerWorkspace(ctx, u, agent) {
+	agentSlug, pid, agentOK := slugFromAgentID(agent)
+	if !agentOK || agentSlug != slug {
 		server.WriteError(w, 403, "forbidden")
 		return
 	}
+	d := h.Runtime
+	ctx := r.Context()
+	u, err := d.agentOwnerForBound(ctx, b, slug)
+	if err != nil || u == nil || b.OwnerUID != "" && b.OwnerUID != u.UID || body["gatewayId"] != nil && body["gatewayId"] != b.GatewayID || u.OpenClaw.AgentID != agent && !slices.Contains(u.Agents.AgentIDs, agent) || !d.ownerWorkspace(ctx, u, "octogee-"+slug+"-coach") {
+		server.WriteError(w, 403, "forbidden")
+		return
+	}
+
+	reqCtx, status := parseAgentChatRequestContext(body, slug, pid)
+	if status == http.StatusBadRequest {
+		server.WriteError(w, 400, "invalid_request")
+		return
+	}
+	if status != 0 {
+		server.WriteError(w, 403, "forbidden")
+		return
+	}
+
+	// Shared gateways (b.OwnerUID == "") and project-scoped agents (pid != "")
+	// must always supply attested requestContext; never allow ambiguous unattributed turns.
+	if b.OwnerUID == "" && (!reqCtx.present || reqCtx.requesterSenderID == "") {
+		server.WriteError(w, 403, "forbidden")
+		return
+	}
+	if pid != "" {
+		if r.URL.Path == "/agent/set-coach-identity" || !reqCtx.present || reqCtx.requesterSenderID == "" || reqCtx.nativeChannelID == "" {
+			server.WriteError(w, 403, "forbidden")
+			return
+		}
+		p, perr := d.Store.GetWorkspaceProject(ctx, slug, pid)
+		if perr != nil || p == nil || p.OwnerUID != u.UID || p.OwnerActive == nil || !*p.OwnerActive || p.ArchivedAt != nil || val(p.CommercialLifecycleStatus) == "archived" {
+			server.WriteError(w, 403, "forbidden")
+			return
+		}
+		originLane, lerr := d.lane(ctx, reqCtx.nativeChannelID)
+		if lerr != nil || originLane == nil || originLane.slug != slug || originLane.pid != pid || !originLane.usable() {
+			server.WriteError(w, 403, "forbidden")
+			return
+		}
+	}
+
+	ownerMM := val(u.MattermostUserID)
+	isNonOwner := reqCtx.requesterSenderID != "" && reqCtx.requesterSenderID != ownerMM
+	var requester *platformstate.PlatformUserRecord
+	if isNonOwner {
+		// Shared gateways do not host collaborative non-owner sessions; set-coach-identity is owner-only everywhere.
+		if b.OwnerUID == "" || r.URL.Path == "/agent/set-coach-identity" {
+			server.WriteError(w, 403, "forbidden")
+			return
+		}
+		requester, err = d.Store.FindUserByMattermostUserID(ctx, reqCtx.requesterSenderID)
+		if err != nil || !userAllowsInteractive(requester) {
+			server.WriteError(w, 403, "forbidden")
+			return
+		}
+		if reqCtx.nativeChannelID != "" {
+			originLane, lerr := d.lane(ctx, reqCtx.nativeChannelID)
+			if lerr != nil || originLane == nil || originLane.slug != slug || (originLane.pid == "" && originLane.channel.ChannelID == "coach-dm") || val(originLane.channel.Kind) == "coach-dm" {
+				server.WriteError(w, 403, "forbidden")
+				return
+			}
+			role, rerr := d.role(ctx, originLane, requester.UID, reqCtx.requesterSenderID)
+			if rerr != nil || role == "" {
+				server.WriteError(w, 403, "forbidden")
+				return
+			}
+		}
+	}
+
 	if r.URL.Path == "/agent/set-coach-identity" {
 		if h.Limiter != nil {
 			if allowed, _, _, _ := h.Limiter.Allow(b.GatewayID + ":" + u.UID); !allowed {
@@ -109,12 +228,35 @@ func (h AgentChat) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		server.WriteError(w, 403, "no-builder-pat")
 		return
 	}
-	bot, err := d.Store.GetUserSecret(ctx, u.UID, platformstate.DefaultAgentMattermostSecretID)
+	botSecretID := platformstate.DefaultAgentMattermostSecretID
+	if pid != "" {
+		botSecretID = platformstate.ProjectAgentSecretPrefix + pid
+	}
+	bot, err := d.Store.GetUserSecret(ctx, u.UID, botSecretID)
 	if err != nil || bot == nil || bot.Kind == "connector" || bot.PersonalToken == "" || !mmPostIDRe.MatchString(val(bot.MattermostUserID)) {
 		server.WriteError(w, 403, "no-coach-identity")
 		return
 	}
-	c := toolChat{d: d, owner: u, slug: slug, site: strings.TrimSuffix(site.String(), "/"), token: human.PersonalToken, unread: bot.PersonalToken, bot: *bot.MattermostUserID, channels: map[string]record{}}
+	if isNonOwner && reqCtx.nativeChannelID != "" {
+		if d.mmMember(ctx, human.PersonalToken, reqCtx.nativeChannelID, reqCtx.requesterSenderID) != nil {
+			server.WriteError(w, 403, "forbidden")
+			return
+		}
+	}
+	c := toolChat{
+		d:             d,
+		owner:         u,
+		requester:     requester,
+		requesterMMID: reqCtx.requesterSenderID,
+		nonOwner:      isNonOwner,
+		projectSlug:   pid,
+		slug:          slug,
+		site:          strings.TrimSuffix(site.String(), "/"),
+		token:         human.PersonalToken,
+		unread:        bot.PersonalToken,
+		bot:           *bot.MattermostUserID,
+		channels:      map[string]record{},
+	}
 	c.execute(w, r, body)
 }
 func (h AgentChat) syncIdentity(ctx context.Context, w http.ResponseWriter, uid string, body record) {

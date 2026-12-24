@@ -371,6 +371,7 @@ type TenantEnforcementStore interface {
 	FindUserBySlug(ctx context.Context, slug string) (*platformstate.PlatformUserRecord, error)
 	ListUsersByGateway(ctx context.Context, gatewayID string) ([]platformstate.PlatformUserRecord, error)
 	GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error)
+	GetAssignment(ctx context.Context, gatewayID, uid string) (*platformstate.GatewayAssignment, error)
 	HasRunningInboundMigration(ctx context.Context, uid, gatewayID string) (bool, error)
 	ReadHeldBuilderGitAccess(ctx context.Context, bound BoundTenant, slug, operation string) (string, error)
 	RecordAccessDenial(ctx context.Context, at int64, gatewayID string, uid *string, reason string, detail map[string]any) error
@@ -551,15 +552,29 @@ func requestedSlugs(r *http.Request, body map[string]any) []string {
 	return out
 }
 
-func uidBelongsToGateway(ctx context.Context, store TenantEnforcementStore, uid, gatewayID string) (bool, error) {
+func sharedGatewayAssignmentServing(ctx context.Context, store TenantEnforcementStore, bound BoundTenant, uid string) (bool, error) {
+	if bound.OwnerUID != "" || store == nil {
+		return true, nil
+	}
+	assignment, err := store.GetAssignment(ctx, bound.GatewayID, uid)
+	if err != nil {
+		return false, err
+	}
+	if assignment == nil {
+		return true, nil
+	}
+	return assignment.State == "serving", nil
+}
+
+func uidBelongsToGateway(ctx context.Context, store TenantEnforcementStore, uid string, bound BoundTenant) (bool, error) {
 	u, err := store.GetUser(ctx, uid)
 	if err != nil {
 		return false, err
 	}
-	if u != nil && u.Gateway != nil && u.Gateway.GatewayID == gatewayID {
-		return true, nil
+	if u != nil && u.Gateway != nil && u.Gateway.GatewayID == bound.GatewayID {
+		return sharedGatewayAssignmentServing(ctx, store, bound, uid)
 	}
-	root, err := store.GetGatewayRoot(ctx, gatewayID)
+	root, err := store.GetGatewayRoot(ctx, bound.GatewayID)
 	if err != nil {
 		return false, err
 	}
@@ -611,7 +626,13 @@ func slugAllowedForRequest(ctx context.Context, store TenantEnforcementStore, sl
 	}
 	for _, u := range assigned {
 		if u.Slug != nil && *u.Slug == slug {
-			return true, nil
+			ok, err := sharedGatewayAssignmentServing(ctx, store, bound, u.UID)
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				return true, nil
+			}
 		}
 	}
 	if bound.PodName != "" && isOwnRelease {
@@ -793,7 +814,7 @@ func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Han
 			return
 		}
 		for _, uid := range uids {
-			ok, err := uidBelongsToGateway(r.Context(), opts.Store, uid, bound.GatewayID)
+			ok, err := uidBelongsToGateway(r.Context(), opts.Store, uid, bound)
 			if err != nil {
 				deny("authorization check failed: " + err.Error())
 				return
@@ -968,6 +989,10 @@ func (a *PlatformStateTenantAdapter) FindUserBySlug(ctx context.Context, slug st
 
 func (a *PlatformStateTenantAdapter) ListUsersByGateway(ctx context.Context, gatewayID string) ([]platformstate.PlatformUserRecord, error) {
 	return a.Store.Users.ListByGateway(ctx, gatewayID, platformstate.IsolatedGatewayFilter{})
+}
+
+func (a *PlatformStateTenantAdapter) GetAssignment(ctx context.Context, gatewayID, uid string) (*platformstate.GatewayAssignment, error) {
+	return a.Store.Gateways.GetAssignment(ctx, gatewayID, uid)
 }
 
 func (a *PlatformStateTenantAdapter) HasRunningInboundMigration(ctx context.Context, uid, gatewayID string) (bool, error) {

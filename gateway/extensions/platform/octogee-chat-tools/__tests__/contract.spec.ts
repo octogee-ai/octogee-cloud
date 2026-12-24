@@ -400,6 +400,58 @@ describe("plugin contract", () => {
     }
   });
 
+  it("forwards requestContext (requesterSenderId, nativeChannelId, accountId) from tool context to search, history, and set-coach-identity", async () => {
+    const root = mkdtempSync(join(tmpdir(), "chat-req-ctx-"));
+    const tokenPath = join(root, "token");
+    writeFileSync(tokenPath, "gateway-test-token");
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/set-coach-identity")) {
+        return new Response(JSON.stringify({ updated: ["name"] }), { status: 200 });
+      }
+      if (url.endsWith("/chat-search")) {
+        return new Response(JSON.stringify({ results: [], total_returned: 0 }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ messages: [], has_more: false }), { status: 200 });
+    });
+    try {
+      const { default: plugin } = await import("../index.js");
+      const { api, registered } = buildFakeApi();
+      api.pluginConfig = { ...config, brokerUrl: "http://broker", tokenPath, customersRoot: root };
+      plugin.register(api);
+
+      const memberCtx = {
+        agentId: "octogee-alice-coach",
+        agentAccountId: "alice-coach",
+        messageChannel: "mattermost",
+        requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
+        nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        deliveryContext: {
+          accountId: "alice-coach",
+          channel: "mattermost",
+          to: "channel:bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        },
+      };
+
+      await registered.find((r) => r.name === "octogee_chat_search")!.factory(memberCtx).execute("c1", { query: "secret" });
+      await registered.find((r) => r.name === "octogee_chat_history")!.factory(memberCtx).execute("c2", { channel: "alice-coach" });
+      await registered.find((r) => r.name === "octogee_chat_set_identity")!.factory(memberCtx).execute("c3", { name: "Hijack" });
+
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+      for (const [, init] of fetchSpy.mock.calls) {
+        const parsed = JSON.parse(String(init?.body));
+        expect(parsed.requestContext).toEqual({
+          requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
+          nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+          accountId: "alice-coach",
+        });
+      }
+    } finally {
+      fetchSpy.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("denies workspace chat search and history to a project agent before network", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     const { default: plugin } = await import("../index.js");

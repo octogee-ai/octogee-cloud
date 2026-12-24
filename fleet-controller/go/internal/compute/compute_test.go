@@ -170,6 +170,120 @@ func TestVmPlacementStockoutFallbackAndClaim(t *testing.T) {
 	}
 }
 
+func TestVmCreateHardeningAndClaimStandbyCAS(t *testing.T) {
+	var createdShielded map[string]any
+	var createdMeta map[string]string
+	getCount := 0
+	currentFingerprint := "fp-initial"
+	currentOwner := ""
+	setMetaCalls := 0
+
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		p := req.URL.Path
+		switch {
+		case strings.HasSuffix(p, "/instances") && req.Method == http.MethodPost:
+			var body map[string]any
+			_ = json.NewDecoder(req.Body).Decode(&body)
+			createdShielded, _ = body["shieldedInstanceConfig"].(map[string]any)
+			createdMeta = map[string]string{}
+			if metaObj, ok := body["metadata"].(map[string]any); ok {
+				if items, ok := metaObj["items"].([]any); ok {
+					for _, raw := range items {
+						item, _ := raw.(map[string]any)
+						k, _ := item["key"].(string)
+						v, _ := item["value"].(string)
+						createdMeta[k] = v
+					}
+				}
+			}
+			return jsonResp(200, ComputeOperation{Name: "op-create", Status: "DONE"}), nil
+		case strings.Contains(p, "/operations/"):
+			return jsonResp(200, ComputeOperation{Name: "op-done", Status: "DONE"}), nil
+		case strings.Contains(p, "/instances/vm-cas") && req.Method == http.MethodGet:
+			getCount++
+			// Simulate a concurrent writer mutating the instance fingerprint immediately after the initial Get!
+			fp := currentFingerprint
+			if getCount == 1 {
+				currentFingerprint = "fp-mutated-by-rival"
+			}
+			items := []map[string]string{{"key": "existing", "value": "1"}}
+			if currentOwner != "" {
+				items = append(items, map[string]string{"key": "octogee-owner-uid", "value": currentOwner})
+			}
+			return jsonResp(200, map[string]any{
+				"id":          "777",
+				"name":        "vm-cas",
+				"zone":        "zones/us-central1-a",
+				"status":      "RUNNING",
+				"machineType": "zones/us-central1-a/machineTypes/n2-standard-2",
+				"metadata": map[string]any{
+					"fingerprint": fp,
+					"items":       items,
+				},
+			}), nil
+		case strings.HasSuffix(p, "/setMetadata") && req.Method == http.MethodPost:
+			setMetaCalls++
+			var body struct {
+				Fingerprint string `json:"fingerprint"`
+			}
+			_ = json.NewDecoder(req.Body).Decode(&body)
+			if body.Fingerprint != currentFingerprint {
+				return jsonResp(412, map[string]any{
+					"error": map[string]any{
+						"code":    412,
+						"message": "Supplied fingerprint does not match current metadata fingerprint.",
+						"errors":  []map[string]string{{"reason": "conditionNotMet"}},
+					},
+				}), nil
+			}
+			return jsonResp(200, ComputeOperation{Name: "op-meta", Status: "DONE"}), nil
+		}
+		return jsonResp(404, nil), nil
+	})
+
+	httpClient := NewComputeHTTPClient("example-gcp-project", StaticTokenProvider{Token: "tok"}, rt)
+	httpClient.PollInterval = time.Millisecond
+	vmClient := NewGCEVmClient(httpClient)
+
+	// 1. Create MUST set block-project-ssh-keys="true" and enableSecureBoot=true.
+	_, err := vmClient.Create(context.Background(), VmCreateOpts{
+		Name:        "vm-cas",
+		Zone:        "us-central1-a",
+		MachineType: "n2-standard-2",
+		BootImage:   "projects/octogee/global/images/vm-os-1",
+	})
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	if createdMeta["block-project-ssh-keys"] != "true" {
+		t.Errorf("expected block-project-ssh-keys=true in default VM metadata, got %+v", createdMeta)
+	}
+	if createdShielded["enableSecureBoot"] != true {
+		t.Errorf("expected shieldedInstanceConfig.enableSecureBoot=true, got %+v", createdShielded)
+	}
+
+	// 2. ClaimStandby MUST pass the initial Get's MetadataFingerprint directly to /setMetadata (failing 412 on concurrent mutation)
+	//    instead of re-fetching via SetMetadata and silently clobbering a rival claim!
+	getCount = 0
+	currentFingerprint = "fp-initial"
+	setMetaCalls = 0
+	if _, err := vmClient.ClaimStandby(context.Background(), "us-central1-a", "vm-cas", "uid-1", "gw-1", "lease-1"); err == nil {
+		t.Fatal("ClaimStandby succeeded despite concurrent metadata mutation — re-fetched fingerprint defeated optimistic concurrency!")
+	}
+	if getCount != 1 {
+		t.Errorf("expected ClaimStandby to issue exactly 1 Get before /setMetadata, got %d", getCount)
+	}
+
+	// 3. ClaimStandby MUST reject claims if inst.Metadata["octogee-owner-uid"] is already set to another user!
+	getCount = 10 // keep fingerprint stable
+	currentFingerprint = "fp-stable"
+	currentOwner = "uid-other"
+	setMetaCalls = 0
+	if _, err := vmClient.ClaimStandby(context.Background(), "us-central1-a", "vm-cas", "uid-1", "gw-1", "lease-1"); err == nil || setMetaCalls != 0 {
+		t.Fatalf("expected ClaimStandby to reject VM already owned by uid-other without calling setMetadata, err=%v setMetaCalls=%d", err, setMetaCalls)
+	}
+}
+
 func TestHomeDiskSnapshotAndCopyClient(t *testing.T) {
 	usedBetaErase := false
 	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {

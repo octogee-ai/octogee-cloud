@@ -684,4 +684,14 @@ describe("glm-controller chart", () => {
       { name: "OCTOGEE_DEPLOYMENT_TARGETS", value: "/etc/octogee/configuration/deployment-targets.json" },
     ]);
   });
+
+  it("renders a PodDisruptionBudget with minAvailable: 1 when replicaCount >= 2 and omits it at <= 1", () => {
+    const defaultOut = helmTemplate();
+    const pdb = findDoc(defaultOut, "PodDisruptionBudget", "glm-controller");
+    expect(pdb).not.toBeNull();
+    expect((parse(pdb!) as { spec: { minAvailable: number } }).spec.minAvailable).toBe(1);
+
+    expect(findDoc(helmTemplate({ replicaCount: "1" }), "PodDisruptionBudget", "glm-controller")).toBeNull();
+    expect(findDoc(helmTemplate({ replicaCount: "0" }), "PodDisruptionBudget", "glm-controller")).toBeNull();
+  });
 });

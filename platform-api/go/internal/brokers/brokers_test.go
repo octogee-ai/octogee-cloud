@@ -3,12 +3,17 @@ package brokers
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
@@ -49,6 +54,7 @@ type mockBrokerAllStore struct {
 	ws            map[string]*platformstate.WorkspaceRecord
 	projs         map[string]*platformstate.WorkspaceProject
 	channels      map[string]*platformstate.WorkspaceChannel
+	assignments   map[string]*platformstate.GatewayAssignment
 	imports       map[string]*platformstate.AgentImportRecord
 	importPtrs    map[string]*platformstate.AgentImportPointer
 	usageSummary  *usageledger.OwnerUsageSummary
@@ -122,6 +128,9 @@ func (m *mockBrokerAllStore) GetFleetRegistry(_ context.Context, id string) (*pl
 	return &platformstate.FleetRegistryRecord{GatewayID: id, Lifecycle: "serving"}, nil
 }
 func (m *mockBrokerAllStore) GetAssignment(_ context.Context, id, uid string) (*platformstate.GatewayAssignment, error) {
+	if m.assignments != nil {
+		return m.assignments[id+":"+uid], nil
+	}
 	return &platformstate.GatewayAssignment{UID: uid, GatewayID: id, Slug: "alice", State: "serving"}, nil
 }
 func (m *mockBrokerAllStore) ListOperationsForUID(context.Context, string, string, []string) ([]platformstate.OperationRecord, error) {
@@ -483,4 +492,368 @@ func (m *mockBrokerAllStore) WithSubscriptionOwner(_ context.Context, _ string, 
 }
 func (m *mockBrokerAllStore) FindAgentOwner(_ context.Context, agentID string) (*platformstate.PlatformUserRecord, error) {
 	return nil, nil
+}
+
+func TestSharedGatewayBrokersRequireServingAssignment(t *testing.T) {
+	slug := "alice"
+	wsID := "alice"
+	active := true
+	mmID := strings.Repeat("a", 26)
+	botMM := strings.Repeat("b", 26)
+	teamMM := strings.Repeat("t", 26)
+	generalCh := strings.Repeat("g", 26)
+	kindGeneral := "general"
+
+	store := &mockBrokerAllStore{
+		users: map[string]*platformstate.PlatformUserRecord{
+			"u1": {
+				UID:              "u1",
+				Slug:             &slug,
+				WorkspaceID:      &wsID,
+				MattermostUserID: &mmID,
+				Gateway:          &platformstate.IsolatedGatewayMirror{GatewayID: "shared-a"},
+				OpenClaw:         platformstate.UserOpenClawState{Status: "complete", AgentID: "octogee-alice-coach"},
+				Agents:           platformstate.UserAgentRoster{AgentIDs: []string{"octogee-alice-coach"}},
+			},
+		},
+		slugs: map[string]*platformstate.PlatformUserRecord{},
+		secrets: map[string]*platformstate.UserSecret{
+			"u1:" + platformstate.DefaultAgentMattermostSecretID: {SecretID: platformstate.DefaultAgentMattermostSecretID, Kind: "coach-mattermost", PersonalToken: "coach-pat", MattermostUserID: &botMM},
+		},
+		flows: map[string]*SubscriptionFlow{},
+		roots: map[string]*platformstate.GatewayRoot{
+			"shared-a": {GatewayID: "shared-a", DesiredStatus: "running", GatewayClass: "shared"},
+		},
+		ws: map[string]*platformstate.WorkspaceRecord{
+			"alice": {Slug: "alice", OwnerUID: "u1", OwnerActive: &active, MattermostTeamID: &teamMM},
+		},
+		channels: map[string]*platformstate.WorkspaceChannel{
+			"alice:general": {Scope: platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice"}, ChannelID: "general", Kind: &kindGeneral, MattermostChannelID: &generalCh},
+		},
+		assignments: map[string]*platformstate.GatewayAssignment{},
+	}
+	store.slugs["alice"] = store.users["u1"]
+
+	tokStore := &mockTokenStore{}
+	byokH := NewByokBrokerHandler(ByokBrokerDeps{
+		Store:      store,
+		Secrets:    &mockSecretStore{values: map[string]string{}},
+		TokenStore: tokStore,
+	})
+	rtH := NewOpenClawRuntimeHandler(OpenClawRuntimeDeps{Store: store})
+	sharedCtx := middleware.WithBoundTenant(context.Background(), middleware.BoundTenant{Kind: "gateway", GatewayID: "shared-a", OwnerUID: ""})
+
+	checkAll := func(state string, want int) {
+		t.Helper()
+		store.assignments["shared-a:u1"] = &platformstate.GatewayAssignment{GatewayID: "shared-a", UID: "u1", Slug: "alice", State: state}
+
+		for _, tc := range []struct {
+			handler http.Handler
+			path    string
+			body    string
+		}{
+			{byokH, "/agent-model-token", `{"agentId":"octogee-alice-coach","provider":"anthropic","purpose":"chat"}`},
+			{byokH, "/agent-usage-status", `{"agentId":"octogee-alice-coach"}`},
+			{byokH, "/byosub-user", `{"uid":"u1"}`},
+			{byokH, "/byosub-flow", `{"agentId":"octogee-alice-coach","flowId":"flow_shared_123","provider":"claude-max"}`},
+			{rtH, "/activity/agent-identity", `{"agentId":"octogee-alice-coach"}`},
+			{rtH, "/users/gateway-id", `{"uid":"u1"}`},
+			{rtH, "/activity/user-by-mm", `{"mmUserId":"` + mmID + `"}`},
+		} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body)).WithContext(sharedCtx)
+			tc.handler.ServeHTTP(rec, req)
+			if rec.Code != want {
+				t.Fatalf("state=%q %s: got %d, want %d (%s)", state, tc.path, rec.Code, want, rec.Body.String())
+			}
+		}
+	}
+
+	checkAll("serving", http.StatusOK)
+	checkAll("quiescing", http.StatusForbidden)
+	checkAll("migrating", http.StatusForbidden)
+
+	// Missing assignment (nil) MUST fail closed (403) even when user.Gateway mirror still points to shared-a!
+	delete(store.assignments, "shared-a:u1")
+	for _, tc := range []struct {
+		handler http.Handler
+		path    string
+		body    string
+	}{
+		{byokH, "/agent-model-token", `{"agentId":"octogee-alice-coach","provider":"anthropic","purpose":"chat"}`},
+		{byokH, "/agent-usage-status", `{"agentId":"octogee-alice-coach"}`},
+		{byokH, "/byosub-user", `{"uid":"u1"}`},
+		{byokH, "/byosub-flow", `{"agentId":"octogee-alice-coach","flowId":"flow_shared_123","provider":"claude-max"}`},
+		{rtH, "/activity/agent-identity", `{"agentId":"octogee-alice-coach"}`},
+		{rtH, "/users/gateway-id", `{"uid":"u1"}`},
+		{rtH, "/activity/user-by-mm", `{"mmUserId":"` + mmID + `"}`},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body)).WithContext(sharedCtx)
+		tc.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("nil assignment %s: got %d, want 403 (%s)", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Store that does not implement GetAssignment MUST also fail closed (403) on Shared gateways!
+	rtNoAssignmentReader := NewOpenClawRuntimeHandler(OpenClawRuntimeDeps{Store: storeWithoutAssignmentReader{OpenClawRuntimeStore: store}})
+	recNoReader := httptest.NewRecorder()
+	rtNoAssignmentReader.ServeHTTP(recNoReader, httptest.NewRequest(http.MethodPost, "/users/gateway-id", strings.NewReader(`{"uid":"u1"}`)).WithContext(sharedCtx))
+	if recNoReader.Code != http.StatusForbidden {
+		t.Fatalf("store without GetAssignment on Shared gateway got %d, want 403 (%s)", recNoReader.Code, recNoReader.Body.String())
+	}
+}
+
+type storeWithoutAssignmentReader struct {
+	OpenClawRuntimeStore
+}
+
+type flakyOwnerRuntimeStore struct {
+	*mockBrokerAllStore
+	channelsByMMID map[string]*platformstate.WorkspaceChannel
+	getUserCalls   int
+	failOnCall     int
+	failErr        error
+}
+
+func (s *flakyOwnerRuntimeStore) FindChannelByMattermostID(_ context.Context, mmID string) (*platformstate.WorkspaceChannel, error) {
+	return s.channelsByMMID[mmID], nil
+}
+
+func (s *flakyOwnerRuntimeStore) GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
+	s.getUserCalls++
+	if s.failOnCall > 0 && s.getUserCalls == s.failOnCall {
+		return nil, s.failErr
+	}
+	return s.mockBrokerAllStore.GetUser(ctx, uid)
+}
+
+func TestSharedGatewayReceiptFailsClosedOnMissingAssignmentAndAccessReturns503OnTransientGetUserError(t *testing.T) {
+	// Part A: Shared gateway write-receipts MUST require an explicit state='serving' row in gateway_assignments
+	//         and fail closed (403) when gateway_assignments has NO row even if users.gateway_id points to shared-a.
+	poolCfg, err := pgxpool.ParseConfig("postgres://mock:mock@127.0.0.1:5432/mock?sslmode=disable&pool_max_conns=2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasServingAssignment := false
+	poolCfg.ConnConfig.DialFunc = func(_ context.Context, _, _ string) (net.Conn, error) {
+		c, s := net.Pipe()
+		go serveMockReceiptPG(s, &hasServingAssignment)
+		return c, nil
+	}
+	pool, err := pgxpool.NewWithConfig(t.Context(), poolCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: "platform"})
+	rtReceipts := NewOpenClawRuntimeHandler(OpenClawRuntimeDeps{DB: db})
+	sharedCtx := middleware.WithBoundTenant(t.Context(), middleware.BoundTenant{Kind: "gateway", GatewayID: "shared-a", OwnerUID: ""})
+
+	readBody := `{"channelDocPath":"workspaces/alice/channels/general","eventKey":"` + strings.Repeat("a", 64) + `"}`
+	recUnassigned := httptest.NewRecorder()
+	rtReceipts.ServeHTTP(recUnassigned, httptest.NewRequest(http.MethodPost, "/activity/write-receipts/read", strings.NewReader(readBody)).WithContext(sharedCtx))
+	if recUnassigned.Code != http.StatusForbidden {
+		t.Fatalf("unassigned shared-gateway user write-receipts/read got %d, want 403: %s", recUnassigned.Code, recUnassigned.Body.String())
+	}
+
+	hasServingAssignment = true
+	recAssigned := httptest.NewRecorder()
+	rtReceipts.ServeHTTP(recAssigned, httptest.NewRequest(http.MethodPost, "/activity/write-receipts/read", strings.NewReader(readBody)).WithContext(sharedCtx))
+	if recAssigned.Code != http.StatusNotFound {
+		t.Fatalf("serving shared-gateway user write-receipts/read got %d, want 404 not_found: %s", recAssigned.Code, recAssigned.Body.String())
+	}
+
+	// Part B: Shared gateway /activity/conversation-access MUST return retryable 503 when GetUser returns
+	//         a transient store error, and 403 when the assignment is missing/non-serving.
+	slug := "alice"
+	wsID := "alice"
+	active := true
+	ownerMM := strings.Repeat("u", 26)
+	botMM := strings.Repeat("b", 26)
+	chID := strings.Repeat("c", 26)
+	teamMM := strings.Repeat("t", 26)
+	kindGeneral := "general"
+
+	base := &mockBrokerAllStore{
+		users: map[string]*platformstate.PlatformUserRecord{
+			"u1": {
+				UID:              "u1",
+				Slug:             &slug,
+				WorkspaceID:      &wsID,
+				MattermostUserID: &ownerMM,
+				Gateway:          &platformstate.IsolatedGatewayMirror{GatewayID: "shared-a"},
+				OpenClaw:         platformstate.UserOpenClawState{Status: "complete", AgentID: "octogee-alice-coach"},
+			},
+		},
+		slugs: map[string]*platformstate.PlatformUserRecord{},
+		secrets: map[string]*platformstate.UserSecret{
+			"u1:" + platformstate.UserMattermostSecretID:         {SecretID: platformstate.UserMattermostSecretID, Kind: "builder-mattermost", PersonalToken: "pat"},
+			"u1:" + platformstate.DefaultAgentMattermostSecretID: {SecretID: platformstate.DefaultAgentMattermostSecretID, Kind: "coach-mattermost", PersonalToken: "cpat", MattermostUserID: &botMM},
+		},
+		ws: map[string]*platformstate.WorkspaceRecord{
+			"alice": {Slug: "alice", OwnerUID: "u1", OwnerActive: &active, MattermostTeamID: &teamMM},
+		},
+		assignments: map[string]*platformstate.GatewayAssignment{
+			"shared-a:u1": {GatewayID: "shared-a", UID: "u1", Slug: "alice", State: "serving"},
+		},
+	}
+	base.slugs["alice"] = base.users["u1"]
+
+	flaky := &flakyOwnerRuntimeStore{
+		mockBrokerAllStore: base,
+		channelsByMMID: map[string]*platformstate.WorkspaceChannel{
+			chID: {Scope: platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice"}, ChannelID: "general", Kind: &kindGeneral, MattermostChannelID: &chID},
+		},
+		failOnCall: 2, // 1st GetUser in conversation() succeeds; 2nd GetUser in accessRoute fails transiently!
+		failErr:    errors.New("transient database timeout"),
+	}
+	mmClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			switch strings.TrimPrefix(req.URL.Path, "/api/v4/") {
+			case "channels/" + chID:
+				_ = json.NewEncoder(rec).Encode(map[string]any{"id": chID, "name": "alice-general", "type": "P", "delete_at": 0})
+			case "channels/" + chID + "/members/" + ownerMM:
+				_ = json.NewEncoder(rec).Encode(map[string]any{"channel_id": chID, "user_id": ownerMM})
+			case "channels/" + chID + "/members/" + botMM:
+				_ = json.NewEncoder(rec).Encode(map[string]any{"channel_id": chID, "user_id": botMM})
+			default:
+				rec.WriteHeader(http.StatusNotFound)
+			}
+			return rec.Result(), nil
+		}),
+	}
+
+	rtAccess := NewOpenClawRuntimeHandler(OpenClawRuntimeDeps{
+		Store:         flaky,
+		MMInternalURL: "http://mm.internal",
+		MMHTTPClient:  mmClient,
+	})
+	accessBody := `{"uid":"u1","channelId":"` + chID + `"}`
+	recTransient := httptest.NewRecorder()
+	rtAccess.ServeHTTP(recTransient, httptest.NewRequest(http.MethodPost, "/activity/conversation-access", strings.NewReader(accessBody)).WithContext(sharedCtx))
+	if recTransient.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on transient GetUser failure in accessRoute, got %d: %s", recTransient.Code, recTransient.Body.String())
+	}
+
+	// Missing assignment row still returns 403 forbidden.
+	flaky.failOnCall = 0
+	delete(base.assignments, "shared-a:u1")
+	recNoAssign := httptest.NewRecorder()
+	rtAccess.ServeHTTP(recNoAssign, httptest.NewRequest(http.MethodPost, "/activity/conversation-access", strings.NewReader(accessBody)).WithContext(sharedCtx))
+	if recNoAssign.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when assignment is missing in accessRoute, got %d: %s", recNoAssign.Code, recNoAssign.Body.String())
+	}
+}
+
+func serveMockReceiptPG(conn net.Conn, hasServing *bool) {
+	defer conn.Close()
+	backend := pgproto3.NewBackend(conn, conn)
+	if _, err := backend.ReceiveStartupMessage(); err != nil {
+		return
+	}
+	backend.Send(&pgproto3.AuthenticationOk{})
+	backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+	_ = backend.Flush()
+
+	stmts := map[string]string{}
+	lastSQL := ""
+	txStatus := byte('I')
+
+	describe := func(sql string) {
+		up := strings.ToUpper(strings.TrimSpace(sql))
+		switch {
+		case strings.HasPrefix(up, "SELECT EXISTS"):
+			backend.Send(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
+				{Name: []byte("exists"), DataTypeOID: 16, DataTypeSize: 1, TypeModifier: -1, Format: 1},
+			}})
+		case strings.HasPrefix(up, "SELECT RECEIPT"):
+			backend.Send(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
+				{Name: []byte("receipt"), DataTypeOID: 3802, DataTypeSize: -1, TypeModifier: -1, Format: 0},
+			}})
+		default:
+			backend.Send(&pgproto3.NoData{})
+		}
+	}
+
+	execute := func(sql string) {
+		up := strings.ToUpper(strings.TrimSpace(sql))
+		switch {
+		case strings.HasPrefix(up, "BEGIN"):
+			txStatus = 'T'
+			backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("BEGIN")})
+		case strings.HasPrefix(up, "COMMIT"), strings.HasPrefix(up, "ROLLBACK"):
+			txStatus = 'I'
+			backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("COMMIT")})
+		case strings.Contains(up, "FROM \"PLATFORM\".USERS"):
+			// Simulate users(slug='alice', gateway_id='shared-a') with 0 non-serving rows,
+			// and *hasServing controlling whether a state='serving' row exists!
+			requiresServingRow := strings.Contains(sql, "state='serving'") || strings.Contains(sql, "state = 'serving'")
+			assigned := byte(1)
+			if requiresServingRow && !*hasServing {
+				assigned = 0
+			} else if !requiresServingRow {
+				// Pre-fix SQL only checked NOT EXISTS (... state<>'serving'), which evaluates to TRUE when 0 rows exist!
+				assigned = 1
+			}
+			backend.Send(&pgproto3.DataRow{Values: [][]byte{{assigned}}})
+			backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+		case strings.Contains(up, "WORKSPACE_CHANNELS"):
+			backend.Send(&pgproto3.DataRow{Values: [][]byte{{1}}})
+			backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+		case strings.HasPrefix(up, "SELECT RECEIPT"):
+			backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 0")})
+		default:
+			backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("OK")})
+		}
+	}
+
+	for {
+		msg, err := backend.Receive()
+		if err != nil {
+			return
+		}
+		switch m := msg.(type) {
+		case *pgproto3.Query:
+			describe(m.String)
+			execute(m.String)
+			backend.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+			_ = backend.Flush()
+		case *pgproto3.Parse:
+			stmts[m.Name] = m.Query
+			lastSQL = m.Query
+			backend.Send(&pgproto3.ParseComplete{})
+		case *pgproto3.Describe:
+			sql := lastSQL
+			if m.ObjectType == 'S' {
+				sql = stmts[m.Name]
+			}
+			var params []uint32
+			for i := 1; i <= 9; i++ {
+				if strings.Contains(sql, fmt.Sprintf("$%d", i)) {
+					params = append(params, 0)
+				}
+			}
+			if m.ObjectType == 'S' {
+				backend.Send(&pgproto3.ParameterDescription{ParameterOIDs: params})
+			}
+			describe(sql)
+		case *pgproto3.Bind:
+			if q, ok := stmts[m.PreparedStatement]; ok {
+				lastSQL = q
+			}
+			backend.Send(&pgproto3.BindComplete{})
+		case *pgproto3.Execute:
+			execute(lastSQL)
+		case *pgproto3.Sync:
+			backend.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+			_ = backend.Flush()
+		case *pgproto3.Close:
+			backend.Send(&pgproto3.CloseComplete{})
+		case *pgproto3.Terminate:
+			return
+		}
+	}
 }

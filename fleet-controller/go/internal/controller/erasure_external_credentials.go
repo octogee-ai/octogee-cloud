@@ -3,6 +3,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -53,23 +54,39 @@ func (d *deploymentReconciler) cleanupCredentials(ctx context.Context, c userCle
 	return nil
 }
 
-func decryptGrant(ctx context.Context, env map[string]string, encrypted string) (string, error) {
+func decryptGrant(ctx context.Context, env map[string]string, encrypted string, secretContexts ...string) (string, error) {
+	secretContext := ""
+	if len(secretContexts) > 0 {
+		secretContext = secretContexts[0]
+	}
 	key := env["OCTOGEE_KMS_KEY_NAME"]
 	if key == "" {
 		enc, err := secretstore.NewRootKeyEncryptor(env["ENCRYPTION_ROOT_KEY"])
 		if err != nil {
 			return "", err
 		}
-		return enc.Decrypt(ctx, encrypted, "")
+		val, err := enc.Decrypt(ctx, encrypted, secretContext)
+		if err != nil && secretContext != "" && strings.HasPrefix(encrypted, "aes256gcm:v1:") {
+			return enc.Decrypt(ctx, encrypted, "")
+		}
+		return val, err
 	}
-	if strings.HasPrefix(encrypted, "kmsaad:") {
+	rawCiphertext, contextual := strings.CutPrefix(encrypted, "kmsaad:v1:")
+	if !contextual && strings.HasPrefix(encrypted, "kmsaad:") {
+		return "", errors.New("unsupported grant encryption format")
+	}
+	if contextual && secretContext == "" {
 		return "", errors.New("missing grant encryption context")
 	}
 	g, err := cleanupGoogleClient(env, "cloud-platform")
 	if err != nil {
 		return "", err
 	}
-	data, err := json.Marshal(map[string]string{"ciphertext": encrypted})
+	reqBody := map[string]string{"ciphertext": rawCiphertext}
+	if contextual {
+		reqBody["additionalAuthenticatedData"] = base64.StdEncoding.EncodeToString([]byte(secretContext))
+	}
+	data, err := json.Marshal(reqBody)
 	if err != nil {
 		return "", err
 	}
@@ -109,11 +126,20 @@ func (d *deploymentReconciler) revokeConnector(ctx context.Context, uid string) 
 	if grant.Kind != "connector" {
 		return errors.New("unexpected connector grant type")
 	}
-	encrypted := valueOr(value(grant.EncryptedRefreshToken), value(grant.EncryptedAccessToken))
+	encrypted := value(grant.EncryptedRefreshToken)
+	secretID := "connector:google:refresh_token"
+	if encrypted == "" {
+		encrypted = value(grant.EncryptedAccessToken)
+		secretID = "connector:google:access_token"
+	}
 	if encrypted == "" {
 		return nil
 	}
-	token, err := decryptGrant(ctx, d.env, encrypted)
+	aad, err := secretstore.SecretEncryptionContext("user_secrets", uid, secretID)
+	if err != nil {
+		return err
+	}
+	token, err := decryptGrant(ctx, d.env, encrypted, aad)
 	if err != nil {
 		return err
 	}

@@ -32,6 +32,10 @@ func (s gatewayTenantFixture) ListUsersByGateway(_ context.Context, id string) (
 	return nil, nil
 }
 
+func (s gatewayTenantFixture) GetAssignment(ctx context.Context, gw, uid string) (*platformstate.GatewayAssignment, error) {
+	return s.store.GetAssignment(ctx, gw, uid)
+}
+
 type brokerWorkspace struct {
 	fleetbroker.FleetBrokerStore
 	owner      platformstate.PlatformUserRecord

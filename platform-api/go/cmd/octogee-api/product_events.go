@@ -18,10 +18,11 @@ import (
 )
 
 const (
-	productServiceName = "octogee-product-api"
-	provisionedPath    = "/internal/events/user.provisioned"
-	notificationPath   = "/internal/events/notification"
-	chatPostPath       = "/internal/events/chat.post.created"
+	productServiceName        = "octogee-product-api"
+	provisionedPath           = "/internal/events/user.provisioned"
+	notificationPath          = "/internal/events/notification"
+	chatPostPath              = "/internal/events/chat.post.created"
+	connectorDisconnectedPath = "/internal/events/connector.disconnected"
 )
 
 type productEvents struct {
@@ -80,6 +81,13 @@ func (e *productEvents) provisioned(_ context.Context, user *platformstate.Platf
 	e.emit(provisionedPath, map[string]any{"uid": user.UID, "slug": user.Slug, "mattermostUserId": user.MattermostUserID, "first": first})
 	return nil
 }
+func (e *productEvents) emitEvent(_ context.Context, event string, payload map[string]any) error {
+	switch event {
+	case "connector.disconnected":
+		e.emit(connectorDisconnectedPath, map[string]any{"uid": payload["uid"], "connectorId": payload["connectorId"]})
+	}
+	return nil
+}
 func (e *productEvents) finalReply(_ context.Context, _ string, uid string, signal map[string]any) error {
 	e.emit(notificationPath, map[string]any{"kind": "final-reply", "uid": uid, "signal": map[string]any{
 		"defaultAgentMmUserId": signal["defaultAgentMmUserId"], "channelId": signal["channelId"], "postId": signal["postId"], "message": signal["message"],
@@ -117,7 +125,7 @@ func (e *productEvents) chatPost(status int, body []byte) {
 	e.emit(chatPostPath, out)
 }
 func (e *productEvents) emit(path string, payload map[string]any) {
-	if e == nil || path != provisionedPath && path != notificationPath && path != chatPostPath {
+	if e == nil || path != provisionedPath && path != notificationPath && path != chatPostPath && path != connectorDisconnectedPath {
 		return
 	}
 	data, err := json.Marshal(payload)

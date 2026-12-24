@@ -58,6 +58,12 @@ export class ChatToolError extends Error {
   }
 }
 
+export interface ChatRequestContext {
+  requesterSenderId?: string;
+  nativeChannelId?: string;
+  accountId?: string;
+}
+
 export interface ChatSearchInput {
   agentId: unknown;
   siteUrl: string;
@@ -65,6 +71,7 @@ export interface ChatSearchInput {
   scope?: string;
   limit?: number;
   currentChannelId?: string;
+  requestContext?: ChatRequestContext;
 }
 
 export interface ChatHistoryInput {
@@ -76,6 +83,7 @@ export interface ChatHistoryInput {
   limit?: number;
   fromUsername?: string;
   currentChannelId?: string;
+  requestContext?: ChatRequestContext;
 }
 
 export interface ChatClient {
@@ -186,6 +194,9 @@ export function createChatClient(opts: ChatClientOptions = {}): ChatClient {
         ...(input.currentChannelId !== undefined
           ? { currentChannelId: input.currentChannelId }
           : {}),
+        ...(input.requestContext !== undefined
+          ? { requestContext: input.requestContext }
+          : {}),
       }),
     history: (input) =>
       post("/internal/fleet/agent/chat-history", input.agentId, {
@@ -197,6 +208,9 @@ export function createChatClient(opts: ChatClientOptions = {}): ChatClient {
         ...(input.fromUsername !== undefined ? { fromUsername: input.fromUsername } : {}),
         ...(input.currentChannelId !== undefined
           ? { currentChannelId: input.currentChannelId }
+          : {}),
+        ...(input.requestContext !== undefined
+          ? { requestContext: input.requestContext }
           : {}),
       }),
   };

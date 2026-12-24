@@ -3,11 +3,15 @@ package middleware
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +19,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,18 +37,19 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 type mockTenantStore struct {
-	roots      map[string]*platformstate.GatewayRoot
-	saToRoot   map[string]*platformstate.GatewayRoot
-	users      map[string]*platformstate.PlatformUserRecord
-	slugUsers  map[string]*platformstate.PlatformUserRecord
-	gwUsers    map[string][]platformstate.PlatformUserRecord
-	fleet      map[string]*platformstate.FleetRegistryRecord
-	vmLookup   map[string]string
-	inboundMig map[string]bool
-	denials    []string
-	heldAccess string
-	saErr      error
-	slugErr    error
+	roots       map[string]*platformstate.GatewayRoot
+	saToRoot    map[string]*platformstate.GatewayRoot
+	users       map[string]*platformstate.PlatformUserRecord
+	slugUsers   map[string]*platformstate.PlatformUserRecord
+	gwUsers     map[string][]platformstate.PlatformUserRecord
+	fleet       map[string]*platformstate.FleetRegistryRecord
+	vmLookup    map[string]string
+	inboundMig  map[string]bool
+	assignments map[string]*platformstate.GatewayAssignment
+	denials     []string
+	heldAccess  string
+	saErr       error
+	slugErr     error
 }
 
 func (m *mockTenantStore) GetGatewayRoot(_ context.Context, gwID string) (*platformstate.GatewayRoot, error) {
@@ -83,6 +90,13 @@ func (m *mockTenantStore) ListUsersByGateway(_ context.Context, gwID string) ([]
 
 func (m *mockTenantStore) HasRunningInboundMigration(_ context.Context, uid, gwID string) (bool, error) {
 	return m.inboundMig[uid+":"+gwID], nil
+}
+
+func (m *mockTenantStore) GetAssignment(_ context.Context, gwID, uid string) (*platformstate.GatewayAssignment, error) {
+	if m.assignments == nil {
+		return nil, nil
+	}
+	return m.assignments[gwID+":"+uid], nil
 }
 
 func (m *mockTenantStore) ReadHeldBuilderGitAccess(_ context.Context, _ BoundTenant, _, _ string) (string, error) {
@@ -491,4 +505,188 @@ func TestInternalUpstreamRouteTimeoutValidationAndOverride(t *testing.T) {
 	if recFast.Code != http.StatusGatewayTimeout {
 		t.Fatalf("expected 504 for route using default timeout, got %d: %s", recFast.Code, recFast.Body.String())
 	}
+}
+
+func TestGCEIdentityJWKSSingleflightAndNegativeLookupCooldown(t *testing.T) {
+	key1, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key2, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := base64.RawURLEncoding.EncodeToString
+
+	var mu sync.Mutex
+	now := time.Unix(1700000000, 0)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	var fetches atomic.Int32
+	var serveKey2 atomic.Bool
+	firstFetchEntered := make(chan struct{})
+	releaseFirstFetch := make(chan struct{})
+	var gateOnce sync.Once
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			fetches.Add(1)
+			gateOnce.Do(func() {
+				close(firstFetchEntered)
+				<-releaseFirstFetch
+			})
+			keys := []map[string]any{
+				{"kid": "valid-k", "kty": "RSA", "alg": "RS256", "use": "sig", "n": enc(key1.N.Bytes()), "e": "AQAB"},
+			}
+			if serveKey2.Load() {
+				keys = append(keys, map[string]any{"kid": "rotated-k", "kty": "RSA", "alg": "RS256", "use": "sig", "n": enc(key2.N.Bytes()), "e": "AQAB"})
+			}
+			raw, _ := json.Marshal(map[string]any{"keys": keys})
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(bytes.NewReader(raw)),
+			}, nil
+		}),
+	}
+
+	const email = "gw-vm@example.iam.gserviceaccount.com"
+	signWith := func(kid string, k *rsa.PrivateKey) string {
+		hdr := enc([]byte(`{"alg":"RS256","kid":"` + kid + `"}`))
+		claims, _ := json.Marshal(map[string]any{
+			"iss":            "https://accounts.google.com",
+			"aud":            k8sauth.TenantBindingAudience,
+			"exp":            nowFn().Add(time.Hour).Unix(),
+			"email":          email,
+			"email_verified": true,
+			"google": map[string]any{
+				"compute_engine": map[string]any{
+					"project_id":    "example",
+					"zone":          "us-central1-a",
+					"instance_id":   "12345",
+					"instance_name": "vm-12345",
+				},
+			},
+		})
+		pay := enc(claims)
+		digest := sha256.Sum256([]byte(hdr + "." + pay))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, k, crypto.SHA256, digest[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hdr + "." + pay + "." + enc(sig)
+	}
+
+	reviewer := NewGCEIdentityReviewer(GCEIdentityReviewerOptions{
+		Audience:            k8sauth.TenantBindingAudience,
+		ProjectID:           "example",
+		ServiceAccountEmail: email,
+		Namespace:           "octogee",
+		HTTPClient:          client,
+		JWKSURL:             "https://jwks.example/certs",
+		Now:                 nowFn,
+	})
+
+	// 16 concurrent unknown-kid lookups coalesce into a single JWKS HTTP fetch via singleflight.
+	const workers = 16
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := range workers {
+		tok := signWith(fmt.Sprintf("unknown-kid-%d", i), key2)
+		go func(jwt string) {
+			defer wg.Done()
+			res, err := reviewer(context.Background(), jwt)
+			if err != nil || res.Authenticated {
+				t.Errorf("unexpected auth for unknown kid: res=%+v err=%v", res, err)
+			}
+		}(tok)
+	}
+	<-firstFetchEntered
+	time.Sleep(15 * time.Millisecond)
+	close(releaseFirstFetch)
+	wg.Wait()
+
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced JWKS fetch for %d concurrent unknown kids, got %d", workers, got)
+	}
+
+	// Within the 15-second negative-lookup cooldown, another unknown kid triggers 0 additional fetches,
+	// while a cached valid kid authenticates immediately.
+	advance(5 * time.Second)
+	resMiss, err := reviewer(context.Background(), signWith("unknown-during-cooldown", key2))
+	if err != nil || resMiss.Authenticated {
+		t.Fatalf("expected rejection for unknown kid during cooldown: %+v %v", resMiss, err)
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("expected 0 extra JWKS fetches during 15s cooldown, total fetches = %d", got)
+	}
+	resValid, err := reviewer(context.Background(), signWith("valid-k", key1))
+	if err != nil || !resValid.Authenticated {
+		t.Fatalf("expected cached valid-k to authenticate during cooldown: %+v %v", resValid, err)
+	}
+
+	// After the 15-second negative-lookup cooldown elapses, a newly rotated kid triggers 1 refresh and succeeds.
+	serveKey2.Store(true)
+	advance(11 * time.Second)
+	resRotated, err := reviewer(context.Background(), signWith("rotated-k", key2))
+	if err != nil || !resRotated.Authenticated {
+		t.Fatalf("expected rotated-k to authenticate after 15s cooldown, got res=%+v err=%v", resRotated, err)
+	}
+	if got := fetches.Load(); got != 2 {
+		t.Fatalf("expected 2 total JWKS fetches after post-cooldown rotation, got %d", got)
+	}
+}
+
+func TestSharedGatewayTenantEnforcementRequiresServingAssignment(t *testing.T) {
+	slug := "alice"
+	user := platformstate.PlatformUserRecord{
+		UID:     "u1",
+		Slug:    &slug,
+		Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "shared-a"},
+	}
+	store := &mockTenantStore{
+		roots: map[string]*platformstate.GatewayRoot{
+			"shared-a": {GatewayID: "shared-a", DesiredStatus: "running", GatewayClass: "shared"},
+		},
+		users:       map[string]*platformstate.PlatformUserRecord{"u1": &user},
+		slugUsers:   map[string]*platformstate.PlatformUserRecord{"alice": &user},
+		gwUsers:     map[string][]platformstate.PlatformUserRecord{"shared-a": {user}},
+		assignments: map[string]*platformstate.GatewayAssignment{},
+	}
+	h := NewTenantEnforcementMiddleware(TenantEnforcementOptions{Store: store}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	sharedCtx := WithBoundTenant(context.Background(), BoundTenant{Kind: "gateway", GatewayID: "shared-a", OwnerUID: ""})
+
+	check := func(state string, seeded bool, want int) {
+		t.Helper()
+		if seeded {
+			store.assignments["shared-a:u1"] = &platformstate.GatewayAssignment{GatewayID: "shared-a", UID: "u1", Slug: "alice", State: state}
+		} else {
+			delete(store.assignments, "shared-a:u1")
+		}
+		for _, body := range []string{`{"uid":"u1"}`, `{"slug":"alice"}`} {
+			req := httptest.NewRequest(http.MethodPost, "/internal/probe", strings.NewReader(body)).WithContext(sharedCtx)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != want {
+				t.Fatalf("state=%q seeded=%v body=%s: got %d, want %d: %s", state, seeded, body, rec.Code, want, rec.Body.String())
+			}
+		}
+	}
+
+	check("", false, http.StatusOK)
+	check("serving", true, http.StatusOK)
+	check("quiescing", true, http.StatusForbidden)
+	check("migrating", true, http.StatusForbidden)
 }
