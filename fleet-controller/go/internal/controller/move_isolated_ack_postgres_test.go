@@ -118,6 +118,8 @@ func (a *isolatedActivation) serve(req *http.Request) (*http.Response, error) {
 		}
 	case "flush":
 		rsp["ok"] = true
+	case "verify":
+		rsp["ready"] = true
 	case "resume":
 		rsp["resumed"] = true
 	case "unmount":

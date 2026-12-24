@@ -18,7 +18,7 @@ var transcriptRelations = []string{
 }
 
 func (h StoreHandoff) TranscriptRead(ctx context.Context, tx pgx.Tx, allow bool, current func() error) error {
-	if err := h.lock(ctx, tx, current); err != nil {
+	if err := h.lock(ctx, tx, handoffLockWait, current); err != nil {
 		return err
 	}
 	for _, a := range h.Anchors {

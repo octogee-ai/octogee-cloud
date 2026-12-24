@@ -540,6 +540,12 @@ func (m *moveSession) do(ctx context.Context) error {
 		}
 		if err = client.RemoveJobs(ctx, src, ids); err == nil {
 			err = m.Preflight(ctx, in, m.check)
+			// Another move between these gateways is still working. Keep this
+			// step running: the controller repeats it and counts the failure.
+			var busy *storeLockWaitError
+			if errors.As(err, &busy) {
+				return err
+			}
 		}
 		next = flushStep
 	case flushStep:
