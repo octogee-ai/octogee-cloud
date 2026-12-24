@@ -66,12 +66,12 @@ func TestGatewaySummaryPricing(t *testing.T) {
 		retained                                                  bool
 		compute, storage, total                                   int
 	}{
-		{"standard default pd-balanced", "STANDARD", "e2-standard-2", "", "running", "vm", "on-demand", "", 80, false, 49, 13, 62},
-		{"standard explicit pd-ssd", "STANDARD", "e2-standard-2", "", "running", "vm", "on-demand", "pd-ssd", 80, false, 49, 19, 68},
-		{"running on demand", "SPOT", "e2-standard-2", "us-central1-b", "running", "vm", "on-demand", "", 80, false, 49, 13, 62},
-		{"spot", "SPOT", "e2-standard-2", "", "running", "vm", "spot", "", 80, false, 29, 13, 42},
-		{"retained", "STANDARD", "e2-standard-2", "", "running", "vm", "on-demand", "", 80, true, 49, 25, 74},
-		{"paused", "STANDARD", "e2-standard-2", "", "paused", "vm", "on-demand", "", 80, false, 0, 13, 13},
+		{"standard legacy omitted bootDiskType", "STANDARD", "e2-standard-2", "", "running", "vm", "on-demand", "", 80, false, 49, 19, 68},
+		{"standard pd-balanced", "STANDARD", "e2-standard-2", "", "running", "vm", "on-demand", "pd-balanced", 80, false, 49, 13, 62},
+		{"running on demand", "SPOT", "e2-standard-2", "us-central1-b", "running", "vm", "on-demand", "", 80, false, 49, 19, 68},
+		{"spot", "SPOT", "e2-standard-2", "", "running", "vm", "spot", "", 80, false, 29, 19, 48},
+		{"retained", "STANDARD", "e2-standard-2", "", "running", "vm", "on-demand", "", 80, true, 49, 31, 80},
+		{"paused", "STANDARD", "e2-standard-2", "", "paused", "vm", "on-demand", "", 80, false, 0, 19, 19},
 		{"unsupported", "SPOT", "n2-standard-2", "", "running", "size", "spot", "", 80, false, 29, 0, 29},
 		{"region", "STANDARD", "e2-standard-2", "europe-west1-b", "running", "size", "on-demand", "", 80, false, 97, 0, 97},
 		{"invalid", "STANDARD", "e2-standard-2", "", "running", "size", "on-demand", "", math.NaN(), false, 97, 0, 97},

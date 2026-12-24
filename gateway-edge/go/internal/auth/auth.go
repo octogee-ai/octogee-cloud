@@ -269,6 +269,7 @@ type BrokeredUserIdentityProvider struct {
 	getenv            func(string) string
 
 	mu          sync.Mutex
+	generation  uint64
 	byBearer    map[string]cachedUserAnswer
 	bearerOrder []string
 	byUID       map[string]cachedUserAnswer
@@ -394,8 +395,14 @@ func rememberBounded(m map[string]cachedUserAnswer, order *[]string, key string,
 	m[key] = val
 	for len(m) > max && len(*order) > 0 {
 		oldest := (*order)[0]
+		(*order)[0] = ""
 		*order = (*order)[1:]
 		delete(m, oldest)
+	}
+	if cap(*order) > max*2 && len(*order) <= max {
+		compacted := make([]string, len(*order))
+		copy(compacted, *order)
+		*order = compacted
 	}
 }
 
@@ -404,6 +411,7 @@ func (p *BrokeredUserIdentityProvider) VerifyBearer(ctx context.Context, token s
 	key := hex.EncodeToString(sum[:])
 	now := p.now()
 	p.mu.Lock()
+	gen := p.generation
 	cached, ok := p.byBearer[key]
 	if ok && !cached.expiresAt.After(now) {
 		delete(p.byBearer, key)
@@ -424,8 +432,10 @@ func (p *BrokeredUserIdentityProvider) VerifyBearer(ctx context.Context, token s
 	}
 	entry := cachedUserAnswer{verified: verified, expiresAt: p.now().Add(p.answerTTL)}
 	p.mu.Lock()
-	rememberBounded(p.byBearer, &p.bearerOrder, key, entry, p.maxEntries)
-	rememberBounded(p.byUID, &p.uidOrder, verified.UID, entry, p.maxEntries)
+	if p.generation == gen {
+		rememberBounded(p.byBearer, &p.bearerOrder, key, entry, p.maxEntries)
+		rememberBounded(p.byUID, &p.uidOrder, verified.UID, entry, p.maxEntries)
+	}
 	p.mu.Unlock()
 	return verified, nil
 }
@@ -447,6 +457,7 @@ func (p *BrokeredUserIdentityProvider) LoadUser(_ context.Context, uid string) (
 
 func (p *BrokeredUserIdentityProvider) InvalidateUser(uid string) {
 	p.mu.Lock()
+	p.generation++
 	delete(p.byUID, uid)
 	for k, v := range p.byBearer {
 		if v.verified.UID == uid {

@@ -215,6 +215,78 @@ func TestBrokeredUserIdentityRevocationAndCacheBound(t *testing.T) {
 	}
 }
 
+func TestBrokeredUserIdentityInvalidateUserPreventsInFlightRepopulation(t *testing.T) {
+	dir := t.TempDir()
+	sidecarTokPath := filepath.Join(dir, "sidecar")
+	saTokPath := filepath.Join(dir, "sa")
+	if err := os.WriteFile(sidecarTokPath, []byte("sidecar-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(saTokPath, []byte("sa-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	calls := 0
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				close(inFlight)
+				<-release
+				rec := httptest.NewRecorder()
+				rec.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"uid":      "user-race",
+					"authTime": 1700000000,
+					"user":     map[string]any{"username": "alice"},
+				})
+				return rec.Result(), nil
+			}
+			rec := httptest.NewRecorder()
+			rec.WriteHeader(http.StatusUnauthorized)
+			return rec.Result(), nil
+		}),
+	}
+
+	provider, err := NewBrokeredUserIdentityProvider(BrokeredUserIdentityOptions{
+		BrokerURL: "http://localhost:3001",
+		GatewayID: "gw-1",
+		Client:    client,
+		TokenPath: saTokPath,
+		CredentialHeaders: func() (http.Header, error) {
+			return SidecarBrokerHeaders(sidecarTokPath, nil)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, vErr := provider.VerifyBearer(t.Context(), "tok-inflight")
+		done <- vErr
+	}()
+
+	<-inFlight
+	provider.InvalidateUser("user-race")
+	close(release)
+
+	if err := <-done; err != nil {
+		t.Fatalf("in-flight verify returned unexpected error: %v", err)
+	}
+	if _, err := provider.LoadUser(t.Context(), "user-race"); err == nil {
+		t.Fatal("in-flight verify must not repopulate byUID after concurrent InvalidateUser")
+	}
+	if _, err := provider.VerifyBearer(t.Context(), "tok-inflight"); !errors.Is(err, ErrUserCredentialRejected) {
+		t.Fatalf("expected subsequent VerifyBearer to hit broker (not stale cache) and reject, got %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected 2 broker calls, got %d", calls)
+	}
+}
+
 func TestGatewayInternalAuthK8sAndGCE(t *testing.T) {
 	env := map[string]string{
 		"GATEWAY_CLASS":                          "isolated",

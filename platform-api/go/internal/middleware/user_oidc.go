@@ -333,6 +333,9 @@ func (v *userVerifier) checkRevocation(ctx context.Context, rawToken, uid string
 		return errUserCredential
 	}
 	u := out.Users[0]
+	if u.LocalID != "" && u.LocalID != uid {
+		return ErrIdentityService
+	}
 	var validSince int64
 	if u.ValidSince != "" {
 		parsed, pErr := strconv.ParseInt(u.ValidSince, 10, 64)
@@ -360,8 +363,14 @@ func (v *userVerifier) checkRevocation(ctx context.Context, rawToken, uid string
 	v.revCache[uid] = state
 	for len(v.revCache) > maxEntries && len(v.revOrder) > 0 {
 		oldest := v.revOrder[0]
+		v.revOrder[0] = ""
 		v.revOrder = v.revOrder[1:]
 		delete(v.revCache, oldest)
+	}
+	if cap(v.revOrder) > maxEntries*2 && len(v.revOrder) <= maxEntries {
+		compacted := make([]string, len(v.revOrder))
+		copy(compacted, v.revOrder)
+		v.revOrder = compacted
 	}
 	v.revMu.Unlock()
 	return eval(state)
@@ -433,6 +442,10 @@ func UserVerifierFromEnv(db *platformstate.Store) (TokenVerifier, error) {
 	}
 	if strings.TrimSpace(os.Getenv("USER_OIDC_CHECK_REVOKED")) != "false" {
 		if explicitURL := strings.TrimSpace(os.Getenv("USER_OIDC_REVOCATION_URL")); explicitURL != "" {
+			u, err := url.Parse(explicitURL)
+			if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+				return nil, errors.New("invalid USER_OIDC_REVOCATION_URL")
+			}
 			v.revocationURL = explicitURL
 		} else if strings.HasPrefix(v.issuer, firebaseIssuerPrefix) {
 			if emu := strings.TrimSpace(os.Getenv("FIREBASE_AUTH_EMULATOR_HOST")); emu != "" {

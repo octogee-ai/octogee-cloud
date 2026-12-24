@@ -88,7 +88,9 @@ func summaryVMPrice(rt platformstate.FleetRegistryRecord, owner string, users []
 	compute := summaryE2Rate(asString(spec["machineType"]))
 	bootType := spec["bootDiskType"]
 	if bootType == nil {
-		bootType = "pd-balanced"
+		// Pre-existing VM specs created before bootDiskType was stamped used pd-ssd.
+		// Newly provisioned VMs explicitly record pd-balanced via compute.DefaultBootDiskType.
+		bootType = "pd-ssd"
 	}
 	boot, ok := summaryDiskPrice(bootType, spec["diskSizeGb"])
 	if !ok || compute == 0 {

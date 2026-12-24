@@ -216,6 +216,128 @@ func TestFirebaseRevocationCheckCachesAndFailsClosed(t *testing.T) {
 	}
 }
 
+func TestFirebaseRevocationRejectsMismatchedLocalIDAndBoundsCache(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := base64.RawURLEncoding.EncodeToString
+	sign := func(claims map[string]any) []string {
+		t.Helper()
+		header := enc([]byte(`{"alg":"RS256","kid":"k"}`))
+		body, _ := json.Marshal(claims)
+		parts := []string{header, enc(body), ""}
+		digest := sha256.Sum256([]byte(header + "." + parts[1]))
+		sig, sErr := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		parts[2] = enc(sig)
+		return parts
+	}
+
+	now := time.Unix(1_700_000_100, 0)
+	var responseLocalID string
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			switch r.URL.String() {
+			case "https://jwks.example.test/keys":
+				rec.Header().Set("Cache-Control", "public, max-age=60")
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"keys": []jwk{{Kid: "k", Kty: "RSA", Alg: "RS256", Use: "sig", N: enc(key.N.Bytes()), E: "AQAB"}},
+				})
+				return rec.Result(), nil
+			case "https://identity.example.test/v1/accounts:lookup":
+				rec.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"users": []map[string]any{
+						{"localId": responseLocalID, "disabled": false},
+					},
+				})
+				return rec.Result(), nil
+			default:
+				rec.WriteHeader(http.StatusNotFound)
+				return rec.Result(), nil
+			}
+		}),
+	}
+
+	v := &userVerifier{
+		issuer:               "https://securetoken.google.com/example-firebase-project",
+		audience:             "example-firebase-project",
+		jwks:                 "https://jwks.example.test/keys",
+		client:               client,
+		now:                  func() time.Time { return now },
+		revocationURL:        "https://identity.example.test/v1/accounts:lookup",
+		revocationTTL:        15 * time.Second,
+		revocationMaxEntries: 4,
+	}
+
+	makeToken := func(sub string) []string {
+		return sign(map[string]any{
+			"iss": v.issuer,
+			"aud": v.audience,
+			"sub": sub,
+			"iat": now.Unix() - 5,
+			"exp": now.Unix() + 900,
+		})
+	}
+
+	// Mismatched localId must fail closed with ErrIdentityService and must not be cached.
+	responseLocalID = "other-user"
+	if _, err := v.verifyOIDC(t.Context(), makeToken("expected-user")); err != ErrIdentityService {
+		t.Fatalf("expected ErrIdentityService on mismatched localId, got %v", err)
+	}
+	v.revMu.Lock()
+	_, cachedMismatch := v.revCache["expected-user"]
+	v.revMu.Unlock()
+	if cachedMismatch {
+		t.Fatal("mismatched localId response must not be cached")
+	}
+
+	// Evict past maxEntries and confirm both map length and revOrder backing capacity remain bounded.
+	for i := range 25 {
+		uid := "uid-" + string(rune('a'+i))
+		responseLocalID = uid
+		if _, err := v.verifyOIDC(t.Context(), makeToken(uid)); err != nil {
+			t.Fatalf("verify %s failed: %v", uid, err)
+		}
+	}
+	v.revMu.Lock()
+	cacheLen := len(v.revCache)
+	orderLen := len(v.revOrder)
+	orderCap := cap(v.revOrder)
+	v.revMu.Unlock()
+	if cacheLen > 4 || orderLen > 4 || orderCap > 16 {
+		t.Fatalf("revocation cache unbounded: cacheLen=%d orderLen=%d orderCap=%d", cacheLen, orderLen, orderCap)
+	}
+}
+
+func TestUserVerifierFromEnvValidatesRevocationURL(t *testing.T) {
+	t.Setenv("USER_IDENTITY_VERIFY_URL", "")
+	t.Setenv("USER_OIDC_ISSUER", "https://issuer.example.test")
+	t.Setenv("USER_OIDC_AUDIENCE", "aud-1")
+	t.Setenv("USER_OIDC_JWKS_URI", "https://jwks.example.test/keys")
+
+	for _, bad := range []string{
+		"http://insecure.example.test/accounts:lookup",
+		"https://user:pass@example.test/accounts:lookup",
+		"https:///missing-host",
+		"://not-a-url",
+	} {
+		t.Setenv("USER_OIDC_REVOCATION_URL", bad)
+		if _, err := UserVerifierFromEnv(nil); err == nil {
+			t.Errorf("expected invalid USER_OIDC_REVOCATION_URL %q to be rejected", bad)
+		}
+	}
+
+	t.Setenv("USER_OIDC_REVOCATION_URL", "https://identity.example.test/v1/accounts:lookup")
+	if _, err := UserVerifierFromEnv(nil); err != nil {
+		t.Fatalf("expected valid https USER_OIDC_REVOCATION_URL to pass, got %v", err)
+	}
+}
+
 func TestSubscriptionRoutesRequireBoundGateway(t *testing.T) {
 	h := NewTenantEnforcementMiddleware(TenantEnforcementOptions{ProductRoutes: ProductTenantRoutes{TenantBoundAPIRoutes: SubscriptionRoutes()}, ReadFlowGateway: func(context.Context, string) (string, error) { return "gw", nil }}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
 	for _, path := range SubscriptionRoutes() {
