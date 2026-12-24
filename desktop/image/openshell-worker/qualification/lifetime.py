@@ -153,6 +153,9 @@ def supervise(parent, status, descriptors, command):
     if suite:
         # Test fixtures launch their own proof supervisors.
         del env["PROOF_SUPERVISOR"]
+        # Nested test shells and their fixture owners use this virtual
+        # environment. Keep setup leased until their cleanup completes.
+        env["PROOF_SETUP_LEASE"] = " ".join(map(str, descriptors))
     try:
         if database:
             read, watch = os.pipe()
@@ -215,7 +218,9 @@ def with_database(check, command):
             request_stop(db, CHECKPOINT_SECONDS + 1)
         if running(db):
             raise TimeoutError("database shutdown timed out")
-        return result or exit_status(status)
+        shutdown = exit_status(status)
+    # Include signals delivered during checkpoint and group cleanup.
+    return result or check() or shutdown
 
 
 def drain_lease(name, timeout=5):

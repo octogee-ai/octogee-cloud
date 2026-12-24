@@ -2,8 +2,11 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
+from functools import partial
 from pathlib import Path
 import os
+import resource
+import time
 import signal
 import sqlite3
 import subprocess
@@ -172,7 +175,7 @@ signal.raise_signal(signal.SIGKILL)
 
         with ExitStack() as lifetime, ExitStack() as rollback:
             with mock.patch.object(runtime, "reserve", side_effect=capture):
-                runtime.begin_bootstrap(database, pin.identity, rollback, lifetime)
+                runtime.begin_bootstrap(database, pin.identity, partial(rollback.callback, runtime.rollback_store), lifetime)
             marker.unlink()
             marker.touch(mode=0o600)
             self.assertFalse(os.path.samestat(os.fstat(held[0]), marker.stat()))
@@ -238,7 +241,7 @@ signal.raise_signal(signal.SIGKILL)
         with ExitStack() as lifetime, ExitStack() as rollback:
             previous = os.umask(0o477)
             try:
-                runtime.prepare_store(database, True, rollback, lifetime)
+                runtime.prepare_store(database, True, partial(rollback.callback, runtime.rollback_store), lifetime)
                 self.assertEqual(database.stat().st_mode & 0o777, 0o600)
             finally:
                 os.umask(previous)
@@ -248,7 +251,7 @@ signal.raise_signal(signal.SIGKILL)
         database = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gateway.db"
         with self.assertRaises(OSError), ExitStack() as lifetime, ExitStack() as rollback:
             with mock.patch.object(runtime.os, "fchmod", side_effect=OSError):
-                runtime.prepare_store(database, True, rollback, lifetime)
+                runtime.prepare_store(database, True, partial(rollback.callback, runtime.rollback_store), lifetime)
         self.assertFalse(database.exists())
 
     def test_cancel_certificate_process(self):
@@ -340,6 +343,78 @@ signal.raise_signal(signal.SIGKILL)
         stop.assert_called_once_with(launch.return_value)
         driver.return_value.stop.assert_called_once_with(0)
 
+    def test_parallel_gateway_cannot_open_reserved_directory(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def competing_start(*args, **kwargs):
+            with self.assertRaises(BlockingIOError), runtime.gateway("gateway", root, root, "alpha", provision=True):
+                self.fail()
+            raise InterruptedError
+
+        with (
+            mock.patch.object(runtime, "generate_certs"),
+            mock.patch.object(runtime, "local_credentials"),
+            mock.patch.object(runtime, "start_driver", side_effect=competing_start) as start,
+            self.assertRaises(InterruptedError),
+            runtime.gateway("gateway", root, root, "alpha", provision=True),
+        ):
+            self.fail()
+        start.assert_called_once()
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_replaced_before_gateway_launch(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = root / "gateway.db"
+        runtime.prepare_store(database, True)
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(SCHEMA)
+
+        def replace(*args, **kwargs):
+            database.rename(root / "original")
+            database.touch(mode=0o600)
+            return mock.Mock()
+
+        with (
+            mock.patch.object(runtime, "generate_certs"),
+            mock.patch.object(runtime, "local_credentials"),
+            mock.patch.object(runtime, "start_driver", side_effect=replace),
+            mock.patch.object(runtime.subprocess, "Popen", side_effect=AssertionError("launched")) as launch,
+            self.assertRaises(ValueError),
+        ):
+            with runtime.gateway("gateway", root, root, "alpha"):
+                self.fail()
+        launch.assert_not_called()
+        self.assertEqual(database.read_bytes(), b"")
+
+    def test_descriptor_exhaustion_never_strands_reservations(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        for available in (2, 3, 4):
+            with (
+                self.subTest(available=available),
+                mock.patch.object(runtime, "generate_certs"),
+                mock.patch.object(runtime, "local_credentials"),
+                mock.patch.object(runtime, "start_driver"),
+                mock.patch.object(runtime.subprocess, "Popen", side_effect=OSError("no descriptors")),
+            ):
+                held = []
+                try:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (min(128, limits[0]), limits[1]))
+                    while True:
+                        try:
+                            held.append(os.open(os.devnull, os.O_RDONLY))
+                        except OSError:
+                            break
+                    for _ in range(available):
+                        os.close(held.pop())
+                    with self.assertRaises(OSError), runtime.gateway("gateway", root, root, "alpha", provision=True):
+                        self.fail()
+                finally:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+                    for fd in held:
+                        os.close(fd)
+                self.assertEqual(list(root.iterdir()), [])
+
     def test_retry_driver_bind_and_escape_store_url(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "store?#%"
         root.mkdir()
@@ -361,7 +436,7 @@ signal.raise_signal(signal.SIGKILL)
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         db = root / "gateway.db"
         with ExitStack() as lifetime, ExitStack() as rollback:
-            pin = runtime.prepare_store(db, True, rollback, lifetime)
+            pin = runtime.prepare_store(db, True, partial(rollback.callback, runtime.rollback_store), lifetime)
             db.unlink()
             db.touch(mode=0o600)
             self.assertNotEqual(pin.identity, (db.stat().st_dev, db.stat().st_ino))
@@ -447,6 +522,37 @@ signal.raise_signal(signal.SIGKILL)
         cert = self.enterContext(mock.patch.object(runtime.x509, "load_pem_x509_certificate"))
         cert.return_value.fingerprint.return_value.hex.return_value = "pin"
         return handler
+
+    def test_inventory_wait_honors_short_deadlines(self):
+        database = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gateway.db"
+        runtime.prepare_store(database, True)
+        db = self.enterContext(closing(sqlite3.connect(database)))
+        db.executescript(SCHEMA)
+        db.execute("BEGIN EXCLUSIVE")
+        channel = mock.Mock()
+        rpc = runtime.public_method("DeleteWorkspace", channel, "pin", database, None)
+        req = api.DeleteWorkspaceRequest(name="ocw-123456789abcdef")
+        cert = self.enterContext(mock.patch.object(runtime.x509, "load_pem_x509_certificate"))
+        cert.return_value.fingerprint.return_value.hex.return_value = "pin"
+
+        def attempt(active):
+            ctx = mock.Mock(spec=grpc.ServicerContext)
+            ctx.auth_context.return_value = {"x509_pem_cert": [b"cert"]}
+            ctx.is_active.return_value = active
+            expires = time.monotonic() + 0.005
+            ctx.time_remaining.side_effect = lambda: max(0, expires - time.monotonic())
+            ctx.abort.side_effect = RuntimeError
+            with self.assertRaises(RuntimeError):
+                rpc.unary_unary(req, ctx)
+
+        with mock.patch.object(runtime, "verify_inventory", wraps=runtime.verify_inventory) as verify:
+            attempt(False)
+            verify.assert_not_called()
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            calls = [pool.submit(attempt, True) for _ in range(3)]
+            for call in calls:
+                call.result(timeout=0.15)
+        channel.unary_unary.return_value.future.assert_not_called()
 
     def test_cancel_before_callback_registration(self):
         channel = mock.Mock()

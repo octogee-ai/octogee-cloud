@@ -1,3 +1,4 @@
+import errno
 import os
 from pathlib import Path
 import stat
@@ -53,6 +54,22 @@ class Rollback(unittest.TestCase):
             move.assert_not_called()
         self.assertEqual(self.target.read_text(), "first replacement")
         self.assertFalse(list(self.root.glob(".rollback-*")))
+
+    def test_io_error_during_restoration_keeps_cause_and_recovery_path(self):
+        move = rollback.move
+        failure = OSError(errno.EIO, "restore failed")
+
+        def race(base, name, destination, entry):
+            if base != self.base:
+                raise failure
+            self.substitute()
+            move(base, name, destination, entry)
+
+        with mock.patch.object(rollback, "move", race), self.assertRaises(OSError) as caught:
+            self.discard()
+        self.assertEqual(caught.exception.errno, errno.EIO)
+        self.assertIs(caught.exception.__cause__, failure)
+        self.assertEqual((self.root / caught.exception.filename).read_text(), "first replacement")
 
     def test_replacement_during_restoration_reports_recovery_path(self):
         move = rollback.move

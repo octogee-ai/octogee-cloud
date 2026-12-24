@@ -62,11 +62,24 @@ def private_store(database):
     return info, files
 
 
-def verify_inventory(database: Path) -> tuple[int, int]:
+def verify_inventory(database: Path, *, context=None) -> tuple[int, int]:
     """Verify a single snapshot of the gateway's live, WAL-aware SQLite store."""
     try:
         before, _ = private_store(database)
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+        def expired():
+            left = context.time_remaining()
+            return not context.is_active() or (left is not None and left <= 0)
+
+        wait = 0.25
+        if context is not None:
+            if expired():
+                raise ValueError("verification canceled")
+            remaining = context.time_remaining()
+            # Progress handlers do not run while SQLite waits on a lock.
+            wait = min(0.02, max(0, remaining)) if remaining is not None else 0.02
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=wait)) as db:
+            if context is not None:
+                db.set_progress_handler(expired, 1000)
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")

@@ -330,6 +330,12 @@ exec(sys.argv[-1])
     def test_normal_shutdown_after_success(self):
         self.check_shell_termination("stopped")
 
+    def test_loss_of_suite_parent_during_stalled_bootstrap(self):
+        self.check_shell_termination("suite-loss")
+
+    def test_signal_during_checkpoint_is_not_success(self):
+        self.check_shell_termination("checkpoint-signal")
+
     def test_checkpoint_may_take_three_seconds(self):
         self.check_shell_termination("checkpoint")
 
@@ -487,7 +493,7 @@ if [ "$STAGE" = bootstrap ]; then
 fi
 """)
         tool("initdb", "mkdir db")
-        tool("psql", 'if [ "$STAGE" = stalled ] || [ "$STAGE" = stalled-supervisor ]; then trap "" TERM; echo "$PWD" > "$SIGNALS/ready"; exec sleep 30; fi; if [ "$STAGE" = bootstrap ]; then touch "$SIGNALS/unexpected"; fi; case "$*" in *fail.sql*) exit 3;; esac')
+        tool("psql", 'if [ "$STAGE" = suite-loss ] || [ "$STAGE" = stalled ] || [ "$STAGE" = stalled-supervisor ]; then trap "" TERM; echo "$PWD" > "$SIGNALS/ready"; exec sleep 30; fi; if [ "$STAGE" = bootstrap ]; then touch "$SIGNALS/unexpected"; fi; case "$*" in *fail.sql*) exit 3;; esac')
         tool("pg_isready", """
 [ "$*" = "-q -h $PGHOST -p $PGPORT -d postgres -t 1" ] || exit 3
 [ -f accepting ] || exit 2
@@ -535,6 +541,9 @@ while not stopping and time.monotonic() < deadline:
     time.sleep(0.02)
 if stage == "cleanup":
     block()
+if stage == "checkpoint-signal":
+    (signals / "interrupt").touch()
+    time.sleep(0.5)
 if stage == "checkpoint":
     time.sleep(3)
 if Path("reaped").exists():
@@ -588,7 +597,7 @@ case "$*" in
   *lifetime.py*--fixture*)
     if [ "$STAGE" = handoff ]; then echo "$PWD" > "$SIGNALS/ready"; exec sleep 30; fi
     case "$STAGE" in
-      supervisor|stalled-supervisor|guard|certs|late-pid|detached-pid|partial-cleanup)
+      checkpoint-signal|supervisor|stalled-supervisor|guard|certs|late-pid|detached-pid|partial-cleanup)
         shift
         exec "$SYSTEM_PYTHON" -I -c '
 import os, pathlib, runpy, shutil, signal, sys
@@ -603,7 +612,11 @@ if os.environ["STAGE"] == "partial-cleanup":
     shutil.rmtree = partial
 def interrupt(*_):
     if os.path.exists(os.path.join(os.environ["SIGNALS"], "interrupt")):
-        os.kill(os.getpid(), signal.SIGKILL)
+        if os.environ["STAGE"] == "checkpoint-signal":
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            os.kill(os.getpid(), signal.SIGTERM)
+        else:
+            os.kill(os.getpid(), signal.SIGKILL)
 signal.signal(signal.SIGALRM, interrupt)
 signal.setitimer(signal.ITIMER_REAL, 0.02, 0.02)
 sys.argv = sys.argv[1:]
@@ -640,7 +653,7 @@ case "$*" in
       test -d db && touch "$SIGNALS/retained"
       exit 1
     fi
-    if [ "$STAGE" = stopped ] || [ "$STAGE" = checkpoint ] || [ "$STAGE" = partial-cleanup ]; then echo "$PWD" > "$SIGNALS/ready"; exit 0; fi
+    if [ "$STAGE" = checkpoint-signal ] || [ "$STAGE" = stopped ] || [ "$STAGE" = checkpoint ] || [ "$STAGE" = partial-cleanup ]; then echo "$PWD" > "$SIGNALS/ready"; exit 0; fi
     case "$STAGE" in
       orphan|stubborn|group)
         trap '' TERM
@@ -659,8 +672,15 @@ case "$*" in
 esac
 """,
         )
+        launcher = Path(__file__).with_name("fixture_shell.py").resolve()
+        command = [sys.executable, "-I", launcher]
+        if stage == "suite-loss":
+            # Kill the direct owner of the detached test shell, as when the
+            # entire suite process group disappears under the outer fixture.
+            command.append("--suite")
+        inherited = tuple(map(int, os.environ.get("PROOF_SETUP_LEASE", "").split()))
         shell = subprocess.Popen(
-            ["bash", Path(__file__).with_name("qualify.sh").resolve()],
+            command, pass_fds=inherited, stdin=subprocess.PIPE,
             stderr=subprocess.PIPE if stage == "orphan" else None,
             start_new_session=True,
             env=dict(
@@ -668,6 +688,10 @@ esac
                 PROOF_PATH=os.pathsep.join(sys.path)
             ),
         )
+        # Keep the parent-loss writer through communicate(), which
+        # otherwise closes stdin before waiting for normal shell cleanup.
+        self.addCleanup(shell.stdin.close)
+        shell.stdin = None
         self.addCleanup(prove.worker.stop_gateway, shell)
         ready = root / "ready"
         deadline = time.monotonic() + 5
@@ -677,6 +701,20 @@ esac
             time.sleep(0.02)
         work = Path(ready.read_text().strip())
         self.assertTrue(work.is_absolute())
+        if stage == "suite-loss":
+            shell.kill()
+            shell.wait(timeout=2)
+            end = time.monotonic() + 7
+            while work.exists() and time.monotonic() < end:
+                time.sleep(0.05)
+            self.assertTrue((root / "stopped").exists())
+            self.assertFalse(work.exists())
+            return
+        if stage == "checkpoint-signal":
+            self.assertEqual(shell.wait(timeout=5), 143)
+            self.assertTrue((root / "stopped").exists())
+            self.assertFalse(work.exists())
+            return
         if stage in ("setup", "runner"):
             shell.terminate()
             self.assertEqual(shell.wait(timeout=5), 143)

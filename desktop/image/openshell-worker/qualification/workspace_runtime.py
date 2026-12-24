@@ -3,6 +3,7 @@
 import concurrent.futures
 import contextlib
 import datetime as dt
+import fcntl
 import re
 import os
 import stat
@@ -85,12 +86,17 @@ def public_method(method, channel, pin, database, identity):
         # Re-encode parsed messages, forward neither unknown fields nor
         # caller-supplied credentials, headers, scopes or method strings.
         req.DiscardUnknownFields()
-        try:
-            if verify_inventory(database) != identity:
-                raise ValueError("inventory changed")
+        def budget():
             remaining = ctx.time_remaining()
             if not ctx.is_active() or (remaining is not None and remaining <= 0):
                 ctx.abort(grpc.StatusCode.DEADLINE_EXCEEDED, "deadline exceeded")
+            return remaining
+
+        budget()
+        try:
+            if verify_inventory(database, context=ctx) != identity:
+                raise ValueError("inventory changed")
+            remaining = budget()
             call = rpc.future(req.SerializeToString(), timeout=min(8, remaining or 8))
             # The controller can disconnect between dispatch and registration.
             # Cancellation cannot roll back an already committed mutation.
@@ -103,6 +109,7 @@ def public_method(method, channel, pin, database, identity):
         except grpc.RpcError as err:
             ctx.abort(err.code(), "workspace operation failed")
         except ValueError:
+            budget()
             ctx.abort(grpc.StatusCode.UNAVAILABLE, "inventory unavailable")
 
     return grpc.unary_unary_rpc_method_handler(invoke, request_deserializer=message.FromString)
@@ -290,7 +297,7 @@ def interrupted(database, identity):
 rollback_ops = runpy.run_path(str(Path(__file__).resolve().parents[1] / "rollback.py"))
 
 
-def rollback_store(database, identity):
+def rollback_store(database, identity, parent=None, private=None):
     def matches(info):
         # A failed fchmod can leave a newly created reservation with
         # owner bits masked. Never discard data or a replacement inode.
@@ -298,9 +305,12 @@ def rollback_store(database, identity):
                 and info.st_size == 0 and info.st_nlink == 1 and info.st_uid == os.geteuid()
                 and not stat.S_IMODE(info.st_mode) & ~0o600 and not any(sidecars(database)))
 
+    if parent is not None:
+        return rollback_ops["discard"](parent, database.name, matches, os.unlink, private, database.name)
     parent = os.open(database.parent, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
     try:
-        return rollback_ops["discard"](parent, database.name, matches, os.unlink)
+        with rollback_ops["workspace"](parent, adjust_mask=False) as (scratch, _):
+            return rollback_ops["discard"](parent, database.name, matches, os.unlink, scratch)
     finally:
         os.close(parent)
 
@@ -318,7 +328,7 @@ def reserve(database, rollback, lifetime=None):
     try:
         info = os.fstat(fd)
         if rollback is not None:
-            rollback.callback(rollback_store, database, (info.st_dev, info.st_ino))
+            rollback(database, (info.st_dev, info.st_ino))
         os.fchmod(fd, 0o600)
         return fd
     except BaseException:
@@ -414,14 +424,35 @@ def gateway(binary, private, state, worker, *, provision=False, check=lambda: No
         # Hold the inode even if its name disappears. Close after rollback
         # or, once launched, after the driver and gateway have exited.
         lifetime = stack.enter_context(contextlib.ExitStack())
+        # Serialize cooperating launchers for the whole gateway lifetime.
+        # SQLite opens by name and needs its sidecars next to the database.
+        parent = os.open(state, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+        lifetime.callback(os.close, parent)
+        fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        staging = stack.enter_context(contextlib.ExitStack())
+        scratch = None
+        if provision:
+            # Reserve cleanup capacity before either file can consume the
+            # last descriptor. Release the empty scratch space after spawn.
+            scratch, _ = staging.enter_context(rollback_ops["workspace"](parent, adjust_mask=False))
         rollback = stack.enter_context(contextlib.ExitStack())
-        store = prepare_store(database, provision, rollback, lifetime)
+
+        def register(path, identity):
+            rollback.callback(rollback_store, path, identity, parent, scratch)
+
+        store = prepare_store(database, provision, register, lifetime)
         driver = start_driver(socket, database, pin=store)
         stack.callback(lambda: driver.stop(0).wait())
         check()
         if provision:
-            begin_bootstrap(database, store.identity, rollback, lifetime)
+            begin_bootstrap(database, store.identity, register, lifetime)
             check()
+        # Driver setup can take time. Reject a changed path before the
+        # gateway gets an opportunity to migrate or initialize a new file.
+        current, _ = private_store(database)
+        if (not os.path.samestat(os.fstat(parent), state.lstat())
+                or (current.st_dev, current.st_ino) != store.identity):
+            raise ValueError("gateway store changed before launch")
         proc = subprocess.Popen(
             [
                 binary,
@@ -445,6 +476,7 @@ def gateway(binary, private, state, worker, *, provision=False, check=lambda: No
         )
         stack.callback(stop_gateway, proc)
         rollback.pop_all()
+        staging.close()
         channel = grpc.secure_channel("127.0.0.1:36546", credentials, options=OPTIONS)
         stack.callback(channel.close)
         wait_ready(channel, check)

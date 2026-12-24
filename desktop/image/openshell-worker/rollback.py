@@ -20,20 +20,25 @@ def move(base, source, destination, name):
         raise OSError(number, os.strerror(number))
 
 
-class RestoreConflict(FileExistsError):
+class RestoreError(OSError):
+    """A claimed entry could not be restored."""
+
+
+class RestoreConflict(RestoreError, FileExistsError):
     """The public name was reused. The retained entry needs recovery."""
 
 
 @contextmanager
-def workspace(base):
+def workspace(base, *, adjust_mask=True):
     scratch = ".rollback-" + os.urandom(16).hex()
-    # Both callers are single-threaded bootstrap tools. Set the mode at
-    # creation so no path-based chmod is needed, even on older Linux.
-    previous = os.umask(0o077)
+    # Single-threaded bootstrap tools can set the mask at creation.
+    # Threaded qualification already runs under a private mask.
+    previous = os.umask(0o077) if adjust_mask else None
     try:
         os.mkdir(scratch, 0o700, dir_fd=base)
     finally:
-        os.umask(previous)
+        if previous is not None:
+            os.umask(previous)
     cleanup = True
 
     def finish(check=None):
@@ -55,7 +60,7 @@ def workspace(base):
         if info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o700:
             raise PermissionError("rollback directory is not private")
         yield private, finish
-    except RestoreConflict as conflict:
+    except RestoreError as conflict:
         # Retain the claimed entry and report its path relative to base.
         # Removing the nonempty directory would mask the rename error.
         cleanup = False
@@ -81,8 +86,9 @@ def discard(base, name, expected, remove, private=None, entry="entry"):
     def restore():
         try:
             move(private, entry, base, name)
-        except FileExistsError as error:
-            raise RestoreConflict(error.errno, f"cannot restore {name!r}, recover retained entry", entry) from error
+        except OSError as error:
+            failure = RestoreConflict if isinstance(error, FileExistsError) else RestoreError
+            raise failure(error.errno, f"cannot restore {name!r}, recover retained entry", entry) from error
 
     # Skip known replacements. Check again after claiming because a writer
     # may replace the public entry between the first stat and the move.
