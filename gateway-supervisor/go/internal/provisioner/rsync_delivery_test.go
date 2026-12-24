@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 
@@ -214,10 +215,12 @@ func TestImportPreparesRestoredRosterBeforeSubscriptions(t *testing.T) {
 }
 
 type deliveryRPC struct {
+	channelMu    sync.Mutex
 	profiled     []string
 	started      int
 	delayRestart bool
 	stopBlocked  bool
+	connecting   bool
 	stops        int
 	tide         bool
 	GatewayRPCClient
@@ -293,14 +296,16 @@ func (r *deliveryRPC) ConfigPatch(_ context.Context, patch any, base string, pat
 func (r *deliveryRPC) SecretsReload(context.Context) (SecretsReloadResult, error) {
 	return SecretsReloadResult{OK: true}, nil
 }
+func (r *deliveryRPC) ChannelsStatusConnectionGeneration() int64 { return 1 }
+
 func (r *deliveryRPC) ChannelsStatus(context.Context) (any, error) {
 	start := r.started
 	if r.delayRestart {
 		start = 0
 	}
-	channels := []any{map[string]any{"lastStartAt": float64(start), "accountId": "alice-coach", "running": r.ready, "connected": r.ready}}
+	channels := []any{map[string]any{"lastStartAt": float64(start), "accountId": "alice-coach", "running": r.ready, "connected": r.ready && !r.connecting}}
 	if r.tide {
-		channels = append(channels, map[string]any{"lastStartAt": float64(start), "accountId": "alice-proj-tide", "running": r.ready, "connected": r.ready})
+		channels = append(channels, map[string]any{"lastStartAt": float64(start), "accountId": "alice-proj-tide", "running": r.ready, "connected": r.ready && !r.connecting})
 	}
 	return map[string]any{"channelAccounts": map[string]any{"mattermost": channels}}, nil
 }
@@ -308,6 +313,8 @@ func (r *deliveryRPC) ChannelsStart(_ context.Context, channel, account string) 
 	if channel != "mattermost" || account != "alice-coach" && !(r.tide && account == "alice-proj-tide") {
 		return false, errRefuseStage
 	}
+	r.channelMu.Lock()
+	defer r.channelMu.Unlock()
 	r.started++
 	return true, nil
 }
@@ -325,6 +332,8 @@ func (r *deliveryRPC) ChannelsStop(ctx context.Context, channel, id string) erro
 	if r.stopBlocked || channel != "mattermost" || !ownedAccount(id, "alice") {
 		return errRefuseStage
 	}
+	r.channelMu.Lock()
+	defer r.channelMu.Unlock()
 	r.stops++
 	return nil
 }

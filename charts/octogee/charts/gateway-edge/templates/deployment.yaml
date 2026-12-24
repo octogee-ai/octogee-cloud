@@ -8,6 +8,11 @@
 {{- if and (hasKey $router "replicas") (ne $router.replicas nil) (ne ($router.replicas | toString) "") -}}
 {{- $routerReplicas = int $router.replicas -}}
 {{- end -}}
+{{- $routerHpa := $router.autoscaling | default dict -}}
+{{- $routerMinReplicas := $routerReplicas -}}
+{{- if $routerHpa.enabled -}}
+{{- $routerMinReplicas = int ($routerHpa.minReplicas | default 2) -}}
+{{- end -}}
 {{- if $routerEnabled }}
 apiVersion: apps/v1
 kind: Deployment
@@ -17,7 +22,9 @@ metadata:
     {{- include "gateway-edge.labels" . | nindent 4 }}
     app: {{ $router.serviceName | default "gateway-router" }}
 spec:
+  {{- if not ($routerHpa.enabled | default false) }}
   replicas: {{ $routerReplicas }}
+  {{- end }}
   minReadySeconds: 5
   strategy:
     type: RollingUpdate
@@ -40,7 +47,14 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: {{ $router.serviceName | default "gateway-router" }}
+      terminationGracePeriodSeconds: 45
       serviceAccountName: {{ .Values.serviceAccountName }}
       automountServiceAccountToken: false
       securityContext:
@@ -127,7 +141,7 @@ spec:
             name: octogee-vm-routes
             optional: true
         {{- end }}
-{{- if gt $routerReplicas 1 }}
+{{- if gt $routerMinReplicas 1 }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -138,6 +152,7 @@ metadata:
     app: {{ $router.serviceName | default "gateway-router" }}
 spec:
   minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
   selector:
     matchLabels:
       app: {{ $router.serviceName | default "gateway-router" }}

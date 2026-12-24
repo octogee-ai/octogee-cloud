@@ -1351,6 +1351,8 @@ type tokenExchangeErr struct {
 
 func (e *tokenExchangeErr) Error() string { return e.msg }
 
+var defaultGoogleTokenClient = &http.Client{Timeout: googleTokenTimeout}
+
 func (m *googlePlanManager) doTokenRequest(ctx context.Context, form url.Values, kp *dpopKeyPair, nonce string, skewMs int64) (int, http.Header, map[string]any, error) {
 	refreshing := form.Get("grant_type") == "refresh_token"
 	var jti string
@@ -1379,7 +1381,7 @@ func (m *googlePlanManager) doTokenRequest(ctx context.Context, form url.Values,
 	req.Header.Set("DPoP", proof)
 	client := m.httpClient
 	if client == nil {
-		client = &http.Client{}
+		client = defaultGoogleTokenClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {

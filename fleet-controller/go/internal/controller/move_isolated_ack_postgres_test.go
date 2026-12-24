@@ -118,6 +118,8 @@ func (a *isolatedActivation) serve(req *http.Request) (*http.Response, error) {
 		}
 	case "flush":
 		rsp["ok"] = true
+	case "verify":
+		rsp["ready"] = true
 	case "resume":
 		rsp["resumed"] = true
 	case "unmount":
@@ -362,6 +364,7 @@ func (a *isolatedActivation) onlyUnmountedSource(t *testing.T, before map[string
 }
 
 func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
+	t.Parallel()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")

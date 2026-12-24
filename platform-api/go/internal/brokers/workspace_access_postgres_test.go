@@ -23,7 +23,7 @@ func TestPostgresWorkspaceAccess(t *testing.T) {
 	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
 		t.Skip("requires disposable PostgreSQL")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	must := func(err error) {
 		t.Helper()
@@ -214,6 +214,17 @@ func TestPostgresWorkspaceAccess(t *testing.T) {
 			}
 		}
 	}
+	// A watch reports a change once every older transaction on the server has
+	// ended, including those of other test packages.
+	reportable := func() {
+		t.Helper()
+		for passed := false; !passed; {
+			must(pool.QueryRow(ctx, "SELECT pg_snapshot_xmin(pg_current_snapshot()) > (SELECT txid FROM "+schema+".change_log ORDER BY txid DESC LIMIT 1)").Scan(&passed))
+			if !passed {
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+	}
 	awaitWorkspaceFrame := func(cause string) {
 		t.Helper()
 		deadline := time.After(10 * time.Second)
@@ -234,16 +245,19 @@ func TestPostgresWorkspaceAccess(t *testing.T) {
 	}
 	awaitWorkspaceFrame("watch open")
 	member("erin", "u3", "active")
-	if n := workspaceFrames(2 * time.Second); n != 0 {
+	reportable()
+	if n := workspaceFrames(3 * time.Second); n != 0 {
 		t.Fatalf("another workspace's change sent %d frames", n)
 	}
 	must(db.Workspaces.DeleteMember(ctx, "alice", "u2"))
+	reportable()
 	awaitWorkspaceFrame("member deletion")
 	after := read("gw1", `{}`, 200)
 	if _, kept := sessions(after)["u2"]; kept || after["revision"] == first["revision"] {
 		t.Fatal("erased member is still granted")
 	}
 	must(db.Workspaces.DeleteProjectMember(ctx, "alice", "demo", "u4"))
+	reportable()
 	awaitWorkspaceFrame("project membership removal")
 	if got := sessions(read("gw1", `{}`, 200))["u4"]; fmt.Sprint(got) != fmt.Sprint(workspaceSessions) {
 		t.Fatalf("removed project member keeps %v", got)

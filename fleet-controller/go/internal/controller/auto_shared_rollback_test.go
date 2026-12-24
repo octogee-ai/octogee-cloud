@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -36,6 +37,8 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 	row.UpdatedByOperationID = &id
 	i := maps.Clone(prior.Input)
 	i["uid"], i["userSlug"], i["expectedSourceEpoch"] = uid, slug, row.Epoch
+	delete(i, "sharedRebuildRetryOf")
+	delete(i, "sharedRebuildRetryAuditId")
 	check(db.Journal.CreateOperation(ctx, map[string]any{"id": id, "kind": "migrate-user", "origin": "automatic", "createdBy": "glm-controller-placement-policy", "gatewayId": to, "inputUid": uid, "createdAt": 1, "startedAt": now, "status": "running", "input": i, "output": map[string]any{"sharedRebuildVersion": "1", "phase": "quiescing"}, "steps": []any{}}))
 	check(db.Gateways.CreateAssignment(ctx, row))
 	check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 1}, "openclaw": map[string]any{"status": "complete"}}, nil))
@@ -115,16 +118,10 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 		t.Fatal("rollback incomplete")
 	}
 
-	srv := adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: d.now, InternalServiceKey: "fixture"})
-	defer srv.Shutdown(ctx)
+	srv := sharedRetryServer(t, d)
 	retry := func(query string, status int) string {
 		t.Helper()
-		r := httptest.NewRequest("POST", "/api/admin/operations/"+id+"/retry-shared-rebuild"+query, strings.NewReader(`{"reason":"verified original source restored"}`))
-		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("X-Internal-Service-Key", "fixture")
-		r.Header.Set("Idempotency-Key", "retry-shared-"+slug)
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, r)
+		rec := postSharedRetry(srv, id, query)
 		if rec.Code != status {
 			t.Fatalf("retry got %d wanted %d: %s", rec.Code, status, rec.Body.String())
 		}
@@ -143,6 +140,21 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 		testRepairedSharedRetry(t, d, current, pods, retry)
 		return
 	}
+	retry("?dryRun=true", 200)
+	// Demand can arrive after rollback. Only an unallocated request matching
+	// the original source is eligible for the normal Shared drain.
+	request := recoveryMap{"status": "requested", "generation": 2, "leaseId": "retry-request", "sourceGatewayId": from, "sourceAssignmentEpoch": row.Epoch}
+	setLease := func(l recoveryMap) {
+		t.Helper()
+		check(db.Users.SetActivationLease(ctx, uid, l, platformstate.ActivationLeaseFence{}))
+	}
+	for key, value := range (recoveryMap{"targetGatewayId": "allocated", "sourceAssignmentEpoch": row.Epoch + 1, "sourceGatewayId": to}) {
+		wrong := maps.Clone(request)
+		wrong[key] = value
+		setLease(wrong)
+		retry("?dryRun=true", 409)
+	}
+	setLease(request)
 	retry("?dryRun=true", 200)
 	active, e := db.Journal.ListOperationsForUID(ctx, uid, "", []string{"pending", "running"})
 	check(e)
@@ -195,6 +207,18 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 		t.Fatal("retry not recognized")
 	}
 	check(adminapi.VerifySharedRetry(ctx, db, *op, now))
+	owner, e := db.Users.Get(ctx, uid)
+	check(e)
+	if owner.ActivationLease["status"] != "requested" || owner.ActivationLease["leaseId"] != "retry-request" || owner.ActivationLease["targetGatewayId"] != nil {
+		t.Fatal("retry changed the unallocated Builder request")
+	}
+	allocated := maps.Clone(request)
+	allocated["targetGatewayId"] = "claimed"
+	setLease(allocated)
+	if adminapi.VerifySharedRetry(ctx, db, *op, now) == nil {
+		t.Fatal("retry ignored a subsequent Builder allocation")
+	}
+	setLease(request)
 	heartbeat(to, slug)
 	if adminapi.VerifySharedRetry(ctx, db, *op, now) == nil {
 		t.Fatal("retry allowed on occupied destination")
@@ -206,4 +230,20 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 	}
 	// Settle this fixture before exercising recover-source on the same gateway.
 	check(db.Journal.PatchOperation(ctx, child, recoveryMap{"status": "failed", "completedAt": now, "error": "fixture stopped before claim"}, opFence(*op)))
+}
+
+func sharedRetryServer(t *testing.T, d *deploymentReconciler) *adminapi.Server {
+	srv := adminapi.NewServer(adminapi.ServerDeps{Store: d.store, Now: d.now, InternalServiceKey: "fixture"})
+	t.Cleanup(func() { srv.Shutdown(context.Background()) })
+	return srv
+}
+
+func postSharedRetry(srv *adminapi.Server, id, query string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", "/api/admin/operations/"+id+"/retry-shared-rebuild"+query, strings.NewReader(`{"reason":"verified original source restored"}`))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-Internal-Service-Key", "fixture")
+	r.Header.Set("Idempotency-Key", "retry-"+id)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, r)
+	return rec
 }

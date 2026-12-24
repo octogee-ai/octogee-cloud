@@ -287,7 +287,11 @@ func NewServer(deps ServerDeps) *Server {
 		deps:    &deps,
 		handler: handler,
 		// Shutdown may win the race against the HTTP startup goroutine.
-		httpServer: &http.Server{Handler: handler, ReadHeaderTimeout: 15 * time.Second},
+		httpServer: &http.Server{
+			Handler:           handler,
+			ReadHeaderTimeout: 15 * time.Second,
+			IdleTimeout:       75 * time.Second,
+		},
 	}
 }
 

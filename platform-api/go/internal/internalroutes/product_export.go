@@ -77,7 +77,7 @@ func (x *githubExport) parsePull(raw any) (*pullRequest, error) {
 }
 
 func (x *githubExport) findPull(ctx context.Context) (*pullRequest, error) {
-	q := url.Values{"state": {"all"}, "head": {x.input.Owner + ":" + x.branch}, "base": {x.base}}
+	q := url.Values{"state": {"open"}, "head": {x.input.Owner + ":" + x.branch}, "base": {x.base}}
 	raw, err := x.request(ctx, "/pulls?"+q.Encode(), nil)
 	if err != nil {
 		return nil, err
@@ -134,9 +134,6 @@ func (x *githubExport) run(ctx context.Context) (*pullRequest, error) {
 		pull, err = x.findPull(ctx)
 		if err != nil {
 			return err
-		}
-		if pull != nil && pull.State != "open" {
-			return hosts.ErrDiverged
 		}
 		return x.confirmBase(ctx)
 	})

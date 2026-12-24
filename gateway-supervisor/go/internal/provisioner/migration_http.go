@@ -64,10 +64,11 @@ type MigrationHTTPState struct {
 	receiving       map[string]*rsyncImportSession
 	slugBusy        map[string]bool
 	podExclusive    bool
-	configLock      configRWLock
 	transferMuxes   map[netip.AddrPort]*transferMux
 	rsyncAttempts   map[transferScope]rsyncAttempt
 	verifiedExports map[string]sourceExportReceipt
+	chatMu          sync.Mutex
+	chatHolds       map[string]*chatHold
 	activeRelease   *activeSurgeRelease
 }
 
@@ -264,6 +265,16 @@ func (l *configRWLock) lock(ctx context.Context) error {
 	}
 }
 
+func (l *configRWLock) tryLock() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.writerActive || l.readers != 0 || len(l.waiters) != 0 {
+		return false
+	}
+	l.writerActive = true
+	return true
+}
+
 func (l *configRWLock) unlock() {
 	l.mu.Lock()
 	l.unlockLocked()
@@ -308,19 +319,25 @@ func (l *configRWLock) wakeLocked() {
 }
 
 func (m *MigrationHTTPState) rlockConfig(ctx context.Context) error {
-	return m.configLock.rlock(ctx)
+	if m.Lifecycle == nil {
+		return errRefuseStage
+	}
+	return m.Lifecycle.configLock.rlock(ctx)
 }
 
 func (m *MigrationHTTPState) runlockConfig() {
-	m.configLock.runlock()
+	m.Lifecycle.configLock.runlock()
 }
 
 func (m *MigrationHTTPState) lockConfig(ctx context.Context) error {
-	return m.configLock.lock(ctx)
+	if m.Lifecycle == nil {
+		return errRefuseStage
+	}
+	return m.Lifecycle.configLock.lock(ctx)
 }
 
 func (m *MigrationHTTPState) unlockConfig() {
-	m.configLock.unlock()
+	m.Lifecycle.configLock.unlock()
 }
 
 func (m *MigrationHTTPState) getReceiving(slug string) *rsyncImportSession {
@@ -519,7 +536,7 @@ func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if qRes.Drained && stopMM {
-		if err := m.setUserChannels(r.Context(), env.Slug, false, nil); err != nil {
+		if err := m.drainUserChat(r.Context(), env.Slug, env.MigrationID); err != nil {
 			writeJSON(w, 500, map[string]string{"error": "channel quiescence not confirmed"})
 			return
 		}
@@ -919,6 +936,12 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+	chat := m.chatHold(env.Slug)
+	if err := chat.lock(r.Context()); err != nil {
+		busyImport(w)
+		return
+	}
+	defer chat.unlock()
 	if err := m.lockConfig(r.Context()); err != nil {
 		busyImport(w)
 		return
@@ -935,14 +958,22 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 			return
 		}
 	} else {
-		if _, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, env.Slug); !errors.Is(err, os.ErrNotExist) {
-			if err != nil || m.finalCandidate == nil || m.resumeDetached(r.Context(), transferScope{env.MigrationID, env.Slug, "final"}, m.finalCandidate.ops) != nil {
+		_, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, env.Slug)
+		switch {
+		case err == nil:
+			if m.finalCandidate == nil || chat.heldByOther(env.MigrationID) || m.resumeDetached(r.Context(), transferScope{env.MigrationID, env.Slug, "final"}, m.finalCandidate.ops, func() { chat.resumed(env.MigrationID) }) != nil {
 				busyImport(w)
 				return
 			}
-		} else if err := m.setUserChannels(r.Context(), env.Slug, true, nil); err != nil {
-			writeJSON(w, 500, map[string]string{"error": "channel resume failed"})
+		case !errors.Is(err, os.ErrNotExist):
+			busyImport(w)
 			return
+		case !chat.heldByOther(env.MigrationID):
+			chat.resumed(env.MigrationID)
+			if err := m.setUserChannels(r.Context(), env.Slug, true, nil); err != nil {
+				writeJSON(w, 500, map[string]string{"error": "channel resume failed"})
+				return
+			}
 		}
 	}
 	if _, err := m.voiceTransition(r.Context(), env.Slug, env.MigrationID, "resume"); err != nil {

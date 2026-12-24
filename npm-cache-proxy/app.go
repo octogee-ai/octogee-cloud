@@ -481,7 +481,15 @@ func NewNpmCacheProxyHandler(cfg ProxyConfig) (http.Handler, error) {
 	}
 	upstreamDo := cfg.UpstreamDo
 	if upstreamDo == nil {
-		client := &http.Client{}
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.MaxIdleConns = 256
+		transport.MaxIdleConnsPerHost = 128
+		transport.IdleConnTimeout = 90 * time.Second
+		transport.ResponseHeaderTimeout = 30 * time.Second
+		client := &http.Client{
+			Transport: transport,
+			Timeout:   upstreamRequestTimeout,
+		}
 		upstreamDo = client.Do
 	}
 	gate := newCapabilityGate(cfg.AuthorizeCapability, nowMs)

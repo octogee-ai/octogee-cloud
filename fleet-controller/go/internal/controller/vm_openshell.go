@@ -249,8 +249,10 @@ func resolveBuilderOpenShellConfigAt(env map[string]string, gatewayID, vmSpecRaw
 		cfg.Gateway = helm.OpenShellLocalGateway
 		cfg.GatewayEndpoint = helm.OpenShellLocalEndpoint
 	}
-	if env[builderOpenShellReceiptEnv] != "" && (!receiptDigest.MatchString(env[builderOpenShellReceiptEnv]) || !qualifiedDesktop.MatchString(env[builderOpenShellDesktopEnv])) {
-		return nil, errors.New("OpenShell receipt requires a qualified desktop image")
+	if receipt, desktop := env[builderOpenShellReceiptEnv], env[builderOpenShellDesktopEnv]; receipt != "" || desktop != "" {
+		if !receiptDigest.MatchString(receipt) || !qualifiedDesktop.MatchString(desktop) {
+			return nil, errors.New("OpenShell receipt and qualified desktop image must both be set and valid")
+		}
 	}
 	return helm.NormalizeOpenShellConfigAt(&cfg, nowMs)
 }

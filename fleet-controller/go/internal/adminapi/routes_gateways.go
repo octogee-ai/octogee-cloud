@@ -491,6 +491,9 @@ func handlePatchGateway(deps *ServerDeps) http.HandlerFunc {
 					if err := refuseSharedReleaseDuringMove(ctx, tx, root); err != nil {
 						return err
 					}
+					if err := refuseReleaseForStoppedComputer(ctx, tx, root, patch["desiredRelease"].(int)); err != nil {
+						return err
+					}
 				}
 				if status, ok := patch["desiredStatus"].(string); ok {
 					if err := refuseStatusDuringMove(ctx, tx, id, status); err != nil {
@@ -716,7 +719,7 @@ func handleRestartGateway(deps *ServerDeps) http.HandlerFunc {
 
 // Keep the root locked from the ownership check through AppendRelease.
 // Neither a restart nor retirement changes latestRelease.
-func checkGatewayReleaseAppend(ctx context.Context, tx *platformstate.Store, id string) error {
+func checkGatewayReleaseAppend(ctx context.Context, tx *platformstate.Store, id string, sourceRelease int) error {
 	root, err := tx.Gateways.GetRootForUpdate(ctx, id)
 	if err != nil {
 		return err
@@ -727,7 +730,27 @@ func checkGatewayReleaseAppend(ctx context.Context, tx *platformstate.Store, id 
 	if err := refuseDuringRuntimeRestart(ctx, tx, root); err != nil {
 		return err
 	}
-	return refuseSharedReleaseDuringMove(ctx, tx, root)
+	if err := refuseSharedReleaseDuringMove(ctx, tx, root); err != nil {
+		return err
+	}
+	if root.DesiredStatus != "paused" {
+		sourceRelease = 0
+	}
+	return refuseReleaseForStoppedComputer(ctx, tx, root, sourceRelease)
+}
+
+func refuseReleaseForStoppedComputer(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, release int) error {
+	if root.GatewayClass != "isolated" || root.LiveRelease == nil || release == *root.LiveRelease {
+		return nil
+	}
+	rt, err := tx.FleetRegistry.Get(ctx, root.GatewayID)
+	if err != nil {
+		return err
+	}
+	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || root.DesiredStatus != "paused" && rt.VM["status"] == "RUNNING" {
+		return nil
+	}
+	return sharedRefusal("computer-not-running", "the gateway's computer is not running and cannot install a release; wake it and deploy once it runs, use prewarm-guest-release while it is parked, or set desiredRelease back to the installed release if the wake is stuck")
 }
 
 func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
@@ -785,7 +808,7 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 			var rel int
 			var opID string
 			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.deploy"}, func(tx *platformstate.Store) error {
-				if err := checkGatewayReleaseAppend(ctx, tx, id); err != nil {
+				if err := checkGatewayReleaseAppend(ctx, tx, id, 0); err != nil {
 					return err
 				}
 				newRel, err := tx.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
@@ -917,7 +940,7 @@ func handleRollbackGatewayRelease(deps *ServerDeps) http.HandlerFunc {
 			var appended int
 			var opID string
 			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.rollback"}, func(tx *platformstate.Store) error {
-				if err := checkGatewayReleaseAppend(ctx, tx, id); err != nil {
+				if err := checkGatewayReleaseAppend(ctx, tx, id, relNum); err != nil {
 					return err
 				}
 				newRel, err := tx.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{

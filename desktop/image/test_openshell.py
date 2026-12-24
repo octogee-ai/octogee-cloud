@@ -412,6 +412,82 @@ class OpenShellSystemdAndWrapperTests(unittest.TestCase):
             self.assertRegex(config, rf'(?m)^{key} = "quay\.io/ai-openshell/{image}@sha256:[a-f0-9]{{64}}"$')
         self.assertIn('test -x /usr/local/bin/openshell-driver-docker', WRAPPER.read_text())
 
+    def test_bridge_prunes_stale_ufw_rules_and_updates_docker_section(self):
+        bridge = HERE / 'rootfs/usr/local/bin/octo-openshell-bridge'
+        image_digest = 'sha256:' + 'a' * 64
+        sup_image = f'quay.io/ai-openshell/supervisor@{image_digest}'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            run_dir = root / 'run'
+            run_dir.mkdir()
+            config = root / 'openshell-gateway.toml'
+            config.write_text(
+                '[openshell]\nversion = 2\n\n'
+                '[openshell.drivers.docker]\n'
+                'socket_path = "/run/octo-openshell-quota/docker.sock"\n'
+                f'supervisor_image = "{sup_image}"\n'
+                'host_gateway_ip = "172.18.0.1"\n\n'
+                '[openshell.trailing]\n'
+                'keep = true\n'
+            )
+            ufw_log = root / 'ufw.log'
+            ufw = bin_dir / 'ufw'
+            ufw.write_text(
+                '#!/usr/bin/env python3\n'
+                'import os, sys\n'
+                'args = sys.argv[1:]\n'
+                'with open(os.environ["UFW_LOG"], "a") as f: f.write(" ".join(args) + "\\n")\n'
+                'if args == ["status", "numbered"]:\n'
+                '    print("Status: active\\n\\n     To                         Action      From\\n     --                         ------      ----")\n'
+                '    print("[ 1] 3001/tcp                   ALLOW IN    10.117.0.0/17")\n'
+                '    print("[ 2] 172.18.0.1 17671/tcp on br-octo-sup ALLOW IN    172.18.0.0/16")\n'
+                '    print("[ 3] 172.19.0.1 17671/tcp on br-octo-sup ALLOW IN    172.19.0.0/16")\n'
+                '    print("[ 4] 172.19.0.1 17671/tcp on br-octo-sup ALLOW IN    172.19.0.0/16")\n'
+            )
+            ufw.chmod(0o755)
+            docker = bin_dir / 'docker'
+            docker.write_text(
+                '#!/usr/bin/env python3\n'
+                'import json, sys\n'
+                'args = sys.argv[1:]\n'
+                'if args[:2] == ["network", "inspect"]:\n'
+                '    print(json.dumps([{"Name":"octo-supervisors","Driver":"bridge","EnableIPv6":False,'
+                '"Labels":{"octogee.role":"supervisor"},'
+                '"Options":{"com.docker.network.bridge.name":"br-octo-sup","com.docker.network.bridge.enable_icc":"false"},'
+                '"IPAM":{"Config":[{"Subnet":"172.19.0.0/16","Gateway":"172.19.0.1"}]}}]))\n'
+                'elif args[:2] == ["image", "inspect"]:\n'
+                f'    if "--format" in args: print("{image_digest}")\n'
+                'else:\n'
+                '    sys.exit(2)\n'
+            )
+            docker.chmod(0o755)
+            for name in ('systemctl', 'octo-gateway-firewall'):
+                stub = bin_dir / name
+                stub.write_text('#!/bin/sh\nexit 0\n')
+                stub.chmod(0o755)
+            script = (
+                bridge.read_text()
+                .replace('run=/run/octogee-openshell', f'run={run_dir}')
+                .replace('config=/etc/octogee/openshell-gateway.toml', f'config={config}')
+                .replace('/usr/local/bin/octo-gateway-firewall', str(bin_dir / 'octo-gateway-firewall'))
+            )
+            res = subprocess.run(
+                ['bash', '-c', script],
+                env={**os.environ, 'PATH': f'{bin_dir}:{os.environ["PATH"]}', 'UFW_LOG': str(ufw_log)},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            import tomllib
+            parsed = tomllib.loads((run_dir / 'driver.toml').read_text())
+            self.assertEqual(parsed['openshell']['drivers']['docker']['host_gateway_ip'], '172.19.0.1')
+            self.assertNotIn('host_gateway_ip', parsed['openshell']['trailing'])
+            calls = ufw_log.read_text().splitlines()
+            self.assertIn('allow in on br-octo-sup from 172.19.0.0/16 to 172.19.0.1 port 17671 proto tcp', calls)
+            deletes = [c for c in calls if c.startswith('--force delete ')]
+            self.assertEqual(deletes, ['--force delete 4', '--force delete 2'])
+
     def test_wrapper_enforces_loopback_state_dir_landlock_and_policy(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

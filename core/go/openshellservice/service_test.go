@@ -232,9 +232,32 @@ func TestReceiptCannotInvalidateAcceptedHistory(t *testing.T) {
 	requireOK(t, s.Collect(ctx, "node", []usage.Event{e}))
 }
 
+func TestRoutePreservesAbsoluteDNS(t *testing.T) {
+	s := fixture(t)
+	ctx := t.Context()
+	c := testRoutes()["node"]
+	c.Endpoint = "https://WORKER.invalid.:017670"
+	absolute := map[string]worker.Config{"node": c}
+	if _, err := New(ctx, s.db, absolute); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("changed relative route to absolute", err)
+	}
+	// Normalize the original absolute spelling written by a legacy controller.
+	s.mustExec(t, ctx, "UPDATE openshell_test.routes SET endpoint=$1 WHERE worker='node'", c.Endpoint)
+	_, err := New(ctx, s.db, absolute)
+	requireOK(t, err)
+	var stored string
+	requireOK(t, s.db.QueryRow(ctx, "SELECT endpoint FROM openshell_test.routes WHERE worker='node'").Scan(&stored))
+	if stored != "https://worker.invalid.:17670" {
+		t.Fatal("lost absolute DNS binding", stored)
+	}
+	if _, err := New(ctx, s.db, testRoutes()); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("changed absolute route to relative", err)
+	}
+}
+
 func TestRouteAuthorityUniqueAcrossSpellingsAndRestarts(t *testing.T) {
 	s := fixture(t)
-	c := worker.Config{Realm: "realm", Binary: "/bin/false", Gateway: "openshell", Endpoint: "https://WORKER.invalid.:017670", ClientTLSDir: "/unused", AdminSubject: "admin", AdminRole: "admin", IdentityProvider: "mtls", SentinelName: "inventory-sentinel", SentinelID: "marker"}
+	c := worker.Config{Realm: "realm", Binary: "/bin/false", Gateway: "openshell", Endpoint: "https://WORKER.invalid:017670", ClientTLSDir: "/unused", AdminSubject: "admin", AdminRole: "admin", IdentityProvider: "mtls", SentinelName: "inventory-sentinel", SentinelID: "marker"}
 	if _, err := New(t.Context(), s.db, map[string]worker.Config{"node": c}); err != nil {
 		t.Fatal("equivalent spelling failed", err)
 	}
@@ -248,7 +271,7 @@ func TestRouteAuthorityUniqueAcrossSpellingsAndRestarts(t *testing.T) {
 	if _, err := New(t.Context(), db, map[string]worker.Config{"node": c, "second": d}); err != nil {
 		t.Fatal("distinct authorities rejected", err)
 	}
-	d.Endpoint = "https://worker.invalid:17670"
+	d.Endpoint = "https://worker.invalid.:17670"
 	if _, err := New(t.Context(), db, map[string]worker.Config{"node": c, "second": d}); !errors.Is(err, pool.ErrInvalid) {
 		t.Fatal("accepted duplicate authority", err)
 	}
@@ -1056,7 +1079,7 @@ func TestCheckWaitsForUncommittedFence(t *testing.T) {
 	}
 }
 
-func TestActiveObservationDoesNotExcludeRenewal(t *testing.T) {
+func TestRenewalRetriesAfterActiveObservation(t *testing.T) {
 	s := configured(t)
 	s.routes["node"] = route{"realm", &heldCleanup{}}
 	c := confirmedLease(t, s)
@@ -1082,14 +1105,76 @@ func TestActiveObservationDoesNotExcludeRenewal(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("check did not start")
 	}
-	r, err := s.Command(ctx, c)
-	if err != nil || !r.Placement.ExpiresAt.After(c.ExpiresAt) {
-		t.Fatal("observation blocked renewal", err)
+	if _, err := s.Command(ctx, c); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("renewed during observation", err)
 	}
 	close(resume)
-	if err := <-done; !errors.Is(err, pool.ErrStale) {
-		t.Fatal("read result survived renewal", err)
+	requireOK(t, <-done)
+	r, err := s.Command(ctx, c)
+	if err != nil || !r.Placement.ExpiresAt.After(c.ExpiresAt) {
+		t.Fatal("renewal retry failed", err)
 	}
+}
+
+func TestExpiredObserverReturningAfterClockRollback(t *testing.T) {
+	s := configured(t)
+	s.routes["node"] = route{"realm", &heldCleanup{}}
+	c := confirmedLease(t, s)
+	// Only the observer sees the database clock just before expiry. The
+	// renewing replica sees the original clock after the simulated rollback.
+	observer := shiftedClock(t, s, c.ExpiresAt.Add(-500*time.Millisecond))
+	expired, resume := make(chan struct{}), make(chan struct{})
+	observer.routes["node"] = route{"realm", delayedCheck{backend: &heldCleanup{}, after: func(lease context.Context) error {
+		<-lease.Done()
+		close(expired)
+		<-resume
+		return lease.Err()
+	}}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	release := sync.OnceFunc(func() { close(resume) })
+	done := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Go(func() { done <- observer.Reconcile(ctx, c.PlacementID) })
+	defer func() { cancel(); release(); wg.Wait() }()
+	select {
+	case <-expired:
+	case <-ctx.Done():
+		t.Fatal("check did not reach monotonic expiry")
+	}
+	if _, err := s.Command(ctx, c); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("renewed while expired observer still returning", err)
+	}
+	release()
+	if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("check outcome", err)
+	}
+	if _, err := s.Command(ctx, c); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("revived expired observation", err)
+	}
+	st, err := s.Inspect(ctx, c.PlacementID)
+	requireOK(t, err)
+	if !st.Placement.ExpiresAt.Equal(c.ExpiresAt) {
+		t.Fatal("lease extended", st)
+	}
+}
+
+func TestObservationAdmittedDuringRenewal(t *testing.T) {
+	s := configured(t)
+	original := route{"realm", &heldCleanup{}}
+	s.routes["node"] = original
+	c := confirmedLease(t, s)
+	var token string
+	s.routes["node"] = route{"realm", delayedCheck{backend: original.client, after: func(ctx context.Context) error {
+		var err error
+		token, err = s.guardLease(ctx, &pool.Command{Op: "check", PlacementID: c.PlacementID}, s.withGuardLock)
+		return err
+	}}}
+	if _, err := s.Command(t.Context(), c); token == "" || !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("missed observer before commit", err)
+	}
+	s.routes["node"] = original
+	requireOK(t, s.completeWrite(token, completedWrite{id: c.PlacementID, checking: true}))
+	s.mustCommand(t, t.Context(), c)
 }
 
 func TestCompetingRenewalDoesNotSampleExpiry(t *testing.T) {

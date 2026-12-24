@@ -101,9 +101,22 @@ func run(ctx context.Context, getenv func(string) string, logger *Logger, onList
 	case err := <-errCh:
 		return err
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		drainTimeout := 15 * time.Second
+		if raw := strings.TrimSpace(getenv("SHUTDOWN_DRAIN_TIMEOUT_SECONDS")); raw != "" {
+			if secs, parseErr := strconv.Atoi(raw); parseErr == nil && secs > 0 && secs <= 60 {
+				drainTimeout = time.Duration(secs) * time.Second
+			}
+		}
+		router.BeginDrain()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
 		defer cancel()
+		wsDone := make(chan struct{})
+		go func() {
+			router.Drain(shutdownCtx)
+			close(wsDone)
+		}()
 		_ = srv.Shutdown(shutdownCtx)
+		<-wsDone
 		return <-errCh
 	}
 }

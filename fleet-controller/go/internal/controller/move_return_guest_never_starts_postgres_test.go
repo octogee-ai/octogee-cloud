@@ -13,6 +13,7 @@ import (
 )
 
 func TestPostgresCommittedReturnParksItsStoppedGuest(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name        string
 		freeBytes   int64
@@ -119,6 +120,7 @@ func TestPostgresCommittedReturnParksItsStoppedGuest(t *testing.T) {
 }
 
 func TestPostgresStoppedReturnParkRefusesAGuestThatCameUp(t *testing.T) {
+	t.Parallel()
 	c := newCommittedGuestMove(t, true)
 	sm := c.commitThenStop(t)
 	c.check(c.db.FleetRegistry.Patch(c.ctx, c.iso, map[string]any{"vmBootRecovery": map[string]any{"instanceId": "123", "observedAt": c.clock.UnixMilli(), "freeBytes": 1, "ready": true, "bundleVersion": "v", "retainedPoints": 0, "currentPointId": nil}}, nil))
@@ -155,6 +157,7 @@ func (v *onceRefusedVM) Start(ctx context.Context, zone, name string) error {
 }
 
 func TestPostgresCommittedReturnFinishesWhenARefusedStartSucceedsOnRetry(t *testing.T) {
+	t.Parallel()
 	c := newCommittedGuestMove(t, true)
 	sm := c.commitThenStop(t)
 	c.d.vm = &onceRefusedVM{warmVM: c.vm}
@@ -175,6 +178,7 @@ func TestPostgresCommittedReturnFinishesWhenARefusedStartSucceedsOnRetry(t *test
 }
 
 func TestPostgresCommittedReturnRetriesATransientStartError(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		err  error

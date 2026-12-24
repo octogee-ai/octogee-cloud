@@ -458,11 +458,14 @@ func (c *Client) Ensure(ctx context.Context, t Target) (id string, err error) {
 		w = new(workspace)
 		// A subsequent get could repeat a conflicting provider ID. Check it
 		// against the complete inventory before authorizing any grant.
-		if err != nil || decodeEvidence(raw, w) != nil || !sameIdentity(w, t) || observed[w.ID] {
+		if (err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)) || decodeEvidence(raw, w) != nil || !sameIdentity(w, t) || observed[w.ID] {
 			return "", errPending
 		}
 		if t.ObserveWorkspace != nil {
 			t.ObserveWorkspace(w.ID)
+		}
+		if err != nil {
+			return "", err
 		}
 		if w.Status != "Active" {
 			return "", errPending

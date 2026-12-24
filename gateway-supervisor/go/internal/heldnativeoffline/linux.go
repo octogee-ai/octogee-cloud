@@ -84,6 +84,13 @@ func AssertOfflineListenSockets(contents string) error {
 	return nil
 }
 
+var heldNativeMetadataClient = &http.Client{
+	Timeout: 3 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return errors.New("redirect disallowed")
+	},
+}
+
 func readInstanceID(ctx context.Context) (string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
@@ -92,12 +99,7 @@ func readInstanceID(ctx context.Context) (string, error) {
 		return "", err
 	}
 	req.Header.Set("metadata-flavor", "Google")
-	client := &http.Client{
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return errors.New("redirect disallowed")
-		},
-	}
-	resp, err := client.Do(req)
+	resp, err := heldNativeMetadataClient.Do(req)
 	if err != nil {
 		return "", err
 	}

@@ -79,6 +79,7 @@ type Conn struct {
 	closed     bool
 	closeSent  bool
 	onClose    func(code uint16, reason string)
+	closeHooks []func(code uint16, reason string)
 	closeCode  uint16
 	closeMsg   string
 }
@@ -134,6 +135,17 @@ func (c *Conn) OnClose(fn func(code uint16, reason string)) {
 	c.closeMu.Lock()
 	c.onClose = fn
 	c.closeMu.Unlock()
+}
+
+func (c *Conn) addCloseHook(fn func(code uint16, reason string)) bool {
+	c.closeMu.Lock()
+	if c.closed {
+		c.closeMu.Unlock()
+		return false
+	}
+	c.closeHooks = append(c.closeHooks, fn)
+	c.closeMu.Unlock()
+	return true
 }
 
 func ComputeAcceptKey(key string) string {
@@ -484,9 +496,16 @@ func (c *Conn) markClosed(code uint16, reason string) {
 	c.closeCode = code
 	c.closeMsg = reason
 	fn := c.onClose
+	hooks := c.closeHooks
+	c.closeHooks = nil
 	c.closeMu.Unlock()
 	if fn != nil {
 		fn(code, reason)
+	}
+	for _, hook := range hooks {
+		if hook != nil {
+			hook(code, reason)
+		}
 	}
 }
 
@@ -744,13 +763,107 @@ type Route struct {
 	OnAcceptFailed   func(r *http.Request)
 }
 
+type ConnTracker struct {
+	mu    sync.Mutex
+	conns map[*Conn]struct{}
+	wg    sync.WaitGroup
+}
+
+func NewConnTracker() *ConnTracker {
+	return &ConnTracker{conns: make(map[*Conn]struct{})}
+}
+
+func (t *ConnTracker) Track(c *Conn) {
+	if t == nil || c == nil {
+		return
+	}
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			t.mu.Lock()
+			if _, ok := t.conns[c]; ok {
+				delete(t.conns, c)
+				t.wg.Done()
+			}
+			t.mu.Unlock()
+		})
+	}
+	t.mu.Lock()
+	if _, exists := t.conns[c]; exists {
+		t.mu.Unlock()
+		return
+	}
+	t.conns[c] = struct{}{}
+	t.wg.Add(1)
+	t.mu.Unlock()
+	if !c.addCloseHook(func(uint16, string) { release() }) {
+		release()
+	}
+}
+
+func (t *ConnTracker) Active() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.conns)
+}
+
+func (t *ConnTracker) Drain(ctx context.Context, reason string) int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	snapshot := make([]*Conn, 0, len(t.conns))
+	for c := range t.conns {
+		snapshot = append(snapshot, c)
+	}
+	t.mu.Unlock()
+
+	for _, c := range snapshot {
+		go func(conn *Conn) {
+			_ = conn.WriteClose(CloseGoingAway, reason)
+		}(c)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		t.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.mu.Lock()
+		remaining := make([]*Conn, 0, len(t.conns))
+		for c := range t.conns {
+			remaining = append(remaining, c)
+		}
+		t.mu.Unlock()
+		for _, c := range remaining {
+			c.Terminate()
+		}
+		<-done
+	}
+	return len(snapshot)
+}
+
 type UpgradeRouter struct {
-	mu     sync.RWMutex
-	routes []Route
+	mu      sync.RWMutex
+	routes  []Route
+	tracker *ConnTracker
 }
 
 func NewUpgradeRouter() *UpgradeRouter {
 	return &UpgradeRouter{}
+}
+
+func (u *UpgradeRouter) SetTracker(t *ConnTracker) {
+	u.mu.Lock()
+	u.tracker = t
+	u.mu.Unlock()
 }
 
 func (u *UpgradeRouter) Add(route Route) {
@@ -825,6 +938,12 @@ func (u *UpgradeRouter) Dispatch(w http.ResponseWriter, r *http.Request) bool {
 			matched.OnAcceptFailed(r)
 		}
 		return true
+	}
+	u.mu.RLock()
+	tracker := u.tracker
+	u.mu.RUnlock()
+	if tracker != nil {
+		tracker.Track(conn)
 	}
 	if matched.OnUpgrade != nil {
 		go matched.OnUpgrade(conn, r, ticket)

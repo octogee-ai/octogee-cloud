@@ -52,7 +52,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 	}
 	priv := testFleetKey(t)
 	var err error
-	for i, which := range []string{"wrong-job", "preflight", "failed-flush", "interrupted", "reclaim", "preempted", "restore", "ok", "builder", "stale-builder", "flush-builder", "partial", "missing", "legacy-builder", "upgrade-builder", "expired-builder", "expired-upgrade-builder", "stop-builder", "starter-builder", "lost-starter-builder"} {
+	for i, which := range []string{"wrong-job", "preflight", "failed-flush", "interrupted", "reclaim", "finished", "preempted", "restore", "ok", "builder", "stale-builder", "flush-builder", "partial", "missing", "legacy-builder", "upgrade-builder", "expired-builder", "expired-upgrade-builder", "stop-builder", "starter-builder", "lost-starter-builder"} {
 		expired := strings.HasPrefix(which, "expired-")
 		upgraded := strings.HasSuffix(which, "upgrade-builder")
 		legacy := which == "legacy-builder" || upgraded || expired
@@ -264,6 +264,10 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 						t.Fatal("reused prior attempt")
 					}
 				}
+				if which == "finished" && action == "prepare-rsync-import-final" && sends["finish-rsync-import-final"] == 1 {
+					delete(rsp, "port")
+					rsp["finished"] = true
+				}
 			case "abort-rsync-import":
 				rsp["imported"] = false
 			case "source-activation-ready":
@@ -302,7 +306,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 					t.Fatal(action)
 				}
 			case "verify":
-				rsp["ready"] = true
+				rsp["ready"] = which != "interrupted" || sends[action] != 1
 				if starter {
 					if (load().CutoverCommittedAt != nil) != builder || builder && sends["resume"] != 1 || sends["restore"] != 0 {
 						t.Fatal("unsafe verification order", sends)
@@ -449,7 +453,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 		priorVM := &priorSchedulerVM{testVM: testVM{state: compute.VmDescription{ID: instance, Name: "legacy-vm", Zone: "test-a", InternalIP: "10.0.0.2", Status: "RUNNING", Metadata: map[string]string{"gateway-id": to, "octogee-owner-uid": uid}}}}
 		sm := migration.SharedMove{VM: priorVM,
 			Worker: migration.TransferWorker{DB: db, Recover: func(_ context.Context, task platformstate.MigrationTransferTask, _ surge.SurgePod) error {
-				if which != "reclaim" && which != "preempted" || task.Status != "failed" || task.Attempt != 1 {
+				if which != "reclaim" && which != "finished" && which != "preempted" || task.Status != "failed" || task.Attempt != 1 {
 					return errors.New("unverified attempt")
 				}
 				return nil
@@ -470,6 +474,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 						testNativeBuilderTarget(t, db, s)
 						sawCutover = true
 					}
+				}
+				if which == "finished" && !stale && sends["finish-rsync-import-final"] == 1 {
+					return errors.New("pod set changed during surge")
 				}
 				if which == "preempted" && stale {
 					return errors.New("waiting for verified destination")
@@ -718,6 +725,22 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 				if err := changed.Run(ctx, op); err == nil {
 					t.Fatal("replayed against another pod")
 				}
+				if err := sm.Run(ctx, op); err == nil || load().CutoverCommittedAt != nil || sends["verify"] != 2 {
+					t.Fatal("committed a target that lost its copy before a delayed cutover", err, sends)
+				}
+			}
+			if which == "finished" {
+				task, e := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+id, "final"))
+				check(e)
+				if task == nil || task.Status != "failed" || sends["verify"] != 0 {
+					t.Fatal("finished import was not left with a failed transfer", task, sends)
+				}
+				stale = true
+				restarting := sm
+				restarting.Source.Ready = !sm.Source.Ready
+				if err := restarting.Run(ctx, op); err == nil || load().Revision != op.Revision {
+					t.Fatal("changed the move while its source gateway restarted", err)
+				}
 			}
 			if which == "preempted" {
 				sm.Target.UID = "new"
@@ -752,8 +775,15 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			t.Fatal("replayed stale claim")
 		}
 		attempts := 1
-		if which == "reclaim" || which == "preempted" {
+		if which == "reclaim" || which == "finished" || which == "preempted" {
 			attempts = 2
+		}
+		verified := 1
+		if which == "interrupted" {
+			verified = 3
+		}
+		if which == "finished" && (sends["push-rsync-state-final"] != 1 || sends["finish-rsync-import-final"] != 1) {
+			t.Fatal("repeated the copy of a finished import", sends)
 		}
 		if op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased || op.SchedulerHandoffReleasedAt == nil || op.CompletedAt == nil || *op.SchedulerHandoffReleasedAt != *op.CompletedAt {
 			t.Fatal("scheduler release did not follow completion", which)
@@ -774,7 +804,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != wantVerify || sends["resume"] != resumeCount || nestedMap(op.SchedulerHandoff, "builderAcknowledgment")["targetPodUid"] != targetUID || sends["unmount-"+from] != 1 {
 				t.Fatal("builder handoff failed", op.Status, sends)
 			}
-		} else if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 1 || sends["unmount-"+from] != 1 || sends["resume"] != 0 || sends["prepare-rsync-import-final"] != attempts {
+		} else if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != verified || sends["unmount-"+from] != 1 || sends["resume"] != 0 || sends["prepare-rsync-import-final"] != attempts {
 			t.Fatalf("%s cutover failed: %v %+v", which, sends, op)
 		}
 		if which == "ok" {
@@ -782,14 +812,14 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			rows, err := db.Gateways.ListAssignments(ctx, to, 0)
 			check(err)
 			pins := []string{slug}
-			check(d.checkCompletedImports(ctx, to, targetUID, rows, pins, "next-user", from))
+			check(d.checkCompletedImports(ctx, to, targetUID, rows, pins, nil, "next-user", from))
 			t.Run("builder-after-shared-drain", func(t *testing.T) {
 				testBuilderAfterSharedDrain(t, db, to, targetUID, uid)
 			})
 			for _, bad := range []struct{ pod, uid, src string }{
 				{"other-pod", "next-user", from}, {targetUID, uid, from}, {targetUID, "next-user", "other-source"},
 			} {
-				if d.checkCompletedImports(ctx, to, bad.pod, rows, pins, bad.uid, bad.src) == nil {
+				if d.checkCompletedImports(ctx, to, bad.pod, rows, pins, nil, bad.uid, bad.src) == nil {
 					t.Fatal("invalid live import proof accepted")
 				}
 			}
@@ -829,6 +859,14 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 		check(err)
 		if which != "wrong-job" && (tr == nil || tr.RestoredTo != owner) {
 			t.Fatal("missing recovery receipt")
+		}
+		if which == "finished" {
+			check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture.leave-gateway"}, func(tx *platformstate.Store) error {
+				if err := tx.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": platformstate.Clear}}, nil); err != nil {
+					return err
+				}
+				return tx.Gateways.DeleteAssignment(ctx, to, uid, nil)
+			}))
 		}
 		if builder {
 			rows, err := db.AgentStores.List(ctx, uid)

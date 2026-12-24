@@ -196,6 +196,29 @@ func TestRejectsAmbiguousAbsence(t *testing.T) {
 	}
 }
 
+func TestCanceledCreatePinsCompletedResponse(t *testing.T) {
+	p := fixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p.client.run = func(ctx context.Context, args ...string) ([]byte, error) {
+		data, err := p.call(ctx, args...)
+		if args[0] == "workspace" && args[1] == "create" {
+			cancel()
+		}
+		return commandResult(ctx, args, data, err)
+	}
+	a := target
+	a.ObserveWorkspace = func(id string) { a.WorkspaceID = id }
+	id, err := p.client.Ensure(ctx, a)
+	if !errors.Is(err, context.Canceled) || id != "provider-id" || a.WorkspaceID != id || len(p.mutations) != 1 {
+		t.Fatal(id, err, a.WorkspaceID, p.mutations)
+	}
+	p.inventory[1].ID = "replacement"
+	if _, err := p.client.Ensure(t.Context(), a); !errors.Is(err, errIdentity) || len(p.mutations) != 1 {
+		t.Fatal("adopted replacement", err, p.mutations)
+	}
+}
+
 func TestRefusesWrongIdentity(t *testing.T) {
 	for name, change := range map[string]func(*provider, *Target){
 		"realm":           func(_ *provider, a *Target) { a.Realm = "elsewhere" },
@@ -210,9 +233,9 @@ func TestRefusesWrongIdentity(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p := fixture(t)
 			a := target
-			if _, err := p.client.Ensure(t.Context(), a); err != nil {
-				t.Fatal(err)
-			}
+			id, err := p.client.Ensure(t.Context(), a)
+			requireOK(t, err)
+			a.WorkspaceID = id
 			change(p, &a)
 			if err := p.client.Remove(t.Context(), a); err == nil || len(p.mutations) != 2 {
 				t.Fatal(err, p.mutations)

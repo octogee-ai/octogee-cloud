@@ -41,6 +41,7 @@ const COMMIT_DESCRIPTION = [
   "Commit and push your workspace right now.",
   "Use this to commit and push your work explicitly after finishing a task, completing onboarding, or when the user asks.",
   "When onboarding is finished, use complete_onboarding=true to retire the unmodified stock BOOTSTRAP.md and save setup. No separate delete tool is needed.",
+  "To delete files, name them in delete_paths; the delete is committed together with your other changes.",
   "Edits remain local until you intentionally commit and push.",
   "Returns whether anything was committed and pushed; a clean no-op if there were no changes.",
 ].join(" ");
@@ -74,6 +75,13 @@ export default definePluginEntry({
               description: "Optional commit message. Defaults to 'agent: workspace commit'.",
             }),
           ),
+          delete_paths: Type.Optional(
+            Type.Array(Type.String({ minLength: 1 }), {
+              maxItems: 50,
+              description:
+                "Exact paths of files or folders to delete, relative to your workspace, without patterns. In a project, saved images and other binary files are deleted too; in the main workspace, their stored copies stay. Only saved content can be deleted, so commit new or edited files first. If any path is refused, nothing is deleted or committed.",
+            }),
+          ),
         }),
         async execute(_toolCallId: string, rawParams: Record<string, unknown>): Promise<unknown> {
           const message = typeof rawParams.message === "string" ? rawParams.message : undefined;
@@ -83,13 +91,17 @@ export default definePluginEntry({
             if (complete && lane.project) {
               throw new WorkspaceToolError("not-coach", "Only a workspace coach can complete onboarding.");
             }
-            const result = await client.commit(ctx.agentId as string, lane.slug, message, lane.project ?? undefined, complete);
+            const deletePaths = (rawParams.delete_paths ?? undefined) as string[] | undefined;
+            const result = await client.commit(ctx.agentId as string, lane.slug, {
+              message, project: lane.project ?? undefined, completeOnboarding: complete, deletePaths,
+            });
             return jsonResult({
               committed: result.committed,
               pushed: result.pushed,
               nothing_to_commit: result.nothingToCommit,
               commit: result.commit,
               diverted_blobs: result.divertedBlobs,
+              ...(result.deleted ? { deleted: result.deleted } : {}),
               ...(complete ? { onboarding_complete: true } : {}),
             });
           } catch (err) {

@@ -471,7 +471,7 @@ func main() {
 		CreateLimiter:     middleware.NewRateLimiter(30, time.Minute, nil, logger),
 		Logger:            logger,
 	}
-	platformDeps := internalroutes.PlatformStateAPIDeps{RevokeConnectorGrants: connectorReader.RevokeForDeletion, ReadFreshToken: connectorReader.ReadFreshToken, Github: projects.NewGithubClient(nil), Store: fullPlatformAdapter, ChatHost: chatHost, GitHost: gitHost, Secrets: secrets, Intents: projectsDeps.DeliveryIntents}
+	platformDeps := internalroutes.PlatformStateAPIDeps{RevokeConnectorGrants: connectorReader.RevokeForDeletion, ReadFreshToken: connectorReader.ReadFreshToken, Github: projects.NewGithubClient(nil), Store: fullPlatformAdapter, ChatHost: chatHost, GitHost: gitHost, WebhookOrigin: strings.TrimSpace(os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL")), Secrets: secrets, Intents: projectsDeps.DeliveryIntents}
 	var readRuntimePolicies func(context.Context, []string) (map[string]fleetbroker.RuntimePolicy, error)
 	if productModelAccess != nil {
 		readRuntimePolicies = productModelAccess.ReadRuntimePolicies
@@ -492,7 +492,6 @@ func main() {
 	} else {
 		projectsDeps.Seeds = projects.BuiltInSeedCatalog()
 	}
-	platformDeps.ProjectCreator = projects.NewProductProjectHandler(projectsDeps)
 	projectsHandler := projects.NewProjectsHandler(projectsDeps)
 	githubWorkspaceHandler := projects.NewGithubWorkspaceRoutesHandler(projectsDeps)
 	projectHomeUIHandler := projects.NewProjectHomeUIHandler(projects.ProjectHomeUIDeps{
@@ -655,7 +654,7 @@ func main() {
 		Store:   fleetStore,
 	})))
 
-	routesMux.Handle("/internal/platform/", stripMount("/internal/platform", internalroutes.NewPlatformStateAPIHandler(platformDeps)))
+	routesMux.Handle("/internal/platform/", stripMount("/internal/platform", newInternalPlatformHandler(platformDeps, projectsDeps)))
 
 	routesMux.Handle("/internal/computer/", stripMount("/internal/computer", internalroutes.NewGatewayVmContextHandler(internalroutes.GatewayVmContextDeps{
 		Store: fullPlatformAdapter,
@@ -815,6 +814,7 @@ func main() {
 		Addr:              addr,
 		Handler:           appHandler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       75 * time.Second,
 	}
 
 	go func() {
@@ -1022,4 +1022,10 @@ func mountImportReaper(mux *http.ServeMux, deps internalroutes.AgentImportReaper
 	handler := internalroutes.NewAgentImportReaperHandler(deps)
 	mux.Handle("/api/agent-import-reaper", handler)
 	mux.Handle("/api/agent-import-reaper/{$}", handler)
+}
+
+func newInternalPlatformHandler(platform internalroutes.PlatformStateAPIDeps, project projects.ProjectsDeps) http.Handler {
+	platform.ProjectCreator = projects.NewProductProjectHandler(project)
+	platform.ProjectRetrier = projects.NewProductProjectRetryHandler(project)
+	return internalroutes.NewPlatformStateAPIHandler(platform)
 }
