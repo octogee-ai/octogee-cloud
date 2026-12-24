@@ -1101,20 +1101,28 @@ run "reject_null_deny_rule_id" {
 
 run "reject_attached_unselected_boot_on_removal" {
   module { source = "./worker" }
-  command   = plan
+  command   = apply
   state_key = "recover"
-  variables { worker = merge(var.worker, { retired = true, retired_removed = true, boot_generation = "v2", additional_boots = { v2 = var.candidate } }) }
+  variables { worker = merge(var.worker, { retired = true, retired_removed = true, boot_generation = "v2", additional_boots = { v2 = var.candidate, base = merge(var.candidate, { image_id = "1234567890123456789" }) } }) }
+  override_resource {
+    target = google_compute_disk.additional["base"]
+    values = { disk_id = "9889", source_image_id = "1234567890123456789" }
+  }
   override_data {
     target = data.google_compute_disk.absent[0]
     values = { users = [], disk_id = "9888" }
   }
   override_data {
     target = data.google_compute_disk.absent_unselected["base"]
+    values = { users = [], disk_id = "9889" }
+  }
+  override_data {
+    target = data.google_compute_disk.absent_unselected["_base"]
     values = { users = ["/projects/example-test/zones/us-central1-a/instances/openshell-test-alpha"], disk_id = "654320" }
   }
   override_data {
     target = data.google_service_account.retired[0]
     values = { disabled = true, display_name = "Retired OpenShell worker alpha" }
   }
-  expect_failures = [data.google_compute_disk.absent_unselected["base"]]
+  expect_failures = [data.google_compute_disk.absent_unselected["_base"]]
 }
