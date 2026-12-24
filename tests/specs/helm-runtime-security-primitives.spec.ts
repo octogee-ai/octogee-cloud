@@ -29,7 +29,7 @@ function findParsed(docs: Doc[], kind: string, name: string, namespace?: string)
 }
 
 describe("upstream runtime security primitives", () => {
-  describe("networkPolicy.enforceDefaultDeny secure default", () => {
+  describe("networkPolicy.enforceDefaultDeny safe default and explicit opt-in", () => {
     let tempDir = "";
     let packagedChart = "";
 
@@ -45,7 +45,7 @@ describe("upstream runtime security primitives", () => {
       if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
     });
 
-    function renderBase(extraSets: Record<string, string> = {}) {
+    function renderBase(extraSets: Record<string, string> = {}, isUpgrade = false) {
       const baseSets: Record<string, string> = {
         ...INSTALLATION_SETS,
         "global.deploymentTargetId": "prod-example",
@@ -66,33 +66,35 @@ describe("upstream runtime security primitives", () => {
           packagedChart,
           "-n",
           "octogee-prod",
+          ...(isUpgrade ? ["--is-upgrade"] : []),
           ...Object.entries(baseSets).flatMap(([k, v]) => ["--set", `${k}=${v}`]),
         ],
         { encoding: "utf8" },
       );
     }
 
-    it("enforces default-deny by default and fails closed when CIDRs are omitted", () => {
-      const failed = renderBase();
+    it("upgrades cleanly with minimal values by keeping enforceDefaultDeny off by default", () => {
+      const ok = renderBase({}, true);
+      expect(ok.status, ok.stderr).toBe(0);
+      const docs = parseAll(ok.stdout);
+      expect(findParsed(docs, "NetworkPolicy", "namespace-default-deny")).toBeUndefined();
+    });
+
+    it("fails closed with explicit CIDR requirement when enforceDefaultDeny=true omits CIDRs", () => {
+      const failed = renderBase({
+        "networkPolicy.enforceDefaultDeny": "true",
+      });
       expect(failed.status).not.toBe(0);
       expect(failed.stderr).toMatch(/networkPolicy\.(?:controlPlaneCidr|privateServicesCidr) is required/);
 
       const ok = renderBase({
+        "networkPolicy.enforceDefaultDeny": "true",
         "networkPolicy.controlPlaneCidr": "172.16.0.0/28",
         "networkPolicy.privateServicesCidr": "10.10.0.0/16",
       });
       expect(ok.status, ok.stderr).toBe(0);
       const docs = parseAll(ok.stdout);
       expect(findParsed(docs, "NetworkPolicy", "namespace-default-deny")).toBeDefined();
-    });
-
-    it("allows explicit dev opt-out via networkPolicy.enforceDefaultDeny=false", () => {
-      const ok = renderBase({
-        "networkPolicy.enforceDefaultDeny": "false",
-      });
-      expect(ok.status, ok.stderr).toBe(0);
-      const docs = parseAll(ok.stdout);
-      expect(findParsed(docs, "NetworkPolicy", "namespace-default-deny")).toBeUndefined();
     });
   });
 
@@ -139,21 +141,36 @@ describe("upstream runtime security primitives", () => {
       const sa = findParsed(docs, "ServiceAccount", "octogee-gateway", gwNs);
       expect(sa).toBeDefined();
       expect(sa!.automountServiceAccountToken).toBe(false);
-      expect(sa!.metadata.annotations?.["iam.gke.io/gcp-service-account"]).toBe(
-        "octogee-gateway@example.iam.gserviceaccount.com",
-      );
+      expect(sa!.metadata.annotations).toMatchObject({
+        "helm.sh/resource-policy": "keep",
+        "iam.gke.io/gcp-service-account": "octogee-gateway@example.iam.gserviceaccount.com",
+      });
 
-      expect(findParsed(docs, "Role", "glm-controller-gateways", gwNs)).toBeDefined();
+      const role = findParsed(docs, "Role", "glm-controller-gateways", gwNs);
+      expect(role).toBeDefined();
+      expect(role!.metadata.annotations?.["helm.sh/resource-policy"]).toBe("keep");
       const rb = findParsed(docs, "RoleBinding", "glm-controller-gateways", gwNs);
       expect(rb).toBeDefined();
+      expect(rb!.metadata.annotations?.["helm.sh/resource-policy"]).toBe("keep");
       expect(rb!.subjects).toEqual([
         { kind: "ServiceAccount", name: "glm-controller", namespace: "octogee-local" },
       ]);
 
-      expect(findParsed(docs, "NetworkPolicy", "gateway-namespace-default-deny", gwNs)).toBeDefined();
-      expect(findParsed(docs, "NetworkPolicy", "gateway-namespace-dns-egress", gwNs)).toBeDefined();
-      expect(findParsed(docs, "NetworkPolicy", "gateway-namespace-workload-identity-egress", gwNs)).toBeDefined();
-      expect(findParsed(docs, "NetworkPolicy", "gateway-namespace-egress", gwNs)).toBeDefined();
+      for (const [policyName, policyNs] of [
+        ["gateway-namespace-default-deny", gwNs],
+        ["gateway-namespace-dns-egress", gwNs],
+        ["gateway-namespace-workload-identity-egress", gwNs],
+        ["gateway-namespace-egress", gwNs],
+        ["gateway-namespace-ingress", gwNs],
+        ["octogee-api-from-gateway-namespace-ingress", "octogee-local"],
+        ["llm-broker-from-gateway-namespace-ingress", "octogee-local"],
+        ["control-plane-to-gateway-namespace-egress", "octogee-local"],
+        ["glm-controller-to-gateway-namespace-egress", "octogee-local"],
+      ] as const) {
+        const np = findParsed(docs, "NetworkPolicy", policyName, policyNs);
+        expect(np, `missing NetworkPolicy ${policyName} in ${policyNs}`).toBeDefined();
+        expect(np!.metadata.annotations?.["helm.sh/resource-policy"]).toBe("keep");
+      }
 
       const ingress = findParsed(docs, "NetworkPolicy", "gateway-namespace-ingress", gwNs);
       expect(ingress).toBeDefined();
@@ -167,10 +184,6 @@ describe("upstream runtime security primitives", () => {
         "gateway-router",
         "mattermost-callback-router",
       ]);
-
-      expect(findParsed(docs, "NetworkPolicy", "octogee-api-from-gateway-namespace-ingress", "octogee-local")).toBeDefined();
-      expect(findParsed(docs, "NetworkPolicy", "llm-broker-from-gateway-namespace-ingress", "octogee-local")).toBeDefined();
-      expect(findParsed(docs, "NetworkPolicy", "glm-controller-to-gateway-namespace-egress", "octogee-local")).toBeDefined();
 
       const glmDep = findParsed(docs, "Deployment", "glm-controller");
       expect(glmDep).toBeDefined();
@@ -430,6 +443,32 @@ describe("upstream runtime security primitives", () => {
       const zeroPdb = findParsed(zeroPdbDocs, "PodDisruptionBudget", "cloud-sql-proxy");
       expect(zeroPdb).toBeDefined();
       expect(zeroPdb!.spec.minAvailable).toBe(0);
+    });
+
+    it("preserves default flags when usePrivateIp or autoIamAuthn are explicitly null", () => {
+      const docs = parseAll(
+        chart.helmTemplate({
+          extraValues: [
+            "octogee-api:",
+            "  cloudSqlProxySidecar:",
+            "    enabled: true",
+            "    connectionName: example:us-central1:platform-db",
+            "    usePrivateIp: null",
+            "    autoIamAuthn: null",
+            "cloud-sql-proxy:",
+            "  enabled: true",
+            "  connectionName: example:us-central1:shared-db",
+            "  usePrivateIp: null",
+            "  autoIamAuthn: null",
+          ].join("\n"),
+        }),
+      );
+      const apiSidecar = findParsed(docs, "Deployment", "octogee-api")!.spec.template.spec.initContainers[0];
+      expect(apiSidecar.args).toEqual(expect.arrayContaining(["--private-ip", "--auto-iam-authn"]));
+
+      const proxyContainer = findParsed(docs, "Deployment", "cloud-sql-proxy")!.spec.template.spec.containers[0];
+      expect(proxyContainer.args).toContain("--private-ip");
+      expect(proxyContainer.args).not.toContain("--auto-iam-authn");
     });
 
     it("fails render when PodDisruptionBudget minAvailable >= replicas", () => {

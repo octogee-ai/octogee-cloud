@@ -169,8 +169,8 @@ func (d *deploymentReconciler) readDeployedInstances(ctx context.Context) (map[s
 			return nil, err
 		}
 		for id, inst := range instances {
-			if _, exists := merged[id]; exists {
-				continue
+			if existing, exists := merged[id]; exists {
+				return nil, fmt.Errorf("gateway %s exists in multiple namespaces (%s and %s)", id, existing.Namespace, ns)
 			}
 			if inst.Namespace == "" {
 				inst.Namespace = ns
@@ -331,7 +331,7 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 			return d.admitHeldPod(ctx, root, rt, rel, opts)
 		}
 		if !ready && replicas > 0 && root.GatewayClass == "shared" {
-			return d.sharedReadiness(ctx, root, rel.Payload)
+			return d.sharedReadiness(withGatewayNamespace(ctx, targetNS), root, rel.Payload)
 		}
 		if ready && replicas > 0 && (rt == nil || rt.Lifecycle != "serving" || rt.Release != root.DesiredRelease) {
 			return d.record(ctx, root, opts, true)

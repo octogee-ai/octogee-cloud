@@ -25,6 +25,10 @@ var runtimeProbe string
 var runtimeProof = regexp.MustCompile("^[0-9a-f]{64}$")
 
 func compareProbes(ctx context.Context, run kube.CommandRunner, ns string, src, dst surge.SurgePod, full bool) error {
+	return compareProbesInNamespaces(ctx, run, ns, ns, src, dst, full)
+}
+
+func compareProbesInNamespaces(ctx context.Context, run kube.CommandRunner, srcNS, dstNS string, src, dst surge.SurgePod, full bool) error {
 	script := launchProbe
 	timeout := 5 * time.Second
 	if full {
@@ -36,15 +40,18 @@ func compareProbes(ctx context.Context, run kube.CommandRunner, ns string, src, 
 		err   error
 	}
 	results := make(chan measurement, 2)
-	for _, pod := range []surge.SurgePod{src, dst} {
+	for _, target := range []struct {
+		ns  string
+		pod surge.SurgePod
+	}{{srcNS, src}, {dstNS, dst}} {
 		go func() {
 			attempt, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
-			args := []string{"-n", ns, "exec", "pod/" + pod.Name, "-c", "gateway", "--"}
+			args := []string{"-n", target.ns, "exec", "pod/" + target.pod.Name, "-c", "gateway", "--"}
 			if full {
 				args = append(args, "nice", "-n", "15")
 			}
-			out, _, err := run.Run(attempt, "kubectl", append(args, "/usr/local/bin/node", "-e", script, pod.UID)...)
+			out, _, err := run.Run(attempt, "kubectl", append(args, "/usr/local/bin/node", "-e", script, target.pod.UID)...)
 			results <- measurement{strings.TrimSpace(out), err}
 		}()
 	}
@@ -233,7 +240,15 @@ func (d *deploymentReconciler) measureSharedPair(ctx context.Context, s migratio
 	if runner == nil {
 		runner = &kube.ExecCommandRunner{}
 	}
-	err := d.registry.compareGatewayImages(ctx, src, dst)
+	srcNS, err := d.resolveGatewayNamespaceForMove(ctx, s.Request.From)
+	if err != nil {
+		return err
+	}
+	dstNS, err := d.resolveGatewayNamespaceForMove(ctx, s.Request.To)
+	if err != nil {
+		return err
+	}
+	err = d.registry.compareGatewayImages(ctx, src, dst)
 	if errors.Is(err, migration.ErrRuntimeBudget) {
 		if err = d.pairedReceipt(ctx, s); err != nil {
 			if errors.Is(err, errUnpaired) {
@@ -242,7 +257,7 @@ func (d *deploymentReconciler) measureSharedPair(ctx context.Context, s migratio
 			}
 			return err
 		}
-		if err = compareProbes(ctx, runner, d.gatewayNS(), src, dst, true); err != nil {
+		if err = compareProbesInNamespaces(ctx, runner, srcNS, dstNS, src, dst, true); err != nil {
 			d.storeSharedPair(key, err)
 			return err
 		}
@@ -254,7 +269,7 @@ func (d *deploymentReconciler) measureSharedPair(ctx context.Context, s migratio
 		d.storeSharedPair(key, err)
 		return err
 	}
-	if err = compareProbes(ctx, runner, d.gatewayNS(), src, dst, false); err != nil {
+	if err = compareProbesInNamespaces(ctx, runner, srcNS, dstNS, src, dst, false); err != nil {
 		d.storeSharedPair(key, err)
 		return err
 	}

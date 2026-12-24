@@ -64,10 +64,11 @@ kind: ServiceAccount
 metadata:
   name: octogee-gateway
   namespace: {{ $gatewayNamespace }}
-  {{- if $gsa }}
   annotations:
+    "helm.sh/resource-policy": keep
+    {{- if $gsa }}
     iam.gke.io/gcp-service-account: {{ $gsa | quote }}
-  {{- end }}
+    {{- end }}
 automountServiceAccountToken: false
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -75,6 +76,8 @@ kind: Role
 metadata:
   name: glm-controller-gateways
   namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
   labels:
     app: glm-controller
 rules:
@@ -111,6 +114,8 @@ kind: RoleBinding
 metadata:
   name: glm-controller-gateways
   namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
   labels:
     app: glm-controller
 subjects:
@@ -127,6 +132,8 @@ kind: NetworkPolicy
 metadata:
   name: gateway-namespace-default-deny
   namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
 spec:
   podSelector: {}
   policyTypes: [Ingress, Egress]
@@ -136,6 +143,8 @@ kind: NetworkPolicy
 metadata:
   name: gateway-namespace-dns-egress
   namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
 spec:
   podSelector: {}
   policyTypes: [Egress]
@@ -160,6 +169,8 @@ kind: NetworkPolicy
 metadata:
   name: gateway-namespace-workload-identity-egress
   namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
 spec:
   podSelector:
     matchLabels:
@@ -200,6 +211,8 @@ kind: NetworkPolicy
 metadata:
   name: gateway-namespace-egress
   namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
 spec:
   podSelector:
     matchLabels:
@@ -269,6 +282,8 @@ kind: NetworkPolicy
 metadata:
   name: builder-gateway-namespace-npm-cache-proxy-egress
   namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
 spec:
   podSelector:
     matchLabels:
@@ -296,6 +311,8 @@ kind: NetworkPolicy
 metadata:
   name: gateway-namespace-ingress
   namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
 spec:
   podSelector:
     matchLabels:
@@ -341,6 +358,8 @@ kind: NetworkPolicy
 metadata:
   name: octogee-api-from-gateway-namespace-ingress
   namespace: {{ .Release.Namespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
 spec:
   podSelector:
     matchLabels:
@@ -363,6 +382,8 @@ kind: NetworkPolicy
 metadata:
   name: llm-broker-from-gateway-namespace-ingress
   namespace: {{ .Release.Namespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
 spec:
   podSelector:
     matchLabels:
@@ -386,6 +407,8 @@ kind: NetworkPolicy
 metadata:
   name: npm-cache-proxy-from-gateway-namespace-ingress
   namespace: {{ .Release.Namespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
 spec:
   podSelector:
     matchLabels:
@@ -413,6 +436,8 @@ kind: NetworkPolicy
 metadata:
   name: control-plane-to-gateway-namespace-egress
   namespace: {{ .Release.Namespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
 spec:
   podSelector:
     matchExpressions:
@@ -440,6 +465,8 @@ kind: NetworkPolicy
 metadata:
   name: glm-controller-to-gateway-namespace-egress
   namespace: {{ .Release.Namespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
 spec:
   podSelector:
     matchLabels:

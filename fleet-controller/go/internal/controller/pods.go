@@ -86,7 +86,48 @@ func expiredServingSharedHeartbeat(root platformstate.GatewayRoot, rt *platforms
 }
 
 func (d *deploymentReconciler) currentSharedTargetPod(ctx context.Context, id string, pods []kube.K8sObject) (string, error) {
-	depPath, err := kube.ResourcePath("apps/v1", "Deployment", d.gatewayNS(), "octogee-gateway-"+id)
+	ns, err := d.sharedTargetNamespace(ctx, pods)
+	if err != nil {
+		return "", err
+	}
+	return d.currentSharedTargetPodInNamespace(ctx, ns, id, pods)
+}
+
+func (d *deploymentReconciler) sharedTargetNamespace(ctx context.Context, pods []kube.K8sObject) (string, error) {
+	if ctx != nil {
+		if ns, ok := ctx.Value(gatewayNamespaceContextKey{}).(string); ok && ns != "" {
+			for _, p := range pods {
+				if p.Metadata.Namespace != "" && p.Metadata.Namespace != ns {
+					return "", errors.New("ambiguous shared pod namespace")
+				}
+			}
+			return ns, nil
+		}
+	}
+	podNS := ""
+	for _, p := range pods {
+		if p.Metadata.Namespace == "" {
+			continue
+		}
+		if podNS != "" && podNS != p.Metadata.Namespace {
+			return "", errors.New("ambiguous shared pod namespace")
+		}
+		podNS = p.Metadata.Namespace
+	}
+	if podNS != "" {
+		if namespaces := d.gatewayNamespaces(); len(namespaces) == 0 || slices.Contains(namespaces, podNS) {
+			return podNS, nil
+		}
+		return "", errors.New("ambiguous shared pod namespace")
+	}
+	return d.gatewayNS(), nil
+}
+
+func (d *deploymentReconciler) currentSharedTargetPodInNamespace(ctx context.Context, ns, id string, pods []kube.K8sObject) (string, error) {
+	if strings.TrimSpace(ns) == "" {
+		ns = d.gatewayNS()
+	}
+	depPath, err := kube.ResourcePath("apps/v1", "Deployment", ns, "octogee-gateway-"+id)
 	if err != nil {
 		return "", err
 	}
@@ -96,7 +137,7 @@ func (d *deploymentReconciler) currentSharedTargetPod(ctx context.Context, id st
 		return "", err
 	}
 	if !found || dep.Metadata.UID == "" || dep.Metadata.Name != "octogee-gateway-"+id ||
-		dep.Metadata.Namespace != "" && dep.Metadata.Namespace != d.gatewayNS() || dep.Metadata.DeletionTimestamp != "" ||
+		dep.Metadata.Namespace != "" && dep.Metadata.Namespace != ns || dep.Metadata.DeletionTimestamp != "" ||
 		dep.Spec["replicas"] != nil && number(dep.Spec["replicas"]) != 1 {
 		return "", errors.New("ambiguous shared deployment")
 	}
@@ -113,7 +154,7 @@ func (d *deploymentReconciler) currentSharedTargetPod(ctx context.Context, id st
 	if err != nil || depRev <= 0 {
 		return "", errors.New("missing shared deployment revision")
 	}
-	rsList, err := d.k8s.ListResources(ctx, "apps/v1", "ReplicaSet", d.gatewayNS(), "app=octogee-gateway,gateway-id="+id)
+	rsList, err := d.k8s.ListResources(ctx, "apps/v1", "ReplicaSet", ns, "app=octogee-gateway,gateway-id="+id)
 	if err != nil {
 		return "", err
 	}
@@ -129,7 +170,7 @@ func (d *deploymentReconciler) currentSharedTargetPod(ctx context.Context, id st
 		if ownerErr != nil || owner.UID != dep.Metadata.UID || owner.Name != dep.Metadata.Name {
 			continue
 		}
-		if rs.Metadata.Name == "" || rs.Metadata.UID == "" || rs.Metadata.Namespace != "" && rs.Metadata.Namespace != d.gatewayNS() {
+		if rs.Metadata.Name == "" || rs.Metadata.UID == "" || rs.Metadata.Namespace != "" && rs.Metadata.Namespace != ns {
 			return "", errors.New("invalid shared replica set")
 		}
 		revText := rs.Metadata.Annotations["deployment.kubernetes.io/revision"]
@@ -426,7 +467,20 @@ func (d *deploymentReconciler) sharedReadiness(ctx context.Context, root platfor
 		return errors.New("shared readiness client unavailable")
 	}
 	id := root.GatewayID
-	pods := d.cache.ListGatewayPods(id)
+	ns := d.effectiveGatewayNS(ctx)
+	var pods []kube.K8sObject
+	if d.cache.NamespaceName() == ns {
+		pods = d.cache.ListGatewayPods(id)
+	} else {
+		list, err := d.k8s.ListResources(ctx, "v1", "Pod", ns, "app=octogee-gateway,gateway-id="+id)
+		if err != nil {
+			return err
+		}
+		if list.Items == nil || list.Metadata.Continue != "" {
+			return errors.New("incomplete gateway pod observation")
+		}
+		pods = list.Items
+	}
 	if len(pods) == 0 {
 		return nil
 	}
@@ -453,7 +507,7 @@ func (d *deploymentReconciler) sharedReadiness(ctx context.Context, root platfor
 	if readyCount == len(observed) {
 		return nil
 	}
-	currentUID, err := d.currentSharedTargetPod(ctx, id, pods)
+	currentUID, err := d.currentSharedTargetPodInNamespace(ctx, ns, id, pods)
 	if err != nil {
 		return err
 	}

@@ -1,13 +1,16 @@
 package controller
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +22,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
@@ -814,5 +818,349 @@ func TestDisruptionObserverAcceptsLegacyNamespaceEventsAndRejectsUnrelated(t *te
 	}
 	if len(emitted) != 1 || !strings.Contains(emitted[0], `"namespace":"ctrl-ns"`) {
 		t.Fatalf("expected legacy namespace event to be recorded, got %v", emitted)
+	}
+}
+
+func TestReadDeployedInstancesFailsClosedOnDuplicateGatewayIDAcrossNamespaces(t *testing.T) {
+	runner := &multiNSInventoryRunner{
+		byNamespace: map[string]map[string]helm.HelmInstance{
+			"ctrl-ns-gateways": {
+				"gw-dup": {Enabled: true, GatewayID: "gw-dup"},
+			},
+			"ctrl-ns": {
+				"gw-dup": {Enabled: true, GatewayID: "gw-dup"},
+			},
+		},
+	}
+	d := deploymentReconciler{
+		runner:           runner,
+		namespace:        "ctrl-ns",
+		gatewayNamespace: "ctrl-ns-gateways",
+	}
+	if _, err := d.readDeployedInstances(t.Context()); err == nil || !strings.Contains(err.Error(), "multiple namespaces") {
+		t.Fatalf("expected cross-namespace duplicate gateway error, got %v", err)
+	}
+}
+
+type multiNSSharedInstallRunner struct {
+	helm.Runner
+	byNamespace map[string]*helm.SharedInstallationObservation
+}
+
+func (r *multiNSSharedInstallRunner) ReadSharedInstallation(_ context.Context, ns, _ string, _ bool) (*helm.SharedInstallationObservation, error) {
+	return r.byNamespace[ns], nil
+}
+
+func (r *multiNSSharedInstallRunner) MatchesDeployedManifest(_ context.Context, _ helm.UpsertInstanceOpts, revision int) (bool, error) {
+	return revision == 2, nil
+}
+
+func TestInstalledSharedReleaseResolvesLegacyControlPlaneNamespace(t *testing.T) {
+	const (
+		id      = "shared-legacy"
+		gateway = "registry/octogee-gateway"
+		edge    = "registry/gateway-edge"
+	)
+	tag := "abcdef0-oc2026.12.13@sha256:" + strings.Repeat("a", 64)
+	root := platformstate.GatewayRoot{
+		GatewayID:      id,
+		GatewayClass:   "shared",
+		DesiredStatus:  "running",
+		LatestRelease:  1,
+		LiveRelease:    new(1),
+		DesiredRelease: 1,
+	}
+	payload := map[string]any{
+		"imageTag":          tag,
+		"imageRepository":   gateway,
+		"gatewayEdgeImage":  map[string]any{"imageTag": tag, "imageRepository": edge},
+		"openclawSourceSha": strings.Repeat("b", 40),
+	}
+	rel := platformstate.GatewayRelease{
+		GatewayID:   id,
+		Release:     1,
+		Payload:     payload,
+		PayloadHash: helm.CanonicalFingerprint(payload),
+	}
+	chartFP := strings.Repeat("c", 64)
+
+	tr := &nsRoutingTransport{
+		handler: func(req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+			if req.Path == "/apis/apps/v1/namespaces/ctrl-ns/deployments/octogee-gateway-"+id {
+				body, _ := json.Marshal(kube.K8sObject{
+					APIVersion: "apps/v1",
+					Kind:       "Deployment",
+					Metadata:   kube.ObjectMeta{Name: "octogee-gateway-" + id, Namespace: "ctrl-ns"},
+					Spec: map[string]any{
+						"template": map[string]any{
+							"metadata": map[string]any{
+								"labels": map[string]any{"gateway-id": id, "gateway-class": "shared"},
+							},
+							"spec": map[string]any{
+								"containers": []any{
+									map[string]any{"name": "gateway", "image": gateway + ":" + tag},
+									map[string]any{"name": "gateway-edge", "image": edge + ":" + tag},
+								},
+							},
+						},
+					},
+				})
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: body}, nil
+			}
+			return &kube.HTTPResponse{Status: http.StatusNotFound, Body: []byte(`{"message":"not found"}`)}, nil
+		},
+	}
+
+	// Informer cache watches ctrl-ns-gateways (empty for this legacy gateway), so
+	// liveSharedSoftware must resolve ctrl-ns from inst.Namespace and fall back to k8s.Get.
+	cache := kube.NewFleetInformerCache(kube.NewClient("ctrl-ns-gateways", tr), time.Now)
+	cache.ApplyWatchEvent("Deployment", kube.WatchEvent[kube.K8sObject]{Type: "DELETED", Object: kube.K8sObject{Metadata: kube.ObjectMeta{Name: "dummy"}}})
+
+	runner := &multiNSSharedInstallRunner{byNamespace: map[string]*helm.SharedInstallationObservation{}}
+	d := deploymentReconciler{
+		namespace:        "ctrl-ns",
+		gatewayNamespace: "ctrl-ns-gateways",
+		runner:           runner,
+		cache:            cache,
+		k8s:              kube.NewClient("ctrl-ns-gateways", tr),
+		chartFP:          chartFP,
+	}
+	legacyOpts, _, err := d.releaseOptionsInNamespace(t.Context(), root, &rel, "ctrl-ns")
+	if err != nil {
+		t.Fatalf("releaseOptionsInNamespace failed: %v", err)
+	}
+	intent := helm.SharedRuntimeIntentForValues(helm.SharedRuntimeInputs{
+		GatewayClass:                legacyOpts.GatewayClass,
+		ImageTag:                    legacyOpts.ImageTag,
+		GatewayEdgeImageTag:         legacyOpts.GatewayEdgeImageTag,
+		ChartFingerprint:            legacyOpts.ChartFingerprint,
+		DeploymentIntentFingerprint: legacyOpts.DeploymentIntentFingerprint,
+	}, nil, false)
+	obs := &helm.SharedInstallationObservation{
+		SoftwareMatches: new(true),
+		ManifestDigest:  strings.Repeat("f", 64),
+		Instance: helm.HelmInstance{
+			GatewayID:                   id,
+			GatewayClass:                "shared",
+			Replicas:                    legacyOpts.Replicas,
+			ServiceAccountName:          legacyOpts.ServiceAccountName,
+			ImageProfile:                legacyOpts.ImageProfile,
+			ChartFingerprint:            chartFP,
+			DeploymentIntentFingerprint: legacyOpts.DeploymentIntentFingerprint,
+			SharedRuntimeIntent:         &helm.SharedRuntimeIntentReceipt{HelmRevision: 2, Fingerprint: intent},
+			Image:                       helm.ImageSpec{Repository: gateway, Tag: tag},
+			GatewayEdgeImage:            &helm.GatewayEdgeImageSpec{ImageRepository: edge, ImageTag: tag},
+		},
+	}
+	runner.byNamespace["ctrl-ns"] = obs
+
+	if got := d.installedSharedRelease(t.Context(), root, rel); got != adminapi.SharedInstallationVerified {
+		t.Fatalf("expected SharedInstallationVerified for legacy control-plane shared instance, got %v (paths=%v)", got, tr.paths)
+	}
+	if !slices.Contains(tr.paths, "GET /apis/apps/v1/namespaces/ctrl-ns/deployments/octogee-gateway-"+id) {
+		t.Fatalf("expected Deployment GET in ctrl-ns, got %v", tr.paths)
+	}
+
+	// Duplicate installation in both namespaces must fail closed to unknown.
+	runner.byNamespace["ctrl-ns-gateways"] = obs
+	if got := d.installedSharedRelease(t.Context(), root, rel); got != adminapi.SharedInstallationUnknown {
+		t.Fatalf("expected SharedInstallationUnknown on duplicate namespace installation, got %v", got)
+	}
+}
+
+func TestCurrentSharedTargetPodUsesLegacyControlPlaneNamespace(t *testing.T) {
+	const gw = "shared-legacy-pod"
+	tag := "876d077-oc2026.12.16@sha256:" + strings.Repeat("1", 64)
+	edgeTag := "876d077@sha256:" + strings.Repeat("3", 64)
+
+	dep := sharedFixtureDeployment(gw, "dep-uid", "2", 2, 2)
+	dep.Metadata.Namespace = "ctrl-ns"
+	rs1 := sharedFixtureRS(gw, "rs-1", "rs-1-uid", "dep-uid", "1", "hash-1")
+	rs1.Metadata.Namespace = "ctrl-ns"
+	rs2 := sharedFixtureRS(gw, "rs-2", "rs-2-uid", "dep-uid", "2", "hash-2")
+	rs2.Metadata.Namespace = "ctrl-ns"
+	pod1 := sharedFixturePod(gw, "pod-1", "uid-1", "10.0.0.1", "rs-1", "rs-1-uid", "hash-1", tag, edgeTag, true)
+	pod1.Metadata.Namespace = "ctrl-ns"
+	pod2 := sharedFixturePod(gw, "pod-2", "uid-2", "10.0.0.2", "rs-2", "rs-2-uid", "hash-2", tag, edgeTag, false)
+	pod2.Metadata.Namespace = "ctrl-ns"
+
+	tr := &nsRoutingTransport{
+		handler: func(req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+			switch req.Path {
+			case "/apis/apps/v1/namespaces/ctrl-ns/deployments/octogee-gateway-" + gw:
+				b, _ := json.Marshal(dep)
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: b}, nil
+			case "/apis/apps/v1/namespaces/ctrl-ns/replicasets":
+				b, _ := json.Marshal(kube.K8sList[kube.K8sObject]{Items: []kube.K8sObject{rs1, rs2}})
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: b}, nil
+			default:
+				return &kube.HTTPResponse{Status: http.StatusNotFound, Body: []byte(`{"message":"not found"}`)}, nil
+			}
+		},
+	}
+
+	d := deploymentReconciler{
+		namespace:        "ctrl-ns",
+		gatewayNamespace: "ctrl-ns-gateways",
+		k8s:              kube.NewClient("ctrl-ns-gateways", tr),
+	}
+
+	// Both via pod metadata namespace and via explicit context namespace, ctrl-ns Deployment + RS are resolved.
+	uid, err := d.currentSharedTargetPod(t.Context(), gw, []kube.K8sObject{pod1, pod2})
+	if err != nil || uid != "uid-2" {
+		t.Fatalf("expected target pod uid-2 from legacy ctrl-ns, got uid=%q err=%v paths=%v", uid, err, tr.paths)
+	}
+	uidCtx, err := d.currentSharedTargetPod(withGatewayNamespace(t.Context(), "ctrl-ns"), gw, []kube.K8sObject{pod1, pod2})
+	if err != nil || uidCtx != "uid-2" {
+		t.Fatalf("expected target pod uid-2 with explicit ctrl-ns context, got uid=%q err=%v", uidCtx, err)
+	}
+	if !slices.Contains(tr.paths, "GET /apis/apps/v1/namespaces/ctrl-ns/deployments/octogee-gateway-"+gw) ||
+		!slices.Contains(tr.paths, "GET /apis/apps/v1/namespaces/ctrl-ns/replicasets") {
+		t.Fatalf("expected Deployment and ReplicaSet reads in ctrl-ns, got %v", tr.paths)
+	}
+}
+
+type recordingProbeRunner struct {
+	mu      sync.Mutex
+	invoked [][]string
+	proof   string
+}
+
+func (r *recordingProbeRunner) Run(_ context.Context, _ string, args ...string) (string, string, error) {
+	r.mu.Lock()
+	r.invoked = append(r.invoked, slices.Clone(args))
+	r.mu.Unlock()
+	return r.proof, "", nil
+}
+
+func TestMoveAndMeasureSharedPairAcrossLegacyAndIsolatedNamespaces(t *testing.T) {
+	const (
+		fromGW = "shared-legacy-src"
+		toGW   = "shared-iso-dst"
+	)
+	var rawLayer, gzLayer bytes.Buffer
+	tw := tar.NewWriter(&rawLayer)
+	_ = tw.WriteHeader(&tar.Header{Name: "usr/local/bin/node", Size: 4, Mode: 0644})
+	_, _ = tw.Write([]byte("same"))
+	_ = tw.Close()
+	gw := gzip.NewWriter(&gzLayer)
+	_, _ = gw.Write(rawLayer.Bytes())
+	_ = gw.Close()
+	layerBytes := gzLayer.Bytes()
+	layerDigest := contentDigest(layerBytes)
+	diffID := contentDigest(rawLayer.Bytes())
+
+	cfgBody := []byte(`{"architecture":"amd64","os":"linux","config":{"Env":["BUILD_SHA=same"],"Entrypoint":["/entrypoint"]},"rootfs":{"type":"layers","diff_ids":["` + diffID + `"]}}`)
+	cfgDigest := contentDigest(cfgBody)
+	manifestBody := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"mediaType":"application/vnd.docker.container.image.v1+json","digest":"` + cfgDigest + `","size":` + strconv.Itoa(len(cfgBody)) + `},"layers":[{"digest":"` + layerDigest + `","size":` + strconv.Itoa(len(layerBytes)) + `}]}`)
+	digest := contentDigest(manifestBody)
+	edgeDigest := "sha256:" + strings.Repeat("2", 64)
+	gwImage := "us-central1-docker.pkg.dev/test/repo/octogee-gateway:tag@" + digest
+	edgeImage := "us-central1-docker.pkg.dev/test/repo/gateway-edge:tag@" + edgeDigest
+
+	makePod := func(ns, gw, name, uid, ip, cID, eID string) kube.K8sObject {
+		return kube.K8sObject{
+			Metadata: kube.ObjectMeta{
+				Name:      name,
+				Namespace: ns,
+				UID:       uid,
+				Labels:    map[string]string{"app": "octogee-gateway", "gateway-id": gw},
+			},
+			Spec: map[string]any{
+				"containers": []any{
+					map[string]any{"name": "gateway", "image": gwImage},
+					map[string]any{"name": "gateway-edge", "image": edgeImage},
+				},
+			},
+			Status: map[string]any{
+				"phase": "Running",
+				"podIP": ip,
+				"conditions": []any{
+					map[string]any{"type": "Ready", "status": "True"},
+				},
+				"containerStatuses": []any{
+					map[string]any{"name": "gateway", "ready": true, "containerID": cID, "imageID": "us-central1-docker.pkg.dev/test/repo/octogee-gateway@" + digest, "state": map[string]any{"running": map[string]any{}}},
+					map[string]any{"name": "gateway-edge", "ready": true, "containerID": eID, "imageID": "us-central1-docker.pkg.dev/test/repo/gateway-edge@" + edgeDigest, "state": map[string]any{"running": map[string]any{}}},
+				},
+			},
+		}
+	}
+
+	srcObj := makePod("ctrl-ns", fromGW, "octogee-gateway-"+fromGW+"-0", "src-uid", "10.0.1.10", "containerd://src-gw", "containerd://src-edge")
+	dstObj := makePod("ctrl-ns-gateways", toGW, "octogee-gateway-"+toGW+"-0", "dst-uid", "10.0.2.20", "containerd://dst-gw", "containerd://dst-edge")
+
+	tr := &nsRoutingTransport{
+		handler: func(req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+			sel := req.Query["labelSelector"]
+			switch {
+			case req.Path == "/api/v1/namespaces/ctrl-ns/pods" && sel == "app=octogee-gateway,gateway-id="+fromGW:
+				b, _ := json.Marshal(kube.K8sList[kube.K8sObject]{Items: []kube.K8sObject{srcObj}})
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: b}, nil
+			case req.Path == "/api/v1/namespaces/ctrl-ns-gateways/pods" && sel == "app=octogee-gateway,gateway-id="+toGW:
+				b, _ := json.Marshal(kube.K8sList[kube.K8sObject]{Items: []kube.K8sObject{dstObj}})
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: b}, nil
+			case strings.HasSuffix(req.Path, "/pods"):
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(`{"metadata":{},"items":[]}`)}, nil
+			default:
+				return &kube.HTTPResponse{Status: http.StatusNotFound}, nil
+			}
+		},
+	}
+
+	blobs := map[string][]byte{
+		digest:      manifestBody,
+		cfgDigest:   cfgBody,
+		layerDigest: layerBytes,
+	}
+	regTransport := registryTransport(func(req *http.Request) (*http.Response, error) {
+		key := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
+		if body, ok := blobs[key]; ok {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, nil
+		}
+		return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(bytes.NewReader(nil))}, nil
+	})
+	probes := &recordingProbeRunner{proof: strings.Repeat("a", 64)}
+
+	d := deploymentReconciler{
+		namespace:        "ctrl-ns",
+		gatewayNamespace: "ctrl-ns-gateways",
+		k8s:              kube.NewClient("ctrl-ns-gateways", tr),
+		probeRunner:      probes,
+		registry: &registryAuthority{
+			cfg:    registryConfig{ProjectID: "test", Location: "us-central1", Repository: "repo"},
+			tokens: compute.StaticTokenProvider{Token: "fixture"},
+			client: &http.Client{Transport: regTransport},
+		},
+	}
+
+	// Source lives in legacy ctrl-ns; destination lives in isolated ctrl-ns-gateways.
+	src, err := d.movePod(t.Context(), fromGW)
+	if err != nil || src.UID != "src-uid" {
+		t.Fatalf("expected movePod to locate legacy source in ctrl-ns, got src=%+v err=%v", src, err)
+	}
+	dst, err := d.movePod(t.Context(), toGW)
+	if err != nil || dst.UID != "dst-uid" {
+		t.Fatalf("expected movePod to locate isolated destination in ctrl-ns-gateways, got dst=%+v err=%v", dst, err)
+	}
+
+	state := migration.MoveState{
+		Request: migration.HandoffRequest{From: fromGW, To: toGW},
+	}
+	if err := d.measureSharedPair(t.Context(), state, src, dst); err != nil {
+		t.Fatalf("expected measureSharedPair across ctrl-ns -> ctrl-ns-gateways to succeed, got %v", err)
+	}
+
+	sawSrcProbe, sawDstProbe := false, false
+	for _, args := range probes.invoked {
+		joined := strings.Join(args, " ")
+		if strings.HasPrefix(joined, "-n ctrl-ns exec pod/"+src.Name+" ") {
+			sawSrcProbe = true
+		}
+		if strings.HasPrefix(joined, "-n ctrl-ns-gateways exec pod/"+dst.Name+" ") {
+			sawDstProbe = true
+		}
+	}
+	if !sawSrcProbe || !sawDstProbe {
+		t.Fatalf("expected per-gateway namespaces in probe execs (src=%v dst=%v), got %v", sawSrcProbe, sawDstProbe, probes.invoked)
 	}
 }

@@ -11,8 +11,14 @@ lifecycle and IAM DB Auth tokens without routing through a shared proxy SPOF.
 {{- $digest := $image.digest | default "sha256:7d156a5c466e31596afd6c8ed134f19c207a297418392fdad2686524ca4e7a3c" -}}
 {{- $port := $cfg.port | default 5432 -}}
 {{- $healthPort := $cfg.healthPort | default 9090 -}}
-{{- $usePrivateIp := ternary $cfg.usePrivateIp true (hasKey $cfg "usePrivateIp") -}}
-{{- $autoIamAuthn := ternary $cfg.autoIamAuthn true (hasKey $cfg "autoIamAuthn") -}}
+{{- $usePrivateIp := true -}}
+{{- if not (kindIs "invalid" $cfg.usePrivateIp) -}}
+{{- $usePrivateIp = $cfg.usePrivateIp -}}
+{{- end -}}
+{{- $autoIamAuthn := true -}}
+{{- if not (kindIs "invalid" $cfg.autoIamAuthn) -}}
+{{- $autoIamAuthn = $cfg.autoIamAuthn -}}
+{{- end -}}
 {{- $connectionName := required "cloudSqlProxySidecar.connectionName is required when enabled" $cfg.connectionName -}}
 - name: cloud-sql-proxy
   image: "{{ $repo }}:{{ $tag }}@{{ $digest }}"

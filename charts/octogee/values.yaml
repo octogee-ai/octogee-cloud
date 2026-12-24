@@ -329,7 +329,7 @@ builderBalloon:
 networkPolicy:
   agentStorePostgresCidr: ""
   platformStatePostgresCidr: ""
-  enforceDefaultDeny: true
+  enforceDefaultDeny: false
   nodeLocalDnsCidr: 169.254.20.10/32
   controlPlaneCidr: ""
   privateServicesCidr: ""

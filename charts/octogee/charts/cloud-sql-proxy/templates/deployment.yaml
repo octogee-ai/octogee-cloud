@@ -2,8 +2,14 @@
 {{- if not (kindIs "invalid" .Values.replicas) -}}
 {{- $replicas = int .Values.replicas -}}
 {{- end -}}
-{{- $usePrivateIp := ternary .Values.usePrivateIp true (hasKey .Values "usePrivateIp") -}}
-{{- $autoIamAuthn := ternary .Values.autoIamAuthn false (hasKey .Values "autoIamAuthn") -}}
+{{- $usePrivateIp := true -}}
+{{- if not (kindIs "invalid" .Values.usePrivateIp) -}}
+{{- $usePrivateIp = .Values.usePrivateIp -}}
+{{- end -}}
+{{- $autoIamAuthn := false -}}
+{{- if not (kindIs "invalid" .Values.autoIamAuthn) -}}
+{{- $autoIamAuthn = .Values.autoIamAuthn -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

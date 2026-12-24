@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
@@ -61,12 +63,80 @@ func (d *deploymentReconciler) migrationWorker(ctx context.Context) (migration.T
 func (d *deploymentReconciler) movePod(ctx context.Context, id string) (surge.SurgePod, error) {
 	return d.readMovePod(ctx, id, false)
 }
+func (d *deploymentReconciler) gatewayPodsAcrossNamespaces(ctx context.Context, id string) ([]kube.K8sObject, string, error) {
+	if d.k8s == nil {
+		return nil, "", errors.New("gateway namespace unavailable")
+	}
+	namespaces := d.gatewayNamespaces()
+	if len(namespaces) == 0 {
+		if ns := strings.TrimSpace(d.k8s.Namespace); ns != "" {
+			namespaces = []string{ns}
+		} else {
+			return nil, "", errors.New("gateway namespace unavailable")
+		}
+	}
+	var matched []kube.K8sObject
+	matchedNS := ""
+	for _, ns := range namespaces {
+		list, err := d.k8s.ListResources(ctx, "v1", "Pod", ns, "app=octogee-gateway,gateway-id="+id)
+		if err != nil {
+			return nil, "", err
+		}
+		if list.Items == nil || list.Metadata.Continue != "" {
+			return nil, "", errors.New("incomplete gateway pod observation")
+		}
+		if len(list.Items) == 0 {
+			continue
+		}
+		if matchedNS != "" && matchedNS != ns {
+			return nil, "", fmt.Errorf("gateway %s pods exist in multiple namespaces (%s and %s)", id, matchedNS, ns)
+		}
+		matchedNS = ns
+		for _, item := range list.Items {
+			if item.Metadata.Namespace == "" {
+				item.Metadata.Namespace = ns
+			}
+			matched = append(matched, item)
+		}
+	}
+	if matchedNS == "" {
+		matchedNS = namespaces[0]
+	}
+	return matched, matchedNS, nil
+}
+
+func (d *deploymentReconciler) resolveGatewayNamespaceForMove(ctx context.Context, id string) (string, error) {
+	namespaces := d.gatewayNamespaces()
+	if len(namespaces) <= 1 {
+		return d.gatewayNS(), nil
+	}
+	if d.k8s != nil {
+		items, ns, err := d.gatewayPodsAcrossNamespaces(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		if len(items) > 0 {
+			return ns, nil
+		}
+	}
+	if d.runner != nil {
+		current, err := d.readDeployedInstances(ctx)
+		if err != nil {
+			return "", err
+		}
+		if inst, ok := current[id]; ok {
+			return d.targetNamespaceFor(&inst), nil
+		}
+	}
+	return d.gatewayNS(), nil
+}
+
 func (d *deploymentReconciler) readMovePod(ctx context.Context, id string, allowHeld bool) (surge.SurgePod, error) {
-	list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.gatewayNS(), "app=octogee-gateway,gateway-id="+id)
+	items, _, err := d.gatewayPodsAcrossNamespaces(ctx, id)
 	if err != nil {
 		return surge.SurgePod{}, err
 	}
-	pods, err := observeSurgePods(id, list.Items)
+	pods, err := observeSurgePods(id, items)
 	if err != nil {
 		return surge.SurgePod{}, err
 	}
