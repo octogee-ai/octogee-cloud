@@ -352,19 +352,37 @@ func TestRegistryConcurrentCollaboratorAndOwnerRunsRefuseOwnerMintUntilDisambigu
 		t.Fatalf("RecordTurn owner: %v", err)
 	}
 
-	// While both runs overlap, MintForTurn MUST fail closed with ErrTurnConflict so the
+	// While both runs overlap, unkeyed MintForTurn MUST fail closed with ErrTurnConflict so the
 	// collaborator run can never mint an owner capability token.
 	if _, _, err := reg.MintForTurn("octogee-alice-coach", ch, "turn-shared"); !errors.Is(err, ErrTurnConflict) {
 		t.Fatalf("expected ErrTurnConflict during overlapping collaborator+owner runs, got %v", err)
 	}
 
-	// Once the collaborator run finalizes, the remaining owner run can mint cleanly.
+	// Run-scoped minting isolates each run cleanly while they overlap.
+	collabTok, _, err := reg.MintForTurnRun("octogee-alice-coach", ch, "turn-shared", "run-collab")
+	if err != nil {
+		t.Fatalf("MintForTurnRun(run-collab) failed: %v", err)
+	}
+	collabClaims, err := verifier.Verify(collabTok, "gw-overlap")
+	if err != nil || collabClaims.IsOwner || collabClaims.ActorUID != "u-collab" {
+		t.Fatalf("unexpected collaborator claims: %+v err=%v", collabClaims, err)
+	}
+
+	// Once the collaborator run finalizes during overlap, its run-scoped mint MUST be refused
+	// (ErrTurnNotFound) and MUST NOT inherit the remaining active owner run; unkeyed mint also
+	// stays blocked until the conflicted slot clears.
 	if !reg.RemoveTurnForRun("octogee-alice-coach", "turn-shared", "run-collab") {
 		t.Fatal("expected RemoveTurnForRun(run-collab) to succeed")
 	}
-	tok, _, err := reg.MintForTurn("octogee-alice-coach", ch, "turn-shared")
+	if _, _, err := reg.MintForTurnRun("octogee-alice-coach", ch, "turn-shared", "run-collab"); !errors.Is(err, ErrTurnNotFound) {
+		t.Fatalf("expected ErrTurnNotFound for finalized collaborator run during overlap, got %v", err)
+	}
+	if _, _, err := reg.MintForTurn("octogee-alice-coach", ch, "turn-shared"); !errors.Is(err, ErrTurnConflict) {
+		t.Fatalf("expected unkeyed MintForTurn to stay ErrTurnConflict on conflicted slot, got %v", err)
+	}
+	tok, _, err := reg.MintForTurnRun("octogee-alice-coach", ch, "turn-shared", "run-owner")
 	if err != nil {
-		t.Fatalf("MintForTurn after collaborator finalized failed: %v", err)
+		t.Fatalf("MintForTurnRun(run-owner) failed: %v", err)
 	}
 	claims, err := verifier.Verify(tok, "gw-overlap")
 	if err != nil || !claims.IsOwner || claims.ActorUID != "u-owner" {

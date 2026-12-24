@@ -58,7 +58,8 @@ type turnEntry struct {
 }
 
 type turnSlot struct {
-	runs map[string]*turnEntry
+	runs                map[string]*turnEntry
+	hadIdentityConflict bool
 }
 
 // Registry stores gateway-edge-attested active turns and mints short-lived
@@ -74,6 +75,8 @@ type Registry struct {
 	entries        map[string]*turnSlot
 	finalized      map[string]struct{}
 	finalizedOrder []string
+	subagentRoot   map[string]string
+	subagentOrder  []string
 }
 
 // NewRegistry constructs a bounded thread-safe TurnRegistry.
@@ -93,13 +96,14 @@ func NewRegistry(cfg RegistryConfig) *Registry {
 		now = time.Now
 	}
 	return &Registry{
-		gatewayID:  strings.TrimSpace(cfg.GatewayID),
-		signer:     cfg.Signer,
-		ttl:        ttl,
-		maxEntries: maxEntries,
-		now:        now,
-		entries:    make(map[string]*turnSlot),
-		finalized:  make(map[string]struct{}),
+		gatewayID:    strings.TrimSpace(cfg.GatewayID),
+		signer:       cfg.Signer,
+		ttl:          ttl,
+		maxEntries:   maxEntries,
+		now:          now,
+		entries:      make(map[string]*turnSlot),
+		finalized:    make(map[string]struct{}),
+		subagentRoot: make(map[string]string),
 	}
 }
 
@@ -235,6 +239,9 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 			if other.record.WorkspaceID != rec.WorkspaceID || other.record.ChannelID != rec.ChannelID {
 				return ErrTurnConflict
 			}
+			if other.record.ActorUID != rec.ActorUID || other.record.IsOwner != rec.IsOwner {
+				slot.hadIdentityConflict = true
+			}
 		}
 	}
 
@@ -255,12 +262,70 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 	return nil
 }
 
+func (r *Registry) resolveRootRunLocked(agentID, turnID, runID string) string {
+	if runID == "" || len(r.subagentRoot) == 0 {
+		return runID
+	}
+	cur := runID
+	for range 16 {
+		next, ok := r.subagentRoot[finalizedKey(agentID, turnID, cur)]
+		if !ok || next == "" || next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
+}
+
+// RegisterSubagentRun maps a verified child or nested subagent runId to its
+// root runId in (agentId, turnId) so subagent activity renews the root run and
+// run-scoped token lookups resolve to the parent turn.
+func (r *Registry) RegisterSubagentRun(agentID, turnID, childRunID, parentRunID string) {
+	if r == nil {
+		return
+	}
+	agentID = strings.TrimSpace(agentID)
+	turnID = strings.TrimSpace(turnID)
+	childRunID = strings.TrimSpace(childRunID)
+	parentRunID = strings.TrimSpace(parentRunID)
+	if agentID == "" || turnID == "" || childRunID == "" || parentRunID == "" || childRunID == parentRunID {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.subagentRoot == nil {
+		r.subagentRoot = make(map[string]string)
+	}
+	root := r.resolveRootRunLocked(agentID, turnID, parentRunID)
+	k := finalizedKey(agentID, turnID, childRunID)
+	if _, exists := r.subagentRoot[k]; exists {
+		r.subagentRoot[k] = root
+		return
+	}
+	maxLinks := r.maxEntries * 4
+	if maxLinks <= 0 {
+		maxLinks = defaultRegistryMaxEntries * 4
+	}
+	for len(r.subagentRoot) >= maxLinks && len(r.subagentOrder) > 0 {
+		oldest := r.subagentOrder[0]
+		r.subagentOrder[0] = ""
+		r.subagentOrder = r.subagentOrder[1:]
+		delete(r.subagentRoot, oldest)
+	}
+	if len(r.subagentOrder) == 0 && cap(r.subagentOrder) > maxLinks {
+		r.subagentOrder = nil
+	}
+	r.subagentRoot[k] = root
+	r.subagentOrder = append(r.subagentOrder, k)
+}
+
 // TouchTurn renews the idle expiration of an active attested turn on verified activity.
 func (r *Registry) TouchTurn(agentID, turnID string) bool {
 	return r.TouchTurnForRun(agentID, turnID, "")
 }
 
-// TouchTurnForRun renews the idle expiration of an active attested turn for a specific run.
+// TouchTurnForRun renews the idle expiration of an active attested turn for a specific run
+// (resolving nested subagent runs to their registered root run).
 func (r *Registry) TouchTurnForRun(agentID, turnID, runID string) bool {
 	if r == nil {
 		return false
@@ -277,7 +342,8 @@ func (r *Registry) TouchTurnForRun(agentID, turnID, runID string) bool {
 	defer r.mu.Unlock()
 	r.pruneLocked(now)
 
-	if _, done := r.finalized[finalizedKey(agentID, turnID, runID)]; done {
+	effectiveRunID := r.resolveRootRunLocked(agentID, turnID, runID)
+	if _, done := r.finalized[finalizedKey(agentID, turnID, effectiveRunID)]; done {
 		return false
 	}
 
@@ -285,7 +351,7 @@ func (r *Registry) TouchTurnForRun(agentID, turnID, runID string) bool {
 	if !ok || len(slot.runs) == 0 {
 		return false
 	}
-	if runID == "" {
+	if effectiveRunID == "" {
 		for _, entry := range slot.runs {
 			entry.expiresAt = now.Add(r.ttl)
 			r.seq++
@@ -293,7 +359,7 @@ func (r *Registry) TouchTurnForRun(agentID, turnID, runID string) bool {
 		}
 		return true
 	}
-	entry, ok := slot.runs[runID]
+	entry, ok := slot.runs[effectiveRunID]
 	if !ok {
 		return false
 	}
@@ -434,16 +500,23 @@ func (r *Registry) EscalateTaint(agentID, turnID string, next coreturncap.TaintC
 }
 
 // MintForTurn signs a fresh Ed25519 capability token for an attested active turn
-// and renews the active turn's idle expiration. When multiple runs are simultaneously
-// active in the same thread with conflicting identities (e.g. a collaborator run and an
-// owner run overlapping), MintForTurn fails closed with ErrTurnConflict.
+// without an explicit runId. When runs with differing identities overlap (or overlapped
+// in the active slot), unkeyed minting fails closed with ErrTurnConflict.
 func (r *Registry) MintForTurn(agentID, channelID, turnID string) (string, coreturncap.Claims, error) {
+	return r.MintForTurnRun(agentID, channelID, turnID, "")
+}
+
+// MintForTurnRun signs a fresh Ed25519 capability token for an attested active turn.
+// When runID is provided, it resolves subagent chains to the registered root run and
+// mints strictly from that run's record (refusing with ErrTurnNotFound if absent).
+func (r *Registry) MintForTurnRun(agentID, channelID, turnID, runID string) (string, coreturncap.Claims, error) {
 	if r == nil || r.signer == nil || r.gatewayID == "" {
 		return "", coreturncap.Claims{}, ErrSignerConfigured
 	}
 	agentID = strings.TrimSpace(agentID)
 	channelID = strings.TrimSpace(channelID)
 	turnID = strings.TrimSpace(turnID)
+	runID = strings.TrimSpace(runID)
 	if agentID == "" || channelID == "" || turnID == "" {
 		return "", coreturncap.Claims{}, ErrTurnNotFound
 	}
@@ -456,39 +529,66 @@ func (r *Registry) MintForTurn(agentID, channelID, turnID string) (string, coret
 		r.mu.Unlock()
 		return "", coreturncap.Claims{}, ErrTurnNotFound
 	}
+
 	var merged TurnRecord
-	first := true
-	for _, entry := range slot.runs {
-		if first {
-			merged = entry.record
-			first = false
-			continue
-		}
-		if entry.record.WorkspaceID != merged.WorkspaceID ||
-			entry.record.ActorUID != merged.ActorUID ||
-			entry.record.ChannelID != merged.ChannelID ||
-			entry.record.IsOwner != merged.IsOwner {
+	if runID != "" {
+		rootRunID := r.resolveRootRunLocked(agentID, turnID, runID)
+		if _, done := r.finalized[finalizedKey(agentID, turnID, rootRunID)]; done {
 			r.mu.Unlock()
-			return "", coreturncap.Claims{}, ErrTurnConflict
+			return "", coreturncap.Claims{}, ErrTurnNotFound
 		}
-		escalated, err := coreturncap.EscalateTaint(merged.TaintClass, entry.record.TaintClass)
-		if err != nil {
+		entry, exists := slot.runs[rootRunID]
+		if !exists {
 			r.mu.Unlock()
-			return "", coreturncap.Claims{}, err
+			return "", coreturncap.Claims{}, ErrTurnNotFound
 		}
-		merged.TaintClass = escalated
-		if merged.ActorMattermostUserID == "" && entry.record.ActorMattermostUserID != "" {
-			merged.ActorMattermostUserID = entry.record.ActorMattermostUserID
+		if entry.record.ChannelID != channelID {
+			r.mu.Unlock()
+			return "", coreturncap.Claims{}, ErrTurnMismatch
 		}
-	}
-	if merged.ChannelID != channelID {
-		r.mu.Unlock()
-		return "", coreturncap.Claims{}, ErrTurnMismatch
-	}
-	for _, entry := range slot.runs {
+		merged = entry.record
 		entry.expiresAt = now.Add(r.ttl)
 		r.seq++
 		entry.seq = r.seq
+	} else {
+		if slot.hadIdentityConflict {
+			r.mu.Unlock()
+			return "", coreturncap.Claims{}, ErrTurnConflict
+		}
+		first := true
+		for _, entry := range slot.runs {
+			if first {
+				merged = entry.record
+				first = false
+				continue
+			}
+			if entry.record.WorkspaceID != merged.WorkspaceID ||
+				entry.record.ActorUID != merged.ActorUID ||
+				entry.record.ChannelID != merged.ChannelID ||
+				entry.record.IsOwner != merged.IsOwner {
+				slot.hadIdentityConflict = true
+				r.mu.Unlock()
+				return "", coreturncap.Claims{}, ErrTurnConflict
+			}
+			escalated, err := coreturncap.EscalateTaint(merged.TaintClass, entry.record.TaintClass)
+			if err != nil {
+				r.mu.Unlock()
+				return "", coreturncap.Claims{}, err
+			}
+			merged.TaintClass = escalated
+			if merged.ActorMattermostUserID == "" && entry.record.ActorMattermostUserID != "" {
+				merged.ActorMattermostUserID = entry.record.ActorMattermostUserID
+			}
+		}
+		if merged.ChannelID != channelID {
+			r.mu.Unlock()
+			return "", coreturncap.Claims{}, ErrTurnMismatch
+		}
+		for _, entry := range slot.runs {
+			entry.expiresAt = now.Add(r.ttl)
+			r.seq++
+			entry.seq = r.seq
+		}
 	}
 	r.mu.Unlock()
 
@@ -576,18 +676,22 @@ func NewLoopbackHandler(deps HandlerDeps) http.Handler {
 				AgentID   string `json:"agentId"`
 				ChannelID string `json:"channelId"`
 				TurnID    string `json:"turnId"`
+				RunID     string `json:"runId"`
 			}
 			if err := json.Unmarshal(raw, &req); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request"})
 				return
 			}
-			token, claims, err := deps.Registry.MintForTurn(req.AgentID, req.ChannelID, req.TurnID)
+			token, claims, err := deps.Registry.MintForTurnRun(req.AgentID, req.ChannelID, req.TurnID, req.RunID)
 			if err != nil {
-				if errors.Is(err, ErrSignerConfigured) {
+				switch {
+				case errors.Is(err, ErrSignerConfigured):
 					writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "turn_capability_unavailable"})
-					return
+				case errors.Is(err, ErrTurnNotFound):
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "turn_not_found"})
+				default:
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 				}
-				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{

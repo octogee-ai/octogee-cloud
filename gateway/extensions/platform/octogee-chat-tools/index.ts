@@ -450,7 +450,7 @@ export default definePluginEntry({
           ")",
       );
     }
-    const turnTokenProvider = (lookup: { agentId: string; channelId?: string; turnId?: string }) =>
+    const turnTokenProvider = (lookup: { agentId: string; channelId?: string; turnId?: string; runId?: string }) =>
       fetchTurnCapabilityToken(lookup, { edgeUrl: config.edgeUrl });
     const chatClient = createChatClient({
       brokerUrl: config.brokerUrl,
@@ -513,6 +513,7 @@ export default definePluginEntry({
               ...(typeof ctx.senderIsOwner === "boolean" ? { senderIsOwner: ctx.senderIsOwner } : {}),
               turnToken: turnTokenFromCtx(ctx),
               turnId: turnIdFromCtx(ctx),
+              runId: optionalTrimmedString(ctx.runId),
             });
             return jsonResult(payload);
           } catch (err) {
@@ -567,6 +568,7 @@ export default definePluginEntry({
               ...(typeof ctx.senderIsOwner === "boolean" ? { senderIsOwner: ctx.senderIsOwner } : {}),
               turnToken: turnTokenFromCtx(ctx),
               turnId: turnIdFromCtx(ctx),
+              runId: optionalTrimmedString(ctx.runId),
             });
             return jsonResult(payload);
           } catch (err) {
@@ -672,6 +674,7 @@ async function executeIdentityTool(
     turnToken: turnTokenFromCtx(ctx),
     channelId: currentChannelIdFromCtx(ctx),
     turnId: turnIdFromCtx(ctx),
+    runId: optionalTrimmedString(ctx.runId),
   });
   return jsonResult({
     updated: result.updated,

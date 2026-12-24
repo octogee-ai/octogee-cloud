@@ -1016,12 +1016,47 @@ func TestActivitySubagentItemsRenewParentTurnPastIdleTTL(t *testing.T) {
 
 	// T0+18m (past 15m TTL from T0): parent turn MUST still mint because subagent activity renewed it.
 	now = now.Add(7 * time.Minute)
-	tok, _, err := reg.MintForTurn(activityAgent, ch, mainID)
+	tok, _, err := reg.MintForTurnRun(activityAgent, ch, mainID, "parent-run")
 	if err != nil {
-		t.Fatalf("MintForTurn at T0+18m after subagent renewal failed: %v", err)
+		t.Fatalf("MintForTurnRun at T0+18m after subagent renewal failed: %v", err)
 	}
 	if _, err := verifier.Verify(tok, "gw"); err != nil {
 		t.Fatalf("Verify minted token after subagent renewal failed: %v", err)
+	}
+
+	// T0+20m: second-level nested subagent (grandchild -> sub-run -> parent-run) starts and emits items.
+	now = now.Add(2 * time.Minute)
+	grandStart := startWith(fields{
+		"origin":      "subagent",
+		"runId":       "grandchild-run",
+		"parentRunId": "sub-run",
+		"sessionKey":  "agent:" + activityAgent + ":subagent:grandchild-run",
+	})
+	if status, body := postActivity(t, proxy, grandStart); status != http.StatusCreated {
+		t.Fatalf("grandchild start expected 201, got %d: %v", status, body)
+	}
+	// T0+30m: only grandchild intermediate item arrives, renewing parent-run through the 2-level chain.
+	now = now.Add(10 * time.Minute)
+	grandStep := testEvent(completed, "grand-step", 1)
+	gr := object(grandStep, "ref")
+	gr["origin"] = "subagent"
+	gr["runId"] = "grandchild-run"
+	gr["parentRunId"] = "sub-run"
+	gr["sessionKey"] = "agent:" + activityAgent + ":subagent:grandchild-run"
+	grandStep["eventKey"] = eventKey(gr, "grand-step", 1)
+	grandStep["item"] = fields{"status": "completed", "kind": "tool", "summary": "nested subagent work"}
+	if status, body := postActivity(t, proxy, grandStep); status != http.StatusCreated {
+		t.Fatalf("grandchild item expected 201, got %d: %v", status, body)
+	}
+
+	// T0+38m (20m past T0+18m): parent turn and grandchild run MUST still mint cleanly.
+	now = now.Add(8 * time.Minute)
+	tokGrand, _, err := reg.MintForTurnRun(activityAgent, ch, mainID, "grandchild-run")
+	if err != nil {
+		t.Fatalf("MintForTurnRun(grandchild-run) at T0+38m failed: %v", err)
+	}
+	if _, err := verifier.Verify(tokGrand, "gw"); err != nil {
+		t.Fatalf("Verify grandchild token at T0+38m failed: %v", err)
 	}
 }
 

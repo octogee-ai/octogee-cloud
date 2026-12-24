@@ -47,6 +47,7 @@ export interface SetDefaultAgentIdentityInput {
   turnToken?: string;
   channelId?: string;
   turnId?: string;
+  runId?: string;
 }
 
 export interface SetDefaultAgentIdentityResult {
@@ -73,7 +74,7 @@ export interface IdentityClientOptions {
   fetchImpl?: FetchLike;
   tokenPath?: string;
   tokenProvider?: () => Promise<string | null>;
-  turnTokenProvider?: (lookup: { agentId: string; channelId?: string; turnId?: string }) => Promise<string | null>;
+  turnTokenProvider?: (lookup: { agentId: string; channelId?: string; turnId?: string; runId?: string }) => Promise<string | null>;
 }
 
 export interface IdentityClient {
@@ -121,9 +122,13 @@ async function readProjectedToken(tokenPath: string): Promise<string | null> {
 
 const MM_ID_RE = /^[a-z0-9]{26}$/;
 
+function validMattermostChannelId(value: string | undefined): string | undefined {
+  const trimmed = value?.trim() ?? "";
+  return MM_ID_RE.test(trimmed) ? trimmed : undefined;
+}
+
 function resolveTokenlessIdentityContext(
   input: SetDefaultAgentIdentityInput,
-  isProjectAgent: boolean,
 ): IdentityRequestContext | undefined {
   const sender = input.requestContext?.requesterSenderId?.trim() ?? "";
   const hasValidSender = MM_ID_RE.test(sender);
@@ -136,16 +141,10 @@ function resolveTokenlessIdentityContext(
       "turn capability token unavailable and requestContext lacks a valid requesterSenderId",
     );
   }
-  if (!isProjectAgent && !hasValidSender) {
+  if (!hasValidSender) {
     throw new IdentityToolError(
       AUTH_UNAVAILABLE,
       "turn capability token unavailable and caller lacks verified owner or requesterSenderId attribution",
-    );
-  }
-  if (isProjectAgent && input.senderIsOwner === false && !hasValidSender) {
-    throw new IdentityToolError(
-      AUTH_UNAVAILABLE,
-      "turn capability token unavailable and non-owner sender could not be safely attributed",
     );
   }
   return input.requestContext;
@@ -161,8 +160,11 @@ async function resolveIdentityTurnToken(
   try {
     const fetched = await provider({
       agentId: input.agentId,
-      channelId: input.channelId ?? input.requestContext?.nativeChannelId,
+      channelId:
+        validMattermostChannelId(input.channelId) ??
+        validMattermostChannelId(input.requestContext?.nativeChannelId),
       turnId: input.turnId,
+      runId: input.runId,
     });
     return fetched?.trim() || null;
   } catch (err) {
@@ -239,13 +241,14 @@ export function createIdentityClient(opts: IdentityClientOptions = {}): Identity
       turnToken: _turnToken,
       channelId: _channelId,
       turnId: _turnId,
+      runId: _runId,
       senderIsOwner: _senderIsOwner,
       ...payload
     } = input;
     const lane = resolveIdentityLane(input.agentId);
     const resolvedTurnToken = await resolveIdentityTurnToken(opts.turnTokenProvider, input);
     if (!resolvedTurnToken) {
-      const safeContext = resolveTokenlessIdentityContext(input, lane.project !== null);
+      const safeContext = resolveTokenlessIdentityContext(input);
       if (safeContext !== undefined) {
         payload.requestContext = safeContext;
       } else {

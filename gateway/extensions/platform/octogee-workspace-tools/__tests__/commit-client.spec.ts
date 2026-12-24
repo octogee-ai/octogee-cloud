@@ -260,7 +260,11 @@ describe("commit-client.commit", () => {
       now: () => fixedNow,
     });
 
-    const result = await client.commit(AGENT_ID, "acme", { message: "control-ui save" });
+    const result = await client.commit(AGENT_ID, "acme", {
+      message: "control-ui save",
+      turnId: "local-run-id",
+      senderIsOwner: true,
+    });
 
     expect(result.pushed).toBe(true);
     expect(calls).toHaveLength(1);
@@ -428,6 +432,49 @@ describe("commit-client.commit", () => {
       expect(calls[0]!.url).toBe(`${CONTROL}${TURN_CAPABILITY_TOKEN_PATH}`);
     },
   );
+
+  it("rejects undefined senderIsOwner when turn metadata is absent without falling back to legacy HMAC", async () => {
+    const { impl, calls } = fakeFetch({
+      ok: true,
+      status: 200,
+      payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 },
+    });
+    const client = createCommitClient({
+      controlUrl: CONTROL,
+      fetchImpl: impl,
+      gatewayToken: "gw-loopback-token",
+      agentProofSecretProvider: async () => "legacy-agent-proof-secret",
+    });
+
+    await expect(client.commit(AGENT_ID, "acme", { message: "unverified caller" })).rejects.toMatchObject({
+      code: "control-error",
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("fails closed when agentId is empty even if channelId and turnId are both present", async () => {
+    const { impl, calls } = fakeFetch({
+      ok: true,
+      status: 200,
+      payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 },
+    });
+    const client = createCommitClient({
+      controlUrl: CONTROL,
+      fetchImpl: impl,
+      gatewayToken: "gw-loopback-token",
+      agentProofSecretProvider: async () => "legacy-agent-proof-secret",
+    });
+
+    await expect(
+      client.commit("", "acme", {
+        message: "missing agent",
+        channelId: "cccccccccccccccccccccccccc",
+        turnId: "turn-1",
+        senderIsOwner: true,
+      }),
+    ).rejects.toMatchObject({ code: "control-error" });
+    expect(calls).toHaveLength(0);
+  });
 });
 
 describe("commit-client — multi-agent project lane", () => {

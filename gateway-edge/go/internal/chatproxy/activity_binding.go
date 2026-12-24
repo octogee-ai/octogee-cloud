@@ -244,7 +244,12 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 	}
 	origin := field(w.ref, "origin")
 	if origin == "subagent" {
-		// Subagents must reuse an existing live parent turn entry and never mint a new turn.
+		// Subagents link to their validated parentRunId (supporting multi-level nesting)
+		// and never mint a new turn entry.
+		if parentRunID := field(w.ref, "parentRunId"); parentRunID != "" {
+			reg.RegisterSubagentRun(agentID, turnID, runID, parentRunID)
+			reg.TouchTurnForRun(agentID, turnID, parentRunID)
+		}
 		return
 	}
 	senderMM := strings.TrimSpace(w.senderMM)
@@ -336,10 +341,12 @@ func (w *activityWriter) touchAttestedTurn(reg *turncap.Registry) {
 	}
 	runID := field(w.ref, "runId")
 	if field(w.ref, "origin") == "subagent" {
-		runID = field(w.ref, "parentRunId")
-		if runID == "" {
+		parentRunID := field(w.ref, "parentRunId")
+		if parentRunID == "" {
 			return
 		}
+		reg.RegisterSubagentRun(agentID, turnID, runID, parentRunID)
+		runID = parentRunID
 	}
 	reg.TouchTurnForRun(agentID, turnID, runID)
 }

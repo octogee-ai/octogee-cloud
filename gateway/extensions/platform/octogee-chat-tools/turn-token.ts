@@ -9,6 +9,7 @@ export interface TurnTokenLookup {
   agentId?: string;
   channelId?: string;
   turnId?: string;
+  runId?: string;
 }
 
 export interface TurnTokenClientOptions {
@@ -32,12 +33,15 @@ function parseTokenPayload(payload: unknown): string | null {
   return token || null;
 }
 
-function resolveLookupParams(lookup: TurnTokenLookup): { agentId: string; channelId: string; turnId: string } | null {
+function resolveLookupParams(
+  lookup: TurnTokenLookup,
+): { agentId: string; channelId: string; turnId: string; runId?: string } | null {
   const agentId = nonEmptyTrimmed(lookup.agentId);
   const channelId = nonEmptyTrimmed(lookup.channelId);
   const turnId = nonEmptyTrimmed(lookup.turnId);
   if (!agentId || !channelId || !turnId) return null;
-  return { agentId, channelId, turnId };
+  const runId = nonEmptyTrimmed(lookup.runId);
+  return { agentId, channelId, turnId, ...(runId ? { runId } : {}) };
 }
 
 export function defaultEdgeUrl(env: NodeJS.ProcessEnv = process.env): string {
@@ -71,10 +75,15 @@ export async function fetchTurnCapabilityToken(
     body: JSON.stringify(params),
   });
   if (resp.status === 404 || resp.status === 503) return null;
+  const payload = await resp.json().catch(() => undefined);
   if (!resp.ok) {
+    const errorCode = nonEmptyTrimmed((payload as Record<string, unknown> | null | undefined)?.error);
+    if (resp.status === 403 && errorCode === "turn_not_found") {
+      return null;
+    }
     throw new Error(`turn capability token denied (${resp.status})`);
   }
-  const token = parseTokenPayload(await resp.json().catch(() => undefined));
+  const token = parseTokenPayload(payload);
   if (!token) {
     throw new Error("turn capability token response was empty");
   }

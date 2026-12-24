@@ -384,7 +384,7 @@ describe("plugin contract", () => {
       const { api, registered } = buildFakeApi();
       api.pluginConfig = { ...config, brokerUrl: "http://broker", tokenPath, customersRoot: root };
       plugin.register(api);
-      const ctx = { agentId: "octogee-alice-proj-garden-coach" };
+      const ctx = { agentId: "octogee-alice-proj-garden-coach", senderIsOwner: true };
       const tool = registered.find(entry => entry.name === "octogee_chat_set_identity")!.factory(ctx);
       expect((await tool.execute("call", { name: "Kai", emoji: "🌊", avatar: "avatar.svg" })).result).toMatchObject({ updated: ["name", "emoji", "avatar"], workspace_slug: "alice" });
       expect(fetchSpy).toHaveBeenCalledTimes(1);
@@ -547,6 +547,43 @@ describe("plugin contract", () => {
       expect(ownerBrokerCalls).toHaveLength(1);
       const ownerBody = JSON.parse(String(ownerBrokerCalls[0]![1]?.body));
       expect(ownerBody).not.toHaveProperty("requestContext");
+
+      // 4. Owner context with non-bare nativeChannelId (e.g. prefixed "channel:...") + turnId MUST NOT
+      // call /internal/turn-capability/token with the invalid channelId and still succeeds on broker.
+      fetchSpy.mockClear();
+      const nonBareChannelCtx = {
+        agentId: "octogee-alice-coach",
+        agentAccountId: "alice-coach",
+        nativeChannelId: "channel:bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        turnId: "turn-nonbare-1",
+        senderIsOwner: true,
+      };
+      const nonBareOut = await registered.find((r) => r.name === "octogee_chat_search")!.factory(nonBareChannelCtx).execute("c5", { query: "notes" });
+      expect(nonBareOut.result.code).toBeUndefined();
+      expect(fetchSpy.mock.calls.filter(([u]) => String(u).includes("/internal/turn-capability/token"))).toHaveLength(0);
+      expect(fetchSpy.mock.calls.filter(([u]) => String(u).startsWith("http://broker"))).toHaveLength(1);
+
+      // 5. Edge restart mid-turn (403 {"error":"turn_not_found"}) routes through guarded tokenless fallback.
+      fetchSpy.mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.endsWith("/internal/turn-capability/token")) {
+          return new Response(JSON.stringify({ error: "turn_not_found" }), { status: 403 });
+        }
+        return new Response(JSON.stringify({ results: [], total_returned: 0 }), { status: 200 });
+      });
+      fetchSpy.mockClear();
+      const postRestartCtx = {
+        agentId: "octogee-alice-coach",
+        agentAccountId: "alice-coach",
+        requesterSenderId: "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        turnId: "turn-restarted-1",
+        runId: "run-restarted-1",
+        senderIsOwner: true,
+      };
+      const restartOut = await registered.find((r) => r.name === "octogee_chat_search")!.factory(postRestartCtx).execute("c6", { query: "notes" });
+      expect(restartOut.result.code).toBeUndefined();
+      expect(fetchSpy.mock.calls.filter(([u]) => String(u).startsWith("http://broker"))).toHaveLength(1);
     } finally {
       if (prevGwToken === undefined) delete process.env.OPENCLAW_GATEWAY_TOKEN;
       else process.env.OPENCLAW_GATEWAY_TOKEN = prevGwToken;

@@ -61,15 +61,18 @@ function turnAuthFields(ctx: ToolCtx): {
   turnToken?: string;
   channelId?: string;
   turnId?: string;
+  runId?: string;
   senderIsOwner?: boolean;
 } {
   const turnToken = optionalTrimmed(ctx.turnToken);
   const channelId = optionalTrimmed(ctx.nativeChannelId);
-  const turnId = optionalTrimmed(ctx.turnId) ?? optionalTrimmed(ctx.runId);
+  const runId = optionalTrimmed(ctx.runId);
+  const turnId = channelId ? (optionalTrimmed(ctx.turnId) ?? runId) : undefined;
   return {
     ...(turnToken ? { turnToken } : {}),
     ...(channelId ? { channelId } : {}),
     ...(turnId ? { turnId } : {}),
+    ...(channelId && runId ? { runId } : {}),
     ...(typeof ctx.senderIsOwner === "boolean" ? { senderIsOwner: ctx.senderIsOwner } : {}),
   };
 }
