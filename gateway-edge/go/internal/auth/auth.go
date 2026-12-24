@@ -284,8 +284,11 @@ type BrokeredUserIdentityOptions struct {
 	TokenPath         string
 	CredentialHeaders func() (http.Header, error)
 	Now               func() time.Time
+	AnswerTTL         time.Duration
 	Getenv            func(string) string
 }
+
+const DefaultUserIdentityCacheTTL = 15 * time.Second
 
 func NewBrokeredUserIdentityProvider(opts BrokeredUserIdentityOptions) (*BrokeredUserIdentityProvider, error) {
 	if !IsValidGatewayID(opts.GatewayID) {
@@ -305,6 +308,17 @@ func NewBrokeredUserIdentityProvider(opts BrokeredUserIdentityOptions) (*Brokere
 			return SidecarBrokerHeaders("", getenv)
 		}
 	}
+	ttl := opts.AnswerTTL
+	if ttl <= 0 {
+		if raw := strings.TrimSpace(getenv("USER_IDENTITY_CACHE_TTL_MS")); raw != "" {
+			if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+				ttl = time.Duration(ms) * time.Millisecond
+			}
+		}
+	}
+	if ttl <= 0 {
+		ttl = DefaultUserIdentityCacheTTL
+	}
 	return &BrokeredUserIdentityProvider{
 		brokerURL:         strings.TrimRight(opts.BrokerURL, "/"),
 		gatewayID:         opts.GatewayID,
@@ -315,7 +329,7 @@ func NewBrokeredUserIdentityProvider(opts BrokeredUserIdentityOptions) (*Brokere
 		getenv:            getenv,
 		byBearer:          make(map[string]cachedUserAnswer),
 		byUID:             make(map[string]cachedUserAnswer),
-		answerTTL:         60 * time.Second,
+		answerTTL:         ttl,
 		maxEntries:        5000,
 	}, nil
 }
@@ -361,6 +375,11 @@ func (p *BrokeredUserIdentityProvider) ask(ctx context.Context, token string) (V
 	if body.UID == "" {
 		return VerifiedUser{}, errors.New("user identity broker answered without a uid")
 	}
+	if lifecycle, ok := body.User["accountLifecycle"].(map[string]any); ok {
+		if status, _ := lifecycle["status"].(string); status != "" && status != "active" {
+			return VerifiedUser{}, fmt.Errorf("%w: account lifecycle is %s", ErrUserCredentialRejected, status)
+		}
+	}
 	return VerifiedUser{
 		UID:      body.UID,
 		AuthTime: body.AuthTime,
@@ -386,12 +405,21 @@ func (p *BrokeredUserIdentityProvider) VerifyBearer(ctx context.Context, token s
 	now := p.now()
 	p.mu.Lock()
 	cached, ok := p.byBearer[key]
+	if ok && !cached.expiresAt.After(now) {
+		delete(p.byBearer, key)
+		ok = false
+	}
 	p.mu.Unlock()
-	if ok && cached.expiresAt.After(now) {
+	if ok {
 		return cached.verified, nil
 	}
 	verified, err := p.ask(ctx, token)
 	if err != nil {
+		if errors.Is(err, ErrUserCredentialRejected) {
+			p.mu.Lock()
+			delete(p.byBearer, key)
+			p.mu.Unlock()
+		}
 		return VerifiedUser{}, err
 	}
 	entry := cachedUserAnswer{verified: verified, expiresAt: p.now().Add(p.answerTTL)}
@@ -403,13 +431,29 @@ func (p *BrokeredUserIdentityProvider) VerifyBearer(ctx context.Context, token s
 }
 
 func (p *BrokeredUserIdentityProvider) LoadUser(_ context.Context, uid string) (map[string]any, error) {
+	now := p.now()
 	p.mu.Lock()
 	entry, ok := p.byUID[uid]
+	if ok && !entry.expiresAt.After(now) {
+		delete(p.byUID, uid)
+		ok = false
+	}
 	p.mu.Unlock()
 	if !ok {
 		return nil, errors.New("user identity broker has not verified this user")
 	}
 	return entry.verified.User, nil
+}
+
+func (p *BrokeredUserIdentityProvider) InvalidateUser(uid string) {
+	p.mu.Lock()
+	delete(p.byUID, uid)
+	for k, v := range p.byBearer {
+		if v.verified.UID == uid {
+			delete(p.byBearer, k)
+		}
+	}
+	p.mu.Unlock()
 }
 
 func WriteJSONError(w http.ResponseWriter, status int, msg string) {

@@ -18,8 +18,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/metrics"
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/pgstore"
 )
@@ -213,6 +215,8 @@ type BrokerHandler struct {
 	ipRequestBucket         *BoundedTokenBucket
 	gatewayRequestBucket    *BoundedTokenBucket
 	invalidAuthBucket       *BoundedTokenBucket
+	metrics                 *metrics.BrokerMetrics
+	draining                atomic.Bool
 }
 
 func configuredStr(values ...string) string {
@@ -312,7 +316,12 @@ func NewBrokerHandler(deps AppDeps) (*BrokerHandler, error) {
 		ipRequestBucket:         NewBoundedTokenBucket(capVal, refillVal, maxBuckets),
 		gatewayRequestBucket:    NewBoundedTokenBucket(capVal, refillVal, maxBuckets),
 		invalidAuthBucket:       NewBoundedTokenBucket(invCap, invRefill, maxBuckets),
+		metrics:                 metrics.NewBrokerMetrics(),
 	}, nil
+}
+
+func (h *BrokerHandler) BeginDrain() {
+	h.draining.Store(true)
 }
 
 func (h *BrokerHandler) writeJSON(w http.ResponseWriter, status int, v any) {
@@ -326,8 +335,13 @@ func (h *BrokerHandler) writeJSONError(w http.ResponseWriter, status int, msg st
 }
 
 func (h *BrokerHandler) reportError(err error) {
-	if err != nil && h.deps.OnMeteringError != nil {
-		h.deps.OnMeteringError(err)
+	if err != nil {
+		if h.metrics != nil {
+			h.metrics.MeteringErrorsTotal.Inc(nil)
+		}
+		if h.deps.OnMeteringError != nil {
+			h.deps.OnMeteringError(err)
+		}
 	}
 }
 
@@ -395,25 +409,90 @@ func (h *BrokerHandler) providerConfigured(p model.ModelBrokerProvider) bool {
 	return strings.TrimSpace(h.deps.ProviderKeys[p]) != ""
 }
 
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusCaptureWriter) WriteHeader(code int) {
+	s.status = code
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusCaptureWriter) Flush() {
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (s *statusCaptureWriter) Unwrap() http.ResponseWriter {
+	return s.ResponseWriter
+}
+
+func statusClassLabel(status int) string {
+	switch {
+	case status >= 200 && status < 300:
+		return "2xx"
+	case status >= 300 && status < 400:
+		return "3xx"
+	case status >= 400 && status < 500:
+		return "4xx"
+	case status >= 500:
+		return "5xx"
+	default:
+		return "other"
+	}
+}
+
+func boundedMethodLabel(method string) string {
+	if slices.Contains(knownMethods, method) {
+		return method
+	}
+	return "OTHER"
+}
+
 func (h *BrokerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	pathname := r.URL.Path
+	if pathname == "/metrics" && r.Method == http.MethodGet {
+		metrics.Handler(h.metrics.Registry).ServeHTTP(w, r)
+		return
+	}
 	if (pathname == "/healthz" || pathname == "/health") && r.Method == http.MethodGet {
 		h.handleHealthz(w)
 		return
 	}
-	if pathname == "/v1/catalog" && r.Method == http.MethodGet {
-		h.handleCatalog(w, r)
+	started := time.Now()
+	route := "other"
+	switch {
+	case pathname == "/v1/catalog" && r.Method == http.MethodGet:
+		route = "catalog"
+	case h.deps.ControlHandler != nil && h.deps.ControlPathMatcher != nil && h.deps.ControlPathMatcher(pathname):
+		route = "control"
+	case pathname == "/v1" || strings.HasPrefix(pathname, "/v1/"):
+		route = "v1"
+	}
+	h.metrics.InflightRequests.Inc(map[string]string{"route": route})
+	rec := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+	defer func() {
+		h.metrics.InflightRequests.Dec(map[string]string{"route": route})
+		sc := statusClassLabel(rec.status)
+		h.metrics.RequestsTotal.Inc(map[string]string{"route": route, "method": boundedMethodLabel(r.Method), "status_class": sc})
+		h.metrics.RequestDurationSeconds.Observe(map[string]string{"route": route, "status_class": sc}, time.Since(started).Seconds())
+	}()
+
+	if route == "catalog" {
+		h.handleCatalog(rec, r)
 		return
 	}
-	if h.deps.ControlHandler != nil && h.deps.ControlPathMatcher != nil && h.deps.ControlPathMatcher(pathname) {
-		h.deps.ControlHandler.ServeHTTP(w, r)
+	if route == "control" {
+		h.deps.ControlHandler.ServeHTTP(rec, r)
 		return
 	}
-	if pathname == "/v1" || strings.HasPrefix(pathname, "/v1/") {
-		h.handleV1Proxy(w, r)
+	if route == "v1" {
+		h.handleV1Proxy(rec, r)
 		return
 	}
-	h.refuseEndpoint(w, r, nil)
+	h.refuseEndpoint(rec, r, nil)
 }
 
 func (h *BrokerHandler) refuseEndpoint(w http.ResponseWriter, r *http.Request, record *model.ModelBrokerTokenRecord) {
@@ -447,6 +526,14 @@ func endpointPathShape(pathname string) string {
 }
 
 func (h *BrokerHandler) handleHealthz(w http.ResponseWriter) {
+	if h.draining.Load() {
+		h.writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"ok":      false,
+			"status":  "draining",
+			"service": "llm-broker",
+		})
+		return
+	}
 	h.writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",
 		"service": "llm-broker",
@@ -1068,6 +1155,9 @@ func (h *BrokerHandler) sendGateDenied(w http.ResponseWriter, record model.Model
 	} else if gate.Status == 429 {
 		decision = "rate_limited"
 	}
+	if h.metrics != nil {
+		h.metrics.BudgetRejectionsTotal.Inc(map[string]string{"reason": decision})
+	}
 	var bi any
 	if gate.BudgetInterruption != nil {
 		bi = string(*gate.BudgetInterruption)
@@ -1614,9 +1704,11 @@ func (h *BrokerHandler) logAndForwardAllowed(
 		}
 		var timeoutErr *upstreamHeaderTimeoutError
 		if errors.As(err, &timeoutErr) {
+			h.metrics.UpstreamErrorsTotal.Inc(map[string]string{"provider": string(record.Provider), "reason": "timeout"})
 			h.writeJSONError(w, http.StatusGatewayTimeout, timeoutErr.Error())
 			return
 		}
+		h.metrics.UpstreamErrorsTotal.Inc(map[string]string{"provider": string(record.Provider), "reason": "transport"})
 		h.writeJSON(w, http.StatusBadGateway, map[string]any{
 			"error":   "llm broker upstream failure",
 			"message": err.Error(),

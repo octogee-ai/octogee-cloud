@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -120,6 +121,97 @@ func TestBrokeredUserIdentityProviderAndMiddleware(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || calls != 2 {
 		t.Fatalf("expected cached hit without extra broker call, calls=%d", calls)
+	}
+}
+
+func TestBrokeredUserIdentityRevocationAndCacheBound(t *testing.T) {
+	dir := t.TempDir()
+	sidecarTokPath := filepath.Join(dir, "sidecar")
+	saTokPath := filepath.Join(dir, "sa")
+	if err := os.WriteFile(sidecarTokPath, []byte("sidecar-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(saTokPath, []byte("sa-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Unix(1_700_000_000, 0)
+	revoked := false
+	inactive := false
+	calls := 0
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			rec := httptest.NewRecorder()
+			if revoked {
+				rec.WriteHeader(http.StatusUnauthorized)
+				return rec.Result(), nil
+			}
+			userDoc := map[string]any{"username": "alice"}
+			if inactive {
+				userDoc["accountLifecycle"] = map[string]any{"status": "suspended"}
+			}
+			rec.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(rec).Encode(map[string]any{
+				"uid":      "user-rev",
+				"authTime": 1700000000,
+				"user":     userDoc,
+			})
+			return rec.Result(), nil
+		}),
+	}
+
+	provider, err := NewBrokeredUserIdentityProvider(BrokeredUserIdentityOptions{
+		BrokerURL: "http://localhost:3001",
+		GatewayID: "gw-1",
+		Client:    client,
+		TokenPath: saTokPath,
+		Now:       func() time.Time { return now },
+		CredentialHeaders: func() (http.Header, error) {
+			return SidecarBrokerHeaders(sidecarTokPath, nil)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First verification succeeds and caches user.
+	if _, err := provider.VerifyBearer(t.Context(), "tok-1"); err != nil {
+		t.Fatalf("initial verify failed: %v", err)
+	}
+	if _, err := provider.LoadUser(t.Context(), "user-rev"); err != nil {
+		t.Fatalf("initial LoadUser failed: %v", err)
+	}
+
+	// Default TTL is bounded to 15s: after 16s, revocation from platform-api takes effect and LoadUser expires.
+	now = now.Add(16 * time.Second)
+	if _, err := provider.LoadUser(t.Context(), "user-rev"); err == nil {
+		t.Fatal("expected expired LoadUser cache entry to fail")
+	}
+	revoked = true
+	if _, err := provider.VerifyBearer(t.Context(), "tok-1"); !errors.Is(err, ErrUserCredentialRejected) {
+		t.Fatalf("expected ErrUserCredentialRejected after TTL + revocation, got %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected 2 broker calls across TTL boundary, got %d", calls)
+	}
+
+	// Inactive accountLifecycle in user doc is rejected immediately even if broker returned 200.
+	revoked = false
+	inactive = true
+	if _, err := provider.VerifyBearer(t.Context(), "tok-2"); !errors.Is(err, ErrUserCredentialRejected) {
+		t.Fatalf("expected ErrUserCredentialRejected for suspended accountLifecycle, got %v", err)
+	}
+
+	// Active verification followed by explicit InvalidateUser forces immediate re-check.
+	inactive = false
+	if _, err := provider.VerifyBearer(t.Context(), "tok-3"); err != nil {
+		t.Fatalf("active verify failed: %v", err)
+	}
+	provider.InvalidateUser("user-rev")
+	revoked = true
+	if _, err := provider.VerifyBearer(t.Context(), "tok-3"); !errors.Is(err, ErrUserCredentialRejected) {
+		t.Fatalf("expected immediate rejection after InvalidateUser, got %v", err)
 	}
 }
 

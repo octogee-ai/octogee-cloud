@@ -61,23 +61,28 @@ func TestGatewaySummaryProjection(t *testing.T) {
 // Values from admin-fleet-router.spec.ts. Totals round after adding unrounded storage.
 func TestGatewaySummaryPricing(t *testing.T) {
 	for _, tc := range []struct {
-		name, model, machine, zone, status, basis, mode string
-		boot                                            float64
-		retained                                        bool
-		compute, storage, total                         int
+		name, model, machine, zone, status, basis, mode, bootType string
+		boot                                                      float64
+		retained                                                  bool
+		compute, storage, total                                   int
 	}{
-		{"standard", "STANDARD", "e2-standard-2", "", "running", "vm", "on-demand", 80, false, 49, 19, 68},
-		{"running on demand", "SPOT", "e2-standard-2", "us-central1-b", "running", "vm", "on-demand", 80, false, 49, 19, 68},
-		{"spot", "SPOT", "e2-standard-2", "", "running", "vm", "spot", 80, false, 29, 19, 48},
-		{"retained", "STANDARD", "e2-standard-2", "", "running", "vm", "on-demand", 80, true, 49, 31, 80},
-		{"paused", "STANDARD", "e2-standard-2", "", "paused", "vm", "on-demand", 80, false, 0, 19, 19},
-		{"unsupported", "SPOT", "n2-standard-2", "", "running", "size", "spot", 80, false, 29, 0, 29},
-		{"region", "STANDARD", "e2-standard-2", "europe-west1-b", "running", "size", "on-demand", 80, false, 97, 0, 97},
-		{"invalid", "STANDARD", "e2-standard-2", "", "running", "size", "on-demand", math.NaN(), false, 97, 0, 97},
+		{"standard default pd-balanced", "STANDARD", "e2-standard-2", "", "running", "vm", "on-demand", "", 80, false, 49, 13, 62},
+		{"standard explicit pd-ssd", "STANDARD", "e2-standard-2", "", "running", "vm", "on-demand", "pd-ssd", 80, false, 49, 19, 68},
+		{"running on demand", "SPOT", "e2-standard-2", "us-central1-b", "running", "vm", "on-demand", "", 80, false, 49, 13, 62},
+		{"spot", "SPOT", "e2-standard-2", "", "running", "vm", "spot", "", 80, false, 29, 13, 42},
+		{"retained", "STANDARD", "e2-standard-2", "", "running", "vm", "on-demand", "", 80, true, 49, 25, 74},
+		{"paused", "STANDARD", "e2-standard-2", "", "paused", "vm", "on-demand", "", 80, false, 0, 13, 13},
+		{"unsupported", "SPOT", "n2-standard-2", "", "running", "size", "spot", "", 80, false, 29, 0, 29},
+		{"region", "STANDARD", "e2-standard-2", "europe-west1-b", "running", "size", "on-demand", "", 80, false, 97, 0, 97},
+		{"invalid", "STANDARD", "e2-standard-2", "", "running", "size", "on-demand", "", math.NaN(), false, 97, 0, 97},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := platformstate.GatewayRoot{GatewayID: "builder", GatewayClass: "isolated", OwnerUID: new("owner"), SizingTier: new("m"), DesiredStatus: tc.status}
-			rt := platformstate.FleetRegistryRecord{Runtime: new("gce-vm"), VMSpec: map[string]any{"zones": []any{"us-central1-b"}, "machineType": tc.machine, "diskSizeGb": tc.boot, "homeDiskSizeGb": 50, "provisioningModel": tc.model}}
+			spec := map[string]any{"zones": []any{"us-central1-b"}, "machineType": tc.machine, "diskSizeGb": tc.boot, "homeDiskSizeGb": 50, "provisioningModel": tc.model}
+			if tc.bootType != "" {
+				spec["bootDiskType"] = tc.bootType
+			}
+			rt := platformstate.FleetRegistryRecord{Runtime: new("gce-vm"), VMSpec: spec}
 			if tc.zone != "" {
 				rt.VM = map[string]any{"zone": tc.zone, "provisioningModel": "STANDARD"}
 			}

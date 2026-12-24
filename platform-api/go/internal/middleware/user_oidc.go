@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -23,16 +24,94 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
+const (
+	firebaseIssuerPrefix          = "https://securetoken.google.com/"
+	defaultFirebaseRevocationURL  = "https://identitytoolkit.googleapis.com/v1/accounts:lookup"
+	defaultRevocationCacheTTL     = 15 * time.Second
+	defaultRevocationCacheEntries = 10000
+	gceMetadataAccessTokenURL     = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+)
+
 var errUserCredential = errors.New("invalid user identity")
 var ErrIdentityService = errors.New("identity verification unavailable")
+
+type revocationState struct {
+	disabled   bool
+	validSince int64
+	expiresAt  time.Time
+}
 
 type userVerifier struct {
 	issuer, audience, jwks, mm string
 	db                         *platformstate.Store
 	client                     *http.Client
+	now                        func() time.Time
 	mu                         sync.Mutex
 	keys                       []identityKey
 	fetched, expires           time.Time
+
+	revocationURL        string
+	revocationTTL        time.Duration
+	revocationMaxEntries int
+	tokenSource          func(ctx context.Context) (string, error)
+	revMu                sync.Mutex
+	revCache             map[string]revocationState
+	revOrder             []string
+}
+
+func (v *userVerifier) clock() time.Time {
+	if v.now != nil {
+		return v.now()
+	}
+	return time.Now()
+}
+
+type gceMetadataTokenSource struct {
+	client *http.Client
+	mu     sync.Mutex
+	token  string
+	expiry time.Time
+}
+
+func (g *gceMetadataTokenSource) Token(ctx context.Context) (string, error) {
+	now := time.Now()
+	g.mu.Lock()
+	if g.token != "" && now.Add(60*time.Second).Before(g.expiry) {
+		tok := g.token
+		g.mu.Unlock()
+		return tok, nil
+	}
+	g.mu.Unlock()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, gceMetadataAccessTokenURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Metadata-Flavor", "Google")
+	resp, err := g.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", ErrIdentityService
+	}
+	var out struct {
+		AccessToken string `json:"access_token"`
+		ExpiresIn   int64  `json:"expires_in"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil || out.AccessToken == "" {
+		return "", ErrIdentityService
+	}
+	ttl := time.Duration(out.ExpiresIn) * time.Second
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	g.mu.Lock()
+	g.token = out.AccessToken
+	g.expiry = time.Now().Add(ttl)
+	g.mu.Unlock()
+	return out.AccessToken, nil
 }
 
 type identityKey struct {
@@ -166,19 +245,126 @@ func (v *userVerifier) verifyOIDC(ctx context.Context, parts []string) (AuthUser
 	var c struct {
 		Iss, Sub, Email, Name string
 		Exp                   int64
+		Iat                   int64
 		Nbf                   *int64
 		Aud                   any
 		EmailVerified         bool   `json:"email_verified"`
 		AuthTime              *int64 `json:"auth_time"`
 	}
-	now := time.Now().Unix()
-	if !verified || json.Unmarshal(body, &c) != nil || c.Iss != v.issuer || !matchesAudience(c.Aud, v.audience) || c.Exp <= now || c.Nbf != nil && *c.Nbf > now || strings.TrimSpace(c.Sub) == "" || len(c.Sub) > 128 || strings.Contains(c.Sub, "/") {
+	now := v.clock().Unix()
+	if !verified || json.Unmarshal(body, &c) != nil || c.Iss != v.issuer || !matchesAudience(c.Aud, v.audience) || c.Exp <= now || c.Iat > now+300 || c.Nbf != nil && *c.Nbf > now || strings.TrimSpace(c.Sub) == "" || len(c.Sub) > 128 || strings.Contains(c.Sub, "/") {
 		return AuthUser{}, errUserCredential
+	}
+	if v.revocationURL != "" {
+		if err := v.checkRevocation(ctx, strings.Join(parts, "."), c.Sub, c.Iat, c.AuthTime); err != nil {
+			return AuthUser{}, err
+		}
 	}
 	if !c.EmailVerified {
 		c.Email = ""
 	}
 	return AuthUser{UID: c.Sub, Email: strings.ToLower(strings.TrimSpace(c.Email)), Name: c.Name, AuthTime: c.AuthTime}, nil
+}
+
+func (v *userVerifier) checkRevocation(ctx context.Context, rawToken, uid string, iat int64, authTime *int64) error {
+	eval := func(state revocationState) error {
+		if state.disabled {
+			return errUserCredential
+		}
+		if state.validSince > 0 {
+			if (iat > 0 && iat < state.validSince) || (authTime != nil && *authTime < state.validSince) {
+				return errUserCredential
+			}
+		}
+		return nil
+	}
+
+	now := v.clock()
+	ttl := v.revocationTTL
+	if ttl <= 0 {
+		ttl = defaultRevocationCacheTTL
+	}
+	v.revMu.Lock()
+	if v.revCache != nil {
+		if cached, ok := v.revCache[uid]; ok && cached.expiresAt.After(now) {
+			v.revMu.Unlock()
+			return eval(cached)
+		}
+	}
+	v.revMu.Unlock()
+
+	payload, _ := json.Marshal(map[string]string{"idToken": rawToken})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, v.revocationURL, bytes.NewReader(payload))
+	if err != nil {
+		return ErrIdentityService
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if v.tokenSource != nil {
+		tok, tErr := v.tokenSource(ctx)
+		if tErr != nil {
+			return ErrIdentityService
+		}
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	}
+	resp, err := v.client.Do(req)
+	if err != nil {
+		return ErrIdentityService
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound {
+		return errUserCredential
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ErrIdentityService
+	}
+	var out struct {
+		Users []struct {
+			LocalID    string `json:"localId"`
+			Disabled   bool   `json:"disabled"`
+			ValidSince string `json:"validSince"`
+		} `json:"users"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+		return ErrIdentityService
+	}
+	if len(out.Users) == 0 {
+		return errUserCredential
+	}
+	u := out.Users[0]
+	var validSince int64
+	if u.ValidSince != "" {
+		parsed, pErr := strconv.ParseInt(u.ValidSince, 10, 64)
+		if pErr != nil {
+			return ErrIdentityService
+		}
+		validSince = parsed
+	}
+	state := revocationState{
+		disabled:   u.Disabled,
+		validSince: validSince,
+		expiresAt:  v.clock().Add(ttl),
+	}
+	maxEntries := v.revocationMaxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultRevocationCacheEntries
+	}
+	v.revMu.Lock()
+	if v.revCache == nil {
+		v.revCache = make(map[string]revocationState)
+	}
+	if _, exists := v.revCache[uid]; !exists {
+		v.revOrder = append(v.revOrder, uid)
+	}
+	v.revCache[uid] = state
+	for len(v.revCache) > maxEntries && len(v.revOrder) > 0 {
+		oldest := v.revOrder[0]
+		v.revOrder = v.revOrder[1:]
+		delete(v.revCache, oldest)
+	}
+	v.revMu.Unlock()
+	return eval(state)
 }
 
 func (v *userVerifier) verify(ctx context.Context, token string) (AuthUser, error) {
@@ -243,6 +429,23 @@ func UserVerifierFromEnv(db *platformstate.Store) (TokenVerifier, error) {
 		u, err := url.Parse(v.jwks)
 		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || v.issuer == "" || v.audience == "" {
 			return nil, errors.New("incomplete user OIDC configuration")
+		}
+	}
+	if strings.TrimSpace(os.Getenv("USER_OIDC_CHECK_REVOKED")) != "false" {
+		if explicitURL := strings.TrimSpace(os.Getenv("USER_OIDC_REVOCATION_URL")); explicitURL != "" {
+			v.revocationURL = explicitURL
+		} else if strings.HasPrefix(v.issuer, firebaseIssuerPrefix) {
+			if emu := strings.TrimSpace(os.Getenv("FIREBASE_AUTH_EMULATOR_HOST")); emu != "" {
+				v.revocationURL = "http://" + strings.TrimRight(emu, "/") + "/identitytoolkit.googleapis.com/v1/accounts:lookup"
+			} else {
+				v.revocationURL = defaultFirebaseRevocationURL
+				v.tokenSource = (&gceMetadataTokenSource{client: v.client}).Token
+			}
+		}
+	}
+	if rawTTL := strings.TrimSpace(os.Getenv("USER_OIDC_REVOCATION_CACHE_TTL_MS")); rawTTL != "" {
+		if ms, err := strconv.Atoi(rawTTL); err == nil && ms > 0 {
+			v.revocationTTL = time.Duration(ms) * time.Millisecond
 		}
 	}
 	return v.verify, nil

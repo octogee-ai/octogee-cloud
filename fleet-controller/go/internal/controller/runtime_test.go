@@ -60,6 +60,11 @@ func TestIsolatedComputerPolicy(t *testing.T) {
 	if err != nil || spec["imageFamily"] != "pinned" || spec["machineType"] != "e2-standard-4" || number(spec["homeDiskSizeGb"]) != 55 {
 		t.Fatal("shape update did not retain applied boot identity")
 	}
+	policyDefaultBoot := map[string]any{"runtime": "gce-vm", "desktop": "x11", "machineType": "e2-standard-4", "provisioningModel": "SPOT", "bootDisk": map[string]any{"sizeGb": 40}, "homeSizeGiB": 55}
+	defaultSpec, err := vmSpec(raw, nil, policyDefaultBoot)
+	if err != nil || defaultSpec["bootDiskType"] != "pd-balanced" {
+		t.Fatalf("omitted bootDisk.type should default to pd-balanced: spec=%v err=%v", defaultSpec, err)
+	}
 	delete(policy, "bootDisk")
 	if _, err := vmSpec(raw, nil, policy); err == nil {
 		t.Fatal("no boot disk accepted")

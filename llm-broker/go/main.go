@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -253,7 +254,14 @@ func run(ctx context.Context, getenv func(string) string, logger *Logger, onList
 	case serveErr := <-errCh:
 		return serveErr
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		shutdownTimeout := 30 * time.Second
+		if raw := strings.TrimSpace(getenv("LLM_BROKER_SHUTDOWN_TIMEOUT_SECONDS")); raw != "" {
+			if secs, parseErr := strconv.Atoi(raw); parseErr == nil && secs > 0 && secs <= 120 {
+				shutdownTimeout = time.Duration(secs) * time.Second
+			}
+		}
+		handler.BeginDrain()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 		return <-errCh

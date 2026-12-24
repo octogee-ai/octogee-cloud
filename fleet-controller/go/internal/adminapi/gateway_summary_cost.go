@@ -88,7 +88,7 @@ func summaryVMPrice(rt platformstate.FleetRegistryRecord, owner string, users []
 	compute := summaryE2Rate(asString(spec["machineType"]))
 	bootType := spec["bootDiskType"]
 	if bootType == nil {
-		bootType = "pd-ssd"
+		bootType = "pd-balanced"
 	}
 	boot, ok := summaryDiskPrice(bootType, spec["diskSizeGb"])
 	if !ok || compute == 0 {

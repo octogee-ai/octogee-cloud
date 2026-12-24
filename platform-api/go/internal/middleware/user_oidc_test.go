@@ -87,6 +87,135 @@ func TestConfiguredUserIdentity(t *testing.T) {
 	}
 }
 
+func TestFirebaseRevocationCheckCachesAndFailsClosed(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := base64.RawURLEncoding.EncodeToString
+	sign := func(claims map[string]any) []string {
+		t.Helper()
+		header := enc([]byte(`{"alg":"RS256","kid":"k"}`))
+		body, _ := json.Marshal(claims)
+		parts := []string{header, enc(body), ""}
+		digest := sha256.Sum256([]byte(header + "." + parts[1]))
+		sig, sErr := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		parts[2] = enc(sig)
+		return parts
+	}
+
+	now := time.Unix(1_700_000_100, 0)
+	var lookupCalls atomic.Int32
+	var validSince string
+	var disabled bool
+	lookupStatus := http.StatusOK
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			switch r.URL.String() {
+			case "https://jwks.example.test/keys":
+				rec.Header().Set("Cache-Control", "public, max-age=60")
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"keys": []jwk{{Kid: "k", Kty: "RSA", Alg: "RS256", Use: "sig", N: enc(key.N.Bytes()), E: "AQAB"}},
+				})
+				return rec.Result(), nil
+			case "https://identity.example.test/v1/accounts:lookup":
+				if r.Method != http.MethodPost {
+					rec.WriteHeader(http.StatusMethodNotAllowed)
+					return rec.Result(), nil
+				}
+				if r.Header.Get("Authorization") != "Bearer gcp-access-tok" {
+					t.Errorf("missing GCP bearer token on accounts:lookup: %q", r.Header.Get("Authorization"))
+				}
+				lookupCalls.Add(1)
+				if lookupStatus != http.StatusOK {
+					rec.WriteHeader(lookupStatus)
+					return rec.Result(), nil
+				}
+				rec.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"users": []map[string]any{
+						{"localId": "uid-123", "validSince": validSince, "disabled": disabled},
+					},
+				})
+				return rec.Result(), nil
+			default:
+				rec.WriteHeader(http.StatusNotFound)
+				return rec.Result(), nil
+			}
+		}),
+	}
+
+	v := &userVerifier{
+		issuer:        "https://securetoken.google.com/example-firebase-project",
+		audience:      "example-firebase-project",
+		jwks:          "https://jwks.example.test/keys",
+		client:        client,
+		now:           func() time.Time { return now },
+		revocationURL: "https://identity.example.test/v1/accounts:lookup",
+		revocationTTL: 15 * time.Second,
+		tokenSource:   func(context.Context) (string, error) { return "gcp-access-tok", nil },
+	}
+
+	makeToken := func(iat, authTime int64) []string {
+		return sign(map[string]any{
+			"iss":       v.issuer,
+			"aud":       v.audience,
+			"sub":       "uid-123",
+			"iat":       iat,
+			"auth_time": authTime,
+			"exp":       now.Unix() + 900,
+		})
+	}
+
+	// 1. Valid user: first call queries accounts:lookup, second within TTL hits cache.
+	validSince = "1700000050"
+	freshParts := makeToken(now.Unix()-10, now.Unix()-10)
+	if u, err := v.verifyOIDC(t.Context(), freshParts); err != nil || u.UID != "uid-123" {
+		t.Fatalf("expected valid token to pass, got user=%+v err=%v", u, err)
+	}
+	if _, err := v.verifyOIDC(t.Context(), freshParts); err != nil || lookupCalls.Load() != 1 {
+		t.Fatalf("expected cached revocation hit (calls=%d), err=%v", lookupCalls.Load(), err)
+	}
+
+	// 2. Older token minted before validSince is rejected immediately (even using cached validSince).
+	oldParts := makeToken(1_700_000_040, 1_700_000_040)
+	if _, err := v.verifyOIDC(t.Context(), oldParts); err == nil || err == ErrIdentityService {
+		t.Fatalf("expected revoked token to be rejected as credential error, got %v", err)
+	}
+
+	// 3. Advance past TTL and revoke all sessions (password reset / revokeRefreshTokens).
+	now = now.Add(20 * time.Second)
+	validSince = "1700000110"
+	if _, err := v.verifyOIDC(t.Context(), freshParts); err == nil || err == ErrIdentityService {
+		t.Fatalf("expected post-revocation token to fail with credential error, got %v", err)
+	}
+	if lookupCalls.Load() != 2 {
+		t.Fatalf("expected revocation re-check after TTL, calls=%d", lookupCalls.Load())
+	}
+
+	// 4. Disabled user is rejected even for a brand-new token.
+	now = now.Add(20 * time.Second)
+	validSince = ""
+	disabled = true
+	newerParts := makeToken(now.Unix()-1, now.Unix()-1)
+	if _, err := v.verifyOIDC(t.Context(), newerParts); err == nil || err == ErrIdentityService {
+		t.Fatalf("expected disabled user to fail with credential error, got %v", err)
+	}
+
+	// 5. Transient Identity Toolkit 503 fails closed with ErrIdentityService (HTTP 503).
+	now = now.Add(20 * time.Second)
+	disabled = false
+	lookupStatus = http.StatusServiceUnavailable
+	if _, err := v.verifyOIDC(t.Context(), newerParts); err != ErrIdentityService {
+		t.Fatalf("expected fail-closed ErrIdentityService on Identity Toolkit 503, got %v", err)
+	}
+}
+
 func TestSubscriptionRoutesRequireBoundGateway(t *testing.T) {
 	h := NewTenantEnforcementMiddleware(TenantEnforcementOptions{ProductRoutes: ProductTenantRoutes{TenantBoundAPIRoutes: SubscriptionRoutes()}, ReadFlowGateway: func(context.Context, string) (string, error) { return "gw", nil }}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
 	for _, path := range SubscriptionRoutes() {

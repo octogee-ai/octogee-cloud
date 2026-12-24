@@ -43,6 +43,14 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: glm-controller
+      terminationGracePeriodSeconds: 30
       serviceAccountName: glm-controller
       automountServiceAccountToken: true
       securityContext:

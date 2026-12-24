@@ -193,6 +193,42 @@ spec:
           annotations:
             summary: "The fleet controller has not completed a fleet sweep for over 5 minutes"
             description: "The controller normally sweeps the fleet every 30 seconds. Check leader election, database connectivity, Kubernetes observations and fleet routing in controller logs and /metrics."
+    - name: octogee.llm_broker
+      rules:
+        - alert: LlmBrokerDown
+          expr: |
+            (
+              sum by (namespace) (up{job="llm-broker",namespace=~"__ENVIRONMENT_NAMESPACES__"} == 1)
+              or on(namespace)
+              (0 * kube_namespace_created{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__"})
+            ) < 1
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "LLM broker is unreachable in {{ $labels.namespace }}"
+            description: "No healthy llm-broker scrape targets for 2m. Model requests from gateways will fail until at least one llm-broker pod is ready."
+        - alert: LlmBrokerHighErrorRate
+          expr: |
+            (
+              sum by (namespace) (rate(llm_broker_requests_total{namespace=~"__ENVIRONMENT_NAMESPACES__",route="v1",status_class="5xx"}[5m]))
+              /
+              clamp_min(sum by (namespace) (rate(llm_broker_requests_total{namespace=~"__ENVIRONMENT_NAMESPACES__",route="v1"}[5m])), 0.1)
+            ) > 0.10
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "LLM broker 5xx error rate exceeded 10% in {{ $labels.namespace }}"
+            description: "More than 10% of /v1 proxy requests to llm-broker returned 5xx over 5m. Inspect llm-broker logs and upstream provider health."
+        - alert: LlmBrokerMeteringErrors
+          expr: sum by (namespace) (increase(llm_broker_metering_errors_total{namespace=~"__ENVIRONMENT_NAMESPACES__"}[10m])) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "LLM broker usage metering errors detected in {{ $labels.namespace }}"
+            description: "llm-broker failed to record token usage against platform state. Check PostgreSQL connectivity and llm-broker metering logs."
     - name: octogee.provisioning
       rules:
         - alert: ProvisioningWorkParked

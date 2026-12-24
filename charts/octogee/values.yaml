@@ -337,6 +337,12 @@ llmBroker:
     tag: ""
     digest: ""
   replicas: 2
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
   port: 3010
   serviceAccountName: llm-broker
   # Optional ConfigMap with a single per-instance public database CA in ca.crt.
@@ -511,6 +517,12 @@ mattermostCallbackRouter:
 
 vmBridge:
   replicas: 2
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
 
 npmCacheProxy:
   enabled: true

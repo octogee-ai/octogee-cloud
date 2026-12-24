@@ -1,0 +1,51 @@
+{{- if .Values.llmBroker.enabled }}
+{{- $llmHpa := .Values.llmBroker.autoscaling | default dict }}
+{{- $llmMinReplicas := int (.Values.llmBroker.replicas | default 2) }}
+{{- if $llmHpa.enabled }}
+{{- $llmMinReplicas = int ($llmHpa.minReplicas | default 2) }}
+{{- end }}
+{{- if gt $llmMinReplicas 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: llm-broker
+  labels:
+    app: llm-broker
+    {{- include "octogee.labels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      app: llm-broker
+{{- end }}
+{{- end }}
+{{- $computer := (.Values.global).computer | default dict }}
+{{- if $computer.enabled }}
+{{- $vmBridge := .Values.vmBridge | default dict }}
+{{- $vmBridgeHpa := $vmBridge.autoscaling | default dict }}
+{{- $vmReplicas := 2 }}
+{{- if and (hasKey $vmBridge "replicas") (ne $vmBridge.replicas nil) (ne ($vmBridge.replicas | toString) "") }}
+{{- $vmReplicas = int $vmBridge.replicas }}
+{{- end }}
+{{- if $vmBridgeHpa.enabled }}
+{{- $vmReplicas = int ($vmBridgeHpa.minReplicas | default 2) }}
+{{- end }}
+{{- if gt $vmReplicas 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: octogee-vm-bridge
+  labels:
+    app: octogee-vm-bridge
+    {{- include "octogee.labels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      app: octogee-vm-bridge
+{{- end }}
+{{- end }}
