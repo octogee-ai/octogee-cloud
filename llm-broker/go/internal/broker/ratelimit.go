@@ -93,25 +93,32 @@ func (b *BoundedTokenBucket) Take(key string, nowMs int64) (allowed bool, retryA
 	return true, 0
 }
 
+const defaultFixedWindowMaxBuckets = 65536
+
 type fixedWindowEntry struct {
+	key           string
 	windowStartMs int64
 	count         int
 }
 
 type FixedWindowRateLimiter struct {
-	mu       sync.Mutex
-	windowMs int64
-	limit    int
-	now      func() int64
-	windows  map[string]fixedWindowEntry
+	mu         sync.Mutex
+	windowMs   int64
+	limit      int
+	maxBuckets int
+	now        func() int64
+	order      *list.List
+	windows    map[string]*list.Element
 }
 
 func NewFixedWindowRateLimiter(windowMs int64, limit int, now func() int64) *FixedWindowRateLimiter {
 	return &FixedWindowRateLimiter{
-		windowMs: windowMs,
-		limit:    limit,
-		now:      now,
-		windows:  make(map[string]fixedWindowEntry),
+		windowMs:   windowMs,
+		limit:      limit,
+		maxBuckets: defaultFixedWindowMaxBuckets,
+		now:        now,
+		order:      list.New(),
+		windows:    make(map[string]*list.Element),
 	}
 }
 
@@ -120,24 +127,39 @@ func (l *FixedWindowRateLimiter) CheckAndIncrement(key string) (allowed bool, re
 	winStart := (nowMs / l.windowMs) * l.windowMs
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.windows) > 10000 {
-		for k, v := range l.windows {
-			if v.windowStartMs < winStart {
-				delete(l.windows, k)
-			}
+	if elem, ok := l.windows[key]; ok {
+		entry := elem.Value.(*fixedWindowEntry)
+		if entry.windowStartMs < winStart {
+			entry.windowStartMs = winStart
+			entry.count = 0
 		}
+		if entry.count >= l.limit {
+			l.order.MoveToBack(elem)
+			retry := int(math.Max(1, math.Ceil(float64(winStart+l.windowMs-nowMs)/1000.0)))
+			return false, 0, retry
+		}
+		entry.count++
+		l.order.MoveToBack(elem)
+		return true, l.limit - entry.count, 0
 	}
-	entry, ok := l.windows[key]
-	if !ok || entry.windowStartMs < winStart {
-		entry = fixedWindowEntry{windowStartMs: winStart, count: 0}
-	}
-	if entry.count >= l.limit {
+	if l.limit <= 0 {
 		retry := int(math.Max(1, math.Ceil(float64(winStart+l.windowMs-nowMs)/1000.0)))
 		return false, 0, retry
 	}
-	entry.count++
-	l.windows[key] = entry
-	return true, l.limit - entry.count, 0
+	if len(l.windows) >= l.maxBuckets {
+		if front := l.order.Front(); front != nil {
+			oldest := front.Value.(*fixedWindowEntry)
+			l.order.Remove(front)
+			delete(l.windows, oldest.key)
+		}
+	}
+	entry := &fixedWindowEntry{
+		key:           key,
+		windowStartMs: winStart,
+		count:         1,
+	}
+	l.windows[key] = l.order.PushBack(entry)
+	return true, l.limit - 1, 0
 }
 
 func (l *FixedWindowRateLimiter) IsLimited(key string) (limited bool, retryAfterSeconds int) {
@@ -145,8 +167,12 @@ func (l *FixedWindowRateLimiter) IsLimited(key string) (limited bool, retryAfter
 	winStart := (nowMs / l.windowMs) * l.windowMs
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	entry, ok := l.windows[key]
-	if !ok || entry.windowStartMs < winStart {
+	elem, ok := l.windows[key]
+	if !ok {
+		return false, 0
+	}
+	entry := elem.Value.(*fixedWindowEntry)
+	if entry.windowStartMs < winStart {
 		return false, 0
 	}
 	if entry.count >= l.limit {

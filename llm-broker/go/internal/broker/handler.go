@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -411,12 +412,30 @@ func (h *BrokerHandler) providerConfigured(p model.ModelBrokerProvider) bool {
 
 type statusCaptureWriter struct {
 	http.ResponseWriter
-	status int
+	status      int
+	wroteHeader bool
 }
 
 func (s *statusCaptureWriter) WriteHeader(code int) {
-	s.status = code
+	if s.Header().Get("Content-Type") == "" && code >= 200 && code != 204 && code != 304 {
+		s.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
+	if !s.wroteHeader {
+		s.status = code
+		s.wroteHeader = true
+	}
 	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusCaptureWriter) Write(p []byte) (int, error) {
+	if s.Header().Get("Content-Type") == "" {
+		s.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
+	if !s.wroteHeader {
+		s.status = http.StatusOK
+		s.wroteHeader = true
+	}
+	return s.ResponseWriter.Write(p)
 }
 
 func (s *statusCaptureWriter) Flush() {
@@ -445,13 +464,45 @@ func statusClassLabel(status int) string {
 }
 
 func boundedMethodLabel(method string) string {
-	if slices.Contains(knownMethods, method) {
-		return method
+	switch strings.ToUpper(method) {
+	case http.MethodGet:
+		return http.MethodGet
+	case http.MethodHead:
+		return http.MethodHead
+	case http.MethodPost:
+		return http.MethodPost
+	case http.MethodPut:
+		return http.MethodPut
+	case http.MethodPatch:
+		return http.MethodPatch
+	case http.MethodDelete:
+		return http.MethodDelete
+	case http.MethodOptions:
+		return http.MethodOptions
+	default:
+		return "OTHER"
 	}
-	return "OTHER"
+}
+
+func canonicalProviderLabel(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "anthropic":
+		return "anthropic"
+	case "openrouter":
+		return "openrouter"
+	case "openai":
+		return "openai"
+	case "vertex":
+		return "vertex"
+	case "meta":
+		return "meta"
+	default:
+		return "other"
+	}
 }
 
 func (h *BrokerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	pathname := r.URL.Path
 	if pathname == "/metrics" && r.Method == http.MethodGet {
 		metrics.Handler(h.metrics.Registry).ServeHTTP(w, r)
@@ -847,6 +898,12 @@ func (h *BrokerHandler) handleV1Proxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	meta := readRequestMetadata(rawBody)
+	if r.Method == http.MethodPost && pathname == chatCompletionsPath {
+		if errMsg, ok := validateChatCompletionsCompletionsCount(rawBody); !ok {
+			h.writeJSONError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+	}
 	if record.Provider == model.ProviderMeta {
 		if meta.Model != "muse-ember-1.0" {
 			h.writeJSONError(w, http.StatusBadRequest, "unsupported Meta model")
@@ -897,7 +954,7 @@ func (h *BrokerHandler) handleV1Proxy(w http.ResponseWriter, r *http.Request) {
 
 	ownerKey := model.WindowOwnerKey(record.GatewayID, record.OwnerUID)
 	projectedChargeUsd := 0.0
-	if r.Method == http.MethodPost {
+	if r.Method == http.MethodPost && pathname != "/v1/messages/count_tokens" {
 		projectedChargeUsd = EstimateRequestReservationUsd(EstimateRequestReservationInput{
 			Provider:        record.Provider,
 			Model:           meta.Model,
@@ -907,21 +964,33 @@ func (h *BrokerHandler) handleV1Proxy(w http.ResponseWriter, r *http.Request) {
 			Purpose:         record.Purpose,
 		})
 	}
+	balanceMultiplier := 1.0
+	if record.Purpose != model.PurposeEmbeddings && providerKey.Source != KeySourceOwnerModelCredential {
+		if mult, merr := grantPriceMultiplier(grant); merr == nil && mult > 1 {
+			balanceMultiplier = mult
+		}
+	}
 
 	var admissionGate GateDecision
 	var reservation *InFlightSpendReservation
+	var injectedMaxOutputTokens *int64
 	defer func() {
 		reservation.Release()
 	}()
 
 	_ = h.reservations.RunSerialized(ownerKey, func() error {
-		wrappedUsage := h.reservations.WrapUsageStore(h.deps.UsageStore, projectedChargeUsd)
-		gate := h.preflightGate(r.Context(), r.Method, pathname, record, grant, rail, providerKey.Source, wrappedUsage)
+		wrappedUsage := h.reservations.WrapUsageStoreWithBalance(h.deps.UsageStore, projectedChargeUsd, projectedChargeUsd*balanceMultiplier)
+		gate := h.preflightGate(r.Context(), r.Method, pathname, record, grant, rail, providerKey.Source, wrappedUsage, projectedChargeUsd)
 		admissionGate = gate
 		if !gate.Allowed {
 			return nil
 		}
-		reservation = reservationForAllowedRequest(h.reservations, ownerKey, record, *providerKey, grant, rail, gate, projectedChargeUsd)
+		effProjectedUsd := projectedChargeUsd
+		if capTokens, capProj, capped := h.computeAffordableOmittedMaxTokens(r.Context(), r.Method, pathname, meta, record, *providerKey, grant, rail, gate, ownerKey); capped {
+			injectedMaxOutputTokens = &capTokens
+			effProjectedUsd = capProj
+		}
+		reservation = reservationForAllowedRequest(h.reservations, ownerKey, record, *providerKey, grant, rail, gate, effProjectedUsd)
 		return nil
 	})
 
@@ -935,7 +1004,7 @@ func (h *BrokerHandler) handleV1Proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.logAndForwardAllowed(w, r, rawBody, meta, record, *providerKey, grant, rail, admissionGate)
+	h.logAndForwardAllowed(w, r, rawBody, meta, record, *providerKey, grant, rail, admissionGate, injectedMaxOutputTokens)
 }
 
 func (h *BrokerHandler) resolveGrantForRequest(ctx context.Context, record model.ModelBrokerTokenRecord, nowMs int64, w http.ResponseWriter, providerKey ProviderKey) (model.OwnerModelBrokerGrant, bool) {
@@ -986,7 +1055,7 @@ func requiresPreflightGate(method, pathname string, record model.ModelBrokerToke
 		grant.Limits.RequestsPerMinute != nil
 }
 
-func (h *BrokerHandler) preflightGate(ctx context.Context, method, pathname string, record model.ModelBrokerTokenRecord, grant model.OwnerModelBrokerGrant, rail ModelBrokerRail, source string, usageStore UsageStore) GateDecision {
+func (h *BrokerHandler) preflightGate(ctx context.Context, method, pathname string, record model.ModelBrokerTokenRecord, grant model.OwnerModelBrokerGrant, rail ModelBrokerRail, source string, usageStore UsageStore, projectedChargeUsd float64) GateDecision {
 	if !requiresPreflightGate(method, pathname, record, grant, rail, source) {
 		return GateDecision{Allowed: true}
 	}
@@ -995,12 +1064,13 @@ func (h *BrokerHandler) preflightGate(ctx context.Context, method, pathname stri
 		return GateDecision{Allowed: false, Status: 503, Error: "model broker metering unavailable"}
 	}
 	gateCtx := RailGateContext{
-		Ctx:        ctx,
-		Grant:      grant,
-		GatewayID:  record.GatewayID,
-		OwnerUID:   record.OwnerUID,
-		UsageStore: usageStore,
-		Now:        h.now,
+		Ctx:                ctx,
+		Grant:              grant,
+		GatewayID:          record.GatewayID,
+		OwnerUID:           record.OwnerUID,
+		UsageStore:         usageStore,
+		Now:                h.now,
+		ProjectedChargeUsd: projectedChargeUsd,
 	}
 	budgets := SpendBudgets{
 		SpendWindowUsd: grant.Limits.SpendWindowUsd,
@@ -1013,7 +1083,7 @@ func (h *BrokerHandler) preflightGate(ctx context.Context, method, pathname stri
 	}
 	if outcome == nil {
 		if budgets.SpendWindowUsd != nil || budgets.SpendWeekUsd != nil {
-			degrade, winCost, wkCost, denied, err := SpendWindowGate(gateCtx, budgets.SpendWindowUsd, budgets.SpendWeekUsd, 0)
+			degrade, winCost, wkCost, denied, err := SpendWindowGate(gateCtx, budgets.SpendWindowUsd, budgets.SpendWeekUsd, projectedChargeUsd)
 			if err != nil {
 				h.reportRequestError(ctx, err)
 				return GateDecision{Allowed: false, Status: 503, Error: "model broker limit check failed"}
@@ -1277,10 +1347,142 @@ func vertexDialMatchesEndpoint(dial ResolvedHouseModel, pathname string) bool {
 	return api == "anthropic-messages"
 }
 
+func validateChatCompletionsCompletionsCount(body []byte) (string, bool) {
+	if len(body) == 0 {
+		return "", true
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(body, &parsed); err != nil || parsed == nil {
+		return "", true
+	}
+	rawN, exists := parsed["n"]
+	if !exists || rawN == nil {
+		return "", true
+	}
+	f, ok := model.AsFiniteFloat64(rawN)
+	if !ok || f != math.Trunc(f) || f < 1 {
+		return "chat completions n must be a positive integer", false
+	}
+	if f > 1 {
+		return "chat completions n > 1 is not supported", false
+	}
+	return "", true
+}
+
+func maxOmittedOutputTokens(provider model.ModelBrokerProvider, modelID string) int64 {
+	ceiling := int64(maxReservedOutputTokens)
+	if entry := ModelCatalogEntryFor(string(provider), strings.TrimSpace(modelID)); entry != nil && entry.MaxOutputTokens != nil && *entry.MaxOutputTokens > 0 {
+		if modelMax := int64(*entry.MaxOutputTokens); modelMax < ceiling {
+			ceiling = modelMax
+		}
+	}
+	return ceiling
+}
+
+func (h *BrokerHandler) computeAffordableOmittedMaxTokens(
+	ctx context.Context,
+	method string,
+	pathname string,
+	meta requestMetadata,
+	record model.ModelBrokerTokenRecord,
+	providerKey ProviderKey,
+	grant model.OwnerModelBrokerGrant,
+	rail ModelBrokerRail,
+	gate GateDecision,
+	ownerKey string,
+) (int64, float64, bool) {
+	if method != http.MethodPost || gate.Degrade || meta.MaxOutputTokens != nil || record.Purpose == model.PurposeEmbeddings || providerKey.Source == KeySourceOwnerModelCredential || h.deps.UsageStore == nil {
+		return 0, 0, false
+	}
+	if pathname != "/v1/messages" && pathname != chatCompletionsPath && pathname != "/v1/responses" {
+		return 0, 0, false
+	}
+	meter, err := rail.Meter(RailMeterInput{Grant: grant, Gate: gate, OwnerUID: record.OwnerUID})
+	if err != nil {
+		return 0, 0, false
+	}
+	var remainingCostUsd float64
+	bounded := false
+	switch {
+	case meter.Charge.BalanceDebit != nil:
+		bal, berr := h.deps.UsageStore.ReadBalance(ctx, *meter.Charge.BalanceDebit)
+		if berr != nil {
+			return 0, 0, false
+		}
+		held := h.reservations.ReservedBalanceUsd(*meter.Charge.BalanceDebit)
+		mult := meter.Charge.PriceMultiplier
+		if mult < 1 {
+			mult = 1
+		}
+		remainingCostUsd = math.Max(0, bal-held) / mult
+		bounded = true
+	case gate.BudgetFunded && grant.FundedBudget != nil:
+		ledger, ferr := h.deps.UsageStore.ReadFundedBudgetLedger(ctx, *grant.FundedBudget)
+		if ferr != nil || ledger == nil {
+			return 0, 0, false
+		}
+		capUsd, _ := ResolveFundedBudgetCap(*grant.FundedBudget, h.now())
+		held := h.reservations.ReservedFundedBudgetUsd(grant.FundedBudget.LedgerKey)
+		remainingCostUsd = math.Max(0, capUsd-(ledger.ChargeUsd+held))
+		bounded = true
+	case !gate.BudgetFunded && meter.CountsTowardSpendWindow && (grant.Limits.SpendWindowUsd != nil || grant.Limits.SpendWeekUsd != nil):
+		held := h.reservations.ReservedSpendUsd(ownerKey)
+		nowMs := h.now()
+		rem := math.Inf(1)
+		if grant.Limits.SpendWindowUsd != nil {
+			snap, werr := h.deps.UsageStore.ReadWindowUsage(ctx, record.GatewayID, record.OwnerUID, nowMs)
+			if werr != nil {
+				return 0, 0, false
+			}
+			rem = math.Min(rem, math.Max(0, *grant.Limits.SpendWindowUsd-(snap.ChargeUsd+held)))
+		}
+		if grant.Limits.SpendWeekUsd != nil {
+			snap, wkerr := h.deps.UsageStore.ReadWeekUsage(ctx, record.GatewayID, record.OwnerUID, nowMs)
+			if wkerr != nil {
+				return 0, 0, false
+			}
+			rem = math.Min(rem, math.Max(0, *grant.Limits.SpendWeekUsd-(snap.ChargeUsd+held)))
+		}
+		if !math.IsInf(rem, 1) {
+			remainingCostUsd = rem
+			bounded = true
+		}
+	}
+	if !bounded {
+		return 0, 0, false
+	}
+
+	var vPrices *VertexModelPriceTable
+	if h.deps.Vertex != nil {
+		vPrices = &h.deps.Vertex.Prices
+	}
+	inCost, perOutTok, ok := EstimateOutputTokenCostBounds(record.Provider, meta.Model, meta.BodyBytes, meta.CacheWriteTTL, vPrices)
+	if !ok || perOutTok <= 0 {
+		return 0, 0, false
+	}
+	affordable := int64(math.Floor(math.Max(0, remainingCostUsd-inCost) / perOutTok))
+	if affordable < 1 {
+		return 0, 0, false
+	}
+	capped := min(affordable, maxOmittedOutputTokens(record.Provider, meta.Model))
+	cappedFloat := float64(capped)
+	proj := EstimateRequestReservationUsd(EstimateRequestReservationInput{
+		Provider:        record.Provider,
+		Model:           meta.Model,
+		BodyBytes:       meta.BodyBytes,
+		MaxOutputTokens: &cappedFloat,
+		CacheWriteTTL:   meta.CacheWriteTTL,
+		Purpose:         record.Purpose,
+	})
+	return capped, proj, true
+}
+
 type requestBodyRewrite struct {
 	Model              string
 	OpenRouterUsage    bool
 	StreamUsageOptions bool
+	MaxTokens          *int64
+	MaxOutputTokens    *int64
 }
 
 func rewriteRequestBody(body []byte, rewrite requestBodyRewrite) []byte {
@@ -1298,6 +1500,14 @@ func rewriteRequestBody(body []byte, rewrite requestBodyRewrite) []byte {
 			return nil
 		}
 		parsed["model"] = encodedModel
+		changed = true
+	}
+	if rewrite.MaxTokens != nil {
+		parsed["max_tokens"] = json.RawMessage(strconv.FormatInt(*rewrite.MaxTokens, 10))
+		changed = true
+	}
+	if rewrite.MaxOutputTokens != nil {
+		parsed["max_output_tokens"] = json.RawMessage(strconv.FormatInt(*rewrite.MaxOutputTokens, 10))
 		changed = true
 	}
 	if rewrite.OpenRouterUsage {
@@ -1609,6 +1819,7 @@ func (h *BrokerHandler) logAndForwardAllowed(
 	grant model.OwnerModelBrokerGrant,
 	rail ModelBrokerRail,
 	gate GateDecision,
+	injectedMaxOutputTokens *int64,
 ) {
 	if record.Provider == model.ProviderVertex && r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
 		if h.deps.Vertex == nil {
@@ -1660,6 +1871,13 @@ func (h *BrokerHandler) logAndForwardAllowed(
 	if gate.Degrade && r.URL.Path != "/v1/embeddings" {
 		bodyRewrite.Model = houseModel
 	}
+	if injectedMaxOutputTokens != nil {
+		if r.URL.Path == "/v1/responses" {
+			bodyRewrite.MaxOutputTokens = injectedMaxOutputTokens
+		} else {
+			bodyRewrite.MaxTokens = injectedMaxOutputTokens
+		}
+	}
 	if r.Method == http.MethodPost && r.URL.Path == chatCompletionsPath {
 		bodyRewrite.OpenRouterUsage = record.Provider == model.ProviderOpenRouter
 		bodyRewrite.StreamUsageOptions = record.Provider == model.ProviderOpenAI
@@ -1697,21 +1915,21 @@ func (h *BrokerHandler) logAndForwardAllowed(
 		"requestModel": nullOrString(call.RequestModel),
 	}
 
-	upstreamResp, err := h.fetchAndLogUpstream(r.Context(), r.Method, call.URL, call.Headers, call.Body, logFields)
+	upstreamResp, err := h.fetchAndLogUpstream(r.Context(), r.Method, call.URL, call.Headers, call.Body, string(record.Provider), logFields)
 	if err != nil {
 		if r.Context().Err() != nil {
 			return
 		}
 		var timeoutErr *upstreamHeaderTimeoutError
 		if errors.As(err, &timeoutErr) {
-			h.metrics.UpstreamErrorsTotal.Inc(map[string]string{"provider": string(record.Provider), "reason": "timeout"})
+			h.metrics.UpstreamErrorsTotal.Inc(map[string]string{"provider": canonicalProviderLabel(string(record.Provider)), "reason": "timeout"})
 			h.writeJSONError(w, http.StatusGatewayTimeout, timeoutErr.Error())
 			return
 		}
-		h.metrics.UpstreamErrorsTotal.Inc(map[string]string{"provider": string(record.Provider), "reason": "transport"})
+		h.metrics.UpstreamErrorsTotal.Inc(map[string]string{"provider": canonicalProviderLabel(string(record.Provider)), "reason": "transport"})
 		h.writeJSON(w, http.StatusBadGateway, map[string]any{
 			"error":   "llm broker upstream failure",
-			"message": err.Error(),
+			"message": string(scrubUpstreamAPIKeyBytes([]byte(err.Error()), providerKey.APIKey)),
 		})
 		return
 	}
@@ -1758,11 +1976,23 @@ func (h *BrokerHandler) logAndForwardAllowed(
 	}
 
 	ct := strings.ToLower(upstreamResp.Header.Get("content-type"))
-	if strings.Contains(ct, "text/event-stream") {
+	if upstreamResp.StatusCode >= 200 && upstreamResp.StatusCode < 300 && strings.Contains(ct, "text/event-stream") {
 		h.writeStreamingUpstreamResponse(r.Context(), w, upstreamResp, metering)
 		return
 	}
-	h.writeBufferedUpstreamResponse(r.Context(), w, upstreamResp, metering)
+	h.writeBufferedUpstreamResponse(r.Context(), w, upstreamResp, metering, providerKey.APIKey)
+}
+
+func scrubUpstreamAPIKeyBytes(body []byte, apiKey string) []byte {
+	trimmed := strings.TrimSpace(apiKey)
+	if len(trimmed) < 8 || len(body) == 0 {
+		return body
+	}
+	out := bytes.ReplaceAll(body, []byte(trimmed), []byte("[REDACTED]"))
+	if apiKey != trimmed && len(apiKey) >= 8 {
+		out = bytes.ReplaceAll(out, []byte(apiKey), []byte("[REDACTED]"))
+	}
+	return out
 }
 
 func (h *BrokerHandler) fetchAndLogUpstream(
@@ -1771,6 +2001,7 @@ func (h *BrokerHandler) fetchAndLogUpstream(
 	targetURL string,
 	headers http.Header,
 	body []byte,
+	provider string,
 	logFields map[string]any,
 ) (*http.Response, error) {
 	startedAt := h.now()
@@ -1816,6 +2047,12 @@ func (h *BrokerHandler) fetchAndLogUpstream(
 		}
 		return nil, err
 	}
+	if (resp.StatusCode < 200 || resp.StatusCode >= 300) && h.metrics != nil {
+		h.metrics.UpstreamErrorsTotal.Inc(map[string]string{
+			"provider": canonicalProviderLabel(provider),
+			"reason":   "http_" + statusClassLabel(resp.StatusCode),
+		})
+	}
 	if h.deps.Log != nil {
 		msg := "llm-broker upstream headers"
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -1852,7 +2089,7 @@ func copyUpstreamHeaders(upstream *http.Response, w http.ResponseWriter) {
 	}
 }
 
-func (h *BrokerHandler) writeBufferedUpstreamResponse(ctx context.Context, w http.ResponseWriter, upstream *http.Response, metering *meteringContext) {
+func (h *BrokerHandler) writeBufferedUpstreamResponse(ctx context.Context, w http.ResponseWriter, upstream *http.Response, metering *meteringContext, upstreamAPIKey ...string) {
 	bodyBytes, err := io.ReadAll(upstream.Body)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -1863,6 +2100,9 @@ func (h *BrokerHandler) writeBufferedUpstreamResponse(ctx context.Context, w htt
 			recordUsage(metering, upstream.StatusCode, metering.estimatedUsage(MeteredUsage{}, len(bodyBytes)))
 		}
 		return
+	}
+	if (upstream.StatusCode < 200 || upstream.StatusCode >= 300) && len(upstreamAPIKey) > 0 {
+		bodyBytes = scrubUpstreamAPIKeyBytes(bodyBytes, upstreamAPIKey[0])
 	}
 	copyUpstreamHeaders(upstream, w)
 	w.WriteHeader(upstream.StatusCode)

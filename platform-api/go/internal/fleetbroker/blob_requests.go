@@ -186,6 +186,7 @@ func blobRequest(body recoveryObject, mode, action, slug string, s3 bool) (BlobS
 				return in, "invalid_size"
 			}
 			in.ContentType = mime
+			in.ContentLength = &size
 		}
 	}
 	return in, ""

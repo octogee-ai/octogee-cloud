@@ -50,12 +50,13 @@ type DegradeOutcome struct {
 }
 
 type RailGateContext struct {
-	Ctx        context.Context
-	Grant      model.OwnerModelBrokerGrant
-	GatewayID  string
-	OwnerUID   *string
-	UsageStore UsageStore
-	Now        func() int64
+	Ctx                context.Context
+	Grant              model.OwnerModelBrokerGrant
+	GatewayID          string
+	OwnerUID           *string
+	UsageStore         UsageStore
+	Now                func() int64
+	ProjectedChargeUsd float64
 }
 
 type SpendBudgets struct {
@@ -68,6 +69,7 @@ type EstimateRequestReservationInput struct {
 	Model           string
 	BodyBytes       int
 	MaxOutputTokens *float64
+	Completions     int
 	CacheWriteTTL   model.AnthropicCacheWriteTTL
 	Purpose         model.ModelBrokerTokenPurpose
 }
@@ -83,6 +85,9 @@ func EstimateRequestReservationUsd(input EstimateRequestReservationInput) float6
 			outputTokens = math.Min(math.Ceil(*input.MaxOutputTokens), maxReservedOutputTokens)
 		} else {
 			outputTokens = defaultReservedOutputTokens
+		}
+		if input.Completions > 1 {
+			outputTokens *= float64(input.Completions)
 		}
 	}
 	modelName := strings.TrimSpace(input.Model)
@@ -101,6 +106,47 @@ func EstimateRequestReservationUsd(input EstimateRequestReservationInput) float6
 		return fallbackReservationUsd
 	}
 	return cost.Total
+}
+
+func EstimateOutputTokenCostBounds(
+	provider model.ModelBrokerProvider,
+	modelName string,
+	bodyBytes int,
+	ttl model.AnthropicCacheWriteTTL,
+	vertexPrices *VertexModelPriceTable,
+) (inputCostUsd float64, perOutputTokenUsd float64, ok bool) {
+	inputTokens := 1.0
+	if bodyBytes > 0 {
+		inputTokens = math.Max(1, math.Ceil(float64(bodyBytes)/charsPerTokenEstimate))
+	}
+	mName := strings.TrimSpace(modelName)
+	if mName == "" {
+		mName = "unknown"
+	}
+	if ttl == "" {
+		ttl = model.CacheWrite5m
+	}
+	if provider == model.ProviderVertex && vertexPrices != nil {
+		resolved := mName
+		if _, exists := (*vertexPrices)[resolved]; !exists {
+			if r := ResolveVertexModel(mName, ""); r != "" {
+				resolved = r
+			}
+		}
+		if _, exists := (*vertexPrices)[resolved]; exists {
+			base, err1 := ComputeVertexCost(*vertexPrices, resolved, model.AnthropicTokenUsage{InputTokens: inputTokens, OutputTokens: 0}, ttl)
+			oneM, err2 := ComputeVertexCost(*vertexPrices, resolved, model.AnthropicTokenUsage{InputTokens: inputTokens, OutputTokens: tokensPerMillion}, ttl)
+			if err1 == nil && err2 == nil && oneM.Total > base.Total {
+				return base.Total, (oneM.Total - base.Total) / tokensPerMillion, true
+			}
+		}
+	}
+	base, err1 := EstimateModelBrokerCost(provider, mName, model.AnthropicTokenUsage{InputTokens: inputTokens, OutputTokens: 0}, ttl)
+	oneM, err2 := EstimateModelBrokerCost(provider, mName, model.AnthropicTokenUsage{InputTokens: inputTokens, OutputTokens: tokensPerMillion}, ttl)
+	if err1 != nil || err2 != nil || math.IsNaN(base.Total) || math.IsNaN(oneM.Total) || oneM.Total <= base.Total {
+		return 0, 0, false
+	}
+	return base.Total, (oneM.Total - base.Total) / tokensPerMillion, true
 }
 
 func balanceHoldKey(ref model.BalanceLedgerRef) string {
@@ -243,24 +289,34 @@ func (t *InFlightSpendReservationTracker) decrementLocked(m map[string]float64, 
 }
 
 func (t *InFlightSpendReservationTracker) WrapUsageStore(inner UsageStore, projectedChargeUsd float64) UsageStore {
+	return t.WrapUsageStoreWithBalance(inner, projectedChargeUsd, projectedChargeUsd)
+}
+
+func (t *InFlightSpendReservationTracker) WrapUsageStoreWithBalance(inner UsageStore, projectedSpendUsd float64, projectedBalanceUsd float64) UsageStore {
 	if inner == nil {
 		return nil
 	}
 	projected := 0.0
-	if !math.IsNaN(projectedChargeUsd) && !math.IsInf(projectedChargeUsd, 0) && projectedChargeUsd > 0 {
-		projected = projectedChargeUsd
+	if !math.IsNaN(projectedSpendUsd) && !math.IsInf(projectedSpendUsd, 0) && projectedSpendUsd > 0 {
+		projected = projectedSpendUsd
+	}
+	projectedBal := 0.0
+	if !math.IsNaN(projectedBalanceUsd) && !math.IsInf(projectedBalanceUsd, 0) && projectedBalanceUsd > 0 {
+		projectedBal = projectedBalanceUsd
 	}
 	return &reservedUsageStore{
-		inner:     inner,
-		tracker:   t,
-		projected: projected,
+		inner:            inner,
+		tracker:          t,
+		projected:        projected,
+		projectedBalance: projectedBal,
 	}
 }
 
 type reservedUsageStore struct {
-	inner     UsageStore
-	tracker   *InFlightSpendReservationTracker
-	projected float64
+	inner            UsageStore
+	tracker          *InFlightSpendReservationTracker
+	projected        float64
+	projectedBalance float64
 }
 
 func (w *reservedUsageStore) RecordUsage(ctx context.Context, input ModelBrokerUsageRecordInput) error {
@@ -277,10 +333,11 @@ func (w *reservedUsageStore) ReadBalance(ctx context.Context, ref model.BalanceL
 		return 0, err
 	}
 	held := w.tracker.ReservedBalanceUsd(ref)
-	if held <= 0 {
+	total := held + w.projectedBalance
+	if total <= 0 {
 		return bal, nil
 	}
-	return math.Max(0, bal-(held+w.projected)), nil
+	return math.Max(0, bal-total), nil
 }
 
 func (w *reservedUsageStore) ReadWindowUsage(ctx context.Context, gatewayID string, ownerUID *string, nowMs int64) (model.ModelBrokerUsageWindowSnapshot, error) {
@@ -289,12 +346,12 @@ func (w *reservedUsageStore) ReadWindowUsage(ctx context.Context, gatewayID stri
 		return model.ModelBrokerUsageWindowSnapshot{}, err
 	}
 	held := w.tracker.ReservedSpendUsd(model.WindowOwnerKey(gatewayID, ownerUID))
-	if held <= 0 {
+	total := held + w.projected
+	if total <= 0 {
 		return snap, nil
 	}
-	delta := held + w.projected
-	snap.CostUsd += delta
-	snap.ChargeUsd += delta
+	snap.CostUsd += total
+	snap.ChargeUsd += total
 	return snap, nil
 }
 
@@ -304,12 +361,12 @@ func (w *reservedUsageStore) ReadWeekUsage(ctx context.Context, gatewayID string
 		return model.ModelBrokerWeekSnapshot{}, err
 	}
 	held := w.tracker.ReservedSpendUsd(model.WindowOwnerKey(gatewayID, ownerUID))
-	if held <= 0 {
+	total := held + w.projected
+	if total <= 0 {
 		return snap, nil
 	}
-	delta := held + w.projected
-	snap.CostUsd += delta
-	snap.ChargeUsd += delta
+	snap.CostUsd += total
+	snap.ChargeUsd += total
 	return snap, nil
 }
 
@@ -319,11 +376,12 @@ func (w *reservedUsageStore) ReadFundedBudgetLedger(ctx context.Context, ref mod
 		return ledger, err
 	}
 	held := w.tracker.ReservedFundedBudgetUsd(ref.LedgerKey)
-	if held <= 0 {
+	total := held + w.projected
+	if total <= 0 {
 		return ledger, nil
 	}
 	cp := *ledger
-	cp.ChargeUsd += held + w.projected
+	cp.ChargeUsd += total
 	return &cp, nil
 }
 
@@ -360,8 +418,12 @@ func SpendWindowGate(ctx RailGateContext, spendWindowUsd *float64, spendWeekUsd 
 		v := snap.ChargeUsd
 		weekCost = &v
 	}
+	unaccountedProjected := projectedChargeUsd
+	if rs, ok := ctx.UsageStore.(*reservedUsageStore); ok {
+		unaccountedProjected = math.Max(0, projectedChargeUsd-rs.projected)
+	}
 	exhausted := meterExhausted(windowCost, spendWindowUsd) || meterExhausted(weekCost, spendWeekUsd)
-	projExhausted := exceedsProjectedLimit(windowCost, spendWindowUsd, projectedChargeUsd) ||
-		exceedsProjectedLimit(weekCost, spendWeekUsd, projectedChargeUsd)
+	projExhausted := exceedsProjectedLimit(windowCost, spendWindowUsd, unaccountedProjected) ||
+		exceedsProjectedLimit(weekCost, spendWeekUsd, unaccountedProjected)
 	return exhausted || projExhausted, windowCost, weekCost, nil, nil
 }

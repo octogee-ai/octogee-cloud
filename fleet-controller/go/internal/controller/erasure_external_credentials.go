@@ -54,6 +54,35 @@ func (d *deploymentReconciler) cleanupCredentials(ctx context.Context, c userCle
 	return nil
 }
 
+const kmsAADGrantEnvelope = "kmsaad:v1:"
+
+func (g cleanupGoogle) decryptKMSGrant(ctx context.Context, key, encrypted, secretContext string) (string, error) {
+	encoded, contextual := strings.CutPrefix(encrypted, kmsAADGrantEnvelope)
+	if !contextual && strings.HasPrefix(encrypted, "kmsaad:") {
+		return "", errors.New("unsupported grant encryption format")
+	}
+	if contextual && secretContext == "" {
+		return "", errors.New("missing grant encryption context")
+	}
+	rawCipher, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(rawCipher) == 0 {
+		return "", errors.New("invalid grant ciphertext")
+	}
+	reqPayload := map[string][]byte{"ciphertext": rawCipher}
+	if contextual {
+		reqPayload["additionalAuthenticatedData"] = []byte(secretContext)
+	}
+	data, err := json.Marshal(reqPayload)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Plaintext []byte `json:"plaintext"`
+	}
+	err = g.request(ctx, "POST", "https://cloudkms.googleapis.com/v1/"+key+":decrypt", bytes.NewReader(data), &resp)
+	return string(resp.Plaintext), err
+}
+
 func decryptGrant(ctx context.Context, env map[string]string, encrypted string, secretContexts ...string) (string, error) {
 	secretContext := ""
 	if len(secretContexts) > 0 {
@@ -61,7 +90,9 @@ func decryptGrant(ctx context.Context, env map[string]string, encrypted string, 
 	}
 	key := env["OCTOGEE_KMS_KEY_NAME"]
 	if key == "" {
-		enc, err := secretstore.NewRootKeyEncryptor(env["ENCRYPTION_ROOT_KEY"])
+		rootKey := valueOr(env["ENCRYPTION_ROOT_KEY"], env["SECRET_STORE_ROOT_KEY"])
+		prevKey := valueOr(env["ENCRYPTION_ROOT_KEY_PREVIOUS"], env["SECRET_STORE_PREVIOUS_ROOT_KEY"])
+		enc, err := secretstore.NewRootKeyEncryptor(rootKey, prevKey)
 		if err != nil {
 			return "", err
 		}
@@ -71,30 +102,11 @@ func decryptGrant(ctx context.Context, env map[string]string, encrypted string, 
 		}
 		return val, err
 	}
-	rawCiphertext, contextual := strings.CutPrefix(encrypted, "kmsaad:v1:")
-	if !contextual && strings.HasPrefix(encrypted, "kmsaad:") {
-		return "", errors.New("unsupported grant encryption format")
-	}
-	if contextual && secretContext == "" {
-		return "", errors.New("missing grant encryption context")
-	}
 	g, err := cleanupGoogleClient(env, "cloud-platform")
 	if err != nil {
 		return "", err
 	}
-	reqBody := map[string]string{"ciphertext": rawCiphertext}
-	if contextual {
-		reqBody["additionalAuthenticatedData"] = base64.StdEncoding.EncodeToString([]byte(secretContext))
-	}
-	data, err := json.Marshal(reqBody)
-	if err != nil {
-		return "", err
-	}
-	var resp struct {
-		Plaintext []byte `json:"plaintext"`
-	}
-	err = g.request(ctx, "POST", "https://cloudkms.googleapis.com/v1/"+key+":decrypt", bytes.NewReader(data), &resp)
-	return string(resp.Plaintext), err
+	return g.decryptKMSGrant(ctx, key, encrypted, secretContext)
 }
 
 func revokeGoogleGrant(ctx context.Context, client *http.Client, token string) error {

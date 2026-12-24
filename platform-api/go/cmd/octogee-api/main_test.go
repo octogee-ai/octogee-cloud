@@ -1,20 +1,25 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
@@ -112,5 +117,57 @@ func TestDeploymentGiteaURL(t *testing.T) {
 	t.Setenv("GITEA_URL", "https://git.example.test/")
 	if deploymentGiteaURL("octogee") != "https://git.example.test" {
 		t.Fatal("explicit Gitea origin ignored")
+	}
+}
+
+type secretManagerRT func(*http.Request) (*http.Response, error)
+
+func (f secretManagerRT) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestNewSecretStoreFromEnvPassesGCPRegionToSecretManager(t *testing.T) {
+	env := map[string]string{
+		"SECRET_STORE_BACKEND":      "secret-manager",
+		"GCP_PROJECT_ID":            "proj-reg",
+		"GCP_REGION":                "us-central1",
+		"GOOGLE_OAUTH_ACCESS_TOKEN": "tok",
+	}
+	st, err := newSecretStoreFromEnv(nil, func(k string) string { return env[k] })
+	if err != nil || st == nil {
+		t.Fatalf("newSecretStoreFromEnv: st=%v err=%v", st, err)
+	}
+	gcpStore, ok := st.(*secretstore.GCPSecretManagerStore)
+	if !ok {
+		t.Fatalf("expected *GCPSecretManagerStore, got %T", st)
+	}
+	// Verify behavioral replication payload produced when GCP_REGION is configured.
+	var sawLocation string
+	origTransport := http.DefaultTransport
+	http.DefaultTransport = secretManagerRT(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/secrets") {
+			var body struct {
+				Replication struct {
+					UserManaged struct {
+						Replicas []struct {
+							Location string `json:"location"`
+						} `json:"replicas"`
+					} `json:"userManaged"`
+				} `json:"replication"`
+			}
+			_ = json.NewDecoder(req.Body).Decode(&body)
+			if len(body.Replication.UserManaged.Replicas) == 1 {
+				sawLocation = body.Replication.UserManaged.Replicas[0].Location
+			}
+		}
+		rec := httptest.NewRecorder()
+		_, _ = io.WriteString(rec, `{"name":"projects/proj-reg/secrets/s1/versions/1","version":3,"bindings":[]}`)
+		return rec.Result(), nil
+	})
+	defer func() { http.DefaultTransport = origTransport }()
+
+	if _, err := gcpStore.WriteSecret(context.Background(), secretstore.SecretWrite{Name: "s1", Value: "v1"}); err != nil {
+		t.Fatalf("WriteSecret: %v", err)
+	}
+	if sawLocation != "us-central1" {
+		t.Fatalf("expected userManaged replica location us-central1 from GCP_REGION, got %q", sawLocation)
 	}
 }
