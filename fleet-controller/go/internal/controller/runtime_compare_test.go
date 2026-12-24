@@ -381,6 +381,7 @@ func TestOpenClawLaunchProbeDualRuntime(t *testing.T) {
 	nodeCmd := []string{"/usr/local/bin/node", "/usr/local/bin/openclaw", "gateway", "run", "--bind", "lan", "--port", "18789"}
 	aotViaLink := []string{"/usr/local/bin/openclaw", "gateway", "run", "--bind", "lan", "--port", "18789"}
 	aotDirect := []string{"/opt/openclaw-aot/openclaw", "gateway", "run", "--bind", "lan", "--port", "18789"}
+	aotBareArgv0 := []string{"openclaw", "gateway", "run", "--bind", "lan", "--port", "18789"}
 	baseEnv := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/home/node", "OPENCLAW_GATEWAY_TOKEN=tok-a", "OPENCLAW_AGENT_STORE_DSN=dsn-a"}
 
 	nodeHash, err := runDualRuntimeProbe(t, launchProbe, baseFixture("/usr/local/bin/node", nodeCmd, baseEnv))
@@ -395,8 +396,39 @@ func TestOpenClawLaunchProbeDualRuntime(t *testing.T) {
 	if err != nil || aotHash2 != aotHash1 {
 		t.Fatalf("aot direct launch probe mismatch: %q vs %q (%v)", aotHash2, aotHash1, err)
 	}
+	aotWithWorkers := func(workerEnv []string) map[string]any {
+		f := baseFixture("/opt/openclaw-aot/openclaw", aotBareArgv0, baseEnv)
+		f["dirs"].(map[string]any)["/proc"] = []string{"1", "42", "81", "106"}
+		f["links"].(map[string]any)["/proc/81/exe"] = "/opt/openclaw-aot/openclaw"
+		f["links"].(map[string]any)["/proc/106/exe"] = "/opt/openclaw-aot/openclaw"
+		f["files"].(map[string]any)["/proc/81/cmdline"] = map[string]any{"content": strings.Join([]string{"/opt/openclaw-aot/openclaw", "--no-install", "/opt/openclaw-aot/runtime/dist/infra/directory-watch-host.worker.js", "42"}, "\x00") + "\x00"}
+		f["files"].(map[string]any)["/proc/81/environ"] = map[string]any{"content": strings.Join(workerEnv, "\x00") + "\x00"}
+		f["files"].(map[string]any)["/proc/106/cmdline"] = map[string]any{"content": strings.Join([]string{"/opt/openclaw-aot/openclaw", "--no-install", "/opt/openclaw-aot/runtime/dist/process/spawn-broker/worker.js"}, "\x00") + "\x00"}
+		f["files"].(map[string]any)["/proc/106/environ"] = map[string]any{"content": strings.Join(append(slices.Clone(workerEnv), "NODE_CHANNEL_FD=3"), "\x00") + "\x00"}
+		return f
+	}
+	aotHash3, err := runDualRuntimeProbe(t, launchProbe, aotWithWorkers(baseEnv))
+	if err != nil || !runtimeProof.MatchString(aotHash3) || aotHash3 == aotHash1 {
+		t.Fatalf("aot bare argv0 with runtime workers failed: %q vs %q (%v)", aotHash3, aotHash1, err)
+	}
+	aotHash3ModifiedWorkerEnv, err := runDualRuntimeProbe(t, launchProbe, aotWithWorkers(append(slices.Clone(baseEnv), "LD_PRELOAD=/tmp/inject.so")))
+	if err != nil || aotHash3ModifiedWorkerEnv == aotHash3 {
+		t.Fatalf("expected modified worker runtime env to change launch hash: %q vs %q (%v)", aotHash3ModifiedWorkerEnv, aotHash3, err)
+	}
 	if aotHash1 == nodeHash {
 		t.Fatal("expected Node and AOT launch hashes to differ")
+	}
+
+	rogueWorker := baseFixture("/opt/openclaw-aot/openclaw", aotBareArgv0, baseEnv)
+	rogueWorker["dirs"].(map[string]any)["/proc"] = []string{"1", "42", "81"}
+	rogueWorker["links"].(map[string]any)["/proc/81/exe"] = "/opt/openclaw-aot/openclaw"
+	rogueWorker["files"].(map[string]any)["/proc/81/cmdline"] = map[string]any{"content": strings.Join([]string{"/opt/openclaw-aot/openclaw", "--no-install", "/opt/openclaw-aot/runtime/dist/../../tmp/evil.js"}, "\x00") + "\x00"}
+	rogueWorker["files"].(map[string]any)["/proc/81/environ"] = map[string]any{"content": strings.Join(baseEnv, "\x00") + "\x00"}
+	if _, err := runDualRuntimeProbe(t, launchProbe, rogueWorker); err == nil {
+		t.Fatal("expected path-traversal worker script to fail")
+	}
+	if _, err := runDualRuntimeProbe(t, launchProbe, baseFixture("/usr/local/bin/other", aotBareArgv0, baseEnv)); err == nil {
+		t.Fatal("expected bare argv0 with unexpected executable to fail")
 	}
 
 	credDiffHash, err := runDualRuntimeProbe(t, launchProbe, baseFixture("/opt/openclaw-aot/openclaw", aotViaLink, []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/home/node", "OPENCLAW_GATEWAY_TOKEN=tok-b", "OPENCLAW_AGENT_STORE_DSN=dsn-b"}))
@@ -447,6 +479,7 @@ func TestOpenClawFingerprintProbeDualRuntimeAndRWXGuard(t *testing.T) {
 
 	aotCmd := []string{"/usr/local/bin/openclaw", "gateway", "run", "--bind", "lan", "--port", "18789"}
 	aotDirectCmd := []string{"/opt/openclaw-aot/openclaw", "gateway", "run", "--bind", "lan", "--port", "18789"}
+	aotBareCmd := []string{"openclaw", "gateway", "run", "--bind", "lan", "--port", "18789"}
 	aotCleanMaps := "5500-5600 r-xp 00000000 08:01 1 /opt/openclaw-aot/openclaw\n7f00-7f01 ---p 00000000 00:00 0\n7f02-7f03 rw-p 00000000 00:00 0 [heap]\n"
 	aotHash1, err := runDualRuntimeProbe(t, runtimeProbe, makeFixture("/opt/openclaw-aot/openclaw", aotCmd, aotCleanMaps, false, true))
 	if err != nil || !runtimeProof.MatchString(aotHash1) {
@@ -455,6 +488,46 @@ func TestOpenClawFingerprintProbeDualRuntimeAndRWXGuard(t *testing.T) {
 	aotHash2, err := runDualRuntimeProbe(t, runtimeProbe, makeFixture("/opt/openclaw-aot/openclaw", aotDirectCmd, aotCleanMaps, false, true))
 	if err != nil || aotHash2 != aotHash1 {
 		t.Fatalf("aot direct fingerprint mismatch: %q vs %q (%v)", aotHash2, aotHash1, err)
+	}
+	aotWorkersFixture := makeFixture("/opt/openclaw-aot/openclaw", aotBareCmd, aotCleanMaps, false, true)
+	aotWorkersFixture["dirs"].(map[string]any)["/proc"] = []string{"42", "81", "106"}
+	aotWorkersFixture["links"].(map[string]any)["/proc/81/exe"] = "/opt/openclaw-aot/openclaw"
+	aotWorkersFixture["links"].(map[string]any)["/proc/106/exe"] = "/opt/openclaw-aot/openclaw"
+	aotWorkersFixture["files"].(map[string]any)["/proc/81/cmdline"] = map[string]any{"content": strings.Join([]string{"/opt/openclaw-aot/openclaw", "--no-install", "/opt/openclaw-aot/runtime/dist/infra/directory-watch-host.worker.js", "42"}, "\x00") + "\x00"}
+	aotWorkersFixture["files"].(map[string]any)["/proc/81/maps"] = map[string]any{"content": aotCleanMaps}
+	aotWorkersFixture["files"].(map[string]any)["/proc/106/cmdline"] = map[string]any{"content": strings.Join([]string{"/opt/openclaw-aot/openclaw", "--no-install", "/opt/openclaw-aot/runtime/dist/process/spawn-broker/worker.js"}, "\x00") + "\x00"}
+	aotWorkersFixture["files"].(map[string]any)["/proc/106/maps"] = map[string]any{"content": aotCleanMaps}
+	aotHash3, err := runDualRuntimeProbe(t, runtimeProbe, aotWorkersFixture)
+	if err != nil || aotHash3 != aotHash1 {
+		t.Fatalf("aot bare argv0 with runtime workers fingerprint mismatch: %q vs %q (%v)", aotHash3, aotHash1, err)
+	}
+	aotWorkerRWX := makeFixture("/opt/openclaw-aot/openclaw", aotBareCmd, aotCleanMaps, false, true)
+	aotWorkerRWX["dirs"].(map[string]any)["/proc"] = []string{"42", "81"}
+	aotWorkerRWX["links"].(map[string]any)["/proc/81/exe"] = "/opt/openclaw-aot/openclaw"
+	aotWorkerRWX["files"].(map[string]any)["/proc/81/cmdline"] = map[string]any{"content": strings.Join([]string{"/opt/openclaw-aot/openclaw", "--no-install", "/opt/openclaw-aot/runtime/dist/infra/directory-watch-host.worker.js", "42"}, "\x00") + "\x00"}
+	aotWorkerRWX["files"].(map[string]any)["/proc/81/maps"] = map[string]any{"content": aotCleanMaps + "7f10-7f11 rwxp 00000000 00:00 0\n"}
+	if _, err := runDualRuntimeProbe(t, runtimeProbe, aotWorkerRWX); err == nil {
+		t.Fatal("expected AOT worker with rwxp mapping to fail")
+	}
+	aotRogueWorker := makeFixture("/opt/openclaw-aot/openclaw", aotBareCmd, aotCleanMaps, false, true)
+	aotRogueWorker["dirs"].(map[string]any)["/proc"] = []string{"42", "81"}
+	aotRogueWorker["links"].(map[string]any)["/proc/81/exe"] = "/opt/openclaw-aot/openclaw"
+	aotRogueWorker["files"].(map[string]any)["/proc/81/cmdline"] = map[string]any{"content": strings.Join([]string{"/opt/openclaw-aot/openclaw", "--no-install", "/opt/openclaw-aot/runtime/dist/../../tmp/evil.js"}, "\x00") + "\x00"}
+	if _, err := runDualRuntimeProbe(t, runtimeProbe, aotRogueWorker); err == nil {
+		t.Fatal("expected path-traversal worker script in fingerprint probe to fail")
+	}
+
+	aotExtraMapped := makeFixture("/opt/openclaw-aot/openclaw", aotBareCmd, aotCleanMaps+"5700-5800 r-xp 00000000 08:01 3 /usr/lib/x86_64-linux-gnu/libc.so.6\n", false, true)
+	aotExtraMapped["files"].(map[string]any)["/usr/lib/x86_64-linux-gnu/libc.so.6"] = map[string]any{"content": "libc-bytes", "ino": 202}
+	aotHashWithLibc, err := runDualRuntimeProbe(t, runtimeProbe, aotExtraMapped)
+	if err != nil || !runtimeProof.MatchString(aotHashWithLibc) || aotHashWithLibc == aotHash1 {
+		t.Fatalf("expected mapped system library outside imageRoots to hash cleanly and differ: %q vs %q (%v)", aotHashWithLibc, aotHash1, err)
+	}
+	aotExtraMappedChanged := makeFixture("/opt/openclaw-aot/openclaw", aotBareCmd, aotCleanMaps+"5700-5800 r-xp 00000000 08:01 3 /usr/lib/x86_64-linux-gnu/libc.so.6\n", false, true)
+	aotExtraMappedChanged["files"].(map[string]any)["/usr/lib/x86_64-linux-gnu/libc.so.6"] = map[string]any{"content": "libc-bytes-modified", "ino": 202}
+	aotHashWithLibcChanged, err := runDualRuntimeProbe(t, runtimeProbe, aotExtraMappedChanged)
+	if err != nil || !runtimeProof.MatchString(aotHashWithLibcChanged) || aotHashWithLibcChanged == aotHashWithLibc {
+		t.Fatalf("expected modifying mapped system library content to change fingerprint hash: %q vs %q (%v)", aotHashWithLibcChanged, aotHashWithLibc, err)
 	}
 	if _, err := runDualRuntimeProbe(t, runtimeProbe, makeFixture("/opt/openclaw-aot/openclaw", aotCmd, aotCleanMaps+"7f10-7f11 rwxp 00000000 00:00 0\n", false, true)); err == nil {
 		t.Fatal("expected anonymous rwxp mapping in AOT mode to fail")
