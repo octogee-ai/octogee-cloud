@@ -9,7 +9,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
-	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
@@ -41,18 +40,7 @@ func TestPostgresMoveWaitsForAnotherMoveOnTheSameGateways(t *testing.T) {
 		}
 		suffix := fixtureSuffix()
 		from, to := "shared-a"+suffix, "shared-b"+suffix
-		artifact := map[string]any{"imageRepository": "registry/gateway", "imageTag": "build"}
-		boot := deploymentReconciler{store: db, now: time.Now}
-		for _, id := range []string{from, to} {
-			check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 100, "createdBy": "fixture", "updatedAt": 100, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
-			check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 100, CreatedBy: "fixture", Payload: artifact, PayloadHash: helm.CanonicalFingerprint(artifact)}))
-			root, err := db.Gateways.GetRoot(ctx, id)
-			check(err)
-			replicas := 1
-			opts := helm.UpsertInstanceOpts{GatewayID: id, ImageTag: "build", ImageRepository: "registry/gateway", Replicas: &replicas}
-			check(boot.recordDeployment(ctx, *root, opts, false))
-			check(boot.recordDeployment(ctx, *root, opts, true))
-		}
+		seedSharedGateways(t, db, from, to)
 		f := &fixture{isolatedActivation: newMoveBetween(t, db, n, from, to)}
 		f.schema = "agent_wait_" + suffix
 		storeID := fmt.Sprintf("12345678-1234-1234-1234-%012d", n)

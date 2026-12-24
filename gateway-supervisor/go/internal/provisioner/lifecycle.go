@@ -1037,6 +1037,7 @@ type LifecycleService struct {
 	reconcileRunning          int
 	reconcilePending          bool
 	reconciledDesired         map[string]bool
+	agentRosters              map[string][]string
 }
 
 func NewLifecycleService(
@@ -1099,6 +1100,7 @@ func NewLifecycleService(
 		contextTemplateDigest:     make(map[string]string),
 		contextMaintainedAt:       make(map[string]int64),
 		reconciledDesired:         make(map[string]bool),
+		agentRosters:              make(map[string][]string),
 	}
 }
 
@@ -1334,6 +1336,7 @@ func (l *LifecycleService) ReconcileOnce(ctx context.Context) error {
 	toMount := append(createMounts, moveMounts...)
 	l.cleanupStaleMigratingInPins(ctx, desiredSet, mountedSet, staleSet)
 	l.maintainMountedContextFiles(ctx, desiredList, mountedSet, staleSet)
+	defer l.detachDeletedProjects(ctx)
 	// Fleet moves customer agents at cutover, but only the running isolated
 	// owner can publish this home's gateway state and auxiliary stores.
 	// Reconcile on assignment notification even if the user is already mounted.
@@ -2251,6 +2254,7 @@ func (l *LifecycleService) forgetEvicted(slug string) {
 	delete(l.pendingContentFP, slug)
 	delete(l.cloneRetry, slug)
 	delete(l.permanentConfigPatchRetry, slug)
+	delete(l.agentRosters, slug)
 	l.mu.Unlock()
 	l.Log(fmt.Sprintf("[reconcile] %s: evicted %s", l.GatewayID, slug))
 }

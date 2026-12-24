@@ -145,6 +145,7 @@ func newMoveBetween(t *testing.T, db *platformstate.Store, n int, from, to strin
 	id, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "createdAt": 100, "createdBy": "fixture", "inputUid": a.uid, "gatewayId": a.to, "input": map[string]any{"uid": a.uid, "userSlug": a.slug, "fromGatewayId": a.from, "toGatewayId": a.to}, "steps": []any{}})
 	a.check(err)
 	a.id = id
+	endAbandonedMove(t, db, id)
 	a.client = &surge.SurgeRuntimeClient{PrivateKey: testFleetKey(t), Transport: registryTransport(a.serve)}
 	return a
 }
@@ -305,6 +306,7 @@ func TestPostgresCancelUncommittedMove(t *testing.T) {
 	t.Run("a move whose final copy has started is refused", func(t *testing.T) {
 		a := newIsolatedActivation(t, db, 107, "cluster")
 		d := &deploymentReconciler{store: db, now: a.now}
+		endAbandonedMove(t, db, a.id)
 		a.stopAt = "final-sync-state"
 		if err := a.tick(d, a.move("fleet", target)); !errors.Is(err, errStopMove) {
 			t.Fatal("the move did not reach the final copy", err)

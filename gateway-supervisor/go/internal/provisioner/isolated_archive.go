@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
@@ -11,12 +12,9 @@ import (
 // Keyed config patches are additive. Detach only confirmed archived coaches,
 // retaining their stores and anchors for a later return to Shared.
 func (l *LifecycleService) detachArchivedProjects(ctx context.Context, snap *BrokerUserSnapshot) error {
-	cfg, err := l.RPC.ConfigGet(ctx)
+	cfg, err := l.confirmedConfig(ctx)
 	if err != nil {
 		return err
-	}
-	if cfg.ConfigRevisionHash == "" || cfg.ConfigRevisionHash != cfg.AppliedConfigHash || asMap(asMap(cfg.Config)["agents"]) == nil {
-		return errUnconfirmed
 	}
 	slug := snap.Slug
 	for _, agent := range sysconfig.AgentIDsFromConfigMap(asMap(cfg.Config)) {
@@ -53,22 +51,39 @@ type detachClaim struct {
 }
 
 func (l *LifecycleService) authorizeProjectDetach(ctx context.Context, snap *BrokerUserSnapshot, project string) (detachClaim, error) {
-	uid, slug := snap.UID, snap.Slug
-	owner, err := l.isolatedServingClaim(uid, slug)
-	if err != nil {
-		return detachClaim{}, err
-	}
-	if err := l.confirmServingClaim(ctx, owner); err != nil {
-		return detachClaim{}, err
+	return l.authorizeAgentDetach(ctx, snap.UID, snap.Slug, func(live *BrokerUserSnapshot) bool {
+		return slices.Contains(live.ArchivedProjectIDs, project) &&
+			!slices.ContainsFunc(live.ProjectAgents, func(a BrokerProjectAgent) bool { return a.ProjectID == project && a.Enabled })
+	})
+}
+
+func (l *LifecycleService) authorizeAgentDetach(ctx context.Context, uid, slug string, retired func(*BrokerUserSnapshot) bool) (detachClaim, error) {
+	var claim detachClaim
+	if l.Isolated {
+		owner, err := l.isolatedServingClaim(uid, slug)
+		if err != nil {
+			return detachClaim{}, err
+		}
+		if err := l.confirmServingClaim(ctx, owner); err != nil {
+			return detachClaim{}, err
+		}
+		claim.lease, claim.generation = *owner.LeaseID, *owner.Generation
 	}
 	live, err := l.Broker.UserSnapshot(ctx, uid)
-	if err != nil || validateMount(live, uid, slug, l.GatewayID) != nil || live.Status != "complete" || live.RuntimeMutationFenced == nil || live.RuntimeReset != nil ||
-		!slices.Contains(live.ArchivedProjectIDs, project) || slices.ContainsFunc(live.ProjectAgents, func(a BrokerProjectAgent) bool { return a.ProjectID == project && a.Enabled }) {
+	if err != nil || validateMount(live, uid, slug, l.GatewayID) != nil || live.Status != "complete" || live.RuntimeMutationFenced == nil || live.RuntimeReset != nil || !retired(live) {
 		return detachClaim{}, staleSource
 	}
 	roster, err := l.Broker.Base.AssignmentRoster(ctx)
-	if err != nil || len(roster) != 1 || roster[0].UID != uid || roster[0].State != "serving" || roster[0].RestorePending {
+	if err != nil || l.Isolated && len(roster) != 1 {
 		return detachClaim{}, staleSource
 	}
-	return detachClaim{lease: *owner.LeaseID, generation: *owner.Generation, epoch: roster[0].Epoch}, l.checkServingProcess(slug)
+	row := slices.IndexFunc(roster, func(r fleetbroker.AssignmentRosterEntry) bool { return r.UID == uid })
+	if row < 0 || roster[row].State != "serving" || roster[row].RestorePending {
+		return detachClaim{}, staleSource
+	}
+	claim.epoch = roster[row].Epoch
+	if l.Isolated {
+		return claim, l.checkServingProcess(slug)
+	}
+	return claim, nil
 }

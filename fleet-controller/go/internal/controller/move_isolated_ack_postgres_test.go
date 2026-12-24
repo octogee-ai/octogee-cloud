@@ -82,6 +82,44 @@ func (a *isolatedActivation) registry(runtime string) {
 	a.check(a.db.FleetRegistry.Create(a.t.Context(), rt))
 }
 
+// endAbandonedMove stops a move that a test left unfinished from holding the
+// next user who leaves the same gateway.
+func endAbandonedMove(t *testing.T, db *platformstate.Store, id string) {
+	t.Cleanup(func() {
+		ctx := context.Background()
+		op, err := db.Journal.GetOperation(ctx, id)
+		if err == nil && op != nil && op.Status == "running" {
+			err = db.Journal.PatchOperation(ctx, id, map[string]any{"status": "failed"}, nil)
+		}
+		if err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func seedSharedGateways(t *testing.T, db *platformstate.Store, ids ...string) {
+	t.Helper()
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	artifact := map[string]any{"imageRepository": "registry/gateway", "imageTag": "build"}
+	boot := deploymentReconciler{store: db, now: time.Now}
+	for _, id := range ids {
+		check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 100, "createdBy": "fixture", "updatedAt": 100, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+		check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 100, CreatedBy: "fixture", Payload: artifact, PayloadHash: helm.CanonicalFingerprint(artifact)}))
+		root, err := db.Gateways.GetRoot(ctx, id)
+		check(err)
+		replicas := 1
+		opts := helm.UpsertInstanceOpts{GatewayID: id, ImageTag: "build", ImageRepository: "registry/gateway", Replicas: &replicas}
+		check(boot.recordDeployment(ctx, *root, opts, false))
+		check(boot.recordDeployment(ctx, *root, opts, true))
+	}
+}
+
 func (a *isolatedActivation) serve(req *http.Request) (*http.Response, error) {
 	var body map[string]any
 	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
