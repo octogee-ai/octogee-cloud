@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CATALOG_OUTPUT_PATHS,
@@ -14,6 +15,8 @@ import {
 
 const sha = (fill: string) => fill.repeat(40);
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+const patchesDir = fileURLToPath(new URL("../../gateway/openclaw-tarball/aot/patches", import.meta.url));
+const carryPatches = Object.fromEntries(readdirSync(patchesDir).sort().map(name => [name, digest(readFileSync(join(patchesDir, name), "utf8"))]));
 const scratch: string[] = [];
 const temp = () => {
   const directory = mkdtempSync(join(tmpdir(), "refresh-publish-"));
@@ -355,12 +358,20 @@ describe("write-once package publication", () => {
     expect(() => checkBuiltSource({ checkout, root, mattermost, aot, sourceSha: sha("a") }, tarStub({ mode: "jit", openclaw: { commit: sha("a"), version: "2026.12.20" } }))).toThrow('expected "aot"');
     expect(() => checkBuiltSource({ checkout, root, mattermost, aot, sourceSha: sha("a") }, tarStub({ mode: "aot", openclaw: { commit: sha("b"), version: "2026.12.20" } }))).toThrow(`was built from ${sha("b")}`);
     expect(() => checkBuiltSource({ checkout, root, mattermost, aot, sourceSha: sha("a") }, tarStub({ mode: "aot", openclaw: { commit: sha("a"), version: "2026.11.1" } }))).toThrow("not the root package version 2026.12.20");
+    const builtWith = (patches?: Record<string, string>) => () =>
+      checkBuiltSource({ checkout, root, mattermost, aot, sourceSha: sha("a") }, tarStub({ mode: "aot", openclaw: { commit: sha("a"), version: "2026.12.20" }, carryPatches: patches }));
+    const [first, ...others] = Object.keys(carryPatches);
+    expect(builtWith(carryPatches)).not.toThrow();
+    expect(builtWith(undefined)).toThrow("aot.tgz does not record its carry patches");
+    expect(builtWith(Object.fromEntries(others.map(name => [name, carryPatches[name]])))).toThrow(`than this checkout: ${first}`);
+    expect(builtWith({ ...carryPatches, [first]: digest("older") })).toThrow(`than this checkout: ${first}`);
+    expect(builtWith({ ...carryPatches, "9999-dropped.patch": digest("dropped") })).toThrow("than this checkout: 9999-dropped.patch");
 
     const cloud = fakeCloud();
     const run = vi.fn((command: string, args: string[]) => {
       if (command === "git") return args.includes("rev-parse") ? `${sha("a")}\n` : "";
       if (command === "tar") {
-        if (args.at(-1) === "manifest.json") return JSON.stringify({ mode: "aot", openclaw: { commit: sha("a"), version: "2026.12.20" } });
+        if (args.at(-1) === "manifest.json") return JSON.stringify({ mode: "aot", openclaw: { commit: sha("a"), version: "2026.12.20" }, carryPatches });
         if (args.at(-1) === "package/package.json") return JSON.stringify({ version: "2026.12.20" });
         return JSON.stringify({ commit: sha("a") });
       }
@@ -391,6 +402,7 @@ describe("write-once package publication", () => {
       mattermostSha256: digest("mattermost bytes"),
       aotObject: objectName("aot", digest("aot bytes")),
       aotSha256: digest("aot bytes"),
+      aotCarryPatches: carryPatches,
       runtimeMode: "bun-aot",
       releaseRepository: "ceckert/openclaw",
       releaseTag: "gateway-aaaaaaaaaaaa-20261221",

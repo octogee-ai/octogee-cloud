@@ -1,13 +1,22 @@
 {
   "upstreamRef": "main",
-  "sourceSha": "6384859d890644daa873959feefc4c68ef82fe89",
-  "openclawObject": "openclaw-fork-3b19e37c.tgz",
-  "mattermostObject": "openclaw-mattermost-daaf6781.tgz",
-  "openclawSha256": "3b19e37c3fda9aad0fa5bbc5b447e0cb8906b0b5f250e1c0de64ae4e1c4b139d",
-  "mattermostSha256": "daaf678163b8acbeaa5830718ee3c2ab108cde408d9571934c304a353c79f50e",
-  "aotObject": "openclaw-aot-f0fc84f8.tgz",
-  "aotSha256": "f0fc84f87b5b3c08e16d053d8a2e5b402b05f6b4f0dd0405d03b8ce7a2aa3728",
+  "sourceSha": "4a30ed538942b84d48513c9b742a5887acab01da",
+  "openclawObject": "openclaw-fork-8b23f0a5.tgz",
+  "mattermostObject": "openclaw-mattermost-5c0fa91e.tgz",
+  "openclawSha256": "8b23f0a5c9d4012a55b91348658541c6f8d24ea0f518d6e65eae615c94d66531",
+  "mattermostSha256": "5c0fa91e15de442ab24a3279ad728363c445bcbb42e4dd10f8e862a8ffd148c7",
+  "aotObject": "openclaw-aot-dfd79701.tgz",
+  "aotSha256": "dfd7970105cfebc8e620a84c29620fc8d09cd23273001743f4fa820336e232d0",
+  "aotCarryPatches": {
+    "0001-bound-launcher-inspection.patch": "433dac84f728174ee8033345876d6fbfbd8df507c856d6617a6c2279fcdd500b",
+    "0002-bun-standalone-support-staging.patch": "d4fa7ee3f9526be9234a78828701dbd8f5cdf12220c8b0ee1b3c47a484fd366e",
+    "0003-bun-plugin-scanner-lazy-imports.patch": "ce6b31b0f12233c7ca798fbb8acade3540b2326e06cfd45900aa2f74cbeca522",
+    "0004-node-host-launcher-standalone-entry.patch": "4c51f15c0767cc1fcb003a352ee189b42a4d8bf060a71d6b890f02a7818d63f1",
+    "0007-release-transcript-planner-admission-turn.patch": "5edfb5ed3c122161fbc1478e6cf524cf7c876e10f011328e4d6f67a7ce712b51",
+    "0008-log-schema-admission-invalidation.patch": "20991915d80255caba5b33f0194dfc7f2458f48fff8e3aed5fe16eab16a63549",
+    "0009-retry-transcript-projection-recovery.patch": "ef04934c6bb96fe5c9c2b9b358fa077804fccc98e374ebeb70cc7a41438209b1"
+  },
   "runtimeMode": "bun-aot",
   "releaseRepository": "ceckert/openclaw",
-  "releaseTag": "gateway-6384859d8906-20261222"
+  "releaseTag": "gateway-4a30ed538942-20261223-carry"
 }
