@@ -40,7 +40,7 @@ const allowedImageFile = file => coveredByRoots(file) ||
 
 function openClawProcess() {
   const candidates = [];
-  const aotWorkers = [];
+  const workers = [];
   for (const pid of fs.readdirSync("/proc").filter(name => /^[1-9]\d*$/.test(name))) {
     const proc = "/proc/" + pid;
     try {
@@ -48,7 +48,7 @@ function openClawProcess() {
       if (!cmd.includes(args[0]) && !cmd.includes(aotExecutable) && !(cmd[0] === "openclaw" && cmd[1] === "gateway")) continue;
       const executable = fs.readlinkSync(proc + "/exe");
       if (isAotWorker(cmd, executable)) {
-        aotWorkers.push(proc);
+        workers.push(proc);
         continue;
       }
       const isNode = executable === nodeExecutable && JSON.stringify(cmd.slice(1)) === JSON.stringify(args);
@@ -60,21 +60,31 @@ function openClawProcess() {
     }
   }
   assert.equal(candidates.length, 1);
-  if (candidates[0].executable !== aotExecutable) assert.equal(aotWorkers.length, 0);
-  return { ...candidates[0], workers: aotWorkers.sort() };
+  if (candidates[0].executable !== aotExecutable) assert.equal(workers.length, 0);
+  return { ...candidates[0], workers };
 }
 
-function allExecutableMappings({ proc, executable, workers }) {
-  const files = new Set(executableMappings(proc, executable));
-  for (const workerProc of workers) {
-    for (const file of executableMappings(workerProc, aotExecutable)) files.add(file);
+function inspectProcesses() {
+  const { proc, executable, workers } = openClawProcess();
+  const mappings = mappedExecutables(fs.readFileSync(proc + "/maps", "utf8"), executable);
+  assert.ok(mappings.has(executable));
+  for (const worker of workers) checkWorker(worker);
+  return { proc, executable, mappings: [...mappings].sort() };
+}
+
+function checkWorker(proc) {
+  let maps;
+  try { maps = fs.readFileSync(proc + "/maps", "utf8"); }
+  catch (error) {
+    if (!["ENOENT", "ESRCH"].includes(error.code)) throw error;
+    return;
   }
-  return [...files].sort();
+  mappedExecutables(maps, aotExecutable);
 }
 
-function executableMappings(proc, expectedExe) {
+function mappedExecutables(maps, expectedExe) {
   const files = new Set();
-  for (const row of fs.readFileSync(proc + "/maps", "utf8").split("\n")) {
+  for (const row of maps.split("\n")) {
     if (!row) continue;
     const permMatch = /^\S+\s+(\S+)/.exec(row);
     assert.ok(permMatch);
@@ -88,12 +98,11 @@ function executableMappings(proc, expectedExe) {
     assert.ok(allowedImageFile(file) && !file.endsWith(" (deleted)"));
     files.add(file);
   }
-  assert.ok(files.has(expectedExe));
-  return [...files].sort();
+  return files;
 }
 
-function fingerprint(processInfo, mappings) {
-  const { executable } = processInfo;
+function fingerprint(processes) {
+  const { executable, mappings } = processes;
   const digest = createHash("sha256");
   const chunk = Buffer.allocUnsafe(256 * 1024);
   const visited = new Set();
@@ -179,17 +188,14 @@ function fingerprint(processInfo, mappings) {
   for (const mapped of mappings) {
     if (!coveredByRoots(mapped)) visit(mapped);
   }
-  assert.deepEqual(openClawProcess(), processInfo);
-  assert.deepEqual(allExecutableMappings(processInfo), mappings);
+  assert.deepEqual(inspectProcesses(), processes);
   return digest.digest("hex");
 }
 
 try {
   assert.equal(process.env.POD_UID, process.argv[1]);
   assert.equal(process.env.GATEWAY_CLASS, "shared");
-  const processInfo = openClawProcess();
-  const mappings = allExecutableMappings(processInfo);
-  process.stdout.write(fingerprint(processInfo, mappings));
+  process.stdout.write(fingerprint(inspectProcesses()));
 } catch {
   process.exitCode = 2;
 }

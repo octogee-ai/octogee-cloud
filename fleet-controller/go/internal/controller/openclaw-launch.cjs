@@ -6,6 +6,8 @@ const launcher = "/usr/local/bin/openclaw";
 const nodeExecutable = "/usr/local/bin/node";
 const aotExecutable = "/opt/openclaw-aot/openclaw";
 const aotRuntimeDist = "/opt/openclaw-aot/runtime/dist/";
+const longRunningWorkers = ["infra/directory-watch-host.worker.js", "process/spawn-broker/worker.js"].map(file => aotRuntimeDist + file);
+const codeLoadingVariables = ["LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "BUN_OPTIONS", "BUN_BE_BUN"];
 const expectedArgs = [launcher, "gateway", "run", "--bind", "lan", "--port", "18789"];
 const aotLaunchNames = new Set(["openclaw", launcher, aotExecutable]);
 const isAotWorker = (args, executable) =>
@@ -22,7 +24,8 @@ const filterRuntimeEnv = env => env.filter(value => {
   return /^(OPENCLAW_|NODE_|BUN_|GIGACAGE_|LD_|PATH$|HOME$)/.test(key) && !localCredentials.has(key);
 }).sort();
 const candidates = [];
-const aotWorkers = [];
+const workerEnvs = [];
+let hasAotWorkers = false;
 for (const pid of fs.readdirSync("/proc").filter(value => /^[1-9]\d*$/.test(value))) {
   const proc = "/proc/" + pid;
   try {
@@ -30,8 +33,10 @@ for (const pid of fs.readdirSync("/proc").filter(value => /^[1-9]\d*$/.test(valu
     if (!args.includes(launcher) && !args.includes(aotExecutable) && !(args[0] === "openclaw" && args[1] === "gateway")) continue;
     const executable = fs.readlinkSync(proc + "/exe");
     if (isAotWorker(args, executable)) {
+      hasAotWorkers = true;
+      if (!longRunningWorkers.includes(args[2])) continue;
       const workerEnv = fs.readFileSync(proc + "/environ", "utf8").split("\0").filter(Boolean);
-      aotWorkers.push({ script: args[2], runtimeEnv: filterRuntimeEnv(workerEnv) });
+      if (workerEnv.length) workerEnvs.push(workerEnv);
       continue;
     }
     const isNode = executable === nodeExecutable && JSON.stringify(args.slice(1)) === JSON.stringify(expectedArgs);
@@ -45,7 +50,9 @@ for (const pid of fs.readdirSync("/proc").filter(value => /^[1-9]\d*$/.test(valu
 }
 if (candidates.length !== 1) process.exit(4);
 const { env, executable, isAot } = candidates[0];
-if (!isAot && aotWorkers.length > 0) process.exit(5);
+if (!isAot && hasAotWorkers) process.exit(5);
 const runtimeEnv = filterRuntimeEnv(env);
-const workers = aotWorkers.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
-process.stdout.write(createHash("sha256").update(JSON.stringify({ executable, args: expectedArgs, runtimeEnv, workers })).digest("hex"));
+const codeLoading = env => JSON.stringify(codeLoadingVariables.map(key => env.find(value => value.startsWith(key + "=")) ?? null));
+const workerCodeLoading = new Set(workerEnvs.map(codeLoading));
+workerCodeLoading.delete(codeLoading(env));
+process.stdout.write(createHash("sha256").update(JSON.stringify({ executable, args: expectedArgs, runtimeEnv, workerCodeLoading: [...workerCodeLoading].sort() })).digest("hex"));
