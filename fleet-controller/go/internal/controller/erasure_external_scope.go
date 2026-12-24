@@ -35,36 +35,46 @@ type userCleanup struct {
 	Artifacts  []string `json:"chatArtifactIds"`
 }
 
-// projectBots finds the chat accounts of the workspace's project agents whose
-// ids were not captured. A setup that a closing overtook leaves one. The
-// accounts in doubt, by name, must not be deleted: another workspace could own
-// the name, or no agent setup created the account. An error leaves the accounts
-// found so far usable.
+// projectBots finds the chat accounts of the workspace's project agents: those
+// of the captured credentials, and those with an agent's name, which a setup
+// that a closing overtook leaves. The accounts in doubt, by id, must not be
+// deleted: another workspace could own the name, or no agent setup created the
+// account. An error leaves the accounts found so far usable.
 func (d *deploymentReconciler) projectBots(ctx context.Context, chat *hosts.MattermostChatHost, c userCleanup) (own []string, doubt map[string]string, err error) {
 	doubt = map[string]string{}
-	var created []string
 	var failures []error
-	for _, project := range c.Projects {
-		name := hosts.ProjectAgentUsername(c.Slug, project)
-		id, err := chat.BotID(ctx, name)
-		if err != nil || id == "" || slices.Contains(c.Agents, id) {
+	var ids, created, names []string
+	for _, id := range c.Agents {
+		if exists, err := chat.UserExists(ctx, id); err != nil {
 			failures = append(failures, err)
-			continue
+		} else if exists {
+			ids = append(ids, id)
 		}
-		ours, err := chat.IsProjectAgent(ctx, id)
+	}
+	for _, project := range c.Projects {
+		if id, err := chat.BotID(ctx, hosts.ProjectAgentUsername(c.Slug, project)); err != nil {
+			failures = append(failures, err)
+		} else if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	for _, id := range ids {
+		name, ours, err := chat.ProjectAgent(ctx, id, c.Slug)
 		if err != nil {
 			failures = append(failures, err)
 			continue
 		}
-		doubt[name] = id
+		doubt[id] = name
 		if ours {
-			created = append(created, name)
+			created, names = append(created, id), append(names, name)
 		}
 	}
-	names, err := d.store.OwnAgentNames(ctx, c.UID, c.Slug, created)
-	for _, name := range names {
-		own = append(own, doubt[name])
-		delete(doubt, name)
+	names, err = d.store.OwnAgentNames(ctx, c.UID, c.Slug, names)
+	for _, id := range created {
+		if slices.Contains(names, doubt[id]) {
+			own = append(own, id)
+			delete(doubt, id)
+		}
 	}
 	return own, doubt, errors.Join(append(failures, err)...)
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/projects"
 )
 
@@ -343,6 +344,7 @@ type agentChat struct {
 	issued                               int
 	answer, creator                      string
 	revokeFails, checkFails, joinRefused bool
+	listFails, listHangs, proofFails     bool
 	accountRemoved                       bool
 	joins                                int
 	onCreate, onJoin, onList, onIssue    func()
@@ -383,8 +385,17 @@ func (c *agentChat) reply(t *testing.T, r *http.Request) (int, string, func()) {
 		}
 		return 200, `{"id":"` + agentBot + `"}`, nil
 	case "GET /bots/" + agentBot:
+		if c.proofFails {
+			return 503, `{}`, nil
+		}
 		return 200, `{"owner_id":"` + c.creator + `","description":"` + hosts.ProjectAgentDescription + `"}`, nil
 	case "GET /users/" + agentBot + "/tokens":
+		if c.listHangs {
+			<-r.Context().Done()
+		}
+		if c.listFails || c.listHangs {
+			return 503, `{}`, nil
+		}
 		list := []map[string]string{}
 		for id, description := range c.live {
 			list = append(list, map[string]string{"id": id, "description": description})
@@ -487,6 +498,80 @@ func TestPostgresNextAgentSetupRepairsTheToken(t *testing.T) {
 	}
 }
 
+func TestPostgresAgentSetupDuringOtherProjectChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name, change string
+		chatFails    bool
+		code         int
+		status       string
+	}{
+		{"an edit", `tagline = 'New', agent = agent || '{"voice":"Cora"}'`, false, 200, "provisioning"},
+		{"an edit, then chat fails", `tagline = 'New', agent = agent || '{"voice":"Cora"}'`, true, 502, "error"},
+		{"the archiving", `commercial_lifecycle_status = 'archived'`, false, 502, "error"},
+		{"the deletion", `pending_deletion = true`, false, 502, "provisioning"},
+		{"a transfer", `owner_uid = 'u2'`, false, 502, "error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, db, chat, must := t.Context(), chatProjectStore(t), newAgentChat(), mustSucceed(t)
+			must(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u2", CreatedAt: 1}))
+			change := func() {
+				if _, err := db.Pool().Exec(ctx, "UPDATE "+db.Schema()+".workspace_projects SET "+tc.change+" WHERE project_slug = 'app'"); err != nil {
+					t.Error(err)
+				}
+			}
+			if chat.joinRefused = tc.chatFails; tc.chatFails {
+				chat.onJoin = change
+			} else {
+				chat.onIssue = change
+			}
+			code := agentSetup(t, db, chat)()
+			p, err := db.Workspaces.GetProject(ctx, "alice", "app")
+			must(err)
+			if code != tc.code || p.Agent["status"] != tc.status || (p.Agent["activationId"] != nil) != (code == 200) || strings.Contains(tc.change, "voice") && p.Agent["voice"] != "Cora" {
+				t.Fatalf("setup returned %d and left the agent %v", code, p.Agent)
+			}
+			if stored := agentToken(t, db) != ""; stored != (code == 200) || (chat.live["token-1"] != "") != stored {
+				t.Fatalf("token stored %t, live %v", stored, chat.live)
+			}
+		})
+	}
+}
+
+func TestPostgresAgentSetupOfACallerThatLeavesIsRecordedAsFailed(t *testing.T) {
+	db, chat := chatProjectStore(t), newAgentChat()
+	ctx, leave := context.WithCancel(t.Context())
+	defer leave()
+	chat.onJoin = leave
+	d := PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, ChatHost: chat.host(t)}
+	if err := d.ProvisionProjectAgent(ctx, "u1", "alice", "app"); err == nil {
+		t.Fatal("a setup without a caller succeeded")
+	}
+	p, err := db.Workspaces.GetProject(t.Context(), "alice", "app")
+	mustSucceed(t)(err)
+	if p.Agent["status"] != "error" {
+		t.Fatalf("the setup left the agent %v", p.Agent)
+	}
+}
+
+func TestPostgresNextAgentSetupRevokesTokensThatACrashLeft(t *testing.T) {
+	ctx, db, chat, must := t.Context(), chatProjectStore(t), newAgentChat(), mustSucceed(t)
+	setup := agentSetup(t, db, chat)
+	chat.live["token-old"], chat.revokeFails = olderProjectAgentToken, true
+	if code := setup(); code != 200 || chat.live["token-old"] == "" {
+		t.Fatalf("a setup that revoked nothing returned %d and left %v", code, chat.live)
+	}
+	chat.revokeFails = false
+	if code := setup(); code != 200 || chat.issued != 1 || len(chat.live) != 2 || chat.live["token-1"] == "" || chat.live["token-other"] == "" {
+		t.Fatalf("the next setup returned %d, issued %d tokens and left %v", code, chat.issued, chat.live)
+	}
+	pid, bot, later := "app", agentBot, time.Now().Add(time.Hour).UnixMilli()
+	chat.live["token-9"] = projectAgentToken
+	must(db.Secrets.Put(ctx, "u1", platformstate.UserSecret{SecretID: platformstate.ProjectAgentSecretPrefix + pid, Kind: "project-agent-mattermost", ProjectID: &pid, MattermostUserID: &bot, PersonalToken: "value-9", CreatedAt: &later}))
+	if code := setup(); code != 200 || chat.live["token-9"] == "" {
+		t.Fatalf("a setup with a token that another writer stored returned %d and left %v", code, chat.live)
+	}
+}
+
 func TestPostgresAgentSetupNeedsAnAccountOfItsOwn(t *testing.T) {
 	for _, tc := range []struct{ name, neighbor, creator string }{
 		{"another workspace could own the name", "alice-proj-app", "admin"},
@@ -524,16 +609,201 @@ type claimHooks struct {
 	beforeClaim, afterClaim func()
 }
 
-func (h *claimHooks) RefuseSetup(ctx context.Context, uid string) error {
-	err := h.FullPlatformStateAdapter.RefuseSetup(ctx, uid)
+func (h *claimHooks) RecordAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject, setup any, agent map[string]any, secret *platformstate.UserSecret) error {
+	if agent["setupId"] == nil {
+		return h.FullPlatformStateAdapter.RecordAgentSetup(ctx, p, setup, agent, secret)
+	}
 	h.beforeClaim()
+	err := h.FullPlatformStateAdapter.RecordAgentSetup(ctx, p, setup, agent, secret)
+	h.afterClaim()
 	return err
 }
 
-func (h *claimHooks) PatchWorkspaceProject(ctx context.Context, slug, pid string, patch map[string]any, revision string) error {
-	err := h.FullPlatformStateAdapter.PatchWorkspaceProject(ctx, slug, pid, patch, revision)
-	h.afterClaim()
-	return err
+// lostClaim answers every claim with an error, although it stores it if stored.
+type lostClaim struct {
+	*FullPlatformStateAdapter
+	stored bool
+}
+
+func (l lostClaim) RecordAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject, setup any, agent map[string]any, secret *platformstate.UserSecret) error {
+	if agent["setupId"] != nil && !l.stored {
+		return errors.New("connection lost")
+	}
+	if err := l.FullPlatformStateAdapter.RecordAgentSetup(ctx, p, setup, agent, secret); err != nil || agent["setupId"] == nil {
+		return err
+	}
+	return errors.New("connection lost")
+}
+
+func TestPostgresAgentSetupThatLosesItsClaimIsRecordedAsFailed(t *testing.T) {
+	for _, stored := range []bool{true, false} {
+		db, chat := chatProjectStore(t), newAgentChat()
+		setAgent(t, db, `{"enabled":true,"status":"provisioning"}`)
+		code := agentSetupOn(t, lostClaim{&FullPlatformStateAdapter{Store: db}, stored}, chat)()
+		if agent := projectAgent(t, db); code != 502 || agent["status"] != "error" || chat.issued != 0 {
+			t.Errorf("claim stored %t: setup returned %d and left the agent %v", stored, code, agent)
+		}
+	}
+}
+
+func TestPostgresRepeatThatFailsToClaimKeepsTheResultOfTheFinishedSetup(t *testing.T) {
+	for name, refuse := range map[string]bool{"claim fails": false, "move refuses the repeat": true} {
+		t.Run(name, func(t *testing.T) {
+			db, chat := chatProjectStore(t), newAgentChat()
+			setAgent(t, db, `{"enabled":true,"status":"provisioning","setupId":"setup-1"}`)
+			finish := func() {
+				setAgent(t, db, `{"enabled":true,"status":"provisioning","setupId":"setup-1","activationId":"activation-1"}`)
+			}
+			agentSetupOn(t, finishedMeanwhile{&FullPlatformStateAdapter{Store: db}, refuse, finish}, chat)()
+			if agent := projectAgent(t, db); agent["status"] != "provisioning" || agent["activationId"] != "activation-1" || agent["lastError"] != nil {
+				t.Fatalf("the repeat left the agent %v", agent)
+			}
+		})
+	}
+}
+
+// finishedMeanwhile lets another setup finish right before a repeat fails.
+type finishedMeanwhile struct {
+	*FullPlatformStateAdapter
+	refuse bool
+	finish func()
+}
+
+func (f finishedMeanwhile) RefuseSetup(ctx context.Context, uid string) error {
+	if !f.refuse {
+		return f.FullPlatformStateAdapter.RefuseSetup(ctx, uid)
+	}
+	f.finish()
+	return platformstate.ErrUserMoving
+}
+
+func (f finishedMeanwhile) RecordAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject, setup any, agent map[string]any, secret *platformstate.UserSecret) error {
+	if agent["setupId"] == nil {
+		return f.FullPlatformStateAdapter.RecordAgentSetup(ctx, p, setup, agent, secret)
+	}
+	f.finish()
+	return errors.New("connection lost")
+}
+
+func TestPostgresAgentSetupNeedsCleanupLookupsOnlyWithoutAWorkingToken(t *testing.T) {
+	for name, fail := range map[string]func(*agentChat, bool){
+		"list fails":  func(c *agentChat, on bool) { c.listFails = on },
+		"list hangs":  func(c *agentChat, on bool) { c.listHangs = on },
+		"proof fails": func(c *agentChat, on bool) { c.proofFails = on },
+	} {
+		t.Run(name, func(t *testing.T) {
+			db, chat := chatProjectStore(t), newAgentChat()
+			d := PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, ChatHost: chat.host(t)}
+			setup := func(limit time.Duration) error {
+				ctx, cancel := context.WithTimeout(t.Context(), limit)
+				defer cancel()
+				return d.ProvisionProjectAgent(ctx, "u1", "alice", "app")
+			}
+			fail(chat, true)
+			if err := setup(time.Second); err == nil || projectAgent(t, db)["status"] != "error" || chat.issued != 0 {
+				t.Fatalf("the first setup: %v, issued %d tokens and left the agent %v", err, chat.issued, projectAgent(t, db))
+			}
+			fail(chat, false)
+			mustSucceed(t)(setup(10 * time.Second))
+			fail(chat, true)
+			chat.live["token-old"] = projectAgentToken
+			err := setup(10 * time.Second)
+			if agent := projectAgent(t, db); err != nil || agent["status"] != "provisioning" || agent["activationId"] == nil || agent["lastError"] != nil || chat.issued != 1 || len(chat.live) != 3 {
+				t.Fatalf("the repeat: %v, left the agent %v, live %v", err, agent, chat.live)
+			}
+		})
+	}
+}
+
+func TestPostgresAgentOfAProjectArchivedDuringARepeatRunsAgainAfterTheRestore(t *testing.T) {
+	ctx, db, chat, must := t.Context(), chatProjectStore(t), newAgentChat(), mustSucceed(t)
+	setup := agentSetup(t, db, chat)
+	if code := setup(); code != 200 {
+		t.Fatalf("the first setup returned %d", code)
+	}
+	mark := func(status string) {
+		_, err := db.Pool().Exec(ctx, "UPDATE "+db.Schema()+".workspace_projects SET commercial_lifecycle_status = $1 WHERE project_slug = 'app'", status)
+		must(err)
+	}
+	serves := func() bool {
+		p, err := db.Workspaces.GetProject(ctx, "alice", "app")
+		must(err)
+		return usersnapshot.ProjectServes(*p, agentToken(t, db) != "")
+	}
+	chat.onJoin = func() { mark("archived") }
+	if code := setup(); code != 200 || serves() {
+		t.Fatalf("the repeat returned %d, and the archived project's agent runs %t", code, serves())
+	}
+	mark("active")
+	if agent := projectAgent(t, db); !serves() || agent["status"] != "provisioning" || agent["activationId"] == nil {
+		t.Fatalf("after the restore the agent does not run: %v", agent)
+	}
+}
+
+func TestPostgresAgentSetupKeepsATokenThatAnotherWriterStoresMeanwhile(t *testing.T) {
+	ctx, db, chat, must := t.Context(), chatProjectStore(t), newAgentChat(), mustSucceed(t)
+	setup := agentSetup(t, db, chat)
+	if code := setup(); code != 200 {
+		t.Fatalf("the first setup returned %d", code)
+	}
+	chat.onJoin = func() {
+		pid, bot, now := "app", agentBot, time.Now().UnixMilli()
+		chat.mu.Lock()
+		chat.live["token-9"] = projectAgentToken
+		chat.mu.Unlock()
+		must(db.Secrets.Put(ctx, "u1", platformstate.UserSecret{SecretID: platformstate.ProjectAgentSecretPrefix + pid, Kind: "project-agent-mattermost", ProjectID: &pid, MattermostUserID: &bot, PersonalToken: "value-9", CreatedAt: &now}))
+	}
+	if code := setup(); code != 200 || agentToken(t, db) != "value-9" || chat.live["token-9"] == "" {
+		t.Fatalf("setup returned %d, stored %s and left %v", code, agentToken(t, db), chat.live)
+	}
+}
+
+func TestPostgresAgentSetupKeepsAnEditRightBeforeItsClaim(t *testing.T) {
+	db, chat := chatProjectStore(t), newAgentChat()
+	edit := func() {
+		if _, err := db.Pool().Exec(t.Context(), "UPDATE "+db.Schema()+`.workspace_projects SET agent = agent || '{"voice":"Cora"}', revision = revision + 1 WHERE project_slug = 'app'`); err != nil {
+			t.Error(err)
+		}
+	}
+	code := agentSetupOn(t, &claimHooks{&FullPlatformStateAdapter{Store: db}, edit, func() {}}, chat)()
+	if agent := projectAgent(t, db); code != 200 || agent["voice"] != "Cora" || agent["activationId"] == nil || agentToken(t, db) == "" {
+		t.Fatalf("setup returned %d and left the agent %v", code, agent)
+	}
+}
+
+func TestPostgresRefusedRepeatDoesNotFailTheRunningAgentSetup(t *testing.T) {
+	db, chat, must := chatProjectStore(t), newAgentChat(), mustSucceed(t)
+	setup, repeat, started := agentSetup(t, db, chat), 0, false
+	chat.onJoin = func() {
+		if started {
+			return
+		}
+		started = true
+		must(db.Users.SetFence(t.Context(), "u1", "migration", map[string]any{"operationId": "move", "state": "preparing", "startedAt": 100}, "absent"))
+		repeat = setup()
+		if agent := projectAgent(t, db); agent["status"] != "error" {
+			t.Errorf("the refused repeat left the agent %v", agent)
+		}
+		_, err := db.Pool().Exec(t.Context(), "UPDATE "+db.Schema()+".users SET migration_marker = NULL WHERE uid = 'u1'")
+		must(err)
+	}
+	code := setup()
+	if agent := projectAgent(t, db); code != 200 || repeat != 409 || agent["status"] != "provisioning" || agent["lastError"] != nil || agent["activationId"] == nil || agentToken(t, db) == "" {
+		t.Fatalf("the setup returned %d and its repeat %d; agent %v", code, repeat, agent)
+	}
+}
+
+func setAgent(t *testing.T, db *platformstate.Store, agent string) {
+	t.Helper()
+	_, err := db.Pool().Exec(t.Context(), "UPDATE "+db.Schema()+".workspace_projects SET agent = $1::jsonb WHERE project_slug = 'app'", agent)
+	mustSucceed(t)(err)
+}
+
+func projectAgent(t *testing.T, db *platformstate.Store) map[string]any {
+	t.Helper()
+	p, err := db.Workspaces.GetProject(t.Context(), "alice", "app")
+	mustSucceed(t)(err)
+	return p.Agent
 }
 
 func checkOneAgentToken(t *testing.T, db *platformstate.Store, chat *agentChat, older, newer int) {
@@ -541,7 +811,7 @@ func checkOneAgentToken(t *testing.T, db *platformstate.Store, chat *agentChat, 
 	p, err := db.Workspaces.GetProject(t.Context(), "alice", "app")
 	mustSucceed(t)(err)
 	stored := strings.Replace(agentToken(t, db), "value", "token", 1)
-	if older != 200 || newer != 200 || chat.live[stored] == "" || len(chat.live) != 2 {
+	if older != 200 || newer != 200 || chat.live[stored] == "" || chat.live["token-other"] == "" || len(chat.live) != 2 {
 		t.Errorf("the older setup returned %d and the newer one %d; stored %s, live %v", older, newer, stored, chat.live)
 	}
 	if p.Agent["status"] != "provisioning" || p.Agent["activationId"] == nil || p.Agent["lastError"] != nil {
@@ -568,6 +838,33 @@ func TestPostgresNewerAgentSetupFinishesDuringAnOlderOne(t *testing.T) {
 			setup = agentSetupOn(t, store, chat)
 			older := setup()
 			checkOneAgentToken(t, db, chat, older, newer)
+		})
+	}
+}
+
+func TestPostgresOvertakenAgentSetupReportsTheFailureOfTheNewerOne(t *testing.T) {
+	for _, step := range []string{"before the claim", "after the claim", "issue"} {
+		t.Run(step, func(t *testing.T) {
+			db, chat := chatProjectStore(t), newAgentChat()
+			newer, started := 0, false
+			var setup func() int
+			during := func(at string) func() {
+				return func() {
+					if at == step && !started {
+						started, chat.joinRefused = true, true
+						newer = setup()
+						chat.joinRefused = false
+					}
+				}
+			}
+			chat.onIssue = during("issue")
+			setup = agentSetupOn(t, &claimHooks{&FullPlatformStateAdapter{Store: db}, during("before the claim"), during("after the claim")}, chat)
+			older := setup()
+			p, err := db.Workspaces.GetProject(t.Context(), "alice", "app")
+			mustSucceed(t)(err)
+			if older != 502 || newer != 502 || p.Agent["status"] != "error" || agentToken(t, db) != "" || len(chat.live) != 1 {
+				t.Fatalf("the older setup returned %d and the newer one %d; agent %v, live %v", older, newer, p.Agent, chat.live)
+			}
 		})
 	}
 }
@@ -642,15 +939,17 @@ func TestPostgresAgentSetupThatAMoveOvertakesKeepsTheRoster(t *testing.T) {
 		chat        int
 		status      int
 		code, agent string
+		before      string
 	}{
-		{"chat fails for a running agent", "/api/v4/bots", "fixture-old", 500, 502, "project_agent_failed", "provisioning"},
-		{"chat fails for a new agent", "/api/v4/bots", "", 500, 502, "project_agent_failed", "error"},
-		{"token is issued", "/api/v4/users/abcdefghijklmnopqrstuvwxyz/tokens", "", 200, 409, "owner_moving", "error"},
+		{"chat fails for a running agent", "/api/v4/bots", "fixture-old", 500, 502, "project_agent_failed", "ready", `{"enabled":true,"status":"ready","activationId":"activation-1"}`},
+		{"chat fails for a new agent", "/api/v4/bots", "", 500, 502, "project_agent_failed", "error", `{"enabled":true,"status":"provisioning"}`},
+		{"token is issued", "/api/v4/users/abcdefghijklmnopqrstuvwxyz/tokens", "", 200, 409, "owner_moving", "error", `{"enabled":true,"status":"provisioning"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, db, must := t.Context(), chatProjectStore(t), mustSucceed(t)
 			pid := "app"
 			secretID := platformstate.ProjectAgentSecretPrefix + pid
+			setAgent(t, db, tc.before)
 			if tc.token != "" {
 				must(db.Secrets.Put(ctx, "u1", platformstate.UserSecret{SecretID: secretID, Kind: "project-agent-mattermost", ProjectID: &pid, PersonalToken: tc.token}))
 			}
@@ -681,7 +980,7 @@ func TestPostgresAgentSetupThatAMoveOvertakesKeepsTheRoster(t *testing.T) {
 			must(err)
 			secret, err := db.Secrets.Get(ctx, "u1", secretID)
 			must(err)
-			if p.Agent["status"] != tc.agent || (secret != nil) != (tc.token != "") {
+			if p.Agent["status"] != tc.agent || tc.agent == "ready" && p.Agent["activationId"] != "activation-1" || (secret != nil) != (tc.token != "") {
 				t.Fatalf("setup during the move left agent %v and a token %t", p.Agent, secret != nil)
 			}
 		})
@@ -772,6 +1071,7 @@ func TestPostgresProjectTransfersLockTheirOwnersInOneOrder(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			must := mustSucceed(t)
 			_, err := db.Pool().Exec(ctx, "UPDATE "+db.Schema()+".workspace_projects SET owner_uid = $1 WHERE project_slug = 'app'", tc.from)
 			must(err)
 			p, err := db.Workspaces.GetProject(ctx, "alice", "app")
@@ -783,12 +1083,7 @@ func TestPostgresProjectTransfersLockTheirOwnersInOneOrder(t *testing.T) {
 			must(err)
 			done := make(chan error, 1)
 			go func() { done <- tc.transfer(p.Revision) }()
-			for deadline, waiting := time.Now().Add(10*time.Second), 0; waiting == 0; time.Sleep(5 * time.Millisecond) {
-				must(db.Pool().QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%'||$1||'%'", db.Schema()).Scan(&waiting))
-				if time.Now().After(deadline) {
-					t.Fatal("the transfer never waited for the first owner")
-				}
-			}
+			waitForLock(t, db, 1, func() bool { return false })
 			if _, err := blocker.Exec(ctx, "SELECT 1 FROM "+db.Schema()+".users WHERE uid = 'u2' FOR UPDATE NOWAIT"); err != nil {
 				t.Fatalf("the transfer holds the second owner while it waits for the first: %v", err)
 			}
@@ -800,6 +1095,19 @@ func TestPostgresProjectTransfersLockTheirOwnersInOneOrder(t *testing.T) {
 				t.Fatalf("project went to %s", p.OwnerUID)
 			}
 		})
+	}
+}
+
+// waitForLock returns once so many transactions wait for a lock, or finished
+// reports true. The timeout also covers a pool without a free connection.
+func waitForLock(t *testing.T, db *platformstate.Store, want int, finished func() bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for waiting := 0; waiting < want && !finished(); time.Sleep(5 * time.Millisecond) {
+		if err := db.Pool().QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%'||$1||'%'", db.Schema()).Scan(&waiting); err != nil {
+			t.Fatalf("no transaction waited for a lock: %v", err)
+		}
 	}
 }
 
@@ -825,12 +1133,7 @@ func overtake(t *testing.T, db *platformstate.Store, uid string, late func(), ch
 		_ = blocker.Rollback(ctx)
 		<-done
 	}()
-	for deadline, waiting := time.Now().Add(10*time.Second), 0; waiting == 0; time.Sleep(5 * time.Millisecond) {
-		must(db.Pool().QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%'||$1||'%'", db.Schema()).Scan(&waiting))
-		if time.Now().After(deadline) {
-			t.Fatal("the late change never waited for its owner")
-		}
-	}
+	waitForLock(t, db, 1, func() bool { return false })
 	bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	_, err = db.Pool().Exec(bounded, change)
@@ -1053,14 +1356,7 @@ func TestPostgresMoveWaitsForARemovalThatStarted(t *testing.T) {
 	}
 	waitFor := func(waiting int, done chan error) {
 		t.Helper()
-		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-			var n int
-			must(db.Pool().QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%'||$1||'%'", db.Schema()).Scan(&n))
-			if n >= waiting || len(done) > 0 {
-				return
-			}
-		}
-		t.Fatal("transaction neither finished nor waited")
+		waitForLock(t, db, waiting, func() bool { return len(done) > 0 })
 	}
 	blocker, err := db.Pool().Begin(ctx)
 	must(err)

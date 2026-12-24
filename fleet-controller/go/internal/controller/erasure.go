@@ -610,18 +610,21 @@ func (d *deploymentReconciler) eraseAccount(ctx context.Context, op platformstat
 	return d.completeErasure(ctx, op, j)
 }
 
-// completeErasure reports the chat accounts in doubt only once: after the
-// receipt is stored, no retry checks this account again.
+// completeErasure logs the chat accounts in doubt before it stores the receipt,
+// because no retry checks this account again after that. A retry before it can
+// log them twice, so only the receipt counts them.
 func (d *deploymentReconciler) completeErasure(ctx context.Context, op platformstate.OperationRecord, j *platformstate.UserDeletionJob) error {
 	doubt, err := d.verifyUserExternal(ctx, *j)
 	if err != nil {
 		return err
 	}
+	for id, name := range doubt {
+		slog.ErrorContext(ctx, "erasure left a chat account that is not proven to belong to the erased account", "deletionId", j.DeletionID, "username", name, "chatUserId", id)
+	}
 	if err := d.finishErasure(ctx, op, j); err != nil {
 		return err
 	}
-	for name, id := range doubt {
-		slog.ErrorContext(ctx, "erasure left a chat account that is not proven to belong to the erased account", "deletionId", j.DeletionID, "username", name, "chatUserId", id)
+	for range doubt {
 		d.metrics.RecordErasureAgentInDoubt()
 	}
 	return nil

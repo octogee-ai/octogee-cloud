@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -96,8 +97,14 @@ func (m *mockPlatformStore) PutUserSecret(_ context.Context, uid string, s platf
 	m.secrets[uid+":"+s.SecretID] = &s
 	return nil
 }
-func (m *mockPlatformStore) PutProjectAgentToken(ctx context.Context, p *platformstate.WorkspaceProject, s platformstate.UserSecret) error {
-	return m.PutUserSecret(ctx, p.OwnerUID, s)
+func (m *mockPlatformStore) RecordAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject, _ any, agent map[string]any, s *platformstate.UserSecret) error {
+	project := m.projs[p.WorkspaceSlug+"/"+p.ProjectSlug]
+	project.Agent = agentObject(project.Agent)
+	maps.Copy(project.Agent, agent)
+	if s == nil {
+		return nil
+	}
+	return m.PutUserSecret(ctx, p.OwnerUID, *s)
 }
 func (m *mockPlatformStore) DeleteUserSecret(_ context.Context, uid, sid string) error {
 	delete(m.secrets, uid+":"+sid)

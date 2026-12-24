@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -238,27 +239,49 @@ func (d PlatformStateAPIDeps) syncAgent(w http.ResponseWriter, r *http.Request, 
 	return true
 }
 
-const projectAgentToken = "Octogee project agent"
+// Setups before December 13, 2026 gave their tokens the older name.
+const (
+	projectAgentToken      = "Octogee project agent"
+	olderProjectAgentToken = "Octogee project agent (OpenClaw)"
+)
 
 var (
 	errProjectAgent   = errors.New("project agent not available")
 	errProjectChanged = errors.New("project changed during the agent setup")
 )
 
-func (d PlatformStateAPIDeps) failAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject, agent map[string]any) {
-	agent["status"], agent["lastError"] = "error", "project_agent_failed"
-	_ = d.updateAgent(ctx, p, agent)
+// failAgentSetup records the failure even if the caller has gone away. Products
+// offer to repeat only a setup that failed. A move refuses to take an agent with
+// a token off its list, so one that ran before the setup then runs on.
+func (d PlatformStateAPIDeps) failAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject, setup any) {
+	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	failed := map[string]any{"status": "error", "lastError": "project_agent_failed", "updatedAt": d.millis()}
+	err := d.Store.RecordAgentSetup(bounded, p, setup, failed, nil)
+	if errors.Is(err, platformstate.ErrUserMoving) && p.Agent["activationId"] != nil {
+		before := map[string]any{"status": p.Agent["status"], "lastError": p.Agent["lastError"], "activationId": p.Agent["activationId"], "updatedAt": d.millis()}
+		err = d.Store.RecordAgentSetup(bounded, p, setup, before, nil)
+	}
+	if err != nil && !errors.Is(err, errProjectChanged) {
+		slog.ErrorContext(ctx, "failed agent setup was not recorded", "workspaceSlug", p.WorkspaceSlug, "projectSlug", p.ProjectSlug, "error", err)
+	}
 }
 
 // refuseAgentSetup returns an error while a move holds the owner or if the
-// account is not active. It records a refused first setup as failed, because
-// products offer to repeat only those.
+// account is not active.
 func (d PlatformStateAPIDeps) refuseAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject) error {
 	err := d.Store.RefuseSetup(ctx, p.OwnerUID)
-	if agent := agentObject(p.Agent); err != nil && agent["status"] == "provisioning" && agent["activationId"] == nil {
-		d.failAgentSetup(ctx, p, agent)
+	if err != nil {
+		d.failUnclaimedSetup(ctx, p)
 	}
 	return err
+}
+
+// failUnclaimedSetup records a first setup that never started as failed.
+func (d PlatformStateAPIDeps) failUnclaimedSetup(ctx context.Context, p *platformstate.WorkspaceProject) {
+	if p.Agent["status"] == "provisioning" && p.Agent["activationId"] == nil {
+		d.failAgentSetup(ctx, p, p.Agent["setupId"])
+	}
 }
 
 func (d PlatformStateAPIDeps) ProvisionProjectAgent(ctx context.Context, uid, slug, pid string) error {
@@ -271,37 +294,32 @@ func (d PlatformStateAPIDeps) ProvisionProjectAgent(ctx context.Context, uid, sl
 	}
 	agent := agentObject(p.Agent)
 	previous, setup := agent["setupId"], randomPlatformID("setup-")
-	agent["status"], agent["lastError"], agent["activationId"], agent["setupId"] = "provisioning", nil, nil, setup
-	if err := d.updateAgent(ctx, p, agent); err != nil {
-		return d.unlessOvertaken(ctx, p, previous, err)
-	}
-	p, err = d.Store.GetWorkspaceProject(ctx, slug, pid)
-	if err != nil || p == nil || p.OwnerUID != uid {
-		return errProjectAgent
-	}
-	agent = agentObject(p.Agent)
-	if agent["setupId"] != setup {
-		return nil
+	agent["setupId"] = setup
+	claim := map[string]any{"status": "provisioning", "lastError": nil, "activationId": nil, "setupId": setup, "updatedAt": d.millis()}
+	if err := d.Store.RecordAgentSetup(ctx, p, previous, claim, nil); err != nil {
+		// The claim can be stored although its answer was lost.
+		d.failAgentSetup(ctx, p, setup)
+		d.failUnclaimedSetup(ctx, p)
+		return d.unlessOvertaken(ctx, p, err, previous, setup)
 	}
 	if err := d.prepareAgentChat(ctx, p, agent); err != nil {
-		d.failAgentSetup(ctx, p, agent)
-		return d.unlessOvertaken(ctx, p, setup, err)
+		d.failAgentSetup(ctx, p, setup)
+		return d.unlessOvertaken(ctx, p, err, setup)
 	}
-	agent["activationId"] = randomPlatformID("activation-")
-	return d.unlessOvertaken(ctx, p, setup, d.updateAgent(ctx, p, agent))
+	return nil
 }
 
-// unlessOvertaken returns err, or nil if another setup has claimed the project
-// since the setup last. That one records its own outcome.
-func (d PlatformStateAPIDeps) unlessOvertaken(ctx context.Context, p *platformstate.WorkspaceProject, last any, err error) error {
-	if err == nil || errors.Is(err, platformstate.ErrAccountInactive) || errors.Is(err, platformstate.ErrUserMoving) {
+// unlessOvertaken returns err, or the result so far of another setup that has
+// claimed the project since the known ones. One that still runs has not failed.
+func (d PlatformStateAPIDeps) unlessOvertaken(ctx context.Context, p *platformstate.WorkspaceProject, err error, known ...any) error {
+	if errors.Is(err, platformstate.ErrAccountInactive) || errors.Is(err, platformstate.ErrUserMoving) {
 		return err
 	}
 	current, readErr := d.Store.GetWorkspaceProject(ctx, p.WorkspaceSlug, p.ProjectSlug)
-	if readErr == nil && current != nil && current.OwnerUID == p.OwnerUID && agentObject(current.Agent)["setupId"] != last {
-		return nil
+	if readErr != nil || current == nil || current.OwnerUID != p.OwnerUID || slices.Contains(known, current.Agent["setupId"]) || current.Agent["status"] == "error" {
+		return err
 	}
-	return err
+	return nil
 }
 
 func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platformstate.WorkspaceProject, agent map[string]any) (err error) {
@@ -337,10 +355,7 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platforms
 			slog.ErrorContext(ctx, "chat account of a closed owner's project agent remains", "chatUserId", id, "error", e)
 		}
 	}()
-	proven, err := d.provenAgentBot(ctx, uid, slug, name, id)
-	if err != nil {
-		return err
-	}
+	proven, proofErr := d.provenAgentBot(ctx, uid, slug, name, id)
 	key := platformstate.ProjectAgentSecretPrefix + pid
 	stored, err := d.Store.GetUserSecret(ctx, uid, key)
 	if err != nil {
@@ -351,6 +366,12 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platforms
 		if works, err = d.ChatHost.TokenWorks(ctx, id, stored.PersonalToken); err != nil {
 			return err
 		}
+	}
+	if proofErr != nil {
+		if !works {
+			return proofErr
+		}
+		slog.WarnContext(ctx, "chat account of a working project agent could not be checked, so no token was revoked", "chatUserId", id, "error", proofErr)
 	}
 	// Another workspace could use an unproven account. It joins no channel and
 	// gets no token, unless this project already has one that works.
@@ -368,32 +389,74 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platforms
 			}
 		}
 	}
-	if works {
-		return nil
-	}
-	// Without a working stored token, every issued one is left from another
-	// setup. Each setup claims a new revision, and only the newest can store its
-	// token. Until it has, it revokes nothing but its own.
-	left, err := d.ChatHost.TokenIDs(ctx, id, projectAgentToken)
-	if err != nil {
-		return errProjectAgent
-	}
-	issued, err := d.ChatHost.IssueToken(ctx, id, projectAgentToken)
-	if err != nil {
-		return errProjectAgent
+	// Every setup claims the project before it issues a token, and only the last
+	// one can record its outcome. If this one can, the list, which is older, has
+	// no token of a newer setup.
+	var left []string
+	if proven {
+		// With a working token the list only serves the cleanup, so a slow answer
+		// must leave time to record the outcome.
+		listing, cancel := ctx, context.CancelFunc(func() {})
+		if works {
+			listing, cancel = context.WithTimeout(ctx, 3*time.Second)
+		}
+		left, err = d.ChatHost.TokenIDs(listing, id, projectAgentToken, olderProjectAgentToken)
+		cancel()
+		if err != nil && !works {
+			return errProjectAgent
+		} else if err != nil {
+			slog.WarnContext(ctx, "chat tokens of a project agent could not be listed, so none was revoked", "chatUserId", id, "error", err)
+		}
 	}
 	now := d.millis()
-	err = d.Store.PutProjectAgentToken(ctx, p, platformstate.UserSecret{SecretID: key, Kind: "project-agent-mattermost", ProjectID: &pid, MattermostUserID: &id, PersonalToken: issued.Token, CreatedAt: &now})
+	// A refused repeat can have recorded this setup as failed while it ran.
+	outcome := map[string]any{"status": "provisioning", "lastError": nil, "activationId": randomPlatformID("activation-"), "updatedAt": now}
+	inUse, token := "", ""
+	var secret *platformstate.UserSecret
+	if works {
+		token = stored.PersonalToken
+		// The id belongs to the stored token only if both have the same date.
+		if known := agentObject(agent["chatToken"]); stored.CreatedAt != nil && agentNumber(known["createdAt"]) == *stored.CreatedAt {
+			inUse = bodyString(known, "id")
+		}
+	} else {
+		issued, err := d.ChatHost.IssueToken(ctx, id, projectAgentToken)
+		if err != nil {
+			return errProjectAgent
+		}
+		inUse, token = issued.ID, issued.Token
+		outcome["chatToken"] = map[string]any{"id": issued.ID, "createdAt": now}
+		secret = &platformstate.UserSecret{SecretID: key, Kind: "project-agent-mattermost", ProjectID: &pid, MattermostUserID: &id, PersonalToken: issued.Token, CreatedAt: &now}
+	}
+	err = d.Store.RecordAgentSetup(ctx, p, agent["setupId"], outcome, secret)
 	if errors.Is(err, platformstate.ErrAccountInactive) || errors.Is(err, platformstate.ErrUserMoving) || errors.Is(err, errProjectChanged) {
-		left = []string{issued.ID}
+		left = nil
+		if secret != nil {
+			left, inUse = []string{inUse}, ""
+		}
 	} else if err != nil {
 		return err
+	} else if inUse == "" {
+		if len(left) > 1 {
+			slog.WarnContext(ctx, "project agent has several chat tokens and the one in use is unknown, so none was revoked", "chatUserId", id, "tokens", len(left))
+		}
+		return nil
 	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	for _, token := range left {
-		if e := d.ChatHost.RevokeToken(cleanup, token); e != nil {
-			slog.ErrorContext(ctx, "unused chat token of a project agent was not revoked", "chatUserId", id, "tokenId", token, "error", e)
+	if err == nil {
+		// Another writer can have stored a token that is on the list.
+		if now, e := d.Store.GetUserSecret(cleanup, uid, key); e != nil || now == nil || now.PersonalToken != token {
+			slog.WarnContext(ctx, "stored chat token of a project agent changed or could not be read, so none was revoked", "chatUserId", id, "error", e)
+			return nil
+		}
+	}
+	for _, unused := range left {
+		if unused == inUse {
+			continue
+		}
+		if e := d.ChatHost.RevokeToken(cleanup, unused); e != nil {
+			slog.ErrorContext(ctx, "unused chat token of a project agent was not revoked", "chatUserId", id, "tokenId", unused, "error", e)
 		}
 	}
 	return err
@@ -402,7 +465,7 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platforms
 // provenAgentBot reports whether an agent setup created the chat account id and
 // no other workspace could own its name.
 func (d PlatformStateAPIDeps) provenAgentBot(ctx context.Context, uid, slug, name, id string) (bool, error) {
-	ours, err := d.ChatHost.IsProjectAgent(ctx, id)
+	_, ours, err := d.ChatHost.ProjectAgent(ctx, id, slug)
 	if err != nil || !ours {
 		return false, err
 	}

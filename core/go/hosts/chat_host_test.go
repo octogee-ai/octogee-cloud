@@ -218,10 +218,10 @@ func TestChatHostFindUserSeparatesAbsentFromRefused(t *testing.T) {
 	}
 }
 
-func TestTokenIDsListsOnlyTheDescription(t *testing.T) {
-	answer := `[{"id":"token-1","description":"agent"},{"id":"token-2","description":"other"},{"id":"token-3","description":"agent"}]`
+func TestTokenIDsListsOnlyTheDescriptions(t *testing.T) {
+	answer := `[{"id":"token-1","description":"agent"},{"id":"token-2","description":"other"},{"id":"token-3","description":"older agent"}]`
 	mm := chatHostAnswering(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, answer) })
-	if ids, err := mm.TokenIDs(t.Context(), "user-1", "agent"); err != nil || strings.Join(ids, " ") != "token-1 token-3" {
+	if ids, err := mm.TokenIDs(t.Context(), "user-1", "agent", "older agent"); err != nil || strings.Join(ids, " ") != "token-1 token-3" {
 		t.Fatalf("listed %v, %v", ids, err)
 	}
 	answer = `{"tokens":[]}`
@@ -275,15 +275,19 @@ func TestBotIDFindsOnlyBots(t *testing.T) {
 	}
 }
 
-func TestIsProjectAgentNeedsTheCreatorAndTheDescription(t *testing.T) {
+func TestProjectAgentNeedsTheCreatorAndTheDescription(t *testing.T) {
 	mm := chatHostAnswering(t, func(w http.ResponseWriter, r *http.Request) {
 		switch strings.TrimPrefix(r.URL.Path, "/api/v4/") {
 		case "users/me":
 			_, _ = io.WriteString(w, `{"id":"admin"}`)
 		case "bots/agent":
-			_, _ = io.WriteString(w, `{"owner_id":"admin","description":"Project agent"}`)
+			_, _ = io.WriteString(w, `{"username":"alice-proj-app-coach","owner_id":"admin","description":"Project agent"}`)
 		case "bots/older":
-			_, _ = io.WriteString(w, `{"owner_id":"admin","description":"Octogee project agent for alice/app"}`)
+			_, _ = io.WriteString(w, `{"username":"alice-proj-app-coach","owner_id":"admin","description":"Octogee project agent for alice/app"}`)
+		case "bots/older-neighbor":
+			_, _ = io.WriteString(w, `{"username":"alice-proj-b-proj-c-coach","owner_id":"admin","description":"Octogee project agent for alice-proj-b/c"}`)
+		case "bots/older-other-project":
+			_, _ = io.WriteString(w, `{"username":"alice-proj-app-coach","owner_id":"admin","description":"Octogee project agent for alice/shop"}`)
 		case "bots/coach":
 			_, _ = io.WriteString(w, `{"owner_id":"admin","description":"Coach for Alice"}`)
 		case "bots/imitation":
@@ -294,12 +298,15 @@ func TestIsProjectAgentNeedsTheCreatorAndTheDescription(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	})
-	for id, want := range map[string]bool{"agent": true, "older": true, "coach": false, "imitation": false, "missing": false} {
-		if ours, err := mm.IsProjectAgent(t.Context(), id); err != nil || ours != want {
+	for id, want := range map[string]bool{"agent": true, "older": true, "older-neighbor": false, "older-other-project": false, "coach": false, "imitation": false, "missing": false} {
+		if _, ours, err := mm.ProjectAgent(t.Context(), id, "alice"); err != nil || ours != want {
 			t.Errorf("%s is ours: %t (%v), want %t", id, ours, err, want)
 		}
 	}
-	if _, err := mm.IsProjectAgent(t.Context(), "broken"); err == nil {
+	if name, _, err := mm.ProjectAgent(t.Context(), "agent", "alice"); err != nil || name != "alice-proj-app-coach" {
+		t.Errorf("username %q, %v", name, err)
+	}
+	if _, _, err := mm.ProjectAgent(t.Context(), "broken", "alice"); err == nil {
 		t.Error("a failed lookup was not reported")
 	}
 }

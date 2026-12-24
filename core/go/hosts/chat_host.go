@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -568,8 +569,8 @@ func (c *MattermostChatHost) RevokeToken(ctx context.Context, tokenID string) er
 	return err
 }
 
-// TokenIDs lists the live tokens of a user that have the description.
-func (c *MattermostChatHost) TokenIDs(ctx context.Context, userID, description string) ([]string, error) {
+// TokenIDs lists the live tokens of a user that have one of the descriptions.
+func (c *MattermostChatHost) TokenIDs(ctx context.Context, userID string, descriptions ...string) ([]string, error) {
 	listed, err := c.strictJSON(ctx, http.MethodGet, "/users/"+url.PathEscape(userID)+"/tokens", nil)
 	if err != nil {
 		return nil, err
@@ -581,7 +582,8 @@ func (c *MattermostChatHost) TokenIDs(ctx context.Context, userID, description s
 	var ids []string
 	for _, item := range tokens {
 		t, _ := item.(map[string]any)
-		if id, _ := t["id"].(string); id != "" && t["description"] == description {
+		description, _ := t["description"].(string)
+		if id, _ := t["id"].(string); id != "" && slices.Contains(descriptions, description) {
 			ids = append(ids, id)
 		}
 	}
@@ -631,21 +633,27 @@ func (c *MattermostChatHost) BotID(ctx context.Context, username string) (string
 	return user.ID, nil
 }
 
-// IsProjectAgent reports whether an agent setup of this platform created the
-// bot. A bot can have an agent's username by chance.
-func (c *MattermostChatHost) IsProjectAgent(ctx context.Context, botID string) (bool, error) {
+// ProjectAgent returns the username of a bot, and whether an agent setup of
+// this platform created it for the workspace. A bot can have an agent's username
+// by chance, and two workspaces can have agents with the same one. Only the
+// older description tells them apart.
+func (c *MattermostChatHost) ProjectAgent(ctx context.Context, botID, workspaceSlug string) (username string, ours bool, err error) {
 	bot, err := c.find(ctx, "/bots/"+url.PathEscape(botID)+"?include_deleted=true")
 	if err != nil || bot == nil {
-		return false, err
+		return "", false, err
 	}
-	if description, _ := bot["description"].(string); description != ProjectAgentDescription && !strings.HasPrefix(description, olderProjectAgentDescription) {
-		return false, nil
+	username, _ = bot["username"].(string)
+	if description, _ := bot["description"].(string); description != ProjectAgentDescription {
+		project, older := strings.CutPrefix(description, olderProjectAgentDescription+workspaceSlug+"/")
+		if !older || username != ProjectAgentUsername(workspaceSlug, project) {
+			return username, false, nil
+		}
 	}
 	admin, err := c.callJSON(ctx, http.MethodGet, "/users/me", nil)
 	if admin, err = identified("admin", admin, err); err != nil {
-		return false, err
+		return username, false, err
 	}
-	return bot["owner_id"] == admin["id"], nil
+	return username, bot["owner_id"] == admin["id"], nil
 }
 
 func (c *MattermostChatHost) tolerantDelete(ctx context.Context, path, label string) error {
