@@ -17,6 +17,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/projects"
 )
@@ -343,6 +344,7 @@ type agentChat struct {
 	issued                               int
 	answer, creator                      string
 	revokeFails, checkFails, joinRefused bool
+	listFails                            bool
 	accountRemoved                       bool
 	joins                                int
 	onCreate, onJoin, onList, onIssue    func()
@@ -385,6 +387,9 @@ func (c *agentChat) reply(t *testing.T, r *http.Request) (int, string, func()) {
 	case "GET /bots/" + agentBot:
 		return 200, `{"owner_id":"` + c.creator + `","description":"` + hosts.ProjectAgentDescription + `"}`, nil
 	case "GET /users/" + agentBot + "/tokens":
+		if c.listFails {
+			return 503, `{}`, nil
+		}
 		list := []map[string]string{}
 		for id, description := range c.live {
 			list = append(list, map[string]string{"id": id, "description": description})
@@ -672,6 +677,49 @@ func (f finishedMeanwhile) RecordAgentSetup(ctx context.Context, p *platformstat
 	}
 	f.finish()
 	return errors.New("connection lost")
+}
+
+func TestPostgresAgentSetupNeedsTheTokenListOnlyWithoutAWorkingToken(t *testing.T) {
+	db, chat := chatProjectStore(t), newAgentChat()
+	setup := agentSetup(t, db, chat)
+	chat.listFails = true
+	if code := setup(); code != 502 || projectAgent(t, db)["status"] != "error" || chat.issued != 0 {
+		t.Fatalf("a first setup without the list returned %d, issued %d tokens and left the agent %v", code, chat.issued, projectAgent(t, db))
+	}
+	chat.listFails = false
+	if code := setup(); code != 200 {
+		t.Fatalf("the setup returned %d", code)
+	}
+	chat.listFails, chat.live["token-old"] = true, projectAgentToken
+	code := setup()
+	if agent := projectAgent(t, db); code != 200 || agent["status"] != "provisioning" || agent["activationId"] == nil || agent["lastError"] != nil || chat.issued != 1 || len(chat.live) != 3 {
+		t.Fatalf("a repeat without the list returned %d and left the agent %v, live %v", code, agent, chat.live)
+	}
+}
+
+func TestPostgresAgentOfAProjectArchivedDuringARepeatRunsAgainAfterTheRestore(t *testing.T) {
+	ctx, db, chat, must := t.Context(), chatProjectStore(t), newAgentChat(), mustSucceed(t)
+	setup := agentSetup(t, db, chat)
+	if code := setup(); code != 200 {
+		t.Fatalf("the first setup returned %d", code)
+	}
+	mark := func(status string) {
+		_, err := db.Pool().Exec(ctx, "UPDATE "+db.Schema()+".workspace_projects SET commercial_lifecycle_status = $1 WHERE project_slug = 'app'", status)
+		must(err)
+	}
+	serves := func() bool {
+		p, err := db.Workspaces.GetProject(ctx, "alice", "app")
+		must(err)
+		return usersnapshot.ProjectServes(*p, agentToken(t, db) != "")
+	}
+	chat.onJoin = func() { mark("archived") }
+	if code := setup(); code != 200 || serves() {
+		t.Fatalf("the repeat returned %d, and the archived project's agent runs %t", code, serves())
+	}
+	mark("active")
+	if agent := projectAgent(t, db); !serves() || agent["status"] != "provisioning" || agent["activationId"] == nil {
+		t.Fatalf("after the restore the agent does not run: %v", agent)
+	}
 }
 
 func TestPostgresAgentSetupKeepsATokenThatAnotherWriterStoresMeanwhile(t *testing.T) {

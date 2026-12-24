@@ -295,11 +295,14 @@ func TestPostgresExternalCleanup(t *testing.T) {
 				fmt.Fprint(w, `{"id":"agent","is_bot":true}`)
 				return
 			}
-		case "GET /api/v4/users/stored-foreign", "GET /api/v4/users/stored-shared":
+		case "GET /api/v4/users/stored-foreign", "GET /api/v4/users/stored-shared", "GET /api/v4/users/stored-twin":
 			fmt.Fprint(w, `{"id":"bot","is_bot":true}`)
 			return
 		case "GET /api/v4/bots/agent":
 			fmt.Fprint(w, `{"username":"alice-proj-sample-coach","owner_id":"admin","description":"Octogee project agent for alice/sample"}`)
+			return
+		case "GET /api/v4/bots/stored-twin":
+			fmt.Fprint(w, `{"username":"alice-proj-sample-coach","owner_id":"someone","description":"Project agent"}`)
 			return
 		case "GET /api/v4/bots/half-agent":
 			fmt.Fprint(w, `{"username":"alice-proj-half-coach","owner_id":"admin","description":"Project agent"}`)
@@ -324,7 +327,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 			return
 		case "DELETE /api/v4/users/agent":
 			storedAgentRemains = false
-		case "DELETE /api/v4/users/stored-foreign", "DELETE /api/v4/users/stored-shared", "DELETE /api/v4/users/late-agent", "DELETE /api/v4/users/older-agent":
+		case "DELETE /api/v4/users/stored-foreign", "DELETE /api/v4/users/stored-twin", "DELETE /api/v4/users/stored-shared", "DELETE /api/v4/users/late-agent", "DELETE /api/v4/users/older-agent":
 			t.Errorf("deleted an account that is not proven to be the customer's: %s", r.URL.Path)
 		case "GET /api/v4/bots/foreign-bot":
 			if proofFails {
@@ -393,7 +396,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
  INSERT INTO $schema.user_agent_identities(uid) VALUES ('u1');
  INSERT INTO $schema.channel_identities(channel_provider,channel_installation,external_user_id,owner_kind,owner_id)
  VALUES ('managed','default','coach','agent','u1'),('managed','default','owner','user','u1');
- INSERT INTO $schema.user_secrets(uid,secret_id,channel_host_user_id,personal_token) VALUES ('u1','projectAgentMattermost-sample','agent','synthetic'),('u1','projectAgentMattermost-b-proj-c','stored-shared','synthetic'),('u1','projectAgentMattermost-unused','stored-foreign','synthetic');
+ INSERT INTO $schema.user_secrets(uid,secret_id,channel_host_user_id,personal_token) VALUES ('u1','projectAgentMattermost-sample','agent','synthetic'),('u1','projectAgentMattermost-b-proj-c','stored-shared','synthetic'),('u1','projectAgentMattermost-unused','stored-foreign','synthetic'),('u1','projectAgentMattermost-twin','stored-twin','synthetic');
  INSERT INTO $schema.runtime_secrets(name) VALUES ('byok-alice-openai'),('byosub-u1-google'),('byosub-u2-google');
  INSERT INTO $schema.agent_imports(uid,import_id,kind,status,created_at,updated_at,record) VALUES ('u1','imp','import','done',1,1,'{}');
  `)
@@ -554,7 +557,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 	if receipt := load("d1"); receipt.ReceiptFor("u1") != "verified" {
 		t.Fatal("missing verified completion")
 	}
-	inDoubt(6)
+	inDoubt(7)
 	t.Run("unclaimed signup through worker", func(t *testing.T) {
 		now := time.Now().Add(-time.Minute)
 		d.now = func() time.Time { return now }

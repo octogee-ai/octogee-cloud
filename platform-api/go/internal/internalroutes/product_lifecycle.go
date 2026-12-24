@@ -391,8 +391,10 @@ func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, p *platforms
 	// no token of a newer setup.
 	var left []string
 	if proven {
-		if left, err = d.ChatHost.TokenIDs(ctx, id, projectAgentToken, olderProjectAgentToken); err != nil {
+		if left, err = d.ChatHost.TokenIDs(ctx, id, projectAgentToken, olderProjectAgentToken); err != nil && !works {
 			return errProjectAgent
+		} else if err != nil {
+			slog.WarnContext(ctx, "chat tokens of a project agent could not be listed, so none was revoked", "chatUserId", id, "error", err)
 		}
 	}
 	now := d.millis()

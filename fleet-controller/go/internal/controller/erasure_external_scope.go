@@ -43,7 +43,7 @@ type userCleanup struct {
 func (d *deploymentReconciler) projectBots(ctx context.Context, chat *hosts.MattermostChatHost, c userCleanup) (own []string, doubt map[string]string, err error) {
 	doubt = map[string]string{}
 	var failures []error
-	var ids, created []string
+	var ids, created, names []string
 	for _, id := range c.Agents {
 		if exists, err := chat.UserExists(ctx, id); err != nil {
 			failures = append(failures, err)
@@ -66,12 +66,12 @@ func (d *deploymentReconciler) projectBots(ctx context.Context, chat *hosts.Matt
 		}
 		doubt[id] = name
 		if ours {
-			created = append(created, name)
+			created, names = append(created, id), append(names, name)
 		}
 	}
-	names, err := d.store.OwnAgentNames(ctx, c.UID, c.Slug, created)
-	for id, name := range doubt {
-		if slices.Contains(names, name) {
+	names, err = d.store.OwnAgentNames(ctx, c.UID, c.Slug, names)
+	for _, id := range created {
+		if slices.Contains(names, doubt[id]) {
 			own = append(own, id)
 			delete(doubt, id)
 		}
