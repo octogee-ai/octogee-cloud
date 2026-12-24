@@ -75,6 +75,11 @@ class PoolChart < Minitest::Test
     render(fixture.merge('image' => fixture['image'].sub('octogee/pool','repo/team-a/pool_v1.2')))
   end
 
+  def test_rejects_matching_production_project_and_image
+    render(fixture.merge('projectId' => 'example-prod',
+                         'image' => fixture['image'].sub('example-test', 'example-prod')), reject: true)
+  end
+
   def test_closed_inputs
     [
       ['enabled','false'], ['projectId','example-prod'], ['projectId','other-test'], ['image','registry/image:latest'],

@@ -9,6 +9,24 @@ import unittest
 
 
 class ShutdownTest(unittest.TestCase):
+    def test_startup_rejects_occupied_fixture_before_cleanup(self):
+        import uuid
+        owner = str(uuid.uuid4())
+        with tempfile.TemporaryDirectory(prefix=f"openshell-{owner}-", dir="/tmp") as tmp:
+            work = Path(tmp)
+            (work / "db").mkdir()
+            keep = work / "db" / "existing"
+            keep.write_text("retained")
+            script = Path(__file__).with_name("startup.sh").resolve()
+            # No real database or Docker commands can run in this test.
+            with tempfile.TemporaryDirectory() as tools:
+                (Path(tools) / "python3").symlink_to(sys.executable)
+                result = subprocess.run(["/bin/bash", script, "fixture", "config", tmp, owner],
+                                        env={"PATH": tools}, capture_output=True, timeout=3)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"empty private fixture", result.stderr)
+            self.assertEqual(keep.read_text(), "retained")
+
     def test_detached_database_with_delayed_pid(self):
         from unittest import mock
         import threading
@@ -390,14 +408,32 @@ trap cleanup EXIT
             script = "sleep 30 & echo $! > ready; wait"
             with subprocess.Popen(["bash", "-c", script], cwd=work, start_new_session=True) as job:
                 end = time.monotonic() + 3
-                while not (Path(work) / "ready").exists() and time.monotonic() < end:
-                    time.sleep(0.01)
-                os.kill(job.pid, 9)
-                while not api["exited"](job) and time.monotonic() < end:
-                    time.sleep(0.01)
-                self.assertTrue(api["exited"](job))
-                api["shutdown"]([job])
-                self.assertEqual(job.returncode, -9)
+                ready = Path(work) / "ready"
+
+                def child_running():
+                    rows = subprocess.check_output(["/bin/ps", "-axo", "pid=,pgid=,stat="], timeout=2)
+                    return any(int(pid) == child and int(group) == job.pid and not state.startswith(b"Z")
+                               for pid, group, state in map(bytes.split, rows.splitlines()))
+
+                child = None
+                try:
+                    while (not ready.exists() or not ready.stat().st_size) and time.monotonic() < end:
+                        time.sleep(0.01)
+                    child = int(ready.read_text())
+                    self.assertTrue(child_running())
+                    os.kill(job.pid, 9)
+                    while not api["exited"](job) and time.monotonic() < end:
+                        time.sleep(0.01)
+                    self.assertTrue(api["exited"](job))
+                    api["shutdown"]([job])
+                    self.assertFalse(child_running())
+                    self.assertEqual(job.returncode, -9)
+                finally:
+                    if job.returncode is None or (child and child_running()):
+                        try:
+                            os.killpg(job.pid, 9)
+                        except ProcessLookupError:
+                            pass
 
     def test_foreground_command(self):
         shutdown = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))["shutdown"]

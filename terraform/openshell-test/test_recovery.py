@@ -16,12 +16,14 @@ class Recovery(unittest.TestCase):
                      name="openshell-test-worker-deny-" + d.lower() + "-alpha",
                      **{key: ["0.0.0.0/0"]}) for d, key in (("INGRESS", "sourceRanges"), ("EGRESS", "destinationRanges"))]
         for stale in ("none", "equal", "higher", "partial", "outbound", "g8", "ingress", "egress",
-                      "allow", "disk", "g6", "g7", "unrelated", "matching", "tagged-deny", "source-deny", "source-tag"):
+                      "allow", "disk", "g6", "g7", "unrelated", "matching", "tagged-deny", "source-deny", "source-tag", "source-account"):
             tags = '["worker"]' if stale in ("matching", "tagged-deny") else "[]"
 
             def read(*args):
                 if args[1] == "firewall-rules":
                     rules = [r for r in deny if r["direction"].lower() != stale]
+                    if stale == "source-account":
+                        rules[0] = rules[0] | {"sourceServiceAccounts": [email]}
                     if stale == "outbound":
                         rules[1] = rules[1] | {"sourceRanges": ["192.0.2.0/24"]}
                     if stale == "partial":

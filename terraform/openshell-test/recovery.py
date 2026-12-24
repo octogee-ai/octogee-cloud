@@ -32,7 +32,7 @@ def isolated(request, read):
         if rule.get("allowed") and (account in targets or int(rule["priority"]) < 1):
             return False
         ranges = "sourceRanges" if direction == "INGRESS" else "destinationRanges"
-        if (targets == [account] and not target_tags and not rule.get("sourceTags")
+        if (targets == [account] and not target_tags and not rule.get("sourceTags") and not rule.get("sourceServiceAccounts")
                 and int(rule["priority"]) == 1
                 and rule.get(ranges) == ["0.0.0.0/0"]
                 and all(rule.get(key, ["0.0.0.0/0"]) == ["0.0.0.0/0"]

@@ -9,9 +9,19 @@ if [[ $# == 4 ]]; then
   work=$3
   owner=$4
   [[ "$owner" =~ ^[a-f0-9-]{36}$ && "$work" == /tmp/openshell-"$owner"-* && "${work##*/}" == "${work#/tmp/}" && -d "$work" && ! -L "$work" ]]
-else
+  # Only the supervisor's fresh, private allocation can be disposable.
+  # Reject even hidden contents before installing any teardown handler.
+  python3 -I - "$work" <<'PYTHON' || { echo 'Expected empty private fixture' >&2; exit 1; }
+import os, stat, sys
+fd = os.open(sys.argv[1], os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+info = os.fstat(fd)
+sys.exit(int(info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700 or bool(os.listdir(fd))))
+PYTHON
+elif [[ $# == 2 ]]; then
   work=$(mktemp -d)
   owner=$(cat /proc/sys/kernel/random/uuid)
+else
+  exit 2
 fi
 name="openshell-fixture-$(cat /proc/sys/kernel/random/uuid)"
 container_id=
@@ -55,13 +65,15 @@ if psql -h "$PGHOST" -p "$PGPORT" -X -d postgres -f terraform/openshell-test/boo
 fi
 # Hold a real client open until the nested attempt has returned.
 psql -X -v ON_ERROR_STOP=1 -d openshell_pool_test <<'SQL'
-\! psql -X -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql
+\! psql -X -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql >"$PGHOST/nested.log" 2>&1; echo "$?" >"$PGHOST/nested.status"
 DO $$ BEGIN
   IF EXISTS (SELECT FROM pg_roles WHERE rolname='openshell_pool_app') THEN
     RAISE EXCEPTION 'Enabled login with an existing session';
   END IF;
 END $$;
 SQL
+[[ "$(<"$PGHOST/nested.status")" == 3 ]]
+grep -Fq 'ERROR:  Drain all other sessions before enabling the OpenShell login' "$PGHOST/nested.log"
 psql -h "$PGHOST" -p "$PGPORT" -X -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql
 # The collector test owns a fresh schema and releases it before startup.
 (
