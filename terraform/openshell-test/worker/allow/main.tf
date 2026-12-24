@@ -98,7 +98,7 @@ resource "google_compute_firewall" "allow" {
   }
   lifecycle {
     precondition {
-      condition     = length(var.deny_rule_ids) == 2 && length(distinct(compact([for id in var.deny_rule_ids : trimspace(id)]))) == 2
+      condition     = try(length(var.deny_rule_ids) == 2 && length(distinct(compact([for id in compact(var.deny_rule_ids) : trimspace(id)]))) == 2, false)
       error_message = "Exactly two distinct non-empty permanent deny rules must exist before enabling traffic."
     }
   }

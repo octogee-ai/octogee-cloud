@@ -1090,6 +1090,15 @@ run "reject_whitespace_deny_rule_ids" {
   expect_failures = [google_compute_firewall.allow]
 }
 
+run "reject_null_deny_rule_id" {
+  module { source = "./worker/allow" }
+  providers = { google = google.allow }
+  command   = plan
+  state_key = "allow_null_deny"
+  variables { deny_rule_ids = ["deny-ingress-alpha", null] }
+  expect_failures = [google_compute_firewall.allow]
+}
+
 run "reject_attached_unselected_boot_on_removal" {
   module { source = "./worker" }
   command   = plan
