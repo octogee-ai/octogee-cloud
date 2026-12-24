@@ -181,6 +181,20 @@ func TestExternalCleanupConnector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	aad, err := secretstore.SecretEncryptionContext("user_secrets", "u1", "connector:google:refresh_token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2Payload, err := enc.Encrypt(ctx, "synthetic & test", aad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := decryptGrant(ctx, map[string]string{"ENCRYPTION_ROOT_KEY": key}, v2Payload, aad); err != nil || got != "synthetic & test" {
+		t.Fatalf("decryptGrant v2 AAD failed: got=%q err=%v", got, err)
+	}
+	if _, err := decryptGrant(ctx, map[string]string{"ENCRYPTION_ROOT_KEY": key}, v2Payload, "user_secrets:u2:connector:google:refresh_token"); err == nil {
+		t.Fatal("expected cross-user AAD failure on decryptGrant")
+	}
 	client := &http.Client{Transport: erasureTestTransport(func(r *http.Request) (*http.Response, error) {
 		if r.URL.String() != "https://oauth2.googleapis.com/revoke" || r.Method != "POST" || r.FormValue("token") != "synthetic & test" {
 			t.Fatal("unexpected revocation request")

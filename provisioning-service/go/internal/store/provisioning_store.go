@@ -368,8 +368,8 @@ func (s *ProvisioningStore) Delete(ctx context.Context, uid string, sourceRevisi
 			return apierr.New(409, "work-running", "an attempt is running for this user; ask again when it finishes")
 		}
 		if _, err := tx.Exec(ctx,
-			fmt.Sprintf(`INSERT INTO %s AS d (uid, source_revision) VALUES ($1, $2)
-           ON CONFLICT (uid) DO UPDATE SET source_revision = GREATEST(d.source_revision, EXCLUDED.source_revision)`, t("deleted_sources")),
+			fmt.Sprintf(`INSERT INTO %s AS d (uid, source_revision, deleted_at) VALUES ($1, $2, now())
+           ON CONFLICT (uid) DO UPDATE SET source_revision = GREATEST(d.source_revision, EXCLUDED.source_revision), deleted_at = now()`, t("deleted_sources")),
 			uid, sourceRevision,
 		); err != nil {
 			return err

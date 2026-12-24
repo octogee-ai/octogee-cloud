@@ -107,6 +107,32 @@ describe("chat client — thin broker calls (ZERO PAT handling in the extension)
     });
   });
 
+  it("forwards requestContext on search and history when provided", async () => {
+    const fetchImpl = vi.fn(async () => okJson({ results: [], messages: [], total_returned: 0, has_more: false }));
+    const c = client(fetchImpl);
+    const requestContext = {
+      requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
+      nativeChannelId: "cccccccccccccccccccccccccc",
+      accountId: "alice-coach",
+    };
+
+    await c.search({
+      agentId: "octogee-alice-coach",
+      siteUrl: "https://chat.example",
+      query: "roadmap",
+      requestContext,
+    });
+    await c.history({
+      agentId: "octogee-alice-coach",
+      siteUrl: "https://chat.example",
+      channel: "alice-general",
+      requestContext,
+    });
+
+    expect(JSON.parse((fetchImpl.mock.calls[0][1] as { body: string }).body).requestContext).toEqual(requestContext);
+    expect(JSON.parse((fetchImpl.mock.calls[1][1] as { body: string }).body).requestContext).toEqual(requestContext);
+  });
+
   it("throws not-coach before any network call for an unparseable agent id", async () => {
     const fetchImpl = vi.fn();
     const c = client(fetchImpl);

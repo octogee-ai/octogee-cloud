@@ -1,4 +1,8 @@
-{{- if gt (int (.Values.replicaCount | default 2)) 1 }}
+{{- $replicas := 2 -}}
+{{- if and (hasKey .Values "replicaCount") (ne .Values.replicaCount nil) (ne (.Values.replicaCount | toString) "") -}}
+{{- $replicas = int .Values.replicaCount -}}
+{{- end -}}
+{{- if gt $replicas 1 }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

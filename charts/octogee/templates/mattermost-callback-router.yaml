@@ -184,3 +184,19 @@ spec:
         - protocol: TCP
           port: 3001
     {{- end }}
+{{- if gt $replicas 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: mattermost-callback-router
+  labels:
+    app: mattermost-callback-router
+    {{- include "octogee.labels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      app: mattermost-callback-router
+{{- end }}

@@ -64,7 +64,11 @@ func TestFreshToken(t *testing.T) {
 					t.Fatalf("failed refresh: %s %v", reason, err)
 				}
 			}
-			refresh, err := enc.Decrypt(t.Context(), *s.current.EncryptedRefreshToken, "")
+			refreshAAD, err := ConnectorRefreshTokenAAD("u1", id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			refresh, err := DecryptConnectorSecret(t.Context(), enc, *s.current.EncryptedRefreshToken, refreshAAD)
 			if err != nil || refresh != "rotated" || calls != 1 || s.current.Detail["test"] != true {
 				t.Error("refresh output lost or duplicated")
 			}
@@ -101,5 +105,98 @@ func TestRevokeForDeletion(t *testing.T) {
 	store.current = nil
 	if err := reader.RevokeForDeletion(t.Context(), "u1"); err != nil || calls != 1 {
 		t.Fatal(calls, err)
+	}
+}
+
+func TestConnectorTokenAADBindingAndLegacyV1Fallback(t *testing.T) {
+	enc, err := secretstore.NewRootKeyEncryptor("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Legacy v1 ciphertexts (encrypted with empty context) must still decrypt cleanly and upgrade to v2 AAD on refresh.
+	legacyAccess, err := enc.Encrypt(t.Context(), "legacy-access", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyRefresh, err := enc.Encrypt(t.Context(), "legacy-refresh", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &fakeStore{
+		current: &platformstate.UserSecret{
+			SecretID:              "github",
+			Kind:                  "connector",
+			EncryptedAccessToken:  &legacyAccess,
+			EncryptedRefreshToken: &legacyRefresh,
+			Detail:                map[string]any{"tokens": map[string]any{"expiresAt": int64(200000)}},
+		},
+	}
+	r := Reader{
+		Store:     s,
+		Encryptor: enc,
+		Now:       func() time.Time { return time.UnixMilli(1000) },
+		Getenv:    func(string) string { return "fixture" },
+		Client: &http.Client{Transport: provider(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"access_token":"v2-access","refresh_token":"v2-refresh","expires_in":3600}`)),
+			}, nil
+		})},
+	}
+
+	// 1. Fresh legacy v1 access token decrypts seamlessly.
+	val, reason, err := r.ReadFreshToken(t.Context(), "u1", "github")
+	if err != nil || reason != "" || val != "legacy-access" {
+		t.Fatalf("legacy v1 fresh read failed: val=%q reason=%q err=%v", val, reason, err)
+	}
+
+	// 2. By default (OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE unset), refreshed tokens stay v1 so older pods during a rolling deploy
+	//    or rollback can still decrypt them with empty context!
+	s.current.Detail["tokens"] = map[string]any{"expiresAt": int64(1000)}
+	val, reason, err = r.ReadFreshToken(t.Context(), "u1", "github")
+	if err != nil || reason != "" || val != "v2-access" {
+		t.Fatalf("default rollback-safe refresh failed: val=%q reason=%q err=%v", val, reason, err)
+	}
+	if !strings.HasPrefix(*s.current.EncryptedAccessToken, "aes256gcm:v1:") || !strings.HasPrefix(*s.current.EncryptedRefreshToken, "aes256gcm:v1:") {
+		t.Fatalf("expected default writes to stay aes256gcm:v1: until OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE is enabled, got access=%q refresh=%q", *s.current.EncryptedAccessToken, *s.current.EncryptedRefreshToken)
+	}
+	if oldPodPlain, err := enc.Decrypt(t.Context(), *s.current.EncryptedAccessToken, ""); err != nil || oldPodPlain != "v2-access" {
+		t.Fatalf("expected previous-release pod (empty context) to decrypt default v1 write: %q %v", oldPodPlain, err)
+	}
+
+	// 3. Once OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE=true is enabled, refreshed tokens upgrade to aes256gcm:v2: per-user/connector/column AAD.
+	rAAD := Reader{
+		Store:     s,
+		Encryptor: enc,
+		Now:       r.Now,
+		Client:    r.Client,
+		Getenv: func(k string) string {
+			if k == "OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE" {
+				return "true"
+			}
+			return "fixture"
+		},
+	}
+	s.current.Detail["tokens"] = map[string]any{"expiresAt": int64(1000)}
+	val, reason, err = rAAD.ReadFreshToken(t.Context(), "u1", "github")
+	if err != nil || reason != "" || val != "v2-access" {
+		t.Fatalf("AAD-enabled refresh failed: val=%q reason=%q err=%v", val, reason, err)
+	}
+	if !strings.HasPrefix(*s.current.EncryptedAccessToken, "aes256gcm:v2:") || !strings.HasPrefix(*s.current.EncryptedRefreshToken, "aes256gcm:v2:") {
+		t.Fatalf("expected OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE=true to write aes256gcm:v2:, got access=%q refresh=%q", *s.current.EncryptedAccessToken, *s.current.EncryptedRefreshToken)
+	}
+
+	// 4. Context-aware reader (even with write flag off!) reads v2 tokens for the right user/column and rejects swaps!
+	s.current.Detail["tokens"] = map[string]any{"expiresAt": int64(200000)}
+	if got, reason, err := r.ReadFreshToken(t.Context(), "u1", "github"); err != nil || reason != "" || got != "v2-access" {
+		t.Fatalf("expected v2 reader (with write flag off) to decrypt valid v2 ciphertext: got=%q reason=%q err=%v", got, reason, err)
+	}
+	if _, _, err := r.ReadFreshToken(t.Context(), "u2", "github"); err == nil {
+		t.Fatal("expected cross-user AAD mismatch error when reading u1's connector token as u2")
+	}
+	swapped := *s.current.EncryptedRefreshToken
+	s.current.EncryptedAccessToken = &swapped
+	if _, _, err := r.ReadFreshToken(t.Context(), "u1", "github"); err == nil {
+		t.Fatal("expected cross-column AAD mismatch error when refresh_token ciphertext is swapped into access_token")
 	}
 }

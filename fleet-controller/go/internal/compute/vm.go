@@ -302,15 +302,20 @@ func (c *GCEVmClient) Create(ctx context.Context, opts VmCreateOpts) (*VmDescrip
 	if model == "" {
 		model = ProvisioningStandard
 	}
-	metaItems := make([]map[string]string, 0, len(opts.Metadata))
+	mergedMeta := make(map[string]string)
 	for k, v := range opts.Metadata {
-		metaItems = append(metaItems, map[string]string{"key": k, "value": v})
+		mergedMeta[k] = v
 	}
+	mergedMeta["block-project-ssh-keys"] = "true"
 	if opts.GuestAgentImage != "" {
-		metaItems = append(metaItems, map[string]string{"key": "octogee-guest-agent-image", "value": opts.GuestAgentImage})
+		mergedMeta["octogee-guest-agent-image"] = opts.GuestAgentImage
 	}
 	if opts.GatewayRuntimeRaw != "" {
-		metaItems = append(metaItems, map[string]string{"key": "octogee-gateway-runtime", "value": opts.GatewayRuntimeRaw})
+		mergedMeta["octogee-gateway-runtime"] = opts.GatewayRuntimeRaw
+	}
+	metaItems := make([]map[string]string, 0, len(mergedMeta))
+	for k, v := range mergedMeta {
+		metaItems = append(metaItems, map[string]string{"key": k, "value": v})
 	}
 	bootDiskType := opts.BootDiskType
 	bootDiskSizeGiB := maxInt(opts.BootDiskSizeGiB, 30)
@@ -374,7 +379,7 @@ func (c *GCEVmClient) Create(ctx context.Context, opts VmCreateOpts) (*VmDescrip
 		"networkInterfaces": []map[string]any{netIface},
 		"labels":            opts.Labels,
 		"metadata":          map[string]any{"items": metaItems},
-		"scheduling":        scheduling, "shieldedInstanceConfig": map[string]bool{"enableSecureBoot": false, "enableVtpm": true, "enableIntegrityMonitoring": true},
+		"scheduling":        scheduling, "shieldedInstanceConfig": map[string]bool{"enableSecureBoot": true, "enableVtpm": true, "enableIntegrityMonitoring": true},
 	}
 	if len(opts.Tags) > 0 {
 		payload["tags"] = map[string]any{"items": opts.Tags}
@@ -519,6 +524,9 @@ func (c *GCEVmClient) ClaimStandby(ctx context.Context, zone, name, ownerUID, ga
 	if err != nil || inst == nil {
 		return nil, err
 	}
+	if curOwner := inst.Metadata["octogee-owner-uid"]; curOwner != "" && curOwner != ownerUID {
+		return nil, fmt.Errorf("standby VM %s already owned by another user", name)
+	}
 	curToken := inst.Metadata["octogee-standby-claim-token"]
 	if expectedLeaseToken != "" && curToken != "" && curToken != expectedLeaseToken {
 		return nil, fmt.Errorf("standby VM %s already claimed by another lease", name)
@@ -527,7 +535,7 @@ func (c *GCEVmClient) ClaimStandby(ctx context.Context, zone, name, ownerUID, ga
 	if claimToken == "" {
 		claimToken = fmt.Sprintf("claim-%s-%d", ownerUID, time.Now().UnixMilli())
 	}
-	if err := c.SetMetadata(ctx, zone, name, map[string]string{
+	if err := c.updateMetadata(ctx, zone, name, inst, map[string]string{
 		"octogee-standby-claim-token": claimToken,
 		"octogee-owner-uid":           ownerUID,
 		"gateway-id":                  gatewayID,

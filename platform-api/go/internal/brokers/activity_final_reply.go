@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
@@ -27,7 +28,7 @@ func (d OpenClawRuntimeDeps) finalReply(w http.ResponseWriter, r *http.Request) 
 		server.WriteError(w, 422, "invalid_final_reply")
 		return
 	}
-	err = d.notifyReply(r.Context(), bound.GatewayID, body)
+	err = d.notifyReply(r.Context(), bound, body)
 	switch err {
 	case nil:
 		server.WriteJSON(w, 202, record{"accepted": true})
@@ -38,7 +39,8 @@ func (d OpenClawRuntimeDeps) finalReply(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
-func (d OpenClawRuntimeDeps) notifyReply(ctx context.Context, gw string, b record) error {
+func (d OpenClawRuntimeDeps) notifyReply(ctx context.Context, bound middleware.BoundTenant, b record) error {
+	gw := bound.GatewayID
 	m := sessionRoute.FindStringSubmatch(strField(b, "sessionKey"))
 	if m == nil {
 		return errBinding
@@ -52,7 +54,7 @@ func (d OpenClawRuntimeDeps) notifyReply(ctx context.Context, gw string, b recor
 	if !ok || b["accountId"] != agentAccount(slug, pid) || b["to"] != prefix+m[3] {
 		return errBinding
 	}
-	owner, err := d.agentOwner(ctx, gw, slug)
+	owner, err := d.agentOwnerForBound(ctx, bound, slug)
 	if err != nil {
 		return err
 	}

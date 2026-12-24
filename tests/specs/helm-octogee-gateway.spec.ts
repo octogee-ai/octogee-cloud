@@ -173,6 +173,21 @@ describe("charts/octogee-gateway/ — single-instance rendering", () => {
     );
   });
 
+  it("adds a preStop sleep drain hook on the Shared gateway-edge sidecar so it outlives gateway prestop-flush", () => {
+    const defaultDep = findDoc(helmTemplate(), "Deployment", "octogee-gateway-default") ?? "";
+    const pod = parseDocument(defaultDep).toJS().spec.template.spec;
+    const edge = pod.containers.find((c: { name: string }) => c.name === "gateway-edge");
+    expect(edge.lifecycle?.preStop).toEqual({ exec: { command: ["/bin/sh", "-c", "sleep 12"] } });
+
+    const customDep = findDoc(helmTemplate("octogee-gw-default", { "preStopFlush.timeoutSeconds": "15" }), "Deployment", "octogee-gateway-default") ?? "";
+    const customEdge = parseDocument(customDep).toJS().spec.template.spec.containers.find((c: { name: string }) => c.name === "gateway-edge");
+    expect(customEdge.lifecycle?.preStop).toEqual({ exec: { command: ["/bin/sh", "-c", "sleep 17"] } });
+
+    const disabledDep = findDoc(helmTemplate("octogee-gw-default", { "preStopFlush.enabled": "false" }), "Deployment", "octogee-gateway-default") ?? "";
+    const disabledEdge = parseDocument(disabledDep).toJS().spec.template.spec.containers.find((c: { name: string }) => c.name === "gateway-edge");
+    expect(disabledEdge.lifecycle?.preStop).toBeUndefined();
+  });
+
   it("allows OpenClaw main preview builds to cross non-monotonic build hashes only where the environment opts in", () => {
     const mainBuild = "515369d-oc2026.8.1-main.16c097b2@sha256:abc123";
     const optedInPreview = findDoc(helmTemplate("octogee-gw-preview", {

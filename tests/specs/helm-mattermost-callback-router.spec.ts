@@ -82,4 +82,14 @@ describe("the Mattermost callback router", () => {
     expect(replicasFor({ ...IMAGE, "mattermostCallbackRouter.replicas": "1" })).toBe(1);
     expect(replicasFor({ ...IMAGE, "mattermostCallbackRouter.replicas": "0" })).toBe(0);
   });
+
+  it("renders a PodDisruptionBudget with minAvailable: 1 only when replicas >= 2", () => {
+    const multiOut = chart.helmTemplate({ sets: IMAGE });
+    const pdb = findDoc(multiOut, "PodDisruptionBudget", "mattermost-callback-router");
+    expect(pdb).not.toBeNull();
+    expect((parse(pdb!) as { spec: { minAvailable: number } }).spec.minAvailable).toBe(1);
+
+    expect(findDoc(chart.helmTemplate({ sets: { ...IMAGE, "mattermostCallbackRouter.replicas": "1" } }), "PodDisruptionBudget", "mattermost-callback-router")).toBeNull();
+    expect(findDoc(chart.helmTemplate({ sets: { ...IMAGE, "mattermostCallbackRouter.replicas": "0" } }), "PodDisruptionBudget", "mattermost-callback-router")).toBeNull();
+  });
 });

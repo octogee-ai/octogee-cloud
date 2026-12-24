@@ -34,6 +34,7 @@ type OpenClawRuntimeStore interface {
 type OpenClawRuntimeDeps struct {
 	ReadSizingKey     func(context.Context, string) (string, error)
 	MMInternalURL     string
+	MMHTTPClient      *http.Client
 	ModelLabels       map[string]string
 	Store             OpenClawRuntimeStore
 	DB                *platformstate.Store
@@ -73,7 +74,7 @@ func NewOpenClawRuntimeHandler(deps OpenClawRuntimeDeps) http.Handler {
 			server.WriteError(w, http.StatusNotFound, "not_found")
 			return
 		}
-		if user.Gateway.GatewayID != bound.GatewayID {
+		if user.Gateway.GatewayID != bound.GatewayID || !sharedAssignmentAllowsBroker(r.Context(), deps.Store, bound, user) {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -104,7 +105,7 @@ func NewOpenClawRuntimeHandler(deps OpenClawRuntimeDeps) http.Handler {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		deps.redeem(w, r.Context(), ticketID, bound.GatewayID, purpose, nowFn)
+		deps.redeem(w, r.Context(), ticketID, bound, purpose, nowFn)
 	})
 
 	for _, action := range []string{"agent-identity", "dispatch-context", "session-context", "channel-target", "conversation-target", "direct-conversation-target", "channel-owner"} {
@@ -131,7 +132,7 @@ func NewOpenClawRuntimeHandler(deps OpenClawRuntimeDeps) http.Handler {
 			server.WriteError(w, http.StatusNotFound, "not_found")
 			return
 		}
-		if u.Gateway.GatewayID != bound.GatewayID {
+		if u.Gateway.GatewayID != bound.GatewayID || !sharedAssignmentAllowsBroker(r.Context(), deps.Store, bound, u) {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}

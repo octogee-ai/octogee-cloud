@@ -39,6 +39,7 @@ type SubscriptionFlow struct {
 type ByokBrokerStore interface {
 	GetGatewayRoot(context.Context, string) (*platformstate.GatewayRoot, error)
 	GetFleetRegistry(context.Context, string) (*platformstate.FleetRegistryRecord, error)
+	GetAssignment(context.Context, string, string) (*platformstate.GatewayAssignment, error)
 	ListOperationsForUID(context.Context, string, string, []string) ([]platformstate.OperationRecord, error)
 	SubscriptionSummaries(context.Context, string) ([]map[string]any, error)
 	WithSubscriptionOwner(context.Context, string, bool, func() error) error
@@ -289,6 +290,10 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			server.WriteError(w, http.StatusNotFound, "not_found")
 			return
 		}
+		if !sharedAssignmentAllowsBroker(r.Context(), deps.Store, bound, u) {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
 		var refProvider any
 		providers, err := connectedSubscriptions(r.Context(), deps.Store, uid)
 		if err != nil {
@@ -451,7 +456,7 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			return
 		}
 		user, err := findAssignedUserByAgentID(r.Context(), deps.Store, bound.GatewayID, agentID)
-		if err != nil || !userAllowsInteractive(user) {
+		if err != nil || !userAllowsInteractive(user) || !sharedAssignmentAllowsBroker(r.Context(), deps.Store, bound, user) {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -497,6 +502,10 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			server.WriteError(w, http.StatusNotFound, "not_found")
 			return
 		}
+		if !sharedAssignmentAllowsBroker(r.Context(), deps.Store, bound, owner) {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
 		flowOut := map[string]any{
 			"uid":       data.UID,
 			"gatewayId": data.GatewayID,
@@ -527,6 +536,10 @@ func (p *PlatformStateByokStore) FindUserBySlug(ctx context.Context, slug string
 
 func (p *PlatformStateByokStore) ListUsersByGateway(ctx context.Context, gatewayID string) ([]platformstate.PlatformUserRecord, error) {
 	return p.Store.Users.ListByGateway(ctx, gatewayID, platformstate.IsolatedGatewayFilter{})
+}
+
+func (p *PlatformStateByokStore) GetAssignment(ctx context.Context, gatewayID, uid string) (*platformstate.GatewayAssignment, error) {
+	return p.Store.Gateways.GetAssignment(ctx, gatewayID, uid)
 }
 
 func (p *PlatformStateByokStore) GetModelCredential(ctx context.Context, uid string) (*platformstate.ModelCredentialRecord, error) {

@@ -28,6 +28,12 @@ export class IdentityToolError extends Error {
   }
 }
 
+export interface IdentityRequestContext {
+  requesterSenderId?: string;
+  nativeChannelId?: string;
+  accountId?: string;
+}
+
 export interface SetDefaultAgentIdentityInput {
   workspaceSlug: string;
   agentId: string;
@@ -35,6 +41,7 @@ export interface SetDefaultAgentIdentityInput {
   vibe?: string;
   emoji?: string;
   avatarBase64?: string;
+  requestContext?: IdentityRequestContext;
 }
 
 export interface SetDefaultAgentIdentityResult {

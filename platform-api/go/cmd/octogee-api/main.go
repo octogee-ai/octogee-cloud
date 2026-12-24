@@ -599,7 +599,7 @@ func main() {
 	for _, route := range []string{"/api/agent-models", "/api/agent-models/", "/api/channel-session-models/"} {
 		routesMux.Handle(route, picker)
 	}
-	connectionRoutes := connections.NewHandler(connections.Deps{TriggerCredentialSync: platformDeps.TriggerCredentialSync, Store: store, VerifyToken: userVerifier, Secrets: secrets, Encryptor: encryptor, Reader: connectorReader})
+	connectionRoutes := connections.NewHandler(connections.Deps{TriggerCredentialSync: platformDeps.TriggerCredentialSync, ProductEvents: events.emitEvent, Store: store, VerifyToken: userVerifier, Secrets: secrets, Encryptor: encryptor, Reader: connectorReader})
 	for _, path := range []string{"/api/connect", "/api/model-credentials"} {
 		routesMux.Handle(path, connectionRoutes)
 		routesMux.Handle(path+"/", connectionRoutes)

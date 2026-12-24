@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
@@ -40,6 +41,17 @@ func (d OpenClawRuntimeDeps) agentOwner(ctx context.Context, gw, slug string) (*
 	return u, nil
 }
 
+func (d OpenClawRuntimeDeps) agentOwnerForBound(ctx context.Context, bound middleware.BoundTenant, slug string) (*platformstate.PlatformUserRecord, error) {
+	u, err := d.agentOwner(ctx, bound.GatewayID, slug)
+	if err != nil {
+		return nil, err
+	}
+	if !sharedAssignmentAllowsBroker(ctx, d.Store, bound, u) {
+		return nil, errBinding
+	}
+	return u, nil
+}
+
 func (d OpenClawRuntimeDeps) agentIdentity(ctx context.Context, user *platformstate.PlatformUserRecord, project string) (record, error) {
 	secret, scope := platformstate.DefaultAgentMattermostSecretID, "workspace"
 	slug := val(user.Slug)
@@ -67,10 +79,20 @@ type chatLane struct {
 }
 
 func (d OpenClawRuntimeDeps) lane(ctx context.Context, id string) (*chatLane, error) {
-	if !mmPostIDRe.MatchString(id) || d.DB == nil {
+	if !mmPostIDRe.MatchString(id) || (d.DB == nil && d.Store == nil) {
 		return nil, errMissing
 	}
-	ch, err := d.DB.Workspaces.FindChannelByMattermostID(ctx, id)
+	var ch *platformstate.WorkspaceChannel
+	var err error
+	if finder, ok := d.Store.(interface {
+		FindChannelByMattermostID(context.Context, string) (*platformstate.WorkspaceChannel, error)
+	}); ok {
+		ch, err = finder.FindChannelByMattermostID(ctx, id)
+	} else if d.DB != nil {
+		ch, err = d.DB.Workspaces.FindChannelByMattermostID(ctx, id)
+	} else {
+		return nil, errMissing
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +159,7 @@ func (l *chatLane) target() record {
 	return record{"primaryChannelId": val(l.channel.MattermostChannelID), "channelDocPath": l.doc, "expectedChannelType": "P", "expectedChannelName": l.name, "expectedChannelTeamId": val(l.workspace.MattermostTeamID)}
 }
 
-func (d OpenClawRuntimeDeps) lookupActivity(ctx context.Context, gw, op string, b record) (record, error) {
+func (d OpenClawRuntimeDeps) lookupActivity(ctx context.Context, bound middleware.BoundTenant, op string, b record) (record, error) {
 	agent := strField(b, "agentId")
 	slug, pid, ok := slugFromAgentID(agent)
 	channel := strField(b, "channelId")
@@ -152,7 +174,7 @@ func (d OpenClawRuntimeDeps) lookupActivity(ctx context.Context, gw, op string, 
 		if err != nil {
 			return nil, err
 		}
-		if _, err = d.agentOwner(ctx, gw, lane.slug); err != nil {
+		if _, err = d.agentOwnerForBound(ctx, bound, lane.slug); err != nil {
 			return nil, err
 		}
 		if op == "channel-target" {
@@ -166,7 +188,7 @@ func (d OpenClawRuntimeDeps) lookupActivity(ctx context.Context, gw, op string, 
 	if !ok {
 		return nil, errBinding
 	}
-	user, err := d.agentOwner(ctx, gw, slug)
+	user, err := d.agentOwnerForBound(ctx, bound, slug)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +251,7 @@ func (d OpenClawRuntimeDeps) activityRoute(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	out, err := d.lookupActivity(r.Context(), bound.GatewayID, op, body)
+	out, err := d.lookupActivity(r.Context(), bound, op, body)
 	switch err {
 	case nil:
 		server.WriteJSON(w, 200, out)

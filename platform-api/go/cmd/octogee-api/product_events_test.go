@@ -102,6 +102,9 @@ func checkProductDelivery(t *testing.T, base, ns string) {
 	if err := events.finalReply(t.Context(), "gw", "u", obj{"defaultAgentMmUserId": "a", "channelId": "c", "postId": "p", "message": "fixture", "extra": "omitted"}); err != nil {
 		t.Fatal(err)
 	}
+	if err := events.emitEvent(t.Context(), "connector.disconnected", obj{"uid": "u", "connectorId": "github", "extra": "omitted"}); err != nil {
+		t.Fatal(err)
+	}
 	observer := events.postObserver("true")
 	observer(201, []byte("{}"))
 	observer(200, []byte(`{"id":"p","channel_id":"c","user_id":"u"}`))
@@ -120,9 +123,10 @@ func checkProductDelivery(t *testing.T, base, ns string) {
 		t.Fatalf("chat response altered %d", rec.Code)
 	}
 	want := map[string]obj{
-		provisionedPath:  {"uid": "u", "slug": slug, "mattermostUserId": mm, "first": true},
-		notificationPath: {"uid": "u", "kind": "final-reply", "signal": obj{"defaultAgentMmUserId": "a", "channelId": "c", "postId": "p", "message": "fixture"}},
-		chatPostPath:     {"postId": "p", "channelId": "c", "userId": "u", "rootId": "r", "message": "fixture", "type": ""},
+		provisionedPath:           {"uid": "u", "slug": slug, "mattermostUserId": mm, "first": true},
+		notificationPath:          {"uid": "u", "kind": "final-reply", "signal": obj{"defaultAgentMmUserId": "a", "channelId": "c", "postId": "p", "message": "fixture"}},
+		chatPostPath:              {"postId": "p", "channelId": "c", "userId": "u", "rootId": "r", "message": "fixture", "type": ""},
+		connectorDisconnectedPath: {"uid": "u", "connectorId": "github"},
 	}
 	deadline := time.After(3 * time.Second)
 	for len(want) > 0 {
