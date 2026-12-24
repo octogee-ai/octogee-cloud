@@ -67,6 +67,23 @@ oidc:
   issuer: ""
   audience: ""
   jwksUri: ""
+  revocationProvider: ""
+  revocationUrl: ""
+  checkRevoked: ""
+  revocationCacheTtlMs: ""
+
+cloudSqlProxySidecar:
+  enabled: false
+  connectionName: ""
+  port: 5432
+  healthPort: 9090
+  usePrivateIp: true
+  autoIamAuthn: true
+  image:
+    repository: gcr.io/cloud-sql-connectors/cloud-sql-proxy
+    tag: "2.27.0"
+    digest: "sha256:7d156a5c466e31596afd6c8ed134f19c207a297418392fdad2686524ca4e7a3c"
+  resources: {}
 agentChannelPurposeTemplate: ""
 llmBrokerUrl: ""
 enabledFeatureFlags: ""

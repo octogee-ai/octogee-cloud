@@ -130,7 +130,7 @@ func (d *deploymentReconciler) liveGitHolders(ctx context.Context) (map[string]b
 		Metadata struct{ Continue string }
 		Items    []struct{ Metadata struct{ Name string } }
 	}
-	if err := d.k8s.List(ctx, "/api/v1/namespaces/"+d.namespace+"/pods", nil, &pods); err != nil {
+	if err := d.k8s.List(ctx, "/api/v1/namespaces/"+d.gatewayNS()+"/pods", nil, &pods); err != nil {
 		return nil, err
 	}
 	if pods.Items == nil || pods.Metadata.Continue != "" || len(ids) == 0 {

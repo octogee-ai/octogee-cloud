@@ -242,7 +242,7 @@ func (d *deploymentReconciler) measureSharedPair(ctx context.Context, s migratio
 			}
 			return err
 		}
-		if err = compareProbes(ctx, runner, d.namespace, src, dst, true); err != nil {
+		if err = compareProbes(ctx, runner, d.gatewayNS(), src, dst, true); err != nil {
 			d.storeSharedPair(key, err)
 			return err
 		}
@@ -254,7 +254,7 @@ func (d *deploymentReconciler) measureSharedPair(ctx context.Context, s migratio
 		d.storeSharedPair(key, err)
 		return err
 	}
-	if err = compareProbes(ctx, runner, d.namespace, src, dst, false); err != nil {
+	if err = compareProbes(ctx, runner, d.gatewayNS(), src, dst, false); err != nil {
 		d.storeSharedPair(key, err)
 		return err
 	}

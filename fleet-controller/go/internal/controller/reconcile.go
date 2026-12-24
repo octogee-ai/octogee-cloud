@@ -85,9 +85,9 @@ type deploymentReconciler struct {
 	k8s                       *kube.Client
 	surge                     *surge.SurgeRuntimeClient
 	vm                        compute.VmClient
-	runner                    helm.Runner
-	namespace, chart, chartFP string
-	env                       map[string]string
+	runner                                     helm.Runner
+	namespace, gatewayNamespace, chart, chartFP string
+	env                                        map[string]string
 	beforeWrite               func(context.Context, platformstate.GatewayRoot) error
 	record                    func(context.Context, platformstate.GatewayRoot, helm.UpsertInstanceOpts, bool) error
 	cache                     *kube.FleetInformerCache
@@ -95,6 +95,13 @@ type deploymentReconciler struct {
 	metrics                   *adminapi.MetricsRegistry
 	logger                    *servicelogger.Logger
 	now                       func() time.Time
+}
+
+func (d *deploymentReconciler) gatewayNS() string {
+	if ns := strings.TrimSpace(d.gatewayNamespace); ns != "" {
+		return ns
+	}
+	return d.namespace
 }
 
 func value(p *string) string {
@@ -129,7 +136,7 @@ func (d *deploymentReconciler) releaseOptions(ctx context.Context, root platform
 	}
 	replicas := convergence.DesiredReplicas(root)
 	wait := false
-	opts := helm.UpsertInstanceOpts{Namespace: d.namespace, GatewayID: root.GatewayID, ImageRepository: img.ImageRepository, ImageTag: img.ImageTag, GatewayEdgeImageRepository: edgeRepo, GatewayEdgeImageTag: edgeTag, ServiceAccountName: helm.EffectiveGatewayServiceAccountName(root.GatewayID, value(root.ServiceAccountName)), GatewayContainerSecurityContext: root.GatewayContainerSecurityContext, UserAccess: root.BuilderAccess, ChartPath: d.chart, ValuesFile: d.env["GATEWAY_VALUES_FILE"], ChartFingerprint: d.chartFP, Profile: value(root.Profile), GatewayClass: root.GatewayClass, ImageProfile: convergence.ResolveGatewayImageProfile(root), SizingTier: value(root.SizingTier), Replicas: &replicas, GCPProject: value(root.GCPProject), KMSKeyName: d.env["OCTOGEE_KMS_KEY_NAME"], DeploymentTargetID: d.env["DEPLOYMENT_TARGET_ID"], DeploymentProjectID: d.env["GCP_PROJECT_ID"], GatewayServiceAccount: d.env["GATEWAY_SERVICE_ACCOUNT"], RollStrategy: "surge", WaitForReady: &wait}
+	opts := helm.UpsertInstanceOpts{Namespace: d.gatewayNS(), GatewayID: root.GatewayID, ImageRepository: img.ImageRepository, ImageTag: img.ImageTag, GatewayEdgeImageRepository: edgeRepo, GatewayEdgeImageTag: edgeTag, ServiceAccountName: helm.EffectiveGatewayServiceAccountName(root.GatewayID, value(root.ServiceAccountName)), GatewayContainerSecurityContext: root.GatewayContainerSecurityContext, UserAccess: root.BuilderAccess, ChartPath: d.chart, ValuesFile: d.env["GATEWAY_VALUES_FILE"], ChartFingerprint: d.chartFP, Profile: value(root.Profile), GatewayClass: root.GatewayClass, ImageProfile: convergence.ResolveGatewayImageProfile(root), SizingTier: value(root.SizingTier), Replicas: &replicas, GCPProject: value(root.GCPProject), KMSKeyName: d.env["OCTOGEE_KMS_KEY_NAME"], DeploymentTargetID: d.env["DEPLOYMENT_TARGET_ID"], DeploymentProjectID: d.env["GCP_PROJECT_ID"], GatewayServiceAccount: d.env["GATEWAY_SERVICE_ACCOUNT"], RollStrategy: "surge", WaitForReady: &wait}
 	// A single stable ID scopes the canary across surge revisions. Keep its
 	// settings out of the values file shared by all pods and Builder VMs.
 	if root.GatewayClass == "shared" && root.GatewayID != "" && root.GatewayID == d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_ID"] {
@@ -325,7 +332,7 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 	if err != nil {
 		return err
 	}
-	current, err := d.runner.ReadDeployedInstances(ctx, d.namespace)
+	current, err := d.runner.ReadDeployedInstances(ctx, d.gatewayNS())
 	if err != nil {
 		return err
 	}
@@ -402,7 +409,7 @@ func (d *deploymentReconciler) convergeGateway(ctx context.Context, root platfor
 		current[id] = inst
 	}
 	if keys != nil {
-		if _, err := keys.Sync(ctx, d.namespace, id, value(root.OwnerUID), root.GatewayClass == "isolated", func() error { return d.checkWrite(ctx, root) }); err != nil {
+		if _, err := keys.Sync(ctx, d.gatewayNS(), id, value(root.OwnerUID), root.GatewayClass == "isolated", func() error { return d.checkWrite(ctx, root) }); err != nil {
 			return "model-projection", err
 		}
 	}
@@ -538,7 +545,7 @@ func (d *deploymentReconciler) recordPodPlacements(ctx context.Context, rt *plat
 	}
 	if d.emit != nil {
 		for _, lost := range losses {
-			raw, _ := json.Marshal(map[string]any{"schema": "octogee.gateway-pod-replacement.v1", "recordType": "gateway_pod_replacement", "gatewayId": rt.GatewayID, "observedAt": time.UnixMilli(now).UTC().Format(time.RFC3339Nano), "namespace": d.namespace, "podName": lost.Name, "vacatedPodUid": lost.UID, "replicaSetUid": value(lost.ReplicaSetUID), "nodeName": valueOr(value(lost.NodeName), "unknown"), "instanceId": valueOr(value(lost.InstanceID), "unknown"), "nodePool": valueOr(value(lost.NodePool), "unknown"), "total": next.Total})
+			raw, _ := json.Marshal(map[string]any{"schema": "octogee.gateway-pod-replacement.v1", "recordType": "gateway_pod_replacement", "gatewayId": rt.GatewayID, "observedAt": time.UnixMilli(now).UTC().Format(time.RFC3339Nano), "namespace": d.gatewayNS(), "podName": lost.Name, "vacatedPodUid": lost.UID, "replicaSetUid": value(lost.ReplicaSetUID), "nodeName": valueOr(value(lost.NodeName), "unknown"), "instanceId": valueOr(value(lost.InstanceID), "unknown"), "nodePool": valueOr(value(lost.NodePool), "unknown"), "total": next.Total})
 			d.emit(string(raw))
 		}
 	}

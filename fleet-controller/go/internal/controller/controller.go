@@ -344,6 +344,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 
 	namespace := namespaceFor(env)
+	gatewayNamespace := GatewayNamespaceFor(env)
 	target, authority, err := deploymentAuthority(env, namespace)
 	if err != nil {
 		return nil, err
@@ -384,7 +385,10 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if k8sClient == nil {
 		if cfg, cfgErr := kube.InClusterConfigFromEnv(""); cfgErr == nil {
 			if tr, trErr := kube.NewInClusterTransport(cfg); trErr == nil {
-				ns := cfg.Namespace
+				ns := strings.TrimSpace(env["GATEWAY_NAMESPACE"])
+				if ns == "" {
+					ns = cfg.Namespace
+				}
 				if ns == "" {
 					ns = namespace
 				}
@@ -492,7 +496,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Logger:    logger,
 		Now:       nowFn,
 	})
-	deployments := &deploymentReconciler{routinesDir: "/app/fleet-controller", emit: logFn, releaseEnvironment: releaseEnv, runner: helmRunner, cache: informerCache, store: store, env: env, namespace: namespace, chart: chartPath, chartFP: chartFP, metrics: metrics, logger: logger, now: nowFn}
+	deployments := &deploymentReconciler{routinesDir: "/app/fleet-controller", emit: logFn, releaseEnvironment: releaseEnv, runner: helmRunner, cache: informerCache, store: store, env: env, namespace: namespace, gatewayNamespace: gatewayNamespace, chart: chartPath, chartFP: chartFP, metrics: metrics, logger: logger, now: nowFn}
 	if project := env["GATEWAY_COMPUTE_PROJECT_ID"]; project != "" {
 		deployments.vm = compute.NewGCEVmClient(compute.NewComputeHTTPClient(project, &compute.MetadataTokenProvider{}, nil))
 	}
@@ -730,7 +734,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			ReadSizingKey: readSizingKey,
 			VerifyHome:    deployments.verifyHome,
 			ProvisionGatewayAuthSecret: func(ctx context.Context, id, sa string) error {
-				_, err := authEnsurer.EnsureGatewayAuthSecret(ctx, namespace, id, "", "")
+				_, err := authEnsurer.EnsureGatewayAuthSecret(ctx, gatewayNamespace, id, "", "")
 				return err
 			},
 			Log:      logFn,
@@ -743,10 +747,11 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if len(shortFP) > 12 {
 		shortFP = shortFP[:12]
 	}
-	logFn(fmt.Sprintf("[glm-controller] boot sha=%s oc=%s namespace=%s gatewayChart=%s chartFingerprint=%s",
+	logFn(fmt.Sprintf("[glm-controller] boot sha=%s oc=%s namespace=%s gatewayNamespace=%s gatewayChart=%s chartFingerprint=%s",
 		valueOr(env["BUILD_SHA"], "unknown"),
 		valueOr(env["OPENCLAW_VERSION"], "n/a"),
 		namespace,
+		gatewayNamespace,
 		filepath.Base(chartPath),
 		shortFP,
 	))
@@ -856,7 +861,7 @@ func (rt *Runtime) drain() {
 }
 
 func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heartbeat.PollerDeps {
-	store, namespace, nowFn := d.store, d.namespace, d.now
+	store, namespace, nowFn := d.store, d.gatewayNS(), d.now
 	port := valueOr(d.env["FLEET_CONTROLLER_PORT"], "3003")
 	var records map[string]platformstate.FleetRegistryRecord
 	var isolated map[string]bool

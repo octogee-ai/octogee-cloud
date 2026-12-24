@@ -21,7 +21,7 @@ func (d *deploymentReconciler) installedSharedRelease(ctx context.Context, root 
 	if err != nil {
 		return adminapi.SharedInstallationUnknown
 	}
-	obs, err := d.runner.ReadSharedInstallation(ctx, d.namespace, root.GatewayID, true)
+	obs, err := d.runner.ReadSharedInstallation(ctx, d.gatewayNS(), root.GatewayID, true)
 	if err != nil || obs == nil || obs.SoftwareMatches == nil {
 		return adminapi.SharedInstallationUnknown
 	}
@@ -90,9 +90,9 @@ func confirmedSharedChartChange(opts helm.UpsertInstanceOpts, obs *helm.SharedIn
 func (d *deploymentReconciler) liveSharedSoftware(ctx context.Context, inst helm.HelmInstance) adminapi.SharedInstallationStatus {
 	name := "octogee-gateway-" + inst.GatewayID
 	var live kube.K8sObject
-	if d.cache != nil && d.cache.NamespaceName() == d.namespace && d.cache.HasSynced() {
+	if d.cache != nil && d.cache.NamespaceName() == d.gatewayNS() && d.cache.HasSynced() {
 		for _, obj := range d.cache.ListGatewayDeployments(helm.ReleaseNameForGateway(inst.GatewayID)) {
-			if obj.Metadata.Name == name && obj.Metadata.Namespace == d.namespace {
+			if obj.Metadata.Name == name && obj.Metadata.Namespace == d.gatewayNS() {
 				// DeploymentList items can omit TypeMeta. The informer's collection is
 				// already scoped to apps/v1 Deployments in this namespace.
 				live = obj
@@ -106,7 +106,7 @@ func (d *deploymentReconciler) liveSharedSoftware(ctx context.Context, inst helm
 			}
 		}
 	} else if d.k8s != nil {
-		path, err := kube.ResourcePath("apps/v1", "Deployment", d.namespace, name)
+		path, err := kube.ResourcePath("apps/v1", "Deployment", d.gatewayNS(), name)
 		if err != nil {
 			return adminapi.SharedInstallationUnknown
 		}
@@ -118,7 +118,7 @@ func (d *deploymentReconciler) liveSharedSoftware(ctx context.Context, inst helm
 	} else {
 		return adminapi.SharedInstallationUnknown
 	}
-	if live.APIVersion != "apps/v1" || live.Kind != "Deployment" || live.Metadata.Name != name || live.Metadata.Namespace != d.namespace || live.Metadata.DeletionTimestamp != "" {
+	if live.APIVersion != "apps/v1" || live.Kind != "Deployment" || live.Metadata.Name != name || live.Metadata.Namespace != d.gatewayNS() || live.Metadata.DeletionTimestamp != "" {
 		return adminapi.SharedInstallationUnknown
 	}
 	if !helm.SharedDeploymentImagesMatch(live.Spec, inst) {

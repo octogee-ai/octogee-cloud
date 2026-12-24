@@ -38,6 +38,16 @@ func namespaceFor(env map[string]string) string {
 	return defaultNamespace
 }
 
+// GatewayNamespaceFor returns the namespace in which per-gateway Helm releases
+// and workloads run. When GATEWAY_NAMESPACE is set (isolated gateway fleet
+// namespace), it takes precedence over the control-plane namespace.
+func GatewayNamespaceFor(env map[string]string) string {
+	if ns := strings.TrimSpace(env["GATEWAY_NAMESPACE"]); ns != "" {
+		return ns
+	}
+	return namespaceFor(env)
+}
+
 type registryConfig struct{ ProjectID, Location, Repository string }
 type registryAuthority struct {
 	cfg    registryConfig

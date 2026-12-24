@@ -14,7 +14,7 @@ import (
 
 func (d *deploymentReconciler) freshObservedPods(ctx context.Context, id string, expected []surge.SurgePod) ([]kube.K8sObject, surge.SurgePodSnapshot, error) {
 	var out surge.SurgePodSnapshot
-	list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.namespace, "app=octogee-gateway,gateway-id="+id)
+	list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.gatewayNS(), "app=octogee-gateway,gateway-id="+id)
 	if err != nil {
 		return nil, out, err
 	}

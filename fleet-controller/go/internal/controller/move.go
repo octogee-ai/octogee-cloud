@@ -37,7 +37,7 @@ func (d *deploymentReconciler) migrationWorker(ctx context.Context) (migration.T
 	if d.k8s == nil || w.Client == nil || w.Client.PrivateKey == "" || w.Pod.Name == "" || w.Pod.UID == "" {
 		return w, errors.New("controller identity unavailable")
 	}
-	obj, ok, err := d.k8s.GetResource(ctx, "v1", "Pod", d.namespace, w.Pod.Name)
+	obj, ok, err := d.k8s.GetResource(ctx, "v1", "Pod", d.gatewayNS(), w.Pod.Name)
 	if err != nil {
 		return w, err
 	}
@@ -62,7 +62,7 @@ func (d *deploymentReconciler) movePod(ctx context.Context, id string) (surge.Su
 	return d.readMovePod(ctx, id, false)
 }
 func (d *deploymentReconciler) readMovePod(ctx context.Context, id string, allowHeld bool) (surge.SurgePod, error) {
-	list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.namespace, "app=octogee-gateway,gateway-id="+id)
+	list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.gatewayNS(), "app=octogee-gateway,gateway-id="+id)
 	if err != nil {
 		return surge.SurgePod{}, err
 	}
@@ -83,7 +83,7 @@ func (d *deploymentReconciler) readMovePod(ctx context.Context, id string, allow
 }
 
 func (d *deploymentReconciler) podsHoldNothing(ctx context.Context, id string) (bool, error) {
-	list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.namespace, "app=octogee-gateway,gateway-id="+id)
+	list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.gatewayNS(), "app=octogee-gateway,gateway-id="+id)
 	if err != nil {
 		return false, err
 	}
@@ -647,7 +647,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		if state.Request.To != to || state.Target.GatewayClass != "shared" || !controllerName.MatchString(prior.Name) {
 			return errors.New("invalid old destination")
 		}
-		obj, found, err := d.k8s.GetResource(ctx, "v1", "Pod", d.namespace, prior.Name)
+		obj, found, err := d.k8s.GetResource(ctx, "v1", "Pod", d.gatewayNS(), prior.Name)
 		if err != nil {
 			return err
 		}
@@ -672,7 +672,7 @@ func (d *deploymentReconciler) priorControllerGone(ctx context.Context, task pla
 	if old == nil || !controllerName.MatchString(old.Name) || old.UID == "" {
 		return false, errors.New("controller lease identity missing")
 	}
-	obj, ok, err := d.k8s.GetResource(ctx, "v1", "Pod", d.namespace, old.Name)
+	obj, ok, err := d.k8s.GetResource(ctx, "v1", "Pod", d.gatewayNS(), old.Name)
 	if err != nil || !ok {
 		return !ok && err == nil, err
 	}

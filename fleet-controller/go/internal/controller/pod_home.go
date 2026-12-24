@@ -36,14 +36,14 @@ func (d *deploymentReconciler) ensurePodHome(ctx context.Context, root platforms
 	id := root.GatewayID
 	name := "octogee-gateway-" + id + "-data"
 	const kind = "PersistentVolumeClaim"
-	existing, ok, err := d.k8s.GetResource(ctx, "v1", kind, d.namespace, name)
+	existing, ok, err := d.k8s.GetResource(ctx, "v1", kind, d.gatewayNS(), name)
 	if err != nil {
 		return err
 	}
 	if ok {
 		meta := nestedMap(existing, "metadata")
 		modes, _ := nestedMap(existing, "spec")["accessModes"].([]any)
-		if meta["name"] != name || meta["namespace"] != d.namespace || nestedMap(meta, "labels")["octogee.ai/gateway-id"] != id || meta["deletionTimestamp"] != nil || len(modes) != 1 || modes[0] != "ReadWriteOncePod" {
+		if meta["name"] != name || meta["namespace"] != d.gatewayNS() || nestedMap(meta, "labels")["octogee.ai/gateway-id"] != id || meta["deletionTimestamp"] != nil || len(modes) != 1 || modes[0] != "ReadWriteOncePod" {
 			return fmt.Errorf("isolated gateway %s needs its own ReadWriteOncePod home", id)
 		}
 		return nil
@@ -62,13 +62,13 @@ func (d *deploymentReconciler) ensurePodHome(ctx context.Context, root platforms
 	if err != nil {
 		return err
 	}
-	path, err := kube.ResourcePath("v1", kind, d.namespace, "")
+	path, err := kube.ResourcePath("v1", kind, d.gatewayNS(), "")
 	if err != nil {
 		return err
 	}
 	manifest := map[string]any{
 		"apiVersion": "v1", "kind": kind,
-		"metadata": map[string]any{"name": name, "namespace": d.namespace, "labels": map[string]any{"app.kubernetes.io/managed-by": "glm-controller", "octogee.ai/gateway-id": id}},
+		"metadata": map[string]any{"name": name, "namespace": d.gatewayNS(), "labels": map[string]any{"app.kubernetes.io/managed-by": "glm-controller", "octogee.ai/gateway-id": id}},
 		"spec":     map[string]any{"accessModes": []string{"ReadWriteOncePod"}, "resources": map[string]any{"requests": map[string]any{"storage": fmt.Sprintf("%dGi", size)}}},
 	}
 	if err := d.checkWrite(ctx, root); err != nil {

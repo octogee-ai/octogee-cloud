@@ -44,7 +44,7 @@ func controllingOwner(obj kube.K8sObject, kind string) (kube.OwnerReference, err
 }
 
 func (r *sourceRepair) workload(ctx context.Context) (w recoveryWorkload, err error) {
-	list, err := r.d.k8s.ListResources(ctx, "v1", "Pod", r.d.namespace, "app=octogee-gateway,gateway-id="+r.gw)
+	list, err := r.d.k8s.ListResources(ctx, "v1", "Pod", r.d.gatewayNS(), "app=octogee-gateway,gateway-id="+r.gw)
 	if err != nil {
 		return
 	}
@@ -53,11 +53,11 @@ func (r *sourceRepair) workload(ctx context.Context) (w recoveryWorkload, err er
 	}
 	w.pod = list.Items[0]
 	meta := w.pod.Metadata
-	if meta.Labels["gateway-id"] != r.gw || meta.UID == "" || meta.Namespace != r.d.namespace || meta.DeletionTimestamp != "" || meta.Name == "" || meta.ResourceVersion == "" {
+	if meta.Labels["gateway-id"] != r.gw || meta.UID == "" || meta.Namespace != r.d.gatewayNS() || meta.DeletionTimestamp != "" || meta.Name == "" || meta.ResourceVersion == "" {
 		return w, sourcerecovery.ErrConflict
 	}
 	load := func(kind, name string, out *kube.K8sObject) error {
-		path, e := kube.ResourcePath("apps/v1", kind, r.d.namespace, name)
+		path, e := kube.ResourcePath("apps/v1", kind, r.d.gatewayNS(), name)
 		if e != nil {
 			return e
 		}
@@ -66,7 +66,7 @@ func (r *sourceRepair) workload(ctx context.Context) (w recoveryWorkload, err er
 			return e
 		}
 		m := out.Metadata
-		if !found || m.UID == "" || m.Name != name || m.Namespace != r.d.namespace || m.DeletionTimestamp != "" || m.ResourceVersion == "" || number(out.Spec["replicas"]) != 1 {
+		if !found || m.UID == "" || m.Name != name || m.Namespace != r.d.gatewayNS() || m.DeletionTimestamp != "" || m.ResourceVersion == "" || number(out.Spec["replicas"]) != 1 {
 			return sourcerecovery.ErrConflict
 		}
 		return nil
@@ -235,7 +235,7 @@ func (r *sourceRepair) patchObject(ctx context.Context, kind string, obj kube.K8
 	if err != nil {
 		return err
 	}
-	_, _, err = r.run.Run(ctx, "kubectl", "-n", r.d.namespace, "patch", kind, obj.Metadata.Name, "--type=json", "-p", string(data), "-o", "name")
+	_, _, err = r.run.Run(ctx, "kubectl", "-n", r.d.gatewayNS(), "patch", kind, obj.Metadata.Name, "--type=json", "-p", string(data), "-o", "name")
 	if err != nil {
 		return errors.New("Shared workload patch not acknowledged")
 	}
@@ -274,7 +274,7 @@ func (r *sourceRepair) probe(ctx context.Context, health bool) (recoveryMap, err
 		}
 		script = discoveryDriver + "\nprocess.stdout.write(JSON.stringify(module.exports(" + string(data) + ")));\n"
 	}
-	cmd := exec.CommandContext(ctx, "kubectl", "-n", r.d.namespace, "exec", r.pod.Name, "-c", "gateway", "-i", "--", "node", "--input-type=commonjs", "-", r.op.ID)
+	cmd := exec.CommandContext(ctx, "kubectl", "-n", r.d.gatewayNS(), "exec", r.pod.Name, "-c", "gateway", "-i", "--", "node", "--input-type=commonjs", "-", r.op.ID)
 	cmd.Stdin = strings.NewReader(script)
 	data, e := cmd.Output()
 	if e != nil {

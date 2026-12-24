@@ -388,7 +388,7 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		return finish(err)
 	}
 	id := r.root.GatewayID
-	if d.k8s == nil || d.runner == nil || d.namespace == "" {
+	if d.k8s == nil || d.runner == nil || d.gatewayNS() == "" {
 		return finish(errors.New("retirement services unavailable"))
 	}
 	var external *kube.ModelKeySecretEnsurer
@@ -441,7 +441,7 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		return finish(err)
 	}
 	stage = "helm-uninstall"
-	if err := d.runner.RemoveInstance(ctx, d.namespace, id); err != nil {
+	if err := d.runner.RemoveInstance(ctx, d.gatewayNS(), id); err != nil {
 		return finish(fmt.Errorf("helm uninstall failed: %w", err))
 	}
 	stage = "pod-observation"
@@ -475,7 +475,7 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		}
 		// Sync(false) revokes the issuer grant and removes the model source
 		// and Kubernetes projection, checking custody before each mutation.
-		if _, err := external.Sync(ctx, d.namespace, id, value(source.OwnerUID), false, check); err != nil {
+		if _, err := external.Sync(ctx, d.gatewayNS(), id, value(source.OwnerUID), false, check); err != nil {
 			return finish(err)
 		}
 	} else {
@@ -493,14 +493,14 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		}
 		if resource[0] == "PersistentVolumeClaim" && source.GatewayClass == "isolated" {
 			stage = "home-delete"
-			if err := d.k8s.DeleteOwnedPodHome(ctx, d.namespace, id); err != nil {
+			if err := d.k8s.DeleteOwnedPodHome(ctx, d.gatewayNS(), id); err != nil {
 				errs = append(errs, err)
 			} else {
 				stage = "resources"
 			}
 			continue
 		}
-		if err := d.k8s.DeleteObservedResource(ctx, resource[0], d.namespace, resource[1]); err != nil {
+		if err := d.k8s.DeleteObservedResource(ctx, resource[0], d.gatewayNS(), resource[1]); err != nil {
 			errs = append(errs, err)
 		}
 	}

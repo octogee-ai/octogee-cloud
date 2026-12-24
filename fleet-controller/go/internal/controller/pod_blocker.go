@@ -63,7 +63,7 @@ func (d *deploymentReconciler) podBlocker(ctx context.Context, root platformstat
 	pending := ""
 	if root.Allocation == nil || root.Allocation.EphemeralHomeGiB == nil {
 		name := "octogee-gateway-" + id + "-data"
-		claim, ok, err := d.k8s.GetResource(ctx, "v1", "PersistentVolumeClaim", d.namespace, name)
+		claim, ok, err := d.k8s.GetResource(ctx, "v1", "PersistentVolumeClaim", d.gatewayNS(), name)
 		if err != nil {
 			return "", err
 		}
@@ -76,7 +76,7 @@ func (d *deploymentReconciler) podBlocker(ctx context.Context, root platformstat
 				clusterEvent
 				EventTime string
 			}]
-			if err := d.k8s.List(ctx, "/api/v1/namespaces/"+d.namespace+"/events", map[string]string{"fieldSelector": "involvedObject.kind=PersistentVolumeClaim,involvedObject.name=" + name}, &events); err != nil {
+			if err := d.k8s.List(ctx, "/api/v1/namespaces/"+d.gatewayNS()+"/events", map[string]string{"fieldSelector": "involvedObject.kind=PersistentVolumeClaim,involvedObject.name=" + name}, &events); err != nil {
 				return "", err
 			}
 			var latest, warning string

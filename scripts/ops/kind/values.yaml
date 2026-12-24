@@ -171,6 +171,11 @@ glm-controller:
         API_PUBLIC_URL: http://localhost:3001
         SITE_URL: http://localhost:4321
 
+# Local Kind development opts out of cluster-wide default-deny NetworkPolicies;
+# production/GKE clusters inherit the base chart default (enforceDefaultDeny: true).
+networkPolicy:
+  enforceDefaultDeny: false
+
 gatewayFleet:
   computeClass:
     enabled: false

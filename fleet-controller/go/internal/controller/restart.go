@@ -31,7 +31,7 @@ func (r processRestart) pod(ctx context.Context) (kube.ObjectMeta, error) {
 	if r.d.k8s == nil {
 		return empty, errProcessRestart
 	}
-	l, e := r.d.k8s.ListResources(ctx, "v1", "Pod", r.d.namespace, "app=octogee-gateway,gateway-id="+r.id)
+	l, e := r.d.k8s.ListResources(ctx, "v1", "Pod", r.d.gatewayNS(), "app=octogee-gateway,gateway-id="+r.id)
 	if e != nil {
 		return empty, e
 	}
@@ -40,7 +40,7 @@ func (r processRestart) pod(ctx context.Context) (kube.ObjectMeta, error) {
 	}
 	p := l.Items[0]
 	m := p.Metadata
-	if m.Name == "" || m.UID == "" || m.Namespace != r.d.namespace || m.Labels["gateway-id"] != r.id || m.DeletionTimestamp != "" || p.Status["phase"] != "Running" {
+	if m.Name == "" || m.UID == "" || m.Namespace != r.d.gatewayNS() || m.Labels["gateway-id"] != r.id || m.DeletionTimestamp != "" || p.Status["phase"] != "Running" {
 		return empty, errProcessRestart
 	}
 	return m, nil
@@ -112,7 +112,7 @@ func (r processRestart) send(ctx context.Context, pod string, f recoveryMap) err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 50*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "kubectl", "-n", r.d.namespace, "exec", pod, "-c", "gateway", "-i", "--", "node", "--input-type=commonjs", "-", r.op.ID, "restart", before, strconv.FormatInt(sendBy, 10))
+	cmd := exec.CommandContext(ctx, "kubectl", "-n", r.d.gatewayNS(), "exec", pod, "-c", "gateway", "-i", "--", "node", "--input-type=commonjs", "-", r.op.ID, "restart", before, strconv.FormatInt(sendBy, 10))
 	cmd.Stdin = strings.NewReader(managementDriver)
 	b, e := cmd.Output()
 	var receipt recoveryMap

@@ -341,7 +341,7 @@ func (r *sourceRepair) finish(ctx context.Context, w recoveryWorkload, proof rec
 func (r *sourceRepair) checkResumed(dep kube.K8sObject, receipt recoveryMap) error {
 	id := nestedMap(receipt, "workload")
 	m := dep.Metadata
-	if m.Name != "octogee-gateway-"+r.gw || m.Name != id["deploymentName"] || m.UID == "" || m.UID != id["deploymentUid"] || m.Namespace != r.d.namespace || m.ResourceVersion == "" || m.DeletionTimestamp != "" || number(dep.Spec["replicas"]) != 1 || dep.Spec["paused"] == true {
+	if m.Name != "octogee-gateway-"+r.gw || m.Name != id["deploymentName"] || m.UID == "" || m.UID != id["deploymentUid"] || m.Namespace != r.d.gatewayNS() || m.ResourceVersion == "" || m.DeletionTimestamp != "" || number(dep.Spec["replicas"]) != 1 || dep.Spec["paused"] == true {
 		return sourcerecovery.ErrConflict
 	}
 	_, err := recoveryPatch(dep, true, r.images, r.images)
@@ -358,7 +358,7 @@ func (r *sourceRepair) resume(ctx context.Context, receipt recoveryMap) error {
 	if drainingRepairInput(r.input) {
 		return r.settleDraining(ctx)
 	}
-	path, e := kube.ResourcePath("apps/v1", "Deployment", r.d.namespace, "octogee-gateway-"+r.gw)
+	path, e := kube.ResourcePath("apps/v1", "Deployment", r.d.gatewayNS(), "octogee-gateway-"+r.gw)
 	if e != nil {
 		return e
 	}

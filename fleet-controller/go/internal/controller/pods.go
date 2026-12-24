@@ -86,7 +86,7 @@ func expiredServingSharedHeartbeat(root platformstate.GatewayRoot, rt *platforms
 }
 
 func (d *deploymentReconciler) currentSharedTargetPod(ctx context.Context, id string, pods []kube.K8sObject) (string, error) {
-	depPath, err := kube.ResourcePath("apps/v1", "Deployment", d.namespace, "octogee-gateway-"+id)
+	depPath, err := kube.ResourcePath("apps/v1", "Deployment", d.gatewayNS(), "octogee-gateway-"+id)
 	if err != nil {
 		return "", err
 	}
@@ -96,7 +96,7 @@ func (d *deploymentReconciler) currentSharedTargetPod(ctx context.Context, id st
 		return "", err
 	}
 	if !found || dep.Metadata.UID == "" || dep.Metadata.Name != "octogee-gateway-"+id ||
-		dep.Metadata.Namespace != "" && dep.Metadata.Namespace != d.namespace || dep.Metadata.DeletionTimestamp != "" ||
+		dep.Metadata.Namespace != "" && dep.Metadata.Namespace != d.gatewayNS() || dep.Metadata.DeletionTimestamp != "" ||
 		dep.Spec["replicas"] != nil && number(dep.Spec["replicas"]) != 1 {
 		return "", errors.New("ambiguous shared deployment")
 	}
@@ -113,7 +113,7 @@ func (d *deploymentReconciler) currentSharedTargetPod(ctx context.Context, id st
 	if err != nil || depRev <= 0 {
 		return "", errors.New("missing shared deployment revision")
 	}
-	rsList, err := d.k8s.ListResources(ctx, "apps/v1", "ReplicaSet", d.namespace, "app=octogee-gateway,gateway-id="+id)
+	rsList, err := d.k8s.ListResources(ctx, "apps/v1", "ReplicaSet", d.gatewayNS(), "app=octogee-gateway,gateway-id="+id)
 	if err != nil {
 		return "", err
 	}
@@ -129,7 +129,7 @@ func (d *deploymentReconciler) currentSharedTargetPod(ctx context.Context, id st
 		if ownerErr != nil || owner.UID != dep.Metadata.UID || owner.Name != dep.Metadata.Name {
 			continue
 		}
-		if rs.Metadata.Name == "" || rs.Metadata.UID == "" || rs.Metadata.Namespace != "" && rs.Metadata.Namespace != d.namespace {
+		if rs.Metadata.Name == "" || rs.Metadata.UID == "" || rs.Metadata.Namespace != "" && rs.Metadata.Namespace != d.gatewayNS() {
 			return "", errors.New("invalid shared replica set")
 		}
 		revText := rs.Metadata.Annotations["deployment.kubernetes.io/revision"]

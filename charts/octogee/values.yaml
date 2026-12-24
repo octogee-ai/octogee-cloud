@@ -12,6 +12,7 @@ global:
   customerHostingProjectId: ""
   logLevel: "info"
   logKeepLongIdentifiers: false
+  gatewayNamespace: ""
   agentStoreCells: {}
   computer:
     testHomeArchiveGrant: ""
@@ -89,20 +90,26 @@ previewGateway:
 # ── cloud-sql-proxy ─────────────────────────────────────────────────────────
 cloud-sql-proxy:
   enabled: false
+  replicas: 2
+  minAvailable: 1
   image:
     repository: gcr.io/cloud-sql-connectors/cloud-sql-proxy
     tag: "2.27.0"
     digest: "sha256:7d156a5c466e31596afd6c8ed134f19c207a297418392fdad2686524ca4e7a3c"
   connectionName: ""
   usePrivateIp: true
+  autoIamAuthn: false
+  extraInstances: []
   serviceAccountName: octogee-api
   resources:
     requests:
-      cpu: 50m
-      memory: 64Mi
+      cpu: 100m
+      memory: 256Mi
+      ephemeral-storage: 64Mi
     limits:
-      cpu: 200m
-      memory: 128Mi
+      cpu: 500m
+      memory: 512Mi
+      ephemeral-storage: 128Mi
 
 # ── mattermost ──────────────────────────────────────────────────────────────
 mattermost:
@@ -273,6 +280,10 @@ gateway-edge:
 # preview Ingress. Defaults below are overridden
 # per env in values.{test,prod}.yaml.
 gatewayFleet:
+  isolatedNamespace:
+    enabled: false
+    name: ""
+    extraIngressPeerApps: []
   computeClass:
     enabled: false
     name: octogee-gateway
@@ -318,7 +329,7 @@ builderBalloon:
 networkPolicy:
   agentStorePostgresCidr: ""
   platformStatePostgresCidr: ""
-  enforceDefaultDeny: false
+  enforceDefaultDeny: true
   nodeLocalDnsCidr: 169.254.20.10/32
   controlPlaneCidr: ""
   privateServicesCidr: ""

@@ -73,7 +73,7 @@ func (d *deploymentReconciler) holdPending(ctx context.Context, root platformsta
 	if err := d.checkWrite(ctx, root); err != nil {
 		return true, err
 	}
-	if _, err := d.runner.RecoverRelease(ctx, d.namespace, id); err != nil {
+	if _, err := d.runner.RecoverRelease(ctx, d.gatewayNS(), id); err != nil {
 		return true, err
 	}
 	delete(pending, id)
