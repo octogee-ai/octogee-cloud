@@ -145,6 +145,32 @@ func TestPostgresSharedMovesPauseUsersOnlyWhenTheyLeaveNext(t *testing.T) {
 		finish(t, m[3])
 	})
 
+	t.Run("users keep their turn through a long wait", func(t *testing.T) {
+		m, d, pass := setup(t, "a", "a", "a", "a", "a", "a")
+		leave(t, d, m[0])
+		leave(t, d, m[1])
+		for _, f := range m[2:5] {
+			waits(t, d, f)
+			pass(time.Second)
+		}
+		pass(3 * time.Minute)
+		finish(t, m[0])
+		waits(t, d, m[4])
+		waits(t, d, m[3])
+		leave(t, d, m[2])
+		pass(3 * time.Minute)
+		finish(t, m[1])
+		waits(t, d, m[5])
+		waits(t, d, m[4])
+		leave(t, d, m[3])
+		finish(t, m[2])
+		pass(10 * time.Second)
+		waits(t, d, m[5])
+		leave(t, d, m[4])
+		finish(t, m[3])
+		finish(t, m[4])
+	})
+
 	t.Run("a user on another gateway does not wait", func(t *testing.T) {
 		m, d, _ := setup(t, "a", "a", "b")
 		leave(t, d, m[0])

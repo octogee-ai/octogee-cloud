@@ -416,7 +416,7 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			}, nil
 		})
 		if err != nil {
-			slog.ErrorContext(r.Context(), "agent model token was not issued", "gatewayId", bound.GatewayID, "provider", provider, "purpose", purpose, "err", err)
+			slog.ErrorContext(r.Context(), "agent model token was not issued", "gatewayId", bound.GatewayID, "err", err)
 			server.WriteError(w, http.StatusServiceUnavailable, "token_issue_failed")
 			return
 		}

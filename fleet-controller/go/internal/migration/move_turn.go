@@ -21,8 +21,9 @@ func waitsToPause(op platformstate.OperationRecord) bool {
 
 // nextToLeave holds a move before it pauses its user. A gateway removes one
 // user's agents at a time, so a user paused earlier would only wait for the
-// others. One user may be paused while another is being removed. A move without
-// progress for removalLimit no longer holds the others.
+// others. One user may be paused while another is being removed. A move that
+// neither progressed nor asked for its turn for removalLimit no longer holds
+// the others.
 func (m *moveSession) nextToLeave(ctx context.Context) (bool, error) {
 	moves, err := m.Worker.DB.Journal.ListOperationsByKind(ctx, "migrate-user", "running")
 	if err != nil {
@@ -34,7 +35,7 @@ func (m *moveSession) nextToLeave(ctx context.Context) (bool, error) {
 	for _, other := range moves {
 		if other.ID == m.Operation.ID || other.Input["fromGatewayId"] != m.Request.From || other.CutoverCommittedAt != nil || other.CancellationRequestedAt != nil ||
 			other.StallPark != nil && other.StallPark["resumedAt"] == nil ||
-			other.LastProgressAt == nil || now-*other.LastProgressAt >= removalLimit.Milliseconds() {
+			now-lastSeen(other) >= removalLimit.Milliseconds() {
 			continue
 		}
 		switch currentStep(other)["name"] {
@@ -53,6 +54,17 @@ func (m *moveSession) nextToLeave(ctx context.Context) (bool, error) {
 	op := m.Operation
 	return false, m.Worker.DB.Journal.PatchOperation(ctx, op.ID, map[string]any{"waitingOn": waitForRemoval, "nextAttemptAt": now + removalPoll.Milliseconds()},
 		&platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
+}
+
+func lastSeen(op platformstate.OperationRecord) int64 {
+	at := int64(0)
+	if op.LastProgressAt != nil {
+		at = *op.LastProgressAt
+	}
+	if op.WaitingOn != nil && *op.WaitingOn == waitForRemoval && op.NextAttemptAt != nil {
+		at = max(at, *op.NextAttemptAt)
+	}
+	return at
 }
 
 func currentStep(op platformstate.OperationRecord) map[string]any {
