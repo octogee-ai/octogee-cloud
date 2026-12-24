@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
@@ -113,6 +114,8 @@ type Server struct {
 	logger         *logging.Logger
 	metrics        *metrics.EdgeMetrics
 	wsRouter       *ws.UpgradeRouter
+	wsTracker      *ws.ConnTracker
+	draining       atomic.Bool
 	trustHops      int
 	allowedOrigins []string
 	gatewayID      string
@@ -623,7 +626,10 @@ func New(cfg Config) (*Server, error) {
 		}
 	}
 
+	wsTracker := ws.NewConnTracker()
 	wsRouter := ws.NewUpgradeRouter()
+	wsRouter.SetTracker(wsTracker)
+	cp.SetWSTracker(wsTracker)
 	allowWSOrigin := func(origin string, hasOrigin bool) bool {
 		return auth.IsAllowedWSOrigin(origin, hasOrigin, getenv)
 	}
@@ -694,6 +700,7 @@ func New(cfg Config) (*Server, error) {
 		logger:         logger,
 		metrics:        edgeMetrics,
 		wsRouter:       wsRouter,
+		wsTracker:      wsTracker,
 		trustHops:      trustHops,
 		allowedOrigins: allowedOrigins,
 		gatewayID:      gatewayID,
@@ -756,6 +763,15 @@ func New(cfg Config) (*Server, error) {
 		}
 		if (path == "/health" || path == "/api/health") && r.Method == http.MethodGet {
 			w.Header().Set("Content-Type", "application/json")
+			if srv.draining.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"status":    "draining",
+					"service":   "gateway-edge",
+					"timestamp": time.Now().UTC().Format(time.RFC3339),
+				})
+				return
+			}
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]string{
 				"status":    "ok",
@@ -958,6 +974,12 @@ func New(cfg Config) (*Server, error) {
 
 	srv.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			if srv.draining.Load() {
+				w.Header().Set("Retry-After", "2")
+				w.Header().Set("Connection", "close")
+				http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+				return
+			}
 			origURL := r.URL.Path
 			if cp.HandleWSUpgrade(w, r) {
 				return
@@ -969,6 +991,12 @@ func New(cfg Config) (*Server, error) {
 			logger.Warn(fmt.Sprintf("[ws-upgrade] no route matched — 404 strippedPath=%s originalUrl=%s",
 				chatproxy.RedactWSPath(stripped), chatproxy.RedactWSPath(origURL)), nil)
 			http.Error(w, "Not Found", http.StatusNotFound)
+			return
+		}
+		if srv.draining.Load() && chatproxy.StripGatewayPrefix(r.URL.Path) == "/healthz" && r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":"draining"}`))
 			return
 		}
 		if r.URL.Path == voice.VoiceEventRelayPath && voiceRelay != nil {
@@ -1013,6 +1041,15 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) WSRouter() *ws.UpgradeRouter {
 	return s.wsRouter
+}
+
+func (s *Server) BeginDrain() {
+	s.draining.Store(true)
+}
+
+func (s *Server) Drain(ctx context.Context) int {
+	s.BeginDrain()
+	return s.wsTracker.Drain(ctx, "server shutting down")
 }
 
 func (s *Server) StartBackground(ctx context.Context) {

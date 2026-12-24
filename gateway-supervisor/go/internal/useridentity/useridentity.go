@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -150,8 +149,7 @@ func Execute(ctx context.Context, deps Dependencies) int {
 		broker = deps.NewBroker(gatewayID)
 	} else {
 		broker = fleetbroker.NewClient(gatewayID, "", fleetbroker.ClientOptions{
-			LookupEnv:  lookup,
-			HTTPClient: &http.Client{},
+			LookupEnv: lookup,
 		})
 	}
 

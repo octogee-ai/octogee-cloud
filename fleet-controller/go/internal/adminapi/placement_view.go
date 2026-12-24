@@ -13,6 +13,19 @@ import (
 
 const placementRecentOperations = 200
 
+// A short park can leave the old "ready" sample inside the heartbeat TTL.
+// GCE updates startedAt on resume even when OpenClaw keeps the same process.
+// Match the channel readiness broker: require an observed RUNNING state.
+// A missing or transitional power state cannot confirm this wake.
+func waitingForVMHeartbeat(rt *platformstate.FleetRegistryRecord) bool {
+	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Heartbeat["status"] != "ready" {
+		return false
+	}
+	started, ok := parseJSONNumberInt64(rt.VM["startedAt"])
+	at, reported := parseJSONNumberInt64(rt.Heartbeat["lastHeartbeatAt"])
+	return rt.VM["status"] != "RUNNING" || !ok || started <= 0 || !reported || at < started
+}
+
 func gatewayTelemetry(root platformstate.GatewayRoot, rt platformstate.FleetRegistryRecord, now int64) (string, any, any, []any) {
 	heartbeat := rt.Heartbeat
 	mounted, _ := heartbeat["mountedCustomers"].([]any)
@@ -41,7 +54,7 @@ func gatewayTelemetry(root platformstate.GatewayRoot, rt platformstate.FleetRegi
 		status = "booting"
 	case ok && now-at > gatewayUnreachableAfterMs:
 		status = "unreachable"
-	case status == "":
+	case status == "" || waitingForVMHeartbeat(&rt):
 		status = "booting"
 		if root.DesiredStatus == "draining" {
 			status = "draining"
@@ -216,7 +229,7 @@ func (g *placementGateway) status(now int64) string {
 	if at, ok := parseJSONNumberFloat64(g.heartbeat["lastHeartbeatAt"]); ok && float64(now)-at > float64(gatewayUnreachableAfterMs) {
 		return "unreachable"
 	}
-	if status, ok := g.heartbeat["status"].(string); ok {
+	if status, ok := g.heartbeat["status"].(string); ok && !waitingForVMHeartbeat(g.runtime) {
 		return status
 	}
 	return requestedGatewayStatus(desired)

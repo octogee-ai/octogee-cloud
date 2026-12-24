@@ -1,5 +1,5 @@
 {
-  "sourceSha": "3b7495c98e95ef9f10f8bedf533c84a485f603d1",
+  "sourceSha": "4a30ed538942b84d48513c9b742a5887acab01da",
   "family": "state",
   "routines": {},
   "triggers": {},
@@ -1237,6 +1237,12 @@
     "constraint:web_push_approval_deliveries:web_push_approval_deliveries_subscription_id_fkey": [
       "021f06c2e5c2cd97df01467aac955e4a8fd8db910e1853ea76b0b5dffebfaf9e"
     ],
+    "constraint:web_push_subscription_openclaw_id_grants:web_push_subscription_openclaw_id_grants_pkey": [
+      "355de8c1c1300a2e9ce0f935d231a2801324dd6c7e9ed7cadf448bbf3fb7d7c0"
+    ],
+    "constraint:web_push_subscription_openclaw_id_grants:web_push_subscription_openclaw_id_grants_subscription_id_fkey": [
+      "8c57d90dde7c6b7459e656ce7cf8325933644d7c82e48d9bafb50448e5ea8f57"
+    ],
     "constraint:web_push_subscriptions:web_push_subscriptions_pkey": [
       "c81528932b99f38253ba89e3edbfba6e2a19dd534e6eacc717cee6ddffd30138"
     ],
@@ -2427,6 +2433,9 @@
     ],
     "index:web_push_approval_deliveries:web_push_approval_deliveries_pkey": [
       "8d11f5ea76fa93a7b1c906f712582ea449b017fa740f3e9e80ee4bb850c52e84"
+    ],
+    "index:web_push_subscription_openclaw_id_grants:web_push_subscription_openclaw_id_grants_pkey": [
+      "399e44e45f984916b17833ce2677a45066af098cf3f786850c45c1422bf9d706"
     ],
     "index:web_push_subscriptions:idx_web_push_subscriptions_updated": [
       "ef8e98465641d4674fe45446e9b659ff478d89edbec435cae9528daae7c0605b"

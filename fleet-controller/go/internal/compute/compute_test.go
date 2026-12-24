@@ -380,3 +380,73 @@ func TestPreemptionUsesExactInstanceAndLatestInsertAcrossPages(t *testing.T) {
 		t.Fatalf("latest preemption: %v %v", got, err)
 	}
 }
+
+func TestVmCreateDefaultsBootDiskToPdBalancedAndHonorsExplicitOverride(t *testing.T) {
+	var seenBootTypes []string
+	var seenBootSizes []any
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		p := req.URL.Path
+		switch {
+		case strings.HasSuffix(p, "/instances") && req.Method == http.MethodPost:
+			var body map[string]any
+			_ = json.NewDecoder(req.Body).Decode(&body)
+			disks := body["disks"].([]any)
+			boot := disks[0].(map[string]any)["initializeParams"].(map[string]any)
+			diskType, _ := boot["diskType"].(string)
+			seenBootTypes = append(seenBootTypes, diskType)
+			seenBootSizes = append(seenBootSizes, boot["diskSizeGb"])
+			return jsonResp(200, ComputeOperation{Name: "op-create", Status: "DONE"}), nil
+		case strings.Contains(p, "/operations/"):
+			return jsonResp(200, ComputeOperation{Name: "op-create", Status: "DONE"}), nil
+		case strings.Contains(p, "/instances/") && req.Method == http.MethodGet:
+			return jsonResp(200, map[string]any{
+				"id":          "42",
+				"name":        "vm-boot",
+				"zone":        "zones/us-central1-a",
+				"status":      "RUNNING",
+				"machineType": "zones/us-central1-a/machineTypes/e2-standard-2",
+			}), nil
+		}
+		return jsonResp(404, nil), nil
+	})
+	httpClient := NewComputeHTTPClient("example-gcp-project", StaticTokenProvider{Token: "tok"}, rt)
+	httpClient.PollInterval = time.Millisecond
+	vmClient := NewGCEVmClient(httpClient)
+
+	if _, err := vmClient.Create(t.Context(), VmCreateOpts{
+		Name:            "vm-default",
+		Zone:            "us-central1-a",
+		MachineType:     "e2-standard-2",
+		BootImage:       "projects/octogee/global/images/vm-os-1",
+		BootDiskSizeGiB: 80,
+	}); err != nil {
+		t.Fatalf("default boot disk create failed: %v", err)
+	}
+	if _, err := vmClient.Create(t.Context(), VmCreateOpts{
+		Name:            "vm-ssd",
+		Zone:            "us-central1-a",
+		MachineType:     "e2-standard-2",
+		BootImage:       "projects/octogee/global/images/vm-os-1",
+		BootDiskSizeGiB: 80,
+		BootDiskType:    "pd-ssd",
+	}); err != nil {
+		t.Fatalf("explicit pd-ssd create failed: %v", err)
+	}
+	if _, err := vmClient.Create(t.Context(), VmCreateOpts{
+		Name:            "vm-invalid",
+		Zone:            "us-central1-a",
+		MachineType:     "e2-standard-2",
+		BootImage:       "projects/octogee/global/images/vm-os-1",
+		BootDiskSizeGiB: 80,
+		BootDiskType:    "pd-extreme",
+	}); err == nil {
+		t.Fatal("invalid boot disk type accepted")
+	}
+
+	if len(seenBootTypes) != 2 || seenBootTypes[0] != "zones/us-central1-a/diskTypes/pd-balanced" || seenBootTypes[1] != "zones/us-central1-a/diskTypes/pd-ssd" {
+		t.Fatalf("unexpected boot disk types: %v", seenBootTypes)
+	}
+	if seenBootSizes[0] != "80" || seenBootSizes[1] != "80" {
+		t.Fatalf("unexpected boot disk sizes: %v", seenBootSizes)
+	}
+}

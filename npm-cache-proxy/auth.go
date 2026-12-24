@@ -47,12 +47,14 @@ type CapabilityAuthorizer struct {
 	httpClient *http.Client
 }
 
+var defaultAuthHTTPClient = &http.Client{Timeout: 10 * time.Second}
+
 func NewCapabilityAuthorizer(apiURL, tokenPath string, httpClient *http.Client) *CapabilityAuthorizer {
 	if tokenPath == "" {
 		tokenPath = defaultProjectedAPITokenPath
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{}
+		httpClient = defaultAuthHTTPClient
 	}
 	return &CapabilityAuthorizer{
 		apiURL:     strings.TrimRight(apiURL, "/"),
@@ -160,7 +162,7 @@ type pendingTokenFetch struct {
 
 func NewArtifactTokenProvider(httpClient *http.Client) *ArtifactTokenProvider {
 	if httpClient == nil {
-		httpClient = &http.Client{}
+		httpClient = defaultAuthHTTPClient
 	}
 	metadataBase := resolveMetadataBaseURL(os.Getenv("GCE_METADATA_HOST"))
 	return &ArtifactTokenProvider{

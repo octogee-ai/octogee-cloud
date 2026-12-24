@@ -232,6 +232,8 @@ func defaultSleep(ctx context.Context, d time.Duration) {
 	}
 }
 
+var defaultHealthzClient = &http.Client{Timeout: 2 * time.Second}
+
 func defaultProbeHealthz(ctx context.Context) bool {
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -239,7 +241,7 @@ func defaultProbeHealthz(ctx context.Context) bool {
 	if err != nil {
 		return false
 	}
-	resp, err := (&http.Client{}).Do(req)
+	resp, err := defaultHealthzClient.Do(req)
 	if err != nil {
 		return false
 	}

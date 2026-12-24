@@ -779,6 +779,7 @@ func HoldNormalOpenClaw(ctx context.Context, openclawDir string, socketOverride 
 		sock = socketOverride[0]
 	}
 	client := &http.Client{
+		Timeout: 15 * time.Second,
 		Transport: &http.Transport{
 			DisableKeepAlives: true,
 			DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {

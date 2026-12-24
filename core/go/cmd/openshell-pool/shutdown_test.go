@@ -1,3 +1,5 @@
+//go:build unix
+
 package main
 
 import (
@@ -15,6 +17,10 @@ import (
 
 func TestBoundedFinalCleanup(t *testing.T) {
 	if mode := os.Getenv("OPENSHELL_TEST_STUCK_CLEANUP"); mode != "" {
+		if mode == "handshake" {
+			TestReportConnectionsLeaveRenewalCapacity(t)
+			return
+		}
 		if mode == "fatal" {
 			// Exercise the final log after the forced drain and deferred
 			// pool cleanup. The empty pool opens no connections.
@@ -49,7 +55,7 @@ func TestBoundedFinalCleanup(t *testing.T) {
 		awaitCleanup(&handlers, stopped)
 		os.Exit(3)
 	}
-	for _, mode := range []string{"handler", "queue", "database", "fatal"} {
+	for _, mode := range []string{"handler", "queue", "database", "fatal", "handshake"} {
 		t.Run(mode, func(t *testing.T) {
 			if mode == "database" && os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
 				t.Skip("requires isolated PostgreSQL")
@@ -83,6 +89,12 @@ func TestBoundedFinalCleanup(t *testing.T) {
 			requireOK(t, syscall.SetNonblock(fd, false))
 			cmd.Stderr = pipe
 			out, err := cmd.Output()
+			if mode == "handshake" {
+				if err != nil {
+					t.Fatalf("handshake admission: %v %s", err, out)
+				}
+				return
+			}
 			var exited *exec.ExitError
 			if ctx.Err() != nil || !errors.As(err, &exited) || exited.ExitCode() != 124 {
 				t.Fatalf("stuck %s: %v %s", mode, err, out)

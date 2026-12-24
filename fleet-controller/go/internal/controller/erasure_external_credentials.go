@@ -133,11 +133,15 @@ func (d *deploymentReconciler) revokeUserCredentials(ctx context.Context, job pl
 	}
 	credentialErr := d.cleanupCredentials(ctx, c, false)
 	var chatErr error
-	if len(c.Agents) > 0 {
+	if len(c.Agents)+len(c.Projects) > 0 {
 		chat, e := d.cleanupChat()
 		chatErr = e
 		if e == nil {
-			chatErr = chat.Erase(ctx, hosts.ChannelEraseSpec{UserIDs: c.Agents})
+			bots, doubt, e := d.projectBots(ctx, chat, c)
+			for id, name := range doubt {
+				slog.ErrorContext(ctx, "closing left a chat account that is not proven to belong to the closed account, and its tokens stay valid", "deletionId", job.DeletionID, "username", name, "chatUserId", id)
+			}
+			chatErr = errors.Join(e, chat.Erase(ctx, hosts.ChannelEraseSpec{UserIDs: bots}))
 		}
 	}
 	docsErr := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "suspension.delete-project-agent-secrets"}, func(tx *platformstate.Store) error {

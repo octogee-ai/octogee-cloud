@@ -164,7 +164,7 @@ func TestInterruptedCollectionRetries(t *testing.T) {
 	h, err := service.NewHandler(b, []service.Principal{principal("worker")})
 	requireOK(t, err)
 	const row = `{"workerId":"worker-a","environment":"test","version":1,"tenantId":"tenant-a","builderId":"b","bootId":"c","sequence":1,"placementId":"p1","epoch":1,"attemptId":"a","kind":"allocation_start"}`
-	for _, failure := range []error{context.DeadlineExceeded, context.Canceled} {
+	for _, failure := range []error{context.DeadlineExceeded, context.Canceled, io.ErrUnexpectedEOF, net.ErrClosed} {
 		for _, prefix := range []string{"", "[", "[{", "[" + row, "[" + row + "]"} {
 			r := httptest.NewRequest("POST", "https://pool.test/v1/collect", io.MultiReader(strings.NewReader(prefix), iotest.ErrReader(failure)))
 			r.TLS = clientState("worker")
@@ -1055,7 +1055,7 @@ type bufferedWriter struct {
 func (*bufferedWriter) SetReadDeadline(time.Time) error      { return nil }
 func (w *bufferedWriter) SetWriteDeadline(d time.Time) error { w.deadline = d; return nil }
 
-func TestBufferedVerificationResponse(t *testing.T) {
+func TestUnsupportedFlushRefusesDispatch(t *testing.T) {
 	b := new(backend)
 	h, err := service.NewHandler(b, []service.Principal{principal("verifier")})
 	requireOK(t, err)
@@ -1065,8 +1065,38 @@ func TestBufferedVerificationResponse(t *testing.T) {
 	req.TLS = clientState("verifier")
 	req.Header.Set("Content-Type", "application/json")
 	h.ServeHTTP(w, req)
-	if !slices.Equal(b.calls, []string{"verify:proof"}) || !w.deadline.After(time.Now()) || rec.Code != 200 || !json.Valid(rec.Body.Bytes()) {
+	if len(b.calls) != 0 || !w.deadline.After(time.Now()) || rec.Code != 503 || rec.Body.Len() != 0 {
 		t.Fatalf("dispatches %v, response %d, deadline %v", b.calls, rec.Code, w.deadline)
+	}
+}
+
+func TestBufferedReportCannotEscapeWriterLimit(t *testing.T) {
+	b := new(backend)
+	h, err := service.NewHandler(b, []service.Principal{principal("reporter")})
+	requireOK(t, err)
+	blocked := make(chan int, 1)
+	resume := make(chan struct{})
+	done := make(chan int, 1)
+	defer func() { close(resume); <-done }()
+	go func() {
+		rec := httptest.NewRecorder()
+		w := &bufferedWriter{ResponseWriter: rec}
+		req := httptest.NewRequest("POST", "https://pool.test/v1/report", strings.NewReader(`{"environment":"test","tenantId":"tenant-a","builderId":"b","fromMs":0,"toMs":400}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.TLS = clientState("reporter")
+		h.ServeHTTP(w, req)
+		// A downstream flush may stall indefinitely, outside the handler.
+		blocked <- rec.Code
+		<-resume
+		done <- rec.Body.Len()
+	}()
+	select {
+	case code := <-blocked:
+		if code != 503 || len(b.calls) > 0 {
+			t.Fatal(code, b.calls)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("middleware never regained control")
 	}
 }
 

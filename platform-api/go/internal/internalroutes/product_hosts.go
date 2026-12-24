@@ -40,7 +40,23 @@ func registerProductHostRoutes(mux *http.ServeMux, d PlatformStateAPIDeps) {
 			}
 			org, repo, user := r.PathValue("org"), r.PathValue("repo"), r.PathValue("username")
 			if r.Method == "DELETE" {
-				if err := git.RemoveGiteaCollaborator(r.Context(), org, repo, user); err != nil {
+				remove := func() error { return git.RemoveGiteaCollaborator(r.Context(), org, repo, user) }
+				if expected := r.URL.Query().Get("repositoryId"); expected != "" {
+					id, err := strconv.ParseInt(expected, 10, 64)
+					if err != nil || id < 1 {
+						server.WriteError(w, 400, "invalid_repository_id")
+						return
+					}
+					if d.GitHost == nil {
+						server.WriteError(w, 503, "gitea_unavailable")
+						return
+					}
+					remove = func() error { return d.GitHost.RemoveRepositoryCollaborator(r.Context(), org, repo, user, id) }
+				}
+				if err := remove(); errors.Is(err, hosts.ErrRepoChanged) {
+					server.WriteError(w, 409, "repository_changed")
+					return
+				} else if err != nil {
 					server.WriteError(w, 502, "gitea_collaborator_failed")
 					return
 				}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -14,6 +15,8 @@ import (
 )
 
 var errRebuildAck = errors.New("durable rebuild acknowledgement incomplete")
+
+func rebuildAck(check string) error { return fmt.Errorf("%w (%s)", errRebuildAck, check) }
 
 func (r *rebuildRun) call(ctx context.Context, src bool, action string, body map[string]any) (map[string]any, error) {
 	if err := r.tx(ctx, nil); err != nil {
@@ -40,12 +43,12 @@ func (r *rebuildRun) call(ctx context.Context, src bool, action string, body map
 	}
 	if action == "scheduler" {
 		if out["operationId"] != at.MigrationID || out["phase"] != body["phase"] || out["drained"] != true {
-			return nil, errRebuildAck
+			return nil, rebuildAck(fmt.Sprintf("scheduler %v reply", body["phase"]))
 		}
 		return out, nil
 	}
 	if out["migrationId"] != r.mig || out["slug"] != r.slug {
-		return nil, errRebuildAck
+		return nil, rebuildAck(action + " reply belongs to another operation")
 	}
 	return out, nil
 }
@@ -59,7 +62,7 @@ func (r *rebuildRun) resume(ctx context.Context, phase string) error {
 		field = "supported"
 	}
 	if out["phase"] != phase || number(out["assignmentEpoch"]) != int64(r.epoch+1) || out[field] != true {
-		return errRebuildAck
+		return rebuildAck("target " + phase + " reply")
 	}
 	return nil
 }
@@ -95,7 +98,7 @@ func (r *rebuildRun) reservation(ctx context.Context, release bool) error {
 		return err
 	}
 	if ack["targetPodUid"] != pod || ack["operation"] != operation || ack["role"] != role || ack["mode"] != "held" || ack["phase"] != "held" || ack["completionStarted"] != nil && ack["completionStarted"] != false {
-		return errRebuildAck
+		return rebuildAck("target " + operation + " reply")
 	}
 	return nil
 }
@@ -126,7 +129,7 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 		if r.automatic {
 			return errRebuildDrain
 		}
-		return errRebuildAck
+		return rebuildAck("source runs did not drain")
 	}
 	exported, err := r.call(ctx, true, "scheduler", map[string]any{"phase": "export", "retainNonportable": true})
 	if err != nil {
@@ -134,7 +137,7 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 	}
 	snap := nestedMap(exported, "snapshot")
 	if snap == nil || !reflect.DeepEqual(snap["agentIds"], exported["agentIds"]) {
-		return errRebuildAck
+		return rebuildAck("schedule export has no matching snapshot")
 	}
 	started := r.d.now().UnixMilli()
 	reason := "builder-durable-rebuild"
@@ -152,8 +155,11 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 	if err != nil {
 		return err
 	}
-	if initialized != "" && initialized != ack["systemConfigCommit"] || ack["ok"] != true || r.sourcePodUID == "" && ack["workspaceCheckpoint"] != true {
-		return errRebuildAck
+	if initialized != "" && initialized != ack["systemConfigCommit"] {
+		return rebuildAck("source flush kept another system config")
+	}
+	if ack["ok"] != true || r.sourcePodUID == "" && ack["workspaceCheckpoint"] != true {
+		return rebuildAck("source flush")
 	}
 	proof, err := r.proof(ctx, false)
 	if err != nil {
@@ -164,9 +170,16 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 	}
 	err = r.tx(ctx, func(tx *platformstate.Store) error {
 		at := r.d.now().UnixMilli()
+		snap := snap
+		var departed []string
 		if r.automatic {
-			if err := r.autoSourceReceipts(ctx, tx, snap, started, at); err != nil {
+			var err error
+			departed, err = r.autoSourceReceipts(ctx, tx, snap, started, at)
+			if err != nil {
 				return err
+			}
+			if len(departed) > 0 {
+				snap = withoutAgents(snap, departed)
 			}
 			r.approval["configRevision"] = ack["systemConfigCommit"]
 		} else if ack["systemConfigCommit"] != r.approval["configRevision"] {
@@ -174,7 +187,7 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 		}
 		observed := number(r.u.WorkspaceCheckpoint["observedAt"])
 		if observed < started || observed > at+5000 {
-			return errRebuildAck
+			return rebuildAck("workspace checkpoint is not from this flush")
 		}
 		plan, err := r.plan(ctx, tx, snap)
 		if err != nil {
@@ -183,6 +196,9 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 		saved := map[string]any{"kind": "durable-rebuild", "expectedSystemConfigCommit": plan.Revision, "workspaceCommits": plan.Commits, "savedAt": at, "source": r.sourceWriter(), "target": rebuildWriter(r.dr), "disks": disks}
 		if r.automatic {
 			saved = map[string]any{"kind": "durable-rebuild", "sourceEpoch": r.epoch, "expectedSystemConfigCommit": plan.Revision, "workspaceCommits": plan.Commits, "flushStartedAt": started, "savedAt": at}
+			if len(departed) > 0 {
+				saved["departedAgentIds"] = departed
+			}
 		}
 		if err := tx.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: r.uid, MigrationID: r.mig, Slug: r.slug, SourceGatewayID: r.from, TargetGatewayID: r.to, SnapshotAt: at, NativeExport: map[string]any{"agentIds": snap["agentIds"], "snapshot": snap}, Records: []any{}, Skipped: []any{}}); err != nil {
 			return err
@@ -202,6 +218,17 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 	}
 	return err
 }
+
+func withoutAgents(snap map[string]any, departed []string) map[string]any {
+	kept := maps.Clone(snap)
+	listed, _ := snap["agentIds"].([]any)
+	kept["agentIds"] = slices.DeleteFunc(slices.Clone(listed), func(v any) bool {
+		id, _ := v.(string)
+		return slices.Contains(departed, id)
+	})
+	return kept
+}
+
 func (r *rebuildRun) decline(ctx context.Context) error {
 	if r.op.SourceRuntimeRecovery != nil || r.op.RestoreAttempt != nil {
 		return errRebuildOwner
@@ -218,7 +245,7 @@ func (r *rebuildRun) decline(ctx context.Context) error {
 			return err
 		}
 		if ack["resumed"] != true {
-			return errRebuildAck
+			return rebuildAck("source resume")
 		}
 	}
 	return r.tx(ctx, func(tx *platformstate.Store) error {

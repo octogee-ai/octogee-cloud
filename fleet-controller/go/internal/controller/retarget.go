@@ -6,6 +6,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
+	"path/filepath"
 	"time"
 )
 
@@ -32,7 +33,7 @@ func (d *deploymentReconciler) cleanupRetargetStores(ctx context.Context, q admi
 	if pair[0].scope != pair[1].scope || pair[0].admin != pair[1].admin {
 		return nil, errRebuildOwner
 	}
-	catalog, err := migration.LoadCatalog("/app/fleet-controller/agent-store-routines.json")
+	catalog, err := migration.LoadCatalog(filepath.Join(d.routinesDir, "agent-store-routines.json"))
 	if err != nil {
 		return nil, err
 	}

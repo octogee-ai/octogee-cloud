@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -20,6 +21,25 @@ import (
 const maxSockets = 48
 const maxPerPin = 8
 const maxPerReporter = 4
+
+// net/http logs failed TLS handshakes synchronously, before StateClosed.
+// Keep at most one pending diagnostic across all connections. Never send
+// peer-controlled handshake details to the process log.
+type transportLog struct{}
+
+var logging = make(chan struct{}, 1)
+
+func (transportLog) Write(p []byte) (int, error) {
+	select {
+	case logging <- struct{}{}:
+		go func() {
+			defer func() { <-logging }()
+			_, _ = os.Stderr.WriteString("OpenShell HTTP transport error\n")
+		}()
+	default:
+	}
+	return len(p), nil
+}
 
 type connectionOwner struct{ tenant, worker string }
 

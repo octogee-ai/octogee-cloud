@@ -54,6 +54,7 @@ describe("gateway-edge relay client", () => {
       to: "channel:provider-channel", messageId: "delivered-post" };
     await client.publishFinalReply(input);
     expect(fetchMock).toHaveBeenCalledExactlyOnceWith(`${EDGE_URL}${FINAL_REPLY_RELAY_PATH}`, {
+      keepalive: false,
       method: "POST", redirect: "error",
       headers: { authorization: "Bearer relay-token", "content-type": "application/json" },
       body: JSON.stringify(input),
@@ -90,6 +91,7 @@ describe("gateway-edge relay client", () => {
     expect(fetchMock).toHaveBeenCalledWith(
       `${EDGE_URL}${DIRECT_ACTIVITY_TARGET_PATH}`,
       expect.objectContaining({
+        keepalive: false,
         method: "POST",
         headers: { authorization: "Bearer gateway-token", "content-type": "application/json" },
         body: JSON.stringify(candidate),
@@ -106,6 +108,7 @@ describe("gateway-edge relay client", () => {
     expect(fetchMock).toHaveBeenCalledWith(
       `${EDGE_URL}${ACTIVITY_INGEST_PATH}`,
       expect.objectContaining({
+        keepalive: false,
         method: "POST",
         redirect: "error",
         headers: { authorization: "Bearer gateway-token", "content-type": "application/json" },
@@ -136,6 +139,7 @@ describe("gateway-edge relay client", () => {
     await client.deliverActivity(attached);
 
     const request = fetchMock.mock.calls[0]?.[1] as RequestInit;
+    expect(request.keepalive).toBe(false);
     expect(request.redirect).toBe("error");
     expect(request.headers).toEqual({ authorization: "Bearer gateway-token" });
     expect(request.body).toBeInstanceOf(FormData);
@@ -233,7 +237,7 @@ describe("gateway-edge relay client", () => {
       `${EDGE_URL}${VOICE_EVENT_RELAY_PATH}`,
     ]);
     expect(fetchMock.mock.calls[0]?.[1]?.keepalive).toBe(false);
-    expect(fetchMock.mock.calls[1]?.[1]).not.toHaveProperty("keepalive");
+    expect(fetchMock.mock.calls[1]?.[1]?.keepalive).toBe(false);
     expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
       schemaVersion: 1,
       agentId: "mom-coach",

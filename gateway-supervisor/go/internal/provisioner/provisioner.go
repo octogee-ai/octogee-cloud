@@ -2,6 +2,7 @@ package provisioner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -171,9 +172,13 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 		if cfg.BuilderSlug != "" {
 			return []string{cfg.BuilderSlug}, nil
 		}
-		return nil, nil
+		return nil, errors.New("isolated gateway has no configured user")
 	}
-	sweeper := NewBrokerProfileSweeper(openclawDir, rpc, lookup, assignedSlugsForSweep, logFn)
+	var arriving func(string) bool
+	if !isolated {
+		arriving = rt.Arriving
+	}
+	sweeper := NewBrokerProfileSweeper(openclawDir, rpc, lookup, assignedSlugsForSweep, arriving, logFn)
 
 	gatewayPort := strings.TrimSpace(lookup("OPENCLAW_GATEWAY_PORT"))
 	if gatewayPort == "" {
@@ -316,6 +321,7 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 
 	var sharedAutosave *ProjectAutosaveLoop
 	if gwClass == "shared" {
+		go migHTTP.runDrainedChat(ctx)
 		sharedAutosave = StartProjectAutosave(ctx, func(callCtx context.Context) error {
 			PersistAssignedSharedUsers(callCtx, readinessGate, rt, broker.Base.ProvisionedUserSlugs, func(c context.Context, slug string) error {
 				return AutosaveSharedUserFiles(c, slug, lookup, nil)
@@ -369,19 +375,7 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 	sweepWG.Add(1)
 	go func() {
 		defer sweepWG.Done()
-		ticker := time.NewTicker(BrokerProfileRetryInterval)
-		defer ticker.Stop()
-		for {
-			res := sweeper.retry(sweepCtx, isolated, whenReadyCh)
-			if !res.Skipped {
-				setProfilesSettled(res.Settled)
-			}
-			select {
-			case <-sweepCtx.Done():
-				return
-			case <-ticker.C:
-			}
-		}
+		sweeper.run(sweepCtx, isolated, whenReadyCh, setProfilesSettled)
 	}()
 
 	select {

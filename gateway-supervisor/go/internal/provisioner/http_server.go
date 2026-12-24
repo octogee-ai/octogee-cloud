@@ -321,6 +321,7 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 			"startedAt":         startedAt,
 			"customers":         users,
 			"migratingIn":       migrating,
+			"finishedImports":   finishedImports(opts.OpenClawDir, migrating),
 			"configuredBuilder": configured,
 		}
 		if slug, _ := body["privateProjectCoachSlug"].(string); identity.IsValidUsername(slug) {

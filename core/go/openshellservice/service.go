@@ -48,6 +48,9 @@ CREATE TABLE IF NOT EXISTS openshell_test.routes (
  worker text PRIMARY KEY, realm text UNIQUE NOT NULL, endpoint text UNIQUE NOT NULL,
  marker text NOT NULL, marker_id text NOT NULL
 );
+-- Bind absolute DNS names exactly, but do not count a possible alias
+-- as a separate worker, even when its former owner has been retired.
+CREATE UNIQUE INDEX IF NOT EXISTS os_route_authority ON openshell_test.routes (replace(endpoint,'.:',':'));
 CREATE TABLE IF NOT EXISTS openshell_test.control (
  singleton boolean PRIMARY KEY CHECK(singleton), body jsonb NOT NULL
 );
@@ -65,8 +68,8 @@ CREATE TABLE IF NOT EXISTS openshell_test.lease_intents (
  placement text PRIMARY KEY REFERENCES openshell_test.placements(id), token uuid NOT NULL,
  blocked boolean NOT NULL DEFAULT true
 );
--- An active observation must survive a lost transaction, but a live
--- observer need not serialize renewals behind a slow provider call.
+-- Renewals retry until the observer records its outcome. A lost
+-- transaction must not reopen a potentially expired lease.
 CREATE TABLE IF NOT EXISTS openshell_test.check_intents (
  placement text PRIMARY KEY REFERENCES openshell_test.placements(id), token uuid NOT NULL,
  blocked boolean NOT NULL DEFAULT true
@@ -137,15 +140,15 @@ func canonicalEndpoint(raw string) (string, error) {
 	if err != nil || number == 0 {
 		return "", pool.ErrInvalid
 	}
-	host = strings.TrimSuffix(host, ".")
 	if addr, err := netip.ParseAddr(host); err == nil {
 		host = addr.Unmap().String()
 	} else {
 		host = strings.ToLower(host)
-		if len(host) > 253 || strings.Contains(u.Host, "[") {
+		labelsHost := strings.TrimSuffix(host, ".")
+		if len(labelsHost) > 253 || strings.Contains(u.Host, "[") {
 			return "", pool.ErrInvalid
 		}
-		labels := strings.Split(host, ".")
+		labels := strings.Split(labelsHost, ".")
 		for _, label := range labels {
 			if !dnsLabel.MatchString(label) {
 				return "", pool.ErrInvalid
@@ -206,12 +209,11 @@ func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config)
 		if err != nil {
 			return nil, err
 		}
-		// Normalize only for ownership. Preserve absolute DNS resolution
-		// and the configured authority on the CLI transport.
-		stored := c
-		stored.Endpoint = endpoint
-		routes[id] = stored
-		if !pool.ValidWorkerID(id) || realms[c.Realm] || endpoints[endpoint] {
+		// The client uses exactly the authority pinned across replicas.
+		c.Endpoint = endpoint
+		routes[id] = c
+		ownerKey := strings.Replace(endpoint, ".:", ":", 1)
+		if !pool.ValidWorkerID(id) || realms[c.Realm] || endpoints[ownerKey] {
 			return nil, pool.ErrInvalid
 		}
 		client, err := worker.New(c)
@@ -221,7 +223,7 @@ func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config)
 		s.routes[id] = route{c.Realm, client}
 		s.renewal[id] = make(chan struct{}, 1)
 		realms[c.Realm] = true
-		endpoints[endpoint] = true
+		endpoints[ownerKey] = true
 	}
 	err := pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(1627,1)"); err != nil {

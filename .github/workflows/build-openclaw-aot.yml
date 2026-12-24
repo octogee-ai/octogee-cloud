@@ -79,11 +79,13 @@ jobs:
             exit 1
           fi
 
+          carry_patches="$RUNNER_TEMP/carry-patches.json"
+          echo '{}' > "$carry_patches"
           if [[ "$APPLY_CARRY" == "true" ]]; then
-            node gateway/openclaw-tarball/aot/apply-carry-patches.mjs --checkout=/tmp/openclaw-checkout
+            node gateway/openclaw-tarball/aot/apply-carry-patches.mjs --checkout=/tmp/openclaw-checkout --record="$carry_patches"
           fi
 
-          bash gateway/openclaw-tarball/aot/build-aot-archive.sh /tmp/openclaw-checkout "$RUNNER_TEMP/aot-out"
+          bash gateway/openclaw-tarball/aot/build-aot-archive.sh /tmp/openclaw-checkout "$RUNNER_TEMP/aot-out" "$carry_patches"
 
           {
             echo "### OpenClaw Bun AOT archive (${SOURCE_SHA:0:12})"

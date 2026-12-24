@@ -5,14 +5,17 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/projects"
@@ -40,7 +43,10 @@ type PlatformStateAPIStore interface {
 	PutUserAccount(ctx context.Context, acc platformstate.UserAccountRecord, create bool) error
 	GetUserSecret(ctx context.Context, uid, secretID string) (*platformstate.UserSecret, error)
 	PutUserSecret(ctx context.Context, uid string, secret platformstate.UserSecret) error
+	RecordAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject, setup any, agent map[string]any, secret *platformstate.UserSecret) error
 	DeleteUserSecret(ctx context.Context, uid, secretID string) error
+	RefuseWhileMoving(ctx context.Context, uid string) error
+	RefuseSetup(ctx context.Context, uid string) error
 	ListUserConnectors(context.Context, string, string) ([]map[string]any, error)
 	PutConnector(context.Context, map[string]any) error
 	CreateConnectFlow(ctx context.Context, flow map[string]any) error
@@ -66,6 +72,7 @@ type PlatformStateAPIStore interface {
 	ListWorkspaceProjects(ctx context.Context, workspaceSlug string) ([]platformstate.WorkspaceProject, error)
 	ListAllProjectsByOwner(ctx context.Context, ownerUID string) ([]platformstate.WorkspaceProject, error)
 	PutWorkspaceProject(ctx context.Context, project map[string]any) error
+	OwnAgentNames(ctx context.Context, uid, slug string, names []string) ([]string, error)
 	PatchWorkspaceProject(ctx context.Context, workspaceSlug, projectSlug string, patch map[string]any, revision string) error
 	DeleteWorkspaceProject(ctx context.Context, workspaceSlug, projectSlug string) error
 	PutProjectMember(ctx context.Context, member map[string]any) error
@@ -93,15 +100,18 @@ type PlatformStateAPIDeps struct {
 	RevokeConnectorGrants func(context.Context, string) error
 	ReadRuntimePolicies   func(context.Context, []string) (map[string]fleetbroker.RuntimePolicy, error)
 	Publisher             hosts.GitCheckpointPublisher
+	Syncer                hosts.GitCheckpointSyncer
 	ReadFreshToken        func(context.Context, string, string) (string, string, error)
 	Github                *projects.GithubClient
 	ProjectCreator        http.Handler
+	ProjectRetrier        http.Handler
 	Intents               projects.DeliveryIntentsStore
 	Store                 PlatformStateAPIStore
 	ChatHost              *hosts.MattermostChatHost
 	GitHost               *hosts.GiteaGitHost
 	Secrets               secretstore.SecretStore
 	External              PlatformStateExternalDeps
+	WebhookOrigin         string
 	Now                   func() time.Time
 }
 
@@ -126,6 +136,10 @@ func randomPlatformID(prefix string) string {
 
 type FullPlatformStateAdapter struct {
 	Store *platformstate.Store
+}
+
+func (a *FullPlatformStateAdapter) OwnAgentNames(ctx context.Context, uid, slug string, names []string) ([]string, error) {
+	return a.Store.OwnAgentNames(ctx, uid, slug, names)
 }
 
 func (a *FullPlatformStateAdapter) GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
@@ -173,11 +187,63 @@ func (a *FullPlatformStateAdapter) GetUserSecret(ctx context.Context, uid, secre
 }
 
 func (a *FullPlatformStateAdapter) PutUserSecret(ctx context.Context, uid string, secret platformstate.UserSecret) error {
-	return a.Store.Secrets.Put(ctx, uid, secret)
+	return a.changeSecret(ctx, uid, secret.SecretID, (*platformstate.UsersRepo).RefuseSetup, func(tx *platformstate.Store) error { return tx.Secrets.Put(ctx, uid, secret) })
+}
+
+// RecordAgentSetup writes the claim or the outcome of an agent setup into the
+// project's agent, together with the token that the setup issued. It refuses if
+// setup is not the last one that claimed the project, but keeps all other changes made meanwhile. A
+// new owner gets only a failure, because the token belongs to the previous one.
+func (a *FullPlatformStateAdapter) RecordAgentSetup(ctx context.Context, p *platformstate.WorkspaceProject, setup any, agent map[string]any, secret *platformstate.UserSecret) error {
+	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.agentSetup"}, func(tx *platformstate.Store) error {
+		if secret != nil {
+			if err := tx.Users.RefuseSetup(ctx, p.OwnerUID); err != nil {
+				return err
+			}
+		}
+		current, err := tx.Workspaces.GetProject(ctx, p.WorkspaceSlug, p.ProjectSlug)
+		if err != nil {
+			return err
+		}
+		if current == nil || current.Agent["setupId"] != setup || current.PendingDeletion != nil && *current.PendingDeletion {
+			return errProjectChanged
+		}
+		if current.OwnerUID != p.OwnerUID && agent["status"] != "error" {
+			return errProjectChanged
+		}
+		// A setup that has finished since the caller read the project did not fail.
+		if agent["status"] == "error" && (current.Agent["status"] != "provisioning" || current.Agent["activationId"] != nil) {
+			return errProjectChanged
+		}
+		if secret != nil && current.CommercialLifecycleStatus != nil && *current.CommercialLifecycleStatus == "archived" {
+			return errProjectChanged
+		}
+		next := agentObject(current.Agent)
+		maps.Copy(next, agent)
+		if err := patchProject(ctx, tx, p.WorkspaceSlug, p.ProjectSlug, map[string]any{"agent": next, "updatedAt": agent["updatedAt"]}, current.Revision); err != nil || secret == nil {
+			return err
+		}
+		return tx.Secrets.Put(ctx, p.OwnerUID, *secret)
+	})
 }
 
 func (a *FullPlatformStateAdapter) DeleteUserSecret(ctx context.Context, uid, secretID string) error {
-	return a.Store.Secrets.Delete(ctx, uid, secretID)
+	return a.changeSecret(ctx, uid, secretID, (*platformstate.UsersRepo).RefuseWhileMoving, func(tx *platformstate.Store) error { return tx.Secrets.Delete(ctx, uid, secretID) })
+}
+
+// changeSecret refuses to change a project agent's token during a move: the
+// token decides whether the agent is on the list that the move compares. A
+// closing revokes the tokens it finds once, so none may be stored after it.
+func (a *FullPlatformStateAdapter) changeSecret(ctx context.Context, uid, secretID string, refuse func(*platformstate.UsersRepo, context.Context, string) error, write func(*platformstate.Store) error) error {
+	if !strings.HasPrefix(secretID, platformstate.ProjectAgentSecretPrefix) {
+		return write(a.Store)
+	}
+	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.agentSecret"}, func(tx *platformstate.Store) error {
+		if err := refuse(tx.Users, ctx, uid); err != nil {
+			return err
+		}
+		return write(tx)
+	})
 }
 
 func (a *FullPlatformStateAdapter) ListUserConnectors(ctx context.Context, uid, id string) ([]map[string]any, error) {
@@ -271,12 +337,102 @@ func (a *FullPlatformStateAdapter) ListAllProjectsByOwner(ctx context.Context, u
 	return a.Store.Workspaces.ListProjectsByOwner(ctx, uid)
 }
 
+// refuseOwners refuses a project change while one of its owners moves. If the
+// owner changes, the new one must also have an active account. That refusal is
+// final, so it comes before a move, which callers retry. The owners are locked
+// in one order, so that two transfers cannot deadlock.
+func refuseOwners(ctx context.Context, tx *platformstate.Store, transfer bool, owner string, previous ...string) error {
+	owners := append(previous, owner)
+	slices.Sort(owners)
+	var moving error
+	for _, uid := range slices.Compact(owners) {
+		refuse := tx.Users.RefuseWhileMoving
+		if transfer && uid == owner {
+			refuse = tx.Users.RefuseSetup
+		}
+		if err := refuse(ctx, uid); errors.Is(err, platformstate.ErrUserMoving) {
+			moving = err
+		} else if err != nil {
+			return err
+		}
+	}
+	return moving
+}
+
 func (a *FullPlatformStateAdapter) PutWorkspaceProject(ctx context.Context, project map[string]any) error {
-	return a.Store.Workspaces.PutProject(ctx, project)
+	workspaceSlug, _ := project["workspaceSlug"].(string)
+	projectSlug, _ := project["projectSlug"].(string)
+	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.put"}, func(tx *platformstate.Store) error {
+		owner, _ := project["ownerUid"].(string)
+		stored, err := tx.Workspaces.GetProject(ctx, workspaceSlug, projectSlug)
+		if err != nil {
+			return err
+		}
+		var previous []string
+		if stored != nil {
+			previous = []string{stored.OwnerUID}
+			if project["ownerUid"] == nil {
+				owner = stored.OwnerUID
+			}
+		}
+		if err := refuseOwners(ctx, tx, stored == nil || stored.OwnerUID != owner, owner, previous...); err != nil {
+			return err
+		}
+		return tx.Workspaces.PutProject(ctx, project)
+	})
 }
 
 func (a *FullPlatformStateAdapter) PatchWorkspaceProject(ctx context.Context, workspaceSlug, projectSlug string, patch map[string]any, revision string) error {
-	return a.Store.Workspaces.PatchProject(ctx, workspaceSlug, projectSlug, patch, revision)
+	decides := func(field string) bool { _, ok := patch[field]; return ok }
+	if !slices.ContainsFunc([]string{"agent", "status", "commercialLifecycleStatus", "ownerUid"}, decides) {
+		return a.Store.Workspaces.PatchProject(ctx, workspaceSlug, projectSlug, patch, revision)
+	}
+	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.patch"}, func(tx *platformstate.Store) error {
+		return patchProject(ctx, tx, workspaceSlug, projectSlug, patch, revision)
+	})
+}
+
+// patchProject patches a project in tx. It asks the owners first if the patch
+// changes whether a gateway runs the agent.
+func patchProject(ctx context.Context, tx *platformstate.Store, workspaceSlug, projectSlug string, patch map[string]any, revision string) error {
+	before, err := tx.Workspaces.GetProject(ctx, workspaceSlug, projectSlug)
+	if err != nil {
+		return err
+	}
+	if before != nil {
+		secret, err := tx.Secrets.Get(ctx, before.OwnerUID, platformstate.ProjectAgentSecretPrefix+projectSlug)
+		if err != nil {
+			return err
+		}
+		after, token := patchedProject(*before, patch), secret != nil && secret.PersonalToken != ""
+		transfer := before.OwnerUID != after.OwnerUID
+		if transfer || usersnapshot.ProjectServes(*before, token) != usersnapshot.ProjectServes(after, token) {
+			if err := refuseOwners(ctx, tx, transfer, after.OwnerUID, before.OwnerUID); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Workspaces.PatchProject(ctx, workspaceSlug, projectSlug, patch, revision)
+}
+
+// patchedProject returns p with the patched fields that decide whether a
+// gateway runs its agent.
+func patchedProject(p platformstate.WorkspaceProject, patch map[string]any) platformstate.WorkspaceProject {
+	if v, ok := patch["agent"]; ok {
+		p.Agent, _ = v.(map[string]any)
+	}
+	for field, value := range map[string]**string{"status": &p.Status, "commercialLifecycleStatus": &p.CommercialLifecycleStatus} {
+		if v, ok := patch[field]; ok {
+			*value = nil
+			if s, ok := v.(string); ok {
+				*value = &s
+			}
+		}
+	}
+	if owner, ok := patch["ownerUid"]; ok {
+		p.OwnerUID, _ = owner.(string)
+	}
+	return p
 }
 
 func (a *FullPlatformStateAdapter) DeleteWorkspaceProject(ctx context.Context, workspaceSlug, projectSlug string) error {
@@ -346,7 +502,7 @@ func (a *FullPlatformStateAdapter) GetAgentIdentity(ctx context.Context, uid str
 }
 
 func (a *FullPlatformStateAdapter) AddAgents(ctx context.Context, uid string, ids []string) error {
-	return a.Store.Users.AddAgents(ctx, uid, ids)
+	return a.Store.Users.RegisterAgents(ctx, uid, ids)
 }
 func (a *FullPlatformStateAdapter) PutAgentIdentity(ctx context.Context, uid, id string, now int64) error {
 	return a.Store.Workspaces.PutAgentIdentity(ctx, uid, id, now)

@@ -46,11 +46,13 @@ func TestOpenShellCleanerSelection(t *testing.T) {
 	}
 
 	// Canary JSON with enabled:true selects the packaged CLI unless explicitly opted out.
+	// It must not pin erasure to the single current canary gateway ID so users who
+	// previously lived on another Shared gateway or rotated canaries still erase cleanly.
 	d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_ID"] = "shared-os6593"
 	d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_JSON"] = `{"enabled":true,"gateway":"openshell","gatewayEndpoint":"https://worker.example:8080"}`
 	cleaner, err := d.openShellCleaner()
 	cli, ok := cleaner.(*migration.CliOpenShellWorkspaceCleaner)
-	if err != nil || !ok || cli == nil || cli.Binary != "/usr/local/bin/openshell" || cli.GatewayID != "shared-os6593" || cli.GatewayEndpoint != "https://worker.example:8080" || cli.Gateway != "openshell" {
+	if err != nil || !ok || cli == nil || cli.Binary != "/usr/local/bin/openshell" || cli.GatewayID != "" || cli.GatewayEndpoint != "https://worker.example:8080" || cli.Gateway != "openshell" {
 		t.Fatalf("unexpected default cleaner: (%#v, %v)", cleaner, err)
 	}
 

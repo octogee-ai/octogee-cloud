@@ -2,6 +2,7 @@ package internalroutes
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -32,7 +33,7 @@ func TestGithubExport(t *testing.T) {
 	branch := "octogee-" + id
 	upstream := base
 	pulls := "[]"
-	creates := 0
+	creates, number := 0, 3
 	transport := rtFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /api/v1/repos/team/github_checkpoint_" + id:
@@ -42,7 +43,7 @@ func TestGithubExport(t *testing.T) {
 		case "GET /repos/acme/demo":
 			return projectResponse(200, `{"id":15,"default_branch":"main"}`), nil
 		case "GET /repos/acme/demo/pulls":
-			if r.URL.Query().Get("head") != "acme:"+branch || r.URL.Query().Get("base") != "main" {
+			if r.URL.Query().Get("head") != "acme:"+branch || r.URL.Query().Get("base") != "main" || r.URL.Query().Get("state") != "open" {
 				t.Error("wrong PR query")
 			}
 			return projectResponse(200, pulls), nil
@@ -54,7 +55,8 @@ func TestGithubExport(t *testing.T) {
 			if !strings.Contains(string(raw), `"draft":true`) || !strings.Contains(string(raw), branch) {
 				t.Error("expected draft")
 			}
-			pulls = `[{"state":"open","number":4}]`
+			number++
+			pulls = fmt.Sprintf(`[{"state":"open","number":%d}]`, number)
 			return projectResponse(502, ""), nil
 		default:
 			t.Errorf("unexpected path %s", r.URL)
@@ -107,6 +109,9 @@ func TestGithubExport(t *testing.T) {
 	if publisher.pushed != 3 || creates != 1 {
 		t.Fatal("expected reuse of the open pull request")
 	}
-	pulls = `[{"state":"closed","number":4}]`
-	check(body, 409, "diverged")
+	pulls = "[]"
+	check(body, 200, "https://github.com/acme/demo/pull/5")
+	if creates != 2 {
+		t.Fatal("a merged or closed pull request must not block the next one")
+	}
 }
