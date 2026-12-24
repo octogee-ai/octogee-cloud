@@ -45,10 +45,11 @@ function runtimeModeArgs(runtimeMode) {
 
 function baseTargetDefinition({ repository, baseRef, runtimeMode }) {
   const modeArgs = runtimeModeArgs(runtimeMode);
+  const cacheName = runtimeMode === "bun-aot" ? `${BASE}-bun-aot` : BASE;
   return {
     ...common,
-    "cache-from": [`type=registry,ref=${repository}/cache/${BASE}:buildcache`],
-    "cache-to": [`type=registry,ref=${repository}/cache/${BASE}:buildcache,mode=max`],
+    "cache-from": [`type=registry,ref=${repository}/cache/${cacheName}:buildcache`],
+    "cache-to": [`type=registry,ref=${repository}/cache/${cacheName}:buildcache,mode=max`],
     dockerfile: "gateway/Dockerfile.base",
     target: "gateway-runtime",
     tags: [baseRef],

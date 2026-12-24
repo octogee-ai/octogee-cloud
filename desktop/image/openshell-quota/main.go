@@ -44,6 +44,8 @@ type quotaConfig struct {
 	supervisorPinFile      string
 	maxContainers          int
 	maxWorkspaceContainers int
+	maxWorkerSandboxes     int
+	maxWorkspaceSandboxes  int
 	stateDir               string
 	free                   func(string) (storage, error)
 }
@@ -52,6 +54,8 @@ func defaultQuotaConfig() quotaConfig {
 	return quotaConfig{
 		maxContainers:          defaultMaxContainers,
 		maxWorkspaceContainers: defaultMaxWSContainers,
+		maxWorkerSandboxes:     defaultMaxWorkerSandboxes,
+		maxWorkspaceSandboxes:  defaultMaxWorkspaceSandboxes,
 		stateDir:               "/var/lib/octo-openshell-quota",
 		free:                   freeStorage,
 	}
@@ -78,11 +82,21 @@ func loadQuotaConfig() (quotaConfig, error) {
 	if err != nil {
 		return quotaConfig{}, err
 	}
+	maxRetainedTotal := defaultMaxWorkerSandboxes
+	if strings.TrimSpace(os.Getenv("OCTO_OPENSHELL_MAX_CONTAINERS")) != "" {
+		maxRetainedTotal = maxTotal
+	}
+	maxRetainedWS := defaultMaxWorkspaceSandboxes
+	if strings.TrimSpace(os.Getenv("OCTO_OPENSHELL_MAX_WORKSPACE_CONTAINERS")) != "" {
+		maxRetainedWS = maxWS
+	}
 	cfg := defaultQuotaConfig()
 	// RuntimeDirectory exists only after the gateway starts. Read the pin at admission.
 	cfg.supervisorPinFile = "/run/octogee-openshell/supervisor-id"
 	cfg.maxContainers = maxTotal
 	cfg.maxWorkspaceContainers = maxWS
+	cfg.maxWorkerSandboxes = maxRetainedTotal
+	cfg.maxWorkspaceSandboxes = maxRetainedWS
 	return cfg, nil
 }
 
@@ -845,11 +859,21 @@ func checkQuotas(t http.RoundTripper, cfg quotaConfig, adm createAdmission) (sta
 			wsActive++
 		}
 	}
-	if retained >= maxWorkerSandboxes {
-		return http.StatusTooManyRequests, fmt.Errorf("retained sandbox limit reached (%d/%d)", retained, maxWorkerSandboxes)
-	}
-	if wsRetained >= maxWorkspaceSandboxes {
-		return http.StatusTooManyRequests, fmt.Errorf("workspace %s retained sandbox limit reached (%d/%d)", workspace, wsRetained, maxWorkspaceSandboxes)
+	if workload {
+		maxRetained := cfg.maxWorkerSandboxes
+		if maxRetained <= 0 {
+			maxRetained = defaultMaxWorkerSandboxes
+		}
+		maxWSRetained := cfg.maxWorkspaceSandboxes
+		if maxWSRetained <= 0 {
+			maxWSRetained = defaultMaxWorkspaceSandboxes
+		}
+		if retained >= maxRetained {
+			return http.StatusTooManyRequests, fmt.Errorf("retained sandbox limit reached (%d/%d)", retained, maxRetained)
+		}
+		if wsRetained >= maxWSRetained {
+			return http.StatusTooManyRequests, fmt.Errorf("workspace %s retained sandbox limit reached (%d/%d)", workspace, wsRetained, maxWSRetained)
+		}
 	}
 	if totalActive >= cfg.maxContainers {
 		return http.StatusTooManyRequests, fmt.Errorf("active sandbox limit reached (%d/%d)", totalActive, cfg.maxContainers)
@@ -1030,6 +1054,11 @@ func main() {
 			if err != nil {
 				log.Fatal(err)
 			}
+			if cleared, err := reconcileReservation(transport, defaultQuotaConfig().stateDir, os.Args[2]); err != nil && !errors.Is(err, os.ErrNotExist) {
+				log.Fatal(err)
+			} else if cleared {
+				log.Printf("cleared orphaned reservation for workspace %s", os.Args[2])
+			}
 			log.Printf("purged %d sandbox container(s) for workspace %s", removed, os.Args[2])
 			return
 		case "purge-all":
@@ -1039,6 +1068,11 @@ func main() {
 			removed, err := purgeContainers(transport, "")
 			if err != nil {
 				log.Fatal(err)
+			}
+			if cleared, err := reconcileReservation(transport, defaultQuotaConfig().stateDir, ""); err != nil && !errors.Is(err, os.ErrNotExist) {
+				log.Fatal(err)
+			} else if cleared {
+				log.Printf("cleared orphaned reservation")
 			}
 			log.Printf("purged %d sandbox container(s) in %s", removed, slice)
 			return
@@ -1059,6 +1093,13 @@ func main() {
 		log.Fatal(err)
 	}
 	checkOnly := len(os.Args) == 2 && os.Args[1] == "check"
+	if !checkOnly {
+		if cleared, err := reconcileReservation(transport, cfg.stateDir, ""); err != nil {
+			reservationLog.Printf("startup reconciliation kept pending reservation: %v", err)
+		} else if cleared {
+			log.Printf("cleared orphaned reservation against live Docker inventory")
+		}
+	}
 	if err := checkReservation(cfg.stateDir); err != nil {
 		reservationLog.Print(err)
 		// Report degraded admission to the CLI, but keep serving cleanup and helpers.

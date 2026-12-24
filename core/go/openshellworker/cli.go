@@ -33,11 +33,20 @@ func (c *Client) command(ctx context.Context, args ...string) ([]byte, error) {
 	cmd.Stdout = &out
 	cmd.WaitDelay = time.Second
 	err := runCLI(ctx, cmd)
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+	return commandResult(ctx, args, out.buf.Bytes(), err)
+}
+
+// A complete successful create response is identity evidence even if
+// cancellation wins just after Wait. Never trust a failed process's output.
+func commandResult(ctx context.Context, args []string, raw []byte, err error) ([]byte, error) {
+	if cause := ctx.Err(); cause != nil {
+		if err == nil && len(args) >= 2 && args[0] == "workspace" && args[1] == "create" {
+			return raw, cause
+		}
+		return nil, cause
 	}
 	if err != nil {
 		return nil, errCLI
 	}
-	return out.buf.Bytes(), nil
+	return raw, nil
 }

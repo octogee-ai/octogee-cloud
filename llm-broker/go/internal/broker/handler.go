@@ -18,8 +18,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/metrics"
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/pgstore"
 )
@@ -44,6 +46,8 @@ const (
 	chatCompletionsPath              = "/v1/chat/completions"
 	defaultProjectedAPITokenPath     = "/var/run/secrets/octogee-api/token"
 	k8sSATokenHeader                 = "x-k8s-sa-token"
+	maxLoggedPathSegments            = 6
+	refusalLogsPerMinute             = 60
 )
 
 var (
@@ -58,6 +62,8 @@ var (
 		model.ProviderMeta:       {"POST /v1/responses"},
 	}
 	allowedOpenAIEmbeddingEndpoints = []string{"POST /v1/embeddings"}
+	knownMethods                    = []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions}
+	knownPathSegments               = []string{"v1", "models", "messages", "count_tokens", "chat", "completions", "responses", "embeddings", "catalog"}
 
 	forbiddenResponseHeaders = map[string]struct{}{
 		"connection":          {},
@@ -205,9 +211,12 @@ type BrokerHandler struct {
 	v1RateLimiter           *FixedWindowRateLimiter
 	catalogUnauthLimiter    *FixedWindowRateLimiter
 	catalogAuthLimiter      *FixedWindowRateLimiter
+	refusalLogLimiter       *FixedWindowRateLimiter
 	ipRequestBucket         *BoundedTokenBucket
 	gatewayRequestBucket    *BoundedTokenBucket
 	invalidAuthBucket       *BoundedTokenBucket
+	metrics                 *metrics.BrokerMetrics
+	draining                atomic.Bool
 }
 
 func configuredStr(values ...string) string {
@@ -303,10 +312,16 @@ func NewBrokerHandler(deps AppDeps) (*BrokerHandler, error) {
 		v1RateLimiter:           NewFixedWindowRateLimiter(60_000, 60_000, now),
 		catalogUnauthLimiter:    NewFixedWindowRateLimiter(60_000, 2_400, now),
 		catalogAuthLimiter:      NewFixedWindowRateLimiter(60_000, 120, now),
+		refusalLogLimiter:       NewFixedWindowRateLimiter(60_000, refusalLogsPerMinute, now),
 		ipRequestBucket:         NewBoundedTokenBucket(capVal, refillVal, maxBuckets),
 		gatewayRequestBucket:    NewBoundedTokenBucket(capVal, refillVal, maxBuckets),
 		invalidAuthBucket:       NewBoundedTokenBucket(invCap, invRefill, maxBuckets),
+		metrics:                 metrics.NewBrokerMetrics(),
 	}, nil
+}
+
+func (h *BrokerHandler) BeginDrain() {
+	h.draining.Store(true)
 }
 
 func (h *BrokerHandler) writeJSON(w http.ResponseWriter, status int, v any) {
@@ -320,9 +335,27 @@ func (h *BrokerHandler) writeJSONError(w http.ResponseWriter, status int, msg st
 }
 
 func (h *BrokerHandler) reportError(err error) {
-	if err != nil && h.deps.OnMeteringError != nil {
-		h.deps.OnMeteringError(err)
+	if err != nil {
+		if h.metrics != nil {
+			h.metrics.MeteringErrorsTotal.Inc(nil)
+		}
+		if h.deps.OnMeteringError != nil {
+			h.deps.OnMeteringError(err)
+		}
 	}
+}
+
+func (h *BrokerHandler) reportRequestError(ctx context.Context, err error) {
+	if err == nil {
+		return
+	}
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled) {
+		if h.deps.Log != nil {
+			h.deps.Log("llm-broker request canceled by client", map[string]any{"err": err.Error()})
+		}
+		return
+	}
+	h.reportError(err)
 }
 
 func clientIPKey(r *http.Request) string {
@@ -376,28 +409,131 @@ func (h *BrokerHandler) providerConfigured(p model.ModelBrokerProvider) bool {
 	return strings.TrimSpace(h.deps.ProviderKeys[p]) != ""
 }
 
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusCaptureWriter) WriteHeader(code int) {
+	s.status = code
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusCaptureWriter) Flush() {
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (s *statusCaptureWriter) Unwrap() http.ResponseWriter {
+	return s.ResponseWriter
+}
+
+func statusClassLabel(status int) string {
+	switch {
+	case status >= 200 && status < 300:
+		return "2xx"
+	case status >= 300 && status < 400:
+		return "3xx"
+	case status >= 400 && status < 500:
+		return "4xx"
+	case status >= 500:
+		return "5xx"
+	default:
+		return "other"
+	}
+}
+
+func boundedMethodLabel(method string) string {
+	if slices.Contains(knownMethods, method) {
+		return method
+	}
+	return "OTHER"
+}
+
 func (h *BrokerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	pathname := r.URL.Path
+	if pathname == "/metrics" && r.Method == http.MethodGet {
+		metrics.Handler(h.metrics.Registry).ServeHTTP(w, r)
+		return
+	}
 	if (pathname == "/healthz" || pathname == "/health") && r.Method == http.MethodGet {
 		h.handleHealthz(w)
 		return
 	}
-	if pathname == "/v1/catalog" && r.Method == http.MethodGet {
-		h.handleCatalog(w, r)
+	started := time.Now()
+	route := "other"
+	switch {
+	case pathname == "/v1/catalog" && r.Method == http.MethodGet:
+		route = "catalog"
+	case h.deps.ControlHandler != nil && h.deps.ControlPathMatcher != nil && h.deps.ControlPathMatcher(pathname):
+		route = "control"
+	case pathname == "/v1" || strings.HasPrefix(pathname, "/v1/"):
+		route = "v1"
+	}
+	h.metrics.InflightRequests.Inc(map[string]string{"route": route})
+	rec := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+	defer func() {
+		h.metrics.InflightRequests.Dec(map[string]string{"route": route})
+		sc := statusClassLabel(rec.status)
+		h.metrics.RequestsTotal.Inc(map[string]string{"route": route, "method": boundedMethodLabel(r.Method), "status_class": sc})
+		h.metrics.RequestDurationSeconds.Observe(map[string]string{"route": route, "status_class": sc}, time.Since(started).Seconds())
+	}()
+
+	if route == "catalog" {
+		h.handleCatalog(rec, r)
 		return
 	}
-	if h.deps.ControlHandler != nil && h.deps.ControlPathMatcher != nil && h.deps.ControlPathMatcher(pathname) {
-		h.deps.ControlHandler.ServeHTTP(w, r)
+	if route == "control" {
+		h.deps.ControlHandler.ServeHTTP(rec, r)
 		return
 	}
-	if pathname == "/v1" || strings.HasPrefix(pathname, "/v1/") {
-		h.handleV1Proxy(w, r)
+	if route == "v1" {
+		h.handleV1Proxy(rec, r)
 		return
+	}
+	h.refuseEndpoint(rec, r, nil)
+}
+
+func (h *BrokerHandler) refuseEndpoint(w http.ResponseWriter, r *http.Request, record *model.ModelBrokerTokenRecord) {
+	if logAllowed, _, _ := h.refusalLogLimiter.CheckAndIncrement(clientIPKey(r)); logAllowed && h.deps.Log != nil {
+		method := r.Method
+		if !slices.Contains(knownMethods, method) {
+			method = "*"
+		}
+		fields := map[string]any{"method": method, "pathShape": endpointPathShape(r.URL.Path)}
+		if record != nil {
+			fields["provider"] = string(record.Provider)
+			fields["purpose"] = string(record.Purpose)
+			fields["gatewayId"] = record.GatewayID
+		}
+		h.deps.Log("llm-broker endpoint refused", fields)
 	}
 	h.writeJSONError(w, http.StatusNotFound, "unsupported LLM broker endpoint")
 }
 
+func endpointPathShape(pathname string) string {
+	segments := strings.SplitN(strings.Trim(pathname, "/"), "/", maxLoggedPathSegments+1)
+	for i, segment := range segments {
+		switch {
+		case i == maxLoggedPathSegments:
+			segments[i] = "..."
+		case !slices.Contains(knownPathSegments, segment):
+			segments[i] = "*"
+		}
+	}
+	return "/" + strings.Join(segments, "/")
+}
+
 func (h *BrokerHandler) handleHealthz(w http.ResponseWriter) {
+	if h.draining.Load() {
+		h.writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"ok":      false,
+			"status":  "draining",
+			"service": "llm-broker",
+		})
+		return
+	}
 	h.writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",
 		"service": "llm-broker",
@@ -459,7 +595,7 @@ func (h *BrokerHandler) authorizeBrokerOwner(ctx context.Context, record model.M
 		BypassCache: bypassCache,
 	})
 	if err != nil {
-		h.reportError(err)
+		h.reportRequestError(ctx, err)
 		h.writeJSONError(w, http.StatusServiceUnavailable, "model broker owner resolution failed")
 		return nil, false
 	}
@@ -493,7 +629,7 @@ func (h *BrokerHandler) authorizeBrokerCredential(r *http.Request, w http.Respon
 		lookup, err = h.deps.Store.LookupToken(r.Context(), rawToken, nowMs)
 	}
 	if err != nil {
-		h.reportError(err)
+		h.reportRequestError(r.Context(), err)
 		h.writeJSONError(w, http.StatusServiceUnavailable, "model catalog unavailable")
 		return nil, false
 	}
@@ -531,7 +667,7 @@ func (h *BrokerHandler) resolveProviderKey(ctx context.Context, record model.Mod
 		}
 		tok, err := h.deps.Vertex.AccessToken(ctx)
 		if err != nil {
-			h.reportError(err)
+			h.reportRequestError(ctx, err)
 			return nil, "key_resolution_failed"
 		}
 		if tok == "" {
@@ -546,7 +682,7 @@ func (h *BrokerHandler) resolveProviderKey(ctx context.Context, record model.Mod
 			BypassCache: bypassCache,
 		})
 		if err != nil {
-			h.reportError(err)
+			h.reportRequestError(ctx, err)
 			return nil, "key_resolution_failed"
 		}
 		if key == nil {
@@ -647,7 +783,7 @@ func (h *BrokerHandler) handleV1Proxy(w http.ResponseWriter, r *http.Request) {
 
 	pathname := r.URL.Path
 	if !isAllowedEndpoint(r.Method, pathname) {
-		h.writeJSONError(w, http.StatusNotFound, "unsupported LLM broker endpoint")
+		h.refuseEndpoint(w, r, nil)
 		return
 	}
 
@@ -706,7 +842,7 @@ func (h *BrokerHandler) handleV1Proxy(w http.ResponseWriter, r *http.Request) {
 	record := *recordPtr
 
 	if !isProviderAllowedEndpoint(record, r.Method, pathname) {
-		h.writeJSONError(w, http.StatusNotFound, "unsupported LLM broker endpoint")
+		h.refuseEndpoint(w, r, &record)
 		return
 	}
 
@@ -830,7 +966,7 @@ func (h *BrokerHandler) resolveGrantForRequest(ctx context.Context, record model
 			h.writeJSONError(w, http.StatusForbidden, err.Error())
 			return model.OwnerModelBrokerGrant{}, false
 		}
-		h.reportError(err)
+		h.reportRequestError(ctx, err)
 		h.writeJSONError(w, http.StatusServiceUnavailable, "model broker grant resolution failed")
 		return model.OwnerModelBrokerGrant{}, false
 	}
@@ -872,14 +1008,14 @@ func (h *BrokerHandler) preflightGate(ctx context.Context, method, pathname stri
 	}
 	outcome, err := rail.Gate(gateCtx, budgets)
 	if err != nil {
-		h.reportError(err)
+		h.reportRequestError(ctx, err)
 		return GateDecision{Allowed: false, Status: 503, Error: "model broker limit check failed"}
 	}
 	if outcome == nil {
 		if budgets.SpendWindowUsd != nil || budgets.SpendWeekUsd != nil {
 			degrade, winCost, wkCost, denied, err := SpendWindowGate(gateCtx, budgets.SpendWindowUsd, budgets.SpendWeekUsd, 0)
 			if err != nil {
-				h.reportError(err)
+				h.reportRequestError(ctx, err)
 				return GateDecision{Allowed: false, Status: 503, Error: "model broker limit check failed"}
 			}
 			if denied != nil {
@@ -888,7 +1024,7 @@ func (h *BrokerHandler) preflightGate(ctx context.Context, method, pathname stri
 			if degrade && !grant.Policy.HouseFallback {
 				exhaustedOutcome, err := rail.BudgetExhausted(gateCtx)
 				if err != nil {
-					h.reportError(err)
+					h.reportRequestError(ctx, err)
 					return GateDecision{Allowed: false, Status: 503, Error: "model broker limit check failed"}
 				}
 				outcome = &exhaustedOutcome
@@ -921,7 +1057,7 @@ func (h *BrokerHandler) preflightGate(ctx context.Context, method, pathname stri
 		}
 		rate, err := usageStore.ReserveRateWindow(ctx, record.GatewayID, record.OwnerUID, scope, h.now())
 		if err != nil {
-			h.reportError(err)
+			h.reportRequestError(ctx, err)
 			return GateDecision{Allowed: false, Status: 503, Error: "model broker limit check failed"}
 		}
 		if float64(rate.RequestCount) > *grant.Limits.RequestsPerMinute {
@@ -1019,6 +1155,9 @@ func (h *BrokerHandler) sendGateDenied(w http.ResponseWriter, record model.Model
 	} else if gate.Status == 429 {
 		decision = "rate_limited"
 	}
+	if h.metrics != nil {
+		h.metrics.BudgetRejectionsTotal.Inc(map[string]string{"reason": decision})
+	}
 	var bi any
 	if gate.BudgetInterruption != nil {
 		bi = string(*gate.BudgetInterruption)
@@ -1107,7 +1246,7 @@ func (h *BrokerHandler) effectiveHouseModel(ctx context.Context, gate GateDecisi
 	if h.deps.ResolveHouseModel != nil {
 		resolved, err := h.deps.ResolveHouseModel(ctx)
 		if err != nil {
-			h.reportError(err)
+			h.reportRequestError(ctx, err)
 		} else {
 			dial = resolved
 		}
@@ -1565,9 +1704,11 @@ func (h *BrokerHandler) logAndForwardAllowed(
 		}
 		var timeoutErr *upstreamHeaderTimeoutError
 		if errors.As(err, &timeoutErr) {
+			h.metrics.UpstreamErrorsTotal.Inc(map[string]string{"provider": string(record.Provider), "reason": "timeout"})
 			h.writeJSONError(w, http.StatusGatewayTimeout, timeoutErr.Error())
 			return
 		}
+		h.metrics.UpstreamErrorsTotal.Inc(map[string]string{"provider": string(record.Provider), "reason": "transport"})
 		h.writeJSON(w, http.StatusBadGateway, map[string]any{
 			"error":   "llm broker upstream failure",
 			"message": err.Error(),

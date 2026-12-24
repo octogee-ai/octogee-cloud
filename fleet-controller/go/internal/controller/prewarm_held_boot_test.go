@@ -116,6 +116,7 @@ func TestResumedByOperationHeldBootPrewarm(t *testing.T) {
 }
 
 func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
+	t.Parallel()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
@@ -587,10 +588,12 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 }
 
 func TestPostgresRolledBackActivationPrewarmAndDrainSupersede(t *testing.T) {
+	t.Parallel()
 	testRolledBackPrewarmDrain(t, false)
 }
 
 func TestPostgresTargetlessParkedLeaseDrain(t *testing.T) {
+	t.Parallel()
 	testRolledBackPrewarmDrain(t, true)
 }
 

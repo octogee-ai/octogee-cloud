@@ -248,6 +248,7 @@ func (c *committedGuestMove) commitThenStop(t *testing.T) migration.SharedMove {
 }
 
 func TestPostgresCommittedReturnFinishesAfterItsGuestStops(t *testing.T) {
+	t.Parallel()
 	c := newCommittedGuestMove(t, true)
 	sm := c.commitThenStop(t)
 	end := c.drive(sm, 6*time.Hour)
@@ -272,6 +273,7 @@ func TestPostgresCommittedReturnFinishesAfterItsGuestStops(t *testing.T) {
 }
 
 func TestPostgresCommittedActivationServesAfterItsGuestStops(t *testing.T) {
+	t.Parallel()
 	c := newCommittedGuestMove(t, false)
 	sm := c.commitThenStop(t)
 	end := c.drive(sm, 6*time.Hour)
@@ -297,6 +299,7 @@ func lastStep(op platformstate.OperationRecord) any {
 }
 
 func TestPostgresGuestMoveFinishesWhileItsGuestRuns(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		returning bool
@@ -313,6 +316,7 @@ func TestPostgresGuestMoveFinishesWhileItsGuestRuns(t *testing.T) {
 }
 
 func TestPostgresCommittedMoveStillRefusesOtherRestarts(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		returning bool

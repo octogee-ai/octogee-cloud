@@ -485,6 +485,8 @@ func waitAppliedConfig(ctx context.Context, rpc GatewayRPCClient, followLatest b
 	return ConfigGetResult{}, errors.Join(errUnconfirmed, ctx.Err())
 }
 
+const importSecretAttempts = 3
+
 func otherUsersAuthProfile(owner DegradedSecretOwner, slug string) bool {
 	var id []string
 	if owner.OwnerKind != "account" || json.Unmarshal([]byte(owner.OwnerID), &id) != nil || len(id) != 2 {
@@ -492,6 +494,36 @@ func otherUsersAuthProfile(owner DegradedSecretOwner, slug string) bool {
 	}
 	agent := identity.ParseAgentID(filepath.Base(filepath.Dir(filepath.Dir(id[0]))))
 	return agent.Kind != identity.AgentKindUnknown && agent.Username != slug
+}
+
+// confirmSecrets reloads the gateway's secrets and proves the moved user's own
+// are usable. One failed key request must not reject a finished import, so a
+// Shared gateway asks again before giving up.
+func (d *sharedDelivery) confirmSecrets(ctx context.Context) error {
+	for attempt := 1; ; attempt++ {
+		reload, err := d.m.RPC.SecretsReload(ctx)
+		if err != nil || !reload.OK {
+			return errUnconfirmed
+		}
+		if reload.WarningCount == 0 {
+			return nil
+		}
+		if d.builder != nil {
+			return errUnconfirmed
+		}
+		owners, err := d.m.RPC.DegradedSecretsStatus(ctx)
+		if err != nil {
+			return errUnconfirmed
+		}
+		if !slices.ContainsFunc(owners, func(owner DegradedSecretOwner) bool {
+			return !otherUsersAuthProfile(owner, d.scope.slug)
+		}) {
+			return nil
+		}
+		if attempt == importSecretAttempts || sleepCtx(ctx, time.Duration(attempt)*time.Second) != nil {
+			return errUnconfirmed
+		}
+	}
 }
 
 func (d *sharedDelivery) verifyProjection(ctx context.Context, projection *sourcetransferstage.SharedProjection) (result error) {
@@ -508,20 +540,8 @@ func (d *sharedDelivery) verifyProjection(ctx context.Context, projection *sourc
 		cfg, err = appliedImportConfig(ctx, m.RPC)
 	} else {
 		phase = "verify-reload"
-		reload, reloadErr := m.RPC.SecretsReload(ctx)
-		if reloadErr != nil || !reload.OK {
-			return errUnconfirmed
-		}
-		if reload.WarningCount > 0 {
-			if d.builder != nil {
-				return errUnconfirmed
-			}
-			owners, statusErr := m.RPC.DegradedSecretsStatus(ctx)
-			if statusErr != nil || slices.ContainsFunc(owners, func(owner DegradedSecretOwner) bool {
-				return !otherUsersAuthProfile(owner, d.scope.slug)
-			}) {
-				return errUnconfirmed
-			}
+		if err := d.confirmSecrets(ctx); err != nil {
+			return err
 		}
 		phase = "verify-revision"
 		cfg, err = m.RPC.ConfigGet(ctx)
@@ -616,6 +636,11 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 	}
 	for _, file := range []string{"pre.json", "incoming.json"} {
 		if err := os.Remove(filepath.Join(filepath.Dir(d.tx.dir), file)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if d.builder == nil {
+		if err := d.recordFinishedImport(); err != nil {
 			return err
 		}
 	}
@@ -747,7 +772,7 @@ func (d *sharedDelivery) publish(ctx context.Context, landing string, expedited 
 
 // A shared source never borrows the target's identity capture. Only
 // restore agents removed by our detach, then reapply the original witness.
-func (m *MigrationHTTPState) resumeDetached(ctx context.Context, scope transferScope, ops runtimerestore.AnchorOps) error {
+func (m *MigrationHTTPState) resumeDetached(ctx context.Context, scope transferScope, ops runtimerestore.AnchorOps, ready func()) error {
 	if m.Lifecycle == nil || m.RPC == nil {
 		return errRefuseStage
 	}
@@ -790,6 +815,7 @@ func (m *MigrationHTTPState) resumeDetached(ctx context.Context, scope transferS
 	if err := d.verifyAnchors(ctx, m.OpenClawDir, true); err != nil {
 		return err
 	}
+	ready()
 	if err := d.apply(ctx); err != nil {
 		return err
 	}

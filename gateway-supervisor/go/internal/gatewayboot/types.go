@@ -618,12 +618,14 @@ func defaultExecve(file string, args []string, env map[string]string) error {
 	return syscall.Exec(resolved, args, envToSlice(env))
 }
 
+var defaultFetchClient = &http.Client{Timeout: 30 * time.Second}
+
 func defaultFetch(ctx context.Context, rawURL string) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return false, err
 	}
-	resp, err := (&http.Client{}).Do(req)
+	resp, err := defaultFetchClient.Do(req)
 	if err != nil {
 		return false, err
 	}

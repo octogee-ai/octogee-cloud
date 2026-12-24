@@ -1,3 +1,5 @@
+//go:build darwin || linux
+
 package openshellproducer
 
 import (
@@ -444,6 +446,81 @@ func TestForwardTimeoutRetryAfterLaterDrain(t *testing.T) {
 	}
 }
 
+func TestRestrictiveJournalUmask(t *testing.T) {
+	dir := privateDir(t)
+	defer syscall.Umask(syscall.Umask(0777))
+	j, err := Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Append([]usage.Event{observation(1)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j, err = Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if err := j.Append([]usage.Event{observation(1)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLegacyMigrationFailureStopsDelivery(t *testing.T) {
+	dir := privateDir(t)
+	j, err := Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := []usage.Event{observation(1)}
+	if err := j.Append(batch); err != nil {
+		t.Fatal(err)
+	}
+	legacy, _ := json.Marshal(j.ack.cursor)
+	if err := j.save(checkpoint, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j, err = Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	j.persist = func(name string, body []byte) error {
+		if name != checkpoint {
+			t.Fatal(name)
+		}
+		if err := j.root.WriteFile(staging, body[:8], 0600); err != nil {
+			t.Fatal(err)
+		}
+		return syscall.EIO
+	}
+	if err := j.Append(batch); !errors.Is(err, errStorage) {
+		t.Fatal(err)
+	}
+	j.persist = j.writeAtomic
+	var posts atomic.Int32
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { posts.Add(1); w.WriteHeader(204) })
+	if n, err := j.Flush(t.Context(), sender); n != 0 || !errors.Is(err, errStorage) || posts.Load() != 0 {
+		t.Fatal(n, err, posts.Load())
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := Open(dir, "node", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	if n, err := fresh.Flush(t.Context(), sender); n != 1 || err != nil || posts.Load() != 1 {
+		t.Fatal(n, err, posts.Load())
+	}
+}
+
 func TestSingleAckCheckpointMigration(t *testing.T) {
 	dir := privateDir(t)
 	j, err := Open(dir, "node", "boot")
@@ -466,10 +543,52 @@ func TestSingleAckCheckpointMigration(t *testing.T) {
 	if err := j.save(checkpoint, raw); err != nil {
 		t.Fatal(err)
 	}
+	pending := []usage.Event{observation(3)}
+	queued, err := json.Marshal(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := j.describe(pending, queued)
+	if err != nil || j.save(next.file(), queued) != nil {
+		t.Fatal("stage legacy pending batch", err)
+	}
 	if err := j.Close(); err != nil {
 		t.Fatal(err)
 	}
-	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+	// No free blocks or inodes during recovery. An acknowledged retry
+	// must remain available without writing a migrated checkpoint.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	lock, err := root.Open(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	probe := &Journal{root: root, lock: lock, ack: j.ack, persist: func(string, []byte) error { return syscall.ENOSPC }}
+	if err := probe.recover(lock.Sync); err != nil || probe.ack.Last != legacy.Last {
+		t.Fatal("legacy recovery requires allocation", err)
+	}
+	if len(probe.pending) != 1 || probe.appendLocked(latest) != nil || probe.appendLocked(pending) == nil || probe.failed {
+		t.Fatal("must retain acknowledged retries and refuse uncommitted legacy tail under disk pressure")
+	}
+	probe.mu, probe.delivery, probe.advanced = make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{})
+	var posts atomic.Int32
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { posts.Add(1); w.WriteHeader(204) })
+	if n, err := probe.Flush(t.Context(), sender); n != 0 || !errors.Is(err, ErrFull) || posts.Load() != 0 || probe.failed {
+		t.Fatal("legacy delivery without checkpoint capacity", n, err, posts.Load())
+	}
+	probe.persist = probe.writeAtomic
+	if err := probe.appendLocked(pending); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := probe.load(checkpoint)
+	var migrated acknowledgment
+	if err != nil || json.Unmarshal(stored, &migrated) != nil || migrated.Tail == nil || *migrated.Tail != next {
+		t.Fatal("legacy retry did not pin tail", err)
+	}
 	for i := range 2 {
 		reopened, err := Open(dir, "node", "boot")
 		if err != nil {
@@ -482,13 +601,56 @@ func TestSingleAckCheckpointMigration(t *testing.T) {
 			t.Fatal("lost legacy acknowledgment", err)
 		}
 		if i == 0 {
-			if n, err := reopened.Forward(t.Context(), sender, []usage.Event{observation(3)}); err != nil || n != 1 {
+			if n, err := reopened.Forward(t.Context(), sender, []usage.Event{observation(3)}); err != nil || n != 1 || posts.Load() != 1 {
 				t.Fatal("checkpoint upgrade", n, err)
 			}
 		}
 		if err := reopened.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Return a complete HTTP response in the same turn as cancellation. The
+// real transport can select either result when the read loop wins the race.
+type cancelResponse struct {
+	cancel context.CancelFunc
+	status int
+}
+
+func (r cancelResponse) RoundTrip(req *http.Request) (*http.Response, error) {
+	req.Body.Close()
+	r.cancel()
+	return &http.Response{StatusCode: r.status, Body: http.NoBody, Request: req}, nil
+}
+
+func TestResponseRacingCancellation(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusNoContent} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			tr := &http.Transport{}
+			tr.RegisterProtocol("https", cancelResponse{cancel, status})
+			sender := &Sender{transport: tr, worker: "node"}
+			defer sender.Close()
+			j, err := Open(privateDir(t), "node", "boot")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer j.Close()
+			n, err := j.Forward(ctx, sender, []usage.Event{observation(1)})
+			if status == http.StatusNoContent {
+				if n != 1 || err != nil {
+					t.Fatal(n, err)
+				}
+			} else if n != 0 || !errors.Is(err, context.Canceled) {
+				t.Fatal(n, err)
+			}
+			retry := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+			if replayed, err := j.Flush(t.Context(), retry); err != nil || replayed != 1-n {
+				t.Fatal(replayed, err)
+			}
+		})
 	}
 }
 
@@ -914,5 +1076,81 @@ func TestFailedSendDoesNotWaitForAppend(t *testing.T) {
 	release()
 	if err := <-saved; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCheckpointFitsWithoutFullReserve(t *testing.T) {
+	for _, cause := range []error{syscall.ENOSPC, syscall.EDQUOT} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			dir := privateDir(t)
+			open := func() *Journal {
+				j, err := Open(dir, "node", "boot")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if !j.failed {
+						j.Close()
+					}
+				})
+				return j
+			}
+			j := open()
+			for i := int64(1); i <= 2; i++ {
+				if err := j.Append([]usage.Event{observation(i)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// An interrupted checkpoint retry consumed the emergency reserve.
+			if err := j.root.Remove(reserve); err != nil {
+				t.Fatal(err)
+			}
+			first := j
+			var posts atomic.Int32
+			sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
+				if posts.Add(1) == 1 {
+					if err := first.Append([]usage.Event{observation(3)}); !errors.Is(err, ErrFull) {
+						t.Error("active checkpoint overwritten", err)
+					}
+					w.WriteHeader(503)
+					return
+				}
+				w.WriteHeader(204)
+			})
+			constrain := func(j *Journal, limit int) {
+				j.persist = func(name string, body []byte) error {
+					if len(body) > limit {
+						if err := j.root.WriteFile(staging, []byte("partial"), 0600); err != nil {
+							return err
+						}
+						return cause
+					}
+					return j.writeAtomic(name, body)
+				}
+			}
+			constrain(j, 0)
+			if n, err := j.Flush(t.Context(), sender); !errors.Is(err, ErrFull) || n != 0 || posts.Load() != 0 || j.failed {
+				t.Fatal("full device", n, err, posts.Load())
+			}
+			constrain(j, 4096)
+			if n, err := j.Flush(t.Context(), sender); err == nil || n != 0 || posts.Load() != 1 || j.ack.Last != 0 {
+				t.Fatal("interrupted delivery", n, err, posts.Load())
+			}
+			if err := j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			j = open()
+			constrain(j, 4096)
+			if n, err := j.Flush(t.Context(), sender); err != nil || n != 2 || posts.Load() != 3 {
+				t.Fatal("reopened drain", n, err, posts.Load())
+			}
+			if err := j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			j = open()
+			if n, err := j.Flush(t.Context(), sender); err != nil || n != 0 || posts.Load() != 3 || j.ack.Last != 2 {
+				t.Fatal("duplicate delivery", n, err, posts.Load())
+			}
+		})
 	}
 }

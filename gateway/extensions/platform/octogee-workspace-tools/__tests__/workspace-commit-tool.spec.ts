@@ -24,7 +24,7 @@ describe("workspace_commit", () => {
     await expect(finish("octogee-acme-proj-site-coach")).resolves.toMatchObject({ result: { code: "not-coach" } });
     expect(commit).not.toHaveBeenCalled();
     await expect(finish("octogee-acme-coach")).resolves.toMatchObject({ result: { onboarding_complete: true, pushed: true } });
-    expect(commit).toHaveBeenCalledWith("octogee-acme-coach", "acme", undefined, undefined, true);
+    expect(commit).toHaveBeenCalledWith("octogee-acme-coach", "acme", expect.objectContaining({ project: undefined, completeOnboarding: true }));
   });
 
   it("returns the pushed commit so a later tool call can name it", async () => {
@@ -38,5 +38,22 @@ describe("workspace_commit", () => {
     expect(out).toEqual({
       result: { committed: true, pushed: true, nothing_to_commit: false, commit: PUSHED, diverted_blobs: 0 },
     });
+  });
+
+  it("deletes the named paths and says how many files went", async () => {
+    const deleted = [{ path: "drafts", files: 3 }];
+    commit.mockClear().mockResolvedValueOnce({ committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0, deleted });
+    const { default: plugin } = await import("../index.js");
+    const tools: Array<(ctx: unknown) => { execute(id: string, params: Record<string, unknown>): Promise<unknown> }> = [];
+    plugin.register({ pluginConfig: {}, registerTool: (factory: (typeof tools)[number]) => tools.push(factory) } as never);
+
+    const out = await tools[0]!({ agentId: "octogee-acme-coach" }).execute("call-1", { delete_paths: ["drafts"] });
+
+    expect(commit).toHaveBeenCalledWith("octogee-acme-coach", "acme", expect.objectContaining({ project: undefined, deletePaths: ["drafts"] }));
+    expect(out).toMatchObject({ result: { pushed: true, deleted } });
+
+    commit.mockRejectedValueOnce(new Error("refused"));
+    await tools[0]!({ agentId: "octogee-acme-coach" }).execute("call-2", { delete_paths: "drafts" });
+    expect(commit).toHaveBeenLastCalledWith("octogee-acme-coach", "acme", expect.objectContaining({ deletePaths: "drafts" }));
   });
 });

@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -163,11 +164,29 @@ func (g *GiteaGitHost) AddGiteaCollaborator(ctx context.Context, org, repo, user
 func (g *GiteaGitHost) RemoveGiteaCollaborator(ctx context.Context, org, repo, username string) error {
 	return g.collaborator(ctx, "DELETE", org, repo, username, nil)
 }
+
+// RemoveRepositoryCollaborator removes an account only while the repository has
+// the expected id. A repository that is gone has no collaborators.
+func (g *GiteaGitHost) RemoveRepositoryCollaborator(ctx context.Context, org, repo, username string, repositoryID int64) error {
+	if !safeGiteaSegments(org, repo, username) {
+		return errors.New("invalid Gitea identifier")
+	}
+	if err := g.expectRepository(ctx, org, repo, repositoryID); errors.Is(err, ErrRepoNotFound) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return g.RemoveGiteaCollaborator(ctx, org, repo, username)
+}
+
+func safeGiteaSegments(segments ...string) bool {
+	return !slices.ContainsFunc(segments, func(s string) bool {
+		return s == "" || s == "." || s == ".." || strings.ContainsAny(s, "/\\")
+	})
+}
 func (g *GiteaGitHost) collaborator(ctx context.Context, method, org, repo, username string, body any) error {
-	for _, s := range []string{org, repo, username} {
-		if s == "" || s == "." || s == ".." || strings.ContainsAny(s, "/\\") {
-			return errors.New("invalid Gitea identifier")
-		}
+	if !safeGiteaSegments(org, repo, username) {
+		return errors.New("invalid Gitea identifier")
 	}
 	path := "/repos/" + url.PathEscape(org) + "/" + url.PathEscape(repo) + "/collaborators/" + url.PathEscape(username)
 	resp, err := g.send(ctx, method, path, body, nil)

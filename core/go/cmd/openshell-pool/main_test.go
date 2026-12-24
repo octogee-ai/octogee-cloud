@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -82,6 +83,66 @@ func TestStartupFailsOnAmbiguousPinsBeforeOpeningResources(t *testing.T) {
 	}
 	if _, err := readConfig(path); err == nil {
 		t.Fatal("ambiguous principals were accepted at startup")
+	}
+}
+
+func TestMissingConfigNeedsNoWritableVolume(t *testing.T) {
+	t.Setenv("POD_IP", "")
+	dir := t.TempDir()
+	if err := runController(t.Context(), filepath.Join(dir, "missing"), filepath.Join(dir, "absent-tmpfs")); err == nil || err.Error() != "cannot open configuration" {
+		t.Fatal(err)
+	}
+}
+
+func TestFailedStartupClearsKilledControllerSnapshots(t *testing.T) {
+	tmp := t.TempDir()
+	root, err := freshSnapshots(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "tls.key"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(tmp, "config")
+	cfg := `{"environment":"test","routes":{"node":{}},"clients":[{"role":"controller","sha256":"` + strings.Repeat("a", 64) + `"}],"listen":"` + podListen + `"}`
+	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runController(t.Context(), path, tmp); err == nil || err.Error() != "invalid client CA" {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatal("stale snapshot", err)
+	}
+}
+
+func TestPodModeCannotUseLiteralAddress(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	write := func(listen, fields string) error {
+		cfg := `{"environment":"test","routes":{"node":{}},"clients":[{"role":"controller","sha256":"` + strings.Repeat("a", 64) + `"}],"listen":"` + listen + `"` + fields + `}`
+		if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readConfig(path)
+		return err
+	}
+	const addr = "10.117.1.5:9443"
+	t.Setenv("POD_IP", "")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	if err := write(addr, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, fields := range []string{`,"adminPins":{}`, `,"projectId":"example-test"`, `,"serverCA":"root.pem"`} {
+		if write(addr, fields) == nil {
+			t.Fatal("accepted pod fields with literal listener", fields)
+		}
+	}
+	t.Setenv("POD_IP", "10.117.1.5")
+	if write(addr, "") == nil {
+		t.Fatal("accepted literal listener in pod")
+	}
+	if err := write(podListen, ""); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -222,6 +283,56 @@ func TestPodCertificateReadiness(t *testing.T) {
 		return leaf
 	}
 	root = issue(root, root, key, key)
+	t.Run("serving projections rotate between keypair and CA", func(t *testing.T) {
+		server, roots := t.TempDir(), t.TempDir()
+		cfg := config{Listen: podListen, ServerCert: filepath.Join(server, "tls.crt"),
+			ServerKey: filepath.Join(server, "tls.key"), ServerCA: filepath.Join(roots, "ca.crt"),
+			clientRoots: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw})}
+		for _, dir := range []string{server, roots} {
+			requireOK(t, os.Symlink("v1", filepath.Join(dir, "..data")))
+			requireOK(t, os.Symlink("v2", filepath.Join(dir, "..next")))
+		}
+		for _, path := range []string{cfg.ServerCert, cfg.ServerKey, cfg.ServerCA} {
+			requireOK(t, os.Symlink(filepath.Join("..data", filepath.Base(path)), path))
+		}
+		for i, version := range []string{"v1", "v2"} {
+			k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			requireOK(t, err)
+			issuer := &x509.Certificate{SerialNumber: big.NewInt(int64(30 + i)), IsCA: true, BasicConstraintsValid: true,
+				KeyUsage: x509.KeyUsageCertSign, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(2 * time.Hour)}
+			ca := issue(issuer, issuer, k, k)
+			leaf := issue(&x509.Certificate{SerialNumber: big.NewInt(int64(40 + i)), NotBefore: now, NotAfter: now.Add(time.Hour),
+				DNSNames: []string{serviceDNS}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, ca, k, k)
+			private, err := x509.MarshalECPrivateKey(k)
+			requireOK(t, err)
+			for path, der := range map[string][]byte{cfg.ServerCert: leaf.Raw, cfg.ServerKey: private, cfg.ServerCA: ca.Raw} {
+				dir := filepath.Join(filepath.Dir(path), version)
+				requireOK(t, os.MkdirAll(dir, 0700))
+				kind := "CERTIFICATE"
+				if path == cfg.ServerKey {
+					kind = "EC PRIVATE KEY"
+				}
+				requireOK(t, os.WriteFile(filepath.Join(dir, filepath.Base(path)), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: der}), 0600))
+			}
+		}
+		rotated := false
+		pair, err := cfg.loadServingTLS(func(path string) (*os.File, error) {
+			if path == cfg.ServerCA && !rotated {
+				for _, dir := range []string{server, roots} {
+					requireOK(t, os.Rename(filepath.Join(dir, "..next"), filepath.Join(dir, "..data")))
+				}
+				rotated = true
+			}
+			return os.Open(path)
+		})
+		requireOK(t, err)
+		requireOK(t, cfg.validatePodTLS(pair, now))
+		leaf, err := x509.ParseCertificate(pair.Certificate[0])
+		requireOK(t, err)
+		if !rotated || leaf.SerialNumber.Int64() != 41 {
+			t.Fatal("did not reload the complete serving identity")
+		}
+	})
 	t.Run("snapshot rotation and route expiry", func(t *testing.T) {
 		cfg := config{Routes: map[string]worker.Config{}, AdminPins: map[string]string{}}
 		encodedKey, err := x509.MarshalECPrivateKey(key)
@@ -236,7 +347,11 @@ func TestPodCertificateReadiness(t *testing.T) {
 			if err := os.MkdirAll(dir, 0700); err != nil {
 				t.Fatal(err)
 			}
-			leaf := issue(&x509.Certificate{SerialNumber: big.NewInt(int64(10 + i)), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Duration(i+1) * time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}, root, key, key)
+			start := now.Add(-time.Hour)
+			if id == "second" {
+				start = now.Add(30 * time.Minute)
+			}
+			leaf := issue(&x509.Certificate{SerialNumber: big.NewInt(int64(10 + i)), NotBefore: start, NotAfter: now.Add(time.Duration(i+1) * time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}, root, key, key)
 			cfg.AdminPins[id] = fmt.Sprintf("%x", sha256.Sum256(leaf.Raw))
 			for name, raw := range map[string][]byte{"tls.crt": leaf.Raw, "ca.crt": root.Raw, "admin-ca.crt": root.Raw, "tls.key": encodedKey} {
 				kind := "CERTIFICATE"
@@ -250,6 +365,10 @@ func TestPodCertificateReadiness(t *testing.T) {
 		}
 		if err := cfg.snapshotRoutes(t.TempDir(), now); err != nil {
 			t.Fatal(err)
+		}
+		if cfg.Routes["first"].ValidateCredentials(now) != nil || cfg.Routes["second"].ValidateCredentials(now) == nil ||
+			cfg.Routes["second"].ValidateCredentials(now.Add(30*time.Minute)) != nil {
+			t.Fatal("staged worker was not isolated until its validity window")
 		}
 		// Simulate Secret rotation between queuing and the first invocation.
 		leaf := "openshell/gateways/openshell/mtls/tls.crt"
@@ -313,6 +432,11 @@ func TestPodCertificateReadiness(t *testing.T) {
 		if err := validateRouteFiles(dir, pair, now); err != nil {
 			t.Fatal("expired but structurally valid route", err)
 		}
+		write("admin-ca.crt", append(append([]byte{}, ca...), []byte("# invalid suffix")...))
+		if validateRouteFiles(dir, pair, now) == nil {
+			t.Fatal("accepted trailing admin CA text")
+		}
+		write("admin-ca.crt", ca)
 		future := *root
 		future.NotBefore = now.Add(time.Hour)
 		future.SerialNumber = big.NewInt(25)
@@ -323,6 +447,10 @@ func TestPodCertificateReadiness(t *testing.T) {
 		current := issue(&x509.Certificate{SerialNumber: big.NewInt(24), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}, root, key, key)
 		if err := validateRouteFiles(dir, tls.Certificate{Certificate: [][]byte{current.Raw, staged.Raw}}, now); err != nil {
 			t.Fatal("staged issuer prevented current route", err)
+		}
+		disjoint := issue(&x509.Certificate{SerialNumber: big.NewInt(26), NotBefore: now.Add(25 * time.Hour), NotAfter: now.Add(26 * time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}, root, key, key)
+		if validateRouteFiles(dir, tls.Certificate{Certificate: [][]byte{disjoint.Raw}}, now) == nil {
+			t.Fatal("accepted a future leaf with no overlap with its issuer")
 		}
 		other := *root
 		other.RawSubject = nil
@@ -344,6 +472,53 @@ func TestPodCertificateReadiness(t *testing.T) {
 	}
 	issuer.SubjectKeyId = nil
 	intermediate := issue(&issuer, root, key, intermediateKey)
+	t.Run("repeated intermediates exceed TLS message limit", func(t *testing.T) {
+		leaf := issue(&x509.Certificate{SerialNumber: big.NewInt(51), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+			DNSNames: []string{serviceDNS}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}, intermediate, intermediateKey, key)
+		encode := func(der []byte) []byte { return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}) }
+		ca := encode(root.Raw)
+		dir := t.TempDir()
+		cfg := config{Listen: podListen, ServerCert: filepath.Join(dir, "tls.crt"), ServerKey: filepath.Join(dir, "tls.key"), ServerCA: filepath.Join(dir, "ca.crt"), clientRoots: ca}
+		private, err := x509.MarshalECPrivateKey(key)
+		requireOK(t, err)
+		requireOK(t, os.WriteFile(cfg.ServerKey, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: private}), 0600))
+		requireOK(t, os.WriteFile(cfg.ServerCA, ca, 0600))
+		requireOK(t, os.WriteFile(filepath.Join(dir, "admin-ca.crt"), ca, 0600))
+		// Both chains verify to the same issuer. The extra copy crosses the
+		// wire limit only when the per-certificate framing is included.
+		copies := ((256 << 10) - 4 - 5 - len(leaf.Raw)) / (len(intermediate.Raw) + 5)
+		chain := append(encode(leaf.Raw), bytes.Repeat(encode(intermediate.Raw), copies)...)
+		requireOK(t, os.WriteFile(cfg.ServerCert, chain, 0600))
+		pair, err := cfg.loadServingTLS(os.Open)
+		requireOK(t, err)
+		requireOK(t, cfg.validatePodTLS(pair, now))
+		requireOK(t, validateRouteFiles(dir, pair, now))
+		requireOK(t, os.WriteFile(cfg.ServerCert, append(chain, encode(intermediate.Raw)...), 0600))
+		pair, err = tls.LoadX509KeyPair(cfg.ServerCert, cfg.ServerKey)
+		requireOK(t, err)
+		if cfg.validatePodTLS(pair, now) == nil {
+			t.Error("oversized serving chain passed readiness")
+		}
+		if _, err := cfg.loadServingTLS(os.Open); err == nil {
+			t.Error("loaded oversized serving chain")
+		}
+		if validateRouteFiles(dir, pair, now) == nil {
+			t.Error("accepted oversized worker client chain")
+		}
+	})
+	t.Run("unsupported TLS curve", func(t *testing.T) {
+		unsupported, err := ecdsa.GenerateKey(elliptic.P224(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf := issue(&x509.Certificate{SerialNumber: big.NewInt(5), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), DNSNames: []string{serviceDNS}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, root, key, unsupported)
+		if _, err = leaf.Verify(x509.VerifyOptions{Roots: roots, DNSName: serviceDNS, CurrentTime: now}); err != nil {
+			t.Fatal(err)
+		}
+		if validatePair(tls.Certificate{Certificate: [][]byte{leaf.Raw}, PrivateKey: unsupported}, roots, serviceDNS, x509.ExtKeyUsageServerAuth, now) == nil {
+			t.Fatal("accepted unsupported TLS signing key")
+		}
+	})
 	for _, tc := range []struct {
 		name, host string
 		usage      x509.ExtKeyUsage

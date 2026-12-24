@@ -9,9 +9,19 @@ if [[ $# == 4 ]]; then
   work=$3
   owner=$4
   [[ "$owner" =~ ^[a-f0-9-]{36}$ && "$work" == /tmp/openshell-"$owner"-* && "${work##*/}" == "${work#/tmp/}" && -d "$work" && ! -L "$work" ]]
-else
+  # Only the supervisor's fresh, private allocation can be disposable.
+  # Reject even hidden contents before installing any teardown handler.
+  python3 -I - "$work" <<'PYTHON' || { echo 'Expected empty private fixture' >&2; exit 1; }
+import os, stat, sys
+fd = os.open(sys.argv[1], os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+info = os.fstat(fd)
+sys.exit(int(info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700 or bool(os.listdir(fd))))
+PYTHON
+elif [[ $# == 2 ]]; then
   work=$(mktemp -d)
   owner=$(cat /proc/sys/kernel/random/uuid)
+else
+  exit 2
 fi
 name="openshell-fixture-$(cat /proc/sys/kernel/random/uuid)"
 container_id=
@@ -26,10 +36,12 @@ mkdir -p "$work"/{socket,pool/{config,clients,server,database}}
 chmod 0711 "$work/socket"
 unset PGSERVICE PGSERVICEFILE PGHOSTADDR PGOPTIONS PGDATABASE PGUSER PGPASSFILE PGPASSWORD
 initdb -D "$work/db" -A trust --no-locale -E UTF8 >/dev/null
+touch "$work/starting-db"
 (
   trap '' TERM HUP INT
   pg_ctl -D "$work/db" -o "-k $work/socket -h '' -p 5432" -l "$work/log" -w start
 )
+rm -f "$work/starting-db"
 export PGHOST="$work/socket" PGPORT=5432
 createdb -h "$PGHOST" -p "$PGPORT" openshell_pool_test
 createuser -h "$PGHOST" -p "$PGPORT" --no-login cloudsqladmin
@@ -38,6 +50,8 @@ if psql -X -h "$PGHOST" -p "$PGPORT" -d openshell_pool_test -f terraform/openshe
   echo 'Bootstrap allowed cross-database PUBLIC access' >&2
   exit 1
 fi
+# The failed bootstrap must still leave PUBLIC disconnected.
+test "$(psql -XAt -d postgres -c "SELECT has_database_privilege('cloudsqladmin','openshell_pool_test','CONNECT')")" = f
 # Only this private fixture owns the maintenance database.
 psql -X -h "$PGHOST" -p "$PGPORT" -v ON_ERROR_STOP=1 -d postgres -c 'REVOKE CONNECT ON DATABASE postgres FROM PUBLIC'
 if psql -X -h "$PGHOST" -p "$PGPORT" -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql; then
@@ -49,6 +63,17 @@ if psql -h "$PGHOST" -p "$PGPORT" -X -d postgres -f terraform/openshell-test/boo
   echo 'Bootstrap accepted the wrong database' >&2
   exit 1
 fi
+# Hold a real client open until the nested attempt has returned.
+psql -X -v ON_ERROR_STOP=1 -d openshell_pool_test <<'SQL'
+\! psql -X -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql >"$PGHOST/../nested.log" 2>&1; echo "$?" >"$PGHOST/../nested.status"
+DO $$ BEGIN
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname='openshell_pool_app') THEN
+    RAISE EXCEPTION 'Enabled login with an existing session';
+  END IF;
+END $$;
+SQL
+[[ "$(<"$PGHOST/../nested.status")" == 3 ]]
+grep -Fq 'ERROR:  Drain all other sessions before enabling the OpenShell login' "$PGHOST/../nested.log"
 psql -h "$PGHOST" -p "$PGPORT" -X -d openshell_pool_test -f terraform/openshell-test/bootstrap.sql
 # The collector test owns a fresh schema and releases it before startup.
 (
@@ -123,9 +148,7 @@ create_owned create --label "fixture-owner=$owner" --pull=never --name "$name" -
 created_container=$(<"$work/created")
 [[ "$created_container" =~ ^[a-f0-9]{64}$ ]]
 container_id=$created_container
-docker start "$container_id"
-if [[ $(wait_container "$container_id") != 1 ]] ||
-    ! docker logs "$container_id" 2>&1 | grep -F 'invalid worker admin identity' >/dev/null; then
+if ! rejected_start "$container_id" 'invalid worker admin identity'; then
   echo 'Startup did not reject a mismatched admin key' >&2
   exit 1
 fi
@@ -136,9 +159,7 @@ swap_routes() {
   mv "$work/east" "$work/routes/west"
 }
 swap_routes
-docker start "$container_id"
-if [[ $(wait_container "$container_id") != 1 ]] ||
-    ! docker logs "$container_id" 2>&1 | grep -F 'worker admin pin mismatch' >/dev/null; then
+if ! rejected_start "$container_id" 'worker admin pin mismatch'; then
   echo 'Startup did not reject exchanged worker Secrets' >&2
   exit 1
 fi

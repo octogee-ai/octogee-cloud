@@ -38,7 +38,7 @@ describe("commit-client.commit", () => {
     const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 } });
     const client = createCommitClient(clientOptions(impl));
 
-    const r = await client.commit(AGENT_ID, "acme", "agent: finished onboarding");
+    const r = await client.commit(AGENT_ID, "acme", { message: "agent: finished onboarding" });
 
     expect(r).toEqual({ committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 });
     expect(calls[0]).toMatchObject({
@@ -59,7 +59,7 @@ describe("commit-client.commit", () => {
     const pushed = { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 };
     const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: pushed });
     const client = createCommitClient(clientOptions(impl));
-    await expect(client.commit(AGENT_ID, "acme", undefined, undefined, true)).rejects.toMatchObject({ code: "bad-response" });
+    await expect(client.commit(AGENT_ID, "acme", { completeOnboarding: true })).rejects.toMatchObject({ code: "bad-response" });
     const call = calls[0]!;
     expect(call.body).toEqual({ agentId: AGENT_ID, slug: "acme", completeOnboarding: true });
     expect(call.headers["x-octogee-agent-proof-signature"]).toBe(
@@ -68,7 +68,39 @@ describe("commit-client.commit", () => {
         .digest("hex"),
     );
     const confirmed = fakeFetch({ ok: true, status: 200, payload: { ...pushed, onboardingComplete: true } });
-    await expect(createCommitClient(clientOptions(confirmed.impl)).commit(AGENT_ID, "acme", undefined, undefined, true)).resolves.toEqual(pushed);
+    await expect(createCommitClient(clientOptions(confirmed.impl)).commit(AGENT_ID, "acme", { completeOnboarding: true })).resolves.toEqual(pushed);
+  });
+
+  it("signs the paths to delete and returns what the edge deleted", async () => {
+    const pushed = { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 };
+    const deleted = [{ path: "drafts", files: 3 }];
+    const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: { ...pushed, deleted } });
+
+    const result = await createCommitClient(clientOptions(impl)).commit(AGENT_ID, "acme", { deletePaths: ["drafts/"] });
+
+    expect(result).toEqual({ ...pushed, deleted });
+    expect(calls[0]!.body).toEqual({ agentId: AGENT_ID, slug: "acme", deletePaths: ["drafts/"] });
+    expect(calls[0]!.headers["x-octogee-agent-proof-signature"]).toBe(
+      createHmac("sha256", SECRET)
+        .update(`octogee-workspace-commit-v1\n1785000000000\n${COMMIT_PATH}\n${JSON.stringify(calls[0]!.body)}`)
+        .digest("hex"),
+    );
+  });
+
+  it("lets the edge refuse a delete that is not a list", async () => {
+    const { impl, calls } = fakeFetch({ ok: false, status: 400, payload: { error: "bad deletePaths", code: "BAD_DELETE_PATHS" } });
+    const client = createCommitClient({ fetchImpl: impl, agentProofSecretProvider: async () => "secret" });
+
+    for (const deletePaths of ["drafts", "", 7, 0, false, {}, { length: 0 }]) {
+      await expect(client.commit("octogee-acme-coach", "acme", { deletePaths: deletePaths as never })).rejects.toMatchObject({ edgeCode: "BAD_DELETE_PATHS" });
+      expect(calls.at(-1)?.body).toMatchObject({ deletePaths });
+    }
+  });
+
+  it.each([undefined, [], [{ path: "notes", files: 1 }], [{ path: "drafts" }]])("does not report a delete that the edge did not confirm: %j", async (deleted) => {
+    const { impl } = fakeFetch({ ok: true, status: 200, payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0, deleted } });
+    await expect(createCommitClient(clientOptions(impl)).commit(AGENT_ID, "acme", { deletePaths: ["drafts"] }))
+      .rejects.toMatchObject({ code: "bad-response", message: expect.stringContaining("delete was not confirmed") });
   });
 
   it("omits message when not provided", async () => {
@@ -186,7 +218,7 @@ describe("commit-client — multi-agent project lane", () => {
       agentProofSecretProvider: async () => SECRET,
     });
 
-    await client.commit("octogee-alice-proj-orbit-coach", "alice", "checkpoint", "orbit");
+    await client.commit("octogee-alice-proj-orbit-coach", "alice", { message: "checkpoint", project: "orbit" });
 
     expect(JSON.parse(calls[0].body)).toEqual({
       agentId: "octogee-alice-proj-orbit-coach",

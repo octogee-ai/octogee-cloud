@@ -181,6 +181,8 @@ func readMaterializedGithubToken(ctx context.Context, lookup func(string) string
 	return tok, true, nil
 }
 
+var defaultHTTPClient = &http.Client{Timeout: 15 * time.Second}
+
 func githubAccount(ctx context.Context, accessToken, apiURL string, client *http.Client) (string, error) {
 	if apiURL == "" {
 		apiURL = defaultGithubAPIURL
@@ -196,7 +198,7 @@ func githubAccount(ctx context.Context, accessToken, apiURL string, client *http
 	req.Header.Set("User-Agent", "octogee-github-cli-auth")
 
 	if client == nil {
-		client = &http.Client{}
+		client = defaultHTTPClient
 	}
 	cloned := *client
 	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
@@ -248,7 +250,7 @@ func Hydrate(ctx context.Context, deps Dependencies) (Result, error) {
 	}
 	client := deps.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = defaultHTTPClient
 	}
 	accessToken, connected, err := readMaterializedGithubToken(ctx, lookup, client)
 	if err != nil {

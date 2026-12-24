@@ -19,6 +19,7 @@ type ProvisioningModel string
 const (
 	ProvisioningStandard ProvisioningModel = "STANDARD"
 	ProvisioningSpot     ProvisioningModel = "SPOT"
+	DefaultBootDiskType                    = "pd-balanced"
 )
 
 type ServiceAccount struct {
@@ -311,23 +312,26 @@ func (c *GCEVmClient) Create(ctx context.Context, opts VmCreateOpts) (*VmDescrip
 	if opts.GatewayRuntimeRaw != "" {
 		metaItems = append(metaItems, map[string]string{"key": "octogee-gateway-runtime", "value": opts.GatewayRuntimeRaw})
 	}
+	bootDiskType := opts.BootDiskType
+	bootDiskSizeGiB := maxInt(opts.BootDiskSizeGiB, 30)
+	if bootDiskType == "" {
+		bootDiskType = DefaultBootDiskType
+	} else {
+		if bootDiskType != "pd-ssd" && bootDiskType != "pd-balanced" || opts.BootDiskSizeGiB < 1 {
+			return nil, errors.New("invalid VM boot disk")
+		}
+		bootDiskSizeGiB = opts.BootDiskSizeGiB
+	}
 	disks := []map[string]any{
 		{
 			"boot":       true,
 			"autoDelete": true,
 			"initializeParams": map[string]any{
 				"sourceImage": opts.BootImage,
-				"diskSizeGb":  maxInt(opts.BootDiskSizeGiB, 30),
+				"diskSizeGb":  strconv.Itoa(bootDiskSizeGiB),
+				"diskType":    "zones/" + opts.Zone + "/diskTypes/" + bootDiskType,
 			},
 		},
-	}
-	if opts.BootDiskType != "" {
-		if opts.BootDiskType != "pd-ssd" && opts.BootDiskType != "pd-balanced" || opts.BootDiskSizeGiB < 1 {
-			return nil, errors.New("invalid VM boot disk")
-		}
-		params := disks[0]["initializeParams"].(map[string]any)
-		params["diskSizeGb"] = strconv.Itoa(opts.BootDiskSizeGiB)
-		params["diskType"] = "zones/" + opts.Zone + "/diskTypes/" + opts.BootDiskType
 	}
 	if opts.HomeDiskSource != "" {
 		disks = append(disks, map[string]any{

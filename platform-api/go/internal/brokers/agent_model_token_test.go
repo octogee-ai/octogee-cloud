@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,11 +35,11 @@ func (c *statementCounter) TraceQueryEnd(_ context.Context, _ *pgx.Conn, data pg
 	}
 }
 
-func TestPostgresAgentModelTokenResolution(t *testing.T) {
+func openBrokerTestStore(t *testing.T, tracer pgx.QueryTracer) (*pgxpool.Pool, *platformstate.Store, string) {
+	t.Helper()
 	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
 		t.Skip("requires disposable PostgreSQL")
 	}
-	ctx := t.Context()
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -49,16 +50,30 @@ func TestPostgresAgentModelTokenResolution(t *testing.T) {
 	must(err)
 	cfg, err := settings.PoolConfig("go-agent-model-token-test")
 	must(err)
-	counter := &statementCounter{}
-	cfg.ConnConfig.Tracer = counter
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	cfg.ConnConfig.Tracer = tracer
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
 	must(err)
-	defer pool.Close()
 	schema := fmt.Sprintf("agent_model_token_test_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fixture"})
+	_, err = platformstate.Migrate(t.Context(), pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fixture"})
 	must(err)
-	defer func() { _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); must(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	t.Cleanup(func() {
+		_, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
+		pool.Close()
+		must(err)
+	})
+	return pool, platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema}), schema
+}
+
+func TestPostgresAgentModelTokenResolution(t *testing.T) {
+	ctx := t.Context()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	counter := &statementCounter{}
+	pool, db, schema := openBrokerTestStore(t, counter)
 	tokens := &PlatformStateTokenStore{Store: db}
 
 	now := time.UnixMilli(1_700_000_000_000)
@@ -66,8 +81,8 @@ func TestPostgresAgentModelTokenResolution(t *testing.T) {
 	seed := func(gatewayID string, issuedAt time.Time) string {
 		issued, err := tokens.IssueToken(ctx, IssueModelTokenInput{
 			GatewayID: gatewayID, OwnerUID: "u1", Provider: "anthropic", Purpose: "model",
-			SecretName: agentCredentialSecretName(gatewayID, "u1", "anthropic", "model"), PointerKey: "agent-model-token:" + gatewayID + ":u1:anthropic:model",
-			PreservePreviousOnReissue: true, TTLSeconds: &day, NowMs: issuedAt.UnixMilli(),
+			SecretName: agentCredentialSecretName(gatewayID, "u1", "anthropic", "model"),
+			TTLSeconds: &day, NowMs: issuedAt.UnixMilli(),
 		})
 		must(err)
 		return issued.Record.TokenHash
@@ -124,14 +139,6 @@ func TestPostgresAgentModelTokenResolution(t *testing.T) {
 		must(pool.QueryRow(ctx, "SELECT count(*) FROM "+schema+".model_broker_tokens WHERE token_hash = $1 AND NOT revoked AND (expires_at IS NULL OR expires_at > $2)", tokenHash, now.UnixMilli()).Scan(&n))
 		return n == 1
 	}
-	pointerNamesLiveToken := func() bool {
-		t.Helper()
-		var n int
-		must(pool.QueryRow(ctx, `SELECT count(*) FROM `+schema+`.model_broker_gateway_tokens p JOIN `+schema+`.model_broker_tokens t USING (token_hash)
-			WHERE p.pointer_key = 'agent-model-token:gw1:u1:anthropic:model' AND NOT t.revoked AND t.expires_at > $1`, now.UnixMilli()).Scan(&n))
-		return n == 1
-	}
-
 	first, firstStatements, firstRows := resolve()
 	t.Logf("first resolution: %d statements, %d rows read", firstStatements, firstRows)
 	if firstRows != 0 {
@@ -152,7 +159,7 @@ func TestPostgresAgentModelTokenResolution(t *testing.T) {
 	if exists(expiredElsewhere) || exists(expiredHere) {
 		t.Fatal("the owner's expired tokens were kept")
 	}
-	if !validForBroker(otherProcess) || !pointerNamesLiveToken() {
+	if !validForBroker(otherProcess) {
 		t.Fatal("issuing removed or invalidated a live token of the same owner and gateway")
 	}
 
@@ -167,11 +174,52 @@ func TestPostgresAgentModelTokenResolution(t *testing.T) {
 	for i := 1; i <= 20; i++ {
 		now = now.Add(25 * time.Hour)
 		_, statements, _ := resolve()
-		if statements != 6 {
-			t.Fatalf("issue %d ran %d statements, want 6", i, statements)
+		if statements != 5 {
+			t.Fatalf("issue %d ran %d statements, want 5", i, statements)
 		}
-		if n := countTokens("gw1") + countTokens("gw2"); n != 1 || !pointerNamesLiveToken() {
-			t.Fatalf("after issue %d a day apart the owner holds %d tokens (pointer live %v), want 1", i, n, pointerNamesLiveToken())
+		if n := countTokens("gw1") + countTokens("gw2"); n != 1 {
+			t.Fatalf("after issue %d a day apart the owner holds %d tokens, want 1", i, n)
+		}
+	}
+}
+
+func TestPostgresAgentModelTokensForEveryAgentOfOneUser(t *testing.T) {
+	_, db, _ := openBrokerTestStore(t, nil)
+	ctx := t.Context()
+	tokens := &PlatformStateTokenStore{Store: db}
+	now := time.UnixMilli(1_700_000_000_000)
+	expired := int64(60)
+	for i := range 40 {
+		if _, err := tokens.IssueToken(ctx, IssueModelTokenInput{GatewayID: "gw2", OwnerUID: "u1", Provider: "anthropic", Purpose: "model",
+			SecretName: fmt.Sprintf("old-%d", i), TTLSeconds: &expired, NowMs: now.Add(-time.Hour).UnixMilli()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agents := []string{"octogee-alice-coach"}
+	for i := range 21 {
+		agents = append(agents, fmt.Sprintf("octogee-alice-proj-p%d-coach", i))
+	}
+	slug, assignedAt := "alice", int64(1000)
+	user := &platformstate.PlatformUserRecord{UID: "u1", Slug: &slug, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw1", GatewayAssignedAt: &assignedAt}, OpenClaw: platformstate.UserOpenClawState{Status: "complete", AgentID: agents[0]}, Agents: platformstate.UserAgentRoster{AgentIDs: agents}}
+	handler := NewByokBrokerHandler(ByokBrokerDeps{
+		Store:      &mockBrokerAllStore{users: map[string]*platformstate.PlatformUserRecord{"u1": user}, roots: map[string]*platformstate.GatewayRoot{}},
+		TokenStore: tokens,
+		Now:        func() time.Time { return now },
+	})
+	gwCtx := middleware.WithBoundTenant(ctx, middleware.BoundTenant{Kind: "gateway", GatewayID: "gw1", OwnerUID: "u1", PodName: "octogee-gateway-gw1-aa", PodUID: "p1"})
+	codes := make([]int, len(agents))
+	var wg sync.WaitGroup
+	for i, agent := range agents {
+		wg.Go(func() {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/agent-model-token", strings.NewReader(`{"agentId":"`+agent+`","provider":"anthropic"}`)).WithContext(gwCtx))
+			codes[i] = rec.Code
+		})
+	}
+	wg.Wait()
+	for i, code := range codes {
+		if code != http.StatusOK {
+			t.Errorf("%s was refused a model key: %d", agents[i], code)
 		}
 	}
 }

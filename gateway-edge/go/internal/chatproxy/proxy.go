@@ -1294,6 +1294,7 @@ type ProxyConfig struct {
 	OpenMMUpstream          func(ctx context.Context, url string) (*ws.Conn, error)
 	OpenOCUpstream          func(ctx context.Context, gatewayID string) (*ws.Conn, bool, error)
 	MMRegistry              *MMWSRegistry
+	WSTracker               *ws.ConnTracker
 	Metrics                 *metrics.EdgeMetrics
 	Logger                  *logging.Logger
 	InteractionHandler      http.HandlerFunc
@@ -1347,6 +1348,10 @@ func NewChatProxy(cfg ProxyConfig) *ChatProxy {
 
 func (p *ChatProxy) RuntimeBroker() RuntimeBroker {
 	return p.cfg.RuntimeBroker
+}
+
+func (p *ChatProxy) SetWSTracker(tracker *ws.ConnTracker) {
+	p.cfg.WSTracker = tracker
 }
 
 func (p *ChatProxy) HandleHTTP(w http.ResponseWriter, r *http.Request) bool {
@@ -1431,6 +1436,9 @@ func (p *ChatProxy) HandleWSUpgrade(w http.ResponseWriter, r *http.Request) bool
 				http.Error(w, "Bad Request", http.StatusBadRequest)
 			}
 			return true
+		}
+		if p.cfg.WSTracker != nil {
+			p.cfg.WSTracker.Track(browser)
 		}
 		p.cfg.Logger.Info("[mm-proxy/ws] upgrade accepted origin=" + logOrigin)
 		mmWSURL := strings.Replace(strings.TrimRight(p.cfg.MMInternalURL, "/"), "http", "ws", 1) + "/api/v4/websocket"
@@ -1562,6 +1570,9 @@ func (p *ChatProxy) handleOpenClawWSUpgrade(w http.ResponseWriter, r *http.Reque
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 		}
 		return
+	}
+	if p.cfg.WSTracker != nil {
+		p.cfg.WSTracker.Track(browser)
 	}
 
 	if p.cfg.Metrics != nil {

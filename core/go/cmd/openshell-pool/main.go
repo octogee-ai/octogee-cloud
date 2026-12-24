@@ -1,6 +1,11 @@
 // Command openshell-pool serves TEST workspace control and usage only.
 // Supply one operator-owned JSON configuration path. No default environment,
 // implicit database, public listener or plaintext transport is provided.
+//
+// The Linux CLI launcher installs denyChildren before exec. It permits
+// threads only (see TestProviderCannotDetach), so the CLI processes are
+// direct children reaped by exec.Cmd.Wait. A separate wait(-1) loop
+// would race those waits.
 package main
 
 import (
@@ -66,10 +71,15 @@ func (c config) server(roots *x509.CertPool, h http.Handler) (*http.Server, erro
 	security := &tls.Config{MinVersion: tls.VersionTLS13, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, SessionTicketsDisabled: true}
 	limits := newConnectionLimits(c.Clients)
 	security.GetConfigForClient = limits.observeHandshake
+	// The service resets the HTTP/1 read deadline once JSON decoding
+	// completes (TestHTTP1ReadDeadlineEndsWithBody).
 	return &http.Server{
 		Addr: c.Listen, Handler: limits.handler(h), ConnContext: connectionContext,
+		// Handler.finishBody clears this deadline before dispatch.
+		// TestHTTP1ReadDeadlineEndsWithBody exercises the background read.
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 75 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
 		TLSConfig: security,
+		ErrorLog:  log.New(transportLog{}, "", 0),
 		ConnState: limits.state,
 	}, nil
 }
@@ -132,6 +142,9 @@ func readConfig(path string) (config, error) {
 	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF || cfg.Environment != "test" || len(cfg.Clients) == 0 || len(cfg.Routes) == 0 {
 		return cfg, errors.New("expected TEST configuration with worker routes")
 	}
+	if cfg.Listen != podListen && (cfg.AdminPins != nil || cfg.ProjectID != "" || cfg.ServerCA != "" || os.Getenv("POD_IP") != "" || os.Getenv("KUBERNETES_SERVICE_HOST") != "") {
+		return cfg, errors.New("pod configuration requires the downward API listener")
+	}
 	if err := service.ValidatePrincipals(cfg.Clients); err != nil {
 		return cfg, err
 	}
@@ -144,35 +157,47 @@ func readConfig(path string) (config, error) {
 }
 
 func run(ctx context.Context, path string) error {
-	cfg, err := readConfig(path)
-	if err != nil {
-		return err
-	}
 	// The command is the private container's namespace init. Its exit
 	// tears down all workers, including after an unexpected CLI re-exec.
 	// Local qualification uses the library with disposable fixtures only.
 	if runtime.GOOS != "linux" || os.Getpid() != 1 {
 		return errors.New("run the TEST controller as PID 1 in its own Linux container")
 	}
+	return runController(ctx, path, os.TempDir())
+}
+
+func runController(ctx context.Context, path, tmp string) error {
+	// PID 1 exclusively owns this private tmpfs, including on a restart
+	// with unreadable configuration or an expired serving certificate.
+	cfg, configErr := readConfig(path)
+	if cfg.Listen == podListen || os.Getenv("POD_IP") != "" {
+		volume, err := ownSnapshots(tmp)
+		if err != nil {
+			return err
+		}
+		defer volume.Close()
+		if err := clearSnapshots(tmp); err != nil {
+			return errors.New("cannot clear private credential snapshot")
+		}
+	}
+	if configErr != nil {
+		return configErr
+	}
 	roots := x509.NewCertPool()
 	pem, err := os.ReadFile(cfg.ClientCA)
 	if err != nil || !roots.AppendCertsFromPEM(pem) {
 		return errors.New("invalid client CA")
 	}
-	cert, err := tls.LoadX509KeyPair(cfg.ServerCert, cfg.ServerKey)
+	cert, err := cfg.loadServingTLS(os.Open)
 	if err != nil {
-		return errors.New("invalid server key pair")
+		return err
 	}
 	if cfg.Listen == podListen {
 		cfg.clientRoots = pem
-		cfg.serverRoots, err = os.ReadFile(cfg.ServerCA)
-		if err != nil {
-			return errors.New("missing serving trust roots")
-		}
 		if err := cfg.validatePodTLS(cert, time.Now()); err != nil {
 			return err
 		}
-		snapshots, err := freshSnapshots(os.TempDir())
+		snapshots, err := freshSnapshots(tmp)
 		if err != nil {
 			return errors.New("cannot create private credential snapshot")
 		}
@@ -210,13 +235,26 @@ func run(ctx context.Context, path string) error {
 		}
 		defer probe.Close()
 	}
-	initCtx, stopInit := context.WithTimeout(ctx, 20*time.Second)
+	deadline := time.Now().Add(20 * time.Second)
+	initCtx, stopInit := context.WithDeadline(ctx, deadline)
 	defer stopInit()
+	if cfg.Listen == podListen {
+		var release func()
+		ctx, release, err = ownController(initCtx, ctx, opts)
+		if err != nil {
+			return err
+		}
+		defer release()
+		stopInit()
+		initCtx, stopInit = context.WithDeadline(ctx, deadline)
+		defer stopInit()
+		opts.MaxConns--
+	}
 	db, err := pgxpool.NewWithConfig(initCtx, opts)
 	if err != nil {
 		return errors.New("cannot open TEST database")
 	}
-	defer db.Close()
+	defer guardPoolClose(server, db, 25*time.Second)()
 	svc, err := service.New(initCtx, db, cfg.Routes)
 	if err != nil {
 		return errors.New("cannot initialize TEST pool routes or database")
@@ -226,7 +264,10 @@ func run(ctx context.Context, path string) error {
 		return err
 	}
 
-	return serve(ctx, server, listener, svc.Run, 15*time.Second, probe, func(ctx context.Context) error {
+	if err := context.Cause(initCtx); err != nil {
+		return err
+	}
+	return serve(ctx, server, listener, func(dispatch context.Context) { svc.RunOwned(dispatch, ownership(ctx)) }, 15*time.Second, probe, func(ctx context.Context) error {
 		if err := cfg.validatePodTLS(cert, time.Now()); err != nil {
 			return err
 		}
@@ -249,11 +290,21 @@ func trackHandlers(work context.Context, handlers *sync.RWMutex, next http.Handl
 	})
 }
 
-func serve(ctx context.Context, server *http.Server, listener net.Listener, runQueue func(context.Context), grace time.Duration, probe net.Listener, ping func(context.Context) error) error {
-	var err error
+func serve(ctx context.Context, server *http.Server, listener net.Listener, runQueue func(context.Context), grace time.Duration, probe net.Listener, ping func(context.Context) error) (err error) {
+	if ctx.Err() != nil {
+		if errors.Is(context.Cause(ownership(ctx)), errOwnershipLost) {
+			return errOwnershipLost
+		}
+		return nil
+	}
+	defer func() {
+		if errors.Is(context.Cause(ownership(ctx)), errOwnershipLost) {
+			err = errors.Join(err, errOwnershipLost)
+		}
+	}()
 	// The signal requests a drain. Propagating it to BaseContext would
 	// abort in-flight provider calls and database transactions immediately.
-	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	work, cancel := context.WithCancel(ownership(ctx))
 	defer cancel()
 	var handlers sync.RWMutex
 	server.Handler = trackHandlers(work, &handlers, server.Handler)
@@ -287,17 +338,50 @@ func serve(ctx context.Context, server *http.Server, listener net.Listener, runQ
 	stopDispatch()
 	closeCtx, stop := context.WithTimeout(context.Background(), grace)
 	defer stop()
-	if shutdownErr := server.Shutdown(closeCtx); shutdownErr != nil {
+	// Shutdown closes idle TLS peers synchronously and can block before
+	// checking its deadline. Cancel active work independently at grace.
+	defer context.AfterFunc(closeCtx, cancel)()
+	if shutdownErr := server.Shutdown(closeCtx); shutdownErr != nil || closeCtx.Err() != nil {
+		cancel()
 		_ = server.Close()
 		err = errors.New("TEST shutdown exceeded grace period")
 	}
 	cancel()
 	// No handler can enter the application after cancel. Wait for those
 	// already inside before run's deferred database close.
+	awaitCleanup(&handlers, stopped)
+	return err
+}
+
+func awaitCleanup(handlers *sync.RWMutex, stopped <-chan struct{}) {
 	handlers.Lock()
 	handlers.Unlock()
 	<-stopped
-	return err
+}
+
+// The PID 1 deadline starts when HTTP shutdown begins. Only stop it
+// after every handler and the database pool have finished. A startup
+// error before Serve still needs bounded pool closure.
+func guardPoolClose(server *http.Server, db *pgxpool.Pool, limit time.Duration) func() {
+	arm := sync.OnceValue(func() func() { return forceExitAfter(limit) })
+	server.RegisterOnShutdown(func() { arm() })
+	return func() {
+		defer arm()()
+		db.Close()
+	}
+}
+
+func forceExitAfter(limit time.Duration) func() {
+	// Do not wait on logging during forced exit. Status 124 indicates timeout.
+	timer := time.AfterFunc(limit, func() { os.Exit(124) })
+	return func() { timer.Stop() }
+}
+
+func fatal(err error) {
+	// Pool cleanup disarms its watchdog before run returns. A blocked
+	// stderr must not leave PID 1 alive while reporting the final error.
+	forceExitAfter(time.Second)
+	log.Fatal(err)
 }
 
 func main() {
@@ -317,6 +401,6 @@ func main() {
 	// or provider ignores cancellation beyond the shutdown grace.
 	context.AfterFunc(ctx, cancel)
 	if err := run(ctx, os.Args[1]); err != nil {
-		log.Fatal(err)
+		fatal(err)
 	}
 }

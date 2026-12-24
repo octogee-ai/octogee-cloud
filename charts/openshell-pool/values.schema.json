@@ -56,7 +56,7 @@
         "properties": {
           "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
           "role": {"enum": ["controller", "verifier", "worker", "reporter"]},
-          "workerId": {"$ref": "#/definitions/name"},
+          "workerId": {"$ref": "#/definitions/workerID"},
           "tenantId": {"$ref": "#/definitions/id"}
         }
       }

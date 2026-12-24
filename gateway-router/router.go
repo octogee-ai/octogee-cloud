@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -259,6 +262,47 @@ type RouterOptions struct {
 	AllowLocalOrigins      bool
 }
 
+type activeWSProxy struct {
+	clientConn           net.Conn
+	upstreamConn         net.Conn
+	upstreamToClientDone chan struct{}
+	closeBoth            func()
+	drainOnce            sync.Once
+}
+
+func encodeWSCloseFrame(code uint16, reason string) []byte {
+	if len(reason) > 123 {
+		cut := 123
+		for cut > 0 && !utf8.RuneStart(reason[cut]) {
+			cut--
+		}
+		reason = reason[:cut]
+	}
+	payloadLen := 2 + len(reason)
+	frame := make([]byte, 2+payloadLen)
+	frame[0] = 0x88 // FIN + OpcodeClose
+	frame[1] = byte(payloadLen)
+	binary.BigEndian.PutUint16(frame[2:4], code)
+	copy(frame[4:], reason)
+	return frame
+}
+
+func (p *activeWSProxy) sendGoingAway() {
+	p.drainOnce.Do(func() {
+		// Unblock upstream -> client reader so no concurrent write races on clientConn.
+		_ = p.upstreamConn.SetReadDeadline(time.Now())
+		select {
+		case <-p.upstreamToClientDone:
+		case <-time.After(500 * time.Millisecond):
+			p.closeBoth()
+			return
+		}
+		_ = p.clientConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+		_, _ = p.clientConn.Write(encodeWSCloseFrame(1001, "server shutting down"))
+		_ = p.clientConn.SetWriteDeadline(time.Time{})
+	})
+}
+
 type Router struct {
 	namespace              string
 	targetOriginForGateway func(surface, serviceID string) string
@@ -269,6 +313,11 @@ type Router struct {
 	transport              *http.Transport
 	allowedOrigins         map[string]struct{}
 	allowLocalOrigins      bool
+
+	draining atomic.Bool
+	wsMu     sync.Mutex
+	activeWS map[*activeWSProxy]struct{}
+	wsWG     sync.WaitGroup
 }
 
 type idleTimeoutConn struct {
@@ -327,6 +376,7 @@ func NewRouter(opts RouterOptions) *Router {
 		dialContext:            baseDial,
 		allowedOrigins:         allowedOrigins,
 		allowLocalOrigins:      opts.AllowLocalOrigins,
+		activeWS:               make(map[*activeWSProxy]struct{}),
 	}
 
 	r.transport = &http.Transport{
@@ -352,6 +402,71 @@ func NewRouter(opts RouterOptions) *Router {
 
 func (rt *Router) CloseIdleConnections() {
 	rt.transport.CloseIdleConnections()
+}
+
+func (rt *Router) BeginDrain() {
+	rt.draining.Store(true)
+}
+
+func (rt *Router) ActiveWebSockets() int {
+	rt.wsMu.Lock()
+	defer rt.wsMu.Unlock()
+	return len(rt.activeWS)
+}
+
+func (rt *Router) Drain(ctx context.Context) {
+	rt.BeginDrain()
+	rt.wsMu.Lock()
+	proxies := make([]*activeWSProxy, 0, len(rt.activeWS))
+	for p := range rt.activeWS {
+		proxies = append(proxies, p)
+	}
+	rt.wsMu.Unlock()
+
+	for _, p := range proxies {
+		go p.sendGoingAway()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		rt.wsWG.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		rt.wsMu.Lock()
+		remaining := make([]*activeWSProxy, 0, len(rt.activeWS))
+		for p := range rt.activeWS {
+			remaining = append(remaining, p)
+		}
+		rt.wsMu.Unlock()
+		for _, p := range remaining {
+			p.closeBoth()
+		}
+		<-done
+	}
+}
+
+func (rt *Router) trackWS(p *activeWSProxy) {
+	rt.wsMu.Lock()
+	rt.activeWS[p] = struct{}{}
+	rt.wsWG.Add(1)
+	draining := rt.draining.Load()
+	rt.wsMu.Unlock()
+	if draining {
+		go p.sendGoingAway()
+	}
+}
+
+func (rt *Router) untrackWS(p *activeWSProxy) {
+	rt.wsMu.Lock()
+	if _, ok := rt.activeWS[p]; ok {
+		delete(rt.activeWS, p)
+		rt.wsWG.Done()
+	}
+	rt.wsMu.Unlock()
 }
 
 func requestRawURL(r *http.Request) string {
@@ -430,6 +545,11 @@ func writeRawStatusClose(w http.ResponseWriter, status int, text string) {
 func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rawURL := requestRawURL(r)
 	if isUpgradeRequest(r) {
+		if rt.draining.Load() {
+			w.Header().Set("Retry-After", "2")
+			writeRawStatusClose(w, http.StatusServiceUnavailable, "Service Unavailable")
+			return
+		}
 		target, ok := ResolveGatewaySurfaceTarget(rawURL, rt.namespace, rt.targetOriginForGateway)
 		if !ok {
 			writeRawStatusClose(w, http.StatusNotFound, "Not Found")
@@ -450,6 +570,13 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	pathname, _ := splitRawTarget(rawURL)
 	if pathname == "/health" {
 		rt.writeCORSHeaders(w, r)
+		if rt.draining.Load() {
+			writeJSON(w, http.StatusServiceUnavailable, struct {
+				Status  string `json:"status"`
+				Service string `json:"service"`
+			}{Status: "draining", Service: "gateway-router"})
+			return
+		}
 		writeJSON(w, http.StatusOK, struct {
 			Status  string `json:"status"`
 			Service string `json:"service"`
@@ -876,13 +1003,28 @@ func (rt *Router) proxyUpgrade(w http.ResponseWriter, r *http.Request, target Ga
 		})
 	}
 
+	upstreamToClientDone := make(chan struct{})
+	proxy := &activeWSProxy{
+		clientConn:           clientConn,
+		upstreamConn:         upstreamConn,
+		upstreamToClientDone: upstreamToClientDone,
+		closeBoth:            closeBoth,
+	}
+	rt.trackWS(proxy)
+	defer rt.untrackWS(proxy)
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	go func() {
 		defer wg.Done()
+		defer close(upstreamToClientDone)
 		_, copyErr := io.Copy(clientConn, upstreamConn)
 		if copyErr != nil && !errors.Is(copyErr, net.ErrClosed) && !errors.Is(copyErr, io.ErrClosedPipe) {
+			var netErr net.Error
+			if rt.draining.Load() && errors.As(copyErr, &netErr) && netErr.Timeout() {
+				return
+			}
 			logSocketError("upstream", copyErr)
 			closeBoth()
 			return

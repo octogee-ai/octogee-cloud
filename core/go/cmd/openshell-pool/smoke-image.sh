@@ -14,10 +14,15 @@ fi
 
 fixtures=$(dirname "$0")/../../../../charts/openshell-pool/checks/fixtures.py
 owner=$(python3 -I -c 'import uuid; print(uuid.uuid4())')
+work=$(mktemp -d)
 cleanup() {
     status=$?
     trap '' HUP INT TERM
-    python3 -I "$fixtures" --remove-smoke "$owner" || status=1
+    state=settled
+    if [ -e "$work/pending" ]; then state=uncertain; fi
+    python3 -I "$fixtures" --remove-smoke "$owner" "$state" || status=1
+    rm -f "$work/pending"
+    rmdir "$work"
     exit "$status"
 }
 trap cleanup EXIT
@@ -26,8 +31,13 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 
 run_isolated() {
+    : > "$work/pending" || return 1
+    code=0
     timeout --foreground --kill-after=2 15 docker run --label "fixture-owner=$owner" --pull=never --rm --read-only --network=none --cap-drop=ALL \
-        --security-opt=no-new-privileges --pids-limit=128 --memory=384m "$@"
+        --security-opt=no-new-privileges --pids-limit=128 --memory=384m "$@" || code=$?
+    # Both expected process outcomes confirm the --rm run completed.
+    if [ "$code" -eq 0 ] || [ "$code" -eq 1 ]; then rm -f "$work/pending"; fi
+    return "$code"
 }
 
 # Check that the scratch image can start both native binaries without an

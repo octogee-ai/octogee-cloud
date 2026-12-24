@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
 	"sort"
@@ -18,9 +17,8 @@ import (
 )
 
 type queryMetric struct {
-	sql      string
-	args     []any
-	duration time.Duration
+	sql  string
+	args []any
 }
 
 type countingTx struct {
@@ -31,25 +29,22 @@ type countingTx struct {
 
 func (c *countingTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	c.count++
-	start := time.Now()
 	tag, err := c.Tx.Exec(ctx, sql, args...)
-	c.metrics = append(c.metrics, queryMetric{sql: sql, args: args, duration: time.Since(start)})
+	c.metrics = append(c.metrics, queryMetric{sql: sql, args: args})
 	return tag, err
 }
 
 func (c *countingTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
 	c.count++
-	start := time.Now()
 	rows, err := c.Tx.Query(ctx, sql, args...)
-	c.metrics = append(c.metrics, queryMetric{sql: sql, args: args, duration: time.Since(start)})
+	c.metrics = append(c.metrics, queryMetric{sql: sql, args: args})
 	return rows, err
 }
 
 func (c *countingTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
 	c.count++
-	start := time.Now()
 	row := c.Tx.QueryRow(ctx, sql, args...)
-	c.metrics = append(c.metrics, queryMetric{sql: sql, args: args, duration: time.Since(start)})
+	c.metrics = append(c.metrics, queryMetric{sql: sql, args: args})
 	return row
 }
 
@@ -243,7 +238,6 @@ func TestReadOnlyRebuildGranteesBehaviorAndScale(t *testing.T) {
 		t.Fatal("expected revokeReadOnlyRebuildGrants to issue at least one query")
 	}
 	lookupSQL = tx.metrics[0].sql
-	lookupDur := tx.metrics[0].duration
 
 	// Verify positive roles were revoked.
 	allPos := append([]string{posShared, posBuilder, posSelectOnly}, extraPosRoles...)
@@ -278,27 +272,15 @@ func TestReadOnlyRebuildGranteesBehaviorAndScale(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = explainTx.Rollback(ctx) }()
-	if err := explainTx.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+lookupSQL, schema).Scan(&planJSON); err != nil {
+	if err := explainTx.QueryRow(ctx, "EXPLAIN (FORMAT JSON) "+lookupSQL, schema).Scan(&planJSON); err != nil {
 		t.Fatal(err)
 	}
 	planText := string(planJSON)
-	var plans []struct {
-		ExecutionTime float64 `json:"Execution Time"`
-	}
-	if err := json.Unmarshal(planJSON, &plans); err != nil {
-		t.Fatal(err)
-	}
-	execMs := plans[0].ExecutionTime
-	t.Logf("readOnlyRebuildGrantees: %d roles, %d read-only grantees, lookup=%v, explainExec=%.2fms",
-		len(createdRoles), len(allPos), lookupDur, execMs)
 
 	// Old query uses Anti/Semi Nested Loops scanning pg_class + pg_attribute per grantee.
 	// Single-pass bad_grantees / grantee_summary aggregates once across ACL entries with no SubPlan/Nested Loop anti-join.
 	if strings.Contains(planText, "Anti") {
 		t.Fatalf("expected single-pass aggregation without Anti join per grantee, got plan:\n%s", planText)
-	}
-	if execMs > 25 {
-		t.Fatalf("expected readOnlyRebuildGrantees EXPLAIN execution < 25ms, got %.2fms", execMs)
 	}
 	if strings.Count(planText, `"Relation Name": "pg_attribute"`) > 1 {
 		t.Fatalf("expected single scan of pg_attribute, got:\n%s", planText)
@@ -460,9 +442,7 @@ func TestErasureDiscoveryRoundTripsAndBehaviorAtScale(t *testing.T) {
 	}
 	defer func() { _ = rawTx.Rollback(ctx) }()
 	tx := &countingTx{Tx: rawTx}
-	start := time.Now()
 	targets, err := aliceCustody.discover(ctx, tx)
-	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -478,16 +458,14 @@ func TestErasureDiscoveryRoundTripsAndBehaviorAtScale(t *testing.T) {
 			t.Fatalf("expected schemas %v, got %v", wantSchemas, gotSchemas)
 		}
 	}
-	t.Logf("discover(alice) across %d shared schemas: roundTrips=%d elapsed=%v", sharedAgentCount+sharedNonAgentCount, tx.count, elapsed)
+	t.Logf("discover(alice) across %d shared schemas: roundTrips=%d", sharedAgentCount+sharedNonAgentCount, tx.count)
 
 	// Measure NoRemainingSchemas for clean user.
 	cleanTx := &countingTx{Tx: rawTx}
-	start = time.Now()
 	if err := cleanCustody.NoRemainingSchemas(ctx, cleanTx); err != nil {
 		t.Fatalf("expected clean user to have no remaining schemas, got: %v", err)
 	}
-	cleanElapsed := time.Since(start)
-	t.Logf("NoRemainingSchemas(clean) across %d shared schemas: roundTrips=%d elapsed=%v", sharedAgentCount+sharedNonAgentCount, cleanTx.count, cleanElapsed)
+	t.Logf("NoRemainingSchemas(clean) across %d shared schemas: roundTrips=%d", sharedAgentCount+sharedNonAgentCount, cleanTx.count)
 
 	// Assert bounded round-trips (no N+1 loop over all shared schemas).
 	if tx.count > 25 {

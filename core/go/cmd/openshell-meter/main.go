@@ -1,3 +1,5 @@
+//go:build darwin || linux
+
 // Command openshell-meter journals a trusted batch and drains acknowledged
 // TEST observations. Empty stdin retries an interrupted delivery.
 package main
@@ -57,7 +59,9 @@ func readBatch(r io.Reader) ([]usage.Event, error) {
 	return rows, nil
 }
 
-func run(path string) error {
+func run(path string) error { return runInput(path, os.Stdin) }
+
+func runInput(path string, input io.Reader) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return invalid
@@ -74,7 +78,7 @@ func run(path string) error {
 			return invalid
 		}
 	}
-	rows, err := readBatch(os.Stdin)
+	rows, err := readBatch(input)
 	if err != nil {
 		return err
 	}
@@ -82,20 +86,31 @@ func run(path string) error {
 	// interrupted delivery through the ordinary sender and journal cleanup.
 	shutdown, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	return c.collect(shutdown, rows)
+}
+
+func (c config) collect(shutdown context.Context, rows []usage.Event) error {
 	j, err := producer.Open(c.JournalDir, c.WorkerID, c.BootID)
 	if err != nil {
 		return err
 	}
 	defer j.Close()
+	// Ingest completed input independently of network cancellation and
+	// credential rotation. Forward recognizes an exact replay. Only a
+	// full queue needs delivery to make room before the append can finish.
+	var pending error
+	if len(rows) > 0 {
+		pending = j.Append(rows)
+		if pending != nil && !errors.Is(pending, producer.ErrFull) {
+			return pending
+		}
+	}
+	if err := shutdown.Err(); err != nil {
+		return errors.Join(pending, err)
+	}
 	sender, err := c.sender()
 	if err != nil {
-		// Preserve offline collection even while credentials rotate.
-		if len(rows) > 0 {
-			if appendErr := j.Append(rows); appendErr != nil {
-				return appendErr
-			}
-		}
-		return err
+		return errors.Join(pending, err)
 	}
 	defer sender.Close()
 	ctx, cancel := context.WithTimeout(shutdown, time.Minute)

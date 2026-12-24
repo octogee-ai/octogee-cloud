@@ -295,7 +295,7 @@ func (m *MigrationHTTPState) stageTargetFiles(ctx context.Context, scope transfe
 // Detached agents may be absent on a retry after target publication failed.
 // Recheck custody before every RPC. Only retry an explicit drain in progress.
 func (m *MigrationHTTPState) detachTransferAgents(ctx context.Context, ids []string, current func(context.Context) error, delay time.Duration) error {
-	for batch := range slices.Chunk(ids, 5) {
+	for batch := range slices.Chunk(ids, maxDetachBatch) {
 		for attempt := 1; ; attempt++ {
 			if err := current(ctx); err != nil {
 				return err

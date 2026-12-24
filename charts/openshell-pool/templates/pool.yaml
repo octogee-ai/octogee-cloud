@@ -1,12 +1,14 @@
 {{- if .Values.enabled }}
 {{- $config := include "openshell-pool.config" . }}
+{{- $network := printf "openshell-pool-%s" (sha256sum (toJson (list .Values.databasePrivateIP .Values.workers)) | trunc 20) }}
 {{- $configName := printf "openshell-pool-%s" (sha256sum $config | trunc 20) }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: openshell-pool
+  name: openshell-pool-{{ .Values.projectId }}
   namespace: {{ .Release.Namespace }}
   annotations:
+    helm.sh/resource-policy: keep
     iam.gke.io/gcp-service-account: {{ printf "openshell-pool@%s.iam.gserviceaccount.com" .Values.projectId | quote }}
 automountServiceAccountToken: false
 ---
@@ -37,12 +39,17 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: openshell-pool
+  # Helm may prune the old revision before Recreate finishes draining.
+  # Keep its narrow policy until the last matching pod has terminated.
+  name: {{ $network }}
+  annotations:
+    helm.sh/resource-policy: keep
   namespace: {{ .Release.Namespace }}
 spec:
   podSelector:
     matchLabels:
       app.kubernetes.io/name: openshell-pool
+      openshell.octogee.ai/network: {{ $network }}
   policyTypes: [Ingress, Egress]
   ingress:
     - from:
@@ -89,8 +96,9 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: openshell-pool
+        openshell.octogee.ai/network: {{ $network }}
     spec:
-      serviceAccountName: openshell-pool
+      serviceAccountName: openshell-pool-{{ .Values.projectId }}
       # The controller is PID 1. Losing the namespace init tears down
       # the entire provider tree, independent of its thread lifecycle.
       hostPID: false

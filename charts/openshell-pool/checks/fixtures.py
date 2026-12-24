@@ -32,7 +32,9 @@ def shutdown(jobs):
 
     for job in jobs:
         send(job, signal.SIGTERM)
-    deadline = time.monotonic() + 4
+    # Allow both five-second Docker removal loops (with per-call timeouts)
+    # and the four-second fast/immediate database stop sequence in fixture-lib.sh.
+    deadline = time.monotonic() + 22
     while time.monotonic() < deadline and not all(exited(job) for job in jobs):
         time.sleep(0.02)
     for job in jobs:
@@ -57,6 +59,14 @@ def stop_database(work):
     if not work.exists():
         return
     db = work / "db"
+    # pg_ctl may have detached the server before its PID is visible.
+    # Without positive evidence leave the directory for inspection.
+    pending = work / "starting-db"
+    deadline = time.monotonic() + 6
+    while pending.exists() and not (db / "postmaster.pid").exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"PostgreSQL startup unresolved in {work}")
+        time.sleep(0.05)
     if (db / "postmaster.pid").exists():
         ctl = ["pg_ctl", "-D", str(db)]
         subprocess.run(ctl + ["-m", "immediate", "-w", "-t", "1", "stop"], timeout=2)
@@ -81,14 +91,18 @@ def settle_creator(work):
                 time.sleep(0.05)
 
 
-def reconcile_docker(owner):
-    # Require a fresh empty listing of both resource kinds after settling.
+def reconcile_docker(owner, work=None, *, pending_container=False, kinds=("container", "network")):
+    # Require a fresh empty listing of every owned kind after settling.
+    unresolved = {kind for kind in kinds
+                  if work is not None and (work / ("creating-" + kind)).exists()}
+    if pending_container:
+        unresolved.add("container")
     settle = time.monotonic() + 3
     deadline = settle + 5
     while True:
         final = time.monotonic() >= settle
         empty = True
-        for kind in ("container", "network"):
+        for kind in kinds:
             extra = ["--all"] if kind == "container" else []
             try:
                 listing = subprocess.check_output(
@@ -101,16 +115,57 @@ def reconcile_docker(owner):
                 if not re.fullmatch("[0-9a-f]{64}", resource):
                     raise RuntimeError("Invalid fixture ID")
                 empty = False
+                unresolved.discard(kind)
                 flags = ["--force"] if kind == "container" else []
                 try:
                     subprocess.run(["docker", kind, "rm", *flags, resource], timeout=1)
                 except (subprocess.TimeoutExpired, OSError):
                     pass
-        if final and empty:
+        if final and empty and not unresolved:
             return
         if time.monotonic() >= deadline:
             raise RuntimeError(f"Check Docker resources for fixture {owner}")
         time.sleep(0.15)
+
+
+def meter_smoke(timeout=15):
+    owner = str(uuid.uuid4())
+    interrupted = 0
+
+    def stop(signum, _frame):
+        nonlocal interrupted
+        interrupted = 128 + signum
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+    # Keep the stopped container until we observe its label. Even if the
+    # CLI dies during creation the daemon may commit after an empty listing.
+    command = ["docker", "run", "--label", "fixture-owner=" + owner, "--pull=never",
+               "--network=none", "--read-only", "--cap-drop=ALL",
+               "--security-opt=no-new-privileges", "meter:fixture"]
+    if interrupted:
+        return interrupted
+    try:
+        with subprocess.Popen(command, start_new_session=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as client:
+            deadline = time.monotonic() + timeout
+            try:
+                while not interrupted and time.monotonic() < deadline:
+                    try:
+                        output, _ = client.communicate(timeout=0.1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+                else:
+                    return interrupted or 124
+            finally:
+                if client.poll() is None:
+                    client.kill()
+    finally:
+        reconcile_docker(owner, pending_container=True, kinds=("container",))
+    if interrupted:
+        return interrupted
+    return int(client.returncode != 1 or output.rstrip(b"\n") != b"invalid TEST meter configuration or input")
 
 
 def recover(work, owner, job=None):
@@ -126,7 +181,7 @@ def recover(work, owner, job=None):
                 job.wait(timeout=1)
             except subprocess.TimeoutExpired as timeout:
                 failures.append(timeout)
-    for fn, arg in ((stop_database, work), (settle_creator, work), (reconcile_docker, owner)):
+    for fn, arg in ((stop_database, work), (settle_creator, work), (lambda key: reconcile_docker(key, work), owner)):
         try:
             fn(arg)
         except Exception as exc:
@@ -174,8 +229,10 @@ def supervise(cmd):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--remove-smoke":
-        reconcile_docker(str(uuid.UUID(sys.argv[2])))
+    if sys.argv[1:] == ["--meter-smoke"]:
+        raise SystemExit(meter_smoke())
+    if len(sys.argv) == 4 and sys.argv[1] == "--remove-smoke":
+        reconcile_docker(str(uuid.UUID(sys.argv[2])), pending_container=sys.argv[3] != "settled")
         raise SystemExit(0)
     raise SystemExit(supervise(["bash", "charts/openshell-pool/checks/startup.sh",
                                 "pool:fixture", os.environ["RUNNER_TEMP"] + "/pool.json"]))

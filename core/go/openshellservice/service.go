@@ -48,6 +48,9 @@ CREATE TABLE IF NOT EXISTS openshell_test.routes (
  worker text PRIMARY KEY, realm text UNIQUE NOT NULL, endpoint text UNIQUE NOT NULL,
  marker text NOT NULL, marker_id text NOT NULL
 );
+-- Bind absolute DNS names exactly, but do not count a possible alias
+-- as a separate worker, even when its former owner has been retired.
+CREATE UNIQUE INDEX IF NOT EXISTS os_route_authority ON openshell_test.routes (replace(endpoint,'.:',':'));
 CREATE TABLE IF NOT EXISTS openshell_test.control (
  singleton boolean PRIMARY KEY CHECK(singleton), body jsonb NOT NULL
 );
@@ -61,12 +64,26 @@ CREATE TABLE IF NOT EXISTS openshell_test.placements (
 );
 -- A deferred expiry rejection can lose its COMMIT response. Keep the
 -- prior lease closed to retries until success, fencing or expiration.
-DO $upgrade$
+CREATE TABLE IF NOT EXISTS openshell_test.lease_intents (
+ placement text PRIMARY KEY REFERENCES openshell_test.placements(id), token uuid NOT NULL,
+ blocked boolean NOT NULL DEFAULT true
+);
+-- Renewals retry until the observer records its outcome. A lost
+-- transaction must not reopen a potentially expired lease.
+CREATE TABLE IF NOT EXISTS openshell_test.check_intents (
+ placement text PRIMARY KEY REFERENCES openshell_test.placements(id), token uuid NOT NULL,
+ blocked boolean NOT NULL DEFAULT true
+);
+-- Existing intents from an interrupted older deployment are ambiguous.
+DO $migration$
 BEGIN
- IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='openshell_test.placements'::regclass AND attname='renewing' AND NOT attisdropped) THEN
-  ALTER TABLE openshell_test.placements ADD COLUMN IF NOT EXISTS renewing boolean NOT NULL DEFAULT false;
+ IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='openshell_test.lease_intents'::regclass AND attname='blocked' AND NOT attisdropped) THEN
+  ALTER TABLE openshell_test.lease_intents ADD COLUMN blocked boolean NOT NULL DEFAULT true;
  END IF;
-END $upgrade$;
+ IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='openshell_test.check_intents'::regclass AND attname='blocked' AND NOT attisdropped) THEN
+  ALTER TABLE openshell_test.check_intents ADD COLUMN blocked boolean NOT NULL DEFAULT true;
+ END IF;
+END $migration$;
 -- A transaction-scoped lock disappears on database disconnect, even
 -- while a provider is still running. Commit this guard independently.
 CREATE TABLE IF NOT EXISTS openshell_test.provider_writes (
@@ -76,7 +93,6 @@ CREATE TABLE IF NOT EXISTS openshell_test.provider_writes (
 CREATE TABLE IF NOT EXISTS openshell_test.provider_identity (
  placement text PRIMARY KEY REFERENCES openshell_test.placements(id), workspace_id text NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS os_one_create ON openshell_test.provider_writes(realm) WHERE creating;
 -- Client cancellation cannot retract a COMMIT already sent. Recheck
 -- the previous lease when the server processes a confirmation or renewal.
 CREATE OR REPLACE FUNCTION openshell_test.check_prior_lease() RETURNS trigger
@@ -103,6 +119,8 @@ CREATE INDEX IF NOT EXISTS os_pending ON openshell_test.placements(retry_after,i
  WHERE body->>'phase' IN ('reserved','fenced') AND removed_at IS NULL;
 CREATE INDEX IF NOT EXISTS os_leased ON openshell_test.placements ((body->>'phase'))
  WHERE body->>'phase' IN ('reserved','active');
+-- Match fenced removal's placement-before-guard write order.
+CREATE UNIQUE INDEX IF NOT EXISTS os_one_create ON openshell_test.provider_writes(realm) WHERE creating;
 `
 
 var dnsLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -122,15 +140,15 @@ func canonicalEndpoint(raw string) (string, error) {
 	if err != nil || number == 0 {
 		return "", pool.ErrInvalid
 	}
-	host = strings.TrimSuffix(host, ".")
 	if addr, err := netip.ParseAddr(host); err == nil {
 		host = addr.Unmap().String()
 	} else {
 		host = strings.ToLower(host)
-		if len(host) > 253 || strings.Contains(u.Host, "[") {
+		labelsHost := strings.TrimSuffix(host, ".")
+		if len(labelsHost) > 253 || strings.Contains(u.Host, "[") {
 			return "", pool.ErrInvalid
 		}
-		labels := strings.Split(host, ".")
+		labels := strings.Split(labelsHost, ".")
 		for _, label := range labels {
 			if !dnsLabel.MatchString(label) {
 				return "", pool.ErrInvalid
@@ -191,12 +209,11 @@ func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config)
 		if err != nil {
 			return nil, err
 		}
-		// Normalize only for ownership. Preserve absolute DNS resolution
-		// and the configured authority on the CLI transport.
-		stored := c
-		stored.Endpoint = endpoint
-		routes[id] = stored
-		if !pool.ValidWorkerID(id) || realms[c.Realm] || endpoints[endpoint] {
+		// The client uses exactly the authority pinned across replicas.
+		c.Endpoint = endpoint
+		routes[id] = c
+		ownerKey := strings.Replace(endpoint, ".:", ":", 1)
+		if !pool.ValidWorkerID(id) || realms[c.Realm] || endpoints[ownerKey] {
 			return nil, pool.ErrInvalid
 		}
 		client, err := worker.New(c)
@@ -206,7 +223,7 @@ func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config)
 		s.routes[id] = route{c.Realm, client}
 		s.renewal[id] = make(chan struct{}, 1)
 		realms[c.Realm] = true
-		endpoints[endpoint] = true
+		endpoints[ownerKey] = true
 	}
 	err := pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(1627,1)"); err != nil {
@@ -280,7 +297,8 @@ type clockRejection struct{ error }
 
 type lifecycleTransaction struct {
 	pgx.Tx
-	commitCtx context.Context
+	commitCtx       context.Context
+	uncertainCommit bool
 }
 
 func (s *Service) lifecycleTx(ctx context.Context, fn func(*lifecycleTransaction) error) error {
@@ -293,7 +311,7 @@ func (s *Service) lifecycleTx(ctx context.Context, fn func(*lifecycleTransaction
 		defer cancel()
 		_ = raw.Rollback(rollback)
 	}()
-	tx := &lifecycleTransaction{raw, ctx}
+	tx := &lifecycleTransaction{Tx: raw, commitCtx: ctx}
 	err = fn(tx)
 	var rejection error
 	if observed, ok := err.(clockRejection); ok {
@@ -306,6 +324,14 @@ func (s *Service) lifecycleTx(ctx context.Context, fn func(*lifecycleTransaction
 	}
 	if err := raw.Commit(tx.commitCtx); err != nil {
 		var dbErr *pgconn.PgError
+		// Only a definitive server rollback allows retry. Connection
+		// failures, statement_completion_unknown and deferred expiry
+		// must keep the old lease closed, even on clock rollback.
+		tx.uncertainCommit = !errors.Is(err, pgx.ErrTxCommitRollback)
+		if errors.As(err, &dbErr) && dbErr.Severity == "ERROR" &&
+			(strings.HasPrefix(dbErr.Code, "23") || dbErr.Code == "40001" || dbErr.Code == "40P01" || dbErr.Code == "P0001") {
+			tx.uncertainCommit = false
+		}
 		if errors.As(err, &dbErr) && dbErr.Code == "OS001" {
 			// The deferred rejection rolled back the observation too.
 			expiry, parseErr := time.Parse(time.RFC3339Nano, dbErr.Detail)
@@ -359,6 +385,10 @@ func (s *Service) apply(ctx context.Context, c pool.Command) (result pool.Result
 // Serialize the small worker/tenant counters. Load only the placements
 // affected by this command, keeping receipt history out of the hot row.
 func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, error) {
+	return transitionAt(ctx, tx, c, nil)
+}
+
+func transitionAt(ctx context.Context, tx pgx.Tx, c pool.Command, observe func(time.Time)) (pool.Result, error) {
 	var state pool.State
 	var now time.Time
 	var empty pool.Result
@@ -459,6 +489,10 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 	if err := tx.QueryRow(ctx, "SELECT clock_timestamp(), "+usageFloor).Scan(&now, &usageAt); err != nil {
 		return empty, err
 	}
+	// Preserve an observed expiry even if the clock write or commit fails.
+	if observe != nil {
+		observe(now)
+	}
 	if usageAt != nil && now.Before(*usageAt) {
 		return empty, pool.ErrStale
 	}
@@ -476,6 +510,11 @@ func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, er
 		p := state.Placements[id]
 		if r.Placement != nil && id != r.Placement.PlacementID {
 			continue
+		}
+		if p.Phase == "fenced" {
+			// No lease operation can commit once the fence wins.
+			batch.Queue("DELETE FROM openshell_test.lease_intents WHERE placement=$1", id)
+			batch.Queue("DELETE FROM openshell_test.check_intents WHERE placement=$1", id)
 		}
 		batch.Queue(`INSERT INTO openshell_test.placements(id,body) VALUES($1,$2)
  ON CONFLICT(id) DO UPDATE SET body=excluded.body,retry_after='-infinity'`, id, p)

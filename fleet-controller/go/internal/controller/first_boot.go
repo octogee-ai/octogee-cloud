@@ -29,6 +29,10 @@ type diskVerifier interface {
 var imageName = regexp.MustCompile(`^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$`)
 var vmSegment = regexp.MustCompile(`[^a-z0-9]+`)
 
+func rebuiltComputerName(environment, uid, id string) string {
+	return computerName(environment, "rebuild-"+helm.CanonicalFingerprint([]string{uid, id})[:24])
+}
+
 func computerName(environment, uid string) string {
 	uid = strings.TrimSpace(uid)
 	prefix := "octogee-computer-" + environment + "-"
@@ -341,7 +345,7 @@ func (d *deploymentReconciler) createFirstVM(ctx context.Context, root platforms
 		if user.Home.HomeDisk != nil {
 			return nil, empty, errors.New("candidate cannot attach an existing home")
 		}
-		name = computerName(environment, "rebuild-"+helm.CanonicalFingerprint([]string{uid, id})[:24])
+		name = rebuiltComputerName(environment, uid, id)
 	}
 	spec := rt.VMSpec
 	zonesRaw, _ := spec["zones"].([]any)
@@ -430,6 +434,10 @@ func (d *deploymentReconciler) createFirstVM(ctx context.Context, root platforms
 		return nil, empty, errors.New("guest disk identity changed during placement")
 	}
 	return vm, disks, nil
+}
+
+func vmState(vm compute.VmDescription, started, now int64) map[string]any {
+	return map[string]any{"instanceName": vm.Name, "zone": vm.Zone, "instanceId": vm.ID, "internalIp": vm.InternalIP, "status": vm.Status, "startedAt": started, "provisioningModel": vm.ProvisioningModel, "updatedAt": now, "stopReason": nil}
 }
 
 func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) error {
@@ -530,7 +538,7 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 			if err != nil {
 				return errors.New("VM start time unavailable")
 			}
-			state := map[string]any{"instanceName": vm.Name, "zone": vm.Zone, "instanceId": vm.ID, "internalIp": vm.InternalIP, "status": vm.Status, "startedAt": started.UnixMilli(), "provisioningModel": vm.ProvisioningModel, "updatedAt": d.now().UnixMilli(), "stopReason": nil}
+			state := vmState(*vm, started.UnixMilli(), d.now().UnixMilli())
 			anchored := map[string]any{}
 			if owner.Home.HomeArchive == nil || owner.Home.Computer != nil {
 				maps.Copy(anchored, owner.Home.HomeDisk)

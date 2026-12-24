@@ -268,7 +268,8 @@ func TestConflictingSourceAcrossTenants(t *testing.T) {
 	forged := rows[1]
 	forged.TenantID = "second"
 	rows = append(rows, forged)
-	if r := report(t, rows, window); r.Pending != 1 || r.BuilderMS != 0 {
+	rows = append(rows, pair(3, 1500, 1900, "later")...)
+	if r := report(t, rows, window); r.Pending != 2 || r.BuilderMS != 0 {
 		t.Fatalf("source key collision: %+v", r)
 	}
 }
@@ -286,15 +287,60 @@ func TestJournalIdentitySurvivesRetryAndReboot(t *testing.T) {
 	}
 }
 
-func TestConflictingTimestampDoesNotInvalidateUnrelatedPair(t *testing.T) {
-	rows := slices.Concat(pair(1, 0, 50, "bad"), pair(3, 100, 150, "good"))
+func TestNoFeasibleTimeline(t *testing.T) {
+	for _, caseName := range []string{"incompatible anchors", "monotonic gap"} {
+		t.Run(caseName, func(t *testing.T) {
+			rows := pair(1, 10, 15, "kept")
+			rows[1].Sequence = 3
+			left, right := pair(2, 5, 20, "disputed")[0], pair(2, 20, 30, "other")[0]
+			if caseName == "incompatible anchors" {
+				left.UnixMS++
+				right.UnixMS += 2
+			}
+			rows = append(rows, left, right)
+			for range 2 {
+				if r := report(t, rows, window); r.BuilderMS != 0 || r.SessionMS != 0 || r.Pending == 0 {
+					t.Fatal(r)
+				}
+				slices.Reverse(rows)
+			}
+		})
+	}
+}
+
+func TestCollisionsPreserveSharedClockDispute(t *testing.T) {
+	rows := pair(1, 0, 1000, "a")
+	shifted := pair(3, 1100, 1500, "other")[0]
+	shifted.UnixMS++
+	rows = append(rows, shifted)
+	shifted.AttemptID = "another"
+	sameClock := shifted
+	sameClock.UnixMS--
+	for _, input := range [][]usage.Event{rows, append(slices.Clone(rows), shifted), append(slices.Clone(rows), sameClock)} {
+		for range 2 {
+			if r := report(t, input, window); r.SessionMS != 0 || r.Pending == 0 {
+				t.Fatal("revived disputed session", r)
+			}
+			slices.Reverse(input)
+		}
+	}
+}
+
+func TestSequenceCollisionQuarantinesOnlyDisputedBoot(t *testing.T) {
+	healthy := pair(1, 200, 280, "healthy")
+	for i := range healthy {
+		healthy[i].BootID = "restarted"
+	}
+	rows := slices.Concat(pair(1, 0, 50, "bad"), pair(3, 100, 150, "later"), healthy, healthy)
 	conflicting := rows[1]
 	conflicting.UnixMS += 5
 	conflicting.MonotonicMS += 5
 	rows = append(rows, conflicting)
 	a := report(t, rows, window)
 	slices.Reverse(rows)
-	if b := report(t, rows, window); a.Pending != 1 || a.BuilderMS != 50 || !reflect.DeepEqual(a, b) {
+	want := []usage.Session{{SessionID: "healthy", ActiveMS: 80}}
+	if b := report(t, rows, window); a.Pending != 2 || a.BuilderMS != 80 || a.SessionMS != 80 ||
+		!slices.Equal(a.Sessions, want) || !reflect.DeepEqual(a, b) {
 		t.Fatalf("collision order: %+v %+v", a, b)
 	}
 }

@@ -297,6 +297,8 @@ func NewWorkspaceGitHandler(deps GitHandlerDeps, gatewayIDFromCtx func(*http.Req
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "workspace is busy", "code": gerr.Code})
 		case ErrGitFailed:
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "git command failed", "code": gerr.Code, "status": gerr.Status})
+		case ErrUnfinishedMerge:
+			writeJSON(w, http.StatusConflict, map[string]any{"error": gerr.Message, "code": gerr.Code})
 		case ErrRepoMismatch:
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "checkout belongs to another repository", "code": gerr.Code})
 		case ErrInternal:

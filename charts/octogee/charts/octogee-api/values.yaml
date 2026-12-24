@@ -4,6 +4,12 @@ image:
   digest: ""
 
 replicas: 1
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
 port: 3001
 
 backendConfig:
@@ -46,6 +52,8 @@ productApiServiceAccount: ""
 internalUpstreamRoutes: []
 internalProxySigningKeySecretName: ""
 internalProxySigningKeySecretKey: "signing-key"
+# The product API's address. It receives product events, and it is the only host
+# the platform API registers repository webhooks for.
 productEventsWebhookUrl: ""
 productEventsTestNamespace: ""
 productEventsTestClusterIP: ""

@@ -295,6 +295,9 @@ func TestBrokerProfilesWithNetPipe(t *testing.T) {
 						if method == "secrets.reload" {
 							return true, map[string]any{"ok": true}, ""
 						}
+						if method == "config.get" {
+							return true, map[string]any{"config": map[string]any{}, "hash": "fixture"}, ""
+						}
 						ids, ok := p["agentIds"].([]any)
 						if method != "octogee.brokerProfiles.materialize" || len(p) != 1 || !ok {
 							t.Error("unexpected broker profile wire format")
@@ -320,7 +323,7 @@ func TestBrokerProfilesWithNetPipe(t *testing.T) {
 				}
 				return ""
 			}
-			sweep := NewBrokerProfileSweeper(root, WrapSystemConfigMutationGatedRPC(rpc, root), lookup, func(context.Context) ([]string, error) { return []string{"alice"}, nil }, func(msg string) {
+			sweep := NewBrokerProfileSweeper(root, WrapSystemConfigMutationGatedRPC(rpc, root), lookup, func(context.Context) ([]string, error) { return []string{"alice"}, nil }, nil, func(msg string) {
 				if strings.Contains(msg, "fixture refusal detail") {
 					t.Error("leaked remote refusal")
 				}
@@ -721,6 +724,26 @@ func TestSharedImportEvictionWindow(t *testing.T) {
 	}
 }
 
+func mountFixtureWorkspace(t *testing.T, l *LifecycleService, slug string) {
+	t.Helper()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(os.MkdirAll(filepath.Join(l.CustomersDir, slug), 0700))
+	check(WriteMountedMarker(l.CustomersDir, slug))
+	meta := l.metadataPath(slug, "")
+	check(os.MkdirAll(meta, 0700))
+	wantURL, err := giteabroker.GiteaHTTPRemoteURL(l.LookupEnv, giteabroker.WorkspaceGiteaOrg(slug), giteabroker.WorkspaceRepo)
+	check(err)
+	check(os.WriteFile(filepath.Join(l.CustomersDir, slug, ".git"), []byte("gitdir: "+meta+"\n"), 0600))
+	check(os.WriteFile(meta+".octogee-trusted-v3", []byte("octogee-customer-git-v3\ngitea:"+giteabroker.WorkspaceRepo+"\n"), 0600))
+	check(os.WriteFile(filepath.Join(meta, "config"), []byte("[remote \"origin\"]\n\turl = "+wantURL+"\n"), 0600))
+	l.Runtime.MarkMounted(slug)
+}
+
 func TestReconcileOnceClearsServingAndExpiredMigratingInPins(t *testing.T) {
 	check := func(err error) {
 		t.Helper()
@@ -817,15 +840,7 @@ func TestReconcileOnceClearsServingAndExpiredMigratingInPins(t *testing.T) {
 	for _, tc := range mountedWithPin {
 		check(WriteMigratingInPin(l.CustomersDir, tc.slug, now.Add(-tc.age).UnixMilli()))
 		if tc.mounted {
-			check(WriteMountedMarker(l.CustomersDir, tc.slug))
-			meta := l.metadataPath(tc.slug, "")
-			check(os.MkdirAll(meta, 0700))
-			wantURL, err := giteabroker.GiteaHTTPRemoteURL(env, giteabroker.WorkspaceGiteaOrg(tc.slug), giteabroker.WorkspaceRepo)
-			check(err)
-			check(os.WriteFile(filepath.Join(l.CustomersDir, tc.slug, ".git"), []byte("gitdir: "+meta+"\n"), 0600))
-			check(os.WriteFile(meta+".octogee-trusted-v3", []byte("octogee-customer-git-v3\ngitea:"+giteabroker.WorkspaceRepo+"\n"), 0600))
-			check(os.WriteFile(filepath.Join(meta, "config"), []byte("[remote \"origin\"]\n\turl = "+wantURL+"\n"), 0600))
-			rt.MarkMounted(tc.slug)
+			mountFixtureWorkspace(t, l, tc.slug)
 		}
 	}
 	check(l.ReconcileOnce(t.Context()))

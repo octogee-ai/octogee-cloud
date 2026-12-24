@@ -1,9 +1,12 @@
+//go:build darwin || linux
+
 // Package openshellproducer durably forwards confirmed TEST observations.
 // A trusted observer supplies all identity, sequence and timing evidence.
 // The journal never infers usage or manufactures transitions.
 package openshellproducer
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -15,7 +18,6 @@ import (
 	"os"
 	"regexp"
 	"slices"
-
 	"syscall"
 
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
@@ -66,7 +68,8 @@ type batchDigest struct {
 func (a acknowledgment) advance(c cursor) acknowledgment {
 	history := a.History
 	if len(history) == maxBatches-1 {
-		history = slices.Delete(history, 0, 1)
+		// Preparing an uncommitted checkpoint must not alter live history.
+		history = history[1:]
 	}
 	if a.Last > 0 {
 		history = append(history, batchDigest{a.First, a.Digest})
@@ -75,15 +78,18 @@ func (a acknowledgment) advance(c cursor) acknowledgment {
 }
 
 type Journal struct {
-	mu       chan struct{}
-	delivery chan struct{}
-	advanced chan struct{}
-	root     *os.Root
-	lock     *os.File
-	ack      acknowledgment
-	pending  []cursor
-	failed   bool
-	persist  func(string, []byte) error
+	mu         chan struct{}
+	delivery   chan struct{}
+	advanced   chan struct{}
+	root       *os.Root
+	lock       *os.File
+	ack        acknowledgment
+	pending    []cursor
+	failed     bool
+	legacyTail bool
+	fresh      bool
+	staged     bool
+	persist    func(string, []byte) error
 }
 
 // Open takes an exclusive non-blocking directory lock. Use a private,
@@ -150,6 +156,20 @@ func (j *Journal) failLocked() {
 	}
 }
 
+// Until the first rename there is no checkpoint to identify this journal.
+// Scope the temporary name to the expected worker and boot even if a crash
+// precedes the first byte written. Neither identifier can contain a NUL.
+func (j *Journal) initialStage() string {
+	return fmt.Sprintf(".openshell-meter.init-%x", sha256.Sum256([]byte(j.ack.Worker+"\x00"+j.ack.Boot)))
+}
+
+func (j *Journal) scratch() string {
+	if j.fresh {
+		return j.initialStage()
+	}
+	return staging
+}
+
 // Durability order is file sync, rename and directory sync. A crash can
 // leave a staging file but only a committed filename represents acceptance.
 func (j *Journal) save(name string, body []byte) error {
@@ -157,7 +177,7 @@ func (j *Journal) save(name string, body []byte) error {
 	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
 		// Only the private scratch files may be reclaimed. The previous
 		// checkpoint and every accepted batch remain intact until sync.
-		if e := j.root.Remove(staging); e != nil && !errors.Is(e, os.ErrNotExist) {
+		if e := j.root.Remove(j.scratch()); e != nil && !errors.Is(e, os.ErrNotExist) {
 			return errStorage
 		}
 		if name != checkpoint {
@@ -179,14 +199,28 @@ func (j *Journal) save(name string, body []byte) error {
 }
 
 // One synced block of incompressible data leaves room for the bounded
-// 128-entry checkpoint and directory updates. No reserve is needed to
-// open an old journal or to finish draining after an interrupted retry.
+// 128-entry checkpoint and directory updates. Old journals can open
+// without it, but delivery needs room to record the acknowledgment.
 func (j *Journal) ensureReserve() error {
+	// Low-space delivery pins the staging file and tail through the POST.
+	// Once that sender has exited, its uncommitted file can be discarded.
+	if j.staged {
+		if len(j.delivery) != 0 {
+			return ErrFull
+		}
+		if err := j.dropStaged(); err != nil {
+			return err
+		}
+	}
 	st, err := j.root.Lstat(reserve)
 	if errors.Is(err, os.ErrNotExist) {
 		b := make([]byte, reserveSize)
 		rand.Read(b)
-		return j.save(reserve, b)
+		err = j.save(reserve, b)
+		if errors.Is(err, ErrFull) {
+			return fmt.Errorf("%w: free space for checkpoint reserve", err)
+		}
+		return err
 	}
 	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Size() != reserveSize+sha256.Size {
 		return errStorage
@@ -195,12 +229,15 @@ func (j *Journal) ensureReserve() error {
 }
 
 func (j *Journal) writeAtomic(name string, body []byte) error {
-	f, err := j.root.OpenFile(staging, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	tmp := j.scratch()
+	f, err := j.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
 	digest := sha256.Sum256(body)
-	_, err = f.Write(digest[:])
+	if err = f.Chmod(0600); err == nil {
+		_, err = f.Write(digest[:])
+	}
 	if err == nil {
 		_, err = f.Write(body)
 	}
@@ -213,7 +250,11 @@ func (j *Journal) writeAtomic(name string, body []byte) error {
 	if err != nil {
 		return err
 	}
-	if err = j.root.Rename(staging, name); err != nil {
+	if name == staging {
+		// This is a provisional checkpoint. Publish only after a 204.
+		return nil
+	}
+	if err = j.root.Rename(tmp, name); err != nil {
 		return err
 	}
 	return j.lock.Sync()
@@ -236,15 +277,23 @@ func (j *Journal) recover(syncCheckpoint func() error) error {
 	if err != nil && err != io.EOF || len(names) > maxBatches+3 {
 		return errStorage
 	}
-	if slices.Contains(names, staging) && j.root.Remove(staging) != nil {
-		return errStorage
-	}
-	if !slices.Contains(names, checkpoint) {
-		if len(names) != 0 && !(len(names) == 1 && names[0] == staging) {
+	if len(names) == 1 && names[0] == j.initialStage() {
+		// No committed entries can precede this write. A torn initial
+		// checkpoint is disposable only in this exact directory state.
+		st, err := j.root.Lstat(names[0])
+		if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() & ^os.FileMode(0600) != 0 || st.Size() > maxBody+sha256.Size ||
+			j.root.Remove(names[0]) != nil || syncCheckpoint() != nil {
 			return errStorage
 		}
-		raw, _ := json.Marshal(j.ack)
-		return j.save(checkpoint, raw)
+		names = nil
+	}
+	if len(names) == 0 {
+		// A drain or rejected input must not commit configuration.
+		j.fresh = true
+		return nil
+	}
+	if !slices.Contains(names, checkpoint) {
+		return errStorage
 	}
 	raw, err := j.load(checkpoint)
 	var ack acknowledgment
@@ -263,6 +312,7 @@ func (j *Journal) recover(syncCheckpoint func() error) error {
 		first = prior
 	}
 	j.ack = ack
+	var duplicate string
 	slices.Sort(names)
 	for _, name := range names {
 		if name == reserve {
@@ -282,9 +332,7 @@ func (j *Journal) recover(syncCheckpoint func() error) error {
 		// The prior writer may have died just after renaming the
 		// checkpoint. Make that rename durable before dropping its batch.
 		if name == ack.file() && sha256.Sum256(body) == ack.Digest {
-			if syncCheckpoint() != nil || j.root.Remove(name) != nil {
-				return errStorage
-			}
+			duplicate = name
 			continue
 		}
 		info, err := j.describe(events, body)
@@ -298,9 +346,30 @@ func (j *Journal) recover(syncCheckpoint func() error) error {
 	if ack.Tail != nil && *ack.Tail != ack.cursor && !slices.Contains(j.pending, *ack.Tail) {
 		return errStorage
 	}
+	// Never reclaim anything on the strength of a filename alone.
+	// Validate all committed entries before changing the directory.
+	if slices.Contains(names, staging) {
+		st, err := j.root.Lstat(staging)
+		if err != nil || !st.Mode().IsRegular() || st.Size() > maxBody+sha256.Size {
+			return errStorage
+		}
+	}
+	if duplicate != "" && (syncCheckpoint() != nil || j.root.Remove(duplicate) != nil) {
+		return errStorage
+	}
+	if slices.Contains(names, staging) && j.root.Remove(staging) != nil {
+		return errStorage
+	}
 	tail := j.tail()
-	if ack.Tail == nil || *ack.Tail != tail {
+	if len(j.pending) > 0 && (ack.Tail == nil || *ack.Tail != tail) {
 		j.ack.Tail = &tail
+		if ack.Tail == nil {
+			// Legacy journals had no tail commitment or reserve. Keep
+			// replay available on full disks and migrate on the next
+			// append or acknowledgment that writes a checkpoint.
+			j.legacyTail = true
+			return j.lock.Sync()
+		}
 		encoded, _ := json.Marshal(j.ack)
 		return j.save(checkpoint, encoded)
 	}
@@ -391,6 +460,18 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 	}
 	if slices.Contains(j.pending, c) {
 		_, err := j.pendingBody(c)
+		if err == nil && j.legacyTail {
+			if err = j.ensureReserve(); err == nil {
+				body, _ := json.Marshal(j.ack)
+				err = j.save(checkpoint, body)
+			}
+			if errors.Is(err, errStorage) {
+				// An interrupted migration may leave staging behind. Only
+				// recovery can authorize another delivery from this volume.
+				j.failLocked()
+			}
+			j.legacyTail = err != nil
+		}
 		return err
 	}
 	if c.First != j.tail().Last+1 {
@@ -398,6 +479,17 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 	}
 	if len(j.pending) >= maxBatches {
 		return ErrFull
+	}
+	if j.fresh {
+		// Only a validated, gap-free first append can bind this volume.
+		empty := j.ack.cursor
+		j.ack.Tail = &empty
+		initial, _ := json.Marshal(j.ack)
+		if err := j.save(checkpoint, initial); err != nil {
+			j.failLocked()
+			return err
+		}
+		j.fresh = false
 	}
 	err = j.ensureReserve()
 	if err == nil {
@@ -417,6 +509,7 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 		j.failLocked()
 		return err
 	}
+	j.legacyTail = false
 	j.pending = append(j.pending, c)
 	return nil
 }
@@ -490,6 +583,55 @@ func (j *Journal) checkDeliveryLocked(ctx context.Context, s *Sender) error {
 	return nil
 }
 
+func (j *Journal) dropStaged() error {
+	if j.staged {
+		if j.root.Remove(staging) != nil {
+			return errStorage
+		}
+		j.staged = false
+	}
+	return nil
+}
+
+// Under the delivery gate, a staged checkpoint from an interrupted POST
+// is never authoritative. Recovery also discards it on reopen.
+func (j *Journal) prepareDelivery(c cursor) error {
+	if err := j.dropStaged(); err != nil {
+		return err
+	}
+	err := j.ensureReserve()
+	if !errors.Is(err, ErrFull) {
+		return err
+	}
+	// A legacy journal or an interrupted checkpoint retry may have room
+	// for the exact acknowledgment but not another full emergency reserve.
+	raw, _ := json.Marshal(j.ack.advance(c))
+	if err := j.save(staging, raw); err != nil {
+		if errors.Is(err, ErrFull) {
+			return fmt.Errorf("%w: free space for the next checkpoint", err)
+		}
+		return err
+	}
+	j.staged = true
+	return nil
+}
+
+func (j *Journal) commitDelivery(ack acknowledgment) error {
+	// Concurrent appends may have extended the tail during normal delivery.
+	raw, _ := json.Marshal(ack)
+	if !j.staged {
+		return j.save(checkpoint, raw)
+	}
+	// The provisional file was on disk while we waited for the collector.
+	// Never unlink evidence unless the exact acknowledgment is durable.
+	stored, err := j.load(staging)
+	if err != nil || !bytes.Equal(stored, raw) || j.root.Rename(staging, checkpoint) != nil || j.lock.Sync() != nil {
+		return errStorage
+	}
+	j.staged = false
+	return nil
+}
+
 func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, error) {
 	// Append has already verified the exact payload and retry history.
 	// A later in-flight POST cannot change a durable acknowledgment.
@@ -540,8 +682,14 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 		if err != nil {
 			return n, err
 		}
-		// The delivery gate alone protects the head. Append may extend
-		// the tail and Close may release the directory to a new handle.
+		if err := j.prepareDelivery(c); err != nil {
+			if errors.Is(err, errStorage) {
+				j.failLocked()
+			}
+			return n, err
+		}
+		// The gate protects the head. Close can release the directory
+		// to another handle while we send.
 		locked = false
 		j.unlock()
 		if err = s.send(ctx, body); err != nil {
@@ -553,11 +701,11 @@ func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, err
 			return n, errStorage
 		}
 		ack := j.ack.advance(c)
-		raw, _ := json.Marshal(ack)
-		if j.save(checkpoint, raw) != nil || j.root.Remove(c.file()) != nil || j.lock.Sync() != nil {
+		if j.commitDelivery(ack) != nil || j.root.Remove(c.file()) != nil || j.lock.Sync() != nil {
 			j.failLocked()
 			return n, errStorage
 		}
+		j.legacyTail = false
 		j.ack = ack
 		close(j.advanced)
 		j.advanced = make(chan struct{})

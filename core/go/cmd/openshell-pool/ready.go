@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -10,6 +12,7 @@ import (
 	"encoding/pem"
 	"errors"
 	trust "github.com/octogee-ai/octogee-cloud/core/go/openshelltrust"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -65,14 +68,37 @@ func trustRoots(path string, now time.Time) (*x509.CertPool, error) {
 	return trust.ParseRoots(data, now)
 }
 
+// Go limits Certificate message bodies to 256 KiB. These TLS 1.3
+// handshakes use an empty request context and no TLS entry extensions.
+// Count every DER entry as sent, including duplicates ignored by Verify.
+func fitsPEMChain(chain [][]byte) bool {
+	remaining := (256 << 10) - 1 - 3 // context length and certificate list length
+	for _, der := range chain {
+		remaining -= 3 + 2 // certificate length and empty extension list length
+		if len(der) > remaining {
+			return false
+		}
+		remaining -= len(der)
+	}
+	return len(chain) > 0
+}
+
 func validatePair(pair tls.Certificate, roots *x509.CertPool, host string, usage x509.ExtKeyUsage, now time.Time) error {
 	invalid := errors.New("invalid TEST certificate chain")
-	if len(pair.Certificate) == 0 || roots == nil {
+	if !fitsPEMChain(pair.Certificate) || roots == nil {
 		return invalid
 	}
 	leaf, err := x509.ParseCertificate(pair.Certificate[0])
 	if err != nil || leaf.IsCA || (leaf.KeyUsage != 0 && leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0) {
 		return invalid
+	}
+	// X.509 validation alone accepts curves unavailable for TLS 1.3.
+	if pub, ok := leaf.PublicKey.(*ecdsa.PublicKey); ok {
+		switch pub.Curve {
+		case elliptic.P256(), elliptic.P384(), elliptic.P521():
+		default:
+			return invalid
+		}
 	}
 	opts := x509.VerifyOptions{DNSName: host, CurrentTime: now, Roots: roots, Intermediates: x509.NewCertPool(), KeyUsages: []x509.ExtKeyUsage{usage}}
 	for _, der := range pair.Certificate[1:] {
@@ -86,6 +112,65 @@ func validatePair(pair tls.Certificate, roots *x509.CertPool, host string, usage
 		return invalid
 	}
 	return nil
+}
+
+// The chart projects the serving keypair and its roots from separate
+// Secrets. Keep every file open until all three paths have been checked.
+// Atomic symlink swaps cannot recycle an inode while we still hold it.
+func servingFiles(open func(string) (*os.File, error), paths ...string) ([][]byte, error) {
+	files := make([]*os.File, len(paths))
+	for i, path := range paths {
+		f, err := open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		files[i] = f
+	}
+	data := make([][]byte, len(paths))
+	for i, f := range files {
+		pinned, err := f.Stat()
+		if err != nil || !pinned.Mode().IsRegular() {
+			return nil, errors.New("invalid serving file")
+		}
+		current, err := os.Stat(paths[i])
+		if err != nil {
+			return nil, err
+		}
+		if !os.SameFile(current, pinned) {
+			return nil, os.ErrNotExist // previous generation was withdrawn
+		}
+		data[i], err = io.ReadAll(f)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return data, nil
+}
+
+func (c *config) loadServingTLS(open func(string) (*os.File, error)) (tls.Certificate, error) {
+	paths := []string{c.ServerCert, c.ServerKey}
+	if c.Listen == podListen {
+		paths = append(paths, c.ServerCA)
+	}
+	for range 3 {
+		files, err := servingFiles(open, paths...)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			break
+		}
+		pair, err := tls.X509KeyPair(files[0], files[1])
+		if err != nil || !fitsPEMChain(pair.Certificate) {
+			return tls.Certificate{}, errors.New("invalid server key pair")
+		}
+		if c.Listen == podListen {
+			c.serverRoots = files[2]
+		}
+		return pair, nil
+	}
+	return tls.Certificate{}, errors.New("invalid serving credentials")
 }
 
 // Readiness covers the shared serving identity only.
@@ -102,17 +187,27 @@ func (c config) validatePodTLS(server tls.Certificate, now time.Time) error {
 
 // Only PID 1 calls this on the controller's private tmpfs. A container
 // restart keeps the pod volume, including files left by SIGKILL.
+const snapshotDirectory = "openshell-controller-credentials"
+
+func clearSnapshots(tmp string) error {
+	return os.RemoveAll(filepath.Join(tmp, snapshotDirectory))
+}
+
 func freshSnapshots(tmp string) (string, error) {
-	root := filepath.Join(tmp, "openshell-controller-credentials")
-	if err := os.RemoveAll(root); err != nil {
+	root := filepath.Join(tmp, snapshotDirectory)
+	if err := clearSnapshots(tmp); err != nil {
 		return "", err
 	}
 	return root, os.Mkdir(root, 0700)
 }
 
-// Verify structural trust even for an expired route. Accept only chains
-// that were valid at some point, never mismatched issuers or key usages.
+// A staged or expired route still needs a chain with overlapping validity.
+// Each invocation independently verifies the current time.
 func validateRouteFiles(dir string, pair tls.Certificate, now time.Time) error {
+	// This constraint cannot change across staged validity windows.
+	if !fitsPEMChain(pair.Certificate) {
+		return errors.New("invalid worker admin certificate message size")
+	}
 	if _, err := trustRoots(filepath.Join(dir, "ca.crt"), time.Time{}); err != nil {
 		return err
 	}
@@ -124,8 +219,7 @@ func validateRouteFiles(dir string, pair tls.Certificate, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	// A staged issuer may not be valid yet. Prefer a working current
-	// path before testing whether an expired route was once trusted.
+	// Try the expected current path before checking other validity windows.
 	if validatePair(pair, roots, "", x509.ExtKeyUsageClientAuth, now) == nil {
 		return nil
 	}
@@ -136,17 +230,20 @@ func validateRouteFiles(dir string, pair tls.Certificate, now time.Time) error {
 		if err != nil {
 			return err
 		}
-		if !cert.NotBefore.After(now) && validatePair(pair, roots, "", x509.ExtKeyUsageClientAuth, cert.NotBefore) == nil {
+		if validatePair(pair, roots, "", x509.ExtKeyUsageClientAuth, cert.NotBefore) == nil {
 			return nil
 		}
 	}
 	for len(bytes.TrimSpace(bundle)) > 0 {
 		block, rest := pem.Decode(bundle)
+		if block == nil {
+			return errors.New("invalid admin CA bundle")
+		}
 		ca, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
 			return err
 		}
-		if !ca.NotBefore.After(now) && validatePair(pair, roots, "", x509.ExtKeyUsageClientAuth, ca.NotBefore) == nil {
+		if validatePair(pair, roots, "", x509.ExtKeyUsageClientAuth, ca.NotBefore) == nil {
 			return nil
 		}
 		bundle = rest

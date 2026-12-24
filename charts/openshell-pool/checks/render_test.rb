@@ -39,6 +39,14 @@ class PoolChart < Minitest::Test
     out.split(/^---$/).map { |doc| YAML.safe_load(doc, aliases: true) }.compact.to_h { |doc| [doc.fetch('kind'), doc] }
   end
 
+  def test_project_rollover_preserves_old_account
+    old = render.fetch('ServiceAccount')
+    other = render(fixture.merge('projectId' => 'second-test', 'image' => fixture['image'].sub('example-test','second-test')), upgrade: true)
+    assert_equal 'keep', old.dig('metadata','annotations','helm.sh/resource-policy')
+    refute_equal old.dig('metadata','name'), other.dig('ServiceAccount','metadata','name')
+    assert_equal other.dig('ServiceAccount','metadata','name'), other.dig('Deployment','spec','template','spec','serviceAccountName')
+  end
+
   def test_enabled_lint
     out, err, status = Open3.capture3('helm','lint','--strict',ROOT,'--namespace',NS,'--kube-version','1.36.6','-f','-',
       stdin_data: JSON.generate(fixture))
@@ -67,6 +75,11 @@ class PoolChart < Minitest::Test
     render(fixture.merge('image' => fixture['image'].sub('octogee/pool','repo/team-a/pool_v1.2')))
   end
 
+  def test_rejects_matching_production_project_and_image
+    render(fixture.merge('projectId' => 'example-prod',
+                         'image' => fixture['image'].sub('example-test', 'example-prod')), reject: true)
+  end
+
   def test_closed_inputs
     [
       ['enabled','false'], ['projectId','example-prod'], ['projectId','other-test'], ['image','registry/image:latest'],
@@ -86,6 +99,9 @@ class PoolChart < Minitest::Test
       keys.reduce(config) { |obj,key| obj.fetch(key) }[field] = value
       render(config, reject: true)
     end
+    ['1west', 'a' * 21].each do |invalid_worker_id|
+      render({'enabled' => false, 'clients' => [{'role' => 'worker', 'workerId' => invalid_worker_id, 'sha256' => 'd' * 64}]}, reject: true)
+    end
   end
 
   def test_controller_uses_only_scoped_secrets_and_unix_socket
@@ -94,7 +110,7 @@ class PoolChart < Minitest::Test
     docs.each_value { |d| assert_equal NS, d.dig('metadata','namespace') }
     pod = docs.fetch('Deployment').dig('spec','template','spec')
     assert_equal "openshell-pool@#{fixture.fetch('projectId')}.iam.gserviceaccount.com", docs.fetch('ServiceAccount').dig('metadata','annotations','iam.gke.io/gcp-service-account')
-    assert_equal 'openshell-pool', pod.fetch('serviceAccountName')
+    assert_equal docs.fetch('ServiceAccount').dig('metadata','name'), pod.fetch('serviceAccountName')
     assert_equal false, pod.fetch('automountServiceAccountToken')
     assert_equal false, pod.fetch('hostPID')
     assert_equal false, pod.fetch('shareProcessNamespace')
@@ -193,15 +209,42 @@ class PoolChart < Minitest::Test
     assert_equal after.fetch('Service'),before.fetch('Service')
   end
 
+  def test_draining_worker_policy_survives_upgrade
+    original = JSON.parse(JSON.generate(fixture))
+    before = render
+    fixture['workers']['east']['address'] = '10.128.0.9'
+    after = render(upgrade: true)
+    policies = [before,after].map do |docs|
+      policy = docs.fetch('NetworkPolicy')
+      assert_equal 'keep',policy.dig('metadata','annotations','helm.sh/resource-policy')
+      labels = docs.fetch('Deployment').dig('spec','template','metadata','labels')
+      assert_equal labels,policy.dig('spec','podSelector','matchLabels')
+      assert_equal policy.dig('metadata','name'),labels.fetch('openshell.octogee.ai/network')
+      rule = policy.dig('spec','egress').find { |r| r.dig('ports',0,'port') == 17670 }
+      rule.fetch('to').map { |peer| peer.dig('ipBlock','cidr') }.sort
+    end
+    refute_equal before.dig('NetworkPolicy','metadata','name'),after.dig('NetworkPolicy','metadata','name')
+    assert_equal %w[10.128.0.2/32 10.128.0.3/32],policies.first
+    assert_equal %w[10.128.0.3/32 10.128.0.9/32],policies.last
+    # Deployment admission may fail after both policies have been applied.
+    # The previous release must still select exactly its retained policy.
+    retained = [before, after].map { |r| r.fetch('NetworkPolicy') }
+    target = render(original, upgrade: true)
+    labels = target.dig('Deployment','spec','template','metadata','labels')
+    selected = retained.select { |p| p.dig('spec','podSelector','matchLabels') <= labels }
+    assert_equal [target.fetch('NetworkPolicy')], selected
+    assert_equal before.fetch('ConfigMap'), target.fetch('ConfigMap')
+  end
+
   def test_no_gateway_or_public_service
     docs = render
     service = docs.fetch('Service').fetch('spec')
     assert_equal 'ClusterIP',service['type']
     assert_equal [9443],service['ports'].map { |p| p.fetch('port') }
     policy = docs.fetch('NetworkPolicy').fetch('spec')
-    assert_equal service['selector'], policy.dig('podSelector','matchLabels')
-    assert_equal [{'podSelector'=>{'matchLabels'=>{'openshell.octogee.ai/client'=>'true'}}}],policy.fetch('ingress').fetch(0).fetch('from')
-    assert_equal 1,policy.fetch('ingress').length
+    assert_equal docs.fetch('Deployment').dig('spec','template','metadata','labels'), policy.dig('podSelector','matchLabels')
+    client = {'podSelector'=>{'matchLabels'=>{'openshell.octogee.ai/client'=>'true'}}}
+    assert_equal [{'from'=>[client], 'ports'=>[{'protocol'=>'TCP','port'=>9443}]}],policy.fetch('ingress')
     pairs = policy.fetch('egress').flat_map do |rule|
       rule.fetch('ports').product(rule.fetch('to')).map { |port,peer| [port.fetch('port'),peer.dig('ipBlock','cidr')] }
     end

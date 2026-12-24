@@ -219,7 +219,8 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 		return
 	}
 	defer m.unlockOperation(p.slug, podWide)
-	if !m.untouchedTarget(r.Context(), p.slug) && !m.resumableFinalPublication(r.Context(), p) {
+	finished := m.importFinished(r.Context(), p)
+	if !finished && !m.untouchedTarget(r.Context(), p.slug) && !m.resumableFinalPublication(r.Context(), p) {
 		busyImport(w)
 		return
 	}
@@ -239,6 +240,14 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 	if prev != nil {
 		m.clearReceivingIf(p.slug, prev)
 		prev.close()
+	}
+	if finished {
+		if err := WriteMigratingInPin(filepath.Join(m.OpenClawDir, "customers"), p.slug, time.Now().UnixMilli()); err != nil {
+			busyImport(w)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"migrationId": p.migration, "slug": p.slug, "imported": true, "finished": true})
+		return
 	}
 	var final *transferClaim
 	var surge *configuredSurge
@@ -270,6 +279,10 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 		session, err = m.startReceive(p, addr, source)
 	}
 	if err != nil {
+		// These errors name only the pod's own address and temporary files.
+		if m.Log != nil {
+			m.Log("[native-sync] prepare-listener failed: " + err.Error())
+		}
 		writeJSON(w, 500, map[string]string{"error": "prepare-rsync-import failed"})
 		return
 	}

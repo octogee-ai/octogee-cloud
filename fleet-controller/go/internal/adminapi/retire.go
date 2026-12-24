@@ -80,6 +80,14 @@ func preparingRebuildCandidate(root *platformstate.GatewayRoot, rt *platformstat
 	return candidate["phase"] == "preparing" && candidate["uid"] == *root.OwnerUID
 }
 
+func ClosingWithoutComputer(owner *platformstate.PlatformUserRecord, rt *platformstate.FleetRegistryRecord) bool {
+	if owner == nil || rt == nil || rt.VM != nil || rt.VMInstance != nil {
+		return false
+	}
+	l, h := owner.AccountLifecycle, owner.Home
+	return l != nil && (l.Status == "deletion_scheduled" || l.Status == "erasing") && h.Computer["gatewayId"] != rt.GatewayID && (h.HomeArchive["phase"] != "archived" || h.HomeArchive["gatewayId"] != rt.GatewayID)
+}
+
 func ClaimRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, opID, actor string, at int64, options map[string]any) error {
 	return claimRetirement(ctx, tx, root, opID, actor, at, options, false)
 }
@@ -117,11 +125,13 @@ func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platfor
 			if e != nil {
 				return e
 			}
-			if owner == nil || owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id {
-				return retirementRefusal("park the isolated computer before retiring it")
-			}
-			if e = ArchivedHomeProof(ctx, tx, owner); e != nil {
-				return e
+			if !ClosingWithoutComputer(owner, rt) {
+				if owner == nil || owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id {
+					return retirementRefusal("park the isolated computer before retiring it")
+				}
+				if e = ArchivedHomeProof(ctx, tx, owner); e != nil {
+					return e
+				}
 			}
 		}
 	}

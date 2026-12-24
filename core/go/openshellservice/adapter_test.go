@@ -29,17 +29,23 @@ func processServiceAt(t testing.TB, dir string) *Service {
 		t.Skipf("no isolated OpenShell CLI launcher on %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
 	s := configured(t)
+	attachFixture(t, s, dir)
+	return s
+}
+
+func attachFixture(t testing.TB, s *Service, dir string) {
+	t.Helper()
 	path, err := filepath.Abs("../openshellworker/testdata/fixture.sh")
 	requireOK(t, err)
 	client, err := worker.New(worker.Config{Realm: "realm", Binary: path, Gateway: "openshell", Endpoint: "https://worker.invalid:17670",
 		ClientTLSDir: dir, AdminSubject: "admin", AdminRole: "admin", IdentityProvider: "mtls", SentinelName: "inventory-sentinel", SentinelID: "marker"})
 	requireOK(t, err)
 	s.routes["node"] = route{"realm", client}
-	return s
 }
 
 func TestRestartAfterConfirmation(t *testing.T) {
-	s := processService(t)
+	dir := t.TempDir()
+	s := processServiceAt(t, dir)
 	ctx := t.Context()
 	// Check at commit, before any independent release can run.
 	s.mustExec(t, ctx, `CREATE FUNCTION openshell_test.assert_released() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -52,13 +58,14 @@ func TestRestartAfterConfirmation(t *testing.T) {
 	requireOK(t, s.Reconcile(ctx, "p0"))
 	restarted, err := New(ctx, s.db, testRoutes())
 	requireOK(t, err)
+	attachFixture(t, restarted, dir)
 	st, err := restarted.Inspect(ctx, "p0")
 	if err != nil || st.Placement.Phase != "active" {
 		t.Fatal(st, err)
 	}
-	s.mustCommand(t, ctx, pool.Command{Op: "release", PlacementID: "p0", WorkerID: "node", Realm: "realm", Epoch: 1})
-	requireOK(t, s.Reconcile(ctx, "p0"))
-	requireOK(t, s.Recheck(ctx, "p0", 0))
+	restarted.mustCommand(t, ctx, pool.Command{Op: "release", PlacementID: "p0", WorkerID: "node", Realm: "realm", Epoch: 1})
+	requireOK(t, restarted.Reconcile(ctx, "p0"))
+	requireOK(t, restarted.Recheck(ctx, "p0", 0))
 }
 
 func roundTrip(t testing.TB, s *Service, i int, check bool) {
@@ -346,11 +353,9 @@ func TestExpiredPlacementCannotBeRenewedOrConfirmedLive(t *testing.T) {
 	s := processService(t)
 	ctx := t.Context()
 	c := confirmedLease(t, s)
-	c.ExpiresAt = time.Now().UTC().Add(-time.Second)
-	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{expiresAt}',to_jsonb($1::timestamptz)) WHERE id=$2`, c.ExpiresAt, c.PlacementID); err != nil {
-		t.Fatal(err)
-	}
-	c.ExpiresAt = c.ExpiresAt.Truncate(time.Microsecond)
+	requireOK(t, s.db.QueryRow(ctx, `UPDATE openshell_test.placements
+ SET body=jsonb_set(body,'{expiresAt}',to_jsonb(clock_timestamp()-interval '1 second'))
+ WHERE id=$1 RETURNING (body->>'expiresAt')::timestamptz`, c.PlacementID).Scan(&c.ExpiresAt))
 	if _, err := s.Command(ctx, c); !errors.Is(err, pool.ErrStale) {
 		t.Fatal("expired lease renewed", err)
 	}

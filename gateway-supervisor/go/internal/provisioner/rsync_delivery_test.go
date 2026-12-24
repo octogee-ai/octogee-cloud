@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 
@@ -118,11 +119,15 @@ func TestBuilderProjectionVerification(t *testing.T) {
 
 type sharedProjectionRPC struct {
 	projectionRPC
-	owners    []DegradedSecretOwner
-	statusErr error
+	owners       []DegradedSecretOwner
+	statusErr    error
+	recoverAfter int
 }
 
 func (r *sharedProjectionRPC) DegradedSecretsStatus(context.Context) ([]DegradedSecretOwner, error) {
+	if r.recoverAfter > 0 && r.reloads > r.recoverAfter {
+		return nil, r.statusErr
+	}
 	return r.owners, r.statusErr
 }
 
@@ -131,11 +136,13 @@ func TestSharedProjectionSecretWarnings(t *testing.T) {
 		return DegradedSecretOwner{OwnerKind: "account", OwnerID: `["/home/node/.openclaw/agents/` + agent + `/agent/openclaw-agent.sqlite","anthropic:default"]`, State: "unavailable"}
 	}
 	for name, tc := range map[string]struct {
-		owners []DegradedSecretOwner
-		err    error
-		want   error
+		owners       []DegradedSecretOwner
+		recoverAfter int
+		err          error
+		want         error
 	}{
 		"inactive surfaces only":     {},
+		"a key refused twice":        {owners: []DegradedSecretOwner{profile("octogee-alice-proj-tide-coach")}, recoverAfter: 2},
 		"another user's agents":      {owners: []DegradedSecretOwner{profile("octogee-bob-coach"), profile("octogee-bob-proj-tide-coach")}},
 		"similarly named user":       {owners: []DegradedSecretOwner{profile("octogee-alice2-coach")}},
 		"moving user's coach":        {owners: []DegradedSecretOwner{profile("octogee-alice-coach")}, want: errUnconfirmed},
@@ -146,16 +153,18 @@ func TestSharedProjectionSecretWarnings(t *testing.T) {
 		"degraded status unreadable": {err: errRefuseStage, want: errUnconfirmed},
 	} {
 		t.Run(name, func(t *testing.T) {
-			rpc := &sharedProjectionRPC{owners: tc.owners, statusErr: tc.err}
-			rpc.cfg = map[string]any{"agents": map[string]any{"entries": map[string]any{"octogee-alice-coach": map[string]any{"workspace": "/state/customers/alice"}}}}
-			d := &sharedDelivery{
-				m:     &MigrationHTTPState{RPC: rpc, OpenClawDir: "/state"},
-				scope: transferScope{slug: "alice"},
-				specs: []GatewayRetainedAgentSpec{{AgentID: "octogee-alice-coach", Workspace: "/state/customers/alice"}},
-			}
-			if err := d.verifyProjection(t.Context(), &sourcetransferstage.SharedProjection{Slug: "alice"}); !errors.Is(err, tc.want) {
-				t.Fatalf("got %v, want %v", err, tc.want)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				rpc := &sharedProjectionRPC{owners: tc.owners, statusErr: tc.err, recoverAfter: tc.recoverAfter}
+				rpc.cfg = map[string]any{"agents": map[string]any{"entries": map[string]any{"octogee-alice-coach": map[string]any{"workspace": "/state/customers/alice"}}}}
+				d := &sharedDelivery{
+					m:     &MigrationHTTPState{RPC: rpc, OpenClawDir: "/state"},
+					scope: transferScope{slug: "alice"},
+					specs: []GatewayRetainedAgentSpec{{AgentID: "octogee-alice-coach", Workspace: "/state/customers/alice"}},
+				}
+				if err := d.verifyProjection(t.Context(), &sourcetransferstage.SharedProjection{Slug: "alice"}); !errors.Is(err, tc.want) {
+					t.Fatalf("got %v, want %v", err, tc.want)
+				}
+			})
 		})
 	}
 }
@@ -214,10 +223,12 @@ func TestImportPreparesRestoredRosterBeforeSubscriptions(t *testing.T) {
 }
 
 type deliveryRPC struct {
+	channelMu    sync.Mutex
 	profiled     []string
 	started      int
 	delayRestart bool
 	stopBlocked  bool
+	connecting   bool
 	stops        int
 	tide         bool
 	GatewayRPCClient
@@ -293,14 +304,16 @@ func (r *deliveryRPC) ConfigPatch(_ context.Context, patch any, base string, pat
 func (r *deliveryRPC) SecretsReload(context.Context) (SecretsReloadResult, error) {
 	return SecretsReloadResult{OK: true}, nil
 }
+func (r *deliveryRPC) ChannelsStatusConnectionGeneration() int64 { return 1 }
+
 func (r *deliveryRPC) ChannelsStatus(context.Context) (any, error) {
 	start := r.started
 	if r.delayRestart {
 		start = 0
 	}
-	channels := []any{map[string]any{"lastStartAt": float64(start), "accountId": "alice-coach", "running": r.ready, "connected": r.ready}}
+	channels := []any{map[string]any{"lastStartAt": float64(start), "accountId": "alice-coach", "running": r.ready, "connected": r.ready && !r.connecting}}
 	if r.tide {
-		channels = append(channels, map[string]any{"lastStartAt": float64(start), "accountId": "alice-proj-tide", "running": r.ready, "connected": r.ready})
+		channels = append(channels, map[string]any{"lastStartAt": float64(start), "accountId": "alice-proj-tide", "running": r.ready, "connected": r.ready && !r.connecting})
 	}
 	return map[string]any{"channelAccounts": map[string]any{"mattermost": channels}}, nil
 }
@@ -308,6 +321,8 @@ func (r *deliveryRPC) ChannelsStart(_ context.Context, channel, account string) 
 	if channel != "mattermost" || account != "alice-coach" && !(r.tide && account == "alice-proj-tide") {
 		return false, errRefuseStage
 	}
+	r.channelMu.Lock()
+	defer r.channelMu.Unlock()
 	r.started++
 	return true, nil
 }
@@ -325,6 +340,8 @@ func (r *deliveryRPC) ChannelsStop(ctx context.Context, channel, id string) erro
 	if r.stopBlocked || channel != "mattermost" || !ownedAccount(id, "alice") {
 		return errRefuseStage
 	}
+	r.channelMu.Lock()
+	defer r.channelMu.Unlock()
 	r.stops++
 	return nil
 }
