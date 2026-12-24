@@ -183,7 +183,6 @@ describe("upstream runtime security primitives", () => {
       expect(ingress).toBeDefined();
       const ingressApps = ingress!.spec.ingress[0].from[0].podSelector.matchExpressions[0].values;
       expect(ingressApps).toEqual(["gateway-router", "mattermost-callback-router"]);
-      expect(ingressApps).not.toContain("octogee-product-api");
 
       const ctrlEgress = findParsed(docs, "NetworkPolicy", "control-plane-to-gateway-namespace-egress", "octogee-local");
       expect(ctrlEgress).toBeDefined();
