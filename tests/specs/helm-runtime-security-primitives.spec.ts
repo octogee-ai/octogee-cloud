@@ -290,7 +290,7 @@ describe("upstream runtime security primitives", () => {
             "--address=127.0.0.1",
             "--port=5432",
             "--health-check",
-            "--http-address=127.0.0.1",
+            "--http-address=0.0.0.0",
             "--http-port=9090",
             "--max-sigterm-delay=25s",
             "--private-ip",
@@ -298,9 +298,9 @@ describe("upstream runtime security primitives", () => {
             "example:us-central1:platform-db",
           ]),
         );
-        expect(sidecar.startupProbe?.httpGet?.host).toBe("127.0.0.1");
-        expect(sidecar.readinessProbe?.httpGet?.host).toBe("127.0.0.1");
-        expect(sidecar.livenessProbe?.httpGet?.host).toBe("127.0.0.1");
+        expect(sidecar.startupProbe?.httpGet?.host).toBeUndefined();
+        expect(sidecar.readinessProbe?.httpGet?.host).toBeUndefined();
+        expect(sidecar.livenessProbe?.httpGet?.host).toBeUndefined();
         expect(sidecar.securityContext).toMatchObject({
           runAsNonRoot: true,
           runAsUser: 65532,
@@ -408,6 +408,45 @@ describe("upstream runtime security primitives", () => {
       const zeroPdb = findParsed(zeroPdbDocs, "PodDisruptionBudget", "cloud-sql-proxy");
       expect(zeroPdb).toBeDefined();
       expect(zeroPdb!.spec.minAvailable).toBe(0);
+    });
+
+    it("fails render when PodDisruptionBudget minAvailable >= replicas", () => {
+      expect(() =>
+        chart.helmTemplate({
+          sets: {
+            "cloud-sql-proxy.enabled": "true",
+            "cloud-sql-proxy.connectionName": "example:us-central1:shared-db",
+            "cloud-sql-proxy.replicas": "2",
+            "cloud-sql-proxy.minAvailable": "2",
+          },
+        }),
+      ).toThrow(/minAvailable \(2\) must be less than cloud-sql-proxy\.replicas \(2\)/);
+    });
+  });
+
+  describe("octogee-api OIDC revocation env passthroughs", () => {
+    it("preserves YAML boolean false for oidc.checkRevoked and integer 0 for oidc.revocationCacheTtlMs", () => {
+      const docs = parseAll(
+        chart.helmTemplate({
+          extraValues: [
+            "octogee-api:",
+            "  oidc:",
+            "    revocationProvider: http",
+            "    revocationUrl: https://revocation.example.test/check",
+            "    checkRevoked: false",
+            "    revocationCacheTtlMs: 0",
+          ].join("\n"),
+        }),
+      );
+      const dep = findParsed(docs, "Deployment", "octogee-api");
+      expect(dep).toBeDefined();
+      const env = Object.fromEntries(
+        dep!.spec.template.spec.containers[0].env.map((e: { name: string; value?: string }) => [e.name, e.value]),
+      );
+      expect(env.USER_OIDC_REVOCATION_PROVIDER).toBe("http");
+      expect(env.USER_OIDC_REVOCATION_URL).toBe("https://revocation.example.test/check");
+      expect(env.USER_OIDC_CHECK_REVOKED).toBe("false");
+      expect(env.USER_OIDC_REVOCATION_CACHE_TTL_MS).toBe("0");
     });
   });
 });

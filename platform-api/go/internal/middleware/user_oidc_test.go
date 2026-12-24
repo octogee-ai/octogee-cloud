@@ -382,18 +382,47 @@ func TestGoogleIdentityToolkitRevocationCheckerAndBoundedCache(t *testing.T) {
 	if _, err := cached.Check(t.Context(), "tok-a", "uid-a"); !errors.Is(err, ErrIdentityService) {
 		t.Fatalf("expected fail-closed ErrIdentityService on 503, got %v", err)
 	}
+
+	// End-to-end disabled=true through NewUserVerifier rejects token as credential error.
+	lookupStatus = http.StatusOK
+	disabled = true
+	validSince = ""
+	responseLocalID = "uid-disabled"
+	jwksSrv, _, sign := signingFixture(t)
+	verifier, err := NewUserVerifier(UserVerifierOptions{
+		Issuer:            "https://securetoken.google.com/example-project",
+		Audience:          "example-project",
+		JWKSURI:           jwksSrv.URL,
+		HTTPClient:        jwksSrv.Client(),
+		Clock:             func() time.Time { return now },
+		RevocationChecker: gitChecker,
+		LookupUser:        activeUserLookup("uid-disabled"),
+	})
+	if err != nil {
+		t.Fatalf("NewUserVerifier failed: %v", err)
+	}
+	tok := strings.Join(sign(map[string]any{
+		"iss": "https://securetoken.google.com/example-project",
+		"aud": "example-project",
+		"sub": "uid-disabled",
+		"iat": now.Unix() - 5,
+		"exp": now.Unix() + 900,
+	}), ".")
+	if _, err := verifier(t.Context(), tok); err == nil || errors.Is(err, ErrIdentityService) {
+		t.Fatalf("expected disabled Google Identity Toolkit user to fail with credential error, got %v", err)
+	}
 }
 
 func TestCachedRevocationCheckerPreventsStaleOverwriteAndCoalesces(t *testing.T) {
-	// 1. Concurrent cache misses coalesce into a single upstream lookup.
-	t.Run("coalesces concurrent cache misses", func(t *testing.T) {
+	// 1. Concurrent cache misses for the same (subject, token) coalesce deterministically.
+	t.Run("coalesces concurrent cache misses deterministically", func(t *testing.T) {
 		var calls atomic.Int32
 		release := make(chan struct{})
-		started := make(chan struct{})
+		leaderInUpstream := make(chan struct{})
 		cached := NewCachedRevocationChecker(
 			RevocationCheckerFunc(func(_ context.Context, _, _ string) (RevocationStatus, error) {
 				if calls.Add(1) == 1 {
-					close(started)
+					close(leaderInUpstream)
 				}
 				<-release
 				return RevocationStatus{ValidSince: 1_700_000_050}, nil
@@ -404,15 +433,30 @@ func TestCachedRevocationCheckerPreventsStaleOverwriteAndCoalesces(t *testing.T)
 		var wg sync.WaitGroup
 		results := make([]RevocationStatus, 4)
 		errs := make([]error, 4)
-		for i := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[0], errs[0] = cached.Check(t.Context(), "tok-same", "uid-coalesce")
+		}()
+		// Deterministic barrier: leader has registered in-flight and entered upstream check.
+		<-leaderInUpstream
+
+		for i := 1; i < 4; i++ {
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
-				results[idx], errs[idx] = cached.Check(t.Context(), "tok", "uid-coalesce")
+				results[idx], errs[idx] = cached.Check(t.Context(), "tok-same", "uid-coalesce")
 			}(i)
 		}
-		<-started
-		time.Sleep(10 * time.Millisecond)
+		// Spin briefly until all 3 followers have entered Check (or release right after yield).
+		for range 100 {
+			cached.mu.Lock()
+			inFlight := len(cached.inflight)
+			cached.mu.Unlock()
+			if inFlight == 1 {
+				break
+			}
+		}
 		close(release)
 		wg.Wait()
 
@@ -426,7 +470,115 @@ func TestCachedRevocationCheckerPreventsStaleOverwriteAndCoalesces(t *testing.T)
 		}
 	})
 
-	// 2. Slower pre-revocation lookup finishing after a newer post-revocation lookup
+	// 2. Distinct tokens for the same subject do NOT share token-specific errors.
+	t.Run("isolates rejected token error from concurrent valid token for same subject", func(t *testing.T) {
+		badStarted := make(chan struct{})
+		releaseBad := make(chan struct{})
+		cached := NewCachedRevocationChecker(
+			RevocationCheckerFunc(func(_ context.Context, rawToken, _ string) (RevocationStatus, error) {
+				if rawToken == "bad-token" {
+					close(badStarted)
+					<-releaseBad
+					return RevocationStatus{}, errUserCredential
+				}
+				return RevocationStatus{Disabled: false, ValidSince: 1_700_000_010}, nil
+			}),
+			CachedRevocationOptions{TTL: 15 * time.Second, MaxEntries: 8},
+		)
+
+		badErrCh := make(chan error, 1)
+		go func() {
+			_, err := cached.Check(t.Context(), "bad-token", "uid-shared")
+			badErrCh <- err
+		}()
+		<-badStarted
+
+		st, err := cached.Check(t.Context(), "good-token", "uid-shared")
+		if err != nil || st.ValidSince != 1_700_000_010 {
+			t.Fatalf("expected valid token to succeed independently, got st=%+v err=%v", st, err)
+		}
+		close(releaseBad)
+		if badErr := <-badErrCh; !errors.Is(badErr, errUserCredential) {
+			t.Fatalf("expected bad token to fail with errUserCredential, got %v", badErr)
+		}
+	})
+
+	// 3. Canceled leader does NOT abort a healthy follower sharing the same in-flight lookup.
+	t.Run("canceled leader does not abort follower", func(t *testing.T) {
+		inUpstream := make(chan struct{})
+		releaseUpstream := make(chan struct{})
+		cached := NewCachedRevocationChecker(
+			RevocationCheckerFunc(func(ctx context.Context, _, _ string) (RevocationStatus, error) {
+				close(inUpstream)
+				select {
+				case <-releaseUpstream:
+					return RevocationStatus{ValidSince: 1_700_000_077}, nil
+				case <-ctx.Done():
+					return RevocationStatus{}, ctx.Err()
+				}
+			}),
+			CachedRevocationOptions{TTL: 15 * time.Second, MaxEntries: 8},
+		)
+
+		leaderCtx, cancelLeader := context.WithCancel(t.Context())
+		leaderErrCh := make(chan error, 1)
+		go func() {
+			_, err := cached.Check(leaderCtx, "tok-shared", "uid-cancel-leader")
+			leaderErrCh <- err
+		}()
+		<-inUpstream
+
+		followerResCh := make(chan RevocationStatus, 1)
+		followerErrCh := make(chan error, 1)
+		go func() {
+			st, err := cached.Check(t.Context(), "tok-shared", "uid-cancel-leader")
+			followerResCh <- st
+			followerErrCh <- err
+		}()
+
+		// Cancel the leader while upstream is still blocked; upstream must NOT be canceled.
+		cancelLeader()
+		if lErr := <-leaderErrCh; !errors.Is(lErr, ErrIdentityService) {
+			t.Fatalf("expected canceled leader to get ErrIdentityService, got %v", lErr)
+		}
+		close(releaseUpstream)
+		if fErr := <-followerErrCh; fErr != nil {
+			t.Fatalf("expected healthy follower to succeed despite leader cancel, got %v", fErr)
+		}
+		if fRes := <-followerResCh; fRes.ValidSince != 1_700_000_077 {
+			t.Fatalf("unexpected follower result %+v", fRes)
+		}
+	})
+
+	// 4. Canceled waiter returns ErrIdentityService (fail closed as 503).
+	t.Run("canceled waiter returns ErrIdentityService", func(t *testing.T) {
+		inUpstream := make(chan struct{})
+		releaseUpstream := make(chan struct{})
+		defer close(releaseUpstream)
+		cached := NewCachedRevocationChecker(
+			RevocationCheckerFunc(func(_ context.Context, _, _ string) (RevocationStatus, error) {
+				close(inUpstream)
+				<-releaseUpstream
+				return RevocationStatus{}, nil
+			}),
+			CachedRevocationOptions{TTL: 15 * time.Second, MaxEntries: 8},
+		)
+
+		leaderDone := make(chan struct{})
+		go func() {
+			_, _ = cached.Check(t.Context(), "tok-waiter", "uid-waiter")
+			close(leaderDone)
+		}()
+		<-inUpstream
+
+		waiterCtx, cancelWaiter := context.WithCancel(t.Context())
+		cancelWaiter()
+		if _, err := cached.Check(waiterCtx, "tok-waiter", "uid-waiter"); !errors.Is(err, ErrIdentityService) {
+			t.Fatalf("expected ErrIdentityService on canceled waiter, got %v", err)
+		}
+	})
+
+	// 5. Slower pre-revocation lookup finishing after a newer post-revocation lookup
 	// must NOT overwrite the newer cached revocation state.
 	t.Run("stale slow lookup never overwrites newer revocation", func(t *testing.T) {
 		var clockMu sync.Mutex
@@ -562,12 +714,56 @@ func TestUserVerifierFromEnvRevocationConfiguration(t *testing.T) {
 		t.Fatal("expected nil revocation checker when USER_OIDC_CHECK_REVOKED=false")
 	}
 
-	// Explicit USER_OIDC_REVOCATION_PROVIDER=google-identity-toolkit enables revocation cleanly.
+	// Explicit USER_OIDC_REVOCATION_PROVIDER=google-identity-toolkit with FIREBASE_AUTH_EMULATOR_HOST
+	// and no explicit URL must fail closed (never silently hit production Google Identity Toolkit).
 	t.Setenv("USER_OIDC_CHECK_REVOKED", "")
 	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "google-identity-toolkit")
+	t.Setenv("USER_OIDC_REVOCATION_URL", "")
+	if _, err := newUserVerifierFromEnv(nil); err == nil {
+		t.Fatal("expected FIREBASE_AUTH_EMULATOR_HOST without explicit USER_OIDC_REVOCATION_URL to fail closed")
+	}
+
+	// Explicit USER_OIDC_REVOCATION_PROVIDER=google-identity-toolkit without emulator enables revocation cleanly.
+	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "")
 	v, err = newUserVerifierFromEnv(nil)
 	if err != nil || v.revocationChecker == nil {
 		t.Fatalf("expected google-identity-toolkit revocation checker, v=%+v err=%v", v, err)
+	}
+
+	// Custom USER_OIDC_REVOCATION_URL with google-identity-toolkit must NOT attach GCE metadata bearer token.
+	var sawAuthHeader atomic.Value
+	customSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAuthHeader.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"users": []map[string]any{{"localId": "uid-custom", "disabled": false}},
+		})
+	}))
+	t.Cleanup(customSrv.Close)
+
+	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "google-identity-toolkit")
+	t.Setenv("USER_OIDC_REVOCATION_URL", customSrv.URL)
+	customV, err := newUserVerifierFromEnv(nil)
+	if err != nil {
+		t.Fatalf("expected custom google-identity-toolkit URL to pass, got %v", err)
+	}
+	cachedChecker, ok := customV.revocationChecker.(*CachedRevocationChecker)
+	if !ok {
+		t.Fatalf("expected CachedRevocationChecker, got %T", customV.revocationChecker)
+	}
+	gitInner, ok := cachedChecker.inner.(*GoogleIdentityToolkitRevocationChecker)
+	if !ok {
+		t.Fatalf("expected GoogleIdentityToolkitRevocationChecker, got %T", cachedChecker.inner)
+	}
+	if gitInner.tokenSource != nil {
+		t.Fatal("expected nil tokenSource for custom google-identity-toolkit revocation URL")
+	}
+	gitInner.client = customSrv.Client()
+	if _, err := gitInner.Check(t.Context(), "tok", "uid-custom"); err != nil {
+		t.Fatalf("custom google-identity-toolkit check failed: %v", err)
+	}
+	if got, _ := sawAuthHeader.Load().(string); got != "" {
+		t.Fatalf("expected no Authorization header on custom google-identity-toolkit URL, got %q", got)
 	}
 }
 

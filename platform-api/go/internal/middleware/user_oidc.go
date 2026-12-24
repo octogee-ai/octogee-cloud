@@ -9,8 +9,10 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -29,6 +31,7 @@ const (
 	googleSecureTokenIssuerPrefix             = "https://securetoken.google.com/"
 	defaultRevocationCacheTTL                 = 15 * time.Second
 	defaultRevocationCacheEntries             = 10000
+	defaultRevocationUpstreamTimeout          = 10 * time.Second
 	gceMetadataAccessTokenURL                 = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
 )
 
@@ -130,18 +133,21 @@ func (c *CachedRevocationChecker) Check(ctx context.Context, rawToken, subject s
 		return RevocationStatus{}, nil
 	}
 	now := c.clock()
+	tokenSum := sha256.Sum256([]byte(rawToken))
+	inflightKey := subject + "\x00" + hex.EncodeToString(tokenSum[:])
+
 	c.mu.Lock()
 	if cached, ok := c.entries[subject]; ok && cached.expiresAt.After(now) {
 		c.mu.Unlock()
 		return cached.status, nil
 	}
-	if active, ok := c.inflight[subject]; ok && active.startedAt.Add(c.ttl).After(now) {
+	if active, ok := c.inflight[inflightKey]; ok && active.startedAt.Add(c.ttl).After(now) {
 		c.mu.Unlock()
 		select {
 		case <-active.done:
 			return active.status, active.err
 		case <-ctx.Done():
-			return RevocationStatus{}, ctx.Err()
+			return RevocationStatus{}, fmt.Errorf("%w: %v", ErrIdentityService, ctx.Err())
 		}
 	}
 	if c.inflight == nil {
@@ -153,52 +159,62 @@ func (c *CachedRevocationChecker) Check(ctx context.Context, rawToken, subject s
 		seq:       c.seq,
 		startedAt: now,
 	}
-	c.inflight[subject] = call
+	c.inflight[inflightKey] = call
 	c.mu.Unlock()
 
-	status, err := c.inner.Check(ctx, rawToken, subject)
+	go func() {
+		upstreamCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultRevocationUpstreamTimeout)
+		defer cancel()
+		status, err := c.inner.Check(upstreamCtx, rawToken, subject)
 
-	c.mu.Lock()
-	if c.inflight[subject] == call {
-		delete(c.inflight, subject)
-	}
-	if err == nil {
-		if c.entries == nil {
-			c.entries = make(map[string]cachedRevocationEntry)
+		c.mu.Lock()
+		if c.inflight[inflightKey] == call {
+			delete(c.inflight, inflightKey)
 		}
-		finishedAt := c.clock()
-		prev, exists := c.entries[subject]
-		if exists && prev.seq > call.seq {
-			if prev.expiresAt.After(finishedAt) {
-				status = prev.status
+		if err == nil {
+			if c.entries == nil {
+				c.entries = make(map[string]cachedRevocationEntry)
 			}
-		} else {
-			if !exists {
-				c.order = append(c.order, subject)
-			}
-			c.entries[subject] = cachedRevocationEntry{
-				status:    status,
-				seq:       call.seq,
-				expiresAt: finishedAt.Add(c.ttl),
-			}
-			for len(c.entries) > c.maxEntries && len(c.order) > 0 {
-				oldest := c.order[0]
-				c.order[0] = ""
-				c.order = c.order[1:]
-				delete(c.entries, oldest)
-			}
-			if cap(c.order) > c.maxEntries*2 && len(c.order) <= c.maxEntries {
-				compacted := make([]string, len(c.order))
-				copy(compacted, c.order)
-				c.order = compacted
+			finishedAt := c.clock()
+			prev, exists := c.entries[subject]
+			if exists && prev.seq > call.seq {
+				if prev.expiresAt.After(finishedAt) {
+					status = prev.status
+				}
+			} else {
+				if !exists {
+					c.order = append(c.order, subject)
+				}
+				c.entries[subject] = cachedRevocationEntry{
+					status:    status,
+					seq:       call.seq,
+					expiresAt: finishedAt.Add(c.ttl),
+				}
+				for len(c.entries) > c.maxEntries && len(c.order) > 0 {
+					oldest := c.order[0]
+					c.order[0] = ""
+					c.order = c.order[1:]
+					delete(c.entries, oldest)
+				}
+				if cap(c.order) > c.maxEntries*2 && len(c.order) <= c.maxEntries {
+					compacted := make([]string, len(c.order))
+					copy(compacted, c.order)
+					c.order = compacted
+				}
 			}
 		}
+		call.status = status
+		call.err = err
+		close(call.done)
+		c.mu.Unlock()
+	}()
+
+	select {
+	case <-call.done:
+		return call.status, call.err
+	case <-ctx.Done():
+		return RevocationStatus{}, fmt.Errorf("%w: %v", ErrIdentityService, ctx.Err())
 	}
-	call.status = status
-	call.err = err
-	close(call.done)
-	c.mu.Unlock()
-	return status, err
 }
 
 func validateHTTPSURL(raw, fieldName string) (string, error) {
@@ -747,6 +763,9 @@ func newUserVerifierFromEnv(db *platformstate.Store) (*userVerifier, error) {
 		provider := strings.ToLower(strings.TrimSpace(os.Getenv("USER_OIDC_REVOCATION_PROVIDER")))
 		explicitURL := strings.TrimSpace(os.Getenv("USER_OIDC_REVOCATION_URL"))
 
+		if strings.TrimSpace(os.Getenv("FIREBASE_AUTH_EMULATOR_HOST")) != "" && explicitURL == "" {
+			return nil, errors.New("FIREBASE_AUTH_EMULATOR_HOST is set without USER_OIDC_REVOCATION_URL (set USER_OIDC_CHECK_REVOKED=false or an explicit USER_OIDC_REVOCATION_URL)")
+		}
 		if explicitURL != "" && provider == "" {
 			return nil, errors.New("USER_OIDC_REVOCATION_PROVIDER is required when USER_OIDC_REVOCATION_URL is set")
 		}
@@ -767,7 +786,10 @@ func newUserVerifierFromEnv(db *platformstate.Store) (*userVerifier, error) {
 				return nil, errors.New("invalid USER_OIDC_REVOCATION_URL")
 			}
 		case "google-identity-toolkit":
-			tokenSrc := (&gceMetadataTokenSource{client: client}).Token
+			var tokenSrc BearerTokenSource
+			if explicitURL == "" || explicitURL == defaultGoogleIdentityToolkitRevocationURL {
+				tokenSrc = (&gceMetadataTokenSource{client: client}).Token
+			}
 			rawChecker, err = NewGoogleIdentityToolkitRevocationChecker(explicitURL, client, tokenSrc)
 			if err != nil {
 				return nil, errors.New("invalid USER_OIDC_REVOCATION_URL")

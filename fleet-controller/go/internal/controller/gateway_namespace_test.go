@@ -1,8 +1,11 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -10,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
@@ -228,5 +233,133 @@ func TestRetireLegacyGatewayCleansBothIsolatedAndControlPlaneNamespaces(t *testi
 	}
 	if !slices.Contains(deletedPaths, "/api/v1/namespaces/ctrl-ns/persistentvolumeclaims/octogee-gateway-legacy-gw-data") {
 		t.Fatalf("expected legacy PVC in ctrl-ns to be deleted, got %v", deletedPaths)
+	}
+}
+
+func TestCollectLiveGatewayPodHoldersIncludesLegacyNamespaceAndFailsClosed(t *testing.T) {
+	failLegacy := false
+	tr := &nsRoutingTransport{
+		handler: func(req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+			switch req.Path {
+			case "/api/v1/namespaces/ctrl-ns-gateways/pods":
+				return &kube.HTTPResponse{
+					Status: http.StatusOK,
+					Body:   []byte(`{"metadata":{},"items":[{"metadata":{"name":"octogee-gateway-gw-new-abc"}}]}`),
+				}, nil
+			case "/api/v1/namespaces/ctrl-ns/pods":
+				if failLegacy {
+					return nil, errors.New("apiserver unavailable")
+				}
+				return &kube.HTTPResponse{
+					Status: http.StatusOK,
+					Body:   []byte(`{"metadata":{},"items":[{"metadata":{"name":"octogee-gateway-gw-legacy-xyz"}}]}`),
+				}, nil
+			default:
+				return &kube.HTTPResponse{Status: http.StatusNotFound}, nil
+			}
+		},
+	}
+
+	d := deploymentReconciler{
+		namespace:        "ctrl-ns",
+		gatewayNamespace: "ctrl-ns-gateways",
+		k8s:              kube.NewClient("ctrl-ns-gateways", tr),
+	}
+	ids := map[string]bool{"gw-new": true, "gw-legacy": true}
+	live := map[string]bool{}
+	if err := d.collectLiveGatewayPodHolders(t.Context(), ids, live); err != nil {
+		t.Fatalf("collectLiveGatewayPodHolders failed: %v", err)
+	}
+	if !live[hosts.GatewayKeyOwnerID("gw-new", "octogee-gateway-gw-new-abc")] {
+		t.Fatalf("missing isolated-namespace holder in %v", live)
+	}
+	if !live[hosts.GatewayKeyOwnerID("gw-legacy", "octogee-gateway-gw-legacy-xyz")] {
+		t.Fatalf("missing legacy control-plane holder in %v", live)
+	}
+
+	failLegacy = true
+	if err := d.collectLiveGatewayPodHolders(t.Context(), ids, map[string]bool{}); err == nil {
+		t.Fatal("expected error when legacy namespace pod listing fails")
+	}
+}
+
+func TestObserveRetirementPodsSingleAndEmptyNamespace(t *testing.T) {
+	tr := &nsRoutingTransport{
+		handler: func(req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+			if req.Path == "/api/v1/namespaces/target-ns/pods" {
+				return &kube.HTTPResponse{
+					Status: http.StatusOK,
+					Body:   []byte(`{"metadata":{"resourceVersion":"1"},"items":[]}`),
+				}, nil
+			}
+			return &kube.HTTPResponse{Status: http.StatusNotFound, Body: []byte(`{"message":"wrong ns"}`)}, nil
+		},
+	}
+
+	// Single namespace must target namespaces[0] explicitly, not k8sClient.Namespace.
+	single := deploymentReconciler{
+		namespace: "target-ns",
+		k8s:       kube.NewClient("different-client-ns", tr),
+	}
+	obs, err := single.observeRetirementPods(t.Context(), "gw-1")
+	if err != nil || obs.Status != kube.PodStatusMissing {
+		t.Fatalf("expected clean observation in target-ns, got obs=%+v err=%v", obs, err)
+	}
+	if !slices.Contains(tr.paths, "GET /api/v1/namespaces/target-ns/pods") {
+		t.Fatalf("expected GET in target-ns, got %v", tr.paths)
+	}
+
+	// Empty namespaces with no client namespace must return an error.
+	empty := deploymentReconciler{k8s: &kube.Client{}}
+	if _, err := empty.observeRetirementPods(t.Context(), "gw-1"); err == nil {
+		t.Fatal("expected error when no gateway namespaces are configured")
+	}
+}
+
+func TestCleanupRetiredResourcesAndSAStillRunsTeardownGSAAndJoinsErrors(t *testing.T) {
+	tr := &nsRoutingTransport{
+		handler: func(req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+			return nil, errors.New("resource delete failed")
+		},
+	}
+	gsaCalled := false
+	gsaClient := &http.Client{
+		Transport: registryTransport(func(r *http.Request) (*http.Response, error) {
+			gsaCalled = true
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Body:       io.NopCloser(bytes.NewReader(nil)),
+			}, nil
+		}),
+	}
+	d := deploymentReconciler{
+		namespace:        "ctrl-ns",
+		gatewayNamespace: "ctrl-ns-gateways",
+		k8s:              kube.NewClient("ctrl-ns-gateways", tr),
+		env: map[string]string{
+			"GOOGLE_CLOUD_PROJECT":          "proj",
+			"GCP_PROJECT_ID":                "proj",
+			"GKE_WORKLOAD_IDENTITY_PROJECT": "proj",
+		},
+		registry: &registryAuthority{
+			tokens: compute.StaticTokenProvider{Token: "tok"},
+			client: gsaClient,
+		},
+	}
+	stage := "resources"
+	err := d.cleanupRetiredResourcesAndSA(
+		t.Context(),
+		"gw-fail",
+		false,
+		[][2]string{{"Secret", "gateway-auth-token-gw-fail"}},
+		false,
+		func() error { return nil },
+		&stage,
+	)
+	if !gsaCalled {
+		t.Fatal("expected teardownGSA to run even when resource deletion failed")
+	}
+	if err == nil || !strings.Contains(err.Error(), "resource delete failed") || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("expected joined resource + GSA errors, got %v", err)
 	}
 }

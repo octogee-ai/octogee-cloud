@@ -261,13 +261,14 @@ spec:
             - name: USER_OIDC_REVOCATION_URL
               value: {{ . | quote }}
             {{- end }}
-            {{- with (.Values.oidc).checkRevoked }}
+            {{- $oidc := .Values.oidc | default dict }}
+            {{- if and (hasKey $oidc "checkRevoked") (not (kindIs "invalid" $oidc.checkRevoked)) (ne (toString $oidc.checkRevoked) "") }}
             - name: USER_OIDC_CHECK_REVOKED
-              value: {{ . | quote }}
+              value: {{ $oidc.checkRevoked | toString | quote }}
             {{- end }}
-            {{- with (.Values.oidc).revocationCacheTtlMs }}
+            {{- if and (hasKey $oidc "revocationCacheTtlMs") (not (kindIs "invalid" $oidc.revocationCacheTtlMs)) (ne (toString $oidc.revocationCacheTtlMs) "") }}
             - name: USER_OIDC_REVOCATION_CACHE_TTL_MS
-              value: {{ . | quote }}
+              value: {{ $oidc.revocationCacheTtlMs | toString | quote }}
             {{- end }}
             {{- with .Values.agentChannelPurposeTemplate }}
             - name: AGENT_CHANNEL_PURPOSE_TEMPLATE

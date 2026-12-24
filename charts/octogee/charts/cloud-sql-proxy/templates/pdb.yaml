@@ -7,6 +7,9 @@
 {{- $minAvailable = int .Values.minAvailable -}}
 {{- end -}}
 {{- if gt $replicas 1 }}
+{{- if ge $minAvailable $replicas }}
+{{- fail (printf "cloud-sql-proxy.minAvailable (%d) must be less than cloud-sql-proxy.replicas (%d) to avoid eviction deadlocks" $minAvailable $replicas) }}
+{{- end }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

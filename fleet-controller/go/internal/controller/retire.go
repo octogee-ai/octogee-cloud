@@ -489,13 +489,8 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		resources = append(resources, [2]string{"PersistentVolumeClaim", "octogee-gateway-" + id + "-data"})
 	}
 	stage = "resources"
-	if err := d.deleteRetiredResources(ctx, id, source.GatewayClass == "isolated", resources, check, &stage); err != nil {
+	if err := d.cleanupRetiredResourcesAndSA(ctx, id, source.GatewayClass == "isolated", resources, op.Input["retainServiceAccount"] == true, check, &stage); err != nil {
 		return finish(err)
-	}
-	if op.Input["retainServiceAccount"] != true && d.env["GKE_WORKLOAD_IDENTITY_PROJECT"] != "none" {
-		if err := d.teardownGSA(ctx, id, check); err != nil {
-			return finish(err)
-		}
 	}
 	var parked map[string]any
 	if !r.rebuildCandidate {
@@ -549,6 +544,19 @@ func (d *deploymentReconciler) removeRetiredInstances(ctx context.Context, id st
 	return nil
 }
 
+func (d *deploymentReconciler) cleanupRetiredResourcesAndSA(ctx context.Context, id string, isolated bool, resources [][2]string, retainSA bool, check func() error, stage *string) error {
+	var cleanupErrs []error
+	if err := d.deleteRetiredResources(ctx, id, isolated, resources, check, stage); err != nil {
+		cleanupErrs = append(cleanupErrs, err)
+	}
+	if !retainSA && d.env["GKE_WORKLOAD_IDENTITY_PROJECT"] != "none" {
+		if err := d.teardownGSA(ctx, id, check); err != nil {
+			cleanupErrs = append(cleanupErrs, err)
+		}
+	}
+	return errors.Join(cleanupErrs...)
+}
+
 func (d *deploymentReconciler) deleteRetiredResources(ctx context.Context, id string, isolated bool, resources [][2]string, check func() error, stage *string) error {
 	var errs []error
 	for _, ns := range d.gatewayNamespaces() {
@@ -578,9 +586,18 @@ func (d *deploymentReconciler) deleteRetiredResources(ctx context.Context, id st
 }
 
 func (d *deploymentReconciler) observeRetirementPods(ctx context.Context, id string) (kube.GatewayPodDiagnostics, error) {
+	if d.k8s == nil {
+		return kube.GatewayPodDiagnostics{Status: kube.PodStatusUnknown}, errors.New("gateway namespace unavailable")
+	}
 	namespaces := d.gatewayNamespaces()
-	if len(namespaces) <= 1 {
-		return d.k8s.ObserveGatewayPods(ctx, id)
+	if len(namespaces) == 0 {
+		if ns := strings.TrimSpace(d.k8s.Namespace); ns != "" {
+			return d.k8s.ObserveGatewayPodsInNamespace(ctx, ns, id)
+		}
+		return kube.GatewayPodDiagnostics{Status: kube.PodStatusUnknown}, errors.New("gateway namespace unavailable")
+	}
+	if len(namespaces) == 1 {
+		return d.k8s.ObserveGatewayPodsInNamespace(ctx, namespaces[0], id)
 	}
 	var merged kube.GatewayPodDiagnostics
 	merged.Status = kube.PodStatusMissing

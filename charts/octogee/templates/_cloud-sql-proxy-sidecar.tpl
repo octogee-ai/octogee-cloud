@@ -22,7 +22,7 @@ lifecycle and IAM DB Auth tokens without routing through a shared proxy SPOF.
     - "--address=127.0.0.1"
     - "--port={{ $port }}"
     - "--health-check"
-    - "--http-address=127.0.0.1"
+    - "--http-address=0.0.0.0"
     - "--http-port={{ $healthPort }}"
     - "--max-sigterm-delay=25s"
     {{- if $usePrivateIp }}
@@ -37,14 +37,12 @@ lifecycle and IAM DB Auth tokens without routing through a shared proxy SPOF.
       containerPort: {{ $healthPort }}
   startupProbe:
     httpGet:
-      host: 127.0.0.1
       path: /startup
       port: sql-health
     periodSeconds: 5
     failureThreshold: 24
   readinessProbe:
     httpGet:
-      host: 127.0.0.1
       path: /readiness
       port: sql-health
     initialDelaySeconds: 2
@@ -52,7 +50,6 @@ lifecycle and IAM DB Auth tokens without routing through a shared proxy SPOF.
     failureThreshold: 3
   livenessProbe:
     httpGet:
-      host: 127.0.0.1
       path: /liveness
       port: sql-health
     initialDelaySeconds: 15
