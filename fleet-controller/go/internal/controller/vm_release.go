@@ -295,62 +295,77 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 	if err != nil {
 		return err
 	}
-	if staged && parkedMig != "" {
-		if updater, ok := d.vm.(guestUpdater); ok {
-			desired, _ := adminapi.GuestImageRefs(rel.Payload)
-			if desired != "" && surge.ImmutableImage(observed.Metadata["gateway-image"]) != desired {
-				return updater.PublishGuestImage(ctx, *observed, id, *root.OwnerUID, desired)
-			}
-		}
-	}
-	err = d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.publish-release"}, func(tx *platformstate.Store) error {
+	verifyAuthority := func(tx *platformstate.Store) (*platformstate.FleetRegistryRecord, *platformstate.PlatformUserRecord, error) {
 		current, err := tx.Gateways.GetRoot(ctx, id)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		runtime, err := tx.FleetRegistry.Get(ctx, id)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		owner, err := tx.Users.Get(ctx, *root.OwnerUID)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		_, currentRev, err := tx.Gateways.GetVMRuntime(ctx, id)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		liveRel, err := tx.Gateways.GetRelease(ctx, id, root.DesiredRelease)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		txNow := d.now().UnixMilli()
 		authorityOK := false
 		if parkedMig != "" {
 			liveMig, ok, err := parkedActivationTarget(ctx, tx, root, owner)
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
 			authorityOK = ok && liveMig == parkedMig
 		} else {
 			assignment, err := tx.Gateways.GetAssignment(ctx, id, *root.OwnerUID)
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
 			authorityOK = leaseCurrent(root, owner) && assignment != nil && assignment.State == "serving" && assignment.Slug == *root.BuilderSlug
 		}
 		if current == nil || current.Revision != root.Revision || !validVM(runtime, observed, txNow) || !reflect.DeepEqual(runtime.VMInstance, rt.VMInstance) || !reflect.DeepEqual(runtime.VMSpec, rt.VMSpec) || !authorityOK || !reflect.DeepEqual(user.Home.HomeStorage, owner.Home.HomeStorage) || currentRev != revision || liveRel == nil || liveRel.PayloadHash != rel.PayloadHash || verifyPinnedBundle(root, bundle, liveRel, bridge) != nil {
-			return errors.New("VM deployment superseded during convergence")
+			return nil, nil, errors.New("VM deployment superseded during convergence")
 		}
-		fence := &platformstate.FleetRegistryFence{Revision: runtime.Revision, HasVMInstID: true, VMInstanceID: &vm.ID}
 		if staged {
 			if held {
 				if !heldGuest(root, runtime, rel, bundle, txNow, parkedMig) {
-					return errors.New("guest health superseded")
+					return nil, nil, errors.New("guest health superseded")
 				}
 			} else if vmhealth.BootRecoveryBlocked(runtime) || !guestReady(root, runtime, rel, bundle, txNow) {
-				return errors.New("guest health superseded")
+				return nil, nil, errors.New("guest health superseded")
 			}
+		}
+		return runtime, owner, nil
+	}
+	if staged {
+		if updater, ok := d.vm.(guestUpdater); ok {
+			desired, _ := adminapi.GuestImageRefs(rel.Payload)
+			if desired != "" && surge.ImmutableImage(observed.Metadata["gateway-image"]) != desired {
+				if err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.publish-guest-image", ReadOnly: true}, func(tx *platformstate.Store) error {
+					_, _, err := verifyAuthority(tx)
+					return err
+				}); err != nil {
+					return err
+				}
+				return updater.PublishGuestImage(ctx, *observed, id, *root.OwnerUID, desired)
+			}
+		}
+	}
+	err = d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.publish-release"}, func(tx *platformstate.Store) error {
+		runtime, owner, err := verifyAuthority(tx)
+		if err != nil {
+			return err
+		}
+		fence := &platformstate.FleetRegistryFence{Revision: runtime.Revision, HasVMInstID: true, VMInstanceID: &vm.ID}
+		if staged {
 			if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": root.DesiredRelease}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
 				return err
 			}
