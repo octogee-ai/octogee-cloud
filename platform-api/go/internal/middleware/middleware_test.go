@@ -766,9 +766,9 @@ func TestTenantBindingAndCredentialAuthAcrossIsolatedGatewayNamespace(t *testing
 	}
 
 	// End-to-end primary + secondary gateway-credential middleware check.
-	tokenA := "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJwcmltYXJ5In0.sig1"
-	tokenB := "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJjcmVkIn0.sig2"
-	tokenCross := "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJjcm9zcyJ9.sig3"
+	tokenA := makeWellFormedJWT("isolated-primary")
+	tokenB := makeWellFormedJWT("isolated-cred")
+	tokenCross := makeWellFormedJWT("isolated-cross")
 	reviewer := func(_ context.Context, tok string, _ ...ReviewOptions) (ExtendedReviewResult, error) {
 		switch tok {
 		case tokenA:
