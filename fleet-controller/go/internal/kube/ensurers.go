@@ -206,6 +206,21 @@ func (e *SharedGatewaySecretsEnsurer) EnsureSharedGatewaySecrets(ctx context.Con
 			}
 			return fmt.Errorf("control-plane secret %s/%s missing key %q", controlPlaneNS, spec.name, spec.key)
 		}
+		dst, dstFound, err := e.Client.GetResource(ctx, "v1", "Secret", gatewayNS, spec.name)
+		if err != nil {
+			return fmt.Errorf("read gateway secret %s/%s: %w", gatewayNS, spec.name, err)
+		}
+		if dstFound {
+			dstData, _ := dst["data"].(map[string]any)
+			dstMeta, _ := dst["metadata"].(map[string]any)
+			dstLabels, _ := dstMeta["labels"].(map[string]any)
+			if len(dstData) == 1 &&
+				dstData[spec.key] == encoded &&
+				dstLabels["app.kubernetes.io/managed-by"] == "glm-controller" &&
+				dstLabels["app.kubernetes.io/part-of"] == "octogee-gateway" {
+				continue
+			}
+		}
 		manifest := map[string]any{
 			"apiVersion": "v1",
 			"kind":       "Secret",

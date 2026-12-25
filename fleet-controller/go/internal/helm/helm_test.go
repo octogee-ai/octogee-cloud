@@ -281,8 +281,8 @@ func TestRecoverOnlyPendingRelease(t *testing.T) {
 
 func TestBuildUpgradeArgsPassesControlPlaneNamespaceWhenIsolated(t *testing.T) {
 	args, err := BuildUpgradeArgs(UpsertInstanceOpts{
-		Namespace:             "octogee-test-gateways",
-		ControlPlaneNamespace: "octogee-test",
+		Namespace:             "control-plane-gateways",
+		ControlPlaneNamespace: "control-plane",
 		GatewayID:             "shared-a",
 		ImageRepository:       "ghcr.io/octogee-ai/gateway",
 		ImageTag:              "12345",
@@ -294,15 +294,15 @@ func TestBuildUpgradeArgsPassesControlPlaneNamespaceWhenIsolated(t *testing.T) {
 	}
 	joined := strings.Join(args, " ")
 	for _, want := range []string{
-		"-n octogee-test-gateways",
-		"--set-string controlPlaneNamespace=octogee-test",
-		"--set-string env.mmInternalUrl=http://mattermost.octogee-test.svc.cluster.local:8065",
+		"-n control-plane-gateways",
+		"--set-string controlPlaneNamespace=control-plane",
+		"--set-string env.mmInternalUrl=http://mattermost.control-plane.svc.cluster.local:8065",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing %q in args: %s", want, joined)
 		}
 	}
-	if strings.Contains(joined, "mattermost.octogee-test-gateways.svc.cluster.local") {
+	if strings.Contains(joined, "mattermost.control-plane-gateways.svc.cluster.local") {
 		t.Fatalf("mmInternalUrl must not target the isolated gateway namespace: %s", joined)
 	}
 }

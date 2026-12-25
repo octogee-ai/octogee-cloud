@@ -116,28 +116,64 @@ func TestModelSync(t *testing.T) {
 	}
 }
 
-func TestModelSyncURLUsesGatewayNamespaceWhenSet(t *testing.T) {
+func TestModelSyncTargetsSupportMixedFleetPlacementAndFallback(t *testing.T) {
 	t.Setenv("GATEWAY_EDGE_INTERNAL_URL_TEMPLATE", "")
-	t.Setenv("K8S_NAMESPACE", "octogee-test")
-	t.Setenv("GATEWAY_NAMESPACE", "octogee-test-gateways")
-	d := PlatformStateAPIDeps{Store: &modelSyncStore{&mockPlatformStore{}}}
+	t.Setenv("K8S_NAMESPACE", "control-plane")
+	t.Setenv("GATEWAY_NAMESPACE", "control-plane-gateways")
+	mock := &mockPlatformStore{}
+	d := PlatformStateAPIDeps{Store: &modelSyncStore{mock}}
 
-	got, err := d.modelSyncURL(context.Background(), "shared-a")
+	// 1. Gateway with no recorded placement targets isolated namespace first and falls back to control-plane.
+	targets, err := d.modelSyncTargets(context.Background(), "shared-a")
 	if err != nil {
-		t.Fatalf("modelSyncURL: %v", err)
+		t.Fatalf("modelSyncTargets unrecorded: %v", err)
 	}
-	want := "http://gateway-edge-shared-a.octogee-test-gateways.svc.cluster.local:3001/api/g/shared-a/internal/model-credential-sync"
-	if got != want {
-		t.Fatalf("modelSyncURL = %q, want %q", got, want)
+	wantUnrecorded := []string{
+		"http://gateway-edge-shared-a.control-plane-gateways.svc.cluster.local:3001/api/g/shared-a/internal/model-credential-sync",
+		"http://gateway-edge-shared-a.control-plane.svc.cluster.local:3001/api/g/shared-a/internal/model-credential-sync",
+	}
+	if len(targets) != 2 || targets[0] != wantUnrecorded[0] || targets[1] != wantUnrecorded[1] {
+		t.Fatalf("modelSyncTargets unrecorded = %v, want %v", targets, wantUnrecorded)
 	}
 
+	// 2. Legacy gateway recorded in control-plane via heartbeat.internalUrl routes directly to control-plane.
+	mock.fleet = &platformstate.FleetRegistryRecord{
+		GatewayID: "legacy-b",
+		Heartbeat: map[string]any{"internalUrl": "http://octogee-gateway-legacy-b.control-plane.svc.cluster.local:18789"},
+	}
+	gotLegacy, err := d.modelSyncTargets(context.Background(), "legacy-b")
+	if err != nil {
+		t.Fatalf("modelSyncTargets legacy heartbeat: %v", err)
+	}
+	wantLegacy := "http://gateway-edge-legacy-b.control-plane.svc.cluster.local:3001/api/g/legacy-b/internal/model-credential-sync"
+	if len(gotLegacy) != 1 || gotLegacy[0] != wantLegacy {
+		t.Fatalf("modelSyncTargets legacy heartbeat = %v, want [%s]", gotLegacy, wantLegacy)
+	}
+
+	// 3. Gateway with explicit helm.namespace routes directly to that recorded namespace (takes precedence over heartbeat).
+	mock.fleet = &platformstate.FleetRegistryRecord{
+		GatewayID: "moved-c",
+		Helm:      map[string]any{"namespace": "control-plane-gateways"},
+		Heartbeat: map[string]any{"internalUrl": "http://octogee-gateway-moved-c.control-plane.svc.cluster.local:18789"},
+	}
+	gotMoved, err := d.modelSyncTargets(context.Background(), "moved-c")
+	if err != nil {
+		t.Fatalf("modelSyncTargets helm namespace: %v", err)
+	}
+	wantMoved := "http://gateway-edge-moved-c.control-plane-gateways.svc.cluster.local:3001/api/g/moved-c/internal/model-credential-sync"
+	if len(gotMoved) != 1 || gotMoved[0] != wantMoved {
+		t.Fatalf("modelSyncTargets helm namespace = %v, want [%s]", gotMoved, wantMoved)
+	}
+
+	// 4. When GATEWAY_NAMESPACE is unset, single-namespace fallback targets K8S_NAMESPACE only.
+	mock.fleet = nil
 	t.Setenv("GATEWAY_NAMESPACE", "")
-	gotFallback, err := d.modelSyncURL(context.Background(), "shared-a")
+	gotFallback, err := d.modelSyncTargets(context.Background(), "shared-a")
 	if err != nil {
-		t.Fatalf("modelSyncURL fallback: %v", err)
+		t.Fatalf("modelSyncTargets single-ns fallback: %v", err)
 	}
-	wantFallback := "http://gateway-edge-shared-a.octogee-test.svc.cluster.local:3001/api/g/shared-a/internal/model-credential-sync"
-	if gotFallback != wantFallback {
-		t.Fatalf("modelSyncURL fallback = %q, want %q", gotFallback, wantFallback)
+	wantFallback := "http://gateway-edge-shared-a.control-plane.svc.cluster.local:3001/api/g/shared-a/internal/model-credential-sync"
+	if len(gotFallback) != 1 || gotFallback[0] != wantFallback {
+		t.Fatalf("modelSyncTargets single-ns fallback = %v, want [%s]", gotFallback, wantFallback)
 	}
 }

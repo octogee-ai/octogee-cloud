@@ -2,6 +2,7 @@ package main
 
 import (
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -161,11 +162,17 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestServerSplitsControlPlaneAPIAndIsolatedGatewayNamespace(t *testing.T) {
+func TestServerSplitsControlPlaneAPIAndMixedFleetGatewayNamespaces(t *testing.T) {
 	signingKey, _ := generateTestKeyPair(t)
 	var hosts []string
+	var lastBody string
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		hosts = append(hosts, r.URL.Host+r.URL.Path)
+		if r.URL.Host == "gateway-edge-legacy-b.control-plane-gateways.svc.cluster.local:3001" {
+			return nil, &net.DNSError{Err: "no such host", Name: r.URL.Hostname(), IsNotFound: true}
+		}
+		b, _ := io.ReadAll(r.Body)
+		lastBody = string(b)
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
@@ -174,8 +181,8 @@ func TestServerSplitsControlPlaneAPIAndIsolatedGatewayNamespace(t *testing.T) {
 	})
 	handler, err := newMattermostCallbackRouterHandler(serverOptions{
 		env: map[string]string{
-			"K8S_NAMESPACE":            "octogee-test",
-			"GATEWAY_NAMESPACE":        "octogee-test-gateways",
+			"K8S_NAMESPACE":            "control-plane",
+			"GATEWAY_NAMESPACE":        "control-plane-gateways",
 			"AGENT_CONTROL_ROUTER_KEY": signingKey,
 		},
 		transport: transport,
@@ -188,32 +195,53 @@ func TestServerSplitsControlPlaneAPIAndIsolatedGatewayNamespace(t *testing.T) {
 	client := pn.client()
 
 	for _, tc := range []struct {
-		path string
-		body string
-		want string
+		name      string
+		path      string
+		body      string
+		wantHosts []string
 	}{
 		{
-			path: "/internal/openclaw/mattermost/shared-a/mattermost/interactions/default",
-			body: `{"context":{"action":"approve"}}`,
-			want: "gateway-edge-shared-a.octogee-test-gateways.svc.cluster.local:3001/api/g/shared-a/internal/openclaw/mattermost/interactions/default",
+			name:      "migrated gateway hits isolated namespace directly",
+			path:      "/internal/openclaw/mattermost/shared-a/mattermost/interactions/default",
+			body:      `{"context":{"action":"approve"}}`,
+			wantHosts: []string{"gateway-edge-shared-a.control-plane-gateways.svc.cluster.local:3001/api/g/shared-a/internal/openclaw/mattermost/interactions/default"},
 		},
 		{
-			path: "/internal/mattermost/commands/control-ui",
-			body: "team_id=t1&token=tok",
-			want: "octogee-api.octogee-test.svc.cluster.local:3001/internal/mattermost/commands/control-ui",
+			name: "legacy gateway falls back to control-plane namespace",
+			path: "/internal/openclaw/mattermost/legacy-b/mattermost/interactions/default",
+			body: `{"context":{"action":"legacy-approve"}}`,
+			wantHosts: []string{
+				"gateway-edge-legacy-b.control-plane-gateways.svc.cluster.local:3001/api/g/legacy-b/internal/openclaw/mattermost/interactions/default",
+				"gateway-edge-legacy-b.control-plane.svc.cluster.local:3001/api/g/legacy-b/internal/openclaw/mattermost/interactions/default",
+			},
+		},
+		{
+			name:      "control-ui command targets control-plane octogee-api",
+			path:      "/internal/mattermost/commands/control-ui",
+			body:      "team_id=t1&token=tok",
+			wantHosts: []string{"octogee-api.control-plane.svc.cluster.local:3001/internal/mattermost/commands/control-ui"},
 		},
 	} {
 		hosts = nil
+		lastBody = ""
 		resp, err := client.Post(srv.URL+tc.path, "application/json", strings.NewReader(tc.body))
 		if err != nil {
-			t.Fatalf("POST %s: %v", tc.path, err)
+			t.Fatalf("%s: POST %s: %v", tc.name, tc.path, err)
 		}
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("POST %s: status=%d", tc.path, resp.StatusCode)
+			t.Fatalf("%s: POST %s: status=%d", tc.name, tc.path, resp.StatusCode)
 		}
-		if len(hosts) != 1 || hosts[0] != tc.want {
-			t.Fatalf("POST %s: routed to %v, want [%s]", tc.path, hosts, tc.want)
+		if len(hosts) != len(tc.wantHosts) {
+			t.Fatalf("%s: routed to %v, want %v", tc.name, hosts, tc.wantHosts)
+		}
+		for i := range tc.wantHosts {
+			if hosts[i] != tc.wantHosts[i] {
+				t.Fatalf("%s: host[%d]=%q, want %q", tc.name, i, hosts[i], tc.wantHosts[i])
+			}
+		}
+		if lastBody != tc.body {
+			t.Fatalf("%s: body=%q, want %q", tc.name, lastBody, tc.body)
 		}
 	}
 }

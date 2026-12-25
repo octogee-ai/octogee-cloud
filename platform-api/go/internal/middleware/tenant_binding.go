@@ -300,9 +300,9 @@ func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.H
 		if namespace == "" {
 			namespace = "octogee"
 		}
-		if gatewayNamespace == "" {
-			gatewayNamespace = strings.TrimSpace(os.Getenv("GATEWAY_NAMESPACE"))
-		}
+	}
+	if gatewayNamespace == "" {
+		gatewayNamespace = strings.TrimSpace(os.Getenv("GATEWAY_NAMESPACE"))
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := strings.TrimSpace(r.Header.Get(k8sauth.K8sSATokenHeader))
@@ -948,9 +948,9 @@ func NewGatewayCredentialAuthMiddleware(opts GatewayCredentialAuthOptions, next 
 		if namespace == "" {
 			namespace = "octogee"
 		}
-		if gatewayNamespace == "" {
-			gatewayNamespace = strings.TrimSpace(os.Getenv("GATEWAY_NAMESPACE"))
-		}
+	}
+	if gatewayNamespace == "" {
+		gatewayNamespace = strings.TrimSpace(os.Getenv("GATEWAY_NAMESPACE"))
 	}
 	tokenHeader := opts.TokenHeader
 	if tokenHeader == "" {

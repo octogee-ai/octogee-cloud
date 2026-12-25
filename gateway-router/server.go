@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -30,6 +31,63 @@ func GatewayTargetOrigin(namespace string, edgePort int, resolveVMOrigin func(st
 			}
 		}
 		return fmt.Sprintf("http://%s.%s.svc.cluster.local:%d", GatewayEdgeServiceName(serviceID), namespace, edgePort)
+	}
+}
+
+func isTimeoutOrCanceled(ctx context.Context, err error) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func fallbackGatewayServiceAddr(addr, gatewayNamespace, controlPlaneNamespace string) (string, bool) {
+	if gatewayNamespace == "" || controlPlaneNamespace == "" || gatewayNamespace == controlPlaneNamespace {
+		return "", false
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", false
+	}
+	suffix := "." + gatewayNamespace + ".svc.cluster.local"
+	if !strings.HasPrefix(host, "gateway-edge-") || !strings.HasSuffix(host, suffix) {
+		return "", false
+	}
+	fallbackHost := strings.TrimSuffix(host, suffix) + "." + controlPlaneNamespace + ".svc.cluster.local"
+	return net.JoinHostPort(fallbackHost, port), true
+}
+
+func namespaceFallbackDialer(
+	base func(ctx context.Context, network, addr string) (net.Conn, error),
+	gatewayNamespace, controlPlaneNamespace string,
+) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if gatewayNamespace == "" || controlPlaneNamespace == "" || gatewayNamespace == controlPlaneNamespace {
+		return base
+	}
+	if base == nil {
+		base = (&net.Dialer{}).DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := base(ctx, network, addr)
+		if err == nil {
+			return conn, nil
+		}
+		if isTimeoutOrCanceled(ctx, err) {
+			return nil, err
+		}
+		fallbackAddr, ok := fallbackGatewayServiceAddr(addr, gatewayNamespace, controlPlaneNamespace)
+		if !ok {
+			return nil, err
+		}
+		fallbackConn, fallbackErr := base(ctx, network, fallbackAddr)
+		if fallbackErr == nil {
+			return fallbackConn, nil
+		}
+		return nil, err
 	}
 }
 
@@ -71,13 +129,14 @@ func NewServer(opts ServerOptions) *Router {
 		}
 	}
 	allowLocalOrigins := getenv("OCTOGEE_ALLOW_LOCAL_ORIGINS") == "true"
+	dialContext := namespaceFallbackDialer(opts.DialContext, gatewayNamespace, namespace)
 	return NewRouter(RouterOptions{
 		Namespace:              gatewayNamespace,
 		Log:                    opts.Log,
 		TargetOriginForGateway: GatewayTargetOrigin(gatewayNamespace, edgePort, resolveVMOrigin),
 		UpstreamConnectTimeout: opts.UpstreamConnectTimeout,
 		UpstreamIdleTimeout:    opts.UpstreamIdleTimeout,
-		DialContext:            opts.DialContext,
+		DialContext:            dialContext,
 		AllowedOrigins:         allowedOrigins,
 		AllowLocalOrigins:      allowLocalOrigins,
 	})

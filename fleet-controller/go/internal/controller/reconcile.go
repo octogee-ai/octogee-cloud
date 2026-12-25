@@ -86,6 +86,7 @@ type deploymentReconciler struct {
 	surge                                       *surge.SurgeRuntimeClient
 	vm                                          compute.VmClient
 	runner                                      helm.Runner
+	sharedSecrets                               *kube.SharedGatewaySecretsEnsurer
 	namespace, gatewayNamespace, chart, chartFP string
 	env                                         map[string]string
 	beforeWrite                                 func(context.Context, platformstate.GatewayRoot) error
@@ -387,7 +388,7 @@ func (d *deploymentReconciler) recordDeployment(ctx context.Context, root platfo
 			available = 1
 			lifecycle = "serving"
 		}
-		spec := map[string]any{"releaseName": helm.ReleaseNameForGateway(id), "deploymentName": "octogee-gateway-" + id, "gatewayServiceName": "octogee-gateway-" + id, "gatewayEdgeServiceName": "gateway-edge-" + id, "serviceAccountName": opts.ServiceAccountName, "imageRepository": opts.ImageRepository, "imageTag": opts.ImageTag, "replicas": *opts.Replicas, "availableReplicas": available, "lastAppliedAt": now}
+		spec := map[string]any{"namespace": opts.Namespace, "releaseName": helm.ReleaseNameForGateway(id), "deploymentName": "octogee-gateway-" + id, "gatewayServiceName": "octogee-gateway-" + id, "gatewayEdgeServiceName": "gateway-edge-" + id, "serviceAccountName": opts.ServiceAccountName, "imageRepository": opts.ImageRepository, "imageTag": opts.ImageTag, "replicas": *opts.Replicas, "availableReplicas": available, "lastAppliedAt": now}
 		base := initialRegistry(id, now)
 		base["release"], base["lifecycle"], base["helm"], base["runtime"] = root.DesiredRelease, lifecycle, spec, "cluster"
 		patch := map[string]any{"release": root.DesiredRelease, "helm": spec}
@@ -419,6 +420,13 @@ func (d *deploymentReconciler) modelKeyEnsurer() (*kube.ModelKeySecretEnsurer, e
 	}, nil
 }
 
+func (d *deploymentReconciler) syncSharedGatewaySecrets(ctx context.Context) error {
+	if d.sharedSecrets == nil || d.namespace == "" || d.gatewayNS() == "" || d.namespace == d.gatewayNS() {
+		return nil
+	}
+	return d.sharedSecrets.EnsureSharedGatewaySecrets(ctx, d.namespace, d.gatewayNS())
+}
+
 func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases, metrics *adminapi.MetricsRegistry, logger *servicelogger.Logger) error {
 	if d.cache == nil {
 		return errors.New("gateway convergence needs Kubernetes observation")
@@ -426,6 +434,10 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 	if err := d.cache.SyncOnce(ctx); err != nil {
 		clear(pending)
 		return err
+	}
+	var errs []error
+	if err := d.syncSharedGatewaySecrets(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("shared gateway secrets: %w", err))
 	}
 	roots, err := d.store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
 	if err != nil {
@@ -460,7 +472,6 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 		return err
 	}
 	metrics.RecordGatewayFailures(failedIDs)
-	var errs []error
 	if err := d.syncEdgeIngress(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("fleet ingress: %w", err))
 	}

@@ -324,7 +324,7 @@ describe("upstream runtime security primitives", () => {
       ]);
     });
 
-    it("fails render when gatewayFleet.isolatedNamespace is enabled without aligning glm-controller GATEWAY_NAMESPACE", () => {
+    it("fails render when gatewayFleet.isolatedNamespace is enabled without aligning every control-plane workload GATEWAY_NAMESPACE", () => {
       const unalignedSets = Object.fromEntries(
         Object.entries(BASE_ISO_SETS).filter(([key]) => key !== "global.gatewayNamespace"),
       );
@@ -333,7 +333,77 @@ describe("upstream runtime security primitives", () => {
           namespace: "octogee-local",
           sets: unalignedSets,
         }),
-      ).toThrow(/GATEWAY_NAMESPACE/);
+      ).toThrow(/glm-controller receives GATEWAY_NAMESPACE/);
+
+      // Aligning only glm-controller must still fail closed because gateway-router and octogee-api would omit GATEWAY_NAMESPACE.
+      expect(() =>
+        chart.helmTemplate({
+          namespace: "octogee-local",
+          sets: {
+            ...unalignedSets,
+            "glm-controller.gatewayNamespace": "octogee-local-gateways",
+          },
+        }),
+      ).toThrow(/gateway-router receives GATEWAY_NAMESPACE/);
+
+      // Aligning glm-controller + gateway-router without octogee-api must also fail closed.
+      expect(() =>
+        chart.helmTemplate({
+          namespace: "octogee-local",
+          sets: {
+            ...unalignedSets,
+            "glm-controller.gatewayNamespace": "octogee-local-gateways",
+            "gateway-edge.router.gatewayNamespace": "octogee-local-gateways",
+          },
+        }),
+      ).toThrow(/octogee-api receives GATEWAY_NAMESPACE/);
+
+      // Aligning all subchart overrides explicitly succeeds.
+      const explicitDocs = parseAll(
+        chart.helmTemplate({
+          namespace: "octogee-local",
+          sets: {
+            ...unalignedSets,
+            "glm-controller.gatewayNamespace": "octogee-local-gateways",
+            "gateway-edge.router.gatewayNamespace": "octogee-local-gateways",
+            "octogee-api.gatewayNamespace": "octogee-local-gateways",
+          },
+        }),
+      );
+      for (const name of ["glm-controller", "octogee-api", "gateway-router", "mattermost-callback-router"]) {
+        const dep = findParsed(explicitDocs, "Deployment", name);
+        const env = Object.fromEntries(
+          dep!.spec.template.spec.containers[0].env.map((e: { name: string; value?: string }) => [e.name, e.value]),
+        );
+        expect(env.GATEWAY_NAMESPACE, `${name} should receive GATEWAY_NAMESPACE`).toBe("octogee-local-gateways");
+      }
+    });
+
+    it("renders gateway-namespace-agent-store-postgres-egress when enforceDefaultDeny=false and privateServicesCidr is set", () => {
+      const docs = parseAll(
+        chart.helmTemplate({
+          namespace: "octogee-local",
+          sets: {
+            "global.gatewayFleet.isolatedNamespace.enabled": "true",
+            "projectRunner.apiServerEgressCidrs[0]": "172.16.0.1/32",
+            "networkPolicy.serviceCidr": "10.96.0.0/12",
+            "networkPolicy.enforceDefaultDeny": "false",
+            "networkPolicy.privateServicesCidr": "10.10.0.0/16",
+          },
+        }),
+      );
+      const gwNs = "octogee-local-gateways";
+      expect(findParsed(docs, "NetworkPolicy", "gateway-namespace-default-deny", gwNs)).toBeDefined();
+      const agentStoreEgress = findParsed(
+        docs,
+        "NetworkPolicy",
+        "gateway-namespace-agent-store-postgres-egress",
+        gwNs,
+      );
+      expect(agentStoreEgress).toBeDefined();
+      expect(agentStoreEgress!.spec.egress).toEqual([
+        { to: [{ ipBlock: { cidr: "10.10.0.0/16" } }], ports: [{ protocol: "TCP", port: 5432 }] },
+      ]);
     });
 
     it("fails with required-value error when projectRunner is omitted or apiServerEgressCidrs is empty under isolatedNamespace", () => {

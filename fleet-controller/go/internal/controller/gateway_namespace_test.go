@@ -1760,3 +1760,81 @@ func TestObserveReconcilePodsAndReplicasFallBackToLegacyControlPlaneNamespace(t 
 		t.Fatal("expected observeReconcilePods to fail closed on non-empty continue token")
 	}
 }
+
+func TestReconcilerSyncsRotatedSharedSecretsIndependentlyOfUpserts(t *testing.T) {
+	enc := func(v string) string { return base64.StdEncoding.EncodeToString([]byte(v)) }
+	sourceSecrets := map[string]map[string]string{
+		"octogee-fleet-controller": {"private-key": enc("priv"), "public-key": enc("fleet-pub-v1")},
+		"agent-control-router":     {"secret": enc("priv"), "public-key": enc("router-pub-v1")},
+		"byot-sync-internal":       {"secret": enc("priv"), "public-key": enc("byot-pub-v1")},
+	}
+	projected := map[string]map[string]any{}
+	patches := 0
+	tr := &nsRoutingTransport{
+		handler: func(req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+			switch req.Method {
+			case http.MethodGet:
+				for name, data := range sourceSecrets {
+					if req.Path == "/api/v1/namespaces/ctrl-ns/secrets/"+name {
+						b, _ := json.Marshal(map[string]any{
+							"apiVersion": "v1", "kind": "Secret",
+							"metadata": map[string]any{"name": name, "namespace": "ctrl-ns"},
+							"data":     data,
+						})
+						return &kube.HTTPResponse{Status: http.StatusOK, Body: b}, nil
+					}
+				}
+				if doc, ok := projected[req.Path]; ok {
+					b, _ := json.Marshal(doc)
+					return &kube.HTTPResponse{Status: http.StatusOK, Body: b}, nil
+				}
+				return &kube.HTTPResponse{Status: http.StatusNotFound, Body: []byte(`{"message":"not found"}`)}, nil
+			case http.MethodPatch:
+				var doc map[string]any
+				_ = json.Unmarshal(req.Body, &doc)
+				projected[req.Path] = doc
+				patches++
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(`{}`)}, nil
+			default:
+				return &kube.HTTPResponse{Status: http.StatusMethodNotAllowed}, nil
+			}
+		},
+	}
+	k8s := kube.NewClient("ctrl-ns", tr)
+	d := &deploymentReconciler{
+		namespace:        "ctrl-ns",
+		gatewayNamespace: "ctrl-ns-gateways",
+		sharedSecrets:    &kube.SharedGatewaySecretsEnsurer{Client: k8s},
+	}
+
+	// First reconcile tick projects all required public-key secrets without any gateway upsert.
+	if err := d.syncSharedGatewaySecrets(t.Context()); err != nil {
+		t.Fatalf("initial syncSharedGatewaySecrets: %v", err)
+	}
+	if patches != 3 {
+		t.Fatalf("expected 3 initial secret projections, got %d", patches)
+	}
+
+	// Steady tick with unchanged source secrets performs zero writes.
+	patches = 0
+	if err := d.syncSharedGatewaySecrets(t.Context()); err != nil {
+		t.Fatalf("steady syncSharedGatewaySecrets: %v", err)
+	}
+	if patches != 0 {
+		t.Fatalf("expected 0 writes on steady tick, got %d", patches)
+	}
+
+	// Rotating a control-plane public key propagates on the next tick without any gateway upsert.
+	sourceSecrets["byot-sync-internal"]["public-key"] = enc("byot-pub-v2")
+	if err := d.syncSharedGatewaySecrets(t.Context()); err != nil {
+		t.Fatalf("rotated syncSharedGatewaySecrets: %v", err)
+	}
+	if patches != 1 {
+		t.Fatalf("expected 1 write for rotated secret, got %d", patches)
+	}
+	rotDoc := projected["/api/v1/namespaces/ctrl-ns-gateways/secrets/byot-sync-internal"]
+	rotData, _ := rotDoc["data"].(map[string]any)
+	if rotData["public-key"] != enc("byot-pub-v2") {
+		t.Fatalf("expected rotated public key, got %v", rotData)
+	}
+}

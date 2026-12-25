@@ -815,3 +815,55 @@ func TestTenantBindingAndCredentialAuthAcrossIsolatedGatewayNamespace(t *testing
 		t.Fatalf("cross-namespace token pair: got %d, want 403", recMix.Code)
 	}
 }
+
+func TestMiddlewaresReadGatewayNamespaceEnvWithExplicitNamespace(t *testing.T) {
+	t.Setenv("GATEWAY_NAMESPACE", "control-plane-gateways")
+	owner := "u1"
+	store := &mockTenantStore{
+		roots: map[string]*platformstate.GatewayRoot{
+			"gw1": {GatewayID: "gw1", DesiredStatus: "running", OwnerUID: &owner},
+		},
+	}
+	tokenPrimary := makeWellFormedJWT("env-primary")
+	tokenCred := makeWellFormedJWT("env-cred")
+	reviewer := func(_ context.Context, tok string, _ ...ReviewOptions) (ExtendedReviewResult, error) {
+		switch tok {
+		case tokenPrimary:
+			return ExtendedReviewResult{Authenticated: true, Namespace: "control-plane-gateways", SAName: "octogee-gw-gw1", PodName: "octogee-gateway-gw1-0", PodUID: "pod-1", Audiences: []string{k8sauth.TenantBindingAudience}}, nil
+		case tokenCred:
+			return ExtendedReviewResult{Authenticated: true, Namespace: "control-plane-gateways", SAName: "octogee-gw-gw1", PodName: "octogee-gateway-gw1-0", PodUID: "pod-1", Audiences: []string{k8sauth.GatewayCredentialTokenAudience}}, nil
+		default:
+			return ExtendedReviewResult{Authenticated: false}, nil
+		}
+	}
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bound, ok := BoundTenantFromContext(r.Context())
+		if !ok || bound.Kind != "gateway" || bound.GatewayID != "gw1" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	// Both middlewares receive an explicit opts.Namespace and omit opts.GatewayNamespace;
+	// both must still pick up GATEWAY_NAMESPACE from the environment.
+	cred := NewGatewayCredentialAuthMiddleware(GatewayCredentialAuthOptions{
+		Reviewer:  reviewer,
+		Store:     store,
+		Namespace: "control-plane",
+	}, next)
+	chain := NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{
+		Reviewer:  reviewer,
+		Store:     store,
+		Namespace: "control-plane",
+		Metrics:   server.NewMetrics(),
+	}, cred)
+
+	req := httptest.NewRequest(http.MethodPost, "/internal/fleet/assigned-users", nil)
+	req.Header.Set(k8sauth.K8sSATokenHeader, tokenPrimary)
+	req.Header.Set(k8sauth.GatewayCredentialTokenHeader, tokenCred)
+	rec := httptest.NewRecorder()
+	chain.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected GATEWAY_NAMESPACE env to apply with explicit opts.Namespace, got %d", rec.Code)
+	}
+}

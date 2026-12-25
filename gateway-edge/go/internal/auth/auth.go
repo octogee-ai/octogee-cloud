@@ -111,12 +111,13 @@ func TrustedBrokerBaseURL(raw string, getenv func(string) string) (string, error
 		return "", errors.New("broker URL must be an absolute http(s) URL")
 	}
 	host := strings.ToLower(u.Hostname())
-	controlNS := strings.TrimSpace(getenv("CONTROL_PLANE_NAMESPACE"))
-	podNS := strings.TrimSpace(getenv("K8S_NAMESPACE"))
-	matchesNS := func(ns string) bool {
-		return ns != "" && validNamespaceLabelRe.MatchString(ns) && host == "octogee-api."+ns+".svc.cluster.local"
+	expectedNS := strings.TrimSpace(getenv("CONTROL_PLANE_NAMESPACE"))
+	if expectedNS == "" {
+		expectedNS = strings.TrimSpace(getenv("K8S_NAMESPACE"))
 	}
-	namespaced := matchesNS(controlNS) || matchesNS(podNS)
+	namespaced := expectedNS != "" &&
+		validNamespaceLabelRe.MatchString(expectedNS) &&
+		host == "octogee-api."+expectedNS+".svc.cluster.local"
 	if host != "octogee-api" && !namespaced && host != "localhost" && host != "127.0.0.1" {
 		return "", errors.New("broker URL must target octogee-api or localhost")
 	}
