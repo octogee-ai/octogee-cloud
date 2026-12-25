@@ -190,7 +190,7 @@ func guestImageState(rt *platformstate.FleetRegistryRecord, payload map[string]a
 		if i := strings.LastIndex(ref, ":"); i > strings.LastIndex(ref, "/") {
 			ref = ref[:i]
 		}
-		if c.Running == nil || *c.Running != running || repo == "" || !digestPattern.MatchString(digest) || repo != ref || got != digest || len(c.Digests) > 16 || !slices.Contains(c.Digests, repo+"@"+digest) {
+		if c.Running == nil || *c.Running != running || repo == "" || !digestPattern.MatchString(digest) || repo != ref || got != digest || len(c.Digests) > 16 || !slices.ContainsFunc(c.Digests, func(d string) bool { return strings.HasSuffix(d, "@"+digest) }) {
 			return false
 		}
 	}

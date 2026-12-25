@@ -260,6 +260,11 @@ func TestFreshAgentAnchors(t *testing.T) {
 				f.fleet["gw2"].VMImages["observedAt"] = 1
 				call("read", 403)
 				f.fleet["gw2"].VMImages["observedAt"] = 900000
+				image := asObject(f.fleet["gw2"].VMImages["containers"].([]any)[0])
+				image["digests"] = []any{"test/previous@sha256:" + strings.Repeat("b", 64)}
+				call("read", 403)
+				image["digests"] = []any{"test/previous@sha256:" + strings.Repeat("a", 64)}
+				call("read", 200)
 			} else {
 				f.assignments["gw1"][0].State = "serving"
 				call("read", 403)
