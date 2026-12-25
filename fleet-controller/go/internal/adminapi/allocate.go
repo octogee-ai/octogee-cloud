@@ -125,7 +125,7 @@ func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store
 		if err != nil {
 			return nil, err
 		}
-		if existing == nil || outcome == "resumed" && (existing.LiveRelease == nil || *existing.LiveRelease != existing.DesiredRelease || ptrStringValue(existing.SizingProfile) != key) {
+		if existing == nil || outcome == "resumed" && (existing.LiveRelease == nil || (*existing.LiveRelease != existing.DesiredRelease && !archivedReleaseUpgrade(existing, u, q.lease, q.generation)) || ptrStringValue(existing.SizingProfile) != key) {
 			return conflict("allocation release changed")
 		}
 		release, err := tx.Gateways.GetRelease(ctx, id, existing.DesiredRelease)
@@ -179,7 +179,7 @@ func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store
 		if !ok || gen != int64(q.generation) || proof["leaseId"] != q.lease || proof["sizingKey"] != key || migration["phase"] != "complete" {
 			return conflict("user home is not prepared for this lease")
 		}
-		parked, supersededPrewarms, err := q.priorComputer(ctx, tx, u, root, now)
+		parked, supersededPrewarms, upgradePayload, err := q.priorComputer(ctx, tx, u, root, now)
 		if err != nil {
 			return nil, err
 		}
@@ -210,6 +210,23 @@ func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store
 				allocation := map[string]any{"leaseId": q.lease, "generation": q.generation, "claimedByUid": q.uid}
 				if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"allocation": allocation, "desiredStatus": "running", "updatedAt": now, "updatedBy": "glm-controller-disposable-gateway"}, &platformstate.GatewayRootFence{Revision: parked.Revision, HasAllocGeneration: true, AllocationGeneration: &parked.Allocation.Generation}); err != nil {
 					return nil, err
+				}
+				if upgradePayload != nil {
+					note := "upgrade archived builder release on wake"
+					if _, err := tx.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
+						GatewayID:             id,
+						ExpectedLatestRelease: parked.LatestRelease,
+						CreatedAt:             now,
+						CreatedBy:             "glm-controller-disposable-gateway",
+						SourceRelease:         parked.LiveRelease,
+						Note:                  &note,
+						Payload:               upgradePayload,
+						PayloadHash:           helm.CanonicalFingerprint(upgradePayload),
+						Activate:              true,
+						UpdatedBy:             "glm-controller-disposable-gateway",
+					}); err != nil {
+						return nil, err
+					}
 				}
 				next["status"], next["targetGatewayId"], next["provisionedAt"] = "provisioning", id, now
 				if err := tx.Users.SetActivationLease(ctx, q.uid, next, fence); err != nil {
@@ -325,10 +342,28 @@ func UntouchedBackgroundPrewarm(op platformstate.OperationRecord, gatewayID stri
 		op.RolledBack == nil && len(op.Steps) == 0 && len(op.Output) == 0 && len(op.Progress) == 0
 }
 
-func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, source *platformstate.GatewayRoot, now int64) (*platformstate.GatewayRoot, []platformstate.OperationRecord, error) {
+func archivedReleaseUpgrade(root *platformstate.GatewayRoot, u *platformstate.PlatformUserRecord, lease string, generation int) bool {
+	if root == nil || u == nil || root.LiveRelease == nil || *root.LiveRelease >= root.DesiredRelease || root.DesiredRelease != root.LatestRelease {
+		return false
+	}
+	a := u.Home.HomeArchive
+	if a == nil || a["gatewayId"] != root.GatewayID {
+		return false
+	}
+	switch a["phase"] {
+	case "archived":
+		return true
+	case "restoring", "restored":
+		return a["targetGatewayId"] == root.GatewayID && a["leaseId"] == lease && rollbackNumber(a["generation"]) == int64(generation)
+	default:
+		return false
+	}
+}
+
+func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, source *platformstate.GatewayRoot, now int64) (*platformstate.GatewayRoot, []platformstate.OperationRecord, map[string]any, error) {
 	roots, err := tx.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{GatewayClass: "isolated", OwnerUID: q.uid})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var parked *platformstate.GatewayRoot
 	for i := range roots {
@@ -337,32 +372,33 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 			continue
 		}
 		if parked != nil {
-			return nil, nil, leaseConflict("more than one parked computer matches this request")
+			return nil, nil, nil, leaseConflict("more than one parked computer matches this request")
 		}
 		parked = r
 	}
 	if parked == nil {
 		if q.parkedID != "" {
-			return nil, nil, leaseConflict("parked gateway no longer available")
+			return nil, nil, nil, leaseConflict("parked gateway no longer available")
 		}
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	id, a := parked.GatewayID, parked.Allocation
 	archived := (u.Home.HomeArchive["phase"] == "archived" || u.Home.HomeArchive["phase"] == "restoring") && u.Home.HomeArchive["gatewayId"] == id
-	if !ParkedCandidate(parked, u, q.uid) && !(archived && parked.RetirementClaim == nil && parked.RuntimeRestartFence == nil && a.Kind == "disposable-builder" && a.ClaimedByUID == q.uid) || !u.Admitted || ptrStringValue(parked.BuilderSlug) != ptrStringValue(u.Slug) || ptrStringValue(parked.SizingTier) != q.tier || a.EphemeralHomeGiB != nil || a.Generation < 1 || a.Generation >= q.generation || q.parkedID != "" && (id != q.parkedID || q.parkedGen != a.Generation) || parked.LiveRelease == nil || *parked.LiveRelease != parked.DesiredRelease {
-		return nil, nil, leaseConflict("parked allocation changed")
+	releaseOK := parked.LiveRelease != nil && (*parked.LiveRelease == parked.DesiredRelease || archived && *parked.LiveRelease < parked.DesiredRelease && parked.DesiredRelease == parked.LatestRelease)
+	if !ParkedCandidate(parked, u, q.uid) && !(archived && parked.RetirementClaim == nil && parked.RuntimeRestartFence == nil && a.Kind == "disposable-builder" && a.ClaimedByUID == q.uid) || !u.Admitted || ptrStringValue(parked.BuilderSlug) != ptrStringValue(u.Slug) || ptrStringValue(parked.SizingTier) != q.tier || a.EphemeralHomeGiB != nil || a.Generation < 1 || a.Generation >= q.generation || q.parkedID != "" && (id != q.parkedID || q.parkedGen != a.Generation) || !releaseOK {
+		return nil, nil, nil, leaseConflict("parked allocation changed")
 	}
 	f := u.Fences
 	if u.Home.HomeDisk == nil || len(u.Home.HomeErasure) > 0 || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.RestoreFence != nil {
-		return nil, nil, leaseConflict("parked home is fenced")
+		return nil, nil, nil, leaseConflict("parked home is fenced")
 	}
 	occupants, err := tx.Gateways.ListAssignments(ctx, id, 0)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	ops, err := tx.Journal.ListOperationsForUID(ctx, q.uid, "", []string{"pending", "running"})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var supersededPrewarms []platformstate.OperationRecord
 	for _, op := range ops {
@@ -370,43 +406,77 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 			supersededPrewarms = append(supersededPrewarms, op)
 			continue
 		}
-		return nil, nil, leaseConflict("another operation holds this computer")
+		return nil, nil, nil, leaseConflict("another operation holds this computer")
 	}
 	if len(occupants) != 0 {
-		return nil, nil, leaseConflict("another operation holds this computer")
+		return nil, nil, nil, leaseConflict("another operation holds this computer")
 	}
 	rt, err := tx.FleetRegistry.Get(ctx, id)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	live, err := tx.Gateways.GetRelease(ctx, id, *parked.LiveRelease)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	shared, err := tx.Gateways.GetRelease(ctx, q.source, *source.LiveRelease)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if archived && live != nil && rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" && rt.VM == nil && rt.VMInstance == nil && rt.VMSpec["desktop"] == u.Home.HomeArchive["desktop"] {
+		if shared == nil {
+			return nil, nil, nil, leaseConflict("shared source is not settled")
+		}
 		op, err := tx.Journal.GetOperation(ctx, asString(u.Home.HomeArchive["operationId"]))
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if op == nil || op.Kind != "gateway-vm" || op.Status != "succeeded" || op.Input["action"] != "archive" || op.Input["uid"] != q.uid || op.Output["zeroProvisionedDisks"] != true {
-			return nil, nil, leaseConflict("archive disposal unconfirmed")
+			return nil, nil, nil, leaseConflict("archive disposal unconfirmed")
 		}
-		return parked, supersededPrewarms, nil
+		if rt.Release != *parked.LiveRelease {
+			return nil, nil, nil, leaseConflict("parked allocation changed")
+		}
+		required := shared.Payload
+		if q.artifact != nil {
+			required = q.artifact
+		} else if shared.PayloadHash != helm.CanonicalFingerprint(shared.Payload) {
+			return nil, nil, nil, leaseConflict("shared source is not settled")
+		}
+		if !SameGuestImages(required, required) {
+			return nil, nil, nil, leaseConflict("isolated release identity unavailable")
+		}
+		desired := live
+		if parked.DesiredRelease != *parked.LiveRelease {
+			desired, err = tx.Gateways.GetRelease(ctx, id, parked.DesiredRelease)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if desired == nil || desired.PayloadHash != helm.CanonicalFingerprint(desired.Payload) {
+				return nil, nil, nil, leaseConflict("parked allocation changed")
+			}
+		} else if live.PayloadHash != helm.CanonicalFingerprint(live.Payload) {
+			return nil, nil, nil, leaseConflict("parked allocation changed")
+		}
+		var upgrade map[string]any
+		if !SameGuestImages(desired.Payload, required) {
+			upgrade = required
+		}
+		if (upgrade != nil || parked.DesiredRelease != *parked.LiveRelease) && rt.Lifecycle != "serving" {
+			return nil, nil, nil, leaseConflict("parked allocation changed")
+		}
+		return parked, supersededPrewarms, upgrade, nil
 	}
 	if live == nil || shared == nil || !CurrentBuilderHome(parked, rt, u) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != q.uid || rt.VMInstance["builderSlug"] != ptrStringValue(u.Slug) {
-		return nil, nil, leaseConflict("parked guest has not verified its installed release")
+		return nil, nil, nil, leaseConflict("parked guest has not verified its installed release")
 	}
 	if vmhealth.BootRecoveryBlocked(rt) || !GuestInstalled(*parked, rt, live.Payload, now) {
 		ok, err := FrozenReturn(ctx, tx, parked, rt, u, now)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if !ok {
-			return nil, nil, leaseConflict("parked guest has not verified its installed release")
+			return nil, nil, nil, leaseConflict("parked guest has not verified its installed release")
 		}
 	}
 	required := shared.Payload
@@ -414,7 +484,7 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 		required = q.artifact
 	}
 	if !SameGuestImages(live.Payload, required) {
-		return nil, nil, leaseConflict("the retained computer is waiting for its in-guest release")
+		return nil, nil, nil, leaseConflict("the retained computer is waiting for its in-guest release")
 	}
-	return parked, supersededPrewarms, nil
+	return parked, supersededPrewarms, nil, nil
 }

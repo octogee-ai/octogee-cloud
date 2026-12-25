@@ -72,7 +72,8 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 		return owner, nil
 	}
 	reusing := rt != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease
-	if rt == nil || rt.GatewayID != id || value(rt.Runtime) != "gce-vm" || !reusing && (rt.Lifecycle != "provisioning" || rt.Release != 0 || root.LiveRelease != nil || root.DesiredRelease != 1) || rt.VM != nil || rt.VMInstance != nil || rt.VMHome != nil || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) || rt.VMSpec == nil || uid == "" || root.GatewayClass != "isolated" || root.DesiredStatus != "running" || root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
+	upgradingArchived := rt != nil && root.LiveRelease != nil && *root.LiveRelease < root.DesiredRelease && root.DesiredRelease == root.LatestRelease && rt.Release == *root.LiveRelease && rt.Lifecycle == "serving"
+	if rt == nil || rt.GatewayID != id || value(rt.Runtime) != "gce-vm" || !reusing && !upgradingArchived && (rt.Lifecycle != "provisioning" || rt.Release != 0 || root.LiveRelease != nil || root.DesiredRelease != 1) || rt.VM != nil || rt.VMInstance != nil || rt.VMHome != nil || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) || rt.VMSpec == nil || uid == "" || root.GatewayClass != "isolated" || root.DesiredStatus != "running" || root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
 		return nil, refuse
 	}
 	a := root.Allocation
@@ -86,7 +87,7 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 	if checkVMStorage(root, user) != nil || user.Gateway == nil || user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" {
 		return nil, refuse
 	}
-	if reusing {
+	if reusing || upgradingArchived {
 		if err := verifiedDisposal(ctx, tx, root, user); err != nil {
 			return nil, err
 		}
@@ -105,6 +106,9 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 		return user, nil
 	}
 	h, f := user.Home, user.Fences
+	if upgradingArchived && (h.HomeArchive == nil || !storedRestoreTarget(root, rt, user)) {
+		return nil, refuse
+	}
 	retained := h.HomeDisk != nil
 	if retained && (h.HomeMigration == nil || h.HomeDisk["id"] == nil || h.HomeDisk["source"] == nil) {
 		return nil, refuse
@@ -116,7 +120,7 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 		}
 	}
 	if h.Computer != nil {
-		if reusing || !user.Admitted || !retained || a.Kind != "disposable-builder" || h.HomeArchive != nil && h.HomeArchive["phase"] != "restored" {
+		if reusing || upgradingArchived || !user.Admitted || !retained || a.Kind != "disposable-builder" || h.HomeArchive != nil && h.HomeArchive["phase"] != "restored" {
 			return nil, refuse
 		}
 		if err := detachedDemand(ctx, tx, root, user); err != nil {
@@ -130,7 +134,7 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 	if err != nil {
 		return nil, err
 	}
-	if !reusing && (prior != nil || revision != "") {
+	if !reusing && !upgradingArchived && (prior != nil || revision != "") {
 		return nil, refuse
 	}
 	return user, firstSource(ctx, tx, root, user)
@@ -633,6 +637,15 @@ func firstBootRecoveryBlocked(rt *platformstate.FleetRegistryRecord) bool {
 	return vmhealth.BootRecoveryBlocked(rt)
 }
 
+func archivedFirstBootUpgrade(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, u *platformstate.PlatformUserRecord, vmID string) bool {
+	if rt == nil || u == nil || root.Allocation == nil || root.LiveRelease == nil || *root.LiveRelease >= root.DesiredRelease || root.DesiredRelease != root.LatestRelease || rt.Release != *root.LiveRelease || rt.Lifecycle != "serving" || rt.VMHome["durableRebuildCandidate"] != nil || vmID == "" {
+		return false
+	}
+	a, l := u.Home.HomeArchive, u.ActivationLease
+	return a != nil && a["phase"] == "restored" && a["gatewayId"] == root.GatewayID && a["targetGatewayId"] == root.GatewayID && a["restoredInstanceId"] == vmID && a["leaseId"] == root.Allocation.LeaseID && number(a["generation"]) == int64(root.Allocation.Generation) &&
+		l["status"] == "provisioning" && l["targetGatewayId"] == root.GatewayID && l["leaseId"] == root.Allocation.LeaseID && number(l["generation"]) == int64(root.Allocation.Generation)
+}
+
 func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformstate.GatewayRoot, vm *compute.VmDescription) error {
 	id := root.GatewayID
 	bridge, err := d.bridgeIP(ctx)
@@ -656,7 +669,9 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 		if err != nil {
 			return err
 		}
-		if current == nil || current.Revision != root.Revision || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.LiveRelease != nil || root.DesiredRelease != 1 || rt == nil || rt.Release != 0 && rt.VMHome["durableRebuildCandidate"] == nil || rt.Lifecycle != "provisioning" || rt.VM["instanceId"] != vm.ID || rt.VM["internalIp"] != vm.InternalIP || rt.VMInstance["ownerUid"] != value(root.OwnerUID) || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) || rt.VMStopOnPark != nil || firstBootRecoveryBlocked(rt) {
+		initialBoot := root.LiveRelease == nil && root.DesiredRelease == 1 && rt != nil && (rt.Release == 0 || rt.VMHome["durableRebuildCandidate"] != nil) && rt.Lifecycle == "provisioning"
+		archivedUpgrade := root.LiveRelease != nil && *root.LiveRelease < root.DesiredRelease && root.DesiredRelease == root.LatestRelease && rt != nil && rt.Release == *root.LiveRelease && rt.Lifecycle == "serving" && rt.VMHome["durableRebuildCandidate"] == nil
+		if current == nil || current.Revision != root.Revision || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || (!initialBoot && !archivedUpgrade) || rt == nil || rt.VM["instanceId"] != vm.ID || rt.VM["internalIp"] != vm.InternalIP || rt.VMInstance["ownerUid"] != value(root.OwnerUID) || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) || rt.VMStopOnPark != nil || firstBootRecoveryBlocked(rt) {
 			return errors.New("first boot superseded")
 		}
 		u, err := tx.Users.Get(ctx, value(root.OwnerUID))
@@ -665,6 +680,11 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 		}
 		if err := checkVMStorage(root, u); err != nil {
 			return err
+		}
+		if archivedUpgrade {
+			if !archivedFirstBootUpgrade(root, rt, u, vm.ID) || verifiedDisposal(ctx, tx, root, u) != nil {
+				return errors.New("first boot superseded")
+			}
 		}
 		candidate := nestedMap(rt.VMHome, "durableRebuildCandidate")
 		if candidate != nil {
