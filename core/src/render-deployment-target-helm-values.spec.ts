@@ -22,15 +22,16 @@ describe("deployment target Helm values", () => {
     expect(rendered).not.toContain("platformComputeClass");
     expect(rendered).toContain(`projectRunner:
   apiServerEgressCidrs: ["10.128.0.87/32","34.118.224.1/32"]`);
-    expect(rendered).toContain(`networkPolicy:
-  enforceDefaultDeny: false`);
+    expect(rendered).not.toContain("networkPolicy:");
+    expect(rendered).not.toContain("enforceDefaultDeny");
+    expect(rendered).not.toContain("projectRunnerImage:");
     expect(rendered).toContain('connectionName: "octogee-test:us-central1:octogee-pg"');
     expect(rendered).toContain(
       'repository: "us-central1-docker.pkg.dev/octogee/octogee/octogee-api"',
     );
-    expect(rendered).toContain(
-      'repository: "us-central1-docker.pkg.dev/octogee/octogee/octogee-project-runner"',
-    );
+    expect(rendered).toContain(`llmBroker:
+  image:
+    repository: "us-central1-docker.pkg.dev/octogee/octogee/llm-broker"`);
     expect(rendered).toContain(
       'OCTOGEE_KMS_KEY_NAME: "projects/octogee-test/locations/us-central1/keyRings/octogee-creds/cryptoKeys/integrations-at-rest"',
     );
@@ -84,14 +85,30 @@ describe("deployment target Helm values", () => {
     ["prod-central", "10.128.0.2/32"],
     ["test-central", "10.128.0.87/32"],
   ])(
-    "renders the exact central project runner API-server destinations for %s",
+    "renders the exact central project runner API-server destinations without overriding networkPolicy for %s",
     (targetId, apiServer) => {
       const rendered = renderDeploymentTargetHelmValues(requireHostedDeploymentSettings(deploymentTargetSettings(targetId)));
       expect(rendered).toContain(`projectRunner:
   apiServerEgressCidrs: ["${apiServer}","34.118.224.1/32"]`);
-      expect(rendered).toContain("enforceDefaultDeny: false");
+      expect(rendered).not.toContain("networkPolicy:");
+      expect(rendered).not.toContain("enforceDefaultDeny");
     },
   );
+
+  it("renders networkPolicy when networkBoundary is configured on the deployment target", () => {
+    const base = requireHostedDeploymentSettings(deploymentTargetSettings("test-central"));
+    const rendered = renderDeploymentTargetHelmValues({
+      ...base,
+      networkBoundary: {
+        controlPlaneCidr: "172.20.16.16/28",
+        privateServicesCidr: "172.24.0.0/16",
+      },
+    });
+    expect(rendered).toContain(`networkPolicy:
+  enforceDefaultDeny: true
+  controlPlaneCidr: "172.20.16.16/28"
+  privateServicesCidr: "172.24.0.0/16"`);
+  });
 
   it.each(["prod-central", "test-central"])(
     "emits no platform compute class for %s",
