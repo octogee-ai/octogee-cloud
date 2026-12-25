@@ -252,12 +252,30 @@ func StartTenantBindingSelfCheck(ctx context.Context, state *TenantBindingHealth
 	}()
 }
 
+type boundTenantNamespaceCtxKey struct{}
+
+func withBoundTenantNamespace(ctx context.Context, ns string) context.Context {
+	if ns == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, boundTenantNamespaceCtxKey{}, ns)
+}
+
+func boundTenantNamespaceFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	ns, _ := ctx.Value(boundTenantNamespaceCtxKey{}).(string)
+	return ns
+}
+
 type TenantBindingMiddlewareOptions struct {
-	Reviewer  Reviewer
-	Store     TenantStateReader
-	Namespace string
-	Metrics   *server.Metrics
-	Logger    *servicelogger.Logger
+	Reviewer         Reviewer
+	Store            TenantStateReader
+	Namespace        string
+	GatewayNamespace string
+	Metrics          *server.Metrics
+	Logger           *servicelogger.Logger
 }
 
 func boundTenantForReview(tenant BoundTenant, review ExtendedReviewResult) BoundTenant {
@@ -275,12 +293,16 @@ func boundTenantForReview(tenant BoundTenant, review ExtendedReviewResult) Bound
 }
 
 func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.Handler) http.Handler {
-	namespace := opts.Namespace
+	namespace := strings.TrimSpace(opts.Namespace)
+	gatewayNamespace := strings.TrimSpace(opts.GatewayNamespace)
 	if namespace == "" {
-		namespace = os.Getenv("K8S_NAMESPACE")
+		namespace = strings.TrimSpace(os.Getenv("K8S_NAMESPACE"))
 		if namespace == "" {
 			namespace = "octogee"
 		}
+	}
+	if gatewayNamespace == "" {
+		gatewayNamespace = strings.TrimSpace(os.Getenv("GATEWAY_NAMESPACE"))
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := strings.TrimSpace(r.Header.Get(k8sauth.K8sSATokenHeader))
@@ -324,7 +346,7 @@ func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.H
 			next.ServeHTTP(w, r)
 			return
 		}
-		mapped, err := MapReviewToTenant(r.Context(), opts.Store, review, namespace)
+		mapped, err := MapReviewToTenantWithGatewayNamespace(r.Context(), opts.Store, review, namespace, gatewayNamespace)
 		if err != nil {
 			opts.Metrics.ObserveTenantBindingAttempt("reviewer_error", "none")
 			if opts.Logger != nil {
@@ -349,7 +371,11 @@ func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.H
 		opts.Metrics.ObserveTenantBindingAttempt(string(mapped.Result), mapped.Tenant.Kind)
 		if mapped.Attached {
 			bound := boundTenantForReview(mapped.Tenant, review)
-			r = r.WithContext(WithBoundTenant(r.Context(), bound))
+			ctx := WithBoundTenant(r.Context(), bound)
+			if review.Namespace != "" {
+				ctx = withBoundTenantNamespace(ctx, review.Namespace)
+			}
+			r = r.WithContext(ctx)
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -894,13 +920,14 @@ func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Han
 }
 
 type GatewayCredentialAuthOptions struct {
-	Reviewer    Reviewer
-	Store       TenantStateReader
-	MapIdentity func(ctx context.Context, review ExtendedReviewResult) (*BoundTenant, error)
-	TokenHeader string
-	Audience    string
-	Namespace   string
-	Logger      *servicelogger.Logger
+	Reviewer         Reviewer
+	Store            TenantStateReader
+	MapIdentity      func(ctx context.Context, review ExtendedReviewResult) (*BoundTenant, error)
+	TokenHeader      string
+	Audience         string
+	Namespace        string
+	GatewayNamespace string
+	Logger           *servicelogger.Logger
 }
 
 func exactPodMatch(bound BoundTenant, review ExtendedReviewResult) bool {
@@ -914,12 +941,16 @@ func exactPodMatch(bound BoundTenant, review ExtendedReviewResult) bool {
 }
 
 func NewGatewayCredentialAuthMiddleware(opts GatewayCredentialAuthOptions, next http.Handler) http.Handler {
-	namespace := opts.Namespace
+	namespace := strings.TrimSpace(opts.Namespace)
+	gatewayNamespace := strings.TrimSpace(opts.GatewayNamespace)
 	if namespace == "" {
-		namespace = os.Getenv("K8S_NAMESPACE")
+		namespace = strings.TrimSpace(os.Getenv("K8S_NAMESPACE"))
 		if namespace == "" {
 			namespace = "octogee"
 		}
+	}
+	if gatewayNamespace == "" {
+		gatewayNamespace = strings.TrimSpace(os.Getenv("GATEWAY_NAMESPACE"))
 	}
 	tokenHeader := opts.TokenHeader
 	if tokenHeader == "" {
@@ -932,7 +963,7 @@ func NewGatewayCredentialAuthMiddleware(opts GatewayCredentialAuthOptions, next 
 	mapIdentity := opts.MapIdentity
 	if mapIdentity == nil {
 		mapIdentity = func(ctx context.Context, review ExtendedReviewResult) (*BoundTenant, error) {
-			mapped, err := MapReviewToTenant(ctx, opts.Store, review, namespace)
+			mapped, err := MapReviewToTenantWithGatewayNamespace(ctx, opts.Store, review, namespace, gatewayNamespace)
 			if err != nil || !mapped.Attached {
 				return nil, err
 			}
@@ -956,7 +987,11 @@ func NewGatewayCredentialAuthMiddleware(opts GatewayCredentialAuthOptions, next 
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
-		if !review.Authenticated || !slices.Contains(review.Audiences, audience) || review.Namespace != namespace || !exactPodMatch(bound, review) {
+		allowedNS := review.Namespace == namespace || (gatewayNamespace != "" && review.Namespace == gatewayNamespace)
+		if boundNS := boundTenantNamespaceFromContext(r.Context()); boundNS != "" && review.Namespace != boundNS {
+			allowedNS = false
+		}
+		if !review.Authenticated || !slices.Contains(review.Audiences, audience) || !allowedNS || !exactPodMatch(bound, review) {
 			if opts.Logger != nil {
 				reason := review.rejection
 				if review.Authenticated {

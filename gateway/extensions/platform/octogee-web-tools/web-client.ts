@@ -45,7 +45,7 @@ const DEFAULT_TOKEN_PATH = "/var/run/secrets/octogee-api/token";
 function brokerUrl(): string {
   if (process.env.FLEET_BROKER_URL) return process.env.FLEET_BROKER_URL;
   if (process.env.OCTOGEE_API_URL) return process.env.OCTOGEE_API_URL;
-  const namespace = process.env.K8S_NAMESPACE || "octogee";
+  const namespace = process.env.CONTROL_PLANE_NAMESPACE || process.env.K8S_NAMESPACE || "octogee";
   return `http://octogee-api.${namespace}.svc.cluster.local:3001`;
 }
 

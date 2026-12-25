@@ -88,7 +88,7 @@ function trimTrailingSlashes(value: string): string {
 function defaultBrokerUrl(): string {
   const configured = process.env.FLEET_BROKER_URL || process.env.OCTOGEE_API_URL;
   if (configured) return trimTrailingSlashes(configured);
-  const ns = process.env.K8S_NAMESPACE ?? "octogee";
+  const ns = process.env.CONTROL_PLANE_NAMESPACE || process.env.K8S_NAMESPACE || "octogee";
   return `http://octogee-api.${ns}.svc.cluster.local:3001`;
 }
 

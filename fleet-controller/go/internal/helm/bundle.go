@@ -337,9 +337,13 @@ func RenderRuntimeBundle(ctx context.Context, in RuntimeBundleInput, rendered st
 		keepPinned(node, previous["desktop-node"])
 		containers = append(containers, node)
 	}
+	aliasNS := strings.TrimSpace(o.ControlPlaneNamespace)
+	if aliasNS == "" {
+		aliasNS = o.Namespace
+	}
 	aliases := map[string]string{}
 	for _, svc := range []string{"octogee-api", "mattermost", "octogee-gitea-http", "octogee-gitea-ssh", "llm-broker", "octogee-npm-cache-proxy"} {
-		aliases[svc+"."+o.Namespace+".svc.cluster.local"] = in.BridgeIP
+		aliases[svc+"."+aliasNS+".svc.cluster.local"] = in.BridgeIP
 	}
 	identity := map[string]any{"ownerUid": in.OwnerUID, "builderSlug": in.BuilderSlug, "leaseId": in.LeaseID, "generation": in.Generation}
 	if err := bindVMClaim(init, identity, in.Previous); err != nil {

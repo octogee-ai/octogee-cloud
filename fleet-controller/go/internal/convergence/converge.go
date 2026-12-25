@@ -230,6 +230,9 @@ func GatewayDeploymentIntentFingerprint(opts helm.UpsertInstanceOpts) string {
 		"gatewayServiceAccount":      opts.GatewayServiceAccount,
 		"rollStrategy":               opts.RollStrategy,
 	}
+	if opts.ControlPlaneNamespace != "" && opts.ControlPlaneNamespace != opts.Namespace {
+		payload["controlPlaneNamespace"] = opts.ControlPlaneNamespace
+	}
 	for k, v := range payload {
 		if v == "" {
 			delete(payload, k)

@@ -92,7 +92,7 @@ function stripTrailingSlashes(value: string): string {
 export function defaultBrokerUrl(env: NodeJS.ProcessEnv = process.env): string {
   if (env.FLEET_BROKER_URL) return stripTrailingSlashes(env.FLEET_BROKER_URL);
   if (env.OCTOGEE_API_URL) return stripTrailingSlashes(env.OCTOGEE_API_URL);
-  const namespace = env.K8S_NAMESPACE || "octogee";
+  const namespace = env.CONTROL_PLANE_NAMESPACE || env.K8S_NAMESPACE || "octogee";
   return `http://octogee-api.${namespace}.svc.cluster.local:3001`;
 }
 

@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -250,5 +253,158 @@ func TestServerKeepsValidPublicAppOriginsWhenOneEntryIsMalformed(t *testing.T) {
 	badRes.Body.Close()
 	if got := badRes.Header.Get("Access-Control-Allow-Origin"); got != "" {
 		t.Fatalf("malformed origin should not be allowed, got %q", got)
+	}
+}
+
+func TestServerRoutesMixedFleetAcrossGatewayAndControlPlaneNamespaces(t *testing.T) {
+	netSim := newPipeNetwork(t)
+	var dialedMu sync.Mutex
+	var dialed []string
+	netSim.serve("gateway-edge-shared-a.control-plane-gateways.svc.cluster.local:3001", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "isolated:"+r.URL.RequestURI())
+	}))
+	netSim.serve("gateway-edge-legacy-b.control-plane.svc.cluster.local:3001", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			rc := http.NewResponseController(w)
+			conn, _, err := rc.Hijack()
+			if err != nil {
+				return
+			}
+			_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nlegacy-ws-ok")
+			_ = conn.Close()
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "legacy:"+r.URL.RequestURI()+":"+string(body))
+	}))
+	// Register a legacy listener for down-iso in control-plane so the test proves ECONNREFUSED
+	// against an existing isolated Service fails fast without crossing namespaces.
+	netSim.serve("gateway-edge-down-iso.control-plane.svc.cluster.local:3001", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "must-not-reach-legacy")
+	}))
+
+	// Simulate CoreDNS NXDOMAIN only for services absent from control-plane-gateways;
+	// down-iso resolves in DNS but its pod refuses TCP connections (ECONNREFUSED from netSim).
+	dnsMissing := map[string]bool{
+		"gateway-edge-legacy-b.control-plane-gateways.svc.cluster.local:3001":  true,
+		"gateway-edge-missing-c.control-plane-gateways.svc.cluster.local:3001": true,
+		"gateway-edge-missing-c.control-plane.svc.cluster.local:3001":          true,
+	}
+
+	env := map[string]string{
+		"K8S_NAMESPACE":     "control-plane",
+		"GATEWAY_NAMESPACE": "control-plane-gateways",
+	}
+	router := NewServer(ServerOptions{
+		Getenv: func(k string) string { return env[k] },
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialedMu.Lock()
+			dialed = append(dialed, addr)
+			dialedMu.Unlock()
+			if dnsMissing[addr] {
+				host, _, _ := net.SplitHostPort(addr)
+				return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+			}
+			return netSim.dialContext(ctx, network, addr)
+		},
+	})
+	routerAddr := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+
+	// 1. Migrated gateway resolves directly in control-plane-gateways without fallback.
+	res, err := client.Get("http://" + routerAddr + "/g/shared-a/health")
+	if err != nil {
+		t.Fatalf("migrated request failed: %v", err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || string(body) != "isolated:/api/g/shared-a/health" {
+		t.Fatalf("migrated: status=%d body=%q", res.StatusCode, string(body))
+	}
+	if len(dialed) != 1 || dialed[0] != "gateway-edge-shared-a.control-plane-gateways.svc.cluster.local:3001" {
+		t.Fatalf("migrated dialed=%v", dialed)
+	}
+
+	// 2. Legacy gateway not yet moved (NXDOMAIN in isolated ns) falls back to control-plane namespace, preserving POST body.
+	dialed = nil
+	postRes, err := client.Post("http://"+routerAddr+"/g/legacy-b/rpc", "application/json", strings.NewReader(`{"ping":true}`))
+	if err != nil {
+		t.Fatalf("legacy POST failed: %v", err)
+	}
+	postBody, _ := io.ReadAll(postRes.Body)
+	postRes.Body.Close()
+	if postRes.StatusCode != http.StatusOK || string(postBody) != `legacy:/api/g/legacy-b/rpc:{"ping":true}` {
+		t.Fatalf("legacy POST: status=%d body=%q", postRes.StatusCode, string(postBody))
+	}
+	if len(dialed) != 2 ||
+		dialed[0] != "gateway-edge-legacy-b.control-plane-gateways.svc.cluster.local:3001" ||
+		dialed[1] != "gateway-edge-legacy-b.control-plane.svc.cluster.local:3001" {
+		t.Fatalf("legacy POST dialed=%v", dialed)
+	}
+
+	// 3. WebSocket upgrade to legacy gateway also falls back to control-plane namespace on DNS not-found.
+	dialed = nil
+	wsConn, err := netSim.dialContext(t.Context(), "tcp", routerAddr)
+	if err != nil {
+		t.Fatalf("dial router for ws: %v", err)
+	}
+	defer wsConn.Close()
+	_, _ = io.WriteString(wsConn, "GET /g/legacy-b/ws HTTP/1.1\r\nHost: router:3001\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+	wsReader := bufio.NewReader(wsConn)
+	wsResp, err := http.ReadResponse(wsReader, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("read ws response: %v", err)
+	}
+	wsPayload, _ := io.ReadAll(wsReader)
+	if wsResp.StatusCode != http.StatusSwitchingProtocols || string(wsPayload) != "legacy-ws-ok" {
+		t.Fatalf("legacy WS: status=%d payload=%q", wsResp.StatusCode, string(wsPayload))
+	}
+	if len(dialed) != 2 ||
+		dialed[0] != "gateway-edge-legacy-b.control-plane-gateways.svc.cluster.local:3001" ||
+		dialed[1] != "gateway-edge-legacy-b.control-plane.svc.cluster.local:3001" {
+		t.Fatalf("legacy WS dialed=%v", dialed)
+	}
+
+	// 4. ECONNREFUSED against an isolated gateway fails fast without crossing to control-plane.
+	dialed = nil
+	refusedRes, err := client.Get("http://" + routerAddr + "/g/down-iso/health")
+	if err != nil {
+		t.Fatalf("down-iso request failed: %v", err)
+	}
+	refusedRes.Body.Close()
+	if refusedRes.StatusCode != http.StatusBadGateway {
+		t.Fatalf("down-iso status=%d, want 502", refusedRes.StatusCode)
+	}
+	if len(dialed) != 1 || dialed[0] != "gateway-edge-down-iso.control-plane-gateways.svc.cluster.local:3001" {
+		t.Fatalf("ECONNREFUSED must not cross namespaces, dialed=%v", dialed)
+	}
+
+	// 5. Missing gateway in both namespaces returns 502.
+	dialed = nil
+	missRes, err := client.Get("http://" + routerAddr + "/g/missing-c/health")
+	if err != nil {
+		t.Fatalf("missing request failed: %v", err)
+	}
+	missRes.Body.Close()
+	if missRes.StatusCode != http.StatusBadGateway {
+		t.Fatalf("missing status=%d, want 502", missRes.StatusCode)
+	}
+	if len(dialed) != 2 {
+		t.Fatalf("missing dialed=%v, want 2 attempts", dialed)
+	}
+
+	// 6. Fallback dial error (e.g. deadline exceeded) is preserved instead of masked by primary NXDOMAIN.
+	fallbackDialer := namespaceFallbackDialer(func(_ context.Context, _, addr string) (net.Conn, error) {
+		if strings.Contains(addr, ".control-plane-gateways.") {
+			return nil, &net.DNSError{Err: "no such host", Name: addr, IsNotFound: true}
+		}
+		return nil, context.DeadlineExceeded
+	}, "control-plane-gateways", "control-plane")
+	_, fbErr := fallbackDialer(t.Context(), "tcp", "gateway-edge-legacy-b.control-plane-gateways.svc.cluster.local:3001")
+	if !errors.Is(fbErr, context.DeadlineExceeded) {
+		t.Fatalf("fallback error=%v, want context.DeadlineExceeded", fbErr)
 	}
 }

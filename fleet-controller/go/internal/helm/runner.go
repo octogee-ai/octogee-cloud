@@ -77,6 +77,7 @@ type SharedInstallationObservation struct {
 
 type UpsertInstanceOpts struct {
 	Namespace                       string
+	ControlPlaneNamespace           string
 	GatewayID                       string
 	RevisionID                      string
 	UserIdentity                    *RuntimeUserIdentity
@@ -136,6 +137,7 @@ type RunnerDeps struct {
 	K8sCache               *kube.FleetInformerCache
 	AuthEnsurer            *kube.AuthSecretEnsurer
 	SAEnsurer              *kube.ServiceAccountEnsurer
+	SharedSecretsEnsurer   *kube.SharedGatewaySecretsEnsurer
 	Logger                 *servicelogger.Logger
 	UpgradeTimeout         string
 	UninstallTimeout       string
@@ -248,9 +250,13 @@ func BuildChartArgs(opts UpsertInstanceOpts, release, upgradeTimeout, sharedRunt
 	if command == "template" {
 		prefix = []string{"template"}
 	}
+	controlPlaneNS := strings.TrimSpace(opts.ControlPlaneNamespace)
+	if controlPlaneNS == "" {
+		controlPlaneNS = opts.Namespace
+	}
 	mmURL := (&url.URL{
 		Scheme: "http",
-		Host:   fmt.Sprintf("mattermost.%s.svc.cluster.local:8065", opts.Namespace),
+		Host:   fmt.Sprintf("mattermost.%s.svc.cluster.local:8065", controlPlaneNS),
 	}).String()
 	args := append(prefix,
 		release,
@@ -261,6 +267,9 @@ func BuildChartArgs(opts UpsertInstanceOpts, release, upgradeTimeout, sharedRunt
 		"--set-string", "image.repository="+opts.ImageRepository,
 		"--set-string", "env.mmInternalUrl="+mmURL,
 	)
+	if controlPlaneNS != "" && controlPlaneNS != opts.Namespace {
+		args = append(args, "--set-string", "controlPlaneNamespace="+controlPlaneNS)
+	}
 	if opts.RevisionID != "" {
 		args = append(args, "--set-string", "revisionId="+opts.RevisionID)
 	}
@@ -739,6 +748,11 @@ func (r *SubprocessRunner) UpsertInstance(ctx context.Context, opts UpsertInstan
 	}
 	if r.deps.AuthEnsurer != nil {
 		if _, err := r.deps.AuthEnsurer.EnsureGatewayAuthSecret(ctx, opts.Namespace, opts.GatewayID, "", ""); err != nil {
+			return err
+		}
+	}
+	if r.deps.SharedSecretsEnsurer != nil && opts.ControlPlaneNamespace != "" && opts.ControlPlaneNamespace != opts.Namespace {
+		if err := r.deps.SharedSecretsEnsurer.EnsureSharedGatewaySecrets(ctx, opts.ControlPlaneNamespace, opts.Namespace); err != nil {
 			return err
 		}
 	}

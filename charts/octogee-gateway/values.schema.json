@@ -20,6 +20,12 @@
       "maxLength": 64,
       "description": "Disposable revision instance id ({gatewayId}-r{n}). Every per-instance resource NAME (Deployment, Services, PDB, NetworkPolicies) and the gateway-instance selector derive from it. Empty defaults to gatewayId (legacy single-revision render)."
     },
+    "controlPlaneNamespace": {
+      "type": "string",
+      "pattern": "^(?:|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$",
+      "maxLength": 63,
+      "description": "Control-plane Kubernetes namespace hosting octogee-api, llm-broker, mattermost, gitea, gateway-router, mattermost-callback-router, and glm-controller. Empty defaults to .Release.Namespace."
+    },
     "imageTag": {
       "type": "string",
       "minLength": 1

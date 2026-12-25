@@ -111,8 +111,13 @@ func TrustedBrokerBaseURL(raw string, getenv func(string) string) (string, error
 		return "", errors.New("broker URL must be an absolute http(s) URL")
 	}
 	host := strings.ToLower(u.Hostname())
-	ns := strings.TrimSpace(getenv("K8S_NAMESPACE"))
-	namespaced := ns != "" && validNamespaceLabelRe.MatchString(ns) && host == "octogee-api."+ns+".svc.cluster.local"
+	expectedNS := strings.TrimSpace(getenv("CONTROL_PLANE_NAMESPACE"))
+	if expectedNS == "" {
+		expectedNS = strings.TrimSpace(getenv("K8S_NAMESPACE"))
+	}
+	namespaced := expectedNS != "" &&
+		validNamespaceLabelRe.MatchString(expectedNS) &&
+		host == "octogee-api."+expectedNS+".svc.cluster.local"
 	if host != "octogee-api" && !namespaced && host != "localhost" && host != "127.0.0.1" {
 		return "", errors.New("broker URL must target octogee-api or localhost")
 	}
@@ -933,23 +938,35 @@ func expectedNamespace(getenv func(string) string) string {
 	return "octogee"
 }
 
-func allowedGatewayServiceAccounts(getenv func(string) string) map[string]bool {
-	allowed := map[string]bool{"octogee-api": true}
+func controlPlaneNamespace(getenv func(string) string) string {
+	if ns := strings.TrimSpace(getenv("CONTROL_PLANE_NAMESPACE")); ns != "" {
+		return ns
+	}
+	return expectedNamespace(getenv)
+}
+
+func ownGatewayServiceAccounts(getenv func(string) string) map[string]bool {
+	allowed := map[string]bool{}
 	if vm, err := ParseGatewayVMIdentity(getenv); err == nil && vm != nil {
 		allowed[ServiceAccountLocalPart(vm.ServiceAccountEmail)] = true
-	}
-	if configured := strings.TrimSpace(getenv("GATEWAY_ALLOWED_K8S_SERVICE_ACCOUNTS")); configured != "" {
-		for _, item := range strings.Split(configured, ",") {
-			if sa := strings.TrimSpace(item); sa != "" {
-				allowed[sa] = true
-			}
-		}
 	}
 	if own := strings.TrimSpace(getenv("K8S_SERVICE_ACCOUNT_NAME")); own != "" {
 		allowed[own] = true
 	}
 	if gwID := strings.TrimSpace(getenv("GATEWAY_ID")); gwID != "" {
 		allowed[IsolatedGatewayServiceAccountName(gwID)] = true
+	}
+	return allowed
+}
+
+func controlPlaneGatewayServiceAccounts(getenv func(string) string) map[string]bool {
+	allowed := map[string]bool{"octogee-api": true}
+	if configured := strings.TrimSpace(getenv("GATEWAY_ALLOWED_K8S_SERVICE_ACCOUNTS")); configured != "" {
+		for _, item := range strings.Split(configured, ",") {
+			if sa := strings.TrimSpace(item); sa != "" {
+				allowed[sa] = true
+			}
+		}
 	}
 	return allowed
 }
@@ -1039,14 +1056,22 @@ func IsValidGatewayInternalAuth(ctx context.Context, provided string, opts Inter
 			break
 		}
 	}
-	if !hasAud || res.Namespace != expectedNamespace(getenv) {
+	if !hasAud {
 		return false, nil
 	}
+	podNS := expectedNamespace(getenv)
+	ctrlNS := controlPlaneNamespace(getenv)
 	if opts.AllowSharedGateway && getenv("GATEWAY_CLASS") == "shared" {
 		own := strings.TrimSpace(getenv("K8S_SERVICE_ACCOUNT_NAME"))
-		return own != "" && res.SAName == own, nil
+		return res.Namespace == podNS && own != "" && res.SAName == own, nil
 	}
-	return allowedGatewayServiceAccounts(getenv)[res.SAName], nil
+	if res.Namespace == podNS && ownGatewayServiceAccounts(getenv)[res.SAName] {
+		return true, nil
+	}
+	if res.Namespace == ctrlNS && controlPlaneGatewayServiceAccounts(getenv)[res.SAName] {
+		return true, nil
+	}
+	return false, nil
 }
 
 func RequireGatewayInternalAuth(opts InternalAuthOptions, next http.Handler) http.Handler {

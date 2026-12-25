@@ -720,3 +720,150 @@ func TestSharedGatewayTenantEnforcementRequiresServingAssignment(t *testing.T) {
 		}
 	}
 }
+
+func TestTenantBindingAndCredentialAuthAcrossIsolatedGatewayNamespace(t *testing.T) {
+	owner := "u1"
+	store := &mockTenantStore{
+		roots: map[string]*platformstate.GatewayRoot{
+			"gw1": {GatewayID: "gw1", DesiredStatus: "running", OwnerUID: &owner},
+		},
+	}
+
+	// Gateway SA from isolated gateway namespace is accepted; platform actors from
+	// the gateway namespace are strictly rejected; unknown namespaces are rejected.
+	gwInIsolated, err := MapSAToTenantWithGatewayNamespace(t.Context(), store, ServiceAccountIdentity{
+		Namespace: "octogee-gateways",
+		SAName:    "octogee-gw-gw1",
+		PodUID:    "pod-1",
+	}, "octogee", "octogee-gateways")
+	if err != nil || !gwInIsolated.Attached || gwInIsolated.Tenant.Kind != "gateway" || gwInIsolated.Tenant.GatewayID != "gw1" {
+		t.Fatalf("expected isolated-ns gateway SA to bind, got %+v err=%v", gwInIsolated, err)
+	}
+
+	platformInIsolated, err := MapSAToTenantWithGatewayNamespace(t.Context(), store, ServiceAccountIdentity{
+		Namespace: "octogee-gateways",
+		SAName:    "octogee-api",
+	}, "octogee", "octogee-gateways")
+	if err != nil || platformInIsolated.Attached || platformInIsolated.Result != BindingNSMismatch {
+		t.Fatalf("expected platform SA in gateway namespace to be rejected with ns_mismatch, got %+v err=%v", platformInIsolated, err)
+	}
+
+	platformInControl, err := MapSAToTenantWithGatewayNamespace(t.Context(), store, ServiceAccountIdentity{
+		Namespace: "octogee",
+		SAName:    "octogee-api",
+	}, "octogee", "octogee-gateways")
+	if err != nil || !platformInControl.Attached || platformInControl.Tenant.Kind != "platform" || platformInControl.Tenant.Actor != "octogee-api" {
+		t.Fatalf("expected platform SA in control-plane namespace to bind, got %+v err=%v", platformInControl, err)
+	}
+
+	gwInRogue, err := MapSAToTenantWithGatewayNamespace(t.Context(), store, ServiceAccountIdentity{
+		Namespace: "other-ns",
+		SAName:    "octogee-gw-gw1",
+		PodUID:    "pod-1",
+	}, "octogee", "octogee-gateways")
+	if err != nil || gwInRogue.Attached || gwInRogue.Result != BindingNSMismatch {
+		t.Fatalf("expected rogue namespace to be rejected with ns_mismatch, got %+v err=%v", gwInRogue, err)
+	}
+
+	// End-to-end primary + secondary gateway-credential middleware check.
+	tokenA := makeWellFormedJWT("isolated-primary")
+	tokenB := makeWellFormedJWT("isolated-cred")
+	tokenCross := makeWellFormedJWT("isolated-cross")
+	reviewer := func(_ context.Context, tok string, _ ...ReviewOptions) (ExtendedReviewResult, error) {
+		switch tok {
+		case tokenA:
+			return ExtendedReviewResult{Authenticated: true, Namespace: "octogee-gateways", SAName: "octogee-gw-gw1", PodName: "octogee-gateway-gw1-0", PodUID: "pod-1", Audiences: []string{k8sauth.TenantBindingAudience}}, nil
+		case tokenB:
+			return ExtendedReviewResult{Authenticated: true, Namespace: "octogee-gateways", SAName: "octogee-gw-gw1", PodName: "octogee-gateway-gw1-0", PodUID: "pod-1", Audiences: []string{k8sauth.GatewayCredentialTokenAudience}}, nil
+		case tokenCross:
+			return ExtendedReviewResult{Authenticated: true, Namespace: "octogee", SAName: "octogee-gw-gw1", PodName: "octogee-gateway-gw1-0", PodUID: "pod-1", Audiences: []string{k8sauth.GatewayCredentialTokenAudience}}, nil
+		default:
+			return ExtendedReviewResult{Authenticated: false}, nil
+		}
+	}
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	cred := NewGatewayCredentialAuthMiddleware(GatewayCredentialAuthOptions{
+		Reviewer:         reviewer,
+		Store:            store,
+		Namespace:        "octogee",
+		GatewayNamespace: "octogee-gateways",
+	}, next)
+	chain := NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{
+		Reviewer:         reviewer,
+		Store:            store,
+		Namespace:        "octogee",
+		GatewayNamespace: "octogee-gateways",
+		Metrics:          server.NewMetrics(),
+	}, cred)
+
+	reqOK := httptest.NewRequest(http.MethodPost, "/internal/fleet/assigned-users", nil)
+	reqOK.Header.Set(k8sauth.K8sSATokenHeader, tokenA)
+	reqOK.Header.Set(k8sauth.GatewayCredentialTokenHeader, tokenB)
+	recOK := httptest.NewRecorder()
+	chain.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("isolated gateway primary+cred tokens: got %d, want 200", recOK.Code)
+	}
+
+	// Mixing a primary token from octogee-gateways with a credential token from octogee must fail closed.
+	reqMix := httptest.NewRequest(http.MethodPost, "/internal/fleet/assigned-users", nil)
+	reqMix.Header.Set(k8sauth.K8sSATokenHeader, tokenA)
+	reqMix.Header.Set(k8sauth.GatewayCredentialTokenHeader, tokenCross)
+	recMix := httptest.NewRecorder()
+	chain.ServeHTTP(recMix, reqMix)
+	if recMix.Code != http.StatusForbidden {
+		t.Fatalf("cross-namespace token pair: got %d, want 403", recMix.Code)
+	}
+}
+
+func TestMiddlewaresReadGatewayNamespaceEnvWithExplicitNamespace(t *testing.T) {
+	t.Setenv("GATEWAY_NAMESPACE", "control-plane-gateways")
+	owner := "u1"
+	store := &mockTenantStore{
+		roots: map[string]*platformstate.GatewayRoot{
+			"gw1": {GatewayID: "gw1", DesiredStatus: "running", OwnerUID: &owner},
+		},
+	}
+	tokenPrimary := makeWellFormedJWT("env-primary")
+	tokenCred := makeWellFormedJWT("env-cred")
+	reviewer := func(_ context.Context, tok string, _ ...ReviewOptions) (ExtendedReviewResult, error) {
+		switch tok {
+		case tokenPrimary:
+			return ExtendedReviewResult{Authenticated: true, Namespace: "control-plane-gateways", SAName: "octogee-gw-gw1", PodName: "octogee-gateway-gw1-0", PodUID: "pod-1", Audiences: []string{k8sauth.TenantBindingAudience}}, nil
+		case tokenCred:
+			return ExtendedReviewResult{Authenticated: true, Namespace: "control-plane-gateways", SAName: "octogee-gw-gw1", PodName: "octogee-gateway-gw1-0", PodUID: "pod-1", Audiences: []string{k8sauth.GatewayCredentialTokenAudience}}, nil
+		default:
+			return ExtendedReviewResult{Authenticated: false}, nil
+		}
+	}
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bound, ok := BoundTenantFromContext(r.Context())
+		if !ok || bound.Kind != "gateway" || bound.GatewayID != "gw1" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	// Both middlewares receive an explicit opts.Namespace and omit opts.GatewayNamespace;
+	// both must still pick up GATEWAY_NAMESPACE from the environment.
+	cred := NewGatewayCredentialAuthMiddleware(GatewayCredentialAuthOptions{
+		Reviewer:  reviewer,
+		Store:     store,
+		Namespace: "control-plane",
+	}, next)
+	chain := NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{
+		Reviewer:  reviewer,
+		Store:     store,
+		Namespace: "control-plane",
+		Metrics:   server.NewMetrics(),
+	}, cred)
+
+	req := httptest.NewRequest(http.MethodPost, "/internal/fleet/assigned-users", nil)
+	req.Header.Set(k8sauth.K8sSATokenHeader, tokenPrimary)
+	req.Header.Set(k8sauth.GatewayCredentialTokenHeader, tokenCred)
+	rec := httptest.NewRecorder()
+	chain.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected GATEWAY_NAMESPACE env to apply with explicit opts.Namespace, got %d", rec.Code)
+	}
+}

@@ -86,6 +86,7 @@ type deploymentReconciler struct {
 	surge                                       *surge.SurgeRuntimeClient
 	vm                                          compute.VmClient
 	runner                                      helm.Runner
+	sharedSecrets                               *kube.SharedGatewaySecretsEnsurer
 	namespace, gatewayNamespace, chart, chartFP string
 	env                                         map[string]string
 	beforeWrite                                 func(context.Context, platformstate.GatewayRoot) error
@@ -228,7 +229,7 @@ func (d *deploymentReconciler) releaseOptionsInNamespace(ctx context.Context, ro
 	}
 	replicas := convergence.DesiredReplicas(root)
 	wait := false
-	opts := helm.UpsertInstanceOpts{Namespace: targetNS, GatewayID: root.GatewayID, ImageRepository: img.ImageRepository, ImageTag: img.ImageTag, GatewayEdgeImageRepository: edgeRepo, GatewayEdgeImageTag: edgeTag, ServiceAccountName: helm.EffectiveGatewayServiceAccountName(root.GatewayID, value(root.ServiceAccountName)), GatewayContainerSecurityContext: root.GatewayContainerSecurityContext, UserAccess: root.BuilderAccess, ChartPath: d.chart, ValuesFile: d.env["GATEWAY_VALUES_FILE"], ChartFingerprint: d.chartFP, Profile: value(root.Profile), GatewayClass: root.GatewayClass, ImageProfile: convergence.ResolveGatewayImageProfile(root), SizingTier: value(root.SizingTier), Replicas: &replicas, GCPProject: value(root.GCPProject), KMSKeyName: d.env["OCTOGEE_KMS_KEY_NAME"], DeploymentTargetID: d.env["DEPLOYMENT_TARGET_ID"], DeploymentProjectID: d.env["GCP_PROJECT_ID"], GatewayServiceAccount: d.env["GATEWAY_SERVICE_ACCOUNT"], RollStrategy: "surge", WaitForReady: &wait}
+	opts := helm.UpsertInstanceOpts{Namespace: targetNS, ControlPlaneNamespace: d.namespace, GatewayID: root.GatewayID, ImageRepository: img.ImageRepository, ImageTag: img.ImageTag, GatewayEdgeImageRepository: edgeRepo, GatewayEdgeImageTag: edgeTag, ServiceAccountName: helm.EffectiveGatewayServiceAccountName(root.GatewayID, value(root.ServiceAccountName)), GatewayContainerSecurityContext: root.GatewayContainerSecurityContext, UserAccess: root.BuilderAccess, ChartPath: d.chart, ValuesFile: d.env["GATEWAY_VALUES_FILE"], ChartFingerprint: d.chartFP, Profile: value(root.Profile), GatewayClass: root.GatewayClass, ImageProfile: convergence.ResolveGatewayImageProfile(root), SizingTier: value(root.SizingTier), Replicas: &replicas, GCPProject: value(root.GCPProject), KMSKeyName: d.env["OCTOGEE_KMS_KEY_NAME"], DeploymentTargetID: d.env["DEPLOYMENT_TARGET_ID"], DeploymentProjectID: d.env["GCP_PROJECT_ID"], GatewayServiceAccount: d.env["GATEWAY_SERVICE_ACCOUNT"], RollStrategy: "surge", WaitForReady: &wait}
 	// A single stable ID scopes the canary across surge revisions. Keep its
 	// settings out of the values file shared by all pods and Builder VMs.
 	if root.GatewayClass == "shared" && root.GatewayID != "" && root.GatewayID == d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_ID"] {
@@ -387,7 +388,7 @@ func (d *deploymentReconciler) recordDeployment(ctx context.Context, root platfo
 			available = 1
 			lifecycle = "serving"
 		}
-		spec := map[string]any{"releaseName": helm.ReleaseNameForGateway(id), "deploymentName": "octogee-gateway-" + id, "gatewayServiceName": "octogee-gateway-" + id, "gatewayEdgeServiceName": "gateway-edge-" + id, "serviceAccountName": opts.ServiceAccountName, "imageRepository": opts.ImageRepository, "imageTag": opts.ImageTag, "replicas": *opts.Replicas, "availableReplicas": available, "lastAppliedAt": now}
+		spec := map[string]any{"namespace": opts.Namespace, "releaseName": helm.ReleaseNameForGateway(id), "deploymentName": "octogee-gateway-" + id, "gatewayServiceName": "octogee-gateway-" + id, "gatewayEdgeServiceName": "gateway-edge-" + id, "serviceAccountName": opts.ServiceAccountName, "imageRepository": opts.ImageRepository, "imageTag": opts.ImageTag, "replicas": *opts.Replicas, "availableReplicas": available, "lastAppliedAt": now}
 		base := initialRegistry(id, now)
 		base["release"], base["lifecycle"], base["helm"], base["runtime"] = root.DesiredRelease, lifecycle, spec, "cluster"
 		patch := map[string]any{"release": root.DesiredRelease, "helm": spec}
@@ -419,6 +420,13 @@ func (d *deploymentReconciler) modelKeyEnsurer() (*kube.ModelKeySecretEnsurer, e
 	}, nil
 }
 
+func (d *deploymentReconciler) syncSharedGatewaySecrets(ctx context.Context) error {
+	if d.sharedSecrets == nil || d.namespace == "" || d.gatewayNS() == "" || d.namespace == d.gatewayNS() {
+		return nil
+	}
+	return d.sharedSecrets.EnsureSharedGatewaySecrets(ctx, d.namespace, d.gatewayNS())
+}
+
 func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases, metrics *adminapi.MetricsRegistry, logger *servicelogger.Logger) error {
 	if d.cache == nil {
 		return errors.New("gateway convergence needs Kubernetes observation")
@@ -426,6 +434,10 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 	if err := d.cache.SyncOnce(ctx); err != nil {
 		clear(pending)
 		return err
+	}
+	var errs []error
+	if err := d.syncSharedGatewaySecrets(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("shared gateway secrets: %w", err))
 	}
 	roots, err := d.store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
 	if err != nil {
@@ -460,7 +472,6 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 		return err
 	}
 	metrics.RecordGatewayFailures(failedIDs)
-	var errs []error
 	if err := d.syncEdgeIngress(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("fleet ingress: %w", err))
 	}

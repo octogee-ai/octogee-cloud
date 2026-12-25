@@ -184,6 +184,7 @@ func main() {
 	if namespace == "" {
 		namespace = "octogee"
 	}
+	gatewayNamespace := strings.TrimSpace(os.Getenv("GATEWAY_NAMESPACE"))
 
 	dbSettings, err := platformstate.SettingsFromOS()
 	if err != nil {
@@ -754,22 +755,24 @@ func main() {
 		next: routesMux,
 		gatewayCredMW: func(next http.Handler) http.Handler {
 			return middleware.NewGatewayCredentialAuthMiddleware(middleware.GatewayCredentialAuthOptions{
-				Reviewer:    reviewers.Gateway,
-				Store:       tenantAdapter,
-				TokenHeader: k8sauth.GatewayCredentialTokenHeader,
-				Audience:    k8sauth.GatewayCredentialTokenAudience,
-				Namespace:   namespace,
-				Logger:      logger,
+				Reviewer:         reviewers.Gateway,
+				Store:            tenantAdapter,
+				TokenHeader:      k8sauth.GatewayCredentialTokenHeader,
+				Audience:         k8sauth.GatewayCredentialTokenAudience,
+				Namespace:        namespace,
+				GatewayNamespace: gatewayNamespace,
+				Logger:           logger,
 			}, next)
 		},
 		sidecarMW: func(next http.Handler) http.Handler {
 			return middleware.NewGatewayCredentialAuthMiddleware(middleware.GatewayCredentialAuthOptions{
-				Reviewer:    reviewers.Sidecar,
-				Store:       tenantAdapter,
-				TokenHeader: k8sauth.SidecarBrokerTokenHeader,
-				Audience:    k8sauth.SidecarBrokerTokenAudience,
-				Namespace:   namespace,
-				Logger:      logger,
+				Reviewer:         reviewers.Sidecar,
+				Store:            tenantAdapter,
+				TokenHeader:      k8sauth.SidecarBrokerTokenHeader,
+				Audience:         k8sauth.SidecarBrokerTokenAudience,
+				Namespace:        namespace,
+				GatewayNamespace: gatewayNamespace,
+				Logger:           logger,
 			}, next)
 		},
 	}
@@ -809,11 +812,12 @@ func main() {
 	}
 
 	bound := middleware.NewTenantBindingMiddleware(middleware.TenantBindingMiddlewareOptions{
-		Reviewer:  reviewers.Tenant,
-		Store:     tenantAdapter,
-		Namespace: namespace,
-		Metrics:   metrics,
-		Logger:    logger,
+		Reviewer:         reviewers.Tenant,
+		Store:            tenantAdapter,
+		Namespace:        namespace,
+		GatewayNamespace: gatewayNamespace,
+		Metrics:          metrics,
+		Logger:           logger,
 	}, wsRouter)
 
 	appHandler := server.Wrap(bound, server.Options{

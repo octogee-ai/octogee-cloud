@@ -1,5 +1,6 @@
 {{- include "octogee-gateway.requireIdentity" . -}}
 {{- $revision := include "octogee-gateway.revisionId" . -}}
+{{- $controlPlaneNs := include "octogee-gateway.controlPlaneNamespace" . -}}
 {{- $tier := include "octogee-gateway.effectiveTier" . -}}
 {{- $preset := index .Values.tiers $tier -}}
 {{- $gatewayClass := include "octogee-gateway.gatewayClass" . -}}
@@ -316,6 +317,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: CONTROL_PLANE_NAMESPACE
+              value: {{ $controlPlaneNs | quote }}
             - name: POD_UID
               valueFrom:
                 fieldRef:
@@ -366,7 +369,7 @@ spec:
             {{- end }}
             - name: GATEWAY_CLASS
               value: {{ $gatewayClass | quote }}
-            {{- $llmBrokerUrl := .Values.env.llmBrokerUrl | default (printf "http://llm-broker.%s.svc.cluster.local:3010" .Release.Namespace) }}
+            {{- $llmBrokerUrl := .Values.env.llmBrokerUrl | default (printf "http://llm-broker.%s.svc.cluster.local:3010" $controlPlaneNs) }}
             # Every class routes anthropic through the LLM broker — no provider key
             # is served from a pod to api.anthropic.com directly. The base URL is
             # pod-level for all; pre-boot-config.ts syncs it into
@@ -412,11 +415,11 @@ spec:
             - name: GITHUB_ORG
               value: {{ .Values.env.githubOrg | quote }}
             - name: MM_URL
-              value: {{ .Values.env.mmUrl | default (printf "http://mattermost.%s.svc.cluster.local:8065" .Release.Namespace) | quote }}
+              value: {{ .Values.env.mmUrl | default (printf "http://mattermost.%s.svc.cluster.local:8065" $controlPlaneNs) | quote }}
             - name: MM_SITE_URL
-              value: {{ .Values.env.mmSiteUrl | default .Values.env.mmUrl | default (printf "http://mattermost.%s.svc.cluster.local:8065" .Release.Namespace) | quote }}
+              value: {{ .Values.env.mmSiteUrl | default .Values.env.mmUrl | default (printf "http://mattermost.%s.svc.cluster.local:8065" $controlPlaneNs) | quote }}
             - name: MM_INTERACTIONS_CALLBACK_BASE_URL
-              value: {{ .Values.env.mmInteractionsCallbackBaseUrl | default (printf "http://mattermost-callback-router.%s.svc.cluster.local:3001/internal/openclaw/mattermost/%s" .Release.Namespace .Values.gatewayId) | quote }}
+              value: {{ .Values.env.mmInteractionsCallbackBaseUrl | default (printf "http://mattermost-callback-router.%s.svc.cluster.local:3001/internal/openclaw/mattermost/%s" $controlPlaneNs .Values.gatewayId) | quote }}
             - name: MM_INTERACTIONS_ALLOWED_SOURCE_IPS
               value: "127.0.0.1"
             - name: MM_REPLY_TO_MODE
@@ -424,9 +427,9 @@ spec:
             - name: MM_STREAMING_MODE
               value: {{ .Values.env.mmStreamingMode | quote }}
             - name: GIT_API_URL
-              value: {{ .Values.env.gitApiUrl | default (printf "http://octogee-gitea-http.%s.svc.cluster.local:3000/api/v1" .Release.Namespace) | quote }}
+              value: {{ .Values.env.gitApiUrl | default (printf "http://octogee-gitea-http.%s.svc.cluster.local:3000/api/v1" $controlPlaneNs) | quote }}
             - name: GIT_SSH_HOST
-              value: {{ .Values.env.gitSshHost | default (printf "octogee-gitea-ssh.%s.svc.cluster.local" .Release.Namespace) | quote }}
+              value: {{ .Values.env.gitSshHost | default (printf "octogee-gitea-ssh.%s.svc.cluster.local" $controlPlaneNs) | quote }}
             - name: API_PUBLIC_URL
               value: {{ .Values.env.apiPublicUrl | quote }}
             - name: APP_URL
@@ -459,9 +462,9 @@ spec:
             # presents only its projected gateway KSA token; octogee-api
             # TokenReview + tenant enforcement bind it back to this gateway.
             - name: GITEA_ADMIN_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             - name: FLEET_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             - name: OCTOGEE_API_SA_TOKEN_PATH
               value: "/var/run/secrets/octogee-gateway-broker/token"
             - name: OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH
@@ -692,6 +695,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: CONTROL_PLANE_NAMESPACE
+              value: {{ $controlPlaneNs | quote }}
             - name: K8S_SERVICE_ACCOUNT_NAME
               value: {{ include "octogee-gateway.serviceAccountName" . | quote }}
             - name: OPENCLAW_GATEWAY_URL
@@ -712,7 +717,7 @@ spec:
             - name: OPENCLAW_DASHBOARD_BRIDGE_ENABLED
               value: "true"
             - name: OPENCLAW_CONTROL_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             {{- end }}
             - name: GATEWAY_ID
               value: {{ .Values.gatewayId | quote }}
@@ -761,13 +766,13 @@ spec:
             - name: MM_PUBLIC_URL
               value: {{ .Values.env.mmInternalUrl | quote }}
             - name: OPENCLAW_RUNTIME_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             - name: CONNECTOR_TOKEN_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             - name: WORKSPACE_COMMIT_PROOF_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             - name: FLEET_BROKER_URL
-              value: {{ .Values.fleetBrokerUrl | default (printf "http://octogee-api.%s.svc.cluster.local:3001" .Release.Namespace) | quote }}
+              value: {{ .Values.fleetBrokerUrl | default (printf "http://octogee-api.%s.svc.cluster.local:3001" $controlPlaneNs) | quote }}
             - name: OCTOGEE_API_SA_TOKEN_PATH
               value: "/var/run/secrets/octogee-api/token"
             - name: OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH

@@ -455,3 +455,72 @@ func TestIsAllowedWSOrigin(t *testing.T) {
 		t.Fatal("expected unlisted/localhost/missing origins rejected when OCTOGEE_ALLOWED_WS_ORIGINS is set")
 	}
 }
+
+func TestControlPlaneNamespaceBrokerURLAndInternalAuth(t *testing.T) {
+	dir := t.TempDir()
+	tokPath := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokPath, []byte("projected-sa-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{
+		"K8S_NAMESPACE":             "control-plane-gateways",
+		"CONTROL_PLANE_NAMESPACE":   "control-plane",
+		"GATEWAY_CLASS":             "isolated",
+		"GATEWAY_PROFILE":           "isolated",
+		"GATEWAY_ID":                "gw-alice",
+		"K8S_SERVICE_ACCOUNT_NAME":  "octogee-gw-gw-alice",
+		"OCTOGEE_API_SA_TOKEN_PATH": tokPath,
+	}
+	getenv := func(k string) string { return env[k] }
+
+	u, err := TrustedBrokerBaseURL("http://octogee-api.control-plane.svc.cluster.local:3001/", getenv)
+	if err != nil || u != "http://octogee-api.control-plane.svc.cluster.local:3001" {
+		t.Fatalf("expected control-plane broker URL to be trusted, got u=%q err=%v", u, err)
+	}
+	if _, err := TrustedBrokerBaseURL("http://octogee-api.control-plane-gateways.svc.cluster.local:3001", getenv); err == nil {
+		t.Fatal("expected gateway-namespace broker URL to be rejected when CONTROL_PLANE_NAMESPACE is set")
+	}
+	if _, err := TrustedBrokerBaseURL("http://octogee-api.unrelated-ns.svc.cluster.local:3001", getenv); err == nil {
+		t.Fatal("expected unrelated namespace broker URL to be rejected")
+	}
+	// Falls back to K8S_NAMESPACE only when CONTROL_PLANE_NAMESPACE is unset/blank.
+	fallbackGetenv := func(k string) string {
+		if k == "CONTROL_PLANE_NAMESPACE" {
+			return "   "
+		}
+		return env[k]
+	}
+	if u, err := TrustedBrokerBaseURL("http://octogee-api.control-plane-gateways.svc.cluster.local:3001", fallbackGetenv); err != nil || u != "http://octogee-api.control-plane-gateways.svc.cluster.local:3001" {
+		t.Fatalf("expected K8S_NAMESPACE fallback when CONTROL_PLANE_NAMESPACE is blank, got u=%q err=%v", u, err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		namespace string
+		saName    string
+		want      bool
+	}{
+		{"control-plane octogee-api allowed", "control-plane", "octogee-api", true},
+		{"gateway-ns spoofing octogee-api denied", "control-plane-gateways", "octogee-api", false},
+		{"own gateway SA in gateway-ns allowed", "control-plane-gateways", "octogee-gw-gw-alice", true},
+		{"own gateway SA in control-plane denied", "control-plane", "octogee-gw-gw-alice", false},
+		{"other gateway SA in gateway-ns denied", "control-plane-gateways", "octogee-gw-gw-bob", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, err := IsValidGatewayInternalAuth(t.Context(), "caller-token", InternalAuthOptions{
+				Getenv: getenv,
+				Reviewer: func(_ context.Context, _ string) (ReviewResult, error) {
+					return ReviewResult{
+						Authenticated: true,
+						Namespace:     tc.namespace,
+						SAName:        tc.saName,
+						Audiences:     []string{TokenReviewAudience},
+					}, nil
+				},
+			})
+			if err != nil || ok != tc.want {
+				t.Fatalf("got ok=%v err=%v, want ok=%v", ok, err, tc.want)
+			}
+		})
+	}
+}
