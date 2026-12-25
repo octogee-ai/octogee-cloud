@@ -321,6 +321,13 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 		if err != nil {
 			return nil, err
 		}
+		if !fenced && u.Fences.PendingNativeSchedulerRetirement != nil {
+			moves, err := tx.ListOperationsForUID(ctx, s.uid, "migrate-user", []string{"running"})
+			if err != nil {
+				return nil, err
+			}
+			fenced = len(moves) > 0
+		}
 		for _, row := range owned {
 			if !fenced && row.Kind == "agent" && (deleted(row) || !configured[row.AgentID] && !archived[row.AgentID]) {
 				if err := tx.deleteAnchor(ctx, s.uid, anchorKey(row)); err != nil {

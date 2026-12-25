@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
@@ -134,18 +132,20 @@ func TestPostgresGatewayReportCannotBringBackADeletedProjectsAgent(t *testing.T)
 		},
 		"report during the removal": func(f *reportedRemoval) {
 			ctx, must := f.Context(), mustSucceed(f.T)
-			var blocker pgx.Tx
+			blocker, err := f.db.Pool().Begin(ctx)
+			must(err)
+			var running sync.WaitGroup
+			defer running.Wait()
+			defer func() { _ = blocker.Rollback(ctx) }()
 			f.onRepoDelete = func() {
-				var err error
-				blocker, err = f.db.Pool().Begin(ctx)
-				must(err)
-				_, err = blocker.Exec(ctx, "SELECT 1 FROM "+f.db.Schema()+".workspace_projects FOR UPDATE")
-				must(err)
+				if _, err := blocker.Exec(ctx, "SELECT 1 FROM "+f.db.Schema()+".workspace_projects FOR UPDATE"); err != nil {
+					f.Error(err)
+				}
 			}
-			removed, reported := make(chan struct{}), make(chan struct{})
-			go func() { defer close(removed); f.delete() }()
+			reported := make(chan struct{})
+			running.Go(f.delete)
 			waitForLock(f.T, f.db, 1, func() bool { return false })
-			go func() { defer close(reported); f.report(func() {}) }()
+			running.Go(func() { defer close(reported); f.report(func() {}) })
 			waitForLock(f.T, f.db, 2, func() bool {
 				select {
 				case <-reported:
@@ -154,9 +154,6 @@ func TestPostgresGatewayReportCannotBringBackADeletedProjectsAgent(t *testing.T)
 					return false
 				}
 			})
-			must(blocker.Rollback(ctx))
-			<-removed
-			<-reported
 		},
 	}
 	for name, overlap := range overlaps {

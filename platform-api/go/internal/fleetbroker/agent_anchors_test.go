@@ -14,6 +14,7 @@ import (
 )
 
 type anchorFixture struct {
+	running []platformstate.OperationRecord
 	*recoveryFixture
 	rows    []agentRow
 	patches int
@@ -98,6 +99,10 @@ func TestAgentAnchorRoundtrip(t *testing.T) {
 	body["slug"] = "bob"
 	call("read", 403)
 }
+func (f *anchorFixture) ListOperationsForUID(context.Context, string, string, []string) ([]platformstate.OperationRecord, error) {
+	return f.running, nil
+}
+
 func TestSharedReportCleansUpUnlessTheUserIsBusy(t *testing.T) {
 	const gone, archived, added = "octogee-alice-proj-gone-coach", "octogee-alice-proj-archived-coach", "octogee-alice-proj-added-coach"
 	cutover := int64(10)
@@ -108,14 +113,16 @@ func TestSharedReportCleansUpUnlessTheUserIsBusy(t *testing.T) {
 	for name, tc := range map[string]struct {
 		fences platformstate.UserFences
 		op     *platformstate.OperationRecord
+		moving bool
 		cleans bool
 	}{
-		"no fence":            {cleans: true},
-		"finished return":     {fences: platformstate.UserFences{PendingNativeSchedulerRetirement: receipt}, op: returned("succeeded"), cleans: true},
-		"expired return":      {fences: platformstate.UserFences{PendingNativeSchedulerRetirement: receipt}, cleans: true},
-		"return still runs":   {fences: platformstate.UserFences{PendingNativeSchedulerRetirement: receipt}, op: returned("running")},
-		"move starts":         {fences: platformstate.UserFences{Migration: recoveryObject{"operationId": "move"}}},
-		"computer recovering": {fences: platformstate.UserFences{ComputerRecovery: recoveryObject{"operationId": "recovery"}}},
+		"no fence":                     {cleans: true},
+		"finished return":              {fences: platformstate.UserFences{PendingNativeSchedulerRetirement: receipt}, op: returned("succeeded"), cleans: true},
+		"expired return":               {fences: platformstate.UserFences{PendingNativeSchedulerRetirement: receipt}, cleans: true},
+		"later move after its cutover": {fences: platformstate.UserFences{PendingNativeSchedulerRetirement: receipt}, op: returned("succeeded"), moving: true},
+		"return still runs":            {fences: platformstate.UserFences{PendingNativeSchedulerRetirement: receipt}, op: returned("running")},
+		"move starts":                  {fences: platformstate.UserFences{Migration: recoveryObject{"operationId": "move"}}},
+		"computer recovering":          {fences: platformstate.UserFences{ComputerRecovery: recoveryObject{"operationId": "recovery"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store, b := snapshotFixture()
@@ -126,6 +133,9 @@ func TestSharedReportCleansUpUnlessTheUserIsBusy(t *testing.T) {
 				{WorkspaceSlug: "alice", ProjectSlug: "added", OwnerUID: "u1", Agent: recoveryObject{"enabled": true}},
 			}}
 			f := &anchorFixture{recoveryFixture: &recoveryFixture{mockFleetStore: store, operation: tc.op}}
+			if tc.moving {
+				f.running = []platformstate.OperationRecord{{ID: "later", Kind: "migrate-user", Status: "running", CutoverCommittedAt: &cutover}}
+			}
 			gateway, epoch := "gw1", 2
 			for i, id := range []string{gone, archived} {
 				f.rows = append(f.rows, agentRow{Kind: "agent", AgentID: id, StoreID: asObject(testAnchor(strconv.Itoa(i+3), ""))["storeId"].(string), Schema: "kept", GatewayID: &gateway, AssignmentEpoch: &epoch})
