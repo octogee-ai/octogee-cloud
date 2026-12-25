@@ -135,7 +135,7 @@ describe("dependency inventory", () => {
     const [target] = deploymentTargetsForEnvironment("prod");
     const projectRegistry = `${target.artifactRegistryLocation}-docker.pkg.dev/${target.artifactRegistryProjectId}`;
     const runtimeImage = `${projectRegistry}/octogee-gateway-runtime/octogee-gateway`;
-    const privateImage = `${projectRegistry}/octogee-product-private/product-api`;
+    const siblingImage = `${projectRegistry}/another-repository/app`;
     const externalImage = `${target.artifactRegistryLocation}-docker.pkg.dev/external-project/public/app`;
     const root = mkdtempSync(path.join(tmpdir(), "octogee-split-ar-inventory-"));
     try {
@@ -144,9 +144,9 @@ describe("dependency inventory", () => {
         "  image:",
         `    repository: ${runtimeImage}`,
         "    tag: latest",
-        "private:",
+        "sibling:",
         "  image:",
-        `    repository: ${privateImage}`,
+        `    repository: ${siblingImage}`,
         "    tag: latest",
         "external:",
         "  image:",
@@ -173,7 +173,7 @@ describe("dependency inventory", () => {
         expect.objectContaining({
           referenceKind: "container-image",
           path: "values.yaml",
-          rawValue: `${privateImage}:latest`,
+          rawValue: `${siblingImage}:latest`,
           reason: "internal-artifact-registry",
         }),
       ]));
