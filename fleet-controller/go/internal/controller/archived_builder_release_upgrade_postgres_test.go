@@ -21,9 +21,11 @@ import (
 
 type archivedUpgradeVM struct {
 	*firstVMFixture
-	uid, id  string
-	snapshot map[string]any
-	gone     bool
+	uid, id         string
+	snapshot        map[string]any
+	gone            bool
+	starts          int
+	publishedImages []string
 }
 
 func (v *archivedUpgradeVM) Get(context.Context, string, string) (*compute.VmDescription, error) {
@@ -31,6 +33,25 @@ func (v *archivedUpgradeVM) Get(context.Context, string, string) (*compute.VmDes
 		return nil, nil
 	}
 	return &v.state, nil
+}
+
+func (v *archivedUpgradeVM) Start(_ context.Context, zone, name string) error {
+	if v.gone || zone != v.state.Zone || name != v.state.Name {
+		return errComputerChanged
+	}
+	v.starts++
+	v.state.Status = "RUNNING"
+	v.state.LastStartTimestamp = time.UnixMilli(250).UTC().Format(time.RFC3339Nano)
+	return nil
+}
+
+func (v *archivedUpgradeVM) PublishGuestImage(_ context.Context, vm compute.VmDescription, gatewayID, ownerUID, image string) error {
+	if v.gone || vm.ID != v.state.ID || gatewayID != v.id || ownerUID != v.uid {
+		return errComputerChanged
+	}
+	v.state.Metadata["gateway-image"] = image
+	v.publishedImages = append(v.publishedImages, image)
+	return nil
 }
 
 func (v *archivedUpgradeVM) VerifiedGuestDisks(context.Context, compute.VmDescription, string, string) (compute.GuestDisks, error) {
@@ -192,7 +213,7 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 		t.Helper()
 		type rec = map[string]any
 		uid, slug := "u-archup-"+suffix, "archup"+suffix
-		id, from := "gw-archup-"+suffix, "shared-archup-"+suffix
+		id, from := "gw-archup-"+suffix, "shared-archup"+suffix
 		archiveOp := "archive-" + suffix
 		now := int64(200)
 
@@ -430,5 +451,239 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 
 	t.Run("already matching archived builder stays unchanged and passes activation", func(t *testing.T) {
 		runCase(t, "match", runtimePayload, runtimePayload, 1, runtimeRepo+"/octogee-gateway-builder:"+runtimeTag+"@"+runtimeDigest)
+	})
+
+	t.Run("failed activation after restored VM creation recovers on next generation", func(t *testing.T) {
+		type rec = map[string]any
+		const (
+			uid, slug = "u-archup-rec", "archuprec"
+			id, from  = "gw-archup-rec", "shared-archuprec"
+			archiveOp = "archive-rec"
+			v3Tag     = "9255fd2-oc2026.12.26"
+		)
+		v3Digest := "sha256:" + strings.Repeat("3", 64)
+		v3SHA := strings.Repeat("c", 40)
+		runtimeV3Payload := archivedBuilderPayload(runtimeRepo, v3Tag, v3Digest, v3SHA)
+
+		now := int64(200)
+		origDisk := rec{
+			"id": "11", "projectId": "project", "zone": "zone", "name": "original-rec",
+			"source": "projects/project/zones/zone/disks/original-rec", "sizeGb": float64(30), "diskType": "pd-balanced",
+		}
+		snap := rec{
+			"projectId": "project", "name": "home-archive-" + archiveOp,
+			"sourceDisk": origDisk["source"], "sourceDiskId": origDisk["id"], "id": "246", "sizeGb": 30,
+		}
+		vmSpec := rec{
+			"zones": []any{"zone"}, "machineType": "e2-standard-4", "provisioningModel": "STANDARD",
+			"diskSizeGb": 40, "bootDiskType": "pd-balanced", "homeDiskSizeGb": 30,
+			"subnetwork": "fixture", "imageFamily": "family", "desktop": "x11", "serviceAccountEmail": "fixture",
+		}
+
+		check(db.Gateways.CreateRoot(ctx, rec{
+			"gatewayId": from, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture",
+			"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running",
+			"configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard",
+		}))
+		check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
+			GatewayID: from, Release: 1, CreatedAt: 1, CreatedBy: "fixture",
+			Payload: runtimePayload, PayloadHash: helm.CanonicalFingerprint(runtimePayload),
+		}))
+		check(db.Gateways.CreateRoot(ctx, rec{
+			"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture",
+			"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "paused",
+			"configSchemaVersion": 1, "gatewayClass": "isolated", "profile": "isolated", "imageProfile": "isolated",
+			"sizingTier": "s", "sizingProfile": "small", "ownerUid": uid, "builderSlug": slug,
+			"allocation": rec{"kind": "disposable-builder", "schemaVersion": 1, "leaseId": "lease-1", "generation": 1, "claimedByUid": uid},
+		}))
+		check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
+			GatewayID: id, Release: 1, CreatedAt: 1, CreatedBy: "fixture",
+			Payload: legacyPayload, PayloadHash: helm.CanonicalFingerprint(legacyPayload),
+		}))
+		check(db.Gateways.PutVMRuntime(ctx, id, rec{
+			"gatewayId": id, "builderIdentity": rec{"ownerUid": uid, "builderSlug": slug, "leaseId": "lease-1", "generation": 1},
+		}))
+		check(db.FleetRegistry.Create(ctx, rec{
+			"gatewayId": id, "runtime": "gce-vm", "createdAt": 1, "release": 1, "lifecycle": "serving",
+			"helm": rec{}, "lastError": rec{}, "heartbeat": rec{}, "vmSpec": vmSpec,
+		}))
+		check(db.Journal.CreateOperation(ctx, rec{
+			"id": archiveOp, "kind": "gateway-vm", "status": "succeeded", "createdAt": 10, "createdBy": "fixture",
+			"gatewayId": id, "inputUid": uid, "steps": []any{},
+			"input":  rec{"action": "archive", "uid": uid, "gatewayId": id},
+			"output": rec{"zeroProvisionedDisks": true},
+		}))
+		check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
+		check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: rec{"name": "Rec"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+		check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{
+			GatewayID: from, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1,
+		}))
+		check(db.Users.Patch(ctx, uid, rec{
+			"gateway":  rec{"gatewayId": from, "gatewayAssignedAt": 1},
+			"openclaw": rec{"status": "complete"},
+			"home": rec{
+				"homeDisk": origDisk,
+				"homeArchive": rec{
+					"phase": "archived", "operationId": archiveOp, "gatewayId": id, "desktop": "x11",
+					"snapshot": snap,
+				},
+				"homeMigration": rec{
+					"phase":       "complete",
+					"preparedFor": rec{"leaseId": "lease-2", "generation": 2, "sizingKey": "small"},
+				},
+			},
+		}, nil))
+		check(db.Users.SetActivationLease(ctx, uid, rec{
+			"leaseId": "lease-2", "generation": 2, "status": "requested", "builderSlug": slug,
+			"sourceGatewayId": from, "sourceAssignmentEpoch": 1, "entitlementTier": "small", "sizingTier": "s",
+		}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+
+		vm := &archivedUpgradeVM{
+			firstVMFixture: &firstVMFixture{home: origDisk, retained: true},
+			uid:            uid,
+			id:             id,
+			snapshot:       snap,
+			gone:           true,
+		}
+		d := &deploymentReconciler{
+			store:              db,
+			k8s:                kube.NewClient("fixture", &vmChartTransport{}),
+			vm:                 vm,
+			chart:              "../../../../charts/octogee-gateway",
+			chartFP:            strings.Repeat("1", 64),
+			namespace:          "fixture",
+			releaseEnvironment: "test",
+			now:                func() time.Time { return time.UnixMilli(now) },
+			env: map[string]string{
+				"GATEWAY_VALUES_FILE":            values,
+				"GATEWAY_VM_KUBERNETES_CA_PATH":  ca,
+				"GATEWAY_VM_KUBERNETES_API_HOST": "10.0.0.2",
+				"GATEWAY_COMPUTE_PROJECT_ID":     "project",
+				"GATEWAY_VM_SPEC_JSON":           `{"desktop":"x11","serviceAccountEmail":"fixture","zones":["zone"],"imageFamily":"family","subnetwork":"fixture"}`,
+			},
+		}
+		d.beforeWrite = d.checkWrite
+
+		srv := adminapi.NewServer(adminapi.ServerDeps{
+			Store:              db,
+			InternalServiceKey: "fixture",
+			Now:                func() time.Time { return time.UnixMilli(now) },
+			ReadSizingKey:      func(context.Context, string) (string, error) { return "small", nil },
+		})
+		defer srv.Shutdown(context.Background())
+
+		alloc := func(lease string, gen int) {
+			t.Helper()
+			req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/isolated-gateway/allocate", strings.NewReader(fmt.Sprintf(
+				`{"leaseId":%q,"generation":%d,"sourceGatewayId":%q,"sourceAssignmentEpoch":1,"sizingKey":"small","sizingTier":"s"}`, lease, gen, from,
+			)))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Internal-Service-Key", "fixture")
+			w := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(w, req)
+			if w.Code != 200 || !strings.Contains(w.Body.String(), `"outcome":"resumed"`) {
+				t.Fatalf("allocate %s g%d failed: %d %s", lease, gen, w.Code, w.Body.String())
+			}
+		}
+
+		// 1. Lease 2 appends release 2 and firstBoot creates VM 731 (homeArchive phase -> restored), but activation fails before admission.
+		alloc("lease-2", 2)
+		root, err := db.Gateways.GetRoot(ctx, id)
+		check(err)
+		rt, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		check(d.observeVM(ctx, *root, rt))
+		if vm.writes != 1 {
+			t.Fatalf("expected 1 VM creation, got %d", vm.writes)
+		}
+
+		// Pause gateway, stop VM, record activation-failed receipt, and roll Shared to v3 before generation 3 wakes.
+		vm.state.Status = "TERMINATED"
+		check(db.FleetRegistry.Patch(ctx, id, rec{
+			"vm":         rec{"instanceId": "731", "instanceName": vm.state.Name, "zone": "zone", "internalIp": "10.1.1.3", "status": "TERMINATED", "startedAt": 100},
+			"vmInstance": rec{"ownerUid": uid, "builderSlug": slug, "replicas": 0},
+		}, nil))
+		check(db.Gateways.PatchRoot(ctx, id, rec{"desiredStatus": "paused"}, nil))
+		check(db.Users.CreatePlacementReceipt(ctx, uid, rec{
+			"leaseId": "lease-2", "generation": 2, "kind": "activation-failed", "at": 210,
+			"builderSlug": slug, "cause": "activity", "sizingTier": "s", "entitlementTier": "small",
+			"gatewayId": id, "sharedGatewayId": from, "requestedAt": 200, "wakeDurationMs": 10,
+			"operatorTerminated": false,
+		}))
+		_, err = db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
+			GatewayID: from, ExpectedLatestRelease: 1, CreatedAt: 220, CreatedBy: "fixture",
+			Payload: runtimeV3Payload, PayloadHash: helm.CanonicalFingerprint(runtimeV3Payload),
+			Activate: true, UpdatedBy: "fixture",
+		})
+		check(err)
+		check(db.Gateways.PatchRoot(ctx, from, rec{"liveRelease": 2}, nil))
+		check(db.Users.Patch(ctx, uid, rec{"home": rec{
+			"homeMigration": rec{"phase": "complete", "preparedFor": rec{"leaseId": "lease-3", "generation": 3, "sizingKey": "small"}},
+		}}, nil))
+		check(db.Users.SetActivationLease(ctx, uid, rec{
+			"leaseId": "lease-3", "generation": 3, "status": "requested", "builderSlug": slug,
+			"sourceGatewayId": from, "sourceAssignmentEpoch": 1, "entitlementTier": "small", "sizingTier": "s",
+		}, platformstate.ActivationLeaseFence{Statuses: []string{"provisioning"}}))
+
+		// 2. Lease 3 allocates cleanly onto the same restored VM, appending release 3.
+		now = 240
+		alloc("lease-3", 3)
+		// Idempotent replay of lease 3 must also succeed.
+		alloc("lease-3", 3)
+		root, err = db.Gateways.GetRoot(ctx, id)
+		check(err)
+		if root.DesiredRelease != 3 || root.LatestRelease != 3 || root.LiveRelease == nil || *root.LiveRelease != 1 {
+			t.Fatalf("expected desired/latest=3 live=1 after restored-upgrade retry, got %+v", root)
+		}
+
+		// 3. First observeVM starts the stopped VM, updates gateway-image metadata to v3, and restages VMRuntime for lease 3 / release 3.
+		rt, err = db.FleetRegistry.Get(ctx, id)
+		check(err)
+		if err := d.observeVM(ctx, *root, rt); err == nil || !strings.Contains(err.Error(), "waiting for first guest boot proof") {
+			t.Fatalf("expected waiting for first guest boot proof after restaging, got %v", err)
+		}
+		wantV3Ref := runtimeRepo + "/octogee-gateway-builder@" + v3Digest
+		if vm.starts != 1 || vm.writes != 1 || len(vm.publishedImages) != 1 || vm.publishedImages[0] != wantV3Ref {
+			t.Fatalf("expected restored VM restart + metadata publish without recreating VM: starts=%d writes=%d published=%v", vm.starts, vm.writes, vm.publishedImages)
+		}
+
+		// 4. Guest reports v3 images + held prelaunch for generation 3 -> observeVM admits release 3.
+		now = 260
+		check(db.FleetRegistry.Patch(ctx, id, rec{
+			"vmImages":             rec{"instanceId": "731", "observedAt": now, "containers": guestContainerChecks(runtimeRepo, v3Tag, v3Digest)},
+			"openclawHealthyBuild": v3SHA,
+			"heartbeat": rec{
+				"status": "booting", "startedAt": now, "lastHeartbeatAt": now, "mountedCustomers": []any{},
+				"configuredBuilder": rec{"state": "claimed", "generation": 3},
+				"openclawProcess":   rec{"state": "held"},
+			},
+		}, nil))
+		root, err = db.Gateways.GetRoot(ctx, id)
+		check(err)
+		rt, err = db.FleetRegistry.Get(ctx, id)
+		check(err)
+		check(d.observeVM(ctx, *root, rt))
+
+		root, err = db.Gateways.GetRoot(ctx, id)
+		check(err)
+		rt, err = db.FleetRegistry.Get(ctx, id)
+		check(err)
+		if root.LiveRelease == nil || *root.LiveRelease != 3 || rt.Release != 3 || rt.Lifecycle != "serving" {
+			t.Fatalf("restored-upgrade retry was not admitted: live=%v desired=%d rt.Release=%d lifecycle=%s", root.LiveRelease, root.DesiredRelease, rt.Release, rt.Lifecycle)
+		}
+
+		// 5. Activation checks pass for generation 3.
+		activationID := fmt.Sprintf("builder-activate-%s-g3", id)
+		pod, err := d.isolatedEndpoint(ctx, *root, true, "mig-"+activationID)
+		check(err)
+		if pod.ObservedGatewayImage != wantV3Ref || pod.ObservedEdgeImage != runtimeRepo+"/gateway-edge@"+v3Digest {
+			t.Fatalf("unexpected isolatedEndpoint images after restored-upgrade recovery: %+v", pod)
+		}
+		move := adminapi.PlacementMove{
+			UID: uid, Slug: slug, From: from, To: id, ID: activationID, Source: "builder-activation-lease",
+		}
+		if _, err := move.Enqueue(ctx, db, now, false); err != nil {
+			t.Fatalf("activation move admission failed after restored-upgrade recovery: %v", err)
+		}
 	})
 }

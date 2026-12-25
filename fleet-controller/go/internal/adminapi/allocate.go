@@ -353,7 +353,16 @@ func archivedReleaseUpgrade(root *platformstate.GatewayRoot, u *platformstate.Pl
 	switch a["phase"] {
 	case "archived":
 		return true
-	case "restoring", "restored":
+	case "restoring":
+		if a["targetGatewayId"] != root.GatewayID {
+			return false
+		}
+		if a["leaseId"] == lease && rollbackNumber(a["generation"]) == int64(generation) {
+			return true
+		}
+		return root.Allocation != nil && root.Allocation.LeaseID == lease && root.Allocation.Generation == generation &&
+			rollbackNumber(a["generation"]) > 0 && rollbackNumber(a["generation"]) < int64(generation)
+	case "restored":
 		return a["targetGatewayId"] == root.GatewayID && a["leaseId"] == lease && rollbackNumber(a["generation"]) == int64(generation)
 	default:
 		return false
@@ -384,7 +393,12 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 	}
 	id, a := parked.GatewayID, parked.Allocation
 	archived := (u.Home.HomeArchive["phase"] == "archived" || u.Home.HomeArchive["phase"] == "restoring") && u.Home.HomeArchive["gatewayId"] == id
-	releaseOK := parked.LiveRelease != nil && (*parked.LiveRelease == parked.DesiredRelease || archived && *parked.LiveRelease < parked.DesiredRelease && parked.DesiredRelease == parked.LatestRelease)
+	restoredUpgrade := u.Home.HomeArchive != nil && u.Home.HomeArchive["phase"] == "restored" &&
+		u.Home.HomeArchive["gatewayId"] == id && u.Home.HomeArchive["targetGatewayId"] == id &&
+		u.Home.HomeArchive["releaseProvenForActivation"] == nil &&
+		u.Home.HomeArchive["leaseId"] == a.LeaseID && rollbackNumber(u.Home.HomeArchive["generation"]) == int64(a.Generation) &&
+		parked.LiveRelease != nil && *parked.LiveRelease < parked.DesiredRelease && parked.DesiredRelease == parked.LatestRelease
+	releaseOK := parked.LiveRelease != nil && (*parked.LiveRelease == parked.DesiredRelease || (archived || restoredUpgrade) && *parked.LiveRelease < parked.DesiredRelease && parked.DesiredRelease == parked.LatestRelease)
 	if !ParkedCandidate(parked, u, q.uid) && !(archived && parked.RetirementClaim == nil && parked.RuntimeRestartFence == nil && a.Kind == "disposable-builder" && a.ClaimedByUID == q.uid) || !u.Admitted || ptrStringValue(parked.BuilderSlug) != ptrStringValue(u.Slug) || ptrStringValue(parked.SizingTier) != q.tier || a.EphemeralHomeGiB != nil || a.Generation < 1 || a.Generation >= q.generation || q.parkedID != "" && (id != q.parkedID || q.parkedGen != a.Generation) || !releaseOK {
 		return nil, nil, nil, leaseConflict("parked allocation changed")
 	}
@@ -464,6 +478,39 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 		}
 		if (upgrade != nil || parked.DesiredRelease != *parked.LiveRelease) && rt.Lifecycle != "serving" {
 			return nil, nil, nil, leaseConflict("parked allocation changed")
+		}
+		return parked, supersededPrewarms, upgrade, nil
+	}
+	if restoredUpgrade {
+		if shared == nil || live == nil || rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != *parked.LiveRelease || rt.Lifecycle != "serving" || rt.VM == nil || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != q.uid || rt.VMInstance["builderSlug"] != ptrStringValue(u.Slug) || rt.VM["instanceId"] != u.Home.HomeArchive["restoredInstanceId"] {
+			return nil, nil, nil, leaseConflict("parked allocation changed")
+		}
+		op, err := tx.Journal.GetOperation(ctx, asString(u.Home.HomeArchive["operationId"]))
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if op == nil || op.Kind != "gateway-vm" || op.Status != "succeeded" || op.Input["action"] != "archive" || op.Input["uid"] != q.uid || op.Output["zeroProvisionedDisks"] != true {
+			return nil, nil, nil, leaseConflict("archive disposal unconfirmed")
+		}
+		required := shared.Payload
+		if q.artifact != nil {
+			required = q.artifact
+		} else if shared.PayloadHash != helm.CanonicalFingerprint(shared.Payload) {
+			return nil, nil, nil, leaseConflict("shared source is not settled")
+		}
+		if !SameGuestImages(required, required) {
+			return nil, nil, nil, leaseConflict("isolated release identity unavailable")
+		}
+		desired, err := tx.Gateways.GetRelease(ctx, id, parked.DesiredRelease)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if desired == nil || desired.PayloadHash != helm.CanonicalFingerprint(desired.Payload) {
+			return nil, nil, nil, leaseConflict("parked allocation changed")
+		}
+		var upgrade map[string]any
+		if !SameGuestImages(desired.Payload, required) {
+			upgrade = required
 		}
 		return parked, supersededPrewarms, upgrade, nil
 	}

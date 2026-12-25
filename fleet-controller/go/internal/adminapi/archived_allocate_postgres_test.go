@@ -112,7 +112,7 @@ func TestPostgresAllocateArchivedBuilderReleaseUpgrade(t *testing.T) {
 	seed := func(suffix string, parkedPayload, sharedPayload map[string]any) (uid, slug, sharedID, parkedID string) {
 		t.Helper()
 		uid, slug = "u-arch-"+suffix, "arch"+suffix
-		sharedID, parkedID = "shared-arch-"+suffix, "gw-arch-"+suffix
+		sharedID, parkedID = "shared-arch"+suffix, "gw-arch-"+suffix
 		archiveOp := "archive-op-" + suffix
 		disk := rec{"id": "11", "name": "home-" + suffix, "zone": "zone", "projectId": "project", "source": "projects/project/zones/zone/disks/home-" + suffix, "sizeGb": 30}
 
@@ -298,6 +298,26 @@ func TestPostgresAllocateArchivedBuilderReleaseUpgrade(t *testing.T) {
 			t.Fatalf("expected retry to reuse release 2, got latest=%d desired=%d live=%v", root.LatestRelease, root.DesiredRelease, root.LiveRelease)
 		}
 
+		// Immediate idempotent replay of lease 3 must return resumed.
+		code, out = allocate(uid, "", reqBody("lease-3", 3))
+		if code != 200 || out["outcome"] != "resumed" || out["gatewayId"] != parkedID {
+			t.Fatalf("immediate replay of lease 3 failed: %d %+v", code, out)
+		}
+
+		// Even if homeArchive is still restoring under older generation 2 while root.Allocation already matches lease 3, replay must still return resumed.
+		check(db.Users.Patch(ctx, uid, rec{"home": rec{"homeArchive": restoring}}, nil))
+		code, out = allocate(uid, "", reqBody("lease-3", 3))
+		if code != 200 || out["outcome"] != "resumed" || out["gatewayId"] != parkedID {
+			t.Fatalf("replay with older restoring archive generation failed: %d %+v", code, out)
+		}
+		// Restore rearmed lease 3 state before failing gen 3.
+		rearmed3 := rec{}
+		for k, v := range restoring {
+			rearmed3[k] = v
+		}
+		rearmed3["leaseId"], rearmed3["generation"] = "lease-3", 3
+		check(db.Users.Patch(ctx, uid, rec{"home": rec{"homeArchive": rearmed3}}, nil))
+
 		// Now roll Shared forward to runtimeNewerPayload, fail gen 3, and wake gen 4: must append release 3.
 		_, err = db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
 			GatewayID: sharedID, ExpectedLatestRelease: 1, CreatedAt: now, CreatedBy: "fixture",
@@ -329,6 +349,124 @@ func TestPostgresAllocateArchivedBuilderReleaseUpgrade(t *testing.T) {
 		check(err)
 		if root.LatestRelease != 3 || root.DesiredRelease != 3 || root.LiveRelease == nil || *root.LiveRelease != 1 {
 			t.Fatalf("expected retry onto newer Shared release to append release 3, got latest=%d desired=%d live=%v", root.LatestRelease, root.DesiredRelease, root.LiveRelease)
+		}
+		rel3, err := db.Gateways.GetRelease(ctx, parkedID, 3)
+		check(err)
+		if rel3 == nil || !SameGuestImages(rel3.Payload, runtimeNewerPayload) {
+			t.Fatalf("release 3 did not match newer Shared payload: %+v", rel3)
+		}
+	})
+
+	t.Run("retry after failed activation with restored VM before admission", func(t *testing.T) {
+		uid, slug, sharedID, parkedID := seed("restored", legacyPayload, splitSameDigestPayload)
+		reqBody := func(lease string, gen int) rec {
+			return rec{
+				"leaseId": lease, "generation": gen, "sourceGatewayId": sharedID,
+				"sourceAssignmentEpoch": 1, "sizingKey": "small", "sizingTier": "s",
+			}
+		}
+		code, out := allocate(uid, "", reqBody("lease-2", 2))
+		if code != 200 || out["outcome"] != "resumed" {
+			t.Fatalf("initial wake failed: %d %+v", code, out)
+		}
+
+		// Simulate firstBoot restoring the disk and creating VM 731 (phase=restored), then lease 2 failing before admission (LiveRelease=1, DesiredRelease=2).
+		restoredDisk := rec{
+			"id": "717", "name": "home-restore-717", "zone": "zone", "projectId": "project",
+			"source": "projects/project/zones/zone/disks/home-restore-717", "sizeGb": 30,
+		}
+		u, err := db.Users.Get(ctx, uid)
+		check(err)
+		restored := rec{}
+		for k, v := range u.Home.HomeArchive {
+			restored[k] = v
+		}
+		restored["phase"] = "restored"
+		restored["targetGatewayId"] = parkedID
+		restored["leaseId"] = "lease-2"
+		restored["generation"] = 2
+		restored["restoredInstanceId"] = "731"
+		restored["restoredDisk"] = restoredDisk
+		check(db.FleetRegistry.Patch(ctx, parkedID, rec{
+			"vm":         rec{"instanceId": "731", "instanceName": "octogee-computer-test-" + uid, "zone": "zone", "internalIp": "10.1.1.3", "status": "TERMINATED"},
+			"vmInstance": rec{"ownerUid": uid, "builderSlug": slug, "replicas": 0},
+		}, nil))
+		check(db.Users.Patch(ctx, uid, rec{"home": rec{
+			"homeDisk":      restoredDisk,
+			"homeArchive":   restored,
+			"homeMigration": rec{"phase": "complete", "preparedFor": rec{"leaseId": "lease-3", "generation": 3, "sizingKey": "small"}},
+		}}, nil))
+		check(db.Gateways.PatchRoot(ctx, parkedID, rec{"desiredStatus": "paused"}, nil))
+		check(db.Users.SetActivationLease(ctx, uid, rec{
+			"leaseId": "lease-3", "generation": 3, "status": "requested", "builderSlug": slug,
+			"sourceGatewayId": sharedID, "sourceAssignmentEpoch": 1, "entitlementTier": "small", "sizingTier": "s",
+		}, platformstate.ActivationLeaseFence{Statuses: []string{"provisioning"}}))
+
+		// Without a confirmed activation-failed receipt, rearmRestore must refuse.
+		code, out = allocate(uid, "", reqBody("lease-3", 3))
+		if code != 409 {
+			t.Fatalf("expected 409 without activation-failed receipt, got %d %+v", code, out)
+		}
+
+		// Record activation-failed receipt for lease 2 and retry under lease 3.
+		check(db.Users.CreatePlacementReceipt(ctx, uid, rec{
+			"leaseId": "lease-2", "generation": 2, "kind": "activation-failed", "at": now,
+			"builderSlug": slug, "cause": "activity", "sizingTier": "s", "entitlementTier": "small",
+			"gatewayId": parkedID, "sharedGatewayId": sharedID, "requestedAt": now - 10, "wakeDurationMs": 10,
+			"operatorTerminated": false,
+		}))
+		code, out = allocate(uid, "", reqBody("lease-3", 3))
+		if code != 200 || out["outcome"] != "resumed" || out["gatewayId"] != parkedID {
+			t.Fatalf("restored-upgrade retry wake failed: %d %+v", code, out)
+		}
+		root, err := db.Gateways.GetRoot(ctx, parkedID)
+		check(err)
+		if root.DesiredStatus != "running" || root.LatestRelease != 2 || root.DesiredRelease != 2 || root.LiveRelease == nil || *root.LiveRelease != 1 || root.Allocation.LeaseID != "lease-3" || root.Allocation.Generation != 3 {
+			t.Fatalf("unexpected gateway state after restored-upgrade retry: %+v", root)
+		}
+		u, err = db.Users.Get(ctx, uid)
+		check(err)
+		if u.Home.HomeArchive["phase"] != "restored" || u.Home.HomeArchive["leaseId"] != "lease-3" || rollbackNumber(u.Home.HomeArchive["generation"]) != 3 {
+			t.Fatalf("homeArchive not rearmed for lease 3: %+v", u.Home.HomeArchive)
+		}
+
+		// Immediate idempotent replay of lease 3 succeeds.
+		code, out = allocate(uid, "", reqBody("lease-3", 3))
+		if code != 200 || out["outcome"] != "resumed" || out["gatewayId"] != parkedID {
+			t.Fatalf("replay of restored-upgrade lease 3 failed: %d %+v", code, out)
+		}
+
+		// If Shared rolls forward before another failed retry, gen 4 appends release 3.
+		_, err = db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
+			GatewayID: sharedID, ExpectedLatestRelease: 1, CreatedAt: now, CreatedBy: "fixture",
+			Payload: runtimeNewerPayload, PayloadHash: helm.CanonicalFingerprint(runtimeNewerPayload),
+			Activate: true, UpdatedBy: "fixture",
+		})
+		check(err)
+		check(db.Gateways.PatchRoot(ctx, sharedID, rec{"liveRelease": 2}, nil))
+		check(db.Users.CreatePlacementReceipt(ctx, uid, rec{
+			"leaseId": "lease-3", "generation": 3, "kind": "activation-failed", "at": now + 1,
+			"builderSlug": slug, "cause": "activity", "sizingTier": "s", "entitlementTier": "small",
+			"gatewayId": parkedID, "sharedGatewayId": sharedID, "requestedAt": now, "wakeDurationMs": 1,
+			"operatorTerminated": false,
+		}))
+		check(db.Gateways.PatchRoot(ctx, parkedID, rec{"desiredStatus": "paused"}, nil))
+		check(db.Users.Patch(ctx, uid, rec{"home": rec{
+			"homeMigration": rec{"phase": "complete", "preparedFor": rec{"leaseId": "lease-4", "generation": 4, "sizingKey": "small"}},
+		}}, nil))
+		check(db.Users.SetActivationLease(ctx, uid, rec{
+			"leaseId": "lease-4", "generation": 4, "status": "requested", "builderSlug": slug,
+			"sourceGatewayId": sharedID, "sourceAssignmentEpoch": 1, "entitlementTier": "small", "sizingTier": "s",
+		}, platformstate.ActivationLeaseFence{Statuses: []string{"provisioning"}}))
+
+		code, out = allocate(uid, "", reqBody("lease-4", 4))
+		if code != 200 || out["outcome"] != "resumed" || out["gatewayId"] != parkedID {
+			t.Fatalf("restored-upgrade retry onto newer Shared release failed: %d %+v", code, out)
+		}
+		root, err = db.Gateways.GetRoot(ctx, parkedID)
+		check(err)
+		if root.LatestRelease != 3 || root.DesiredRelease != 3 || root.LiveRelease == nil || *root.LiveRelease != 1 {
+			t.Fatalf("expected restored-upgrade retry to append release 3, got latest=%d desired=%d live=%v", root.LatestRelease, root.DesiredRelease, root.LiveRelease)
 		}
 		rel3, err := db.Gateways.GetRelease(ctx, parkedID, 3)
 		check(err)

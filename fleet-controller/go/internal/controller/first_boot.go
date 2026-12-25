@@ -19,6 +19,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
@@ -644,6 +645,149 @@ func archivedFirstBootUpgrade(root platformstate.GatewayRoot, rt *platformstate.
 	a, l := u.Home.HomeArchive, u.ActivationLease
 	return a != nil && a["phase"] == "restored" && a["gatewayId"] == root.GatewayID && a["targetGatewayId"] == root.GatewayID && a["restoredInstanceId"] == vmID && a["leaseId"] == root.Allocation.LeaseID && number(a["generation"]) == int64(root.Allocation.Generation) &&
 		l["status"] == "provisioning" && l["targetGatewayId"] == root.GatewayID && l["leaseId"] == root.Allocation.LeaseID && number(l["generation"]) == int64(root.Allocation.Generation)
+}
+
+func (d *deploymentReconciler) reconcileArchivedFirstBootUpgrade(ctx context.Context, root platformstate.GatewayRoot, owner *platformstate.PlatformUserRecord, vm *compute.VmDescription) error {
+	id := root.GatewayID
+	rt, err := d.store.FleetRegistry.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if rt == nil || !archivedFirstBootUpgrade(root, rt, owner, vm.ID) {
+		return errors.New("first boot superseded")
+	}
+	verifyUpgradeAuthority := func(tx *platformstate.Store, expectedRelHash string) (*platformstate.FleetRegistryRecord, *platformstate.PlatformUserRecord, error) {
+		current, err := tx.Gateways.GetRoot(ctx, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		live, err := tx.FleetRegistry.Get(ctx, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		user, err := tx.Users.Get(ctx, value(root.OwnerUID))
+		if err != nil {
+			return nil, nil, err
+		}
+		if current == nil || current.Revision != root.Revision || current.DesiredStatus != "running" || current.RetirementClaim != nil || current.RuntimeRestartFence != nil ||
+			live == nil || live.Revision != rt.Revision || live.VM["instanceId"] != vm.ID || live.VMStopOnPark != nil || firstBootRecoveryBlocked(live) ||
+			user == nil || user.Revision != owner.Revision || !archivedFirstBootUpgrade(*current, live, user, vm.ID) ||
+			checkVMStorage(*current, user) != nil || verifiedDisposal(ctx, tx, *current, user) != nil {
+			return nil, nil, errors.New("first boot superseded")
+		}
+		if expectedRelHash != "" {
+			liveRel, err := tx.Gateways.GetRelease(ctx, id, root.DesiredRelease)
+			if err != nil {
+				return nil, nil, err
+			}
+			if liveRel == nil || liveRel.PayloadHash != expectedRelHash {
+				return nil, nil, errors.New("first boot superseded")
+			}
+		}
+		if err := firstSource(ctx, tx, *current, user); err != nil {
+			return nil, nil, err
+		}
+		return live, user, nil
+	}
+	if vm.Status == "TERMINATED" || vm.Status == "SUSPENDED" {
+		check := func(ctx context.Context) error {
+			return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.resume-archived-upgrade", ReadOnly: true}, func(tx *platformstate.Store) error {
+				_, _, err := verifyUpgradeAuthority(tx, "")
+				return err
+			})
+		}
+		vm, err = operateVM(ctx, d.vm, root, *rt, "start", check)
+		if err != nil {
+			return err
+		}
+		if err := d.recordVM(ctx, root, vm, "start"); err != nil {
+			return err
+		}
+		rt, err = d.store.FleetRegistry.Get(ctx, id)
+		if err != nil {
+			return err
+		}
+		if rt == nil {
+			return errors.New("first boot superseded")
+		}
+	}
+	if vm.Status != "RUNNING" {
+		return errors.New("waiting for a running first boot guest")
+	}
+	bridge, err := d.bridgeIP(ctx)
+	if err != nil {
+		return err
+	}
+	rel, err := d.store.Gateways.GetRelease(ctx, id, root.DesiredRelease)
+	if err != nil {
+		return err
+	}
+	if rel == nil || rel.PayloadHash != helm.CanonicalFingerprint(rel.Payload) {
+		return errors.New("VM release unavailable")
+	}
+	previous, prevRev, err := d.store.Gateways.GetVMRuntime(ctx, id)
+	if err != nil {
+		return err
+	}
+	desiredImg, _ := adminapi.GuestImageRefs(rel.Payload)
+	if desiredImg != "" && surge.ImmutableImage(vm.Metadata["gateway-image"]) != desiredImg {
+		updater, ok := d.vm.(guestUpdater)
+		if !ok {
+			return errors.New("VM metadata updater unavailable for archived release upgrade")
+		}
+		if err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.publish-archived-upgrade-image", ReadOnly: true}, func(tx *platformstate.Store) error {
+			_, _, err := verifyUpgradeAuthority(tx, rel.PayloadHash)
+			return err
+		}); err != nil {
+			return err
+		}
+		if err := updater.PublishGuestImage(ctx, *vm, id, *root.OwnerUID, desiredImg); err != nil {
+			return err
+		}
+		vm, err = operateVM(ctx, d.vm, root, *rt, "observe", nil)
+		if err != nil {
+			return err
+		}
+	}
+	if verifyPinnedBundle(root, previous, rel, bridge) != nil {
+		opts, _, err := d.vmReleaseOptions(ctx, root, rt, rel)
+		if err != nil {
+			return err
+		}
+		bundle, err := d.renderVMRelease(ctx, root, rt, owner, opts, bridge, previous)
+		if err != nil {
+			return err
+		}
+		if err := verifyPinnedBundle(root, bundle, rel, bridge); err != nil {
+			return err
+		}
+		if err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.restage-archived-upgrade"}, func(tx *platformstate.Store) error {
+			live, _, err := verifyUpgradeAuthority(tx, rel.PayloadHash)
+			if err != nil {
+				return err
+			}
+			_, curRev, err := tx.Gateways.GetVMRuntime(ctx, id)
+			if err != nil {
+				return err
+			}
+			if curRev != prevRev {
+				return errors.New("first boot superseded")
+			}
+			if err := tx.Gateways.PutVMRuntime(ctx, id, bundle); err != nil {
+				return err
+			}
+			instance := maps.Clone(live.VMInstance)
+			if instance == nil {
+				instance = map[string]any{}
+			}
+			maps.Copy(instance, deploymentInstance(opts, root))
+			return tx.FleetRegistry.Patch(ctx, id, map[string]any{"vmInstance": instance}, &platformstate.FleetRegistryFence{Revision: live.Revision, HasVMInstID: true, VMInstanceID: &vm.ID})
+		}); err != nil {
+			return err
+		}
+		return errors.New("waiting for first guest boot proof")
+	}
+	return d.admitFirstVM(ctx, root, vm)
 }
 
 func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformstate.GatewayRoot, vm *compute.VmDescription) error {

@@ -395,10 +395,7 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 				return err
 			}
 			if archivedFirstBootUpgrade(root, rt, owner, vm.ID) {
-				if vm.Status != "RUNNING" {
-					return errors.New("waiting for a running first boot guest")
-				}
-				return d.admitFirstVM(ctx, root, vm)
+				return d.reconcileArchivedFirstBootUpgrade(ctx, root, owner, vm)
 			}
 		}
 		if root.UpdatedBy != "" && root.LiveRelease != nil {
