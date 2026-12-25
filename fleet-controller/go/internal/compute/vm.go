@@ -379,7 +379,10 @@ func (c *GCEVmClient) Create(ctx context.Context, opts VmCreateOpts) (*VmDescrip
 		"networkInterfaces": []map[string]any{netIface},
 		"labels":            opts.Labels,
 		"metadata":          map[string]any{"items": metaItems},
-		"scheduling":        scheduling, "shieldedInstanceConfig": map[string]bool{"enableSecureBoot": true, "enableVtpm": true, "enableIntegrityMonitoring": true},
+		// octogee-computer uses an unsigned Omarchy/Arch UEFI bootloader (UEFI_COMPATIBLE
+		// without Secure Boot signing); enabling Secure Boot causes GCE UEFI firmware to
+		// reject boot with Status: Security Violation. Keep vTPM and Integrity Monitoring on.
+		"scheduling": scheduling, "shieldedInstanceConfig": map[string]bool{"enableSecureBoot": false, "enableVtpm": true, "enableIntegrityMonitoring": true},
 	}
 	if len(opts.Tags) > 0 {
 		payload["tags"] = map[string]any{"items": opts.Tags}

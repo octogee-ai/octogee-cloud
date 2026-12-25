@@ -245,7 +245,8 @@ func TestVmCreateHardeningAndClaimStandbyCAS(t *testing.T) {
 	httpClient.PollInterval = time.Millisecond
 	vmClient := NewGCEVmClient(httpClient)
 
-	// 1. Create MUST set block-project-ssh-keys="true" and enableSecureBoot=true.
+	// 1. Create MUST set block-project-ssh-keys="true", keep vTPM + integrity monitoring on,
+	//    and leave enableSecureBoot=false because octogee-computer uses an unsigned UEFI bootloader.
 	_, err := vmClient.Create(context.Background(), VmCreateOpts{
 		Name:        "vm-cas",
 		Zone:        "us-central1-a",
@@ -258,8 +259,8 @@ func TestVmCreateHardeningAndClaimStandbyCAS(t *testing.T) {
 	if createdMeta["block-project-ssh-keys"] != "true" {
 		t.Errorf("expected block-project-ssh-keys=true in default VM metadata, got %+v", createdMeta)
 	}
-	if createdShielded["enableSecureBoot"] != true {
-		t.Errorf("expected shieldedInstanceConfig.enableSecureBoot=true, got %+v", createdShielded)
+	if createdShielded["enableSecureBoot"] != false || createdShielded["enableVtpm"] != true || createdShielded["enableIntegrityMonitoring"] != true {
+		t.Errorf("expected shieldedInstanceConfig enableSecureBoot=false, enableVtpm=true, enableIntegrityMonitoring=true, got %+v", createdShielded)
 	}
 
 	// 2. ClaimStandby MUST pass the initial Get's MetadataFingerprint directly to /setMetadata (failing 412 on concurrent mutation)
