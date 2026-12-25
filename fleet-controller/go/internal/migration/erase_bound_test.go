@@ -77,6 +77,10 @@ type fakeEraseTx struct {
 	execs               []string
 }
 
+func (f *fakeEraseTx) Begin(context.Context) (pgx.Tx, error) { return f, nil }
+func (f *fakeEraseTx) Commit(context.Context) error          { return nil }
+func (f *fakeEraseTx) Rollback(context.Context) error        { return nil }
+
 func (f *fakeEraseTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	entry := sql
 	if len(args) > 0 {
