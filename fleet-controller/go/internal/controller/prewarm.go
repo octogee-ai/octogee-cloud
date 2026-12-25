@@ -830,7 +830,7 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 			}
 			return nil
 		}
-		if s.runtime.VM["status"] != "RUNNING" || s.runtime.VM["internalIp"] != vm.InternalIP || s.runtime.VM["stopReason"] != nil {
+		if s.runtime.VM["status"] != "RUNNING" || s.runtime.VM["internalIp"] != vm.InternalIP || s.runtime.VM["stopReason"] != nil || number(s.runtime.VMInstance["replicas"]) != 1 {
 			if err := check(ctx); err != nil {
 				return err
 			}
