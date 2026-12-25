@@ -7,6 +7,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 // SharedInstallationStatus keeps unavailable evidence separate from verified drift.
@@ -163,6 +164,16 @@ func (s *fleetSnapshot) assess(ctx context.Context, tx *platformstate.Store) err
 	for _, root := range s.roots {
 		w.shared[root.GatewayID] = sharedMember(&root)
 	}
+	var updates []string
+	for _, root := range s.roots {
+		if root.DesiredStatus == "paused" && root.GatewayClass == "isolated" {
+			updates = append(updates, root.UpdatedBy)
+		}
+	}
+	last, err := tx.Journal.GetOperations(ctx, updates)
+	if err != nil {
+		return err
+	}
 	s.decisions = map[string]releaseDecision{}
 	for _, root := range s.roots {
 		if root.DesiredStatus == "retired" {
@@ -176,7 +187,9 @@ func (s *fleetSnapshot) assess(ctx context.Context, tx *platformstate.Store) err
 				return err
 			}
 			w.resumable[id] = ok
-		} else if root.DesiredStatus == "paused" && rt != nil && rt.VM["status"] == "SUSPENDED" && rollbackNumber(rt.VMImages["observedAt"]) < rollbackNumber(rt.VM["startedAt"]) {
+		}
+		if op := last[root.UpdatedBy]; root.DesiredStatus == "paused" && !w.resumable[id] && op.RolledBack != nil && *op.RolledBack {
+			rt := s.runtimes[id]
 			owner := s.users[ptrStringValue(root.OwnerUID)]
 			prior, err := RolledBackPrewarm(ctx, tx, &root, rt, &owner, s.now)
 			if err != nil {
@@ -209,7 +222,8 @@ func (s *fleetSnapshot) assess(ctx context.Context, tx *platformstate.Store) err
 }
 
 // A rolled-back update kept the computer running and its owner busy until the
-// report deadline. Leave room for Shared moves before booting it again.
+// report deadline. Leave room for Shared moves before booting it again, unless
+// the owner is waiting for it.
 const rolledBackPrewarmRetryMs = int64(15 * time.Minute / time.Millisecond)
 
 func (s *fleetSnapshot) prewarmBackoff(root platformstate.GatewayRoot, owner platformstate.PlatformUserRecord, op platformstate.OperationRecord, next releaseDecision) releaseDecision {
@@ -223,7 +237,7 @@ func (s *fleetSnapshot) prewarmBackoff(root platformstate.GatewayRoot, owner pla
 		since = *op.CompletedAt
 	}
 	age, retry := s.now-since, int64(30000)
-	if op.RolledBack != nil && *op.RolledBack {
+	if op.RolledBack != nil && *op.RolledBack && owner.ActivationLease["status"] != "requested" {
 		retry = rolledBackPrewarmRetryMs
 	}
 	if (op.Status == "failed" || op.Status == "rolled-back") && age < retry {
@@ -349,7 +363,7 @@ func (s *fleetSnapshot) assessment(root platformstate.GatewayRoot, w releaseWork
 		return blocked("Guest image receipt is outside the current boot")
 	}
 	installed := GuestInstalled(root, rt, live.Payload, s.now)
-	if installed && SameGuestImages(live.Payload, s.target.Payload) {
+	if installed && SameGuestImages(live.Payload, s.target.Payload) && !(w.resumable[id] && vmhealth.BootRecoveryBlocked(rt)) {
 		return observe("current", "Installed guest and live release verified")
 	}
 	if !ParkedCandidate(&root, &owner, owner.UID) || owner.Slug == nil || ptrStringValue(root.BuilderSlug) != *owner.Slug {

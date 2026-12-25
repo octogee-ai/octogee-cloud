@@ -92,6 +92,16 @@ type fixtureAuthority struct {
 func (a fixtureAuthority) ResolveBySourceSHA(context.Context, string) (*adminapi.ResolvedGatewayRelease, error) {
 	return &a.release, nil
 }
+
+func stoppedReturn(uid, id, shared, operation string, home map[string]any, cutover, completed int64) (park, receipt map[string]any) {
+	park = map[string]any{"parked": "stopped", "bootDiskId": "55", "bootImageId": "77", "instanceName": "name", "zone": "zone", "homeDiskId": home["id"], "homeDiskSource": home["source"]}
+	receipt = map[string]any{
+		"uid": uid, "slug": "alice", "sourceGatewayId": id, "sharedGatewayId": shared, "returnOperationId": operation, "migrationId": "mig-" + operation + ":scheduler:1:claim:120",
+		"instanceId": "123", "instanceName": "name", "zone": "zone", "homeDiskId": home["id"], "homeDiskSource": home["source"], "cutoverCommittedAt": cutover, "completedAt": completed,
+	}
+	return park, receipt
+}
+
 func releaseAction(t *testing.T, handler http.Handler, id, sha string) string {
 	t.Helper()
 	req := httptest.NewRequest("GET", "/api/admin/fleet/state?sections=releases&targetSourceSha="+sha, nil)
@@ -175,11 +185,9 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		check(db.FleetRegistry.Patch(ctx, id, rec{"vm": live.VM, "vmInstance": live.VMInstance, "vmHome": checkpoint}, nil))
 		const prior = "builder-return-gw-alice-g3"
 		const previous = "shared-original"
-		const scheduler = "mig-" + prior + ":scheduler:1:claim:120"
-		park := rec{"parked": "stopped", "bootDiskId": "55", "bootImageId": "77", "instanceName": "name", "zone": "zone", "homeDiskId": "33", "homeDiskSource": home["source"]}
-		handoff := rec{"uid": uid, "slug": "alice", "fromGatewayId": id, "toGatewayId": previous, "migrationId": scheduler}
+		park, receipt := stoppedReturn(uid, id, previous, prior, home, 150, 230)
+		handoff := rec{"uid": uid, "slug": "alice", "fromGatewayId": id, "toGatewayId": previous, "migrationId": receipt["migrationId"]}
 		check(db.Journal.CreateOperation(ctx, rec{"id": prior, "kind": "migrate-user", "origin": "automatic", "status": "succeeded", "createdAt": 110, "startedAt": 120, "cutoverCommittedAt": 150, "completedAt": 230, "schedulerHandoffReleased": true, "schedulerHandoff": handoff, "createdBy": "fixture", "inputUid": uid, "input": rec{"uid": uid, "userSlug": "alice", "source": "builder-activation-lease", "fromGatewayId": id, "toGatewayId": previous}, "output": rec{"returnInstance": "123", "nativeSourcePark": park}, "steps": []any{}}))
-		receipt := rec{"uid": uid, "slug": "alice", "sourceGatewayId": id, "sharedGatewayId": previous, "returnOperationId": prior, "migrationId": scheduler, "instanceId": "123", "instanceName": "name", "zone": "zone", "homeDiskId": "33", "homeDiskSource": home["source"], "cutoverCommittedAt": 150, "completedAt": 230}
 		check(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", receipt, "absent"))
 		assessment := func(want string) {
 			t.Helper()
@@ -669,15 +677,13 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		check(err)
 		op, err := db.Journal.GetOperation(ctx, prior)
 		check(err)
-		migrationID := "mig-" + prior + ":scheduler:1:claim:1"
-		scheduler := rec{"uid": uid, "slug": "alice", "fromGatewayId": id, "toGatewayId": source, "migrationId": migrationID}
-		park := rec{"parked": "stopped", "bootDiskId": "55", "bootImageId": "77", "instanceName": "name", "zone": "zone", "homeDiskId": "33", "homeDiskSource": home["source"]}
+		park, receipt := stoppedReturn(uid, id, source, prior, home, now-70, now-40)
+		scheduler := rec{"uid": uid, "slug": "alice", "fromGatewayId": id, "toGatewayId": source, "migrationId": receipt["migrationId"]}
 		check(db.Journal.PatchOperation(ctx, prior, rec{"schedulerHandoff": scheduler, "output": rec{"nativeSourcePark": park, "returnInstance": "123"}}, nil))
 		before := guest.writes
 		if err := d.observeVM(ctx, *root, stoppedRT); err == nil || !strings.Contains(err.Error(), "VM no longer eligible for restart") || guest.writes != before {
 			t.Fatal("missing retirement proof should retain ordinary idle checks", err)
 		}
-		receipt := rec{"uid": uid, "slug": "alice", "sourceGatewayId": id, "sharedGatewayId": source, "returnOperationId": prior, "migrationId": migrationID, "instanceId": "123", "instanceName": "name", "zone": "zone", "homeDiskId": "33", "homeDiskSource": home["source"], "cutoverCommittedAt": now - 70, "completedAt": now - 40}
 		check(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", receipt, "absent"))
 		check(d.observeVM(ctx, *root, stoppedRT))
 		if guest.writes != before+1 || guest.state.Status != "RUNNING" {

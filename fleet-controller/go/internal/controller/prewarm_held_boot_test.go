@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -127,6 +128,7 @@ type heldGuestFixture struct {
 	now                   int64
 	heldGen, epoch        int
 	afterResume           func()
+	cold                  bool
 }
 
 func heldDigest(release int) string { return "sha256:" + strings.Repeat(fmt.Sprint(release), 64) }
@@ -264,7 +266,7 @@ func newHeldGuest(t *testing.T) *heldGuestFixture {
 	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-held-prewarm-test")
 	check(err)
 	t.Cleanup(pool.Close)
-	schema := fmt.Sprintf("go_held_prewarm_%d", time.Now().UnixNano())
+	schema := "go_held_prewarm_" + strings.ToLower(rand.Text())
 	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
 	check(err)
 	t.Cleanup(func() { _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); check(err) })

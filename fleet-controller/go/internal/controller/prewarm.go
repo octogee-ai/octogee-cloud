@@ -279,10 +279,16 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 			if e != nil {
 				return s, e
 			}
+			s.frozen = valid
 			if !valid {
-				return s, refuse("stopped computer lacks a return receipt")
+				prior, e := adminapi.RolledBackPrewarm(ctx, tx, root, rt, owner, now)
+				if e != nil {
+					return s, e
+				}
+				if prior == nil {
+					return s, refuse("stopped computer lacks a return receipt")
+				}
 			}
-			s.frozen = true
 		} else {
 			valid, e := adminapi.ConfirmedSchedulerRetirement(ctx, tx, *owner)
 			if e != nil {
@@ -340,7 +346,7 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 			if err != nil {
 				return s, err
 			}
-			if liveRel != nil && adminapi.SameGuestImages(liveRel.Payload, payload) && (s.frozen || adminapi.GuestInstalled(*root, rt, liveRel.Payload, now)) {
+			if liveRel != nil && adminapi.SameGuestImages(liveRel.Payload, payload) && (s.frozen || !vmhealth.BootRecoveryBlocked(rt) && adminapi.GuestInstalled(*root, rt, liveRel.Payload, now)) {
 				return s, errSupersededByWake
 			}
 		}
