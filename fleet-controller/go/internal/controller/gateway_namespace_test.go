@@ -1789,11 +1789,14 @@ func TestReconcilerSyncsRotatedSharedSecretsIndependentlyOfUpserts(t *testing.T)
 					return &kube.HTTPResponse{Status: http.StatusOK, Body: b}, nil
 				}
 				return &kube.HTTPResponse{Status: http.StatusNotFound, Body: []byte(`{"message":"not found"}`)}, nil
-			case http.MethodPatch:
+			case http.MethodPatch, http.MethodPut:
 				var doc map[string]any
 				_ = json.Unmarshal(req.Body, &doc)
 				projected[req.Path] = doc
 				patches++
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(`{}`)}, nil
+			case http.MethodDelete:
+				delete(projected, req.Path)
 				return &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(`{}`)}, nil
 			default:
 				return &kube.HTTPResponse{Status: http.StatusMethodNotAllowed}, nil

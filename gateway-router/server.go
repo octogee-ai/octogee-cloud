@@ -34,15 +34,9 @@ func GatewayTargetOrigin(namespace string, edgePort int, resolveVMOrigin func(st
 	}
 }
 
-func isTimeoutOrCanceled(ctx context.Context, err error) bool {
-	if ctx != nil && ctx.Err() != nil {
-		return true
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
+func isDNSNotFound(err error) bool {
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
 }
 
 func fallbackGatewayServiceAddr(addr, gatewayNamespace, controlPlaneNamespace string) (string, bool) {
@@ -76,7 +70,7 @@ func namespaceFallbackDialer(
 		if err == nil {
 			return conn, nil
 		}
-		if isTimeoutOrCanceled(ctx, err) {
+		if ctx.Err() != nil || !isDNSNotFound(err) {
 			return nil, err
 		}
 		fallbackAddr, ok := fallbackGatewayServiceAddr(addr, gatewayNamespace, controlPlaneNamespace)

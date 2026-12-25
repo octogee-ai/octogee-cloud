@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"net"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -243,5 +245,80 @@ func TestServerSplitsControlPlaneAPIAndMixedFleetGatewayNamespaces(t *testing.T)
 		if lastBody != tc.body {
 			t.Fatalf("%s: body=%q, want %q", tc.name, lastBody, tc.body)
 		}
+	}
+}
+
+func TestServerDoesNotReplayPostWriteErrorAndPreservesFallbackTimeout(t *testing.T) {
+	signingKey, _ := generateTestKeyPair(t)
+	var hosts []string
+	var loggedErrors []string
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		hosts = append(hosts, r.URL.Host)
+		switch r.URL.Host {
+		case "gateway-edge-eof-gw.control-plane-gateways.svc.cluster.local:3001":
+			return nil, io.EOF
+		case "gateway-edge-reset-gw.control-plane-gateways.svc.cluster.local:3001":
+			return nil, &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
+		case "gateway-edge-timeout-gw.control-plane-gateways.svc.cluster.local:3001":
+			return nil, &net.DNSError{Err: "no such host", Name: r.URL.Hostname(), IsNotFound: true}
+		case "gateway-edge-timeout-gw.control-plane.svc.cluster.local:3001":
+			return nil, context.DeadlineExceeded
+		default:
+			t.Fatalf("unexpected fallback host dialed: %s", r.URL.Host)
+			return nil, nil
+		}
+	})
+	handler, err := newMattermostCallbackRouterHandler(serverOptions{
+		env: map[string]string{
+			"K8S_NAMESPACE":            "control-plane",
+			"GATEWAY_NAMESPACE":        "control-plane-gateways",
+			"AGENT_CONTROL_ROUTER_KEY": signingKey,
+		},
+		transport: transport,
+		log: func(_ string, meta map[string]any) {
+			if e, ok := meta["error"].(string); ok {
+				loggedErrors = append(loggedErrors, e)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("newMattermostCallbackRouterHandler: %v", err)
+	}
+	pn := newPipeNetwork()
+	srv := pn.serve(t, handler)
+	client := pn.client()
+
+	for _, gw := range []string{"eof-gw", "reset-gw"} {
+		hosts = nil
+		resp, err := client.Post(srv.URL+"/internal/openclaw/mattermost/"+gw+"/mattermost/interactions/default", "application/json", strings.NewReader(`{"action":"mutate"}`))
+		if err != nil {
+			t.Fatalf("POST %s: %v", gw, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("%s: status=%d, want 502", gw, resp.StatusCode)
+		}
+		if len(hosts) != 1 {
+			t.Fatalf("%s: post-write error must not retry across namespaces, got attempts=%v", gw, hosts)
+		}
+	}
+
+	hosts = nil
+	loggedErrors = nil
+	resp, err := client.Post(srv.URL+"/internal/openclaw/mattermost/timeout-gw/mattermost/interactions/default", "application/json", strings.NewReader(`{"action":"slow"}`))
+	if err != nil {
+		t.Fatalf("POST timeout-gw: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("timeout-gw: status=%d, want 502", resp.StatusCode)
+	}
+	if len(hosts) != 2 ||
+		hosts[0] != "gateway-edge-timeout-gw.control-plane-gateways.svc.cluster.local:3001" ||
+		hosts[1] != "gateway-edge-timeout-gw.control-plane.svc.cluster.local:3001" {
+		t.Fatalf("timeout-gw hosts=%v", hosts)
+	}
+	if len(loggedErrors) != 1 || loggedErrors[0] != "upstream_timeout" {
+		t.Fatalf("expected fallback deadline exceeded to report upstream_timeout, got %v", loggedErrors)
 	}
 }

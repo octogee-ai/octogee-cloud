@@ -54,7 +54,7 @@
 {{- $nodeLocalDns := required "networkPolicy.nodeLocalDnsCidr is required" $np.nodeLocalDnsCidr -}}
 {{- $enforceDefaultDeny := $np.enforceDefaultDeny | default false -}}
 {{- $llmBroker := .Values.llmBroker | default dict -}}
-{{- $llmBrokerEnabled := ternary $llmBroker.enabled true (hasKey $llmBroker "enabled") -}}
+{{- $llmBrokerEnabled := $llmBroker.enabled | default false -}}
 {{- $llmBrokerPort := int ($llmBroker.port | default 3010) -}}
 {{- $mattermost := .Values.mattermost | default dict -}}
 {{- $mattermostEnabled := ternary $mattermost.enabled true (hasKey $mattermost "enabled") -}}

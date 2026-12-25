@@ -379,7 +379,7 @@ describe("upstream runtime security primitives", () => {
       }
     });
 
-    it("renders gateway-namespace-agent-store-postgres-egress when enforceDefaultDeny=false and privateServicesCidr is set", () => {
+    it("renders gateway-namespace-agent-store-postgres-egress when enforceDefaultDeny=false and privateServicesCidr is set, and keeps llm-broker ingress aligned with llm-broker-ingress", () => {
       const docs = parseAll(
         chart.helmTemplate({
           namespace: "octogee-local",
@@ -404,6 +404,12 @@ describe("upstream runtime security primitives", () => {
       expect(agentStoreEgress!.spec.egress).toEqual([
         { to: [{ ipBlock: { cidr: "10.10.0.0/16" } }], ports: [{ protocol: "TCP", port: 5432 }] },
       ]);
+      // llm-broker-ingress is rendered unconditionally by llm-broker.yaml when llmBroker.enabled=true,
+      // so llm-broker-from-gateway-namespace-ingress must also render to avoid blocking isolated gateways.
+      expect(findParsed(docs, "NetworkPolicy", "llm-broker-ingress")).toBeDefined();
+      expect(findParsed(docs, "NetworkPolicy", "llm-broker-from-gateway-namespace-ingress", "octogee-local")).toBeDefined();
+      // octogee-api only has an Ingress NetworkPolicy under enforceDefaultDeny=true.
+      expect(findParsed(docs, "NetworkPolicy", "octogee-api-from-gateway-namespace-ingress", "octogee-local")).toBeUndefined();
     });
 
     it("fails with required-value error when projectRunner is omitted or apiServerEgressCidrs is empty under isolatedNamespace", () => {

@@ -278,6 +278,20 @@ func TestServerRoutesMixedFleetAcrossGatewayAndControlPlaneNamespaces(t *testing
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, "legacy:"+r.URL.RequestURI()+":"+string(body))
 	}))
+	// Register a legacy listener for down-iso in control-plane so the test proves ECONNREFUSED
+	// against an existing isolated Service fails fast without crossing namespaces.
+	netSim.serve("gateway-edge-down-iso.control-plane.svc.cluster.local:3001", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "must-not-reach-legacy")
+	}))
+
+	// Simulate CoreDNS NXDOMAIN only for services absent from control-plane-gateways;
+	// down-iso resolves in DNS but its pod refuses TCP connections (ECONNREFUSED from netSim).
+	dnsMissing := map[string]bool{
+		"gateway-edge-legacy-b.control-plane-gateways.svc.cluster.local:3001":  true,
+		"gateway-edge-missing-c.control-plane-gateways.svc.cluster.local:3001": true,
+		"gateway-edge-missing-c.control-plane.svc.cluster.local:3001":          true,
+	}
 
 	env := map[string]string{
 		"K8S_NAMESPACE":     "control-plane",
@@ -289,6 +303,10 @@ func TestServerRoutesMixedFleetAcrossGatewayAndControlPlaneNamespaces(t *testing
 			dialedMu.Lock()
 			dialed = append(dialed, addr)
 			dialedMu.Unlock()
+			if dnsMissing[addr] {
+				host, _, _ := net.SplitHostPort(addr)
+				return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+			}
 			return netSim.dialContext(ctx, network, addr)
 		},
 	})
@@ -309,7 +327,7 @@ func TestServerRoutesMixedFleetAcrossGatewayAndControlPlaneNamespaces(t *testing
 		t.Fatalf("migrated dialed=%v", dialed)
 	}
 
-	// 2. Legacy gateway not yet moved falls back to control-plane namespace, preserving POST body.
+	// 2. Legacy gateway not yet moved (NXDOMAIN in isolated ns) falls back to control-plane namespace, preserving POST body.
 	dialed = nil
 	postRes, err := client.Post("http://"+routerAddr+"/g/legacy-b/rpc", "application/json", strings.NewReader(`{"ping":true}`))
 	if err != nil {
@@ -326,7 +344,7 @@ func TestServerRoutesMixedFleetAcrossGatewayAndControlPlaneNamespaces(t *testing
 		t.Fatalf("legacy POST dialed=%v", dialed)
 	}
 
-	// 3. WebSocket upgrade to legacy gateway also falls back to control-plane namespace.
+	// 3. WebSocket upgrade to legacy gateway also falls back to control-plane namespace on DNS not-found.
 	dialed = nil
 	wsConn, err := netSim.dialContext(t.Context(), "tcp", routerAddr)
 	if err != nil {
@@ -349,7 +367,21 @@ func TestServerRoutesMixedFleetAcrossGatewayAndControlPlaneNamespaces(t *testing
 		t.Fatalf("legacy WS dialed=%v", dialed)
 	}
 
-	// 4. Missing gateway in both namespaces returns 502.
+	// 4. ECONNREFUSED against an isolated gateway fails fast without crossing to control-plane.
+	dialed = nil
+	refusedRes, err := client.Get("http://" + routerAddr + "/g/down-iso/health")
+	if err != nil {
+		t.Fatalf("down-iso request failed: %v", err)
+	}
+	refusedRes.Body.Close()
+	if refusedRes.StatusCode != http.StatusBadGateway {
+		t.Fatalf("down-iso status=%d, want 502", refusedRes.StatusCode)
+	}
+	if len(dialed) != 1 || dialed[0] != "gateway-edge-down-iso.control-plane-gateways.svc.cluster.local:3001" {
+		t.Fatalf("ECONNREFUSED must not cross namespaces, dialed=%v", dialed)
+	}
+
+	// 5. Missing gateway in both namespaces returns 502.
 	dialed = nil
 	missRes, err := client.Get("http://" + routerAddr + "/g/missing-c/health")
 	if err != nil {

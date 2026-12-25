@@ -136,14 +136,22 @@ func (d PlatformStateAPIDeps) modelSyncPayload(ctx context.Context, u *platforms
 
 var validSyncNamespaceRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
 
-func recordedGatewayNamespace(record *platformstate.FleetRegistryRecord) string {
+func allowedSyncNamespace(ns, controlNS, gatewayNS string) bool {
+	ns = strings.TrimSpace(ns)
+	if !validSyncNamespaceRe.MatchString(ns) {
+		return false
+	}
+	return ns == controlNS || (gatewayNS != "" && ns == gatewayNS)
+}
+
+func recordedGatewayNamespace(record *platformstate.FleetRegistryRecord, controlNS, gatewayNS string) string {
 	if record == nil {
 		return ""
 	}
 	if record.Helm != nil {
 		if ns, ok := record.Helm["namespace"].(string); ok {
 			ns = strings.TrimSpace(ns)
-			if validSyncNamespaceRe.MatchString(ns) {
+			if allowedSyncNamespace(ns, controlNS, gatewayNS) {
 				return ns
 			}
 		}
@@ -152,7 +160,7 @@ func recordedGatewayNamespace(record *platformstate.FleetRegistryRecord) string 
 		if raw, ok := record.Heartbeat["internalUrl"].(string); ok {
 			if parsed, err := url.Parse(strings.TrimSpace(raw)); err == nil {
 				parts := strings.Split(strings.ToLower(parsed.Hostname()), ".")
-				if len(parts) == 5 && parts[2] == "svc" && parts[3] == "cluster" && parts[4] == "local" && validSyncNamespaceRe.MatchString(parts[1]) {
+				if len(parts) == 5 && parts[2] == "svc" && parts[3] == "cluster" && parts[4] == "local" && allowedSyncNamespace(parts[1], controlNS, gatewayNS) {
 					return parts[1]
 				}
 			}
@@ -163,6 +171,10 @@ func recordedGatewayNamespace(record *platformstate.FleetRegistryRecord) string 
 
 func modelSyncEndpoint(base, id string) string {
 	return strings.TrimRight(base, "/") + "/api/g/" + id + "/internal/model-credential-sync"
+}
+
+func clusterModelSyncEndpoint(id, ns string) string {
+	return modelSyncEndpoint(fmt.Sprintf("http://gateway-edge-%s.%s.svc.cluster.local:3001", id, ns), id)
 }
 
 func (d PlatformStateAPIDeps) modelSyncTargets(ctx context.Context, id string) ([]string, error) {
@@ -183,20 +195,23 @@ func (d PlatformStateAPIDeps) modelSyncTargets(ctx context.Context, id string) (
 		}
 		return []string{modelSyncEndpoint("http://"+ip.String()+":3001", id)}, nil
 	}
-	if ns := recordedGatewayNamespace(record); ns != "" {
-		return []string{modelSyncEndpoint(fmt.Sprintf("http://gateway-edge-%s.%s.svc.cluster.local:3001", id, ns), id)}, nil
-	}
 	controlNS := strings.TrimSpace(os.Getenv("K8S_NAMESPACE"))
 	if controlNS == "" {
 		controlNS = "octogee"
 	}
 	gatewayNS := strings.TrimSpace(os.Getenv("GATEWAY_NAMESPACE"))
 	if gatewayNS == "" || gatewayNS == controlNS {
-		return []string{modelSyncEndpoint(fmt.Sprintf("http://gateway-edge-%s.%s.svc.cluster.local:3001", id, controlNS), id)}, nil
+		return []string{clusterModelSyncEndpoint(id, controlNS)}, nil
+	}
+	if recorded := recordedGatewayNamespace(record, controlNS, gatewayNS); recorded == controlNS {
+		return []string{
+			clusterModelSyncEndpoint(id, controlNS),
+			clusterModelSyncEndpoint(id, gatewayNS),
+		}, nil
 	}
 	return []string{
-		modelSyncEndpoint(fmt.Sprintf("http://gateway-edge-%s.%s.svc.cluster.local:3001", id, gatewayNS), id),
-		modelSyncEndpoint(fmt.Sprintf("http://gateway-edge-%s.%s.svc.cluster.local:3001", id, controlNS), id),
+		clusterModelSyncEndpoint(id, gatewayNS),
+		clusterModelSyncEndpoint(id, controlNS),
 	}, nil
 }
 
@@ -249,6 +264,15 @@ func (d PlatformStateAPIDeps) postModelSync(parent context.Context, uid, id stri
 	ts := strconv.FormatInt(d.millis(), 10)
 	sig := hex.EncodeToString(ed25519.Sign(key, append([]byte("v1\n"+id+"\n"+ts+"\n"), data...)))
 	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return deliverModelSync(ctx, &client, targets, ts, sig, data)
+}
+
+func isSyncDNSNotFound(err error) bool {
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
+}
+
+func deliverModelSync(ctx context.Context, client *http.Client, targets []string, ts, sig string, data []byte) error {
 	var lastErr error
 	for i, target := range targets {
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(data))
@@ -261,8 +285,7 @@ func (d PlatformStateAPIDeps) postModelSync(parent context.Context, uid, id stri
 		res, doErr := client.Do(req)
 		if doErr != nil {
 			lastErr = doErr
-			var netErr net.Error
-			if i+1 < len(targets) && ctx.Err() == nil && !errors.Is(doErr, context.Canceled) && !errors.Is(doErr, context.DeadlineExceeded) && (!errors.As(doErr, &netErr) || !netErr.Timeout()) {
+			if i+1 < len(targets) && ctx.Err() == nil && isSyncDNSNotFound(doErr) {
 				continue
 			}
 			return lastErr

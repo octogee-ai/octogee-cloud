@@ -178,6 +178,26 @@ type SharedGatewaySecretsEnsurer struct {
 	Client *Client
 }
 
+func (e *SharedGatewaySecretsEnsurer) deleteManagedGatewaySecret(ctx context.Context, gatewayNS, name string) error {
+	dst, dstFound, err := e.Client.GetResource(ctx, "v1", "Secret", gatewayNS, name)
+	if err != nil || !dstFound {
+		return err
+	}
+	dstMeta, _ := dst["metadata"].(map[string]any)
+	dstLabels, _ := dstMeta["labels"].(map[string]any)
+	if dstLabels["app.kubernetes.io/managed-by"] != "glm-controller" {
+		return nil
+	}
+	path, err := ResourcePath("v1", "Secret", gatewayNS, name)
+	if err != nil {
+		return err
+	}
+	if _, err := e.Client.Delete(ctx, path, nil); err != nil {
+		return fmt.Errorf("delete stale projected secret %s/%s: %w", gatewayNS, name, err)
+	}
+	return nil
+}
+
 func (e *SharedGatewaySecretsEnsurer) EnsureSharedGatewaySecrets(ctx context.Context, controlPlaneNS, gatewayNS string) error {
 	if e == nil || e.Client == nil {
 		return nil
@@ -192,17 +212,20 @@ func (e *SharedGatewaySecretsEnsurer) EnsureSharedGatewaySecrets(ctx context.Con
 		if err != nil {
 			return fmt.Errorf("read control-plane secret %s/%s: %w", controlPlaneNS, spec.name, err)
 		}
-		if !found {
+		var encoded string
+		if found {
+			data, _ := src["data"].(map[string]any)
+			encoded, _ = data[spec.key].(string)
+		}
+		if !found || encoded == "" {
 			if spec.optional {
+				if err := e.deleteManagedGatewaySecret(ctx, gatewayNS, spec.name); err != nil {
+					return err
+				}
 				continue
 			}
-			return fmt.Errorf("control-plane secret %s/%s not found", controlPlaneNS, spec.name)
-		}
-		data, _ := src["data"].(map[string]any)
-		encoded, _ := data[spec.key].(string)
-		if encoded == "" {
-			if spec.optional {
-				continue
+			if !found {
+				return fmt.Errorf("control-plane secret %s/%s not found", controlPlaneNS, spec.name)
 			}
 			return fmt.Errorf("control-plane secret %s/%s missing key %q", controlPlaneNS, spec.name, spec.key)
 		}
@@ -210,6 +233,7 @@ func (e *SharedGatewaySecretsEnsurer) EnsureSharedGatewaySecrets(ctx context.Con
 		if err != nil {
 			return fmt.Errorf("read gateway secret %s/%s: %w", gatewayNS, spec.name, err)
 		}
+		var resourceVersion string
 		if dstFound {
 			dstData, _ := dst["data"].(map[string]any)
 			dstMeta, _ := dst["metadata"].(map[string]any)
@@ -220,19 +244,24 @@ func (e *SharedGatewaySecretsEnsurer) EnsureSharedGatewaySecrets(ctx context.Con
 				dstLabels["app.kubernetes.io/part-of"] == "octogee-gateway" {
 				continue
 			}
+			resourceVersion, _ = dstMeta["resourceVersion"].(string)
+		}
+		meta := map[string]any{
+			"name":      spec.name,
+			"namespace": gatewayNS,
+			"labels": map[string]string{
+				"app.kubernetes.io/managed-by": "glm-controller",
+				"app.kubernetes.io/part-of":    "octogee-gateway",
+			},
+		}
+		if dstFound && resourceVersion != "" {
+			meta["resourceVersion"] = resourceVersion
 		}
 		manifest := map[string]any{
 			"apiVersion": "v1",
 			"kind":       "Secret",
 			"type":       "Opaque",
-			"metadata": map[string]any{
-				"name":      spec.name,
-				"namespace": gatewayNS,
-				"labels": map[string]string{
-					"app.kubernetes.io/managed-by": "glm-controller",
-					"app.kubernetes.io/part-of":    "octogee-gateway",
-				},
-			},
+			"metadata":   meta,
 			"data": map[string]string{
 				spec.key: encoded,
 			},
@@ -240,6 +269,12 @@ func (e *SharedGatewaySecretsEnsurer) EnsureSharedGatewaySecrets(ctx context.Con
 		path, err := ResourcePath("v1", "Secret", gatewayNS, spec.name)
 		if err != nil {
 			return err
+		}
+		if dstFound {
+			if err := e.Client.Replace(ctx, path, manifest, nil); err != nil {
+				return fmt.Errorf("replace projected secret %s/%s: %w", gatewayNS, spec.name, err)
+			}
+			continue
 		}
 		if err := e.Client.ServerSideApply(ctx, path, manifest, DefaultHelmFieldManager, true, nil); err != nil {
 			return fmt.Errorf("project secret %s/%s: %w", gatewayNS, spec.name, err)
