@@ -448,7 +448,7 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 		if op == nil || op.Kind != "gateway-vm" || op.Status != "succeeded" || op.Input["action"] != "archive" || op.Input["uid"] != q.uid || op.Output["zeroProvisionedDisks"] != true {
 			return nil, nil, nil, leaseConflict("archive disposal unconfirmed")
 		}
-		if rt.Release != *parked.LiveRelease {
+		if rt.Release != *parked.LiveRelease || vmhealth.BootRecoveryBlocked(rt) {
 			return nil, nil, nil, leaseConflict("parked allocation changed")
 		}
 		required := shared.Payload
@@ -482,7 +482,7 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 		return parked, supersededPrewarms, upgrade, nil
 	}
 	if restoredUpgrade {
-		if shared == nil || live == nil || rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != *parked.LiveRelease || rt.Lifecycle != "serving" || rt.VM == nil || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != q.uid || rt.VMInstance["builderSlug"] != ptrStringValue(u.Slug) || rt.VM["instanceId"] != u.Home.HomeArchive["restoredInstanceId"] {
+		if shared == nil || live == nil || rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != *parked.LiveRelease || rt.Lifecycle != "serving" || rt.VM == nil || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) || rt.VMInstance["ownerUid"] != q.uid || rt.VMInstance["builderSlug"] != ptrStringValue(u.Slug) || rt.VM["instanceId"] != u.Home.HomeArchive["restoredInstanceId"] {
 			return nil, nil, nil, leaseConflict("parked allocation changed")
 		}
 		op, err := tx.Journal.GetOperation(ctx, asString(u.Home.HomeArchive["operationId"]))

@@ -22,6 +22,7 @@ import (
 type archivedUpgradeVM struct {
 	*firstVMFixture
 	uid, id         string
+	vmID, diskID    string
 	snapshot        map[string]any
 	gone            bool
 	starts          int
@@ -83,7 +84,7 @@ func (v *archivedUpgradeVM) RestoreOwnedSnapshot(_ context.Context, uid string, 
 		return nil, errComputerChanged
 	}
 	v.home = map[string]any{
-		"name": n, "id": "717",
+		"name": n, "id": v.diskID,
 		"source":    "projects/project/zones/" + z + "/disks/" + n,
 		"sizeGb":    float64(30),
 		"zone":      z,
@@ -100,7 +101,7 @@ func (v *archivedUpgradeVM) PlaceAcrossZones(_ context.Context, zones []string, 
 	v.writes++
 	at := time.UnixMilli(100).UTC().Format(time.RFC3339Nano)
 	v.state = compute.VmDescription{
-		ID: "731", Name: opts.Name, Zone: zones[0], InternalIP: "10.1.1.3", Status: "RUNNING",
+		ID: v.vmID, Name: opts.Name, Zone: zones[0], InternalIP: "10.1.1.3", Status: "RUNNING",
 		LastStartTimestamp: at, CreationTimestamp: at, Metadata: opts.Metadata, Labels: opts.Labels,
 		MachineType: opts.MachineType, ProvisioningModel: opts.ProvisioningModel,
 		ServiceAccounts: []compute.ServiceAccount{{Email: opts.ServiceAccount, Scopes: []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email"}}},
@@ -209,8 +210,14 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 		},
 	}, ""))
 
-	runCase := func(t *testing.T, suffix string, parkedPayload, sharedPayload map[string]any, wantRelease int, wantImage string) {
+	runCase := func(t *testing.T, suffix, vmID, diskID string, parkedPayload, sharedPayload map[string]any, wantRelease int, wantImage string) {
 		t.Helper()
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 		type rec = map[string]any
 		uid, slug := "u-archup-"+suffix, "archup"+suffix
 		id, from := "gw-archup-"+suffix, "shared-archup"+suffix
@@ -218,12 +225,12 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 		now := int64(200)
 
 		origDisk := rec{
-			"id": "11", "projectId": "project", "zone": "zone", "name": "original-" + suffix,
+			"id": "11" + vmID, "projectId": "project", "zone": "zone", "name": "original-" + suffix,
 			"source": "projects/project/zones/zone/disks/original-" + suffix, "sizeGb": float64(30), "diskType": "pd-balanced",
 		}
 		snap := rec{
 			"projectId": "project", "name": "home-archive-" + archiveOp,
-			"sourceDisk": origDisk["source"], "sourceDiskId": origDisk["id"], "id": "246", "sizeGb": 30,
+			"sourceDisk": origDisk["source"], "sourceDiskId": origDisk["id"], "id": "246" + vmID, "sizeGb": 30,
 		}
 		vmSpec := rec{
 			"zones": []any{"zone"}, "machineType": "e2-standard-4", "provisioningModel": "STANDARD",
@@ -295,6 +302,8 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 			firstVMFixture: &firstVMFixture{home: origDisk, retained: true},
 			uid:            uid,
 			id:             id,
+			vmID:           vmID,
+			diskID:         diskID,
 			snapshot:       snap,
 			gone:           true,
 		}
@@ -358,7 +367,7 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 		}
 		owner, err := db.Users.Get(ctx, uid)
 		check(err)
-		if owner.Home.HomeArchive["phase"] != "restored" || owner.Home.HomeArchive["restoredInstanceId"] != "731" || owner.Home.HomeDisk["id"] != "717" {
+		if owner.Home.HomeArchive["phase"] != "restored" || owner.Home.HomeArchive["restoredInstanceId"] != vmID || owner.Home.HomeDisk["id"] != diskID {
 			t.Fatalf("archived home not restored cleanly: archive=%+v disk=%+v", owner.Home.HomeArchive, owner.Home.HomeDisk)
 		}
 
@@ -382,7 +391,7 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 
 			// Reporting stale legacy images must still not admit release 2.
 			check(db.FleetRegistry.Patch(ctx, id, rec{
-				"vmImages": rec{"instanceId": "731", "observedAt": now, "containers": guestContainerChecks(legacyRepo, legacyTag, legacyDigest)},
+				"vmImages": rec{"instanceId": vmID, "observedAt": now, "containers": guestContainerChecks(legacyRepo, legacyTag, legacyDigest)},
 				"heartbeat": rec{
 					"status": "booting", "startedAt": now, "lastHeartbeatAt": now, "mountedCustomers": []any{},
 					"configuredBuilder": rec{"state": "claimed", "generation": 2},
@@ -399,7 +408,7 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 		// 4. Guest reports the target runtime images and held prelaunch heartbeat.
 		now = 210
 		check(db.FleetRegistry.Patch(ctx, id, rec{
-			"vmImages":             rec{"instanceId": "731", "observedAt": now, "containers": guestContainerChecks(runtimeRepo, runtimeTag, runtimeDigest)},
+			"vmImages":             rec{"instanceId": vmID, "observedAt": now, "containers": guestContainerChecks(runtimeRepo, runtimeTag, runtimeDigest)},
 			"openclawHealthyBuild": runtimeSHA,
 			"heartbeat": rec{
 				"status": "booting", "startedAt": now, "lastHeartbeatAt": now, "mountedCustomers": []any{},
@@ -446,18 +455,26 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 	}
 
 	t.Run("stale legacy archived builder upgrades on wake and passes activation", func(t *testing.T) {
-		runCase(t, "stale", legacyPayload, runtimePayload, 2, runtimeRepo+"/octogee-gateway-builder:"+runtimeTag+"@"+runtimeDigest)
+		runCase(t, "stale", "731", "717", legacyPayload, runtimePayload, 2, runtimeRepo+"/octogee-gateway-builder:"+runtimeTag+"@"+runtimeDigest)
 	})
 
 	t.Run("already matching archived builder stays unchanged and passes activation", func(t *testing.T) {
-		runCase(t, "match", runtimePayload, runtimePayload, 1, runtimeRepo+"/octogee-gateway-builder:"+runtimeTag+"@"+runtimeDigest)
+		runCase(t, "match", "732", "718", runtimePayload, runtimePayload, 1, runtimeRepo+"/octogee-gateway-builder:"+runtimeTag+"@"+runtimeDigest)
 	})
 
 	t.Run("failed activation after restored VM creation recovers on next generation", func(t *testing.T) {
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 		type rec = map[string]any
 		const (
 			uid, slug = "u-archup-rec", "archuprec"
 			id, from  = "gw-archup-rec", "shared-archuprec"
+			vmID      = "733"
+			diskID    = "719"
 			archiveOp = "archive-rec"
 			v3Tag     = "9255fd2-oc2026.12.26"
 		)
@@ -542,6 +559,8 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 			firstVMFixture: &firstVMFixture{home: origDisk, retained: true},
 			uid:            uid,
 			id:             id,
+			vmID:           vmID,
+			diskID:         diskID,
 			snapshot:       snap,
 			gone:           true,
 		}
@@ -600,7 +619,7 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 		// Pause gateway, stop VM, record activation-failed receipt, and roll Shared to v3 before generation 3 wakes.
 		vm.state.Status = "TERMINATED"
 		check(db.FleetRegistry.Patch(ctx, id, rec{
-			"vm":         rec{"instanceId": "731", "instanceName": vm.state.Name, "zone": "zone", "internalIp": "10.1.1.3", "status": "TERMINATED", "startedAt": 100},
+			"vm":         rec{"instanceId": vmID, "instanceName": vm.state.Name, "zone": "zone", "internalIp": "10.1.1.3", "status": "TERMINATED", "startedAt": 100},
 			"vmInstance": rec{"ownerUid": uid, "builderSlug": slug, "replicas": 0},
 		}, nil))
 		check(db.Gateways.PatchRoot(ctx, id, rec{"desiredStatus": "paused"}, nil))
@@ -650,7 +669,7 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 		// 4. Guest reports v3 images + held prelaunch for generation 3 -> observeVM admits release 3.
 		now = 260
 		check(db.FleetRegistry.Patch(ctx, id, rec{
-			"vmImages":             rec{"instanceId": "731", "observedAt": now, "containers": guestContainerChecks(runtimeRepo, v3Tag, v3Digest)},
+			"vmImages":             rec{"instanceId": vmID, "observedAt": now, "containers": guestContainerChecks(runtimeRepo, v3Tag, v3Digest)},
 			"openclawHealthyBuild": v3SHA,
 			"heartbeat": rec{
 				"status": "booting", "startedAt": now, "lastHeartbeatAt": now, "mountedCustomers": []any{},

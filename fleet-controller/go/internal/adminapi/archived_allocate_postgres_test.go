@@ -408,13 +408,35 @@ func TestPostgresAllocateArchivedBuilderReleaseUpgrade(t *testing.T) {
 			t.Fatalf("expected 409 without activation-failed receipt, got %d %+v", code, out)
 		}
 
-		// Record activation-failed receipt for lease 2 and retry under lease 3.
+		// Record activation-failed receipt for lease 2, then verify a recovery-blocked VM is refused without committing any mutation.
 		check(db.Users.CreatePlacementReceipt(ctx, uid, rec{
 			"leaseId": "lease-2", "generation": 2, "kind": "activation-failed", "at": now,
 			"builderSlug": slug, "cause": "activity", "sizingTier": "s", "entitlementTier": "small",
 			"gatewayId": parkedID, "sharedGatewayId": sharedID, "requestedAt": now - 10, "wakeDurationMs": 10,
 			"operatorTerminated": false,
 		}))
+		check(db.FleetRegistry.Patch(ctx, parkedID, rec{
+			"vmBootRecovery": rec{
+				"instanceId": "731", "bundleVersion": "v1", "ready": false,
+				"observedAt": now, "retainedPoints": 0, "currentPointId": nil, "freeBytes": int64(4 << 30),
+			},
+		}, nil))
+		code, out = allocate(uid, "", reqBody("lease-3", 3))
+		if code != 409 {
+			t.Fatalf("expected 409 when restored VM boot recovery is blocked, got %d %+v", code, out)
+		}
+		blockedRoot, err := db.Gateways.GetRoot(ctx, parkedID)
+		check(err)
+		blockedUser, err := db.Users.Get(ctx, uid)
+		check(err)
+		if blockedRoot.DesiredStatus != "paused" || blockedRoot.LatestRelease != 2 || blockedRoot.DesiredRelease != 2 || blockedRoot.Allocation.LeaseID != "lease-2" || blockedRoot.Allocation.Generation != 2 ||
+			blockedUser.ActivationLease["status"] != "requested" || blockedUser.ActivationLease["targetGatewayId"] != nil ||
+			blockedUser.Home.HomeArchive["leaseId"] != "lease-2" || rollbackNumber(blockedUser.Home.HomeArchive["generation"]) != 2 {
+			t.Fatalf("blocked restored-upgrade retry mutated state: root=%+v lease=%+v archive=%+v", blockedRoot, blockedUser.ActivationLease, blockedUser.Home.HomeArchive)
+		}
+		check(db.FleetRegistry.Patch(ctx, parkedID, rec{"vmBootRecovery": platformstate.Clear}, nil))
+
+		// Retry under lease 3 once boot recovery is unblocked.
 		code, out = allocate(uid, "", reqBody("lease-3", 3))
 		if code != 200 || out["outcome"] != "resumed" || out["gatewayId"] != parkedID {
 			t.Fatalf("restored-upgrade retry wake failed: %d %+v", code, out)
