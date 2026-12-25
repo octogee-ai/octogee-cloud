@@ -167,6 +167,34 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 	}
 }
 
+func TestPostgresProjectRemovalSurvivesAGitHostDeadlock(t *testing.T) {
+	db, must := removalStore(t), mustSucceed(t)
+	deletes := 0
+	git, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{APIBaseURL: "https://gitea.test/api/v1", Token: func() string { return "fixture" }, HTTPClient: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodDelete {
+			deletes++
+			if deletes == 1 {
+				return projectResponse(500, `{"message":"pq: deadlock detected (40P01)"}`), nil
+			}
+			return projectResponse(204, ""), nil
+		}
+		if deletes > 1 {
+			return projectResponse(404, ""), nil
+		}
+		return projectResponse(200, `{"name":"app","id":8,"owner":{"login":"alice"},"full_name":"alice/app"}`), nil
+	})}})
+	must(err)
+	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, GitHost: git})
+	if r := productCall(h, "DELETE", "/workspaces/alice/projects/app", ""); r.Code != http.StatusNoContent {
+		t.Fatalf("removal returned %d %s", r.Code, r.Body)
+	}
+	p, err := db.Workspaces.GetProject(t.Context(), "alice", "app")
+	must(err)
+	if p != nil {
+		t.Fatalf("removal left project %+v", p)
+	}
+}
+
 func TestPostgresProjectChangesRefusedWhileAMoveHoldsTheOwner(t *testing.T) {
 	ctx, db := t.Context(), removalStore(t)
 	must := func(err error) {
