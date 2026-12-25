@@ -42,6 +42,14 @@ func TestPrewarmBackoffWindows(t *testing.T) {
 	if got := snap(completed+30_000).prewarmBackoff(root, owner, baseOp("failed", nil), next); got != next {
 		t.Fatalf("failed prewarm at 30s should retry, got %+v", got)
 	}
+	rolledBack := baseOp("failed", map[string]any{"prewarmState": "parked"})
+	rolledBack.RolledBack = new(true)
+	if got := snap(completed+15*60_000-1).prewarmBackoff(root, owner, rolledBack, next); got.State != "failed" {
+		t.Fatalf("rolled-back prewarm should leave room for other work, got %+v", got)
+	}
+	if got := snap(completed+15*60_000).prewarmBackoff(root, owner, rolledBack, next); got != next {
+		t.Fatalf("rolled-back prewarm should retry after the pause, got %+v", got)
+	}
 	ineligible := baseOp("succeeded", map[string]any{"prewarmState": "ineligible"})
 	if got := snap(completed+59_999).prewarmBackoff(root, owner, ineligible, next); got.State != "blocked" {
 		t.Fatalf("ineligible prewarm within 60s should block, got %+v", got)
@@ -104,7 +112,7 @@ func TestPausedAssessmentAllowsPrewarmForRequestedDemand(t *testing.T) {
 			assigned:  map[string]bool{},
 			shared:    map[string]bool{sharedID: true},
 			replacing: map[string]bool{},
-			stopped:   map[string]bool{},
+			resumable: map[string]bool{},
 		}
 		return snap, w
 	}

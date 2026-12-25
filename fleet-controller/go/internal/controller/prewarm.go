@@ -33,6 +33,7 @@ type parkedGuest struct {
 	revision     string
 	rebuildRetry map[string]any
 	cold         bool
+	frozen       bool
 }
 
 var guestID = regexp.MustCompile("^[1-9][0-9]{0,19}$")
@@ -57,6 +58,26 @@ func untouchedEnvironmentPrewarm(op platformstate.OperationRecord) bool {
 }
 
 var errGuestReportOverdue = fmt.Errorf("retained guest or operation authority changed: resumed guest published no boot recovery within %s", guestResumeReportBound)
+
+func rolledBackPrewarmRetry(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, s parkedGuest, now int64) (map[string]any, error) {
+	boot := helm.CanonicalFingerprint(s.runtime.VMBootRecovery)
+	if op.Status == "running" {
+		retry := nestedMap(op.Output, "rebuildRetry")
+		ownBoot := s.runtime.VMBootRecovery["instanceId"] == s.runtime.VM["instanceId"] && number(s.runtime.VMBootRecovery["observedAt"]) >= *op.StartedAt
+		if s.runtime.VM["status"] != "SUSPENDED" || retry["boot"] != boot && !ownBoot {
+			return nil, nil
+		}
+		return retry, nil
+	}
+	if textField(op.Input, "operatorMove") != "" {
+		return nil, nil
+	}
+	prior, err := adminapi.RolledBackPrewarm(ctx, tx, &s.root, &s.runtime, &s.owner, now)
+	if err != nil || prior == nil {
+		return nil, err
+	}
+	return map[string]any{"rollbackId": prior.ID, "disks": nestedMap(prior.Output, "guestDisks"), "boot": boot}, nil
+}
 
 func validateCustomerPrewarmLease(l map[string]any, gatewayID, sourceGatewayID string, alloc platformstate.IsolatedGatewayAllocation) string {
 	switch l["status"] {
@@ -258,8 +279,15 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 			if e != nil {
 				return s, e
 			}
+			s.frozen = valid
 			if !valid {
-				return s, refuse("stopped computer lacks a return receipt")
+				prior, e := adminapi.RolledBackPrewarm(ctx, tx, root, rt, owner, now)
+				if e != nil {
+					return s, e
+				}
+				if prior == nil {
+					return s, refuse("stopped computer lacks a return receipt")
+				}
 			}
 		} else {
 			valid, e := adminapi.ConfirmedSchedulerRetirement(ctx, tx, *owner)
@@ -291,7 +319,7 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 			return s, e
 		}
 		if !valid {
-			s.rebuildRetry, e = prewarmRebuildRetry(ctx, tx, op, s, now)
+			s.rebuildRetry, e = rolledBackPrewarmRetry(ctx, tx, op, s, now)
 			if e != nil {
 				return s, e
 			}
@@ -299,6 +327,7 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 				return s, refuse("boot recovery is blocked and the guest is not a frozen return")
 			}
 		}
+		s.frozen = valid
 	}
 	if op.Output["rebuildRetry"] != nil && op.Output["prewarmState"] == "booting" && rt.VM["status"] == "SUSPENDED" && s.rebuildRetry == nil {
 		return s, refuse("rollback evidence changed before resume")
@@ -317,7 +346,7 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 			if err != nil {
 				return s, err
 			}
-			if liveRel != nil && adminapi.SameGuestImages(liveRel.Payload, payload) {
+			if liveRel != nil && adminapi.SameGuestImages(liveRel.Payload, payload) && (s.frozen || !vmhealth.BootRecoveryBlocked(rt) && adminapi.GuestInstalled(*root, rt, liveRel.Payload, now)) {
 				return s, errSupersededByWake
 			}
 		}
@@ -384,7 +413,7 @@ func resumedByOperation(op platformstate.OperationRecord, rt *platformstate.Flee
 	stale := number(sample["observedAt"]) < started
 	if sample["ready"] == false {
 		if !stale {
-			return vmhealth.UnavailableBootSample(rt, now)
+			return number(sample["observedAt"]) <= now
 		}
 		var previous any
 		if op.Output["stoppedReturn"] != nil {
@@ -436,9 +465,6 @@ func (d *deploymentReconciler) startGuest(ctx context.Context, s parkedGuest, op
 	}
 	if before == nil || before.PayloadHash != helm.CanonicalFingerprint(before.Payload) {
 		return errors.New("missing parked release")
-	}
-	if s.owner.ActivationLease["status"] == "requested" && adminapi.SameGuestImages(before.Payload, payload) {
-		return errSupersededByWake
 	}
 	root.DesiredStatus = "running"
 	hash := helm.CanonicalFingerprint(payload)

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -91,6 +92,28 @@ type fixtureAuthority struct {
 func (a fixtureAuthority) ResolveBySourceSHA(context.Context, string) (*adminapi.ResolvedGatewayRelease, error) {
 	return &a.release, nil
 }
+
+func stoppedReturn(uid, id, shared, operation string, home map[string]any, cutover, completed int64) (park, receipt map[string]any) {
+	park = map[string]any{"parked": "stopped", "bootDiskId": "55", "bootImageId": "77", "instanceName": "name", "zone": "zone", "homeDiskId": home["id"], "homeDiskSource": home["source"]}
+	receipt = map[string]any{
+		"uid": uid, "slug": "alice", "sourceGatewayId": id, "sharedGatewayId": shared, "returnOperationId": operation, "migrationId": "mig-" + operation + ":scheduler:1:claim:120",
+		"instanceId": "123", "instanceName": "name", "zone": "zone", "homeDiskId": home["id"], "homeDiskSource": home["source"], "cutoverCommittedAt": cutover, "completedAt": completed,
+	}
+	return park, receipt
+}
+
+func releaseAction(t *testing.T, handler http.Handler, id, sha string) string {
+	t.Helper()
+	req := httptest.NewRequest("GET", "/api/admin/fleet/state?sections=releases&targetSourceSha="+sha, nil)
+	req.Header.Set("X-Internal-Service-Key", "fixture")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	var data map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &data); err != nil || w.Code != 200 {
+		t.Fatal(w.Code, err)
+	}
+	return textField(nestedMap(nestedMap(nestedMap(data, "gatewayReleaseAssessment"), "gateways"), id), "action")
+}
 func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string]any, cold bool) {
 	previousNow, previousVM, previousSurge := d.now, d.vm, d.surge
 	t.Cleanup(func() { d.now, d.vm, d.surge = previousNow, previousVM, previousSurge })
@@ -162,23 +185,14 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		check(db.FleetRegistry.Patch(ctx, id, rec{"vm": live.VM, "vmInstance": live.VMInstance, "vmHome": checkpoint}, nil))
 		const prior = "builder-return-gw-alice-g3"
 		const previous = "shared-original"
-		const scheduler = "mig-" + prior + ":scheduler:1:claim:120"
-		park := rec{"parked": "stopped", "bootDiskId": "55", "bootImageId": "77", "instanceName": "name", "zone": "zone", "homeDiskId": "33", "homeDiskSource": home["source"]}
-		handoff := rec{"uid": uid, "slug": "alice", "fromGatewayId": id, "toGatewayId": previous, "migrationId": scheduler}
+		park, receipt := stoppedReturn(uid, id, previous, prior, home, 150, 230)
+		handoff := rec{"uid": uid, "slug": "alice", "fromGatewayId": id, "toGatewayId": previous, "migrationId": receipt["migrationId"]}
 		check(db.Journal.CreateOperation(ctx, rec{"id": prior, "kind": "migrate-user", "origin": "automatic", "status": "succeeded", "createdAt": 110, "startedAt": 120, "cutoverCommittedAt": 150, "completedAt": 230, "schedulerHandoffReleased": true, "schedulerHandoff": handoff, "createdBy": "fixture", "inputUid": uid, "input": rec{"uid": uid, "userSlug": "alice", "source": "builder-activation-lease", "fromGatewayId": id, "toGatewayId": previous}, "output": rec{"returnInstance": "123", "nativeSourcePark": park}, "steps": []any{}}))
-		receipt := rec{"uid": uid, "slug": "alice", "sourceGatewayId": id, "sharedGatewayId": previous, "returnOperationId": prior, "migrationId": scheduler, "instanceId": "123", "instanceName": "name", "zone": "zone", "homeDiskId": "33", "homeDiskSource": home["source"], "cutoverCommittedAt": 150, "completedAt": 230}
 		check(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", receipt, "absent"))
 		assessment := func(want string) {
 			t.Helper()
-			req := httptest.NewRequest("GET", "/api/admin/fleet/state?sections=releases&targetSourceSha="+sha, nil)
-			req.Header.Set("X-Internal-Service-Key", "fixture")
-			w := httptest.NewRecorder()
-			handler.ServeHTTP(w, req)
-			var data rec
-			check(json.Unmarshal(w.Body.Bytes(), &data))
-			result := nestedMap(nestedMap(nestedMap(data, "gatewayReleaseAssessment"), "gateways"), id)
-			if w.Code != 200 || result["action"] != want {
-				t.Fatalf("cold release decision %d: %v", w.Code, result)
+			if got := releaseAction(t, handler, id, sha); got != want {
+				t.Fatalf("cold release decision: %s", got)
 			}
 		}
 		assessment("none")
@@ -266,19 +280,8 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if failed.Status != "failed" || failed.RolledBack == nil || !*failed.RolledBack || value(failed.Error) != "retained guest or operation authority changed: resumed guest published no boot recovery within 20m0s" || failed.Output["prewarmState"] != "parked" || strings.Join(guest.events, ",") != powerOn+","+powerOff {
 		t.Fatal("overdue guest left running", failed.Status, failed.Error, failed.Output, guest.events)
 	}
-	var bind func()
-	if !cold {
-		bind = seedPrewarmRebuildRetry(t, db, failed, sample, now)
-		now += 4
-	}
 	guest.events = nil
 	operation = enqueue("", 202)
-	if !cold {
-		if err := tick(); err == nil || load().Status != "pending" || len(guest.events) > 0 {
-			t.Fatal("admitted unbound rebuild")
-		}
-		bind()
-	}
 	guest.disks.BootDiskID = "99"
 	if err := tick(); err == nil || load().Status != "pending" || len(guest.events) > 0 ||
 		!cold && !strings.Contains(err.Error(), "rollback retry disks") || cold && !strings.Contains(err.Error(), "stopped return disks") {
@@ -674,15 +677,13 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		check(err)
 		op, err := db.Journal.GetOperation(ctx, prior)
 		check(err)
-		migrationID := "mig-" + prior + ":scheduler:1:claim:1"
-		scheduler := rec{"uid": uid, "slug": "alice", "fromGatewayId": id, "toGatewayId": source, "migrationId": migrationID}
-		park := rec{"parked": "stopped", "bootDiskId": "55", "bootImageId": "77", "instanceName": "name", "zone": "zone", "homeDiskId": "33", "homeDiskSource": home["source"]}
+		park, receipt := stoppedReturn(uid, id, source, prior, home, now-70, now-40)
+		scheduler := rec{"uid": uid, "slug": "alice", "fromGatewayId": id, "toGatewayId": source, "migrationId": receipt["migrationId"]}
 		check(db.Journal.PatchOperation(ctx, prior, rec{"schedulerHandoff": scheduler, "output": rec{"nativeSourcePark": park, "returnInstance": "123"}}, nil))
 		before := guest.writes
 		if err := d.observeVM(ctx, *root, stoppedRT); err == nil || !strings.Contains(err.Error(), "VM no longer eligible for restart") || guest.writes != before {
 			t.Fatal("missing retirement proof should retain ordinary idle checks", err)
 		}
-		receipt := rec{"uid": uid, "slug": "alice", "sourceGatewayId": id, "sharedGatewayId": source, "returnOperationId": prior, "migrationId": migrationID, "instanceId": "123", "instanceName": "name", "zone": "zone", "homeDiskId": "33", "homeDiskSource": home["source"], "cutoverCommittedAt": now - 70, "completedAt": now - 40}
 		check(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", receipt, "absent"))
 		check(d.observeVM(ctx, *root, stoppedRT))
 		if guest.writes != before+1 || guest.state.Status != "RUNNING" {
@@ -1111,5 +1112,22 @@ func TestValidateCustomerPrewarmLease(t *testing.T) {
 		if (got == "") != tc.ok {
 			t.Errorf("%s: got=%q wantOk=%v", tc.name, got, tc.ok)
 		}
+	}
+}
+
+func testUnavailableRetryReport(t *testing.T, db *platformstate.Store, op platformstate.OperationRecord, rt *platformstate.FleetRegistryRecord, now int64) {
+	t.Helper()
+	ctx := t.Context()
+	sample := maps.Clone(rt.VMBootRecovery)
+	sample["ready"], sample["bundleVersion"], sample["observedAt"] = false, "unavailable", now
+	if err := db.FleetRegistry.Patch(ctx, rt.GatewayID, map[string]any{"vmBootRecovery": sample}, nil); err != nil {
+		t.Fatal(err)
+	}
+	deadline := number(rt.VM["startedAt"]) + guestResumeReportBound.Milliseconds()
+	if _, err := readParkedGuest(ctx, db, op, deadline-1); err != nil {
+		t.Fatal("negative boot sample should still wait", err)
+	}
+	if _, err := readParkedGuest(ctx, db, op, deadline); !errors.Is(err, errGuestReportOverdue) {
+		t.Fatal("negative boot sample lost rollback deadline", err)
 	}
 }
