@@ -234,5 +234,24 @@ describe("HA resilience, graceful drain windows, and enforceDefaultDeny NetworkP
         },
       ]),
     );
+
+    // platform-workload-identity-egress allows kube-system gke-metadata-server alongside link-local metadata CIDRs.
+    const wiEgress = np("platform-workload-identity-egress");
+    expect(wiEgress!.spec.egress).toEqual(
+      expect.arrayContaining([
+        {
+          to: [
+            {
+              namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "kube-system" } },
+              podSelector: { matchLabels: { "k8s-app": "gke-metadata-server" } },
+            },
+          ],
+          ports: [
+            { protocol: "TCP", port: 987 },
+            { protocol: "TCP", port: 988 },
+          ],
+        },
+      ]),
+    );
   });
 });
