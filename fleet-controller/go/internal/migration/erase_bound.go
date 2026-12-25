@@ -106,19 +106,25 @@ const (
 	eraseLockWait             = "30s"
 )
 
-func findMatchingSharedAgentSchemas(ctx context.Context, tx pgx.Tx, schemas []string, slug string) (map[string]bool, error) {
+func findMatchingSharedAgentSchemas(ctx context.Context, tx pgx.Tx, stores []ErasureTarget, slug string) (map[string]bool, error) {
 	matched := map[string]bool{}
 	if !namePattern.MatchString(slug) {
 		return matched, nil
 	}
-	for batch := range slices.Chunk(schemas, sharedSchemaMetaBatchSize) {
+	for batch := range slices.Chunk(stores, sharedSchemaMetaBatchSize) {
 		found, err := readSharedAgentSchemas(ctx, tx, batch, slug, sharedSchemaMetaBatchWait)
 		if storeUnavailable(err) {
 			found = nil
-			for _, schema := range batch {
-				one, err := readSharedAgentSchemas(ctx, tx, []string{schema}, slug, eraseLockWait)
+			for _, store := range batch {
+				one, err := readSharedAgentSchemas(ctx, tx, []ErasureTarget{store}, slug, eraseLockWait)
 				if storeMissing(err) {
-					continue
+					var remains bool
+					if lookup := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE oid=$1::text::oid)", store.OID).Scan(&remains); lookup != nil {
+						return nil, lookup
+					}
+					if !remains {
+						continue
+					}
 				}
 				if err != nil {
 					return nil, err
@@ -145,7 +151,7 @@ func storeUnavailable(err error) bool {
 	return storeMissing(err) || state == "55P03" || state == "40P01"
 }
 
-func readSharedAgentSchemas(ctx context.Context, tx pgx.Tx, schemas []string, slug, wait string) ([]string, error) {
+func readSharedAgentSchemas(ctx context.Context, tx pgx.Tx, stores []ErasureTarget, slug, wait string) ([]string, error) {
 	read, err := tx.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -154,11 +160,11 @@ func readSharedAgentSchemas(ctx context.Context, tx pgx.Tx, schemas []string, sl
 	if _, err := read.Exec(ctx, "SET LOCAL lock_timeout='"+wait+"'"); err != nil {
 		return nil, err
 	}
-	arms := make([]string, len(schemas))
+	arms := make([]string, len(stores))
 	args := []any{"octogee-" + slug + "-coach", "octogee-" + slug + "-proj-"}
-	for i, schema := range schemas {
-		args = append(args, schema)
-		arms[i] = fmt.Sprintf("SELECT $%d::text AS nspname, coalesce(agent_id, '') AS agent_id FROM %s.schema_meta WHERE meta_key='primary' AND role='agent' AND (agent_id=$1 OR starts_with(agent_id, $2))", len(args), schemaIdentifier(schema))
+	for i, store := range stores {
+		args = append(args, store.Schema)
+		arms[i] = fmt.Sprintf("SELECT $%d::text AS nspname, coalesce(agent_id, '') AS agent_id FROM %s.schema_meta WHERE meta_key='primary' AND role='agent' AND (agent_id=$1 OR starts_with(agent_id, $2))", len(args), schemaIdentifier(store.Schema))
 	}
 	rows, err := read.Query(ctx, strings.Join(arms, " UNION ALL "), args...)
 	if err != nil {
@@ -207,7 +213,7 @@ func (e ErasureCustody) discover(ctx context.Context, tx pgx.Tx) ([]ErasureTarge
 	if err != nil {
 		return nil, err
 	}
-	var sharedSchemas []string
+	var shared []ErasureTarget
 	for _, entry := range candidates {
 		if entry.shared && !entry.hasSchemaMeta {
 			continue
@@ -216,10 +222,10 @@ func (e ErasureCustody) discover(ctx context.Context, tx pgx.Tx) ([]ErasureTarge
 			return nil, invalid
 		}
 		if entry.shared {
-			sharedSchemas = append(sharedSchemas, entry.target.Schema)
+			shared = append(shared, entry.target)
 		}
 	}
-	matchedShared, err := findMatchingSharedAgentSchemas(ctx, tx, sharedSchemas, e.Slug)
+	matchedShared, err := findMatchingSharedAgentSchemas(ctx, tx, shared, e.Slug)
 	if err != nil {
 		return nil, err
 	}

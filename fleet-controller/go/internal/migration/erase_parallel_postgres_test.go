@@ -79,7 +79,7 @@ func (f *erasureFixture) schemas(ctx context.Context, name string) []string {
 	return found
 }
 
-func (f *erasureFixture) store(name, agent string, native bool) string {
+func (f *erasureFixture) store(name, owner, agent string, native bool) string {
 	f.Helper()
 	schema := "agent_" + f.run + "_" + name
 	ddl := "CREATE TABLE schema_meta (meta_key text PRIMARY KEY, role text, agent_id text); CREATE TABLE openclaw_schema_meta (store text, store_id text)"
@@ -89,13 +89,13 @@ func (f *erasureFixture) store(name, agent string, native bool) string {
 		rows = "INSERT INTO schema_meta(meta_key,role,agent_id,schema_version,created_at,updated_at) VALUES ('primary','agent','%s',1,1,1); INSERT INTO openclaw_schema_meta(store,version,store_id) VALUES ('agent',1,'%s')"
 	}
 	f.check(pgx.BeginFunc(f.ctx, f.pool, func(tx pgx.Tx) error {
-		_, err := tx.Exec(f.ctx, "CREATE SCHEMA "+schema+" AUTHORIZATION "+f.shared+"; SET LOCAL ROLE "+f.shared+"; SET LOCAL search_path="+schema+"; "+ddl+"; "+fmt.Sprintf(rows, agent, "11111111-2222-3333-4444-555555555555"))
+		_, err := tx.Exec(f.ctx, "CREATE SCHEMA "+schema+" AUTHORIZATION "+owner+"; SET LOCAL ROLE "+owner+"; SET LOCAL search_path="+schema+"; "+ddl+"; "+fmt.Sprintf(rows, agent, "11111111-2222-3333-4444-555555555555"))
 		return err
 	}))
 	return schema
 }
 
-func (f *erasureFixture) user(name string, stores int, native bool) ErasureCustody {
+func (f *erasureFixture) user(name, owner string, stores int, native bool) ErasureCustody {
 	f.Helper()
 	slug := name + "-" + f.run
 	for i := range stores {
@@ -103,7 +103,7 @@ func (f *erasureFixture) user(name string, stores int, native bool) ErasureCusto
 		if i > 0 {
 			agent = fmt.Sprintf("octogee-%s-proj-%d-coach", slug, i)
 		}
-		f.store(fmt.Sprintf("%02d_%s", i, name), agent, native)
+		f.store(fmt.Sprintf("%02d_%s", i, name), owner, agent, native)
 	}
 	var bound []ErasureTarget
 	return ErasureCustody{
@@ -128,30 +128,42 @@ func (f *erasureFixture) erase(e ErasureCustody) error {
 	return f.catalog.EraseBoundSchemas(f.ctx, conn, e)
 }
 
+func (f *erasureFixture) awaitReader(schema string) {
+	f.Helper()
+	for waiting := false; !waiting; time.Sleep(5 * time.Millisecond) {
+		f.check(f.pool.QueryRow(f.ctx, "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND relation=to_regclass($1))", schema+".schema_meta").Scan(&waiting))
+	}
+}
+
 func TestPostgresParallelErasuresAllFinish(t *testing.T) {
 	f := newErasureFixture(t)
 	const users, stores, others = 5, 20, 300
 	var custody []ErasureCustody
 	for i := range users {
-		custody = append(custody, f.user(fmt.Sprintf("u%d", i), stores, true))
+		custody = append(custody, f.user(fmt.Sprintf("u%d", i), f.shared, stores, true))
 	}
 	for i := range others {
-		f.store(fmt.Sprintf("other_%03d", i), fmt.Sprintf("octogee-other%d-coach", i), false)
+		f.store(fmt.Sprintf("other_%03d", i), f.shared, fmt.Sprintf("octogee-other%d-coach", i), false)
 	}
 
 	var discovered sync.WaitGroup
 	discovered.Add(users)
 	results := make(chan error, users)
 	for _, e := range custody {
-		arrive := sync.OnceFunc(func() { discovered.Done(); discovered.Wait() })
+		arrive := sync.OnceFunc(discovered.Done)
 		e.AssertStopped = func(targets []ErasureTarget) ([]string, error) {
 			if len(targets) != stores {
 				t.Errorf("found %d of %d stores", len(targets), stores)
 			}
 			arrive()
+			discovered.Wait()
 			return nil, nil
 		}
-		go func() { results <- f.erase(e) }()
+		go func() {
+			err := f.erase(e)
+			arrive()
+			results <- err
+		}()
 	}
 	for range users {
 		if err := <-results; err != nil {
@@ -167,33 +179,66 @@ func TestPostgresParallelErasuresAllFinish(t *testing.T) {
 }
 
 func TestPostgresInterruptedErasureKeepsItsProgress(t *testing.T) {
+	for _, private := range []bool{false, true} {
+		t.Run(fmt.Sprintf("private stores %t", private), func(t *testing.T) {
+			f := newErasureFixture(t)
+			owner, erased := f.shared, f.role("builder", "owner")
+			if private {
+				owner = erased
+			}
+			e := f.user("u", owner, 5, false)
+			e.Owner = erased
+			lost := errors.New("claim lost")
+			first := e
+			first.AssertCurrent = func() error {
+				if len(f.schemas(f.ctx, "%")) == 3 {
+					return lost
+				}
+				return nil
+			}
+			if err := f.erase(first); !errors.Is(err, lost) {
+				t.Fatalf("the erasure did not stop: %v", err)
+			}
+			if left := f.schemas(f.ctx, "%"); len(left) != 3 {
+				t.Fatalf("%d stores remain after the interruption", len(left))
+			}
+			f.check(f.erase(e))
+			f.check(f.erase(e))
+			var remains bool
+			f.check(f.pool.QueryRow(f.ctx, "SELECT EXISTS(SELECT FROM pg_roles WHERE rolname=$1)", erased).Scan(&remains))
+			if left := f.schemas(f.ctx, "%"); len(left) != 0 || remains {
+				t.Fatalf("remaining stores: %v, owner: %t", left, remains)
+			}
+		})
+	}
+}
+
+func TestPostgresErasureNeverSkipsARenamedStore(t *testing.T) {
 	f := newErasureFixture(t)
-	e := f.user("u", 5, false)
-	lost := errors.New("claim lost")
-	first := e
-	first.AssertCurrent = func() error {
-		if len(f.schemas(f.ctx, "%")) == 3 {
-			return lost
-		}
-		return nil
+	e := f.user("u", f.shared, 1, false)
+	store := f.schemas(f.ctx, "%")[0]
+	holder, err := f.pool.Begin(f.ctx)
+	f.check(err)
+	defer holder.Rollback(context.Background())
+	_, err = holder.Exec(f.ctx, "LOCK TABLE "+store+".schema_meta IN ACCESS EXCLUSIVE MODE; ALTER SCHEMA "+store+" RENAME TO "+store+"_renamed")
+	f.check(err)
+	done := make(chan error, 1)
+	go func() { done <- f.erase(e) }()
+	f.awaitReader(store)
+	f.check(holder.Commit(f.ctx))
+	if err := <-done; err == nil {
+		t.Fatalf("the erasure reported success, remaining stores: %v", f.schemas(f.ctx, "%"))
 	}
-	if err := f.erase(first); !errors.Is(err, lost) {
-		t.Fatalf("the erasure did not stop: %v", err)
-	}
-	if left := f.schemas(f.ctx, "%"); len(left) != 3 {
-		t.Fatalf("%d stores remain after the interruption", len(left))
-	}
-	f.check(f.erase(e))
 	f.check(f.erase(e))
 	if left := f.schemas(f.ctx, "%"); len(left) != 0 {
-		t.Fatalf("stores remain: %v", left)
+		t.Fatalf("remaining stores: %v", left)
 	}
 }
 
 func TestPostgresErasureDoesNotBlockWorkOnOtherStores(t *testing.T) {
 	f := newErasureFixture(t)
-	e := f.user("u", 2, false)
-	near, moving, leaving := f.store("a", "octogee-other-coach", false), f.store("b", "octogee-other-proj-1-coach", false), f.store("c", "octogee-gone-coach", false)
+	e := f.user("u", f.shared, 2, false)
+	near, moving, leaving := f.store("a", f.shared, "octogee-other-coach", false), f.store("b", f.shared, "octogee-other-proj-1-coach", false), f.store("c", f.shared, "octogee-gone-coach", false)
 
 	holder, err := f.pool.Begin(f.ctx)
 	f.check(err)
@@ -207,9 +252,7 @@ func TestPostgresErasureDoesNotBlockWorkOnOtherStores(t *testing.T) {
 	lock(leaving)
 	done := make(chan error, 1)
 	go func() { done <- f.erase(e) }()
-	for waiting := false; !waiting; time.Sleep(5 * time.Millisecond) {
-		f.check(f.pool.QueryRow(f.ctx, "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND relation=to_regclass($1))", moving+".schema_meta").Scan(&waiting))
-	}
+	f.awaitReader(moving)
 	lock(near)
 	_, err = holder.Exec(f.ctx, "DROP SCHEMA "+leaving+" CASCADE")
 	f.check(err)
@@ -227,8 +270,8 @@ func TestPostgresErasureDoesNotBlockWorkOnOtherStores(t *testing.T) {
 
 func TestPostgresErasureChecksDependenciesWithoutReadingOtherStores(t *testing.T) {
 	f := newErasureFixture(t)
-	schema := f.store("a", "octogee-other-coach", true)
-	external := f.store("b", "octogee-other-proj-1-coach", false)
+	schema := f.store("a", f.shared, "octogee-other-coach", true)
+	external := f.store("b", f.shared, "octogee-other-proj-1-coach", false)
 	var oid string
 	f.check(f.pool.QueryRow(f.ctx, "SELECT oid::text FROM pg_namespace WHERE nspname=$1", schema).Scan(&oid))
 	var kind, identity, plan string
