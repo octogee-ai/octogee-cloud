@@ -308,13 +308,21 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 			}
 		}
 	}
-	if a != nil && a.State == "serving" && u.Gateway != nil && u.Gateway.GatewayID == b.GatewayID && ownerUnfenced(u.Fences) {
-		archived, err := s.archivedProjectAnchors(ctx, tx)
+	existingProject, archived, err := s.projectAnchors(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	// An isolated gateway refuses to stop until it reads back every agent it reported.
+	deleted := func(row agentRow) bool {
+		return shared && row.AgentID != "octogee-"+s.slug+"-coach" && !existingProject[row.AgentID]
+	}
+	if a != nil && a.State == "serving" && u.Gateway != nil && u.Gateway.GatewayID == b.GatewayID {
+		fenced, err := checkpointFenced(ctx, tx, u, true)
 		if err != nil {
 			return nil, err
 		}
 		for _, row := range owned {
-			if row.Kind == "agent" && !configured[row.AgentID] && !archived[row.AgentID] {
+			if !fenced && row.Kind == "agent" && (deleted(row) || !configured[row.AgentID] && !archived[row.AgentID]) {
 				if err := tx.deleteAnchor(ctx, s.uid, anchorKey(row)); err != nil {
 					return nil, err
 				}
@@ -322,6 +330,9 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 		}
 	}
 	for _, row := range rows {
+		if deleted(row) {
+			continue
+		}
 		row.GatewayID = &b.GatewayID
 		row.Generation = gen
 		row.AssignmentEpoch = epoch
@@ -388,16 +399,18 @@ func handleAgentAnchors(w http.ResponseWriter, r *http.Request, d FleetDeps, rep
 
 // Use the same definition for admission during transfer and retention
 // during later roster reconciliation.
-func (s *anchorSession) archivedProjectAnchors(ctx context.Context, tx anchorStore) (map[string]bool, error) {
+func (s *anchorSession) projectAnchors(ctx context.Context, tx anchorStore) (existing, archived map[string]bool, err error) {
 	projects, err := tx.ListWorkspaceProjects(ctx, s.slug)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	archived := map[string]bool{}
+	existing, archived = map[string]bool{}, map[string]bool{}
 	for _, project := range projects {
+		id := "octogee-" + s.slug + "-proj-" + project.ProjectSlug + "-coach"
+		existing[id] = true
 		if project.OwnerUID == s.uid && project.Agent != nil && (str(project.Status) == "archived" || str(project.CommercialLifecycleStatus) == "archived") {
-			archived["octogee-"+s.slug+"-proj-"+project.ProjectSlug+"-coach"] = true
+			archived[id] = true
 		}
 	}
-	return archived, nil
+	return existing, archived, nil
 }

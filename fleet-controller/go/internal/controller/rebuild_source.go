@@ -171,10 +171,10 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 	err = r.tx(ctx, func(tx *platformstate.Store) error {
 		at := r.d.now().UnixMilli()
 		snap := snap
-		var departed []string
+		var departed, forgotten []string
 		if r.automatic {
 			var err error
-			departed, err = r.autoSourceReceipts(ctx, tx, snap, started, at)
+			departed, forgotten, err = r.autoSourceReceipts(ctx, tx, snap, started, at)
 			if err != nil {
 				return err
 			}
@@ -198,6 +198,11 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 			saved = map[string]any{"kind": "durable-rebuild", "sourceEpoch": r.epoch, "expectedSystemConfigCommit": plan.Revision, "workspaceCommits": plan.Commits, "flushStartedAt": started, "savedAt": at}
 			if len(departed) > 0 {
 				saved["departedAgentIds"] = departed
+			}
+		}
+		for _, id := range forgotten {
+			if err := tx.AgentStores.Delete(ctx, r.uid, id); err != nil {
+				return err
 			}
 		}
 		if err := tx.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: r.uid, MigrationID: r.mig, Slug: r.slug, SourceGatewayID: r.from, TargetGatewayID: r.to, SnapshotAt: at, NativeExport: map[string]any{"agentIds": snap["agentIds"], "snapshot": snap}, Records: []any{}, Skipped: []any{}}); err != nil {
