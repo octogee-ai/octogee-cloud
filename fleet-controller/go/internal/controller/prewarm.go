@@ -413,7 +413,7 @@ func resumedByOperation(op platformstate.OperationRecord, rt *platformstate.Flee
 	stale := number(sample["observedAt"]) < started
 	if sample["ready"] == false {
 		if !stale {
-			return vmhealth.UnavailableBootSample(rt, now)
+			return number(sample["observedAt"]) <= now
 		}
 		var previous any
 		if op.Output["stoppedReturn"] != nil {

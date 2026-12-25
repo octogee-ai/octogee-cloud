@@ -38,9 +38,12 @@ func (f *heldGuestFixture) timeOut(release int, report func()) platformstate.Ope
 	f.t.Helper()
 	id := f.enqueue(release)
 	f.guest.events = nil
-	for range 3 {
+	for i := range 3 {
 		f.now += 10
 		f.tick(id)
+		if i == 2 && f.afterResume != nil {
+			f.afterResume()
+		}
 	}
 	powerOn, parked := f.power()
 	if !slices.Equal(f.guest.events, []string{powerOn}) {
@@ -191,6 +194,8 @@ func TestPostgresTimedOutColdPrewarmIsRetried(t *testing.T) {
 				t.Fatalf("release decision: %s", got)
 			}
 			f.finish(f.enqueue(3), 3)
+			f.timeOut(4, nil)
+			f.finish(f.enqueue(3), 3)
 			f.demand()
 			f.expectWake()
 		})
@@ -202,7 +207,12 @@ func TestPostgresTimedOutPrewarmIsRetriedAgain(t *testing.T) {
 	f := newHeldGuest(t)
 	f.timeOut(2, func() { f.report(2) })
 	f.timeOut(3, nil)
-	f.timeOut(3, func() { f.report(3) })
+	unreadable := map[string]any{"instanceId": "123", "ready": false, "bundleVersion": "unavailable", "retainedPoints": 1000, "currentPointId": nil, "freeBytes": 0}
+	f.afterResume = func() {
+		unreadable["observedAt"] = f.now + 20
+		f.check(f.db.FleetRegistry.Patch(t.Context(), f.id, map[string]any{"vmBootRecovery": unreadable}, nil))
+	}
+	f.timeOut(3, nil)
 	f.afterResume = func() {
 		if status := f.runtime().VM["status"]; status != "SUSPENDED" {
 			t.Fatalf("resume was already recorded: %v", status)
@@ -214,11 +224,21 @@ func TestPostgresTimedOutPrewarmIsRetriedAgain(t *testing.T) {
 
 func TestPostgresWakeWaitsForPrewarmAfterTimeout(t *testing.T) {
 	t.Parallel()
-	for _, c := range []struct{ installed, target int }{{1, 1}, {2, 1}, {2, 2}, {2, 3}} {
-		t.Run(fmt.Sprintf("release %d installed then %d", c.installed, c.target), func(t *testing.T) {
+	for _, c := range []struct {
+		cold              bool
+		installed, target int
+	}{{false, 1, 1}, {false, 2, 1}, {false, 2, 2}, {false, 2, 3}, {true, 0, 1}, {true, 1, 1}, {true, 2, 3}} {
+		t.Run(fmt.Sprintf("stopped %v release %d installed then %d", c.cold, c.installed, c.target), func(t *testing.T) {
 			t.Parallel()
 			f := newHeldGuest(t)
-			f.timeOut(2, func() { f.report(c.installed) })
+			if c.cold {
+				f.stop()
+			}
+			var report func()
+			if c.installed > 0 {
+				report = func() { f.report(c.installed) }
+			}
+			f.timeOut(2, report)
 			f.demand()
 			wake := func(want int) {
 				t.Helper()
@@ -243,80 +263,106 @@ func TestPostgresWakeWaitsForPrewarmAfterTimeout(t *testing.T) {
 
 func TestPostgresTimedOutPrewarmRetryRefusals(t *testing.T) {
 	t.Parallel()
-	f := newHeldGuest(t)
-	ctx := t.Context()
-	type rec = map[string]any
-	prior := f.timeOut(2, func() { f.report(2) })
-	rt := f.runtime()
-	id := f.enqueue(3)
-	refused := func(name string) {
-		t.Helper()
-		if at := f.op(id).NextAttemptAt; at != nil {
-			f.now = max(f.now, *at)
-		}
-		if err := f.d.operationTick(ctx); err == nil {
-			t.Fatalf("%s: update was not refused", name)
-		}
-		if op := f.op(id); op.Status != "pending" || len(f.guest.events) != 0 {
-			t.Fatalf("%s: booted the guest: %v %+v", name, f.guest.events, op)
-		}
-	}
-	patchRoot := func(patch rec) { t.Helper(); f.check(f.db.Gateways.PatchRoot(ctx, f.id, patch, nil)) }
-	patchOp := func(patch rec) { t.Helper(); f.check(f.db.Journal.PatchOperation(ctx, prior.ID, patch, nil)) }
-	patchRuntime := func(patch rec) { t.Helper(); f.check(f.db.FleetRegistry.Patch(ctx, f.id, patch, nil)) }
-	with := func(m rec, key string, v any) rec {
-		out := rec{key: v}
-		for k, old := range m {
-			if k != key {
-				out[k] = old
+	for name, cold := range map[string]bool{"suspended": false, "stopped": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newHeldGuest(t)
+			if cold {
+				f.stop()
 			}
-		}
-		return out
+			ctx := t.Context()
+			type rec = map[string]any
+			prior := f.timeOut(2, func() { f.report(2) })
+			rt := f.runtime()
+			id := f.enqueue(3)
+			refused := func(name string) {
+				t.Helper()
+				if at := f.op(id).NextAttemptAt; at != nil {
+					f.now = max(f.now, *at)
+				}
+				if err := f.d.operationTick(ctx); err == nil {
+					t.Fatalf("%s: update was not refused", name)
+				}
+				if op := f.op(id); op.Status != "pending" || len(f.guest.events) != 0 {
+					t.Fatalf("%s: booted the guest: %v %+v", name, f.guest.events, op)
+				}
+			}
+			patchRoot := func(patch rec) { t.Helper(); f.check(f.db.Gateways.PatchRoot(ctx, f.id, patch, nil)) }
+			patchOp := func(patch rec) { t.Helper(); f.check(f.db.Journal.PatchOperation(ctx, prior.ID, patch, nil)) }
+			patchRuntime := func(patch rec) { t.Helper(); f.check(f.db.FleetRegistry.Patch(ctx, f.id, patch, nil)) }
+			with := func(m rec, key string, v any) rec {
+				out := rec{key: v}
+				for k, old := range m {
+					if k != key {
+						out[k] = old
+					}
+				}
+				return out
+			}
+
+			patchRuntime(rec{"vm": with(rt.VM, "instanceId", "999"), "vmBootRecovery": with(rt.VMBootRecovery, "instanceId", "999"), "vmImages": with(rt.VMImages, "instanceId", "999")})
+			f.guest.state.ID = "999"
+			refused("other instance")
+			patchRuntime(rec{"vm": rt.VM, "vmBootRecovery": rt.VMBootRecovery, "vmImages": rt.VMImages})
+			f.guest.state.ID = "123"
+
+			f.guest.disks.BootDiskID = "99"
+			refused("other boot disk")
+			f.guest.disks.BootDiskID = "55"
+
+			patchOp(rec{"output": with(prior.Output, "guestDisks", rec{"bootDiskId": "55", "bootImageId": "77", "homeDiskId": "44"})})
+			refused("other home disk")
+			patchOp(rec{"output": prior.Output})
+
+			patchOp(rec{"input": with(prior.Input, "generation", 2)})
+			refused("other generation")
+			patchOp(rec{"input": prior.Input})
+
+			patchOp(rec{"inputUid": "u-other"})
+			refused("other owner")
+			patchOp(rec{"inputUid": f.uid})
+
+			patchOp(rec{"cancellationRequestedAt": f.now})
+			refused("cancelled update")
+			patchOp(rec{"cancellationRequestedAt": platformstate.Clear})
+
+			bundle, _, err := f.db.Gateways.GetVMRuntime(ctx, f.id)
+			f.check(err)
+			f.check(f.db.Gateways.PutVMRuntime(ctx, f.id, with(bundle, "renderedAt", 51)))
+			refused("runtime changed since")
+			f.check(f.db.Gateways.PutVMRuntime(ctx, f.id, bundle))
+
+			patchRuntime(rec{"vm": with(rt.VM, "stopReason", "operator")})
+			refused("stopped for another reason")
+			patchRuntime(rec{"vm": rt.VM})
+
+			if cold {
+				owner, err := f.db.Users.Get(ctx, f.uid)
+				f.check(err)
+				receipt := owner.Fences.PendingNativeSchedulerRetirement
+				patchOp(rec{"output": with(prior.Output, "stoppedReturn", "other-return")})
+				refused("other return")
+				patchOp(rec{"output": with(prior.Output, "rollbackBootAt", 1)})
+				refused("booted since")
+				patchOp(rec{"output": prior.Output})
+				f.check(f.db.Users.SetFence(ctx, f.uid, "pendingNativeSchedulerRetirement", platformstate.Clear, receipt))
+				refused("missing return receipt")
+				f.check(f.db.Users.SetFence(ctx, f.uid, "pendingNativeSchedulerRetirement", receipt, "absent"))
+			}
+
+			patchRoot(rec{"updatedBy": "other-change"})
+			refused("gateway changed since")
+			patchRoot(rec{"updatedBy": prior.ID})
+
+			f.check(f.db.Journal.CreateOperation(ctx, rec{
+				"id": "computer-restart", "kind": "gateway-vm", "status": "failed", "createdAt": f.now - 3, "startedAt": f.now - 2, "completedAt": f.now - 1,
+				"createdBy": "fixture", "gatewayId": f.id, "inputUid": f.uid, "input": rec{"gatewayId": f.id, "uid": f.uid}, "steps": []any{},
+			}))
+			refused("other operation since")
+			f.check(f.db.Journal.PatchOperation(ctx, "computer-restart", rec{"startedAt": platformstate.Clear}, nil))
+
+			f.tick(id)
+			f.finish(id, 3)
+		})
 	}
-
-	patchRuntime(rec{"vm": with(rt.VM, "instanceId", "999"), "vmBootRecovery": with(rt.VMBootRecovery, "instanceId", "999"), "vmImages": with(rt.VMImages, "instanceId", "999")})
-	f.guest.state.ID = "999"
-	refused("other instance")
-	patchRuntime(rec{"vm": rt.VM, "vmBootRecovery": rt.VMBootRecovery, "vmImages": rt.VMImages})
-	f.guest.state.ID = "123"
-
-	f.guest.disks.BootDiskID = "99"
-	refused("other boot disk")
-	f.guest.disks.BootDiskID = "55"
-
-	patchOp(rec{"output": with(prior.Output, "guestDisks", rec{"bootDiskId": "55", "bootImageId": "77", "homeDiskId": "44"})})
-	refused("other home disk")
-	patchOp(rec{"output": prior.Output})
-
-	patchOp(rec{"input": with(prior.Input, "generation", 2)})
-	refused("other generation")
-	patchOp(rec{"input": prior.Input})
-
-	patchOp(rec{"inputUid": "u-other"})
-	refused("other owner")
-	patchOp(rec{"inputUid": f.uid})
-
-	patchOp(rec{"cancellationRequestedAt": f.now})
-	refused("cancelled update")
-	patchOp(rec{"cancellationRequestedAt": platformstate.Clear})
-
-	bundle, _, err := f.db.Gateways.GetVMRuntime(ctx, f.id)
-	f.check(err)
-	f.check(f.db.Gateways.PutVMRuntime(ctx, f.id, with(bundle, "renderedAt", 51)))
-	refused("runtime changed since")
-	f.check(f.db.Gateways.PutVMRuntime(ctx, f.id, bundle))
-
-	patchRoot(rec{"updatedBy": "other-change"})
-	refused("gateway changed since")
-	patchRoot(rec{"updatedBy": prior.ID})
-
-	f.check(f.db.Journal.CreateOperation(ctx, rec{
-		"id": "computer-restart", "kind": "gateway-vm", "status": "failed", "createdAt": f.now - 3, "startedAt": f.now - 2, "completedAt": f.now - 1,
-		"createdBy": "fixture", "gatewayId": f.id, "inputUid": f.uid, "input": rec{"gatewayId": f.id, "uid": f.uid}, "steps": []any{},
-	}))
-	refused("other operation since")
-	f.check(f.db.Journal.PatchOperation(ctx, "computer-restart", rec{"startedAt": platformstate.Clear}, nil))
-
-	f.tick(id)
-	f.finish(id, 3)
 }

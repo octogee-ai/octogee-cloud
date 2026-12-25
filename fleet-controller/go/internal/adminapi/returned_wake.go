@@ -150,13 +150,7 @@ func frozenReturnMatch(ctx context.Context, tx *platformstate.Store, root *platf
 				return false, err
 			}
 		} else if vmhealth.ReturnCheckpointBlocked(rt, op) {
-			if !stopped {
-				return false, nil
-			}
-			valid, err := rolledBackColdStart(ctx, tx, owner, root, rt)
-			if err != nil || !valid {
-				return false, err
-			}
+			return false, nil
 		}
 		found = true
 	}
@@ -247,24 +241,6 @@ func sharedDrainEpoch(move *platformstate.OperationRecord) (int64, bool) {
 	return 0, false
 }
 
-// A failed cold start may leave the last legitimate held sample older than
-// the boot. Only retry the exact prior guest, unchanged sample and disks.
-func rolledBackColdStart(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) (bool, error) {
-	op, err := tx.Journal.GetOperation(ctx, root.UpdatedBy)
-	if err != nil || op == nil {
-		return false, err
-	}
-	out := op.Output
-	return op.Kind == "prewarm-gateway" && op.Status == "failed" && op.RolledBack != nil && *op.RolledBack &&
-		ptrStringValue(op.InputUID) == u.UID && ptrStringValue(op.GatewayID) == root.GatewayID &&
-		out["prewarmState"] == "parked" && out["previousInstanceId"] == rt.VM["instanceId"] &&
-		out["stoppedReturn"] == helm.CanonicalFingerprint(u.Fences.PendingNativeSchedulerRetirement) &&
-		out["priorBootSample"] == helm.CanonicalFingerprint(rt.VMBootRecovery) &&
-		out["priorImages"] == helm.CanonicalFingerprint(rt.VMImages) &&
-		rollbackNumber(out["previousRelease"]) == int64(rt.Release) &&
-		rollbackNumber(out["rollbackBootAt"]) == rollbackNumber(rt.VM["startedAt"]), nil
-}
-
 func suspendedPrewarmCandidate(root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, now int64) bool {
 	return rt.VM["status"] == "SUSPENDED" && rt.VM["stopReason"] == nil && rollbackNumber(rt.VMInstance["replicas"]) == 0 &&
 		rt.VMHome["checkpointRequestedAt"] == nil && rt.VMHome["parkRequestedAt"] == nil && rt.VMHome["returnOperationId"] == nil &&
@@ -305,10 +281,10 @@ func prewarmedSuspendedReturn(ctx context.Context, tx *platformstate.Store, root
 		}
 	}
 	park, _ := returnOp.Output["nativeSourcePark"].(map[string]any)
-	return verifyPrewarmedSuspended(ctx, tx, root, rt, owner, payload, *returnOp.CompletedAt, park["parked"] == "stopped", now)
+	return verifyPrewarmedSuspended(ctx, tx, root, rt, owner, payload, *returnOp.CompletedAt, park, now)
 }
 
-func verifyPrewarmedSuspended(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, payload map[string]any, floorCompletedAt int64, stoppedReturn bool, now int64) (bool, error) {
+func verifyPrewarmedSuspended(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, payload map[string]any, floorCompletedAt int64, park map[string]any, now int64) (bool, error) {
 	instance := asString(rt.VM["instanceId"])
 	started, hasStart := parseJSONNumberInt64(rt.VM["startedAt"])
 	imagesAt, hasImages := parseJSONNumberInt64(rt.VMImages["observedAt"])
@@ -383,7 +359,7 @@ func verifyPrewarmedSuspended(ctx context.Context, tx *platformstate.Store, root
 		started < *latest.StartedAt || verified < started || verified > *latest.CompletedAt || imagesAt < verified {
 		return false, nil
 	}
-	if stoppedReturn && latest.Output["stoppedReturn"] != helm.CanonicalFingerprint(owner.Fences.PendingNativeSchedulerRetirement) {
+	if park["parked"] == "stopped" && (latest.Output["bootDiskId"] != park["bootDiskId"] || latest.Output["bootImageId"] != park["bootImageId"]) {
 		return false, nil
 	}
 	allocGen := int64(root.Allocation.Generation)
@@ -450,7 +426,7 @@ func rolledBackActivationPark(ctx context.Context, tx *platformstate.Store, root
 		return false, err
 	}
 	if rt.VM["stopReason"] == nil {
-		return verifyPrewarmedSuspended(ctx, tx, root, rt, owner, release.Payload, *op.CompletedAt, false, now)
+		return verifyPrewarmedSuspended(ctx, tx, root, rt, owner, release.Payload, *op.CompletedAt, nil, now)
 	}
 	if rt.VM["stopReason"] != "idle" {
 		return false, nil

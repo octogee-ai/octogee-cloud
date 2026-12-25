@@ -40,6 +40,9 @@ func RolledBackPrewarm(ctx context.Context, tx *platformstate.Store, root *platf
 		return nil, err
 	}
 	in, out := op.Input, op.Output
+	if receipt != nil && rollbackNumber(out["rollbackBootAt"]) != rollbackNumber(rt.VM["startedAt"]) {
+		return nil, nil
+	}
 	disks := rebuildMap(out["guestDisks"])
 	instance := asString(rt.VM["instanceId"])
 	if op.Kind != "prewarm-gateway" || op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack ||
