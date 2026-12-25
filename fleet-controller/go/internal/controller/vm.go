@@ -389,6 +389,15 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		return d.admitFirstVM(ctx, root, vm)
 	}
 	if root.LiveRelease == nil || root.DesiredRelease != *root.LiveRelease || rt.Release != root.DesiredRelease {
+		if root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease < root.DesiredRelease && root.DesiredRelease == root.LatestRelease && rt.Release == *root.LiveRelease && rt.Lifecycle == "serving" && value(root.OwnerUID) != "" {
+			owner, err := d.store.Users.Get(ctx, *root.OwnerUID)
+			if err != nil {
+				return err
+			}
+			if archivedFirstBootUpgrade(root, rt, owner, vm.ID) {
+				return d.reconcileArchivedFirstBootUpgrade(ctx, root, owner, vm)
+			}
+		}
 		if root.UpdatedBy != "" && root.LiveRelease != nil {
 			op, err := d.store.Journal.GetOperation(ctx, root.UpdatedBy)
 			if err != nil {
