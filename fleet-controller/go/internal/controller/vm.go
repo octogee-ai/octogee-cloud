@@ -273,6 +273,11 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		}
 		return d.parkAssignedVM(ctx, root, rt, vm)
 	}
+	if root.DesiredStatus == "paused" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease < root.DesiredRelease && root.DesiredRelease == root.LatestRelease && rt.Release == *root.LiveRelease && rt.Lifecycle == "serving" && rt.VMHome["returnOperationId"] == nil && number(rt.VMInstance["replicas"]) == 1 {
+		if handled, err := d.parkUnassignedPausedVM(ctx, root, rt, vm); handled || err != nil {
+			return err
+		}
+	}
 	if root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && (rt.VM["status"] == "SUSPENDED" || rt.VM["status"] == "TERMINATED" && rt.VM["stopReason"] == "idle") {
 		owner, err := d.store.Users.Get(ctx, value(root.OwnerUID))
 		if err != nil {
@@ -389,6 +394,15 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		return d.admitFirstVM(ctx, root, vm)
 	}
 	if root.LiveRelease == nil || root.DesiredRelease != *root.LiveRelease || rt.Release != root.DesiredRelease {
+		if root.DesiredStatus == "paused" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease < root.DesiredRelease && root.DesiredRelease == root.LatestRelease && rt.Release == *root.LiveRelease && rt.Lifecycle == "serving" && number(rt.VMInstance["replicas"]) == 0 && (vm.Status == "TERMINATED" || vm.Status == "STOPPED" || vm.Status == "SUSPENDED") && value(root.OwnerUID) != "" {
+			owner, err := d.store.Users.Get(ctx, *root.OwnerUID)
+			if err != nil {
+				return err
+			}
+			if unadmittedArchivedUpgrade(root, rt, owner, vm.ID) && verifiedDisposal(ctx, d.store, root, owner) == nil {
+				return nil
+			}
+		}
 		if root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease < root.DesiredRelease && root.DesiredRelease == root.LatestRelease && rt.Release == *root.LiveRelease && rt.Lifecycle == "serving" && value(root.OwnerUID) != "" {
 			owner, err := d.store.Users.Get(ctx, *root.OwnerUID)
 			if err != nil {
