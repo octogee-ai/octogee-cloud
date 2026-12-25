@@ -210,6 +210,29 @@ func TestPostgresTimedOutColdPrewarmIsRetried(t *testing.T) {
 	}
 }
 
+func TestPostgresRetryFinishesWhenObservationRecordsTheBootFirst(t *testing.T) {
+	t.Parallel()
+	for name, cold := range map[string]bool{"suspended": false, "stopped": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newHeldGuest(t)
+			if cold {
+				f.stop()
+			}
+			f.timeOut(2, func() { f.report(2) })
+			f.afterResume = func() {
+				root, err := f.db.Gateways.GetRoot(t.Context(), f.id)
+				f.check(err)
+				f.check(f.d.observeVM(t.Context(), *root, f.runtime()))
+				if status := f.runtime().VM["status"]; status != "RUNNING" {
+					t.Fatalf("observation did not record the boot: %v", status)
+				}
+			}
+			f.finish(f.enqueue(3), 3)
+		})
+	}
+}
+
 func TestPostgresTimedOutPrewarmIsRetriedAgain(t *testing.T) {
 	t.Parallel()
 	f := newHeldGuest(t)
