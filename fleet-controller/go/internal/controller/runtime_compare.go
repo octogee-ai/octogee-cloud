@@ -70,15 +70,11 @@ func compareProbesInNamespaces(ctx context.Context, run kube.CommandRunner, srcN
 func (a *registryAuthority) compareGatewayImages(ctx context.Context, src, dst surge.SurgePod) error {
 	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
-	cfg := a.cfg
-	host := cfg.Location + "-docker.pkg.dev"
-	name := cfg.ProjectID + "/" + cfg.Repository + "/octogee-gateway"
-	prefix := host + "/" + name + "@"
-	left, ok := strings.CutPrefix(surge.ImmutableImage(src.ObservedGatewayImage), prefix)
+	sourceName, left, ok := a.projectGatewayImage(src)
 	if !ok {
 		return errors.New("unexpected source image repository")
 	}
-	right, ok := strings.CutPrefix(surge.ImmutableImage(dst.ObservedGatewayImage), prefix)
+	targetName, right, ok := a.projectGatewayImage(dst)
 	if !ok {
 		return errors.New("unexpected target image repository")
 	}
@@ -86,15 +82,33 @@ func (a *registryAuthority) compareGatewayImages(ctx context.Context, src, dst s
 	if err != nil {
 		return err
 	}
-	read := func(ctx context.Context, kind, digest string, limit int64) ([]byte, error) {
-		if kind != "blobs" && kind != "manifests" || !digestPattern.MatchString(digest) || limit < 1 || limit > 48<<20 {
-			return nil, errors.New("unsupported runtime descriptor")
+	read := func(name string) migration.ReadArtifact {
+		return func(ctx context.Context, kind, digest string, limit int64) ([]byte, error) {
+			if kind != "blobs" && kind != "manifests" || !digestPattern.MatchString(digest) || limit < 1 || limit > 48<<20 {
+				return nil, errors.New("unsupported runtime descriptor")
+			}
+			req, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			return a.readLimited(req, "https://"+a.host()+"/v2/"+name+"/"+kind+"/"+digest, token, digest, limit)
 		}
-		req, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		return a.readLimited(req, "https://"+host+"/v2/"+name+"/"+kind+"/"+digest, token, digest, limit)
 	}
-	return migration.CompareRuntime(ctx, read, left, right)
+	return migration.CompareRuntime(ctx, read(sourceName), read(targetName), left, right)
+}
+
+func (a *registryAuthority) host() string { return a.cfg.Location + "-docker.pkg.dev" }
+
+// projectGatewayImage accepts any repository of the configured project, because
+// a release can move the gateway image to another repository between two pods.
+func (a *registryAuthority) projectGatewayImage(pod surge.SurgePod) (name, digest string, ok bool) {
+	path, ok := strings.CutPrefix(surge.ImmutableImage(pod.ObservedGatewayImage), a.host()+"/"+a.cfg.ProjectID+"/")
+	if !ok {
+		return "", "", false
+	}
+	repository, digest, ok := strings.Cut(path, "/octogee-gateway@")
+	if !ok || !registryPart.MatchString(repository) || !digestPattern.MatchString(digest) {
+		return "", "", false
+	}
+	return a.cfg.ProjectID + "/" + repository + "/octogee-gateway", digest, true
 }
 func nestedMap(m map[string]any, key string) map[string]any {
 	v, _ := m[key].(map[string]any)

@@ -28,8 +28,9 @@ import (
 
 func TestMixedSharedRuntimeComparison(t *testing.T) {
 	const host = "us-central1-docker.pkg.dev"
-	const repo = "test/repo/octogee-gateway"
+	repo := "test/repo/octogee-gateway"
 	blobs := map[string][]byte{}
+	home := map[string]string{}
 	put := func(v any) map[string]any {
 		data, ok := v.([]byte)
 		if !ok {
@@ -37,6 +38,7 @@ func TestMixedSharedRuntimeComparison(t *testing.T) {
 		}
 		hash := contentDigest(data)
 		blobs[hash] = data
+		home[hash] = repo
 		return map[string]any{"digest": hash, "size": len(data)}
 	}
 	layer := func(name, content string) (map[string]any, string) {
@@ -73,10 +75,10 @@ func TestMixedSharedRuntimeComparison(t *testing.T) {
 	requests := 0
 	transport := registryTransport(func(req *http.Request) (*http.Response, error) {
 		requests++
-		if req.URL.Host != host || !strings.HasPrefix(req.URL.Path, "/v2/"+repo+"/") || req.Header.Get("Authorization") != "Bearer fixture" {
+		digest := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
+		if req.URL.Host != host || !strings.HasPrefix(req.URL.Path, "/v2/"+home[digest]+"/") || req.Header.Get("Authorization") != "Bearer fixture" {
 			t.Fatal("wrong registry request")
 		}
-		digest := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
 		if digest == common["digest"] {
 			t.Fatal("downloaded common image layers")
 		}
@@ -103,11 +105,25 @@ func TestMixedSharedRuntimeComparison(t *testing.T) {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
+	repo = "test/split-repo/octogee-gateway"
+	if err := registry.compareGatewayImages(t.Context(), src, build("app/gateway", "moved", "a", false)); err != nil {
+		t.Errorf("same runtime in another repository: %v", err)
+	}
+	if err := registry.compareGatewayImages(t.Context(), src, build("usr/local/bin/node", "moved", "a", false)); !errors.Is(err, migration.ErrRuntimeDifferent) {
+		t.Errorf("different runtime in another repository: %v", err)
+	}
 	requests = 0
-	wrong := src
-	wrong.ObservedGatewayImage = "other/" + src.ObservedGatewayImage
-	if err := registry.compareGatewayImages(t.Context(), src, wrong); err == nil || requests != 0 {
-		t.Fatal("queried a non-central digest")
+	_, digest, _ := strings.Cut(src.ObservedGatewayImage, "@")
+	for _, image := range []string{
+		"other/" + src.ObservedGatewayImage,
+		host + "/other/repo/octogee-gateway@" + digest,
+		host + "/test/repo/nested/octogee-gateway@" + digest,
+		host + "/test/repo/octogee-gateway-builder@" + digest,
+	} {
+		wrong := surge.SurgePod{ObservedGatewayImage: image}
+		if registry.compareGatewayImages(t.Context(), src, wrong) == nil || registry.compareGatewayImages(t.Context(), wrong, src) == nil || requests != 0 {
+			t.Errorf("queried %s", image)
+		}
 	}
 }
 
