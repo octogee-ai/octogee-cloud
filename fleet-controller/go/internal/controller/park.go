@@ -86,8 +86,16 @@ func (d *deploymentReconciler) parkUnassignedPausedVM(ctx context.Context, root 
 			if user == nil || user.UID != uid || value(user.Slug) != value(root.BuilderSlug) || user.Gateway == nil || user.Gateway.GatewayID == id {
 				return invalid
 			}
-			if unadmittedUpgrade && (!unadmittedArchivedUpgrade(*current, live, user, vm.ID) || verifiedDisposal(ctx, tx, *current, user) != nil) {
-				return invalid
+			if unadmittedUpgrade {
+				if !unadmittedArchivedUpgrade(*current, live, user, vm.ID) {
+					return invalid
+				}
+				if err := verifiedDisposal(ctx, tx, *current, user); err != nil {
+					if errors.Is(err, errComputerChanged) {
+						return invalid
+					}
+					return err
+				}
 			}
 			rows, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
 			if err != nil {

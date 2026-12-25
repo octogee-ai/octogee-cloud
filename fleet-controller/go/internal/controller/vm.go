@@ -399,8 +399,14 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 			if err != nil {
 				return err
 			}
-			if unadmittedArchivedUpgrade(root, rt, owner, vm.ID) && verifiedDisposal(ctx, d.store, root, owner) == nil {
-				return nil
+			if unadmittedArchivedUpgrade(root, rt, owner, vm.ID) {
+				err := verifiedDisposal(ctx, d.store, root, owner)
+				if err == nil {
+					return nil
+				}
+				if !errors.Is(err, errComputerChanged) {
+					return err
+				}
 			}
 		}
 		if root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease < root.DesiredRelease && root.DesiredRelease == root.LatestRelease && rt.Release == *root.LiveRelease && rt.Lifecycle == "serving" && value(root.OwnerUID) != "" {

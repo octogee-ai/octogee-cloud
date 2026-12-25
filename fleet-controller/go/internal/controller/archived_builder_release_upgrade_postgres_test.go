@@ -648,6 +648,20 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 		}
 		check(db.Journal.PatchOperation(ctx, "pending-op-"+id, rec{"status": "failed", "completedAt": 212, "error": "fixture"}, nil))
 
+		// A transient store error during verifiedDisposal must propagate rather than collapse into a domain refusal.
+		_, err = pool.Exec(ctx, "ALTER TABLE "+schema+".operations RENAME TO operations_hidden")
+		check(err)
+		root, err = db.Gateways.GetRoot(ctx, id)
+		check(err)
+		rt, err = db.FleetRegistry.Get(ctx, id)
+		check(err)
+		storeErr := d.observeVM(ctx, *root, rt)
+		_, restoreErr := pool.Exec(ctx, "ALTER TABLE "+schema+".operations_hidden RENAME TO operations")
+		check(restoreErr)
+		if storeErr == nil || strings.Contains(storeErr.Error(), "assigned VM parking authority changed") || vm.stops != 0 {
+			t.Fatalf("expected disposal store error to propagate during park, got err=%v stops=%d", storeErr, vm.stops)
+		}
+
 		// Once clear, observeVM parks the running un-admitted VM cleanly via parkUnassignedPausedVM.
 		root, err = db.Gateways.GetRoot(ctx, id)
 		check(err)
@@ -658,6 +672,16 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 		check(err)
 		if vm.stops != 1 || vm.state.Status != "TERMINATED" || rt.VM["status"] != "TERMINATED" || rt.VM["stopReason"] != "operator" || number(rt.VMInstance["replicas"]) != 0 {
 			t.Fatalf("observeVM did not park un-admitted archived VM: stops=%d vm=%+v rt.VM=%+v rt.VMInstance=%+v", vm.stops, vm.state.Status, rt.VM, rt.VMInstance)
+		}
+
+		// A transient store error during steady-state paused disposal verification must propagate instead of falling through to convergeVMRelease.
+		_, err = pool.Exec(ctx, "ALTER TABLE "+schema+".operations RENAME TO operations_hidden")
+		check(err)
+		steadyErr := d.observeVM(ctx, *root, rt)
+		_, restoreErr = pool.Exec(ctx, "ALTER TABLE "+schema+".operations_hidden RENAME TO operations")
+		check(restoreErr)
+		if steadyErr == nil || strings.Contains(steadyErr.Error(), "VM release waiting for an active owned runtime") {
+			t.Fatalf("expected steady-state paused disposal store error to propagate, got err=%v", steadyErr)
 		}
 
 		// Subsequent steady-state observeVM while still paused must succeed cleanly without looping into convergeVMRelease.
