@@ -1,0 +1,61 @@
+package adminapi
+
+import (
+	"context"
+	"strings"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
+)
+
+// RolledBackPrewarm returns the timed-out update that last touched a suspended
+// computer. The next update may boot that guest again, whichever release the
+// timed-out one left installed. It never permits a customer wake.
+func RolledBackPrewarm(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, now int64) (*platformstate.OperationRecord, error) {
+	if rt == nil || !ParkedCandidate(root, owner, owner.UID) || !CurrentBuilderHome(root, rt, owner) ||
+		owner.OpenClaw.ManagedBy == "operator" || strings.HasPrefix(root.Allocation.LeaseID, "operator-") ||
+		root.DesiredStatus != "paused" || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || rt.Release != root.DesiredRelease ||
+		rt.VMInstance["ownerUid"] != owner.UID || rt.VMInstance["builderSlug"] != ptrStringValue(owner.Slug) || rollbackNumber(rt.VMInstance["replicas"]) != 0 ||
+		rt.VM["status"] != "SUSPENDED" || rt.VM["stopReason"] != nil || rt.VMStopOnPark != nil ||
+		rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil {
+		return nil, nil
+	}
+	op, err := tx.Journal.GetOperation(ctx, root.UpdatedBy)
+	if err != nil || op == nil {
+		return nil, err
+	}
+	in, out := op.Input, op.Output
+	disks := rebuildMap(out["guestDisks"])
+	instance := asString(rt.VM["instanceId"])
+	if op.Kind != "prewarm-gateway" || op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack ||
+		op.CancellationRequestedAt != nil || op.SupersededBy != nil || ptrStringValue(op.GatewayID) != root.GatewayID || ptrStringValue(op.InputUID) != owner.UID ||
+		in["uid"] != owner.UID || in["gatewayId"] != root.GatewayID || in["mode"] != "guest-release" || in["operatorMove"] != nil ||
+		rollbackNumber(in["generation"]) != int64(root.Allocation.Generation) ||
+		out["retainedVersion"] != "1" || out["prewarmState"] != "parked" ||
+		!positiveIdentity.MatchString(instance) || out["instanceId"] != instance || out["previousInstanceId"] != instance ||
+		rollbackNumber(out["previousRelease"]) != int64(rt.Release) || disks["homeDiskId"] != owner.Home.HomeDisk["id"] ||
+		!positiveIdentity.MatchString(asString(disks["homeDiskId"])) || !positiveIdentity.MatchString(asString(disks["bootDiskId"])) || !positiveIdentity.MatchString(asString(disks["bootImageId"])) ||
+		op.StartedAt == nil || op.CompletedAt == nil || *op.CompletedAt > now || rollbackNumber(rt.VM["startedAt"]) < *op.StartedAt {
+		return nil, nil
+	}
+	reported := rollbackNumber(rt.VMBootRecovery["observedAt"])
+	if rt.VMBootRecovery["instanceId"] != instance || reported <= 0 ||
+		reported >= *op.StartedAt && !vmhealth.UnavailableBootSample(rt, *op.CompletedAt) {
+		return nil, nil
+	}
+	bundle, _, err := tx.Gateways.GetVMRuntime(ctx, root.GatewayID)
+	if err != nil || out["rollbackBundleHash"] != helm.CanonicalFingerprint(bundle) {
+		return nil, err
+	}
+	ops, err := tx.Journal.ListOperationsByGateway(ctx, root.GatewayID, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, other := range ops {
+		if other.ID != op.ID && other.StartedAt != nil && (other.CompletedAt == nil || *other.CompletedAt > *op.StartedAt) {
+			return nil, nil
+		}
+	}
+	return op, nil
+}

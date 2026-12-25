@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -115,8 +116,134 @@ func TestResumedByOperationHeldBootPrewarm(t *testing.T) {
 	}
 }
 
-func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
-	t.Parallel()
+type heldGuestFixture struct {
+	t                     *testing.T
+	db                    *platformstate.Store
+	d                     *deploymentReconciler
+	guest                 *warmVM
+	admin                 http.Handler
+	check                 func(error)
+	id, uid, slug, source string
+	now                   int64
+	heldGen, epoch        int
+	afterResume           func()
+}
+
+func heldDigest(release int) string { return "sha256:" + strings.Repeat(fmt.Sprint(release), 64) }
+
+func (f *heldGuestFixture) release(n int) adminapi.ResolvedGatewayRelease {
+	image := func(name string) map[string]any {
+		return map[string]any{"imageRepository": "registry/" + name, "imageTag": "aaaaaaa-oc2026.12.13@" + heldDigest(n)}
+	}
+	payload := image("octogee-gateway")
+	payload["profileImages"] = map[string]any{"isolated": image("octogee-gateway-builder")}
+	payload["gatewayEdgeImage"] = image("gateway-edge")
+	payload["openclawSourceSha"] = strings.Repeat(string(rune('a'+n-1)), 40)
+	return adminapi.ResolvedGatewayRelease{
+		Payload: payload, Artifact: payload, PayloadHash: helm.CanonicalFingerprint(payload),
+		SourceSHA: textField(payload, "openclawSourceSha"), ManifestDigest: heldDigest(n),
+	}
+}
+
+func (f *heldGuestFixture) ResolveBySourceSHA(_ context.Context, sha string) (*adminapi.ResolvedGatewayRelease, error) {
+	for n := 1; n <= 4; n++ {
+		if release := f.release(n); release.SourceSHA == sha {
+			return &release, nil
+		}
+	}
+	return nil, nil
+}
+
+func (f *heldGuestFixture) sample(at int64) map[string]any {
+	return map[string]any{
+		"instanceId": "123", "observedAt": at, "retainedPoints": 1, "ready": false,
+		"freeBytes": int64(3 << 30), "bundleVersion": "unavailable", "currentPointId": "boot-" + strings.Repeat("a", 32),
+	}
+}
+
+func (f *heldGuestFixture) images(release int, at int64, running bool) map[string]any {
+	container := func(name, repo string) map[string]any {
+		ref := "registry/" + repo + "@" + heldDigest(release)
+		return map[string]any{"name": name, "running": running, "imageReference": ref, "digests": []any{ref}}
+	}
+	return map[string]any{"instanceId": "123", "observedAt": at, "containers": []any{
+		container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge"),
+	}}
+}
+
+func (f *heldGuestFixture) runtime() *platformstate.FleetRegistryRecord {
+	f.t.Helper()
+	rt, err := f.db.FleetRegistry.Get(f.t.Context(), f.id)
+	f.check(err)
+	return rt
+}
+
+func (f *heldGuestFixture) report(release int) {
+	f.t.Helper()
+	f.check(f.db.FleetRegistry.Patch(f.t.Context(), f.id, map[string]any{
+		"vmBootRecovery": f.sample(f.now),
+		"heartbeat": map[string]any{
+			"status": "booting", "startedAt": number(f.runtime().VM["startedAt"]) + 5, "lastHeartbeatAt": f.now,
+			"mountedCustomers":  []string{},
+			"openclawProcess":   map[string]any{"state": "held"},
+			"configuredBuilder": map[string]any{"state": "claimed", "generation": f.heldGen},
+		},
+		"vmImages": f.images(release, f.now, true),
+	}, nil))
+}
+
+func (f *heldGuestFixture) op(id string) platformstate.OperationRecord {
+	f.t.Helper()
+	op, err := f.db.Journal.GetOperation(f.t.Context(), id)
+	f.check(err)
+	return *op
+}
+
+func (f *heldGuestFixture) tick(id string) {
+	f.t.Helper()
+	if at := f.op(id).NextAttemptAt; at != nil && *at > f.now {
+		f.now = *at
+	}
+	f.check(f.d.operationTick(f.t.Context()))
+}
+
+func (f *heldGuestFixture) post(path, body string) (int, string) {
+	req := httptest.NewRequest("POST", "/api/admin/"+path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Internal-Service-Key", "fixture")
+	w := httptest.NewRecorder()
+	f.admin.ServeHTTP(w, req)
+	return w.Code, w.Body.String()
+}
+
+func (f *heldGuestFixture) enqueue(release int) string {
+	f.t.Helper()
+	code, body := f.post("isolated-gateways/"+f.id+"/prewarm-guest-release", `{"uid":"`+f.uid+`","environmentRollout":true,"sourceSha":"`+f.release(release).SourceSHA+`"}`)
+	if code != 202 {
+		f.t.Fatalf("enqueue prewarm failed %d: %s", code, body)
+	}
+	var reply map[string]any
+	f.check(json.Unmarshal([]byte(body), &reply))
+	return textField(reply, "operationId")
+}
+
+func (f *heldGuestFixture) demand() {
+	f.t.Helper()
+	f.check(f.db.Users.SetActivationLease(f.t.Context(), f.uid, map[string]any{
+		"status": "requested", "leaseId": "lease-g4", "generation": 4,
+		"sourceGatewayId": f.source, "sourceAssignmentEpoch": f.epoch,
+		"entitlementTier": "retained", "sizingTier": "s", "builderSlug": f.slug,
+	}, platformstate.ActivationLeaseFence{Statuses: []string{"parked"}}))
+}
+
+func (f *heldGuestFixture) wake(step string) (int, string) {
+	return f.post("users/"+f.uid+"/"+step, fmt.Sprintf(`{"leaseId":"lease-g4","generation":4,"sourceGatewayId":%q,"sourceAssignmentEpoch":%d,"sizingKey":"retained","sizingTier":"s"}`, f.source, f.epoch))
+}
+
+func newHeldGuest(t *testing.T) *heldGuestFixture {
+	t.Helper()
+	type rec = map[string]any
+	f := &heldGuestFixture{t: t, id: "gw-alice", uid: "u-alice", slug: "alice", source: "shared-warm", epoch: 2}
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
@@ -130,75 +257,51 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	type rec = map[string]any
-	ctx := context.Background()
+	f.check = check
+	ctx := t.Context()
 	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
 	check(err)
 	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-held-prewarm-test")
 	check(err)
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 	schema := fmt.Sprintf("go_held_prewarm_%d", time.Now().UnixNano())
 	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
 	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	t.Cleanup(func() { _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); check(err) })
+	f.db = platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
 
 	dir := t.TempDir()
 	ca, values := filepath.Join(dir, "ca"), filepath.Join(dir, "values.yaml")
 	check(os.WriteFile(ca, []byte("fixture"), 0600))
 	check(os.WriteFile(values, []byte("gatewayEdge:\n  enabled: true\n  publicAppOrigins: [https://app.example.com]\n"), 0600))
 
-	id, uid, slug, source := "gw-alice", "u-alice", "alice", "shared-warm"
+	id, uid, slug, source := f.id, f.uid, f.slug, f.source
 	home := rec{"id": "33", "sizeGb": 30, "source": "projects/project/zones/zone/disks/home"}
 	alloc := rec{"kind": "disposable-builder", "schemaVersion": 1, "leaseId": "lease-g3", "generation": 3, "claimedByUid": uid}
 
-	digest1 := "sha256:" + strings.Repeat("1", 64)
-	digest2 := "sha256:" + strings.Repeat("2", 64)
-	digest3 := "sha256:" + strings.Repeat("3", 64)
-	tagFor := func(d string) string { return "aaaaaaa-oc2026.12.13@" + d }
-	payloadFor := func(d, sha string) rec {
-		img := func(name string) rec { return rec{"imageRepository": "registry/" + name, "imageTag": tagFor(d)} }
-		p := img("octogee-gateway")
-		p["profileImages"] = rec{"isolated": img("octogee-gateway-builder")}
-		p["gatewayEdgeImage"] = img("gateway-edge")
-		p["openclawSourceSha"] = sha
-		return p
-	}
-	sha1 := strings.Repeat("a", 40)
-	sha2 := strings.Repeat("b", 40)
-	sha3 := strings.Repeat("c", 40)
-	payload1 := payloadFor(digest1, sha1)
-	payload2 := payloadFor(digest2, sha2)
-	payload3 := payloadFor(digest3, sha3)
-
-	container := func(name, repo, digest string, running bool) rec {
-		ref := "registry/" + repo + "@" + digest
-		return rec{"name": name, "running": running, "imageReference": ref, "digests": []any{ref}}
-	}
-
 	returnID := "builder-return-" + id + "-g3"
-	check(db.Gateways.CreateRoot(ctx, rec{
+	check(f.db.Gateways.CreateRoot(ctx, rec{
 		"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 190, "updatedBy": returnID,
 		"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "paused",
 		"configSchemaVersion": 1, "gatewayClass": "isolated", "profile": "isolated", "imageProfile": "isolated",
 		"sizingTier": "s", "sizingProfile": "retained", "ownerUid": uid, "builderSlug": slug, "allocation": alloc,
 	}))
-	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
+	check(f.db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
 		GatewayID: id, Release: 1, CreatedAt: 1, CreatedBy: "fixture",
-		Payload: payload1, PayloadHash: helm.CanonicalFingerprint(payload1),
+		Payload: f.release(1).Payload, PayloadHash: helm.CanonicalFingerprint(f.release(1).Payload),
 	}))
-	check(db.Gateways.CreateRoot(ctx, rec{
+	check(f.db.Gateways.CreateRoot(ctx, rec{
 		"gatewayId": source, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture",
 		"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running",
 		"configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard",
 	}))
-	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
+	check(f.db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
 		GatewayID: source, Release: 1, CreatedAt: 1, CreatedBy: "fixture",
-		Payload: payload3, PayloadHash: helm.CanonicalFingerprint(payload3),
+		Payload: f.release(3).Payload, PayloadHash: helm.CanonicalFingerprint(f.release(3).Payload),
 	}))
-	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
-	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: rec{"name": "Alice"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
-	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "seed-returned-owner"}, func(tx *platformstate.Store) error {
+	check(f.db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
+	check(f.db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: rec{"name": "Alice"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+	check(f.db.Transaction(ctx, platformstate.TransactionOptions{Label: "seed-returned-owner"}, func(tx *platformstate.Store) error {
 		if err := tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{
 			GatewayID: source, UID: uid, Slug: slug, State: "serving", Epoch: 2,
 			Source: "migrate-user", CreatedAt: 150, UpdatedAt: 150, UpdatedByOperationID: &returnID,
@@ -211,26 +314,23 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 			"home":     rec{"homeDisk": home},
 		}, nil)
 	}))
-	check(db.Users.SetActivationLease(ctx, uid, rec{
+	check(f.db.Users.SetActivationLease(ctx, uid, rec{
 		"leaseId": "lease-g3", "generation": 3, "targetGatewayId": id, "status": "parked",
 	}, platformstate.ActivationLeaseFence{HasLeaseID: false}))
 
 	// Committed warm suspended return leaving frozen-return vmBootRecovery (ready=false, bundleVersion="unavailable").
-	check(db.Journal.CreateOperation(ctx, rec{
+	check(f.db.Journal.CreateOperation(ctx, rec{
 		"id": returnID, "kind": "migrate-user", "origin": "automatic", "status": "succeeded",
 		"createdAt": 110, "startedAt": 120, "cutoverCommittedAt": 150, "completedAt": 190,
 		"schedulerHandoffReleased": true, "createdBy": "glm-controller-placement-policy",
-		"gatewayId": source, "inputUid": uid,
+		"schedulerHandoff": rec{"forwardRecovery": rec{"phase": "source-flushed", "sourceEpoch": 1}},
+		"gatewayId":        source, "inputUid": uid,
 		"input":  rec{"uid": uid, "userSlug": slug, "source": "builder-activation-lease", "fromGatewayId": id, "toGatewayId": source},
 		"output": rec{"returnInstance": "123", "nativeSourcePark": rec{"parked": "suspended"}},
 		"steps":  []any{},
 	}))
 
-	frozenSample := rec{
-		"instanceId": "123", "observedAt": 175, "retainedPoints": 1, "ready": false,
-		"freeBytes": int64(3 << 30), "bundleVersion": "unavailable", "currentPointId": "boot-" + strings.Repeat("a", 32),
-	}
-	check(db.FleetRegistry.Create(ctx, rec{
+	check(f.db.FleetRegistry.Create(ctx, rec{
 		"gatewayId": id, "runtime": "gce-vm", "createdAt": 1, "release": 1, "lifecycle": "serving",
 		"helm": rec{}, "lastError": rec{},
 		"heartbeat": rec{"status": "booting", "lastHeartbeatAt": 170},
@@ -240,18 +340,12 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 		},
 		"vmInstance":     rec{"replicas": 0, "ownerUid": uid, "builderSlug": slug},
 		"vmHome":         rec{"checkpointAcknowledgedAt": 150, "lastCheckpoint": rec{"instanceId": "123", "completedAt": 165}},
-		"vmBootRecovery": maps.Clone(frozenSample),
-		"vmImages": rec{
-			"instanceId": "123", "observedAt": 175,
-			"containers": []any{
-				container("gateway", "octogee-gateway-builder", digest1, false),
-				container("gateway-edge", "gateway-edge", digest1, false),
-			},
-		},
+		"vmBootRecovery": f.sample(175),
+		"vmImages":       f.images(1, 175, false),
 	}))
 
-	now := int64(300)
-	guest := &warmVM{
+	f.now = 300
+	f.guest = &warmVM{
 		testVM: testVM{state: compute.VmDescription{
 			ID: "123", Name: "name", Zone: "zone", InternalIP: "10.1.1.2",
 			Status:            "SUSPENDED",
@@ -259,26 +353,26 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 			Metadata: map[string]string{
 				"gateway-id":        id,
 				"octogee-owner-uid": uid,
-				"gateway-image":     "registry/octogee-gateway-builder@" + digest1,
+				"gateway-image":     "registry/octogee-gateway-builder@" + heldDigest(1),
 			},
 		}},
 		disks: compute.GuestDisks{Home: home, BootImageID: "77", BootDiskID: "55"},
 	}
 	podUID := compute.GatewayVMPodName(id, "123")
-	heldGen := 3
+	f.heldGen = 3
 	heldMigration := ""
 	key := testFleetKey(t)
 
-	d := deploymentReconciler{
-		store:              db,
+	f.d = &deploymentReconciler{
+		store:              f.db,
 		k8s:                kube.NewClient("fixture", &vmChartTransport{}),
-		vm:                 guest,
-		surge:              prelaunchClient(t, id, key, podUID, "aaaaaaa-oc2026.12.13", &heldGen, &podUID, &heldMigration),
+		vm:                 f.guest,
+		surge:              prelaunchClient(t, id, key, podUID, "aaaaaaa-oc2026.12.13", &f.heldGen, &podUID, &heldMigration),
 		chart:              "../../../../charts/octogee-gateway",
 		chartFP:            strings.Repeat("1", 64),
 		namespace:          "fixture",
 		releaseEnvironment: "test",
-		now:                func() time.Time { return time.UnixMilli(now) },
+		now:                func() time.Time { return time.UnixMilli(f.now) },
 		env: map[string]string{
 			"GATEWAY_VALUES_FILE":            values,
 			"GATEWAY_VM_KUBERNETES_CA_PATH":  ca,
@@ -287,21 +381,49 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 			"GATEWAY_VM_SPEC_JSON":           `{"desktop":"omarchy","serviceAccountEmail":"fixture","zones":["zone"],"imageFamily":"family","subnetwork":"fixture"}`,
 		},
 	}
-	guest.resumedAt = d.now
-	check(db.Gateways.PutVMRuntime(ctx, id, rec{
+	f.guest.resumedAt = f.d.now
+	check(f.db.Gateways.PutVMRuntime(ctx, id, rec{
 		"gatewayId": id, "renderedAt": 50,
 		"builderIdentity": rec{"ownerUid": uid, "builderSlug": slug, "leaseId": "lease-g3", "generation": 3},
 	}))
+	check(f.db.Config.PatchOrchestrator(ctx, rec{
+		"sizingProfiles": rec{
+			"retained": rec{
+				"isolation": "isolated", "sizingTier": "s",
+				"computer": rec{
+					"runtime": "gce-vm", "homeSizeGiB": 40, "machineType": "e2-standard-4",
+					"provisioningModel": "STANDARD", "bootDisk": rec{"type": "pd-balanced", "sizeGb": 40},
+				},
+			},
+		},
+	}, ""))
+	f.admin = adminapi.NewServer(adminapi.ServerDeps{
+		Store:              f.db,
+		ReleaseAuthority:   f,
+		InternalServiceKey: "fixture",
+		Now:                f.d.now,
+		ReadSizingKey:      func(context.Context, string) (string, error) { return "retained", nil },
+		VerifyHome:         f.d.verifyHome,
+	}).Handler()
+	return f
+}
+
+func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
+	t.Parallel()
+	f := newHeldGuest(t)
+	ctx, db, d, guest, check := t.Context(), f.db, f.d, f.guest, f.check
+	id, uid, slug, source := f.id, f.uid, f.slug, f.source
+	type rec = map[string]any
 
 	// --- Phase 1: Self-heal an already-in-flight pre-fix running prewarm (without priorBootSample in Output) ---
 	note := "Parked computer prewarm"
-	_, err = db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
-		GatewayID: id, ExpectedLatestRelease: 1, CreatedAt: now, CreatedBy: "inflight-prewarm",
-		SourceRelease: new(1), Note: &note, Payload: payload2, PayloadHash: helm.CanonicalFingerprint(payload2),
+	_, err := db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
+		GatewayID: id, ExpectedLatestRelease: 1, CreatedAt: f.now, CreatedBy: "inflight-prewarm",
+		SourceRelease: new(1), Note: &note, Payload: f.release(2).Payload, PayloadHash: helm.CanonicalFingerprint(f.release(2).Payload),
 		Activate: true, UpdatedBy: "inflight-prewarm",
 	})
 	check(err)
-	check(db.Gateways.PatchRoot(ctx, id, rec{"desiredStatus": "running", "updatedBy": "inflight-prewarm", "updatedAt": now}, nil))
+	check(db.Gateways.PatchRoot(ctx, id, rec{"desiredStatus": "running", "updatedBy": "inflight-prewarm", "updatedAt": f.now}, nil))
 	root2, err := db.Gateways.GetRoot(ctx, id)
 	check(err)
 	rtBefore, err := db.FleetRegistry.Get(ctx, id)
@@ -318,7 +440,7 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 	check(err)
 	check(db.Gateways.PutVMRuntime(ctx, id, bundle2))
 
-	now = 320
+	f.now = 320
 	guest.state.Status = "RUNNING"
 	guest.state.LastStartTimestamp = time.UnixMilli(310).UTC().Format(time.RFC3339Nano)
 	check(db.FleetRegistry.Patch(ctx, id, rec{
@@ -334,8 +456,8 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 		"createdAt": 295, "startedAt": 300, "firstStartedAt": 300, "lastProgressAt": 300,
 		"createdBy": "fixture", "gatewayId": id, "inputUid": uid,
 		"input": rec{
-			"uid": uid, "gatewayId": id, "generation": 3, "sourceSha": sha2,
-			"mode": "guest-release", "environmentRollout": true, "payload": payload2,
+			"uid": uid, "gatewayId": id, "generation": 3, "sourceSha": f.release(2).SourceSHA,
+			"mode": "guest-release", "environmentRollout": true, "payload": f.release(2).Payload,
 		},
 		"output": rec{
 			"retainedVersion": retainedPrewarmVersion, "bundleHash": helm.CanonicalFingerprint(bundle2),
@@ -346,139 +468,53 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 		"steps": []any{},
 	}))
 
-	loadOp := func(opID string) platformstate.OperationRecord {
-		t.Helper()
-		op, err := db.Journal.GetOperation(ctx, opID)
-		check(err)
-		return *op
-	}
-	tick := func(opID string) {
-		t.Helper()
-		if at := loadOp(opID).NextAttemptAt; at != nil && *at > now {
-			now = *at
-		}
-		check(d.operationTick(ctx))
-	}
-
 	// Stale pre-resume sample: must wait cleanly without failing or publishing.
-	tick("inflight-prewarm")
-	if got := loadOp("inflight-prewarm"); got.Status != "running" || got.Output["prewarmState"] != "booting" || len(guest.events) != 0 {
+	f.tick("inflight-prewarm")
+	if got := f.op("inflight-prewarm"); got.Status != "running" || got.Output["prewarmState"] != "booting" || len(guest.events) != 0 {
 		t.Fatalf("stale pre-resume sample should wait in booting, got status=%s state=%v events=%v", got.Status, got.Output["prewarmState"], guest.events)
 	}
 
 	// Resumed VM boots in held prelaunch and emits fresh UnavailableBootSample + booting heartbeat + running containers.
-	now = 350
-	heldSample := maps.Clone(frozenSample)
-	heldSample["observedAt"] = now
-	check(db.FleetRegistry.Patch(ctx, id, rec{
-		"vmBootRecovery": heldSample,
-		"heartbeat": rec{
-			"status": "booting", "startedAt": 315, "lastHeartbeatAt": now,
-			"mountedCustomers":  []string{},
-			"openclawProcess":   rec{"state": "held"},
-			"configuredBuilder": rec{"state": "claimed", "generation": 3},
-		},
-		"vmImages": rec{
-			"instanceId": "123", "observedAt": now,
-			"containers": []any{
-				container("gateway", "octogee-gateway-builder", digest2, true),
-				container("gateway-edge", "gateway-edge", digest2, true),
-			},
-		},
-	}, nil))
+	f.now = 350
+	f.report(2)
 
 	for range 5 {
-		tick("inflight-prewarm")
+		f.tick("inflight-prewarm")
 	}
-	inflightDone := loadOp("inflight-prewarm")
+	inflightDone := f.op("inflight-prewarm")
 	if inflightDone.Status != "succeeded" || inflightDone.Output["prewarmState"] != "parked" || strings.Join(guest.events, ",") != "publish,suspend" {
 		t.Fatalf("in-flight prewarm did not self-heal and park: events=%v op=%+v", guest.events, inflightDone)
 	}
 
 	// --- Phase 2: Fresh background prewarm-gateway from suspended state (sha3) -> park -> customer demand wake -> isolatedEndpoint ---
 	guest.events = nil
-	now = 500
-	release3 := adminapi.ResolvedGatewayRelease{
-		Payload: payload3, Artifact: payload3, PayloadHash: helm.CanonicalFingerprint(payload3),
-		SourceSHA: sha3, ManifestDigest: digest3,
-	}
-	check(db.Config.PatchOrchestrator(ctx, rec{
-		"sizingProfiles": rec{
-			"retained": rec{
-				"isolation": "isolated", "sizingTier": "s",
-				"computer": rec{
-					"runtime": "gce-vm", "homeSizeGiB": 40, "machineType": "e2-standard-4",
-					"provisioningModel": "STANDARD", "bootDisk": rec{"type": "pd-balanced", "sizeGb": 40},
-				},
-			},
-		},
-	}, ""))
-	adminHandler := adminapi.NewServer(adminapi.ServerDeps{
-		Store:              db,
-		ReleaseAuthority:   fixtureAuthority{release3},
-		InternalServiceKey: "fixture",
-		Now:                d.now,
-		ReadSizingKey:      func(context.Context, string) (string, error) { return "retained", nil },
-		VerifyHome:         d.verifyHome,
-	}).Handler()
-
-	req := httptest.NewRequest("POST", "/api/admin/isolated-gateways/"+id+"/prewarm-guest-release",
-		strings.NewReader(`{"uid":"`+uid+`","environmentRollout":true,"sourceSha":"`+sha3+`"}`))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Internal-Service-Key", "fixture")
-	w := httptest.NewRecorder()
-	adminHandler.ServeHTTP(w, req)
-	if w.Code != 202 {
-		t.Fatalf("enqueue second prewarm failed %d: %s", w.Code, w.Body.String())
-	}
-	var enqueueReply rec
-	check(json.Unmarshal(w.Body.Bytes(), &enqueueReply))
-	secondOpID := textField(enqueueReply, "operationId")
+	f.now = 500
+	secondOpID := f.enqueue(3)
 
 	// Claim + resume + recordVM("start").
 	for range 3 {
-		now += 10
-		tick(secondOpID)
+		f.now += 10
+		f.tick(secondOpID)
 	}
-	claimed := loadOp(secondOpID)
+	claimed := f.op(secondOpID)
 	if claimed.Output["priorBootSample"] == nil || strings.Join(guest.events, ",") != "resume" {
 		t.Fatalf("fresh warm prewarm did not record priorBootSample or resume: output=%v events=%v", claimed.Output, guest.events)
 	}
 	// Stale boot sample from previous prewarm must not publish before fresh boot observation.
-	now += 10
-	tick(secondOpID)
-	if len(guest.events) != 1 || loadOp(secondOpID).Output["prewarmState"] != "booting" {
-		t.Fatalf("published before fresh held boot sample: events=%v state=%v", guest.events, loadOp(secondOpID).Output["prewarmState"])
+	f.now += 10
+	f.tick(secondOpID)
+	if len(guest.events) != 1 || f.op(secondOpID).Output["prewarmState"] != "booting" {
+		t.Fatalf("published before fresh held boot sample: events=%v state=%v", guest.events, f.op(secondOpID).Output["prewarmState"])
 	}
 
 	// Emit fresh held-prelaunch observation for release 3.
-	resumedRT, err := db.FleetRegistry.Get(ctx, id)
-	check(err)
-	started3 := number(resumedRT.VM["startedAt"])
-	now = started3 + 20
-	heldSample3 := maps.Clone(frozenSample)
-	heldSample3["observedAt"] = now
-	check(db.FleetRegistry.Patch(ctx, id, rec{
-		"vmBootRecovery": heldSample3,
-		"heartbeat": rec{
-			"status": "booting", "startedAt": started3 + 5, "lastHeartbeatAt": now,
-			"mountedCustomers":  []string{},
-			"openclawProcess":   rec{"state": "held"},
-			"configuredBuilder": rec{"state": "claimed", "generation": 3},
-		},
-		"vmImages": rec{
-			"instanceId": "123", "observedAt": now,
-			"containers": []any{
-				container("gateway", "octogee-gateway-builder", digest3, true),
-				container("gateway-edge", "gateway-edge", digest3, true),
-			},
-		},
-	}, nil))
+	f.now += 20
+	f.report(3)
 	for range 5 {
-		now += 5
-		tick(secondOpID)
+		f.now += 5
+		f.tick(secondOpID)
 	}
-	secondDone := loadOp(secondOpID)
+	secondDone := f.op(secondOpID)
 	if secondDone.Status != "succeeded" || secondDone.Output["prewarmState"] != "parked" || strings.Join(guest.events, ",") != "resume,publish,suspend" {
 		t.Fatalf("fresh held prewarm did not complete and park: events=%v op=%+v", guest.events, secondDone)
 	}
@@ -492,57 +528,39 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 	if !vmhealth.BootRecoveryBlocked(parkedRT) || parkedRT.VM["status"] != "SUSPENDED" || parkedRT.VM["stopReason"] != nil {
 		t.Fatalf("unexpected post-prewarm VM state: vm=%v blocked=%v", parkedRT.VM, vmhealth.BootRecoveryBlocked(parkedRT))
 	}
-	if ok, err := adminapi.FrozenReturn(ctx, db, parkedRoot, parkedRT, parkedOwner, now); err != nil || !ok {
+	if ok, err := adminapi.FrozenReturn(ctx, db, parkedRoot, parkedRT, parkedOwner, f.now); err != nil || !ok {
 		t.Fatalf("FrozenReturn rejected prewarmed suspended guest: ok=%v err=%v", ok, err)
 	}
 
 	// Verify rollback guard: a subsequent failed/rolled-back prewarm after secondDone must NOT pass FrozenReturn.
 	check(db.Journal.CreateOperation(ctx, rec{
 		"id": "later-rolled-back-prewarm", "kind": "prewarm-gateway", "status": "failed", "rolledBack": true,
-		"createdAt": now + 1, "startedAt": now + 2, "completedAt": now + 3,
+		"createdAt": f.now + 1, "startedAt": f.now + 2, "completedAt": f.now + 3,
 		"createdBy": "fixture", "gatewayId": id, "inputUid": uid,
-		"input":  rec{"uid": uid, "gatewayId": id, "generation": 3, "mode": "guest-release", "environmentRollout": true, "payload": payload3},
+		"input":  rec{"uid": uid, "gatewayId": id, "generation": 3, "mode": "guest-release", "environmentRollout": true, "payload": f.release(3).Payload},
 		"output": rec{"prewarmState": "parked"}, "steps": []any{},
 	}))
-	if ok, err := adminapi.FrozenReturn(ctx, db, parkedRoot, parkedRT, parkedOwner, now+10); err != nil || ok {
+	if ok, err := adminapi.FrozenReturn(ctx, db, parkedRoot, parkedRT, parkedOwner, f.now+10); err != nil || ok {
 		t.Fatalf("FrozenReturn accepted guest after subsequent rolled-back prewarm: ok=%v err=%v", ok, err)
 	}
 	// Clean up the synthetic rolled-back record (mark unstarted superseded so it doesn't represent a started failure).
 	check(db.Journal.PatchOperation(ctx, "later-rolled-back-prewarm", rec{"startedAt": platformstate.Clear, "rolledBack": platformstate.Clear, "output": rec{"prewarmState": "superseded"}}, nil))
 
 	// Customer demand arrives: request lease generation 4 -> /home/prepare -> /isolated-gateway/allocate -> wakeRetained -> isolatedEndpoint.
-	now += 50
-	check(db.Users.SetActivationLease(ctx, uid, rec{
-		"status": "requested", "leaseId": "lease-g4", "generation": 4,
-		"sourceGatewayId": source, "sourceAssignmentEpoch": 2,
-		"entitlementTier": "retained", "sizingTier": "s", "builderSlug": slug,
-	}, platformstate.ActivationLeaseFence{Statuses: []string{"parked"}}))
-
-	prepReq := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/home/prepare",
-		strings.NewReader(`{"leaseId":"lease-g4","generation":4,"sourceGatewayId":"`+source+`","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"}`))
-	prepReq.Header.Set("Content-Type", "application/json")
-	prepReq.Header.Set("X-Internal-Service-Key", "fixture")
-	prepRec := httptest.NewRecorder()
-	adminHandler.ServeHTTP(prepRec, prepReq)
-	if prepRec.Code != 200 {
-		t.Fatalf("/home/prepare failed after held prewarm %d: %s", prepRec.Code, prepRec.Body.String())
+	f.now += 50
+	f.demand()
+	if code, body := f.wake("home/prepare"); code != 200 {
+		t.Fatalf("/home/prepare failed after held prewarm %d: %s", code, body)
 	}
-
-	allocReq := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/isolated-gateway/allocate",
-		strings.NewReader(`{"leaseId":"lease-g4","generation":4,"sourceGatewayId":"`+source+`","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"}`))
-	allocReq.Header.Set("Content-Type", "application/json")
-	allocReq.Header.Set("X-Internal-Service-Key", "fixture")
-	allocRec := httptest.NewRecorder()
-	adminHandler.ServeHTTP(allocRec, allocReq)
-	if allocRec.Code != 200 || !strings.Contains(allocRec.Body.String(), `"outcome":"resumed"`) {
-		t.Fatalf("/allocate failed after held prewarm %d: %s", allocRec.Code, allocRec.Body.String())
+	if code, body := f.wake("isolated-gateway/allocate"); code != 200 || !strings.Contains(body, `"outcome":"resumed"`) {
+		t.Fatalf("/allocate failed after held prewarm %d: %s", code, body)
 	}
 
 	wakingRoot, err := db.Gateways.GetRoot(ctx, id)
 	check(err)
 	wakingRT, err := db.FleetRegistry.Get(ctx, id)
 	check(err)
-	now += 10
+	f.now += 10
 	check(d.observeVM(ctx, *wakingRoot, wakingRT))
 
 	wokenRT, err := db.FleetRegistry.Get(ctx, id)
@@ -552,27 +570,9 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 	}
 
 	// Woken VM boots in held prelaunch for generation 4 and emits fresh current-boot UnavailableBootSample.
-	heldGen = 4
-	wakeStarted := number(wokenRT.VM["startedAt"])
-	now = wakeStarted + 25
-	wakeSample := maps.Clone(frozenSample)
-	wakeSample["observedAt"] = now
-	check(db.FleetRegistry.Patch(ctx, id, rec{
-		"vmBootRecovery": wakeSample,
-		"heartbeat": rec{
-			"status": "booting", "startedAt": wakeStarted + 5, "lastHeartbeatAt": now,
-			"mountedCustomers":  []string{},
-			"openclawProcess":   rec{"state": "held"},
-			"configuredBuilder": rec{"state": "claimed", "generation": 4},
-		},
-		"vmImages": rec{
-			"instanceId": "123", "observedAt": now,
-			"containers": []any{
-				container("gateway", "octogee-gateway-builder", digest3, true),
-				container("gateway-edge", "gateway-edge", digest3, true),
-			},
-		},
-	}, nil))
+	f.heldGen = 4
+	f.now = number(wokenRT.VM["startedAt"]) + 25
+	f.report(3)
 
 	// Non-held isolatedMovePod (migrationID == "") must remain strict and refuse while held.
 	if _, err := d.isolatedMovePod(ctx, *wakingRoot, true); err == nil {
@@ -582,7 +582,7 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 	// Builder activation (migrationID != "") must accept the woken held-prelaunch VM with UnavailableBootSample.
 	pod, err := d.isolatedEndpoint(ctx, *wakingRoot, true, "mig-builder-activate-g4")
 	check(err)
-	if pod.UID != podUID || pod.PodIP != guest.state.InternalIP || !pod.Ready {
+	if pod.UID != compute.GatewayVMPodName(id, "123") || pod.PodIP != guest.state.InternalIP || !pod.Ready {
 		t.Fatalf("unexpected isolatedEndpoint pod: %+v", pod)
 	}
 }

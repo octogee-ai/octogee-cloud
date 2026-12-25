@@ -3,6 +3,7 @@ package adminapi
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
@@ -129,13 +130,13 @@ func (s *fleetSnapshot) publishReleases(ctx context.Context, deps *ServerDeps) {
 }
 
 type releaseWork struct {
-	byGateway, byOwner                   map[string]platformstate.OperationRecord
-	serving                              map[string][]platformstate.GatewayAssignment
-	assigned, shared, replacing, stopped map[string]bool
+	byGateway, byOwner                     map[string]platformstate.OperationRecord
+	serving                                map[string][]platformstate.GatewayAssignment
+	assigned, shared, replacing, resumable map[string]bool
 }
 
 func (s *fleetSnapshot) assess(ctx context.Context, tx *platformstate.Store) error {
-	w := releaseWork{stopped: map[string]bool{}, byGateway: map[string]platformstate.OperationRecord{}, byOwner: map[string]platformstate.OperationRecord{}, serving: map[string][]platformstate.GatewayAssignment{}, assigned: map[string]bool{}, shared: map[string]bool{}, replacing: map[string]bool{}}
+	w := releaseWork{resumable: map[string]bool{}, byGateway: map[string]platformstate.OperationRecord{}, byOwner: map[string]platformstate.OperationRecord{}, serving: map[string][]platformstate.GatewayAssignment{}, assigned: map[string]bool{}, shared: map[string]bool{}, replacing: map[string]bool{}}
 	for _, op := range s.operations {
 		for _, id := range []string{ptrStringValue(op.GatewayID), asString(op.Input["gatewayId"]), asString(op.Input["fromGatewayId"]), asString(op.Input["toGatewayId"]), asString(op.Input["expectedGatewayId"])} {
 			if id != "" {
@@ -174,7 +175,14 @@ func (s *fleetSnapshot) assess(ctx context.Context, tx *platformstate.Store) err
 			if err != nil {
 				return err
 			}
-			w.stopped[id] = ok
+			w.resumable[id] = ok
+		} else if root.DesiredStatus == "paused" && rt != nil && rt.VM["status"] == "SUSPENDED" && rollbackNumber(rt.VMImages["observedAt"]) < rollbackNumber(rt.VM["startedAt"]) {
+			owner := s.users[ptrStringValue(root.OwnerUID)]
+			prior, err := RolledBackPrewarm(ctx, tx, &root, rt, &owner, s.now)
+			if err != nil {
+				return err
+			}
+			w.resumable[id] = prior != nil
 		}
 		d := s.assessment(root, w)
 		if d.Action != "none" {
@@ -199,6 +207,11 @@ func (s *fleetSnapshot) assess(ctx context.Context, tx *platformstate.Store) err
 	}
 	return nil
 }
+
+// A rolled-back update kept the computer running and its owner busy until the
+// report deadline. Leave room for Shared moves before booting it again.
+const rolledBackPrewarmRetryMs = int64(15 * time.Minute / time.Millisecond)
+
 func (s *fleetSnapshot) prewarmBackoff(root platformstate.GatewayRoot, owner platformstate.PlatformUserRecord, op platformstate.OperationRecord, next releaseDecision) releaseDecision {
 	gen, _ := parseJSONNumberInt64(op.Input["generation"])
 	payload, _ := op.Input["payload"].(map[string]any)
@@ -209,8 +222,11 @@ func (s *fleetSnapshot) prewarmBackoff(root platformstate.GatewayRoot, owner pla
 	if op.CompletedAt != nil {
 		since = *op.CompletedAt
 	}
-	age := s.now - since
-	if (op.Status == "failed" || op.Status == "rolled-back") && age < 30000 {
+	age, retry := s.now-since, int64(30000)
+	if op.RolledBack != nil && *op.RolledBack {
+		retry = rolledBackPrewarmRetryMs
+	}
+	if (op.Status == "failed" || op.Status == "rolled-back") && age < retry {
 		return releaseDecision{"failed", "none", "Previous guest installation failed", since}
 	}
 	if op.Output["prewarmState"] != "ineligible" || age >= 60000 || root.UpdatedAt > since || owner.UpdatedAt > since {
@@ -324,12 +340,12 @@ func (s *fleetSnapshot) assessment(root platformstate.GatewayRoot, w releaseWork
 	if ptrStringValue(rt.Runtime) != "gce-vm" || root.DesiredStatus != "running" && root.DesiredStatus != "paused" {
 		return observe("deferred", "Waiting for a stable guest")
 	}
-	if root.DesiredStatus == "paused" && rt.VM["status"] != "SUSPENDED" && !w.stopped[id] {
+	if root.DesiredStatus == "paused" && rt.VM["status"] != "SUSPENDED" && !w.resumable[id] {
 		return blocked("Retained VM is not suspended")
 	}
 	observed, _ := parseJSONNumberInt64(rt.VMImages["observedAt"])
 	started, _ := parseJSONNumberInt64(rt.VM["startedAt"])
-	if observed > 0 && rt.VMImages["instanceId"] == rt.VM["instanceId"] && (observed > s.now || observed < started && !w.stopped[id]) {
+	if observed > 0 && rt.VMImages["instanceId"] == rt.VM["instanceId"] && (observed > s.now || observed < started && !w.resumable[id]) {
 		return blocked("Guest image receipt is outside the current boot")
 	}
 	installed := GuestInstalled(root, rt, live.Payload, s.now)

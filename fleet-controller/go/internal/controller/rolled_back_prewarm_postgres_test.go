@@ -1,0 +1,249 @@
+package controller
+
+import (
+	"fmt"
+	"slices"
+	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+)
+
+func (f *heldGuestFixture) timeOut(release int, report func()) platformstate.OperationRecord {
+	f.t.Helper()
+	id := f.enqueue(release)
+	f.guest.events = nil
+	for range 3 {
+		f.now += 10
+		f.tick(id)
+	}
+	if !slices.Equal(f.guest.events, []string{"resume"}) {
+		f.t.Fatalf("update did not boot the guest: %v %+v", f.guest.events, f.op(id))
+	}
+	f.now = number(f.runtime().VM["startedAt"]) + guestResumeReportBound.Milliseconds()
+	f.tick(id)
+	if got := f.op(id).Output["prewarmState"]; got != "rolling-back" {
+		f.t.Fatalf("overdue update is %v", got)
+	}
+	if report != nil {
+		f.now += 10
+		report()
+	}
+	for range 3 {
+		f.now += 60_000
+		f.tick(id)
+	}
+	op := f.op(id)
+	if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.Output["prewarmState"] != "parked" || f.guest.state.Status != "SUSPENDED" {
+		f.t.Fatalf("overdue update was not rolled back: %+v", op)
+	}
+	f.guest.events = nil
+	return op
+}
+
+func (f *heldGuestFixture) finish(id string, release int) platformstate.OperationRecord {
+	f.t.Helper()
+	f.guest.events = nil
+	for i := range 3 {
+		f.now += 10
+		f.tick(id)
+		if i == 1 && f.afterResume != nil {
+			f.afterResume()
+		}
+	}
+	f.now += 10
+	f.report(release)
+	for range 5 {
+		f.now += 10
+		f.tick(id)
+	}
+	op := f.op(id)
+	if op.Status != "succeeded" || f.guest.events[0] != "resume" || f.guest.events[len(f.guest.events)-1] != "suspend" || f.guest.state.Metadata["gateway-image"] != "registry/octogee-gateway-builder@"+heldDigest(release) {
+		f.t.Fatalf("update did not finish on the same guest: %v %+v", f.guest.events, op)
+	}
+	return op
+}
+
+func (f *heldGuestFixture) moveOwner(to string) {
+	f.t.Helper()
+	ctx := f.t.Context()
+	type rec = map[string]any
+	f.now += 100
+	f.check(f.db.Gateways.CreateRoot(ctx, rec{
+		"gatewayId": to, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture",
+		"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running",
+		"configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard",
+	}))
+	f.check(f.db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
+		GatewayID: to, Release: 1, CreatedAt: 1, CreatedBy: "fixture",
+		Payload: f.release(3).Payload, PayloadHash: f.release(3).PayloadHash,
+	}))
+	drainSharedChain(f.t, ctx, f.db, f.uid, f.slug, f.epoch, f.now-50, f.source, to)
+	f.source, f.epoch = to, f.epoch+1
+}
+
+func (f *heldGuestFixture) expectWake() {
+	f.t.Helper()
+	for _, step := range []string{"home/prepare", "isolated-gateway/allocate"} {
+		if code, body := f.wake(step); code != 200 {
+			f.t.Fatalf("%s: %d %s", step, code, body)
+		}
+	}
+}
+
+func TestPostgresTimedOutPrewarmIsRetried(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name   string
+		target int
+		report func(*heldGuestFixture)
+	}{
+		{"after installing the new release", 3, func(f *heldGuestFixture) {
+			f.report(4)
+			f.check(f.db.FleetRegistry.Patch(t.Context(), f.id, map[string]any{"vmImages": f.images(4, f.now+90, true)}, nil))
+		}},
+		{"with the previous release", 3, func(f *heldGuestFixture) { f.report(2) }},
+		{"without running containers", 4, func(f *heldGuestFixture) {
+			f.report(4)
+			f.check(f.db.FleetRegistry.Patch(t.Context(), f.id, map[string]any{"vmImages": map[string]any{"instanceId": "123", "observedAt": f.now, "containers": []any{}}}, nil))
+		}},
+		{"without any report", 3, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			f := newHeldGuest(t)
+			f.finish(f.enqueue(2), 2)
+			f.moveOwner("shared-before")
+			var report func()
+			if c.report != nil {
+				report = func() { c.report(f) }
+			}
+			f.timeOut(4, report)
+			f.moveOwner("shared-after")
+			f.now += 15 * 60_000
+			if got := releaseAction(t, f.admin, f.id, f.release(c.target).SourceSHA); got != "prewarm" {
+				t.Fatalf("release decision: %s", got)
+			}
+			f.finish(f.enqueue(c.target), c.target)
+			if c.target == 3 {
+				f.demand()
+				f.expectWake()
+			}
+		})
+	}
+}
+
+func TestPostgresTimedOutPrewarmIsRetriedAgain(t *testing.T) {
+	t.Parallel()
+	f := newHeldGuest(t)
+	f.timeOut(2, func() { f.report(2) })
+	f.timeOut(3, nil)
+	f.timeOut(3, func() { f.report(3) })
+	f.afterResume = func() {
+		if status := f.runtime().VM["status"]; status != "SUSPENDED" {
+			t.Fatalf("resume was already recorded: %v", status)
+		}
+		f.check(f.db.FleetRegistry.Patch(t.Context(), f.id, map[string]any{"vmBootRecovery": f.sample(f.now)}, nil))
+	}
+	f.finish(f.enqueue(3), 3)
+}
+
+func TestPostgresWakeWaitsForPrewarmAfterTimeout(t *testing.T) {
+	t.Parallel()
+	for _, target := range []int{1, 3} {
+		t.Run(fmt.Sprintf("release %d", target), func(t *testing.T) {
+			t.Parallel()
+			f := newHeldGuest(t)
+			f.timeOut(2, func() { f.report(2) })
+			f.demand()
+			waiting := func() {
+				t.Helper()
+				if code, body := f.wake("home/prepare"); code != 409 {
+					t.Fatalf("wake before the update: %d %s", code, body)
+				}
+			}
+			waiting()
+			f.now += 30_000
+			if got := releaseAction(t, f.admin, f.id, f.release(target).SourceSHA); got != "prewarm" {
+				t.Fatalf("release decision: %s", got)
+			}
+			id := f.enqueue(target)
+			waiting()
+			if op := f.finish(id, target); op.Output["prewarmState"] != "demand-won" {
+				t.Fatalf("update after demand: %+v", op)
+			}
+			if target == 3 {
+				f.expectWake()
+			}
+		})
+	}
+}
+
+func TestPostgresTimedOutPrewarmRetryRefusals(t *testing.T) {
+	t.Parallel()
+	f := newHeldGuest(t)
+	ctx := t.Context()
+	type rec = map[string]any
+	prior := f.timeOut(2, func() { f.report(2) })
+	rt := f.runtime()
+	id := f.enqueue(3)
+	refused := func(name string) {
+		t.Helper()
+		if at := f.op(id).NextAttemptAt; at != nil {
+			f.now = max(f.now, *at)
+		}
+		if err := f.d.operationTick(ctx); err == nil {
+			t.Fatalf("%s: update was not refused", name)
+		}
+		if op := f.op(id); op.Status != "pending" || len(f.guest.events) != 0 {
+			t.Fatalf("%s: booted the guest: %v %+v", name, f.guest.events, op)
+		}
+	}
+	patchRoot := func(patch rec) { t.Helper(); f.check(f.db.Gateways.PatchRoot(ctx, f.id, patch, nil)) }
+	patchOp := func(patch rec) { t.Helper(); f.check(f.db.Journal.PatchOperation(ctx, prior.ID, patch, nil)) }
+	patchRuntime := func(patch rec) { t.Helper(); f.check(f.db.FleetRegistry.Patch(ctx, f.id, patch, nil)) }
+	with := func(m rec, key string, v any) rec {
+		out := rec{key: v}
+		for k, old := range m {
+			if k != key {
+				out[k] = old
+			}
+		}
+		return out
+	}
+
+	patchRuntime(rec{"vm": with(rt.VM, "instanceId", "999"), "vmBootRecovery": with(rt.VMBootRecovery, "instanceId", "999"), "vmImages": with(rt.VMImages, "instanceId", "999")})
+	f.guest.state.ID = "999"
+	refused("other instance")
+	patchRuntime(rec{"vm": rt.VM, "vmBootRecovery": rt.VMBootRecovery, "vmImages": rt.VMImages})
+	f.guest.state.ID = "123"
+
+	f.guest.disks.BootDiskID = "99"
+	refused("other boot disk")
+	f.guest.disks.BootDiskID = "55"
+
+	patchOp(rec{"output": with(prior.Output, "guestDisks", rec{"bootDiskId": "55", "bootImageId": "77", "homeDiskId": "44"})})
+	refused("other home disk")
+	patchOp(rec{"output": prior.Output})
+
+	patchOp(rec{"input": with(prior.Input, "generation", 2)})
+	refused("other generation")
+	patchOp(rec{"input": prior.Input})
+
+	patchOp(rec{"inputUid": "u-other"})
+	refused("other owner")
+	patchOp(rec{"inputUid": f.uid})
+
+	patchRoot(rec{"updatedBy": "other-change"})
+	refused("gateway changed since")
+	patchRoot(rec{"updatedBy": prior.ID})
+
+	f.check(f.db.Journal.CreateOperation(ctx, rec{
+		"id": "computer-restart", "kind": "gateway-vm", "status": "failed", "createdAt": f.now - 3, "startedAt": f.now - 2, "completedAt": f.now - 1,
+		"createdBy": "fixture", "gatewayId": f.id, "inputUid": f.uid, "input": rec{"gatewayId": f.id, "uid": f.uid}, "steps": []any{},
+	}))
+	refused("other operation since")
+	f.check(f.db.Journal.PatchOperation(ctx, "computer-restart", rec{"startedAt": platformstate.Clear}, nil))
+
+	f.tick(id)
+	f.finish(id, 3)
+}
