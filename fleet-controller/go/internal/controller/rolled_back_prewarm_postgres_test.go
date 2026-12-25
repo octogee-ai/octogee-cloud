@@ -2,6 +2,7 @@ package controller
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"testing"
 
@@ -195,8 +196,15 @@ func TestPostgresTimedOutColdPrewarmIsRetried(t *testing.T) {
 			}
 			f.finish(f.enqueue(3), 3)
 			f.timeOut(4, nil)
-			f.finish(f.enqueue(3), 3)
+			update := f.finish(f.enqueue(3), 3)
 			f.demand()
+			output := maps.Clone(update.Output)
+			output["bootDiskId"] = "99"
+			f.check(f.db.Journal.PatchOperation(t.Context(), update.ID, map[string]any{"output": output}, nil))
+			if code, body := f.wake("home/prepare"); code != 409 {
+				t.Fatalf("wake with another boot disk: %d %s", code, body)
+			}
+			f.check(f.db.Journal.PatchOperation(t.Context(), update.ID, map[string]any{"output": update.Output}, nil))
 			f.expectWake()
 		})
 	}
@@ -349,6 +357,11 @@ func TestPostgresTimedOutPrewarmRetryRefusals(t *testing.T) {
 				refused("missing return receipt")
 				f.check(f.db.Users.SetFence(ctx, f.uid, "pendingNativeSchedulerRetirement", receipt, "absent"))
 			}
+
+			allocation := rec{"kind": "disposable-builder", "schemaVersion": 1, "leaseId": "lease-g3", "generation": 3, "claimedByUid": f.uid}
+			patchRoot(rec{"allocation": with(allocation, "leaseId", "operator-g3")})
+			refused("operator allocation")
+			patchRoot(rec{"allocation": allocation})
 
 			patchRoot(rec{"updatedBy": "other-change"})
 			refused("gateway changed since")
