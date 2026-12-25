@@ -166,6 +166,11 @@ func (f *autoSharedFixture) addProjectRow(t *testing.T, project string) {
 func (f *autoSharedFixture) addProject(t *testing.T, project string) string {
 	t.Helper()
 	f.addProjectRow(t, project)
+	return f.addStore(t, project)
+}
+
+func (f *autoSharedFixture) addStore(t *testing.T, project string) string {
+	t.Helper()
 	id := "octogee-" + f.slug + "-proj-" + project + "-coach"
 	if err := errors.Join(
 		f.db.AgentStores.Put(t.Context(), f.uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: id, GatewayID: &f.from, AssignmentEpoch: &f.epoch, StoreID: "11111111-0000-0000-0000-000000000002", Schema: "agent_resil_" + project, RecordedAt: 1}),
@@ -248,6 +253,18 @@ func (f *autoSharedFixture) advance(t *testing.T, phases ...string) {
 	}
 }
 
+func (f *autoSharedFixture) retryable(t *testing.T) {
+	t.Helper()
+	for id, mounted := range map[string][]string{f.from: {f.slug}, f.to: {"neighbor"}} {
+		if err := f.db.FleetRegistry.Patch(t.Context(), id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": f.now.UnixMilli(), "mountedCustomers": mounted}}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rec := postSharedRetry(sharedRetryServer(t, f.d), f.opID, ""); rec.Code != http.StatusAccepted {
+		t.Fatalf("operator retry returned %d %s", rec.Code, rec.Body)
+	}
+}
+
 func TestPostgresSharedMoveWithRecreatedProject(t *testing.T) {
 	t.Parallel()
 	start := func(t *testing.T, phases ...string) (*autoSharedFixture, *sharedPairFake) {
@@ -292,14 +309,7 @@ func TestPostgresSharedMoveWithRecreatedProject(t *testing.T) {
 			t.Fatal(err)
 		}
 		p.refused(t, f, "agent "+removed+" was removed after the checkpoint")
-		for id, mounted := range map[string][]string{f.from: {f.slug}, f.to: {"neighbor"}} {
-			if err := f.db.FleetRegistry.Patch(t.Context(), id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": f.now.UnixMilli(), "mountedCustomers": mounted}}, nil); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if rec := postSharedRetry(sharedRetryServer(t, f.d), f.opID, ""); rec.Code != http.StatusAccepted {
-			t.Fatalf("operator retry returned %d %s", rec.Code, rec.Body)
-		}
+		f.retryable(t)
 	})
 	t.Run("project after exclusion starts", func(t *testing.T) {
 		f, p := start(t, "saved", "prepared", "excluding")
@@ -346,6 +356,95 @@ func TestPostgresSharedMoveWithRecreatedProject(t *testing.T) {
 			t.Fatalf("project was refused after the move: %v", err)
 		}
 	})
+}
+
+func TestPostgresSharedMoveDropsTheRecordOfADeletedProject(t *testing.T) {
+	t.Parallel()
+	recorded := func(t *testing.T, f *autoSharedFixture) []string {
+		t.Helper()
+		rows, err := f.db.AgentStores.List(t.Context(), f.uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, row := range rows {
+			ids = append(ids, row.AgentID)
+		}
+		return ids
+	}
+	t.Run("nothing else knows the agent", func(t *testing.T) {
+		f := newAutoSharedFixture(t, "quiescing")
+		kept := f.addProject(t, "kept")
+		f.addStore(t, "gone")
+		live := []string{f.agent, kept}
+		p := &sharedPairFake{source: live, jobs: []any{}, scratch: []any{}}
+		p.attach(t, f)
+		if err := f.d.runOperation(t.Context(), f.mustOp(t)); err != nil {
+			t.Fatal(err)
+		}
+		if op := f.mustOp(t); op.Status != "succeeded" || f.mustUser(t).Gateway.GatewayID != f.to {
+			t.Fatalf("status=%s output=%v", op.Status, op.Output)
+		}
+		if got := recorded(t, f); !slices.EqualFunc(p.unmounted, [][]string{live}, slices.Equal) || !slices.Equal(p.target, live) || !slices.Equal(got, live) {
+			t.Fatalf("unmounted=%v target=%v recorded=%v; want %v", p.unmounted, p.target, got, live)
+		}
+	})
+	t.Run("the move is rolled back later and repeated", func(t *testing.T) {
+		f := newAutoSharedFixture(t, "quiescing")
+		removed := f.addProject(t, "removed")
+		f.addStore(t, "gone")
+		p := &sharedPairFake{source: []string{f.agent, removed}, jobs: []any{}, scratch: []any{}}
+		p.attach(t, f)
+		f.advance(t, "saved", "prepared")
+		if err := errors.Join(f.db.AgentStores.Delete(t.Context(), f.uid, removed), f.db.Workspaces.DeleteProject(t.Context(), f.slug, "removed")); err != nil {
+			t.Fatal(err)
+		}
+		p.refused(t, f, "agent "+removed+" was removed after the checkpoint")
+		if got := recorded(t, f); !slices.Equal(got, []string{f.agent}) {
+			t.Fatalf("recorded agents after the rollback: %v", got)
+		}
+		f.retryable(t)
+	})
+	for name, know := range map[string]func(*testing.T, *autoSharedFixture){
+		"the project exists": func(t *testing.T, f *autoSharedFixture) { f.addProjectRow(t, "gone") },
+		"the user still has the agent": func(t *testing.T, f *autoSharedFixture) {
+			if err := f.db.Users.AddAgents(t.Context(), f.uid, []string{goneCoach}); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAutoSharedFixture(t, "quiescing")
+			f.addStore(t, "gone")
+			know(t, f)
+			p := &sharedPairFake{source: []string{f.agent}, jobs: []any{}, scratch: []any{}}
+			p.attach(t, f)
+			p.refused(t, f, "source gateway does not hold registered agent "+goneCoach)
+			if got := recorded(t, f); !slices.Contains(got, goneCoach) {
+				t.Fatalf("a refused move dropped the record: %v", got)
+			}
+		})
+	}
+}
+
+func TestPostgresSharedMoveRefusesARegisteredAgentWithoutAProjectBeforeTheSourceIsExcluded(t *testing.T) {
+	t.Parallel()
+	for name, register := range map[string]func(*testing.T, *autoSharedFixture){
+		"store record": func(t *testing.T, f *autoSharedFixture) { f.addStore(t, "gone") },
+		"user's agent list": func(t *testing.T, f *autoSharedFixture) {
+			if err := f.db.Users.AddAgents(t.Context(), f.uid, []string{goneCoach}); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAutoSharedFixture(t, "quiescing")
+			register(t, f)
+			p := &sharedPairFake{source: []string{f.agent, goneCoach}, jobs: []any{}, scratch: []any{}}
+			p.attach(t, f)
+			p.refused(t, f, "source gateway still holds registered agent "+goneCoach+" of a deleted project")
+		})
+	}
 }
 
 func TestPostgresSharedMoveRefusesNewAgentsUntilItEnds(t *testing.T) {
@@ -405,15 +504,24 @@ func TestPostgresSharedMoveRefusesOversizedExport(t *testing.T) {
 func TestPostgresSharedMoveRefusesRosterGrowthPastUnmountLimit(t *testing.T) {
 	t.Parallel()
 	f := newAutoSharedFixture(t, "quiescing")
-	source := append([]string{f.agent, goneCoach}, projectCoaches(f.slug, maxSharedAgents-2)...)
-	if err := f.db.Users.AddAgents(t.Context(), f.uid, source[2:]); err != nil {
-		t.Fatal(err)
-	}
+	source := append([]string{f.agent, goneCoach}, f.registerProjects(t, maxSharedAgents-2)...)
 	p := &sharedPairFake{source: source, jobs: []any{}, scratch: []any{}}
 	p.attach(t, f)
 	f.advance(t, "saved", "prepared")
 	f.addProject(t, "new")
 	p.refused(t, f, "source gateway holds too many agents")
+}
+
+func (f *autoSharedFixture) registerProjects(t *testing.T, count int) []string {
+	t.Helper()
+	for i := range count {
+		f.addProjectRow(t, fmt.Sprintf("p%d", i))
+	}
+	ids := projectCoaches(f.slug, count)
+	if err := f.db.Users.AddAgents(t.Context(), f.uid, ids); err != nil {
+		t.Fatal(err)
+	}
+	return ids
 }
 
 func projectCoaches(slug string, count int) []string {
@@ -435,10 +543,7 @@ func TestPostgresSharedMoveCountsArchivedAgentsInUnmountLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := append([]string{f.agent, goneCoach}, projectCoaches(f.slug, maxSharedAgents-2)...)
-	if err := f.db.Users.AddAgents(t.Context(), f.uid, source[2:]); err != nil {
-		t.Fatal(err)
-	}
+	source := append([]string{f.agent, goneCoach}, f.registerProjects(t, maxSharedAgents-2)...)
 	p := &sharedPairFake{source: source, jobs: []any{}, scratch: []any{}}
 	p.attach(t, f)
 	p.refused(t, f, "source gateway holds too many agents")

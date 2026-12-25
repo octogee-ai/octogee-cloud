@@ -7,12 +7,14 @@ import (
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
 type anchorFixture struct {
+	running []platformstate.OperationRecord
 	*recoveryFixture
 	rows    []agentRow
 	patches int
@@ -97,6 +99,86 @@ func TestAgentAnchorRoundtrip(t *testing.T) {
 	body["slug"] = "bob"
 	call("read", 403)
 }
+func (f *anchorFixture) ListOperationsForUID(context.Context, string, string, []string) ([]platformstate.OperationRecord, error) {
+	return f.running, nil
+}
+
+func TestSharedReportCleansUpUnlessTheUserIsBusy(t *testing.T) {
+	const gone, archived, added = "octogee-alice-proj-gone-coach", "octogee-alice-proj-archived-coach", "octogee-alice-proj-added-coach"
+	cutover := int64(10)
+	returned := func(status string) *platformstate.OperationRecord {
+		return &platformstate.OperationRecord{ID: "return", Kind: "migrate-user", Status: status, CutoverCommittedAt: &cutover, Input: recoveryObject{"uid": "u1", "fromGatewayId": "alice-s-12345678", "toGatewayId": "gw1"}}
+	}
+	receipt := recoveryObject{"uid": "u1", "slug": "alice", "sourceGatewayId": "alice-s-12345678", "sharedGatewayId": "gw1", "returnOperationId": "return", "cutoverCommittedAt": cutover, "completedAt": 20}
+	for name, tc := range map[string]struct {
+		fences platformstate.UserFences
+		op     *platformstate.OperationRecord
+		moving bool
+		cleans bool
+	}{
+		"no fence":                     {cleans: true},
+		"finished return":              {fences: platformstate.UserFences{PendingNativeSchedulerRetirement: receipt}, op: returned("succeeded"), cleans: true},
+		"expired return":               {fences: platformstate.UserFences{PendingNativeSchedulerRetirement: receipt}, cleans: true},
+		"later move after its cutover": {fences: platformstate.UserFences{PendingNativeSchedulerRetirement: receipt}, op: returned("succeeded"), moving: true},
+		"return still runs":            {fences: platformstate.UserFences{PendingNativeSchedulerRetirement: receipt}, op: returned("running")},
+		"move starts":                  {fences: platformstate.UserFences{Migration: recoveryObject{"operationId": "move"}}},
+		"computer recovering":          {fences: platformstate.UserFences{ComputerRecovery: recoveryObject{"operationId": "recovery"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, b := snapshotFixture()
+			store.users["u1"].Fences = tc.fences
+			status := "archived"
+			store.projects = map[string][]platformstate.WorkspaceProject{"alice": {
+				{WorkspaceSlug: "alice", ProjectSlug: "archived", OwnerUID: "u1", Agent: recoveryObject{"enabled": true}, Status: &status},
+				{WorkspaceSlug: "alice", ProjectSlug: "added", OwnerUID: "u1", Agent: recoveryObject{"enabled": true}},
+			}}
+			f := &anchorFixture{recoveryFixture: &recoveryFixture{mockFleetStore: store, operation: tc.op}}
+			if tc.moving {
+				f.running = []platformstate.OperationRecord{{ID: "later", Kind: "migrate-user", Status: "running", CutoverCommittedAt: &cutover}}
+			}
+			gateway, epoch := "gw1", 2
+			for i, id := range []string{gone, archived} {
+				f.rows = append(f.rows, agentRow{Kind: "agent", AgentID: id, StoreID: asObject(testAnchor(strconv.Itoa(i+3), ""))["storeId"].(string), Schema: "kept", GatewayID: &gateway, AssignmentEpoch: &epoch})
+			}
+			coach, project := testAnchor("1", "abc"), testAnchor("2", "added")
+			project["agentId"] = added
+			body, err := json.Marshal(recoveryObject{"revisionId": "gw1", "slug": "alice", "uid": "u1", "assignmentEpoch": epoch, "assignmentState": "serving", "configuredAgentIds": []any{coach["agentId"], added}, "anchors": []any{coach, project}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			postFleet(t, FleetDeps{Store: f, Now: func() time.Time { return time.UnixMilli(1000000) }}, b, "/agent-anchors/report", string(body), 204)
+			want := []string{coach["agentId"].(string), added, archived}
+			if !tc.cleans {
+				want = append(want, gone)
+			}
+			var got []string
+			for _, row := range f.rows {
+				got = append(got, row.AgentID)
+			}
+			slices.Sort(want)
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Fatalf("recorded %v; want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestOwnComputerCanReadBackEveryAgentItReports(t *testing.T) {
+	f, b := isolatedAnchorFixture()
+	coach, project := testAnchor("1", "abc"), testAnchor("2", "project")
+	project["agentId"] = "octogee-alice-proj-gone-coach"
+	body, err := json.Marshal(recoveryObject{"revisionId": "gw1", "slug": "alice", "uid": "u1", "assignmentEpoch": 2, "assignmentState": "serving", "configuredAgentIds": []any{coach["agentId"], project["agentId"]}, "anchors": []any{coach, project}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := FleetDeps{Store: f, Now: func() time.Time { return time.UnixMilli(1000000) }}
+	postFleet(t, d, b, "/agent-anchors/report", string(body), 204)
+	if read := postFleet(t, d, b, "/agent-anchors/read", string(body), 200); !sameRecoveryValue(read["anchors"], []any{coach, project}) {
+		t.Fatalf("read back %v", read["anchors"])
+	}
+}
+
 func freshFixture(t *testing.T, shared bool) (*anchorFixture, middleware.BoundTenant, FleetDeps, recoveryObject) {
 	base, b, request := preflightFixture(t)
 	f := &anchorFixture{recoveryFixture: base}
