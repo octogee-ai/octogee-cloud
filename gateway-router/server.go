@@ -81,7 +81,7 @@ func namespaceFallbackDialer(
 		if fallbackErr == nil {
 			return fallbackConn, nil
 		}
-		return nil, err
+		return nil, fallbackErr
 	}
 }
 

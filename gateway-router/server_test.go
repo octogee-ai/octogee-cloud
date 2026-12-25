@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -393,5 +394,17 @@ func TestServerRoutesMixedFleetAcrossGatewayAndControlPlaneNamespaces(t *testing
 	}
 	if len(dialed) != 2 {
 		t.Fatalf("missing dialed=%v, want 2 attempts", dialed)
+	}
+
+	// 6. Fallback dial error (e.g. deadline exceeded) is preserved instead of masked by primary NXDOMAIN.
+	fallbackDialer := namespaceFallbackDialer(func(_ context.Context, _, addr string) (net.Conn, error) {
+		if strings.Contains(addr, ".control-plane-gateways.") {
+			return nil, &net.DNSError{Err: "no such host", Name: addr, IsNotFound: true}
+		}
+		return nil, context.DeadlineExceeded
+	}, "control-plane-gateways", "control-plane")
+	_, fbErr := fallbackDialer(t.Context(), "tcp", "gateway-edge-legacy-b.control-plane-gateways.svc.cluster.local:3001")
+	if !errors.Is(fbErr, context.DeadlineExceeded) {
+		t.Fatalf("fallback error=%v, want context.DeadlineExceeded", fbErr)
 	}
 }

@@ -170,13 +170,41 @@ describe("upstream runtime security primitives", () => {
 
       // Gateway pods must never reach the GCE/GKE metadata server on any address or port.
       expect(findParsed(docs, "NetworkPolicy", "gateway-namespace-workload-identity-egress", gwNs)).toBeUndefined();
+      const parseIpv4 = (ip: string): number =>
+        ip.split(".").reduce((acc, octet) => ((acc << 8) | Number(octet)) >>> 0, 0);
+      const cidrContains = (cidr: string, ip: string): boolean => {
+        const [base, prefixRaw] = cidr.split("/");
+        const prefix = Number(prefixRaw);
+        const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+        return (parseIpv4(base) & mask) === (parseIpv4(ip) & mask);
+      };
+      const ipBlockAllows = (block: { cidr?: string; except?: string[] }, ip: string): boolean =>
+        typeof block.cidr === "string" &&
+        cidrContains(block.cidr, ip) &&
+        !(block.except ?? []).some((ex) => cidrContains(ex, ip));
       const gwPolicies = docs.filter((d) => d.kind === "NetworkPolicy" && d.metadata?.namespace === gwNs);
       for (const policy of gwPolicies) {
-        for (const rule of (policy.spec?.egress ?? []) as Array<{ to?: Array<{ ipBlock?: { cidr?: string }; podSelector?: { matchLabels?: Record<string, string> } }> }>) {
-          for (const peer of rule.to ?? []) {
-            expect(peer.ipBlock?.cidr).not.toBe("169.254.169.254/32");
-            expect(peer.ipBlock?.cidr).not.toBe("169.254.169.252/32");
+        for (const rule of (policy.spec?.egress ?? []) as Array<{
+          to?: Array<{
+            ipBlock?: { cidr?: string; except?: string[] };
+            podSelector?: {
+              matchLabels?: Record<string, string>;
+              matchExpressions?: Array<{ key?: string; operator?: string; values?: string[] }>;
+            };
+          }>;
+        }>) {
+          expect(Array.isArray(rule.to) && rule.to.length > 0, `${policy.metadata?.name} must not have allow-all egress`).toBe(true);
+          for (const peer of rule.to!) {
+            if (peer.ipBlock) {
+              expect(ipBlockAllows(peer.ipBlock, "169.254.169.254"), `${policy.metadata?.name} must not reach 169.254.169.254`).toBe(false);
+              expect(ipBlockAllows(peer.ipBlock, "169.254.169.252"), `${policy.metadata?.name} must not reach 169.254.169.252`).toBe(false);
+            }
             expect(peer.podSelector?.matchLabels?.["k8s-app"]).not.toBe("gke-metadata-server");
+            for (const expr of peer.podSelector?.matchExpressions ?? []) {
+              if (expr.key === "k8s-app") {
+                expect(expr.values ?? []).not.toContain("gke-metadata-server");
+              }
+            }
           }
         }
       }
@@ -219,6 +247,17 @@ describe("upstream runtime security primitives", () => {
           },
         ]),
       );
+      for (const rule of (gwEgress!.spec.egress ?? []) as Array<{ to?: Array<{ namespaceSelector?: { matchLabels?: Record<string, string> }; podSelector?: { matchLabels?: Record<string, string>; matchExpressions?: Array<{ values?: string[] }> } }> }>) {
+        for (const peer of rule.to ?? []) {
+          if (peer.namespaceSelector?.matchLabels?.["kubernetes.io/metadata.name"] === "octogee-local") {
+            expect(peer.podSelector, "control-plane egress must never select the whole release namespace").toBeDefined();
+            expect(peer.podSelector?.matchLabels?.app).not.toBe("cloud-sql-proxy");
+            for (const expr of peer.podSelector?.matchExpressions ?? []) {
+              expect(expr.values ?? []).not.toContain("cloud-sql-proxy");
+            }
+          }
+        }
+      }
 
       const agentStoreEgress = findParsed(docs, "NetworkPolicy", "gateway-namespace-agent-store-postgres-egress", gwNs);
       expect(agentStoreEgress!.spec.egress).toEqual([

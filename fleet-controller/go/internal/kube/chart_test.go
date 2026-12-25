@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -33,6 +34,7 @@ func TestSharedGatewaySecretsEnsurerProjectsOnlySafeKeysAndSyncsRotation(t *test
 	projected := map[string]map[string]any{}
 	writeCount := map[string]int{}
 	deleteCount := map[string]int{}
+	failPutOnce := map[string]bool{}
 	rvSeq := 1
 	nextRV := func() string {
 		rvSeq++
@@ -100,6 +102,13 @@ func TestSharedGatewaySecretsEnsurerProjectsOnlySafeKeysAndSyncsRotation(t *test
 			}
 			exMeta, _ := existing["metadata"].(map[string]any)
 			inMeta, _ := incoming["metadata"].(map[string]any)
+			if failPutOnce[r.URL.Path] {
+				delete(failPutOnce, r.URL.Path)
+				exMeta["resourceVersion"] = nextRV()
+				rec.WriteHeader(http.StatusConflict)
+				_, _ = rec.Write([]byte(`{"reason":"Conflict","message":"concurrent update"}`))
+				return rec.Result(), nil
+			}
 			if exMeta["resourceVersion"] != "" && inMeta["resourceVersion"] != exMeta["resourceVersion"] {
 				rec.WriteHeader(http.StatusConflict)
 				_, _ = rec.Write([]byte(`{"reason":"Conflict","message":"resourceVersion mismatch"}`))
@@ -236,5 +245,31 @@ func TestSharedGatewaySecretsEnsurerProjectsOnlySafeKeysAndSyncsRotation(t *test
 	}
 	if _, stillPresent := projected[turnPath]; !stillPresent {
 		t.Fatal("unmanaged optional secret was unexpectedly removed")
+	}
+
+	// Concurrent 409 Conflict on PUT retries with a fresh resourceVersion and succeeds.
+	clear(writeCount)
+	failPutOnce[rotatedPath] = true
+	sourceSecrets["octogee-fleet-controller"]["public-key"] = enc("fleet-pub-v3")
+	if err := ensurer.EnsureSharedGatewaySecrets(context.Background(), "control-plane", "control-plane-gateways"); err != nil {
+		t.Fatalf("409 conflict retry EnsureSharedGatewaySecrets: %v", err)
+	}
+	if writeCount["PUT "+rotatedPath] != 1 {
+		t.Fatalf("expected 1 successful PUT after conflict retry, got %v", writeCount)
+	}
+	if got := projected[rotatedPath]["data"].(map[string]any)["public-key"]; got != enc("fleet-pub-v3") {
+		t.Fatalf("conflict retry data=%v, want fleet-pub-v3", got)
+	}
+
+	// One unreadable/missing required secret must not block rotating unaffected secrets.
+	delete(sourceSecrets, "octogee-fleet-controller")
+	sourceSecrets["byot-sync-internal"]["public-key"] = enc("byot-pub-v2")
+	err = ensurer.EnsureSharedGatewaySecrets(context.Background(), "control-plane", "control-plane-gateways")
+	if err == nil || !strings.Contains(err.Error(), "octogee-fleet-controller") {
+		t.Fatalf("expected error for missing octogee-fleet-controller, got %v", err)
+	}
+	byotPath := "/api/v1/namespaces/control-plane-gateways/secrets/byot-sync-internal"
+	if got := projected[byotPath]["data"].(map[string]any)["public-key"]; got != enc("byot-pub-v2") {
+		t.Fatalf("missing earlier secret blocked rotating unaffected byot-sync-internal: got %v", got)
 	}
 }

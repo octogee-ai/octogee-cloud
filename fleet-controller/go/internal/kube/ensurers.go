@@ -198,37 +198,31 @@ func (e *SharedGatewaySecretsEnsurer) deleteManagedGatewaySecret(ctx context.Con
 	return nil
 }
 
-func (e *SharedGatewaySecretsEnsurer) EnsureSharedGatewaySecrets(ctx context.Context, controlPlaneNS, gatewayNS string) error {
-	if e == nil || e.Client == nil {
-		return nil
+func (e *SharedGatewaySecretsEnsurer) syncSharedGatewaySecret(ctx context.Context, controlPlaneNS, gatewayNS string, spec sharedGatewaySecretSpec) error {
+	src, found, err := e.Client.GetResource(ctx, "v1", "Secret", controlPlaneNS, spec.name)
+	if err != nil {
+		return fmt.Errorf("read control-plane secret %s/%s: %w", controlPlaneNS, spec.name, err)
 	}
-	controlPlaneNS = strings.TrimSpace(controlPlaneNS)
-	gatewayNS = strings.TrimSpace(gatewayNS)
-	if controlPlaneNS == "" || gatewayNS == "" || controlPlaneNS == gatewayNS {
-		return nil
+	var encoded string
+	if found {
+		data, _ := src["data"].(map[string]any)
+		encoded, _ = data[spec.key].(string)
 	}
-	for _, spec := range sharedGatewaySecretSpecs {
-		src, found, err := e.Client.GetResource(ctx, "v1", "Secret", controlPlaneNS, spec.name)
-		if err != nil {
-			return fmt.Errorf("read control-plane secret %s/%s: %w", controlPlaneNS, spec.name, err)
+	if !found || encoded == "" {
+		if spec.optional {
+			return e.deleteManagedGatewaySecret(ctx, gatewayNS, spec.name)
 		}
-		var encoded string
-		if found {
-			data, _ := src["data"].(map[string]any)
-			encoded, _ = data[spec.key].(string)
+		if !found {
+			return fmt.Errorf("control-plane secret %s/%s not found", controlPlaneNS, spec.name)
 		}
-		if !found || encoded == "" {
-			if spec.optional {
-				if err := e.deleteManagedGatewaySecret(ctx, gatewayNS, spec.name); err != nil {
-					return err
-				}
-				continue
-			}
-			if !found {
-				return fmt.Errorf("control-plane secret %s/%s not found", controlPlaneNS, spec.name)
-			}
-			return fmt.Errorf("control-plane secret %s/%s missing key %q", controlPlaneNS, spec.name, spec.key)
-		}
+		return fmt.Errorf("control-plane secret %s/%s missing key %q", controlPlaneNS, spec.name, spec.key)
+	}
+	path, err := ResourcePath("v1", "Secret", gatewayNS, spec.name)
+	if err != nil {
+		return err
+	}
+	const maxConflictAttempts = 3
+	for attempt := 0; attempt < maxConflictAttempts; attempt++ {
 		dst, dstFound, err := e.Client.GetResource(ctx, "v1", "Secret", gatewayNS, spec.name)
 		if err != nil {
 			return fmt.Errorf("read gateway secret %s/%s: %w", gatewayNS, spec.name, err)
@@ -242,7 +236,7 @@ func (e *SharedGatewaySecretsEnsurer) EnsureSharedGatewaySecrets(ctx context.Con
 				dstData[spec.key] == encoded &&
 				dstLabels["app.kubernetes.io/managed-by"] == "glm-controller" &&
 				dstLabels["app.kubernetes.io/part-of"] == "octogee-gateway" {
-				continue
+				return nil
 			}
 			resourceVersion, _ = dstMeta["resourceVersion"].(string)
 		}
@@ -266,21 +260,47 @@ func (e *SharedGatewaySecretsEnsurer) EnsureSharedGatewaySecrets(ctx context.Con
 				spec.key: encoded,
 			},
 		}
-		path, err := ResourcePath("v1", "Secret", gatewayNS, spec.name)
-		if err != nil {
-			return err
-		}
 		if dstFound {
-			if err := e.Client.Replace(ctx, path, manifest, nil); err != nil {
-				return fmt.Errorf("replace projected secret %s/%s: %w", gatewayNS, spec.name, err)
+			// Intentionally take over and replace any pre-existing secret of this reserved
+			// name in the isolated gateway namespace so extra keys (e.g. a manually copied
+			// private signing key) are guaranteed stripped.
+			err = e.Client.Replace(ctx, path, manifest, nil)
+			if err == nil {
+				return nil
 			}
+			if IsConflictError(err) && attempt+1 < maxConflictAttempts {
+				continue
+			}
+			return fmt.Errorf("replace projected secret %s/%s: %w", gatewayNS, spec.name, err)
+		}
+		err = e.Client.ServerSideApply(ctx, path, manifest, DefaultHelmFieldManager, true, nil)
+		if err == nil {
+			return nil
+		}
+		if IsConflictError(err) && attempt+1 < maxConflictAttempts {
 			continue
 		}
-		if err := e.Client.ServerSideApply(ctx, path, manifest, DefaultHelmFieldManager, true, nil); err != nil {
-			return fmt.Errorf("project secret %s/%s: %w", gatewayNS, spec.name, err)
-		}
+		return fmt.Errorf("project secret %s/%s: %w", gatewayNS, spec.name, err)
 	}
 	return nil
+}
+
+func (e *SharedGatewaySecretsEnsurer) EnsureSharedGatewaySecrets(ctx context.Context, controlPlaneNS, gatewayNS string) error {
+	if e == nil || e.Client == nil {
+		return nil
+	}
+	controlPlaneNS = strings.TrimSpace(controlPlaneNS)
+	gatewayNS = strings.TrimSpace(gatewayNS)
+	if controlPlaneNS == "" || gatewayNS == "" || controlPlaneNS == gatewayNS {
+		return nil
+	}
+	var errs []error
+	for _, spec := range sharedGatewaySecretSpecs {
+		if err := e.syncSharedGatewaySecret(ctx, controlPlaneNS, gatewayNS, spec); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (e *ServiceAccountEnsurer) EnsureGatewayServiceAccount(ctx context.Context, namespace, gatewayID string, spec *GatewayServiceAccountSpec) (string, error) {
