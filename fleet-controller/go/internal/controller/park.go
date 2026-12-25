@@ -16,6 +16,16 @@ import (
 
 var errVMStillAssigned = errors.New("VM still assigned")
 
+func unadmittedArchivedUpgrade(root platformstate.GatewayRoot, live *platformstate.FleetRegistryRecord, u *platformstate.PlatformUserRecord, vmID string) bool {
+	if live == nil || u == nil || root.Allocation == nil || root.LiveRelease == nil || *root.LiveRelease >= root.DesiredRelease || root.DesiredRelease != root.LatestRelease || live.Release != *root.LiveRelease || live.Lifecycle != "serving" || vmID == "" {
+		return false
+	}
+	a := u.Home.HomeArchive
+	return a != nil && a["phase"] == "restored" && a["gatewayId"] == root.GatewayID && a["targetGatewayId"] == root.GatewayID &&
+		a["restoredInstanceId"] == vmID && a["releaseProvenForActivation"] == nil &&
+		a["leaseId"] == root.Allocation.LeaseID && number(a["generation"]) == int64(root.Allocation.Generation)
+}
+
 // parkUnassignedPausedVM observes or stops an isolated VM marked paused after
 // its owner is already serving elsewhere and no operation targets this gateway.
 // Assigned VMs return handled=false so parkAssignedVM retains full custody checks.
@@ -48,8 +58,10 @@ func (d *deploymentReconciler) parkUnassignedPausedVM(ctx context.Context, root 
 			if err != nil {
 				return err
 			}
+			releaseMatches := live != nil && live.Release == root.DesiredRelease
+			unadmittedUpgrade := live != nil && !releaseMatches && root.LiveRelease != nil && *root.LiveRelease < root.DesiredRelease && root.DesiredRelease == root.LatestRelease && live.Release == *root.LiveRelease && live.Lifecycle == "serving"
 			if current == nil || current.Revision != root.Revision || current.DesiredStatus != "paused" || current.RetirementClaim != nil || current.RuntimeRestartFence != nil ||
-				live == nil || live.Release != root.DesiredRelease || live.VM["instanceId"] != vm.ID || live.VM["zone"] != vm.Zone || live.VM["instanceName"] != vm.Name ||
+				live == nil || (!releaseMatches && !unadmittedUpgrade) || live.VM["instanceId"] != vm.ID || live.VM["zone"] != vm.Zone || live.VM["instanceName"] != vm.Name ||
 				live.VMInstance["ownerUid"] != uid || live.VMInstance["builderSlug"] != value(root.BuilderSlug) || number(live.VMInstance["replicas"]) != 1 ||
 				live.VMHome["returnOperationId"] != nil || live.VMHome["checkpointRequestedAt"] != nil || live.VMHome["parkRequestedAt"] != nil ||
 				live.VMHome["durableRebuildCandidate"] != nil || live.VMHome["durableRebuildRetiredHome"] != nil || live.VMStopOnPark != nil {
@@ -73,6 +85,17 @@ func (d *deploymentReconciler) parkUnassignedPausedVM(ctx context.Context, root 
 			}
 			if user == nil || user.UID != uid || value(user.Slug) != value(root.BuilderSlug) || user.Gateway == nil || user.Gateway.GatewayID == id {
 				return invalid
+			}
+			if unadmittedUpgrade {
+				if !unadmittedArchivedUpgrade(*current, live, user, vm.ID) {
+					return invalid
+				}
+				if err := verifiedDisposal(ctx, tx, *current, user); err != nil {
+					if errors.Is(err, errComputerChanged) {
+						return invalid
+					}
+					return err
+				}
 			}
 			rows, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
 			if err != nil {

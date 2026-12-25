@@ -25,7 +25,7 @@ type archivedUpgradeVM struct {
 	vmID, diskID    string
 	snapshot        map[string]any
 	gone            bool
-	starts          int
+	starts, stops   int
 	publishedImages []string
 }
 
@@ -34,6 +34,15 @@ func (v *archivedUpgradeVM) Get(context.Context, string, string) (*compute.VmDes
 		return nil, nil
 	}
 	return &v.state, nil
+}
+
+func (v *archivedUpgradeVM) Stop(_ context.Context, zone, name string) error {
+	if v.gone || zone != v.state.Zone || name != v.state.Name {
+		return errComputerChanged
+	}
+	v.stops++
+	v.state.Status = "TERMINATED"
+	return nil
 }
 
 func (v *archivedUpgradeVM) Start(_ context.Context, zone, name string) error {
@@ -616,12 +625,7 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 			t.Fatalf("expected 1 VM creation, got %d", vm.writes)
 		}
 
-		// Pause gateway, stop VM, record activation-failed receipt, and roll Shared to v3 before generation 3 wakes.
-		vm.state.Status = "TERMINATED"
-		check(db.FleetRegistry.Patch(ctx, id, rec{
-			"vm":         rec{"instanceId": vmID, "instanceName": vm.state.Name, "zone": "zone", "internalIp": "10.1.1.3", "status": "TERMINATED", "startedAt": 100},
-			"vmInstance": rec{"ownerUid": uid, "builderSlug": slug, "replicas": 0},
-		}, nil))
+		// Pause gateway (leaving VM RUNNING with replicas=1, just as recover-unreachable does) and let observeVM park it.
 		check(db.Gateways.PatchRoot(ctx, id, rec{"desiredStatus": "paused"}, nil))
 		check(db.Users.CreatePlacementReceipt(ctx, uid, rec{
 			"leaseId": "lease-2", "generation": 2, "kind": "activation-failed", "at": 210,
@@ -629,6 +633,76 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 			"gatewayId": id, "sharedGatewayId": from, "requestedAt": 200, "wakeDurationMs": 10,
 			"operatorTerminated": false,
 		}))
+
+		// An active operation targeting the gateway must block parking the un-admitted VM.
+		check(db.Journal.CreateOperation(ctx, rec{
+			"id": "pending-op-" + id, "kind": "prewarm-gateway", "status": "pending", "createdAt": 211, "createdBy": "fixture",
+			"gatewayId": id, "inputUid": uid, "steps": []any{}, "input": rec{"gatewayId": id, "uid": uid},
+		}))
+		root, err = db.Gateways.GetRoot(ctx, id)
+		check(err)
+		rt, err = db.FleetRegistry.Get(ctx, id)
+		check(err)
+		if err := d.observeVM(ctx, *root, rt); err == nil || vm.stops != 0 {
+			t.Fatalf("expected active operation to block parking un-admitted archived VM: err=%v stops=%d", err, vm.stops)
+		}
+		check(db.Journal.PatchOperation(ctx, "pending-op-"+id, rec{"status": "failed", "completedAt": 212, "error": "fixture"}, nil))
+
+		// A transient store error during verifiedDisposal must propagate rather than collapse into a domain refusal.
+		_, err = pool.Exec(ctx, "ALTER TABLE "+schema+".operations RENAME TO operations_hidden")
+		check(err)
+		root, err = db.Gateways.GetRoot(ctx, id)
+		check(err)
+		rt, err = db.FleetRegistry.Get(ctx, id)
+		check(err)
+		storeErr := d.observeVM(ctx, *root, rt)
+		_, restoreErr := pool.Exec(ctx, "ALTER TABLE "+schema+".operations_hidden RENAME TO operations")
+		check(restoreErr)
+		if storeErr == nil || strings.Contains(storeErr.Error(), "assigned VM parking authority changed") || vm.stops != 0 {
+			t.Fatalf("expected disposal store error to propagate during park, got err=%v stops=%d", storeErr, vm.stops)
+		}
+
+		// Once clear, observeVM parks the running un-admitted VM cleanly via parkUnassignedPausedVM.
+		root, err = db.Gateways.GetRoot(ctx, id)
+		check(err)
+		rt, err = db.FleetRegistry.Get(ctx, id)
+		check(err)
+		check(d.observeVM(ctx, *root, rt))
+		rt, err = db.FleetRegistry.Get(ctx, id)
+		check(err)
+		if vm.stops != 1 || vm.state.Status != "TERMINATED" || rt.VM["status"] != "TERMINATED" || rt.VM["stopReason"] != "operator" || number(rt.VMInstance["replicas"]) != 0 {
+			t.Fatalf("observeVM did not park un-admitted archived VM: stops=%d vm=%+v rt.VM=%+v rt.VMInstance=%+v", vm.stops, vm.state.Status, rt.VM, rt.VMInstance)
+		}
+
+		// A transient store error during steady-state paused disposal verification must propagate instead of falling through to convergeVMRelease.
+		_, err = pool.Exec(ctx, "ALTER TABLE "+schema+".operations RENAME TO operations_hidden")
+		check(err)
+		steadyErr := d.observeVM(ctx, *root, rt)
+		_, restoreErr = pool.Exec(ctx, "ALTER TABLE "+schema+".operations_hidden RENAME TO operations")
+		check(restoreErr)
+		if steadyErr == nil || strings.Contains(steadyErr.Error(), "VM release waiting for an active owned runtime") {
+			t.Fatalf("expected steady-state paused disposal store error to propagate, got err=%v", steadyErr)
+		}
+
+		// Subsequent steady-state observeVM while still paused must succeed cleanly without looping into convergeVMRelease.
+		check(d.observeVM(ctx, *root, rt))
+		if vm.stops != 1 {
+			t.Fatalf("steady-state paused observeVM unexpectedly stopped VM again: stops=%d", vm.stops)
+		}
+
+		// Retirement dry-run now succeeds because the paused un-admitted VM is stopped.
+		retireReq := httptest.NewRequest("POST", "/api/admin/isolated-gateways/"+id+"/retire-owned?dryRun=true", strings.NewReader(fmt.Sprintf(
+			`{"ownerUid":%q,"leaseId":"lease-2","generation":2,"reason":"provisioning-timeout"}`, uid,
+		)))
+		retireReq.Header.Set("Content-Type", "application/json")
+		retireReq.Header.Set("X-Internal-Service-Key", "fixture")
+		retireW := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(retireW, retireReq)
+		if retireW.Code != 200 {
+			t.Fatalf("retire-owned dryRun failed after parking un-admitted archived VM: %d %s", retireW.Code, retireW.Body.String())
+		}
+
+		// Roll Shared to v3 before generation 3 wakes onto the parked restored VM.
 		_, err = db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
 			GatewayID: from, ExpectedLatestRelease: 1, CreatedAt: 220, CreatedBy: "fixture",
 			Payload: runtimeV3Payload, PayloadHash: helm.CanonicalFingerprint(runtimeV3Payload),
