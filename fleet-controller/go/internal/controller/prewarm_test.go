@@ -400,7 +400,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	rows := frozen.VMImages["containers"].([]any)
 	edge := rows[1].(map[string]any)
 	save := edge["digests"]
-	for _, bad := range []any{nil, []any{"other@" + digest}} {
+	for _, bad := range []any{nil, []any{"registry/gateway-edge@sha256:" + strings.Repeat("9", 64)}} {
 		edge["digests"] = bad
 		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": frozen.VMImages}, nil))
 		checkHome(t, "", 409)
