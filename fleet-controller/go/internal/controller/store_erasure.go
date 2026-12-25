@@ -117,15 +117,23 @@ func (e *storeErasure) source(ctx context.Context) (string, error) {
 	return source, err
 }
 
+func boundStores(j platformstate.UserDeletionJob) ([]migration.ErasureTarget, error) {
+	buf, err := json.Marshal(j.PostgresAgentStoreTargets)
+	if err != nil {
+		return nil, err
+	}
+	var bound []migration.ErasureTarget
+	err = json.Unmarshal(buf, &bound)
+	return bound, err
+}
+
 func (e *storeErasure) bind(ctx context.Context, discovered []migration.ErasureTarget) ([]migration.ErasureTarget, error) {
 	var bound []migration.ErasureTarget
 	err := e.withClaim(ctx, func(tx *platformstate.Store, j *platformstate.UserDeletionJob) error {
 		if j.PostgresAgentStoreTargets != nil {
-			buf, err := json.Marshal(j.PostgresAgentStoreTargets)
-			if err != nil {
-				return err
-			}
-			return json.Unmarshal(buf, &bound)
+			var err error
+			bound, err = boundStores(*j)
+			return err
 		}
 		entries := make([]map[string]any, 0, len(discovered))
 		for _, t := range discovered {
@@ -142,6 +150,12 @@ func (e *storeErasure) bind(ctx context.Context, discovered []migration.ErasureT
 }
 
 func (e *storeErasure) stopped(ctx context.Context, scope string, targets []migration.ErasureTarget) ([]string, error) {
+	if e.job.PostgresAgentStoreTargets != nil {
+		var err error
+		if targets, err = boundStores(e.job); err != nil {
+			return nil, err
+		}
+	}
 	source, err := e.source(ctx)
 	if err != nil {
 		return nil, err
@@ -367,11 +381,16 @@ func (e *storeErasure) sharedWriter(ctx context.Context, id string, targets []mi
 		if prior != nil {
 			done, ok := prior["complete"].(bool)
 			at := number(prior["claimStartedAt"])
-			if !ok || at <= 0 || !equal(prior, claim(at, done)) {
+			expected := claim(at, done)
+			replaced := prior["podUid"] != pod.UID || number(prior["startedAt"]) != source.StartedAt
+			if replaced {
+				expected["podUid"], expected["startedAt"] = prior["podUid"], prior["startedAt"]
+			}
+			if !ok || at <= 0 || !equal(prior, expected) || replaced && done && slices.Contains(source.Customers, e.slug) {
 				return invalid
 			}
-			complete = done
-			if done {
+			complete = done && !replaced
+			if complete {
 				return nil
 			}
 		}
@@ -463,12 +482,10 @@ func (e *storeErasure) erase(ctx context.Context, catalog migration.TrustedCatal
 			UID:                     e.uid, Slug: e.slug, Owner: storeRole("builder", scope+":"+e.uid), AssertCurrent: check, AssertStopped: func(targets []migration.ErasureTarget) ([]string, error) { return e.stopped(ctx, scope, targets) }, Bind: func(targets []migration.ErasureTarget) ([]migration.ErasureTarget, error) {
 				return e.bind(ctx, targets)
 			}}
-		return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-			if erase {
-				return catalog.EraseBoundSchemas(ctx, tx, custody)
-			}
-			return custody.NoRemainingSchemas(ctx, tx)
-		})
+		if erase {
+			return catalog.EraseBoundSchemas(ctx, conn, custody)
+		}
+		return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return custody.NoRemainingSchemas(ctx, tx) })
 	}
 	if err := run(e.cell, true); err != nil {
 		return err
