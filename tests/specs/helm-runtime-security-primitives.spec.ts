@@ -159,8 +159,8 @@ describe("upstream runtime security primitives", () => {
       for (const [policyName, policyNs] of [
         ["gateway-namespace-default-deny", gwNs],
         ["gateway-namespace-dns-egress", gwNs],
-        ["gateway-namespace-workload-identity-egress", gwNs],
         ["gateway-namespace-egress", gwNs],
+        ["gateway-namespace-agent-store-postgres-egress", gwNs],
         ["gateway-namespace-ingress", gwNs],
       ] as const) {
         const np = findParsed(docs, "NetworkPolicy", policyName, policyNs);
@@ -168,9 +168,25 @@ describe("upstream runtime security primitives", () => {
         expect(np!.metadata.annotations?.["helm.sh/resource-policy"]).toBe("keep");
       }
 
+      // Gateway pods must never reach the GCE/GKE metadata server on any address or port.
+      expect(findParsed(docs, "NetworkPolicy", "gateway-namespace-workload-identity-egress", gwNs)).toBeUndefined();
+      const gwPolicies = docs.filter((d) => d.kind === "NetworkPolicy" && d.metadata?.namespace === gwNs);
+      for (const policy of gwPolicies) {
+        for (const rule of (policy.spec?.egress ?? []) as Array<{ to?: Array<{ ipBlock?: { cidr?: string }; podSelector?: { matchLabels?: Record<string, string> } }> }>) {
+          for (const peer of rule.to ?? []) {
+            expect(peer.ipBlock?.cidr).not.toBe("169.254.169.254/32");
+            expect(peer.ipBlock?.cidr).not.toBe("169.254.169.252/32");
+            expect(peer.podSelector?.matchLabels?.["k8s-app"]).not.toBe("gke-metadata-server");
+          }
+        }
+      }
+
       for (const policyName of [
         "octogee-api-from-gateway-namespace-ingress",
         "llm-broker-from-gateway-namespace-ingress",
+        "mattermost-from-gateway-namespace-ingress",
+        "gitea-from-gateway-namespace-ingress",
+        "legacy-gateway-to-gateway-namespace-rsync",
         "control-plane-to-gateway-namespace-egress",
         "glm-controller-to-gateway-namespace-egress",
       ] as const) {
@@ -179,24 +195,133 @@ describe("upstream runtime security primitives", () => {
         expect(np!.metadata.annotations?.["helm.sh/resource-policy"]).toBeUndefined();
       }
 
+      // Cross-namespace egress from gateway pods reaches control-plane octogee-api, llm-broker,
+      // mattermost (:8065), gitea (:3000/:2222), and scoped agent-store Postgres (:5432),
+      // while cloud-sql-proxy stays locked to the control-plane namespace.
+      const gwEgress = findParsed(docs, "NetworkPolicy", "gateway-namespace-egress", gwNs);
+      expect(gwEgress!.spec.egress).toEqual(
+        expect.arrayContaining([
+          {
+            to: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "octogee-local" } }, podSelector: { matchLabels: { app: "octogee-api" } } }],
+            ports: [{ protocol: "TCP", port: 3001 }],
+          },
+          {
+            to: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "octogee-local" } }, podSelector: { matchLabels: { app: "llm-broker" } } }],
+            ports: [{ protocol: "TCP", port: 3010 }],
+          },
+          {
+            to: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "octogee-local" } }, podSelector: { matchLabels: { app: "mattermost" } } }],
+            ports: [{ protocol: "TCP", port: 8065 }],
+          },
+          {
+            to: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "octogee-local" } }, podSelector: { matchLabels: { "app.kubernetes.io/name": "gitea" } } }],
+            ports: [{ protocol: "TCP", port: 3000 }, { protocol: "TCP", port: 2222 }],
+          },
+        ]),
+      );
+
+      const agentStoreEgress = findParsed(docs, "NetworkPolicy", "gateway-namespace-agent-store-postgres-egress", gwNs);
+      expect(agentStoreEgress!.spec.egress).toEqual([
+        { to: [{ ipBlock: { cidr: "10.10.0.0/16" } }], ports: [{ protocol: "TCP", port: 5432 }] },
+      ]);
+
       const ingress = findParsed(docs, "NetworkPolicy", "gateway-namespace-ingress", gwNs);
       expect(ingress).toBeDefined();
       const ingressApps = ingress!.spec.ingress[0].from[0].podSelector.matchExpressions[0].values;
-      expect(ingressApps).toEqual(["gateway-router", "mattermost-callback-router"]);
+      expect(ingressApps).toEqual(["gateway-router", "mattermost-callback-router", "octogee-api"]);
 
       const ctrlEgress = findParsed(docs, "NetworkPolicy", "control-plane-to-gateway-namespace-egress", "octogee-local");
       expect(ctrlEgress).toBeDefined();
       expect(ctrlEgress!.spec.podSelector.matchExpressions[0].values).toEqual([
         "gateway-router",
         "mattermost-callback-router",
+        "octogee-api",
       ]);
 
-      const glmDep = findParsed(docs, "Deployment", "glm-controller");
-      expect(glmDep).toBeDefined();
-      const glmEnv = Object.fromEntries(
-        glmDep!.spec.template.spec.containers[0].env.map((e: { name: string; value?: string }) => [e.name, e.value]),
+      const tokenReviewBinding = findParsed(docs, "ClusterRoleBinding", "octogee-gateway-tokenreview-octogee-local");
+      expect(tokenReviewBinding!.subjects).toEqual([
+        { kind: "Group", name: "system:serviceaccounts:octogee-local", apiGroup: "rbac.authorization.k8s.io" },
+        { kind: "Group", name: `system:serviceaccounts:${gwNs}`, apiGroup: "rbac.authorization.k8s.io" },
+      ]);
+
+      const readDepEnv = (name: string) => {
+        const dep = findParsed(docs, "Deployment", name);
+        expect(dep, `missing Deployment ${name}`).toBeDefined();
+        return Object.fromEntries(
+          dep!.spec.template.spec.containers[0].env.map((e: { name: string; value?: string }) => [e.name, e.value]),
+        );
+      };
+      expect(readDepEnv("glm-controller").GATEWAY_NAMESPACE).toBe(gwNs);
+      expect(readDepEnv("octogee-api").GATEWAY_NAMESPACE).toBe(gwNs);
+      expect(readDepEnv("gateway-router").GATEWAY_NAMESPACE).toBe(gwNs);
+      expect(readDepEnv("mattermost-callback-router").GATEWAY_NAMESPACE).toBe(gwNs);
+    });
+
+    it("activates cleanly with a single global.gatewayFleet.isolatedNamespace.enabled=true flip, preserving extraIngressPeerApps and Builder VM rsync ingress", () => {
+      const docs = parseAll(
+        chart.helmTemplate({
+          namespace: "octogee-local",
+          sets: {
+            "global.gatewayFleet.isolatedNamespace.enabled": "true",
+            "gatewayFleet.isolatedNamespace.enabled": "false",
+            "gatewayFleet.isolatedNamespace.extraIngressPeerApps[0]": "custom-extension-api",
+            "projectRunner.apiServerEgressCidrs[0]": "172.16.0.1/32",
+            "networkPolicy.serviceCidr": "10.96.0.0/12",
+            "networkPolicy.enforceDefaultDeny": "true",
+            "networkPolicy.controlPlaneCidr": "172.16.0.0/28",
+            "networkPolicy.privateServicesCidr": "10.10.0.0/16",
+            "networkPolicy.agentStorePostgresCidr": "10.10.0.4/32",
+            "global.computer.enabled": "true",
+            "global.computer.projectId": "example-project",
+            "global.computer.serviceAccountEmail": "computer@example.iam.gserviceaccount.com",
+            "global.computer.cidr": "10.128.0.0/20",
+            "global.computer.kubernetesApiHost": "10.128.0.2",
+            "global.computer.vmSpec.machineType": "e2-standard-4",
+            "global.computer.bridge.image.tag": "1.0.0",
+            "global.computer.bridge.image.digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          },
+        }),
       );
-      expect(glmEnv.GATEWAY_NAMESPACE).toBe(gwNs);
+      const gwNs = "octogee-local-gateways";
+      const ingress = findParsed(docs, "NetworkPolicy", "gateway-namespace-ingress", gwNs);
+      expect(ingress!.spec.ingress[0].from[0].podSelector.matchExpressions[0].values).toEqual([
+        "gateway-router",
+        "mattermost-callback-router",
+        "octogee-api",
+        "custom-extension-api",
+      ]);
+      expect(ingress!.spec.ingress).toContainEqual({
+        from: [{ ipBlock: { cidr: "10.128.0.0/20" } }],
+        ports: [{ protocol: "TCP", port: 30873 }],
+      });
+      const agentStore = findParsed(docs, "NetworkPolicy", "gateway-namespace-agent-store-postgres-egress", gwNs);
+      expect(agentStore!.spec.egress).toEqual([
+        { to: [{ ipBlock: { cidr: "10.10.0.4/32" } }], ports: [{ protocol: "TCP", port: 5432 }] },
+      ]);
+
+      for (const name of ["glm-controller", "octogee-api", "gateway-router", "mattermost-callback-router"]) {
+        const dep = findParsed(docs, "Deployment", name);
+        const env = Object.fromEntries(
+          dep!.spec.template.spec.containers[0].env.map((e: { name: string; value?: string }) => [e.name, e.value]),
+        );
+        expect(env.GATEWAY_NAMESPACE, `${name} should receive GATEWAY_NAMESPACE`).toBe(gwNs);
+      }
+
+      const tokenReviewBinding = findParsed(docs, "ClusterRoleBinding", "octogee-gateway-tokenreview-octogee-local");
+      expect(tokenReviewBinding!.subjects).toHaveLength(2);
+      expect(tokenReviewBinding!.subjects).toContainEqual({
+        kind: "Group",
+        name: `system:serviceaccounts:${gwNs}`,
+        apiGroup: "rbac.authorization.k8s.io",
+      });
+    });
+
+    it("keeps single-namespace tokenreview RBAC when isolatedNamespace is off", () => {
+      const docs = parseAll(chart.helmTemplate({ namespace: "octogee-local" }));
+      const tokenReviewBinding = findParsed(docs, "ClusterRoleBinding", "octogee-gateway-tokenreview-octogee-local");
+      expect(tokenReviewBinding!.subjects).toEqual([
+        { kind: "Group", name: "system:serviceaccounts:octogee-local", apiGroup: "rbac.authorization.k8s.io" },
+      ]);
     });
 
     it("fails render when gatewayFleet.isolatedNamespace is enabled without aligning glm-controller GATEWAY_NAMESPACE", () => {
@@ -248,11 +373,13 @@ describe("upstream runtime security primitives", () => {
       expect(ingress!.spec.ingress[0].from[0].podSelector.matchExpressions[0].values).toEqual([
         "gateway-router",
         "mattermost-callback-router",
+        "octogee-api",
         "custom-extension-api",
       ]);
       expect(ctrlEgress!.spec.podSelector.matchExpressions[0].values).toEqual([
         "gateway-router",
         "mattermost-callback-router",
+        "octogee-api",
         "custom-extension-api",
       ]);
     });

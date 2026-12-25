@@ -157,6 +157,82 @@ type ServiceAccountEnsurer struct {
 	Client *Client
 }
 
+type sharedGatewaySecretSpec struct {
+	name     string
+	key      string
+	optional bool
+}
+
+var sharedGatewaySecretSpecs = []sharedGatewaySecretSpec{
+	{name: "octogee-fleet-controller", key: "public-key", optional: false},
+	{name: "agent-control-router", key: "public-key", optional: false},
+	{name: "byot-sync-internal", key: "public-key", optional: false},
+	{name: "gateway-turn-capability", key: "private-key", optional: true},
+}
+
+// SharedGatewaySecretsEnsurer projects only gateway-safe secret keys from the
+// control-plane namespace into an isolated gateway namespace. Private signing
+// keys held by control-plane services (octogee-fleet-controller/private-key,
+// agent-control-router/secret, byot-sync-internal/secret) are never copied.
+type SharedGatewaySecretsEnsurer struct {
+	Client *Client
+}
+
+func (e *SharedGatewaySecretsEnsurer) EnsureSharedGatewaySecrets(ctx context.Context, controlPlaneNS, gatewayNS string) error {
+	if e == nil || e.Client == nil {
+		return nil
+	}
+	controlPlaneNS = strings.TrimSpace(controlPlaneNS)
+	gatewayNS = strings.TrimSpace(gatewayNS)
+	if controlPlaneNS == "" || gatewayNS == "" || controlPlaneNS == gatewayNS {
+		return nil
+	}
+	for _, spec := range sharedGatewaySecretSpecs {
+		src, found, err := e.Client.GetResource(ctx, "v1", "Secret", controlPlaneNS, spec.name)
+		if err != nil {
+			return fmt.Errorf("read control-plane secret %s/%s: %w", controlPlaneNS, spec.name, err)
+		}
+		if !found {
+			if spec.optional {
+				continue
+			}
+			return fmt.Errorf("control-plane secret %s/%s not found", controlPlaneNS, spec.name)
+		}
+		data, _ := src["data"].(map[string]any)
+		encoded, _ := data[spec.key].(string)
+		if encoded == "" {
+			if spec.optional {
+				continue
+			}
+			return fmt.Errorf("control-plane secret %s/%s missing key %q", controlPlaneNS, spec.name, spec.key)
+		}
+		manifest := map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"type":       "Opaque",
+			"metadata": map[string]any{
+				"name":      spec.name,
+				"namespace": gatewayNS,
+				"labels": map[string]string{
+					"app.kubernetes.io/managed-by": "glm-controller",
+					"app.kubernetes.io/part-of":    "octogee-gateway",
+				},
+			},
+			"data": map[string]string{
+				spec.key: encoded,
+			},
+		}
+		path, err := ResourcePath("v1", "Secret", gatewayNS, spec.name)
+		if err != nil {
+			return err
+		}
+		if err := e.Client.ServerSideApply(ctx, path, manifest, DefaultHelmFieldManager, true, nil); err != nil {
+			return fmt.Errorf("project secret %s/%s: %w", gatewayNS, spec.name, err)
+		}
+	}
+	return nil
+}
+
 func (e *ServiceAccountEnsurer) EnsureGatewayServiceAccount(ctx context.Context, namespace, gatewayID string, spec *GatewayServiceAccountSpec) (string, error) {
 	if e == nil || e.Client == nil {
 		return "", errors.New("service account ensurer client is nil")

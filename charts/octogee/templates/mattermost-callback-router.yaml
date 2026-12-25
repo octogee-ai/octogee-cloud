@@ -1,6 +1,14 @@
 {{- $router := .Values.mattermostCallbackRouter | default dict -}}
 {{- $image := $router.image | default dict -}}
 {{- $computer := (.Values.global).computer | default dict -}}
+{{- $gatewayNamespace := ((.Values.global | default dict).gatewayNamespace | default "") -}}
+{{- if not $gatewayNamespace -}}
+{{- $localIso := ((.Values.gatewayFleet | default dict).isolatedNamespace | default dict) -}}
+{{- $globalIso := (((.Values.global | default dict).gatewayFleet | default dict).isolatedNamespace | default dict) -}}
+{{- if or ($localIso.enabled | default false) ($globalIso.enabled | default false) -}}
+{{- $gatewayNamespace = $localIso.name | default ($globalIso.name | default (printf "%s-gateways" .Release.Namespace)) -}}
+{{- end -}}
+{{- end -}}
 {{- $replicas := 2 -}}
 {{- if and (hasKey $router "replicas") (ne $router.replicas nil) (ne ($router.replicas | toString) "") -}}
 {{- $replicas = int $router.replicas -}}
@@ -62,6 +70,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            {{- if $gatewayNamespace }}
+            - name: GATEWAY_NAMESPACE
+              value: {{ $gatewayNamespace | quote }}
+            {{- end }}
             - name: AGENT_CONTROL_ROUTER_KEY
               valueFrom:
                 secretKeyRef:
@@ -166,6 +178,14 @@ spec:
         - podSelector:
             matchLabels:
               app: octogee-gateway
+        {{- if and $gatewayNamespace (ne $gatewayNamespace .Release.Namespace) }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gatewayNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-gateway
+        {{- end }}
       ports:
         - protocol: TCP
           port: 3001

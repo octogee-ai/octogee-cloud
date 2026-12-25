@@ -21,6 +21,14 @@ gatewayId: ""
 # stays gateway-scoped on gatewayId, never revisionId.
 revisionId: ""
 
+# Control-plane namespace hosting octogee-api, llm-broker, mattermost, gitea,
+# gateway-router, mattermost-callback-router, and glm-controller. Empty defaults
+# to .Release.Namespace (same-namespace installs). When gateways run in an
+# isolated namespace (<control-ns>-gateways), the fleet controller passes the
+# control-plane namespace here so in-cluster service URLs and NetworkPolicy
+# peers resolve across namespaces.
+controlPlaneNamespace: ""
+
 # Where this render runs: "cluster" for a Kubernetes Deployment, "gce-vm" when
 # the fleet controller renders a gateway VM's runtime bundle from this chart.
 runtimeKind: cluster

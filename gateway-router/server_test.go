@@ -252,3 +252,39 @@ func TestServerKeepsValidPublicAppOriginsWhenOneEntryIsMalformed(t *testing.T) {
 		t.Fatalf("malformed origin should not be allowed, got %q", got)
 	}
 }
+
+func TestServerRoutesToGatewayNamespaceWhenConfigured(t *testing.T) {
+	netSim := newPipeNetwork(t)
+	var dialed []string
+	netSim.serve("gateway-edge-shared-a.octogee-test-gateways.svc.cluster.local:3001", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "isolated:"+r.URL.RequestURI())
+	}))
+
+	env := map[string]string{
+		"K8S_NAMESPACE":     "octogee-test",
+		"GATEWAY_NAMESPACE": "octogee-test-gateways",
+	}
+	router := NewServer(ServerOptions{
+		Getenv: func(k string) string { return env[k] },
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialed = append(dialed, addr)
+			return netSim.dialContext(ctx, network, addr)
+		},
+	})
+	routerAddr := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+
+	res, err := client.Get("http://" + routerAddr + "/g/shared-a/health")
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusOK || string(body) != "isolated:/api/g/shared-a/health" {
+		t.Fatalf("status=%d body=%q", res.StatusCode, string(body))
+	}
+	if len(dialed) != 1 || dialed[0] != "gateway-edge-shared-a.octogee-test-gateways.svc.cluster.local:3001" {
+		t.Fatalf("dialed=%v, want gateway-edge-shared-a.octogee-test-gateways.svc.cluster.local:3001", dialed)
+	}
+}

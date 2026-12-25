@@ -156,3 +156,64 @@ func mustParseInt64(t *testing.T, s string) int64 {
 	}
 	return v
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestServerSplitsControlPlaneAPIAndIsolatedGatewayNamespace(t *testing.T) {
+	signingKey, _ := generateTestKeyPair(t)
+	var hosts []string
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		hosts = append(hosts, r.URL.Host+r.URL.Path)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+		}, nil
+	})
+	handler, err := newMattermostCallbackRouterHandler(serverOptions{
+		env: map[string]string{
+			"K8S_NAMESPACE":            "octogee-test",
+			"GATEWAY_NAMESPACE":        "octogee-test-gateways",
+			"AGENT_CONTROL_ROUTER_KEY": signingKey,
+		},
+		transport: transport,
+	})
+	if err != nil {
+		t.Fatalf("newMattermostCallbackRouterHandler: %v", err)
+	}
+	pn := newPipeNetwork()
+	srv := pn.serve(t, handler)
+	client := pn.client()
+
+	for _, tc := range []struct {
+		path string
+		body string
+		want string
+	}{
+		{
+			path: "/internal/openclaw/mattermost/shared-a/mattermost/interactions/default",
+			body: `{"context":{"action":"approve"}}`,
+			want: "gateway-edge-shared-a.octogee-test-gateways.svc.cluster.local:3001/api/g/shared-a/internal/openclaw/mattermost/interactions/default",
+		},
+		{
+			path: "/internal/mattermost/commands/control-ui",
+			body: "team_id=t1&token=tok",
+			want: "octogee-api.octogee-test.svc.cluster.local:3001/internal/mattermost/commands/control-ui",
+		},
+	} {
+		hosts = nil
+		resp, err := client.Post(srv.URL+tc.path, "application/json", strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatalf("POST %s: %v", tc.path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s: status=%d", tc.path, resp.StatusCode)
+		}
+		if len(hosts) != 1 || hosts[0] != tc.want {
+			t.Fatalf("POST %s: routed to %v, want [%s]", tc.path, hosts, tc.want)
+		}
+	}
+}

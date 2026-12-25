@@ -202,7 +202,10 @@ func New(cfg Config) (*Server, error) {
 				brokerURL = strings.TrimSpace(getenv("OCTOGEE_API_URL"))
 			}
 			if brokerURL == "" {
-				ns := strings.TrimSpace(getenv("K8S_NAMESPACE"))
+				ns := strings.TrimSpace(getenv("CONTROL_PLANE_NAMESPACE"))
+				if ns == "" {
+					ns = strings.TrimSpace(getenv("K8S_NAMESPACE"))
+				}
 				if ns == "" {
 					ns = "octogee"
 				}

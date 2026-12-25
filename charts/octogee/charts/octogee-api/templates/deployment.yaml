@@ -4,6 +4,13 @@
 {{- with $productPod.Error }}{{ fail (printf "product/pod.yaml: %s" .) }}{{ end }}
 {{- end }}
 {{- $sidecar := .Values.cloudSqlProxySidecar | default dict }}
+{{- $gatewayNamespace := .Values.gatewayNamespace | default (((.Values.global | default dict).gatewayNamespace) | default "") -}}
+{{- if not $gatewayNamespace -}}
+{{- $globalIso := (((.Values.global | default dict).gatewayFleet | default dict).isolatedNamespace | default dict) -}}
+{{- if $globalIso.enabled -}}
+{{- $gatewayNamespace = $globalIso.name | default (printf "%s-gateways" .Release.Namespace) -}}
+{{- end -}}
+{{- end -}}
 {{- $productHasSqlProxy := false }}
 {{- range ($productPod.initContainers | default list) }}
 {{- if eq .name "cloud-sql-proxy" }}
@@ -103,6 +110,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            {{- if $gatewayNamespace }}
+            - name: GATEWAY_NAMESPACE
+              value: {{ $gatewayNamespace | quote }}
+            {{- end }}
             - name: DEPLOYMENT_TARGET_ID
               value: {{ required "global.deploymentTargetId is required" (.Values.global).deploymentTargetId | quote }}
             {{- with (dig "computer" "testHomeArchiveGrant" "" (.Values.global | default dict)) }}

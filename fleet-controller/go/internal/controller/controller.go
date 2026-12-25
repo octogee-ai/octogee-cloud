@@ -499,11 +499,12 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	authEnsurer := &kube.AuthSecretEnsurer{Client: k8sClient}
 	helmRunner := helm.NewSubprocessRunner(helm.RunnerDeps{
-		SAEnsurer: &kube.ServiceAccountEnsurer{Client: k8sClient},
-		K8sClient: k8sClient,
-		K8sCache:  informerCache,
-		Logger:    logger,
-		Now:       nowFn,
+		SAEnsurer:            &kube.ServiceAccountEnsurer{Client: k8sClient},
+		SharedSecretsEnsurer: &kube.SharedGatewaySecretsEnsurer{Client: k8sClient},
+		K8sClient:            k8sClient,
+		K8sCache:             informerCache,
+		Logger:               logger,
+		Now:                  nowFn,
 	})
 	deployments := &deploymentReconciler{routinesDir: "/app/fleet-controller", emit: logFn, releaseEnvironment: releaseEnv, runner: helmRunner, cache: informerCache, store: store, env: env, namespace: namespace, gatewayNamespace: gatewayNamespace, chart: chartPath, chartFP: chartFP, metrics: metrics, logger: logger, now: nowFn}
 	if project := env["GATEWAY_COMPUTE_PROJECT_ID"]; project != "" {

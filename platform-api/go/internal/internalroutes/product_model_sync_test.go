@@ -115,3 +115,29 @@ func TestModelSync(t *testing.T) {
 		t.Fatal(got.Code)
 	}
 }
+
+func TestModelSyncURLUsesGatewayNamespaceWhenSet(t *testing.T) {
+	t.Setenv("GATEWAY_EDGE_INTERNAL_URL_TEMPLATE", "")
+	t.Setenv("K8S_NAMESPACE", "octogee-test")
+	t.Setenv("GATEWAY_NAMESPACE", "octogee-test-gateways")
+	d := PlatformStateAPIDeps{Store: &modelSyncStore{&mockPlatformStore{}}}
+
+	got, err := d.modelSyncURL(context.Background(), "shared-a")
+	if err != nil {
+		t.Fatalf("modelSyncURL: %v", err)
+	}
+	want := "http://gateway-edge-shared-a.octogee-test-gateways.svc.cluster.local:3001/api/g/shared-a/internal/model-credential-sync"
+	if got != want {
+		t.Fatalf("modelSyncURL = %q, want %q", got, want)
+	}
+
+	t.Setenv("GATEWAY_NAMESPACE", "")
+	gotFallback, err := d.modelSyncURL(context.Background(), "shared-a")
+	if err != nil {
+		t.Fatalf("modelSyncURL fallback: %v", err)
+	}
+	wantFallback := "http://gateway-edge-shared-a.octogee-test.svc.cluster.local:3001/api/g/shared-a/internal/model-credential-sync"
+	if gotFallback != wantFallback {
+		t.Fatalf("modelSyncURL fallback = %q, want %q", gotFallback, wantFallback)
+	}
+}

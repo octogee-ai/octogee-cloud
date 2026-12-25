@@ -24,10 +24,15 @@ export function trustedBrokerBaseUrl(
     throw new Error("automation authorization broker URL must be an absolute http(s) URL");
   }
   const hostname = parsed.hostname.toLowerCase();
-  const namespace = nonBlank(env.K8S_NAMESPACE);
-  const namespacedService = namespace &&
-    /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u.test(namespace) &&
-    hostname === `octogee-api.${namespace}.svc.cluster.local`;
+  const matchesNamespace = (ns: string | null): boolean =>
+    Boolean(
+      ns &&
+        /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u.test(ns) &&
+        hostname === `octogee-api.${ns}.svc.cluster.local`,
+    );
+  const namespacedService =
+    matchesNamespace(nonBlank(env.CONTROL_PLANE_NAMESPACE)) ||
+    matchesNamespace(nonBlank(env.K8S_NAMESPACE));
   if (
     hostname !== "octogee-api" &&
     !namespacedService &&

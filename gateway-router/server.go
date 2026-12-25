@@ -38,9 +38,13 @@ func NewServer(opts ServerOptions) *Router {
 	if getenv == nil {
 		getenv = func(string) string { return "" }
 	}
-	namespace := getenv("K8S_NAMESPACE")
+	namespace := strings.TrimSpace(getenv("K8S_NAMESPACE"))
 	if namespace == "" {
 		namespace = "default"
+	}
+	gatewayNamespace := strings.TrimSpace(getenv("GATEWAY_NAMESPACE"))
+	if gatewayNamespace == "" {
+		gatewayNamespace = namespace
 	}
 	edgePort := opts.EdgePort
 	if edgePort == 0 {
@@ -68,9 +72,9 @@ func NewServer(opts ServerOptions) *Router {
 	}
 	allowLocalOrigins := getenv("OCTOGEE_ALLOW_LOCAL_ORIGINS") == "true"
 	return NewRouter(RouterOptions{
-		Namespace:              namespace,
+		Namespace:              gatewayNamespace,
 		Log:                    opts.Log,
-		TargetOriginForGateway: GatewayTargetOrigin(namespace, edgePort, resolveVMOrigin),
+		TargetOriginForGateway: GatewayTargetOrigin(gatewayNamespace, edgePort, resolveVMOrigin),
 		UpstreamConnectTimeout: opts.UpstreamConnectTimeout,
 		UpstreamIdleTimeout:    opts.UpstreamIdleTimeout,
 		DialContext:            opts.DialContext,

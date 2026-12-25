@@ -1,5 +1,12 @@
 {{- $router := .Values.router | default dict -}}
 {{- $global := .Values.global | default dict -}}
+{{- $gatewayNamespace := $router.gatewayNamespace | default ($global.gatewayNamespace | default "") -}}
+{{- if not $gatewayNamespace -}}
+{{- $globalIso := (($global.gatewayFleet | default dict).isolatedNamespace | default dict) -}}
+{{- if $globalIso.enabled -}}
+{{- $gatewayNamespace = $globalIso.name | default (printf "%s-gateways" .Release.Namespace) -}}
+{{- end -}}
+{{- end -}}
 {{- $routerEnabled := true -}}
 {{- if hasKey $router "enabled" -}}
 {{- $routerEnabled = $router.enabled -}}
@@ -92,6 +99,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            {{- if $gatewayNamespace }}
+            - name: GATEWAY_NAMESPACE
+              value: {{ $gatewayNamespace | quote }}
+            {{- end }}
             - name: PUBLIC_APP_ORIGINS
               value: {{ join "," (required "global.publicAppOrigins is required" (.Values.global).publicAppOrigins) | quote }}
             {{- $computer := (.Values.global).computer | default dict }}

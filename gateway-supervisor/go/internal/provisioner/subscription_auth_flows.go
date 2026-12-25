@@ -91,7 +91,10 @@ func defaultOctogeeAPIBaseURL(lookup func(string) string) string {
 	if configured := strings.TrimSpace(lookup("OCTOGEE_API_URL")); configured != "" {
 		return stripTrailingSlash(configured)
 	}
-	ns := strings.TrimSpace(lookup("K8S_NAMESPACE"))
+	ns := strings.TrimSpace(lookup("CONTROL_PLANE_NAMESPACE"))
+	if ns == "" {
+		ns = strings.TrimSpace(lookup("K8S_NAMESPACE"))
+	}
 	if ns == "" {
 		ns = "octogee"
 	}

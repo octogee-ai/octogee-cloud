@@ -148,7 +148,10 @@ func (d PlatformStateAPIDeps) modelSyncURL(ctx context.Context, id string) (stri
 			}
 			base = "http://" + ip.String() + ":3001"
 		} else {
-			ns := os.Getenv("K8S_NAMESPACE")
+			ns := strings.TrimSpace(os.Getenv("GATEWAY_NAMESPACE"))
+			if ns == "" {
+				ns = strings.TrimSpace(os.Getenv("K8S_NAMESPACE"))
+			}
 			if ns == "" {
 				ns = "octogee"
 			}

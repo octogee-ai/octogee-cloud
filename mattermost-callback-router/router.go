@@ -219,6 +219,7 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 type routerConfig struct {
 	namespace        string
+	gatewayNamespace string
 	signingKey       string
 	now              func() time.Time
 	resolveVmOrigin  func(string) string
@@ -280,9 +281,13 @@ func newAgentControlCallbackRouter(cfg routerConfig) (*callbackRouter, error) {
 	if maxBodyBytes <= 0 {
 		maxBodyBytes = defaultMaxBodyBytes
 	}
-	namespace := cfg.namespace
+	namespace := strings.TrimSpace(cfg.namespace)
 	if namespace == "" {
 		namespace = "default"
+	}
+	gatewayNamespace := strings.TrimSpace(cfg.gatewayNamespace)
+	if gatewayNamespace == "" {
+		gatewayNamespace = namespace
 	}
 	nowFn := cfg.now
 	if nowFn == nil {
@@ -291,7 +296,7 @@ func newAgentControlCallbackRouter(cfg routerConfig) (*callbackRouter, error) {
 	targetOrigin := cfg.targetOrigin
 	if targetOrigin == nil {
 		targetOrigin = func(gatewayID string) string {
-			return fmt.Sprintf("http://gateway-edge-%s.%s.svc.cluster.local:3001", gatewayID, namespace)
+			return fmt.Sprintf("http://gateway-edge-%s.%s.svc.cluster.local:3001", gatewayID, gatewayNamespace)
 		}
 	}
 	apiOrigin := cfg.apiOrigin

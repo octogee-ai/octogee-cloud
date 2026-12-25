@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -28,18 +29,23 @@ func newMattermostCallbackRouterHandler(opts serverOptions) (http.Handler, error
 		resolver := newVmRoutesResolver(vmRoutesFile, edgePort, opts.warn, opts.info)
 		resolveVmOrigin = resolver.resolve
 	}
-	namespace := opts.env["K8S_NAMESPACE"]
+	namespace := strings.TrimSpace(opts.env["K8S_NAMESPACE"])
 	if namespace == "" {
 		namespace = "default"
 	}
+	gatewayNamespace := strings.TrimSpace(opts.env["GATEWAY_NAMESPACE"])
+	if gatewayNamespace == "" {
+		gatewayNamespace = namespace
+	}
 	return newAgentControlCallbackRouter(routerConfig{
-		namespace:       namespace,
-		signingKey:      opts.env["AGENT_CONTROL_ROUTER_KEY"],
-		resolveVmOrigin: resolveVmOrigin,
-		apiOrigin:       opts.apiOrigin,
-		targetOrigin:    opts.targetOrigin,
-		transport:       opts.transport,
-		log:             opts.log,
+		namespace:        namespace,
+		gatewayNamespace: gatewayNamespace,
+		signingKey:       opts.env["AGENT_CONTROL_ROUTER_KEY"],
+		resolveVmOrigin:  resolveVmOrigin,
+		apiOrigin:        opts.apiOrigin,
+		targetOrigin:     opts.targetOrigin,
+		transport:        opts.transport,
+		log:              opts.log,
 	})
 }
 
