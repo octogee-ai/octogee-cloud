@@ -166,9 +166,10 @@ function firstYamlScalar(lines: string[], key: string): string | undefined {
 
 const INTERNAL_ARTIFACT_REGISTRY_PREFIXES = [...new Set(
   (["prod", "test"] as const).flatMap((environment) =>
-    deploymentTargetsForEnvironment(environment).map(
-      (target) => `${target.artifactRegistryRepository}/`,
-    ),
+    deploymentTargetsForEnvironment(environment).flatMap((target) => [
+      `${target.artifactRegistryRepository}/`,
+      `${target.artifactRegistryLocation}-docker.pkg.dev/${target.artifactRegistryProjectId}/`,
+    ]),
   ),
 )];
 
