@@ -546,6 +546,11 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	if err != nil {
 		return empty, err
 	}
+	// Release the connection and snapshot before sorting and projecting up
+	// to 50,000 observations. The deferred rollback covers early returns.
+	if err := tx.Commit(ctx); err != nil {
+		return empty, err
+	}
 	r, err := usage.ProjectWithQuarantine(events, q, pending)
 	if err != nil {
 		return empty, err

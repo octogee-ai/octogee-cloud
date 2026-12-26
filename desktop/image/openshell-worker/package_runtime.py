@@ -12,6 +12,7 @@ import zipfile
 
 SRC = Path(__file__).resolve().parent
 QUAL = SRC / "qualification"
+move_exclusive = runpy.run_path(str(SRC / "rollback.py"))["move"]
 GATEWAY = "7bc66d05fce1f374f5d1b3a03b85ffb3feeb89a90c3caec60fed597b7577b6b5"
 
 
@@ -26,6 +27,8 @@ def checked(path, expected, snapshot):
 
 
 def assemble(inputs, target):
+    if target.exists() or target.is_symlink():
+        raise FileExistsError(target)
     # Only the four locked wheels and six pinned definitions may contribute
     # files. Do not resolve any dependency or execute code in the input dir.
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
@@ -67,9 +70,13 @@ def assemble(inputs, target):
         entry.write_bytes(template.read_bytes() + f"\nstart('{digest}')\n".encode())
         entry.chmod(0o644)
         pin = hashlib.sha256(entry.read_bytes()).hexdigest()
-        if target.exists() or target.is_symlink():
-            raise FileExistsError(target)
-        runtime.rename(target)
+        # The early check saves an unnecessary build. Only an atomic
+        # no-replace rename can protect a concurrent publisher.
+        parent = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            move_exclusive(parent, os.path.join(scratch.name, runtime.name), parent, target.name)
+        finally:
+            os.close(parent)
         return pin
 
 

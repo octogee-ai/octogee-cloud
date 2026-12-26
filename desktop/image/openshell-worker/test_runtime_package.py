@@ -15,7 +15,13 @@ import runtime_entry
 
 
 class Payload(unittest.TestCase):
+    def test_concurrent_destination_is_never_replaced(self):
+        self.assemble_fixture(race=True)
+
     def test_package_uses_only_verified_bytes_when_inputs_change(self):
+        self.assemble_fixture(race=False)
+
+    def assemble_fixture(self, *, race):
         # Use a tiny compiler wheel to exercise all three input types on
         # any developer host without downloading platform binaries.
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -53,6 +59,24 @@ class Payload(unittest.TestCase):
         output.parent.mkdir()
         with unittest.mock.patch.multiple(package_runtime, SRC=root, QUAL=root, GATEWAY=gateway_sha), \
                 unittest.mock.patch.object(hashlib, "file_digest", side_effect=swap):
+            if race:
+                # A competing publisher wins after the last absence check.
+                # Exercise the real filesystem operation on an empty target.
+                exists = Path.exists
+                created = []
+
+                def compete(path):
+                    present = exists(path)
+                    if path == output and not present:
+                        output.mkdir(mode=0o700)
+                        created.append(output.stat())
+                    return present
+
+                with unittest.mock.patch.object(Path, "exists", compete), self.assertRaises(FileExistsError):
+                    package_runtime.assemble(root, output)
+                self.assertTrue(os.path.samestat(output.stat(), created[0]))
+                self.assertEqual(list(output.iterdir()), [])
+                return
             package_runtime.assemble(root, output)
         self.assertFalse(hashes)
         self.assertEqual((output / "data.py").read_bytes(), b"original")

@@ -11,6 +11,9 @@ import (
 // Controller observations are not worker events. They have no worker boot,
 // monotonic anchor or sequence and must never impersonate one. One durable
 // pair per immutable placement, committed with the provider transitions.
+// Always execute after placementSchema in the same transaction. Its
+// os_one_create index statement holds SHARE on provider_writes before
+// we touch allocations, including upgrades that add retry_only below.
 const allocationSchema = `
 CREATE TABLE IF NOT EXISTS openshell_test.allocations (
  placement text PRIMARY KEY REFERENCES openshell_test.placements(id),
