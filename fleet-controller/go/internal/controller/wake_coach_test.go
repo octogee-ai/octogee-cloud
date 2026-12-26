@@ -24,13 +24,17 @@ func TestPostgresWakeCoach(t *testing.T) {
 	}
 	const id, slug = "gw-wake", "alice"
 	seedWakeGateway(t, db, id, "isolated", 1, "running")
-	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u", CreatedAt: 1}))
-	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "wake.assign"}, func(tx *platformstate.Store) error {
-		if err := tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: id, UID: "u", Slug: slug, Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1}); err != nil {
-			return err
-		}
-		return tx.Users.Patch(ctx, "u", map[string]any{"slug": slug, "gateway": map[string]any{"gatewayId": id}}, nil)
-	}))
+	assign := func(uid, name string) {
+		t.Helper()
+		check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
+		check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "wake.assign"}, func(tx *platformstate.Store) error {
+			if err := tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: id, UID: uid, Slug: name, Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1}); err != nil {
+				return err
+			}
+			return tx.Users.Patch(ctx, uid, map[string]any{"slug": name, "gateway": map[string]any{"gatewayId": id}}, nil)
+		}))
+	}
+	assign("u", slug)
 	seen := make(chan string, 2)
 	replies := make(chan any, 1)
 	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -57,7 +61,7 @@ func TestPostgresWakeCoach(t *testing.T) {
 	rt := initialRegistry(id, 1)
 	rt["lifecycle"] = "serving"
 	rt["runtime"] = "gce-vm"
-	rt["vm"] = map[string]any{"instanceName": "name", "internalIp": "127.0.0.1", "status": "RUNNING", "startedAt": start}
+	rt["vm"] = map[string]any{"instanceName": "name", "internalIp": "127.0.0.1", "status": "RUNNING"}
 	rt["vmInstance"] = map[string]any{"builderSlug": slug, "replicas": 1, "ownerUid": "u"}
 	check(db.FleetRegistry.Create(ctx, rt))
 	d := deploymentReconciler{store: db, namespace: "fixture", now: func() time.Time { return now }, env: map[string]string{
@@ -83,7 +87,49 @@ func TestPostgresWakeCoach(t *testing.T) {
 			t.Errorf("unexpected heartbeat %+v, want boot %v", rec.Heartbeat, want)
 		}
 	}
+	snapshot := func() heartbeat.PollerDeps {
+		t.Helper()
+		poll := d.heartbeatDeps(nil)
+		_, err := poll.ListGatewayIDs(ctx)
+		check(err)
+		return poll
+	}
+	current := func() *platformstate.FleetRegistryRecord {
+		t.Helper()
+		live, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		return live
+	}
+	reject := func(label string, poll heartbeat.PollerDeps, response heartbeat.GatewayHeartbeatRecord) {
+		t.Helper()
+		before := current().Revision
+		response.Version = label // Do not suppress a write as an identical heartbeat.
+		check(poll.WriteHeartbeat(ctx, id, response))
+		if current().Revision != before {
+			t.Errorf("stale heartbeat was published: %s", label)
+		}
+	}
+	reboot := func(boot int64) {
+		t.Helper()
+		rt["vm"].(map[string]any)["startedAt"] = boot
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": rt["vm"]}, nil))
+	}
+	legacy := heartbeat.GatewayHeartbeatRecord{Status: "ready", HasAssignment: true, MountedCustomers: []string{slug}}
+	unknown := snapshot()
+	reboot(start - 1)
+	reject("missing boot", unknown, legacy)
+	oldBoot := snapshot()
+	reboot(start)
+	reject("legacy after reboot", oldBoot, legacy)
 	tick(nil, slug, nil) // Old guest.
+	// The identical response must still refresh a pre-boot heartbeat.
+	h := current().Heartbeat
+	h["coachObservedAt"], h["lastHeartbeatAt"] = start-1, start-1
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": h}, nil))
+	tick(nil, slug, nil)
+	if current().Heartbeat["lastHeartbeatAt"].(float64) < float64(start) {
+		t.Error("fresh legacy heartbeat suppressed by a pre-boot observation")
+	}
 	tick(0, slug, float64(0))
 	tick(start-1, slug, float64(0))
 	tick(now.UnixMilli()+15001, slug, float64(0))
@@ -93,10 +139,8 @@ func TestPostgresWakeCoach(t *testing.T) {
 	// Two polls saw the same confirmed boot. An unmount must revoke the
 	// receipt in either completion order, even across a version refresh.
 	for _, refreshFirst := range []bool{false, true} {
-		overlap := d.heartbeatDeps(nil)
-		_, err := overlap.ListGatewayIDs(ctx)
-		check(err)
-		_, err = deps.ListGatewayIDs(ctx)
+		overlap := snapshot()
+		_, err := deps.ListGatewayIDs(ctx)
 		check(err)
 		refresh := func() {
 			check(overlap.WriteHeartbeat(ctx, id, heartbeat.GatewayHeartbeatRecord{
@@ -116,18 +160,20 @@ func TestPostgresWakeCoach(t *testing.T) {
 		}
 		tick(start, slug, float64(start))
 	}
-	rt["vm"].(map[string]any)["startedAt"] = start + 1
-	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": rt["vm"]}, nil))
+	unmounted := heartbeat.GatewayHeartbeatRecord{Status: "ready", HasAssignment: true}
+	oldBoot = snapshot()
+	reboot(start + 1)
+	reject("pre-reboot unmount", oldBoot, unmounted)
 	tick(start, slug, float64(0))
 	tick(start+1, slug, float64(start+1))
 	// Simulate a delayed report from the old assignment arriving after
 	// cutover on a running VM. A newer epoch must probe again.
+	former := snapshot()
 	check(db.Gateways.PatchAssignment(ctx, id, "u", map[string]any{"epoch": 2}, nil))
-	late := start + 1
-	check(deps.WriteHeartbeat(ctx, id, heartbeat.GatewayHeartbeatRecord{
-		Status: "ready", MountedCustomers: []string{slug}, HasAssignment: true, CoachConnectedAt: &late}))
+	reject("old epoch", former, legacy)
 	tick(0, slug, float64(0))
 	tick(start+1, slug, float64(start+1))
+	former = snapshot()
 	// A return removes the owner. The empty VM must never wait on Coach.
 	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "wake.return"}, func(tx *platformstate.Store) error {
 		if err := tx.Gateways.DeleteAssignment(ctx, id, "u", nil); err != nil {
@@ -137,4 +183,18 @@ func TestPostgresWakeCoach(t *testing.T) {
 	}))
 	tick(nil, "", nil)
 	tick(nil, "", nil)
+	vacant := snapshot()
+	assign("v", "bob")
+	conflict := snapshot() // Registry still names the previous occupant.
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmInstance": map[string]any{
+		"ownerUid": "v", "builderSlug": "bob", "replicas": 1}}, nil))
+	reject("vacant", vacant, heartbeat.GatewayHeartbeatRecord{Status: "ready"})
+	reject("conflicting owner", conflict, legacy)
+	connected := start + 1
+	check(snapshot().WriteHeartbeat(ctx, id, heartbeat.GatewayHeartbeatRecord{
+		Status: "ready", HasAssignment: true, MountedCustomers: []string{"bob"}, CoachConnectedAt: &connected}))
+	if live := current(); !live.WakeOwnerMatches() || live.Heartbeat["coachReadyForBoot"] != float64(connected) {
+		t.Fatal("replacement owner was not confirmed")
+	}
+	reject("old owner unmount after new confirmation", former, unmounted)
 }

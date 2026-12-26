@@ -36,21 +36,20 @@ func recordWakeCoach(report map[string]any, rt platformstate.FleetRegistryRecord
 	}
 	report["coachAssignment"] = rt.WakeAssignment
 	mounted := len(rec.MountedCustomers) == 1 && rec.MountedCustomers[0] == slug
+	boot := number(rt.VM["startedAt"])
+	if !mounted || rec.Status != "ready" || rt.VM["status"] != "RUNNING" || boot <= 0 {
+		report[field] = float64(0)
+		return
+	}
 	if wakeCoachSlug(rt) == "" {
 		report[field] = rt.Heartbeat[field]
-		if !mounted || rec.Status != "ready" {
-			report[field] = float64(0)
-		}
 		return
 	}
 	if rec.CoachConnectedAt == nil {
-		return
+		return // Legacy guest, scoped to this assignment and boot.
 	}
-	boot := number(rt.VM["startedAt"])
-	at := *rec.CoachConnectedAt
 	report[field] = float64(0)
-	if rec.Status == "ready" && mounted && rt.VM["status"] == "RUNNING" && boot > 0 &&
-		at >= boot && at <= now+15000 {
+	if at := *rec.CoachConnectedAt; at >= boot && at <= now+15000 {
 		report[field] = float64(boot)
 	}
 }

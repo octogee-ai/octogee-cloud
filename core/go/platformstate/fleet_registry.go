@@ -150,17 +150,18 @@ type FleetRegistryRepo struct {
 	session Session
 }
 
-// A retained VM keeps its owner metadata after return. Only the current
-// assignment can authorize a probe. Bind the receipt even across a return
-// and reassign to the same owner without putting an owner UID in telemetry.
-// The assignment primary key covers this lookup. Shared rows skip it.
-const fleetRead = `SELECT f.*, CASE WHEN f.runtime='gce-vm' THEN (
+// A retained VM keeps its owner metadata after return. Bind each receipt
+// to the current assignment and boot, including legacy exemptions. Empty
+// and conflicting assignments need a separate boot check at write time.
+const wakeBootSQL = `jsonb_build_array(f.vm->'instanceId',f.vm->'startedAt',f.vm->'status')`
+const wakeAssignmentSQL = `CASE WHEN f.runtime='gce-vm' THEN (
  SELECT CASE WHEN count(*)=0 THEN ''
  WHEN count(*)=1 AND bool_and(a.uid=f.vm_instance->>'ownerUid' AND a.slug=f.vm_instance->>'builderSlug')
- THEN max(encode(sha256(convert_to(jsonb_build_array(a.gateway_id,a.uid,a.slug,a.epoch,a.created_at)::text,'UTF8')),'hex'))
+ THEN max(encode(sha256(convert_to(jsonb_build_array(a.gateway_id,a.uid,a.slug,a.epoch,a.created_at,` + wakeBootSQL + `)::text,'UTF8')),'hex'))
  ELSE 'conflict' END
  FROM $schema.gateway_assignments a WHERE a.gateway_id=f.gateway_id
- ) END AS wake_assignment FROM $schema.fleet_registry f`
+ ) END`
+const fleetRead = `SELECT f.*, ` + wakeAssignmentSQL + ` AS wake_assignment FROM $schema.fleet_registry f`
 
 func (r *FleetRegistryRecord) HasWakeOwner() bool {
 	return r.WakeAssignment != "" && r.WakeAssignment != "conflict"
@@ -273,17 +274,25 @@ func (r *FleetRegistryRepo) RecordHeartbeat(ctx context.Context, gatewayID strin
 	return err
 }
 
-// RecordHeartbeatIfCurrent compares just the heartbeat, so unrelated registry
-// updates cannot starve a poll. A nil previous heartbeat writes unconditionally.
-// A lost comparison returns false without publishing a stale observation.
-func (r *FleetRegistryRepo) RecordHeartbeatIfCurrent(ctx context.Context, gatewayID string, heartbeat, previous map[string]any) (bool, error) {
+// RecordHeartbeatIfCurrent fences every wake observation against the boot
+// and assignment captured before polling. Only a revocation can supersede a
+// concurrent heartbeat, and only within that same boot and assignment.
+func (r *FleetRegistryRepo) RecordHeartbeatIfCurrent(ctx context.Context, gatewayID string, heartbeat map[string]any, observed *FleetRegistryRecord) (bool, error) {
 	raw, err := json.Marshal(heartbeat)
 	if err != nil {
 		return false, err
 	}
 	var expected any
-	if previous != nil {
-		prior, err := json.Marshal(previous)
+	if _, gated := heartbeat["coachReadyForBoot"]; gated {
+		if observed == nil || observed.GatewayID != gatewayID {
+			return false, &MalformedRecordError{Record: RecordKey{Aggregate: "fleet-registry", Key: gatewayID}, Detail: "missing wake observation"}
+		}
+		fence := map[string]any{
+			"assignment": observed.WakeAssignment,
+			"heartbeat":  observed.Heartbeat,
+			"boot":       []any{observed.VM["instanceId"], observed.VM["startedAt"], observed.VM["status"]},
+		}
+		prior, err := json.Marshal(fence)
 		if err != nil {
 			return false, err
 		}
@@ -293,18 +302,23 @@ func (r *FleetRegistryRepo) RecordHeartbeatIfCurrent(ctx context.Context, gatewa
 	tag, err := r.session.Exec(
 		ctx, "fleetRegistry.recordHeartbeat", key,
 		`WITH stamp AS MATERIALIZED (SELECT $schema.now_ms() AS ms)
-		 UPDATE $schema.fleet_registry
+		 UPDATE $schema.fleet_registry f
 		 SET heartbeat = $schema.jsonb_merge_deep(heartbeat, $1::jsonb
 		   || jsonb_build_object('lastHeartbeatAt', stamp.ms)
 		   || CASE WHEN $1::jsonb ? 'coachReadyForBoot' THEN jsonb_build_object('coachObservedAt', stamp.ms) ELSE '{}'::jsonb END)
-		 FROM stamp WHERE gateway_id = $2::text AND ($3::jsonb IS NULL OR heartbeat = $3::jsonb)
+		 FROM stamp WHERE f.gateway_id = $2::text AND ($3::jsonb IS NULL OR (
+		   (`+wakeAssignmentSQL+`) = ($3::jsonb->>'assignment')
+		   AND `+wakeBootSQL+` = ($3::jsonb->'boot')
+		   AND (f.heartbeat = ($3::jsonb->'heartbeat') OR (
+		     ($1::jsonb->'coachReadyForBoot') = '0'::jsonb
+		     AND (f.heartbeat->>'coachAssignment') = ($3::jsonb->>'assignment')))))
 		 RETURNING revision`,
 		string(raw), gatewayID, expected,
 	)
 	if err != nil {
 		return false, err
 	}
-	if tag.RowsAffected() == 0 && previous == nil {
+	if tag.RowsAffected() == 0 && expected == nil {
 		return false, &MissingRecordError{Record: key}
 	}
 	return tag.RowsAffected() != 0, nil
