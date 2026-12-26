@@ -35,7 +35,7 @@ Use a single disposable owner with exactly one confirmed placement in the report
 
 1. From the operator's independent placement and verifier records add `tenantId`, `builderId`, `placementId`, `workerId`, `realm`, `workspaceId`, `workspaceName`, `epoch`, `removalGeneration` and `receiptId` to `observed.json`. An omitted removal generation means zero. Use exact JSON integers within JavaScript's safe range.
 2. Save the authenticated post-verification `/v1/inspect` response in `inspection.json`. Check the independently fenced disk, realm marker, complete inventory, receipt and owner history. The verifier establishes logical absence on the inspected backend. Physical erasure requires separate evidence.
-3. Save a tenant-scoped `/v1/report` response covering the entire placement in `report.json`. Allocation must equal removal minus confirmation after truncating each boundary to Unix milliseconds. Require a positive interval, no pending facts or sessions, and zero running, session and Builder milliseconds. Separately reconcile post-receipt events, denied actions and any missing source data. A zero usage report alone cannot establish that no commands ran.
+3. Save a tenant-scoped `/v1/report` response covering the entire placement in `report.json`. Round a fractional removal time up when choosing the query end in milliseconds. Allocation must equal removal minus confirmation after truncating each boundary to Unix milliseconds. Require a positive interval, no pending facts or sessions, and zero running, session and Builder milliseconds. Separately reconcile post-receipt events, denied actions and any missing source data. A zero usage report alone cannot establish that no commands ran.
 
 ## Separate release decisions
 

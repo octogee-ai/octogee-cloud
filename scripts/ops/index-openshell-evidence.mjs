@@ -111,9 +111,10 @@ function sharedEmpty(observed) {
   check(start < fence && fence <= end && end <= time(p.receipt.verifiedAt));
   for (const field of ["tenantId", "builderId"]) check(text(p[field]) && p[field] === observed[field] && p[field] === report[field]);
   check(report.environment === "test" && integer(report.fromMs) && integer(report.toMs));
-  const from = Number(start / 1000000n), to = Number(end / 1000000n);
-  check(report.fromMs <= from && report.toMs >= to && report.toMs - report.fromMs <= 31 * 86400000);
-  check(report.allocatedMs === to - from && report.allocatedMs > 0);
+  check(BigInt(report.fromMs) * 1000000n <= start && BigInt(report.toMs) * 1000000n >= end);
+  check(report.toMs - report.fromMs <= 31 * 86400000);
+  const allocated = end / 1000000n - start / 1000000n;
+  check(report.allocatedMs === Number(allocated) && report.allocatedMs > 0);
   for (const field of ["pending", "builderMs", "sessionMs", "runningMs"]) check(report[field] === 0);
   check(report.sessions === null || (Array.isArray(report.sessions) && report.sessions.length === 0));
   return { allocatedMs: report.allocatedMs };

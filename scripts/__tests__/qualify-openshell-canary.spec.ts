@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   evaluateQualificationReceipt,
@@ -461,10 +461,10 @@ describe("offline OpenShell evidence index", () => {
     writeFileSync(replace, `
       import fs from "node:fs";
       import { syncBuiltinESMExports } from "node:module";
-      import { join } from "node:path";
+      import { basename, join } from "node:path";
       const open = fs.openSync;
       fs.openSync = (file, ...args) => {
-        if (typeof file === "string" && file.endsWith("/withdrawal.json")) {
+        if (typeof file === "string" && basename(file) === "withdrawal.json") {
           const original = join(process.argv.at(-1), "observed.json");
           fs.copyFileSync(original, original + ".next");
           fs.renameSync(original + ".next", original);
@@ -474,7 +474,7 @@ describe("offline OpenShell evidence index", () => {
       };
       syncBuiltinESMExports();
     `);
-    const swapped = spawnSync(process.execPath, ["--import", replace,
+    const swapped = spawnSync(process.execPath, ["--import", pathToFileURL(replace).href,
       path.join(HERE, "../ops/index-openshell-evidence.mjs"), "builder", dir], { encoding: "utf8" });
     expect(swapped.stderr).toContain("swapped");
     expect(swapped.status).toBe(1);
@@ -519,6 +519,15 @@ describe("offline OpenShell evidence index", () => {
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ reviewRequired: true, allocatedMs: 878 });
     expect(result.stdout).not.toContain("private-owner");
+    // Removal at .001111 seconds is outside the interval ending at .001.
+    const floor = Date.parse(inspection.removedAt);
+    put(dir, "report", { ...report, toMs: floor + 1 });
+    expect(run("shared-empty", dir).status).toBe(0);
+    put(dir, "report", { ...report, toMs: floor });
+    expect(run("shared-empty", dir).status).toBe(1);
+    put(dir, "inspection", { ...inspection, removedAt: new Date(floor).toISOString() });
+    expect(run("shared-empty", dir).status).toBe(0);
+    put(dir, "inspection", inspection);
     for (const [file, data, key, token] of [
       ["report", report, '"pending":0', '"pending":1e-400'],
       ["inspection", inspection, '"epoch":1', '"epoch":1.0000000000000001'],
