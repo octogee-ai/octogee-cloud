@@ -18,6 +18,8 @@ const (
 
 var migrationIDRe = regexp.MustCompile(`^(?:mig|surge)-[A-Za-z0-9_-]{1,200}$`)
 
+var coachMountRe = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
 type ConfiguredUserReport struct {
 	State      string `json:"state"`
 	Generation *int   `json:"generation"`
@@ -77,12 +79,17 @@ func ParseFleetStateResponse(raw []byte) *GatewayFleetState {
 		Status: status,
 		Users:  users,
 	}
-	out.CoachMount, _ = m["coachMount"].(string)
-	// Omission identifies older supervisors. A malformed or null receipt
-	// from a participating guest never establishes a fresh connection.
-	if raw, present := m["coachConfirmedAt"]; present {
-		at, _ := raw.(float64)
-		if at <= 0 || at != float64(int64(at)) {
+	// Only omission of both fields identifies a legacy supervisor. Keep
+	// the mount on cheap polls, but never infer a positive confirmation.
+	marker, hasMount := m["coachMount"]
+	confirmed, hasConfirmation := m["coachConfirmedAt"]
+	if hasMount || hasConfirmation {
+		mount, _ := marker.(string)
+		if coachMountRe.MatchString(mount) {
+			out.CoachMount = mount
+		}
+		at, _ := confirmed.(float64)
+		if out.CoachMount == "" || at <= 0 || at > 9007199254740991 || at != float64(int64(at)) {
 			at = 0
 		}
 		out.CoachConfirmedAt = new(int64(at))
