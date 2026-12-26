@@ -7,6 +7,27 @@ import (
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
 
+func TestWorkerMoveAccounting(t *testing.T) {
+	var rows []usage.Event
+	for _, w := range []string{"a", "b", "c"} {
+		for _, p := range [][]usage.Event{pair(1, 0, 10, "same"), pair(3, 10, 20, ""), pair(5, 20, 30, "")} {
+			for j := range p {
+				p[j].WorkerID = w
+				if p[j].Sequence >= 5 {
+					p[j].WorkloadID = ""
+					p[j].Kind = []string{usage.AllocationStart, usage.AllocationStop}[j]
+				}
+			}
+			rows = append(rows, p...)
+		}
+	}
+	// One logical session, three independently running workloads and one
+	// retained placement generation across all three worker observations.
+	if r := report(t, rows, window); r.SessionMS != 10 || r.BuilderMS != 10 || r.RunningMS != 30 || r.AllocatedMS != 10 || r.Pending != 0 {
+		t.Fatal(r)
+	}
+}
+
 // Interleave 25 boots with overlapping clocks, reusing sequence and attempt
 // numbers across workers. Only the owner and the session identify active time.
 func BenchmarkWorkerHistory(b *testing.B) {
