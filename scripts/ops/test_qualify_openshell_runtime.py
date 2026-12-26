@@ -48,6 +48,7 @@ case "$1" in
   ps)
     echo query >> queried
     block_client lookup
+    if [[ ! -s blocked.pid ]]; then block_client slow_lookup; fi
     [[ -s label && "$*" == "ps --all --quiet --no-trunc --filter label=$(cat label)" ]]
     if [[ $STARTUP == absent ]]; then exit 0; fi
     if [[ $STARTUP == late && ! -e visible ]]; then touch visible; exit 0; fi
@@ -55,8 +56,19 @@ case "$1" in
     if [[ $STARTUP == ambiguous ]]; then printf '%064d\n' 8; fi ;;
   rm)
     block_client remove
-    echo "${!#}" >> removed
-    if [[ " $* " == *" -v "* ]]; then touch volumes-removed; fi
+    shift
+    options=1
+    for target in "$@"; do
+      if (( options )); then
+        case "$target" in
+          --) options=0; continue ;;
+          -v|--volumes|-fv|-vf) touch volumes-removed; continue ;;
+          -f|--force) continue ;;
+          -*) exit 98 ;;
+        esac
+      fi
+      printf '%s\n' "$target" >> removed
+    done
     exit "$REMOVE" ;;
   exec)
     case "$*" in
@@ -64,7 +76,7 @@ case "$1" in
       *" cat /tmp/password")
         if [[ $PASSWORD == delayed ]]; then
           echo $$ > password.pid
-          exec "$PYTHON" -I -c 'import time; time.sleep(0.6); raise SystemExit(43)'
+          exec "$PYTHON" -I -c 'import time; time.sleep(0.6); open("password-finished", "w").close(); raise SystemExit(43)'
         fi
         while [[ ! -s owner.pid ]]; do sleep 0.01; done
         if [[ $PASSWORD == hang ]]; then echo $$ > password.pid; exec sleep 10; fi
@@ -79,7 +91,7 @@ case "$1" in
       if [[ $PASSWORD == delayed ]]; then
         while [[ ! -s password.pid || ! -s owner.pid ]]; do sleep 0.01; done
       elif [[ "$role" == collector && "$PASSWORD" != hang ]]; then
-        cat >/dev/null
+        cmp -s - <(printf 'fake\n') || { echo "fixture credential mismatch" >&2; exit 97; }
       fi
       case "$mode" in
         pass) echo '--- PASS: TestLiveRuntimeCollection (1.11s)' ;;
@@ -130,7 +142,9 @@ class RunnerTests(unittest.TestCase):
                 clock = root / "clock"
                 clock.write_text(
                     'sleep() { if [[ -s blocked.pid && ! -f advanced ]]; then '
-                    ': > advanced; SECONDS=$((SECONDS+120)); '
+                    ': > advanced; '
+                    'if [[ "$BLOCK" == slow_lookup ]]; then SECONDS=$((SECONDS+4)); '
+                    'else SECONDS=$((SECONDS+120)); fi; '
                     'else command sleep "$@"; fi; }\n'
                 )
                 env["BASH_ENV"] = str(clock)
@@ -183,6 +197,9 @@ class RunnerTests(unittest.TestCase):
                     self.assertEqual(proc.returncode, expected, out)
                     if modes.get("OWNER") == "hang":
                         self.assertTrue((root / "owner.pid").exists(), out)
+                    if modes.get("PASSWORD") == "delayed":
+                        self.assertTrue((root / "password.pid").exists(), out)
+                        self.assertFalse((root / "password-finished").exists(), out)
                     blocked = modes.get("BLOCK")
                     if blocked:
                         self.assertTrue((root / "blocked.pid").is_file(), out)
@@ -197,7 +214,7 @@ class RunnerTests(unittest.TestCase):
                     else:
                         self.assertTrue((root / "removed").exists(), out)
                         self.assertEqual(
-                            (root / "removed").read_text().strip(), f"{7:064d}"
+                            (root / "removed").read_text().splitlines(), [f"{7:064d}"]
                         )
                     if blocked == "launch" or startup in (
                         "missing", "empty", "ambiguous", "late", "absent"
@@ -209,7 +226,9 @@ class RunnerTests(unittest.TestCase):
                         )
                     else:
                         self.assertFalse((root / "queried").exists(), out)
-                    if startup == "late":
+                    if blocked == "slow_lookup":
+                        self.assertIn("Docker ps timed out", out)
+                    if startup == "late" or blocked == "slow_lookup":
                         self.assertEqual((root / "queried").read_text().splitlines(), ["query", "query"])
                     if blocked in ("lookup", "remove") or startup == "absent":
                         self.assertIn("cleanup failed", out)
@@ -254,6 +273,9 @@ class RunnerTests(unittest.TestCase):
 
     def test_stalled_launch_times_out_and_recovers_by_label(self):
         self.invoke(124, BLOCK="launch")
+
+    def test_retries_timed_out_label_lookup(self):
+        self.invoke(143, BLOCK="slow_lookup", STARTUP="missing", VOLUMES="check")
 
     def test_stalled_cleanup_reports_unresolved_label(self):
         self.invoke(143, BLOCK="lookup", STARTUP="missing")

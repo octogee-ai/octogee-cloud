@@ -226,19 +226,35 @@ func (w *worker) release(id string, unused int64) {
 	w.jobs.Done()
 }
 
+// A caller's deadline can precede the controller lease. Timer delivery
+// may lag the clock, including on a child inheriting an earlier deadline.
+func contextFailure(ctx context.Context) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if until, ok := ctx.Deadline(); ok && !time.Now().Before(until) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (w *worker) checkWorkspace(ctx context.Context, p pool.Placement) error {
+	if err := contextFailure(ctx); err != nil {
+		return err
+	}
+	return combine(w.history.CheckWorkspace(ctx, p), contextFailure(ctx))
+}
+
 func (w *worker) admit(ctx context.Context, q Request) (pool.Placement, error) {
-	if ctx.Err() != nil {
-		return pool.Placement{}, context.Cause(ctx)
+	if err := contextFailure(ctx); err != nil {
+		return pool.Placement{}, err
 	}
 	if _, revoked := w.history.fences.Load(q.PlacementID); revoked {
 		return pool.Placement{}, pool.ErrStale
 	}
 	p, err := w.history.Admit(ctx, q.PlacementID, q.Epoch)
-	if err != nil {
+	if err = combine(err, contextFailure(ctx)); err != nil {
 		return pool.Placement{}, err
-	}
-	if ctx.Err() != nil {
-		return pool.Placement{}, context.Cause(ctx)
 	}
 	now := time.Now()
 	_, revoked := w.history.fences.Load(q.PlacementID)
@@ -264,8 +280,8 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 			return pool.ErrInvalid
 		}
 	}
-	if ctx.Err() != nil {
-		return context.Cause(ctx)
+	if err := contextFailure(ctx); err != nil {
+		return err
 	}
 	w := r.state
 	if err := w.acquire(q); err != nil {
@@ -284,7 +300,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		return err
 	}
 	probe, finish := context.WithDeadline(job, initial.ExpiresAt)
-	err = w.history.CheckWorkspace(probe, initial)
+	err = w.checkWorkspace(probe, initial)
 	if err != nil {
 		finish()
 		return err
@@ -352,10 +368,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 			// A provider can withdraw access while the last lease read
 			// waits. Make the controller's guarded grant check the final
 			// decision. Do not queue another standalone read after it.
-			if err = w.history.CheckWorkspace(probe, fresh); err != nil {
-				return err
-			}
-			return context.Cause(probe)
+			return w.checkWorkspace(probe, fresh)
 		}
 		if _, err := w.observe(leased, p, session, usage.SessionStart, final); err != nil {
 			return err
@@ -369,7 +382,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 			// fire late, and cancellation during persistence must not
 			// retroactively change the outcome of completed work.
 			expired = !time.Now().Before(deadline)
-			leaseErr, workerErr = context.Cause(leased), context.Cause(w.ctx)
+			leaseErr, workerErr = contextFailure(leased), contextFailure(w.ctx)
 			stop()
 			stopped, stopErr = w.write(leased, p, session, usage.SessionStop, nil, &stopPair{base, checked})
 		}()
@@ -391,13 +404,11 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 // The worker can fail while an accepted dispatch installs its cleanup
 // handlers. Its cancellation propagates asynchronously to caller contexts.
 func (w *worker) execute(leased context.Context, deadline time.Time, work func(context.Context) error) error {
-	if err := context.Cause(leased); err != nil {
-		return err
-	}
+	err := combine(contextFailure(leased), contextFailure(w.ctx))
 	if !time.Now().Before(deadline) {
-		return pool.ErrStale
+		return combine(err, pool.ErrStale)
 	}
-	if err := context.Cause(w.ctx); err != nil {
+	if err != nil {
 		return err
 	}
 	return work(leased)
@@ -423,7 +434,7 @@ func (w *worker) verifyWorkspace(ctx context.Context, q Request, p pool.Placemen
 	if err != nil {
 		return pool.Placement{}, err
 	}
-	if err = w.history.CheckWorkspace(ctx, fresh); err != nil {
+	if err = w.checkWorkspace(ctx, fresh); err != nil {
 		return pool.Placement{}, err
 	}
 	return read()

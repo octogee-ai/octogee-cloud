@@ -22,6 +22,11 @@ const ledgerHead = "head"
 const ledgerScratch = ".head.new"
 const ledgerEvents = "events"
 
+// Once a committed record has owner-only metadata, a legacy reader can
+// no longer re-encode the exact tail for interrupted append recovery.
+// Keep this format marker even after the staging queue has drained.
+const committedHeader = "openshell-committed-v2\n"
+
 // Legacy owners ignore unknown JSON fields. Require a distinct on-disk
 // format while pending observations exist so downgrade cannot erase them.
 const stagedHeader = "openshell-pending-v1\n"
@@ -38,6 +43,12 @@ type ownerRecord struct {
 	Change  Confirmation
 	Binding pool.Placement
 }
+
+func (r ownerRecord) needsV2() bool {
+	a := r.Change
+	return a.StageID != "" || a.RequiresStage || a.Withdrawal != 0
+}
+
 type recordIndex struct {
 	End int64
 	Sum [32]byte
@@ -51,12 +62,13 @@ type ownerHead struct {
 	Count        int64
 	// Offset is committed before the first Witness returns, even when
 	// no confirmation or placement has been committed yet.
-	Offset     int64  `json:"offset,omitempty"`
-	Withdrawal uint64 `json:"withdrawal,omitempty"` // only for Count+len(Pending)+1
-	Digest     [32]byte
-	Last       ownerRecord
-	Pending    []Confirmation `json:"pending,omitempty"`
-	intent     bool           // encoded by intentHeader, applies only to the last pending entry
+	Offset      int64  `json:"offset,omitempty"`
+	Withdrawal  uint64 `json:"withdrawal,omitempty"` // only for Count+len(Pending)+1
+	Digest      [32]byte
+	Last        ownerRecord
+	Pending     []Confirmation `json:"pending,omitempty"`
+	committedV2 bool           // encoded by committedHeader
+	intent      bool           // encoded by intentHeader, applies only to the last pending entry
 }
 
 func (o *Owner) recover(ctx context.Context) error {
@@ -82,6 +94,7 @@ func (o *Owner) recover(ctx context.Context) error {
 		}
 		names = nil
 	}
+	var versioned bool
 	if len(names) == 0 {
 		if o.history == nil {
 			return errStorage
@@ -92,6 +105,7 @@ func (o *Owner) recover(ctx context.Context) error {
 		}
 	} else {
 		body, err := loadPrivate(o.root, ledgerHead)
+		body, versioned = bytes.CutPrefix(body, []byte(committedHeader))
 		body, withdrawn := bytes.CutPrefix(body, []byte(withdrawalHeader))
 		body, staged := bytes.CutPrefix(body, []byte(stagedHeader))
 		if !staged {
@@ -130,6 +144,7 @@ func (o *Owner) recover(ctx context.Context) error {
 		if err != nil || json.Unmarshal(b, &r) != nil || o.state.apply(o.cfg, r, seq) != nil {
 			return errStorage
 		}
+		o.head.committedV2 = o.head.committedV2 || r.needsV2()
 		digest = chain(digest, b)
 		o.addIndex(b)
 	}
@@ -141,6 +156,7 @@ func (o *Owner) recover(ctx context.Context) error {
 		if err := o.state.apply(o.cfg, o.head.Last, o.head.Count); err != nil {
 			return errStorage
 		}
+		o.head.committedV2 = o.head.committedV2 || o.head.Last.needsV2()
 		tail, err = encodedRecord(o.head.Last)
 		if err != nil {
 			return errStorage
@@ -156,10 +172,19 @@ func (o *Owner) recover(ctx context.Context) error {
 		}
 	}
 	suffix, err := io.ReadAll(io.LimitReader(reader, maxRecordBytes+1))
-	if err != nil || !bytes.HasPrefix(tail, suffix) {
+	if err != nil || !bytes.HasPrefix(tail, suffix) || versioned && !o.head.committedV2 {
 		return errStorage
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// A prior writer may already have persisted these fields without
+	// marking the journal. Upgrade only a fully verified writable log,
+	// before the next append can move its tail into the events file.
+	if !versioned && o.head.committedV2 && o.history != nil {
+		return o.publish(o.head)
+	}
+	return nil
 }
 
 func chain(prev [32]byte, b []byte) [32]byte {
@@ -186,6 +211,9 @@ func (o *Owner) publish(h ownerHead) error {
 	}
 	if h.Withdrawal != 0 {
 		b = append([]byte(withdrawalHeader), b...)
+	}
+	if h.committedV2 {
+		b = append([]byte(committedHeader), b...)
 	}
 	if err != nil || len(b) > maxBody || writePrivate(o.root, o.lock, ledgerScratch, ledgerHead, b) != nil {
 		return errStorage
@@ -222,6 +250,7 @@ func (o *Owner) append(r ownerRecord) error {
 	}
 	next.Count++
 	next.Last = r
+	next.committedV2 = next.committedV2 || r.needsV2()
 	if next.Count > maxRecords || isOpening(r.Change.Kind) && o.status().AvailableStarts <= 0 {
 		return ErrFull
 	}

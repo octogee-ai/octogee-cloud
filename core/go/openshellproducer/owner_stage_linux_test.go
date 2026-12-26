@@ -1,6 +1,7 @@
 package openshellproducer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -98,8 +99,9 @@ func TestLiveStageBeforeHistoryCommit(t *testing.T) {
 		t.Fatal(got, err)
 	}
 	raw, err = loadPrivate(o.root, ledgerHead)
-	if err != nil || !json.Valid(raw) {
-		t.Fatal("drained log did not return to the committed format", err)
+	body, marked := bytes.CutPrefix(raw, []byte(committedHeader))
+	if err != nil || !marked || !json.Valid(body) {
+		t.Fatal("drained log lost its committed format marker", err)
 	}
 }
 

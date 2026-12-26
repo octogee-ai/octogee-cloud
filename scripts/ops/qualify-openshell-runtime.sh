@@ -44,7 +44,7 @@ docker_call() {
   if (( ! cleaning )); then resume_signals; fi
   while kill -0 "$client" 2>/dev/null; do
     if (( SECONDS >= deadline )); then
-      echo "Docker $1 timed out" >&2
+      echo "Docker ${1} timed out" >&2
       stop_client "$client"
       client=''
       return 124
@@ -67,16 +67,16 @@ read_container() {
 # The daemon can create the container before the CLI writes its ID. Recover
 # only a single full ID matching this launch, including stopped containers.
 recover_container() {
-  local id attempt
+  local id attempt budget deadline=$((SECONDS + 10))
   [[ ! -s "$work/cid" && ! -L "$work/cid" ]] || return 1
-  # Creation may still be in flight after the client exits. Allow five
-  # seconds of retries for an empty or temporarily unavailable listing.
+  # Creation may still be in flight. Retry slow or empty listings within
+  # ten seconds total, leaving a separate ten seconds for removal.
   for ((attempt=0; attempt<=10; attempt++)); do
-    if (( attempt )); then sleep 0.5 || return 1; fi
-    docker_call 3 ps --all --quiet --no-trunc --filter "label=$label" || {
-      if (( $? == 124 )); then return 1; fi
-      continue
-    }
+    if (( attempt && SECONDS < deadline )); then sleep 0.5 || return 1; fi
+    budget=$((deadline - SECONDS))
+    if (( budget <= 0 )); then return 1; fi
+    if (( budget > 3 )); then budget=3; fi
+    docker_call "$budget" ps --all --quiet --no-trunc --filter "label=$label" || continue
     id=$(<"$work/reply") || return 1
     [[ -n "$id" ]] || continue
     [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
@@ -136,12 +136,8 @@ docker_call 30 run -d --label "$label" --cidfile "$work/cid" --pull=never --read
     exec postgres -D /tmp/db -k /tmp -h ""
   '
 read_container || { echo "Missing or invalid fixture ID" >&2; exit 1; }
-docker_call 25 exec --user postgres "$container" sh -ec '
-  for i in $(seq 1 60); do
-    if pg_isready -q -h /tmp; then exit 0; fi
-    sleep 0.25
-  done
-  exit 1
+docker_call 25 exec --user postgres "$container" timeout 15 sh -ec '
+  until pg_isready -q -h /tmp; do sleep 0.25; done
 '
 docker_call 10 exec --user postgres "$container" date +%s
 stamp=$(<"$work/reply")

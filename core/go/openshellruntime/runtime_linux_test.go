@@ -287,8 +287,8 @@ func TestFailedConfirmationBlocksRestart(t *testing.T) {
 	}
 	h.lookup = nil
 	started := false
-	if err := live.Run(t.Context(), c, h, func(ctx context.Context, r *live.Runtime) error { started = true; return nil }); err == nil || started {
-		t.Fatal("restarted with ambiguous session")
+	if err := live.Run(t.Context(), c, h, func(ctx context.Context, r *live.Runtime) error { started = true; return nil }); !errors.Is(err, pool.ErrConflict) || started {
+		t.Fatal("expected unresolved session conflict before serving", err)
 	}
 }
 

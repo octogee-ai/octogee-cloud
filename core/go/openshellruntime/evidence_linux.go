@@ -216,11 +216,8 @@ func (w *worker) write(ctx context.Context, p pool.Placement, c producer.Confirm
 	if opening {
 		var rejected error
 		rejected, err = w.owner.StageDispatch(stamped, validate, func(effective producer.Confirmation) error {
-			if ctx.Err() != nil {
-				return context.Cause(ctx)
-			}
-			if w.ctx.Err() != nil {
-				return context.Cause(w.ctx)
+			if cause := combine(contextFailure(ctx), contextFailure(w.ctx)); cause != nil {
+				return cause
 			}
 			if effective.UnixMS >= p.ExpiresAt.UnixMilli() || time.Now().UnixMilli() >= p.ExpiresAt.UnixMilli() {
 				return pool.ErrStale

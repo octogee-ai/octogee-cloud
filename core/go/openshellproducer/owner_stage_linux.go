@@ -143,12 +143,14 @@ func (o *Owner) stage(intent bool, changes ...Confirmation) error {
 	if o.err != nil {
 		return o.err
 	}
-	if o.head.intent || o.history == nil || len(changes) == 0 {
+	if o.history == nil || len(changes) == 0 {
 		return errInvalid
 	}
 	next := o.head
 	for _, a := range changes {
-		if a.Sequence <= 0 {
+		// Recovery may replay the exact retained prefix. Neither the
+		// unresolved reservation itself nor any later ordinal is evidence.
+		if a.Sequence <= 0 || next.intent && a.Sequence >= next.Count+int64(len(next.Pending)) {
 			return errInvalid
 		}
 		if a.Sequence <= next.Count {
