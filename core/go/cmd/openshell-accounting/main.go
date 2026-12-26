@@ -168,7 +168,11 @@ func invocation(input io.Reader, args []string) (request, error) {
 func main() {
 	r, err := invocation(os.Stdin, os.Args[1:])
 	if err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		budget := time.Minute
+		if r.Op == "reconcile" {
+			budget = 130 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), budget)
 		var result any
 		result, err = run(ctx, r)
 		cancel()

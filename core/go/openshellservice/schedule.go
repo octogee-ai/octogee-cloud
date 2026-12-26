@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"math/rand/v2"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -37,6 +38,33 @@ func scheduleValid(tenant, builder string, days int) bool {
 	return days >= 1 && days <= 3 && validOwner(tenant, builder)
 }
 
+var errWriterBusy = errors.New("accounting writer busy")
+
+// Retry only the initial NOWAIT lock, before a snapshot or any mutations.
+// Release the failed transaction and its connection while backing off.
+// Allow one competing full-minute writer to finish. Each acquisition and
+// replay still has its own one-minute budget within the outer deadline.
+func (a UsageArchive) scheduledWriter(ctx context.Context, fn func(context.Context, pgx.Tx, time.Time) error) error {
+	until := time.Now().Add(70 * time.Second)
+	for delay := 250 * time.Millisecond; ; delay = min(delay*2, 4*time.Second) {
+		attempt, cancel := context.WithTimeout(ctx, time.Minute)
+		err := a.maintain(attempt, func(tx pgx.Tx, now time.Time) error { return fn(attempt, tx, now) })
+		cancel()
+		if !errors.Is(err, errWriterBusy) {
+			return err
+		}
+		pause := delay + rand.N(delay)
+		if time.Until(until) < pause {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pause):
+		}
+	}
+}
+
 // ReconcileDays runs one bounded, owner-scoped job. Derive the closed
 // window from both clocks. A failed day rolls back the entire window and
 // the successful-run marker. No pruning or scheduling happens here.
@@ -45,9 +73,9 @@ func (a UsageArchive) ReconcileDays(ctx context.Context, tenant, builder string,
 	if !scheduleValid(tenant, builder, days) || len(proofs) > MaxClockProofs || len(a.Authority) != ed25519.PublicKeySize {
 		return result, pool.ErrInvalid
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 130*time.Second)
 	defer cancel()
-	err := a.maintain(ctx, func(tx pgx.Tx, now time.Time) error {
+	err := a.scheduledWriter(ctx, func(ctx context.Context, tx pgx.Tx, now time.Time) error {
 		through := min(now.UnixMilli(), time.Now().UnixMilli()) / dayMS * dayMS
 		result = ReconciliationStatus{RanAt: now, ThroughMS: through, LookbackDays: days}
 		revisions := 0

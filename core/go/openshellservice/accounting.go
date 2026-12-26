@@ -1,6 +1,7 @@
 package openshellservice
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/ed25519"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
@@ -42,6 +44,7 @@ func (a UsageArchive) Install(ctx context.Context) error {
    summary jsonb NOT NULL,
    PRIMARY KEY(tenant,builder,day_ms,revision)
  );
+ ALTER TABLE openshell_test.usage_days ADD COLUMN IF NOT EXISTS witness_index bytea;
  CREATE TABLE IF NOT EXISTS openshell_test.usage_runs (
    tenant text NOT NULL, builder text NOT NULL, through_ms bigint NOT NULL,
    lookback_days integer NOT NULL CHECK(lookback_days BETWEEN 1 AND 3),
@@ -175,16 +178,58 @@ func (v *clockVerifier) reject(e usage.Event) bool {
 	return b.disputed
 }
 
-func (v *clockVerifier) totals(r usage.Report) DailyTotals {
+type verifiedDay struct {
+	DailyTotals
+	witnesses  []byte
+	authority  ed25519.PublicKey
+	signatures [][]byte
+}
+
+// A changed digest can be reconciled unattended only when every previous
+// signed sample survives. Canonical source/time order preserves the relative
+// order of prior samples even when an earlier observation arrives late.
+func (d verifiedDay) extends(previous []byte, old DailyTotals) bool {
+	if old.UnverifiedBoots != 0 || len(previous)%sha256.Size != 0 || len(d.witnesses) <= len(previous) {
+		return false
+	}
+	if len(previous) == 0 {
+		empty := sha256.Sum256(nil)
+		return old.WitnessDigest == hex.EncodeToString(empty[:])
+	}
+	digest := sha256.New()
+	for i, sig := range d.signatures {
+		if bytes.Equal(d.witnesses[i*sha256.Size:(i+1)*sha256.Size], previous[:sha256.Size]) {
+			digest.Write(d.authority)
+			digest.Write(sig)
+			previous = previous[sha256.Size:]
+			if len(previous) == 0 {
+				// A truncated or stale index must not authorize dropping a sample.
+				return hex.EncodeToString(digest.Sum(nil)) == old.WitnessDigest
+			}
+		}
+	}
+	return false
+}
+
+func (v *clockVerifier) totals(r usage.Report) verifiedDay {
+	witnesses := make([]byte, 0)
+	var signatures [][]byte
 	digest := sha256.New()
 	for _, proof := range v.proofs {
 		c := proof.Sample
 		if v.byBoot[usage.Source{WorkerID: c.WorkerID, BootID: c.BootID}].seen {
 			digest.Write(v.authority)
 			digest.Write(proof.Signature)
+			// Bind each index entry to the signing authority as well as the
+			// verified sample. Never persist raw proofs in the daily archive.
+			part := sha256.New()
+			part.Write(v.authority)
+			part.Write(proof.Signature)
+			witnesses = part.Sum(witnesses)
+			signatures = append(signatures, proof.Signature)
 		}
 	}
-	return DailyTotals{UnverifiedBoots: v.unverified, WitnessDigest: hex.EncodeToString(digest.Sum(nil)), Pending: r.Pending, BuilderMS: r.BuilderMS, SessionMS: r.SessionMS, RunningMS: r.RunningMS, AllocatedMS: r.AllocatedMS}
+	return verifiedDay{DailyTotals: DailyTotals{UnverifiedBoots: v.unverified, WitnessDigest: hex.EncodeToString(digest.Sum(nil)), Pending: r.Pending, BuilderMS: r.BuilderMS, SessionMS: r.SessionMS, RunningMS: r.RunningMS, AllocatedMS: r.AllocatedMS}, witnesses: witnesses, authority: v.authority, signatures: signatures}
 }
 
 // Only one maintenance writer. Acquire the lock before the first snapshot
@@ -209,6 +254,10 @@ func (a UsageArchive) maintain(ctx context.Context, fn func(pgx.Tx, time.Time) e
 	return pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
 		limits := fmt.Sprintf("SET LOCAL statement_timeout=%d; SET LOCAL lock_timeout=%d; SET LOCAL idle_in_transaction_session_timeout=%d; ", statement, lock, idle)
 		if _, err := tx.Exec(ctx, limits+"LOCK TABLE openshell_test.usage_days IN SHARE ROW EXCLUSIVE MODE NOWAIT"); err != nil {
+			var pg *pgconn.PgError
+			if errors.As(err, &pg) && pg.Code == "55P03" {
+				return errors.Join(errWriterBusy, err)
+			}
 			return err
 		}
 		var now time.Time
@@ -260,32 +309,23 @@ func (a UsageArchive) refreshDay(ctx context.Context, tx pgx.Tx, q usage.Query, 
 		return pool.ErrStale
 	}
 	out.Query = q
-	err := tx.QueryRow(ctx, `SELECT revision,as_of,summary FROM openshell_test.usage_days
-   WHERE tenant=$1 AND builder=$2 AND day_ms=$3 ORDER BY revision DESC LIMIT 1`, q.TenantID, q.BuilderID, q.FromMS).Scan(&out.Revision, &out.AsOf, &out.DailyTotals)
+	var previous []byte
+	err := tx.QueryRow(ctx, `SELECT revision,as_of,summary,witness_index FROM openshell_test.usage_days
+   WHERE tenant=$1 AND builder=$2 AND day_ms=$3 ORDER BY revision DESC LIMIT 1`, q.TenantID, q.BuilderID, q.FromMS).Scan(&out.Revision, &out.AsOf, &out.DailyTotals, &previous)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
 	if (expected != nil && out.Revision != *expected) || now.Before(out.AsOf) {
 		return pool.ErrConflict
 	}
-	totals, err := a.projectDay(ctx, tx, q, proofs, cutoff)
+	day, err := a.projectDay(ctx, tx, q, proofs, cutoff)
 	if err != nil {
 		return err
 	}
+	totals := day.DailyTotals
 	if expected == nil {
-		// Never replace a manual correction with an unattended, stale
-		// witness bundle. A digest-only change (e.g. a new boot) does
-		// not consume a revision in a scheduled replay.
-		if totals.UnverifiedBoots > 0 {
+		if totals.UnverifiedBoots > 0 || (out.Revision > 0 && totals.WitnessDigest != out.WitnessDigest && !day.extends(previous, out.DailyTotals)) {
 			return pool.ErrConflict
-		}
-		if out.Revision > 0 && totals.WitnessDigest != out.WitnessDigest {
-			equivalent := totals
-			equivalent.WitnessDigest = out.WitnessDigest
-			if equivalent != out.DailyTotals {
-				return pool.ErrConflict
-			}
-			return nil
 		}
 	}
 	if out.Revision > 0 && totals == out.DailyTotals {
@@ -297,7 +337,7 @@ func (a UsageArchive) refreshDay(ctx context.Context, tx pgx.Tx, q usage.Query, 
 	out.Revision++
 	out.DailyTotals = totals
 	out.AsOf = now
-	_, err = tx.Exec(ctx, `INSERT INTO openshell_test.usage_days(tenant,builder,day_ms,revision,as_of,summary) VALUES($1,$2,$3,$4,$5,$6)`, q.TenantID, q.BuilderID, q.FromMS, out.Revision, now, totals)
+	_, err = tx.Exec(ctx, `INSERT INTO openshell_test.usage_days(tenant,builder,day_ms,revision,as_of,summary,witness_index) VALUES($1,$2,$3,$4,$5,$6,$7)`, q.TenantID, q.BuilderID, q.FromMS, out.Revision, now, totals, day.witnesses)
 	return err
 }
 

@@ -17,15 +17,15 @@ const (
 
 // Only offline snapshots can spill to an ordered stream. Preserve the live
 // replay cutoff and avoid an external sort when the day fits in memory.
-func (a UsageArchive) projectDay(ctx context.Context, tx pgx.Tx, q usage.Query, proofs []ClockProof, cutoff time.Time) (DailyTotals, error) {
+func (a UsageArchive) projectDay(ctx context.Context, tx pgx.Tx, q usage.Query, proofs []ClockProof, cutoff time.Time) (verifiedDay, error) {
 	data, err := readProjection(ctx, tx, q, dailyReplay, true)
 	if err != nil && !errors.Is(err, ErrReportLimit) {
-		return DailyTotals{}, err
+		return verifiedDay{}, err
 	}
 	compact := errors.Is(err, ErrReportLimit)
 	v, err := a.verifyClocks(ctx, proofs, cutoff)
 	if err != nil {
-		return DailyTotals{}, err
+		return verifiedDay{}, err
 	}
 	var r usage.Report
 	if compact {
@@ -33,7 +33,7 @@ func (a UsageArchive) projectDay(ctx context.Context, tx pgx.Tx, q usage.Query, 
 	} else {
 		for _, e := range data.events {
 			if err := ctx.Err(); err != nil {
-				return DailyTotals{}, err
+				return verifiedDay{}, err
 			}
 			if v.reject(e) {
 				data.pending.Sources[usage.Source{WorkerID: e.WorkerID, BootID: e.BootID}] = true
@@ -42,10 +42,10 @@ func (a UsageArchive) projectDay(ctx context.Context, tx pgx.Tx, q usage.Query, 
 		r, err = data.project(q)
 	}
 	if err != nil {
-		return DailyTotals{}, err
+		return verifiedDay{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return DailyTotals{}, err
+		return verifiedDay{}, err
 	}
 	return v.totals(r), nil
 }
