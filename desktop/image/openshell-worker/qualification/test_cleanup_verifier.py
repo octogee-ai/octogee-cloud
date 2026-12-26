@@ -118,9 +118,9 @@ class Maintenance(unittest.TestCase):
         audit = verifier.audit_store
         checks = 0
 
-        def advance(database, marker):
+        def advance(database, marker, absent):
             nonlocal checks
-            result = audit(database, marker)
+            result = audit(database, marker, absent)
             checks += 1
             if checks == 2:
                 placement = self.status["placement"]
@@ -132,6 +132,18 @@ class Maintenance(unittest.TestCase):
             self.check()
         self.assertEqual(checks, 2)
         self.assertEqual(self.calls.count("/v1/verify"), 1)
+
+    def test_retained_placement_id(self):
+        for provider in (self.marker[1], "default-id"):
+            with self.subTest(provider=provider), patch.dict(self.status["placement"], workspaceId=provider):
+                self.refused()
+
+    def test_workspace_identity_before_and_after_confirmation(self):
+        del self.status["placement"]["workspaceId"]
+        with patch.dict(self.status["placement"], confirmedAt="2026-01-01T00:00:00Z"):
+            self.refused()
+        self.check()
+        self.assertEqual(self.status["placement"]["receipt"]["workspaceId"], "")
 
     def test_retry_rechecks_persisted_inventory(self):
         self.check()

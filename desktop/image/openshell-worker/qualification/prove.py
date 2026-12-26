@@ -166,7 +166,8 @@ class Qualification(unittest.TestCase):
                     listener.stop(0).wait()
         self.assertEqual(worker.verify_inventory(state / "gateway.db"), startup)
         self.assertTrue(records(state / "gateway.db") == baseline, "persisted workspace inventory diverged")
-        self.assertEqual(audit_store(state / "gateway.db", ("inventory-marker", marker)), startup)
+        self.assertEqual(audit_store(state / "gateway.db", ("inventory-marker", marker),
+                                     (expected["name"], expected["uid"])), startup)
 
     def assert_inventory(self, baseline, active, uid, name, subject):
         self.assertTrue(all(row in active for row in baseline), "baseline inventory changed")

@@ -54,7 +54,7 @@ def client(pin):
     return post
 
 
-def audit_store(database, marker):
+def audit_store(database, marker, absent):
     # No partial CLI lists. Accept only the two permanent memberless objects
     # and the local SQLite store on a workspace-only disk. Never repair it.
     def check_files():
@@ -71,14 +71,18 @@ def audit_store(database, marker):
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
         worker.require(db.execute("PRAGMA integrity_check(1)").fetchone() == ("ok",))
+        # Even the two permanent rows must not claim the placement's
+        # provider ID. Unconfirmed removals only have a workspace name.
+        worker.require(db.execute("SELECT 1 FROM objects WHERE name=? OR id=? LIMIT 1", absent).fetchone() is None)
     worker.require(check_files() == identity)
     return identity
 
 
 def verify(disk, marker, placement, post, *, epoch, generation, removed_at):
     worker.validate_sentinel(*marker)
-    worker.require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", placement))
+    worker.require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", placement))
     worker.require(type(epoch) is int and 0 < epoch < 2**64)
     worker.require(type(generation) is int and 0 <= generation < 2**63)
     worker.require(isinstance(removed_at, str) and removed_at)
@@ -103,7 +107,11 @@ def verify(disk, marker, placement, post, *, epoch, generation, removed_at):
             workspace = "ocw-" + hashlib.sha256(p["agentId"].encode()).hexdigest()[:15]
             worker.require(p["workspaceName"] == workspace)
             binding = {key: p[key] for key in ("placementId", "epoch", "workerId", "realm", "workspaceName")}
-            binding.update(workspaceId=p.get("workspaceId", ""), removalGeneration=generation)
+            provider = p.get("workspaceId", "")
+            worker.require(provider == "" and not p.get("confirmedAt")
+                           or re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", provider))
+            binding.update(workspaceId=provider, removalGeneration=generation)
+            absent = (workspace, provider)
             # Bind a retry to this exact disk, removal and generation, even
             # after the previous response was lost.
             scope = json.dumps([disk, marker, status["removedAt"], binding], sort_keys=True).encode()
@@ -113,11 +121,11 @@ def verify(disk, marker, placement, post, *, epoch, generation, removed_at):
                 worker.require(p["receipt"]["id"] == identifier)
             else:
                 worker.require(p["phase"] == "fenced" and not p.get("receipt"))
-            identity = audit_store(database, marker)
+            identity = audit_store(database, marker, absent)
             worker.require(post("/v1/inspect", request) == status)
             worker.require(runtime.binding(data) == disk and os.listdir(data) == [entry])
             runtime.check_realm(data, child, entry)
-            worker.require(audit_store(database, marker) == identity)
+            worker.require(audit_store(database, marker, absent) == identity)
             now = dt.datetime.now(dt.timezone.utc)
             worker.require(dt.datetime.fromisoformat(status["removedAt"]) <= now)
             if retry:
