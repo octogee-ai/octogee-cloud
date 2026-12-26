@@ -46,8 +46,12 @@ func (s *Service) fleetClaim(ctx context.Context, c pool.Command) (pool.Result, 
 		if _, err := tx.Exec(ctx, "SELECT FROM openshell_test.control WHERE singleton FOR UPDATE"); err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, `INSERT INTO openshell_test.fleet_claims(workspace,token) VALUES($1,$2)
-         ON CONFLICT(workspace) DO UPDATE SET token=excluded.token RETURNING scope::text`, name, fleetDigest(c, result.FleetClaim)).Scan(&result.FleetScope); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO openshell_test.fleet_claims(workspace,owner,token) VALUES($1,$2,$3)
+         ON CONFLICT(workspace) DO UPDATE SET token=excluded.token
+         WHERE fleet_claims.owner=excluded.owner RETURNING scope::text`, name, fleetDigest(c, ""), fleetDigest(c, result.FleetClaim)).Scan(&result.FleetScope); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return pool.ErrConflict
+			}
 			return err
 		}
 		var p pool.Placement

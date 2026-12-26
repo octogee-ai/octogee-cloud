@@ -60,7 +60,7 @@ INSERT INTO openshell_test.control VALUES(true,'{}') ON CONFLICT DO NOTHING;
 
 const placementSchema = `
 CREATE TABLE IF NOT EXISTS openshell_test.fleet_claims (
- workspace text PRIMARY KEY, token text, scope uuid NOT NULL DEFAULT gen_random_uuid()
+ workspace text PRIMARY KEY, owner text NOT NULL, token text, scope uuid NOT NULL DEFAULT gen_random_uuid()
 );
 CREATE TABLE IF NOT EXISTS openshell_test.placements (
  id text PRIMARY KEY, body jsonb NOT NULL, removed_at timestamptz,

@@ -48,7 +48,25 @@ func TestPostgresFleetWorkspaceLifecycle(t *testing.T) {
 		check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": id, "gatewayAssignedAt": 1}, "openclaw": map[string]any{"status": "complete"}}, nil))
 		check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &id, AssignmentEpoch: &epoch, StoreID: "11111111-0000-0000-0000-000000000001", Schema: "agent_luna", RecordedAt: 1}))
 	}
-	attach(gateway, 7)
+	attach(gateway, 0)
+	// Onboarding starts at assignment epoch zero. A retained store alone
+	// must never make a removed or archived project eligible.
+	const projectID = "octogee-luna-proj-lab-coach"
+	check(db.Workspaces.Put(ctx, map[string]any{"slug": slug, "id": "ws-luna", "ownerUid": uid, "ownerActive": true, "giteaOrgName": slug}))
+	check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: projectID, GatewayID: new(gateway), AssignmentEpoch: new(0), StoreID: "11111111-0000-0000-0000-000000000002", Schema: "agent_luna_lab", RecordedAt: 1}))
+	projectEligible := func(want bool) {
+		t.Helper()
+		intents := []fleetIntent{{identity: pool.Command{AgentID: projectID}}}
+		check(readFleetAssignment(ctx, db, fleetOwner{UID: uid, Slug: slug, Projects: []string{"lab"}}, gateway, now, intents))
+		if got := intents[0].binding != ""; got != want {
+			t.Fatalf("project eligible = %v, want %v", got, want)
+		}
+	}
+	projectEligible(false)
+	check(db.Workspaces.PutProject(ctx, map[string]any{"workspaceSlug": slug, "projectSlug": "lab", "ownerUid": uid, "ownerActive": true, "giteaRepoName": "lab", "visibility": "private", "provisioningState": "active", "agent": map[string]any{"enabled": true}}))
+	projectEligible(true)
+	check(db.Workspaces.PutProject(ctx, map[string]any{"workspaceSlug": slug, "projectSlug": "lab", "ownerUid": uid, "ownerActive": true, "giteaRepoName": "lab", "visibility": "private", "provisioningState": "active", "agent": map[string]any{"enabled": true}, "status": "archived"}))
+	projectEligible(false)
 	slot := pool.Resources{MilliCPU: 100, MemoryMiB: 256, Tasks: 32, Slots: 1, DiskMiB: 512, Inodes: 1000}
 	var state pool.State
 	apply := func(c pool.Command) pool.Placement {
@@ -103,7 +121,11 @@ func TestPostgresFleetWorkspaceLifecycle(t *testing.T) {
 	}
 	apply(pool.Command{Op: "confirm", WorkerID: "node", Realm: "realm", PlacementID: first.PlacementID, Epoch: 1, WorkspaceID: "one"})
 	now = now.Add(50 * time.Second)
+	check(db.FleetRegistry.Patch(ctx, gateway, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now.UnixMilli() + 1, "mountedCustomers": []string{slug}}}, nil))
 	tick()
+	if p().Phase != "active" {
+		t.Fatalf("future heartbeat fenced active lease: %s", p().Phase)
+	}
 	if !p().ExpiresAt.After(first.ExpiresAt) {
 		t.Fatal("active lease not renewed")
 	}
@@ -122,7 +144,7 @@ func TestPostgresFleetWorkspaceLifecycle(t *testing.T) {
 	if p().Epoch != 2 || p().Phase != "reserved" {
 		t.Fatalf("wake did not replace placement %+v", p())
 	}
-	attach("shared-new", 8)
+	attach("shared-new", 1)
 	check(db.Gateways.DeleteAssignment(ctx, gateway, uid, nil))
 	tick()
 	verify()

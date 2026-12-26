@@ -339,7 +339,7 @@ func (s *State) reserve(c Command, now time.Time) (Result, error) {
 
 func (s *State) transition(c Command, now time.Time) (Result, error) {
 	p, ok := s.Placements[c.PlacementID]
-	if !ok || c.FleetBinding != "" && p.FleetBinding != c.FleetBinding || p.WorkerID != c.WorkerID || p.Realm != c.Realm || p.Epoch != c.Epoch ||
+	if !ok || (c.Op == "renew" || c.FleetBinding != "") && p.FleetBinding != c.FleetBinding || p.WorkerID != c.WorkerID || p.Realm != c.Realm || p.Epoch != c.Epoch ||
 		c.TenantID != "" && c.TenantID != p.TenantID || c.BuilderID != "" && c.BuilderID != p.BuilderID ||
 		c.AgentID != "" && c.AgentID != p.AgentID || c.GatewayID != "" && c.GatewayID != p.GatewayID ||
 		c.Region != "" && c.Region != p.Region || c.Op != "confirm" && c.WorkspaceID != "" && c.WorkspaceID != p.WorkspaceID {

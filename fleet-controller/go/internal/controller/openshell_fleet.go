@@ -113,7 +113,7 @@ func readFleetAssignment(ctx context.Context, tx *platformstate.Store, o fleetOw
 		return err
 	}
 	row := rows[0]
-	if row.Slug != o.Slug || row.GatewayID != id || row.State != "serving" || row.Epoch <= 0 || row.SharedSurgeForwardRecovery != nil {
+	if row.Slug != o.Slug || row.GatewayID != id || row.State != "serving" || row.Epoch < 0 || row.SharedSurgeForwardRecovery != nil {
 		return nil
 	}
 	root, err := tx.Gateways.GetRoot(ctx, id)
@@ -140,7 +140,12 @@ func readFleetAssignment(ctx context.Context, tx *platformstate.Store, o fleetOw
 	}
 	at := number(rt.Heartbeat["lastHeartbeatAt"])
 	mounted, _ := rt.Heartbeat["mountedCustomers"].([]any)
-	if at < max(lastWake, row.CreatedAt) || at > now.UnixMilli() || now.UnixMilli()-at > 90000 || !slices.Contains(mounted, any(o.Slug)) {
+	// Accept bounded controller clock skew. A larger discrepancy is an
+	// uncertain observation and cannot establish a new lease or a departure.
+	if at > now.Add(2*time.Second).UnixMilli() {
+		return errFleetWait
+	}
+	if at < max(lastWake, row.CreatedAt) || now.UnixMilli()-at > 90000 || !slices.Contains(mounted, any(o.Slug)) {
 		return nil
 	}
 	if proc := nestedMap(rt.Heartbeat, "openclawProcess"); proc != nil && proc["state"] != "serving" {
@@ -164,7 +169,7 @@ intentLoop:
 				if err != nil {
 					return err
 				}
-				if !project.Active() || project.OwnerUID != o.UID {
+				if project == nil || project.OwnerUID != o.UID || !project.Active() || migration.ArchivedProject(*project) || project.Agent == nil || project.Agent["enabled"] == false {
 					continue intentLoop
 				}
 			}
