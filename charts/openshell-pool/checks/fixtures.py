@@ -25,7 +25,8 @@ def shutdown(jobs):
         try:
             os.killpg(job.pid, sig)
         except ProcessLookupError:
-            pass
+            # The group already exited. The final process scan still runs.
+            return
         except PermissionError:
             if not exited(job):
                 raise
@@ -102,13 +103,15 @@ def reconcile_docker(owner, work=None, *, pending_container=False, kinds=("conta
     while True:
         final = time.monotonic() >= settle
         empty = True
+        failure = None
         for kind in kinds:
             extra = ["--all"] if kind == "container" else []
             try:
                 listing = subprocess.check_output(
                     ["docker", kind, "ls", "--quiet", "--no-trunc", "--filter",
                      "label=fixture-owner=" + owner, *extra], timeout=1, text=True)
-            except (subprocess.SubprocessError, OSError):
+            except (subprocess.SubprocessError, OSError) as error:
+                failure = error
                 empty = False
                 continue
             for resource in listing.splitlines():
@@ -118,13 +121,15 @@ def reconcile_docker(owner, work=None, *, pending_container=False, kinds=("conta
                 unresolved.discard(kind)
                 flags = ["--force"] if kind == "container" else []
                 try:
-                    subprocess.run(["docker", kind, "rm", *flags, resource], timeout=1)
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
+                    subprocess.run(["docker", kind, "rm", *flags, resource], timeout=1, check=True)
+                except (subprocess.SubprocessError, OSError) as error:
+                    # Retry on the next listing. Preserve the final failure
+                    # if we cannot confirm cleanup before the deadline.
+                    failure = error
         if final and empty and not unresolved:
             return
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"Check Docker resources for fixture {owner}")
+            raise RuntimeError(f"Check Docker resources for fixture {owner}") from failure
         time.sleep(0.15)
 
 
@@ -155,7 +160,8 @@ def meter_smoke(timeout=15):
                         output, _ = client.communicate(timeout=0.1)
                         break
                     except subprocess.TimeoutExpired:
-                        pass
+                        # Recheck cancellation and the overall deadline.
+                        continue
                 else:
                     return interrupted or 124
             finally:

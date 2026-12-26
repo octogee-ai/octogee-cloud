@@ -143,9 +143,10 @@ class Rollback(unittest.TestCase):
         def fail_second():
             raise OSError(errno.EIO, "second cleanup failed")
 
-        with mock.patch.object(rollback, "move", race), self.assertRaises(OSError) as caught:
+        def provision():
             with rollback.workspace(self.base, adjust_mask=False) as (private, _):
                 with ExitStack() as stack:
+                    # Discard runs first. The next failure must retain its conflict.
                     stack.callback(fail_second)
                     stack.callback(
                         rollback.discard,
@@ -158,6 +159,8 @@ class Rollback(unittest.TestCase):
                     )
                     raise RuntimeError("provisioning failed")
 
+        with mock.patch.object(rollback, "move", race), self.assertRaises(OSError) as caught:
+            provision()
         self.assertEqual(caught.exception.errno, errno.EIO)
         conflict = caught.exception.__context__
         self.assertIsInstance(conflict, rollback.RestoreConflict)

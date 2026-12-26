@@ -1,16 +1,19 @@
+from contextlib import suppress
 import os
 from pathlib import Path
 import runpy
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import unittest.mock as mock
+import uuid
 
 
 class ShutdownTest(unittest.TestCase):
     def test_startup_rejects_occupied_fixture_before_cleanup(self):
-        import uuid
         owner = str(uuid.uuid4())
         with tempfile.TemporaryDirectory(prefix=f"openshell-{owner}-", dir="/tmp") as tmp:
             work = Path(tmp)
@@ -28,8 +31,6 @@ class ShutdownTest(unittest.TestCase):
             self.assertEqual(keep.read_text(), "retained")
 
     def test_detached_database_with_delayed_pid(self):
-        from unittest import mock
-        import threading
         stop = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))["stop_database"]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -286,8 +287,6 @@ esac
                 tool = root / name
                 tool.write_text("#!/bin/sh\nset -eu\n" + body)
                 tool.chmod(0o700)
-            from unittest import mock
-            import threading
             with mock.patch.dict(os.environ, FAKE=tmp, PATH=tmp + os.pathsep + os.environ["PATH"]):
                 # Daemon commits after the fixture has already been killed.
                 work = root / "work"
@@ -322,6 +321,36 @@ esac
                 self.assertFalse((root / "ours").exists())
                 self.assertTrue(work.exists())
 
+    def test_unconfirmed_removal_keeps_failure_cause(self):
+        reconcile = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))["reconcile_docker"]
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = Path(tmp) / "docker"
+            docker.write_text("""#!/bin/sh
+case "$1 $2" in
+  "container ls") printf '%064d\\n' 1 ;;
+  "container rm") echo attempt >> "$0.attempts"; exit 2 ;;
+  *) exit 1 ;;
+esac
+""")
+            docker.chmod(0o700)
+            clock = mock.Mock()
+            clock.monotonic.return_value = 0
+
+            def expire(_delay):
+                # Let the first retry reach the deadline without a real wait.
+                clock.monotonic.return_value = 60
+
+            clock.sleep.side_effect = expire
+            with (
+                mock.patch.dict(os.environ, PATH=tmp),
+                mock.patch.dict(reconcile.__globals__, time=clock),
+                self.assertRaises(RuntimeError) as caught,
+            ):
+                reconcile("fixture", kinds=("container",))
+            self.assertIsInstance(caught.exception.__cause__, subprocess.CalledProcessError)
+            self.assertEqual(caught.exception.__cause__.returncode, 2)
+            self.assertEqual((Path(tmp) / "docker.attempts").read_text().splitlines(), ["attempt"] * 2)
+
     def test_smoke_without_cid_retries_slow_removal(self):
         smoke = Path(__file__).resolve().parents[3] / "core/go/cmd/openshell-pool/smoke-image.sh"
         with tempfile.TemporaryDirectory() as tmp:
@@ -343,7 +372,6 @@ case "$1 $2" in
 esac
 """)
             docker.chmod(0o700)
-            import threading
             publish = threading.Timer(4, (root / "container").touch)
             publish.start()
             try:
@@ -390,7 +418,6 @@ trap cleanup EXIT
             self.assertEqual((root / "removed").read_text().splitlines(), [f"{i:064d}" for i in (1, 2)])
 
     def test_recovery_runs_when_inspection_times_out(self):
-        from unittest import mock
         recover = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))["recover"]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -431,10 +458,9 @@ trap cleanup EXIT
                     self.assertEqual(job.returncode, -9)
                 finally:
                     if job.returncode is None or (child and child_running()):
-                        try:
+                        # The last child may exit between inspection and fallback cleanup.
+                        with suppress(ProcessLookupError):
                             os.killpg(job.pid, 9)
-                        except ProcessLookupError:
-                            pass
 
     def test_foreground_command(self):
         shutdown = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))["shutdown"]
@@ -491,8 +517,9 @@ mkdir -p "$work/db"
 touch "$work/db/postmaster.pid"
 trap cleanup EXIT
 trap 'exit 143' TERM
-touch "$PWD/ready"
-sleep 30
+# Signal readiness from the foreground child. Otherwise shutdown can
+# signal the shell before it spawns sleep and miss the new process.
+bash -c 'touch "$PWD/ready"; exec sleep 30'
 """
             with subprocess.Popen(["bash", "-c", script, "_", library], cwd=root,
                                   env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]),

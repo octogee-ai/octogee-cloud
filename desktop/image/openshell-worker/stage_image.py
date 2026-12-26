@@ -1,6 +1,6 @@
 """Stage only the non-serving TEST bootstrap on an isolated offline Linux mount."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from fnmatch import fnmatchcase
 import fcntl
 import os
@@ -35,6 +35,22 @@ FILES = {
 def require(condition):
     if not condition:
         raise ValueError("Unsafe or unexpected offline image content")
+
+
+@contextmanager
+def descriptor(name, flags, *, dir_fd):
+    fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+class DescriptorPins(ExitStack):
+    """Own descriptors until all operations that need their inodes finish."""
+
+    def pin(self, name, flags, *, dir_fd):
+        return self.enter_context(descriptor(name, flags, dir_fd=dir_fd))
 
 
 def require_worker_access(fd, *, read=False):
@@ -98,7 +114,7 @@ def install(root, interrupted):
     expected = image_mount(root)
     # On failure undo only entries created by this invocation, in reverse
     # order, while their verified parent descriptors are still open.
-    with ExitStack() as handles, ExitStack() as rollback:
+    with DescriptorPins() as handles, ExitStack() as rollback:
         # All image paths below are recipe constants. Pin every component
         # and never follow an image link, including at the final write.
         dirs = {}
@@ -119,6 +135,7 @@ def install(root, interrupted):
                 require_worker_access(fd, read=True)
 
         def directory(path, create=False):
+            """Borrow a directory pinned by handles until rollback finishes."""
             if path in dirs:
                 return dirs[path]
             if path:
@@ -131,7 +148,7 @@ def install(root, interrupted):
             flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
             created = False
             try:
-                fd = os.open(name, flags, dir_fd=base)
+                fd = handles.pin(name, flags, dir_fd=base)
             except FileNotFoundError:
                 if not path:
                     raise
@@ -140,8 +157,7 @@ def install(root, interrupted):
                 check()
                 os.mkdir(name, 0o700, dir_fd=reserved)
                 try:
-                    fd = os.open(name, flags, dir_fd=reserved)
-                    handles.callback(os.close, fd)
+                    fd = handles.pin(name, flags, dir_fd=reserved)
                     pinned = os.fstat(fd)
                     ops["move"](reserved, name, base, name)
                 except BaseException:
@@ -150,8 +166,6 @@ def install(root, interrupted):
                 track(base, name, pinned, os.rmdir)
                 require(os.path.samestat(pinned, os.stat(name, dir_fd=base, follow_symlinks=False)))
                 created = True
-            else:
-                handles.callback(os.close, fd)
             verify_directory(path, fd, created)
             dirs[path] = fd
             return fd
@@ -165,8 +179,8 @@ def install(root, interrupted):
             require(base is not None)
             info = os.stat(name, dir_fd=base, follow_symlinks=False)
             require(stat.S_ISREG(info.st_mode))
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=base)
-            with os.fdopen(fd, "rb") as f:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with descriptor(name, flags, dir_fd=base) as fd:
                 require(mount_id(fd) == expected and stat.S_ISREG(os.fstat(fd).st_mode))
                 if module:
                     require_worker_access(fd, read=True)
@@ -177,12 +191,15 @@ def install(root, interrupted):
                 else:
                     limit = 1 << 20
                     require(os.fstat(fd).st_size <= limit)
-                    content = f.read(limit + 1)
+                    with os.fdopen(fd, "rb", closefd=False) as f:
+                        content = f.read(limit + 1)
                     require(len(content) <= limit)
                     return content
 
         # Hold the verified root through the last rollback callback.
-        fcntl.flock(directory(""), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        root_fd = directory("")
+        fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
         def check_runtime():
             require(re.match(rb"^13([.]|\n|$)", check_file("etc", "debian_version")))
             for name in ("passwd", "group"):
@@ -279,7 +296,7 @@ def install(root, interrupted):
         # Reserve rollback space and the open directory before publication.
         # The image is one filesystem, so every entry can be moved here.
         check()
-        reserved, finish = handles.enter_context(ops["workspace"](dirs[""]))
+        reserved, finish = handles.enter_context(ops["workspace"](root_fd))
         require(mount_id(reserved) == expected)
         for path in (WORKER, "srv/openshell", WANTS):
             check()
@@ -288,9 +305,8 @@ def install(root, interrupted):
         for (path, name), data in inputs.items():
             check()
             flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-            fd = os.open(name, flags, 0o600, dir_fd=dirs[path])
             # The original descriptor pins the inode even under EMFILE.
-            handles.callback(os.close, fd)
+            fd = handles.pin(name, flags, dir_fd=dirs[path])
             outputs[fd] = data
             track(dirs[path], name, os.fstat(fd), os.unlink)
             pending = memoryview(data)
@@ -305,13 +321,13 @@ def install(root, interrupted):
         # Pin the links independently of their private names so all
         # scratch cleanup finishes while rollback is still armed.
         check()
-        with ExitStack() as cleanup:
-            base = dirs[""]
+        with DescriptorPins() as cleanup:
+            base = root_fd
             scratch = ".openshell-" + secrets.token_hex(16)
             os.mkdir(scratch, 0o700, dir_fd=reserved)
             try:
-                private = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=reserved)
-                cleanup.callback(os.close, private)
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                private = cleanup.pin(scratch, flags, dir_fd=reserved)
                 scratch_info = os.fstat(private)
                 ops["move"](reserved, scratch, base, scratch)
             except BaseException:
@@ -336,8 +352,7 @@ def install(root, interrupted):
                 os.symlink(target, name, dir_fd=private)
                 cleanup.callback(unlink_private, name)
                 flags = os.O_SYMLINK if sys.platform == "darwin" else os.O_PATH | os.O_NOFOLLOW
-                pin = os.open(name, flags, dir_fd=private)
-                handles.callback(os.close, pin)
+                pin = handles.pin(name, flags, dir_fd=private)
                 info = os.fstat(pin)
                 require(stat.S_ISLNK(info.st_mode) and os.readlink(name, dir_fd=private) == target)
                 check()
