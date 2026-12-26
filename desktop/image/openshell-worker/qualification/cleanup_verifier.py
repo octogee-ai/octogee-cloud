@@ -121,8 +121,9 @@ def verify(disk, marker, placement, post, *, epoch, generation, removed_at):
             now = dt.datetime.now(dt.timezone.utc)
             worker.require(dt.datetime.fromisoformat(status["removedAt"]) <= now)
             if retry:
-                # The immutable receipt describes an earlier observation.
-                # Success also requires both fresh store checks above.
+                # Unlike a new submission, this path has no controller
+                # write to reject a removal that raced the final audit.
+                worker.require(post("/v1/inspect", request) == status)
                 return identifier
             proof = binding | dict(id=identifier, verifiedAt=now.isoformat(), adminScope=True,
                                    complete=True, absent=True, quiesced=True)

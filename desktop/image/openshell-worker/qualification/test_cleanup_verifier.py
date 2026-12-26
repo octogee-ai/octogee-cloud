@@ -113,6 +113,26 @@ class Maintenance(unittest.TestCase):
                         generation=0, removed_at=self.status["removedAt"])
         self.assertEqual(placement["receipt"]["removalGeneration"], 0)
 
+    def test_refence_during_final_audit(self):
+        self.check()
+        audit = verifier.audit_store
+        checks = 0
+
+        def advance(database, marker):
+            nonlocal checks
+            result = audit(database, marker)
+            checks += 1
+            if checks == 2:
+                placement = self.status["placement"]
+                del placement["receipt"]
+                placement.update(phase="fenced", removalGeneration=4)
+            return result
+
+        with patch.object(verifier, "audit_store", advance), self.assertRaises(ValueError):
+            self.check()
+        self.assertEqual(checks, 2)
+        self.assertEqual(self.calls.count("/v1/verify"), 1)
+
     def test_retry_rechecks_persisted_inventory(self):
         self.check()
         with closing(sqlite3.connect(self.database, isolation_level=None)) as db:
