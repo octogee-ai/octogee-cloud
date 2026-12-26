@@ -46,6 +46,11 @@ func sharedMountPatch(t *testing.T, snap *BrokerUserSnapshot, current map[string
 
 func runSharedMountPatch(t *testing.T, ctx context.Context, snap *BrokerUserSnapshot, current map[string]any, rpc GatewayRPCClient) error {
 	t.Helper()
+	return sharedMountLifecycle(t, snap, current, rpc).applyUserMountConfigPatch(ctx, snap)
+}
+
+func sharedMountLifecycle(t *testing.T, snap *BrokerUserSnapshot, current map[string]any, rpc GatewayRPCClient) *LifecycleService {
+	t.Helper()
 	state, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -77,7 +82,7 @@ func runSharedMountPatch(t *testing.T, ctx context.Context, snap *BrokerUserSnap
 	}
 	owner := "oooooooooooooooooooooooooo"
 	snap.Slug, snap.CustomerMMUserID, snap.CoachToken = "alice", &owner, "tok-coach"
-	return l.applyUserMountConfigPatch(ctx, snap)
+	return l
 }
 
 func userModelResidueConfig() map[string]any {
@@ -220,5 +225,39 @@ func TestSharedRemountSecretsReload(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+type retryProjectRPC struct {
+	*sharedMountPatchRPC
+	reloads int
+}
+
+func (r *retryProjectRPC) SecretsReload(context.Context) (SecretsReloadResult, error) {
+	r.reloads++
+	return SecretsReloadResult{OK: r.reloads > 1}, nil
+}
+
+func TestSharedProjectRetryReloadsPersistedProfilesBeforeReadiness(t *testing.T) {
+	token, pending, id := "project-token", "provisioning", "activation"
+	snap := &BrokerUserSnapshot{ProjectAgents: []BrokerProjectAgent{{Enabled: true, ProjectID: "old", Token: &token, Status: &pending, ActivationID: &id}}}
+	cfg := userModelResidueConfig()
+	rpc := &retryProjectRPC{sharedMountPatchRPC: &sharedMountPatchRPC{current: cfg}}
+	l := sharedMountLifecycle(t, snap, cfg, rpc)
+	profiles := map[string]map[string]any{}
+	l.mountProfiles.ReadAuthStore = func(_ context.Context, dir string) (map[string]any, error) {
+		return profiles[filepath.Base(filepath.Dir(dir))], nil
+	}
+	l.mountProfiles.SecretsApply = func(_ context.Context, plan prebootconfig.OpenClawSecretsPlan) error {
+		for _, target := range plan.Targets {
+			profiles[target.AgentID] = map[string]any{"profiles": map[string]any{"anthropic:default": map[string]any{"type": "api_key", "provider": "anthropic", "keyRef": map[string]any{"id": target.Ref.ID}}}}
+		}
+		return nil
+	}
+	if err := l.applyUserMountConfigPatch(t.Context(), snap); err == nil || rpc.reloads != 1 {
+		t.Fatalf("expected failed first reload, got %v (%d reloads)", err, rpc.reloads)
+	}
+	if err := l.applyUserMountConfigPatch(t.Context(), snap); err != nil || rpc.reloads != 2 {
+		t.Fatalf("retry must refresh the running gateway, got %v (%d reloads)", err, rpc.reloads)
 	}
 }
