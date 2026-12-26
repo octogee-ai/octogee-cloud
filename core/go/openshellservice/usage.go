@@ -12,7 +12,7 @@ import (
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
 
-// ErrReportLimit requires a compacted history. Retrying cannot reduce journal size.
+// ErrReportLimit bounds worker history plus relevant controller evidence.
 var ErrReportLimit = errors.New("OpenShell report exceeds the replay limit")
 
 // Separate rows keep collection off the admission lock. A transition
@@ -430,9 +430,9 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
 }
 
 // Report reads one consistent snapshot of the owner-scoped journal. Late
-// stops and clock disputes can change prior projections. Until compacted
-// watermarks exist, fail closed above the TEST replay budget instead of
-// silently truncating a report or dropping a boundary-spanning attempt.
+// stops and clock disputes can change prior projections. Worker sequences
+// require full replay. Controller allocations have independent bounds that
+// can exclude a placement after checking its evidence in this snapshot.
 func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, error) {
 	var empty usage.Report
 	if _, err := usage.Project(nil, q); err != nil || q.Environment != "test" || q.ToMS-q.FromMS > int64(31*24*time.Hour/time.Millisecond) {

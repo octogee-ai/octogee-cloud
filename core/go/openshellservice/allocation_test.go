@@ -349,34 +349,57 @@ func TestAllocationUncertainRemoval(t *testing.T) {
 func TestAllocationSharesReportLimit(t *testing.T) {
 	s, q, events := journal(t)
 	ctx := t.Context()
-	// 24,999 pairs plus one session consume the complete 50,000 fact budget.
-	s.mustExec(t, ctx, `WITH create_rows AS (
+	seed := func(first, last int, from, to int64) {
+		t.Helper()
+		s.mustExec(t, ctx, `WITH create_rows AS (
  INSERT INTO openshell_test.placements(id,body,removed_at)
  SELECT 'managed-'||i,jsonb_build_object('placementId','managed-'||i,'tenantId','owner','builderId','builder',
  'workerId','node','epoch',i,'reservedAt',$1::timestamptz,'confirmedAt',$1::timestamptz,'fencedAt',$2::timestamptz,'expiresAt',$2::timestamptz), $2
- FROM generate_series(1,24999) i RETURNING id,body)
+ FROM generate_series($3::int,$4::int) i RETURNING id,body)
  INSERT INTO openshell_test.allocations(placement,tenant,builder,worker,epoch,creating,removing,started_at,stopped_at)
- SELECT id,'owner','builder','node',(body->>'epoch')::bigint,true,true,$1,$2 FROM create_rows`, time.UnixMilli(q.FromMS), time.UnixMilli(q.FromMS+10))
+ SELECT id,'owner','builder','node',(body->>'epoch')::bigint,true,true,$1,$2 FROM create_rows`, time.UnixMilli(from), time.UnixMilli(to), first, last)
+	}
+	// 24,999 pairs plus one session consume the complete 50,000 fact budget.
+	// Closed pairs ending at FromMS and a reservation at ToMS cost nothing.
+	seed(1, 24999, q.FromMS, q.FromMS+10)
+	seed(25000, 50001, q.FromMS-10, q.FromMS)
+	seed(50002, 50002, q.ToMS, q.ToMS+20)
 	requireOK(t, s.Collect(ctx, "node", events))
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.AllocatedMS != 249990 || r.BuilderMS != 1250 {
-		t.Fatal("combined owner projection", r, err)
+		t.Error("combined owner projection", r, err)
 	}
+	// A disputed clock makes even a seemingly later reservation unsafe
+	// to exclude. It must consume budget as pending evidence.
+	s.mustExec(t, ctx, "UPDATE openshell_test.allocations SET disputed=true WHERE placement='managed-50002'")
+	if _, err := s.Report(ctx, q); !errors.Is(err, ErrReportLimit) {
+		t.Fatal("unreliable allocation escaped the shared budget", err)
+	}
+	s.mustExec(t, ctx, "UPDATE openshell_test.allocations SET disputed=false WHERE placement='managed-50002'")
 	extra := events[0]
 	extra.AttemptID, extra.BootID = "other", "other"
 	requireOK(t, s.Collect(ctx, "node", []usage.Event{extra}))
 	if _, err := s.Report(ctx, q); !errors.Is(err, ErrReportLimit) {
 		t.Fatal("combined report exceeded budget", err)
 	}
-	// This is a bound on owner history, including facts outside the window.
-	// No watermarks yet prove that old evidence has been finalized.
 	end := events[1]
 	end.AttemptID, end.BootID = extra.AttemptID, extra.BootID
 	requireOK(t, s.Collect(ctx, "node", []usage.Event{end}))
-	q.FromMS = q.ToMS
-	q.ToMS += 1000
-	if _, err := s.Report(ctx, q); !errors.Is(err, ErrReportLimit) {
-		t.Fatal("empty window bypassed the owner history limit", err)
+	// More than 50,000 older placements precede one overlapping pair.
+	q.FromMS, q.ToMS = q.ToMS+5, q.ToMS+15
+	check := func(ms int64, pending int) {
+		t.Helper()
+		r, err := s.Report(ctx, q)
+		if err != nil || r.AllocatedMS != ms || r.Pending != pending || r.BuilderMS != 0 {
+			t.Errorf("want %d ms and %d pending, got %+v %v", ms, pending, r, err)
+		}
 	}
+	check(10, 0)
+	q.FromMS, q.ToMS = q.ToMS+5, q.ToMS+1000
+	check(0, 0)
+	// Old removal times cannot hide a later dispute or malformed evidence.
+	s.mustExec(t, ctx, "UPDATE openshell_test.allocations SET disputed=true WHERE placement='managed-1'")
+	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=body-'reservedAt' WHERE id='managed-2'")
+	check(0, 2)
 }
 
 // Use the pre-meter controller's durable guard protocol and a real fixture
