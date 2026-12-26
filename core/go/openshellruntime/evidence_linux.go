@@ -42,7 +42,7 @@ type record struct {
 
 // Serialize clock sampling and local staging independently of controller
 // lookups. A slot has at most three unconfirmed events after workload start.
-func (w *worker) observe(ctx context.Context, p pool.Placement, c producer.Confirmation, kind string) (<-chan error, error) {
+func (w *worker) observe(ctx context.Context, p pool.Placement, c producer.Confirmation, kind string, validate func() error) (<-chan error, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	opening := kind == usage.SessionStart || kind == usage.WorkloadStart
@@ -81,32 +81,21 @@ func (w *worker) observe(ctx context.Context, p pool.Placement, c producer.Confi
 	}
 	// A failed lookup fences dispatch. Still retain genuine subsequent
 	// stops, even though confirmation must wait for reconciliation.
-	if err = w.owner.Stage(stamped); err != nil {
+	if kind == usage.SessionStart {
+		var rejected error
+		rejected, err = w.owner.StageDispatch(stamped, validate)
+		if rejected != nil {
+			return nil, rejected
+		}
+	} else {
+		err = w.owner.Stage(stamped)
+	}
+	if err != nil {
 		w.fault = err
 		w.cancel(err)
 		return nil, err
 	}
 	w.sequence = stamped.Sequence
-	if kind == usage.SessionStart {
-		// A slow disk may have consumed the remaining lease. A staged
-		// dispatch that cannot enter the callback is ambiguous evidence.
-		// Fence this boot and never send that start to the collector.
-		deadline, limited := ctx.Deadline()
-		now := time.Now()
-		switch {
-		case ctx.Err() != nil:
-			err = context.Cause(ctx)
-		case w.ctx.Err() != nil:
-			err = context.Cause(w.ctx)
-		case limited && !now.Before(deadline), now.UnixMilli() >= p.ExpiresAt.UnixMilli():
-			err = pool.ErrStale
-		}
-		if err != nil {
-			w.fault = err
-			w.cancel(err)
-			return nil, err
-		}
-	}
 	ack := make(chan error, 1)
 	w.records <- record{p, stamped, ack}
 	return ack, nil

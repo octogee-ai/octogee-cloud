@@ -219,9 +219,108 @@ func TestUnconfirmedFirstEventBlocksAdmissionAfterRestart(t *testing.T) {
 	}); !errors.Is(err, pool.ErrStale) {
 		t.Fatal("missing confirmation failure", err)
 	}
+	o, err := producer.OpenOwner(t.Context(), c.Lifecycle, c.EvidenceDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := o.Staged()
+	o.Close()
+	if err != nil || len(pending) != 2 || pending[0].Kind != usage.WorkloadStart || pending[1].Kind != usage.WorkloadStop ||
+		pending[0].AttemptID != pending[1].AttemptID || pending[0].UnixMS <= 0 || pending[1].UnixMS < pending[0].UnixMS {
+		t.Fatal("unconfirmed workload lost its end", pending, err)
+	}
 	h.lookup = nil
 	if err := live.Run(t.Context(), c, h, func(context.Context, *live.Runtime) error { return nil }); !errors.Is(err, pool.ErrConflict) {
 		t.Fatal("ignored unconfirmed evidence", err)
+	}
+}
+
+// Simulate an authority change while a session waits to dispatch. Once
+// the local start has synced the final check must still see withdrawal.
+type dispatchHistory struct {
+	inventory
+	gate func(context.Context, string) error
+}
+
+func (h dispatchHistory) Admit(ctx context.Context, id string, epoch uint64) (pool.Placement, error) {
+	if err := h.gate(ctx, id); err != nil {
+		return pool.Placement{}, err
+	}
+	return h.inventory.Admit(ctx, id, epoch)
+}
+
+func TestDispatchRechecksAfterStaging(t *testing.T) {
+	for _, why := range []error{pool.ErrStale, context.Canceled} {
+		t.Run(why.Error(), func(t *testing.T) {
+			cfg, source, first := setupRuntime(t)
+			second := first
+			second.PlacementID, second.WorkspaceID = "other", "workspace-2"
+			p := source.lease
+			p.PlacementID, p.WorkspaceID = second.PlacementID, second.WorkspaceID
+			job, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			leases := inventory{first.PlacementID: source.lease, second.PlacementID: p}
+			history := dispatchHistory{leases, func(ctx context.Context, id string) error {
+				if id != second.PlacementID {
+					return nil
+				}
+				// Inspect the persisted checkpoint, without production hooks.
+				b, err := os.ReadFile(filepath.Join(cfg.EvidenceDir, "head"))
+				if err != nil {
+					return err
+				}
+				if strings.Contains(string(b), "second-session") {
+					if why == context.Canceled {
+						cancel()
+						<-ctx.Done()
+						return nil
+					}
+					return why
+				}
+				return nil
+			}}
+			second.SessionID = "second-session"
+			err := live.Run(t.Context(), cfg, history, func(ctx context.Context, r *live.Runtime) error {
+				return r.Do(ctx, first, func(other context.Context) error {
+					err := r.Do(job, second, func(context.Context) error { return errors.New("entered withdrawn job") })
+					if !errors.Is(err, why) {
+						return err
+					}
+					return other.Err()
+				})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range retained(t, cfg, 6) {
+				if e.SessionID == second.SessionID {
+					t.Fatal("reported a session that never started", e)
+				}
+			}
+			if err := live.Run(t.Context(), cfg, leases, func(context.Context, *live.Runtime) error { return nil }); err != nil {
+				t.Fatal("restart blocked", err)
+			}
+		})
+	}
+}
+
+func TestAdmissionDeadlines(t *testing.T) {
+	cfg, h, q := setupRuntime(t)
+	h.lease.ExpiresAt = time.Now().Add(2 * time.Second)
+	var calls int
+	history := dispatchHistory{inventory{q.PlacementID: h.lease}, func(ctx context.Context, _ string) error {
+		calls++
+		d, ok := ctx.Deadline()
+		if !ok || calls == 1 && time.Until(d) > 5*time.Second || calls == 2 && d.After(h.lease.ExpiresAt) {
+			return errors.New("unbounded admission")
+		}
+		return nil
+	}}
+	err := live.Run(t.Context(), cfg, history, func(ctx context.Context, r *live.Runtime) error {
+		return r.Do(ctx, q, func(context.Context) error { return nil })
+	})
+	if err != nil || calls < 2 {
+		t.Fatal(calls, err)
 	}
 }
 

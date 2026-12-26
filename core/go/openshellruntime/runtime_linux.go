@@ -256,50 +256,65 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 	defer cancel(nil)
 	detach := context.AfterFunc(w.ctx, func() { cancel(context.Cause(w.ctx)) })
 	defer detach()
-	initial, err := w.admit(job, q)
+	first, done := context.WithTimeout(job, 3*time.Second)
+	initial, err := w.admit(first, q)
+	done()
 	if err != nil {
 		return err
 	}
 	probe, finish := context.WithDeadline(job, initial.ExpiresAt)
 	err = w.history.CheckWorkspace(probe, initial)
+	if err != nil {
+		finish()
+		return err
+	}
+	p, err := w.admit(probe, q)
 	finish()
 	if err != nil {
 		return err
 	}
-	p, err := w.admit(job, q)
-	if err != nil {
-		return err
-	}
-	if !sameBinding(initial, p) {
+	if !sameBinding(initial, p) || p.ExpiresAt.Before(initial.ExpiresAt) {
 		return pool.ErrStale
 	}
 	// A renewal cannot extend this job. Expiry asks work to stop and never
 	// generates a receipt on its own.
-	deadline := p.ExpiresAt
+	deadline := initial.ExpiresAt
 	if cap := time.Now().Add(pool.LeaseDuration); deadline.After(cap) {
 		deadline = cap
 	}
 	leased, expire := context.WithDeadlineCause(job, deadline, pool.ErrStale)
 	defer expire()
 	base := producer.Confirmation{WorkerID: p.WorkerID, BootID: w.cfg.Lifecycle.BootID, PlacementID: p.PlacementID, Epoch: p.Epoch, Realm: p.Realm, WorkspaceID: p.WorkspaceID, WorkloadID: q.WorkloadID, AttemptID: rand.Text()}
-	started, err := w.observe(leased, p, base, usage.WorkloadStart)
+	started, err := w.observe(leased, p, base, usage.WorkloadStart, nil)
 	if err != nil {
 		return err
 	}
 	unused--
 	if err = <-started; err != nil {
+		// A durable start outlives the failed lookup. Preserve the actual
+		// release time too, even though neither can be delivered yet.
+		if _, stopErr := w.observe(leased, p, base, usage.WorkloadStop, nil); stopErr != nil {
+			return errors.Join(err, stopErr)
+		}
 		return err
 	}
-	// The durable workload acknowledgment may have taken time. Recheck the
-	// lease and binding immediately before dispatching the session.
-	err = invoke(func() error {
-		fresh, err := w.admit(leased, q)
+	// Revalidate after all waits for the ordered writer and local sync.
+	validate := func() error {
+		probe, end := context.WithTimeout(leased, 3*time.Second)
+		defer end()
+		fresh, err := w.admit(probe, q)
 		if err != nil {
 			return err
 		}
-		if !sameBinding(fresh, p) || fresh.ExpiresAt.Before(deadline) {
+		if w.ctx.Err() != nil {
+			return context.Cause(w.ctx)
+		}
+		if !sameBinding(fresh, p) || fresh.ExpiresAt.Before(deadline) || !time.Now().Before(deadline) {
 			return pool.ErrStale
 		}
+		return nil
+	}
+	err = invoke(func() error {
 		probe, stop := context.WithCancel(leased)
 		checked := make(chan struct{})
 		go func() { defer close(checked); w.watchLease(probe, cancel, q, p, deadline) }()
@@ -307,11 +322,11 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		session := base
 		session.AttemptID = rand.Text()
 		session.SessionID = q.SessionID
-		if _, err = w.observe(leased, p, session, usage.SessionStart); err != nil {
+		if _, err := w.observe(leased, p, session, usage.SessionStart, validate); err != nil {
 			return err
 		}
 		unused--
-		defer w.observe(leased, p, session, usage.SessionStop)
+		defer w.observe(leased, p, session, usage.SessionStop, nil)
 		if err := work(leased); err != nil {
 			return err
 		}
@@ -319,7 +334,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		// already completed task into an unsuccessful attempt.
 		return context.Cause(leased)
 	})
-	stopped, e := w.observe(leased, p, base, usage.WorkloadStop)
+	stopped, e := w.observe(leased, p, base, usage.WorkloadStop, nil)
 	if e != nil {
 		return e
 	}

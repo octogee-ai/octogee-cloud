@@ -7,6 +7,7 @@ image=${1:?expected a local Postgres Alpine image pinned by digest}
 [[ "$image" =~ ^postgres@sha256:[0-9a-f]{64}$ ]]
 arch=$(docker image inspect --format '{{.Architecture}}' "$image")
 work=$(mktemp -d)
+container=''
 cleanup() {
   if [[ -n ${container:-} ]]; then docker rm -f "$container" >/dev/null; fi
   rm -f "$work/live.test"

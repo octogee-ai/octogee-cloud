@@ -132,7 +132,8 @@ func (o *Owner) Close() error {
 
 // Witness timestamps a confirmed backend transition immediately, before
 // placement lookup or delivery. The backend retains the returned evidence
-// until Confirm succeeds. Retries must not sample a new time.
+// until Confirm succeeds. Retries must not sample a new time. ErrFull
+// returns no stamp until earlier confirmations advance the staging window.
 func (o *Owner) Witness(a Confirmation) (Confirmation, error) {
 	elapsed, offset, err := clockReader(linuxClock).sample()
 	if err != nil {
@@ -145,6 +146,11 @@ func (o *Owner) Witness(a Confirmation) (Confirmation, error) {
 	}
 	if o.history == nil || a.BootID != o.cfg.BootID || a.WorkerID != o.cfg.WorkerID || a.Sequence <= o.head.Count+int64(len(o.head.Pending)) || a.Sequence > maxRecords || a.UnixMS != 0 || a.MonotonicMS != 0 || !activity(a.Kind) {
 		return Confirmation{}, errInvalid
+	}
+	// Never issue a stamp beyond the bounded issuance map. Otherwise a
+	// retry after the oldest observation commits cannot prove its origin.
+	if a.Sequence > o.head.Count+maxPending {
+		return Confirmation{}, ErrFull
 	}
 	// More transitions may be acknowledged while the first placement
 	// lookup is outstanding. Pin one offset at the first observation,
@@ -166,7 +172,7 @@ func (o *Owner) Witness(a Confirmation) (Confirmation, error) {
 	a.MonotonicMS, a.UnixMS = elapsed, o.state.offset+elapsed
 	// Only remember stageable ordinals and bounded, validated identifiers.
 	// Confirm without staging continues to accept independently retained facts.
-	if a.Sequence <= o.head.Count+maxPending && validStageIDs(a) {
+	if validStageIDs(a) {
 		if o.issued == nil {
 			o.issued = make(map[int64]Confirmation)
 		}

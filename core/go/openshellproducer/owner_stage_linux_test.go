@@ -119,7 +119,7 @@ func TestLiveStageBoundsAndRecovery(t *testing.T) {
 	if o.Stage(bad) == nil {
 		t.Fatal("staged stop without a start")
 	}
-	for i := int64(1); i <= 97; i++ {
+	for i := int64(1); i <= maxPending; i++ {
 		a := start
 		a.Sequence = i
 		a.WorkloadID = fmt.Sprint(i)
@@ -128,14 +128,32 @@ func TestLiveStageBoundsAndRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = o.Stage(a)
-		if i <= 96 && err != nil || i == 97 && !errors.Is(err, ErrFull) {
+		if err := o.Stage(a); err != nil {
 			t.Fatalf("stage %d: %v", i, err)
 		}
 	}
 	pending, err := o.Staged()
 	if err != nil || len(pending) != 96 {
 		t.Fatal(len(pending), err)
+	}
+	stop.Sequence, stop.WorkloadID, stop.AttemptID = 97, "1", "1"
+	if issued, err := o.Witness(stop); !errors.Is(err, ErrFull) || issued != (Confirmation{}) {
+		t.Fatal("issued a stamp outside the staging window", issued, err)
+	}
+	if err := o.Confirm(t.Context(), pending[0]); err != nil {
+		t.Fatal(err)
+	}
+	last, err := o.Witness(stop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Stage(last); err != nil {
+		t.Fatal(err)
+	}
+	want := append(pending[1:], last)
+	pending, err = o.Staged()
+	if err != nil || !slices.Equal(pending, want) {
+		t.Fatal("draining one slot did not preserve the exact staged suffix and retried stop", err)
 	}
 	pending[3].UnixMS++
 	h := o.head
