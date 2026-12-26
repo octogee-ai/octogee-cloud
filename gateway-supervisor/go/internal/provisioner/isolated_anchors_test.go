@@ -157,7 +157,7 @@ func TestReportServingAnchorsCachesStatFingerprintBeforeAnchorReads(t *testing.T
 				},
 			})
 		case "/internal/fleet/agent-anchors/read":
-			return jsonResp(fleetbroker.AgentAnchorsResponse{Anchors: []fleetbroker.AgentAnchor{}})
+			return jsonResp(fleetbroker.AgentAnchorsResponse{Anchors: []fleetbroker.AgentAnchor{}, ProjectStoreGenerations: map[string]string{"octogee-alice-proj-app1-coach": "replacement"}})
 		case "/internal/fleet/agent-anchors/report":
 			reportCalls.Add(1)
 			report = fleetbroker.ReportAgentAnchorsInput{}
@@ -255,10 +255,13 @@ func TestReportServingAnchorsCachesStatFingerprintBeforeAnchorReads(t *testing.T
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.reserveProjectBirth(t.Context(), path, snap.ProjectAgents[0].StoreGeneration); err != nil {
-		t.Fatal(err)
+	const first = "44444444-4444-4444-8444-444444444444"
+	l.birthInit = func(_ context.Context, dir, id string) error {
+		staged := filepath.Join(dir, filepath.Base(path))
+		ops.anchors[staged] = runtimerestore.PostgresAnchor{StoreID: first, Schema: "app1"}
+		return os.WriteFile(staged, []byte("app"), 0600)
 	}
-	if err := os.WriteFile(path, []byte("app"), 0600); err != nil {
+	if err := l.stageProjectBirth(t.Context(), path, project, "first", t.Context().Err); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(l.OpenClawConfig, []byte(`{"agents":{"entries":{"`+coachID+`":{},"`+project+`":{}}}}`), 0600); err != nil {
@@ -279,7 +282,6 @@ func TestReportServingAnchorsCachesStatFingerprintBeforeAnchorReads(t *testing.T
 			t.Fatalf("Builder report %v want %q", report.ProjectStoreBirths, want)
 		}
 	}
-	const first = "44444444-4444-4444-8444-444444444444"
 	ops.anchors[path] = runtimerestore.PostgresAnchor{StoreID: first, Schema: "app1"}
 	before := reportCalls.Load()
 	l.readBirthAttr = func(int, string, []byte) (int, error) { return 0, syscall.EIO }
@@ -293,15 +295,9 @@ func TestReportServingAnchorsCachesStatFingerprintBeforeAnchorReads(t *testing.T
 	checkBirth(first, "first")
 	retry := "activation-retry"
 	snap.ProjectAgents[0].ActivationID = &retry
-	if err := l.reserveProjectBirth(t.Context(), path, snap.ProjectAgents[0].StoreGeneration); err != nil {
-		t.Fatal(err)
-	}
 	checkBirth(first, "first")
 	checkBirth("55555555-5555-4555-8555-555555555555", "")
 	snap.ProjectAgents[0].StoreGeneration = "replacement"
-	if err := l.reserveProjectBirth(t.Context(), path, snap.ProjectAgents[0].StoreGeneration); err != nil {
-		t.Fatal(err)
-	}
 	checkBirth(first, "")
 	projected, err := l.projectMountSnapshot(t.Context(), snap, true)
 	if err != nil || projected.ProjectAgents[0].Active() || !snap.ProjectAgents[0].Active() {

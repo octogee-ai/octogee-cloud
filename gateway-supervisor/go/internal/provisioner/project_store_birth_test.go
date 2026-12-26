@@ -1,6 +1,8 @@
 package provisioner
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -67,46 +69,92 @@ func TestPostgresProjectBirthRejectsRetainedStoreAndSurvivesRestart(t *testing.T
 		t.Helper()
 		must(restart().mountAnchorOps.WriteAnchorTempFile(ctx, path, runtimerestore.PostgresAnchor{Schema: a.Schema, StoreID: a.StoreID}))
 	}
-	// The retired creator opened a different file before the replacement
-	// reserved its inode, then finishes PostgreSQL initialization afterwards.
-	oldPath := filepath.Join(root, "retired")
-	must(os.WriteFile(oldPath, nil, 0600))
-	staleRoot := filepath.Join(root, "late")
-	must(restart().reserveProjectBirth(ctx, runtimerestore.AgentStorePath(staleRoot, agent), snap.ProjectAgents[0].StoreGeneration))
 	old := store(1)
 	defer db.Exec(ctx, "DROP SCHEMA "+old.Schema+" CASCADE")
-	write(oldPath, old)
-	stalePath := runtimerestore.AgentStorePath(staleRoot, agent)
-	must(os.Rename(oldPath, stalePath))
-	must(restart().reserveProjectBirth(ctx, runtimerestore.AgentStorePath(staleRoot, agent), snap.ProjectAgents[0].StoreGeneration))
-	check(staleRoot, old, "")
-	retained, err := restart().mountAnchorOps.ReadPostgresAgentAnchor(ctx, stalePath)
-	must(err)
-	if retained == nil || retained.StoreID != old.StoreID {
-		t.Fatal("replaced retained anchor")
-	}
-
-	// Retry after PG initialization but before SQLite commits its identity.
-	must(restart().reserveProjectBirth(ctx, runtimerestore.AgentStorePath(root, agent), snap.ProjectAgents[0].StoreGeneration))
-	path := runtimerestore.AgentStorePath(root, agent)
-	pending, err := os.Lstat(path)
-	must(err)
 	fresh := store(2)
 	defer db.Exec(ctx, "DROP SCHEMA "+fresh.Schema+" CASCADE")
-	must(restart().reserveProjectBirth(ctx, runtimerestore.AgentStorePath(root, agent), snap.ProjectAgents[0].StoreGeneration))
-	write(path, fresh)
-	current, err := os.Lstat(path)
-	must(err)
-	if !os.SameFile(pending, current) {
-		t.Fatal("replaced pending store")
+	path := runtimerestore.AgentStorePath(root, agent)
+	// A generation interrupted before initialization never owns the canonical file.
+	stopped := restart()
+	stopped.birthInit = func(_ context.Context, dir, id string) error {
+		must(os.WriteFile(filepath.Join(dir, filepath.Base(path)), nil, 0600))
+		return context.Canceled
+	}
+	if err := stopped.stageProjectBirth(ctx, path, agent, "previous", ctx.Err); !errors.Is(err, context.Canceled) || !untouchedProjectStore(path) {
+		t.Fatal("unsealed file published")
+	}
+	starts := 0
+	stage := func(root string, current func() error) error {
+		l := restart()
+		l.birthInit = func(_ context.Context, dir, id string) error {
+			starts++
+			write(filepath.Join(dir, filepath.Base(path)), fresh)
+			return nil
+		}
+		return l.stageProjectBirth(ctx, runtimerestore.AgentStorePath(root, agent), agent, "current", current)
+	}
+	// A failed generation recheck leaves a sealed result for the next process.
+	if err := stage(root, func() error { return staleSource }); !errors.Is(err, staleSource) || !untouchedProjectStore(path) {
+		t.Fatal("publication after owner drift")
+	}
+	must(stage(root, ctx.Err))
+	must(stage(root, ctx.Err))
+	if starts != 1 {
+		t.Fatal("retry initialized a duplicate store")
 	}
 	check(root, fresh, "current")
-	check(root, fresh, "current")
 	check(root, old, "")
+	// A clean native close can precede CLI timeout. A restart can verify
+	// that committed anchor without creating another PostgreSQL store.
+	timeoutRoot := filepath.Join(root, "timeout")
+	timeoutPath := runtimerestore.AgentStorePath(timeoutRoot, agent)
+	timed := restart()
+	timed.birthInit = func(_ context.Context, dir, id string) error {
+		write(filepath.Join(dir, filepath.Base(path)), fresh)
+		return context.DeadlineExceeded
+	}
+	if err := timed.stageProjectBirth(ctx, timeoutPath, agent, "current", ctx.Err); !errors.Is(err, context.DeadlineExceeded) || !untouchedProjectStore(timeoutPath) {
+		t.Fatal("failed CLI published")
+	}
+	must(stage(timeoutRoot, ctx.Err))
+	if starts != 1 {
+		t.Fatal("reallocated the committed anchor after a timeout")
+	}
+	check(timeoutRoot, fresh, "current")
+
+	// The previous creator may replace by rename or write into the same inode.
+	oldPath := filepath.Join(root, "retired")
+	write(oldPath, old)
+	oldBytes, err := os.ReadFile(oldPath)
+	must(err)
+	for _, inplace := range []bool{false, true} {
+		other := filepath.Join(root, fmt.Sprint("late-", inplace))
+		must(stage(other, ctx.Err))
+		otherPath := runtimerestore.AgentStorePath(other, agent)
+		if inplace {
+			must(os.WriteFile(otherPath, oldBytes, 0600))
+		} else {
+			must(os.Rename(oldPath, otherPath))
+		}
+		must(stage(other, ctx.Err))
+		check(other, old, "")
+		retained, err := restart().mountAnchorOps.ReadPostgresAgentAnchor(ctx, otherPath)
+		must(err)
+		if retained == nil || retained.StoreID != old.StoreID {
+			t.Fatal("replaced retained anchor")
+		}
+	}
+	// The no-replace operation never clobbers a competing file.
+	racing := filepath.Join(root, "racing")
+	competing := runtimerestore.AgentStorePath(racing, agent)
+	if err := stage(racing, func() error { write(competing, old); return nil }); err == nil {
+		t.Fatal("concurrent file was overwritten")
+	}
+	check(racing, old, "")
 	must(unix.Setxattr(path, birthAttr, []byte("current"), 0))
 	check(root, fresh, "")
 	must(unix.Removexattr(path, birthAttr))
-	must(restart().reserveProjectBirth(ctx, runtimerestore.AgentStorePath(root, agent), snap.ProjectAgents[0].StoreGeneration))
+	must(stage(root, ctx.Err))
 	check(root, fresh, "")
 
 	// After rehydration a verified broker registration is sufficient without
@@ -120,17 +168,17 @@ func TestPostgresProjectBirthRejectsRetainedStoreAndSurvivesRestart(t *testing.T
 			}
 			return ""
 		}
-		current, err := l.projectRoster(ctx, snap, []fleetbroker.AgentAnchor{fresh}, true)
+		current, err := l.projectRoster(ctx, snap, fleetbroker.AgentAnchorsResponse{Anchors: []fleetbroker.AgentAnchor{fresh}}, true)
 		must(err)
 		if !current.ProjectAgents[0].Active() {
 			t.Fatal("recorded restore was quarantined")
 		}
-		mismatch, err := l.projectRoster(ctx, snap, []fleetbroker.AgentAnchor{old}, true)
+		mismatch, err := l.projectRoster(ctx, snap, fleetbroker.AgentAnchorsResponse{Anchors: []fleetbroker.AgentAnchor{old}}, true)
 		must(err)
 		if mismatch.ProjectAgents[0].Active() {
 			t.Fatal("wrong store admitted on restore")
 		}
-		if _, err := l.projectRoster(ctx, snap, []fleetbroker.AgentAnchor{old}, false); err == nil {
+		if _, err := l.projectRoster(ctx, snap, fleetbroker.AgentAnchorsResponse{Anchors: []fleetbroker.AgentAnchor{old}}, false); err == nil {
 			t.Fatal("mismatched identity passed final mount check")
 		}
 	}

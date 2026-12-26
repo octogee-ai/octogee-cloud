@@ -33,6 +33,23 @@ func (r *AgentStoresRepo) RetireProject(ctx context.Context, uid, agentID string
 	return err
 }
 
+// RemovedProjectAgents distinguishes an isolated gateway's legacy on-disk
+// roster from a deleted project, including one with no prior store UUID.
+// Callers only query agent IDs missing from the current project inventory.
+func (r *AgentStoresRepo) RemovedProjectAgents(ctx context.Context, uid string, ids []string) (map[string]bool, error) {
+	rows, err := SelectRecords(ctx, r.session, "project.removal.removedAgents", `
+ SELECT agent_id FROM $schema.project_store_births
+ WHERE uid = $1 AND agent_id = ANY($2::text[])`, uid, ids)
+	if err != nil {
+		return nil, err
+	}
+	removed := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		removed[row["agent_id"].(string)] = true
+	}
+	return removed, nil
+}
+
 func (r *AgentStoresRepo) RetiredProjectStores(ctx context.Context, uid string, ids []string) (map[string]bool, error) {
 	rows, err := SelectRecords(ctx, r.session, "project.removal.retiredStores", `
  SELECT store_id FROM $schema.retired_project_stores

@@ -997,7 +997,7 @@ func (r *RuntimeTracker) UnmarkMounted(slug string) {
 type LifecycleService struct {
 	SyncProfiles   profileSyncFunc
 	mountAnchorOps runtimerestore.AnchorOps
-	projectBirthMu sync.Mutex
+	birthInit      func(context.Context, string, string) error
 	readBirthAttr  func(int, string, []byte) (int, error)
 	mountProfiles  prebootconfig.BrokerProfileSweepOptions
 	GatewayID      string

@@ -46,9 +46,18 @@ func (l *LifecycleService) registerSharedAgents(ctx context.Context, snap *Broke
 	}
 
 	broker := l.Broker.Base
-	recorded, err := broker.ReadAgentAnchors(ctx, fleetbroker.ReadAgentAnchorsInput{Slug: snap.Slug, UID: snap.UID})
+	request := fleetbroker.ReadAgentAnchorsInput{Slug: snap.Slug, UID: snap.UID}
+	if heldCurrent == nil {
+		request = projectMountRead(snap)
+	}
+	recorded, err := broker.ReadAgentAnchors(ctx, request)
 	if err != nil {
 		return err
+	}
+	if heldCurrent == nil {
+		if err := checkProjectGenerations(snap, recorded); err != nil {
+			return err
+		}
 	}
 	as := recorded.Assignment
 	if as == nil || as.UID != snap.UID || as.State != "serving" || as.Epoch < 0 || as.RestorePending || recorded.Migration != nil || recorded.Anchors == nil {
@@ -136,7 +145,7 @@ func (l *LifecycleService) registerSharedAgents(ctx context.Context, snap *Broke
 	}
 	stage = "agent-create"
 	if heldCurrent == nil {
-		if _, err := l.projectRoster(ctx, snap, recorded.Anchors, false); err != nil {
+		if _, err := l.projectRoster(ctx, snap, recorded, false); err != nil {
 			return err
 		}
 	}

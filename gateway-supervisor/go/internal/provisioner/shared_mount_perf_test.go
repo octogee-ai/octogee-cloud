@@ -14,6 +14,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
+	"golang.org/x/sys/unix"
 )
 
 type countingSharedMountOps struct {
@@ -131,12 +132,14 @@ func TestRegisterSharedAgentsAvoidsRedundantAnchorReadsAndVerifications(t *testi
 	}
 
 	var reported bool
+	generations := map[string]string{landedID: "landed", createdID: "fresh"}
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.Path {
 		case "/internal/fleet/agent-anchors/read":
 			body, _ := json.Marshal(map[string]any{
-				"anchors":    []fleetbroker.AgentAnchor{existingAnchor, landedAnchor},
-				"assignment": map[string]any{"uid": "u1", "state": "serving", "epoch": 4},
+				"anchors":                 []fleetbroker.AgentAnchor{existingAnchor, landedAnchor},
+				"projectStoreGenerations": generations,
+				"assignment":              map[string]any{"uid": "u1", "state": "serving", "epoch": 4},
 			})
 			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
 		case "/internal/fleet/agent-anchors/report":
@@ -167,6 +170,15 @@ func TestRegisterSharedAgentsAvoidsRedundantAnchorReadsAndVerifications(t *testi
 	rpc := &multiAgentMountRPC{root: root}
 	l := NewLifecycleService("gw", "shared", root, false, "", broker, rpc, NewRuntimeTracker(), lookup, func(string) {})
 	l.mountAnchorOps = ops
+	l.birthInit = func(ctx context.Context, dir, id string) error {
+		if id != createdID {
+			t.Fatal("initialized a registered store")
+		}
+		path := filepath.Join(dir, "openclaw-agent.sqlite")
+		anchor := ops.anchors[runtimerestore.AgentStorePath(root, id)]
+		ops.anchors[path] = anchor
+		return ops.WriteAnchorTempFile(ctx, path, anchor)
+	}
 	if err := os.WriteFile(l.OpenClawConfig, []byte(`{"database":{"families":{"agent":{"engine":"postgres"}}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -192,13 +204,21 @@ func TestRegisterSharedAgentsAvoidsRedundantAnchorReadsAndVerifications(t *testi
 	if !reported {
 		t.Fatal("expected ReportAgentAnchors to be called")
 	}
-	if got := ops.queries.Load(); got != 6 {
-		t.Fatalf("expected exactly 6 Postgres verification queries (2 per unique anchor x 3 agents), got %d", got)
+	if got := ops.queries.Load(); got != 8 {
+		t.Fatalf("expected 2 staged and 6 normal verification queries, got %d", got)
 	}
-	if got := ops.reads.Load(); got != 8 {
-		t.Fatalf("expected 6 ordinary local reads plus landed and newly reserved identity checks, got %d", got)
+	if got := ops.reads.Load(); got != 10 {
+		t.Fatalf("expected 6 ordinary local reads, one staged read and three mount identity checks, got %d", got)
 	}
 
+	if err := unix.Setxattr(runtimerestore.AgentStorePath(root, createdID), birthAttr, []byte(strings.Repeat("x", 33)), 0); err != nil {
+		t.Fatal(err)
+	}
+	malformed, err := l.projectMountSnapshot(t.Context(), snap, true)
+	if err != nil || !malformed.ProjectAgents[0].Active() || malformed.ProjectAgents[1].Active() {
+		t.Fatal("oversized receipt affected other projects")
+	}
+	generations[createdID] = "replacement"
 	snap.ProjectAgents[1].StoreGeneration = "replacement"
 	projected, err := l.projectMountSnapshot(t.Context(), snap, true)
 	if err != nil || !projected.ProjectAgents[0].Active() || projected.ProjectAgents[1].Active() || !snap.ProjectAgents[1].Active() {
@@ -207,5 +227,14 @@ func TestRegisterSharedAgentsAvoidsRedundantAnchorReadsAndVerifications(t *testi
 	entries = BuildProjectAgentEntries(snap.Slug, root, l.AgentsDir, projected.ProjectAgents, "model", false, lookup)
 	if len(entries) != 1 || entries[0]["id"] != landedID {
 		t.Fatal("stale project reached the Shared roster")
+	}
+
+	// An older snapshot can no longer use the recorded project with stale credentials.
+	generations[landedID] = "after-removal"
+	for _, generation := range []string{"landed", ""} {
+		snap.ProjectAgents[0].StoreGeneration = generation
+		if _, err := l.projectMountSnapshot(t.Context(), snap, true); err == nil {
+			t.Fatal("stale generation reached a registered store")
+		}
 	}
 }

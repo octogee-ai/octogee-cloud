@@ -231,6 +231,13 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 	if stored() {
 		t.Fatal("delayed report restored a deleted anchor")
 	}
+	for _, owner := range []string{"u1", "u10"} {
+		removed, err := db.AgentStores.RemovedProjectAgents(ctx, owner, []string{agent})
+		must(err)
+		if removed[agent] != (owner == "u1") {
+			t.Fatalf("wrong retirement scope for %s", owner)
+		}
+	}
 	must(db.Workspaces.ReserveProject(ctx, project))
 	// A delayed old report and a new store use the very same agent ID.
 	report(oldStore, 409)

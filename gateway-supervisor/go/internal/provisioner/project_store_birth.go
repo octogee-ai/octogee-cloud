@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"syscall"
 
@@ -19,62 +18,14 @@ import (
 
 const birthAttr = "user.octogee.project-store-birth"
 
-// The pinned agent engine initializes PostgreSQL in a transaction on its
-// open SQLite file. Reserve only an empty inode, never a database identity:
-// a pre-populated engine anchor would require an existing PostgreSQL schema.
-// A creator already in progress owns another inode and cannot inherit this tag.
-func (l *LifecycleService) reserveProjectBirth(ctx context.Context, store, generation string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
-		if _, err := os.Lstat(store + suffix); err == nil {
-			return nil
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	if err := os.MkdirAll(filepath.Dir(store), 0700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(store), ".octogee-birth-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if err := unix.Fsetxattr(int(f.Fd()), birthAttr, birthTag(st, generation, ""), unix.XATTR_CREATE); err != nil {
-		// Preserve legacy coach availability on mounts without user xattrs.
-		// No untagged inode can prove a project binding.
-		if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
-			if l.Log != nil {
-				l.Log("[native-mount] project birth attribute unavailable; new project store cannot be registered")
-			}
-			return nil
-		}
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	if err := os.Link(f.Name(), store); err != nil && !errors.Is(err, os.ErrExist) {
-		return err
-	}
-	return nil
-}
-
 func birthTag(st os.FileInfo, generation, payload string) []byte {
 	mac := hmac.New(sha256.New, []byte(generation))
 	fmt.Fprintf(mac, "%d/%s", st.Sys().(*syscall.Stat_t).Ino, payload)
 	return mac.Sum(nil)
 }
 
-// A retry must reuse the same inode and generation. After PostgreSQL
-// verification, seal it to one UUID and schema before the first report.
+// Ordinary reports only read a sealed receipt. They cannot legitimize
+// an identity copied into an unregistered store.
 func (l *LifecycleService) projectStoreBirths(ctx context.Context, root string, snap *BrokerUserSnapshot, verified, recorded []fleetbroker.AgentAnchor) (map[string]string, error) {
 	var proofs map[string]string
 	err := l.visitProjectBirths(root, snap, func(_ int, id, store, generation string) error {
@@ -95,33 +46,10 @@ func (l *LifecycleService) projectStoreBirths(ctx context.Context, root string, 
 			if err != nil {
 				return err
 			}
-			if tag == nil {
-				if l.Log != nil {
-					l.Log("[native-mount] missing project birth receipt; withholding first registration")
-				}
-				return nil
-			}
 			bound := birthTag(st, generation, a.Schema+"/"+a.StoreID)
-			if hmac.Equal(tag, birthTag(st, generation, "")) {
-				// Recheck after opening the tagged inode, including a rename
-				// between the original PostgreSQL check and this report.
-				local, err := l.mountAnchorOps.ReadPostgresAgentAnchor(ctx, store)
-				if err != nil {
-					return err
-				}
-				current, err := os.Lstat(store)
-				if err != nil || !os.SameFile(st, current) || local == nil || local.StoreID != a.StoreID || local.Schema != a.Schema {
-					return errRefuseStage
-				}
-				if err := unix.Fsetxattr(int(f.Fd()), birthAttr, bound, unix.XATTR_REPLACE); err != nil {
-					return err
-				}
-				if err := f.Sync(); err != nil {
-					return err
-				}
-			} else if !hmac.Equal(tag, bound) {
+			if !hmac.Equal(tag, bound) {
 				if l.Log != nil {
-					l.Log("[native-mount] stale project birth receipt; withholding first registration")
+					l.Log("[native-mount] missing or stale project birth receipt; withholding first registration")
 				}
 				return nil
 			}
@@ -149,10 +77,7 @@ func (l *LifecycleService) visitProjectBirths(root string, snap *BrokerUserSnaps
 		if err := runtimerestore.AssertUserStorePath(root, store); err != nil {
 			return err
 		}
-		l.projectBirthMu.Lock()
-		err := visit(i, id, store, p.StoreGeneration)
-		l.projectBirthMu.Unlock()
-		if err != nil {
+		if err := visit(i, id, store, p.StoreGeneration); err != nil {
 			return err
 		}
 	}
@@ -168,7 +93,7 @@ func (l *LifecycleService) readBirthReceipt(file *os.File) ([]byte, error) {
 	n, err := read(int(file.Fd()), birthAttr, tag[:])
 	if err != nil {
 		var errno syscall.Errno
-		if errors.Is(err, unix.ENODATA) || errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) ||
+		if errors.Is(err, unix.ERANGE) || errors.Is(err, unix.ENODATA) || errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) ||
 			errors.As(err, &errno) && unix.ErrnoName(errno) == "ENOATTR" {
 			return nil, nil
 		}
@@ -180,14 +105,48 @@ func (l *LifecycleService) readBirthReceipt(file *os.File) ([]byte, error) {
 	return tag[:], nil
 }
 
+func projectMountRead(snap *BrokerUserSnapshot) fleetbroker.ReadAgentAnchorsInput {
+	req := fleetbroker.ReadAgentAnchorsInput{UID: snap.UID, Slug: snap.Slug}
+	for _, p := range snap.ProjectAgents {
+		if p.Active() {
+			req.ConfiguredAgentIDs = append(req.ConfiguredAgentIDs, "octogee-"+snap.Slug+"-proj-"+p.ProjectID+"-coach")
+		}
+	}
+	return req
+}
+
+// A matching UUID alone cannot authorize credentials from an older project.
+func checkProjectGenerations(snap *BrokerUserSnapshot, registered fleetbroker.AgentAnchorsResponse) error {
+	for _, p := range snap.ProjectAgents {
+		if !p.Active() {
+			continue
+		}
+		current, present := registered.ProjectStoreGenerations["octogee-"+snap.Slug+"-proj-"+p.ProjectID+"-coach"]
+		// A legacy broker has no generations and must not admit a challenged project.
+		if current != p.StoreGeneration || (!present && registered.ProjectStoreGenerations != nil) {
+			return errRefuseStage
+		}
+	}
+	return nil
+}
+
 // Omit untrusted stores from both account bindings and agent activation.
 // Leave their bytes intact for operator recovery. The broker snapshot stays
 // unchanged so the next reconciliation can retry the missing project.
 func (l *LifecycleService) projectMountSnapshot(ctx context.Context, snap *BrokerUserSnapshot, prepare bool) (*BrokerUserSnapshot, error) {
-	if !slices.ContainsFunc(snap.ProjectAgents, func(p BrokerProjectAgent) bool { return p.Active() && p.StoreGeneration != "" }) {
+	request := projectMountRead(snap)
+	if len(request.ConfiguredAgentIDs) == 0 {
 		return snap, nil
 	}
-	registered, err := l.Broker.Base.ReadAgentAnchors(ctx, fleetbroker.ReadAgentAnchorsInput{UID: snap.UID, Slug: snap.Slug})
+	// An offline configuration projection has no assigned tenant. Mounts
+	// validated by the broker must always recheck their active agents.
+	if !prepare && snap.UID == "" && l.Broker == nil && !slices.ContainsFunc(snap.ProjectAgents, func(p BrokerProjectAgent) bool { return p.StoreGeneration != "" }) {
+		return snap, nil
+	}
+	if l.Broker == nil || l.Broker.Base == nil {
+		return nil, errRefuseStage
+	}
+	registered, err := l.Broker.Base.ReadAgentAnchors(ctx, request)
 	if err != nil {
 		return nil, err
 	}
@@ -197,10 +156,14 @@ func (l *LifecycleService) projectMountSnapshot(ctx context.Context, snap *Broke
 	if !l.Isolated && (registered.Assignment == nil || registered.Assignment.UID != snap.UID || registered.Assignment.State != "serving" || registered.Assignment.RestorePending) {
 		return nil, errRefuseStage
 	}
-	return l.projectRoster(ctx, snap, registered.Anchors, prepare)
+	if err := checkProjectGenerations(snap, registered); err != nil {
+		return nil, err
+	}
+	return l.projectRoster(ctx, snap, registered, prepare)
 }
 
-func (l *LifecycleService) projectRoster(ctx context.Context, snap *BrokerUserSnapshot, anchors []fleetbroker.AgentAnchor, prepare bool) (*BrokerUserSnapshot, error) {
+func (l *LifecycleService) projectRoster(ctx context.Context, snap *BrokerUserSnapshot, registered fleetbroker.AgentAnchorsResponse, prepare bool) (*BrokerUserSnapshot, error) {
+	anchors := registered.Anchors
 	root := runtimerestore.OpenClawStateRoot(l.LookupEnv)
 	out := *snap
 	out.ProjectAgents = slices.Clone(snap.ProjectAgents)
@@ -209,7 +172,7 @@ func (l *LifecycleService) projectRoster(ctx context.Context, snap *BrokerUserSn
 		if index := slices.IndexFunc(anchors, func(a fleetbroker.AgentAnchor) bool { return a.AgentID == id }); index >= 0 {
 			recorded = &anchors[index]
 		} else if prepare {
-			if err := l.reserveProjectBirth(ctx, path, generation); err != nil {
+			if err := l.stageProjectBirth(ctx, path, id, generation, func() error { return l.projectGenerationCurrent(ctx, snap, id, registered) }); err != nil {
 				return err
 			}
 		}
@@ -250,9 +213,6 @@ func (l *LifecycleService) projectFileMatches(ctx context.Context, id, path, gen
 		tag, err = l.readBirthReceipt(f)
 		if err != nil || tag == nil {
 			return false, err
-		}
-		if hmac.Equal(tag, birthTag(st, generation, "")) {
-			return true, nil
 		}
 	}
 	local, err := l.mountAnchorOps.ReadPostgresAgentAnchor(ctx, path)

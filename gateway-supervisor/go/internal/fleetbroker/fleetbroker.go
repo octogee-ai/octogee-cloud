@@ -985,6 +985,7 @@ type AgentAnchorMigration struct {
 }
 
 type AgentAnchorsResponse struct {
+	ProjectStoreGenerations  map[string]string      `json:"projectStoreGenerations,omitempty"`
 	MattermostUserID         string                 `json:"mattermostUserId,omitempty"`
 	ArchivedAgentIDs         []string               `json:"archivedAgentIds,omitempty"`
 	FreshRuntimeStoreState   string                 `json:"freshRuntimeStoreState,omitempty"`

@@ -23,6 +23,7 @@ type anchorFixture struct {
 	rows    []agentRow
 	patches int
 	retired map[string]bool
+	removed map[string]bool
 }
 
 func (f *anchorFixture) Transaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
@@ -36,6 +37,9 @@ func (f *anchorFixture) anchors(context.Context, string) ([]agentRow, error) {
 }
 func (f *anchorFixture) retiredProjectStores(context.Context, string, []string) (map[string]bool, error) {
 	return f.retired, nil
+}
+func (f *anchorFixture) removedProjectAgents(context.Context, string, []string) (map[string]bool, error) {
+	return f.removed, nil
 }
 func (f *anchorFixture) allAssignments(_ context.Context, uid string) (out []platformstate.GatewayAssignment, err error) {
 	for _, rows := range f.assignments {
@@ -345,10 +349,15 @@ func TestProjectAnchorCustodyAcrossRosterRefresh(t *testing.T) {
 			report(204, coach)
 			read(coach, app)
 			f.projects["alice"] = nil
+			f.removed = map[string]bool{app["agentId"].(string): true}
 			report(204, coach)
 			read(coach)
 			// Detached projects must not block a valid coach on either gateway.
 			report(204, coach, app)
+			read(coach)
+			unreported := maps.Clone(app)
+			unreported["storeId"] = testAnchor("7", "another")["storeId"]
+			report(204, coach, unreported)
 			read(coach)
 			f.projects["alice"] = []platformstate.WorkspaceProject{{ProjectSlug: "app1", OwnerUID: "u1", Agent: recoveryObject{}}}
 			if class == "isolated" {
@@ -375,6 +384,10 @@ func TestProjectAnchorCustodyAcrossRosterRefresh(t *testing.T) {
 			f.retired = map[string]bool{app["storeId"].(string): true}
 			report(409, coach, app)
 			read(coach, replacement)
+			generation := anchorCall(t, f, bound, recoveryObject{"uid": "u1", "configuredAgentIds": []any{app["agentId"]}}, 200)
+			if !sameRecoveryValue(generation["projectStoreGenerations"], recoveryObject{app["agentId"].(string): "current"}) {
+				t.Fatal("missing current generation")
+			}
 		})
 	}
 }

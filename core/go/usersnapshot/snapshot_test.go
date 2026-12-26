@@ -213,9 +213,10 @@ func TestAgentsAcceptsPartialIdentityAndQuarantinesMalformed(t *testing.T) {
 			},
 		},
 		{
-			WorkspaceSlug: "northpole17x",
-			ProjectSlug:   "avataronly",
-			OwnerUID:      "u1",
+			WorkspaceSlug:   "northpole17x",
+			ProjectSlug:     "avataronly",
+			OwnerUID:        "u2",
+			StoreGeneration: "foreign",
 			Agent: map[string]any{
 				"status":       "ready",
 				"activationId": "act-avatar",
@@ -236,9 +237,11 @@ func TestAgentsAcceptsPartialIdentityAndQuarantinesMalformed(t *testing.T) {
 			},
 		},
 		{
-			WorkspaceSlug: "northpole17x",
-			ProjectSlug:   "blankname",
-			OwnerUID:      "u1",
+			WorkspaceSlug:   "northpole17x",
+			ProjectSlug:     "blankname",
+			Status:          strPtr("archived"),
+			StoreGeneration: "disabled",
+			OwnerUID:        "u1",
 			Agent: map[string]any{
 				"status":       "ready",
 				"activationId": "act-blank",
@@ -262,7 +265,7 @@ func TestAgentsAcceptsPartialIdentityAndQuarantinesMalformed(t *testing.T) {
 	}
 
 	dispatch := byProject["dispatch"]
-	if dispatch["storeGeneration"] != "first" || byProject["avataronly"]["storeGeneration"] != nil {
+	if dispatch["storeGeneration"] != "first" || byProject["avataronly"]["storeGeneration"] != nil || byProject["blankname"]["storeGeneration"] != nil || byProject["blankname"]["enabled"] != false {
 		t.Fatal("missing or mis-scoped generation")
 	}
 	if dispatch["status"] != "ready" || dispatch["activationId"] != "act-dispatch" {
