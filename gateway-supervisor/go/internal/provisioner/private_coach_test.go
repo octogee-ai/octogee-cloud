@@ -100,7 +100,7 @@ func (r heldFleetResponse) WriteHeader(status int) {
 func TestFleetStateWakeCoach(t *testing.T) {
 	pub, key := testEd25519Pair(t)
 	root := t.TempDir()
-	when := time.Now().UnixMilli()
+	when := int64(1_700_000_000_000)
 	_, err := identity.WriteUserClaim(root, identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "gw", OwnerUID: "u1", BuilderSlug: "alice", ClaimedAt: when, OverlayAppliedAt: &when})
 	if err != nil {
 		t.Fatal(err)
@@ -127,7 +127,12 @@ func TestFleetStateWakeCoach(t *testing.T) {
 		t.Errorf("unmounted workspace: %v", state)
 	}
 	mountFixtureWorkspace(t, l, "alice")
-	when = time.Now().UnixMilli() + 5 // after the mounted marker
+	// Keep the same transport proof between two mounts regardless of poll speed.
+	initial := time.UnixMilli(when).Add(-time.Second)
+	remount := time.UnixMilli(when).Add(time.Second)
+	if err := os.Chtimes(filepath.Join(l.CustomersDir, "alice", MountedMarkerFile), initial, initial); err != nil {
+		t.Fatal(err)
+	}
 	for _, c := range []struct {
 		body string
 		key  ed25519.PrivateKey
@@ -356,7 +361,8 @@ func TestFleetStateWakeCoach(t *testing.T) {
 		t.Fatal("missing or unstable mount identity")
 	}
 	l.RPC = wakeStatusRPC{status: func(context.Context) (any, error) {
-		if err := WriteMountedMarker(l.CustomersDir, "alice"); err != nil {
+		if err := writeMigrationMarker(l.CustomersDir, "alice", MountedMarkerFile, remount); err != nil {
+			t.Errorf("replace mounted marker: %v", err)
 			return nil, err
 		}
 		return snapshot, nil
@@ -367,7 +373,9 @@ func TestFleetStateWakeCoach(t *testing.T) {
 	}
 	l.RPC = wakeStatusRPC{status: func(context.Context) (any, error) { return snapshot, nil }}
 	check(t, 0) // Same channel, but its last challenge predates the new mount.
-	fresh := time.Now().UnixMilli() + 1
+	coach["lastTransportActivityAt"] = remount.UnixMilli()
+	check(t, 0) // A proof in the marker's millisecond is ambiguous.
+	fresh := remount.UnixMilli() + 1
 	coach["lastTransportActivityAt"] = fresh
 	check(t, fresh)
 
