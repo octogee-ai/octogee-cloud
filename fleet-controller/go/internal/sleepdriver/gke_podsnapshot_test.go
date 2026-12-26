@@ -2912,3 +2912,150 @@ func TestGKEPodSnapshotFreezeRecoversExistingReadyTriggerAfterPodGone(t *testing
 		}
 	})
 }
+
+func TestGKEPodSnapshotClearRestoreAnnotationAndGCSDeletion(t *testing.T) {
+	var mu sync.Mutex
+	var patches []map[string]any
+	var deletedCRPaths []string
+	var gcsDeletes []string
+	var gcsFail error
+
+	k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-1":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode patch: %v", err)
+			}
+			patches = append(patches, body)
+			writeJSONResp(w, http.StatusOK, map[string]any{})
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshots/ps-gw-1-5":
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"metadata": map[string]any{"name": "ps-gw-1-5"},
+				"status": map[string]any{
+					"gcsUri": "gs://snap-bucket/snapshots/gw-1/ps-gw-1-5",
+				},
+			})
+		case r.Method == http.MethodDelete:
+			deletedCRPaths = append(deletedCRPaths, r.URL.Path)
+			writeJSONResp(w, http.StatusOK, map[string]any{})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	drv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
+		Client: newFakeKubeClient(t, k8sHandler, "prod"),
+		SnapshotGCSDeleter: func(_ context.Context, bucket, prefix string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if gcsFail != nil {
+				return gcsFail
+			}
+			gcsDeletes = append(gcsDeletes, bucket+"/"+prefix)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	target := GatewaySleepTarget{GatewayID: "gw-1", Namespace: "prod", SleepEpoch: 5}
+	if err := drv.ClearRestoreAnnotation(context.Background(), target); err != nil {
+		t.Fatalf("ClearRestoreAnnotation err = %v", err)
+	}
+	mu.Lock()
+	if len(patches) != 1 {
+		t.Fatalf("patches=%d, want 1", len(patches))
+	}
+	spec := patches[0]["spec"].(map[string]any)
+	if _, hasReplicas := spec["replicas"]; hasReplicas {
+		t.Fatalf("ClearRestoreAnnotation must not overwrite replicas: %v", spec)
+	}
+	ann := spec["template"].(map[string]any)["metadata"].(map[string]any)["annotations"].(map[string]any)
+	val, exists := ann[GKEPodSnapshotAnnotation]
+	if !exists || val != nil {
+		t.Fatalf("annotation = (%v, exists=%v), want explicit nil", val, exists)
+	}
+	mu.Unlock()
+
+	ref := SnapshotRef{Driver: GKEPodSnapshotDriverName, ID: "ps-gw-1-5"}
+
+	// GCS failure must fail closed BEFORE deleting CRs so the GCS prefix stays discoverable on retry.
+	mu.Lock()
+	gcsFail = errors.New("gcs delete failed")
+	mu.Unlock()
+	if err := drv.DeleteSnapshot(context.Background(), target, ref); err == nil {
+		t.Fatal("expected DeleteSnapshot to fail closed when GCS object deletion fails")
+	}
+	mu.Lock()
+	if len(deletedCRPaths) != 0 {
+		t.Fatalf("CRs deleted despite GCS failure: %v", deletedCRPaths)
+	}
+	gcsFail = nil
+	mu.Unlock()
+
+	// Succeeding GCS deletion deletes backing objects AND PodSnapshot + PodSnapshotManualTrigger CRs.
+	if err := drv.DeleteSnapshot(context.Background(), target, ref); err != nil {
+		t.Fatalf("DeleteSnapshot err = %v", err)
+	}
+	mu.Lock()
+	if len(gcsDeletes) != 1 || gcsDeletes[0] != "snap-bucket/snapshots/gw-1/ps-gw-1-5" {
+		mu.Unlock()
+		t.Fatalf("gcsDeletes = %v, want [snap-bucket/snapshots/gw-1/ps-gw-1-5]", gcsDeletes)
+	}
+	if len(deletedCRPaths) != 2 {
+		mu.Unlock()
+		t.Fatalf("deletedCRPaths = %v, want 2 deletes", deletedCRPaths)
+	}
+	mu.Unlock()
+
+	// Even when StorageBucket is unset, NewGKEPodSnapshotDriver initializes default GCS deleter
+	// so gs:// URIs in PodSnapshot.status still delete backing GCS objects.
+	var gcsRequests []string
+	httpRT := http.Client{
+		Transport: &stubGCSAndMetadataRT{
+			onReq: func(r *http.Request) {
+				gcsRequests = append(gcsRequests, r.Method+" "+r.URL.String())
+			},
+		},
+	}
+	defaultDrv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
+		Client:     newFakeKubeClient(t, k8sHandler, "prod"),
+		HTTPClient: &httpRT,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := defaultDrv.DeleteSnapshot(context.Background(), target, ref); err != nil {
+		t.Fatalf("default GCS DeleteSnapshot err = %v", err)
+	}
+	if len(gcsRequests) < 3 {
+		t.Fatalf("expected metadata token + GCS list + GCS delete calls, got %v", gcsRequests)
+	}
+}
+
+type stubGCSAndMetadataRT struct {
+	onReq func(*http.Request)
+}
+
+func (s *stubGCSAndMetadataRT) RoundTrip(r *http.Request) (*http.Response, error) {
+	if s.onReq != nil {
+		s.onReq(r)
+	}
+	rec := httptest.NewRecorder()
+	rec.Header().Set("Content-Type", "application/json")
+	switch {
+	case r.URL.Host == "metadata.google.internal":
+		_, _ = rec.WriteString(`{"access_token":"tok","expires_in":3600}`)
+	case r.Method == http.MethodGet && r.URL.Host == "storage.googleapis.com":
+		_, _ = rec.WriteString(`{"items":[{"name":"snapshots/gw-1/ps-gw-1-5/mem.bin","generation":"1"}]}`)
+	case r.Method == http.MethodDelete && r.URL.Host == "storage.googleapis.com":
+		rec.WriteHeader(http.StatusNoContent)
+	default:
+		rec.WriteHeader(http.StatusNotFound)
+	}
+	return rec.Result(), nil
+}

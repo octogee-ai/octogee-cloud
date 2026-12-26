@@ -640,6 +640,153 @@ class RoutingTest(unittest.TestCase):
             )
             self.assertNotEqual(bad.returncode, 0)
 
+
+class TestPamStepUp(unittest.TestCase):
+    def setUp(self):
+        self.mod = importlib.machinery.SourceFileLoader(
+            'pam_stepup',
+            str(Path(__file__).parent / 'rootfs/usr/local/bin/octo-pam-stepup'),
+        ).load_module()
+
+    def test_is_passwordless_and_symlink_rejection(self):
+        with _stack() as stack:
+            fx = Fixture(stack)
+            mode_file = fx.root / 'allow-passwordless-sudo'
+            self.assertFalse(self.mod.is_passwordless_enabled(str(mode_file)))
+            mode_file.write_text('false\n', encoding='utf-8')
+            os.chmod(mode_file, 0o644)
+            self.assertFalse(self.mod.is_passwordless_enabled(str(mode_file)))
+            mode_file.write_text('true\n', encoding='utf-8')
+            self.assertTrue(self.mod.is_passwordless_enabled(str(mode_file)))
+            # Group/world-writable file MUST fail closed.
+            os.chmod(mode_file, 0o666)
+            self.assertFalse(self.mod.is_passwordless_enabled(str(mode_file)))
+            # Symlink MUST fail closed.
+            link = fx.root / 'symlink-mode'
+            link.symlink_to(mode_file)
+            self.assertFalse(self.mod.is_passwordless_enabled(str(link)))
+
+    def test_https_validation_and_root_env_immunity(self):
+        self.assertEqual(self.mod.validate_api_url('https://api.octogee.ai/'), 'https://api.octogee.ai')
+        self.assertEqual(self.mod.validate_api_url('http://api.octogee.ai/'), '')
+        self.assertEqual(self.mod.validate_api_url('https://user:pass@api.octogee.ai/'), '')
+        self.assertEqual(self.mod.validate_api_url('https://api.octogee.ai/bad path'), '')
+
+        # Even if attacker exports OCTOGEE_API_URL / OCTO_SUDO_MODE_FILE when euid==0, env vars are ignored.
+        with _stack() as stack:
+            fx = Fixture(stack)
+            evil_mode = fx.root / 'evil-mode'
+            evil_mode.write_text('true\n', encoding='utf-8')
+            with patch.dict(os.environ, {'OCTO_SUDO_MODE_FILE': str(evil_mode), 'OCTOGEE_API_URL': 'http://127.0.0.1:9'}), \
+                 patch.object(os, 'geteuid', return_value=0):
+                self.assertFalse(self.mod.is_passwordless_enabled(str(evil_mode)))
+                self.assertEqual(self.mod.validate_api_url('http://127.0.0.1:9', allow_insecure_http=True), '')
+
+    def test_stepup_token_verification_fresh_expired_owner_mismatch(self):
+        import http.server
+        import io
+        import json
+        import threading
+
+        now = 1_700_000_500
+
+        class StepUpHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                body = json.loads(self.rfile.read(length).decode('utf-8'))
+                auth = self.headers.get('Authorization', '')
+                if self.path != '/api/auth/step-up' or body.get('gatewayId') != 'gw-1':
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                if auth == 'Bearer fresh-tok':
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({'authorized': True, 'uid': 'uid-owner', 'authTime': now - 60}).encode())
+                elif auth == 'Bearer expired-tok':
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({'authorized': True, 'uid': 'uid-owner', 'authTime': now - 301}).encode())
+                elif auth == 'Bearer other-uid-tok':
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({'authorized': True, 'uid': 'uid-attacker', 'authTime': now - 10}).encode())
+                else:
+                    self.send_response(401)
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.HTTPServer(('127.0.0.1', 0), StepUpHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with _stack() as stack:
+                fx = Fixture(stack)
+                mode_file = fx.root / 'allow-passwordless-sudo'
+                mode_file.write_text('false\n', encoding='utf-8')
+                os.chmod(mode_file, 0o644)
+                ident_file = fx.root / 'builder-identity.json'
+                ident_file.write_text(json.dumps({
+                    'octogeeApiUrl': f'http://127.0.0.1:{srv.server_address[1]}',
+                    'gatewayId': 'gw-1',
+                    'ownerUid': 'uid-owner',
+                }), encoding='utf-8')
+                os.chmod(ident_file, 0o644)
+
+                # Fresh token succeeds.
+                rc = self.mod.main(
+                    argv=[],
+                    mode_file=str(mode_file),
+                    identity_file=str(ident_file),
+                    token_file=str(fx.root / 'missing-tok'),
+                    stdin_stream=io.StringIO('fresh-tok\x00'),
+                    now_fn=lambda: now,
+                    allow_insecure_http=True,
+                )
+                self.assertEqual(rc, 0)
+
+                # Expired auth_time (>300s) is rejected.
+                rc_exp = self.mod.main(
+                    argv=[],
+                    mode_file=str(mode_file),
+                    identity_file=str(ident_file),
+                    token_file=str(fx.root / 'missing-tok'),
+                    stdin_stream=io.StringIO('expired-tok\x00'),
+                    now_fn=lambda: now,
+                    allow_insecure_http=True,
+                )
+                self.assertEqual(rc_exp, 1)
+
+                # Different UID is rejected.
+                rc_uid = self.mod.main(
+                    argv=[],
+                    mode_file=str(mode_file),
+                    identity_file=str(ident_file),
+                    token_file=str(fx.root / 'missing-tok'),
+                    stdin_stream=io.StringIO('other-uid-tok\x00'),
+                    now_fn=lambda: now,
+                    allow_insecure_http=True,
+                )
+                self.assertEqual(rc_uid, 1)
+
+                # HTTPS requirement fails closed on http:// when allow_insecure_http=False.
+                rc_http = self.mod.main(
+                    argv=[],
+                    mode_file=str(mode_file),
+                    identity_file=str(ident_file),
+                    token_file=str(fx.root / 'missing-tok'),
+                    stdin_stream=io.StringIO('fresh-tok\x00'),
+                    now_fn=lambda: now,
+                    allow_insecure_http=False,
+                )
+                self.assertEqual(rc_http, 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 def _stack():
     from contextlib import ExitStack
     return ExitStack()

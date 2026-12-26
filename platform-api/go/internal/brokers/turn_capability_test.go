@@ -1,6 +1,7 @@
 package brokers
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -578,5 +580,120 @@ func TestTurnCapabilityStagedRolloutFallbackAndStrictEnforcement(t *testing.T) {
 	oaStrict.ServeHTTP(recOAStrict, httptest.NewRequest(http.MethodPost, "/authorize", strings.NewReader(string(legacyReqBody))).WithContext(gwCtx))
 	if recOAStrict.Code != http.StatusForbidden {
 		t.Fatalf("owner-automations legacy HMAC proof under strict enforcement expected 403, got %d", recOAStrict.Code)
+	}
+}
+
+func TestTurnVerifierPerGatewayRegistryAndDualAccept(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	clock := func() time.Time { return now }
+
+	pubA, privA := generateTestTurnKeyPair(t)
+	pubA2, privA2 := generateTestTurnKeyPair(t)
+	pubB, privB := generateTestTurnKeyPair(t)
+	pubLegacy, privLegacy := generateTestTurnKeyPair(t)
+
+	signWith := func(privPEM, gw string) string {
+		t.Helper()
+		s, err := turncap.NewSignerFromPEM(privPEM, turncap.WithSignerClock(clock))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok, _, err := s.Mint(turncap.Claims{
+			GatewayID:   gw,
+			WorkspaceID: "ws-1",
+			ActorUID:    "u-owner",
+			IsOwner:     true,
+			ChannelID:   "ch-1",
+			TurnID:      "turn-1",
+			TaintClass:  turncap.TaintTrustedOwner,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+
+	var rotated atomic.Bool
+	var lookups atomic.Int32
+	lookup := func(_ context.Context, gatewayID string) (string, error) {
+		lookups.Add(1)
+		switch gatewayID {
+		case "gw-a":
+			if rotated.Load() {
+				return pubA2, nil
+			}
+			return pubA, nil
+		case "gw-b":
+			return pubB, nil
+		default:
+			return "", nil
+		}
+	}
+
+	// 1. Dual-accept rollout: legacy global key + per-gateway keys.
+	dualVerifier, err := TurnVerifierFromEnvWithLookup(func(k string) string {
+		switch k {
+		case "TURN_CAPABILITY_ENFORCE":
+			return "true"
+		case "TURN_CAPABILITY_PUBLIC_KEY":
+			return pubLegacy
+		default:
+			return ""
+		}
+	}, lookup, turncap.WithVerifierClock(clock))
+	if err != nil {
+		t.Fatalf("TurnVerifierFromEnvWithLookup failed: %v", err)
+	}
+
+	tokAForA := signWith(privA, "gw-a")
+	tokAForB := signWith(privA, "gw-b") // Forged claim gw-b signed by gw-a's key
+	tokBForB := signWith(privB, "gw-b")
+	tokLegacyForUnregistered := signWith(privLegacy, "gw-legacy")
+	tokLegacyForA := signWith(privLegacy, "gw-a")
+
+	if _, err := dualVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokAForA}, "gw-a"); err != nil {
+		t.Fatalf("per-gateway key A for gw-a failed: %v", err)
+	}
+	if _, err := dualVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokBForB}, "gw-b"); err != nil {
+		t.Fatalf("per-gateway key B for gw-b failed: %v", err)
+	}
+	// Cross-gateway forgery (key A signing token claiming gw-b) MUST fail even with dual-accept.
+	if _, err := dualVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokAForB}, "gw-b"); err == nil {
+		t.Fatal("expected key A token claiming gw-b to be rejected")
+	}
+	// Legacy key works during dual-accept rollout window.
+	if _, err := dualVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokLegacyForUnregistered}, "gw-legacy"); err != nil {
+		t.Fatalf("legacy key for gw-legacy failed during dual-accept: %v", err)
+	}
+	if _, err := dualVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokLegacyForA}, "gw-a"); err != nil {
+		t.Fatalf("legacy key for gw-a failed during dual-accept: %v", err)
+	}
+
+	// 2. Per-gateway key rotation refreshes on unknown kid without restarting.
+	rotated.Store(true)
+	now = now.Add(10 * time.Second)
+	tokA2ForA := signWith(privA2, "gw-a")
+	if _, err := dualVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokA2ForA}, "gw-a"); err != nil {
+		t.Fatalf("rotated key A2 for gw-a failed: %v", err)
+	}
+
+	// 3. Strict per-gateway-only verifier (legacy global key removed): legacy token rejected, per-gateway accepted.
+	strictPerGW, err := TurnVerifierFromEnvWithLookup(func(k string) string {
+		if k == "TURN_CAPABILITY_ENFORCE" {
+			return "true"
+		}
+		return ""
+	}, lookup, turncap.WithVerifierClock(clock))
+	if err != nil {
+		t.Fatalf("strict TurnVerifierFromEnvWithLookup without global key failed: %v", err)
+	}
+	if _, err := strictPerGW.VerifyRequest(nil, map[string]any{"turnToken": tokA2ForA}, "gw-a"); err != nil {
+		t.Fatalf("strict per-gateway verify failed: %v", err)
+	}
+	if _, err := strictPerGW.VerifyRequest(nil, map[string]any{"turnToken": tokLegacyForA}, "gw-a"); err == nil {
+		t.Fatal("expected legacy token to be rejected when global legacy keys are unset")
+	}
+	if _, err := strictPerGW.VerifyRequest(nil, map[string]any{"turnToken": tokLegacyForUnregistered}, "gw-legacy"); err == nil {
+		t.Fatal("expected unregistered gateway without legacy key to be rejected")
 	}
 }

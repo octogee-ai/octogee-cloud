@@ -63,6 +63,30 @@ describe("deployment target consumers", () => {
     }
   });
 
+  it("passes --dns-endpoint on every cluster get-credentials call across cluster and monitoring scripts", () => {
+    for (const script of [
+      "scripts/setup-monitoring.sh",
+      "scripts/setup-monitoring-iap.sh",
+      "scripts/setup-monitoring-secrets.sh",
+      "scripts/verify-monitoring.sh",
+      "scripts/setup-secrets.sh",
+      "scripts/setup-mattermost.sh",
+      "scripts/setup-gitea.sh",
+      "scripts/ops/reconcile-gitea-org.sh",
+      "scripts/rotate-secret.sh",
+      "scripts/provision-namespace.sh",
+      "scripts/verify-env.sh",
+      "scripts/teardown-env.sh",
+    ]) {
+      const contents = source(script);
+      const invocations = contents.match(/gcloud container clusters get-credentials[\s\S]*?(?:\n(?![ \t]*--)|\s*>|\s*2>|\s*\|\||$)/g) ?? [];
+      expect(invocations.length, `${script} get-credentials count`).toBeGreaterThan(0);
+      for (const call of invocations) {
+        expect(call, `${script}: ${call}`).toContain("--dns-endpoint");
+      }
+    }
+  });
+
   it("enforces the Cloud SQL recovery policy declared by the selected target", () => {
     const setup = source("scripts/setup-cloud-sql.sh");
     expect(setup).toContain('DESIRED_PITR="$TARGET_CLOUD_SQL_PITR_ENABLED"');

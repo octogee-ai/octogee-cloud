@@ -77,4 +77,64 @@ describe("workspace_commit", () => {
       senderIsOwner: true,
     });
   });
+
+  it("propagates canonical ctx.turnId alongside ctx.runId and fails closed without substituting runId when TURN_CAPABILITY_ENFORCE=true", async () => {
+    const prevEnforce = process.env.TURN_CAPABILITY_ENFORCE;
+    process.env.TURN_CAPABILITY_ENFORCE = "true";
+    try {
+      const { default: plugin } = await import("../index.js");
+      const tools: Array<(ctx: unknown) => { execute(id: string, params: Record<string, unknown>): Promise<unknown> }> = [];
+      plugin.register({ pluginConfig: {}, registerTool: (factory: (typeof tools)[number]) => tools.push(factory) } as never);
+
+      // Missing ctx.turnId with ctx.runId present MUST fail closed rather than substituting runId.
+      for (const ctx of [
+        {
+          agentId: "octogee-acme-coach",
+          nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+          runId: "run-must-not-become-turn",
+          senderIsOwner: true,
+        },
+        {
+          agentId: "octogee-acme-coach",
+          runId: "local-control-ui-run",
+          senderIsOwner: true,
+        },
+      ]) {
+        commit.mockClear();
+        const out = await tools[0]!(ctx).execute("call-enforce-missing", { message: "should fail closed" });
+        expect(out).toMatchObject({
+          result: {
+            code: "control-error",
+            committed: false,
+            pushed: false,
+          },
+        });
+        expect(commit).not.toHaveBeenCalled();
+      }
+
+      // Canonical ctx.turnId + distinct ctx.runId forwards both distinctly.
+      commit.mockClear().mockResolvedValueOnce({ committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 });
+      const okOut = await tools[0]!({
+        agentId: "octogee-acme-coach",
+        nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        turnId: "root-post-turn-1",
+        runId: "per-run-uuid-2",
+        senderIsOwner: true,
+      }).execute("call-enforce-ok", { message: "attested commit" });
+      expect(okOut).toMatchObject({ result: { committed: true, pushed: true } });
+      expect(commit).toHaveBeenCalledWith("octogee-acme-coach", "acme", {
+        message: "attested commit",
+        project: undefined,
+        completeOnboarding: false,
+        deletePaths: undefined,
+        channelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        turnId: "root-post-turn-1",
+        runId: "per-run-uuid-2",
+        senderIsOwner: true,
+      });
+    } finally {
+      if (prevEnforce === undefined) delete process.env.TURN_CAPABILITY_ENFORCE;
+      else process.env.TURN_CAPABILITY_ENFORCE = prevEnforce;
+    }
+  });
 });

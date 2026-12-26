@@ -84,6 +84,25 @@ func (d *deploymentReconciler) renderVMRelease(ctx context.Context, root platfor
 	if err != nil {
 		return nil, err
 	}
+	if d.k8s != nil {
+		pubPEM, kid, err := (&kube.AuthSecretEnsurer{Client: d.k8s}).EnsureGatewayTurnCapabilitySecret(ctx, opts.Namespace, root.GatewayID)
+		if err != nil {
+			return nil, err
+		}
+		if opts.TurnCapabilitySecretName == "" {
+			opts.TurnCapabilitySecretName = kube.DefaultGatewayTurnCapabilitySecretName(root.GatewayID)
+		}
+		if d.store != nil && pubPEM != "" {
+			if err := d.store.Config.PutPlatformConfig(ctx, "gateway-turn-key:"+root.GatewayID, map[string]any{
+				"gatewayId":    root.GatewayID,
+				"kid":          kid,
+				"publicKeyPem": pubPEM,
+				"updatedAt":    d.now().UnixMilli(),
+			}, "fleet-controller", d.now().UnixMilli()); err != nil {
+				return nil, err
+			}
+		}
+	}
 	args, err := helm.BuildTemplateArgs(opts, helm.ReleaseNameForGateway(root.GatewayID), "")
 	if err != nil {
 		return nil, err

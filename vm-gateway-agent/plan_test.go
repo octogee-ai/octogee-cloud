@@ -44,11 +44,11 @@ func TestPlanBundle(t *testing.T) {
 		if plan.Init == nil || plan.Init.Name != "octogee-fix-perms" {
 			t.Fatalf("unexpected init: %+v", plan.Init)
 		}
-		if plan.Init.Config.User != "1000:1000" || plan.Init.Config.HostConfig.RestartPolicy.Name != "no" {
+		if plan.Init.Config.User != "999:999" || plan.Init.Config.HostConfig.RestartPolicy.Name != "no" {
 			t.Fatalf("unexpected init config: %+v", plan.Init.Config)
 		}
 		gw := plan.Services[0]
-		if gw.Name != "octogee-gateway" || gw.Config.Entrypoint != nil {
+		if gw.Name != "octogee-gateway" || gw.Config.User != "999:999" || gw.Config.Entrypoint != nil {
 			t.Fatalf("unexpected gateway: %+v", gw)
 		}
 		wantBinds := []string{
@@ -68,6 +68,9 @@ func TestPlanBundle(t *testing.T) {
 			t.Fatalf("bad spec labels: %v", gw.Config.Labels)
 		}
 		edge := plan.Services[1]
+		if edge.Name != "octogee-gateway-edge" || edge.Config.User != "998:998" {
+			t.Fatalf("unexpected gateway-edge: %+v", edge)
+		}
 		hasK8s := false
 		for _, e := range *edge.Config.Env {
 			if e == "KUBERNETES_SERVICE_HOST=10.128.0.2" {
@@ -187,8 +190,8 @@ func TestPlanBundle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if p.Services[2].Name != "octogee-desktop-node" || p.Services[2].Config.HostConfig.PidMode != "host" {
-			t.Fatalf("unexpected desktop-node: %+v", p.Services[2])
+		if p.Services[2].Name != "octogee-desktop-node" || p.Services[2].Config.User != "1000:1000" || p.Services[2].Config.HostConfig.PidMode != "" {
+			t.Fatalf("unexpected desktop-node (must run as 1000:1000 without host PidMode): %+v", p.Services[2])
 		}
 		if p.Services[0].Config.HostConfig.PidMode != "" || len(p.Services[0].Config.HostConfig.Mounts) != 1 {
 			t.Fatalf("unexpected gateway mounts/pidMode: %+v", p.Services[0].Config.HostConfig)

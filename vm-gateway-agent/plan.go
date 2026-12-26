@@ -20,7 +20,16 @@ const (
 	ContainerRoleLabel                       = "ai.octogee.role"
 	UserSlugLabel                            = "ai.octogee.builder-slug"
 	HomeRestoreLabel                         = "ai.octogee.home-restore"
-	RuntimeUID                               = "1000:1000"
+	EdgeUID                                  = 998
+	EdgeGID                                  = 998
+	GatewayUID                               = 999
+	GatewayGID                               = 999
+	DesktopUID                               = 1000
+	DesktopGID                               = 1000
+	EdgeRuntimeUID                           = "998:998"
+	GatewayRuntimeUID                        = "999:999"
+	DesktopRuntimeUID                        = "1000:1000"
+	RuntimeUID                               = DesktopRuntimeUID
 	ServiceRestartPolicy                     = "on-failure"
 	TokenFile                                = "token"
 	CAFile                                   = "ca.crt"
@@ -530,8 +539,14 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 		shmSize = &v
 	}
 	pidMode := ""
-	if desktopService {
-		pidMode = "host"
+	user := GatewayRuntimeUID
+	switch {
+	case edgeService:
+		user = EdgeRuntimeUID
+	case desktopService:
+		user = DesktopRuntimeUID
+	case gatewayService, role == "init":
+		user = GatewayRuntimeUID
 	}
 	hostAliasesKeys := make([]string, 0, len(bundle.HostAliases))
 	for host := range bundle.HostAliases {
@@ -549,7 +564,7 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 
 	config := DockerContainerConfig{
 		Image:      container.Image,
-		User:       RuntimeUID,
+		User:       user,
 		Env:        &envSlice,
 		Entrypoint: container.Command,
 		Cmd:        container.Args,

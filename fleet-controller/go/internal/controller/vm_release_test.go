@@ -2,8 +2,12 @@ package controller
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"maps"
 	"os"
@@ -21,6 +25,18 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
 
+var testVMTurnPrivateKeyPEM = func() string {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		panic(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+}()
+
 type vmChartTransport struct{ mockKubeTransport }
 
 func (m *vmChartTransport) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
@@ -32,7 +48,8 @@ func (m *vmChartTransport) Request(_ context.Context, req kube.HTTPRequest) (*ku
 	}
 	if strings.Contains(req.Path, "/secrets/") {
 		encoded := base64.StdEncoding.EncodeToString([]byte("fixture"))
-		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"data":{"token":"` + encoded + `","agent-store-dsn":"` + encoded + `","public-key":"` + encoded + `"}}`)}, nil
+		privEnc := base64.StdEncoding.EncodeToString([]byte(testVMTurnPrivateKeyPEM))
+		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"data":{"token":"` + encoded + `","agent-store-dsn":"` + encoded + `","public-key":"` + encoded + `","private-key":"` + privEnc + `"}}`)}, nil
 	}
 	return nil, context.Canceled
 }

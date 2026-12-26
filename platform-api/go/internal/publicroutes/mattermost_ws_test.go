@@ -10,9 +10,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/ws"
 )
 
@@ -660,4 +663,406 @@ func TestMattermostWSConnectionCapAndStalledPeerCloseNoDeadlock(t *testing.T) {
 			t.Fatal("timed out waiting for echo after quiet idle interval")
 		}
 	})
+}
+
+func TestMattermostWSPreAuthDeadlineClosesUnauthenticatedClient(t *testing.T) {
+	var upstreamDials atomic.Int32
+	proxy := NewMattermostWSProxy(MattermostWSDeps{
+		MMInternalURL:   "http://mattermost.internal:8065",
+		AllowedOrigins:  []string{"https://app.example.com"},
+		PreAuthDeadline: 60 * time.Millisecond,
+		VerifyAuthChallenge: func(context.Context, string) error {
+			return nil
+		},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			upstreamDials.Add(1)
+			return nil, errors.New("should not dial before auth")
+		},
+	})
+	t.Cleanup(proxy.Close)
+
+	client, err := dialWSHandler(t, proxy, http.Header{"Origin": {"https://app.example.com"}})
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+
+	_, _, err = client.ReadMessage()
+	var ce *ws.CloseError
+	if !errors.As(err, &ce) || ce.Code != 1008 {
+		t.Fatalf("expected CloseError(1008) on pre-auth timeout, got %v", err)
+	}
+	if upstreamDials.Load() != 0 {
+		t.Fatalf("expected 0 upstream dials before auth, got %d", upstreamDials.Load())
+	}
+}
+
+func TestMattermostWSIdleTimeoutAndPingPongKeepalive(t *testing.T) {
+	t.Run("closes idle connection when pong stops arriving", func(t *testing.T) {
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := ws.Upgrade(w, r, ws.DefaultMaxPayload)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		})
+		proxy := NewMattermostWSProxy(MattermostWSDeps{
+			MMInternalURL:  "http://mattermost.internal:8065",
+			AllowedOrigins: []string{"https://app.example.com"},
+			DialContext:    pipeDialHandler(t, upstream),
+			IdleTimeout:    90 * time.Millisecond,
+			PingInterval:   30 * time.Millisecond,
+			WriteTimeout:   50 * time.Millisecond,
+		})
+		t.Cleanup(proxy.Close)
+
+		// Establish connection and never call client.ReadMessage() so client does not reply with Pong.
+		client, err := dialWSHandler(t, proxy, http.Header{"Origin": {"https://app.example.com"}})
+		if err != nil {
+			t.Fatalf("dial failed: %v", err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+
+		// Send initial frame to pass pre-auth phase.
+		if err := client.WriteText([]byte(`{"seq":1,"action":"ping"}`)); err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+
+		// Wait past IdleTimeout without reading/ponging; proxy must close idle connection cleanly.
+		time.Sleep(180 * time.Millisecond)
+		_ = client.SetReadDeadline(time.Now().Add(time.Second))
+		if _, _, err := client.ReadMessage(); err == nil {
+			t.Fatal("expected idle connection to be closed after IdleTimeout")
+		}
+		waitProxyClose(t, proxy)
+	})
+
+	t.Run("ping/pong keepalive keeps silent authenticated connection alive", func(t *testing.T) {
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := ws.Upgrade(w, r, ws.DefaultMaxPayload)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		})
+		proxy := NewMattermostWSProxy(MattermostWSDeps{
+			MMInternalURL:  "http://mattermost.internal:8065",
+			AllowedOrigins: []string{"https://app.example.com"},
+			DialContext:    pipeDialHandler(t, upstream),
+			IdleTimeout:    120 * time.Millisecond,
+			PingInterval:   30 * time.Millisecond,
+			WriteTimeout:   100 * time.Millisecond,
+		})
+		t.Cleanup(proxy.Close)
+
+		client, err := dialWSHandler(t, proxy, http.Header{"Origin": {"https://app.example.com"}})
+		if err != nil {
+			t.Fatalf("dial failed: %v", err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+		_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+
+		readErrCh := make(chan error, 1)
+		go func() {
+			for {
+				_, _, rerr := client.ReadMessage()
+				if rerr != nil {
+					readErrCh <- rerr
+					return
+				}
+			}
+		}()
+
+		// Hold connection past 2x IdleTimeout with ReadMessage loop auto-responding to Pings.
+		time.Sleep(240 * time.Millisecond)
+		select {
+		case err := <-readErrCh:
+			t.Fatalf("connection closed unexpectedly despite ping/pong keepalive: %v", err)
+		default:
+		}
+		_ = client.WriteClose(1000, "done")
+		waitProxyClose(t, proxy)
+	})
+}
+
+func TestMattermostWSPerIPConnectionCap(t *testing.T) {
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := ws.Upgrade(w, r, ws.DefaultMaxPayload)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+	proxy := NewMattermostWSProxy(MattermostWSDeps{
+		MMInternalURL:  "http://mattermost.internal:8065",
+		AllowedOrigins: []string{"https://app.example.com"},
+		DialContext:    pipeDialHandler(t, upstream),
+		MaxConnsPerIP:  2,
+	})
+	t.Cleanup(proxy.Close)
+
+	withRemoteIP := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.RemoteAddr = "203.0.113.10:1234"
+		proxy.ServeHTTP(w, r)
+	})
+
+	c1, err := dialWSHandler(t, withRemoteIP, http.Header{"Origin": {"https://app.example.com"}})
+	if err != nil {
+		t.Fatalf("dial 1 failed: %v", err)
+	}
+	defer c1.Close()
+
+	c2, err := dialWSHandler(t, withRemoteIP, http.Header{"Origin": {"https://app.example.com"}})
+	if err != nil {
+		t.Fatalf("dial 2 failed: %v", err)
+	}
+	defer c2.Close()
+
+	// 3rd concurrent connection from same IP must fail with 429.
+	if got := wsUpgradeStatus(withRemoteIP, http.MethodGet, http.Header{"Origin": {"https://app.example.com"}}); got != http.StatusTooManyRequests {
+		t.Fatalf("3rd concurrent WS status=%d, want 429", got)
+	}
+
+	_ = c1.WriteClose(1000, "closing")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := wsUpgradeStatus(withRemoteIP, http.MethodGet, http.Header{"Origin": {"https://app.example.com"}}); got == http.StatusBadRequest {
+			// BadRequest here means it passed the concurrency check (wsUpgradeStatus has no WS upgrade headers).
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("slot was not released after closing c1")
+}
+
+func TestMattermostWSAuthChecksBeforeRelay(t *testing.T) {
+	var upstreamDials atomic.Int32
+	var relayed []string
+	var relayedMu sync.Mutex
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamDials.Add(1)
+		conn, err := ws.Upgrade(w, r, ws.DefaultMaxPayload)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			relayedMu.Lock()
+			relayed = append(relayed, string(data))
+			relayedMu.Unlock()
+			_ = conn.WriteText([]byte(`{"event":"hello"}`))
+		}
+	})
+
+	proxy := NewMattermostWSProxy(MattermostWSDeps{
+		MMInternalURL:   "http://mattermost.internal:8065",
+		AllowedOrigins:  []string{"https://app.example.com"},
+		DialContext:     pipeDialHandler(t, upstream),
+		PreAuthDeadline: 500 * time.Millisecond,
+		VerifyToken: func(_ context.Context, tok string) (middleware.AuthUser, error) {
+			if tok == "valid-oidc" {
+				return middleware.AuthUser{UID: "u1"}, nil
+			}
+			return middleware.AuthUser{}, errors.New("revoked oidc")
+		},
+		VerifyAuthChallenge: func(_ context.Context, tok string) error {
+			if tok == "valid-mm-pat" {
+				return nil
+			}
+			return errors.New("revoked or unknown mm token")
+		},
+	})
+	t.Cleanup(proxy.Close)
+
+	// 1. Revoked OIDC Bearer on upgrade fails 401 before WS upgrade or upstream dial.
+	if got := wsUpgradeStatus(proxy, http.MethodGet, http.Header{
+		"Origin":        {"https://app.example.com"},
+		"Authorization": {"Bearer revoked-oidc"},
+	}); got != http.StatusUnauthorized {
+		t.Fatalf("revoked OIDC upgrade status=%d, want 401", got)
+	}
+	if upstreamDials.Load() != 0 {
+		t.Fatalf("upstream dialed on revoked OIDC upgrade: %d", upstreamDials.Load())
+	}
+
+	// 2. Invalid/revoked challenge token is rejected 1008 before upstream dial or relay.
+	cBad, err := dialWSHandler(t, proxy, http.Header{"Origin": {"https://app.example.com"}})
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	_ = cBad.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := cBad.WriteText([]byte(`{"seq":1,"action":"authentication_challenge","data":{"token":"revoked-pat"}}`)); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	_, _, err = cBad.ReadMessage()
+	var ce *ws.CloseError
+	if !errors.As(err, &ce) || ce.Code != 1008 {
+		t.Fatalf("expected CloseError(1008) on invalid challenge, got %v", err)
+	}
+	_ = cBad.Close()
+	if upstreamDials.Load() != 0 {
+		t.Fatalf("upstream dialed on invalid challenge: %d", upstreamDials.Load())
+	}
+
+	// 3. Valid challenge token dials upstream and relays the challenge + responses.
+	cGood, err := dialWSHandler(t, proxy, http.Header{"Origin": {"https://app.example.com"}})
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	t.Cleanup(func() { _ = cGood.Close() })
+	_ = cGood.SetReadDeadline(time.Now().Add(2 * time.Second))
+	challenge := `{"seq":1,"action":"authentication_challenge","data":{"token":"valid-mm-pat"}}`
+	if err := cGood.WriteText([]byte(challenge)); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	op, data, err := cGood.ReadMessage()
+	if err != nil || op != ws.OpText || string(data) != `{"event":"hello"}` {
+		t.Fatalf("expected hello frame, got (%d, %q, %v)", op, data, err)
+	}
+	if upstreamDials.Load() != 1 {
+		t.Fatalf("upstream dials=%d, want 1", upstreamDials.Load())
+	}
+	relayedMu.Lock()
+	defer relayedMu.Unlock()
+	if len(relayed) != 1 || relayed[0] != challenge {
+		t.Fatalf("relayed=%v, want [%q]", relayed, challenge)
+	}
+}
+
+func TestNewMattermostWSChallengeVerifier(t *testing.T) {
+	mmUserID := "mmuser12345678901234567890"
+	mmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v4/users/me" && r.Header.Get("Authorization") == "Bearer valid-pat" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"` + mmUserID + `","delete_at":0}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer mmSrv.Close()
+
+	store := newFakePublicStore()
+	store.users["u-active"] = &platformstate.PlatformUserRecord{
+		UID:              "u-active",
+		MattermostUserID: &mmUserID,
+	}
+	cache := NewMMCredsCache(nil)
+	verify := NewMattermostWSChallengeVerifier(mmSrv.URL, cache, store, mmSrv.Client())
+
+	// Unknown token rejected.
+	if err := verify(t.Context(), "bad-pat"); err == nil {
+		t.Fatal("expected bad-pat to be rejected")
+	}
+
+	// Valid cross-pod cache miss succeeds and warms cache.
+	if err := verify(t.Context(), "valid-pat"); err != nil {
+		t.Fatalf("expected valid-pat to succeed, got %v", err)
+	}
+	if uid, _, ok := cache.LookupByToken("valid-pat"); !ok || uid != "u-active" {
+		t.Fatalf("expected cache hit for u-active, got (%q, %v)", uid, ok)
+	}
+
+	// Suspended user rejected even when token is cached, and evicted from cache.
+	store.users["u-active"].AccountLifecycle = &platformstate.AccountLifecycle{Status: "suspended"}
+	if err := verify(t.Context(), "valid-pat"); err == nil {
+		t.Fatal("expected suspended user to be rejected")
+	}
+	if _, _, ok := cache.LookupByToken("valid-pat"); ok {
+		t.Fatal("expected suspended user token to be evicted from cache")
+	}
+}
+
+func TestMattermostWSUpgradeAuthedIdleSurvivesPreAuthDeadline(t *testing.T) {
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := ws.Upgrade(w, r, ws.DefaultMaxPayload)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			op, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			_ = conn.WriteText(append([]byte("echo:"), data...))
+			_ = op
+		}
+	})
+
+	proxy := NewMattermostWSProxy(MattermostWSDeps{
+		MMInternalURL:   "http://mattermost.internal:8065",
+		AllowedOrigins:  []string{"https://app.example.com"},
+		DialContext:     pipeDialHandler(t, upstream),
+		PreAuthDeadline: 40 * time.Millisecond,
+		IdleTimeout:     300 * time.Millisecond,
+		PingInterval:    20 * time.Millisecond,
+		WriteTimeout:    100 * time.Millisecond,
+		VerifyToken: func(_ context.Context, tok string) (middleware.AuthUser, error) {
+			if tok == "valid-oidc" {
+				return middleware.AuthUser{UID: "u-oidc"}, nil
+			}
+			return middleware.AuthUser{}, errors.New("bad oidc")
+		},
+	})
+	t.Cleanup(proxy.Close)
+
+	client, err := dialWSHandler(t, proxy, http.Header{
+		"Origin":        {"https://app.example.com"},
+		"Authorization": {"Bearer valid-oidc"},
+	})
+	if err != nil {
+		t.Fatalf("upgrade-authed dial failed: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+
+	type frame struct {
+		data []byte
+		err  error
+	}
+	recvCh := make(chan frame, 4)
+	go func() {
+		for {
+			_, data, rerr := client.ReadMessage()
+			recvCh <- frame{data: data, err: rerr}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	// Stay idle without sending any client frame for >3x PreAuthDeadline.
+	time.Sleep(130 * time.Millisecond)
+
+	if err := client.WriteText([]byte("hello-after-preauth")); err != nil {
+		t.Fatalf("write after PreAuthDeadline failed: %v", err)
+	}
+	select {
+	case f := <-recvCh:
+		if f.err != nil || string(f.data) != "echo:hello-after-preauth" {
+			t.Fatalf("expected echo after PreAuthDeadline, got (%q, %v)", f.data, f.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for upstream echo")
+	}
 }

@@ -81,6 +81,7 @@ func TestBuildUpgradeArgsForAnIsolatedGateway(t *testing.T) {
 		"--force-conflicts",
 		"--take-ownership",
 		"--set-string imageTag=12345",
+		"--set-string turnCapability.secretName=gateway-turn-capability-gw-s-0a1b2c3d",
 		"--wait",
 	} {
 		if !strings.Contains(joined, want) {

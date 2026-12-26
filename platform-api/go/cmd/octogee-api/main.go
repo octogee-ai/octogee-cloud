@@ -359,7 +359,14 @@ func main() {
 	if events == nil && os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL") != "" {
 		logger.Warn("Product notifications disabled for unverified service configuration")
 	}
-	turnVerifier, err := brokers.TurnVerifierFromEnv(os.Getenv)
+	turnVerifier, err := brokers.TurnVerifierFromEnvWithLookup(os.Getenv, func(ctx context.Context, gatewayID string) (string, error) {
+		entry, gerr := store.Config.GetPlatformConfig(ctx, "gateway-turn-key:"+gatewayID)
+		if gerr != nil || entry == nil || entry.Value == nil {
+			return "", gerr
+		}
+		pubPEM, _ := entry.Value["publicKeyPem"].(string)
+		return pubPEM, nil
+	})
 	if err != nil {
 		logger.Error("Invalid turn capability public key configuration", servicelogger.Fields{"error": err.Error()})
 		os.Exit(1)
@@ -642,6 +649,7 @@ func main() {
 		MMRestProxyHandler:         publicroutes.NewMattermostRestProxyHandler(mmProxyDeps),
 		MattermostMintHandler:      publicroutes.NewMattermostMintHandler(mmProxyDeps),
 		MattermostTokenHandler:     publicroutes.NewMattermostTokenHandler(mmProxyDeps),
+		StepUpAuthHandler:          publicroutes.NewStepUpAuthHandler(publicroutes.StepUpAuthDeps{Store: userGWAdapter, VerifyToken: userVerifier, Limiter: middleware.NewRateLimiter(60, time.Minute, nil, logger)}),
 		OpenClawTicketHandler:      publicroutes.NewOpenClawTicketHandler(mmProxyDeps),
 		AdminHandler:               adminHandler,
 		UserGatewaysHandler:        userGatewaysHandler,
@@ -839,9 +847,11 @@ func main() {
 	})
 
 	mmWSProxy := publicroutes.NewMattermostWSProxy(publicroutes.MattermostWSDeps{
-		MMInternalURL: mmURL,
-		ShutdownCtx:   ctx,
-		Logger:        logger,
+		MMInternalURL:       mmURL,
+		ShutdownCtx:         ctx,
+		VerifyToken:         userVerifier,
+		VerifyAuthChallenge: publicroutes.NewMattermostWSChallengeVerifier(mmURL, mmProxyDeps.CredsCache, mmProxyAdapter, nil),
+		Logger:              logger,
 	})
 	defer mmWSProxy.Close()
 

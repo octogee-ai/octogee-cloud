@@ -57,6 +57,11 @@ function optionalTrimmed(value: unknown): string | undefined {
   return trimmed || undefined;
 }
 
+function turnCapabilityEnforced(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = env.TURN_CAPABILITY_ENFORCE?.trim().toLowerCase();
+  return v === "true" || v === "1";
+}
+
 function turnAuthFields(ctx: ToolCtx): {
   turnToken?: string;
   channelId?: string;
@@ -67,7 +72,18 @@ function turnAuthFields(ctx: ToolCtx): {
   const turnToken = optionalTrimmed(ctx.turnToken);
   const channelId = optionalTrimmed(ctx.nativeChannelId);
   const runId = optionalTrimmed(ctx.runId);
-  const turnId = channelId ? (optionalTrimmed(ctx.turnId) ?? runId) : undefined;
+  const canonicalTurnId = optionalTrimmed(ctx.turnId);
+  const enforce = turnCapabilityEnforced();
+  if (enforce && !turnToken && !canonicalTurnId) {
+    throw new WorkspaceToolError(
+      "control-error",
+      "ctx.turnId is required when TURN_CAPABILITY_ENFORCE is enabled",
+    );
+  }
+  let turnId = canonicalTurnId;
+  if (channelId && !turnId && !enforce) {
+    turnId = runId;
+  }
   return {
     ...(turnToken ? { turnToken } : {}),
     ...(channelId ? { channelId } : {}),

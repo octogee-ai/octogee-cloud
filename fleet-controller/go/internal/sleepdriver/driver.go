@@ -53,6 +53,12 @@ type SandboxSleepDriver interface {
 	DeleteSnapshot(ctx context.Context, target GatewaySleepTarget, ref SnapshotRef) error
 }
 
+// RestoreAnnotationCleaner is optionally implemented by sleep drivers that set
+// a Deployment pod-template restore annotation and need to clear it once awake.
+type RestoreAnnotationCleaner interface {
+	ClearRestoreAnnotation(ctx context.Context, target GatewaySleepTarget) error
+}
+
 // PrepareSleepRequest matches POST /internal/lifecycle/prepare-sleep in docs/sleep-wake-contract.md §3.1.
 type PrepareSleepRequest struct {
 	Epoch       int64  `json:"epoch"`
@@ -131,6 +137,7 @@ type EnvConfig struct {
 	DriverName            string
 	IdleMs                int64
 	SnapshotStorageConfig string
+	SnapshotGCSBucket     string
 	CheckpointEndpoint    string
 }
 
@@ -150,6 +157,7 @@ func ConfigFromLookup(lookup func(string) string) EnvConfig {
 		DriverName:            strings.TrimSpace(lookup("SLEEP_DRIVER")),
 		IdleMs:                idleMs,
 		SnapshotStorageConfig: strings.TrimSpace(lookup("SLEEP_SNAPSHOT_STORAGE_CONFIG")),
+		SnapshotGCSBucket:     strings.TrimSpace(lookup("POD_SNAPSHOT_GCS_BUCKET")),
 		CheckpointEndpoint:    strings.TrimSpace(lookup("SLEEP_CHECKPOINT_ENDPOINT")),
 	}
 }
@@ -165,6 +173,9 @@ func (base EnvConfig) Merge(override EnvConfig) EnvConfig {
 	}
 	if v := strings.TrimSpace(override.SnapshotStorageConfig); v != "" {
 		out.SnapshotStorageConfig = v
+	}
+	if v := strings.TrimSpace(override.SnapshotGCSBucket); v != "" {
+		out.SnapshotGCSBucket = v
 	}
 	if v := strings.TrimSpace(override.CheckpointEndpoint); v != "" {
 		out.CheckpointEndpoint = v
@@ -182,6 +193,7 @@ func NewFromConfig(cfg EnvConfig, client KubeRESTClient, transport kube.HTTPTran
 		return NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
 			Client:            client,
 			StorageConfigName: cfg.SnapshotStorageConfig,
+			StorageBucket:     cfg.SnapshotGCSBucket,
 		})
 	case K8sCheckpointDriverName:
 		return NewK8sCheckpointDriver(K8sCheckpointConfig{

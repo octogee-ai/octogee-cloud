@@ -228,7 +228,7 @@ fi
 # ── Context guard ─────────────────────────────────────────────────────────
 echo ""
 info "Setting kubectl context..."
-gcloud container clusters get-credentials "$CLUSTER_NAME" --region "$TARGET_REGION" --project "$CLUSTER_PROJECT" 2>/dev/null || true
+gcloud container clusters get-credentials "$CLUSTER_NAME" --region "$TARGET_REGION" --project "$CLUSTER_PROJECT" --dns-endpoint 2>/dev/null || true
 kubectl config use-context "$K8S_CONTEXT" >/dev/null
 CURRENT_CTX=$(kubectl config current-context)
 [[ "$CURRENT_CTX" == "$K8S_CONTEXT" ]] || { echo -e "  ${RED}❌ Wrong context: $CURRENT_CTX${NC}"; exit 1; }

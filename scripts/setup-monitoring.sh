@@ -39,7 +39,7 @@ for command in gcloud kubectl helm node; do
 done
 
 gcloud container clusters get-credentials "$TARGET_CLUSTER_NAME" \
-  --region "$TARGET_REGION" --project "$TARGET_CLUSTER_PROJECT" >/dev/null
+  --region "$TARGET_REGION" --project "$TARGET_CLUSTER_PROJECT" --dns-endpoint >/dev/null
 kubectl config use-context "$TARGET_KUBE_CONTEXT" >/dev/null
 [[ "$(kubectl config current-context)" == "$TARGET_KUBE_CONTEXT" ]] || {
   echo "Wrong kubectl context" >&2
@@ -101,7 +101,7 @@ helm_values=(
 )
 if $IAP_ENABLED; then
   IAP_DOMAIN="$(node "$SCRIPT_DIR/lib/control-plane-config.mjs" monitoring_iap_domain)"
-  helm_values+=(--set iap.enabled=true --set "iap.domain=$IAP_DOMAIN")
+  helm_values+=(--set iap.enabled=true --set "iap.domain=$IAP_DOMAIN" --set iap.ingress.sslPolicy=octogee-edge-tls)
 fi
 
 helm upgrade --install grafana "$MONITORING_CHART" \

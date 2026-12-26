@@ -34,7 +34,7 @@ for command in curl gcloud kubectl helm node; do
 done
 
 gcloud container clusters get-credentials "$TARGET_CLUSTER_NAME" \
-  --region "$TARGET_REGION" --project "$TARGET_CLUSTER_PROJECT" >/dev/null
+  --region "$TARGET_REGION" --project "$TARGET_CLUSTER_PROJECT" --dns-endpoint >/dev/null
 kubectl config use-context "$TARGET_KUBE_CONTEXT" >/dev/null
 [[ "$(kubectl config current-context)" == "$TARGET_KUBE_CONTEXT" ]] || {
   echo "Wrong kubectl context" >&2

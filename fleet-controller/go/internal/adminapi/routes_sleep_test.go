@@ -280,12 +280,13 @@ func (s *fakeSleepWakeStore) TouchActivityBatch(_ context.Context, timestamps ma
 }
 
 type fakeSleepDriver struct {
-	name                string
-	freezeCalls         atomic.Int32
-	freezeFn            func(ctx context.Context, target sleepdriver.GatewaySleepTarget) (sleepdriver.SnapshotRef, error)
-	restoreCalls        atomic.Int32
-	restoreFn           func(ctx context.Context, target sleepdriver.GatewaySleepTarget, ref sleepdriver.SnapshotRef) (sleepdriver.WakeResult, error)
-	deleteSnapshotCalls atomic.Int32
+	name                 string
+	freezeCalls          atomic.Int32
+	freezeFn             func(ctx context.Context, target sleepdriver.GatewaySleepTarget) (sleepdriver.SnapshotRef, error)
+	restoreCalls         atomic.Int32
+	restoreFn            func(ctx context.Context, target sleepdriver.GatewaySleepTarget, ref sleepdriver.SnapshotRef) (sleepdriver.WakeResult, error)
+	deleteSnapshotCalls  atomic.Int32
+	clearAnnotationCalls atomic.Int32
 }
 
 func (d *fakeSleepDriver) Name() string {
@@ -324,6 +325,11 @@ func (d *fakeSleepDriver) Restore(ctx context.Context, target sleepdriver.Gatewa
 
 func (d *fakeSleepDriver) DeleteSnapshot(context.Context, sleepdriver.GatewaySleepTarget, sleepdriver.SnapshotRef) error {
 	d.deleteSnapshotCalls.Add(1)
+	return nil
+}
+
+func (d *fakeSleepDriver) ClearRestoreAnnotation(context.Context, sleepdriver.GatewaySleepTarget) error {
+	d.clearAnnotationCalls.Add(1)
 	return nil
 }
 
@@ -1852,4 +1858,39 @@ func TestSleepWakeAsyncJoinersObserveTerminalBeginWakeOutcomesAndRespectWaiterLi
 			t.Fatalf("initiator = (%+v, %d, %v), want 200 OK", initOut.resp, initOut.status, initOut.err)
 		}
 	})
+}
+
+func TestWakeOrchestratorClearsRestoreAnnotationOnCommitAwake(t *testing.T) {
+	snapRef := "ps-iso-wake-clear-11"
+	snapHash := "hash-1"
+	snapRel := int64(1)
+	liveRel := 1
+	store := &fakeSleepWakeStore{
+		precondition: &WakePreconditionState{Root: isolatedRootFixture("iso-wake-clear", "running")},
+		sleepState: &platformstate.GatewaySleepState{
+			GatewayID:           "iso-wake-clear",
+			SleepState:          platformstate.SleepStateSleeping,
+			SleepDriver:         platformstate.SleepDriverGKEPodSnapshot,
+			SleepEpoch:          11,
+			WakeMode:            platformstate.WakeModeSnapshot,
+			SnapshotRef:         &snapRef,
+			SnapshotPayloadHash: &snapHash,
+			SnapshotRelease:     &snapRel,
+		},
+	}
+	store.precondition.Root.DesiredRelease = 1
+	store.precondition.Root.LiveRelease = &liveRel
+
+	drv := &fakeSleepDriver{name: platformstate.SleepDriverGKEPodSnapshot}
+	sup := &fakeSupervisorClient{}
+	leader := true
+	srv := newTestAdminSleepServer(store, drv, sup, &leader, nil)
+
+	rec := doAdminSleepReq(srv, http.MethodPost, "/api/admin/gateways/iso-wake-clear/wake", `{}`, true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("wake got %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	if drv.clearAnnotationCalls.Load() != 1 {
+		t.Fatalf("ClearRestoreAnnotation calls=%d, want 1", drv.clearAnnotationCalls.Load())
+	}
 }

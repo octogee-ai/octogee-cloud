@@ -107,6 +107,7 @@ type UpsertInstanceOpts struct {
 	WaitForReady                    *bool
 	EphemeralHomeGiB                *int
 	DeferVMPause                    bool
+	TurnCapabilitySecretName        string
 	OpenShell                       *OpenShellConfig
 	SharedOpenShell                 map[string]any
 }
@@ -138,6 +139,7 @@ type RunnerDeps struct {
 	AuthEnsurer            *kube.AuthSecretEnsurer
 	SAEnsurer              *kube.ServiceAccountEnsurer
 	SharedSecretsEnsurer   *kube.SharedGatewaySecretsEnsurer
+	RegisterTurnPublicKey  func(ctx context.Context, gatewayID, pubPEM, kid string) error
 	Logger                 *servicelogger.Logger
 	UpgradeTimeout         string
 	UninstallTimeout       string
@@ -273,6 +275,10 @@ func BuildChartArgs(opts UpsertInstanceOpts, release, upgradeTimeout, sharedRunt
 	if opts.RevisionID != "" {
 		args = append(args, "--set-string", "revisionId="+opts.RevisionID)
 	}
+	turnCapSecret := strings.TrimSpace(opts.TurnCapabilitySecretName)
+	if turnCapSecret == "" && opts.GatewayID != "" {
+		turnCapSecret = kube.DefaultGatewayTurnCapabilitySecretName(opts.GatewayID)
+	}
 	stringOpts := []struct {
 		val string
 		key string
@@ -284,6 +290,7 @@ func BuildChartArgs(opts UpsertInstanceOpts, release, upgradeTimeout, sharedRunt
 		{opts.ImageProfile, "imageProfile"},
 		{opts.SizingTier, "sizingTier"},
 		{opts.ServiceAccountName, "serviceAccountName"},
+		{turnCapSecret, "turnCapability.secretName"},
 		{opts.DeploymentTargetID, "gatewayEdge.env.DEPLOYMENT_TARGET_ID"},
 		{opts.DeploymentProjectID, "env.gcloudProject"},
 		{opts.DeploymentProjectID, "env.firebaseProjectId"},
@@ -749,6 +756,18 @@ func (r *SubprocessRunner) UpsertInstance(ctx context.Context, opts UpsertInstan
 	if r.deps.AuthEnsurer != nil {
 		if _, err := r.deps.AuthEnsurer.EnsureGatewayAuthSecret(ctx, opts.Namespace, opts.GatewayID, "", ""); err != nil {
 			return err
+		}
+		pubPEM, kid, err := r.deps.AuthEnsurer.EnsureGatewayTurnCapabilitySecret(ctx, opts.Namespace, opts.GatewayID)
+		if err != nil {
+			return err
+		}
+		if opts.TurnCapabilitySecretName == "" && opts.GatewayID != "" {
+			opts.TurnCapabilitySecretName = kube.DefaultGatewayTurnCapabilitySecretName(opts.GatewayID)
+		}
+		if r.deps.RegisterTurnPublicKey != nil && pubPEM != "" {
+			if err := r.deps.RegisterTurnPublicKey(ctx, opts.GatewayID, pubPEM, kid); err != nil {
+				return err
+			}
 		}
 	}
 	if r.deps.SharedSecretsEnsurer != nil && opts.ControlPlaneNamespace != "" && opts.ControlPlaneNamespace != opts.Namespace {

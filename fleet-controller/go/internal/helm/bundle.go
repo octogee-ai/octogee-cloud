@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"gopkg.in/yaml.v3"
 )
 
@@ -122,7 +123,7 @@ func (in RuntimeBundleInput) environment(ctx context.Context, c vmContainer) (ma
 		if ref := v.ValueFrom.Secret; ref != nil {
 			allowed := ref.Name == "gateway-auth-token-"+in.Options.GatewayID && (ref.Key == "token" || ref.Key == "agent-store-dsn") ||
 				(ref.Name == "octogee-fleet-controller" || ref.Name == "agent-control-router" || ref.Name == "byot-sync-internal") && ref.Key == "public-key" ||
-				c.Name == "gateway-edge" && ref.Name == "gateway-turn-capability" && ref.Key == "private-key"
+				c.Name == "gateway-edge" && (ref.Name == kube.DefaultGatewayTurnCapabilitySecretName(in.Options.GatewayID) || ref.Name == "gateway-turn-capability") && ref.Key == "private-key"
 			if !allowed || in.ReadSecret == nil {
 				return nil, fmt.Errorf("VM environment reference refused for %s", v.Name)
 			}
@@ -369,6 +370,11 @@ func RenderRuntimeBundle(ctx context.Context, in RuntimeBundleInput, rendered st
 	} else if in.Previous["openshell"] != nil || in.Previous["openShellWithdrawal"] == true {
 		// Keep the fence through retries and agent restarts until re-enabled.
 		bundle["openShellWithdrawal"] = true
+	}
+	if o.UserAccess != nil {
+		if allow, ok := o.UserAccess["allowPasswordlessSudo"].(bool); ok && allow {
+			bundle["allowPasswordlessSudo"] = true
+		}
 	}
 	raw, err := json.Marshal(bundle)
 	if err != nil {

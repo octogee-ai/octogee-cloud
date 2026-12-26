@@ -158,7 +158,7 @@ else
 fi
 
 gcloud container clusters get-credentials "$CLUSTER_NAME" \
-  --region "$TARGET_REGION" --project "$CLUSTER_PROJECT" 2>/dev/null || true
+  --region "$TARGET_REGION" --project "$CLUSTER_PROJECT" --dns-endpoint 2>/dev/null || true
 kubectl config use-context "$K8S_CONTEXT" >/dev/null 2>&1 || true
 
 # The shared pool is unnamed: automation adds `shared-N` slots through the Admin API, so the

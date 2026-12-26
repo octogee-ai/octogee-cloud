@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""pam_octogee Step-Up verifier for Builder VM sudo and polkit.
+
+By default, sudo and polkit require a fresh Octogee user OIDC token
+(auth_time < 5 minutes) verified via octogee-api POST /api/auth/step-up.
+When Builder Settings explicitly opts into allowPasswordlessSudo: true,
+octo-gateway-agent writes /run/octogee/allow-passwordless-sudo = true on the
+host-bind-mounted /run/octogee directory.
+"""
+import json
+import os
+import stat
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_SUDO_MODE_FILE = "/run/octogee/allow-passwordless-sudo"
+DEFAULT_BUILDER_IDENTITY_FILE = "/run/octogee/builder-identity.json"
+DEFAULT_STEPUP_TOKEN_FILE = "/run/user/1000/octogee-stepup-token"
+MAX_AUTH_AGE_SECONDS = 300
+OCTO_UID = 1000
+
+
+def _read_verified_file(path, expected_uid=0, max_forbidden_bits=0o022):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        return None
+    if expected_uid is not None and st.st_uid != expected_uid:
+        return None
+    if (st.st_mode & max_forbidden_bits) != 0:
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read(65536)
+    except OSError:
+        return None
+
+
+def _require_root_ownership():
+    return os.geteuid() == 0
+
+
+def is_passwordless_enabled(mode_file=None):
+    is_root = _require_root_ownership()
+    path = DEFAULT_SUDO_MODE_FILE if (is_root or mode_file is None) else mode_file
+    expected_uid = 0 if is_root else None
+    raw = _read_verified_file(path, expected_uid=expected_uid, max_forbidden_bits=0o022)
+    return raw is not None and raw.strip() == "true"
+
+
+def validate_api_url(api_url, allow_insecure_http=False):
+    if not isinstance(api_url, str):
+        return ""
+    trimmed = api_url.strip().rstrip("/")
+    if not trimmed or any(c.isspace() for c in trimmed):
+        return ""
+    parsed = urllib.parse.urlparse(trimmed)
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    if not parsed.netloc:
+        return ""
+    if parsed.scheme == "https":
+        return trimmed
+    if allow_insecure_http and not _require_root_ownership() and parsed.scheme == "http":
+        return trimmed
+    return ""
+
+
+def load_builder_identity(identity_file=None, allow_insecure_http=False):
+    is_root = _require_root_ownership()
+    path = DEFAULT_BUILDER_IDENTITY_FILE if (is_root or identity_file is None) else identity_file
+    expected_uid = 0 if is_root else None
+    raw = _read_verified_file(path, expected_uid=expected_uid, max_forbidden_bits=0o022)
+    data = {}
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                data = parsed
+        except ValueError:
+            data = {}
+    return {
+        "apiUrl": validate_api_url(data.get("octogeeApiUrl") or data.get("apiUrl") or "", allow_insecure_http=allow_insecure_http),
+        "gatewayId": str(data.get("gatewayId") or "").strip(),
+        "ownerUid": str(data.get("ownerUid") or "").strip(),
+    }
+
+
+def read_stepup_token(stdin_stream=None, token_file=None):
+    stream = sys.stdin if stdin_stream is None else stdin_stream
+    raw_stdin = stream.read()
+    token = raw_stdin.rstrip("\x00\r\n").strip()
+    if token:
+        return token
+    is_root = _require_root_ownership()
+    path = DEFAULT_STEPUP_TOKEN_FILE if (is_root or token_file is None) else token_file
+    expected_uid = OCTO_UID if is_root else None
+    raw = _read_verified_file(path, expected_uid=expected_uid, max_forbidden_bits=0o077)
+    return raw.strip() if raw else ""
+
+
+def verify_stepup_token(token, identity, now_fn=time.time, allow_insecure_http=False, urlopen_fn=urllib.request.urlopen):
+    if not token or len(token) > 32768 or any(c.isspace() for c in token):
+        return False
+    api_url = validate_api_url(identity.get("apiUrl", ""), allow_insecure_http=allow_insecure_http)
+    if not api_url:
+        return False
+    gateway_id = identity.get("gatewayId", "")
+    expected_uid = identity.get("ownerUid", "")
+    if not gateway_id or not expected_uid:
+        return False
+    payload = json.dumps({"gatewayId": gateway_id}).encode("utf-8")
+    req = urllib.request.Request(
+        api_url + "/api/auth/step-up",
+        data=payload,
+        method="POST",
+        headers={
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urlopen_fn(req, timeout=5) as resp:
+            if resp.status != 200:
+                return False
+            body = json.loads(resp.read(65536).decode("utf-8"))
+    except (urllib.error.URLError, urllib.error.HTTPError, ValueError, OSError):
+        return False
+
+    if not isinstance(body, dict) or body.get("authorized") is not True:
+        return False
+    if body.get("uid") != expected_uid:
+        return False
+    auth_time = body.get("authTime")
+    if not isinstance(auth_time, (int, float)) or isinstance(auth_time, bool):
+        return False
+    now_sec = int(now_fn())
+    age = now_sec - int(auth_time)
+    return -30 <= age < MAX_AUTH_AGE_SECONDS
+
+
+def main(argv=None, mode_file=None, identity_file=None, token_file=None, stdin_stream=None, now_fn=time.time, allow_insecure_http=False, urlopen_fn=urllib.request.urlopen):
+    args = sys.argv[1:] if argv is None else argv
+    if args == ["--is-passwordless"]:
+        return 0 if is_passwordless_enabled(mode_file=mode_file) else 1
+
+    pam_user = os.environ.get("PAM_USER", "").strip()
+    if pam_user and pam_user != "octo":
+        return 1
+
+    if is_passwordless_enabled(mode_file=mode_file):
+        return 0
+
+    token = read_stepup_token(stdin_stream=stdin_stream, token_file=token_file)
+    if not token:
+        return 1
+
+    identity = load_builder_identity(identity_file=identity_file, allow_insecure_http=allow_insecure_http)
+    return 0 if verify_stepup_token(token, identity, now_fn=now_fn, allow_insecure_http=allow_insecure_http, urlopen_fn=urlopen_fn) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

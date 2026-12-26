@@ -1620,6 +1620,11 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 		abortWake(fmt.Errorf("commit awake failed: %w", err))
 		return
 	}
+	if cleaner, ok := o.driver.(sleepdriver.RestoreAnnotationCleaner); ok {
+		if clearErr := cleaner.ClearRestoreAnnotation(wakeCtx, target); clearErr != nil {
+			o.log(fmt.Sprintf("[sleep-wake] ClearRestoreAnnotation failed gateway=%s epoch=%d: %s", gatewayID, epoch, clearErr.Error()))
+		}
+	}
 
 	latencyMs := wakeRes.WakeLatencyMs
 	if latencyMs <= 0 {

@@ -1801,3 +1801,78 @@ func TestObserveVmImagesIncludesAgentContainer(t *testing.T) {
 		t.Fatal("expected Docker 500 inspecting agent container to fail ObserveVmImages")
 	}
 }
+
+func TestWriteTokensSplitsUIDsAndEnsureSudoPrivilegeMode(t *testing.T) {
+	h := newAgentHarness(nil, nil, nil, nil, nil, "")
+	h.d.SudoModeFile = h.d.StateRoot + "/run-octogee/allow-passwordless-sudo"
+	h.d.BuilderIdentityFile = h.d.StateRoot + "/run-octogee/builder-identity.json"
+	b := homeBundleFixture()
+
+	if err := WriteTokens(t.Context(), h.d, b); err != nil {
+		t.Fatalf("WriteTokens failed: %v", err)
+	}
+	lastChown := func(p string) (int, int, bool) {
+		for i := len(h.afs.chownCalls) - 1; i >= 0; i-- {
+			if h.afs.chownCalls[i].path == p {
+				return h.afs.chownCalls[i].uid, h.afs.chownCalls[i].gid, true
+			}
+		}
+		return 0, 0, false
+	}
+
+	// k8s-api-token is mounted only by gateway-edge (UID 998:998).
+	k8sDir := h.d.StateRoot + "/tokens/k8s-api-token"
+	k8sFile := k8sDir + "/token"
+	if uid, gid, ok := lastChown(k8sFile); !ok || uid != EdgeUID || gid != EdgeGID || h.afs.chmods[k8sFile] != 0o600 {
+		t.Fatalf("k8s-api-token file owner/mode = (%d:%d ok=%v mode=%o), want %d:%d 0600", uid, gid, ok, h.afs.chmods[k8sFile], EdgeUID, EdgeGID)
+	}
+	if uid, gid, ok := lastChown(k8sDir); !ok || uid != EdgeUID || gid != EdgeGID || h.afs.chmods[k8sDir] != 0o700 {
+		t.Fatalf("k8s-api-token dir owner/mode = (%d:%d ok=%v mode=%o), want %d:%d 0700", uid, gid, ok, h.afs.chmods[k8sDir], EdgeUID, EdgeGID)
+	}
+	// gateway-broker-sa-token is mounted only by gateway (UID 999:999).
+	gwDir := h.d.StateRoot + "/tokens/gateway-broker-sa-token"
+	gwFile := gwDir + "/token"
+	if uid, gid, ok := lastChown(gwFile); !ok || uid != GatewayUID || gid != GatewayGID || h.afs.chmods[gwFile] != 0o600 {
+		t.Fatalf("gateway-broker-sa-token file owner/mode = (%d:%d ok=%v mode=%o), want %d:%d 0600", uid, gid, ok, h.afs.chmods[gwFile], GatewayUID, GatewayGID)
+	}
+
+	// EnsureSudoPrivilegeMode defaults to disabled (step-up required) and writes builder-identity.json.
+	if err := EnsureSudoPrivilegeMode(h.d, b); err != nil {
+		t.Fatalf("EnsureSudoPrivilegeMode(false): %v", err)
+	}
+	if got, exists := h.afs.files[h.d.SudoModeFile]; !exists || got.content != "false\n" {
+		t.Fatalf("sudo-mode default = (%v, %+v), want false", exists, got)
+	}
+	identFile, identExists := h.afs.files[h.d.BuilderIdentityFile]
+	uid, gid, hasIdentChown := lastChown(h.d.BuilderIdentityFile)
+	if !identExists || !hasIdentChown || uid != 0 || gid != 0 || h.afs.chmods[h.d.BuilderIdentityFile] != 0o644 {
+		t.Fatalf("builder-identity.json metadata unexpected: exists=%v chown=(%d:%d %v) mode=%o", identExists, uid, gid, hasIdentChown, h.afs.chmods[h.d.BuilderIdentityFile])
+	}
+	var identDoc map[string]string
+	if err := json.Unmarshal([]byte(identFile.content), &identDoc); err != nil {
+		t.Fatalf("unmarshal builder-identity.json: %v", err)
+	}
+	if identDoc["octogeeApiUrl"] != "http://10.128.9.9:3001" || identDoc["gatewayId"] != "b-x" || identDoc["ownerUid"] != "uid-bob" {
+		t.Fatalf("builder-identity.json = %+v", identDoc)
+	}
+
+	// Opt-in allowPasswordlessSudo=true sets mode=true (0644 root:root).
+	b.AllowPasswordlessSudo = true
+	if err := EnsureSudoPrivilegeMode(h.d, b); err != nil {
+		t.Fatalf("EnsureSudoPrivilegeMode(true): %v", err)
+	}
+	gotTrue, exists := h.afs.files[h.d.SudoModeFile]
+	modeUID, modeGID, hasModeChown := lastChown(h.d.SudoModeFile)
+	if !exists || gotTrue.content != "true\n" || !hasModeChown || modeUID != 0 || modeGID != 0 || h.afs.chmods[h.d.SudoModeFile] != 0o644 {
+		t.Fatalf("sudo-mode opt-in = (exists=%v uid=%d gid=%d mode=%o content=%q)", exists, modeUID, modeGID, h.afs.chmods[h.d.SudoModeFile], gotTrue.content)
+	}
+
+	// Toggling back to false flips mode back to false.
+	b.AllowPasswordlessSudo = false
+	if err := EnsureSudoPrivilegeMode(h.d, b); err != nil {
+		t.Fatalf("EnsureSudoPrivilegeMode(revoked): %v", err)
+	}
+	if got, exists := h.afs.files[h.d.SudoModeFile]; !exists || got.content != "false\n" {
+		t.Fatalf("sudo-mode revoked = (%v, %+v), want false", exists, got)
+	}
+}

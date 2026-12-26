@@ -316,6 +316,8 @@ type SSEUsageCollector struct {
 	extract            PayloadUsageExtractor
 	buffered           []byte
 	bufferOverflowed   bool
+	skippingOversized  bool
+	skipTail           []byte
 	Usage              *model.AnthropicTokenUsage
 	Model              string
 	MessageID          string
@@ -329,23 +331,84 @@ func NewSSEUsageCollector(extractor PayloadUsageExtractor) *SSEUsageCollector {
 	return &SSEUsageCollector{extract: extractor}
 }
 
-func (c *SSEUsageCollector) Push(chunk []byte) error {
-	c.ReceivedBytes += len(chunk)
-	if c.bufferOverflowed {
+func saveSkipTail(b []byte) []byte {
+	if len(b) == 0 {
 		return nil
 	}
-	c.buffered = append(c.buffered, chunk...)
-	if len(c.buffered) > maxSSEMeteringBufferChars {
-		c.bufferOverflowed = true
-		c.buffered = nil
-		return errors.New("LLM broker SSE metering buffer exceeded cap")
+	if len(b) > 3 {
+		b = b[len(b)-3:]
 	}
-	c.processCompleteEvents()
+	return append([]byte(nil), b...)
+}
+
+func (c *SSEUsageCollector) consumeRemainderAfterOversized(chunk []byte) error {
+	if len(c.skipTail) > 0 {
+		combined := make([]byte, len(c.skipTail)+len(chunk))
+		copy(combined, c.skipTail)
+		copy(combined[len(c.skipTail):], chunk)
+		if idx, sepLen := splitSSEEventBoundary(combined); idx >= 0 {
+			c.skippingOversized = false
+			c.skipTail = nil
+			return c.pushBuffered(combined[idx+sepLen:])
+		}
+		c.skipTail = saveSkipTail(combined)
+		return nil
+	}
+	if idx, sepLen := splitSSEEventBoundary(chunk); idx >= 0 {
+		c.skippingOversized = false
+		return c.pushBuffered(chunk[idx+sepLen:])
+	}
+	c.skipTail = saveSkipTail(chunk)
 	return nil
 }
 
+func (c *SSEUsageCollector) pushBuffered(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	c.buffered = append(c.buffered, data...)
+	overflowedNow := false
+	consumed := 0
+	for {
+		idx, sepLen := splitSSEEventBoundary(c.buffered[consumed:])
+		if idx < 0 {
+			break
+		}
+		if idx > maxSSEMeteringBufferChars {
+			c.bufferOverflowed = true
+			overflowedNow = true
+		} else {
+			c.processEvent(c.buffered[consumed : consumed+idx])
+		}
+		consumed += idx + sepLen
+	}
+	rem := c.buffered[consumed:]
+	if len(rem) > maxSSEMeteringBufferChars {
+		c.bufferOverflowed = true
+		c.skippingOversized = true
+		c.skipTail = saveSkipTail(rem)
+		c.buffered = nil
+		return errors.New("LLM broker SSE metering buffer exceeded cap")
+	}
+	c.buffered = c.buffered[:copy(c.buffered, rem)]
+	if overflowedNow {
+		return errors.New("LLM broker SSE metering buffer exceeded cap")
+	}
+	return nil
+}
+
+func (c *SSEUsageCollector) Push(chunk []byte) error {
+	c.ReceivedBytes += len(chunk)
+	if c.skippingOversized {
+		return c.consumeRemainderAfterOversized(chunk)
+	}
+	return c.pushBuffered(chunk)
+}
+
 func (c *SSEUsageCollector) Finish() {
-	if c.bufferOverflowed {
+	if c.skippingOversized {
+		c.skipTail = nil
+		c.buffered = nil
 		return
 	}
 	if trailing := bytes.TrimSpace(c.buffered); len(trailing) > 0 {
@@ -355,6 +418,9 @@ func (c *SSEUsageCollector) Finish() {
 }
 
 func (c *SSEUsageCollector) ToMeteredUsage(aborted bool, requestBodyBytes int) MeteredUsage {
+	if !aborted && c.bufferOverflowed && (c.Usage == nil || c.Usage.OutputTokens == 0) {
+		aborted = true
+	}
 	if !aborted {
 		return MeteredUsage{
 			Usage:           c.Usage,
@@ -364,7 +430,10 @@ func (c *SSEUsageCollector) ToMeteredUsage(aborted bool, requestBodyBytes int) M
 		}
 	}
 	estimatedOutputTokens := 0.0
-	if c.EmittedOutputChars > 0 {
+	if c.bufferOverflowed && c.ReceivedBytes > 0 {
+		fallbackChars := math.Max(float64(c.EmittedOutputChars), float64(c.ReceivedBytes))
+		estimatedOutputTokens = math.Max(1, math.Ceil(fallbackChars/charsPerFallbackToken))
+	} else if c.EmittedOutputChars > 0 {
 		estimatedOutputTokens = math.Max(1, math.Ceil(float64(c.EmittedOutputChars)/charsPerFallbackToken))
 	} else if c.ReceivedBytes > 0 {
 		estimatedOutputTokens = math.Max(1, math.Ceil(float64(c.ReceivedBytes)/charsPerFallbackToken))
@@ -421,19 +490,6 @@ func splitSSEEventBoundary(b []byte) (idx int, sepLen int) {
 		}
 	}
 	return -1, 0
-}
-
-func (c *SSEUsageCollector) processCompleteEvents() {
-	consumed := 0
-	for {
-		idx, sepLen := splitSSEEventBoundary(c.buffered[consumed:])
-		if idx < 0 {
-			break
-		}
-		c.processEvent(c.buffered[consumed : consumed+idx])
-		consumed += idx + sepLen
-	}
-	c.buffered = c.buffered[:copy(c.buffered, c.buffered[consumed:])]
 }
 
 func sseEventData(raw []byte) []byte {

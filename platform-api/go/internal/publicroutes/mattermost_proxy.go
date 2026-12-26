@@ -260,6 +260,10 @@ func (c *MMCredsCache) Invalidate(uid string) {
 	c.deleteLocked(uid)
 }
 
+func (c *MMCredsCache) Delete(uid string) {
+	c.Invalidate(uid)
+}
+
 func IsAllowedMMRestRequest(method, rawURL string) bool {
 	if method == "" || rawURL == "" {
 		return false

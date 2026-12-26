@@ -859,3 +859,118 @@ func TestSubscriptionRoutesRequireBoundGateway(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectsNonJWTMattermostPATBypass(t *testing.T) {
+	jwksSrv, _, sign := signingFixture(t)
+	now := time.Now()
+
+	var mmCalls atomic.Int32
+	mmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mmCalls.Add(1)
+		if r.URL.Path == "/api/v4/users/me" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"mm-user-1","delete_at":0}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer mmSrv.Close()
+
+	verifier, err := NewUserVerifier(UserVerifierOptions{
+		Issuer:      "https://issuer.example.test",
+		Audience:    "audience",
+		JWKSURI:     jwksSrv.URL,
+		ChatBaseURL: mmSrv.URL,
+		HTTPClient:  jwksSrv.Client(),
+		Clock:       func() time.Time { return now },
+		LookupUser:  activeUserLookup("fixture"),
+	})
+	if err != nil {
+		t.Fatalf("NewUserVerifier failed: %v", err)
+	}
+
+	protected := RequireAuthenticatedUser(verifier, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Non-JWT Mattermost PAT must be rejected 401 without ever calling Mattermost /api/v4/users/me.
+	req := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+	req.Header.Set("Authorization", "Bearer mm-pat-secret-token")
+	rec := httptest.NewRecorder()
+	protected.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for non-JWT Mattermost PAT, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if mmCalls.Load() != 0 {
+		t.Fatalf("expected 0 calls to Mattermost /api/v4/users/me, got %d", mmCalls.Load())
+	}
+
+	// Valid OIDC JWT continues to pass.
+	jwtTok := strings.Join(sign(map[string]any{
+		"iss":       "https://issuer.example.test",
+		"aud":       "audience",
+		"sub":       "fixture",
+		"exp":       now.Unix() + 900,
+		"auth_time": now.Unix(),
+	}), ".")
+	req2 := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+	req2.Header.Set("Authorization", "Bearer "+jwtTok)
+	rec2 := httptest.NewRecorder()
+	protected.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid OIDC JWT, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+}
+
+func TestGoogleIdentityToolkitProjectScopedEndpointAndHeader(t *testing.T) {
+	t.Setenv("USER_IDENTITY_VERIFY_URL", "")
+	t.Setenv("USER_OIDC_ISSUER", "https://securetoken.google.com/my-firebase-project")
+	t.Setenv("USER_OIDC_AUDIENCE", "my-firebase-project")
+	t.Setenv("USER_OIDC_JWKS_URI", "https://jwks.example.test/keys")
+	t.Setenv("USER_OIDC_CHECK_REVOKED", "")
+	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "")
+	t.Setenv("USER_OIDC_REVOCATION_URL", "")
+	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "")
+
+	v, err := newUserVerifierFromEnv(nil)
+	if err != nil {
+		t.Fatalf("newUserVerifierFromEnv failed: %v", err)
+	}
+	cached, ok := v.revocationChecker.(*CachedRevocationChecker)
+	if !ok {
+		t.Fatalf("expected CachedRevocationChecker, got %T", v.revocationChecker)
+	}
+	gitInner, ok := cached.inner.(*GoogleIdentityToolkitRevocationChecker)
+	if !ok {
+		t.Fatalf("expected GoogleIdentityToolkitRevocationChecker, got %T", cached.inner)
+	}
+	wantURL := "https://identitytoolkit.googleapis.com/v1/projects/my-firebase-project/accounts:lookup"
+	if gitInner.endpoint != wantURL {
+		t.Fatalf("endpoint = %q, want %q", gitInner.endpoint, wantURL)
+	}
+
+	var gotURL, gotUserProject string
+	gitInner.tokenSource = func(context.Context) (string, error) { return "gcp-tok", nil }
+	gitInner.client = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			gotURL = r.URL.String()
+			gotUserProject = r.Header.Get("X-Goog-User-Project")
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(rec).Encode(map[string]any{
+				"users": []map[string]any{{"localId": "u-1", "disabled": false}},
+			})
+			return rec.Result(), nil
+		}),
+	}
+
+	if _, err := gitInner.Check(t.Context(), "raw-jwt", "u-1"); err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if gotURL != wantURL {
+		t.Fatalf("request URL = %q, want %q", gotURL, wantURL)
+	}
+	if gotUserProject != "my-firebase-project" {
+		t.Fatalf("X-Goog-User-Project = %q, want %q", gotUserProject, "my-firebase-project")
+	}
+}

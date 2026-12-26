@@ -28,8 +28,10 @@ const (
 	ImagePruneImmediateFreeBytes  = int64(20) * 1024 * 1024 * 1024
 	MinBootDiskFreeBytes          = int64(16) * 1024 * 1024 * 1024
 	ParallelPullExtraImageBytes   = int64(8) * 1024 * 1024 * 1024
-	AgentUID                      = 1000
-	AgentGID                      = 1000
+	AgentUID                      = GatewayUID
+	AgentGID                      = GatewayGID
+	defaultSudoModeFile           = "/run/octogee/allow-passwordless-sudo"
+	defaultBuilderIdentityFile    = "/run/octogee/builder-identity.json"
 	AgentContainer                = "octo-gateway-agent"
 	vmRuntimeRoute                = "vm-runtime"
 	checkpointCursorHeader        = "x-octogee-checkpoint-cursor"
@@ -96,6 +98,8 @@ type VmAgentDeps struct {
 	SnapshotTimeout            time.Duration
 	CheckpointImageReportEvery time.Duration
 	PreemptionFlushTimeout     time.Duration
+	SudoModeFile               string
+	BuilderIdentityFile        string
 	OnPreempted                func(ctx context.Context)
 
 	bootRecoveryMu      sync.Mutex
@@ -306,24 +310,133 @@ func FetchRuntimeBundle(ctx context.Context, deps *VmAgentDeps, checkScheduledHo
 	}, nil
 }
 
-func writePrivateToken(deps *VmAgentDeps, dir, file, content string) error {
+func volumeOwnerIDs(bundle *GatewayVmRuntimeBundle, volumeName string) (uid, gid int, dirMode, fileMode os.FileMode) {
+	var usedByEdge, usedByGateway, usedByDesktop bool
+	if bundle != nil {
+		check := func(c *GatewayVmRuntimeContainer) {
+			if c == nil {
+				return
+			}
+			for _, m := range c.Mounts {
+				if m.Volume != volumeName {
+					continue
+				}
+				switch c.Name {
+				case "gateway-edge":
+					usedByEdge = true
+				case GatewayDesktopNodeContainer:
+					usedByDesktop = true
+				default:
+					usedByGateway = true
+				}
+			}
+		}
+		check(bundle.Init)
+		for i := range bundle.Containers {
+			check(&bundle.Containers[i])
+		}
+	}
+	switch {
+	case usedByEdge && !usedByGateway && !usedByDesktop:
+		return EdgeUID, EdgeGID, 0o700, 0o600
+	case usedByDesktop && !usedByGateway && !usedByEdge:
+		return DesktopUID, DesktopGID, 0o700, 0o600
+	case usedByGateway && usedByEdge && !usedByDesktop:
+		return GatewayUID, EdgeGID, 0o750, 0o640
+	default:
+		return GatewayUID, GatewayGID, 0o700, 0o600
+	}
+}
+
+func EnsureSudoPrivilegeMode(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) error {
+	if deps == nil || deps.Fs == nil {
+		return nil
+	}
+	modeFile := strings.TrimSpace(deps.SudoModeFile)
+	if modeFile == "" {
+		modeFile = defaultSudoModeFile
+	}
+	identityFile := strings.TrimSpace(deps.BuilderIdentityFile)
+	if identityFile == "" {
+		identityFile = defaultBuilderIdentityFile
+	}
+	allow := bundle != nil && bundle.AllowPasswordlessSudo
+	for _, target := range []string{modeFile, identityFile} {
+		if dir := path.Dir(target); dir != "" && dir != "." {
+			if err := deps.Fs.Mkdir(dir); err != nil {
+				return err
+			}
+			if err := deps.Fs.Chown(dir, 0, 0); err != nil {
+				return err
+			}
+			if err := deps.Fs.Chmod(dir, 0o755); err != nil {
+				return err
+			}
+		}
+	}
+	modeContent := "false\n"
+	if allow {
+		modeContent = "true\n"
+	}
+	if err := deps.Fs.WriteFile(modeFile, modeContent, 0o644); err != nil {
+		return err
+	}
+	if err := deps.Fs.Chown(modeFile, 0, 0); err != nil {
+		return err
+	}
+	if err := deps.Fs.Chmod(modeFile, 0o644); err != nil {
+		return err
+	}
+
+	var gwID, ownerUID string
+	if bundle != nil {
+		gwID = strings.TrimSpace(bundle.GatewayID)
+		if bundle.BuilderIdentity != nil {
+			ownerUID = strings.TrimSpace(bundle.BuilderIdentity.OwnerUID)
+		}
+	}
+	if gwID == "" {
+		gwID = strings.TrimSpace(deps.GatewayID)
+	}
+	identPayload, err := json.Marshal(struct {
+		OctogeeAPIURL string `json:"octogeeApiUrl"`
+		GatewayID     string `json:"gatewayId"`
+		OwnerUID      string `json:"ownerUid,omitempty"`
+	}{
+		OctogeeAPIURL: strings.TrimRight(strings.TrimSpace(deps.APIUrl), "/"),
+		GatewayID:     gwID,
+		OwnerUID:      ownerUID,
+	})
+	if err != nil {
+		return err
+	}
+	if err := deps.Fs.WriteFile(identityFile, string(identPayload)+"\n", 0o644); err != nil {
+		return err
+	}
+	if err := deps.Fs.Chown(identityFile, 0, 0); err != nil {
+		return err
+	}
+	return deps.Fs.Chmod(identityFile, 0o644)
+}
+
+func writePrivateToken(deps *VmAgentDeps, dir, file, content string, uid, gid int, dirMode, fileMode os.FileMode) error {
 	if err := deps.Fs.Mkdir(dir); err != nil {
 		return err
 	}
-	if err := deps.Fs.Chown(dir, AgentUID, AgentGID); err != nil {
+	if err := deps.Fs.Chown(dir, uid, gid); err != nil {
 		return err
 	}
-	if err := deps.Fs.Chmod(dir, 0o700); err != nil {
+	if err := deps.Fs.Chmod(dir, dirMode); err != nil {
 		return err
 	}
 	p := dir + "/" + file
-	if err := deps.Fs.WriteFile(p, content, 0o600); err != nil {
+	if err := deps.Fs.WriteFile(p, content, fileMode); err != nil {
 		return err
 	}
-	if err := deps.Fs.Chown(p, AgentUID, AgentGID); err != nil {
+	if err := deps.Fs.Chown(p, uid, gid); err != nil {
 		return err
 	}
-	return deps.Fs.Chmod(p, 0o600)
+	return deps.Fs.Chmod(p, fileMode)
 }
 
 func WriteTokens(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) error {
@@ -334,7 +447,7 @@ func WriteTokens(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntim
 	if err := deps.Fs.Chown(tokensRoot, 0, 0); err != nil {
 		return err
 	}
-	if err := deps.Fs.Chmod(tokensRoot, 0o700); err != nil {
+	if err := deps.Fs.Chmod(tokensRoot, 0o711); err != nil {
 		return err
 	}
 	var accessToken *string
@@ -346,12 +459,13 @@ func WriteTokens(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntim
 		if err != nil {
 			return err
 		}
+		uid, gid, dirMode, fileMode := volumeOwnerIDs(bundle, volume.Name)
 		if volume.Kind == "identityToken" {
 			tok, err := deps.Metadata.IdentityToken(ctx, volume.Audience)
 			if err != nil {
 				return err
 			}
-			if err := writePrivateToken(deps, dir, TokenFile, tok); err != nil {
+			if err := writePrivateToken(deps, dir, TokenFile, tok, uid, gid, dirMode, fileMode); err != nil {
 				return err
 			}
 		} else if volume.Kind == "kubernetesApi" {
@@ -362,14 +476,14 @@ func WriteTokens(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntim
 				}
 				accessToken = &tok
 			}
-			if err := writePrivateToken(deps, dir, TokenFile, *accessToken); err != nil {
+			if err := writePrivateToken(deps, dir, TokenFile, *accessToken, uid, gid, dirMode, fileMode); err != nil {
 				return err
 			}
 			caCert := ""
 			if bundle.Kubernetes != nil {
 				caCert = bundle.Kubernetes.CACert
 			}
-			if err := writePrivateToken(deps, dir, CAFile, caCert); err != nil {
+			if err := writePrivateToken(deps, dir, CAFile, caCert, uid, gid, dirMode, fileMode); err != nil {
 				return err
 			}
 		}
@@ -440,8 +554,14 @@ func EnsureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 		if err := deps.Fs.Mkdir(dir); err != nil {
 			return err
 		}
-		if err := deps.Fs.Chown(dir, AgentUID, AgentGID); err != nil {
+		uid, gid, dirMode, _ := volumeOwnerIDs(bundle, volume.Name)
+		if err := deps.Fs.Chown(dir, uid, gid); err != nil {
 			return err
+		}
+		if dirMode != 0o700 {
+			if err := deps.Fs.Chmod(dir, dirMode); err != nil {
+				return err
+			}
 		}
 	}
 	for _, c := range bundle.Containers {
@@ -450,7 +570,10 @@ func EnsureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 			if err := deps.Fs.Mkdir(documents); err != nil {
 				return err
 			}
-			if err := deps.Fs.Chown(documents, AgentUID, AgentGID); err != nil {
+			if err := deps.Fs.Chown(documents, DesktopUID, GatewayGID); err != nil {
+				return err
+			}
+			if err := deps.Fs.Chmod(documents, 0o770); err != nil {
 				return err
 			}
 			break
@@ -1711,6 +1834,11 @@ func ConvergeOnce(
 	if err := EnsureVolumes(ctx, deps, bundle, identity.InstanceID); err != nil {
 		return state, err
 	}
+	if deps.SudoModeFile != "" || deps.BuilderIdentityFile != "" {
+		if err := EnsureSudoPrivilegeMode(deps, bundle); err != nil {
+			return state, err
+		}
+	}
 	running := make([]*ContainerInspection, len(bundle.Containers))
 	for i, c := range bundle.Containers {
 		insp, err := InspectContainer(ctx, deps.Engine, ContainerName(c.Name))
@@ -2076,6 +2204,8 @@ func pollWarmStandbyBinding(ctx context.Context, deps *VmAgentDeps) *VmAgentDeps
 		SnapshotTimeout:            deps.SnapshotTimeout,
 		CheckpointImageReportEvery: deps.CheckpointImageReportEvery,
 		PreemptionFlushTimeout:     deps.PreemptionFlushTimeout,
+		SudoModeFile:               deps.SudoModeFile,
+		BuilderIdentityFile:        deps.BuilderIdentityFile,
 		OnPreempted:                deps.OnPreempted,
 	}
 	bound.Log(fmt.Sprintf("[vm-agent] warm standby bound to gateway %s", bound.GatewayID))
