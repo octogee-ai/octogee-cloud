@@ -47,7 +47,7 @@ func (a UsageArchive) projectDay(ctx context.Context, tx pgx.Tx, q usage.Query, 
 	if err := ctx.Err(); err != nil {
 		return verifiedDay{}, err
 	}
-	return v.totals(r), nil
+	return v.totals(r)
 }
 
 // Reuse exactly the collector's visibility, lease, receipt, and overlap

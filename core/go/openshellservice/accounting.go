@@ -44,7 +44,7 @@ func (a UsageArchive) Install(ctx context.Context) error {
    summary jsonb NOT NULL,
    PRIMARY KEY(tenant,builder,day_ms,revision)
  );
- ALTER TABLE openshell_test.usage_days ADD COLUMN IF NOT EXISTS witness_index bytea;
+ ALTER TABLE openshell_test.usage_days ADD COLUMN IF NOT EXISTS witness_index bytea, ADD COLUMN IF NOT EXISTS masked_index bytea;
  CREATE TABLE IF NOT EXISTS openshell_test.usage_withdrawals (
    tenant text NOT NULL, builder text NOT NULL, day_ms bigint NOT NULL,
    fingerprint bytea NOT NULL CHECK(octet_length(fingerprint)=32),
@@ -111,9 +111,9 @@ func dayQuery(q usage.Query) bool {
 }
 
 type clockBounds struct {
-	minimum, maximum int64
-	times            []int64
-	seen, disputed   bool
+	minimum, maximum          int64
+	times                     []int64
+	seen, disputed, duplicate bool
 }
 
 type clockVerifier struct {
@@ -151,7 +151,7 @@ func (a UsageArchive) verifyClocks(ctx context.Context, proofs []ClockProof, now
 			v.byBoot[key] = window
 		} else {
 			if window.times[len(window.times)-1] == c.MonotonicMS {
-				return nil, pool.ErrInvalid
+				window.duplicate = true
 			}
 			window.minimum = max(window.minimum, anchor-tolerance)
 			window.maximum = min(window.maximum, anchor+tolerance)
@@ -187,9 +187,11 @@ func (v *clockVerifier) reject(e usage.Event) bool {
 
 type verifiedDay struct {
 	DailyTotals
-	witnesses  []byte
-	authority  ed25519.PublicKey
-	signatures [][]byte
+	witnesses       []byte
+	authority       ed25519.PublicKey
+	signatures      [][]byte
+	submitted       []byte
+	submittedDigest string
 }
 
 // A changed digest can be reconciled unattended only when every previous
@@ -241,35 +243,75 @@ func (d verifiedDay) checkWithdrawals(ctx context.Context, tx pgx.Tx, q usage.Qu
 	return nil
 }
 
-// Only a manual replacement can remove or restore a fingerprint on its
-// own day. Reinstating it never clears another day's independent decision.
-func (d verifiedDay) updateWithdrawals(ctx context.Context, tx pgx.Tx, latest DailyUsage, previous []byte) error {
-	if len(previous)%sha256.Size != 0 || len(previous) > MaxClockProofs*sha256.Size {
-		return pool.ErrConflict
-	}
+// Before the first indexed replacement, accept either the exact visible
+// proof set or the exact historical bundle. A controller overlap may have
+// removed the last visible observation since the original manual capture.
+func (d verifiedDay) hydrateIndex(ctx context.Context, tx pgx.Tx, latest DailyUsage) ([]byte, error) {
 	empty := sha256.Sum256(nil)
-	if len(previous) == 0 && latest.WitnessDigest != hex.EncodeToString(empty[:]) {
-		// Pre-index snapshots can only be hydrated by the original proofs.
-		// Preserve the signed digest, revision and original capture time.
-		if d.WitnessDigest != latest.WitnessDigest || len(d.witnesses) == 0 {
-			return pool.ErrConflict
-		}
-		_, err := tx.Exec(ctx, `UPDATE openshell_test.usage_days SET witness_index=$5
- WHERE tenant=$1 AND builder=$2 AND day_ms=$3 AND revision=$4`, latest.TenantID, latest.BuilderID, latest.FromMS, latest.Revision, d.witnesses)
-		return err
+	if latest.WitnessDigest == hex.EncodeToString(empty[:]) {
+		return nil, nil
 	}
-	if d.WitnessDigest == latest.WitnessDigest {
-		return nil
+	var restored []byte
+	switch latest.WitnessDigest {
+	case d.WitnessDigest:
+		restored = d.witnesses
+	case d.submittedDigest:
+		restored = d.submitted
+	default:
+		return nil, pool.ErrConflict
 	}
-	present := make(map[[sha256.Size]byte]bool)
+	_, err := tx.Exec(ctx, `UPDATE openshell_test.usage_days SET witness_index=$5
+ WHERE tenant=$1 AND builder=$2 AND day_ms=$3 AND revision=$4`, latest.TenantID, latest.BuilderID, latest.FromMS, latest.Revision, restored)
+	return restored, err
+}
+
+// Keep an association with a masked observation only if it belonged to
+// this day before the controller took over. Other owners' samples never
+// enter this index. Only a manual request can withdraw a masked sample.
+func (d verifiedDay) maskedWitnesses(previous, masked []byte, manual bool) ([]byte, [][]byte, error) {
+	const limit = MaxClockProofs * sha256.Size
+	if len(previous)%sha256.Size != 0 || len(masked)%sha256.Size != 0 || len(previous) > limit || len(masked) > limit {
+		return nil, nil, pool.ErrConflict
+	}
+	if len(previous)+len(masked) == 0 {
+		return nil, nil, nil
+	}
+	type fingerprint = [sha256.Size]byte
+	visible := make(map[fingerprint]bool)
 	for h := range slices.Chunk(d.witnesses, sha256.Size) {
-		present[[sha256.Size]byte(h)] = true
+		visible[fingerprint(h)] = true
 	}
-	var removed [][]byte
-	for h := range slices.Chunk(previous, sha256.Size) {
-		if !present[[sha256.Size]byte(h)] {
-			removed = append(removed, h)
+	supplied := make(map[fingerprint]bool)
+	if manual {
+		for h := range slices.Chunk(d.submitted, sha256.Size) {
+			supplied[fingerprint(h)] = true
 		}
+	}
+	var keep []byte
+	var removed [][]byte
+	for _, index := range [][]byte{masked, previous} {
+		for h := range slices.Chunk(index, sha256.Size) {
+			if visible[fingerprint(h)] {
+				continue
+			}
+			if !manual || supplied[fingerprint(h)] {
+				keep = append(keep, h...)
+			} else {
+				removed = append(removed, h)
+			}
+		}
+	}
+	if len(keep) > limit {
+		return nil, nil, ErrReportLimit
+	}
+	return keep, removed, nil
+}
+
+// Only visible proofs can clear a withdrawal. A fleet bundle containing
+// an unrelated or masked sample does not reinstate that sample.
+func (d verifiedDay) updateWithdrawals(ctx context.Context, tx pgx.Tx, latest DailyUsage, removed [][]byte) error {
+	if d.WitnessDigest == latest.WitnessDigest && len(removed) == 0 {
+		return nil
 	}
 	if len(removed) > 0 {
 		if _, err := tx.Exec(ctx, `INSERT INTO openshell_test.usage_withdrawals(tenant,builder,day_ms,fingerprint)
@@ -282,7 +324,7 @@ func (d verifiedDay) updateWithdrawals(ctx context.Context, tx pgx.Tx, latest Da
 			return err
 		}
 	}
-	if len(present) > 0 {
+	if len(d.witnesses) > 0 {
 		_, err := tx.Exec(ctx, `DELETE FROM openshell_test.usage_withdrawals
  WHERE tenant=$1 AND builder=$2 AND day_ms=$3 AND fingerprint=ANY($4::bytea[])`, latest.TenantID, latest.BuilderID, latest.FromMS, slices.Collect(slices.Chunk(d.witnesses, sha256.Size)))
 		return err
@@ -290,25 +332,34 @@ func (d verifiedDay) updateWithdrawals(ctx context.Context, tx pgx.Tx, latest Da
 	return nil
 }
 
-func (v *clockVerifier) totals(r usage.Report) verifiedDay {
-	witnesses := make([]byte, 0)
-	var signatures [][]byte
-	digest := sha256.New()
+func (v *clockVerifier) totals(r usage.Report) (verifiedDay, error) {
+	day := verifiedDay{authority: v.authority, DailyTotals: DailyTotals{UnverifiedBoots: v.unverified, Pending: r.Pending, BuilderMS: r.BuilderMS, SessionMS: r.SessionMS, RunningMS: r.RunningMS, AllocatedMS: r.AllocatedMS}}
+	digest, all := sha256.New(), sha256.New()
 	for _, proof := range v.proofs {
 		c := proof.Sample
-		if v.byBoot[usage.Source{WorkerID: c.WorkerID, BootID: c.BootID}].seen {
+		window := v.byBoot[usage.Source{WorkerID: c.WorkerID, BootID: c.BootID}]
+		// Every sample has already passed signature and timestamp checks.
+		// Duplicate monotonic readings conflict only on a projected boot.
+		if window.seen && window.duplicate {
+			return verifiedDay{}, pool.ErrInvalid
+		}
+		part := sha256.New()
+		part.Write(v.authority)
+		part.Write(proof.Signature)
+		fp := part.Sum(nil)
+		day.submitted = append(day.submitted, fp...)
+		all.Write(v.authority)
+		all.Write(proof.Signature)
+		if window.seen {
 			digest.Write(v.authority)
 			digest.Write(proof.Signature)
-			// Bind each index entry to the signing authority as well as the
-			// verified sample. Never persist raw proofs in the daily archive.
-			part := sha256.New()
-			part.Write(v.authority)
-			part.Write(proof.Signature)
-			witnesses = part.Sum(witnesses)
-			signatures = append(signatures, proof.Signature)
+			day.witnesses = append(day.witnesses, fp...)
+			day.signatures = append(day.signatures, proof.Signature)
 		}
 	}
-	return verifiedDay{DailyTotals: DailyTotals{UnverifiedBoots: v.unverified, WitnessDigest: hex.EncodeToString(digest.Sum(nil)), Pending: r.Pending, BuilderMS: r.BuilderMS, SessionMS: r.SessionMS, RunningMS: r.RunningMS, AllocatedMS: r.AllocatedMS}, witnesses: witnesses, authority: v.authority, signatures: signatures}
+	day.WitnessDigest = hex.EncodeToString(digest.Sum(nil))
+	day.submittedDigest = hex.EncodeToString(all.Sum(nil))
+	return day, nil
 }
 
 // Only one maintenance writer. Acquire the lock before the first snapshot
@@ -388,9 +439,9 @@ func (a UsageArchive) refreshDay(ctx context.Context, tx pgx.Tx, q usage.Query, 
 		return pool.ErrStale
 	}
 	out.Query = q
-	var previous []byte
-	err := tx.QueryRow(ctx, `SELECT revision,as_of,summary,witness_index FROM openshell_test.usage_days
-   WHERE tenant=$1 AND builder=$2 AND day_ms=$3 ORDER BY revision DESC LIMIT 1`, q.TenantID, q.BuilderID, q.FromMS).Scan(&out.Revision, &out.AsOf, &out.DailyTotals, &previous)
+	var previous, masked []byte
+	err := tx.QueryRow(ctx, `SELECT revision,as_of,summary,witness_index,masked_index FROM openshell_test.usage_days
+   WHERE tenant=$1 AND builder=$2 AND day_ms=$3 ORDER BY revision DESC LIMIT 1`, q.TenantID, q.BuilderID, q.FromMS).Scan(&out.Revision, &out.AsOf, &out.DailyTotals, &previous, &masked)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
@@ -404,6 +455,16 @@ func (a UsageArchive) refreshDay(ctx context.Context, tx pgx.Tx, q usage.Query, 
 		return err
 	}
 	totals := day.DailyTotals
+	if expected != nil && out.Revision > 0 && len(previous) == 0 {
+		previous, err = day.hydrateIndex(ctx, tx, *out)
+		if err != nil {
+			return err
+		}
+	}
+	keep, removed, err := day.maskedWitnesses(previous, masked, expected != nil)
+	if err != nil {
+		return err
+	}
 	if expected == nil {
 		if totals.UnverifiedBoots > 0 {
 			return pool.ErrConflict
@@ -415,11 +476,11 @@ func (a UsageArchive) refreshDay(ctx context.Context, tx pgx.Tx, q usage.Query, 
 			return err
 		}
 	} else if out.Revision > 0 {
-		if err := day.updateWithdrawals(ctx, tx, *out, previous); err != nil {
+		if err := day.updateWithdrawals(ctx, tx, *out, removed); err != nil {
 			return err
 		}
 	}
-	if out.Revision > 0 && totals == out.DailyTotals {
+	if out.Revision > 0 && totals == out.DailyTotals && bytes.Equal(keep, masked) {
 		return nil
 	}
 	if out.Revision == 64 {
@@ -428,7 +489,7 @@ func (a UsageArchive) refreshDay(ctx context.Context, tx pgx.Tx, q usage.Query, 
 	out.Revision++
 	out.DailyTotals = totals
 	out.AsOf = now
-	_, err = tx.Exec(ctx, `INSERT INTO openshell_test.usage_days(tenant,builder,day_ms,revision,as_of,summary,witness_index) VALUES($1,$2,$3,$4,$5,$6,$7)`, q.TenantID, q.BuilderID, q.FromMS, out.Revision, now, totals, day.witnesses)
+	_, err = tx.Exec(ctx, `INSERT INTO openshell_test.usage_days(tenant,builder,day_ms,revision,as_of,summary,witness_index,masked_index) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, q.TenantID, q.BuilderID, q.FromMS, out.Revision, now, totals, day.witnesses, keep)
 	return err
 }
 

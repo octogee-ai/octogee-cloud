@@ -336,3 +336,113 @@ func TestScheduledMidnightCommit(t *testing.T) {
 		}
 	})
 }
+
+func TestScheduledMaskedClockEvidence(t *testing.T) {
+	for _, mode := range []string{"supplied", "withdrawn", "legacy"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			s, q, session := journal(t)
+			today := time.Now().UTC().Truncate(24 * time.Hour)
+			from := today.Add(-24 * time.Hour)
+			q.FromMS, q.ToMS = from.UnixMilli(), today.UnixMilli()
+			p := pool.Placement{PlacementID: "lease", Epoch: 3, TenantID: q.TenantID, BuilderID: q.BuilderID, WorkerID: "node", WorkspaceID: "uid", ReservedAt: from.Add(-time.Minute), ConfirmedAt: from, ExpiresAt: from.Add(time.Minute)}
+			s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id='lease'", p)
+			allocation := append([]usage.Event(nil), session...)
+			allocation[0].Kind, allocation[1].Kind = usage.AllocationStart, usage.AllocationStop
+			for i := range session {
+				allocation[i].SessionID, allocation[i].WorkloadID = "", ""
+				allocation[i].UnixMS = q.FromMS + allocation[i].MonotonicMS
+				session[i].Sequence += 2
+				session[i].MonotonicMS += 5000
+				session[i].UnixMS = q.FromMS + session[i].MonotonicMS
+			}
+			requireOK(t, s.Collect(ctx, "node", allocation))
+			pub, priv, err := ed25519.GenerateKey(nil)
+			requireOK(t, err)
+			a := UsageArchive{DB: s.db, Authority: pub}
+			requireOK(t, a.Install(ctx))
+			c := ClockSample{WorkerID: "node", BootID: "boot", MonotonicMS: 20000, UTCMS: q.FromMS + 20000}
+			raw, err := json.Marshal(c)
+			requireOK(t, err)
+			proofs := []ClockProof{{Sample: c, Signature: ed25519.Sign(priv, append([]byte("openshell-test-clock-v1\n"), raw...))}}
+			first, err := a.Refresh(ctx, q, 0, proofs)
+			if err != nil || first.AllocatedMS != 1250 {
+				t.Fatal("worker allocation unavailable", first, err)
+			}
+			s.mustExec(t, ctx, `INSERT INTO openshell_test.allocations(placement,tenant,builder,worker,epoch,creating,started_at)
+ VALUES ('lease','owner','builder','node',3,true,$1)`, from)
+			if mode == "legacy" {
+				s.mustExec(t, ctx, "ALTER TABLE openshell_test.usage_days DROP COLUMN witness_index")
+				requireOK(t, a.Install(ctx))
+			}
+			masked, err := a.Refresh(ctx, q, 1, proofs)
+			if err != nil || masked.Revision != 2 || masked.WitnessDigest == first.WitnessDigest {
+				t.Fatal("controller did not supersede worker", masked, err)
+			}
+			if mode == "withdrawn" {
+				removed, err := a.Refresh(ctx, q, 2, nil)
+				if err != nil || removed.Revision != 3 || removed.DailyTotals != masked.DailyTotals {
+					t.Fatal("missed withdrawal during suppression", removed, err)
+				}
+				if _, err := a.Refresh(ctx, q, 2, proofs); !errors.Is(err, pool.ErrConflict) {
+					t.Fatal("stale writer restored suppressed sample", err)
+				}
+			}
+			requireOK(t, s.Collect(ctx, "node", session))
+			_, err = a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, proofs)
+			if mode == "withdrawn" {
+				if !errors.Is(err, pool.ErrConflict) {
+					t.Fatal("suppressed withdrawal forgotten", err)
+				}
+				if _, err := a.Refresh(ctx, q, 3, proofs); err != nil {
+					t.Fatal("manual restoration rejected", err)
+				}
+				_, err = a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, proofs)
+			}
+			if err != nil {
+				t.Fatal("still-supplied witness marked withdrawn", err)
+			}
+			days, err := a.Read(ctx, q, false)
+			if err != nil || len(days) != 1 || days[0].BuilderMS != 1250 {
+				t.Fatal("later session lost", days, err)
+			}
+		})
+	}
+}
+
+func TestScheduledUnrelatedDuplicateClock(t *testing.T) {
+	ctx := t.Context()
+	s, q, events := journal(t)
+	q.ToMS = time.Now().UTC().Truncate(24 * time.Hour).UnixMilli()
+	q.FromMS = q.ToMS - 86400000
+	pub, priv, err := ed25519.GenerateKey(nil)
+	requireOK(t, err)
+	a := UsageArchive{DB: s.db, Authority: pub}
+	requireOK(t, a.Install(ctx))
+	c := ClockSample{WorkerID: "node", BootID: "boot", MonotonicMS: 20000, UTCMS: events[0].UnixMS}
+	raw, err := json.Marshal(c)
+	requireOK(t, err)
+	proof := ClockProof{Sample: c, Signature: ed25519.Sign(priv, append([]byte("openshell-test-clock-v1\n"), raw...))}
+	bundle := []ClockProof{proof, proof}
+	first, err := a.Refresh(ctx, q, 0, nil)
+	requireOK(t, err)
+	repeat, err := a.Refresh(ctx, q, 1, bundle)
+	if err != nil || repeat.Revision != 1 || repeat.DailyTotals != first.DailyTotals {
+		t.Fatal("unrelated duplicate blocked owner", repeat, err)
+	}
+	if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, bundle); err != nil {
+		t.Fatal("unrelated duplicate blocked schedule", err)
+	}
+	bad := proof
+	bad.Sample.UTCMS--
+	if _, err := a.Refresh(ctx, q, 1, []ClockProof{proof, bad}); !errors.Is(err, pool.ErrInvalid) {
+		t.Fatal("ignored invalid signature", err)
+	}
+	requireOK(t, s.Collect(ctx, "node", events))
+	if _, err := a.Refresh(ctx, q, 1, bundle); !errors.Is(err, pool.ErrInvalid) {
+		t.Fatal("visible duplicate accepted", err)
+	}
+	if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, bundle); !errors.Is(err, pool.ErrInvalid) {
+		t.Fatal("visible duplicate accepted on schedule", err)
+	}
+}
