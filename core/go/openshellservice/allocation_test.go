@@ -133,7 +133,7 @@ func TestAllocationOptInNeverReassignsLegacyPlacement(t *testing.T) {
 // Ambiguous provider retries and implausible removal clocks must not turn
 // later observations of an empty inventory into retained runtime.
 func TestAllocationUncertainRemoval(t *testing.T) {
-	for _, mode := range []string{"clock", "retry", "retry-clock", "identity"} {
+	for _, mode := range []string{"clock", "retry", "retry-clock", "identity", "reservation-after-stop", "reservation-after-confirmation", "reservation-missing"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			base := configured(t)
@@ -177,10 +177,22 @@ func TestAllocationUncertainRemoval(t *testing.T) {
 			if closed.RemovedAt == nil {
 				t.Fatal("missing provider removal")
 			}
-			if mode == "identity" {
-				s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=jsonb_set(body,'{epoch}','999') WHERE id=$1", c.PlacementID)
-			}
 			q := usage.Query{Environment: "test", TenantID: c.TenantID, BuilderID: c.BuilderID, FromMS: p.ReservedAt.UnixMilli(), ToMS: p.ExpiresAt.UnixMilli()}
+			switch mode {
+			case "identity":
+				s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=jsonb_set(body,'{epoch}','999') WHERE id=$1", c.PlacementID)
+			case "reservation-missing":
+				s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=body-'reservedAt' WHERE id=$1", c.PlacementID)
+			case "reservation-after-stop", "reservation-after-confirmation":
+				// Corrupt reservation evidence must neither hide this pair from
+				// the report nor allow it to contribute any duration.
+				reserved := p.ConfirmedAt.Add(time.Microsecond)
+				if mode == "reservation-after-stop" {
+					reserved = closed.RemovedAt.Add(2 * time.Millisecond)
+					q.ToMS = closed.RemovedAt.UnixMilli() + 1
+				}
+				s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=jsonb_set(body,'{reservedAt}',to_jsonb($2::timestamptz)) WHERE id=$1", c.PlacementID, reserved)
+			}
 			if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.AllocatedMS != 0 {
 				t.Fatal("uncertain occupancy counted", r, err)
 			}
@@ -206,7 +218,7 @@ func TestAllocationSharesReportLimit(t *testing.T) {
 	s.mustExec(t, ctx, `WITH create_rows AS (
  INSERT INTO openshell_test.placements(id,body,removed_at)
  SELECT 'managed-'||i,jsonb_build_object('placementId','managed-'||i,'tenantId','owner','builderId','builder',
- 'workerId','node','epoch',i,'confirmedAt',$1::timestamptz,'fencedAt',$2::timestamptz,'expiresAt',$2::timestamptz), $2
+ 'workerId','node','epoch',i,'reservedAt',$1::timestamptz,'confirmedAt',$1::timestamptz,'fencedAt',$2::timestamptz,'expiresAt',$2::timestamptz), $2
  FROM generate_series(1,24999) i RETURNING id,body)
  INSERT INTO openshell_test.allocations(placement,tenant,builder,worker,epoch,creating,removing,started_at,stopped_at)
  SELECT id,'owner','builder','node',(body->>'epoch')::bigint,true,true,$1,$2 FROM create_rows`, time.UnixMilli(q.FromMS), time.UnixMilli(q.FromMS+10))

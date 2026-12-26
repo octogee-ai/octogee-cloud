@@ -169,7 +169,12 @@ def supervise(listener, healthy, database, identity, sentinel):
     # Withdraw even an idle socket if the gateway or its external marker is lost.
     try:
         while True:
-            healthy()
+            try:
+                healthy()
+            except Stopping:
+                # Only a requested stop after exposure is routine. Listener
+                # and gateway teardown still run and propagate failures.
+                return
             worker.require(runtime.verify_inventory(database, sentinel=sentinel) == identity)
             if not listener.wait_for_termination(timeout=1):
                 raise RuntimeError("workspace listener stopped unexpectedly")

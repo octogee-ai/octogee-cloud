@@ -149,6 +149,27 @@ class Inventory(TestCase):
         ctx.abort.assert_called_once_with(grpc.StatusCode.UNAVAILABLE, "worker stopping")
         forward.assert_called_once()
 
+    def test_sigterm_after_listener_ready_exits_cleanly_only_if_teardown_succeeds(self):
+        _, _, database, identity, _, _ = self.mutation()
+        for failure in (None, OSError("listener teardown failed")):
+            with self.subTest(failure=failure), worker_runtime.cancellation() as check:
+                listener = mock.Mock()
+
+                def stop_while_waiting(timeout):
+                    self.assertEqual(listener.wait_for_termination.call_count, 1)
+                    signal.raise_signal(signal.SIGTERM)
+                    return True
+
+                listener.wait_for_termination.side_effect = stop_while_waiting
+                listener.stop.return_value.wait.side_effect = failure
+                if failure:
+                    with self.assertRaisesRegex(OSError, "listener teardown failed"):
+                        worker_runtime.supervise(listener, check, database, identity, None)
+                else:
+                    self.assertIsNone(worker_runtime.supervise(listener, check, database, identity, None))
+                listener.stop.assert_called_once_with(0)
+                listener.stop.return_value.wait.assert_called_once()
+
     def test_cancellation_during_credential_recheck(self):
         for cause in ("shutdown", "disconnect", "deadline"):
             with self.subTest(cause=cause), worker_runtime.cancellation() as check:

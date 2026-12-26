@@ -67,7 +67,7 @@ func TestShutdownDuringForward(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg.BootID = strings.TrimSpace(string(raw))
-		cfg.Observer = testObserver(dir + "/waiting")
+		cfg.Observer = testObserver(t, dir+"/waiting")
 		// A pending batch forces the live observer through its startup drain.
 		// The isolated resolver below sends SIGTERM while collection is active.
 		journal, err := producer.Open(cfg.JournalDir, cfg.WorkerID, cfg.BootID)

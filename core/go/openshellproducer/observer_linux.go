@@ -156,10 +156,9 @@ func (s *Source) Record(t Transition) (usage.Event, error) {
 		if last.Last == 0 {
 			row.UnixMS = 0
 		}
-		if usage.Validate(row) != nil {
-			return usage.Event{}, errInvalid
+		if err := s.reserve(row); err != nil {
+			return usage.Event{}, err
 		}
-		s.reserved = row
 		return row, err
 	}
 	err = s.save(row)
@@ -167,6 +166,25 @@ func (s *Source) Record(t Transition) (usage.Event, error) {
 		s.reserved = row
 	}
 	return row, err
+}
+
+// Before reserving an uncommitted event, apply the journal's identity,
+// sequence and timing checks under its lock. A first observation may not
+// have a UTC anchor yet. Only validate a copy with a zero offset in that
+// case, and require the original, unstamped event on retry.
+func (s *Source) reserve(row usage.Event) error {
+	if row.Sequence != s.journal.tail().Last+1 {
+		return errInvalid
+	}
+	check := row
+	if check.Sequence == 1 && check.UnixMS == 0 {
+		check.UnixMS = check.MonotonicMS
+	}
+	if _, err := s.journal.describe([]usage.Event{check}, nil); err != nil {
+		return err
+	}
+	s.reserved = row
+	return nil
 }
 
 func (s *Source) save(row usage.Event) error {
@@ -194,10 +212,19 @@ func (s *Source) Retry(row usage.Event) error {
 	if s.reserved.Sequence != 0 && row.Sequence > last.Last && row != s.reserved {
 		return errInvalid
 	}
-	if err := s.clock.verify(&row, &last); err != nil {
-		return err
+	// Recovery can start here with no in-memory reservation. Keep the
+	// caller's original representation even if verification filled in UTC.
+	original := row
+	err := s.clock.verify(&row, &last)
+	if err == nil {
+		err = s.save(row)
 	}
-	if err := s.save(row); err != nil {
+	if err != nil {
+		if row.Sequence > last.Last && (err == ErrClockUnstable || err == ErrClockOffset || errors.Is(err, ErrFull)) {
+			if holdErr := s.reserve(original); holdErr != nil {
+				return holdErr
+			}
+		}
 		return err
 	}
 	if row.Sequence == s.reserved.Sequence {
@@ -208,11 +235,14 @@ func (s *Source) Retry(row usage.Event) error {
 
 func (read clockReader) verify(e *usage.Event, retry *cursor) error {
 	elapsed, anchor, err := read.sample()
-	if err != nil {
+	if err != nil && err != ErrClockUnstable {
 		return err
 	}
 	if e.MonotonicMS > elapsed {
 		return errInvalid
+	}
+	if err != nil {
+		return err
 	}
 	if retry != nil && e.Sequence == 1 && e.UnixMS == 0 {
 		// A prior Retry may itself have committed before its caller crashed.

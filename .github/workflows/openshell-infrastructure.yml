@@ -38,7 +38,10 @@ jobs:
       - name: Exercise authenticated Unix replay as a dedicated runner user
         working-directory: core/go
         run: |
-          test "$(id -u)" != 0 && test "$(id -u)" != 65534 || exit 1
+          overflow=$(cat /proc/sys/kernel/overflowuid)
+          case "$(id -u)" in
+            0|59243|65534|"$overflow") exit 1 ;;
+          esac
           go test -race -run '^TestLive' ./openshellproducer
       - name: Check non-serving worker bootstrap
         working-directory: desktop/image/openshell-worker

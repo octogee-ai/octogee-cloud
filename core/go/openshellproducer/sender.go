@@ -12,15 +12,34 @@ import (
 	trust "github.com/octogee-ai/octogee-cloud/core/go/openshelltrust"
 	"net"
 	"net/http"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
 	"time"
 )
 
 const poolHost = "openshell-pool.octogee-openshell-test.svc"
 
-// ValidPeerUID excludes root, the worker/gateway service account and the
-// overflow identity shared by otherwise unmapped peers.
+// ValidPeerUID excludes root, the gateway, nobody and the kernel's live
+// fallback for unmapped credentials. Darwin supports batch mode only.
 func ValidPeerUID(uid uint32) bool {
-	return uid != 0 && uid != 59243 && uid != 65534
+	if uid == 0 || uid == 59243 || uid == 65534 || uid == ^uint32(0) {
+		return false
+	}
+	return runtime.GOOS == "darwin" || mappedUID(uid, "/proc/sys/kernel/overflowuid")
+}
+
+// Read on each authentication, including reconnects. Never guess a
+// fallback when procfs is unavailable in a restricted service.
+func mappedUID(uid uint32, path string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	value := strings.TrimSuffix(string(raw), "\n")
+	overflow, err := strconv.ParseUint(value, 10, 32)
+	return err == nil && strconv.FormatUint(overflow, 10) == value && uint32(overflow) != uid
 }
 
 type Sender struct {

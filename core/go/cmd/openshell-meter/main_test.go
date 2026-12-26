@@ -91,17 +91,20 @@ func TestCorrectInitialMeterIdentity(t *testing.T) {
 	defer j.Close()
 }
 
-func testObserver(socket string) *observerConfig {
-	uid := uint32(59244)
-	if uid == uint32(os.Geteuid()) {
-		uid++
+func testObserver(t *testing.T, socket string) *observerConfig {
+	t.Helper()
+	for uid := uint32(59244); uid <= 59246; uid++ {
+		if uid != uint32(os.Geteuid()) && producer.ValidPeerUID(uid) {
+			return &observerConfig{Socket: socket, UID: uid}
+		}
 	}
-	return &observerConfig{Socket: socket, UID: uid}
+	t.Fatal("no distinct test peer available, check kernel overflow UID access")
+	return nil
 }
 
 func TestObserverNeverAcceptsBatchInput(t *testing.T) {
 	dir := t.TempDir()
-	c := config{WorkerID: "node", BootID: "boot", JournalDir: dir + "/queue", CAFile: dir + "/missing", CertFile: dir + "/cert", KeyFile: dir + "/key", Observer: testObserver(dir + "/socket")}
+	c := config{WorkerID: "node", BootID: "boot", JournalDir: dir + "/queue", CAFile: dir + "/missing", CertFile: dir + "/cert", KeyFile: dir + "/key", Observer: testObserver(t, dir+"/socket")}
 	if err := os.Mkdir(c.JournalDir, 0700); err != nil {
 		t.Fatal(err)
 	}

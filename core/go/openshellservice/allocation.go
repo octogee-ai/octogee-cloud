@@ -68,7 +68,10 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, o
 	var a allocations
 	rows, err := tx.Query(ctx, `
  WITH conflicts AS (SELECT DISTINCT unnest($4::text[]) AS placement)
- SELECT (p.body->>'reservedAt')::timestamptz, a.started_at, a.stopped_at,
+ SELECT (p.body->>'reservedAt')::timestamptz,
+    least(a.started_at, a.stopped_at, p.removed_at, (p.body->>'confirmedAt')::timestamptz,
+          (p.body->>'fencedAt')::timestamptz, (p.body->>'expiresAt')::timestamptz),
+    a.started_at, a.stopped_at,
     a.retry_only OR c.placement IS NOT NULL,
     (a.disputed AND NOT a.retry_only) OR
     (a.placement,a.tenant,a.builder,a.worker,a.epoch::text) IS DISTINCT FROM
@@ -92,9 +95,9 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, o
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var reserved, start, stop *time.Time
+		var reserved, earliest, start, stop *time.Time
 		var uncertain, unreliable bool
-		if err := rows.Scan(&reserved, &start, &stop, &uncertain, &unreliable); err != nil {
+		if err := rows.Scan(&reserved, &earliest, &start, &stop, &uncertain, &unreliable); err != nil {
 			return a, err
 		}
 		a.facts++
@@ -105,7 +108,13 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, o
 			return a, ErrReportLimit
 		}
 		switch {
-		case reserved != nil && reserved.UnixMilli() >= q.ToMS:
+		// Check chronology at database precision before either timestamp
+		// can exclude the interval from the requested millisecond window.
+		case reserved == nil || reserved.IsZero() || earliest == nil || reserved.After(*earliest):
+			a.pending++
+		case start != nil && stop != nil && stop.Before(*start):
+			a.pending++
+		case reserved.UnixMilli() >= q.ToMS:
 			continue
 		// A retry or second source makes the exact duration uncertain.
 		// A trustworthy removal still bounds the affected periods.
@@ -116,8 +125,6 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, o
 		case start.UnixMilli() >= q.ToMS:
 			continue
 		case stop == nil:
-			a.pending++
-		case stop.Before(*start):
 			a.pending++
 		default:
 			a.allocatedMS += max(int64(0), min(q.ToMS, stop.UnixMilli())-max(q.FromMS, start.UnixMilli()))

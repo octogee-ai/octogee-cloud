@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -65,7 +67,7 @@ func TestLiveReplay(t *testing.T) {
 	conn.SetDeadline(time.Now().Add(2 * time.Second))
 	// The isolated coverage collector runs as nobody. Its kernel peer
 	// identity is ambiguous and must never be authorized, even if pinned.
-	if uid == 0 || uid == 59243 || uid == 65534 {
+	if !ValidPeerUID(uid) {
 		defer source.Close()
 		defer conn.Close()
 		if err := <-done; err != errInvalid {
@@ -171,7 +173,7 @@ func TestLiveRejectsFalseEvidence(t *testing.T) {
 	if err := source.Deliver(t.Context(), client, uid+1); err != errInvalid {
 		t.Fatal("unexpected peer authorization", err)
 	}
-	if uid == 0 || uid == 59243 || uid == 65534 {
+	if !ValidPeerUID(uid) {
 		meter, err := Open(privateDir(t), "node", e.BootID)
 		if err != nil {
 			t.Fatal(err)
@@ -205,7 +207,7 @@ func TestLiveRejectsFalseEvidence(t *testing.T) {
 			ln, path := sourceSocket(t)
 			switch kind {
 			case "unstable":
-				clock = func() (clockReading, error) { return clockReading{1, 1, 100}, nil }
+				clock = func() (clockReading, error) { return clockReading{1, row.MonotonicMS, 100}, nil }
 				reject = ErrClockUnstable
 			case "uid":
 				expected++
@@ -345,7 +347,28 @@ func TestLiveClockNoInitialAnchor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer src.Close()
+	src.clock = func() (clockReading, error) { return clockReading{1100, 200, 1190}, nil }
+	for _, malformed := range []func(*usage.Event){
+		func(e *usage.Event) { e.WorkerID = "other" }, func(e *usage.Event) { e.Sequence++ }, func(e *usage.Event) { e.Epoch = 0 }, func(e *usage.Event) { e.MonotonicMS = 9999 },
+	} {
+		bad := first
+		malformed(&bad)
+		if err := src.Retry(bad); err != errInvalid {
+			t.Fatal("invalid provisional retry", err)
+		}
+	}
+	if err := src.Retry(first); err != ErrClockUnstable {
+		t.Fatal(err)
+	}
 	src.clock = func() (clockReading, error) { return clockReading{1250, 350, 1250}, nil }
+	changed := first
+	changed.AttemptID = "different"
+	if row, err := src.Record(Transition{TenantID: "a", BuilderID: "b", PlacementID: "p", Epoch: 1, WorkloadID: "w", AttemptID: "different", Kind: usage.WorkloadStart}); err != ErrRetryRequired || row.Sequence != 0 {
+		t.Fatal("reopened retry lost its reservation", row, err)
+	}
+	if err := src.Retry(changed); err != errInvalid {
+		t.Fatal("replaced provisional first retry", err)
+	}
 	if err := src.Retry(first); err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +384,7 @@ func TestLiveClockNoInitialAnchor(t *testing.T) {
 // A rejected stream head cannot cancel an earlier durable collector batch.
 func TestLiveDrainAfterRefusal(t *testing.T) {
 	uid := uint32(os.Geteuid())
-	if uid == 0 || uid == 59243 || uid == 65534 {
+	if !ValidPeerUID(uid) {
 		t.Skip("requires an authorized source UID")
 	}
 	for _, kind := range []string{"clock", "protocol", "outage", "stalled"} {
@@ -569,5 +592,51 @@ func TestLiveClockFailureReservesSequence(t *testing.T) {
 				t.Fatal(resumed, err)
 			}
 		})
+	}
+}
+
+func TestLiveReopenedRetryReservesOnFullJournal(t *testing.T) {
+	dir := privateDir(t)
+	src, err := OpenSource(dir, "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fact := Transition{TenantID: "owner", BuilderID: "builder", PlacementID: "lease", Epoch: 2, WorkloadID: "job", Kind: usage.WorkloadStart}
+	var first usage.Event
+	for i := range maxBatches {
+		fact.AttemptID = strconv.Itoa(i)
+		row, err := src.Record(fact)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			first = row
+		}
+	}
+	fact.Kind = usage.WorkloadStop
+	retained, err := src.Record(fact)
+	src.Close()
+	if !errors.Is(err, ErrFull) {
+		t.Fatal(err)
+	}
+	src, err = OpenSource(dir, "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if err := src.Retry(retained); !errors.Is(err, ErrFull) {
+		t.Fatal(err)
+	}
+	// Even after delivery frees one slot, it belongs to the unresolved stop.
+	sender := deliverySender(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	if n, err := src.journal.Forward(t.Context(), sender, []usage.Event{first}); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	fact.AttemptID = "other"
+	if row, err := src.Record(fact); err != ErrRetryRequired || row.Sequence != 0 {
+		t.Fatal("stole recovered slot", row, err)
+	}
+	if err := src.Retry(retained); err != nil {
+		t.Fatal(err)
 	}
 }
