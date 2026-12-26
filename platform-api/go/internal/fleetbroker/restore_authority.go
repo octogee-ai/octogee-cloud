@@ -202,7 +202,7 @@ func (s *anchorSession) candidateCurrent(op *platformstate.OperationRecord, payl
 	}
 	started, ok := integer(rt.VM["startedAt"])
 	at, seen := integer(rt.VMImages["observedAt"])
-	rows, valid := vmImageSample(rt.VMImages)
+	rows, _, valid := vmImageSample(rt.VMImages)
 	if !ok || started <= 0 || !seen || at < started || at > s.now || s.now-at > 180000 || !valid || rt.VMImages["instanceId"] != b.PodUID {
 		return false
 	}

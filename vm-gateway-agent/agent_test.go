@@ -635,7 +635,7 @@ func TestAgentRunLoopWatchersAndStandby(t *testing.T) {
 			return h
 		}
 		h := runOnce(500, "unavailable", false)
-		if journal := h.docker.containers["octo-journal-forward"]; journal == nil || !journal.Running || journal.Config["Image"] != "sha256:agent" {
+		if journal := h.docker.containers["octo-journal-forward"]; journal == nil || !journal.Running || journal.Config["Image"] != *h.docker.agentImage {
 			t.Fatalf("expected running journal forwarder, got %+v", journal)
 		}
 		h2 := runOnce(404, "not_rendered", true)
@@ -1736,5 +1736,68 @@ func TestWriteBundleUserClaimRemovesPrelaunchAnchorsOnGatewayMove(t *testing.T) 
 	// Missing .octogee-prelaunch-anchors on gateway move returns nil cleanly.
 	if err := prunePrelaunchAnchorsOnGatewayMove(realFs, filepath.Join(t.TempDir(), ".openclaw")); err != nil {
 		t.Fatalf("prunePrelaunchAnchorsOnGatewayMove(missing) = %v", err)
+	}
+}
+
+func TestObserveVmImagesIncludesAgentContainer(t *testing.T) {
+	imgID := "sha256:" + strings.Repeat("a", 64)
+	agentID := "sha256:" + strings.Repeat("b", 64)
+	gwDigest := "us-central1-docker.pkg.dev/octogee/octogee-gateway-runtime/octogee-gateway-builder@sha256:" + strings.Repeat("1", 64)
+	edgeDigest := "us-central1-docker.pkg.dev/octogee/octogee-gateway-runtime/gateway-edge@sha256:" + strings.Repeat("2", 64)
+	agentDigest := "us-central1-docker.pkg.dev/octogee/octogee-gateway-runtime/octogee-gateway-builder@sha256:" + strings.Repeat("3", 64)
+
+	includeAgent := true
+	eng := newFakeDocker()
+	eng.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
+		switch {
+		case method == http.MethodGet && reqPath == "/containers/octogee-gateway/json":
+			return &DockerResponse{Status: 200, Body: map[string]any{"Id": "gw", "Image": imgID, "State": map[string]any{"Running": true}, "Config": map[string]any{"Image": gwDigest}}}, true, nil
+		case method == http.MethodGet && reqPath == "/containers/octogee-gateway-edge/json":
+			return &DockerResponse{Status: 200, Body: map[string]any{"Id": "edge", "Image": imgID, "State": map[string]any{"Running": true}, "Config": map[string]any{"Image": edgeDigest}}}, true, nil
+		case method == http.MethodGet && reqPath == "/containers/"+AgentContainer+"/json":
+			if !includeAgent {
+				return &DockerResponse{Status: 404, Body: map[string]any{"message": "not found"}}, true, nil
+			}
+			return &DockerResponse{Status: 200, Body: map[string]any{"Id": "agent", "Image": agentID, "State": map[string]any{"Running": true}, "Config": map[string]any{"Image": agentDigest}}}, true, nil
+		case method == http.MethodGet && strings.Contains(reqPath, strings.ReplaceAll(imgID, ":", "%3A")):
+			return &DockerResponse{Status: 200, Body: map[string]any{"RepoDigests": []string{gwDigest, edgeDigest}}}, true, nil
+		case method == http.MethodGet && strings.Contains(reqPath, strings.ReplaceAll(agentID, ":", "%3A")):
+			return &DockerResponse{Status: 200, Body: map[string]any{"RepoDigests": []string{agentDigest}}}, true, nil
+		}
+		return nil, false, nil
+	}
+
+	sample, err := ObserveVmImages(context.Background(), eng)
+	if err != nil {
+		t.Fatalf("ObserveVmImages failed: %v", err)
+	}
+	if sample.Agent == nil || sample.Agent.Name != "agent" || !sample.Agent.Running || sample.Agent.ImageReference != agentDigest || len(sample.Agent.Digests) != 1 || sample.Agent.Digests[0] != agentDigest {
+		t.Fatalf("expected agent image observation, got %+v", sample.Agent)
+	}
+
+	includeAgent = false
+	withoutAgent, err := ObserveVmImages(context.Background(), eng)
+	if err != nil {
+		t.Fatalf("ObserveVmImages without agent container failed: %v", err)
+	}
+	if withoutAgent.Agent != nil {
+		t.Fatalf("expected nil agent image when container absent, got %+v", withoutAgent.Agent)
+	}
+
+	eng.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
+		switch {
+		case method == http.MethodGet && reqPath == "/containers/octogee-gateway/json":
+			return &DockerResponse{Status: 200, Body: map[string]any{"Id": "gw", "Image": imgID, "State": map[string]any{"Running": true}, "Config": map[string]any{"Image": gwDigest}}}, true, nil
+		case method == http.MethodGet && reqPath == "/containers/octogee-gateway-edge/json":
+			return &DockerResponse{Status: 200, Body: map[string]any{"Id": "edge", "Image": imgID, "State": map[string]any{"Running": true}, "Config": map[string]any{"Image": edgeDigest}}}, true, nil
+		case method == http.MethodGet && reqPath == "/containers/"+AgentContainer+"/json":
+			return &DockerResponse{Status: 500, Body: map[string]any{"message": "daemon error"}}, true, nil
+		case method == http.MethodGet && strings.Contains(reqPath, strings.ReplaceAll(imgID, ":", "%3A")):
+			return &DockerResponse{Status: 200, Body: map[string]any{"RepoDigests": []string{gwDigest, edgeDigest}}}, true, nil
+		}
+		return nil, false, nil
+	}
+	if _, err := ObserveVmImages(context.Background(), eng); err == nil {
+		t.Fatal("expected Docker 500 inspecting agent container to fail ObserveVmImages")
 	}
 }

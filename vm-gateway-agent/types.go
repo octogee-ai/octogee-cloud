@@ -149,6 +149,7 @@ type GatewayVmOpenShellSample struct {
 
 type GatewayVmImageSample struct {
 	OpenShell  *GatewayVmOpenShellSample `json:"openShell,omitempty"`
+	Agent      *GatewayVmContainerImage  `json:"agent,omitempty"`
 	Containers []GatewayVmContainerImage `json:"containers"`
 }
 
@@ -344,6 +345,28 @@ func IsGatewayVmRuntimeBundle(b *GatewayVmRuntimeBundle) bool {
 	return true
 }
 
+func isValidVmContainerImage(c GatewayVmContainerImage) bool {
+	if len(c.ImageReference) > 1024 {
+		return false
+	}
+	if c.ImageReference == "" {
+		if c.Running || c.Digests == nil || len(c.Digests) != 0 {
+			return false
+		}
+	} else if !imageRefRe.MatchString(c.ImageReference) {
+		return false
+	}
+	if c.Digests == nil || len(c.Digests) > 16 {
+		return false
+	}
+	for _, d := range c.Digests {
+		if len(d) > 1024 || !digestRefRe.MatchString(d) {
+			return false
+		}
+	}
+	return true
+}
+
 func IsGatewayVmImageSample(sample *GatewayVmImageSample) bool {
 	if sample == nil || len(sample.Containers) != len(GatewayVmImageServices) {
 		return false
@@ -357,28 +380,13 @@ func IsGatewayVmImageSample(sample *GatewayVmImageSample) bool {
 				break
 			}
 		}
-		if !validName || seen[c.Name] {
+		if !validName || seen[c.Name] || !isValidVmContainerImage(c) {
 			return false
 		}
 		seen[c.Name] = true
-		if len(c.ImageReference) > 1024 {
-			return false
-		}
-		if c.ImageReference == "" {
-			if c.Running || c.Digests == nil || len(c.Digests) != 0 {
-				return false
-			}
-		} else if !imageRefRe.MatchString(c.ImageReference) {
-			return false
-		}
-		if c.Digests == nil || len(c.Digests) > 16 {
-			return false
-		}
-		for _, d := range c.Digests {
-			if len(d) > 1024 || !digestRefRe.MatchString(d) {
-				return false
-			}
-		}
+	}
+	if sample.Agent != nil && (sample.Agent.Name != "agent" || !isValidVmContainerImage(*sample.Agent)) {
+		return false
 	}
 	return len(seen) == len(GatewayVmImageServices)
 }
