@@ -10,6 +10,8 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -21,19 +23,45 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
-func (d *deploymentReconciler) runtimeSecrets() func(context.Context, string, string) (string, error) {
+func (d *deploymentReconciler) runtimeSecretNamespaces(targetNS string) []string {
+	namespaces := make([]string, 0, 3)
+	add := func(ns string) {
+		ns = strings.TrimSpace(ns)
+		if ns != "" && !slices.Contains(namespaces, ns) {
+			namespaces = append(namespaces, ns)
+		}
+	}
+	add(targetNS)
+	for _, ns := range d.gatewayNamespaces() {
+		add(ns)
+	}
+	if len(namespaces) == 0 && d.k8s != nil {
+		add(d.k8s.Namespace)
+	}
+	return namespaces
+}
+
+func (d *deploymentReconciler) runtimeSecrets(targetNS string) func(context.Context, string, string) (string, error) {
 	cache := make(map[string]map[string]any)
+	namespaces := d.runtimeSecretNamespaces(targetNS)
 	return func(ctx context.Context, name, key string) (string, error) {
 		data, ok := cache[name]
 		if !ok {
-			item, exists, err := d.k8s.GetResource(ctx, "v1", "Secret", d.namespace, name)
-			if err != nil {
-				return "", err
+			var found bool
+			for _, ns := range namespaces {
+				item, exists, err := d.k8s.GetResource(ctx, "v1", "Secret", ns, name)
+				if err != nil {
+					return "", err
+				}
+				if exists {
+					data, _ = item["data"].(map[string]any)
+					found = true
+					break
+				}
 			}
-			if !exists {
+			if !found {
 				return "", fmt.Errorf("runtime dependency unavailable: %w", helm.ErrSecretNotFound)
 			}
-			data, _ = item["data"].(map[string]any)
 			cache[name] = data
 		}
 		value, err := base64.StdEncoding.DecodeString(textField(data, key))
@@ -90,7 +118,7 @@ func (d *deploymentReconciler) renderVMRelease(ctx context.Context, root platfor
 		Options: opts, OwnerUID: *root.OwnerUID, BuilderSlug: *root.BuilderSlug, LeaseID: root.Allocation.LeaseID, Generation: root.Allocation.Generation,
 		HomeStorageID: textField(disk, "id"), BridgeIP: bridge, Desktop: spec.Desktop, ServiceAccountEmail: spec.ServiceAccountEmail, ProjectID: d.env["GATEWAY_COMPUTE_PROJECT_ID"],
 		APIHost: d.env["GATEWAY_VM_KUBERNETES_API_HOST"], APIPort: valueOr(d.env["GATEWAY_VM_KUBERNETES_API_PORT"], "443"), CACert: string(cert),
-		Previous: previous, Serving: leaseCurrent(root, user), ReadSecret: d.runtimeSecrets(), RenderedAt: d.now().UnixMilli(),
+		Previous: previous, Serving: leaseCurrent(root, user), ReadSecret: d.runtimeSecrets(opts.Namespace), RenderedAt: d.now().UnixMilli(),
 		OpenShell: openshellCfg,
 	}, rendered)
 }

@@ -1841,3 +1841,90 @@ func TestReconcilerSyncsRotatedSharedSecretsIndependentlyOfUpserts(t *testing.T)
 		t.Fatalf("expected rotated public key, got %v", rotData)
 	}
 }
+
+func TestRuntimeSecretsReadsGatewayNamespaceAndFallsBackToControlPlane(t *testing.T) {
+	enc := func(v string) string { return base64.StdEncoding.EncodeToString([]byte(v)) }
+	secrets := map[string]map[string]string{
+		"/api/v1/namespaces/ctrl-ns-gateways/secrets/gateway-auth-token-gw-new": {
+			"token":           enc("new-gw-token"),
+			"agent-store-dsn": enc("postgres://gw-new:new-gw-token@db/store"),
+		},
+		"/api/v1/namespaces/ctrl-ns/secrets/gateway-auth-token-gw-legacy": {
+			"token":           enc("legacy-gw-token"),
+			"agent-store-dsn": enc("postgres://gw-legacy:legacy-gw-token@db/store"),
+		},
+		"/api/v1/namespaces/ctrl-ns-gateways/secrets/octogee-fleet-controller": {
+			"public-key": enc("projected-fleet-pub"),
+		},
+		"/api/v1/namespaces/ctrl-ns/secrets/octogee-fleet-controller": {
+			"public-key": enc("ctrl-fleet-pub"),
+		},
+		"/api/v1/namespaces/ctrl-ns/secrets/byot-sync-internal": {
+			"public-key": enc("ctrl-byot-pub"),
+		},
+	}
+	tr := &nsRoutingTransport{
+		handler: func(req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+			if data, ok := secrets[req.Path]; ok {
+				b, _ := json.Marshal(map[string]any{
+					"apiVersion": "v1", "kind": "Secret",
+					"data": data,
+				})
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: b}, nil
+			}
+			return &kube.HTTPResponse{Status: http.StatusNotFound, Body: []byte(`{"message":"not found"}`)}, nil
+		},
+	}
+	d := &deploymentReconciler{
+		namespace:        "ctrl-ns",
+		gatewayNamespace: "ctrl-ns-gateways",
+		k8s:              kube.NewClient("ctrl-ns", tr),
+	}
+
+	read := d.runtimeSecrets("ctrl-ns-gateways")
+
+	// New isolated VM secret created only in gatewayNamespace resolves both keys from one cached GET.
+	tok, err := read(t.Context(), "gateway-auth-token-gw-new", "token")
+	if err != nil || tok != "new-gw-token" {
+		t.Fatalf("new gateway token: got (%q, %v)", tok, err)
+	}
+	dsn, err := read(t.Context(), "gateway-auth-token-gw-new", "agent-store-dsn")
+	if err != nil || dsn != "postgres://gw-new:new-gw-token@db/store" {
+		t.Fatalf("new gateway dsn: got (%q, %v)", dsn, err)
+	}
+
+	// Pre-migration VM secret still living in control-plane namespace falls back cleanly.
+	legacyDsn, err := read(t.Context(), "gateway-auth-token-gw-legacy", "agent-store-dsn")
+	if err != nil || legacyDsn != "postgres://gw-legacy:legacy-gw-token@db/store" {
+		t.Fatalf("legacy gateway dsn: got (%q, %v)", legacyDsn, err)
+	}
+
+	// Shared secret prefers gatewayNamespace projection when present, and falls back to control-plane when absent.
+	fleetPub, err := read(t.Context(), "octogee-fleet-controller", "public-key")
+	if err != nil || fleetPub != "projected-fleet-pub" {
+		t.Fatalf("projected fleet key: got (%q, %v)", fleetPub, err)
+	}
+	byotPub, err := read(t.Context(), "byot-sync-internal", "public-key")
+	if err != nil || byotPub != "ctrl-byot-pub" {
+		t.Fatalf("fallback byot key: got (%q, %v)", byotPub, err)
+	}
+
+	// Missing secret returns ErrSecretNotFound.
+	if _, err := read(t.Context(), "gateway-auth-token-missing", "token"); !errors.Is(err, helm.ErrSecretNotFound) {
+		t.Fatalf("expected ErrSecretNotFound, got %v", err)
+	}
+
+	// Verify gateway-auth-token-gw-new never queried ctrl-ns and was cached on the second key read.
+	var newCalls int
+	for _, p := range tr.paths {
+		if strings.Contains(p, "gateway-auth-token-gw-new") {
+			newCalls++
+			if !strings.Contains(p, "/namespaces/ctrl-ns-gateways/") {
+				t.Fatalf("unexpected fallback lookup for secret present in gatewayNamespace: %s", p)
+			}
+		}
+	}
+	if newCalls != 1 {
+		t.Fatalf("expected 1 cached GET for gateway-auth-token-gw-new, got %d (%v)", newCalls, tr.paths)
+	}
+}
