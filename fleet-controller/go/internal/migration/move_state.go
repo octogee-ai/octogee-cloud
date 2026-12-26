@@ -31,6 +31,16 @@ type MoveState struct {
 }
 
 func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformstate.OperationRecord) (MoveState, error) {
+	return readMove(ctx, tx, expected, false)
+}
+
+// ReadLostMove also reads an uncommitted move whose target writer was proven
+// gone. ReadMove refuses it, because the move may only return to the source.
+func ReadLostMove(ctx context.Context, tx *platformstate.Store, expected platformstate.OperationRecord) (MoveState, error) {
+	return readMove(ctx, tx, expected, true)
+}
+
+func readMove(ctx context.Context, tx *platformstate.Store, expected platformstate.OperationRecord, targetLost bool) (MoveState, error) {
 	var state MoveState
 	errScope := errors.New("migration scope changed")
 	op, err := tx.Journal.GetOperation(ctx, expected.ID)
@@ -87,7 +97,7 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		if err != nil {
 			return state, err
 		}
-		if id == req.To && op.Status == "running" && op.CutoverCommittedAt == nil {
+		if targetLost && id == req.To && op.Status == "running" && op.CutoverCommittedAt == nil {
 			root = recordedWriter(root)
 		}
 		if root == nil || !moveGateway(*root, req) || root.RuntimeRestartFence != nil || root.RetirementClaim != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || !sameShard(root.AgentStoreShardID, user.AgentStoreShardID) {

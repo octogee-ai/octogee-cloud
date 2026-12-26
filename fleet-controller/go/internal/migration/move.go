@@ -85,7 +85,7 @@ func (m *moveSession) handoff() map[string]any {
 	return h
 }
 func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) error {
-	s, err := ReadMove(ctx, tx, m.Operation)
+	s, err := readMove(ctx, tx, m.Operation, m.lostDisklessTarget())
 	if err != nil {
 		return err
 	}
@@ -743,7 +743,11 @@ func (sm SharedMove) Run(ctx context.Context, op platformstate.OperationRecord) 
 			return nil
 		}
 		var state MoveState
-		err := sm.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.read-move", ReadOnly: true}, func(tx *platformstate.Store) error { var e error; state, e = ReadMove(ctx, tx, op); return e })
+		err := sm.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.read-move", ReadOnly: true}, func(tx *platformstate.Store) error {
+			var e error
+			state, e = readMove(ctx, tx, op, sm.TargetGone)
+			return e
+		})
 		if err != nil {
 			return err
 		}

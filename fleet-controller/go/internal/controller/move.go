@@ -465,10 +465,18 @@ func (d *deploymentReconciler) ensureSourceAwakeForMigration(ctx context.Context
 
 func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.OperationRecord) error {
 	var initial migration.MoveState
+	excluded := false
 	err := d.store.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "migration.prepare-shared"}, func(tx *platformstate.Store) error {
 		var e error
-		initial, e = migration.ReadMove(ctx, tx, op)
-		return e
+		if initial, e = migration.ReadMove(ctx, tx, op); e == nil {
+			return nil
+		}
+		lost, lostErr := migration.ReadLostMove(ctx, tx, op)
+		if lostErr != nil {
+			return e
+		}
+		initial, excluded = lost, true
+		return nil
 	})
 	if err != nil {
 		return d.finishExcludedActivation(ctx, op, err)
@@ -510,7 +518,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	}
 	targetGone := false
 	writer, uncommittedDiskless := initial.DisklessTarget()
-	if uncommittedDiskless && (err != nil || dst.UID != writer.UID) {
+	if uncommittedDiskless && (excluded || err != nil || dst.UID != writer.UID) {
 		// Its home was on that pod only. A replacement holds nothing and cannot
 		// claim the home, so the move returns to the source without it.
 		switch e := d.provePriorDestinationPodGone(ctx, writer); {

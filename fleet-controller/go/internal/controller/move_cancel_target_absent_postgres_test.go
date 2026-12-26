@@ -627,6 +627,34 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 			}
 		})
 
+		for _, step := range []string{"quiesce-source", "final-sync-state"} {
+			t.Run("an excluded writer whose pod still reports running gets no step of the move at "+step, func(t *testing.T) {
+				a := diskless(t)
+				reach(t, a, func() {
+					if step == "final-sync-state" {
+						a.stopFinal = true
+					} else {
+						a.stopAt = step
+					}
+				})
+				if step == "final-sync-state" {
+					failFinal(t, a)
+				}
+				exclude(t, a, "compute-instance-gone")
+				a.stopAt, a.stopFinal = "", false
+				lose(a)
+				m := wire(a, clusterPod(a.to, "dst", "10.0.0.2", "Running", image, true, false))
+				before, calls := a.load(), m.targetCalls()
+				last := m.loop(t, 20*time.Minute, true, nil)
+				if op := m.load(); op.Status != "running" || last == nil || len(op.Steps) != len(before.Steps) || m.targetCalls() != calls {
+					t.Fatal("the move went on towards an excluded writer", op.Status, op.Steps[len(before.Steps)-1:], last, m.sends)
+				}
+				m.cluster.pods[m.to] = nil
+				last = m.loop(t, time.Hour, true, nil)
+				assertSource(t, m, last)
+			})
+		}
+
 		for name, tc := range map[string]struct {
 			excluded, sourceReplaced bool
 		}{"with its node proven gone": {excluded: true}, "and whose source pod was replaced too": {sourceReplaced: true}} {
