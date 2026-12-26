@@ -20,7 +20,10 @@ backendConfig:
   healthCheck:
     path: /health
     port: 3001
-  timeoutSec: 30
+  # 3600s + connectionDraining: octogee-api serves long-lived WebSocket
+  # surfaces (/api/v4/websocket, whiteboard CRDT). A long timeout is harmless
+  # for REST routes (they complete fast).
+  timeoutSec: 3600
   drainingTimeoutSec: 300
 
 serviceAccountName: octogee-api
@@ -103,10 +106,12 @@ env:
   SITE_URL: "https://example.com"
   # Single public host. API_PUBLIC_URL is
   # returned by the credential mint (mmUrl) + the OpenClaw control
-  # ticket endpoints as the WS base; the browser pins WS to the home pod
+  # ticket endpoints as the WS base; browser Mattermost WS connects directly
+  # to /api/v4/websocket on octogee-api while OpenClaw WS pins to the home pod
   # via /g/<gw>/. MM_INTERNAL_URL is the in-cluster Mattermost the REST
-  # proxy (/api/v4/*) forwards to, and the one the API asks to verify a
-  # user's Mattermost token. The API refuses to start without it.
+  # proxy (/api/v4/*) and WS proxy (/api/v4/websocket) forward to, and the one
+  # the API asks to verify a user's Mattermost token. The API refuses to start
+  # without it.
   API_PUBLIC_URL: "https://api.example.com"
   MM_INTERNAL_URL: "http://mattermost.octogee.svc.cluster.local:8065"
   # Envelope-encryption key for per-user connector tokens (users/{uid}/secrets/*).

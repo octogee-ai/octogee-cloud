@@ -1,5 +1,6 @@
 {{- if .Values.networkPolicy.enforceDefaultDeny }}
 {{- $computer := (.Values.global).computer | default dict }}
+{{- $sleepWake := (.Values.global).sleepWake | default dict }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -184,6 +185,17 @@ spec:
       ports:
         - protocol: TCP
           port: 3001
+    {{- if $sleepWake.enabled }}
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: [gateway-router, mattermost]
+      ports:
+        - protocol: TCP
+          port: 3001
+    {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -258,6 +270,13 @@ spec:
         - protocol: TCP
           port: 3001
     {{- end }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: glm-controller
+      ports:
+        - protocol: TCP
+          port: 8080
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -305,6 +324,13 @@ spec:
       ports:
         - protocol: TCP
           port: 3000
+    - to:
+        - podSelector:
+            matchLabels:
+              app: glm-controller
+      ports:
+        - protocol: TCP
+          port: 8080
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -343,6 +369,15 @@ spec:
         - protocol: TCP
           port: 8080
     - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: [gateway-router, mattermost-callback-router, octogee-api]
+      ports:
+        - protocol: TCP
+          port: 8080
+    - from:
         - ipBlock:
             cidr: 35.191.0.0/16
         - ipBlock:
@@ -375,6 +410,22 @@ spec:
       ports:
         - protocol: TCP
           port: 3001
+    - to:
+        - podSelector:
+            matchLabels:
+              app: glm-controller
+      ports:
+        - protocol: TCP
+          port: 8080
+    {{- if $sleepWake.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: octogee-api
+      ports:
+        - protocol: TCP
+          port: 3001
+    {{- end }}
     {{- if $computer.enabled }}
     - to:
         - ipBlock:
@@ -426,6 +477,15 @@ spec:
       ports:
         - protocol: TCP
           port: 3001
+    {{- if $sleepWake.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: octogee-api
+      ports:
+        - protocol: TCP
+          port: 3001
+    {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

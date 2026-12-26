@@ -66,12 +66,13 @@ func run(ctx context.Context, getenv func(string) string, logger *Logger, onList
 	}
 
 	router := NewServer(ServerOptions{
-		Getenv: getenv,
-		Log:    logger.Error,
-		Warn:   logger.Warn,
-		Info:   logger.Info,
+		Context: ctx,
+		Getenv:  getenv,
+		Log:     logger.Error,
+		Warn:    logger.Warn,
+		Info:    logger.Info,
 	})
-	defer router.CloseIdleConnections()
+	defer router.Close()
 
 	ln, err := net.Listen("tcp", ":"+portStr)
 	if err != nil {

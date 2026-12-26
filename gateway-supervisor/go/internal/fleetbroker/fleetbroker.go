@@ -214,6 +214,12 @@ func (c *cancelCloser) Close() error {
 
 var defaultHTTPClient = newDefaultHTTPClient()
 
+func CloseIdleConnections() {
+	if defaultHTTPClient != nil {
+		defaultHTTPClient.CloseIdleConnections()
+	}
+}
+
 func newDefaultHTTPClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.IdleConnTimeout = 90 * time.Second

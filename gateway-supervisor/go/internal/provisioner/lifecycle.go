@@ -1061,7 +1061,7 @@ func NewLifecycleService(
 		cfgPath = filepath.Join(openclawDir, "openclaw.json")
 	}
 	appliedPath := filepath.Join(openclawDir, "applied-fingerprints.json")
-	podUID := strings.TrimSpace(lookup("POD_UID"))
+	podUID := identity.CurrentPodUID(lookup)
 	var procGate *surgeopenclaw.Gate
 	if isolated {
 		procGate = surgeopenclaw.NewGate(openclawDir, logFn)
@@ -2380,7 +2380,7 @@ func IsolatedPrelaunchState(l *LifecycleService, observed *surgeopenclaw.GateSta
 			return "", err
 		}
 	}
-	if state == nil || l.LookupEnv == nil || state.PodUID == "" || state.PodUID != l.LookupEnv("POD_UID") {
+	if state == nil || l.LookupEnv == nil || state.PodUID == "" || state.PodUID != identity.CurrentPodUID(l.LookupEnv) {
 		return "", errFresh
 	}
 	if state.Mode == "held" {

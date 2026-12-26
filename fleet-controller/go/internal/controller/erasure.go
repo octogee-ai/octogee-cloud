@@ -285,7 +285,11 @@ func (d *deploymentReconciler) suspendAccount(ctx context.Context, op platformst
 			if err != nil {
 				return err
 			}
-			if !retired {
+			sleeping, err := d.isGatewaySleeping(ctx, gateway)
+			if err != nil {
+				return err
+			}
+			if !retired && !sleeping {
 				if err := d.unmountUser(ctx, gateway, op.ID, value(j.Slug)); err != nil {
 					return d.confirmReturnedEviction(ctx, op, j, err)
 				}
@@ -580,7 +584,11 @@ func (d *deploymentReconciler) eraseAccount(ctx context.Context, op platformstat
 			if err != nil || !done {
 				return err
 			}
-		case "cluster", replacedVM:
+		case "cluster":
+			if err := d.cleanupSleepSnapshot(ctx, id); err != nil {
+				return err
+			}
+		case replacedVM:
 		default:
 			return errDeletionChanged
 		}
@@ -664,6 +672,11 @@ func removeRetiredRoots(ctx context.Context, tx *platformstate.Store, j *platfor
 		id := root.GatewayID
 		if err := tx.Gateways.DeleteRootChildren(ctx, id); err != nil {
 			return err
+		}
+		if tx.SleepState != nil {
+			if err := tx.SleepState.DeleteRow(ctx, id); err != nil {
+				return err
+			}
 		}
 		if err := tx.Gateways.DeleteRoot(ctx, id, &platformstate.GatewayRootFence{Revision: root.Revision, HasRetirementVersion: true, RetirementVersion: root.RetirementVersion, DesiredStatuses: []string{"retired"}}); err != nil {
 			return err

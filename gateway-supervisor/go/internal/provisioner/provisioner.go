@@ -214,7 +214,7 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 		return nil
 	}
 
-	podUID := strings.TrimSpace(lookup("POD_UID"))
+	podUID := identity.CurrentPodUID(lookup)
 	readinessGate := surgeopenclaw.NewReadinessGate(openclawDir, podUID)
 	var processGate *surgeopenclaw.Gate
 	if isolated {

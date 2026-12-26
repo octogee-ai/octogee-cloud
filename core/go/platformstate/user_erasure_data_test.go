@@ -483,11 +483,12 @@ func TestPlatformErasureCoversAllMigratedTablesAndRestrictGrants(t *testing.T) {
 
 	// Pre-erasure controller-retired gateway tables & deletion lifecycle tombstone table.
 	fencedLifecycleTables := map[string]bool{
-		"gateways":           true, // checked empty WHERE owner_uid = @uid in EraseUserPlatformData
-		"gateway_releases":   true, // ON DELETE CASCADE from gateways
-		"gateway_vm_runtime": true, // retired with gateways
-		"fleet_registry":     true, // retired with gateways
-		"user_deletion_jobs": true, // fenced deletion lifecycle job record
+		"gateways":            true, // checked empty WHERE owner_uid = @uid in EraseUserPlatformData
+		"gateway_releases":    true, // ON DELETE CASCADE from gateways
+		"gateway_sleep_state": true, // retired with gateways (ON DELETE RESTRICT after snapshot cleanup)
+		"gateway_vm_runtime":  true, // retired with gateways
+		"fleet_registry":      true, // retired with gateways
+		"user_deletion_jobs":  true, // fenced deletion lifecycle job record
 	}
 
 	// Explicitly system-global tables — verified below to carry ZERO user PII/UID/slug columns.

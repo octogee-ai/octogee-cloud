@@ -169,6 +169,7 @@ var tableAggregates = map[string]string{
 	"gateway_releases":                     "gateway-release",
 	"gateway_assignments":                  "gateway-assignment",
 	"gateway_vm_runtime":                   "gateway-vm-runtime",
+	"gateway_sleep_state":                  "sleep-state",
 	"fleet_registry":                       "fleet-registry",
 	"shared_pool_scaler_state":             "shared-pool-scaler",
 	"platform_release_record":              "platform-release",

@@ -126,6 +126,7 @@ func buildAppDeps(
 		GrantResolver:             resolveGrant,
 		RequireOwnerGrants:        getenv("LLM_BROKER_REQUIRE_OWNER_GRANTS") == "true",
 		OwnerResolver:             ownerResolver,
+		SleepStateReader:          state,
 		Log:                       logFn,
 		Warn:                      logger.Warn,
 		OnBudgetInterruption:      budgetWebhook,

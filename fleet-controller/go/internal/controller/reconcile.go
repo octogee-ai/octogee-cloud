@@ -22,6 +22,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
@@ -84,6 +85,9 @@ type deploymentReconciler struct {
 	mutatingGateways                            sync.Map
 	k8s                                         *kube.Client
 	surge                                       *surge.SurgeRuntimeClient
+	sleepDriver                                 sleepdriver.SandboxSleepDriver
+	wakeGateway                                 func(ctx context.Context, gatewayID, reason string) error
+	getSleepState                               func(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
 	vm                                          compute.VmClient
 	runner                                      helm.Runner
 	sharedSecrets                               *kube.SharedGatewaySecretsEnsurer
@@ -196,11 +200,29 @@ func value(p *string) string {
 	}
 	return *p
 }
-func (d *deploymentReconciler) releaseOptions(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease) (helm.UpsertInstanceOpts, convergence.ReleasePayload, error) {
-	return d.releaseOptionsInNamespace(ctx, root, rel, d.gatewayNS())
+func (d *deploymentReconciler) readSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
+	if d.getSleepState != nil {
+		return d.getSleepState(ctx, gatewayID)
+	}
+	if d.store == nil || d.store.SleepState == nil || d.store.Pool() == nil {
+		return nil, nil
+	}
+	return d.store.SleepState.Get(ctx, gatewayID)
 }
 
-func (d *deploymentReconciler) releaseOptionsInNamespace(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, targetNS string) (helm.UpsertInstanceOpts, convergence.ReleasePayload, error) {
+func (d *deploymentReconciler) isGatewaySleeping(ctx context.Context, gatewayID string) (bool, error) {
+	ss, err := d.readSleepState(ctx, gatewayID)
+	if err != nil || ss == nil {
+		return false, err
+	}
+	return ss.SleepState == platformstate.SleepStateSleeping, nil
+}
+
+func (d *deploymentReconciler) releaseOptions(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, sleepState ...string) (helm.UpsertInstanceOpts, convergence.ReleasePayload, error) {
+	return d.releaseOptionsInNamespace(ctx, root, rel, d.gatewayNS(), sleepState...)
+}
+
+func (d *deploymentReconciler) releaseOptionsInNamespace(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, targetNS string, sleepState ...string) (helm.UpsertInstanceOpts, convergence.ReleasePayload, error) {
 	if rel == nil || rel.Release != root.DesiredRelease || rel.GatewayID != root.GatewayID || helm.CanonicalFingerprint(rel.Payload) != rel.PayloadHash {
 		return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, errors.New("invalid release evidence")
 	}
@@ -227,7 +249,7 @@ func (d *deploymentReconciler) releaseOptionsInNamespace(ctx context.Context, ro
 	if strings.TrimSpace(targetNS) == "" {
 		targetNS = d.gatewayNS()
 	}
-	replicas := convergence.DesiredReplicas(root)
+	replicas := convergence.DesiredReplicas(root, sleepState...)
 	wait := false
 	opts := helm.UpsertInstanceOpts{Namespace: targetNS, ControlPlaneNamespace: d.namespace, GatewayID: root.GatewayID, ImageRepository: img.ImageRepository, ImageTag: img.ImageTag, GatewayEdgeImageRepository: edgeRepo, GatewayEdgeImageTag: edgeTag, ServiceAccountName: helm.EffectiveGatewayServiceAccountName(root.GatewayID, value(root.ServiceAccountName)), GatewayContainerSecurityContext: root.GatewayContainerSecurityContext, UserAccess: root.BuilderAccess, ChartPath: d.chart, ValuesFile: d.env["GATEWAY_VALUES_FILE"], ChartFingerprint: d.chartFP, Profile: value(root.Profile), GatewayClass: root.GatewayClass, ImageProfile: convergence.ResolveGatewayImageProfile(root), SizingTier: value(root.SizingTier), Replicas: &replicas, GCPProject: value(root.GCPProject), KMSKeyName: d.env["OCTOGEE_KMS_KEY_NAME"], DeploymentTargetID: d.env["DEPLOYMENT_TARGET_ID"], DeploymentProjectID: d.env["GCP_PROJECT_ID"], GatewayServiceAccount: d.env["GATEWAY_SERVICE_ACCOUNT"], RollStrategy: "surge", WaitForReady: &wait}
 	// A single stable ID scopes the canary across surge revisions. Keep its
@@ -270,15 +292,22 @@ func (d *deploymentReconciler) releaseOptionsInNamespace(ctx context.Context, ro
 	opts.DeploymentIntentFingerprint = convergence.GatewayDeploymentIntentFingerprint(opts)
 	return opts, payload, nil
 }
-func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, current *helm.HelmInstance, rt *platformstate.FleetRegistryRecord, ready bool) error {
+func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, current *helm.HelmInstance, rt *platformstate.FleetRegistryRecord, ready bool, sleepState ...string) error {
 	if root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.DesiredStatus == "retired" {
 		return nil
 	}
 	if root.DesiredStatus != "running" && root.DesiredStatus != "paused" && root.DesiredStatus != "draining" {
 		return errors.New("invalid gateway desired status")
 	}
+	ss := ""
+	if len(sleepState) > 0 {
+		ss = sleepState[0]
+	}
+	if ss == platformstate.SleepStateSleeping || ss == platformstate.SleepStateWaking {
+		return nil
+	}
 	targetNS := d.targetNamespaceFor(current)
-	opts, payload, err := d.releaseOptionsInNamespace(ctx, root, rel, targetNS)
+	opts, payload, err := d.releaseOptionsInNamespace(ctx, root, rel, targetNS, ss)
 	if err != nil {
 		return err
 	}
@@ -303,7 +332,7 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 			nonReplicaIntentMatches = observed.DeploymentIntentFingerprint == convergence.GatewayDeploymentIntentFingerprint(comparison)
 		}
 	}
-	action, err := convergence.PlanGatewayConvergence(convergence.GatewayConvergencePlanInput{Gateway: root, Artifact: &payload, Helm: observed, DesiredChartFingerprint: d.chartFP, DesiredDeploymentIntentFingerprint: desiredFingerprint, NonReplicaIntentMatches: nonReplicaIntentMatches, DeploymentReady: ready})
+	action, err := convergence.PlanGatewayConvergence(convergence.GatewayConvergencePlanInput{Gateway: root, SleepState: ss, Artifact: &payload, Helm: observed, DesiredChartFingerprint: d.chartFP, DesiredDeploymentIntentFingerprint: desiredFingerprint, NonReplicaIntentMatches: nonReplicaIntentMatches, DeploymentReady: ready})
 	if err != nil {
 		return err
 	}
@@ -624,6 +653,21 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	if *rt.Runtime == "gce-vm" {
 		return d.observeVM(ctx, root, rt)
 	}
+	ss, err := d.readSleepState(ctx, id)
+	if err != nil {
+		return err
+	}
+	sleepState := ""
+	if ss != nil {
+		sleepState = ss.SleepState
+	}
+	if sleepState == platformstate.SleepStateSleeping || sleepState == platformstate.SleepStateWaking {
+		// Invalidate stale snapshot defensively if desired_release rolled past snapshot_release.
+		if ss.SnapshotRelease != nil && int64(root.DesiredRelease) != *ss.SnapshotRelease && d.store != nil && d.store.SleepState != nil {
+			_ = d.store.SleepState.InvalidateSnapshot(ctx, id, platformstate.WakeModeColdUpgrade, d.now().UnixMilli())
+		}
+		return nil
+	}
 	rel, err := d.store.Gateways.GetRelease(ctx, id, root.DesiredRelease)
 	if err != nil {
 		return err
@@ -636,7 +680,7 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	}
 	if root.EphemeralWriter != nil && *rt.Runtime == "cluster" {
 		gce, _ := d.vm.(writerCompute)
-		nextRoot, proceed, observeErr := observeAndReloadWriter(ctx, root, pods, d.now().UnixMilli(), d.env["GATEWAY_COMPUTE_PROJECT_ID"], d.k8sForNamespace(targetNS), gce, d.store.Gateways, d.store.Gateways.GetRoot)
+		nextRoot, proceed, observeErr := observeAndReloadWriter(ctx, root, pods, d.now().UnixMilli(), d.env["GATEWAY_COMPUTE_PROJECT_ID"], d.k8sForNamespace(targetNS), gce, d.store.Gateways, d.store.Gateways.GetRoot, sleepState)
 		if observeErr != nil {
 			if !proceed {
 				return observeErr
@@ -673,7 +717,7 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 		}
 	}
 	ready = ready && ok && len(pods) == 1 && podReady(id, pods[0], proof)
-	return d.reconcilePod(ctx, root, rel, observed, rt, ready)
+	return d.reconcilePod(ctx, root, rel, observed, rt, ready, sleepState)
 }
 
 func (d *deploymentReconciler) recordClusterObservation(ctx context.Context, rt *platformstate.FleetRegistryRecord, pods []kube.K8sObject) error {

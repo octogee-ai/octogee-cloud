@@ -734,6 +734,53 @@ type GatewaySessionsListResult struct {
 	NextOffset *int                    `json:"nextOffset,omitempty"`
 }
 
+type GatewayTerminalSummary struct {
+	SessionID string `json:"sessionId"`
+	ID        string `json:"id,omitempty"`
+	AgentID   string `json:"agentId,omitempty"`
+	Owner     string `json:"owner,omitempty"`
+	Status    string `json:"status,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	Exited    bool   `json:"exited,omitempty"`
+}
+
+type MattermostSuspendResult struct {
+	Suspended              bool              `json:"suspended"`
+	SuspendedAtMs          int64             `json:"suspendedAtMs"`
+	LastSeenPostByChannel  map[string]string `json:"lastSeenPostByChannel"`
+	ActiveExternalChannels []string          `json:"activeExternalChannels"`
+}
+
+type MattermostResumeParams struct {
+	SinceMs               int64             `json:"sinceMs"`
+	LastSeenPostByChannel map[string]string `json:"lastSeenPostByChannel"`
+	ImmediateReconnect    bool              `json:"immediateReconnect"`
+}
+
+type MattermostResumeResult struct {
+	Resumed         bool  `json:"resumed"`
+	ReconnectedMs   int64 `json:"reconnectedMs"`
+	ChannelsChecked int   `json:"channelsChecked"`
+	ReplayedEvents  int   `json:"replayedEvents"`
+}
+
+type DatabaseSuspendResult struct {
+	Suspended            bool `json:"suspended"`
+	WalCheckpointed      bool `json:"walCheckpointed"`
+	AdvisoryLockReleased bool `json:"advisoryLockReleased"`
+}
+
+type DatabaseResumeResult struct {
+	Resumed              bool `json:"resumed"`
+	AdvisoryLockAcquired bool `json:"advisoryLockAcquired"`
+}
+
+type CronReconcileResult struct {
+	Reconciled          bool   `json:"reconciled"`
+	DueJobsEnqueued     int    `json:"dueJobsEnqueued"`
+	NextScheduledWakeAt *int64 `json:"nextScheduledWakeAt"`
+}
+
 type CronAddResult struct {
 	ID      string
 	Created bool
@@ -762,6 +809,12 @@ type GatewayRPCClient interface {
 	DegradedSecretsStatus(ctx context.Context) ([]DegradedSecretOwner, error)
 	GatewayRestartRequest(ctx context.Context, reason string, skipDeferral bool) (map[string]any, error)
 	ActiveSessions(ctx context.Context, agentID string) ([]GatewaySessionSummary, error)
+	TerminalList(ctx context.Context) ([]GatewayTerminalSummary, error)
+	ChannelsMattermostSuspend(ctx context.Context) (MattermostSuspendResult, error)
+	ChannelsMattermostResume(ctx context.Context, params MattermostResumeParams) (MattermostResumeResult, error)
+	DatabaseSuspend(ctx context.Context, checkpointWal bool) (DatabaseSuspendResult, error)
+	DatabaseResume(ctx context.Context) (DatabaseResumeResult, error)
+	CronReconcileAfterSleep(ctx context.Context, sleptAtMs, wokeAtMs int64) (CronReconcileResult, error)
 	SessionsReset(ctx context.Context, key, agentID, reason string) error
 	SessionsAbort(ctx context.Context, key, agentID string) error
 	SchedulerMigration(ctx context.Context, params map[string]any) (map[string]any, error)
@@ -1549,13 +1602,16 @@ func (w *wsGatewayRPCClient) GatewayRestartRequest(ctx context.Context, reason s
 }
 
 func (w *wsGatewayRPCClient) ActiveSessions(ctx context.Context, agentID string) ([]GatewaySessionSummary, error) {
-	payload, err := w.call(ctx, "sessions.list", map[string]any{
-		"agentId":        agentID,
+	params := map[string]any{
 		"activeOnly":     true,
 		"archived":       "all",
 		"includeGlobal":  true,
 		"includeUnknown": true,
-	}, 0)
+	}
+	if agentID != "" {
+		params["agentId"] = agentID
+	}
+	payload, err := w.call(ctx, "sessions.list", params, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -1568,6 +1624,130 @@ func (w *wsGatewayRPCClient) ActiveSessions(ctx context.Context, agentID string)
 		return nil, &OpenclawWireError{Code: "invalid-response", Message: "sessions.list returned invalid payload"}
 	}
 	return res.Sessions, nil
+}
+
+func (w *wsGatewayRPCClient) TerminalList(ctx context.Context) ([]GatewayTerminalSummary, error) {
+	payload, err := w.call(ctx, "terminal.list", map[string]any{}, 0)
+	if err != nil {
+		return nil, err
+	}
+	rawBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	var wrapped struct {
+		Sessions  []GatewayTerminalSummary `json:"sessions"`
+		Terminals []GatewayTerminalSummary `json:"terminals"`
+	}
+	if err := json.Unmarshal(rawBytes, &wrapped); err == nil {
+		if wrapped.Sessions != nil {
+			return wrapped.Sessions, nil
+		}
+		if wrapped.Terminals != nil {
+			return wrapped.Terminals, nil
+		}
+	}
+	var direct []GatewayTerminalSummary
+	if err := json.Unmarshal(rawBytes, &direct); err == nil {
+		return direct, nil
+	}
+	return nil, &OpenclawWireError{Code: "invalid-response", Message: "terminal.list returned invalid payload"}
+}
+
+func (w *wsGatewayRPCClient) ChannelsMattermostSuspend(ctx context.Context) (MattermostSuspendResult, error) {
+	payload, err := w.call(ctx, "channels.mattermost.suspend", map[string]any{}, 0)
+	if err != nil {
+		return MattermostSuspendResult{}, err
+	}
+	rawBytes, err := json.Marshal(payload)
+	if err != nil {
+		return MattermostSuspendResult{}, err
+	}
+	var res MattermostSuspendResult
+	if err := json.Unmarshal(rawBytes, &res); err != nil {
+		return MattermostSuspendResult{}, &OpenclawWireError{Code: "invalid-response", Message: "channels.mattermost.suspend returned invalid payload"}
+	}
+	if res.LastSeenPostByChannel == nil {
+		res.LastSeenPostByChannel = map[string]string{}
+	}
+	return res, nil
+}
+
+func (w *wsGatewayRPCClient) ChannelsMattermostResume(ctx context.Context, params MattermostResumeParams) (MattermostResumeResult, error) {
+	lastSeen := params.LastSeenPostByChannel
+	if lastSeen == nil {
+		lastSeen = map[string]string{}
+	}
+	payload, err := w.call(ctx, "channels.mattermost.resume", map[string]any{
+		"sinceMs":               params.SinceMs,
+		"lastSeenPostByChannel": lastSeen,
+		"immediateReconnect":    params.ImmediateReconnect,
+	}, 0)
+	if err != nil {
+		return MattermostResumeResult{}, err
+	}
+	rawBytes, err := json.Marshal(payload)
+	if err != nil {
+		return MattermostResumeResult{}, err
+	}
+	var res MattermostResumeResult
+	if err := json.Unmarshal(rawBytes, &res); err != nil {
+		return MattermostResumeResult{}, &OpenclawWireError{Code: "invalid-response", Message: "channels.mattermost.resume returned invalid payload"}
+	}
+	return res, nil
+}
+
+func (w *wsGatewayRPCClient) DatabaseSuspend(ctx context.Context, checkpointWal bool) (DatabaseSuspendResult, error) {
+	payload, err := w.call(ctx, "database.suspend", map[string]any{
+		"checkpointWal": checkpointWal,
+	}, 0)
+	if err != nil {
+		return DatabaseSuspendResult{}, err
+	}
+	rawBytes, err := json.Marshal(payload)
+	if err != nil {
+		return DatabaseSuspendResult{}, err
+	}
+	var res DatabaseSuspendResult
+	if err := json.Unmarshal(rawBytes, &res); err != nil {
+		return DatabaseSuspendResult{}, &OpenclawWireError{Code: "invalid-response", Message: "database.suspend returned invalid payload"}
+	}
+	return res, nil
+}
+
+func (w *wsGatewayRPCClient) DatabaseResume(ctx context.Context) (DatabaseResumeResult, error) {
+	payload, err := w.call(ctx, "database.resume", map[string]any{}, 0)
+	if err != nil {
+		return DatabaseResumeResult{}, err
+	}
+	rawBytes, err := json.Marshal(payload)
+	if err != nil {
+		return DatabaseResumeResult{}, err
+	}
+	var res DatabaseResumeResult
+	if err := json.Unmarshal(rawBytes, &res); err != nil {
+		return DatabaseResumeResult{}, &OpenclawWireError{Code: "invalid-response", Message: "database.resume returned invalid payload"}
+	}
+	return res, nil
+}
+
+func (w *wsGatewayRPCClient) CronReconcileAfterSleep(ctx context.Context, sleptAtMs, wokeAtMs int64) (CronReconcileResult, error) {
+	payload, err := w.call(ctx, "cron.reconcileAfterSleep", map[string]any{
+		"sleptAtMs": sleptAtMs,
+		"wokeAtMs":  wokeAtMs,
+	}, 0)
+	if err != nil {
+		return CronReconcileResult{}, err
+	}
+	rawBytes, err := json.Marshal(payload)
+	if err != nil {
+		return CronReconcileResult{}, err
+	}
+	var res CronReconcileResult
+	if err := json.Unmarshal(rawBytes, &res); err != nil {
+		return CronReconcileResult{}, &OpenclawWireError{Code: "invalid-response", Message: "cron.reconcileAfterSleep returned invalid payload"}
+	}
+	return res, nil
 }
 
 func (w *wsGatewayRPCClient) SessionsReset(ctx context.Context, key, agentID, reason string) error {

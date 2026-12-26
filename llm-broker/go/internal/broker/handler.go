@@ -125,6 +125,7 @@ type AppDeps struct {
 	GrantResolver             *CachedOwnerGrantResolver
 	RequireOwnerGrants        bool
 	OwnerResolver             *OwnerResolver
+	SleepStateReader          pgstore.GatewaySleepStateReader
 	Log                       func(msg string, fields map[string]any)
 	Warn                      func(msg string, fields map[string]any)
 	OnBudgetInterruption      FundedBudgetInterruptionHandler
@@ -628,8 +629,43 @@ func (h *BrokerHandler) rejectBrokerToken(w http.ResponseWriter, pathname string
 	h.writeJSONError(w, http.StatusUnauthorized, msg)
 }
 
+func (h *BrokerHandler) rejectSleepingGateway(w http.ResponseWriter, record model.ModelBrokerTokenRecord) {
+	if h.deps.OwnerResolver != nil {
+		h.deps.OwnerResolver.Invalidate(record.GatewayID, record.OwnerUID)
+	}
+	if h.deps.ProviderKeyResolver != nil {
+		h.deps.ProviderKeyResolver.Invalidate(record.GatewayID, record.OwnerUID)
+	}
+	if h.deps.Log != nil {
+		h.deps.Log("broker request rejected: gateway_sleeping", map[string]any{
+			"gatewayId": record.GatewayID,
+			"ownerUid":  record.OwnerUID,
+			"provider":  string(record.Provider),
+		})
+	}
+	h.writeJSON(w, http.StatusForbidden, map[string]any{
+		"error": "gateway_sleeping",
+		"code":  "gateway_sleeping",
+	})
+}
+
 func (h *BrokerHandler) authorizeBrokerOwner(ctx context.Context, record model.ModelBrokerTokenRecord, w http.ResponseWriter, bypassCache bool) (*model.ModelBrokerTokenRecord, bool) {
 	if h.deps.OwnerResolver == nil {
+		if h.deps.SleepStateReader != nil {
+			sleepState, err := h.deps.SleepStateReader.GetGatewaySleepState(ctx, record.GatewayID)
+			if err != nil {
+				h.reportRequestError(ctx, err)
+				h.writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+					"error": "gateway sleep state unavailable",
+					"code":  "gateway_sleeping",
+				})
+				return nil, false
+			}
+			if IsGatewaySleepBlocked(sleepState) {
+				h.rejectSleepingGateway(w, record)
+				return nil, false
+			}
+		}
 		cp := record
 		return &cp, true
 	}
@@ -646,6 +682,10 @@ func (h *BrokerHandler) authorizeBrokerOwner(ctx context.Context, record model.M
 		BypassCache: bypassCache,
 	})
 	if err != nil {
+		if errors.Is(err, ErrGatewaySleeping) {
+			h.rejectSleepingGateway(w, record)
+			return nil, false
+		}
 		h.reportRequestError(ctx, err)
 		h.writeJSONError(w, http.StatusServiceUnavailable, "model broker owner resolution failed")
 		return nil, false

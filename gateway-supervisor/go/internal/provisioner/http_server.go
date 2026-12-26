@@ -35,6 +35,7 @@ type ServerOptions struct {
 	Runtime            *RuntimeTracker
 	Lifecycle          *LifecycleService
 	Migration          *MigrationHTTPState
+	SleepLifecycle     *SleepLifecycleOptions
 	ProbeHealthz       func(context.Context) bool
 	BrokerSettledFn    func() bool
 	StateStore         func() *runtimerestore.PostgresAnchor
@@ -120,7 +121,7 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 			status = opts.Runtime.Status()
 		}
 		var podUID any
-		if p := lookup("POD_UID"); p != "" {
+		if p := identity.CurrentPodUID(lookup); p != "" {
 			podUID = p
 		}
 		body := map[string]any{
@@ -194,7 +195,7 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 		var terminal map[string]any
 		if l := opts.Lifecycle; l != nil && l.Isolated && l.ProcessGate != nil {
 			gate, err := l.ProcessGate.Read()
-			if err != nil || gate != nil && gate.PodUID != lookup("POD_UID") {
+			if err != nil || gate != nil && gate.PodUID != identity.CurrentPodUID(lookup) {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"ready": false, "error": "process gate is unavailable"})
 				return
 			}
@@ -293,7 +294,7 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 			return
 		}
 		var podUID any
-		if p := lookup("POD_UID"); p != "" {
+		if p := identity.CurrentPodUID(lookup); p != "" {
 			podUID = p
 		}
 		rtStatus := "booting"
@@ -433,6 +434,7 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 
 	mountInternalAuthStatusRoutes(mux, opts.InternalServiceKey, opts.SubscriptionCall)
 	mountProfileSync(mux, opts.InternalServiceKey, opts.SyncProfiles)
+	mountSleepLifecycleRoutes(mux, opts, lookup, probeHealthz, logFn)
 	return mux
 }
 

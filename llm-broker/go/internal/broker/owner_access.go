@@ -2,11 +2,18 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/pgstore"
 )
+
+var ErrGatewaySleeping = errors.New("gateway_sleeping")
+
+func IsGatewaySleepBlocked(sleepState string) bool {
+	return sleepState == "sleeping" || sleepState == "sleeping_prep"
+}
 
 type OwnerAccessInput struct {
 	GatewayID   string
@@ -77,7 +84,25 @@ func ownerAccessCacheKey(input OwnerAccessInput) string {
 	return input.GatewayID + "\x00" + uid + "\x00" + sharedFlag
 }
 
+func (r *OwnerResolver) CheckGatewaySleepState(ctx context.Context, gatewayID string) error {
+	if r == nil || r.state == nil || gatewayID == "" {
+		return nil
+	}
+	sleepState, err := r.state.GetGatewaySleepState(ctx, gatewayID)
+	if err != nil {
+		return err
+	}
+	if IsGatewaySleepBlocked(sleepState) {
+		r.Invalidate(gatewayID, nil)
+		return ErrGatewaySleeping
+	}
+	return nil
+}
+
 func (r *OwnerResolver) Resolve(ctx context.Context, input OwnerAccessInput) (string, bool, error) {
+	if err := r.CheckGatewaySleepState(ctx, input.GatewayID); err != nil {
+		return "", false, err
+	}
 	key := ownerAccessCacheKey(input)
 	nowMs := r.now()
 	if !input.BypassCache {

@@ -21,9 +21,18 @@ type writerRoots interface {
 	PatchRoot(context.Context, string, map[string]any, *platformstate.GatewayRootFence) error
 }
 
+func isSleepingForWriter(sleepState string) bool {
+	return sleepState == platformstate.SleepStateSleeping ||
+		sleepState == platformstate.SleepStateWaking ||
+		sleepState == platformstate.SleepStateSleepingPrep
+}
+
 // Only the root revision that identifies this writer can acquire the evidence.
 // No operation, assignment or ownership state is changed here.
-func observeWriter(ctx context.Context, root platformstate.GatewayRoot, pods []kube.K8sObject, now int64, project string, api writerObserver, gce writerCompute, roots writerRoots) (bool, error) {
+func observeWriter(ctx context.Context, root platformstate.GatewayRoot, pods []kube.K8sObject, now int64, project string, api writerObserver, gce writerCompute, roots writerRoots, sleepState ...string) (bool, error) {
+	if len(sleepState) > 0 && isSleepingForWriter(sleepState[0]) {
+		return false, nil
+	}
 	w, a := root.EphemeralWriter, root.Allocation
 	name, uid := textField(w, "podName"), textField(w, "podUid")
 	if name == "" || uid == "" || w["exclusion"] != nil || root.Revision == "" || root.GatewayID == "" || root.GatewayClass != "isolated" || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.CreatedAt <= 0 || root.CreatedAt > now ||
@@ -78,8 +87,9 @@ func observeAndReloadWriter(
 	gce writerCompute,
 	roots writerRoots,
 	reload func(context.Context, string) (*platformstate.GatewayRoot, error),
+	sleepState ...string,
 ) (platformstate.GatewayRoot, bool, error) {
-	changed, observeErr := observeWriter(ctx, root, pods, now, project, api, gce, roots)
+	changed, observeErr := observeWriter(ctx, root, pods, now, project, api, gce, roots, sleepState...)
 	if !changed {
 		return root, true, observeErr
 	}

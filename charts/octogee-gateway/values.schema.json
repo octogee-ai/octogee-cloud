@@ -68,6 +68,14 @@
       "type": "string",
       "description": "Sandbox RuntimeClass for the gateway pod; empty uses the node's default runtime."
     },
+    "sleepEnabled": {
+      "type": "boolean",
+      "description": "Opt-in pod snapshot sleep label for cluster gateway pods (ignored on gce-vm renders)."
+    },
+    "podSnapshotName": {
+      "type": "string",
+      "description": "Optional GKE PodSnapshot name to restore from via podsnapshot.gke.io/ps-name annotation on cluster gateway pods (ignored on gce-vm renders)."
+    },
     "sizingTier": {
       "type": "string",
       "enum": ["", "s", "m", "l"],

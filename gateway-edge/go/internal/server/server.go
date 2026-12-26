@@ -110,26 +110,35 @@ type Config struct {
 	ClaimedOwnerSlug        func() string
 	DashboardBridgeOn       *bool
 	DisableBackgroundBoot   bool
+	InternalTokenReviewer   *auth.TokenReviewer
+	Now                     func() time.Time
 }
 
 type Server struct {
-	cfg            Config
-	getenv         func(string) string
-	logger         *logging.Logger
-	metrics        *metrics.EdgeMetrics
-	wsRouter       *ws.UpgradeRouter
-	wsTracker      *ws.ConnTracker
-	draining       atomic.Bool
-	trustHops      int
-	allowedOrigins []string
-	gatewayID      string
-	revisionID     string
-	gatewayClass   string
-	rosterGate     *rollroster.UpgradeGate
-	handler        http.Handler
+	cfg              Config
+	getenv           func(string) string
+	logger           *logging.Logger
+	metrics          *metrics.EdgeMetrics
+	wsRouter         *ws.UpgradeRouter
+	wsTracker        *ws.ConnTracker
+	draining         atomic.Bool
+	trustHops        int
+	allowedOrigins   []string
+	gatewayID        string
+	revisionID       string
+	gatewayClass     string
+	rosterGate       *rollroster.UpgradeGate
+	handler          http.Handler
+	activity         *ActivityTracker
+	tokenReviewer    *auth.TokenReviewer
+	brokeredIDProv   *auth.BrokeredUserIdentityProvider
+	controlSurface   *openclawcontrol.Surface
+	controlAuthCache *openclawcontrol.AuthorizationCache
+	dashboardEnabled bool
 
 	mu                sync.Mutex
 	stopFns           []func()
+	capabilityHB      *openclawcontrol.CapabilityHeartbeat
 	egressStarted     bool
 	cdpStarted        bool
 	chatDemandStarted bool
@@ -179,6 +188,10 @@ func New(cfg Config) (*Server, error) {
 	agentProfileEnabled := getenv("GATEWAY_AGENT_PROFILE_ENABLED") == "true"
 
 	var idProvider auth.UserIdentityProvider = cfg.IdentityProvider
+	var brokeredIDProv *auth.BrokeredUserIdentityProvider
+	if bp, ok := idProvider.(*auth.BrokeredUserIdentityProvider); ok {
+		brokeredIDProv = bp
+	}
 	if idProvider == nil && strings.TrimSpace(getenv("OPENCLAW_RUNTIME_BROKER_URL")) != "" {
 		bp, err := auth.NewBrokeredUserIdentityProvider(auth.BrokeredUserIdentityOptions{
 			GatewayID: gatewayID,
@@ -189,6 +202,7 @@ func New(cfg Config) (*Server, error) {
 			return nil, err
 		}
 		idProvider = bp
+		brokeredIDProv = bp
 	}
 
 	rosterStore := cfg.RosterStore
@@ -233,14 +247,14 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	var controlSurface *openclawcontrol.Surface = cfg.ControlSurface
+	controlAuthCache := cfg.ControlAuthCache
 	if dashboardEnabled && controlSurface == nil {
 		broker := cfg.ControlBroker
 		if broker == nil && strings.TrimSpace(getenv("OPENCLAW_RUNTIME_BROKER_URL")) != "" {
 			broker = openclawcontrol.NewHTTPBroker(getenv("OPENCLAW_RUNTIME_BROKER_URL"), nil, "", getenv)
 		}
-		authCache := cfg.ControlAuthCache
-		if authCache == nil && broker != nil {
-			authCache = openclawcontrol.NewAuthorizationCache(broker, 30*time.Second)
+		if controlAuthCache == nil && broker != nil {
+			controlAuthCache = openclawcontrol.NewAuthorizationCache(broker, 30*time.Second)
 		}
 		var storeFacade *rollroster.Store = rosterStore
 		claimedOwnerUID := cfg.ClaimedOwnerUID
@@ -259,7 +273,7 @@ func New(cfg Config) (*Server, error) {
 			AppOrigin:        appOrigin,
 			APIOrigin:        normalizeOrigin(strings.TrimSpace(getenv("API_PUBLIC_URL"))),
 			Broker:           broker,
-			AuthCache:        authCache,
+			AuthCache:        controlAuthCache,
 			WorkspaceServing: serving,
 			Metrics:          edgeMetrics,
 			Logger:           logger,
@@ -727,19 +741,33 @@ func New(cfg Config) (*Server, error) {
 		})
 	}
 
+	activity := NewActivityTracker(cfg.Now)
+	tokenReviewer := cfg.InternalTokenReviewer
+	if tokenReviewer == nil {
+		tokenReviewer = auth.NewTokenReviewer(auth.K8sReviewerOptions{Getenv: getenv})
+	}
+	wsRouter.SetOnAccept(activity.TrackWS)
+	cp.SetOnWSOpen(activity.TrackWS)
+
 	srv := &Server{
-		cfg:            cfg,
-		getenv:         getenv,
-		logger:         logger,
-		metrics:        edgeMetrics,
-		wsRouter:       wsRouter,
-		wsTracker:      wsTracker,
-		trustHops:      trustHops,
-		allowedOrigins: allowedOrigins,
-		gatewayID:      gatewayID,
-		revisionID:     revisionID,
-		gatewayClass:   gatewayClass,
-		rosterGate:     rosterUpgradeGate,
+		cfg:              cfg,
+		getenv:           getenv,
+		logger:           logger,
+		metrics:          edgeMetrics,
+		wsRouter:         wsRouter,
+		wsTracker:        wsTracker,
+		trustHops:        trustHops,
+		allowedOrigins:   allowedOrigins,
+		gatewayID:        gatewayID,
+		revisionID:       revisionID,
+		gatewayClass:     gatewayClass,
+		rosterGate:       rosterUpgradeGate,
+		activity:         activity,
+		tokenReviewer:    tokenReviewer,
+		brokeredIDProv:   brokeredIDProv,
+		controlSurface:   controlSurface,
+		controlAuthCache: controlAuthCache,
+		dashboardEnabled: dashboardEnabled,
 	}
 	if stopRosterSub != nil {
 		srv.stopFns = append(srv.stopFns, stopRosterSub)
@@ -787,6 +815,21 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	assetLimiter := auth.NewDashboardAssetLimiter(trustHops)
+	lifecycleReviewer := tokenReviewer.Review
+	if cfg.InternalTokenReviewer == nil {
+		if dispatched, err := auth.NewGatewayInternalReviewer(getenv, tokenReviewer.Review); err == nil {
+			lifecycleReviewer = dispatched
+		}
+	}
+	lifecycleInternalAuth := func(next http.Handler) http.Handler {
+		return auth.RequireGatewayInternalAuth(auth.InternalAuthOptions{
+			AllowSharedGateway: true,
+			Reviewer:           lifecycleReviewer,
+			Getenv:             getenv,
+		}, next)
+	}
+	activitySummaryH := lifecycleInternalAuth(http.HandlerFunc(srv.handleActivitySummary))
+	postWakeH := lifecycleInternalAuth(http.HandlerFunc(srv.handlePostWake))
 
 	expressCore := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
@@ -811,6 +854,14 @@ func New(cfg Config) (*Server, error) {
 				"service":   "gateway-edge",
 				"timestamp": time.Now().UTC().Format(time.RFC3339),
 			})
+			return
+		}
+		if path == InternalActivitySummaryPath {
+			activitySummaryH.ServeHTTP(w, r)
+			return
+		}
+		if path == InternalLifecyclePostWake {
+			postWakeH.ServeHTTP(w, r)
 			return
 		}
 
@@ -1035,6 +1086,10 @@ func New(cfg Config) (*Server, error) {
 			_, _ = w.Write([]byte(`{"status":"draining"}`))
 			return
 		}
+		if !isActivityExemptPath(r.URL.Path) {
+			doneHTTP := activity.BeginHTTP()
+			defer doneHTTP()
+		}
 		if r.URL.Path == voice.VoiceEventRelayPath && voiceRelay != nil {
 			voiceRelay.ServeHTTP(w, r)
 			return
@@ -1050,6 +1105,8 @@ func New(cfg Config) (*Server, error) {
 	})
 
 	srv.cfg.VMEgressService = egSvc
+	srv.cfg.VMEgressRouter = egRouter
+	srv.cfg.VMPasskeysRouter = pkRouter
 	srv.cfg.PasskeyHost = passHost
 	srv.cfg.WebAuthnProxy = cdpProxy
 	srv.cfg.ChatProxy = cp
@@ -1139,13 +1196,14 @@ func (s *Server) StartBackground(ctx context.Context) {
 		}
 		s.mu.Unlock()
 	}
-	if s.getenv("OPENCLAW_DASHBOARD_BRIDGE_ENABLED") == "true" {
-		stopHB, err := openclawcontrol.StartCapabilityHeartbeat(s.getenv, 0, func(err error) {
+	if s.dashboardEnabled {
+		hb, err := openclawcontrol.NewCapabilityHeartbeat(s.getenv, 0, func(err error) {
 			s.logger.Error("OpenClaw Dashboard capability heartbeat failed", map[string]any{"errorType": err.Error()})
 		})
-		if err == nil && stopHB != nil {
+		if err == nil && hb != nil {
 			s.mu.Lock()
-			s.stopFns = append(s.stopFns, stopHB)
+			s.capabilityHB = hb
+			s.stopFns = append(s.stopFns, hb.Stop)
 			s.mu.Unlock()
 		}
 	}
@@ -1251,7 +1309,7 @@ func metricRoute(path string) string {
 	if strings.HasPrefix(path, "/internal/") {
 		mount, _, _ := strings.Cut(strings.TrimPrefix(path, "/internal/"), "/")
 		switch mount {
-		case "workspace", "owner-automations", "turn-capability", "projects", "connectors", "computer":
+		case "workspace", "owner-automations", "turn-capability", "projects", "connectors", "computer", "activity-summary", "lifecycle":
 			return "/internal/" + mount
 		}
 		return "unmatched"

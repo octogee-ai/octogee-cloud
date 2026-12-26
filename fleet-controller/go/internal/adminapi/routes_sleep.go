@@ -1,0 +1,2202 @@
+package adminapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"math"
+	"net/http"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/leader"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
+)
+
+const (
+	SleepControlAudience         = "octogee-fleet-sleep"
+	DefaultSleepSSEKeepalive     = 15 * time.Second
+	DefaultWakeTimeoutMs         = 15000
+	MaxWakeTimeoutMs             = 30000
+	DefaultWakeExecutionTimeout  = 60 * time.Second
+	DefaultWakeTransitionLeaseMs = int64(90_000)
+	DefaultSleepPrepLeaseMs      = int64(90_000)
+	DefaultWakeThrashLimit       = 6
+	DefaultWakeThrashWindow      = 5 * time.Minute
+	DefaultMaxWakeWaiters        = 64
+	MaxSleepActivityBatchSize    = 500
+)
+
+var DefaultSleepAllowedServiceAccounts = []string{
+	"gateway-router",
+	"mattermost-callback-router",
+	"octogee-api",
+	"builder-wake-relay",
+}
+
+var validWakeReasons = map[string]bool{
+	"http":                true,
+	"ws":                  true,
+	"mattermost_post":     true,
+	"mattermost_callback": true,
+	"schedule":            true,
+	"migration":           true,
+	"admin":               true,
+}
+
+type sleepCallerContextKey struct{}
+
+// SleepCallerInfo identifies a Kubernetes ServiceAccount verified for /internal/sleep/*.
+type SleepCallerInfo struct {
+	SAName    string
+	Namespace string
+	PodName   string
+	PodUID    string
+}
+
+func SleepCallerFromRequest(r *http.Request) (SleepCallerInfo, bool) {
+	v, ok := r.Context().Value(sleepCallerContextKey{}).(SleepCallerInfo)
+	return v, ok
+}
+
+// NewSleepCallerReview wraps a KubernetesTokenReviewer configured for octogee-fleet-sleep.
+func NewSleepCallerReview(reviewer *k8sauth.KubernetesTokenReviewer) func(ctx context.Context, token string) (k8sauth.ReviewResult, error) {
+	return func(ctx context.Context, token string) (k8sauth.ReviewResult, error) {
+		if reviewer == nil {
+			return k8sauth.ReviewResult{}, errors.New("sleep token reviewer unavailable")
+		}
+		return reviewer.Review(ctx, token, k8sauth.ReviewOptions{})
+	}
+}
+
+type SleepAuthConfig struct {
+	Review       func(ctx context.Context, token string) (k8sauth.ReviewResult, error)
+	Namespace    string
+	AllowedSAs   []string
+	LeaderStatus func() leader.Status
+	Log          func(string)
+}
+
+// NewRequireSleepControlMiddleware enforces strict Kubernetes SA JWT auth
+// (audience = "octogee-fleet-sleep"), caller SA allowlist, and leader-only
+// execution. InternalServiceKey is NEVER accepted on /internal/sleep/*.
+func NewRequireSleepControlMiddleware(cfg SleepAuthConfig) func(http.Handler) http.Handler {
+	logFn := cfg.Log
+	if logFn == nil {
+		logFn = func(string) {}
+	}
+	saList := cfg.AllowedSAs
+	if len(saList) == 0 {
+		saList = DefaultSleepAllowedServiceAccounts
+	}
+	allowedSAs := make(map[string]bool, len(saList))
+	for _, sa := range saList {
+		if trimmed := strings.TrimSpace(sa); trimmed != "" {
+			allowedSAs[trimmed] = true
+		}
+	}
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Explicitly ignore X-Internal-Service-Key; require projected SA JWT Bearer token.
+			authHeader := r.Header.Get("Authorization")
+			if !strings.HasPrefix(authHeader, "Bearer ") {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"error": "Bearer service account token required",
+					"code":  "unauthenticated",
+				})
+				return
+			}
+			token := strings.TrimSpace(authHeader[7:])
+			if !k8sauth.IsWellFormedServiceAccountJWT(token) {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"error": "Invalid service account token",
+					"code":  "invalid_token",
+				})
+				return
+			}
+			if cfg.Review == nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+					"error": "Sleep token reviewer unavailable",
+					"code":  "auth_unavailable",
+				})
+				return
+			}
+			res, err := cfg.Review(r.Context(), token)
+			if err != nil {
+				logFn(fmt.Sprintf("[sleep-auth] token review failed: %s", err.Error()))
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+					"error": "Token review unavailable",
+					"code":  "auth_unavailable",
+				})
+				return
+			}
+			if !res.Authenticated {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"error": "Service account token rejected",
+					"code":  "unauthenticated",
+				})
+				return
+			}
+			if !slices.Contains(res.Audiences, SleepControlAudience) {
+				writeJSON(w, http.StatusForbidden, map[string]any{
+					"error": "Service account token missing required audience",
+					"code":  "forbidden_audience",
+				})
+				return
+			}
+			if cfg.Namespace != "" && res.Namespace != cfg.Namespace {
+				writeJSON(w, http.StatusForbidden, map[string]any{
+					"error": "Caller namespace is not allowed",
+					"code":  "forbidden_caller",
+				})
+				return
+			}
+			if !allowedSAs[res.SAName] {
+				writeJSON(w, http.StatusForbidden, map[string]any{
+					"error": "Caller service account is not allowed",
+					"code":  "forbidden_caller",
+				})
+				return
+			}
+
+			// Leader-only execution on /internal/sleep/*.
+			if cfg.LeaderStatus != nil && !cfg.LeaderStatus().IsLeader {
+				w.Header().Set("Retry-After", "1")
+				w.Header().Set("X-Octogee-Leader-Required", "true")
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+					"error": "Standby replica cannot serve sleep control",
+					"code":  "leader_required",
+				})
+				return
+			}
+
+			caller := SleepCallerInfo{
+				SAName:    res.SAName,
+				Namespace: res.Namespace,
+				PodName:   res.PodName,
+				PodUID:    res.PodUID,
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sleepCallerContextKey{}, caller)))
+		})
+	}
+}
+
+// GatewaySleepSummary matches docs/sleep-wake-contract.md §2.2.
+type GatewaySleepSummary struct {
+	GatewayID         string `json:"gatewayId"`
+	SleepState        string `json:"sleepState"`
+	SleepEpoch        int64  `json:"sleepEpoch"`
+	WakeMode          string `json:"wakeMode"`
+	Origin            string `json:"origin"`
+	LastStateChangeAt int64  `json:"lastStateChangeAt"`
+}
+
+func sleepSummaryFromRecord(rec *platformstate.GatewaySleepState) GatewaySleepSummary {
+	origin := ""
+	if rec.SleepState == platformstate.SleepStateAwake && rec.ActiveEndpointOrigin != nil {
+		origin = *rec.ActiveEndpointOrigin
+	}
+	return GatewaySleepSummary{
+		GatewayID:         rec.GatewayID,
+		SleepState:        rec.SleepState,
+		SleepEpoch:        rec.SleepEpoch,
+		WakeMode:          rec.WakeMode,
+		Origin:            origin,
+		LastStateChangeAt: rec.LastStateChangeAt,
+	}
+}
+
+type sseCoalesceKey struct {
+	sleepState string
+	sleepEpoch int64
+	wakeMode   string
+	origin     string
+}
+
+func coalesceKeyFor(s GatewaySleepSummary) sseCoalesceKey {
+	return sseCoalesceKey{
+		sleepState: s.SleepState,
+		sleepEpoch: s.SleepEpoch,
+		wakeMode:   s.WakeMode,
+		origin:     s.Origin,
+	}
+}
+
+func writeSleepSSEEvent(w http.ResponseWriter, flusher http.Flusher, id, event string, payload any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	var sb strings.Builder
+	if id != "" {
+		sb.WriteString("id: ")
+		sb.WriteString(id)
+		sb.WriteByte('\n')
+	}
+	sb.WriteString("event: ")
+	sb.WriteString(event)
+	sb.WriteByte('\n')
+	sb.WriteString("data: ")
+	sb.Write(raw)
+	sb.WriteString("\n\n")
+	if _, err := w.Write([]byte(sb.String())); err != nil {
+		return err
+	}
+	flusher.Flush()
+	return nil
+}
+
+func handleSleepEvents(deps *ServerDeps) http.HandlerFunc {
+	keepalive := deps.SleepSSEKeepaliveInterval
+	if keepalive <= 0 {
+		keepalive = DefaultSleepSSEKeepalive
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "streaming unsupported"})
+			return
+		}
+		lastEventID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+		sub, err := subscribeWatch(r.Context(), deps.WatchClient, deps.Store, platformstate.WatchRequest{
+			Aggregate:  "sleepState",
+			Filter:     map[string]any{},
+			ResumeFrom: lastEventID,
+		}, platformstate.WatchOptions{})
+		if err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"error": "sleep state stream unavailable",
+				"code":  "stream_unavailable",
+			})
+			return
+		}
+		defer sub.Close()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+
+		lastEmitted := map[string]sseCoalesceKey{}
+		ticker := time.NewTicker(keepalive)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+				if deps.LeaderStatus != nil && !deps.LeaderStatus().IsLeader {
+					return
+				}
+				if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
+					return
+				}
+				flusher.Flush()
+			case watchErr, ok := <-sub.Errors:
+				if !ok {
+					return
+				}
+				if watchErr != nil && deps.Log != nil {
+					deps.Log(fmt.Sprintf("[sleep-sse] watch error: %s", watchErr.Error()))
+				}
+			case ev, ok := <-sub.Events:
+				if !ok {
+					return
+				}
+				if deps.LeaderStatus != nil && !deps.LeaderStatus().IsLeader {
+					return
+				}
+				switch ev.Kind {
+				case platformstate.WatchEventResync:
+					clear(lastEmitted)
+					reason := ev.Reason
+					if reason == "" {
+						reason = "cursor-expired"
+					}
+					if err := writeSleepSSEEvent(w, flusher, "", "resync", map[string]any{"reason": reason}); err != nil {
+						return
+					}
+				case platformstate.WatchEventSnapshot:
+					clear(lastEmitted)
+					gateways := make([]GatewaySleepSummary, 0, len(ev.Records))
+					for _, row := range ev.Records {
+						rec, decErr := platformstate.DecodeGatewaySleepStateRow(row)
+						if decErr != nil {
+							continue
+						}
+						summary := sleepSummaryFromRecord(rec)
+						gateways = append(gateways, summary)
+						lastEmitted[summary.GatewayID] = coalesceKeyFor(summary)
+					}
+					sort.Slice(gateways, func(i, j int) bool {
+						return gateways[i].GatewayID < gateways[j].GatewayID
+					})
+					if err := writeSleepSSEEvent(w, flusher, ev.Cursor, "snapshot", map[string]any{
+						"cursor":   ev.Cursor,
+						"gateways": gateways,
+					}); err != nil {
+						return
+					}
+				case platformstate.WatchEventChanges:
+					for _, ch := range ev.Changes {
+						if ch.Type == platformstate.WatchChangeRemoved || ch.Record == nil {
+							delete(lastEmitted, ch.Key)
+							if err := writeSleepSSEEvent(w, flusher, ev.Cursor, "remove", map[string]any{"gatewayId": ch.Key}); err != nil {
+								return
+							}
+							continue
+						}
+						rec, decErr := platformstate.DecodeGatewaySleepStateRow(ch.Record)
+						if decErr != nil {
+							continue
+						}
+						summary := sleepSummaryFromRecord(rec)
+						ck := coalesceKeyFor(summary)
+						// Suppress activity-only updates (where only last_activity_at changed).
+						if prev, existed := lastEmitted[summary.GatewayID]; existed && prev == ck {
+							continue
+						}
+						lastEmitted[summary.GatewayID] = ck
+						if err := writeSleepSSEEvent(w, flusher, ev.Cursor, "update", summary); err != nil {
+							return
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// WakeRequest matches POST /internal/sleep/{gatewayId}/wake in docs/sleep-wake-contract.md §2.3.
+type WakeRequest struct {
+	Reason    string `json:"reason"`
+	TimeoutMs *int   `json:"timeoutMs,omitempty"`
+	Async     bool   `json:"async,omitempty"`
+}
+
+// WakeResponse matches the 200 OK / 202 Accepted response payloads in §2.3.
+type WakeResponse struct {
+	GatewayID     string `json:"gatewayId"`
+	SleepState    string `json:"sleepState"`
+	SleepEpoch    int64  `json:"sleepEpoch"`
+	Origin        string `json:"origin,omitempty"`
+	WakeMode      string `json:"wakeMode,omitempty"`
+	CacheTier     string `json:"cacheTier,omitempty"`
+	WakeLatencyMs int64  `json:"wakeLatencyMs,omitempty"`
+}
+
+// WakeHTTPError maps wake failures to exact HTTP status codes and contract error codes.
+type WakeHTTPError struct {
+	Status     int
+	Code       string
+	Message    string
+	RetryAfter int
+}
+
+func (e *WakeHTTPError) Error() string {
+	return e.Message
+}
+
+// SleepResponse describes the outcome of an operator-initiated gateway sleep.
+type SleepResponse struct {
+	GatewayID       string `json:"gatewayId"`
+	SleepState      string `json:"sleepState"`
+	SleepEpoch      int64  `json:"sleepEpoch"`
+	WakeMode        string `json:"wakeMode,omitempty"`
+	SnapshotRef     string `json:"snapshotRef,omitempty"`
+	Forced          bool   `json:"forced,omitempty"`
+	AlreadySleeping bool   `json:"alreadySleeping,omitempty"`
+}
+
+// SleepHTTPError maps sleep failures to HTTP status codes and contract error codes.
+type SleepHTTPError struct {
+	Status  int
+	Code    string
+	Message string
+	Active  []string
+	Detail  string
+}
+
+func (e *SleepHTTPError) Error() string {
+	return e.Message
+}
+
+// WakePreconditionState captures verified gateway, release, and sleep state for a wake or sleep.
+type WakePreconditionState struct {
+	Root       platformstate.GatewayRoot
+	SleepState *platformstate.GatewaySleepState
+	Release    *platformstate.GatewayRelease
+}
+
+// SleepWakeStore abstracts PostgreSQL operations needed by SleepWakeOrchestrator
+// and POST /internal/sleep/activity.
+type SleepWakeStore interface {
+	CheckWakePreconditions(ctx context.Context, gatewayID, reason string) (*WakePreconditionState, error)
+	CheckSleepPreconditions(ctx context.Context, gatewayID string) (*WakePreconditionState, error)
+	GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
+	EnsureAwake(ctx context.Context, gatewayID, driver, origin string, nowMs int64) (*platformstate.GatewaySleepState, error)
+	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
+	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
+	AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error
+	ResolveNextScheduledWakeAt(ctx context.Context, gatewayID, ownerUID string, nowMs int64) (*int64, error)
+	BeginWake(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
+	AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error
+	CommitAwake(ctx context.Context, gatewayID string, expectedEpoch int64, origin string, nowMs int64) error
+	RebindEphemeralWriter(ctx context.Context, gatewayID, podName, podUID string) error
+	TouchActivityBatch(ctx context.Context, timestamps map[string]int64) error
+}
+
+// PlatformSleepWakeStore implements SleepWakeStore against *platformstate.Store.
+type PlatformSleepWakeStore struct {
+	Store *platformstate.Store
+}
+
+func (s *PlatformSleepWakeStore) CheckWakePreconditions(ctx context.Context, gatewayID, reason string) (*WakePreconditionState, error) {
+	if s == nil || s.Store == nil {
+		return nil, &WakeHTTPError{Status: http.StatusServiceUnavailable, Code: "store_unavailable", Message: "platform state store unavailable"}
+	}
+	var result *WakePreconditionState
+	err := s.Store.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "sleep.wake-preconditions"}, func(tx *platformstate.Store) error {
+		root, err := tx.Gateways.GetRoot(ctx, gatewayID)
+		if err != nil {
+			return err
+		}
+		if root == nil {
+			return &WakeHTTPError{Status: http.StatusNotFound, Code: "gateway_not_found", Message: "gateway not found"}
+		}
+		if root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil {
+			return &WakeHTTPError{Status: http.StatusConflict, Code: "gateway_not_wakeable", Message: "gateway is not in a wakeable desired state"}
+		}
+
+		var ownerUID string
+		if root.GatewayClass == "isolated" {
+			if root.OwnerUID == nil || strings.TrimSpace(*root.OwnerUID) == "" {
+				return &WakeHTTPError{Status: http.StatusConflict, Code: "gateway_not_wakeable", Message: "isolated gateway has no assigned owner"}
+			}
+			ownerUID = *root.OwnerUID
+			owner, err := tx.Users.Get(ctx, ownerUID)
+			if err != nil {
+				return err
+			}
+			if owner == nil || !AccountAllowsInteractiveAccess(owner) {
+				return &WakeHTTPError{Status: http.StatusConflict, Code: "gateway_not_wakeable", Message: "gateway owner account is not active"}
+			}
+			if owner.Gateway == nil || owner.Gateway.GatewayID != gatewayID {
+				return &WakeHTTPError{Status: http.StatusConflict, Code: "gateway_not_wakeable", Message: "owner is not assigned to this gateway"}
+			}
+			if owner.Fences.RestoreFence != nil || owner.Fences.ComputerRecovery != nil || owner.Fences.RuntimeResetPending() {
+				return &WakeHTTPError{Status: http.StatusConflict, Code: "gateway_not_wakeable", Message: "owner has an active recovery fence"}
+			}
+			if owner.Fences.Migration != nil && reason != "migration" {
+				return &WakeHTTPError{Status: http.StatusConflict, Code: "gateway_not_wakeable", Message: "owner migration is in progress"}
+			}
+			assignments, err := tx.Gateways.ListAssignments(ctx, gatewayID, 0)
+			if err != nil {
+				return err
+			}
+			assigned := false
+			for _, a := range assignments {
+				if a.UID == ownerUID {
+					assigned = true
+					break
+				}
+			}
+			if !assigned {
+				return &WakeHTTPError{Status: http.StatusConflict, Code: "gateway_not_wakeable", Message: "owner has no active gateway assignment"}
+			}
+		}
+
+		activeOps, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+		if err != nil {
+			return err
+		}
+		for _, op := range activeOps {
+			touchesGw := ptrStringValue(op.GatewayID) == gatewayID ||
+				asString(op.Input["gatewayId"]) == gatewayID ||
+				asString(op.Input["fromGatewayId"]) == gatewayID ||
+				asString(op.Input["toGatewayId"]) == gatewayID
+			touchesOwner := ownerUID != "" && (ptrStringValue(op.InputUID) == ownerUID ||
+				asString(op.Input["uid"]) == ownerUID ||
+				asString(op.Input["ownerUid"]) == ownerUID)
+			if !touchesGw && !touchesOwner {
+				continue
+			}
+			// A migrate-user auto-waking its sleeping source Builder is allowed when reason == "migration".
+			if reason == "migration" && op.Kind == "migrate-user" && asString(op.Input["fromGatewayId"]) == gatewayID {
+				continue
+			}
+			return &WakeHTTPError{
+				Status:  http.StatusConflict,
+				Code:    "gateway_not_wakeable",
+				Message: fmt.Sprintf("competing operation %s (%s) is active", op.ID, op.Kind),
+			}
+		}
+
+		var ss *platformstate.GatewaySleepState
+		if tx.SleepState != nil {
+			ss, err = tx.SleepState.Get(ctx, gatewayID)
+			if err != nil {
+				return err
+			}
+		}
+		rel, err := tx.Gateways.GetRelease(ctx, gatewayID, root.DesiredRelease)
+		if err != nil {
+			return err
+		}
+		result = &WakePreconditionState{
+			Root:       *root,
+			SleepState: ss,
+			Release:    rel,
+		}
+		return nil
+	})
+	return result, err
+}
+
+func (s *PlatformSleepWakeStore) CheckSleepPreconditions(ctx context.Context, gatewayID string) (*WakePreconditionState, error) {
+	if s == nil || s.Store == nil {
+		return nil, &SleepHTTPError{Status: http.StatusServiceUnavailable, Code: "store_unavailable", Message: "platform state store unavailable"}
+	}
+	var result *WakePreconditionState
+	err := s.Store.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "sleep.sleep-preconditions"}, func(tx *platformstate.Store) error {
+		root, err := tx.Gateways.GetRoot(ctx, gatewayID)
+		if err != nil {
+			return err
+		}
+		if root == nil {
+			return &SleepHTTPError{Status: http.StatusNotFound, Code: "gateway_not_found", Message: "gateway not found"}
+		}
+		if root.GatewayClass != "isolated" {
+			return &SleepHTTPError{Status: http.StatusConflict, Code: "gateway_not_sleepable", Message: "only isolated gateways support sleep and wake"}
+		}
+		if root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil {
+			return &SleepHTTPError{Status: http.StatusConflict, Code: "gateway_not_sleepable", Message: "gateway is not in a sleepable desired state"}
+		}
+		if root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease {
+			return &SleepHTTPError{Status: http.StatusConflict, Code: "gateway_not_sleepable", Message: "gateway release is not converged"}
+		}
+		if root.OwnerUID == nil || strings.TrimSpace(*root.OwnerUID) == "" {
+			return &SleepHTTPError{Status: http.StatusConflict, Code: "gateway_not_sleepable", Message: "isolated gateway has no assigned owner"}
+		}
+		ownerUID := *root.OwnerUID
+		owner, err := tx.Users.Get(ctx, ownerUID)
+		if err != nil {
+			return err
+		}
+		if owner == nil || !AccountAllowsInteractiveAccess(owner) {
+			return &SleepHTTPError{Status: http.StatusConflict, Code: "gateway_not_sleepable", Message: "gateway owner account is not active"}
+		}
+		if owner.Gateway == nil || owner.Gateway.GatewayID != gatewayID {
+			return &SleepHTTPError{Status: http.StatusConflict, Code: "gateway_not_sleepable", Message: "owner is not assigned to this gateway"}
+		}
+		if owner.Fences.Migration != nil || owner.Fences.RestoreFence != nil ||
+			owner.Fences.ComputerRecovery != nil || owner.Fences.RuntimeResetPending() {
+			return &SleepHTTPError{Status: http.StatusConflict, Code: "gateway_not_sleepable", Message: "owner has an active migration or recovery fence"}
+		}
+		if owner.Home.HomeArchive != nil && owner.Home.HomeArchive["phase"] != "restored" {
+			return &SleepHTTPError{Status: http.StatusConflict, Code: "gateway_not_sleepable", Message: "owner home archive is not restored"}
+		}
+		if lease := owner.ActivationLease; lease != nil {
+			status, _ := lease["status"].(string)
+			if status == "provisioning" || status == "activating" || status == "returning" ||
+				lease["returnOperationId"] != nil || lease["returnRequestedAt"] != nil {
+				return &SleepHTTPError{Status: http.StatusConflict, Code: "gateway_not_sleepable", Message: "owner activation lease transition is in progress"}
+			}
+		}
+
+		activeOps, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+		if err != nil {
+			return err
+		}
+		for _, op := range activeOps {
+			touchesGw := ptrStringValue(op.GatewayID) == gatewayID ||
+				asString(op.Input["gatewayId"]) == gatewayID ||
+				asString(op.Input["fromGatewayId"]) == gatewayID ||
+				asString(op.Input["toGatewayId"]) == gatewayID ||
+				asString(op.Input["sourceGatewayId"]) == gatewayID ||
+				asString(op.Input["targetGatewayId"]) == gatewayID
+			touchesOwner := ptrStringValue(op.InputUID) == ownerUID ||
+				asString(op.Input["uid"]) == ownerUID ||
+				asString(op.Input["ownerUid"]) == ownerUID
+			if touchesGw || touchesOwner {
+				return &SleepHTTPError{
+					Status:  http.StatusConflict,
+					Code:    "gateway_not_sleepable",
+					Message: fmt.Sprintf("competing operation %s (%s) is active", op.ID, op.Kind),
+				}
+			}
+		}
+
+		var ss *platformstate.GatewaySleepState
+		if tx.SleepState != nil {
+			ss, err = tx.SleepState.Get(ctx, gatewayID)
+			if err != nil {
+				return err
+			}
+		}
+		rel, err := tx.Gateways.GetRelease(ctx, gatewayID, root.DesiredRelease)
+		if err != nil {
+			return err
+		}
+		result = &WakePreconditionState{
+			Root:       *root,
+			SleepState: ss,
+			Release:    rel,
+		}
+		return nil
+	})
+	return result, err
+}
+
+func (s *PlatformSleepWakeStore) GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
+	if s == nil || s.Store == nil || s.Store.SleepState == nil {
+		return nil, nil
+	}
+	return s.Store.SleepState.Get(ctx, gatewayID)
+}
+
+func (s *PlatformSleepWakeStore) EnsureAwake(ctx context.Context, gatewayID, driver, origin string, nowMs int64) (*platformstate.GatewaySleepState, error) {
+	return s.Store.SleepState.EnsureAwake(ctx, gatewayID, driver, origin, nowMs)
+}
+
+func (s *PlatformSleepWakeStore) BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error) {
+	return s.Store.SleepState.BeginSleepPrep(ctx, gatewayID, owner, nowMs, deadlineMs)
+}
+
+func (s *PlatformSleepWakeStore) CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error {
+	return s.Store.SleepState.CommitSleeping(ctx, gatewayID, expectedEpoch, snapRef, payloadHash, release, nextWakeAt, lastSeenPosts, nowMs)
+}
+
+func (s *PlatformSleepWakeStore) AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error {
+	return s.Store.SleepState.AbortSleepPrep(ctx, gatewayID, expectedEpoch, nowMs, reason)
+}
+
+func (s *PlatformSleepWakeStore) ResolveNextScheduledWakeAt(ctx context.Context, gatewayID, ownerUID string, nowMs int64) (*int64, error) {
+	if s == nil || s.Store == nil || s.Store.Pool() == nil {
+		return nil, nil
+	}
+	schema := s.Store.Schema()
+	if schema == "" {
+		schema = platformstate.DefaultSchema
+	}
+	query := fmt.Sprintf(`
+		SELECT MIN((access_grant->>'nextRunAtMs')::bigint)
+		FROM %q.gateway_tickets
+		WHERE gateway_id = $1::text
+		  AND ($2::text = '' OR uid = $2::text)
+		  AND expires_at > $3::bigint
+		  AND access_grant->>'purpose' = 'owner-automation-schedule'
+		  AND (access_grant->>'nextRunAtMs') ~ '^[0-9]+$'
+		  AND (access_grant->>'nextRunAtMs')::bigint > 0`, schema)
+
+	var nextWake *int64
+	err := s.Store.Pool().QueryRow(ctx, query, gatewayID, ownerUID, nowMs).Scan(&nextWake)
+	if err != nil {
+		return nil, err
+	}
+	return nextWake, nil
+}
+
+func (s *PlatformSleepWakeStore) BeginWake(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error) {
+	return s.Store.SleepState.BeginWake(ctx, gatewayID, owner, nowMs, deadlineMs)
+}
+
+func (s *PlatformSleepWakeStore) AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error {
+	return s.Store.SleepState.AbortWake(ctx, gatewayID, expectedEpoch, nowMs, wakeMode, reason)
+}
+
+func (s *PlatformSleepWakeStore) CommitAwake(ctx context.Context, gatewayID string, expectedEpoch int64, origin string, nowMs int64) error {
+	return s.Store.SleepState.CommitAwake(ctx, gatewayID, expectedEpoch, origin, nowMs)
+}
+
+func (s *PlatformSleepWakeStore) RebindEphemeralWriter(ctx context.Context, gatewayID, podName, podUID string) error {
+	if podUID == "" {
+		return nil
+	}
+	return s.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "sleep.rebind-ephemeral-writer"}, func(tx *platformstate.Store) error {
+		root, err := tx.Gateways.GetRoot(ctx, gatewayID)
+		if err != nil || root == nil || root.EphemeralWriter == nil {
+			return err
+		}
+		next := maps.Clone(root.EphemeralWriter)
+		prevUID := asString(next["podUid"])
+		prevName := asString(next["podName"])
+		if prevUID == podUID && (podName == "" || prevName == podName) && next["exclusion"] == nil {
+			return nil
+		}
+		next["podUid"] = podUID
+		if podName != "" {
+			next["podName"] = podName
+		}
+		// Clear stale node binding and any prior exclusion so observeWriter binds the restored pod's new node.
+		delete(next, "node")
+		delete(next, "exclusion")
+		fence := &platformstate.GatewayRootFence{Revision: root.Revision}
+		if root.Allocation != nil {
+			gen := root.Allocation.Generation
+			fence.HasAllocGeneration = true
+			fence.AllocationGeneration = &gen
+		}
+		return tx.Gateways.PatchRoot(ctx, gatewayID, map[string]any{"ephemeralWriter": next}, fence)
+	})
+}
+
+func (s *PlatformSleepWakeStore) TouchActivityBatch(ctx context.Context, timestamps map[string]int64) error {
+	return s.Store.SleepState.TouchActivityBatch(ctx, timestamps)
+}
+
+type SleepWakeOrchestratorDeps struct {
+	Store               SleepWakeStore
+	Driver              sleepdriver.SandboxSleepDriver
+	Supervisor          sleepdriver.SupervisorLifecycleClient
+	TryLockGateway      func(gatewayID string) func()
+	Namespace           string
+	OwnerIdentity       string
+	Now                 func() time.Time
+	Log                 func(string)
+	ThrashLimit         int
+	ThrashWindow        time.Duration
+	MaxWaitersPerGw     int
+	ExecutionTimeout    time.Duration
+	TransitionLeaseMs   int64
+	PrepLeaseMs         int64
+	FallbackOriginForGw func(gatewayID string) string
+}
+
+type inFlightWake struct {
+	epoch   int64
+	done    chan struct{}
+	result  WakeResponse
+	err     error
+	waiters int
+}
+
+type SleepWakeOrchestrator struct {
+	store             SleepWakeStore
+	driver            sleepdriver.SandboxSleepDriver
+	supervisor        sleepdriver.SupervisorLifecycleClient
+	tryLockGateway    func(gatewayID string) func()
+	namespace         string
+	ownerIdentity     string
+	now               func() time.Time
+	log               func(string)
+	thrashLimiter     *RateLimiter
+	maxWaiters        int
+	executionTimeout  time.Duration
+	transitionLeaseMs int64
+	prepLeaseMs       int64
+	fallbackOrigin    func(string) string
+
+	mu       sync.Mutex
+	inFlight map[string]*inFlightWake
+}
+
+func NewSleepWakeOrchestrator(deps SleepWakeOrchestratorDeps) *SleepWakeOrchestrator {
+	nowFn := deps.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	logFn := deps.Log
+	if logFn == nil {
+		logFn = func(string) {}
+	}
+	owner := strings.TrimSpace(deps.OwnerIdentity)
+	if owner == "" {
+		owner = "fleet-controller-leader"
+	}
+	thrashLimit := deps.ThrashLimit
+	if thrashLimit <= 0 {
+		thrashLimit = DefaultWakeThrashLimit
+	}
+	thrashWindow := deps.ThrashWindow
+	if thrashWindow <= 0 {
+		thrashWindow = DefaultWakeThrashWindow
+	}
+	maxWaiters := deps.MaxWaitersPerGw
+	if maxWaiters <= 0 {
+		maxWaiters = DefaultMaxWakeWaiters
+	}
+	execTimeout := deps.ExecutionTimeout
+	if execTimeout <= 0 {
+		execTimeout = DefaultWakeExecutionTimeout
+	}
+	leaseMs := deps.TransitionLeaseMs
+	if leaseMs <= 0 {
+		leaseMs = DefaultWakeTransitionLeaseMs
+	}
+	prepLeaseMs := deps.PrepLeaseMs
+	if prepLeaseMs <= 0 {
+		prepLeaseMs = DefaultSleepPrepLeaseMs
+	}
+	ns := deps.Namespace
+	if ns == "" {
+		ns = "default"
+	}
+	fallbackOrigin := deps.FallbackOriginForGw
+	if fallbackOrigin == nil {
+		fallbackOrigin = func(gatewayID string) string {
+			return fmt.Sprintf("http://gateway-edge-%s.%s.svc.cluster.local:3001", gatewayID, ns)
+		}
+	}
+	return &SleepWakeOrchestrator{
+		store:             deps.Store,
+		driver:            deps.Driver,
+		supervisor:        deps.Supervisor,
+		tryLockGateway:    deps.TryLockGateway,
+		namespace:         ns,
+		ownerIdentity:     owner,
+		now:               nowFn,
+		log:               logFn,
+		thrashLimiter:     NewRateLimiter(thrashLimit, thrashWindow, nowFn),
+		maxWaiters:        maxWaiters,
+		executionTimeout:  execTimeout,
+		transitionLeaseMs: leaseMs,
+		prepLeaseMs:       prepLeaseMs,
+		fallbackOrigin:    fallbackOrigin,
+		inFlight:          map[string]*inFlightWake{},
+	}
+}
+
+func (o *SleepWakeOrchestrator) DriverName() string {
+	if o == nil || o.driver == nil {
+		return sleepdriver.NoopDriverName
+	}
+	return o.driver.Name()
+}
+
+func (o *SleepWakeOrchestrator) CheckAdminWake(ctx context.Context, gatewayID string) (*WakePreconditionState, error) {
+	if o == nil || o.store == nil {
+		return nil, &WakeHTTPError{
+			Status:  http.StatusServiceUnavailable,
+			Code:    "wake_unavailable",
+			Message: "sleep wake orchestrator unavailable",
+		}
+	}
+	pre, err := o.store.CheckWakePreconditions(ctx, gatewayID, "admin")
+	if err != nil {
+		return nil, err
+	}
+	if pre.Root.GatewayClass != "isolated" {
+		return nil, &WakeHTTPError{
+			Status:  http.StatusConflict,
+			Code:    "gateway_not_wakeable",
+			Message: "only isolated gateways support sleep and wake",
+		}
+	}
+	if pre.Root.DesiredStatus != "running" || pre.Root.RetirementClaim != nil || pre.Root.RuntimeRestartFence != nil {
+		return nil, &WakeHTTPError{
+			Status:  http.StatusConflict,
+			Code:    "gateway_not_wakeable",
+			Message: "gateway is not in a wakeable desired state",
+		}
+	}
+	if o.driver == nil || sleepdriver.IsNoop(o.driver) {
+		return nil, &WakeHTTPError{
+			Status:  http.StatusConflict,
+			Code:    "sleep_unsupported",
+			Message: "sandbox sleep driver does not support wake",
+		}
+	}
+	if pre.SleepState != nil && pre.SleepState.SleepState == platformstate.SleepStateSleepingPrep {
+		return nil, &WakeHTTPError{
+			Status:  http.StatusConflict,
+			Code:    "gateway_not_wakeable",
+			Message: "gateway is preparing to sleep",
+		}
+	}
+	return pre, nil
+}
+
+func (o *SleepWakeOrchestrator) CheckAdminSleep(ctx context.Context, gatewayID string) (*WakePreconditionState, error) {
+	if o == nil || o.store == nil {
+		return nil, &SleepHTTPError{
+			Status:  http.StatusServiceUnavailable,
+			Code:    "sleep_unavailable",
+			Message: "sleep orchestrator unavailable",
+		}
+	}
+	pre, err := o.store.CheckSleepPreconditions(ctx, gatewayID)
+	if err != nil {
+		return nil, err
+	}
+	if pre.Root.GatewayClass != "isolated" {
+		return nil, &SleepHTTPError{
+			Status:  http.StatusConflict,
+			Code:    "gateway_not_sleepable",
+			Message: "only isolated gateways support sleep and wake",
+		}
+	}
+	if pre.Root.DesiredStatus != "running" || pre.Root.RetirementClaim != nil || pre.Root.RuntimeRestartFence != nil {
+		return nil, &SleepHTTPError{
+			Status:  http.StatusConflict,
+			Code:    "gateway_not_sleepable",
+			Message: "gateway is not in a sleepable desired state",
+		}
+	}
+	if pre.Root.LiveRelease == nil || *pre.Root.LiveRelease != pre.Root.DesiredRelease {
+		return nil, &SleepHTTPError{
+			Status:  http.StatusConflict,
+			Code:    "gateway_not_sleepable",
+			Message: "gateway release is not converged",
+		}
+	}
+	if o.driver == nil || sleepdriver.IsNoop(o.driver) {
+		return nil, &SleepHTTPError{
+			Status:  http.StatusConflict,
+			Code:    "sleep_unsupported",
+			Message: "sandbox sleep driver does not support sleep",
+		}
+	}
+	if pre.SleepState != nil {
+		switch pre.SleepState.SleepState {
+		case platformstate.SleepStateSleepingPrep:
+			return nil, &SleepHTTPError{
+				Status:  http.StatusConflict,
+				Code:    "gateway_not_sleepable",
+				Message: "gateway is already preparing to sleep",
+			}
+		case platformstate.SleepStateWaking:
+			return nil, &SleepHTTPError{
+				Status:  http.StatusConflict,
+				Code:    "gateway_not_sleepable",
+				Message: "gateway is currently waking",
+			}
+		}
+	}
+	return pre, nil
+}
+
+// TriggerSleep executes the fenced BeginSleepPrep -> prepare-sleep -> Freeze ->
+// CommitSleeping lifecycle for an operator-requested sleep.
+func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ string, force bool) (SleepResponse, int, error) {
+	pre, err := o.CheckAdminSleep(ctx, gatewayID)
+	if err != nil {
+		var sErr *SleepHTTPError
+		if errors.As(err, &sErr) {
+			return SleepResponse{}, sErr.Status, sErr
+		}
+		return SleepResponse{}, http.StatusInternalServerError, err
+	}
+	if pre.SleepState != nil && pre.SleepState.SleepState == platformstate.SleepStateSleeping {
+		return SleepResponse{
+			GatewayID:       gatewayID,
+			SleepState:      platformstate.SleepStateSleeping,
+			SleepEpoch:      pre.SleepState.SleepEpoch,
+			WakeMode:        pre.SleepState.WakeMode,
+			SnapshotRef:     ptrStringValue(pre.SleepState.SnapshotRef),
+			Forced:          force,
+			AlreadySleeping: true,
+		}, http.StatusOK, nil
+	}
+
+	if o.tryLockGateway != nil {
+		unlock := o.tryLockGateway(gatewayID)
+		if unlock == nil {
+			return SleepResponse{}, http.StatusConflict, &SleepHTTPError{
+				Status:  http.StatusConflict,
+				Code:    "gateway_busy",
+				Message: "another gateway operation is currently in progress",
+			}
+		}
+		defer unlock()
+	}
+
+	nowMs := o.now().UnixMilli()
+	ss := pre.SleepState
+	if ss == nil {
+		ensured, err := o.store.EnsureAwake(ctx, gatewayID, o.driver.Name(), "", nowMs)
+		if err != nil {
+			return SleepResponse{}, http.StatusInternalServerError, err
+		}
+		ss = ensured
+		if ss != nil && ss.SleepState == platformstate.SleepStateSleeping {
+			return SleepResponse{
+				GatewayID:       gatewayID,
+				SleepState:      platformstate.SleepStateSleeping,
+				SleepEpoch:      ss.SleepEpoch,
+				WakeMode:        ss.WakeMode,
+				SnapshotRef:     ptrStringValue(ss.SnapshotRef),
+				Forced:          force,
+				AlreadySleeping: true,
+			}, http.StatusOK, nil
+		}
+	}
+
+	epoch, err := o.store.BeginSleepPrep(ctx, gatewayID, o.ownerIdentity, nowMs, nowMs+o.prepLeaseMs)
+	if err != nil {
+		var fence *platformstate.FenceMismatchError
+		if errors.As(err, &fence) {
+			return SleepResponse{}, http.StatusConflict, &SleepHTTPError{
+				Status:  http.StatusConflict,
+				Code:    "gateway_not_sleepable",
+				Message: err.Error(),
+			}
+		}
+		return SleepResponse{}, http.StatusInternalServerError, err
+	}
+
+	abortPrep := func(abortReason string) {
+		abortCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if aErr := o.store.AbortSleepPrep(abortCtx, gatewayID, epoch, o.now().UnixMilli(), abortReason); aErr != nil {
+			o.log(fmt.Sprintf("[sleep-admin] AbortSleepPrep failed gateway=%s epoch=%d: %s", gatewayID, epoch, aErr.Error()))
+		}
+	}
+
+	payloadHash := ""
+	if pre.Release != nil {
+		payloadHash = pre.Release.PayloadHash
+	}
+	podName := asString(pre.Root.EphemeralWriter["podName"])
+	podUID := asString(pre.Root.EphemeralWriter["podUid"])
+	prevOrigin := ""
+	var lastActivityAt int64
+	var prevLastSeen map[string]string
+	if ss != nil {
+		lastActivityAt = ss.LastActivityAt
+		if ss.ActiveEndpointOrigin != nil {
+			prevOrigin = *ss.ActiveEndpointOrigin
+		}
+		if len(ss.LastSeenPosts) > 0 {
+			prevLastSeen = make(map[string]string, len(ss.LastSeenPosts))
+			maps.Copy(prevLastSeen, ss.LastSeenPosts)
+		}
+	}
+	target := sleepdriver.GatewaySleepTarget{
+		GatewayID:      gatewayID,
+		Namespace:      o.namespace,
+		PodName:        podName,
+		PodUID:         podUID,
+		Release:        int64(pre.Root.DesiredRelease),
+		PayloadHash:    payloadHash,
+		SleepEpoch:     epoch,
+		WakeMode:       platformstate.WakeModeSnapshot,
+		PreviousOrigin: prevOrigin,
+		LastSeenPosts:  prevLastSeen,
+	}
+
+	var lastSeenPosts map[string]string
+	if o.supervisor != nil {
+		prepResp, err := o.supervisor.PrepareSleep(ctx, target, sleepdriver.PrepareSleepRequest{
+			Epoch:       epoch,
+			GatewayID:   gatewayID,
+			IdleSinceMs: lastActivityAt,
+			Force:       force,
+		})
+		if err != nil {
+			var busyErr *sleepdriver.PrepareSleepBusyError
+			if errors.As(err, &busyErr) {
+				abortPrep(busyErr.Error())
+				msg := strings.TrimSpace(busyErr.Detail)
+				if msg == "" {
+					msg = busyErr.Error()
+				}
+				return SleepResponse{}, http.StatusConflict, &SleepHTTPError{
+					Status:  http.StatusConflict,
+					Code:    "busy",
+					Message: msg,
+					Active:  busyErr.Active,
+					Detail:  busyErr.Detail,
+				}
+			}
+			abortPrep(fmt.Sprintf("prepare-sleep failed: %s", err.Error()))
+			return SleepResponse{}, http.StatusBadGateway, &SleepHTTPError{
+				Status:  http.StatusBadGateway,
+				Code:    "prepare_sleep_failed",
+				Message: fmt.Sprintf("prepare-sleep failed: %s", err.Error()),
+			}
+		}
+		if !prepResp.Ready {
+			abortPrep("prepare-sleep reported ready=false")
+			return SleepResponse{}, http.StatusBadGateway, &SleepHTTPError{
+				Status:  http.StatusBadGateway,
+				Code:    "prepare_sleep_failed",
+				Message: "prepare-sleep reported ready=false",
+			}
+		}
+		lastSeenPosts = prepResp.LastSeenPostByChannel
+		// SECURITY INVARIANT: prepResp.NextScheduledWakeAt from the untrusted
+		// container is ignored; next_scheduled_wake_at comes from PostgreSQL.
+	}
+
+	snapRef, err := o.driver.Freeze(ctx, target)
+	if err != nil {
+		abortPrep(fmt.Sprintf("freeze failed: %s", err.Error()))
+		if errors.Is(err, sleepdriver.ErrSleepUnsupported) {
+			return SleepResponse{}, http.StatusConflict, &SleepHTTPError{
+				Status:  http.StatusConflict,
+				Code:    "sleep_unsupported",
+				Message: err.Error(),
+			}
+		}
+		return SleepResponse{}, http.StatusBadGateway, &SleepHTTPError{
+			Status:  http.StatusBadGateway,
+			Code:    "freeze_failed",
+			Message: fmt.Sprintf("freeze failed: %s", err.Error()),
+		}
+	}
+
+	ownerUID := ptrStringValue(pre.Root.OwnerUID)
+	commitNow := o.now().UnixMilli()
+	nextWakeAt, err := o.store.ResolveNextScheduledWakeAt(ctx, gatewayID, ownerUID, commitNow)
+	if err != nil {
+		o.log(fmt.Sprintf("[sleep-admin] resolve schedule ledger next wake failed gateway=%s: %s", gatewayID, err.Error()))
+		nextWakeAt = nil
+	}
+
+	snapHash := snapRef.PayloadHash
+	if snapHash == "" {
+		snapHash = payloadHash
+	}
+	snapRelease := snapRef.Release
+	if snapRelease == 0 {
+		snapRelease = int64(pre.Root.DesiredRelease)
+	}
+	if err := o.store.CommitSleeping(ctx, gatewayID, epoch, snapRef.ID, snapHash, snapRelease, nextWakeAt, lastSeenPosts, commitNow); err != nil {
+		if snapRef.ID != "" {
+			delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_ = o.driver.DeleteSnapshot(delCtx, target, snapRef)
+			cancel()
+		}
+		var fence *platformstate.FenceMismatchError
+		if errors.As(err, &fence) {
+			return SleepResponse{}, http.StatusConflict, &SleepHTTPError{
+				Status:  http.StatusConflict,
+				Code:    "gateway_not_sleepable",
+				Message: err.Error(),
+			}
+		}
+		return SleepResponse{}, http.StatusInternalServerError, err
+	}
+
+	wakeMode := platformstate.WakeModeSnapshot
+	if snapRef.ID == "" {
+		wakeMode = platformstate.WakeModeColdBoot
+	}
+	return SleepResponse{
+		GatewayID:   gatewayID,
+		SleepState:  platformstate.SleepStateSleeping,
+		SleepEpoch:  epoch,
+		WakeMode:    wakeMode,
+		SnapshotRef: snapRef.ID,
+		Forced:      force,
+	}, http.StatusOK, nil
+}
+
+func (o *SleepWakeOrchestrator) TouchActivityBatch(ctx context.Context, timestamps map[string]int64) error {
+	if o == nil || o.store == nil {
+		return &WakeHTTPError{Status: http.StatusServiceUnavailable, Code: "store_unavailable", Message: "sleep state store unavailable"}
+	}
+	return o.store.TouchActivityBatch(ctx, timestamps)
+}
+
+func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req WakeRequest) (WakeResponse, int, error) {
+	if o == nil || o.store == nil {
+		return WakeResponse{}, http.StatusServiceUnavailable, &WakeHTTPError{
+			Status:  http.StatusServiceUnavailable,
+			Code:    "wake_unavailable",
+			Message: "sleep wake orchestrator unavailable",
+		}
+	}
+	timeoutMs := DefaultWakeTimeoutMs
+	if req.TimeoutMs != nil {
+		if *req.TimeoutMs <= 0 {
+			return WakeResponse{}, http.StatusBadRequest, &WakeHTTPError{
+				Status:  http.StatusBadRequest,
+				Code:    "invalid_timeout",
+				Message: "timeoutMs must be a positive integer",
+			}
+		}
+		timeoutMs = min(*req.TimeoutMs, MaxWakeTimeoutMs)
+	}
+
+	// Fast path: join an already-in-flight single-flight wake for this gateway.
+	o.mu.Lock()
+	if existing, ok := o.inFlight[gatewayID]; ok {
+		if req.Async {
+			epoch := existing.epoch
+			o.mu.Unlock()
+			return WakeResponse{
+				GatewayID:  gatewayID,
+				SleepState: platformstate.SleepStateWaking,
+				SleepEpoch: epoch,
+			}, http.StatusAccepted, nil
+		}
+		if existing.waiters >= o.maxWaiters {
+			o.mu.Unlock()
+			return WakeResponse{}, http.StatusTooManyRequests, &WakeHTTPError{
+				Status:     http.StatusTooManyRequests,
+				Code:       "wake_rate_limited",
+				Message:    "wake hold queue is full",
+				RetryAfter: 2,
+			}
+		}
+		existing.waiters++
+		o.mu.Unlock()
+		return o.awaitFlight(ctx, gatewayID, existing, time.Duration(timeoutMs)*time.Millisecond)
+	}
+	o.mu.Unlock()
+
+	pre, err := o.store.CheckWakePreconditions(ctx, gatewayID, req.Reason)
+	if err != nil {
+		var wErr *WakeHTTPError
+		if errors.As(err, &wErr) {
+			return WakeResponse{}, wErr.Status, wErr
+		}
+		return WakeResponse{}, http.StatusInternalServerError, err
+	}
+
+	ss := pre.SleepState
+	if ss == nil || ss.SleepState == platformstate.SleepStateAwake {
+		origin := ""
+		var epoch int64
+		wakeMode := platformstate.WakeModeSnapshot
+		if ss != nil {
+			epoch = ss.SleepEpoch
+			wakeMode = ss.WakeMode
+			if ss.ActiveEndpointOrigin != nil {
+				origin = *ss.ActiveEndpointOrigin
+			}
+		}
+		if origin == "" {
+			origin = o.fallbackOrigin(gatewayID)
+		}
+		return WakeResponse{
+			GatewayID:     gatewayID,
+			SleepState:    platformstate.SleepStateAwake,
+			SleepEpoch:    epoch,
+			Origin:        origin,
+			WakeMode:      wakeMode,
+			CacheTier:     "already_awake",
+			WakeLatencyMs: 0,
+		}, http.StatusOK, nil
+	}
+
+	if ss.SleepState == platformstate.SleepStateSleepingPrep {
+		return WakeResponse{}, http.StatusConflict, &WakeHTTPError{
+			Status:  http.StatusConflict,
+			Code:    "gateway_not_wakeable",
+			Message: "gateway is preparing to sleep",
+		}
+	}
+	if ss.SleepState == platformstate.SleepStateWaking {
+		if req.Async {
+			return WakeResponse{
+				GatewayID:  gatewayID,
+				SleepState: platformstate.SleepStateWaking,
+				SleepEpoch: ss.SleepEpoch,
+			}, http.StatusAccepted, nil
+		}
+		return o.pollUntilAwake(ctx, gatewayID, time.Duration(timeoutMs)*time.Millisecond)
+	}
+
+	// Single-flight admission under lock.
+	o.mu.Lock()
+	if existing, ok := o.inFlight[gatewayID]; ok {
+		if req.Async {
+			epoch := existing.epoch
+			o.mu.Unlock()
+			return WakeResponse{
+				GatewayID:  gatewayID,
+				SleepState: platformstate.SleepStateWaking,
+				SleepEpoch: epoch,
+			}, http.StatusAccepted, nil
+		}
+		if existing.waiters >= o.maxWaiters {
+			o.mu.Unlock()
+			return WakeResponse{}, http.StatusTooManyRequests, &WakeHTTPError{
+				Status:     http.StatusTooManyRequests,
+				Code:       "wake_rate_limited",
+				Message:    "wake hold queue is full",
+				RetryAfter: 2,
+			}
+		}
+		existing.waiters++
+		o.mu.Unlock()
+		return o.awaitFlight(ctx, gatewayID, existing, time.Duration(timeoutMs)*time.Millisecond)
+	}
+
+	allowed, _, resetAt := o.thrashLimiter.Take(gatewayID)
+	if !allowed {
+		o.mu.Unlock()
+		retrySec := int(math.Ceil(resetAt.Sub(o.now()).Seconds()))
+		if retrySec < 1 {
+			retrySec = 1
+		}
+		return WakeResponse{}, http.StatusTooManyRequests, &WakeHTTPError{
+			Status:     http.StatusTooManyRequests,
+			Code:       "wake_rate_limited",
+			Message:    "per-gateway wake rate limit exceeded",
+			RetryAfter: retrySec,
+		}
+	}
+
+	if o.driver == nil || sleepdriver.IsNoop(o.driver) {
+		o.thrashLimiter.Refund(gatewayID)
+		o.mu.Unlock()
+		return WakeResponse{}, http.StatusServiceUnavailable, &WakeHTTPError{
+			Status:  http.StatusServiceUnavailable,
+			Code:    "sleep_driver_unavailable",
+			Message: "sandbox sleep driver does not support wake",
+		}
+	}
+
+	flight := &inFlightWake{
+		done:    make(chan struct{}),
+		waiters: 1,
+	}
+	if req.Async {
+		flight.waiters = 0
+	}
+	o.inFlight[gatewayID] = flight
+	o.mu.Unlock()
+
+	nowMs := o.now().UnixMilli()
+	epoch, err := o.store.BeginWake(ctx, gatewayID, o.ownerIdentity, nowMs, nowMs+o.transitionLeaseMs)
+	if err != nil {
+		o.mu.Lock()
+		delete(o.inFlight, gatewayID)
+		o.mu.Unlock()
+		o.thrashLimiter.Refund(gatewayID)
+		flight.err = err
+		close(flight.done)
+
+		var fence *platformstate.FenceMismatchError
+		if errors.As(err, &fence) {
+			if cur, gErr := o.store.GetSleepState(ctx, gatewayID); gErr == nil && cur != nil && cur.SleepState == platformstate.SleepStateAwake {
+				origin := ""
+				if cur.ActiveEndpointOrigin != nil {
+					origin = *cur.ActiveEndpointOrigin
+				}
+				if origin == "" {
+					origin = o.fallbackOrigin(gatewayID)
+				}
+				return WakeResponse{
+					GatewayID:     gatewayID,
+					SleepState:    platformstate.SleepStateAwake,
+					SleepEpoch:    cur.SleepEpoch,
+					Origin:        origin,
+					WakeMode:      cur.WakeMode,
+					CacheTier:     "already_awake",
+					WakeLatencyMs: 0,
+				}, http.StatusOK, nil
+			}
+			return WakeResponse{}, http.StatusConflict, &WakeHTTPError{
+				Status:  http.StatusConflict,
+				Code:    "gateway_not_wakeable",
+				Message: err.Error(),
+			}
+		}
+		return WakeResponse{}, http.StatusInternalServerError, err
+	}
+
+	o.mu.Lock()
+	flight.epoch = epoch
+	o.mu.Unlock()
+
+	go o.executeWake(gatewayID, pre, epoch, nowMs, flight)
+
+	if req.Async {
+		return WakeResponse{
+			GatewayID:  gatewayID,
+			SleepState: platformstate.SleepStateWaking,
+			SleepEpoch: epoch,
+		}, http.StatusAccepted, nil
+	}
+	return o.awaitFlight(ctx, gatewayID, flight, time.Duration(timeoutMs)*time.Millisecond)
+}
+
+func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePreconditionState, epoch, startedAtMs int64, flight *inFlightWake) {
+	defer func() {
+		o.mu.Lock()
+		delete(o.inFlight, gatewayID)
+		o.mu.Unlock()
+		close(flight.done)
+	}()
+
+	wakeCtx, cancel := context.WithTimeout(context.Background(), o.executionTimeout)
+	defer cancel()
+
+	ss := pre.SleepState
+	wakeMode := ss.WakeMode
+	if wakeMode == "" {
+		wakeMode = platformstate.WakeModeSnapshot
+	}
+
+	var snapID, snapHash string
+	var snapRelease int64
+	if ss.SnapshotRef != nil {
+		snapID = *ss.SnapshotRef
+	}
+	if ss.SnapshotPayloadHash != nil {
+		snapHash = *ss.SnapshotPayloadHash
+	}
+	if ss.SnapshotRelease != nil {
+		snapRelease = *ss.SnapshotRelease
+	}
+	// If snapshot was invalidated for cold_upgrade or is absent, clear ref.ID so driver cold-boots.
+	if wakeMode == platformstate.WakeModeColdUpgrade || wakeMode == platformstate.WakeModeColdBoot {
+		snapID = ""
+	}
+	if snapID == "" && wakeMode == platformstate.WakeModeSnapshot {
+		wakeMode = platformstate.WakeModeColdBoot
+	}
+
+	payloadHash := ""
+	if pre.Release != nil {
+		payloadHash = pre.Release.PayloadHash
+	}
+	podName := asString(pre.Root.EphemeralWriter["podName"])
+	podUID := asString(pre.Root.EphemeralWriter["podUid"])
+	prevOrigin := ""
+	if ss.ActiveEndpointOrigin != nil {
+		prevOrigin = *ss.ActiveEndpointOrigin
+	}
+	lastSeen := make(map[string]string, len(ss.LastSeenPosts))
+	maps.Copy(lastSeen, ss.LastSeenPosts)
+
+	target := sleepdriver.GatewaySleepTarget{
+		GatewayID:      gatewayID,
+		Namespace:      o.namespace,
+		PodName:        podName,
+		PodUID:         podUID,
+		Release:        int64(pre.Root.DesiredRelease),
+		PayloadHash:    payloadHash,
+		SleepEpoch:     epoch,
+		WakeMode:       wakeMode,
+		PreviousOrigin: prevOrigin,
+		LastSeenPosts:  lastSeen,
+	}
+	ref := sleepdriver.SnapshotRef{
+		Driver:      ss.SleepDriver,
+		ID:          snapID,
+		PayloadHash: snapHash,
+		Release:     snapRelease,
+	}
+
+	abortWake := func(abortErr error) {
+		abortMode := platformstate.WakeModeColdBoot
+		if wakeMode == platformstate.WakeModeColdUpgrade {
+			abortMode = platformstate.WakeModeColdUpgrade
+		}
+		abortCtx, abortCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer abortCancel()
+		if aErr := o.store.AbortWake(abortCtx, gatewayID, epoch, o.now().UnixMilli(), abortMode, abortErr.Error()); aErr != nil {
+			o.log(fmt.Sprintf("[sleep-wake] AbortWake failed gateway=%s epoch=%d: %s", gatewayID, epoch, aErr.Error()))
+		}
+		flight.err = abortErr
+	}
+
+	wakeRes, err := o.driver.Restore(wakeCtx, target, ref)
+	if err != nil {
+		abortWake(fmt.Errorf("restore failed: %w", err))
+		return
+	}
+	origin := strings.TrimSpace(wakeRes.Origin)
+	if origin == "" {
+		origin = o.fallbackOrigin(gatewayID)
+	}
+
+	restoredPodName := wakeRes.PodName
+	if restoredPodName == "" {
+		restoredPodName = podName
+	}
+	restoredPodUID := wakeRes.PodUID
+
+	if o.supervisor != nil {
+		postReq := sleepdriver.PostWakeRequest{
+			Epoch:                 epoch,
+			GatewayID:             gatewayID,
+			WakeMode:              wakeMode,
+			SleptAtMs:             ss.LastStateChangeAt,
+			WokeAtMs:              o.now().UnixMilli(),
+			LastSeenPostByChannel: lastSeen,
+		}
+		postTarget := target
+		postTarget.PodName = restoredPodName
+		postTarget.PodUID = restoredPodUID
+		postResp, err := o.supervisor.PostWake(wakeCtx, origin, postTarget, postReq)
+		if err != nil {
+			abortWake(fmt.Errorf("post-wake failed: %w", err))
+			return
+		}
+		if !postResp.Ready {
+			abortWake(errors.New("post-wake reported ready=false"))
+			return
+		}
+		if postResp.PodUID != "" {
+			restoredPodUID = postResp.PodUID
+		}
+	}
+
+	if pre.Root.EphemeralWriter != nil && restoredPodUID != "" {
+		if err := o.store.RebindEphemeralWriter(wakeCtx, gatewayID, restoredPodName, restoredPodUID); err != nil {
+			abortWake(fmt.Errorf("rebind ephemeralWriter failed: %w", err))
+			return
+		}
+	}
+
+	completedAtMs := o.now().UnixMilli()
+	if err := o.store.CommitAwake(wakeCtx, gatewayID, epoch, origin, completedAtMs); err != nil {
+		abortWake(fmt.Errorf("commit awake failed: %w", err))
+		return
+	}
+
+	latencyMs := wakeRes.WakeLatencyMs
+	if latencyMs <= 0 {
+		latencyMs = max(int64(0), completedAtMs-startedAtMs)
+	}
+	cacheTier := wakeRes.CacheTier
+	if cacheTier == "" {
+		switch wakeMode {
+		case platformstate.WakeModeColdUpgrade:
+			cacheTier = "cold_upgrade"
+		case platformstate.WakeModeColdBoot:
+			cacheTier = "cold_boot"
+		default:
+			cacheTier = "warm"
+		}
+	}
+
+	flight.result = WakeResponse{
+		GatewayID:     gatewayID,
+		SleepState:    platformstate.SleepStateAwake,
+		SleepEpoch:    epoch,
+		Origin:        origin,
+		WakeMode:      wakeMode,
+		CacheTier:     cacheTier,
+		WakeLatencyMs: latencyMs,
+	}
+}
+
+func (o *SleepWakeOrchestrator) awaitFlight(ctx context.Context, gatewayID string, flight *inFlightWake, timeout time.Duration) (WakeResponse, int, error) {
+	defer func() {
+		o.mu.Lock()
+		if flight.waiters > 0 {
+			flight.waiters--
+		}
+		o.mu.Unlock()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-flight.done:
+		if flight.err != nil {
+			var wErr *WakeHTTPError
+			if errors.As(flight.err, &wErr) {
+				return WakeResponse{}, wErr.Status, wErr
+			}
+			return WakeResponse{}, http.StatusBadGateway, &WakeHTTPError{
+				Status:  http.StatusBadGateway,
+				Code:    "wake_failed",
+				Message: flight.err.Error(),
+			}
+		}
+		return flight.result, http.StatusOK, nil
+	case <-timer.C:
+		return WakeResponse{}, http.StatusGatewayTimeout, &WakeHTTPError{
+			Status:  http.StatusGatewayTimeout,
+			Code:    "wake_timeout",
+			Message: fmt.Sprintf("gateway %s did not wake within %dms", gatewayID, timeout.Milliseconds()),
+		}
+	case <-ctx.Done():
+		return WakeResponse{}, http.StatusGatewayTimeout, &WakeHTTPError{
+			Status:  http.StatusGatewayTimeout,
+			Code:    "wake_timeout",
+			Message: "caller context cancelled while waiting for wake",
+		}
+	}
+}
+
+func (o *SleepWakeOrchestrator) pollUntilAwake(ctx context.Context, gatewayID string, timeout time.Duration) (WakeResponse, int, error) {
+	started := o.now().UnixMilli()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-deadline.C:
+			return WakeResponse{}, http.StatusGatewayTimeout, &WakeHTTPError{
+				Status:  http.StatusGatewayTimeout,
+				Code:    "wake_timeout",
+				Message: fmt.Sprintf("gateway %s remained waking past %dms", gatewayID, timeout.Milliseconds()),
+			}
+		case <-ctx.Done():
+			return WakeResponse{}, http.StatusGatewayTimeout, &WakeHTTPError{
+				Status:  http.StatusGatewayTimeout,
+				Code:    "wake_timeout",
+				Message: "caller context cancelled while waiting for wake",
+			}
+		case <-ticker.C:
+			cur, err := o.store.GetSleepState(ctx, gatewayID)
+			if err != nil {
+				return WakeResponse{}, http.StatusInternalServerError, err
+			}
+			if cur == nil {
+				return WakeResponse{}, http.StatusNotFound, &WakeHTTPError{Status: http.StatusNotFound, Code: "gateway_not_found", Message: "gateway sleep state missing"}
+			}
+			if cur.SleepState == platformstate.SleepStateAwake {
+				origin := ""
+				if cur.ActiveEndpointOrigin != nil {
+					origin = *cur.ActiveEndpointOrigin
+				}
+				if origin == "" {
+					origin = o.fallbackOrigin(gatewayID)
+				}
+				return WakeResponse{
+					GatewayID:     gatewayID,
+					SleepState:    platformstate.SleepStateAwake,
+					SleepEpoch:    cur.SleepEpoch,
+					Origin:        origin,
+					WakeMode:      cur.WakeMode,
+					CacheTier:     "warm",
+					WakeLatencyMs: max(int64(0), o.now().UnixMilli()-started),
+				}, http.StatusOK, nil
+			}
+			if cur.SleepState == platformstate.SleepStateSleeping {
+				return WakeResponse{}, http.StatusBadGateway, &WakeHTTPError{
+					Status:  http.StatusBadGateway,
+					Code:    "wake_failed",
+					Message: "in-progress wake aborted back to sleeping",
+				}
+			}
+		}
+	}
+}
+
+func handleSleepWake(deps *ServerDeps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		gatewayID := strings.TrimSpace(r.PathValue("gatewayId"))
+		if !isValidGatewayID(gatewayID) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "invalid gatewayId",
+				"code":  "invalid_gateway_id",
+			})
+			return
+		}
+		var req WakeRequest
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "malformed JSON request body",
+				"code":  "invalid_request",
+			})
+			return
+		}
+		if !validWakeReasons[req.Reason] {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": fmt.Sprintf("invalid wake reason %q", req.Reason),
+				"code":  "invalid_reason",
+			})
+			return
+		}
+		if req.TimeoutMs != nil && *req.TimeoutMs <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "timeoutMs must be a positive integer",
+				"code":  "invalid_timeout",
+			})
+			return
+		}
+		if deps.SleepOrchestrator == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"error": "sleep wake orchestrator unavailable",
+				"code":  "wake_unavailable",
+			})
+			return
+		}
+
+		resp, status, err := deps.SleepOrchestrator.Wake(r.Context(), gatewayID, req)
+		if err != nil {
+			var wErr *WakeHTTPError
+			if errors.As(err, &wErr) {
+				if wErr.RetryAfter > 0 {
+					w.Header().Set("Retry-After", strconv.Itoa(wErr.RetryAfter))
+				}
+				writeJSON(w, wErr.Status, map[string]any{
+					"error": wErr.Message,
+					"code":  wErr.Code,
+				})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error": err.Error(),
+				"code":  "internal_error",
+			})
+			return
+		}
+		writeJSON(w, status, resp)
+	}
+}
+
+type sleepActivityRequest struct {
+	Gateways map[string]int64 `json:"gateways"`
+}
+
+func handleSleepActivity(deps *ServerDeps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req sleepActivityRequest
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "malformed JSON request body",
+				"code":  "invalid_request",
+			})
+			return
+		}
+		if req.Gateways == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "gateways map is required",
+				"code":  "invalid_request",
+			})
+			return
+		}
+		if len(req.Gateways) > MaxSleepActivityBatchSize {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": fmt.Sprintf("activity batch exceeds maximum of %d entries", MaxSleepActivityBatchSize),
+				"code":  "batch_too_large",
+			})
+			return
+		}
+		for gwID, ts := range req.Gateways {
+			if !isValidGatewayID(gwID) || ts <= 0 {
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"error": fmt.Sprintf("invalid gateway activity entry %q", gwID),
+					"code":  "invalid_request",
+				})
+				return
+			}
+		}
+
+		if len(req.Gateways) > 0 {
+			switch {
+			case deps.SleepOrchestrator != nil:
+				if err := deps.SleepOrchestrator.TouchActivityBatch(r.Context(), req.Gateways); err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "internal_error"})
+					return
+				}
+			case deps.Store != nil && deps.Store.SleepState != nil:
+				if err := deps.Store.SleepState.TouchActivityBatch(r.Context(), req.Gateways); err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "internal_error"})
+					return
+				}
+			default:
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "sleep state store unavailable", "code": "store_unavailable"})
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"accepted": len(req.Gateways)})
+	}
+}
+
+func decodeAdminWakeBody(r *http.Request) (string, error) {
+	body, err := decodeJSONObjectBody(r)
+	if err != nil {
+		return "", err
+	}
+	for k := range body {
+		if k != "reason" {
+			return "", fmt.Errorf("unknown field %q", k)
+		}
+	}
+	var reason string
+	if raw, ok := body["reason"]; ok && raw != nil {
+		s, isStr := raw.(string)
+		if !isStr {
+			return "", errors.New("reason must be a string")
+		}
+		reason = strings.TrimSpace(s)
+		if reason == "" {
+			return "", errors.New("reason must not be empty")
+		}
+	}
+	return reason, nil
+}
+
+func decodeAdminSleepBody(r *http.Request) (string, bool, error) {
+	body, err := decodeJSONObjectBody(r)
+	if err != nil {
+		return "", false, err
+	}
+	for k := range body {
+		if k != "reason" && k != "force" {
+			return "", false, fmt.Errorf("unknown field %q", k)
+		}
+	}
+	var reason string
+	if raw, ok := body["reason"]; ok && raw != nil {
+		s, isStr := raw.(string)
+		if !isStr {
+			return "", false, errors.New("reason must be a string")
+		}
+		reason = strings.TrimSpace(s)
+		if reason == "" {
+			return "", false, errors.New("reason must not be empty")
+		}
+	}
+	var force bool
+	if raw, ok := body["force"]; ok && raw != nil {
+		b, isBool := raw.(bool)
+		if !isBool {
+			return "", false, errors.New("force must be a boolean")
+		}
+		force = b
+	}
+	return reason, force, nil
+}
+
+func writeStandbyLeaderRequired(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	w.Header().Set("X-Octogee-Leader-Required", "true")
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+		"error": "Standby replica cannot serve sleep control",
+		"code":  "leader_required",
+	})
+}
+
+func sleepPreActionStatus(pre *WakePreconditionState, driverName string) map[string]any {
+	curState := platformstate.SleepStateAwake
+	var curEpoch int64
+	wakeMode := platformstate.WakeModeSnapshot
+	if pre.SleepState != nil {
+		curState = pre.SleepState.SleepState
+		curEpoch = pre.SleepState.SleepEpoch
+		if pre.SleepState.WakeMode != "" {
+			wakeMode = pre.SleepState.WakeMode
+		}
+		if pre.SleepState.SleepDriver != "" {
+			driverName = pre.SleepState.SleepDriver
+		}
+	}
+	return map[string]any{
+		"desiredStatus":  pre.Root.DesiredStatus,
+		"desiredRelease": pre.Root.DesiredRelease,
+		"sleepState":     curState,
+		"sleepEpoch":     curEpoch,
+		"wakeMode":       wakeMode,
+		"sleepDriver":    driverName,
+	}
+}
+
+func handleAdminWakeGateway(deps *ServerDeps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		id := strings.TrimSpace(r.PathValue("id"))
+		if !isValidGatewayID(id) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "invalid gatewayId",
+				"code":  "invalid_gateway_id",
+			})
+			return
+		}
+		operatorReason, err := decodeAdminWakeBody(r)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": err.Error(),
+				"code":  "invalid_request",
+			})
+			return
+		}
+		if deps.SleepOrchestrator == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"error": "sleep wake orchestrator unavailable",
+				"code":  "wake_unavailable",
+			})
+			return
+		}
+
+		pre, err := deps.SleepOrchestrator.CheckAdminWake(ctx, id)
+		if err != nil {
+			var wErr *WakeHTTPError
+			if errors.As(err, &wErr) {
+				if wErr.RetryAfter > 0 {
+					w.Header().Set("Retry-After", strconv.Itoa(wErr.RetryAfter))
+				}
+				writeJSON(w, wErr.Status, map[string]any{
+					"error": wErr.Message,
+					"code":  wErr.Code,
+				})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error": err.Error(),
+				"code":  "internal_error",
+			})
+			return
+		}
+
+		why := adminFleetRequestReason
+		if operatorReason != "" {
+			why = operatorReason
+		}
+		mutation := map[string]any{
+			"kind":      "wake-gateway",
+			"gatewayId": id,
+		}
+		if operatorReason != "" {
+			mutation["reason"] = operatorReason
+		}
+		if pre.SleepState == nil || pre.SleepState.SleepState == platformstate.SleepStateAwake {
+			mutation["alreadyAwake"] = true
+		}
+
+		input := MutationInput{
+			Req:             r,
+			What:            "wake gateway",
+			Why:             why,
+			Target:          map[string]any{"gatewayId": id},
+			PreActionStatus: sleepPreActionStatus(pre, deps.SleepOrchestrator.DriverName()),
+			Mutation:        mutation,
+		}
+
+		if IsDryRunRequest(r) {
+			WriteDryRunResponse(w, BuildDryRunPlan(input))
+			return
+		}
+
+		if deps.LeaderStatus != nil && !deps.LeaderStatus().IsLeader {
+			writeStandbyLeaderRequired(w)
+			return
+		}
+
+		type wakeOutcome struct {
+			status int
+			body   map[string]any
+		}
+		var retryAfter int
+		_, out, runErr := RunAuditedMutation(ctx, deps.Auditor, input, nil, func(aCtx context.Context, claim AuditClaim) (wakeOutcome, MutationClassification, error) {
+			resp, status, wErr := deps.SleepOrchestrator.Wake(aCtx, id, WakeRequest{Reason: "admin"})
+			if wErr != nil {
+				var httpErr *WakeHTTPError
+				if errors.As(wErr, &httpErr) {
+					retryAfter = httpErr.RetryAfter
+					return wakeOutcome{}, MutationClassification{Outcome: "failed", Error: httpErr.Message}, &HTTPRefusalError{
+						Status: httpErr.Status,
+						Body: map[string]any{
+							"error": httpErr.Message,
+							"code":  httpErr.Code,
+						},
+					}
+				}
+				return wakeOutcome{}, MutationClassification{Outcome: "failed", Error: wErr.Error()}, wErr
+			}
+			payload := map[string]any{
+				"gatewayId":   resp.GatewayID,
+				"sleepState":  resp.SleepState,
+				"sleepEpoch":  resp.SleepEpoch,
+				"operationId": claim.AuditID,
+			}
+			if resp.Origin != "" {
+				payload["origin"] = resp.Origin
+			}
+			if resp.WakeMode != "" {
+				payload["wakeMode"] = resp.WakeMode
+			}
+			if resp.CacheTier != "" {
+				payload["cacheTier"] = resp.CacheTier
+			}
+			if resp.WakeLatencyMs > 0 {
+				payload["wakeLatencyMs"] = resp.WakeLatencyMs
+			}
+			if status == 0 {
+				status = http.StatusOK
+			}
+			return wakeOutcome{status: status, body: payload}, MutationClassification{Outcome: "completed"}, nil
+		})
+		if runErr != nil {
+			if retryAfter > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+			}
+			if RespondAuditOrRefusalError(w, runErr) {
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error": runErr.Error(),
+				"code":  "internal_error",
+			})
+			return
+		}
+		writeJSON(w, out.status, out.body)
+	}
+}
+
+func handleAdminSleepGateway(deps *ServerDeps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		id := strings.TrimSpace(r.PathValue("id"))
+		if !isValidGatewayID(id) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "invalid gatewayId",
+				"code":  "invalid_gateway_id",
+			})
+			return
+		}
+		operatorReason, force, err := decodeAdminSleepBody(r)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": err.Error(),
+				"code":  "invalid_request",
+			})
+			return
+		}
+		if deps.SleepOrchestrator == nil && deps.SleepTrigger == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"error": "sleep orchestrator unavailable",
+				"code":  "sleep_unavailable",
+			})
+			return
+		}
+
+		var pre *WakePreconditionState
+		driverName := sleepdriver.NoopDriverName
+		if deps.SleepOrchestrator != nil {
+			driverName = deps.SleepOrchestrator.DriverName()
+			pre, err = deps.SleepOrchestrator.CheckAdminSleep(ctx, id)
+			if err != nil {
+				var sErr *SleepHTTPError
+				if errors.As(err, &sErr) {
+					body := map[string]any{
+						"error": sErr.Message,
+						"code":  sErr.Code,
+					}
+					if len(sErr.Active) > 0 {
+						body["active"] = sErr.Active
+					}
+					if sErr.Detail != "" {
+						body["detail"] = sErr.Detail
+					}
+					writeJSON(w, sErr.Status, body)
+					return
+				}
+				writeJSON(w, http.StatusInternalServerError, map[string]any{
+					"error": err.Error(),
+					"code":  "internal_error",
+				})
+				return
+			}
+		}
+
+		why := adminFleetRequestReason
+		if operatorReason != "" {
+			why = operatorReason
+		}
+		mutation := map[string]any{
+			"kind":      "sleep-gateway",
+			"gatewayId": id,
+			"force":     force,
+		}
+		if operatorReason != "" {
+			mutation["reason"] = operatorReason
+		}
+		if pre != nil && pre.SleepState != nil && pre.SleepState.SleepState == platformstate.SleepStateSleeping {
+			mutation["alreadySleeping"] = true
+		}
+
+		preStatus := map[string]any{"sleepDriver": driverName}
+		if pre != nil {
+			preStatus = sleepPreActionStatus(pre, driverName)
+		}
+
+		input := MutationInput{
+			Req:             r,
+			What:            "put gateway to sleep",
+			Why:             why,
+			Target:          map[string]any{"gatewayId": id},
+			PreActionStatus: preStatus,
+			Mutation:        mutation,
+			Forced:          force,
+		}
+
+		if IsDryRunRequest(r) {
+			WriteDryRunResponse(w, BuildDryRunPlan(input))
+			return
+		}
+
+		if deps.LeaderStatus != nil && !deps.LeaderStatus().IsLeader {
+			writeStandbyLeaderRequired(w)
+			return
+		}
+
+		trigger := deps.SleepTrigger
+		if trigger == nil {
+			trigger = deps.SleepOrchestrator.TriggerSleep
+		}
+
+		type sleepOutcome struct {
+			status int
+			body   map[string]any
+		}
+		_, out, runErr := RunAuditedMutation(ctx, deps.Auditor, input, nil, func(aCtx context.Context, claim AuditClaim) (sleepOutcome, MutationClassification, error) {
+			resp, status, sErr := trigger(aCtx, id, operatorReason, force)
+			if sErr != nil {
+				var httpErr *SleepHTTPError
+				if errors.As(sErr, &httpErr) {
+					body := map[string]any{
+						"error": httpErr.Message,
+						"code":  httpErr.Code,
+					}
+					if len(httpErr.Active) > 0 {
+						body["active"] = httpErr.Active
+					}
+					if httpErr.Detail != "" {
+						body["detail"] = httpErr.Detail
+					}
+					return sleepOutcome{}, MutationClassification{Outcome: "failed", Error: httpErr.Message}, &HTTPRefusalError{
+						Status: httpErr.Status,
+						Body:   body,
+					}
+				}
+				return sleepOutcome{}, MutationClassification{Outcome: "failed", Error: sErr.Error()}, sErr
+			}
+			payload := map[string]any{
+				"gatewayId":   resp.GatewayID,
+				"sleepState":  resp.SleepState,
+				"sleepEpoch":  resp.SleepEpoch,
+				"operationId": claim.AuditID,
+			}
+			if resp.WakeMode != "" {
+				payload["wakeMode"] = resp.WakeMode
+			}
+			if resp.SnapshotRef != "" {
+				payload["snapshotRef"] = resp.SnapshotRef
+			}
+			if resp.Forced {
+				payload["forced"] = true
+			}
+			if resp.AlreadySleeping {
+				payload["alreadySleeping"] = true
+			}
+			if status == 0 {
+				status = http.StatusOK
+			}
+			return sleepOutcome{status: status, body: payload}, MutationClassification{Outcome: "completed"}, nil
+		})
+		if runErr != nil {
+			if RespondAuditOrRefusalError(w, runErr) {
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error": runErr.Error(),
+				"code":  "internal_error",
+			})
+			return
+		}
+		writeJSON(w, out.status, out.body)
+	}
+}

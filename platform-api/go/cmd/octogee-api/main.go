@@ -32,6 +32,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/projects"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/publicroutes"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/sleepwake"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/voice"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/whiteboard"
 )
@@ -127,6 +128,7 @@ type wsUpgradeMux struct {
 	whiteboard http.Handler
 	voiceRelay http.Handler
 	openAILive http.Handler
+	mattermost http.Handler
 }
 
 func isWebSocketUpgradeRequest(r *http.Request) bool {
@@ -139,6 +141,10 @@ func (m *wsUpgradeMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := r.URL.Path
+	if p == publicroutes.MattermostWSPath && m.mattermost != nil {
+		m.mattermost.ServeHTTP(w, r)
+		return
+	}
 	if strings.HasPrefix(p, whiteboard.WhiteboardWSPrefix) && m.whiteboard != nil {
 		m.whiteboard.ServeHTTP(w, r)
 		return
@@ -371,15 +377,18 @@ func main() {
 			return "catalog", nil
 		},
 	}
+	sleepWaker := sleepwake.NewClientFromEnv(os.Getenv, logger)
 	mmProxyDeps := publicroutes.MattermostProxyDeps{
-		ActivityScope: runtimeDeps.ActivityScope,
-		Store:         mmProxyAdapter,
-		VerifyToken:   userVerifier,
-		APIPublicURL:  apiPublicURL,
-		MMInternalURL: mmURL,
-		CredsCache:    publicroutes.NewMMCredsCache(nil),
-		MintLimiter:   middleware.NewRateLimiter(120, time.Minute, nil, logger),
-		Logger:        logger,
+		ActivityScope:  runtimeDeps.ActivityScope,
+		Store:          mmProxyAdapter,
+		SleepWakeStore: mmProxyAdapter,
+		SleepWaker:     sleepWaker,
+		VerifyToken:    userVerifier,
+		APIPublicURL:   apiPublicURL,
+		MMInternalURL:  mmURL,
+		CredsCache:     publicroutes.NewMMCredsCache(nil),
+		MintLimiter:    middleware.NewRateLimiter(120, time.Minute, nil, logger),
+		Logger:         logger,
 	}
 	mmProxyDeps.OnPostCreated = events.postObserver(os.Getenv("PRODUCT_EVENTS_INCLUDE_CHAT_POSTS"))
 	profileAppearanceSource := publicroutes.PlatformStateUserProfileAppearance(userGWAdapter, blobs)
@@ -610,8 +619,10 @@ func main() {
 			}
 			return chatHost.CommandTokenMatches(ctx, teamID, trigger, token)
 		},
-		APIPublicURL: apiPublicURL,
-		Logger:       logger,
+		APIPublicURL:         apiPublicURL,
+		SleepWaker:           sleepWaker,
+		GetGatewaySleepState: userGWAdapter.GetGatewaySleepState,
+		Logger:               logger,
 	})
 
 	routesMux := http.NewServeMux()
@@ -716,6 +727,29 @@ func main() {
 	routesMux.Handle("/internal/openclaw-control/", stripMount("/internal/openclaw-control", combinedControlMux))
 	routesMux.Handle("/internal/voice/", stripMount("/internal/voice", combinedVoiceInternalMux))
 
+	sleepTokenReviewer := k8sauth.NewKubernetesTokenReviewer(k8sauth.KubernetesTokenReviewerOptions{
+		ReviewerTokenPath: k8sauth.InClusterIdentityTokenPath,
+		CAPath:            k8sauth.InClusterIdentityCAPath,
+		Audience:          sleepwake.Audience,
+	})
+	sleepRoutesMux := http.NewServeMux()
+	sleepRoutesMux.Handle("/verify-edge-ticket", publicroutes.NewSleepEdgeTicketVerifyHandler(publicroutes.SleepEdgeTicketVerifyDeps{
+		Store: mmProxyAdapter,
+		Review: func(ctx context.Context, token string) (k8sauth.ReviewResult, error) {
+			return sleepTokenReviewer.Review(ctx, token)
+		},
+		Namespace:  namespace,
+		AllowedSAs: []string{"gateway-router"},
+		Logger:     logger,
+	}))
+	sleepRoutesMux.Handle("/mattermost-webhook", publicroutes.NewSleepMattermostWebhookHandler(publicroutes.SleepMattermostWebhookDeps{
+		Store:      mmProxyAdapter,
+		SleepWaker: sleepWaker,
+		Secret:     os.Getenv(publicroutes.SleepWakeWebhookSecretEnv),
+		Logger:     logger,
+	}))
+	routesMux.Handle("/internal/sleep/", stripMount("/internal/sleep", sleepRoutesMux))
+
 	routesMux.Handle("/internal/connectors/", stripMount("/internal/connectors", brokers.NewConnectorTokenBrokerHandler(brokers.ConnectorTokenBrokerDeps{
 		Store: fleetStore, ReadFreshToken: connectorReader.ReadFreshToken,
 	})))
@@ -804,11 +838,19 @@ func main() {
 		Logger:    logger,
 	})
 
+	mmWSProxy := publicroutes.NewMattermostWSProxy(publicroutes.MattermostWSDeps{
+		MMInternalURL: mmURL,
+		ShutdownCtx:   ctx,
+		Logger:        logger,
+	})
+	defer mmWSProxy.Close()
+
 	wsRouter := &wsUpgradeMux{
 		next:       enforced,
 		whiteboard: wbUpgradeHandler,
 		voiceRelay: voiceRelayUpgradeHandler,
 		openAILive: openAILiveUpgradeHandler,
+		mattermost: mmWSProxy,
 	}
 
 	bound := middleware.NewTenantBindingMiddleware(middleware.TenantBindingMiddlewareOptions{
@@ -905,6 +947,26 @@ func (a *mmProxyStoreAdapter) GetWorkspaceChannel(ctx context.Context, scope pla
 
 func (a *mmProxyStoreAdapter) CreateGatewayTicket(ctx context.Context, ticket platformstate.GatewayTicket) error {
 	return a.store.Access.CreateGatewayTicket(ctx, ticket)
+}
+
+func (a *mmProxyStoreAdapter) GetGatewayTicket(ctx context.Context, ticketID string) (*platformstate.GatewayTicket, error) {
+	return a.store.Access.GetGatewayTicket(ctx, ticketID)
+}
+
+func (a *mmProxyStoreAdapter) GetControlTicket(ctx context.Context, ticketHash string) (*platformstate.ControlTicket, error) {
+	return a.store.Access.GetControlTicket(ctx, ticketHash)
+}
+
+func (a *mmProxyStoreAdapter) FindWorkspaceChannelByMattermostID(ctx context.Context, mmChannelID string) (*platformstate.WorkspaceChannel, error) {
+	return a.store.Workspaces.FindChannelByMattermostID(ctx, mmChannelID)
+}
+
+func (a *mmProxyStoreAdapter) FindUserByMattermostUserID(ctx context.Context, mmUserID string) (*platformstate.PlatformUserRecord, error) {
+	return a.store.Users.FindByMattermostUserID(ctx, mmUserID)
+}
+
+func (a *mmProxyStoreAdapter) GetGatewaySleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
+	return a.store.SleepState.Get(ctx, gatewayID)
 }
 
 func whiteboardTargetResolver(store *platformstate.Store, pool *pgxpool.Pool) whiteboard.TargetResolver {

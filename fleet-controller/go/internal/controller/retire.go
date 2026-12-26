@@ -18,12 +18,21 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 func (d *deploymentReconciler) unmountUser(ctx context.Context, gatewayID, operationID, slug string) error {
-	if d.surge == nil || gatewayID == "" || slug == "" || operationID == "" {
+	if gatewayID == "" || slug == "" || operationID == "" {
+		return errors.New("unmount requires gateway, operation and user")
+	}
+	if sleeping, err := d.isGatewaySleeping(ctx, gatewayID); err != nil {
+		return err
+	} else if sleeping {
+		return nil
+	}
+	if d.surge == nil {
 		return errors.New("unmount requires gateway, operation and user")
 	}
 	root, err := d.store.Gateways.GetRoot(ctx, gatewayID)
@@ -395,6 +404,61 @@ func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (
 	return map[string]any{"instanceId": id, "instanceName": name, "zone": zone, "gatewayId": root.GatewayID, "vmSpec": rt.VMSpec, "parkedAt": rt.VM["updatedAt"], "checkpoint": checkpoint}, nil
 }
 
+// cleanupSleepSnapshot removes any external snapshot artifact via
+// SandboxSleepDriver.DeleteSnapshot and confirms clearance in PostgreSQL via
+// SleepState.ClearSnapshotRef before SleepState.DeleteRow / Gateways.DeleteRoot.
+func (d *deploymentReconciler) cleanupSleepSnapshot(ctx context.Context, gatewayID string) error {
+	ss, err := d.readSleepState(ctx, gatewayID)
+	if err != nil || ss == nil {
+		return err
+	}
+	if ss.SnapshotRef == nil || *ss.SnapshotRef == "" {
+		return nil
+	}
+	drv := d.sleepDriver
+	if drv == nil {
+		if ss.SleepDriver == platformstate.SleepDriverNoop || ss.SleepDriver == "" {
+			drv = sleepdriver.NewNoopDriver()
+		} else {
+			return fmt.Errorf("cannot delete snapshot %q for gateway %s: sleep driver %q unavailable", *ss.SnapshotRef, gatewayID, ss.SleepDriver)
+		}
+	}
+	var snapRelease int64
+	if ss.SnapshotRelease != nil {
+		snapRelease = *ss.SnapshotRelease
+	}
+	var snapHash string
+	if ss.SnapshotPayloadHash != nil {
+		snapHash = *ss.SnapshotPayloadHash
+	}
+	target := sleepdriver.GatewaySleepTarget{
+		GatewayID:   gatewayID,
+		Namespace:   d.namespace,
+		Release:     snapRelease,
+		PayloadHash: snapHash,
+		SleepEpoch:  ss.SleepEpoch,
+		WakeMode:    ss.WakeMode,
+	}
+	ref := sleepdriver.SnapshotRef{
+		Driver:      ss.SleepDriver,
+		ID:          *ss.SnapshotRef,
+		PayloadHash: snapHash,
+		Release:     snapRelease,
+	}
+	if err := drv.DeleteSnapshot(ctx, target, ref); err != nil {
+		return fmt.Errorf("delete sleep snapshot for %s: %w", gatewayID, err)
+	}
+	if d.store != nil && d.store.SleepState != nil {
+		if err := d.store.SleepState.ClearSnapshotRef(ctx, gatewayID); err != nil {
+			var missing *platformstate.MissingRecordError
+			if !errors.As(err, &missing) {
+				return fmt.Errorf("clear sleep snapshot ref for %s: %w", gatewayID, err)
+			}
+		}
+	}
+	return nil
+}
+
 func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformstate.OperationRecord) error {
 	now := func() int64 { return d.now().UnixMilli() }
 	stage := "authority"
@@ -524,6 +588,10 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	if err := d.cleanupRetiredResourcesAndSA(ctx, id, source.GatewayClass == "isolated", resources, op.Input["retainServiceAccount"] == true, check, &stage); err != nil {
 		return finish(err)
 	}
+	stage = "sleep-snapshot"
+	if err := d.cleanupSleepSnapshot(ctx, id); err != nil {
+		return finish(err)
+	}
 	var parked map[string]any
 	if !r.rebuildCandidate {
 		var err error
@@ -557,6 +625,11 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		}
 		if err := tx.Gateways.DeleteVMRuntime(ctx, id); err != nil {
 			return err
+		}
+		if tx.SleepState != nil {
+			if err := tx.SleepState.DeleteRow(ctx, id); err != nil {
+				return err
+			}
 		}
 		if r.rt != nil {
 			if err := tx.FleetRegistry.Delete(ctx, id); err != nil {

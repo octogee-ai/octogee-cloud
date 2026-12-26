@@ -109,8 +109,8 @@ type WSTicketStore[S any] struct {
 }
 
 type wsTicketEntry[S any] struct {
-	session   S
-	expiresAt time.Time
+	session     S
+	expiresAtMs int64
 }
 
 func NewWSTicketStore[S any](ttl time.Duration, now func() time.Time) *WSTicketStore[S] {
@@ -137,33 +137,42 @@ func newUUID() string {
 }
 
 func (s *WSTicketStore[S]) Issue(session S) (string, time.Time) {
-	now := s.now()
+	nowMs := s.now().UnixMilli()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for k, e := range s.pending {
-		if !e.expiresAt.After(now) {
+		if e.expiresAtMs <= nowMs {
 			delete(s.pending, k)
 		}
 	}
 	ticket := newUUID()
-	exp := now.Add(s.ttl)
-	s.pending[ticket] = wsTicketEntry[S]{session: session, expiresAt: exp}
-	return ticket, exp
+	expMs := nowMs + s.ttl.Milliseconds()
+	s.pending[ticket] = wsTicketEntry[S]{session: session, expiresAtMs: expMs}
+	return ticket, time.UnixMilli(expMs).UTC()
 }
 
 func (s *WSTicketStore[S]) Redeem(ticket string) (S, bool) {
 	var zero S
-	now := s.now()
+	nowMs := s.now().UnixMilli()
 	s.mu.Lock()
 	e, ok := s.pending[ticket]
 	if ok {
 		delete(s.pending, ticket)
 	}
 	s.mu.Unlock()
-	if !ok || !e.expiresAt.After(now) {
+	if !ok || e.expiresAtMs <= nowMs {
 		return zero, false
 	}
 	return e.session, true
+}
+
+func (s *WSTicketStore[S]) Flush() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	clear(s.pending)
+	s.mu.Unlock()
 }
 
 func WSTicketFromPath(pathname, prefix string) (string, bool) {
@@ -191,8 +200,8 @@ type MMUserIDCache struct {
 }
 
 type mmUserCacheEntry struct {
-	userID   string
-	cachedAt time.Time
+	userID     string
+	cachedAtMs int64
 }
 
 func NewMMUserIDCache(mmInternalURL string, client *http.Client) *MMUserIDCache {
@@ -207,14 +216,24 @@ func NewMMUserIDCache(mmInternalURL string, client *http.Client) *MMUserIDCache 
 	}
 }
 
+func (c *MMUserIDCache) Flush() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
+	c.order = nil
+	c.mu.Unlock()
+}
+
 func (c *MMUserIDCache) ResolveMMUserID(ctx context.Context, mmToken string) (string, error) {
 	if mmToken == "" {
 		return "", nil
 	}
-	now := c.now()
+	nowMs := c.now().UnixMilli()
 	c.mu.Lock()
 	if e, ok := c.entries[mmToken]; ok {
-		if now.Sub(e.cachedAt) < MMUserIDCacheTTL {
+		if nowMs >= e.cachedAtMs && nowMs-e.cachedAtMs < MMUserIDCacheTTL.Milliseconds() {
 			c.mu.Unlock()
 			return e.userID, nil
 		}
@@ -250,7 +269,7 @@ func (c *MMUserIDCache) ResolveMMUserID(ctx context.Context, mmToken string) (st
 		}
 		c.order = append(c.order, mmToken)
 	}
-	c.entries[mmToken] = mmUserCacheEntry{userID: body.ID, cachedAt: now}
+	c.entries[mmToken] = mmUserCacheEntry{userID: body.ID, cachedAtMs: c.now().UnixMilli()}
 	c.mu.Unlock()
 	return body.ID, nil
 }
@@ -1302,6 +1321,7 @@ type ProxyConfig struct {
 	TurnRegistry            *turncap.Registry
 	GatewayWatchInterval    time.Duration
 	ActivityRecheckInterval time.Duration
+	OnWSOpen                func(pathname string, conn *ws.Conn)
 	Getenv                  func(string) string
 }
 
@@ -1309,8 +1329,11 @@ type ChatProxy struct {
 	activityRuns  activityCache
 	cfg           ProxyConfig
 	bridgeLog     logging.BridgeLog
+	mmCache       *MMUserIDCache
 	uidCacheMu    sync.Mutex
 	uidByMMUserID map[string]string
+	wsOpenMu      sync.RWMutex
+	onWSOpen      func(pathname string, conn *ws.Conn)
 }
 
 func NewChatProxy(cfg ProxyConfig) *ChatProxy {
@@ -1331,9 +1354,10 @@ func NewChatProxy(cfg ProxyConfig) *ChatProxy {
 	if cfg.ActivityRecheckInterval <= 0 {
 		cfg.ActivityRecheckInterval = 30 * time.Second
 	}
+	var mmCache *MMUserIDCache
 	if cfg.MMResolver == nil && cfg.MMInternalURL != "" {
-		cache := NewMMUserIDCache(cfg.MMInternalURL, nil)
-		cfg.MMResolver = cache.ResolveMMUserID
+		mmCache = NewMMUserIDCache(cfg.MMInternalURL, nil)
+		cfg.MMResolver = mmCache.ResolveMMUserID
 	}
 	if cfg.OpenMMUpstream == nil {
 		cfg.OpenMMUpstream = func(ctx context.Context, wsURL string) (*ws.Conn, error) {
@@ -1344,8 +1368,37 @@ func NewChatProxy(cfg ProxyConfig) *ChatProxy {
 	return &ChatProxy{
 		cfg:           cfg,
 		bridgeLog:     logging.NewBridgeLog(cfg.Logger),
+		mmCache:       mmCache,
 		uidByMMUserID: make(map[string]string),
+		onWSOpen:      cfg.OnWSOpen,
 	}
+}
+
+func (p *ChatProxy) SetOnWSOpen(fn func(pathname string, conn *ws.Conn)) {
+	p.wsOpenMu.Lock()
+	p.onWSOpen = fn
+	p.wsOpenMu.Unlock()
+}
+
+func (p *ChatProxy) notifyWSOpen(pathname string, conn *ws.Conn) {
+	p.wsOpenMu.RLock()
+	fn := p.onWSOpen
+	p.wsOpenMu.RUnlock()
+	if fn != nil {
+		fn(pathname, conn)
+	}
+}
+
+func (p *ChatProxy) FlushCaches() {
+	if p == nil {
+		return
+	}
+	if p.mmCache != nil {
+		p.mmCache.Flush()
+	}
+	p.uidCacheMu.Lock()
+	clear(p.uidByMMUserID)
+	p.uidCacheMu.Unlock()
 }
 
 func (p *ChatProxy) RuntimeBroker() RuntimeBroker {
@@ -1442,6 +1495,7 @@ func (p *ChatProxy) HandleWSUpgrade(w http.ResponseWriter, r *http.Request) bool
 		if p.cfg.WSTracker != nil {
 			p.cfg.WSTracker.Track(browser)
 		}
+		p.notifyWSOpen(urlPath, browser)
 		p.cfg.Logger.Info("[mm-proxy/ws] upgrade accepted origin=" + logOrigin)
 		mmWSURL := strings.Replace(strings.TrimRight(p.cfg.MMInternalURL, "/"), "http", "ws", 1) + "/api/v4/websocket"
 		var rosterVerdictFn func(context.Context, string) (rollroster.Verdict, error)
@@ -1576,6 +1630,7 @@ func (p *ChatProxy) handleOpenClawWSUpgrade(w http.ResponseWriter, r *http.Reque
 	if p.cfg.WSTracker != nil {
 		p.cfg.WSTracker.Track(browser)
 	}
+	p.notifyWSOpen(urlPath, browser)
 
 	if p.cfg.Metrics != nil {
 		p.cfg.Metrics.OCWsConnectionsActive.Inc(nil)

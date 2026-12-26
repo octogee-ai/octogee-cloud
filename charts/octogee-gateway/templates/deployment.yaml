@@ -102,9 +102,19 @@ spec:
         # a SHA). Pod-template label ONLY, never the selector — selectors must
         # stay stable across rolls.
         gateway-image: {{ $gatewayImageLabel | quote }}
-      {{- if $sharedOpenShellEnabled }}
+        {{- if and (not $vmRuntime) .Values.sleepEnabled }}
+        octogee.ai/gateway-class: {{ $gatewayClass | quote }}
+        octogee.ai/sleep-enabled: "true"
+        {{- end }}
+      {{- $podSnapshotName := ternary "" (.Values.podSnapshotName | default "") $vmRuntime }}
+      {{- if or $sharedOpenShellEnabled $podSnapshotName }}
       annotations:
+        {{- if $sharedOpenShellEnabled }}
         checksum/openshell-policy: {{ include (print $.Template.BasePath "/openshell-policy-configmap.yaml") . | sha256sum | quote }}
+        {{- end }}
+        {{- if $podSnapshotName }}
+        podsnapshot.gke.io/ps-name: {{ $podSnapshotName | quote }}
+        {{- end }}
       {{- end }}
     spec:
       terminationGracePeriodSeconds: {{ .Values.preStopFlush.terminationGracePeriodSeconds | default 30 }}
@@ -323,6 +333,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            {{- if not $vmRuntime }}
+            - name: OCTOGEE_POD_UID_FILE
+              value: "/var/run/octogee/pod-info/uid"
+            {{- end }}
             - name: GCLOUD_PROJECT
               value: {{ .Values.env.gcloudProject | quote }}
             - name: CLOUDSDK_CORE_PROJECT
@@ -572,6 +586,11 @@ spec:
             - name: gateway-credential-sa-token
               mountPath: /var/run/secrets/octogee-gateway-credentials
               readOnly: true
+            {{- if not $vmRuntime }}
+            - name: pod-info
+              mountPath: /var/run/octogee/pod-info
+              readOnly: true
+            {{- end }}
             {{- if $sharedOpenShellEnabled }}
             {{- if .Values.openshell.shared.mountClientTLS }}
             # The CLI records sandbox SSH host keys separately from read-only mTLS.
@@ -987,6 +1006,14 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 16Mi
+        {{- if not $vmRuntime }}
+        - name: pod-info
+          downwardAPI:
+            items:
+              - path: uid
+                fieldRef:
+                  fieldPath: metadata.uid
+        {{- end }}
         - name: k8s-api-token
           projected:
             sources:

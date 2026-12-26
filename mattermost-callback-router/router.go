@@ -233,6 +233,7 @@ type routerConfig struct {
 	resolveVmOrigin  func(string) string
 	targetOrigin     func(string) string
 	apiOrigin        string
+	sleepWake        *sleepWakeClient
 	bodyTimeout      time.Duration
 	upstreamTimeout  time.Duration
 	maxBodyBytes     int64
@@ -256,6 +257,7 @@ type callbackRouter struct {
 	targetOrigin         func(string) string
 	fallbackTargetOrigin func(string) string
 	apiOrigin            string
+	sleepWake            *sleepWakeClient
 	bodyTimeout          time.Duration
 	upstreamTimeout      time.Duration
 	maxBodyBytes         int64
@@ -335,6 +337,7 @@ func newAgentControlCallbackRouter(cfg routerConfig) (*callbackRouter, error) {
 		targetOrigin:         targetOrigin,
 		fallbackTargetOrigin: fallbackTargetOrigin,
 		apiOrigin:            apiOrigin,
+		sleepWake:            cfg.sleepWake,
 		bodyTimeout:          bodyTimeout,
 		upstreamTimeout:      upstreamTimeout,
 		maxBodyBytes:         maxBodyBytes,
@@ -349,7 +352,13 @@ func newAgentControlCallbackRouter(cfg routerConfig) (*callbackRouter, error) {
 	}, nil
 }
 
-func (rt *callbackRouter) planDelivery(route callbackRoute, body []byte, timestamp string) (deliveryPlan, error) {
+func (rt *callbackRouter) Close() {
+	if rt.sleepWake != nil {
+		rt.sleepWake.Close()
+	}
+}
+
+func (rt *callbackRouter) planDelivery(route callbackRoute, body []byte, timestamp, originOverride string) (deliveryPlan, error) {
 	if route.kind == routeCommand {
 		origin, err := url.Parse(rt.apiOrigin)
 		if err != nil || origin.Scheme == "" || origin.Host == "" {
@@ -367,8 +376,8 @@ func (rt *callbackRouter) planDelivery(route callbackRoute, body []byte, timesta
 		}, nil
 	}
 
-	rawOrigin := ""
-	if rt.resolveVmOrigin != nil {
+	rawOrigin := originOverride
+	if rawOrigin == "" && rt.resolveVmOrigin != nil {
 		rawOrigin = rt.resolveVmOrigin(route.gatewayID)
 	}
 	var fallbackOrigin *url.URL
@@ -432,8 +441,43 @@ func (rt *callbackRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var originOverride string
+	if route.kind == routeInteraction && rt.sleepWake != nil {
+		if summary, known := rt.sleepWake.lookup(route.gatewayID); known {
+			if summary.needsWake() {
+				origin, wakeErr := rt.sleepWake.WaitAwake(r.Context(), route.gatewayID, wakeReasonMattermostCallback)
+				if wakeErr != nil {
+					if errors.Is(wakeErr, errWakeTimeout) || errors.Is(wakeErr, errWakeQueueFull) || errors.Is(wakeErr, errWakeRateLimited) {
+						writeJSON(w, http.StatusOK, map[string]string{
+							"ephemeral_text": wakePendingEphemeralText,
+						})
+						return
+					}
+					rt.log("[agent-control-router] wake failed", map[string]any{
+						"gatewayId": route.gatewayID,
+						"error":     wakeErr.Error(),
+					})
+					writeJSON(w, http.StatusBadGateway, map[string]string{"error": "gateway_unavailable"})
+					return
+				}
+				originOverride = origin
+			} else if summary.SleepState == sleepStateAwake && summary.Origin != "" {
+				validated, validErr := rt.sleepWake.validateOrigin(summary.Origin)
+				if validErr != nil {
+					rt.log("[agent-control-router] invalid awake gateway origin", map[string]any{
+						"gatewayId": route.gatewayID,
+						"error":     validErr.Error(),
+					})
+					writeJSON(w, http.StatusBadGateway, map[string]string{"error": "gateway_unavailable"})
+					return
+				}
+				originOverride = validated
+			}
+		}
+	}
+
 	timestamp := strconv.FormatInt(rt.now().UnixMilli(), 10)
-	delivery, err := rt.planDelivery(route, body, timestamp)
+	delivery, err := rt.planDelivery(route, body, timestamp, originOverride)
 	if err != nil {
 		meta := map[string]any{"error": err.Error()}
 		rt.log("[agent-control-router] upstream request failed", meta)

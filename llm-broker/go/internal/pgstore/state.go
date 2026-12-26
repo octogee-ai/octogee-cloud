@@ -40,7 +40,12 @@ type TokenStore interface {
 	ClearCache()
 }
 
+type GatewaySleepStateReader interface {
+	GetGatewaySleepState(ctx context.Context, gatewayID string) (string, error)
+}
+
 type StateReader interface {
+	GatewaySleepStateReader
 	ReadGatewayAuthorization(ctx context.Context, gatewayID string) (*model.GatewayAuthorization, error)
 	GetUserRecord(ctx context.Context, uid string) (*model.PlatformUserRecord, error)
 	GetModelCredential(ctx context.Context, uid string) (*model.ModelCredentialRecord, error)
@@ -475,6 +480,25 @@ func (s *PostgresStateStore) GetPlatformModelConfig(ctx context.Context) (*model
 	return &cfg, nil
 }
 
+func (s *PostgresStateStore) GetGatewaySleepState(ctx context.Context, gatewayID string) (string, error) {
+	if gatewayID == "" {
+		return "", nil
+	}
+	sql := fmt.Sprintf(
+		`SELECT sleep_state FROM %s.gateway_sleep_state WHERE gateway_id = $1`,
+		s.ident(),
+	)
+	var state string
+	err := s.pool.QueryRow(ctx, sql, gatewayID).Scan(&state)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return state, nil
+}
+
 func (s *PostgresStateStore) GetUserAccount(ctx context.Context, uid string) (*model.UserAccount, error) {
 	sql := fmt.Sprintf(
 		`SELECT uid, name, email, created_at FROM %s.user_accounts WHERE uid = $1`,
@@ -550,6 +574,8 @@ func (m *InMemoryTokenStore) RevokeHash(tokenHash string, revokedAt int64) {
 type InMemoryStateStore struct {
 	mu               sync.RWMutex
 	Gateways         map[string]*model.GatewayAuthorization
+	SleepStates      map[string]string
+	SleepStateErr    error
 	Users            map[string]*model.PlatformUserRecord
 	ModelCredentials map[string]*model.ModelCredentialRecord
 	PlatformModels   *model.PlatformModelConfig
@@ -560,10 +586,20 @@ type InMemoryStateStore struct {
 func NewInMemoryStateStore() *InMemoryStateStore {
 	return &InMemoryStateStore{
 		Gateways:         make(map[string]*model.GatewayAuthorization),
+		SleepStates:      make(map[string]string),
 		Users:            make(map[string]*model.PlatformUserRecord),
 		ModelCredentials: make(map[string]*model.ModelCredentialRecord),
 		Accounts:         make(map[string]*model.UserAccount),
 	}
+}
+
+func (s *InMemoryStateStore) GetGatewaySleepState(_ context.Context, gatewayID string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.SleepStateErr != nil {
+		return "", s.SleepStateErr
+	}
+	return s.SleepStates[gatewayID], nil
 }
 
 func (s *InMemoryStateStore) ReadGatewayAuthorization(_ context.Context, gatewayID string) (*model.GatewayAuthorization, error) {
