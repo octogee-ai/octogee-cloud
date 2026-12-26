@@ -30,3 +30,13 @@ Offline checks use no cluster or credentials.
 helm lint --strict charts/openshell-collection
 ruby charts/openshell-collection/checks/render_test.rb
 ```
+
+## Readiness and withdrawal
+
+A single meter exec probe gates the pod. The owner publishes the socket after validating the journal against the boot log. The meter holds a lock on its dedicated read-only tmpfs directory only after authenticating the owner and acknowledging a valid frame or empty keepalive. The kernel releases the lock at process exit. Disconnection releases it on detection. This measures local intake only. Check the pool receipts and journal depth separately. Require ten seconds of readiness before accepting replacement availability. Keep the previous reviewed chart, values, claims and credentials available for a coordinated Helm rollback. The prior ReplicaSet alone cannot restore a pruned immutable ConfigMap.
+
+NetworkPolicy applies to both containers. The policy name and selector include a release hash so a new release for the same worker does not match a retained grant. Treat the label as a selector only, never as authentication. Kubernetes grants are additive.
+
+1. Under exclusive operator control, suspend GitOps and other writers, stop admissions and reconcile all evidence. Record the exact policy name, UID, resource version, selector and worker before disabling or uninstalling. Revoke the meter credential at the controller after drain. Keep namespace default-deny active.
+2. Wait for every matching pod to disappear, including terminating pods and orphaned ReplicaSets. Verify both the worker label and release-specific network selector. Check Helm and the actual Deployments to prove the worker has not been enabled again under any release. If any matching pods, active controllers or competing writers remain, stop and investigate.
+3. Re-read the retained policy, compare its identity, owner and entire selector, then remove only that orphan using Kubernetes DELETE preconditions for its UID and resource version. Recheck absence and default denial before releasing exclusive control. Preserve the evidence volumes. Do not reuse the release name or enable a replacement until this cleanup and independent qualification are complete.

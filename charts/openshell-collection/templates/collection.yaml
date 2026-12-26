@@ -6,10 +6,11 @@
 {{- if gt (atoi .) 255 }}{{ fail "invalid pool address" }}{{ end }}
 {{- end }}
 {{- $name := printf "openshell-collection-%s" .Values.workerId }}
+{{- $policy := printf "%s-%s" $name (sha256sum .Release.Name | trunc 16) }}
 {{- $images := printf "us-central1-docker.pkg.dev/%s/octogee" .Values.projectId }}
 {{- $socket := "/run/observer/events.sock" }}
 {{- $owner := dict "Enabled" true "WorkerID" .Values.workerId "BootID" .Values.bootId "MeterUID" 65532 "Socket" $socket "JournalDir" "/state/journal" | toJson }}
-{{- $meter := dict "workerId" .Values.workerId "bootId" .Values.bootId "journalDir" "/state/journal" "caFile" "/etc/identity/ca.crt" "certFile" "/etc/identity/tls.crt" "keyFile" "/etc/identity/tls.key" "serverSHA256" .Values.serverSHA256 "observer" (dict "uid" 59244 "socket" $socket) | toJson }}
+{{- $meter := dict "workerId" .Values.workerId "bootId" .Values.bootId "journalDir" "/state/journal" "caFile" "/etc/identity/ca.crt" "certFile" "/etc/identity/tls.crt" "keyFile" "/etc/identity/tls.key" "serverSHA256" .Values.serverSHA256 "observer" (dict "uid" 59244 "socket" $socket "readiness" true) | toJson }}
 {{- $config := printf "%s-%s" $name (sha256sum (toJson (list $meter $owner)) | trunc 16) }}
 apiVersion: v1
 kind: ServiceAccount
@@ -31,7 +32,7 @@ data:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ $name }}
+  name: {{ $policy }}
   namespace: {{ .Release.Namespace }}
   annotations:
     helm.sh/resource-policy: keep
@@ -39,6 +40,7 @@ spec:
   podSelector:
     matchLabels:
       app.kubernetes.io/name: {{ $name }}
+      openshell.octogee.ai/network: {{ $policy }}
   policyTypes: [Ingress, Egress]
   ingress: []
   egress:
@@ -57,7 +59,8 @@ metadata:
 spec:
   replicas: 1
   strategy: { type: Recreate }
-  revisionHistoryLimit: 0
+  revisionHistoryLimit: 1
+  minReadySeconds: 10
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ $name }}
@@ -65,6 +68,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: {{ $name }}
+        openshell.octogee.ai/network: {{ $policy }}
         openshell.octogee.ai/client: "true"
     spec:
       nodeSelector:
@@ -104,6 +108,12 @@ spec:
         - name: meter
           image: {{ printf "%s/openshell-meter@sha256:%s" $images .Values.meterDigest | quote }}
           args: [/etc/config/meter.json]
+          readinessProbe:
+            exec:
+              command: [/usr/local/bin/openshell-meter, ready]
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 1
           securityContext:
             runAsUser: 65532
             readOnlyRootFilesystem: true
@@ -113,12 +123,15 @@ spec:
           env: *runtime
           volumeMounts:
             - { name: config, mountPath: /etc/config, readOnly: true }
+            - { name: readiness, mountPath: /run/meter-ready, readOnly: true }
             - { name: identity, mountPath: /etc/identity, readOnly: true }
             - { name: meter, mountPath: /state/journal, subPath: journal }
             - { name: owner, mountPath: /run/observer, subPath: socket, readOnly: true }
       volumes:
         - name: config
           configMap: { name: {{ $config }} }
+        - name: readiness
+          emptyDir: { medium: Memory, sizeLimit: 1Mi }
         - name: identity
           secret:
             secretName: {{ .Values.credentialSecret | quote }}

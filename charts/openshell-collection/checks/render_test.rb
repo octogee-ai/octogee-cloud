@@ -8,8 +8,8 @@ class Collection < Minitest::Test
   CHART = File.expand_path('..', __dir__)
   NS = 'octogee-openshell-test'
 
-  def render(values, namespace: NS, reject: false)
-    out, err, status = Open3.capture3('helm', 'template', 'fixture', CHART, '-n', namespace, '-f', '-', stdin_data: JSON.generate(values))
+  def render(values, namespace: NS, release: 'fixture', reject: false)
+    out, err, status = Open3.capture3('helm', 'template', release, CHART, '-n', namespace, '-f', '-', stdin_data: JSON.generate(values))
     return refute(status.success?, 'accepted invalid settings') if reject
     assert status.success?, err
     out.split(/^---$/).map { |doc| YAML.safe_load(doc, aliases: true) }.compact.to_h { |doc| [doc.fetch('kind'), doc] }
@@ -35,6 +35,25 @@ class Collection < Minitest::Test
      'ownerClaim'=>values['meterClaim'], 'bootId'=>'auto', 'extraArgs'=>['--execute'], 'poolPort'=>443}.each do |key,value|
       render(values.merge(key=>value), reject: true)
     end
+  end
+
+  def test_disable_and_reinstall
+    old = render(values)
+    assert_empty render(values.merge('enabled'=>false))
+    replacement = render(values, release: 'replacement')
+    policy = old.fetch('NetworkPolicy')
+    labels = replacement.dig('Deployment','spec','template','metadata','labels')
+    refute policy.dig('spec','podSelector','matchLabels').all? { |k,v| labels[k]==v }
+    refute_equal policy.dig('metadata','name'), replacement.dig('NetworkPolicy','metadata','name')
+  end
+
+  def test_replacement_waits_for_authenticated_intake
+    pod = render(values).fetch('Deployment').fetch('spec')
+    meter = pod.dig('template','spec','containers').find { |c| c['name']=='meter' }
+    assert_equal ['/usr/local/bin/openshell-meter','ready'], meter.dig('readinessProbe','exec','command')
+    refute_equal 0, pod.fetch('revisionHistoryLimit')
+    assert_operator pod.fetch('minReadySeconds'), :>, 0
+    assert_equal true, JSON.parse(render(values).dig('ConfigMap','data','meter.json')).dig('observer','readiness')
   end
 
   def test_private_worker_route

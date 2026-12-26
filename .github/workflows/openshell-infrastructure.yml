@@ -86,6 +86,8 @@ jobs:
       - name: Verify isolated meter without credentials
         run: |
           docker build --network=none -f core/go/cmd/openshell-meter/Dockerfile -t meter:fixture .
+          shellcheck charts/openshell-collection/checks/dual.sh
+          bash charts/openshell-collection/checks/dual.sh
           user=$(timeout --kill-after=1 10 docker image inspect --format '{{.Config.User}}' meter:fixture)
           test "$user" = "65532:65532"
           exec python3 -I charts/openshell-pool/checks/fixtures.py --meter-smoke

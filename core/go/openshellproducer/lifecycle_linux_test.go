@@ -23,11 +23,11 @@ type lifecycleFixture struct {
 	read      func(int64)
 }
 
-func (f *lifecycleFixture) Confirmation(ctx context.Context, boot string, seq int64) (Confirmation, error) {
+func (f *lifecycleFixture) Confirmation(ctx context.Context, _ string, seq int64) (Confirmation, error) {
 	if f.read != nil {
 		f.read(seq)
 	}
-	if boot != f.log[0].BootID || seq < 1 {
+	if seq < 1 {
 		return Confirmation{}, errInvalid
 	}
 	if seq <= int64(len(f.log)) {
@@ -252,5 +252,191 @@ func TestLiveLifecycleRejectsInvalidAuthority(t *testing.T) {
 	}
 	if content, _ := os.ReadFile(cfg.Socket); string(content) != "preserve" {
 		t.Fatal("destroyed unrelated file")
+	}
+}
+
+// A replacement must stay unready while its owner is reconciling, even
+// when the previous meter left an empty directory on disk.
+func TestLiveDelayedReconciliation(t *testing.T) {
+	uid := uint32(os.Geteuid())
+	if !ValidPeerUID(uid) {
+		t.Skip("requires an eligible non-root UID")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	f := ownerLog(t)
+	cfg := LifecycleConfig{Enabled: true, WorkerID: "node", BootID: f.log[0].BootID, JournalDir: privateDir(t), Socket: filepath.Join(privateDir(t), "events.sock"), MeterUID: uid}
+	status := privateDir(t)
+	src, err := OpenSource(cfg.JournalDir, cfg.WorkerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	first, err := cfg.observation(ctx, f, 1)
+	if err != nil || src.Retry(first) != nil {
+		t.Fatal("seed pending evidence", err)
+	}
+	meter, err := Open(privateDir(t), "node", cfg.BootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer meter.Close()
+	delivered := make(chan struct{}, 1)
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case delivered <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(204)
+	})
+	meterDone := make(chan error, 1)
+	go func() { meterDone <- meter.ObserveWithReadiness(ctx, sender, cfg.Socket, uid, status) }()
+	waiting, release := make(chan struct{}), make(chan struct{})
+	f.read = func(seq int64) {
+		if seq == 1 {
+			close(waiting)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+	}
+	f.log[0].AttemptID = "replacement"
+	ownerDone := make(chan error, 1)
+	go func() { ownerDone <- src.runLifecycle(ctx, cfg, f) }()
+	select {
+	case <-waiting:
+	case err := <-ownerDone:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if IntakeReady(status) {
+		t.Fatal("pod became ready during reconciliation")
+	}
+	close(release)
+	if err := <-ownerDone; !errors.Is(err, errInvalid) || IntakeReady(status) {
+		t.Fatal("ready after failure", err)
+	}
+	f.log[0].AttemptID = "running"
+	f.read = nil
+	f.log = f.log[:1]
+	f.end = nil
+	ownerCtx, stopOwner := context.WithCancel(ctx)
+	defer stopOwner()
+	go func() { ownerDone <- src.runLifecycle(ownerCtx, cfg, f) }()
+	select {
+	case <-delivered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	for !IntakeReady(status) {
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	stopOwner()
+	<-ownerDone
+	for IntakeReady(status) {
+		select {
+		case <-ctx.Done():
+			t.Fatal("ready after disconnection")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	<-meterDone
+}
+
+// Run twice in the same isolated Linux fixture with the two chart identities.
+// The owner has no sender credentials. The meter cannot edit the socket directory.
+func TestCollectionPair(t *testing.T) {
+	if os.Getenv("OPENSHELL_UID_FIXTURE") != "1" {
+		t.Skip("requires the private dual-UID fixture")
+	}
+	if os.Getegid() != 65532 {
+		t.Fatal("unexpected observer group")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	const socket = "/tmp/observe/events.sock"
+	const complete = "/tmp/delivered"
+	const ready = "/run/meter-ready"
+	switch os.Geteuid() {
+	case 59244:
+		if err := os.Mkdir(filepath.Dir(socket), 0750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Dir(socket), 0750); err != nil {
+			t.Fatal(err)
+		}
+		f := ownerLog(t)
+		f.end = nil
+		cfg := LifecycleConfig{Enabled: true, WorkerID: "node", BootID: f.log[0].BootID, JournalDir: privateDir(t), Socket: socket, MeterUID: 65532}
+		go func() {
+			for ctx.Err() == nil {
+				if _, err := os.Stat(complete); err == nil {
+					cancel()
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}()
+		if err := RunLifecycle(ctx, cfg, f); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case 65532:
+		boot, err := bootID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		meter, err := Open(privateDir(t), "node", boot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer meter.Close()
+		delivered := make(chan int64, 8)
+		sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
+			var rows []usage.Event
+			if json.NewDecoder(r.Body).Decode(&rows) != nil || len(rows) != 1 || rows[0].BuilderID != "builder" {
+				t.Error("unexpected confirmation")
+				w.WriteHeader(400)
+				return
+			}
+			delivered <- rows[0].Sequence
+			w.WriteHeader(204)
+		})
+		done := make(chan error, 1)
+		go func() { done <- meter.ObserveWithReadiness(ctx, sender, socket, 59244, ready) }()
+		for seq := 1; seq <= 6; seq++ {
+			select {
+			case got := <-delivered:
+				if got != int64(seq) {
+					t.Fatal(got)
+				}
+			case err := <-done:
+				t.Fatal(err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
+		st, err := os.Stat(socket)
+		if err != nil || st.Mode().Perm() != 0660 || !IntakeReady(ready) {
+			t.Fatal("private intake not ready", err)
+		}
+		if err = os.WriteFile("/tmp/observe/bypass", nil, 0600); !errors.Is(err, os.ErrPermission) {
+			t.Fatal("meter can write owner directory", err)
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) || IntakeReady(ready) {
+			t.Fatal("failed to withdraw readiness", err)
+		}
+		if err = os.WriteFile(complete, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("unexpected UID")
 	}
 }
