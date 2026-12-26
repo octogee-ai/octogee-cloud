@@ -246,6 +246,20 @@ func TestPostgresFleetWorkspaceLifecycle(t *testing.T) {
 	if err := d.fleetErasure(ctx, c, marker); err == nil {
 		t.Fatal("erasure bypassed by disabled client")
 	}
+	t.Run("withdrawal", func(t *testing.T) {
+		d.fleet, scope = f, "stable"
+		check(db.Gateways.PatchRoot(ctx, "shared-new", map[string]any{"desiredStatus": "running"}, nil))
+		tick()
+		tick()
+		q := p()
+		apply(pool.Command{Op: "confirm", WorkerID: q.WorkerID, Realm: q.Realm, PlacementID: q.PlacementID, Epoch: q.Epoch, WorkspaceID: "active"})
+		_, err := db.Pool().Exec(ctx, "UPDATE "+db.Schema()+".users SET admitted=false WHERE uid=$1", uid)
+		check(err)
+		tick()
+		if p().Phase != "fenced" {
+			t.Fatal("withdrawn admission retained lease")
+		}
+	})
 }
 
 func TestPostgresFleetErasureRequiresVerifiedScope(t *testing.T) {
@@ -345,6 +359,36 @@ func TestFleetClientScope(t *testing.T) {
 		response = bad
 		if _, _, err := f.claim(t.Context(), parsed.Owners[0]); err == nil {
 			t.Fatal("malformed absence accepted")
+		}
+	}
+}
+
+func TestFleetProofTimes(t *testing.T) {
+	now := time.Now()
+	r := pool.Receipt{ID: "receipt", VerifiedAt: now, Absent: true, Complete: true, Quiesced: true, AdminScope: true, PlacementID: "p", Epoch: 1, Realm: "r", WorkerID: "w", WorkspaceName: "name"}
+	p := pool.Placement{Phase: "verified", FencedAt: now, Receipt: &r, PlacementID: "p", Epoch: 1, Realm: "r", WorkerID: "w", WorkspaceName: "name"}
+	if !verifiedFleetPlacement(&p) {
+		t.Fatal("valid receipt refused")
+	}
+	for _, times := range [][2]time.Time{{{}, {}}, {{}, now}, {now, {}}} {
+		p.FencedAt, r.VerifiedAt = times[0], times[1]
+		if verifiedFleetPlacement(&p) {
+			t.Fatalf("missing cleanup timestamp accepted: %v", times)
+		}
+	}
+}
+
+func TestFleetDrainConfig(t *testing.T) {
+	const cfg = `{"region":"test","owners":[{"uid":"u1","slug":"owner","tenantId":"tenant"}],"resources":{"milliCPU":100,"memoryMiB":100,"slots":1,"inodes":10,"diskMiB":100,"tasks":5}`
+	for _, field := range []string{"", `,"drain":true`, `,"drain":false`} {
+		out, err := parseFleetConfig(cfg + field + "}")
+		if err != nil || out.Drain != (field == `,"drain":true`) {
+			t.Fatalf("drain %q: %v", field, err)
+		}
+	}
+	for _, field := range []string{`,"drain":null`, `,"drain":true,"drain":false`, `,"Drain":null`} {
+		if _, err := parseFleetConfig(cfg + field + "}"); err == nil {
+			t.Fatalf("unsafe drain %q accepted", field)
 		}
 	}
 }

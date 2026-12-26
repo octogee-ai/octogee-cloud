@@ -149,3 +149,20 @@ func TestFleetVacancyOwnership(t *testing.T) {
 	c.FleetClaim, c.FleetBinding = first.FleetClaim, "binding"
 	s.mustCommand(t, ctx, c)
 }
+
+func TestFleetIndexUpgrade(t *testing.T) {
+	s := fixture(t)
+	ctx := t.Context()
+	s.mustExec(t, ctx, `DROP INDEX IF EXISTS openshell_test.os_leased_with_holds;
+    DROP INDEX IF EXISTS openshell_test.os_leased;
+    CREATE INDEX os_leased ON openshell_test.placements ((body->>'phase'))
+    WHERE body->>'phase' IN ('reserved','active')`)
+	_, err := New(ctx, s.db, testRoutes())
+	requireOK(t, err)
+	var covers bool
+	requireOK(t, s.db.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_indexes WHERE schemaname='openshell_test' AND tablename='placements'
+        AND indexdef LIKE '%held%' AND indexdef LIKE '%reserved%' AND indexdef LIKE '%active%')`).Scan(&covers))
+	if !covers {
+		t.Fatal("sweep index omits holds after upgrade")
+	}
+}

@@ -116,7 +116,7 @@ func (d *deploymentReconciler) reconcileFleetOwner(ctx context.Context, o fleetO
 	// A claim permanently binds even a vacant workspace. Reject mistaken
 	// owners before touching the pool, then reread eligibility after claiming.
 	owner, err := d.store.Users.Get(ctx, o.UID)
-	if err != nil || owner == nil || value(owner.Slug) != o.Slug || !owner.Admitted {
+	if err != nil || owner == nil || value(owner.Slug) != o.Slug || (!owner.Admitted && owner.OpenShellFleetScope == "") {
 		return err
 	}
 	intents, scope, err := d.fleet.claim(ctx, o)
@@ -285,7 +285,7 @@ func (f *fleetPool) drive(ctx context.Context, in fleetIntent, now time.Time) er
 
 func verifiedFleetPlacement(p *pool.Placement) bool {
 	r := p.Receipt
-	return p.Phase == "verified" && r != nil && r.ID != "" && r.PlacementID == p.PlacementID && r.Epoch == p.Epoch && r.WorkerID == p.WorkerID && r.Realm == p.Realm && r.WorkspaceID == p.WorkspaceID && r.WorkspaceName == p.WorkspaceName && r.RemovalGeneration == p.RemovalGeneration && r.Absent && r.Quiesced && r.AdminScope && r.Complete && !r.VerifiedAt.Before(p.FencedAt)
+	return p.Phase == "verified" && r != nil && r.ID != "" && r.PlacementID == p.PlacementID && r.Epoch == p.Epoch && r.WorkerID == p.WorkerID && r.Realm == p.Realm && r.WorkspaceID == p.WorkspaceID && r.WorkspaceName == p.WorkspaceName && r.RemovalGeneration == p.RemovalGeneration && r.Absent && r.Quiesced && r.AdminScope && r.Complete && !p.FencedAt.IsZero() && !r.VerifiedAt.IsZero() && !r.VerifiedAt.Before(p.FencedAt)
 }
 
 func (d *deploymentReconciler) fleetErasure(ctx context.Context, c userCleanup, marker string) error {

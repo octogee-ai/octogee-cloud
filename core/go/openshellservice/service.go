@@ -121,7 +121,9 @@ CREATE INDEX IF NOT EXISTS os_workspace ON openshell_test.placements
  ((body->>'workspaceName'), ((body->>'epoch')::numeric) DESC);
 CREATE INDEX IF NOT EXISTS os_pending ON openshell_test.placements(retry_after,id)
  WHERE body->>'phase' IN ('reserved','fenced') AND removed_at IS NULL;
-CREATE INDEX IF NOT EXISTS os_leased ON openshell_test.placements ((body->>'phase'))
+-- A new name ensures that existing two-phase indexes cannot suppress
+-- the upgrade. Keeping the old index avoids exclusive DDL on live rows.
+CREATE INDEX IF NOT EXISTS os_leased_with_holds ON openshell_test.placements ((body->>'phase'))
  WHERE body->>'phase' IN ('held','reserved','active');
 -- Match fenced removal's placement-before-guard write order.
 -- Keep this SHARE lock before allocationSchema. Even when the index

@@ -43,13 +43,30 @@ type fleetPool struct {
 var errFleetConfig = errors.New("invalid TEST OpenShell fleet configuration")
 var errFleetWait = dependencyWait("waiting for OpenShell fleet verification")
 
+// encoding/json otherwise accepts null and silently replaces earlier
+// values. Either could turn an intentional drain into new admissions.
+type drainFlag struct{ seen, enabled bool }
+
+func (d *drainFlag) UnmarshalJSON(value []byte) error {
+	if d.seen || (string(value) != "true" && string(value) != "false") {
+		return errFleetConfig
+	}
+	d.seen, d.enabled = true, string(value) == "true"
+	return nil
+}
+
 func parseFleetConfig(raw string) (fleetConfig, error) {
 	var cfg fleetConfig
+	input := struct {
+		*fleetConfig
+		Drain drainFlag `json:"drain"`
+	}{fleetConfig: &cfg}
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&cfg) != nil || dec.Decode(new(any)) != io.EOF {
+	if dec.Decode(&input) != nil || dec.Decode(new(any)) != io.EOF {
 		return cfg, errFleetConfig
 	}
+	cfg.Drain = input.Drain.enabled
 	r := cfg.Resources
 	if r.Slots != 1 || r.MemoryMiB <= 0 || r.Tasks <= 0 || r.DiskMiB <= 0 || r.Inodes <= 0 || r.MilliCPU <= 0 || !pool.ValidWorkerID(cfg.Region) || len(cfg.Owners) == 0 {
 		return cfg, errFleetConfig
