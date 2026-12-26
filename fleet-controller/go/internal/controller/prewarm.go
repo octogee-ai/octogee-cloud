@@ -665,14 +665,18 @@ func (d *deploymentReconciler) verifyGuest(ctx context.Context, s parkedGuest, o
 		if err := updater.PublishGuestImage(ctx, *vm, id, s.owner.UID, desired); err != nil {
 			return err
 		}
+		publishedAt := d.now().UnixMilli()
 		updated, err := d.store.Journal.GetOperation(ctx, op.ID)
-		if err != nil || updated == nil {
+		if err != nil {
 			return err
+		}
+		if updated == nil {
+			return errors.New("prewarm operation missing after publishing guest image")
 		}
 		return d.guestAuthority(ctx, *updated, &s, func(tx *platformstate.Store, live parkedGuest) error {
 			output := maps.Clone(updated.Output)
-			output["guestImagePublishedAt"] = now
-			return tx.Journal.PatchOperation(ctx, updated.ID, map[string]any{"lastProgressAt": now, "output": output}, opFence(*updated))
+			output["guestImagePublishedAt"] = publishedAt
+			return tx.Journal.PatchOperation(ctx, updated.ID, map[string]any{"lastProgressAt": publishedAt, "output": output}, opFence(*updated))
 		})
 	}
 	publishedAt := number(op.Output["guestImagePublishedAt"])

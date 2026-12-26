@@ -1196,9 +1196,9 @@ func TestGuestAgentPublishedWaitsForRestartBeforePrewarmSuspend(t *testing.T) {
 		Output:    map[string]any{"prewarmState": "booting", "guestImagePublishedAt": publishedAt},
 	}
 	payload := map[string]any{
-		"imageRepository": "registry/octogee-gateway",
-		"imageTag":        "tag@" + newDigest,
-		"profileImages":   map[string]any{"isolated": map[string]any{"imageRepository": "registry/octogee-gateway-builder", "imageTag": "tag@" + newDigest}},
+		"imageRepository":  "registry/octogee-gateway",
+		"imageTag":         "tag@" + newDigest,
+		"profileImages":    map[string]any{"isolated": map[string]any{"imageRepository": "registry/octogee-gateway-builder", "imageTag": "tag@" + newDigest}},
 		"gatewayEdgeImage": map[string]any{"imageRepository": "registry/gateway-edge", "imageTag": "tag@" + newDigest},
 	}
 	rt := &platformstate.FleetRegistryRecord{
