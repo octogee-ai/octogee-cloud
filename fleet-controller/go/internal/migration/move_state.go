@@ -87,6 +87,9 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		if err != nil {
 			return state, err
 		}
+		if id == req.To && op.Status == "running" && op.CutoverCommittedAt == nil {
+			root = recordedWriter(root)
+		}
 		if root == nil || !moveGateway(*root, req) || root.RuntimeRestartFence != nil || root.RetirementClaim != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || !sameShard(root.AgentStoreShardID, user.AgentStoreShardID) {
 			return state, errScope
 		}

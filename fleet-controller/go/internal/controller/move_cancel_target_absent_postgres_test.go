@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
@@ -34,6 +36,14 @@ func (c *absentTargetCluster) Request(_ context.Context, req kube.HTTPRequest) (
 	name, named := strings.CutPrefix(req.Path, "/api/v1/namespaces/ns/pods/")
 	switch {
 	case req.Method == "GET" && named:
+		for _, pods := range c.pods {
+			for _, p := range pods {
+				if nestedMap(p, "metadata")["name"] == name {
+					body, err := json.Marshal(p)
+					return &kube.HTTPResponse{Status: 200, Body: body}, err
+				}
+			}
+		}
 		if !slices.Contains(append([]string{"fleet"}, c.controllers...), name) {
 			return &kube.HTTPResponse{Status: 404, Body: []byte(`{}`)}, nil
 		}
@@ -429,6 +439,181 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 		}
 		if row := task(t, a, "pre"); row.Status != "failed" || m.targetCalls() != calls {
 			t.Fatal("the transfer was not closed without a target call", row.Status, m.sends)
+		}
+	})
+
+	t.Run("an activation without a disk whose writer pod is gone", func(t *testing.T) {
+		const message = "isolated target pod replaced before cutover; source retained"
+		image := absentTargetImage("octogee-gateway-builder")
+		diskless := func(t *testing.T) *isolatedActivation {
+			db := setup(t)
+			a := newIsolatedActivation(t, db, 1, "cluster")
+			check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: a.to, Release: 1, CreatedAt: 100, CreatedBy: "fixture", Payload: artifact, PayloadHash: helm.CanonicalFingerprint(artifact)}))
+			check(db.Gateways.PatchRoot(ctx, a.to, map[string]any{
+				"allocation":      map[string]any{"leaseId": "lease", "generation": 1, "claimedByUid": a.uid, "kind": "disposable-builder", "ephemeralHomeGiB": 4},
+				"ephemeralWriter": map[string]any{"podUid": "dst", "podName": "dst", "node": map[string]any{"providerId": "gce://proj-a/zone-a/node-a", "instanceId": "123"}}}, nil))
+			return a
+		}
+		reach := func(t *testing.T, a *isolatedActivation, stop func()) {
+			stop()
+			if err := a.tick(&deploymentReconciler{store: a.db, now: a.now}, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
+				t.Fatal("the move did not reach its starting point", err)
+			}
+		}
+		lose := func(a *isolatedActivation) {
+			inner := a.client
+			a.client = &surge.SurgeRuntimeClient{PrivateKey: inner.PrivateKey, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
+				if slices.Contains([]string{"10.0.0.2", "10.0.0.4"}, req.URL.Hostname()) {
+					a.sends["refused@"+req.URL.Hostname()]++
+					return nil, errors.New("connect: connection refused")
+				}
+				return a.serve(req)
+			})}
+		}
+		failFinal := func(t *testing.T, a *isolatedActivation) {
+			row, reason := task(t, a, "final"), "controller stopped during transfer"
+			check(a.db.MigrationTasks.Finish(ctx, row.ID, platformstate.MigrationTransferClaim{Attempt: row.Attempt, AttemptID: row.AttemptID, LeaseOwner: *row.LeaseOwner}, a.clock.UnixMilli(), &reason))
+		}
+		exclude := func(t *testing.T, a *isolatedActivation, method string) {
+			root, err := a.db.Gateways.GetRoot(ctx, a.to)
+			check(err)
+			writer := maps.Clone(root.EphemeralWriter)
+			writer["exclusion"] = map[string]any{"at": a.clock.UnixMilli(), "method": method}
+			check(a.db.Gateways.PatchRoot(ctx, a.to, map[string]any{"ephemeralWriter": writer}, nil))
+		}
+		crashing := func(a *isolatedActivation) map[string]any {
+			pod := clusterPod(a.to, "dst-2", "10.0.0.4", "Running", image, true, false)
+			delete(nestedMap(pod, "status"), "conditions")
+			gateway := nestedMap(pod, "status")["containerStatuses"].([]any)[0].(map[string]any)
+			gateway["state"], gateway["restartCount"] = map[string]any{"waiting": map[string]any{"reason": "CrashLoopBackOff"}}, 8
+			return pod
+		}
+		restarted := func(a *isolatedActivation) map[string]any {
+			pod := clusterPod(a.to, "dst-2", "10.0.0.4", "Running", image, true, false)
+			delete(nestedMap(pod, "status"), "conditions")
+			return pod
+		}
+		exited := func(a *isolatedActivation) map[string]any {
+			pod := clusterPod(a.to, "dst", "10.0.0.2", "Failed", image, true, false)
+			for _, raw := range nestedMap(pod, "status")["containerStatuses"].([]any) {
+				c := raw.(map[string]any)
+				c["state"] = map[string]any{"terminated": map[string]any{"containerID": c["containerID"], "finishedAt": "2026-12-15T00:00:00Z"}}
+			}
+			return pod
+		}
+		assertSource := func(t *testing.T, m *absentTargetMove, last error) {
+			t.Helper()
+			op := m.load()
+			if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.CutoverCommittedAt != nil || op.Error == nil || *op.Error != message {
+				t.Fatal("the move did not end as rolled back", op.Status, value(op.Error), last)
+			}
+			user, err := m.db.Users.Get(ctx, m.uid)
+			check(err)
+			target, err := m.db.Gateways.GetAssignment(ctx, m.to, m.uid)
+			check(err)
+			if gw, ok := m.served(); !ok || gw != m.from || target != nil || user.Fences.Migration != nil || user.Gateway.GatewayID != m.from {
+				t.Fatal("the user is not serving on the source with the fence cleared", gw, target, user.Fences.Migration)
+			}
+			root, err := m.db.Gateways.GetRoot(ctx, m.to)
+			check(err)
+			if root.EphemeralWriter["podUid"] != "dst" {
+				t.Fatal("the rollback handed the home to another pod", root.EphemeralWriter)
+			}
+		}
+		final := func(t *testing.T, a *isolatedActivation) {
+			reach(t, a, func() { a.stopFinal = true })
+			failFinal(t, a)
+		}
+		none := func(*isolatedActivation) []map[string]any { return nil }
+		for _, tc := range []struct {
+			name     string
+			start    func(*testing.T, *isolatedActivation)
+			pods     func(*isolatedActivation) []map[string]any
+			quiesced int
+		}{
+			{"after a failed final copy, with a replacement in a crash loop", final, func(a *isolatedActivation) []map[string]any { return []map[string]any{crashing(a)} }, 1},
+			{"after a failed final copy, with a replacement that has just restarted", final, func(a *isolatedActivation) []map[string]any { return []map[string]any{restarted(a)} }, 1},
+			{"after a failed final copy, with no other pod", final, none, 1},
+			{"with its final copy left running", func(t *testing.T, a *isolatedActivation) { reach(t, a, func() { a.stopFinal = true }) }, none, 1},
+			{"after the target acknowledged the final copy", func(t *testing.T, a *isolatedActivation) { reach(t, a, func() { a.stopOnAck = true }) }, func(a *isolatedActivation) []map[string]any { return []map[string]any{crashing(a)} }, 1},
+			{"before the source was quiesced", func(t *testing.T, a *isolatedActivation) { reach(t, a, func() { a.stopAt = "pre-sync-state" }) }, func(a *isolatedActivation) []map[string]any { return []map[string]any{crashing(a)} }, 0},
+			{"with its node proven gone", func(t *testing.T, a *isolatedActivation) { final(t, a); exclude(t, a, "compute-instance-gone") }, func(a *isolatedActivation) []map[string]any { return []map[string]any{crashing(a)} }, 1},
+			{"with its pod exited", func(t *testing.T, a *isolatedActivation) { final(t, a); exclude(t, a, "terminal-pod") }, func(a *isolatedActivation) []map[string]any { return []map[string]any{exited(a)} }, 1},
+		} {
+			t.Run(tc.name+" rolls back, and the user can activate again", func(t *testing.T) {
+				a := diskless(t)
+				tc.start(t, a)
+				lose(a)
+				m := wire(a, tc.pods(a)...)
+				calls := m.targetCalls()
+				last := m.loop(t, time.Hour, false, nil)
+				assertSource(t, m, last)
+				if m.sends["resume@10.0.0.1"] != tc.quiesced || m.sends["restore@10.0.0.1"] != tc.quiesced || m.targetCalls() != calls {
+					t.Fatal("the rollback did not restore the source alone", m.sends)
+				}
+				m.failActivation(t)
+				m.reactivate(t, m.d)
+			})
+		}
+
+		t.Run("holds the rollback while the writer pod is still shutting down", func(t *testing.T) {
+			a := diskless(t)
+			final(t, a)
+			lose(a)
+			m := wire(a, clusterPod(a.to, "dst", "10.0.0.2", "Running", image, true, true), crashing(a))
+			last := m.loop(t, 30*time.Minute, true, nil)
+			if op := m.load(); op.Status != "running" || last == nil || m.sends["resume@10.0.0.1"] != 0 {
+				t.Fatal("the rollback went ahead while the writer could still run", op.Status, last, m.sends)
+			}
+			m.cluster.pods[m.to] = m.cluster.pods[m.to][1:]
+			last = m.loop(t, time.Hour, true, nil)
+			assertSource(t, m, last)
+		})
+
+		for name, tc := range map[string]struct {
+			excluded, sourceReplaced bool
+		}{"with its node proven gone": {excluded: true}, "and whose source pod was replaced too": {sourceReplaced: true}} {
+			t.Run(name+" returns the agent stores to the source", func(t *testing.T) {
+				a := diskless(t)
+				final(t, a)
+				if tc.excluded {
+					exclude(t, a, "compute-instance-gone")
+				}
+				lose(a)
+				m := wire(a, crashing(a))
+				if tc.sourceReplaced {
+					m.cluster.pods[m.from] = []map[string]any{clusterPod(m.from, "src-2", "10.0.0.3", "Running", absentTargetImage("octogee-gateway"), true, false)}
+				}
+				m.d.revertStoreHandoff, m.d.routinesDir = nil, "../../../../core/src"
+				m.d.env["OPENCLAW_AGENT_STORE_ADMIN_DSN"], m.d.env["OPENCLAW_AGENT_STORE_DSN"] = dsn, dsn
+				admin, err := pgx.Connect(ctx, dsn)
+				check(err)
+				defer admin.Close(ctx)
+				scope := admin.Config().Database
+				check(pgx.BeginFunc(ctx, admin, func(tx pgx.Tx) error {
+					for _, s := range []gatewayStore{{id: a.from, scope: scope, owner: "shared"}, {id: a.to, uid: a.uid, scope: scope, owner: "builder:" + a.uid}} {
+						if err := s.issue(ctx, tx, "fixture", func() error { return nil }); err != nil {
+							return err
+						}
+					}
+					return nil
+				}))
+				rows, err := a.db.AgentStores.List(ctx, a.uid)
+				check(err)
+				store := rows[0]
+				_, err = admin.Exec(ctx, fmt.Sprintf(`DROP SCHEMA IF EXISTS %[1]s CASCADE; CREATE SCHEMA %[1]s;
+					CREATE TABLE %[1]s.schema_meta (meta_key text,role text,agent_id text); INSERT INTO %[1]s.schema_meta VALUES ('primary','agent','%[2]s');
+					CREATE TABLE %[1]s.openclaw_schema_meta (store text,store_id text); INSERT INTO %[1]s.openclaw_schema_meta VALUES ('agent','%[3]s');
+					ALTER TABLE %[1]s.schema_meta OWNER TO %[4]s; ALTER TABLE %[1]s.openclaw_schema_meta OWNER TO %[4]s; ALTER SCHEMA %[1]s OWNER TO %[4]s`, store.Schema, store.AgentID, store.StoreID, storeRole("builder", scope+":"+a.uid)))
+				check(err)
+				last := m.loop(t, time.Hour, true, nil)
+				var owner string
+				check(admin.QueryRow(ctx, "SELECT r.rolname FROM pg_namespace n JOIN pg_roles r ON r.oid=n.nspowner WHERE n.nspname=$1", store.Schema).Scan(&owner))
+				op := m.load()
+				if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || owner != storeRole("shared", scope+":"+a.from) {
+					t.Fatal("the source did not get its agent stores back", op.Status, value(op.Error), owner, last)
+				}
+			})
 		}
 	})
 

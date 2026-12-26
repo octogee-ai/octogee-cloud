@@ -92,7 +92,7 @@ func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) error {
 	if !reflect.DeepEqual(s.first, m.first) || !reflect.DeepEqual(s.warm, m.warm) || !reflect.DeepEqual(s.retirement, m.retirement) || !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || !SameGateway(s.Source, m.MoveState.Source) || !SameGateway(s.Target, m.MoveState.Target) || !reflect.DeepEqual(s.Transfer, m.Transfer) {
 		return errors.New("migration state changed")
 	}
-	if m.Request.Diskless {
+	if m.Request.Diskless && !m.lostDisklessTarget() {
 		root, pod := m.disklessPod()
 		if root.EphemeralWriter["podUid"] != pod.UID || root.EphemeralWriter["podName"] != pod.Name || pod.Terminating || pod.CrashLooping || !pod.GatewayContainerRunning {
 			return errDisklessWriter
@@ -382,7 +382,7 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 				fields["error"] = reason + "; source retained"
 				if schedulesPending {
 					fields["error"] = reason + "; source retained on a replaced pod; schedules await restore from the schedule transfer"
-				} else if reason != cancelledRolledBack && reason != cancelledUncommittedFinal && m.discardsReplacedTarget() {
+				} else if reason != cancelledRolledBack && reason != cancelledUncommittedFinal && (m.discardsReplacedTarget() || m.lostDisklessTarget()) {
 					fields["error"] = "isolated target pod replaced before cutover; source retained"
 				}
 			}
@@ -688,7 +688,7 @@ func (m *moveSession) do(ctx context.Context) error {
 				if e = m.Worker.Discard(ctx, *task, m.SharedMove.Target, reason); e != nil {
 					return e
 				}
-			} else if task != nil && mode == "final" && !m.discardsReplacedTarget() &&
+			} else if task != nil && mode == "final" && !m.discardsReplacedTarget() && !m.lostDisklessTarget() &&
 				!((cancelledRevert(m.Operation.Steps) || m.TargetGone) && in.BuilderLease != "" && task.Status == "failed" && task.Error != nil && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil) {
 				return errors.New("target import still holds state")
 			}
@@ -703,14 +703,15 @@ func (m *moveSession) do(ctx context.Context) error {
 			prior, _ := m.Operation.Steps[n-2].(map[string]any)
 			priorDrainFailed = prior["name"] == drainStep && prior["status"] == "failed"
 		}
+		// The rights belong to the gateway, so a replaced source pod needs them too.
+		if finalTaskSeen && m.Assignment.State == "quiescing" && m.RevertStores != nil {
+			if err = m.RevertStores(ctx, in, m.check); err != nil {
+				return err
+			}
+		}
 		if (m.Assignment.State == "quiescing" || priorDrainFailed) && !m.sourceReplaced() {
 			if err = m.check(ctx); err != nil {
 				return err
-			}
-			if finalTaskSeen && m.RevertStores != nil {
-				if err = m.RevertStores(ctx, in, m.check); err != nil {
-					return err
-				}
 			}
 			if err = client.Resume(ctx, src, false); err != nil {
 				return err
@@ -767,7 +768,7 @@ func (sm SharedMove) Run(ctx context.Context, op platformstate.OperationRecord) 
 		if op.Status == "running" && op.Output["identity"] != m.identity() {
 			rebind := m.rebindDestination
 			rebindPhase := "rebind"
-			if m.reversible() || cancelledRevert(m.Operation.Steps) || m.TargetGone && m.phase == revertStep {
+			if m.reversible() || cancelledRevert(m.Operation.Steps) || m.TargetGone && m.phase == revertStep || m.lostDisklessTarget() {
 				rebind = m.reverse
 				rebindPhase = "rollback"
 			}
@@ -847,7 +848,7 @@ func (m *moveSession) discardsReplacedTarget() bool {
 }
 
 func (m *moveSession) reverse(ctx context.Context) error {
-	if m.Request.BuilderLease != "" {
+	if m.Request.BuilderLease != "" && !m.lostDisklessTarget() {
 		final, err := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(m.Request.MigrationID, "final"))
 		if err != nil {
 			return err
