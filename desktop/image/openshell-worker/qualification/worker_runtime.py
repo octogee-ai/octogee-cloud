@@ -105,8 +105,8 @@ def initial_marker(database, name):
 
 
 def initialize(private, worker_id, name, check, *, recover=False):
-    # Hold the bound parent throughout. The gateway separately locks its
-    # own subdirectory. Publish the whole store, including SQLite sidecars.
+    # Share this locked open file description with the gateway. If the
+    # initializer dies, recovery must wait for the SQLite writer to exit.
     worker.validate_sentinel(name, "pending")
     state = worker.STATE / "data"
     with worker.directory(state) as data:
@@ -142,7 +142,7 @@ def initialize(private, worker_id, name, check, *, recover=False):
                 # the memberless marker is now missing.
                 worker.require(entry == staging)
                 with runtime.gateway(BINARY, private, database.parent, worker_id,
-                                     provision=provision, check=check) as (channel, proc, ident):
+                                     provision=provision, check=check, inherited=(data,)) as (channel, proc, ident):
                     worker.require(initial_marker(database, name) == (None, ident))
                     identifier = create_marker(channel, name, check)
                     worker.require(proc.poll() is None)
@@ -194,7 +194,7 @@ def serve(private, data, address, bundle, check):
     database = state / "gateway.db"
 
     with realm_directory(data, entry) as child, runtime.gateway(
-        BINARY, private, state, disk["worker"], check=check, sentinel=sentinel
+        BINARY, private, state, disk["worker"], check=check, sentinel=sentinel, inherited=(data,)
     ) as (channel, proc, ident):
         def healthy():
             check()

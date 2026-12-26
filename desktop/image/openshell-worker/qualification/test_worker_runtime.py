@@ -7,10 +7,14 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import sqlite3
+import subprocess
+import sys
 import tempfile
 from threading import Timer
+import time
 from unittest import TestCase, mock, skipUnless
 
 from cryptography.hazmat.primitives import hashes
@@ -22,31 +26,114 @@ from test_worker import certificate, pem
 from test_workspace_driver import SCHEMA
 
 
+def workspace(label, identifier):
+    row = model.Workspace()
+    row.metadata.name, row.metadata.id = label, identifier
+    row.status.phase = model.WORKSPACE_PHASE_ACTIVE
+    return row
+
+
+def seed_default(db):
+    db.executescript(SCHEMA)
+    db.execute("UPDATE objects SET payload=?", (workspace("default", "default-id").SerializeToString(),))
+
+
+def seed_marker(db):
+    marker = workspace("inventory-marker", "stable-id")
+    db.execute("""INSERT INTO objects(id,object_type,name,payload,created_at_ms,updated_at_ms)
+                  VALUES('stable-id','workspace','inventory-marker',?,0,0)""", (marker.SerializeToString(),))
+
+
+def hold_marker(database):
+    # The gateway stays alive until the test closes its pipe, including
+    # after an abrupt initializer exit. Bound its lifetime if a test dies.
+    signal.alarm(20)
+    with closing(sqlite3.connect(database, isolation_level=None)) as db:
+        seed_default(db)
+        seed_marker(db)
+        while True:
+            os.write(1, b"R")
+            if not os.read(0, 1):
+                return
+
+
+def launch_initializer(root):
+    def gateway(binary, private, state, worker_id, *, provision, check, inherited=()):
+        database = state / "gateway.db"
+        runtime.prepare_store(database, provision)
+        subprocess.run([sys.executable, "-B", "-c",
+                        "from test_worker_runtime import hold_marker, sys; hold_marker(sys.argv[1])", database],
+                       pass_fds=inherited, check=True, timeout=25)
+        raise RuntimeError("gateway exited before initializer was killed")
+
+    worker_runtime.worker.STATE = root
+    worker_runtime.binding = lambda data: {"worker": "alpha"}
+    runtime.gateway = gateway
+    worker_runtime.initialize(root, "alpha", "inventory-marker", check=lambda: None)
+
+
 class OfflineInitialization(TestCase):
+    def test_orphan_gateway_keeps_recovery_fenced(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        data = root / "data"
+        data.mkdir(mode=0o700)
+        self.enterContext(mock.patch.object(worker_runtime.worker, "STATE", root))
+        self.enterContext(mock.patch.object(worker_runtime, "binding", return_value={"worker": "alpha"}))
+        args = (root, "alpha", "inventory-marker")
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-c",
+             "from test_worker_runtime import launch_initializer, Path, sys; launch_initializer(Path(sys.argv[1]))", root],
+            cwd=Path(__file__).parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+
+        def ready():
+            self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+            self.assertEqual(proc.stdout.read(1), b"R")
+
+        try:
+            ready()
+            proc.kill()
+            self.assertEqual(proc.wait(timeout=5), -signal.SIGKILL)
+            proc.stdin.write(b"?")
+            ready()
+            with self.assertRaises(BlockingIOError):
+                worker_runtime.initialize(*args, check=lambda: None, recover=True)
+            self.assertEqual(os.listdir(data), [".preparing-inventory-marker"])
+        finally:
+            proc.stdin.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            with proc.stdout:
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                self.assertEqual(proc.stdout.read(1), b"")
+        # Kernel teardown can close stdout before releasing the directory.
+        deadline = time.monotonic() + 3
+        with worker_runtime.worker.directory(data) as fd:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    self.assertLess(time.monotonic(), deadline, "orphan still holds the directory")
+                    time.sleep(0.01)
+        with redirect_stdout(io.StringIO()) as output:
+            worker_runtime.initialize(*args, check=lambda: None, recover=True)
+        self.assertEqual(json.loads(output.getvalue())["sentinelId"], "stable-id")
+
     def test_interrupted_marker_creation_only_recovers_an_initial_inventory(self):
         name = "inventory-marker"
 
-        def workspace(label, identifier):
-            row = model.Workspace()
-            row.metadata.name, row.metadata.id = label, identifier
-            row.status.phase = model.WORKSPACE_PHASE_ACTIVE
-            return row
-
         @contextmanager
-        def gateway(binary, private, state, worker_id, *, provision, check):
+        def gateway(binary, private, state, worker_id, *, provision, check, inherited=()):
             database = state / "gateway.db"
             pin = runtime.prepare_store(database, provision)
             with closing(sqlite3.connect(database, isolation_level=None)) as db:
                 if provision:
-                    db.executescript(SCHEMA)
-                    default = workspace("default", "default-id")
-                    db.execute("UPDATE objects SET payload=?", (default.SerializeToString(),))
+                    seed_default(db)
 
                 def response(timeout):
                     if fault.endswith("after") or fault in ("teardown", ""):
-                        marker = workspace(name, "stable-id")
-                        db.execute("""INSERT INTO objects(id,object_type,name,payload,created_at_ms,updated_at_ms)
-                                   VALUES('stable-id','workspace',?,?,0,0)""", (name, marker.SerializeToString()))
+                        seed_marker(db)
                     if fault.startswith("timeout"):
                         raise TimeoutError
                     if fault.startswith("cancel"):

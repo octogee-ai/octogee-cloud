@@ -1,5 +1,6 @@
 """Template for entry.py. The reviewed launcher pins this script by its own hash."""
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import stat
@@ -36,11 +37,16 @@ def start(expected):
                 not sys.flags.isolated or not sys.flags.no_site or sys.version_info[:2] != (3, 13) or
                 digest(root, 0) != expected):
             raise ValueError("unverified runtime")
-        # Debian's cryptography package and the root-owned launcher are part
-        # of the trusted base. Never import from the current or state directory.
-        sys.path.extend((str(root.parent), str(root), "/usr/lib/python3/dist-packages"))
+        # The launcher is the one module we need from the trusted base
+        # directory. Never expose its unpinned siblings to module search.
+        sys.path.extend((str(root), "/usr/lib/python3/dist-packages"))
+        spec = importlib.util.spec_from_file_location("worker", root.parent / "worker.py")
+        if spec is None or spec.loader is None:
+            raise ImportError("missing launcher")
+        worker = importlib.util.module_from_spec(spec)
+        sys.modules["worker"] = worker
+        spec.loader.exec_module(worker)
         if sys.argv[1:2] != ["initialize"]:
-            import worker
             worker.require(sys.argv[0].startswith("/proc/self/fd/") and worker.QUALIFIED_SHA256)
             with open(sys.argv[0], "rb") as entry:
                 worker.require(hashlib.file_digest(entry, "sha256").hexdigest() == worker.QUALIFIED_SHA256)

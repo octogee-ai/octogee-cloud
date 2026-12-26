@@ -4,6 +4,8 @@ import io
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -15,6 +17,46 @@ import runtime_entry
 
 
 class Payload(unittest.TestCase):
+    def test_entry_uses_only_pinned_runtime_and_base_launcher(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        runtime = base / "runtime"
+        runtime.mkdir()
+        runtime.chmod(0o755)
+        shutil.copyfile(Path(runtime_entry.__file__), runtime / "entry.py")
+        (base / "worker.py").write_text("identity = 'trusted base'")
+        (runtime / "worker.py").write_text("raise RuntimeError('shadow launcher')")
+        for name in ("worker_runtime.py", "workspace_runtime.py"):
+            (base / name).write_text("raise RuntimeError('unverified sibling')")
+        (runtime / "workspace_runtime.py").write_text("identity = 'pinned runtime'")
+        (runtime / "worker_runtime.py").write_text(
+            "import worker, workspace_runtime\n"
+            "def main():\n"
+            "    print(worker.identity, workspace_runtime.identity)\n"
+        )
+        for module in runtime.iterdir():
+            module.chmod(0o644)
+        # Map the fixed install path and root UID to this unprivileged test
+        # directory. Use a fresh isolated interpreter with no cached modules.
+        run = """
+import os, runpy, sys
+from pathlib import Path
+from types import SimpleNamespace
+root = Path(sys.argv[1])
+entry = runpy.run_path(str(root / "entry.py"))
+start, digest = entry["start"], entry["digest"]
+start.__globals__.update(
+    Path=lambda p: root if p == "/usr/lib/openshell-worker/runtime" else Path(p),
+    sys=SimpleNamespace(argv=["entry.py", "initialize"], flags=sys.flags, path=sys.path,
+                        modules=sys.modules, version_info=(3, 13), exit=sys.exit),
+    digest=lambda path, owner: digest(path, os.getuid()),
+)
+start(sys.argv[2])
+"""
+        result = subprocess.run([sys.executable, "-IBS", "-c", run, runtime, runtime_entry.digest(runtime, os.getuid())],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "trusted base pinned runtime")
+
     def test_concurrent_destination_is_never_replaced(self):
         self.assemble_fixture(race=True)
 
