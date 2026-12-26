@@ -15,6 +15,8 @@ class Collection < Minitest::Test
     out.split(/^---$/).map { |doc| YAML.safe_load(doc, aliases: true) }.compact.to_h { |doc| [doc.fetch('kind'), doc] }
   end
 
+  attr_reader :values
+
   def setup
     @values = {
       'enabled' => true, 'workerId' => 'west', 'bootId' => '55df2942-6d58-4adc-870b-d893b07821fb',
@@ -27,16 +29,16 @@ class Collection < Minitest::Test
 
   def test_closed_inputs
     assert_empty render({}, namespace: 'default')
-    render(@values, namespace: 'default', reject: true)
-    (@values.keys - ['enabled']).each { |key| render(@values.reject { |k| k == key }, reject: true) }
+    render(values, namespace: 'default', reject: true)
+    (values.keys - ['enabled']).each { |key| render(values.reject { |k| k == key }, reject: true) }
     {'projectId'=>'example-prod', 'enabled'=>'true', 'poolIP'=>'169.254.169.254', 'meterDigest'=>'latest',
-     'ownerClaim'=>@values['meterClaim'], 'bootId'=>'auto', 'extraArgs'=>['--execute'], 'poolPort'=>443}.each do |key,value|
-      render(@values.merge(key=>value), reject: true)
+     'ownerClaim'=>values['meterClaim'], 'bootId'=>'auto', 'extraArgs'=>['--execute'], 'poolPort'=>443}.each do |key,value|
+      render(values.merge(key=>value), reject: true)
     end
   end
 
   def test_private_worker_route
-    docs = render(@values)
+    docs = render(values)
     assert_equal %w[ConfigMap Deployment NetworkPolicy ServiceAccount], docs.keys.sort
     pod = docs.fetch('Deployment').fetch('spec')
     assert_equal 1, pod.fetch('replicas')

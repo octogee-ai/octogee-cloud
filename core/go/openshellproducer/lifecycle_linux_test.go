@@ -20,9 +20,13 @@ type lifecycleFixture struct {
 	placement pool.Placement
 	log       []Confirmation
 	end       error
+	read      func(int64)
 }
 
 func (f *lifecycleFixture) Confirmation(ctx context.Context, boot string, seq int64) (Confirmation, error) {
+	if f.read != nil {
+		f.read(seq)
+	}
 	if boot != f.log[0].BootID || seq < 1 {
 		return Confirmation{}, errInvalid
 	}
@@ -103,7 +107,11 @@ func TestLiveLifecycleReconcile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer source.Close()
+	defer func() {
+		if source != nil {
+			source.Close()
+		}
+	}()
 	f.log[0].AttemptID = "tamper"
 	if err := source.runLifecycle(ctx, cfg, f); !errors.Is(err, errInvalid) {
 		t.Fatalf("accepted substituted suffix %v", err)
@@ -165,6 +173,35 @@ func TestLiveLifecycleReconcile(t *testing.T) {
 	report, err := usage.Project(got, usage.Query{Environment: "test", TenantID: "owner", BuilderID: "builder", FromMS: f.log[0].UnixMS, ToMS: f.log[5].UnixMS + 1})
 	if err != nil || report.BuilderMS != 1000 || report.SessionMS != 1000 || report.RunningMS != 2500 || report.AllocatedMS != 0 || report.Pending != 0 {
 		t.Fatal(report, err)
+	}
+	if err := source.Close(); err != nil {
+		t.Fatal(err)
+	}
+	source = nil
+
+	// The sixth frame could only be sent after the first five receipts.
+	// Shutdown can race the last receipt, so learn the durable boundary
+	// through the first read on the next owner startup.
+	var receipt, tail int64
+	f.end = io.EOF
+	f.read = func(seq int64) {
+		if receipt == 0 {
+			receipt = seq
+			if _, err := os.Lstat(cfg.Socket); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("socket published before reconciliation", err)
+			}
+		}
+		tail = seq
+	}
+	if err := RunLifecycle(t.Context(), other, f); !errors.Is(err, io.EOF) || receipt < 5 || receipt > 6 || tail != 7 {
+		t.Fatal("failed to resume from the receipt through the log tail", receipt, tail, err)
+	}
+	// No meter was connected during this second restart. The receipt
+	// boundary is unchanged. A rewrite there must prevent publication.
+	f.log[receipt-1].AttemptID = "rewritten"
+	receipt, tail = 0, 0
+	if err := RunLifecycle(t.Context(), other, f); !errors.Is(err, errInvalid) || receipt < 5 || tail != receipt {
+		t.Fatal("accepted a rewritten receipt", receipt, tail, err)
 	}
 }
 
