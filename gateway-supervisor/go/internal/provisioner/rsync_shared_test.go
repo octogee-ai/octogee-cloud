@@ -1279,6 +1279,41 @@ func TestRestartedSourceReusesPersistedVerifiedExport(t *testing.T) {
 	}
 
 	// HandleResume on a restarted source clears the persisted receipt.
+	t.Run("failed-delete-preserves-memory", func(t *testing.T) {
+		check(from.setVerifiedExport(scope.slug, receipt))
+		pubDir := filepath.Dir(receiptFile)
+		check(os.Chmod(pubDir, 0500))
+		defer func() { _ = os.Chmod(pubDir, 0700) }()
+		if probeFile, err := os.CreateTemp(pubDir, "perm-check-"); err == nil {
+			_ = probeFile.Close()
+			_ = os.Remove(probeFile.Name())
+			t.Skip("this user can modify read-only directories")
+		}
+		if err := from.deleteVerifiedExport(scope.slug); err == nil {
+			t.Fatal("deleteVerifiedExport succeeded on read-only directory")
+		}
+		from.transferMu.Lock()
+		_, inMem := from.verifiedExports[scope.slug]
+		from.transferMu.Unlock()
+		if !inMem {
+			t.Fatal("failed deleteVerifiedExport cleared in-memory receipt")
+		}
+		if _, err := os.Stat(receiptFile); err != nil {
+			t.Fatalf("persisted receipt disappeared after failed delete: %v", err)
+		}
+		check(os.Chmod(pubDir, 0700))
+		check(from.deleteVerifiedExport(scope.slug))
+		from.transferMu.Lock()
+		_, inMem = from.verifiedExports[scope.slug]
+		from.transferMu.Unlock()
+		if inMem {
+			t.Fatal("successful deleteVerifiedExport left in-memory receipt")
+		}
+		if _, err := os.Stat(receiptFile); !os.IsNotExist(err) {
+			t.Fatalf("successful deleteVerifiedExport left disk receipt: %v", err)
+		}
+	})
+
 	check(from.setVerifiedExport(scope.slug, receipt))
 	probe.denied = false
 	resumer := newSource("pod-src", schema16)

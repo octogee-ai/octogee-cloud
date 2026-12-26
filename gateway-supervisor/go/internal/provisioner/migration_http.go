@@ -459,17 +459,16 @@ func (m *MigrationHTTPState) setVerifiedExport(slug string, r sourceExportReceip
 func (m *MigrationHTTPState) deleteVerifiedExport(slug string) error {
 	m.transferMu.Lock()
 	defer m.transferMu.Unlock()
+	if m.OpenClawDir != "" {
+		file, err := publicationFile(m.OpenClawDir, slug, verifiedExportFile)
+		if err != nil {
+			return err
+		}
+		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	delete(m.verifiedExports, slug)
-	if m.OpenClawDir == "" {
-		return nil
-	}
-	file, err := publicationFile(m.OpenClawDir, slug, verifiedExportFile)
-	if err != nil {
-		return err
-	}
-	if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
 	return nil
 }
 
