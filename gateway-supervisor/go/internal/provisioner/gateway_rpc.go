@@ -801,6 +801,7 @@ type GatewayRPCClient interface {
 	ConfigPatch(ctx context.Context, patch any, baseHash string, replacePaths []string) (ConfigPatchResult, error)
 	ConfigPatchAndWaitForChange(ctx context.Context, patch any, baseHash string, replacePaths []string) (ConfigPatchResult, error)
 	ChannelsStatus(ctx context.Context) (any, error)
+	MattermostStatus(ctx context.Context) (any, error)
 	ChannelsStatusConnectionGeneration() int64
 	ChannelsStop(ctx context.Context, channel, accountID string) error
 	ChannelsStart(ctx context.Context, channel, accountID string) (bool, error)
@@ -1409,6 +1410,14 @@ func (w *wsGatewayRPCClient) ConfigPatchAndWaitForChange(ctx context.Context, pa
 }
 
 func (w *wsGatewayRPCClient) ChannelsStatus(ctx context.Context) (any, error) {
+	return w.channelsStatus(ctx, map[string]any{})
+}
+
+func (w *wsGatewayRPCClient) MattermostStatus(ctx context.Context) (any, error) {
+	return w.channelsStatus(ctx, map[string]any{"channel": "mattermost"})
+}
+
+func (w *wsGatewayRPCClient) channelsStatus(ctx context.Context, params map[string]any) (any, error) {
 	w.statusWaitMu.Lock()
 	defer w.statusWaitMu.Unlock()
 	w.statusMu.Lock()
@@ -1438,7 +1447,7 @@ func (w *wsGatewayRPCClient) ChannelsStatus(ctx context.Context) (any, error) {
 
 	callCtx, cancel := context.WithTimeout(ctx, w.callTimeout)
 	defer cancel()
-	res, err := conn.request(callCtx, "channels.status", map[string]any{}, false)
+	res, err := conn.request(callCtx, "channels.status", params, false)
 	if err != nil {
 		var wire *OpenclawWireError
 		if !errors.As(err, &wire) || wire.Code != "rpc-error" {

@@ -114,6 +114,7 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 	}
 
 	mux := http.NewServeMux()
+	wakeProbe := make(chan struct{}, 1)
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		status := "booting"
@@ -325,6 +326,18 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 			"finishedImports":   finishedImports(opts.OpenClawDir, migrating),
 			"configuredBuilder": configured,
 		}
+		// Only Fleet knows the VM start time. Return the actual Mattermost
+		// authentication timestamp so it can discard a pre-suspend connection.
+		// Zero is explicit negative evidence. Omission means an older supervisor.
+		if slug, _ := body["wakeCoachSlug"].(string); slug != "" {
+			var connectedAt int64
+			if l := opts.Lifecycle; rtStatus == "ready" && l != nil && l.RPC != nil &&
+				lookup("GATEWAY_RUNTIME_KIND") == "gce-vm" && identity.IsValidUsername(slug) &&
+				l.IsConfiguredUser(slug) && len(users) == 1 && users[0] == slug {
+				connectedAt = wakeCoachConnectedAt(r.Context(), l.RPC, slug, wakeProbe)
+			}
+			resp["coachConnectedAt"] = connectedAt
+		}
 		if slug, _ := body["privateProjectCoachSlug"].(string); identity.IsValidUsername(slug) {
 			path := strings.TrimSpace(lookup("OPENCLAW_CONFIG_PATH"))
 			if path == "" {
@@ -500,6 +513,55 @@ func mountInternalAuthStatusRoutes(mux *http.ServeMux, internalKey string, call 
 		if provider != "device-auth" {
 			route("POST "+base+"/submit", "submit")
 		}
+	}
+}
+
+// The status client serializes access to a shared RPC connection. A busy
+// connection must not stall a five-second fleet poll or pile up waiters.
+func wakeCoachConnectedAt(parent context.Context, rpc GatewayRPCClient, slug string, slot chan struct{}) int64 {
+	select {
+	case slot <- struct{}{}:
+	default:
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(parent, 1500*time.Millisecond)
+	defer cancel()
+	result := make(chan any, 1)
+	go func() {
+		status, err := rpc.MattermostStatus(ctx)
+		<-slot
+		if err != nil {
+			status = nil
+		}
+		result <- status
+	}()
+	select {
+	case <-ctx.Done():
+		return 0
+	case status := <-result:
+		if ctx.Err() != nil || asMap(status)["partial"] == true {
+			return 0
+		}
+		// Require a single live account row, never the channel summary.
+		rows, _ := asMap(asMap(status)["channelAccounts"])["mattermost"].([]any)
+		var account map[string]any
+		for _, row := range rows {
+			if candidate := asMap(row); candidate["accountId"] == slug+"-coach" {
+				if account != nil {
+					return 0
+				}
+				account = candidate
+			}
+		}
+		if account["running"] != true || account["connected"] != true ||
+			account["lifecycle"] != "ready" || account["ingressUnavailable"] == true {
+			return 0
+		}
+		at, ok := jsonNumberFloat(account["lastConnectedAt"])
+		if !ok || at <= 0 || at > 9007199254740991 || at != float64(int64(at)) {
+			return 0
+		}
+		return int64(at)
 	}
 }
 
