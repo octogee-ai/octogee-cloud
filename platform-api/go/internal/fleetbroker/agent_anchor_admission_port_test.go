@@ -116,6 +116,15 @@ func TestAllocatedGatewayOwnsAgentStoresOnlyWhileItHoldsTheUser(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a report is refused while the user record names another gateway", func(t *testing.T) {
+		f, b := setup()
+		f.assignments["gw1"], f.assignments[shared] = []platformstate.GatewayAssignment{{UID: "u1", Slug: "alice", GatewayID: "gw1", Epoch: 8, State: "serving"}}, nil
+		f.users["u1"].Fences.Migration = nil
+		report(t, f, b, 403, coach, one, none)
+		if !reflect.DeepEqual(f.rows, before) {
+			t.Fatalf("the recorded owner lost its stores: %+v", f.rows)
+		}
+	})
 	t.Run("an empty gateway still records its own stores", func(t *testing.T) {
 		f, b := setup()
 		raw := report(t, f, b, 204, none)
