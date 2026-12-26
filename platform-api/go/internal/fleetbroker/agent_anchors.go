@@ -294,12 +294,13 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 	if err != nil {
 		return nil, err
 	}
+	// The user's stores belong to the gateway that holds the user. An allocated
+	// gateway also reports before a move commits and after the user has left.
+	if gen != nil && u.Gateway != nil && u.Gateway.GatewayID != b.GatewayID &&
+		slices.ContainsFunc(rows, func(row agentRow) bool { return row.Kind == "agent" && row.AgentID != fallbackAgent }) {
+		return nil, errAnchorDenied
+	}
 	for _, row := range rows {
-		// A Builder can boot and report on shutdown before cutover. Its allocation
-		// authorizes local stores, but user anchors still belong to the source.
-		if gen != nil && ownsAgent(s.slug, row.AgentID) && (u.Gateway == nil || u.Gateway.GatewayID != b.GatewayID || a == nil || a.State != "serving" && a.State != "quiescing") {
-			return nil, errAnchorDenied
-		}
 		key := anchorKey(row)
 		prior, known := existing[key]
 		if known && (prior.StoreID != row.StoreID || prior.Schema != row.Schema) || !known && shared && a.State != "serving" {
