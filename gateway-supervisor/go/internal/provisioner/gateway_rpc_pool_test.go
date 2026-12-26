@@ -300,3 +300,69 @@ func TestActiveSessionsAsksTheGatewayForLiveWorkOnly(t *testing.T) {
 		t.Fatal("a payload without sessions read as idle")
 	}
 }
+
+func TestWakeProbeDoesNotInterruptChannelStatus(t *testing.T) {
+	id, err := GenerateDeviceIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dials, probes atomic.Int32
+	started, resume := make(chan struct{}), make(chan struct{})
+	finish := make(chan struct{})
+	var first sync.Once
+	rpc := NewGatewayRPCClient(GatewayRPCOptions{
+		URL: "ws://pipe.local:18789", Token: "fixture", Identity: &id,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			dials.Add(1)
+			c, s := net.Pipe()
+			go serveMockGatewayWS(s, 4, func(method string, params map[string]any) (bool, any, string) {
+				if method != "channels.status" {
+					return false, nil, "unexpected " + method
+				}
+				if params["channel"] == "mattermost" {
+					probes.Add(1)
+					<-finish
+				} else {
+					first.Do(func() { close(started); <-resume })
+				}
+				return true, map[string]any{"channelAccounts": map[string]any{}}, ""
+			})
+			return c, nil
+		},
+	})
+	defer rpc.Close()
+	required := make(chan error, 1)
+	go func() { _, err := rpc.ChannelsStatus(t.Context()); required <- err }()
+	select {
+	case <-started:
+	case err := <-required:
+		t.Fatalf("initial status request failed: %v", err)
+	}
+	// The required status request owns the connection through the wake
+	// probe's deadline. A late probe must never reach OpenClaw.
+	probeCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	skipped := make(chan error, 1)
+	go func() { _, err := rpc.MattermostStatus(probeCtx); skipped <- err }()
+	select {
+	case err := <-skipped:
+		close(resume)
+		if err == nil {
+			t.Error("busy client incorrectly confirmed readiness")
+		}
+	case <-probeCtx.Done():
+		close(resume)
+		<-skipped
+		t.Error("optional wake query queued behind the required status request")
+	}
+	close(finish)
+	if err := <-required; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rpc.ChannelsStatus(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if dials.Load() != 1 || probes.Load() != 0 {
+		t.Fatalf("wake probe disrupted a healthy channel connection: %d dials, %d extra probes", dials.Load(), probes.Load())
+	}
+}

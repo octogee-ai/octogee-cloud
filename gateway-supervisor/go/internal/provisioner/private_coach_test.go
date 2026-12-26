@@ -177,8 +177,8 @@ func TestFleetStateWakeCoach(t *testing.T) {
 	l.RPC = wakeStatusRPC{status: func(context.Context) (any, error) { return snapshot, context.DeadlineExceeded }}
 	check(t, 0)
 
-	// A channels.status RPC queued behind another operation may not
-	// acknowledge cancellation until after that operation completes.
+	// A stalled write may not acknowledge cancellation before the
+	// heartbeat deadline. Another probe should never pile up behind it.
 	unblock := make(chan struct{})
 	defer close(unblock)
 	l.RPC = wakeStatusRPC{status: func(ctx context.Context) (any, error) {

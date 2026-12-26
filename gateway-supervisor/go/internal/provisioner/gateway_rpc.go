@@ -1410,16 +1410,25 @@ func (w *wsGatewayRPCClient) ConfigPatchAndWaitForChange(ctx context.Context, pa
 }
 
 func (w *wsGatewayRPCClient) ChannelsStatus(ctx context.Context) (any, error) {
-	return w.channelsStatus(ctx, map[string]any{})
+	w.statusWaitMu.Lock()
+	defer w.statusWaitMu.Unlock()
+	return w.channelsStatusLocked(ctx, map[string]any{})
 }
 
 func (w *wsGatewayRPCClient) MattermostStatus(ctx context.Context) (any, error) {
-	return w.channelsStatus(ctx, map[string]any{"channel": "mattermost"})
+	// A wake probe is optional. Queuing it behind a required request
+	// could send it after its deadline and evict a healthy connection.
+	if !w.statusWaitMu.TryLock() {
+		return nil, errors.New("channel status request already in progress")
+	}
+	defer w.statusWaitMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return w.channelsStatusLocked(ctx, map[string]any{"channel": "mattermost"})
 }
 
-func (w *wsGatewayRPCClient) channelsStatus(ctx context.Context, params map[string]any) (any, error) {
-	w.statusWaitMu.Lock()
-	defer w.statusWaitMu.Unlock()
+func (w *wsGatewayRPCClient) channelsStatusLocked(ctx context.Context, params map[string]any) (any, error) {
 	w.statusMu.Lock()
 	if w.statusClosed {
 		w.statusMu.Unlock()
