@@ -542,6 +542,9 @@ func (d *deploymentReconciler) eraseAccount(ctx context.Context, op platformstat
 			return err
 		}
 	}
+	if _, err := d.checkFleetErasure(ctx, j); err != nil {
+		return err
+	}
 	ready, err := d.retireAccountGateways(ctx, op, j)
 	if err != nil || !ready {
 		return err
@@ -688,6 +691,10 @@ func removeRetiredRoots(ctx context.Context, tx *platformstate.Store, j *platfor
 // All identifying records, the two journal entries and the verified receipt
 // must change atomically. A partial commit would make a retry lose its owner.
 func (d *deploymentReconciler) finishErasure(ctx context.Context, op platformstate.OperationRecord, j *platformstate.UserDeletionJob) error {
+	scope, err := d.checkFleetErasure(ctx, j)
+	if err != nil {
+		return err
+	}
 	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.finalize-erasure"}, func(tx *platformstate.Store) error {
 		now := d.now().UnixMilli()
 		live, err := checkDeletionClaim(ctx, tx, op, now)
@@ -706,6 +713,11 @@ func (d *deploymentReconciler) finishErasure(ctx context.Context, op platformsta
 		}
 		if err := removeRetiredRoots(ctx, tx, live); err != nil {
 			return err
+		}
+		if scope != "" {
+			if err := tx.Users.ChangeFleetEnrollment(ctx, *live.UID, scope, ""); err != nil {
+				return err
+			}
 		}
 		if err := tx.EraseUserPlatformData(ctx, *live); err != nil {
 			return err

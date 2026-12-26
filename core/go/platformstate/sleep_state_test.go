@@ -12,7 +12,7 @@ import (
 func TestMigration39GatewaySleepStateContract(t *testing.T) {
 	mig := Migrations[38]
 	if mig.Version != 39 || mig.Name != "gateway-sleep-state" {
-		t.Fatalf("migration 39 = (%d, %q), want (39, %q)", mig.Version, mig.Name, "gateway-sleep-state")
+		t.Fatalf("migration at index 38 = (%d, %q), want (39, %q)", mig.Version, mig.Name, "gateway-sleep-state")
 	}
 	for _, want := range []string{
 		"CREATE TABLE gateway_sleep_state",

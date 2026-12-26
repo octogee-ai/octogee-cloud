@@ -393,8 +393,12 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		if strings.HasPrefix(req.URL.Path, "/fleet-state/") && shared {
 			customers := []any{"neighbor"}
 			if !unmounted || stillMounted {
-				stillMounted = false
 				customers = append(customers, slug)
+			}
+			// Only the first post-unmount observation is stale. Ownership
+			// checks before unmount must not consume it.
+			if unmounted {
+				stillMounted = false
 			}
 			raw, _ := json.Marshal(map[string]any{"gatewayId": id, "podUid": pod.uid, "startedAt": 100, "customers": customers, "migratingIn": []any{}, "status": "ready"})
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(raw)))}, nil

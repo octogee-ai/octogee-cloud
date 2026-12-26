@@ -61,6 +61,7 @@ func sameHeartbeat(stored, next map[string]any, now int64) bool {
 }
 
 type deploymentReconciler struct {
+	fleet                                       *fleetPool
 	transcriptRead                              func(context.Context, transcriptScope, bool, func() error) error
 	storeHandoff                                func(context.Context, migration.HandoffRequest, func(context.Context) error, bool) ([]migration.SourceAnchor, error)
 	revertStoreHandoff                          func(context.Context, migration.HandoffRequest, func(context.Context) error) error

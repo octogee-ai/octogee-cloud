@@ -1756,20 +1756,6 @@ WHERE NOT EXISTS (
 );
 `;
 
-const RETIRED_PROJECT_STORES = String.raw`
-CREATE TABLE retired_project_stores (
-  uid      text NOT NULL REFERENCES users (uid) ON DELETE CASCADE,
-  store_id text NOT NULL,
-  PRIMARY KEY (uid, store_id)
-);
-CREATE TABLE project_store_births (
-  uid        text NOT NULL REFERENCES users (uid) ON DELETE CASCADE,
-  agent_id   text NOT NULL,
-  generation text NOT NULL DEFAULT gen_random_uuid()::text,
-  PRIMARY KEY (uid, agent_id)
-);
-`;
-
 const GATEWAY_SLEEP_STATE = `
 CREATE TABLE gateway_sleep_state (
   gateway_id              text PRIMARY KEY REFERENCES gateways (gateway_id) ON DELETE RESTRICT,
@@ -1806,6 +1792,34 @@ CREATE TRIGGER gateway_sleep_state_revision BEFORE UPDATE ON gateway_sleep_state
 
 CREATE TRIGGER gateway_sleep_state_change AFTER INSERT OR UPDATE OR DELETE ON gateway_sleep_state
   FOR EACH ROW EXECUTE FUNCTION record_change('sleepState', 'gateway_id', 'filter:gateway_id', 'filter:sleep_state');
+`;
+
+const OPENSHELL_FLEET_ENROLLMENT = `
+ALTER TABLE users ADD COLUMN openshell_fleet_scope text
+  CHECK (jsonb_typeof(openshell_fleet_scope::jsonb) = 'object');
+
+-- An older controller must not bypass cleanup after rollback.
+CREATE FUNCTION require_openshell_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'OpenShell fleet enrollment requires cleanup' USING ERRCODE = '23503';
+END $$;
+CREATE TRIGGER users_openshell_cleanup BEFORE DELETE ON users
+  FOR EACH ROW WHEN (OLD.openshell_fleet_scope IS NOT NULL)
+  EXECUTE FUNCTION require_openshell_cleanup();
+`;
+
+const RETIRED_PROJECT_STORES = String.raw`
+CREATE TABLE retired_project_stores (
+  uid      text NOT NULL REFERENCES users (uid) ON DELETE CASCADE,
+  store_id text NOT NULL,
+  PRIMARY KEY (uid, store_id)
+);
+CREATE TABLE project_store_births (
+  uid        text NOT NULL REFERENCES users (uid) ON DELETE CASCADE,
+  agent_id   text NOT NULL,
+  generation text NOT NULL DEFAULT gen_random_uuid()::text,
+  PRIMARY KEY (uid, agent_id)
+);
 `;
 
 export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
@@ -1848,5 +1862,6 @@ export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 37, name: "google-subscription-provider", sql: GOOGLE_SUBSCRIPTION_PROVIDER },
   { version: 38, name: "prune-erased-transfer-orphans", sql: PRUNE_ERASED_TRANSFER_ORPHANS },
   { version: 39, name: "gateway-sleep-state", sql: GATEWAY_SLEEP_STATE },
-  { version: 40, name: "retired-project-stores", sql: RETIRED_PROJECT_STORES },
+  { version: 40, name: "openshell-fleet-enrollment", sql: OPENSHELL_FLEET_ENROLLMENT },
+  { version: 41, name: "retired-project-stores", sql: RETIRED_PROJECT_STORES },
 ];

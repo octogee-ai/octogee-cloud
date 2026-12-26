@@ -17,6 +17,7 @@ class PoolChart < Minitest::Test
       'databaseSecret' => 'pool-url', 'serverTLSSecret' => 'pool-server', 'serverCASecret' => 'pool-roots', 'clientCASecret' => 'pool-clients',
       'clients' => [
         {'role' => 'controller', 'sha256' => 'b' * 64},
+        {'role' => 'fleet', 'sha256' => '3' * 64},
         {'role' => 'verifier', 'sha256' => 'c' * 64},
         {'role' => 'worker', 'workerId' => 'west', 'sha256' => 'd' * 64},
         {'role' => 'reporter', 'tenantId' => 'owner', 'sha256' => 'e' * 64}
