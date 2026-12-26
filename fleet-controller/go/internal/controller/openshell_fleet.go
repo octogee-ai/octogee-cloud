@@ -19,10 +19,13 @@ func fleetHash(fields ...any) string {
 }
 
 type fleetIntent struct {
-	identity pool.Command
-	claim    pool.Result
-	binding  string
+	identity    pool.Command
+	claim       pool.Result
+	binding     string
+	heartbeatAt time.Time
 }
+
+const fleetMountTTL = 90 * time.Second
 
 // Preserve the last generation eligible for provider work in platform
 // state. Pool rollback must never turn a lost placement into vacancy or
@@ -116,7 +119,7 @@ func (d *deploymentReconciler) reconcileFleetOwner(ctx context.Context, o fleetO
 	// A claim permanently binds even a vacant workspace. Reject mistaken
 	// owners before touching the pool, then reread eligibility after claiming.
 	owner, err := d.store.Users.Get(ctx, o.UID)
-	if err != nil || owner == nil || value(owner.Slug) != o.Slug || (!owner.Admitted && owner.OpenShellFleetScope == "") {
+	if err != nil || owner == nil || value(owner.Slug) != o.Slug || (owner.OpenShellFleetScope == "" && (!owner.Admitted || d.fleet.Drain)) {
 		return err
 	}
 	intents, scope, err := d.fleet.claim(ctx, o)
@@ -128,6 +131,7 @@ func (d *deploymentReconciler) reconcileFleetOwner(ctx context.Context, o fleetO
 	err = d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.openshell-fleet"}, func(tx *platformstate.Store) error {
 		for i := range intents {
 			intents[i].binding = ""
+			intents[i].heartbeatAt = time.Time{}
 			intents[i].identity.GatewayID = ""
 		}
 		u, err := tx.Users.Get(ctx, o.UID)
@@ -205,7 +209,7 @@ func readFleetAssignment(ctx context.Context, tx *platformstate.Store, o fleetOw
 	if at > now.Add(2*time.Second).UnixMilli() {
 		return errFleetWait
 	}
-	if at < max(lastWake, row.CreatedAt) || now.UnixMilli()-at > 90000 || !slices.Contains(mounted, any(o.Slug)) {
+	if at < max(lastWake, row.CreatedAt) || now.UnixMilli()-at > fleetMountTTL.Milliseconds() || !slices.Contains(mounted, any(o.Slug)) {
 		return nil
 	}
 	if proc := nestedMap(rt.Heartbeat, "openclawProcess"); proc != nil && proc["state"] != "serving" {
@@ -233,6 +237,7 @@ intentLoop:
 					continue intentLoop
 				}
 			}
+			intents[i].heartbeatAt = time.UnixMilli(at)
 			intents[i].identity.GatewayID = id
 			intents[i].binding = fleetHash(id, row.CreatedAt, row.Epoch, epoch, s.StoreID, s.Generation)
 		}
@@ -243,6 +248,16 @@ intentLoop:
 // Reconciliation never verifies cleanup. Only the pool's independent
 // verifier can return capacity and permit a subsequent epoch.
 func (f *fleetPool) drive(ctx context.Context, in fleetIntent, now time.Time) error {
+	// A previous agent's HTTP request can outlive this mount observation.
+	// Withdraw stale demand even if it was fresh when the transaction ran.
+	if in.binding != "" {
+		if in.heartbeatAt.After(now.Add(2 * time.Second)) {
+			return errFleetWait
+		}
+		if now.After(in.heartbeatAt.Add(fleetMountTTL)) {
+			in.binding = ""
+		}
+	}
 	c, p := in.identity, in.claim.Placement
 	c.FleetClaim = in.claim.FleetClaim
 	epoch := uint64(1)

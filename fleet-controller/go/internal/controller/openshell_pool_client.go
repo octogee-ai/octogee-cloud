@@ -43,30 +43,55 @@ type fleetPool struct {
 var errFleetConfig = errors.New("invalid TEST OpenShell fleet configuration")
 var errFleetWait = dependencyWait("waiting for OpenShell fleet verification")
 
-// encoding/json otherwise accepts null and silently replaces earlier
-// values. Either could turn an intentional drain into new admissions.
-type drainFlag struct{ seen, enabled bool }
-
-func (d *drainFlag) UnmarshalJSON(value []byte) error {
-	if d.seen || (string(value) != "true" && string(value) != "false") {
-		return errFleetConfig
+// Go merges duplicate fields (even across repeated owner arrays) and
+// ignores null for a bool. Reject ambiguous input before decoding the
+// typed opt-in. The deepest legal value is an owner's project name.
+func validFleetValue(dec *json.Decoder, depth int) bool {
+	token, err := dec.Token()
+	if err != nil || token == nil || depth > 4 {
+		return false
 	}
-	d.seen, d.enabled = true, string(value) == "true"
-	return nil
+	opening, container := token.(json.Delim)
+	if !container {
+		return true
+	}
+	if opening != '{' && opening != '[' {
+		return false
+	}
+	var keys []string
+	for dec.More() {
+		if opening == '{' {
+			raw, err := dec.Token()
+			key, ok := raw.(string)
+			// Resources has the widest set of keys in this schema.
+			if err != nil || !ok || len(keys) >= 6 {
+				return false
+			}
+			for _, prev := range keys {
+				if strings.EqualFold(prev, key) {
+					return false
+				}
+			}
+			keys = append(keys, key)
+		}
+		if !validFleetValue(dec, depth+1) {
+			return false
+		}
+	}
+	_, err = dec.Token()
+	return err == nil
 }
 
 func parseFleetConfig(raw string) (fleetConfig, error) {
 	var cfg fleetConfig
-	input := struct {
-		*fleetConfig
-		Drain drainFlag `json:"drain"`
-	}{fleetConfig: &cfg}
-	dec := json.NewDecoder(strings.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if dec.Decode(&input) != nil || dec.Decode(new(any)) != io.EOF {
+	if !validFleetValue(json.NewDecoder(strings.NewReader(raw)), 0) {
 		return cfg, errFleetConfig
 	}
-	cfg.Drain = input.Drain.enabled
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&cfg) != nil || dec.Decode(new(any)) != io.EOF {
+		return cfg, errFleetConfig
+	}
 	r := cfg.Resources
 	if r.Slots != 1 || r.MemoryMiB <= 0 || r.Tasks <= 0 || r.DiskMiB <= 0 || r.Inodes <= 0 || r.MilliCPU <= 0 || !pool.ValidWorkerID(cfg.Region) || len(cfg.Owners) == 0 {
 		return cfg, errFleetConfig

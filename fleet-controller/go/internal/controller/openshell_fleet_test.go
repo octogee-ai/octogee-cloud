@@ -65,6 +65,27 @@ func TestPostgresFleetWorkspaceLifecycle(t *testing.T) {
 	projectEligible(false)
 	check(db.Workspaces.PutProject(ctx, map[string]any{"workspaceSlug": slug, "projectSlug": "lab", "ownerUid": uid, "ownerActive": true, "giteaRepoName": "lab", "visibility": "private", "provisioningState": "active", "agent": map[string]any{"enabled": true}}))
 	projectEligible(true)
+	t.Run("delayed-dispatch", func(t *testing.T) {
+		owner := fleetOwner{UID: uid, Slug: slug, Projects: []string{"lab"}}
+		intents := []fleetIntent{{identity: pool.Command{AgentID: agent}}, {identity: pool.Command{AgentID: projectID}}}
+		dispatch := now.Add(89 * time.Second)
+		check(readFleetAssignment(ctx, db, owner, gateway, dispatch, intents))
+		calls := 0
+		poolClient := fleetPool{command: func(_ context.Context, c pool.Command) (pool.Result, error) {
+			calls++
+			dispatch = dispatch.Add(3 * time.Second)
+			return pool.Result{}, nil
+		}}
+		for _, in := range intents {
+			if in.binding == "" {
+				t.Fatal("unmounted fixture")
+			}
+			check(poolClient.drive(ctx, in, dispatch))
+		}
+		if calls != 1 {
+			t.Fatalf("expired mount reached provider queue: %d commands", calls)
+		}
+	})
 	check(db.Workspaces.PutProject(ctx, map[string]any{"workspaceSlug": slug, "projectSlug": "lab", "ownerUid": uid, "ownerActive": true, "giteaRepoName": "lab", "visibility": "private", "provisioningState": "active", "agent": map[string]any{"enabled": true}, "status": "archived"}))
 	projectEligible(false)
 	slot := pool.Resources{MilliCPU: 100, MemoryMiB: 256, Tasks: 32, Slots: 1, DiskMiB: 512, Inodes: 1000}
@@ -110,6 +131,14 @@ func TestPostgresFleetWorkspaceLifecycle(t *testing.T) {
 		}
 		apply(pool.Command{Op: "verify", WorkerID: q.WorkerID, Realm: q.Realm, PlacementID: q.PlacementID, Epoch: q.Epoch, Receipt: &pool.Receipt{ID: "proof", WorkerID: q.WorkerID, Realm: q.Realm, PlacementID: q.PlacementID, Epoch: q.Epoch, WorkspaceName: q.WorkspaceName, WorkspaceID: q.WorkspaceID, VerifiedAt: now, AdminScope: true, Complete: true, Absent: true, Quiesced: true}})
 	}
+	t.Run("fresh-drain", func(t *testing.T) {
+		f.Drain = true
+		defer func() { f.Drain = false }()
+		tick()
+		if len(seen) != 0 {
+			t.Fatalf("fresh drain blocked legacy reservations: %v", seen)
+		}
+	})
 	t.Run("owner-mismatch", func(t *testing.T) {
 		wrong := owner
 		wrong.UID = "mistyped"
@@ -389,6 +418,20 @@ func TestFleetDrainConfig(t *testing.T) {
 	for _, field := range []string{`,"drain":null`, `,"drain":true,"drain":false`, `,"Drain":null`} {
 		if _, err := parseFleetConfig(cfg + field + "}"); err == nil {
 			t.Fatalf("unsafe drain %q accepted", field)
+		}
+	}
+}
+
+func TestFleetDuplicateConfig(t *testing.T) {
+	const cfg = `{"region":"test","owners":[{"uid":"u1","slug":"owner","tenantId":"tenant","projects":["stale"]}],"resources":{"milliCPU":100,"memoryMiB":100,"slots":1,"inodes":10,"diskMiB":100,"tasks":5}}`
+	for _, bad := range []string{
+		strings.Replace(cfg, `"resources"`, `"owners":[{"uid":"u2","slug":"new","tenantId":"tenant"}],"resources"`, 1),
+		strings.Replace(cfg, `"resources"`, `"Owners":[{"uid":"u2","slug":"new","tenantId":"tenant"}],"resources"`, 1),
+		strings.Replace(cfg, `"u1"`, `"u1","UID":"u2"`, 1),
+		strings.Replace(cfg, `"slots":1`, `"slots":2,"slots":1`, 1),
+	} {
+		if _, err := parseFleetConfig(bad); err == nil {
+			t.Fatalf("accepted duplicate configuration: %s", bad)
 		}
 	}
 }
