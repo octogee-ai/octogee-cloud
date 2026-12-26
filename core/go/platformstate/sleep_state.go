@@ -24,6 +24,12 @@ const (
 	SleepDriverKataCLH        = "kata-clh"
 	SleepDriverGCESuspend     = "gce-suspend"
 
+	// TransitionOwnerCleanupScaleDown marks a waking row created solely to
+	// scale down a stale compensating restore and revert back to sleeping.
+	// It atomically excludes BeginWake while ScaleGatewayToZero runs and tells
+	// expired-waking reapers never to PostWake or CommitAwake the row.
+	TransitionOwnerCleanupScaleDown = "reaper:cleanup-scale-down"
+
 	defaultSleepQueryLimit = 100
 )
 
@@ -581,8 +587,9 @@ func (r *SleepStateRepo) ClaimRecoveryWake(ctx context.Context, gatewayID, expec
 			 WHERE gateway_id = $1::text
 			   AND sleep_state = $2::text
 			   AND sleep_epoch = $3::bigint
+			   AND COALESCE(transition_owner, '') <> $7::text
 			 RETURNING sleep_epoch`,
-			gatewayID, expectedState, expectedEpoch, owner, nowMs, deadlineMs,
+			gatewayID, expectedState, expectedEpoch, owner, nowMs, deadlineMs, TransitionOwnerCleanupScaleDown,
 		)
 		if err != nil {
 			return TranslateWriteError(err, key)
@@ -600,6 +607,69 @@ func (r *SleepStateRepo) ClaimRecoveryWake(ctx context.Context, gatewayID, expec
 			return nil
 		}
 		return failSleepStateFence(ctx, fenced, key, expectedState, &expectedEpoch)
+	})
+	return newEpoch, err
+}
+
+// ClaimSleepingCleanup atomically transitions a sleeping gateway at
+// expectedSleepingEpoch into waking with transition_owner set to owner
+// (typically TransitionOwnerCleanupScaleDown) while preserving
+// last_state_change_at. Leaving the sleeping state excludes concurrent
+// BeginWake calls while ScaleGatewayToZero runs, and carrying the cleanup
+// owner lets expired-waking reapers resume scale-to-zero after a crash without
+// ever calling PostWake or CommitAwake.
+func (r *SleepStateRepo) ClaimSleepingCleanup(ctx context.Context, gatewayID string, expectedSleepingEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error) {
+	key := sleepStateKey(gatewayID)
+	if strings.TrimSpace(gatewayID) == "" {
+		return 0, &MalformedRecordError{Record: key, Detail: "gatewayId is required"}
+	}
+	if expectedSleepingEpoch < 0 {
+		return 0, &MalformedRecordError{Record: key, Detail: "expectedSleepingEpoch must be non-negative"}
+	}
+	if strings.TrimSpace(owner) == "" {
+		return 0, &MalformedRecordError{Record: key, Detail: "transition owner is required"}
+	}
+	if deadlineMs < nowMs {
+		return 0, &MalformedRecordError{Record: key, Detail: "transition deadline must not precede nowMs"}
+	}
+
+	var newEpoch int64
+	err := r.session.Atomically(ctx, "sleepState.claimSleepingCleanup", func(fenced Session) error {
+		if fenced.ReadOnly() {
+			return &UnsupportedOperationError{Backend: "postgresql", Operation: "sleepState.claimSleepingCleanup", Reason: "write-in-read-only-transaction"}
+		}
+		rowsRaw, err := fenced.QueryRaw(
+			ctx,
+			`UPDATE $schema.gateway_sleep_state
+			 SET sleep_state = 'waking',
+			     sleep_epoch = sleep_epoch + 1,
+			     wake_mode = 'cold_boot',
+			     transition_owner = $3::text,
+			     transition_started_at = $4::bigint,
+			     transition_deadline_at = $5::bigint,
+			     last_sleep_error = 'reconciling stale restore cleanup'
+			 WHERE gateway_id = $1::text
+			   AND sleep_state = 'sleeping'
+			   AND sleep_epoch = $2::bigint
+			 RETURNING sleep_epoch`,
+			gatewayID, expectedSleepingEpoch, owner, nowMs, deadlineMs,
+		)
+		if err != nil {
+			return TranslateWriteError(err, key)
+		}
+		rows, err := scanRows(rowsRaw)
+		if err != nil {
+			return TranslateWriteError(err, key)
+		}
+		if len(rows) > 0 {
+			epoch, ok := rowInt64(rows[0], "sleep_epoch")
+			if !ok {
+				return &MalformedRecordError{Record: key, Detail: "missing returned sleep_epoch"}
+			}
+			newEpoch = epoch
+			return nil
+		}
+		return failSleepStateFence(ctx, fenced, key, SleepStateSleeping, &expectedSleepingEpoch)
 	})
 	return newEpoch, err
 }

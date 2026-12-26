@@ -206,6 +206,22 @@ func InspectGatewayWorkload(ctx context.Context, client KubeRESTClient, namespac
 	if !status.AmbiguousRollout {
 		status.ReadyPod = readyPod
 	}
+	// If the first Deployment read showed 0 replicas (or missing) and the pod
+	// list was empty, re-read the Deployment once so a concurrent scale-up
+	// between the first GET and the pod LIST is never misclassified as stopped.
+	if status.IsFullyStopped() {
+		var depRecheck kube.K8sObject
+		found2, err2 := client.Get(ctx, deploymentPath(ns, gatewayID), &depRecheck)
+		if err2 != nil {
+			return GatewayWorkloadStatus{}, fmt.Errorf("recheck deployment %s/%s: %w", ns, gatewayDeploymentName(gatewayID), err2)
+		}
+		status.DeploymentExists = found2
+		if found2 {
+			status.Replicas = deploymentSpecReplicas(depRecheck)
+		} else {
+			status.Replicas = 0
+		}
+	}
 	return status, nil
 }
 

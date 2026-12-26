@@ -202,6 +202,15 @@ func TestSleepStateRepoInputValidation(t *testing.T) {
 	if _, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateAwake, 1, "leader-1", 200, 100); !errors.As(err, &malformed) {
 		t.Fatalf("ClaimRecoveryWake deadline < now: got %v", err)
 	}
+	if _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", -1, TransitionOwnerCleanupScaleDown, 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimSleepingCleanup negative epoch: got %v", err)
+	}
+	if _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", 1, "", 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimSleepingCleanup empty owner: got %v", err)
+	}
+	if _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", 1, TransitionOwnerCleanupScaleDown, 200, 100); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimSleepingCleanup deadline < now: got %v", err)
+	}
 	if err := repo.CommitAwake(ctx, "gw-1", -1, "http://10.0.0.1:3001", 100); !errors.As(err, &malformed) {
 		t.Fatalf("CommitAwake negative epoch: got %v", err)
 	}
@@ -394,22 +403,68 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 		t.Fatalf("ClaimExpiredWaking on awake row expected FenceMismatchError, got %v", err)
 	}
 	// ClaimRecoveryWake transitions awake -> waking (cold_boot) with monotonic epoch,
-	// persists replacement origin on CommitAwake, and rejects stale epochs.
+	// rejects stale epochs even when expectedState matches current waking state,
+	// succeeds for current waking state + current epoch, and persists replacement
+	// origin on CommitAwake.
 	recEpoch, err := store.SleepState.ClaimRecoveryWake(ctx, "gw-sleep-1", SleepStateAwake, epoch3Claimed, "leader-a", 6800, 7200)
 	if err != nil || recEpoch != 5 {
 		t.Fatalf("ClaimRecoveryWake: epoch=%d err=%v", recEpoch, err)
 	}
 	if _, err := store.SleepState.ClaimRecoveryWake(ctx, "gw-sleep-1", SleepStateAwake, epoch3Claimed, "leader-b", 6810, 7210); !errors.As(err, &fenceErr) {
-		t.Fatalf("duplicate ClaimRecoveryWake expected FenceMismatchError, got %v", err)
+		t.Fatalf("duplicate ClaimRecoveryWake (awake, stale epoch) expected FenceMismatchError, got %v", err)
 	}
-	if err := store.SleepState.CommitAwake(ctx, "gw-sleep-1", recEpoch, "http://10.4.0.23:3001", 6850); err != nil {
+	if _, err := store.SleepState.ClaimRecoveryWake(ctx, "gw-sleep-1", SleepStateWaking, epoch3Claimed, "leader-b", 6815, 7215); !errors.As(err, &fenceErr) {
+		t.Fatalf("ClaimRecoveryWake (waking, stale epoch) expected FenceMismatchError, got %v", err)
+	}
+	recEpoch2, err := store.SleepState.ClaimRecoveryWake(ctx, "gw-sleep-1", SleepStateWaking, recEpoch, "leader-b", 6820, 7220)
+	if err != nil || recEpoch2 != 6 {
+		t.Fatalf("ClaimRecoveryWake (waking, current epoch): epoch=%d err=%v", recEpoch2, err)
+	}
+	if err := store.SleepState.CommitAwake(ctx, "gw-sleep-1", recEpoch2, "http://10.4.0.23:3001", 6850); err != nil {
 		t.Fatalf("CommitAwake after ClaimRecoveryWake: %v", err)
 	}
 	awake, err := store.SleepState.Get(ctx, "gw-sleep-1")
-	if err != nil || awake == nil || awake.SleepState != SleepStateAwake || awake.SleepEpoch != recEpoch ||
+	if err != nil || awake == nil || awake.SleepState != SleepStateAwake || awake.SleepEpoch != recEpoch2 ||
 		awake.ActiveEndpointOrigin == nil || *awake.ActiveEndpointOrigin != "http://10.4.0.23:3001" ||
 		awake.LastWokeAt == nil || *awake.LastWokeAt != 6850 || awake.NextScheduledWakeAt != nil || awake.SnapshotRef != nil {
 		t.Fatalf("unexpected state after ClaimRecoveryWake + CommitAwake: %+v err=%v", awake, err)
+	}
+
+	// ClaimSleepingCleanup transitions sleeping -> waking with cleanup owner,
+	// preserves last_state_change_at, atomically excludes concurrent BeginWake,
+	// and cannot be stolen by ClaimRecoveryWake.
+	prepClean, err := store.SleepState.BeginSleepPrep(ctx, "gw-sleep-1", "leader-a", 6900, 6950)
+	if err != nil {
+		t.Fatalf("BeginSleepPrep for cleanup test: %v", err)
+	}
+	if err := store.SleepState.CommitSleeping(ctx, "gw-sleep-1", prepClean, "", "", 1, nil, nil, 6910); err != nil {
+		t.Fatalf("CommitSleeping for cleanup test: %v", err)
+	}
+	cleanupEpoch, err := store.SleepState.ClaimSleepingCleanup(ctx, "gw-sleep-1", prepClean, TransitionOwnerCleanupScaleDown, 6920, 6990)
+	if err != nil || cleanupEpoch != prepClean+1 {
+		t.Fatalf("ClaimSleepingCleanup: epoch=%d err=%v", cleanupEpoch, err)
+	}
+	cleanupRow, err := store.SleepState.Get(ctx, "gw-sleep-1")
+	if err != nil || cleanupRow == nil || cleanupRow.SleepState != SleepStateWaking ||
+		cleanupRow.LastStateChangeAt != 6910 ||
+		cleanupRow.TransitionOwner == nil || *cleanupRow.TransitionOwner != TransitionOwnerCleanupScaleDown {
+		t.Fatalf("unexpected cleanup row: %+v err=%v", cleanupRow, err)
+	}
+	if _, err := store.SleepState.BeginWake(ctx, "gw-sleep-1", "leader-c", 6925, 6995); !errors.As(err, &fenceErr) {
+		t.Fatalf("concurrent BeginWake during cleanup expected FenceMismatchError, got %v", err)
+	}
+	if _, err := store.SleepState.ClaimRecoveryWake(ctx, "gw-sleep-1", SleepStateWaking, cleanupEpoch, "leader-c", 6930, 6995); !errors.As(err, &fenceErr) {
+		t.Fatalf("ClaimRecoveryWake must not steal cleanup row, got %v", err)
+	}
+	if err := store.SleepState.AbortWake(ctx, "gw-sleep-1", cleanupEpoch, 6940, WakeModeColdBoot, "cleanup done"); err != nil {
+		t.Fatalf("AbortWake after cleanup: %v", err)
+	}
+	backAwakeEpoch, err := store.SleepState.BeginWake(ctx, "gw-sleep-1", "leader-a", 6950, 6999)
+	if err != nil {
+		t.Fatalf("BeginWake after cleanup AbortWake: %v", err)
+	}
+	if err := store.SleepState.CommitAwake(ctx, "gw-sleep-1", backAwakeEpoch, "http://10.4.0.24:3001", 6960); err != nil {
+		t.Fatalf("CommitAwake after cleanup test: %v", err)
 	}
 
 	// Erasure flow: Commit a snapshot, verify FK ON DELETE RESTRICT, clear snapshot, delete row, delete gateway.

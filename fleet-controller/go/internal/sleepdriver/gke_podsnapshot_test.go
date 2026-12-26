@@ -974,6 +974,41 @@ func TestInspectGatewayWorkloadAndScaleToZero(t *testing.T) {
 		t.Fatalf("missing deployment status = (%+v, %v), want DeploymentExists=false IsFullyStopped=true", st, err)
 	}
 
+	// 3b. Concurrent scale-up between first Deployment GET (replicas=0) and Pod
+	// LIST (empty) is caught by the recheck GET so IsFullyStopped() is false.
+	t.Run("recheck Deployment catches concurrent scale-up after initial replicas=0", func(t *testing.T) {
+		var rMu sync.Mutex
+		depGets := 0
+		raceHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rMu.Lock()
+			defer rMu.Unlock()
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-race-up":
+				depGets++
+				rep := 0
+				if depGets >= 2 {
+					rep = 1
+				}
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"metadata": map[string]any{"name": "octogee-gateway-gw-race-up"},
+					"spec":     map[string]any{"replicas": rep},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+				writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{}})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		raceClient := newFakeKubeClient(t, raceHandler, "prod")
+		raceSt, err := InspectGatewayWorkload(context.Background(), raceClient, "prod", "gw-race-up", 3001)
+		if err != nil {
+			t.Fatalf("InspectGatewayWorkload: %v", err)
+		}
+		if raceSt.IsFullyStopped() || !raceSt.DeploymentExists || raceSt.Replicas != 1 || depGets != 2 {
+			t.Fatalf("concurrent scale-up status = %+v depGets=%d, want Replicas=1 IsFullyStopped=false depGets=2", raceSt, depGets)
+		}
+	})
+
 	// 4. Two competing Ready pods during rollout mark AmbiguousRollout=true and
 	// leave ReadyPod=nil in BOTH pod list orders.
 	oldReady := map[string]any{
