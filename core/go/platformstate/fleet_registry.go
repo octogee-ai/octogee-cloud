@@ -275,8 +275,10 @@ func (r *FleetRegistryRepo) RecordHeartbeat(ctx context.Context, gatewayID strin
 }
 
 // RecordHeartbeatIfCurrent fences every wake observation against the boot
-// and assignment captured before polling. Only a revocation can supersede a
-// concurrent heartbeat, and only within that same boot and assignment.
+// and assignment captured before polling. A late negative probe cannot
+// replace a newer sample. Only loss of an already confirmed mount may
+// supersede a refresh of that confirmation. In that case invalidate just
+// the mount and receipt, retaining the newer health, version and timestamp.
 func (r *FleetRegistryRepo) RecordHeartbeatIfCurrent(ctx context.Context, gatewayID string, heartbeat map[string]any, observed *FleetRegistryRecord) (bool, error) {
 	raw, err := json.Marshal(heartbeat)
 	if err != nil {
@@ -292,6 +294,13 @@ func (r *FleetRegistryRepo) RecordHeartbeatIfCurrent(ctx context.Context, gatewa
 			"heartbeat":  observed.Heartbeat,
 			"boot":       []any{observed.VM["instanceId"], observed.VM["startedAt"], observed.VM["status"]},
 		}
+		mounted, ok := heartbeat["mountedCustomers"].([]any)
+		if ok && len(mounted) == 0 && heartbeat["coachReadyForBoot"] == float64(0) &&
+			observed.WakeReceiptCurrent() && observed.WakeOwnerMatches() {
+			if boot, ok := observed.Heartbeat["coachReadyForBoot"].(float64); ok && boot > 0 && boot == observed.VM["startedAt"] {
+				fence["unmountedBoot"] = boot
+			}
+		}
 		prior, err := json.Marshal(fence)
 		if err != nil {
 			return false, err
@@ -303,14 +312,18 @@ func (r *FleetRegistryRepo) RecordHeartbeatIfCurrent(ctx context.Context, gatewa
 		ctx, "fleetRegistry.recordHeartbeat", key,
 		`WITH stamp AS MATERIALIZED (SELECT $schema.now_ms() AS ms)
 		 UPDATE $schema.fleet_registry f
-		 SET heartbeat = $schema.jsonb_merge_deep(heartbeat, $1::jsonb
-		   || jsonb_build_object('lastHeartbeatAt', stamp.ms)
-		   || CASE WHEN $1::jsonb ? 'coachReadyForBoot' THEN jsonb_build_object('coachObservedAt', stamp.ms) ELSE '{}'::jsonb END)
+		 SET heartbeat = CASE WHEN $3::jsonb IS NOT NULL AND f.heartbeat <> ($3::jsonb->'heartbeat')
+		   THEN f.heartbeat || '{"coachReadyForBoot":0,"mountedCustomers":[]}'::jsonb
+		   ELSE $schema.jsonb_merge_deep(f.heartbeat, $1::jsonb
+		     || jsonb_build_object('lastHeartbeatAt', stamp.ms)
+		     || CASE WHEN $1::jsonb ? 'coachReadyForBoot' THEN jsonb_build_object('coachObservedAt', stamp.ms) ELSE '{}'::jsonb END)
+		   END
 		 FROM stamp WHERE f.gateway_id = $2::text AND ($3::jsonb IS NULL OR (
 		   (`+wakeAssignmentSQL+`) = ($3::jsonb->>'assignment')
 		   AND `+wakeBootSQL+` = ($3::jsonb->'boot')
 		   AND (f.heartbeat = ($3::jsonb->'heartbeat') OR (
-		     ($1::jsonb->'coachReadyForBoot') = '0'::jsonb
+		     ($3::jsonb->'unmountedBoot') = (f.heartbeat->'coachReadyForBoot')
+		     AND (f.heartbeat->'coachObservedAt') = (f.heartbeat->'lastHeartbeatAt')
 		     AND (f.heartbeat->>'coachAssignment') = ($3::jsonb->>'assignment')))))
 		 RETURNING revision`,
 		string(raw), gatewayID, expected,

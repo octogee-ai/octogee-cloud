@@ -134,7 +134,15 @@ func TestPostgresWakeCoach(t *testing.T) {
 	tick(start-1, slug, float64(0))
 	tick(now.UnixMilli()+15001, slug, float64(0))
 	tick("invalid", slug, float64(0))
+	// A delayed timeout or empty sample taken before confirmation cannot
+	// undo a newer positive probe, even on the same boot and assignment.
+	slow := snapshot()
 	tick(start, slug, float64(start))
+	timeout := legacy
+	timeout.CoachConnectedAt = new(int64)
+	reject("delayed Coach timeout", slow, timeout)
+	reject("pre-confirmation empty roster", slow, heartbeat.GatewayHeartbeatRecord{Status: "ready", HasAssignment: true})
+
 	tick(nil, "", float64(start))
 	// Two polls saw the same confirmed boot. An unmount must revoke the
 	// receipt in either completion order, even across a version refresh.
@@ -157,6 +165,9 @@ func TestPostgresWakeCoach(t *testing.T) {
 		check(err)
 		if live.Heartbeat["coachReadyForBoot"] != float64(0) || len(live.Heartbeat["mountedCustomers"].([]any)) != 0 {
 			t.Fatalf("overlapping refresh restored revoked readiness (refreshFirst=%v)", refreshFirst)
+		}
+		if refreshFirst && live.Heartbeat["version"] != "refreshed" {
+			t.Error("unmount replay overwrote newer runtime version")
 		}
 		tick(start, slug, float64(start))
 	}
