@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 )
 
 type evictRPC struct {
@@ -104,28 +106,47 @@ func TestUnmountOfPodHoldingNothingForMigrationIsNoOp(t *testing.T) {
 			}
 		}
 	}
+	epoch := int64(1)
+	validExport := func(pod string) sourceExportReceipt {
+		return sourceExportReceipt{
+			Version:  16,
+			Roster:   [32]byte{1},
+			Manifest: [32]byte{2},
+			Custody: sourcetransferstage.IdentityCustody{
+				MigrationID: "mig-1",
+				UID:         "u1",
+				GatewayID:   "shared-b",
+				PodUID:      pod,
+				Epoch:       &epoch,
+			},
+		}
+	}
 	for _, tc := range []struct {
-		name   string
-		state  func(*testing.T, string)
-		status int
+		name               string
+		state              func(*testing.T, string)
+		status             int
+		expectExportAbsent bool
+		expectExportKept   bool
 	}{
-		{"fresh pod", func(*testing.T, string) {}, 200},
-		{"mounted user", func(t *testing.T, root string) {
+		{name: "fresh pod", state: func(*testing.T, string) {}, status: 200},
+		{name: "mounted user", state: func(t *testing.T, root string) {
 			if err := WriteMountedMarker(filepath.Join(root, "customers"), "alice"); err != nil {
 				t.Fatal(err)
 			}
-		}, 409},
-		{"home without marker", func(t *testing.T, root string) {
+		}, status: 409},
+		{name: "home without marker", state: func(t *testing.T, root string) {
 			if err := os.MkdirAll(filepath.Join(root, "customers", "alice"), 0700); err != nil {
 				t.Fatal(err)
 			}
-		}, 409},
-		{"import staged by another pod", receipt("incoming.json", incomingReceipt{Migration: "mig-1", Gateway: "shared-b", Pod: "old-pod", Slug: "alice"}), 409},
-		{"another migration cancelled", receipt("cancelled.json", incomingReceipt{Migration: "mig-0", Gateway: "shared-b", Pod: "new-pod", Slug: "alice"}), 409},
-		{"pre-copy staged", receipt("pre.json", map[string]any{}), 409},
-		{"publication in progress", receipt("publishing", map[string]any{}), 409},
-		{"verified export staged", receipt(verifiedExportFile, map[string]any{}), 409},
-		{"another migration retired", receipt("retired.json", map[string]any{}), 409},
+		}, status: 409},
+		{name: "import staged by another pod", state: receipt("incoming.json", incomingReceipt{Migration: "mig-1", Gateway: "shared-b", Pod: "old-pod", Slug: "alice"}), status: 409},
+		{name: "another migration cancelled", state: receipt("cancelled.json", incomingReceipt{Migration: "mig-0", Gateway: "shared-b", Pod: "new-pod", Slug: "alice"}), status: 409},
+		{name: "pre-copy staged", state: receipt("pre.json", map[string]any{}), status: 409},
+		{name: "publication in progress", state: receipt("publishing", map[string]any{}), status: 409},
+		{name: "live verified export for current pod", state: receipt(verifiedExportFile, validExport("new-pod")), status: 409, expectExportKept: true},
+		{name: "verified export from previous pod", state: receipt(verifiedExportFile, validExport("old-pod")), status: 200, expectExportAbsent: true},
+		{name: "invalid verified export receipt", state: receipt(verifiedExportFile, map[string]any{}), status: 200, expectExportAbsent: true},
+		{name: "another migration retired", state: receipt("retired.json", map[string]any{}), status: 409},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -150,6 +171,20 @@ func TestUnmountOfPodHoldingNothingForMigrationIsNoOp(t *testing.T) {
 			got := signedTransferCall(t, key)(m, "unmount", map[string]any{"migrationId": "mig-1", "slug": "alice"}, tc.status)
 			if tc.status == 200 && (got["unmounted"] != false || got["migrationId"] != "mig-1" || got["slug"] != "alice") {
 				t.Fatal(got)
+			}
+			exportPath, err := publicationFile(root, "alice", verifiedExportFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.expectExportAbsent {
+				if _, err := os.Lstat(exportPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("stale verified export remained after unmount: %v", err)
+				}
+			}
+			if tc.expectExportKept {
+				if _, err := os.Lstat(exportPath); err != nil {
+					t.Fatalf("live verified export was removed: %v", err)
+				}
 			}
 		})
 	}

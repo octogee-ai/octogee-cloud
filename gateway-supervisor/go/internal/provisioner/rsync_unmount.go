@@ -192,7 +192,7 @@ func (m *MigrationHTTPState) unmountSource(ctx context.Context, slug, migration 
 
 func (m *MigrationHTTPState) holdsNothingFor(slug string) error {
 	paths := []string{filepath.Join(m.Lifecycle.CustomersDir, slug)}
-	for _, name := range []string{"incoming.json", "pre.json", "cancelled.json", "publishing", verifiedExportFile} {
+	for _, name := range []string{"incoming.json", "pre.json", "cancelled.json", "publishing"} {
 		file, err := publicationFile(m.OpenClawDir, slug, name)
 		if err != nil {
 			return err
@@ -204,7 +204,14 @@ func (m *MigrationHTTPState) holdsNothingFor(slug string) error {
 			return staleSource
 		}
 	}
-	return nil
+	_, hasReceipt, err := m.getVerifiedExport(slug)
+	if err != nil {
+		return err
+	}
+	if hasReceipt {
+		return staleSource
+	}
+	return m.deleteVerifiedExport(slug)
 }
 
 func (m *MigrationHTTPState) unmountBuilderSource(ctx context.Context, slug string, source sourcetransferstage.IdentityCustody, current func() error) error {
