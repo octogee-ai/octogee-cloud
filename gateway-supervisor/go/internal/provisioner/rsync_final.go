@@ -102,8 +102,10 @@ func (m *MigrationHTTPState) pushShared(ctx context.Context, p transferRequest, 
 	if err := a.Current(ctx); err != nil {
 		return err
 	}
-	if receipt.version > 0 {
-		m.setVerifiedExport(p.slug, receipt)
+	if receipt.Version > 0 {
+		if err := m.setVerifiedExport(p.slug, receipt); err != nil {
+			return err
+		}
 	}
 	return nil
 }

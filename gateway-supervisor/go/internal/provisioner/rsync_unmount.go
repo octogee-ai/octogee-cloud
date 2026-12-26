@@ -159,8 +159,8 @@ func (m *MigrationHTTPState) unmountSource(ctx context.Context, slug, migration 
 		return false, err
 	}
 	retired := retirement{IdentityCustody: source}
-	if receipt, ok := m.getVerifiedExport(slug); ok && !l.Isolated && receipt.custody.Equal(source) {
-		retired.Agents = receipt.exported
+	if receipt, ok := m.getVerifiedExport(slug); ok && !l.Isolated && receipt.Custody.Equal(source) {
+		retired.Agents = receipt.Exported
 		for id, agent := range retired.Agents {
 			path := filepath.Join(m.OpenClawDir, "agents", id)
 			key, err := dirKey(m.OpenClawDir, path)
@@ -187,7 +187,7 @@ func (m *MigrationHTTPState) unmountSource(ctx context.Context, slug, migration 
 
 func (m *MigrationHTTPState) holdsNothingFor(slug string) error {
 	paths := []string{filepath.Join(m.Lifecycle.CustomersDir, slug)}
-	for _, name := range []string{"incoming.json", "pre.json", "cancelled.json", "publishing"} {
+	for _, name := range []string{"incoming.json", "pre.json", "cancelled.json", "publishing", verifiedExportFile} {
 		file, err := publicationFile(m.OpenClawDir, slug, name)
 		if err != nil {
 			return err

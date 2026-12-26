@@ -124,6 +124,7 @@ func TestUnmountOfPodHoldingNothingForMigrationIsNoOp(t *testing.T) {
 		{"another migration cancelled", receipt("cancelled.json", incomingReceipt{Migration: "mig-0", Gateway: "shared-b", Pod: "new-pod", Slug: "alice"}), 409},
 		{"pre-copy staged", receipt("pre.json", map[string]any{}), 409},
 		{"publication in progress", receipt("publishing", map[string]any{}), 409},
+		{"verified export staged", receipt(verifiedExportFile, map[string]any{}), 409},
 		{"another migration retired", receipt("retired.json", map[string]any{}), 409},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
