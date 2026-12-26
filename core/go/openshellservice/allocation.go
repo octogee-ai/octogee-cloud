@@ -88,12 +88,29 @@ type allocations struct {
 // A malformed JSON timestamp must quarantine only its own allocation.
 // Casting in SQL would abort the entire report. Missing optional fields
 // (confirmation and fence) are normal during provisioning.
-func allocationTime(raw *string) (time.Time, bool) {
+func parseEvidenceTime(raw *string) (time.Time, bool) {
 	if raw == nil {
 		return time.Time{}, true
 	}
-	t, err := time.Parse(time.RFC3339Nano, *raw)
-	return t, err == nil && !t.IsZero()
+	s := *raw
+	const seconds = len("2006-01-02T15:04:05")
+	if len(s) < seconds+1 || len(s) > seconds+10+6 || s[13] != ':' {
+		return time.Time{}, false
+	}
+	// Go accepts a single-digit hour, comma fractions, excess precision
+	// and zone offsets like -00:60. Check these before normalization.
+	zone := len(s) - 1
+	if s[zone] != 'Z' {
+		zone = len(s) - 6
+		if zone < seconds || s[zone+1:zone+3] > "23" || s[zone+4:] > "59" {
+			return time.Time{}, false
+		}
+	}
+	if zone != seconds && (s[seconds] != '.' || zone > seconds+10) {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	return t, err == nil
 }
 
 // Never join controller evidence into a worker's clock or deduplication
@@ -135,10 +152,10 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, o
 		if a.facts > limit {
 			return a, ErrReportLimit
 		}
-		reserved, okReservation := allocationTime(reservation)
-		expires, okExpiry := allocationTime(expiry)
-		confirmed, okConfirmation := allocationTime(confirmation)
-		fenced, okFence := allocationTime(fence)
+		reserved, okReservation := parseEvidenceTime(reservation)
+		expires, okExpiry := parseEvidenceTime(expiry)
+		confirmed, okConfirmation := parseEvidenceTime(confirmation)
+		fenced, okFence := parseEvidenceTime(fence)
 		if !okReservation || !okExpiry || !okConfirmation || !okFence || reserved.IsZero() || !reserved.Before(expires) ||
 			start.InfinityModifier != pgtype.Finite || stop.InfinityModifier != pgtype.Finite || removed.InfinityModifier != pgtype.Finite {
 			a.pending++

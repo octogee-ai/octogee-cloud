@@ -332,14 +332,14 @@ func leaseCutoffMS(expires, fenced time.Time) int64 {
 // Keep report precision consistent with admission. PostgreSQL can round
 // submicrosecond RFC3339 fractions into the next millisecond.
 func lateSessionStop(observed int64, expiry, fence string) bool {
-	expires, err := time.Parse(time.RFC3339Nano, expiry)
-	if err != nil || expires.IsZero() {
+	expires, ok := parseEvidenceTime(&expiry)
+	if !ok || expires.IsZero() {
 		return true
 	}
 	var fenced time.Time
 	if fence != "" {
-		fenced, err = time.Parse(time.RFC3339Nano, fence)
-		if err != nil {
+		fenced, ok = parseEvidenceTime(&fence)
+		if !ok {
 			return true
 		}
 	}

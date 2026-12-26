@@ -71,6 +71,21 @@ func TestControllerAllocationLifecycle(t *testing.T) {
 	check(resumed, q, 1, 0)
 }
 
+func TestSessionEvidenceOffset(t *testing.T) {
+	observed := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC).UnixMilli()
+	for _, valid := range []string{"2026-01-02T12:00:00Z", "2026-01-02T17:30:00.123456789+05:30"} {
+		if lateSessionStop(observed, valid, valid) {
+			t.Fatalf("rejected valid cutoff %q", valid)
+		}
+	}
+	for _, bad := range []string{"2026-01-02T12:00:00-00:60", "2026-01-02T12:00:00-24:00",
+		"2026-01-02T12:00:00,5Z", "2026-01-02T12:00:00.1234567891Z"} {
+		if !lateSessionStop(observed, bad, "") || !lateSessionStop(observed, "2026-01-02T12:00:01Z", bad) {
+			t.Fatalf("accepted malformed cutoff %q", bad)
+		}
+	}
+}
+
 func completedAllocations(t *testing.T) (*Service, Status, Status) {
 	t.Helper()
 	ctx := t.Context()
@@ -106,6 +121,13 @@ func TestInvalidAllocationEvidence(t *testing.T) {
 			check(t)
 		})
 	}
+	t.Run("invalid-offset", func(t *testing.T) {
+		// -00:60 normalizes to -01:00 in time.Parse. Without syntax
+		// validation the shifted expiry would still admit the interval.
+		expiry := p.ExpiresAt.UTC().Format("2006-01-02T15:04:05.999999999") + "-00:60"
+		s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=jsonb_set($2::jsonb,'{expiresAt}',to_jsonb($3::text)) WHERE id=$1", p.PlacementID, p, expiry)
+		check(t)
+	})
 	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=$2 WHERE id=$1", p.PlacementID, p)
 	for _, missing := range []string{"creation", "removal"} {
 		t.Run(missing, func(t *testing.T) {
