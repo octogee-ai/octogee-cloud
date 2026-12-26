@@ -551,10 +551,11 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			return nil, fmt.Errorf("configure sleep driver: %w", drvErr)
 		}
 	}
+	targetGatewayNS := deployments.gatewayNS()
 	sleepSupervisor := &SupervisorSleepClient{
 		PrivateKey: env["FLEET_CONTROLLER_PRIVATE_KEY"],
 		Port:       valueOr(env["FLEET_CONTROLLER_PORT"], "3003"),
-		Namespace:  namespace,
+		Namespace:  targetGatewayNS,
 		Now:        nowFn,
 	}
 	sleepOrchestrator := adminapi.NewSleepWakeOrchestrator(adminapi.SleepWakeOrchestratorDeps{
@@ -562,7 +563,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Driver:         drv,
 		Supervisor:     sleepSupervisor,
 		TryLockGateway: deployments.tryGatewayMutation,
-		Namespace:      namespace,
+		Namespace:      targetGatewayNS,
 		OwnerIdentity:  leaderCfg.Identity,
 		Now:            nowFn,
 		Log:            logFn,
@@ -622,7 +623,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			Supervisor:     sleepSupervisor,
 			WakeGateway:    deployments.wakeGateway,
 			TryLockGateway: deployments.tryGatewayMutation,
-			Namespace:      namespace,
+			Namespace:      targetGatewayNS,
 			OwnerIdentity:  leaderCfg.Identity,
 			IdleSleepMs:    idleSleepMs,
 			Now:            nowFn,

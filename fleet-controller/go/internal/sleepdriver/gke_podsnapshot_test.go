@@ -469,3 +469,288 @@ func TestGKEPodSnapshotDeleteSnapshotIdempotentAndFailsClosed(t *testing.T) {
 		t.Fatal("expected DeleteSnapshot to fail closed on HTTP 500")
 	}
 }
+
+func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
+	t.Run("rejects PodUID mismatch before creating trigger", func(t *testing.T) {
+		var triggerCreated bool
+		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"items": []any{
+						map[string]any{
+							"metadata": map[string]any{"name": "octogee-gateway-gw-1-abc", "uid": "uid-actual"},
+							"status":   map[string]any{"phase": "Running"},
+						},
+					},
+				})
+			case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "podsnapshotmanualtriggers"):
+				triggerCreated = true
+				w.WriteHeader(http.StatusCreated)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		drv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
+			Client:       newFakeKubeClient(t, k8sHandler, "prod"),
+			PollInterval: 2 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = drv.Freeze(context.Background(), GatewaySleepTarget{
+			GatewayID: "gw-1", Namespace: "prod", PodName: "octogee-gateway-gw-1-abc", PodUID: "uid-expected", SleepEpoch: 7,
+		})
+		if err == nil || !strings.Contains(err.Error(), "UID mismatch") {
+			t.Fatalf("Freeze err = %v, want UID mismatch error", err)
+		}
+		if triggerCreated {
+			t.Fatal("PodSnapshotManualTrigger must not be created on PodUID mismatch")
+		}
+	})
+
+	t.Run("rejects rollout when competing ready replacement pod exists regardless of order or preferredPodName", func(t *testing.T) {
+		unreadyExpected := map[string]any{
+			"metadata": map[string]any{"name": "octogee-gateway-gw-roll-old", "uid": "uid-expected"},
+			"status":   map[string]any{"phase": "Running", "podIP": "10.4.2.10"},
+		}
+		readyExpected := map[string]any{
+			"metadata": map[string]any{"name": "octogee-gateway-gw-roll-old", "uid": "uid-expected"},
+			"status": map[string]any{
+				"phase":      "Running",
+				"podIP":      "10.4.2.10",
+				"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+			},
+		}
+		readyOther := map[string]any{
+			"metadata": map[string]any{"name": "octogee-gateway-gw-roll-new", "uid": "uid-other"},
+			"status": map[string]any{
+				"phase":      "Running",
+				"podIP":      "10.4.2.11",
+				"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+			},
+		}
+
+		for _, tc := range []struct {
+			name    string
+			podName string
+			items   []any
+		}{
+			{"unready-expected then ready-other", "", []any{unreadyExpected, readyOther}},
+			{"ready-other then unready-expected", "", []any{readyOther, unreadyExpected}},
+			{"both ready expected-first", "", []any{readyExpected, readyOther}},
+			{"both ready replacement-first", "", []any{readyOther, readyExpected}},
+			{"preferredPodName+expectedUID with competing ready replacement", "octogee-gateway-gw-roll-old", []any{readyExpected, readyOther}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var triggerCreated bool
+				k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+						writeJSONResp(w, http.StatusOK, map[string]any{"items": tc.items})
+					case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "podsnapshotmanualtriggers"):
+						triggerCreated = true
+						w.WriteHeader(http.StatusCreated)
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				})
+				drv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
+					Client:       newFakeKubeClient(t, k8sHandler, "prod"),
+					PollInterval: 2 * time.Millisecond,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = drv.Freeze(context.Background(), GatewaySleepTarget{
+					GatewayID: "gw-roll", Namespace: "prod", PodName: tc.podName, PodUID: "uid-expected", SleepEpoch: 8,
+				})
+				if err == nil || !strings.Contains(err.Error(), "rollout in progress") {
+					t.Fatalf("Freeze err = %v, want rollout fencing error", err)
+				}
+				if triggerCreated {
+					t.Fatal("PodSnapshotManualTrigger must not be created when another ready pod is serving")
+				}
+			})
+		}
+	})
+
+	t.Run("cleans up orphan snapshot only on deterministic 4xx scale rejection", func(t *testing.T) {
+		var mu sync.Mutex
+		var deleted []string
+		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"items": []any{
+						map[string]any{
+							"metadata": map[string]any{"name": "octogee-gateway-gw-2-abc", "uid": "uid-2"},
+							"status":   map[string]any{"phase": "Running"},
+						},
+					},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshotmanualtriggers":
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshotmanualtriggers/snap-gw-2-e9":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"status": map[string]any{"snapshotCreated": map[string]any{"name": "ps-gw-2-9"}},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshots/ps-gw-2-9":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"status": map[string]any{"ready": true},
+				})
+			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-2":
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte("forbidden"))
+			case r.Method == http.MethodDelete:
+				deleted = append(deleted, r.URL.Path)
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		drv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
+			Client:       newFakeKubeClient(t, k8sHandler, "prod"),
+			PollInterval: 2 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = drv.Freeze(context.Background(), GatewaySleepTarget{
+			GatewayID: "gw-2", Namespace: "prod", PodName: "octogee-gateway-gw-2-abc", PodUID: "uid-2", SleepEpoch: 9,
+		})
+		if err == nil {
+			t.Fatal("expected Freeze to fail on 403 scale rejection")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(deleted) != 2 {
+			t.Fatalf("expected cleanup of both PodSnapshot and trigger on deterministic 403 rejection, got %v", deleted)
+		}
+	})
+
+	t.Run("preserves ready snapshot on ambiguous/timed-out scale error even if GET still sees replicas=1", func(t *testing.T) {
+		var mu sync.Mutex
+		var deleted []string
+		// Server still reports replicas=1 when client times out (simulating a delayed
+		// PATCH that commits at the API server moments later).
+		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"items": []any{
+						map[string]any{
+							"metadata": map[string]any{"name": "octogee-gateway-gw-2b-abc", "uid": "uid-2b"},
+							"status":   map[string]any{"phase": "Running"},
+						},
+					},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshotmanualtriggers":
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshotmanualtriggers/snap-gw-2b-e11":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"status": map[string]any{"snapshotCreated": map[string]any{"name": "ps-gw-2b-11"}},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshots/ps-gw-2b-11":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"status": map[string]any{"ready": true},
+				})
+			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-2b":
+				w.WriteHeader(http.StatusGatewayTimeout)
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-2b":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"metadata": map[string]any{"name": "octogee-gateway-gw-2b"},
+					"spec":     map[string]any{"replicas": 1},
+				})
+			case r.Method == http.MethodDelete:
+				deleted = append(deleted, r.URL.Path)
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		drv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
+			Client:       newFakeKubeClient(t, k8sHandler, "prod"),
+			PollInterval: 2 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = drv.Freeze(context.Background(), GatewaySleepTarget{
+			GatewayID: "gw-2b", Namespace: "prod", PodName: "octogee-gateway-gw-2b-abc", PodUID: "uid-2b", SleepEpoch: 11,
+		})
+		if err == nil {
+			t.Fatal("expected Freeze to fail on ambiguous 504 scale error")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(deleted) != 0 {
+			t.Fatalf("expected snapshot preserved on ambiguous 504 scale error, but deleted %v", deleted)
+		}
+	})
+
+	t.Run("preserves ready snapshot when waitForZeroRunningPods times out after scale-to-zero", func(t *testing.T) {
+		var mu sync.Mutex
+		var deleted []string
+		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+				// Pod stays Running before and after Deployment scale-to-zero committed.
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"items": []any{
+						map[string]any{
+							"metadata": map[string]any{"name": "octogee-gateway-gw-3-abc", "uid": "uid-3"},
+							"status":   map[string]any{"phase": "Running"},
+						},
+					},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshotmanualtriggers":
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshotmanualtriggers/snap-gw-3-e10":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"status": map[string]any{"snapshotCreated": map[string]any{"name": "ps-gw-3-10"}},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshots/ps-gw-3-10":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"status": map[string]any{"ready": true},
+				})
+			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-3":
+				writeJSONResp(w, http.StatusOK, map[string]any{})
+			case r.Method == http.MethodDelete:
+				deleted = append(deleted, r.URL.Path)
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		drv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
+			Client:       newFakeKubeClient(t, k8sHandler, "prod"),
+			PollInterval: 5 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		_, err = drv.Freeze(ctx, GatewaySleepTarget{
+			GatewayID: "gw-3", Namespace: "prod", PodName: "octogee-gateway-gw-3-abc", PodUID: "uid-3", SleepEpoch: 10,
+		})
+		if err == nil {
+			t.Fatal("expected Freeze to time out waiting for zero running pods")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(deleted) != 0 {
+			t.Fatalf("expected snapshot preserved after scale-to-zero committed, but deleted %v", deleted)
+		}
+	})
+}

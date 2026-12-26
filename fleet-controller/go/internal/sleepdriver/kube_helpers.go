@@ -67,10 +67,6 @@ func podsCollectionPath(namespace string) string {
 	return "/api/v1/namespaces/" + url.PathEscape(defaultNamespace(namespace)) + "/pods"
 }
 
-func podResourcePath(namespace, podName string) string {
-	return podsCollectionPath(namespace) + "/" + url.PathEscape(podName)
-}
-
 func gatewayPodLabelSelector(gatewayID string) string {
 	return "app=octogee-gateway,gateway-id=" + gatewayID
 }
@@ -111,6 +107,24 @@ func scaleGatewayDeployment(ctx context.Context, client KubeRESTClient, namespac
 	}
 	patch := map[string]any{"spec": spec}
 	return client.PatchJSONMerge(ctx, deploymentPath(namespace, gatewayID), patch, nil)
+}
+
+// isDeterministicKubeRejection reports whether err is a definitive Kubernetes
+// API 4xx rejection proving the mutation was rejected before being applied or
+// queued (400, 403, 422). Ambiguous or concurrent errors (timeouts, network
+// drops, 404 from concurrent Deployment deletion, 409/429, 5xx) return false
+// so callers preserve ready snapshots/checkpoints.
+func isDeterministicKubeRejection(err error) bool {
+	var apiErr *kube.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.StatusCode {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusUnprocessableEntity:
+		return true
+	default:
+		return false
+	}
 }
 
 func extractPodInfo(obj kube.K8sObject) gatewayPodInfo {
@@ -159,37 +173,74 @@ func isPodRunningOrPending(obj kube.K8sObject) bool {
 	}
 }
 
-func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespace, gatewayID, preferredPodName string) (gatewayPodInfo, error) {
+func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespace, gatewayID, preferredPodName, expectedPodUID string) (gatewayPodInfo, error) {
 	ns := defaultNamespace(namespace)
-	if preferredPodName != "" {
-		var pod kube.K8sObject
-		found, err := client.Get(ctx, podResourcePath(ns, preferredPodName), &pod)
-		if err != nil {
-			return gatewayPodInfo{}, fmt.Errorf("get target pod %s/%s: %w", ns, preferredPodName, err)
-		}
-		if found {
-			return extractPodInfo(pod), nil
-		}
-		return gatewayPodInfo{}, fmt.Errorf("target pod %s/%s not found", ns, preferredPodName)
-	}
+	preferredPodName = strings.TrimSpace(preferredPodName)
+	expectedPodUID = strings.TrimSpace(expectedPodUID)
+
 	var list kube.K8sList[kube.K8sObject]
 	if err := client.List(ctx, podsCollectionPath(ns), map[string]string{
 		"labelSelector": gatewayPodLabelSelector(gatewayID),
 	}, &list); err != nil {
 		return gatewayPodInfo{}, fmt.Errorf("list pods for gateway %s: %w", gatewayID, err)
 	}
+
+	var preferredMatch *gatewayPodInfo
+	var readyMatch *gatewayPodInfo
 	var fallback *gatewayPodInfo
+	var competingReady *gatewayPodInfo
 	for _, item := range list.Items {
-		if info, ready := isPodReady(item); ready {
-			return info, nil
+		info := extractPodInfo(item)
+		if _, ready := isPodReady(item); ready {
+			uidDiffers := expectedPodUID != "" && info.UID != expectedPodUID
+			nameDiffers := preferredPodName != "" && info.Name != preferredPodName
+			if uidDiffers || nameDiffers {
+				if competingReady == nil {
+					cp := info
+					competingReady = &cp
+				}
+				continue
+			}
+			if readyMatch == nil {
+				cp := info
+				readyMatch = &cp
+			}
 		}
-		if item.Metadata.DeletionTimestamp == "" && isPodRunningOrPending(item) && fallback == nil {
-			info := extractPodInfo(item)
-			fallback = &info
+		if preferredPodName != "" && info.Name == preferredPodName {
+			if item.Metadata.DeletionTimestamp != "" {
+				return gatewayPodInfo{}, fmt.Errorf("target pod %s/%s is terminating", ns, preferredPodName)
+			}
+			if expectedPodUID != "" && info.UID != expectedPodUID {
+				return gatewayPodInfo{}, fmt.Errorf("target pod %s/%s UID mismatch: got %q, expected %q", ns, preferredPodName, info.UID, expectedPodUID)
+			}
+			cp := info
+			preferredMatch = &cp
+			continue
 		}
+		if preferredPodName == "" && item.Metadata.DeletionTimestamp == "" && isPodRunningOrPending(item) && fallback == nil {
+			if expectedPodUID == "" || info.UID == expectedPodUID {
+				cp := info
+				fallback = &cp
+			}
+		}
+	}
+	if competingReady != nil {
+		return gatewayPodInfo{}, fmt.Errorf("gateway %s rollout in progress in namespace %s: competing ready pod %s (UID %q) conflicts with expected pod %q (UID %q)", gatewayID, ns, competingReady.Name, competingReady.UID, preferredPodName, expectedPodUID)
+	}
+	if preferredPodName != "" {
+		if preferredMatch != nil {
+			return *preferredMatch, nil
+		}
+		return gatewayPodInfo{}, fmt.Errorf("target pod %s/%s not found", ns, preferredPodName)
+	}
+	if readyMatch != nil {
+		return *readyMatch, nil
 	}
 	if fallback != nil {
 		return *fallback, nil
+	}
+	if expectedPodUID != "" {
+		return gatewayPodInfo{}, fmt.Errorf("no active pod with UID %q found for gateway %s in namespace %s", expectedPodUID, gatewayID, ns)
 	}
 	return gatewayPodInfo{}, fmt.Errorf("no active pod found for gateway %s in namespace %s", gatewayID, ns)
 }

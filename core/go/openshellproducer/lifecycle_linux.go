@@ -62,18 +62,30 @@ func RunLifecycle(ctx context.Context, c LifecycleConfig, owner LifecycleOwner) 
 	return source.runLifecycle(ctx, c, owner)
 }
 
+func (c LifecycleConfig) validConfirmation(a Confirmation, seq int64) bool {
+	return a.BootID == c.BootID && a.WorkerID == c.WorkerID && a.Sequence == seq && activity(a.Kind) && a.Realm != "" && a.WorkspaceID != "" && a.UnixMS > 0
+}
+
 func (c LifecycleConfig) observation(ctx context.Context, owner LifecycleOwner, seq int64) (usage.Event, error) {
 	var row usage.Event
 	a, err := owner.Confirmation(ctx, c.BootID, seq)
 	if err != nil {
 		return row, err
 	}
-	if a.BootID != c.BootID || a.WorkerID != c.WorkerID || a.Sequence != seq || !activity(a.Kind) || a.Realm == "" || a.WorkspaceID == "" || a.UnixMS <= 0 {
+	if !c.validConfirmation(a, seq) {
 		return row, errInvalid
 	}
 	p, err := owner.Placement(ctx, a.PlacementID, a.Epoch, seq)
 	if err != nil {
 		return row, err
+	}
+	return c.boundEvent(a, p, seq)
+}
+
+func (c LifecycleConfig) boundEvent(a Confirmation, p pool.Placement, seq int64) (usage.Event, error) {
+	var row usage.Event
+	if !c.validConfirmation(a, seq) {
+		return row, errInvalid
 	}
 	if p.WorkerID != c.WorkerID || p.Realm != a.Realm || p.WorkspaceID != a.WorkspaceID || p.PlacementID != a.PlacementID || p.Epoch != a.Epoch || p.ConfirmedAt.IsZero() || a.UnixMS < p.ConfirmedAt.UnixMilli() {
 		return row, errInvalid
@@ -98,6 +110,12 @@ func (s *Source) runLifecycle(ctx context.Context, c LifecycleConfig, owner Life
 	// between append and the meter's receipt. Never skip a disputed offset.
 	j := s.journal
 	next := j.tail().Last + 1
+	live, _ := owner.(*Owner)
+	if live != nil {
+		if err := live.checkPrefix(c, next-1); err != nil {
+			return err
+		}
+	}
 	for seq := max(int64(1), j.ack.Last); seq < next; seq++ {
 		row, err := c.observation(ctx, owner, seq)
 		if err != nil {
@@ -144,6 +162,18 @@ func (s *Source) runLifecycle(ctx context.Context, c LifecycleConfig, owner Life
 		}
 	}()
 	defer func() { cancel(nil); ln.Close(); <-done; os.Remove(c.Socket) }()
+	if live != nil && live.watch != nil {
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			err := live.watch(ctx, live)
+			if err == nil {
+				err = errInvalid
+			}
+			cancel(err)
+		}()
+		defer func() { cancel(nil); <-stopped }()
+	}
 	for seq := next; ; seq++ {
 		row, err := c.observation(ctx, owner, seq)
 		if ctx.Err() != nil {

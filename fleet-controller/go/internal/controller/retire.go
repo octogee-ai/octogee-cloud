@@ -433,7 +433,7 @@ func (d *deploymentReconciler) cleanupSleepSnapshot(ctx context.Context, gateway
 	}
 	target := sleepdriver.GatewaySleepTarget{
 		GatewayID:   gatewayID,
-		Namespace:   d.namespace,
+		Namespace:   d.gatewayNS(),
 		Release:     snapRelease,
 		PayloadHash: snapHash,
 		SleepEpoch:  ss.SleepEpoch,
