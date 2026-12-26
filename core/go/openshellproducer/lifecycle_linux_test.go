@@ -384,7 +384,39 @@ func TestCollectionPair(t *testing.T) {
 				time.Sleep(20 * time.Millisecond)
 			}
 		}()
-		if err := RunLifecycle(ctx, cfg, f); !errors.Is(err, context.Canceled) {
+		// Couple real owner storage, kernel timestamps, the private socket,
+		// and mTLS delivery. Reopen with a live session, then pause, resume
+		// with a new attempt and close both activities.
+		evidence := privateDir(t)
+		writer, err := OpenOwner(ctx, cfg, evidence, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		confirm := func(o *Owner, a Confirmation) error {
+			a.MonotonicMS, a.UnixMS = 0, 0
+			row, err := o.Witness(a)
+			if err != nil {
+				return err
+			}
+			return o.Confirm(ctx, row)
+		}
+		for _, a := range f.log[:2] {
+			if err := confirm(writer, a); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := RunOwner(ctx, cfg, evidence, f, func(live context.Context, o *Owner) error {
+			for _, a := range f.log[2:] {
+				if err := confirm(o, a); err != nil {
+					return err
+				}
+			}
+			<-live.Done()
+			return live.Err()
+		}); !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
 	case 65532:

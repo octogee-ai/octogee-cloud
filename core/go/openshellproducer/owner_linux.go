@@ -1,0 +1,400 @@
+package openshellproducer
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+
+	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
+)
+
+// PlacementHistory is supplied only by the trusted runtime. Resolve the
+// original placement at the confirmed ordinal, even for a late cleanup.
+// Never resolve against the current owner of a mutable workspace name.
+type PlacementHistory interface {
+	Placement(context.Context, string, uint64, int64) (pool.Placement, error)
+}
+
+// Owner implements LifecycleOwner for one private Linux worker boot.
+// A trusted backend confirms one ordered change at a time. The adapter may
+// read and replay the committed prefix concurrently. Never copy an Owner.
+type Owner struct {
+	mu           sync.Mutex
+	cfg          LifecycleConfig
+	history      PlacementHistory
+	watch        func(context.Context, *Owner) error
+	root         *os.Root
+	lock, events *os.File
+	notify       chan struct{}
+	err          error
+	head         ownerHead
+	index        []recordIndex
+	state        activityState
+}
+
+var _ LifecycleOwner = (*Owner)(nil)
+
+// RunOwner couples one trusted runtime callback stream to one source.
+// watch is called only after the receipt and pending journal agree with
+// committed evidence. It owns admissions, must honor cancellation and
+// must return upon failure. Neither a gateway nor a client calls watch.
+func RunOwner(ctx context.Context, c LifecycleConfig, dir string, history PlacementHistory, watch func(context.Context, *Owner) error) error {
+	if history == nil || watch == nil {
+		return errInvalid
+	}
+	o, err := OpenOwner(ctx, c, dir, history)
+	if err != nil {
+		return err
+	}
+	defer o.Close()
+	o.watch = watch
+	return RunLifecycle(ctx, c, o)
+}
+
+func (o *Owner) checkPrefix(cfg LifecycleConfig, tail int64) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.err != nil || cfg != o.cfg || o.head.Count < tail {
+		return errStorage
+	}
+	return nil
+}
+
+// OpenOwner binds an exclusive log to the actual boot. Use a directory
+// distinct from the source and meter journals. A nil history selects same-boot
+// recovery only. The retained log cannot accept callbacks in this mode.
+func OpenOwner(ctx context.Context, c LifecycleConfig, dir string, history PlacementHistory) (*Owner, error) {
+	uid := uint32(os.Geteuid())
+	boot, err := bootID()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !c.Enabled || !ValidPeerUID(uid) || err != nil || boot != c.BootID || !workerIDPattern.MatchString(c.WorkerID) {
+		return nil, errInvalid
+	}
+	if !filepath.IsAbs(dir) || dir != filepath.Clean(dir) || dir == c.JournalDir || dir == filepath.Dir(c.Socket) || checkParent(dir, uid) != nil {
+		return nil, errInvalid
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, errStorage
+	}
+	lock, err := root.Open(".")
+	if err != nil {
+		root.Close()
+		return nil, errStorage
+	}
+	st, err := lock.Stat()
+	if err != nil || st.Mode().Perm() != 0700 || st.Sys().(*syscall.Stat_t).Uid != uid || syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		lock.Close()
+		root.Close()
+		return nil, errStorage
+	}
+	o := &Owner{cfg: c, history: history, root: root, lock: lock, notify: make(chan struct{})}
+	if err := o.recover(ctx); err != nil {
+		o.Close()
+		return nil, err
+	}
+	return o, nil
+}
+
+func (o *Owner) stop(err error) error {
+	if o.err == nil {
+		o.err = err
+		close(o.notify)
+	}
+	return o.err
+}
+
+func (o *Owner) Close() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.root == nil {
+		return nil
+	}
+	o.stop(errStorage)
+	var err error
+	if o.events != nil {
+		err = o.events.Close()
+	}
+	err = errors.Join(err, o.root.Close(), o.lock.Close())
+	o.root = nil
+	return err
+}
+
+// Witness timestamps a confirmed backend transition immediately, before
+// placement lookup or delivery. The backend retains the returned evidence
+// until Confirm succeeds. Retries must not sample a new time.
+func (o *Owner) Witness(a Confirmation) (Confirmation, error) {
+	elapsed, offset, err := clockReader(linuxClock).sample()
+	if err != nil {
+		return Confirmation{}, err
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.err != nil {
+		return Confirmation{}, o.err
+	}
+	if o.history == nil || a.BootID != o.cfg.BootID || a.WorkerID != o.cfg.WorkerID || a.Sequence != o.head.Count+1 || a.UnixMS != 0 || a.MonotonicMS != 0 || !activity(a.Kind) {
+		return Confirmation{}, errInvalid
+	}
+	if o.head.Count > 0 {
+		if !matchesClock(o.state.offset, offset) {
+			return Confirmation{}, ErrClockOffset
+		}
+		offset = o.state.offset
+	}
+	a.MonotonicMS, a.UnixMS = elapsed, offset+elapsed
+	return a, nil
+}
+
+// Confirm commits an ordered authoritative callback and its independent
+// placement snapshot together. No gateway, user, CLI or socket supplies it.
+func (o *Owner) Confirm(ctx context.Context, a Confirmation) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if o.history == nil || a.Sequence <= 0 || a.WorkerID != o.cfg.WorkerID || a.BootID != o.cfg.BootID || a.Epoch == 0 || !activity(a.Kind) || !bootIDPattern.MatchString(a.PlacementID) {
+		return errInvalid
+	}
+	o.mu.Lock()
+	if o.err != nil || a.Sequence != o.head.Count+1 {
+		defer o.mu.Unlock()
+		return o.replay(a)
+	}
+	o.mu.Unlock()
+
+	p, err := o.history.Placement(ctx, a.PlacementID, a.Epoch, a.Sequence)
+	if err != nil {
+		return err
+	}
+	// Store only the authoritative fields needed for attribution.
+	p = pool.Placement{
+		PlacementID: p.PlacementID, WorkerID: p.WorkerID, Realm: p.Realm, WorkspaceID: p.WorkspaceID,
+		Epoch: p.Epoch, TenantID: p.TenantID, BuilderID: p.BuilderID, Phase: p.Phase,
+		ConfirmedAt: p.ConfirmedAt.UTC(), ExpiresAt: p.ExpiresAt.UTC(), FencedAt: p.FencedAt.UTC(),
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if o.err != nil || a.Sequence != o.head.Count+1 {
+		return o.replay(a)
+	}
+	elapsed, offset, err := clockReader(linuxClock).sample()
+	if err != nil {
+		return err
+	}
+	if a.MonotonicMS > elapsed || !matchesClock(offset, a.UnixMS-a.MonotonicMS) {
+		return ErrClockOffset
+	}
+	return o.append(ownerRecord{a, p})
+}
+
+func (o *Owner) replay(a Confirmation) error {
+	if o.err != nil {
+		return o.err
+	}
+	if a.Sequence > o.head.Count {
+		return errInvalid
+	}
+	r, err := o.read(a.Sequence)
+	if err != nil {
+		return o.stop(err)
+	}
+	if r.Change != a {
+		return errInvalid
+	}
+	return nil
+}
+
+// Confirmation waits only for the next ordinal. A gap is never live tail.
+func (o *Owner) Confirmation(ctx context.Context, boot string, seq int64) (Confirmation, error) {
+	for {
+		o.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			o.mu.Unlock()
+			return Confirmation{}, err
+		}
+		if o.err != nil {
+			err := o.err
+			o.mu.Unlock()
+			return Confirmation{}, err
+		}
+		if boot != o.cfg.BootID || seq < 1 || seq > o.head.Count+1 {
+			o.mu.Unlock()
+			return Confirmation{}, errInvalid
+		}
+		if seq <= o.head.Count {
+			defer o.mu.Unlock()
+			row, err := o.read(seq)
+			if err != nil {
+				return Confirmation{}, o.stop(err)
+			}
+			return row.Change, nil
+		}
+		notify := o.notify
+		o.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return Confirmation{}, ctx.Err()
+		case <-notify:
+		}
+	}
+}
+
+func (o *Owner) Placement(ctx context.Context, id string, epoch uint64, seq int64) (pool.Placement, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return pool.Placement{}, err
+	}
+	if o.err != nil {
+		return pool.Placement{}, o.err
+	}
+	if seq < 1 || seq > o.head.Count {
+		return pool.Placement{}, errInvalid
+	}
+	r, err := o.read(seq)
+	if err != nil {
+		return pool.Placement{}, o.stop(err)
+	}
+	if r.Binding.PlacementID != id || r.Binding.Epoch != epoch {
+		return pool.Placement{}, errInvalid
+	}
+	return r.Binding, nil
+}
+
+// OwnerStatus counts evidence, not time. AvailableStarts reserves one
+// matching stop for every live activity. The runtime serializes admission
+// against this budget, including its own not-yet-confirmed transitions.
+type OwnerStatus struct {
+	Confirmed, RunningWorkloads, OpenSessions, AvailableStarts int64
+}
+
+func (o *Owner) status() OwnerStatus {
+	s := OwnerStatus{Confirmed: o.head.Count, RunningWorkloads: int64(len(o.state.workloads)), OpenSessions: int64(len(o.state.sessions))}
+	s.AvailableStarts = (maxRecords - s.Confirmed - s.RunningWorkloads - s.OpenSessions) / 2
+	return s
+}
+
+// Status is an instantaneous snapshot and never grants permission to start.
+func (o *Owner) Status() (OwnerStatus, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.err != nil {
+		return OwnerStatus{}, o.err
+	}
+	return o.status(), nil
+}
+
+type ownerKey = [sha256.Size]byte
+type leaseState struct {
+	binding ownerKey
+	fenced  bool
+}
+type activeWork struct {
+	attempt  ownerKey
+	sessions int
+}
+type activityState struct {
+	elapsed, offset int64
+	placements      map[ownerKey]leaseState
+	attempts        map[ownerKey]struct{}
+	workloads       map[ownerKey]activeWork
+	sessions        map[ownerKey]ownerKey
+}
+
+// All IDs here have already passed the visible ASCII wire contract.
+func identity(parts ...string) ownerKey {
+	h := sha256.New()
+	for _, v := range parts {
+		h.Write([]byte(v))
+		h.Write([]byte{0})
+	}
+	return ownerKey(h.Sum(nil))
+}
+
+func isOpening(kind string) bool { return kind == usage.WorkloadStart || kind == usage.SessionStart }
+
+// Apply only fully validated transitions. A session belongs to a running
+// workload. Pause is a confirmed stop. Resume must use a new attempt.
+func (s *activityState) apply(c LifecycleConfig, r ownerRecord, seq int64) error {
+	a, p := r.Change, r.Binding
+	if _, err := c.boundEvent(a, p, seq); err != nil {
+		return err
+	}
+	if !bootIDPattern.MatchString(a.Realm) || !bootIDPattern.MatchString(a.WorkspaceID) || a.MonotonicMS < s.elapsed || seq > 1 && a.UnixMS-a.MonotonicMS != s.offset {
+		return errInvalid
+	}
+	if s.placements == nil {
+		s.placements = make(map[ownerKey]leaseState)
+		s.attempts = make(map[ownerKey]struct{})
+		s.workloads = make(map[ownerKey]activeWork)
+		s.sessions = make(map[ownerKey]ownerKey)
+	}
+	placement := identity(p.PlacementID)
+	b := identity(p.TenantID, p.BuilderID, p.WorkerID, p.Realm, p.WorkspaceID, p.ConfirmedAt.UTC().String(), fmt.Sprint(p.Epoch))
+	prior, known := s.placements[placement]
+	fenced := p.Phase != "active" || !p.FencedAt.IsZero()
+	if known && (prior.binding != b || prior.fenced && !fenced) {
+		return errInvalid
+	}
+	isStart := isOpening(a.Kind)
+	if isStart && fenced {
+		return errInvalid
+	}
+	work := identity(a.PlacementID, a.WorkloadID)
+	session := identity(a.PlacementID, a.SessionID)
+	activity := "workload"
+	if a.SessionID != "" {
+		activity = "session"
+	}
+	attempt := identity(a.PlacementID, activity, a.AttemptID)
+	if _, seen := s.attempts[attempt]; isStart && seen {
+		return errInvalid
+	}
+	w, running := s.workloads[work]
+	switch a.Kind {
+	case usage.WorkloadStart:
+		if running {
+			return errInvalid
+		}
+		s.workloads[work] = activeWork{attempt: attempt}
+	case usage.WorkloadStop:
+		if !running || w.attempt != attempt || w.sessions != 0 {
+			return errInvalid
+		}
+		delete(s.workloads, work)
+	case usage.SessionStart:
+		if _, active := s.sessions[session]; !running || active {
+			return errInvalid
+		}
+		s.sessions[session] = identity(a.WorkloadID, a.AttemptID)
+		w.sessions++
+		s.workloads[work] = w
+	case usage.SessionStop:
+		saved, active := s.sessions[session]
+		if !running || !active || saved != identity(a.WorkloadID, a.AttemptID) {
+			return errInvalid
+		}
+		delete(s.sessions, session)
+		w.sessions--
+		s.workloads[work] = w
+	default:
+		return errInvalid
+	}
+	s.placements[placement] = leaseState{binding: b, fenced: fenced}
+	if isStart {
+		s.attempts[attempt] = struct{}{}
+	}
+	s.elapsed, s.offset = a.MonotonicMS, a.UnixMS-a.MonotonicMS
+	return nil
+}

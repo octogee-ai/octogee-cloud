@@ -229,8 +229,11 @@ func (j *Journal) ensureReserve() error {
 }
 
 func (j *Journal) writeAtomic(name string, body []byte) error {
-	tmp := j.scratch()
-	f, err := j.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	return writePrivate(j.root, j.lock, j.scratch(), name, body)
+}
+
+func writePrivate(root *os.Root, lock *os.File, tmp, name string, body []byte) error {
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
@@ -254,18 +257,20 @@ func (j *Journal) writeAtomic(name string, body []byte) error {
 		// This is a provisional checkpoint. Publish only after a 204.
 		return nil
 	}
-	if err = j.root.Rename(tmp, name); err != nil {
+	if err = root.Rename(tmp, name); err != nil {
 		return err
 	}
-	return j.lock.Sync()
+	return lock.Sync()
 }
 
-func (j *Journal) load(name string) ([]byte, error) {
-	st, err := j.root.Lstat(name)
+func (j *Journal) load(name string) ([]byte, error) { return loadPrivate(j.root, name) }
+
+func loadPrivate(root *os.Root, name string) ([]byte, error) {
+	st, err := root.Lstat(name)
 	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Size() > maxBody+sha256.Size {
 		return nil, errStorage
 	}
-	b, err := j.root.ReadFile(name)
+	b, err := root.ReadFile(name)
 	if err != nil || len(b) <= sha256.Size || sha256.Sum256(b[sha256.Size:]) != [sha256.Size]byte(b[:sha256.Size]) {
 		return nil, errStorage
 	}
