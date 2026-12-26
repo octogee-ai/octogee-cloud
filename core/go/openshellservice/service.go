@@ -122,7 +122,7 @@ CREATE INDEX IF NOT EXISTS os_workspace ON openshell_test.placements
 CREATE INDEX IF NOT EXISTS os_pending ON openshell_test.placements(retry_after,id)
  WHERE body->>'phase' IN ('reserved','fenced') AND removed_at IS NULL;
 CREATE INDEX IF NOT EXISTS os_leased ON openshell_test.placements ((body->>'phase'))
- WHERE body->>'phase' IN ('reserved','active');
+ WHERE body->>'phase' IN ('held','reserved','active');
 -- Match fenced removal's placement-before-guard write order.
 -- Keep this SHARE lock before allocationSchema. Even when the index
 -- exists it lets in-flight guard inserts finish their allocation trigger
@@ -294,7 +294,7 @@ func (s *Service) Command(ctx context.Context, c pool.Command) (pool.Result, err
 		}
 	case "renew":
 		return s.reconcile(ctx, c.PlacementID, &c)
-	case "configure", "drain", "retire", "release", "sweep", "reserve":
+	case "configure", "drain", "retire", "release", "sweep", "reserve", "admit":
 	default:
 		return pool.Result{}, pool.ErrInvalid
 	}
@@ -424,14 +424,14 @@ func (s *Service) transitionAt(ctx context.Context, tx pgx.Tx, c pool.Command, o
 	query := "SELECT body FROM openshell_test.placements WHERE id=$1"
 	args := []any{c.PlacementID}
 	switch c.Op {
-	case "renew", "confirm", "release":
+	case "renew", "confirm", "release", "admit":
 		query += " FOR UPDATE"
 	case "reserve":
 		name := pool.WorkspaceName(c.AgentID)
 		query += ` OR id=(SELECT id FROM openshell_test.placements WHERE body->>'workspaceName'=$2 ORDER BY (body->>'epoch')::numeric DESC LIMIT 1)`
 		args = append(args, name)
 	case "drain", "sweep":
-		query = `SELECT body FROM openshell_test.placements WHERE body->>'phase' IN ('reserved','active')`
+		query = `SELECT body FROM openshell_test.placements WHERE body->>'phase' IN ('held','reserved','active')`
 		args = nil
 		if c.Op == "drain" {
 			query += " AND body->>'workerId'=$1"
@@ -495,7 +495,7 @@ func (s *Service) transitionAt(ctx context.Context, tx pgx.Tx, c pool.Command, o
 			state.Latest[p.WorkspaceName] = p.PlacementID
 		}
 		state.Placements[p.PlacementID] = p
-		if p.Phase == "active" || p.Phase == "reserved" {
+		if p.Phase == "active" || p.Phase == "reserved" || p.Phase == "held" {
 			state.Leased[p.PlacementID] = true
 		}
 	}

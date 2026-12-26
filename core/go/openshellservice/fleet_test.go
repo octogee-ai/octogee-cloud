@@ -39,8 +39,18 @@ func TestFleetClaimFencesLateReservation(t *testing.T) {
 	}
 	current, err := s.Command(ctx, claim)
 	requireOK(t, err)
-	if p := current.Placement; p == nil || p.PlacementID != c.PlacementID || p.FleetBinding != c.FleetBinding || p.Phase != "reserved" {
+	if p := current.Placement; p == nil || p.PlacementID != c.PlacementID || p.FleetBinding != c.FleetBinding || p.Phase != "held" {
 		t.Fatalf("lost placement %+v", p)
+	}
+	s.mustExec(t, ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{expiresAt}',to_jsonb(clock_timestamp()-interval '1 second')) WHERE id=$1`, c.PlacementID)
+	admit := c
+	admit.Op, admit.WorkerID, admit.Realm, admit.FleetClaim = "admit", current.Placement.WorkerID, current.Placement.Realm, current.FleetClaim
+	if _, err := s.Command(ctx, admit); !errors.Is(err, pool.ErrStale) {
+		t.Fatalf("expired hold admitted: %v", err)
+	}
+	s.mustCommand(t, ctx, pool.Command{Op: "sweep"})
+	if st, err := s.Inspect(ctx, c.PlacementID); err != nil || st.Placement.Phase != "fenced" {
+		t.Fatalf("abandoned hold not fenced: %+v, %v", st, err)
 	}
 	claim.BuilderID = "another"
 	if _, err := s.Command(ctx, claim); !errors.Is(err, pool.ErrConflict) {
@@ -57,6 +67,18 @@ func TestFleetLeaseRequiresFleetBinding(t *testing.T) {
 	requireOK(t, err)
 	c.FleetBinding, c.FleetClaim = "generation", claim.FleetClaim
 	s.mustCommand(t, ctx, c)
+	if held, err := s.Command(ctx, ask); err != nil {
+		t.Fatal(err)
+	} else if held.Placement == nil || held.Placement.Phase != "held" {
+		t.Fatal("reservation bypassed hold")
+	} else {
+		if err := s.Reconcile(ctx, c.PlacementID); err == nil {
+			t.Fatal("held placement reached provider")
+		}
+		admit := c
+		admit.Op, admit.FleetClaim, admit.WorkerID, admit.Realm = "admit", held.FleetClaim, held.Placement.WorkerID, held.Placement.Realm
+		s.mustCommand(t, ctx, admit)
+	}
 	requireOK(t, s.Reconcile(ctx, c.PlacementID))
 	status, err := s.Inspect(ctx, c.PlacementID)
 	requireOK(t, err)
@@ -71,6 +93,13 @@ func TestFleetLeaseRequiresFleetBinding(t *testing.T) {
 	newer, err := s.Command(ctx, ask)
 	requireOK(t, err)
 	c.FleetClaim = newer.FleetClaim
+	t.Run("old-intent", func(t *testing.T) {
+		stale := c
+		stale.FleetClaim = older.FleetClaim
+		if _, err := s.guardLease(ctx, &stale, s.withGuardLock); !errors.Is(err, pool.ErrStale) {
+			t.Fatalf("stale claim obtained renewal intent: %v", err)
+		}
+	})
 	for _, binding := range []string{"", "wrong"} {
 		wrong := c
 		wrong.FleetBinding = binding
@@ -86,6 +115,13 @@ func TestFleetLeaseRequiresFleetBinding(t *testing.T) {
 	if _, err := s.Command(ctx, delayed); !errors.Is(err, pool.ErrStale) {
 		t.Fatalf("delayed release fenced fresh lease: %v", err)
 	}
+	t.Run("unbound-release", func(t *testing.T) {
+		unbound := delayed
+		unbound.FleetClaim, unbound.FleetBinding = "", ""
+		if _, err := s.Command(ctx, unbound); !errors.Is(err, pool.ErrStale) {
+			t.Fatalf("unbound release fenced fleet placement: %v", err)
+		}
+	})
 	current, err := s.Command(ctx, ask)
 	requireOK(t, err)
 	if current.Placement.Phase != "active" || !current.Placement.ExpiresAt.Equal(r.Placement.ExpiresAt) {

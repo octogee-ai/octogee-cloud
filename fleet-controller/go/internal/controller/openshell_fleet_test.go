@@ -110,13 +110,49 @@ func TestPostgresFleetWorkspaceLifecycle(t *testing.T) {
 		}
 		apply(pool.Command{Op: "verify", WorkerID: q.WorkerID, Realm: q.Realm, PlacementID: q.PlacementID, Epoch: q.Epoch, Receipt: &pool.Receipt{ID: "proof", WorkerID: q.WorkerID, Realm: q.Realm, PlacementID: q.PlacementID, Epoch: q.Epoch, WorkspaceName: q.WorkspaceName, WorkspaceID: q.WorkspaceID, VerifiedAt: now, AdminScope: true, Complete: true, Absent: true, Quiesced: true}})
 	}
+	t.Run("owner-mismatch", func(t *testing.T) {
+		wrong := owner
+		wrong.UID = "mistyped"
+		_ = d.reconcileFleetOwner(ctx, wrong)
+		if len(seen) != 0 {
+			t.Fatal("mistyped owner claimed workspace")
+		}
+	})
 	tick()
+	if p().Phase != "held" {
+		t.Fatal("reserve bypassed admission")
+	}
+	// A crash before dispatch and a lost reply after dispatch both
+	// converge through a fresh claim without duplicating the reservation.
+	for _, dispatched := range []bool{false, true} {
+		f.command = func(ctx context.Context, c pool.Command) (pool.Result, error) {
+			if c.Op != "admit" {
+				return command(ctx, c)
+			}
+			u, err := db.Users.Get(ctx, uid)
+			check(err)
+			var enrolled fleetEnrollment
+			check(json.Unmarshal([]byte(u.OpenShellFleetScope), &enrolled))
+			if enrolled.Pins[fleetHash(agent)].Epoch != 1 {
+				t.Fatal("admission before durable pin")
+			}
+			if dispatched {
+				_, err = command(ctx, c)
+				check(err)
+			}
+			return pool.Result{}, errFleetWait
+		}
+		if err := d.fleetTick(ctx); !errors.Is(err, errFleetWait) {
+			t.Fatalf("admit interruption: %v", err)
+		}
+	}
+	f.command = command
 	first := p()
 	if first.Phase != "reserved" || first.TenantID != "tenant-x" || first.GatewayID != gateway || first.Epoch != 1 {
 		t.Fatalf("bad reserve %+v", first)
 	}
 	tick()
-	if len(seen) != 3 {
+	if len(seen) != 6 {
 		t.Fatalf("unexpected actions %v", seen)
 	}
 	apply(pool.Command{Op: "confirm", WorkerID: "node", Realm: "realm", PlacementID: first.PlacementID, Epoch: 1, WorkspaceID: "one"})
@@ -129,6 +165,17 @@ func TestPostgresFleetWorkspaceLifecycle(t *testing.T) {
 	if !p().ExpiresAt.After(first.ExpiresAt) {
 		t.Fatal("active lease not renewed")
 	}
+	t.Run("lost-placement", func(t *testing.T) {
+		c := userCleanup{UID: uid, Slug: slug, AgentIDs: []string{agent}}
+		u, err := db.Users.Get(ctx, uid)
+		check(err)
+		held := state.Latest[pool.WorkspaceName(agent)]
+		delete(state.Latest, pool.WorkspaceName(agent))
+		defer func() { state.Latest[pool.WorkspaceName(agent)] = held }()
+		if err := d.fleetErasure(ctx, c, u.OpenShellFleetScope); err == nil {
+			t.Fatal("erasure accepted rolled-back vacancy")
+		}
+	})
 	_, err := db.SleepState.EnsureAwake(ctx, gateway, "noop", "", 1)
 	check(err)
 	epoch, err := db.SleepState.BeginSleepPrep(ctx, gateway, "operator", 2, 1000)
@@ -141,9 +188,25 @@ func TestPostgresFleetWorkspaceLifecycle(t *testing.T) {
 	tick()
 	verify()
 	tick()
+	if p().Phase != "held" {
+		t.Fatal("wake bypassed admission")
+	}
+	tick()
 	if p().Epoch != 2 || p().Phase != "reserved" {
 		t.Fatalf("wake did not replace placement %+v", p())
 	}
+	t.Run("older-receipt", func(t *testing.T) {
+		u, err := db.Users.Get(ctx, uid)
+		check(err)
+		c := userCleanup{UID: uid, Slug: slug, AgentIDs: []string{agent}}
+		name := pool.WorkspaceName(agent)
+		latest := state.Latest[name]
+		state.Latest[name] = first.PlacementID
+		defer func() { state.Latest[name] = latest }()
+		if err := d.fleetErasure(ctx, c, u.OpenShellFleetScope); err == nil {
+			t.Fatal("previous receipt authorized erasure")
+		}
+	})
 	attach("shared-new", 1)
 	check(db.Gateways.DeleteAssignment(ctx, gateway, uid, nil))
 	tick()
@@ -208,6 +271,8 @@ func TestPostgresFleetErasureRequiresVerifiedScope(t *testing.T) {
 		return pool.Result{FleetClaim: "claim", FleetScope: "realm", Placement: p, FleetVacant: p == nil}, nil
 	}}
 	intents, scope, err := f.claim(ctx, owner)
+	check(err)
+	scope, err = fleetMarker("", scope, intents)
 	check(err)
 	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "enroll-test"}, func(tx *platformstate.Store) error { return tx.Users.ChangeFleetEnrollment(ctx, uid, "", scope) }))
 	if _, err := db.Pool().Exec(ctx, "DELETE FROM "+db.Schema()+".users WHERE uid=$1", uid); err == nil {

@@ -115,6 +115,17 @@ func (s *Service) guardLease(ctx context.Context, c *pool.Command, run admission
 		// Compare fleet ownership before admitting any provider observation.
 		owner := map[string]string{}
 		if c.FleetBinding != "" {
+			// Serialize admission with claim rotation. The commit-time
+			// check below still fences a takeover during the provider call.
+			var current bool
+			err := tx.QueryRow(ctx, `SELECT true FROM openshell_test.fleet_claims WHERE workspace=$1 AND token=$2 FOR UPDATE`,
+				pool.WorkspaceName(c.AgentID), fleetDigest(*c, c.FleetClaim)).Scan(&current)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return pool.ErrStale
+			}
+			if err != nil {
+				return err
+			}
 			owner = map[string]string{"tenantId": c.TenantID, "builderId": c.BuilderID, "agentId": c.AgentID, "gatewayId": c.GatewayID}
 		}
 		tag, err := tx.Exec(ctx, `INSERT INTO openshell_test.lease_intents(placement,token,blocked)

@@ -24,6 +24,60 @@ type fleetIntent struct {
 	binding  string
 }
 
+// Preserve the last generation eligible for provider work in platform
+// state. Pool rollback must never turn a lost placement into vacancy or
+// make a receipt for a previous generation cover a newer admission.
+type fleetPin struct {
+	Epoch    uint64 `json:"epoch"`
+	Identity string `json:"identity"`
+}
+
+type fleetEnrollment struct {
+	Scope string              `json:"scope"`
+	Pins  map[string]fleetPin `json:"pins"`
+}
+
+func fleetMarker(current, scope string, intents []fleetIntent) (string, error) {
+	state := fleetEnrollment{Scope: scope, Pins: map[string]fleetPin{}}
+	if current != "" {
+		var old fleetEnrollment
+		if json.Unmarshal([]byte(current), &old) != nil || old.Scope != scope || old.Pins == nil {
+			return "", errOpenShellCleanupScope
+		}
+		state = old
+	}
+	for _, in := range intents {
+		key := fleetHash(in.identity.AgentID)
+		prior := state.Pins[key]
+		p := in.claim.Placement
+		if p == nil {
+			if prior.Epoch != 0 {
+				return "", errFleetWait
+			}
+			continue
+		}
+		pin := fleetPin{Epoch: p.Epoch, Identity: fleetHash(p.PlacementID, p.WorkerID, p.Realm, p.FleetBinding, p.GatewayID, p.ReservedAt)}
+		if p.Epoch < prior.Epoch || p.Epoch == prior.Epoch && pin != prior {
+			return "", errFleetWait
+		}
+		if p.Epoch > prior.Epoch {
+			switch p.Phase {
+			case "held":
+				if in.binding != "" {
+					state.Pins[key] = pin
+				}
+			case "fenced", "verified":
+				// An unadmitted hold may have expired while fleet was down.
+				// Its absence still requires a verifier, checked by the caller.
+			default:
+				return "", errFleetWait
+			}
+		}
+	}
+	data, err := json.Marshal(state)
+	return string(data), err
+}
+
 // Invalidate outstanding reserve requests BEFORE reading authoritative
 // assignments. An old leader cannot recreate a workspace after an absence
 // check. The claim and a concurrent reserve serialize in the pool database.
@@ -59,6 +113,12 @@ func (d *deploymentReconciler) fleetTick(ctx context.Context) error {
 }
 
 func (d *deploymentReconciler) reconcileFleetOwner(ctx context.Context, o fleetOwner) error {
+	// A claim permanently binds even a vacant workspace. Reject mistaken
+	// owners before touching the pool, then reread eligibility after claiming.
+	owner, err := d.store.Users.Get(ctx, o.UID)
+	if err != nil || owner == nil || value(owner.Slug) != o.Slug || !owner.Admitted {
+		return err
+	}
 	intents, scope, err := d.fleet.claim(ctx, o)
 	if err != nil {
 		return err
@@ -74,23 +134,23 @@ func (d *deploymentReconciler) reconcileFleetOwner(ctx context.Context, o fleetO
 		if err != nil {
 			return err
 		}
-		if u != nil && u.OpenShellFleetScope != "" && u.OpenShellFleetScope != scope {
+		if u == nil || value(u.Slug) != o.Slug {
 			return errOpenShellCleanupScope
 		}
-		if d.fleet.Drain {
-			return nil
+		if !d.fleet.Drain && u.Gateway != nil && u.Admitted && u.OpenClaw.Status == "complete" &&
+			(u.AccountLifecycle == nil || u.AccountLifecycle.Status == "active" && u.AccountLifecycle.DeletionID == "") &&
+			u.Fences.Migration == nil && u.Fences.ComputerRecovery == nil && u.Fences.RestoreFence == nil && !u.Fences.RuntimeResetPending() {
+			if err := readFleetAssignment(ctx, tx, o, u.Gateway.GatewayID, d.now(), intents); err != nil {
+				return err
+			}
 		}
-		if u == nil || u.Gateway == nil || value(u.Slug) != o.Slug || !u.Admitted || u.OpenClaw.Status != "complete" ||
-			u.AccountLifecycle != nil && (u.AccountLifecycle.Status != "active" || u.AccountLifecycle.DeletionID != "") ||
-			u.Fences.Migration != nil || u.Fences.ComputerRecovery != nil || u.Fences.RestoreFence != nil || u.Fences.RuntimeResetPending() {
-			return nil
-		}
-		if err := readFleetAssignment(ctx, tx, o, u.Gateway.GatewayID, d.now(), intents); err != nil {
+		marker, err := fleetMarker(u.OpenShellFleetScope, scope, intents)
+		if err != nil {
 			return err
 		}
 		for _, intent := range intents {
-			if u.OpenShellFleetScope == "" && intent.binding != "" {
-				return tx.Users.ChangeFleetEnrollment(ctx, o.UID, "", scope)
+			if intent.binding != "" && marker != u.OpenShellFleetScope {
+				return tx.Users.ChangeFleetEnrollment(ctx, o.UID, u.OpenShellFleetScope, marker)
 			}
 		}
 		return nil
@@ -193,10 +253,12 @@ func (f *fleetPool) drive(ctx context.Context, in fleetIntent, now time.Time) er
 				return errFleetWait
 			}
 			epoch = p.Epoch + 1
-		case "reserved", "active":
+		case "held", "reserved", "active":
 			c.WorkerID, c.Realm, c.GatewayID, c.Epoch, c.PlacementID, c.FleetBinding = p.WorkerID, p.Realm, p.GatewayID, p.Epoch, p.PlacementID, p.FleetBinding
 			if in.binding == "" || in.binding != p.FleetBinding || in.identity.GatewayID != p.GatewayID || p.Resources != f.Resources || p.Region != f.Region || !p.ExpiresAt.After(now) {
 				c.Op = "release"
+			} else if p.Phase == "held" {
+				c.Op = "admit"
 			} else {
 				if p.Phase == "reserved" || p.ExpiresAt.Sub(now) > 80*time.Second {
 					return nil
@@ -241,8 +303,8 @@ func (d *deploymentReconciler) fleetErasure(ctx context.Context, c userCleanup, 
 		if err != nil {
 			return err
 		}
-		if marker != scope {
-			return errOpenShellCleanupScope
+		if _, err := fleetMarker(marker, scope, intents); err != nil {
+			return err
 		}
 		var pending bool
 		for _, in := range intents {

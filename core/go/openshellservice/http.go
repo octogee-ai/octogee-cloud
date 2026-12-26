@@ -389,7 +389,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
-		} else if c.Op == "claim" || c.FleetClaim != "" || c.FleetBinding != "" {
+		} else if c.Op == "claim" || c.Op == "admit" || c.FleetClaim != "" || c.FleetBinding != "" {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -397,7 +397,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch c.Op {
 		case "renew":
 			operation, writers = h.renewal, h.renewalWriters
-		case "claim", "configure", "register", "reserve", "release", "drain", "retire", "sweep":
+		case "claim", "admit", "configure", "register", "reserve", "release", "drain", "retire", "sweep":
 		default:
 			w.WriteHeader(http.StatusForbidden)
 			return

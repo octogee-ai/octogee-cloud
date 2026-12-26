@@ -185,7 +185,7 @@ func (s *State) Apply(c Command, now time.Time) (Result, error) {
 		return s.worker(c, now)
 	case "reserve":
 		return s.reserve(c, now)
-	case "confirm", "renew", "release", "verify":
+	case "admit", "confirm", "renew", "release", "verify":
 		return s.transition(c, now)
 	case "sweep":
 		n := s.fence(now, "")
@@ -327,6 +327,11 @@ func (s *State) reserve(c Command, now time.Time) (Result, error) {
 	p := Placement{FleetBinding: c.FleetBinding, PlacementID: c.PlacementID, WorkerID: w.WorkerID, Realm: w.Realm, Region: w.Region, Epoch: c.Epoch,
 		TenantID: c.TenantID, BuilderID: c.BuilderID, AgentID: c.AgentID, GatewayID: c.GatewayID,
 		WorkspaceName: name, Phase: "reserved", Resources: c.Resources, ReservedAt: now, ExpiresAt: now.Add(LeaseDuration)}
+	// No provider may observe a held reservation until the fleet first
+	// pins this exact epoch, worker and realm outside the pool database.
+	if c.FleetBinding != "" {
+		p.Phase = "held"
+	}
 	w.Used = w.Used.add(c.Resources, 1)
 	s.Workers[w.WorkerID] = w
 	s.TenantUsed[c.TenantID] = used.add(c.Resources, 1)
@@ -339,20 +344,28 @@ func (s *State) reserve(c Command, now time.Time) (Result, error) {
 
 func (s *State) transition(c Command, now time.Time) (Result, error) {
 	p, ok := s.Placements[c.PlacementID]
-	if !ok || (c.Op == "renew" || c.FleetBinding != "") && p.FleetBinding != c.FleetBinding || p.WorkerID != c.WorkerID || p.Realm != c.Realm || p.Epoch != c.Epoch ||
+	if !ok || (c.Op == "renew" || c.Op == "release" || c.Op == "admit" || c.FleetBinding != "") && p.FleetBinding != c.FleetBinding || p.WorkerID != c.WorkerID || p.Realm != c.Realm || p.Epoch != c.Epoch ||
 		c.TenantID != "" && c.TenantID != p.TenantID || c.BuilderID != "" && c.BuilderID != p.BuilderID ||
 		c.AgentID != "" && c.AgentID != p.AgentID || c.GatewayID != "" && c.GatewayID != p.GatewayID ||
 		c.Region != "" && c.Region != p.Region || c.Op != "confirm" && c.WorkspaceID != "" && c.WorkspaceID != p.WorkspaceID {
 		return Result{}, ErrStale
 	}
-	if c.Op == "confirm" || c.Op == "renew" {
+	if c.Op == "confirm" || c.Op == "renew" || c.Op == "admit" {
 		if !s.Leased[c.PlacementID] || !now.Before(p.ExpiresAt) {
 			return Result{}, ErrStale
 		}
 	}
 	result := Result{Placement: &p}
 	switch c.Op {
+	case "admit":
+		if p.Phase != "held" || p.FleetBinding == "" {
+			return Result{}, ErrStale
+		}
+		p.Phase = "reserved"
 	case "confirm":
+		if p.Phase == "held" {
+			return Result{}, ErrStale
+		}
 		if !identifier.MatchString(c.WorkspaceID) {
 			return Result{}, ErrInvalid
 		}

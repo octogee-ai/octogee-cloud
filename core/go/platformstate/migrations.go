@@ -1921,7 +1921,7 @@ CREATE TRIGGER gateway_sleep_state_change AFTER INSERT OR UPDATE OR DELETE ON ga
 		Name:    "openshell-fleet-enrollment",
 		SQL: `
 ALTER TABLE users ADD COLUMN openshell_fleet_scope text
-  CHECK (openshell_fleet_scope ~ '^[0-9a-f]{64}$');
+  CHECK (jsonb_typeof(openshell_fleet_scope::jsonb) = 'object');
 
 -- An older controller must not bypass cleanup after rollback.
 CREATE FUNCTION require_openshell_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$

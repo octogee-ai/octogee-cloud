@@ -376,16 +376,17 @@ func (r *UsersRepo) Get(ctx context.Context, uid string) (*PlatformUserRecord, e
 	return decodeUserRow(rows[0])
 }
 
-// ChangeFleetEnrollment permits a single initial pin or a verified removal
+// ChangeFleetEnrollment compares the previous enrollment before pinning
+// an assignment generation or clearing the pin
 // during erasure. Both serialize with account suspension on the owner row.
 func (r *UsersRepo) ChangeFleetEnrollment(ctx context.Context, uid, expected, next string) error {
-	if !r.session.Transactional() || (expected == "") == (next == "") {
+	if !r.session.Transactional() || expected == next {
 		return errors.New("invalid fleet enrollment transition")
 	}
 	tag, err := r.session.Exec(ctx, "builders.records.fleetEnrollment", userKey(uid), `
  UPDATE $schema.users SET openshell_fleet_scope=NULLIF($3::text,'')
  WHERE uid=$1 AND openshell_fleet_scope IS NOT DISTINCT FROM NULLIF($2::text,'')
- AND (($2='' AND coalesce(lifecycle_status,'active')='active' AND lifecycle_deletion_id IS NULL)
+ AND (($3<>'' AND coalesce(lifecycle_status,'active')='active' AND lifecycle_deletion_id IS NULL)
  OR ($3='' AND lifecycle_status='erasing' AND lifecycle_deletion_id IS NOT NULL))`, uid, expected, next)
 	if err != nil {
 		return err
