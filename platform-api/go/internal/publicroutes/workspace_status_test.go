@@ -88,10 +88,19 @@ func TestWorkspaceGatewayStatusWire(t *testing.T) {
 }
 
 func TestWorkspaceBadgeAfterFleetRollback(t *testing.T) {
+	reg := &platformstate.FleetRegistryRecord{
+		GatewayID: "vm", Runtime: new("gce-vm"), Lifecycle: "serving", WakeAssignment: "fixture",
+		VM: map[string]any{"status": "RUNNING", "startedAt": int64(3000)},
+		Heartbeat: map[string]any{
+			"status": "ready", "coachReadyForBoot": int64(1000), "coachAssignment": "fixture",
+			"coachObservedAt": int64(3500), "lastHeartbeatAt": int64(3500),
+		},
+	}
+	if got := workspaceRuntimeStatus(reg, "vm", 4100); got != "booting" {
+		t.Fatalf("current writer accepted old boot receipt: %s", got)
+	}
 	// An older Fleet controller stamps only lastHeartbeatAt after reboot.
-	reg := &platformstate.FleetRegistryRecord{GatewayID: "vm", Runtime: new("gce-vm"), Lifecycle: "serving",
-		VM:        map[string]any{"status": "RUNNING", "startedAt": int64(3000)},
-		Heartbeat: map[string]any{"status": "ready", "coachReadyForBoot": int64(1000), "coachObservedAt": int64(2000), "lastHeartbeatAt": int64(4000), "coachAssignment": "fixture"}}
+	reg.Heartbeat["lastHeartbeatAt"] = int64(4000)
 	if got := workspaceRuntimeStatus(reg, "vm", 4100); got != "ready" {
 		t.Fatalf("stale receipt survived writer rollback: %s", got)
 	}
