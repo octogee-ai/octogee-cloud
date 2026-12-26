@@ -246,3 +246,41 @@ func TestPlacementAuthorityBlocksPendingFleetTakeover(t *testing.T) {
 	_, err = a.Placement(ctx, c.PlacementID, c.Epoch, 1)
 	requireOK(t, err)
 }
+
+func TestPlacementAuthorityRereadsDisputeAfterPlacementWait(t *testing.T) {
+	ctx := t.Context()
+	s := runtimeController(t)
+	c := confirmedLease(t, s)
+	a, err := s.PlacementAuthority(c.WorkerID, c.Realm)
+	requireOK(t, err)
+
+	// One guard applies on each side of commit. No snapshot allows admission.
+	s.mustExec(t, ctx, "INSERT INTO openshell_test.check_intents(placement,token) VALUES($1,gen_random_uuid())", c.PlacementID)
+	tx, err := s.db.Begin(ctx)
+	requireOK(t, err)
+	defer tx.Rollback(ctx)
+	for _, query := range []string{
+		"SELECT id FROM openshell_test.placements WHERE id=$1 FOR UPDATE",
+		"UPDATE openshell_test.allocations SET disputed=true WHERE placement=$1",
+		"DELETE FROM openshell_test.check_intents WHERE placement=$1",
+	} {
+		tag, err := tx.Exec(ctx, query, c.PlacementID)
+		requireOK(t, err)
+		if tag.RowsAffected() != 1 {
+			t.Fatalf("expected one row for %s, got %v", query, tag)
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() { _, err := a.Admit(ctx, c.PlacementID, c.Epoch); done <- err }()
+	waitingOn(t, ctx, s, int(tx.Conn().PgConn().PID()))
+	requireOK(t, tx.Commit(ctx))
+	select {
+	case err := <-done:
+		if !errors.Is(err, pool.ErrStale) {
+			t.Fatal("admission missed dispute committed during placement wait", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("admission blocked after dispute committed")
+	}
+}

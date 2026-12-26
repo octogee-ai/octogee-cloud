@@ -95,8 +95,7 @@ func (a *PlacementAuthority) Admit(ctx context.Context, id string, epoch uint64)
 	var p pool.Placement
 	var deadline time.Time
 	err := s.lifecycleTx(ctx, func(tx *lifecycleTransaction) error {
-		// Match the control and placement lock order. Take a new statement snapshot
-		// after the placement wait so a durable renewal/check guard cannot hide.
+		// Match the controller's control-before-placement lock order.
 		var worker pool.Worker
 		err := tx.QueryRow(ctx, `SELECT body->'workers'->$1::text FROM openshell_test.control WHERE singleton FOR UPDATE`, a.workerID).Scan(&worker)
 		if err != nil {
@@ -105,8 +104,22 @@ func (a *PlacementAuthority) Admit(ctx context.Context, id string, epoch uint64)
 		if worker.WorkerID != a.workerID || worker.Realm != a.realm || worker.Retired || worker.Draining {
 			return pool.ErrStale
 		}
+		// A locking join can retain pre-wait allocation data even after the
+		// holder disputes it and clears a check. Lock the placement alone,
+		// then read the binding and intents in one fresh READ COMMITTED snapshot.
+		tag, err := tx.Exec(ctx, "SELECT id FROM openshell_test.placements WHERE id=$1 FOR SHARE", id)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return pool.ErrStale
+		}
+		const admissionBinding = lookupBinding + `
+ AND NOT EXISTS(SELECT FROM openshell_test.lease_intents WHERE placement=$1)
+ AND NOT EXISTS(SELECT FROM openshell_test.check_intents WHERE placement=$1)
+ AND NOT EXISTS(SELECT FROM openshell_test.provider_writes WHERE placement=$1)`
 		var closing bool
-		p, closing, err = a.binding(tx.QueryRow(ctx, lookupBinding+" FOR SHARE OF p", id, a.workerID, a.realm), id, epoch)
+		p, closing, err = a.binding(tx.QueryRow(ctx, admissionBinding, id, a.workerID, a.realm), id, epoch)
 		if err != nil {
 			return err
 		}
@@ -119,13 +132,10 @@ func (a *PlacementAuthority) Admit(ctx context.Context, id string, epoch uint64)
 		owner := fleetDigest(pool.Command{TenantID: p.TenantID, BuilderID: p.BuilderID, AgentID: p.AgentID}, "")
 		sampled := time.Now()
 		err = tx.QueryRow(ctx, `SELECT clock_timestamp(), GREATEST(`+clockFloor+`,`+usageFloor+`),
-   EXISTS(SELECT FROM openshell_test.lease_intents WHERE placement=$1) OR
-   EXISTS(SELECT FROM openshell_test.check_intents WHERE placement=$1) OR
-   EXISTS(SELECT FROM openshell_test.provider_writes WHERE placement=$1) OR
-   CASE WHEN $3::boolean THEN NOT EXISTS(
-     SELECT FROM openshell_test.fleet_claims WHERE workspace=$2 AND owner=$4 AND token IS NULL)
-   ELSE EXISTS(SELECT FROM openshell_test.fleet_claims WHERE workspace=$2) END
-   FROM openshell_test.control WHERE singleton`, id, p.WorkspaceName, p.FleetBinding != "", owner).Scan(&now, &floor, &pending)
+   CASE WHEN $2::boolean THEN NOT EXISTS(
+     SELECT FROM openshell_test.fleet_claims WHERE workspace=$1 AND owner=$3 AND token IS NULL)
+   ELSE EXISTS(SELECT FROM openshell_test.fleet_claims WHERE workspace=$1) END
+   FROM openshell_test.control WHERE singleton`, p.WorkspaceName, p.FleetBinding != "", owner).Scan(&now, &floor, &pending)
 		if err != nil {
 			return err
 		}

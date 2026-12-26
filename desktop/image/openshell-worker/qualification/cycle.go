@@ -88,7 +88,9 @@ func main() {
 	lease, err := authority.Admit(ctx, id, active.Epoch)
 	check(err)
 	check(authority.CheckWorkspace(ctx, lease))
-	if lease != active {
+	after, err := authority.Admit(ctx, id, active.Epoch)
+	check(err)
+	if lease != active || after != active {
 		panic("provider preflight changed the active lease")
 	}
 	report := func() usage.Report {
