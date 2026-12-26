@@ -345,7 +345,12 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 	id := observed.GatewayID
 	mounted, ok := report["mountedCustomers"].([]any)
 	unmounted := ok && len(mounted) == 0 && report["coachReadyForBoot"] == float64(0)
-	if _, bounded := ctx.Deadline(); unmounted && !bounded {
+	// Changing the mount marker is an implicit unmount, even if no
+	// poll observed an empty roster between the two mounts.
+	previousMount, _ := observed.Heartbeat["coachMount"].(string)
+	nextMount, _ := report["coachMount"].(string)
+	revoke := unmounted || previousMount != "" && previousMount != nextMount
+	if _, bounded := ctx.Deadline(); revoke && !bounded {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, DefaultRetryBudget)
 		defer cancel()
@@ -367,20 +372,17 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 		}
 		generation := observed.WakeGeneration()
 		if !reflect.DeepEqual(live.Heartbeat, observed.Heartbeat) {
-			if !unmounted || generation == "" || generation != live.WakeGeneration() ||
-				!live.WakeOwnerMatches() || !live.WakeReceiptCurrent() {
+			if !revoke || generation == "" || generation != live.WakeGeneration() || !live.WakeOwnerMatches() {
 				return nil
 			}
 			h := maps.Clone(live.Heartbeat)
-			h["mountedCustomers"], h["coachReadyForBoot"], h["coachGeneration"] = []any{}, 0, live.Revision
+			h["mountedCustomers"], h["coachMount"] = mounted, nextMount
+			h["coachReadyForBoot"], h["coachGeneration"] = 0, live.Revision
 			written = true
 			return r.Patch(ctx, id, map[string]any{"heartbeat": h}, nil)
 		}
 		h := maps.Clone(report)
-		// A marker replacement is an implicit unmount even when Fleet
-		// did not observe an empty roster between two mounted reports.
-		previousMount, _ := observed.Heartbeat["coachMount"].(string)
-		if unmounted || previousMount != "" && report["coachMount"] != previousMount {
+		if revoke {
 			generation = live.Revision
 		}
 		h["coachGeneration"] = generation
@@ -393,7 +395,7 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 		if SQLState(err) != sqlStateLockNotAvailable {
 			return written && err == nil, err
 		}
-		if !unmounted {
+		if !revoke {
 			return false, nil
 		}
 		// An unmount may be observable for only one poll. Release every

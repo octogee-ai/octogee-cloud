@@ -255,7 +255,59 @@ func TestPostgresWakeCoach(t *testing.T) {
 		if refreshFirst && live.Heartbeat["version"] != "refreshed" {
 			t.Error("unmount replay overwrote newer runtime version")
 		}
+		if refreshFirst {
+			if live.Heartbeat["coachMount"] != "" {
+				t.Error("unmount replay retained the previous mount marker")
+			}
+			// A fresh confirmation and an empty observation both started
+			// after replay. A new marker must not fence out this second loss.
+			empty := snapshot()
+			mount = strings.Repeat("c", 64)
+			tick(start+16000, slug, float64(start))
+			check(empty.WriteHeartbeat(ctx, id, unmounted))
+			if current().Heartbeat["coachReadyForBoot"] != float64(0) {
+				t.Error("confirmation after replay suppressed a concurrent unmount")
+			}
+		}
 		tick(start+15001, slug, float64(start))
+	}
+
+	// A changed marker with the same roster is also a revocation.
+	// Exercise both commit orders and an older writer updating only health.
+	for i, order := range []string{"replacement first", "refresh first", "legacy refresh first"} {
+		if order == "legacy refresh first" {
+			// Keep the stamps distinct even on a sub-millisecond test run.
+			h := current().Heartbeat
+			h["lastHeartbeatAt"], h["coachObservedAt"] = start, start
+			check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": h}, nil))
+		}
+		refresh, replace := snapshot(), snapshot()
+		versioned := legacy
+		versioned.CoachMount, versioned.Version = mount, "updated-"+mount[:1]
+		before := current().WakeGeneration()
+		switch order {
+		case "refresh first":
+			check(refresh.WriteHeartbeat(ctx, id, versioned))
+		case "legacy refresh first":
+			check(db.FleetRegistry.RecordHeartbeat(ctx, id, map[string]any{"version": versioned.Version}))
+		}
+		next := legacy
+		mount = strings.Repeat("def"[i:i+1], 64)
+		next.CoachMount = mount
+		check(replace.WriteHeartbeat(ctx, id, next))
+		if order == "replacement first" {
+			check(refresh.WriteHeartbeat(ctx, id, versioned))
+		}
+		live := current()
+		if live.Heartbeat["coachReadyForBoot"] != float64(0) || live.Heartbeat["coachMount"] != mount ||
+			live.WakeGeneration() == before || len(live.Heartbeat["mountedCustomers"].([]any)) != 1 {
+			t.Errorf("mount replacement lost across %s", order)
+		}
+		if order != "replacement first" && live.Heartbeat["version"] != versioned.Version {
+			t.Errorf("mount replacement overwrote version across %s", order)
+		}
+		tick(start+16000, slug, float64(start))
+		reject("replacement replay after reconfirmation", replace, next)
 	}
 	// A real remount after the first unmount starts a new confirmation,
 	// even when boot, assignment and connection timestamp are identical.
