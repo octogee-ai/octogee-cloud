@@ -1,9 +1,11 @@
 """Offline runner regression checks. Pass RUNNER=/path/to/qualify-openshell-runtime.sh to test another copy."""
 
+from contextlib import suppress
 import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -16,12 +18,27 @@ DOCKER = """#!/bin/bash
 set -eu
 case "$1" in
   image) echo amd64 ;;
-  run) echo disposable ;;
-  rm) touch removed; exit "$REMOVE" ;;
+  run)
+    id=$(printf '%064d' 7)
+    while (( $# > 1 )); do
+      if [[ "$1" == --cidfile ]]; then
+        if [[ $STARTUP == invalid ]]; then id=unrelated; fi
+        printf '%s' "$id" > "$2"
+        break
+      fi
+      shift
+    done
+    if [[ $STARTUP != ok ]]; then exit 45; fi
+    echo "$id" ;;
+  rm) echo "$3" > removed; exit "$REMOVE" ;;
   exec)
     case "$*" in
       *" date +%s") echo 1 ;;
       *" cat /tmp/password")
+        if [[ $PASSWORD == delayed ]]; then
+          echo $$ > password.pid
+          exec "$PYTHON" -I -c 'import time; time.sleep(0.6); raise SystemExit(43)'
+        fi
         while [[ ! -s owner.pid ]]; do sleep 0.01; done
         if [[ $PASSWORD == hang ]]; then echo $$ > password.pid; exec sleep 10; fi
         echo fake; exit "$PASSWORD" ;;
@@ -32,7 +49,11 @@ case "$1" in
     esac
     if [[ -n ${role:-} ]]; then
       echo $$ > "$role.pid"
-      if [[ "$role" == collector && "$PASSWORD" != hang ]]; then cat >/dev/null; fi
+      if [[ $PASSWORD == delayed ]]; then
+        while [[ ! -s password.pid || ! -s owner.pid ]]; do sleep 0.01; done
+      elif [[ "$role" == collector && "$PASSWORD" != hang ]]; then
+        cat >/dev/null
+      fi
       case "$mode" in
         pass) echo '--- PASS: TestLiveRuntimeCollection (1.11s)' ;;
         skip) echo '--- SKIP: TestLiveRuntimeCollection (0.00s)' ;;
@@ -62,6 +83,8 @@ class RunnerTests(unittest.TestCase):
             env = dict(
                 PATH=tmp + ":/bin:/usr/bin",
                 TMPDIR=str(root / "temp"),
+                PYTHON=sys.executable,
+                STARTUP="ok",
                 REMOVE="0",
                 PASSWORD="0",
                 OWNER="pass",
@@ -99,7 +122,13 @@ class RunnerTests(unittest.TestCase):
                     self.assertEqual(proc.returncode, expected, out)
                     if modes.get("OWNER") == "hang":
                         self.assertTrue((root / "owner.pid").exists(), out)
-                    self.assertTrue((root / "removed").exists(), out)
+                    if modes.get("STARTUP") == "invalid":
+                        self.assertFalse((root / "removed").exists(), out)
+                    else:
+                        self.assertTrue((root / "removed").exists(), out)
+                        self.assertEqual(
+                            (root / "removed").read_text().strip(), f"{7:064d}"
+                        )
                     self.assertEqual(list((root / "temp").iterdir()), [], out)
                     for pid in root.glob("*.pid"):
                         with self.assertRaises(ProcessLookupError):
@@ -107,10 +136,9 @@ class RunnerTests(unittest.TestCase):
                     if modes.get("REMOVE"):
                         self.assertIn("cleanup", out)
                 finally:
-                    try:
+                    # Normal teardown already reaped the entire fixture group.
+                    with suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
 
     def test_requires_both_named_passes(self):
         self.invoke(0)
@@ -118,6 +146,18 @@ class RunnerTests(unittest.TestCase):
             for status in ("missing", "skip"):
                 with self.subTest(role=role, status=status):
                     self.invoke(1, **{role: status})
+
+    def test_created_container_removed_on_startup_failure(self):
+        self.invoke(45, STARTUP="fail")
+
+    def test_invalid_cid_never_removed(self):
+        self.invoke(45, STARTUP="invalid")
+
+    def test_failed_collector_preempts_delayed_password(self):
+        self.invoke(42, OWNER="hang", COLLECTOR="fail", PASSWORD="delayed")
+
+    def test_failed_owner_preempts_delayed_password(self):
+        self.invoke(42, OWNER="fail", COLLECTOR="hang", PASSWORD="delayed")
 
     def test_cleanup_failure(self):
         self.invoke(1, REMOVE="55")

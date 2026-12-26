@@ -2,6 +2,7 @@ package openshellruntime
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
@@ -19,9 +20,9 @@ func sameBinding(a, b pool.Placement) bool {
 // the tenant from a request, even if the owner is seeing this ID for the
 // first time. Compare the independent snapshot to the admission decision.
 type witnessHistory struct {
-	history   History
-	expected  pool.Placement
-	openingMS int64
+	history  History
+	expected pool.Placement
+	admitted bool
 }
 
 func (h *witnessHistory) Placement(ctx context.Context, id string, epoch uint64, seq int64) (pool.Placement, error) {
@@ -38,8 +39,7 @@ func (h *witnessHistory) Placement(ctx context.Context, id string, epoch uint64,
 	// its timestamp was durable. A later fence may reach history before
 	// Confirm. Keep the admitted snapshot for that ordinal only. Stops
 	// still see the fence, and the collector applies its own cutoff.
-	if h.openingMS != 0 && (p.Phase == "fenced" || p.Phase == "verified") &&
-		!p.FencedAt.IsZero() && p.FencedAt.UnixMilli() >= h.openingMS {
+	if h.admitted && (p.Phase == "fenced" || p.Phase == "verified") && !p.FencedAt.IsZero() {
 		return h.expected, nil
 	}
 	return p, nil
@@ -51,10 +51,14 @@ type record struct {
 	ack      chan error
 }
 
+type stamp func(int64) (producer.Confirmation, error)
+
+var yieldToStop = errors.New("a stop preceded effective dispatch")
+
 // Stops take their place immediately. New starts wait outside the clock
 // lock until earlier observations have cleared, so they cannot pass a
 // queued stop or count time waiting for a previous admission.
-func (w *worker) capture(ctx context.Context, c producer.Confirmation, opening bool) (func(int64) (producer.Confirmation, error), chan struct{}, error) {
+func (w *worker) capture(ctx context.Context, c producer.Confirmation, opening bool, pair *producer.Confirmation) (stamp, stamp, chan struct{}, error) {
 	for {
 		w.clock.Lock()
 		prev := w.tail
@@ -67,20 +71,26 @@ func (w *worker) capture(ctx context.Context, c producer.Confirmation, opening b
 				case <-prev:
 					continue
 				case <-ctx.Done():
-					return nil, nil, context.Cause(ctx)
+					return nil, nil, nil, context.Cause(ctx)
 				case <-w.ctx.Done():
-					return nil, nil, context.Cause(w.ctx)
+					return nil, nil, nil, context.Cause(w.ctx)
 				}
 			}
 		}
 		next := make(chan struct{})
 		w.tail = next
-		stamp, err := w.owner.CaptureForStage(c)
+		first, err := w.owner.CaptureForStage(c)
+		var second stamp
+		if pair != nil && err == nil {
+			end := *pair
+			end.Kind = usage.WorkloadStop
+			second, err = w.owner.CaptureForStage(end)
+		}
 		w.clock.Unlock()
 		if prev != nil {
 			<-prev
 		}
-		return stamp, next, err
+		return first, second, next, err
 	}
 }
 
@@ -96,9 +106,18 @@ func (w *worker) fail(err error) {
 }
 
 func (w *worker) observe(ctx context.Context, p pool.Placement, c producer.Confirmation, kind string, validate func() error) (<-chan error, error) {
+	for {
+		ack, err := w.write(ctx, p, c, kind, validate, nil)
+		if err != yieldToStop {
+			return ack, err
+		}
+	}
+}
+
+func (w *worker) write(ctx context.Context, p pool.Placement, c producer.Confirmation, kind string, validate func() error, pair *producer.Confirmation) (<-chan error, error) {
 	opening := kind == usage.SessionStart || kind == usage.WorkloadStart
 	c.Kind = kind
-	stamp, finished, err := w.capture(ctx, c, opening)
+	first, second, finished, err := w.capture(ctx, c, opening, pair)
 	if finished == nil {
 		return nil, err
 	}
@@ -118,7 +137,7 @@ func (w *worker) observe(ctx context.Context, p pool.Placement, c producer.Confi
 			return nil, pool.ErrStale
 		}
 	}
-	stamped, err := stamp(w.sequence + 1)
+	stamped, err := first(w.sequence + 1)
 	if err != nil {
 		w.fail(err)
 		return nil, err
@@ -138,7 +157,30 @@ func (w *worker) observe(ctx context.Context, p pool.Placement, c producer.Confi
 	// stops, even though confirmation must wait for reconciliation.
 	if opening {
 		var rejected error
-		rejected, err = w.owner.StageDispatch(stamped, validate)
+		rejected, err = w.owner.StageDispatch(stamped, validate, func(effective producer.Confirmation) error {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			if w.ctx.Err() != nil {
+				return context.Cause(w.ctx)
+			}
+			if effective.UnixMS >= p.ExpiresAt.UnixMilli() || time.Now().UnixMilli() >= p.ExpiresAt.UnixMilli() {
+				return pool.ErrStale
+			}
+			if kind == usage.SessionStart {
+				// A concurrent stop may predate the effective timestamp.
+				// Withdraw only this unaccepted reservation, flush stops
+				// first, then repeat provider and controller admission.
+				w.clock.Lock()
+				queued := w.tail != finished
+				w.clock.Unlock()
+				if queued {
+					return yieldToStop
+				}
+			}
+			stamped = effective
+			return nil
+		})
 		if rejected != nil {
 			return nil, rejected
 		}
@@ -149,10 +191,26 @@ func (w *worker) observe(ctx context.Context, p pool.Placement, c producer.Confi
 		w.fail(err)
 		return nil, err
 	}
+	ack := w.enqueue(p, stamped)
+	if second != nil {
+		end, err := second(w.sequence + 1)
+		if err == nil {
+			err = w.owner.Stage(end)
+		}
+		if err != nil {
+			w.fail(err)
+			return nil, err
+		}
+		ack = w.enqueue(p, end)
+	}
+	return ack, nil
+}
+
+func (w *worker) enqueue(p pool.Placement, stamped producer.Confirmation) chan error {
 	w.sequence = stamped.Sequence
 	ack := make(chan error, 1)
 	w.records <- record{p, stamped, ack}
-	return ack, nil
+	return ack
 }
 
 func (w *worker) persist(h *witnessHistory) error {
@@ -161,10 +219,7 @@ func (w *worker) persist(h *witnessHistory) error {
 		if failure == nil {
 			h.expected = r.snapshot
 			// Cancellation fences admissions but must not discard a genuine stop.
-			h.openingMS = 0
-			if r.event.Kind == usage.WorkloadStart || r.event.Kind == usage.SessionStart {
-				h.openingMS = r.event.UnixMS
-			}
+			h.admitted = r.event.Kind == usage.WorkloadStart || r.event.Kind == usage.SessionStart
 			failure = w.owner.Confirm(context.WithoutCancel(w.ctx), r.event)
 			if failure != nil {
 				w.fail(failure)

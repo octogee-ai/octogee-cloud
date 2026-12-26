@@ -65,26 +65,41 @@ func (o *Owner) Stage(a Confirmation) error {
 // StageDispatch reserves a new workload or session on disk before the
 // final lease check. Only a known refusal before dispatch can discard this
 // provisional tail. On a crash it remains pending for independent review.
-// check must be bounded and must not call back into the owner. A rejection
-// is local to this job. A storage failure poisons the whole owner.
-func (o *Owner) StageDispatch(a Confirmation, check func() error) (rejection, failure error) {
+// A speculative reservation is never a session clock. Capture effective
+// dispatch after admission. The writer must accept the new time in order.
+// Neither callback may call back into the owner.
+func (o *Owner) StageDispatch(a Confirmation, check func() error, accept func(Confirmation) error) (rejection, failure error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if check == nil || !isOpening(a.Kind) || a.Sequence != o.head.Count+int64(len(o.head.Pending))+1 {
+	if check == nil || accept == nil || !isOpening(a.Kind) || a.Sequence != o.head.Count+int64(len(o.head.Pending))+1 {
 		return nil, errInvalid
 	}
 	before := o.head
 	if err := o.stage(a); err != nil {
 		return nil, err
 	}
-	if err := check(); err != nil {
+	rejection = check()
+	if rejection == nil && a.Kind == usage.SessionStart {
+		elapsed, offset, err := clockReader(linuxClock).sample()
+		if err != nil || elapsed < a.MonotonicMS || !matchesClock(o.state.offset, offset) {
+			return nil, o.stop(ErrClockOffset)
+		}
+		a.MonotonicMS, a.UnixMS = elapsed, elapsed+o.state.offset
+		o.head.Pending[len(o.head.Pending)-1] = a
+		if err = o.publish(o.head); err != nil {
+			return nil, o.stop(err)
+		}
+	}
+	if rejection == nil {
+		rejection = accept(a)
+	}
+	if rejection != nil {
 		if restore := o.publish(before); restore != nil {
 			return nil, o.stop(restore)
 		}
 		o.head = before
-		return err, nil
 	}
-	return nil, nil
+	return rejection, nil
 }
 
 func (o *Owner) stage(a Confirmation) error {

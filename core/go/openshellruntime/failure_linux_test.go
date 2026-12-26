@@ -103,7 +103,7 @@ func TestHistoryBudgetAfterWriterWait(t *testing.T) {
 			case <-ctx.Done():
 				return ctx.Err()
 			}
-		})
+		}, func(producer.Confirmation) error { return nil })
 		if failure != nil || rejected != declined {
 			return errors.New("unexpected dispatch outcome")
 		}

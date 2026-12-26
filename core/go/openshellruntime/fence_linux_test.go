@@ -22,7 +22,8 @@ type fencedHistory struct {
 func (h fencedHistory) Placement(ctx context.Context, id string, epoch uint64, seq int64) (pool.Placement, error) {
 	p, err := h.inventory.Placement(ctx, id, epoch, seq)
 	if id == h.revoked && seq >= 2 {
-		p.Phase, p.FencedAt = "fenced", time.Now()
+		// The controller clock can trail the worker within allowed skew.
+		p.Phase, p.FencedAt = "fenced", time.Now().Add(-300*time.Millisecond)
 	}
 	return p, err
 }
@@ -71,7 +72,7 @@ func TestFenceWhileWaitingToStartWorkload(t *testing.T) {
 		select {
 		case <-held:
 		case err := <-done:
-			return err
+			return errors.Join(errors.New("first job missed the admission barrier"), err)
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -86,6 +87,62 @@ func TestFenceWhileWaitingToStartWorkload(t *testing.T) {
 	retained(t, cfg, 4)
 	if err := live.Run(ctx, cfg, leases, func(context.Context, *live.Runtime) error { return nil }); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestProviderWithdrawnDuringConfirmation(t *testing.T) {
+	cfg, h, q := setupRuntime(t)
+	revoked := false
+	h.lookup = func(n int64) error {
+		if n == 1 {
+			revoked = true
+		}
+		return nil
+	}
+	called := false
+	err := live.Run(t.Context(), cfg, revokedGrant{h, &revoked}, func(ctx context.Context, r *live.Runtime) error {
+		return r.Do(ctx, q, func(context.Context) error { called = true; return nil })
+	})
+	if !errors.Is(err, pool.ErrStale) || called || !revoked {
+		t.Fatal("dispatch after provider withdrawal", err)
+	}
+	retained(t, cfg, 2)
+}
+
+type revokedGrant struct {
+	*authority
+	revoked *bool
+}
+
+func (h revokedGrant) CheckWorkspace(ctx context.Context, p pool.Placement) error {
+	if *h.revoked {
+		return pool.ErrStale
+	}
+	return h.authority.CheckWorkspace(ctx, p)
+}
+
+func TestDelayedSessionDispatchClock(t *testing.T) {
+	cfg, h, q := setupRuntime(t)
+	a := dispatchHistory{inventory{q.PlacementID: h.lease}, func(ctx context.Context, id string) error {
+		b, err := os.ReadFile(filepath.Join(cfg.EvidenceDir, "head"))
+		if err != nil {
+			return err
+		}
+		if strings.Contains(string(b), "session_start") {
+			time.Sleep(500 * time.Millisecond)
+		}
+		return ctx.Err()
+	}}
+	var entered time.Time
+	err := live.Run(t.Context(), cfg, a, func(ctx context.Context, r *live.Runtime) error {
+		return r.Do(ctx, q, func(context.Context) error { entered = time.Now(); return nil })
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := retained(t, cfg, 4)[1]
+	if delay := entered.UnixMilli() - start.UnixMS; delay > 200 || delay < -5 {
+		t.Fatal("session includes final admission", delay)
 	}
 }
 

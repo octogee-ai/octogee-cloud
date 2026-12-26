@@ -140,6 +140,11 @@ func TestStopDuringAnotherAdmission(t *testing.T) {
 		}
 		// The session ID appears only once the second dispatch has synced.
 		if strings.Contains(string(raw), "waiting-session") {
+			select {
+			case <-waiting:
+				return nil
+			default:
+			}
 			close(waiting)
 			select {
 			case <-ctx.Done():
@@ -180,15 +185,18 @@ func TestStopDuringAnotherAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	when := <-finished
+	seen := 0
 	for _, e := range retained(t, cfg, 8) {
-		if e.Kind == usage.SessionStop && e.PlacementID == a.PlacementID {
+		if (e.Kind == usage.SessionStop || e.Kind == usage.WorkloadStop) && e.PlacementID == a.PlacementID {
 			if delay := e.UnixMS - when.UnixMilli(); delay > 200 || delay < -5 {
-				t.Fatalf("session charged another placement's admission delay: %d ms", delay)
+				t.Fatalf("%s charged another placement's admission delay: %d ms", e.Kind, delay)
 			}
-			return
+			seen++
 		}
 	}
-	t.Fatal("missing session stop")
+	if seen != 2 {
+		t.Fatal("missing paired stops")
+	}
 }
 func TestCancellationOwnsSlotThroughCleanup(t *testing.T) {
 	c, h, q := setupRuntime(t)

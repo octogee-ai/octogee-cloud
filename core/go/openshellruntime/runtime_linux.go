@@ -316,19 +316,36 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		}
 		return err
 	}
+	var stopped <-chan error
+	var stopErr error
 	err = invoke(func() error {
+		session := base
+		session.AttemptID = rand.Text()
+		session.SessionID = q.SessionID
+		final := func() error {
+			probe, end := context.WithTimeout(leased, 10*time.Second)
+			defer end()
+			fresh, err := w.admit(probe, q)
+			if err != nil {
+				return err
+			}
+			if !sameBinding(p, fresh) || fresh.ExpiresAt.Before(deadline) {
+				return pool.ErrStale
+			}
+			if err := w.history.CheckWorkspace(probe, fresh); err != nil {
+				return err
+			}
+			return validate()
+		}
+		if _, err := w.observe(leased, p, session, usage.SessionStart, final); err != nil {
+			return err
+		}
+		unused--
 		probe, stop := context.WithCancel(leased)
 		checked := make(chan struct{})
 		go func() { defer close(checked); w.watchLease(probe, cancel, q, p, deadline) }()
 		defer func() { stop(); <-checked }()
-		session := base
-		session.AttemptID = rand.Text()
-		session.SessionID = q.SessionID
-		if _, err := w.observe(leased, p, session, usage.SessionStart, validate); err != nil {
-			return err
-		}
-		unused--
-		defer w.observe(leased, p, session, usage.SessionStop, nil)
+		defer func() { stopped, stopErr = w.write(leased, p, session, usage.SessionStop, nil, &base) }()
 		if err := work(leased); err != nil {
 			return err
 		}
@@ -336,11 +353,13 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		// already completed task into an unsuccessful attempt.
 		return context.Cause(leased)
 	})
-	stopped, e := w.observe(leased, p, base, usage.WorkloadStop, nil)
-	if e != nil {
-		return e
+	if stopped == nil && stopErr == nil {
+		stopped, stopErr = w.observe(leased, p, base, usage.WorkloadStop, nil)
 	}
-	if e = <-stopped; e != nil {
+	if stopErr != nil {
+		return stopErr
+	}
+	if e := <-stopped; e != nil {
 		return e
 	}
 	return err

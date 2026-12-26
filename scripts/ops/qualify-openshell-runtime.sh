@@ -11,6 +11,15 @@ container=''
 owner=''
 collector=''
 credential=''
+# Docker records the full ID before starting the fixture, even if startup
+# then fails without printing anything. Never accept a name or prefix.
+read_container() {
+  local id
+  [[ -f "$work/cid" && ! -L "$work/cid" ]] || return 1
+  id=$(<"$work/cid") || return 1
+  [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+  container=$id
+}
 cleanup() {
   local result=$? failed=0 pid
   trap - EXIT
@@ -23,10 +32,12 @@ cleanup() {
       wait "$pid" 2>/dev/null || :
     fi
   done
-  if [[ -n "$container" ]]; then
+  if [[ -n "$container" ]] || read_container; then
     docker rm -f "$container" >/dev/null || failed=1
+  elif [[ -s "$work/cid" ]]; then
+    failed=1
   fi
-  rm -f "$work/live.test" "$work/owner.log" "$work/collector.log" "$work/password" || failed=1
+  rm -f "$work/cid" "$work/live.test" "$work/owner.log" "$work/collector.log" "$work/password" || failed=1
   rmdir "$work" || failed=1
   if (( failed )); then
     echo "OpenShell fixture cleanup failed" >&2
@@ -39,7 +50,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 (cd core/go && GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go test -mod=readonly -c -o "$work/live.test" ./openshellruntime)
 chmod 0555 "$work/live.test"
-container=$(docker run -d --pull=never --read-only --network=none \
+docker run -d --cidfile "$work/cid" --pull=never --read-only --network=none \
   --add-host openshell-pool.octogee-openshell-test.svc:127.0.0.1 \
   --user postgres --cap-drop=ALL --security-opt no-new-privileges \
   --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=256m \
@@ -49,7 +60,8 @@ container=$(docker run -d --pull=never --read-only --network=none \
     head -c 48 /dev/urandom | base64 > /tmp/password
     initdb -D /tmp/db --auth-host=reject --auth-local=scram-sha-256 --pwfile=/tmp/password --no-locale -E UTF8 >/dev/null
     exec postgres -D /tmp/db -k /tmp -h ""
-  ')
+  ' >/dev/null
+read_container || { echo "Missing or invalid fixture ID" >&2; exit 1; }
 docker exec --user postgres "$container" sh -ec '
   for i in $(seq 1 60); do
     if pg_isready -q -h /tmp; then exit 0; fi
@@ -79,13 +91,26 @@ docker exec --user postgres "$container" cat /tmp/password >"$work/password" &
 credential=$!
 run_pair 65532 <"$work/password" >"$work/collector.log" &
 collector=$!
-status=0
-wait "$credential" || status=$?
-credential=''
-if (( status )); then exit "$status"; fi
-wait "$collector" || status=$?
-collector=''
-check_result collector "$status"
-wait "$owner" || status=$?
-owner=''
-check_result owner "$status"
+# Bash 3 lacks wait -n. Observe all three clients so a stalled password
+# read cannot mask a failed test, or vice versa. Bound a total stall too.
+deadline=$((SECONDS + 60))
+while :; do
+  for role in credential collector owner; do
+    pid=${!role}
+    if [[ -z "$pid" ]] || kill -0 "$pid" 2>/dev/null; then continue; fi
+    status=0
+    wait "$pid" || status=$?
+    printf -v "$role" %s ''
+    if [[ "$role" == credential ]]; then
+      if (( status )); then exit "$status"; fi
+    else
+      check_result "$role" "$status"
+    fi
+  done
+  [[ -n "$owner$collector$credential" ]] || break
+  if (( SECONDS >= deadline )); then
+    echo "OpenShell fixture clients timed out" >&2
+    exit 124
+  fi
+  sleep 0.05
+done
