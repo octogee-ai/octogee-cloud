@@ -170,8 +170,9 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 		cleanupOrphan()
 		return SnapshotRef{}, fmt.Errorf("scale deployment %s/%s to 0: %w", ns, gatewayDeploymentName(target.GatewayID), err)
 	}
+	// Once Deployment scale-to-zero has committed, preserve the ready snapshot
+	// even if waiting for pod termination times out so recovery retains it.
 	if err := waitForZeroRunningPods(ctx, d.client, ns, target.GatewayID, d.pollInterval); err != nil {
-		cleanupOrphan()
 		return SnapshotRef{}, err
 	}
 

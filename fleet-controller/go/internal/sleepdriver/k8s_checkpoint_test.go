@@ -284,6 +284,15 @@ func TestK8sCheckpointFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 				return
 			}
 			writeJSONResp(w, http.StatusOK, map[string]any{})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/eks/pods":
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"items": []any{
+					map[string]any{
+						"metadata": map[string]any{"name": "octogee-gateway-gw-1-p", "uid": podUID},
+						"status":   map[string]any{"phase": "Running"},
+					},
+				},
+			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -291,7 +300,7 @@ func TestK8sCheckpointFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 
 	drv, err := NewK8sCheckpointDriver(K8sCheckpointConfig{
 		Client:       newFakeKubeClient(t, k8sHandler, "eks"),
-		PollInterval: 2 * time.Millisecond,
+		PollInterval: 5 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -316,8 +325,25 @@ func TestK8sCheckpointFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 		t.Fatal("expected Freeze to fail when deployment scale fails")
 	}
 	mu.Lock()
+	if deleteCalls != 1 {
+		mu.Unlock()
+		t.Fatalf("deleteCalls = %d, want 1 orphan checkpoint cleanup", deleteCalls)
+	}
+	// 3. Once scale-to-zero commits, waitForZeroRunningPods timeout preserves the checkpoint.
+	scaleFail = false
+	mu.Unlock()
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, err = drv.Freeze(waitCtx, GatewaySleepTarget{
+		GatewayID: "gw-1", Namespace: "eks", PodName: "octogee-gateway-gw-1-p", PodUID: "uid-actual",
+	})
+	if err == nil {
+		t.Fatal("expected Freeze to time out waiting for zero running pods")
+	}
+	mu.Lock()
 	defer mu.Unlock()
 	if deleteCalls != 1 {
-		t.Fatalf("deleteCalls = %d, want 1 orphan checkpoint cleanup", deleteCalls)
+		t.Fatalf("deleteCalls = %d, want 1 (must preserve checkpoint after scale-to-zero committed)", deleteCalls)
 	}
 }

@@ -511,10 +511,12 @@ func (c *Conn) WritePing(payload []byte) error {
 
 func (c *Conn) writeCloseFrame(code int, reason string) error {
 	// Set a short deadline before acquiring writeMu so a stalled in-flight writer
-	// cannot deadlock close/shutdown indefinitely.
+	// cannot deadlock close/shutdown indefinitely, then reapply after acquiring
+	// writeMu because an interrupted writer clears the deadline before unlocking.
 	_ = c.raw.SetWriteDeadline(time.Now().Add(closeWriteTimeout))
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	_ = c.raw.SetWriteDeadline(time.Now().Add(closeWriteTimeout))
 	if len(reason) > 123 {
 		cut := 123
 		for !utf8.RuneStart(reason[cut]) {

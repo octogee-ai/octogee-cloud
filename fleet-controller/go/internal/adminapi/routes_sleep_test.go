@@ -1624,3 +1624,185 @@ func TestTriggerSleepAbortsPrepOnNonFenceCommitFailure(t *testing.T) {
 		t.Fatalf("abortSleepPrepCalls = %d, want 1", store.abortSleepPrepCalls)
 	}
 }
+
+func TestSleepWakeAsyncJoinersObserveTerminalBeginWakeOutcomesAndRespectWaiterLimit(t *testing.T) {
+	type wakeOut struct {
+		resp   WakeResponse
+		status int
+		err    error
+	}
+
+	for _, tc := range []struct {
+		name       string
+		beginFn    func(store *fakeSleepWakeStore, gatewayID string) (int64, error)
+		wantStatus int
+		wantTier   string
+	}{
+		{
+			name: "failed BeginWake returns error not 202 epoch 0",
+			beginFn: func(_ *fakeSleepWakeStore, _ string) (int64, error) {
+				return 0, errors.New("db write failure")
+			},
+			wantStatus: http.StatusBadGateway,
+		},
+		{
+			name: "409 conflict BeginWake propagates 409 to async joiner",
+			beginFn: func(store *fakeSleepWakeStore, gatewayID string) (int64, error) {
+				store.mu.Lock()
+				store.sleepState.SleepState = platformstate.SleepStateSleepingPrep
+				store.mu.Unlock()
+				return 0, &platformstate.FenceMismatchError{
+					Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
+					Fence:    "sleepState",
+					Expected: platformstate.SleepStateSleeping,
+					Actual:   platformstate.SleepStateSleepingPrep,
+				}
+			},
+			wantStatus: http.StatusConflict,
+		},
+		{
+			name: "already_awake BeginWake propagates 200 OK to async joiner",
+			beginFn: func(store *fakeSleepWakeStore, gatewayID string) (int64, error) {
+				origin := "http://10.4.2.77:3001"
+				store.mu.Lock()
+				store.sleepState.SleepState = platformstate.SleepStateAwake
+				store.sleepState.SleepEpoch = 33
+				store.sleepState.ActiveEndpointOrigin = &origin
+				store.mu.Unlock()
+				return 0, &platformstate.FenceMismatchError{
+					Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
+					Fence:    "sleepState",
+					Expected: platformstate.SleepStateSleeping,
+					Actual:   platformstate.SleepStateAwake,
+				}
+			},
+			wantStatus: http.StatusOK,
+			wantTier:   "already_awake",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inBegin := make(chan struct{})
+			releaseBegin := make(chan struct{})
+			store := &fakeSleepWakeStore{
+				precondition: &WakePreconditionState{
+					Root: platformstate.GatewayRoot{GatewayID: "gw-async-term", GatewayClass: "isolated", DesiredStatus: "running", DesiredRelease: 1},
+				},
+				sleepState: &platformstate.GatewaySleepState{
+					GatewayID: "gw-async-term", SleepState: platformstate.SleepStateSleeping, SleepDriver: "gke-pod-snapshot", SleepEpoch: 32,
+				},
+			}
+			store.beginWakeFn = func(_ context.Context, gatewayID, _ string, _, _ int64) (int64, error) {
+				close(inBegin)
+				<-releaseBegin
+				return tc.beginFn(store, gatewayID)
+			}
+			orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
+				Store:  store,
+				Driver: &fakeSleepDriver{},
+			})
+
+			initDone := make(chan struct{})
+			go func() {
+				defer close(initDone)
+				_, _, _ = orch.Wake(context.Background(), "gw-async-term", WakeRequest{Reason: "http"})
+			}()
+			<-inBegin
+
+			asyncCh := make(chan wakeOut, 1)
+			go func() {
+				r, st, err := orch.Wake(context.Background(), "gw-async-term", WakeRequest{Reason: "mattermost_post", Async: true})
+				asyncCh <- wakeOut{r, st, err}
+			}()
+			time.Sleep(15 * time.Millisecond)
+			close(releaseBegin)
+
+			out := <-asyncCh
+			<-initDone
+			if out.status != tc.wantStatus {
+				t.Fatalf("async joiner = (%+v, %d, %v), want status %d", out.resp, out.status, out.err, tc.wantStatus)
+			}
+			if tc.wantTier != "" && (out.err != nil || out.resp.CacheTier != tc.wantTier || out.resp.SleepEpoch != 33) {
+				t.Fatalf("async joiner resp = %+v err=%v, want tier=%q epoch=33", out.resp, out.err, tc.wantTier)
+			}
+			if tc.wantTier == "" && out.err == nil {
+				t.Fatalf("expected non-nil error for status %d", tc.wantStatus)
+			}
+		})
+	}
+
+	t.Run("async joiners are bounded by MaxWaitersPerGw while awaiting ready", func(t *testing.T) {
+		inBegin := make(chan struct{})
+		releaseBegin := make(chan struct{})
+		store := &fakeSleepWakeStore{
+			precondition: &WakePreconditionState{
+				Root: platformstate.GatewayRoot{GatewayID: "gw-async-cap", GatewayClass: "isolated", DesiredStatus: "running", DesiredRelease: 1},
+			},
+			sleepState: &platformstate.GatewaySleepState{
+				GatewayID: "gw-async-cap", SleepState: platformstate.SleepStateSleeping, SleepDriver: "gke-pod-snapshot", SleepEpoch: 5,
+			},
+		}
+		store.beginWakeFn = func(_ context.Context, _ string, _ string, _, _ int64) (int64, error) {
+			close(inBegin)
+			<-releaseBegin
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			store.sleepState.SleepState = platformstate.SleepStateWaking
+			store.sleepState.SleepEpoch = 6
+			return 6, nil
+		}
+		orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
+			Store:           store,
+			Driver:          &fakeSleepDriver{},
+			Supervisor:      &fakeSupervisorClient{},
+			MaxWaitersPerGw: 2,
+		})
+
+		initCh := make(chan wakeOut, 1)
+		go func() {
+			r, st, err := orch.Wake(context.Background(), "gw-async-cap", WakeRequest{Reason: "http"})
+			initCh <- wakeOut{r, st, err}
+		}()
+		<-inBegin
+
+		// First async joiner takes slot 2 of 2.
+		async1Ch := make(chan wakeOut, 1)
+		go func() {
+			r, st, err := orch.Wake(context.Background(), "gw-async-cap", WakeRequest{Reason: "mattermost_post", Async: true})
+			async1Ch <- wakeOut{r, st, err}
+		}()
+
+		// Wait until async1 has acquired its waiter slot.
+		deadline := time.Now().Add(time.Second)
+		for {
+			orch.mu.Lock()
+			w := 0
+			if f := orch.inFlight["gw-async-cap"]; f != nil {
+				w = f.waiters
+			}
+			orch.mu.Unlock()
+			if w == 2 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for async joiner to acquire waiter slot (got %d)", w)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Second async joiner exceeds MaxWaitersPerGw=2 and is rejected with 429.
+		_, st2, err2 := orch.Wake(context.Background(), "gw-async-cap", WakeRequest{Reason: "mattermost_post", Async: true})
+		if st2 != http.StatusTooManyRequests || err2 == nil {
+			t.Fatalf("over-cap async joiner = (%d, %v), want 429", st2, err2)
+		}
+
+		close(releaseBegin)
+		out1 := <-async1Ch
+		if out1.err != nil || (out1.status != http.StatusAccepted && out1.status != http.StatusOK) || out1.resp.SleepEpoch != 6 {
+			t.Fatalf("async1 = (%+v, %d, %v), want 202/200 epoch 6", out1.resp, out1.status, out1.err)
+		}
+		initOut := <-initCh
+		if initOut.err != nil || initOut.status != http.StatusOK {
+			t.Fatalf("initiator = (%+v, %d, %v), want 200 OK", initOut.resp, initOut.status, initOut.err)
+		}
+	})
+}

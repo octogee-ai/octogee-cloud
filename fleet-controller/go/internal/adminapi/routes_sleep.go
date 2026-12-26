@@ -1236,10 +1236,6 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 	// Fast path: join an already-in-flight single-flight wake for this gateway.
 	o.mu.Lock()
 	if existing, ok := o.inFlight[gatewayID]; ok {
-		if req.Async {
-			o.mu.Unlock()
-			return o.awaitAsyncFlightReady(ctx, gatewayID, existing)
-		}
 		if existing.waiters >= o.maxWaiters {
 			o.mu.Unlock()
 			return WakeResponse{}, http.StatusTooManyRequests, &WakeHTTPError{
@@ -1251,6 +1247,9 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 		}
 		existing.waiters++
 		o.mu.Unlock()
+		if req.Async {
+			return o.awaitAsyncFlightReady(ctx, gatewayID, existing)
+		}
 		return o.awaitFlight(ctx, gatewayID, existing, time.Duration(timeoutMs)*time.Millisecond)
 	}
 	o.mu.Unlock()
@@ -1311,10 +1310,6 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 	// Single-flight admission under lock.
 	o.mu.Lock()
 	if existing, ok := o.inFlight[gatewayID]; ok {
-		if req.Async {
-			o.mu.Unlock()
-			return o.awaitAsyncFlightReady(ctx, gatewayID, existing)
-		}
 		if existing.waiters >= o.maxWaiters {
 			o.mu.Unlock()
 			return WakeResponse{}, http.StatusTooManyRequests, &WakeHTTPError{
@@ -1326,6 +1321,9 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 		}
 		existing.waiters++
 		o.mu.Unlock()
+		if req.Async {
+			return o.awaitAsyncFlightReady(ctx, gatewayID, existing)
+		}
 		return o.awaitFlight(ctx, gatewayID, existing, time.Duration(timeoutMs)*time.Millisecond)
 	}
 
@@ -1395,8 +1393,8 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 				o.thrashLimiter.Refund(gatewayID)
 				flight.epoch = cur.SleepEpoch
 				flight.result = resp
-				close(flight.ready)
 				close(flight.done)
+				close(flight.ready)
 				return resp, http.StatusOK, nil
 			}
 			beginCancel()
@@ -1410,8 +1408,8 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 			o.mu.Unlock()
 			o.thrashLimiter.Refund(gatewayID)
 			flight.err = conflictErr
-			close(flight.ready)
 			close(flight.done)
+			close(flight.ready)
 			return WakeResponse{}, http.StatusConflict, conflictErr
 		}
 		beginCancel()
@@ -1420,8 +1418,8 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 		o.mu.Unlock()
 		o.thrashLimiter.Refund(gatewayID)
 		flight.err = err
-		close(flight.ready)
 		close(flight.done)
+		close(flight.ready)
 		return WakeResponse{}, http.StatusInternalServerError, err
 	}
 	beginCancel()
@@ -1442,6 +1440,13 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 }
 
 func (o *SleepWakeOrchestrator) awaitAsyncFlightReady(ctx context.Context, gatewayID string, flight *inFlightWake) (WakeResponse, int, error) {
+	defer func() {
+		o.mu.Lock()
+		if flight.waiters > 0 {
+			flight.waiters--
+		}
+		o.mu.Unlock()
+	}()
 	select {
 	case <-flight.ready:
 	case <-ctx.Done():

@@ -242,8 +242,9 @@ func (d *K8sCheckpointDriver) Freeze(ctx context.Context, target GatewaySleepTar
 		cleanupOrphan()
 		return SnapshotRef{}, fmt.Errorf("scale deployment %s/%s to 0: %w", ns, gatewayDeploymentName(target.GatewayID), err)
 	}
+	// Once Deployment scale-to-zero has committed, preserve the checkpoint
+	// artifact even if waiting for pod termination times out.
 	if err := waitForZeroRunningPods(ctx, d.client, ns, target.GatewayID, d.pollInterval); err != nil {
-		cleanupOrphan()
 		return SnapshotRef{}, err
 	}
 
