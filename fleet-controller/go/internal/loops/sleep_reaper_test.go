@@ -134,233 +134,197 @@ func (s *fakeReaperStore) AbortSleepPrep(_ context.Context, gatewayID string, _,
 	return nil
 }
 
-func (s *fakeReaperStore) ClaimExpiredSleepPrep(_ context.Context, gatewayID string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error) {
+func sleepFenceErr(gatewayID, expected string, st *platformstate.GatewaySleepState) error {
+	actual := ""
+	if st != nil {
+		actual = st.SleepState
+	}
+	return &platformstate.FenceMismatchError{
+		Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
+		Fence:    "sleepState",
+		Expected: expected,
+		Actual:   actual,
+	}
+}
+
+func (s *fakeReaperStore) liveMatch(id, wantState string, wantEp int64) (*platformstate.GatewaySleepState, error) {
+	if s.liveStates == nil {
+		return nil, nil
+	}
+	st := s.liveStates[id]
+	if st == nil || st.SleepState != wantState || st.SleepEpoch != wantEp {
+		return nil, sleepFenceErr(id, wantState, st)
+	}
+	return st, nil
+}
+
+func (s *fakeReaperStore) ClaimExpiredSleepPrep(_ context.Context, id string, ep int64, owner string, nowMs, dl int64) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.claimPrepCalls++
 	s.claimPrepNowMs = append(s.claimPrepNowMs, nowMs)
 	if s.claimPrepFenceMismatch {
-		return 0, &platformstate.FenceMismatchError{
-			Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-			Fence:    "sleepState",
-			Expected: platformstate.SleepStateSleepingPrep,
-			Actual:   platformstate.SleepStateSleeping,
-		}
+		return 0, sleepFenceErr(id, stPrep, &sleepRow{SleepState: stSleeping})
 	}
-	newEpoch := expectedEpoch + 1
-	if s.liveStates != nil {
-		if st, ok := s.liveStates[gatewayID]; ok && st != nil {
-			if st.SleepState != platformstate.SleepStateSleepingPrep || st.SleepEpoch != expectedEpoch {
-				return 0, &platformstate.FenceMismatchError{
-					Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-					Fence:    "sleepState",
-					Expected: platformstate.SleepStateSleepingPrep,
-					Actual:   st.SleepState,
-				}
-			}
-			st.SleepState = platformstate.SleepStateWaking
-			st.SleepEpoch = newEpoch
-			st.WakeMode = platformstate.WakeModeColdBoot
-			o := owner
-			st.TransitionOwner = &o
-			dl := deadlineMs
-			st.TransitionDeadlineAt = &dl
-		}
+	st, err := s.liveMatch(id, stPrep, ep)
+	if err != nil {
+		return 0, err
 	}
-	return newEpoch, nil
+	if st != nil {
+		st.SleepState, st.SleepEpoch, st.WakeMode = stWaking, ep+1, wmBoot
+		o, d := owner, dl
+		st.TransitionOwner, st.TransitionDeadlineAt = &o, &d
+	}
+	return ep + 1, nil
 }
 
-func (s *fakeReaperStore) ClaimExpiredWaking(ctx context.Context, gatewayID string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error) {
+func (s *fakeReaperStore) ClaimExpiredWaking(ctx context.Context, id string, ep int64, owner string, nowMs, dl int64) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	s.mu.Lock()
 	s.claimWakingCalls++
-	fn := s.claimWakingFn
-	if fn != nil {
+	if fn := s.claimWakingFn; fn != nil {
 		s.mu.Unlock()
-		return fn(gatewayID, expectedEpoch)
+		return fn(id, ep)
 	}
 	defer s.mu.Unlock()
-	if s.liveStates != nil {
-		st := s.liveStates[gatewayID]
-		if st == nil || st.SleepState != platformstate.SleepStateWaking || st.SleepEpoch != expectedEpoch ||
-			(st.TransitionDeadlineAt != nil && *st.TransitionDeadlineAt > nowMs) {
-			actual := ""
-			if st != nil {
-				actual = st.SleepState
-			}
-			return 0, &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-				Fence:    "sleepState",
-				Expected: platformstate.SleepStateWaking,
-				Actual:   actual,
-			}
+	st, err := s.liveMatch(id, stWaking, ep)
+	if err != nil {
+		return 0, err
+	}
+	if st != nil {
+		if st.TransitionDeadlineAt != nil && *st.TransitionDeadlineAt > nowMs {
+			return 0, sleepFenceErr(id, stWaking, st)
 		}
 		st.SleepEpoch++
-		o := owner
-		st.TransitionOwner = &o
-		dl := deadlineMs
-		st.TransitionDeadlineAt = &dl
+		o, d := owner, dl
+		st.TransitionOwner, st.TransitionDeadlineAt = &o, &d
 		return st.SleepEpoch, nil
 	}
-	return expectedEpoch + 1, nil
+	return ep + 1, nil
 }
 
-func (s *fakeReaperStore) ClaimOwnedCleanup(ctx context.Context, gatewayID string, expectedEpoch int64, expectedOwner, cleanupOwner string, _, deadlineMs int64) (int64, error) {
+func (s *fakeReaperStore) ClaimOwnedCleanup(ctx context.Context, id string, ep int64, wantOwner, cleanupOwner string, _, dl int64) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	s.mu.Lock()
 	s.claimOwnedCleanupCalls++
-	fn := s.claimOwnedCleanupFn
-	if fn != nil {
+	if fn := s.claimOwnedCleanupFn; fn != nil {
 		s.mu.Unlock()
-		return fn(gatewayID, expectedEpoch, expectedOwner, cleanupOwner)
+		return fn(id, ep, wantOwner, cleanupOwner)
 	}
 	defer s.mu.Unlock()
-	if s.liveStates != nil {
-		st := s.liveStates[gatewayID]
-		curOwner := ""
-		if st != nil && st.TransitionOwner != nil {
-			curOwner = *st.TransitionOwner
+	st, err := s.liveMatch(id, stWaking, ep)
+	if err != nil {
+		return 0, err
+	}
+	if st != nil {
+		cur := ""
+		if st.TransitionOwner != nil {
+			cur = *st.TransitionOwner
 		}
-		if st == nil || st.SleepState != platformstate.SleepStateWaking || st.SleepEpoch != expectedEpoch || curOwner != expectedOwner {
-			actual := ""
-			if st != nil {
-				actual = st.SleepState
-			}
-			return 0, &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-				Fence:    "sleepState",
-				Expected: platformstate.SleepStateWaking,
-				Actual:   actual,
-			}
+		if cur != wantOwner {
+			return 0, sleepFenceErr(id, stWaking, st)
 		}
 		st.SleepEpoch++
-		o := cleanupOwner
-		st.TransitionOwner = &o
-		dl := deadlineMs
-		st.TransitionDeadlineAt = &dl
+		o, d := cleanupOwner, dl
+		st.TransitionOwner, st.TransitionDeadlineAt = &o, &d
 		return st.SleepEpoch, nil
 	}
-	return expectedEpoch + 1, nil
+	return ep + 1, nil
 }
 
-func (s *fakeReaperStore) ClaimRecoveryWake(_ context.Context, gatewayID, expectedState string, expectedEpoch int64, owner string, _, _ int64) (int64, error) {
+func (s *fakeReaperStore) ClaimRecoveryWake(_ context.Context, id, wantState string, ep int64, owner string, _, _ int64) (int64, error) {
 	s.mu.Lock()
 	s.claimRecoveryCalls++
-	fn := s.claimRecoveryFn
-	if fn != nil {
+	if fn := s.claimRecoveryFn; fn != nil {
 		s.mu.Unlock()
-		return fn(gatewayID, expectedState, expectedEpoch)
+		return fn(id, wantState, ep)
 	}
 	defer s.mu.Unlock()
-	if s.liveStates != nil {
-		st := s.liveStates[gatewayID]
-		if st == nil || st.SleepState != expectedState || st.SleepEpoch != expectedEpoch || isCleanupScaleDownOwner(st.TransitionOwner) {
-			actual := ""
-			if st != nil {
-				actual = st.SleepState
-			}
-			return 0, &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-				Fence:    "sleepState",
-				Expected: expectedState,
-				Actual:   actual,
-			}
+	st, err := s.liveMatch(id, wantState, ep)
+	if err != nil {
+		return 0, err
+	}
+	if st != nil {
+		if isCleanupScaleDownOwner(st.TransitionOwner) {
+			return 0, sleepFenceErr(id, wantState, st)
 		}
-		st.SleepState = platformstate.SleepStateWaking
+		st.SleepState = stWaking
 		st.SleepEpoch++
-		if st.WakeMode != platformstate.WakeModeColdUpgrade {
-			st.WakeMode = platformstate.WakeModeColdBoot
+		if st.WakeMode != wmUpgrade {
+			st.WakeMode = wmBoot
 		}
 		o := owner
 		st.TransitionOwner = &o
 		return st.SleepEpoch, nil
 	}
-	return expectedEpoch + 1, nil
+	return ep + 1, nil
 }
 
-func (s *fakeReaperStore) ClaimSleepingCleanup(ctx context.Context, gatewayID string, expectedSleepingEpoch int64, owner string, _, _ int64) (int64, string, error) {
+func (s *fakeReaperStore) ClaimSleepingCleanup(ctx context.Context, id string, ep int64, owner string, _, _ int64) (int64, string, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, "", err
 	}
 	s.mu.Lock()
 	s.claimCleanupCalls++
-	fn := s.claimCleanupFn
-	if fn != nil {
+	if fn := s.claimCleanupFn; fn != nil {
 		s.mu.Unlock()
-		return fn(gatewayID, expectedSleepingEpoch, owner)
+		return fn(id, ep, owner)
 	}
 	defer s.mu.Unlock()
-	if s.liveStates != nil {
-		st := s.liveStates[gatewayID]
-		if st == nil || st.SleepState != platformstate.SleepStateSleeping || st.SleepEpoch != expectedSleepingEpoch {
-			actual := ""
-			if st != nil {
-				actual = st.SleepState
-			}
-			return 0, "", &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-				Fence:    "sleepState",
-				Expected: platformstate.SleepStateSleeping,
-				Actual:   actual,
-			}
-		}
-		st.SleepState = platformstate.SleepStateWaking
+	st, err := s.liveMatch(id, stSleeping, ep)
+	if err != nil {
+		return 0, "", err
+	}
+	if st != nil {
+		st.SleepState = stWaking
 		st.SleepEpoch++
 		if st.WakeMode == "" {
-			st.WakeMode = platformstate.WakeModeColdBoot
+			st.WakeMode = wmBoot
 		}
 		o := owner
 		st.TransitionOwner = &o
 		return st.SleepEpoch, st.WakeMode, nil
 	}
-	return expectedSleepingEpoch + 1, platformstate.WakeModeColdBoot, nil
+	return ep + 1, wmBoot, nil
 }
 
-func (s *fakeReaperStore) BindCleanupOwner(ctx context.Context, gatewayID string, expectedEpoch int64, reason, deploymentUID string) (int64, error) {
+func (s *fakeReaperStore) BindCleanupOwner(ctx context.Context, id string, ep int64, reason, uid string) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	s.mu.Lock()
 	s.bindCleanupCalls++
-	fn := s.bindCleanupFn
-	if fn != nil {
+	if fn := s.bindCleanupFn; fn != nil {
 		s.mu.Unlock()
-		return fn(gatewayID, expectedEpoch, reason, deploymentUID)
+		return fn(id, ep, reason, uid)
 	}
 	defer s.mu.Unlock()
-	unbound := platformstate.FormatCleanupOwner(reason, "")
-	bound := platformstate.FormatCleanupOwner(reason, deploymentUID)
-	if s.liveStates != nil {
-		st := s.liveStates[gatewayID]
-		curOwner := ""
-		if st != nil && st.TransitionOwner != nil {
-			curOwner = *st.TransitionOwner
+	st, err := s.liveMatch(id, stWaking, ep)
+	if err != nil {
+		return 0, err
+	}
+	if st != nil {
+		unbound, bound := platformstate.FormatCleanupOwner(reason, ""), platformstate.FormatCleanupOwner(reason, uid)
+		cur := ""
+		if st.TransitionOwner != nil {
+			cur = *st.TransitionOwner
 		}
-		if st == nil || st.SleepState != platformstate.SleepStateWaking || st.SleepEpoch != expectedEpoch || (curOwner != unbound && curOwner != bound) {
-			actual := ""
-			if st != nil {
-				actual = st.SleepState
-			}
-			return 0, &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-				Fence:    "sleepState",
-				Expected: platformstate.SleepStateWaking,
-				Actual:   actual,
-			}
+		if cur != unbound && cur != bound {
+			return 0, sleepFenceErr(id, stWaking, st)
 		}
 		st.SleepEpoch++
 		o := bound
 		st.TransitionOwner = &o
 		return st.SleepEpoch, nil
 	}
-	return expectedEpoch + 1, nil
+	return ep + 1, nil
 }
 
-func (s *fakeReaperStore) CommitAwake(ctx context.Context, gatewayID string, expectedEpoch int64, origin string, _ int64) error {
+func (s *fakeReaperStore) CommitAwake(ctx context.Context, id string, ep int64, origin string, _ int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -369,66 +333,43 @@ func (s *fakeReaperStore) CommitAwake(ctx context.Context, gatewayID string, exp
 	if s.commitAwakeErr != nil {
 		return s.commitAwakeErr
 	}
-	if s.liveStates != nil {
-		st := s.liveStates[gatewayID]
-		if st == nil || st.SleepState != platformstate.SleepStateWaking || st.SleepEpoch != expectedEpoch {
-			actual := ""
-			if st != nil {
-				actual = st.SleepState
-			}
-			return &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-				Fence:    "sleepState",
-				Expected: platformstate.SleepStateWaking,
-				Actual:   actual,
-			}
-		}
-		st.SleepState = platformstate.SleepStateAwake
-		st.TransitionOwner = nil
+	st, err := s.liveMatch(id, stWaking, ep)
+	if err != nil {
+		return err
+	}
+	if st != nil {
+		st.SleepState, st.TransitionOwner = stAwake, nil
 		o := origin
 		st.ActiveEndpointOrigin = &o
 	}
 	s.commitAwakeCalls++
-	s.lastCommitAwakeEpoch = expectedEpoch
-	s.lastCommitAwakeOrigin = origin
+	s.lastCommitAwakeEpoch, s.lastCommitAwakeOrigin = ep, origin
 	return nil
 }
 
-func (s *fakeReaperStore) AbortWake(ctx context.Context, gatewayID string, expectedEpoch, _ int64, wakeMode, _ string) error {
+func (s *fakeReaperStore) AbortWake(ctx context.Context, id string, ep, _ int64, mode, _ string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	s.mu.Lock()
-	fn := s.abortWakeFn
-	if fn != nil {
+	if fn := s.abortWakeFn; fn != nil {
 		s.mu.Unlock()
-		return fn(ctx, gatewayID, expectedEpoch, wakeMode)
+		return fn(ctx, id, ep, mode)
 	}
 	defer s.mu.Unlock()
-	if s.liveStates != nil {
-		st := s.liveStates[gatewayID]
-		if st == nil || st.SleepState != platformstate.SleepStateWaking || st.SleepEpoch != expectedEpoch {
-			actual := ""
-			if st != nil {
-				actual = st.SleepState
-			}
-			return &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-				Fence:    "sleepState",
-				Expected: platformstate.SleepStateWaking,
-				Actual:   actual,
-			}
+	st, err := s.liveMatch(id, stWaking, ep)
+	if err != nil {
+		return err
+	}
+	if st != nil {
+		st.SleepState, st.TransitionOwner = stSleeping, nil
+		if st.WakeMode != wmUpgrade {
+			st.WakeMode = mode
 		}
-		st.SleepState = platformstate.SleepStateSleeping
-		st.TransitionOwner = nil
-		if st.WakeMode != platformstate.WakeModeColdUpgrade {
-			st.WakeMode = wakeMode
-		}
-		wakeMode = st.WakeMode
+		mode = st.WakeMode
 	}
 	s.abortWakeCalls++
-	s.lastAbortWakeEpoch = expectedEpoch
-	s.lastAbortWakeMode = wakeMode
+	s.lastAbortWakeEpoch, s.lastAbortWakeMode = ep, mode
 	return nil
 }
 
@@ -950,4694 +891,1317 @@ func TestSleepReaperPrunesStaleDeferralsAndAbortsPrepOnCommitFailure(t *testing.
 	}
 }
 
-func TestExpiredSleepPrepRestoreTimeoutAndPostWakeFailureWakingExpiry(t *testing.T) {
-	t.Run("rowCtx timeout during Restore leaves row in waking instead of calling AbortWake", func(t *testing.T) {
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-timeout": {
-				GatewayID:  "gw-timeout",
-				SleepState: platformstate.SleepStateSleepingPrep,
-				SleepEpoch: 7,
-			},
-		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-timeout"]},
-		}
-		var sawDeadlineExceeded atomic.Bool
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(ctx context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				<-ctx.Done()
-				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					sawDeadlineExceeded.Store(true)
-				}
-				return sleepdriver.WakeResult{}, ctx.Err()
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:       store,
-			Driver:      drv,
-			Supervisor:  &mockSupervisor{},
-			PrepLeaseMs: 40,
-			Now:         func() time.Time { return time.UnixMilli(3_000_000) },
-		})
+const (
+	stAwake    = platformstate.SleepStateAwake
+	stWaking   = platformstate.SleepStateWaking
+	stSleeping = platformstate.SleepStateSleeping
+	stPrep     = platformstate.SleepStateSleepingPrep
+	wmBoot     = platformstate.WakeModeColdBoot
+	wmUpgrade  = platformstate.WakeModeColdUpgrade
+	wmSnap     = platformstate.WakeModeSnapshot
+)
 
-		res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil {
-			t.Fatalf("RunExpiredTransitionReaperTick: %v", err)
-		}
-		if res.ReapedPrep != 0 || drv.restoreCalls != 1 || !sawDeadlineExceeded.Load() ||
-			store.claimPrepCalls != 1 || store.abortWakeCalls != 0 || store.commitAwakeCalls != 0 ||
-			live["gw-timeout"].SleepState != platformstate.SleepStateWaking || live["gw-timeout"].SleepEpoch != 8 {
-			t.Fatalf("timeout reap = %+v restore=%d deadline=%v claims=%d abortWake=%d commitAwake=%d live=%+v",
-				res, drv.restoreCalls, sawDeadlineExceeded.Load(), store.claimPrepCalls, store.abortWakeCalls, store.commitAwakeCalls, live["gw-timeout"])
-		}
-	})
-
-	t.Run("PostWake failure on tick 1 followed by waking-expiry tick 2 retries PostWake and commits awake instead of AbortWake", func(t *testing.T) {
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-pw": {
-				GatewayID:  "gw-pw",
-				SleepState: platformstate.SleepStateSleepingPrep,
-				SleepEpoch: 20,
-			},
-		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-pw"]},
-		}
-		drv := &mockDriver{name: "gke-pod-snapshot"}
-		var postAttempts atomic.Int32
-		var postMu sync.Mutex
-		var postEpochs []int64
-		sup := &mockSupervisor{
-			postWakeFn: func(_ context.Context, _ string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				postMu.Lock()
-				postEpochs = append(postEpochs, req.Epoch)
-				postMu.Unlock()
-				if postAttempts.Add(1) == 1 {
-					return sleepdriver.PostWakeResponse{}, errors.New("transient supervisor error")
-				}
-				return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch}, nil
-			},
-		}
-		nowMs := int64(4_000_000)
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:      store,
-			Driver:     drv,
-			Supervisor: sup,
-			Now:        func() time.Time { return time.UnixMilli(nowMs) },
-		})
-
-		// Tick 1: expired sleeping_prep -> ClaimExpiredSleepPrep (epoch 21) -> Restore succeeds -> PostWake fails -> stays in waking.
-		res1, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil {
-			t.Fatalf("tick 1: %v", err)
-		}
-		if res1.ReapedPrep != 0 || store.abortWakeCalls != 0 || store.commitAwakeCalls != 0 ||
-			live["gw-pw"].SleepState != platformstate.SleepStateWaking || live["gw-pw"].SleepEpoch != 21 {
-			t.Fatalf("tick 1 = %+v abortWake=%d commitAwake=%d live=%+v", res1, store.abortWakeCalls, store.commitAwakeCalls, live["gw-pw"])
-		}
-
-		// Tick 2: advance clock past waking lease expiry and reload from persisted row ->
-		// ClaimExpiredWaking bumps to epoch 22, retries PostWake with epoch 22, and commits awake.
-		nowMs += 120_000
-		store.expired = []platformstate.GatewaySleepState{*live["gw-pw"]}
-		res2, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil {
-			t.Fatalf("tick 2: %v", err)
-		}
-		postMu.Lock()
-		gotEpochs := append([]int64(nil), postEpochs...)
-		postMu.Unlock()
-		if res2.ReapedWake != 1 || store.abortWakeCalls != 0 || store.commitAwakeCalls != 1 || store.lastCommitAwakeEpoch != 22 ||
-			live["gw-pw"].SleepState != platformstate.SleepStateAwake ||
-			len(gotEpochs) != 2 || gotEpochs[0] != 21 || gotEpochs[1] != 22 {
-			t.Fatalf("tick 2 = %+v abortWake=%d commitAwake=%d epoch=%d postEpochs=%v live=%+v",
-				res2, store.abortWakeCalls, store.commitAwakeCalls, store.lastCommitAwakeEpoch, gotEpochs, live["gw-pw"])
-		}
-	})
-
-	t.Run("without KubeClient a successful Restore + PostWake failure followed by rejected 403 retry Restore retains waking", func(t *testing.T) {
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-nokube": {
-				GatewayID:  "gw-nokube",
-				SleepState: platformstate.SleepStateSleepingPrep,
-				SleepEpoch: 60,
-			},
-		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-nokube"]},
-		}
-		drv := &mockDriver{name: "gke-pod-snapshot"}
-		sup := &mockSupervisor{
-			postWakeFn: func(_ context.Context, _ string, _ sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				return sleepdriver.PostWakeResponse{}, errors.New("post-wake failed")
-			},
-		}
-		nowMs := int64(4_500_000)
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:      store,
-			Driver:     drv,
-			Supervisor: sup,
-			Now:        func() time.Time { return time.UnixMilli(nowMs) },
-		})
-
-		// Tick 1: Restore starts a live pod, PostWake fails -> stays in waking (epoch 61).
-		res1, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || res1.ReapedPrep != 0 || store.abortWakeCalls != 0 || drv.restoreCalls != 1 ||
-			live["gw-nokube"].SleepState != platformstate.SleepStateWaking || live["gw-nokube"].SleepEpoch != 61 {
-			t.Fatalf("tick 1 = (%+v, %v) abortWake=%d restore=%d live=%+v", res1, err, store.abortWakeCalls, drv.restoreCalls, live["gw-nokube"])
-		}
-
-		// Tick 2: advance clock past lease expiry and reload persisted row; retry Restore gets 403 Forbidden ->
-		// without KubeClient we cannot confirm the original pod stopped, so AbortWake MUST NOT be called.
-		nowMs += 120_000
-		drv.restoreErr = &kube.APIError{StatusCode: http.StatusForbidden, Path: "/apis/apps/v1/namespaces/default/deployments/octogee-gateway-gw-nokube", Body: "forbidden"}
-		store.expired = []platformstate.GatewaySleepState{*live["gw-nokube"]}
-		res2, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || res2.ReapedWake != 0 || store.abortWakeCalls != 0 || store.commitAwakeCalls != 0 || drv.restoreCalls != 2 ||
-			live["gw-nokube"].SleepState != platformstate.SleepStateWaking || live["gw-nokube"].SleepEpoch != 62 {
-			t.Fatalf("tick 2 = (%+v, %v) abortWake=%d commitAwake=%d restore=%d live=%+v",
-				res2, err, store.abortWakeCalls, store.commitAwakeCalls, drv.restoreCalls, live["gw-nokube"])
-		}
-	})
-
-	t.Run("cross-leader stale Freeze hitting CommitSleeping fence mismatch fences recovery, forwards live epoch, and persists replacement origin", func(t *testing.T) {
-		const now = int64(5_000_000)
-		sharedLive := map[string]*platformstate.GatewaySleepState{
-			"gw-stale": {
-				GatewayID:  "gw-stale",
-				SleepState: platformstate.SleepStateSleepingPrep,
-				SleepEpoch: 11,
-				WakeMode:   platformstate.WakeModeSnapshot,
-			},
-		}
-		storeA := &fakeReaperStore{
-			candidates: []SleepCandidate{makeIdleCandidate("gw-stale", "u-1", now-1_000_000)},
-			liveStates: sharedLive,
-			commitSleepingErr: &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: "gw-stale"},
-				Fence:    "sleepState",
-				Expected: platformstate.SleepStateSleepingPrep,
-				Actual:   platformstate.SleepStateAwake,
-			},
-		}
-		freezeStarted := make(chan struct{})
-		resumeFreeze := make(chan struct{})
-		var replicas atomic.Int32
-		replicas.Store(1)
-		var restoreCount atomic.Int32
-
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, target sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				replicas.Store(1)
-				n := restoreCount.Add(1)
-				origin := "http://10.4.2.77:3001"
-				if n >= 2 {
-					// Compensating restore creates a replacement pod with a new IP.
-					origin = "http://10.4.2.99:3001"
-				}
-				return sleepdriver.WakeResult{Origin: origin, PodName: "restored-" + target.GatewayID}, nil
-			},
-		}
-		pausedDrv := &pausingFreezeDriver{
-			mockDriver: drv,
-			onFreeze: func(_ context.Context, target sleepdriver.GatewaySleepTarget) (sleepdriver.SnapshotRef, error) {
-				close(freezeStarted)
-				<-resumeFreeze
-				replicas.Store(0)
-				return sleepdriver.SnapshotRef{Driver: "gke-pod-snapshot", ID: "snap-stale", Release: target.Release}, nil
-			},
-		}
-		var postWakeEpochs []int64
-		var postWakeMu sync.Mutex
-		sup := &mockSupervisor{
-			postWakeFn: func(_ context.Context, _ string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				postWakeMu.Lock()
-				postWakeEpochs = append(postWakeEpochs, req.Epoch)
-				postWakeMu.Unlock()
-				return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch}, nil
-			},
-		}
-		leaderA := NewSleepReaper(SleepReaperDeps{
-			Store:      storeA,
-			Driver:     pausedDrv,
-			Supervisor: sup,
-			Now:        func() time.Time { return time.UnixMilli(now) },
-		})
-
-		var releaseFreezeOnce sync.Once
-		releaseFreeze := func() { releaseFreezeOnce.Do(func() { close(resumeFreeze) }) }
-		defer releaseFreeze()
-
-		doneA := make(chan IdleSleepResult, 1)
-		go func() {
-			r, _ := leaderA.RunIdleSleepTick(context.Background())
-			doneA <- r
-		}()
-		select {
-		case <-freezeStarted:
-		case res := <-doneA:
-			t.Fatalf("leaderA completed before entering Freeze: %+v", res)
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for leaderA to enter Freeze")
-		}
-
-		// Leader B reaps expired sleeping_prep (11 -> waking 12 -> awake 12 at 10.4.2.77).
-		storeB := &fakeReaperStore{
-			liveStates: sharedLive,
-			expired: []platformstate.GatewaySleepState{
-				{GatewayID: "gw-stale", SleepState: platformstate.SleepStateSleepingPrep, SleepEpoch: 11},
-			},
-		}
-		leaderB := NewSleepReaper(SleepReaperDeps{
-			Store:      storeB,
-			Driver:     drv,
-			Supervisor: sup,
-			Now:        func() time.Time { return time.UnixMilli(now + 120_000) },
-		})
-		if _, err := leaderB.RunExpiredTransitionReaperTick(context.Background()); err != nil {
-			t.Fatalf("leaderB reap: %v", err)
-		}
-		if storeB.commitAwakeCalls != 1 || replicas.Load() != 1 || sharedLive["gw-stale"].SleepEpoch != 12 {
-			t.Fatalf("leaderB commitAwake=%d replicas=%d live=%+v", storeB.commitAwakeCalls, replicas.Load(), sharedLive["gw-stale"])
-		}
-
-		// Now Leader A's stale Freeze resumes (at stale epoch 11), scales Deployment to 0,
-		// hits FenceMismatchError(Actual=awake), deletes orphan snapshot, claims recovery
-		// wake (12 -> 13), restores replacement pod (10.4.2.99), forwards LIVE epoch 13 to
-		// PostWake, and persists replacement origin 10.4.2.99 via CommitAwake(13).
-		releaseFreeze()
-		resA := <-doneA
-		if resA.Failed != 1 {
-			t.Fatalf("leaderA result = %+v, want Failed=1", resA)
-		}
-		if drv.deleteCalls != 1 {
-			t.Fatalf("deleteCalls = %d, want 1", drv.deleteCalls)
-		}
-		if replicas.Load() != 1 {
-			t.Fatalf("replicas after stale Freeze fence mismatch = %d, want 1", replicas.Load())
-		}
-		postWakeMu.Lock()
-		gotEpochs := append([]int64(nil), postWakeEpochs...)
-		postWakeMu.Unlock()
-		if len(gotEpochs) != 2 || gotEpochs[0] != 12 || gotEpochs[1] != 13 {
-			t.Fatalf("PostWake epochs = %v, want [12, 13] (live monotonic epoch, not stale 11)", gotEpochs)
-		}
-		live := sharedLive["gw-stale"]
-		if live.SleepState != platformstate.SleepStateAwake || live.SleepEpoch != 13 ||
-			live.ActiveEndpointOrigin == nil || *live.ActiveEndpointOrigin != "http://10.4.2.99:3001" {
-			t.Fatalf("live state after stale Freeze recovery = %+v, want awake epoch 13 origin http://10.4.2.99:3001", live)
-		}
-	})
-
-	t.Run("stale Freeze skips compensating Restore when live row already transitioned to sleeping", func(t *testing.T) {
-		const now = int64(5_500_000)
-		store := &fakeReaperStore{
-			candidates: []SleepCandidate{makeIdleCandidate("gw-now-sleeping", "u-1", now-1_000_000)},
-			liveStates: map[string]*platformstate.GatewaySleepState{
-				"gw-now-sleeping": {
-					GatewayID:  "gw-now-sleeping",
-					SleepState: platformstate.SleepStateSleeping,
-					SleepEpoch: 15,
-					WakeMode:   platformstate.WakeModeColdBoot,
-				},
-			},
-			commitSleepingErr: &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: "gw-now-sleeping"},
-				Fence:    "sleepState",
-				Expected: platformstate.SleepStateSleepingPrep,
-				Actual:   platformstate.SleepStateWaking,
-			},
-		}
-		drv := &mockDriver{name: "gke-pod-snapshot"}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:      store,
-			Driver:     drv,
-			Supervisor: &mockSupervisor{},
-			Now:        func() time.Time { return time.UnixMilli(now) },
-		})
-
-		res, err := reaper.RunIdleSleepTick(context.Background())
-		if err != nil || res.Failed != 1 {
-			t.Fatalf("sleep tick = (%+v, %v), want Failed=1", res, err)
-		}
-		if drv.restoreCalls != 0 || store.claimRecoveryCalls != 0 || drv.deleteCalls != 1 {
-			t.Fatalf("stale Freeze against now-sleeping row: restore=%d claimRecovery=%d delete=%d, want 0/0/1",
-				drv.restoreCalls, store.claimRecoveryCalls, drv.deleteCalls)
-		}
-	})
-
-	t.Run("stale Freeze compensating Restore scales back to 0 without BeginWake if CommitAwake loses ownership to sleeping even past reconcileCtx", func(t *testing.T) {
-		const now = int64(5_600_000)
-		var mu sync.Mutex
-		replicas := 0
-		scaleToZeroCalls := 0
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-loss":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-loss", "uid": "dep-uid-loss", "resourceVersion": "rv-loss-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-loss":
-				scaleToZeroCalls++
-				replicas = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				if replicas == 0 {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "restored-gw-loss", "uid": "uid-loss-restored"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.89",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-loss": {
-				GatewayID:  "gw-loss",
-				SleepState: platformstate.SleepStateAwake,
-				SleepEpoch: 20,
-				WakeMode:   platformstate.WakeModeSnapshot,
-			},
-		}
-		store := &fakeReaperStore{
-			candidates: []SleepCandidate{makeIdleCandidate("gw-loss", "u-1", now-1_000_000)},
-			liveStates: live,
-			commitSleepingErr: &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: "gw-loss"},
-				Fence:    "sleepState",
-				Expected: platformstate.SleepStateSleepingPrep,
-				Actual:   platformstate.SleepStateAwake,
-			},
-		}
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(ctx context.Context, target sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				// Simulate Restore scaling up and exceeding reconcileCtx while another leader aborts row to sleeping.
-				<-ctx.Done()
-				mu.Lock()
-				replicas = 1
-				mu.Unlock()
-				store.mu.Lock()
-				live["gw-loss"].SleepState = platformstate.SleepStateSleeping
-				live["gw-loss"].SleepEpoch = 22
-				store.mu.Unlock()
-				return sleepdriver.WakeResult{Origin: "http://10.4.2.89:3001", PodName: "restored-" + target.GatewayID, PodUID: "uid-loss-restored"}, nil
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       drv,
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Namespace:    "prod",
-			PrepLeaseMs:  40, // recoveryBudget = 20ms so Restore finishes after reconcileCtx expiry
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(now) },
-		})
-
-		res, err := reaper.RunIdleSleepTick(context.Background())
-		if err != nil || res.Failed != 1 {
-			t.Fatalf("sleep tick = (%+v, %v), want Failed=1", res, err)
-		}
-		mu.Lock()
-		gotReplicas, gotScale0 := replicas, scaleToZeroCalls
-		mu.Unlock()
-		// CommitAwake ran on fresh bounded context, detected FenceMismatchError(Actual=sleeping),
-		// acquired ClaimSleepingCleanup (22 -> 23), scaled back to 0, and called AbortWake(23).
-		if gotReplicas != 0 || gotScale0 != 1 || store.claimCleanupCalls != 1 || store.abortWakeCalls != 1 ||
-			live["gw-loss"].SleepState != platformstate.SleepStateSleeping || live["gw-loss"].SleepEpoch != 23 {
-			t.Fatalf("ownership loss cleanup: replicas=%d scale0=%d claimCleanup=%d abortWake=%d live=%+v",
-				gotReplicas, gotScale0, store.claimCleanupCalls, store.abortWakeCalls, live["gw-loss"])
-		}
-	})
-
-	t.Run("concurrent BeginWake racing with ClaimSleepingCleanup prevents ScaleGatewayToZero", func(t *testing.T) {
-		const now = int64(5_620_000)
-		var mu sync.Mutex
-		replicas := 0
-		scaleToZeroCalls := 0
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-race-bw":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-race-bw", "uid": "dep-uid-rbw", "resourceVersion": "rv-rbw-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-race-bw":
-				scaleToZeroCalls++
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				if replicas == 0 {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "restored-gw-race-bw", "uid": "uid-rbw-restored"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.88",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-race-bw": {
-				GatewayID:  "gw-race-bw",
-				SleepState: platformstate.SleepStateAwake,
-				SleepEpoch: 25,
-				WakeMode:   platformstate.WakeModeSnapshot,
-			},
-		}
-		store := &fakeReaperStore{
-			candidates: []SleepCandidate{makeIdleCandidate("gw-race-bw", "u-1", now-1_000_000)},
-			liveStates: live,
-			commitSleepingErr: &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: "gw-race-bw"},
-				Fence:    "sleepState",
-				Expected: platformstate.SleepStateSleepingPrep,
-				Actual:   platformstate.SleepStateAwake,
-			},
-		}
-		store.claimCleanupFn = func(gatewayID string, expectedSleepingEpoch int64, _ string) (int64, string, error) {
-			// Simulate concurrent BeginWake winning before ClaimSleepingCleanup!
-			store.mu.Lock()
-			live[gatewayID].SleepState = platformstate.SleepStateWaking
-			live[gatewayID].SleepEpoch = expectedSleepingEpoch + 1
-			store.mu.Unlock()
-			return 0, "", &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-				Fence:    "sleepState",
-				Expected: platformstate.SleepStateSleeping,
-				Actual:   platformstate.SleepStateWaking,
-			}
-		}
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, target sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				mu.Lock()
-				replicas = 1
-				mu.Unlock()
-				store.mu.Lock()
-				live["gw-race-bw"].SleepState = platformstate.SleepStateSleeping
-				live["gw-race-bw"].SleepEpoch = 27
-				store.mu.Unlock()
-				return sleepdriver.WakeResult{Origin: "http://10.4.2.88:3001", PodName: "restored-" + target.GatewayID, PodUID: "uid-rbw-restored"}, nil
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       drv,
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(now) },
-		})
-
-		if _, err := reaper.RunIdleSleepTick(context.Background()); err != nil {
-			t.Fatalf("sleep tick: %v", err)
-		}
-		mu.Lock()
-		gotScale0 := scaleToZeroCalls
-		mu.Unlock()
-		if gotScale0 != 0 || store.claimCleanupCalls != 1 || store.abortWakeCalls != 0 {
-			t.Fatalf("concurrent BeginWake race: scale0=%d claimCleanup=%d abortWake=%d, want 0/1/0",
-				gotScale0, store.claimCleanupCalls, store.abortWakeCalls)
-		}
-	})
-
-	t.Run("reconcileStaleFreezeReplicas rechecks desiredRunning before CommitAwake and scales down stopped gateway", func(t *testing.T) {
-		const now = int64(5_630_000)
-		var mu sync.Mutex
-		replicas := 0
-		scaleToZeroCalls := 0
-		desiredStatus := "running"
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-stop-rec":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-stop-rec", "uid": "dep-uid-sr", "resourceVersion": "rv-sr-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-stop-rec":
-				scaleToZeroCalls++
-				replicas = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-stop-rec": {
-				GatewayID:  "gw-stop-rec",
-				SleepState: platformstate.SleepStateAwake,
-				SleepEpoch: 40,
-				WakeMode:   platformstate.WakeModeSnapshot,
-			},
-		}
-		store := &fakeReaperStore{
-			candidates: []SleepCandidate{makeIdleCandidate("gw-stop-rec", "u-1", now-1_000_000)},
-			liveStates: live,
-			getRootFn: func(gatewayID string) (*platformstate.GatewayRoot, error) {
-				mu.Lock()
-				st := desiredStatus
-				mu.Unlock()
-				return &platformstate.GatewayRoot{GatewayID: gatewayID, DesiredStatus: st}, nil
-			},
-			commitSleepingErr: &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: "gw-stop-rec"},
-				Fence:    "sleepState",
-				Expected: platformstate.SleepStateSleepingPrep,
-				Actual:   platformstate.SleepStateAwake,
-			},
-		}
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				// Gateway gets stopped while Restore is in flight.
-				mu.Lock()
-				replicas = 1
-				desiredStatus = "stopped"
-				mu.Unlock()
-				return sleepdriver.WakeResult{Origin: "http://10.4.2.91:3001", PodName: "restored-gw-stop-rec", PodUID: "uid-sr-restored"}, nil
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       drv,
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor:   &mockSupervisor{},
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(now) },
-		})
-
-		if _, err := reaper.RunIdleSleepTick(context.Background()); err != nil {
-			t.Fatalf("sleep tick: %v", err)
-		}
-		mu.Lock()
-		gotScale0, gotReplicas := scaleToZeroCalls, replicas
-		mu.Unlock()
-		if store.commitAwakeCalls != 0 || gotScale0 != 1 || gotReplicas != 0 || store.abortWakeCalls != 1 ||
-			live["gw-stop-rec"].SleepState != platformstate.SleepStateSleeping {
-			t.Fatalf("stopped during recovery: commitAwake=%d scale0=%d replicas=%d abortWake=%d live=%+v",
-				store.commitAwakeCalls, gotScale0, gotReplicas, store.abortWakeCalls, live["gw-stop-rec"])
-		}
-	})
-
-	t.Run("stale Freeze Restore timeout after ownership loss to sleeping scales back to 0 on fresh context", func(t *testing.T) {
-		const now = int64(5_650_000)
-		var mu sync.Mutex
-		replicas := 0
-		scaleToZeroCalls := 0
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-loss-to":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-loss-to", "uid": "dep-uid-lto", "resourceVersion": "rv-lto-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-loss-to":
-				scaleToZeroCalls++
-				replicas = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-loss-to": {
-				GatewayID:  "gw-loss-to",
-				SleepState: platformstate.SleepStateAwake,
-				SleepEpoch: 30,
-				WakeMode:   platformstate.WakeModeSnapshot,
-			},
-		}
-		store := &fakeReaperStore{
-			candidates: []SleepCandidate{makeIdleCandidate("gw-loss-to", "u-1", now-1_000_000)},
-			liveStates: live,
-			commitSleepingErr: &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: "gw-loss-to"},
-				Fence:    "sleepState",
-				Expected: platformstate.SleepStateSleepingPrep,
-				Actual:   platformstate.SleepStateAwake,
-			},
-		}
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(ctx context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				<-ctx.Done()
-				mu.Lock()
-				replicas = 1
-				mu.Unlock()
-				store.mu.Lock()
-				live["gw-loss-to"].SleepState = platformstate.SleepStateSleeping
-				live["gw-loss-to"].SleepEpoch = 32
-				store.mu.Unlock()
-				return sleepdriver.WakeResult{}, ctx.Err()
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       drv,
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Namespace:    "prod",
-			PrepLeaseMs:  40,
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(now) },
-		})
-
-		res, err := reaper.RunIdleSleepTick(context.Background())
-		if err != nil || res.Failed != 1 {
-			t.Fatalf("sleep tick = (%+v, %v), want Failed=1", res, err)
-		}
-		mu.Lock()
-		gotReplicas, gotScale0 := replicas, scaleToZeroCalls
-		mu.Unlock()
-		if gotReplicas != 0 || gotScale0 != 1 || live["gw-loss-to"].SleepState != platformstate.SleepStateSleeping {
-			t.Fatalf("timeout ownership loss cleanup: replicas=%d scale0=%d live=%+v",
-				gotReplicas, gotScale0, live["gw-loss-to"])
-		}
-	})
-
-	t.Run("reconcileStaleFreezeReplicas retries GetSleepState + ClaimRecoveryWake across concurrent waking->awake commit", func(t *testing.T) {
-		const now = int64(5_700_000)
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-retry": {
-				GatewayID:  "gw-retry",
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: 12,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
-		}
-		var claimAttempts atomic.Int32
-		store := &fakeReaperStore{
-			candidates: []SleepCandidate{makeIdleCandidate("gw-retry", "u-1", now-1_000_000)},
-			liveStates: live,
-			commitSleepingErr: &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: "gw-retry"},
-				Fence:    "sleepState",
-				Expected: platformstate.SleepStateSleepingPrep,
-				Actual:   platformstate.SleepStateWaking,
-			},
-		}
-		store.claimRecoveryFn = func(gatewayID, expectedState string, expectedEpoch int64) (int64, error) {
-			store.mu.Lock()
-			defer store.mu.Unlock()
-			st := live[gatewayID]
-			if claimAttempts.Add(1) == 1 {
-				// Simulate concurrent waking -> awake commit between GetSleepState and ClaimRecoveryWake.
-				st.SleepState = platformstate.SleepStateAwake
-				return 0, &platformstate.FenceMismatchError{
-					Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-					Fence:    "sleepState",
-					Expected: expectedState,
-					Actual:   platformstate.SleepStateAwake,
-				}
-			}
-			if st.SleepState != expectedState || st.SleepEpoch != expectedEpoch {
-				return 0, &platformstate.FenceMismatchError{
-					Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-					Fence:    "sleepState",
-					Expected: expectedState,
-					Actual:   st.SleepState,
-				}
-			}
-			st.SleepState = platformstate.SleepStateWaking
-			st.SleepEpoch++
-			return st.SleepEpoch, nil
-		}
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				return sleepdriver.WakeResult{Origin: "http://10.4.2.95:3001", PodName: "restored-gw-retry"}, nil
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:      store,
-			Driver:     drv,
-			Supervisor: &mockSupervisor{},
-			Now:        func() time.Time { return time.UnixMilli(now) },
-		})
-
-		res, err := reaper.RunIdleSleepTick(context.Background())
-		if err != nil || res.Failed != 1 {
-			t.Fatalf("sleep tick = (%+v, %v), want Failed=1", res, err)
-		}
-		if claimAttempts.Load() != 2 || drv.restoreCalls != 1 || store.commitAwakeCalls != 1 ||
-			live["gw-retry"].SleepState != platformstate.SleepStateAwake || live["gw-retry"].SleepEpoch != 13 ||
-			live["gw-retry"].ActiveEndpointOrigin == nil || *live["gw-retry"].ActiveEndpointOrigin != "http://10.4.2.95:3001" {
-			t.Fatalf("retry recovery failed: attempts=%d restore=%d commitAwake=%d live=%+v",
-				claimAttempts.Load(), drv.restoreCalls, store.commitAwakeCalls, live["gw-retry"])
-		}
-	})
-}
+type (
+	sleepRow = platformstate.GatewaySleepState
+	wakeRes  = sleepdriver.WakeResult
+	sleepTgt = sleepdriver.GatewaySleepTarget
+	pwReq    = sleepdriver.PostWakeRequest
+	pwResp   = sleepdriver.PostWakeResponse
+)
 
 type pausingFreezeDriver struct {
 	*mockDriver
-	onFreeze func(ctx context.Context, target sleepdriver.GatewaySleepTarget) (sleepdriver.SnapshotRef, error)
+	onFreeze func(context.Context, sleepTgt) (sleepdriver.SnapshotRef, error)
 }
 
-func (d *pausingFreezeDriver) Freeze(ctx context.Context, target sleepdriver.GatewaySleepTarget) (sleepdriver.SnapshotRef, error) {
-	return d.onFreeze(ctx, target)
+func (d *pausingFreezeDriver) Freeze(ctx context.Context, t sleepTgt) (sleepdriver.SnapshotRef, error) {
+	return d.onFreeze(ctx, t)
 }
 
-type reaperHandlerRT struct {
-	handler http.Handler
-}
+type reaperHandlerRT struct{ h http.Handler }
 
 func (h reaperHandlerRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := req.Context().Err(); err != nil {
 		return nil, err
 	}
 	rec := httptest.NewRecorder()
-	h.handler.ServeHTTP(rec, req)
+	h.h.ServeHTTP(rec, req)
 	return rec.Result(), nil
 }
 
-func newFakeReaperKubeClient(t *testing.T, handler http.Handler, ns string) *kube.Client {
+func newFakeReaperKubeClient(t *testing.T, h http.Handler, ns string) *kube.Client {
 	t.Helper()
-	tr, err := kube.NewRoundTripperTransport("https://kube.test.local", "test-token", reaperHandlerRT{handler: handler}, nil)
+	tr, err := kube.NewRoundTripperTransport("https://kube.test.local", "test-token", reaperHandlerRT{h: h}, nil)
 	if err != nil {
-		t.Fatalf("NewRoundTripperTransport: %v", err)
+		t.Fatalf("transport: %v", err)
 	}
 	return kube.NewClient(ns, tr)
 }
 
-func TestExpiredWakingReaperKubeReconciliation(t *testing.T) {
-	t.Run("tick 1 PostWake failure then tick 2 waking expiry retries PostWake on running pod and commits awake", func(t *testing.T) {
-		var mu sync.Mutex
-		replicas := 1
-		scaleToZeroCalls := 0
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-k1":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-k1", "uid": "dep-uid-k1", "resourceVersion": "rv-k1-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-k1":
-				scaleToZeroCalls++
-				replicas = 0
+func readyPodItem(name, uid, ip string) map[string]any {
+	return map[string]any{
+		"metadata": map[string]any{"name": name, "uid": uid},
+		"status":   map[string]any{"phase": "Running", "podIP": ip, "conditions": []any{map[string]any{"type": "Ready", "status": "True"}}},
+	}
+}
+
+type fakeKubeWorkload struct {
+	mu                                     sync.Mutex
+	gwID, depUID, depRV                    string
+	replicas                               int
+	podName, podUID, podIP, podPhase       string
+	podReady, checkBound, keepPodAfterZero bool
+	customPods                             []any
+	getStatus, patchStatus, keepPodFor     int
+	getCalls, patchCalls, podListCalls     int
+	postPatchPolls                         int
+	zeroPodsObserved                       atomic.Bool
+	lastPatchUID, lastPatchRV              string
+	lastPatchErr                           error
+	onDepGet                               func(*fakeKubeWorkload)
+	onDepPatch                             func(*fakeKubeWorkload) bool
+}
+
+func newWK(gwID string, rep int, ip string) *fakeKubeWorkload {
+	return &fakeKubeWorkload{
+		gwID: gwID, depUID: "dep-uid-" + gwID, depRV: "rv-" + gwID + "-1", replicas: rep,
+		podName: "octogee-gateway-" + gwID + "-pod", podUID: "uid-" + gwID, podIP: ip, podPhase: "Running", podReady: true,
+	}
+}
+
+func (f *fakeKubeWorkload) setRep(n int) { f.mu.Lock(); f.replicas = n; f.mu.Unlock() }
+func (f *fakeKubeWorkload) setGet(c int) { f.mu.Lock(); f.getStatus = c; f.mu.Unlock() }
+func (f *fakeKubeWorkload) setDep(uid, rv string, ps int) {
+	f.mu.Lock()
+	f.depUID, f.depRV, f.patchStatus = uid, rv, ps
+	f.mu.Unlock()
+}
+func (f *fakeKubeWorkload) wakeRes() wakeRes {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return wakeRes{Origin: "http://" + f.podIP + ":3001", PodName: f.podName, PodUID: f.podUID}
+}
+func (f *fakeKubeWorkload) stats() (rep, patches, lists int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.replicas, f.patchCalls, f.podListCalls
+}
+
+func (f *fakeKubeWorkload) client(t *testing.T) *kube.Client {
+	t.Helper()
+	depPath := "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-" + f.gwID
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == depPath:
+			f.mu.Lock()
+			f.getCalls++
+			if f.onDepGet != nil {
+				f.onDepGet(f)
+			}
+			st, uid, rv, rep := f.getStatus, f.depUID, f.depRV, f.replicas
+			f.mu.Unlock()
+			if st != 0 && st != http.StatusOK {
+				w.WriteHeader(st)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": "octogee-gateway-" + f.gwID, "uid": uid, "resourceVersion": rv}, "spec": map[string]any{"replicas": rep}})
+		case r.Method == http.MethodPatch && r.URL.Path == depPath:
+			var body struct {
+				Metadata struct {
+					UID             string `json:"uid"`
+					ResourceVersion string `json:"resourceVersion"`
+				} `json:"metadata"`
+				Spec struct {
+					Replicas *int `json:"replicas"`
+				} `json:"spec"`
+			}
+			decErr := json.NewDecoder(r.Body).Decode(&body)
+			f.mu.Lock()
+			f.patchCalls++
+			f.lastPatchUID, f.lastPatchRV = body.Metadata.UID, body.Metadata.ResourceVersion
+			if decErr != nil {
+				f.lastPatchErr = decErr
+			} else if body.Spec.Replicas == nil || *body.Spec.Replicas != 0 {
+				f.lastPatchErr = errors.New("expected explicit spec.replicas == 0")
+			}
+			onPatch := f.onDepPatch
+			f.mu.Unlock()
+			if onPatch != nil && onPatch(f) {
 				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				if replicas == 0 {
+				return
+			}
+			f.mu.Lock()
+			if f.checkBound && (body.Metadata.UID != f.depUID || body.Metadata.ResourceVersion != f.depRV) {
+				f.mu.Unlock()
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"reason":"Conflict"}`))
+				return
+			}
+			if f.patchStatus != 0 && f.patchStatus != http.StatusOK {
+				st := f.patchStatus
+				f.mu.Unlock()
+				w.WriteHeader(st)
+				return
+			}
+			f.replicas, f.postPatchPolls = 0, 0
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+			f.mu.Lock()
+			f.podListCalls++
+			if f.customPods != nil {
+				items := f.customPods
+				f.mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+				return
+			}
+			if f.replicas == 0 && !f.keepPodAfterZero {
+				f.postPatchPolls++
+				if f.postPatchPolls > f.keepPodFor {
+					f.zeroPodsObserved.Store(true)
+					f.mu.Unlock()
 					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
 					return
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-k1-pod", "uid": "uid-k1"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.61",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
 			}
+			ready := "False"
+			if f.podReady {
+				ready = "True"
+			}
+			item := map[string]any{"metadata": map[string]any{"name": f.podName, "uid": f.podUID}, "status": map[string]any{"phase": f.podPhase, "podIP": f.podIP, "conditions": []any{map[string]any{"type": "Ready", "status": ready}}}}
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{item}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	return newFakeReaperKubeClient(t, h, "prod")
+}
+
+func liveRow(id, state string, ep int64, mode, desired string, owner ...string) (*fakeReaperStore, *sleepRow) {
+	row := sleepRow{GatewayID: id, SleepState: state, SleepEpoch: ep, WakeMode: mode}
+	if len(owner) > 0 && owner[0] != "" {
+		o := owner[0]
+		row.TransitionOwner = &o
+	}
+	s := &fakeReaperStore{liveStates: map[string]*sleepRow{id: &row}, expired: []sleepRow{row}}
+	if desired != "" {
+		s.roots = map[string]*platformstate.GatewayRoot{id: {GatewayID: id, DesiredStatus: desired}}
+	}
+	return s, &row
+}
+
+func staleStore(id, state string, ep int64, mode, actual string, nowMs int64) (*fakeReaperStore, *sleepRow) {
+	s, row := liveRow(id, state, ep, mode, "")
+	s.candidates = []SleepCandidate{makeIdleCandidate(id, "u-1", nowMs-1_000_000)}
+	s.commitSleepingErr = sleepFenceErr(id, stPrep, &sleepRow{SleepState: actual})
+	return s, row
+}
+
+func setRow(s *fakeReaperStore, row *sleepRow, state string, ep int64, mode string) {
+	s.mu.Lock()
+	row.SleepState, row.SleepEpoch, row.TransitionOwner = state, ep, nil
+	if mode != "" {
+		row.WakeMode = mode
+	}
+	s.mu.Unlock()
+}
+
+func restoreDrv(fn func(context.Context, sleepTgt) (wakeRes, error)) *mockDriver {
+	return &mockDriver{name: "gke-pod-snapshot", restoreFn: fn}
+}
+
+func failSup(msg string) *mockSupervisor {
+	return &mockSupervisor{postWakeFn: func(context.Context, string, pwReq) (pwResp, error) { return pwResp{}, errors.New(msg) }}
+}
+
+func failOnceSup() *mockSupervisor {
+	var n atomic.Int32
+	return &mockSupervisor{postWakeFn: func(_ context.Context, _ string, req pwReq) (pwResp, error) {
+		if n.Add(1) == 1 {
+			return pwResp{}, errors.New("initial failed")
+		}
+		return pwResp{Ready: true, Epoch: req.Epoch}, nil
+	}}
+}
+
+func mutableRoot(init string) (func(string) (*platformstate.GatewayRoot, error), func(string), func() string) {
+	var mu sync.Mutex
+	cur := init
+	return func(id string) (*platformstate.GatewayRoot, error) {
+			mu.Lock()
+			st := cur
+			mu.Unlock()
+			return &platformstate.GatewayRoot{GatewayID: id, DesiredStatus: st}, nil
+		}, func(next string) { mu.Lock(); cur = next; mu.Unlock() },
+		func() string { mu.Lock(); defer mu.Unlock(); return cur }
+}
+
+func retirableRoot() (func(string) (*platformstate.GatewayRoot, error), func()) {
+	var retired atomic.Bool
+	return func(id string) (*platformstate.GatewayRoot, error) {
+		r := &platformstate.GatewayRoot{GatewayID: id, DesiredStatus: "running"}
+		if retired.Load() {
+			r.RetirementClaim = map[string]any{"operationId": "op-retire-1"}
+		}
+		return r, nil
+	}, func() { retired.Store(true) }
+}
+
+func mkReaper(t *testing.T, s *fakeReaperStore, drv sleepdriver.SandboxSleepDriver, kc *kube.Client, sup sleepdriver.SupervisorLifecycleClient, nowMs *int64, leaseMs ...int64) *SleepReaper {
+	t.Helper()
+	if drv == nil {
+		drv = &mockDriver{name: "gke-pod-snapshot"}
+	}
+	var k sleepdriver.KubeRESTClient
+	if kc != nil {
+		k = kc
+	}
+	deps := SleepReaperDeps{Store: s, Driver: drv, KubeClient: k, Supervisor: sup, Namespace: "prod", PollInterval: 2 * time.Millisecond, Now: func() time.Time { return time.UnixMilli(*nowMs) }}
+	if len(leaseMs) > 0 {
+		deps.PrepLeaseMs = leaseMs[0]
+	}
+	return NewSleepReaper(deps)
+}
+
+func expectZeroPodsAbort(s *fakeReaperStore, wk *fakeKubeWorkload, row *sleepRow) *atomic.Bool {
+	var seen atomic.Bool
+	s.abortWakeFn = func(_ context.Context, _ string, ep int64, mode string) error {
+		seen.Store(wk.zeroPodsObserved.Load())
+		s.mu.Lock()
+		row.SleepState, row.TransitionOwner, row.WakeMode = stSleeping, nil, mode
+		s.abortWakeCalls++
+		s.lastAbortWakeEpoch, s.lastAbortWakeMode = ep, mode
+		s.mu.Unlock()
+		return nil
+	}
+	return &seen
+}
+
+func waitSignal(t *testing.T, started, done <-chan struct{}, label string) {
+	t.Helper()
+	select {
+	case <-started:
+	case <-done:
+		t.Fatalf("exited before %s", label)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timeout waiting for %s", label)
+	}
+}
+
+func TestExpiredSleepPrepRestoreTimeoutAndPostWakeFailureWakingExpiry(t *testing.T) {
+	bg := context.Background()
+
+	t.Run("prep Restore timeout retains waking", func(t *testing.T) {
+		s, row := liveRow("gw-timeout", stPrep, 7, "", "")
+		var sawDL atomic.Bool
+		drv := restoreDrv(func(ctx context.Context, _ sleepTgt) (wakeRes, error) {
+			<-ctx.Done()
+			sawDL.Store(errors.Is(ctx.Err(), context.DeadlineExceeded))
+			return wakeRes{}, ctx.Err()
 		})
-
-		store := &fakeReaperStore{
-			expired: []platformstate.GatewaySleepState{
-				{GatewayID: "gw-k1", SleepState: platformstate.SleepStateSleepingPrep, SleepEpoch: 30},
-			},
-		}
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				return sleepdriver.WakeResult{Origin: "http://10.4.2.61:3001", PodName: "octogee-gateway-gw-k1-pod", PodUID: "uid-k1"}, nil
-			},
-		}
-		var postCalls atomic.Int32
-		sup := &mockSupervisor{
-			postWakeFn: func(_ context.Context, origin string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				if postCalls.Add(1) == 1 {
-					return sleepdriver.PostWakeResponse{Ready: false, Epoch: req.Epoch}, nil
-				}
-				if origin != "http://10.4.2.61:3001" {
-					return sleepdriver.PostWakeResponse{}, errors.New("unexpected origin: " + origin)
-				}
-				return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch}, nil
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       drv,
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor:   sup,
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(6_000_000) },
-		})
-
-		// Tick 1: expired sleeping_prep -> Restore starts pod, PostWake returns ready=false -> stays waking.
-		res1, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || res1.ReapedPrep != 0 || sup.postWakeCalls != 1 || store.abortWakeCalls != 0 || store.commitAwakeCalls != 0 {
-			t.Fatalf("tick 1 = (%+v, %v) postWake=%d abortWake=%d commitAwake=%d", res1, err, sup.postWakeCalls, store.abortWakeCalls, store.commitAwakeCalls)
-		}
-
-		// Tick 2: expired waking -> K8s shows Ready pod -> retries PostWake without calling driver.Restore -> commits awake.
-		store.expired = []platformstate.GatewaySleepState{
-			{GatewayID: "gw-k1", SleepState: platformstate.SleepStateWaking, SleepEpoch: 31, WakeMode: platformstate.WakeModeColdBoot},
-		}
-		res2, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || res2.ReapedWake != 1 || sup.postWakeCalls != 2 || store.abortWakeCalls != 0 || store.commitAwakeCalls != 1 ||
-			store.lastCommitAwakeOrigin != "http://10.4.2.61:3001" || scaleToZeroCalls != 0 || drv.restoreCalls != 1 {
-			t.Fatalf("tick 2 = (%+v, %v) postWake=%d abortWake=%d commitAwake=%d origin=%q scale0=%d restore=%d",
-				res2, err, sup.postWakeCalls, store.abortWakeCalls, store.commitAwakeCalls, store.lastCommitAwakeOrigin, scaleToZeroCalls, drv.restoreCalls)
+		now := int64(3_000_000)
+		res, err := mkReaper(t, s, drv, nil, &mockSupervisor{}, &now, 40).RunExpiredTransitionReaperTick(bg)
+		if err != nil || res.ReapedPrep != 0 || drv.restoreCalls != 1 || !sawDL.Load() || s.claimPrepCalls != 1 || s.abortWakeCalls != 0 || s.commitAwakeCalls != 0 || row.SleepState != stWaking || row.SleepEpoch != 8 {
+			t.Fatalf("(%+v,%v) restore=%d dl=%v claims=%d abort=%d commit=%d row=%+v", res, err, drv.restoreCalls, sawDL.Load(), s.claimPrepCalls, s.abortWakeCalls, s.commitAwakeCalls, row)
 		}
 	})
 
-	t.Run("persistent PostWake failure scales Deployment to 0 and confirms zero pods before calling AbortWake", func(t *testing.T) {
+	t.Run("PostWake fail tick1 then waking expiry tick2 commits awake", func(t *testing.T) {
+		s, row := liveRow("gw-pw", stPrep, 20, "", "")
 		var mu sync.Mutex
-		replicas := 1
-		postPatchPolls := 0
-		scaleToZeroCalls := 0
-		scaleStatus := http.StatusInternalServerError
-		var patchValidationErr error
-		var zeroPodsObserved atomic.Bool
-
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var epochs []int64
+		sup := &mockSupervisor{postWakeFn: func(_ context.Context, _ string, req pwReq) (pwResp, error) {
 			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-k2":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-k2", "uid": "dep-uid-k2", "resourceVersion": "rv-k2-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-k2":
-				scaleToZeroCalls++
-				var body struct {
-					Metadata struct {
-						UID             string `json:"uid"`
-						ResourceVersion string `json:"resourceVersion"`
-					} `json:"metadata"`
-					Spec struct {
-						Replicas *int `json:"replicas"`
-					} `json:"spec"`
-				}
-				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-					patchValidationErr = err
-				} else if body.Spec.Replicas == nil || *body.Spec.Replicas != 0 {
-					patchValidationErr = errors.New("expected explicit spec.replicas == 0 in PATCH body")
-				} else if body.Metadata.UID != "dep-uid-k2" || body.Metadata.ResourceVersion != "rv-k2-1" {
-					patchValidationErr = errors.New("expected bound metadata.uid and metadata.resourceVersion in PATCH body")
-				}
-				if scaleStatus != http.StatusOK {
-					w.WriteHeader(scaleStatus)
-					return
-				}
-				replicas = 0
-				postPatchPolls = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				if replicas == 0 {
-					postPatchPolls++
-					if postPatchPolls >= 2 {
-						zeroPodsObserved.Store(true)
-						_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-						return
-					}
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-k2-pod", "uid": "uid-k2"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.62",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
+			epochs = append(epochs, req.Epoch)
+			n := len(epochs)
+			mu.Unlock()
+			if n == 1 {
+				return pwResp{}, errors.New("transient")
 			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-k2": {
-				GatewayID:  "gw-k2",
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: 41,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
+			return pwResp{Ready: true, Epoch: req.Epoch}, nil
+		}}
+		now := int64(4_000_000)
+		r := mkReaper(t, s, nil, nil, sup, &now)
+		if r1, err := r.RunExpiredTransitionReaperTick(bg); err != nil || r1.ReapedPrep != 0 || s.abortWakeCalls != 0 || s.commitAwakeCalls != 0 || row.SleepState != stWaking || row.SleepEpoch != 21 {
+			t.Fatalf("t1=(%+v,%v) row=%+v", r1, err, row)
 		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-k2"]},
-		}
-		var zeroPodsBeforeAbort atomic.Bool
-		store.abortWakeFn = func(_ context.Context, gatewayID string, expectedEpoch int64, wakeMode string) error {
-			zeroPodsBeforeAbort.Store(zeroPodsObserved.Load())
-			store.mu.Lock()
-			defer store.mu.Unlock()
-			st := live[gatewayID]
-			st.SleepState = platformstate.SleepStateSleeping
-			st.TransitionOwner = nil
-			st.WakeMode = wakeMode
-			store.abortWakeCalls++
-			store.lastAbortWakeEpoch = expectedEpoch
-			store.lastAbortWakeMode = wakeMode
-			return nil
-		}
-		sup := &mockSupervisor{
-			postWakeFn: func(_ context.Context, _ string, _ sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				return sleepdriver.PostWakeResponse{}, errors.New("wedged supervisor")
-			},
-		}
-		nowMs := int64(7_000_000)
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor:   sup,
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(nowMs) },
-		})
-
-		// First waking-expiry tick: PostWake fails AND scale-to-0 fails (500) -> MUST NOT call AbortWake;
-		// row advances to cleanup owner at epoch 43 (41 -> 42 -> 43).
-		res1, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || res1.ReapedWake != 0 || store.abortWakeCalls != 0 || scaleToZeroCalls != 1 ||
-			live["gw-k2"].SleepState != platformstate.SleepStateWaking || live["gw-k2"].SleepEpoch != 43 ||
-			!isCleanupScaleDownOwner(live["gw-k2"].TransitionOwner) {
-			t.Fatalf("failed scale-to-0 tick = (%+v, %v) abortWake=%d scale0=%d live=%+v",
-				res1, err, store.abortWakeCalls, scaleToZeroCalls, live["gw-k2"])
-		}
-
-		// Second waking-expiry tick (advanced clock, reloaded from persisted cleanup row):
-		// scale-to-0 succeeds and confirms 0 pods -> NOW AbortWake is safe at epoch 44.
-		nowMs += 120_000
-		store.expired = []platformstate.GatewaySleepState{*live["gw-k2"]}
+		now += 120_000
+		s.expired = []sleepRow{*row}
+		r2, err := r.RunExpiredTransitionReaperTick(bg)
 		mu.Lock()
-		scaleStatus = http.StatusOK
+		got := append([]int64(nil), epochs...)
 		mu.Unlock()
-		res2, err := reaper.RunExpiredTransitionReaperTick(context.Background())
+		if err != nil || r2.ReapedWake != 1 || s.abortWakeCalls != 0 || s.commitAwakeCalls != 1 || s.lastCommitAwakeEpoch != 22 || row.SleepState != stAwake || len(got) != 2 || got[0] != 21 || got[1] != 22 {
+			t.Fatalf("t2=(%+v,%v) epochs=%v row=%+v", r2, err, got, row)
+		}
+	})
+
+	t.Run("no-KubeClient 403 retry after PostWake failure retains waking", func(t *testing.T) {
+		s, row := liveRow("gw-nokube", stPrep, 60, "", "")
+		drv := &mockDriver{name: "gke-pod-snapshot"}
+		now := int64(4_500_000)
+		r := mkReaper(t, s, drv, nil, failSup("post-wake failed"), &now)
+		if r1, err := r.RunExpiredTransitionReaperTick(bg); err != nil || r1.ReapedPrep != 0 || s.abortWakeCalls != 0 || drv.restoreCalls != 1 || row.SleepEpoch != 61 {
+			t.Fatalf("t1=(%+v,%v) restore=%d row=%+v", r1, err, drv.restoreCalls, row)
+		}
+		now += 120_000
+		drv.restoreErr = &kube.APIError{StatusCode: http.StatusForbidden, Path: "/deployments", Body: "forbidden"}
+		s.expired = []sleepRow{*row}
+		if r2, err := r.RunExpiredTransitionReaperTick(bg); err != nil || r2.ReapedWake != 0 || s.abortWakeCalls != 0 || s.commitAwakeCalls != 0 || drv.restoreCalls != 2 || row.SleepEpoch != 62 {
+			t.Fatalf("t2=(%+v,%v) restore=%d row=%+v", r2, err, drv.restoreCalls, row)
+		}
+	})
+
+	t.Run("cross-leader stale Freeze recovers with live epoch and origin", func(t *testing.T) {
+		nowA, nowB := int64(5_000_000), int64(5_120_000)
+		sA, row := staleStore("gw-stale", stPrep, 11, wmSnap, stAwake, nowA)
+		started, resume, doneSig := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		release := func() { once.Do(func() { close(resume) }) }
+		defer release()
+		var rep, restores atomic.Int32
+		rep.Store(1)
+		drv := restoreDrv(func(_ context.Context, tgt sleepTgt) (wakeRes, error) {
+			rep.Store(1)
+			orig := "http://10.4.2.77:3001"
+			if restores.Add(1) >= 2 {
+				orig = "http://10.4.2.99:3001"
+			}
+			return wakeRes{Origin: orig, PodName: "restored-" + tgt.GatewayID}, nil
+		})
+		pDrv := &pausingFreezeDriver{mockDriver: drv, onFreeze: func(_ context.Context, tgt sleepTgt) (sleepdriver.SnapshotRef, error) {
+			close(started)
+			<-resume
+			rep.Store(0)
+			return sleepdriver.SnapshotRef{Driver: "gke-pod-snapshot", ID: "snap-stale", Release: tgt.Release}, nil
+		}}
+		var mu sync.Mutex
+		var epochs []int64
+		sup := &mockSupervisor{postWakeFn: func(_ context.Context, _ string, req pwReq) (pwResp, error) {
+			mu.Lock()
+			epochs = append(epochs, req.Epoch)
+			mu.Unlock()
+			return pwResp{Ready: true, Epoch: req.Epoch}, nil
+		}}
+		var resA IdleSleepResult
+		go func() { resA, _ = mkReaper(t, sA, pDrv, nil, sup, &nowA).RunIdleSleepTick(bg); close(doneSig) }()
+		waitSignal(t, started, doneSig, "leaderA Freeze")
+		sB := &fakeReaperStore{liveStates: sA.liveStates, expired: []sleepRow{{GatewayID: "gw-stale", SleepState: stPrep, SleepEpoch: 11}}}
+		if _, err := mkReaper(t, sB, drv, nil, sup, &nowB).RunExpiredTransitionReaperTick(bg); err != nil || sB.commitAwakeCalls != 1 || row.SleepEpoch != 12 {
+			t.Fatalf("leaderB err=%v commit=%d row=%+v", err, sB.commitAwakeCalls, row)
+		}
+		release()
+		<-doneSig
 		mu.Lock()
-		valErr := patchValidationErr
+		got := append([]int64(nil), epochs...)
 		mu.Unlock()
-		if valErr != nil {
-			t.Fatalf("PATCH body validation failed: %v", valErr)
-		}
-		if err != nil || res2.ReapedWake != 1 || store.abortWakeCalls != 1 || !zeroPodsBeforeAbort.Load() || store.lastAbortWakeEpoch != 44 ||
-			replicas != 0 || scaleToZeroCalls != 2 || live["gw-k2"].SleepState != platformstate.SleepStateSleeping {
-			t.Fatalf("confirmed scale-to-0 tick = (%+v, %v) abortWake=%d zeroPodsBeforeAbort=%v epoch=%d replicas=%d scale0=%d live=%+v",
-				res2, err, store.abortWakeCalls, zeroPodsBeforeAbort.Load(), store.lastAbortWakeEpoch, replicas, scaleToZeroCalls, live["gw-k2"])
+		if resA.Failed != 1 || drv.deleteCalls != 1 || rep.Load() != 1 || len(got) != 2 || got[0] != 12 || got[1] != 13 ||
+			row.SleepState != stAwake || row.SleepEpoch != 13 || row.ActiveEndpointOrigin == nil || *row.ActiveEndpointOrigin != "http://10.4.2.99:3001" {
+			t.Fatalf("resA=%+v del=%d rep=%d epochs=%v row=%+v", resA, drv.deleteCalls, rep.Load(), got, row)
 		}
 	})
 
-	t.Run("expired waking with Deployment replicas=0 and terminating Ready pod scales/waits for 0 pods before AbortWake instead of CommitAwake", func(t *testing.T) {
-		var mu sync.Mutex
-		podPolls := 0
-		var zeroPodsObserved atomic.Bool
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-k3":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-k3", "uid": "dep-uid-k3", "resourceVersion": "rv-k3-1"},
-					"spec":     map[string]any{"replicas": 0},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-k3":
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				podPolls++
-				if podPolls == 1 {
-					// First list (InspectGatewayWorkload): pod still looks Ready before termination propagates.
-					_ = json.NewEncoder(w).Encode(map[string]any{
-						"items": []any{
-							map[string]any{
-								"metadata": map[string]any{"name": "octogee-gateway-gw-k3-pod", "uid": "uid-k3"},
-								"status": map[string]any{
-									"phase":      "Running",
-									"podIP":      "10.4.2.63",
-									"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-								},
-							},
-						},
-					})
-					return
+	t.Run("stale Freeze skips Restore when sleeping or already running", func(t *testing.T) {
+		for _, tc := range []struct {
+			id, state, mode, actual string
+			ep                      int64
+			withLiveKube            bool
+		}{
+			{"gw-now-sleeping", stSleeping, wmBoot, stWaking, 15, false},
+			{"gw-already-up", stAwake, wmSnap, stAwake, 360, true},
+		} {
+			now := int64(5_500_000)
+			s, row := staleStore(tc.id, tc.state, tc.ep, tc.mode, tc.actual, now)
+			var kc *kube.Client
+			if tc.withLiveKube {
+				kc = newWK(tc.id, 1, "10.4.2.115").client(t)
+			}
+			drv, sup := &mockDriver{name: "gke-pod-snapshot"}, &mockSupervisor{}
+			if res, err := mkReaper(t, s, drv, kc, sup, &now).RunIdleSleepTick(bg); err != nil || res.Failed != 1 || drv.restoreCalls != 0 || s.claimRecoveryCalls != 0 || sup.postWakeCalls != 0 || row.SleepEpoch != tc.ep || (!tc.withLiveKube && drv.deleteCalls != 1) {
+				t.Fatalf("%s: (%+v,%v) restore=%d rec=%d pw=%d del=%d row=%+v", tc.id, res, err, drv.restoreCalls, s.claimRecoveryCalls, sup.postWakeCalls, drv.deleteCalls, row)
+			}
+		}
+	})
+
+	t.Run("stale Freeze ownership loss to sleeping scales back to 0 past reconcileCtx", func(t *testing.T) {
+		for _, tc := range []struct {
+			id     string
+			ep     int64
+			retErr bool
+			wantEp int64
+		}{
+			{"gw-loss", 20, false, 23},
+			{"gw-loss-to", 30, true, 33},
+		} {
+			now := int64(5_600_000)
+			wk := newWK(tc.id, 0, "10.4.2.89")
+			s, row := staleStore(tc.id, stAwake, tc.ep, wmSnap, stAwake, now)
+			drv := restoreDrv(func(ctx context.Context, _ sleepTgt) (wakeRes, error) {
+				<-ctx.Done()
+				wk.setRep(1)
+				setRow(s, row, stSleeping, tc.ep+2, "")
+				if tc.retErr {
+					return wakeRes{}, ctx.Err()
 				}
-				// Subsequent list (ScaleGatewayToZero wait): pod finished terminating.
-				zeroPodsObserved.Store(true)
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-			default:
-				w.WriteHeader(http.StatusNotFound)
+				return wk.wakeRes(), nil
+			})
+			res, err := mkReaper(t, s, drv, wk.client(t), nil, &now, 40).RunIdleSleepTick(bg)
+			if rep, patches, _ := wk.stats(); err != nil || res.Failed != 1 || rep != 0 || patches != 1 || s.claimCleanupCalls != 1 || s.abortWakeCalls != 1 || row.SleepState != stSleeping || row.SleepEpoch != tc.wantEp {
+				t.Fatalf("%s: (%+v,%v) rep=%d p=%d cln=%d abort=%d row=%+v", tc.id, res, err, rep, patches, s.claimCleanupCalls, s.abortWakeCalls, row)
 			}
-		})
-
-		store := &fakeReaperStore{
-			expired: []platformstate.GatewaySleepState{
-				{GatewayID: "gw-k3", SleepState: platformstate.SleepStateWaking, SleepEpoch: 51, WakeMode: platformstate.WakeModeColdBoot},
-			},
-		}
-		var zeroPodsBeforeAbort atomic.Bool
-		store.abortWakeFn = func(_ context.Context, _ string, expectedEpoch int64, wakeMode string) error {
-			zeroPodsBeforeAbort.Store(zeroPodsObserved.Load())
-			store.mu.Lock()
-			store.abortWakeCalls++
-			store.lastAbortWakeEpoch = expectedEpoch
-			store.lastAbortWakeMode = wakeMode
-			store.mu.Unlock()
-			return nil
-		}
-		sup := &mockSupervisor{}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor:   sup,
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(7_500_000) },
-		})
-
-		res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || res.ReapedWake != 1 || store.abortWakeCalls != 1 || !zeroPodsBeforeAbort.Load() ||
-			store.commitAwakeCalls != 0 || sup.postWakeCalls != 0 {
-			t.Fatalf("replicas=0 terminating pod reap = (%+v, %v) abortWake=%d zeroPodsBeforeAbort=%v commitAwake=%d postWake=%d",
-				res, err, store.abortWakeCalls, zeroPodsBeforeAbort.Load(), store.commitAwakeCalls, sup.postWakeCalls)
 		}
 	})
 
-	t.Run("paused expired-wake reaper does not scale Deployment to 0 when another leader commits awake before PostWake fails", func(t *testing.T) {
-		var mu sync.Mutex
-		scaleToZeroCalls := 0
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-race":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-race", "uid": "dep-uid-race", "resourceVersion": "rv-race-1"},
-					"spec":     map[string]any{"replicas": 1},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-race":
-				scaleToZeroCalls++
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-race-pod", "uid": "uid-race"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.64",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
+	t.Run("concurrent BeginWake racing ClaimSleepingCleanup skips scale-to-0", func(t *testing.T) {
+		now := int64(5_620_000)
+		wk := newWK("gw-race-bw", 0, "10.4.2.88")
+		s, row := staleStore("gw-race-bw", stAwake, 25, wmSnap, stAwake, now)
+		s.claimCleanupFn = func(id string, ep int64, _ string) (int64, string, error) {
+			setRow(s, row, stWaking, ep+1, "")
+			return 0, "", sleepFenceErr(id, stSleeping, &sleepRow{SleepState: stWaking})
+		}
+		drv := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) {
+			wk.setRep(1)
+			setRow(s, row, stSleeping, 27, "")
+			return wk.wakeRes(), nil
+		})
+		if _, err := mkReaper(t, s, drv, wk.client(t), nil, &now).RunIdleSleepTick(bg); err != nil {
+			t.Fatal(err)
+		}
+		if _, p, _ := wk.stats(); p != 0 || s.claimCleanupCalls != 1 || s.abortWakeCalls != 0 {
+			t.Fatalf("p=%d cln=%d abort=%d", p, s.claimCleanupCalls, s.abortWakeCalls)
+		}
+	})
+
+	t.Run("reconcileStaleFreezeReplicas scales down when stopped during Restore", func(t *testing.T) {
+		now := int64(5_630_000)
+		wk := newWK("gw-stop-rec", 0, "10.4.2.91")
+		s, row := staleStore("gw-stop-rec", stAwake, 40, wmSnap, stAwake, now)
+		rootFn, setSt, _ := mutableRoot("running")
+		s.getRootFn = rootFn
+		drv := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) {
+			setSt("stopped")
+			wk.setRep(1)
+			return wk.wakeRes(), nil
+		})
+		if _, err := mkReaper(t, s, drv, wk.client(t), &mockSupervisor{}, &now).RunIdleSleepTick(bg); err != nil {
+			t.Fatal(err)
+		}
+		if rep, p, _ := wk.stats(); s.commitAwakeCalls != 0 || p != 1 || rep != 0 || s.abortWakeCalls != 1 || row.SleepState != stSleeping {
+			t.Fatalf("commit=%d p=%d rep=%d abort=%d row=%+v", s.commitAwakeCalls, p, rep, s.abortWakeCalls, row)
+		}
+	})
+
+	t.Run("reconcileStaleFreezeReplicas retries fence mismatch and transient DB errors", func(t *testing.T) {
+		now := int64(5_700_000)
+		s1, r1 := staleStore("gw-retry", stWaking, 12, wmBoot, stWaking, now)
+		var att atomic.Int32
+		s1.claimRecoveryFn = func(id, expSt string, expEp int64) (int64, error) {
+			s1.mu.Lock()
+			defer s1.mu.Unlock()
+			if att.Add(1) == 1 {
+				r1.SleepState = stAwake
+				return 0, sleepFenceErr(id, expSt, r1)
 			}
+			if r1.SleepState != expSt || r1.SleepEpoch != expEp {
+				return 0, sleepFenceErr(id, expSt, r1)
+			}
+			r1.SleepState = stWaking
+			r1.SleepEpoch++
+			return r1.SleepEpoch, nil
+		}
+		drv1 := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) {
+			return wakeRes{Origin: "http://10.4.2.95:3001", PodName: "p1"}, nil
 		})
+		if res, err := mkReaper(t, s1, drv1, nil, &mockSupervisor{}, &now).RunIdleSleepTick(bg); err != nil || res.Failed != 1 || att.Load() != 2 || drv1.restoreCalls != 1 || s1.commitAwakeCalls != 1 || r1.SleepState != stAwake || r1.SleepEpoch != 13 || r1.ActiveEndpointOrigin == nil || *r1.ActiveEndpointOrigin != "http://10.4.2.95:3001" {
+			t.Fatalf("fence retry: (%+v,%v) att=%d row=%+v", res, err, att.Load(), r1)
+		}
 
-		sharedLive := map[string]*platformstate.GatewaySleepState{
-			"gw-race": {
-				GatewayID:  "gw-race",
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: 40,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
+		s2, r2 := staleStore("gw-db-retry", stAwake, 250, wmUpgrade, stAwake, now)
+		var gets, claims atomic.Int32
+		s2.getSleepStateFn = func(string) (*sleepRow, error) {
+			if gets.Add(1) == 1 {
+				return nil, errors.New("transient pg reset")
+			}
+			s2.mu.Lock()
+			cp := *r2
+			s2.mu.Unlock()
+			return &cp, nil
 		}
-		storeA := &fakeReaperStore{
-			liveStates: sharedLive,
-			expired: []platformstate.GatewaySleepState{
-				{GatewayID: "gw-race", SleepState: platformstate.SleepStateWaking, SleepEpoch: 40, WakeMode: platformstate.WakeModeColdBoot},
-			},
+		s2.claimRecoveryFn = func(id, expSt string, expEp int64) (int64, error) {
+			s2.mu.Lock()
+			defer s2.mu.Unlock()
+			if r2.SleepState != expSt || r2.SleepEpoch != expEp {
+				return 0, sleepFenceErr(id, expSt, r2)
+			}
+			if claims.Add(1) == 1 {
+				r2.SleepEpoch++
+				return 0, errors.New("transient pg serialization")
+			}
+			r2.SleepState = stWaking
+			r2.SleepEpoch++
+			o := platformstate.TransitionOwnerRecoveryRestore
+			r2.TransitionOwner = &o
+			return r2.SleepEpoch, nil
 		}
-		postWakeStarted := make(chan struct{})
-		resumePostWake := make(chan struct{})
-		supA := &mockSupervisor{
-			postWakeFn: func(_ context.Context, _ string, _ sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				close(postWakeStarted)
-				<-resumePostWake
-				return sleepdriver.PostWakeResponse{}, errors.New("leader A post-wake failed")
-			},
-		}
-		kubeClient := newFakeReaperKubeClient(t, k8sHandler, "prod")
-		reaperA := NewSleepReaper(SleepReaperDeps{
-			Store:        storeA,
-			Driver:       &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient:   kubeClient,
-			Supervisor:   supA,
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(8_100_000) },
+		drv2 := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) {
+			return wakeRes{Origin: "http://10.4.2.100:3001", PodName: "p2"}, nil
 		})
-
-		var releasePostWakeOnce sync.Once
-		releasePostWake := func() { releasePostWakeOnce.Do(func() { close(resumePostWake) }) }
-		defer releasePostWake()
-
-		type tickOut struct {
-			res ExpiredTransitionResult
-			err error
+		if res, err := mkReaper(t, s2, drv2, nil, &mockSupervisor{}, &now).RunIdleSleepTick(bg); err != nil || res.Failed != 1 || gets.Load() != 3 || claims.Load() != 2 || drv2.restoreCalls != 1 || s2.commitAwakeCalls != 1 || r2.SleepState != stAwake || r2.SleepEpoch != 252 || r2.WakeMode != wmUpgrade {
+			t.Fatalf("db retry: (%+v,%v) g=%d c=%d row=%+v", res, err, gets.Load(), claims.Load(), r2)
 		}
-		doneA := make(chan tickOut, 1)
+	})
+}
+
+func TestExpiredWakingReaperKubeReconciliation(t *testing.T) {
+	bg := context.Background()
+
+	t.Run("tick1 PostWake fail then tick2 retries on running pod", func(t *testing.T) {
+		wk := newWK("gw-k1", 1, "10.4.2.61")
+		s, row := liveRow("gw-k1", stPrep, 30, "", "")
+		drv := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) { return wk.wakeRes(), nil })
+		var calls atomic.Int32
+		sup := &mockSupervisor{postWakeFn: func(_ context.Context, orig string, req pwReq) (pwResp, error) {
+			if calls.Add(1) == 1 {
+				return pwResp{Ready: false, Epoch: req.Epoch}, nil
+			}
+			if orig != "http://10.4.2.61:3001" {
+				return pwResp{}, errors.New("bad origin: " + orig)
+			}
+			return pwResp{Ready: true, Epoch: req.Epoch}, nil
+		}}
+		now := int64(6_000_000)
+		r := mkReaper(t, s, drv, wk.client(t), sup, &now)
+		if r1, err := r.RunExpiredTransitionReaperTick(bg); err != nil || r1.ReapedPrep != 0 || sup.postWakeCalls != 1 || s.abortWakeCalls != 0 || s.commitAwakeCalls != 0 {
+			t.Fatalf("t1=(%+v,%v) pw=%d", r1, err, sup.postWakeCalls)
+		}
+		now += 120_000
+		s.expired = []sleepRow{*row}
+		r2, err := r.RunExpiredTransitionReaperTick(bg)
+		if _, p, _ := wk.stats(); err != nil || r2.ReapedWake != 1 || sup.postWakeCalls != 2 || s.abortWakeCalls != 0 || s.commitAwakeCalls != 1 || s.lastCommitAwakeOrigin != "http://10.4.2.61:3001" || p != 0 || drv.restoreCalls != 1 {
+			t.Fatalf("t2=(%+v,%v) pw=%d orig=%q p=%d restore=%d", r2, err, sup.postWakeCalls, s.lastCommitAwakeOrigin, p, drv.restoreCalls)
+		}
+	})
+
+	t.Run("persistent PostWake failure scales to 0 and confirms zero pods", func(t *testing.T) {
+		wk := newWK("gw-k2", 1, "10.4.2.62")
+		wk.checkBound, wk.patchStatus, wk.keepPodFor = true, http.StatusInternalServerError, 1
+		s, row := liveRow("gw-k2", stWaking, 41, wmBoot, "")
+		zp := expectZeroPodsAbort(s, wk, row)
+		now := int64(7_000_000)
+		r := mkReaper(t, s, nil, wk.client(t), failSup("wedged"), &now)
+		r1, err := r.RunExpiredTransitionReaperTick(bg)
+		if _, p, _ := wk.stats(); err != nil || r1.ReapedWake != 0 || s.abortWakeCalls != 0 || p != 1 || row.SleepState != stWaking || row.SleepEpoch != 43 || !isCleanupScaleDownOwner(row.TransitionOwner) {
+			t.Fatalf("t1=(%+v,%v) p=%d row=%+v", r1, err, p, row)
+		}
+		now += 120_000
+		s.expired = []sleepRow{*row}
+		wk.setDep(wk.depUID, wk.depRV, http.StatusOK)
+		r2, err := r.RunExpiredTransitionReaperTick(bg)
+		wk.mu.Lock()
+		pErr, pUID, pRV := wk.lastPatchErr, wk.lastPatchUID, wk.lastPatchRV
+		wk.mu.Unlock()
+		if rep, p, _ := wk.stats(); err != nil || pErr != nil || pUID != wk.depUID || pRV != wk.depRV || r2.ReapedWake != 1 || s.abortWakeCalls != 1 || !zp.Load() || s.lastAbortWakeEpoch != 44 || rep != 0 || p != 2 || row.SleepState != stSleeping {
+			t.Fatalf("t2=(%+v,%v) pErr=%v uid=%q rv=%q zp=%v ep=%d rep=%d p=%d row=%+v", r2, err, pErr, pUID, pRV, zp.Load(), s.lastAbortWakeEpoch, rep, p, row)
+		}
+	})
+
+	t.Run("replicas=0 terminating Ready pod waits for 0 pods before AbortWake", func(t *testing.T) {
+		wk := newWK("gw-k3", 0, "10.4.2.63")
+		wk.keepPodFor = 1
+		s, row := liveRow("gw-k3", stWaking, 51, wmBoot, "")
+		zp := expectZeroPodsAbort(s, wk, row)
+		sup, now := &mockSupervisor{}, int64(7_500_000)
+		if res, err := mkReaper(t, s, nil, wk.client(t), sup, &now).RunExpiredTransitionReaperTick(bg); err != nil || res.ReapedWake != 1 || s.abortWakeCalls != 1 || !zp.Load() || s.commitAwakeCalls != 0 || sup.postWakeCalls != 0 {
+			t.Fatalf("(%+v,%v) abort=%d zp=%v commit=%d pw=%d", res, err, s.abortWakeCalls, zp.Load(), s.commitAwakeCalls, sup.postWakeCalls)
+		}
+	})
+
+	t.Run("paused expired-wake reaper skips scale-to-0 when another leader commits awake", func(t *testing.T) {
+		wk := newWK("gw-race", 1, "10.4.2.64")
+		kc := wk.client(t)
+		sA, row := liveRow("gw-race", stWaking, 40, wmBoot, "")
+		started, resume, doneSig := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		release := func() { once.Do(func() { close(resume) }) }
+		defer release()
+		supA := &mockSupervisor{postWakeFn: func(context.Context, string, pwReq) (pwResp, error) {
+			close(started)
+			<-resume
+			return pwResp{}, errors.New("leader A failed")
+		}}
+		nowA, nowB := int64(8_100_000), int64(8_300_000)
+		var resA ExpiredTransitionResult
+		var errA error
 		go func() {
-			r, err := reaperA.RunExpiredTransitionReaperTick(context.Background())
-			doneA <- tickOut{r, err}
+			resA, errA = mkReaper(t, sA, nil, kc, supA, &nowA).RunExpiredTransitionReaperTick(bg)
+			close(doneSig)
 		}()
-
-		// Wait until reaper A has completed ClaimExpiredWaking (40 -> 41) and
-		// InspectGatewayWorkload and is paused inside PostWake.
-		select {
-		case <-postWakeStarted:
-		case out := <-doneA:
-			t.Fatalf("leader A exited before PostWake: res=%+v err=%v", out.res, out.err)
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for leader A to enter PostWake")
+		waitSignal(t, started, doneSig, "leaderA PostWake")
+		sB := &fakeReaperStore{liveStates: sA.liveStates, expired: []sleepRow{*row}}
+		if rB, eB := mkReaper(t, sB, nil, kc, &mockSupervisor{}, &nowB).RunExpiredTransitionReaperTick(bg); eB != nil || rB.ReapedWake != 1 || row.SleepState != stAwake {
+			t.Fatalf("leaderB=(%+v,%v) row=%+v", rB, eB, row)
 		}
-
-		// Leader B now reaps epoch 41 -> 42 and commits the gateway awake!
-		storeB := &fakeReaperStore{
-			liveStates: sharedLive,
-			expired: []platformstate.GatewaySleepState{
-				{GatewayID: "gw-race", SleepState: platformstate.SleepStateWaking, SleepEpoch: 41, WakeMode: platformstate.WakeModeColdBoot},
-			},
-		}
-		reaperB := NewSleepReaper(SleepReaperDeps{
-			Store:        storeB,
-			Driver:       &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient:   kubeClient,
-			Supervisor:   &mockSupervisor{},
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(8_200_000) },
-		})
-		resB, errB := reaperB.RunExpiredTransitionReaperTick(context.Background())
-		if errB != nil || resB.ReapedWake != 1 || sharedLive["gw-race"].SleepState != platformstate.SleepStateAwake {
-			t.Fatalf("leader B reap = (%+v, %v) live=%+v, want ReapedWake=1 awake", resB, errB, sharedLive["gw-race"])
-		}
-
-		// Resume leader A so its PostWake fails. The pre-scale fence MUST reject
-		// with FenceMismatchError and NEVER call ScaleGatewayToZero.
-		releasePostWake()
-		outA := <-doneA
-		mu.Lock()
-		gotScale0 := scaleToZeroCalls
-		mu.Unlock()
-		if outA.err != nil || outA.res.FenceRaces != 1 || outA.res.ReapedWake != 0 || gotScale0 != 0 || storeA.abortWakeCalls != 0 {
-			t.Fatalf("leader A reap = (%+v, %v) scale0=%d abortWake=%d, want FenceRaces=1 ReapedWake=0 scale0=0 abortWake=0",
-				outA.res, outA.err, gotScale0, storeA.abortWakeCalls)
+		release()
+		<-doneSig
+		if _, p, _ := wk.stats(); errA != nil || resA.FenceRaces != 1 || resA.ReapedWake != 0 || p != 0 || sA.abortWakeCalls != 0 {
+			t.Fatalf("leaderA=(%+v,%v) p=%d abort=%d", resA, errA, p, sA.abortWakeCalls)
 		}
 	})
 
-	t.Run("expired waking defers reconciliation when two competing Ready pods exist in either list order", func(t *testing.T) {
-		oldReady := map[string]any{
-			"metadata": map[string]any{"name": "octogee-gateway-gw-ambig-old", "uid": "uid-old"},
-			"status": map[string]any{
-				"phase":      "Running",
-				"podIP":      "10.4.2.70",
-				"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-			},
-		}
-		newReady := map[string]any{
-			"metadata": map[string]any{"name": "octogee-gateway-gw-ambig-new", "uid": "uid-new"},
-			"status": map[string]any{
-				"phase":      "Running",
-				"podIP":      "10.4.2.71",
-				"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-			},
-		}
+	t.Run("competing Ready pods defer reconciliation in both list orders", func(t *testing.T) {
+		p1, p2 := readyPodItem("octogee-gateway-gw-ambig-old", "uid-old", "10.4.2.70"), readyPodItem("octogee-gateway-gw-ambig-new", "uid-new", "10.4.2.71")
 		for _, tc := range []struct {
 			name  string
 			items []any
-		}{
-			{"old-then-new", []any{oldReady, newReady}},
-			{"new-then-old", []any{newReady, oldReady}},
-		} {
+		}{{"old-first", []any{p1, p2}}, {"new-first", []any{p2, p1}}} {
 			t.Run(tc.name, func(t *testing.T) {
-				var scaleToZeroCalls atomic.Int32
-				var podListCalls atomic.Int32
-				k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					w.Header().Set("Content-Type", "application/json")
-					switch {
-					case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-ambig":
-						_ = json.NewEncoder(w).Encode(map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-ambig", "uid": "dep-uid-ambig", "resourceVersion": "rv-ambig-1"},
-							"spec":     map[string]any{"replicas": 1},
-						})
-					case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-ambig":
-						scaleToZeroCalls.Add(1)
-						_ = json.NewEncoder(w).Encode(map[string]any{})
-					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-						podListCalls.Add(1)
-						_ = json.NewEncoder(w).Encode(map[string]any{"items": tc.items})
-					default:
-						w.WriteHeader(http.StatusNotFound)
-					}
-				})
-				store := &fakeReaperStore{
-					expired: []platformstate.GatewaySleepState{
-						{GatewayID: "gw-ambig", SleepState: platformstate.SleepStateWaking, SleepEpoch: 70, WakeMode: platformstate.WakeModeColdBoot},
-					},
-				}
-				sup := &mockSupervisor{}
-				reaper := NewSleepReaper(SleepReaperDeps{
-					Store:        store,
-					Driver:       &mockDriver{name: "gke-pod-snapshot"},
-					KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-					Supervisor:   sup,
-					Namespace:    "prod",
-					PollInterval: 2 * time.Millisecond,
-					Now:          func() time.Time { return time.UnixMilli(8_300_000) },
-				})
-
-				res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-				if err != nil || res.ReapedWake != 0 || podListCalls.Load() < 1 || sup.postWakeCalls != 0 || store.commitAwakeCalls != 0 ||
-					store.abortWakeCalls != 0 || scaleToZeroCalls.Load() != 0 {
-					t.Fatalf("ambiguous rollout reap = (%+v, %v) podLists=%d postWake=%d commitAwake=%d abortWake=%d scale0=%d",
-						res, err, podListCalls.Load(), sup.postWakeCalls, store.commitAwakeCalls, store.abortWakeCalls, scaleToZeroCalls.Load())
+				wk := newWK("gw-ambig", 1, "10.4.2.70")
+				wk.customPods = tc.items
+				s, _ := liveRow("gw-ambig", stWaking, 70, wmBoot, "")
+				sup, now := &mockSupervisor{}, int64(8_300_000)
+				res, err := mkReaper(t, s, nil, wk.client(t), sup, &now).RunExpiredTransitionReaperTick(bg)
+				if _, p, l := wk.stats(); err != nil || res.ReapedWake != 0 || l < 1 || sup.postWakeCalls != 0 || s.commitAwakeCalls != 0 || s.abortWakeCalls != 0 || p != 0 {
+					t.Fatalf("(%+v,%v) l=%d pw=%d c=%d a=%d p=%d", res, err, l, sup.postWakeCalls, s.commitAwakeCalls, s.abortWakeCalls, p)
 				}
 			})
 		}
 	})
 
-	t.Run("same-leader paused Freeze holding TryLockGateway blocks concurrent reaper until Freeze finishes", func(t *testing.T) {
-		const now = int64(8_000_000)
-		var lockMu sync.Mutex
+	t.Run("TryLockGateway blocks concurrent reaper while Freeze runs", func(t *testing.T) {
+		now := int64(8_000_000)
+		var lmu sync.Mutex
 		locked := map[string]bool{}
-		tryLock := func(gwID string) func() {
-			lockMu.Lock()
-			defer lockMu.Unlock()
-			if locked[gwID] {
+		tryLock := func(id string) func() {
+			lmu.Lock()
+			defer lmu.Unlock()
+			if locked[id] {
 				return nil
 			}
-			locked[gwID] = true
-			return func() {
-				lockMu.Lock()
-				delete(locked, gwID)
-				lockMu.Unlock()
-			}
+			locked[id] = true
+			return func() { lmu.Lock(); delete(locked, id); lmu.Unlock() }
 		}
-
-		store := &fakeReaperStore{
-			candidates: []SleepCandidate{makeIdleCandidate("gw-same", "u-1", now-1_000_000)},
-			expired: []platformstate.GatewaySleepState{
-				{GatewayID: "gw-same", SleepState: platformstate.SleepStateSleepingPrep, SleepEpoch: 11},
-			},
+		s := &fakeReaperStore{candidates: []SleepCandidate{makeIdleCandidate("gw-same", "u-1", now-1_000_000)}, expired: []sleepRow{{GatewayID: "gw-same", SleepState: stPrep, SleepEpoch: 11}}}
+		started, resume, doneSig := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		release := func() { once.Do(func() { close(resume) }) }
+		defer release()
+		base := &mockDriver{name: "gke-pod-snapshot"}
+		drv := &pausingFreezeDriver{mockDriver: base, onFreeze: func(_ context.Context, tgt sleepTgt) (sleepdriver.SnapshotRef, error) {
+			close(started)
+			<-resume
+			return sleepdriver.SnapshotRef{Driver: "gke-pod-snapshot", ID: "snap-same", Release: tgt.Release}, nil
+		}}
+		r := NewSleepReaper(SleepReaperDeps{Store: s, Driver: drv, Supervisor: &mockSupervisor{}, TryLockGateway: tryLock, Now: func() time.Time { return time.UnixMilli(now) }})
+		var sRes IdleSleepResult
+		go func() { sRes, _ = r.RunIdleSleepTick(bg); close(doneSig) }()
+		waitSignal(t, started, doneSig, "Freeze")
+		if rr, err := r.RunExpiredTransitionReaperTick(bg); err != nil || rr.ReapedPrep != 0 || s.claimPrepCalls != 0 || base.restoreCalls != 0 {
+			t.Fatalf("locked=(%+v,%v) c=%d r=%d", rr, err, s.claimPrepCalls, base.restoreCalls)
 		}
-		freezeStarted := make(chan struct{})
-		resumeFreeze := make(chan struct{})
-		baseDrv := &mockDriver{name: "gke-pod-snapshot"}
-		drv := &pausingFreezeDriver{
-			mockDriver: baseDrv,
-			onFreeze: func(_ context.Context, target sleepdriver.GatewaySleepTarget) (sleepdriver.SnapshotRef, error) {
-				close(freezeStarted)
-				<-resumeFreeze
-				return sleepdriver.SnapshotRef{Driver: "gke-pod-snapshot", ID: "snap-same", Release: target.Release}, nil
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:          store,
-			Driver:         drv,
-			Supervisor:     &mockSupervisor{},
-			TryLockGateway: tryLock,
-			Now:            func() time.Time { return time.UnixMilli(now) },
-		})
-
-		var releaseSameFreezeOnce sync.Once
-		releaseSameFreeze := func() { releaseSameFreezeOnce.Do(func() { close(resumeFreeze) }) }
-		defer releaseSameFreeze()
-
-		done := make(chan IdleSleepResult, 1)
-		go func() {
-			r, _ := reaper.RunIdleSleepTick(context.Background())
-			done <- r
-		}()
-		select {
-		case <-freezeStarted:
-		case r := <-done:
-			t.Fatalf("same-leader sleep tick exited before Freeze: %+v", r)
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for same-leader Freeze")
-		}
-
-		// Reaper tick on the same leader must skip gw-same while Freeze holds TryLockGateway.
-		reapRes, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || reapRes.ReapedPrep != 0 || store.claimPrepCalls != 0 || baseDrv.restoreCalls != 0 {
-			t.Fatalf("locked reap = (%+v, %v) claims=%d restore=%d, want 0/0/0",
-				reapRes, err, store.claimPrepCalls, baseDrv.restoreCalls)
-		}
-
-		releaseSameFreeze()
-		sleepRes := <-done
-		if sleepRes.Slept != 1 || store.commitSleepingCalls != 1 {
-			t.Fatalf("sleep result = %+v commits=%d, want Slept=1 commits=1", sleepRes, store.commitSleepingCalls)
+		release()
+		<-doneSig
+		if sRes.Slept != 1 || s.commitSleepingCalls != 1 {
+			t.Fatalf("sleep=%+v commits=%d", sRes, s.commitSleepingCalls)
 		}
 	})
 
-	t.Run("hanging PostWake hitting bounded sub-context still completes rollback ClaimExpiredWaking, ScaleGatewayToZero, and AbortWake", func(t *testing.T) {
-		var mu sync.Mutex
-		replicas := 1
-		scaleToZeroCalls := 0
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-hang":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-hang", "uid": "dep-uid-hang", "resourceVersion": "rv-hang-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-hang":
-				scaleToZeroCalls++
-				replicas = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				if replicas == 0 {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-hang-pod", "uid": "uid-hang"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.72",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-hang": {
-				GatewayID:  "gw-hang",
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: 80,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
-		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired: []platformstate.GatewaySleepState{
-				{GatewayID: "gw-hang", SleepState: platformstate.SleepStateWaking, SleepEpoch: 80, WakeMode: platformstate.WakeModeColdBoot},
-			},
-		}
-		var sawPostWakeDeadline atomic.Bool
-		sup := &mockSupervisor{
-			postWakeFn: func(ctx context.Context, _ string, _ sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				<-ctx.Done()
-				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					sawPostWakeDeadline.Store(true)
-				}
-				return sleepdriver.PostWakeResponse{}, ctx.Err()
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor:   sup,
-			Namespace:    "prod",
-			PrepLeaseMs:  120, // budget=60ms, postBudget=30ms
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(8_400_000) },
-		})
-
-		res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		mu.Lock()
-		gotReplicas, gotScale0 := replicas, scaleToZeroCalls
-		mu.Unlock()
-		if err != nil || res.ReapedWake != 1 || sup.postWakeCalls != 1 || !sawPostWakeDeadline.Load() ||
-			store.claimWakingCalls != 1 || store.claimOwnedCleanupCalls != 1 || gotScale0 != 1 || gotReplicas != 0 ||
-			store.abortWakeCalls != 1 || store.lastAbortWakeEpoch != 82 || live["gw-hang"].SleepState != platformstate.SleepStateSleeping {
-			t.Fatalf("hanging PostWake rollback = (%+v, %v) postWake=%d deadline=%v claims=%d ownedCleanup=%d scale0=%d replicas=%d abortWake=%d abortEpoch=%d live=%+v",
-				res, err, sup.postWakeCalls, sawPostWakeDeadline.Load(), store.claimWakingCalls, store.claimOwnedCleanupCalls, gotScale0, gotReplicas, store.abortWakeCalls, store.lastAbortWakeEpoch, live["gw-hang"])
+	t.Run("hanging PostWake completes rollback on fresh cleanup ctx", func(t *testing.T) {
+		wk := newWK("gw-hang", 1, "10.4.2.72")
+		s, row := liveRow("gw-hang", stWaking, 80, wmBoot, "")
+		var sawDL atomic.Bool
+		sup := &mockSupervisor{postWakeFn: func(ctx context.Context, _ string, _ pwReq) (pwResp, error) {
+			<-ctx.Done()
+			sawDL.Store(errors.Is(ctx.Err(), context.DeadlineExceeded))
+			return pwResp{}, ctx.Err()
+		}}
+		now := int64(8_400_000)
+		res, err := mkReaper(t, s, nil, wk.client(t), sup, &now, 120).RunExpiredTransitionReaperTick(bg)
+		if rep, p, _ := wk.stats(); err != nil || res.ReapedWake != 1 || sup.postWakeCalls != 1 || !sawDL.Load() || s.claimWakingCalls != 1 || s.claimOwnedCleanupCalls != 1 || p != 1 || rep != 0 || s.abortWakeCalls != 1 || s.lastAbortWakeEpoch != 82 || row.SleepState != stSleeping {
+			t.Fatalf("(%+v,%v) pw=%d dl=%v cw=%d oc=%d p=%d rep=%d a=%d ep=%d row=%+v", res, err, sup.postWakeCalls, sawDL.Load(), s.claimWakingCalls, s.claimOwnedCleanupCalls, p, rep, s.abortWakeCalls, s.lastAbortWakeEpoch, row)
 		}
 	})
 
-	t.Run("ambiguous ScaleGatewayToZero timeout reconciles replicas when another leader advanced row to awake at newer epoch", func(t *testing.T) {
-		var mu sync.Mutex
-		replicas := 1
-		podIP := "10.4.2.73"
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-s0to": {
-				GatewayID:  "gw-s0to",
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: 90,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
+	t.Run("ambiguous ScaleToZero or AbortWake timeout reconciles superseded awake row", func(t *testing.T) {
+		// Case A: ScaleGatewayToZero timeout after another leader committed awake.
+		wkA := newWK("gw-s0to", 1, "10.4.2.73")
+		wkA.keepPodAfterZero = true
+		sA, rA := liveRow("gw-s0to", stWaking, 90, wmBoot, "")
+		var supA atomic.Bool
+		wkA.onDepPatch = func(f *fakeKubeWorkload) bool {
+			f.setRep(0)
+			setRow(sA, rA, stAwake, 93, "")
+			supA.Store(true)
+			return true
 		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired: []platformstate.GatewaySleepState{
-				{GatewayID: "gw-s0to", SleepState: platformstate.SleepStateWaking, SleepEpoch: 90, WakeMode: platformstate.WakeModeColdBoot},
-			},
-		}
-		var supersededOnPatch atomic.Bool
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-s0to":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-s0to", "uid": "dep-uid-s0to", "resourceVersion": "rv-s0to-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-s0to":
-				// Patch commits replicas=0 while another leader deterministically
-				// supersedes abortEpoch (92) and commits awake (93); pod stays Running
-				// so waitForZeroRunningPods times out!
-				replicas = 0
-				store.mu.Lock()
-				live["gw-s0to"].SleepState = platformstate.SleepStateAwake
-				live["gw-s0to"].SleepEpoch = 93
-				live["gw-s0to"].TransitionOwner = nil
-				store.mu.Unlock()
-				supersededOnPatch.Store(true)
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-s0to-pod", "uid": "uid-s0to"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      podIP,
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
+		drvA := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) {
+			wkA.mu.Lock()
+			wkA.replicas, wkA.podIP = 1, "10.4.2.96"
+			wkA.mu.Unlock()
+			return wkA.wakeRes(), nil
 		})
-
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				mu.Lock()
-				replicas = 1
-				podIP = "10.4.2.96"
-				mu.Unlock()
-				return sleepdriver.WakeResult{Origin: "http://10.4.2.96:3001", PodName: "restored-gw-s0to", PodUID: "uid-s0to"}, nil
-			},
-		}
-		var postCalls atomic.Int32
-		sup := &mockSupervisor{
-			postWakeFn: func(_ context.Context, _ string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				if postCalls.Add(1) == 1 {
-					return sleepdriver.PostWakeResponse{}, errors.New("initial post-wake failed")
-				}
-				return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch}, nil
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       drv,
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor:   sup,
-			Namespace:    "prod",
-			PrepLeaseMs:  60, // cleanup budget = 30ms
-			PollInterval: 5 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(8_500_000) },
-		})
-
-		res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		mu.Lock()
-		gotReplicas := replicas
-		mu.Unlock()
-		if err != nil || res.ReapedWake != 0 || res.FenceRaces != 1 || !supersededOnPatch.Load() || gotReplicas != 1 || drv.restoreCalls != 1 ||
-			live["gw-s0to"].SleepState != platformstate.SleepStateAwake || live["gw-s0to"].SleepEpoch != 94 ||
-			live["gw-s0to"].ActiveEndpointOrigin == nil || *live["gw-s0to"].ActiveEndpointOrigin != "http://10.4.2.96:3001" {
-			t.Fatalf("ambiguous scale0 recovery = (%+v, %v) replicas=%d restore=%d live=%+v",
-				res, err, gotReplicas, drv.restoreCalls, live["gw-s0to"])
-		}
-	})
-
-	t.Run("revalidates gateway desiredRunning intent after claim and inspection", func(t *testing.T) {
-		t.Run("flips to stopped during inspection skips PostWake and CommitAwake and scales to 0", func(t *testing.T) {
-			var mu sync.Mutex
-			replicas := 1
-			scaleToZeroCalls := 0
-			desiredStatus := "running"
-			k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				defer mu.Unlock()
-				w.Header().Set("Content-Type", "application/json")
-				switch {
-				case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-stop":
-					// Flip desiredStatus to stopped while inspection is in flight.
-					desiredStatus = "stopped"
-					_ = json.NewEncoder(w).Encode(map[string]any{
-						"metadata": map[string]any{"name": "octogee-gateway-gw-stop", "uid": "dep-uid-stop", "resourceVersion": "rv-stop-1"},
-						"spec":     map[string]any{"replicas": replicas},
-					})
-				case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-stop":
-					scaleToZeroCalls++
-					replicas = 0
-					_ = json.NewEncoder(w).Encode(map[string]any{})
-				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-					if replicas == 0 {
-						_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-						return
-					}
-					_ = json.NewEncoder(w).Encode(map[string]any{
-						"items": []any{
-							map[string]any{
-								"metadata": map[string]any{"name": "octogee-gateway-gw-stop-pod", "uid": "uid-stop"},
-								"status": map[string]any{
-									"phase":      "Running",
-									"podIP":      "10.4.2.74",
-									"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-								},
-							},
-						},
-					})
-				default:
-					w.WriteHeader(http.StatusNotFound)
-				}
-			})
-
-			store := &fakeReaperStore{
-				expired: []platformstate.GatewaySleepState{
-					{GatewayID: "gw-stop", SleepState: platformstate.SleepStateWaking, SleepEpoch: 100, WakeMode: platformstate.WakeModeColdBoot},
-				},
-				getRootFn: func(gatewayID string) (*platformstate.GatewayRoot, error) {
-					mu.Lock()
-					st := desiredStatus
-					mu.Unlock()
-					return &platformstate.GatewayRoot{GatewayID: gatewayID, DesiredStatus: st}, nil
-				},
-			}
-			sup := &mockSupervisor{}
-			reaper := NewSleepReaper(SleepReaperDeps{
-				Store:        store,
-				Driver:       &mockDriver{name: "gke-pod-snapshot"},
-				KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-				Supervisor:   sup,
-				Namespace:    "prod",
-				PollInterval: 2 * time.Millisecond,
-				Now:          func() time.Time { return time.UnixMilli(8_600_000) },
-			})
-
-			res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-			mu.Lock()
-			gotScale0, gotReplicas := scaleToZeroCalls, replicas
-			mu.Unlock()
-			if err != nil || res.ReapedWake != 1 || sup.postWakeCalls != 0 || store.commitAwakeCalls != 0 ||
-				gotScale0 != 1 || gotReplicas != 0 || store.abortWakeCalls != 1 {
-				t.Fatalf("stopped-during-inspection = (%+v, %v) postWake=%d commitAwake=%d scale0=%d replicas=%d abortWake=%d",
-					res, err, sup.postWakeCalls, store.commitAwakeCalls, gotScale0, gotReplicas, store.abortWakeCalls)
-			}
-		})
-
-		t.Run("flips back to running before scale-down skips ScaleGatewayToZero and AbortWake", func(t *testing.T) {
-			var mu sync.Mutex
-			scaleToZeroCalls := 0
-			var rootChecks atomic.Int32
-			k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				defer mu.Unlock()
-				w.Header().Set("Content-Type", "application/json")
-				switch {
-				case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-resume":
-					_ = json.NewEncoder(w).Encode(map[string]any{
-						"metadata": map[string]any{"name": "octogee-gateway-gw-resume", "uid": "dep-uid-resume", "resourceVersion": "rv-resume-1"},
-						"spec":     map[string]any{"replicas": 1},
-					})
-				case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-resume":
-					scaleToZeroCalls++
-					_ = json.NewEncoder(w).Encode(map[string]any{})
-				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-					_ = json.NewEncoder(w).Encode(map[string]any{
-						"items": []any{
-							map[string]any{
-								"metadata": map[string]any{"name": "octogee-gateway-gw-resume-pod", "uid": "uid-resume"},
-								"status": map[string]any{
-									"phase":      "Running",
-									"podIP":      "10.4.2.75",
-									"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-								},
-							},
-						},
-					})
-				default:
-					w.WriteHeader(http.StatusNotFound)
-				}
-			})
-
-			live := map[string]*platformstate.GatewaySleepState{
-				"gw-resume": {
-					GatewayID:  "gw-resume",
-					SleepState: platformstate.SleepStateWaking,
-					SleepEpoch: 110,
-					WakeMode:   platformstate.WakeModeColdBoot,
-				},
-			}
-			store := &fakeReaperStore{
-				liveStates: live,
-				expired:    []platformstate.GatewaySleepState{*live["gw-resume"]},
-				getRootFn: func(gatewayID string) (*platformstate.GatewayRoot, error) {
-					// First post-inspection check sees stopped; pre-scale recheck sees running again!
-					if rootChecks.Add(1) == 1 {
-						return &platformstate.GatewayRoot{GatewayID: gatewayID, DesiredStatus: "stopped"}, nil
-					}
-					return &platformstate.GatewayRoot{GatewayID: gatewayID, DesiredStatus: "running"}, nil
-				},
-			}
-			nowMs := int64(8_700_000)
-			reaper := NewSleepReaper(SleepReaperDeps{
-				Store:        store,
-				Driver:       &mockDriver{name: "gke-pod-snapshot"},
-				KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-				Supervisor:   &mockSupervisor{},
-				Namespace:    "prod",
-				PollInterval: 2 * time.Millisecond,
-				Now:          func() time.Time { return time.UnixMilli(nowMs) },
-			})
-
-			res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-			mu.Lock()
-			gotScale0 := scaleToZeroCalls
-			mu.Unlock()
-			if err != nil || res.ReapedWake != 0 || gotScale0 != 0 || store.abortWakeCalls != 0 ||
-				rootChecks.Load() < 2 || live["gw-resume"].SleepState != platformstate.SleepStateWaking ||
-				isCleanupScaleDownOwner(live["gw-resume"].TransitionOwner) {
-				t.Fatalf("flipped-back-to-running = (%+v, %v) rootChecks=%d scale0=%d abortWake=%d live=%+v",
-					res, err, rootChecks.Load(), gotScale0, store.abortWakeCalls, live["gw-resume"])
-			}
-
-			// Next expiry tick (after lease expires) confirms the row remains recoverable and commits awake.
-			nowMs += 120_000
-			store.expired = []platformstate.GatewaySleepState{*live["gw-resume"]}
-			res2, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-			if err != nil || res2.ReapedWake != 1 || store.commitAwakeCalls != 1 || live["gw-resume"].SleepState != platformstate.SleepStateAwake {
-				t.Fatalf("follow-up recovery after intent reversal = (%+v, %v) commitAwake=%d live=%+v",
-					res2, err, store.commitAwakeCalls, live["gw-resume"])
-			}
-		})
-	})
-
-	t.Run("SleptAtMs is preserved across multiple waking expiries", func(t *testing.T) {
-		const origSleptAtMs = int64(7_123_456)
-		var mu sync.Mutex
-		inspectFails := true
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-sleptat":
-				if inspectFails {
-					w.WriteHeader(http.StatusInternalServerError)
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-sleptat", "uid": "dep-uid-sleptat", "resourceVersion": "rv-sleptat-1"},
-					"spec":     map[string]any{"replicas": 1},
-				})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-sleptat-pod", "uid": "uid-sleptat"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.76",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-sleptat": {
-				GatewayID:         "gw-sleptat",
-				SleepState:        platformstate.SleepStateWaking,
-				SleepEpoch:        10,
-				WakeMode:          platformstate.WakeModeColdBoot,
-				LastStateChangeAt: origSleptAtMs,
-			},
-		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-sleptat"]},
-		}
-		var seenSleptAt []int64
-		sup := &mockSupervisor{
-			postWakeFn: func(_ context.Context, _ string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				mu.Lock()
-				seenSleptAt = append(seenSleptAt, req.SleptAtMs)
-				mu.Unlock()
-				return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch}, nil
-			},
-		}
-		nowMs := int64(9_000_000)
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor:   sup,
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(nowMs) },
-		})
-
-		// Expiry tick 1: ClaimExpiredWaking (10 -> 11), transient Kube inspect error ->
-		// row stays waking with LastStateChangeAt preserved.
-		if _, err := reaper.RunExpiredTransitionReaperTick(context.Background()); err != nil {
-			t.Fatalf("tick 1: %v", err)
-		}
-		if live["gw-sleptat"].LastStateChangeAt != origSleptAtMs || live["gw-sleptat"].SleepEpoch != 11 {
-			t.Fatalf("after tick 1: live=%+v, want LastStateChangeAt=%d SleepEpoch=11", live["gw-sleptat"], origSleptAtMs)
+		nowA := int64(8_500_000)
+		resA, errA := mkReaper(t, sA, drvA, wkA.client(t), failOnceSup(), &nowA, 60).RunExpiredTransitionReaperTick(bg)
+		if rep, _, _ := wkA.stats(); errA != nil || resA.ReapedWake != 0 || resA.FenceRaces != 1 || !supA.Load() || rep != 1 || drvA.restoreCalls != 1 || rA.SleepState != stAwake || rA.SleepEpoch != 94 || rA.ActiveEndpointOrigin == nil || *rA.ActiveEndpointOrigin != "http://10.4.2.96:3001" {
+			t.Fatalf("s0to=(%+v,%v) rep=%d r=%d row=%+v", resA, errA, rep, drvA.restoreCalls, rA)
 		}
 
-		// Expiry tick 2 (later clock): ClaimExpiredWaking (11 -> 12), inspect still fails ->
-		// LastStateChangeAt still preserved across a second expiry.
-		nowMs += 120_000
-		store.expired = []platformstate.GatewaySleepState{*live["gw-sleptat"]}
-		if _, err := reaper.RunExpiredTransitionReaperTick(context.Background()); err != nil {
-			t.Fatalf("tick 2: %v", err)
-		}
-		if live["gw-sleptat"].LastStateChangeAt != origSleptAtMs || live["gw-sleptat"].SleepEpoch != 12 {
-			t.Fatalf("after tick 2: live=%+v, want LastStateChangeAt=%d SleepEpoch=12", live["gw-sleptat"], origSleptAtMs)
-		}
-
-		// Expiry tick 3: Kube inspect recovers -> ClaimExpiredWaking (12 -> 13), PostWake
-		// receives the original origSleptAtMs and commits awake.
-		nowMs += 120_000
-		mu.Lock()
-		inspectFails = false
-		mu.Unlock()
-		store.expired = []platformstate.GatewaySleepState{*live["gw-sleptat"]}
-		res3, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || res3.ReapedWake != 1 || store.commitAwakeCalls != 1 {
-			t.Fatalf("tick 3 = (%+v, %v) commitAwake=%d", res3, err, store.commitAwakeCalls)
-		}
-		mu.Lock()
-		gotSlept := append([]int64(nil), seenSleptAt...)
-		mu.Unlock()
-		if len(gotSlept) != 1 || gotSlept[0] != origSleptAtMs {
-			t.Fatalf("PostWake SleptAtMs after multiple waking expiries = %v, want [%d]", gotSlept, origSleptAtMs)
-		}
-	})
-
-	t.Run("expired cleanup-scale-down waking row resumes ScaleGatewayToZero and AbortWake even with Ready pod without calling PostWake or CommitAwake", func(t *testing.T) {
-		var mu sync.Mutex
-		replicas := 1
-		scaleToZeroCalls := 0
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-clean-resume":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-clean-resume", "uid": "dep-uid-cr", "resourceVersion": "rv-cr-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-clean-resume":
-				scaleToZeroCalls++
-				replicas = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				if replicas == 0 {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-clean-resume-pod", "uid": "uid-cr"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.81",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		cleanupOwner := platformstate.TransitionOwnerCleanupScaleDown
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-clean-resume": {
-				GatewayID:       "gw-clean-resume",
-				SleepState:      platformstate.SleepStateWaking,
-				SleepEpoch:      120,
-				WakeMode:        platformstate.WakeModeColdBoot,
-				TransitionOwner: &cleanupOwner,
-			},
-		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-clean-resume"]},
-		}
-		sup := &mockSupervisor{}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor:   sup,
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(9_100_000) },
-		})
-
-		res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		mu.Lock()
-		gotScale0, gotReplicas := scaleToZeroCalls, replicas
-		mu.Unlock()
-		if err != nil || res.ReapedWake != 1 || sup.postWakeCalls != 0 || store.commitAwakeCalls != 0 ||
-			gotScale0 != 1 || gotReplicas != 0 || store.abortWakeCalls != 1 || store.lastAbortWakeEpoch != 121 ||
-			live["gw-clean-resume"].SleepState != platformstate.SleepStateSleeping {
-			t.Fatalf("cleanup resume = (%+v, %v) postWake=%d commitAwake=%d scale0=%d replicas=%d abortWake=%d epoch=%d live=%+v",
-				res, err, sup.postWakeCalls, store.commitAwakeCalls, gotScale0, gotReplicas, store.abortWakeCalls, store.lastAbortWakeEpoch, live["gw-clean-resume"])
-		}
-	})
-
-	t.Run("no-KubeClient waking retry rechecks desiredRunning before CommitAwake and retains waking if stopped", func(t *testing.T) {
-		var mu sync.Mutex
-		desiredStatus := "running"
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-nk-stop": {
-				GatewayID:  "gw-nk-stop",
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: 130,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
-		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-nk-stop"]},
-			getRootFn: func(gatewayID string) (*platformstate.GatewayRoot, error) {
-				mu.Lock()
-				st := desiredStatus
-				mu.Unlock()
-				return &platformstate.GatewayRoot{GatewayID: gatewayID, DesiredStatus: st}, nil
-			},
-		}
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				mu.Lock()
-				desiredStatus = "stopped"
-				mu.Unlock()
-				return sleepdriver.WakeResult{Origin: "http://10.4.2.82:3001", PodName: "restored-gw-nk-stop"}, nil
-			},
-		}
-		sup := &mockSupervisor{}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:      store,
-			Driver:     drv,
-			Supervisor: sup,
-			Now:        func() time.Time { return time.UnixMilli(9_200_000) },
-		})
-
-		res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		mu.Lock()
-		gotStatus := desiredStatus
-		mu.Unlock()
-		if err != nil || res.ReapedWake != 0 || drv.restoreCalls != 1 || gotStatus != "stopped" ||
-			sup.postWakeCalls != 0 || store.commitAwakeCalls != 0 || store.abortWakeCalls != 0 ||
-			live["gw-nk-stop"].SleepState != platformstate.SleepStateWaking {
-			t.Fatalf("no-KubeClient stopped before commit = (%+v, %v) restore=%d status=%q postWake=%d commitAwake=%d abortWake=%d live=%+v",
-				res, err, drv.restoreCalls, gotStatus, sup.postWakeCalls, store.commitAwakeCalls, store.abortWakeCalls, live["gw-nk-stop"])
-		}
-	})
-
-	t.Run("ambiguous AbortWake timeout after another leader committed awake reconciles Deployment replicas back up", func(t *testing.T) {
-		var mu sync.Mutex
-		replicas := 1
-		podName := "octogee-gateway-gw-abort-to-pod"
-		podUID := "uid-ato"
-		podIP := "10.4.2.83"
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-abort-to":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-abort-to", "uid": "dep-uid-ato", "resourceVersion": "rv-ato-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-abort-to":
-				replicas = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				if replicas == 0 {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": podName, "uid": podUID},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      podIP,
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-abort-to": {
-				GatewayID:  "gw-abort-to",
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: 140,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
-		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-abort-to"]},
-		}
-		store.abortWakeFn = func(_ context.Context, gatewayID string, expectedEpoch int64, _ string) error {
-			// Simulate AbortWake returning a transient timeout AFTER another leader
-			// already superseded expectedEpoch (142) and committed awake (143).
-			store.mu.Lock()
-			live[gatewayID].SleepState = platformstate.SleepStateAwake
-			live[gatewayID].SleepEpoch = expectedEpoch + 1
-			live[gatewayID].TransitionOwner = nil
-			store.mu.Unlock()
+		// Case B: AbortWake timeout after another leader committed awake.
+		wkB := newWK("gw-abort-to", 1, "10.4.2.83")
+		sB, rB := liveRow("gw-abort-to", stWaking, 140, wmBoot, "")
+		sB.abortWakeFn = func(_ context.Context, _ string, ep int64, _ string) error {
+			setRow(sB, rB, stAwake, ep+1, "")
 			return context.DeadlineExceeded
 		}
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				mu.Lock()
-				replicas = 1
-				podName = "restored-gw-abort-to"
-				podUID = "uid-ato-restored"
-				podIP = "10.4.2.97"
-				mu.Unlock()
-				return sleepdriver.WakeResult{Origin: "http://10.4.2.97:3001", PodName: "restored-gw-abort-to", PodUID: "uid-ato-restored"}, nil
-			},
-		}
-		var postCalls atomic.Int32
-		sup := &mockSupervisor{
-			postWakeFn: func(_ context.Context, _ string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				if postCalls.Add(1) == 1 {
-					return sleepdriver.PostWakeResponse{}, errors.New("initial post-wake failed")
-				}
-				return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch}, nil
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       drv,
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor:   sup,
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(9_300_000) },
+		drvB := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) {
+			wkB.mu.Lock()
+			wkB.replicas, wkB.podName, wkB.podUID, wkB.podIP = 1, "restored-gw-abort-to", "uid-ato-restored", "10.4.2.97"
+			wkB.mu.Unlock()
+			return wkB.wakeRes(), nil
 		})
-
-		res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		mu.Lock()
-		gotReplicas := replicas
-		mu.Unlock()
-		if err != nil || res.ReapedWake != 0 || res.FenceRaces != 1 || gotReplicas != 1 || drv.restoreCalls != 1 ||
-			live["gw-abort-to"].SleepState != platformstate.SleepStateAwake || live["gw-abort-to"].SleepEpoch != 144 ||
-			live["gw-abort-to"].ActiveEndpointOrigin == nil || *live["gw-abort-to"].ActiveEndpointOrigin != "http://10.4.2.97:3001" {
-			t.Fatalf("ambiguous AbortWake timeout recovery = (%+v, %v) replicas=%d restore=%d live=%+v",
-				res, err, gotReplicas, drv.restoreCalls, live["gw-abort-to"])
+		nowB := int64(9_300_000)
+		resB, errB := mkReaper(t, sB, drvB, wkB.client(t), failOnceSup(), &nowB).RunExpiredTransitionReaperTick(bg)
+		if rep, _, _ := wkB.stats(); errB != nil || resB.ReapedWake != 0 || resB.FenceRaces != 1 || rep != 1 || drvB.restoreCalls != 1 || rB.SleepState != stAwake || rB.SleepEpoch != 144 || rB.ActiveEndpointOrigin == nil || *rB.ActiveEndpointOrigin != "http://10.4.2.97:3001" {
+			t.Fatalf("abortTo=(%+v,%v) rep=%d r=%d row=%+v", resB, errB, rep, drvB.restoreCalls, rB)
 		}
 	})
 
-	t.Run("retirement arriving during Restore skips PostWake and scales workload back down", func(t *testing.T) {
+	t.Run("revalidates desiredRunning after claim and inspection", func(t *testing.T) {
+		wk1 := newWK("gw-stop", 1, "10.4.2.74")
+		root1, set1, _ := mutableRoot("running")
+		wk1.onDepGet = func(*fakeKubeWorkload) { set1("stopped") }
+		s1, _ := liveRow("gw-stop", stWaking, 100, wmBoot, "")
+		s1.getRootFn = root1
+		sup1, now1 := &mockSupervisor{}, int64(8_600_000)
+		res1, err := mkReaper(t, s1, nil, wk1.client(t), sup1, &now1).RunExpiredTransitionReaperTick(bg)
+		if rep, p, _ := wk1.stats(); err != nil || res1.ReapedWake != 1 || sup1.postWakeCalls != 0 || s1.commitAwakeCalls != 0 || p != 1 || rep != 0 || s1.abortWakeCalls != 1 {
+			t.Fatalf("stop=(%+v,%v) pw=%d c=%d p=%d rep=%d a=%d", res1, err, sup1.postWakeCalls, s1.commitAwakeCalls, p, rep, s1.abortWakeCalls)
+		}
+
+		wk2 := newWK("gw-resume", 1, "10.4.2.75")
+		var checks atomic.Int32
+		s2, r2 := liveRow("gw-resume", stWaking, 110, wmBoot, "")
+		s2.getRootFn = func(id string) (*platformstate.GatewayRoot, error) {
+			if checks.Add(1) == 1 {
+				return &platformstate.GatewayRoot{GatewayID: id, DesiredStatus: "stopped"}, nil
+			}
+			return &platformstate.GatewayRoot{GatewayID: id, DesiredStatus: "running"}, nil
+		}
+		now2 := int64(8_700_000)
+		rep2 := mkReaper(t, s2, nil, wk2.client(t), &mockSupervisor{}, &now2)
+		res2, err := rep2.RunExpiredTransitionReaperTick(bg)
+		if _, p, _ := wk2.stats(); err != nil || res2.ReapedWake != 0 || p != 0 || s2.abortWakeCalls != 0 || checks.Load() < 2 || r2.SleepState != stWaking || isCleanupScaleDownOwner(r2.TransitionOwner) {
+			t.Fatalf("resume=(%+v,%v) ch=%d p=%d a=%d row=%+v", res2, err, checks.Load(), p, s2.abortWakeCalls, r2)
+		}
+		now2 += 120_000
+		s2.expired = []sleepRow{*r2}
+		if res3, err := rep2.RunExpiredTransitionReaperTick(bg); err != nil || res3.ReapedWake != 1 || s2.commitAwakeCalls != 1 || r2.SleepState != stAwake {
+			t.Fatalf("followup=(%+v,%v) c=%d row=%+v", res3, err, s2.commitAwakeCalls, r2)
+		}
+	})
+
+	t.Run("SleptAtMs preserved across multiple waking expiries", func(t *testing.T) {
+		const orig = int64(7_123_456)
+		wk := newWK("gw-sleptat", 1, "10.4.2.76")
+		wk.getStatus = http.StatusInternalServerError
+		s, row := liveRow("gw-sleptat", stWaking, 10, wmBoot, "")
+		row.LastStateChangeAt, s.expired[0].LastStateChangeAt = orig, orig
 		var mu sync.Mutex
-		replicas := 1
-		scaleToZeroCalls := 0
-		retired := false
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var seen []int64
+		sup := &mockSupervisor{postWakeFn: func(_ context.Context, _ string, req pwReq) (pwResp, error) {
 			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-retire":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-retire", "uid": "dep-uid-retire", "resourceVersion": "rv-retire-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-retire":
-				scaleToZeroCalls++
-				replicas = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-			default:
-				w.WriteHeader(http.StatusNotFound)
+			seen = append(seen, req.SleptAtMs)
+			mu.Unlock()
+			return pwResp{Ready: true, Epoch: req.Epoch}, nil
+		}}
+		now := int64(9_000_000)
+		r := mkReaper(t, s, nil, wk.client(t), sup, &now)
+		for ep := int64(11); ep <= 12; ep++ {
+			if _, err := r.RunExpiredTransitionReaperTick(bg); err != nil || row.LastStateChangeAt != orig || row.SleepEpoch != ep {
+				t.Fatalf("ep=%d err=%v row=%+v", ep, err, row)
 			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-retire": {
-				GatewayID:  "gw-retire",
-				SleepState: platformstate.SleepStateSleepingPrep,
-				SleepEpoch: 150,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
+			now += 120_000
+			s.expired = []sleepRow{*row}
 		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-retire"]},
-			getRootFn: func(gatewayID string) (*platformstate.GatewayRoot, error) {
-				mu.Lock()
-				isRetired := retired
-				mu.Unlock()
-				root := &platformstate.GatewayRoot{GatewayID: gatewayID, DesiredStatus: "running"}
-				if isRetired {
-					root.RetirementClaim = map[string]any{"operationId": "op-retire-1"}
-				}
-				return root, nil
-			},
-		}
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				// Retirement arrives while Restore is running.
-				mu.Lock()
-				retired = true
-				mu.Unlock()
-				return sleepdriver.WakeResult{Origin: "http://10.4.2.84:3001", PodName: "restored-gw-retire"}, nil
-			},
-		}
-		sup := &mockSupervisor{}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       drv,
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor:   sup,
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(9_400_000) },
-		})
-
-		if _, err := reaper.RunExpiredTransitionReaperTick(context.Background()); err != nil {
-			t.Fatalf("reap tick: %v", err)
-		}
+		wk.setGet(http.StatusOK)
+		res3, err := r.RunExpiredTransitionReaperTick(bg)
 		mu.Lock()
-		gotScale0, gotReplicas := scaleToZeroCalls, replicas
+		got := append([]int64(nil), seen...)
 		mu.Unlock()
-		if sup.postWakeCalls != 0 || store.commitAwakeCalls != 0 || gotScale0 != 1 || gotReplicas != 0 ||
-			store.abortWakeCalls != 1 || live["gw-retire"].SleepState != platformstate.SleepStateSleeping {
-			t.Fatalf("retirement during Restore: postWake=%d commitAwake=%d scale0=%d replicas=%d abortWake=%d live=%+v",
-				sup.postWakeCalls, store.commitAwakeCalls, gotScale0, gotReplicas, store.abortWakeCalls, live["gw-retire"])
+		if err != nil || res3.ReapedWake != 1 || s.commitAwakeCalls != 1 || len(got) != 1 || got[0] != orig {
+			t.Fatalf("t3=(%+v,%v) seen=%v", res3, err, got)
 		}
 	})
 
-	t.Run("expired cleanup row under noop driver scales down with KubeClient preserving cold_upgrade and retains row without KubeClient", func(t *testing.T) {
-		cleanupOwner := platformstate.TransitionOwnerCleanupScaleDown
-
-		// Subtest 1: noop driver + KubeClient -> scales to 0 and aborts preserving cold_upgrade.
-		var mu sync.Mutex
-		replicas := 1
-		scaleToZeroCalls := 0
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-noop-k":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-noop-k", "uid": "dep-uid-nk", "resourceVersion": "rv-nk-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-noop-k":
-				scaleToZeroCalls++
-				replicas = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-		liveWithKube := map[string]*platformstate.GatewaySleepState{
-			"gw-noop-k": {
-				GatewayID:       "gw-noop-k",
-				SleepState:      platformstate.SleepStateWaking,
-				SleepEpoch:      160,
-				WakeMode:        platformstate.WakeModeColdUpgrade,
-				TransitionOwner: &cleanupOwner,
-			},
-		}
-		storeWithKube := &fakeReaperStore{
-			liveStates: liveWithKube,
-			expired:    []platformstate.GatewaySleepState{*liveWithKube["gw-noop-k"]},
-		}
-		reaperWithKube := NewSleepReaper(SleepReaperDeps{
-			Store:        storeWithKube,
-			Driver:       sleepdriver.NewNoopDriver(),
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(9_500_000) },
-		})
-		res1, err := reaperWithKube.RunExpiredTransitionReaperTick(context.Background())
-		mu.Lock()
-		gotScale0, gotReplicas := scaleToZeroCalls, replicas
-		mu.Unlock()
-		if err != nil || res1.ReapedWake != 1 || gotScale0 != 1 || gotReplicas != 0 ||
-			storeWithKube.abortWakeCalls != 1 || storeWithKube.lastAbortWakeMode != platformstate.WakeModeColdUpgrade ||
-			liveWithKube["gw-noop-k"].SleepState != platformstate.SleepStateSleeping ||
-			liveWithKube["gw-noop-k"].WakeMode != platformstate.WakeModeColdUpgrade {
-			t.Fatalf("noop+KubeClient cleanup = (%+v, %v) scale0=%d replicas=%d abortWake=%d mode=%q live=%+v",
-				res1, err, gotScale0, gotReplicas, storeWithKube.abortWakeCalls, storeWithKube.lastAbortWakeMode, liveWithKube["gw-noop-k"])
-		}
-
-		// Subtest 2: noop driver without KubeClient -> retains waking row, NEVER calls AbortWake.
-		liveNoKube := map[string]*platformstate.GatewaySleepState{
-			"gw-noop-nk": {
-				GatewayID:       "gw-noop-nk",
-				SleepState:      platformstate.SleepStateWaking,
-				SleepEpoch:      165,
-				WakeMode:        platformstate.WakeModeColdUpgrade,
-				TransitionOwner: &cleanupOwner,
-			},
-		}
-		storeNoKube := &fakeReaperStore{
-			liveStates: liveNoKube,
-			expired:    []platformstate.GatewaySleepState{*liveNoKube["gw-noop-nk"]},
-		}
-		reaperNoKube := NewSleepReaper(SleepReaperDeps{
-			Store:  storeNoKube,
-			Driver: sleepdriver.NewNoopDriver(),
-			Now:    func() time.Time { return time.UnixMilli(9_550_000) },
-		})
-		res2, err := reaperNoKube.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || res2.ReapedWake != 0 || storeNoKube.abortWakeCalls != 0 ||
-			liveNoKube["gw-noop-nk"].SleepState != platformstate.SleepStateWaking {
-			t.Fatalf("noop without KubeClient cleanup = (%+v, %v) abortWake=%d live=%+v, want retained waking",
-				res2, err, storeNoKube.abortWakeCalls, liveNoKube["gw-noop-nk"])
+	t.Run("expired cleanup row resumes scale-down without PostWake", func(t *testing.T) {
+		wk := newWK("gw-clean-resume", 1, "10.4.2.81")
+		s, row := liveRow("gw-clean-resume", stWaking, 120, wmBoot, "", platformstate.TransitionOwnerCleanupScaleDown)
+		sup, now := &mockSupervisor{}, int64(9_100_000)
+		res, err := mkReaper(t, s, nil, wk.client(t), sup, &now).RunExpiredTransitionReaperTick(bg)
+		if rep, p, _ := wk.stats(); err != nil || res.ReapedWake != 1 || sup.postWakeCalls != 0 || s.commitAwakeCalls != 0 || p != 1 || rep != 0 || s.abortWakeCalls != 1 || s.lastAbortWakeEpoch != 121 || row.SleepState != stSleeping {
+			t.Fatalf("(%+v,%v) pw=%d c=%d p=%d rep=%d a=%d ep=%d row=%+v", res, err, sup.postWakeCalls, s.commitAwakeCalls, p, rep, s.abortWakeCalls, s.lastAbortWakeEpoch, row)
 		}
 	})
 
-	t.Run("destructive rollback acquires cleanup owner before ScaleGatewayToZero blocking concurrent recovery claims", func(t *testing.T) {
-		var mu sync.Mutex
-		replicas := 1
-		patchStarted := make(chan struct{})
-		resumePatch := make(chan struct{})
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-rb-own":
-				mu.Lock()
-				rep := replicas
-				mu.Unlock()
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-rb-own", "uid": "dep-uid-rb", "resourceVersion": "rv-rb-1"},
-					"spec":     map[string]any{"replicas": rep},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-rb-own":
-				close(patchStarted)
-				<-resumePatch
-				mu.Lock()
-				replicas = 0
-				mu.Unlock()
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				mu.Lock()
-				rep := replicas
-				mu.Unlock()
-				if rep == 0 {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-					return
+	t.Run("no-KubeClient waking retry retains waking when stopped during Restore", func(t *testing.T) {
+		rootFn, setSt, getSt := mutableRoot("running")
+		s, row := liveRow("gw-nk-stop", stWaking, 130, wmBoot, "")
+		s.getRootFn = rootFn
+		drv := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) {
+			setSt("stopped")
+			return wakeRes{Origin: "http://10.4.2.82:3001", PodName: "p"}, nil
+		})
+		sup, now := &mockSupervisor{}, int64(9_200_000)
+		if res, err := mkReaper(t, s, drv, nil, sup, &now).RunExpiredTransitionReaperTick(bg); err != nil || res.ReapedWake != 0 || drv.restoreCalls != 1 || getSt() != "stopped" || sup.postWakeCalls != 0 || s.commitAwakeCalls != 0 || s.abortWakeCalls != 0 || row.SleepState != stWaking {
+			t.Fatalf("(%+v,%v) r=%d st=%q pw=%d c=%d a=%d row=%+v", res, err, drv.restoreCalls, getSt(), sup.postWakeCalls, s.commitAwakeCalls, s.abortWakeCalls, row)
+		}
+	})
+
+	t.Run("retirement during Restore scales down including sleeping fence mismatch", func(t *testing.T) {
+		for _, tc := range []struct {
+			id            string
+			ep            int64
+			flipSleeping  bool
+			wantCleanups  int
+			wantAbortEp   int64
+			wantAbortMode string
+		}{
+			{"gw-retire", 150, false, 0, 152, wmBoot},
+			{"gw-stop-slp", 210, true, 1, 213, wmUpgrade},
+		} {
+			wk := newWK(tc.id, 0, "10.4.2.84")
+			rootFn, retire := retirableRoot()
+			s, row := liveRow(tc.id, stPrep, tc.ep, wmBoot, "")
+			s.getRootFn = rootFn
+			drv := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) {
+				retire()
+				wk.setRep(1)
+				if tc.flipSleeping {
+					setRow(s, row, stSleeping, tc.ep+2, wmUpgrade)
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-rb-own-pod", "uid": "uid-rb"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.85",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
+				return wk.wakeRes(), nil
+			})
+			sup, now := &mockSupervisor{}, int64(9_400_000)
+			if _, err := mkReaper(t, s, drv, wk.client(t), sup, &now).RunExpiredTransitionReaperTick(bg); err != nil {
+				t.Fatal(err)
 			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-rb-own": {
-				GatewayID:  "gw-rb-own",
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: 170,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
+			if rep, p, _ := wk.stats(); sup.postWakeCalls != 0 || s.commitAwakeCalls != 0 || s.claimCleanupCalls != tc.wantCleanups || p != 1 || rep != 0 || s.abortWakeCalls != 1 || s.lastAbortWakeEpoch != tc.wantAbortEp || s.lastAbortWakeMode != tc.wantAbortMode || row.SleepState != stSleeping {
+				t.Fatalf("%s: pw=%d c=%d cln=%d p=%d rep=%d a=%d ep=%d m=%q row=%+v", tc.id, sup.postWakeCalls, s.commitAwakeCalls, s.claimCleanupCalls, p, rep, s.abortWakeCalls, s.lastAbortWakeEpoch, s.lastAbortWakeMode, row)
+			}
 		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-rb-own"]},
-		}
-		sup := &mockSupervisor{
-			postWakeFn: func(_ context.Context, _ string, _ sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				return sleepdriver.PostWakeResponse{}, errors.New("post-wake failed")
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor:   sup,
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(9_600_000) },
-		})
+	})
 
-		var releasePatchOnce sync.Once
-		releasePatch := func() { releasePatchOnce.Do(func() { close(resumePatch) }) }
-		defer releasePatch()
+	t.Run("noop driver cleanup and ordinary waking rows", func(t *testing.T) {
+		cln := platformstate.TransitionOwnerCleanupScaleDown
+		for _, tc := range []struct {
+			id, mode, desired, owner, wantSt                 string
+			withKube, checkBound                             bool
+			patchStatus                                      int
+			wantReaped, wantP, wantPW, wantCommit, wantAbort int
+			wantMode                                         string
+		}{
+			{"gw-noop-k", wmUpgrade, "", cln, stSleeping, true, false, 0, 1, 1, 0, 0, 1, wmUpgrade},
+			{"gw-noop-nk", wmUpgrade, "", cln, stWaking, false, false, 0, 0, 0, 0, 0, 0, ""},
+			{"gw-noop-run", wmBoot, "running", "", stAwake, true, false, 0, 1, 0, 1, 1, 0, ""},
+			{"gw-noop-live", wmBoot, "stopped", "", stSleeping, true, true, 0, 1, 1, 0, 0, 1, wmBoot},
+			{"gw-noop-409", wmBoot, "stopped", "", stWaking, true, false, http.StatusConflict, 0, 1, 0, 0, 0, ""},
+			{"gw-noop-ord-nk", wmBoot, "", "", stWaking, false, false, 0, 0, 0, 0, 0, 0, ""},
+		} {
+			var kc *kube.Client
+			var wk *fakeKubeWorkload
+			if tc.withKube {
+				wk = newWK(tc.id, 1, "10.4.2.90")
+				wk.checkBound, wk.patchStatus = tc.checkBound, tc.patchStatus
+				kc = wk.client(t)
+			}
+			s, row := liveRow(tc.id, stWaking, 200, tc.mode, tc.desired, tc.owner)
+			sup, now := &mockSupervisor{}, int64(9_850_000)
+			res, err := mkReaper(t, s, sleepdriver.NewNoopDriver(), kc, sup, &now).RunExpiredTransitionReaperTick(bg)
+			p := 0
+			var pErr error
+			if wk != nil {
+				_, p, _ = wk.stats()
+				pErr = wk.lastPatchErr
+			}
+			if err != nil || pErr != nil || res.ReapedWake != tc.wantReaped || p != tc.wantP || sup.postWakeCalls != tc.wantPW || s.commitAwakeCalls != tc.wantCommit || s.abortWakeCalls != tc.wantAbort || row.SleepState != tc.wantSt || (tc.wantMode != "" && (s.lastAbortWakeMode != tc.wantMode || row.WakeMode != tc.wantMode)) {
+				t.Fatalf("%s: (%+v,%v) pErr=%v p=%d pw=%d c=%d a=%d m=%q row=%+v", tc.id, res, err, pErr, p, sup.postWakeCalls, s.commitAwakeCalls, s.abortWakeCalls, s.lastAbortWakeMode, row)
+			}
+		}
+	})
 
-		done := make(chan error, 1)
+	t.Run("rollback acquires cleanup owner blocking ClaimRecoveryWake", func(t *testing.T) {
+		wk := newWK("gw-rb-own", 1, "10.4.2.85")
+		started, resume, doneSig := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		release := func() { once.Do(func() { close(resume) }) }
+		defer release()
+		wk.onDepPatch = func(f *fakeKubeWorkload) bool { close(started); <-resume; f.setRep(0); return true }
+		s, row := liveRow("gw-rb-own", stWaking, 170, wmBoot, "")
+		now := int64(9_600_000)
+		var tickErr error
 		go func() {
-			_, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-			done <- err
+			_, tickErr = mkReaper(t, s, nil, wk.client(t), failSup("failed"), &now).RunExpiredTransitionReaperTick(bg)
+			close(doneSig)
 		}()
-
-		// Wait until destructive ScaleGatewayToZero PATCH is in flight.
-		select {
-		case <-patchStarted:
-		case err := <-done:
-			t.Fatalf("reaper exited before ScaleGatewayToZero PATCH: %v", err)
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for ScaleGatewayToZero PATCH")
-		}
-
-		// While rollback scale-down is pending, row MUST carry structured cleanup owner
-		// and a concurrent ClaimRecoveryWake / reconcileStaleFreezeReplicas MUST be blocked!
-		store.mu.Lock()
-		inFlightOwner := live["gw-rb-own"].TransitionOwner
-		inFlightEpoch := live["gw-rb-own"].SleepEpoch
-		store.mu.Unlock()
-		if !isCleanupScaleDownOwner(inFlightOwner) {
-			releasePatch()
-			<-done
-			t.Fatalf("expected cleanup owner while rollback scale-down is pending, got %v", inFlightOwner)
-		}
+		waitSignal(t, started, doneSig, "PATCH")
+		s.mu.Lock()
+		inOwn, inEp := row.TransitionOwner, row.SleepEpoch
+		s.mu.Unlock()
 		var fenceErr *platformstate.FenceMismatchError
-		if _, err := store.ClaimRecoveryWake(context.Background(), "gw-rb-own", platformstate.SleepStateWaking, inFlightEpoch, "other-leader", 9_600_001, 9_690_001); !errors.As(err, &fenceErr) {
-			releasePatch()
-			<-done
-			t.Fatalf("concurrent ClaimRecoveryWake during pending rollback scale-down expected FenceMismatchError, got %v", err)
+		if !isCleanupScaleDownOwner(inOwn) {
+			release()
+			<-doneSig
+			t.Fatalf("want cleanup owner, got %v", inOwn)
 		}
-
-		releasePatch()
-		if err := <-done; err != nil {
-			t.Fatalf("reaper tick err: %v", err)
+		if _, err := s.ClaimRecoveryWake(bg, "gw-rb-own", stWaking, inEp, "other", 9_600_001, 9_690_001); !errors.As(err, &fenceErr) {
+			release()
+			<-doneSig
+			t.Fatalf("ClaimRecoveryWake=%v, want FenceMismatchError", err)
 		}
-		if live["gw-rb-own"].SleepState != platformstate.SleepStateSleeping {
-			t.Fatalf("expected sleeping after rollback completed, got %+v", live["gw-rb-own"])
+		release()
+		<-doneSig
+		if tickErr != nil || row.SleepState != stSleeping {
+			t.Fatalf("err=%v row=%+v", tickErr, row)
 		}
 	})
 
-	t.Run("two successive takeovers (cleanup superseded by wake then compensating restore superseded by sleeping cold_upgrade) still clean up", func(t *testing.T) {
-		var mu sync.Mutex
-		replicas := 1
-		scaleToZeroCalls := 0
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-2take":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-2take", "uid": "dep-uid-2t", "resourceVersion": "rv-2t-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-2take":
-				scaleToZeroCalls++
-				replicas = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-			default:
-				w.WriteHeader(http.StatusNotFound)
+	t.Run("two successive takeovers clean up and preserve cold_upgrade", func(t *testing.T) {
+		wk := newWK("gw-2take", 1, "10.4.2.86")
+		s, row := liveRow("gw-2take", stWaking, 180, wmBoot, "", platformstate.TransitionOwnerCleanupScaleDown)
+		var att atomic.Int32
+		s.abortWakeFn = func(_ context.Context, id string, ep int64, mode string) error {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if att.Add(1) == 1 {
+				row.SleepState, row.SleepEpoch, row.TransitionOwner = stAwake, ep+1, nil
+				return sleepFenceErr(id, stWaking, row)
 			}
-		})
-
-		cleanupOwner := platformstate.TransitionOwnerCleanupScaleDown
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-2take": {
-				GatewayID:       "gw-2take",
-				SleepState:      platformstate.SleepStateWaking,
-				SleepEpoch:      180,
-				WakeMode:        platformstate.WakeModeColdBoot,
-				TransitionOwner: &cleanupOwner,
-			},
-		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-2take"]},
-		}
-		var abortAttempts atomic.Int32
-		store.abortWakeFn = func(_ context.Context, gatewayID string, expectedEpoch int64, wakeMode string) error {
-			store.mu.Lock()
-			defer store.mu.Unlock()
-			if abortAttempts.Add(1) == 1 {
-				// Takeover 1: cleanup AbortWake loses to a concurrent wake that committed awake (epoch 182).
-				live[gatewayID].SleepState = platformstate.SleepStateAwake
-				live[gatewayID].SleepEpoch = expectedEpoch + 1
-				live[gatewayID].TransitionOwner = nil
-				return &platformstate.FenceMismatchError{
-					Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-					Fence:    "sleepState",
-					Expected: platformstate.SleepStateWaking,
-					Actual:   platformstate.SleepStateAwake,
-				}
+			if row.SleepState != stWaking || row.SleepEpoch != ep {
+				return sleepFenceErr(id, stWaking, row)
 			}
-			// Second AbortWake (after Takeover 2 cleanup) validates live waking state and epoch
-			// before committing back to sleeping preserving cold_upgrade.
-			st := live[gatewayID]
-			if st == nil || st.SleepState != platformstate.SleepStateWaking || st.SleepEpoch != expectedEpoch {
-				actual := ""
-				if st != nil {
-					actual = st.SleepState
-				}
-				return &platformstate.FenceMismatchError{
-					Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-					Fence:    "sleepState",
-					Expected: platformstate.SleepStateWaking,
-					Actual:   actual,
-				}
-			}
-			st.SleepState = platformstate.SleepStateSleeping
-			st.TransitionOwner = nil
-			st.WakeMode = wakeMode
-			store.abortWakeCalls++
-			store.lastAbortWakeEpoch = expectedEpoch
-			store.lastAbortWakeMode = wakeMode
+			row.SleepState, row.TransitionOwner, row.WakeMode = stSleeping, nil, mode
+			s.abortWakeCalls++
+			s.lastAbortWakeEpoch, s.lastAbortWakeMode = ep, mode
 			return nil
 		}
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				// Takeover 2: while compensating Restore runs (epoch 183), another leader
-				// transitions the row to sleeping with wake_mode=cold_upgrade (epoch 184).
-				mu.Lock()
-				replicas = 1
-				mu.Unlock()
-				store.mu.Lock()
-				live["gw-2take"].SleepState = platformstate.SleepStateSleeping
-				live["gw-2take"].SleepEpoch = 184
-				live["gw-2take"].WakeMode = platformstate.WakeModeColdUpgrade
-				live["gw-2take"].TransitionOwner = nil
-				store.mu.Unlock()
-				return sleepdriver.WakeResult{Origin: "http://10.4.2.86:3001", PodName: "restored-gw-2take"}, nil
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       drv,
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(9_700_000) },
+		drv := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) {
+			wk.setRep(1)
+			setRow(s, row, stSleeping, 184, wmUpgrade)
+			return wk.wakeRes(), nil
 		})
-
-		res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		mu.Lock()
-		gotScale0, gotReplicas := scaleToZeroCalls, replicas
-		mu.Unlock()
-		if err != nil || res.FenceRaces != 1 || gotScale0 != 2 || gotReplicas != 0 || drv.restoreCalls != 1 || store.claimCleanupCalls != 1 ||
-			store.abortWakeCalls != 1 || store.lastAbortWakeEpoch != 185 || store.lastAbortWakeMode != platformstate.WakeModeColdUpgrade ||
-			live["gw-2take"].SleepState != platformstate.SleepStateSleeping ||
-			live["gw-2take"].WakeMode != platformstate.WakeModeColdUpgrade {
-			t.Fatalf("two successive takeovers: res=(%+v, %v) scale0=%d replicas=%d restore=%d claimCleanup=%d abortWake=%d abortEpoch=%d mode=%q live=%+v",
-				res, err, gotScale0, gotReplicas, drv.restoreCalls, store.claimCleanupCalls, store.abortWakeCalls, store.lastAbortWakeEpoch, store.lastAbortWakeMode, live["gw-2take"])
+		now := int64(9_700_000)
+		res, err := mkReaper(t, s, drv, wk.client(t), nil, &now).RunExpiredTransitionReaperTick(bg)
+		if rep, p, _ := wk.stats(); err != nil || res.FenceRaces != 1 || p != 2 || rep != 0 || drv.restoreCalls != 1 || s.claimCleanupCalls != 1 || s.abortWakeCalls != 1 || s.lastAbortWakeEpoch != 185 || s.lastAbortWakeMode != wmUpgrade || row.SleepState != stSleeping || row.WakeMode != wmUpgrade {
+			t.Fatalf("(%+v,%v) p=%d rep=%d r=%d cln=%d a=%d ep=%d m=%q row=%+v", res, err, p, rep, drv.restoreCalls, s.claimCleanupCalls, s.abortWakeCalls, s.lastAbortWakeEpoch, s.lastAbortWakeMode, row)
 		}
 	})
 
-	t.Run("parent context cancellation during PostWake leaves waking lease untouched without rollback or scale-down", func(t *testing.T) {
-		var scaleToZeroCalls atomic.Int32
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-ctx-cancel":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-ctx-cancel", "uid": "dep-uid-cc", "resourceVersion": "rv-cc-1"},
-					"spec":     map[string]any{"replicas": 1},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-ctx-cancel":
-				scaleToZeroCalls.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-ctx-cancel-pod", "uid": "uid-cc"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.90",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-ctx-cancel": {
-				GatewayID:  "gw-ctx-cancel",
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: 190,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
-		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-ctx-cancel"]},
-		}
-		parentCtx, cancelParent := context.WithCancel(context.Background())
-		sup := &mockSupervisor{
-			postWakeFn: func(ctx context.Context, _ string, _ sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				cancelParent()
-				<-ctx.Done()
-				return sleepdriver.PostWakeResponse{}, ctx.Err()
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor:   sup,
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(9_800_000) },
-		})
-
-		res, err := reaper.RunExpiredTransitionReaperTick(parentCtx)
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled, got (%+v, %v)", res, err)
-		}
-		if store.claimWakingCalls != 1 || scaleToZeroCalls.Load() != 0 || store.abortWakeCalls != 0 ||
-			live["gw-ctx-cancel"].SleepState != platformstate.SleepStateWaking ||
-			isCleanupScaleDownOwner(live["gw-ctx-cancel"].TransitionOwner) {
-			t.Fatalf("parent cancel rollback leak: claims=%d scale0=%d abortWake=%d live=%+v",
-				store.claimWakingCalls, scaleToZeroCalls.Load(), store.abortWakeCalls, live["gw-ctx-cancel"])
+	t.Run("parent cancel during PostWake leaves waking untouched", func(t *testing.T) {
+		wk := newWK("gw-ctx-cancel", 1, "10.4.2.90")
+		s, row := liveRow("gw-ctx-cancel", stWaking, 190, wmBoot, "")
+		pCtx, cancel := context.WithCancel(bg)
+		sup := &mockSupervisor{postWakeFn: func(ctx context.Context, _ string, _ pwReq) (pwResp, error) {
+			cancel()
+			<-ctx.Done()
+			return pwResp{}, ctx.Err()
+		}}
+		now := int64(9_800_000)
+		res, err := mkReaper(t, s, nil, wk.client(t), sup, &now).RunExpiredTransitionReaperTick(pCtx)
+		if _, p, _ := wk.stats(); !errors.Is(err, context.Canceled) || s.claimWakingCalls != 1 || p != 0 || s.abortWakeCalls != 0 || row.SleepState != stWaking || isCleanupScaleDownOwner(row.TransitionOwner) {
+			t.Fatalf("(%+v,%v) cw=%d p=%d a=%d row=%+v", res, err, s.claimWakingCalls, p, s.abortWakeCalls, row)
 		}
 	})
 
-	t.Run("noop driver handles ordinary waking rows by desired-running intent, scales down only stopped gateways, retains waking on 409 or missing KubeClient", func(t *testing.T) {
-		// Subcase A (P1): desired-running root + ready pod under noop -> finishes PostWake + CommitAwake, NEVER sends scale PATCH.
-		var runScalePatches atomic.Int32
-		k8sRunning := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-noop-run":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-noop-run", "uid": "dep-uid-nr", "resourceVersion": "rv-nr-1"},
-					"spec":     map[string]any{"replicas": 1},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-noop-run":
-				runScalePatches.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-noop-run-pod", "uid": "uid-nr"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.90",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-		liveRun := map[string]*platformstate.GatewaySleepState{
-			"gw-noop-run": {
-				GatewayID:  "gw-noop-run",
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: 198,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
-		}
-		storeRun := &fakeReaperStore{
-			roots: map[string]*platformstate.GatewayRoot{
-				"gw-noop-run": {GatewayID: "gw-noop-run", DesiredStatus: "running"},
-			},
-			liveStates: liveRun,
-			expired:    []platformstate.GatewaySleepState{*liveRun["gw-noop-run"]},
-		}
-		supRun := &mockSupervisor{}
-		reaperRun := NewSleepReaper(SleepReaperDeps{
-			Store:        storeRun,
-			Driver:       sleepdriver.NewNoopDriver(),
-			KubeClient:   newFakeReaperKubeClient(t, k8sRunning, "prod"),
-			Supervisor:   supRun,
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(9_840_000) },
-		})
-		resRun, err := reaperRun.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || resRun.ReapedWake != 1 || runScalePatches.Load() != 0 || supRun.postWakeCalls != 1 ||
-			storeRun.commitAwakeCalls != 1 || storeRun.abortWakeCalls != 0 ||
-			liveRun["gw-noop-run"].SleepState != platformstate.SleepStateAwake {
-			t.Fatalf("noop desired-running ready pod = (%+v, %v) scalePatches=%d postWake=%d commitAwake=%d abortWake=%d live=%+v",
-				resRun, err, runScalePatches.Load(), supRun.postWakeCalls, storeRun.commitAwakeCalls, storeRun.abortWakeCalls, liveRun["gw-noop-run"])
-		}
-
-		// Subcase B: stopped root + live pod under noop -> acquires cleanup owner, scales down bound to UID/RV, aborts.
-		var mu sync.Mutex
-		replicas := 1
-		scaleToZeroCalls := 0
-		var patchErr error
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-noop-live":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-noop-live", "uid": "dep-uid-nl", "resourceVersion": "rv-nl-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-noop-live":
-				scaleToZeroCalls++
-				var body struct {
-					Metadata struct {
-						UID             string `json:"uid"`
-						ResourceVersion string `json:"resourceVersion"`
-					} `json:"metadata"`
-					Spec struct {
-						Replicas *int `json:"replicas"`
-					} `json:"spec"`
-				}
-				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-					patchErr = err
-				} else if body.Spec.Replicas == nil || *body.Spec.Replicas != 0 || body.Metadata.UID != "dep-uid-nl" || body.Metadata.ResourceVersion != "rv-nl-1" {
-					patchErr = errors.New("unexpected noop cleanup PATCH body")
-				}
-				replicas = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				if replicas == 0 {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-noop-live-pod", "uid": "uid-nl"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.91",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-noop-live": {
-				GatewayID:  "gw-noop-live",
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: 200,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
-		}
-		store := &fakeReaperStore{
-			roots: map[string]*platformstate.GatewayRoot{
-				"gw-noop-live": {GatewayID: "gw-noop-live", DesiredStatus: "stopped"},
-			},
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-noop-live"]},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       sleepdriver.NewNoopDriver(),
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(9_850_000) },
-		})
-		res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		mu.Lock()
-		gotScale0, gotReplicas, gotPatchErr := scaleToZeroCalls, replicas, patchErr
-		mu.Unlock()
-		if gotPatchErr != nil {
-			t.Fatalf("noop cleanup PATCH validation failed: %v", gotPatchErr)
-		}
-		if err != nil || res.ReapedWake != 1 || gotScale0 != 1 || gotReplicas != 0 || store.abortWakeCalls != 1 ||
-			live["gw-noop-live"].SleepState != platformstate.SleepStateSleeping {
-			t.Fatalf("noop live-pod cleanup = (%+v, %v) scale0=%d replicas=%d abortWake=%d live=%+v",
-				res, err, gotScale0, gotReplicas, store.abortWakeCalls, live["gw-noop-live"])
-		}
-
-		// Subcase C: stopped root + live pod under noop where Deployment PATCH returns 409 Conflict -> retains waking, never aborts.
-		var conflictPatches atomic.Int32
-		k8sConflict := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-noop-409":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-noop-409", "uid": "dep-uid-n409", "resourceVersion": "rv-n409-1"},
-					"spec":     map[string]any{"replicas": 1},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-noop-409":
-				conflictPatches.Add(1)
-				w.WriteHeader(http.StatusConflict)
-				_, _ = w.Write([]byte(`{"reason":"Conflict"}`))
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-noop-409-pod", "uid": "uid-n409"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.92",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-		live409 := map[string]*platformstate.GatewaySleepState{
-			"gw-noop-409": {
-				GatewayID:  "gw-noop-409",
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: 203,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
-		}
-		store409 := &fakeReaperStore{
-			roots: map[string]*platformstate.GatewayRoot{
-				"gw-noop-409": {GatewayID: "gw-noop-409", DesiredStatus: "stopped"},
-			},
-			liveStates: live409,
-			expired:    []platformstate.GatewaySleepState{*live409["gw-noop-409"]},
-		}
-		reaper409 := NewSleepReaper(SleepReaperDeps{
-			Store:        store409,
-			Driver:       sleepdriver.NewNoopDriver(),
-			KubeClient:   newFakeReaperKubeClient(t, k8sConflict, "prod"),
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(9_855_000) },
-		})
-		res409, err := reaper409.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || res409.ReapedWake != 0 || conflictPatches.Load() != 1 || store409.abortWakeCalls != 0 ||
-			live409["gw-noop-409"].SleepState != platformstate.SleepStateWaking {
-			t.Fatalf("noop 409 replacement conflict = (%+v, %v) patches=%d abortWake=%d live=%+v",
-				res409, err, conflictPatches.Load(), store409.abortWakeCalls, live409["gw-noop-409"])
-		}
-
-		// Subcase D: noop driver without KubeClient on ordinary waking row -> retains waking, never aborts.
-		liveNoKube := map[string]*platformstate.GatewaySleepState{
-			"gw-noop-ord-nk": {
-				GatewayID:  "gw-noop-ord-nk",
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: 205,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
-		}
-		storeNoKube := &fakeReaperStore{
-			liveStates: liveNoKube,
-			expired:    []platformstate.GatewaySleepState{*liveNoKube["gw-noop-ord-nk"]},
-		}
-		reaperNoKube := NewSleepReaper(SleepReaperDeps{
-			Store:  storeNoKube,
-			Driver: sleepdriver.NewNoopDriver(),
-			Now:    func() time.Time { return time.UnixMilli(9_860_000) },
-		})
-		res2, err := reaperNoKube.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || res2.ReapedWake != 0 || storeNoKube.abortWakeCalls != 0 ||
-			liveNoKube["gw-noop-ord-nk"].SleepState != platformstate.SleepStateWaking {
-			t.Fatalf("noop ordinary without KubeClient = (%+v, %v) abortWake=%d live=%+v",
-				res2, err, storeNoKube.abortWakeCalls, liveNoKube["gw-noop-ord-nk"])
+	t.Run("reconcileStaleRestoreOnSleeping preserves cold_upgrade invalidated during inspect", func(t *testing.T) {
+		wk := newWK("gw-inv-insp", 1, "10.4.2.93")
+		s, row := liveRow("gw-inv-insp", stSleeping, 260, wmSnap, "")
+		wk.onDepGet = func(*fakeKubeWorkload) { s.mu.Lock(); row.WakeMode = wmUpgrade; s.mu.Unlock() }
+		now := int64(9_960_000)
+		mkReaper(t, s, nil, wk.client(t), nil, &now).reconcileStaleRestoreOnSleeping("gw-inv-insp", 260, wmSnap, sleepTgt{GatewayID: "gw-inv-insp", Namespace: "prod"}, defaultMaxTakeoverReconciles)
+		if rep, p, _ := wk.stats(); p != 1 || rep != 0 || s.claimCleanupCalls != 1 || s.abortWakeCalls != 1 || s.lastAbortWakeMode != wmUpgrade || row.SleepState != stSleeping || row.WakeMode != wmUpgrade {
+			t.Fatalf("p=%d rep=%d cln=%d a=%d m=%q row=%+v", p, rep, s.claimCleanupCalls, s.abortWakeCalls, s.lastAbortWakeMode, row)
 		}
 	})
 
-	t.Run("reconcileStaleRestoreOnSleeping preserves cold_upgrade invalidated during workload inspection", func(t *testing.T) {
-		var mu sync.Mutex
-		replicas := 1
-		scaleToZeroCalls := 0
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-inv-insp": {
-				GatewayID:  "gw-inv-insp",
-				SleepState: platformstate.SleepStateSleeping,
-				SleepEpoch: 260,
-				WakeMode:   platformstate.WakeModeSnapshot,
-			},
+	t.Run("bound cleanup PATCH rejects replacement Deployment with 409", func(t *testing.T) {
+		wk := newWK("gw-repl", 1, "10.4.2.93")
+		wk.depUID, wk.depRV, wk.checkBound = "dep-uid-orig", "rv-orig-1", true
+		s, row := liveRow("gw-repl", stWaking, 220, wmBoot, "")
+		sup := &mockSupervisor{postWakeFn: func(context.Context, string, pwReq) (pwResp, error) {
+			wk.setDep("dep-uid-replacement", "rv-repl-2", 0)
+			return pwResp{}, errors.New("post-wake failed")
+		}}
+		now := int64(9_910_000)
+		r := mkReaper(t, s, nil, wk.client(t), sup, &now)
+		res, err := r.RunExpiredTransitionReaperTick(bg)
+		wk.mu.Lock()
+		pUID, pRV, pErr := wk.lastPatchUID, wk.lastPatchRV, wk.lastPatchErr
+		wk.mu.Unlock()
+		if rep, p, _ := wk.stats(); err != nil || pErr != nil || pUID != "dep-uid-orig" || pRV != "rv-orig-1" || res.ReapedWake != 0 || p != 1 || rep != 1 || s.abortWakeCalls != 0 {
+			t.Fatalf("t1=(%+v,%v) uid=%q rv=%q err=%v p=%d rep=%d a=%d", res, err, pUID, pRV, pErr, p, rep, s.abortWakeCalls)
 		}
-		store := &fakeReaperStore{
-			liveStates: live,
-		}
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-inv-insp":
-				// Simulate InvalidateSnapshot setting cold_upgrade WITHOUT advancing sleep_epoch
-				// while observeDeploymentPrecondition is running before ClaimSleepingCleanup.
-				store.mu.Lock()
-				live["gw-inv-insp"].WakeMode = platformstate.WakeModeColdUpgrade
-				store.mu.Unlock()
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-inv-insp", "uid": "dep-uid-ii", "resourceVersion": "rv-ii-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-inv-insp":
-				scaleToZeroCalls++
-				replicas = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(9_960_000) },
-		})
-
-		// Caller observed stale wake_mode=snapshot before inspection; ClaimSleepingCleanup
-		// returns cold_upgrade and AbortWake must preserve cold_upgrade instead of snapshot.
-		reaper.reconcileStaleRestoreOnSleeping("gw-inv-insp", 260, platformstate.WakeModeSnapshot, sleepdriver.GatewaySleepTarget{
-			GatewayID: "gw-inv-insp",
-			Namespace: "prod",
-		}, defaultMaxTakeoverReconciles)
-
-		mu.Lock()
-		gotScale0, gotReplicas := scaleToZeroCalls, replicas
-		mu.Unlock()
-		if gotScale0 != 1 || gotReplicas != 0 || store.claimCleanupCalls != 1 || store.abortWakeCalls != 1 ||
-			store.lastAbortWakeMode != platformstate.WakeModeColdUpgrade ||
-			live["gw-inv-insp"].SleepState != platformstate.SleepStateSleeping ||
-			live["gw-inv-insp"].WakeMode != platformstate.WakeModeColdUpgrade {
-			t.Fatalf("invalidate during inspection: scale0=%d replicas=%d claimCleanup=%d abortWake=%d mode=%q live=%+v",
-				gotScale0, gotReplicas, store.claimCleanupCalls, store.abortWakeCalls, store.lastAbortWakeMode, live["gw-inv-insp"])
+		now += 120_000
+		s.expired = []sleepRow{*row}
+		r2, err := r.RunExpiredTransitionReaperTick(bg)
+		if rep, p, _ := wk.stats(); err != nil || r2.ReapedWake != 0 || p != 1 || rep != 1 || s.abortWakeCalls != 0 {
+			t.Fatalf("t2=(%+v,%v) p=%d rep=%d a=%d", r2, err, p, rep, s.abortWakeCalls)
 		}
 	})
 
-	t.Run("stopped recovery hitting sleeping fence mismatch cleans up live pod via fenced sleeping cleanup", func(t *testing.T) {
-		var mu sync.Mutex
-		replicas := 1
-		scaleToZeroCalls := 0
-		retired := false
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-stop-slp":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-stop-slp", "uid": "dep-uid-ss", "resourceVersion": "rv-ss-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-stop-slp":
-				scaleToZeroCalls++
-				replicas = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
+	t.Run("prep 403 keeps waking on live replica and concurrent sleeping cleans up", func(t *testing.T) {
+		wkA := newWK("gw-prep-403", 1, "10.4.2.94")
+		sA, rA := liveRow("gw-prep-403", stPrep, 230, "", "")
+		drvA := &mockDriver{name: "gke-pod-snapshot", restoreErr: &kube.APIError{StatusCode: http.StatusForbidden, Path: "/deployments", Body: "forbidden"}}
+		nA := int64(9_920_000)
+		if res, err := mkReaper(t, sA, drvA, wkA.client(t), nil, &nA).RunExpiredTransitionReaperTick(bg); err != nil || res.ReapedPrep != 0 || drvA.restoreCalls != 1 || sA.abortWakeCalls != 0 || rA.SleepState != stWaking {
+			t.Fatalf("403=(%+v,%v) r=%d a=%d row=%+v", res, err, drvA.restoreCalls, sA.abortWakeCalls, rA)
+		}
+		wkB := newWK("gw-prep-slp", 1, "10.4.2.95")
+		sB, rB := liveRow("gw-prep-slp", stPrep, 235, "", "")
+		drvB := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) {
+			setRow(sB, rB, stSleeping, 237, wmUpgrade)
+			return wkB.wakeRes(), nil
 		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-stop-slp": {
-				GatewayID:  "gw-stop-slp",
-				SleepState: platformstate.SleepStateSleepingPrep,
-				SleepEpoch: 210,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
-		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-stop-slp"]},
-			getRootFn: func(gatewayID string) (*platformstate.GatewayRoot, error) {
-				mu.Lock()
-				isRetired := retired
-				mu.Unlock()
-				root := &platformstate.GatewayRoot{GatewayID: gatewayID, DesiredStatus: "running"}
-				if isRetired {
-					root.RetirementClaim = map[string]any{"operationId": "op-retire-ss"}
-				}
-				return root, nil
-			},
-		}
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				// While Restore is pending, gateway retires AND another recovery
-				// returns the row to sleeping (cold_upgrade, epoch 212).
-				mu.Lock()
-				retired = true
-				mu.Unlock()
-				store.mu.Lock()
-				live["gw-stop-slp"].SleepState = platformstate.SleepStateSleeping
-				live["gw-stop-slp"].SleepEpoch = 212
-				live["gw-stop-slp"].WakeMode = platformstate.WakeModeColdUpgrade
-				live["gw-stop-slp"].TransitionOwner = nil
-				store.mu.Unlock()
-				return sleepdriver.WakeResult{Origin: "http://10.4.2.92:3001", PodName: "restored-gw-stop-slp"}, nil
-			},
-		}
-		sup := &mockSupervisor{}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       drv,
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor:   sup,
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(9_900_000) },
-		})
-
-		if _, err := reaper.RunExpiredTransitionReaperTick(context.Background()); err != nil {
-			t.Fatalf("reap tick: %v", err)
-		}
-		mu.Lock()
-		gotScale0, gotReplicas := scaleToZeroCalls, replicas
-		mu.Unlock()
-		if sup.postWakeCalls != 0 || store.claimCleanupCalls != 1 || gotScale0 != 1 || gotReplicas != 0 ||
-			store.abortWakeCalls != 1 || store.lastAbortWakeEpoch != 213 || store.lastAbortWakeMode != platformstate.WakeModeColdUpgrade ||
-			live["gw-stop-slp"].SleepState != platformstate.SleepStateSleeping {
-			t.Fatalf("stopped recovery sleeping fence cleanup: postWake=%d claimCleanup=%d scale0=%d replicas=%d abortWake=%d epoch=%d mode=%q live=%+v",
-				sup.postWakeCalls, store.claimCleanupCalls, gotScale0, gotReplicas, store.abortWakeCalls, store.lastAbortWakeEpoch, store.lastAbortWakeMode, live["gw-stop-slp"])
+		nB := int64(9_930_000)
+		resB, err := mkReaper(t, sB, drvB, wkB.client(t), nil, &nB).RunExpiredTransitionReaperTick(bg)
+		if rep, p, _ := wkB.stats(); err != nil || resB.FenceRaces != 1 || sB.claimCleanupCalls != 1 || p != 1 || rep != 0 || sB.abortWakeCalls != 1 || sB.lastAbortWakeMode != wmUpgrade || rB.SleepState != stSleeping {
+			t.Fatalf("slp=(%+v,%v) cln=%d p=%d rep=%d a=%d m=%q row=%+v", resB, err, sB.claimCleanupCalls, p, rep, sB.abortWakeCalls, sB.lastAbortWakeMode, rB)
 		}
 	})
 
-	t.Run("cleanup PATCH bound to observed Deployment UID/RV rejects replacement Deployment with 409 Conflict", func(t *testing.T) {
-		var mu sync.Mutex
-		currentUID := "dep-uid-orig"
-		currentRV := "rv-orig-1"
-		replacementReplicas := 1
-		patchCalls := 0
-		var patchBodyErr error
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-repl":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-repl", "uid": currentUID, "resourceVersion": currentRV},
-					"spec":     map[string]any{"replicas": replacementReplicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-repl":
-				patchCalls++
-				var body struct {
-					Metadata struct {
-						UID             string `json:"uid"`
-						ResourceVersion string `json:"resourceVersion"`
-					} `json:"metadata"`
-				}
-				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-					patchBodyErr = err
-				} else if body.Metadata.UID != "dep-uid-orig" || body.Metadata.ResourceVersion != "rv-orig-1" {
-					patchBodyErr = errors.New("expected original metadata.uid and metadata.resourceVersion in PATCH body")
-				}
-				if body.Metadata.UID != currentUID || body.Metadata.ResourceVersion != currentRV {
-					w.WriteHeader(http.StatusConflict)
-					_, _ = w.Write([]byte(`{"reason":"Conflict"}`))
-					return
-				}
-				replacementReplicas = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-repl-pod", "uid": "uid-repl"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.93",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-repl": {
-				GatewayID:  "gw-repl",
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: 220,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
+	t.Run("pod UID swap during PostWake defers CommitAwake across all recovery paths", func(t *testing.T) {
+		mkSwap := func(wk *fakeKubeWorkload, next string) *mockSupervisor {
+			return &mockSupervisor{postWakeFn: func(_ context.Context, _ string, req pwReq) (pwResp, error) {
+				wk.mu.Lock()
+				wk.podUID = next
+				wk.mu.Unlock()
+				return pwResp{Ready: true, Epoch: req.Epoch}, nil
+			}}
 		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-repl"]},
+		// Expired waking (same IP, UID changes).
+		wk1 := newWK("gw-uid-swap", 1, "10.4.2.98")
+		wk1.podUID = "uid-before"
+		s1, r1 := liveRow("gw-uid-swap", stWaking, 240, wmBoot, "")
+		sup1, n1 := mkSwap(wk1, "uid-after"), int64(9_940_000)
+		if res, err := mkReaper(t, s1, nil, wk1.client(t), sup1, &n1).RunExpiredTransitionReaperTick(bg); err != nil || res.ReapedWake != 0 || sup1.postWakeCalls != 1 || s1.commitAwakeCalls != 0 || s1.abortWakeCalls != 0 || r1.SleepState != stWaking {
+			t.Fatalf("waking=(%+v,%v) pw=%d c=%d a=%d row=%+v", res, err, sup1.postWakeCalls, s1.commitAwakeCalls, s1.abortWakeCalls, r1)
 		}
-		sup := &mockSupervisor{
-			postWakeFn: func(_ context.Context, _ string, _ sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				// Deployment is replaced with a new UID/RV while PostWake is in flight.
-				mu.Lock()
-				currentUID = "dep-uid-replacement"
-				currentRV = "rv-repl-2"
-				mu.Unlock()
-				return sleepdriver.PostWakeResponse{}, errors.New("post-wake failed")
-			},
+		// Expired sleeping_prep (same IP, UID changes).
+		wk2 := newWK("gw-prep-uid", 1, "10.4.2.101")
+		wk2.podUID = "uid-prep-orig"
+		s2, r2 := liveRow("gw-prep-uid", stPrep, 270, "", "")
+		drv2, sup2, n2 := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) { return wk2.wakeRes(), nil }), mkSwap(wk2, "uid-prep-new"), int64(9_970_000)
+		if res, err := mkReaper(t, s2, drv2, wk2.client(t), sup2, &n2).RunExpiredTransitionReaperTick(bg); err != nil || res.ReapedPrep != 0 || sup2.postWakeCalls != 1 || s2.commitAwakeCalls != 0 || r2.SleepState != stWaking {
+			t.Fatalf("prep=(%+v,%v) pw=%d c=%d row=%+v", res, err, sup2.postWakeCalls, s2.commitAwakeCalls, r2)
 		}
-		nowMs := int64(9_910_000)
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor:   sup,
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(nowMs) },
-		})
-
-		res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		mu.Lock()
-		gotPatches, gotReplicas, gotBodyErr := patchCalls, replacementReplicas, patchBodyErr
-		mu.Unlock()
-		if gotBodyErr != nil {
-			t.Fatalf("PATCH body validation failed: %v", gotBodyErr)
-		}
-		if err != nil || res.ReapedWake != 0 || gotPatches != 1 || gotReplicas != 1 || store.abortWakeCalls != 0 {
-			t.Fatalf("replacement Deployment conflict = (%+v, %v) patches=%d replicas=%d abortWake=%d, want 0/1/1/0",
-				res, err, gotPatches, gotReplicas, store.abortWakeCalls)
-		}
-
-		// Reap the retained row a second time after lease expiry: cleanup owner is
-		// bound to dep-uid-orig while replacement Deployment has dep-uid-replacement,
-		// so replacement replicas MUST stay 1 with 0 additional PATCHes and 0 aborts!
-		nowMs += 120_000
-		sup.postWakeFn = func(_ context.Context, _ string, _ sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-			return sleepdriver.PostWakeResponse{}, errors.New("still failing")
-		}
-		store.expired = []platformstate.GatewaySleepState{*live["gw-repl"]}
-		res2, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		mu.Lock()
-		gotPatches2, gotReplicas2 := patchCalls, replacementReplicas
-		mu.Unlock()
-		if err != nil || res2.ReapedWake != 0 || gotPatches2 != 1 || gotReplicas2 != 1 || store.abortWakeCalls != 0 {
-			t.Fatalf("second reap after 409 conflict = (%+v, %v) patches=%d replicas=%d abortWake=%d, want 0/1/1/0",
-				res2, err, gotPatches2, gotReplicas2, store.abortWakeCalls)
+		// reconcileStaleFreezeReplicas (same IP, UID changes).
+		wk3 := newWK("gw-rec-uid", 0, "10.4.2.102")
+		wk3.podUID = "uid-rec-orig"
+		s3, r3 := liveRow("gw-rec-uid", stAwake, 275, wmBoot, "")
+		drv3, sup3, n3 := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) { wk3.setRep(1); return wk3.wakeRes(), nil }), mkSwap(wk3, "uid-rec-new"), int64(9_975_000)
+		mkReaper(t, s3, drv3, wk3.client(t), sup3, &n3).reconcileStaleFreezeReplicas("gw-rec-uid", sleepTgt{GatewayID: "gw-rec-uid", Namespace: "prod"}, defaultMaxTakeoverReconciles)
+		if sup3.postWakeCalls != 1 || s3.commitAwakeCalls != 0 || r3.SleepState != stWaking {
+			t.Fatalf("rec: pw=%d c=%d row=%+v", sup3.postWakeCalls, s3.commitAwakeCalls, r3)
 		}
 	})
 
-	t.Run("expired sleeping_prep 403 Restore rejection does not AbortWake when KubeClient shows live replica and cleans up on concurrent sleeping commit", func(t *testing.T) {
-		// Subcase A: 403 Restore rejection with existing live replica -> MUST NOT AbortWake.
-		k8sLive := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-prep-403":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-prep-403", "uid": "dep-uid-403", "resourceVersion": "rv-403-1"},
-					"spec":     map[string]any{"replicas": 1},
-				})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-prep-403-pod", "uid": "uid-403"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.94",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-		liveA := map[string]*platformstate.GatewaySleepState{
-			"gw-prep-403": {
-				GatewayID:  "gw-prep-403",
-				SleepState: platformstate.SleepStateSleepingPrep,
-				SleepEpoch: 230,
-			},
+	t.Run("reconcileStaleRestoreOnSleeping records durable claim on 503 inspect and retries", func(t *testing.T) {
+		wk := newWK("gw-insp-fail", 1, "10.4.2.103")
+		wk.getStatus = http.StatusServiceUnavailable
+		s, row := liveRow("gw-insp-fail", stSleeping, 280, wmUpgrade, "")
+		now := int64(9_980_000)
+		r := mkReaper(t, s, nil, wk.client(t), nil, &now)
+		r.reconcileStaleRestoreOnSleeping("gw-insp-fail", 280, wmUpgrade, sleepTgt{GatewayID: "gw-insp-fail", Namespace: "prod"}, defaultMaxTakeoverReconciles)
+		if s.claimCleanupCalls != 1 || row.SleepState != stWaking || row.SleepEpoch != 281 || !isCleanupScaleDownOwner(row.TransitionOwner) {
+			t.Fatalf("after 503: cln=%d row=%+v", s.claimCleanupCalls, row)
 		}
-		storeA := &fakeReaperStore{
-			liveStates: liveA,
-			expired:    []platformstate.GatewaySleepState{*liveA["gw-prep-403"]},
-		}
-		drvA := &mockDriver{
-			name:       "gke-pod-snapshot",
-			restoreErr: &kube.APIError{StatusCode: http.StatusForbidden, Path: "/deployments", Body: "forbidden"},
-		}
-		reaperA := NewSleepReaper(SleepReaperDeps{
-			Store:      storeA,
-			Driver:     drvA,
-			KubeClient: newFakeReaperKubeClient(t, k8sLive, "prod"),
-			Namespace:  "prod",
-			Now:        func() time.Time { return time.UnixMilli(9_920_000) },
-		})
-		resA, err := reaperA.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || resA.ReapedPrep != 0 || drvA.restoreCalls != 1 || storeA.abortWakeCalls != 0 || liveA["gw-prep-403"].SleepState != platformstate.SleepStateWaking {
-			t.Fatalf("prep 403 with live replica = (%+v, %v) restore=%d abortWake=%d live=%+v, want waking with restore=1 abortWake=0",
-				resA, err, drvA.restoreCalls, storeA.abortWakeCalls, liveA["gw-prep-403"])
-		}
-
-		// Subcase B: another leader commits sleeping while sleeping_prep Restore is blocked -> scales back to 0.
-		var mu sync.Mutex
-		replicas := 1
-		scaleToZeroCalls := 0
-		k8sSleep := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-prep-slp":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-prep-slp", "uid": "dep-uid-ps", "resourceVersion": "rv-ps-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-prep-slp":
-				scaleToZeroCalls++
-				replicas = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				if replicas == 0 {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "restored-gw-prep-slp", "uid": "uid-ps"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.95",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-		liveB := map[string]*platformstate.GatewaySleepState{
-			"gw-prep-slp": {
-				GatewayID:  "gw-prep-slp",
-				SleepState: platformstate.SleepStateSleepingPrep,
-				SleepEpoch: 235,
-			},
-		}
-		storeB := &fakeReaperStore{
-			liveStates: liveB,
-			expired:    []platformstate.GatewaySleepState{*liveB["gw-prep-slp"]},
-		}
-		drvB := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				storeB.mu.Lock()
-				liveB["gw-prep-slp"].SleepState = platformstate.SleepStateSleeping
-				liveB["gw-prep-slp"].SleepEpoch = 237
-				liveB["gw-prep-slp"].WakeMode = platformstate.WakeModeColdUpgrade
-				storeB.mu.Unlock()
-				return sleepdriver.WakeResult{Origin: "http://10.4.2.95:3001", PodName: "restored-gw-prep-slp"}, nil
-			},
-		}
-		reaperB := NewSleepReaper(SleepReaperDeps{
-			Store:        storeB,
-			Driver:       drvB,
-			KubeClient:   newFakeReaperKubeClient(t, k8sSleep, "prod"),
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(9_930_000) },
-		})
-		resB, err := reaperB.RunExpiredTransitionReaperTick(context.Background())
-		mu.Lock()
-		gotScale0, gotReplicas := scaleToZeroCalls, replicas
-		mu.Unlock()
-		if err != nil || resB.FenceRaces != 1 || storeB.claimCleanupCalls != 1 || gotScale0 != 1 || gotReplicas != 0 ||
-			storeB.abortWakeCalls != 1 || storeB.lastAbortWakeMode != platformstate.WakeModeColdUpgrade ||
-			liveB["gw-prep-slp"].SleepState != platformstate.SleepStateSleeping {
-			t.Fatalf("prep concurrent sleeping commit = (%+v, %v) claimCleanup=%d scale0=%d replicas=%d abortWake=%d mode=%q live=%+v",
-				resB, err, storeB.claimCleanupCalls, gotScale0, gotReplicas, storeB.abortWakeCalls, storeB.lastAbortWakeMode, liveB["gw-prep-slp"])
+		wk.setGet(http.StatusOK)
+		now += 120_000
+		s.expired = []sleepRow{*row}
+		res, err := r.RunExpiredTransitionReaperTick(bg)
+		if rep, p, _ := wk.stats(); err != nil || res.ReapedWake != 1 || p != 1 || rep != 0 || s.abortWakeCalls != 1 || row.SleepState != stSleeping || row.WakeMode != wmUpgrade {
+			t.Fatalf("retry=(%+v,%v) p=%d rep=%d a=%d row=%+v", res, err, p, rep, s.abortWakeCalls, row)
 		}
 	})
 
-	t.Run("expired waking defers CommitAwake when pod UID changes before commit even with same pod IP", func(t *testing.T) {
-		var mu sync.Mutex
-		podUID := "uid-before-postwake"
-		const podIP = "10.4.2.98"
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			uid := podUID
-			mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-uid-swap":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-uid-swap", "uid": "dep-uid-us", "resourceVersion": "rv-us-1"},
-					"spec":     map[string]any{"replicas": 1},
-				})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-uid-swap-pod", "uid": uid},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      podIP,
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-uid-swap": {
-				GatewayID:  "gw-uid-swap",
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: 240,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
-		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-uid-swap"]},
-		}
-		sup := &mockSupervisor{
-			postWakeFn: func(_ context.Context, _ string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				// Pod is replaced with a new UID (same IP!) while PostWake is completing.
-				mu.Lock()
-				podUID = "uid-after-postwake"
-				mu.Unlock()
-				return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch}, nil
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor:   sup,
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(9_940_000) },
-		})
-
-		res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || res.ReapedWake != 0 || sup.postWakeCalls != 1 || store.commitAwakeCalls != 0 || store.abortWakeCalls != 0 ||
-			live["gw-uid-swap"].SleepState != platformstate.SleepStateWaking {
-			t.Fatalf("pod UID swap before CommitAwake = (%+v, %v) postWake=%d commitAwake=%d abortWake=%d live=%+v",
-				res, err, sup.postWakeCalls, store.commitAwakeCalls, store.abortWakeCalls, live["gw-uid-swap"])
+	t.Run("ambiguous AbortWake followed by healthy independent wake is not disrupted", func(t *testing.T) {
+		wk := newWK("gw-indep-wake", 1, "10.4.2.104")
+		s, row := liveRow("gw-indep-wake", stAwake, 292, wmSnap, "")
+		drv, sup, now := &mockDriver{name: "gke-pod-snapshot"}, &mockSupervisor{}, int64(9_985_000)
+		if rec := mkReaper(t, s, drv, wk.client(t), sup, &now).reconcileIfSupersededAfterScaleDown(bg, "gw-indep-wake", 290, sleepTgt{GatewayID: "gw-indep-wake", Namespace: "prod"}, defaultMaxTakeoverReconciles); rec || s.claimRecoveryCalls != 0 || drv.restoreCalls != 0 || sup.postWakeCalls != 0 || row.SleepEpoch != 292 {
+			t.Fatalf("rec=%v cr=%d r=%d pw=%d row=%+v", rec, s.claimRecoveryCalls, drv.restoreCalls, sup.postWakeCalls, row)
 		}
 	})
 
-	t.Run("reconcileStaleFreezeReplicas retries transient non-fence DB errors on GetSleepState and ClaimRecoveryWake", func(t *testing.T) {
-		const now = int64(9_950_000)
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-db-retry": {
-				GatewayID:  "gw-db-retry",
-				SleepState: platformstate.SleepStateAwake,
-				SleepEpoch: 250,
-				WakeMode:   platformstate.WakeModeColdUpgrade,
-			},
-		}
-		var getCalls atomic.Int32
-		var claimCalls atomic.Int32
-		store := &fakeReaperStore{
-			candidates: []SleepCandidate{makeIdleCandidate("gw-db-retry", "u-1", now-1_000_000)},
-			liveStates: live,
-			commitSleepingErr: &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: "gw-db-retry"},
-				Fence:    "sleepState",
-				Expected: platformstate.SleepStateSleepingPrep,
-				Actual:   platformstate.SleepStateAwake,
-			},
-		}
-		store.getSleepStateFn = func(gatewayID string) (*platformstate.GatewaySleepState, error) {
-			if getCalls.Add(1) == 1 {
-				return nil, errors.New("transient pg connection reset")
+	t.Run("expired cleanup revalidates stop intent and authorized Deployment UID", func(t *testing.T) {
+		stoppedOwn := platformstate.FormatCleanupOwner(platformstate.CleanupReasonStopped, "dep-uid-old")
+		for _, tc := range []struct{ id, uid string }{{"gw-cln-rev", "dep-uid-new"}, {"gw-cln-same", "dep-uid-old"}} {
+			wk := newWK(tc.id, 1, "10.4.2.105")
+			wk.depUID = tc.uid
+			s, row := liveRow(tc.id, stWaking, 300, wmBoot, "running", stoppedOwn)
+			sup, now := &mockSupervisor{}, int64(9_990_000)
+			res, err := mkReaper(t, s, nil, wk.client(t), sup, &now).RunExpiredTransitionReaperTick(bg)
+			if _, p, _ := wk.stats(); err != nil || res.ReapedWake != 1 || p != 0 || sup.postWakeCalls != 1 || s.commitAwakeCalls != 1 || s.abortWakeCalls != 0 || row.SleepState != stAwake {
+				t.Fatalf("%s=(%+v,%v) p=%d pw=%d c=%d row=%+v", tc.id, res, err, p, sup.postWakeCalls, s.commitAwakeCalls, row)
 			}
-			store.mu.Lock()
-			defer store.mu.Unlock()
-			cp := *live[gatewayID]
-			return &cp, nil
 		}
-		store.claimRecoveryFn = func(gatewayID, expectedState string, expectedEpoch int64) (int64, error) {
-			store.mu.Lock()
-			defer store.mu.Unlock()
-			st := live[gatewayID]
-			if st.SleepState != expectedState || st.SleepEpoch != expectedEpoch {
-				return 0, &platformstate.FenceMismatchError{
-					Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-					Fence:    "sleepState",
-					Expected: expectedState,
-					Actual:   st.SleepState,
-				}
-			}
-			if claimCalls.Add(1) == 1 {
-				// Simulate live epoch advancing concurrently while transient error occurs,
-				// proving the retry re-reads GetSleepState before re-claiming.
-				st.SleepEpoch++
-				return 0, errors.New("transient pg serialization error")
-			}
-			st.SleepState = platformstate.SleepStateWaking
-			st.SleepEpoch++
-			o := platformstate.TransitionOwnerRecoveryRestore
-			st.TransitionOwner = &o
-			return st.SleepEpoch, nil
-		}
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				return sleepdriver.WakeResult{Origin: "http://10.4.2.100:3001", PodName: "restored-gw-db-retry"}, nil
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:      store,
-			Driver:     drv,
-			Supervisor: &mockSupervisor{},
-			Now:        func() time.Time { return time.UnixMilli(now) },
-		})
-
-		res, err := reaper.RunIdleSleepTick(context.Background())
-		if err != nil || res.Failed != 1 {
-			t.Fatalf("sleep tick = (%+v, %v), want Failed=1", res, err)
-		}
-		// Attempt 1: GetSleepState fails; Attempt 2: GetSleepState (250) + ClaimRecoveryWake fails (bumps to 251);
-		// Attempt 3: GetSleepState (251) + ClaimRecoveryWake succeeds (252) -> Restore + CommitAwake.
-		if getCalls.Load() != 3 || claimCalls.Load() != 2 || drv.restoreCalls != 1 || store.commitAwakeCalls != 1 ||
-			live["gw-db-retry"].SleepState != platformstate.SleepStateAwake || live["gw-db-retry"].SleepEpoch != 252 ||
-			live["gw-db-retry"].WakeMode != platformstate.WakeModeColdUpgrade {
-			t.Fatalf("transient DB retry recovery: getCalls=%d claimCalls=%d restore=%d commitAwake=%d live=%+v",
-				getCalls.Load(), claimCalls.Load(), drv.restoreCalls, store.commitAwakeCalls, live["gw-db-retry"])
+		wkB := newWK("gw-cln-uid", 1, "10.4.2.106")
+		wkB.depUID = "dep-uid-new"
+		sB, rB := liveRow("gw-cln-uid", stWaking, 305, wmBoot, "stopped", platformstate.FormatCleanupOwner(platformstate.CleanupReasonRollback, "dep-uid-old"))
+		nB := int64(9_992_000)
+		resB, err := mkReaper(t, sB, nil, wkB.client(t), nil, &nB).RunExpiredTransitionReaperTick(bg)
+		if rep, p, _ := wkB.stats(); err != nil || resB.ReapedWake != 1 || p != 1 || rep != 0 || sB.abortWakeCalls != 1 || rB.SleepState != stSleeping {
+			t.Fatalf("stopped replaced=(%+v,%v) p=%d rep=%d a=%d row=%+v", resB, err, p, rep, sB.abortWakeCalls, rB)
 		}
 	})
 
-	t.Run("pod replacement during PostWake defers CommitAwake in both reconcileStaleFreezeReplicas and expired sleeping_prep recovery", func(t *testing.T) {
-		// Subcase A: expired sleeping_prep recovery with same IP, new pod UID during PostWake.
-		var muA sync.Mutex
-		podUIDA := "uid-prep-orig"
-		const podIPA = "10.4.2.101"
-		k8sA := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			muA.Lock()
-			uid := podUIDA
-			muA.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-prep-uid":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-prep-uid", "uid": "dep-uid-pu", "resourceVersion": "rv-pu-1"},
-					"spec":     map[string]any{"replicas": 1},
-				})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "restored-gw-prep-uid", "uid": uid},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      podIPA,
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-		liveA := map[string]*platformstate.GatewaySleepState{
-			"gw-prep-uid": {
-				GatewayID:  "gw-prep-uid",
-				SleepState: platformstate.SleepStateSleepingPrep,
-				SleepEpoch: 270,
-			},
-		}
-		storeA := &fakeReaperStore{
-			liveStates: liveA,
-			expired:    []platformstate.GatewaySleepState{*liveA["gw-prep-uid"]},
-		}
-		drvA := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				return sleepdriver.WakeResult{Origin: "http://" + podIPA + ":3001", PodName: "restored-gw-prep-uid", PodUID: "uid-prep-orig"}, nil
-			},
-		}
-		supA := &mockSupervisor{
-			postWakeFn: func(_ context.Context, _ string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				muA.Lock()
-				podUIDA = "uid-prep-replaced"
-				muA.Unlock()
-				return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch}, nil
-			},
-		}
-		reaperA := NewSleepReaper(SleepReaperDeps{
-			Store:      storeA,
-			Driver:     drvA,
-			KubeClient: newFakeReaperKubeClient(t, k8sA, "prod"),
-			Supervisor: supA,
-			Namespace:  "prod",
-			Now:        func() time.Time { return time.UnixMilli(9_970_000) },
-		})
-		resA, err := reaperA.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || resA.ReapedPrep != 0 || supA.postWakeCalls != 1 || storeA.commitAwakeCalls != 0 ||
-			liveA["gw-prep-uid"].SleepState != platformstate.SleepStateWaking {
-			t.Fatalf("sleeping_prep pod UID replacement = (%+v, %v) postWake=%d commitAwake=%d live=%+v",
-				resA, err, supA.postWakeCalls, storeA.commitAwakeCalls, liveA["gw-prep-uid"])
-		}
-
-		// Subcase B: reconcileStaleFreezeReplicas with same IP, new pod UID during PostWake.
-		var muB sync.Mutex
-		replicasB := 0
-		podUIDB := "uid-rec-orig"
-		const podIPB = "10.4.2.102"
-		k8sB := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			muB.Lock()
-			rep, uid := replicasB, podUIDB
-			muB.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-rec-uid":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-rec-uid", "uid": "dep-uid-ru", "resourceVersion": "rv-ru-1"},
-					"spec":     map[string]any{"replicas": rep},
-				})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				if rep == 0 {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "restored-gw-rec-uid", "uid": uid},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      podIPB,
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-		liveB := map[string]*platformstate.GatewaySleepState{
-			"gw-rec-uid": {
-				GatewayID:  "gw-rec-uid",
-				SleepState: platformstate.SleepStateAwake,
-				SleepEpoch: 275,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
-		}
-		storeB := &fakeReaperStore{liveStates: liveB}
-		drvB := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				muB.Lock()
-				replicasB = 1
-				muB.Unlock()
-				return sleepdriver.WakeResult{Origin: "http://" + podIPB + ":3001", PodName: "restored-gw-rec-uid", PodUID: "uid-rec-orig"}, nil
-			},
-		}
-		supB := &mockSupervisor{
-			postWakeFn: func(_ context.Context, _ string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				muB.Lock()
-				podUIDB = "uid-rec-replaced"
-				muB.Unlock()
-				return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch}, nil
-			},
-		}
-		reaperB := NewSleepReaper(SleepReaperDeps{
-			Store:      storeB,
-			Driver:     drvB,
-			KubeClient: newFakeReaperKubeClient(t, k8sB, "prod"),
-			Supervisor: supB,
-			Namespace:  "prod",
-			Now:        func() time.Time { return time.UnixMilli(9_975_000) },
-		})
-		reaperB.reconcileStaleFreezeReplicas("gw-rec-uid", sleepdriver.GatewaySleepTarget{
-			GatewayID: "gw-rec-uid",
-			Namespace: "prod",
-		}, defaultMaxTakeoverReconciles)
-		if supB.postWakeCalls != 1 || storeB.commitAwakeCalls != 0 || liveB["gw-rec-uid"].SleepState != platformstate.SleepStateWaking {
-			t.Fatalf("reconcileStaleFreezeReplicas pod UID replacement: postWake=%d commitAwake=%d live=%+v",
-				supB.postWakeCalls, storeB.commitAwakeCalls, liveB["gw-rec-uid"])
-		}
-	})
-
-	t.Run("reconcileStaleRestoreOnSleeping records durable cleanup claim even on transient K8s inspection failure and retries on next waking tick", func(t *testing.T) {
-		var mu sync.Mutex
-		inspectFails := true
-		replicas := 1
-		scaleToZeroCalls := 0
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-insp-fail":
-				if inspectFails {
-					w.WriteHeader(http.StatusServiceUnavailable)
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-insp-fail", "uid": "dep-uid-if", "resourceVersion": "rv-if-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-insp-fail":
-				scaleToZeroCalls++
-				replicas = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				if replicas == 0 {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-insp-fail-pod", "uid": "uid-if"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.103",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-insp-fail": {
-				GatewayID:  "gw-insp-fail",
-				SleepState: platformstate.SleepStateSleeping,
-				SleepEpoch: 280,
-				WakeMode:   platformstate.WakeModeColdUpgrade,
-			},
-		}
-		store := &fakeReaperStore{liveStates: live}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(9_980_000) },
-		})
-
-		// First attempt: K8s inspection returns 503, but ClaimSleepingCleanup MUST ALREADY
-		// have recorded a durable cleanup waking row with CleanupReasonSleepingCleanup!
-		reaper.reconcileStaleRestoreOnSleeping("gw-insp-fail", 280, platformstate.WakeModeColdUpgrade, sleepdriver.GatewaySleepTarget{
-			GatewayID: "gw-insp-fail",
-			Namespace: "prod",
-		}, defaultMaxTakeoverReconciles)
-		if store.claimCleanupCalls != 1 || live["gw-insp-fail"].SleepState != platformstate.SleepStateWaking ||
-			live["gw-insp-fail"].SleepEpoch != 281 || !isCleanupScaleDownOwner(live["gw-insp-fail"].TransitionOwner) {
-			t.Fatalf("after transient inspect failure: claimCleanup=%d live=%+v", store.claimCleanupCalls, live["gw-insp-fail"])
-		}
-
-		// Subsequent expired-waking tick after K8s recovers completes scale-down and AbortWake!
-		mu.Lock()
-		inspectFails = false
-		mu.Unlock()
-		store.expired = []platformstate.GatewaySleepState{*live["gw-insp-fail"]}
-		res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		mu.Lock()
-		gotScale0, gotReplicas := scaleToZeroCalls, replicas
-		mu.Unlock()
-		if err != nil || res.ReapedWake != 1 || gotScale0 != 1 || gotReplicas != 0 || store.abortWakeCalls != 1 ||
-			live["gw-insp-fail"].SleepState != platformstate.SleepStateSleeping ||
-			live["gw-insp-fail"].WakeMode != platformstate.WakeModeColdUpgrade {
-			t.Fatalf("retry cleanup tick = (%+v, %v) scale0=%d replicas=%d abortWake=%d live=%+v",
-				res, err, gotScale0, gotReplicas, store.abortWakeCalls, live["gw-insp-fail"])
-		}
-	})
-
-	t.Run("ambiguous AbortWake followed by independent wake leaving healthy live pod does not take over newer awake epoch", func(t *testing.T) {
-		k8sHealthy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-indep-wake":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-indep-wake", "uid": "dep-uid-iw", "resourceVersion": "rv-iw-2"},
-					"spec":     map[string]any{"replicas": 1},
-				})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-indep-wake-pod", "uid": "uid-iw-new"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.104",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-indep-wake": {
-				GatewayID:  "gw-indep-wake",
-				SleepState: platformstate.SleepStateAwake,
-				SleepEpoch: 292,
-				WakeMode:   platformstate.WakeModeSnapshot,
-			},
-		}
-		store := &fakeReaperStore{liveStates: live}
-		drv := &mockDriver{name: "gke-pod-snapshot"}
-		sup := &mockSupervisor{}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:      store,
-			Driver:     drv,
-			KubeClient: newFakeReaperKubeClient(t, k8sHealthy, "prod"),
-			Supervisor: sup,
-			Namespace:  "prod",
-			Now:        func() time.Time { return time.UnixMilli(9_985_000) },
-		})
-
-		reconciled := reaper.reconcileIfSupersededAfterScaleDown(context.Background(), "gw-indep-wake", 290, sleepdriver.GatewaySleepTarget{
-			GatewayID: "gw-indep-wake",
-			Namespace: "prod",
-		}, defaultMaxTakeoverReconciles)
-		if reconciled || store.claimRecoveryCalls != 0 || drv.restoreCalls != 0 || sup.postWakeCalls != 0 ||
-			live["gw-indep-wake"].SleepEpoch != 292 {
-			t.Fatalf("healthy independent wake must not be disrupted: reconciled=%v claimRecovery=%d restore=%d postWake=%d live=%+v",
-				reconciled, store.claimRecoveryCalls, drv.restoreCalls, sup.postWakeCalls, live["gw-indep-wake"])
-		}
-	})
-
-	t.Run("expired cleanup row revalidates stop intent and authorized Deployment UID before scaling down", func(t *testing.T) {
-		// Subcase A: stopped cleanup claimed for dep-uid-old, then gateway becomes desired-running
-		// again with replacement dep-uid-new and a Ready pod -> ZERO scale PATCHes, completes wake.
-		var patchesA atomic.Int32
-		k8sA := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-cln-rev":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-cln-rev", "uid": "dep-uid-new", "resourceVersion": "rv-new-1"},
-					"spec":     map[string]any{"replicas": 1},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-cln-rev":
-				patchesA.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-cln-rev-pod", "uid": "uid-cr-new"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.105",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-		stoppedOwner := platformstate.FormatCleanupOwner(platformstate.CleanupReasonStopped, "dep-uid-old")
-		liveA := map[string]*platformstate.GatewaySleepState{
-			"gw-cln-rev": {
-				GatewayID:       "gw-cln-rev",
-				SleepState:      platformstate.SleepStateWaking,
-				SleepEpoch:      300,
-				WakeMode:        platformstate.WakeModeColdBoot,
-				TransitionOwner: &stoppedOwner,
-			},
-		}
-		storeA := &fakeReaperStore{
-			roots: map[string]*platformstate.GatewayRoot{
-				"gw-cln-rev": {GatewayID: "gw-cln-rev", DesiredStatus: "running"},
-			},
-			liveStates: liveA,
-			expired:    []platformstate.GatewaySleepState{*liveA["gw-cln-rev"]},
-		}
-		supA := &mockSupervisor{}
-		reaperA := NewSleepReaper(SleepReaperDeps{
-			Store:      storeA,
-			Driver:     &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient: newFakeReaperKubeClient(t, k8sA, "prod"),
-			Supervisor: supA,
-			Namespace:  "prod",
-			Now:        func() time.Time { return time.UnixMilli(9_990_000) },
-		})
-		resA, err := reaperA.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || resA.ReapedWake != 1 || patchesA.Load() != 0 || supA.postWakeCalls != 1 ||
-			storeA.commitAwakeCalls != 1 || storeA.abortWakeCalls != 0 ||
-			liveA["gw-cln-rev"].SleepState != platformstate.SleepStateAwake {
-			t.Fatalf("stopped cleanup reversed to running = (%+v, %v) patches=%d postWake=%d commitAwake=%d abortWake=%d live=%+v",
-				resA, err, patchesA.Load(), supA.postWakeCalls, storeA.commitAwakeCalls, storeA.abortWakeCalls, liveA["gw-cln-rev"])
-		}
-
-		// Subcase A2: stopped cleanup reversed to running while retaining the ORIGINAL Deployment UID ->
-		// ZERO scale PATCHes and commits awake.
-		var patchesA2 atomic.Int32
-		k8sA2 := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-cln-same":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-cln-same", "uid": "dep-uid-old", "resourceVersion": "rv-old-1"},
-					"spec":     map[string]any{"replicas": 1},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-cln-same":
-				patchesA2.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-cln-same-pod", "uid": "uid-cs-orig"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.108",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-		liveA2 := map[string]*platformstate.GatewaySleepState{
-			"gw-cln-same": {
-				GatewayID:       "gw-cln-same",
-				SleepState:      platformstate.SleepStateWaking,
-				SleepEpoch:      302,
-				WakeMode:        platformstate.WakeModeColdBoot,
-				TransitionOwner: &stoppedOwner,
-			},
-		}
-		storeA2 := &fakeReaperStore{
-			roots: map[string]*platformstate.GatewayRoot{
-				"gw-cln-same": {GatewayID: "gw-cln-same", DesiredStatus: "running"},
-			},
-			liveStates: liveA2,
-			expired:    []platformstate.GatewaySleepState{*liveA2["gw-cln-same"]},
-		}
-		supA2 := &mockSupervisor{}
-		reaperA2 := NewSleepReaper(SleepReaperDeps{
-			Store:      storeA2,
-			Driver:     &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient: newFakeReaperKubeClient(t, k8sA2, "prod"),
-			Supervisor: supA2,
-			Namespace:  "prod",
-			Now:        func() time.Time { return time.UnixMilli(9_991_000) },
-		})
-		resA2, err := reaperA2.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || resA2.ReapedWake != 1 || patchesA2.Load() != 0 || supA2.postWakeCalls != 1 ||
-			storeA2.commitAwakeCalls != 1 || storeA2.abortWakeCalls != 0 ||
-			liveA2["gw-cln-same"].SleepState != platformstate.SleepStateAwake {
-			t.Fatalf("stopped cleanup reversed to running (same UID) = (%+v, %v) patches=%d postWake=%d commitAwake=%d abortWake=%d live=%+v",
-				resA2, err, patchesA2.Load(), supA2.postWakeCalls, storeA2.commitAwakeCalls, storeA2.abortWakeCalls, liveA2["gw-cln-same"])
-		}
-
-		// Subcase B (P2 #8): rollback cleanup bound to dep-uid-old encounters replacement dep-uid-new
-		// while gateway is explicitly stopped -> re-authorizes stopped cleanup for dep-uid-new,
-		// scales it down, and aborts to sleeping instead of looping forever.
-		var muB sync.Mutex
-		replicasB := 1
-		patchesB := 0
-		k8sB := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			muB.Lock()
-			defer muB.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-cln-uid":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-cln-uid", "uid": "dep-uid-new", "resourceVersion": "rv-new-2"},
-					"spec":     map[string]any{"replicas": replicasB},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-cln-uid":
-				patchesB++
-				replicasB = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				if replicasB == 0 {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-cln-uid-pod", "uid": "uid-cu-new"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.106",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-		rollbackOwner := platformstate.FormatCleanupOwner(platformstate.CleanupReasonRollback, "dep-uid-old")
-		liveB := map[string]*platformstate.GatewaySleepState{
-			"gw-cln-uid": {
-				GatewayID:       "gw-cln-uid",
-				SleepState:      platformstate.SleepStateWaking,
-				SleepEpoch:      305,
-				WakeMode:        platformstate.WakeModeColdBoot,
-				TransitionOwner: &rollbackOwner,
-			},
-		}
-		storeB := &fakeReaperStore{
-			roots: map[string]*platformstate.GatewayRoot{
-				"gw-cln-uid": {GatewayID: "gw-cln-uid", DesiredStatus: "stopped"},
-			},
-			liveStates: liveB,
-			expired:    []platformstate.GatewaySleepState{*liveB["gw-cln-uid"]},
-		}
-		reaperB := NewSleepReaper(SleepReaperDeps{
-			Store:        storeB,
-			Driver:       &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient:   newFakeReaperKubeClient(t, k8sB, "prod"),
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(9_992_000) },
-		})
-		resB, err := reaperB.RunExpiredTransitionReaperTick(context.Background())
-		muB.Lock()
-		gotPatchesB, gotReplicasB := patchesB, replicasB
-		muB.Unlock()
-		if err != nil || resB.ReapedWake != 1 || gotPatchesB != 1 || gotReplicasB != 0 || storeB.abortWakeCalls != 1 ||
-			liveB["gw-cln-uid"].SleepState != platformstate.SleepStateSleeping {
-			t.Fatalf("stopped gateway with replaced Deployment UID = (%+v, %v) patches=%d replicas=%d abortWake=%d live=%+v",
-				resB, err, gotPatchesB, gotReplicasB, storeB.abortWakeCalls, liveB["gw-cln-uid"])
-		}
-	})
-
-	t.Run("expired recovery-restore waking row at 0 replicas resumes Restore instead of aborting to sleeping while desired running", func(t *testing.T) {
-		var mu sync.Mutex
-		replicas := 0
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			rep := replicas
-			mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-rec-crash":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-rec-crash", "uid": "dep-uid-rc", "resourceVersion": "rv-rc-1"},
-					"spec":     map[string]any{"replicas": rep},
-				})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				if rep == 0 {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "restored-gw-rec-crash", "uid": "uid-rc-1"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.107",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		recOwner := platformstate.TransitionOwnerRecoveryRestore
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-rec-crash": {
-				GatewayID:       "gw-rec-crash",
-				SleepState:      platformstate.SleepStateWaking,
-				SleepEpoch:      310,
-				WakeMode:        platformstate.WakeModeColdBoot,
-				TransitionOwner: &recOwner,
-			},
-		}
-		store := &fakeReaperStore{
-			roots: map[string]*platformstate.GatewayRoot{
-				"gw-rec-crash": {GatewayID: "gw-rec-crash", DesiredStatus: "running"},
-			},
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-rec-crash"]},
-		}
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				mu.Lock()
-				replicas = 1
-				mu.Unlock()
-				return sleepdriver.WakeResult{Origin: "http://10.4.2.107:3001", PodName: "restored-gw-rec-crash", PodUID: "uid-rc-1"}, nil
-			},
-		}
-		sup := &mockSupervisor{}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:      store,
-			Driver:     drv,
-			KubeClient: newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor: sup,
-			Namespace:  "prod",
-			Now:        func() time.Time { return time.UnixMilli(9_995_000) },
-		})
-
-		res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || res.ReapedWake != 1 || drv.restoreCalls != 1 || sup.postWakeCalls != 1 ||
-			store.commitAwakeCalls != 1 || store.abortWakeCalls != 0 ||
-			live["gw-rec-crash"].SleepState != platformstate.SleepStateAwake ||
-			live["gw-rec-crash"].ActiveEndpointOrigin == nil || *live["gw-rec-crash"].ActiveEndpointOrigin != "http://10.4.2.107:3001" {
-			t.Fatalf("recovery-restore crash resume = (%+v, %v) restore=%d postWake=%d commitAwake=%d abortWake=%d live=%+v",
-				res, err, drv.restoreCalls, sup.postWakeCalls, store.commitAwakeCalls, store.abortWakeCalls, live["gw-rec-crash"])
-		}
-	})
-
-	t.Run("Restore omitting PodUID defers PostWake and CommitAwake when initial inspection fails or sees ambiguous rollout", func(t *testing.T) {
+	t.Run("crashed recovery-restore or stopped cleanup at 0 replicas resumes Restore when running", func(t *testing.T) {
 		for _, tc := range []struct {
-			name    string
-			handler http.HandlerFunc
+			id, owner string
+			ep        int64
 		}{
-			{
-				name: "inspection fails 503",
-				handler: func(w http.ResponseWriter, r *http.Request) {
-					w.WriteHeader(http.StatusServiceUnavailable)
-				},
-			},
-			{
-				name: "ambiguous competing ready pods",
-				handler: func(w http.ResponseWriter, r *http.Request) {
-					w.Header().Set("Content-Type", "application/json")
-					switch {
-					case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-omit-uid":
-						_ = json.NewEncoder(w).Encode(map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-omit-uid", "uid": "dep-uid-ou", "resourceVersion": "rv-ou-1"},
-							"spec":     map[string]any{"replicas": 1},
-						})
-					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-						_ = json.NewEncoder(w).Encode(map[string]any{
-							"items": []any{
-								map[string]any{
-									"metadata": map[string]any{"name": "pod-a", "uid": "uid-a"},
-									"status": map[string]any{
-										"phase":      "Running",
-										"podIP":      "10.4.2.110",
-										"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-									},
-								},
-								map[string]any{
-									"metadata": map[string]any{"name": "pod-b", "uid": "uid-b"},
-									"status": map[string]any{
-										"phase":      "Running",
-										"podIP":      "10.4.2.111",
-										"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-									},
-								},
-							},
-						})
-					default:
-						w.WriteHeader(http.StatusNotFound)
-					}
-				},
-			},
+			{"gw-rec-crash", platformstate.TransitionOwnerRecoveryRestore, 310},
+			{"gw-stop-0-run", platformstate.FormatCleanupOwner(platformstate.CleanupReasonStopped, "dep-uid-gw-stop-0-run"), 370},
+		} {
+			wk := newWK(tc.id, 0, "10.4.2.107")
+			s, row := liveRow(tc.id, stWaking, tc.ep, wmBoot, "running", tc.owner)
+			drv := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) { wk.setRep(1); return wk.wakeRes(), nil })
+			sup, now := &mockSupervisor{}, int64(9_995_000)
+			if res, err := mkReaper(t, s, drv, wk.client(t), sup, &now).RunExpiredTransitionReaperTick(bg); err != nil || res.ReapedWake != 1 || drv.restoreCalls != 1 || sup.postWakeCalls != 1 || s.commitAwakeCalls != 1 || s.abortWakeCalls != 0 || row.SleepState != stAwake || row.ActiveEndpointOrigin == nil || *row.ActiveEndpointOrigin != "http://10.4.2.107:3001" {
+				t.Fatalf("%s=(%+v,%v) r=%d pw=%d c=%d a=%d row=%+v", tc.id, res, err, drv.restoreCalls, sup.postWakeCalls, s.commitAwakeCalls, s.abortWakeCalls, row)
+			}
+		}
+	})
+
+	t.Run("Restore omitting PodUID defers when inspect fails or ambiguous", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			pods   []any
+		}{
+			{"503", http.StatusServiceUnavailable, nil},
+			{"ambiguous", http.StatusOK, []any{readyPodItem("pod-a", "uid-a", "10.4.2.110"), readyPodItem("pod-b", "uid-b", "10.4.2.111")}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				live := map[string]*platformstate.GatewaySleepState{
-					"gw-omit-uid": {
-						GatewayID:  "gw-omit-uid",
-						SleepState: platformstate.SleepStateSleepingPrep,
-						SleepEpoch: 320,
-					},
-				}
-				store := &fakeReaperStore{
-					liveStates: live,
-					expired:    []platformstate.GatewaySleepState{*live["gw-omit-uid"]},
-				}
-				drv := &mockDriver{
-					name: "gke-pod-snapshot",
-					restoreFn: func(_ context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-						// Driver omits PodUID!
-						return sleepdriver.WakeResult{Origin: "http://10.4.2.110:3001", PodName: "pod-a"}, nil
-					},
-				}
-				sup := &mockSupervisor{}
-				reaper := NewSleepReaper(SleepReaperDeps{
-					Store:      store,
-					Driver:     drv,
-					KubeClient: newFakeReaperKubeClient(t, tc.handler, "prod"),
-					Supervisor: sup,
-					Namespace:  "prod",
-					Now:        func() time.Time { return time.UnixMilli(10_000_000) },
+				wk := newWK("gw-omit-uid", 1, "10.4.2.110")
+				wk.getStatus, wk.customPods = tc.status, tc.pods
+				s, row := liveRow("gw-omit-uid", stPrep, 320, "", "")
+				drv := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) {
+					return wakeRes{Origin: "http://10.4.2.110:3001", PodName: "pod-a"}, nil
 				})
-
-				res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-				if err != nil || res.ReapedPrep != 0 || sup.postWakeCalls != 0 || store.commitAwakeCalls != 0 ||
-					live["gw-omit-uid"].SleepState != platformstate.SleepStateWaking {
-					t.Fatalf("omitted PodUID (%s) = (%+v, %v) postWake=%d commitAwake=%d live=%+v",
-						tc.name, res, err, sup.postWakeCalls, store.commitAwakeCalls, live["gw-omit-uid"])
+				sup, now := &mockSupervisor{}, int64(10_000_000)
+				if res, err := mkReaper(t, s, drv, wk.client(t), sup, &now).RunExpiredTransitionReaperTick(bg); err != nil || res.ReapedPrep != 0 || sup.postWakeCalls != 0 || s.commitAwakeCalls != 0 || row.SleepState != stWaking {
+					t.Fatalf("(%+v,%v) pw=%d c=%d row=%+v", res, err, sup.postWakeCalls, s.commitAwakeCalls, row)
 				}
 			})
 		}
 	})
 
-	t.Run("abortStoppedRecoveryWake skips cleanup claim and scale-down when gateway restarts during Deployment inspection", func(t *testing.T) {
-		var mu sync.Mutex
-		desiredStatus := "stopped"
-		var patchCalls atomic.Int32
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-restart-insp":
-				// Gateway flips back to running while Deployment is being inspected!
-				mu.Lock()
-				desiredStatus = "running"
-				mu.Unlock()
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-restart-insp", "uid": "dep-uid-ri", "resourceVersion": "rv-ri-1"},
-					"spec":     map[string]any{"replicas": 1},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-restart-insp":
-				patchCalls.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-restart-insp-pod", "uid": "uid-ri"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.112",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-restart-insp": {
-				GatewayID:  "gw-restart-insp",
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: 330,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
-		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			getRootFn: func(gatewayID string) (*platformstate.GatewayRoot, error) {
-				mu.Lock()
-				st := desiredStatus
-				mu.Unlock()
-				return &platformstate.GatewayRoot{GatewayID: gatewayID, DesiredStatus: st}, nil
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(10_010_000) },
-		})
-
-		reaper.abortStoppedRecoveryWake("gw-restart-insp", 330, platformstate.TransitionOwnerRecoveryRestore, sleepdriver.GatewaySleepTarget{
-			GatewayID: "gw-restart-insp",
-			Namespace: "prod",
-		}, defaultMaxTakeoverReconciles)
-
-		if store.claimOwnedCleanupCalls != 0 || store.claimWakingCalls != 0 || patchCalls.Load() != 0 || store.abortWakeCalls != 0 ||
-			live["gw-restart-insp"].SleepEpoch != 330 {
-			t.Fatalf("restart during inspection must skip cleanup: claimOwned=%d claimWaking=%d patches=%d abortWake=%d live=%+v",
-				store.claimOwnedCleanupCalls, store.claimWakingCalls, patchCalls.Load(), store.abortWakeCalls, live["gw-restart-insp"])
+	t.Run("abortStoppedRecoveryWake skips cleanup on restart during inspect", func(t *testing.T) {
+		wk := newWK("gw-restart-insp", 1, "10.4.2.112")
+		rootFn, setSt, _ := mutableRoot("stopped")
+		wk.onDepGet = func(*fakeKubeWorkload) { setSt("running") }
+		s, row := liveRow("gw-restart-insp", stWaking, 330, wmBoot, "")
+		s.getRootFn = rootFn
+		now := int64(10_010_000)
+		mkReaper(t, s, nil, wk.client(t), nil, &now).abortStoppedRecoveryWake("gw-restart-insp", 330, platformstate.TransitionOwnerRecoveryRestore, sleepTgt{GatewayID: "gw-restart-insp", Namespace: "prod"}, defaultMaxTakeoverReconciles)
+		if _, p, _ := wk.stats(); s.claimOwnedCleanupCalls != 0 || s.claimWakingCalls != 0 || p != 0 || s.abortWakeCalls != 0 || row.SleepEpoch != 330 {
+			t.Fatalf("oc=%d cw=%d p=%d a=%d row=%+v", s.claimOwnedCleanupCalls, s.claimWakingCalls, p, s.abortWakeCalls, row)
 		}
 	})
 
-	t.Run("reconcileStaleRestoreOnSleeping persists Deployment A UID before first scale attempt so replacement Deployment B is never scaled down on retry", func(t *testing.T) {
-		var mu sync.Mutex
-		currentUID := "dep-uid-A"
-		currentRV := "rv-A-1"
-		scaleStatus := http.StatusInternalServerError
-		patchesA := 0
-		patchesB := 0
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-bind-uid":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-bind-uid", "uid": currentUID, "resourceVersion": currentRV},
-					"spec":     map[string]any{"replicas": 1},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-bind-uid":
-				if currentUID == "dep-uid-A" {
-					patchesA++
-				} else {
-					patchesB++
-				}
-				w.WriteHeader(scaleStatus)
-				_, _ = w.Write([]byte(`{"reason":"InternalError"}`))
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-bind-uid-pod", "uid": "uid-pod-" + currentUID},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.113",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-bind-uid": {
-				GatewayID:  "gw-bind-uid",
-				SleepState: platformstate.SleepStateSleeping,
-				SleepEpoch: 340,
-				WakeMode:   platformstate.WakeModeColdBoot,
-			},
+	t.Run("reconcileStaleRestoreOnSleeping binds Dep A UID so Dep B is never scaled", func(t *testing.T) {
+		wk := newWK("gw-bind-uid", 1, "10.4.2.113")
+		wk.depUID, wk.depRV, wk.patchStatus = "dep-uid-A", "rv-A-1", http.StatusInternalServerError
+		s, row := liveRow("gw-bind-uid", stSleeping, 340, wmBoot, "running")
+		now := int64(10_020_000)
+		r := mkReaper(t, s, nil, wk.client(t), nil, &now)
+		r.reconcileStaleRestoreOnSleeping("gw-bind-uid", 340, wmBoot, sleepTgt{GatewayID: "gw-bind-uid", Namespace: "prod"}, defaultMaxTakeoverReconciles)
+		if s.claimCleanupCalls != 1 || row.TransitionOwner == nil {
+			t.Fatalf("cln=%d row=%+v", s.claimCleanupCalls, row)
 		}
-		store := &fakeReaperStore{
-			roots: map[string]*platformstate.GatewayRoot{
-				"gw-bind-uid": {GatewayID: "gw-bind-uid", DesiredStatus: "running"},
-			},
-			liveStates: live,
+		if ok, reason, uid := platformstate.ParseCleanupOwner(*row.TransitionOwner); !ok || reason != platformstate.CleanupReasonSleepingCleanup || uid != "dep-uid-A" {
+			t.Fatalf("owner=%q", *row.TransitionOwner)
 		}
-		nowMs := int64(10_020_000)
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(nowMs) },
-		})
-
-		// First attempt: inspect Deployment A -> ClaimSleepingCleanup atomically persists dep-uid-A -> scale PATCH fails 500.
-		reaper.reconcileStaleRestoreOnSleeping("gw-bind-uid", 340, platformstate.WakeModeColdBoot, sleepdriver.GatewaySleepTarget{
-			GatewayID: "gw-bind-uid",
-			Namespace: "prod",
-		}, defaultMaxTakeoverReconciles)
-		if store.claimCleanupCalls != 1 || live["gw-bind-uid"].TransitionOwner == nil {
-			t.Fatalf("expected ClaimSleepingCleanup to persist dep-uid-A before scale attempt: claimCleanup=%d live=%+v", store.claimCleanupCalls, live["gw-bind-uid"])
-		}
-		if ok, reason, uid := platformstate.ParseCleanupOwner(*live["gw-bind-uid"].TransitionOwner); !ok || reason != platformstate.CleanupReasonSleepingCleanup || uid != "dep-uid-A" {
-			t.Fatalf("persisted cleanup owner = %q, want sleeping-cleanup:dep-uid-A", *live["gw-bind-uid"].TransitionOwner)
-		}
-
-		// Deployment B replaces Deployment A before the expired cleanup retry tick!
-		nowMs += 120_000
-		mu.Lock()
-		currentUID = "dep-uid-B"
-		currentRV = "rv-B-1"
-		scaleStatus = http.StatusOK
-		mu.Unlock()
-		store.expired = []platformstate.GatewaySleepState{*live["gw-bind-uid"]}
-		res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		mu.Lock()
-		gotA, gotB := patchesA, patchesB
-		mu.Unlock()
-		if err != nil || gotA != 1 || gotB != 0 || store.abortWakeCalls != 0 {
-			t.Fatalf("replacement Deployment B must NOT be scaled down: res=(%+v, %v) patchesA=%d patchesB=%d abortWake=%d live=%+v",
-				res, err, gotA, gotB, store.abortWakeCalls, live["gw-bind-uid"])
+		now += 120_000
+		wk.setDep("dep-uid-B", "rv-B-1", http.StatusOK)
+		s.expired = []sleepRow{*row}
+		res, err := r.RunExpiredTransitionReaperTick(bg)
+		if _, p, _ := wk.stats(); err != nil || p != 1 || s.abortWakeCalls != 0 {
+			t.Fatalf("(%+v,%v) p=%d a=%d row=%+v", res, err, p, s.abortWakeCalls, row)
 		}
 	})
 
-	t.Run("post-Restore gateway root read error still checks sleeping ownership loss and cleans up live pod", func(t *testing.T) {
-		var mu sync.Mutex
-		replicas := 0
-		scaleToZeroCalls := 0
-		var rootCalls atomic.Int32
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-root-err":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-root-err", "uid": "dep-uid-re", "resourceVersion": "rv-re-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-root-err":
-				scaleToZeroCalls++
-				replicas = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				if replicas == 0 {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "restored-gw-root-err", "uid": "uid-re"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.114",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
+	t.Run("post-Restore root read error or parent cancel still runs sleeping cleanup", func(t *testing.T) {
+		// Root read error after Restore.
+		wk1 := newWK("gw-root-err", 0, "10.4.2.114")
+		var rc atomic.Int32
+		s1, r1 := liveRow("gw-root-err", stPrep, 350, "", "")
+		s1.getRootFn = func(id string) (*platformstate.GatewayRoot, error) {
+			if rc.Add(1) == 1 {
+				return &platformstate.GatewayRoot{GatewayID: id, DesiredStatus: "running"}, nil
 			}
+			return nil, errors.New("pg root err")
+		}
+		drv1 := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) {
+			wk1.setRep(1)
+			setRow(s1, r1, stSleeping, 352, wmUpgrade)
+			return wk1.wakeRes(), nil
 		})
+		n1 := int64(10_030_000)
+		_, err1 := mkReaper(t, s1, drv1, wk1.client(t), nil, &n1).RunExpiredTransitionReaperTick(bg)
+		if rep, p, _ := wk1.stats(); err1 == nil || s1.claimCleanupCalls != 1 || p != 1 || rep != 0 || s1.abortWakeCalls != 1 || s1.lastAbortWakeMode != wmUpgrade || r1.SleepState != stSleeping {
+			t.Fatalf("rootErr=%v cln=%d p=%d rep=%d a=%d m=%q row=%+v", err1, s1.claimCleanupCalls, p, rep, s1.abortWakeCalls, s1.lastAbortWakeMode, r1)
+		}
 
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-root-err": {
-				GatewayID:  "gw-root-err",
-				SleepState: platformstate.SleepStateSleepingPrep,
-				SleepEpoch: 350,
-			},
-		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-root-err"]},
-			getRootFn: func(gatewayID string) (*platformstate.GatewayRoot, error) {
-				if rootCalls.Add(1) == 1 {
-					return &platformstate.GatewayRoot{GatewayID: gatewayID, DesiredStatus: "running"}, nil
-				}
-				// Post-Restore gateway root read fails transiently!
-				return nil, errors.New("transient pg root read error")
-			},
-		}
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				// Another leader commits sleeping while Restore is running.
-				mu.Lock()
-				replicas = 1
-				mu.Unlock()
-				store.mu.Lock()
-				live["gw-root-err"].SleepState = platformstate.SleepStateSleeping
-				live["gw-root-err"].SleepEpoch = 352
-				live["gw-root-err"].WakeMode = platformstate.WakeModeColdUpgrade
-				store.mu.Unlock()
-				return sleepdriver.WakeResult{Origin: "http://10.4.2.114:3001", PodName: "restored-gw-root-err", PodUID: "uid-re"}, nil
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       drv,
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(10_030_000) },
+		// Parent context cancel after delayed Restore scale-up.
+		wk2 := newWK("gw-cancel-slp", 0, "10.4.2.122")
+		s2, r2 := liveRow("gw-cancel-slp", stPrep, 390, "", "")
+		pCtx, cancel := context.WithCancel(bg)
+		drv2 := restoreDrv(func(ctx context.Context, _ sleepTgt) (wakeRes, error) {
+			wk2.setRep(1)
+			setRow(s2, r2, stSleeping, 392, wmUpgrade)
+			cancel()
+			<-ctx.Done()
+			return wakeRes{}, ctx.Err()
 		})
-
-		_, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		mu.Lock()
-		gotScale0, gotReplicas := scaleToZeroCalls, replicas
-		mu.Unlock()
-		if err == nil || store.claimCleanupCalls != 1 || gotScale0 != 1 || gotReplicas != 0 ||
-			store.abortWakeCalls != 1 || store.lastAbortWakeMode != platformstate.WakeModeColdUpgrade ||
-			live["gw-root-err"].SleepState != platformstate.SleepStateSleeping {
-			t.Fatalf("post-Restore root read error sleeping cleanup: err=%v claimCleanup=%d scale0=%d replicas=%d abortWake=%d mode=%q live=%+v",
-				err, store.claimCleanupCalls, gotScale0, gotReplicas, store.abortWakeCalls, store.lastAbortWakeMode, live["gw-root-err"])
+		n2 := int64(10_070_000)
+		_, err2 := mkReaper(t, s2, drv2, wk2.client(t), nil, &n2).RunExpiredTransitionReaperTick(pCtx)
+		if rep, p, _ := wk2.stats(); !errors.Is(err2, context.Canceled) || s2.claimCleanupCalls != 1 || p != 1 || rep != 0 || s2.abortWakeCalls != 1 || s2.lastAbortWakeMode != wmUpgrade {
+			t.Fatalf("cancelErr=%v cln=%d p=%d rep=%d a=%d m=%q row=%+v", err2, s2.claimCleanupCalls, p, rep, s2.abortWakeCalls, s2.lastAbortWakeMode, r2)
 		}
 	})
 
-	t.Run("reconcileStaleFreezeReplicas skips compensation when Deployment is already running for awake gateway", func(t *testing.T) {
-		k8sAlreadyUp := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-already-up":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-already-up", "uid": "dep-uid-au", "resourceVersion": "rv-au-2"},
-					"spec":     map[string]any{"replicas": 1},
-				})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-already-up-pod", "uid": "uid-au"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.115",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		const now = int64(10_040_000)
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-already-up": {
-				GatewayID:  "gw-already-up",
-				SleepState: platformstate.SleepStateAwake,
-				SleepEpoch: 360,
-				WakeMode:   platformstate.WakeModeSnapshot,
-			},
+	t.Run("stopped cleanup revalidates intent after ClaimExpiredWaking", func(t *testing.T) {
+		wk := newWK("gw-post-claim", 1, "10.4.2.121")
+		rootFn, setSt, _ := mutableRoot("stopped")
+		s, row := liveRow("gw-post-claim", stWaking, 380, wmBoot, "", platformstate.FormatCleanupOwner(platformstate.CleanupReasonStopped, wk.depUID))
+		s.getRootFn = rootFn
+		s.claimWakingFn = func(_ string, ep int64) (int64, error) {
+			s.mu.Lock()
+			row.SleepEpoch = ep + 1
+			next := row.SleepEpoch
+			s.mu.Unlock()
+			setSt("running")
+			return next, nil
 		}
-		store := &fakeReaperStore{
-			candidates: []SleepCandidate{makeIdleCandidate("gw-already-up", "u-1", now-1_000_000)},
-			liveStates: live,
-			commitSleepingErr: &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: "gw-already-up"},
-				Fence:    "sleepState",
-				Expected: platformstate.SleepStateSleepingPrep,
-				Actual:   platformstate.SleepStateAwake,
-			},
-		}
-		drv := &mockDriver{name: "gke-pod-snapshot"}
-		sup := &mockSupervisor{}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:      store,
-			Driver:     drv,
-			KubeClient: newFakeReaperKubeClient(t, k8sAlreadyUp, "prod"),
-			Supervisor: sup,
-			Namespace:  "prod",
-			Now:        func() time.Time { return time.UnixMilli(now) },
-		})
-
-		res, err := reaper.RunIdleSleepTick(context.Background())
-		if err != nil || res.Failed != 1 || store.claimRecoveryCalls != 0 || drv.restoreCalls != 0 ||
-			sup.postWakeCalls != 0 || live["gw-already-up"].SleepEpoch != 360 {
-			t.Fatalf("already-up awake gateway must skip compensation: res=(%+v, %v) claimRecovery=%d restore=%d postWake=%d live=%+v",
-				res, err, store.claimRecoveryCalls, drv.restoreCalls, sup.postWakeCalls, live["gw-already-up"])
+		now := int64(10_060_000)
+		res, err := mkReaper(t, s, nil, wk.client(t), &mockSupervisor{}, &now).RunExpiredTransitionReaperTick(bg)
+		if _, p, _ := wk.stats(); err != nil || p != 0 || s.abortWakeCalls != 0 || res.ReapedWake != 1 || s.commitAwakeCalls != 1 || row.SleepState != stAwake {
+			t.Fatalf("(%+v,%v) p=%d a=%d c=%d row=%+v", res, err, p, s.abortWakeCalls, s.commitAwakeCalls, row)
 		}
 	})
 
-	t.Run("stopped cleanup that crashed at 0 replicas resumes recovery when gateway is requested running again", func(t *testing.T) {
-		var mu sync.Mutex
-		replicas := 0
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			rep := replicas
-			mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-stop-0-run":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-stop-0-run", "uid": "dep-uid-s0r", "resourceVersion": "rv-s0r-1"},
-					"spec":     map[string]any{"replicas": rep},
-				})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				if rep == 0 {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "restored-gw-stop-0-run", "uid": "uid-s0r-1"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.120",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		stoppedOwner := platformstate.FormatCleanupOwner(platformstate.CleanupReasonStopped, "dep-uid-s0r")
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-stop-0-run": {
-				GatewayID:       "gw-stop-0-run",
-				SleepState:      platformstate.SleepStateWaking,
-				SleepEpoch:      370,
-				WakeMode:        platformstate.WakeModeColdBoot,
-				TransitionOwner: &stoppedOwner,
-			},
-		}
-		store := &fakeReaperStore{
-			roots: map[string]*platformstate.GatewayRoot{
-				"gw-stop-0-run": {GatewayID: "gw-stop-0-run", DesiredStatus: "running"},
-			},
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-stop-0-run"]},
-		}
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(_ context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				mu.Lock()
-				replicas = 1
-				mu.Unlock()
-				return sleepdriver.WakeResult{Origin: "http://10.4.2.120:3001", PodName: "restored-gw-stop-0-run", PodUID: "uid-s0r-1"}, nil
-			},
-		}
-		sup := &mockSupervisor{}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:      store,
-			Driver:     drv,
-			KubeClient: newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor: sup,
-			Namespace:  "prod",
-			Now:        func() time.Time { return time.UnixMilli(10_050_000) },
-		})
-
-		res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || res.ReapedWake != 1 || drv.restoreCalls != 1 || sup.postWakeCalls != 1 ||
-			store.commitAwakeCalls != 1 || store.abortWakeCalls != 0 ||
-			live["gw-stop-0-run"].SleepState != platformstate.SleepStateAwake {
-			t.Fatalf("stopped cleanup crashed at 0 then desired running = (%+v, %v) restore=%d postWake=%d commitAwake=%d abortWake=%d live=%+v",
-				res, err, drv.restoreCalls, sup.postWakeCalls, store.commitAwakeCalls, store.abortWakeCalls, live["gw-stop-0-run"])
-		}
-	})
-
-	t.Run("stopped cleanup retry revalidates desiredRunning AFTER ClaimExpiredWaking and skips scale-down when flipped back to running without changing Deployment", func(t *testing.T) {
-		var mu sync.Mutex
-		desiredStatus := "stopped"
-		var scalePatches atomic.Int32
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-post-claim":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-post-claim", "uid": "dep-uid-pc", "resourceVersion": "rv-pc-1"},
-					"spec":     map[string]any{"replicas": 1},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-post-claim":
-				scalePatches.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-post-claim-pod", "uid": "uid-pc"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.121",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		stoppedOwner := platformstate.FormatCleanupOwner(platformstate.CleanupReasonStopped, "dep-uid-pc")
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-post-claim": {
-				GatewayID:       "gw-post-claim",
-				SleepState:      platformstate.SleepStateWaking,
-				SleepEpoch:      380,
-				WakeMode:        platformstate.WakeModeColdBoot,
-				TransitionOwner: &stoppedOwner,
-			},
-		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-post-claim"]},
-			getRootFn: func(gatewayID string) (*platformstate.GatewayRoot, error) {
-				mu.Lock()
-				st := desiredStatus
-				mu.Unlock()
-				return &platformstate.GatewayRoot{GatewayID: gatewayID, DesiredStatus: st}, nil
-			},
-		}
-		store.claimWakingFn = func(gatewayID string, expectedEpoch int64) (int64, error) {
-			store.mu.Lock()
-			st := live[gatewayID]
-			st.SleepEpoch = expectedEpoch + 1
-			ep := st.SleepEpoch
-			store.mu.Unlock()
-			// Gateway flips back to running AFTER DB claim without touching the Deployment!
-			mu.Lock()
-			desiredStatus = "running"
-			mu.Unlock()
-			return ep, nil
-		}
-		sup := &mockSupervisor{}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:      store,
-			Driver:     &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient: newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor: sup,
-			Namespace:  "prod",
-			Now:        func() time.Time { return time.UnixMilli(10_060_000) },
-		})
-
-		res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || scalePatches.Load() != 0 || store.abortWakeCalls != 0 ||
-			res.ReapedWake != 1 || store.commitAwakeCalls != 1 ||
-			live["gw-post-claim"].SleepState != platformstate.SleepStateAwake {
-			t.Fatalf("post-claim intent reversal = (%+v, %v) scalePatches=%d abortWake=%d commitAwake=%d live=%+v",
-				res, err, scalePatches.Load(), store.abortWakeCalls, store.commitAwakeCalls, live["gw-post-claim"])
-		}
-	})
-
-	t.Run("delayed Restore scale-up followed by parent context cancellation still runs bounded sleeping-ownership cleanup", func(t *testing.T) {
-		var mu sync.Mutex
-		replicas := 0
-		scaleToZeroCalls := 0
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-cancel-slp":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-cancel-slp", "uid": "dep-uid-cs", "resourceVersion": "rv-cs-1"},
-					"spec":     map[string]any{"replicas": replicas},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-cancel-slp":
-				scaleToZeroCalls++
-				replicas = 0
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				if replicas == 0 {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "restored-gw-cancel-slp", "uid": "uid-cs"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.122",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-cancel-slp": {
-				GatewayID:  "gw-cancel-slp",
-				SleepState: platformstate.SleepStateSleepingPrep,
-				SleepEpoch: 390,
-			},
-		}
-		store := &fakeReaperStore{
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-cancel-slp"]},
-		}
-		parentCtx, cancelParent := context.WithCancel(context.Background())
-		drv := &mockDriver{
-			name: "gke-pod-snapshot",
-			restoreFn: func(ctx context.Context, _ sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
-				// Restore applies scale-up while another leader commits sleeping,
-				// then parent leadership context cancels Restore!
-				mu.Lock()
-				replicas = 1
-				mu.Unlock()
-				store.mu.Lock()
-				live["gw-cancel-slp"].SleepState = platformstate.SleepStateSleeping
-				live["gw-cancel-slp"].SleepEpoch = 392
-				live["gw-cancel-slp"].WakeMode = platformstate.WakeModeColdUpgrade
-				store.mu.Unlock()
-				cancelParent()
-				<-ctx.Done()
-				return sleepdriver.WakeResult{}, ctx.Err()
-			},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:        store,
-			Driver:       drv,
-			KubeClient:   newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Namespace:    "prod",
-			PollInterval: 2 * time.Millisecond,
-			Now:          func() time.Time { return time.UnixMilli(10_070_000) },
-		})
-
-		_, err := reaper.RunExpiredTransitionReaperTick(parentCtx)
-		mu.Lock()
-		gotScale0, gotReplicas := scaleToZeroCalls, replicas
-		mu.Unlock()
-		if !errors.Is(err, context.Canceled) || store.claimCleanupCalls != 1 || gotScale0 != 1 || gotReplicas != 0 ||
-			store.abortWakeCalls != 1 || store.lastAbortWakeMode != platformstate.WakeModeColdUpgrade {
-			t.Fatalf("cancelled Restore sleeping cleanup: err=%v claimCleanup=%d scale0=%d replicas=%d abortWake=%d mode=%q live=%+v",
-				err, store.claimCleanupCalls, gotScale0, gotReplicas, store.abortWakeCalls, store.lastAbortWakeMode, live["gw-cancel-slp"])
-		}
-	})
-
-	t.Run("expired recovery-restore waking row with replicas=1 and unready pod retains recovery ownership instead of rolling back", func(t *testing.T) {
-		var scalePatches atomic.Int32
-		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-rec-pending":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-rec-pending", "uid": "dep-uid-rp", "resourceVersion": "rv-rp-1"},
-					"spec":     map[string]any{"replicas": 1},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-rec-pending":
-				scalePatches.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				// Pod is still Pending / not Ready yet.
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "restored-gw-rec-pending", "uid": "uid-rp"},
-							"status": map[string]any{
-								"phase":      "Pending",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "False"}},
-							},
-						},
-					},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		})
-
-		recOwner := platformstate.TransitionOwnerRecoveryRestore
-		live := map[string]*platformstate.GatewaySleepState{
-			"gw-rec-pending": {
-				GatewayID:       "gw-rec-pending",
-				SleepState:      platformstate.SleepStateWaking,
-				SleepEpoch:      400,
-				WakeMode:        platformstate.WakeModeColdBoot,
-				TransitionOwner: &recOwner,
-			},
-		}
-		store := &fakeReaperStore{
-			roots: map[string]*platformstate.GatewayRoot{
-				"gw-rec-pending": {GatewayID: "gw-rec-pending", DesiredStatus: "running"},
-			},
-			liveStates: live,
-			expired:    []platformstate.GatewaySleepState{*live["gw-rec-pending"]},
-		}
-		reaper := NewSleepReaper(SleepReaperDeps{
-			Store:      store,
-			Driver:     &mockDriver{name: "gke-pod-snapshot"},
-			KubeClient: newFakeReaperKubeClient(t, k8sHandler, "prod"),
-			Supervisor: &mockSupervisor{},
-			Namespace:  "prod",
-			Now:        func() time.Time { return time.UnixMilli(10_080_000) },
-		})
-
-		res, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-		if err != nil || res.ReapedWake != 0 || scalePatches.Load() != 0 || store.abortWakeCalls != 0 ||
-			live["gw-rec-pending"].SleepState != platformstate.SleepStateWaking ||
-			live["gw-rec-pending"].SleepEpoch != 401 ||
-			live["gw-rec-pending"].TransitionOwner == nil || !platformstate.IsRecoveryRestoreOwner(*live["gw-rec-pending"].TransitionOwner) {
-			t.Fatalf("recovery-restore unready startup = (%+v, %v) scalePatches=%d abortWake=%d live=%+v",
-				res, err, scalePatches.Load(), store.abortWakeCalls, live["gw-rec-pending"])
+	t.Run("recovery-restore with unready pod retains recovery ownership", func(t *testing.T) {
+		wk := newWK("gw-rec-pending", 1, "10.4.2.123")
+		wk.podPhase, wk.podReady = "Pending", false
+		s, row := liveRow("gw-rec-pending", stWaking, 400, wmBoot, "running", platformstate.TransitionOwnerRecoveryRestore)
+		now := int64(10_080_000)
+		res, err := mkReaper(t, s, nil, wk.client(t), &mockSupervisor{}, &now).RunExpiredTransitionReaperTick(bg)
+		if _, p, _ := wk.stats(); err != nil || res.ReapedWake != 0 || p != 0 || s.abortWakeCalls != 0 || row.SleepState != stWaking || row.SleepEpoch != 401 || row.TransitionOwner == nil || !platformstate.IsRecoveryRestoreOwner(*row.TransitionOwner) {
+			t.Fatalf("(%+v,%v) p=%d a=%d row=%+v", res, err, p, s.abortWakeCalls, row)
 		}
 	})
 }
