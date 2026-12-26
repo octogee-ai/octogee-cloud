@@ -507,29 +507,63 @@ func TestPostgresBuilderSourceRebindAndTargetGoneAndRecoverAck(t *testing.T) {
 		if op := a.load(); !migration.RollingBack(op) || after.Status != "failed" || op.SchedulerHandoff["builderAcknowledgment"] != nil {
 			t.Fatal("the rollback was not left alone", after.Status, op.Steps)
 		}
-
-		var state migration.MoveState
-		check(db.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "test.read"}, func(tx *platformstate.Store) error {
-			var e error
-			state, e = migration.ReadMove(ctx, tx, a.load())
-			return e
-		}))
-		worker := migration.TransferWorker{DB: db, Client: d.surge, Now: a.now, Pod: platformstate.MigrationTransferLeasePod{Name: "fleet", UID: "pod-fleet"},
-			Check:    func(context.Context, migration.HandoffRequest) error { return nil },
-			Recover:  func(context.Context, platformstate.MigrationTransferTask, surge.SurgePod) error { return nil },
-			Finished: d.useFinishedImport,
-			PrepareStores: func(context.Context, migration.HandoffRequest, func(context.Context) error) ([]migration.SourceAnchor, error) {
-				return nil, errStopMove
-			}}
-		if err := worker.Run(ctx, state.Request, surge.SurgePod{}, dst, "final"); err == nil {
-			t.Fatal("a transfer ran during a rollback")
-		}
-		after, err = db.MigrationTasks.Get(ctx, task.ID)
-		check(err)
-		if after.Status != "failed" || after.Attempt != task.Attempt {
-			t.Fatal("a new attempt was started during a rollback", after.Status, after.Attempt)
-		}
 	})
+
+	for i, during := range []bool{false, true} {
+		name := "before"
+		if during {
+			name = "while"
+		}
+		t.Run("a retried final transfer starts no new attempt when the move starts to roll back "+name+" the target is asked for its receipt", func(t *testing.T) {
+			a := newIsolatedActivation(t, db, 810+i, "cluster")
+			d := &deploymentReconciler{store: db, now: a.now, namespace: "ns", env: map[string]string{"POD_NAME": "fleet", "POD_UID": "pod-fleet"}, k8s: kube.NewClient("ns", &controllerPodObservation{status: 200, uid: "pod-fleet", restart: 0})}
+			a.stopFinal = true
+			if err := a.tick(d, a.move("fleet", dst)); !errors.Is(err, errStopMove) {
+				t.Fatal("move did not leave final running", err)
+			}
+			giveUp(a)
+			task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final"))
+			check(err)
+			rollBack := func() {
+				op := a.load()
+				steps := append(op.Steps, map[string]any{"name": "rollback:unmount-target", "status": "running", "startedAt": a.now().UnixMilli()})
+				check(db.Journal.PatchOperation(ctx, op.ID, map[string]any{"steps": steps}, &platformstate.OperationFence{Revision: op.Revision}))
+			}
+			var state migration.MoveState
+			check(db.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "test.read"}, func(tx *platformstate.Store) error {
+				var e error
+				state, e = migration.ReadMove(ctx, tx, a.load())
+				return e
+			}))
+			asked := false
+			d.surge = &surge.SurgeRuntimeClient{PrivateKey: a.client.PrivateKey, Transport: registryTransport(func(*http.Request) (*http.Response, error) {
+				asked = true
+				rollBack()
+				rec := httptest.NewRecorder()
+				rec.WriteHeader(http.StatusNotFound)
+				rec.WriteString(`{"error":"Builder handoff acknowledgment unavailable"}`)
+				return rec.Result(), nil
+			})}
+			if !during {
+				rollBack()
+			}
+			worker := migration.TransferWorker{DB: db, Client: d.surge, Now: a.now, Pod: platformstate.MigrationTransferLeasePod{Name: "fleet", UID: "pod-fleet"},
+				Check:    func(context.Context, migration.HandoffRequest) error { return nil },
+				Recover:  func(context.Context, platformstate.MigrationTransferTask, surge.SurgePod) error { return nil },
+				Finished: d.useFinishedImport,
+				PrepareStores: func(context.Context, migration.HandoffRequest, func(context.Context) error) ([]migration.SourceAnchor, error) {
+					return nil, errStopMove
+				}}
+			if err := worker.Run(ctx, state.Request, surge.SurgePod{}, dst, "final"); err == nil || asked != during {
+				t.Fatal("the transfer did not stop as expected", err, asked)
+			}
+			after, err := db.MigrationTasks.Get(ctx, task.ID)
+			check(err)
+			if after.Status != "failed" || after.Attempt != task.Attempt || after.Revision != task.Revision {
+				t.Fatal("a new attempt was started during a rollback", after.Status, after.Attempt)
+			}
+		})
+	}
 
 	for i, tc := range []struct {
 		name             string

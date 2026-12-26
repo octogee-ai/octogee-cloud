@@ -1050,10 +1050,7 @@ func (d *deploymentReconciler) useFinishedImport(ctx context.Context, task platf
 	if err != nil {
 		return err
 	}
-	if ok && migration.RollingBack(s.Operation) {
-		return errors.New("builder claim changed")
-	}
-	if !ok || s.Operation.Output["targetPodUid"] != pod.UID {
+	if !ok || migration.RollingBack(s.Operation) || s.Operation.Output["targetPodUid"] != pod.UID {
 		return nil
 	}
 	if err := d.recordBuilderReceipt(ctx, task, pod, s, 330*time.Second); err != nil {
