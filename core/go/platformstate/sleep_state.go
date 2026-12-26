@@ -738,6 +738,49 @@ func (r *SleepStateRepo) ClaimSleepingCleanup(ctx context.Context, gatewayID str
 	return newEpoch, preservedWakeMode, err
 }
 
+// BindCleanupOwner atomically updates transition_owner on an existing
+// cleanup-owned waking row at expectedEpoch (e.g. binding the Deployment UID
+// observed during inspection before the first ScaleGatewayToZero attempt).
+// Returns FenceMismatchError if the row is no longer waking at expectedEpoch
+// or no longer carries a cleanup scale-down owner.
+func (r *SleepStateRepo) BindCleanupOwner(ctx context.Context, gatewayID string, expectedEpoch int64, owner string) error {
+	key := sleepStateKey(gatewayID)
+	if strings.TrimSpace(gatewayID) == "" {
+		return &MalformedRecordError{Record: key, Detail: "gatewayId is required"}
+	}
+	if expectedEpoch < 0 {
+		return &MalformedRecordError{Record: key, Detail: "expectedEpoch must be non-negative"}
+	}
+	if !IsCleanupScaleDownOwner(owner) {
+		return &MalformedRecordError{Record: key, Detail: fmt.Sprintf("owner %q must carry cleanup scale-down prefix", owner)}
+	}
+
+	return r.session.Atomically(ctx, "sleepState.bindCleanupOwner", func(fenced Session) error {
+		if fenced.ReadOnly() {
+			return &UnsupportedOperationError{Backend: "postgresql", Operation: "sleepState.bindCleanupOwner", Reason: "write-in-read-only-transaction"}
+		}
+		tag, err := fenced.Exec(
+			ctx, "sleepState.bindCleanupOwner", key,
+			`UPDATE $schema.gateway_sleep_state
+			 SET transition_owner = $3::text
+			 WHERE gateway_id = $1::text
+			   AND sleep_state = 'waking'
+			   AND sleep_epoch = $2::bigint
+			   AND (COALESCE(transition_owner, '') = $4::text
+			        OR COALESCE(transition_owner, '') LIKE ($4::text || ':%'))
+			 RETURNING revision`,
+			gatewayID, expectedEpoch, owner, TransitionOwnerCleanupScaleDown,
+		)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() > 0 {
+			return nil
+		}
+		return failSleepStateFence(ctx, fenced, key, SleepStateWaking, &expectedEpoch)
+	})
+}
+
 // BeginWake atomically transitions sleeping -> waking, increments sleep_epoch,
 // records the transition owner and deadline, and returns the new fencing epoch.
 func (r *SleepStateRepo) BeginWake(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error) {
