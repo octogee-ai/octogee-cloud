@@ -546,3 +546,22 @@ func TestUsageArchiveReplayAcrossEmptySet(t *testing.T) {
 		t.Fatal("lost explicit reinstatement after empty set", err)
 	}
 }
+
+func TestUsageArchiveRefusesCorrectionGap(t *testing.T) {
+	ctx := t.Context()
+	a, q, samples := withdrawalFixture(t)
+	for i, proofs := range [][]ClockProof{samples, samples[:1], samples, samples[:1]} {
+		_, err := a.Refresh(ctx, q, i, proofs)
+		requireOK(t, err)
+	}
+	// A missing intermediate index must never replay withdrawal changes
+	// behind an already indexed correction or permit further changes.
+	_, err := a.DB.Exec(ctx, "UPDATE openshell_test.usage_days SET witness_index=NULL WHERE revision=2")
+	requireOK(t, err)
+	if err := a.Reindex(ctx, q, 2, samples[:1]); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("indexed past a later correction", err)
+	}
+	if _, err := a.Refresh(ctx, q, 4, samples); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("appended to a gapped correction history", err)
+	}
+}

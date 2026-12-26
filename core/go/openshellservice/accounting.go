@@ -312,24 +312,21 @@ func (d verifiedDay) maskedWitnesses(previous, masked []byte, manual bool) ([]by
 
 // Only visible proofs can clear a withdrawal. A fleet bundle containing
 // an unrelated or masked sample does not reinstate that sample.
-func (d verifiedDay) updateWithdrawals(ctx context.Context, tx pgx.Tx, latest DailyUsage, removed [][]byte) error {
-	if d.WitnessDigest == latest.WitnessDigest && len(removed) == 0 {
-		return nil
-	}
+func (d verifiedDay) updateWithdrawals(ctx context.Context, tx pgx.Tx, q usage.Query, removed [][]byte) error {
 	if len(removed) > 0 {
 		if _, err := tx.Exec(ctx, `INSERT INTO openshell_test.usage_withdrawals(tenant,builder,day_ms,fingerprint)
- SELECT $1,$2,$3,unnest($4::bytea[]) ON CONFLICT DO NOTHING`, latest.TenantID, latest.BuilderID, latest.FromMS, removed); err != nil {
+ SELECT $1,$2,$3,unnest($4::bytea[]) ON CONFLICT DO NOTHING`, q.TenantID, q.BuilderID, q.FromMS, removed); err != nil {
 			return err
 		}
 		// A correction outside the monitored window can invalidate its
 		// supporting evidence. Keep the last-run receipt visibly stale.
-		if _, err := tx.Exec(ctx, `UPDATE openshell_test.usage_runs SET invalidated=true WHERE tenant=$1 AND builder=$2`, latest.TenantID, latest.BuilderID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE openshell_test.usage_runs SET invalidated=true WHERE tenant=$1 AND builder=$2`, q.TenantID, q.BuilderID); err != nil {
 			return err
 		}
 	}
 	if len(d.witnesses) > 0 {
 		_, err := tx.Exec(ctx, `DELETE FROM openshell_test.usage_withdrawals
- WHERE tenant=$1 AND builder=$2 AND day_ms=$3 AND fingerprint=ANY($4::bytea[])`, latest.TenantID, latest.BuilderID, latest.FromMS, slices.Collect(slices.Chunk(d.witnesses, sha256.Size)))
+ WHERE tenant=$1 AND builder=$2 AND day_ms=$3 AND fingerprint=ANY($4::bytea[])`, q.TenantID, q.BuilderID, q.FromMS, slices.Collect(slices.Chunk(d.witnesses, sha256.Size)))
 		return err
 	}
 	return nil
@@ -418,21 +415,18 @@ func (a UsageArchive) Reindex(ctx context.Context, q usage.Query, revision int, 
 	defer cancel()
 	return a.maintain(ctx, func(tx pgx.Tx, now time.Time) error {
 		var digest string
-		var current, previous []byte
-		err := tx.QueryRow(ctx, `SELECT d.summary->>'witnessDigest',d.witness_index,p.witness_index
+		var current, previous, masked []byte
+		err := tx.QueryRow(ctx, `SELECT d.summary->>'witnessDigest',d.witness_index,p.witness_index,p.masked_index
  FROM openshell_test.usage_days d LEFT JOIN openshell_test.usage_days p
  ON (p.tenant,p.builder,p.day_ms,p.revision)=(d.tenant,d.builder,d.day_ms,d.revision-1)
  WHERE d.tenant=$1 AND d.builder=$2 AND d.day_ms=$3 AND d.revision=$4
  AND NOT EXISTS (SELECT FROM openshell_test.usage_retention WHERE tenant=$1 AND builder=$2 AND floor_ms>$3)`,
-			q.TenantID, q.BuilderID, q.FromMS, revision).Scan(&digest, &current, &previous)
+			q.TenantID, q.BuilderID, q.FromMS, revision).Scan(&digest, &current, &previous, &masked)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return pool.ErrStale
 		}
 		if err != nil {
 			return err
-		}
-		if revision > 1 && previous == nil {
-			return pool.ErrConflict
 		}
 		v, err := a.verifyClocks(ctx, proofs, now)
 		if err != nil {
@@ -456,12 +450,31 @@ func (a UsageArchive) Reindex(ctx context.Context, q usage.Query, revision int, 
 			}
 			return nil // A retry must never undo a later withdrawal.
 		}
-		_, removed, err := day.maskedWitnesses(previous, nil, true)
-		if err != nil {
-			return err
-		}
-		if err := day.updateWithdrawals(ctx, tx, DailyUsage{Query: q}, removed); err != nil {
-			return err
+		// A first receipt can never approve or withdraw evidence, including
+		// when a prior version left an indexed correction after it.
+		if revision > 1 {
+			// Replay changes only at the end of an uninterrupted indexed
+			// prefix. At most 64 receipts share the owner and day.
+			var next bool
+			err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE revision<$4)=$4::int-1
+ AND count(*) FILTER (WHERE revision>$4)=0 FROM openshell_test.usage_days
+ WHERE tenant=$1 AND builder=$2 AND day_ms=$3 AND witness_index IS NOT NULL`,
+				q.TenantID, q.BuilderID, q.FromMS, revision).Scan(&next)
+			if err != nil {
+				return err
+			}
+			if !next {
+				return pool.ErrConflict
+			}
+			// A digest-only writer could not preserve masked associations.
+			// Treat every missing observation as withdrawn.
+			_, removed, err := day.maskedWitnesses(previous, masked, true)
+			if err != nil {
+				return err
+			}
+			if err := day.updateWithdrawals(ctx, tx, q, removed); err != nil {
+				return err
+			}
 		}
 		_, err = tx.Exec(ctx, `UPDATE openshell_test.usage_days SET witness_index=$5
  WHERE tenant=$1 AND builder=$2 AND day_ms=$3 AND revision=$4`, q.TenantID, q.BuilderID, q.FromMS, revision, day.witnesses)
@@ -499,12 +512,18 @@ func (a UsageArchive) refreshDay(ctx context.Context, tx pgx.Tx, q usage.Query, 
 	if q.ToMS > cutoff.UnixMilli() {
 		return pool.ErrInvalid
 	}
-	var expired bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM openshell_test.usage_retention WHERE tenant=$1 AND builder=$2 AND floor_ms>$3)`, q.TenantID, q.BuilderID, q.FromMS).Scan(&expired); err != nil {
+	var expired, unresolved bool
+	if err := tx.QueryRow(ctx, `SELECT
+ EXISTS(SELECT FROM openshell_test.usage_retention WHERE tenant=$1 AND builder=$2 AND floor_ms>$3),
+ EXISTS(SELECT FROM openshell_test.usage_days WHERE tenant=$1 AND builder=$2 AND day_ms=$3
+ AND revision>1 AND witness_index IS NULL)`, q.TenantID, q.BuilderID, q.FromMS).Scan(&expired, &unresolved); err != nil {
 		return err
 	}
 	if expired {
 		return pool.ErrStale
+	}
+	if unresolved {
+		return pool.ErrConflict
 	}
 	out.Query = q
 	var previous, masked []byte
@@ -523,12 +542,7 @@ func (a UsageArchive) refreshDay(ctx context.Context, tx pgx.Tx, q usage.Query, 
 		return err
 	}
 	totals := day.DailyTotals
-	if expected != nil && out.Revision > 0 && previous == nil {
-		// A single receipt has no prior evidence to withdraw. Never skip
-		// a legacy correction chain by indexing only its latest digest.
-		if out.Revision > 1 {
-			return pool.ErrConflict
-		}
+	if expected != nil && out.Revision == 1 && previous == nil {
 		previous, err = day.hydrateIndex(ctx, tx, *out)
 		if err != nil {
 			return err
@@ -548,13 +562,18 @@ func (a UsageArchive) refreshDay(ctx context.Context, tx pgx.Tx, q usage.Query, 
 		if err := day.checkWithdrawals(ctx, tx, q); err != nil {
 			return err
 		}
-	} else if out.Revision > 0 {
-		if err := day.updateWithdrawals(ctx, tx, *out, removed); err != nil {
+	} else if out.Revision > 0 && (day.WitnessDigest != out.WitnessDigest || len(removed) != 0) {
+		if err := day.updateWithdrawals(ctx, tx, q, removed); err != nil {
 			return err
 		}
 	}
 	if out.Revision > 0 && totals == out.DailyTotals && bytes.Equal(keep, masked) {
 		return nil
+	}
+	if out.Revision > 0 && previous == nil {
+		// An unchanged legacy receipt may be reported. Never create an
+		// indexed successor while its predecessor still needs review.
+		return pool.ErrConflict
 	}
 	if out.Revision == 64 {
 		return ErrReportLimit

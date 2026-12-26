@@ -77,7 +77,14 @@ func TestOrderedWorkerCorrection(t *testing.T) {
 		if worker == "c" {
 			rows = pair(1, 4, 12, "logical")
 		}
-		rows = append(rows, pair(3, 12, 16, "")...)
+		running := pair(3, 12, 16, "")
+		if worker == "b" {
+			// Neither interval overlaps another worker. A leaked session
+			// or workload must change totals after the late dispute.
+			rows = pair(1, 20, 27, "disputed")
+			running = pair(3, 30, 39, "")
+		}
+		rows = append(rows, running...)
 		rows = append(rows, pair(5, 61000, 64000, "outside")...)
 		for i, e := range rows {
 			e.WorkerID = worker
@@ -93,8 +100,12 @@ func TestOrderedWorkerCorrection(t *testing.T) {
 			}
 		})
 	}
+	onlyHealthyWorkers := func(r usage.Report) bool {
+		return r.SessionMS == 12 && r.BuilderMS == 12 && r.RunningMS == 4 && len(r.Sessions) == 1 &&
+			r.Sessions[0] == (usage.Session{SessionID: "logical", ActiveMS: 12})
+	}
 	r, err := replay()
-	if err != nil || r.SessionMS != 12 || r.BuilderMS != 12 || r.RunningMS != 4 || r.Pending != 4 || len(r.Sessions) != 1 {
+	if err != nil || !onlyHealthyWorkers(r) || r.Pending != 4 {
 		t.Fatal("overlap, late stop or boot rollback", r, err)
 	}
 	// A gap leaves bounded off-window attempts irrelevant, unlike a
@@ -106,7 +117,7 @@ func TestOrderedWorkerCorrection(t *testing.T) {
 		}
 	}
 	r, err = replay()
-	if err != nil || r.BuilderMS != 12 || r.RunningMS != 4 || r.Pending != 3 {
+	if err != nil || !onlyHealthyWorkers(r) || r.Pending != 3 {
 		t.Fatal("lost gap across compacted pairs", r, err)
 	}
 	// Exact boot chronology is stricter than independent UTC tolerance.
@@ -115,8 +126,13 @@ func TestOrderedWorkerCorrection(t *testing.T) {
 	}
 	events[11].Event.UnixMS++
 	r, err = replay()
-	if err != nil || r.Pending != 4 || r.BuilderMS != 12 || r.RunningMS != 4 {
+	if err != nil || r.Pending != 4 || !onlyHealthyWorkers(r) {
 		t.Fatal("inconsistent monotonic anchor", r, err)
+	}
+	events[11].Event.UnixMS--
+	r, err = replay()
+	if err != nil || r.SessionMS != 19 || r.BuilderMS != 19 || r.RunningMS != 13 || r.Pending != 1 || len(r.Sessions) != 2 {
+		t.Fatal("valid worker did not restore its distinct intervals", r, err)
 	}
 	events = append(events, events[0])
 	if _, err := replay(); err == nil {

@@ -263,6 +263,53 @@ func TestScheduledLegacyWithdrawal(t *testing.T) {
 	}
 }
 
+func TestScheduledReindexFirstReceipt(t *testing.T) {
+	ctx := t.Context()
+	a, q, samples := withdrawalFixture(t)
+	// Recreate the mixed-version state left by an earlier scheduler:
+	// a digest-only capture, followed by indexed totals with the same
+	// signed observations after a pending attempt was resolved.
+	_, err := a.Refresh(ctx, q, 0, samples)
+	requireOK(t, err)
+	_, err = a.DB.Exec(ctx, `INSERT INTO openshell_test.usage_days(tenant,builder,day_ms,revision,summary,witness_index)
+ SELECT tenant,builder,day_ms,2,summary,witness_index FROM openshell_test.usage_days;
+ UPDATE openshell_test.usage_days SET witness_index=NULL,summary=jsonb_set(summary,'{pending}','1') WHERE revision=1`)
+	requireOK(t, err)
+	approved, err := a.Refresh(ctx, q, 2, samples[:1])
+	if err != nil || approved.Revision != 3 {
+		t.Fatal("missing manual withdrawal", approved, err)
+	}
+	replay := func() error {
+		_, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, samples)
+		return err
+	}
+	if err := replay(); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("withdrawal missing before reindex", err)
+	}
+	requireOK(t, a.Reindex(ctx, q, 1, samples))
+	if err := replay(); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("first revision reapproved a later withdrawal", err)
+	}
+}
+
+func TestScheduledLegacyReceiptCannotSkipIndex(t *testing.T) {
+	ctx := t.Context()
+	a, q, samples := withdrawalFixture(t)
+	_, err := a.Refresh(ctx, q, 0, samples)
+	requireOK(t, err)
+	_, err = a.DB.Exec(ctx, `UPDATE openshell_test.usage_days
+ SET witness_index=NULL,summary=jsonb_set(summary,'{pending}','1')`)
+	requireOK(t, err)
+	if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 2, samples); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("scheduled change skipped original receipt", err)
+	}
+	requireOK(t, a.Reindex(ctx, q, 1, samples))
+	h, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 2, samples)
+	if err != nil || h.MaxRevision != 2 || h.PendingDays != 0 {
+		t.Fatal("indexed correction blocked", h, err)
+	}
+}
+
 func TestScheduledWithdrawalAcrossDays(t *testing.T) {
 	ctx := t.Context()
 	a, q, samples := withdrawalFixture(t)
@@ -380,7 +427,7 @@ func TestScheduledMidnightCommit(t *testing.T) {
 }
 
 func TestScheduledMaskedClockEvidence(t *testing.T) {
-	for _, mode := range []string{"supplied", "withdrawn", "legacy", "replacement"} {
+	for _, mode := range []string{"supplied", "withdrawn", "legacy", "replacement", "old-writer"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			s, q, session := journal(t)
@@ -430,6 +477,13 @@ func TestScheduledMaskedClockEvidence(t *testing.T) {
 					t.Fatal("stale writer restored suppressed sample", err)
 				}
 			}
+			if mode == "old-writer" {
+				// An older binary appends only a digest after the indexed
+				// controller takeover. Its receipt cannot attest to hidden proofs.
+				s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_days(tenant,builder,day_ms,revision,summary)
+ SELECT tenant,builder,day_ms,3,jsonb_set(summary,'{pending}','1') FROM openshell_test.usage_days WHERE revision=2`)
+				requireOK(t, a.Reindex(ctx, q, 3, nil))
+			}
 			requireOK(t, s.Collect(ctx, "node", session))
 			if mode == "replacement" {
 				c.MonotonicMS++
@@ -443,7 +497,7 @@ func TestScheduledMaskedClockEvidence(t *testing.T) {
 				proofs = append(proofs, replacement)
 			}
 			_, err = a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, proofs)
-			if mode == "withdrawn" {
+			if mode == "withdrawn" || mode == "old-writer" {
 				if !errors.Is(err, pool.ErrConflict) {
 					t.Fatal("suppressed withdrawal forgotten", err)
 				}
