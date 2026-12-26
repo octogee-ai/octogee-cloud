@@ -44,6 +44,54 @@ describe("the npm cache proxy", () => {
       .toThrow(`npmCacheProxy.image.${field} is required`);
   });
 
+  it("allows GKE Dataplane V2 Workload Identity egress to kube-system gke-metadata-server", () => {
+    const policy = findDoc(
+      chart.helmTemplate({ extraValues: ENABLED, sets: IMAGE }),
+      "NetworkPolicy",
+      "octogee-npm-cache-proxy-egress",
+    );
+    expect(policy, "the enabled proxy renders its egress NetworkPolicy").not.toBeNull();
+    const parsed = parse(policy!) as {
+      spec: {
+        egress: Array<{
+          to: Array<Record<string, unknown>>;
+          ports: Array<{ protocol: string; port: number }>;
+        }>;
+      };
+    };
+
+    expect(parsed.spec.egress).toEqual(
+      expect.arrayContaining([
+        {
+          to: [{ ipBlock: { cidr: "169.254.169.252/32" } }],
+          ports: [
+            { protocol: "TCP", port: 987 },
+            { protocol: "TCP", port: 988 },
+          ],
+        },
+        {
+          to: [{ ipBlock: { cidr: "169.254.169.254/32" } }],
+          ports: [
+            { protocol: "TCP", port: 80 },
+            { protocol: "TCP", port: 8080 },
+          ],
+        },
+        {
+          to: [
+            {
+              namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "kube-system" } },
+              podSelector: { matchLabels: { "k8s-app": "gke-metadata-server" } },
+            },
+          ],
+          ports: [
+            { protocol: "TCP", port: 987 },
+            { protocol: "TCP", port: 988 },
+          ],
+        },
+      ]),
+    );
+  });
+
   it("renders nothing for the proxy when it is disabled", () => {
     expect(findDoc(chart.helmTemplate(), "Deployment", "octogee-npm-cache-proxy")).toBeNull();
   });
