@@ -1582,3 +1582,67 @@ func TestNewServerSleepWakeDisabledWhenEnvUnset(t *testing.T) {
 		t.Fatal("expected sleepWake to be nil when SLEEP_WAKE_CONTROLLER_URL is unset")
 	}
 }
+
+type testSleepRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f testSleepRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSleepWakeHardeningSecretsCacheActivityAndOriginZone(t *testing.T) {
+	// 1. Malformed base64:/hex: prefixed secrets must be skipped (never treated as literal keys).
+	if got := parseHMACSecrets("base64:!!!bad!!!,hex:nothex"); len(got) != 0 {
+		t.Fatalf("expected 0 secrets for malformed prefixed entries, got %d", len(got))
+	}
+	if got := parseHMACSecrets("base64:!!!bad!!!,valid-raw"); len(got) != 1 || string(got[0]) != "valid-raw" {
+		t.Fatalf("unexpected parsed secrets: %q", got)
+	}
+
+	// 2. ticketCacheOrder must compact expired entries rather than growing unboundedly.
+	curTime := time.Unix(1_798_220_000, 0)
+	cidrs, _ := ParseAllowedCIDRs("10.4.0.0/16,fe80::/10")
+	coord := NewSleepWakeCoordinator(SleepWakeOptions{
+		ControllerURL:         "http://127.0.0.1:1",
+		AllowedOriginCIDRs:    cidrs,
+		TicketCacheTTL:        time.Second,
+		TicketCacheMaxEntries: 4,
+		Now:                   func() time.Time { return curTime },
+		HTTPClient: &http.Client{
+			Transport: testSleepRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"accepted":1}`)),
+				}, nil
+			}),
+		},
+	})
+	defer coord.Close()
+
+	for i := 0; i < 40; i++ {
+		curTime = curTime.Add(2 * time.Second)
+		key := sha256.Sum256([]byte(fmt.Sprintf("gw-1\x00ticket-%d", i)))
+		coord.cacheVerifiedTicket(key, curTime)
+	}
+	coord.ticketCacheMu.Lock()
+	orderLen := len(coord.ticketCacheOrder)
+	coord.ticketCacheMu.Unlock()
+	if orderLen > 8 {
+		t.Fatalf("ticketCacheOrder leaked: len=%d, want <= 8", orderLen)
+	}
+
+	// 3. Activity map entries are evicted on FlushActivity once idle & flushed.
+	coord.RecordActivity("gw-ephemeral-1")
+	if err := coord.FlushActivity(context.Background()); err != nil {
+		t.Fatalf("FlushActivity err = %v", err)
+	}
+	coord.activityMu.RLock()
+	actLen := len(coord.activity)
+	coord.activityMu.RUnlock()
+	if actLen != 0 {
+		t.Fatalf("expected flushed idle activity entry evicted, got %d entries", actLen)
+	}
+
+	// 4. ValidateOrigin rejects IPv6 zone identifiers.
+	if err := coord.ValidateOrigin("http://[fe80::1%25eth0]:3001"); err == nil {
+		t.Fatal("expected ValidateOrigin to reject IPv6 zone identifier")
+	}
+}

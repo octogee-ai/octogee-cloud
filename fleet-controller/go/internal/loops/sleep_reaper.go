@@ -368,6 +368,7 @@ func (r *SleepReaper) RunIdleSleepTick(ctx context.Context) (IdleSleepResult, er
 	if err != nil {
 		return IdleSleepResult{}, err
 	}
+	r.pruneBusyDeferrals(candidates)
 
 	res := IdleSleepResult{Evaluated: len(candidates)}
 	for _, cand := range candidates {
@@ -513,6 +514,10 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 			_ = r.driver.DeleteSnapshot(delCtx, target, snapRef)
 			cancel()
 		}
+		var fence *platformstate.FenceMismatchError
+		if !errors.As(err, &fence) {
+			abortPrep(fmt.Sprintf("commit sleeping failed: %s", err.Error()))
+		}
 		return "failed"
 	}
 	r.clearBusyDeferral(gwID)
@@ -548,6 +553,24 @@ func (r *SleepReaper) clearBusyDeferral(gatewayID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.deferrals, gatewayID)
+}
+
+func (r *SleepReaper) pruneBusyDeferrals(candidates []SleepCandidate) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.deferrals) == 0 {
+		return
+	}
+	active := make(map[string]int64, len(candidates))
+	for _, c := range candidates {
+		active[c.Root.GatewayID] = c.SleepState.LastActivityAt
+	}
+	for gwID, st := range r.deferrals {
+		lastAct, ok := active[gwID]
+		if !ok || lastAct != st.lastActivityAt {
+			delete(r.deferrals, gwID)
+		}
+	}
 }
 
 type ExpiredTransitionResult struct {

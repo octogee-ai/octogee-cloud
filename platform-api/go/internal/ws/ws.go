@@ -30,9 +30,11 @@ const (
 	OpPing         byte = 0x9
 	OpPong         byte = 0xA
 
-	wsAcceptGUID      = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	DefaultMaxPayload = int64(1024 * 1024)
-	maxControlPayload = 125
+	wsAcceptGUID        = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	DefaultMaxPayload   = int64(1024 * 1024)
+	maxControlPayload   = 125
+	defaultWriteTimeout = 15 * time.Second
+	closeWriteTimeout   = 2 * time.Second
 )
 
 type CloseError struct {
@@ -77,6 +79,10 @@ func (c *Conn) SetOnPong(fn func()) {
 
 func (c *Conn) SetReadDeadline(t time.Time) error {
 	return c.raw.SetReadDeadline(t)
+}
+
+func (c *Conn) SetWriteDeadline(t time.Time) error {
+	return c.raw.SetWriteDeadline(t)
 }
 
 func (c *Conn) IsClosed() bool {
@@ -237,11 +243,19 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
 	fmt.Fprintf(&reqBuf, "Sec-WebSocket-Key: %s\r\n", key)
 	reqBuf.WriteString("Sec-WebSocket-Version: 13\r\n")
 	for k, vals := range opts.Headers {
+		if strings.ContainsAny(k, "\r\n") {
+			_ = nc.Close()
+			return nil, errors.New("websocket handshake invalid header name")
+		}
 		lower := strings.ToLower(k)
 		if lower == "host" || lower == "upgrade" || lower == "connection" || lower == "sec-websocket-key" || lower == "sec-websocket-version" {
 			continue
 		}
 		for _, v := range vals {
+			if strings.ContainsAny(v, "\r\n") {
+				_ = nc.Close()
+				return nil, errors.New("websocket handshake invalid header value")
+			}
 			fmt.Fprintf(&reqBuf, "%s: %s\r\n", k, v)
 		}
 	}
@@ -264,6 +278,7 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
 		return nil, fmt.Errorf("websocket handshake failed: HTTP %d", resp.StatusCode)
 	}
 	if resp.Header.Get("Sec-WebSocket-Accept") != AcceptKey(key) {
+		_ = resp.Body.Close()
 		_ = nc.Close()
 		return nil, errors.New("websocket handshake invalid Sec-WebSocket-Accept")
 	}
@@ -421,7 +436,10 @@ func (c *Conn) writeFrame(opcode byte, payload []byte) error {
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
-	return c.writeFrameLocked(opcode, payload)
+	_ = c.raw.SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
+	err := c.writeFrameLocked(opcode, payload)
+	_ = c.raw.SetWriteDeadline(time.Time{})
+	return err
 }
 
 func (c *Conn) writeFrameLocked(opcode byte, payload []byte) error {
@@ -492,6 +510,9 @@ func (c *Conn) WritePing(payload []byte) error {
 }
 
 func (c *Conn) writeCloseFrame(code int, reason string) error {
+	// Set a short deadline before acquiring writeMu so a stalled in-flight writer
+	// cannot deadlock close/shutdown indefinitely.
+	_ = c.raw.SetWriteDeadline(time.Now().Add(closeWriteTimeout))
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if len(reason) > 123 {

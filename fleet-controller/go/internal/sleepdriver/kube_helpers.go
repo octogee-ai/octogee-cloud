@@ -159,18 +159,26 @@ func isPodRunningOrPending(obj kube.K8sObject) bool {
 	}
 }
 
-func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespace, gatewayID, preferredPodName string) (gatewayPodInfo, error) {
+func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespace, gatewayID, preferredPodName, expectedPodUID string) (gatewayPodInfo, error) {
 	ns := defaultNamespace(namespace)
+	expectedPodUID = strings.TrimSpace(expectedPodUID)
 	if preferredPodName != "" {
 		var pod kube.K8sObject
 		found, err := client.Get(ctx, podResourcePath(ns, preferredPodName), &pod)
 		if err != nil {
 			return gatewayPodInfo{}, fmt.Errorf("get target pod %s/%s: %w", ns, preferredPodName, err)
 		}
-		if found {
-			return extractPodInfo(pod), nil
+		if !found {
+			return gatewayPodInfo{}, fmt.Errorf("target pod %s/%s not found", ns, preferredPodName)
 		}
-		return gatewayPodInfo{}, fmt.Errorf("target pod %s/%s not found", ns, preferredPodName)
+		if pod.Metadata.DeletionTimestamp != "" {
+			return gatewayPodInfo{}, fmt.Errorf("target pod %s/%s is terminating", ns, preferredPodName)
+		}
+		info := extractPodInfo(pod)
+		if expectedPodUID != "" && info.UID != expectedPodUID {
+			return gatewayPodInfo{}, fmt.Errorf("target pod %s/%s UID mismatch: got %q, expected %q", ns, preferredPodName, info.UID, expectedPodUID)
+		}
+		return info, nil
 	}
 	var list kube.K8sList[kube.K8sObject]
 	if err := client.List(ctx, podsCollectionPath(ns), map[string]string{
@@ -181,15 +189,23 @@ func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespa
 	var fallback *gatewayPodInfo
 	for _, item := range list.Items {
 		if info, ready := isPodReady(item); ready {
-			return info, nil
+			if expectedPodUID == "" || info.UID == expectedPodUID {
+				return info, nil
+			}
+			continue
 		}
 		if item.Metadata.DeletionTimestamp == "" && isPodRunningOrPending(item) && fallback == nil {
 			info := extractPodInfo(item)
-			fallback = &info
+			if expectedPodUID == "" || info.UID == expectedPodUID {
+				fallback = &info
+			}
 		}
 	}
 	if fallback != nil {
 		return *fallback, nil
+	}
+	if expectedPodUID != "" {
+		return gatewayPodInfo{}, fmt.Errorf("no active pod with UID %q found for gateway %s in namespace %s", expectedPodUID, gatewayID, ns)
 	}
 	return gatewayPodInfo{}, fmt.Errorf("no active pod found for gateway %s in namespace %s", gatewayID, ns)
 }

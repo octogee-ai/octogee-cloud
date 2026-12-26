@@ -308,6 +308,8 @@ spec:
               app: octogee-gateway
       ports:
         - protocol: TCP
+          port: 3001
+        - protocol: TCP
           port: 3003
     {{- if $computer.enabled }}
     - to:

@@ -104,9 +104,10 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 	ns := defaultNamespace(target.Namespace)
 
 	podName := strings.TrimSpace(target.PodName)
+	podUID := strings.TrimSpace(target.PodUID)
 	nodeHint := ""
-	if podName == "" {
-		pod, err := resolveActiveGatewayPod(ctx, d.client, ns, target.GatewayID, "")
+	if podName == "" || podUID != "" {
+		pod, err := resolveActiveGatewayPod(ctx, d.client, ns, target.GatewayID, podName, podUID)
 		if err != nil {
 			return SnapshotRef{}, err
 		}
@@ -149,14 +150,7 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 		nodeHint = snapNode
 	}
 
-	if err := scaleGatewayDeployment(ctx, d.client, ns, target.GatewayID, 0, nil); err != nil {
-		return SnapshotRef{}, fmt.Errorf("scale deployment %s/%s to 0: %w", ns, gatewayDeploymentName(target.GatewayID), err)
-	}
-	if err := waitForZeroRunningPods(ctx, d.client, ns, target.GatewayID, d.pollInterval); err != nil {
-		return SnapshotRef{}, err
-	}
-
-	return SnapshotRef{
+	ref := SnapshotRef{
 		Driver:      GKEPodSnapshotDriverName,
 		ID:          snapName,
 		PayloadHash: target.PayloadHash,
@@ -164,7 +158,24 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 		NodeHint:    nodeHint,
 		CreatedAt:   d.now().UnixMilli(),
 		SizeBytes:   sizeBytes,
-	}, nil
+	}
+
+	cleanupOrphan := func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = d.DeleteSnapshot(cleanCtx, target, ref)
+	}
+
+	if err := scaleGatewayDeployment(ctx, d.client, ns, target.GatewayID, 0, nil); err != nil {
+		cleanupOrphan()
+		return SnapshotRef{}, fmt.Errorf("scale deployment %s/%s to 0: %w", ns, gatewayDeploymentName(target.GatewayID), err)
+	}
+	if err := waitForZeroRunningPods(ctx, d.client, ns, target.GatewayID, d.pollInterval); err != nil {
+		cleanupOrphan()
+		return SnapshotRef{}, err
+	}
+
+	return ref, nil
 }
 
 func (d *GKEPodSnapshotDriver) waitForPodSnapshotReady(ctx context.Context, namespace, gatewayID, podName, triggerName string) (string, string, int64, error) {

@@ -49,6 +49,7 @@ const (
 	DefaultTicketCacheMaxEntries    = 1024
 	maxOpaqueTicketLength           = 512
 	maxOpaqueTicketsPerRequest      = 4
+	maxSSEEventBytes                = 16 * 1024 * 1024
 
 	DefaultEdgeSessionCookieName     = "octogee_gw_session"
 	DefaultOpenClawSessionCookieName = "__Secure-octogee-openclaw"
@@ -333,14 +334,14 @@ func parseHMACSecrets(raw string) [][]byte {
 		if b64, ok := strings.CutPrefix(s, "base64:"); ok {
 			if dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64)); err == nil && len(dec) > 0 {
 				out = append(out, dec)
-				continue
 			}
+			continue
 		}
 		if hx, ok := strings.CutPrefix(s, "hex:"); ok {
 			if dec, err := hex.DecodeString(strings.TrimSpace(hx)); err == nil && len(dec) > 0 {
 				out = append(out, dec)
-				continue
 			}
+			continue
 		}
 		out = append(out, []byte(s))
 	}
@@ -892,10 +893,20 @@ func NewSleepWakeCoordinator(opts SleepWakeOptions) *SleepWakeCoordinator {
 			IdleConnTimeout:     60 * time.Second,
 		}
 		if httpClient == nil {
-			httpClient = &http.Client{Transport: ownTransport}
+			httpClient = &http.Client{
+				Transport: ownTransport,
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
 		}
 		if sseHTTPClient == nil {
-			sseHTTPClient = &http.Client{Transport: ownTransport}
+			sseHTTPClient = &http.Client{
+				Transport: ownTransport,
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
 		}
 	}
 
@@ -1046,12 +1057,19 @@ func (c *SleepWakeCoordinator) cacheVerifiedTicket(key [sha256.Size]byte, now ti
 	c.ticketCacheMu.Lock()
 	defer c.ticketCacheMu.Unlock()
 	if _, exists := c.ticketCache[key]; !exists {
-		if len(c.ticketCache) >= c.ticketCacheMaxEntries {
+		if len(c.ticketCache) >= c.ticketCacheMaxEntries || len(c.ticketCacheOrder) >= c.ticketCacheMaxEntries*2 {
 			for k, exp := range c.ticketCache {
 				if !exp.After(now) {
 					delete(c.ticketCache, k)
 				}
 			}
+			compacted := c.ticketCacheOrder[:0]
+			for _, k := range c.ticketCacheOrder {
+				if _, stillPresent := c.ticketCache[k]; stillPresent {
+					compacted = append(compacted, k)
+				}
+			}
+			c.ticketCacheOrder = compacted
 			for len(c.ticketCache) >= c.ticketCacheMaxEntries && len(c.ticketCacheOrder) > 0 {
 				oldest := c.ticketCacheOrder[0]
 				c.ticketCacheOrder = c.ticketCacheOrder[1:]
@@ -1153,7 +1171,7 @@ func (c *SleepWakeCoordinator) ValidateOrigin(rawOrigin string) error {
 		}
 	}
 	addr, err := netip.ParseAddr(u.Hostname())
-	if err != nil {
+	if err != nil || addr.Zone() != "" {
 		return ErrOriginNotAllowed
 	}
 	addr = addr.Unmap()
@@ -1217,6 +1235,12 @@ func (c *SleepWakeCoordinator) removeState(gatewayID string) {
 	delete(next, gatewayID)
 	c.states.Store(&next)
 	c.stateWriteMu.Unlock()
+
+	c.activityMu.Lock()
+	if entry := c.activity[gatewayID]; entry != nil && entry.activeConnections.Load() <= 0 && !entry.dirty.Load() {
+		delete(c.activity, gatewayID)
+	}
+	c.activityMu.Unlock()
 }
 
 func (c *SleepWakeCoordinator) applyAuthHeader(req *http.Request) error {
@@ -1323,18 +1347,21 @@ func (c *SleepWakeCoordinator) consumeSSEStream(lastEventID string) (receivedEve
 		return false, nextEventID, ra, fmt.Errorf("unexpected SSE HTTP status %d", resp.StatusCode)
 	}
 
-	reader := bufio.NewReaderSize(resp.Body, 64*1024)
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), maxSSEEventBytes)
 	var (
 		eventType string
 		eventID   string
 		hasID     bool
 		dataLines []string
+		dataBytes int
 	)
 
 	dispatch := func() {
 		if eventType == "" && len(dataLines) == 0 {
 			eventID = ""
 			hasID = false
+			dataBytes = 0
 			return
 		}
 		data := strings.Join(dataLines, "\n")
@@ -1389,44 +1416,46 @@ func (c *SleepWakeCoordinator) consumeSSEStream(lastEventID string) (receivedEve
 		eventID = ""
 		hasID = false
 		dataLines = dataLines[:0]
+		dataBytes = 0
 	}
 
-	for {
-		line, readErr := reader.ReadString('\n')
-		if len(line) > 0 {
-			line = strings.TrimRight(line, "\r\n")
-			if line == "" {
-				dispatch()
-			} else if strings.HasPrefix(line, ":") {
-				// SSE comment / keepalive (: keepalive)
-			} else {
-				field, val, hasColon := strings.Cut(line, ":")
-				if hasColon && strings.HasPrefix(val, " ") {
-					val = val[1:]
-				}
-				switch field {
-				case "event":
-					eventType = val
-				case "data":
-					dataLines = append(dataLines, val)
-				case "id":
-					if !strings.ContainsRune(val, '\x00') {
-						eventID = val
-						hasID = true
-					}
-				}
-			}
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			dispatch()
+			continue
 		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				if eventType != "" || len(dataLines) > 0 {
-					dispatch()
-				}
-				return receivedEvent, nextEventID, 0, io.EOF
+		if strings.HasPrefix(line, ":") {
+			// SSE comment / keepalive (: keepalive)
+			continue
+		}
+		field, val, hasColon := strings.Cut(line, ":")
+		if hasColon && strings.HasPrefix(val, " ") {
+			val = val[1:]
+		}
+		switch field {
+		case "event":
+			eventType = val
+		case "data":
+			dataBytes += len(val) + 1
+			if dataBytes > maxSSEEventBytes {
+				return receivedEvent, nextEventID, 0, errors.New("SSE event payload exceeded maximum size")
 			}
-			return receivedEvent, nextEventID, 0, readErr
+			dataLines = append(dataLines, val)
+		case "id":
+			if !strings.ContainsRune(val, '\x00') {
+				eventID = val
+				hasID = true
+			}
 		}
 	}
+	if scanErr := scanner.Err(); scanErr != nil {
+		return receivedEvent, nextEventID, 0, scanErr
+	}
+	if eventType != "" || len(dataLines) > 0 {
+		dispatch()
+	}
+	return receivedEvent, nextEventID, 0, io.EOF
 }
 
 // --- Single-Flight Hold-and-Wake & Bounded Concurrency ---
@@ -1817,6 +1846,7 @@ func (c *SleepWakeCoordinator) FlushActivity(ctx context.Context) error {
 	}
 
 	var firstErr error
+	flushed := make([]pendingEntry, 0, len(pending))
 	for start := 0; start < len(pending); start += c.maxActivityBatchSize {
 		end := start + c.maxActivityBatchSize
 		if end > len(pending) {
@@ -1837,7 +1867,19 @@ func (c *SleepWakeCoordinator) FlushActivity(ctx context.Context) error {
 			if firstErr == nil {
 				firstErr = err
 			}
+		} else {
+			flushed = append(flushed, chunk...)
 		}
+	}
+	if len(flushed) > 0 {
+		c.activityMu.Lock()
+		for _, item := range flushed {
+			cur := c.activity[item.gatewayID]
+			if cur == item.entry && cur.activeConnections.Load() <= 0 && !cur.dirty.Load() {
+				delete(c.activity, item.gatewayID)
+			}
+		}
+		c.activityMu.Unlock()
 	}
 	return firstErr
 }

@@ -21,6 +21,7 @@ type fakeReaperStore struct {
 	listCandidatesCalls    int
 	beginPrepCalls         int
 	commitSleepingCalls    int
+	commitSleepingErr      error
 	lastCommitNextWake     *int64
 	lastCommitSnapRef      string
 	lastCommitPosts        map[string]string
@@ -61,7 +62,7 @@ func (s *fakeReaperStore) CommitSleeping(_ context.Context, _ string, _ int64, s
 	s.lastCommitSnapRef = snapRef
 	s.lastCommitNextWake = nextWakeAt
 	s.lastCommitPosts = lastSeenPosts
-	return nil
+	return s.commitSleepingErr
 }
 
 func (s *fakeReaperStore) AbortSleepPrep(_ context.Context, gatewayID string, _, _ int64, _ string) error {
@@ -365,5 +366,64 @@ func TestDueScheduledWakesBoundedConcurrencyAndJitter(t *testing.T) {
 	}
 	if jitterCalls.Load() != 8 {
 		t.Fatalf("jitter calls = %d, want 8", jitterCalls.Load())
+	}
+}
+
+func TestSleepReaperPrunesStaleDeferralsAndAbortsPrepOnCommitFailure(t *testing.T) {
+	nowMs := int64(1_798_220_000_000)
+	cand := makeIdleCandidate("gw-leak-1", "u1", nowMs-20*60_000)
+	store := &fakeReaperStore{candidates: []SleepCandidate{cand}}
+	drv := &mockDriver{name: "gke-pod-snapshot"}
+	sup := &mockSupervisor{
+		prepareFn: func(_ sleepdriver.PrepareSleepRequest) (sleepdriver.PrepareSleepResponse, error) {
+			return sleepdriver.PrepareSleepResponse{}, &sleepdriver.PrepareSleepBusyError{Reason: "busy", Active: []string{"edge_ws"}}
+		},
+	}
+
+	reaper := NewSleepReaper(SleepReaperDeps{
+		Store:      store,
+		Driver:     drv,
+		Supervisor: sup,
+		Now:        func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	// 1. Busy deferral records an entry for gw-leak-1.
+	res, err := reaper.RunIdleSleepTick(context.Background())
+	if err != nil || res.Deferred != 1 {
+		t.Fatalf("deferred tick = (%+v, %v), want Deferred=1", res, err)
+	}
+	reaper.mu.Lock()
+	deferralCount := len(reaper.deferrals)
+	reaper.mu.Unlock()
+	if deferralCount != 1 {
+		t.Fatalf("deferrals len = %d, want 1", deferralCount)
+	}
+
+	// 2. When gw-leak-1 leaves idle candidates (active or retired), deferrals map is pruned.
+	store.candidates = nil
+	if _, err := reaper.RunIdleSleepTick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	reaper.mu.Lock()
+	deferralCount = len(reaper.deferrals)
+	reaper.mu.Unlock()
+	if deferralCount != 0 {
+		t.Fatalf("expected stale deferral pruned, got %d entries", deferralCount)
+	}
+
+	// 3. Non-fence CommitSleeping failure deletes orphan snapshot AND aborts sleep_prep.
+	store.candidates = []SleepCandidate{cand}
+	store.commitSleepingErr = errors.New("transient pg write error")
+	store.abortPrepCalls = 0
+	sup.prepareFn = nil
+	res, err = reaper.RunIdleSleepTick(context.Background())
+	if err != nil || res.Failed != 1 {
+		t.Fatalf("commit-fail tick = (%+v, %v), want Failed=1", res, err)
+	}
+	if drv.deleteCalls != 1 {
+		t.Fatalf("deleteCalls = %d, want 1 orphan snapshot delete", drv.deleteCalls)
+	}
+	if store.abortPrepCalls != 1 {
+		t.Fatalf("abortPrepCalls = %d, want 1 (must revert sleeping_prep on non-fence CommitSleeping error)", store.abortPrepCalls)
 	}
 }

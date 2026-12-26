@@ -556,12 +556,14 @@ func (c *sleepWakeClient) consumeSSEStream(lastEventID string) (bool, string, ti
 		eventID   string
 		hasID     bool
 		dataLines []string
+		dataBytes int
 		gotEvent  bool
 		curID     = lastEventID
 	)
 
 	dispatch := func() {
 		if len(dataLines) == 0 && eventType == "" {
+			dataBytes = 0
 			return
 		}
 		data := strings.Join(dataLines, "\n")
@@ -575,6 +577,7 @@ func (c *sleepWakeClient) consumeSSEStream(lastEventID string) (bool, string, ti
 		eventID = ""
 		hasID = false
 		dataLines = dataLines[:0]
+		dataBytes = 0
 	}
 
 	for scanner.Scan() {
@@ -594,6 +597,10 @@ func (c *sleepWakeClient) consumeSSEStream(lastEventID string) (bool, string, ti
 		case "event":
 			eventType = value
 		case "data":
+			dataBytes += len(value) + 1
+			if dataBytes > maxSSELineBytes {
+				return gotEvent, curID, 0, errors.New("SSE event payload exceeded maximum size")
+			}
 			dataLines = append(dataLines, value)
 		case "id":
 			if !strings.ContainsRune(value, '\x00') {

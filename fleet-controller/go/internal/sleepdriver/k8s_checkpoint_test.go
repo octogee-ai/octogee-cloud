@@ -256,3 +256,68 @@ func TestK8sCheckpointCustomEndpointAndIdempotentDelete(t *testing.T) {
 		t.Fatal("expected DeleteSnapshot to fail closed on HTTP 500")
 	}
 }
+
+func TestK8sCheckpointFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
+	var mu sync.Mutex
+	var deleteCalls int
+	podUID := "uid-actual"
+	scaleFail := false
+
+	k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/eks/pods/octogee-gateway-gw-1-p":
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"metadata": map[string]any{"name": "octogee-gateway-gw-1-p", "uid": podUID},
+				"spec":     map[string]any{"nodeName": "node-1"},
+				"status":   map[string]any{"phase": "Running"},
+			})
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/nodes/"):
+			writeJSONResp(w, http.StatusOK, map[string]any{"items": []string{"/ckpt/gw-1.tar"}})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/nodes/"):
+			deleteCalls++
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/eks/deployments/octogee-gateway-gw-1":
+			if scaleFail {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			writeJSONResp(w, http.StatusOK, map[string]any{})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	drv, err := NewK8sCheckpointDriver(K8sCheckpointConfig{
+		Client:       newFakeKubeClient(t, k8sHandler, "eks"),
+		PollInterval: 2 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. PodUID mismatch fails closed before checkpointing.
+	_, err = drv.Freeze(context.Background(), GatewaySleepTarget{
+		GatewayID: "gw-1", Namespace: "eks", PodName: "octogee-gateway-gw-1-p", PodUID: "uid-stale",
+	})
+	if err == nil || !strings.Contains(err.Error(), "UID mismatch") {
+		t.Fatalf("expected UID mismatch error, got %v", err)
+	}
+
+	// 2. Scale-to-zero failure cleans up newly created checkpoint artifact.
+	mu.Lock()
+	scaleFail = true
+	mu.Unlock()
+	_, err = drv.Freeze(context.Background(), GatewaySleepTarget{
+		GatewayID: "gw-1", Namespace: "eks", PodName: "octogee-gateway-gw-1-p", PodUID: "uid-actual",
+	})
+	if err == nil {
+		t.Fatal("expected Freeze to fail when deployment scale fails")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if deleteCalls != 1 {
+		t.Fatalf("deleteCalls = %d, want 1 orphan checkpoint cleanup", deleteCalls)
+	}
+}

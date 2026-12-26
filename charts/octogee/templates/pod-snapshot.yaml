@@ -3,11 +3,18 @@
 {{- $storageConfigName := required "gatewayFleet.podSnapshots.storageConfigName is required when gatewayFleet.podSnapshots.enabled is true" $ps.storageConfigName }}
 {{- $policyName := required "gatewayFleet.podSnapshots.policyName is required when gatewayFleet.podSnapshots.enabled is true" $ps.policyName }}
 {{- $bucket := required "gatewayFleet.podSnapshots.gcsBucket is required when gatewayFleet.podSnapshots.enabled is true" $ps.gcsBucket }}
+{{- $localIso := ((.Values.gatewayFleet | default dict).isolatedNamespace | default dict) }}
+{{- $globalIso := (((.Values.global | default dict).gatewayFleet | default dict).isolatedNamespace | default dict) }}
+{{- $snapshotNamespace := .Release.Namespace }}
+{{- if or ($localIso.enabled | default false) ($globalIso.enabled | default false) }}
+{{- $snapshotNamespace = $localIso.name | default ($globalIso.name | default (printf "%s-gateways" .Release.Namespace)) }}
+{{- end }}
 ---
 apiVersion: podsnapshot.gke.io/v1
 kind: PodSnapshotStorageConfig
 metadata:
   name: {{ $storageConfigName }}
+  namespace: {{ $snapshotNamespace }}
   labels:
     {{- include "octogee.labels" . | nindent 4 }}
 spec:
@@ -28,6 +35,7 @@ apiVersion: podsnapshot.gke.io/v1
 kind: PodSnapshotPolicy
 metadata:
   name: {{ $policyName }}
+  namespace: {{ $snapshotNamespace }}
   labels:
     {{- include "octogee.labels" . | nindent 4 }}
 spec:
