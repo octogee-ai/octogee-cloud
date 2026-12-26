@@ -993,16 +993,24 @@ func (h *BrokerHandler) handleV1Proxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ownerKey := model.WindowOwnerKey(record.GatewayID, record.OwnerUID)
-	projectedChargeUsd := 0.0
+	projectedChargeUsd, requestedChargeUsd := 0.0, 0.0
 	if r.Method == http.MethodPost && pathname != "/v1/messages/count_tokens" {
-		projectedChargeUsd = EstimateRequestReservationUsd(EstimateRequestReservationInput{
+		reservation := EstimateRequestReservationInput{
 			Provider:        record.Provider,
 			Model:           meta.Model,
 			BodyBytes:       meta.BodyBytes,
 			MaxOutputTokens: meta.MaxOutputTokens,
 			CacheWriteTTL:   meta.CacheWriteTTL,
 			Purpose:         record.Purpose,
-		})
+		}
+		requestedChargeUsd = EstimateRequestReservationUsd(reservation)
+		if meta.MaxOutputTokens != nil {
+			// Clients send the model's own maximum by default. Admit on a
+			// bounded share of it, then lower the forwarded limit to the
+			// remaining budget.
+			reservation.MaxOutputTokens = new(min(*meta.MaxOutputTokens, maxReservedOutputTokens))
+		}
+		projectedChargeUsd = EstimateRequestReservationUsd(reservation)
 	}
 	balanceMultiplier := 1.0
 	if record.Purpose != model.PurposeEmbeddings && providerKey.Source != KeySourceOwnerModelCredential {
@@ -1025,8 +1033,8 @@ func (h *BrokerHandler) handleV1Proxy(w http.ResponseWriter, r *http.Request) {
 		if !gate.Allowed {
 			return nil
 		}
-		effProjectedUsd := projectedChargeUsd
-		if capTokens, capProj, capped := h.computeAffordableOmittedMaxTokens(r.Context(), r.Method, pathname, meta, record, *providerKey, grant, rail, gate, ownerKey); capped {
+		effProjectedUsd := requestedChargeUsd
+		if capTokens, capProj, capped := h.computeAffordableMaxTokens(r.Context(), r.Method, pathname, meta, record, *providerKey, grant, rail, gate, ownerKey); capped {
 			injectedMaxOutputTokens = &capTokens
 			effProjectedUsd = capProj
 		}
@@ -1307,7 +1315,7 @@ func readRequestMetadata(body []byte) requestMetadata {
 	if m, ok := rec["model"].(string); ok {
 		meta.Model = m
 	}
-	for _, field := range []string{"max_tokens", "max_output_tokens", "max_completion_tokens"} {
+	for _, field := range outputTokenLimitFields {
 		if v, exists := rec[field]; exists {
 			if f, ok := model.AsFiniteFloat64(v); ok && f > 0 {
 				if meta.MaxOutputTokens == nil || f > *meta.MaxOutputTokens {
@@ -1421,7 +1429,9 @@ func maxOmittedOutputTokens(provider model.ModelBrokerProvider, modelID string) 
 	return ceiling
 }
 
-func (h *BrokerHandler) computeAffordableOmittedMaxTokens(
+// computeAffordableMaxTokens returns the output limit to forward when the
+// remaining budget cannot cover the one requested, or when none was sent.
+func (h *BrokerHandler) computeAffordableMaxTokens(
 	ctx context.Context,
 	method string,
 	pathname string,
@@ -1433,65 +1443,20 @@ func (h *BrokerHandler) computeAffordableOmittedMaxTokens(
 	gate GateDecision,
 	ownerKey string,
 ) (int64, float64, bool) {
-	if method != http.MethodPost || gate.Degrade || meta.MaxOutputTokens != nil || record.Purpose == model.PurposeEmbeddings || providerKey.Source == KeySourceOwnerModelCredential || h.deps.UsageStore == nil {
+	requested := meta.MaxOutputTokens
+	if method != http.MethodPost || (requested == nil && gate.Degrade) || (requested != nil && *requested <= maxReservedOutputTokens) || record.Purpose == model.PurposeEmbeddings || providerKey.Source == KeySourceOwnerModelCredential || h.deps.UsageStore == nil {
 		return 0, 0, false
 	}
 	if pathname != "/v1/messages" && pathname != chatCompletionsPath && pathname != "/v1/responses" {
 		return 0, 0, false
 	}
-	meter, err := rail.Meter(RailMeterInput{Grant: grant, Gate: gate, OwnerUID: record.OwnerUID})
-	if err != nil {
-		return 0, 0, false
-	}
-	var remainingCostUsd float64
-	bounded := false
-	switch {
-	case meter.Charge.BalanceDebit != nil:
-		bal, berr := h.deps.UsageStore.ReadBalance(ctx, *meter.Charge.BalanceDebit)
-		if berr != nil {
+	remainingCostUsd := 0.0
+	if !gate.Degrade {
+		remaining, bounded, err := h.remainingBudgetUsd(ctx, record, grant, rail, gate, ownerKey)
+		if err != nil && requested == nil || err == nil && !bounded {
 			return 0, 0, false
 		}
-		held := h.reservations.ReservedBalanceUsd(*meter.Charge.BalanceDebit)
-		mult := meter.Charge.PriceMultiplier
-		if mult < 1 {
-			mult = 1
-		}
-		remainingCostUsd = math.Max(0, bal-held) / mult
-		bounded = true
-	case gate.BudgetFunded && grant.FundedBudget != nil:
-		ledger, ferr := h.deps.UsageStore.ReadFundedBudgetLedger(ctx, *grant.FundedBudget)
-		if ferr != nil || ledger == nil {
-			return 0, 0, false
-		}
-		capUsd, _ := ResolveFundedBudgetCap(*grant.FundedBudget, h.now())
-		held := h.reservations.ReservedFundedBudgetUsd(grant.FundedBudget.LedgerKey)
-		remainingCostUsd = math.Max(0, capUsd-(ledger.ChargeUsd+held))
-		bounded = true
-	case !gate.BudgetFunded && meter.CountsTowardSpendWindow && (grant.Limits.SpendWindowUsd != nil || grant.Limits.SpendWeekUsd != nil):
-		held := h.reservations.ReservedSpendUsd(ownerKey)
-		nowMs := h.now()
-		rem := math.Inf(1)
-		if grant.Limits.SpendWindowUsd != nil {
-			snap, werr := h.deps.UsageStore.ReadWindowUsage(ctx, record.GatewayID, record.OwnerUID, nowMs)
-			if werr != nil {
-				return 0, 0, false
-			}
-			rem = math.Min(rem, math.Max(0, *grant.Limits.SpendWindowUsd-(snap.ChargeUsd+held)))
-		}
-		if grant.Limits.SpendWeekUsd != nil {
-			snap, wkerr := h.deps.UsageStore.ReadWeekUsage(ctx, record.GatewayID, record.OwnerUID, nowMs)
-			if wkerr != nil {
-				return 0, 0, false
-			}
-			rem = math.Min(rem, math.Max(0, *grant.Limits.SpendWeekUsd-(snap.ChargeUsd+held)))
-		}
-		if !math.IsInf(rem, 1) {
-			remainingCostUsd = rem
-			bounded = true
-		}
-	}
-	if !bounded {
-		return 0, 0, false
+		remainingCostUsd = remaining
 	}
 
 	var vPrices *VertexModelPriceTable
@@ -1502,21 +1467,82 @@ func (h *BrokerHandler) computeAffordableOmittedMaxTokens(
 	if !ok || perOutTok <= 0 {
 		return 0, 0, false
 	}
-	affordable := int64(math.Floor(math.Max(0, remainingCostUsd-inCost) / perOutTok))
-	if affordable < 1 {
-		return 0, 0, false
+	affordable := math.Floor(math.Max(0, remainingCostUsd-inCost) / perOutTok)
+	if requested == nil {
+		if affordable < 1 {
+			return 0, 0, false
+		}
+		affordable = math.Min(affordable, float64(maxOmittedOutputTokens(record.Provider, meta.Model)))
+	} else {
+		if affordable >= *requested {
+			return 0, 0, false
+		}
+		// Admission already covered this much.
+		affordable = math.Max(affordable, maxReservedOutputTokens)
 	}
-	capped := min(affordable, maxOmittedOutputTokens(record.Provider, meta.Model))
-	cappedFloat := float64(capped)
 	proj := EstimateRequestReservationUsd(EstimateRequestReservationInput{
 		Provider:        record.Provider,
 		Model:           meta.Model,
 		BodyBytes:       meta.BodyBytes,
-		MaxOutputTokens: &cappedFloat,
+		MaxOutputTokens: &affordable,
 		CacheWriteTTL:   meta.CacheWriteTTL,
 		Purpose:         record.Purpose,
 	})
-	return capped, proj, true
+	return int64(affordable), proj, true
+}
+
+func (h *BrokerHandler) remainingBudgetUsd(
+	ctx context.Context,
+	record model.ModelBrokerTokenRecord,
+	grant model.OwnerModelBrokerGrant,
+	rail ModelBrokerRail,
+	gate GateDecision,
+	ownerKey string,
+) (remainingUsd float64, bounded bool, err error) {
+	meter, err := rail.Meter(RailMeterInput{Grant: grant, Gate: gate, OwnerUID: record.OwnerUID})
+	if err != nil {
+		return 0, false, err
+	}
+	switch {
+	case meter.Charge.BalanceDebit != nil:
+		bal, err := h.deps.UsageStore.ReadBalance(ctx, *meter.Charge.BalanceDebit)
+		if err != nil {
+			return 0, false, err
+		}
+		held := h.reservations.ReservedBalanceUsd(*meter.Charge.BalanceDebit)
+		return math.Max(0, bal-held) / math.Max(1, meter.Charge.PriceMultiplier), true, nil
+	case gate.BudgetFunded && grant.FundedBudget != nil:
+		ledger, err := h.deps.UsageStore.ReadFundedBudgetLedger(ctx, *grant.FundedBudget)
+		if err != nil {
+			return 0, false, err
+		}
+		if ledger == nil {
+			return 0, false, errors.New("funded budget ledger missing")
+		}
+		capUsd, _ := ResolveFundedBudgetCap(*grant.FundedBudget, h.now())
+		held := h.reservations.ReservedFundedBudgetUsd(grant.FundedBudget.LedgerKey)
+		return math.Max(0, capUsd-(ledger.ChargeUsd+held)), true, nil
+	case !gate.BudgetFunded && meter.CountsTowardSpendWindow && (grant.Limits.SpendWindowUsd != nil || grant.Limits.SpendWeekUsd != nil):
+		held := h.reservations.ReservedSpendUsd(ownerKey)
+		nowMs := h.now()
+		rem := math.Inf(1)
+		if grant.Limits.SpendWindowUsd != nil {
+			snap, err := h.deps.UsageStore.ReadWindowUsage(ctx, record.GatewayID, record.OwnerUID, nowMs)
+			if err != nil {
+				return 0, false, err
+			}
+			rem = math.Min(rem, math.Max(0, *grant.Limits.SpendWindowUsd-(snap.ChargeUsd+held)))
+		}
+		if grant.Limits.SpendWeekUsd != nil {
+			snap, err := h.deps.UsageStore.ReadWeekUsage(ctx, record.GatewayID, record.OwnerUID, nowMs)
+			if err != nil {
+				return 0, false, err
+			}
+			rem = math.Min(rem, math.Max(0, *grant.Limits.SpendWeekUsd-(snap.ChargeUsd+held)))
+		}
+		return rem, !math.IsInf(rem, 1), nil
+	}
+	return 0, false, nil
 }
 
 type requestBodyRewrite struct {
@@ -1525,7 +1551,10 @@ type requestBodyRewrite struct {
 	StreamUsageOptions bool
 	MaxTokens          *int64
 	MaxOutputTokens    *int64
+	OutputTokenCeiling *int64
 }
+
+var outputTokenLimitFields = []string{"max_tokens", "max_output_tokens", "max_completion_tokens"}
 
 func rewriteRequestBody(body []byte, rewrite requestBodyRewrite) []byte {
 	if len(body) == 0 || rewrite == (requestBodyRewrite{}) {
@@ -1551,6 +1580,15 @@ func rewriteRequestBody(body []byte, rewrite requestBodyRewrite) []byte {
 	if rewrite.MaxOutputTokens != nil {
 		parsed["max_output_tokens"] = json.RawMessage(strconv.FormatInt(*rewrite.MaxOutputTokens, 10))
 		changed = true
+	}
+	if rewrite.OutputTokenCeiling != nil {
+		for _, field := range outputTokenLimitFields {
+			var requested float64
+			if json.Unmarshal(parsed[field], &requested) == nil && requested > float64(*rewrite.OutputTokenCeiling) {
+				parsed[field] = json.RawMessage(strconv.FormatInt(*rewrite.OutputTokenCeiling, 10))
+				changed = true
+			}
+		}
 	}
 	if rewrite.OpenRouterUsage {
 		parsed["usage"] = json.RawMessage(`{"include":true}`)
@@ -1914,7 +1952,9 @@ func (h *BrokerHandler) logAndForwardAllowed(
 		bodyRewrite.Model = houseModel
 	}
 	if injectedMaxOutputTokens != nil {
-		if r.URL.Path == "/v1/responses" {
+		if meta.MaxOutputTokens != nil {
+			bodyRewrite.OutputTokenCeiling = injectedMaxOutputTokens
+		} else if r.URL.Path == "/v1/responses" {
 			bodyRewrite.MaxOutputTokens = injectedMaxOutputTokens
 		} else {
 			bodyRewrite.MaxTokens = injectedMaxOutputTokens

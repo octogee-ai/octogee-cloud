@@ -1,8 +1,11 @@
 package broker
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -547,122 +550,201 @@ func TestOmittedMaxTokensUsesModelOrReservationCeilingAndSkipsDegradedFallback(t
 	}
 }
 
-func TestExplicitMaxTokensAbove65536ReservesFullCeiling(t *testing.T) {
-	var upstreamCalls atomic.Int32
-	var mu sync.Mutex
-	var inFlightHold float64
-	var checkHoldFn func() float64
-
-	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamCalls.Add(1)
-		mu.Lock()
-		if checkHoldFn != nil {
-			inFlightHold = checkHoldFn()
-		}
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"resp-ok","model":"gpt-6.3-astra","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}}`))
-	})
-
-	h, ledger, _, cleanup := testBrokerEnv(t, upstream, func(_ *pgstore.InMemoryStateStore, tokens *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
-		owner := "u1"
-		deps.RequireOwnerGrants = true
-		tokens.PutToken("ogk_gw1_oai", model.ModelBrokerTokenRecord{
-			GatewayID:  "gw1",
-			Provider:   model.ProviderOpenAI,
-			Purpose:    model.PurposeModel,
-			OwnerUID:   &owner,
-			SecretName: "agent-model-token",
-		})
-	})
-	defer cleanup()
-
-	checkHoldFn = func() float64 {
-		return h.reservations.ReservedBalanceUsd(PlatformBalanceLedger("u1"))
+func TestExplicitMaxTokensAboveAdmissionFloorLoweredToAffordable(t *testing.T) {
+	const gatewayLimit = 524288
+	type forwarded struct {
+		fields map[string]float64
+		hold   float64
 	}
-
-	ctx, now := t.Context(), h.now()
-	// gpt-6.3-astra output rate is 40/MTok (50/MTok with 1.25x multiplier).
-	// 65,536 output tokens cost 3.2768 at 1.25x, whereas 128,000 output tokens cost 6.40 at 1.25x.
-	// Fund 3.50: enough to cover 65,536 tokens, NOT enough to cover 128,000 tokens.
-	if _, err := ledger.AdjustBalance(ctx, model.AdjustBalanceInput{
-		OwnerUID: "u1", DeltaUsd: 3.50, IdempotencyKey: "bal-350", NowMs: now,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ledger.PutOwnerGrant(ctx, "u1", model.OwnerModelBrokerGrant{
-		Rail:            PrepaidBalanceRailID,
-		PriceMultiplier: new(1.25),
-	}, now); err != nil {
-		t.Fatal(err)
-	}
-
-	// Explicit 128,000 via max_tokens, max_completion_tokens, max_output_tokens, and dual-field bypass
-	// must all be denied with 402 before reaching upstream.
 	for _, tc := range []struct {
-		name string
-		path string
-		body string
+		name     string
+		provider model.ModelBrokerProvider
+		path     string
+		body     string
+		fields   []string
+		balance  float64
+		window   float64
+		freeTier bool
+		status   int
+		minimum  float64
+		maximum  float64
 	}{
 		{
-			name: "chat completions max_tokens 128000",
-			path: "/v1/chat/completions",
-			body: `{"model":"gpt-6.3-astra","max_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`,
+			name: "small allowance keeps the main model", provider: model.ProviderMeta, path: "/v1/responses",
+			body:   `{"model":"muse-ember-1.0","max_output_tokens":524288,"input":"hi"}`,
+			fields: []string{"max_output_tokens"}, window: 0.246, status: http.StatusOK, minimum: 65536, maximum: gatewayLimit - 1,
 		},
 		{
-			name: "chat completions max_completion_tokens 128000",
-			path: "/v1/chat/completions",
-			body: `{"model":"gpt-6.3-astra","max_completion_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`,
+			name: "ample allowance keeps the requested limit", provider: model.ProviderMeta, path: "/v1/responses",
+			body:   `{"model":"muse-ember-1.0","max_output_tokens":524288,"input":"hi"}`,
+			fields: []string{"max_output_tokens"}, window: 5, status: http.StatusOK, minimum: gatewayLimit, maximum: gatewayLimit,
 		},
 		{
-			name: "responses max_output_tokens 128000",
-			path: "/v1/responses",
-			body: `{"model":"gpt-6.3-astra","max_output_tokens":128000,"input":"hi"}`,
+			name: "allowance below the admission floor is refused", provider: model.ProviderMeta, path: "/v1/responses",
+			body:   `{"model":"muse-ember-1.0","max_output_tokens":524288,"input":"hi"}`,
+			window: 0.01, status: http.StatusPaymentRequired,
 		},
 		{
-			name: "responses dual field max_tokens 1 with max_output_tokens 128000",
-			path: "/v1/responses",
-			body: `{"model":"gpt-6.3-astra","max_tokens":1,"max_output_tokens":128000,"input":"hi"}`,
+			name: "house model within an allowance", provider: model.ProviderOpenAI, path: "/v1/chat/completions",
+			body:   `{"model":"gpt-6.3-astra","max_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`,
+			fields: []string{"max_tokens"}, window: 3, freeTier: true, status: http.StatusOK, minimum: 65536, maximum: 65536,
 		},
 		{
-			name: "huge max_tokens overflow guard",
-			path: "/v1/chat/completions",
-			body: `{"model":"gpt-6.3-astra","max_tokens":1e308,"messages":[{"role":"user","content":"hi"}]}`,
+			name: "prepaid max_tokens", provider: model.ProviderOpenAI, path: "/v1/chat/completions",
+			body:   `{"model":"gpt-6.3-astra","max_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`,
+			fields: []string{"max_tokens"}, balance: 3.50, status: http.StatusOK, minimum: 65536, maximum: 70000,
+		},
+		{
+			name: "prepaid max_completion_tokens", provider: model.ProviderOpenAI, path: "/v1/chat/completions",
+			body:   `{"model":"gpt-6.3-astra","max_completion_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`,
+			fields: []string{"max_completion_tokens"}, balance: 3.50, status: http.StatusOK, minimum: 65536, maximum: 70000,
+		},
+		{
+			name: "prepaid extreme limit", provider: model.ProviderOpenAI, path: "/v1/chat/completions",
+			body:   `{"model":"gpt-6.3-astra","max_tokens":1e308,"messages":[{"role":"user","content":"hi"}]}`,
+			fields: []string{"max_tokens"}, balance: 3.50, status: http.StatusOK, minimum: 65536, maximum: 70000,
+		},
+		{
+			name: "prepaid limit that is covered", provider: model.ProviderOpenAI, path: "/v1/chat/completions",
+			body:   `{"model":"gpt-6.3-astra","max_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`,
+			fields: []string{"max_tokens"}, balance: 10, status: http.StatusOK, minimum: 128000, maximum: 128000,
+		},
+		{
+			name: "prepaid balance below the admission floor is refused", provider: model.ProviderOpenAI, path: "/v1/chat/completions",
+			body:    `{"model":"gpt-6.3-astra","max_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`,
+			balance: 1, status: http.StatusPaymentRequired,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var calls []forwarded
+			var hold func() float64
+			upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				got := forwarded{fields: map[string]float64{}, hold: hold()}
+				for _, field := range []string{"max_tokens", "max_output_tokens", "max_completion_tokens"} {
+					if v, ok := payload[field].(float64); ok {
+						got.fields[field] = v
+					}
+				}
+				calls = append(calls, got)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"ok","usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20,"input_tokens":10,"output_tokens":10}}`))
+			})
+			h, ledger, _, cleanup := testBrokerEnv(t, upstream, func(_ *pgstore.InMemoryStateStore, tokens *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
+				owner := "u1"
+				deps.RequireOwnerGrants = true
+				tokens.PutToken("ogk_gw1_model", model.ModelBrokerTokenRecord{
+					GatewayID: "gw1", Provider: tc.provider, Purpose: model.PurposeModel, OwnerUID: &owner, SecretName: "agent-model-token",
+				})
+			})
+			defer cleanup()
+			h.upstreamBaseURLs[model.ProviderMeta] = "http://meta.pipe"
+
+			owner, ctx, now := "u1", t.Context(), h.now()
+			grant := model.OwnerModelBrokerGrant{Rail: PrepaidBalanceRailID, PriceMultiplier: new(1.25)}
+			budget, multiplier := tc.balance, 1.25
+			hold = func() float64 { return h.reservations.ReservedBalanceUsd(PlatformBalanceLedger(owner)) }
+			if tc.window > 0 {
+				grant = model.OwnerModelBrokerGrant{Rail: SpendWindowRailID, Limits: model.ModelBrokerTokenLimits{SpendWindowUsd: new(tc.window)}, Policy: model.ModelBrokerTokenPolicy{FreeTier: tc.freeTier}}
+				budget, multiplier = tc.window, 1
+				hold = func() float64 { return h.reservations.ReservedSpendUsd(model.WindowOwnerKey("gw1", &owner)) }
+			} else if _, err := ledger.AdjustBalance(ctx, model.AdjustBalanceInput{OwnerUID: owner, DeltaUsd: tc.balance, IdempotencyKey: "bal", NowMs: now}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ledger.PutOwnerGrant(ctx, owner, grant, now); err != nil {
+				t.Fatal(err)
+			}
+
 			req := httptest.NewRequestWithContext(ctx, http.MethodPost, tc.path, strings.NewReader(tc.body))
-			req.Header.Set("Authorization", "Bearer ogk_gw1_oai")
+			req.Header.Set("Authorization", "Bearer ogk_gw1_model")
 			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
-			if rec.Code != http.StatusPaymentRequired {
-				t.Fatalf("expected 402 for %s with 3.50 balance, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d (%s), want %d", rec.Code, rec.Body.String(), tc.status)
+			}
+			if tc.status != http.StatusOK {
+				if len(calls) != 0 {
+					t.Fatalf("refused request reached upstream: %v", calls)
+				}
+				return
+			}
+			if len(calls) != 1 || len(calls[0].fields) != len(tc.fields) {
+				t.Fatalf("forwarded = %v, want one request with %v", calls, tc.fields)
+			}
+			for _, field := range tc.fields {
+				limit := calls[0].fields[field]
+				if limit < tc.minimum || limit > tc.maximum {
+					t.Fatalf("%s = %v, want %v..%v", field, limit, tc.minimum, tc.maximum)
+				}
+				want := EstimateRequestReservationUsd(EstimateRequestReservationInput{
+					Provider: tc.provider, Model: readRequestMetadata([]byte(tc.body)).Model, BodyBytes: len(tc.body), MaxOutputTokens: &limit,
+				}) * multiplier
+				if got := calls[0].hold; math.Abs(got-want) > 1e-9 || got > budget+1e-9 {
+					t.Fatalf("held %v while forwarding %s=%v, want %v within budget %v", got, field, limit, want, budget)
+				}
 			}
 		})
 	}
-	if upstreamCalls.Load() != 0 {
-		t.Fatalf("expected 0 upstream calls for unaffordable explicit 128000 max_tokens, got %d", upstreamCalls.Load())
-	}
+}
 
-	// Top up to 10.00 (covers 128,000 tokens = 6.40 at 1.25x): request succeeds and reserves the full ~6.40 in flight.
-	if _, err := ledger.AdjustBalance(ctx, model.AdjustBalanceInput{
-		OwnerUID: "u1", DeltaUsd: 6.50, IdempotencyKey: "bal-topup-650", NowMs: now,
-	}); err != nil {
+type balanceFailsAfterAdmission struct {
+	UsageStore
+	reads int
+}
+
+func (s *balanceFailsAfterAdmission) ReadBalance(ctx context.Context, ref model.BalanceLedgerRef) (float64, error) {
+	s.reads++
+	if s.reads > 1 {
+		return 0, errors.New("balance unavailable")
+	}
+	return s.UsageStore.ReadBalance(ctx, ref)
+}
+
+func TestExplicitMaxTokensForwardsAdmittedLimitWhenBalanceReadFails(t *testing.T) {
+	var limit float64
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		limit, _ = payload["max_tokens"].(float64)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok","usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}}`))
+	})
+	h, ledger, _, cleanup := testBrokerEnv(t, upstream, func(_ *pgstore.InMemoryStateStore, tokens *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
+		owner := "u1"
+		deps.RequireOwnerGrants = true
+		deps.UsageStore = &balanceFailsAfterAdmission{UsageStore: deps.UsageStore}
+		tokens.PutToken("ogk_gw1_model", model.ModelBrokerTokenRecord{
+			GatewayID: "gw1", Provider: model.ProviderOpenAI, Purpose: model.PurposeModel, OwnerUID: &owner, SecretName: "agent-model-token",
+		})
+	})
+	defer cleanup()
+	ctx, now := t.Context(), h.now()
+	if _, err := ledger.AdjustBalance(ctx, model.AdjustBalanceInput{OwnerUID: "u1", DeltaUsd: 3.50, IdempotencyKey: "bal", NowMs: now}); err != nil {
 		t.Fatal(err)
 	}
-	reqOK := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.3-astra","max_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`))
-	reqOK.Header.Set("Authorization", "Bearer ogk_gw1_oai")
-	reqOK.Header.Set("Content-Type", "application/json")
-	recOK := httptest.NewRecorder()
-	h.ServeHTTP(recOK, reqOK)
-	if recOK.Code != http.StatusOK {
-		t.Fatalf("expected 200 for explicit 128000 max_tokens with 10.00 balance, got %d (%s)", recOK.Code, recOK.Body.String())
+	if _, err := ledger.PutOwnerGrant(ctx, "u1", model.OwnerModelBrokerGrant{Rail: PrepaidBalanceRailID, PriceMultiplier: new(1.25)}, now); err != nil {
+		t.Fatal(err)
 	}
-	mu.Lock()
-	gotHold := inFlightHold
-	mu.Unlock()
-	if gotHold < 6.40 {
-		t.Fatalf("expected in-flight reservation to cover full 128000 tokens (>= 6.40 at 1.25x), got %v", gotHold)
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.3-astra","max_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer ogk_gw1_model")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || limit != 65536 {
+		t.Fatalf("status = %d, forwarded max_tokens = %v, want 200 and 65536", rec.Code, limit)
+	}
+}
+
+func TestExplicitLimitLowersEveryOutputField(t *testing.T) {
+	limit := int64(70000)
+	got := rewriteRequestBody([]byte(`{"max_tokens":1,"max_output_tokens":128000,"max_completion_tokens":1e308,"input":"hi"}`), requestBodyRewrite{OutputTokenCeiling: &limit})
+	var fields map[string]any
+	if err := json.Unmarshal(got, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if fields["max_tokens"] != 1.0 || fields["max_output_tokens"] != 70000.0 || fields["max_completion_tokens"] != 70000.0 || fields["input"] != "hi" {
+		t.Fatalf("rewritten body = %s", got)
 	}
 }
