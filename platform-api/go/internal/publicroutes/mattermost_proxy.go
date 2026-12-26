@@ -3,6 +3,8 @@ package publicroutes
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -97,17 +99,26 @@ type MattermostProxyStore interface {
 	CreateGatewayTicket(ctx context.Context, ticket platformstate.GatewayTicket) error
 }
 
+type mmCredsOrderEntry struct {
+	uid string
+	gen uint64
+}
+
 type cachedMMCreds struct {
 	token     string
+	tokenHash [sha256.Size]byte
 	userID    string
+	gen       uint64
 	expiresAt time.Time
 }
 
 type MMCredsCache struct {
-	mu      sync.Mutex
-	entries map[string]cachedMMCreds
-	order   []string
-	now     func() time.Time
+	mu          sync.Mutex
+	entries     map[string]cachedMMCreds
+	byTokenHash map[[sha256.Size]byte]string
+	order       []mmCredsOrderEntry
+	seq         uint64
+	now         func() time.Time
 }
 
 func NewMMCredsCache(now func() time.Time) *MMCredsCache {
@@ -115,12 +126,29 @@ func NewMMCredsCache(now func() time.Time) *MMCredsCache {
 		now = time.Now
 	}
 	return &MMCredsCache{
-		entries: make(map[string]cachedMMCreds),
-		now:     now,
+		entries:     make(map[string]cachedMMCreds),
+		byTokenHash: make(map[[sha256.Size]byte]string),
+		now:         now,
+	}
+}
+
+func (c *MMCredsCache) deleteLocked(uid string) {
+	e, ok := c.entries[uid]
+	if !ok {
+		return
+	}
+	delete(c.entries, uid)
+	if e.token != "" {
+		if owner, exists := c.byTokenHash[e.tokenHash]; exists && owner == uid {
+			delete(c.byTokenHash, e.tokenHash)
+		}
 	}
 }
 
 func (c *MMCredsCache) Get(uid string) (string, string, bool) {
+	if c == nil || uid == "" {
+		return "", "", false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[uid]
@@ -128,7 +156,7 @@ func (c *MMCredsCache) Get(uid string) (string, string, bool) {
 		return "", "", false
 	}
 	if !e.expiresAt.After(c.now()) {
-		delete(c.entries, uid)
+		c.deleteLocked(uid)
 		return "", "", false
 	}
 	return e.token, e.userID, true
@@ -138,45 +166,98 @@ func (c *MMCredsCache) LookupByToken(token string) (string, string, bool) {
 	if c == nil || token == "" {
 		return "", "", false
 	}
+	digest := sha256.Sum256([]byte(token))
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.now()
-	for uid, e := range c.entries {
-		if !e.expiresAt.After(now) {
-			delete(c.entries, uid)
-			continue
-		}
-		if e.token == token {
-			return uid, e.userID, true
-		}
+	uid, ok := c.byTokenHash[digest]
+	if !ok {
+		return "", "", false
 	}
-	return "", "", false
+	e, exists := c.entries[uid]
+	if !exists {
+		delete(c.byTokenHash, digest)
+		return "", "", false
+	}
+	if !e.expiresAt.After(c.now()) {
+		c.deleteLocked(uid)
+		return "", "", false
+	}
+	if subtle.ConstantTimeCompare([]byte(e.token), []byte(token)) != 1 {
+		return "", "", false
+	}
+	return uid, e.userID, true
 }
 
 func (c *MMCredsCache) Set(uid, token, userID string) {
+	if c == nil || uid == "" {
+		return
+	}
+	var digest [sha256.Size]byte
+	if token != "" {
+		digest = sha256.Sum256([]byte(token))
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]cachedMMCreds)
+	}
+	if c.byTokenHash == nil {
+		c.byTokenHash = make(map[[sha256.Size]byte]string)
+	}
 	now := c.now()
-	if _, exists := c.entries[uid]; !exists && len(c.entries) >= mmCredsCacheMax {
+	if old, exists := c.entries[uid]; exists {
+		if old.token != "" && (token == "" || old.tokenHash != digest) {
+			if owner, ok := c.byTokenHash[old.tokenHash]; ok && owner == uid {
+				delete(c.byTokenHash, old.tokenHash)
+			}
+		}
+	} else if len(c.entries) >= mmCredsCacheMax {
 		for k, v := range c.entries {
 			if !v.expiresAt.After(now) {
-				delete(c.entries, k)
+				c.deleteLocked(k)
 			}
 		}
 		for len(c.entries) >= mmCredsCacheMax && len(c.order) > 0 {
-			oldest := c.order[0]
+			item := c.order[0]
+			c.order[0] = mmCredsOrderEntry{}
 			c.order = c.order[1:]
-			delete(c.entries, oldest)
+			if cur, ok := c.entries[item.uid]; !ok || cur.gen != item.gen {
+				continue
+			}
+			c.deleteLocked(item.uid)
 		}
 	}
-	if _, exists := c.entries[uid]; !exists {
-		c.order = append(c.order, uid)
-	}
+	c.seq++
+	gen := c.seq
 	c.entries[uid] = cachedMMCreds{
 		token:     token,
+		tokenHash: digest,
 		userID:    userID,
+		gen:       gen,
 		expiresAt: now.Add(mmCredsCacheTTL),
 	}
+	if token != "" {
+		c.byTokenHash[digest] = uid
+	}
+	c.order = append(c.order, mmCredsOrderEntry{uid: uid, gen: gen})
+	if len(c.order) > mmCredsCacheMax*2 {
+		compacted := make([]mmCredsOrderEntry, 0, len(c.entries))
+		for _, item := range c.order {
+			if cur, ok := c.entries[item.uid]; ok && cur.gen == item.gen {
+				compacted = append(compacted, item)
+			}
+		}
+		c.order = compacted
+	}
+}
+
+func (c *MMCredsCache) Invalidate(uid string) {
+	if c == nil || uid == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.deleteLocked(uid)
 }
 
 func IsAllowedMMRestRequest(method, rawURL string) bool {

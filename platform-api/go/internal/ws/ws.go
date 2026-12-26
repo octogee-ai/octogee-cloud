@@ -62,6 +62,7 @@ type Conn struct {
 	closing             bool
 	closeDeadline       time.Time
 	closed              atomic.Bool
+	onPing              func()
 	onPong              func()
 }
 
@@ -76,6 +77,10 @@ func NewConn(raw net.Conn, isServer bool, maxPayload int64) *Conn {
 		isServer:   isServer,
 		maxPayload: maxPayload,
 	}
+}
+
+func (c *Conn) SetOnPing(fn func()) {
+	c.onPing = fn
 }
 
 func (c *Conn) SetOnPong(fn func()) {
@@ -406,6 +411,9 @@ func (c *Conn) ReadMessage() (byte, []byte, error) {
 
 		switch opcode {
 		case OpPing:
+			if c.onPing != nil {
+				c.onPing()
+			}
 			_ = c.writeFrame(OpPong, payload)
 			continue
 		case OpPong:
