@@ -465,10 +465,18 @@ func (d *deploymentReconciler) ensureSourceAwakeForMigration(ctx context.Context
 
 func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.OperationRecord) error {
 	var initial migration.MoveState
+	excluded := false
 	err := d.store.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "migration.prepare-shared"}, func(tx *platformstate.Store) error {
 		var e error
-		initial, e = migration.ReadMove(ctx, tx, op)
-		return e
+		if initial, e = migration.ReadMove(ctx, tx, op); e == nil {
+			return nil
+		}
+		lost, lostErr := migration.ReadLostMove(ctx, tx, op)
+		if lostErr != nil {
+			return e
+		}
+		initial, excluded = lost, true
+		return nil
 	})
 	if err != nil {
 		return d.finishExcludedActivation(ctx, op, err)
@@ -509,7 +517,18 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		dst, err = d.movePod(ctx, to)
 	}
 	targetGone := false
-	if err != nil && !returning && migration.RollingBack(op) && (initial.Target.GatewayClass == "shared" || initial.TargetPodBacked) {
+	writer, uncommittedDiskless := initial.DisklessTarget()
+	if uncommittedDiskless && (excluded || err != nil || dst.UID != writer.UID) {
+		// Its home was on that pod only. A replacement holds nothing and cannot
+		// claim the home, so the move returns to the source without it.
+		switch e := d.provePriorDestinationPodGone(ctx, writer); {
+		case e == nil:
+			dst, err, targetGone = surge.SurgePod{}, nil, true
+		case err == nil || !errors.Is(e, errOldDestinationPodPresent):
+			err = errors.Join(err, e)
+		}
+	}
+	if err != nil && !uncommittedDiskless && !returning && migration.RollingBack(op) && (initial.Target.GatewayClass == "shared" || initial.TargetPodBacked) {
 		gone, e := d.podsHoldNothing(ctx, to)
 		if e != nil {
 			return errors.Join(err, e)
@@ -530,11 +549,14 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	held := false
 	check := func(ctx context.Context, s migration.MoveState) error {
 		if targetGone {
-			if !migration.RollingBack(s.Operation) {
+			if !uncommittedDiskless && !migration.RollingBack(s.Operation) {
 				return errors.New("target gateway has no pod outside a rollback")
 			}
 			if _, err := d.freshPods(ctx, from, []surge.SurgePod{src}); err != nil {
 				return err
+			}
+			if uncommittedDiskless {
+				return d.provePriorDestinationPodGone(ctx, writer)
 			}
 			gone, err := d.podsHoldNothing(ctx, to)
 			if err != nil {
