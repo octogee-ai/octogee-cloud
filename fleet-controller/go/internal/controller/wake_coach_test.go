@@ -309,6 +309,58 @@ func TestPostgresWakeCoach(t *testing.T) {
 		tick(start+16000, slug, float64(start))
 		reject("replacement replay after reconfirmation", replace, next)
 	}
+	// Two polls start with no mount identity. One confirms a socket and
+	// the other sees a different mounted guest without a confirmation.
+	// Neither completion order can establish which identity is current.
+	for _, readyFirst := range []bool{true, false} {
+		check(snapshot().WriteHeartbeat(ctx, id, unmounted))
+		starting := current().WakeGeneration()
+		ready, pending := snapshot(), snapshot()
+		a, b := legacy, legacy
+		a.CoachMount, a.CoachConfirmedAt = strings.Repeat("a", 64), new(start+16000)
+		b.CoachMount, b.CoachConfirmedAt = strings.Repeat("b", 64), new(int64)
+		if readyFirst {
+			check(ready.WriteHeartbeat(ctx, id, a))
+		}
+		check(pending.WriteHeartbeat(ctx, id, b))
+		if !readyFirst {
+			check(ready.WriteHeartbeat(ctx, id, a))
+		}
+		live := current()
+		if live.Heartbeat["coachReadyForBoot"] != float64(0) || live.WakeGeneration() == starting {
+			t.Errorf("conflicting first markers did not restart confirmation (readyFirst=%v)", readyFirst)
+		}
+	}
+
+	// A probe that discovers a replacement for a pending mount belongs
+	// to the old generation. Even if it succeeds, it cannot confirm the
+	// new generation while a concurrent poll observes an empty roster.
+	for _, replaceFirst := range []bool{true, false} {
+		check(snapshot().WriteHeartbeat(ctx, id, unmounted))
+		mount = strings.Repeat("a", 64)
+		tick(0, slug, float64(0))
+		starting := current().WakeGeneration()
+		replace, empty := snapshot(), snapshot()
+		mount = strings.Repeat("b", 64)
+		next := legacy
+		next.CoachMount, next.CoachConfirmedAt = mount, new(start+16000)
+		if replaceFirst {
+			check(replace.WriteHeartbeat(ctx, id, next))
+			if live := current(); live.Heartbeat["coachReadyForBoot"] != float64(0) ||
+				live.Heartbeat["coachMount"] != mount || live.WakeGeneration() == starting {
+				t.Error("replacement probe incorrectly confirmed its own new generation")
+			}
+		}
+		check(empty.WriteHeartbeat(ctx, id, unmounted))
+		if !replaceFirst {
+			check(replace.WriteHeartbeat(ctx, id, next))
+		}
+		if current().Heartbeat["coachReadyForBoot"] != float64(0) {
+			t.Errorf("replacement stayed ready after an overlapping unmount (replaceFirst=%v)", replaceFirst)
+		}
+		tick(start+16000, slug, float64(start))
+	}
+
 	// A real remount after the first unmount starts a new confirmation,
 	// even when boot, assignment and connection timestamp are identical.
 	delayed := snapshot()

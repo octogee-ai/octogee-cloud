@@ -282,22 +282,28 @@ func (r *FleetRegistryRepo) RecordHeartbeat(ctx context.Context, gatewayID strin
 	if _, gated := heartbeat["coachReadyForBoot"]; gated {
 		return &MalformedRecordError{Record: RecordKey{Aggregate: "fleet-registry", Key: gatewayID}, Detail: "missing wake observation"}
 	}
-	return r.writeHeartbeat(ctx, gatewayID, heartbeat)
+	return r.writeHeartbeat(ctx, gatewayID, heartbeat, nil)
 }
 
-func (r *FleetRegistryRepo) writeHeartbeat(ctx context.Context, gatewayID string, heartbeat map[string]any) error {
+func (r *FleetRegistryRepo) writeHeartbeat(ctx context.Context, gatewayID string, heartbeat map[string]any, after *map[string]any) error {
 	raw, err := json.Marshal(heartbeat)
 	if err != nil {
 		return err
 	}
 	key := RecordKey{Aggregate: "fleet-registry", Key: gatewayID}
-	tag, err := r.session.Exec(ctx, "fleetRegistry.recordHeartbeat", key,
-		`WITH stamp AS MATERIALIZED (SELECT $schema.now_ms() AS ms)
+	const update = `WITH stamp AS MATERIALIZED (SELECT $schema.now_ms() AS ms)
 		 UPDATE $schema.fleet_registry
 		 SET heartbeat = $schema.jsonb_merge_deep(heartbeat, $1::jsonb
 		   || jsonb_build_object('lastHeartbeatAt', stamp.ms)
 		   || CASE WHEN $1::jsonb ? 'coachReadyForBoot' THEN jsonb_build_object('coachObservedAt', stamp.ms) ELSE '{}'::jsonb END)
-		 FROM stamp WHERE gateway_id = $2::text`, string(raw), gatewayID)
+		 FROM stamp WHERE gateway_id = $2::text`
+	if after != nil {
+		// The gated caller holds the registry row lock. Return the actual
+		// deep-merged heartbeat, including any fields the report omitted.
+		err := r.session.QueryRow(ctx, "fleetRegistry.recordHeartbeat", update+" RETURNING heartbeat", string(raw), gatewayID).Scan(after)
+		return TranslateWriteError(err, key)
+	}
+	tag, err := r.session.Exec(ctx, "fleetRegistry.recordHeartbeat", key, update, string(raw), gatewayID)
 	if err != nil {
 		return err
 	}
@@ -337,26 +343,35 @@ func (r *FleetRegistryRepo) lockWakeTarget(ctx context.Context, id string) (bool
 	return err == nil, err
 }
 
+// WakeHeartbeatWrite describes the committed transition under the registry
+// lock. A skipped or superseded report has no transition.
+type WakeHeartbeatWrite struct {
+	Before, After map[string]any
+}
+
 // RecordWakeHeartbeat reads the assignment in a fresh statement after the
 // lock wait. If an unmount overlaps confirmation, the observation order is
 // unknown. Revoke only that mount, preserving newer health and timestamps.
-func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryRecord, report map[string]any) (bool, error) {
-	var written bool
+func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryRecord, report map[string]any) (*WakeHeartbeatWrite, error) {
+	var written *WakeHeartbeatWrite
 	id := observed.GatewayID
 	mounted, ok := report["mountedCustomers"].([]any)
 	unmounted := ok && len(mounted) == 0 && report["coachReadyForBoot"] == float64(0)
-	// Changing the mount marker is an implicit unmount, even if no
-	// poll observed an empty roster between the two mounts.
+	// An initial marker can conflict with a different first marker
+	// committed while this poll was in flight. Retry either change.
 	previousMount, _ := observed.Heartbeat["coachMount"].(string)
+	if !observed.WakeOwnerMatches() {
+		previousMount = "" // A marker from an earlier boot or owner is not our starting mount.
+	}
 	nextMount, _ := report["coachMount"].(string)
-	revoke := unmounted || previousMount != "" && previousMount != nextMount
-	if _, bounded := ctx.Deadline(); revoke && !bounded {
+	mayRevoke := unmounted || previousMount != nextMount
+	if _, bounded := ctx.Deadline(); mayRevoke && !bounded {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, DefaultRetryBudget)
 		defer cancel()
 	}
 	write := func(tx *Store) error {
-		written = false
+		written = nil
 		r := tx.FleetRegistry
 		if locked, err := r.lockWakeTarget(ctx, id); err != nil || !locked {
 			return err
@@ -370,6 +385,11 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 				return nil
 			}
 		}
+		// Only a probe started in this generation can make it ready. Compare
+		// against the locked marker, including when both polls began empty.
+		// A missing marker on a delayed timeout is not a new mount.
+		liveMount, _ := live.Heartbeat["coachMount"].(string)
+		revoke := unmounted || mayRevoke && live.WakeOwnerMatches() && liveMount != "" && liveMount != nextMount
 		generation := observed.WakeGeneration()
 		if !reflect.DeepEqual(live.Heartbeat, observed.Heartbeat) {
 			if !revoke || generation == "" || generation != live.WakeGeneration() || !live.WakeOwnerMatches() {
@@ -377,32 +397,36 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 			}
 			h := maps.Clone(live.Heartbeat)
 			h["mountedCustomers"], h["coachMount"] = mounted, nextMount
-			h["coachReadyForBoot"], h["coachGeneration"] = 0, live.Revision
-			written = true
+			h["coachReadyForBoot"], h["coachGeneration"] = float64(0), live.Revision
+			written = &WakeHeartbeatWrite{Before: live.Heartbeat, After: h}
 			return r.Patch(ctx, id, map[string]any{"heartbeat": h}, nil)
 		}
 		h := maps.Clone(report)
 		if revoke {
 			generation = live.Revision
+			h["coachReadyForBoot"] = float64(0)
 		}
 		h["coachGeneration"] = generation
-		written = true
-		return r.writeHeartbeat(ctx, id, h)
+		written = &WakeHeartbeatWrite{Before: live.Heartbeat}
+		return r.writeHeartbeat(ctx, id, h, &written.After)
 	}
 	opts := TransactionOptions{Label: "fleetRegistry.wakeHeartbeat", readCommitted: true}
 	for attempt := 1; ; attempt++ {
 		err := s.Transaction(ctx, opts, write)
-		if SQLState(err) != sqlStateLockNotAvailable {
-			return written && err == nil, err
+		if err == nil {
+			return written, nil
 		}
-		if !revoke {
-			return false, nil
+		if SQLState(err) != sqlStateLockNotAvailable {
+			return nil, err
+		}
+		if !mayRevoke {
+			return nil, nil
 		}
 		// An unmount may be observable for only one poll. Release every
 		// lock before retrying with the original boot and mount fences.
 		select {
 		case <-ctx.Done():
-			return false, ctx.Err()
+			return nil, ctx.Err()
 		case <-time.After(contentionBackoff(s.retry, attempt)):
 		}
 	}
