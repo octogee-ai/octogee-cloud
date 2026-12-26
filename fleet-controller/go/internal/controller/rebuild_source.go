@@ -12,6 +12,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 )
 
 var errRebuildAck = errors.New("durable rebuild acknowledgement incomplete")
@@ -139,6 +140,13 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 	if snap == nil || !reflect.DeepEqual(snap["agentIds"], exported["agentIds"]) {
 		return rebuildAck("schedule export has no matching snapshot")
 	}
+	if r.automatic {
+		if ids, ok := savedAgentIDs(snap["agentIds"], r.slug); ok {
+			if err := r.checkProjectOwners(ctx, ids, false); err != nil {
+				return err
+			}
+		}
+	}
 	started := r.d.now().UnixMilli()
 	reason := "builder-durable-rebuild"
 	if r.sourcePodUID != "" {
@@ -205,7 +213,13 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 				return err
 			}
 		}
-		if err := tx.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: r.uid, MigrationID: r.mig, Slug: r.slug, SourceGatewayID: r.from, TargetGatewayID: r.to, SnapshotAt: at, NativeExport: map[string]any{"agentIds": snap["agentIds"], "snapshot": snap}, Records: []any{}, Skipped: []any{}}); err != nil {
+		export := map[string]any{"agentIds": snap["agentIds"], "snapshot": snap}
+		if len(departed) > 0 {
+			// Bind the exact source-only list to this transfer without adding
+			// those agents to the schedule snapshot restored on the target.
+			export["departedAgentIdsHash"] = helm.CanonicalFingerprint(departed)
+		}
+		if err := tx.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: r.uid, MigrationID: r.mig, Slug: r.slug, SourceGatewayID: r.from, TargetGatewayID: r.to, SnapshotAt: at, NativeExport: export, Records: []any{}, Skipped: []any{}}); err != nil {
 			return err
 		}
 		if r.sourcePodUID == "" {
@@ -280,7 +294,7 @@ func (r *rebuildRun) exclude(ctx context.Context) error {
 		}
 	} else if r.sourcePodUID != "" {
 		var err error
-		excluded, err = r.excludeShared(ctx)
+		excluded, err = r.excludeShared(ctx, nil)
 		if err != nil {
 			return err
 		}

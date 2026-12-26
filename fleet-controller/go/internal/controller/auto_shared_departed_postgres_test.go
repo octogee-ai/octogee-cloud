@@ -15,15 +15,17 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 )
 
 // sharedPairFake holds the agents each gateway has registered. Like the real
 // gateway, it refuses an unmount that does not name every agent of the tenant.
 type sharedPairFake struct {
-	source, target []string
-	jobs, scratch  []any
-	unmounted      [][]string
-	editExport     func(snapshot map[string]any)
+	source, target                       []string
+	heldExport, otherCustomers, incoming []string
+	jobs, scratch                        []any
+	unmounted                            [][]string
+	editExport                           func(snapshot map[string]any)
 
 	loseUnmountReply bool
 	onUnmount        func()
@@ -54,6 +56,9 @@ func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
 			agents := p.target
 			if onSource {
 				agents = p.source
+				if b["phase"] == "export" && p.heldExport != nil {
+					agents = p.heldExport
+				}
 			}
 			out["operationId"], out["phase"], out["drained"], out["agentIds"] = b["migrationId"], b["phase"], true, agents
 			if b["phase"] == "export" {
@@ -98,11 +103,11 @@ func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
 				out["agentStoreErasure"] = scope
 			}
 		case "fleet-state":
-			customers := []string{"neighbor"}
+			customers := append([]string{"neighbor"}, p.otherCustomers...)
 			if len(p.source) > 0 {
 				customers = append(customers, f.slug)
 			}
-			out = map[string]any{"gatewayId": f.from, "podUid": f.pods[0].UID, "startedAt": 1, "customers": customers, "migratingIn": []string{}, "status": "ready"}
+			out = map[string]any{"gatewayId": f.from, "podUid": f.pods[0].UID, "startedAt": 1, "customers": customers, "migratingIn": append([]string{}, p.incoming...), "status": "ready"}
 		case "resume-restore":
 			p.restore(t, f, check)
 			out["restored"] = true
@@ -181,8 +186,8 @@ func (f *autoSharedFixture) addStore(t *testing.T, project string) string {
 }
 
 const (
-	goneCoach    = "octogee-resil-proj-gone-coach"
-	oldSiteCoach = "octogee-resil-proj-old-site-coach"
+	goneCoach  = "octogee-resil-proj-gone-coach"
+	maxIDCoach = "octogee-resil-proj-oldsite123456789-coach"
 )
 
 func TestPostgresSharedMoveAfterProjectDeletion(t *testing.T) {
@@ -192,7 +197,7 @@ func TestPostgresSharedMoveAfterProjectDeletion(t *testing.T) {
 			f := newAutoSharedFixture(t, "quiescing")
 			kept := f.addProject(t, "kept")
 			live := []string{f.agent, kept}
-			held := []string{f.agent, goneCoach, kept, oldSiteCoach}
+			held := []string{f.agent, goneCoach, kept, maxIDCoach}
 			job := map[string]any{"id": "job-1", "agentId": kept, "name": "weekly report", "enabled": true}
 			p := &sharedPairFake{source: held, jobs: []any{job}, scratch: []any{}, loseUnmountReply: replyLost}
 			p.attach(t, f)
@@ -250,6 +255,17 @@ func (f *autoSharedFixture) advance(t *testing.T, phases ...string) {
 		if got := f.mustOp(t).Output["phase"]; got != phase {
 			t.Fatalf("phase=%v; want %s", got, phase)
 		}
+	}
+}
+
+func (p *sharedPairFake) refusedUnmount(t *testing.T, f *autoSharedFixture) {
+	t.Helper()
+	source := slices.Clone(p.source)
+	if err := f.d.runOperation(t.Context(), f.mustOp(t)); !errors.Is(err, errRebuildOwner) {
+		t.Fatalf("got %v; want %v", err, errRebuildOwner)
+	}
+	if len(p.unmounted) != 0 || !slices.Equal(p.source, source) || f.mustUser(t).Gateway.GatewayID != f.from {
+		t.Fatalf("source changed: unmounted=%v agents=%v", p.unmounted, p.source)
 	}
 }
 
@@ -501,6 +517,281 @@ func TestPostgresSharedMoveRefusesOversizedExport(t *testing.T) {
 	p.refused(t, f, "source gateway holds too many agents")
 }
 
+func TestSharedExclusionRequiresTransfer(t *testing.T) {
+	r := rebuildRun{automatic: true, op: &platformstate.OperationRecord{}}
+	if err := r.admitExclusion(t.Context(), nil, []string{"octogee-resil-coach"}, nil); !errors.Is(err, errRebuildOwner) {
+		t.Fatalf("got %v, want ownership error", err)
+	}
+}
+
+func (f *autoSharedFixture) editTransfer(t *testing.T, edit func(map[string]any)) {
+	t.Helper()
+	ctx := t.Context()
+	tr, err := f.db.ScheduleTransfers.Get(ctx, f.uid, f.migID)
+	if err != nil || tr == nil {
+		t.Fatalf("transfer missing: %v", err)
+	}
+	edit(tr.NativeExport)
+	if err := f.db.ScheduleTransfers.Patch(ctx, f.uid, f.migID, map[string]any{"nativeExport": tr.NativeExport}, tr.Revision); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The older controller accepted old-site. A lost reply leaves its original
+// scheduler export frozen, even though the pod has detached the tenant.
+func TestPostgresSharedMoveLegacyUnmountReplay(t *testing.T) {
+	t.Parallel()
+	const oldSite = "octogee-resil-proj-old-site-coach"
+	for _, state := range []string{"detached", "still mounted", "roster changed", "another tenant owns the ID"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := t.Context()
+			f := newAutoSharedFixture(t, "excluding")
+			op := f.mustOp(t)
+			held := []string{f.agent, goneCoach, oldSite}
+			op.SourceRuntimeRecovery["departedAgentIds"] = held[1:]
+			if err := f.db.Journal.PatchOperation(ctx, op.ID, map[string]any{"sourceRuntimeRecovery": op.SourceRuntimeRecovery}, opFence(op)); err != nil {
+				t.Fatal(err)
+			}
+			p := &sharedPairFake{heldExport: held, jobs: []any{}, scratch: []any{}}
+			if state == "still mounted" {
+				p.source = held
+			}
+			if state == "another tenant owns the ID" {
+				p.otherCustomers = []string{"resil-proj-old-site"}
+			}
+			if state == "roster changed" {
+				p.heldExport = held[:2]
+			}
+			p.attach(t, f)
+			if state != "detached" {
+				p.refusedUnmount(t, f)
+				return
+			}
+			// The original request is frozen even if a project appears after
+			// detachment. Its agent cannot enroll until the move completes.
+			f.addProjectRow(t, "new")
+			if err := f.db.Users.RegisterAgents(ctx, f.uid, []string{projectCoachID(f.slug, "new")}); !errors.Is(err, platformstate.ErrUserMoving) {
+				t.Fatalf("agent enrollment after detachment: %v", err)
+			}
+			if err := f.d.durableRebuildStep(ctx, f.mustOp(t)); err != nil {
+				t.Fatal(err)
+			}
+			if f.mustOp(t).Output["phase"] != "excluded" || !slices.EqualFunc(p.unmounted, [][]string{held}, slices.Equal) {
+				t.Fatalf("lost unmount not confirmed: %v", p.unmounted)
+			}
+		})
+	}
+}
+
+func TestPostgresSharedMoveRefusesOverlappingOwner(t *testing.T) {
+	t.Parallel()
+	const owner = "resil-proj-gone"
+	for _, when := range []string{"checkpoint", "legacy", "legacy incoming", "before exclusion", "before unmount"} {
+		t.Run(when, func(t *testing.T) {
+			f := newAutoSharedFixture(t, "quiescing")
+			p := &sharedPairFake{source: []string{f.agent, goneCoach}, jobs: []any{}, scratch: []any{}}
+			p.attach(t, f)
+			if when == "checkpoint" {
+				p.otherCustomers = []string{owner}
+				p.refused(t, f, "agent "+goneCoach+" overlaps another tenant")
+				return
+			}
+			f.advance(t, "saved", "prepared")
+			if when == "before exclusion" {
+				p.incoming = []string{owner}
+				p.refused(t, f, "agent "+goneCoach+" overlaps another tenant")
+				return
+			}
+			f.advance(t, "excluding")
+			if when != "before unmount" {
+				f.editTransfer(t, func(export map[string]any) { delete(export, "departedAgentIdsHash") })
+			}
+			if when == "legacy incoming" {
+				p.incoming = []string{owner}
+			} else {
+				p.otherCustomers = []string{owner}
+			}
+			p.refusedUnmount(t, f)
+			tr, err := f.db.ScheduleTransfers.Get(t.Context(), f.uid, f.migID)
+			if err != nil || tr == nil || when != "before unmount" && tr.NativeExport["departedAgentIdsHash"] != nil {
+				t.Fatalf("bound ambiguous transfer: %v, %v", tr, err)
+			}
+		})
+	}
+}
+
+func TestPostgresSharedMoveRetainedOnlyOverlap(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []string{"prepared", "excluding", "unmount"} {
+		t.Run(stage, func(t *testing.T) {
+			f := newAutoSharedFixture(t, "quiescing")
+			agent := f.addProject(t, "gone")
+			p := &sharedPairFake{source: []string{f.agent, agent}, jobs: []any{}, scratch: []any{}}
+			p.attach(t, f)
+			f.advance(t, "saved", "prepared")
+			collide := func() { p.incoming = []string{"resil-proj-gone"} }
+			if stage == "prepared" {
+				collide()
+				p.refused(t, f, "agent "+agent+" overlaps another tenant")
+				return
+			}
+			f.advance(t, "excluding")
+			if stage == "excluding" {
+				collide()
+				p.refusedUnmount(t, f)
+				return
+			}
+			p.onUnmount = collide
+			if err := f.d.durableRebuildStep(t.Context(), f.mustOp(t)); !errors.Is(err, errRebuildOwner) || f.mustOp(t).Output["phase"] != "excluding" {
+				t.Fatalf("confirmed conflicting unmount: %v", err)
+			}
+		})
+	}
+}
+
+func TestPostgresSharedMovePrimaryOnlyOverlap(t *testing.T) {
+	t.Parallel()
+	f := newAutoSharedWorkspace(t, "quiescing", "resil-proj-gone")
+	p := &sharedPairFake{source: []string{f.agent}, otherCustomers: []string{"resil"}, jobs: []any{}, scratch: []any{}}
+	p.attach(t, f)
+	p.refused(t, f, "agent "+f.agent+" overlaps another tenant")
+}
+
+func TestPostgresSharedMoveLegacyBindFailure(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newAutoSharedFixture(t, "excluding")
+	op := f.mustOp(t)
+	op.SourceRuntimeRecovery["departedAgentIds"] = []string{goneCoach}
+	if err := f.db.Journal.PatchOperation(ctx, op.ID, map[string]any{"sourceRuntimeRecovery": op.SourceRuntimeRecovery}, opFence(op)); err != nil {
+		t.Fatal(err)
+	}
+	p := &sharedPairFake{source: []string{f.agent, maxIDCoach}, jobs: []any{}, scratch: []any{}}
+	p.attach(t, f)
+	r := f.d.rebuildRun(f.mustOp(t))
+	if err := r.tx(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.automaticExclusion(ctx); !errors.Is(err, errRebuildOwner) {
+		t.Fatalf("mismatched export: %v", err)
+	}
+	if _, bound := r.transfer.NativeExport["departedAgentIdsHash"]; bound {
+		t.Fatal("unverified fingerprint escaped failed transaction")
+	}
+}
+
+func TestPostgresSharedMoveResumesLegacyDepartures(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{"prepared", "excluding", "substituted", "lost reply"} {
+		t.Run(state, func(t *testing.T) {
+			f := newAutoSharedFixture(t, "quiescing")
+			held := []string{f.agent, goneCoach}
+			p := &sharedPairFake{source: held, jobs: []any{}, scratch: []any{}}
+			p.attach(t, f)
+			f.advance(t, "saved", "prepared")
+			if state != "prepared" {
+				f.advance(t, "excluding")
+			}
+			f.editTransfer(t, func(export map[string]any) { delete(export, "departedAgentIdsHash") })
+			if state == "substituted" {
+				op := f.mustOp(t)
+				op.SourceRuntimeRecovery["departedAgentIds"] = []string{maxIDCoach}
+				if err := f.db.Journal.PatchOperation(t.Context(), op.ID, map[string]any{"sourceRuntimeRecovery": op.SourceRuntimeRecovery}, opFence(op)); err != nil {
+					t.Fatal(err)
+				}
+				p.refusedUnmount(t, f)
+				return
+			}
+			want := [][]string{held}
+			if state == "lost reply" {
+				p.loseUnmountReply = true
+				if err := f.d.runOperation(t.Context(), f.mustOp(t)); err == nil || len(p.unmounted) != 1 {
+					t.Fatalf("expected lost reply after unmount, got %v %v", err, p.unmounted)
+				}
+				want = append(want, held)
+			}
+			if err := f.d.runOperation(t.Context(), f.mustOp(t)); err != nil {
+				t.Fatal(err)
+			}
+			if f.mustOp(t).Status != "succeeded" || !slices.EqualFunc(p.unmounted, want, slices.Equal) || !slices.Equal(p.target, []string{f.agent}) {
+				t.Fatalf("unmounted=%v target=%v", p.unmounted, p.target)
+			}
+		})
+	}
+}
+
+func TestPostgresSharedMoveRefusesChangedDepartureList(t *testing.T) {
+	t.Parallel()
+	const malformed = "malformed project after valid one"
+	for name, saved := range map[string][]string{
+		"missing":            nil,
+		"unexported project": {goneCoach, maxIDCoach},
+		malformed:            {goneCoach, "octogee-resil-proj-invalid-project-coach"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAutoSharedFixture(t, "quiescing")
+			p := &sharedPairFake{source: []string{f.agent, goneCoach}, jobs: []any{}, scratch: []any{}}
+			p.attach(t, f)
+			f.advance(t, "saved", "prepared", "excluding")
+			op := f.mustOp(t)
+			if saved == nil {
+				delete(op.SourceRuntimeRecovery, "departedAgentIds")
+			} else {
+				op.SourceRuntimeRecovery["departedAgentIds"] = saved
+			}
+			if err := f.db.Journal.PatchOperation(t.Context(), op.ID, map[string]any{"sourceRuntimeRecovery": op.SourceRuntimeRecovery}, opFence(op)); err != nil {
+				t.Fatal(err)
+			}
+			if name == malformed {
+				f.editTransfer(t, func(export map[string]any) { export["departedAgentIdsHash"] = helm.CanonicalFingerprint(saved) })
+			}
+			p.refusedUnmount(t, f)
+		})
+	}
+}
+
+func TestPostgresSharedMoveRefusesMissingCheckpointAgent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name              string
+		departed, replace bool
+	}{
+		{name: "no previous deletions"},
+		{name: "another deleted project", departed: true},
+		{name: "same count but different agent", replace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newAutoSharedFixture(t, "quiescing")
+			id := f.addProject(t, "kept")
+			p := &sharedPairFake{source: []string{f.agent, id}, jobs: []any{}, scratch: []any{}}
+			if tc.departed {
+				p.source = append(p.source, goneCoach)
+			}
+			p.attach(t, f)
+			f.advance(t, "saved", "prepared")
+			// Simulate a project deletion that raced the source checkpoint.
+			project, err := f.db.Workspaces.GetProject(ctx, f.slug, "kept")
+			if err != nil || project == nil {
+				t.Fatalf("project setup: %v", err)
+			}
+			if err := f.db.AgentStores.Delete(ctx, f.uid, id); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.Workspaces.DeleteProjectRevision(ctx, project); err != nil {
+				t.Fatal(err)
+			}
+			if tc.replace {
+				f.addProject(t, "new")
+			}
+			p.refused(t, f, "agent "+id+" was removed after the checkpoint")
+			if f.mustOp(t).SourceRuntimeRecovery["sharedSourceExclusionStarted"] != nil {
+				t.Fatal("started exclusion with incomplete roster")
+			}
+		})
+	}
+}
+
 func TestPostgresSharedMoveRefusesRosterGrowthPastUnmountLimit(t *testing.T) {
 	t.Parallel()
 	f := newAutoSharedFixture(t, "quiescing")
@@ -578,6 +869,18 @@ func TestPostgresSharedMoveRefusesUnexplainedAgents(t *testing.T) {
 			projects: []string{"gone"},
 			reason:   "source gateway does not hold registered agent " + goneCoach,
 		},
+		"only a delimiter": {
+			source: []string{"octogee-resil-proj---coach"},
+			reason: "source gateway holds unknown agent",
+		},
+		"nested project discriminator": {
+			source: []string{"octogee-resil-proj-x-proj-y-coach"},
+			reason: "source gateway holds unknown agent",
+		},
+		"project ID over 16 characters": {
+			source: []string{"octogee-resil-proj-oldsite1234567890-coach"},
+			reason: "source gateway holds unknown agent",
+		},
 		"agent has no project name": {
 			source: []string{"octogee-resil-proj-coach"},
 			reason: "source gateway holds unknown agent octogee-resil-proj-coach",
@@ -630,15 +933,20 @@ func TestPostgresSharedMoveRefusesUnexplainedAgents(t *testing.T) {
 
 func TestProjectCoachIDs(t *testing.T) {
 	for id, want := range map[string]bool{
-		goneCoach:                        true,
-		"octogee-resil-proj-coach-coach": true,
-		"octogee-resil-coach":            false,
-		"octogee-resil-ops-coach":        false,
-		"octogee-resil-proj-coach":       false,
-		"octogee-resil-proj--coach":      false,
-		"octogee-resil-proj-gone":        false,
-		"octogee-other-proj-gone-coach":  false,
-		"octogee-resil-proj-../x-coach":  false,
+		goneCoach:                                    true,
+		"octogee-resil-proj-0-coach":                 true,
+		maxIDCoach:                                   true,
+		"octogee-resil-proj-a-b-coach":               false,
+		"octogee-resil-proj-Alpha-coach":             false,
+		"octogee-resil-proj-oldsite1234567890-coach": false,
+		"octogee-resil-proj-coach-coach":             true,
+		"octogee-resil-coach":                        false,
+		"octogee-resil-ops-coach":                    false,
+		"octogee-resil-proj-coach":                   false,
+		"octogee-resil-proj--coach":                  false,
+		"octogee-resil-proj-gone":                    false,
+		"octogee-other-proj-gone-coach":              false,
+		"octogee-resil-proj-../x-coach":              false,
 	} {
 		if got := isProjectCoach("resil", id); got != want {
 			t.Errorf("isProjectCoach(%q)=%v; want %v", id, got, want)
