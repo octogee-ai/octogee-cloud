@@ -102,8 +102,12 @@ func (a UsageArchive) reconcile(data projectionInput, proofs []ClockProof, now t
 		a, b := x.Sample, y.Sample
 		return cmp.Or(strings.Compare(a.WorkerID, b.WorkerID), strings.Compare(a.BootID, b.BootID), cmp.Compare(a.MonotonicMS, b.MonotonicMS))
 	})
+	// Verify a fleet bundle but only commit evidence for boots in this
+	// owner's projection. Unrelated rotations must not spend revisions.
+	for _, e := range data.events {
+		byBoot[usage.Source{WorkerID: e.WorkerID, BootID: e.BootID}] = bounds{}
+	}
 	digest := sha256.New()
-	digest.Write(a.Authority)
 	for _, proof := range proofs {
 		c := proof.Sample
 		key := usage.Source{WorkerID: c.WorkerID, BootID: c.BootID}
@@ -114,19 +118,23 @@ func (a UsageArchive) reconcile(data projectionInput, proofs []ClockProof, now t
 		if err != nil || !ed25519.Verify(a.Authority, append([]byte("openshell-test-clock-v1\n"), raw...), proof.Signature) {
 			return totals, pool.ErrInvalid
 		}
-		window, ok := byBoot[key]
-		anchor, margin := c.UTCMS-c.MonotonicMS, 1000-c.UncertaintyMS
-		if !ok {
-			window.minimum, window.maximum = anchor-margin, anchor+margin
+		window, relevant := byBoot[key]
+		if !relevant {
+			continue
+		}
+		anchor, tolerance := c.UTCMS-c.MonotonicMS, 1000-c.UncertaintyMS
+		if len(window.times) == 0 {
+			window.minimum, window.maximum = anchor-tolerance, anchor+tolerance
 		} else {
 			if window.times[len(window.times)-1] == c.MonotonicMS {
 				return totals, pool.ErrInvalid
 			}
-			window.minimum = max(window.minimum, anchor-margin)
-			window.maximum = min(window.maximum, anchor+margin)
+			window.minimum = max(window.minimum, anchor-tolerance)
+			window.maximum = min(window.maximum, anchor+tolerance)
 		}
 		window.times = append(window.times, c.MonotonicMS)
 		byBoot[key] = window
+		digest.Write(a.Authority)
 		digest.Write(proof.Signature)
 	}
 	totals.WitnessDigest = hex.EncodeToString(digest.Sum(nil))

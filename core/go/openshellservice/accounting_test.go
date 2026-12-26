@@ -175,7 +175,7 @@ func TestUsageArchiveBeyondInteractiveLimit(t *testing.T) {
 	from := time.UnixMilli(q.FromMS)
 	p := pool.Placement{PlacementID: "lease", Epoch: 3, TenantID: q.TenantID, BuilderID: q.BuilderID, WorkerID: "node", WorkspaceID: "uid", ReservedAt: from.Add(-time.Minute), ConfirmedAt: from, ExpiresAt: from.Add(time.Minute), FencedAt: from.Add(time.Minute)}
 	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id='lease'", p)
-	s.mustExec(t, ctx, "INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest) VALUES ('node','boot',$1,50002,50002)", q.FromMS)
+	s.mustExec(t, ctx, "INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest) VALUES ('node', 'boot', $1, 50002, 50002)", q.FromMS)
 	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
  SELECT 'node','boot',i,'owner','builder',i,
    (CASE WHEN i%2=1 THEN $1::jsonb ELSE $2::jsonb END) ||
@@ -194,5 +194,25 @@ func TestUsageArchiveBeyondInteractiveLimit(t *testing.T) {
 	r, err := a.Refresh(ctx, q, 0, []ClockProof{{Sample: sample, Signature: ed25519.Sign(priv, append([]byte("openshell-test-clock-v1\n"), raw...))}})
 	if err != nil || r.Pending != 0 || r.BuilderMS != 25001 || r.SessionMS != 25001 {
 		t.Fatal("large snapshot", r, err)
+	}
+}
+
+func TestUsageArchiveUnrelatedProofs(t *testing.T) {
+	ctx := t.Context()
+	s, q, _ := journal(t)
+	q.FromMS = time.Now().UTC().Truncate(24 * time.Hour).Add(-48 * time.Hour).UnixMilli()
+	q.ToMS = q.FromMS + 86400000
+	pub, priv, err := ed25519.GenerateKey(nil)
+	requireOK(t, err)
+	a := UsageArchive{DB: s.db, Authority: pub}
+	requireOK(t, a.Install(ctx))
+	original, err := a.Refresh(ctx, q, 0, nil)
+	requireOK(t, err)
+	sample := ClockSample{WorkerID: "outside", BootID: "another", MonotonicMS: 1000, UTCMS: q.FromMS, UncertaintyMS: 10}
+	raw, err := json.Marshal(sample)
+	requireOK(t, err)
+	next, err := a.Refresh(ctx, q, 1, []ClockProof{{Sample: sample, Signature: ed25519.Sign(priv, append([]byte("openshell-test-clock-v1\n"), raw...))}})
+	if err != nil || next.Revision != original.Revision || next.WitnessDigest != original.WitnessDigest {
+		t.Fatal("unrelated boot charged a correction", next, err)
 	}
 }

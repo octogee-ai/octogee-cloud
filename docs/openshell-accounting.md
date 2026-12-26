@@ -6,7 +6,7 @@ This operator command produces **provisional TEST snapshots**. It cannot execute
 
 Run from `core/go` with a dedicated local PostgreSQL database already initialized by the TEST pool. Use a private Unix socket, an operator-owned environment and the explicit `OCTOGEE_TEST_POSTGRES_DSN`. The command refuses TCP and fallback hosts. Restrict access to trusted operators. This is a database maintenance tool with access to all tenants. Never expose it to a gateway or tenant.
 
-Run `go build -o "$PRIVATE_DIR/openshell-accounting" ./cmd/openshell-accounting` with PRIVATE_DIR set to a private build directory. Each invocation reads one JSON object on stdin and emits JSON on success. Use the following requests individually.
+Run `go build -o "$PRIVATE_DIR/openshell-accounting" ./cmd/openshell-accounting` with PRIVATE_DIR set to a private build directory. Each invocation reads one JSON object on stdin and emits JSON on success. Use exact field names, avoid duplicate fields and close stdin within one minute. Use the following requests individually.
 
 ```json
 {"op":"install","environment":"test"}
@@ -36,7 +36,7 @@ Each proof contains a `sample` object and a base64 `signature`. Sign the bytes o
 {"workerId":"node","bootId":"boot","monotonicMs":20000,"utcMs":1767225620000,"uncertaintyMs":10}
 ```
 
-The request limit is 4 MiB and 4,096 signed samples. Use distinct monotonic timestamps per worker boot. Invalid signatures, future observations and uncertainty outside 0–100 ms reject the refresh. Every visible worker endpoint for that owner needs a sample on the same boot within 24 hours of monotonic time. All samples on the boot must agree with the endpoint's UTC offset within 1,000 ms including uncertainty. Missing coverage or an inconsistent offset quarantines that boot and increases `unverifiedBoots`. Supply samples across retained history, including attempts crossing midnight.
+The request limit is 4 MiB and 4,096 signed samples. Use distinct monotonic timestamps per worker boot. Only proofs for boots in the owner's visible journal contribute to the revision digest. Invalid signatures, future observations and uncertainty outside 0–100 ms reject the refresh. Every visible worker endpoint for that owner needs a sample on the same boot within 24 hours of monotonic time. All samples on the boot must agree with the endpoint's UTC offset within 1,000 ms including uncertainty. Missing coverage or an inconsistent offset quarantines that boot and increases `unverifiedBoots`. Supply samples across retained history, including attempts crossing midnight.
 
 ## Report and retain
 

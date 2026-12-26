@@ -3,11 +3,11 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -32,15 +32,30 @@ type request struct {
 
 func decode(input io.Reader) (request, error) {
 	var r request
-	const limit = 4 << 20
-	b, err := io.ReadAll(io.LimitReader(input, limit+1))
-	if err != nil || len(b) > limit {
-		return r, pool.ErrInvalid
+	// This one-shot process exits on a read deadline, including when the
+	// caller leaves a pipe open. Even a blocking stdin must not delay exit.
+	type result struct {
+		request request
+		err     error
 	}
-	d := json.NewDecoder(bytes.NewReader(b))
-	d.DisallowUnknownFields()
-	if d.Decode(&r) != nil || d.Decode(new(any)) != io.EOF || r.Environment != "test" {
-		return r, pool.ErrInvalid
+	done := make(chan result, 1)
+	go func() {
+		var decoded request
+		const limit = 4 << 20
+		b, err := io.ReadAll(io.LimitReader(input, limit+1))
+		if err != nil || len(b) > limit || jsonv2.Unmarshal(b, &decoded, jsonv2.RejectUnknownMembers(true)) != nil {
+			err = pool.ErrInvalid
+		}
+		done <- result{decoded, err}
+	}()
+	select {
+	case <-time.After(time.Minute):
+		return r, context.DeadlineExceeded
+	case read := <-done:
+		if read.err != nil || read.request.Environment != "test" {
+			return r, pool.ErrInvalid
+		}
+		r = read.request
 	}
 	if r.Op != "refresh" && (r.Expected != nil || r.Proofs != nil) || r.Op != "prune" && r.KeepDays != 0 {
 		return r, pool.ErrInvalid

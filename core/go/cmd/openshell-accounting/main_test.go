@@ -2,8 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"io"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestRejectUnsafeRequests(t *testing.T) {
@@ -18,4 +23,35 @@ func TestRejectUnsafeRequests(t *testing.T) {
 	if _, err := decode(strings.NewReader(`{"environment":"test","op":"install"}`)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestRejectAmbiguousOwner(t *testing.T) {
+	for _, extra := range []string{`"KeepDays":30`, `"keepDays":30`, `"tenantId":"other"`, `"builderID":"other"`, `"\u006fp":"prune"`} {
+		raw := `{"environment":"test","op":"prune","tenantId":"mine","builderId":"mine","keepDays":365,` + extra + "}"
+		if _, err := decode(strings.NewReader(raw)); err == nil {
+			t.Error("ambiguous request accepted", extra)
+		}
+	}
+}
+
+func TestOpenRequestPipe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader, writer := io.Pipe()
+		defer writer.Close()
+		done := make(chan error, 1)
+		go func() { _, err := decode(reader); done <- err }()
+		if _, err := io.WriteString(writer, `{"op":"install","environment":"test"}`); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute + time.Second)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+		default:
+			t.Error("input still waiting on EOF after one minute")
+		}
+	})
 }
