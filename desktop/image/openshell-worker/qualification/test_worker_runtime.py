@@ -1,8 +1,9 @@
 """Exercise the real bootstrap boundary without metadata or deployment."""
-from contextlib import closing
+from contextlib import closing, contextmanager, redirect_stdout
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,81 @@ import workspace_runtime as runtime
 import worker_runtime
 from test_worker import certificate, pem
 from test_workspace_driver import SCHEMA
+
+
+class OfflineInitialization(TestCase):
+    def test_interrupted_marker_creation_only_recovers_an_initial_inventory(self):
+        name = "inventory-marker"
+
+        def workspace(label, identifier):
+            row = model.Workspace()
+            row.metadata.name, row.metadata.id = label, identifier
+            row.status.phase = model.WORKSPACE_PHASE_ACTIVE
+            return row
+
+        @contextmanager
+        def gateway(binary, private, state, worker_id, *, provision, check):
+            database = state / "gateway.db"
+            pin = runtime.prepare_store(database, provision)
+            with closing(sqlite3.connect(database, isolation_level=None)) as db:
+                if provision:
+                    db.executescript(SCHEMA)
+                    default = workspace("default", "default-id")
+                    db.execute("UPDATE objects SET payload=?", (default.SerializeToString(),))
+
+                def response(timeout):
+                    if fault.endswith("after") or not fault:
+                        marker = workspace(name, "stable-id")
+                        db.execute("""INSERT INTO objects(id,object_type,name,payload,created_at_ms,updated_at_ms)
+                                   VALUES('stable-id','workspace',?,?,0,0)""", (name, marker.SerializeToString()))
+                    if fault.startswith("timeout"):
+                        raise TimeoutError
+                    if fault.startswith("cancel"):
+                        signal.raise_signal(signal.SIGTERM)
+                    return runtime.api.CreateWorkspaceResponse(workspace=workspace(name, "stable-id"))
+
+                channel, proc = mock.Mock(), mock.Mock()
+                channel.unary_unary.return_value.future.return_value.result.side_effect = response
+                proc.poll.return_value = None
+                yield channel, proc, pin.identity
+
+        self.enterContext(mock.patch.object(runtime, "gateway", gateway))
+        self.enterContext(mock.patch.object(worker_runtime, "binding", return_value={"worker": "alpha"}))
+        for case in ("timeout-before", "cancel-before", "timeout-after", "cancel-after"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(worker_runtime.worker, "STATE", Path(tmp)):
+                data = Path(tmp) / "data"
+                data.mkdir(mode=0o700)
+                args = (Path(tmp), "alpha", name)
+                fault = case
+                with worker_runtime.cancellation() as check, self.assertRaises(
+                    TimeoutError if case.startswith("timeout") else worker_runtime.Stopping
+                ):
+                    worker_runtime.initialize(*args, check)
+                # Failures leave no published database and preserve the staged inode.
+                self.assertFalse((data / "gateway.db").exists())
+                pending = next(data.rglob("gateway.db"))
+                original = pending.stat()
+                fault = ""
+                with self.assertRaises(ValueError):
+                    worker_runtime.initialize(Path(tmp), "alpha", "other-marker", lambda: None, recover=True)
+                with closing(sqlite3.connect(pending, isolation_level=None)) as db:
+                    db.execute("""INSERT INTO objects(id,object_type,name,payload,created_at_ms,updated_at_ms)
+                                   VALUES('unknown','workspace','unexpected',X'00',0,0)""")
+                    with self.assertRaises(ValueError):
+                        worker_runtime.initialize(*args, lambda: None, recover=True)
+                    self.assertEqual(db.execute("DELETE FROM objects WHERE id='unknown'").rowcount, 1)
+                for attempt in range(2):
+                    with redirect_stdout(io.StringIO()) as output:
+                        worker_runtime.initialize(*args, lambda: None, recover=True)
+                    self.assertEqual(json.loads(output.getvalue()), {"sentinelName": name, "sentinelId": "stable-id"})
+                published = data / "realm-stable-id/gateway.db"
+                self.assertTrue(os.path.samestat(original, published.stat()))
+                with closing(sqlite3.connect(published, isolation_level=None)) as db:
+                    db.execute("DELETE FROM objects WHERE id='stable-id'")
+                    with self.assertRaises(ValueError):
+                        worker_runtime.initialize(*args, lambda: None, recover=True)
+                    self.assertEqual(db.execute("SELECT id FROM objects").fetchall(), [("default-id",)])
 
 
 class Inventory(TestCase):
@@ -52,6 +128,32 @@ class Inventory(TestCase):
                 rpc.unary_unary(req, ctx)
         ctx.abort.assert_called_once_with(grpc.StatusCode.UNAVAILABLE, "worker stopping")
         forward.assert_called_once()
+
+    def test_cancellation_during_credential_recheck(self):
+        for cause in ("shutdown", "disconnect", "deadline"):
+            with self.subTest(cause=cause), worker_runtime.cancellation() as check:
+                channel, leaf, database, identity, ctx, req = self.mutation()
+                validity = leaf.not_valid_before_utc, leaf.not_valid_after_utc
+                rpc = runtime.public_method("DeleteWorkspace", channel, leaf.fingerprint(hashes.SHA256()).hex(),
+                                            database, identity, validity=validity, check=check)
+                now = dt.datetime.now(dt.timezone.utc)
+                with mock.patch.object(runtime.dt, "datetime", wraps=dt.datetime) as clock:
+                    def interrupt(*_):
+                        if clock.now.call_count == 2:
+                            if cause == "shutdown":
+                                signal.raise_signal(signal.SIGTERM)
+                            elif cause == "disconnect":
+                                ctx.is_active.return_value = False
+                            else:
+                                ctx.time_remaining.return_value = 0
+                        return now
+
+                    clock.now.side_effect = interrupt
+                    with self.assertRaises(PermissionError):
+                        rpc.unary_unary(req, ctx)
+                expected = grpc.StatusCode.UNAVAILABLE if cause == "shutdown" else grpc.StatusCode.DEADLINE_EXCEEDED
+                ctx.abort.assert_called_once_with(expected, mock.ANY)
+                channel.unary_unary.return_value.future.assert_not_called()
 
     def test_expiry_during_inventory_stops_dispatch(self):
         verify = runtime.verify_inventory

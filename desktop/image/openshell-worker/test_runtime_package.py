@@ -48,7 +48,9 @@ class Payload(unittest.TestCase):
             changed.replace(hashes.pop(value.hexdigest()))
             return value
 
-        output = root / "payload"
+        # The private build directory need not be a safe PYTHONPATH entry.
+        output = root / "build:private" / "payload"
+        output.parent.mkdir()
         with unittest.mock.patch.multiple(package_runtime, SRC=root, QUAL=root, GATEWAY=gateway_sha), \
                 unittest.mock.patch.object(hashlib, "file_digest", side_effect=swap):
             package_runtime.assemble(root, output)

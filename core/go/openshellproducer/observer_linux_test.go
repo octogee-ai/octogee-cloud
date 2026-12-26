@@ -364,7 +364,7 @@ func TestLiveDrainAfterRefusal(t *testing.T) {
 	if uid == 0 || uid == 59243 || uid == 65534 {
 		t.Skip("requires an authorized source UID")
 	}
-	for _, kind := range []string{"clock", "protocol"} {
+	for _, kind := range []string{"clock", "protocol", "outage", "stalled"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
 			defer cancel()
@@ -392,7 +392,7 @@ func TestLiveDrainAfterRefusal(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if kind == "protocol" {
+			if kind != "clock" {
 				second.WorkerID = "wrong"
 			}
 			meter, err := Open(privateDir(t), "node", first.BootID)
@@ -410,7 +410,15 @@ func TestLiveDrainAfterRefusal(t *testing.T) {
 				if err := json.NewDecoder(r.Body).Decode(&batch); err != nil || len(batch) != 1 || batch[0] != first {
 					t.Error("unexpected delivery", batch, err)
 				}
-				if attempts.Add(1) == 1 {
+				if kind == "stalled" {
+					attempts.Add(1)
+					select {
+					case <-r.Context().Done():
+					case <-ctx.Done():
+					}
+					return
+				}
+				if attempts.Add(1) == 1 || kind == "outage" {
 					w.WriteHeader(http.StatusServiceUnavailable)
 					return
 				}
@@ -465,6 +473,15 @@ func TestLiveDrainAfterRefusal(t *testing.T) {
 				}
 			} else if err := <-done; err != errInvalid {
 				t.Fatal("lost terminal error", err)
+			}
+			if kind == "outage" || kind == "stalled" {
+				if ctx.Err() != nil || attempts.Load() < 1 || kind == "outage" && attempts.Load() < 2 {
+					t.Fatal("unbounded or missing final drain", ctx.Err(), attempts.Load())
+				}
+				if meter.ack.Last != 0 || len(meter.pending) != 1 {
+					t.Fatal("lost unacknowledged batch")
+				}
+				return
 			}
 			if meter.ack.Last != 1 || len(meter.pending) != 0 {
 				t.Fatal("accepted evidence was not drained")

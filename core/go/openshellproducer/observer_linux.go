@@ -355,7 +355,8 @@ func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint3
 	if !ok {
 		return errInvalid
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancelCause(ctx)
+	var drainTimer *time.Timer
 	var terminal error
 	wake := make(chan struct{}, 1)
 	finished := make(chan struct{})
@@ -367,6 +368,9 @@ func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint3
 			// source still owns the same observation for the next connection.
 			if errors.Is(err, errStorage) || errors.Is(err, ErrRetryExpired) || errors.Is(err, errInvalid) || errors.Is(err, bufio.ErrBufferFull) || errors.Is(err, os.ErrPermission) {
 				terminal = err
+				// Bound the entire final drain from the moment intake fails,
+				// including a POST already in progress or a long retry delay.
+				drainTimer = time.AfterFunc(3*time.Second, func() { cancel(err) })
 				return
 			}
 			select {
@@ -377,9 +381,10 @@ func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint3
 		}
 	}()
 	defer func() {
-		cancel()
+		cancel(nil)
 		<-finished
 		if terminal != nil {
+			drainTimer.Stop()
 			if result == nil {
 				result = terminal
 			} else if result != terminal {
@@ -388,13 +393,15 @@ func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint3
 		}
 	}()
 	delay := time.Second
+	stopping := finished
+	retried := false
 	for {
-		// Flush snapshots its tail. Drain once after intake stops, including any
-		// batch accepted while the previous snapshot was in flight.
-		stopped := false
+		// Flush snapshots its tail. On terminal intake failure take one
+		// last snapshot and allow one retry, independent of prior backoff.
 		select {
-		case <-finished:
-			stopped = true
+		case <-stopping:
+			stopping = nil
+			delay = time.Second
 		default:
 		}
 		_, err := j.Flush(ctx, s)
@@ -404,8 +411,16 @@ func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint3
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
+		if stopping == nil {
+			if err == nil || retried {
+				return nil
+			}
+			retried = true
+		}
 		if err != nil {
 			select {
+			case <-stopping:
+				continue
 			case <-ctx.Done():
 				return context.Cause(ctx)
 			case <-time.After(delay):
@@ -413,12 +428,9 @@ func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint3
 			delay = min(30*time.Second, delay*2)
 			continue
 		}
-		if stopped {
-			return nil
-		}
 		delay = time.Second
 		select {
-		case <-finished:
+		case <-stopping:
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-wake:

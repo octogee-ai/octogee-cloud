@@ -58,7 +58,15 @@ After binding the disk and before its first use, mount it on the isolated prepar
 /usr/bin/python3 -IBS /usr/lib/openshell-worker/runtime/entry.py initialize --worker alpha --sentinel-name inventory-marker
 ```
 
-Verify the resulting name and ID against the memberless marker independently and retain them outside the disk. The initializer never opens a controller listener. Investigate incomplete provisioning offline. Never recreate a marker to satisfy a failed startup check. The Helm route uses operator subject `openshell-pool-alpha` for worker `alpha`, role `operator` and provider `mtls`.
+The initializer locks the bound data directory and works in a private `.preparing-inventory-marker` directory. It opens no controller listener. After gateway shutdown it verifies the default workspace and the memberless marker, then publishes the directory and its SQLite sidecars together under `realm-<sentinelId>` without replacing any destination.
+
+If the first initialization timed out, stopped or lost its output, keep the disk offline. Verify the same disk binding and worker identity, ensure the old process group is gone, and retry explicitly using the original marker name.
+
+```sh
+/usr/bin/python3 -IBS /usr/lib/openshell-worker/runtime/entry.py initialize --recover --worker alpha --sentinel-name inventory-marker
+```
+
+Recovery can finish incomplete staging or return the original ID if creation already committed. It refuses unexpected inventory and never creates a missing marker in a published directory. Preserve an ambiguous disk for investigation. Do not rename directories, clear files or use initialization to repair a serving realm. Before use, independently verify the resulting name and ID against the memberless marker and retain them outside the disk. Recovery never updates the externally trusted pins. The Helm route uses operator subject `openshell-pool-alpha` for worker `alpha`, role `operator` and provider `mtls`.
 
 ## Bootstrap Secret Manager payload
 

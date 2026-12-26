@@ -1,6 +1,6 @@
 """Consume the sealed worker handoff. Only offline initialization creates a realm."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import datetime as dt
 import fcntl
 import json
@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -70,21 +71,93 @@ def create_marker(channel, name, check):
     return identifier
 
 
-def initialize(private, worker_id, name, check):
-    # Offline preparation only. Never expose a listener or repair a missing
-    # marker on an existing inventory. The operator pins this ID externally.
+def check_realm(data, child, entry):
+    info = os.fstat(child)
+    worker.require(info.st_dev == os.fstat(data).st_dev and info.st_uid == os.geteuid())
+    worker.require(stat.S_IMODE(info.st_mode) == 0o700)
+    worker.require(os.path.samestat(info, os.stat(entry, dir_fd=data, follow_symlinks=False)))
+    if sys.platform == "linux":
+        worker.require(worker.mount_id(data) == worker.mount_id(child))
+        worker.require_no_acl(child)
+
+
+@contextmanager
+def realm_directory(data, entry):
+    with worker.directory(entry, data) as child:
+        check_realm(data, child, entry)
+        yield child
+
+
+def initial_marker(database, name):
+    # Only the default and the requested memberless sentinel may exist.
+    # Never recover a partial listing or a store with prior user grants.
+    identity = runtime.verify_inventory(database)
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        rows = db.execute("SELECT name,id FROM objects LIMIT 3").fetchall()
+    ids = dict(rows)
+    worker.require(len(ids) == len(rows) and set(ids) in ({"default"}, {"default", name}))
+    for label, identifier in rows:
+        worker.require(runtime.verify_inventory(database, sentinel=(label, identifier)) == identity)
+    if name in ids:
+        worker.validate_sentinel(name, ids[name])
+    return ids.get(name), identity
+
+
+def initialize(private, worker_id, name, check, *, recover=False):
+    # Hold the bound parent throughout. The gateway separately locks its
+    # own subdirectory. Publish the whole store, including SQLite sidecars.
     worker.validate_sentinel(name, "pending")
     state = worker.STATE / "data"
     with worker.directory(state) as data:
+        fcntl.flock(data, fcntl.LOCK_EX | fcntl.LOCK_NB)
         disk = binding(data)
         worker.require(disk["worker"] == worker_id)
-        with runtime.gateway(BINARY, private, state, worker_id, provision=True, check=check) as (channel, proc, ident):
-            identifier = create_marker(channel, name, check)
-            worker.require(proc.poll() is None)
+        staging = ".preparing-" + name
+        contents = os.listdir(data)
+        if recover:
+            worker.require(len(contents) == 1)
+            entry = contents[0]
+            worker.require(entry == staging or entry.startswith("realm-"))
+        else:
+            worker.require(not contents)
+            entry = staging
+            check()
+            os.mkdir(entry, 0o700, dir_fd=data)
+        os.fsync(data)
+        with realm_directory(data, entry) as child:
+            database = state / entry / "gateway.db"
+            identifier = None
+            provision = not os.path.lexists(database)
+            if not provision:
+                info, _ = runtime.private_store(database)
+                provision = entry == staging and (
+                    not info.st_size or runtime.interrupted(database, (info.st_dev, info.st_ino)))
+                if not provision:
+                    runtime.prepare_store(database, False)
+                    identifier, _ = initial_marker(database, name)
+            if identifier is None:
+                # A published store may never be reinitialized, even if
+                # the memberless marker is now missing.
+                worker.require(entry == staging)
+                with runtime.gateway(BINARY, private, database.parent, worker_id,
+                                     provision=provision, check=check) as (channel, proc, ident):
+                    worker.require(initial_marker(database, name) == (None, ident))
+                    identifier = create_marker(channel, name, check)
+                    worker.require(proc.poll() is None)
+                worker.require(initial_marker(database, name) == (identifier, ident))
+            final = "realm-" + identifier
+            worker.require(entry in (staging, final))
+            worker.require(binding(data) == disk)
+            check_realm(data, child, entry)
+            worker.require(os.listdir(data) == [entry])
+            os.fsync(child)
+            if entry == staging:
+                runtime.rollback_ops["move"](data, entry, data, final)
+            check_realm(data, child, final)
+            os.fsync(data)
+        print(json.dumps({"sentinelName": name, "sentinelId": identifier}), flush=True)
         check()
-        worker.require(binding(data) == disk)
-        worker.require(runtime.verify_inventory(state / "gateway.db", sentinel=(name, identifier)) == ident)
-        print(json.dumps({"sentinelName": name, "sentinelId": identifier}))
 
 
 def supervise(listener, healthy, database, identity, sentinel):
@@ -101,19 +174,26 @@ def supervise(listener, healthy, database, identity, sentinel):
 
 
 def serve(private, data, address, bundle, check):
+    fcntl.flock(data, fcntl.LOCK_EX | fcntl.LOCK_NB)
     disk = binding(data)
     runtime.require_worker_route(bundle["address"], address)
     validity = worker.validate(disk | {"address": bundle["address"]}, disk, bundle)
     sentinel = bundle["sentinelName"], bundle["sentinelId"]
-    state = worker.STATE / "data"
+    entry = "realm-" + bundle["sentinelId"]
+    worker.require(os.listdir(data) == [entry])
+    state = worker.STATE / "data" / entry
     database = state / "gateway.db"
-    with runtime.gateway(BINARY, private, state, disk["worker"], check=check, sentinel=sentinel) as (channel, proc, ident):
+
+    with realm_directory(data, entry) as child, runtime.gateway(
+        BINARY, private, state, disk["worker"], check=check, sentinel=sentinel
+    ) as (channel, proc, ident):
         def healthy():
             check()
             worker.require(proc.poll() is None)
             worker.require(validity[0] <= dt.datetime.now(dt.timezone.utc) < validity[1])
 
         worker.require(binding(data) == disk)
+        check_realm(data, child, entry)
         healthy()
         listener = runtime.expose(address, bundle, channel, database, ident, validity=validity, check=check)
         supervise(listener, healthy, database, ident, sentinel)
@@ -157,6 +237,8 @@ def main():
             match sys.argv[1:]:
                 case ["initialize", "--worker", worker_id, "--sentinel-name", name]:
                     initialize(Path(scratch), worker_id, name, check)
+                case ["initialize", "--recover", "--worker", worker_id, "--sentinel-name", name]:
+                    initialize(Path(scratch), worker_id, name, check, recover=True)
                 case ["--bootstrap-fd", raw, "--listen", address, "--state", path]:
                     match_fd = re.fullmatch(r"/proc/self/fd/([1-9][0-9]*)", path)
                     worker.require(match_fd and re.fullmatch(r"[1-9][0-9]*", raw))

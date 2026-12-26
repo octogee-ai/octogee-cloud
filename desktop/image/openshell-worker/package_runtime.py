@@ -55,7 +55,7 @@ def assemble(inputs, target):
             names.append(name)
         subprocess.run([sys.executable, "-BS", "-m", "grpc_tools.protoc", "-I.",
                         "--python_out=runtime", "--grpc_python_out=runtime", *names],
-                       cwd=scratch, env={"PYTHONPATH": os.pathsep.join((str(tools), str(runtime)))}, check=True)
+                       cwd=scratch, env={"PYTHONPATH": os.pathsep.join((tools.name, runtime.name))}, check=True)
         for module in ("worker_runtime.py", "workspace_driver.py", "workspace_runtime.py"):
             shutil.copyfile(QUAL / module, runtime / module)
         for path in runtime.rglob("*"):
