@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -15,27 +16,36 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
-func serveConcurrentMockGatewayWS(conn net.Conn, onReq func(method string, params map[string]any) (bool, any, string, bool)) {
-	defer func() { _ = conn.Close() }()
-	br := bufio.NewReader(conn)
+func sendMockGatewayChallenge(conn net.Conn, br *bufio.Reader) error {
 	httpReq, err := http.ReadRequest(br)
 	if err != nil {
-		return
+		return err
 	}
 	wsKey := httpReq.Header.Get("Sec-WebSocket-Key")
 	h := sha1.Sum([]byte(wsKey + wsRFC6455GUID))
 	accept := base64.StdEncoding.EncodeToString(h[:])
-	_, _ = fmt.Fprintf(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+	if _, err := fmt.Fprintf(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept); err != nil {
+		return err
+	}
 
 	challenge, _ := json.Marshal(map[string]any{
 		"type":    "event",
 		"event":   "connect.challenge",
 		"payload": map[string]any{"nonce": "nonce-pool-test"},
 	})
-	_ = writeServerWSFrame(conn, 0x1, challenge)
+	return writeServerWSFrame(conn, 0x1, challenge)
+}
+
+func serveConcurrentMockGatewayWS(conn net.Conn, onReq func(method string, params map[string]any) (bool, any, string, bool)) {
+	defer func() { _ = conn.Close() }()
+	br := bufio.NewReader(conn)
+	if err := sendMockGatewayChallenge(conn, br); err != nil {
+		return
+	}
 
 	var writeMu sync.Mutex
 	var handlersWG sync.WaitGroup
@@ -299,6 +309,83 @@ func TestActiveSessionsAsksTheGatewayForLiveWorkOnly(t *testing.T) {
 	if _, err := rpc.ActiveSessions(context.Background(), "a"); err == nil {
 		t.Fatal("a payload without sessions read as idle")
 	}
+}
+
+func TestWakeProbeBlockedWrite(t *testing.T) {
+	id, err := GenerateDeviceIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		var dials atomic.Int32
+		private, peer := net.Pipe()
+		rpc := NewGatewayRPCClient(GatewayRPCOptions{
+			URL: "ws://pipe.local:18789", Token: "fixture", Identity: &id,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				if dials.Add(1) == 2 {
+					return private, nil
+				}
+				c, s := net.Pipe()
+				go serveMockGatewayWS(s, OpenClawProtocolVersion, func(method string, params map[string]any) (bool, any, string) {
+					if method != "channels.status" {
+						return false, nil, "unexpected " + method
+					}
+					accounts := map[string]any{}
+					if params["channel"] == "mattermost" {
+						accounts["mattermost"] = []any{map[string]any{
+							"accountId": "alice-coach", "connected": true, "running": true, "lifecycle": "ready", "lastConnectedAt": 12345,
+						}}
+					}
+					return true, map[string]any{"channelAccounts": accounts}, ""
+				})
+				return c, nil
+			},
+		})
+		defer func() { _ = rpc.Close(); synctest.Wait() }()
+		defer peer.Close()
+		required := func() {
+			t.Helper()
+			if _, err := rpc.ChannelsStatus(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if gen := rpc.ChannelsStatusConnectionGeneration(); gen != 1 {
+				t.Fatalf("required status connection changed to generation %d", gen)
+			}
+		}
+		required()
+		var probes wakeCoachProbes
+		probe := func() int64 { return probes.connectedAt(t.Context(), rpc, "alice", "assignment-a") }
+		done := make(chan int64, 1)
+		start := time.Now()
+		if err := peer.SetDeadline(start.Add(2 * wakeProbeTimeout)); err != nil {
+			t.Fatal(err)
+		}
+		go func() { done <- probe() }()
+		if err := sendMockGatewayChallenge(peer, bufio.NewReader(peer)); err != nil {
+			t.Fatal(err)
+		}
+		// Consume just the first byte of the authentication frame. net.Pipe
+		// cannot complete the header write while the rest remains unread.
+		var first [1]byte
+		if n, err := peer.Read(first[:]); err != nil || n != 1 || first[0] != 0x81 {
+			t.Fatalf("expected start of authentication frame, got %x (%v)", first[:n], err)
+		}
+		required()
+		if time.Since(start) >= wakeProbeTimeout {
+			t.Fatal("required status call stalled behind authentication")
+		}
+		if got := <-done; got != 0 || time.Since(start) != wakeProbeTimeout {
+			t.Fatalf("blocked probe returned %d after %s", got, time.Since(start))
+		}
+		synctest.Wait()
+		if n, err := peer.Read(first[:]); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("private socket still open after deadline: read %d bytes (%v)", n, err)
+		}
+		if got := probe(); got != 12345 || dials.Load() != 3 {
+			t.Fatalf("expected a fresh probe after timeout, got %d with %d dials", got, dials.Load())
+		}
+		required()
+	})
 }
 
 func TestWakeProbeDoesNotInterruptChannelStatus(t *testing.T) {
