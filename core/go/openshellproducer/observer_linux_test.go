@@ -489,3 +489,85 @@ func TestLiveDrainAfterRefusal(t *testing.T) {
 		})
 	}
 }
+
+func TestLiveClockFailureReservesSequence(t *testing.T) {
+	for _, kind := range []string{"unstable", "offset"} {
+		t.Run(kind, func(t *testing.T) {
+			src, err := OpenSource(privateDir(t), "node")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer src.Close()
+			fact := Transition{TenantID: "a", BuilderID: "b", PlacementID: "p", Epoch: 1, WorkloadID: "job", AttemptID: "x", Kind: usage.WorkloadStart}
+			src.clock = func() (clockReading, error) { return clockReading{1000, 100, 1000}, nil }
+			first, err := src.Record(fact)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fact.Kind = usage.WorkloadStop
+			next := fact
+			next.Kind = usage.WorkloadStart
+			next.AttemptID = "y"
+			measuring, release := make(chan struct{}), make(chan struct{})
+			calls := 0
+			src.clock = func() (clockReading, error) {
+				calls++
+				if calls == 1 {
+					close(measuring)
+					<-release
+				}
+				if kind == "offset" && calls == 1 {
+					return clockReading{6100, 200, 6100}, nil
+				}
+				if kind == "unstable" && calls <= 3 {
+					return clockReading{1100, 200, 1200}, nil
+				}
+				return clockReading{1200, 300, 1200}, nil
+			}
+			type result struct {
+				event usage.Event
+				err   error
+			}
+			record := func(f Transition, done chan<- result) {
+				e, err := src.Record(f)
+				done <- result{e, err}
+			}
+			assigned, competing := make(chan result, 1), make(chan result, 1)
+			go record(fact, assigned)
+			<-measuring
+			started := make(chan struct{})
+			go func() { close(started); record(next, competing) }()
+			<-started
+			close(release)
+			held, later := <-assigned, <-competing
+			expected := ErrClockUnstable
+			if kind == "offset" {
+				expected = ErrClockOffset
+			}
+			if held.err != expected || held.event.Sequence != 2 || held.event.MonotonicMS != 200 {
+				t.Fatal(held)
+			}
+			if later.err != ErrRetryRequired || later.event.Sequence != 0 {
+				t.Fatal("waiting record stole unresolved sequence", later)
+			}
+			if err := src.Retry(first); err != nil {
+				t.Fatal("lost earlier replay", err)
+			}
+			changed := held.event
+			changed.AttemptID = "other"
+			if err := src.Retry(changed); err == nil {
+				t.Fatal("replaced reservation with conflicting retry")
+			}
+			if _, err := src.Record(next); err != ErrRetryRequired {
+				t.Fatal("reservation lost before exact retry")
+			}
+			if err := src.Retry(held.event); err != nil {
+				t.Fatal(err)
+			}
+			resumed, err := src.Record(next)
+			if err != nil || resumed.Sequence != 3 {
+				t.Fatal(resumed, err)
+			}
+		})
+	}
+}

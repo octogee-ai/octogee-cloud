@@ -27,10 +27,12 @@ type Transition struct {
 	WorkloadID, SessionID, AttemptID, Kind string
 }
 
+// Source owns one sequencing stream. Never copy an open Source.
 type Source struct {
-	clock   clockReader
-	journal *Journal
-	ready   chan struct{}
+	reserved usage.Event // protected by journal.mu, including while Retry verifies the clock
+	clock    clockReader
+	journal  *Journal
+	ready    chan struct{}
 }
 
 func bootID() (string, error) {
@@ -41,6 +43,10 @@ func bootID() (string, error) {
 	}
 	return id, nil
 }
+
+// ErrRetryRequired leaves the incoming transition unassigned. The owner
+// must retry the earlier unresolved event before admitting another one.
+var ErrRetryRequired = errors.New("earlier TEST observation needs retry")
 
 // ErrClockUnstable means no reliable UTC offset was observed. Retain the
 // returned transition and use Retry before recording further activity.
@@ -124,6 +130,12 @@ func (s *Source) Record(t Transition) (usage.Event, error) {
 	j := s.journal
 	j.mu <- struct{}{}
 	defer j.unlock()
+	if j.failed {
+		return row, errStorage
+	}
+	if s.reserved.Sequence != 0 {
+		return row, ErrRetryRequired
+	}
 	elapsed, anchor, err := s.clock.sample()
 	last := j.tail()
 	if err != nil && err != ErrClockUnstable {
@@ -147,9 +159,14 @@ func (s *Source) Record(t Transition) (usage.Event, error) {
 		if usage.Validate(row) != nil {
 			return usage.Event{}, errInvalid
 		}
+		s.reserved = row
 		return row, err
 	}
-	return row, s.save(row)
+	err = s.save(row)
+	if errors.Is(err, ErrFull) {
+		s.reserved = row
+	}
+	return row, err
 }
 
 func (s *Source) save(row usage.Event) error {
@@ -171,11 +188,22 @@ func (s *Source) Retry(row usage.Event) error {
 	if !activity(row.Kind) {
 		return errInvalid
 	}
+	// Compare before verifying the clock. Retry can resolve a provisional
+	// first UTC stamp, but its caller must supply the exact original event.
 	last := s.journal.tail()
+	if s.reserved.Sequence != 0 && row.Sequence > last.Last && row != s.reserved {
+		return errInvalid
+	}
 	if err := s.clock.verify(&row, &last); err != nil {
 		return err
 	}
-	return s.save(row)
+	if err := s.save(row); err != nil {
+		return err
+	}
+	if row.Sequence == s.reserved.Sequence {
+		s.reserved = usage.Event{}
+	}
+	return nil
 }
 
 func (read clockReader) verify(e *usage.Event, retry *cursor) error {

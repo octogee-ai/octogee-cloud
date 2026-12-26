@@ -64,10 +64,12 @@ type allocations struct {
 
 // Never join controller evidence into a worker's clock or deduplication
 // domain. Read both sources in the same snapshot and share the replay cap.
-func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int) (allocations, error) {
+func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, overlaps []string) (allocations, error) {
 	var a allocations
 	rows, err := tx.Query(ctx, `
- SELECT (p.body->>'reservedAt')::timestamptz, a.started_at, a.stopped_at, a.retry_only,
+ WITH conflicts AS (SELECT DISTINCT unnest($4::text[]) AS placement)
+ SELECT (p.body->>'reservedAt')::timestamptz, a.started_at, a.stopped_at,
+    a.retry_only OR c.placement IS NOT NULL,
     (a.disputed AND NOT a.retry_only) OR
     (a.placement,a.tenant,a.builder,a.worker,a.epoch::text) IS DISTINCT FROM
     (p.body->>'placementId',p.body->>'tenantId',p.body->>'builderId',p.body->>'workerId',p.body->>'epoch') OR
@@ -81,17 +83,18 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int) (
         NOT a.removing OR (p.body->>'fencedAt') IS NULL OR
         a.stopped_at < (p.body->>'fencedAt')::timestamptz OR a.stopped_at > clock_timestamp()))
  FROM openshell_test.allocations a JOIN openshell_test.placements p ON p.id=a.placement
+ LEFT JOIN conflicts c ON c.placement=a.placement
  WHERE a.tenant=$1 AND a.builder=$2
-    AND (a.creating OR a.started_at IS NOT NULL OR p.body->>'confirmedAt' IS NOT NULL)
- LIMIT $3`, q.TenantID, q.BuilderID, limit+1)
+    AND (a.creating OR a.started_at IS NOT NULL OR p.body->>'confirmedAt' IS NOT NULL OR c.placement IS NOT NULL)
+ LIMIT $3`, q.TenantID, q.BuilderID, limit+1, overlaps)
 	if err != nil {
 		return a, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var reserved, start, stop *time.Time
-		var retryOnly, unreliable bool
-		if err := rows.Scan(&reserved, &start, &stop, &retryOnly, &unreliable); err != nil {
+		var uncertain, unreliable bool
+		if err := rows.Scan(&reserved, &start, &stop, &uncertain, &unreliable); err != nil {
 			return a, err
 		}
 		a.facts++
@@ -104,11 +107,11 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int) (
 		switch {
 		case reserved != nil && reserved.UnixMilli() >= q.ToMS:
 			continue
-		// A retry makes the exact duration uncertain. A trustworthy
-		// removal still proves occupancy ended by that observation.
+		// A retry or second source makes the exact duration uncertain.
+		// A trustworthy removal still bounds the affected periods.
 		case !unreliable && stop != nil && stop.UnixMilli() <= q.FromMS:
 			continue
-		case start == nil || unreliable || retryOnly:
+		case start == nil || unreliable || uncertain:
 			a.pending++
 		case start.UnixMilli() >= q.ToMS:
 			continue

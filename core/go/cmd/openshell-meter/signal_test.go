@@ -67,10 +67,7 @@ func TestShutdownDuringForward(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg.BootID = strings.TrimSpace(string(raw))
-		cfg.Observer = &observerConfig{Socket: dir + "/waiting", UID: 59244}
-		if cfg.Observer.UID == uint32(os.Geteuid()) {
-			cfg.Observer.UID++
-		}
+		cfg.Observer = testObserver(dir + "/waiting")
 		// A pending batch forces the live observer through its startup drain.
 		// The isolated resolver below sends SIGTERM while collection is active.
 		journal, err := producer.Open(cfg.JournalDir, cfg.WorkerID, cfg.BootID)

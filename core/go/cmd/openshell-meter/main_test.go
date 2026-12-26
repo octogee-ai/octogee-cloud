@@ -91,9 +91,17 @@ func TestCorrectInitialMeterIdentity(t *testing.T) {
 	defer j.Close()
 }
 
+func testObserver(socket string) *observerConfig {
+	uid := uint32(59244)
+	if uid == uint32(os.Geteuid()) {
+		uid++
+	}
+	return &observerConfig{Socket: socket, UID: uid}
+}
+
 func TestObserverNeverAcceptsBatchInput(t *testing.T) {
 	dir := t.TempDir()
-	c := config{WorkerID: "node", BootID: "boot", JournalDir: dir + "/queue", CAFile: dir + "/missing", CertFile: dir + "/cert", KeyFile: dir + "/key", Observer: &observerConfig{Socket: dir + "/socket", UID: 59244}}
+	c := config{WorkerID: "node", BootID: "boot", JournalDir: dir + "/queue", CAFile: dir + "/missing", CertFile: dir + "/cert", KeyFile: dir + "/key", Observer: testObserver(dir + "/socket")}
 	if err := os.Mkdir(c.JournalDir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -115,6 +123,10 @@ func TestObserverNeverAcceptsBatchInput(t *testing.T) {
 	}
 	if err := runObserver(); !errors.Is(err, errReadCA) {
 		t.Fatal("expected missing CA", err)
+	}
+	c.Observer.UID = uint32(os.Geteuid())
+	if err := runObserver(); err != invalid {
+		t.Fatal("expected same UID rejection", err)
 	}
 	c.Observer.UID = 59243
 	if err := runObserver(); err != invalid {

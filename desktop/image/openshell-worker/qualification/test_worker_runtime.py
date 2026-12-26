@@ -43,7 +43,7 @@ class OfflineInitialization(TestCase):
                     db.execute("UPDATE objects SET payload=?", (default.SerializeToString(),))
 
                 def response(timeout):
-                    if fault.endswith("after") or not fault:
+                    if fault.endswith("after") or fault in ("teardown", ""):
                         marker = workspace(name, "stable-id")
                         db.execute("""INSERT INTO objects(id,object_type,name,payload,created_at_ms,updated_at_ms)
                                    VALUES('stable-id','workspace',?,?,0,0)""", (name, marker.SerializeToString()))
@@ -57,43 +57,63 @@ class OfflineInitialization(TestCase):
                 channel.unary_unary.return_value.future.return_value.result.side_effect = response
                 proc.poll.return_value = None
                 yield channel, proc, pin.identity
+                if fault == "teardown":
+                    signal.raise_signal(signal.SIGTERM)
 
         self.enterContext(mock.patch.object(runtime, "gateway", gateway))
         self.enterContext(mock.patch.object(worker_runtime, "binding", return_value={"worker": "alpha"}))
-        for case in ("timeout-before", "cancel-before", "timeout-after", "cancel-after"):
+        for case in ("timeout-before", "cancel-before", "timeout-after", "cancel-after", "teardown"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, \
                     mock.patch.object(worker_runtime.worker, "STATE", Path(tmp)):
                 data = Path(tmp) / "data"
                 data.mkdir(mode=0o700)
                 args = (Path(tmp), "alpha", name)
                 fault = case
-                with worker_runtime.cancellation() as check, self.assertRaises(
+                with worker_runtime.cancellation() as check, redirect_stdout(io.StringIO()) as output, self.assertRaises(
                     TimeoutError if case.startswith("timeout") else worker_runtime.Stopping
                 ):
-                    worker_runtime.initialize(*args, check)
+                    worker_runtime.initialize(*args, check=check)
                 # Failures leave no published database and preserve the staged inode.
-                self.assertFalse((data / "gateway.db").exists())
-                pending = next(data.rglob("gateway.db"))
+                self.assertEqual(os.listdir(data), [".preparing-" + name])
+                self.assertEqual(output.getvalue(), "")
+                pending = data / (".preparing-" + name) / "gateway.db"
                 original = pending.stat()
                 fault = ""
+                if case.endswith("after"):
+                    # A committed marker needs no RPC on recovery. Cancel on
+                    # the last directory sync before it would become visible.
+                    sync = os.fsync
+                    staging = pending.parent.stat()
+
+                    def interrupt(fd):
+                        sync(fd)
+                        if os.path.samestat(os.fstat(fd), staging):
+                            signal.raise_signal(signal.SIGTERM)
+
+                    with (worker_runtime.cancellation() as check, mock.patch.object(os, "fsync", interrupt),
+                          redirect_stdout(io.StringIO()) as output, self.assertRaises(worker_runtime.Stopping)):
+                        worker_runtime.initialize(*args, check=check, recover=True)
+                    self.assertEqual(os.listdir(data), [pending.parent.name])
+                    self.assertEqual(output.getvalue(), "")
+                    self.assertTrue(os.path.samestat(original, pending.stat()))
                 with self.assertRaises(ValueError):
-                    worker_runtime.initialize(Path(tmp), "alpha", "other-marker", lambda: None, recover=True)
+                    worker_runtime.initialize(Path(tmp), "alpha", "other-marker", check=lambda: None, recover=True)
                 with closing(sqlite3.connect(pending, isolation_level=None)) as db:
                     db.execute("""INSERT INTO objects(id,object_type,name,payload,created_at_ms,updated_at_ms)
                                    VALUES('unknown','workspace','unexpected',X'00',0,0)""")
                     with self.assertRaises(ValueError):
-                        worker_runtime.initialize(*args, lambda: None, recover=True)
+                        worker_runtime.initialize(*args, check=lambda: None, recover=True)
                     self.assertEqual(db.execute("DELETE FROM objects WHERE id='unknown'").rowcount, 1)
                 for attempt in range(2):
                     with redirect_stdout(io.StringIO()) as output:
-                        worker_runtime.initialize(*args, lambda: None, recover=True)
+                        worker_runtime.initialize(*args, check=lambda: None, recover=True)
                     self.assertEqual(json.loads(output.getvalue()), {"sentinelName": name, "sentinelId": "stable-id"})
                 published = data / "realm-stable-id/gateway.db"
                 self.assertTrue(os.path.samestat(original, published.stat()))
                 with closing(sqlite3.connect(published, isolation_level=None)) as db:
                     db.execute("DELETE FROM objects WHERE id='stable-id'")
                     with self.assertRaises(ValueError):
-                        worker_runtime.initialize(*args, lambda: None, recover=True)
+                        worker_runtime.initialize(*args, check=lambda: None, recover=True)
                     self.assertEqual(db.execute("SELECT id FROM objects").fetchall(), [("default-id",)])
 
 

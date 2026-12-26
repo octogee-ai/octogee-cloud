@@ -451,12 +451,7 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 		return empty, err
 	}
 	defer rollbackUsage(ctx, tx)
-	const historyLimit = 50000
-	owned, err := readAllocations(ctx, tx, q, historyLimit)
-	if err != nil {
-		return empty, err
-	}
-	maxEvents := historyLimit - owned.facts
+	const maxEvents = 50000
 	// Resolve stop eligibility against the placement in this snapshot,
 	// including a concurrent fence which committed after ingestion.
 	// Count on the same snapshot to reserve a single contiguous replay
@@ -497,6 +492,7 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	}
 	defer rows.Close()
 	var events []usage.Event
+	var overlaps []string
 	var blocked, gap, lateStart, duplicateSource bool
 	var expiry, fence string
 	var count int
@@ -512,16 +508,19 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 		if err := rows.Scan(&count, event, &blocked, &gap, &lateStart, &expiry, &fence, &duplicateSource); err != nil {
 			return empty, err
 		}
-		if count > maxEvents || len(events) > count {
+		if count > maxEvents || len(events)+len(overlaps) > count {
 			return empty, ErrReportLimit
 		}
-		// A downlevel writer can bypass Collect's observer check during a
-		// rollout. Never sum both clocks for the same placement.
+		// A downlevel collector can bypass the source check. Keep its
+		// sequence and replay cost, but never sum the two clocks. The
+		// controller marks the affected placement pending only once.
 		if duplicateSource {
-			return empty, pool.ErrConflict
+			overlaps = append(overlaps, event.PlacementID)
+			events = events[:len(events)-1]
+			continue
 		}
-		if len(events) == 1 && count > 1 {
-			events = make([]usage.Event, 1, count)
+		if len(events) == 1 && count-len(overlaps) > 1 {
+			events = make([]usage.Event, 1, count-len(overlaps))
 			events[0] = *event
 		}
 		if lateStart {
@@ -540,8 +539,12 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	if err := rows.Err(); err != nil {
 		return empty, err
 	}
-	if len(events) != count {
+	if len(events)+len(overlaps) != count {
 		return empty, pool.ErrConflict
+	}
+	owned, err := readAllocations(ctx, tx, q, maxEvents-count, overlaps)
+	if err != nil {
+		return empty, err
 	}
 	r, err := usage.ProjectWithQuarantine(events, q, pending)
 	if err != nil {

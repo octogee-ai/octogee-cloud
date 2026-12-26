@@ -116,6 +116,7 @@ def initialize(private, worker_id, name, check, *, recover=False):
         staging = ".preparing-" + name
         contents = os.listdir(data)
         if recover:
+            check()
             worker.require(len(contents) == 1)
             entry = contents[0]
             worker.require(entry == staging or entry.startswith("realm-"))
@@ -152,6 +153,9 @@ def initialize(private, worker_id, name, check, *, recover=False):
             check_realm(data, child, entry)
             worker.require(os.listdir(data) == [entry])
             os.fsync(child)
+            # An existing marker may need no RPC. Honor cancellation up to
+            # publication, then complete the parent sync and report the ID.
+            check()
             if entry == staging:
                 runtime.rollback_ops["move"](data, entry, data, final)
             check_realm(data, child, final)

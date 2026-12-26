@@ -70,16 +70,42 @@ func TestControllerAllocationLifecycle(t *testing.T) {
 	// A retracted stop must not turn an interval of unknown occupancy into usage.
 	requireOK(t, resumed.Recheck(ctx, p.PlacementID, 0))
 	check(resumed, q, 1, 0)
+}
 
-	// A downlevel collector has no source check. A retry from the
-	// previous binary must never add time on this controller's placement.
-	resumed.mustExec(t, ctx, "INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest) VALUES ('node', 'boot', $1, 2, 2)", external.UnixMS)
+// Two successive reservations belong to one Builder. A downlevel collector
+// persisted a second clock for only the first of them.
+func TestAllocationLegacyConflictWindow(t *testing.T) {
+	ctx := t.Context()
+	s, err := NewWithAllocationMeter(ctx, configured(t).db, testRoutes(), true)
+	requireOK(t, err)
+	attachFixture(t, s, t.TempDir())
+	roundTrip(t, s, 1, true)
+	roundTrip(t, s, 2, true)
+	first, err := s.Inspect(ctx, request(1).PlacementID)
+	requireOK(t, err)
+	second, err := s.Inspect(ctx, request(2).PlacementID)
+	requireOK(t, err)
+	p := first.Placement
+	q := usage.Query{Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, FromMS: first.RemovedAt.UnixMilli(), ToMS: second.RemovedAt.UnixMilli() + 1}
+	external := usage.Event{Version: 1, Environment: q.Environment, TenantID: p.TenantID, BuilderID: p.BuilderID, WorkerID: p.WorkerID, PlacementID: p.PlacementID, Epoch: int64(p.Epoch), AttemptID: "legacy", BootID: "boot", Sequence: 1, Kind: usage.AllocationStart, UnixMS: p.ReservedAt.UnixMilli()}
+
+	s.mustExec(t, ctx, "INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest) VALUES ('node', 'boot', $1, 2, 2)", external.UnixMS)
 	last := external
 	last.Sequence, last.Kind, last.UnixMS, last.MonotonicMS = 2, usage.AllocationStop, external.UnixMS+1, 1
-	resumed.mustExec(t, ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
 	VALUES('node','boot',1,'owner','builder',0,$1),('node','boot',2,'owner','builder',1,$2)`, external, last)
-	if _, err := resumed.Report(ctx, q); !errors.Is(err, pool.ErrConflict) {
-		t.Fatal("legacy collector overrode controller evidence", err)
+	expected := second.RemovedAt.UnixMilli() - second.Placement.ConfirmedAt.UnixMilli()
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.AllocatedMS != expected || expected <= 0 {
+		t.Fatal("legacy source blocked later usage", r, err)
+	}
+	q.FromMS = p.ReservedAt.UnixMilli()
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.AllocatedMS != expected {
+		t.Fatal("conflicting clocks should count once as pending", r, err)
+	}
+	q.ToMS = q.FromMS
+	q.FromMS -= 1000
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.AllocatedMS != 0 {
+		t.Fatal("legacy source blocked earlier usage", r, err)
 	}
 }
 
