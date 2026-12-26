@@ -295,6 +295,11 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 		return nil, err
 	}
 	for _, row := range rows {
+		// A Builder can boot and report on shutdown before cutover. Its allocation
+		// authorizes local stores, but user anchors still belong to the source.
+		if gen != nil && ownsAgent(s.slug, row.AgentID) && (u.Gateway == nil || u.Gateway.GatewayID != b.GatewayID || a == nil || a.State != "serving" && a.State != "quiescing") {
+			return nil, errAnchorDenied
+		}
 		key := anchorKey(row)
 		prior, known := existing[key]
 		if known && (prior.StoreID != row.StoreID || prior.Schema != row.Schema) || !known && shared && a.State != "serving" {
