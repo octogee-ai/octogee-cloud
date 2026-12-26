@@ -5,6 +5,7 @@ WORKDIR /src
 COPY core/go/openshelltrust/*.go ./openshelltrust/
 COPY core/go/go.mod core/go/go.sum ./
 COPY core/go/openshellusage/*.go ./openshellusage/
+COPY core/go/openshellpool/*.go ./openshellpool/
 COPY core/go/openshellproducer/*.go ./openshellproducer/
 COPY core/go/cmd/openshell-meter/*.go ./cmd/openshell-meter/
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} GOPROXY=off \

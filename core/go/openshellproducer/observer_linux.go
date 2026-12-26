@@ -327,17 +327,24 @@ func checkSocket(path string, uid uint32) error {
 	if !ValidObserverSocket(path) {
 		return errInvalid
 	}
-	for p := path; ; p = filepath.Dir(p) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Sys().(*syscall.Stat_t).Uid != uid || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm()&0007 != 0 {
+		return errInvalid
+	}
+	return checkParent(filepath.Dir(path), uid)
+}
+
+func checkParent(dir string, uid uint32) error {
+	for p := dir; ; p = filepath.Dir(p) {
 		info, err := os.Lstat(p)
 		if err != nil {
 			return err
 		}
 		owner := info.Sys().(*syscall.Stat_t).Uid
-		if p == path {
-			if owner != uid || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm()&0007 != 0 {
-				return errInvalid
-			}
-		} else if !info.IsDir() || owner != 0 && owner != uid || info.Mode().Perm()&0022 != 0 && (p == filepath.Dir(path) || info.Mode()&os.ModeSticky == 0) {
+		if !info.IsDir() || owner != 0 && owner != uid || info.Mode().Perm()&0022 != 0 && (p == dir || info.Mode()&os.ModeSticky == 0) {
 			return errInvalid
 		}
 		if p == "/" {

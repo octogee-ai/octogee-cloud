@@ -6,6 +6,7 @@ on:
       - '.github/workflows/openshell-infrastructure.yml'
       - 'terraform/openshell-test/**'
       - 'charts/openshell-pool/**'
+      - 'charts/openshell-collection/**'
       - 'core/go/cmd/openshell-pool/**'
       - 'core/go/cmd/openshell-meter/**'
       - 'desktop/image/openshell-worker/**'
@@ -78,6 +79,8 @@ jobs:
           bash check-retirement.sh
       - name: Exercise disabled and enabled chart
         run: |
+          helm lint --strict charts/openshell-collection
+          ruby charts/openshell-collection/checks/render_test.rb
           helm lint --strict charts/openshell-pool
           POOL_FIXTURE_PATH="$RUNNER_TEMP/pool.json" ruby charts/openshell-pool/checks/render_test.rb
       - name: Verify isolated meter without credentials
