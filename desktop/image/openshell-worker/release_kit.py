@@ -15,6 +15,7 @@ import uuid
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.x509.oid import ExtendedKeyUsageOID as EKU, NameOID
 
 HERE = Path(__file__).resolve().parent
@@ -23,6 +24,7 @@ if __name__ == "__main__":
         sys.exit("Use isolated Python with -IB.")
     sys.path.insert(0, str(HERE))
 
+import package_runtime
 import runtime_entry
 import worker
 
@@ -67,6 +69,34 @@ def compare(first, second):
 
 def verify_release(runtime, expected):
     worker.require(hashlib.sha256(encode(material(runtime))).hexdigest() == expected)
+
+
+def review_request(manifest, revision, toolchain):
+    # These two identifiers are supplied by the operator. The reviewer
+    # authenticates their provenance before signing the complete request.
+    worker.require(re.fullmatch("[0-9a-f]{40}", revision))
+    worker.require(re.fullmatch("[0-9a-f]{64}", toolchain))
+    return encode(dict(scope="octogee/openshell/test/workspace-entry-review/v1",
+                       sourceRevision=revision, packagingImageSHA256=toolchain,
+                       gatewayArchiveSHA256=package_runtime.GATEWAY,
+                       manifestSHA256=hashlib.sha256(encode(manifest)).hexdigest(),
+                       manifest=manifest))
+
+
+def verify_review(runtime, revision, toolchain, reviewer, signature):
+    # Trust comes only from the separately provisioned reviewer key.
+    # Reconstruct the exact signed bytes instead of parsing a supplied claim.
+    worker.require(re.fullmatch("[0-9a-f]{64}", reviewer))
+    key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(reviewer))
+    fd = os.open(signature, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        worker.require(stat.S_ISREG(info.st_mode) and info.st_size == 64)
+        raw = os.read(fd, 65)
+    finally:
+        os.close(fd)
+    worker.require(len(raw) == 64)
+    key.verify(raw, review_request(material(runtime), revision, toolchain))
 
 
 def validate_inputs(spec):
@@ -202,26 +232,42 @@ def private_opener(path, flags):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for op in ("compare", "verify", "prepare", "check"):
+    for op in ("compare", "verify", "request-review", "verify-review", "prepare", "check"):
         command = commands.add_parser(op)
-        if op == "compare":
+        if op in ("compare", "request-review"):
             command.add_argument("first", type=Path)
             command.add_argument("second", type=Path)
-        elif op == "verify":
+        elif op in ("verify", "verify-review"):
             command.add_argument("runtime", type=Path)
-            command.add_argument("manifest_sha256")
+            if op == "verify":
+                command.add_argument("manifest_sha256")
         else:
             command.add_argument("binding", type=Path)
             command.add_argument("directory", type=Path)
             if op == "check":
                 command.add_argument("admin_sha256")
+        if op in ("request-review", "verify-review"):
+            command.add_argument("source_revision")
+            command.add_argument("packaging_image_sha256")
+        if op == "verify-review":
+            command.add_argument("reviewer_public_key_hex")
+            command.add_argument("signature", type=Path)
     args = parser.parse_args()
-    if args.command == "compare":
-        print(encode(compare(args.first.absolute(), args.second.absolute())).decode(), end="")
+    if args.command in ("compare", "request-review"):
+        manifest = compare(args.first.absolute(), args.second.absolute())
+        if args.command == "compare":
+            sys.stdout.buffer.write(encode(manifest))
+        else:
+            sys.stdout.buffer.write(review_request(manifest, args.source_revision, args.packaging_image_sha256))
+        return
+    if args.command == "verify-review":
+        verify_review(args.runtime.absolute(), args.source_revision, args.packaging_image_sha256,
+                      args.reviewer_public_key_hex, args.signature)
+        print("Reviewer signature matches this workspace entry candidate. Activation still requires a separate launcher pin.")
         return
     if args.command == "verify":
         verify_release(args.runtime.absolute(), args.manifest_sha256)
-        print("Reviewed manifest matches. Activation still requires a separate launcher pin.")
+        print("Manifest digest matches. Reviewer approval has not been checked.")
         return
     spec = record(args.binding.read_bytes())
     directory = args.directory.absolute()
