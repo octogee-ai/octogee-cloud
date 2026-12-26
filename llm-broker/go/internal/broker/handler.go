@@ -1035,6 +1035,10 @@ func (h *BrokerHandler) handleV1Proxy(w http.ResponseWriter, r *http.Request) {
 		}
 		effProjectedUsd := requestedChargeUsd
 		if capTokens, capProj, capped := h.computeAffordableMaxTokens(r.Context(), r.Method, pathname, meta, record, *providerKey, grant, rail, gate, ownerKey); capped {
+			if capTokens < 1 || (meta.MaxOutputTokens != nil && float64(capTokens) <= meta.ThinkingBudgetTokens) {
+				admissionGate = deniedNoBalancePath().Decision
+				return nil
+			}
 			injectedMaxOutputTokens = &capTokens
 			effProjectedUsd = capProj
 		}
@@ -1290,10 +1294,11 @@ func (h *BrokerHandler) sendGateDenied(w http.ResponseWriter, record model.Model
 }
 
 type requestMetadata struct {
-	Model           string
-	CacheWriteTTL   model.AnthropicCacheWriteTTL
-	MaxOutputTokens *float64
-	BodyBytes       int
+	Model                string
+	CacheWriteTTL        model.AnthropicCacheWriteTTL
+	MaxOutputTokens      *float64
+	ThinkingBudgetTokens float64
+	BodyBytes            int
 }
 
 func readRequestMetadata(body []byte) requestMetadata {
@@ -1324,6 +1329,9 @@ func readRequestMetadata(body []byte) requestMetadata {
 				}
 			}
 		}
+	}
+	if thinking, ok := rec["thinking"].(map[string]any); ok {
+		meta.ThinkingBudgetTokens, _ = model.AsFiniteFloat64(thinking["budget_tokens"])
 	}
 	if containsOneHourCacheControl(parsed) {
 		meta.CacheWriteTTL = model.CacheWrite1h
@@ -1431,6 +1439,7 @@ func maxOmittedOutputTokens(provider model.ModelBrokerProvider, modelID string) 
 
 // computeAffordableMaxTokens returns the output limit to forward when the
 // remaining budget cannot cover the one requested, or when none was sent.
+// Zero means the budget no longer covers any output.
 func (h *BrokerHandler) computeAffordableMaxTokens(
 	ctx context.Context,
 	method string,
@@ -1450,13 +1459,13 @@ func (h *BrokerHandler) computeAffordableMaxTokens(
 	if pathname != "/v1/messages" && pathname != chatCompletionsPath && pathname != "/v1/responses" {
 		return 0, 0, false
 	}
-	remainingCostUsd := 0.0
+	remainingCostUsd, known := 0.0, false
 	if !gate.Degrade {
 		remaining, bounded, err := h.remainingBudgetUsd(ctx, record, grant, rail, gate, ownerKey)
 		if err != nil && requested == nil || err == nil && !bounded {
 			return 0, 0, false
 		}
-		remainingCostUsd = remaining
+		remainingCostUsd, known = remaining, err == nil
 	}
 
 	var vPrices *VertexModelPriceTable
@@ -1474,11 +1483,12 @@ func (h *BrokerHandler) computeAffordableMaxTokens(
 		}
 		affordable = math.Min(affordable, float64(maxOmittedOutputTokens(record.Provider, meta.Model)))
 	} else {
+		if !known {
+			affordable = maxReservedOutputTokens
+		}
 		if affordable >= *requested {
 			return 0, 0, false
 		}
-		// Admission already covered this much.
-		affordable = math.Max(affordable, maxReservedOutputTokens)
 	}
 	proj := EstimateRequestReservationUsd(EstimateRequestReservationInput{
 		Provider:        record.Provider,

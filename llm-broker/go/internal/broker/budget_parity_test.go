@@ -562,6 +562,7 @@ func TestExplicitMaxTokensAboveAdmissionFloorLoweredToAffordable(t *testing.T) {
 		path     string
 		body     string
 		fields   []string
+		kept     map[string]float64
 		balance  float64
 		window   float64
 		freeTier bool
@@ -598,6 +599,26 @@ func TestExplicitMaxTokensAboveAdmissionFloorLoweredToAffordable(t *testing.T) {
 			name: "prepaid max_completion_tokens", provider: model.ProviderOpenAI, path: "/v1/chat/completions",
 			body:   `{"model":"gpt-6.3-astra","max_completion_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`,
 			fields: []string{"max_completion_tokens"}, balance: 3.50, status: http.StatusOK, minimum: 65536, maximum: 70000,
+		},
+		{
+			name: "prepaid small max_tokens beside a large max_output_tokens", provider: model.ProviderOpenAI, path: "/v1/responses",
+			body:   `{"model":"gpt-6.3-astra","max_tokens":1,"max_output_tokens":128000,"input":"hi"}`,
+			fields: []string{"max_output_tokens"}, kept: map[string]float64{"max_tokens": 1}, balance: 3.50, status: http.StatusOK, minimum: 65536, maximum: 70000,
+		},
+		{
+			name: "prepaid thinking budget within the lowered limit", provider: model.ProviderAnthropic, path: "/v1/messages",
+			body:   `{"model":"claude-opus-4-8","max_tokens":128000,"thinking":{"type":"enabled","budget_tokens":32000},"messages":[{"role":"user","content":"hi"}]}`,
+			fields: []string{"max_tokens"}, balance: 2.50, status: http.StatusOK, minimum: 65536, maximum: 90000,
+		},
+		{
+			name: "prepaid thinking budget above the lowered limit is refused", provider: model.ProviderAnthropic, path: "/v1/messages",
+			body:    `{"model":"claude-opus-4-8","max_tokens":128000,"thinking":{"type":"enabled","budget_tokens":100000},"messages":[{"role":"user","content":"hi"}]}`,
+			balance: 2.50, status: http.StatusPaymentRequired,
+		},
+		{
+			name: "free output keeps the requested limit", provider: model.ProviderOpenRouter, path: "/v1/chat/completions",
+			body:   `{"model":"google/gemma-4-31b-it:free","max_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`,
+			fields: []string{"max_tokens"}, balance: 0.05, status: http.StatusOK, minimum: 128000, maximum: 128000,
 		},
 		{
 			name: "prepaid extreme limit", provider: model.ProviderOpenAI, path: "/v1/chat/completions",
@@ -676,8 +697,13 @@ func TestExplicitMaxTokensAboveAdmissionFloorLoweredToAffordable(t *testing.T) {
 				}
 				return
 			}
-			if len(calls) != 1 || len(calls[0].fields) != len(tc.fields) {
-				t.Fatalf("forwarded = %v, want one request with %v", calls, tc.fields)
+			if len(calls) != 1 || len(calls[0].fields) != len(tc.fields)+len(tc.kept) {
+				t.Fatalf("forwarded = %v, want one request with %v and %v", calls, tc.fields, tc.kept)
+			}
+			for field, want := range tc.kept {
+				if got := calls[0].fields[field]; got != want {
+					t.Fatalf("%s = %v, want %v", field, got, want)
+				}
 			}
 			for _, field := range tc.fields {
 				limit := calls[0].fields[field]
@@ -704,51 +730,77 @@ func TestExplicitMaxTokensAboveAdmissionFloorLoweredToAffordable(t *testing.T) {
 	}
 }
 
-type balanceFailsAfterAdmission struct {
+type balanceAfterAdmission struct {
 	UsageStore
 	reads int
+	usd   float64
+	err   error
 }
 
-func (s *balanceFailsAfterAdmission) ReadBalance(ctx context.Context, ref model.BalanceLedgerRef) (float64, error) {
+func (s *balanceAfterAdmission) ReadBalance(ctx context.Context, ref model.BalanceLedgerRef) (float64, error) {
 	s.reads++
 	if s.reads > 1 {
-		return 0, errors.New("balance unavailable")
+		return s.usd, s.err
 	}
 	return s.UsageStore.ReadBalance(ctx, ref)
 }
 
-func TestExplicitMaxTokensForwardsAdmittedLimitWhenBalanceReadFails(t *testing.T) {
-	var limit float64
-	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var payload map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&payload)
-		limit, _ = payload["max_tokens"].(float64)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"ok","usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}}`))
-	})
-	h, ledger, _, cleanup := testBrokerEnv(t, upstream, func(_ *pgstore.InMemoryStateStore, tokens *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
-		owner := "u1"
-		deps.RequireOwnerGrants = true
-		deps.UsageStore = &balanceFailsAfterAdmission{UsageStore: deps.UsageStore}
-		tokens.PutToken("ogk_gw1_model", model.ModelBrokerTokenRecord{
-			GatewayID: "gw1", Provider: model.ProviderOpenAI, Purpose: model.PurposeModel, OwnerUID: &owner, SecretName: "agent-model-token",
+func TestExplicitMaxTokensFollowsBalanceChangeAfterAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		usd              float64
+		err              error
+		status           int
+		minimum, maximum float64
+	}{
+		{name: "unreadable balance uses the admitted limit", err: errors.New("balance unavailable"), status: http.StatusOK, minimum: 65536, maximum: 65536},
+		{name: "reduced balance lowers the limit further", usd: 1, status: http.StatusOK, minimum: 19000, maximum: 20000},
+		{name: "spent balance is refused", usd: 0, status: http.StatusPaymentRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var limits []float64
+			upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				limit, _ := payload["max_tokens"].(float64)
+				limits = append(limits, limit)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"ok","usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}}`))
+			})
+			h, ledger, _, cleanup := testBrokerEnv(t, upstream, func(_ *pgstore.InMemoryStateStore, tokens *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
+				owner := "u1"
+				deps.RequireOwnerGrants = true
+				deps.UsageStore = &balanceAfterAdmission{UsageStore: deps.UsageStore, usd: tc.usd, err: tc.err}
+				tokens.PutToken("ogk_gw1_model", model.ModelBrokerTokenRecord{
+					GatewayID: "gw1", Provider: model.ProviderOpenAI, Purpose: model.PurposeModel, OwnerUID: &owner, SecretName: "agent-model-token",
+				})
+			})
+			defer cleanup()
+			ctx, now := t.Context(), h.now()
+			if _, err := ledger.AdjustBalance(ctx, model.AdjustBalanceInput{OwnerUID: "u1", DeltaUsd: 3.50, IdempotencyKey: "bal", NowMs: now}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ledger.PutOwnerGrant(ctx, "u1", model.OwnerModelBrokerGrant{Rail: PrepaidBalanceRailID, PriceMultiplier: new(1.25)}, now); err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.3-astra","max_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`))
+			req.Header.Set("Authorization", "Bearer ogk_gw1_model")
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d (%s), want %d", rec.Code, rec.Body.String(), tc.status)
+			}
+			if tc.status != http.StatusOK {
+				if len(limits) != 0 {
+					t.Fatalf("refused request reached upstream: %v", limits)
+				}
+				return
+			}
+			if len(limits) != 1 || limits[0] < tc.minimum || limits[0] > tc.maximum {
+				t.Fatalf("forwarded limits = %v, want one in %v..%v", limits, tc.minimum, tc.maximum)
+			}
 		})
-	})
-	defer cleanup()
-	ctx, now := t.Context(), h.now()
-	if _, err := ledger.AdjustBalance(ctx, model.AdjustBalanceInput{OwnerUID: "u1", DeltaUsd: 3.50, IdempotencyKey: "bal", NowMs: now}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ledger.PutOwnerGrant(ctx, "u1", model.OwnerModelBrokerGrant{Rail: PrepaidBalanceRailID, PriceMultiplier: new(1.25)}, now); err != nil {
-		t.Fatal(err)
-	}
-	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.3-astra","max_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`))
-	req.Header.Set("Authorization", "Bearer ogk_gw1_model")
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || limit != 65536 {
-		t.Fatalf("status = %d, forwarded max_tokens = %v, want 200 and 65536", rec.Code, limit)
 	}
 }
 
