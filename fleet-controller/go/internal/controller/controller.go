@@ -1110,7 +1110,11 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			// that predates this boot or came from a nonparticipating writer.
 			_, gated := report["coachReadyForBoot"]
 			fresh := rt.WakeReceiptCurrent() && number(rt.Heartbeat["lastHeartbeatAt"]) >= number(rt.VM["startedAt"])
-			if (!gated || fresh) && sameHeartbeat(rt.Heartbeat, report, nowFn().UnixMilli()) {
+			// An assigned guest reporting no mount can race a confirmation
+			// even if it was empty at poll start. Fence that observation in
+			// the database. Idle unassigned guests retain normal deduplication.
+			unmounted := gated && rt.HasWakeOwner() && rec.HasAssignment && len(rec.MountedCustomers) == 0
+			if !unmounted && (!gated || fresh) && sameHeartbeat(rt.Heartbeat, report, nowFn().UnixMilli()) {
 				return nil
 			}
 			prevKey := heartbeatWakeKey(rt.Heartbeat)

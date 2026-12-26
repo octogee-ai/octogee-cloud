@@ -134,15 +134,33 @@ func TestPostgresWakeCoach(t *testing.T) {
 	tick(start-1, slug, float64(0))
 	tick(now.UnixMilli()+15001, slug, float64(0))
 	tick("invalid", slug, float64(0))
-	// A delayed timeout or empty sample taken before confirmation cannot
-	// undo a newer positive probe, even on the same boot and assignment.
+	// The first poll samples a live Coach, then the second finds the
+	// workspace unmounted before either poll commits. Require a fresh
+	// probe in either completion order, even from an already empty roster.
+	// Advance the simulated poll clock beyond the database write stamp,
+	// but stay inside the normal 45-second deduplication window.
+	now = now.Add(10 * time.Second)
 	slow := snapshot()
+	unmounted := heartbeat.GatewayHeartbeatRecord{Status: "ready", HasAssignment: true}
+	for _, confirmationFirst := range []bool{true, false, true} {
+		confirm := snapshot()
+		positive := legacy
+		positive.CoachConfirmedAt = &start
+		lost := snapshot()
+		if confirmationFirst {
+			check(confirm.WriteHeartbeat(ctx, id, positive))
+		}
+		check(lost.WriteHeartbeat(ctx, id, unmounted))
+		if !confirmationFirst {
+			check(confirm.WriteHeartbeat(ctx, id, positive))
+		}
+		live := current()
+		if live.Heartbeat["coachReadyForBoot"] != float64(0) || len(live.Heartbeat["mountedCustomers"].([]any)) != 0 {
+			t.Errorf("unconfirmed overlap retained readiness (confirmationFirst=%v)", confirmationFirst)
+		}
+	}
 	tick(start, slug, float64(start))
-	timeout := legacy
-	timeout.CoachConfirmedAt = new(int64)
-	reject("delayed Coach timeout", slow, timeout)
-	reject("pre-confirmation empty roster", slow, heartbeat.GatewayHeartbeatRecord{Status: "ready", HasAssignment: true})
-
+	reject("unmount from before first mount", slow, unmounted)
 	tick(nil, "", float64(start))
 	// Two polls saw the same confirmed boot. An unmount must revoke the
 	// receipt in either completion order, even across a version refresh.
@@ -171,12 +189,15 @@ func TestPostgresWakeCoach(t *testing.T) {
 		}
 		tick(start, slug, float64(start))
 	}
-	unmounted := heartbeat.GatewayHeartbeatRecord{Status: "ready", HasAssignment: true}
 	// A real remount after the first unmount starts a new confirmation,
 	// even when boot, assignment and connection timestamp are identical.
 	delayed := snapshot()
 	check(snapshot().WriteHeartbeat(ctx, id, unmounted))
+	slow = snapshot()
 	tick(start, slug, float64(start))
+	timeout := legacy
+	timeout.CoachConfirmedAt = new(int64)
+	reject("delayed Coach timeout", slow, timeout)
 	reject("unmount from before reconfirmation", delayed, unmounted)
 
 	oldBoot = snapshot()
@@ -200,7 +221,11 @@ func TestPostgresWakeCoach(t *testing.T) {
 		return tx.Users.SetGatewayMirror(ctx, "u", nil, nil)
 	}))
 	tick(nil, "", nil)
+	idle := current().Revision
 	tick(nil, "", nil)
+	if current().Revision != idle {
+		t.Error("an idle unassigned guest rewrote an unchanged heartbeat")
+	}
 	vacant := snapshot()
 	assign("v", "bob")
 	conflict := snapshot() // Registry still names the previous occupant.

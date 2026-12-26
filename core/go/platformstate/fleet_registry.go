@@ -300,17 +300,17 @@ func (r *FleetRegistryRepo) writeHeartbeat(ctx context.Context, gatewayID string
 	return nil
 }
 
-// A registry revision is unique even if two confirmations share the same
-// millisecond. Carry the original generation through ordinary refreshes.
-func (r *FleetRegistryRecord) wakeGeneration() string {
-	boot, _ := r.Heartbeat["coachReadyForBoot"].(float64)
-	if boot <= 0 || boot != r.VM["startedAt"] || !r.WakeReceiptCurrent() || !r.WakeOwnerMatches() {
+// WakeGeneration identifies one mount, including the time before its first
+// confirmation. The initial boot and assignment fingerprint is stable across
+// polls. Each unmount rotates it to a unique registry revision.
+func (r *FleetRegistryRecord) WakeGeneration() string {
+	if !r.HasWakeOwner() {
 		return ""
 	}
-	if generation, _ := r.Heartbeat["coachGeneration"].(string); generation != "" {
+	if generation, _ := r.Heartbeat["coachGeneration"].(string); generation != "" && r.WakeOwnerMatches() {
 		return generation
 	}
-	return r.Revision // First refresh of a receipt from an older writer.
+	return r.WakeAssignment
 }
 
 // Lock the registry before inspecting ownership. The gateway lock excludes
@@ -331,8 +331,8 @@ func (r *FleetRegistryRepo) lockWakeTarget(ctx context.Context, id string) (bool
 }
 
 // RecordWakeHeartbeat reads the assignment in a fresh statement after the
-// lock wait. A late unmount may revoke a refresh of the same confirmation,
-// without rolling back newer health, version or observation time.
+// lock wait. If an unmount overlaps confirmation, the observation order is
+// unknown. Revoke only that mount, preserving newer health and timestamps.
 func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryRecord, report map[string]any) (bool, error) {
 	var written bool
 	id := observed.GatewayID
@@ -351,22 +351,21 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 				return nil
 			}
 		}
-		generation := observed.wakeGeneration()
+		generation := observed.WakeGeneration()
+		mounted, ok := report["mountedCustomers"].([]any)
+		unmounted := ok && len(mounted) == 0 && report["coachReadyForBoot"] == float64(0)
 		if !reflect.DeepEqual(live.Heartbeat, observed.Heartbeat) {
-			mounted, ok := report["mountedCustomers"].([]any)
-			if !ok || len(mounted) != 0 || report["coachReadyForBoot"] != float64(0) ||
-				generation == "" || generation != live.wakeGeneration() {
+			if !unmounted || generation == "" || generation != live.WakeGeneration() ||
+				!live.WakeOwnerMatches() || !live.WakeReceiptCurrent() {
 				return nil
 			}
 			h := maps.Clone(live.Heartbeat)
-			h["mountedCustomers"], h["coachReadyForBoot"], h["coachGeneration"] = []any{}, 0, ""
+			h["mountedCustomers"], h["coachReadyForBoot"], h["coachGeneration"] = []any{}, 0, live.Revision
 			written = true
 			return r.Patch(ctx, id, map[string]any{"heartbeat": h}, nil)
 		}
 		h := maps.Clone(report)
-		if boot, _ := h["coachReadyForBoot"].(float64); boot <= 0 {
-			generation = ""
-		} else if generation == "" {
+		if unmounted {
 			generation = live.Revision
 		}
 		h["coachGeneration"] = generation
