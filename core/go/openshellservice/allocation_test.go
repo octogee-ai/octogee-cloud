@@ -400,6 +400,19 @@ func TestAllocationSharesReportLimit(t *testing.T) {
 	s.mustExec(t, ctx, "UPDATE openshell_test.allocations SET disputed=true WHERE placement='managed-1'")
 	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=body-'reservedAt' WHERE id='managed-2'")
 	check(0, 2)
+	// A broad report hits the budget with roughly half the rows unread.
+	// Repeated refusals must leave this sequential fixture's connection reusable.
+	q.FromMS = events[0].UnixMS - 10
+	before := s.db.Stat().NewConnsCount()
+	for range 2 {
+		if _, err := s.Report(ctx, q); !errors.Is(err, ErrReportLimit) {
+			t.Fatal("expected report limit for overlapping history", err)
+		}
+	}
+	requireOK(t, s.db.Ping(ctx))
+	if opened := s.db.Stat().NewConnsCount() - before; opened != 0 {
+		t.Fatalf("over-budget reports opened %d replacement connections", opened)
+	}
 }
 
 // Use the pre-meter controller's durable guard protocol and a real fixture

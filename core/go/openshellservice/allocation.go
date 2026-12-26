@@ -125,13 +125,18 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, o
 	const scanBudget = 30 * time.Second
 	ctx, cancel := context.WithTimeout(ctx, scanBudget)
 	defer cancel()
-	if _, err := tx.Exec(ctx, `
- SELECT pg_catalog.set_config('statement_timeout', $1::bigint::text, true)
- WHERE coalesce(nullif((SELECT setting FROM pg_catalog.pg_settings
-                        WHERE name='statement_timeout')::bigint, 0), $1) >= $1`, scanBudget.Milliseconds()); err != nil {
+	var asOf time.Time
+	if err := tx.QueryRow(ctx, `
+ SELECT statement_timestamp(),
+        pg_catalog.set_config('statement_timeout', least(nullif(setting::bigint,0), $1::bigint)::text, true)
+ FROM pg_catalog.pg_settings WHERE name='statement_timeout'`, scanBudget.Milliseconds()).Scan(&asOf, nil); err != nil {
 		return a, err
 	}
-	rows, err := tx.Query(ctx, `
+	// The cursor closes at transaction end. Each FETCH can drain cleanly
+	// on budget refusal without canceling the underlying pool connection.
+	// Use one clock cutoff for all batches, even during a slow scan.
+	_, err := tx.Exec(ctx, `
+ DECLARE report_allocations NO SCROLL CURSOR FOR
  WITH conflicts AS (SELECT DISTINCT unnest($3::text[]) AS placement)
  SELECT p.body->>'reservedAt', p.body->>'expiresAt', p.body->>'confirmedAt', p.body->>'fencedAt',
     a.started_at, a.stopped_at, p.removed_at,
@@ -142,25 +147,40 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, o
     (a.started_at IS NOT NULL AND NOT a.creating) OR
     a.stopped_at IS DISTINCT FROM p.removed_at OR
     coalesce(p.body->>'removalGeneration','0') <> '0' OR
-    (a.stopped_at IS NOT NULL AND (NOT a.removing OR a.stopped_at > statement_timestamp()))
+    (a.stopped_at IS NOT NULL AND (NOT a.removing OR a.stopped_at > $4))
  FROM openshell_test.allocations a JOIN openshell_test.placements p ON p.id=a.placement
  LEFT JOIN conflicts c ON c.placement=a.placement
  WHERE a.tenant=$1 AND a.builder=$2
     AND (a.creating OR a.started_at IS NOT NULL OR p.body->>'confirmedAt' IS NOT NULL OR c.placement IS NOT NULL)`,
-		q.TenantID, q.BuilderID, overlaps)
+		q.TenantID, q.BuilderID, overlaps, asOf)
 	if err != nil {
 		return a, err
 	}
+	for {
+		rows, err := tx.Query(ctx, "FETCH FORWARD 2048 FROM report_allocations")
+		if err != nil {
+			return a, err
+		}
+		if err := a.readBatch(ctx, rows, q, limit); err != nil {
+			return a, err
+		}
+		if rows.CommandTag().RowsAffected() == 0 {
+			return a, nil
+		}
+	}
+}
+
+func (a *allocations) readBatch(ctx context.Context, rows pgx.Rows, q usage.Query, limit int) error {
 	defer rows.Close()
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
-			return a, err
+			return err
 		}
 		var reservation, expiry, confirmation, fence *string
 		var start, stop, removed pgtype.Timestamptz
 		var uncertain, unreliable bool
 		if err := rows.Scan(&reservation, &expiry, &confirmation, &fence, &start, &stop, &removed, &uncertain, &unreliable); err != nil {
-			return a, err
+			return err
 		}
 		reserved, okReservation := parseEvidenceTime(reservation)
 		expires, okExpiry := parseEvidenceTime(expiry)
@@ -211,9 +231,8 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, o
 			a.facts++
 		}
 		if a.facts > limit {
-			cancel() // Stop the stream before Close drains unrelated history.
-			return a, ErrReportLimit
+			return ErrReportLimit
 		}
 	}
-	return a, rows.Err()
+	return rows.Err()
 }
