@@ -18,8 +18,10 @@ import (
 )
 
 // History belongs to the trusted controller. Admit reads the current lease,
-// CheckWorkspace verifies live provider inventory and Placement independently
-// resolves the authority at an observed ordinal, even for late cleanup.
+// CheckWorkspace authorizes the exact live placement and provider grant in
+// one guarded check. The controller must serialize grant removal with this
+// decision and reject a competing fence. A cached inventory probe cannot
+// satisfy this contract. Placement resolves historical attribution.
 // Methods must be safe for concurrent use and respect cancellation.
 type History interface {
 	producer.PlacementHistory
@@ -342,7 +344,17 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		final := func() error {
 			probe, end := context.WithTimeout(leased, 10*time.Second)
 			defer end()
-			return w.verifyWorkspace(probe, q, p, deadline)
+			fresh, err := w.verifyWorkspace(probe, q, p, deadline)
+			if err != nil {
+				return err
+			}
+			// A provider can withdraw access while the last lease read
+			// waits. Make the controller's guarded grant check the final
+			// decision. Do not queue another standalone read after it.
+			if err = w.history.CheckWorkspace(probe, fresh); err != nil {
+				return err
+			}
+			return context.Cause(probe)
 		}
 		if _, err := w.observe(leased, p, session, usage.SessionStart, final); err != nil {
 			return err
@@ -386,7 +398,7 @@ func (w *worker) execute(leased context.Context, deadline time.Time, work func(c
 
 // Check the exact active assignment on both sides of the provider read.
 // The controller can still own the lease after a provider grant is revoked.
-func (w *worker) verifyWorkspace(ctx context.Context, q Request, p pool.Placement, deadline time.Time) error {
+func (w *worker) verifyWorkspace(ctx context.Context, q Request, p pool.Placement, deadline time.Time) (pool.Placement, error) {
 	read := func() (pool.Placement, error) {
 		fresh, err := w.admit(ctx, q)
 		if err != nil {
@@ -402,13 +414,12 @@ func (w *worker) verifyWorkspace(ctx context.Context, q Request, p pool.Placemen
 	}
 	fresh, err := read()
 	if err != nil {
-		return err
+		return pool.Placement{}, err
 	}
 	if err = w.history.CheckWorkspace(ctx, fresh); err != nil {
-		return err
+		return pool.Placement{}, err
 	}
-	_, err = read()
-	return err
+	return read()
 }
 
 func (w *worker) watchLease(ctx context.Context, cancel context.CancelCauseFunc, q Request, p pool.Placement, deadline time.Time) {
@@ -420,7 +431,7 @@ func (w *worker) watchLease(ctx context.Context, cancel context.CancelCauseFunc,
 			return
 		case <-ticker.C:
 			probe, end := context.WithTimeout(ctx, 3*time.Second)
-			err := w.verifyWorkspace(probe, q, p, deadline)
+			_, err := w.verifyWorkspace(probe, q, p, deadline)
 			end()
 			if ctx.Err() != nil {
 				return

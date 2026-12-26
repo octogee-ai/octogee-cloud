@@ -27,11 +27,19 @@ read_container() {
 # The daemon can create the container before the CLI writes its ID. Recover
 # only a single full ID matching this launch, including stopped containers.
 recover_container() {
-  local id
+  local id attempt
   [[ ! -s "$work/cid" && ! -L "$work/cid" ]] || return 1
-  id=$(docker ps --all --quiet --no-trunc --filter "label=$label") || return 1
-  [[ -z "$id" || "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
-  container=$id
+  # Creation may still be in flight after the client exits. Allow five
+  # seconds of retries for an empty or temporarily unavailable listing.
+  for ((attempt=0; attempt<=10; attempt++)); do
+    if (( attempt )); then sleep 0.5 || return 1; fi
+    id=$(docker ps --all --quiet --no-trunc --filter "label=$label") || continue
+    [[ -n "$id" ]] || continue
+    [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+    container=$id
+    return 0
+  done
+  return 1
 }
 cleanup() {
   local result=$? failed=0 pid
@@ -54,7 +62,7 @@ cleanup() {
   rm -f "$work/cid" "$work/live.test" "$work/owner.log" "$work/collector.log" "$work/password" || failed=1
   rmdir "$work" || failed=1
   if (( failed )); then
-    echo "OpenShell fixture cleanup failed" >&2
+    echo "OpenShell fixture cleanup failed${label:+ for $label}" >&2
     if (( result == 0 )); then result=1; fi
   fi
   exit "$result"

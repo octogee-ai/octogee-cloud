@@ -30,7 +30,7 @@ case "$1" in
       shift
     done
     case "$STARTUP" in
-      missing|ambiguous) exit 143 ;;
+      missing|late|absent|ambiguous) exit 143 ;;
       empty) : > "$cid"; exit 143 ;;
       invalid) id=unrelated ;;
     esac
@@ -38,8 +38,10 @@ case "$1" in
     if [[ $STARTUP != ok ]]; then exit 45; fi
     echo "$id" ;;
   ps)
-    touch queried
+    echo query >> queried
     [[ -s label && "$*" == "ps --all --quiet --no-trunc --filter label=$(cat label)" ]]
+    if [[ $STARTUP == absent ]]; then exit 0; fi
+    if [[ $STARTUP == late && ! -e visible ]]; then touch visible; exit 0; fi
     printf '%064d\n' 7
     if [[ $STARTUP == ambiguous ]]; then printf '%064d\n' 8; fi ;;
   rm)
@@ -95,6 +97,9 @@ class RunnerTests(unittest.TestCase):
             }.items():
                 (root / name).write_text(script)
                 (root / name).chmod(0o755)
+            if modes.get("STARTUP") == "absent":
+                (root / "sleep").write_text("#!/bin/bash\nexit 0\n")
+                (root / "sleep").chmod(0o755)
             if modes.get("STARTUP") == "bad_nonce":
                 (root / "od").write_text("#!/bin/bash\necho malformed\n")
                 (root / "od").chmod(0o755)
@@ -161,14 +166,14 @@ class RunnerTests(unittest.TestCase):
                     startup = modes.get("STARTUP")
                     if startup in ("build", "bad_nonce"):
                         self.assertFalse((root / "launched").exists(), out)
-                    if startup in ("invalid", "build", "bad_nonce", "ambiguous"):
+                    if startup in ("invalid", "build", "bad_nonce", "ambiguous", "absent"):
                         self.assertFalse((root / "removed").exists(), out)
                     else:
                         self.assertTrue((root / "removed").exists(), out)
                         self.assertEqual(
                             (root / "removed").read_text().strip(), f"{7:064d}"
                         )
-                    if startup in ("missing", "empty", "ambiguous"):
+                    if startup in ("missing", "empty", "ambiguous", "late", "absent"):
                         self.assertTrue((root / "queried").exists(), out)
                         self.assertRegex(
                             (root / "label").read_text().strip(),
@@ -176,6 +181,11 @@ class RunnerTests(unittest.TestCase):
                         )
                     else:
                         self.assertFalse((root / "queried").exists(), out)
+                    if startup == "late":
+                        self.assertEqual((root / "queried").read_text().splitlines(), ["query", "query"])
+                    if startup == "absent":
+                        self.assertIn("cleanup failed", out)
+                        self.assertIn((root / "label").read_text().strip(), out)
                     if modes.get("VOLUMES"):
                         self.assertTrue((root / "volumes-removed").exists(), out)
                         mounts = (root / "mounts").read_text().splitlines()
@@ -210,6 +220,12 @@ class RunnerTests(unittest.TestCase):
         for state in ("missing", "empty"):
             with self.subTest(state=state):
                 self.invoke(143, STARTUP=state)
+
+    def test_interrupted_creation_recovers_late_container(self):
+        self.invoke(143, STARTUP="late")
+
+    def test_missing_container_reports_unresolved_label(self):
+        self.invoke(143, STARTUP="absent")
 
     def test_ambiguous_label_never_removed(self):
         self.invoke(143, STARTUP="ambiguous")
