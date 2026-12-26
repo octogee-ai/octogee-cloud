@@ -188,7 +188,7 @@ func (q ownedRetirement) apply(ctx context.Context, tx *platformstate.Store, now
 		}
 	}
 	if q.recovery != "" {
-		recovered := q.recovery == q.canonical("recover")
+		recovered := q.id != "" && q.recovery == q.canonical("recover")
 		if recovered {
 			var err error
 			if recovered, err = RecoveredWithoutWorkload(ctx, tx, root); err != nil {

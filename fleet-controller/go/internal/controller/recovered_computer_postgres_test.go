@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -23,11 +22,13 @@ import (
 // activation, answered for a while and never sent a health report again.
 type recoveredFixture struct {
 	*closingFixture
-	api http.Handler
+	api       http.Handler
+	requested int64
 }
 
 func newRecoveredFixture(t *testing.T) *recoveredFixture {
 	f := &recoveredFixture{closingFixture: newClosingFixture(t)}
+	f.requested = f.now
 	ctx, resumed := t.Context(), f.now+int64(4*time.Minute/time.Millisecond)
 	f.onShared()
 	payload := rebindPayload()
@@ -60,7 +61,7 @@ func newRecoveredFixture(t *testing.T) *recoveredFixture {
 
 func (f *recoveredFixture) lease(generation int, status string, extra closingRow) {
 	f.t.Helper()
-	lease := closingRow{"leaseId": "lease", "generation": generation, "sourceGatewayId": f.shared, "sourceAssignmentEpoch": 2, "status": status, "entitlementTier": "pro", "sizingTier": "m", "builderSlug": f.slug}
+	lease := closingRow{"leaseId": "lease", "generation": generation, "sourceGatewayId": f.shared, "sourceAssignmentEpoch": 2, "status": status, "requestedAt": f.requested, "entitlementTier": "pro", "sizingTier": "m", "builderSlug": f.slug}
 	maps.Copy(lease, extra)
 	f.check(f.db.Users.SetActivationLease(f.t.Context(), f.uid, lease, platformstate.ActivationLeaseFence{}))
 }
@@ -103,8 +104,10 @@ func (f *recoveredFixture) recover() {
 // retire asks for the retirement and returns its operation.
 func (f *recoveredFixture) retire(reason string) string {
 	f.t.Helper()
+	owner, err := f.db.Users.Get(f.t.Context(), f.uid)
+	f.check(err)
 	return textField(f.post("/isolated-gateways/"+f.id+"/retire-owned", closingRow{"ownerUid": f.uid, "leaseId": "lease", "generation": 1, "reason": reason,
-		"authoritativeGatewayId": f.shared, "authoritativeLeaseStatus": "provisioning", "zeroWorkloadRecoveryOperationId": fmt.Sprintf("builder-recover-%s-g1", f.id)}), "operationId")
+		"authoritativeGatewayId": f.shared, "authoritativeLeaseStatus": owner.ActivationLease["status"], "zeroWorkloadRecoveryOperationId": fmt.Sprintf("builder-recover-%s-g1", f.id)}), "operationId")
 }
 
 func (f *recoveredFixture) settle(id string) platformstate.OperationRecord {
@@ -180,18 +183,54 @@ func TestPostgresRecoveredComputerServesTheNextActivation(t *testing.T) {
 	}
 	root, err = f.db.Gateways.GetRoot(ctx, next)
 	f.check(err)
-	if _, err := f.d.isolatedMovePod(ctx, *root, false); !errors.Is(err, errIsolatedGuestNotCurrent) {
-		t.Fatalf("the owner could move to a computer that has not reported since its start: %v", err)
+	if err := f.d.admitFirstVM(ctx, *root, &vm.state); err == nil || err.Error() != "waiting for first guest boot proof" {
+		t.Fatalf("a computer that has not reported since its start was admitted: %v", err)
 	}
 }
 
-func TestPostgresRecoveredComputerStaysWhenItsOwnerMayLoseWork(t *testing.T) {
+func TestPostgresRecoveredComputerRetiresOnlyIfItsOwnerNeverMovedIn(t *testing.T) {
 	t.Parallel()
 	const unreached = "provisioning-timeout"
-	moved := func(cutover any) func(*recoveredFixture) {
+	moved := func(id string, cutover any) func(*recoveredFixture) {
 		return func(f *recoveredFixture) {
-			f.check(f.db.Journal.CreateOperation(f.t.Context(), closingRow{"id": fmt.Sprintf("builder-activate-%s-g1", f.id), "kind": "migrate-user", "status": "failed", "createdBy": "fixture", "createdAt": 1, "completedAt": f.now, "cutoverCommittedAt": cutover, "steps": []any{},
+			f.check(f.db.Journal.CreateOperation(f.t.Context(), closingRow{"id": id, "inputUid": f.uid, "kind": "migrate-user", "status": "failed", "createdBy": "fixture", "createdAt": 1, "completedAt": f.now, "cutoverCommittedAt": cutover, "steps": []any{},
 				"input": closingRow{"uid": f.uid, "userSlug": f.slug, "fromGatewayId": f.shared, "toGatewayId": f.id}}))
+		}
+	}
+	mounted := func(slug string) func(*recoveredFixture) {
+		return func(f *recoveredFixture) {
+			hb := f.guest().Heartbeat
+			if slug == "" {
+				slug = f.slug
+			}
+			hb["mountedCustomers"] = []string{slug}
+			f.patchGuest(closingRow{"heartbeat": hb})
+		}
+	}
+	leased := func(generation int, status string, extra closingRow) func(*recoveredFixture) {
+		return func(f *recoveredFixture) {
+			lease := closingRow{"targetGatewayId": f.id}
+			maps.Copy(lease, extra)
+			f.lease(generation, status, lease)
+		}
+	}
+	replaced := func(kind string) func(*recoveredFixture) {
+		return func(f *recoveredFixture) {
+			f.check(f.db.Users.CreatePlacementReceipt(f.t.Context(), f.uid, closingRow{"kind": kind, "leaseId": "lease", "generation": 1, "gatewayId": f.id, "builderSlug": f.slug, "requestedAt": f.requested, "at": f.now, "operatorTerminated": false}))
+			f.lease(2, "requested", nil)
+		}
+	}
+	frozen := func(completed int64) func(*recoveredFixture) {
+		return func(f *recoveredFixture) {
+			rt := f.guest()
+			boot, home := rt.VMBootRecovery, rt.VMHome
+			at := number(boot["observedAt"]) - 1000
+			boot["ready"], boot["bundleVersion"] = false, "unavailable"
+			if home == nil {
+				home = closingRow{}
+			}
+			maps.Copy(home, closingRow{"checkpointAcknowledgedAt": at, "lastCheckpoint": closingRow{"instanceId": f.vm.state.ID, "completedAt": at + completed}})
+			f.patchGuest(closingRow{"vmBootRecovery": boot, "vmHome": home})
 		}
 	}
 	sample := func(key string, v any) func(*recoveredFixture) {
@@ -214,19 +253,24 @@ func TestPostgresRecoveredComputerStaysWhenItsOwnerMayLoseWork(t *testing.T) {
 		change func(*recoveredFixture)
 		want   string
 	}{
-		"the computer never served its owner":   {reason: unreached, want: "succeeded"},
-		"the move failed before its cutover":    {reason: "activation-failed", change: moved(nil), want: "succeeded"},
-		"the owner had moved to it":             {reason: unreached, change: moved(1), want: "failed"},
-		"the record of the move expired":        {reason: "builder-returned", want: "failed"},
-		"its last report was unhealthy":         {reason: unreached, change: sample("ready", false), want: "failed"},
-		"its last report had no space":          {reason: unreached, change: sample("freeBytes", 1), want: "failed"},
-		"its last report is of another machine": {reason: unreached, change: sample("instanceId", "9"), want: "failed"},
-		"someone was still mounted": {reason: unreached, want: "failed", change: func(f *recoveredFixture) {
-			hb := f.guest().Heartbeat
-			hb["mountedCustomers"] = []string{"other"}
-			f.patchGuest(closingRow{"heartbeat": hb})
-		}},
-		"it runs again": {reason: unreached, want: "failed", change: func(f *recoveredFixture) { f.vm.state.Status = "RUNNING" }},
+		"the computer never served its owner":     {reason: unreached, want: "succeeded"},
+		"its owner's access ended":                {reason: "builder-authorization-ended", want: "succeeded"},
+		"the lease failed":                        {reason: unreached, change: leased(1, "failed", nil), want: "succeeded"},
+		"a later demand replaced the lease":       {reason: unreached, change: replaced("activation-failed"), want: "succeeded"},
+		"its last report is from a checkpoint":    {reason: unreached, change: frozen(500), want: "succeeded"},
+		"the move failed before its cutover":      {reason: "activation-failed", change: moved("move", nil), want: "succeeded"},
+		"the owner used it for an earlier demand": {reason: unreached, change: moved("move", 1), want: "succeeded"},
+		"the owner had moved to it":               {reason: unreached, change: func(f *recoveredFixture) { moved("move", f.requested+1)(f) }, want: "failed"},
+		"the owner is returning from it":          {reason: unreached, change: leased(1, "returning", nil), want: "failed"},
+		"the owner had been active on it":         {reason: unreached, change: leased(1, "failed", closingRow{"activeAt": 1}), want: "failed"},
+		"the replaced lease had served its owner": {reason: unreached, change: replaced("activated"), want: "failed"},
+		"its last checkpoint did not complete":    {reason: unreached, change: frozen(-500), want: "failed"},
+		"its last report was unhealthy":           {reason: unreached, change: sample("ready", false), want: "failed"},
+		"its last report had no space":            {reason: unreached, change: sample("freeBytes", 1), want: "failed"},
+		"its last report is of another machine":   {reason: unreached, change: sample("instanceId", "9"), want: "failed"},
+		"someone else was still mounted":          {reason: unreached, change: mounted("other"), want: "failed"},
+		"its owner was still mounted":             {reason: unreached, change: mounted(""), want: "failed"},
+		"it runs again":                           {reason: unreached, want: "failed", change: func(f *recoveredFixture) { f.vm.state.Status = "RUNNING" }},
 		"another home disk is there": {reason: unreached, want: "failed", change: func(f *recoveredFixture) {
 			f.vm.disks.Home = closingRow{"id": "9123", "source": "projects/project/zones/zone/disks/other"}
 		}},

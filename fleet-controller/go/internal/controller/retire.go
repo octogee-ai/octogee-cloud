@@ -117,24 +117,45 @@ func closingOwnerPoweredOff(owner *platformstate.PlatformUserRecord, rt *platfor
 // went silent after a start and before its owner moved to it. A computer that is
 // off cannot send a newer health sample. retirementVM asks the provider whether
 // it is really off and still has its disks.
-func recoveredBeforeServing(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, op platformstate.OperationRecord) (bool, error) {
-	if !poweredOff(rt.VM["status"]) || vmhealth.EarlierBootSampleBlocked(rt) || !onlyParkOwner(rt, value(root.BuilderSlug)) {
+func recoveredBeforeServing(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord) (bool, error) {
+	mounts, _ := rt.Heartbeat["mountedCustomers"].([]any)
+	if owner == nil || !poweredOff(rt.VM["status"]) || vmhealth.EarlierBootSampleBlocked(rt) || len(mounts) != 0 || !onlyParkOwner(rt, value(root.BuilderSlug)) {
 		return false, nil
 	}
 	recovered, err := adminapi.RecoveredWithoutWorkload(ctx, tx, root)
 	if err != nil || !recovered {
 		return false, err
 	}
-	move, err := tx.Journal.GetOperation(ctx, fmt.Sprintf("builder-activate-%s-g%d", root.GatewayID, root.Allocation.Generation))
+	return neverMovedIn(ctx, tx, root, owner)
+}
+
+// neverMovedIn reports that the current allocation has not served its owner. The
+// lease must show it, or its receipt once a later demand has replaced the lease.
+func neverMovedIn(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, owner *platformstate.PlatformUserRecord) (bool, error) {
+	a, lease := root.Allocation, owner.ActivationLease
+	requested := number(lease["requestedAt"])
+	if lease["leaseId"] == a.LeaseID && number(lease["generation"]) == int64(a.Generation) {
+		waiting := lease["status"] == "provisioning" || lease["status"] == "activating" || lease["status"] == "failed"
+		if !waiting || lease["targetGatewayId"] != root.GatewayID || lease["activeAt"] != nil {
+			return false, nil
+		}
+	} else {
+		receipt, err := tx.Users.GetPlacementReceipt(ctx, owner.UID, a.LeaseID, a.Generation, "activation-failed")
+		if err != nil || receipt["gatewayId"] != root.GatewayID {
+			return false, err
+		}
+		requested = number(receipt["requestedAt"])
+	}
+	if requested <= 0 {
+		return false, nil
+	}
+	moves, err := tx.Journal.ListOperationsForUID(ctx, owner.UID, "migrate-user", nil)
 	if err != nil {
 		return false, err
 	}
-	if move != nil {
-		return move.CutoverCommittedAt == nil, nil
-	}
-	// The record of a completed move expires. Only these reasons say that the
-	// lease was still provisioning.
-	return op.Input["reason"] == "provisioning-timeout" || op.Input["reason"] == "provisioning-target-paused", nil
+	return !slices.ContainsFunc(moves, func(op platformstate.OperationRecord) bool {
+		return op.Input["toGatewayId"] == root.GatewayID && op.CutoverCommittedAt != nil && *op.CutoverCommittedAt >= requested
+	}), nil
 }
 
 func closingAccount(owner *platformstate.PlatformUserRecord) bool {
@@ -298,7 +319,7 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 		} else {
 			healthy := !vmhealth.BootRecoveryBlocked(rt) || closingOwnerPoweredOff(owner, rt) || !vmhealth.SuspendedCheckpointBlocked(rt) && onlyParkOwner(rt, value(root.BuilderSlug))
 			if !healthy {
-				if healthy, err = recoveredBeforeServing(ctx, tx, root, rt, op); err != nil {
+				if healthy, err = recoveredBeforeServing(ctx, tx, root, rt, owner); err != nil {
 					return err
 				}
 			}
