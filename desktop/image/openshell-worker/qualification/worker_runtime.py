@@ -1,5 +1,6 @@
 """Consume the sealed worker handoff. Only offline initialization creates a realm."""
 
+from contextlib import contextmanager
 import datetime as dt
 import fcntl
 import json
@@ -114,17 +115,16 @@ def serve(private, data, address, bundle, check):
 
         worker.require(binding(data) == disk)
         healthy()
-        listener = runtime.expose(address, bundle, channel, database, ident, validity=validity)
+        listener = runtime.expose(address, bundle, channel, database, ident, validity=validity, check=check)
         supervise(listener, healthy, database, ident, sentinel)
 
 
-class Stopping(Exception):
+class Stopping(InterruptedError):
     pass
 
 
-def main():
-    worker.require(os.getuid() == os.geteuid() == worker.UID and os.getgid() == os.getegid() == worker.UID)
-    os.umask(0o077)
+@contextmanager
+def cancellation():
     stopped = False
 
     def cancel(*_):
@@ -135,14 +135,25 @@ def main():
         if stopped:
             raise Stopping
 
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, cancel)
+    previous = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            previous[sig] = signal.signal(sig, cancel)
+        yield check
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def main():
+    worker.require(os.getuid() == os.geteuid() == worker.UID and os.getgid() == os.getegid() == worker.UID)
+    os.umask(0o077)
 
     info = PRIVATE.lstat()
     worker.require(stat.S_ISDIR(info.st_mode) and info.st_uid == worker.UID and stat.S_IMODE(info.st_mode) == 0o700)
     worker.require_no_acl(PRIVATE)
     try:
-        with tempfile.TemporaryDirectory(dir=PRIVATE) as scratch:
+        with cancellation() as check, tempfile.TemporaryDirectory(dir=PRIVATE) as scratch:
             match sys.argv[1:]:
                 case ["initialize", "--worker", worker_id, "--sentinel-name", name]:
                     initialize(Path(scratch), worker_id, name, check)

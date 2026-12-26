@@ -17,6 +17,12 @@ import (
 
 const poolHost = "openshell-pool.octogee-openshell-test.svc"
 
+// ValidPeerUID excludes root, the worker/gateway service account and the
+// overflow identity shared by otherwise unmapped peers.
+func ValidPeerUID(uid uint32) bool {
+	return uid != 0 && uid != 59243 && uid != 65534
+}
+
 type Sender struct {
 	transport *http.Transport
 	worker    string

@@ -93,20 +93,32 @@ func TestCorrectInitialMeterIdentity(t *testing.T) {
 
 func TestObserverNeverAcceptsBatchInput(t *testing.T) {
 	dir := t.TempDir()
-	c := config{WorkerID: "node", BootID: "boot", JournalDir: dir + "/queue", CAFile: dir + "/missing", CertFile: dir + "/cert", KeyFile: dir + "/key", Observer: &observerConfig{Socket: dir + "/socket", UID: 59243}}
+	c := config{WorkerID: "node", BootID: "boot", JournalDir: dir + "/queue", CAFile: dir + "/missing", CertFile: dir + "/cert", KeyFile: dir + "/key", Observer: &observerConfig{Socket: dir + "/socket", UID: 59244}}
 	if err := os.Mkdir(c.JournalDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := json.Marshal(c)
-	if err != nil {
-		t.Fatal(err)
+	runObserver := func() error {
+		t.Helper()
+		raw, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(dir+"/config", raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		r := strings.NewReader(first)
+		err = runInput(dir+"/config", r)
+		if r.Len() != len(first) {
+			t.Fatal("consumed stdin in live mode", err)
+		}
+		return err
 	}
-	if err = os.WriteFile(dir+"/config", raw, 0600); err != nil {
-		t.Fatal(err)
+	if err := runObserver(); !errors.Is(err, errReadCA) {
+		t.Fatal("expected missing CA", err)
 	}
-	r := strings.NewReader(first)
-	if err = runInput(dir+"/config", r); err == nil || r.Len() != len(first) {
-		t.Fatal("consumed stdin in live mode", err)
+	c.Observer.UID = 59243
+	if err := runObserver(); err != invalid {
+		t.Fatal("expected gateway UID rejection", err)
 	}
 	files, err := os.ReadDir(c.JournalDir)
 	if err != nil || len(files) != 0 {

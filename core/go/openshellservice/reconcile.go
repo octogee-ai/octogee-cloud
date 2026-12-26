@@ -180,9 +180,6 @@ func (s *Service) guardWriteUsing(ctx context.Context, id string, run admissionT
 				return pool.ErrStale
 			}
 		}
-		if err == nil {
-			_, err = tx.Exec(admission, allocationAttempt, id, creating)
-		}
 		owned = err == nil
 		return err
 	})

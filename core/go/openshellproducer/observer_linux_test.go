@@ -30,9 +30,6 @@ func sourceSocket(t *testing.T) (*net.UnixListener, string) {
 }
 
 func TestLiveReplay(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("requires unprivileged observer")
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	uid := uint32(os.Geteuid())
@@ -65,6 +62,16 @@ func TestLiveReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	// The isolated coverage collector runs as nobody. Its kernel peer
+	// identity is ambiguous and must never be authorized, even if pinned.
+	if uid == 0 || uid == 59243 || uid == 65534 {
+		defer source.Close()
+		defer conn.Close()
+		if err := <-done; err != errInvalid {
+			t.Fatalf("reserved peer accepted by source: %v", err)
+		}
+		return
+	}
 	var batch []usage.Event
 	if err := json.NewDecoder(conn).Decode(&batch); err != nil || len(batch) != 1 || batch[0] != first {
 		t.Fatal(err, batch)
@@ -134,9 +141,6 @@ func TestLiveReplay(t *testing.T) {
 }
 
 func TestLiveRejectsFalseEvidence(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("requires unprivileged observer")
-	}
 	uid := uint32(os.Geteuid())
 	source, err := OpenSource(privateDir(t), "node")
 	if err != nil {
@@ -166,6 +170,31 @@ func TestLiveRejectsFalseEvidence(t *testing.T) {
 	if err := source.Deliver(t.Context(), client, uid+1); err != errInvalid {
 		t.Fatal("unexpected peer authorization", err)
 	}
+	if uid == 0 || uid == 59243 || uid == 65534 {
+		meter, err := Open(privateDir(t), "node", e.BootID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer meter.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := meter.receive(ctx, path, uid, make(chan struct{}, 1)); err != errInvalid || len(meter.pending) != 0 {
+			t.Fatalf("reserved peer accepted by meter: %v", err)
+		}
+		return
+	}
+	t.Run("worker identity", func(t *testing.T) {
+		meter, err := Open(privateDir(t), "node", e.BootID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer meter.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := meter.Observe(ctx, &Sender{worker: "node"}, filepath.Join(t.TempDir(), "missing"), 59243); err != errInvalid {
+			t.Fatal("did not reject gateway identity", err)
+		}
+	})
 	for _, kind := range []string{"uid", "path", "boot", "drift", "allocation", "worker", "gap", "future", "valid"} {
 		t.Run(kind, func(t *testing.T) {
 			row := e
@@ -208,22 +237,42 @@ func TestLiveRejectsFalseEvidence(t *testing.T) {
 				}
 				return
 			}
-			ln.SetDeadline(time.Now().Add(time.Second))
-			c, err := ln.AcceptUnix()
-			if err == nil {
-				c.SetDeadline(time.Now().Add(time.Second))
-				if err := json.NewEncoder(c).Encode([]usage.Event{row}); err == nil {
-					var ack [32]byte
-					_, err := io.ReadFull(c, ack[:])
-					body, _ := json.Marshal([]usage.Event{row})
-					if (kind == "valid") != (err == nil && ack == sha256.Sum256(body)) {
-						t.Fatal("wrong receipt", err)
-					}
-				}
-				c.Close()
+			if err := ln.SetDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
 			}
-			<-done
-			if (kind == "valid") != (len(meter.pending) == 1) {
+			c, err := ln.AcceptUnix()
+			if err != nil {
+				t.Fatal("accept observation", err)
+			}
+			defer c.Close()
+			if err := c.SetDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.NewEncoder(c).Encode([]usage.Event{row}); err != nil {
+				t.Fatal("send observation", err)
+			}
+			var ack [sha256.Size]byte
+			n, err := io.ReadFull(c, ack[:])
+			if kind == "valid" {
+				body, _ := json.Marshal([]usage.Event{row})
+				if err != nil || ack != sha256.Sum256(body) {
+					t.Fatal("wrong receipt", err)
+				}
+				if err := c.CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-done; err != io.EOF {
+					t.Fatal("expected clean shutdown", err)
+				}
+			} else {
+				if n != 0 || err != io.EOF {
+					t.Fatal("expected rejection without receipt", n, err)
+				}
+				if err := <-done; err != errInvalid {
+					t.Fatal("unexpected rejection", err)
+				}
+			}
+			if kind == "valid" && len(meter.pending) != 1 || kind != "valid" && len(meter.pending) != 0 {
 				t.Fatalf("unexpected queue length %d", len(meter.pending))
 			}
 		})

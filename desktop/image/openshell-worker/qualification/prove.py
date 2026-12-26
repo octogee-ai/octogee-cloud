@@ -97,6 +97,10 @@ class Qualification(unittest.TestCase):
     def lifecycle(self, check, inherited):
         root = Path.cwd()
         binary = root / "openshell-gateway"
+        if os.getenv("PACKAGE_FIXTURE") == "1":
+            binary = root / "runtime/openshell-gateway"
+            self.assertEqual(worker_runtime.BINARY, binary.resolve())
+            self.assertEqual(Path(worker.__file__).resolve().parent, binary.parent.resolve())
         state = root / "state"
         state.mkdir()
         server = root / "server"
@@ -123,7 +127,8 @@ class Qualification(unittest.TestCase):
             check()
             private = tempfile.mkdtemp(dir=root)  # Removed by the shell only after every child exits.
             with worker.gateway(
-                binary, Path(private), state, "alpha", provision=(stage == "keep"), check=check, inherited=inherited
+                binary, Path(private), state, "alpha", provision=(stage == "keep"), check=check, inherited=inherited,
+                sentinel=None if stage == "keep" else (bundle["sentinelName"], bundle["sentinelId"]),
             ) as (channel, proc, identity):
                 check()
                 if stage == "keep":

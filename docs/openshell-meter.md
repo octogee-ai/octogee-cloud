@@ -12,7 +12,7 @@ Run one observer per worker. Validate the source, immutable placement, tenant, B
 
 ## Trusted Linux observer
 
-The optional [Linux source](../core/go/openshellproducer/observer_linux.go) and meter run on the same host in a common user and time namespace. Use two dedicated non-root UIDs, a different private 0700 persistent journal for each process per boot, and a Unix stream socket inside a source-controlled directory. For example, group the source and meter into a dedicated observer group, give the directory mode 0750 and the socket mode 0660, both owned by the source. No shared gateway, tenant or workload may join that group, use those UIDs, inherit the descriptors or write the parent directories. Use canonical paths without symlinks. Both endpoints verify the other process's UID via Linux `SO_PEERCRED`.
+The optional [Linux source](../core/go/openshellproducer/observer_linux.go) and meter run on the same host in a common user and time namespace. Use two dedicated non-root UIDs, a different private 0700 persistent journal for each process per boot, and a Unix stream socket inside a source-controlled directory. For example, group the source and meter into a dedicated observer group, give the directory mode 0750 and the socket mode 0660, both owned by the source. Reserve UID 59243 exclusively for the OpenShell worker and gateway. Never assign it to either the source or meter. The example assumes UID 59244 is reserved for the observer. No shared gateway, tenant or workload may join that group, use those UIDs, inherit the descriptors or write the parent directories. Use canonical paths without symlinks. Both endpoints verify the other process's UID via Linux `SO_PEERCRED`.
 
 Use the following procedure in the trusted lifecycle owner only.
 
@@ -23,7 +23,7 @@ Use the following procedure in the trusted lifecycle owner only.
 5. Add the following field to the meter configuration below. Set `bootId` to the same host's current `/proc/sys/kernel/random/boot_id`. Omit the observer entirely for the ordinary batch command. Live mode ignores stdin.
 
 ```json
-"observer": {"socket": "/run/openshell-observer/events.sock", "uid": 59243}
+"observer": {"socket": "/run/openshell-observer/events.sock", "uid": 59244}
 ```
 
 The source samples UTC against `CLOCK_BOOTTIME` and retains a single offset in its journal. The meter independently checks the offset on receipt. A sample window over 50 ms, a future monotonic timestamp or an offset disagreement over one second blocks new ingestion. This detects discontinuities within a boot. Both processes share the host clock, so an independent trusted time service and controller-side reconciliation remain necessary. Never use these observations for settlement.

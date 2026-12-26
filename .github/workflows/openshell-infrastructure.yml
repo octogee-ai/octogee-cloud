@@ -35,6 +35,11 @@ jobs:
       - name: Test quota admission with a fake daemon
         working-directory: desktop/image/openshell-quota
         run: go test -race ./...
+      - name: Exercise authenticated Unix replay as a dedicated runner user
+        working-directory: core/go
+        run: |
+          test "$(id -u)" != 0 && test "$(id -u)" != 65534 || exit 1
+          go test -race -run '^TestLive' ./openshellproducer
       - name: Check non-serving worker bootstrap
         working-directory: desktop/image/openshell-worker
         run: |

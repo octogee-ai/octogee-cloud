@@ -145,7 +145,7 @@ func peer(c *net.UnixConn, uid uint32) error {
 		return err
 	}
 	var cred *syscall.Ucred
-	if err = raw.Control(func(fd uintptr) { cred, _ = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED) }); err != nil || cred == nil || cred.Uid != uid || uid == 0 || uid == 65534 {
+	if err = raw.Control(func(fd uintptr) { cred, _ = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED) }); err != nil || cred == nil || cred.Uid != uid || !ValidPeerUID(uid) {
 		return errInvalid
 	}
 	return nil
@@ -278,7 +278,7 @@ func (j *Journal) receive(ctx context.Context, path string, uid uint32, wake cha
 // block ingestion until the disk queue itself applies backpressure.
 func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint32) error {
 	boot, err := bootID()
-	if err != nil || !filepath.IsAbs(path) || uid == 0 || uid == 65534 {
+	if err != nil || !filepath.IsAbs(path) || !ValidPeerUID(uid) {
 		return errInvalid
 	}
 	if err := j.lockContext(ctx); err != nil {

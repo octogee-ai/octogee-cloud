@@ -18,17 +18,23 @@ CREATE TABLE IF NOT EXISTS openshell_test.allocations (
  creating boolean NOT NULL DEFAULT false, removing boolean NOT NULL DEFAULT false,
  disputed boolean NOT NULL DEFAULT false, started_at timestamptz, stopped_at timestamptz
 );
-CREATE INDEX IF NOT EXISTS os_allocations_owner ON openshell_test.allocations(tenant,builder) WHERE creating;
-`
+CREATE INDEX IF NOT EXISTS os_allocations_by_owner ON openshell_test.allocations(tenant,builder);
 
-// The guard commits before dispatch. A retry cannot establish that a prior
-// attempt made no changes (e.g. a successful remove followed by lost COMMIT).
-// Do not extend the measured interval up to the next inventory scan.
-const allocationAttempt = `
-UPDATE openshell_test.allocations
-SET disputed=disputed OR CASE WHEN $2 THEN creating ELSE removing END,
-    creating=creating OR $2, removing=removing OR NOT $2
-WHERE placement=$1`
+-- Every writer, including an older controller, commits the guard before
+-- dispatch. Keep attempts through guard deletion and lost provider commits.
+-- A retry cannot prove that an earlier write had no external effects.
+CREATE OR REPLACE FUNCTION openshell_test.record_allocation_attempt() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+ UPDATE openshell_test.allocations
+ SET disputed=disputed OR CASE WHEN NEW.creating THEN creating ELSE removing END,
+     creating=creating OR NEW.creating, removing=removing OR NOT NEW.creating
+ WHERE placement=NEW.placement;
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER record_allocation_attempt AFTER INSERT ON openshell_test.provider_writes
+ FOR EACH ROW EXECUTE FUNCTION openshell_test.record_allocation_attempt();
+`
 
 // Cross-check the database clock against the controller at each observation.
 // A slow transaction or clock anomaly can quarantine usage, never block cleanup.
@@ -53,10 +59,10 @@ type allocations struct {
 func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int) (allocations, error) {
 	var a allocations
 	rows, err := tx.Query(ctx, `
- SELECT a.started_at, a.stopped_at, a.disputed OR
+ SELECT (p.body->>'reservedAt')::timestamptz, a.started_at, a.stopped_at, a.disputed OR
     (a.placement,a.tenant,a.builder,a.worker,a.epoch::text) IS DISTINCT FROM
     (p.body->>'placementId',p.body->>'tenantId',p.body->>'builderId',p.body->>'workerId',p.body->>'epoch') OR
-    a.started_at IS DISTINCT FROM (p.body->>'confirmedAt')::timestamptz OR
+    (a.started_at IS NOT NULL AND a.started_at IS DISTINCT FROM (p.body->>'confirmedAt')::timestamptz) OR
     a.stopped_at IS DISTINCT FROM p.removed_at OR
     coalesce(p.body->>'removalGeneration','0') <> '0' OR
     (a.started_at IS NOT NULL AND (
@@ -66,15 +72,17 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int) (
         NOT a.removing OR (p.body->>'fencedAt') IS NULL OR
         a.stopped_at < (p.body->>'fencedAt')::timestamptz OR a.stopped_at > clock_timestamp()))
  FROM openshell_test.allocations a JOIN openshell_test.placements p ON p.id=a.placement
- WHERE a.tenant=$1 AND a.builder=$2 AND a.creating LIMIT $3`, q.TenantID, q.BuilderID, limit+1)
+ WHERE a.tenant=$1 AND a.builder=$2
+    AND (a.creating OR a.started_at IS NOT NULL OR p.body->>'confirmedAt' IS NOT NULL)
+ LIMIT $3`, q.TenantID, q.BuilderID, limit+1)
 	if err != nil {
 		return a, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var start, stop *time.Time
+		var reserved, start, stop *time.Time
 		var disputed bool
-		if err := rows.Scan(&start, &stop, &disputed); err != nil {
+		if err := rows.Scan(&reserved, &start, &stop, &disputed); err != nil {
 			return a, err
 		}
 		a.facts++
@@ -85,6 +93,10 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int) (
 			return a, ErrReportLimit
 		}
 		switch {
+		case reserved != nil && reserved.UnixMilli() >= q.ToMS:
+			continue
+		case !disputed && stop != nil && stop.UnixMilli() <= q.FromMS:
+			continue
 		case start == nil || disputed:
 			a.pending++
 		case start.UnixMilli() >= q.ToMS:

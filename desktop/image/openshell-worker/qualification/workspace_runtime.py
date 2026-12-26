@@ -71,7 +71,7 @@ def allowed(method, req):
     )
 
 
-def public_method(method, channel, pin, database, identity, *, sentinel=None, validity=None):
+def public_method(method, channel, pin, database, identity, *, sentinel=None, validity=None, check=None):
     rpc = channel.unary_unary(PREFIX + method)
     message = getattr(api, method + "Request")
 
@@ -96,14 +96,23 @@ def public_method(method, channel, pin, database, identity, *, sentinel=None, va
             remaining = ctx.time_remaining()
             if not ctx.is_active() or (remaining is not None and remaining <= 0):
                 ctx.abort(grpc.StatusCode.DEADLINE_EXCEEDED, "deadline exceeded")
+            # The main thread may be asleep in wait_for_termination.
+            # Recheck the signal flag here and again at dispatch, after
+            # inventory reads and encoding, before a mutation can start.
+            if check is not None:
+                try:
+                    check()
+                except InterruptedError:
+                    ctx.abort(grpc.StatusCode.UNAVAILABLE, "worker stopping")
             return remaining
 
         budget()
         try:
             if verify_inventory(database, context=ctx, sentinel=sentinel) != identity:
                 raise ValueError("inventory changed")
+            raw = req.SerializeToString()
             remaining = budget()
-            call = rpc.future(req.SerializeToString(), timeout=min(8, remaining or 8))
+            call = rpc.future(raw, timeout=min(8, remaining or 8))
             # The controller can disconnect between dispatch and registration.
             # Cancellation cannot roll back an already committed mutation.
             if not ctx.add_callback(call.cancel):
@@ -127,7 +136,7 @@ def require_worker_route(ip, address):
         raise ValueError("worker address mismatch")
 
 
-def expose(address, bundle, channel, database, identity, *, validity=None):
+def expose(address, bundle, channel, database, identity, *, validity=None, check=None):
     pin = bundle["controllerSHA256"]
     if not re.fullmatch("[a-f0-9]{64}", pin):
         raise ValueError("invalid controller pin")
@@ -138,9 +147,12 @@ def expose(address, bundle, channel, database, identity, *, validity=None):
         raise ValueError("qualification is loopback only")
     if validity is not None:
         require_worker_route(bundle["address"], address)
+        if check is None:
+            raise ValueError("worker listener requires a shutdown guard")
+        check()
     if verify_inventory(database, sentinel=sentinel) != identity:
         raise ValueError("workspace store replaced before exposure")
-    methods = {k: public_method(k, channel, pin, database, identity, sentinel=sentinel, validity=validity)
+    methods = {k: public_method(k, channel, pin, database, identity, sentinel=sentinel, validity=validity, check=check)
                for k in METHODS}
     server = grpc.server(
         concurrent.futures.ThreadPoolExecutor(max_workers=3), options=OPTIONS, maximum_concurrent_rpcs=3

@@ -7,6 +7,7 @@ import (
 
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
+	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
 )
 
 func TestControllerAllocationLifecycle(t *testing.T) {
@@ -172,5 +173,86 @@ func TestAllocationSharesReportLimit(t *testing.T) {
 	requireOK(t, s.Collect(ctx, "node", []usage.Event{extra}))
 	if _, err := s.Report(ctx, q); !errors.Is(err, ErrReportLimit) {
 		t.Fatal("combined report exceeded budget", err)
+	}
+}
+
+// Use the pre-meter controller's durable guard protocol and a real fixture
+// CLI. A downlevel writer knows nothing about allocations, even when another
+// replica opted in at reservation time.
+func TestAllocationMixedVersion(t *testing.T) {
+	for _, mode := range []string{"legacy-confirm", "lost-removal", "interrupted"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			base := configured(t)
+			s, err := NewWithAllocationMeter(ctx, base.db, testRoutes(), true)
+			requireOK(t, err)
+			attachFixture(t, s, t.TempDir())
+			r, err := s.Command(ctx, request(7))
+			requireOK(t, err)
+			p := r.Placement
+			q := usage.Query{Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, FromMS: p.ReservedAt.UnixMilli(), ToMS: p.ExpiresAt.UnixMilli()}
+			check := func(from, to int64, pending int) {
+				t.Helper()
+				window := q
+				window.FromMS, window.ToMS = from, to
+				report, err := s.Report(ctx, window)
+				if err != nil || report.Pending != pending || report.AllocatedMS != 0 {
+					t.Errorf("expected pending %d, got %+v %v", pending, report, err)
+				}
+			}
+			legacy := func(creating bool) string {
+				token := newToken()
+				s.mustExec(t, ctx, "INSERT INTO openshell_test.provider_writes(placement,realm,creating,token) VALUES($1,$2,$3,$4::text::uuid)", p.PlacementID, p.Realm, creating, token)
+				return token
+			}
+			target := worker.Target{Realm: p.Realm, Workspace: p.WorkspaceName, Subject: p.GatewayID, PlacementID: p.PlacementID, Generation: p.Epoch}
+			client := s.routes[p.WorkerID].client
+			transition := pool.Command{Op: "release", PlacementID: p.PlacementID, WorkerID: p.WorkerID, Realm: p.Realm, Epoch: p.Epoch}
+			switch mode {
+			case "legacy-confirm":
+				token := legacy(true)
+				uid, err := client.Ensure(ctx, target)
+				requireOK(t, err)
+				confirm := transition
+				confirm.Op, confirm.WorkspaceID = "confirm", uid
+				_, err = s.apply(ctx, confirm)
+				requireOK(t, err)
+				requireOK(t, s.completeWrite(token, completedWrite{id: p.PlacementID, workspace: uid}))
+				check(q.FromMS, q.ToMS, 1)
+			case "lost-removal":
+				requireOK(t, s.Reconcile(ctx, p.PlacementID))
+			case "interrupted":
+				token, _, err := s.guardWrite(ctx, p.PlacementID)
+				requireOK(t, err)
+				check(q.FromMS-1000, q.FromMS, 0)
+				check(q.FromMS, q.ToMS, 1)
+				requireOK(t, s.releaseWrite(p.PlacementID, token))
+			}
+			s.mustCommand(t, ctx, transition)
+			if mode == "lost-removal" {
+				token := legacy(false)
+				st, err := s.Inspect(ctx, p.PlacementID)
+				requireOK(t, err)
+				target.WorkspaceID = st.Placement.WorkspaceID
+				requireOK(t, client.Remove(ctx, target))
+				// The external deletion succeeded but its placement write rolled back.
+				tx, err := s.db.Begin(ctx)
+				requireOK(t, err)
+				defer tx.Rollback(ctx)
+				_, err = tx.Exec(ctx, "UPDATE openshell_test.placements SET removed_at=clock_timestamp() WHERE id=$1", p.PlacementID)
+				requireOK(t, err)
+				requireOK(t, tx.Rollback(ctx))
+				requireOK(t, s.releaseWrite(p.PlacementID, token))
+			}
+			requireOK(t, s.Reconcile(ctx, p.PlacementID))
+			check(q.FromMS, q.ToMS, 1)
+			check(q.FromMS-1000, q.FromMS, 0)
+			if mode == "interrupted" {
+				st, err := s.Inspect(ctx, p.PlacementID)
+				requireOK(t, err)
+				stop := st.RemovedAt.UnixMilli()
+				check(stop, stop+1000, 0)
+			}
+		})
 	}
 }

@@ -38,6 +38,7 @@ type config struct {
 }
 
 var invalid = errors.New("invalid TEST meter configuration or input")
+var errReadCA = errors.New("cannot read TEST meter CA")
 
 func readBatch(r io.Reader) ([]usage.Event, error) {
 	limited := &io.LimitedReader{R: r, N: (512 << 10) + 1}
@@ -85,7 +86,7 @@ func runInput(path string, input io.Reader) error {
 		}
 	}
 	if o := c.Observer; o != nil {
-		if !filepath.IsAbs(o.Socket) || filepath.Clean(o.Socket) != o.Socket || o.UID == 0 || o.UID == 65534 || o.UID == uint32(os.Geteuid()) {
+		if !filepath.IsAbs(o.Socket) || filepath.Clean(o.Socket) != o.Socket || !producer.ValidPeerUID(o.UID) || o.UID == uint32(os.Geteuid()) {
 			return invalid
 		}
 		shutdown, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -143,7 +144,7 @@ func (c config) collect(shutdown context.Context, rows []usage.Event) error {
 func (c config) sender() (*producer.Sender, error) {
 	ca, err := os.ReadFile(c.CAFile)
 	if err != nil {
-		return nil, invalid
+		return nil, errReadCA
 	}
 	cert, err := tls.LoadX509KeyPair(c.CertFile, c.KeyFile)
 	if err != nil {

@@ -6,10 +6,11 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import tempfile
-import unittest
-from unittest import mock
+from threading import Timer
+from unittest import TestCase, mock, skipUnless
 
 from cryptography.hazmat.primitives import hashes
 import grpc
@@ -20,14 +21,42 @@ from test_worker import certificate, pem
 from test_workspace_driver import SCHEMA
 
 
-class Inventory(unittest.TestCase):
+class Inventory(TestCase):
+    def test_shutdown_fences_mutations_before_supervisor_wakes(self):
+        leaf, _ = certificate("pinned")
+        channel = mock.Mock()
+        database = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gateway.db"
+        database.touch(mode=0o600)
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(SCHEMA)
+        identity = runtime.verify_inventory(database)
+        ctx = mock.Mock(spec=grpc.ServicerContext)
+        ctx.time_remaining.return_value = 5
+        ctx.auth_context.return_value = {"x509_pem_cert": [pem(leaf).encode()]}
+        ctx.abort.side_effect = PermissionError
+        req = runtime.api.DeleteWorkspaceRequest(name="ocw-123456789abcdef")
+        with worker_runtime.cancellation() as check:
+            rpc = runtime.public_method("DeleteWorkspace", channel, leaf.fingerprint(hashes.SHA256()).hex(),
+                                        database, identity, check=check)
+            forward = channel.unary_unary.return_value.future
+            rpc.unary_unary(req, ctx)
+            forward.assert_called_once_with(req.SerializeToString(), timeout=5)
+            # Simulate the main thread waiting on listener termination. No
+            # supervision poll can withdraw this listener before the call.
+            signal.raise_signal(signal.SIGTERM)
+            with self.assertRaises(PermissionError):
+                rpc.unary_unary(req, ctx)
+        ctx.abort.assert_called_once_with(grpc.StatusCode.UNAVAILABLE, "worker stopping")
+        forward.assert_called_once()
+
     def test_listener_rejects_non_worker_routes_before_opening_storage(self):
         now = dt.datetime.now(dt.timezone.utc)
         validity = now, now + dt.timedelta(hours=1)
         bundle = dict(controllerSHA256="a" * 64, sentinelName="inventory-marker", sentinelId="expected-id")
         for ip in ("0.0.0.0", "127.0.0.1", "10.128.0.1", "10.128.15.254", "10.128.16.0", "worker.invalid"):
             with self.subTest(ip=ip), self.assertRaises(ValueError):
-                runtime.expose(ip + ":17670", bundle | {"address": ip}, None, None, None, validity=validity)
+                runtime.expose(ip + ":17670", bundle | {"address": ip}, None, None, None,
+                               validity=validity, check=lambda: None)
 
     def test_long_lived_connection_cannot_outlast_server_credentials(self):
         leaf, _ = certificate("pinned")
@@ -86,20 +115,32 @@ class Inventory(unittest.TestCase):
                 server = grpc.server(pool)
                 self.assertTrue(server.add_insecure_port("unix:" + str(root / "private.sock")))
                 server.start()
+                # A broken indefinite wait must fail this test, never wedge it.
+                watchdog = Timer(4, server.stop, args=(0,))
+                watchdog.start()
                 try:
+                    ticks = 0
+
                     def drift():
+                        nonlocal ticks
+                        ticks += 1
+                        if ticks == 1:
+                            return
                         result = conn.execute("DELETE FROM objects WHERE id=?", (sentinel[1],))
                         self.assertEqual(result.rowcount, 1, "lost sentinel did not withdraw listener")
 
                     with self.assertRaisesRegex(ValueError, "sentinel"):
                         worker_runtime.supervise(server, drift, db, identity, sentinel)
+                    self.assertEqual(ticks, 2)
                     self.assertFalse(server.wait_for_termination(timeout=1))
                 finally:
+                    watchdog.cancel()
+                    watchdog.join(1)
                     server.stop(0).wait()
 
 
-@unittest.skipUnless(hasattr(os, "memfd_create"), "Linux sealed bootstrap")
-class Handoff(unittest.TestCase):
+@skipUnless(hasattr(os, "memfd_create"), "Linux sealed bootstrap")
+class Handoff(TestCase):
     def test_rejects_unsealed_partial_seals_and_oversize_payloads(self):
         def handoff(data, seal):
             fd = os.memfd_create("bootstrap", os.MFD_ALLOW_SEALING)

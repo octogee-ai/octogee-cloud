@@ -15,11 +15,14 @@ QUAL = SRC / "qualification"
 GATEWAY = "7bc66d05fce1f374f5d1b3a03b85ffb3feeb89a90c3caec60fed597b7577b6b5"
 
 
-def checked(path, expected):
-    with path.open("rb") as stream:
+def checked(path, expected, snapshot):
+    # Validate exactly the private copy used by the extractor or compiler.
+    # A replaced path or a write to the original inode cannot change it.
+    shutil.copyfile(path, snapshot)
+    with snapshot.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
             raise ValueError(f"unexpected digest for {path.name}")
-    return path
+    return snapshot
 
 
 def assemble(inputs, target):
@@ -36,9 +39,9 @@ def assemble(inputs, target):
             spec, sha = line.split(" --hash=sha256:")
             name, version = spec.replace("-", "_").split("==")
             wheel, = inputs.glob(f"{name}-{version}-*.whl")
-            with zipfile.ZipFile(checked(wheel, sha)) as z:
+            with zipfile.ZipFile(checked(wheel, sha, scratch / f"{name}.whl")) as z:
                 z.extractall(tools if name == "grpcio_tools" else runtime)
-        gateway = checked(inputs / "gateway.tgz", GATEWAY)
+        gateway = checked(inputs / "gateway.tgz", GATEWAY, scratch / "gateway.tgz")
         with tarfile.open(gateway, "r:gz") as archive:
             member = archive.getmember("openshell-gateway")
             if not member.isfile():
@@ -48,7 +51,7 @@ def assemble(inputs, target):
         names = []
         for line in (QUAL / "proto.sha256").read_text().splitlines():
             sha, name = line.split()
-            shutil.copyfile(checked(inputs / name, sha), scratch / name)
+            checked(inputs / name, sha, scratch / name)
             names.append(name)
         subprocess.run([sys.executable, "-BS", "-m", "grpc_tools.protoc", "-I.",
                         "--python_out=runtime", "--grpc_python_out=runtime", *names],
