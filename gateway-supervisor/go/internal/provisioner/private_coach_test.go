@@ -338,7 +338,7 @@ func TestWakeCoachSurvivingSocket(t *testing.T) {
 	}{
 		{nil, boot - 100_000}, {boot - 1, boot - 1}, {boot - 1, boot - 1},
 		{float64(boot) + 0.5, boot - 100_000}, {"500001", boot - 100_000},
-		{boot, boot}, {boot + 30_000, boot + 30_000},
+		{1 << 53, 0}, {boot, boot}, {boot + 30_000, boot + 30_000},
 	} {
 		row["lastTransportActivityAt"] = tc.proof
 		if got := probes.connectedAt(t.Context(), rpc, "alice"); got != tc.want {

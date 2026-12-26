@@ -594,7 +594,11 @@ func coachConfirmedAt(status any, slug string) int64 {
 	}
 	// In the pinned Mattermost monitor this is the send time of a matched
 	// authenticated application ping. A protocol pong or event is insufficient.
-	return max(login, coachTimestamp(account["lastTransportActivityAt"]))
+	transport := account["lastTransportActivityAt"]
+	if at, ok := jsonNumberFloat(transport); ok && at > 9007199254740991 {
+		return 0
+	}
+	return max(login, coachTimestamp(transport))
 }
 
 func coachTimestamp(raw any) int64 {
