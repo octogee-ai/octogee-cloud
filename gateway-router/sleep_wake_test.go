@@ -1582,3 +1582,205 @@ func TestNewServerSleepWakeDisabledWhenEnvUnset(t *testing.T) {
 		t.Fatal("expected sleepWake to be nil when SLEEP_WAKE_CONTROLLER_URL is unset")
 	}
 }
+
+type testSleepRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f testSleepRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSleepWakeHardeningSecretsCacheActivityAndOriginZone(t *testing.T) {
+	// 1. Malformed base64:/hex: prefixed secrets must be skipped (never treated as literal keys).
+	if got := parseHMACSecrets("base64:!!!bad!!!,hex:nothex"); len(got) != 0 {
+		t.Fatalf("expected 0 secrets for malformed prefixed entries, got %d", len(got))
+	}
+	if got := parseHMACSecrets("base64:!!!bad!!!,valid-raw"); len(got) != 1 || string(got[0]) != "valid-raw" {
+		t.Fatalf("unexpected parsed secrets: %q", got)
+	}
+
+	// 2. ticketCacheOrder must compact expired entries rather than growing unboundedly.
+	curTime := time.Unix(1_798_220_000, 0)
+	cidrs, _ := ParseAllowedCIDRs("10.4.0.0/16,fe80::/10")
+	coord := NewSleepWakeCoordinator(SleepWakeOptions{
+		ControllerURL:         "http://127.0.0.1:1",
+		AllowedOriginCIDRs:    cidrs,
+		TicketCacheTTL:        time.Second,
+		TicketCacheMaxEntries: 4,
+		Now:                   func() time.Time { return curTime },
+		HTTPClient: &http.Client{
+			Transport: testSleepRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"accepted":1}`)),
+				}, nil
+			}),
+		},
+	})
+	defer coord.Close()
+
+	for i := 0; i < 40; i++ {
+		curTime = curTime.Add(2 * time.Second)
+		key := sha256.Sum256([]byte(fmt.Sprintf("gw-1\x00ticket-%d", i)))
+		coord.cacheVerifiedTicket(key, curTime)
+	}
+	coord.ticketCacheMu.Lock()
+	orderLen := len(coord.ticketCacheOrder)
+	coord.ticketCacheMu.Unlock()
+	if orderLen > 8 {
+		t.Fatalf("ticketCacheOrder leaked: len=%d, want <= 8", orderLen)
+	}
+
+	// 3. Activity map entries are evicted on FlushActivity once idle & flushed.
+	coord.RecordActivity("gw-ephemeral-1")
+	if err := coord.FlushActivity(context.Background()); err != nil {
+		t.Fatalf("FlushActivity err = %v", err)
+	}
+	coord.activityMu.RLock()
+	actLen := len(coord.activity)
+	coord.activityMu.RUnlock()
+	if actLen != 0 {
+		t.Fatalf("expected flushed idle activity entry evicted, got %d entries", actLen)
+	}
+
+	// 4. ValidateOrigin rejects IPv6 zone identifiers.
+	if err := coord.ValidateOrigin("http://[fe80::1%25eth0]:3001"); err == nil {
+		t.Fatal("expected ValidateOrigin to reject IPv6 zone identifier")
+	}
+}
+
+func TestSleepWakeActivityConcurrentFlushRemoveStateAndRetryNoLoss(t *testing.T) {
+	inFlightFlush := make(chan struct{})
+	releaseFlush := make(chan struct{})
+	var flushAttempt atomic.Int32
+	var flushedMu sync.Mutex
+	var flushedGateways []map[string]int64
+
+	coord := NewSleepWakeCoordinator(SleepWakeOptions{
+		ControllerURL: "http://127.0.0.1:1",
+		HTTPClient: &http.Client{
+			Transport: testSleepRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				attempt := flushAttempt.Add(1)
+				var payload activityBatchRequest
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				if attempt == 1 {
+					close(inFlightFlush)
+					<-releaseFlush
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("temporary failure")),
+					}, nil
+				}
+				flushedMu.Lock()
+				flushedGateways = append(flushedGateways, payload.Gateways)
+				flushedMu.Unlock()
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"accepted":1}`)),
+				}, nil
+			}),
+		},
+	})
+	defer coord.Close()
+
+	// Seed state & activity for gw-race, then start a FlushActivity that will fail.
+	coord.upsertState(SleepSummary{GatewayID: "gw-race", SleepState: SleepStateAwake, SleepEpoch: 1})
+	coord.RecordActivity("gw-race")
+
+	flushErrCh := make(chan error, 1)
+	go func() {
+		flushErrCh <- coord.FlushActivity(context.Background())
+	}()
+	<-inFlightFlush
+
+	// While the flush HTTP POST is in flight, removeState runs concurrently and
+	// MUST NOT evict the in-flight entry (otherwise the failed flush retry is lost).
+	coord.removeState("gw-race")
+	close(releaseFlush)
+
+	if err := <-flushErrCh; err == nil {
+		t.Fatal("expected first FlushActivity attempt to return error")
+	}
+
+	// Next FlushActivity must still have gw-race dirty and successfully flush it.
+	if err := coord.FlushActivity(context.Background()); err != nil {
+		t.Fatalf("retry FlushActivity err = %v", err)
+	}
+	flushedMu.Lock()
+	foundRetry := false
+	for _, batch := range flushedGateways {
+		if batch["gw-race"] > 0 {
+			foundRetry = true
+		}
+	}
+	flushedMu.Unlock()
+	if !foundRetry {
+		t.Fatalf("expected failed flush for gw-race to be retried after concurrent removeState; flushed=%v", flushedGateways)
+	}
+
+	// Exercise concurrent TrackConnection + RecordActivity + removeState + FlushActivity under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				rel := coord.TrackConnection("gw-conn-race")
+				if coord.ActiveConnections("gw-conn-race") <= 0 {
+					t.Errorf("active connections dropped to <= 0 while connection held")
+				}
+				coord.RecordActivity("gw-conn-race")
+				coord.upsertState(SleepSummary{GatewayID: "gw-conn-race", SleepState: SleepStateAwake, SleepEpoch: int64(j + 1)})
+				coord.removeState("gw-conn-race")
+				_ = coord.FlushActivity(context.Background())
+				rel()
+			}
+		}()
+	}
+	wg.Wait()
+	if got := coord.ActiveConnections("gw-conn-race"); got != 0 {
+		t.Fatalf("ActiveConnections after all releases = %d, want 0", got)
+	}
+	if err := coord.FlushActivity(context.Background()); err != nil {
+		t.Fatalf("final FlushActivity err = %v", err)
+	}
+
+	// Verify RecordActivity samples c.now() INSIDE activityMu so a caller blocked
+	// behind an eviction never recreates an evicted entry with an older timestamp.
+	var clockMs atomic.Int64
+	clockMs.Store(1000)
+	orderedCoord := NewSleepWakeCoordinator(SleepWakeOptions{
+		ControllerURL: "http://127.0.0.1:1",
+		Now:           func() time.Time { return time.UnixMilli(clockMs.Load()) },
+		HTTPClient: &http.Client{
+			Transport: testSleepRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"accepted":1}`)),
+				}, nil
+			}),
+		},
+	})
+	defer orderedCoord.Close()
+
+	// Hold activityMu while launching RecordActivity, advance the clock to 5000,
+	// then release activityMu: RecordActivity must sample 5000 (not pre-lock 1000).
+	orderedCoord.activityMu.Lock()
+	recDone := make(chan struct{})
+	go func() {
+		defer close(recDone)
+		orderedCoord.RecordActivity("gw-clock-order")
+	}()
+	time.Sleep(10 * time.Millisecond)
+	clockMs.Store(5000)
+	orderedCoord.activityMu.Unlock()
+	<-recDone
+
+	orderedCoord.activityMu.RLock()
+	gotTs := orderedCoord.activity["gw-clock-order"].lastActivityMs
+	orderedCoord.activityMu.RUnlock()
+	if gotTs != 5000 {
+		t.Fatalf("RecordActivity recorded timestamp %d, want 5000 (must sample clock under activityMu)", gotTs)
+	}
+}

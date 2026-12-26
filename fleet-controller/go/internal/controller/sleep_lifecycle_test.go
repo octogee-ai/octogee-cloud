@@ -20,9 +20,10 @@ import (
 )
 
 type spySleepDriver struct {
-	name        string
-	deletedRefs []sleepdriver.SnapshotRef
-	deleteErr   error
+	name           string
+	deletedRefs    []sleepdriver.SnapshotRef
+	deletedTargets []sleepdriver.GatewaySleepTarget
+	deleteErr      error
 }
 
 func (d *spySleepDriver) Name() string { return d.name }
@@ -32,7 +33,8 @@ func (d *spySleepDriver) Freeze(context.Context, sleepdriver.GatewaySleepTarget)
 func (d *spySleepDriver) Restore(context.Context, sleepdriver.GatewaySleepTarget, sleepdriver.SnapshotRef) (sleepdriver.WakeResult, error) {
 	return sleepdriver.WakeResult{}, nil
 }
-func (d *spySleepDriver) DeleteSnapshot(_ context.Context, _ sleepdriver.GatewaySleepTarget, ref sleepdriver.SnapshotRef) error {
+func (d *spySleepDriver) DeleteSnapshot(_ context.Context, target sleepdriver.GatewaySleepTarget, ref sleepdriver.SnapshotRef) error {
+	d.deletedTargets = append(d.deletedTargets, target)
 	d.deletedRefs = append(d.deletedRefs, ref)
 	return d.deleteErr
 }
@@ -246,5 +248,31 @@ func TestSupervisorSleepClientPrepareBusyAndPostWake(t *testing.T) {
 	}
 	if !slices.Equal(seenPaths, []string{prepareSleepPath, postWakePath}) {
 		t.Fatalf("seenPaths = %v", seenPaths)
+	}
+}
+
+func TestCleanupSleepSnapshotUsesGatewayNamespace(t *testing.T) {
+	drv := &spySleepDriver{name: "gke-pod-snapshot"}
+	snapRef := "ps-iso-1-9"
+	d := &deploymentReconciler{
+		namespace:        "octogee",
+		gatewayNamespace: "octogee-gateways",
+		sleepDriver:      drv,
+		getSleepState: func(_ context.Context, id string) (*platformstate.GatewaySleepState, error) {
+			return &platformstate.GatewaySleepState{
+				GatewayID:   id,
+				SleepState:  platformstate.SleepStateSleeping,
+				SleepDriver: "gke-pod-snapshot",
+				SleepEpoch:  9,
+				SnapshotRef: &snapRef,
+			}, nil
+		},
+	}
+
+	if err := d.cleanupSleepSnapshot(context.Background(), "gw-iso-1"); err != nil {
+		t.Fatalf("cleanupSleepSnapshot err = %v", err)
+	}
+	if len(drv.deletedTargets) != 1 || drv.deletedTargets[0].Namespace != "octogee-gateways" {
+		t.Fatalf("deletedTargets = %+v, want namespace octogee-gateways", drv.deletedTargets)
 	}
 }

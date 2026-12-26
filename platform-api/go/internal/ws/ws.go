@@ -30,9 +30,11 @@ const (
 	OpPing         byte = 0x9
 	OpPong         byte = 0xA
 
-	wsAcceptGUID      = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	DefaultMaxPayload = int64(1024 * 1024)
-	maxControlPayload = 125
+	wsAcceptGUID        = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	DefaultMaxPayload   = int64(1024 * 1024)
+	maxControlPayload   = 125
+	defaultWriteTimeout = 15 * time.Second
+	closeWriteTimeout   = 2 * time.Second
 )
 
 type CloseError struct {
@@ -48,14 +50,19 @@ func (e *CloseError) Error() string {
 }
 
 type Conn struct {
-	raw        net.Conn
-	br         *bufio.Reader
-	bw         *bufio.Writer
-	isServer   bool
-	maxPayload int64
-	writeMu    sync.Mutex
-	closed     atomic.Bool
-	onPong     func()
+	raw                 net.Conn
+	br                  *bufio.Reader
+	bw                  *bufio.Writer
+	isServer            bool
+	maxPayload          int64
+	writeMu             sync.Mutex
+	deadlineMu          sync.Mutex
+	userWriteDeadline   time.Time
+	activeFrameDeadline time.Time
+	closing             bool
+	closeDeadline       time.Time
+	closed              atomic.Bool
+	onPong              func()
 }
 
 func NewConn(raw net.Conn, isServer bool, maxPayload int64) *Conn {
@@ -77,6 +84,33 @@ func (c *Conn) SetOnPong(fn func()) {
 
 func (c *Conn) SetReadDeadline(t time.Time) error {
 	return c.raw.SetReadDeadline(t)
+}
+
+func earlierDeadline(a, b time.Time) time.Time {
+	if a.IsZero() {
+		return b
+	}
+	if b.IsZero() {
+		return a
+	}
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
+func (c *Conn) applyEffectiveWriteDeadlineLocked() error {
+	d := earlierDeadline(c.userWriteDeadline, c.activeFrameDeadline)
+	d = earlierDeadline(d, c.closeDeadline)
+	return c.raw.SetWriteDeadline(d)
+}
+
+func (c *Conn) SetWriteDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	c.userWriteDeadline = t
+	err := c.applyEffectiveWriteDeadlineLocked()
+	c.deadlineMu.Unlock()
+	return err
 }
 
 func (c *Conn) IsClosed() bool {
@@ -237,11 +271,19 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
 	fmt.Fprintf(&reqBuf, "Sec-WebSocket-Key: %s\r\n", key)
 	reqBuf.WriteString("Sec-WebSocket-Version: 13\r\n")
 	for k, vals := range opts.Headers {
+		if strings.ContainsAny(k, "\r\n") {
+			_ = nc.Close()
+			return nil, errors.New("websocket handshake invalid header name")
+		}
 		lower := strings.ToLower(k)
 		if lower == "host" || lower == "upgrade" || lower == "connection" || lower == "sec-websocket-key" || lower == "sec-websocket-version" {
 			continue
 		}
 		for _, v := range vals {
+			if strings.ContainsAny(v, "\r\n") {
+				_ = nc.Close()
+				return nil, errors.New("websocket handshake invalid header value")
+			}
 			fmt.Fprintf(&reqBuf, "%s: %s\r\n", k, v)
 		}
 	}
@@ -264,6 +306,7 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
 		return nil, fmt.Errorf("websocket handshake failed: HTTP %d", resp.StatusCode)
 	}
 	if resp.Header.Get("Sec-WebSocket-Accept") != AcceptKey(key) {
+		_ = resp.Body.Close()
 		_ = nc.Close()
 		return nil, errors.New("websocket handshake invalid Sec-WebSocket-Accept")
 	}
@@ -421,7 +464,22 @@ func (c *Conn) writeFrame(opcode byte, payload []byte) error {
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
-	return c.writeFrameLocked(opcode, payload)
+	c.deadlineMu.Lock()
+	if c.closing {
+		c.deadlineMu.Unlock()
+		return net.ErrClosed
+	}
+	c.activeFrameDeadline = time.Now().Add(defaultWriteTimeout)
+	_ = c.applyEffectiveWriteDeadlineLocked()
+	c.deadlineMu.Unlock()
+
+	err := c.writeFrameLocked(opcode, payload)
+
+	c.deadlineMu.Lock()
+	c.activeFrameDeadline = time.Time{}
+	_ = c.applyEffectiveWriteDeadlineLocked()
+	c.deadlineMu.Unlock()
+	return err
 }
 
 func (c *Conn) writeFrameLocked(opcode byte, payload []byte) error {
@@ -492,8 +550,23 @@ func (c *Conn) WritePing(payload []byte) error {
 }
 
 func (c *Conn) writeCloseFrame(code int, reason string) error {
+	// Record closing state and shorten the write deadline under deadlineMu
+	// before acquiring writeMu so a stalled or racing writer cannot extend the
+	// deadline past shutdown or deadlock close, while never extending a shorter
+	// caller-configured userWriteDeadline.
+	c.deadlineMu.Lock()
+	c.closing = true
+	c.closeDeadline = time.Now().Add(closeWriteTimeout)
+	_ = c.applyEffectiveWriteDeadlineLocked()
+	c.deadlineMu.Unlock()
+
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+
+	c.deadlineMu.Lock()
+	c.closeDeadline = time.Now().Add(closeWriteTimeout)
+	_ = c.applyEffectiveWriteDeadlineLocked()
+	c.deadlineMu.Unlock()
 	if len(reason) > 123 {
 		cut := 123
 		for !utf8.RuneStart(reason[cut]) {

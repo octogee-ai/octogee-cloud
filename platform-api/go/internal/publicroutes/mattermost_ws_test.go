@@ -506,3 +506,158 @@ func TestMattermostWSShutdownClosesConnectionsWithoutLeaks(t *testing.T) {
 		t.Fatalf("post-shutdown status=%d, want 503", got)
 	}
 }
+
+func TestMattermostWSConnectionCapAndStalledPeerCloseNoDeadlock(t *testing.T) {
+	t.Run("enforces MaxConnections with 503 and releases slot on close", func(t *testing.T) {
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := ws.Upgrade(w, r, ws.DefaultMaxPayload)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		})
+		proxy := NewMattermostWSProxy(MattermostWSDeps{
+			MMInternalURL:  "http://mattermost.internal:8065",
+			AllowedOrigins: []string{"https://app.example.com"},
+			DialContext:    pipeDialHandler(t, upstream),
+			MaxConnections: 1,
+		})
+		t.Cleanup(proxy.Close)
+
+		c1, err := dialWSHandler(t, proxy, http.Header{"Origin": {"https://app.example.com"}})
+		if err != nil {
+			t.Fatalf("dial c1: %v", err)
+		}
+		if got := wsUpgradeStatus(proxy, http.MethodGet, http.Header{"Origin": {"https://app.example.com"}}); got != http.StatusServiceUnavailable {
+			t.Fatalf("over-limit status=%d, want 503", got)
+		}
+		_ = c1.WriteClose(1000, "done")
+		_ = c1.Close()
+
+		// Wait briefly for the slot to be released and verify a new client succeeds.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			c2, err := dialWSHandler(t, proxy, http.Header{"Origin": {"https://app.example.com"}})
+			if err == nil {
+				_ = c2.WriteClose(1000, "done")
+				_ = c2.Close()
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("expected connection slot to be freed after close: %v", err)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	})
+
+	t.Run("shutdown does not deadlock when client stops reading", func(t *testing.T) {
+		writing := make(chan struct{})
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := ws.Upgrade(w, r, ws.DefaultMaxPayload)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			// Push frames continuously into the unbuffered net.Pipe so browser write blocks.
+			close(writing)
+			for i := 0; i < 16; i++ {
+				if err := conn.WriteText([]byte(strings.Repeat("x", 4096))); err != nil {
+					return
+				}
+			}
+		})
+		proxy := NewMattermostWSProxy(MattermostWSDeps{
+			MMInternalURL:   "http://mattermost.internal:8065",
+			AllowedOrigins:  []string{"https://app.example.com"},
+			DialContext:     pipeDialHandler(t, upstream),
+			PingInterval:    50 * time.Millisecond,
+			ReadIdleTimeout: 250 * time.Millisecond,
+		})
+		client, err := dialWSHandler(t, proxy, http.Header{"Origin": {"https://app.example.com"}})
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+		<-writing
+		time.Sleep(30 * time.Millisecond)
+
+		// Must complete promptly without deadlocking on stalled browser writeMu.
+		waitProxyClose(t, proxy)
+	})
+
+	t.Run("clamps pingInterval below readIdleTimeout so quiet responsive peer stays connected", func(t *testing.T) {
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := ws.Upgrade(w, r, ws.DefaultMaxPayload)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			for {
+				op, data, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				if op == ws.OpText {
+					_ = conn.WriteText(append([]byte("pong-ok:"), data...))
+				}
+			}
+		})
+
+		// Omit PingInterval (defaults to 30s) while setting a short ReadIdleTimeout (120ms):
+		// proxy must clamp pingInterval < readIdleTimeout so keepalive pings fire in time.
+		proxy := NewMattermostWSProxy(MattermostWSDeps{
+			MMInternalURL:   "http://mattermost.internal:8065",
+			AllowedOrigins:  []string{"https://app.example.com"},
+			DialContext:     pipeDialHandler(t, upstream),
+			ReadIdleTimeout: 120 * time.Millisecond,
+		})
+		t.Cleanup(proxy.Close)
+
+		if proxy.pingInterval >= proxy.readIdleTimeout {
+			t.Fatalf("pingInterval (%v) must be < readIdleTimeout (%v)", proxy.pingInterval, proxy.readIdleTimeout)
+		}
+
+		client, err := dialWSHandler(t, proxy, http.Header{"Origin": {"https://app.example.com"}})
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+
+		// Keep reading in the background so the client automatically answers proxy pings with pongs.
+		type frame struct {
+			op   byte
+			data []byte
+			err  error
+		}
+		frames := make(chan frame, 4)
+		go func() {
+			for {
+				op, data, err := client.ReadMessage()
+				frames <- frame{op, data, err}
+				if err != nil {
+					return
+				}
+			}
+		}()
+
+		// Stay quiet for > 2.5x ReadIdleTimeout; pings/pongs must keep the bridge alive.
+		time.Sleep(320 * time.Millisecond)
+
+		if err := client.WriteText([]byte("still-here")); err != nil {
+			t.Fatalf("WriteText after quiet idle interval failed: %v", err)
+		}
+		select {
+		case got := <-frames:
+			if got.err != nil || got.op != ws.OpText || string(got.data) != "pong-ok:still-here" {
+				t.Fatalf("unexpected frame after quiet idle interval: %+v", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for echo after quiet idle interval")
+		}
+	})
+}
