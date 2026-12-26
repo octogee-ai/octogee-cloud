@@ -246,8 +246,13 @@ func TestFleetStateWakeCoach(t *testing.T) {
 					return resp
 				}
 				first, second := poll(h), poll(peer)
-				if state := readFleetState(t, h, key, `{"requestId":"id","gatewayId":"gw","wakeCoachSlug":"bob"}`, 200); state["coachConnectedAt"] != float64(0) {
-					t.Errorf("wrong owner inherited a receipt: %v", state)
+				// A signed Bob request would stop at Alice's mount check. Exercise
+				// the shared probe itself while Alice's channel snapshot is pending.
+				other := make(chan int64, 1)
+				go func() { other <- l.wakeCoach.connectedAt(t.Context(), l.RPC, "bob") }()
+				synctest.Wait()
+				if len(other) == 0 {
+					t.Error("a different owner waited for Alice's probe")
 				}
 				if tc.cancel == 1 {
 					first.cancel()
@@ -269,6 +274,9 @@ func TestFleetStateWakeCoach(t *testing.T) {
 					}
 				}
 				close(release)
+				if at := <-other; at != 0 {
+					t.Errorf("a different owner inherited Alice's receipt %d", at)
+				}
 				verify := func(r response, canceled bool) {
 					close(r.rec.deliver)
 					<-r.ready
