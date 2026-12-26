@@ -22,7 +22,7 @@ from test_workspace_driver import SCHEMA
 
 
 class Inventory(TestCase):
-    def test_shutdown_fences_mutations_before_supervisor_wakes(self):
+    def mutation(self):
         leaf, _ = certificate("pinned")
         channel = mock.Mock()
         database = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gateway.db"
@@ -35,6 +35,10 @@ class Inventory(TestCase):
         ctx.auth_context.return_value = {"x509_pem_cert": [pem(leaf).encode()]}
         ctx.abort.side_effect = PermissionError
         req = runtime.api.DeleteWorkspaceRequest(name="ocw-123456789abcdef")
+        return channel, leaf, database, identity, ctx, req
+
+    def test_shutdown_fences_mutations_before_supervisor_wakes(self):
+        channel, leaf, database, identity, ctx, req = self.mutation()
         with worker_runtime.cancellation() as check:
             rpc = runtime.public_method("DeleteWorkspace", channel, leaf.fingerprint(hashes.SHA256()).hex(),
                                         database, identity, check=check)
@@ -48,6 +52,35 @@ class Inventory(TestCase):
                 rpc.unary_unary(req, ctx)
         ctx.abort.assert_called_once_with(grpc.StatusCode.UNAVAILABLE, "worker stopping")
         forward.assert_called_once()
+
+    def test_expiry_during_inventory_stops_dispatch(self):
+        verify = runtime.verify_inventory
+        for expires in ("controller", "chain"):
+            with self.subTest(expires=expires):
+                channel, leaf, database, identity, ctx, req = self.mutation()
+                # Only the selected credential reaches its exclusive expiry
+                # while the request is waiting on the SQLite snapshot.
+                leaf_end = leaf.not_valid_after_utc
+                delta = dt.timedelta(seconds=10)
+                chain_end = leaf_end + delta if expires == "controller" else leaf_end - delta
+                cutoff = min(leaf_end, chain_end)
+                validity = (leaf.not_valid_before_utc, chain_end)
+                rpc = runtime.public_method("DeleteWorkspace", channel, leaf.fingerprint(hashes.SHA256()).hex(),
+                                            database, identity, validity=validity)
+                with mock.patch.object(runtime.dt, "datetime", wraps=dt.datetime) as clock:
+                    clock.now.return_value = cutoff - dt.timedelta(milliseconds=1)
+
+                    def delayed(*args, **kwargs):
+                        result = verify(*args, **kwargs)
+                        clock.now.return_value = cutoff
+                        return result
+
+                    with mock.patch.object(runtime, "verify_inventory", side_effect=delayed) as snapshot:
+                        with self.assertRaises(PermissionError):
+                            rpc.unary_unary(req, ctx)
+                        snapshot.assert_called_once()
+                ctx.abort.assert_called_once_with(grpc.StatusCode.PERMISSION_DENIED, "expired identity")
+                channel.unary_unary.return_value.future.assert_not_called()
 
     def test_listener_rejects_non_worker_routes_before_opening_storage(self):
         now = dt.datetime.now(dt.timezone.utc)

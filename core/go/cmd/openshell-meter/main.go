@@ -91,7 +91,13 @@ func runInput(path string, input io.Reader) error {
 		}
 		shutdown, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		return c.collect(shutdown, nil)
+		err := c.collect(shutdown, nil)
+		// NotifyContext records the signal as the cancellation cause.
+		// A joined protocol or storage failure must still fail the unit.
+		if shutdown.Err() == context.Canceled && (err == context.Canceled || err == context.Cause(shutdown)) {
+			return nil
+		}
+		return err
 	}
 	rows, err := readBatch(input)
 	if err != nil {

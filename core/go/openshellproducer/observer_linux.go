@@ -46,6 +46,10 @@ func bootID() (string, error) {
 // returned transition and use Retry before recording further activity.
 var ErrClockUnstable = errors.New("unstable TEST observation clock")
 
+// ErrClockOffset holds an observation at its original sequence until the
+// established UTC offset can be reconciled. Never skip or restamp it.
+var ErrClockOffset = errors.New("TEST observation clock offset disputed")
+
 type clockReading struct{ before, elapsed, after int64 }
 type clockReader func() (clockReading, error)
 
@@ -122,8 +126,11 @@ func (s *Source) Record(t Transition) (usage.Event, error) {
 	defer j.unlock()
 	elapsed, anchor, err := s.clock.sample()
 	last := j.tail()
-	if err != ErrClockUnstable && (err != nil || last.Last > 0 && !matchesClock(last.Anchor, anchor)) {
-		return row, errInvalid
+	if err != nil && err != ErrClockUnstable {
+		return row, err
+	}
+	if err == nil && last.Last > 0 && !matchesClock(last.Anchor, anchor) {
+		err = ErrClockOffset
 	}
 	if last.Last > 0 {
 		anchor = last.Anchor
@@ -131,7 +138,7 @@ func (s *Source) Record(t Transition) (usage.Event, error) {
 	row = usage.Event{Version: 1, Environment: "test", WorkerID: last.Worker, BootID: last.Boot, Sequence: last.Last + 1,
 		UnixMS: anchor + elapsed, MonotonicMS: elapsed, TenantID: t.TenantID, BuilderID: t.BuilderID, Epoch: t.Epoch, PlacementID: t.PlacementID,
 		WorkloadID: t.WorkloadID, SessionID: t.SessionID, AttemptID: t.AttemptID, Kind: t.Kind}
-	if err == ErrClockUnstable {
+	if err != nil {
 		// Only the first transition lacks an established UTC anchor. Never
 		// forward an unstamped row. Retry resolves its offset on recovery.
 		if last.Last == 0 {
@@ -188,7 +195,7 @@ func (read clockReader) verify(e *usage.Event, retry *cursor) error {
 		e.UnixMS = e.MonotonicMS + offset
 	}
 	if !matchesClock(e.UnixMS-e.MonotonicMS, anchor) {
-		return errInvalid
+		return ErrClockOffset
 	}
 	return nil
 }
@@ -335,7 +342,7 @@ func (j *Journal) receive(ctx context.Context, path string, uid uint32, wake cha
 // Observe reconnects to one local trusted source. Drain independently so
 // pending events survive source outages and unavailable collectors never
 // block ingestion until the disk queue itself applies backpressure.
-func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint32) error {
+func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint32) (result error) {
 	boot, err := bootID()
 	if err != nil || !filepath.IsAbs(path) || !ValidPeerUID(uid) {
 		return errInvalid
@@ -348,7 +355,8 @@ func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint3
 	if !ok {
 		return errInvalid
 	}
-	ctx, cancel := context.WithCancelCause(ctx)
+	ctx, cancel := context.WithCancel(ctx)
+	var terminal error
 	wake := make(chan struct{}, 1)
 	finished := make(chan struct{})
 	go func() {
@@ -358,7 +366,7 @@ func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint3
 			// Clock noise closes the stream without an acknowledgment. The
 			// source still owns the same observation for the next connection.
 			if errors.Is(err, errStorage) || errors.Is(err, ErrRetryExpired) || errors.Is(err, errInvalid) || errors.Is(err, bufio.ErrBufferFull) || errors.Is(err, os.ErrPermission) {
-				cancel(err)
+				terminal = err
 				return
 			}
 			select {
@@ -368,9 +376,27 @@ func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint3
 			}
 		}
 	}()
-	defer func() { cancel(nil); <-finished }()
+	defer func() {
+		cancel()
+		<-finished
+		if terminal != nil {
+			if result == nil {
+				result = terminal
+			} else if result != terminal {
+				result = errors.Join(terminal, result)
+			}
+		}
+	}()
 	delay := time.Second
 	for {
+		// Flush snapshots its tail. Drain once after intake stops, including any
+		// batch accepted while the previous snapshot was in flight.
+		stopped := false
+		select {
+		case <-finished:
+			stopped = true
+		default:
+		}
 		_, err := j.Flush(ctx, s)
 		if errors.Is(err, errStorage) || errors.Is(err, errInvalid) {
 			return err
@@ -387,8 +413,12 @@ func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint3
 			delay = min(30*time.Second, delay*2)
 			continue
 		}
+		if stopped {
+			return nil
+		}
 		delay = time.Second
 		select {
+		case <-finished:
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-wake:

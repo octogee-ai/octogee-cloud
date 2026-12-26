@@ -82,11 +82,13 @@ def public_method(method, channel, pin, database, identity, *, sentinel=None, va
         leaf = x509.load_pem_x509_certificate(certs[0])
         if leaf.fingerprint(hashes.SHA256()).hex() != pin:
             ctx.abort(grpc.StatusCode.PERMISSION_DENIED, "client identity mismatch")
-        if validity is not None:
-            # A long-lived TLS channel can outlive its certificates.
-            now = dt.datetime.now(dt.timezone.utc)
-            if not (validity[0] <= now < validity[1] and leaf.not_valid_before_utc <= now < leaf.not_valid_after_utc):
-                ctx.abort(grpc.StatusCode.PERMISSION_DENIED, "expired identity")
+        def check_credentials():
+            if validity is not None:
+                now = dt.datetime.now(dt.timezone.utc)
+                if not (validity[0] <= now < validity[1] and leaf.not_valid_before_utc <= now < leaf.not_valid_after_utc):
+                    ctx.abort(grpc.StatusCode.PERMISSION_DENIED, "expired identity")
+
+        check_credentials()
         if not allowed(method, req):
             ctx.abort(grpc.StatusCode.PERMISSION_DENIED, "outside workspace scope")
         # Re-encode parsed messages, forward neither unknown fields nor
@@ -112,6 +114,8 @@ def public_method(method, channel, pin, database, identity, *, sentinel=None, va
                 raise ValueError("inventory changed")
             raw = req.SerializeToString()
             remaining = budget()
+            # Either certificate interval can expire while inventory waits.
+            check_credentials()
             call = rpc.future(raw, timeout=min(8, remaining or 8))
             # The controller can disconnect between dispatch and registration.
             # Cancellation cannot roll back an already committed mutation.

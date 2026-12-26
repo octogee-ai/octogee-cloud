@@ -121,6 +121,9 @@ CREATE INDEX IF NOT EXISTS os_pending ON openshell_test.placements(retry_after,i
 CREATE INDEX IF NOT EXISTS os_leased ON openshell_test.placements ((body->>'phase'))
  WHERE body->>'phase' IN ('reserved','active');
 -- Match fenced removal's placement-before-guard write order.
+-- Keep this SHARE lock before allocationSchema. Even when the index
+-- exists it lets in-flight guard inserts finish their allocation trigger
+-- before startup locks allocations (TestStartupDuringAllocationGuard).
 CREATE UNIQUE INDEX IF NOT EXISTS os_one_create ON openshell_test.provider_writes(realm) WHERE creating;
 `
 

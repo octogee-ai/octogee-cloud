@@ -69,11 +69,18 @@ class Payload(unittest.TestCase):
         lib.mkdir()
         module = lib / "native.so"
         module.write_bytes(b"module")
+        # Match the deployed modes regardless of the developer's umask.
+        for folder in (payload, lib):
+            folder.chmod(0o755)
+        for file in (payload / "entry.py", module):
+            file.chmod(0o644)
         owner = os.getuid()
         pinned = runtime_entry.digest(payload, owner)
         for target in (module, gateway, payload / "sitecustomize.py"):
             original = target.read_bytes() if target.exists() else None
             target.write_bytes(b"unqualified")
+            if original is None:
+                target.chmod(0o644)
             self.assertNotEqual(runtime_entry.digest(payload, owner), pinned)
             if original is None:
                 target.unlink()

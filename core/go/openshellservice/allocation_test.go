@@ -1,6 +1,7 @@
 package openshellservice
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -273,5 +274,55 @@ func TestAllocationMixedVersion(t *testing.T) {
 				check(stop, stop+1000, 0)
 			}
 		})
+	}
+}
+
+// Hold a real guard insert after it has locked provider_writes but before
+// the AFTER trigger updates allocations. A restarting replica must let the
+// trigger finish before taking any conflicting lock on allocations.
+func TestStartupDuringAllocationGuard(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	base := configured(t)
+	s, err := NewWithAllocationMeter(ctx, base.db, testRoutes(), true)
+	requireOK(t, err)
+	s.routes["node"] = route{"realm", &heldCleanup{}}
+	r, err := s.Command(ctx, request(1))
+	requireOK(t, err)
+	p := r.Placement
+	s.mustExec(t, ctx, `CREATE FUNCTION openshell_test.pause_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN PERFORM pg_advisory_xact_lock(1739,43); RETURN NEW; END $$;
+ CREATE TRIGGER pause_guard BEFORE INSERT ON openshell_test.provider_writes
+ FOR EACH ROW EXECUTE FUNCTION openshell_test.pause_guard()`)
+	block, err := s.db.Begin(ctx)
+	requireOK(t, err)
+	defer block.Rollback(context.Background())
+	var pid int
+	requireOK(t, block.QueryRow(ctx, "SELECT pg_backend_pid() FROM pg_advisory_xact_lock(1739,43)").Scan(&pid))
+	created := make(chan error, 1)
+	go func() { created <- s.Reconcile(ctx, p.PlacementID) }()
+	guard := waitingOn(t, ctx, s, pid)
+	started := make(chan error, 1)
+	go func() {
+		_, err := NewWithAllocationMeter(ctx, s.db, testRoutes(), true)
+		started <- err
+	}()
+	startup := waitingOn(t, ctx, s, guard)
+	var waiting string
+	var blocked bool
+	requireOK(t, s.db.QueryRow(ctx, `SELECT mode, EXISTS (
+ SELECT FROM pg_locks WHERE pid=$1 AND relation='openshell_test.allocations'::regclass AND granted
+ AND mode IN ('ShareLock','ShareRowExclusiveLock','ExclusiveLock','AccessExclusiveLock'))
+ FROM pg_locks WHERE pid=$1 AND relation='openshell_test.provider_writes'::regclass AND NOT granted`, startup).Scan(&waiting, &blocked))
+	t.Logf("startup waits for %s on provider_writes, blocks allocations writer: %t", waiting, blocked)
+	requireOK(t, block.Commit(ctx))
+	requireOK(t, <-created)
+	requireOK(t, <-started)
+	if blocked {
+		t.Fatal("startup blocked the guard's own allocation trigger")
+	}
+	q := usage.Query{Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, FromMS: p.ReservedAt.UnixMilli(), ToMS: p.ExpiresAt.UnixMilli()}
+	if report, err := s.Report(ctx, q); err != nil || report.Pending != 1 || report.AllocatedMS != 0 {
+		t.Fatal("lost open allocation", report, err)
 	}
 }

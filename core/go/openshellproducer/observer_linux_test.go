@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -215,6 +216,7 @@ func TestLiveRejectsFalseEvidence(t *testing.T) {
 			case "boot":
 				row.BootID = "old"
 			case "drift":
+				reject = ErrClockOffset
 				row.UnixMS -= 5000
 			case "allocation":
 				row.WorkloadID = ""
@@ -353,5 +355,120 @@ func TestLiveClockNoInitialAnchor(t *testing.T) {
 	}
 	if tail := src.journal.tail(); tail.Elapsed != 100 || tail.Anchor != 900 || tail.Last != 1 {
 		t.Fatal("lost boot anchor across retry")
+	}
+}
+
+// A rejected stream head cannot cancel an earlier durable collector batch.
+func TestLiveDrainAfterRefusal(t *testing.T) {
+	uid := uint32(os.Geteuid())
+	if uid == 0 || uid == 59243 || uid == 65534 {
+		t.Skip("requires an authorized source UID")
+	}
+	for _, kind := range []string{"clock", "protocol"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
+			defer cancel()
+			source, err := OpenSource(privateDir(t), "node")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			// Record both transitions before a positive five-second wall step.
+			if kind == "clock" {
+				source.clock = func() (clockReading, error) {
+					v, err := linuxClock()
+					v.before -= 5000
+					v.after -= 5000
+					return v, err
+				}
+			}
+			fact := Transition{TenantID: "a", BuilderID: "b", PlacementID: "p", Epoch: 1, WorkloadID: "w", AttemptID: "x", Kind: usage.WorkloadStart}
+			first, err := source.Record(fact)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fact.Kind = usage.WorkloadStop
+			second, err := source.Record(fact)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == "protocol" {
+				second.WorkerID = "wrong"
+			}
+			meter, err := Open(privateDir(t), "node", first.BootID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer meter.Close()
+			if err := meter.Append([]usage.Event{first}); err != nil {
+				t.Fatal(err)
+			}
+			committed := meter.advanced
+			var attempts atomic.Int32
+			sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
+				var batch []usage.Event
+				if err := json.NewDecoder(r.Body).Decode(&batch); err != nil || len(batch) != 1 || batch[0] != first {
+					t.Error("unexpected delivery", batch, err)
+				}
+				if attempts.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			})
+			ln, path := sourceSocket(t)
+			done := make(chan error, 1)
+			go func() { done <- meter.Observe(ctx, sender, path, uid) }()
+			if err := ln.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			peer, err := ln.AcceptUnix()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			if err := peer.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.NewEncoder(peer).Encode([]usage.Event{second}); err != nil {
+				t.Fatal(err)
+			}
+			var one [1]byte
+			if n, err := peer.Read(one[:]); n != 0 || err != io.EOF {
+				t.Fatal("unexpected source receipt", n, err)
+			}
+			if kind == "clock" {
+				// A transient quarantine must leave intake alive for a fresh connection.
+				select {
+				case err := <-done:
+					t.Fatal("clock shift stopped accepted evidence drain", err)
+				case <-committed:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				if err := ln.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				reconnected, err := ln.AcceptUnix()
+				if err != nil {
+					select {
+					case err := <-done:
+						t.Fatal("clock shift stopped accepted evidence drain", err)
+					default:
+						t.Fatal(err)
+					}
+				}
+				reconnected.Close()
+				cancel()
+				if err := <-done; err != context.Canceled {
+					t.Fatal("clock shift stopped accepted evidence drain", err)
+				}
+			} else if err := <-done; err != errInvalid {
+				t.Fatal("lost terminal error", err)
+			}
+			if meter.ack.Last != 1 || len(meter.pending) != 0 {
+				t.Fatal("accepted evidence was not drained")
+			}
+		})
 	}
 }

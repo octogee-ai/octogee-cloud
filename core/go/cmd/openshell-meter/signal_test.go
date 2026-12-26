@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -25,7 +26,11 @@ import (
 func TestShutdownDuringForward(t *testing.T) {
 	signal := os.Getenv("OPENSHELL_METER_TEST_SIGNAL")
 	if signal == "" {
-		for _, name := range []string{"interrupt", "term"} {
+		names := []string{"interrupt", "term"}
+		if runtime.GOOS == "linux" {
+			names = append(names, "term-observer")
+		}
+		for _, name := range names {
 			t.Run(name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 				defer cancel()
@@ -56,6 +61,35 @@ func TestShutdownDuringForward(t *testing.T) {
 	if err := os.Mkdir(cfg.JournalDir, 0700); err != nil {
 		t.Fatal(err)
 	}
+	if signal == "term-observer" {
+		raw, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.BootID = strings.TrimSpace(string(raw))
+		cfg.Observer = &observerConfig{Socket: dir + "/waiting", UID: 59244}
+		if cfg.Observer.UID == uint32(os.Geteuid()) {
+			cfg.Observer.UID++
+		}
+		// A pending batch forces the live observer through its startup drain.
+		// The isolated resolver below sends SIGTERM while collection is active.
+		journal, err := producer.Open(cfg.JournalDir, cfg.WorkerID, cfg.BootID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := readBatch(strings.NewReader(first))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows[0].BootID = cfg.BootID
+		rows[0].Kind, rows[0].WorkloadID = "workload_start", "work"
+		if err := journal.Append(rows); err != nil {
+			t.Fatal(err)
+		}
+		if err := journal.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	data, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -70,7 +104,7 @@ func TestShutdownDuringForward(t *testing.T) {
 		}
 	}
 	sig := syscall.SIGINT
-	if signal == "term" {
+	if strings.HasPrefix(signal, "term") {
 		sig = syscall.SIGTERM
 	}
 	release := make(chan struct{})
@@ -88,7 +122,12 @@ func TestShutdownDuringForward(t *testing.T) {
 		}
 		return nil, context.Canceled
 	}}
-	if err := run(dir + "/config"); !errors.Is(err, context.Canceled) {
+	err = run(dir + "/config")
+	if cfg.Observer != nil {
+		if err != nil {
+			t.Fatal("observer termination returned error", err)
+		}
+	} else if !errors.Is(err, context.Canceled) {
 		t.Fatal("lost cancellation", err)
 	}
 	j, err := producer.Open(cfg.JournalDir, cfg.WorkerID, cfg.BootID)
