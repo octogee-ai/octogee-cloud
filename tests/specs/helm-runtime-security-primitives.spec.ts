@@ -113,11 +113,13 @@ describe("upstream runtime security primitives", () => {
     it("omits isolated namespace resources by default", () => {
       const docs = parseAll(chart.helmTemplate({ namespace: "octogee-local" }));
       expect(findParsed(docs, "Namespace", "octogee-local-gateways")).toBeUndefined();
+      expect(findParsed(docs, "ValidatingAdmissionPolicy", "octogee-gateway-namespace-psa-octogee-local")).toBeUndefined();
+      expect(findParsed(docs, "ValidatingAdmissionPolicyBinding", "octogee-gateway-namespace-psa-octogee-local")).toBeUndefined();
       expect(findParsed(docs, "Role", "glm-controller-gateways")).toBeUndefined();
       expect(findParsed(docs, "NetworkPolicy", "gateway-namespace-default-deny")).toBeUndefined();
     });
 
-    it("renders restricted PSA namespace, RBAC, NetworkPolicies, and zero closed-product names by default", () => {
+    it("renders baseline-enforced / restricted-audited PSA namespace with fix-perms-only Restricted ValidatingAdmissionPolicy, RBAC, NetworkPolicies, and zero closed-product names by default", () => {
       const rendered = chart.helmTemplate({
         namespace: "octogee-local",
         sets: BASE_ISO_SETS,
@@ -133,9 +135,34 @@ describe("upstream runtime security primitives", () => {
       expect(ns!.metadata.labels).toMatchObject({
         "octogee.io/gateway-fleet": "true",
         "octogee.io/control-namespace": "octogee-local",
-        "pod-security.kubernetes.io/enforce": "restricted",
+        "pod-security.kubernetes.io/enforce": "baseline",
         "pod-security.kubernetes.io/audit": "restricted",
         "pod-security.kubernetes.io/warn": "restricted",
+      });
+
+      const vap = findParsed(docs, "ValidatingAdmissionPolicy", "octogee-gateway-namespace-psa-octogee-local");
+      expect(vap).toBeDefined();
+      expect(vap!.metadata.annotations).toMatchObject({ "helm.sh/resource-policy": "keep" });
+      expect(vap!.spec.failurePolicy).toBe("Fail");
+      expect(vap!.spec.matchConstraints.resourceRules).toEqual([
+        { apiGroups: [""], apiVersions: ["v1"], operations: ["CREATE", "UPDATE"], resources: ["pods", "pods/ephemeralcontainers"] },
+      ]);
+      const vapExpressions = (vap!.spec.validations as Array<{ expression: string }>).map((v) => v.expression);
+      expect(vapExpressions.some((e) => e.includes("object.spec.securityContext.runAsNonRoot == true"))).toBe(true);
+      expect(vapExpressions.some((e) => e.includes("object.spec.containers.all") && e.includes("NET_BIND_SERVICE"))).toBe(true);
+      expect(vapExpressions.some((e) => e.includes("c.name == 'fix-perms' && !has(c.restartPolicy)") && e.includes("['CHOWN', 'FOWNER', 'SETUID', 'SETGID']"))).toBe(true);
+
+      const vapBinding = findParsed(docs, "ValidatingAdmissionPolicyBinding", "octogee-gateway-namespace-psa-octogee-local");
+      expect(vapBinding).toBeDefined();
+      expect(vapBinding!.metadata.annotations).toMatchObject({ "helm.sh/resource-policy": "keep" });
+      expect(vapBinding!.spec).toMatchObject({
+        policyName: "octogee-gateway-namespace-psa-octogee-local",
+        validationActions: ["Deny"],
+        matchResources: {
+          namespaceSelector: {
+            matchLabels: { "kubernetes.io/metadata.name": gwNs },
+          },
+        },
       });
 
       const sa = findParsed(docs, "ServiceAccount", "octogee-gateway", gwNs);
