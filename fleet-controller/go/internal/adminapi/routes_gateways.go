@@ -498,11 +498,17 @@ func handlePatchGateway(deps *ServerDeps) http.HandlerFunc {
 				if err := refuseDuringRuntimeRestart(ctx, tx, root); err != nil {
 					return err
 				}
-				if _, ok := patch["desiredRelease"]; ok {
+				var sleepState *platformstate.GatewaySleepState
+				if newDesired, ok := patch["desiredRelease"].(int); ok {
 					if err := refuseSharedReleaseDuringMove(ctx, tx, root); err != nil {
 						return err
 					}
-					if err := refuseReleaseForStoppedComputer(ctx, tx, root, patch["desiredRelease"].(int)); err != nil {
+					if err := refuseReleaseForStoppedComputer(ctx, tx, root, newDesired); err != nil {
+						return err
+					}
+					var err error
+					sleepState, err = readSleepStateForReleaseChange(ctx, tx, id)
+					if err != nil {
 						return err
 					}
 				}
@@ -518,7 +524,7 @@ func handlePatchGateway(deps *ServerDeps) http.HandlerFunc {
 					return err
 				}
 				if newDesired, ok := patch["desiredRelease"].(int); ok {
-					return invalidateSnapshotOnReleaseChange(ctx, tx, id, newDesired, deps.Now().UnixMilli())
+					return invalidateSnapshotOnReleaseChange(ctx, tx, id, sleepState, newDesired, deps.Now().UnixMilli())
 				}
 				return nil
 			})
@@ -828,6 +834,10 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 				if err := checkGatewayReleaseAppend(ctx, tx, id, 0); err != nil {
 					return err
 				}
+				sleepState, err := readSleepStateForReleaseChange(ctx, tx, id)
+				if err != nil {
+					return err
+				}
 				newRel, err := tx.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
 					GatewayID:             id,
 					ExpectedLatestRelease: root.LatestRelease,
@@ -844,7 +854,7 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 					return err
 				}
 				rel = newRel
-				if err := invalidateSnapshotOnReleaseChange(ctx, tx, id, newRel, atMs); err != nil {
+				if err := invalidateSnapshotOnReleaseChange(ctx, tx, id, sleepState, newRel, atMs); err != nil {
 					return err
 				}
 				enq, err := tx.Journal.EnqueueOperation(ctx, map[string]any{
@@ -963,6 +973,10 @@ func handleRollbackGatewayRelease(deps *ServerDeps) http.HandlerFunc {
 				if err := checkGatewayReleaseAppend(ctx, tx, id, relNum); err != nil {
 					return err
 				}
+				sleepState, err := readSleepStateForReleaseChange(ctx, tx, id)
+				if err != nil {
+					return err
+				}
 				newRel, err := tx.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
 					GatewayID:             id,
 					ExpectedLatestRelease: root.LatestRelease,
@@ -979,7 +993,7 @@ func handleRollbackGatewayRelease(deps *ServerDeps) http.HandlerFunc {
 					return err
 				}
 				appended = newRel
-				if err := invalidateSnapshotOnReleaseChange(ctx, tx, id, newRel, atMs); err != nil {
+				if err := invalidateSnapshotOnReleaseChange(ctx, tx, id, sleepState, newRel, atMs); err != nil {
 					return err
 				}
 				enq, err := tx.Journal.EnqueueOperation(ctx, map[string]any{
@@ -1072,18 +1086,31 @@ func handleGetGatewayReleaseBySHA(deps *ServerDeps) http.HandlerFunc {
 	}
 }
 
-func invalidateSnapshotOnReleaseChange(ctx context.Context, tx *platformstate.Store, gatewayID string, newDesiredRelease int, nowMs int64) error {
+// readSleepStateForReleaseChange reads gateway_sleep_state before any write in
+// a platformstate transaction so post-write snapshot invalidation never trips
+// TxSession's read-after-write guard.
+func readSleepStateForReleaseChange(ctx context.Context, tx *platformstate.Store, gatewayID string) (*platformstate.GatewaySleepState, error) {
 	if tx == nil || tx.SleepState == nil {
-		return nil
+		return nil, nil
 	}
-	ss, err := tx.SleepState.Get(ctx, gatewayID)
-	if err != nil || ss == nil {
-		return err
+	return tx.SleepState.Get(ctx, gatewayID)
+}
+
+func shouldInvalidateSnapshotOnReleaseChange(ss *platformstate.GatewaySleepState, newDesiredRelease int) bool {
+	if ss == nil {
+		return false
 	}
 	if ss.SnapshotRelease != nil && int64(newDesiredRelease) == *ss.SnapshotRelease {
-		return nil
+		return false
 	}
 	if ss.SnapshotRef == nil && ss.SnapshotRelease == nil && ss.SleepState == platformstate.SleepStateAwake {
+		return false
+	}
+	return true
+}
+
+func invalidateSnapshotOnReleaseChange(ctx context.Context, tx *platformstate.Store, gatewayID string, ss *platformstate.GatewaySleepState, newDesiredRelease int, nowMs int64) error {
+	if tx == nil || tx.SleepState == nil || !shouldInvalidateSnapshotOnReleaseChange(ss, newDesiredRelease) {
 		return nil
 	}
 	if err := tx.SleepState.InvalidateSnapshot(ctx, gatewayID, platformstate.WakeModeColdUpgrade, nowMs); err != nil {

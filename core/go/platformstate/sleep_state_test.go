@@ -209,8 +209,8 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 		"desiredRelease":      1,
 		"desiredStatus":       "running",
 		"configSchemaVersion": 1,
-		"gatewayClass":        "builder",
-		"imageProfile":        "builder",
+		"gatewayClass":        "isolated",
+		"imageProfile":        "isolated",
 	}); err != nil {
 		t.Fatalf("CreateRoot: %v", err)
 	}

@@ -194,3 +194,98 @@ func TestReleaseStatusAndAssessmentForSleepingGateways(t *testing.T) {
 		t.Fatalf("assessment for outdated sleeping gateway = %+v, want sleeping-behind", d)
 	}
 }
+
+func TestInvalidateSnapshotOnReleaseChangeDecision(t *testing.T) {
+	snapRef := "ps-gw-1"
+	snapRel := int64(2)
+
+	// No sleep row, matching release, or awake without snapshot must be pure
+	// no-ops (verified with a nil-session Store that would panic on any DB call).
+	noDB := &platformstate.Store{SleepState: &platformstate.SleepStateRepo{}}
+	for _, tc := range []struct {
+		name string
+		ss   *platformstate.GatewaySleepState
+		rel  int
+		want bool
+	}{
+		{name: "nil sleep state", ss: nil, rel: 2, want: false},
+		{name: "matching snapshot release", ss: &platformstate.GatewaySleepState{SleepState: platformstate.SleepStateSleeping, SnapshotRef: &snapRef, SnapshotRelease: &snapRel}, rel: 2, want: false},
+		{name: "awake without snapshot", ss: &platformstate.GatewaySleepState{SleepState: platformstate.SleepStateAwake}, rel: 3, want: false},
+		{name: "sleeping with stale snapshot release", ss: &platformstate.GatewaySleepState{SleepState: platformstate.SleepStateSleeping, SnapshotRef: &snapRef, SnapshotRelease: &snapRel}, rel: 3, want: true},
+		{name: "sleeping without snapshot ref", ss: &platformstate.GatewaySleepState{SleepState: platformstate.SleepStateSleeping}, rel: 3, want: true},
+		{name: "awake with lingering snapshot ref", ss: &platformstate.GatewaySleepState{SleepState: platformstate.SleepStateAwake, SnapshotRef: &snapRef, SnapshotRelease: &snapRel}, rel: 3, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldInvalidateSnapshotOnReleaseChange(tc.ss, tc.rel); got != tc.want {
+				t.Fatalf("shouldInvalidateSnapshotOnReleaseChange = %v, want %v", got, tc.want)
+			}
+			if !tc.want {
+				if err := invalidateSnapshotOnReleaseChange(t.Context(), noDB, "gw-1", tc.ss, tc.rel, 1000); err != nil {
+					t.Fatalf("invalidateSnapshotOnReleaseChange no-op returned error: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestPostgresGatewayReleaseMutationsInvalidateSleepingSnapshotWithoutReadAfterWrite(t *testing.T) {
+	p := newGatewayReleasePort(t)
+	ctx := t.Context()
+	p.user("uid-sleep-rel", "sleeprel", "", nil)
+	p.isolated("builder-sleep-rel", "uid-sleep-rel", "sleeprel", nil)
+	p.release("builder-sleep-rel", 1, "abc1234")
+	p.appendRelease("builder-sleep-rel", 1, "deadbee")
+
+	putToSleep := func(snapRef string, snapRelease int64) {
+		t.Helper()
+		_, err := p.db.SleepState.EnsureAwake(ctx, "builder-sleep-rel", platformstate.SleepDriverGKEPodSnapshot, "http://10.4.0.10:3001", 1000)
+		p.check(err)
+		epoch, err := p.db.SleepState.BeginSleepPrep(ctx, "builder-sleep-rel", "leader-1", 2000, 3000)
+		p.check(err)
+		p.check(p.db.SleepState.CommitSleeping(ctx, "builder-sleep-rel", epoch, snapRef, "sha256:snap", snapRelease, nil, map[string]string{"ch-1": "post-9"}, 2500))
+	}
+
+	// 1. PATCH desiredRelease to a release different from snapshot_release invalidates snapshot without read-after-write.
+	putToSleep("ps-rel-2", 2)
+	status, body := p.call("PATCH", "/gateways/builder-sleep-rel", `{"desiredRelease":1}`)
+	if status != 202 {
+		t.Fatalf("PATCH desiredRelease=1: status=%d body=%v", status, body)
+	}
+	ss, err := p.db.SleepState.Get(ctx, "builder-sleep-rel")
+	p.check(err)
+	if ss == nil || ss.SleepState != platformstate.SleepStateSleeping || ss.WakeMode != platformstate.WakeModeColdUpgrade || ss.SnapshotRef != nil || ss.LastSeenPosts["ch-1"] != "post-9" {
+		t.Fatalf("sleep state after PATCH release change = %+v", ss)
+	}
+
+	// 2. POST /deploy appends release 3 and invalidates sleeping snapshot without read-after-write.
+	epoch, err := p.db.SleepState.BeginWake(ctx, "builder-sleep-rel", "leader-1", 4000, 5000)
+	p.check(err)
+	p.check(p.db.SleepState.CommitAwake(ctx, "builder-sleep-rel", epoch, "http://10.4.0.11:3001", 4500))
+	putToSleep("ps-rel-1", 1)
+
+	status, body = p.call("POST", "/gateways/builder-sleep-rel/deploy", `{"sourceSha":"`+strings.Repeat("b", 40)+`"}`)
+	if status != 202 || body["release"] != float64(3) {
+		t.Fatalf("POST deploy: status=%d body=%v", status, body)
+	}
+	ss, err = p.db.SleepState.Get(ctx, "builder-sleep-rel")
+	p.check(err)
+	if ss == nil || ss.WakeMode != platformstate.WakeModeColdUpgrade || ss.SnapshotRef != nil {
+		t.Fatalf("sleep state after deploy = %+v", ss)
+	}
+
+	// 3. POST /releases/1/rollback appends release 4 and invalidates sleeping snapshot without read-after-write.
+	epoch, err = p.db.SleepState.BeginWake(ctx, "builder-sleep-rel", "leader-1", 6000, 7000)
+	p.check(err)
+	p.check(p.db.SleepState.CommitAwake(ctx, "builder-sleep-rel", epoch, "http://10.4.0.12:3001", 6500))
+	putToSleep("ps-rel-3", 3)
+
+	status, body = p.call("POST", "/gateways/builder-sleep-rel/releases/1/rollback", `{}`)
+	if status != 202 || body["release"] != float64(4) {
+		t.Fatalf("POST rollback: status=%d body=%v", status, body)
+	}
+	ss, err = p.db.SleepState.Get(ctx, "builder-sleep-rel")
+	p.check(err)
+	if ss == nil || ss.WakeMode != platformstate.WakeModeColdUpgrade || ss.SnapshotRef != nil {
+		t.Fatalf("sleep state after rollback = %+v", ss)
+	}
+}

@@ -1494,7 +1494,7 @@ func (c *SleepWakeCoordinator) WaitAwakeWithIP(ctx context.Context, gatewayID, r
 	c.flightMu.Lock()
 	f := c.inFlight[gatewayID]
 	if f == nil {
-		// Add small network margin beyond server wake timeout so fleet-controller
+		// Add small network headroom beyond server wake timeout so fleet-controller
 		// can return a structured 504 wake_timeout before the client aborts.
 		flightCtx, flightCancel := context.WithTimeout(c.ctx, c.wakeTimeout+2*time.Second)
 		f = &wakeFlight{
