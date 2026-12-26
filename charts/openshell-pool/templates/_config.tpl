@@ -67,6 +67,7 @@
   {{- fail "controller and independent verifier pins required" -}}
 {{- end -}}
 {{- dict
+  "observeAllocations" (default false .Values.observeAllocations)
   "environment" "test" "projectId" .Values.projectId "listen" "${POD_IP}:9443" "serverCert" "/etc/pool/server/tls.crt"
   "serverKey" "/etc/pool/server/tls.key" "serverCA" "/etc/pool/serving-roots/ca.crt" "clientCA" "/etc/pool/clients/ca.crt"
   "databaseURLFile" "/etc/pool/database/url" "routes" $routes "adminPins" $adminPins "clients" .Values.clients

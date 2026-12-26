@@ -90,3 +90,61 @@ func TestCorrectInitialMeterIdentity(t *testing.T) {
 	}
 	defer j.Close()
 }
+
+func testObserver(t *testing.T, socket string) *observerConfig {
+	t.Helper()
+	for uid := uint32(59244); uid <= 59246; uid++ {
+		if uid != uint32(os.Geteuid()) && producer.ValidPeerUID(uid) {
+			return &observerConfig{Socket: socket, UID: uid}
+		}
+	}
+	t.Fatal("no distinct test peer available, check kernel overflow UID access")
+	return nil
+}
+
+func TestObserverNeverAcceptsBatchInput(t *testing.T) {
+	dir := t.TempDir()
+	c := config{WorkerID: "node", BootID: "boot", JournalDir: dir + "/queue", CAFile: dir + "/missing", CertFile: dir + "/cert", KeyFile: dir + "/key", Observer: testObserver(t, "/"+strings.Repeat("é", 53))}
+	if err := os.Mkdir(c.JournalDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	runObserver := func() error {
+		t.Helper()
+		raw, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(dir+"/config", raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		r := strings.NewReader(first)
+		err = runInput(dir+"/config", r)
+		if r.Len() != len(first) {
+			t.Fatal("consumed stdin in live mode", err)
+		}
+		return err
+	}
+	if err := runObserver(); !errors.Is(err, errReadCA) {
+		t.Fatal("expected missing CA", err)
+	}
+	valid := c.Observer.Socket
+	for _, path := range []string{valid + "x", "/run/o\x00.sock", "/", "/run/", "/run/../s"} {
+		c.Observer.Socket = path
+		if err := runObserver(); err != invalid {
+			t.Fatalf("invalid socket reached sender for %q: %v", path, err)
+		}
+	}
+	c.Observer.Socket = valid
+	c.Observer.UID = uint32(os.Geteuid())
+	if err := runObserver(); err != invalid {
+		t.Fatal("expected same UID rejection", err)
+	}
+	c.Observer.UID = 59243
+	if err := runObserver(); err != invalid {
+		t.Fatal("expected gateway UID rejection", err)
+	}
+	files, err := os.ReadDir(c.JournalDir)
+	if err != nil || len(files) != 0 {
+		t.Fatal(files, err)
+	}
+}

@@ -19,12 +19,45 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
+
+func TestLiveOverflowUID(t *testing.T) {
+	for _, uid := range []uint32{0, 59243, 65534, ^uint32(0)} {
+		if ValidPeerUID(uid) {
+			t.Fatalf("admitted reserved identity %d", uid)
+		}
+	}
+	if runtime.GOOS == "linux" {
+		b, err := os.ReadFile("/proc/sys/kernel/overflowuid")
+		if err != nil {
+			t.Fatal(err)
+		}
+		overflow, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 32)
+		if err != nil || ValidPeerUID(uint32(overflow)) {
+			t.Fatal("unsafe live peer configuration", err)
+		}
+	}
+	// Exercise a changed setting without touching the host kernel.
+	path := t.TempDir() + "/overflowuid"
+	if mappedUID(59244, path) {
+		t.Fatal("accepted UID without a kernel setting")
+	}
+	for _, value := range []string{"65534\n", "59244\n", "", "-1", "4294967296", "1\n2", "0001", "59245"} {
+		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if mappedUID(59244, path) != (value == "65534\n" || value == "59245") {
+			t.Fatalf("incorrect overflow check for %q", value)
+		}
+	}
+}
 
 func TestStagedRootRotation(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)

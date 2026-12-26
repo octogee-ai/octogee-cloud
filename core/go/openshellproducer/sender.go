@@ -12,10 +12,43 @@ import (
 	trust "github.com/octogee-ai/octogee-cloud/core/go/openshelltrust"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"time"
 )
 
 const poolHost = "openshell-pool.octogee-openshell-test.svc"
+
+// ValidObserverSocket accepts canonical Linux filesystem socket names.
+// The 108-byte sockaddr_un.sun_path includes the trailing NUL.
+func ValidObserverSocket(path string) bool {
+	return len(path) > 1 && len(path) < 108 && filepath.IsAbs(path) &&
+		!strings.ContainsRune(path, 0) && filepath.Clean(path) == path
+}
+
+// ValidPeerUID excludes root, the gateway, nobody and the kernel's live
+// fallback for unmapped credentials. Darwin supports batch mode only.
+func ValidPeerUID(uid uint32) bool {
+	if uid == 0 || uid == 59243 || uid == 65534 || uid == ^uint32(0) {
+		return false
+	}
+	return runtime.GOOS == "darwin" || mappedUID(uid, "/proc/sys/kernel/overflowuid")
+}
+
+// Read on each authentication, including reconnects. Never guess a
+// fallback when procfs is unavailable in a restricted service.
+func mappedUID(uid uint32, path string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	value := strings.TrimSuffix(string(raw), "\n")
+	overflow, err := strconv.ParseUint(value, 10, 32)
+	return err == nil && strconv.FormatUint(overflow, 10) == value && uint32(overflow) != uid
+}
 
 type Sender struct {
 	transport *http.Transport

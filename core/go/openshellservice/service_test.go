@@ -413,7 +413,7 @@ func TestStartupWhileReserving(t *testing.T) {
 	}()
 	// Startup must wait without blocking the transition's placement write.
 	waitingOn(t, ctx, s, pid)
-	if _, err := transition(ctx, tx, request(1)); err != nil {
+	if _, err := s.transition(ctx, tx, request(1)); err != nil {
 		t.Fatal(err)
 	}
 	requireOK(t, tx.Commit(ctx))
@@ -709,7 +709,7 @@ func TestGuardAdmissionWaitsForConfirmation(t *testing.T) {
 	tx, err := s.db.Begin(ctx)
 	requireOK(t, err)
 	defer tx.Rollback(ctx)
-	_, err = transition(ctx, tx, pool.Command{Op: "confirm", WorkerID: "node", Realm: "realm", Epoch: 1, PlacementID: "p0", WorkspaceID: "uid"})
+	_, err = s.transition(ctx, tx, pool.Command{Op: "confirm", WorkerID: "node", Realm: "realm", Epoch: 1, PlacementID: "p0", WorkspaceID: "uid"})
 	requireOK(t, err)
 	requireOK(t, releaseToken(ctx, tx, completedWrite{id: "p0", workspace: "uid"}, token))
 	result := make(chan error, 1)
@@ -807,7 +807,7 @@ func TestServerRejectsConfirmationWhenCommitArrivesAfterExpiry(t *testing.T) {
 	tx, err := back.db.Begin(ctx)
 	requireOK(t, err)
 	defer tx.Rollback(ctx)
-	if _, err := transition(ctx, tx, pool.Command{Op: "confirm", WorkerID: "node", Realm: "realm", Epoch: 1, PlacementID: "p0", WorkspaceID: "uid"}); err != nil {
+	if _, err := s.transition(ctx, tx, pool.Command{Op: "confirm", WorkerID: "node", Realm: "realm", Epoch: 1, PlacementID: "p0", WorkspaceID: "uid"}); err != nil {
 		t.Fatal(err)
 	}
 	awaitDBTime(t, ctx, s, p.ExpiresAt)

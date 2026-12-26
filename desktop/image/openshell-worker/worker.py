@@ -26,7 +26,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 # No release gateway has qualified. Never take a binary or digest from metadata.
-RUNTIME = Path("/usr/lib/openshell-worker/openshell-workspaces")
+RUNTIME = Path("/usr/lib/openshell-worker/runtime/entry.py")
 QUALIFIED_SHA256 = None
 STATE = Path("/srv/openshell")
 MOUNTINFO = Path("/proc/self/mountinfo")
@@ -91,6 +91,12 @@ def certificate(value, ca):
     return cert
 
 
+def validate_sentinel(name, identifier):
+    require(re.fullmatch("[a-z0-9]([a-z0-9-]{0,17}[a-z0-9])?", name))
+    require(name != "default" and not re.fullmatch("ocw-[a-f0-9]{15}", name))
+    require(re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", identifier))
+
+
 def validate(vm, disk, bundle):
     require(
         set(bundle)
@@ -104,6 +110,8 @@ def validate(vm, disk, bundle):
             "serverCA",
             "clientCA",
             "controllerSHA256",
+            "sentinelName",
+            "sentinelId",
             "serverCert",
             "serverKey",
         }
@@ -112,6 +120,7 @@ def validate(vm, disk, bundle):
         require(bundle[key] == disk[key] == vm[key])
     require(bundle["stateUUID"] == disk["stateUUID"] and bundle["address"] == vm["address"])
     require(re.fullmatch(r"[0-9a-f]{64}", bundle["controllerSHA256"]))
+    validate_sentinel(bundle["sentinelName"], bundle["sentinelId"])
     ca = certificate(bundle["serverCA"], True)
     clients = certificate(bundle["clientCA"], True)
     require(clients.public_key() != ca.public_key())
@@ -130,6 +139,8 @@ def validate(vm, disk, bundle):
     ))
     key = serialization.load_pem_private_key(pem.encode("ascii"), password=None)
     require(key.public_key() == server.public_key())
+    chain = (ca, clients, server)
+    return max(c.not_valid_before_utc for c in chain), min(c.not_valid_after_utc for c in chain)
 
 
 def check_mount(mount, root, writable):
@@ -521,10 +532,18 @@ def check_attachment(vm):
     require(state[0]["source"].endswith(f"{zone}/disks/{instance}-state") and state[0]["mode"] == "READ_WRITE")
 
 
-def serve():
+@contextmanager
+def qualified_entry():
     require(QUALIFIED_SHA256)
     with RUNTIME.open("rb") as runtime:
+        require(runtime.fileno() > 2)
         require(hashlib.file_digest(runtime, "sha256").hexdigest() == QUALIFIED_SHA256)
+        runtime.seek(0)
+        yield runtime
+
+
+def serve():
+    with qualified_entry() as runtime:
         bootstrap(runtime)
 
 
@@ -560,7 +579,8 @@ def bootstrap(runtime):
 
 
 def launch(runtime_fd, vm, bundle, data):
-    # Runtime interface reserved for a reviewed, allowlisted upstream build.
+    # Execute the verified entry descriptor with isolated Python. Do not
+    # resolve the script by its original name after the final digest check.
     # Keep credentials out of argv, inherited environment and persistent files.
     fd = os.memfd_create("bootstrap", os.MFD_ALLOW_SEALING)
     try:
@@ -582,10 +602,12 @@ def launch(runtime_fd, vm, bundle, data):
         os.lseek(fd, 0, os.SEEK_SET)
         os.set_inheritable(fd, True)
         os.set_inheritable(data, True)
+        os.set_inheritable(runtime_fd, True)
         os.execve(
-            runtime_fd,
+            "/usr/bin/python3",
             [
-                str(RUNTIME), "--bootstrap-fd", str(fd), "--listen", vm["address"] + ":17670",
+                "/usr/bin/python3", "-IBS", f"/proc/self/fd/{runtime_fd}",
+                "--bootstrap-fd", str(fd), "--listen", vm["address"] + ":17670",
                 "--state", f"/proc/self/fd/{data}",
             ],
             {},
@@ -598,6 +620,13 @@ def launch(runtime_fd, vm, bundle, data):
 def main():
     if sys.argv[1:] == ["serve"]:
         serve()
+        return
+    if sys.argv[1:2] == ["initialize"]:
+        require(os.getuid() == os.geteuid() == UID and os.getgid() == os.getegid() == UID)
+        with qualified_entry() as runtime:
+            fd = runtime.fileno()
+            os.set_inheritable(fd, True)
+            os.execve("/usr/bin/python3", ["/usr/bin/python3", "-IBS", f"/proc/self/fd/{fd}", *sys.argv[1:]], {})
         return
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["bind-state"])

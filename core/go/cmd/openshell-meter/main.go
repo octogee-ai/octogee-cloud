@@ -1,7 +1,7 @@
 //go:build darwin || linux
 
 // Command openshell-meter journals a trusted batch and drains acknowledged
-// TEST observations. Empty stdin retries an interrupted delivery.
+// TEST observations. Optional Linux observer mode never reads stdin.
 package main
 
 import (
@@ -21,17 +21,24 @@ import (
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
 
+type observerConfig struct {
+	Socket string `json:"socket"`
+	UID    uint32 `json:"uid"`
+}
+
 type config struct {
-	WorkerID     string `json:"workerId"`
-	BootID       string `json:"bootId"`
-	JournalDir   string `json:"journalDir"`
-	CAFile       string `json:"caFile"`
-	CertFile     string `json:"certFile"`
-	KeyFile      string `json:"keyFile"`
-	ServerSHA256 string `json:"serverSHA256"`
+	Observer     *observerConfig `json:"observer,omitempty"`
+	WorkerID     string          `json:"workerId"`
+	BootID       string          `json:"bootId"`
+	JournalDir   string          `json:"journalDir"`
+	CAFile       string          `json:"caFile"`
+	CertFile     string          `json:"certFile"`
+	KeyFile      string          `json:"keyFile"`
+	ServerSHA256 string          `json:"serverSHA256"`
 }
 
 var invalid = errors.New("invalid TEST meter configuration or input")
+var errReadCA = errors.New("cannot read TEST meter CA")
 
 func readBatch(r io.Reader) ([]usage.Event, error) {
 	limited := &io.LimitedReader{R: r, N: (512 << 10) + 1}
@@ -78,6 +85,20 @@ func runInput(path string, input io.Reader) error {
 			return invalid
 		}
 	}
+	if o := c.Observer; o != nil {
+		if !producer.ValidObserverSocket(o.Socket) || !producer.ValidPeerUID(o.UID) || o.UID == uint32(os.Geteuid()) {
+			return invalid
+		}
+		shutdown, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		err := c.collect(shutdown, nil)
+		// NotifyContext records the signal as the cancellation cause.
+		// A joined protocol or storage failure must still fail the unit.
+		if shutdown.Err() == context.Canceled && (err == context.Canceled || err == context.Cause(shutdown)) {
+			return nil
+		}
+		return err
+	}
 	rows, err := readBatch(input)
 	if err != nil {
 		return err
@@ -113,6 +134,9 @@ func (c config) collect(shutdown context.Context, rows []usage.Event) error {
 		return errors.Join(pending, err)
 	}
 	defer sender.Close()
+	if o := c.Observer; o != nil {
+		return j.Observe(shutdown, sender, o.Socket, o.UID)
+	}
 	ctx, cancel := context.WithTimeout(shutdown, time.Minute)
 	defer cancel()
 	n, err := j.Forward(ctx, sender, rows)
@@ -126,7 +150,7 @@ func (c config) collect(shutdown context.Context, rows []usage.Event) error {
 func (c config) sender() (*producer.Sender, error) {
 	ca, err := os.ReadFile(c.CAFile)
 	if err != nil {
-		return nil, invalid
+		return nil, errReadCA
 	}
 	cert, err := tls.LoadX509KeyPair(c.CertFile, c.KeyFile)
 	if err != nil {

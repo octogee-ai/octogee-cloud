@@ -4,6 +4,7 @@ import concurrent.futures
 import contextlib
 import datetime as dt
 import fcntl
+from ipaddress import IPv4Address, IPv4Network
 import re
 import os
 import stat
@@ -70,17 +71,26 @@ def allowed(method, req):
     )
 
 
-def public_method(method, channel, pin, database, identity):
+def public_method(method, channel, pin, database, identity, *, sentinel=None, validity=None, check=None):
     rpc = channel.unary_unary(PREFIX + method)
     message = getattr(api, method + "Request")
 
     def invoke(req, ctx):
         certs = ctx.auth_context().get("x509_pem_cert", [])
-        if (
-            len(certs) != 1
-            or x509.load_pem_x509_certificate(certs[0]).fingerprint(hashes.SHA256()).hex() != pin
-        ):
+        if len(certs) != 1:
             ctx.abort(grpc.StatusCode.PERMISSION_DENIED, "client identity mismatch")
+        leaf = x509.load_pem_x509_certificate(certs[0])
+        if leaf.fingerprint(hashes.SHA256()).hex() != pin:
+            ctx.abort(grpc.StatusCode.PERMISSION_DENIED, "client identity mismatch")
+        if validity is not None:
+            start = max(validity[0], leaf.not_valid_before_utc)
+            end = min(validity[1], leaf.not_valid_after_utc)
+
+        def check_credentials():
+            if validity is not None and not start <= dt.datetime.now(dt.timezone.utc) < end:
+                ctx.abort(grpc.StatusCode.PERMISSION_DENIED, "expired identity")
+
+        check_credentials()
         if not allowed(method, req):
             ctx.abort(grpc.StatusCode.PERMISSION_DENIED, "outside workspace scope")
         # Re-encode parsed messages, forward neither unknown fields nor
@@ -90,14 +100,26 @@ def public_method(method, channel, pin, database, identity):
             remaining = ctx.time_remaining()
             if not ctx.is_active() or (remaining is not None and remaining <= 0):
                 ctx.abort(grpc.StatusCode.DEADLINE_EXCEEDED, "deadline exceeded")
+            # The main thread may be asleep in wait_for_termination.
+            # Recheck the signal flag here and again at dispatch, after
+            # inventory reads and encoding, before a mutation can start.
+            if check is not None:
+                try:
+                    check()
+                except InterruptedError:
+                    ctx.abort(grpc.StatusCode.UNAVAILABLE, "worker stopping")
             return remaining
 
         budget()
         try:
-            if verify_inventory(database, context=ctx) != identity:
+            if verify_inventory(database, context=ctx, sentinel=sentinel) != identity:
                 raise ValueError("inventory changed")
+            raw = req.SerializeToString()
+            # Refresh both checks after all blocking work. Sample cancellation
+            # last so a shutdown during the clock check also fences dispatch.
+            check_credentials()
             remaining = budget()
-            call = rpc.future(req.SerializeToString(), timeout=min(8, remaining or 8))
+            call = rpc.future(raw, timeout=min(8, remaining or 8))
             # The controller can disconnect between dispatch and registration.
             # Cancellation cannot roll back an already committed mutation.
             if not ctx.add_callback(call.cancel):
@@ -115,15 +137,30 @@ def public_method(method, channel, pin, database, identity):
     return grpc.unary_unary_rpc_method_handler(invoke, request_deserializer=message.FromString)
 
 
-def expose(address, bundle, channel, database, identity):
+def require_worker_route(ip, address):
+    subnet = IPv4Network("10.128.0.0/20")
+    if address != ip + ":17670" or not subnet[2] <= IPv4Address(ip) <= subnet[-3]:
+        raise ValueError("worker address mismatch")
+
+
+def expose(address, bundle, channel, database, identity, *, validity=None, check=None):
     pin = bundle["controllerSHA256"]
     if not re.fullmatch("[a-f0-9]{64}", pin):
         raise ValueError("invalid controller pin")
-    if address != "127.0.0.1:36547":
+    sentinel = None
+    if validity is not None or "sentinelId" in bundle:
+        sentinel = (bundle["sentinelName"], bundle["sentinelId"])
+    if validity is None and address != "127.0.0.1:36547":
         raise ValueError("qualification is loopback only")
-    if verify_inventory(database) != identity:
+    if validity is not None:
+        require_worker_route(bundle["address"], address)
+        if check is None:
+            raise ValueError("worker listener requires a shutdown guard")
+        check()
+    if verify_inventory(database, sentinel=sentinel) != identity:
         raise ValueError("workspace store replaced before exposure")
-    methods = {k: public_method(k, channel, pin, database, identity) for k in METHODS}
+    methods = {k: public_method(k, channel, pin, database, identity, sentinel=sentinel, validity=validity, check=check)
+               for k in METHODS}
     server = grpc.server(
         concurrent.futures.ThreadPoolExecutor(max_workers=3), options=OPTIONS, maximum_concurrent_rpcs=3
     )
@@ -185,7 +222,7 @@ def generate_certs(binary, tls, env, inherited, check):
     deadline = time.monotonic() + 15
     proc = subprocess.Popen(
         [binary, "generate-certs", "--output-dir", tls, "--server-san", "127.0.0.1"],
-        env=env, pass_fds=inherited, stdout=subprocess.DEVNULL,
+        env=env, pass_fds=inherited, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
         while proc.poll() is None:
@@ -294,7 +331,10 @@ def interrupted(database, identity):
         return False
 
 
-rollback_ops = runpy.run_path(str(Path(__file__).resolve().parents[1] / "rollback.py"))
+if Path(__file__).parent.parent == Path("/proc/self/fd"):
+    from worker import rollback_ops
+else:
+    rollback_ops = runpy.run_path(str(Path(__file__).resolve().parents[1] / "rollback.py"))
 
 
 def rollback_store(database, identity, parent=None, private=None):
@@ -403,7 +443,7 @@ def finish_bootstrap(database, identity):
 
 
 @contextlib.contextmanager
-def gateway(binary, private, state, worker, *, provision=False, check=lambda: None, inherited=()):
+def gateway(binary, private, state, worker, *, provision=False, check=lambda: None, inherited=(), sentinel=None):
     with contextlib.ExitStack() as stack:
         tls = private / "tls"
         socket = private / "driver.sock"
@@ -441,6 +481,8 @@ def gateway(binary, private, state, worker, *, provision=False, check=lambda: No
             rollback.callback(rollback_store, path, identity, parent, scratch)
 
         store = prepare_store(database, provision, register, lifetime)
+        if sentinel is not None and verify_inventory(database, sentinel=sentinel) != store.identity:
+            raise ValueError("sentinel store replaced before restart")
         driver = start_driver(socket, database, pin=store)
         stack.callback(lambda: driver.stop(0).wait())
         check()
@@ -473,6 +515,8 @@ def gateway(binary, private, state, worker, *, provision=False, check=lambda: No
             ],
             env=env,
             pass_fds=inherited,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         stack.callback(stop_gateway, proc)
         rollback.pop_all()

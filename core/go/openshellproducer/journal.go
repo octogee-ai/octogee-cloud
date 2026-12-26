@@ -425,6 +425,25 @@ func (j *Journal) appendWithHead(ctx context.Context, events []usage.Event) (int
 	return 0, err
 }
 
+// Called under the journal lock. Only the next sequence or an exact replay
+// can proceed. Live observations also check this before sampling the clock.
+func (j *Journal) checkPosition(c cursor) error {
+	if c.First < j.ack.First {
+		history := j.ack.History
+		if len(history) == 0 || c.Last < history[0].First {
+			return ErrRetryExpired
+		}
+		if !slices.Contains(history, batchDigest{c.First, c.Digest}) {
+			return errInvalid
+		}
+		return nil
+	}
+	if c.First == j.tail().Last+1 || c == j.ack.cursor || slices.Contains(j.pending, c) {
+		return nil
+	}
+	return errInvalid
+}
+
 func (j *Journal) appendLocked(events []usage.Event) error {
 	if j.failed {
 		return errStorage
@@ -445,20 +464,13 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 	if err != nil {
 		return err
 	}
-	if c.First < j.ack.First {
-		history := j.ack.History
-		if len(history) == 0 || c.Last < history[0].First {
-			return ErrRetryExpired
-		}
-		if !slices.Contains(history, batchDigest{c.First, c.Digest}) {
-			return errInvalid
-		}
+	if err := j.checkPosition(c); err != nil {
+		return err
+	}
+	if c.First <= j.ack.Last {
 		return nil
 	}
-	if c == j.ack.cursor {
-		return nil
-	}
-	if slices.Contains(j.pending, c) {
+	if c.First <= j.tail().Last {
 		_, err := j.pendingBody(c)
 		if err == nil && j.legacyTail {
 			if err = j.ensureReserve(); err == nil {
@@ -473,9 +485,6 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 			j.legacyTail = err != nil
 		}
 		return err
-	}
-	if c.First != j.tail().Last+1 {
-		return errInvalid
 	}
 	if len(j.pending) >= maxBatches {
 		return ErrFull
@@ -535,7 +544,7 @@ func (j *Journal) Forward(ctx context.Context, s *Sender, events []usage.Event) 
 	if errors.Is(err, ErrFull) && head > 0 {
 		// Free one slot before retrying Append so a later delivery failure
 		// cannot strand new evidence outside the journal.
-		drained, err = j.flush(ctx, s, head)
+		drained, err = j.flush(ctx, s.destination(), head)
 		if err == nil {
 			_, err = j.appendWithHead(ctx, events)
 		}
@@ -543,7 +552,7 @@ func (j *Journal) Forward(ctx context.Context, s *Sender, events []usage.Event) 
 	if err != nil {
 		return drained, err
 	}
-	n, err := j.flush(ctx, s, events[len(events)-1].Sequence)
+	n, err := j.flush(ctx, s.destination(), events[len(events)-1].Sequence)
 	return drained + n, err
 }
 
@@ -558,7 +567,7 @@ func (j *Journal) Flush(ctx context.Context, s *Sender) (int, error) {
 	}
 	through := j.tail().Last
 	j.unlock()
-	return j.flush(ctx, s, through)
+	return j.flush(ctx, s.destination(), through)
 }
 
 func (j *Journal) pendingBody(c cursor) ([]byte, error) {
@@ -570,14 +579,28 @@ func (j *Journal) pendingBody(c cursor) ([]byte, error) {
 	return body, nil
 }
 
-func (j *Journal) checkDeliveryLocked(ctx context.Context, s *Sender) error {
+// Both transports acknowledge only after committing the exact batch. Keep
+// checkpoint ordering and disk-pressure recovery identical across the hops.
+type destination struct {
+	worker string
+	send   func(context.Context, []byte) error
+}
+
+func (s *Sender) destination() destination {
+	if s == nil {
+		return destination{}
+	}
+	return destination{s.worker, s.send}
+}
+
+func (j *Journal) checkDeliveryLocked(ctx context.Context, s destination) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if j.failed {
 		return errStorage
 	}
-	if s == nil || s.worker != j.ack.Worker {
+	if s.send == nil || s.worker != j.ack.Worker {
 		return errInvalid
 	}
 	return nil
@@ -632,7 +655,7 @@ func (j *Journal) commitDelivery(ack acknowledgment) error {
 	return nil
 }
 
-func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, error) {
+func (j *Journal) flush(ctx context.Context, s destination, through int64) (int, error) {
 	// Append has already verified the exact payload and retry history.
 	// A later in-flight POST cannot change a durable acknowledgment.
 	for {

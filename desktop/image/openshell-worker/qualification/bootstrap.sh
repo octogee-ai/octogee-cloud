@@ -21,4 +21,5 @@ bootstrap fail.sql > fail.log 2>&1 || status=$?
 [[ "$status" == 3 ]] || { echo "Unexpected bootstrap error handling" >&2; exit 1; }
 bootstrap "$repo/terraform/openshell-test/bootstrap.sql"
 unset PGOPTIONS
-exec venv/bin/python -B "$src/prove.py"
+# Keep the packaged modules ahead of the fixture source directory.
+exec venv/bin/python -BP "$src/prove.py"

@@ -167,11 +167,7 @@ func (s *Service) collectTx(ctx context.Context, fn func(pgx.Tx) error) error {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		defer cancel()
-		_ = tx.Rollback(cleanup)
-	}()
+	defer rollbackUsage(ctx, tx)
 	if err := fn(tx); err != nil {
 		return err
 	}
@@ -179,6 +175,12 @@ func (s *Service) collectTx(ctx context.Context, fn func(pgx.Tx) error) error {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func rollbackUsage(ctx context.Context, tx pgx.Tx) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	_ = tx.Rollback(cleanup)
 }
 
 // Collect appends authenticated TEST facts for one boot, numbered from one.
@@ -270,13 +272,13 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
             INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body,excluded)
             SELECT $1,$2,(e->>'sequence')::bigint,e->>'tenantId',e->>'builderId',(e->>'monotonicMs')::bigint,e, e IN (SELECT jsonb_array_elements($5::jsonb))
             FROM jsonb_array_elements($3::jsonb) e ON CONFLICT DO NOTHING
-            RETURNING worker,boot,seq,body,excluded
+            RETURNING worker,boot,seq,body
         ), held AS (
             INSERT INTO openshell_test.usage_late_starts(worker,boot,seq)
             SELECT worker,boot,seq FROM recorded WHERE body IN (SELECT jsonb_array_elements($4::jsonb))
         ), rejected AS (
             INSERT INTO openshell_test.usage_post_receipt(worker,boot,seq)
-            SELECT worker,boot,seq FROM recorded WHERE excluded
+            SELECT worker,boot,seq FROM recorded WHERE body IN (SELECT jsonb_array_elements($5::jsonb))
         ) SELECT count(*) FROM recorded`, workerID, first.BootID, batch, markers.lateStarts, markers.postReceipt).Scan(&inserted)
 		if err != nil {
 			return err
@@ -330,14 +332,14 @@ func leaseCutoffMS(expires, fenced time.Time) int64 {
 // Keep report precision consistent with admission. PostgreSQL can round
 // submicrosecond RFC3339 fractions into the next millisecond.
 func lateSessionStop(observed int64, expiry, fence string) bool {
-	expires, err := time.Parse(time.RFC3339Nano, expiry)
-	if err != nil || expires.IsZero() {
+	expires, ok := parseEvidenceTime(&expiry)
+	if !ok || expires.IsZero() {
 		return true
 	}
 	var fenced time.Time
 	if fence != "" {
-		fenced, err = time.Parse(time.RFC3339Nano, fence)
-		if err != nil {
+		fenced, ok = parseEvidenceTime(&fence)
+		if !ok {
 			return true
 		}
 	}
@@ -377,9 +379,7 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
 			e.UnixMS < p.ReservedAt.UnixMilli() {
 			return nil, pool.ErrStale
 		}
-		switch e.Kind {
-		case usage.AllocationStart, usage.AllocationStop:
-		default:
+		if e.Kind != usage.AllocationStart && e.Kind != usage.AllocationStop {
 			if p.WorkspaceID == "" || p.ConfirmedAt.IsZero() || e.UnixMS < p.ConfirmedAt.UnixMilli() {
 				return nil, pool.ErrStale
 			}
@@ -438,6 +438,11 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	if _, err := usage.Project(nil, q); err != nil || q.Environment != "test" || q.ToMS-q.FromMS > int64(31*24*time.Hour/time.Millisecond) {
 		return empty, pool.ErrInvalid
 	}
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return empty, err
+	}
+	defer rollbackUsage(ctx, tx)
 	const maxEvents = 50000
 	// Resolve stop eligibility against the placement in this snapshot,
 	// including a concurrent fence which committed after ingestion.
@@ -446,7 +451,7 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	// The losing owner of a sequence collision may have no primary event.
 	// Ingestion deduplicates each disputed batch and excludes primary
 	// copies. Both scans can stop at the visible replay budget.
-	rows, err := s.db.Query(ctx, `WITH evidence AS NOT MATERIALIZED (
+	rows, err := tx.Query(ctx, `WITH evidence AS NOT MATERIALIZED (
         SELECT worker,boot,body,coalesce((
             SELECT true FROM openshell_test.usage_late_starts l
             WHERE (l.worker,l.boot,l.seq)=(u.worker,u.boot,u.seq)
@@ -462,11 +467,14 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
     ), budget AS MATERIALIZED (
         SELECT count(*) AS n FROM (SELECT 1 FROM evidence LIMIT $3) bounded
     )
-    SELECT n,'{}'::jsonb,false,false,false,'','' FROM budget WHERE n=$3
+    SELECT n,'{}'::jsonb,false,false,false,'','',false FROM budget WHERE n=$3
     UNION ALL
     SELECT (SELECT n FROM budget),
         e.body, s.conflict IS NOT NULL, s.recorded<>s.highest,
-        e.late_start,coalesce(p.body->>'expiresAt',''),coalesce(p.body->>'fencedAt','')
+        e.late_start,coalesce(p.body->>'expiresAt',''),coalesce(p.body->>'fencedAt',''),
+        CASE WHEN e.body->>'kind' IN ('allocation_start','allocation_stop')
+             THEN EXISTS (SELECT FROM openshell_test.allocations WHERE placement=e.body->>'placementId')
+             ELSE false END
         FROM evidence e JOIN openshell_test.usage_sources s USING(worker,boot)
         LEFT JOIN openshell_test.placements p ON e.body->>'kind'='session_stop' AND p.id=e.body->>'placementId'
         WHERE (SELECT n FROM budget)<$3
@@ -476,7 +484,8 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	}
 	defer rows.Close()
 	var events []usage.Event
-	var blocked, gap, lateStart bool
+	var overlaps []string
+	var blocked, gap, lateStart, duplicateSource bool
 	var expiry, fence string
 	var count int
 	pending := usage.Quarantine{
@@ -488,14 +497,22 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	for rows.Next() {
 		events = append(events, usage.Event{})
 		event := &events[len(events)-1]
-		if err := rows.Scan(&count, event, &blocked, &gap, &lateStart, &expiry, &fence); err != nil {
+		if err := rows.Scan(&count, event, &blocked, &gap, &lateStart, &expiry, &fence, &duplicateSource); err != nil {
 			return empty, err
 		}
-		if count > maxEvents || len(events) > count {
+		if count > maxEvents || len(events)+len(overlaps) > count {
 			return empty, ErrReportLimit
 		}
-		if len(events) == 1 && count > 1 {
-			events = make([]usage.Event, 1, count)
+		// Conflicts stored before the exclusion triggers were installed
+		// retain sequence and replay cost. Never sum the two clocks. The
+		// controller marks the affected placement pending only once.
+		if duplicateSource {
+			overlaps = append(overlaps, event.PlacementID)
+			events = events[:len(events)-1]
+			continue
+		}
+		if len(events) == 1 && count-len(overlaps) > 1 {
+			events = make([]usage.Event, 1, count-len(overlaps))
 			events[0] = *event
 		}
 		if lateStart {
@@ -514,8 +531,24 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	if err := rows.Err(); err != nil {
 		return empty, err
 	}
-	if len(events) != count {
+	if len(events)+len(overlaps) != count {
 		return empty, pool.ErrConflict
 	}
-	return usage.ProjectWithQuarantine(events, q, pending)
+	owned, err := readAllocations(ctx, tx, q, maxEvents-count, overlaps)
+	if err != nil {
+		return empty, err
+	}
+	// Release the connection and snapshot before sorting and projecting up
+	// to 50,000 observations. The deferred rollback covers early returns.
+	if err := tx.Commit(ctx); err != nil {
+		return empty, err
+	}
+	r, err := usage.ProjectWithQuarantine(events, q, pending)
+	if err != nil {
+		return empty, err
+	}
+	// At most 50,000 spans clipped to 31 days each fit in int64.
+	r.AllocatedMS += owned.allocatedMS
+	r.Pending += owned.pending
+	return r, nil
 }

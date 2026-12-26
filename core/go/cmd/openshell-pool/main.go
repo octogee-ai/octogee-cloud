@@ -40,6 +40,7 @@ const podListen = "${POD_IP}:9443"
 
 type config struct {
 	serverRoots, clientRoots []byte
+	ObserveAllocations       bool                     `json:"observeAllocations"`
 	AdminPins                map[string]string        `json:"adminPins,omitempty"`
 	ProjectID                string                   `json:"projectId,omitempty"`
 	Environment              string                   `json:"environment"`
@@ -255,7 +256,7 @@ func runController(ctx context.Context, path, tmp string) error {
 		return errors.New("cannot open TEST database")
 	}
 	defer guardPoolClose(server, db, 25*time.Second)()
-	svc, err := service.New(initCtx, db, cfg.Routes)
+	svc, err := service.NewWithAllocationMeter(initCtx, db, cfg.Routes, cfg.ObserveAllocations)
 	if err != nil {
 		return errors.New("cannot initialize TEST pool routes or database")
 	}

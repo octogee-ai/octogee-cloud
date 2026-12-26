@@ -1,3 +1,5 @@
 # No resources until enabled with both the Terraform and operator overlays.
 # See README.md. Keep credentials in existing, namespace-local Secrets.
 enabled: false
+# Provisional workspace allocation observations for new placements only.
+observeAllocations: false
