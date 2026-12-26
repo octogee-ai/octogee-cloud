@@ -1,10 +1,12 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -367,6 +369,13 @@ func TestPostgresBuilderSourceRebindAndTargetGoneAndRecoverAck(t *testing.T) {
 		return client, &readOnlyCalls
 	}
 
+	giveUp := func(a *isolatedActivation) {
+		task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final"))
+		check(err)
+		reason := "controller stopped during transfer"
+		check(db.MigrationTasks.Finish(ctx, task.ID, platformstate.MigrationTransferClaim{Attempt: task.Attempt, AttemptID: task.AttemptID, LeaseOwner: *task.LeaseOwner}, a.now().UnixMilli(), &reason))
+	}
+
 	t.Run("item8: recoverTransfer recovers builderAcknowledgment when TerminalTarget is set after check failure", func(t *testing.T) {
 		a := newIsolatedActivation(t, db, 801, "cluster")
 		d := &deploymentReconciler{store: db, now: a.now, namespace: "ns", env: map[string]string{"POD_NAME": "fleet", "POD_UID": "pod-fleet"}, k8s: kube.NewClient("ns", &controllerPodObservation{status: 200, uid: "pod-fleet", restart: 0})}
@@ -442,31 +451,175 @@ func TestPostgresBuilderSourceRebindAndTargetGoneAndRecoverAck(t *testing.T) {
 		}
 	})
 
-	t.Run("item8: readBuilderTargetHealth recovers ACK when TerminalTarget is already set on target", func(t *testing.T) {
-		a := newIsolatedActivation(t, db, 804, "cluster")
+	for i, status := range []string{"running", "failed"} {
+		t.Run("item8: readBuilderTargetHealth recovers ACK when TerminalTarget is already set on target after a "+status+" attempt", func(t *testing.T) {
+			a := newIsolatedActivation(t, db, 804+4*i, "cluster")
+			d := &deploymentReconciler{store: db, now: a.now, namespace: "ns", env: map[string]string{"POD_NAME": "fleet", "POD_UID": "pod-fleet"}, k8s: kube.NewClient("ns", &controllerPodObservation{status: 200, uid: "pod-fleet", restart: 0})}
+			a.stopFinal = true
+			if err := a.tick(d, a.move("fleet", dst)); !errors.Is(err, errStopMove) {
+				t.Fatal("move did not leave final running", err)
+			}
+			if status == "failed" {
+				giveUp(a)
+			}
+			var state migration.MoveState
+			check(db.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "test.read"}, func(tx *platformstate.Store) error {
+				var e error
+				state, e = migration.ReadMove(ctx, tx, a.load())
+				return e
+			}))
+			client, readOnlyCalls := newItem8Client(a, nil)
+			d.surge = client
+			_, hErr := d.readBuilderTargetHealth(ctx, dst, state)
+			if *readOnlyCalls != 1 {
+				t.Fatalf("expected readBuilderTargetHealth to query readBuilderHandoffOnly once: calls=%d err=%v", *readOnlyCalls, hErr)
+			}
+			taskID := platformstate.MigrationTransferTaskID("mig-"+a.id, "final")
+			afterTask, err := db.MigrationTasks.Get(ctx, taskID)
+			check(err)
+			op := a.load()
+			if afterTask.Status != "succeeded" || op.SchedulerHandoff["builderAcknowledgment"] == nil {
+				t.Fatalf("expected persisted ack and succeeded task: task=%s ack=%v err=%v", afterTask.Status, op.SchedulerHandoff["builderAcknowledgment"], hErr)
+			}
+		})
+	}
+
+	t.Run("a receipt is not recorded once the move started to roll back", func(t *testing.T) {
+		a := newIsolatedActivation(t, db, 809, "cluster")
 		d := &deploymentReconciler{store: db, now: a.now, namespace: "ns", env: map[string]string{"POD_NAME": "fleet", "POD_UID": "pod-fleet"}, k8s: kube.NewClient("ns", &controllerPodObservation{status: 200, uid: "pod-fleet", restart: 0})}
 		a.stopFinal = true
 		if err := a.tick(d, a.move("fleet", dst)); !errors.Is(err, errStopMove) {
 			t.Fatal("move did not leave final running", err)
 		}
-		var state migration.MoveState
-		check(db.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "test.read"}, func(tx *platformstate.Store) error {
-			var e error
-			state, e = migration.ReadMove(ctx, tx, a.load())
-			return e
-		}))
-		client, readOnlyCalls := newItem8Client(a, nil)
-		d.surge = client
-		_, hErr := d.readBuilderTargetHealth(ctx, dst, state)
-		if *readOnlyCalls != 1 {
-			t.Fatalf("expected readBuilderTargetHealth to query readBuilderHandoffOnly once: calls=%d err=%v", *readOnlyCalls, hErr)
-		}
-		taskID := platformstate.MigrationTransferTaskID("mig-"+a.id, "final")
-		afterTask, err := db.MigrationTasks.Get(ctx, taskID)
+		giveUp(a)
+		task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final"))
 		check(err)
-		op := a.load()
-		if afterTask.Status != "succeeded" || op.SchedulerHandoff["builderAcknowledgment"] == nil {
-			t.Fatalf("expected persisted ack and succeeded task: task=%s ack=%v err=%v", afterTask.Status, op.SchedulerHandoff["builderAcknowledgment"], hErr)
+		d.surge, _ = newItem8Client(a, func(map[string]any) {
+			op := a.load()
+			steps := append(op.Steps, map[string]any{"name": "rollback:unmount-target", "status": "running", "startedAt": a.now().UnixMilli()})
+			check(db.Journal.PatchOperation(ctx, op.ID, map[string]any{"steps": steps}, &platformstate.OperationFence{Revision: op.Revision}))
+		})
+		if err := d.useFinishedImport(ctx, *task, dst); err == nil {
+			t.Fatal("the receipt was accepted during a rollback")
+		}
+		after, err := db.MigrationTasks.Get(ctx, task.ID)
+		check(err)
+		if op := a.load(); !migration.RollingBack(op) || after.Status != "failed" || op.SchedulerHandoff["builderAcknowledgment"] != nil {
+			t.Fatal("the rollback was not left alone", after.Status, op.Steps)
 		}
 	})
+
+	for i, during := range []bool{false, true} {
+		name := "before"
+		if during {
+			name = "while"
+		}
+		t.Run("a retried final transfer starts no new attempt when the move starts to roll back "+name+" the target is asked for its receipt", func(t *testing.T) {
+			a := newIsolatedActivation(t, db, 810+i, "cluster")
+			d := &deploymentReconciler{store: db, now: a.now, namespace: "ns", env: map[string]string{"POD_NAME": "fleet", "POD_UID": "pod-fleet"}, k8s: kube.NewClient("ns", &controllerPodObservation{status: 200, uid: "pod-fleet", restart: 0})}
+			a.stopFinal = true
+			if err := a.tick(d, a.move("fleet", dst)); !errors.Is(err, errStopMove) {
+				t.Fatal("move did not leave final running", err)
+			}
+			giveUp(a)
+			task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final"))
+			check(err)
+			rollBack := func() {
+				op := a.load()
+				steps := append(op.Steps, map[string]any{"name": "rollback:unmount-target", "status": "running", "startedAt": a.now().UnixMilli()})
+				check(db.Journal.PatchOperation(ctx, op.ID, map[string]any{"steps": steps}, &platformstate.OperationFence{Revision: op.Revision}))
+			}
+			var state migration.MoveState
+			check(db.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "test.read"}, func(tx *platformstate.Store) error {
+				var e error
+				state, e = migration.ReadMove(ctx, tx, a.load())
+				return e
+			}))
+			asked := false
+			d.surge = &surge.SurgeRuntimeClient{PrivateKey: a.client.PrivateKey, Transport: registryTransport(func(*http.Request) (*http.Response, error) {
+				asked = true
+				rollBack()
+				rec := httptest.NewRecorder()
+				rec.WriteHeader(http.StatusNotFound)
+				rec.WriteString(`{"error":"Builder handoff acknowledgment unavailable"}`)
+				return rec.Result(), nil
+			})}
+			if !during {
+				rollBack()
+			}
+			worker := migration.TransferWorker{DB: db, Client: d.surge, Now: a.now, Pod: platformstate.MigrationTransferLeasePod{Name: "fleet", UID: "pod-fleet"},
+				Check:    func(context.Context, migration.HandoffRequest) error { return nil },
+				Recover:  func(context.Context, platformstate.MigrationTransferTask, surge.SurgePod) error { return nil },
+				Finished: d.useFinishedImport,
+				PrepareStores: func(context.Context, migration.HandoffRequest, func(context.Context) error) ([]migration.SourceAnchor, error) {
+					return nil, errStopMove
+				}}
+			if err := worker.Run(ctx, state.Request, surge.SurgePod{}, dst, "final"); err == nil || asked != during {
+				t.Fatal("the transfer did not stop as expected", err, asked)
+			}
+			after, err := db.MigrationTasks.Get(ctx, task.ID)
+			check(err)
+			if after.Status != "failed" || after.Attempt != task.Attempt || after.Revision != task.Revision {
+				t.Fatal("a new attempt was started during a rollback", after.Status, after.Attempt)
+			}
+		})
+	}
+
+	for i, tc := range []struct {
+		name             string
+		failed, finished bool
+		attempts         int
+	}{
+		{"uses an import the target finished before the controller stopped listening", false, true, 1},
+		{"uses a finished import after the controller gave the attempt up", true, true, 1},
+		{"starts a new attempt when the target holds no finished import", false, false, 2},
+	} {
+		t.Run("a retried final transfer "+tc.name, func(t *testing.T) {
+			a := newIsolatedActivation(t, db, 805+i, "cluster")
+			d := &deploymentReconciler{store: db, now: a.now, namespace: "ns", env: map[string]string{"POD_NAME": "fleet", "POD_UID": "pod-fleet"}, k8s: kube.NewClient("ns", &controllerPodObservation{status: 200, uid: "pod-fleet", restart: 0})}
+			a.stopFinal = true
+			if err := a.tick(d, a.move("fleet", dst)); !errors.Is(err, errStopMove) {
+				t.Fatal("move did not leave final running", err)
+			}
+			if tc.failed {
+				giveUp(a)
+			}
+			receipts, _ := newItem8Client(a, nil)
+			d.surge = &surge.SurgeRuntimeClient{PrivateKey: a.client.PrivateKey, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				switch {
+				case req.URL.Path == "/surge-ready":
+					check(json.NewEncoder(rec).Encode(map[string]any{"openclawUp": true, "handoffReleased": true}))
+				case strings.HasPrefix(req.URL.Path, heartbeat.FleetStatePath+"/"):
+					check(json.NewEncoder(rec).Encode(map[string]any{"gatewayId": a.to, "podUid": "dst", "status": "ready", "version": "v1", "startedAt": 1, "customers": []string{}, "migratingIn": []string{}}))
+				case strings.HasPrefix(req.URL.Path, "/finish-rsync-import/"):
+					raw, err := io.ReadAll(req.Body)
+					check(err)
+					var body map[string]any
+					check(json.Unmarshal(raw, &body))
+					req.Body = io.NopCloser(bytes.NewReader(raw))
+					if body["readBuilderHandoffOnly"] != true {
+						return a.client.Transport.RoundTrip(req)
+					}
+					if tc.finished {
+						return receipts.Transport.RoundTrip(req)
+					}
+					rec.WriteHeader(http.StatusNotFound)
+					rec.WriteString(`{"error":"Builder handoff acknowledgment unavailable"}`)
+				default:
+					return receipts.Transport.RoundTrip(req)
+				}
+				return rec.Result(), nil
+			})}
+			sm := a.move("fleet", dst)
+			sm.Worker.Client, sm.Worker.Recover, sm.Worker.Finished = d.surge, d.recoverTransfer, d.useFinishedImport
+			last := a.drive(t, d, sm, time.Hour)
+			op := a.load()
+			task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final"))
+			check(err)
+			if gw, ok := a.served(); op.Status != "succeeded" || !ok || gw != a.to || task.Status != "succeeded" || task.Attempt != tc.attempts || a.sends["finish-rsync-import-final"] != tc.attempts {
+				t.Fatal("the retried transfer did not finish as expected", op.Status, last, gw, task.Status, task.Attempt, a.sends)
+			}
+		})
+	}
 }
