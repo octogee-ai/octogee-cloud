@@ -56,6 +56,7 @@ type GatewayWorkloadStatus struct {
 	Replicas         int
 	ActivePods       int
 	ReadyPod         *GatewayPodInfo
+	AmbiguousRollout bool
 }
 
 // IsFullyStopped reports whether no Deployment replicas are desired and no
@@ -187,15 +188,23 @@ func InspectGatewayWorkload(ctx context.Context, client KubeRESTClient, namespac
 	}, &list); err != nil {
 		return GatewayWorkloadStatus{}, fmt.Errorf("list pods for gateway %s: %w", gatewayID, err)
 	}
+	var readyPod *GatewayPodInfo
 	for _, item := range list.Items {
 		if isPodRunningOrPending(item) {
 			status.ActivePods++
 		}
-		if info, ready := isPodReady(item); ready && status.ReadyPod == nil {
-			info.Origin = edgeOriginForPodIP(info.PodIP, edgePort)
-			cp := info
-			status.ReadyPod = &cp
+		if info, ready := isPodReady(item); ready {
+			if readyPod == nil {
+				info.Origin = edgeOriginForPodIP(info.PodIP, edgePort)
+				cp := info
+				readyPod = &cp
+			} else if readyPod.Name != info.Name || readyPod.UID != info.UID {
+				status.AmbiguousRollout = true
+			}
 		}
+	}
+	if !status.AmbiguousRollout {
+		status.ReadyPod = readyPod
 	}
 	return status, nil
 }

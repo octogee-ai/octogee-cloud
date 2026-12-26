@@ -181,6 +181,27 @@ func TestSleepStateRepoInputValidation(t *testing.T) {
 	if _, err := repo.ClaimExpiredSleepPrep(ctx, "gw-1", 1, "leader-1", 200, 100); !errors.As(err, &malformed) {
 		t.Fatalf("ClaimExpiredSleepPrep deadline < now: got %v", err)
 	}
+	if _, err := repo.ClaimExpiredWaking(ctx, "gw-1", -1, "leader-1", 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimExpiredWaking negative epoch: got %v", err)
+	}
+	if _, err := repo.ClaimExpiredWaking(ctx, "gw-1", 1, "", 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimExpiredWaking empty owner: got %v", err)
+	}
+	if _, err := repo.ClaimExpiredWaking(ctx, "gw-1", 1, "leader-1", 200, 100); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimExpiredWaking deadline < now: got %v", err)
+	}
+	if _, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateSleeping, 1, "leader-1", 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimRecoveryWake sleeping expectedState: got %v", err)
+	}
+	if _, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateAwake, -1, "leader-1", 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimRecoveryWake negative epoch: got %v", err)
+	}
+	if _, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateAwake, 1, "", 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimRecoveryWake empty owner: got %v", err)
+	}
+	if _, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateAwake, 1, "leader-1", 200, 100); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimRecoveryWake deadline < now: got %v", err)
+	}
 	if err := repo.CommitAwake(ctx, "gw-1", -1, "http://10.0.0.1:3001", 100); !errors.As(err, &malformed) {
 		t.Fatalf("CommitAwake negative epoch: got %v", err)
 	}
@@ -344,17 +365,43 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 		t.Fatalf("unexpected state after InvalidateSnapshot: %+v err=%v", afterInv, err)
 	}
 
-	// BeginWake -> CommitAwake consumes snapshot and records last_woke_at.
+	// BeginWake -> ClaimExpiredWaking -> CommitAwake consumes snapshot and records last_woke_at.
 	epoch3, err := store.SleepState.BeginWake(ctx, "gw-sleep-1", "leader-a", 6000, 6500)
 	if err != nil || epoch3 != 3 {
 		t.Fatalf("BeginWake: epoch=%d err=%v", epoch3, err)
 	}
-	if err := store.SleepState.CommitAwake(ctx, "gw-sleep-1", epoch3, "http://10.4.0.22:3001", 6200); err != nil {
+	epoch3Claimed, err := store.SleepState.ClaimExpiredWaking(ctx, "gw-sleep-1", epoch3, "leader-b", 6600, 7000)
+	if err != nil || epoch3Claimed != 4 {
+		t.Fatalf("ClaimExpiredWaking: epoch=%d err=%v", epoch3Claimed, err)
+	}
+	// Stale waker on epoch3 is now fenced out of CommitAwake.
+	if err := store.SleepState.CommitAwake(ctx, "gw-sleep-1", epoch3, "http://10.4.0.21:3001", 6650); !errors.As(err, &fenceErr) {
+		t.Fatalf("CommitAwake stale epoch3 expected FenceMismatchError, got %v", err)
+	}
+	if err := store.SleepState.CommitAwake(ctx, "gw-sleep-1", epoch3Claimed, "http://10.4.0.22:3001", 6700); err != nil {
 		t.Fatalf("CommitAwake: %v", err)
 	}
+	// ClaimExpiredWaking after CommitAwake fails with FenceMismatchError.
+	if _, err := store.SleepState.ClaimExpiredWaking(ctx, "gw-sleep-1", epoch3Claimed, "leader-c", 6750, 7100); !errors.As(err, &fenceErr) {
+		t.Fatalf("ClaimExpiredWaking on awake row expected FenceMismatchError, got %v", err)
+	}
+	// ClaimRecoveryWake transitions awake -> waking (cold_boot) with monotonic epoch,
+	// persists replacement origin on CommitAwake, and rejects stale epochs.
+	recEpoch, err := store.SleepState.ClaimRecoveryWake(ctx, "gw-sleep-1", SleepStateAwake, epoch3Claimed, "leader-a", 6800, 7200)
+	if err != nil || recEpoch != 5 {
+		t.Fatalf("ClaimRecoveryWake: epoch=%d err=%v", recEpoch, err)
+	}
+	if _, err := store.SleepState.ClaimRecoveryWake(ctx, "gw-sleep-1", SleepStateAwake, epoch3Claimed, "leader-b", 6810, 7210); !errors.As(err, &fenceErr) {
+		t.Fatalf("duplicate ClaimRecoveryWake expected FenceMismatchError, got %v", err)
+	}
+	if err := store.SleepState.CommitAwake(ctx, "gw-sleep-1", recEpoch, "http://10.4.0.23:3001", 6850); err != nil {
+		t.Fatalf("CommitAwake after ClaimRecoveryWake: %v", err)
+	}
 	awake, err := store.SleepState.Get(ctx, "gw-sleep-1")
-	if err != nil || awake == nil || awake.SleepState != SleepStateAwake || awake.LastWokeAt == nil || *awake.LastWokeAt != 6200 || awake.NextScheduledWakeAt != nil || awake.SnapshotRef != nil {
-		t.Fatalf("unexpected state after CommitAwake: %+v err=%v", awake, err)
+	if err != nil || awake == nil || awake.SleepState != SleepStateAwake || awake.SleepEpoch != recEpoch ||
+		awake.ActiveEndpointOrigin == nil || *awake.ActiveEndpointOrigin != "http://10.4.0.23:3001" ||
+		awake.LastWokeAt == nil || *awake.LastWokeAt != 6850 || awake.NextScheduledWakeAt != nil || awake.SnapshotRef != nil {
+		t.Fatalf("unexpected state after ClaimRecoveryWake + CommitAwake: %+v err=%v", awake, err)
 	}
 
 	// Erasure flow: Commit a snapshot, verify FK ON DELETE RESTRICT, clear snapshot, delete row, delete gateway.

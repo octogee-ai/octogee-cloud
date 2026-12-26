@@ -39,11 +39,15 @@ type SleepCandidate struct {
 type SleepReaperStore interface {
 	ListIdleSleepCandidates(ctx context.Context, nowMs, idleSleepMs int64) ([]SleepCandidate, error)
 	GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error)
+	GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
 	ResolveNextScheduledWakeAt(ctx context.Context, gatewayID, ownerUID string, nowMs int64) (*int64, error)
 	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
 	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
 	AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error
 	ClaimExpiredSleepPrep(ctx context.Context, gatewayID string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error)
+	ClaimExpiredWaking(ctx context.Context, gatewayID string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error)
+	ClaimRecoveryWake(ctx context.Context, gatewayID, expectedState string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error)
+	BeginWake(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
 	CommitAwake(ctx context.Context, gatewayID string, expectedEpoch int64, origin string, nowMs int64) error
 	AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error
 	ListExpiredTransitions(ctx context.Context, nowMs int64, limit int) ([]platformstate.GatewaySleepState, error)
@@ -183,6 +187,13 @@ func (s *PlatformSleepReaperStore) GetGatewayRoot(ctx context.Context, gatewayID
 	return s.Store.Gateways.GetRoot(ctx, gatewayID)
 }
 
+func (s *PlatformSleepReaperStore) GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
+	if s == nil || s.Store == nil || s.Store.SleepState == nil {
+		return nil, nil
+	}
+	return s.Store.SleepState.Get(ctx, gatewayID)
+}
+
 func (s *PlatformSleepReaperStore) BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error) {
 	return s.Store.SleepState.BeginSleepPrep(ctx, gatewayID, owner, nowMs, deadlineMs)
 }
@@ -197,6 +208,18 @@ func (s *PlatformSleepReaperStore) AbortSleepPrep(ctx context.Context, gatewayID
 
 func (s *PlatformSleepReaperStore) ClaimExpiredSleepPrep(ctx context.Context, gatewayID string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error) {
 	return s.Store.SleepState.ClaimExpiredSleepPrep(ctx, gatewayID, expectedEpoch, owner, nowMs, deadlineMs)
+}
+
+func (s *PlatformSleepReaperStore) ClaimExpiredWaking(ctx context.Context, gatewayID string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error) {
+	return s.Store.SleepState.ClaimExpiredWaking(ctx, gatewayID, expectedEpoch, owner, nowMs, deadlineMs)
+}
+
+func (s *PlatformSleepReaperStore) ClaimRecoveryWake(ctx context.Context, gatewayID, expectedState string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error) {
+	return s.Store.SleepState.ClaimRecoveryWake(ctx, gatewayID, expectedState, expectedEpoch, owner, nowMs, deadlineMs)
+}
+
+func (s *PlatformSleepReaperStore) BeginWake(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error) {
+	return s.Store.SleepState.BeginWake(ctx, gatewayID, owner, nowMs, deadlineMs)
 }
 
 func (s *PlatformSleepReaperStore) CommitAwake(ctx context.Context, gatewayID string, expectedEpoch int64, origin string, nowMs int64) error {
@@ -577,7 +600,11 @@ func (r *SleepReaper) recoveryBudget() time.Duration {
 // reconcileStaleFreezeReplicas restores a gateway Deployment back to 1 replica
 // when a stalled Freeze finished scaling to 0 after another leader had already
 // reclaimed the expired sleeping_prep row and transitioned the gateway to
-// waking/awake.
+// waking/awake. It re-reads live sleep state, claims an exclusive fenced
+// recovery wake (bumping the live epoch), runs Restore + PostWake under that
+// live epoch, persists the replacement pod origin via CommitAwake, and
+// reconciles any subsequent ownership loss to sleeping under a distributed
+// fence.
 func (r *SleepReaper) reconcileStaleFreezeReplicas(gwID string, target sleepdriver.GatewaySleepTarget) {
 	if sleepdriver.IsNoop(r.driver) {
 		return
@@ -594,18 +621,41 @@ func (r *SleepReaper) reconcileStaleFreezeReplicas(gwID string, target sleepdriv
 		return
 	}
 
+	cur, stateErr := r.store.GetSleepState(reconcileCtx, gwID)
+	if stateErr != nil {
+		r.warn("reconcile stale freeze failed to load live sleep state", gwID, stateErr)
+		return
+	}
+	if cur == nil || (cur.SleepState != platformstate.SleepStateAwake && cur.SleepState != platformstate.SleepStateWaking) {
+		return
+	}
+
+	claimNow := r.now().UnixMilli()
+	recoveryEpoch, claimErr := r.store.ClaimRecoveryWake(reconcileCtx, gwID, cur.SleepState, cur.SleepEpoch, r.ownerIdentity, claimNow, claimNow+r.prepLeaseMs)
+	if claimErr != nil {
+		r.warn("reconcile stale freeze lost recovery wake fence; skipping restore", gwID, claimErr)
+		return
+	}
+
+	lastSeen := cur.LastSeenPosts
+	if len(lastSeen) == 0 {
+		lastSeen = target.LastSeenPosts
+	}
 	restoreTarget := sleepdriver.GatewaySleepTarget{
 		GatewayID:     gwID,
 		Namespace:     r.namespace,
 		Release:       target.Release,
 		PayloadHash:   target.PayloadHash,
-		SleepEpoch:    target.SleepEpoch,
+		SleepEpoch:    recoveryEpoch,
 		WakeMode:      platformstate.WakeModeColdBoot,
-		LastSeenPosts: target.LastSeenPosts,
+		LastSeenPosts: lastSeen,
 	}
 	wakeRes, restoreErr := r.driver.Restore(reconcileCtx, restoreTarget, sleepdriver.SnapshotRef{})
 	if restoreErr != nil {
-		r.warn("reconcile stale freeze failed to restore deployment replicas", gwID, restoreErr)
+		// Leave the row in waking at recoveryEpoch so the expired-waking reaper
+		// inspects Kubernetes and safely reconciles or scales to 0 before
+		// reverting to sleeping.
+		r.warn("reconcile stale freeze failed to restore deployment replicas; leaving row in waking", gwID, restoreErr)
 		return
 	}
 	if r.supervisor != nil {
@@ -613,17 +663,44 @@ func (r *SleepReaper) reconcileStaleFreezeReplicas(gwID string, target sleepdriv
 		postTarget.PodName = wakeRes.PodName
 		postTarget.PodUID = wakeRes.PodUID
 		if postResp, postErr := r.supervisor.PostWake(reconcileCtx, wakeRes.Origin, postTarget, sleepdriver.PostWakeRequest{
-			Epoch:                 target.SleepEpoch,
+			Epoch:                 recoveryEpoch,
 			GatewayID:             gwID,
 			WakeMode:              platformstate.WakeModeColdBoot,
+			SleptAtMs:             cur.LastStateChangeAt,
 			WokeAtMs:              r.now().UnixMilli(),
-			LastSeenPostByChannel: target.LastSeenPosts,
+			LastSeenPostByChannel: lastSeen,
 		}); postErr != nil || !postResp.Ready {
 			if postErr == nil {
 				postErr = errors.New("post-wake reported ready=false")
 			}
-			r.warn("reconcile stale freeze post-wake failed", gwID, postErr)
+			// Leave the row in waking at recoveryEpoch so the expired-waking
+			// reaper retries PostWake and persists origin (or scales to 0).
+			r.warn("reconcile stale freeze post-wake failed; leaving row in waking", gwID, postErr)
+			return
 		}
+	}
+	if commitErr := r.store.CommitAwake(reconcileCtx, gwID, recoveryEpoch, wakeRes.Origin, r.now().UnixMilli()); commitErr != nil {
+		var commitFence *platformstate.FenceMismatchError
+		if errors.As(commitErr, &commitFence) && commitFence.Actual == platformstate.SleepStateSleeping && r.kubeClient != nil {
+			// Another leader transitioned the gateway to sleeping while our
+			// compensating Restore was running. Acquire a fenced waking claim
+			// before scaling back to 0 so we never race a subsequent wake.
+			cleanNow := r.now().UnixMilli()
+			cleanupEpoch, bwErr := r.store.BeginWake(reconcileCtx, gwID, r.ownerIdentity, cleanNow, cleanNow+r.prepLeaseMs)
+			if bwErr != nil {
+				r.warn("reconcile stale freeze commit fence cleanup skipped (state advanced)", gwID, bwErr)
+				return
+			}
+			if scaleErr := sleepdriver.ScaleGatewayToZero(reconcileCtx, r.kubeClient, r.namespace, gwID, r.pollInterval); scaleErr != nil {
+				r.warn("reconcile stale freeze failed to scale down after ownership loss; leaving row in waking", gwID, scaleErr)
+				return
+			}
+			if abortErr := r.store.AbortWake(reconcileCtx, gwID, cleanupEpoch, r.now().UnixMilli(), platformstate.WakeModeColdBoot, "reconciled: scaled down stale compensating restore after ownership loss"); abortErr != nil {
+				r.warn("reconcile stale freeze failed to abort cleanup wake", gwID, abortErr)
+			}
+			return
+		}
+		r.warn("reconcile stale freeze failed to commit awake", gwID, commitErr)
 	}
 }
 
@@ -836,6 +913,14 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 		}
 		desiredRunning := root != nil && root.DesiredStatus == "running" && root.RetirementClaim == nil
 
+		// Atomically claim and fence the expired waking row BEFORE inspecting
+		// or mutating Kubernetes so any stalled previous waker on row.SleepEpoch
+		// cannot concurrently CommitAwake.
+		claimedEpoch, claimErr := r.store.ClaimExpiredWaking(ctx, row.GatewayID, row.SleepEpoch, r.ownerIdentity, rowNowMs, rowNowMs+r.prepLeaseMs)
+		if claimErr != nil {
+			return claimErr
+		}
+
 		rowCtx, cancelRow := context.WithTimeout(ctx, r.recoveryBudget())
 		defer cancelRow()
 
@@ -845,8 +930,12 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 				r.warn("reaper failed to inspect workload for expired waking row; retaining waking state", row.GatewayID, inspectErr)
 				return nil
 			}
+			if status.AmbiguousRollout {
+				r.warn("reaper detected competing ready pods during rollout for expired waking row; deferring reconciliation", row.GatewayID, errors.New("multiple competing ready pods"))
+				return nil
+			}
 			if status.IsFullyStopped() {
-				reapErr = r.store.AbortWake(ctx, row.GatewayID, row.SleepEpoch, r.now().UnixMilli(), wakeMode, "reaped: waking transition deadline expired")
+				reapErr = r.store.AbortWake(ctx, row.GatewayID, claimedEpoch, r.now().UnixMilli(), wakeMode, "reaped: waking transition deadline expired")
 				if reapErr == nil {
 					res.ReapedWake++
 					reaped = true
@@ -861,12 +950,12 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 						Namespace:     r.namespace,
 						PodName:       status.ReadyPod.Name,
 						PodUID:        status.ReadyPod.UID,
-						SleepEpoch:    row.SleepEpoch,
+						SleepEpoch:    claimedEpoch,
 						WakeMode:      wakeMode,
 						LastSeenPosts: row.LastSeenPosts,
 					}
 					postResp, postErr := r.supervisor.PostWake(rowCtx, status.ReadyPod.Origin, postTarget, sleepdriver.PostWakeRequest{
-						Epoch:                 row.SleepEpoch,
+						Epoch:                 claimedEpoch,
 						GatewayID:             row.GatewayID,
 						WakeMode:              wakeMode,
 						SleptAtMs:             row.LastStateChangeAt,
@@ -878,17 +967,27 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 						if postErr == nil {
 							postErr = errors.New("post-wake reported ready=false")
 						}
-						r.warn("reaper post-wake retry failed for expired waking row; scaling deployment to 0 before aborting wake", row.GatewayID, postErr)
+						r.warn("reaper post-wake retry failed for expired waking row; fencing before scale-to-zero", row.GatewayID, postErr)
 					}
 				}
 				if postOK {
-					reapErr = r.store.CommitAwake(ctx, row.GatewayID, row.SleepEpoch, status.ReadyPod.Origin, r.now().UnixMilli())
+					reapErr = r.store.CommitAwake(ctx, row.GatewayID, claimedEpoch, status.ReadyPod.Origin, r.now().UnixMilli())
 					if reapErr == nil {
 						res.ReapedWake++
 						reaped = true
 					}
 					break
 				}
+			}
+			// Re-verify distributed fence in Postgres immediately BEFORE
+			// destructive ScaleGatewayToZero: if this reaper paused during
+			// inspection or PostWake and another leader already reclaimed the
+			// row and committed awake, ClaimExpiredWaking fails with
+			// FenceMismatchError and prevents scaling down the live Deployment.
+			fenceNow := r.now().UnixMilli()
+			abortEpoch, fenceErr := r.store.ClaimExpiredWaking(rowCtx, row.GatewayID, claimedEpoch, r.ownerIdentity, fenceNow, fenceNow+r.prepLeaseMs)
+			if fenceErr != nil {
+				return fenceErr
 			}
 			// Scale back to 0 and confirm zero active pods before marking the
 			// gateway sleeping so Postgres never reports sleeping while a pod
@@ -897,44 +996,43 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 				r.warn("reaper failed to scale expired waking deployment to 0; retaining waking state", row.GatewayID, scaleErr)
 				return nil
 			}
-			reapErr = r.store.AbortWake(ctx, row.GatewayID, row.SleepEpoch, r.now().UnixMilli(), wakeMode, "reaped: waking transition deadline expired after scale-to-zero")
+			reapErr = r.store.AbortWake(ctx, row.GatewayID, abortEpoch, r.now().UnixMilli(), wakeMode, "reaped: waking transition deadline expired after scale-to-zero")
 			if reapErr == nil {
 				res.ReapedWake++
 				reaped = true
+			} else {
+				var abortFence *platformstate.FenceMismatchError
+				if errors.As(reapErr, &abortFence) && (abortFence.Actual == platformstate.SleepStateAwake || abortFence.Actual == platformstate.SleepStateWaking) {
+					r.reconcileStaleFreezeReplicas(row.GatewayID, sleepdriver.GatewaySleepTarget{
+						GatewayID:     row.GatewayID,
+						Namespace:     r.namespace,
+						SleepEpoch:    abortEpoch,
+						WakeMode:      wakeMode,
+						LastSeenPosts: row.LastSeenPosts,
+					})
+				}
 			}
 			break
 		}
 
 		// Non-noop driver without a direct KubeClient (e.g. non-K8s or mock
-		// driver): never blindly AbortWake a desired-running gateway whose pod
-		// may already be live. Retry Restore + PostWake and commit awake, only
-		// aborting on a deterministic rejection proving no instance started.
+		// driver): without workload inspection confirming 0 replicas, NEVER
+		// call AbortWake (even if a retry Restore is rejected with 4xx, an
+		// earlier Restore may already have started a live pod).
 		if !desiredRunning {
-			reapErr = r.store.AbortWake(ctx, row.GatewayID, row.SleepEpoch, rowNowMs, wakeMode, "reaped: waking transition deadline expired while gateway not desired running")
-			if reapErr == nil {
-				res.ReapedWake++
-				reaped = true
-			}
-			break
+			r.warn("reaper cannot confirm stopped workload without KubeClient for expired waking row; retaining waking state", row.GatewayID, errors.New("kube client unavailable"))
+			return nil
 		}
 		restoreTarget := sleepdriver.GatewaySleepTarget{
 			GatewayID:     row.GatewayID,
 			Namespace:     r.namespace,
-			SleepEpoch:    row.SleepEpoch,
+			SleepEpoch:    claimedEpoch,
 			WakeMode:      wakeMode,
 			LastSeenPosts: row.LastSeenPosts,
 		}
 		wakeRes, restoreErr := r.driver.Restore(rowCtx, restoreTarget, sleepdriver.SnapshotRef{})
 		if restoreErr != nil {
-			if sleepdriver.IsDeterministicKubeRejection(restoreErr) {
-				reapErr = r.store.AbortWake(ctx, row.GatewayID, row.SleepEpoch, r.now().UnixMilli(), wakeMode, "reaped: waking restore deterministically rejected")
-				if reapErr == nil {
-					res.ReapedWake++
-					reaped = true
-				}
-				break
-			}
-			r.warn("reaper failed to reconcile expired waking row; retaining waking state", row.GatewayID, restoreErr)
+			r.warn("reaper retry restore failed without KubeClient for expired waking row; retaining waking state", row.GatewayID, restoreErr)
 			return nil
 		}
 		if r.supervisor != nil {
@@ -942,7 +1040,7 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 			postTarget.PodName = wakeRes.PodName
 			postTarget.PodUID = wakeRes.PodUID
 			postResp, postErr := r.supervisor.PostWake(rowCtx, wakeRes.Origin, postTarget, sleepdriver.PostWakeRequest{
-				Epoch:                 row.SleepEpoch,
+				Epoch:                 claimedEpoch,
 				GatewayID:             row.GatewayID,
 				WakeMode:              wakeMode,
 				SleptAtMs:             row.LastStateChangeAt,
@@ -957,7 +1055,7 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 				return nil
 			}
 		}
-		reapErr = r.store.CommitAwake(ctx, row.GatewayID, row.SleepEpoch, wakeRes.Origin, r.now().UnixMilli())
+		reapErr = r.store.CommitAwake(ctx, row.GatewayID, claimedEpoch, wakeRes.Origin, r.now().UnixMilli())
 		if reapErr == nil {
 			res.ReapedWake++
 			reaped = true
@@ -1053,6 +1151,10 @@ func (r *SleepReaper) RunDueScheduledWakesTick(ctx context.Context) (ScheduledWa
 
 func (r *SleepReaper) warn(msg, gatewayID string, err error) {
 	if r.logger != nil {
-		r.logger.Warn(msg, servicelogger.Fields{"gatewayId": gatewayID, "error": err.Error()})
+		errText := ""
+		if err != nil {
+			errText = err.Error()
+		}
+		r.logger.Warn(msg, servicelogger.Fields{"gatewayId": gatewayID, "error": errText})
 	}
 }

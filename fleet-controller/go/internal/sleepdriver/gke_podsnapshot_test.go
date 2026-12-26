@@ -973,4 +973,54 @@ func TestInspectGatewayWorkloadAndScaleToZero(t *testing.T) {
 	if err != nil || !st.IsFullyStopped() || st.DeploymentExists {
 		t.Fatalf("missing deployment status = (%+v, %v), want DeploymentExists=false IsFullyStopped=true", st, err)
 	}
+
+	// 4. Two competing Ready pods during rollout mark AmbiguousRollout=true and
+	// leave ReadyPod=nil in BOTH pod list orders.
+	oldReady := map[string]any{
+		"metadata": map[string]any{"name": "octogee-gateway-gw-roll-old", "uid": "uid-old"},
+		"status": map[string]any{
+			"phase":      "Running",
+			"podIP":      "10.4.2.51",
+			"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+		},
+	}
+	newReady := map[string]any{
+		"metadata": map[string]any{"name": "octogee-gateway-gw-roll-new", "uid": "uid-new"},
+		"status": map[string]any{
+			"phase":      "Running",
+			"podIP":      "10.4.2.52",
+			"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+		},
+	}
+	for _, tc := range []struct {
+		name  string
+		items []any
+	}{
+		{"old-then-new", []any{oldReady, newReady}},
+		{"new-then-old", []any{newReady, oldReady}},
+	} {
+		t.Run("ambiguous rollout "+tc.name, func(t *testing.T) {
+			rollHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-roll":
+					writeJSONResp(w, http.StatusOK, map[string]any{
+						"metadata": map[string]any{"name": "octogee-gateway-gw-roll"},
+						"spec":     map[string]any{"replicas": 1},
+					})
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+					writeJSONResp(w, http.StatusOK, map[string]any{"items": tc.items})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			rollClient := newFakeKubeClient(t, rollHandler, "prod")
+			rollSt, err := InspectGatewayWorkload(context.Background(), rollClient, "prod", "gw-roll", 3001)
+			if err != nil {
+				t.Fatalf("InspectGatewayWorkload: %v", err)
+			}
+			if !rollSt.AmbiguousRollout || rollSt.ReadyPod != nil || rollSt.ActivePods != 2 || rollSt.IsFullyStopped() {
+				t.Fatalf("ambiguous rollout status = %+v, want AmbiguousRollout=true ReadyPod=nil ActivePods=2", rollSt)
+			}
+		})
+	}
 }
